@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/identity"
 )
 
@@ -35,15 +36,9 @@ type MeResponse struct {
 	User       identity.User `json:"user"`
 }
 
-func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleLogin(_ http.ResponseWriter, r *http.Request, req LoginRequest) (LoginResponse, error) {
 	if h.identity == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "identity service unavailable")
-		return
-	}
-	var req LoginRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid login payload")
-		return
+		return LoginResponse{}, httpedge.ServiceUnavailable("identity service unavailable")
 	}
 	rawToken, principal, retryAfter, err := h.loginLimiter.AuthenticateWithRateLimit(
 		r.Context(),
@@ -60,52 +55,47 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, identity.ErrRateLimited):
 			secs := max(int(math.Ceil(retryAfter.Seconds())), 1)
-			w.Header().Set("Retry-After", strconv.Itoa(secs))
-			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many failed login attempts; please try again later")
+			return LoginResponse{}, httpedge.NewError(
+				http.StatusTooManyRequests,
+				"rate_limited",
+				"too many failed login attempts; please try again later",
+			).WithHeader("Retry-After", strconv.Itoa(secs))
 		case errors.Is(err, identity.ErrUnauthorized):
-			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid username or password")
+			return LoginResponse{}, httpedge.Unauthorized("invalid username or password")
 		case errors.Is(err, identity.ErrDisabled):
-			writeError(w, http.StatusForbidden, "user_disabled", "user account is disabled")
+			return LoginResponse{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
 		case errors.Is(err, identity.ErrForbidden):
-			writeError(w, http.StatusForbidden, "session_limit_reached", "maximum active sessions reached")
+			return LoginResponse{}, httpedge.NewError(http.StatusForbidden, "session_limit_reached", "maximum active sessions reached")
 		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "authentication failed")
+			return LoginResponse{}, httpedge.InternalError("authentication failed")
 		}
-		return
 	}
 
-	writeJSON(w, http.StatusOK, LoginResponse{
+	return LoginResponse{
 		AccessToken: rawToken,
 		TokenType:   "Bearer",
 		SessionID:   principal.SessionID,
 		User:        principal.User,
-	})
+	}, nil
 }
 
-func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if err := h.identity.RevokeSession(r.Context(), principal.SessionID); err != nil {
-		if errors.Is(err, identity.ErrNotFound) {
-			h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, principal.SessionID)
-			h.events.revokeSession(principal.SessionID, "logout")
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to revoke session")
-		return
+func (h *Handler) handleLogout(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (httpedge.NoBody, error) {
+	if err := h.identity.RevokeSession(r.Context(), principal.SessionID); err != nil && !errors.Is(err, identity.ErrNotFound) {
+		return httpedge.NoBody{}, httpedge.InternalError("failed to revoke session")
 	}
 	h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, principal.SessionID)
 	h.events.revokeSession(principal.SessionID, "logout")
-	w.WriteHeader(http.StatusNoContent)
+	return httpedge.NoBody{}, nil
 }
 
-func (h *Handler) handleMe(w http.ResponseWriter, _ *http.Request, principal identity.Principal) {
-	writeJSON(w, http.StatusOK, MeResponse{
+func (h *Handler) handleMe(_ http.ResponseWriter, _ *http.Request, principal identity.Principal, _ httpedge.NoBody) (MeResponse, error) {
+	return MeResponse{
 		SessionID:  principal.SessionID,
 		Protocol:   principal.Protocol,
 		ClientName: principal.ClientName,
 		DeviceID:   principal.DeviceID,
 		User:       principal.User,
-	})
+	}, nil
 }
 
 // ChangePasswordRequest carries credentials for POST /api/v1/auth/me/password.
@@ -137,26 +127,19 @@ type UserSessionsResponse struct {
 	Sessions         []UserSessionItem `json:"sessions"`
 }
 
-func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	var req ChangePasswordRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid password payload")
-		return
-	}
+func (h *Handler) handleChangeOwnPassword(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req ChangePasswordRequest) (LoginResponse, error) {
 	if req.CurrentPassword == "" || len(req.NewPassword) < 8 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "current_password is required and new_password must be at least 8 characters")
-		return
+		return LoginResponse{}, httpedge.BadRequest("current_password is required and new_password must be at least 8 characters")
 	}
 	if err := h.identity.ChangeOwnPassword(r.Context(), principal.User.ID, req.CurrentPassword, req.NewPassword); err != nil {
 		switch {
 		case errors.Is(err, identity.ErrUnauthorized):
-			writeError(w, http.StatusUnauthorized, "invalid_password", "current password is incorrect")
+			return LoginResponse{}, httpedge.NewError(http.StatusUnauthorized, "invalid_password", "current password is incorrect")
 		case errors.Is(err, identity.ErrDisabled):
-			writeError(w, http.StatusForbidden, "user_disabled", "user account is disabled")
+			return LoginResponse{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
 		default:
-			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return LoginResponse{}, httpedge.BadRequest(err.Error())
 		}
-		return
 	}
 	// Mint a fresh replacement session for this device while all prior sessions stay revoked.
 	rawToken, nextPrincipal, err := h.identity.Authenticate(
@@ -169,53 +152,44 @@ func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request
 		h.sessionTTL,
 	)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "password updated, but failed to issue replacement session")
-		return
+		return LoginResponse{}, httpedge.InternalError("password updated, but failed to issue replacement session")
 	}
-	writeJSON(w, http.StatusOK, LoginResponse{
+	return LoginResponse{
 		AccessToken: rawToken,
 		TokenType:   "Bearer",
 		SessionID:   nextPrincipal.SessionID,
 		User:        nextPrincipal.User,
-	})
+	}, nil
 }
 
-func (h *Handler) handleUpdateOwnPreferences(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	var req UpdatePreferencesRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid preferences payload")
-		return
-	}
+func (h *Handler) handleUpdateOwnPreferences(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req UpdatePreferencesRequest) (MeResponse, error) {
 	if req.UIPrefs == nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "ui_prefs object is required")
-		return
+		return MeResponse{}, httpedge.BadRequest("ui_prefs object is required")
 	}
 	updated, err := h.identity.UpdateOwnPreferences(r.Context(), principal.User.ID, req.UIPrefs)
 	if err != nil {
 		switch {
 		case errors.Is(err, identity.ErrDisabled):
-			writeError(w, http.StatusForbidden, "user_disabled", "user account is disabled")
+			return MeResponse{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
 		case errors.Is(err, identity.ErrNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "user not found")
+			return MeResponse{}, httpedge.NotFound("user not found")
 		default:
-			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return MeResponse{}, httpedge.BadRequest(err.Error())
 		}
-		return
 	}
-	writeJSON(w, http.StatusOK, MeResponse{
+	return MeResponse{
 		SessionID:  principal.SessionID,
 		Protocol:   principal.Protocol,
 		ClientName: principal.ClientName,
 		DeviceID:   principal.DeviceID,
 		User:       updated,
-	})
+	}, nil
 }
 
-func (h *Handler) handleListOwnSessions(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleListOwnSessions(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (UserSessionsResponse, error) {
 	sessions, err := h.identity.ListUserSessions(r.Context(), principal.User.ID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list user sessions")
-		return
+		return UserSessionsResponse{}, httpedge.InternalError("failed to list user sessions")
 	}
 	out := make([]UserSessionItem, 0, len(sessions))
 	for _, s := range sessions {
@@ -230,27 +204,24 @@ func (h *Handler) handleListOwnSessions(w http.ResponseWriter, r *http.Request, 
 			IsCurrent:  s.ID == principal.SessionID,
 		})
 	}
-	writeJSON(w, http.StatusOK, UserSessionsResponse{
+	return UserSessionsResponse{
 		CurrentSessionID: principal.SessionID,
 		Sessions:         out,
-	})
+	}, nil
 }
 
-func (h *Handler) handleRevokeOwnSession(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	sessionID, ok := parsePositiveID(r.PathValue("sessionId"))
+func (h *Handler) handleRevokeOwnSession(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (httpedge.NoBody, error) {
+	sessionID, ok := httpedge.ParsePositiveID(r.PathValue("sessionId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid sessionId")
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid sessionId")
 	}
 	if err := h.identity.RevokeOwnSession(r.Context(), principal.User.ID, sessionID); err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "session not found")
-			return
+			return httpedge.NoBody{}, httpedge.NotFound("session not found")
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to revoke session")
-		return
+		return httpedge.NoBody{}, httpedge.InternalError("failed to revoke session")
 	}
 	h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, sessionID)
 	h.events.revokeSession(sessionID, "session_revoked")
-	w.WriteHeader(http.StatusNoContent)
+	return httpedge.NoBody{}, nil
 }

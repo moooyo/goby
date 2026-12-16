@@ -96,6 +96,29 @@ func newSyntheticStreamRunner(maxSeg int, emitDelay time.Duration) *syntheticStr
 	}
 }
 
+type gatedBlockerRunner struct {
+	inner          BackendRunner
+	blockerAssetID int64
+	holdAfterSeg   int
+	releaseCh      <-chan struct{}
+}
+
+func (g *gatedBlockerRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	return g.inner.RunStreamFrames(ctx, req, func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error {
+		if err := emitPart(segIndex, hdr, payload, isFinal); err != nil {
+			return err
+		}
+		if req.AssetID == g.blockerAssetID && isFinal && segIndex == g.holdAfterSeg {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-g.releaseCh:
+			}
+		}
+		return nil
+	})
+}
+
 func (r *syntheticStreamRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
 	emit := func(segIndex int, data []byte) error {
 		return emitPart(segIndex, mediaframe.Header{}, data, true)
@@ -525,7 +548,19 @@ func TestSchedulerColdStartInitAndSeg0NoSelfPreemption(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRingStore: %v", err)
 		}
-		runner := newSyntheticStreamRunner(20, 15*time.Millisecond)
+		baseRunner := newSyntheticStreamRunner(20, 2*time.Millisecond)
+		// Hold blocker session 900's slot deterministically after seg 0 until
+		// ReleaseSession(900) cancels its stream, eliminating timing flakes on
+		// fast multi-core hosts.
+		blockerHold := make(chan struct{})
+		runner := &gatedBlockerRunner{
+			inner:          baseRunner,
+			blockerAssetID: 900,
+			holdAfterSeg:   0,
+			releaseCh:      blockerHold,
+		}
+		defer close(blockerHold)
+
 		sched, err := NewScheduler(runner, cache, SchedulerConfig{
 			MaxPoolSlots:      1,
 			QueueTimeout:      2 * time.Second,
@@ -537,9 +572,21 @@ func TestSchedulerColdStartInitAndSeg0NoSelfPreemption(t *testing.T) {
 		}
 		defer sched.Close()
 
-		// Occupy the single slot briefly with another session so cold-start request A
+		waitCond := func(label string, pred func() bool) {
+			t.Helper()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if pred() {
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for %s (stats=%+v)", label, sched.Stats())
+		}
+
+		// Occupy the single slot with session 900 so cold-start request A
 		// stays in acquireSlot (sess.stream == nil, sess.pendingCount == 1) when
-		// request B arrives for the same session.
+		// request B and C arrive for the same session.
 		if _, err := sched.FetchSegment(ctx, SegmentRequest{
 			SessionID:      900,
 			AssetID:        900,
@@ -553,7 +600,8 @@ func TestSchedulerColdStartInitAndSeg0NoSelfPreemption(t *testing.T) {
 			t.Fatalf("blocker session: %v", err)
 		}
 
-		startsBefore := runner.starts.Load()
+		startsBefore := baseRunner.starts.Load()
+		coalescedBefore := sched.Stats().CoalescedWaits
 		type fetchRes struct {
 			data []byte
 			err  error
@@ -579,8 +627,10 @@ func TestSchedulerColdStartInitAndSeg0NoSelfPreemption(t *testing.T) {
 			initCh <- fetchRes{data: d, err: e}
 		}()
 
-		// Let init.mp4 enter pending state before firing seg/0.m4s and seg/1.m4s.
-		time.Sleep(15 * time.Millisecond)
+		// Deterministically wait until init.mp4 is queued waiting for the slot.
+		waitCond("init.mp4 foreground waiter", func() bool {
+			return sched.Stats().ForegroundWaiters == 1
+		})
 
 		go func() {
 			r := baseReq
@@ -595,8 +645,11 @@ func TestSchedulerColdStartInitAndSeg0NoSelfPreemption(t *testing.T) {
 			seg1Ch <- fetchRes{data: d, err: e}
 		}()
 
-		// Give seg/0 and seg/1 time to coalesce onto init's pendingStartCh, then free the slot.
-		time.Sleep(25 * time.Millisecond)
+		// Deterministically wait until BOTH seg/0 and seg/1 have coalesced onto
+		// init.mp4's pendingProducer before freeing the blocker slot.
+		waitCond("seg/0 and seg/1 coalesced onto pending init", func() bool {
+			return sched.Stats().CoalescedWaits >= coalescedBefore+2
+		})
 		sched.ReleaseSession(900)
 
 		initRes := <-initCh
@@ -613,7 +666,7 @@ func TestSchedulerColdStartInitAndSeg0NoSelfPreemption(t *testing.T) {
 			t.Fatalf("seg/1.m4s failed: data=%q err=%v", string(seg1Res.data), seg1Res.err)
 		}
 
-		if delta := runner.starts.Load() - startsBefore; delta != 1 {
+		if delta := baseRunner.starts.Load() - startsBefore; delta != 1 {
 			t.Fatalf("expected exactly 1 stream start for concurrent init+seg0+seg1, got %d", delta)
 		}
 		stats := sched.Stats()

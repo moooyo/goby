@@ -13,25 +13,9 @@ import (
 )
 
 type batchModeContextKey struct{}
-type seekHandoffContextKey struct{}
 
 func withBatchModeRecorder(ctx context.Context, rec *atomic.Int32) context.Context {
 	return context.WithValue(ctx, batchModeContextKey{}, rec)
-}
-
-func withSeekHandoff(ctx context.Context, h *gpupool.SeekHandoff) context.Context {
-	if h == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, seekHandoffContextKey{}, h)
-}
-
-func seekHandoffFromContext(ctx context.Context) *gpupool.SeekHandoff {
-	if ctx == nil {
-		return nil
-	}
-	h, _ := ctx.Value(seekHandoffContextKey{}).(*gpupool.SeekHandoff)
-	return h
 }
 
 func setActiveBatchSize(ctx context.Context, batchSize int) {
@@ -145,10 +129,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 	if b := s.effectiveBatchSize(req); b > 0 {
 		st.batchSize.Store(int32(b))
 	}
-	handoff := st.seekHandoff
-	st.seekHandoff = nil
-	defer handoff.Cancel()
-	runCtx := withSeekHandoff(withBatchModeRecorder(st.ctx, &st.batchSize), handoff)
+	runCtx := withBatchModeRecorder(st.ctx, &st.batchSize)
 
 	recordedBatch := false
 	emitArenaPart := func(segIdx int, part StreamPart, isFinal bool) error {
@@ -316,12 +297,24 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 	}
 
 	var runErr error
-	if ar, ok := s.runner.(ArenaBackendRunner); ok {
-		runErr = ar.RunStreamArenaFrames(runCtx, req, emitArenaPart)
+	if pr, ok := s.runner.(PinnedArenaBackendRunner); ok {
+		inHandle := st.pinnedHandle
+		st.pinnedHandle = nil
+		var retained *gpupool.Handle
+		retained, runErr = pr.RunStreamWithHandle(runCtx, req, inHandle, emitArenaPart)
+		st.pinnedHandle = retained
 	} else {
-		runErr = s.runner.RunStreamFrames(runCtx, req, func(segIdx int, hdr mediaframe.Header, chunk []byte, isFinal bool) error {
-			return emitArenaPart(segIdx, StreamPart{Header: hdr, Data: chunk}, isFinal)
-		})
+		if st.pinnedHandle != nil {
+			st.pinnedHandle.Release()
+			st.pinnedHandle = nil
+		}
+		if ar, ok := s.runner.(ArenaBackendRunner); ok {
+			runErr = ar.RunStreamArenaFrames(runCtx, req, emitArenaPart)
+		} else {
+			runErr = s.runner.RunStreamFrames(runCtx, req, func(segIdx int, hdr mediaframe.Header, chunk []byte, isFinal bool) error {
+				return emitArenaPart(segIdx, StreamPart{Header: hdr, Data: chunk}, isFinal)
+			})
+		}
 	}
 	if errors.Is(runErr, errBatchComplete) {
 		return nil
@@ -384,6 +377,10 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	}
 	st.cancel()
 
+	retainedHandle := st.pinnedHandle
+	st.pinnedHandle = nil
+	var handlesToRelease []*gpupool.Handle
+
 	// Detach stream and release capacity exactly once AFTER executor exit and
 	// BEFORE closing st.done so waiters observe updated slot ownership.
 	s.mu.Lock()
@@ -402,6 +399,13 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	}
 	if st.holdsAudioSlot {
 		st.holdsAudioSlot = false
+		if owner != nil && retainSlot && !s.closed && owner.pendingCount > 0 && retainedHandle != nil && retainedHandle.Alive() {
+			if owner.pinnedHandle != nil {
+				handlesToRelease = append(handlesToRelease, owner.pinnedHandle)
+			}
+			owner.pinnedHandle = retainedHandle
+			retainedHandle = nil
+		}
 		s.releaseAudioSlot()
 	}
 	if st.holdsSlot {
@@ -410,14 +414,30 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 		st.holdsBgSlot = false
 		if owner != nil && retainSlot && !s.closed && owner.pendingCount > 0 && !owner.holdsSlot && !isBg && !s.shouldYieldReusedSlotLocked() {
 			owner.holdsSlot = true
+			if retainedHandle != nil && retainedHandle.Alive() {
+				if owner.pinnedHandle != nil {
+					handlesToRelease = append(handlesToRelease, owner.pinnedHandle)
+				}
+				owner.pinnedHandle = retainedHandle
+				retainedHandle = nil
+			}
 		} else {
 			s.releaseSlotWithAffinityLocked(isBg, st.warmStreamKey)
 		}
 	}
 	if owner != nil {
-		s.maybeReleaseSlotLocked(owner)
+		if h := s.maybeReleaseSlotLocked(owner); h != nil {
+			handlesToRelease = append(handlesToRelease, h)
+		}
 	}
 	s.mu.Unlock()
+
+	if retainedHandle != nil {
+		retainedHandle.Release()
+	}
+	for _, h := range handlesToRelease {
+		h.Release()
+	}
 
 	close(st.done)
 }
@@ -1046,10 +1066,16 @@ func (s *Scheduler) waitBusyBackoff(
 
 // maybeReleaseSlotLocked returns the session's compute slot to the fair slot
 // arbiter once neither an active stream nor any pending seek/start goroutine
-// remains, and removes the session entry once any draining teardownStream and
-// active subscriptions have also exited. Caller must hold s.mu.
-func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) {
+// remains, removes the session entry once any draining teardownStream and
+// active subscriptions have also exited, and returns any pinned helper handle
+// that the caller must Release() after unlocking s.mu. Caller must hold s.mu.
+func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) *gpupool.Handle {
+	var releasedHandle *gpupool.Handle
 	if sess.stream == nil && sess.pendingCount == 0 {
+		if sess.pinnedHandle != nil {
+			releasedHandle = sess.pinnedHandle
+			sess.pinnedHandle = nil
+		}
 		if sess.holdsSlot {
 			sess.holdsSlot = false
 			s.releaseSlotLocked(false)
@@ -1061,4 +1087,5 @@ func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) {
 			}
 		}
 	}
+	return releasedHandle
 }

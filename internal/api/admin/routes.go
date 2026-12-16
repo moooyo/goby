@@ -28,6 +28,9 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Version:     "1.0.0",
 		Description: "Administrative control plane (/admin/v1) and liveness/readiness probe (/healthz).",
 	})
+	reg.SetAuthenticator(h.authenticator())
+	reg.SetErrorMapper(mapAdminError)
+	reg.SetAuditor(h.audit)
 
 	// Canonical schema name overrides matching adminV1Types.ts.
 	reg.RenameType(playback.DecisionSummary{}, "PlaybackDecisionSummary")
@@ -41,10 +44,7 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 	reg.RenameType(webhookPathRef{}, "WebhookPathRef")
 	reg.RenameType(webhookFileRef{}, "WebhookFileRef")
 
-	// Inline enum declarations matching adminV1Types.ts.
-	reg.RegisterEnum(identity.Role(""), "", "admin", "user")
-	reg.RegisterEnum(jobs.JobState(""), "", "queued", "running", "done", "failed")
-
+	// Inline enum declarations matching adminV1Types.ts (driven by typed Go enum fields).
 	libraryKinds := []string{"movie", "tv", "music", "mixed"}
 	orderingSchemes := []string{"aired", "dvd", "absolute", "custom"}
 	canonicalKinds := []string{"movie", "series", "season", "episode", "album", "track", "other"}
@@ -53,15 +53,15 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 	diagCategories := []string{"unmatched", "missing_artwork", "probe_failed", "probe_pending", "missing_files", "duplicates"}
 	reprobeScopes := []string{"failed", "pending", "all"}
 
+	reg.RegisterEnum(identity.Role(""), "", "admin", "user")
+	reg.RegisterEnum(jobs.JobState(""), "", "queued", "running", "done", "failed")
+	reg.RegisterEnum(catalog.LibraryKind(""), "", libraryKinds...)
+	reg.RegisterEnum(catalog.OrderingScheme(""), "", orderingSchemes...)
+
 	reg.RegisterFieldOverride(identity.User{}, "max_parental_rating", httpedge.FieldOverride{Nullable: true})
 	reg.RegisterFieldOverride(identity.User{}, "auth_gen", httpedge.FieldOverride{Optional: true})
 	reg.RegisterFieldOverride(CreateUserRequest{}, "max_parental_rating", httpedge.FieldOverride{Nullable: true})
 	reg.RegisterFieldOverride(UpdatePolicyRequest{}, "max_parental_rating", httpedge.FieldOverride{Nullable: true})
-	reg.RegisterFieldOverride(InitializeSetupRequest{}, "library_kind", httpedge.FieldOverride{Enum: libraryKinds})
-	reg.RegisterFieldOverride(LibrarySummary{}, "kind", httpedge.FieldOverride{Enum: libraryKinds})
-	reg.RegisterFieldOverride(LibrarySummary{}, "default_ordering_scheme", httpedge.FieldOverride{Enum: orderingSchemes})
-	reg.RegisterFieldOverride(CreateLibraryInput{}, "kind", httpedge.FieldOverride{Enum: libraryKinds})
-	reg.RegisterFieldOverride(UpdateLibraryInput{}, "default_ordering_scheme", httpedge.FieldOverride{Enum: orderingSchemes})
 	reg.RegisterFieldOverride(ScanLibraryRequest{}, "prefix", httpedge.FieldOverride{Description: "Optional relative subdirectory prefix within the library to scan incrementally."})
 	reg.RegisterFieldOverride(playstate.ActiveStream{}, "state", httpedge.FieldOverride{Enum: []string{"planned", "presenting", "paused", "seeking", "recovering", "terminal"}})
 	reg.RegisterFieldOverride(playstate.ActiveStream{}, "tier", httpedge.FieldOverride{Enum: []string{"direct_play", "cmaf_remux", "demuxed_hybrid", "window_transcode", "transcode"}})
@@ -89,7 +89,7 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: HealthResponse{}}},
 	}, h.handleHealthz)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleJSON(reg, httpedge.OpMeta{
 		OperationID: "getSetupStatus",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/setup/status",
@@ -99,15 +99,16 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: SetupStatusResponse{}}},
 	}, h.handleSetupStatus)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID:   "initializeSetup",
-		Method:        http.MethodPost,
-		Path:          "/admin/v1/setup/initialize",
-		Summary:       "Create the first administrator (and optional initial library) on a fresh instance",
-		Tags:          []string{"Setup"},
-		Auth:          httpedge.AuthPublic,
-		RequestBody:   InitializeSetupRequest{},
-		SuccessStatus: http.StatusCreated,
+	httpedge.HandleJSON(reg, httpedge.OpMeta{
+		OperationID:        "initializeSetup",
+		Method:             http.MethodPost,
+		Path:               "/admin/v1/setup/initialize",
+		Summary:            "Create the first administrator (and optional initial library) on a fresh instance",
+		Tags:               []string{"Setup"},
+		Auth:               httpedge.AuthPublic,
+		DecodeErrorMessage: "invalid setup payload",
+		RequestBody:        InitializeSetupRequest{},
+		SuccessStatus:      http.StatusCreated,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusCreated, Body: InitializeSetupResponse{}},
 			{Status: http.StatusConflict, Body: httpedge.ErrorEnvelope{}},
@@ -115,7 +116,7 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 	}, h.handleSetupInitialize)
 
 	// Library management
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listLibraries",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/libraries",
@@ -123,67 +124,74 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Tags:        []string{"Libraries"},
 		Auth:        httpedge.AuthAdmin,
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: LibrariesResponse{}}},
-	}, h.requireAdmin(h.handleListLibraries))
+	}, h.handleListLibraries)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID:   "createLibrary",
-		Method:        http.MethodPost,
-		Path:          "/admin/v1/libraries",
-		Summary:       "Create a read-only media library",
-		Tags:          []string{"Libraries"},
-		Auth:          httpedge.AuthAdmin,
-		RequestBody:   CreateLibraryInput{},
-		SuccessStatus: http.StatusCreated,
-		Responses:     []httpedge.ResponseSpec{{Status: http.StatusCreated, Body: LibrarySummary{}}},
-	}, h.requireAdmin(h.handleCreateLibrary))
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "createLibrary",
+		Method:             http.MethodPost,
+		Path:               "/admin/v1/libraries",
+		Summary:            "Create a read-only media library",
+		Tags:               []string{"Libraries"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "library.create",
+		DecodeErrorMessage: "invalid library payload",
+		RequestBody:        CreateLibraryInput{},
+		SuccessStatus:      http.StatusCreated,
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusCreated, Body: LibrarySummary{}}},
+	}, h.handleCreateLibrary)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "updateLibrary",
-		Method:      http.MethodPatch,
-		Path:        "/admin/v1/libraries/{libraryId}",
-		Summary:     "Rename a media library or update its default ordering scheme",
-		Tags:        []string{"Libraries"},
-		Auth:        httpedge.AuthAdmin,
-		PathParams:  []httpedge.ParamSpec{idParam("libraryId")},
-		RequestBody: UpdateLibraryInput{},
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "updateLibrary",
+		Method:             http.MethodPatch,
+		Path:               "/admin/v1/libraries/{libraryId}",
+		Summary:            "Rename a media library or update its default ordering scheme",
+		Tags:               []string{"Libraries"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "library.update",
+		DecodeErrorMessage: "invalid library update payload",
+		PathParams:         []httpedge.ParamSpec{idParam("libraryId")},
+		RequestBody:        UpdateLibraryInput{},
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: LibrarySummary{}},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusConflict, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleUpdateLibrary))
+	}, h.handleUpdateLibrary)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:   "deleteLibrary",
 		Method:        http.MethodDelete,
 		Path:          "/admin/v1/libraries/{libraryId}",
 		Summary:       "Delete a media library and evict its CQRS shard across the cluster",
 		Tags:          []string{"Libraries"},
 		Auth:          httpedge.AuthAdmin,
+		AuditAction:   "library.delete",
 		PathParams:    []httpedge.ParamSpec{idParam("libraryId")},
 		SuccessStatus: http.StatusNoContent,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusNoContent},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleDeleteLibrary))
+	}, h.handleDeleteLibrary)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:         "enqueueLibraryScan",
 		Method:              http.MethodPost,
 		Path:                "/admin/v1/libraries/{libraryId}/scan",
 		Summary:             "Enqueue a deduplicated distributed library scan job (full library or targeted prefix)",
 		Tags:                []string{"Libraries"},
 		Auth:                httpedge.AuthAdmin,
+		AuditAction:         "library.scan",
+		DecodeErrorMessage:  "invalid scan request payload",
 		PathParams:          []httpedge.ParamSpec{idParam("libraryId")},
 		RequestBody:         ScanLibraryRequest{},
 		RequestBodyOptional: true,
 		SuccessStatus:       http.StatusAccepted,
 		Responses:           []httpedge.ResponseSpec{{Status: http.StatusAccepted, Body: ScanLibraryResponse{}}},
-	}, h.requireAdmin(h.handleEnqueueLibraryScan))
+	}, h.handleEnqueueLibraryScan)
 
 	// Jobs
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listJobs",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/jobs",
@@ -196,10 +204,10 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			{Name: "kind", Type: "string"},
 		},
 		Responses: []httpedge.ResponseSpec{{Status: http.StatusOK, Body: JobsResponse{}}},
-	}, h.requireAdmin(h.handleListJobs))
+	}, h.handleListJobs)
 
 	// User RBAC & Session management
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listUsers",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/users",
@@ -217,76 +225,84 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			{Status: http.StatusOK, Body: UsersResponse{}},
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleListUsers))
+	}, h.handleListUsers)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID:   "createUser",
-		Method:        http.MethodPost,
-		Path:          "/admin/v1/users",
-		Summary:       "Create a managed user with normalized RBAC settings",
-		Tags:          []string{"Users"},
-		Auth:          httpedge.AuthAdmin,
-		RequestBody:   CreateUserRequest{},
-		SuccessStatus: http.StatusCreated,
-		Responses:     []httpedge.ResponseSpec{{Status: http.StatusCreated, Body: identity.User{}}},
-	}, h.requireAdmin(h.handleCreateUser))
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "createUser",
+		Method:             http.MethodPost,
+		Path:               "/admin/v1/users",
+		Summary:            "Create a managed user with normalized RBAC settings",
+		Tags:               []string{"Users"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "user.create",
+		DecodeErrorMessage: "invalid create user payload",
+		RequestBody:        CreateUserRequest{},
+		SuccessStatus:      http.StatusCreated,
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusCreated, Body: identity.User{}}},
+	}, h.handleCreateUser)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "updateUserPolicy",
-		Method:      http.MethodPatch,
-		Path:        "/admin/v1/users/{userId}/policy",
-		Summary:     "Update normalized RBAC policy and bump policy_version",
-		Tags:        []string{"Users"},
-		Auth:        httpedge.AuthAdmin,
-		PathParams:  []httpedge.ParamSpec{idParam("userId")},
-		RequestBody: UpdatePolicyRequest{},
-		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: identity.User{}}},
-	}, h.requireAdmin(h.handleUpdateUserPolicy))
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "updateUserPolicy",
+		Method:             http.MethodPatch,
+		Path:               "/admin/v1/users/{userId}/policy",
+		Summary:            "Update normalized RBAC policy and bump policy_version",
+		Tags:               []string{"Users"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "user.update_policy",
+		DecodeErrorMessage: "invalid policy update payload",
+		PathParams:         []httpedge.ParamSpec{idParam("userId")},
+		RequestBody:        UpdatePolicyRequest{},
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusOK, Body: identity.User{}}},
+	}, h.handleUpdateUserPolicy)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:   "disableUser",
 		Method:        http.MethodPost,
 		Path:          "/admin/v1/users/{userId}/disable",
 		Summary:       "Disable user and broadcast immediate cross-node ticket revocation",
 		Tags:          []string{"Users"},
 		Auth:          httpedge.AuthAdmin,
+		AuditAction:   "user.disable",
 		PathParams:    []httpedge.ParamSpec{idParam("userId")},
 		SuccessStatus: http.StatusNoContent,
 		Responses:     []httpedge.ResponseSpec{{Status: http.StatusNoContent}},
-	}, h.requireAdmin(h.handleDisableUser))
+	}, h.handleDisableUser)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:   "enableUser",
 		Method:        http.MethodPost,
 		Path:          "/admin/v1/users/{userId}/enable",
 		Summary:       "Re-enable a disabled user account and clear local user-scoped revocation block",
 		Tags:          []string{"Users"},
 		Auth:          httpedge.AuthAdmin,
+		AuditAction:   "user.enable",
 		PathParams:    []httpedge.ParamSpec{idParam("userId")},
 		SuccessStatus: http.StatusNoContent,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusNoContent},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleEnableUser))
+	}, h.handleEnableUser)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID:   "resetUserPassword",
-		Method:        http.MethodPost,
-		Path:          "/admin/v1/users/{userId}/password",
-		Summary:       "Reset a user's password with bcrypt and revoke all existing active sessions",
-		Tags:          []string{"Users"},
-		Auth:          httpedge.AuthAdmin,
-		PathParams:    []httpedge.ParamSpec{idParam("userId")},
-		RequestBody:   ResetPasswordRequest{},
-		SuccessStatus: http.StatusNoContent,
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "resetUserPassword",
+		Method:             http.MethodPost,
+		Path:               "/admin/v1/users/{userId}/password",
+		Summary:            "Reset a user's password with bcrypt and revoke all existing active sessions",
+		Tags:               []string{"Users"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "user.reset_password",
+		DecodeErrorMessage: "invalid password reset payload",
+		PathParams:         []httpedge.ParamSpec{idParam("userId")},
+		RequestBody:        ResetPasswordRequest{},
+		SuccessStatus:      http.StatusNoContent,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusNoContent},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleResetUserPassword))
+	}, h.handleResetUserPassword)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listUserSessions",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/users/{userId}/sessions",
@@ -298,22 +314,23 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			{Status: http.StatusOK, Body: UserSessionsResponse{}},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleListUserSessions))
+	}, h.handleListUserSessions)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:   "revokeSession",
 		Method:        http.MethodDelete,
 		Path:          "/admin/v1/sessions/{sessionId}",
 		Summary:       "Revoke a single auth session and broadcast revocation",
 		Tags:          []string{"Users"},
 		Auth:          httpedge.AuthAdmin,
+		AuditAction:   "session.revoke",
 		PathParams:    []httpedge.ParamSpec{idParam("sessionId")},
 		SuccessStatus: http.StatusNoContent,
 		Responses:     []httpedge.ResponseSpec{{Status: http.StatusNoContent}},
-	}, h.requireAdmin(h.handleRevokeSession))
+	}, h.handleRevokeSession)
 
 	// Playback observation
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listActivePlayback",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/playback/active",
@@ -321,21 +338,22 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Tags:        []string{"Playback"},
 		Auth:        httpedge.AuthAdmin,
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: ActivePlaybackResponse{}}},
-	}, h.requireAdmin(h.handleActivePlayback))
+	}, h.handleActivePlayback)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:   "stopActivePlaybackSession",
 		Method:        http.MethodPost,
 		Path:          "/admin/v1/playback/active/{sessionId}/stop",
 		Summary:       "Cancel transcode scheduler work and clear an active playback stream by session ID",
 		Tags:          []string{"Playback"},
 		Auth:          httpedge.AuthAdmin,
+		AuditAction:   "playback.stop",
 		PathParams:    []httpedge.ParamSpec{idParam("sessionId")},
 		SuccessStatus: http.StatusNoContent,
 		Responses:     []httpedge.ResponseSpec{{Status: http.StatusNoContent}},
-	}, h.requireAdmin(h.handleStopActivePlayback))
+	}, h.handleStopActivePlayback)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getPlaybackDiagnostics",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/playback/diagnostics",
@@ -344,10 +362,10 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Auth:        httpedge.AuthAdmin,
 		QueryParams: []httpedge.ParamSpec{{Name: "limit", Type: "integer"}},
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: PlaybackDiagnosticsResponse{}}},
-	}, h.requireAdmin(h.handlePlaybackDiagnostics))
+	}, h.handlePlaybackDiagnostics)
 
 	// Canonical metadata editing, locking, provider search/re-identification, and codec import
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listMetadataProviders",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/metadata/providers",
@@ -355,9 +373,9 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Tags:        []string{"Metadata"},
 		Auth:        httpedge.AuthAdmin,
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MetadataProvidersResponse{}}},
-	}, h.requireAdmin(h.handleListMetadataProviders))
+	}, h.handleListMetadataProviders)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "searchMetadataCandidates",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/metadata/search",
@@ -375,9 +393,9 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			{Status: http.StatusOK, Body: MetadataSearchResponse{}},
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleSearchMetadata))
+	}, h.handleSearchMetadata)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getItemMetadata",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/items/{itemId}/metadata",
@@ -386,71 +404,79 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Auth:        httpedge.AuthAdmin,
 		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MetadataDocument{}}},
-	}, h.requireAdmin(h.handleGetMetadata))
+	}, h.handleGetMetadata)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "updateItemMetadata",
-		Method:      http.MethodPut,
-		Path:        "/admin/v1/items/{itemId}/metadata",
-		Summary:     "Manually update canonical metadata and lock edited fields",
-		Tags:        []string{"Metadata"},
-		Auth:        httpedge.AuthAdmin,
-		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
-		RequestBody: UpdateMetadataRequest{},
-		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MetadataDocument{}}},
-	}, h.requireAdmin(h.handleUpdateMetadata))
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "updateItemMetadata",
+		Method:             http.MethodPut,
+		Path:               "/admin/v1/items/{itemId}/metadata",
+		Summary:            "Manually update canonical metadata and lock edited fields",
+		Tags:               []string{"Metadata"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "metadata.update",
+		DecodeErrorMessage: "invalid metadata update payload",
+		PathParams:         []httpedge.ParamSpec{idParam("itemId")},
+		RequestBody:        UpdateMetadataRequest{},
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MetadataDocument{}}},
+	}, h.handleUpdateMetadata)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "scrapeItemMetadata",
-		Method:      http.MethodPost,
-		Path:        "/admin/v1/items/{itemId}/metadata/scrape",
-		Summary:     "Re-identify an item by fetching canonical metadata from a named provider while respecting locked_fields (unless unlock_all is true)",
-		Tags:        []string{"Metadata"},
-		Auth:        httpedge.AuthAdmin,
-		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
-		RequestBody: ScrapeMetadataRequest{},
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "scrapeItemMetadata",
+		Method:             http.MethodPost,
+		Path:               "/admin/v1/items/{itemId}/metadata/scrape",
+		Summary:            "Re-identify an item by fetching canonical metadata from a named provider while respecting locked_fields (unless unlock_all is true)",
+		Tags:               []string{"Metadata"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "metadata.scrape",
+		DecodeErrorMessage: "invalid metadata scrape payload",
+		PathParams:         []httpedge.ParamSpec{idParam("itemId")},
+		RequestBody:        ScrapeMetadataRequest{},
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: MetadataDocument{}},
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleScrapeMetadata))
+	}, h.handleScrapeMetadata)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "unlockItemMetadataFields",
-		Method:      http.MethodPost,
-		Path:        "/admin/v1/items/{itemId}/metadata/unlock",
-		Summary:     "Unlock specific locked metadata fields (or all fields when unlock_all is true) so future scrapes and imports may update them",
-		Tags:        []string{"Metadata"},
-		Auth:        httpedge.AuthAdmin,
-		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
-		RequestBody: UnlockMetadataFieldsRequest{},
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "unlockItemMetadataFields",
+		Method:             http.MethodPost,
+		Path:               "/admin/v1/items/{itemId}/metadata/unlock",
+		Summary:            "Unlock specific locked metadata fields (or all fields when unlock_all is true) so future scrapes and imports may update them",
+		Tags:               []string{"Metadata"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "metadata.unlock",
+		DecodeErrorMessage: "invalid metadata unlock payload",
+		PathParams:         []httpedge.ParamSpec{idParam("itemId")},
+		RequestBody:        UnlockMetadataFieldsRequest{},
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: MetadataDocument{}},
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleUnlockMetadataFields))
+	}, h.handleUnlockMetadataFields)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID: "importItemMetadata",
 		Method:      http.MethodPost,
 		Path:        "/admin/v1/items/{itemId}/metadata/import",
 		Summary:     "Import metadata using emby_nfo codec respecting locked_fields",
 		Tags:        []string{"Metadata"},
 		Auth:        httpedge.AuthAdmin,
+		AuditAction: "metadata.import",
 		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
 		QueryParams: []httpedge.ParamSpec{{Name: "format", Type: "string", Enum: []string{"emby_nfo"}}},
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MetadataDocument{}}},
-	}, h.requireAdmin(h.handleImportMetadata))
+	}, h.handleImportMetadata)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID: "uploadItemArtwork",
 		Method:      http.MethodPost,
 		Path:        "/admin/v1/items/{itemId}/artwork/{slot}",
 		Summary:     "Upload a custom JPEG, PNG, or WebP artwork image for an item slot and lock artwork",
 		Tags:        []string{"Metadata"},
 		Auth:        httpedge.AuthAdmin,
+		AuditAction: "metadata.artwork_upload",
 		PathParams: []httpedge.ParamSpec{
 			idParam("itemId"),
 			{Name: "slot", Type: "string", Enum: artworkSlots, Required: true},
@@ -461,15 +487,16 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusRequestEntityTooLarge, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleUploadItemArtwork))
+	}, h.handleUploadItemArtwork)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID: "deleteItemArtwork",
 		Method:      http.MethodDelete,
 		Path:        "/admin/v1/items/{itemId}/artwork/{slot}",
 		Summary:     "Remove an item's artwork slot binding and lock artwork",
 		Tags:        []string{"Metadata"},
 		Auth:        httpedge.AuthAdmin,
+		AuditAction: "metadata.artwork_delete",
 		PathParams: []httpedge.ParamSpec{
 			idParam("itemId"),
 			{Name: "slot", Type: "string", Enum: artworkSlots, Required: true},
@@ -479,75 +506,83 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleDeleteItemArtwork))
+	}, h.handleDeleteItemArtwork)
 
 	// Webhooks & Identity graph
-	reg.Handle(httpedge.OpMeta{
-		OperationID:   "webhookIngest",
-		Method:        http.MethodPost,
-		Path:          "/admin/v1/webhooks/ingest",
-		Summary:       "Trigger event-driven targeted prefix scan jobs from native or Sonarr/Radarr/Lidarr webhooks",
-		Tags:          []string{"Libraries"},
-		Auth:          httpedge.AuthAdminOrWebhookToken,
-		RequestBody:   WebhookIngestRequest{},
-		SuccessStatus: http.StatusAccepted,
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "webhookIngest",
+		Method:             http.MethodPost,
+		Path:               "/admin/v1/webhooks/ingest",
+		Summary:            "Trigger event-driven targeted prefix scan jobs from native or Sonarr/Radarr/Lidarr webhooks",
+		Tags:               []string{"Libraries"},
+		Auth:               httpedge.AuthAdminOrWebhookToken,
+		AuditAction:        "webhooks.ingest",
+		DecodeErrorMessage: "invalid webhook payload",
+		RequestBody:        WebhookIngestRequest{},
+		SuccessStatus:      http.StatusAccepted,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusAccepted, Body: WebhookIngestResponse{}},
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdminOrWebhookToken(h.handleWebhookIngest))
+	}, h.handleWebhookIngest)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "mergeCatalogItems",
-		Method:      http.MethodPost,
-		Path:        "/admin/v1/items/merge",
-		Summary:     "Transactionally merge duplicate catalog items into one target item while preserving versions, playstates, collections, and external IDs",
-		Tags:        []string{"IdentityGraph"},
-		Auth:        httpedge.AuthAdmin,
-		RequestBody: MergeItemsRequest{},
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "mergeCatalogItems",
+		Method:             http.MethodPost,
+		Path:               "/admin/v1/items/merge",
+		Summary:            "Transactionally merge duplicate catalog items into one target item while preserving versions, playstates, collections, and external IDs",
+		Tags:               []string{"IdentityGraph"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "items.merge",
+		DecodeErrorMessage: "invalid merge request payload",
+		RequestBody:        MergeItemsRequest{},
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: catalog.MergeResult{}},
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleMergeItems))
+	}, h.handleMergeItems)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "updateEdition",
-		Method:      http.MethodPut,
-		Path:        "/admin/v1/items/{itemId}/edition",
-		Summary:     "Assign a reviewed edition group or undo the last change at the expected revision",
-		Tags:        []string{"IdentityGraph"},
-		Auth:        httpedge.AuthAdmin,
-		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
-		RequestBody: EditionUpdateRequest{},
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "updateEdition",
+		Method:             http.MethodPut,
+		Path:               "/admin/v1/items/{itemId}/edition",
+		Summary:            "Assign a reviewed edition group or undo the last change at the expected revision",
+		Tags:               []string{"IdentityGraph"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "items.edition",
+		DecodeErrorMessage: "specify a version, revision and either an edition key or undo",
+		PathParams:         []httpedge.ParamSpec{idParam("itemId")},
+		RequestBody:        EditionUpdateRequest{},
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: catalog.EditionState{}},
 			{Status: http.StatusConflict, Body: httpedge.BinaryBody{}},
 		},
-	}, h.requireAdmin(h.handleEdition))
+	}, h.handleEdition)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID:   "splitCatalogItemVersion",
-		Method:        http.MethodPost,
-		Path:          "/admin/v1/items/{itemId}/split",
-		Summary:       "Transactionally split a media version into a new catalog item while preserving orderings and copying user playstates losslessly",
-		Tags:          []string{"IdentityGraph"},
-		Auth:          httpedge.AuthAdmin,
-		PathParams:    []httpedge.ParamSpec{idParam("itemId")},
-		RequestBody:   SplitVersionRequest{},
-		SuccessStatus: http.StatusCreated,
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "splitCatalogItemVersion",
+		Method:             http.MethodPost,
+		Path:               "/admin/v1/items/{itemId}/split",
+		Summary:            "Transactionally split a media version into a new catalog item while preserving orderings and copying user playstates losslessly",
+		Tags:               []string{"IdentityGraph"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "items.split",
+		DecodeErrorMessage: "invalid split request payload",
+		PathParams:         []httpedge.ParamSpec{idParam("itemId")},
+		RequestBody:        SplitVersionRequest{},
+		SuccessStatus:      http.StatusCreated,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusCreated, Body: SplitVersionResult{}},
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusConflict, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleSplitVersion))
+	}, h.handleSplitVersion)
 
 	// Media diagnostics, probe retry, online rescrape & local sidecar re-import
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getMediaDiagnostics",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/diagnostics/media",
@@ -567,15 +602,16 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusServiceUnavailable, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleMediaDiagnostics))
+	}, h.handleMediaDiagnostics)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:   "reprobeMediaAsset",
 		Method:        http.MethodPost,
 		Path:          "/admin/v1/assets/{assetId}/reprobe",
 		Summary:       "Reset an active media asset to probe_source=pending and enqueue a background Rust probe/index build job",
 		Tags:          []string{"Diagnostics"},
 		Auth:          httpedge.AuthAdmin,
+		AuditAction:   "asset.reprobe",
 		PathParams:    []httpedge.ParamSpec{idParam("assetId")},
 		SuccessStatus: http.StatusAccepted,
 		Responses: []httpedge.ResponseSpec{
@@ -584,15 +620,17 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusServiceUnavailable, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleReprobeAsset))
+	}, h.handleReprobeAsset)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:         "reprobeLibraryAssets",
 		Method:              http.MethodPost,
 		Path:                "/admin/v1/libraries/{libraryId}/reprobe",
 		Summary:             "Reset matching active assets in a library (failed, pending, or all) to probe_source=pending and enqueue Rust probe/index jobs",
 		Tags:                []string{"Diagnostics"},
 		Auth:                httpedge.AuthAdmin,
+		AuditAction:         "library.reprobe",
+		DecodeErrorMessage:  "invalid library reprobe payload",
 		PathParams:          []httpedge.ParamSpec{idParam("libraryId")},
 		QueryParams:         []httpedge.ParamSpec{{Name: "scope", Type: "string", Enum: reprobeScopes}, {Name: "limit", Type: "integer"}},
 		RequestBody:         ReprobeLibraryRequest{},
@@ -604,15 +642,16 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusServiceUnavailable, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleReprobeLibrary))
+	}, h.handleReprobeLibrary)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:   "rescrapeCatalogItem",
 		Method:        http.MethodPost,
 		Path:          "/admin/v1/items/{itemId}/rescrape",
 		Summary:       "Enqueue a background metadata_scrape job (pure online scraper, zero media storage access) for a catalog item",
 		Tags:          []string{"Diagnostics"},
 		Auth:          httpedge.AuthAdmin,
+		AuditAction:   "item.rescrape",
 		PathParams:    []httpedge.ParamSpec{idParam("itemId")},
 		SuccessStatus: http.StatusAccepted,
 		Responses: []httpedge.ResponseSpec{
@@ -621,15 +660,16 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusServiceUnavailable, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleRescrapeItem))
+	}, h.handleRescrapeItem)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:   "reimportCatalogItemSidecars",
 		Method:        http.MethodPost,
 		Path:          "/admin/v1/items/{itemId}/reimport-sidecars",
 		Summary:       "Enqueue a background sidecar_import job to explicitly re-read local sidecar metadata and artwork from media storage",
 		Tags:          []string{"Diagnostics"},
 		Auth:          httpedge.AuthAdmin,
+		AuditAction:   "item.reimport_sidecars",
 		PathParams:    []httpedge.ParamSpec{idParam("itemId")},
 		SuccessStatus: http.StatusAccepted,
 		Responses: []httpedge.ResponseSpec{
@@ -638,10 +678,10 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusServiceUnavailable, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.requireAdmin(h.handleReimportItemSidecars))
+	}, h.handleReimportItemSidecars)
 
 	// Compact OpenMetrics runtime telemetry (admin session OR static metrics scrape token)
-	reg.Handle(httpedge.OpMeta{
+	reg.HandleAuthed(httpedge.OpMeta{
 		OperationID: "getAdminMetrics",
 		Method:      http.MethodGet,
 		Path:        "/admin/v1/metrics",
@@ -651,7 +691,7 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: httpedge.TextBody{}, ContentType: "application/openmetrics-text; version=1.0.0"},
 		},
-	}, h.requireAdminOrMetricsToken(h.handleMetrics))
+	}, h.handleMetrics)
 
 	if mountPprof {
 		pprofHandler := h.newPprofHandler()
@@ -674,7 +714,7 @@ func (h *Handler) newPprofHandler() http.Handler {
 	}
 	stripped := http.StripPrefix("/admin/v1", pprofMux)
 
-	return h.requireAdminOrMetricsToken(func(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+	return h.authenticator().Wrap(httpedge.AuthAdminOrMetricsToken, "", func(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.URL.Path == "/admin/v1/debug/pprof" {
 			pprof.Index(w, r)

@@ -1,4 +1,6 @@
-package main
+//go:build e2e
+
+package e2e_test
 
 import (
 	"context"
@@ -12,10 +14,11 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 func TestWave1RealFFmpegMKVRustRemuxRawAudioAndSubtitles(t *testing.T) {
-	if findTestCPUWorkerBin() == "" {
+	if testutil.FindCPUWorkerBin() == "" {
 		t.Skip("GOBY_CPU_WORKER_BIN not set; skipping real Rust remux MKV test")
 	}
 	ffmpegBin, err := exec.LookPath("ffmpeg")
@@ -26,7 +29,7 @@ func TestWave1RealFFmpegMKVRustRemuxRawAudioAndSubtitles(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	remuxEng := startTestRustRemuxEngine(t, ctx)
+	remuxEng := testutil.StartRustRemuxEngine(t, ctx)
 
 	dir := t.TempDir()
 	srtPath := filepath.Join(dir, "subs.srt")

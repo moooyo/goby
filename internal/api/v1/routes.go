@@ -24,6 +24,8 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Version:     "1.0.0",
 		Description: "Protocol-neutral native HTTP/JSON API (/api/v1) and stateless signed MediaPlane delivery (/media/v1).",
 	})
+	reg.SetAuthenticator(httpedge.Authenticator{Identity: h.identity})
+	reg.SetErrorMapper(mapV1Error)
 
 	// Canonical schema name overrides & enum declarations matching v1Types.ts.
 	reg.RenameType(catalog.HomeResult{}, "HomeResponse")
@@ -49,16 +51,16 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 	reg.RegisterEnum(playback.SubtitleDelivery(""), "SubtitleDelivery", "none", "external", "burn_in")
 	reg.RegisterEnum(collections.Kind(""), "CollectionKind", "boxset", "playlist")
 	reg.RegisterEnum(collections.Visibility(""), "CollectionVisibility", "private", "shared", "public")
+	reg.RegisterEnum(PlaybackSelection(""), "", "auto", "version", "asset")
+	reg.RegisterEnum(PlaybackStopReason(""), "", "normal", "completed", "error", "aborted", "superseded")
+	reg.RegisterEnum(RealtimeEventType(""), "", "connected", "catalog_changed", "playstate_changed", "session_revoked", "live_sessions_changed", "jobs_changed")
+	reg.RegisterEnum(ManualMarkerKind(""), "", "intro", "credits", "recap")
 
 	reg.RegisterFieldOverride(identity.User{}, "max_parental_rating", httpedge.FieldOverride{Nullable: true})
 	reg.RegisterFieldOverride(identity.User{}, "auth_gen", httpedge.FieldOverride{Optional: true})
 	reg.RegisterFieldOverride(catalog.ItemSummary{}, "added_at_unix", httpedge.FieldOverride{Optional: true})
 	reg.RegisterFieldOverride(CapabilitiesResponse{}, "parallel_limit", httpedge.FieldOverride{Optional: true, Description: "Maximum concurrent video downloads per playback (1–4)."})
 	reg.RegisterFieldOverride(PlaybackSessionResponse{}, "parallel_limit", httpedge.FieldOverride{Optional: true, Description: "Authoritative upper bound on video concurrency for this viewing."})
-	reg.RegisterFieldOverride(CreatePlaybackSessionRequest{}, "selection", httpedge.FieldOverride{Enum: []string{"auto", "version", "asset"}})
-	reg.RegisterFieldOverride(PlaybackStopRequest{}, "reason", httpedge.FieldOverride{Enum: []string{"normal", "completed", "error", "aborted", "superseded"}})
-	reg.RegisterFieldOverride(RealtimeEvent{}, "type", httpedge.FieldOverride{Enum: []string{"connected", "catalog_changed", "playstate_changed", "session_revoked", "live_sessions_changed", "jobs_changed"}})
-	reg.RegisterFieldOverride(UpsertMarkerRequest{}, "kind", httpedge.FieldOverride{Enum: []string{"intro", "credits", "recap"}})
 	reg.RegisterSchema(RealtimeEvent{})
 
 	idParam := func(name string) httpedge.ParamSpec {
@@ -66,21 +68,22 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 	}
 
 	// Auth (native Authorization: Bearer <token>)
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "loginNative",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/auth/login",
-		Summary:     "Authenticate user and issue a protocol-neutral Bearer token",
-		Tags:        []string{"Auth"},
-		Auth:        httpedge.AuthPublic,
-		RequestBody: LoginRequest{},
+	httpedge.HandleJSON(reg, httpedge.OpMeta{
+		OperationID:        "loginNative",
+		Method:             http.MethodPost,
+		Path:               "/api/v1/auth/login",
+		Summary:            "Authenticate user and issue a protocol-neutral Bearer token",
+		Tags:               []string{"Auth"},
+		Auth:               httpedge.AuthPublic,
+		DecodeErrorMessage: "invalid login payload",
+		RequestBody:        LoginRequest{},
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: LoginResponse{}},
 			{Status: http.StatusUnauthorized, Body: httpedge.ErrorEnvelope{}},
 		},
 	}, h.handleLogin)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID:   "logoutNative",
 		Method:        http.MethodPost,
 		Path:          "/api/v1/auth/logout",
@@ -89,9 +92,9 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Auth:          httpedge.AuthBearer,
 		SuccessStatus: http.StatusNoContent,
 		Responses:     []httpedge.ResponseSpec{{Status: http.StatusNoContent}},
-	}, h.withAuth(h.handleLogout))
+	}, h.handleLogout)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getCurrentUser",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/auth/me",
@@ -99,34 +102,36 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Tags:        []string{"Auth"},
 		Auth:        httpedge.AuthBearer,
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MeResponse{}}},
-	}, h.withAuth(h.handleMe))
+	}, h.handleMe)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "changeOwnPassword",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/auth/me/password",
-		Summary:     "Verify current password, rotate user password, revoke prior sessions, and issue a fresh replacement session",
-		Tags:        []string{"Auth"},
-		Auth:        httpedge.AuthBearer,
-		RequestBody: ChangePasswordRequest{},
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:        "changeOwnPassword",
+		Method:             http.MethodPost,
+		Path:               "/api/v1/auth/me/password",
+		Summary:            "Verify current password, rotate user password, revoke prior sessions, and issue a fresh replacement session",
+		Tags:               []string{"Auth"},
+		Auth:               httpedge.AuthBearer,
+		DecodeErrorMessage: "invalid password payload",
+		RequestBody:        ChangePasswordRequest{},
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: LoginResponse{}},
 			{Status: http.StatusUnauthorized, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.withAuth(h.handleChangeOwnPassword))
+	}, h.handleChangeOwnPassword)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "updateOwnPreferences",
-		Method:      http.MethodPatch,
-		Path:        "/api/v1/auth/me/preferences",
-		Summary:     "Merge user playback and subtitle UI preferences into users.ui_prefs",
-		Tags:        []string{"Auth"},
-		Auth:        httpedge.AuthBearer,
-		RequestBody: UpdatePreferencesRequest{},
-		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MeResponse{}}},
-	}, h.withAuth(h.handleUpdateOwnPreferences))
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:        "updateOwnPreferences",
+		Method:             http.MethodPatch,
+		Path:               "/api/v1/auth/me/preferences",
+		Summary:            "Merge user playback and subtitle UI preferences into users.ui_prefs",
+		Tags:               []string{"Auth"},
+		Auth:               httpedge.AuthBearer,
+		DecodeErrorMessage: "invalid preferences payload",
+		RequestBody:        UpdatePreferencesRequest{},
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MeResponse{}}},
+	}, h.handleUpdateOwnPreferences)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listOwnSessions",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/auth/me/sessions",
@@ -134,9 +139,9 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Tags:        []string{"Auth"},
 		Auth:        httpedge.AuthBearer,
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: UserSessionsResponse{}}},
-	}, h.withAuth(h.handleListOwnSessions))
+	}, h.handleListOwnSessions)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID:   "revokeOwnSession",
 		Method:        http.MethodDelete,
 		Path:          "/api/v1/auth/me/sessions/{sessionId}",
@@ -149,17 +154,18 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 			{Status: http.StatusNoContent},
 			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.withAuth(h.handleRevokeOwnSession))
+	}, h.handleRevokeOwnSession)
 
 	// Realtime SSE state synchronization
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "subscribeRealtimeEvents",
-		Method:      http.MethodGet,
-		Path:        "/api/v1/events",
-		Summary:     "Server-Sent Events (text/event-stream) feed for RBAC-filtered catalog, playstate, and session revocation events",
-		Tags:        []string{"Events"},
-		Auth:        httpedge.AuthBearer,
-		QueryParams: []httpedge.ParamSpec{{Name: "access_token", Type: "string"}},
+	reg.HandleAuthed(httpedge.OpMeta{
+		OperationID:    "subscribeRealtimeEvents",
+		Method:         http.MethodGet,
+		Path:           "/api/v1/events",
+		Summary:        "Server-Sent Events (text/event-stream) feed for RBAC-filtered catalog, playstate, and session revocation events",
+		Tags:           []string{"Events"},
+		Auth:           httpedge.AuthBearer,
+		AuthQueryParam: "access_token",
+		QueryParams:    []httpedge.ParamSpec{{Name: "access_token", Type: "string"}},
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: httpedge.BinaryBody{}, ContentType: "text/event-stream"},
 			{Status: http.StatusUnauthorized, Body: httpedge.ErrorEnvelope{}},
@@ -168,7 +174,7 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 	}, h.handleEvents)
 
 	// Catalog & Search
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getHome",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/home",
@@ -177,9 +183,9 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Auth:        httpedge.AuthBearer,
 		QueryParams: []httpedge.ParamSpec{{Name: "limit", Type: "integer"}},
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: catalog.HomeResult{}}},
-	}, h.withAuth(h.handleHome))
+	}, h.handleHome)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "browseLibrary",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/libraries/{libraryId}/items",
@@ -214,9 +220,9 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusForbidden, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.withAuth(h.handleLibraryItems))
+	}, h.handleLibraryItems)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listSeriesSeasons",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/series/{seriesId}/seasons",
@@ -225,9 +231,9 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Auth:        httpedge.AuthBearer,
 		PathParams:  []httpedge.ParamSpec{idParam("seriesId")},
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: ItemListResponse{}}},
-	}, h.withAuth(h.handleSeriesSeasons))
+	}, h.handleSeriesSeasons)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listSeriesEpisodes",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/series/{seriesId}/episodes",
@@ -237,9 +243,9 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		PathParams:  []httpedge.ParamSpec{idParam("seriesId")},
 		QueryParams: []httpedge.ParamSpec{{Name: "season_id", Type: "integer", Format: "int64"}},
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: ItemListResponse{}}},
-	}, h.withAuth(h.handleSeriesEpisodes))
+	}, h.handleSeriesEpisodes)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getItemDetail",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/items/{itemId}",
@@ -248,9 +254,9 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Auth:        httpedge.AuthBearer,
 		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: catalog.ItemDetail{}}},
-	}, h.withAuth(h.handleGetItem))
+	}, h.handleGetItem)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getItemDownloadUrl",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/items/{itemId}/download",
@@ -266,24 +272,25 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 			{Status: http.StatusOK, Body: ItemDownloadResponse{}},
 			{Status: http.StatusForbidden, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.withAuth(h.handleItemDownload))
+	}, h.handleItemDownload)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "upsertManualMarker",
-		Method:      http.MethodPut,
-		Path:        "/api/v1/items/{itemId}/markers",
-		Summary:     "Admin-only upsert of a manual intro/credits/recap marker (source=manual, never overwritten by auto-detect)",
-		Tags:        []string{"Catalog"},
-		Auth:        httpedge.AuthAdmin,
-		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
-		RequestBody: UpsertMarkerRequest{},
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:        "upsertManualMarker",
+		Method:             http.MethodPut,
+		Path:               "/api/v1/items/{itemId}/markers",
+		Summary:            "Admin-only upsert of a manual intro/credits/recap marker (source=manual, never overwritten by auto-detect)",
+		Tags:               []string{"Catalog"},
+		Auth:               httpedge.AuthAdmin,
+		DecodeErrorMessage: "invalid marker payload",
+		PathParams:         []httpedge.ParamSpec{idParam("itemId")},
+		RequestBody:        UpsertMarkerRequest{},
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: catalog.MediaMarker{}},
 			{Status: http.StatusForbidden, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.withAdmin(h.handleUpsertMarker))
+	}, h.handleUpsertMarker)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "deleteManualMarker",
 		Method:      http.MethodDelete,
 		Path:        "/api/v1/items/{itemId}/markers/{kind}",
@@ -300,9 +307,9 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 			{Status: http.StatusNoContent},
 			{Status: http.StatusForbidden, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.withAdmin(h.handleDeleteMarker))
+	}, h.handleDeleteMarker)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID:   "uploadExternalSubtitle",
 		Method:        http.MethodPost,
 		Path:          "/api/v1/items/{itemId}/subtitles",
@@ -316,9 +323,9 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 			{Status: http.StatusCreated, Body: catalog.MediaStream{}},
 			{Status: http.StatusForbidden, Body: httpedge.ErrorEnvelope{}},
 		},
-	}, h.withAdmin(h.handleUploadExternalSubtitle))
+	}, h.handleUploadExternalSubtitle)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "searchCatalog",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/search",
@@ -331,10 +338,10 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 			{Name: "kinds", Type: "array", ItemsEnumTypeName: "ItemKind"},
 		},
 		Responses: []httpedge.ResponseSpec{{Status: http.StatusOK, Body: ItemListResponse{}}},
-	}, h.withAuth(h.handleSearch))
+	}, h.handleSearch)
 
 	// Collections & Playlists
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listCollections",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/collections",
@@ -347,21 +354,22 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 			{Name: "limit", Type: "integer"},
 		},
 		Responses: []httpedge.ResponseSpec{{Status: http.StatusOK, Body: CollectionListResponse{}}},
-	}, h.withAuth(h.handleListCollections))
+	}, h.handleListCollections)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID:   "createCollection",
-		Method:        http.MethodPost,
-		Path:          "/api/v1/collections",
-		Summary:       "Create a new boxset or ordered playlist owned by the authenticated user",
-		Tags:          []string{"Collections"},
-		Auth:          httpedge.AuthBearer,
-		RequestBody:   collections.CreateInput{},
-		SuccessStatus: http.StatusCreated,
-		Responses:     []httpedge.ResponseSpec{{Status: http.StatusCreated, Body: CollectionDetailResponse{}}},
-	}, h.withAuth(h.handleCreateCollection))
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:        "createCollection",
+		Method:             http.MethodPost,
+		Path:               "/api/v1/collections",
+		Summary:            "Create a new boxset or ordered playlist owned by the authenticated user",
+		Tags:               []string{"Collections"},
+		Auth:               httpedge.AuthBearer,
+		DecodeErrorMessage: "invalid JSON request body",
+		RequestBody:        collections.CreateInput{},
+		SuccessStatus:      http.StatusCreated,
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusCreated, Body: CollectionDetailResponse{}}},
+	}, h.handleCreateCollection)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getCollection",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/collections/{collectionId}",
@@ -370,21 +378,22 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Auth:        httpedge.AuthBearer,
 		PathParams:  []httpedge.ParamSpec{idParam("collectionId")},
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: CollectionDetailResponse{}}},
-	}, h.withAuth(h.handleGetCollection))
+	}, h.handleGetCollection)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "updateCollection",
-		Method:      http.MethodPatch,
-		Path:        "/api/v1/collections/{collectionId}",
-		Summary:     "Update collection metadata (visibility change restricted to owner or admin)",
-		Tags:        []string{"Collections"},
-		Auth:        httpedge.AuthBearer,
-		PathParams:  []httpedge.ParamSpec{idParam("collectionId")},
-		RequestBody: collections.UpdateInput{},
-		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: collections.Collection{}}},
-	}, h.withAuth(h.handleUpdateCollection))
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:        "updateCollection",
+		Method:             http.MethodPatch,
+		Path:               "/api/v1/collections/{collectionId}",
+		Summary:            "Update collection metadata (visibility change restricted to owner or admin)",
+		Tags:               []string{"Collections"},
+		Auth:               httpedge.AuthBearer,
+		DecodeErrorMessage: "invalid JSON request body",
+		PathParams:         []httpedge.ParamSpec{idParam("collectionId")},
+		RequestBody:        collections.UpdateInput{},
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusOK, Body: collections.Collection{}}},
+	}, h.handleUpdateCollection)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID:   "deleteCollection",
 		Method:        http.MethodDelete,
 		Path:          "/api/v1/collections/{collectionId}",
@@ -394,21 +403,22 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		PathParams:    []httpedge.ParamSpec{idParam("collectionId")},
 		SuccessStatus: http.StatusNoContent,
 		Responses:     []httpedge.ResponseSpec{{Status: http.StatusNoContent}},
-	}, h.withAuth(h.handleDeleteCollection))
+	}, h.handleDeleteCollection)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "addCollectionItems",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/collections/{collectionId}/items",
-		Summary:     "Deduplicate and append items to a collection or playlist",
-		Tags:        []string{"Collections"},
-		Auth:        httpedge.AuthBearer,
-		PathParams:  []httpedge.ParamSpec{idParam("collectionId")},
-		RequestBody: collectionItemsRequest{},
-		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: CollectionDetailResponse{}}},
-	}, h.withAuth(h.handleAddCollectionItems))
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:        "addCollectionItems",
+		Method:             http.MethodPost,
+		Path:               "/api/v1/collections/{collectionId}/items",
+		Summary:            "Deduplicate and append items to a collection or playlist",
+		Tags:               []string{"Collections"},
+		Auth:               httpedge.AuthBearer,
+		DecodeErrorMessage: "invalid JSON request body",
+		PathParams:         []httpedge.ParamSpec{idParam("collectionId")},
+		RequestBody:        collectionItemsRequest{},
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusOK, Body: CollectionDetailResponse{}}},
+	}, h.handleAddCollectionItems)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "removeCollectionItem",
 		Method:      http.MethodDelete,
 		Path:        "/api/v1/collections/{collectionId}/items/{itemId}",
@@ -417,34 +427,36 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Auth:        httpedge.AuthBearer,
 		PathParams:  []httpedge.ParamSpec{idParam("collectionId"), idParam("itemId")},
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: CollectionDetailResponse{}}},
-	}, h.withAuth(h.handleRemoveCollectionItem))
+	}, h.handleRemoveCollectionItem)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "reorderCollectionItems",
-		Method:      http.MethodPut,
-		Path:        "/api/v1/collections/{collectionId}/items/order",
-		Summary:     "Reorder entries in a collection or playlist atomically",
-		Tags:        []string{"Collections"},
-		Auth:        httpedge.AuthBearer,
-		PathParams:  []httpedge.ParamSpec{idParam("collectionId")},
-		RequestBody: collectionItemsRequest{},
-		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: CollectionDetailResponse{}}},
-	}, h.withAuth(h.handleReorderCollectionItems))
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:        "reorderCollectionItems",
+		Method:             http.MethodPut,
+		Path:               "/api/v1/collections/{collectionId}/items/order",
+		Summary:            "Reorder entries in a collection or playlist atomically",
+		Tags:               []string{"Collections"},
+		Auth:               httpedge.AuthBearer,
+		DecodeErrorMessage: "invalid JSON request body",
+		PathParams:         []httpedge.ParamSpec{idParam("collectionId")},
+		RequestBody:        collectionItemsRequest{},
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusOK, Body: CollectionDetailResponse{}}},
+	}, h.handleReorderCollectionItems)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID:         "setCollectionShare",
 		Method:              http.MethodPut,
 		Path:                "/api/v1/collections/{collectionId}/shares/{userId}",
 		Summary:             "Grant or update a user share on a collection or playlist (owner or admin only)",
 		Tags:                []string{"Collections"},
 		Auth:                httpedge.AuthBearer,
+		DecodeErrorMessage:  "invalid JSON request body",
 		PathParams:          []httpedge.ParamSpec{idParam("collectionId"), idParam("userId")},
 		RequestBody:         collectionShareRequest{},
 		RequestBodyOptional: true,
 		Responses:           []httpedge.ResponseSpec{{Status: http.StatusOK, Body: collections.Share{}}},
-	}, h.withAuth(h.handleSetCollectionShare))
+	}, h.handleSetCollectionShare)
 
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID:   "removeCollectionShare",
 		Method:        http.MethodDelete,
 		Path:          "/api/v1/collections/{collectionId}/shares/{userId}",
@@ -454,10 +466,10 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		PathParams:    []httpedge.ParamSpec{idParam("collectionId"), idParam("userId")},
 		SuccessStatus: http.StatusNoContent,
 		Responses:     []httpedge.ResponseSpec{{Status: http.StatusNoContent}},
-	}, h.withAuth(h.handleRemoveCollectionShare))
+	}, h.handleRemoveCollectionShare)
 
 	// Playback
-	reg.Handle(httpedge.OpMeta{
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getPlaybackCapabilities",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/playback/capabilities",
@@ -465,65 +477,72 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Tags:        []string{"Playback"},
 		Auth:        httpedge.AuthBearer,
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: CapabilitiesResponse{}}},
-	}, h.withAuth(h.handlePlaybackCapabilities))
+	}, h.handlePlaybackCapabilities)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "createPlaybackSession",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/playback/sessions",
-		Summary:     "1-RTT playback negotiation across Tier 0/1/2/3 returning signed /media/v1 URLs",
-		Tags:        []string{"Playback"},
-		Auth:        httpedge.AuthBearer,
-		RequestBody: CreatePlaybackSessionRequest{},
-		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: PlaybackSessionResponse{}}},
-	}, h.withAuth(h.handleCreatePlaybackSession))
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:        "createPlaybackSession",
+		Method:             http.MethodPost,
+		Path:               "/api/v1/playback/sessions",
+		Summary:            "1-RTT playback negotiation across Tier 0/1/2/3 returning signed /media/v1 URLs",
+		Tags:               []string{"Playback"},
+		Auth:               httpedge.AuthBearer,
+		DecodeErrorMessage: "valid item_id and playback payload are required",
+		RequestBody:        CreatePlaybackSessionRequest{},
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusOK, Body: PlaybackSessionResponse{}}},
+	}, h.handleCreatePlaybackSession)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID:   "reportPlaybackProgress",
-		Method:        http.MethodPost,
-		Path:          "/api/v1/playback/progress",
-		Summary:       "Write-through heartbeat updating local CQRS immediately with 5-10s batched PG flush",
-		Tags:          []string{"Playback"},
-		Auth:          httpedge.AuthBearer,
-		RequestBody:   PlaybackProgressRequest{},
-		SuccessStatus: http.StatusNoContent,
-		Responses:     []httpedge.ResponseSpec{{Status: http.StatusNoContent}},
-	}, h.withAuth(h.handlePlaybackProgress))
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:        "reportPlaybackProgress",
+		Method:             http.MethodPost,
+		Path:               "/api/v1/playback/progress",
+		Summary:            "Write-through heartbeat updating local CQRS immediately with 5-10s batched PG flush",
+		Tags:               []string{"Playback"},
+		Auth:               httpedge.AuthBearer,
+		DecodeErrorMessage: "valid item_id and non-negative position_ms are required",
+		RequestBody:        PlaybackProgressRequest{},
+		SuccessStatus:      http.StatusNoContent,
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusNoContent}},
+	}, h.handlePlaybackProgress)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "reportPlaybackStop",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/playback/stop",
-		Summary:     "Synchronous stop commit with cross-node Read-Your-Writes broadcast",
-		Tags:        []string{"Playback"},
-		Auth:        httpedge.AuthBearer,
-		RequestBody: PlaybackStopRequest{},
-		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: PlaystateResponse{}}},
-	}, h.withAuth(h.handlePlaybackStop))
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:        "reportPlaybackStop",
+		Method:             http.MethodPost,
+		Path:               "/api/v1/playback/stop",
+		Summary:            "Synchronous stop commit with cross-node Read-Your-Writes broadcast",
+		Tags:               []string{"Playback"},
+		Auth:               httpedge.AuthBearer,
+		DecodeErrorMessage: "valid item_id and non-negative position_ms are required",
+		RequestBody:        PlaybackStopRequest{},
+		Responses:          []httpedge.ResponseSpec{{Status: http.StatusOK, Body: PlaystateResponse{}}},
+	}, h.handlePlaybackStop)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "setItemWatched",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/items/{itemId}/watched",
-		Summary:     "Mark an item watched or unwatched synchronously",
-		Tags:        []string{"Playstate"},
-		Auth:        httpedge.AuthBearer,
-		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
-		RequestBody: WatchedRequest{},
-		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: PlaystateResponse{}}},
-	}, h.withAuth(h.handleSetWatched))
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:         "setItemWatched",
+		Method:              http.MethodPost,
+		Path:                "/api/v1/items/{itemId}/watched",
+		Summary:             "Mark an item watched or unwatched synchronously",
+		Tags:                []string{"Playstate"},
+		Auth:                httpedge.AuthBearer,
+		DecodeErrorMessage:  "invalid watched payload",
+		PathParams:          []httpedge.ParamSpec{idParam("itemId")},
+		RequestBody:         WatchedRequest{},
+		RequestBodyOptional: true,
+		Responses:           []httpedge.ResponseSpec{{Status: http.StatusOK, Body: PlaystateResponse{}}},
+	}, h.handleSetWatched)
 
-	reg.Handle(httpedge.OpMeta{
-		OperationID: "setItemFavorite",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/items/{itemId}/favorite",
-		Summary:     "Mark or unmark an item as favorite synchronously",
-		Tags:        []string{"Playstate"},
-		Auth:        httpedge.AuthBearer,
-		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
-		RequestBody: FavoriteRequest{},
-		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: PlaystateResponse{}}},
-	}, h.withAuth(h.handleSetFavorite))
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:         "setItemFavorite",
+		Method:              http.MethodPost,
+		Path:                "/api/v1/items/{itemId}/favorite",
+		Summary:             "Mark or unmark an item as favorite synchronously",
+		Tags:                []string{"Playstate"},
+		Auth:                httpedge.AuthBearer,
+		DecodeErrorMessage:  "invalid favorite payload",
+		PathParams:          []httpedge.ParamSpec{idParam("itemId")},
+		RequestBody:         FavoriteRequest{},
+		RequestBodyOptional: true,
+		Responses:           []httpedge.ResponseSpec{{Status: http.StatusOK, Body: PlaystateResponse{}}},
+	}, h.handleSetFavorite)
 
 	if includeMediaPlane {
 		for _, mc := range mediaplane.RouteContracts() {

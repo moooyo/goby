@@ -1,4 +1,4 @@
-package main
+package catalog_test
 
 import (
 	"fmt"
@@ -9,13 +9,14 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 // Measure the PG fallback, not Tantivy or outbox polling. Apply each delta
 // synchronously after the real data and outbox transaction commits.
 func TestPG17ScopedHomeRefresh(t *testing.T) {
 	ctx := t.Context()
-	db := resetCleanRoomDB(t, ctx, requirePG17TestURL(t))
+	db := testutil.ResetCleanRoomDB(t, ctx, testutil.RequirePG17TestURL(t))
 	defer db.Close()
 	if _, err := db.Exec(ctx, `INSERT INTO libraries(id,name,kind,storage_uri)
 		SELECT i,'Shelf '||i,'movie','file:///tmp/shelf-'||i FROM generate_series(1,8) i;
@@ -44,7 +45,7 @@ func TestPG17ScopedHomeRefresh(t *testing.T) {
 	}
 	read("Original")
 	start := time.Now()
-	finish := benchCPUPhase(t, "home_updates")
+	finish := testutil.BenchCPUPhase(t, "home_updates")
 	var acquires int64
 	for i := range 8 {
 		title := fmt.Sprintf("Updated %d", i)

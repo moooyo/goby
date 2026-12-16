@@ -1,4 +1,4 @@
-package main
+package catalog_test
 
 import (
 	"os"
@@ -10,13 +10,14 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 // Requires a disposable database. The large arm keeps history size independent
 // of the number of changed accounts; no login or credential traffic is involved.
 func TestPG17Population(t *testing.T) {
 	ctx := t.Context()
-	db := resetCleanRoomDB(t, ctx, requirePG17TestURL(t))
+	db := testutil.ResetCleanRoomDB(t, ctx, testutil.RequirePG17TestURL(t))
 	defer db.Close()
 	n, depth := 10000, 128
 	if os.Getenv("GOBY_RUN_POPULATION") == "1" {
@@ -42,7 +43,7 @@ func TestPG17Population(t *testing.T) {
 		runtime.GC()
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		stop := benchCPUPhase(t, phase)
+		stop := testutil.BenchCPUPhase(t, phase)
 		start := time.Now()
 		if phase == "history" {
 			for uid := int64(3); uid <= 66; uid++ {
@@ -68,7 +69,7 @@ func TestPG17Population(t *testing.T) {
 	for _, prefix := range []string{"", "ViEwEr-9"} {
 		filter := identity.ListUsersFilter{Query: prefix, Limit: 50}
 		seen := map[int64]bool{}
-		stop := benchCPUPhase(t, "directory")
+		stop := testutil.BenchCPUPhase(t, "directory")
 		start := time.Now()
 		for range 10 {
 			page, err := svc.ListUsersPage(ctx, filter)

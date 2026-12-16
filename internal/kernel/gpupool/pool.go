@@ -121,8 +121,10 @@ type Stats struct {
 	CacheDir        string `json:"cache_dir,omitempty"`
 }
 
-// Pool manages resident goby-video-worker / goby-cpu-worker subprocesses,
-// slot leases, warm-stream affinity lookup, and IPC job execution.
+// Pool is a process supervisor for resident goby-video-worker / goby-cpu-worker
+// subprocesses: spawn, elastic keepalive/reap, health/respawn, socketpair/slab
+// I/O, per-job cancel/kill, direct stateful Handle checkout/release, and
+// multiplexed interactive/background lane dispatch for stateless CPU jobs.
 type Pool struct {
 	cfg      Config
 	cacheDir string
@@ -133,10 +135,6 @@ type Pool struct {
 	interactiveWaiters list.List     // FIFO high-priority interactive/audio waiters
 	bgWaiters          list.List     // FIFO low-priority background waiters
 	bgBusy             int           // active LaneBackground jobs (guarded by idleMu)
-
-	// Lock-free snapshot of warm stream keys currently pinned on idle helpers so
-	// compute.Scheduler can evaluate warm affinity without nesting Scheduler.mu -> Pool.idleMu.
-	warmKeys atomic.Pointer[[]string]
 
 	mu                 sync.Mutex
 	started            bool
@@ -206,13 +204,9 @@ type warmHelper struct {
 	maxSlots int
 	ready    helperwire.ReadyPayload
 
-	// Affinity keys, idleList membership, and pinned seek-handoff state are
-	// guarded exclusively by Pool.idleMu.
-	lastStreamKey    string
-	activeStreamKey  string
-	inIdleList       bool
-	handoffCh        chan *warmHelper
-	handoffStreamKey string
+	// Affinity key and idleList membership are guarded exclusively by Pool.idleMu.
+	lastStreamKey string
+	inIdleList    bool
 
 	stateMu           sync.Mutex
 	statefulBusy      bool
@@ -510,21 +504,12 @@ func (p *Pool) Close(ctx context.Context) error {
 		p.idleList[i] = nil
 	}
 	p.idleList = p.idleList[:0]
-	p.publishWarmKeysLocked()
 	p.idleMu.Unlock()
 
 	for _, h := range p.snapshotHelpers() {
 		if h == nil {
 			continue
 		}
-		p.idleMu.Lock()
-		if h.handoffCh != nil {
-			ch := h.handoffCh
-			h.handoffCh = nil
-			h.handoffStreamKey = ""
-			close(ch)
-		}
-		p.idleMu.Unlock()
 		h.stateMu.Lock()
 		h.retired = true
 		claim := h.inFlight == 0 && !h.disposed

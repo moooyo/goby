@@ -72,7 +72,6 @@ func (p *SubtitlePipeline) IngestSidecarSubtitles(
 			return false, fmt.Errorf("jobs: store sidecar subtitle %q: %w", subRelPath, putErr)
 		}
 		info := subtitle.ParseSidecarFilename(payload.RelPath, subRelPath)
-		persistSubtitleSidecarManifest(ctx, p.blobs, key, info.Codec, raw, nil, nil)
 		records = append(records, ExternalSubtitleRecord{
 			Codec:     info.Codec,
 			Language:  info.Language,
@@ -146,7 +145,7 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 		if putErr != nil {
 			return false, fmt.Errorf("jobs: store rust-extracted subtitle %s#%d: %w", payload.RelPath, sub.StreamIndex, putErr)
 		}
-		persistSubtitleSidecarManifest(ctx, p.blobs, key, storedCodec, storedData, sub.PGSManifestJSON, sub.ASSFontsJSON)
+		persistSubtitleSidecarManifest(ctx, p.blobs, key, storedCodec, sub.PGSManifestJSON, sub.ASSFontsJSON)
 		if hasCodecUpdater {
 			if err := codecUpdater.SetEmbeddedSubtitleBlobAndCodec(ctx, payload.AssetID, sub.StreamIndex, key, storedCodec); err != nil {
 				return false, err
@@ -207,16 +206,16 @@ func (p *SubtitlePipeline) UpsertMediaAttachments(
 	return nil
 }
 
-// persistSubtitleSidecarManifest stores precomputed PGS window manifests
+// persistSubtitleSidecarManifest stores Rust-precomputed PGS window manifests
 // (<key>.pgs-manifest.json) and ASS font/codepoint manifests (<key>.ass-fonts.json)
-// alongside extracted/ingested subtitle blobs so playback startup never scans
-// cold 64 MiB .sup or 16 MiB .ass payloads. Best-effort: errors never fail ingest.
+// emitted by goby-cpu-worker (`extract_subs`) alongside extracted subtitle blobs
+// so playback startup never scans cold .sup or .ass payloads. Best-effort: errors
+// never fail ingest.
 func persistSubtitleSidecarManifest(
 	ctx context.Context,
 	store blob.Store,
 	blobKey string,
 	codec string,
-	rawData []byte,
 	precomputedPGS []byte,
 	precomputedASS []byte,
 ) {
@@ -227,14 +226,6 @@ func persistSubtitleSidecarManifest(
 	case "pgs", "pgssub", "hdmv_pgs_subtitle", "sup":
 		if len(precomputedPGS) > 0 {
 			_ = blob.PutSidecar(ctx, store, blobKey, blob.SidecarPGSManifest, precomputedPGS)
-			return
-		}
-		if len(rawData) > 0 {
-			if manifest, err := subtitle.BuildPGSWindowManifest(rawData, subtitle.DefaultPGSWindowMS); err == nil {
-				if encoded, mErr := json.Marshal(manifest); mErr == nil {
-					_ = blob.PutSidecar(ctx, store, blobKey, blob.SidecarPGSManifest, encoded)
-				}
-			}
 		}
 	case "ass", "ssa":
 		if len(precomputedASS) > 0 {
@@ -249,13 +240,6 @@ func persistSubtitleSidecarManifest(
 				}
 			}
 			_ = blob.PutSidecar(ctx, store, blobKey, blob.SidecarASSFonts, precomputedASS)
-			return
-		}
-		if len(rawData) > 0 {
-			analysis := subtitle.AnalyzeASS(rawData)
-			if encoded, mErr := json.Marshal(analysis); mErr == nil {
-				_ = blob.PutSidecar(ctx, store, blobKey, blob.SidecarASSFonts, encoded)
-			}
 		}
 	}
 }

@@ -57,64 +57,15 @@ func (p *Pool) RunJobWithArena(
 	arenaFile *os.File,
 	consumeOutput func(r io.Reader) (earlyStop bool, err error),
 ) error {
-	return p.RunJobWithArenaPinned(ctx, payload, input, arenaFile, nil, consumeOutput)
-}
-
-// RunJobWithArenaPinned executes one transcode job on a pre-warmed resident
-// helper subprocess. When handoff is non-nil, it takes direct ownership of the
-// pinned warm helper reserved from the preempted job for the same stream
-// without releasing/re-acquiring the pool slot (falling back transparently to
-// normal pool acquisition if the reserved helper retired).
-func (p *Pool) RunJobWithArenaPinned(
-	ctx context.Context,
-	payload helperwire.JobStartPayload,
-	input io.Reader,
-	arenaFile *os.File,
-	handoff *SeekHandoff,
-	consumeOutput func(r io.Reader) (earlyStop bool, err error),
-) error {
 	if consumeOutput == nil {
-		handoff.Cancel()
 		return errors.New("gpupool: consumeOutput callback is required")
 	}
-	if p.cfg.HelperBin == "" {
-		handoff.Cancel()
-		return fmt.Errorf("%w: helper disabled", ErrHelperUnavailable)
+	handle, err := p.Checkout(ctx, payload.StreamKey)
+	if err != nil {
+		return err
 	}
-	sel, needVulkanToneMap, supported := helperSupportsPipeline(payload, p.cfg.Hardware)
-	if !supported {
-		handoff.Cancel()
-		return JobError{Code: "unsupported", Message: "job unsupported by helper"}
-	}
-
-	var inFile *os.File
-	if f, ok := input.(*os.File); ok && f != nil && (payload.InputMode == "fd" || payload.InputMode == "local_file") {
-		inFile = f
-		input = nil
-	} else if payload.InputMode == "local_file" && input == nil && payload.InputURL != "" {
-		if f, err := os.Open(payload.InputURL); err == nil {
-			inFile = f
-			defer inFile.Close()
-		}
-	}
-
-	_, err := p.runJobWithFDs(
-		ctx,
-		helperwire.LaneInteractive,
-		helperwire.JobKindTranscode,
-		payload,
-		inFile,
-		input,
-		arenaFile,
-		handoff,
-		true,
-		consumeOutput,
-		func(ready *helperwire.ReadyPayload) bool {
-			return helperReadyMatchesBackends(sel, needVulkanToneMap, ready)
-		},
-		false,
-	)
-	return err
+	defer handle.Release()
+	return handle.RunTranscode(ctx, payload, input, arenaFile, consumeOutput)
 }
 
 // RunJobWithFDs dispatches a generic media job of the given kind over the
@@ -174,7 +125,7 @@ func (p *Pool) RunJobWithFDsAndArenaInLane(
 	if lane == "" {
 		lane = p.cfg.Lane
 	}
-	return p.runJobWithFDs(ctx, lane, kind, spec, inFile, input, arenaFile, nil, wantOutput, consumeOutput, nil, true)
+	return p.runJobWithFDs(ctx, lane, kind, spec, inFile, input, arenaFile, wantOutput, consumeOutput, nil, true)
 }
 
 type jobPipes struct {
@@ -328,7 +279,6 @@ func (p *Pool) runJobWithFDs(
 	inFile *os.File,
 	input io.Reader,
 	arenaFile *os.File,
-	handoff *SeekHandoff,
 	wantOutput bool,
 	consumeOutput func(io.Reader) (bool, error),
 	validateReady func(*helperwire.ReadyPayload) bool,
@@ -338,48 +288,98 @@ func (p *Pool) runJobWithFDs(
 		ctx = context.Background()
 	}
 	if wantOutput && consumeOutput == nil {
-		handoff.Cancel()
 		return nil, errors.New("gpupool: consumeOutput callback is required when wantOutput is true")
 	}
 	if p.cfg.HelperBin == "" {
-		handoff.Cancel()
 		return nil, fmt.Errorf("%w: helper disabled", ErrHelperUnavailable)
-	}
-
-	specJSON, err := marshalJobSpec(spec)
-	if err != nil {
-		handoff.Cancel()
-		return nil, err
 	}
 
 	stateful := kind == helperwire.JobKindTranscode
 	lease := slotLease{lane: lane, stateful: stateful}
+	streamKey := extractStreamKeyFromSpec(spec)
 
-	var h *warmHelper
-	if handoff != nil {
-		h = handoff.take(ctx)
-		if h == nil && ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-	}
-	if h == nil {
-		h, err = p.acquireHelper(ctx, lease, extractStreamKeyFromSpec(spec))
-		if err != nil {
-			return nil, err
-		}
+	h, err := p.acquireHelper(ctx, lease, streamKey)
+	if err != nil {
+		return nil, err
 	}
 
 	// Guard against helpers that exited while sitting idle in the pool.
 	select {
 	case <-h.waitDone:
-		p.retireHelperAndRespawn(h, lease)
+		p.retireHelperAndRespawn(h, lease, "")
 		return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
 	default:
 	}
 
+	res, _, _, err := p.execOnHelper(
+		ctx,
+		h,
+		lease,
+		kind,
+		spec,
+		inFile,
+		input,
+		arenaFile,
+		wantOutput,
+		consumeOutput,
+		validateReady,
+		allowSlabOut,
+		false,
+	)
+	return res, err
+}
+
+func (p *Pool) finishHelperJob(h *warmHelper, lease slotLease, streamKey string, countJob bool, keepCheckedOut bool) (needsRetire bool) {
+	if !keepCheckedOut {
+		p.releaseHelper(h, lease, streamKey, countJob, false)
+		return false
+	}
+	closed := p.isClosed()
+	h.stateMu.Lock()
+	if countJob {
+		h.jobsServed++
+	}
+	h.lastUsedAt = time.Now()
+	needsRetire = closed || h.retired || h.jobsServed >= p.cfg.MaxJobsPerHelper
+	h.stateMu.Unlock()
+	return needsRetire
+}
+
+func (p *Pool) execOnHelper(
+	ctx context.Context,
+	h *warmHelper,
+	lease slotLease,
+	kind string,
+	spec any,
+	inFile *os.File,
+	input io.Reader,
+	arenaFile *os.File,
+	wantOutput bool,
+	consumeOutput func(io.Reader) (bool, error),
+	validateReady func(*helperwire.ReadyPayload) bool,
+	allowSlabOut bool,
+	keepCheckedOut bool,
+) (res json.RawMessage, needsRetire bool, retired bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	streamKey := extractStreamKeyFromSpec(spec)
+	specJSON, err := marshalJobSpec(spec)
+	if err != nil {
+		nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
+		return nil, nr, false, err
+	}
+
+	select {
+	case <-h.waitDone:
+		p.retireHelperAndRespawn(h, lease, "")
+		return nil, true, true, fmt.Errorf("%w: helper exited unexpectedly", ErrHelperUnavailable)
+	default:
+	}
+
 	if validateReady != nil && !validateReady(&h.ready) {
-		p.releaseHelper(h, lease, false)
-		return nil, fmt.Errorf("%w: warm helper hardware context mismatch", ErrHelperUnavailable)
+		nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
+		return nil, nr, false, fmt.Errorf("%w: warm helper hardware context mismatch", ErrHelperUnavailable)
 	}
 
 	// Attempt zero-pipe resident memfd slab IPC for small stateless jobs.
@@ -392,7 +392,7 @@ func (p *Pool) runJobWithFDs(
 		pipeInput      = input
 		pipeWantOutput = wantOutput
 	)
-	if !stateful && arenaFile == nil && h.slab != nil {
+	if !lease.stateful && arenaFile == nil && h.slab != nil {
 		trySlabIn := inFile == nil && input != nil
 		trySlabOut := allowSlabOut && wantOutput && kindAllowsSlabOutput(kind)
 		if trySlabIn || trySlabOut {
@@ -403,8 +403,8 @@ func (p *Pool) runJobWithFDs(
 					n, fits, fallbackR, rerr := stageSlabInput(input, slabSlot.inSlice())
 					if rerr != nil {
 						slabSlot.release()
-						p.releaseHelper(h, lease, false)
-						return nil, rerr
+						nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
+						return nil, nr, false, rerr
 					}
 					if fits {
 						useSlabIn = true
@@ -431,8 +431,8 @@ func (p *Pool) runJobWithFDs(
 		if hasSlabSlot {
 			slabSlot.release()
 		}
-		p.releaseHelper(h, lease, false)
-		return nil, err
+		nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
+		return nil, nr, false, err
 	}
 
 	seq := p.jobSeq.Add(1)
@@ -442,8 +442,8 @@ func (p *Pool) runJobWithFDs(
 		if hasSlabSlot {
 			slabSlot.release()
 		}
-		p.retireHelperAndRespawn(h, lease)
-		return nil, fmt.Errorf("%w: helper closed before dispatch: %v", ErrHelperUnavailable, regErr)
+		p.retireHelperAndRespawn(h, lease, "")
+		return nil, true, true, fmt.Errorf("%w: helper closed before dispatch: %v", ErrHelperUnavailable, regErr)
 	}
 	defer h.unregisterJob(seq)
 
@@ -472,15 +472,15 @@ func (p *Pool) runJobWithFDs(
 		if hasSlabSlot {
 			slabSlot.release()
 		}
-		p.retireHelperAndRespawn(h, lease)
-		return nil, fmt.Errorf("%w: send run failed: %v", ErrHelperUnavailable, sendErr)
+		p.retireHelperAndRespawn(h, lease, "")
+		return nil, true, true, fmt.Errorf("%w: send run failed: %v", ErrHelperUnavailable, sendErr)
 	}
 
 	p.lastHelperPID.Store(int64(h.pid))
 
 	// Zero-goroutine fast path when neither input nor output uses os.Pipe!
 	if jp.inW == nil && jp.outR == nil {
-		return p.awaitNoPipeJob(ctx, h, lease, kind, spec, inFile, input == nil, wantOutput, consumeOutput, respCh, seq, &slabSlot, hasSlabSlot, useSlabIn, slabInLen, useSlabOut)
+		return p.awaitNoPipeJob(ctx, h, lease, streamKey, kind, spec, inFile, input == nil, wantOutput, consumeOutput, respCh, seq, &slabSlot, hasSlabSlot, useSlabIn, slabInLen, useSlabOut, keepCheckedOut)
 	}
 
 	var (
@@ -627,31 +627,32 @@ func (p *Pool) runJobWithFDs(
 		if hasSlabSlot {
 			slabSlot.release()
 		}
-		p.releaseHelper(h, lease, false)
-		if useSlabOut && helperErr.Code == "slab_overflow" {
+		nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
+		if !keepCheckedOut && useSlabOut && helperErr.Code == "slab_overflow" {
 			// Transparently retry over os.Pipe if output exceeded 1 MiB slab slot capacity.
 			var retryReader io.Reader
 			if len(retryIn) > 0 {
 				retryReader = bytes.NewReader(retryIn)
 			}
 			if inFile != nil || retryReader != nil {
-				return p.runJobWithFDs(ctx, lane, kind, spec, inFile, retryReader, nil, nil, wantOutput, consumeOutput, validateReady, false)
+				r, rerr := p.runJobWithFDs(ctx, lease.lane, kind, spec, inFile, retryReader, nil, wantOutput, consumeOutput, validateReady, false)
+				return r, false, false, rerr
 			}
 		}
-		return nil, JobError{Code: helperErr.Code, Message: helperErr.Message}
+		return nil, nr, false, JobError{Code: helperErr.Code, Message: helperErr.Message}
 	}
 
 	if useSlabOut {
 		if helperDone.SlabOutOffset != slabSlot.outOffset {
 			slabSlot.release()
-			p.releaseHelper(h, lease, false)
-			return nil, fmt.Errorf("gpupool: slab output offset mismatch (%d != %d)", helperDone.SlabOutOffset, slabSlot.outOffset)
+			nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
+			return nil, nr, false, fmt.Errorf("gpupool: slab output offset mismatch (%d != %d)", helperDone.SlabOutOffset, slabSlot.outOffset)
 		}
 		outBytes, ok := slabSlot.outSlice(helperDone.SlabOutLen)
 		if !ok {
 			slabSlot.release()
-			p.releaseHelper(h, lease, false)
-			return nil, fmt.Errorf("gpupool: slab output length %d exceeds cap %d", helperDone.SlabOutLen, slabSlot.outCap)
+			nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
+			return nil, nr, false, fmt.Errorf("gpupool: slab output length %d exceeds cap %d", helperDone.SlabOutLen, slabSlot.outCap)
 		}
 		_, cerr := consumeOutput(bytes.NewReader(outBytes))
 		consumeRes.err = cerr
@@ -662,11 +663,11 @@ func (p *Pool) runJobWithFDs(
 		p.slabJobsServed.Add(1)
 	}
 	p.jobsServed.Add(1)
-	p.releaseHelper(h, lease, true)
+	needsRetire = p.finishHelperJob(h, lease, streamKey, true, keepCheckedOut)
 	if consumeRes.err != nil && !consumeRes.earlyStop {
-		return helperDone.Result, consumeRes.err
+		return helperDone.Result, needsRetire, false, consumeRes.err
 	}
-	return helperDone.Result, nil
+	return helperDone.Result, needsRetire, false, nil
 
 handleCancel:
 	{
@@ -747,8 +748,8 @@ handleCancel:
 			if hasSlabSlot {
 				slabSlot.release()
 			}
-			p.retireHelperAndRespawn(h, lease)
-			return nil, cancelReturnError(consumeRes.earlyStop, consumeRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
+			p.retireHelperAndRespawn(h, lease, "")
+			return nil, true, true, cancelReturnError(consumeRes.earlyStop, consumeRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
 		}
 
 		if hasSlabSlot {
@@ -759,15 +760,15 @@ handleCancel:
 		} else {
 			p.fastCancels.Add(1)
 		}
-		p.releaseHelper(h, lease, true)
+		nr := p.finishHelperJob(h, lease, streamKey, true, keepCheckedOut)
 
 		if consumeRes.earlyStop && ctx.Err() == nil {
-			return helperDone.Result, nil
+			return helperDone.Result, nr, false, nil
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nr, false, ctx.Err()
 		}
-		return nil, consumeRes.err
+		return nil, nr, false, consumeRes.err
 	}
 
 handleIPCError:
@@ -781,11 +782,11 @@ handleIPCError:
 	if hasSlabSlot {
 		slabSlot.release()
 	}
-	p.retireHelperAndRespawn(h, lease)
+	p.retireHelperAndRespawn(h, lease, "")
 	if stderrMsg != "" {
-		return nil, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
+		return nil, true, true, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
 	}
-	return nil, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
+	return nil, true, true, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
 }
 
 // awaitNoPipeJob handles the hot zero-goroutine execution path (no input pipe,
@@ -794,6 +795,7 @@ func (p *Pool) awaitNoPipeJob(
 	ctx context.Context,
 	h *warmHelper,
 	lease slotLease,
+	streamKey string,
 	kind string,
 	spec any,
 	inFile *os.File,
@@ -807,7 +809,8 @@ func (p *Pool) awaitNoPipeJob(
 	useSlabIn bool,
 	slabInLen int,
 	useSlabOut bool,
-) (json.RawMessage, error) {
+	keepCheckedOut bool,
+) (json.RawMessage, bool, bool, error) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -858,15 +861,15 @@ func (p *Pool) awaitNoPipeJob(
 				if hasSlabSlot {
 					slabSlot.release()
 				}
-				p.retireHelperAndRespawn(h, lease)
-				return nil, ctx.Err()
+				p.retireHelperAndRespawn(h, lease, "")
+				return nil, true, true, ctx.Err()
 			}
 			if hasSlabSlot {
 				slabSlot.release()
 			}
 			p.fastCancels.Add(1)
-			p.releaseHelper(h, lease, true)
-			return nil, ctx.Err()
+			nr := p.finishHelperJob(h, lease, streamKey, true, keepCheckedOut)
+			return nil, nr, false, ctx.Err()
 
 		case ctrlRes, ok := <-respCh:
 			closeFiles(ctrlRes.fds)
@@ -880,11 +883,11 @@ func (p *Pool) awaitNoPipeJob(
 				if hasSlabSlot {
 					slabSlot.release()
 				}
-				p.retireHelperAndRespawn(h, lease)
+				p.retireHelperAndRespawn(h, lease, "")
 				if stderrMsg != "" {
-					return nil, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
+					return nil, true, true, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
 				}
-				return nil, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
+				return nil, true, true, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
 			}
 			switch classifyCtrlMessage(ctrlRes.msg, seq) {
 			case ctrlMsgIgnore:
@@ -896,11 +899,11 @@ func (p *Pool) awaitNoPipeJob(
 				if hasSlabSlot {
 					slabSlot.release()
 				}
-				p.retireHelperAndRespawn(h, lease)
+				p.retireHelperAndRespawn(h, lease, "")
 				if stderrMsg != "" {
-					return nil, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
+					return nil, true, true, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
 				}
-				return nil, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
+				return nil, true, true, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
 			case ctrlMsgErr:
 				helperErr := ctrlRes.msg
 				var retryIn []byte
@@ -910,31 +913,32 @@ func (p *Pool) awaitNoPipeJob(
 				if hasSlabSlot {
 					slabSlot.release()
 				}
-				p.releaseHelper(h, lease, false)
-				if useSlabOut && helperErr.Code == "slab_overflow" {
+				nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
+				if !keepCheckedOut && useSlabOut && helperErr.Code == "slab_overflow" {
 					var retryReader io.Reader
 					if len(retryIn) > 0 {
 						retryReader = bytes.NewReader(retryIn)
 					}
 					if inFile != nil || retryReader != nil || inputWasNil {
-						return p.runJobWithFDs(ctx, lease.lane, kind, spec, inFile, retryReader, nil, nil, wantOutput, consumeOutput, nil, false)
+						r, rerr := p.runJobWithFDs(ctx, lease.lane, kind, spec, inFile, retryReader, nil, wantOutput, consumeOutput, nil, false)
+						return r, false, false, rerr
 					}
 				}
-				return nil, JobError{Code: helperErr.Code, Message: helperErr.Message}
+				return nil, nr, false, JobError{Code: helperErr.Code, Message: helperErr.Message}
 			case ctrlMsgDone:
 				helperDone := ctrlRes.msg
 				var consumeErr error
 				if useSlabOut {
 					if helperDone.SlabOutOffset != slabSlot.outOffset {
 						slabSlot.release()
-						p.releaseHelper(h, lease, false)
-						return nil, fmt.Errorf("gpupool: slab output offset mismatch (%d != %d)", helperDone.SlabOutOffset, slabSlot.outOffset)
+						nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
+						return nil, nr, false, fmt.Errorf("gpupool: slab output offset mismatch (%d != %d)", helperDone.SlabOutOffset, slabSlot.outOffset)
 					}
 					outBytes, ok := slabSlot.outSlice(helperDone.SlabOutLen)
 					if !ok {
 						slabSlot.release()
-						p.releaseHelper(h, lease, false)
-						return nil, fmt.Errorf("gpupool: slab output length %d exceeds cap %d", helperDone.SlabOutLen, slabSlot.outCap)
+						nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
+						return nil, nr, false, fmt.Errorf("gpupool: slab output length %d exceeds cap %d", helperDone.SlabOutLen, slabSlot.outCap)
 					}
 					_, consumeErr = consumeOutput(bytes.NewReader(outBytes))
 				}
@@ -943,11 +947,11 @@ func (p *Pool) awaitNoPipeJob(
 					p.slabJobsServed.Add(1)
 				}
 				p.jobsServed.Add(1)
-				p.releaseHelper(h, lease, true)
+				nr := p.finishHelperJob(h, lease, streamKey, true, keepCheckedOut)
 				if consumeErr != nil {
-					return helperDone.Result, consumeErr
+					return helperDone.Result, nr, false, consumeErr
 				}
-				return helperDone.Result, nil
+				return helperDone.Result, nr, false, nil
 			}
 		}
 	}

@@ -2138,3 +2138,76 @@ func TestServiceCountItemsByKindSingleQueryAndFallback(t *testing.T) {
 		t.Fatalf("unexpected fallback counts: %+v", fbCounts)
 	}
 }
+
+func TestLongTailFilterIDsAndPushdownServiceMethods(t *testing.T) {
+	// 1. Verify buildLongTailQuery emits ci.id = ANY(...) for LongTailFilter.IDs.
+	q, args, ok := buildLongTailQuery(UserAccess{UserID: 1, AllLibraries: true}, LongTailFilter{
+		IDs:    []int64{10, 20, 10, -5},
+		Limit:  10,
+		SortBy: SortBySortTitle,
+	})
+	if !ok {
+		t.Fatal("buildLongTailQuery with valid IDs returned ok=false")
+	}
+	if !strings.Contains(q, "ci.id = ANY(") {
+		t.Fatalf("expected ci.id = ANY(...) in SQL:\n%s", q)
+	}
+	if len(args) == 0 {
+		t.Fatal("expected non-empty SQL args")
+	}
+	if _, _, ok := buildLongTailQuery(UserAccess{UserID: 1, AllLibraries: true}, LongTailFilter{IDs: []int64{0, -1}}); ok {
+		t.Fatal("expected ok=false when IDs contains only non-positive values")
+	}
+
+	// 2. Verify GetItemSummaries, SeriesEpisodes, and ListFacets via Service.
+	mem := newMemRepo()
+	mem.setLibrary(LibraryView{ID: 1, Name: "TV", Kind: LibraryKindTV}, []ItemSummary{
+		{ID: 100, LibraryID: 1, Kind: KindSeries, Title: "Show", SortTitle: "show", ReleaseYear: 2024, Tags: []string{"Sci-Fi"}},
+		{ID: 101, LibraryID: 1, Kind: KindSeason, Title: "Season 1", SortTitle: "s01", SeriesID: 100, ParentID: 100, GroupNum: 1},
+		{ID: 102, LibraryID: 1, Kind: KindEpisode, Title: "Ep 1", SortTitle: "e01", SeriesID: 100, ParentID: 101, GroupNum: 1, ItemNum: 1, ReleaseYear: 2024},
+		{ID: 103, LibraryID: 1, Kind: KindEpisode, Title: "Ep 2", SortTitle: "e02", SeriesID: 100, ParentID: 101, GroupNum: 1, ItemNum: 2, ReleaseYear: 2025},
+	})
+	mem.setLibrary(LibraryView{ID: 2, Name: "Restricted", Kind: LibraryKindMovie}, []ItemSummary{
+		{ID: 200, LibraryID: 2, Kind: KindMovie, Title: "Secret", SortTitle: "secret", ReleaseYear: 2020},
+	})
+	mem.setDetail(&ItemDetail{
+		ItemSummary: ItemSummary{ID: 100, LibraryID: 1, Kind: KindSeries, Title: "Show", ReleaseYear: 2024, Tags: []string{"Sci-Fi"}},
+		Genres:      []string{"Drama", "drama", "Action"},
+	})
+
+	svc := NewService(mem)
+	ctx := context.Background()
+	acc := UserAccess{UserID: 7, AllowedLibraries: map[int64]struct{}{1: {}}}
+
+	batch, err := svc.GetItemSummaries(ctx, acc, []int64{100, 102, 200, 100})
+	if err != nil {
+		t.Fatalf("GetItemSummaries: %v", err)
+	}
+	if len(batch) != 2 || batch[100].Title != "Show" || batch[102].Title != "Ep 1" {
+		t.Fatalf("unexpected GetItemSummaries result: %+v", batch)
+	}
+	if _, leaked := batch[200]; leaked {
+		t.Fatal("GetItemSummaries leaked item from unauthorized library")
+	}
+
+	eps, err := svc.SeriesEpisodes(ctx, acc, 100, 0)
+	if err != nil {
+		t.Fatalf("SeriesEpisodes: %v", err)
+	}
+	if len(eps) != 2 || eps[0].ID != 102 || eps[1].ID != 103 {
+		t.Fatalf("unexpected SeriesEpisodes: %+v", eps)
+	}
+
+	facets, err := svc.ListFacets(ctx, acc, 1, nil)
+	if err != nil {
+		t.Fatalf("ListFacets: %v", err)
+	}
+	if !slices.Equal(facets.Genres, []string{"Action", "Drama"}) ||
+		!slices.Equal(facets.Tags, []string{"Sci-Fi"}) ||
+		!slices.Equal(facets.Years, []int{2025, 2024}) {
+		t.Fatalf("unexpected ListFacets: %+v", facets)
+	}
+	if _, err := svc.ListFacets(ctx, acc, 2, nil); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("ListFacets unauthorized lib err = %v, want ErrForbidden", err)
+	}
+}

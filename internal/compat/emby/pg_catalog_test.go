@@ -430,6 +430,18 @@ func (r *testCatalogRepo) QueryItemSummary(ctx context.Context, access catalog.U
 	return r.pg.QueryItemSummary(ctx, access, itemID)
 }
 
+func (r *testCatalogRepo) QueryItemSummaries(ctx context.Context, access catalog.UserAccess, itemIDs []int64) (map[int64]catalog.ItemSummary, error) {
+	return r.pg.QueryItemSummaries(ctx, access, itemIDs)
+}
+
+func (r *testCatalogRepo) QuerySeriesEpisodes(ctx context.Context, access catalog.UserAccess, seriesID int64) ([]catalog.ItemSummary, error) {
+	return r.pg.QuerySeriesEpisodes(ctx, access, seriesID)
+}
+
+func (r *testCatalogRepo) QueryFacets(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, kinds []catalog.ItemKind) (catalog.CatalogFacets, error) {
+	return r.pg.QueryFacets(ctx, access, libraryIDs, kinds)
+}
+
 func (r *testCatalogRepo) LoadUserItemStates(ctx context.Context, userID int64, itemIDs []int64) (map[int64]catalog.UserItemSummary, error) {
 	return r.pg.LoadUserItemStates(ctx, userID, itemIDs)
 }

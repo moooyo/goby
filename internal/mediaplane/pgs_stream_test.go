@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -69,6 +70,18 @@ func TestServePGSManifestAndChunkedWindows(t *testing.T) {
 	pgsKey, _, err := store.Put(ctx, bytes.NewReader(supBytes))
 	if err != nil {
 		t.Fatalf("put pgs: %v", err)
+	}
+	// Persist Rust-precomputed PGS window manifest sidecar (<pgsKey>.pgs-manifest.json).
+	precomputed, err := subtitle.BuildPGSWindowManifest(supBytes, subtitle.DefaultPGSWindowMS)
+	if err != nil {
+		t.Fatalf("BuildPGSWindowManifest: %v", err)
+	}
+	rawSidecar, err := json.Marshal(precomputed)
+	if err != nil {
+		t.Fatalf("marshal pgs sidecar: %v", err)
+	}
+	if err := blob.PutSidecar(ctx, store, pgsKey, blob.SidecarPGSManifest, rawSidecar); err != nil {
+		t.Fatalf("PutSidecar pgs: %v", err)
 	}
 
 	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"bd/movie.mkv": []byte("mkv")})
@@ -279,6 +292,18 @@ func TestPGSPrecomputedSidecarAndByteRangeRead(t *testing.T) {
 	if store.rangeGets.Load() != 1 || store.fullGets.Load() != 0 {
 		t.Fatalf("window read expected rangeGets=1 fullGets=0, got rangeGets=%d fullGets=%d",
 			store.rangeGets.Load(), store.fullGets.Load())
+	}
+
+	// Missing precomputed sidecar must fail cleanly with 404 and zero full .sup blob reads.
+	rawKey, _, err := cas.Put(ctx, bytes.NewReader([]byte("not-precomputed-pgs")))
+	if err != nil {
+		t.Fatalf("put raw pgs: %v", err)
+	}
+	if _, lErr := svc.loadPGSManifest(ctx, rawKey); !errors.Is(lErr, subtitle.ErrPrecomputedManifestRequired) {
+		t.Fatalf("loadPGSManifest(missing sidecar) = %v, want ErrPrecomputedManifestRequired", lErr)
+	}
+	if store.fullGets.Load() != 0 {
+		t.Fatalf("expected 0 full .sup blob reads when sidecar is missing, got %d", store.fullGets.Load())
 	}
 }
 

@@ -335,8 +335,17 @@ type HomeResult struct {
 	Latest []ItemSummary `json:"latest"`
 }
 
+// CatalogFacets holds distinct genre, tag, and release-year facet values
+// scoped to authorized libraries and optional item kinds.
+type CatalogFacets struct {
+	Genres []string `json:"genres"`
+	Tags   []string `json:"tags"`
+	Years  []int    `json:"years"`
+}
+
 // LongTailFilter specifies arbitrary multi-facet filters routed to PostgreSQL 17.
 type LongTailFilter struct {
+	IDs            []int64
 	LibraryIDs     []int64
 	Kinds          []ItemKind
 	Genres         []string

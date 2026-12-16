@@ -155,6 +155,65 @@ type WindowTranscodeSpec struct {
 	Threads                 int // defaults to 2
 }
 
+// BackendRequest projects s into the canonical BackendRequest consumed by
+// HardwareMatrix.SelectBackend so callers never duplicate field mapping.
+func (s WindowTranscodeSpec) BackendRequest() BackendRequest {
+	return BackendRequest{
+		SourceCodec:      s.SourceCodec,
+		SourceBitDepth:   s.SourceBitDepth,
+		SourceChroma:     s.SourceChroma,
+		SourceHDR:        s.SourceHDR,
+		DVProfile:        s.DVProfile,
+		DVBLCompatID:     s.DVBLCompatID,
+		SourceInterlaced: s.SourceInterlaced,
+		PreserveHDR:      s.PreserveHDR,
+		TargetCodec:      s.VideoCodec,
+		TargetBitDepth:   s.TargetBitDepth,
+		BurnSubtitle:     s.BurnSubtitlePath != "" || len(s.BurnSubtitleData) > 0 || strings.TrimSpace(s.BurnSubtitleCodec) != "",
+	}
+}
+
+// ShouldPreserveHDR reports whether s should preserve 10-bit BT.2020 HDR when
+// toneMapSDR is false.
+func (s WindowTranscodeSpec) ShouldPreserveHDR(toneMapSDR bool) bool {
+	if toneMapSDR || s.TargetBitDepth < 10 {
+		return false
+	}
+	return shouldPreserveHDR(normalizeHDR(s.SourceHDR), s.DVProfile, s.DVBLCompatID, true, s.VideoCodec)
+}
+
+// DefaultAudioBitrateBPS returns a channel-scaled default audio bitrate in bits
+// per second for AAC and Opus transcodes when no explicit bitrate is provided.
+func DefaultAudioBitrateBPS(codec string, channels int) int64 {
+	if channels <= 0 {
+		channels = defaultAudioChannels
+	}
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "opus", "libopus":
+		switch {
+		case channels <= 2:
+			return defaultOpusBitrateBPS
+		case channels <= 4:
+			return 192_000
+		case channels <= 6:
+			return 256_000
+		default:
+			return 384_000
+		}
+	default:
+		switch {
+		case channels <= 2:
+			return defaultAACBitrateBPS
+		case channels <= 4:
+			return 256_000
+		case channels <= 6:
+			return 384_000
+		default:
+			return 512_000
+		}
+	}
+}
+
 // EffectiveChunkDurationMS resolves the active progressive CMAF fragment
 // duration in milliseconds for a given deterministic GOP grid duration.
 // Returns 0 when progressive sub-segment chunking is disabled.

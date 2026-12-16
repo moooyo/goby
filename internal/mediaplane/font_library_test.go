@@ -3,6 +3,7 @@ package mediaplane
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -50,9 +51,30 @@ func TestSharedFontLibraryPlanServeSubsetAndMaterialize(t *testing.T) {
 		t.Fatalf("write README.txt: %v", err)
 	}
 
-	sharedLib, err := OpenSharedFontLibrary(fontDir)
+	stubScanner := func(_ context.Context, inFile *os.File, data []byte) ([]subtitle.FontFaceNames, bool, error) {
+		raw := data
+		if inFile != nil {
+			var rErr error
+			raw, rErr = io.ReadAll(inFile)
+			if rErr != nil {
+				return nil, false, rErr
+			}
+		}
+		switch {
+		case bytes.Equal(raw, notoBytes):
+			return []subtitle.FontFaceNames{{FaceIndex: 0, Names: []string{"noto sans cjk sc", "思源黑体"}}}, true, nil
+		case bytes.Equal(raw, fangzhengBytes):
+			return []subtitle.FontFaceNames{{FaceIndex: 0, Names: []string{"fzlantinghei", "方正兰亭黑"}}}, true, nil
+		case bytes.Equal(raw, embeddedNotoBytes):
+			return []subtitle.FontFaceNames{{FaceIndex: 0, Names: []string{"noto sans cjk sc"}}}, true, nil
+		default:
+			return nil, false, nil
+		}
+	}
+
+	sharedLib, err := OpenSharedFontLibraryWithScanner(ctx, fontDir, stubScanner)
 	if err != nil {
-		t.Fatalf("OpenSharedFontLibrary: %v", err)
+		t.Fatalf("OpenSharedFontLibraryWithScanner: %v", err)
 	}
 	defer func() { _ = sharedLib.Close() }()
 
@@ -75,6 +97,16 @@ Dialogue: 0,0:00:04.00,0:00:06.00,Sign,,0,0,0,,测试字幕
 	assBlobKey, _, err := blobs.Put(ctx, bytes.NewReader([]byte(assScript)))
 	if err != nil {
 		t.Fatalf("put ass blob: %v", err)
+	}
+	assSidecar, err := json.Marshal(subtitle.ASSFontAnalysis{
+		ReferencedFonts: []string{"noto sans cjk sc", "方正兰亭黑"},
+		Codepoints:      subtitle.CollectScriptCodepoints([]byte(assScript)),
+	})
+	if err != nil {
+		t.Fatalf("marshal ass sidecar: %v", err)
+	}
+	if err := blob.PutSidecar(ctx, blobs, assBlobKey, blob.SidecarASSFonts, assSidecar); err != nil {
+		t.Fatalf("PutSidecar ass: %v", err)
 	}
 	embFontKey, _, err := blobs.Put(ctx, bytes.NewReader(embeddedNotoBytes))
 	if err != nil {
@@ -123,14 +155,15 @@ Dialogue: 0,0:00:04.00,0:00:06.00,Sign,,0,0,0,,测试字幕
 		t.Fatalf("NewSigner: %v", err)
 	}
 	svc, err := NewService(Config{
-		Signer:      signer,
-		Assets:      resolver,
+		Signer:       signer,
+		Assets:       resolver,
 		DerivedBlobs: blobs,
-		SharedFonts: sharedLib,
+		SharedFonts:  sharedLib,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
+	svc.SetExternalFontNameScanner(stubScanner)
 
 	var subsetCalls atomic.Int32
 	svc.SetExternalFontSubsetter(func(_ context.Context, src []byte, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {

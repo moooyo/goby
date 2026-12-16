@@ -1,4 +1,4 @@
-package main
+package playstate_test
 
 import (
 	"testing"

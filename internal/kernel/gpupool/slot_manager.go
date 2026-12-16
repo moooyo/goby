@@ -3,108 +3,218 @@ package gpupool
 import (
 	"container/list"
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 )
 
-// SeekHandoff reserves direct ownership transfer of the warm resident helper
-// currently serving a stream so a same-session seek reuses that exact helper
-// process without releasing its slot back to idleList or competing with
-// unrelated waiters.
-//
-// Callers must consume the reservation via RunJobWithArenaPinned or release it
-// via Cancel() on every exit path so no helper is ever leaked.
-type SeekHandoff struct {
-	pool      *Pool
-	helper    *warmHelper
-	streamKey string
-	ch        chan *warmHelper
-	done      atomic.Bool
+// Handle represents an exclusively checked-out warm stateful helper process
+// owned by the caller (e.g. compute.Scheduler across a same-session seek
+// preempt-and-restart). Callers may run sequential transcode jobs on the same
+// Handle via RunTranscode and MUST call Release() when done so the helper
+// returns to the pool.
+type Handle struct {
+	pool   *Pool
+	helper *warmHelper
+	lease  slotLease
+
+	mu          sync.Mutex
+	released    bool
+	retired     bool
+	needsRetire bool
+	streamKey   string
+	ranOnce     bool
 }
 
-// ReserveSeekHandoff pins the currently busy stateful helper slot serving
-// streamKey so that when its active job finishes or cancels, ownership transfers
-// directly into the returned SeekHandoff. Works for both single-slot video
-// helpers and the stateful audio slot inside multiplexed CPU helpers.
-func (p *Pool) ReserveSeekHandoff(streamKey string) *SeekHandoff {
-	if p == nil || streamKey == "" || p.isClosed() {
-		return nil
+// Checkout acquires exclusive ownership of one warm stateful interactive helper
+// process from p, preferring an exact streamKey affinity match, then a cold
+// helper, then LRU, spawning on demand up to PoolSize if needed.
+func (p *Pool) Checkout(ctx context.Context, streamKey string) (*Handle, error) {
+	if p == nil || p.cfg.HelperBin == "" || p.isClosed() {
+		return nil, fmt.Errorf("%w: helper disabled", ErrHelperUnavailable)
 	}
-	helpers := p.snapshotHelpers()
-	p.idleMu.Lock()
-	defer p.idleMu.Unlock()
-	for _, h := range helpers {
-		if h == nil || h.activeStreamKey != streamKey || h.handoffCh != nil {
-			continue
-		}
-		h.stateMu.Lock()
-		eligible := !h.retired && h.statefulBusy
-		h.stateMu.Unlock()
-		if !eligible {
-			continue
-		}
-		ch := make(chan *warmHelper, 1)
-		h.handoffCh = ch
-		h.handoffStreamKey = streamKey
-		return &SeekHandoff{
-			pool:      p,
-			helper:    h,
-			streamKey: streamKey,
-			ch:        ch,
-		}
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return nil
-}
-
-// take waits for the reserved helper to be handed off or returns nil if the
-// helper retired, ctx canceled, or the handoff was already consumed/canceled.
-func (sh *SeekHandoff) take(ctx context.Context) *warmHelper {
-	if sh == nil || !sh.done.CompareAndSwap(false, true) {
-		return nil
+	lease := slotLease{lane: helperwire.LaneInteractive, stateful: true}
+	h, err := p.acquireHelper(ctx, lease, strings.TrimSpace(streamKey))
+	if err != nil {
+		return nil, err
 	}
 	select {
-	case h, ok := <-sh.ch:
-		if ok && h != nil {
-			return h
-		}
+	case <-h.waitDone:
+		p.retireHelperAndRespawn(h, lease, "")
+		return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
+	default:
+	}
+	return &Handle{
+		pool:      p,
+		helper:    h,
+		lease:     lease,
+		streamKey: strings.TrimSpace(streamKey),
+	}, nil
+}
+
+// Pool returns the owning Pool for this Handle.
+func (h *Handle) Pool() *Pool {
+	if h == nil {
 		return nil
-	case <-ctx.Done():
-	case <-sh.pool.poolCtx.Done():
 	}
-	sh.detachOrRelease()
-	return nil
+	return h.pool
 }
 
-// Cancel aborts an unconsumed SeekHandoff reservation, returning the helper to
-// the pool cleanly if releaseHelper already delivered it concurrently.
-func (sh *SeekHandoff) Cancel() {
-	if sh == nil || !sh.done.CompareAndSwap(false, true) {
-		return
+// PID returns the OS PID of the checked-out helper process.
+func (h *Handle) PID() int {
+	if h == nil || h.helper == nil {
+		return 0
 	}
-	sh.detachOrRelease()
+	return h.helper.pid
 }
 
-func (sh *SeekHandoff) detachOrRelease() {
-	sh.pool.idleMu.Lock()
-	cleared := false
-	if sh.helper.handoffCh == sh.ch {
-		sh.helper.handoffCh = nil
-		sh.helper.handoffStreamKey = ""
-		cleared = true
+// StreamKey returns the most recent stream key executed on this Handle.
+func (h *Handle) StreamKey() string {
+	if h == nil {
+		return ""
 	}
-	sh.pool.idleMu.Unlock()
-	if cleared {
+	h.mu.Lock()
+	k := h.streamKey
+	h.mu.Unlock()
+	return k
+}
+
+// Ready returns the ReadyPayload advertised by the checked-out helper process.
+func (h *Handle) Ready() helperwire.ReadyPayload {
+	if h == nil || h.helper == nil {
+		return helperwire.ReadyPayload{}
+	}
+	return h.helper.ready
+}
+
+// Alive reports whether this Handle still owns a live, non-expired helper
+// process eligible for another RunTranscode call.
+func (h *Handle) Alive() bool {
+	if h == nil || h.pool == nil || h.helper == nil {
+		return false
+	}
+	h.mu.Lock()
+	dead := h.released || h.retired || h.needsRetire
+	h.mu.Unlock()
+	if dead || h.pool.isClosed() {
+		return false
+	}
+	select {
+	case <-h.helper.waitDone:
+		return false
+	default:
+		return true
+	}
+}
+
+// Release returns the checked-out helper process back to its Pool (or retires
+// and respawns it if expired or dead). Release is safe to call multiple times
+// or on a nil Handle.
+func (h *Handle) Release() {
+	if h == nil || h.pool == nil || h.helper == nil {
 		return
 	}
-	// releaseHelper already took ownership of sh.ch and either delivered sh.helper
-	// or closed sh.ch on retirement. Drain and return it so no helper leaks.
-	if h, ok := <-sh.ch; ok && h != nil {
-		sh.pool.releaseHelper(h, slotLease{lane: helperwire.LaneInteractive, stateful: true}, false)
+	h.mu.Lock()
+	if h.released || h.retired {
+		h.mu.Unlock()
+		return
 	}
+	h.released = true
+	streamKey := h.streamKey
+	forceRetire := h.needsRetire
+	h.mu.Unlock()
+
+	h.pool.releaseHelper(h.helper, h.lease, streamKey, false, forceRetire)
+}
+
+// RunTranscode executes one windowed CMAF transcode job directly on this
+// checked-out helper process while retaining exclusive ownership of the Handle
+// across clean completion or fast OpCancel so the caller can immediately issue
+// a same-session seek on the exact same warm worker PID.
+func (h *Handle) RunTranscode(
+	ctx context.Context,
+	payload helperwire.JobStartPayload,
+	input io.Reader,
+	arenaFile *os.File,
+	consumeOutput func(r io.Reader) (earlyStop bool, err error),
+) error {
+	if h == nil || h.pool == nil || h.helper == nil {
+		return fmt.Errorf("%w: nil helper handle", ErrHelperUnavailable)
+	}
+	if consumeOutput == nil {
+		return errors.New("gpupool: consumeOutput callback is required")
+	}
+	h.mu.Lock()
+	if h.released || h.retired {
+		h.mu.Unlock()
+		return fmt.Errorf("%w: helper handle already released", ErrHelperUnavailable)
+	}
+	prevKey := h.streamKey
+	wasReused := h.ranOnce
+	h.ranOnce = true
+	h.mu.Unlock()
+
+	streamKey := strings.TrimSpace(payload.StreamKey)
+	if wasReused && streamKey != "" {
+		if streamKey == prevKey {
+			h.pool.sessionHits.Add(1)
+		} else {
+			h.pool.sessionMisses.Add(1)
+		}
+	}
+
+	var inFile *os.File
+	if f, ok := input.(*os.File); ok && f != nil && (payload.InputMode == "fd" || payload.InputMode == "local_file") {
+		inFile = f
+		input = nil
+	} else if payload.InputMode == "local_file" && input == nil && payload.InputURL != "" {
+		if f, err := os.Open(payload.InputURL); err == nil {
+			inFile = f
+			defer inFile.Close()
+		}
+	}
+
+	_, needsRetire, retired, err := h.pool.execOnHelper(
+		ctx,
+		h.helper,
+		h.lease,
+		helperwire.JobKindTranscode,
+		payload,
+		inFile,
+		input,
+		arenaFile,
+		true,
+		consumeOutput,
+		func(ready *helperwire.ReadyPayload) bool {
+			return helperReadyMatchesPayload(payload, ready)
+		},
+		false,
+		true,
+	)
+
+	h.mu.Lock()
+	if streamKey != "" {
+		h.streamKey = streamKey
+	}
+	if needsRetire {
+		h.needsRetire = true
+	}
+	if retired {
+		h.retired = true
+	}
+	h.mu.Unlock()
+
+	return err
 }
 
 // PoolSize returns the configured maximum helper process count for this pool.
@@ -113,61 +223,6 @@ func (p *Pool) PoolSize() int {
 		return 0
 	}
 	return p.cfg.PoolSize
-}
-
-// publishWarmKeysLocked publishes an immutable snapshot of warm stream keys
-// currently pinned on helpers in p.idleList so HasWarmStream and WarmStreamKeys
-// are 100% lock-free (eliminating Scheduler.mu -> Pool.idleMu lock nesting).
-// Caller must hold p.idleMu.
-func (p *Pool) publishWarmKeysLocked() {
-	if len(p.idleList) == 0 {
-		p.warmKeys.Store(nil)
-		return
-	}
-	keys := make([]string, 0, len(p.idleList))
-	for i := len(p.idleList) - 1; i >= 0; i-- {
-		if k := p.idleList[i].lastStreamKey; k != "" {
-			keys = append(keys, k)
-		}
-	}
-	if len(keys) == 0 {
-		p.warmKeys.Store(nil)
-		return
-	}
-	p.warmKeys.Store(&keys)
-}
-
-// HasWarmStream reports (lock-free) whether an idle warm helper in this pool
-// currently retains a cached StreamSession pinned to streamKey.
-func (p *Pool) HasWarmStream(streamKey string) bool {
-	if p == nil || streamKey == "" {
-		return false
-	}
-	ptr := p.warmKeys.Load()
-	if ptr == nil {
-		return false
-	}
-	for _, k := range *ptr {
-		if k == streamKey {
-			return true
-		}
-	}
-	return false
-}
-
-// WarmStreamKeys returns (lock-free) the stream keys currently pinned on idle
-// warm helpers in this pool (most recently used first).
-func (p *Pool) WarmStreamKeys() []string {
-	if p == nil {
-		return nil
-	}
-	ptr := p.warmKeys.Load()
-	if ptr == nil || len(*ptr) == 0 {
-		return nil
-	}
-	out := make([]string, len(*ptr))
-	copy(out, *ptr)
-	return out
 }
 
 func (h *warmHelper) slotLimit() int {
@@ -229,15 +284,12 @@ func (p *Pool) canAdmitBackgroundLocked() bool {
 }
 
 func (p *Pool) claimHelperForStreamLocked(h *warmHelper, lease slotLease, streamKey string, exactHit bool) {
-	if lease.stateful {
-		if streamKey != "" {
-			if exactHit {
-				p.sessionHits.Add(1)
-			} else {
-				p.sessionMisses.Add(1)
-			}
+	if lease.stateful && streamKey != "" {
+		if exactHit {
+			p.sessionHits.Add(1)
+		} else {
+			p.sessionMisses.Add(1)
 		}
-		h.activeStreamKey = streamKey
 	}
 	if p.isBackgroundLane(lease.lane) {
 		p.bgBusy++
@@ -251,7 +303,6 @@ func (p *Pool) removeFromIdleLocked(idx int) {
 	p.idleList[len(p.idleList)-1] = nil
 	p.idleList = p.idleList[:len(p.idleList)-1]
 	h.inIdleList = false
-	p.publishWarmKeysLocked()
 }
 
 func (p *Pool) removeHelperFromIdleLocked(h *warmHelper) {
@@ -375,7 +426,6 @@ func (p *Pool) pushIdleLocked(h *warmHelper) {
 	}
 	h.inIdleList = true
 	p.idleList = append(p.idleList, h)
-	p.publishWarmKeysLocked()
 }
 
 // popIdleLocked selects an available helper under p.idleMu for (lease, streamKey):
@@ -522,7 +572,7 @@ func (p *Pool) acquireHelper(ctx context.Context, lease slotLease, streamKey str
 			p.idleMu.Unlock()
 			// A helper was handed off concurrently; return it cleanly so none leaks.
 			if h := <-w.grantCh; h != nil {
-				p.releaseHelper(h, w.lease, false)
+				p.releaseHelper(h, w.lease, "", false, false)
 			}
 			return
 		}
@@ -554,7 +604,7 @@ func (p *Pool) acquireHelper(ctx context.Context, lease slotLease, streamKey str
 	}
 }
 
-func (p *Pool) releaseHelper(h *warmHelper, lease slotLease, countJob bool) {
+func (p *Pool) releaseHelper(h *warmHelper, lease slotLease, streamKey string, countJob bool, forceRetire bool) {
 	closed := p.isClosed()
 	isBg := p.isBackgroundLane(lease.lane)
 
@@ -564,37 +614,7 @@ func (p *Pool) releaseHelper(h *warmHelper, lease slotLease, countJob bool) {
 		h.jobsServed++
 	}
 	h.lastUsedAt = time.Now()
-	shouldRetire := closed || h.retired || h.jobsServed >= p.cfg.MaxJobsPerHelper
-
-	// Fast pinned-helper seek handoff: when a same-session seek reserved this
-	// exact warm stateful slot, keep statefulBusy == true and p.busy unchanged
-	// and transfer ownership straight into h.handoffCh without touching idleList
-	// or unrelated waiters.
-	if !shouldRetire && lease.stateful && h.handoffCh != nil {
-		ch := h.handoffCh
-		targetKey := h.handoffStreamKey
-		h.handoffCh = nil
-		h.handoffStreamKey = ""
-		h.stateMu.Unlock()
-		if targetKey != "" {
-			h.lastStreamKey = targetKey
-		}
-		if isBg && p.bgBusy > 0 {
-			p.bgBusy--
-			p.bgBusyAtomic.Store(int64(p.bgBusy))
-		}
-		p.claimHelperForStreamLocked(h, slotLease{lane: helperwire.LaneInteractive, stateful: true}, targetKey, true)
-		ch <- h
-		p.idleMu.Unlock()
-		return
-	}
-
-	var failedHandoff chan *warmHelper
-	if lease.stateful && h.handoffCh != nil {
-		failedHandoff = h.handoffCh
-		h.handoffCh = nil
-		h.handoffStreamKey = ""
-	}
+	shouldRetire := closed || forceRetire || h.retired || h.jobsServed >= p.cfg.MaxJobsPerHelper
 
 	h.releaseSlotLocked(lease.stateful)
 	p.busy.Add(-1)
@@ -603,19 +623,13 @@ func (p *Pool) releaseHelper(h *warmHelper, lease slotLease, countJob bool) {
 		p.bgBusyAtomic.Store(int64(p.bgBusy))
 	}
 
-	if lease.stateful && !h.statefulBusy {
-		if !closed && h.activeStreamKey != "" {
-			h.lastStreamKey = h.activeStreamKey
-		}
-		h.activeStreamKey = ""
+	if lease.stateful && !h.statefulBusy && !closed && streamKey != "" {
+		h.lastStreamKey = streamKey
 	}
 
 	if !shouldRetire {
 		hasCap := h.hasAnyCapacityLocked()
 		h.stateMu.Unlock()
-		if failedHandoff != nil {
-			close(failedHandoff)
-		}
 		for p.handoffHelperLocked(h) {
 		}
 		h.stateMu.Lock()
@@ -642,9 +656,6 @@ func (p *Pool) releaseHelper(h *warmHelper, lease slotLease, countJob bool) {
 		h.disposed = true
 	}
 	h.stateMu.Unlock()
-	if failedHandoff != nil {
-		close(failedHandoff)
-	}
 	if isBg {
 		p.drainBgWaitersFromIdleLocked()
 	}
@@ -670,22 +681,13 @@ func (p *Pool) releaseHelper(h *warmHelper, lease slotLease, countJob bool) {
 	}
 }
 
-func (p *Pool) retireHelperAndRespawn(h *warmHelper, lease slotLease) {
+func (p *Pool) retireHelperAndRespawn(h *warmHelper, lease slotLease, _ string) {
 	p.busy.Add(-1)
 	closed := p.isClosed()
 	isBg := p.isBackgroundLane(lease.lane)
 
 	p.idleMu.Lock()
-	var failedHandoff chan *warmHelper
-	if h.handoffCh != nil {
-		failedHandoff = h.handoffCh
-		h.handoffCh = nil
-		h.handoffStreamKey = ""
-	}
 	p.removeHelperFromIdleLocked(h)
-	if lease.stateful {
-		h.activeStreamKey = ""
-	}
 	if isBg && p.bgBusy > 0 {
 		p.bgBusy--
 		p.bgBusyAtomic.Store(int64(p.bgBusy))
@@ -702,9 +704,6 @@ func (p *Pool) retireHelperAndRespawn(h *warmHelper, lease slotLease) {
 		h.disposed = true
 	}
 	h.stateMu.Unlock()
-	if failedHandoff != nil {
-		close(failedHandoff)
-	}
 	if isBg {
 		p.drainBgWaitersFromIdleLocked()
 	}
@@ -916,9 +915,6 @@ func (p *Pool) reapIdleHelpersOnce(now time.Time) {
 		p.idleList[i] = nil
 	}
 	p.idleList = p.idleList[:kept]
-	if len(toReap) > 0 {
-		p.publishWarmKeysLocked()
-	}
 	p.idleMu.Unlock()
 
 	for _, h := range toReap {
@@ -1039,168 +1035,28 @@ func (p *Pool) isClosed() bool {
 	return p.closed
 }
 
-// HelperSupportsJob reports whether the resident goby-media-worker supports
-// executing payload on the configured hardware matrix and optional warm helper.
-func HelperSupportsJob(payload helperwire.JobStartPayload, hw hwspec.HardwareMatrix, ready *helperwire.ReadyPayload) bool {
-	sel, needVulkanToneMap, ok := helperSupportsPipeline(payload, hw)
-	if !ok {
-		return false
-	}
-	if ready != nil {
-		return helperReadyMatchesBackends(sel, needVulkanToneMap, ready)
-	}
-	return true
-}
-
-// helperSupportsPipeline validates payload's codecs, filters, and backend matrix
-// once, reusing already-selected payload backends when present instead of
-// re-running hw.SelectBackend redundantly.
-func helperSupportsPipeline(payload helperwire.JobStartPayload, hw hwspec.HardwareMatrix) (sel hwspec.BackendSelection, needVulkanToneMap bool, ok bool) {
-	switch payload.Mode {
-	case "audio_cmaf":
-		ac := strings.ToLower(strings.TrimSpace(payload.AudioCodec))
-		return hwspec.BackendSelection{
-			Decode: hwspec.BackendSoftware,
-			Filter: hwspec.BackendSoftware,
-			Encode: hwspec.BackendSoftware,
-		}, false, ac == "aac" || ac == "opus" || ac == "libopus"
-
-	case "window_cmaf":
-		if bc := strings.TrimSpace(payload.BurnSubtitleCodec); bc != "" && !helperSupportsBitmapSubtitleCodec(bc) {
-			return hwspec.BackendSelection{}, false, false
-		}
-		if payload.AudioCodec != "" && payload.AudioStreamIndex >= 0 {
-			ac := strings.ToLower(strings.TrimSpace(payload.AudioCodec))
-			if ac != "copy" && ac != "aac" && ac != "opus" && ac != "libopus" {
-				return hwspec.BackendSelection{}, false, false
-			}
-		}
-
-		vcodec := strings.ToLower(strings.TrimSpace(payload.VideoCodec))
-		if vcodec == "" {
-			vcodec = "h264"
-		}
-		if payload.DecodeBackend != "" && payload.FilterBackend != "" && payload.EncodeBackend != "" {
-			sel = hwspec.BackendSelection{
-				Decode: payload.DecodeBackend,
-				Filter: payload.FilterBackend,
-				Encode: payload.EncodeBackend,
-			}
-		} else {
-			sel = hw.SelectBackend(hwspec.BackendRequest{
-				SourceCodec:      payload.SourceCodec,
-				SourceBitDepth:   payload.SourceBitDepth,
-				SourceHDR:        payload.SourceHDR,
-				DVProfile:        payload.DVProfile,
-				DVBLCompatID:     payload.DVBLCompatID,
-				SourceInterlaced: payload.SourceInterlaced,
-				PreserveHDR:      payload.PreserveHDR,
-				TargetCodec:      vcodec,
-				TargetBitDepth:   payload.TargetBitDepth,
-				BurnSubtitle:     payload.BurnSubtitlePath != "" || strings.TrimSpace(payload.BurnSubtitleCodec) != "",
-			})
-			if payload.DecodeBackend != "" {
-				sel.Decode = payload.DecodeBackend
-			}
-			if payload.FilterBackend != "" {
-				sel.Filter = payload.FilterBackend
-			}
-			if payload.EncodeBackend != "" {
-				sel.Encode = payload.EncodeBackend
-			}
-		}
-
-		hdr := strings.ToLower(strings.TrimSpace(payload.SourceHDR))
-		isHDR := hdr != "" && hdr != "none" && hdr != "sdr"
-		isDV := hdr == "dolbyvision" || hdr == "dolby_vision" || hdr == "dovi" || hdr == "dv"
-		preserveHDR := payload.PreserveHDR && isHDR &&
-			(!isDV || hwspec.IsHDR10CompatibleDolbyVision(payload.DVProfile, payload.DVBLCompatID)) &&
-			vcodec != "h264" && vcodec != "avc"
-
-		if sel.Filter == hwspec.BackendVulkan && !hw.Filters.VulkanLibplacebo {
-			return hwspec.BackendSelection{}, false, false
-		}
-		if sel.Filter == hwspec.BackendVulkan && payload.SourceInterlaced && !hw.Filters.VulkanYadif {
-			return hwspec.BackendSelection{}, false, false
-		}
-		if isHDR && !preserveHDR {
-			if isDV && (sel.Filter != hwspec.BackendVulkan || !hw.Filters.VulkanLibplacebo) {
-				return hwspec.BackendSelection{}, false, false
-			}
-			if sel.Filter == hwspec.BackendVulkan {
-				needVulkanToneMap = true
-			}
-		} else if sel.Filter == hwspec.BackendVulkan && sel.Encode != hwspec.BackendVulkan && !payload.SourceInterlaced {
-			return hwspec.BackendSelection{}, false, false
-		}
-
-		if !helperSupportsVideoCodec(vcodec, sel.Encode) {
-			return hwspec.BackendSelection{}, false, false
-		}
-		return sel, needVulkanToneMap, true
-
-	default:
-		return hwspec.BackendSelection{}, false, false
-	}
-}
-
-func helperReadyMatchesBackends(sel hwspec.BackendSelection, needVulkanToneMap bool, ready *helperwire.ReadyPayload) bool {
+// helperReadyMatchesPayload verifies that a warm helper's advertised hardware
+// context matches the decode/filter/encode backends already selected by
+// hwspec.HardwareMatrix.SelectBackend in compute.BuildHelperPayload.
+func helperReadyMatchesPayload(payload helperwire.JobStartPayload, ready *helperwire.ReadyPayload) bool {
 	if ready == nil {
 		return true
 	}
-	if needVulkanToneMap {
-		rb := normalizeHWBackend(ready.HWBackend)
+	rb := normalizeHWBackend(ready.HWBackend)
+	if payload.FilterBackend == hwspec.BackendVulkan {
 		if !ready.HWContextWarm || (rb != hwspec.BackendVAAPI && rb != hwspec.BackendVulkan && rb != hwspec.BackendCUDA && rb != hwspec.BackendQSV) {
 			return false
 		}
 	}
-	if sel.Encode != "" && sel.Encode != hwspec.BackendSoftware {
-		if !ready.HWContextWarm || normalizeHWBackend(ready.HWBackend) != normalizeHWBackend(sel.Encode) {
+	if payload.EncodeBackend != "" && payload.EncodeBackend != hwspec.BackendSoftware {
+		if !ready.HWContextWarm || rb != normalizeHWBackend(payload.EncodeBackend) {
 			return false
 		}
 	}
-	if sel.Decode != "" && sel.Decode != hwspec.BackendSoftware {
-		if !ready.HWContextWarm || normalizeHWBackend(ready.HWBackend) != normalizeHWBackend(sel.Decode) {
+	if payload.DecodeBackend != "" && payload.DecodeBackend != hwspec.BackendSoftware {
+		if !ready.HWContextWarm || rb != normalizeHWBackend(payload.DecodeBackend) {
 			return false
 		}
 	}
 	return true
-}
-
-func helperSupportsBitmapSubtitleCodec(codec string) bool {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "pgs", "hdmv_pgs_subtitle", "pgssub",
-		"vobsub", "dvd_subtitle", "dvdsub",
-		"dvb_subtitle", "dvbsub":
-		return true
-	default:
-		return false
-	}
-}
-
-func helperSupportsVideoCodec(codec, encodeBackend string) bool {
-	c := strings.ToLower(strings.TrimSpace(codec))
-	eb := normalizeHWBackend(encodeBackend)
-	if eb == "" || eb == hwspec.BackendSoftware {
-		switch c {
-		case "h264", "avc", "hevc", "h265", "av1", "vp9", "mpeg4":
-			return true
-		default:
-			return false
-		}
-	}
-	if eb == hwspec.BackendVideoToolbox {
-		switch c {
-		case "h264", "avc", "hevc", "h265":
-			return true
-		default:
-			return false
-		}
-	}
-	switch c {
-	case "h264", "avc", "hevc", "h265", "av1":
-		return true
-	default:
-		return false
-	}
 }

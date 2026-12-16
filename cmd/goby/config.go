@@ -482,7 +482,7 @@ func (c Config) metadataRegistryConfig() metadata.DefaultRegistryConfig {
 	}
 }
 
-func (c Config) envBootstrapConfig(node *Node, lock adminapi.SetupLock, libs adminapi.LibraryAdmin) adminapi.EnvBootstrapConfig {
+func (c Config) envBootstrapConfig(node *Node, libs adminapi.LibraryAdmin) adminapi.EnvBootstrapConfig {
 	return adminapi.EnvBootstrapConfig{
 		NodeID:        c.NodeID,
 		AdminUser:     c.BootstrapAdminUser,
@@ -493,7 +493,6 @@ func (c Config) envBootstrapConfig(node *Node, lock adminapi.SetupLock, libs adm
 		MediaRoot:     c.MediaRoot,
 		Identity:      node.identity,
 		Jobs:          node.jobsRunner,
-		Lock:          lock,
 		Libraries:     libs,
 		Logger:        node.logger,
 	}

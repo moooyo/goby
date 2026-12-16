@@ -385,7 +385,7 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 	if err := json.Unmarshal(filtersRec.Body.Bytes(), &filtersDTO); err != nil {
 		t.Fatalf("unmarshal /Items/Filters: %v", err)
 	}
-	if len(filtersDTO.Genres) != 1 || filtersDTO.Genres[0] != "Sci-Fi" ||
+	if len(filtersDTO.Genres) != 2 || !strings.EqualFold(filtersDTO.Genres[0], "Drama") || !strings.EqualFold(filtersDTO.Genres[1], "Sci-Fi") ||
 		len(filtersDTO.Years) != 2 || filtersDTO.Years[0] != 2014 || filtersDTO.Years[1] != 2013 {
 		t.Fatalf("unexpected /Items/Filters DTO: %+v", filtersDTO)
 	}

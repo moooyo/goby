@@ -292,26 +292,6 @@ func (r *HelperPoolRunner) poisonTTL() time.Duration {
 	return defaultPoisonAssetTTL
 }
 
-// HasWarmStream reports whether the video helper pool currently has an idle
-// warm helper pinned to streamKey.
-func (r *HelperPoolRunner) HasWarmStream(streamKey string) bool {
-	if r == nil || r.Pool == nil {
-		return false
-	}
-	return r.Pool.HasWarmStream(streamKey)
-}
-
-// ReserveSeekHandoff pins the currently busy warm helper serving streamKey on
-// the target pool for mode so a same-session seek reuses that exact helper
-// process without releasing and re-acquiring a pool slot.
-func (r *HelperPoolRunner) ReserveSeekHandoff(mode, streamKey string) *gpupool.SeekHandoff {
-	pool := r.poolForMode(mode)
-	if pool == nil || !pool.Enabled() {
-		return nil
-	}
-	return pool.ReserveSeekHandoff(streamKey)
-}
-
 // BatchSize returns the bounded short-batch segment count produced per local
 // worker dispatch (defaulting to DefaultRemoteBatchSegments = 4).
 func (r *HelperPoolRunner) BatchSize() int {
@@ -336,9 +316,10 @@ func boundSoftwareBatch(p *helperwire.JobStartPayload, batch int) {
 }
 
 var (
-	_ BackendRunner      = (*HelperPoolRunner)(nil)
-	_ ArenaBackendRunner = (*HelperPoolRunner)(nil)
-	_ BatchRunner        = (*HelperPoolRunner)(nil)
+	_ BackendRunner            = (*HelperPoolRunner)(nil)
+	_ ArenaBackendRunner       = (*HelperPoolRunner)(nil)
+	_ PinnedArenaBackendRunner = (*HelperPoolRunner)(nil)
+	_ BatchRunner              = (*HelperPoolRunner)(nil)
 )
 
 func StreamKeyForRequest(req SegmentRequest) string {
@@ -383,20 +364,47 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 // file elsewhere) passed via SCM_RIGHTS so emitted media parts bypass Go heap
 // copies completely. Helpers emitting inline frames remain fully supported.
 func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, part StreamPart, isFinal bool) error) error {
+	retained, err := r.RunStreamWithHandle(ctx, rawReq, nil, emitPart)
+	if retained != nil {
+		retained.Release()
+	}
+	return err
+}
+
+// RunStreamWithHandle executes one local Rust worker transcode stream on the
+// explicitly supplied *gpupool.Handle (or checks out a warm handle when nil or
+// mismatched/dead) and returns the still-checked-out handle when alive so
+// Scheduler can pin the exact warm worker across same-session seeks.
+func (r *HelperPoolRunner) RunStreamWithHandle(
+	ctx context.Context,
+	rawReq SegmentRequest,
+	handle *gpupool.Handle,
+	emitPart func(segIndex int, part StreamPart, isFinal bool) error,
+) (*gpupool.Handle, error) {
+	releaseHandle := func() {
+		if handle != nil {
+			handle.Release()
+			handle = nil
+		}
+	}
 	targetPool := r.poolForMode(rawReq.Mode)
 	if r == nil || targetPool == nil || !targetPool.Enabled() {
-		return errors.New("compute: resident Rust media engine pool is not configured")
+		releaseHandle()
+		return nil, errors.New("compute: resident Rust media engine pool is not configured")
 	}
 	req, err := rawReq.normalized()
 	if err != nil {
-		return err
+		releaseHandle()
+		return nil, err
 	}
 	targetPool = r.poolForMode(req.Mode)
 	if targetPool == nil || !targetPool.Enabled() {
-		return errors.New("compute: resident Rust media engine pool is not configured")
+		releaseHandle()
+		return nil, errors.New("compute: resident Rust media engine pool is not configured")
 	}
 	if r.poison.isPoisoned(req.AssetID, req.MediaRevision, r.poisonNow(), r.poisonTTL()) {
-		return fmt.Errorf("%w: asset %d rev %d blocked by poison-asset circuit breaker after repeated helper crashes",
+		releaseHandle()
+		return nil, fmt.Errorf("%w: asset %d rev %d blocked by poison-asset circuit breaker after repeated helper crashes",
 			ErrUnsupportedInput, req.AssetID, req.MediaRevision)
 	}
 
@@ -411,13 +419,15 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 	switch req.Mode {
 	case ModeWindowCMAF:
 		if req.WindowSpec == nil {
-			return fmt.Errorf("%w: window_spec is required for %s", ErrUnsupportedInput, ModeWindowCMAF)
+			releaseHandle()
+			return nil, fmt.Errorf("%w: window_spec is required for %s", ErrUnsupportedInput, ModeWindowCMAF)
 		}
 		s := *req.WindowSpec
 		if s.BurnSubtitlePath == "" && len(s.BurnSubtitleData) > 0 {
 			tmpPath, mErr := WriteEphemeralBurnSubtitle(s.BurnSubtitleData, s.BurnSubtitleExt)
 			if mErr != nil {
-				return fmt.Errorf("compute: materialize inline burn subtitle: %w", mErr)
+				releaseHandle()
+				return nil, fmt.Errorf("compute: materialize inline burn subtitle: %w", mErr)
 			}
 			ephemeralSubTmp = tmpPath
 			s.BurnSubtitlePath = tmpPath
@@ -426,16 +436,19 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 		req.WindowSpec = &s
 	case ModeAudioCMAF:
 		if req.AudioSpec == nil {
-			return fmt.Errorf("%w: audio_spec is required for %s", ErrUnsupportedInput, ModeAudioCMAF)
+			releaseHandle()
+			return nil, fmt.Errorf("%w: audio_spec is required for %s", ErrUnsupportedInput, ModeAudioCMAF)
 		}
 		specInput = req.AudioSpec.Input
 	default:
-		return fmt.Errorf("%w: unsupported mode %q", ErrUnsupportedInput, req.Mode)
+		releaseHandle()
+		return nil, fmt.Errorf("%w: unsupported mode %q", ErrUnsupportedInput, req.Mode)
 	}
 
 	inputMode, inputURL, inputOK := resolveHelperInput(req, specInput)
 	if !inputOK {
-		return fmt.Errorf("%w: no usable input for goby-media-worker", ErrUnsupportedInput)
+		releaseHandle()
+		return nil, fmt.Errorf("%w: no usable input for goby-media-worker", ErrUnsupportedInput)
 	}
 
 	startSeg := max(0, req.SegmentIndex)
@@ -444,7 +457,8 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 	}
 	basePayload, _, chunked, err := BuildHelperPayload(req, nextJobID(), inputMode, inputURL, r.Hardware)
 	if err != nil {
-		return err
+		releaseHandle()
+		return nil, err
 	}
 
 	maxSegs := r.BatchSize()
@@ -459,21 +473,37 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 		MaxSegments: maxSegs,
 	}
 
-	handoff := seekHandoffFromContext(ctx)
-	defer handoff.Cancel()
+	if handle != nil && (handle.Pool() != targetPool || !handle.Alive()) {
+		releaseHandle()
+	}
 
 	for attempt := range 2 {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			if handle != nil && !handle.Alive() {
+				releaseHandle()
+			}
+			return handle, ctx.Err()
 		}
 		payload := basePayload
 		if attempt > 0 {
 			payload.JobID = nextJobID()
 		}
 
+		if handle == nil {
+			checkedOut, cerr := targetPool.Checkout(ctx, payload.StreamKey)
+			if cerr != nil {
+				if errors.Is(cerr, gpupool.ErrPoolBusy) {
+					return nil, fmt.Errorf("%w: %w", ErrPoolBusy, cerr)
+				}
+				return nil, cerr
+			}
+			handle = checkedOut
+		}
+
 		inputReader, cleanupIn, openErr := openRunnerInput(ctx, req, &payload)
 		if openErr != nil {
-			return openErr
+			releaseHandle()
+			return nil, openErr
 		}
 
 		var (
@@ -485,13 +515,8 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 			arenaOSFile = a.File()
 		}
 
-		var attemptHandoff *gpupool.SeekHandoff
-		if attempt == 0 && handoff != nil {
-			attemptHandoff = handoff
-			handoff = nil
-		}
 		emittedAny := false
-		runErr := targetPool.RunJobWithArenaPinned(ctx, payload, inputReader, arenaOSFile, attemptHandoff, func(outR io.Reader) (bool, error) {
+		runErr := handle.RunTranscode(ctx, payload, inputReader, arenaOSFile, func(outR io.Reader) (bool, error) {
 			return ConsumeMediaFrameArenaParts(outR, arena, consumeOpts, func(segIndex int, part StreamPart, isFinal bool) error {
 				emittedAny = true
 				return emitPart(segIndex, part, isFinal)
@@ -506,24 +531,33 @@ func (r *HelperPoolRunner) RunStreamArenaFrames(ctx context.Context, rawReq Segm
 
 		if runErr == nil {
 			r.poison.clear(req.AssetID, req.MediaRevision)
-			return nil
+			if !handle.Alive() {
+				releaseHandle()
+			}
+			return handle, nil
+		}
+		if !handle.Alive() {
+			releaseHandle()
 		}
 		if errors.Is(runErr, gpupool.ErrPoolBusy) {
-			return fmt.Errorf("%w: %w", ErrPoolBusy, runErr)
+			releaseHandle()
+			return nil, fmt.Errorf("%w: %w", ErrPoolBusy, runErr)
 		}
 		var jobErr gpupool.JobError
 		if errors.As(runErr, &jobErr) && jobErr.Code == "unsupported" {
-			return fmt.Errorf("%w: %w", ErrUnsupportedInput, runErr)
+			return handle, fmt.Errorf("%w: %w", ErrUnsupportedInput, runErr)
 		}
 		if ctx.Err() == nil && isHelperCrashError(runErr) {
 			strikes := r.poison.recordCrash(req.AssetID, req.MediaRevision, r.poisonNow(), r.poisonTTL())
 			if !emittedAny && attempt == 0 && strikes < poisonAssetStrikeLimit {
+				releaseHandle()
 				continue
 			}
 		}
-		return runErr
+		return handle, runErr
 	}
-	return errors.New("compute: helper retry loop exhausted")
+	releaseHandle()
+	return nil, errors.New("compute: helper retry loop exhausted")
 }
 
 func openRunnerInput(

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -116,21 +117,17 @@ func (h *Handler) signItemDetail(principal identity.Principal, detail *catalog.I
 	}
 }
 
-func (h *Handler) handleHome(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleHome(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (catalog.HomeResult, error) {
 	if h.catalog == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "catalog service unavailable")
-		return
+		return catalog.HomeResult{}, httpedge.ServiceUnavailable("catalog service unavailable")
 	}
-	limit, ok := parseIntQuery(r, "limit", 20, 1, 100)
+	limit, ok := httpedge.ParseIntQuery(r, "limit", 20, 1, 100)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid limit parameter")
-		return
+		return catalog.HomeResult{}, httpedge.BadRequest("invalid limit parameter")
 	}
-	access := userAccessFromPrincipal(principal)
-	res, err := h.catalog.Home(r.Context(), access, limit)
+	res, err := h.catalog.Home(r.Context(), userAccessFromPrincipal(principal), limit)
 	if err != nil {
-		writeCatalogError(w, err)
-		return
+		return catalog.HomeResult{}, err
 	}
 	if res.Views == nil {
 		res.Views = []catalog.LibraryView{}
@@ -147,35 +144,30 @@ func (h *Handler) handleHome(w http.ResponseWriter, r *http.Request, principal i
 	h.signItemSummaries(principal, res.Resume)
 	h.signItemSummaries(principal, res.NextUp)
 	h.signItemSummaries(principal, res.Latest)
-	writeJSON(w, http.StatusOK, res)
+	return res, nil
 }
 
-func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleLibraryItems(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (ItemPageResponse, error) {
 	if h.catalog == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "catalog service unavailable")
-		return
+		return ItemPageResponse{}, httpedge.ServiceUnavailable("catalog service unavailable")
 	}
-	libraryID, ok := parsePositiveID(r.PathValue("libraryId"))
+	libraryID, ok := httpedge.ParsePositiveID(r.PathValue("libraryId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid libraryId")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid libraryId")
 	}
-	offset, ok := parseIntQuery(r, "offset", 0, 0, 1_000_000)
+	offset, ok := httpedge.ParseIntQuery(r, "offset", 0, 0, 1_000_000)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid offset parameter")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid offset parameter")
 	}
-	limit, ok := parseIntQuery(r, "limit", 50, 1, 500)
+	limit, ok := httpedge.ParseIntQuery(r, "limit", 50, 1, 500)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid limit parameter")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid limit parameter")
 	}
 
 	kind := catalog.ItemKind(strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind"))))
 	sortBy, ok := parseSortField(r.URL.Query().Get("sort_by"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "unsupported sort_by parameter")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("unsupported sort_by parameter")
 	}
 	desc := parseDescending(r)
 
@@ -183,54 +175,44 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 	tags := parseStringListQuery(r, "tag")
 	years, ok := parseYearsQuery(r, "year")
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid year parameter")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid year parameter")
 	}
 	yearMin, ok := parseOptionalYearQuery(r, "year_min")
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid year_min parameter")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid year_min parameter")
 	}
 	yearMax, ok := parseOptionalYearQuery(r, "year_max")
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid year_max parameter")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid year_max parameter")
 	}
 	if yearMin != nil && yearMax != nil && *yearMin > *yearMax {
-		writeError(w, http.StatusBadRequest, "invalid_request", "year_min must not exceed year_max")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("year_min must not exceed year_max")
 	}
 	codec := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("codec")))
 	minHeight, ok := parseOptionalHeightQuery(r, "min_height")
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid min_height parameter")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid min_height parameter")
 	}
 	maxHeight, ok := parseOptionalHeightQuery(r, "max_height")
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid max_height parameter")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid max_height parameter")
 	}
 	if minHeight > 0 && maxHeight > 0 && minHeight > maxHeight {
-		writeError(w, http.StatusBadRequest, "invalid_request", "min_height must not exceed max_height")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("min_height must not exceed max_height")
 	}
 	watched, ok := parseOptionalBoolQuery(r, "watched")
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid watched parameter")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid watched parameter")
 	}
 	favorite, ok := parseOptionalBoolQuery(r, "favorite")
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid favorite parameter")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid favorite parameter")
 	}
 	startsWith := strings.TrimSpace(r.URL.Query().Get("starts_with"))
 
 	skipTotalParam, ok := parseOptionalBoolQuery(r, "skip_total")
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid skip_total parameter")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid skip_total parameter")
 	}
 	skipTotal := skipTotalParam != nil && *skipTotalParam
 
@@ -243,31 +225,26 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 	)
 	if rawCursor != "" {
 		if rawAfterID != "" || rawAfterSortKey != "" {
-			writeError(w, http.StatusBadRequest, "invalid_request", "cursor cannot be combined with after_id or after_sort_key")
-			return
+			return ItemPageResponse{}, httpedge.BadRequest("cursor cannot be combined with after_id or after_sort_key")
 		}
 		k, id, valid := catalog.DecodeBrowseCursor(rawCursor)
 		if !valid {
-			writeError(w, http.StatusBadRequest, "invalid_request", "invalid cursor parameter")
-			return
+			return ItemPageResponse{}, httpedge.BadRequest("invalid cursor parameter")
 		}
 		afterSortKey = k
 		afterID = id
 	} else if rawAfterID != "" {
-		id, valid := parsePositiveID(rawAfterID)
+		id, valid := httpedge.ParsePositiveID(rawAfterID)
 		if !valid {
-			writeError(w, http.StatusBadRequest, "invalid_request", "invalid after_id parameter")
-			return
+			return ItemPageResponse{}, httpedge.BadRequest("invalid after_id parameter")
 		}
 		afterID = id
 		afterSortKey = rawAfterSortKey
 	} else if rawAfterSortKey != "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "after_sort_key requires after_id")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("after_sort_key requires after_id")
 	}
 	if afterID > 0 && !catalog.ValidateBrowseCursorKey(sortBy, afterSortKey) {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid after_sort_key for sort_by")
-		return
+		return ItemPageResponse{}, httpedge.BadRequest("invalid after_sort_key for sort_by")
 	}
 
 	hasFacetFilter := len(genres) > 0 ||
@@ -296,8 +273,7 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 		hasMore = offset+len(items) < total
 	} else {
 		if !access.AllowsLibrary(libraryID) {
-			writeCatalogError(w, catalog.ErrForbidden)
-			return
+			return ItemPageResponse{}, catalog.ErrForbidden
 		}
 		var kinds []catalog.ItemKind
 		if kind != "" {
@@ -342,8 +318,7 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 		}
 	}
 	if err != nil {
-		writeCatalogError(w, err)
-		return
+		return ItemPageResponse{}, err
 	}
 	if items == nil {
 		items = []catalog.ItemSummary{}
@@ -353,116 +328,70 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 		nextCursor = catalog.EncodeBrowseCursor(sortBy, items[len(items)-1])
 	}
 	h.signItemSummaries(principal, items)
-	writeJSON(w, http.StatusOK, ItemPageResponse{
+	return ItemPageResponse{
 		Items:      items,
 		Total:      total,
 		Offset:     offset,
 		Limit:      limit,
 		NextCursor: nextCursor,
-	})
+	}, nil
 }
 
-func (h *Handler) handleSeriesSeasons(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleSeriesSeasons(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (ItemListResponse, error) {
 	if h.catalog == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "catalog service unavailable")
-		return
+		return ItemListResponse{}, httpedge.ServiceUnavailable("catalog service unavailable")
 	}
-	seriesID, ok := parsePositiveID(r.PathValue("seriesId"))
+	seriesID, ok := httpedge.ParsePositiveID(r.PathValue("seriesId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid seriesId")
-		return
+		return ItemListResponse{}, httpedge.BadRequest("invalid seriesId")
 	}
-	access := userAccessFromPrincipal(principal)
-	items, err := h.catalog.SeriesDrillDown(r.Context(), access, seriesID, 0)
+	items, err := h.catalog.SeriesDrillDown(r.Context(), userAccessFromPrincipal(principal), seriesID, 0)
 	if err != nil {
-		writeCatalogError(w, err)
-		return
+		return ItemListResponse{}, err
 	}
 	if items == nil {
 		items = []catalog.ItemSummary{}
 	}
 	h.signItemSummaries(principal, items)
-	writeJSON(w, http.StatusOK, ItemListResponse{
-		Items: items,
-		Total: len(items),
-	})
+	return ItemListResponse{Items: items, Total: len(items)}, nil
 }
 
-func (h *Handler) handleSeriesEpisodes(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleSeriesEpisodes(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (ItemListResponse, error) {
 	if h.catalog == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "catalog service unavailable")
-		return
+		return ItemListResponse{}, httpedge.ServiceUnavailable("catalog service unavailable")
 	}
-	seriesID, ok := parsePositiveID(r.PathValue("seriesId"))
+	seriesID, ok := httpedge.ParsePositiveID(r.PathValue("seriesId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid seriesId")
-		return
+		return ItemListResponse{}, httpedge.BadRequest("invalid seriesId")
 	}
 
-	access := userAccessFromPrincipal(principal)
-	rawSeason := strings.TrimSpace(r.URL.Query().Get("season_id"))
-	if rawSeason != "" {
-		seasonID, ok := parsePositiveID(rawSeason)
-		if !ok {
-			writeError(w, http.StatusBadRequest, "invalid_request", "invalid season_id parameter")
-			return
+	var seasonID int64
+	if rawSeason := strings.TrimSpace(r.URL.Query().Get("season_id")); rawSeason != "" {
+		parsed, valid := httpedge.ParsePositiveID(rawSeason)
+		if !valid {
+			return ItemListResponse{}, httpedge.BadRequest("invalid season_id parameter")
 		}
-		items, err := h.catalog.SeriesDrillDown(r.Context(), access, seriesID, seasonID)
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		if items == nil {
-			items = []catalog.ItemSummary{}
-		}
-		h.signItemSummaries(principal, items)
-		writeJSON(w, http.StatusOK, ItemListResponse{
-			Items: items,
-			Total: len(items),
-		})
-		return
+		seasonID = parsed
 	}
 
-	// No season_id specified: gather all episodes across every visible season in display order.
-	topLevel, err := h.catalog.SeriesDrillDown(r.Context(), access, seriesID, 0)
+	episodes, err := h.catalog.SeriesEpisodes(r.Context(), userAccessFromPrincipal(principal), seriesID, seasonID)
 	if err != nil {
-		writeCatalogError(w, err)
-		return
+		return ItemListResponse{}, err
 	}
-	episodes := make([]catalog.ItemSummary, 0)
-	for _, entry := range topLevel {
-		if entry.Kind == catalog.KindEpisode {
-			episodes = append(episodes, entry)
-			continue
-		}
-		if entry.Kind == catalog.KindSeason {
-			seasonEps, err := h.catalog.SeriesDrillDown(r.Context(), access, seriesID, entry.ID)
-			if err != nil {
-				if errors.Is(err, catalog.ErrForbidden) || errors.Is(err, catalog.ErrNotFound) {
-					continue
-				}
-				writeCatalogError(w, err)
-				return
-			}
-			episodes = append(episodes, seasonEps...)
-		}
+	if episodes == nil {
+		episodes = []catalog.ItemSummary{}
 	}
 	h.signItemSummaries(principal, episodes)
-	writeJSON(w, http.StatusOK, ItemListResponse{
-		Items: episodes,
-		Total: len(episodes),
-	})
+	return ItemListResponse{Items: episodes, Total: len(episodes)}, nil
 }
 
-func (h *Handler) handleGetItem(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleGetItem(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (*catalog.ItemDetail, error) {
 	if h.catalog == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "catalog service unavailable")
-		return
+		return nil, httpedge.ServiceUnavailable("catalog service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		return
+		return nil, httpedge.BadRequest("invalid itemId")
 	}
 	access := userAccessFromPrincipal(principal)
 	detail, err := h.catalog.GetDetail(r.Context(), access, itemID)
@@ -472,53 +401,41 @@ func (h *Handler) handleGetItem(w http.ResponseWriter, r *http.Request, principa
 			if sumErr == nil {
 				det := &catalog.ItemDetail{ItemSummary: sum}
 				h.signItemDetail(principal, det)
-				writeJSON(w, http.StatusOK, det)
-				return
+				return det, nil
 			}
-			writeCatalogError(w, sumErr)
-			return
+			return nil, sumErr
 		}
-		writeCatalogError(w, err)
-		return
+		return nil, err
 	}
 	h.signItemDetail(principal, detail)
-	writeJSON(w, http.StatusOK, detail)
+	return detail, nil
 }
 
-func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleSearch(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (ItemListResponse, error) {
 	if h.catalog == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "catalog service unavailable")
-		return
+		return ItemListResponse{}, httpedge.ServiceUnavailable("catalog service unavailable")
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
 		q = strings.TrimSpace(r.URL.Query().Get("query"))
 	}
-	limit, ok := parseIntQuery(r, "limit", 25, 1, 100)
+	limit, ok := httpedge.ParseIntQuery(r, "limit", 25, 1, 100)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid limit parameter")
-		return
+		return ItemListResponse{}, httpedge.BadRequest("invalid limit parameter")
 	}
 	if q == "" {
-		writeJSON(w, http.StatusOK, ItemListResponse{Items: []catalog.ItemSummary{}, Total: 0})
-		return
+		return ItemListResponse{Items: []catalog.ItemSummary{}, Total: 0}, nil
 	}
 
-	kinds := parseItemKinds(r)
-	access := userAccessFromPrincipal(principal)
-	items, err := h.catalog.Search(r.Context(), access, q, kinds, limit)
+	items, err := h.catalog.Search(r.Context(), userAccessFromPrincipal(principal), q, parseItemKinds(r), limit)
 	if err != nil {
-		writeCatalogError(w, err)
-		return
+		return ItemListResponse{}, err
 	}
 	if items == nil {
 		items = []catalog.ItemSummary{}
 	}
 	h.signItemSummaries(principal, items)
-	writeJSON(w, http.StatusOK, ItemListResponse{
-		Items: items,
-		Total: len(items),
-	})
+	return ItemListResponse{Items: items, Total: len(items)}, nil
 }
 
 func parseSortField(raw string) (catalog.SortField, bool) {

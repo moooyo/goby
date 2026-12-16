@@ -2,6 +2,7 @@ pub mod cancel;
 pub mod dispatch;
 pub mod slab;
 pub mod wire;
+pub mod wire_types_gen;
 
 pub use cancel::CancelState;
 pub use dispatch::{
@@ -12,8 +13,8 @@ pub use dispatch::{
 };
 pub use slab::{JobInput, JobOutput, SlabMapping, SlabOutputWriter, SlabSlice};
 pub use wire::{
-    deserialize_null_default, ignore_sigpipe, is_seqpacket_socket, parse_raw_spec,
-    parse_transcode_spec, read_ctrl_message, ControlWriter, CtrlReader, HelloPayload,
-    IncomingMessage, JobResult, JobStartPayload, OutgoingMessage, SegmentWindow, SlabRange,
-    SocketControlWriter, WireError, MAX_CONTROL_FRAME_BYTES, MAX_CTRL_FDS,
+    ignore_sigpipe, is_seqpacket_socket, parse_raw_spec, parse_transcode_spec, read_ctrl_message,
+    ControlWriter, CtrlReader, JobResult, SlabRange, SocketControlWriter, WireError,
+    MAX_CONTROL_FRAME_BYTES, MAX_CTRL_FDS,
 };
+pub use wire_types_gen::*;

@@ -70,9 +70,32 @@ func TestRegistryOpenAPIAndTypeScriptDeterminism(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	// Verify live HandleJSON routing works end-to-end.
+	// Verify OpMeta.Auth is automatically enforced on registered routes when no
+	// valid identity/token is provided, and that AuthPublic routes execute directly.
+	unauthRec := httptest.NewRecorder()
+	unauthReq := httptest.NewRequest(http.MethodPost, "/sample/items/7", strings.NewReader(`{"title":"hello"}`))
+	reg.Handler().ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("AuthBearer without identity status=%d, want 503", unauthRec.Code)
+	}
+
+	HandleJSON(reg, OpMeta{
+		OperationID:   "createPublicSample",
+		Method:        http.MethodPost,
+		Path:          "/sample/public/{itemId}",
+		Summary:       "Create public sample item",
+		Auth:          AuthPublic,
+		PathParams:    []ParamSpec{{Name: "itemId", Type: "integer", Format: "int64", Required: true}},
+		SuccessStatus: http.StatusCreated,
+	}, func(_ http.ResponseWriter, _ *http.Request, req sampleCreateReq) (sampleDetail, error) {
+		return sampleDetail{
+			sampleBase: sampleBase{ID: 7, Role: "admin"},
+			Tags:       []string{req.Title},
+		}, nil
+	})
+
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/sample/items/7", strings.NewReader(`{"title":"hello"}`))
+	req := httptest.NewRequest(http.MethodPost, "/sample/public/7", strings.NewReader(`{"title":"hello"}`))
 	reg.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("HandleJSON status=%d body=%s", rec.Code, rec.Body.String())

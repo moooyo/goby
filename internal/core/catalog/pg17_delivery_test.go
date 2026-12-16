@@ -1,4 +1,4 @@
-package main
+package catalog_test
 
 import (
 	"errors"
@@ -7,11 +7,12 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/media"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 func TestPG17DeliveryPointAndBatchParity(t *testing.T) {
 	ctx := t.Context()
-	pool := resetCleanRoomDB(t, ctx, requirePG17TestURL(t))
+	pool := testutil.ResetCleanRoomDB(t, ctx, testutil.RequirePG17TestURL(t))
 	defer pool.Close()
 	// Asset 21 is both direct and referenced by two parts; 22 is reachable
 	// through a part only. Neither path should duplicate stream facts.

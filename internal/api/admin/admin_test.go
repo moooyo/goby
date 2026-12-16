@@ -1170,7 +1170,7 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 		t.Fatalf("create library status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	newName := "Cinema"
-	scheme := "dvd"
+	scheme := catalog.OrderingDVD
 	rec = doReq(http.MethodPatch, "/admin/v1/libraries/1", adminTok, adminapi.UpdateLibraryInput{
 		Name:                  &newName,
 		DefaultOrderingScheme: &scheme,
@@ -1183,7 +1183,7 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 	if updatedLib.Name != "Cinema" || updatedLib.DefaultOrderingScheme != "dvd" {
 		t.Fatalf("unexpected patched library: %+v", updatedLib)
 	}
-	badScheme := "chronological"
+	badScheme := catalog.OrderingScheme("chronological")
 	if rec := doReq(http.MethodPatch, "/admin/v1/libraries/1", adminTok, adminapi.UpdateLibraryInput{DefaultOrderingScheme: &badScheme}); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid ordering scheme, got %d", rec.Code)
 	}

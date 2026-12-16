@@ -2,13 +2,13 @@ package apiv1
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -82,7 +82,7 @@ type eventHub struct {
 	clients map[*sseClient]struct{}
 }
 
-func newEventHub(nowFn func() time.Time, pingInterval, _ time.Duration) *eventHub {
+func newEventHub(nowFn func() time.Time, pingInterval time.Duration) *eventHub {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
@@ -362,41 +362,12 @@ func (hub *eventHub) pushAdminSignal(eventType RealtimeEventType) {
 	}
 }
 
-func extractEventsToken(r *http.Request) (string, bool) {
-	if tok, ok := extractBearerToken(r.Header.Get("Authorization")); ok {
-		return tok, true
-	}
-	if q := strings.TrimSpace(r.URL.Query().Get("access_token")); q != "" {
-		return q, true
-	}
-	return "", false
-}
-
 // handleEvents serves GET /api/v1/events as a standard HTTP Server-Sent Events
 // (text/event-stream) feed delivering RBAC-filtered refresh hints.
-func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
-	if h.identity == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "identity service unavailable")
-		return
-	}
-	tok, ok := extractEventsToken(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
-		return
-	}
-	principal, err := h.identity.ResolveToken(r.Context(), tok)
-	if err != nil {
-		if errors.Is(err, identity.ErrDisabled) {
-			writeError(w, http.StatusForbidden, "user_disabled", "user account is disabled")
-			return
-		}
-		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session token")
-		return
-	}
-
+func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "response writer does not support streaming")
+		httpedge.WriteError(w, http.StatusInternalServerError, "streaming_unsupported", "response writer does not support streaming")
 		return
 	}
 
@@ -409,7 +380,7 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		done:      make(chan struct{}),
 	}
 	if !h.events.register(client) {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "server shutting down")
+		httpedge.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "server shutting down")
 		return
 	}
 	defer h.events.unregister(client)

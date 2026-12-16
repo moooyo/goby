@@ -193,57 +193,32 @@ func (l *SharedFontLibrary) Scan(ctx context.Context, scanner ExternalFontNameSc
 			continue
 		}
 
+		hasher := sha256.New()
+		n, copyErr := io.Copy(hasher, io.LimitReader(f, maxFontSubsetInputBytes+1))
+		if copyErr != nil || n == 0 || n > maxFontSubsetInputBytes {
+			_ = f.Close()
+			continue
+		}
+		key := SharedFontKeyPrefix + hex.EncodeToString(hasher.Sum(nil))
+		if _, dup := next.byKey[key]; dup {
+			_ = f.Close()
+			continue
+		}
+		size := n
+
 		var (
-			key   string
-			size  int64
 			faces []subtitle.FontFaceNames
 			valid bool
 		)
-
 		if scanner != nil {
-			hasher := sha256.New()
-			n, copyErr := io.Copy(hasher, io.LimitReader(f, maxFontSubsetInputBytes+1))
-			if copyErr != nil || n == 0 || n > maxFontSubsetInputBytes {
-				_ = f.Close()
-				continue
-			}
-			key = SharedFontKeyPrefix + hex.EncodeToString(hasher.Sum(nil))
-			if _, dup := next.byKey[key]; dup {
-				_ = f.Close()
-				continue
-			}
-			size = n
-
-			scanned := false
 			if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
 				if hbFaces, hbValid, serr := scanner(ctx, f, nil); serr == nil {
 					faces = hbFaces
 					valid = hbValid
-					scanned = true
 				}
 			}
-			if !scanned {
-				if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
-					if data, rErr := io.ReadAll(io.LimitReader(f, maxFontSubsetInputBytes+1)); rErr == nil && len(data) > 0 && len(data) <= maxFontSubsetInputBytes {
-						faces, valid = subtitle.ParseSFNTNames(data)
-					}
-				}
-			}
-			_ = f.Close()
-		} else {
-			data, readErr := io.ReadAll(io.LimitReader(f, maxFontSubsetInputBytes+1))
-			_ = f.Close()
-			if readErr != nil || len(data) == 0 || len(data) > maxFontSubsetInputBytes {
-				continue
-			}
-			sum := sha256.Sum256(data)
-			key = SharedFontKeyPrefix + hex.EncodeToString(sum[:])
-			if _, dup := next.byKey[key]; dup {
-				continue
-			}
-			size = int64(len(data))
-			faces, valid = subtitle.ParseSFNTNames(data)
 		}
+		_ = f.Close()
 
 		filename := path.Base(rel)
 		entry := SharedFontEntry{

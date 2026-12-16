@@ -132,6 +132,17 @@ Dialogue: Sign,看板文字
 	if err != nil {
 		t.Fatalf("put ass: %v", err)
 	}
+	// Precomputed Rust extract_subs .ass-fonts.json sidecar.
+	assSidecar, err := json.Marshal(subtitle.ASSFontAnalysis{
+		ReferencedFonts: []string{"noto sans cjk sc", "方正兰亭黑_gbk"},
+		Codepoints:      subtitle.CollectScriptCodepoints([]byte(assCHS)),
+	})
+	if err != nil {
+		t.Fatalf("marshal ass sidecar: %v", err)
+	}
+	if err := blob.PutSidecar(ctx, store, assBlobKey, blob.SidecarASSFonts, assSidecar); err != nil {
+		t.Fatalf("PutSidecar ass: %v", err)
+	}
 
 	fontSCBytes := makeTestSFNT([]fontTestNameRec{
 		{platformID: 3, encodingID: 1, langID: 0x0804, nameID: 1, text: "方正兰亭黑_GBK"},
@@ -190,13 +201,29 @@ Dialogue: Sign,看板文字
 		backend: memBackend,
 	}
 	svc, err := NewService(Config{
-		Signer: signer,
-		Assets: resolver,
+		Signer:       signer,
+		Assets:       resolver,
 		DerivedBlobs: store,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
+	svc.SetExternalFontNameScanner(func(_ context.Context, _ *os.File, data []byte) ([]subtitle.FontFaceNames, bool, error) {
+		switch {
+		case bytes.Equal(data, fontSCBytes):
+			return []subtitle.FontFaceNames{{FaceIndex: 0, Names: []string{"方正兰亭黑_gbk"}}}, true, nil
+		case bytes.Equal(data, fontJPBytes):
+			return []subtitle.FontFaceNames{{FaceIndex: 0, Names: []string{"小塚ゴシック pr6n"}}}, true, nil
+		case bytes.Equal(data, fontTTCBytes):
+			return []subtitle.FontFaceNames{
+				{FaceIndex: 0, Names: []string{"noto sans cjk jp"}},
+				{FaceIndex: 1, Names: []string{"noto sans cjk tc"}},
+				{FaceIndex: 2, Names: []string{"noto sans cjk sc"}},
+			}, true, nil
+		default:
+			return nil, false, nil
+		}
+	})
 
 	tok, _, err := signer.Sign(ticket.Claims{
 		UserID:        1,
@@ -383,7 +410,10 @@ func TestASSPrecomputedSidecarAndZeroCopyFileHooks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("put ass: %v", err)
 	}
-	precomputed := subtitle.AnalyzeASS([]byte(assScript))
+	precomputed := subtitle.ASSFontAnalysis{
+		ReferencedFonts: []string{"mycustomfont"},
+		Codepoints:      subtitle.CollectScriptCodepoints([]byte(assScript)),
+	}
 	// Omit CodepointsHash to verify mediaplane backfills it deterministically.
 	precomputed.CodepointsHash = ""
 	rawSidecar, err := json.Marshal(precomputed)

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -13,45 +11,16 @@ import (
 
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
-	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 func TestPG17UnifiedBulkUpsertBatchAllShapes(t *testing.T) {
-	dbURL := strings.TrimSpace(os.Getenv("GOBY_PG17_TEST_URL"))
-	if dbURL == "" {
-		t.Skip("set GOBY_PG17_TEST_URL to run real PG17 unified ingest tests")
-	}
-
+	pools := pgtest.OpenPools(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	pools, err := pg.Open(ctx, pg.DefaultConfig(dbURL))
-	if err != nil {
-		t.Fatalf("pg.Open: %v", err)
-	}
-	defer pools.Close()
-
 	direct := pools.Background
-	if err := pg.Migrate(ctx, direct); err != nil {
-		t.Fatalf("pg.Migrate: %v", err)
-	}
-
-	// Reset tables for an isolated test run.
-	if _, err := direct.Exec(ctx, `
-		TRUNCATE TABLE
-			media_markers,
-			media_streams,
-			playable_segments,
-			media_assets,
-			media_versions,
-			catalog_orderings,
-			catalog_item_external_ids,
-			catalog_items,
-			libraries
-		RESTART IDENTITY CASCADE`); err != nil {
-		t.Fatalf("truncate tables: %v", err)
-	}
 
 	var movieLibID, tvLibID, musicLibID int64
 	if err := direct.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Movies', 'movie', '/media/movies') RETURNING id`).Scan(&movieLibID); err != nil {
@@ -365,40 +334,11 @@ func (f *failingPGTxQueue) EnqueueBatchTx(ctx context.Context, tx pgx.Tx, reqs [
 }
 
 func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
-	dbURL := strings.TrimSpace(os.Getenv("GOBY_PG17_TEST_URL"))
-	if dbURL == "" {
-		t.Skip("set GOBY_PG17_TEST_URL to run real PG17 Wave 1A ingest tests")
-	}
-
+	pools := pgtest.OpenPools(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	pools, err := pg.Open(ctx, pg.DefaultConfig(dbURL))
-	if err != nil {
-		t.Fatalf("pg.Open: %v", err)
-	}
-	defer pools.Close()
-
 	direct := pools.Background
-	if err := pg.Migrate(ctx, direct); err != nil {
-		t.Fatalf("pg.Migrate: %v", err)
-	}
-
-	if _, err := direct.Exec(ctx, `
-		TRUNCATE TABLE
-			jobs,
-			media_markers,
-			media_streams,
-			playable_segments,
-			media_assets,
-			media_versions,
-			catalog_orderings,
-			catalog_item_external_ids,
-			catalog_items,
-			libraries
-		RESTART IDENTITY CASCADE`); err != nil {
-		t.Fatalf("truncate tables: %v", err)
-	}
 
 	var libID int64
 	if err := direct.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Movies', 'movie', '/media/movies') RETURNING id`).Scan(&libID); err != nil {
@@ -613,40 +553,11 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 }
 
 func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
-	dbURL := strings.TrimSpace(os.Getenv("GOBY_PG17_TEST_URL"))
-	if dbURL == "" {
-		t.Skip("set GOBY_PG17_TEST_URL to run real PG17 partitioned incremental ingest tests")
-	}
-
+	pools := pgtest.OpenPools(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	pools, err := pg.Open(ctx, pg.DefaultConfig(dbURL))
-	if err != nil {
-		t.Fatalf("pg.Open: %v", err)
-	}
-	defer pools.Close()
-
 	direct := pools.Background
-	if err := pg.Migrate(ctx, direct); err != nil {
-		t.Fatalf("pg.Migrate: %v", err)
-	}
-
-	if _, err := direct.Exec(ctx, `
-		TRUNCATE TABLE
-			jobs,
-			media_markers,
-			media_streams,
-			playable_segments,
-			media_assets,
-			media_versions,
-			catalog_orderings,
-			catalog_item_external_ids,
-			catalog_items,
-			libraries
-		RESTART IDENTITY CASCADE`); err != nil {
-		t.Fatalf("truncate tables: %v", err)
-	}
 
 	var libID int64
 	if err := direct.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('PagedMixed', 'mixed', '/media/paged') RETURNING id`).Scan(&libID); err != nil {

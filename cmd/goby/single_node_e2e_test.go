@@ -38,6 +38,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -103,7 +104,7 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		IngestRepo:            catStore,
 		JobQueue:              jobs.NewPGQueue(pool),
 		AssetResolver:         catStore,
-		RemuxEngine:           newTestStubRemuxEngine(),
+		RemuxEngine:           testutil.NewStubRemuxEngine(),
 		LibraryTargetResolver: catStore.LibraryTarget,
 		JobsConfig: jobs.RunnerConfig{
 			NodeID:           "node-native",
@@ -843,128 +844,39 @@ func (s *pgTestCatalogStore) ResolveAsset(ctx context.Context, assetID int64) (m
 	return meta, backend, nil
 }
 
-// HTTP & Polling Test Helpers
+// HTTP & Polling Test Helpers (delegated to internal/testutil)
 
-func newNoRedirectClient() *http.Client {
-	return &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
-			return fmt.Errorf("unexpected HTTP redirect to %s", req.URL.String())
-		},
-	}
-}
-
+func newNoRedirectClient() *http.Client { return testutil.NewNoRedirectClient() }
 func mustNewReq(method, rawURL string) *http.Request {
-	req, err := http.NewRequest(method, rawURL, nil)
-	if err != nil {
-		panic(err)
-	}
-	return req
+	return testutil.MustNewReq(method, rawURL)
 }
-
 func mustDoReq(t *testing.T, client *http.Client, method, rawURL, bearerToken string, body any) *http.Response {
 	t.Helper()
-	var reader io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			t.Fatalf("marshal body: %v", err)
-		}
-		reader = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequest(method, rawURL, reader)
-	if err != nil {
-		t.Fatalf("new request %s %s: %v", method, rawURL, err)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+bearerToken)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("%s %s failed: %v", method, rawURL, err)
-	}
-	return resp
+	return testutil.MustDoReq(t, client, method, rawURL, bearerToken, body)
 }
-
 func doJSON(t *testing.T, client *http.Client, method, rawURL, bearerToken string, body any, wantStatus int, out any) {
 	t.Helper()
-	resp := mustDoReq(t, client, method, rawURL, bearerToken, body)
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != wantStatus {
-		t.Fatalf("%s %s: expected status %d, got %d (body: %s)", method, rawURL, wantStatus, resp.StatusCode, string(raw))
-	}
-	if out != nil {
-		if err := json.Unmarshal(raw, out); err != nil {
-			t.Fatalf("%s %s: decode response: %v (body: %s)", method, rawURL, err, string(raw))
-		}
-	}
+	testutil.DoJSON(t, client, method, rawURL, bearerToken, body, wantStatus, out)
 }
-
 func fetchBytes(t *testing.T, client *http.Client, rawURL string, wantStatus int) []byte {
 	t.Helper()
-	resp := mustDoReq(t, client, http.MethodGet, rawURL, "", nil)
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != wantStatus {
-		t.Fatalf("GET %s: expected status %d, got %d (body: %s)", rawURL, wantStatus, resp.StatusCode, string(raw))
-	}
-	return raw
+	return testutil.FetchBytes(t, client, rawURL, wantStatus)
 }
-
 func assertStatus(t *testing.T, resp *http.Response, want int) {
 	t.Helper()
-	if resp.StatusCode != want {
-		body, _ := io.ReadAll(resp.Body)
-		t.Fatalf("expected status %d, got %d (body: %s)", want, resp.StatusCode, string(body))
-	}
+	testutil.AssertStatus(t, resp, want)
 }
-
 func embyPost(t *testing.T, client *http.Client, rawURL, token string, body any, wantStatus int) {
 	t.Helper()
-	raw, err := json.Marshal(body)
-	if err != nil {
-		t.Fatalf("marshal emby body: %v", err)
-	}
-	req, _ := http.NewRequest(http.MethodPost, rawURL, bytes.NewReader(raw))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Emby-Token", token)
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("POST %s: %v", rawURL, err)
-	}
-	defer resp.Body.Close()
-	assertStatus(t, resp, wantStatus)
+	testutil.EmbyPost(t, client, rawURL, token, body, wantStatus)
 }
-
 func embyGetJSON(t *testing.T, client *http.Client, rawURL, token string, out any) {
 	t.Helper()
-	req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
-	req.Header.Set("X-Emby-Token", token)
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("GET %s: %v", rawURL, err)
-	}
-	defer resp.Body.Close()
-	assertStatus(t, resp, http.StatusOK)
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		t.Fatalf("decode %s: %v", rawURL, err)
-	}
+	testutil.EmbyGetJSON(t, client, rawURL, token, out)
 }
-
 func waitUntil(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	t.Fatalf("condition not satisfied within %s", timeout)
+	testutil.WaitUntil(t, timeout, cond)
 }
 
 // --- Pure-Go Synthetic AV MP4 Fixture Helpers (zero FFmpeg, zero NAS) ---
@@ -985,21 +897,5 @@ func hasTopLevelMP4Box(data []byte, boxType string) bool {
 	return false
 }
 
-func buildSyntheticAVMP4() []byte {
-	return append([]byte{
-		0x00, 0x00, 0x00, 0x14, 'f', 't', 'y', 'p',
-		'i', 's', 'o', 'm', 0x00, 0x00, 0x00, 0x00, 'i', 's', 'o', 'm',
-	}, bytes.Repeat([]byte{0x42}, 128)...)
-}
-
-func makeSampleAVCC() []byte {
-	sps := []byte{0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40}
-	pps := []byte{0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0}
-	b := []byte{1, 0x64, 0x00, 0x28, 0xFF, 0xE1}
-	b = binary.BigEndian.AppendUint16(b, uint16(len(sps)))
-	b = append(b, sps...)
-	b = append(b, 1)
-	b = binary.BigEndian.AppendUint16(b, uint16(len(pps)))
-	b = append(b, pps...)
-	return b
-}
+func buildSyntheticAVMP4() []byte { return testutil.BuildSyntheticAVMP4() }
+func makeSampleAVCC() []byte      { return testutil.MakeSampleAVCC() }

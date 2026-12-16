@@ -54,16 +54,7 @@ func TestLifecycleGroupPartialStartRollbackAndLIFOClose(t *testing.T) {
 	}
 }
 
-func TestEventBusAndPressureRegistry(t *testing.T) {
-	bus := newEventBus()
-	var got []int
-	subscribe(bus, func(v int) { got = append(got, v) })
-	subscribe(bus, func(v int) { got = append(got, v*10) })
-	publish(bus, 3)
-	if !reflect.DeepEqual(got, []int{3, 30}) {
-		t.Fatalf("bus subscribers got %v, want [3 30]", got)
-	}
-
+func TestPressureRegistry(t *testing.T) {
 	var pr pressureRegistry
 	if pr.active() {
 		t.Fatal("empty pressureRegistry must be inactive")

@@ -14,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -99,11 +100,7 @@ func (a *TranscodeAdapter) MaterializeBurnSubtitle(ctx context.Context, subs []S
 	if a.burnCache == nil {
 		return "", nil
 	}
-	inputs := make([]compute.BurnSubtitleInput, len(subs))
-	for i, s := range subs {
-		inputs[i] = compute.BurnSubtitleInput{Index: s.Index, Codec: s.Codec, BlobKey: s.BlobKey, IsExternal: s.IsExternal}
-	}
-	return a.burnCache.MaterializeSubtitle(ctx, inputs, subIdx)
+	return a.burnCache.MaterializeSubtitle(ctx, subs, subIdx)
 }
 
 // EnsureSegment produces or fetches a transcoded segment via compute.Scheduler.
@@ -201,150 +198,86 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 
 	switch req.Mode {
 	case TranscodeModeAudioCMAF:
-		audioCodec := "aac"
-		channels := 2
-		if resolvedSpec != nil {
-			if resolvedSpec.AudioCodec != "" {
-				audioCodec = resolvedSpec.AudioCodec
-			}
-			if resolvedSpec.AudioChannels > 0 {
-				channels = resolvedSpec.AudioChannels
-			}
-		} else if ap, ok := playback.DecodeAudioProfileToken(strings.TrimSpace(req.ProfileHash)); ok {
-			audioCodec = ap.AudioCodec
-			if ap.AudioChannels > 0 {
-				channels = ap.AudioChannels
-			}
-		}
-		audioIdx := req.AudioTrackIdx
-		if audioIdx < 0 {
-			audioIdx = 0
-		}
-		var audioDurCapMS int64
-		if len(req.SegmentSchedule) == 0 && req.Claims.SegmentEndMS > 0 && req.Claims.SegmentEndMS > req.StartMS {
-			audioDurCapMS = req.Claims.SegmentEndMS - req.StartMS
-		}
-		segReq.AudioSpec = &hwspec.AudioTranscodeSpec{
-			AudioStreamIndex:  audioIdx,
-			AudioCodec:        audioCodec,
-			Channels:          channels,
-			BitrateBPS:        DefaultAudioBitrateBPS(audioCodec, channels),
+		aSpec := &hwspec.AudioTranscodeSpec{
+			AudioStreamIndex:  max(0, req.AudioTrackIdx),
+			AudioCodec:        "aac",
+			Channels:          2,
 			StartMS:           req.StartMS,
-			DurationMS:        audioDurCapMS,
 			SegmentDurationMS: req.GridMS,
 		}
+		if resolvedSpec != nil {
+			if resolvedSpec.AudioCodec != "" {
+				aSpec.AudioCodec = resolvedSpec.AudioCodec
+			}
+			if resolvedSpec.AudioChannels > 0 {
+				aSpec.Channels = resolvedSpec.AudioChannels
+			}
+		} else if ap, ok := playback.DecodeAudioProfileToken(strings.TrimSpace(req.ProfileHash)); ok {
+			aSpec.AudioCodec = ap.AudioCodec
+			if ap.AudioChannels > 0 {
+				aSpec.Channels = ap.AudioChannels
+			}
+		}
+		if len(req.SegmentSchedule) == 0 && req.Claims.SegmentEndMS > 0 && req.Claims.SegmentEndMS > req.StartMS {
+			aSpec.DurationMS = req.Claims.SegmentEndMS - req.StartMS
+		}
+		aSpec.BitrateBPS = hwspec.DefaultAudioBitrateBPS(aSpec.AudioCodec, aSpec.Channels)
+		segReq.AudioSpec = aSpec
 	case TranscodeModeWindowCMAF:
-		vcodec := "h264"
-		acodec := "aac"
-		w, h := 1920, 1080
-		var bps int64 = 4_000_000
-		targetBitDepth := 8
-		audioChannels := 2
-		audioIdx := req.AudioTrackIdx
-		burnSubPath := ""
-		burnSubFontsDir := ""
-		var burnSubData []byte
-		burnSubExt := ""
-		burnSubStreamIdx := 0
-		burnSubCodec := ""
-
 		isVideoOnly := req.Track == "video" || strings.HasPrefix(req.Track, "video@") || req.AudioTrackIdx < 0
-
+		wSpec := &hwspec.WindowTranscodeSpec{
+			AudioStreamIndex: req.AudioTrackIdx,
+			StartMS:          req.StartMS,
+			GridDurationMS:   req.GridMS,
+			VideoCodec:       "h264",
+			TargetWidth:      1920,
+			TargetHeight:     1080,
+			VideoBitrateBPS:  4_000_000,
+			TargetBitDepth:   8,
+			AudioCodec:       "aac",
+			AudioChannels:    2,
+		}
 		if resolvedSpec != nil {
 			if resolvedSpec.VideoCodec != "" {
-				vcodec = resolvedSpec.VideoCodec
+				wSpec.VideoCodec = resolvedSpec.VideoCodec
 			}
 			if resolvedSpec.AudioCodec != "" {
-				acodec = resolvedSpec.AudioCodec
+				wSpec.AudioCodec = resolvedSpec.AudioCodec
 			} else if resolvedSpec.SelectedAudioIdx < 0 {
 				isVideoOnly = true
 			}
 			if resolvedSpec.TargetWidth > 0 {
-				w = resolvedSpec.TargetWidth
+				wSpec.TargetWidth = resolvedSpec.TargetWidth
 			}
 			if resolvedSpec.TargetHeight > 0 {
-				h = resolvedSpec.TargetHeight
+				wSpec.TargetHeight = resolvedSpec.TargetHeight
 			}
 			if resolvedSpec.VideoBitrateBPS > 0 {
-				bps = resolvedSpec.VideoBitrateBPS
+				wSpec.VideoBitrateBPS = resolvedSpec.VideoBitrateBPS
 			}
 			if resolvedSpec.AudioChannels > 0 {
-				audioChannels = resolvedSpec.AudioChannels
+				wSpec.AudioChannels = resolvedSpec.AudioChannels
 			}
 			if resolvedSpec.TargetBitDepth > 0 {
-				targetBitDepth = resolvedSpec.TargetBitDepth
+				wSpec.TargetBitDepth = resolvedSpec.TargetBitDepth
 			}
 			if !isVideoOnly && resolvedSpec.SelectedAudioIdx >= 0 {
-				audioIdx = resolvedSpec.SelectedAudioIdx
+				wSpec.AudioStreamIndex = resolvedSpec.SelectedAudioIdx
 			}
 			if resolvedSpec.BurnSubtitleIdx >= 0 {
-				if sub, ok := findSubtitleMeta(req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); ok && isBitmapSubtitleCodec(sub.Codec) {
-					burnSubStreamIdx = sub.Index
-					burnSubCodec = canonicalBitmapSubtitleCodec(sub.Codec)
-				} else if p, bErr := a.MaterializeBurnSubtitle(ctx, req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); bErr == nil && p != "" {
-					burnSubPath = p
-					if len(req.Asset.Attachments) > 0 || a.burnCache.HasSharedFonts() {
-						atts := make([]compute.BurnAttachmentInput, len(req.Asset.Attachments))
-						for i, att := range req.Asset.Attachments {
-							atts[i] = compute.BurnAttachmentInput{
-								Filename: att.Filename,
-								MimeType: att.MimeType,
-								BlobKey:  att.BlobKey,
-							}
-						}
-						if fdir, fErr := a.burnCache.MaterializeFonts(ctx, req.Asset.AssetID, req.Asset.MediaRevision, atts, p); fErr == nil && fdir != "" {
-							burnSubFontsDir = fdir
-						} else if fErr != nil && a.logger != nil {
-							a.logger.Warn("failed to materialize burn subtitle fonts",
-								"asset_id", req.Asset.AssetID,
-								"err", fErr,
-							)
-						}
-					}
-					if inlineBytes, ext, ok := compute.ReadInlineBurnSubtitleFile(p); ok {
-						burnSubData = inlineBytes
-						burnSubExt = ext
-					}
-				}
+				a.attachBurnSubtitle(ctx, req.Asset, resolvedSpec.BurnSubtitleIdx, wSpec)
 			}
 		}
 
 		if isVideoOnly {
-			acodec = ""
-			audioIdx = -1
-			audioChannels = 0
+			wSpec.AudioCodec = ""
+			wSpec.AudioStreamIndex = -1
+			wSpec.AudioChannels = 0
+		} else if wSpec.AudioCodec != "" && !strings.EqualFold(wSpec.AudioCodec, "copy") {
+			wSpec.AudioBitrateBPS = hwspec.DefaultAudioBitrateBPS(wSpec.AudioCodec, wSpec.AudioChannels)
 		}
-
-		var windowDurCapMS int64
 		if req.Claims.SegmentEndMS > 0 && req.Claims.SegmentEndMS > req.StartMS {
-			windowDurCapMS = req.Claims.SegmentEndMS - req.StartMS
-		}
-
-		var audioBitrateBPS int64
-		if !isVideoOnly && acodec != "" && !strings.EqualFold(acodec, "copy") {
-			audioBitrateBPS = DefaultAudioBitrateBPS(acodec, audioChannels)
-		}
-
-		wSpec := &hwspec.WindowTranscodeSpec{
-			VideoStreamIndex:        0,
-			AudioStreamIndex:        audioIdx,
-			StartMS:                 req.StartMS,
-			DurationMS:              windowDurCapMS,
-			GridDurationMS:          req.GridMS,
-			VideoCodec:              vcodec,
-			TargetWidth:             w,
-			TargetHeight:            h,
-			VideoBitrateBPS:         bps,
-			TargetBitDepth:          targetBitDepth,
-			AudioCodec:              acodec,
-			AudioChannels:           audioChannels,
-			AudioBitrateBPS:         audioBitrateBPS,
-			BurnSubtitlePath:        burnSubPath,
-			BurnSubtitleFontsDir:    burnSubFontsDir,
-			BurnSubtitleData:        burnSubData,
-			BurnSubtitleExt:         burnSubExt,
-			BurnSubtitleStreamIndex: burnSubStreamIdx,
-			BurnSubtitleCodec:       burnSubCodec,
+			wSpec.DurationMS = req.Claims.SegmentEndMS - req.StartMS
 		}
 		if v := req.Asset.Video; v != nil {
 			wSpec.VideoStreamIndex = v.Index
@@ -356,10 +289,7 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 			wSpec.DVBLCompatID = v.DVBLCompatID
 			wSpec.SourceInterlaced = v.Interlaced
 		}
-		if resolvedSpec != nil && !resolvedSpec.ToneMapSDR &&
-			(wSpec.SourceHDR == hwspec.HDR10 || wSpec.SourceHDR == hwspec.HDRHLG ||
-				(wSpec.SourceHDR == hwspec.HDRDolbyVision && hwspec.IsHDR10CompatibleDolbyVision(wSpec.DVProfile, wSpec.DVBLCompatID))) &&
-			wSpec.TargetBitDepth >= 10 {
+		if resolvedSpec != nil && wSpec.ShouldPreserveHDR(resolvedSpec.ToneMapSDR) {
 			wSpec.PreserveHDR = true
 		}
 		segReq.WindowSpec = wSpec
@@ -368,6 +298,35 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 	}
 
 	return segReq, nil
+}
+
+func (a *TranscodeAdapter) attachBurnSubtitle(ctx context.Context, asset AssetMeta, subIdx int, wSpec *hwspec.WindowTranscodeSpec) {
+	if sub, ok := findSubtitleMeta(asset.Subtitles, subIdx); ok {
+		if bc := subtitle.CanonicalBitmapSubtitleCodec(sub.Codec); bc != "" {
+			wSpec.BurnSubtitleStreamIndex = sub.Index
+			wSpec.BurnSubtitleCodec = bc
+			return
+		}
+	}
+	p, bErr := a.MaterializeBurnSubtitle(ctx, asset.Subtitles, subIdx)
+	if bErr != nil || p == "" {
+		return
+	}
+	wSpec.BurnSubtitlePath = p
+	if len(asset.Attachments) > 0 || a.burnCache.HasSharedFonts() {
+		if fdir, fErr := a.burnCache.MaterializeFonts(ctx, asset.AssetID, asset.MediaRevision, asset.Attachments, p); fErr == nil && fdir != "" {
+			wSpec.BurnSubtitleFontsDir = fdir
+		} else if fErr != nil && a.logger != nil {
+			a.logger.Warn("failed to materialize burn subtitle fonts",
+				"asset_id", asset.AssetID,
+				"err", fErr,
+			)
+		}
+	}
+	if inlineBytes, ext, ok := compute.ReadInlineBurnSubtitleFile(p); ok {
+		wSpec.BurnSubtitleData = inlineBytes
+		wSpec.BurnSubtitleExt = ext
+	}
 }
 
 func resolveTranscodeSpec(spec *TranscodeSpec, profileHash string) *TranscodeSpec {
@@ -401,23 +360,6 @@ func findSubtitleMeta(subs []SubtitleMeta, idx int) (SubtitleMeta, bool) {
 	return SubtitleMeta{}, false
 }
 
-func isBitmapSubtitleCodec(codec string) bool {
-	return canonicalBitmapSubtitleCodec(codec) != ""
-}
-
-func canonicalBitmapSubtitleCodec(codec string) string {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "pgs", "hdmv_pgs_subtitle", "pgssub":
-		return "pgs"
-	case "dvdsub", "dvd_subtitle", "vobsub":
-		return "dvdsub"
-	case "dvbsub", "dvb_subtitle":
-		return "dvbsub"
-	default:
-		return ""
-	}
-}
-
 func openConfinedLocalFile(ctx context.Context, backend storage.Backend, relPath string) (*os.File, bool, error) {
 	so, ok := backend.(storage.SeekableOpener)
 	if !ok || so == nil {
@@ -438,33 +380,7 @@ func openConfinedLocalFile(ctx context.Context, backend storage.Backend, relPath
 // DefaultAudioBitrateBPS returns a channel-scaled default audio bitrate in bits
 // per second for AAC and Opus transcodes when no explicit bitrate is provided.
 func DefaultAudioBitrateBPS(codec string, channels int) int64 {
-	if channels <= 0 {
-		channels = 2
-	}
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "opus", "libopus":
-		switch {
-		case channels <= 2:
-			return 128_000
-		case channels <= 4:
-			return 192_000
-		case channels <= 6:
-			return 256_000
-		default:
-			return 384_000
-		}
-	default:
-		switch {
-		case channels <= 2:
-			return 192_000
-		case channels <= 4:
-			return 256_000
-		case channels <= 6:
-			return 384_000
-		default:
-			return 512_000
-		}
-	}
+	return hwspec.DefaultAudioBitrateBPS(codec, channels)
 }
 
 func classifySourceHDR(colorTransfer string, dvProfile int) string {
