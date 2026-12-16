@@ -19,62 +19,68 @@ enum goby_pl_preset {
     GOBY_PL_PRESET_QUALITY = 2,
 };
 
+#define GOBY_PL_ERR_DOVI_DRM_PRIME_FALLBACK (-10)
+
 int goby_pl_api_ver(void);
 const char *goby_pl_version(void);
 int goby_pl_has_vulkan(void);
 int goby_pl_has_vaapi(void);
 
-struct goby_pl_bitmap_rect {
-    int x;
-    int y;
-    int w;
-    int h;
-    const uint8_t *rgba;
+/*
+ * Stateless POD overlay descriptors built by safe Rust atlas caches
+ * (`crates/goby-placebo/src/{atlas,overlay}.rs`) and consumed per-frame by
+ * `goby_pl_render_frame`.
+ */
+struct goby_pl_overlay_part_desc {
+    float src_x0;
+    float src_y0;
+    float src_x1;
+    float src_y1;
+    float dst_x0;
+    float dst_y0;
+    float dst_x1;
+    float dst_y1;
+    float color[4];
 };
 
-struct goby_pl_mono_rect {
-    int dst_x;
-    int dst_y;
-    int w;
-    int h;
-    int stride;
-    uint32_t color_rgba;
-    const uint8_t *bitmap;
+struct goby_pl_overlay_desc {
+    pl_tex tex;
+    int is_monochrome;
+    const struct goby_pl_overlay_part_desc *parts;
+    int num_parts;
 };
 
-struct goby_pl_bitmap_cache;
-struct goby_pl_mono_cache;
-struct goby_pl_tex_pool;
-
-struct goby_pl_tex_pool *goby_pl_tex_pool_create(void);
-void goby_pl_tex_pool_clear(struct goby_pl_tex_pool *pool, pl_gpu gpu);
-void goby_pl_tex_pool_destroy(struct goby_pl_tex_pool **pool, pl_gpu gpu);
-int goby_pl_tex_pool_vaapi_count(const struct goby_pl_tex_pool *pool);
-
-struct goby_pl_bitmap_cache *goby_pl_bitmap_cache_create(void);
-void goby_pl_bitmap_cache_destroy(struct goby_pl_bitmap_cache **cache, pl_gpu gpu);
-void goby_pl_bitmap_cache_clear(struct goby_pl_bitmap_cache *cache);
-int goby_pl_bitmap_cache_update(
-    struct goby_pl_bitmap_cache *cache,
+/*
+ * Stateless GPU texture lifecycle and upload primitives used by Rust-managed
+ * overlay atlases and texture pools.
+ */
+pl_tex goby_pl_overlay_tex_create(pl_gpu gpu, int w, int h, int comps);
+int goby_pl_overlay_tex_upload(
     pl_gpu gpu,
-    uint64_t cue_id,
-    int canvas_w,
-    int canvas_h,
-    const struct goby_pl_bitmap_rect *rects,
-    int num_rects
+    pl_tex tex,
+    int w,
+    int h,
+    size_t row_pitch,
+    const uint8_t *data
+);
+void goby_pl_tex_destroy_one(pl_gpu gpu, pl_tex *tex);
+void goby_pl_tex_poll_planes(pl_gpu gpu, const pl_tex *planes, int num_planes);
+
+/*
+ * Extracts the VA-API cache key `(hw_frames_ctx->data, VASurfaceID)` from a
+ * VA-API AVFrame. Returns 0 on success or a negative code if not VA-API.
+ */
+int goby_pl_vaapi_frame_key(
+    const struct AVFrame *va_frame,
+    uint64_t *out_frames_data,
+    uint32_t *out_surface_id
 );
 
-struct goby_pl_mono_cache *goby_pl_mono_cache_create(void);
-void goby_pl_mono_cache_destroy(struct goby_pl_mono_cache **cache, pl_gpu gpu);
-void goby_pl_mono_cache_clear(struct goby_pl_mono_cache *cache);
-int goby_pl_mono_cache_update(
-    struct goby_pl_mono_cache *cache,
-    pl_gpu gpu,
-    int canvas_w,
-    int canvas_h,
-    const struct goby_pl_mono_rect *rects,
-    int num_rects
-);
+/*
+ * Synchronizes pending VA-API decoder writes on `va_frame`'s surface before
+ * Vulkan samples its DMA-BUF planes.
+ */
+void goby_pl_vaapi_sync_surface(const struct AVFrame *va_frame);
 
 pl_log goby_pl_log_create(int log_level);
 pl_cache goby_pl_cache_create(size_t max_object_size, size_t max_total_size);
@@ -178,58 +184,41 @@ int goby_pl_vaapi_export_import_tex(
 );
 
 /*
- * Renders src into dst through pl_renderer with optional generic GPU overlays:
- *   - bmp_cache:  RGBA8 atlas (PL_OVERLAY_NORMAL)
- *   - mono_cache: R8 tinted glyph atlas (PL_OVERLAY_MONOCHROME)
- * When `sync_gpu` is non-zero, VA-API output frames call `pl_gpu_finish(gpu)`
- * before returning. When `sync_gpu` is zero, VA-API output frames submit work
- * non-blockingly via `pl_gpu_flush(gpu)` so the caller can overlap GPU
- * execution and later synchronize that exact surface via
- * `goby_pl_wait_vaapi_frame`.
- * Returns 0 on success or a negative error code on failure.
+ * Per-frame borrowed texture-pool I/O state passed between Rust `PlTexPool`
+ * and stateless C `goby_pl_render_frame`.
  */
-int goby_pl_render_with_overlays_ex(
+struct goby_pl_render_io {
+    pl_tex src_vaapi_planes[4];
+    int src_vaapi_num_planes;
+    pl_tex dst_vaapi_planes[4];
+    int dst_vaapi_num_planes;
+    pl_tex *sw_src_tex;
+    pl_tex *sw_dst_tex;
+    int cuda_src_vk_failed;
+    int cuda_dst_vk_failed;
+    int try_dovi_drm_prime;
+};
+
+/*
+ * Renders `src` into `dst` through `pl_renderer` with optional stateless GPU
+ * overlay descriptors (`overlays[0..num_overlays]`).
+ * Returns 0 on success, GOBY_PL_ERR_DOVI_DRM_PRIME_FALLBACK when Dolby Vision
+ * DRM_PRIME mapping failed and the caller should retry with cached VA-API
+ * planes, or another negative error code on failure.
+ */
+int goby_pl_render_frame(
     pl_renderer rr,
     pl_gpu gpu,
-    struct goby_pl_tex_pool *tex_pool,
     const struct AVFrame *src,
     struct AVFrame *dst,
     int preset,
     int preserve_hdr,
     int deinterlace,
     int allow_vaapi,
-    struct goby_pl_bitmap_cache *bmp_cache,
-    struct goby_pl_mono_cache *mono_cache,
+    struct goby_pl_render_io *io,
+    const struct goby_pl_overlay_desc *overlays,
+    int num_overlays,
     int sync_gpu
-);
-
-/*
- * Synchronous wrapper around `goby_pl_render_with_overlays_ex(..., sync_gpu=1)`.
- */
-int goby_pl_render_with_overlays(
-    pl_renderer rr,
-    pl_gpu gpu,
-    struct goby_pl_tex_pool *tex_pool,
-    const struct AVFrame *src,
-    struct AVFrame *dst,
-    int preset,
-    int preserve_hdr,
-    int deinterlace,
-    int allow_vaapi,
-    struct goby_pl_bitmap_cache *bmp_cache,
-    struct goby_pl_mono_cache *mono_cache
-);
-
-/*
- * Waits for all pending GPU writes to the VA-API surface backing `dst` by
- * polling its cached `pl_tex` planes via `pl_tex_poll(gpu, plane, UINT64_MAX)`.
- * Falls back to `pl_gpu_finish(gpu)` if `pool` is NULL or the surface is not
- * present in `pool`.
- */
-void goby_pl_wait_vaapi_frame(
-    pl_gpu gpu,
-    struct goby_pl_tex_pool *pool,
-    const struct AVFrame *dst
 );
 
 /*

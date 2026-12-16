@@ -2,29 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const AVUTIL_PKGS: &[&str] = &["libavutil"];
 const LIBASS_PKGS: &[&str] = &["libass"];
-
-fn run_pkg_config(flag: &str, pkgs: &[&str]) -> Vec<String> {
-    let output = Command::new("pkg-config")
-        .arg(flag)
-        .args(pkgs)
-        .output()
-        .expect("failed to execute pkg-config; ensure pkg-config and libavutil-dev are installed");
-    if !output.status.success() {
-        panic!(
-            "pkg-config {} {:?} failed: {}",
-            flag,
-            pkgs,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    String::from_utf8(output.stdout)
-        .expect("pkg-config output was not valid UTF-8")
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
-}
 
 fn try_pkg_config(flag: &str, pkgs: &[&str]) -> Option<Vec<String>> {
     let output = Command::new("pkg-config")
@@ -55,8 +33,8 @@ fn main() {
     println!("cargo:rerun-if-changed=ass_shims.c");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let mut cflags = run_pkg_config("--cflags", AVUTIL_PKGS);
-    let mut libs = run_pkg_config("--libs", AVUTIL_PKGS);
+    let mut cflags: Vec<String> = Vec::new();
+    let mut libs: Vec<String> = Vec::new();
 
     if let (Some(ass_cflags), Some(ass_libs)) = (
         try_pkg_config("--cflags", LIBASS_PKGS),

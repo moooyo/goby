@@ -144,6 +144,66 @@ pub fn av_inv_q(q: ffi::AVRational) -> ffi::AVRational {
     }
 }
 
+/// Scales a positive `AVRational` by `scale` with half-up rounding, clamping to `u16`.
+pub fn scale_av_rational_u16(r: ffi::AVRational, scale: u64) -> u16 {
+    if r.den <= 0 || r.num <= 0 {
+        return 0;
+    }
+    let num = (r.num as u128).saturating_mul(scale as u128);
+    let den = r.den as u128;
+    let rounded = (num + den / 2) / den;
+    rounded.min(u16::MAX as u128) as u16
+}
+
+/// Scales a positive `AVRational` by `scale` with half-up rounding, clamping to `u32`.
+pub fn scale_av_rational_u32(r: ffi::AVRational, scale: u64) -> u32 {
+    if r.den <= 0 || r.num <= 0 {
+        return 0;
+    }
+    let num = (r.num as u128).saturating_mul(scale as u128);
+    let den = r.den as u128;
+    let rounded = (num + den / 2) / den;
+    rounded.min(u32::MAX as u128) as u32
+}
+
+/// Packs FFmpeg's `AVMasteringDisplayMetadata` into the canonical 24-byte
+/// ISO-BMFF `mdcv` box payload (primaries ordered G, B, R per SMPTE ST 2086).
+pub fn pack_mastering_display_box(m: &ffi::AVMasteringDisplayMetadata) -> Option<[u8; 24]> {
+    if m.has_primaries == 0 || m.has_luminance == 0 {
+        return None;
+    }
+    let mut out = [0u8; 24];
+    let mut off = 0usize;
+    for idx in [1usize, 2, 0] {
+        let x = scale_av_rational_u16(m.display_primaries[idx][0], 50_000);
+        let y = scale_av_rational_u16(m.display_primaries[idx][1], 50_000);
+        out[off..off + 2].copy_from_slice(&x.to_be_bytes());
+        out[off + 2..off + 4].copy_from_slice(&y.to_be_bytes());
+        off += 4;
+    }
+    let wx = scale_av_rational_u16(m.white_point[0], 50_000);
+    let wy = scale_av_rational_u16(m.white_point[1], 50_000);
+    out[12..14].copy_from_slice(&wx.to_be_bytes());
+    out[14..16].copy_from_slice(&wy.to_be_bytes());
+    let max_l = scale_av_rational_u32(m.max_luminance, 10_000);
+    let min_l = scale_av_rational_u32(m.min_luminance, 10_000);
+    out[16..20].copy_from_slice(&max_l.to_be_bytes());
+    out[20..24].copy_from_slice(&min_l.to_be_bytes());
+    Some(out)
+}
+
+/// Packs FFmpeg's `AVContentLightMetadata` into the canonical 4-byte ISO-BMFF
+/// `clli` box payload (`MaxCLL`, `MaxFALL`).
+pub fn pack_content_light_level_box(c: &ffi::AVContentLightMetadata) -> Option<[u8; 4]> {
+    if c.MaxCLL == 0 && c.MaxFALL == 0 {
+        return None;
+    }
+    let mut out = [0u8; 4];
+    out[0..2].copy_from_slice(&(c.MaxCLL.min(u16::MAX as u32) as u16).to_be_bytes());
+    out[2..4].copy_from_slice(&(c.MaxFALL.min(u16::MAX as u32) as u16).to_be_bytes());
+    Some(out)
+}
+
 pub fn av_err_string(errnum: c_int) -> String {
     let mut buf = [0u8; 128];
     let rc = unsafe {

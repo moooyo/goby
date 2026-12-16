@@ -16,6 +16,15 @@ use goby_libav::{
     OpenInput,
 };
 
+pub use crate::sub_format::{
+    append_pgs_sup_segments as append_sup_segments, format_ass_dialogue_line, format_ass_timestamp,
+    format_srt_timestamp, format_vtt_timestamp,
+};
+use crate::sub_format::{
+    is_already_sup_framed, trim_trailing_nuls, unwrap_mov_text_payload, DEFAULT_ASS_HEADER,
+    DEFAULT_CUE_DURATION_MS,
+};
+
 /// Binary stream record kind for a complete extracted subtitle track payload.
 pub const RECORD_KIND_SUBTITLE: u8 = 1;
 
@@ -42,9 +51,6 @@ const MAX_SUBTITLE_STREAM_BYTES: usize = 32 * 1024 * 1024;
 
 /// Hard per-attachment memory cap (32 MiB) matching Goby's Go-side attachment limit.
 const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
-
-/// Fallback cue display duration when a container packet omits duration.
-const DEFAULT_CUE_DURATION_MS: i64 = 2_000;
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct ExtractSubsSpec {
@@ -745,8 +751,7 @@ impl SubTrackCollector {
                         buf.push(b'\n');
                     }
                 } else {
-                    let fallback = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
-                    buf.extend_from_slice(fallback);
+                    buf.extend_from_slice(DEFAULT_ASS_HEADER);
                 }
             }
             SubFormat::WebVtt => {
@@ -785,16 +790,7 @@ impl SubTrackCollector {
         if self.capped {
             return;
         }
-        let payload = if self.codec_id == ffi::AV_CODEC_ID_MOV_TEXT && raw.len() >= 2 {
-            let text_len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
-            if 2 + text_len <= raw.len() {
-                &raw[2..2 + text_len]
-            } else {
-                raw
-            }
-        } else {
-            raw
-        };
+        let payload = unwrap_mov_text_payload(self.codec_id, raw);
 
         let trimmed = trim_trailing_nuls(payload);
         let text = String::from_utf8_lossy(trimmed);
@@ -949,104 +945,6 @@ pub fn write_gvob_header(buf: &mut Vec<u8>, width: u16, height: u16, palette: &[
         buf.extend_from_slice(rgb);
     }
     buf.extend_from_slice(&0u32.to_be_bytes()); // cue_count placeholder at [57..61]
-}
-
-fn is_already_sup_framed(raw: &[u8]) -> bool {
-    if raw.len() < 13 || &raw[0..2] != b"PG" {
-        return false;
-    }
-    let seg_len = u16::from_be_bytes([raw[11], raw[12]]) as usize;
-    13 + seg_len <= raw.len()
-}
-
-pub fn append_sup_segments(out: &mut Vec<u8>, raw: &[u8], pts_90k: u32, dts_90k: u32) {
-    let mut pos = 0usize;
-    while pos + 3 <= raw.len() {
-        let seg_len = u16::from_be_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
-        let end = pos + 3 + seg_len;
-        if end > raw.len() {
-            break;
-        }
-        out.extend_from_slice(b"PG");
-        out.extend_from_slice(&pts_90k.to_be_bytes());
-        out.extend_from_slice(&dts_90k.to_be_bytes());
-        out.extend_from_slice(&raw[pos..end]);
-        pos = end;
-    }
-}
-
-fn trim_trailing_nuls(data: &[u8]) -> &[u8] {
-    let mut end = data.len();
-    while end > 0 && data[end - 1] == 0 {
-        end -= 1;
-    }
-    &data[..end]
-}
-
-/// Formats milliseconds as SRT timestamp `HH:MM:SS,mmm`.
-pub fn format_srt_timestamp(ms: i64) -> String {
-    let clamped = ms.max(0) as u64;
-    let hours = clamped / 3_600_000;
-    let mins = (clamped % 3_600_000) / 60_000;
-    let secs = (clamped % 60_000) / 1_000;
-    let millis = clamped % 1_000;
-    format!("{:02}:{:02}:{:02},{:03}", hours, mins, secs, millis)
-}
-
-/// Formats milliseconds as WebVTT timestamp `HH:MM:SS.mmm`.
-pub fn format_vtt_timestamp(ms: i64) -> String {
-    let clamped = ms.max(0) as u64;
-    let hours = clamped / 3_600_000;
-    let mins = (clamped % 3_600_000) / 60_000;
-    let secs = (clamped % 60_000) / 1_000;
-    let millis = clamped % 1_000;
-    format!("{:02}:{:02}:{:02}.{:03}", hours, mins, secs, millis)
-}
-
-/// Formats milliseconds as ASS/SSA timestamp `H:MM:SS.cc` (centiseconds).
-pub fn format_ass_timestamp(ms: i64) -> String {
-    let clamped = ms.max(0) as u64;
-    let cs_total = clamped / 10;
-    let hours = cs_total / 360_000;
-    let mins = (cs_total % 360_000) / 6_000;
-    let secs = (cs_total % 6_000) / 100;
-    let cs = cs_total % 100;
-    format!("{}:{:02}:{:02}.{:02}", hours, mins, secs, cs)
-}
-
-/// Formats one ASS/SSA packet into a complete `Dialogue:` line ending with `\n`.
-/// If the packet already begins with `Dialogue:` or `Comment:`, it is passed through.
-/// Otherwise Matroska-style `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`
-/// packets are converted into standard ASS `Dialogue: Layer,Start,End,Style,...`.
-pub fn format_ass_dialogue_line(packet_text: &str, start_ms: i64, end_ms: i64) -> String {
-    let trimmed = packet_text.trim_matches(|c| c == '\r' || c == '\n');
-    let lower_prefix = trimmed.get(..9).unwrap_or("");
-    if lower_prefix.eq_ignore_ascii_case("dialogue:")
-        || trimmed
-            .get(..8)
-            .map(|p| p.eq_ignore_ascii_case("comment:"))
-            .unwrap_or(false)
-    {
-        return format!("{}\n", trimmed);
-    }
-
-    let start = format_ass_timestamp(start_ms);
-    let end = format_ass_timestamp(end_ms);
-
-    // Matroska ASS packet layout: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
-    if let Some((_read_order, after_order)) = trimmed.split_once(',') {
-        if let Some((layer, rest)) = after_order.split_once(',') {
-            return format!(
-                "Dialogue: {},{},{},{}\n",
-                layer.trim(),
-                start,
-                end,
-                rest
-            );
-        }
-    }
-
-    format!("Dialogue: 0,{},{},Default,,0,0,0,,{}\n", start, end, trimmed)
 }
 
 /// Encodes a complete subtitle stream record to `w`:

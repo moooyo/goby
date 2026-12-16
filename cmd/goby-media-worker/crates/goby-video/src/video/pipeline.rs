@@ -17,7 +17,7 @@ use crate::hw_device::{
 };
 use crate::session::{CachedStreamSession, StreamSessionKey};
 
-use super::bitmap_sub::BitmapSubtitleBurner;
+use super::bitmap_sub::{BitmapCue, BitmapSubtitleBurner};
 use super::color::{
     has_bitmap_subtitle_burn, is_dolby_vision_source, is_hdr10_compat_dolby_vision,
     should_preserve_hdr,
@@ -41,35 +41,299 @@ const PIPELINE_Q2_CAPACITY: usize = 3;
 struct SendAvFrame(AvFrame);
 unsafe impl Send for SendAvFrame {}
 
-/// Uniquely owned `AvPacket` transferred from cold-init to Stage 1 on `EAGAIN`.
-struct SendAvPacket(AvPacket);
-unsafe impl Send for SendAvPacket {}
-
-/// Exclusive borrows of demuxer and decoder contexts owned by Stage 1 inside
-/// `std::thread::scope`.
-struct SendStage1Ctx<'a> {
-    ifmt: &'a mut AvFormatInput,
-    vdec_ctx: &'a mut AvCodecCtx,
-}
-// SAFETY: Exclusive `&mut` borrows guarantee only Stage 1 accesses `ifmt` and
-// `vdec_ctx` for the lifetime of the scoped thread.
-unsafe impl Send for SendStage1Ctx<'_> {}
-
-impl<'a> SendStage1Ctx<'a> {
-    fn into_parts(self) -> (&'a mut AvFormatInput, &'a mut AvCodecCtx) {
-        (self.ifmt, self.vdec_ctx)
-    }
-}
-
 struct DecodedFrameMsg {
     frame: SendAvFrame,
     frame_us: i64,
     rel_us: i64,
+    bitmap_cue: Option<Arc<BitmapCue>>,
 }
 
 struct RenderedFrameMsg {
     frame: SendAvFrame,
     rel_us: i64,
+}
+
+enum DemuxDecodeEvent {
+    Frame {
+        frame: AvFrame,
+        frame_us: i64,
+        bitmap_cue: Option<Arc<BitmapCue>>,
+    },
+    Eof,
+    Stopped,
+}
+
+/// Single unified packet-demux, pre-roll trim, video decode, interleaved bitmap
+/// subtitle decode, and EOF flush state machine shared by cold-init (frame 0)
+/// and Stage 1 of the 3-stage scoped pipeline.
+struct VideoDemuxDecoder<'a> {
+    ifmt: &'a mut AvFormatInput,
+    vdec_ctx: &'a mut AvCodecCtx,
+    sub_burner: Option<&'a mut BitmapSubtitleBurner>,
+    vidx: i32,
+    pre_roll_ms: i64,
+    timing: DemuxTimingState,
+    pkt: AvPacket,
+    vdec_frame: AvFrame,
+    has_pending_pkt: bool,
+    flushing: bool,
+    eof: bool,
+    emitted_frames: i64,
+}
+
+// SAFETY: Exclusive `&mut` borrows (`ifmt`, `vdec_ctx`, `sub_burner`) and
+// uniquely owned `AvPacket`/`AvFrame` guarantee only Stage 1 accesses these
+// libav contexts while moved into the scoped thread.
+unsafe impl Send for VideoDemuxDecoder<'_> {}
+
+impl<'a> VideoDemuxDecoder<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ifmt: &'a mut AvFormatInput,
+        vdec_ctx: &'a mut AvCodecCtx,
+        sub_burner: Option<&'a mut BitmapSubtitleBurner>,
+        vidx: i32,
+        pre_roll_ms: i64,
+        timing: DemuxTimingState,
+        initial_emitted: i64,
+    ) -> Result<Self, JobResult> {
+        let (Some(pkt), Some(vdec_frame)) = (AvPacket::alloc(), AvFrame::alloc()) else {
+            return Err(JobResult::error(
+                "oom",
+                false,
+                "failed to allocate demux/decode packet and frame buffers",
+            ));
+        };
+        Ok(Self {
+            ifmt,
+            vdec_ctx,
+            sub_burner,
+            vidx,
+            pre_roll_ms,
+            timing,
+            pkt,
+            vdec_frame,
+            has_pending_pkt: false,
+            flushing: false,
+            eof: false,
+            emitted_frames: initial_emitted,
+        })
+    }
+
+    fn ifmt_mut_ptr(&mut self) -> *mut ffi::AVFormatContext {
+        self.ifmt.as_mut_ptr()
+    }
+
+    fn compute_rel_us_and_advance(
+        &mut self,
+        frame_us: i64,
+        step_us: i64,
+        duration_ms: i64,
+    ) -> Option<i64> {
+        let rel_us =
+            self.timing
+                .compute_rel_us(frame_us, self.emitted_frames, step_us, av_nopts());
+        if duration_ms > 0 && rel_us >= duration_ms * 1000 {
+            return None;
+        }
+        self.emitted_frames += 1;
+        Some(rel_us)
+    }
+
+    /// Advances the demuxer and decoder until the next non-trimmed visible
+    /// video frame is produced, container + DPB flush reaches EOF, or
+    /// `should_stop()` triggers early shutdown.
+    fn next_frame(
+        &mut self,
+        should_stop: &impl Fn() -> bool,
+        cancel: &CancelState,
+    ) -> Result<DemuxDecodeEvent, JobResult> {
+        if self.eof {
+            return Ok(DemuxDecodeEvent::Eof);
+        }
+        let nopts = av_nopts();
+        let eagain = av_err_eagain();
+        let eof = av_err_eof();
+
+        loop {
+            // 1. Drain any ready decoded frames before reading/sending more packets.
+            loop {
+                if should_stop() {
+                    return Ok(DemuxDecodeEvent::Stopped);
+                }
+                let rerr = unsafe {
+                    ffi::avcodec_receive_frame(
+                        self.vdec_ctx.as_mut_ptr(),
+                        self.vdec_frame.as_mut_ptr(),
+                    )
+                };
+                if rerr == eagain {
+                    break;
+                }
+                if rerr == eof {
+                    self.eof = true;
+                    return Ok(DemuxDecodeEvent::Eof);
+                }
+                if rerr < 0 {
+                    if self.flushing {
+                        self.eof = true;
+                        return Ok(DemuxDecodeEvent::Eof);
+                    }
+                    return Err(JobResult::error(
+                        "video_decode_failed",
+                        true,
+                        format!("avcodec_receive_frame failed: {}", av_err_string(rerr)),
+                    ));
+                }
+
+                let frame_us = unsafe {
+                    stamp_and_extract_frame_us(
+                        self.vdec_frame.as_mut_ptr(),
+                        self.timing.in_vstream_tb,
+                        nopts,
+                    )
+                };
+                if self.timing.trim_enabled
+                    && frame_us != nopts
+                    && frame_us < self.timing.target_start_us
+                {
+                    self.vdec_frame.unref();
+                    continue;
+                }
+
+                let bitmap_cue = if frame_us != nopts {
+                    self.sub_burner
+                        .as_deref()
+                        .and_then(|b| b.active_cue_snapshot(frame_us))
+                } else {
+                    None
+                };
+
+                let Some(next_buf) = AvFrame::alloc() else {
+                    self.vdec_frame.unref();
+                    return Err(JobResult::error(
+                        "oom",
+                        false,
+                        "failed to allocate decoded AvFrame",
+                    ));
+                };
+                let owned_frame = std::mem::replace(&mut self.vdec_frame, next_buf);
+                return Ok(DemuxDecodeEvent::Frame {
+                    frame: owned_frame,
+                    frame_us,
+                    bitmap_cue,
+                });
+            }
+
+            if self.flushing {
+                self.eof = true;
+                return Ok(DemuxDecodeEvent::Eof);
+            }
+
+            // 2. Resend a previously EAGAIN-stalled packet once the output queue is drained.
+            if self.has_pending_pkt {
+                if should_stop() {
+                    self.pkt.unref();
+                    self.has_pending_pkt = false;
+                    return Ok(DemuxDecodeEvent::Stopped);
+                }
+                let serr = unsafe {
+                    ffi::avcodec_send_packet(self.vdec_ctx.as_mut_ptr(), self.pkt.as_ptr())
+                };
+                if serr == eagain {
+                    // Decoder refused send_packet immediately after draining receive_frame:
+                    // drop wedged packet instead of spinning infinitely.
+                    self.pkt.unref();
+                    self.has_pending_pkt = false;
+                } else if serr < 0 {
+                    let (pts, size) = unsafe { ((*self.pkt.as_ptr()).pts, (*self.pkt.as_ptr()).size) };
+                    self.pkt.unref();
+                    self.has_pending_pkt = false;
+                    return Err(JobResult::error(
+                        "video_decode_failed",
+                        true,
+                        format!(
+                            "avcodec_send_packet failed at pts={pts}, bytes={size}, emitted={}: {}",
+                            self.emitted_frames,
+                            av_err_string(serr)
+                        ),
+                    ));
+                } else {
+                    self.pkt.unref();
+                    self.has_pending_pkt = false;
+                    continue;
+                }
+            }
+
+            // 3. Demux packets until one video packet is fed (or EOF triggers flush).
+            loop {
+                if should_stop() {
+                    return Ok(DemuxDecodeEvent::Stopped);
+                }
+                let err = unsafe {
+                    ffi::av_read_frame(self.ifmt.as_mut_ptr(), self.pkt.as_mut_ptr())
+                };
+                if err == eof {
+                    self.flushing = true;
+                    unsafe {
+                        let _ = ffi::avcodec_send_packet(self.vdec_ctx.as_mut_ptr(), ptr::null());
+                    }
+                    break;
+                }
+                if err < 0 {
+                    if cancel.is_canceled_or_shutdown() || should_stop() {
+                        return Ok(DemuxDecodeEvent::Stopped);
+                    }
+                    return Err(JobResult::error(
+                        "read_failed",
+                        false,
+                        format!("av_read_frame failed: {}", av_err_string(err)),
+                    ));
+                }
+
+                let stream_idx = unsafe { (*self.pkt.as_ptr()).stream_index };
+                if stream_idx == self.vidx {
+                    unsafe {
+                        self.timing
+                            .observe_packet_ts(self.pkt.as_ptr(), self.pre_roll_ms, nopts);
+                    }
+                    let serr = unsafe {
+                        ffi::avcodec_send_packet(self.vdec_ctx.as_mut_ptr(), self.pkt.as_ptr())
+                    };
+                    if serr == eagain {
+                        self.has_pending_pkt = true;
+                        break;
+                    }
+                    if serr < 0 {
+                        let (pts, size) =
+                            unsafe { ((*self.pkt.as_ptr()).pts, (*self.pkt.as_ptr()).size) };
+                        self.pkt.unref();
+                        return Err(JobResult::error(
+                            "video_decode_failed",
+                            true,
+                            format!(
+                                "avcodec_send_packet failed at pts={pts}, bytes={size}, emitted={}: {}",
+                                self.emitted_frames,
+                                av_err_string(serr)
+                            ),
+                        ));
+                    }
+                    self.pkt.unref();
+                    break;
+                } else if let Some(burner) = self
+                    .sub_burner
+                    .as_deref_mut()
+                    .filter(|b| stream_idx == b.stream_index())
+                {
+                    let sub_tb = burner.stream_time_base();
+                    burner.decode_packet(self.pkt.as_ptr(), sub_tb);
+                    self.pkt.unref();
+                } else {
+                    self.pkt.unref();
+                }
+            }
+        }
+    }
 }
 
 /// 1-frame VA-API GPU overlap slot held on Stage 2 so frame N+1 can be
@@ -569,57 +833,6 @@ pub fn run_window_cmaf(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn composite_and_encode_frame(
-    job: &JobStartPayload,
-    vcodec: &str,
-    enc_name: &'static str,
-    use_hw_encode: bool,
-    ifmt: &mut AvFormatInput,
-    cmaf: &mut CmafFileOutput,
-    in_vstream: *mut ffi::AVStream,
-    vp: &mut VideoEncPipe<'_>,
-    sub_burner: Option<&BitmapSubtitleBurner>,
-    frame: *mut ffi::AVFrame,
-    frame_us: i64,
-    vfilt_frame: *mut ffi::AVFrame,
-    venc_pkt: *mut ffi::AVPacket,
-    header_written: &mut bool,
-    target_start_us: i64,
-    rel_origin_set: &mut bool,
-    rel_origin_us: &mut i64,
-    video_reached_end: &mut bool,
-    cancel: &CancelState,
-) -> Result<(), JobResult> {
-    if !vp.initialized {
-        vp.init(
-            job,
-            ifmt.as_mut_ptr(),
-            in_vstream,
-            frame as *const ffi::AVFrame,
-            enc_name,
-            use_hw_encode,
-        )?;
-        attach_video_track_and_emit_init(cmaf, vp, vcodec, cancel)?;
-        *header_written = true;
-    }
-
-    vp.push_and_encode_frame(
-        job,
-        cmaf,
-        sub_burner,
-        frame,
-        frame_us,
-        vfilt_frame,
-        venc_pkt,
-        target_start_us,
-        rel_origin_set,
-        rel_origin_us,
-        video_reached_end,
-        cancel,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn run_window_cmaf_body(
     job: &JobStartPayload,
     hw: &PersistentHwState,
@@ -715,7 +928,7 @@ fn run_window_cmaf_body(
         target_start_us = base_us + job.pre_roll_ms * 1000;
     }
 
-    let mut timing = DemuxTimingState {
+    let timing = DemuxTimingState {
         in_vstream_tb,
         is_seekable,
         trim_enabled,
@@ -730,43 +943,23 @@ fn run_window_cmaf_body(
         return JobResult::error("oom", false, "failed to allocate video encoder packet buffer");
     };
 
-    let loop_res = if burn_bitmap {
-        run_window_cmaf_sync_loop(
-            job,
-            vcodec,
-            enc_name,
-            use_hw_encode,
-            ifmt,
-            cmaf,
-            vidx,
-            in_vstream,
-            vdec_ctx,
-            vp,
-            sub_burner.as_mut(),
-            venc_pkt.as_mut_ptr(),
-            &mut header_written,
-            &mut timing,
-            cancel,
-        )
-    } else {
-        run_window_cmaf_pipelined(
-            job,
-            hw,
-            vcodec,
-            enc_name,
-            use_hw_encode,
-            ifmt,
-            cmaf,
-            vidx,
-            in_vstream,
-            vdec_ctx,
-            vp,
-            venc_pkt.as_mut_ptr(),
-            &mut header_written,
-            &mut timing,
-            cancel,
-        )
-    };
+    let loop_res = run_window_cmaf_unified(
+        job,
+        hw,
+        vcodec,
+        enc_name,
+        use_hw_encode,
+        ifmt,
+        cmaf,
+        vidx,
+        in_vstream,
+        vdec_ctx,
+        vp,
+        sub_burner.as_mut(),
+        &mut header_written,
+        timing,
+        cancel,
+    );
     if let Err(err_res) = loop_res {
         return err_res;
     }
@@ -815,478 +1008,12 @@ fn run_window_cmaf_body(
     }
 }
 
-/// Synchronous transcode loop retained for interleaved bitmap subtitle burn-in
-/// (`PGS` / `VobSub` / `DVB`) where subtitle packets share the demuxer timeline
-/// with decoded video frames.
+/// Unified `ColdInit -> Streaming` 3-stage bounded-ring video transcode
+/// pipeline handling all jobs (including interleaved PGS / VobSub / DVB bitmap
+/// subtitle burn-in):
+/// `Stage 1 (Demux + Decode + BitmapSub) -> Q1[3] -> Stage 2 (Render + Overlays) -> Q2[3] -> Stage 3 (Encode + CMAF)`.
 #[allow(clippy::too_many_arguments)]
-fn run_window_cmaf_sync_loop(
-    job: &JobStartPayload,
-    vcodec: &str,
-    enc_name: &'static str,
-    use_hw_encode: bool,
-    ifmt: &mut AvFormatInput,
-    cmaf: &mut CmafFileOutput,
-    vidx: i32,
-    in_vstream: *mut ffi::AVStream,
-    vdec_ctx: &mut AvCodecCtx,
-    vp: &mut VideoEncPipe<'_>,
-    mut sub_burner: Option<&mut BitmapSubtitleBurner>,
-    venc_pkt: *mut ffi::AVPacket,
-    header_written: &mut bool,
-    timing: &mut DemuxTimingState,
-    cancel: &CancelState,
-) -> Result<(), JobResult> {
-    let (Some(mut pkt), Some(mut vdec_frame), Some(mut vfilt_frame)) =
-        (AvPacket::alloc(), AvFrame::alloc(), AvFrame::alloc())
-    else {
-        return Err(JobResult::error(
-            "oom",
-            false,
-            "failed to allocate video packet/frame buffers",
-        ));
-    };
-
-    let nopts = av_nopts();
-    let eagain = av_err_eagain();
-    let eof = av_err_eof();
-    let mut video_reached_end = false;
-
-    while !video_reached_end {
-        if cancel.is_canceled_or_shutdown() {
-            return Err(JobResult::canceled(vp.enc.encoded_frames));
-        }
-        let err = unsafe { ffi::av_read_frame(ifmt.as_mut_ptr(), pkt.as_mut_ptr()) };
-        if err == eof {
-            break;
-        }
-        if err < 0 {
-            if cancel.is_canceled_or_shutdown() {
-                return Err(JobResult::canceled(vp.enc.encoded_frames));
-            }
-            return Err(JobResult::error(
-                "read_failed",
-                false,
-                format!("av_read_frame failed: {}", av_err_string(err)),
-            ));
-        }
-
-        let stream_idx = unsafe { (*pkt.as_ptr()).stream_index };
-        if stream_idx == vidx {
-            unsafe {
-                timing.observe_packet_ts(pkt.as_ptr(), job.pre_roll_ms, nopts);
-            }
-
-            loop {
-                let serr = unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), pkt.as_ptr()) };
-                let resend = serr == eagain;
-                if serr < 0 && !resend {
-                    let (pts, size) = unsafe { ((*pkt.as_ptr()).pts, (*pkt.as_ptr()).size) };
-                    pkt.unref();
-                    return Err(JobResult::error(
-                        "video_decode_failed",
-                        true,
-                        format!(
-                            "avcodec_send_packet failed at pts={pts}, bytes={size}, encoded={}: {}",
-                            vp.enc.encoded_frames,
-                            av_err_string(serr)
-                        ),
-                    ));
-                }
-                if !resend {
-                    pkt.unref();
-                }
-
-                let mut got_frame = false;
-                loop {
-                    if cancel.is_canceled_or_shutdown() {
-                        pkt.unref();
-                        return Err(JobResult::canceled(vp.enc.encoded_frames));
-                    }
-                    let rerr = unsafe {
-                        ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), vdec_frame.as_mut_ptr())
-                    };
-                    if rerr == eagain || rerr == eof {
-                        break;
-                    }
-                    if rerr < 0 {
-                        pkt.unref();
-                        return Err(JobResult::error(
-                            "video_decode_failed",
-                            true,
-                            format!("avcodec_receive_frame failed: {}", av_err_string(rerr)),
-                        ));
-                    }
-                    got_frame = true;
-
-                    let frame_us = unsafe {
-                        stamp_and_extract_frame_us(
-                            vdec_frame.as_mut_ptr(),
-                            timing.in_vstream_tb,
-                            nopts,
-                        )
-                    };
-                    if timing.trim_enabled && frame_us != nopts && frame_us < timing.target_start_us
-                    {
-                        vdec_frame.unref();
-                        continue;
-                    }
-
-                    let res = composite_and_encode_frame(
-                        job,
-                        vcodec,
-                        enc_name,
-                        use_hw_encode,
-                        ifmt,
-                        cmaf,
-                        in_vstream,
-                        vp,
-                        sub_burner.as_deref(),
-                        vdec_frame.as_mut_ptr(),
-                        frame_us,
-                        vfilt_frame.as_mut_ptr(),
-                        venc_pkt,
-                        header_written,
-                        timing.target_start_us,
-                        &mut timing.rel_origin_set,
-                        &mut timing.rel_origin_us,
-                        &mut video_reached_end,
-                        cancel,
-                    );
-                    vdec_frame.unref();
-                    if let Err(err_res) = res {
-                        pkt.unref();
-                        return Err(err_res);
-                    }
-                    if video_reached_end {
-                        break;
-                    }
-                }
-                if !resend || !got_frame || video_reached_end {
-                    pkt.unref();
-                    break;
-                }
-            }
-        } else if let Some(burner) = sub_burner
-            .as_deref_mut()
-            .filter(|b| stream_idx == b.stream_index())
-        {
-            burner.decode_packet(pkt.as_ptr(), burner.stream_time_base());
-            pkt.unref();
-        } else {
-            pkt.unref();
-        }
-    }
-
-    if cancel.is_canceled_or_shutdown() {
-        return Err(JobResult::canceled(vp.enc.encoded_frames));
-    }
-
-    if !video_reached_end {
-        unsafe {
-            let _ = ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), ptr::null());
-        }
-        loop {
-            if cancel.is_canceled_or_shutdown() {
-                return Err(JobResult::canceled(vp.enc.encoded_frames));
-            }
-            let rerr = unsafe {
-                ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), vdec_frame.as_mut_ptr())
-            };
-            if rerr == eagain || rerr == eof || rerr < 0 {
-                break;
-            }
-
-            let frame_us = unsafe {
-                stamp_and_extract_frame_us(vdec_frame.as_mut_ptr(), timing.in_vstream_tb, nopts)
-            };
-            if timing.trim_enabled && frame_us != nopts && frame_us < timing.target_start_us {
-                vdec_frame.unref();
-                continue;
-            }
-            let was_init = vp.initialized;
-            let res = composite_and_encode_frame(
-                job,
-                vcodec,
-                enc_name,
-                use_hw_encode,
-                ifmt,
-                cmaf,
-                in_vstream,
-                vp,
-                sub_burner.as_deref(),
-                vdec_frame.as_mut_ptr(),
-                frame_us,
-                vfilt_frame.as_mut_ptr(),
-                venc_pkt,
-                header_written,
-                timing.target_start_us,
-                &mut timing.rel_origin_set,
-                &mut timing.rel_origin_us,
-                &mut video_reached_end,
-                cancel,
-            );
-            vdec_frame.unref();
-            if let Err(err_res) = res {
-                if !was_init || cancel.is_canceled_or_shutdown() {
-                    return Err(err_res);
-                }
-                break;
-            }
-            if video_reached_end {
-                break;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-struct ColdInitOutcome {
-    pending_pkt: Option<SendAvPacket>,
-    drain_decoder_first: bool,
-    video_reached_end: bool,
-    input_eof: bool,
-}
-
-/// Decodes and processes frame 0 synchronously on the owning thread when
-/// `!vp.initialized`, ensuring `vp.init()`, `OutputSurfacePool` creation,
-/// `venc_ctx` open, and CMAF `TYPE_INIT` emission complete cleanly before
-/// entering the 3-stage scoped pipeline.
-#[allow(clippy::too_many_arguments)]
-fn run_cold_init_until_first_frame(
-    job: &JobStartPayload,
-    vcodec: &str,
-    enc_name: &'static str,
-    use_hw_encode: bool,
-    ifmt: &mut AvFormatInput,
-    cmaf: &mut CmafFileOutput,
-    vidx: i32,
-    in_vstream: *mut ffi::AVStream,
-    vdec_ctx: &mut AvCodecCtx,
-    vp: &mut VideoEncPipe<'_>,
-    venc_pkt: *mut ffi::AVPacket,
-    header_written: &mut bool,
-    timing: &mut DemuxTimingState,
-    cancel: &CancelState,
-) -> Result<ColdInitOutcome, JobResult> {
-    let (Some(mut pkt), Some(mut vdec_frame), Some(mut vfilt_frame)) =
-        (AvPacket::alloc(), AvFrame::alloc(), AvFrame::alloc())
-    else {
-        return Err(JobResult::error(
-            "oom",
-            false,
-            "failed to allocate video packet/frame buffers",
-        ));
-    };
-
-    let nopts = av_nopts();
-    let eagain = av_err_eagain();
-    let eof = av_err_eof();
-    let mut video_reached_end = false;
-    let mut input_eof = false;
-
-    while !vp.initialized && !video_reached_end {
-        if cancel.is_canceled_or_shutdown() {
-            return Err(JobResult::canceled(vp.enc.encoded_frames));
-        }
-        let err = unsafe { ffi::av_read_frame(ifmt.as_mut_ptr(), pkt.as_mut_ptr()) };
-        if err == eof {
-            input_eof = true;
-            break;
-        }
-        if err < 0 {
-            if cancel.is_canceled_or_shutdown() {
-                return Err(JobResult::canceled(vp.enc.encoded_frames));
-            }
-            return Err(JobResult::error(
-                "read_failed",
-                false,
-                format!("av_read_frame failed: {}", av_err_string(err)),
-            ));
-        }
-
-        let stream_idx = unsafe { (*pkt.as_ptr()).stream_index };
-        if stream_idx != vidx {
-            pkt.unref();
-            continue;
-        }
-
-        unsafe {
-            timing.observe_packet_ts(pkt.as_ptr(), job.pre_roll_ms, nopts);
-        }
-
-        loop {
-            let serr = unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), pkt.as_ptr()) };
-            let resend = serr == eagain;
-            if serr < 0 && !resend {
-                let (pts, size) = unsafe { ((*pkt.as_ptr()).pts, (*pkt.as_ptr()).size) };
-                pkt.unref();
-                return Err(JobResult::error(
-                    "video_decode_failed",
-                    true,
-                    format!(
-                        "avcodec_send_packet failed at pts={pts}, bytes={size}, encoded={}: {}",
-                        vp.enc.encoded_frames,
-                        av_err_string(serr)
-                    ),
-                ));
-            }
-            if !resend {
-                pkt.unref();
-            }
-
-            let mut got_frame = false;
-            loop {
-                if cancel.is_canceled_or_shutdown() {
-                    pkt.unref();
-                    return Err(JobResult::canceled(vp.enc.encoded_frames));
-                }
-                let rerr = unsafe {
-                    ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), vdec_frame.as_mut_ptr())
-                };
-                if rerr == eagain || rerr == eof {
-                    break;
-                }
-                if rerr < 0 {
-                    pkt.unref();
-                    return Err(JobResult::error(
-                        "video_decode_failed",
-                        true,
-                        format!("avcodec_receive_frame failed: {}", av_err_string(rerr)),
-                    ));
-                }
-                got_frame = true;
-
-                let frame_us = unsafe {
-                    stamp_and_extract_frame_us(vdec_frame.as_mut_ptr(), timing.in_vstream_tb, nopts)
-                };
-                if timing.trim_enabled && frame_us != nopts && frame_us < timing.target_start_us {
-                    vdec_frame.unref();
-                    continue;
-                }
-
-                let res = composite_and_encode_frame(
-                    job,
-                    vcodec,
-                    enc_name,
-                    use_hw_encode,
-                    ifmt,
-                    cmaf,
-                    in_vstream,
-                    vp,
-                    None,
-                    vdec_frame.as_mut_ptr(),
-                    frame_us,
-                    vfilt_frame.as_mut_ptr(),
-                    venc_pkt,
-                    header_written,
-                    timing.target_start_us,
-                    &mut timing.rel_origin_set,
-                    &mut timing.rel_origin_us,
-                    &mut video_reached_end,
-                    cancel,
-                );
-                vdec_frame.unref();
-                if let Err(err_res) = res {
-                    pkt.unref();
-                    return Err(err_res);
-                }
-
-                // Frame 0 initialized the pipeline — hand off immediately to the
-                // 3-stage async scope (preserving any EAGAIN packet and draining
-                // any additional buffered frames from vdec_ctx first).
-                let pending_pkt = if resend && !video_reached_end {
-                    Some(SendAvPacket(pkt))
-                } else {
-                    pkt.unref();
-                    None
-                };
-                return Ok(ColdInitOutcome {
-                    pending_pkt,
-                    drain_decoder_first: true,
-                    video_reached_end,
-                    input_eof: false,
-                });
-            }
-
-            if !resend || !got_frame {
-                pkt.unref();
-                break;
-            }
-        }
-    }
-
-    // Short stream reached container EOF before emitting frame 0: flush the
-    // decoder synchronously since only DPB-buffered tail frames remain.
-    if input_eof && !video_reached_end && !cancel.is_canceled_or_shutdown() {
-        unsafe {
-            let _ = ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), ptr::null());
-        }
-        loop {
-            if cancel.is_canceled_or_shutdown() {
-                return Err(JobResult::canceled(vp.enc.encoded_frames));
-            }
-            let rerr = unsafe {
-                ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), vdec_frame.as_mut_ptr())
-            };
-            if rerr == eagain || rerr == eof || rerr < 0 {
-                break;
-            }
-            let frame_us = unsafe {
-                stamp_and_extract_frame_us(vdec_frame.as_mut_ptr(), timing.in_vstream_tb, nopts)
-            };
-            if timing.trim_enabled && frame_us != nopts && frame_us < timing.target_start_us {
-                vdec_frame.unref();
-                continue;
-            }
-            let was_init = vp.initialized;
-            let res = composite_and_encode_frame(
-                job,
-                vcodec,
-                enc_name,
-                use_hw_encode,
-                ifmt,
-                cmaf,
-                in_vstream,
-                vp,
-                None,
-                vdec_frame.as_mut_ptr(),
-                frame_us,
-                vfilt_frame.as_mut_ptr(),
-                venc_pkt,
-                header_written,
-                timing.target_start_us,
-                &mut timing.rel_origin_set,
-                &mut timing.rel_origin_us,
-                &mut video_reached_end,
-                cancel,
-            );
-            vdec_frame.unref();
-            if let Err(err_res) = res {
-                if !was_init || cancel.is_canceled_or_shutdown() {
-                    return Err(err_res);
-                }
-                break;
-            }
-            if video_reached_end {
-                break;
-            }
-        }
-    }
-
-    Ok(ColdInitOutcome {
-        pending_pkt: None,
-        drain_decoder_first: false,
-        video_reached_end,
-        input_eof,
-    })
-}
-
-/// Runs cold initialization (if needed) followed by the 3-stage bounded-ring
-/// async video transcode pipeline (`Stage 1 Demux+Decode -> Q1[3] -> Stage 2
-/// libplacebo/CPU Render (owning thread) -> Q2[3] -> Stage 3 Encode+CMAF`).
-#[allow(clippy::too_many_arguments)]
-fn run_window_cmaf_pipelined(
+fn run_window_cmaf_unified(
     job: &JobStartPayload,
     hw: &PersistentHwState,
     vcodec: &str,
@@ -1298,74 +1025,69 @@ fn run_window_cmaf_pipelined(
     in_vstream: *mut ffi::AVStream,
     vdec_ctx: &mut AvCodecCtx,
     vp: &mut VideoEncPipe<'_>,
-    venc_pkt: *mut ffi::AVPacket,
+    sub_burner: Option<&mut BitmapSubtitleBurner>,
     header_written: &mut bool,
-    timing: &mut DemuxTimingState,
+    timing: DemuxTimingState,
     cancel: &Arc<CancelState>,
 ) -> Result<(), JobResult> {
-    let cold = if !vp.initialized {
-        run_cold_init_until_first_frame(
-            job,
-            vcodec,
-            enc_name,
-            use_hw_encode,
-            ifmt,
-            cmaf,
-            vidx,
-            in_vstream,
-            vdec_ctx,
-            vp,
-            venc_pkt,
-            header_written,
-            timing,
-            cancel,
-        )?
-    } else {
-        ColdInitOutcome {
-            pending_pkt: None,
-            drain_decoder_first: false,
-            video_reached_end: false,
-            input_eof: false,
+    let mut demux_dec = VideoDemuxDecoder::new(
+        ifmt,
+        vdec_ctx,
+        sub_burner,
+        vidx,
+        job.pre_roll_ms,
+        timing,
+        vp.enc.encoded_frames,
+    )?;
+
+    // Cold-init transition: decode frame 0 on the owning thread so `vp.init()`,
+    // `OutputSurfacePool`, `venc_ctx`, and CMAF `TYPE_INIT` complete cleanly
+    // before spawning the 3-stage scope. Frame 0 itself is forwarded directly
+    // into Stage 1 -> Stage 2 -> Stage 3 alongside all subsequent frames.
+    let initial_frame = if !vp.initialized {
+        let stop_cold = || cancel.is_canceled_or_shutdown();
+        match demux_dec.next_frame(&stop_cold, cancel)? {
+            DemuxDecodeEvent::Eof => return Ok(()),
+            DemuxDecodeEvent::Stopped => return Err(JobResult::canceled(vp.enc.encoded_frames)),
+            DemuxDecodeEvent::Frame {
+                frame,
+                frame_us,
+                bitmap_cue,
+            } => {
+                vp.init(
+                    job,
+                    demux_dec.ifmt_mut_ptr(),
+                    in_vstream,
+                    frame.as_ptr(),
+                    enc_name,
+                    use_hw_encode,
+                )?;
+                attach_video_track_and_emit_init(cmaf, vp, vcodec, cancel)?;
+                *header_written = true;
+
+                let step_us = vp.enc.framerate_step_us();
+                match demux_dec.compute_rel_us_and_advance(frame_us, step_us, job.duration_ms) {
+                    Some(rel_us) => Some(DecodedFrameMsg {
+                        frame: SendAvFrame(frame),
+                        frame_us,
+                        rel_us,
+                        bitmap_cue,
+                    }),
+                    None => {
+                        drop(frame);
+                        return Ok(());
+                    }
+                }
+            }
         }
+    } else {
+        None
     };
 
-    if cold.video_reached_end
-        || cold.input_eof
-        || !vp.initialized
-        || cancel.is_canceled_or_shutdown()
-    {
+    if !vp.initialized || cancel.is_canceled_or_shutdown() {
         return Ok(());
     }
 
-    run_window_cmaf_async_3stage(
-        job,
-        hw,
-        ifmt,
-        cmaf,
-        vidx,
-        vdec_ctx,
-        vp,
-        *timing,
-        cold.pending_pkt,
-        cold.drain_decoder_first,
-        cancel,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_window_cmaf_async_3stage(
-    job: &JobStartPayload,
-    hw: &PersistentHwState,
-    ifmt: &mut AvFormatInput,
-    cmaf: &mut CmafFileOutput,
-    vidx: i32,
-    vdec_ctx: &mut AvCodecCtx,
-    vp: &mut VideoEncPipe<'_>,
-    mut timing: DemuxTimingState,
-    pending_pkt: Option<SendAvPacket>,
-    drain_decoder_first: bool,
-    cancel: &Arc<CancelState>,
-) -> Result<(), JobResult> {
     let step_us = vp.enc.framerate_step_us();
     let expected_frames_addr = match vp.processor.as_ref().and_then(|p| p.placebo_output_key()) {
         Some(key) => vp
@@ -1374,7 +1096,6 @@ fn run_window_cmaf_async_3stage(
             .map_err(|err| JobResult::error("filter_failed", true, err))?,
         None => None,
     };
-    let initial_emitted = vp.enc.encoded_frames;
 
     // Guard `hw_get_format` while Stage 1 runs on a scoped thread so a rare
     // mid-stream resolution change never mutates `!Sync` `PlGpuContext`.
@@ -1393,268 +1114,58 @@ fn run_window_cmaf_async_3stage(
     let (q1_tx, q1_rx) = mpsc::sync_channel::<DecodedFrameMsg>(PIPELINE_Q1_CAPACITY);
     let (q2_tx, q2_rx) = mpsc::sync_channel::<RenderedFrameMsg>(PIPELINE_Q2_CAPACITY);
 
-    let stage1_ctx = SendStage1Ctx { ifmt, vdec_ctx };
     let job_duration_ms = job.duration_ms;
-    let job_pre_roll_ms = job.pre_roll_ms;
 
     let (stage1_res, stage2_res, stage3_res) = std::thread::scope(|scope| {
         // -------------------------------------------------------------------
-        // Stage 1 (Thread 1): Demux + Decode + Pre-roll trim + Window end
+        // Stage 1 (Thread 1): Demux + Video Decode + Interleaved Bitmap Sub
         // -------------------------------------------------------------------
         let stop_s1 = &stop;
         let cancel_s1 = cancel.as_ref();
         let s1_handle = scope.spawn(move || -> Result<(), JobResult> {
-            let (ifmt, vdec_ctx) = stage1_ctx.into_parts();
-            let nopts = av_nopts();
-            let eagain = av_err_eagain();
-            let eof = av_err_eof();
-            let mut emitted_frames = initial_emitted;
-            let mut video_reached_end = false;
-            let mut downstream_closed = false;
-
             let should_stop =
                 || stop_s1.load(Ordering::Acquire) || cancel_s1.is_canceled_or_shutdown();
+            let mut stage1_result: Result<(), JobResult> = Ok(());
 
-            let Some(mut pkt) = AvPacket::alloc() else {
-                stop_s1.store(true, Ordering::Release);
-                return Err(JobResult::error(
-                    "oom",
-                    false,
-                    "failed to allocate demux packet buffer",
-                ));
-            };
-            let Some(mut vdec_frame) = AvFrame::alloc() else {
-                stop_s1.store(true, Ordering::Release);
-                return Err(JobResult::error(
-                    "oom",
-                    false,
-                    "failed to allocate decode frame buffer",
-                ));
-            };
+            if let Some(first_msg) = initial_frame {
+                if should_stop() || q1_tx.send(first_msg).is_err() {
+                    drop(q1_tx);
+                    return Ok(());
+                }
+            }
 
-            let drain_ready_frames =
-                |vdec_ctx: &mut AvCodecCtx,
-                 vdec_frame: &mut AvFrame,
-                 timing: &mut DemuxTimingState,
-                 emitted_frames: &mut i64,
-                 video_reached_end: &mut bool,
-                 downstream_closed: &mut bool,
-                 flushing: bool|
-                 -> Result<bool, JobResult> {
-                    let mut got_frame = false;
-                    loop {
-                        if should_stop() {
+            while !should_stop() {
+                match demux_dec.next_frame(&should_stop, cancel_s1) {
+                    Ok(DemuxDecodeEvent::Frame {
+                        frame,
+                        frame_us,
+                        bitmap_cue,
+                    }) => {
+                        let Some(rel_us) =
+                            demux_dec.compute_rel_us_and_advance(frame_us, step_us, job_duration_ms)
+                        else {
+                            drop(frame);
                             break;
-                        }
-                        let rerr = unsafe {
-                            ffi::avcodec_receive_frame(
-                                vdec_ctx.as_mut_ptr(),
-                                vdec_frame.as_mut_ptr(),
-                            )
                         };
-                        if rerr == eagain || rerr == eof {
-                            break;
-                        }
-                        if rerr < 0 {
-                            if flushing {
-                                break;
-                            }
-                            stop_s1.store(true, Ordering::Release);
-                            return Err(JobResult::error(
-                                "video_decode_failed",
-                                true,
-                                format!("avcodec_receive_frame failed: {}", av_err_string(rerr)),
-                            ));
-                        }
-                        got_frame = true;
-
-                        let frame_us = unsafe {
-                            stamp_and_extract_frame_us(
-                                vdec_frame.as_mut_ptr(),
-                                timing.in_vstream_tb,
-                                nopts,
-                            )
-                        };
-                        if timing.trim_enabled
-                            && frame_us != nopts
-                            && frame_us < timing.target_start_us
-                        {
-                            vdec_frame.unref();
-                            continue;
-                        }
-
-                        let rel_us =
-                            timing.compute_rel_us(frame_us, *emitted_frames, step_us, nopts);
-                        if job_duration_ms > 0 && rel_us >= job_duration_ms * 1000 {
-                            *video_reached_end = true;
-                            vdec_frame.unref();
-                            break;
-                        }
-
-                        let Some(next_frame) = AvFrame::alloc() else {
-                            vdec_frame.unref();
-                            stop_s1.store(true, Ordering::Release);
-                            return Err(JobResult::error(
-                                "oom",
-                                false,
-                                "failed to allocate decoded AvFrame",
-                            ));
-                        };
-                        let owned_frame = std::mem::replace(vdec_frame, next_frame);
-                        *emitted_frames += 1;
-
                         if q1_tx
                             .send(DecodedFrameMsg {
-                                frame: SendAvFrame(owned_frame),
+                                frame: SendAvFrame(frame),
                                 frame_us,
                                 rel_us,
+                                bitmap_cue,
                             })
                             .is_err()
                         {
-                            *downstream_closed = true;
                             break;
                         }
                     }
-                    Ok(got_frame)
-                };
-
-            let feed_packet = |vdec_ctx: &mut AvCodecCtx,
-                                   pkt: &mut AvPacket,
-                                   vdec_frame: &mut AvFrame,
-                                   timing: &mut DemuxTimingState,
-                                   emitted_frames: &mut i64,
-                                   video_reached_end: &mut bool,
-                                   downstream_closed: &mut bool|
-             -> Result<(), JobResult> {
-                loop {
-                    if should_stop() || *video_reached_end || *downstream_closed {
-                        pkt.unref();
-                        break;
-                    }
-                    let serr =
-                        unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), pkt.as_ptr()) };
-                    let resend = serr == eagain;
-                    if serr < 0 && !resend {
-                        let (pts, size) = unsafe { ((*pkt.as_ptr()).pts, (*pkt.as_ptr()).size) };
-                        pkt.unref();
+                    Ok(DemuxDecodeEvent::Eof | DemuxDecodeEvent::Stopped) => break,
+                    Err(err) => {
                         stop_s1.store(true, Ordering::Release);
-                        return Err(JobResult::error(
-                            "video_decode_failed",
-                            true,
-                            format!(
-                                "avcodec_send_packet failed at pts={pts}, bytes={size}, emitted={}: {}",
-                                *emitted_frames,
-                                av_err_string(serr)
-                            ),
-                        ));
-                    }
-                    if !resend {
-                        pkt.unref();
-                    }
-
-                    let got_frame = drain_ready_frames(
-                        vdec_ctx,
-                        vdec_frame,
-                        timing,
-                        emitted_frames,
-                        video_reached_end,
-                        downstream_closed,
-                        false,
-                    )?;
-                    if !resend || !got_frame || *video_reached_end || *downstream_closed {
-                        pkt.unref();
+                        stage1_result = Err(err);
                         break;
                     }
                 }
-                Ok(())
-            };
-
-            let mut stage1_result: Result<(), JobResult> = Ok(());
-
-            if drain_decoder_first && !should_stop() {
-                if let Err(err) = drain_ready_frames(
-                    vdec_ctx,
-                    &mut vdec_frame,
-                    &mut timing,
-                    &mut emitted_frames,
-                    &mut video_reached_end,
-                    &mut downstream_closed,
-                    false,
-                ) {
-                    stage1_result = Err(err);
-                }
-            }
-
-            if stage1_result.is_ok() && !video_reached_end && !downstream_closed && !should_stop() {
-                if let Some(SendAvPacket(mut pend)) = pending_pkt {
-                    stage1_result = feed_packet(
-                        vdec_ctx,
-                        &mut pend,
-                        &mut vdec_frame,
-                        &mut timing,
-                        &mut emitted_frames,
-                        &mut video_reached_end,
-                        &mut downstream_closed,
-                    );
-                }
-            }
-
-            while stage1_result.is_ok()
-                && !video_reached_end
-                && !downstream_closed
-                && !should_stop()
-            {
-                let err = unsafe { ffi::av_read_frame(ifmt.as_mut_ptr(), pkt.as_mut_ptr()) };
-                if err == eof {
-                    break;
-                }
-                if err < 0 {
-                    if cancel_s1.is_canceled_or_shutdown() {
-                        break;
-                    }
-                    stop_s1.store(true, Ordering::Release);
-                    stage1_result = Err(JobResult::error(
-                        "read_failed",
-                        false,
-                        format!("av_read_frame failed: {}", av_err_string(err)),
-                    ));
-                    break;
-                }
-
-                let stream_idx = unsafe { (*pkt.as_ptr()).stream_index };
-                if stream_idx != vidx {
-                    pkt.unref();
-                    continue;
-                }
-
-                unsafe {
-                    timing.observe_packet_ts(pkt.as_ptr(), job_pre_roll_ms, nopts);
-                }
-
-                stage1_result = feed_packet(
-                    vdec_ctx,
-                    &mut pkt,
-                    &mut vdec_frame,
-                    &mut timing,
-                    &mut emitted_frames,
-                    &mut video_reached_end,
-                    &mut downstream_closed,
-                );
-            }
-
-            if stage1_result.is_ok() && !video_reached_end && !downstream_closed && !should_stop() {
-                unsafe {
-                    let _ = ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), ptr::null());
-                }
-                let _ = drain_ready_frames(
-                    vdec_ctx,
-                    &mut vdec_frame,
-                    &mut timing,
-                    &mut emitted_frames,
-                    &mut video_reached_end,
-                    &mut downstream_closed,
-                    true,
-                );
             }
 
             drop(q1_tx);
@@ -1767,18 +1278,17 @@ fn run_window_cmaf_async_3stage(
                 frame: SendAvFrame(mut src_frame),
                 frame_us,
                 rel_us,
+                bitmap_cue,
             } = msg;
 
             match proc_ref {
                 FrameProcessor::Placebo(p) if use_vaapi_async => {
-                    // Submit frame N+1 non-blockingly (`pl_gpu_flush`) while
-                    // frame N (if any) finishes rendering on the GPU.
                     let render_res = unsafe {
                         p.render_frame_ex(
                             hw,
                             job,
                             expected_frames_addr,
-                            None,
+                            bitmap_cue.as_deref(),
                             src_frame.as_mut_ptr(),
                             frame_us,
                             false,
@@ -1801,7 +1311,6 @@ fn run_window_cmaf_async_3stage(
                                 goby_placebo::wait_vaapi_frame(pl_ctx, prev.dst.as_ptr());
                             }
                         }
-                        // Decode surface for frame N is now idle on GPU — return to pool.
                         drop(prev._src);
                         if q2_tx
                             .send(RenderedFrameMsg {
@@ -1810,8 +1319,6 @@ fn run_window_cmaf_async_3stage(
                             })
                             .is_err()
                         {
-                            // Stage 3 exited: synchronize the just-submitted frame N+1
-                            // before dropping its surfaces.
                             if let Some(ref pl_ctx) = hw.pl_ctx {
                                 unsafe {
                                     goby_placebo::wait_vaapi_frame(pl_ctx, dst_frame.as_ptr());
@@ -1831,10 +1338,6 @@ fn run_window_cmaf_async_3stage(
                     });
                 }
                 FrameProcessor::Placebo(p) => {
-                    // For native Vulkan Video output, non-VAAPI sources synchronize
-                    // purely on GPU via AVVkFrame timeline semaphores (pl_gpu_flush),
-                    // avoiding any CPU stall in Stage 2. VA-API DMA-BUF sources still
-                    // finish synchronously so the decode surface is never recycled early.
                     let sync_gpu = if p.output_key.kind == OutputPoolKind::Vulkan {
                         unsafe { (*src_frame.as_ptr()).format == ffi::AV_PIX_FMT_VAAPI as c_int }
                     } else {
@@ -1845,13 +1348,12 @@ fn run_window_cmaf_async_3stage(
                             hw,
                             job,
                             expected_frames_addr,
-                            None,
+                            bitmap_cue.as_deref(),
                             src_frame.as_mut_ptr(),
                             frame_us,
                             sync_gpu,
                         )
                     };
-                    // Immediately return decode surface to pool.
                     drop(src_frame);
                     match render_res {
                         Ok(dst_frame) => {
@@ -1890,12 +1392,11 @@ fn run_window_cmaf_async_3stage(
                         cp.process_frame(
                             job,
                             src_frame.as_mut_ptr(),
-                            None,
+                            bitmap_cue.as_deref(),
                             frame_us,
                             dst_frame.as_mut_ptr(),
                         )
                     };
-                    // Immediately return decode surface to pool.
                     drop(src_frame);
                     if let Err(err) = proc_res {
                         drop(dst_frame);

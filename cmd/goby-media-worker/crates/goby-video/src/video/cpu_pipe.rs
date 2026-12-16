@@ -7,7 +7,7 @@ use goby_sub_render::AssOverlayRenderer;
 
 use crate::hw_device::{hw_pix_fmt_for_device_type, PersistentHwState};
 
-use super::bitmap_sub::BitmapSubtitleBurner;
+use super::bitmap_sub::BitmapCue;
 use super::color::{is_hdr_source, is_hlg_source};
 
 /// Precomputed 10-bit PQ/HLG -> 8-bit BT.709 SDR tone-mapping tables.
@@ -311,7 +311,7 @@ impl CpuVideoPipeline {
         &mut self,
         job: &JobStartPayload,
         in_frame: *mut ffi::AVFrame,
-        sub_burner: Option<&BitmapSubtitleBurner>,
+        bitmap_cue: Option<&BitmapCue>,
         frame_us: i64,
         out_frame: *mut ffi::AVFrame,
     ) -> Result<(), String> {
@@ -451,10 +451,8 @@ impl CpuVideoPipeline {
         if let Some(ref mut ass) = self.ass {
             ass.render_onto_cpu_frame(frame_ms, dst_sw_ptr)?;
         }
-        if let Some(burner) = sub_burner {
-            if frame_us != nopts {
-                burner.composite_onto_frame(dst_sw_ptr, frame_us);
-            }
+        if let Some(cue) = bitmap_cue {
+            cue.composite_onto_frame(dst_sw_ptr);
         }
 
         // 6. Optional HW upload into encoder surface pool (non-Vulkan VAAPI/CUDA/QSV).

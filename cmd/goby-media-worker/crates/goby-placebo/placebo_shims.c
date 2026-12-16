@@ -58,567 +58,145 @@ int goby_pl_has_vaapi(void) {
 }
 
 /* ============================================================================
- * GPU Overlays (Generic RGBA8 Atlas + Generic R8 Monochrome Atlas)
+ * Stateless GPU Texture & VA-API Surface Primitives
+ * (All atlas packing, slot LRU, and RAII ownership live in safe Rust.)
  * ============================================================================ */
 
-struct goby_pl_bitmap_cache {
-    uint64_t cue_id;
-    int has_cue;
-    int canvas_w;
-    int canvas_h;
-    pl_tex tex;
-    int tex_w;
-    int tex_h;
-    struct pl_overlay_part *parts;
-    int num_parts;
-    int cap_parts;
-    /* Original unscaled canvas rects stored parallel to parts so rescaling to
-     * any dst_w x dst_h happens in O(num_parts) without re-uploading tex. */
-    struct pl_rect2df *canvas_dsts;
-    /* Reusable CPU staging atlas for coalescing multi-rect cues into 1 upload. */
-    uint8_t *staging;
-    size_t cap_staging;
-};
-
-struct goby_pl_bitmap_cache *goby_pl_bitmap_cache_create(void) {
-    return (struct goby_pl_bitmap_cache *)calloc(1, sizeof(struct goby_pl_bitmap_cache));
-}
-
-void goby_pl_bitmap_cache_destroy(struct goby_pl_bitmap_cache **cache, pl_gpu gpu) {
-    if (!cache || !*cache) {
-        return;
-    }
-    struct goby_pl_bitmap_cache *c = *cache;
-    if (gpu && c->tex) {
-        pl_tex_destroy(gpu, &c->tex);
-    }
-    free(c->parts);
-    free(c->canvas_dsts);
-    free(c->staging);
-    free(c);
-    *cache = NULL;
-}
-
-void goby_pl_bitmap_cache_clear(struct goby_pl_bitmap_cache *cache) {
-    if (!cache) {
-        return;
-    }
-    cache->has_cue = 0;
-    cache->num_parts = 0;
-}
-
-static int goby_pl_ensure_overlay_tex(
-    pl_gpu gpu,
-    pl_tex *tex,
-    int *cur_w,
-    int *cur_h,
-    int need_w,
-    int need_h,
-    int comps
-) {
-    if (need_w <= 0 || need_h <= 0) {
-        return -1;
-    }
-    if (*tex && *cur_w >= need_w && *cur_h >= need_h) {
-        return 0;
-    }
-    int alloc_w = (*cur_w > 0) ? *cur_w : 256;
-    int alloc_h = (*cur_h > 0) ? *cur_h : 128;
-    while (alloc_w < need_w) {
-        alloc_w *= 2;
-    }
-    while (alloc_h < need_h) {
-        alloc_h *= 2;
+pl_tex goby_pl_overlay_tex_create(pl_gpu gpu, int w, int h, int comps) {
+    if (!gpu || w <= 0 || h <= 0 || (comps != 1 && comps != 4)) {
+        return NULL;
     }
     pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, comps, 8, 8, PL_FMT_CAP_SAMPLEABLE);
     if (!fmt) {
-        return -2;
-    }
-    if (*tex) {
-        pl_tex_destroy(gpu, tex);
+        return NULL;
     }
     struct pl_tex_params tp = {
-        .w = alloc_w,
-        .h = alloc_h,
+        .w = w,
+        .h = h,
         .format = fmt,
         .sampleable = true,
         .host_writable = true,
     };
-    *tex = pl_tex_create(gpu, &tp);
-    if (!*tex) {
-        *cur_w = 0;
-        *cur_h = 0;
-        return -3;
-    }
-    *cur_w = alloc_w;
-    *cur_h = alloc_h;
-    return 0;
+    return pl_tex_create(gpu, &tp);
 }
 
-int goby_pl_bitmap_cache_update(
-    struct goby_pl_bitmap_cache *cache,
+int goby_pl_overlay_tex_upload(
     pl_gpu gpu,
-    uint64_t cue_id,
-    int canvas_w,
-    int canvas_h,
-    const struct goby_pl_bitmap_rect *rects,
-    int num_rects
+    pl_tex tex,
+    int w,
+    int h,
+    size_t row_pitch,
+    const uint8_t *data
 ) {
-    if (!cache || !gpu) {
+    if (!gpu || !tex || !data || w <= 0 || h <= 0 || row_pitch == 0) {
         return -1;
     }
-    if (num_rects <= 0 || !rects) {
-        goby_pl_bitmap_cache_clear(cache);
-        return 0;
-    }
-    if (cache->has_cue && cache->cue_id == cue_id && cache->num_parts > 0) {
-        return 0;
-    }
-
-    int atlas_w = 0;
-    int atlas_h = 0;
-    int valid_count = 0;
-    for (int i = 0; i < num_rects; i++) {
-        if (rects[i].w <= 0 || rects[i].h <= 0 || !rects[i].rgba) {
-            continue;
-        }
-        if (rects[i].w > atlas_w) {
-            atlas_w = rects[i].w;
-        }
-        atlas_h += rects[i].h;
-        valid_count++;
-    }
-    if (valid_count == 0) {
-        goby_pl_bitmap_cache_clear(cache);
-        return 0;
-    }
-
-    if (goby_pl_ensure_overlay_tex(gpu, &cache->tex, &cache->tex_w, &cache->tex_h, atlas_w, atlas_h, 4) != 0) {
-        return -2;
-    }
-
-    if (valid_count > cache->cap_parts) {
-        struct pl_overlay_part *np = (struct pl_overlay_part *)realloc(
-            cache->parts, (size_t)valid_count * sizeof(struct pl_overlay_part)
-        );
-        struct pl_rect2df *nd = (struct pl_rect2df *)realloc(
-            cache->canvas_dsts, (size_t)valid_count * sizeof(struct pl_rect2df)
-        );
-        if (!np || !nd) {
-            if (np) cache->parts = np;
-            if (nd) cache->canvas_dsts = nd;
-            return -3;
-        }
-        cache->parts = np;
-        cache->canvas_dsts = nd;
-        cache->cap_parts = valid_count;
-    }
-
-    int cur_y = 0;
-    int out_idx = 0;
-    if (valid_count == 1) {
-        for (int i = 0; i < num_rects; i++) {
-            const struct goby_pl_bitmap_rect *r = &rects[i];
-            if (r->w <= 0 || r->h <= 0 || !r->rgba) {
-                continue;
-            }
-            struct pl_tex_transfer_params up = {
-                .tex = cache->tex,
-                .rc = { .x0 = 0, .y0 = 0, .x1 = r->w, .y1 = r->h },
-                .row_pitch = (size_t)r->w * 4u,
-                .ptr = (void *)r->rgba,
-            };
-            if (!pl_tex_upload(gpu, &up)) {
-                goby_pl_bitmap_cache_clear(cache);
-                return -4;
-            }
-            memset(&cache->parts[0], 0, sizeof(cache->parts[0]));
-            cache->parts[0].src = (struct pl_rect2df){
-                .x0 = 0.0f,
-                .y0 = 0.0f,
-                .x1 = (float)r->w,
-                .y1 = (float)r->h,
-            };
-            cache->canvas_dsts[0] = (struct pl_rect2df){
-                .x0 = (float)r->x,
-                .y0 = (float)r->y,
-                .x1 = (float)(r->x + r->w),
-                .y1 = (float)(r->y + r->h),
-            };
-            out_idx = 1;
-            break;
-        }
-    } else {
-        size_t staging_pitch = (size_t)atlas_w * 4u;
-        size_t need_bytes = staging_pitch * (size_t)atlas_h;
-        if (need_bytes > cache->cap_staging) {
-            uint8_t *ns = (uint8_t *)realloc(cache->staging, need_bytes);
-            if (!ns) {
-                goby_pl_bitmap_cache_clear(cache);
-                return -3;
-            }
-            cache->staging = ns;
-            cache->cap_staging = need_bytes;
-        }
-        memset(cache->staging, 0, need_bytes);
-        for (int i = 0; i < num_rects; i++) {
-            const struct goby_pl_bitmap_rect *r = &rects[i];
-            if (r->w <= 0 || r->h <= 0 || !r->rgba) {
-                continue;
-            }
-            size_t row_bytes = (size_t)r->w * 4u;
-            for (int row = 0; row < r->h; row++) {
-                memcpy(
-                    cache->staging + (size_t)(cur_y + row) * staging_pitch,
-                    r->rgba + (size_t)row * row_bytes,
-                    row_bytes
-                );
-            }
-            memset(&cache->parts[out_idx], 0, sizeof(cache->parts[out_idx]));
-            cache->parts[out_idx].src = (struct pl_rect2df){
-                .x0 = 0.0f,
-                .y0 = (float)cur_y,
-                .x1 = (float)r->w,
-                .y1 = (float)(cur_y + r->h),
-            };
-            cache->canvas_dsts[out_idx] = (struct pl_rect2df){
-                .x0 = (float)r->x,
-                .y0 = (float)r->y,
-                .x1 = (float)(r->x + r->w),
-                .y1 = (float)(r->y + r->h),
-            };
-            cur_y += r->h;
-            out_idx++;
-        }
-        struct pl_tex_transfer_params up = {
-            .tex = cache->tex,
-            .rc = { .x0 = 0, .y0 = 0, .x1 = atlas_w, .y1 = atlas_h },
-            .row_pitch = staging_pitch,
-            .ptr = (void *)cache->staging,
-        };
-        if (!pl_tex_upload(gpu, &up)) {
-            goby_pl_bitmap_cache_clear(cache);
-            return -4;
-        }
-    }
-
-    cache->cue_id = cue_id;
-    cache->has_cue = 1;
-    cache->canvas_w = canvas_w;
-    cache->canvas_h = canvas_h;
-    cache->num_parts = out_idx;
-    return 0;
+    struct pl_tex_transfer_params up = {
+        .tex = tex,
+        .rc = { .x0 = 0, .y0 = 0, .x1 = w, .y1 = h },
+        .row_pitch = row_pitch,
+        .ptr = (void *)data,
+    };
+    return pl_tex_upload(gpu, &up) ? 0 : -1;
 }
 
-static int goby_pl_bitmap_prepare_overlay(
-    struct goby_pl_bitmap_cache *cache,
-    int dst_w,
-    int dst_h,
-    struct pl_overlay *out_ov
-) {
-    if (!cache || !cache->has_cue || !cache->tex || cache->num_parts <= 0 || dst_w <= 0 || dst_h <= 0) {
-        return 0;
-    }
-    float sx = (cache->canvas_w > 0) ? ((float)dst_w / (float)cache->canvas_w) : 1.0f;
-    float sy = (cache->canvas_h > 0) ? ((float)dst_h / (float)cache->canvas_h) : 1.0f;
-    for (int i = 0; i < cache->num_parts; i++) {
-        cache->parts[i].dst = (struct pl_rect2df){
-            .x0 = cache->canvas_dsts[i].x0 * sx,
-            .y0 = cache->canvas_dsts[i].y0 * sy,
-            .x1 = cache->canvas_dsts[i].x1 * sx,
-            .y1 = cache->canvas_dsts[i].y1 * sy,
-        };
-    }
-    memset(out_ov, 0, sizeof(*out_ov));
-    out_ov->tex = cache->tex;
-    out_ov->mode = PL_OVERLAY_NORMAL;
-    out_ov->repr.sys = PL_COLOR_SYSTEM_RGB;
-    out_ov->repr.levels = PL_COLOR_LEVELS_FULL;
-    out_ov->repr.alpha = PL_ALPHA_INDEPENDENT;
-    out_ov->repr.bits.sample_depth = 8;
-    out_ov->repr.bits.color_depth = 8;
-    out_ov->color = pl_color_space_srgb;
-    out_ov->parts = cache->parts;
-    out_ov->num_parts = cache->num_parts;
-    return 1;
-}
-
-struct goby_pl_mono_cache {
-    pl_tex tex;
-    int tex_w;
-    int tex_h;
-    struct pl_overlay_part *parts;
-    int num_parts;
-    int cap_parts;
-    int active;
-    /* Reusable CPU R8 staging atlas so 50-300 ASS glyph rects upload in 1 transfer. */
-    uint8_t *staging;
-    size_t cap_staging;
-};
-
-struct goby_pl_mono_cache *goby_pl_mono_cache_create(void) {
-    return (struct goby_pl_mono_cache *)calloc(1, sizeof(struct goby_pl_mono_cache));
-}
-
-void goby_pl_mono_cache_destroy(struct goby_pl_mono_cache **cache, pl_gpu gpu) {
-    if (!cache || !*cache) {
+void goby_pl_tex_destroy_one(pl_gpu gpu, pl_tex *tex) {
+    if (!tex) {
         return;
     }
-    struct goby_pl_mono_cache *c = *cache;
-    if (gpu && c->tex) {
-        pl_tex_destroy(gpu, &c->tex);
+    if (gpu && *tex) {
+        pl_tex_destroy(gpu, tex);
+    } else {
+        *tex = NULL;
     }
-    free(c->parts);
-    free(c->staging);
-    free(c);
-    *cache = NULL;
 }
 
-void goby_pl_mono_cache_clear(struct goby_pl_mono_cache *cache) {
-    if (!cache) {
+void goby_pl_tex_poll_planes(pl_gpu gpu, const pl_tex *planes, int num_planes) {
+    if (!gpu) {
         return;
     }
-    cache->active = 0;
-    cache->num_parts = 0;
-}
-
-int goby_pl_mono_cache_update(
-    struct goby_pl_mono_cache *cache,
-    pl_gpu gpu,
-    int canvas_w,
-    int canvas_h,
-    const struct goby_pl_mono_rect *rects,
-    int num_rects
-) {
-    (void)canvas_h;
-    if (!cache || !gpu) {
-        return -1;
-    }
-    if (!rects || num_rects <= 0) {
-        cache->active = 0;
-        cache->num_parts = 0;
-        return 0;
-    }
-
-    int count = 0;
-    int max_img_w = 0;
-    for (int i = 0; i < num_rects; i++) {
-        if (rects[i].w > 0 && rects[i].h > 0 && rects[i].bitmap) {
-            count++;
-            if (rects[i].w > max_img_w) {
-                max_img_w = rects[i].w;
+    if (planes && num_planes > 0) {
+        int limit = (num_planes > 4) ? 4 : num_planes;
+        for (int p = 0; p < limit; p++) {
+            if (planes[p] && pl_tex_poll(gpu, planes[p], UINT64_MAX)) {
+                pl_gpu_finish(gpu);
+                return;
             }
         }
+        return;
     }
-    if (count == 0) {
-        cache->active = 0;
-        cache->num_parts = 0;
-        return 0;
-    }
+    pl_gpu_finish(gpu);
+}
 
-    int target_atlas_w = (max_img_w > 1024) ? max_img_w : 1024;
-    if (canvas_w > target_atlas_w) {
-        target_atlas_w = canvas_w;
+int goby_pl_vaapi_frame_key(
+    const struct AVFrame *va_frame,
+    uint64_t *out_frames_data,
+    uint32_t *out_surface_id
+) {
+    if (out_frames_data) {
+        *out_frames_data = 0;
     }
-    int cur_x = 0;
-    int cur_y = 0;
-    int row_h = 0;
-    for (int i = 0; i < num_rects; i++) {
-        if (rects[i].w <= 0 || rects[i].h <= 0 || !rects[i].bitmap) {
-            continue;
-        }
-        if (cur_x + rects[i].w > target_atlas_w) {
-            cur_x = 0;
-            cur_y += row_h;
-            row_h = 0;
-        }
-        cur_x += rects[i].w;
-        if (rects[i].h > row_h) {
-            row_h = rects[i].h;
-        }
+    if (out_surface_id) {
+        *out_surface_id = 0;
     }
-    int need_h = cur_y + row_h;
-    if (goby_pl_ensure_overlay_tex(
-            gpu, &cache->tex, &cache->tex_w, &cache->tex_h, target_atlas_w, need_h, 1) != 0) {
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (!va_frame ||
+        va_frame->format != AV_PIX_FMT_VAAPI ||
+        !va_frame->hw_frames_ctx ||
+        !va_frame->hw_frames_ctx->data) {
         return -2;
     }
-
-    if (count > cache->cap_parts) {
-        struct pl_overlay_part *np = (struct pl_overlay_part *)realloc(
-            cache->parts, (size_t)count * sizeof(struct pl_overlay_part)
-        );
-        if (!np) {
-            return -3;
-        }
-        cache->parts = np;
-        cache->cap_parts = count;
+    const AVHWFramesContext *fc = (const AVHWFramesContext *)va_frame->hw_frames_ctx->data;
+    if (!fc->device_ctx ||
+        fc->device_ctx->type != AV_HWDEVICE_TYPE_VAAPI ||
+        !fc->device_ctx->hwctx) {
+        return -2;
     }
-
-    cur_x = 0;
-    cur_y = 0;
-    row_h = 0;
-    int out_idx = 0;
-    if (count == 1) {
-        for (int i = 0; i < num_rects; i++) {
-            const struct goby_pl_mono_rect *r = &rects[i];
-            if (r->w <= 0 || r->h <= 0 || !r->bitmap) {
-                continue;
-            }
-            struct pl_tex_transfer_params up = {
-                .tex = cache->tex,
-                .rc = { .x0 = 0, .y0 = 0, .x1 = r->w, .y1 = r->h },
-                .row_pitch = (size_t)r->stride,
-                .ptr = (void *)r->bitmap,
-            };
-            if (!pl_tex_upload(gpu, &up)) {
-                return -4;
-            }
-            uint32_t col = r->color_rgba;
-            float cr = (float)((col >> 24) & 0xFFu) / 255.0f;
-            float cg = (float)((col >> 16) & 0xFFu) / 255.0f;
-            float cb = (float)((col >> 8) & 0xFFu) / 255.0f;
-            float ca = (float)(255u - (col & 0xFFu)) / 255.0f;
-            memset(&cache->parts[0], 0, sizeof(cache->parts[0]));
-            cache->parts[0].src = (struct pl_rect2df){
-                .x0 = 0.0f,
-                .y0 = 0.0f,
-                .x1 = (float)r->w,
-                .y1 = (float)r->h,
-            };
-            cache->parts[0].dst = (struct pl_rect2df){
-                .x0 = (float)r->dst_x,
-                .y0 = (float)r->dst_y,
-                .x1 = (float)(r->dst_x + r->w),
-                .y1 = (float)(r->dst_y + r->h),
-            };
-            cache->parts[0].color[0] = cr;
-            cache->parts[0].color[1] = cg;
-            cache->parts[0].color[2] = cb;
-            cache->parts[0].color[3] = ca;
-            out_idx = 1;
-            break;
-        }
-    } else {
-        /* Compute exact packed bounding box within cache->tex_w and coalesce all
-         * glyphs into a single CPU staging buffer for one pl_tex_upload call. */
-        int used_w = 0;
-        for (int i = 0; i < num_rects; i++) {
-            const struct goby_pl_mono_rect *r = &rects[i];
-            if (r->w <= 0 || r->h <= 0 || !r->bitmap) {
-                continue;
-            }
-            if (cur_x + r->w > cache->tex_w) {
-                cur_x = 0;
-                cur_y += row_h;
-                row_h = 0;
-            }
-            cur_x += r->w;
-            if (cur_x > used_w) {
-                used_w = cur_x;
-            }
-            if (r->h > row_h) {
-                row_h = r->h;
-            }
-        }
-        int used_h = cur_y + row_h;
-        size_t need_bytes = (size_t)used_w * (size_t)used_h;
-        if (need_bytes > cache->cap_staging) {
-            uint8_t *ns = (uint8_t *)realloc(cache->staging, need_bytes);
-            if (!ns) {
-                return -3;
-            }
-            cache->staging = ns;
-            cache->cap_staging = need_bytes;
-        }
-        memset(cache->staging, 0, need_bytes);
-
-        cur_x = 0;
-        cur_y = 0;
-        row_h = 0;
-        for (int i = 0; i < num_rects; i++) {
-            const struct goby_pl_mono_rect *r = &rects[i];
-            if (r->w <= 0 || r->h <= 0 || !r->bitmap) {
-                continue;
-            }
-            if (cur_x + r->w > cache->tex_w) {
-                cur_x = 0;
-                cur_y += row_h;
-                row_h = 0;
-            }
-            for (int row = 0; row < r->h; row++) {
-                memcpy(
-                    cache->staging + (size_t)(cur_y + row) * (size_t)used_w + (size_t)cur_x,
-                    r->bitmap + (size_t)row * (size_t)r->stride,
-                    (size_t)r->w
-                );
-            }
-            uint32_t col = r->color_rgba;
-            float cr = (float)((col >> 24) & 0xFFu) / 255.0f;
-            float cg = (float)((col >> 16) & 0xFFu) / 255.0f;
-            float cb = (float)((col >> 8) & 0xFFu) / 255.0f;
-            float ca = (float)(255u - (col & 0xFFu)) / 255.0f;
-
-            memset(&cache->parts[out_idx], 0, sizeof(cache->parts[out_idx]));
-            cache->parts[out_idx].src = (struct pl_rect2df){
-                .x0 = (float)cur_x,
-                .y0 = (float)cur_y,
-                .x1 = (float)(cur_x + r->w),
-                .y1 = (float)(cur_y + r->h),
-            };
-            cache->parts[out_idx].dst = (struct pl_rect2df){
-                .x0 = (float)r->dst_x,
-                .y0 = (float)r->dst_y,
-                .x1 = (float)(r->dst_x + r->w),
-                .y1 = (float)(r->dst_y + r->h),
-            };
-            cache->parts[out_idx].color[0] = cr;
-            cache->parts[out_idx].color[1] = cg;
-            cache->parts[out_idx].color[2] = cb;
-            cache->parts[out_idx].color[3] = ca;
-
-            cur_x += r->w;
-            if (r->h > row_h) {
-                row_h = r->h;
-            }
-            out_idx++;
-        }
-
-        struct pl_tex_transfer_params up = {
-            .tex = cache->tex,
-            .rc = { .x0 = 0, .y0 = 0, .x1 = used_w, .y1 = used_h },
-            .row_pitch = (size_t)used_w,
-            .ptr = (void *)cache->staging,
-        };
-        if (!pl_tex_upload(gpu, &up)) {
-            return -4;
-        }
+    const AVVAAPIDeviceContext *va_dev = (const AVVAAPIDeviceContext *)fc->device_ctx->hwctx;
+    VASurfaceID surface_id = (VASurfaceID)(uintptr_t)va_frame->data[3];
+    if (!va_dev->display || surface_id == VA_INVALID_SURFACE) {
+        return -2;
     }
-
-    cache->num_parts = out_idx;
-    cache->active = out_idx > 0 ? 1 : 0;
+    if (out_frames_data) {
+        *out_frames_data = (uint64_t)(uintptr_t)va_frame->hw_frames_ctx->data;
+    }
+    if (out_surface_id) {
+        *out_surface_id = (uint32_t)surface_id;
+    }
     return 0;
+#else
+    (void)va_frame;
+    return -1;
+#endif
 }
 
-static int goby_pl_mono_prepare_overlay(
-    struct goby_pl_mono_cache *cache,
-    struct pl_overlay *out_ov
-) {
-    if (!cache || !cache->active || !cache->tex || cache->num_parts <= 0) {
-        return 0;
+void goby_pl_vaapi_sync_surface(const struct AVFrame *va_frame) {
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (!va_frame ||
+        va_frame->format != AV_PIX_FMT_VAAPI ||
+        !va_frame->hw_frames_ctx ||
+        !va_frame->hw_frames_ctx->data) {
+        return;
     }
-    memset(out_ov, 0, sizeof(*out_ov));
-    out_ov->tex = cache->tex;
-    out_ov->mode = PL_OVERLAY_MONOCHROME;
-    out_ov->repr.sys = PL_COLOR_SYSTEM_RGB;
-    out_ov->repr.levels = PL_COLOR_LEVELS_FULL;
-    out_ov->repr.alpha = PL_ALPHA_INDEPENDENT;
-    out_ov->repr.bits.sample_depth = 8;
-    out_ov->repr.bits.color_depth = 8;
-    out_ov->color = pl_color_space_srgb;
-    out_ov->parts = cache->parts;
-    out_ov->num_parts = cache->num_parts;
-    return 1;
+    const AVHWFramesContext *fc = (const AVHWFramesContext *)va_frame->hw_frames_ctx->data;
+    if (!fc->device_ctx ||
+        fc->device_ctx->type != AV_HWDEVICE_TYPE_VAAPI ||
+        !fc->device_ctx->hwctx) {
+        return;
+    }
+    const AVVAAPIDeviceContext *va_dev = (const AVVAAPIDeviceContext *)fc->device_ctx->hwctx;
+    VASurfaceID surface_id = (VASurfaceID)(uintptr_t)va_frame->data[3];
+    if (va_dev->display && surface_id != VA_INVALID_SURFACE) {
+        (void)vaSyncSurface(va_dev->display, surface_id);
+    }
+#else
+    (void)va_frame;
+#endif
 }
+
+/* ============================================================================
+ * Log, Cache, and Vulkan Device Wrappers
+ * ============================================================================ */
 
 pl_log goby_pl_log_create(int log_level) {
     struct pl_log_params params = pl_log_default_params;
@@ -855,6 +433,10 @@ void goby_pl_strip_hdr_side_data(struct AVFrame *frame) {
     av_frame_remove_side_data(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
     av_frame_remove_side_data(frame, AV_FRAME_DATA_DOVI_METADATA);
 }
+
+/* ============================================================================
+ * Hardware Output Frame Pool Constructors & VA-API DMA-BUF Import
+ * ============================================================================ */
 
 struct AVBufferRef *goby_pl_vaapi_create_output_frames(
     struct AVBufferRef *vaapi_dev_ref,
@@ -1229,11 +811,6 @@ struct AVBufferRef *goby_pl_vulkan_create_output_frames(
         return NULL;
     }
 
-    /* libplacebo's pl_render_image requires VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-     * on the wrapped AVVkFrame planes (FFmpeg's default usage=0 omits it).
-     * Multi-planar YUV images (NV12 / P010LE) also require MUTABLE_FORMAT |
-     * EXTENDED_USAGE so per-plane R8/RG8/R16/RG16 views can be rendered as color
-     * attachments while keeping the composite image usable for Vulkan Video encode. */
     const VkImageUsageFlags base_usage =
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
         VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -1321,6 +898,10 @@ struct AVBufferRef *goby_pl_vulkan_create_output_frames(
 #endif
 }
 
+/* ============================================================================
+ * Stateless Frame Rendering (HDR Tone-Map / Scale / Deinterlace / Overlays)
+ * ============================================================================ */
+
 static void goby_pl_init_render_params(
     struct pl_render_params *render_params,
     struct pl_color_map_params *color_map,
@@ -1358,200 +939,18 @@ static void goby_pl_init_render_params(
     }
 }
 
-/* ============================================================================
- * Persistent Texture Pool (VA-API VASurfaceID -> pl_tex[4] Cache & Persistent SW Textures)
- * ============================================================================ */
-
-#define GOBY_PL_VAAPI_TEX_CACHE_CAP 96
-
-struct goby_pl_vaapi_tex_entry {
-    int used;
-    uintptr_t hw_frames_data;
-    uint32_t surface_id;
-    int writable;
-    int num_planes;
-    pl_tex planes[4];
-    uint64_t last_used;
-};
-
-struct goby_pl_tex_pool {
-    struct goby_pl_vaapi_tex_entry vaapi[GOBY_PL_VAAPI_TEX_CACHE_CAP];
-    uint64_t clock;
-    pl_tex sw_src_tex[4];
-    pl_tex sw_dst_tex[4];
-    int cuda_src_vk_failed;
-    int cuda_dst_vk_failed;
-};
-
-struct goby_pl_tex_pool *goby_pl_tex_pool_create(void) {
-    return (struct goby_pl_tex_pool *)calloc(1, sizeof(struct goby_pl_tex_pool));
-}
-
-void goby_pl_tex_pool_clear(struct goby_pl_tex_pool *pool, pl_gpu gpu) {
-    if (!pool) {
-        return;
-    }
-    for (int i = 0; i < GOBY_PL_VAAPI_TEX_CACHE_CAP; i++) {
-        if (pool->vaapi[i].used) {
-            if (gpu) {
-                for (int p = 0; p < 4; p++) {
-                    if (pool->vaapi[i].planes[p]) {
-                        pl_tex_destroy(gpu, &pool->vaapi[i].planes[p]);
-                    }
-                }
-            }
-            memset(&pool->vaapi[i], 0, sizeof(pool->vaapi[i]));
-        }
-    }
-    if (gpu) {
-        for (int p = 0; p < 4; p++) {
-            if (pool->sw_src_tex[p]) {
-                pl_tex_destroy(gpu, &pool->sw_src_tex[p]);
-            }
-            if (pool->sw_dst_tex[p]) {
-                pl_tex_destroy(gpu, &pool->sw_dst_tex[p]);
-            }
-        }
-    } else {
-        memset(pool->sw_src_tex, 0, sizeof(pool->sw_src_tex));
-        memset(pool->sw_dst_tex, 0, sizeof(pool->sw_dst_tex));
-    }
-    pool->clock = 0;
-    pool->cuda_src_vk_failed = 0;
-    pool->cuda_dst_vk_failed = 0;
-}
-
-void goby_pl_tex_pool_destroy(struct goby_pl_tex_pool **pool, pl_gpu gpu) {
-    if (!pool || !*pool) {
-        return;
-    }
-    goby_pl_tex_pool_clear(*pool, gpu);
-    free(*pool);
-    *pool = NULL;
-}
-
-int goby_pl_tex_pool_vaapi_count(const struct goby_pl_tex_pool *pool) {
-    if (!pool) {
-        return 0;
-    }
-    int n = 0;
-    for (int i = 0; i < GOBY_PL_VAAPI_TEX_CACHE_CAP; i++) {
-        if (pool->vaapi[i].used) {
-            n++;
-        }
-    }
-    return n;
-}
-
-#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
-static int goby_pl_vaapi_acquire_cached_tex(
-    struct goby_pl_tex_pool *pool,
-    pl_gpu gpu,
-    const struct AVFrame *va_frame,
-    int writable,
-    pl_tex out_planes[4],
-    int *out_num_planes,
-    bool *out_borrowed
-) {
-    *out_borrowed = false;
-    if (!pool) {
-        return goby_pl_vaapi_export_import_tex(gpu, va_frame, writable, out_planes, out_num_planes);
-    }
-    if (!gpu || !va_frame || !out_planes || !out_num_planes ||
-        va_frame->format != AV_PIX_FMT_VAAPI ||
-        !va_frame->hw_frames_ctx || !va_frame->hw_frames_ctx->data) {
-        return -2;
-    }
-    const AVHWFramesContext *fc = (const AVHWFramesContext *)va_frame->hw_frames_ctx->data;
-    if (!fc->device_ctx || !fc->device_ctx->hwctx) {
-        return -2;
-    }
-    const AVVAAPIDeviceContext *va_dev = (const AVVAAPIDeviceContext *)fc->device_ctx->hwctx;
-    VADisplay va_dpy = va_dev->display;
-    VASurfaceID surface_id = (VASurfaceID)(uintptr_t)va_frame->data[3];
-    if (!va_dpy || surface_id == VA_INVALID_SURFACE) {
-        return -2;
-    }
-    uintptr_t frames_key = (uintptr_t)va_frame->hw_frames_ctx->data;
-    int wflag = writable != 0 ? 1 : 0;
-
-    /* Fast path: reuse imported pl_tex[4] for this (AVHWFramesContext, VASurfaceID, writable). */
-    int free_idx = -1;
-    int lru_idx = 0;
-    uint64_t lru_clock = UINT64_MAX;
-    for (int i = 0; i < GOBY_PL_VAAPI_TEX_CACHE_CAP; i++) {
-        struct goby_pl_vaapi_tex_entry *e = &pool->vaapi[i];
-        if (!e->used) {
-            if (free_idx < 0) {
-                free_idx = i;
-            }
-            continue;
-        }
-        if (e->hw_frames_data == frames_key &&
-            e->surface_id == (uint32_t)surface_id &&
-            e->writable == wflag) {
-            if (!wflag) {
-                (void)vaSyncSurface(va_dpy, surface_id);
-            }
-            e->last_used = ++pool->clock;
-            for (int p = 0; p < 4; p++) {
-                out_planes[p] = e->planes[p];
-            }
-            *out_num_planes = e->num_planes;
-            *out_borrowed = true;
-            return 0;
-        }
-        if (e->last_used < lru_clock) {
-            lru_clock = e->last_used;
-            lru_idx = i;
-        }
-    }
-
-    /* Cache miss: export DMA-BUF and import Vulkan pl_tex once for this surface. */
-    pl_tex imported[4] = {0};
-    int num_planes = 0;
-    int rc = goby_pl_vaapi_export_import_tex(gpu, va_frame, wflag, imported, &num_planes);
-    if (rc != 0) {
-        return rc;
-    }
-
-    int slot = (free_idx >= 0) ? free_idx : lru_idx;
-    struct goby_pl_vaapi_tex_entry *dst_e = &pool->vaapi[slot];
-    if (dst_e->used) {
-        for (int p = 0; p < 4; p++) {
-            if (dst_e->planes[p]) {
-                pl_tex_destroy(gpu, &dst_e->planes[p]);
-            }
-        }
-    }
-    dst_e->used = 1;
-    dst_e->hw_frames_data = frames_key;
-    dst_e->surface_id = (uint32_t)surface_id;
-    dst_e->writable = wflag;
-    dst_e->num_planes = num_planes;
-    for (int p = 0; p < 4; p++) {
-        dst_e->planes[p] = imported[p];
-        out_planes[p] = imported[p];
-    }
-    dst_e->last_used = ++pool->clock;
-    *out_num_planes = num_planes;
-    *out_borrowed = true;
-    return 0;
-}
-#endif
-
-static int goby_pl_render_internal(
+int goby_pl_render_frame(
     pl_renderer rr,
     pl_gpu gpu,
-    struct goby_pl_tex_pool *tex_pool,
     const struct AVFrame *src,
     struct AVFrame *dst,
     int preset,
     int preserve_hdr,
     int deinterlace,
     int allow_vaapi,
-    struct goby_pl_bitmap_cache *bmp_cache,
-    struct goby_pl_mono_cache *mono_cache,
+    struct goby_pl_render_io *io,
+    const struct goby_pl_overlay_desc *overlays,
+    int num_overlays,
     int sync_gpu
 ) {
     if (!rr || !gpu || !src || !dst) {
@@ -1562,6 +961,7 @@ static int goby_pl_render_internal(
     pl_tex dst_tex[4] = {0};
     struct pl_frame src_frame = {0};
     struct pl_frame dst_frame = {0};
+    struct pl_overlay_part *heap_parts[2] = {NULL, NULL};
     bool src_mapped = false;
     bool dst_mapped = false;
     bool src_borrowed = false;
@@ -1579,11 +979,13 @@ static int goby_pl_render_internal(
     if (src->format == AV_PIX_FMT_VAAPI) {
 #if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
         if (!allow_vaapi) {
-            return -2;
+            rc = -2;
+            goto cleanup;
         }
-        /* For Dolby Vision VA-API inputs, prefer DRM_PRIME + pl_map_avframe_ex
-         * so libplacebo maps AV_FRAME_DATA_DOVI_METADATA automatically. */
-        if (av_frame_get_side_data(src, AV_FRAME_DATA_DOVI_METADATA) != NULL) {
+        int try_dovi = (io != NULL)
+            ? (io->try_dovi_drm_prime != 0)
+            : (av_frame_get_side_data(src, AV_FRAME_DATA_DOVI_METADATA) != NULL);
+        if (try_dovi) {
             drm_src = av_frame_alloc();
             if (drm_src) {
                 drm_src->format = AV_PIX_FMT_DRM_PRIME;
@@ -1608,28 +1010,39 @@ static int goby_pl_render_internal(
             }
         }
         if (!src_mapped) {
-            int src_num_planes = 0;
-            if (goby_pl_vaapi_acquire_cached_tex(
-                    tex_pool, gpu, src, 0, src_tex, &src_num_planes, &src_borrowed) != 0 ||
-                goby_pl_frame_from_vaapi(&src_frame, src, src_tex, src_num_planes) != 0) {
-                rc = -2;
+            if (io && io->src_vaapi_num_planes > 0) {
+                for (int i = 0; i < 4; i++) {
+                    src_tex[i] = io->src_vaapi_planes[i];
+                }
+                src_borrowed = true;
+                if (goby_pl_frame_from_vaapi(&src_frame, src, src_tex, io->src_vaapi_num_planes) != 0) {
+                    rc = -2;
+                    goto cleanup;
+                }
+            } else if (io && io->try_dovi_drm_prime) {
+                rc = GOBY_PL_ERR_DOVI_DRM_PRIME_FALLBACK;
                 goto cleanup;
+            } else {
+                int src_num_planes = 0;
+                if (goby_pl_vaapi_export_import_tex(gpu, src, 0, src_tex, &src_num_planes) != 0 ||
+                    goby_pl_frame_from_vaapi(&src_frame, src, src_tex, src_num_planes) != 0) {
+                    rc = -2;
+                    goto cleanup;
+                }
             }
         }
 #else
         (void)allow_vaapi;
-        return -2;
+        rc = -2;
+        goto cleanup;
 #endif
     } else if (src->format == AV_PIX_FMT_CUDA) {
-        /* Prefer zero-copy CUDA -> Vulkan AVVkFrame mapping on the shared
-         * VkDevice; latch failure in tex_pool so subsequent frames skip the
-         * doomed av_hwframe_map call and go straight to CPU transfer. */
         cuda_mapped_src = av_frame_alloc();
         if (!cuda_mapped_src) {
             rc = -2;
             goto cleanup;
         }
-        if (!tex_pool || !tex_pool->cuda_src_vk_failed) {
+        if (!io || !io->cuda_src_vk_failed) {
             cuda_mapped_src->format = AV_PIX_FMT_VULKAN;
             if (av_hwframe_map(cuda_mapped_src, src, AV_HWFRAME_MAP_READ) == 0 &&
                 av_frame_copy_props(cuda_mapped_src, src) >= 0) {
@@ -1645,14 +1058,14 @@ static int goby_pl_render_internal(
                         pl_tex_destroy(gpu, &src_tex[i]);
                     }
                     av_frame_unref(cuda_mapped_src);
-                    if (tex_pool) {
-                        tex_pool->cuda_src_vk_failed = 1;
+                    if (io) {
+                        io->cuda_src_vk_failed = 1;
                     }
                 }
             } else {
                 av_frame_unref(cuda_mapped_src);
-                if (tex_pool) {
-                    tex_pool->cuda_src_vk_failed = 1;
+                if (io) {
+                    io->cuda_src_vk_failed = 1;
                 }
             }
         }
@@ -1662,7 +1075,7 @@ static int goby_pl_render_internal(
                 rc = -2;
                 goto cleanup;
             }
-            pl_tex *sw_tex = tex_pool ? tex_pool->sw_src_tex : src_tex;
+            pl_tex *sw_tex = (io && io->sw_src_tex) ? io->sw_src_tex : src_tex;
             struct pl_avframe_params map_src = {
                 .frame = cuda_mapped_src,
                 .tex = sw_tex,
@@ -1673,14 +1086,14 @@ static int goby_pl_render_internal(
                 goto cleanup;
             }
             src_mapped = true;
-            src_borrowed = tex_pool != NULL;
+            src_borrowed = (io && io->sw_src_tex != NULL);
         }
     } else {
         bool src_is_sw =
             (src->hw_frames_ctx == NULL &&
              src->format != AV_PIX_FMT_VULKAN &&
              src->format != AV_PIX_FMT_DRM_PRIME);
-        pl_tex *use_src_tex = (tex_pool && src_is_sw) ? tex_pool->sw_src_tex : src_tex;
+        pl_tex *use_src_tex = (io && io->sw_src_tex && src_is_sw) ? io->sw_src_tex : src_tex;
         struct pl_avframe_params map_src = {
             .frame = (AVFrame *)src,
             .tex = use_src_tex,
@@ -1691,7 +1104,7 @@ static int goby_pl_render_internal(
             goto cleanup;
         }
         src_mapped = true;
-        src_borrowed = (tex_pool && src_is_sw);
+        src_borrowed = (io && io->sw_src_tex != NULL && src_is_sw);
     }
 
     if (deinterlace != 0) {
@@ -1708,12 +1121,22 @@ static int goby_pl_render_internal(
             rc = -3;
             goto cleanup;
         }
-        int dst_num_planes = 0;
-        if (goby_pl_vaapi_acquire_cached_tex(
-                tex_pool, gpu, dst, 1, dst_tex, &dst_num_planes, &dst_borrowed) != 0 ||
-            goby_pl_frame_from_vaapi(&dst_frame, dst, dst_tex, dst_num_planes) != 0) {
-            rc = -3;
-            goto cleanup;
+        if (io && io->dst_vaapi_num_planes > 0) {
+            for (int i = 0; i < 4; i++) {
+                dst_tex[i] = io->dst_vaapi_planes[i];
+            }
+            dst_borrowed = true;
+            if (goby_pl_frame_from_vaapi(&dst_frame, dst, dst_tex, io->dst_vaapi_num_planes) != 0) {
+                rc = -3;
+                goto cleanup;
+            }
+        } else {
+            int dst_num_planes = 0;
+            if (goby_pl_vaapi_export_import_tex(gpu, dst, 1, dst_tex, &dst_num_planes) != 0 ||
+                goby_pl_frame_from_vaapi(&dst_frame, dst, dst_tex, dst_num_planes) != 0) {
+                rc = -3;
+                goto cleanup;
+            }
         }
         dst_is_vaapi = true;
 #else
@@ -1727,7 +1150,7 @@ static int goby_pl_render_internal(
             rc = -3;
             goto cleanup;
         }
-        if (!tex_pool || !tex_pool->cuda_dst_vk_failed) {
+        if (!io || !io->cuda_dst_vk_failed) {
             cuda_mapped_dst->format = AV_PIX_FMT_VULKAN;
             if (av_hwframe_map(cuda_mapped_dst, dst, AV_HWFRAME_MAP_WRITE) == 0) {
                 struct pl_avframe_params map_dst = {
@@ -1742,14 +1165,14 @@ static int goby_pl_render_internal(
                         pl_tex_destroy(gpu, &dst_tex[i]);
                     }
                     av_frame_unref(cuda_mapped_dst);
-                    if (tex_pool) {
-                        tex_pool->cuda_dst_vk_failed = 1;
+                    if (io) {
+                        io->cuda_dst_vk_failed = 1;
                     }
                 }
             } else {
                 av_frame_unref(cuda_mapped_dst);
-                if (tex_pool) {
-                    tex_pool->cuda_dst_vk_failed = 1;
+                if (io) {
+                    io->cuda_dst_vk_failed = 1;
                 }
             }
         }
@@ -1762,14 +1185,14 @@ static int goby_pl_render_internal(
             cuda_mapped_dst->format = (int)fc->sw_format;
             cuda_mapped_dst->width = dst->width;
             cuda_mapped_dst->height = dst->height;
-            pl_tex *sw_dst = tex_pool ? tex_pool->sw_dst_tex : dst_tex;
+            pl_tex *sw_dst = (io && io->sw_dst_tex) ? io->sw_dst_tex : dst_tex;
             if (av_frame_get_buffer(cuda_mapped_dst, 32) < 0 ||
                 !pl_frame_recreate_from_avframe(gpu, &dst_frame, sw_dst, cuda_mapped_dst)) {
                 rc = -3;
                 goto cleanup;
             }
             dst_recreated = true;
-            dst_borrowed = tex_pool != NULL;
+            dst_borrowed = (io && io->sw_dst_tex != NULL);
             dst_cuda_sw_upload = true;
         }
     } else if (dst->format == AV_PIX_FMT_VULKAN) {
@@ -1788,13 +1211,13 @@ static int goby_pl_render_internal(
             rc = -3;
             goto cleanup;
         }
-        pl_tex *sw_dst = tex_pool ? tex_pool->sw_dst_tex : dst_tex;
+        pl_tex *sw_dst = (io && io->sw_dst_tex) ? io->sw_dst_tex : dst_tex;
         if (!pl_frame_recreate_from_avframe(gpu, &dst_frame, sw_dst, dst)) {
             rc = -3;
             goto cleanup;
         }
         dst_recreated = true;
-        dst_borrowed = tex_pool != NULL;
+        dst_borrowed = (io && io->sw_dst_tex != NULL);
     }
 
     bool src_is_hdr = pl_color_space_is_hdr(&src_frame.color) || src_frame.repr.dovi != NULL;
@@ -1805,26 +1228,73 @@ static int goby_pl_render_internal(
         dst_frame.repr.sys = PL_COLOR_SYSTEM_BT_709;
         dst_frame.repr.levels = PL_COLOR_LEVELS_LIMITED;
     } else {
-        /* Preserve source SDR color matrix/range/transfer (e.g. untagged BT.601
-         * vs BT.709) or HDR10/HLG BT.2020 color space on PreserveHDR so SDR
-         * transcodes never suffer spurious BT.601->BT.709 chroma shifts. */
         dst_frame.color = src_frame.color;
         dst_frame.repr.sys = src_frame.repr.sys;
         dst_frame.repr.levels = src_frame.repr.levels;
         dst_frame.repr.dovi = NULL;
     }
 
-    struct pl_overlay overlays[2];
-    int num_overlays = 0;
-    if (bmp_cache && goby_pl_bitmap_prepare_overlay(bmp_cache, dst->width, dst->height, &overlays[num_overlays])) {
-        num_overlays++;
+    struct pl_overlay pl_overlays[2];
+    struct pl_overlay_part stack_parts[2][64];
+    int num_pl_overlays = 0;
+    if (overlays && num_overlays > 0) {
+        int limit = (num_overlays > 2) ? 2 : num_overlays;
+        for (int i = 0; i < limit; i++) {
+            const struct goby_pl_overlay_desc *desc = &overlays[i];
+            if (!desc->tex || !desc->parts || desc->num_parts <= 0) {
+                continue;
+            }
+            struct pl_overlay_part *parts_buf = NULL;
+            if (desc->num_parts <= 64) {
+                parts_buf = stack_parts[num_pl_overlays];
+            } else {
+                heap_parts[num_pl_overlays] = (struct pl_overlay_part *)calloc(
+                    (size_t)desc->num_parts, sizeof(struct pl_overlay_part)
+                );
+                if (!heap_parts[num_pl_overlays]) {
+                    rc = -4;
+                    goto cleanup;
+                }
+                parts_buf = heap_parts[num_pl_overlays];
+            }
+            for (int j = 0; j < desc->num_parts; j++) {
+                const struct goby_pl_overlay_part_desc *p = &desc->parts[j];
+                memset(&parts_buf[j], 0, sizeof(parts_buf[j]));
+                parts_buf[j].src = (struct pl_rect2df){
+                    .x0 = p->src_x0,
+                    .y0 = p->src_y0,
+                    .x1 = p->src_x1,
+                    .y1 = p->src_y1,
+                };
+                parts_buf[j].dst = (struct pl_rect2df){
+                    .x0 = p->dst_x0,
+                    .y0 = p->dst_y0,
+                    .x1 = p->dst_x1,
+                    .y1 = p->dst_y1,
+                };
+                parts_buf[j].color[0] = p->color[0];
+                parts_buf[j].color[1] = p->color[1];
+                parts_buf[j].color[2] = p->color[2];
+                parts_buf[j].color[3] = p->color[3];
+            }
+            struct pl_overlay *ov = &pl_overlays[num_pl_overlays];
+            memset(ov, 0, sizeof(*ov));
+            ov->tex = desc->tex;
+            ov->mode = desc->is_monochrome ? PL_OVERLAY_MONOCHROME : PL_OVERLAY_NORMAL;
+            ov->repr.sys = PL_COLOR_SYSTEM_RGB;
+            ov->repr.levels = PL_COLOR_LEVELS_FULL;
+            ov->repr.alpha = PL_ALPHA_INDEPENDENT;
+            ov->repr.bits.sample_depth = 8;
+            ov->repr.bits.color_depth = 8;
+            ov->color = pl_color_space_srgb;
+            ov->parts = parts_buf;
+            ov->num_parts = desc->num_parts;
+            num_pl_overlays++;
+        }
     }
-    if (mono_cache && goby_pl_mono_prepare_overlay(mono_cache, &overlays[num_overlays])) {
-        num_overlays++;
-    }
-    if (num_overlays > 0) {
-        dst_frame.overlays = overlays;
-        dst_frame.num_overlays = num_overlays;
+    if (num_pl_overlays > 0) {
+        dst_frame.overlays = pl_overlays;
+        dst_frame.num_overlays = num_pl_overlays;
     }
 
     struct pl_render_params render_params;
@@ -1859,7 +1329,6 @@ static int goby_pl_render_internal(
             pl_avframe_set_color(dst, dst_frame.color);
             pl_avframe_set_repr(dst, dst_frame.repr);
         } else {
-            /* Keep source SDR color metadata verbatim on non-HDR frames. */
             dst->color_primaries = src->color_primaries;
             dst->color_trc = src->color_trc;
             dst->colorspace = src->colorspace;
@@ -1870,6 +1339,9 @@ static int goby_pl_render_internal(
     }
 
 cleanup:
+    for (int i = 0; i < 2; i++) {
+        free(heap_parts[i]);
+    }
     if (dst_mapped) {
         pl_unmap_avframe(gpu, &dst_frame);
     }
@@ -1877,12 +1349,6 @@ cleanup:
         pl_unmap_avframe(gpu, &src_frame);
     }
     if (rc == 0 && dst_is_vulkan) {
-        /* pl_unmap_avframe schedules the layout release and AVVkFrame.sem_value[]
-         * timeline-semaphore signal in libplacebo's command queue. For VA-API
-         * DMA-BUF sources (no Vulkan timeline semaphore), finish synchronously so
-         * the VA-API surface cannot be recycled while Vulkan is still sampling it;
-         * otherwise flush non-blockingly so vkQueueSubmit runs before Stage 3
-         * hands `dst` to h264_vulkan/hevc_vulkan/av1_vulkan with zero CPU stall. */
         if (src_is_vaapi) {
             pl_gpu_finish(gpu);
         } else {
@@ -1911,106 +1377,9 @@ cleanup:
     return rc;
 }
 
-int goby_pl_render_with_overlays_ex(
-    pl_renderer rr,
-    pl_gpu gpu,
-    struct goby_pl_tex_pool *tex_pool,
-    const struct AVFrame *src,
-    struct AVFrame *dst,
-    int preset,
-    int preserve_hdr,
-    int deinterlace,
-    int allow_vaapi,
-    struct goby_pl_bitmap_cache *bmp_cache,
-    struct goby_pl_mono_cache *mono_cache,
-    int sync_gpu
-) {
-    return goby_pl_render_internal(
-        rr,
-        gpu,
-        tex_pool,
-        src,
-        dst,
-        preset,
-        preserve_hdr,
-        deinterlace,
-        allow_vaapi,
-        bmp_cache,
-        mono_cache,
-        sync_gpu
-    );
-}
-
-int goby_pl_render_with_overlays(
-    pl_renderer rr,
-    pl_gpu gpu,
-    struct goby_pl_tex_pool *tex_pool,
-    const struct AVFrame *src,
-    struct AVFrame *dst,
-    int preset,
-    int preserve_hdr,
-    int deinterlace,
-    int allow_vaapi,
-    struct goby_pl_bitmap_cache *bmp_cache,
-    struct goby_pl_mono_cache *mono_cache
-) {
-    return goby_pl_render_internal(
-        rr,
-        gpu,
-        tex_pool,
-        src,
-        dst,
-        preset,
-        preserve_hdr,
-        deinterlace,
-        allow_vaapi,
-        bmp_cache,
-        mono_cache,
-        1
-    );
-}
-
-void goby_pl_wait_vaapi_frame(
-    pl_gpu gpu,
-    struct goby_pl_tex_pool *pool,
-    const struct AVFrame *dst
-) {
-    if (!gpu) {
-        return;
-    }
-#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
-    if (pool && dst &&
-        dst->format == AV_PIX_FMT_VAAPI &&
-        dst->hw_frames_ctx &&
-        dst->hw_frames_ctx->data) {
-        VASurfaceID surface_id = (VASurfaceID)(uintptr_t)dst->data[3];
-        if (surface_id != VA_INVALID_SURFACE) {
-            uintptr_t frames_key = (uintptr_t)dst->hw_frames_ctx->data;
-            for (int i = 0; i < GOBY_PL_VAAPI_TEX_CACHE_CAP; i++) {
-                struct goby_pl_vaapi_tex_entry *e = &pool->vaapi[i];
-                if (e->used &&
-                    e->hw_frames_data == frames_key &&
-                    e->surface_id == (uint32_t)surface_id &&
-                    e->writable == 1) {
-                    for (int p = 0; p < e->num_planes && p < 4; p++) {
-                        if (e->planes[p]) {
-                            if (pl_tex_poll(gpu, e->planes[p], UINT64_MAX)) {
-                                pl_gpu_finish(gpu);
-                                return;
-                            }
-                        }
-                    }
-                    return;
-                }
-            }
-        }
-    }
-#else
-    (void)pool;
-    (void)dst;
-#endif
-    pl_gpu_finish(gpu);
-}
+/* ============================================================================
+ * Startup Non-Blank Luma Sanity Check
+ * ============================================================================ */
 
 static int goby_pl_check_sw_luma(const struct AVFrame *frame) {
     if (!frame || frame->width <= 0 || frame->height <= 0 ||

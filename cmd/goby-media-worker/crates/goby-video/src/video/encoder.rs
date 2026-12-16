@@ -4,22 +4,22 @@ use std::ptr;
 use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_exit, av_err_string, av_err_unknown, av_inv_q, av_nopts, ffi,
-    rational, to_cstring, AvBufferRef, AvCodecCtx, AvDict, AvPacket,
+    pack_content_light_level_box, pack_mastering_display_box, rational, to_cstring, AvBufferRef,
+    AvCodecCtx, AvDict, AvPacket,
 };
 use goby_mediaframe::{CmafFileOutput, Codec, SampleInput, TrackConfig, VideoColorInfo, NOPTS};
-use goby_placebo::{OutputPoolKey, OutputPoolKind, PlaceboPreset, RenderRequest};
+use goby_placebo::{OutputPoolKey, PlaceboPreset, RenderRequest};
 use goby_sub_render::AssOverlayRenderer;
 
 use crate::hw_device::PersistentHwState;
 use crate::session::CachedPlaceboVideoState;
 
-use super::bitmap_sub::BitmapSubtitleBurner;
 use super::color::{is_hdr_source, is_hlg_source, should_preserve_hdr};
 use super::cpu_pipe::CpuVideoPipeline;
 use super::pipeline::{resolve_chunk_duration_ms, resolve_first_chunk_duration_ms};
 use super::placebo_route::{
-    can_use_direct_placebo_pipeline, resolve_placebo_output_key, verify_placebo_codec_ctx_agreement,
-    PlaceboProcessor,
+    resolve_placebo_init_key, resolve_sw_output_pixel_format, verify_cached_session_backend,
+    verify_placebo_codec_ctx_agreement, PlaceboProcessor,
 };
 
 /// Resolves a safe encoder framerate clamped to `[1, 120]` fps.
@@ -66,22 +66,6 @@ pub fn resolve_clamped_framerate(
     rational(30, 1)
 }
 
-fn scale_av_rational_u16(q: ffi::AVRational, scale: i64) -> u16 {
-    if q.den <= 0 || q.num <= 0 {
-        return 0;
-    }
-    let v = ((q.num as i128) * (scale as i128) + (q.den as i128) / 2) / (q.den as i128);
-    v.clamp(0, u16::MAX as i128) as u16
-}
-
-fn scale_av_rational_u32(q: ffi::AVRational, scale: i64) -> u32 {
-    if q.den <= 0 || q.num <= 0 {
-        return 0;
-    }
-    let v = ((q.num as i128) * (scale as i128) + (q.den as i128) / 2) / (q.den as i128);
-    v.clamp(0, u32::MAX as i128) as u32
-}
-
 /// Extracts static HDR10 mastering display (`mdcv`, 24 bytes) and content light
 /// level (`clli`, 4 bytes) ISO-BMFF payloads for `PreserveHDR` CMAF init segments.
 unsafe fn extract_hdr_static_side_data(
@@ -122,28 +106,7 @@ unsafe fn extract_hdr_static_side_data(
             return None;
         }
         let m = &*(ptr as *const ffi::AVMasteringDisplayMetadata);
-        if m.has_primaries == 0 || m.has_luminance == 0 {
-            return None;
-        }
-        let mut out = [0u8; 24];
-        let primaries_order = [1usize, 2, 0];
-        let mut off = 0usize;
-        for idx in primaries_order {
-            let x = scale_av_rational_u16(m.display_primaries[idx][0], 50_000);
-            let y = scale_av_rational_u16(m.display_primaries[idx][1], 50_000);
-            out[off..off + 2].copy_from_slice(&x.to_be_bytes());
-            out[off + 2..off + 4].copy_from_slice(&y.to_be_bytes());
-            off += 4;
-        }
-        let wx = scale_av_rational_u16(m.white_point[0], 50_000);
-        let wy = scale_av_rational_u16(m.white_point[1], 50_000);
-        out[12..14].copy_from_slice(&wx.to_be_bytes());
-        out[14..16].copy_from_slice(&wy.to_be_bytes());
-        let max_l = scale_av_rational_u32(m.max_luminance, 10_000);
-        let min_l = scale_av_rational_u32(m.min_luminance, 10_000);
-        out[16..20].copy_from_slice(&max_l.to_be_bytes());
-        out[20..24].copy_from_slice(&min_l.to_be_bytes());
-        Some(out)
+        pack_mastering_display_box(m)
     });
 
     let clli = find_sd(
@@ -155,90 +118,63 @@ unsafe fn extract_hdr_static_side_data(
             return None;
         }
         let c = &*(ptr as *const ffi::AVContentLightMetadata);
-        if c.MaxCLL == 0 && c.MaxFALL == 0 {
-            return None;
-        }
-        let mut out = [0u8; 4];
-        out[0..2].copy_from_slice(&(c.MaxCLL.min(u16::MAX as u32) as u16).to_be_bytes());
-        out[2..4].copy_from_slice(&(c.MaxFALL.min(u16::MAX as u32) as u16).to_be_bytes());
-        Some(out)
+        pack_content_light_level_box(c)
     });
 
     (mdcv, clli)
 }
 
 pub fn resolve_video_encoder_name(codec: &str, encode_backend: &str) -> Option<&'static str> {
-    let is_sw = encode_backend.is_empty() || encode_backend.eq_ignore_ascii_case("software");
-    if is_sw {
-        if codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("avc") {
-            return Some("libx264");
-        }
-        if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
-            return Some("libx265");
-        }
-        if codec.eq_ignore_ascii_case("av1") {
-            return Some("libsvtav1");
-        }
-        return None;
+    #[derive(Clone, Copy)]
+    enum VideoCodecKind {
+        H264,
+        Hevc,
+        Av1,
     }
-    if encode_backend.eq_ignore_ascii_case("vaapi") {
-        if codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("avc") {
-            return Some("h264_vaapi");
-        }
-        if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
-            return Some("hevc_vaapi");
-        }
-        if codec.eq_ignore_ascii_case("av1") {
-            return Some("av1_vaapi");
-        }
+
+    let kind = if codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("avc") {
+        VideoCodecKind::H264
+    } else if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
+        VideoCodecKind::Hevc
+    } else if codec.eq_ignore_ascii_case("av1") {
+        VideoCodecKind::Av1
+    } else {
         return None;
+    };
+
+    match encode_backend.to_ascii_lowercase().as_str() {
+        "" | "software" => match kind {
+            VideoCodecKind::H264 => Some("libx264"),
+            VideoCodecKind::Hevc => Some("libx265"),
+            VideoCodecKind::Av1 => Some("libsvtav1"),
+        },
+        "vaapi" => match kind {
+            VideoCodecKind::H264 => Some("h264_vaapi"),
+            VideoCodecKind::Hevc => Some("hevc_vaapi"),
+            VideoCodecKind::Av1 => Some("av1_vaapi"),
+        },
+        "nvenc" | "cuda" => match kind {
+            VideoCodecKind::H264 => Some("h264_nvenc"),
+            VideoCodecKind::Hevc => Some("hevc_nvenc"),
+            VideoCodecKind::Av1 => Some("av1_nvenc"),
+        },
+        "qsv" => match kind {
+            VideoCodecKind::H264 => Some("h264_qsv"),
+            VideoCodecKind::Hevc => Some("hevc_qsv"),
+            VideoCodecKind::Av1 => Some("av1_qsv"),
+        },
+        "videotoolbox" => match kind {
+            VideoCodecKind::H264 => Some("h264_videotoolbox"),
+            VideoCodecKind::Hevc => Some("hevc_videotoolbox"),
+            VideoCodecKind::Av1 => None,
+        },
+        "vulkan" => match kind {
+            VideoCodecKind::H264 => Some("h264_vulkan"),
+            VideoCodecKind::Hevc => Some("hevc_vulkan"),
+            VideoCodecKind::Av1 => Some("av1_vulkan"),
+        },
+        _ => None,
     }
-    if encode_backend.eq_ignore_ascii_case("nvenc") || encode_backend.eq_ignore_ascii_case("cuda") {
-        if codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("avc") {
-            return Some("h264_nvenc");
-        }
-        if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
-            return Some("hevc_nvenc");
-        }
-        if codec.eq_ignore_ascii_case("av1") {
-            return Some("av1_nvenc");
-        }
-        return None;
-    }
-    if encode_backend.eq_ignore_ascii_case("qsv") {
-        if codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("avc") {
-            return Some("h264_qsv");
-        }
-        if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
-            return Some("hevc_qsv");
-        }
-        if codec.eq_ignore_ascii_case("av1") {
-            return Some("av1_qsv");
-        }
-        return None;
-    }
-    if encode_backend.eq_ignore_ascii_case("videotoolbox") {
-        if codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("avc") {
-            return Some("h264_videotoolbox");
-        }
-        if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
-            return Some("hevc_videotoolbox");
-        }
-        return None;
-    }
-    if encode_backend.eq_ignore_ascii_case("vulkan") {
-        if codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("avc") {
-            return Some("h264_vulkan");
-        }
-        if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
-            return Some("hevc_vulkan");
-        }
-        if codec.eq_ignore_ascii_case("av1") {
-            return Some("av1_vulkan");
-        }
-        return None;
-    }
-    None
 }
 
 /// Active frame-processing route for a `VideoEncPipe`.
@@ -547,49 +483,6 @@ impl VideoEncoderState {
 
         self.drain_encoder(cmaf, enc_pkt, cancel)
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_and_mux_frame(
-        &mut self,
-        job: &JobStartPayload,
-        cmaf: &mut CmafFileOutput,
-        frame: *mut ffi::AVFrame,
-        frame_tb: ffi::AVRational,
-        enc_pkt: *mut ffi::AVPacket,
-        target_start_us: i64,
-        rel_origin_set: &mut bool,
-        rel_origin_us: &mut i64,
-        reached_end: &mut bool,
-        cancel: &CancelState,
-    ) -> c_int {
-        let nopts = av_nopts();
-        let frame_us = unsafe {
-            if (*frame).pts != nopts {
-                ffi::av_rescale_q((*frame).pts, frame_tb, rational(1, 1_000_000))
-            } else {
-                let step_us = self.framerate_step_us();
-                (if *rel_origin_set {
-                    *rel_origin_us
-                } else {
-                    target_start_us
-                }) + self.encoded_frames * step_us
-            }
-        };
-
-        if !*rel_origin_set {
-            *rel_origin_set = true;
-            *rel_origin_us = target_start_us.min(frame_us);
-        }
-
-        let rel_us = (frame_us - *rel_origin_us).max(0);
-        if job.duration_ms > 0 && rel_us >= job.duration_ms * 1000 {
-            *reached_end = true;
-            unsafe { ffi::av_frame_unref(frame) };
-            return 0;
-        }
-
-        self.encode_and_mux_rendered_frame(job, cmaf, frame, rel_us, enc_pkt, cancel)
-    }
 }
 
 pub(super) struct VideoEncPipe<'a> {
@@ -601,7 +494,6 @@ pub(super) struct VideoEncPipe<'a> {
     init_dec_frames_epoch: u64,
     init_pl_output_pool_epoch: u64,
     pub(super) filter_failed: bool,
-    src_tb: ffi::AVRational,
     pub(super) enc: VideoEncoderState,
     dst_bit_depth: u8,
     hdr_mdcv: Option<[u8; 24]>,
@@ -618,7 +510,6 @@ impl<'a> VideoEncPipe<'a> {
             init_dec_frames_epoch: 0,
             init_pl_output_pool_epoch: 0,
             filter_failed: false,
-            src_tb: rational(0, 1),
             enc: VideoEncoderState::new(),
             dst_bit_depth: 8,
             hdr_mdcv: None,
@@ -717,7 +608,7 @@ impl<'a> VideoEncPipe<'a> {
     pub(super) fn attach_cached_session(
         &mut self,
         job: &JobStartPayload,
-        in_vstream: *mut ffi::AVStream,
+        _in_vstream: *mut ffi::AVStream,
         placebo: CachedPlaceboVideoState,
         mut enc_ctx: AvCodecCtx,
         dec_frames_epoch: u64,
@@ -726,26 +617,7 @@ impl<'a> VideoEncPipe<'a> {
         venc_name: &'static str,
         venc_use_hw: bool,
     ) -> Result<(), String> {
-        let want_kind = OutputPoolKind::from_encode_backend(&job.encode_backend).ok_or_else(|| {
-            format!(
-                "cannot reuse cached session for unsupported encode_backend '{}'",
-                job.encode_backend
-            )
-        })?;
-        if placebo.output_key.kind != want_kind {
-            return Err(format!(
-                "cached session output pool kind '{}' disagrees with job encode_backend '{}'",
-                placebo.output_key.kind.as_str(),
-                job.encode_backend
-            ));
-        }
-        if venc_use_hw != placebo.output_key.kind.is_hardware() {
-            return Err(format!(
-                "cached session venc_use_hw={} disagrees with output pool kind '{}'",
-                venc_use_hw,
-                placebo.output_key.kind.as_str()
-            ));
-        }
+        verify_cached_session_backend(&job.encode_backend, &placebo.output_key, venc_use_hw)?;
         if pl_output_pool_epoch != self.hw.pl_output_pool_epoch() {
             return Err(format!(
                 "cached session output pool epoch {} is stale (current {})",
@@ -789,7 +661,6 @@ impl<'a> VideoEncPipe<'a> {
         self.hdr_mdcv = placebo.hdr_mdcv;
         self.hdr_clli = placebo.hdr_clli;
         self.processor = Some(FrameProcessor::Placebo(PlaceboProcessor::from_cached(placebo)));
-        self.src_tb = unsafe { (*in_vstream).time_base };
         self.enc.enc_ctx = Some(enc_ctx);
         self.enc.enc_name = venc_name;
         self.enc.enc_use_hw = venc_use_hw;
@@ -909,34 +780,12 @@ impl<'a> VideoEncPipe<'a> {
             target_w > 0 && target_h > 0 && (target_w != frame_w || target_h != frame_h);
         self.init_dec_frames_epoch = self.hw.dec_frames_epoch();
 
-        let (src_tb, src_sar) = unsafe {
-            let f = &*first_frame;
-            ((*in_vstream).time_base, f.sample_aspect_ratio)
-        };
-
-        self.src_tb = src_tb;
+        let src_sar = unsafe { (*first_frame).sample_aspect_ratio };
         self.filter_failed = false;
-
-        let frame_fmt_ok_for_placebo = !decoded_hw
-            || frame_fmt == (ffi::AV_PIX_FMT_VAAPI as c_int)
-            || frame_fmt == (ffi::AV_PIX_FMT_CUDA as c_int)
-            || frame_fmt == (ffi::AV_PIX_FMT_VULKAN as c_int);
-        let want_direct_placebo =
-            frame_fmt_ok_for_placebo && can_use_direct_placebo_pipeline(job, self.hw);
 
         let direct_out_w = if target_w > 0 { target_w } else { frame_w };
         let direct_out_h = if target_h > 0 { target_h } else { frame_h };
-        let direct_sw_fmt = if use_hw_encode {
-            if dst_depth == 10 {
-                ffi::AV_PIX_FMT_P010LE
-            } else {
-                ffi::AV_PIX_FMT_NV12
-            }
-        } else if dst_depth == 10 {
-            ffi::AV_PIX_FMT_YUV420P10LE
-        } else {
-            ffi::AV_PIX_FMT_YUV420P
-        };
+        let direct_sw_fmt = resolve_sw_output_pixel_format(use_hw_encode, dst_depth);
         let direct_sar = if need_scale {
             rational(1, 1)
         } else if src_sar.num > 0 && src_sar.den > 0 {
@@ -947,70 +796,67 @@ impl<'a> VideoEncPipe<'a> {
 
         let mut placebo_hw_frames: Option<AvBufferRef> = None;
         let mut placebo_proc: Option<PlaceboProcessor> = None;
-        if want_direct_placebo && direct_out_w > 0 && direct_out_h > 0 {
-            if let Ok(output_key) = resolve_placebo_output_key(
-                &job.encode_backend,
-                direct_sw_fmt,
-                direct_out_w,
-                direct_out_h,
-            ) {
-                if output_key.kind.is_hardware() == use_hw_encode {
-                    match self.hw.ensure_placebo_output_pool(output_key, 16) {
-                        Ok(frames_ref) => {
-                            let reused_warm = self
-                                .stashed_placebo
-                                .take()
-                                .filter(|p| {
-                                    p.output_key == output_key
-                                        && p.req.preserve_hdr == preserve_hdr
-                                        && p.req.deinterlace == job.source_interlaced
-                                });
-                            if let Some(warm) = reused_warm {
+        if let Some(output_key) = resolve_placebo_init_key(
+            job,
+            self.hw,
+            direct_out_w,
+            direct_out_h,
+            direct_sw_fmt,
+            frame_fmt,
+            decoded_hw,
+            use_hw_encode,
+        ) {
+            match self.hw.ensure_placebo_output_pool(output_key, 16) {
+                Ok(frames_ref) => {
+                    let reused_warm = self.stashed_placebo.take().filter(|p| {
+                        p.output_key == output_key
+                            && p.req.preserve_hdr == preserve_hdr
+                            && p.req.deinterlace == job.source_interlaced
+                    });
+                    if let Some(warm) = reused_warm {
+                        placebo_hw_frames = frames_ref;
+                        placebo_proc = Some(PlaceboProcessor::from_cached(warm));
+                    } else {
+                        let ass_res = if !job.burn_subtitle_path.is_empty() {
+                            AssOverlayRenderer::from_path(
+                                &job.burn_subtitle_path,
+                                &job.burn_subtitle_fonts_dir,
+                                direct_out_w,
+                                direct_out_h,
+                            )
+                            .map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                        match ass_res {
+                            Ok(ass) => {
                                 placebo_hw_frames = frames_ref;
-                                placebo_proc = Some(PlaceboProcessor::from_cached(warm));
-                            } else {
-                                let ass_res = if !job.burn_subtitle_path.is_empty() {
-                                    AssOverlayRenderer::from_path(
-                                        &job.burn_subtitle_path,
-                                        &job.burn_subtitle_fonts_dir,
-                                        direct_out_w,
-                                        direct_out_h,
-                                    )
-                                    .map(Some)
-                                } else {
-                                    Ok(None)
-                                };
-                                match ass_res {
-                                    Ok(ass) => {
-                                        placebo_hw_frames = frames_ref;
-                                        placebo_proc = Some(PlaceboProcessor::new(
-                                            RenderRequest {
-                                                preset: PlaceboPreset::from_env(),
-                                                preserve_hdr,
-                                                deinterlace: job.source_interlaced,
-                                            },
-                                            output_key,
-                                            direct_sar,
-                                            ass,
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "goby-video-worker: libass subtitle init failed ({}); falling back to CPU pipeline",
-                                            err
-                                        );
-                                    }
-                                }
+                                placebo_proc = Some(PlaceboProcessor::new(
+                                    RenderRequest {
+                                        preset: PlaceboPreset::from_env(),
+                                        preserve_hdr,
+                                        deinterlace: job.source_interlaced,
+                                    },
+                                    output_key,
+                                    direct_sar,
+                                    ass,
+                                ));
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "goby-video-worker: libass subtitle init failed ({}); falling back to CPU pipeline",
+                                    err
+                                );
                             }
                         }
-                        Err(err) => {
-                            eprintln!(
-                                "goby-video-worker: direct libplacebo {} output pool failed ({}); falling back to CPU pipeline",
-                                output_key.kind.as_str(),
-                                err
-                            );
-                        }
                     }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "goby-video-worker: direct libplacebo {} output pool failed ({}); falling back to CPU pipeline",
+                        output_key.kind.as_str(),
+                        err
+                    );
                 }
             }
         }
@@ -1286,105 +1132,6 @@ impl<'a> VideoEncPipe<'a> {
         self.hdr_mdcv = hdr_mdcv;
         self.hdr_clli = hdr_clli;
         self.initialized = true;
-        Ok(())
-    }
-
-    /// Processes a single decoded frame through `FrameProcessor::{Placebo, Cpu}`,
-    /// then encodes and muxes the resulting output frame synchronously.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn push_and_encode_frame(
-        &mut self,
-        job: &JobStartPayload,
-        cmaf: &mut CmafFileOutput,
-        sub_burner: Option<&BitmapSubtitleBurner>,
-        in_frame: *mut ffi::AVFrame,
-        frame_us: i64,
-        filt_frame: *mut ffi::AVFrame,
-        enc_pkt: *mut ffi::AVPacket,
-        target_start_us: i64,
-        rel_origin_set: &mut bool,
-        rel_origin_us: &mut i64,
-        reached_end: &mut bool,
-        cancel: &CancelState,
-    ) -> Result<(), JobResult> {
-        if cancel.is_canceled_or_shutdown() {
-            return Err(JobResult::canceled(self.enc.encoded_frames));
-        }
-
-        let enc_ptr_ro = self
-            .enc
-            .enc_ctx
-            .as_ref()
-            .map(|c| c.as_ptr())
-            .unwrap_or(ptr::null());
-
-        let mut owned_placebo_frame = None;
-        let encode_target = match self.processor.as_mut() {
-            Some(FrameProcessor::Placebo(p)) => {
-                match unsafe {
-                    p.render_frame(self.hw, job, enc_ptr_ro, sub_burner, in_frame, frame_us)
-                } {
-                    Ok(mut dst_frame) => {
-                        let ptr = dst_frame.as_mut_ptr();
-                        owned_placebo_frame = Some(dst_frame);
-                        ptr
-                    }
-                    Err(err) => {
-                        self.filter_failed = true;
-                        return Err(JobResult::error("filter_failed", true, err));
-                    }
-                }
-            }
-            Some(FrameProcessor::Cpu(cp)) => {
-                if let Err(err) =
-                    unsafe { cp.process_frame(job, in_frame, sub_burner, frame_us, filt_frame) }
-                {
-                    self.filter_failed = true;
-                    return Err(JobResult::error("filter_failed", true, err));
-                }
-                filt_frame
-            }
-            None => {
-                self.filter_failed = true;
-                return Err(JobResult::error(
-                    "filter_failed",
-                    true,
-                    "video frame processor not initialized",
-                ));
-            }
-        };
-
-        let eerr = self.enc.encode_and_mux_frame(
-            job,
-            cmaf,
-            encode_target,
-            self.src_tb,
-            enc_pkt,
-            target_start_us,
-            rel_origin_set,
-            rel_origin_us,
-            reached_end,
-            cancel,
-        );
-        drop(owned_placebo_frame);
-
-        if eerr < 0 {
-            if cancel.is_canceled_or_shutdown() {
-                return Err(JobResult::canceled(self.enc.encoded_frames));
-            }
-            if cmaf.write_failed() {
-                return Err(JobResult::error(
-                    "output_write_failed",
-                    false,
-                    "output pipe write failed",
-                ));
-            }
-            return Err(JobResult::error(
-                "video_encode_failed",
-                false,
-                format!("video encode failed: {}", av_err_string(eerr)),
-            ));
-        }
         Ok(())
     }
 }
