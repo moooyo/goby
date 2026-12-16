@@ -1,4 +1,4 @@
-package main
+package catalog_test
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 // TestPG17GoMaintainedNextUpRollups verifies against real PostgreSQL 17 that:
@@ -21,11 +22,11 @@ import (
 //     driving HomeNextUp and container UnplayedCount accurately.
 //  3. Unwatching all episodes prunes the sparse user_container_state row cleanly.
 func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
-	dbURL := requirePG17TestURL(t)
+	dbURL := testutil.RequirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	pool := resetCleanRoomDB(t, ctx, dbURL)
+	pool := testutil.ResetCleanRoomDB(t, ctx, dbURL)
 	defer pool.Close()
 
 	// 1. Assert user_item_state has zero user triggers after v21.
@@ -161,11 +162,11 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 // SetWatchedState calls for the same user and series under READ COMMITTED
 // serialize cleanly via pg_advisory_xact_lock with zero lost updates and zero deadlocks.
 func TestPG17ConcurrentSetWatchedRollupsNoLostUpdates(t *testing.T) {
-	dbURL := requirePG17TestURL(t)
+	dbURL := testutil.RequirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	pool := resetCleanRoomDB(t, ctx, dbURL)
+	pool := testutil.ResetCleanRoomDB(t, ctx, dbURL)
 	defer pool.Close()
 
 	var libID, userID, seriesID, seasonID int64
@@ -248,11 +249,11 @@ func TestPG17ConcurrentSetWatchedRollupsNoLostUpdates(t *testing.T) {
 // wires catalog_orderings for the parent album so live album progress and
 // UnplayedCount hydrate accurately.
 func TestPG17MusicAlbumContainerItemCounts(t *testing.T) {
-	dbURL := requirePG17TestURL(t)
+	dbURL := testutil.RequirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	pool := resetCleanRoomDB(t, ctx, dbURL)
+	pool := testutil.ResetCleanRoomDB(t, ctx, dbURL)
 	defer pool.Close()
 
 	var libID, userID int64
@@ -345,11 +346,11 @@ func TestPG17MusicAlbumContainerItemCounts(t *testing.T) {
 // row (even when Season B has zero remaining catalog_orderings children) and
 // accurately updates Season A and Series rollups.
 func TestPG17MergeItemsCrossSeasonClearsSourceUserContainerState(t *testing.T) {
-	dbURL := requirePG17TestURL(t)
+	dbURL := testutil.RequirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	pool := resetCleanRoomDB(t, ctx, dbURL)
+	pool := testutil.ResetCleanRoomDB(t, ctx, dbURL)
 	defer pool.Close()
 
 	var libID, userID int64

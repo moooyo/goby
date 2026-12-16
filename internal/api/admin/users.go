@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/identity"
 )
 
@@ -72,7 +73,7 @@ type UserSessionsResponse struct {
 	Total    int                  `json:"total"`
 }
 
-func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleListUsers(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (UsersResponse, error) {
 	q := r.URL.Query()
 	filter := identity.ListUsersFilter{
 		Query:  strings.TrimSpace(q.Get("q")),
@@ -83,8 +84,7 @@ func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request, _ iden
 	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
 		parsed, err := strconv.Atoi(rawLimit)
 		if err != nil || parsed <= 0 {
-			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
-			return
+			return UsersResponse{}, httpedge.BadRequest("limit must be a positive integer")
 		}
 		if parsed > identity.MaxListUsersLimit {
 			parsed = identity.MaxListUsersLimit
@@ -95,8 +95,7 @@ func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request, _ iden
 	if rawRole := strings.TrimSpace(q.Get("role")); rawRole != "" {
 		role := identity.Role(strings.ToLower(rawRole))
 		if !role.Valid() {
-			writeError(w, http.StatusBadRequest, "invalid_request", "role must be admin or user")
-			return
+			return UsersResponse{}, httpedge.BadRequest("role must be admin or user")
 		}
 		filter.Role = role
 	}
@@ -110,40 +109,32 @@ func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request, _ iden
 			disabled := true
 			filter.Disabled = &disabled
 		default:
-			writeError(w, http.StatusBadRequest, "invalid_request", "status must be active or disabled")
-			return
+			return UsersResponse{}, httpedge.BadRequest("status must be active or disabled")
 		}
 	}
 
 	page, err := h.identity.ListUsersPage(r.Context(), filter)
 	if err != nil {
 		if errors.Is(err, identity.ErrInvalidCursor) {
-			writeError(w, http.StatusBadRequest, "invalid_request", "invalid pagination cursor")
-			return
+			return UsersResponse{}, httpedge.BadRequest("invalid pagination cursor")
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list users")
-		return
+		return UsersResponse{}, httpedge.InternalError("failed to list users")
 	}
 	users := page.Users
 	if users == nil {
 		users = []identity.User{}
 	}
-	writeJSON(w, http.StatusOK, UsersResponse{
+	return UsersResponse{
 		Users:      users,
 		Total:      len(users),
 		Limit:      page.Limit,
 		HasMore:    page.HasMore,
 		NextCursor: page.NextCursor,
-	})
+	}, nil
 }
 
-func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	var req CreateUserRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid create user payload")
-		h.audit(w, r, principal, "user.create", "", http.StatusBadRequest)
-		return
-	}
+func (h *Handler) handleCreateUser(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req CreateUserRequest, audit *httpedge.AuditScope) (identity.User, error) {
+	audit.SetTarget("username:" + req.Username)
 	user, err := h.identity.CreateUser(r.Context(), identity.CreateUserInput{
 		Username:          req.Username,
 		Password:          req.Password,
@@ -159,34 +150,21 @@ func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request, princ
 		AllowedLibraries:  req.AllowedLibraries,
 	})
 	if err != nil {
-		switch {
-		case errors.Is(err, identity.ErrConflict):
-			writeError(w, http.StatusConflict, "user_exists", "username already exists")
-			h.audit(w, r, principal, "user.create", "username:"+req.Username, http.StatusConflict)
-		default:
-			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-			h.audit(w, r, principal, "user.create", "username:"+req.Username, http.StatusBadRequest)
+		if errors.Is(err, identity.ErrConflict) {
+			return identity.User{}, httpedge.Conflict("user_exists", "username already exists")
 		}
-		return
+		return identity.User{}, httpedge.BadRequest(err.Error())
 	}
-	writeJSON(w, http.StatusCreated, user)
-	h.audit(w, r, principal, "user.create", fmt.Sprintf("user:%d", user.ID), http.StatusCreated)
+	audit.SetTarget(fmt.Sprintf("user:%d", user.ID))
+	return user, nil
 }
 
-func (h *Handler) handleUpdateUserPolicy(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	userID, ok := parsePositiveID(r.PathValue("userId"))
+func (h *Handler) handleUpdateUserPolicy(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req UpdatePolicyRequest, audit *httpedge.AuditScope) (identity.User, error) {
+	userID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
-		h.audit(w, r, principal, "user.update_policy", "", http.StatusBadRequest)
-		return
+		return identity.User{}, httpedge.BadRequest("invalid userId")
 	}
-	target := fmt.Sprintf("user:%d", userID)
-	var req UpdatePolicyRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid policy update payload")
-		h.audit(w, r, principal, "user.update_policy", target, http.StatusBadRequest)
-		return
-	}
+	audit.SetTarget(fmt.Sprintf("user:%d", userID))
 	updated, err := h.identity.UpdateUserPolicy(r.Context(), userID, identity.PolicyUpdate{
 		Role:              req.Role,
 		MaxParentalRating: req.MaxParentalRating,
@@ -200,111 +178,73 @@ func (h *Handler) handleUpdateUserPolicy(w http.ResponseWriter, r *http.Request,
 		AllowedLibraries:  req.AllowedLibraries,
 	})
 	if err != nil {
-		switch {
-		case errors.Is(err, identity.ErrNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "user not found")
-			h.audit(w, r, principal, "user.update_policy", target, http.StatusNotFound)
-		default:
-			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-			h.audit(w, r, principal, "user.update_policy", target, http.StatusBadRequest)
+		if errors.Is(err, identity.ErrNotFound) {
+			return identity.User{}, httpedge.NotFound("user not found")
 		}
-		return
+		return identity.User{}, httpedge.BadRequest(err.Error())
 	}
-	writeJSON(w, http.StatusOK, updated)
-	h.audit(w, r, principal, "user.update_policy", target, http.StatusOK)
+	return updated, nil
 }
 
-func (h *Handler) handleDisableUser(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	userID, ok := parsePositiveID(r.PathValue("userId"))
+func (h *Handler) handleDisableUser(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
+	userID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
-		h.audit(w, r, principal, "user.disable", "", http.StatusBadRequest)
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid userId")
 	}
-	target := fmt.Sprintf("user:%d", userID)
+	audit.SetTarget(fmt.Sprintf("user:%d", userID))
 	if err := h.identity.DisableUser(r.Context(), userID); err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "user not found")
-			h.audit(w, r, principal, "user.disable", target, http.StatusNotFound)
-			return
+			return httpedge.NoBody{}, httpedge.NotFound("user not found")
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to disable user")
-		h.audit(w, r, principal, "user.disable", target, http.StatusInternalServerError)
-		return
+		return httpedge.NoBody{}, httpedge.InternalError("failed to disable user")
 	}
-	w.WriteHeader(http.StatusNoContent)
-	h.audit(w, r, principal, "user.disable", target, http.StatusNoContent)
+	return httpedge.NoBody{}, nil
 }
 
-func (h *Handler) handleEnableUser(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	userID, ok := parsePositiveID(r.PathValue("userId"))
+func (h *Handler) handleEnableUser(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
+	userID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
-		h.audit(w, r, principal, "user.enable", "", http.StatusBadRequest)
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid userId")
 	}
-	target := fmt.Sprintf("user:%d", userID)
+	audit.SetTarget(fmt.Sprintf("user:%d", userID))
 	if err := h.identity.EnableUser(r.Context(), userID); err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "user not found")
-			h.audit(w, r, principal, "user.enable", target, http.StatusNotFound)
-			return
+			return httpedge.NoBody{}, httpedge.NotFound("user not found")
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to enable user")
-		h.audit(w, r, principal, "user.enable", target, http.StatusInternalServerError)
-		return
+		return httpedge.NoBody{}, httpedge.InternalError("failed to enable user")
 	}
-	w.WriteHeader(http.StatusNoContent)
-	h.audit(w, r, principal, "user.enable", target, http.StatusNoContent)
+	return httpedge.NoBody{}, nil
 }
 
-func (h *Handler) handleResetUserPassword(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	userID, ok := parsePositiveID(r.PathValue("userId"))
+func (h *Handler) handleResetUserPassword(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req ResetPasswordRequest, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
+	userID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
-		h.audit(w, r, principal, "user.reset_password", "", http.StatusBadRequest)
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid userId")
 	}
-	target := fmt.Sprintf("user:%d", userID)
-	var req ResetPasswordRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid password reset payload")
-		h.audit(w, r, principal, "user.reset_password", target, http.StatusBadRequest)
-		return
-	}
+	audit.SetTarget(fmt.Sprintf("user:%d", userID))
 	if len(req.Password) < 8 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "password must be at least 8 characters")
-		h.audit(w, r, principal, "user.reset_password", target, http.StatusBadRequest)
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("password must be at least 8 characters")
 	}
 	if err := h.identity.ResetPassword(r.Context(), userID, req.Password); err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "user not found")
-			h.audit(w, r, principal, "user.reset_password", target, http.StatusNotFound)
-			return
+			return httpedge.NoBody{}, httpedge.NotFound("user not found")
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to reset password")
-		h.audit(w, r, principal, "user.reset_password", target, http.StatusInternalServerError)
-		return
+		return httpedge.NoBody{}, httpedge.InternalError("failed to reset password")
 	}
-	w.WriteHeader(http.StatusNoContent)
-	h.audit(w, r, principal, "user.reset_password", target, http.StatusNoContent)
+	return httpedge.NoBody{}, nil
 }
 
-func (h *Handler) handleListUserSessions(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
-	userID, ok := parsePositiveID(r.PathValue("userId"))
+func (h *Handler) handleListUserSessions(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (UserSessionsResponse, error) {
+	userID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
-		return
+		return UserSessionsResponse{}, httpedge.BadRequest("invalid userId")
 	}
 	sessions, err := h.identity.ListUserSessions(r.Context(), userID)
 	if err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "user not found")
-			return
+			return UserSessionsResponse{}, httpedge.NotFound("user not found")
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list user sessions")
-		return
+		return UserSessionsResponse{}, httpedge.InternalError("failed to list user sessions")
 	}
 	out := make([]UserSessionSummary, 0, len(sessions))
 	for _, s := range sessions {
@@ -317,30 +257,20 @@ func (h *Handler) handleListUserSessions(w http.ResponseWriter, r *http.Request,
 			LastSeenAt: s.LastSeenAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, UserSessionsResponse{
-		Sessions: out,
-		Total:    len(out),
-	})
+	return UserSessionsResponse{Sessions: out, Total: len(out)}, nil
 }
 
-func (h *Handler) handleRevokeSession(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	sessionID, ok := parsePositiveID(r.PathValue("sessionId"))
+func (h *Handler) handleRevokeSession(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
+	sessionID, ok := httpedge.ParsePositiveID(r.PathValue("sessionId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid sessionId")
-		h.audit(w, r, principal, "session.revoke", "", http.StatusBadRequest)
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid sessionId")
 	}
-	target := fmt.Sprintf("session:%d", sessionID)
+	audit.SetTarget(fmt.Sprintf("session:%d", sessionID))
 	if err := h.identity.RevokeSession(r.Context(), sessionID); err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "session not found")
-			h.audit(w, r, principal, "session.revoke", target, http.StatusNotFound)
-			return
+			return httpedge.NoBody{}, httpedge.NotFound("session not found")
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to revoke session")
-		h.audit(w, r, principal, "session.revoke", target, http.StatusInternalServerError)
-		return
+		return httpedge.NoBody{}, httpedge.InternalError("failed to revoke session")
 	}
-	w.WriteHeader(http.StatusNoContent)
-	h.audit(w, r, principal, "session.revoke", target, http.StatusNoContent)
+	return httpedge.NoBody{}, nil
 }

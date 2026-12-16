@@ -1,7 +1,6 @@
 package emby
 
 import (
-	"cmp"
 	"context"
 	"slices"
 	"strconv"
@@ -534,29 +533,6 @@ func slicePage[T any](items []T, start, limit int) []T {
 		return nil
 	}
 	return items[start:min(start+limit, len(items))]
-}
-
-func sortItemSummaries(items []catalog.ItemSummary, sortBy catalog.SortField, desc bool) {
-	slices.SortFunc(items, func(a, b catalog.ItemSummary) int {
-		var c int
-		switch sortBy {
-		case catalog.SortByAddedAt:
-			c = cmp.Compare(a.AddedAtUnix, b.AddedAtUnix)
-		case catalog.SortByPremiereDate:
-			c = cmp.Compare(a.PremiereDate, b.PremiereDate)
-		case catalog.SortByCommunityRating:
-			c = cmp.Compare(a.CommunityRating, b.CommunityRating)
-		default:
-			c = cmp.Compare(strings.ToLower(a.SortTitle), strings.ToLower(b.SortTitle))
-		}
-		if c == 0 {
-			c = cmp.Compare(a.ID, b.ID)
-		}
-		if desc {
-			return -c
-		}
-		return c
-	})
 }
 
 func shortBlobTag(blobKey string) string {

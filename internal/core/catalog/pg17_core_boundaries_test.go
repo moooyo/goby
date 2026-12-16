@@ -1,4 +1,4 @@
-package main
+package catalog_test
 
 import (
 	"encoding/json"
@@ -11,11 +11,12 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 func TestPG17CoreBoundaries(t *testing.T) {
 	ctx := t.Context()
-	db := resetCleanRoomDB(t, ctx, requirePG17TestURL(t))
+	db := testutil.ResetCleanRoomDB(t, ctx, testutil.RequirePG17TestURL(t))
 	defer db.Close()
 	exec := func(t *testing.T, sql string, args ...any) {
 		t.Helper()

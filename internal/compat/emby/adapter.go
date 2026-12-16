@@ -2,12 +2,9 @@ package emby
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +15,7 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/httputil"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -34,9 +32,7 @@ const (
 	// Emby's 100-nanosecond tick unit (1 ms = 10,000 ticks) exclusively at the edge.
 	TicksPerMillisecond int64 = 10_000
 
-	// maxEmbyJSONBodyBytes caps JSON request bodies accepted by Emby compatibility
-	// endpoints (including unauthenticated /Users/AuthenticateByName) to prevent OOM DoS.
-	maxEmbyJSONBodyBytes int64 = 1 << 20
+	maxEmbyJSONBodyBytes = httputil.MaxJSONBodyBytes
 )
 
 // Config configures the first-class Emby playback & consumption protocol adapter.
@@ -57,6 +53,7 @@ type Config struct {
 	Collections      *collections.Service
 	Playstate        *playstate.Service
 	MediaPlane       *mediaplane.Service
+	PlaybackFacade   *playback.SessionFacade
 	Diagnostics      *playback.DecisionLog
 	ReleaseSession   func(sessionID int64)
 	Now              func() time.Time
@@ -108,9 +105,24 @@ func NewAdapter(cfg Config) *Adapter {
 		loginLimiter = identity.NewLoginRateLimiter(rlCfg)
 	}
 
-	var ticketMinter playback.TicketMinter
-	if cfg.MediaPlane != nil {
-		ticketMinter = cfg.MediaPlane
+	facade := cfg.PlaybackFacade
+	if facade == nil {
+		var ticketMinter playback.TicketMinter
+		if cfg.MediaPlane != nil {
+			ticketMinter = cfg.MediaPlane
+		}
+		facade = playback.NewSessionFacade(playback.FacadeConfig{
+			Catalog:                   cfg.Catalog,
+			Playstate:                 cfg.Playstate,
+			Tickets:                   ticketMinter,
+			Diagnostics:               cfg.Diagnostics,
+			ReleaseSession:            cfg.ReleaseSession,
+			ServerVideoCodecs:         cfg.ServerVideoCodecs,
+			ServerVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
+			GridDurationMS:            cfg.GridDurationMS,
+			TicketTTL:                 ticketTTL,
+			Now:                       nowFn,
+		})
 	}
 	a := &Adapter{
 		serverID:       firstNonEmpty(cfg.ServerID, idcodec.EncodeHex32(1)),
@@ -128,18 +140,7 @@ func NewAdapter(cfg Config) *Adapter {
 		releaseSession: cfg.ReleaseSession,
 		now:            nowFn,
 		accessCache:    make(map[int64]cachedUserAccess),
-		playbackFacade: playback.NewSessionFacade(playback.FacadeConfig{
-			Catalog:                   cfg.Catalog,
-			Playstate:                 cfg.Playstate,
-			Tickets:                   ticketMinter,
-			Diagnostics:               cfg.Diagnostics,
-			ReleaseSession:            cfg.ReleaseSession,
-			ServerVideoCodecs:         cfg.ServerVideoCodecs,
-			ServerVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
-			GridDurationMS:            cfg.GridDurationMS,
-			TicketTTL:                 ticketTTL,
-			Now:                       nowFn,
-		}),
+		playbackFacade: facade,
 	}
 	a.handler = a.buildHandler()
 	return a
@@ -171,17 +172,7 @@ func (a *Adapter) Close() error { return nil }
 // --- Edge Conversions & Shared HTTP Helpers ---
 
 func decodeEmbyJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
-	if r.Body == nil {
-		if allowEmpty {
-			return nil
-		}
-		return io.EOF
-	}
-	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEmbyJSONBodyBytes)).Decode(dst)
-	if allowEmpty && errors.Is(err, io.EOF) {
-		return nil
-	}
-	return err
+	return httputil.DecodeJSONBody(w, r, dst, httputil.MaxJSONBodyBytes, allowEmpty)
 }
 
 func writeEmbyDecodeError(w http.ResponseWriter, err error, badReqMsg string) {
@@ -267,49 +258,27 @@ func (a *Adapter) writeSlicedItems(
 }
 
 func queryParam(q url.Values, name string) string {
-	if v := q.Get(name); v != "" {
-		return v
-	}
-	for k, vals := range q {
-		if strings.EqualFold(k, name) && len(vals) > 0 {
-			return vals[0]
-		}
-	}
-	return ""
+	return httputil.QueryParamCI(q, name)
 }
 
 func queryInt(q url.Values, name string, def int) int {
-	if v, err := strconv.Atoi(strings.TrimSpace(queryParam(q, name))); err == nil {
-		return v
-	}
-	return def
+	return httputil.QueryInt(q, name, def)
 }
 
 func queryInt64(q url.Values, name string, def int64) int64 {
-	if v, err := strconv.ParseInt(strings.TrimSpace(queryParam(q, name)), 10, 64); err == nil {
-		return v
-	}
-	return def
+	return httputil.QueryInt64(q, name, def)
 }
 
 func queryBoolPtr(q url.Values, name string) *bool {
-	if b, err := strconv.ParseBool(strings.TrimSpace(queryParam(q, name))); err == nil {
-		return &b
-	}
-	return nil
+	return httputil.QueryBoolPtr(q, name)
 }
 
 func queryIntPtr(q url.Values, name string) *int {
-	if v, err := strconv.Atoi(strings.TrimSpace(queryParam(q, name))); err == nil {
-		return &v
-	}
-	return nil
+	return httputil.QueryIntPtr(q, name)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	httputil.WriteJSON(w, status, payload)
 }
 
 func writeEmbyError(w http.ResponseWriter, status int, msg string) {

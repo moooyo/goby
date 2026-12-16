@@ -194,9 +194,19 @@ func (a *Adapter) hydrateEmbyCollectionEntries(
 	if a.catalog == nil || len(entries) == 0 {
 		return nil
 	}
-	out := make([]catalog.ItemSummary, 0, len(entries))
+	ids := make([]int64, 0, len(entries))
 	for _, e := range entries {
-		if sum, err := a.catalog.GetItemSummary(ctx, access, e.ItemID); err == nil {
+		if e.ItemID > 0 {
+			ids = append(ids, e.ItemID)
+		}
+	}
+	summaries, err := a.catalog.GetItemSummaries(ctx, access, ids)
+	if err != nil {
+		return nil
+	}
+	out := make([]catalog.ItemSummary, 0, len(summaries))
+	for _, e := range entries {
+		if sum, ok := summaries[e.ItemID]; ok {
 			out = append(out, sum)
 		}
 	}

@@ -1,4 +1,4 @@
-package main
+package playstate_test
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 // TestPG17StateCost requires a private PG17 cluster: the schema is reset and
@@ -27,8 +28,8 @@ func TestPG17StateCost(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
-	url := requirePG17TestURL(t)
-	db := resetCleanRoomDB(t, ctx, url)
+	url := testutil.RequirePG17TestURL(t)
+	db := testutil.ResetCleanRoomDB(t, ctx, url)
 	defer db.Close()
 	exec := func(q string, args ...any) {
 		t.Helper()
@@ -54,7 +55,7 @@ func TestPG17StateCost(t *testing.T) {
 		if err := db.QueryRow(ctx, `SELECT pg_current_wal_insert_lsn()::text`).Scan(&lsn); err != nil {
 			t.Fatal(err)
 		}
-		end := benchCPUPhase(t, label)
+		end := testutil.BenchCPUPhase(t, label)
 		start := time.Now()
 		work()
 		elapsed := time.Since(start)

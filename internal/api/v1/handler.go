@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -27,9 +26,9 @@ type Config struct {
 	Collections               *collections.Service
 	Playstate                 *playstate.Service
 	MediaPlane                *mediaplane.Service
+	PlaybackFacade            *playback.SessionFacade
 	Curator                   MediaCurator
-	WSPingInterval            time.Duration
-	WSReadTimeout             time.Duration
+	EventsPingInterval        time.Duration
 	Diagnostics               *playback.DecisionLog
 	ReleaseSession            func(sessionID int64)
 	ReleaseSessionIntent      func(playbackID, intentRevision int64)
@@ -91,23 +90,26 @@ func NewHandler(cfg Config) *Handler {
 		rlCfg.Now = nowFn
 		loginLimiter = identity.NewLoginRateLimiter(rlCfg)
 	}
-	var ticketMinter playback.TicketMinter
-	if cfg.MediaPlane != nil {
-		ticketMinter = cfg.MediaPlane
+	facade := cfg.PlaybackFacade
+	if facade == nil {
+		var ticketMinter playback.TicketMinter
+		if cfg.MediaPlane != nil {
+			ticketMinter = cfg.MediaPlane
+		}
+		facade = playback.NewSessionFacade(playback.FacadeConfig{
+			Catalog:                   cfg.Catalog,
+			Playstate:                 cfg.Playstate,
+			Tickets:                   ticketMinter,
+			Diagnostics:               cfg.Diagnostics,
+			ReleaseSession:            cfg.ReleaseSession,
+			ReleaseSessionIntent:      cfg.ReleaseSessionIntent,
+			ServerVideoCodecs:         cfg.ServerVideoCodecs,
+			ServerVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
+			GridDurationMS:            cfg.GridDurationMS,
+			TicketTTL:                 ticketTTL,
+			Now:                       nowFn,
+		})
 	}
-	facade := playback.NewSessionFacade(playback.FacadeConfig{
-		Catalog:                   cfg.Catalog,
-		Playstate:                 cfg.Playstate,
-		Tickets:                   ticketMinter,
-		Diagnostics:               cfg.Diagnostics,
-		ReleaseSession:            cfg.ReleaseSession,
-		ReleaseSessionIntent:      cfg.ReleaseSessionIntent,
-		ServerVideoCodecs:         cfg.ServerVideoCodecs,
-		ServerVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
-		GridDurationMS:            cfg.GridDurationMS,
-		TicketTTL:                 ticketTTL,
-		Now:                       nowFn,
-	})
 	return &Handler{
 		nodeID:                    nodeID,
 		identity:                  cfg.Identity,
@@ -117,7 +119,7 @@ func NewHandler(cfg Config) *Handler {
 		playstate:                 cfg.Playstate,
 		mediaPlane:                cfg.MediaPlane,
 		curator:                   cfg.Curator,
-		events:                    newEventHub(nowFn, cfg.WSPingInterval, cfg.WSReadTimeout),
+		events:                    newEventHub(nowFn, cfg.EventsPingInterval),
 		diagnostics:               cfg.Diagnostics,
 		releaseSession:            cfg.ReleaseSession,
 		releaseSessionIntent:      cfg.ReleaseSessionIntent,
@@ -147,7 +149,7 @@ func (h *Handler) PlaybackFacade() *playback.SessionFacade {
 	return h.playbackFacade
 }
 
-// Close detaches event-bus subscriptions and cleanly closes open WebSocket connections.
+// Close detaches event subscriptions and cleanly closes open SSE connections.
 func (h *Handler) Close() error {
 	if h == nil || h.events == nil {
 		return nil
@@ -161,76 +163,53 @@ func (h *Handler) Routes() http.Handler {
 	return h.buildRegistry(false).Handler()
 }
 
-type authedHandler = httpedge.AuthedHandler
-
-func (h *Handler) withAuth(next authedHandler) http.HandlerFunc {
-	return httpedge.Authenticator{Identity: h.identity}.RequireAuth(next)
-}
-
-func (h *Handler) withAdmin(next authedHandler) http.HandlerFunc {
-	return httpedge.Authenticator{Identity: h.identity}.RequireAdmin(next)
-}
-
-func extractBearerToken(authHeader string) (string, bool) {
-	return httpedge.ExtractBearerToken(authHeader)
-}
-
 func userAccessFromPrincipal(p identity.Principal) catalog.UserAccess {
 	return p.User.CatalogAccess()
 }
 
-type (
-	apiErrorEnvelope = httpedge.ErrorEnvelope
-	apiErrorDetail   = httpedge.ErrorDetail
-)
-
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	httpedge.WriteJSON(w, status, payload)
-}
-
-func writeError(w http.ResponseWriter, status int, code, message string) {
-	httpedge.WriteError(w, status, code, message)
-}
-
-func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
-	return httpedge.DecodeJSONBody(w, r, dst, allowEmpty)
-}
-
-func parsePositiveID(raw string) (int64, bool) {
-	return httpedge.ParsePositiveID(raw)
-}
-
-func parseIntQuery(r *http.Request, name string, defaultVal, minVal, maxVal int) (int, bool) {
-	raw := strings.TrimSpace(r.URL.Query().Get(name))
-	if raw == "" {
-		return defaultVal, true
-	}
-	v, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0, false
-	}
-	if v < minVal {
-		v = minVal
-	}
-	if maxVal > 0 && v > maxVal {
-		v = maxVal
-	}
-	return v, true
-}
-
-func writeCatalogError(w http.ResponseWriter, err error) {
-	if errors.Is(err, context.Canceled) {
-		return
-	}
+// mapV1Error translates core domain sentinel errors into canonical ErrorEnvelope responses.
+func mapV1Error(w http.ResponseWriter, err error) (int, bool) {
 	switch {
+	// Catalog errors
 	case errors.Is(err, catalog.ErrForbidden):
-		writeError(w, http.StatusForbidden, "forbidden", "access denied")
+		httpedge.WriteError(w, http.StatusForbidden, "forbidden", "access denied")
+		return http.StatusForbidden, true
 	case errors.Is(err, catalog.ErrNotFound):
-		writeError(w, http.StatusNotFound, "not_found", "resource not found")
+		httpedge.WriteError(w, http.StatusNotFound, "not_found", "resource not found")
+		return http.StatusNotFound, true
 	case errors.Is(err, catalog.ErrSearchUnavailable):
 		w.Header().Set("Retry-After", "1")
-		writeError(w, http.StatusServiceUnavailable, "search_unavailable", "catalog search index warming up")
-	default:
-		writeError(w, http.StatusInternalServerError, "internal_error", "catalog query failed")
+		httpedge.WriteError(w, http.StatusServiceUnavailable, "search_unavailable", "catalog search index warming up")
+		return http.StatusServiceUnavailable, true
+
+	// Collections errors
+	case errors.Is(err, collections.ErrInvalidInput):
+		httpedge.WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return http.StatusBadRequest, true
+	case errors.Is(err, collections.ErrForbidden):
+		httpedge.WriteError(w, http.StatusForbidden, "forbidden", "access denied")
+		return http.StatusForbidden, true
+	case errors.Is(err, collections.ErrNotFound):
+		httpedge.WriteError(w, http.StatusNotFound, "not_found", "collection not found")
+		return http.StatusNotFound, true
+	case errors.Is(err, collections.ErrConflict):
+		httpedge.WriteError(w, http.StatusConflict, "conflict", "collection conflict")
+		return http.StatusConflict, true
+
+	// Playstate instance errors
+	case errors.Is(err, playstate.ErrConcurrencyLimit):
+		w.Header().Set("Retry-After", "5")
+		httpedge.WriteError(w, http.StatusTooManyRequests, "concurrency_limit", "maximum concurrent playback sessions reached")
+		return http.StatusTooManyRequests, true
+	case errors.Is(err, playstate.ErrPlaybackNotFound), errors.Is(err, playstate.ErrPlaybackMismatch):
+		httpedge.WriteError(w, http.StatusNotFound, "unknown_playback", "playback instance not found")
+		return http.StatusNotFound, true
+	case errors.Is(err, playstate.ErrPlaybackTerminal), errors.Is(err, playstate.ErrStaleIntentRevision), errors.Is(err, playstate.ErrStaleStop), errors.Is(err, playstate.ErrTerminalOpConflict):
+		httpedge.WriteError(w, http.StatusConflict, "stale_playback", "playback is terminal or has been superseded")
+		return http.StatusConflict, true
+	case errors.Is(err, playstate.ErrInvalidPlaybackID), errors.Is(err, playstate.ErrInvalidStopReason):
+		httpedge.WriteError(w, http.StatusBadRequest, "invalid_playback", "invalid playback event")
+		return http.StatusBadRequest, true
 	}
+	return 0, false
 }

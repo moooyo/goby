@@ -1,14 +1,11 @@
 package emby
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
@@ -216,103 +213,20 @@ func parseItemListFilter(r *http.Request) (itemListFilter, error) {
 	return f, nil
 }
 
-const embyBrowseChunkSize = 256
-
-func (a *Adapter) applyItemListFilter(
-	ctx context.Context,
-	access catalog.UserAccess,
-	items []catalog.ItemSummary,
-	f itemListFilter,
-) []catalog.ItemSummary {
-	if !f.hasPostFilters() || len(items) == 0 {
-		return items
-	}
-	prefixLower := strings.ToLower(f.nameStartsWith)
-	candidates := make([]catalog.ItemSummary, 0, len(items))
-	for _, it := range items {
-		if f.wantPlayed != nil && it.UserState.Watched != *f.wantPlayed {
-			continue
-		}
-		if f.wantFavorite && !it.UserState.Favorite {
-			continue
-		}
-		if len(f.years) > 0 {
-			if _, ok := f.years[int(it.ReleaseYear)]; !ok {
-				continue
-			}
-		}
-		if prefixLower != "" && !matchesNameStartsWith(it, prefixLower) {
-			continue
-		}
-		candidates = append(candidates, it)
-	}
-	if len(f.genres) == 0 || len(candidates) == 0 {
-		return candidates
-	}
-	return a.filterByGenresBatch(ctx, access, candidates, f.genres)
-}
-
-func (a *Adapter) filterByGenresBatch(
-	ctx context.Context,
-	access catalog.UserAccess,
-	candidates []catalog.ItemSummary,
-	wantGenres []string,
-) []catalog.ItemSummary {
-	if len(wantGenres) == 0 || len(candidates) == 0 {
-		return candidates
-	}
-	if a.catalog == nil {
+func summaryIDs(items []catalog.ItemSummary) []int64 {
+	if len(items) == 0 {
 		return nil
 	}
-	out := make([]catalog.ItemSummary, 0, len(candidates))
-	for start := 0; start < len(candidates); start += embyBrowseChunkSize {
-		chunk := candidates[start:min(start+embyBrowseChunkSize, len(candidates))]
-		ids := make([]int64, len(chunk))
-		for i := range chunk {
-			ids[i] = chunk[i].ID
-		}
-		details, err := a.catalog.GetDetails(ctx, access, ids)
-		if err != nil {
-			continue
-		}
-		for i := range chunk {
-			if det, ok := details[chunk[i].ID]; ok && detailMatchesGenres(&det, wantGenres) {
-				out = append(out, chunk[i])
-			}
-		}
+	ids := make([]int64, len(items))
+	for i := range items {
+		ids[i] = items[i].ID
 	}
-	return out
-}
-
-func matchesNameStartsWith(it catalog.ItemSummary, prefixLower string) bool {
-	if prefixLower == "#" {
-		name := firstNonEmpty(it.SortTitle, it.Title)
-		r, _ := utf8.DecodeRuneInString(name)
-		return r != utf8.RuneError && !unicode.IsLetter(r)
-	}
-	return strings.HasPrefix(strings.ToLower(it.Title), prefixLower) ||
-		(it.SortTitle != "" && strings.HasPrefix(strings.ToLower(it.SortTitle), prefixLower))
-}
-
-func detailMatchesGenres(detail *catalog.ItemDetail, wantGenres []string) bool {
-	if detail == nil {
-		return false
-	}
-	for _, g := range detail.Genres {
-		if slices.Contains(wantGenres, strings.ToLower(strings.TrimSpace(g))) {
-			return true
-		}
-	}
-	for _, ent := range detail.Entities {
-		if strings.EqualFold(ent.Kind, "genre") && slices.Contains(wantGenres, strings.ToLower(strings.TrimSpace(ent.Name))) {
-			return true
-		}
-	}
-	return false
+	return ids
 }
 
 func buildLongTailFilter(
 	parentID int64,
+	ids []int64,
 	kinds []catalog.ItemKind,
 	f itemListFilter,
 	sortBy catalog.SortField,
@@ -320,6 +234,7 @@ func buildLongTailFilter(
 	offset, limit int,
 ) catalog.LongTailFilter {
 	lt := catalog.LongTailFilter{
+		IDs:            ids,
 		Kinds:          kinds,
 		Genres:         f.genres,
 		NameStartsWith: f.nameStartsWith,
@@ -372,29 +287,14 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Direct lookup path when Ids= is provided.
+	// Direct lookup path when Ids= is provided (pushed down to PostgreSQL via LongTailFilter.IDs).
 	if len(listFilter.ids) > 0 {
-		resolved := make([]catalog.ItemSummary, 0, len(listFilter.ids))
-		for _, id := range listFilter.ids {
-			summary, sumErr := a.catalog.GetItemSummary(r.Context(), access, id)
-			if sumErr != nil {
-				if errors.Is(sumErr, catalog.ErrNotFound) {
-					if detail, detErr := a.catalog.GetDetail(r.Context(), access, id); detErr == nil && detail != nil {
-						summary = detail.ItemSummary
-					} else {
-						continue
-					}
-				} else {
-					continue
-				}
-			}
-			resolved = append(resolved, summary)
+		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentID, listFilter.ids, kinds, listFilter, sortBy, desc, startIndex, limit))
+		if err != nil {
+			writeCatalogError(w, err)
+			return
 		}
-		filtered := a.applyItemListFilter(r.Context(), access, filterSummaries(resolved, parentID, kinds), listFilter)
-		if strings.TrimSpace(queryParam(q, "SortBy")) != "" {
-			sortItemSummaries(filtered, sortBy, desc)
-		}
-		a.writeSlicedItems(w, r, access, filtered, startIndex, limit, fields)
+		a.writePagedItems(w, r, access, items, total, startIndex, fields)
 		return
 	}
 
@@ -412,8 +312,22 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			writeCatalogError(w, err)
 			return
 		}
-		filtered := a.applyItemListFilter(r.Context(), access, filterSummaries(hits, parentID, nil), listFilter)
-		a.writeSlicedItems(w, r, access, filtered, startIndex, limit, fields)
+		scoped := filterSummaries(hits, parentID, nil)
+		if listFilter.hasPostFilters() {
+			ids := summaryIDs(scoped)
+			if len(ids) == 0 {
+				a.writePagedItems(w, r, access, nil, 0, startIndex, fields)
+				return
+			}
+			items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentID, ids, kinds, listFilter, sortBy, desc, startIndex, limit))
+			if err != nil {
+				writeCatalogError(w, err)
+				return
+			}
+			a.writePagedItems(w, r, access, items, total, startIndex, fields)
+			return
+		}
+		a.writeSlicedItems(w, r, access, scoped, startIndex, limit, fields)
 		return
 	}
 
@@ -439,8 +353,22 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 					children, err = a.catalog.AlbumDrillDown(r.Context(), access, parentSummary.ID)
 				}
 				if err == nil && parentSummary.Kind.IsContainer() {
-					filtered := a.applyItemListFilter(r.Context(), access, filterSummaries(children, 0, kinds), listFilter)
-					a.writeSlicedItems(w, r, access, filtered, startIndex, limit, fields)
+					scoped := filterSummaries(children, 0, kinds)
+					if listFilter.hasPostFilters() {
+						ids := summaryIDs(scoped)
+						if len(ids) == 0 {
+							a.writePagedItems(w, r, access, nil, 0, startIndex, fields)
+							return
+						}
+						items, total, qErr := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, ids, kinds, listFilter, sortBy, desc, startIndex, limit))
+						if qErr != nil {
+							writeCatalogError(w, qErr)
+							return
+						}
+						a.writePagedItems(w, r, access, items, total, startIndex, fields)
+						return
+					}
+					a.writeSlicedItems(w, r, access, scoped, startIndex, limit, fields)
 					return
 				}
 			}
@@ -461,7 +389,7 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			writeCatalogError(w, catalog.ErrForbidden)
 			return
 		}
-		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentID, kinds, listFilter, sortBy, desc, startIndex, limit))
+		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentID, nil, kinds, listFilter, sortBy, desc, startIndex, limit))
 		if err != nil {
 			writeCatalogError(w, err)
 			return
@@ -484,7 +412,7 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		a.writePagedItems(w, r, access, items, total, startIndex, fields)
 		return
 	}
-	items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, kinds, listFilter, sortBy, desc, startIndex, limit))
+	items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, nil, kinds, listFilter, sortBy, desc, startIndex, limit))
 	if err != nil {
 		writeCatalogError(w, err)
 		return

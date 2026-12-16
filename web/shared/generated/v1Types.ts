@@ -989,7 +989,7 @@ export interface V1Operations {
     pathParams: {
       itemId: number;
     };
-    requestBody: WatchedRequest;
+    requestBody?: WatchedRequest;
     responses: {
       200: PlaystateResponse;
     };
@@ -1001,7 +1001,7 @@ export interface V1Operations {
     pathParams: {
       itemId: number;
     };
-    requestBody: FavoriteRequest;
+    requestBody?: FavoriteRequest;
     responses: {
       200: PlaystateResponse;
     };

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 )
@@ -17,6 +18,9 @@ const (
 	maxPgsSubtitleUploadBytes  = 10 << 20 // 10 MiB raw Blu-ray PGS (.sup)
 	maxSubtitleRequestBytes    = 16 << 20 // 16 MiB JSON wrapper for base64 payload
 )
+
+// ManualMarkerKind enumerates editable marker kinds for manual calibration.
+type ManualMarkerKind string
 
 // ExternalSubtitleUpload carries validated admin-uploaded external subtitle data.
 type ExternalSubtitleUpload struct {
@@ -38,11 +42,11 @@ type MediaCurator interface {
 
 // UpsertMarkerRequest defines the JSON payload for PUT /api/v1/items/{itemId}/markers.
 type UpsertMarkerRequest struct {
-	AssetID int64  `json:"asset_id,omitempty"`
-	Kind    string `json:"kind"`
-	StartMS int64  `json:"start_ms"`
-	EndMS   int64  `json:"end_ms"`
-	Title   string `json:"title,omitempty"`
+	AssetID int64            `json:"asset_id,omitempty"`
+	Kind    ManualMarkerKind `json:"kind"`
+	StartMS int64            `json:"start_ms"`
+	EndMS   int64            `json:"end_ms"`
+	Title   string           `json:"title,omitempty"`
 }
 
 // UploadExternalSubtitleRequest defines the JSON payload for POST /api/v1/items/{itemId}/subtitles.
@@ -56,42 +60,31 @@ type UploadExternalSubtitleRequest struct {
 	ContentBase64 string `json:"content_base64"`
 }
 
-func (h *Handler) handleUpsertMarker(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleUpsertMarker(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req UpsertMarkerRequest) (catalog.MediaMarker, error) {
 	if h.catalog == nil || h.curator == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "curation service unavailable")
-		return
+		return catalog.MediaMarker{}, httpedge.ServiceUnavailable("curation service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		return
+		return catalog.MediaMarker{}, httpedge.BadRequest("invalid itemId")
 	}
-	var req UpsertMarkerRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid marker payload")
-		return
-	}
-	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	kind := strings.ToLower(strings.TrimSpace(string(req.Kind)))
 	switch kind {
 	case "intro", "credits", "recap":
 	default:
-		writeError(w, http.StatusBadRequest, "invalid_request", "kind must be intro, credits, or recap")
-		return
+		return catalog.MediaMarker{}, httpedge.BadRequest("kind must be intro, credits, or recap")
 	}
 	if req.StartMS < 0 || req.EndMS <= req.StartMS {
-		writeError(w, http.StatusBadRequest, "invalid_request", "end_ms must be greater than start_ms (>= 0)")
-		return
+		return catalog.MediaMarker{}, httpedge.BadRequest("end_ms must be greater than start_ms (>= 0)")
 	}
 
 	detail, err := h.catalog.GetDetailStatic(r.Context(), userAccessFromPrincipal(principal), itemID)
 	if err != nil {
-		writeCatalogError(w, err)
-		return
+		return catalog.MediaMarker{}, err
 	}
 	asset, found := selectDownloadAsset(detail, 0, req.AssetID)
 	if !found {
-		writeError(w, http.StatusNotFound, "not_found", "no media asset found for item")
-		return
+		return catalog.MediaMarker{}, httpedge.NotFound("no media asset found for item")
 	}
 
 	saved, err := h.curator.UpsertManualMarker(r.Context(), detail.ID, detail.LibraryID, asset.ID, catalog.MediaMarker{
@@ -103,96 +96,82 @@ func (h *Handler) handleUpsertMarker(w http.ResponseWriter, r *http.Request, pri
 		Source:  "manual",
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to save manual marker")
-		return
+		return catalog.MediaMarker{}, httpedge.InternalError("failed to save manual marker")
 	}
-	writeJSON(w, http.StatusOK, saved)
+	return saved, nil
 }
 
-func (h *Handler) handleDeleteMarker(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleDeleteMarker(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (httpedge.NoBody, error) {
 	if h.catalog == nil || h.curator == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "curation service unavailable")
-		return
+		return httpedge.NoBody{}, httpedge.ServiceUnavailable("curation service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid itemId")
 	}
 	kind := strings.ToLower(strings.TrimSpace(r.PathValue("kind")))
 	switch kind {
 	case "intro", "credits", "recap":
 	default:
-		writeError(w, http.StatusBadRequest, "invalid_request", "kind must be intro, credits, or recap")
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("kind must be intro, credits, or recap")
 	}
 
 	var requestedAssetID int64
 	if raw := strings.TrimSpace(r.URL.Query().Get("asset_id")); raw != "" {
-		id, valid := parsePositiveID(raw)
+		id, valid := httpedge.ParsePositiveID(raw)
 		if !valid {
-			writeError(w, http.StatusBadRequest, "invalid_request", "invalid asset_id parameter")
-			return
+			return httpedge.NoBody{}, httpedge.BadRequest("invalid asset_id parameter")
 		}
 		requestedAssetID = id
 	}
 
 	detail, err := h.catalog.GetDetailStatic(r.Context(), userAccessFromPrincipal(principal), itemID)
 	if err != nil {
-		writeCatalogError(w, err)
-		return
+		return httpedge.NoBody{}, err
 	}
 	asset, found := selectDownloadAsset(detail, 0, requestedAssetID)
 	if !found {
-		writeError(w, http.StatusNotFound, "not_found", "no media asset found for item")
-		return
+		return httpedge.NoBody{}, httpedge.NotFound("no media asset found for item")
 	}
 
 	if err := h.curator.DeleteMarker(r.Context(), detail.ID, detail.LibraryID, asset.ID, kind); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete marker")
-		return
+		return httpedge.NoBody{}, httpedge.InternalError("failed to delete marker")
 	}
-	w.WriteHeader(http.StatusNoContent)
+	return httpedge.NoBody{}, nil
 }
 
-func (h *Handler) handleUploadExternalSubtitle(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleUploadExternalSubtitle(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (catalog.MediaStream, error) {
 	if h.catalog == nil || h.curator == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "curation service unavailable")
-		return
+		return catalog.MediaStream{}, httpedge.ServiceUnavailable("curation service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		return
+		return catalog.MediaStream{}, httpedge.BadRequest("invalid itemId")
 	}
 
+	// Custom 16 MiB body cap for base64-encoded PGS subtitle uploads.
 	limited := http.MaxBytesReader(w, r.Body, maxSubtitleRequestBytes)
 	bodyBytes, err := io.ReadAll(limited)
 	if err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "subtitle upload payload too large")
-		return
+		return catalog.MediaStream{}, httpedge.NewError(http.StatusRequestEntityTooLarge, "payload_too_large", "subtitle upload payload too large")
 	}
 	var req UploadExternalSubtitleRequest
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid subtitle upload JSON payload")
-		return
+		return catalog.MediaStream{}, httpedge.BadRequest("invalid subtitle upload JSON payload")
 	}
 
 	codec, ok := normalizeSubtitleUploadCodec(req.Codec)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "unsupported subtitle codec (supported: srt, vtt, ass, ssa, pgs, sup)")
-		return
+		return catalog.MediaStream{}, httpedge.BadRequest("unsupported subtitle codec (supported: srt, vtt, ass, ssa, pgs, sup)")
 	}
 
 	rawBase64 := strings.TrimSpace(req.ContentBase64)
 	if rawBase64 == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "content_base64 is required")
-		return
+		return catalog.MediaStream{}, httpedge.BadRequest("content_base64 is required")
 	}
 	data, err := base64.StdEncoding.DecodeString(rawBase64)
 	if err != nil || len(data) == 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "content_base64 must be valid non-empty base64")
-		return
+		return catalog.MediaStream{}, httpedge.BadRequest("content_base64 must be valid non-empty base64")
 	}
 
 	maxSize := maxTextSubtitleUploadBytes
@@ -200,19 +179,16 @@ func (h *Handler) handleUploadExternalSubtitle(w http.ResponseWriter, r *http.Re
 		maxSize = maxPgsSubtitleUploadBytes
 	}
 	if len(data) > maxSize {
-		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "subtitle file exceeds maximum allowed size")
-		return
+		return catalog.MediaStream{}, httpedge.NewError(http.StatusRequestEntityTooLarge, "payload_too_large", "subtitle file exceeds maximum allowed size")
 	}
 
 	detail, err := h.catalog.GetDetailStatic(r.Context(), userAccessFromPrincipal(principal), itemID)
 	if err != nil {
-		writeCatalogError(w, err)
-		return
+		return catalog.MediaStream{}, err
 	}
 	asset, found := selectDownloadAsset(detail, 0, req.AssetID)
 	if !found {
-		writeError(w, http.StatusNotFound, "not_found", "no media asset found for item")
-		return
+		return catalog.MediaStream{}, httpedge.NotFound("no media asset found for item")
 	}
 
 	stream, err := h.curator.AddExternalSubtitle(r.Context(), detail.ID, detail.LibraryID, asset.ID, ExternalSubtitleUpload{
@@ -224,10 +200,9 @@ func (h *Handler) handleUploadExternalSubtitle(w http.ResponseWriter, r *http.Re
 		Data:      data,
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to store external subtitle")
-		return
+		return catalog.MediaStream{}, httpedge.InternalError("failed to store external subtitle")
 	}
-	writeJSON(w, http.StatusCreated, stream)
+	return stream, nil
 }
 
 func normalizeSubtitleUploadCodec(raw string) (string, bool) {

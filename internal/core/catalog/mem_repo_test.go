@@ -153,12 +153,29 @@ func (r *memRepo) QueryLongTail(_ context.Context, access UserAccess, filter Lon
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	states := r.userStates[access.UserID]
+	var idSet map[int64]struct{}
+	if len(filter.IDs) > 0 {
+		idSet = make(map[int64]struct{}, len(filter.IDs))
+		for _, id := range filter.IDs {
+			if id > 0 {
+				idSet[id] = struct{}{}
+			}
+		}
+		if len(idSet) == 0 {
+			return nil, 0, nil
+		}
+	}
 	var matched []ItemSummary
 	for libID, items := range r.itemsByLib {
 		if !access.AllowsLibrary(libID) {
 			continue
 		}
 		for _, it := range items {
+			if idSet != nil {
+				if _, ok := idSet[it.ID]; !ok {
+					continue
+				}
+			}
 			if !access.AllowsItem(&it) {
 				continue
 			}

@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/moooyo/goby/internal/core/identity"
 )
 
 func TestExtractBearerToken(t *testing.T) {
@@ -86,6 +88,114 @@ func TestParsePositiveID(t *testing.T) {
 	for _, bad := range []string{"", "0", "-5", "abc"} {
 		if id, ok := ParsePositiveID(bad); ok || id != 0 {
 			t.Fatalf("ParsePositiveID(%q) = (%d, %v), want (0, false)", bad, id, ok)
+		}
+	}
+}
+
+func TestDeclarativeAuditedAndErrorMapper(t *testing.T) {
+	reg := NewRegistry(APIInfo{Title: "Test", Version: "1.0.0"})
+	reg.SetAuthenticator(Authenticator{MetricsToken: "static-metrics-tok", WebhookToken: "static-hook-tok"})
+
+	sentinelErr := errors.New("sentinel domain conflict")
+	reg.SetErrorMapper(func(w http.ResponseWriter, err error) (int, bool) {
+		if errors.Is(err, sentinelErr) {
+			WriteError(w, http.StatusConflict, "domain_conflict", "conflict mapped")
+			return http.StatusConflict, true
+		}
+		return 0, false
+	})
+
+	type auditRec struct {
+		action, target string
+		status         int
+	}
+	var audits []auditRec
+	reg.SetAuditor(func(_ http.ResponseWriter, _ *http.Request, _ identity.Principal, action, target string, status int) {
+		audits = append(audits, auditRec{action: action, target: target, status: status})
+	})
+
+	type mutReq struct {
+		Name string `json:"name"`
+	}
+	type mutResp struct {
+		OK bool `json:"ok"`
+	}
+
+	HandleAudited(reg, OpMeta{
+		OperationID:        "mutateWebhook",
+		Method:             http.MethodPost,
+		Path:               "/hooks/test",
+		Auth:               AuthAdminOrWebhookToken,
+		AuditAction:        "hook.mutate",
+		DecodeErrorMessage: "bad hook body",
+		SuccessStatus:      http.StatusAccepted,
+	}, func(_ http.ResponseWriter, _ *http.Request, _ identity.Principal, req mutReq, audit *AuditScope) (mutResp, error) {
+		audit.SetTarget("name:" + req.Name)
+		if req.Name == "conflict" {
+			return mutResp{}, sentinelErr
+		}
+		if req.Name == "rate" {
+			return mutResp{}, NewError(http.StatusTooManyRequests, "rate_limited", "slow down").WithHeader("Retry-After", "7")
+		}
+		return mutResp{OK: true}, nil
+	})
+
+	// 1. Missing token fails auth middleware (no Identity service -> 503).
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/hooks/test", strings.NewReader(`{"name":"ok"}`))
+	reg.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing webhook token status=%d, want 503", rec.Code)
+	}
+
+	// 2. Invalid JSON body returns 400 with custom message and emits audit.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/hooks/test", strings.NewReader(`{broken`))
+	req.Header.Set("X-Webhook-Token", "static-hook-tok")
+	reg.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "bad hook body") {
+		t.Fatalf("bad JSON status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Domain error mapped via ErrorMapper and audited with target.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/hooks/test", strings.NewReader(`{"name":"conflict"}`))
+	req.Header.Set("X-Webhook-Token", "static-hook-tok")
+	reg.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "domain_conflict") {
+		t.Fatalf("mapped conflict status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. APIError with custom header.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/hooks/test", strings.NewReader(`{"name":"rate"}`))
+	req.Header.Set("X-Webhook-Token", "static-hook-tok")
+	reg.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "7" {
+		t.Fatalf("APIError status=%d retry=%q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+
+	// 5. Success emits 202 and audits target.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/hooks/test", strings.NewReader(`{"name":"good"}`))
+	req.Header.Set("X-Webhook-Token", "static-hook-tok")
+	reg.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("success status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	wantAudits := []auditRec{
+		{action: "hook.mutate", target: "", status: http.StatusBadRequest},
+		{action: "hook.mutate", target: "name:conflict", status: http.StatusConflict},
+		{action: "hook.mutate", target: "name:rate", status: http.StatusTooManyRequests},
+		{action: "hook.mutate", target: "name:good", status: http.StatusAccepted},
+	}
+	if len(audits) != len(wantAudits) {
+		t.Fatalf("audits = %+v, want %+v", audits, wantAudits)
+	}
+	for i := range wantAudits {
+		if audits[i] != wantAudits[i] {
+			t.Errorf("audit[%d] = %+v, want %+v", i, audits[i], wantAudits[i])
 		}
 	}
 }

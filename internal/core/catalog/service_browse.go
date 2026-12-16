@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -82,6 +83,190 @@ func (s *Service) SeriesDrillDown(ctx context.Context, access UserAccess, series
 	}
 	s.overlayWriteThroughList(access.UserID, items)
 	return items, nil
+}
+
+// SeriesEpisodes returns episodes of seriesID (optionally scoped to seasonID when > 0),
+// executing a single PostgreSQL 17 query on *PGRepository and falling back to
+// SeriesDrillDown fan-out on minimal in-memory test repositories.
+func (s *Service) SeriesEpisodes(ctx context.Context, access UserAccess, seriesID, seasonID int64) ([]ItemSummary, error) {
+	if seriesID <= 0 || s.repo == nil {
+		return nil, ErrNotFound
+	}
+	if seasonID > 0 {
+		return s.SeriesDrillDown(ctx, access, seriesID, seasonID)
+	}
+	if epRepo, ok := s.repo.(interface {
+		QuerySeriesEpisodes(context.Context, UserAccess, int64) ([]ItemSummary, error)
+	}); ok {
+		items, err := epRepo.QuerySeriesEpisodes(ctx, access, seriesID)
+		if err != nil {
+			return nil, err
+		}
+		s.overlayWriteThroughList(access.UserID, items)
+		return items, nil
+	}
+	children, err := s.SeriesDrillDown(ctx, access, seriesID, 0)
+	if err != nil {
+		return nil, err
+	}
+	episodes := make([]ItemSummary, 0, len(children))
+	for _, ch := range children {
+		switch ch.Kind {
+		case KindEpisode:
+			episodes = append(episodes, ch)
+		case KindSeason:
+			seasonEps, err := s.SeriesDrillDown(ctx, access, seriesID, ch.ID)
+			if err != nil {
+				continue
+			}
+			episodes = append(episodes, seasonEps...)
+		}
+	}
+	return episodes, nil
+}
+
+// GetItemSummaries hydrates a batch of compact ItemSummary values in a single
+// repository round-trip when supported, enforcing UserAccess RBAC and overlaying
+// live write-through UserState. Unauthorized or missing IDs are omitted.
+func (s *Service) GetItemSummaries(ctx context.Context, access UserAccess, itemIDs []int64) (map[int64]ItemSummary, error) {
+	out := make(map[int64]ItemSummary)
+	if s == nil || s.repo == nil || len(itemIDs) == 0 {
+		return out, nil
+	}
+	if batchRepo, ok := s.repo.(interface {
+		QueryItemSummaries(context.Context, UserAccess, []int64) (map[int64]ItemSummary, error)
+	}); ok {
+		loaded, err := batchRepo.QueryItemSummaries(ctx, access, itemIDs)
+		if err != nil {
+			return nil, err
+		}
+		for id, it := range loaded {
+			if !access.AllowsItem(&it) {
+				continue
+			}
+			s.overlayWriteThroughItem(access.UserID, &it)
+			out[id] = it
+		}
+		return out, nil
+	}
+	seen := make(map[int64]struct{}, len(itemIDs))
+	for _, id := range itemIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if sum, err := s.GetItemSummary(ctx, access, id); err == nil {
+			out[id] = sum
+		}
+	}
+	return out, nil
+}
+
+// ListFacets computes distinct genres, tags, and release years scoped to libraryID
+// (or all authorized libraries when libraryID == 0) and optional item kinds.
+// Production *PGRepository executes this in a single PostgreSQL 17 query.
+func (s *Service) ListFacets(ctx context.Context, access UserAccess, libraryID int64, kinds []ItemKind) (CatalogFacets, error) {
+	empty := CatalogFacets{
+		Genres: []string{},
+		Tags:   []string{},
+		Years:  []int{},
+	}
+	if s == nil || s.repo == nil {
+		return empty, nil
+	}
+	if libraryID > 0 && !access.AllowsLibrary(libraryID) {
+		return empty, ErrForbidden
+	}
+
+	var libIDs []int64
+	if libraryID > 0 {
+		libIDs = []int64{libraryID}
+	} else {
+		var buf [16]int64
+		var err error
+		libIDs, err = s.collectAllowedLibIDsPG(ctx, access, buf[:0])
+		if err != nil {
+			return empty, err
+		}
+	}
+	if len(libIDs) == 0 {
+		return empty, nil
+	}
+
+	if facetRepo, ok := s.repo.(interface {
+		QueryFacets(context.Context, UserAccess, []int64, []ItemKind) (CatalogFacets, error)
+	}); ok {
+		return facetRepo.QueryFacets(ctx, access, libIDs, kinds)
+	}
+
+	// Fallback for minimal in-memory test repositories.
+	var (
+		rawGenres []string
+		rawTags   []string
+		yearSet   = make(map[int]struct{})
+	)
+	if libraryID == 0 && len(kinds) == 0 {
+		if ents, _, err := s.ListEntities(ctx, access, "genre", 1000, 0); err == nil {
+			for _, ent := range ents {
+				rawGenres = append(rawGenres, ent.Name)
+			}
+		}
+	}
+	needDetailGenres := len(rawGenres) == 0
+	var singleKind ItemKind
+	if len(kinds) == 1 {
+		singleKind = kinds[0]
+	}
+	for _, libID := range libIDs {
+		const chunkSize = 256
+		for off := 0; ; off += chunkSize {
+			chunk, libTotal, err := s.BrowseLibrary(ctx, access, libID, singleKind, SortBySortTitle, false, off, chunkSize)
+			if err != nil || len(chunk) == 0 {
+				break
+			}
+			var ids []int64
+			for _, it := range chunk {
+				if len(kinds) > 1 && !slices.Contains(kinds, it.Kind) {
+					continue
+				}
+				if it.ReleaseYear > 0 {
+					yearSet[int(it.ReleaseYear)] = struct{}{}
+				}
+				rawTags = append(rawTags, it.Tags...)
+				if needDetailGenres {
+					ids = append(ids, it.ID)
+				}
+			}
+			if needDetailGenres && len(ids) > 0 {
+				if details, dErr := s.GetDetails(ctx, access, ids); dErr == nil {
+					for _, det := range details {
+						rawGenres = append(rawGenres, det.Genres...)
+						for _, ec := range det.Entities {
+							if strings.EqualFold(ec.Kind, "genre") {
+								rawGenres = append(rawGenres, ec.Name)
+							}
+						}
+					}
+				}
+			}
+			if off+len(chunk) >= libTotal {
+				break
+			}
+		}
+	}
+	years := make([]int, 0, len(yearSet))
+	for y := range yearSet {
+		years = append(years, y)
+	}
+	slices.SortFunc(years, func(a, b int) int { return cmp.Compare(b, a) })
+	return CatalogFacets{
+		Genres: dedupSortStringsCI(rawGenres),
+		Tags:   dedupSortStringsCI(rawTags),
+		Years:  years,
+	}, nil
 }
 
 // GetItemStaticSummary includes logical duration but never a viewer overlay.

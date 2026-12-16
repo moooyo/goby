@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
 	"github.com/moooyo/goby/internal/core/identity"
 )
@@ -94,44 +94,37 @@ type MediaDiagnosticsAdmin interface {
 	ReimportItemSidecars(ctx context.Context, itemID int64) (ReimportSidecarsResponse, error)
 }
 
-func (h *Handler) handleMediaDiagnostics(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleMediaDiagnostics(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (MediaDiagnosticsReport, error) {
 	if h.mediaDiagnostics == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "media diagnostics unavailable")
-		return
+		return MediaDiagnosticsReport{}, httpedge.ServiceUnavailable("media diagnostics unavailable")
 	}
 
 	q := r.URL.Query()
 
 	var libraryID int64
 	if rawLib := strings.TrimSpace(q.Get("library_id")); rawLib != "" {
-		parsed, ok := parsePositiveID(rawLib)
+		parsed, ok := httpedge.ParsePositiveID(rawLib)
 		if !ok {
-			writeError(w, http.StatusBadRequest, "invalid_request", "library_id must be a positive integer")
-			return
+			return MediaDiagnosticsReport{}, httpedge.BadRequest("library_id must be a positive integer")
 		}
 		libraryID = parsed
 	}
 
 	category, ok := diagnostics.NormalizeDiagnosticsCategory(q.Get("category"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request",
-			"category must be one of unmatched|missing_artwork|probe_failed|probe_pending|missing_files|duplicates")
-		return
+		return MediaDiagnosticsReport{}, httpedge.BadRequest("category must be one of unmatched|missing_artwork|probe_failed|probe_pending|missing_files|duplicates")
 	}
 
 	kind, ok := diagnostics.NormalizeDiagnosticsKind(q.Get("kind"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request",
-			"kind must be one of movie|series|season|episode|album|track|other")
-		return
+		return MediaDiagnosticsReport{}, httpedge.BadRequest("kind must be one of movie|series|season|episode|album|track|other")
 	}
 
 	limit := defaultMediaDiagnosticsLimit
 	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
 		parsed, err := strconv.Atoi(rawLimit)
 		if err != nil || parsed <= 0 {
-			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
-			return
+			return MediaDiagnosticsReport{}, httpedge.BadRequest("limit must be a positive integer")
 		}
 		limit = parsed
 	}
@@ -143,8 +136,7 @@ func (h *Handler) handleMediaDiagnostics(w http.ResponseWriter, r *http.Request,
 	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
 		parsed, err := strconv.Atoi(rawOffset)
 		if err != nil || parsed < 0 {
-			writeError(w, http.StatusBadRequest, "invalid_request", "offset must be a non-negative integer")
-			return
+			return MediaDiagnosticsReport{}, httpedge.BadRequest("offset must be a non-negative integer")
 		}
 		offset = parsed
 	}
@@ -158,8 +150,7 @@ func (h *Handler) handleMediaDiagnostics(w http.ResponseWriter, r *http.Request,
 		Offset:    offset,
 	})
 	if err != nil {
-		writeMediaDiagnosticsError(w, err, "failed to query media diagnostics")
-		return
+		return MediaDiagnosticsReport{}, err
 	}
 
 	if report.Category == "" {
@@ -184,55 +175,30 @@ func (h *Handler) handleMediaDiagnostics(w http.ResponseWriter, r *http.Request,
 			report.Duplicates[i].Items = []MediaDuplicateItem{}
 		}
 	}
-
-	writeJSON(w, http.StatusOK, report)
+	return report, nil
 }
 
-func (h *Handler) handleReprobeAsset(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleReprobeAsset(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (ReprobeAssetResponse, error) {
 	if h.mediaDiagnostics == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "media diagnostics unavailable")
-		h.audit(w, r, principal, "asset.reprobe", "", http.StatusServiceUnavailable)
-		return
+		return ReprobeAssetResponse{}, httpedge.ServiceUnavailable("media diagnostics unavailable")
 	}
-	assetID, ok := parsePositiveID(r.PathValue("assetId"))
+	assetID, ok := httpedge.ParsePositiveID(r.PathValue("assetId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid assetId")
-		h.audit(w, r, principal, "asset.reprobe", "", http.StatusBadRequest)
-		return
+		return ReprobeAssetResponse{}, httpedge.BadRequest("invalid assetId")
 	}
-	target := fmt.Sprintf("asset:%d", assetID)
-
-	resp, err := h.mediaDiagnostics.ReprobeAsset(r.Context(), assetID)
-	if err != nil {
-		status := writeMediaDiagnosticsError(w, err, "failed to enqueue asset reprobe")
-		h.audit(w, r, principal, "asset.reprobe", target, status)
-		return
-	}
-
-	writeJSON(w, http.StatusAccepted, resp)
-	h.audit(w, r, principal, "asset.reprobe", target, http.StatusAccepted)
+	audit.SetTarget(fmt.Sprintf("asset:%d", assetID))
+	return h.mediaDiagnostics.ReprobeAsset(r.Context(), assetID)
 }
 
-func (h *Handler) handleReprobeLibrary(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleReprobeLibrary(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req ReprobeLibraryRequest, audit *httpedge.AuditScope) (ReprobeLibraryResponse, error) {
 	if h.mediaDiagnostics == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "media diagnostics unavailable")
-		h.audit(w, r, principal, "library.reprobe", "", http.StatusServiceUnavailable)
-		return
+		return ReprobeLibraryResponse{}, httpedge.ServiceUnavailable("media diagnostics unavailable")
 	}
-	libraryID, ok := parsePositiveID(r.PathValue("libraryId"))
+	libraryID, ok := httpedge.ParsePositiveID(r.PathValue("libraryId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid libraryId")
-		h.audit(w, r, principal, "library.reprobe", "", http.StatusBadRequest)
-		return
+		return ReprobeLibraryResponse{}, httpedge.BadRequest("invalid libraryId")
 	}
-	target := fmt.Sprintf("library:%d", libraryID)
-
-	var req ReprobeLibraryRequest
-	if err := decodeJSONBody(w, r, &req, true); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid library reprobe payload")
-		h.audit(w, r, principal, "library.reprobe", target, http.StatusBadRequest)
-		return
-	}
+	audit.SetTarget(fmt.Sprintf("library:%d", libraryID))
 
 	rawScope := strings.TrimSpace(req.Scope)
 	if rawScope == "" {
@@ -240,24 +206,18 @@ func (h *Handler) handleReprobeLibrary(w http.ResponseWriter, r *http.Request, p
 	}
 	scope, ok := diagnostics.NormalizeReprobeScope(rawScope)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "scope must be one of failed|pending|all")
-		h.audit(w, r, principal, "library.reprobe", target, http.StatusBadRequest)
-		return
+		return ReprobeLibraryResponse{}, httpedge.BadRequest("scope must be one of failed|pending|all")
 	}
 
 	limit := req.Limit
 	if limit < 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
-		h.audit(w, r, principal, "library.reprobe", target, http.StatusBadRequest)
-		return
+		return ReprobeLibraryResponse{}, httpedge.BadRequest("limit must be a positive integer")
 	}
 	if limit == 0 {
 		if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
 			parsed, err := strconv.Atoi(rawLimit)
 			if err != nil || parsed <= 0 {
-				writeError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
-				h.audit(w, r, principal, "library.reprobe", target, http.StatusBadRequest)
-				return
+				return ReprobeLibraryResponse{}, httpedge.BadRequest("limit must be a positive integer")
 			}
 			limit = parsed
 		} else {
@@ -268,77 +228,29 @@ func (h *Handler) handleReprobeLibrary(w http.ResponseWriter, r *http.Request, p
 		limit = maxReprobeLibraryLimit
 	}
 
-	resp, err := h.mediaDiagnostics.ReprobeLibrary(r.Context(), libraryID, scope, limit)
-	if err != nil {
-		status := writeMediaDiagnosticsError(w, err, "failed to enqueue library reprobe")
-		h.audit(w, r, principal, "library.reprobe", target, status)
-		return
-	}
-
-	writeJSON(w, http.StatusAccepted, resp)
-	h.audit(w, r, principal, "library.reprobe", target, http.StatusAccepted)
+	return h.mediaDiagnostics.ReprobeLibrary(r.Context(), libraryID, scope, limit)
 }
 
-func (h *Handler) handleRescrapeItem(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleRescrapeItem(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (RescrapeItemResponse, error) {
 	if h.mediaDiagnostics == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "media diagnostics unavailable")
-		h.audit(w, r, principal, "item.rescrape", "", http.StatusServiceUnavailable)
-		return
+		return RescrapeItemResponse{}, httpedge.ServiceUnavailable("media diagnostics unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		h.audit(w, r, principal, "item.rescrape", "", http.StatusBadRequest)
-		return
+		return RescrapeItemResponse{}, httpedge.BadRequest("invalid itemId")
 	}
-	target := fmt.Sprintf("item:%d", itemID)
-
-	resp, err := h.mediaDiagnostics.RescrapeItem(r.Context(), itemID)
-	if err != nil {
-		status := writeMediaDiagnosticsError(w, err, "failed to enqueue item rescrape")
-		h.audit(w, r, principal, "item.rescrape", target, status)
-		return
-	}
-
-	writeJSON(w, http.StatusAccepted, resp)
-	h.audit(w, r, principal, "item.rescrape", target, http.StatusAccepted)
+	audit.SetTarget(fmt.Sprintf("item:%d", itemID))
+	return h.mediaDiagnostics.RescrapeItem(r.Context(), itemID)
 }
 
-func (h *Handler) handleReimportItemSidecars(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleReimportItemSidecars(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (ReimportSidecarsResponse, error) {
 	if h.mediaDiagnostics == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "media diagnostics unavailable")
-		h.audit(w, r, principal, "item.reimport_sidecars", "", http.StatusServiceUnavailable)
-		return
+		return ReimportSidecarsResponse{}, httpedge.ServiceUnavailable("media diagnostics unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		h.audit(w, r, principal, "item.reimport_sidecars", "", http.StatusBadRequest)
-		return
+		return ReimportSidecarsResponse{}, httpedge.BadRequest("invalid itemId")
 	}
-	target := fmt.Sprintf("item:%d", itemID)
-
-	resp, err := h.mediaDiagnostics.ReimportItemSidecars(r.Context(), itemID)
-	if err != nil {
-		status := writeMediaDiagnosticsError(w, err, "failed to enqueue local sidecar re-import")
-		h.audit(w, r, principal, "item.reimport_sidecars", target, status)
-		return
-	}
-
-	writeJSON(w, http.StatusAccepted, resp)
-	h.audit(w, r, principal, "item.reimport_sidecars", target, http.StatusAccepted)
-}
-
-func writeMediaDiagnosticsError(w http.ResponseWriter, err error, fallbackMsg string) int {
-	switch {
-	case errors.Is(err, ErrDiagnosticTargetNotFound), errors.Is(err, catalog.ErrNotFound):
-		writeError(w, http.StatusNotFound, "not_found", "requested media diagnostic target not found")
-		return http.StatusNotFound
-	case errors.Is(err, ErrInvalidMediaDiagnosticsRequest), errors.Is(err, diagnostics.ErrInvalidDiagnosticsFilter):
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-		return http.StatusBadRequest
-	default:
-		writeError(w, http.StatusInternalServerError, "internal_error", fallbackMsg)
-		return http.StatusInternalServerError
-	}
+	audit.SetTarget(fmt.Sprintf("item:%d", itemID))
+	return h.mediaDiagnostics.ReimportItemSidecars(r.Context(), itemID)
 }

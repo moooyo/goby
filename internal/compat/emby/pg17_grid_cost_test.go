@@ -1,4 +1,4 @@
-package main
+package emby_test
 
 import (
 	"context"
@@ -20,6 +20,7 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 // TestPG17GridCost resets a disposable database. It checks the exact order,
@@ -50,7 +51,7 @@ func TestPG17GridCost(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
 	defer cancel()
-	pool := resetCleanRoomDB(t, ctx, requirePG17TestURL(t))
+	pool := testutil.ResetCleanRoomDB(t, ctx, testutil.RequirePG17TestURL(t))
 	defer pool.Close()
 	const workers = 32
 	var sessions [workers]string
@@ -74,7 +75,7 @@ func TestPG17GridCost(t *testing.T) {
 	exec(`INSERT INTO user_item_state(user_id,item_id,favorite,watched,position_ms) SELECT u,i,true,false,u*1000 FROM generate_series(1,$1::int) u CROSS JOIN unnest($2::bigint[]) i WHERE (u+i)%7=0`, workers, front)
 	for i := range sessions {
 		sessions[i] = rand.Text()
-		exec(`INSERT INTO auth_sessions(user_id,device_id,token_hash,protocol,expires_at) VALUES ($1,$2,$3,'emby',now()+interval '1 day')`, i+1, fmt.Sprint(i), sha256Bytes([]byte(sessions[i])))
+		exec(`INSERT INTO auth_sessions(user_id,device_id,token_hash,protocol,expires_at) VALUES ($1,$2,$3,'emby',now()+interval '1 day')`, i+1, fmt.Sprint(i), testutil.SHA256Bytes([]byte(sessions[i])))
 	}
 	exec(`ANALYZE users, catalog_items, user_item_state, user_library_grants`)
 	repo := catalog.NewPGRepository(pool)
@@ -96,7 +97,7 @@ func TestPG17GridCost(t *testing.T) {
 		if size >= 500000 {
 			attempts = 12
 		}
-		end := benchCPUPhase(t, label+"-"+phase)
+		end := testutil.BenchCPUPhase(t, label+"-"+phase)
 		now := time.Now()
 		for j := range attempts {
 			var offset int
@@ -182,7 +183,7 @@ func TestPG17GridCost(t *testing.T) {
 	}
 	lats := make([]int64, workers*attempts)
 	var wg sync.WaitGroup
-	end := benchCPUPhase(t, label+"-http")
+	end := testutil.BenchCPUPhase(t, label+"-http")
 	now := time.Now()
 	for w := range workers {
 		wg.Go(func() {

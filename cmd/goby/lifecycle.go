@@ -53,7 +53,7 @@ func (g *lifecycleGroup) Start(ctx context.Context) error {
 	g.mu.Lock()
 	if g.closed {
 		g.mu.Unlock()
-		return errors.New("goby-next: node already closed")
+		return errors.New("goby: node already closed")
 	}
 	if g.started {
 		g.mu.Unlock()
@@ -75,7 +75,7 @@ func (g *lifecycleGroup) Start(ctx context.Context) error {
 					_ = rh.close(rollbackCtx)
 				}
 			}
-			return fmt.Errorf("goby-next: start %s: %w", h.name, err)
+			return fmt.Errorf("goby: start %s: %w", h.name, err)
 		}
 		startedIdx = append(startedIdx, i)
 	}

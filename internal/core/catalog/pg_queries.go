@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -86,7 +87,8 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 }
 
 func isDynamicLongTailQuery(access UserAccess, filter LongTailFilter) bool {
-	return len(filter.Genres) > 0 ||
+	return len(filter.IDs) > 0 ||
+		len(filter.Genres) > 0 ||
 		len(filter.Tags) > 0 ||
 		filter.EntityID > 0 ||
 		len(filter.Years) > 0 ||
@@ -259,6 +261,24 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		conds = append(conds, "EXISTS (SELECT 1 FROM libraries l WHERE l.id = ci.library_id AND l.deleted_at IS NULL)")
 	}
 
+	var normIDs []int64
+	if len(filter.IDs) > 0 {
+		seen := make(map[int64]struct{}, len(filter.IDs))
+		for _, id := range filter.IDs {
+			if id <= 0 {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			normIDs = append(normIDs, id)
+		}
+		if len(normIDs) == 0 {
+			return "", nil, false
+		}
+	}
+
 	kinds := normalizeItemKindStrings(filter.Kinds)
 	if len(kinds) == 1 {
 		conds = append(conds, "ci.kind = "+addArg(kinds[0]))
@@ -272,7 +292,8 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 	normTags := normalizeBlockedTagsLower(filter.Tags)
 	prefix := strings.TrimSpace(filter.NameStartsWith)
 	codec := strings.TrimSpace(filter.Codec)
-	hasStaticFacet := len(normGenres) > 0 ||
+	hasStaticFacet := len(normIDs) > 0 ||
+		len(normGenres) > 0 ||
 		len(normTags) > 0 ||
 		filter.EntityID > 0 ||
 		len(filter.Years) > 0 ||
@@ -377,6 +398,9 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 	if len(blockedTags) > 0 {
 		p := addArg(blockedTags)
 		conds = append(conds, blockedTagsNotMatchSQL("ci.tags", p))
+	}
+	if len(normIDs) > 0 {
+		conds = append(conds, fmt.Sprintf("ci.id = ANY(%s::bigint[])", addArg(normIDs)))
 	}
 	if len(normGenres) > 0 {
 		p := addArg(normGenres)
@@ -784,4 +808,286 @@ func buildItemSummaryRawSQL(includeRollup bool) string {
 	LEFT JOIN item_durations dur ON dur.item_id = ci.id
 	WHERE ci.id = $1 AND ci.deleted_at IS NULL
 `, watchedExpr, lastPlayedExpr, rollupCols, rollupJoin)
+}
+
+// QuerySeriesEpisodes returns all episodes of seriesID in canonical ordering
+// (group_num, item_num, id) in a single PostgreSQL 17 query, enforcing RBAC on
+// both the series and any intermediate season container.
+func (r *PGRepository) QuerySeriesEpisodes(
+	ctx context.Context,
+	access UserAccess,
+	seriesID int64,
+) ([]ItemSummary, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	if seriesID <= 0 {
+		return nil, ErrNotFound
+	}
+	series, err := r.loadItemSummaryRaw(ctx, access.UserID, seriesID)
+	if err != nil {
+		return nil, err
+	}
+	if series.Kind != KindSeries {
+		return nil, ErrNotFound
+	}
+	if !access.AllowsItem(&series) {
+		return nil, ErrForbidden
+	}
+
+	var args []any
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	userArg := addArg(access.UserID)
+	libArg := addArg(series.LibraryID)
+	seriesArg := addArg(seriesID)
+
+	conds := []string{
+		fmt.Sprintf("ci.library_id = %s", libArg),
+		"ci.deleted_at IS NULL",
+		"ci.kind = 'episode'",
+		fmt.Sprintf("(co.series_id = %s OR co.parent_id = %s)", seriesArg, seriesArg),
+	}
+	if access.MaxParentalRating != nil {
+		p := addArg(*access.MaxParentalRating)
+		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
+		conds = append(conds, fmt.Sprintf(
+			"NOT EXISTS (SELECT 1 FROM catalog_items sp WHERE sp.id = co.parent_id AND sp.kind = 'season' AND (sp.deleted_at IS NOT NULL OR (sp.parental_rating IS NOT NULL AND sp.parental_rating > %s)))",
+			p,
+		))
+	}
+	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
+		p := addArg(blockedTags)
+		conds = append(conds, blockedTagsNotMatchSQL("ci.tags", p))
+		conds = append(conds, fmt.Sprintf(
+			"NOT EXISTS (SELECT 1 FROM catalog_items sp WHERE sp.id = co.parent_id AND sp.kind = 'season' AND (sp.deleted_at IS NOT NULL OR NOT %s))",
+			blockedTagsNotMatchSQL("sp.tags", p),
+		))
+	}
+
+	selectSQL := fmt.Sprintf(`
+		WITH page AS (
+			SELECT ci.id, ROW_NUMBER() OVER (ORDER BY co.group_num ASC, co.item_num ASC, ci.id ASC) AS rn
+			FROM catalog_items ci
+			JOIN libraries l ON l.id = ci.library_id
+			JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+			WHERE %s
+		),
+		%s
+		%s`,
+		strings.Join(conds, " AND "), pageDurationsCTE,
+		buildPageItemWithUserTail(userArg, access.UserID > 0))
+
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: series episodes query: %w", err)
+	}
+	defer rows.Close()
+
+	var items []ItemSummary
+	for rows.Next() {
+		it, err := scanItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: scan series episode: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// QueryItemSummaries loads a batch of compact ItemSummary rows in a single
+// PostgreSQL 17 round-trip, filtering out deleted or RBAC-unauthorized items.
+func (r *PGRepository) QueryItemSummaries(
+	ctx context.Context,
+	access UserAccess,
+	itemIDs []int64,
+) (map[int64]ItemSummary, error) {
+	out := make(map[int64]ItemSummary)
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	if len(itemIDs) == 0 {
+		return out, nil
+	}
+	seen := make(map[int64]struct{}, len(itemIDs))
+	unique := make([]int64, 0, len(itemIDs))
+	for _, id := range itemIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	selectSQL := fmt.Sprintf(`
+		WITH page AS (
+			SELECT ci.id, ROW_NUMBER() OVER () AS rn
+			FROM catalog_items ci
+			JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
+			WHERE ci.id = ANY($2::bigint[])
+			  AND ci.deleted_at IS NULL
+		),
+		%s
+		%s`,
+		pageDurationsCTE,
+		buildPageItemWithUserTail("$1", access.UserID > 0))
+
+	rows, err := r.pool.Query(ctx, selectSQL, access.UserID, unique)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: batch item summaries: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		it, err := scanItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: scan batch item summary: %w", err)
+		}
+		if !access.AllowsItem(&it) {
+			continue
+		}
+		out[it.ID] = it
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// QueryFacets computes distinct genres, tags, and release years across the
+// authorized libraries and optional item kinds in a single PostgreSQL 17 query.
+func (r *PGRepository) QueryFacets(
+	ctx context.Context,
+	access UserAccess,
+	libraryIDs []int64,
+	kinds []ItemKind,
+) (CatalogFacets, error) {
+	empty := CatalogFacets{
+		Genres: []string{},
+		Tags:   []string{},
+		Years:  []int{},
+	}
+	if err := r.ensurePool(); err != nil {
+		return empty, err
+	}
+	if len(libraryIDs) == 0 {
+		return empty, nil
+	}
+
+	var args []any
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	conds := []string{
+		"ci.deleted_at IS NULL",
+		fmt.Sprintf("ci.library_id = ANY(%s::bigint[])", addArg(libraryIDs)),
+		"EXISTS (SELECT 1 FROM libraries l WHERE l.id = ci.library_id AND l.deleted_at IS NULL)",
+	}
+	if normKinds := normalizeItemKindStrings(kinds); len(normKinds) == 1 {
+		conds = append(conds, "ci.kind = "+addArg(normKinds[0]))
+	} else if len(normKinds) > 1 {
+		conds = append(conds, fmt.Sprintf("ci.kind = ANY(%s::text[])", addArg(normKinds)))
+	}
+	if access.MaxParentalRating != nil {
+		p := addArg(*access.MaxParentalRating)
+		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
+	}
+	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
+		p := addArg(blockedTags)
+		conds = append(conds, blockedTagsNotMatchSQL("ci.tags", p))
+	}
+
+	query := fmt.Sprintf(`
+		WITH scoped AS (
+			SELECT ci.id, ci.genres, ci.tags, ci.release_year
+			FROM catalog_items ci
+			WHERE %s
+		)
+		SELECT
+			ARRAY(
+				SELECT DISTINCT btrim(g)
+				FROM (
+					SELECT unnest(COALESCE(scoped.genres, '{}')) AS g
+					FROM scoped
+					UNION
+					SELECT e.name AS g
+					FROM scoped
+					JOIN item_entities ie ON ie.item_id = scoped.id
+					JOIN entities e ON e.id = ie.entity_id AND lower(e.kind) = 'genre'
+				) all_genres
+				WHERE btrim(g) <> ''
+			),
+			ARRAY(
+				SELECT DISTINCT btrim(tg)
+				FROM scoped, unnest(COALESCE(scoped.tags, '{}')) AS tg
+				WHERE btrim(tg) <> ''
+			),
+			ARRAY(
+				SELECT DISTINCT scoped.release_year::int
+				FROM scoped
+				WHERE scoped.release_year > 0
+				ORDER BY scoped.release_year::int DESC
+			)`,
+		strings.Join(conds, " AND "),
+	)
+
+	var (
+		rawGenres []string
+		rawTags   []string
+		rawYears  []int32
+	)
+	if err := r.pool.QueryRow(ctx, query, args...).Scan(&rawGenres, &rawTags, &rawYears); err != nil {
+		return empty, fmt.Errorf("catalog: query facets: %w", err)
+	}
+
+	years := make([]int, 0, len(rawYears))
+	for _, y := range rawYears {
+		if y > 0 {
+			years = append(years, int(y))
+		}
+	}
+	slices.SortFunc(years, func(a, b int) int { return cmp.Compare(b, a) })
+
+	return CatalogFacets{
+		Genres: dedupSortStringsCI(rawGenres),
+		Tags:   dedupSortStringsCI(rawTags),
+		Years:  years,
+	}, nil
+}
+
+func dedupSortStringsCI(vals []string) []string {
+	if len(vals) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]string, len(vals))
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			key := strings.ToLower(trimmed)
+			if _, exists := seen[key]; !exists {
+				seen[key] = trimmed
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for _, v := range seen {
+		out = append(out, v)
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		return cmp.Compare(strings.ToLower(a), strings.ToLower(b))
+	})
+	return out
 }

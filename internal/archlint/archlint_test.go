@@ -211,6 +211,7 @@ func TestCompatAdapterOneWayBoundary(t *testing.T) {
 		modulePath + "/internal/core/playback":    true,
 		modulePath + "/internal/core/playstate":   true,
 		modulePath + "/internal/mediaplane":       true,
+		modulePath + "/internal/kernel/httputil":  true,
 		modulePath + "/internal/kernel/idcodec":   true,
 		modulePath + "/internal/kernel/subtitle":  true,
 		modulePath + "/internal/kernel/ticket":    true,
@@ -371,6 +372,7 @@ func TestNoCLIFfmpegInProductionCode(t *testing.T) {
 		"internal/kernel/gpupool/hwprobe.go": true,
 		"internal/kernel/gpupool/warmup.go":  true,
 		"internal/platform/search/client.go": true, // resident Rust goby-search (Tantivy) subprocess
+		"internal/testutil/ffmpeg.go":        true, // test-only synthetic fixture helper (guarded by TestNoTestutilInProductionCode)
 	}
 	for _, pf := range loadProdGoFiles(t) {
 		if allowedExecFiles[pf.relPath] {
@@ -384,6 +386,24 @@ func TestNoCLIFfmpegInProductionCode(t *testing.T) {
 					t.Errorf("%s invokes exec.Command in production code; only internal/kernel/gpupool may spawn goby-media-worker", pf.relPath)
 				}
 				break
+			}
+		}
+	}
+}
+
+// TestNoTestutilInProductionCode guarantees that no production (non-test) Go
+// file under cmd/ or internal/ imports internal/testutil.
+func TestNoTestutilInProductionCode(t *testing.T) {
+	testutilPrefix := modulePath + "/internal/testutil"
+	for _, pf := range loadProdGoFiles(t) {
+		if pf.pkgDir == "internal/testutil" || strings.HasPrefix(pf.pkgDir, "internal/testutil/") {
+			continue
+		}
+		for _, imp := range pf.file.Imports {
+			impPath := strings.Trim(imp.Path.Value, `"`)
+			if impPath == testutilPrefix || strings.HasPrefix(impPath, testutilPrefix+"/") {
+				pos := pf.fset.Position(imp.Pos())
+				t.Errorf("%s:%d: production package %s must not import test-only package %s", pf.relPath, pos.Line, pf.pkgDir, impPath)
 			}
 		}
 	}

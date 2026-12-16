@@ -1,7 +1,6 @@
 package emby
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
@@ -292,33 +291,20 @@ func (a *Adapter) handleShowEpisodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var episodes []catalog.ItemSummary
-	if seasonID > 0 {
-		var err error
-		episodes, err = a.catalog.SeriesDrillDown(r.Context(), access, seriesID, seasonID)
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-	} else {
-		children, err := a.catalog.SeriesDrillDown(r.Context(), access, seriesID, 0)
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		seasonFilter := queryIntPtr(q, "Season")
-		for _, ch := range children {
-			if seasonFilter != nil && int(ch.GroupNum) != *seasonFilter {
-				continue
-			}
-			switch ch.Kind {
-			case catalog.KindEpisode:
-				episodes = append(episodes, ch)
-			case catalog.KindSeason:
-				if eps, err := a.catalog.SeriesDrillDown(r.Context(), access, seriesID, ch.ID); err == nil {
-					episodes = append(episodes, eps...)
+	episodes, err := a.catalog.SeriesEpisodes(r.Context(), access, seriesID, seasonID)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+	if seasonID == 0 {
+		if seasonFilter := queryIntPtr(q, "Season"); seasonFilter != nil {
+			filtered := make([]catalog.ItemSummary, 0, len(episodes))
+			for _, ep := range episodes {
+				if int(ep.GroupNum) == *seasonFilter {
+					filtered = append(filtered, ep)
 				}
 			}
+			episodes = filtered
 		}
 	}
 
@@ -446,25 +432,6 @@ func (a *Adapter) handleListEntities(kind, embyType string) http.HandlerFunc {
 	}
 }
 
-func addNormalizedCI(set map[string]string, vals ...string) {
-	for _, v := range vals {
-		if trimmed := strings.TrimSpace(v); trimmed != "" {
-			set[strings.ToLower(trimmed)] = trimmed
-		}
-	}
-}
-
-func sortedValuesCI(m map[string]string) []string {
-	out := make([]string, 0, len(m))
-	for _, v := range m {
-		out = append(out, v)
-	}
-	slices.SortFunc(out, func(a, b string) int {
-		return cmp.Compare(strings.ToLower(a), strings.ToLower(b))
-	})
-	return out
-}
-
 // GET /emby/Items/Filters
 func (a *Adapter) handleItemsFilters(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -477,94 +444,18 @@ func (a *Adapter) handleItemsFilters(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if parentID > 0 && !access.AllowsLibrary(parentID) {
-		writeCatalogError(w, catalog.ErrForbidden)
-		return
-	}
 	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
 
-	var libIDs []int64
-	if parentID > 0 {
-		libIDs = []int64{parentID}
-	} else {
-		views, err := a.catalog.ListLibraries(r.Context(), access)
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		for _, v := range views {
-			libIDs = append(libIDs, v.ID)
-		}
+	facets, err := a.catalog.ListFacets(r.Context(), access, parentID, kinds)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
 	}
-
-	genreSet := make(map[string]string)
-	tagSet := make(map[string]string)
-	yearSet := make(map[int]struct{})
-
-	// Fast path for genres when unfiltered by ParentId/IncludeItemTypes.
-	if parentID == 0 && len(kinds) == 0 {
-		if ents, _, err := a.catalog.ListEntities(r.Context(), access, "genre", 1000, 0); err == nil {
-			for _, ent := range ents {
-				addNormalizedCI(genreSet, ent.Name)
-			}
-		}
-	}
-	needDetailGenres := len(genreSet) == 0
-	singleKind := singleItemKind(kinds)
-
-	const maxDetailGenreHydration = 1024
-	hydratedForGenres := 0
-	for _, libID := range libIDs {
-		for off := 0; ; off += embyBrowseChunkSize {
-			chunk, libTotal, err := a.catalog.BrowseLibrary(r.Context(), access, libID, singleKind, catalog.SortBySortTitle, false, off, embyBrowseChunkSize)
-			if err != nil || len(chunk) == 0 {
-				break
-			}
-			filtered := chunk
-			if len(kinds) > 1 {
-				filtered = filterSummaries(filtered, 0, kinds)
-			}
-			for _, it := range filtered {
-				if it.ReleaseYear > 0 {
-					yearSet[int(it.ReleaseYear)] = struct{}{}
-				}
-				addNormalizedCI(tagSet, it.Tags...)
-			}
-			if needDetailGenres && hydratedForGenres < maxDetailGenreHydration && len(filtered) > 0 {
-				take := min(len(filtered), maxDetailGenreHydration-hydratedForGenres)
-				ids := make([]int64, take)
-				for i := range take {
-					ids[i] = filtered[i].ID
-				}
-				hydratedForGenres += take
-				if details, dErr := a.catalog.GetDetails(r.Context(), access, ids); dErr == nil {
-					for _, det := range details {
-						addNormalizedCI(genreSet, det.Genres...)
-						for _, ec := range det.Entities {
-							if strings.EqualFold(ec.Kind, "genre") {
-								addNormalizedCI(genreSet, ec.Name)
-							}
-						}
-					}
-				}
-			}
-			if off+len(chunk) >= libTotal {
-				break
-			}
-		}
-	}
-
-	years := make([]int, 0, len(yearSet))
-	for y := range yearSet {
-		years = append(years, y)
-	}
-	slices.SortFunc(years, func(a, b int) int { return cmp.Compare(b, a) })
-
 	writeJSON(w, http.StatusOK, queryFiltersLegacyDto{
-		Genres:          sortedValuesCI(genreSet),
-		Tags:            sortedValuesCI(tagSet),
+		Genres:          facets.Genres,
+		Tags:            facets.Tags,
 		OfficialRatings: []string{},
-		Years:           years,
+		Years:           facets.Years,
 	})
 }
 

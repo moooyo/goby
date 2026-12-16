@@ -1,4 +1,4 @@
-package main
+package playstate_test
 
 import (
 	"context"
@@ -6,13 +6,14 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 func TestPG17PlaystateRetentionAndRestartResume(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	url := requirePG17TestURL(t)
-	db := resetCleanRoomDB(t, ctx, url)
+	url := testutil.RequirePG17TestURL(t)
+	db := testutil.ResetCleanRoomDB(t, ctx, url)
 	defer db.Close()
 
 	store := playstate.NewPGStore(db)

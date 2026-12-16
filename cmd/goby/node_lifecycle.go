@@ -12,14 +12,7 @@ import (
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/api/router"
-	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/core/ingest"
-	"github.com/moooyo/goby/internal/core/jobs"
-	"github.com/moooyo/goby/internal/core/media"
-	"github.com/moooyo/goby/internal/core/metadata"
-	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -46,12 +39,12 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 
 	pools, err := pg.Open(ctx, cfg.pgConfig())
 	if err != nil {
-		return nil, fmt.Errorf("goby-next: open postgres pools: %w", err)
+		return nil, fmt.Errorf("goby: open postgres pools: %w", err)
 	}
 	preLC.AddCloser("pg_pools", func(context.Context) error { pools.Close(); return nil })
 
 	if err := pg.Migrate(ctx, pools.Background); err != nil {
-		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
+		return nil, fmt.Errorf("goby: migrate postgres schema: %w", err)
 	}
 
 	customPool := pools.Background
@@ -62,38 +55,20 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		BlobDir: cfg.BlobDir,
 	}, customPool)
 	if err != nil {
-		return nil, fmt.Errorf("goby-next: %w", err)
+		return nil, fmt.Errorf("goby: %w", err)
 	}
 
 	storageReg := storage.NewBackendRegistry(cfg.storageRegistryConfig())
 	preLC.AddCloser("storage_registry", func(context.Context) error { storageReg.Close(); return nil })
 
-	assetResolver := media.NewPGAssetResolver(pools.Foreground, storageReg)
-	libAdmin := adminapi.NewLibraryAdmin(catalog.NewPGRepository(pools.Foreground), nil, cfg.MediaRoot)
-	setupLock := newLocalSetupLock()
-
 	deps := Dependencies{
-		Logger:            logger,
-		Pools:             pools,
-		CustomBlobs:       customBlobs,
-		Blobs:             derivedBlobs,
-		IdentityRepo:      identity.NewPGRepositoryWithMaintenance(pools.Foreground, pools.Background),
-		IdentityOpts:      []identity.Option{identity.WithRequireAuthGen(true)},
-		CatalogRepo:       catalog.NewPGRepository(pools.Foreground),
-		SearchCatalogRepo: catalog.NewPGRepository(pools.Background),
-		CollectionsRepo:   collections.NewPGRepository(pools.Foreground),
-		PlaystateStore:    playstate.NewPGStoreWithMaintenance(pools.Foreground, pools.Background),
-		MetadataRepo:      metadata.NewPGRepository(pools.Background),
-		IngestRepo:        ingest.NewPGRepository(pools.Background),
-		JobQueue:          jobs.NewPGQueue(pools.Background),
-		AssetResolver:     assetResolver,
-		LibraryTargetResolver: func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
-			return media.ResolveLibraryTarget(resolveCtx, pools.Background, storageReg, libraryID)
-		},
-		ExternalSubtitleStore: media.NewPGExternalSubtitleStore(pools.Background),
-		LibraryAdmin:          libAdmin,
-		SetupLock:             setupLock,
+		Logger:       logger,
+		Pools:        pools,
+		CustomBlobs:  customBlobs,
+		Blobs:        derivedBlobs,
+		IdentityOpts: []identity.Option{identity.WithRequireAuthGen(true)},
 	}
+	fillPGDependencies(cfg, pools, storageReg, &deps)
 
 	node, err := NewNode(cfg, deps)
 	if err != nil {
@@ -107,7 +82,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		node.ticketSigner.SetRequireAuthGen(true)
 	}
 	ok = true
-	if err := applyEnvBootstrap(ctx, cfg, node, setupLock, libAdmin); err != nil {
+	if err := adminapi.ApplyEnvBootstrap(ctx, cfg.envBootstrapConfig(node, deps.LibraryAdmin)); err != nil {
 		_ = node.Close(context.Background())
 		return nil, err
 	}
@@ -163,7 +138,7 @@ func (n *Node) stopPrimaryListener(ctx context.Context) error {
 func (n *Node) startHTTPListener(label, addr string, handler http.Handler, extraAttrs ...any) (net.Listener, *http.Server, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("goby-next: listen %s %s: %w", label, addr, err)
+		return nil, nil, fmt.Errorf("goby: listen %s %s: %w", label, addr, err)
 	}
 	srv := &http.Server{
 		Handler:           handler,
@@ -175,7 +150,7 @@ func (n *Node) startHTTPListener(label, addr string, handler http.Handler, extra
 	n.srvWG.Add(1)
 	go func() {
 		defer n.srvWG.Done()
-		n.logger.Info("goby-next "+label+" listener started", logAttrs...)
+		n.logger.Info("goby "+label+" listener started", logAttrs...)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			n.logger.Error(label+" HTTP server exited with error", "node_id", n.cfg.NodeID, "err", err)
 		}
