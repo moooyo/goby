@@ -1,9 +1,96 @@
 use std::cell::Cell;
+use std::ffi::CStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use crate::ffi;
+
+/// Physical device identity and Vulkan Video queue capabilities inspected from
+/// an FFmpeg `AV_HWDEVICE_TYPE_VULKAN` context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulkanDeviceInfo {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver_version: u32,
+    pub device_type: u32,
+    pub encode_codecs: u32,
+    pub decode_codecs: u32,
+    pub device_name: String,
+}
+
+impl VulkanDeviceInfo {
+    /// Returns `true` when the underlying Vulkan ICD reports
+    /// `VK_PHYSICAL_DEVICE_TYPE_CPU` (e.g. Mesa Lavapipe).
+    pub fn is_software_cpu(&self) -> bool {
+        self.device_type == ffi::GOBY_VK_DEVICE_TYPE_CPU
+    }
+
+    /// Maps PCI vendor ID to Goby's canonical vendor name.
+    pub fn vendor_name(&self) -> &'static str {
+        match self.vendor_id {
+            0x1002 => "amd",
+            0x8086 => "intel",
+            0x10de => "nvidia",
+            _ => "unknown",
+        }
+    }
+
+    pub fn supports_encode(&self, codec: &str) -> bool {
+        let bit = vulkan_codec_bit(codec);
+        bit != 0 && (self.encode_codecs & bit) != 0
+    }
+
+    pub fn supports_decode(&self, codec: &str) -> bool {
+        let bit = vulkan_codec_bit(codec);
+        bit != 0 && (self.decode_codecs & bit) != 0
+    }
+}
+
+fn vulkan_codec_bit(codec: &str) -> u32 {
+    if codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("avc") {
+        ffi::GOBY_VK_CODEC_H264
+    } else if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
+        ffi::GOBY_VK_CODEC_HEVC
+    } else if codec.eq_ignore_ascii_case("av1") {
+        ffi::GOBY_VK_CODEC_AV1
+    } else {
+        0
+    }
+}
+
+/// Inspects an FFmpeg `AVBufferRef` wrapping `AV_HWDEVICE_TYPE_VULKAN` to query
+/// `VkPhysicalDeviceProperties` and Vulkan Video queue codec bitmasks.
+///
+/// # Safety
+/// `vk_dev_ref` must be null or a valid pointer to a live `AVBufferRef`.
+pub unsafe fn query_av_vulkan_device_info(
+    vk_dev_ref: *const goby_libav::ffi::AVBufferRef,
+) -> Result<VulkanDeviceInfo, String> {
+    if vk_dev_ref.is_null() {
+        return Err("null AVBufferRef passed to query_av_vulkan_device_info".to_string());
+    }
+    let mut raw: ffi::goby_pl_vulkan_info = std::mem::zeroed();
+    let rc = ffi::goby_pl_vulkan_device_info(vk_dev_ref.cast::<ffi::AVBufferRef>(), &mut raw);
+    if rc != 0 {
+        return Err(format!(
+            "goby_pl_vulkan_device_info failed with status {}",
+            rc
+        ));
+    }
+    let device_name = CStr::from_ptr(raw.device_name.as_ptr())
+        .to_string_lossy()
+        .into_owned();
+    Ok(VulkanDeviceInfo {
+        vendor_id: raw.vendor_id,
+        device_id: raw.device_id,
+        driver_version: raw.driver_version,
+        device_type: raw.device_type,
+        encode_codecs: raw.encode_codecs,
+        decode_codecs: raw.decode_codecs,
+        device_name,
+    })
+}
 
 pub const DEFAULT_CACHE_MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_CACHE_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;

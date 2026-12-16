@@ -1301,6 +1301,47 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 			want:  true,
 		},
 		{
+			name: "native vulkan video 10-bit HEVC PreserveHDR auto-selected end-to-end",
+			payload: helperwire.JobStartPayload{
+				Mode:             "window_cmaf",
+				VideoCodec:       "hevc",
+				SourceCodec:      "hevc",
+				SourceBitDepth:   10,
+				TargetBitDepth:   10,
+				SourceHDR:        hwspec.HDR10,
+				PreserveHDR:      true,
+				AudioStreamIndex: -1,
+			},
+			hw: hwspec.HardwareMatrix{
+				Backend: hwspec.BackendVulkan,
+				Decode:  []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
+				Encode:  []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
+				Filters: hwspec.FilterCap{VulkanLibplacebo: true, VulkanYadif: true},
+			},
+			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVulkan, HWContextWarm: true},
+			want:  true,
+		},
+		{
+			name: "native vulkan video interlaced -> software AV1 fallback supported",
+			payload: helperwire.JobStartPayload{
+				Mode:             "window_cmaf",
+				VideoCodec:       "av1",
+				SourceCodec:      "h264",
+				SourceBitDepth:   8,
+				TargetBitDepth:   8,
+				SourceInterlaced: true,
+				AudioStreamIndex: -1,
+			},
+			hw: hwspec.HardwareMatrix{
+				Backend: hwspec.BackendVulkan,
+				Decode:  []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
+				Encode:  []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
+				Filters: hwspec.FilterCap{VulkanLibplacebo: true, VulkanYadif: true},
+			},
+			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVulkan, HWContextWarm: true},
+			want:  true,
+		},
+		{
 			name: "progressive videotoolbox hevc auto-selected via HardwareMatrix",
 			payload: helperwire.JobStartPayload{
 				Mode:             "window_cmaf",

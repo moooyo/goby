@@ -39,6 +39,9 @@ pub struct PersistentHwState {
     pub pl_output_pool: RefCell<Option<goby_placebo::OutputSurfacePool>>,
     pub cached_dec_hw_frames: RefCell<Option<CachedDecHwFrames>>,
     pub pl_ctx: Option<goby_placebo::PlGpuContext>,
+    /// True only when `pl_ctx` was imported directly from `self.vulkan_ctx`
+    /// (shared `VkDevice`), allowing zero-copy `AV_PIX_FMT_VULKAN` wrapping.
+    pub pl_vulkan_shared: bool,
     pub vulkan_ctx: Option<AvBufferRef>,
     pub hw_device_ctx: Option<AvBufferRef>,
     pub vaapi_parent_ctx: Option<AvBufferRef>,
@@ -89,6 +92,7 @@ impl PersistentHwState {
             pl_output_pool: RefCell::new(None),
             cached_dec_hw_frames: RefCell::new(None),
             pl_ctx: None,
+            pl_vulkan_shared: false,
             vulkan_ctx: None,
             hw_device_ctx: None,
             vaapi_parent_ctx: None,
@@ -325,6 +329,20 @@ impl PersistentHwState {
         .ok_or_else(|| "CUDA OutputSurfacePool missing AVHWFramesContext".to_string())
     }
 
+    pub fn ensure_vulkan_output_pool(
+        &self,
+        sw_format: ffi::AVPixelFormat,
+        width: i32,
+        height: i32,
+        pool_size: usize,
+    ) -> Result<AvBufferRef, String> {
+        self.ensure_placebo_output_pool(
+            goby_placebo::OutputPoolKey::vulkan(sw_format, width, height),
+            pool_size,
+        )?
+        .ok_or_else(|| "Vulkan OutputSurfacePool missing AVHWFramesContext".to_string())
+    }
+
     /// Flushes dirty `pl_cache` entries to disk when the helper goes idle.
     pub fn on_idle(&self) {
         if let Some(ref ctx) = self.pl_ctx {
@@ -409,6 +427,7 @@ impl PersistentHwState {
     }
 
     fn init_placebo_context(&mut self, hello_cache_dir: &str) {
+        self.pl_vulkan_shared = false;
         if goby_placebo::PipelineMode::from_env() != goby_placebo::PipelineMode::Placebo {
             return;
         }
@@ -421,8 +440,23 @@ impl PersistentHwState {
                 .filter(|s| !s.is_empty())
         };
         let cache_path = cache_dir.map(|dir| {
-            let (vendor_id, device_id) = read_drm_pci_ids(&self.hw_device);
-            let driver_ver = read_driver_version_hint(&vendor_id, &self.hw_backend);
+            let (mut vendor_id, mut device_id) = read_drm_pci_ids(&self.hw_device);
+            let mut driver_ver = read_driver_version_hint(&vendor_id, &self.hw_backend);
+            if let Some(ref vk_ctx) = self.vulkan_ctx {
+                if let Ok(info) =
+                    unsafe { goby_placebo::query_av_vulkan_device_info(vk_ctx.as_ptr()) }
+                {
+                    if vendor_id.is_empty() && info.vendor_id != 0 {
+                        vendor_id = format!("0x{:04x}", info.vendor_id);
+                    }
+                    if device_id.is_empty() && info.device_id != 0 {
+                        device_id = format!("0x{:04x}", info.device_id);
+                    }
+                    if driver_ver.is_empty() {
+                        driver_ver = format!("vkdrv-0x{:x}", info.driver_version);
+                    }
+                }
+            }
             let version_key = format!(
                 "{}+pl{}",
                 libav_version_string(),
@@ -441,19 +475,24 @@ impl PersistentHwState {
 
         let allow_sw = goby_placebo::PipelineMode::allow_sw_vulkan_from_env();
         let pl_res = if let Some(ref vk_ctx) = self.vulkan_ctx {
-            unsafe {
+            match unsafe {
                 goby_placebo::PlGpuContext::import_from_av_vulkan_ctx(
                     vk_ctx.as_ptr().cast::<goby_placebo::ffi::AVBufferRef>(),
                     cache_path.as_deref(),
                 )
+            } {
+                Ok(ctx) => {
+                    self.pl_vulkan_shared = true;
+                    Ok(ctx)
+                }
+                Err(import_err) => {
+                    eprintln!(
+                        "goby-video-worker: pl_vulkan_import failed ({}); retrying headless pl_vulkan",
+                        import_err
+                    );
+                    goby_placebo::PlGpuContext::new_headless(allow_sw, cache_path.as_deref())
+                }
             }
-            .or_else(|import_err| {
-                eprintln!(
-                    "goby-video-worker: pl_vulkan_import failed ({}); retrying headless pl_vulkan",
-                    import_err
-                );
-                goby_placebo::PlGpuContext::new_headless(allow_sw, cache_path.as_deref())
-            })
         } else {
             goby_placebo::PlGpuContext::new_headless(allow_sw, cache_path.as_deref())
         };
@@ -468,6 +507,7 @@ impl PersistentHwState {
                     err
                 );
                 self.pl_ctx = None;
+                self.pl_vulkan_shared = false;
             }
         }
     }
@@ -475,6 +515,7 @@ impl PersistentHwState {
     pub fn init(&mut self, hello: &HelloPayload) {
         self.release_persistent_caches();
         self.pl_ctx = None;
+        self.pl_vulkan_shared = false;
         self.vulkan_ctx = None;
         self.hw_device_ctx = None;
         self.vaapi_parent_ctx = None;
@@ -535,6 +576,7 @@ impl PersistentHwState {
         let mut va_parent_raw: *mut ffi::AVBufferRef = ptr::null_mut();
         let mut err: c_int = -1;
 
+        let mut vulkan_tried_drm_path = false;
         if req_type == ffi::AV_HWDEVICE_TYPE_QSV && !dev_ptr.is_null() {
             if unsafe {
                 ffi::av_hwdevice_ctx_create(
@@ -561,9 +603,57 @@ impl PersistentHwState {
                     }
                 }
             }
+        } else if req_type == ffi::AV_HWDEVICE_TYPE_VULKAN
+            && self.hw_device.starts_with("/dev/dri/")
+            && !dev_ptr.is_null()
+        {
+            vulkan_tried_drm_path = true;
+            let mut drm_raw: *mut ffi::AVBufferRef = ptr::null_mut();
+            if unsafe {
+                ffi::av_hwdevice_ctx_create(
+                    &mut drm_raw,
+                    ffi::AV_HWDEVICE_TYPE_DRM,
+                    dev_ptr,
+                    ptr::null_mut(),
+                    0,
+                )
+            } >= 0
+            {
+                err = unsafe {
+                    ffi::av_hwdevice_ctx_create_derived(
+                        &mut raw_ctx,
+                        ffi::AV_HWDEVICE_TYPE_VULKAN,
+                        drm_raw,
+                        0,
+                    )
+                };
+                unsafe {
+                    ffi::av_buffer_unref(&mut drm_raw);
+                }
+                if err < 0 {
+                    unsafe {
+                        ffi::av_buffer_unref(&mut raw_ctx);
+                    }
+                }
+            }
+            if err < 0 {
+                eprintln!(
+                    "goby-video-worker: Vulkan derive from DRM '{}' failed; retrying auto-selected Vulkan GPU",
+                    self.hw_device
+                );
+                err = unsafe {
+                    ffi::av_hwdevice_ctx_create(
+                        &mut raw_ctx,
+                        ffi::AV_HWDEVICE_TYPE_VULKAN,
+                        ptr::null(),
+                        ptr::null_mut(),
+                        0,
+                    )
+                };
+            }
         }
 
-        if err < 0 {
+        if err < 0 && !vulkan_tried_drm_path {
             err = unsafe {
                 ffi::av_hwdevice_ctx_create(&mut raw_ctx, req_type, dev_ptr, ptr::null_mut(), 0)
             };
@@ -766,6 +856,7 @@ impl Drop for PersistentHwState {
     fn drop(&mut self) {
         self.release_persistent_caches();
         self.pl_ctx = None;
+        self.pl_vulkan_shared = false;
         self.vulkan_ctx = None;
         self.hw_device_ctx = None;
         self.vaapi_parent_ctx = None;
@@ -855,12 +946,16 @@ mod tests {
     fn placebo_output_pool_enforces_typed_key_epoch_and_device_requirements() {
         let hw = PersistentHwState::software_only();
         assert_eq!(hw.pl_output_pool_epoch(), 0);
+        assert!(!hw.pl_vulkan_shared);
 
         assert!(hw
             .ensure_cuda_output_pool(ffi::AV_PIX_FMT_NV12, 128, 128, 4)
             .is_err());
         assert!(hw
             .ensure_vaapi_output_pool(ffi::AV_PIX_FMT_NV12, 128, 128, 4)
+            .is_err());
+        assert!(hw
+            .ensure_vulkan_output_pool(ffi::AV_PIX_FMT_NV12, 128, 128, 4)
             .is_err());
         assert_eq!(hw.pl_output_pool_epoch(), 0);
 

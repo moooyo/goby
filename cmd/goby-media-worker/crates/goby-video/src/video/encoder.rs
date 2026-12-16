@@ -1050,188 +1050,212 @@ impl<'a> VideoEncPipe<'a> {
             ));
         }
 
-        let mut enc_ctx = AvCodecCtx::alloc(venc).ok_or_else(|| {
-            JobResult::error("oom", false, "failed to alloc video encoder context")
-        })?;
-
         let proc_ref = self.processor.as_ref().expect("processor initialized");
         let (enc_w, enc_h, enc_pix_fmt, enc_sar) = proc_ref.output_geometry();
         let direct_output_key = proc_ref.placebo_output_key();
 
-        unsafe {
-            let ctx = enc_ctx.as_mut_ptr();
-            (*ctx).width = enc_w;
-            (*ctx).height = enc_h;
-            (*ctx).pix_fmt = enc_pix_fmt;
-            (*ctx).sample_aspect_ratio = enc_sar;
-            (*ctx).time_base = rational(1, 90000);
+        let alloc_and_configure_enc_ctx = || -> Result<AvCodecCtx, JobResult> {
+            let mut ctx_guard = AvCodecCtx::alloc(venc).ok_or_else(|| {
+                JobResult::error("oom", false, "failed to alloc video encoder context")
+            })?;
 
-            let guessed_fr = ffi::av_guess_frame_rate(ifmt, in_vstream, ptr::null_mut());
-            let avg_fr = (*in_vstream).avg_frame_rate;
-            let fr = resolve_clamped_framerate(rational(0, 1), guessed_fr, avg_fr);
-            (*ctx).framerate = fr;
+            unsafe {
+                let ctx = ctx_guard.as_mut_ptr();
+                (*ctx).width = enc_w;
+                (*ctx).height = enc_h;
+                (*ctx).pix_fmt = enc_pix_fmt;
+                (*ctx).sample_aspect_ratio = enc_sar;
+                (*ctx).time_base = rational(1, 90000);
 
-            let gop = (ffi::av_rescale_q(self.enc.grid_ms, rational(1, 1000), av_inv_q(fr)) + 15)
-                .clamp(12, 600);
-            (*ctx).gop_size = gop as c_int;
-            if use_hw_encode {
-                (*ctx).max_b_frames = 0;
-            }
+                let guessed_fr = ffi::av_guess_frame_rate(ifmt, in_vstream, ptr::null_mut());
+                let avg_fr = (*in_vstream).avg_frame_rate;
+                let fr = resolve_clamped_framerate(rational(0, 1), guessed_fr, avg_fr);
+                (*ctx).framerate = fr;
 
-            let bitrate = if job.video_bitrate_bps > 0 {
-                job.video_bitrate_bps
-            } else {
-                4_000_000
-            };
-            let sw_crf_mode = !use_hw_encode
-                && (enc_name == "libx264" || enc_name == "libx265" || enc_name == "libsvtav1");
-            (*ctx).bit_rate = if sw_crf_mode { 0 } else { bitrate };
-            (*ctx).rc_max_rate = bitrate;
-            let bufsize = bitrate.saturating_mul(2);
-            (*ctx).rc_buffer_size = if bufsize > i32::MAX as i64 {
-                i32::MAX
-            } else {
-                bufsize as c_int
-            };
-            (*ctx).thread_count = if job.threads > 0 { job.threads } else { 2 };
-            (*ctx).flags |= ffi::AV_CODEC_FLAG_CLOSED_GOP as c_int;
-            (*ctx).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
+                let gop = (ffi::av_rescale_q(self.enc.grid_ms, rational(1, 1000), av_inv_q(fr))
+                    + 15)
+                    .clamp(12, 600);
+                (*ctx).gop_size = gop as c_int;
+                if use_hw_encode {
+                    (*ctx).max_b_frames = 0;
+                }
 
-            let is_tonemapped_sdr = is_hdr_source(&job.source_hdr) && !preserve_hdr;
-            if is_tonemapped_sdr {
-                (*ctx).color_primaries = ffi::AVCOL_PRI_BT709;
-                (*ctx).color_trc = ffi::AVCOL_TRC_BT709;
-                (*ctx).colorspace = ffi::AVCOL_SPC_BT709;
-                (*ctx).color_range = ffi::AVCOL_RANGE_MPEG;
-            } else if preserve_hdr {
-                (*ctx).color_primaries = ffi::AVCOL_PRI_BT2020;
-                (*ctx).color_trc = if is_hlg_source(&job.source_hdr) {
-                    ffi::AVCOL_TRC_ARIB_STD_B67
+                let bitrate = if job.video_bitrate_bps > 0 {
+                    job.video_bitrate_bps
                 } else {
-                    ffi::AVCOL_TRC_SMPTE2084
+                    4_000_000
                 };
-                (*ctx).colorspace = ffi::AVCOL_SPC_BT2020_NCL;
-                (*ctx).color_range = ffi::AVCOL_RANGE_MPEG;
-            }
+                let sw_crf_mode = !use_hw_encode
+                    && (enc_name == "libx264" || enc_name == "libx265" || enc_name == "libsvtav1");
+                (*ctx).bit_rate = if sw_crf_mode { 0 } else { bitrate };
+                (*ctx).rc_max_rate = bitrate;
+                let bufsize = bitrate.saturating_mul(2);
+                (*ctx).rc_buffer_size = if bufsize > i32::MAX as i64 {
+                    i32::MAX
+                } else {
+                    bufsize as c_int
+                };
+                (*ctx).thread_count = if job.threads > 0 { job.threads } else { 2 };
+                (*ctx).flags |= ffi::AV_CODEC_FLAG_CLOSED_GOP as c_int;
+                (*ctx).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
 
-            match proc_ref {
-                FrameProcessor::Placebo(_) => {
-                    if let Some(ref frames_ref) = placebo_hw_frames {
-                        (*ctx).hw_frames_ctx = ffi::av_buffer_ref(frames_ref.as_ptr());
+                let is_tonemapped_sdr = is_hdr_source(&job.source_hdr) && !preserve_hdr;
+                if is_tonemapped_sdr {
+                    (*ctx).color_primaries = ffi::AVCOL_PRI_BT709;
+                    (*ctx).color_trc = ffi::AVCOL_TRC_BT709;
+                    (*ctx).colorspace = ffi::AVCOL_SPC_BT709;
+                    (*ctx).color_range = ffi::AVCOL_RANGE_MPEG;
+                } else if preserve_hdr {
+                    (*ctx).color_primaries = ffi::AVCOL_PRI_BT2020;
+                    (*ctx).color_trc = if is_hlg_source(&job.source_hdr) {
+                        ffi::AVCOL_TRC_ARIB_STD_B67
+                    } else {
+                        ffi::AVCOL_TRC_SMPTE2084
+                    };
+                    (*ctx).colorspace = ffi::AVCOL_SPC_BT2020_NCL;
+                    (*ctx).color_range = ffi::AVCOL_RANGE_MPEG;
+                }
+
+                match proc_ref {
+                    FrameProcessor::Placebo(_) => {
+                        if let Some(ref frames_ref) = placebo_hw_frames {
+                            (*ctx).hw_frames_ctx = ffi::av_buffer_ref(frames_ref.as_ptr());
+                        }
+                    }
+                    FrameProcessor::Cpu(cp) => {
+                        if let Some(frames_ref) = cp.hw_frames_ctx() {
+                            (*ctx).hw_frames_ctx = ffi::av_buffer_ref(frames_ref.as_ptr());
+                        }
                     }
                 }
-                FrameProcessor::Cpu(cp) => {
-                    if let Some(frames_ref) = cp.hw_frames_ctx() {
-                        (*ctx).hw_frames_ctx = ffi::av_buffer_ref(frames_ref.as_ptr());
+                if use_hw_encode {
+                    let dev_ctx = direct_output_key
+                        .and_then(|k| self.hw.output_pool_device_ref(k.kind))
+                        .or(self.hw.hw_device_ctx.as_ref());
+                    if let Some(dev_ctx) = dev_ctx {
+                        (*ctx).hw_device_ctx = ffi::av_buffer_ref(dev_ctx.as_ptr());
                     }
                 }
             }
-            if use_hw_encode {
-                if let Some(ref dev_ctx) = self.hw.hw_device_ctx {
-                    (*ctx).hw_device_ctx = ffi::av_buffer_ref(dev_ctx.as_ptr());
+
+            if let Some(output_key) = direct_output_key {
+                if let Err(err) = unsafe {
+                    verify_placebo_codec_ctx_agreement(
+                        &output_key,
+                        self.hw,
+                        enc_name,
+                        ctx_guard.as_ptr(),
+                    )
+                } {
+                    return Err(JobResult::error("video_enc_init_failed", true, err));
                 }
             }
-        }
+            Ok(ctx_guard)
+        };
 
-        if let Some(output_key) = direct_output_key {
-            if let Err(err) = unsafe {
-                verify_placebo_codec_ctx_agreement(&output_key, self.hw, enc_name, enc_ctx.as_ptr())
-            } {
-                return Err(JobResult::error("video_enc_init_failed", true, err));
-            }
-        }
+        let mut enc_ctx = alloc_and_configure_enc_ctx()?;
 
-        let mut vopts = AvDict::new();
-        if !use_hw_encode {
-            match enc_name {
-                "libx264" => {
-                    vopts.set("preset", "veryfast");
-                    vopts.set("crf", "21");
-                    vopts.set("forced-idr", "1");
-                    vopts.set("sc_threshold", "0");
-                    vopts.set("rc-lookahead", "0");
-                    vopts.set("sync-lookahead", "0");
-                    vopts.set("bf", "0");
-                    if dst_depth == 8 {
-                        vopts.set("profile", "high");
+        let is_vulkan_hw_encode =
+            use_hw_encode && job.encode_backend.eq_ignore_ascii_case("vulkan");
+        let mut vopts = if is_vulkan_hw_encode {
+            build_vulkan_encoder_opts(&job.video_codec, dst_depth, false)
+        } else {
+            let mut opts = AvDict::new();
+            if !use_hw_encode {
+                match enc_name {
+                    "libx264" => {
+                        opts.set("preset", "veryfast");
+                        opts.set("crf", "21");
+                        opts.set("forced-idr", "1");
+                        opts.set("sc_threshold", "0");
+                        opts.set("rc-lookahead", "0");
+                        opts.set("sync-lookahead", "0");
+                        opts.set("bf", "0");
+                        if dst_depth == 8 {
+                            opts.set("profile", "high");
+                        }
                     }
+                    "libx265" => {
+                        opts.set("preset", "veryfast");
+                        opts.set("crf", "21");
+                        opts.set("forced-idr", "1");
+                        opts.set(
+                            "x265-params",
+                            "open-gop=0:scenecut=0:repeat-headers=1:rc-lookahead=0:bframes=0",
+                        );
+                        opts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
+                    }
+                    "libsvtav1" => {
+                        opts.set("preset", "10");
+                        opts.set("crf", "30");
+                        opts.set("svtav1-params", "tune=0:enable-overlays=0");
+                    }
+                    "libaom-av1" => {
+                        opts.set("usage", "realtime");
+                        opts.set("cpu-used", "8");
+                        opts.set("row-mt", "1");
+                        opts.set("lag-in-frames", "0");
+                    }
+                    _ => {}
                 }
-                "libx265" => {
-                    vopts.set("preset", "veryfast");
-                    vopts.set("crf", "21");
-                    vopts.set("forced-idr", "1");
-                    vopts.set(
-                        "x265-params",
-                        "open-gop=0:scenecut=0:repeat-headers=1:rc-lookahead=0:bframes=0",
-                    );
-                    vopts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
+            } else if job.encode_backend.eq_ignore_ascii_case("vaapi") {
+                opts.set("idr_interval", "0");
+                if job.video_codec.eq_ignore_ascii_case("h264")
+                    || job.video_codec.eq_ignore_ascii_case("avc")
+                {
+                    opts.set("profile", "high");
+                } else if job.video_codec.eq_ignore_ascii_case("hevc")
+                    || job.video_codec.eq_ignore_ascii_case("h265")
+                {
+                    opts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
                 }
-                "libsvtav1" => {
-                    vopts.set("preset", "10");
-                    vopts.set("crf", "30");
-                    vopts.set("svtav1-params", "tune=0:enable-overlays=0");
+            } else if job.encode_backend.eq_ignore_ascii_case("nvenc")
+                || job.encode_backend.eq_ignore_ascii_case("cuda")
+            {
+                opts.set("preset", "p4");
+                opts.set("forced-idr", "1");
+                opts.set("no-scenecut", "1");
+            } else if job.encode_backend.eq_ignore_ascii_case("qsv") {
+                opts.set("idr_interval", "0");
+                opts.set("forced_idr", "1");
+                if self.hw.qsv_low_power {
+                    opts.set("low_power", "1");
                 }
-                "libaom-av1" => {
-                    vopts.set("usage", "realtime");
-                    vopts.set("cpu-used", "8");
-                    vopts.set("row-mt", "1");
-                    vopts.set("lag-in-frames", "0");
+            } else if job.encode_backend.eq_ignore_ascii_case("videotoolbox") {
+                opts.set("realtime", "1");
+                if job.video_codec.eq_ignore_ascii_case("h264")
+                    || job.video_codec.eq_ignore_ascii_case("avc")
+                {
+                    opts.set("profile", "high");
+                } else if job.video_codec.eq_ignore_ascii_case("hevc")
+                    || job.video_codec.eq_ignore_ascii_case("h265")
+                {
+                    opts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
                 }
-                _ => {}
             }
-        } else if job.encode_backend.eq_ignore_ascii_case("vaapi") {
-            vopts.set("idr_interval", "0");
-            if job.video_codec.eq_ignore_ascii_case("h264")
-                || job.video_codec.eq_ignore_ascii_case("avc")
-            {
-                vopts.set("profile", "high");
-            } else if job.video_codec.eq_ignore_ascii_case("hevc")
-                || job.video_codec.eq_ignore_ascii_case("h265")
-            {
-                vopts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
-            }
-        } else if job.encode_backend.eq_ignore_ascii_case("nvenc")
-            || job.encode_backend.eq_ignore_ascii_case("cuda")
-        {
-            vopts.set("preset", "p4");
-            vopts.set("forced-idr", "1");
-            vopts.set("no-scenecut", "1");
-        } else if job.encode_backend.eq_ignore_ascii_case("qsv") {
-            vopts.set("idr_interval", "0");
-            vopts.set("forced_idr", "1");
-            if self.hw.qsv_low_power {
-                vopts.set("low_power", "1");
-            }
-        } else if job.encode_backend.eq_ignore_ascii_case("videotoolbox") {
-            vopts.set("realtime", "1");
-            if job.video_codec.eq_ignore_ascii_case("h264")
-                || job.video_codec.eq_ignore_ascii_case("avc")
-            {
-                vopts.set("profile", "high");
-            } else if job.video_codec.eq_ignore_ascii_case("hevc")
-                || job.video_codec.eq_ignore_ascii_case("h265")
-            {
-                vopts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
-            }
-        } else if job.encode_backend.eq_ignore_ascii_case("vulkan") {
-            vopts.set("rc_mode", "vbr");
-            vopts.set("tune", "ll");
-            vopts.set("usage", "stream");
-            vopts.set("async_depth", "2");
-            if job.video_codec.eq_ignore_ascii_case("h264")
-                || job.video_codec.eq_ignore_ascii_case("avc")
-            {
-                vopts.set("profile", "high");
-            } else if job.video_codec.eq_ignore_ascii_case("hevc")
-                || job.video_codec.eq_ignore_ascii_case("h265")
-            {
-                vopts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
-            }
-        }
+            opts
+        };
 
-        let open_err =
+        let mut open_err =
             unsafe { ffi::avcodec_open2(enc_ctx.as_mut_ptr(), venc, vopts.as_mut_ptr_ptr()) };
         drop(vopts);
+        if open_err < 0 && is_vulkan_hw_encode {
+            // Some Vulkan Video drivers reject tune=ll / usage=stream / rc_mode=vbr.
+            // Allocate a fresh AVCodecContext (never re-open a failed context) and
+            // retry with conservative Vulkan Video options.
+            eprintln!(
+                "goby-video-worker: open '{}' with primary Vulkan opts failed ({}); retrying conservative opts",
+                enc_name,
+                av_err_string(open_err)
+            );
+            drop(enc_ctx);
+            enc_ctx = alloc_and_configure_enc_ctx()?;
+            let mut fallback_opts = build_vulkan_encoder_opts(&job.video_codec, dst_depth, true);
+            open_err = unsafe {
+                ffi::avcodec_open2(enc_ctx.as_mut_ptr(), venc, fallback_opts.as_mut_ptr_ptr())
+            };
+            drop(fallback_opts);
+        }
         if open_err < 0 {
             return Err(JobResult::error(
                 "video_enc_open_failed",
@@ -1373,9 +1397,90 @@ impl Drop for VideoEncPipe<'_> {
     }
 }
 
+/// Builds FFmpeg `h264_vulkan` / `hevc_vulkan` / `av1_vulkan` encoder options.
+/// Primary (`conservative=false`) requests low-latency VBR streaming;
+/// conservative fallback (`conservative=true`) drops `tune`/`usage`/`vbr` for
+/// Vulkan Video drivers that only accept `rc_mode=auto`.
+pub(crate) fn build_vulkan_encoder_opts(
+    video_codec: &str,
+    dst_depth: i32,
+    conservative: bool,
+) -> AvDict {
+    let mut vopts = AvDict::new();
+    vopts.set("idr_interval", "0");
+    vopts.set("async_depth", "2");
+    if conservative {
+        vopts.set("rc_mode", "auto");
+    } else {
+        vopts.set("rc_mode", "vbr");
+        vopts.set("tune", "ll");
+        vopts.set("usage", "stream");
+    }
+    if video_codec.eq_ignore_ascii_case("h264") || video_codec.eq_ignore_ascii_case("avc") {
+        vopts.set("profile", "high");
+    } else if video_codec.eq_ignore_ascii_case("hevc") || video_codec.eq_ignore_ascii_case("h265") {
+        vopts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
+    }
+    vopts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+
+    fn dict_get(dict: &mut AvDict, key: &str) -> Option<String> {
+        let ckey = to_cstring(key)?;
+        unsafe {
+            let entry = ffi::av_dict_get(*dict.as_mut_ptr_ptr(), ckey.as_ptr(), ptr::null(), 0);
+            if entry.is_null() || (*entry).value.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr((*entry).value).to_string_lossy().into_owned())
+            }
+        }
+    }
+
+    #[test]
+    fn build_vulkan_encoder_opts_primary_and_conservative_fallback() {
+        let mut h264_primary = build_vulkan_encoder_opts("h264", 8, false);
+        assert_eq!(dict_get(&mut h264_primary, "idr_interval").as_deref(), Some("0"));
+        assert_eq!(dict_get(&mut h264_primary, "async_depth").as_deref(), Some("2"));
+        assert_eq!(dict_get(&mut h264_primary, "rc_mode").as_deref(), Some("vbr"));
+        assert_eq!(dict_get(&mut h264_primary, "tune").as_deref(), Some("ll"));
+        assert_eq!(dict_get(&mut h264_primary, "usage").as_deref(), Some("stream"));
+        assert_eq!(dict_get(&mut h264_primary, "profile").as_deref(), Some("high"));
+
+        let mut hevc10_conservative = build_vulkan_encoder_opts("hevc", 10, true);
+        assert_eq!(
+            dict_get(&mut hevc10_conservative, "idr_interval").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            dict_get(&mut hevc10_conservative, "async_depth").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            dict_get(&mut hevc10_conservative, "rc_mode").as_deref(),
+            Some("auto")
+        );
+        assert_eq!(dict_get(&mut hevc10_conservative, "tune"), None);
+        assert_eq!(dict_get(&mut hevc10_conservative, "usage"), None);
+        assert_eq!(
+            dict_get(&mut hevc10_conservative, "profile").as_deref(),
+            Some("main10")
+        );
+
+        let mut hevc8_primary = build_vulkan_encoder_opts("h265", 8, false);
+        assert_eq!(
+            dict_get(&mut hevc8_primary, "profile").as_deref(),
+            Some("main")
+        );
+
+        let mut av1_primary = build_vulkan_encoder_opts("av1", 10, false);
+        assert_eq!(dict_get(&mut av1_primary, "profile"), None);
+        assert_eq!(dict_get(&mut av1_primary, "idr_interval").as_deref(), Some("0"));
+    }
 
     #[test]
     fn resolve_clamped_framerate_handles_cfr_and_mkv_1000fps_vfr() {

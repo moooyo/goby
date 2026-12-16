@@ -40,6 +40,14 @@ GOBY_MEDIA_DIR=/path/to/media docker compose \
   -f deploy/oci/compose.nvidia-gpu.override.yaml up -d --build
 ```
 
+### Direct `libplacebo` -> Vulkan Video (`GOBY_HW_BACKEND=vulkan`)
+
+For zero-copy timeline-semaphore encoding directly from `libplacebo` into FFmpeg Vulkan Video (`h264_vulkan` / `hevc_vulkan` / `av1_vulkan`), set `GOBY_HW_BACKEND=vulkan`:
+
+- **AMD (RADV) / Intel (ANV)**: use the `runtime-gpu` image target (e.g. `compose.amd-gpu.override.yaml` or `compose.intel-gpu.override.yaml`) with `GOBY_HW_BACKEND=vulkan`. `GOBY_HW_DEVICE` accepts either a DRM render node path (`/dev/dri/renderD128`, automatically derived via `AV_HWDEVICE_TYPE_DRM`) or a Vulkan device index (`0`).
+- **NVIDIA**: use the default `runtime-slim` image target with `compose.nvidia-gpu.override.yaml` (NVIDIA container runtime with `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility,graphics`), `GOBY_HW_BACKEND=vulkan`, and `GOBY_HW_DEVICE=0`.
+- Startup hardware probing automatically verifies physical Vulkan Video decode/encode queues and shared-`VkDevice` `libplacebo` rendering, falling back cleanly to `software` if the driver lacks Vulkan Video queues or exposes only a software CPU ICD.
+
 ## Backup and Restore
 
 All authoritative state lives in PostgreSQL 17 (including user-uploaded artwork in `custom_blobs`). Local NVMe derivative caches (`/var/cache/goby/segcache`, `/var/lib/goby/blobs`) are strictly rebuildable and never need to be backed up; the `goby-search` Tantivy index runs statelessly in RAM and rebuilds automatically on startup.

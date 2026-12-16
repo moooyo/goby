@@ -236,4 +236,30 @@ func TestSelectBackendNativeVulkanVideo(t *testing.T) {
 	if selDV.Decode != BackendSoftware || selDV.Filter != BackendVulkan || selDV.Encode != BackendVulkan {
 		t.Fatalf("Vulkan DoVi P5 = %+v, want Decode=software Filter=vulkan Encode=vulkan", selDV)
 	}
+
+	// 10-bit HEVC HDR10 PreserveHDR=true stays full zero-copy Vulkan Video end-to-end.
+	selHDRKeep := vkHW.SelectBackend(BackendRequest{
+		SourceCodec:    "hevc",
+		SourceBitDepth: 10,
+		SourceHDR:      HDR10,
+		PreserveHDR:    true,
+		TargetCodec:    "hevc",
+		TargetBitDepth: 10,
+	})
+	if selHDRKeep.Decode != BackendVulkan || selHDRKeep.Filter != BackendVulkan || selHDRKeep.Encode != BackendVulkan {
+		t.Fatalf("Vulkan 10-bit HEVC PreserveHDR = %+v, want Decode=vulkan Filter=vulkan Encode=vulkan", selHDRKeep)
+	}
+
+	// Interlaced source targeting AV1 (unsupported by Vulkan HW encode) keeps Vulkan YADIF
+	// filtering while falling back cleanly to software AV1 encode.
+	selIntAV1 := vkHW.SelectBackend(BackendRequest{
+		SourceCodec:      "h264",
+		SourceBitDepth:   8,
+		SourceInterlaced: true,
+		TargetCodec:      "av1",
+		TargetBitDepth:   8,
+	})
+	if selIntAV1.Decode != BackendVulkan || selIntAV1.Filter != BackendVulkan || selIntAV1.Encode != BackendSoftware {
+		t.Fatalf("Vulkan interlaced -> software AV1 = %+v, want Decode=vulkan Filter=vulkan Encode=software", selIntAV1)
+	}
 }

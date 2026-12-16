@@ -120,7 +120,7 @@ fn main() {
         .arg("--default-enum-style=consts")
         .args(["--allowlist-function", "pl_.*|goby_pl_.*"])
         .args(["--allowlist-type", "pl_.*|goby_pl_.*"])
-        .args(["--allowlist-var", "PL_.*|GOBY_PL_.*"])
+        .args(["--allowlist-var", "PL_.*|GOBY_PL_.*|GOBY_VK_.*"])
         .arg("--")
         .args(&cflags)
         .status()

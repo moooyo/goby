@@ -1831,6 +1831,15 @@ fn run_window_cmaf_async_3stage(
                     });
                 }
                 FrameProcessor::Placebo(p) => {
+                    // For native Vulkan Video output, non-VAAPI sources synchronize
+                    // purely on GPU via AVVkFrame timeline semaphores (pl_gpu_flush),
+                    // avoiding any CPU stall in Stage 2. VA-API DMA-BUF sources still
+                    // finish synchronously so the decode surface is never recycled early.
+                    let sync_gpu = if p.output_key.kind == OutputPoolKind::Vulkan {
+                        unsafe { (*src_frame.as_ptr()).format == ffi::AV_PIX_FMT_VAAPI as c_int }
+                    } else {
+                        true
+                    };
                     let render_res = unsafe {
                         p.render_frame_ex(
                             hw,
@@ -1839,7 +1848,7 @@ fn run_window_cmaf_async_3stage(
                             None,
                             src_frame.as_mut_ptr(),
                             frame_us,
-                            true,
+                            sync_gpu,
                         )
                     };
                     // Immediately return decode surface to pool.

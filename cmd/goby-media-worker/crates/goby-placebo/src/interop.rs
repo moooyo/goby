@@ -122,3 +122,15 @@ pub unsafe fn render_frame_with_overlays(
 pub unsafe fn wait_vaapi_frame(ctx: &PlGpuContext, dst: *const goby_libav::ffi::AVFrame) {
     ctx.wait_vaapi_frame(dst);
 }
+
+/// Returns `AVVkFrame.sem_value[0]` for an `AV_PIX_FMT_VULKAN` frame, or 0 for
+/// null or non-Vulkan frames.
+///
+/// # Safety
+/// `frame` must be null or a valid pointer to an initialized `AVFrame`.
+pub unsafe fn vulkan_frame_sem_value(frame: *const goby_libav::ffi::AVFrame) -> u64 {
+    if frame.is_null() {
+        return 0;
+    }
+    ffi::goby_pl_vulkan_frame_sem_value(frame.cast::<ffi::AVFrame>())
+}

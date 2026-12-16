@@ -1130,7 +1130,7 @@ func helperSupportsPipeline(payload helperwire.JobStartPayload, hw hwspec.Hardwa
 			if sel.Filter == hwspec.BackendVulkan {
 				needVulkanToneMap = true
 			}
-		} else if sel.Filter == hwspec.BackendVulkan && sel.Encode != hwspec.BackendVulkan {
+		} else if sel.Filter == hwspec.BackendVulkan && sel.Encode != hwspec.BackendVulkan && !payload.SourceInterlaced {
 			return hwspec.BackendSelection{}, false, false
 		}
 

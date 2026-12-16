@@ -60,7 +60,7 @@ pub fn can_use_direct_placebo_pipeline(job: &JobStartPayload, hw: &PersistentHwS
         hw.hw_device_type == ffi::AV_HWDEVICE_TYPE_VAAPI && hw.hw_device_ctx.is_some();
     let has_cuda_device =
         hw.hw_device_type == ffi::AV_HWDEVICE_TYPE_CUDA && hw.hw_device_ctx.is_some();
-    let has_vulkan_device = hw.vulkan_ctx.is_some();
+    let has_vulkan_device = hw.vulkan_ctx.is_some() && hw.pl_vulkan_shared;
     is_job_eligible_for_direct_placebo(
         PipelineMode::from_env(),
         hw.pl_ctx.is_some(),
@@ -328,11 +328,22 @@ pub(crate) unsafe fn verify_placebo_codec_ctx_agreement(
         .as_ref()
         .and_then(|p| p.hw_frames_ctx())
         .map(|r| r.data_addr());
-    let hw_device_addr = hw.hw_device_ctx.as_ref().map(|r| r.data_addr());
+    let pool_dev_ref = hw.output_pool_device_ref(output_key.kind);
+    let hw_device_addr = pool_dev_ref.map(|r| r.data_addr());
+    let hw_device_type = pool_dev_ref
+        .and_then(|r| {
+            let data = (*r.as_ptr()).data as *const ffi::AVHWDeviceContext;
+            if data.is_null() {
+                None
+            } else {
+                Some((*data).type_)
+            }
+        })
+        .unwrap_or(hw.hw_device_type);
 
     verify_placebo_route_snapshot(&PlaceboRouteSnapshot {
         output_key: *output_key,
-        hw_device_type: hw.hw_device_type,
+        hw_device_type,
         hw_device_addr,
         pool_frames_addr,
         enc_name,
@@ -914,5 +925,77 @@ mod tests {
         assert!(resolve_placebo_output_key("qsv", ffi::AV_PIX_FMT_NV12, 1280, 720).is_err());
         assert!(resolve_placebo_output_key("cuda", ffi::AV_PIX_FMT_YUV420P, 1280, 720).is_err());
         assert!(resolve_placebo_output_key("software", ffi::AV_PIX_FMT_CUDA, 1280, 720).is_err());
+
+        // Native and hybrid derived-Vulkan route agreement (8-bit NV12 + 10-bit P010LE).
+        let vk_key = resolve_placebo_output_key("vulkan", ffi::AV_PIX_FMT_P010LE, 3840, 2160)
+            .expect("resolve vulkan 10-bit output key");
+        assert_eq!(vk_key.kind, OutputPoolKind::Vulkan);
+        assert_eq!(vk_key.encoder_pix_fmt(), ffi::AV_PIX_FMT_VULKAN);
+
+        let vk_valid = PlaceboRouteSnapshot {
+            output_key: vk_key,
+            hw_device_type: ffi::AV_HWDEVICE_TYPE_VULKAN,
+            hw_device_addr: Some(0x7000),
+            pool_frames_addr: Some(0x8000),
+            enc_name: "hevc_vulkan",
+            enc_width: 3840,
+            enc_height: 2160,
+            enc_pix_fmt: ffi::AV_PIX_FMT_VULKAN,
+            enc_device_addr: Some(0x7000),
+            enc_frames: Some(FramesCtxSnapshot {
+                format: ffi::AV_PIX_FMT_VULKAN,
+                sw_format: ffi::AV_PIX_FMT_P010LE,
+                width: 3840,
+                height: 2160,
+                device_type: ffi::AV_HWDEVICE_TYPE_VULKAN,
+                frames_data_addr: 0x8000,
+                device_data_addr: Some(0x7000),
+            }),
+        };
+        assert!(verify_placebo_route_snapshot(&vk_valid).is_ok());
+
+        let mut vk_wrong_enc = vk_valid;
+        vk_wrong_enc.enc_name = "hevc_vaapi";
+        assert!(verify_placebo_route_snapshot(&vk_wrong_enc).is_err());
+
+        let mut vk_wrong_pixfmt = vk_valid;
+        vk_wrong_pixfmt.enc_pix_fmt = ffi::AV_PIX_FMT_VAAPI;
+        assert!(verify_placebo_route_snapshot(&vk_wrong_pixfmt).is_err());
+
+        let mut vk_wrong_dev_type = vk_valid;
+        vk_wrong_dev_type.hw_device_type = ffi::AV_HWDEVICE_TYPE_VAAPI;
+        assert!(verify_placebo_route_snapshot(&vk_wrong_dev_type).is_err());
+
+        let mut vk_wrong_dev_addr = vk_valid;
+        vk_wrong_dev_addr.enc_device_addr = Some(0x9999);
+        assert!(verify_placebo_route_snapshot(&vk_wrong_dev_addr).is_err());
+    }
+
+    #[test]
+    fn direct_placebo_vulkan_gating_requires_shared_vk_device() {
+        let vk_job = JobStartPayload {
+            video_codec: "hevc".to_string(),
+            decode_backend: "vulkan".to_string(),
+            encode_backend: "vulkan".to_string(),
+            target_width: 1920,
+            target_height: 1080,
+            target_bit_depth: 10,
+            ..Default::default()
+        };
+        let hw = PersistentHwState::software_only();
+        assert!(!hw.pl_vulkan_shared);
+        assert!(!can_use_direct_placebo_pipeline(&vk_job, &hw));
+
+        // Even with pl_ctx present, unshared headless Vulkan must reject Vulkan Video jobs.
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            false,
+            false,
+            true,
+            &vk_job
+        ));
     }
 }

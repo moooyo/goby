@@ -11,12 +11,12 @@ pub use config::{
     PipelineMode, PlaceboPreset, RenderRequest,
 };
 pub use device::{
-    PlCache, PlGpuContext, PlLog, PlVulkan, DEFAULT_CACHE_MAX_OBJECT_BYTES,
-    DEFAULT_CACHE_MAX_TOTAL_BYTES,
+    query_av_vulkan_device_info, PlCache, PlGpuContext, PlLog, PlVulkan, VulkanDeviceInfo,
+    DEFAULT_CACHE_MAX_OBJECT_BYTES, DEFAULT_CACHE_MAX_TOTAL_BYTES,
 };
 pub use interop::{
     check_non_blank_luma, render_frame_auto, render_frame_with_overlays,
-    render_frame_with_overlays_ex, strip_hdr_side_data, wait_vaapi_frame,
+    render_frame_with_overlays_ex, strip_hdr_side_data, vulkan_frame_sem_value, wait_vaapi_frame,
 };
 pub use overlay::{
     BitmapOverlayCue, BitmapOverlayRectRef, GpuBitmapOverlayCache, GpuMonoOverlayCache,
@@ -438,5 +438,278 @@ mod tests {
             ffi::goby_pl_tex_pool_destroy(&mut pool, ptr::null_mut());
             assert!(pool.is_null());
         }
+    }
+
+    #[test]
+    fn vulkan_device_info_helpers_and_null_guards() {
+        unsafe {
+            assert!(query_av_vulkan_device_info(ptr::null()).is_err());
+            assert_eq!(vulkan_frame_sem_value(ptr::null()), 0);
+        }
+        let info = VulkanDeviceInfo {
+            vendor_id: 0x1002,
+            device_id: 0x744c,
+            driver_version: 0x0600_0001,
+            device_type: ffi::GOBY_VK_DEVICE_TYPE_DISCRETE_GPU,
+            encode_codecs: ffi::GOBY_VK_CODEC_H264 | ffi::GOBY_VK_CODEC_HEVC,
+            decode_codecs: ffi::GOBY_VK_CODEC_H264
+                | ffi::GOBY_VK_CODEC_HEVC
+                | ffi::GOBY_VK_CODEC_AV1,
+            device_name: "AMD Radeon RX 7900".to_string(),
+        };
+        assert!(!info.is_software_cpu());
+        assert_eq!(info.vendor_name(), "amd");
+        assert!(info.supports_encode("h264"));
+        assert!(info.supports_encode("HEVC"));
+        assert!(!info.supports_encode("av1"));
+        assert!(info.supports_decode("av1"));
+        assert!(!info.supports_decode("vp9"));
+
+        let cpu_info = VulkanDeviceInfo {
+            vendor_id: 0x10005,
+            device_id: 0,
+            driver_version: 1,
+            device_type: ffi::GOBY_VK_DEVICE_TYPE_CPU,
+            encode_codecs: 0,
+            decode_codecs: 0,
+            device_name: "llvmpipe".to_string(),
+        };
+        assert!(cpu_info.is_software_cpu());
+        assert_eq!(cpu_info.vendor_name(), "unknown");
+    }
+
+    #[test]
+    fn vulkan_shared_device_zero_copy_nv12_p010_overlay_and_timeline_sem() {
+        let require_vk = PipelineMode::allow_sw_vulkan_from_env();
+        let mut vk_raw: *mut goby_libav::ffi::AVBufferRef = ptr::null_mut();
+        let create_rc = unsafe {
+            goby_libav::ffi::av_hwdevice_ctx_create(
+                &mut vk_raw,
+                goby_libav::ffi::AV_HWDEVICE_TYPE_VULKAN,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if create_rc < 0 || vk_raw.is_null() {
+            if require_vk {
+                panic!(
+                    "GOBY_PLACEBO_ALLOW_SW_VULKAN=1 set, but av_hwdevice_ctx_create(VULKAN) failed: {}",
+                    goby_libav::av_err_string(create_rc)
+                );
+            }
+            eprintln!("skipping real Vulkan render test: no Vulkan ICD available");
+            return;
+        }
+        let vk_dev = goby_libav::AvBufferRef::from_raw(vk_raw).expect("valid vk AvBufferRef");
+
+        let info = unsafe { query_av_vulkan_device_info(vk_dev.as_ptr()) }
+            .expect("query_av_vulkan_device_info");
+        assert!(
+            !info.device_name.is_empty(),
+            "expected non-empty VkPhysicalDeviceProperties.deviceName"
+        );
+        assert!(
+            info.vendor_id != 0,
+            "expected non-zero VkPhysicalDeviceProperties.vendorID"
+        );
+        if info.is_software_cpu() && !require_vk {
+            eprintln!(
+                "skipping real Vulkan render test on software ICD '{}' without GOBY_PLACEBO_ALLOW_SW_VULKAN=1",
+                info.device_name
+            );
+            return;
+        }
+
+        let pl_ctx = unsafe {
+            PlGpuContext::import_from_av_vulkan_ctx(
+                vk_dev.as_ptr().cast::<ffi::AVBufferRef>(),
+                None,
+            )
+        }
+        .expect("import shared AVVulkanDeviceContext into PlGpuContext");
+
+        // Build a patterned 10-bit HDR10 (BT.2020 + PQ) P010LE source frame.
+        let (w, h) = (128i32, 128i32);
+        let mut hdr_src = goby_libav::AvFrame::alloc().expect("alloc hdr_src");
+        unsafe {
+            let fp = hdr_src.as_mut_ptr();
+            (*fp).format = goby_libav::ffi::AV_PIX_FMT_P010LE as i32;
+            (*fp).width = w;
+            (*fp).height = h;
+            (*fp).color_primaries = goby_libav::ffi::AVCOL_PRI_BT2020;
+            (*fp).color_trc = goby_libav::ffi::AVCOL_TRC_SMPTE2084;
+            (*fp).colorspace = goby_libav::ffi::AVCOL_SPC_BT2020_NCL;
+            (*fp).color_range = goby_libav::ffi::AVCOL_RANGE_MPEG;
+            assert!(goby_libav::ffi::av_frame_get_buffer(fp, 32) >= 0);
+
+            let y_ls = (*fp).linesize[0] as usize;
+            let uv_ls = (*fp).linesize[1] as usize;
+            for r in 0..(h as usize) {
+                let row = (*fp).data[0].add(r * y_ls).cast::<u16>();
+                for c in 0..(w as usize) {
+                    let y10 = (128 + ((r * 5 + c * 4) % 720)) as u16;
+                    *row.add(c) = y10 << 6;
+                }
+            }
+            for r in 0..((h / 2) as usize) {
+                let row = (*fp).data[1].add(r * uv_ls).cast::<u16>();
+                for c in 0..(w as usize) {
+                    *row.add(c) = 512u16 << 6;
+                }
+            }
+        }
+
+        // Case A: HDR10 -> SDR BT.2390 tone-map into 8-bit NV12 AV_PIX_FMT_VULKAN
+        // with a GPU RGBA8 bitmap subtitle overlay and async timeline-semaphore flush.
+        {
+            let mut pool_nv12 = OutputSurfacePool::new_vulkan(
+                &vk_dev,
+                goby_libav::ffi::AV_PIX_FMT_NV12,
+                w,
+                h,
+                4,
+            )
+            .expect("OutputSurfacePool::new_vulkan NV12");
+            let mut dst_nv12 = pool_nv12.alloc_frame().expect("alloc NV12 AV_PIX_FMT_VULKAN");
+
+            let sub_rgba = vec![255u8; 32 * 16 * 4];
+            let mut bmp_cache = GpuBitmapOverlayCache::new();
+            bmp_cache
+                .sync_cue(
+                    &pl_ctx,
+                    1,
+                    w,
+                    h,
+                    &[BitmapOverlayRectRef {
+                        x: 48,
+                        y: 96,
+                        w: 32,
+                        h: 16,
+                        rgba: &sub_rgba,
+                    }],
+                )
+                .expect("sync GPU bitmap subtitle overlay");
+
+            let req_tm = RenderRequest {
+                preset: PlaceboPreset::Balanced,
+                preserve_hdr: false,
+                deinterlace: false,
+            };
+            unsafe {
+                render_frame_with_overlays_ex(
+                    &pl_ctx,
+                    hdr_src.as_ptr(),
+                    dst_nv12.as_mut_ptr(),
+                    &req_tm,
+                    Some(&mut bmp_cache),
+                    None,
+                    false,
+                )
+                .expect("HDR10 -> NV12 AV_PIX_FMT_VULKAN render with overlay");
+
+                let sem_val = vulkan_frame_sem_value(dst_nv12.as_ptr());
+                eprintln!(
+                    "real Vulkan NV12 render ok: device='{}' vendor=0x{:04x} sem_value={}",
+                    info.device_name, info.vendor_id, sem_val
+                );
+                assert!(
+                    sem_val > 0,
+                    "expected NV12 AVVkFrame timeline semaphore to advance, got {}",
+                    sem_val
+                );
+                assert!(
+                    check_non_blank_luma(dst_nv12.as_ptr()),
+                    "expected non-blank luma downloaded from NV12 AV_PIX_FMT_VULKAN"
+                );
+                assert_eq!(
+                    (*dst_nv12.as_ptr()).color_primaries,
+                    goby_libav::ffi::AVCOL_PRI_BT709
+                );
+                assert_eq!(
+                    (*dst_nv12.as_ptr()).color_trc,
+                    goby_libav::ffi::AVCOL_TRC_BT709
+                );
+            }
+        }
+
+        // Case B: HDR10 PreserveHDR into 10-bit P010LE AV_PIX_FMT_VULKAN with a
+        // GPU R8 monochrome glyph overlay and async timeline-semaphore flush.
+        {
+            let mut pool_p010 = OutputSurfacePool::new_vulkan(
+                &vk_dev,
+                goby_libav::ffi::AV_PIX_FMT_P010LE,
+                w,
+                h,
+                4,
+            )
+            .expect("OutputSurfacePool::new_vulkan P010LE");
+            let mut dst_p010 = pool_p010
+                .alloc_frame()
+                .expect("alloc P010LE AV_PIX_FMT_VULKAN");
+
+            let glyph_r8 = vec![240u8; 24 * 12];
+            let mut mono_cache = GpuMonoOverlayCache::new();
+            mono_cache
+                .sync_rects(
+                    &pl_ctx,
+                    w,
+                    h,
+                    &[MonoOverlayRectRef {
+                        dst_x: 16,
+                        dst_y: 80,
+                        w: 24,
+                        h: 12,
+                        stride: 24,
+                        color_rgba: 0xFFFF_FF00, // opaque white (A = 255 - 0x00)
+                        bitmap: &glyph_r8,
+                    }],
+                )
+                .expect("sync GPU mono glyph overlay");
+
+            let req_hdr = RenderRequest {
+                preset: PlaceboPreset::Balanced,
+                preserve_hdr: true,
+                deinterlace: false,
+            };
+            unsafe {
+                render_frame_with_overlays_ex(
+                    &pl_ctx,
+                    hdr_src.as_ptr(),
+                    dst_p010.as_mut_ptr(),
+                    &req_hdr,
+                    None,
+                    Some(&mut mono_cache),
+                    false,
+                )
+                .expect("HDR10 PreserveHDR -> P010LE AV_PIX_FMT_VULKAN render with overlay");
+
+                let sem_val = vulkan_frame_sem_value(dst_p010.as_ptr());
+                eprintln!(
+                    "real Vulkan P010LE render ok: device='{}' vendor=0x{:04x} sem_value={}",
+                    info.device_name, info.vendor_id, sem_val
+                );
+                assert!(
+                    sem_val > 0,
+                    "expected P010LE AVVkFrame timeline semaphore to advance, got {}",
+                    sem_val
+                );
+                assert!(
+                    check_non_blank_luma(dst_p010.as_ptr()),
+                    "expected non-blank luma downloaded from P010LE AV_PIX_FMT_VULKAN"
+                );
+                assert_eq!(
+                    (*dst_p010.as_ptr()).color_primaries,
+                    goby_libav::ffi::AVCOL_PRI_BT2020
+                );
+                assert_eq!(
+                    (*dst_p010.as_ptr()).color_trc,
+                    goby_libav::ffi::AVCOL_TRC_SMPTE2084
+                );
+            }
+        }
+
+        drop(pl_ctx);
+        drop(vk_dev);
     }
 }

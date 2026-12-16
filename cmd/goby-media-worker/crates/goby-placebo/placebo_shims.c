@@ -746,6 +746,105 @@ pl_gpu goby_pl_vulkan_gpu(pl_vulkan vk) {
     return vk->gpu;
 }
 
+int goby_pl_vulkan_device_info(
+    const struct AVBufferRef *vk_dev_ref,
+    struct goby_pl_vulkan_info *out
+) {
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+#if defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (!vk_dev_ref || !vk_dev_ref->data) {
+        return -1;
+    }
+    const AVHWDeviceContext *hw_ctx = (const AVHWDeviceContext *)vk_dev_ref->data;
+    if (hw_ctx->type != AV_HWDEVICE_TYPE_VULKAN || !hw_ctx->hwctx) {
+        return -2;
+    }
+    const AVVulkanDeviceContext *vk_ctx = (const AVVulkanDeviceContext *)hw_ctx->hwctx;
+    if (!vk_ctx->inst || !vk_ctx->phys_dev || !vk_ctx->get_proc_addr) {
+        return -3;
+    }
+    PFN_vkGetPhysicalDeviceProperties get_props =
+        (PFN_vkGetPhysicalDeviceProperties)vk_ctx->get_proc_addr(
+            vk_ctx->inst,
+            "vkGetPhysicalDeviceProperties"
+        );
+    if (!get_props) {
+        return -4;
+    }
+    VkPhysicalDeviceProperties props;
+    memset(&props, 0, sizeof(props));
+    get_props(vk_ctx->phys_dev, &props);
+
+    out->vendor_id = props.vendorID;
+    out->device_id = props.deviceID;
+    out->driver_version = props.driverVersion;
+    out->device_type = (uint32_t)props.deviceType;
+    size_t max_copy = sizeof(out->device_name) - 1;
+    size_t i_name = 0;
+    while (i_name < max_copy && props.deviceName[i_name] != '\0') {
+        out->device_name[i_name] = props.deviceName[i_name];
+        i_name++;
+    }
+    out->device_name[i_name] = '\0';
+
+    for (int i = 0; i < vk_ctx->nb_qf; i++) {
+        const AVVulkanDeviceQueueFamily *qf = &vk_ctx->qf[i];
+        uint32_t ops = (uint32_t)qf->video_caps;
+        (void)ops;
+#ifdef VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR
+        if ((ops & (uint32_t)VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) != 0u) {
+            out->encode_codecs |= GOBY_VK_CODEC_H264;
+        }
+#endif
+#ifdef VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR
+        if ((ops & (uint32_t)VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) != 0u) {
+            out->encode_codecs |= GOBY_VK_CODEC_HEVC;
+        }
+#endif
+#ifdef VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR
+        if ((ops & (uint32_t)VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) != 0u) {
+            out->encode_codecs |= GOBY_VK_CODEC_AV1;
+        }
+#endif
+#ifdef VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR
+        if ((ops & (uint32_t)VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) != 0u) {
+            out->decode_codecs |= GOBY_VK_CODEC_H264;
+        }
+#endif
+#ifdef VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR
+        if ((ops & (uint32_t)VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR) != 0u) {
+            out->decode_codecs |= GOBY_VK_CODEC_HEVC;
+        }
+#endif
+#ifdef VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR
+        if ((ops & (uint32_t)VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR) != 0u) {
+            out->decode_codecs |= GOBY_VK_CODEC_AV1;
+        }
+#endif
+    }
+    return 0;
+#else
+    (void)vk_dev_ref;
+    return -1;
+#endif
+}
+
+uint64_t goby_pl_vulkan_frame_sem_value(const struct AVFrame *frame) {
+#if defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (!frame || frame->format != AV_PIX_FMT_VULKAN || !frame->data[0]) {
+        return 0;
+    }
+    const AVVkFrame *vkf = (const AVVkFrame *)frame->data[0];
+    return vkf->sem_value[0];
+#else
+    (void)frame;
+    return 0;
+#endif
+}
+
 void goby_pl_strip_hdr_side_data(struct AVFrame *frame) {
     if (!frame) {
         return;
@@ -1084,17 +1183,16 @@ struct AVBufferRef *goby_pl_cuda_create_output_frames(
     return frames_ref;
 }
 
-struct AVBufferRef *goby_pl_vulkan_create_output_frames(
+#if defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+static struct AVBufferRef *goby_pl_vulkan_try_init_frames(
     struct AVBufferRef *vk_dev_ref,
     int sw_pix_fmt,
     int width,
     int height,
-    int pool_size
+    int pool_size,
+    VkImageUsageFlags usage,
+    VkImageCreateFlags img_flags
 ) {
-#if defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
-    if (!vk_dev_ref || width <= 0 || height <= 0) {
-        return NULL;
-    }
     AVBufferRef *frames_ref = av_hwframe_ctx_alloc(vk_dev_ref);
     if (!frames_ref) {
         return NULL;
@@ -1106,14 +1204,113 @@ struct AVBufferRef *goby_pl_vulkan_create_output_frames(
     fc->height = height;
     fc->initial_pool_size = (pool_size > 0) ? pool_size : 16;
 
-    /* Leave AVVulkanFramesContext.usage at 0 so FFmpeg's hwcontext_vulkan
-     * selects the full driver-supported image usage mask (SAMPLED | STORAGE |
-     * TRANSFER_SRC | TRANSFER_DST | VIDEO_ENCODE_SRC_BIT_KHR when available). */
+    AVVulkanFramesContext *vkfc = (AVVulkanFramesContext *)fc->hwctx;
+    vkfc->tiling = VK_IMAGE_TILING_OPTIMAL;
+    vkfc->usage = (VkImageUsageFlagBits)usage;
+    vkfc->img_flags = img_flags;
+
     if (av_hwframe_ctx_init(frames_ref) < 0) {
         av_buffer_unref(&frames_ref);
         return NULL;
     }
     return frames_ref;
+}
+#endif
+
+struct AVBufferRef *goby_pl_vulkan_create_output_frames(
+    struct AVBufferRef *vk_dev_ref,
+    int sw_pix_fmt,
+    int width,
+    int height,
+    int pool_size
+) {
+#if defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (!vk_dev_ref || width <= 0 || height <= 0) {
+        return NULL;
+    }
+
+    /* libplacebo's pl_render_image requires VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+     * on the wrapped AVVkFrame planes (FFmpeg's default usage=0 omits it).
+     * Multi-planar YUV images (NV12 / P010LE) also require MUTABLE_FORMAT |
+     * EXTENDED_USAGE so per-plane R8/RG8/R16/RG16 views can be rendered as color
+     * attachments while keeping the composite image usable for Vulkan Video encode. */
+    const VkImageUsageFlags base_usage =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkImageCreateFlags ext_flags =
+        VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+
+    struct goby_pl_vulkan_info vk_info;
+    int has_vk_encode =
+        (goby_pl_vulkan_device_info(vk_dev_ref, &vk_info) == 0) &&
+        (vk_info.encode_codecs != 0u);
+
+#ifdef VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR
+    if (has_vk_encode) {
+        AVBufferRef *f = goby_pl_vulkan_try_init_frames(
+            vk_dev_ref,
+            sw_pix_fmt,
+            width,
+            height,
+            pool_size,
+            base_usage | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR,
+            ext_flags
+        );
+        if (f) {
+            return f;
+        }
+        f = goby_pl_vulkan_try_init_frames(
+            vk_dev_ref,
+            sw_pix_fmt,
+            width,
+            height,
+            pool_size,
+            base_usage | VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR,
+            ext_flags
+        );
+        if (f) {
+            return f;
+        }
+    }
+#else
+    (void)has_vk_encode;
+#endif
+
+    AVBufferRef *f = goby_pl_vulkan_try_init_frames(
+        vk_dev_ref,
+        sw_pix_fmt,
+        width,
+        height,
+        pool_size,
+        base_usage | VK_IMAGE_USAGE_STORAGE_BIT,
+        ext_flags
+    );
+    if (f) {
+        return f;
+    }
+    f = goby_pl_vulkan_try_init_frames(
+        vk_dev_ref,
+        sw_pix_fmt,
+        width,
+        height,
+        pool_size,
+        base_usage,
+        ext_flags
+    );
+    if (f) {
+        return f;
+    }
+    return goby_pl_vulkan_try_init_frames(
+        vk_dev_ref,
+        sw_pix_fmt,
+        width,
+        height,
+        pool_size,
+        base_usage,
+        0
+    );
 #else
     (void)vk_dev_ref;
     (void)sw_pix_fmt;
@@ -1371,6 +1568,8 @@ static int goby_pl_render_internal(
     bool dst_borrowed = false;
     bool dst_recreated = false;
     bool dst_is_vaapi = false;
+    bool dst_is_vulkan = (dst->format == AV_PIX_FMT_VULKAN);
+    bool src_is_vaapi = (src->format == AV_PIX_FMT_VAAPI);
     bool dst_cuda_sw_upload = false;
     AVFrame *drm_src = NULL;
     AVFrame *cuda_mapped_src = NULL;
@@ -1676,6 +1875,19 @@ cleanup:
     }
     if (src_mapped) {
         pl_unmap_avframe(gpu, &src_frame);
+    }
+    if (rc == 0 && dst_is_vulkan) {
+        /* pl_unmap_avframe schedules the layout release and AVVkFrame.sem_value[]
+         * timeline-semaphore signal in libplacebo's command queue. For VA-API
+         * DMA-BUF sources (no Vulkan timeline semaphore), finish synchronously so
+         * the VA-API surface cannot be recycled while Vulkan is still sampling it;
+         * otherwise flush non-blockingly so vkQueueSubmit runs before Stage 3
+         * hands `dst` to h264_vulkan/hevc_vulkan/av1_vulkan with zero CPU stall. */
+        if (src_is_vaapi) {
+            pl_gpu_finish(gpu);
+        } else {
+            pl_gpu_flush(gpu);
+        }
     }
     if (!dst_borrowed) {
         for (int i = 0; i < 4; i++) {

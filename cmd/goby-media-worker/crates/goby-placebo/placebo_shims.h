@@ -81,9 +81,45 @@ pl_cache goby_pl_cache_create(size_t max_object_size, size_t max_total_size);
 size_t goby_pl_cache_save_buf(pl_cache cache, uint8_t *buf, size_t len);
 int goby_pl_cache_load_buf(pl_cache cache, const uint8_t *buf, size_t len);
 
+#define GOBY_VK_CODEC_H264 (1u << 0)
+#define GOBY_VK_CODEC_HEVC (1u << 1)
+#define GOBY_VK_CODEC_AV1  (1u << 2)
+
+#define GOBY_VK_DEVICE_TYPE_OTHER          0u
+#define GOBY_VK_DEVICE_TYPE_INTEGRATED_GPU 1u
+#define GOBY_VK_DEVICE_TYPE_DISCRETE_GPU   2u
+#define GOBY_VK_DEVICE_TYPE_VIRTUAL_GPU    3u
+#define GOBY_VK_DEVICE_TYPE_CPU            4u
+
+struct goby_pl_vulkan_info {
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint32_t driver_version;
+    uint32_t device_type;
+    uint32_t encode_codecs;
+    uint32_t decode_codecs;
+    char device_name[256];
+};
+
 pl_vulkan goby_pl_vulkan_create_headless(pl_log log, int allow_software);
 pl_vulkan goby_pl_vulkan_import_av_ctx(pl_log log, const struct AVBufferRef *vk_dev_ref);
 pl_gpu goby_pl_vulkan_gpu(pl_vulkan vk);
+
+/*
+ * Inspects an FFmpeg AV_HWDEVICE_TYPE_VULKAN device context, populating
+ * VkPhysicalDeviceProperties fields and Vulkan Video encode/decode codec
+ * bitmasks (GOBY_VK_CODEC_*). Returns 0 on success or a negative error code.
+ */
+int goby_pl_vulkan_device_info(
+    const struct AVBufferRef *vk_dev_ref,
+    struct goby_pl_vulkan_info *out
+);
+
+/*
+ * Returns AVVkFrame.sem_value[0] for an AV_PIX_FMT_VULKAN frame, or 0 for
+ * null/non-Vulkan frames.
+ */
+uint64_t goby_pl_vulkan_frame_sem_value(const struct AVFrame *frame);
 
 void goby_pl_strip_hdr_side_data(struct AVFrame *frame);
 
