@@ -12,8 +12,11 @@ import {
 } from '../bitmap/renderer.ts';
 import type { DecodedVobSubCueBitmap, ParsedVobSubTrack } from '../bitmap/worker.ts';
 import {
+  acquireSharedBitmapDecodeWorker,
   BitmapDecodeWorkerClient,
+  DecodedCueLru,
   disposeDecodedVobSubCueBitmap,
+  releaseSharedBitmapDecodeWorker,
 } from '../bitmap/workerClient.ts';
 import type { GpuCompositorBackend, SubtitleBitmapItem } from '../gpuCompositor.ts';
 import { findVobSubCueIndexAtTime } from './parser.ts';
@@ -28,20 +31,21 @@ export interface VobSubTrackSourceOptions {
 export class VobSubTrackSource implements BitmapTrackSource {
   private readonly url: string;
   private readonly workerClient: BitmapDecodeWorkerClient;
-  private readonly ownsWorkerClient: boolean;
-  private readonly maxCachedCues: number;
+  private readonly usesSharedWorker: boolean;
+  private readonly decodedCueCache: DecodedCueLru<number, DecodedVobSubCueBitmap>;
   private ctx: BitmapTrackSourceContext | null = null;
   private track: ParsedVobSubTrack | null = null;
-  private readonly decodedCueCache = new Map<number, DecodedVobSubCueBitmap>();
-  private readonly inflightCueDecodes = new Set<number>();
   private disposed = false;
 
   constructor(url: string, options?: VobSubTrackSourceOptions) {
     this.url = url;
-    this.ownsWorkerClient = !options?.workerClient;
-    this.workerClient = options?.workerClient ?? new BitmapDecodeWorkerClient();
+    this.usesSharedWorker = !options?.workerClient;
+    this.workerClient = options?.workerClient ?? acquireSharedBitmapDecodeWorker();
     const configured = options?.maxCachedCues ?? DEFAULT_VOBSUB_DECODED_CUE_CACHE_SIZE;
-    this.maxCachedCues = Number.isFinite(configured) && configured >= 1 ? Math.floor(configured) : 1;
+    this.decodedCueCache = new DecodedCueLru<number, DecodedVobSubCueBitmap>(configured, (val) => {
+      this.ctx?.evictTexture(val);
+      disposeDecodedVobSubCueBitmap(val);
+    });
   }
 
   /** Number of decoded cues currently retained in the bounded main-thread LRU cache. */
@@ -114,23 +118,27 @@ export class VobSubTrackSource implements BitmapTrackSource {
     }
 
     const cue = track.cues[cueIdx]!;
-    let decoded = this.touchCachedCue(cueIdx);
+    let decoded = this.decodedCueCache.touch(cueIdx);
     if (!decoded) {
       if (!this.workerClient.hasWorker) {
         // Synchronous inline fallback when Web Workers are unavailable (e.g. Node unit tests).
         decoded = this.workerClient.decodeVobSubCueSync(track.trackId, cueIdx);
         if (decoded) {
-          this.putCachedCue(cueIdx, decoded);
+          this.decodedCueCache.put(cueIdx, decoded);
         }
       } else {
-        this.scheduleCueDecode(track.trackId, cueIdx);
+        this.scheduleCueDecode(track.trackId, cueIdx, true);
+        this.prefetchNextCue(track, cueIdx);
         return {
           key: `vobsub:pending:${cueIdx}`,
           items: [],
+          pending: true,
           fallbackIntrinsicWidth: track.canvasWidth || undefined,
           fallbackIntrinsicHeight: track.canvasHeight || undefined,
         };
       }
+    } else {
+      this.prefetchNextCue(track, cueIdx);
     }
 
     if (!decoded) {
@@ -162,71 +170,47 @@ export class VobSubTrackSource implements BitmapTrackSource {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.inflightCueDecodes.clear();
-    for (const [, cached] of this.decodedCueCache) {
-      this.ctx?.evictTexture(cached);
-      disposeDecodedVobSubCueBitmap(cached);
-    }
     this.decodedCueCache.clear();
     if (this.track) {
       this.workerClient.releaseVobSub(this.track.trackId);
       this.track = null;
     }
-    if (this.ownsWorkerClient) {
-      this.workerClient.dispose();
+    if (this.usesSharedWorker) {
+      releaseSharedBitmapDecodeWorker(this.workerClient);
     }
     this.ctx = null;
   }
 
-  private touchCachedCue(cueIdx: number): DecodedVobSubCueBitmap | null {
-    const existing = this.decodedCueCache.get(cueIdx);
-    if (!existing) {
-      return null;
-    }
-    this.decodedCueCache.delete(cueIdx);
-    this.decodedCueCache.set(cueIdx, existing);
-    return existing;
-  }
-
-  private putCachedCue(cueIdx: number, decoded: DecodedVobSubCueBitmap): void {
-    const prev = this.decodedCueCache.get(cueIdx);
-    if (prev) {
-      this.decodedCueCache.delete(cueIdx);
-      if (prev !== decoded) {
-        this.ctx?.evictTexture(prev);
-        disposeDecodedVobSubCueBitmap(prev);
-      }
-    }
-    this.decodedCueCache.set(cueIdx, decoded);
-
-    while (this.decodedCueCache.size > this.maxCachedCues) {
-      const oldest = this.decodedCueCache.entries().next();
-      if (oldest.done) break;
-      const [evictIdx, evictVal] = oldest.value;
-      this.decodedCueCache.delete(evictIdx);
-      this.ctx?.evictTexture(evictVal);
-      disposeDecodedVobSubCueBitmap(evictVal);
-    }
-  }
-
-  private scheduleCueDecode(trackId: number, cueIdx: number): void {
-    if (this.disposed || this.inflightCueDecodes.has(cueIdx)) {
+  private prefetchNextCue(track: ParsedVobSubTrack, cueIdx: number): void {
+    if (!this.workerClient.hasWorker || this.decodedCueCache.capacity < 2) {
       return;
     }
-    this.inflightCueDecodes.add(cueIdx);
+    const nextIdx = cueIdx + 1;
+    if (nextIdx >= track.cues.length) {
+      return;
+    }
+    this.scheduleCueDecode(track.trackId, nextIdx, false);
+  }
+
+  private scheduleCueDecode(trackId: number, cueIdx: number, foreground: boolean): void {
+    if (this.disposed || !this.decodedCueCache.tryStartInflight(cueIdx, foreground)) {
+      return;
+    }
     void this.workerClient
       .decodeVobSubCue(trackId, cueIdx)
       .then((decoded) => {
-        this.inflightCueDecodes.delete(cueIdx);
+        const shouldRepaint = this.decodedCueCache.finishInflight(cueIdx);
         if (this.disposed || !this.track || this.track.trackId !== trackId) {
           disposeDecodedVobSubCueBitmap(decoded);
           return;
         }
-        this.putCachedCue(cueIdx, decoded);
-        this.ctx?.requestRepaint(true);
+        this.decodedCueCache.put(cueIdx, decoded);
+        if (shouldRepaint) {
+          this.ctx?.requestRepaint(true);
+        }
       })
       .catch(() => {
-        this.inflightCueDecodes.delete(cueIdx);
+        this.decodedCueCache.finishInflight(cueIdx);
       });
   }
 }

@@ -41,13 +41,14 @@ emconfigure ./configure \
   --enable-encoder=flac \
   --enable-small \
   --cc=emcc --cxx=em++ --ar=emar --ranlib=emranlib --nm=emnm \
-  --extra-cflags="-O3 -flto"
+  --extra-cflags="-O3 -flto -msimd128"
 emmake make -j"\$(nproc)"
 emmake make install
 cd /work
-emcc -O3 -flto goby_audio_wasm.c \
+emcc -O3 -flto -msimd128 goby_audio_wasm.c \
   -I/work/ff/include /work/ff/lib/libavcodec.a /work/ff/lib/libswresample.a /work/ff/lib/libavutil.a \
   -sMODULARIZE=1 -sEXPORT_ES6=1 -sALLOW_MEMORY_GROWTH=1 \
+  -sFILESYSTEM=0 -sSUPPORT_ERRNO=0 -sMALLOC=emmalloc -sASSERTIONS=0 \
   -sENVIRONMENT=web,worker,node \
   -sEXPORTED_FUNCTIONS='["_goby_audio_create","_goby_audio_reset","_goby_audio_destroy","_goby_audio_init_ptr","_goby_audio_init_len","_goby_audio_media_ptr","_goby_audio_media_len","_goby_audio_build_flac_init","_goby_audio_transcode_gbra","_malloc","_free"]' \
   -sEXPORTED_RUNTIME_METHODS='["HEAPU8"]' \

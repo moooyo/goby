@@ -336,6 +336,19 @@ export async function pumpTrackSegments(ctx: SegmentPumpContext): Promise<void> 
   }
 }
 
+interface WasmLookaheadResult {
+  readonly resp: Response;
+  readonly rawBuf: Uint8Array | null;
+  readonly released: boolean;
+}
+
+interface WasmLookaheadSlot {
+  readonly segIdx: number;
+  readonly ac: AbortController;
+  readonly detach: () => void;
+  readonly promise: Promise<WasmLookaheadResult>;
+}
+
 async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): Promise<void> {
   const initPos = computeInitialPullPosition(
     ctx.manifest,
@@ -361,141 +374,195 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
   let wasmFirstInEpoch = true;
   let hasReceivedAnySegment = false;
   let lastSegEndMs: number | null = null;
+  let wasmLookahead: WasmLookaheadSlot | null = null;
   const framer = new CmafFragmentFramer();
 
-  while (ctx.isActive() && !ctx.signal.aborted) {
-    if (
-      pendingSeekMs === null &&
-      Number.isFinite(knownTotalSegs) &&
-      segIdx >= knownTotalSegs
-    ) {
-      ctx.onEndOfStream();
-      return;
-    }
+  const cancelWasmLookahead = () => {
+    if (!wasmLookahead) return;
+    const slot = wasmLookahead;
+    wasmLookahead = null;
+    slot.ac.abort();
+    slot.detach();
+    void slot.promise
+      .then((res) => {
+        if (!res.released) {
+          ctx.store.abortResponse(res.resp);
+          return res.resp.body?.cancel().catch(() => undefined);
+        }
+        return undefined;
+      })
+      .catch(() => undefined);
+  };
 
-    // Wait for buffer budget BEFORE opening the next segment request so
-    // pausing or filling the forward buffer holds ZERO open HTTP connections.
-    await ctx.waitForBufferBudget(ctx.signal);
-    if (!ctx.isActive() || ctx.signal.aborted) return;
+  try {
+    while (ctx.isActive() && !ctx.signal.aborted) {
+      if (
+        pendingSeekMs === null &&
+        Number.isFinite(knownTotalSegs) &&
+        segIdx >= knownTotalSegs
+      ) {
+        ctx.onEndOfStream();
+        return;
+      }
 
-    const { controller: segAc, detach: detachSegAbort } = createLinkedAbortController(
-      ctx.signal,
-    );
-    let activeResp: Response | null = null;
-    let respReleased = false;
+      let claimedLookahead: WasmLookaheadSlot | null = null;
+      if (ctx.track.wasm_raw && pendingSeekMs === null && wasmLookahead) {
+        if (wasmLookahead.segIdx === segIdx) {
+          claimedLookahead = wasmLookahead;
+          wasmLookahead = null;
+        } else {
+          cancelWasmLookahead();
+        }
+      }
 
-    try {
-      let url: string;
+      // Wait for buffer budget BEFORE opening the next segment request so
+      // pausing or filling the forward buffer holds ZERO open HTTP connections.
+      // (A claimed lookahead slot has already gated its fetch on waitForBufferBudget.)
+      if (!claimedLookahead) {
+        await ctx.waitForBufferBudget(ctx.signal);
+        if (!ctx.isActive() || ctx.signal.aborted) return;
+      }
+
+      const { controller: segAc, detach: detachSegAbort } = claimedLookahead
+        ? { controller: claimedLookahead.ac, detach: claimedLookahead.detach }
+        : createLinkedAbortController(ctx.signal);
+      let activeResp: Response | null = null;
+      let respReleased = false;
+
       try {
-        url = buildSegmentUrl(ctx.track, segIdx, pendingSeekMs, ctx.resolveUrl);
-      } catch (err) {
-        ctx.onFatalError(
-          err instanceof Error ? err.message : 'Invalid CMAF segment URL',
-        );
-        return;
-      }
+        let resp: Response;
+        let preReadRawBuf: Uint8Array | null = null;
+        let queued: Promise<Response> | undefined;
+        let fetchStartedAt = performance.now();
 
-      // Launch init.mp4 and the first media segment in parallel on the wire,
-      // while keeping SourceBuffer.appendBuffer strictly ordered (init first).
-      const fetchStartedAt = performance.now();
-      const initPromise = ensureTrackInit(ctx);
-      const queued = pendingSeekMs === null ? ahead?.take(segIdx, segAc.signal) : undefined;
-      const segPromise = queued ?? ctx.store.fetchSegment(url, segAc.signal);
-      segPromise.catch(() => undefined);
-
-      const initReady = await initPromise;
-      if (!initReady || !ctx.isActive() || ctx.signal.aborted) {
-        segAc.abort();
-        void segPromise
-          .then((r) => {
-            ctx.store.abortResponse(r);
-            return r.body?.cancel().catch(() => undefined);
-          })
-          .catch(() => undefined);
-        return;
-      }
-
-      framer.reset();
-      const resp = await segPromise;
-      activeResp = resp;
-      if (!ctx.isActive() || ctx.signal.aborted) {
-        segAc.abort();
-        ctx.store.abortResponse(resp);
-        respReleased = true;
-        void resp.body?.cancel().catch(() => undefined);
-        return;
-      }
-
-      if (!resp.ok) {
-        void resp.body?.cancel().catch(() => undefined);
-        ctx.store.releaseResponse(resp);
-        respReleased = true;
-        if (resp.status === 404) {
-          // Never infer EOS from an in-range 404. Only treat 404 as clean EOS
-          // when past a verified authoritative segment count, past a verified
-          // final segment end timestamp, or on an unknown-duration stream after
-          // receiving at least one segment.
-          const isVerifiedPastEnd =
-            pendingSeekMs === null &&
-            segIdx > 0 &&
-            hasReceivedAnySegment &&
-            (authoritativeTotalSegs !== null
-              ? segIdx >= authoritativeTotalSegs
-              : ctx.manifest.duration_ms > 0
-                ? lastSegEndMs !== null &&
-                  lastSegEndMs >= ctx.manifest.duration_ms - SHORT_TAIL_EOS_TOLERANCE_MS
-                : true);
-          if (isVerifiedPastEnd) {
-            ctx.onEndOfStream();
+        if (claimedLookahead) {
+          const lookaheadRes = await claimedLookahead.promise;
+          resp = lookaheadRes.resp;
+          activeResp = resp;
+          respReleased = lookaheadRes.released;
+          preReadRawBuf = lookaheadRes.rawBuf;
+        } else {
+          let url: string;
+          try {
+            url = buildSegmentUrl(ctx.track, segIdx, pendingSeekMs, ctx.resolveUrl);
+          } catch (err) {
+            ctx.onFatalError(
+              err instanceof Error ? err.message : 'Invalid CMAF segment URL',
+            );
             return;
           }
-          ctx.onFatalError('CMAF segment HTTP 404', { httpStatus: 404 });
-          return;
-        }
-        if (isNonRetryableHttpStatus(resp.status)) {
-          ctx.onFatalError(`CMAF segment HTTP ${resp.status}`, {
-            httpStatus: resp.status,
-          });
-          return;
-        }
-        throw new RetryableSegmentError(`CMAF segment HTTP ${resp.status}`);
-      }
 
-      const local = ctx.store.media.fromBrowserCache(resp);
-      const countBytes = queued || local ? undefined : ctx.onBytes;
-      ahead?.observePolicy(resp);
-      const meta = parseSegmentResponseHeaders(resp.headers);
-      if (meta.segCount !== null && meta.segCount > 0) {
-        authoritativeTotalSegs = meta.segCount;
-        knownTotalSegs = meta.segCount;
-      }
+          // Launch init.mp4 and the first media segment in parallel on the wire,
+          // while keeping SourceBuffer.appendBuffer strictly ordered (init first).
+          fetchStartedAt = performance.now();
+          const initPromise = ensureTrackInit(ctx);
+          queued = pendingSeekMs === null ? ahead?.take(segIdx, segAc.signal) : undefined;
+          const segPromise = queued ?? ctx.store.fetchSegment(url, segAc.signal);
+          segPromise.catch(() => undefined);
 
-      if (ahead && ctx.downloadWidth && authoritativeTotalSegs !== null && meta.segIdx !== null) {
-        // The time-based alias may resolve to a different index than the grid estimate.
-        // Never speculate past an unknown end or trust a mismatched numbered response.
-        if ((pendingSeekMs === null && meta.segIdx !== segIdx) || meta.segIdx >= authoritativeTotalSegs) {
-          ctx.onFatalError('Unexpected CMAF segment index', { deterministic: true });
+          const initReady = await initPromise;
+          if (!initReady || !ctx.isActive() || ctx.signal.aborted) {
+            segAc.abort();
+            void segPromise
+              .then((r) => {
+                ctx.store.abortResponse(r);
+                return r.body?.cancel().catch(() => undefined);
+              })
+              .catch(() => undefined);
+            return;
+          }
+
+          framer.reset();
+          resp = await segPromise;
+          activeResp = resp;
+        }
+
+        if (!ctx.isActive() || ctx.signal.aborted) {
+          segAc.abort();
+          if (!respReleased) {
+            ctx.store.abortResponse(resp);
+            respReleased = true;
+            void resp.body?.cancel().catch(() => undefined);
+          }
           return;
         }
-        const width = parallelFailed ? 1 : Math.min(4, Math.max(1, Math.floor(ctx.downloadWidth())));
-        ahead.fill(meta.segIdx, authoritativeTotalSegs, width, (index) =>
-          buildSegmentUrl(ctx.track, index, null, ctx.resolveUrl),
-        );
-      }
-      if (ctx.track.wasm_raw) {
-        const rawBuf = await readResponseBytesAbortable(resp, segAc.signal, countBytes);
-        ctx.store.releaseResponse(resp);
-        respReleased = true;
-        if (!ctx.isActive() || ctx.signal.aborted) return;
-        if (rawBuf.byteLength === 0) {
-          throw new RetryableSegmentError('CMAF segment empty response body');
+
+        if (!resp.ok) {
+          void resp.body?.cancel().catch(() => undefined);
+          if (!respReleased) {
+            ctx.store.releaseResponse(resp);
+            respReleased = true;
+          }
+          if (resp.status === 404) {
+            // Never infer EOS from an in-range 404. Only treat 404 as clean EOS
+            // when past a verified authoritative segment count, past a verified
+            // final segment end timestamp, or on an unknown-duration stream after
+            // receiving at least one segment.
+            const isVerifiedPastEnd =
+              pendingSeekMs === null &&
+              segIdx > 0 &&
+              hasReceivedAnySegment &&
+              (authoritativeTotalSegs !== null
+                ? segIdx >= authoritativeTotalSegs
+                : ctx.manifest.duration_ms > 0
+                  ? lastSegEndMs !== null &&
+                    lastSegEndMs >= ctx.manifest.duration_ms - SHORT_TAIL_EOS_TOLERANCE_MS
+                  : true);
+            if (isVerifiedPastEnd) {
+              ctx.onEndOfStream();
+              return;
+            }
+            ctx.onFatalError('CMAF segment HTTP 404', { httpStatus: 404 });
+            return;
+          }
+          if (isNonRetryableHttpStatus(resp.status)) {
+            ctx.onFatalError(`CMAF segment HTTP ${resp.status}`, {
+              httpStatus: resp.status,
+            });
+            return;
+          }
+          throw new RetryableSegmentError(`CMAF segment HTTP ${resp.status}`);
         }
-        const resolvedIdx = meta.segIdx !== null ? meta.segIdx : segIdx;
-        const isLastSeg =
-          Number.isFinite(knownTotalSegs) && resolvedIdx + 1 >= knownTotalSegs;
-        let decoded;
-        try {
-          decoded = await ctx.getWasmAudioDecoder().transcode(rawBuf, {
+
+        const local = ctx.store.media.fromBrowserCache(resp);
+        const countBytes = queued || local ? undefined : ctx.onBytes;
+        ahead?.observePolicy(resp);
+        const meta = parseSegmentResponseHeaders(resp.headers);
+        if (meta.segCount !== null && meta.segCount > 0) {
+          authoritativeTotalSegs = meta.segCount;
+          knownTotalSegs = meta.segCount;
+        }
+
+        if (ahead && ctx.downloadWidth && authoritativeTotalSegs !== null && meta.segIdx !== null) {
+          // The time-based alias may resolve to a different index than the grid estimate.
+          // Never speculate past an unknown end or trust a mismatched numbered response.
+          if ((pendingSeekMs === null && meta.segIdx !== segIdx) || meta.segIdx >= authoritativeTotalSegs) {
+            ctx.onFatalError('Unexpected CMAF segment index', { deterministic: true });
+            return;
+          }
+          const width = parallelFailed ? 1 : Math.min(4, Math.max(1, Math.floor(ctx.downloadWidth())));
+          ahead.fill(meta.segIdx, authoritativeTotalSegs, width, (index) =>
+            buildSegmentUrl(ctx.track, index, null, ctx.resolveUrl),
+          );
+        }
+        if (ctx.track.wasm_raw) {
+          const rawBuf =
+            preReadRawBuf ??
+            (await readResponseBytesAbortable(resp, segAc.signal, countBytes));
+          if (!respReleased) {
+            ctx.store.releaseResponse(resp);
+            respReleased = true;
+          }
+          if (!ctx.isActive() || ctx.signal.aborted) return;
+          if (rawBuf.byteLength === 0) {
+            throw new RetryableSegmentError('CMAF segment empty response body');
+          }
+          const resolvedIdx: number = meta.segIdx !== null ? meta.segIdx : segIdx;
+          const isLastSeg =
+            Number.isFinite(knownTotalSegs) && resolvedIdx + 1 >= knownTotalSegs;
+
+          let transcodeFailed = false;
+          const transcodePromise = ctx.getWasmAudioDecoder().transcode(rawBuf, {
             sequenceNumber: resolvedIdx + 1,
             targetChannels: ctx.track.channels ?? 2,
             reset: wasmFirstInEpoch,
@@ -503,237 +570,317 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
             needInit: !ctx.isInitSent(),
             transferInput: true,
           });
-        } catch (werr) {
+          transcodePromise.catch(() => {
+            transcodeFailed = true;
+          });
+
+          // Pipeline a 1-slot lookahead fetch of segIdx + 1 while WASM decodes segIdx.
+          const nextIdx: number = resolvedIdx + 1;
+          const canLookahead =
+            !isLastSeg &&
+            !parallelFailed &&
+            (pendingSeekMs === null || meta.segIdx !== null) &&
+            Number.isFinite(knownTotalSegs) &&
+            nextIdx < knownTotalSegs &&
+            !wasmLookahead;
+          if (canLookahead) {
+            let nextUrl: string | null = null;
+            try {
+              nextUrl = buildSegmentUrl(ctx.track, nextIdx, null, ctx.resolveUrl);
+            } catch {
+              nextUrl = null;
+            }
+            if (nextUrl) {
+              const { controller: lookaheadAc, detach: detachLookahead } =
+                createLinkedAbortController(ctx.signal);
+              const fetchUrl = nextUrl;
+              const lookaheadPromise: Promise<WasmLookaheadResult> = (async () => {
+                await ctx.waitForBufferBudget(lookaheadAc.signal);
+                if (transcodeFailed || !ctx.isActive() || lookaheadAc.signal.aborted) {
+                  throw new DOMException('Aborted', 'AbortError');
+                }
+                let nextResp: Response | null = null;
+                let nextReleased = false;
+                try {
+                  nextResp = await ctx.store.fetchSegment(fetchUrl, lookaheadAc.signal);
+                  if (transcodeFailed || !ctx.isActive() || lookaheadAc.signal.aborted) {
+                    lookaheadAc.abort();
+                    ctx.store.abortResponse(nextResp);
+                    nextReleased = true;
+                    void nextResp.body?.cancel().catch(() => undefined);
+                    throw new DOMException('Aborted', 'AbortError');
+                  }
+                  if (!nextResp.ok) {
+                    const r = nextResp;
+                    nextResp = null;
+                    return { resp: r, rawBuf: null, released: false };
+                  }
+                  const nextLocal = ctx.store.media.fromBrowserCache(nextResp);
+                  const nextBuf = await readResponseBytesAbortable(
+                    nextResp,
+                    lookaheadAc.signal,
+                    nextLocal ? undefined : ctx.onBytes,
+                  );
+                  ctx.store.releaseResponse(nextResp);
+                  nextReleased = true;
+                  return { resp: nextResp, rawBuf: nextBuf, released: true };
+                } finally {
+                  if (nextResp && !nextReleased) {
+                    lookaheadAc.abort();
+                    ctx.store.abortResponse(nextResp);
+                    void nextResp.body?.cancel().catch(() => undefined);
+                  }
+                }
+              })();
+              lookaheadPromise.catch(() => undefined);
+              wasmLookahead = {
+                segIdx: nextIdx,
+                ac: lookaheadAc,
+                detach: detachLookahead,
+                promise: lookaheadPromise,
+              };
+            }
+          }
+
+          let decoded;
+          try {
+            decoded = await transcodePromise;
+          } catch (werr) {
+            cancelWasmLookahead();
+            if (!ctx.isActive() || ctx.signal.aborted) return;
+            const msg = werr instanceof Error ? werr.message : 'WASM audio decode failed';
+            ctx.onFatalError(msg, { code: 'wasm_decode_failed', deterministic: true });
+            return;
+          }
+          wasmFirstInEpoch = false;
           if (!ctx.isActive() || ctx.signal.aborted) return;
-          const msg = werr instanceof Error ? werr.message : 'WASM audio decode failed';
-          ctx.onFatalError(msg, { code: 'wasm_decode_failed', deterministic: true });
-          return;
+          if (
+            !ctx.isInitSent() &&
+            decoded.initSegment &&
+            decoded.initSegment.byteLength > 0
+          ) {
+            ctx.markInitSent();
+            ctx.enqueueAppend(decoded.initSegment, true);
+          }
+          if (decoded.mediaSegment?.byteLength) {
+            ctx.enqueueAppend(decoded.mediaSegment);
+            hasReceivedAnySegment = true;
+          } else if (isLastSeg && !hasReceivedAnySegment) {
+            ctx.onFatalError('WASM audio decoder produced no frames', { code: 'wasm_decode_failed', deterministic: true });
+            return;
+          }
+          if (meta.segEndMs !== null) {
+            lastSegEndMs = meta.segEndMs;
+          }
+          ctx.onSegmentCompleted?.({
+            segIdx: resolvedIdx,
+            segCount: authoritativeTotalSegs,
+            segEndMs: meta.segEndMs,
+          });
+          segRetries = 0;
+          pendingSeekMs = null;
+          segIdx = resolvedIdx + 1;
+          if (Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
+            ctx.onEndOfStream();
+            return;
+          }
+          continue;
         }
-        wasmFirstInEpoch = false;
+
+        if (!resp.body) {
+          ctx.store.releaseResponse(resp);
+          respReleased = true;
+          throw new RetryableSegmentError('CMAF segment empty response body');
+        }
+
+        const reader = resp.body.getReader();
+        const onSegAbort = () => {
+          void reader.cancel().catch(() => undefined);
+        };
+        segAc.signal.addEventListener('abort', onSegAbort, { once: true });
+
+        const respReceivedAt = performance.now();
+        let firstChunkAt: number | null = null;
+        let lastChunkAt = respReceivedAt;
+        let segBytes = 0;
+        let bodyCompleted = false;
+
+        try {
+          while (ctx.isActive() && !segAc.signal.aborted) {
+            const { done, value } = await reader.read();
+            const readEnd = performance.now();
+            if (done) {
+              bodyCompleted = ctx.isActive() && !segAc.signal.aborted;
+              break;
+            }
+            if (!value || value.byteLength === 0) continue;
+
+            if (firstChunkAt === null) {
+              firstChunkAt = readEnd;
+            }
+            lastChunkAt = readEnd;
+            countBytes?.(value.byteLength);
+            segBytes += value.byteLength;
+
+            let fragments: Uint8Array[];
+            try {
+              fragments = framer.push(value);
+            } catch (ferr) {
+              if (ferr instanceof CmafFrameError) {
+                if (!ferr.retryable) {
+                  segAc.abort();
+                  await reader.cancel().catch(() => undefined);
+                  ctx.store.abortResponse(resp);
+                  respReleased = true;
+                  ctx.onFatalError(ferr.message, {
+                    code: ferr.code,
+                    deterministic: true,
+                  });
+                  return;
+                }
+                throw new RetryableSegmentError(ferr.message);
+              }
+              throw ferr;
+            }
+            for (const frag of fragments) {
+              if (ctx.waitForQueueHeadroom) {
+                await ctx.waitForQueueHeadroom(segAc.signal);
+              }
+              if (!ctx.isActive() || segAc.signal.aborted) return;
+              ctx.enqueueAppend(frag);
+            }
+          }
+        } finally {
+          segAc.signal.removeEventListener('abort', onSegAbort);
+          if (!bodyCompleted) {
+            segAc.abort();
+            await reader.cancel().catch(() => undefined);
+            if (!respReleased) {
+              ctx.store.abortResponse(resp);
+              respReleased = true;
+            }
+          } else if (!respReleased) {
+            ctx.store.releaseResponse(resp);
+            respReleased = true;
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignore if lock was already released.
+          }
+        }
+
         if (!ctx.isActive() || ctx.signal.aborted) return;
-        if (
-          !ctx.isInitSent() &&
-          decoded.initSegment &&
-          decoded.initSegment.byteLength > 0
-        ) {
-          ctx.markInitSent();
-          ctx.enqueueAppend(decoded.initSegment, true);
+
+        if (segBytes === 0) {
+          throw new RetryableSegmentError('CMAF segment empty response body');
         }
-        if (decoded.mediaSegment?.byteLength) {
-          ctx.enqueueAppend(decoded.mediaSegment);
-          hasReceivedAnySegment = true;
-        } else if (isLastSeg && !hasReceivedAnySegment) {
-          ctx.onFatalError('WASM audio decoder produced no frames', { code: 'wasm_decode_failed', deterministic: true });
-          return;
+
+        let trailing: Uint8Array[];
+        try {
+          trailing = framer.finish();
+        } catch (ferr) {
+          if (ferr instanceof CmafFrameError) {
+            if (!ferr.retryable) {
+              ctx.onFatalError(ferr.message, {
+                code: ferr.code,
+                deterministic: true,
+              });
+              return;
+            }
+            throw new RetryableSegmentError(ferr.message);
+          }
+          throw ferr;
         }
+        for (const frag of trailing) {
+          if (!ctx.isActive()) return;
+          ctx.enqueueAppend(frag);
+        }
+
+        const prevSegEndMs = lastSegEndMs;
+        hasReceivedAnySegment = true;
         if (meta.segEndMs !== null) {
           lastSegEndMs = meta.segEndMs;
         }
+        const resolvedIdx = meta.segIdx !== null ? meta.segIdx : segIdx;
         ctx.onSegmentCompleted?.({
           segIdx: resolvedIdx,
           segCount: authoritativeTotalSegs,
           segEndMs: meta.segEndMs,
         });
+
+        const transferMs = meta.cached
+          ? lastChunkAt - respReceivedAt
+          : firstChunkAt !== null
+            ? lastChunkAt - firstChunkAt
+            : 0;
+        const totalMs = Math.max(0, lastChunkAt - fetchStartedAt);
+        const segmentDurationMs =
+          meta.segEndMs !== null && prevSegEndMs !== null && meta.segEndMs > prevSegEndMs
+            ? meta.segEndMs - prevSegEndMs
+            : ctx.manifest.grid_duration_ms > 0
+              ? ctx.manifest.grid_duration_ms
+              : undefined;
+        // Draining an already buffered response is not a network throughput sample.
+        const switched = !local && !queued && ctx.onSegmentSample?.({
+          bytes: segBytes,
+          transferMs,
+          cached: meta.cached,
+          nowMs: lastChunkAt,
+          totalMs,
+          segmentDurationMs,
+          segEndMs: meta.segEndMs,
+        });
+        if (switched) return;
+
         segRetries = 0;
         pendingSeekMs = null;
         segIdx = resolvedIdx + 1;
+
         if (Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
           ctx.onEndOfStream();
           return;
         }
-        continue;
-      }
-
-      if (!resp.body) {
-        ctx.store.releaseResponse(resp);
-        respReleased = true;
-        throw new RetryableSegmentError('CMAF segment empty response body');
-      }
-
-      const reader = resp.body.getReader();
-      const onSegAbort = () => {
-        void reader.cancel().catch(() => undefined);
-      };
-      segAc.signal.addEventListener('abort', onSegAbort, { once: true });
-
-      const respReceivedAt = performance.now();
-      let firstChunkAt: number | null = null;
-      let lastChunkAt = respReceivedAt;
-      let segBytes = 0;
-      let bodyCompleted = false;
-
-      try {
-        while (ctx.isActive() && !segAc.signal.aborted) {
-          const { done, value } = await reader.read();
-          const readEnd = performance.now();
-          if (done) {
-            bodyCompleted = ctx.isActive() && !segAc.signal.aborted;
-            break;
-          }
-          if (!value || value.byteLength === 0) continue;
-
-          if (firstChunkAt === null) {
-            firstChunkAt = readEnd;
-          }
-          lastChunkAt = readEnd;
-          countBytes?.(value.byteLength);
-          segBytes += value.byteLength;
-
-          let fragments: Uint8Array[];
-          try {
-            fragments = framer.push(value);
-          } catch (ferr) {
-            if (ferr instanceof CmafFrameError) {
-              if (!ferr.retryable) {
-                segAc.abort();
-                await reader.cancel().catch(() => undefined);
-                ctx.store.abortResponse(resp);
-                respReleased = true;
-                ctx.onFatalError(ferr.message, {
-                  code: ferr.code,
-                  deterministic: true,
-                });
-                return;
-              }
-              throw new RetryableSegmentError(ferr.message);
-            }
-            throw ferr;
-          }
-          for (const frag of fragments) {
-            if (ctx.waitForQueueHeadroom) {
-              await ctx.waitForQueueHeadroom(segAc.signal);
-            }
-            if (!ctx.isActive() || segAc.signal.aborted) return;
-            ctx.enqueueAppend(frag);
-          }
-        }
-      } finally {
-        segAc.signal.removeEventListener('abort', onSegAbort);
-        if (!bodyCompleted) {
-          segAc.abort();
-          await reader.cancel().catch(() => undefined);
-          if (!respReleased) {
-            ctx.store.abortResponse(resp);
-            respReleased = true;
-          }
-        } else if (!respReleased) {
-          ctx.store.releaseResponse(resp);
+      } catch (err) {
+        // A proxy that dislikes concurrent requests must not trigger a retry
+        // storm. Resume sequentially until a new seek or track epoch.
+        parallelFailed = true;
+        ahead?.cancel();
+        cancelWasmLookahead();
+        segAc.abort();
+        if (activeResp && !respReleased) {
+          ctx.store.abortResponse(activeResp);
           respReleased = true;
         }
-        try {
-          reader.releaseLock();
-        } catch {
-          // Ignore if lock was already released.
-        }
-      }
-
-      if (!ctx.isActive() || ctx.signal.aborted) return;
-
-      if (segBytes === 0) {
-        throw new RetryableSegmentError('CMAF segment empty response body');
-      }
-
-      let trailing: Uint8Array[];
-      try {
-        trailing = framer.finish();
-      } catch (ferr) {
-        if (ferr instanceof CmafFrameError) {
-          if (!ferr.retryable) {
-            ctx.onFatalError(ferr.message, {
-              code: ferr.code,
-              deterministic: true,
-            });
-            return;
-          }
-          throw new RetryableSegmentError(ferr.message);
-        }
-        throw ferr;
-      }
-      for (const frag of trailing) {
-        if (!ctx.isActive()) return;
-        ctx.enqueueAppend(frag);
-      }
-
-      const prevSegEndMs = lastSegEndMs;
-      hasReceivedAnySegment = true;
-      if (meta.segEndMs !== null) {
-        lastSegEndMs = meta.segEndMs;
-      }
-      const resolvedIdx = meta.segIdx !== null ? meta.segIdx : segIdx;
-      ctx.onSegmentCompleted?.({
-        segIdx: resolvedIdx,
-        segCount: authoritativeTotalSegs,
-        segEndMs: meta.segEndMs,
-      });
-
-      const transferMs = meta.cached
-        ? lastChunkAt - respReceivedAt
-        : firstChunkAt !== null
-          ? lastChunkAt - firstChunkAt
-          : 0;
-      const totalMs = Math.max(0, lastChunkAt - fetchStartedAt);
-      const segmentDurationMs =
-        meta.segEndMs !== null && prevSegEndMs !== null && meta.segEndMs > prevSegEndMs
-          ? meta.segEndMs - prevSegEndMs
-          : ctx.manifest.grid_duration_ms > 0
-            ? ctx.manifest.grid_duration_ms
-            : undefined;
-      // Draining an already buffered response is not a network throughput sample.
-      const switched = !local && !queued && ctx.onSegmentSample?.({
-        bytes: segBytes,
-        transferMs,
-        cached: meta.cached,
-        nowMs: lastChunkAt,
-        totalMs,
-        segmentDurationMs,
-        segEndMs: meta.segEndMs,
-      });
-      if (switched) return;
-
-      segRetries = 0;
-      pendingSeekMs = null;
-      segIdx = resolvedIdx + 1;
-
-      if (Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
-        ctx.onEndOfStream();
-        return;
-      }
-    } catch (err) {
-      // A proxy that dislikes concurrent requests must not trigger a retry
-      // storm. Resume sequentially until a new seek or track epoch.
-      parallelFailed = true;
-      ahead?.cancel();
-      segAc.abort();
-      if (activeResp && !respReleased) {
-        ctx.store.abortResponse(activeResp);
-        respReleased = true;
-      }
-      if (ctx.signal.aborted || !ctx.isActive()) return;
-      if (err instanceof Error && err.name === 'AbortError') return;
-
-      // If the browser reports offline (brief Wi-Fi/cellular handoff), wait for
-      // the 'online' event before burning the bounded retry budget.
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        await waitForOnline(ctx.signal, onlineWaitTimeoutMs);
         if (ctx.signal.aborted || !ctx.isActive()) return;
-        continue;
-      }
+        if (err instanceof Error && err.name === 'AbortError') return;
 
-      segRetries += 1;
-      const msg = err instanceof Error ? err.message : 'CMAF stream read failed';
-      if (segRetries > maxRetries) {
-        ctx.onFatalError(msg);
-        return;
-      }
-      const delayMs =
-        retryBackoff[segRetries - 1] ?? retryBackoff[retryBackoff.length - 1] ?? 250;
-      await sleepAbortable(delayMs, ctx.signal);
-    } finally {
-      detachSegAbort();
-      if (!respReleased) segAc.abort();
-      if (activeResp && !respReleased) {
-        ctx.store.abortResponse(activeResp);
+        // If the browser reports offline (brief Wi-Fi/cellular handoff), wait for
+        // the 'online' event before burning the bounded retry budget.
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          await waitForOnline(ctx.signal, onlineWaitTimeoutMs);
+          if (ctx.signal.aborted || !ctx.isActive()) return;
+          continue;
+        }
+
+        segRetries += 1;
+        const msg = err instanceof Error ? err.message : 'CMAF stream read failed';
+        if (segRetries > maxRetries) {
+          ctx.onFatalError(msg);
+          return;
+        }
+        const delayMs =
+          retryBackoff[segRetries - 1] ?? retryBackoff[retryBackoff.length - 1] ?? 250;
+        await sleepAbortable(delayMs, ctx.signal);
+      } finally {
+        detachSegAbort();
+        if (!respReleased) segAc.abort();
+        if (activeResp && !respReleased) {
+          ctx.store.abortResponse(activeResp);
+        }
       }
     }
+  } finally {
+    cancelWasmLookahead();
   }
 }

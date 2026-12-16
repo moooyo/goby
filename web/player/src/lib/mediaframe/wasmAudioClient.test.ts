@@ -272,6 +272,20 @@ test('real WASM goby_audio_transcode_gbra emits spec-compliant FLAC CMAF ftyp+mo
     const tfdt2Off = findFourCC(seg2, 'tfdt');
     assert.equal(seg2View.getBigUint64(tfdt2Off + 12, false), 192_000n + totalDur1);
 
+    // Verify EOF flush drains decoder + swr + FIFO + FLAC encoder with zero dropped samples
+    // (2 segments * 2 AC-3 frames * 1536 samples/frame = 6144 samples total).
+    const trun2Off = findFourCC(seg2, 'trun');
+    const sampleCount2 = seg2View.getUint32(trun2Off + 12, false);
+    const moof2Len = seg2View.getUint32(0, false);
+    let totalDur2 = 0n;
+    let totalSize2 = 0;
+    for (let i = 0; i < sampleCount2; i += 1) {
+      totalDur2 += BigInt(seg2View.getUint32(trun2Off + 20 + i * 8, false));
+      totalSize2 += seg2View.getUint32(trun2Off + 24 + i * 8, false);
+    }
+    assert.equal(totalSize2, seg2.byteLength - (moof2Len + 8));
+    assert.equal(totalDur1 + totalDur2, 6144n, 'EOF flush must preserve all 6144 trailing samples');
+
     // Dead codec tag 6 is rejected cleanly
     mod.HEAPU8.set(gbraDeadTag, inPtr);
     const errCode = mod._goby_audio_transcode_gbra(ctx, inPtr, gbraDeadTag.byteLength, 3, 2, 1, 0, 1);

@@ -131,6 +131,12 @@ export interface BitmapTrackSourceContext {
 export interface BitmapCueResolution {
   readonly key: string;
   readonly items: readonly SubtitleBitmapItem[];
+  /**
+   * True when an active cue exists at this timestamp and is currently decoding
+   * off-thread. Adjacent pending updates hold the previously painted frame on
+   * screen rather than flashing a blank frame while the Worker settles.
+   */
+  readonly pending?: boolean;
   readonly fallbackIntrinsicWidth?: number;
   readonly fallbackIntrinsicHeight?: number;
 }
@@ -167,6 +173,8 @@ export class BitmapSubtitleOverlayRenderer {
 
   // Deduplication and layout cache to avoid per-frame forced layout reflows and redundant redraws.
   private lastCueKey = '';
+  private hasVisibleItems = false;
+  private lastActiveMediaTimeSec: number | null = null;
   private lastBackingW = 0;
   private lastBackingH = 0;
   private lastRectX = -1;
@@ -341,7 +349,26 @@ export class BitmapSubtitleOverlayRenderer {
       videoW === this.lastVideoW &&
       videoH === this.lastVideoH
     ) {
+      if (this.hasVisibleItems) {
+        this.lastActiveMediaTimeSec = effectiveSec;
+      }
       return;
+    }
+
+    // Avoid blank-frame flicker on an unavoidable cache miss (e.g. burst or
+    // rapid back-to-back cue): hold the currently displayed subtitle while the
+    // Worker finishes decoding an adjacent cue (<= 2s delta). Distant seeks or
+    // timestamps with no active cue (pending !== true) still clear cleanly.
+    if (resolution.pending) {
+      if (!this.hasVisibleItems) {
+        return;
+      }
+      if (
+        this.lastActiveMediaTimeSec !== null &&
+        Math.abs(effectiveSec - this.lastActiveMediaTimeSec) <= 2.0
+      ) {
+        return;
+      }
     }
 
     if (force || this.layoutDirty || this.cachedCanvasCssW <= 0 || this.cachedCanvasCssH <= 0) {
@@ -378,6 +405,9 @@ export class BitmapSubtitleOverlayRenderer {
     if (!force && resolution.key === this.lastCueKey && layoutUnchanged) {
       this.lastVideoW = videoW;
       this.lastVideoH = videoH;
+      if (this.hasVisibleItems) {
+        this.lastActiveMediaTimeSec = effectiveSec;
+      }
       return;
     }
 
@@ -399,10 +429,14 @@ export class BitmapSubtitleOverlayRenderer {
     };
 
     if (resolution.items.length === 0 || contentRect.width <= 0 || contentRect.height <= 0) {
+      this.hasVisibleItems = false;
+      this.lastActiveMediaTimeSec = null;
       this.compositor.render([], backingContentRect, backingW, backingH);
       return;
     }
 
+    this.hasVisibleItems = true;
+    this.lastActiveMediaTimeSec = effectiveSec;
     this.compositor.render(resolution.items, backingContentRect, backingW, backingH);
   }
 }

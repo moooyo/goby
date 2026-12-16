@@ -43,6 +43,123 @@ export function disposeDecodedVobSubCueBitmap(
   closeBitmap(decoded.bitmap);
 }
 
+/**
+ * Bounded LRU cache + in-flight decode deduplication shared by PGS and VobSub
+ * bitmap subtitle track sources. Distinguishes foreground (currently active)
+ * decodes from background lookahead prefetches so background completions never
+ * trigger unnecessary repaints unless playback advances onto them in flight.
+ */
+export class DecodedCueLru<K, V> {
+  private readonly entries = new Map<K, V>();
+  private readonly inflight = new Set<K>();
+  private readonly foregroundInflight = new Set<K>();
+  private readonly maxEntries: number;
+  private readonly onEvict: (value: V, key: K) => void;
+
+  constructor(maxEntries: number, onEvict: (value: V, key: K) => void) {
+    this.maxEntries = Number.isFinite(maxEntries) && maxEntries >= 1 ? Math.floor(maxEntries) : 1;
+    this.onEvict = onEvict;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get capacity(): number {
+    return this.maxEntries;
+  }
+
+  has(key: K): boolean {
+    return this.entries.has(key);
+  }
+
+  isInflight(key: K): boolean {
+    return this.inflight.has(key);
+  }
+
+  /**
+   * Attempts to claim an in-flight decode for `key`. Returns `false` if `key` is
+   * already cached or already in-flight (promoting an in-flight background
+   * prefetch to foreground when `foreground` is true).
+   */
+  tryStartInflight(key: K, foreground: boolean): boolean {
+    if (this.entries.has(key)) {
+      return false;
+    }
+    if (this.inflight.has(key)) {
+      if (foreground) {
+        this.foregroundInflight.add(key);
+      }
+      return false;
+    }
+    this.inflight.add(key);
+    if (foreground) {
+      this.foregroundInflight.add(key);
+    }
+    return true;
+  }
+
+  /**
+   * Marks an in-flight decode as finished and returns `true` iff the decode was
+   * requested (or promoted) as a foreground cue needing an immediate repaint.
+   */
+  finishInflight(key: K): boolean {
+    this.inflight.delete(key);
+    return this.foregroundInflight.delete(key);
+  }
+
+  /** Looks up `key` and refreshes its LRU recency, or returns null on miss. */
+  touch(key: K): V | null {
+    const existing = this.entries.get(key);
+    if (existing === undefined) {
+      return null;
+    }
+    this.entries.delete(key);
+    this.entries.set(key, existing);
+    return existing;
+  }
+
+  /** Inserts or replaces `key` and evicts oldest entries beyond capacity. */
+  put(key: K, value: V): void {
+    const prev = this.entries.get(key);
+    if (prev !== undefined) {
+      this.entries.delete(key);
+      if (prev !== value) {
+        this.onEvict(prev, key);
+      }
+    }
+    this.entries.set(key, value);
+
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.entries().next();
+      if (oldest.done) break;
+      const [evictKey, evictVal] = oldest.value;
+      this.entries.delete(evictKey);
+      this.onEvict(evictVal, evictKey);
+    }
+  }
+
+  /** Evicts all cached entries matching `predicate` (e.g. an unloaded PGS window). */
+  evictWhere(predicate: (value: V, key: K) => boolean): void {
+    for (const [key, val] of this.entries) {
+      if (predicate(val, key)) {
+        this.entries.delete(key);
+        this.onEvict(val, key);
+      }
+    }
+  }
+
+  /** Evicts all cached entries and resets in-flight state. */
+  clear(): void {
+    this.inflight.clear();
+    this.foregroundInflight.clear();
+    for (const [key, val] of this.entries) {
+      this.onEvict(val, key);
+    }
+    this.entries.clear();
+  }
+}
+
 interface PendingJob {
   readonly kind: 'pgs-load' | 'pgs-decode-cue' | 'vobsub-load' | 'vobsub-decode-cue';
   resolve: (
@@ -58,10 +175,13 @@ export class BitmapDecodeWorkerClient {
   private readonly pending = new Map<number, PendingJob>();
   private readonly inlinePgsTracks = new Map<number, PgsTrack>();
   private readonly inlineVobSubTracks = new Map<number, VobSubTrack>();
+  private readonly expectedWorker: boolean;
+  private crashed = false;
   private disposed = false;
 
   constructor() {
-    if (typeof Worker === 'function' && typeof window !== 'undefined') {
+    this.expectedWorker = typeof Worker === 'function' && typeof window !== 'undefined';
+    if (this.expectedWorker) {
       try {
         this.worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
         this.worker.onmessage = (ev: MessageEvent<BitmapWorkerDecodeResponse>) => {
@@ -128,6 +248,7 @@ export class BitmapDecodeWorkerClient {
         };
         this.worker.onerror = () => {
           // Drop broken worker and fall back inline for subsequent decodes.
+          this.crashed = true;
           this.terminateWorker(new Error('Bitmap subtitle decode worker crashed'));
         };
       } catch {
@@ -138,6 +259,17 @@ export class BitmapDecodeWorkerClient {
 
   get hasWorker(): boolean {
     return this.worker !== null;
+  }
+
+  isHealthy(): boolean {
+    if (this.disposed || this.crashed) {
+      return false;
+    }
+    const canUseWorker = typeof Worker === 'function' && typeof window !== 'undefined';
+    if (this.expectedWorker !== canUseWorker) {
+      return false;
+    }
+    return !canUseWorker || this.worker !== null;
   }
 
   async loadPgs(buffer: ArrayBuffer): Promise<ParsedPgsTrack> {
@@ -162,6 +294,7 @@ export class BitmapDecodeWorkerClient {
         this.worker!.postMessage(req, [buffer]);
       } catch {
         this.pending.delete(id);
+        this.crashed = true;
         this.terminateWorker(new Error('Bitmap subtitle worker postMessage failed'));
         try {
           const parsed = parsePgsSup(buffer);
@@ -202,6 +335,7 @@ export class BitmapDecodeWorkerClient {
         this.worker!.postMessage(req);
       } catch (err) {
         this.pending.delete(id);
+        this.crashed = true;
         this.terminateWorker(new Error('Bitmap subtitle worker postMessage failed'));
         reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -253,6 +387,7 @@ export class BitmapDecodeWorkerClient {
         this.worker!.postMessage(req, [buffer]);
       } catch {
         this.pending.delete(id);
+        this.crashed = true;
         this.terminateWorker(new Error('Bitmap subtitle worker postMessage failed'));
         try {
           const parsed = parseGvob(buffer);
@@ -293,6 +428,7 @@ export class BitmapDecodeWorkerClient {
         this.worker!.postMessage(req);
       } catch (err) {
         this.pending.delete(id);
+        this.crashed = true;
         this.terminateWorker(new Error('Bitmap subtitle worker postMessage failed'));
         reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -344,4 +480,47 @@ export class BitmapDecodeWorkerClient {
     }
     this.pending.clear();
   }
+}
+
+// Refcounted shared Worker pool so PGS and VobSub tracks share one pooled
+// OS Worker thread and avoid respawning Workers on track/episode switches.
+let pooledBitmapWorker: BitmapDecodeWorkerClient | null = null;
+let pooledBitmapWorkerRefs = 0;
+
+export function acquireSharedBitmapDecodeWorker(): BitmapDecodeWorkerClient {
+  if (pooledBitmapWorker && pooledBitmapWorker.isHealthy()) {
+    pooledBitmapWorkerRefs += 1;
+    return pooledBitmapWorker;
+  }
+  if (pooledBitmapWorker && pooledBitmapWorkerRefs === 0) {
+    pooledBitmapWorker.dispose();
+  }
+  pooledBitmapWorker = new BitmapDecodeWorkerClient();
+  pooledBitmapWorkerRefs = 1;
+  return pooledBitmapWorker;
+}
+
+export function releaseSharedBitmapDecodeWorker(client: BitmapDecodeWorkerClient): void {
+  if (client === pooledBitmapWorker) {
+    pooledBitmapWorkerRefs = Math.max(0, pooledBitmapWorkerRefs - 1);
+    if (!client.isHealthy() && pooledBitmapWorkerRefs === 0) {
+      pooledBitmapWorker = null;
+      client.dispose();
+    }
+    return;
+  }
+  if (!client.isHealthy()) {
+    client.dispose();
+  }
+}
+
+export function getSharedBitmapDecodeWorkerRefCount(): number {
+  return pooledBitmapWorkerRefs;
+}
+
+export function disposeSharedBitmapDecodeWorker(): void {
+  const existing = pooledBitmapWorker;
+  pooledBitmapWorker = null;
+  pooledBitmapWorkerRefs = 0;
+  existing?.dispose();
 }

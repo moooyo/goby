@@ -196,6 +196,48 @@ export function resolveSubtitleSource(
   return null;
 }
 
+function normalizeStableSubtitleUrl(rawUrl: string): string {
+  if (!rawUrl || rawUrl.startsWith('blob:')) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl, 'http://goby.local');
+    parsed.searchParams.delete('ticket');
+    parsed.searchParams.delete('token');
+    parsed.searchParams.sort();
+    return `${parsed.origin}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
+/**
+ * Computes a stable identity key for a resolved subtitle source that ignores
+ * ephemeral signed-ticket query params and unrelated playback session fields
+ * (such as audio track or video quality renegotiations). Used by
+ * `useSubtitleRenderer` so renegotiations never tear down and recompile the
+ * 2.1 MB JASSUB WASM runtime when the selected subtitle source is unchanged.
+ */
+export function getSubtitleSourceIdentityKey(source: ResolvedSubtitleSource | null): string {
+  if (!source) return 'none';
+  switch (source.kind) {
+    case 'vtt':
+      return source.origin === 'local'
+        ? `vtt:local:${source.rawVtt}`
+        : `vtt:server:${normalizeStableSubtitleUrl(source.url)}`;
+    case 'ass': {
+      const fontsKey = source.fontUrls.map(normalizeStableSubtitleUrl).join('\0');
+      return source.origin === 'local'
+        ? `ass:local:${source.content}\0${fontsKey}`
+        : `ass:server:${normalizeStableSubtitleUrl(source.url)}\0${fontsKey}`;
+    }
+    case 'pgs':
+      return source.origin === 'local'
+        ? `pgs:local:${source.url}`
+        : `pgs:server:${normalizeStableSubtitleUrl(source.url)}\0${normalizeStableSubtitleUrl(source.manifestUrl ?? '')}`;
+    case 'vobsub':
+      return `vobsub:server:${normalizeStableSubtitleUrl(source.url)}`;
+  }
+}
+
 /**
  * Instantiates the concrete SubtitleAdapter for a resolved subtitle source.
  */

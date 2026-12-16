@@ -14,7 +14,13 @@ import {
   type VideoContentRect,
 } from '../bitmap/renderer.ts';
 import type { DecodedPgsCue, ParsedPgsCueMeta, ParsedPgsTrack } from '../bitmap/worker.ts';
-import { BitmapDecodeWorkerClient, disposeDecodedPgsCue } from '../bitmap/workerClient.ts';
+import {
+  acquireSharedBitmapDecodeWorker,
+  BitmapDecodeWorkerClient,
+  DecodedCueLru,
+  disposeDecodedPgsCue,
+  releaseSharedBitmapDecodeWorker,
+} from '../bitmap/workerClient.ts';
 import type { GpuCompositorBackend, SubtitleBitmapItem } from '../gpuCompositor.ts';
 
 export { computeVideoContentRect, type SubtitleVideoFitMode, type VideoContentRect };
@@ -87,8 +93,8 @@ export class PgsTrackSource implements BitmapTrackSource {
   private readonly manifestUrl: string | null;
   private readonly resolveWindowUrl: (rawUrl: string) => string;
   private readonly workerClient: BitmapDecodeWorkerClient;
-  private readonly ownsWorkerClient: boolean;
-  private readonly maxCachedCues: number;
+  private readonly usesSharedWorker: boolean;
+  private readonly decodedCueCache: DecodedCueLru<string, CachedPgsCueEntry>;
 
   private ctx: BitmapTrackSourceContext | null = null;
   private fullTrack: ParsedPgsTrack | null = null;
@@ -96,18 +102,18 @@ export class PgsTrackSource implements BitmapTrackSource {
   private manifestWindowSet = new Set<number>();
   private readonly loadedWindows = new Map<number, ParsedPgsTrack>();
   private readonly inflightWindows = new Map<number, AbortController>();
-  private readonly decodedCueCache = new Map<string, CachedPgsCueEntry>();
-  private readonly inflightCueDecodes = new Set<string>();
   private disposed = false;
 
   constructor(options: PgsTrackSourceOptions) {
     this.url = options.url;
     this.manifestUrl = options.manifestUrl?.trim() ? options.manifestUrl.trim() : null;
     this.resolveWindowUrl = options.resolveWindowUrl ?? ((raw) => raw);
-    this.ownsWorkerClient = !options.workerClient;
-    this.workerClient = options.workerClient ?? new BitmapDecodeWorkerClient();
+    this.usesSharedWorker = !options.workerClient;
+    this.workerClient = options.workerClient ?? acquireSharedBitmapDecodeWorker();
     const configured = options.maxCachedCues ?? DEFAULT_PGS_DECODED_CUE_CACHE_SIZE;
-    this.maxCachedCues = Number.isFinite(configured) && configured >= 1 ? Math.floor(configured) : 1;
+    this.decodedCueCache = new DecodedCueLru<string, CachedPgsCueEntry>(configured, (entry) => {
+      this.evictCueEntry(entry);
+    });
   }
 
   /** Number of decoded cues currently retained in the bounded main-thread LRU cache. */
@@ -227,23 +233,27 @@ export class PgsTrackSource implements BitmapTrackSource {
     }
 
     const cacheKey = pgsCueCacheKey(activeTrack.trackId, found.index);
-    let decoded = this.touchCachedCue(cacheKey);
+    let decoded = this.decodedCueCache.touch(cacheKey)?.decoded ?? null;
     if (!decoded) {
       if (!this.workerClient.hasWorker) {
         // Synchronous inline fallback when Web Workers are unavailable (e.g. Node unit tests).
         decoded = this.workerClient.decodePgsCueSync(activeTrack.trackId, found.index);
         if (decoded) {
-          this.putCachedCue(activeTrack.trackId, found.index, decoded);
+          this.decodedCueCache.put(cacheKey, { trackId: activeTrack.trackId, decoded });
         }
       } else {
-        this.scheduleCueDecode(activeTrack.trackId, found.index);
+        this.scheduleCueDecode(activeTrack.trackId, found.index, true);
+        this.prefetchUpcomingCues(activeTrack, found.index);
         return {
           key: `${prefix}:pending:${found.index}`,
           items: [],
+          pending: true,
           fallbackIntrinsicWidth: cueMeta.videoWidth || undefined,
           fallbackIntrinsicHeight: cueMeta.videoHeight || undefined,
         };
       }
+    } else {
+      this.prefetchUpcomingCues(activeTrack, found.index);
     }
 
     if (!decoded || decoded.objects.length === 0) {
@@ -281,11 +291,6 @@ export class PgsTrackSource implements BitmapTrackSource {
       ac.abort();
     }
     this.inflightWindows.clear();
-    this.inflightCueDecodes.clear();
-
-    for (const [, entry] of this.decodedCueCache) {
-      this.evictCueEntry(entry);
-    }
     this.decodedCueCache.clear();
 
     if (this.fullTrack) {
@@ -296,8 +301,8 @@ export class PgsTrackSource implements BitmapTrackSource {
       this.workerClient.releasePgs(track.trackId);
     }
     this.loadedWindows.clear();
-    if (this.ownsWorkerClient) {
-      this.workerClient.dispose();
+    if (this.usesSharedWorker) {
+      releaseSharedBitmapDecodeWorker(this.workerClient);
     }
     this.manifest = null;
     this.manifestWindowSet.clear();
@@ -314,12 +319,7 @@ export class PgsTrackSource implements BitmapTrackSource {
   }
 
   private evictCuesForTrack(trackId: number): void {
-    for (const [cacheKey, entry] of this.decodedCueCache) {
-      if (entry.trackId === trackId) {
-        this.decodedCueCache.delete(cacheKey);
-        this.evictCueEntry(entry);
-      }
-    }
+    this.decodedCueCache.evictWhere((entry) => entry.trackId === trackId);
   }
 
   private isTrackLoaded(trackId: number): boolean {
@@ -334,55 +334,42 @@ export class PgsTrackSource implements BitmapTrackSource {
     return false;
   }
 
-  private touchCachedCue(cacheKey: string): DecodedPgsCue | null {
-    const existing = this.decodedCueCache.get(cacheKey);
-    if (!existing) {
-      return null;
-    }
-    this.decodedCueCache.delete(cacheKey);
-    this.decodedCueCache.set(cacheKey, existing);
-    return existing.decoded;
-  }
-
-  private putCachedCue(trackId: number, cueIndex: number, decoded: DecodedPgsCue): void {
-    const cacheKey = pgsCueCacheKey(trackId, cueIndex);
-    const prev = this.decodedCueCache.get(cacheKey);
-    if (prev) {
-      this.decodedCueCache.delete(cacheKey);
-      if (prev.decoded !== decoded) {
-        this.evictCueEntry(prev);
-      }
-    }
-    this.decodedCueCache.set(cacheKey, { trackId, decoded });
-
-    while (this.decodedCueCache.size > this.maxCachedCues) {
-      const oldest = this.decodedCueCache.entries().next();
-      if (oldest.done) break;
-      const [evictKey, evictEntry] = oldest.value;
-      this.decodedCueCache.delete(evictKey);
-      this.evictCueEntry(evictEntry);
-    }
-  }
-
-  private scheduleCueDecode(trackId: number, cueIndex: number): void {
-    const cacheKey = pgsCueCacheKey(trackId, cueIndex);
-    if (this.disposed || this.inflightCueDecodes.has(cacheKey)) {
+  private prefetchUpcomingCues(track: ParsedPgsTrack, cueIndex: number): void {
+    if (!this.workerClient.hasWorker || this.decodedCueCache.capacity < 2) {
       return;
     }
-    this.inflightCueDecodes.add(cacheKey);
+    const maxPrefetch = Math.min(2, this.decodedCueCache.capacity - 1);
+    let scheduled = 0;
+    for (let offset = 1; offset <= 2 && scheduled < maxPrefetch; offset += 1) {
+      const nextIdx = cueIndex + offset;
+      if (nextIdx >= track.cues.length) break;
+      const nextMeta = track.cues[nextIdx];
+      if (!nextMeta || nextMeta.objectCount === 0) continue;
+      this.scheduleCueDecode(track.trackId, nextIdx, false);
+      scheduled += 1;
+    }
+  }
+
+  private scheduleCueDecode(trackId: number, cueIndex: number, foreground: boolean): void {
+    const cacheKey = pgsCueCacheKey(trackId, cueIndex);
+    if (this.disposed || !this.decodedCueCache.tryStartInflight(cacheKey, foreground)) {
+      return;
+    }
     void this.workerClient
       .decodePgsCue(trackId, cueIndex)
       .then((decoded) => {
-        this.inflightCueDecodes.delete(cacheKey);
+        const shouldRepaint = this.decodedCueCache.finishInflight(cacheKey);
         if (this.disposed || !this.isTrackLoaded(trackId)) {
           disposeDecodedPgsCue(decoded);
           return;
         }
-        this.putCachedCue(trackId, cueIndex, decoded);
-        this.ctx?.requestRepaint(true);
+        this.decodedCueCache.put(cacheKey, { trackId, decoded });
+        if (shouldRepaint) {
+          this.ctx?.requestRepaint(true);
+        }
       })
       .catch(() => {
-        this.inflightCueDecodes.delete(cacheKey);
+        this.decodedCueCache.finishInflight(cacheKey);
       });
   }
 

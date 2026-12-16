@@ -28,7 +28,10 @@ import {
   type BitmapWorkerDecodeRequest,
   type BitmapWorkerDecodeResponse,
 } from '../bitmap/worker.ts';
-import { BitmapDecodeWorkerClient } from '../bitmap/workerClient.ts';
+import {
+  BitmapDecodeWorkerClient,
+  disposeSharedBitmapDecodeWorker,
+} from '../bitmap/workerClient.ts';
 import { decodeVobSubField, decodeVobSubRle, MAX_VOBSUB_DIM } from './rle.ts';
 
 function encodeNibbles(nibbles: readonly number[]): Uint8Array {
@@ -1149,19 +1152,21 @@ test('VobSubTrackSource loads descriptors lazily without upfront ImageBitmap dec
     assert.equal(postedRequests.length, 1);
     assert.equal('type' in postedRequests[0]! && postedRequests[0]!.type, 'vobsub-load');
 
-    // 2. Request cue 0 -> pending on first call, decoded lazily off-thread, then hits cache.
+    // 2. Request cue 0 -> pending on first call, decoded lazily off-thread + prefetches cue 1!
     const pending0 = source.resolveCue(1.5, 720, 480);
     assert.equal(pending0.key, 'vobsub:pending:0');
+    assert.equal(pending0.pending, true);
     assert.equal(pending0.items.length, 0);
     // Duplicate resolveCue while cue 0 is in flight must not send a second RPC.
     source.resolveCue(1.6, 720, 480);
     await flushWorker();
 
-    assert.equal(createdBitmaps.length, 1);
+    // Cue 0 (foreground -> 1 repaint) + cue 1 (background prefetch -> 0 extra repaints).
+    assert.equal(createdBitmaps.length, 2);
     assert.equal(repaintCount, 1);
-    assert.equal(source.cachedCueCount, 1);
-    // Verify the decoded ImageBitmap was transferred out of the Worker.
-    assert.equal(transferredPerResponse[transferredPerResponse.length - 1]?.[0], createdBitmaps[0]);
+    assert.equal(source.cachedCueCount, 2);
+    // Verify the decoded ImageBitmaps were transferred out of the Worker.
+    assert.equal(transferredPerResponse[transferredPerResponse.length - 1]?.[0], createdBitmaps[1]);
 
     const hit0 = source.resolveCue(1.5, 720, 480);
     assert.equal(hit0.key, 'vobsub:0');
@@ -1170,9 +1175,11 @@ test('VobSubTrackSource loads descriptors lazily without upfront ImageBitmap dec
     assert.equal(tex0?.kind, 'imageBitmap');
     assert.equal(tex0?.kind === 'imageBitmap' && tex0.bitmap, createdBitmaps[0]);
 
-    // 3. Decode cues 1 and 2 -> cache reaches maxCachedCues (3); nothing evicted yet.
-    source.resolveCue(3.5, 720, 480); // cue 1
-    source.resolveCue(5.5, 720, 480); // cue 2
+    // 3. Sequential advance to cue 1 hits prefetched cache immediately (zero blank-frame flicker!)
+    // and triggers background prefetch of cue 2 -> cache reaches maxCachedCues (3); nothing evicted yet.
+    const hit1 = source.resolveCue(3.5, 720, 480);
+    assert.equal(hit1.key, 'vobsub:1');
+    assert.equal(hit1.items.length, 1);
     await flushWorker();
     assert.equal(createdBitmaps.length, 3);
     assert.equal(source.cachedCueCount, 3);
@@ -1180,10 +1187,12 @@ test('VobSubTrackSource loads descriptors lazily without upfront ImageBitmap dec
     assert.equal(createdBitmaps[1]!.closed, false);
     assert.equal(createdBitmaps[2]!.closed, false);
 
-    // 4. Touch cue 0 so cue 1 becomes the LRU victim, then decode cue 3 -> cue 1 MUST be evicted & closed!
+    // 4. Touch cue 0 so cue 1 becomes the LRU victim, then advance to cue 2 (cache hit) ->
+    // cue 2 prefetches cue 3 -> cue 1 MUST be evicted & closed!
     const refreshed0 = source.resolveCue(1.5, 720, 480);
     assert.equal(refreshed0.key, 'vobsub:0');
-    source.resolveCue(7.5, 720, 480); // cue 3
+    const hit2 = source.resolveCue(5.5, 720, 480); // cue 2 (already prefetched!) -> prefetches cue 3
+    assert.equal(hit2.key, 'vobsub:2');
     await flushWorker();
 
     assert.equal(createdBitmaps.length, 4);
@@ -1191,26 +1200,25 @@ test('VobSubTrackSource loads descriptors lazily without upfront ImageBitmap dec
     assert.equal(createdBitmaps[0]!.closed, false, 'recently touched cue 0 must remain cached');
     assert.equal(createdBitmaps[1]!.closed, true, 'LRU cue 1 bitmap must be closed on eviction');
     assert.equal(createdBitmaps[2]!.closed, false, 'cue 2 must remain cached');
-    assert.equal(createdBitmaps[3]!.closed, false, 'newly decoded cue 3 must remain cached');
+    assert.equal(createdBitmaps[3]!.closed, false, 'prefetched cue 3 must remain cached');
     assert.equal(evictedKeys.length, 1);
 
-    // 5. Decode cues 4 and 5 -> evicts cues 2 and 0, leaving only cues 3, 4, 5 resident.
-    source.resolveCue(9.5, 720, 480); // cue 4
+    // 5. Sequential advance to cue 3 (prefetches cue 4) and cue 4 (prefetches cue 5) ->
+    // evicts cues 0 and 2, leaving only cues 3, 4, 5 resident.
+    assert.equal(source.resolveCue(7.5, 720, 480).key, 'vobsub:3');
     await flushWorker();
-    source.resolveCue(11.5, 720, 480); // cue 5
+    assert.equal(source.resolveCue(9.5, 720, 480).key, 'vobsub:4');
     await flushWorker();
 
     assert.equal(createdBitmaps.length, 6);
     assert.equal(source.cachedCueCount, 3);
-    assert.equal(createdBitmaps[2]!.closed, true, 'cue 2 must be closed on LRU eviction');
     assert.equal(createdBitmaps[0]!.closed, true, 'cue 0 must be closed on LRU eviction');
+    assert.equal(createdBitmaps[2]!.closed, true, 'cue 2 must be closed on LRU eviction');
     assert.equal(createdBitmaps[3]!.closed, false);
     assert.equal(createdBitmaps[4]!.closed, false);
     assert.equal(createdBitmaps[5]!.closed, false);
-    // Out of 12 total cues, only the 6 cues actually requested were ever decoded.
-    assert.equal(createdBitmaps.length, 6);
 
-    // 6. dispose() closes all remaining cached bitmaps, sends vobsub-release, and terminates worker.
+    // 6. dispose() closes all remaining cached bitmaps, sends vobsub-release, and keeps pooled worker warm.
     source.dispose();
     assert.equal(source.cachedCueCount, 0);
     for (const bmp of createdBitmaps) {
@@ -1220,8 +1228,11 @@ test('VobSubTrackSource loads descriptors lazily without upfront ImageBitmap dec
       postedRequests.some((r) => 'type' in r && r.type === 'vobsub-release'),
       'dispose() must send vobsub-release to free worker track descriptors',
     );
+    assert.equal(workerTerminated, false, 'pooled bitmap worker stays warm across track switches');
+    disposeSharedBitmapDecodeWorker();
     assert.equal(workerTerminated, true);
   } finally {
+    disposeSharedBitmapDecodeWorker();
     globalThis.fetch = prevFetch;
     if (prevWindow === undefined) {
       delete (globalThis as Record<string, unknown>).window;

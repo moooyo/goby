@@ -1200,3 +1200,179 @@ test('SegmentFetchStore ref-counted inflight table handles pre-aborted handoff, 
     globalThis.fetch = origFetch;
   }
 });
+
+test('wasm_raw pipelines 1-slot lookahead fetch during WASM transcode and respects bounds', async () => {
+  const origFetch = globalThis.fetch;
+  const fetchedUrls: string[] = [];
+  const transcodeOrder: number[] = [];
+  let releaseSeg0Transcode!: () => void;
+  let seg0TranscodeStarted!: () => void;
+  const seg0StartedPromise = new Promise<void>((r) => {
+    seg0TranscodeStarted = r;
+  });
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    fetchedUrls.push(url);
+    const match = /\/raw\/(\d+)\.gbra/.exec(url);
+    const idx = Number(match![1]);
+    return new Response(new Uint8Array([0x47, 0x42, 0x52, 0x41, idx]), {
+      status: 200,
+      headers: {
+        'X-Goby-Seg-Index': String(idx),
+        'X-Goby-Seg-Count': '3',
+      },
+    });
+  }) as typeof fetch;
+
+  try {
+    let initSent = false;
+    let eosFired = false;
+    const appended: number[] = [];
+
+    const pumpPromise = pumpTrackSegments({
+      manifest: { duration_ms: 12_000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/raw/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => initSent,
+      markInitSent: () => {
+        initSent = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: (data, isInit = false) => {
+        if (!isInit) appended.push(data[8]!);
+      },
+      getWasmAudioDecoder: () => ({
+        async transcode(gbra, opts) {
+          const idx = gbra[4]!;
+          transcodeOrder.push(idx);
+          if (idx === 0) {
+            seg0TranscodeStarted();
+            await new Promise<void>((r) => {
+              releaseSeg0Transcode = r;
+            });
+          }
+          return {
+            initSegment: opts.needInit ? makeInit(1) : undefined,
+            mediaSegment: makeFrag(idx),
+          };
+        },
+        reset() {},
+        destroy() {},
+      }),
+      onEndOfStream: () => {
+        eosFired = true;
+      },
+      onFatalError: (r) => assert.fail(`unexpected fatal error: ${r}`),
+    });
+
+    await seg0StartedPromise;
+    // Allow lookahead microtasks/fetch to run while seg 0 transcode is still blocked.
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Seg 1 MUST have been fetched while seg 0 is still transcoding; seg 2 MUST NOT (1-slot bound).
+    assert.deepEqual(fetchedUrls, [
+      'http://localhost/media/v1/raw/0.gbra',
+      'http://localhost/media/v1/raw/1.gbra',
+    ]);
+    assert.deepEqual(transcodeOrder, [0]);
+
+    releaseSeg0Transcode();
+    await pumpPromise;
+
+    assert.deepEqual(fetchedUrls, [
+      'http://localhost/media/v1/raw/0.gbra',
+      'http://localhost/media/v1/raw/1.gbra',
+      'http://localhost/media/v1/raw/2.gbra',
+    ]);
+    assert.deepEqual(transcodeOrder, [0, 1, 2]);
+    assert.deepEqual(appended, [0, 1, 2]);
+    assert.equal(eosFired, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('wasm_raw 1-slot lookahead aborts cleanly on seek/epoch reset while transcode is in flight', async () => {
+  const origFetch = globalThis.fetch;
+  let seg1Aborted = false;
+  let seg1Started!: () => void;
+  const seg1StartedPromise = new Promise<void>((r) => {
+    seg1Started = r;
+  });
+  let releaseTranscode!: () => void;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/0.gbra')) {
+      return new Response(new Uint8Array([0x47, 0x42, 0x52, 0x41, 0]), {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '4' },
+      });
+    }
+    seg1Started();
+    return await new Promise<Response>((_res, rej) => {
+      init?.signal?.addEventListener('abort', () => {
+        seg1Aborted = true;
+        rej(new DOMException('Aborted', 'AbortError'));
+      });
+    });
+  }) as typeof fetch;
+
+  try {
+    const ac = new AbortController();
+    const pumpPromise = pumpTrackSegments({
+      manifest: { duration_ms: 16_000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/raw/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+      fromMs: 0,
+      signal: ac.signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => !ac.signal.aborted,
+      isInitSent: () => false,
+      markInitSent: () => {},
+      waitForBufferBudget: async () => {},
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => ({
+        async transcode() {
+          await new Promise<void>((r) => {
+            releaseTranscode = r;
+          });
+          return { initSegment: makeInit(1), mediaSegment: makeFrag(0) };
+        },
+        reset() {},
+        destroy() {},
+      }),
+      onEndOfStream: () => assert.fail('unexpected EOS on abort'),
+      onFatalError: (r) => assert.fail(`unexpected fatal error on abort: ${r}`),
+    });
+
+    await seg1StartedPromise;
+    assert.equal(seg1Aborted, false);
+
+    // Simulate seek / epoch reset aborting both pump and in-flight lookahead.
+    ac.abort();
+    releaseTranscode();
+    await pumpPromise;
+
+    assert.equal(seg1Aborted, true, 'in-flight lookahead fetch must abort immediately on epoch reset');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

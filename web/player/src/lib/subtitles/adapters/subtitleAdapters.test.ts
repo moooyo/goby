@@ -14,6 +14,7 @@ import {
   VobSubSubtitleAdapter,
   VttSubtitleAdapter,
   createSubtitleAdapter,
+  getSubtitleSourceIdentityKey,
   isTransientSubtitleFetchError,
   resolveSubtitleSource,
   type PgsRendererLike,
@@ -548,10 +549,11 @@ test('AssSubtitleAdapter separates transient network errors from permanent circu
   permanentAdapter.destroy();
 });
 
-test('AssSubtitleAdapter tracks rVFC mediaTime, snaps paused seeks via manualRender, and applies DPR videoFit resize', async () => {
+test('AssSubtitleAdapter avoids redundant playback rVFC loop, snaps paused seeks via lightweight listeners, and applies DPR videoFit resize', async () => {
   const resizeCalls: Array<{ force?: boolean; w?: number; h?: number }> = [];
   const manualCalls: Array<{ mediaTime: number; width: number; height: number; repaint?: boolean }> = [];
   const listeners = new Map<string, Set<() => void>>();
+  let rvfcRegistrations = 0;
   let rvfcCb: ((now: number, meta: { mediaTime: number; width?: number; height?: number }) => void) | null =
     null;
   let canceledHandle: number | null = null;
@@ -578,7 +580,7 @@ test('AssSubtitleAdapter tracks rVFC mediaTime, snaps paused seeks via manualRen
     async destroy() {},
   };
 
-  const videoState = { currentTime: 12.0, paused: false, ended: false };
+  const videoState = { currentTime: 12.0417, paused: false, ended: false };
   const fakeVideo = {
     textTracks: [],
     videoWidth: 1920,
@@ -607,6 +609,7 @@ test('AssSubtitleAdapter tracks rVFC mediaTime, snaps paused seeks via manualRen
     requestVideoFrameCallback: (
       cb: (now: number, meta: { mediaTime: number; width?: number; height?: number }) => void,
     ) => {
+      rvfcRegistrations += 1;
       rvfcCb = cb;
       return 91;
     },
@@ -634,14 +637,12 @@ test('AssSubtitleAdapter tracks rVFC mediaTime, snaps paused seeks via manualRen
   adapter.mount(harness.ctx);
   await flushMicrotasks();
 
-  // Steady-state playing rVFC tracks exact presented mediaTime WITHOUT calling manualRender
-  // redundantly (JASSUB's own internal rVFC loop already renders playback frames).
-  assert.ok(rvfcCb);
-  (rvfcCb as (now: number, meta: { mediaTime: number }) => void)(16, { mediaTime: 12.0417 });
-  await flushMicrotasks();
+  // During active playback, AssSubtitleAdapter MUST NOT register a continuous rVFC loop
+  // alongside JASSUB's own internal rVFC loop.
+  assert.equal(rvfcRegistrations, 0, 'no redundant per-frame rVFC loop during playback');
   assert.equal(manualCalls.length, 0);
 
-  // Live offset change uses exact tracked mediaTime (12.0417) via manualRender + DPR resize.
+  // Live offset change renders at current video time + DPR resize.
   adapter.setOffset(250);
   await flushMicrotasks();
   assert.equal(fakeInstance.timeOffset, -0.25);
@@ -652,13 +653,15 @@ test('AssSubtitleAdapter tracks rVFC mediaTime, snaps paused seeks via manualRen
   assert.equal(resizeCalls[0]!.w, 1000);
   assert.equal(resizeCalls[0]!.h, 563); // 16:9 letterboxed in 1000x1000 at DPR=1
 
-  // Paused seek snaps immediately via manualRender and refines on one-shot rVFC.
+  // Paused seek snaps immediately via manualRender and arms only a one-shot rVFC.
   videoState.paused = true;
   for (const fn of listeners.get('pause') ?? []) fn();
   videoState.currentTime = 30.0;
   for (const fn of listeners.get('seeked') ?? []) fn();
   await flushMicrotasks();
   assert.ok(manualCalls.some((c) => c.mediaTime === 30.0 && c.repaint === true));
+  assert.equal(rvfcRegistrations, 1);
+  assert.ok(rvfcCb);
 
   // Switching to videoFit='cover' resizes with cover dimensions and aligns canvas CSS box.
   adapter.update({ videoFit: 'cover' });
@@ -670,6 +673,146 @@ test('AssSubtitleAdapter tracks rVFC mediaTime, snaps paused seeks via manualRen
 
   adapter.destroy();
   assert.equal(canceledHandle, 91);
+  for (const set of listeners.values()) {
+    assert.equal(set.size, 0, 'destroy() must detach all lightweight listeners');
+  }
+});
+
+test('AssSubtitleAdapter fetches .ass script and loads JASSUB runtime in parallel via Promise.all', async () => {
+  let fetchStarted = false;
+  let runtimeStarted = false;
+  let resolveFetch!: (resp: Response) => void;
+  let resolveRuntime!: (bundle: JassubRuntimeBundle) => void;
+  let createdSubContent: string | undefined;
+
+  const baseAssets = (await dummyJassubRuntime()).assets;
+  const fakeInstance: JassubInstanceLike = {
+    ready: Promise.resolve(),
+    timeOffset: 0,
+    async resize() {},
+    async destroy() {},
+  };
+
+  const adapter = new AssSubtitleAdapter(
+    {
+      kind: 'ass',
+      origin: 'server',
+      url: 'https://media.local/subs/parallel.ass',
+      fontUrls: [],
+    },
+    {
+      fetchImpl: (() => {
+        fetchStarted = true;
+        return new Promise<Response>((res) => {
+          resolveFetch = res;
+        });
+      }) as typeof fetch,
+      loadRuntime: () => {
+        runtimeStarted = true;
+        return new Promise<JassubRuntimeBundle>((res) => {
+          resolveRuntime = res;
+        });
+      },
+      mountCanvas: () => ({ remove() {} }) as unknown as HTMLCanvasElement,
+    },
+  );
+
+  const harness = makeMountContext();
+  adapter.mount(harness.ctx);
+  await flushMicrotasks();
+
+  // BOTH fetch and runtime load MUST have started concurrently before either resolves!
+  assert.equal(fetchStarted, true, '.ass fetch must start immediately');
+  assert.equal(runtimeStarted, true, 'loadRuntime() must start in parallel with .ass fetch');
+
+  resolveRuntime({
+    createInstance: (opts) => {
+      createdSubContent = opts.subContent;
+      return fakeInstance;
+    },
+    assets: baseAssets,
+  });
+  resolveFetch(new Response('[Script Info]\nTitle: Parallel\n', { status: 200 }));
+  await flushMicrotasks();
+
+  assert.equal(createdSubContent, '[Script Info]\nTitle: Parallel\n');
+  adapter.destroy();
+});
+
+test('getSubtitleSourceIdentityKey stays stable across audio/quality renegotiations with rotated tickets', () => {
+  const sessionBefore: SubtitleSessionLike = {
+    subtitle_delivery: 'client',
+    font_urls: ['/media/v1/blobs/fontA?store=derived&ticket=tok-1'],
+    subtitle_tracks: [
+      {
+        index: 1,
+        codec: 'ass',
+        url: '/media/v1/blobs/sub1?store=derived&ticket=tok-1',
+        font_urls: ['/media/v1/blobs/fontA?store=derived&ticket=tok-1'],
+      },
+      {
+        index: 2,
+        codec: 'ass',
+        url: '/media/v1/blobs/sub2?store=derived&ticket=tok-1',
+      },
+    ],
+  };
+
+  // New session object after audio/quality renegotiation with freshly minted tickets.
+  const sessionAfterRenegotiate: SubtitleSessionLike = {
+    subtitle_delivery: 'client',
+    font_urls: ['/media/v1/blobs/fontA?store=derived&ticket=tok-2'],
+    subtitle_tracks: [
+      {
+        index: 1,
+        codec: 'ass',
+        url: '/media/v1/blobs/sub1?store=derived&ticket=tok-2',
+        font_urls: ['/media/v1/blobs/fontA?store=derived&ticket=tok-2'],
+      },
+      {
+        index: 2,
+        codec: 'ass',
+        url: '/media/v1/blobs/sub2?store=derived&ticket=tok-2',
+      },
+    ],
+  };
+
+  const src1 = resolveSubtitleSource({
+    session: sessionBefore,
+    selectedSubIdx: 1,
+    localSubtitle: null,
+    resolveMediaUrl: identityUrl,
+  });
+  const src2 = resolveSubtitleSource({
+    session: sessionAfterRenegotiate,
+    selectedSubIdx: 1,
+    localSubtitle: null,
+    resolveMediaUrl: identityUrl,
+  });
+  const srcOtherTrack = resolveSubtitleSource({
+    session: sessionAfterRenegotiate,
+    selectedSubIdx: 2,
+    localSubtitle: null,
+    resolveMediaUrl: identityUrl,
+  });
+  const srcBurnIn = resolveSubtitleSource({
+    session: { ...sessionAfterRenegotiate, subtitle_delivery: 'burn_in' },
+    selectedSubIdx: 1,
+    localSubtitle: null,
+    resolveMediaUrl: identityUrl,
+  });
+
+  assert.equal(
+    getSubtitleSourceIdentityKey(src1),
+    getSubtitleSourceIdentityKey(src2),
+    'renegotiation with rotated tickets for the same ASS track must keep identical identity key',
+  );
+  assert.notEqual(
+    getSubtitleSourceIdentityKey(src1),
+    getSubtitleSourceIdentityKey(srcOtherTrack),
+    'switching subtitle track must change identity key',
+  );
+  assert.equal(getSubtitleSourceIdentityKey(srcBurnIn), 'none');
 });
 
 test('PgsSubtitleAdapter drives PgsCanvasRenderer lifecycle, offset, videoFit, and fallback', async () => {

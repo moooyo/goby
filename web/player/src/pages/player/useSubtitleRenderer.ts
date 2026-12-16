@@ -5,7 +5,9 @@ import type { SubtitleVideoFitMode } from '../../lib/subtitles/pgs/renderer.ts';
 import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
 import {
   createSubtitleAdapter,
+  getSubtitleSourceIdentityKey,
   resolveSubtitleSource,
+  type ResolvedSubtitleSource,
   type SubtitleAdapter,
 } from '../../lib/subtitles/adapters/index.ts';
 
@@ -46,22 +48,32 @@ export function useSubtitleRenderer({
   subBottomOffsetRef.current = subBottomOffset;
   const videoFitRef = useRef<SubtitleVideoFitMode>(videoFit);
   videoFitRef.current = videoFit;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const onFallbackRenegotiateRef = useRef(onFallbackRenegotiate);
+  onFallbackRenegotiateRef.current = onFallbackRenegotiate;
   const adapterRef = useRef<SubtitleAdapter | null>(null);
 
+  const resolvedSource = resolveSubtitleSource({
+    session,
+    selectedSubIdx,
+    localSubtitle,
+    resolveMediaUrl,
+  });
+  const sourceIdentityKey = getSubtitleSourceIdentityKey(resolvedSource);
+  const resolvedSourceRef = useRef<ResolvedSubtitleSource | null>(resolvedSource);
+  resolvedSourceRef.current = resolvedSource;
+
   // Select and mount the active SubtitleAdapter (local file or server VTT/ASS/PGS/VobSub).
+  // Keyed strictly on the stable resolved subtitle source identity so audio or quality
+  // renegotiations do not tear down and recompile the 2.1 MB JASSUB WASM runtime.
   useEffect(() => {
     const video = videoRef.current;
     const assHost = assContainerRef.current;
     const bitmapCanvas = pgsCanvasRef.current;
     if (!video) return;
 
-    const source = resolveSubtitleSource({
-      session,
-      selectedSubIdx,
-      localSubtitle,
-      resolveMediaUrl,
-    });
-
+    const source = resolvedSourceRef.current;
     if (!source) {
       assHost?.replaceChildren();
       setVttBlobUrl('');
@@ -82,8 +94,8 @@ export function useSubtitleRenderer({
       bottomOffset: subBottomOffsetRef.current,
       videoFit: videoFitRef.current,
       onVttBlobUrlChange: setVttBlobUrl,
-      onNotify,
-      onFallbackRenegotiate,
+      onNotify: (msg) => onNotifyRef.current(msg),
+      onFallbackRenegotiate: () => onFallbackRenegotiateRef.current(),
     });
 
     return () => {
@@ -92,16 +104,7 @@ export function useSubtitleRenderer({
       }
       adapter.destroy();
     };
-  }, [
-    videoRef,
-    assContainerRef,
-    pgsCanvasRef,
-    session,
-    selectedSubIdx,
-    localSubtitle,
-    onNotify,
-    onFallbackRenegotiate,
-  ]);
+  }, [videoRef, assContainerRef, pgsCanvasRef, sourceIdentityKey]);
 
   // Keep overlay geometry aligned when cycling Contain / Cover / Fill zoom modes.
   useEffect(() => {
@@ -139,7 +142,7 @@ export function useSubtitleRenderer({
     return () => {
       list?.removeEventListener?.('addtrack', syncTracks);
     };
-  }, [videoRef, vttBlobUrl, selectedSubIdx, session]);
+  }, [videoRef, vttBlobUrl, selectedSubIdx, sourceIdentityKey]);
 
   const setVideoFit = useCallback((fit: SubtitleVideoFitMode) => {
     videoFitRef.current = fit;

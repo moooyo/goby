@@ -25,7 +25,15 @@ import {
   type BitmapWorkerDecodeRequest,
   type BitmapWorkerDecodeResponse,
 } from '../bitmap/worker.ts';
-import { BitmapDecodeWorkerClient } from '../bitmap/workerClient.ts';
+import {
+  acquireSharedBitmapDecodeWorker,
+  BitmapDecodeWorkerClient,
+  disposeSharedBitmapDecodeWorker,
+  getSharedBitmapDecodeWorkerRefCount,
+  releaseSharedBitmapDecodeWorker,
+} from '../bitmap/workerClient.ts';
+import { BitmapSubtitleOverlayRenderer } from '../bitmap/renderer.ts';
+import { VobSubTrackSource } from '../vobsub/renderer.ts';
 
 function buildSegment(segType: number, pts: number, payload: Uint8Array, dts = 0): Uint8Array {
   const out = new Uint8Array(13 + payload.length);
@@ -969,17 +977,18 @@ test('PgsTrackSource loads descriptors lazily without upfront ImageBitmap decode
     assert.equal(clearRes.items.length, 0);
     assert.equal(postedRequests.length, 1);
 
-    // 3. Request cue 0 (1.5s) -> pending, decoded lazily off-thread, duplicate deduped.
+    // 3. Request cue 0 (1.5s) -> pending, decoded lazily off-thread (plus lookahead cue 2), duplicate deduped.
     const pending0 = source.resolveCue(1.5, 1920, 1080);
     assert.equal(pending0.key, 'full:pending:0');
+    assert.equal(pending0.pending, true);
     assert.equal(pending0.items.length, 0);
     source.resolveCue(1.8, 1920, 1080); // deduped while inflight
     await flushWorker();
 
-    assert.equal(createdBitmaps.length, 1);
+    // Cue 0 decoded foreground (1 repaint) AND cue 2 prefetched in background (no extra repaint!).
+    assert.equal(createdBitmaps.length, 2);
     assert.equal(repaintCount, 1);
-    assert.equal(source.cachedCueCount, 1);
-    assert.equal(transferredPerResponse[transferredPerResponse.length - 1]?.[0], createdBitmaps[0]);
+    assert.equal(source.cachedCueCount, 2);
 
     const hit0 = source.resolveCue(1.5, 1920, 1080);
     assert.equal(hit0.key, 'full:0');
@@ -988,26 +997,21 @@ test('PgsTrackSource loads descriptors lazily without upfront ImageBitmap decode
     assert.equal(tex0?.kind, 'imageBitmap');
     assert.equal(tex0?.kind === 'imageBitmap' && tex0.bitmap, createdBitmaps[0]);
 
-    // 4. Decode cue 2 (5.5s) -> cache full (2/2), touch cue 0 so cue 2 becomes LRU victim, then decode cue 3 (9.5s) -> cue 2 evicted & closed!
-    source.resolveCue(5.5, 1920, 1080);
-    await flushWorker();
-    assert.equal(source.cachedCueCount, 2);
-    assert.equal(createdBitmaps[0]!.closed, false);
-    assert.equal(createdBitmaps[1]!.closed, false);
-
-    // Refresh cue 0 recency
-    assert.equal(source.resolveCue(1.5, 1920, 1080).key, 'full:0');
-    source.resolveCue(9.5, 1920, 1080); // cue 3
+    // 4. Sequential advance to cue 2 (5.5s) hits prefetched cache immediately with ZERO blank-frame flicker!
+    // Cue 2 also prefetches cue 3 in background, evicting LRU cue 0 (since maxCachedCues = 2).
+    const hit2 = source.resolveCue(5.5, 1920, 1080);
+    assert.equal(hit2.key, 'full:2');
+    assert.equal(hit2.items.length, 1);
     await flushWorker();
 
     assert.equal(createdBitmaps.length, 3);
     assert.equal(source.cachedCueCount, 2);
-    assert.equal(createdBitmaps[0]!.closed, false, 'recently touched cue 0 must stay cached');
-    assert.equal(createdBitmaps[1]!.closed, true, 'LRU cue 2 bitmap must be closed on eviction');
-    assert.equal(createdBitmaps[2]!.closed, false, 'newly decoded cue 3 must stay cached');
+    assert.equal(createdBitmaps[0]!.closed, true, 'LRU cue 0 bitmap must be closed on eviction');
+    assert.equal(createdBitmaps[1]!.closed, false, 'cue 2 must remain cached');
+    assert.equal(createdBitmaps[2]!.closed, false, 'prefetched cue 3 must remain cached');
     assert.equal(evictedKeys.length, 1);
 
-    // 5. dispose() closes remaining bitmaps, sends pgs-release, and terminates worker.
+    // 5. dispose() closes remaining bitmaps, sends pgs-release, and returns worker to shared pool (NOT terminated).
     source.dispose();
     assert.equal(source.cachedCueCount, 0);
     for (const bmp of createdBitmaps) {
@@ -1017,8 +1021,14 @@ test('PgsTrackSource loads descriptors lazily without upfront ImageBitmap decode
       postedRequests.some((r) => r.type === 'pgs-release'),
       'dispose() must send pgs-release to free worker track descriptors',
     );
+    assert.equal(workerTerminated, false, 'shared pooled bitmap worker stays warm across track switches');
+    assert.equal(getSharedBitmapDecodeWorkerRefCount(), 0);
+
+    // Explicit pool teardown terminates the idle shared worker cleanly.
+    disposeSharedBitmapDecodeWorker();
     assert.equal(workerTerminated, true);
   } finally {
+    disposeSharedBitmapDecodeWorker();
     globalThis.fetch = prevFetch;
     if (prevWindow === undefined) {
       delete (globalThis as Record<string, unknown>).window;
@@ -1039,6 +1049,184 @@ test('PgsTrackSource loads descriptors lazily without upfront ImageBitmap decode
       delete (globalThis as Record<string, unknown>).createImageBitmap;
     } else {
       (globalThis as Record<string, unknown>).createImageBitmap = prevCreateImageBitmap;
+    }
+  }
+});
+
+test('BitmapSubtitleOverlayRenderer avoids blank-frame flicker on adjacent pending cue misses while clearing on inactive timestamps', async () => {
+  let clearCount = 0;
+  let drawCount = 0;
+  let rvfcCb: ((now: number, meta: { mediaTime?: number }) => void) | null = null;
+
+  const mockCtx = {
+    imageSmoothingEnabled: true,
+    imageSmoothingQuality: 'high',
+    clearRect: () => {
+      clearCount += 1;
+    },
+    putImageData: () => {},
+    drawImage: () => {
+      drawCount += 1;
+    },
+  };
+
+  const mockCanvas = {
+    width: 0,
+    height: 0,
+    style: { pointerEvents: '' },
+    getContext: () => mockCtx,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+  } as unknown as HTMLCanvasElement;
+
+  const mockVideo = {
+    currentTime: 1.0,
+    paused: false,
+    ended: false,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    clientWidth: 1920,
+    clientHeight: 1080,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    requestVideoFrameCallback: (cb: (now: number, meta: { mediaTime?: number }) => void) => {
+      rvfcCb = cb;
+      return 1;
+    },
+    cancelVideoFrameCallback: () => {
+      rvfcCb = null;
+    },
+  } as unknown as HTMLVideoElement;
+
+  let cue1Decoded = false;
+  const fakeBitmap0 = { width: 10, height: 10 } as unknown as ImageBitmap;
+  const fakeBitmap1 = { width: 10, height: 10 } as unknown as ImageBitmap;
+  const makeItem = (bmp: ImageBitmap) => ({
+    cacheKey: bmp,
+    sourceWidth: 10,
+    sourceHeight: 10,
+    x: 100,
+    y: 900,
+    subtitleSpaceWidth: 1920,
+    subtitleSpaceHeight: 1080,
+    decodeSource: () => ({ kind: 'imageBitmap' as const, bitmap: bmp, width: 10, height: 10 }),
+  });
+
+  let sourceCtx: { requestRepaint: (force: boolean) => void } | null = null;
+  const overlay = new BitmapSubtitleOverlayRenderer({
+    video: mockVideo,
+    canvas: mockCanvas,
+    source: {
+      async load(ctx) {
+        sourceCtx = ctx;
+      },
+      isReady: () => true,
+      getDefaultIntrinsicDimensions: () => ({ width: 1920, height: 1080 }),
+      resolveCue(sec) {
+        if (sec >= 1 && sec < 2) {
+          return { key: 'cue:0', items: [makeItem(fakeBitmap0)] };
+        }
+        if (sec >= 2 && sec < 3) {
+          if (!cue1Decoded) {
+            return { key: 'cue:pending:1', items: [], pending: true };
+          }
+          return { key: 'cue:1', items: [makeItem(fakeBitmap1)] };
+        }
+        return { key: 'cue:clear', items: [] };
+      },
+      dispose() {},
+    },
+  });
+
+  await overlay.load();
+  assert.equal(drawCount, 1);
+  const clearsAfterCue0 = clearCount;
+
+  // Adjacent transition at t=2.05s while cue 1 is still decoding off-thread:
+  // MUST hold cue 0 without flashing a blank clear frame!
+  assert.ok(rvfcCb);
+  (rvfcCb as (now: number, meta: { mediaTime?: number }) => void)(16, { mediaTime: 2.05 });
+  assert.equal(clearCount, clearsAfterCue0, 'adjacent pending cue must not flash a blank clear frame');
+  assert.equal(drawCount, 1);
+
+  // Worker finishes cue 1 -> requestRepaint paints cue 1 seamlessly.
+  cue1Decoded = true;
+  (mockVideo as unknown as { currentTime: number }).currentTime = 2.05;
+  sourceCtx!.requestRepaint(true);
+  assert.equal(drawCount, 2);
+
+  // Advancing to t=3.5s where NO cue is active MUST clear cleanly!
+  const clearsBeforeEmpty = clearCount;
+  (rvfcCb as (now: number, meta: { mediaTime?: number }) => void)(32, { mediaTime: 3.5 });
+  assert.equal(clearCount, clearsBeforeEmpty + 1, 'inactive timestamp must clear canvas cleanly');
+
+  overlay.dispose();
+});
+
+test('shared bitmap decode worker pool refcounts and reuses one Worker across PGS and VobSub sources', () => {
+  let spawnedWorkers = 0;
+  let terminatedWorkers = 0;
+
+  class CountingMockWorker {
+    onmessage: ((ev: MessageEvent<BitmapWorkerDecodeResponse>) => void) | null = null;
+    onerror: ((ev: Event) => void) | null = null;
+    constructor() {
+      spawnedWorkers += 1;
+    }
+    postMessage(): void {}
+    terminate(): void {
+      terminatedWorkers += 1;
+    }
+  }
+
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  const prevWorker = (globalThis as Record<string, unknown>).Worker;
+  (globalThis as Record<string, unknown>).window = {};
+  (globalThis as Record<string, unknown>).Worker = CountingMockWorker;
+
+  try {
+    disposeSharedBitmapDecodeWorker();
+    assert.equal(getSharedBitmapDecodeWorkerRefCount(), 0);
+
+    // Direct pool acquire/release refcounting.
+    const w1 = acquireSharedBitmapDecodeWorker();
+    const w2 = acquireSharedBitmapDecodeWorker();
+    assert.equal(w1, w2, 'concurrent acquires must share one pooled Worker client');
+    assert.equal(spawnedWorkers, 1);
+    assert.equal(getSharedBitmapDecodeWorkerRefCount(), 2);
+
+    // PGS + VobSub sources share the exact same pooled Worker without spawning more OS threads.
+    const pgsSource = new PgsTrackSource({ url: 'http://localhost/a.sup' });
+    const vobSource = new VobSubTrackSource('http://localhost/b.gvob');
+    assert.equal(spawnedWorkers, 1);
+    assert.equal(getSharedBitmapDecodeWorkerRefCount(), 4);
+
+    pgsSource.dispose();
+    vobSource.dispose();
+    releaseSharedBitmapDecodeWorker(w1);
+    releaseSharedBitmapDecodeWorker(w2);
+    assert.equal(getSharedBitmapDecodeWorkerRefCount(), 0);
+    assert.equal(terminatedWorkers, 0, 'idle pooled worker stays warm across track/episode switches');
+
+    // Subsequent track switch reuses the warm pooled worker with zero respawns.
+    const pgsNext = new PgsTrackSource({ url: 'http://localhost/ep2.sup' });
+    assert.equal(spawnedWorkers, 1);
+    assert.equal(getSharedBitmapDecodeWorkerRefCount(), 1);
+    pgsNext.dispose();
+
+    disposeSharedBitmapDecodeWorker();
+    assert.equal(terminatedWorkers, 1);
+  } finally {
+    disposeSharedBitmapDecodeWorker();
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+    if (prevWorker === undefined) {
+      delete (globalThis as Record<string, unknown>).Worker;
+    } else {
+      (globalThis as Record<string, unknown>).Worker = prevWorker;
     }
   }
 });

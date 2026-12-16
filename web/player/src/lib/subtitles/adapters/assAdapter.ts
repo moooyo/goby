@@ -1,9 +1,11 @@
 // JASSUB ASS/SSA subtitle adapter: manages fresh OffscreenCanvas mounting,
-// embedded font URLs, frame-accurate rVFC mediaTime tracking & paused-seek sync,
-// crisp DPR / videoFit sizing, live time offset, and permanent circuit-breaker fallback.
+// embedded font URLs, lightweight paused-seek / resize listeners (letting
+// JASSUB's internal rVFC loop drive steady-state playback without waking up
+// every presented frame), crisp DPR / videoFit sizing, live time offset,
+// and permanent circuit-breaker fallback.
 
 import type { JassubInstanceLike, JassubRuntimeBundle } from '../ass/jassubRuntime.ts';
-import { VideoFrameSync, type VideoFrameSyncEvent } from '../frameSync.ts';
+import type { VideoElementWithFrameCallback, VideoFrameMetadataLike } from '../frameSync.ts';
 import {
   computeVideoContentRect,
   type SubtitleVideoFitMode,
@@ -56,11 +58,12 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
 
   private instance: JassubInstanceLike | null = null;
   private mountedCanvas: HTMLCanvasElement | undefined;
-  private video: HTMLVideoElement | null = null;
-  private frameSync: VideoFrameSync | null = null;
+  private video: VideoElementWithFrameCallback | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private listenersAttached = false;
+  private pendingSeekRvfcId: number | null = null;
   private offsetMs = 0;
   private videoFit: SubtitleVideoFitMode = 'contain';
-  private lastPresentedMediaTimeSec: number | null = null;
   private lastFrameWidth = 0;
   private lastFrameHeight = 0;
   private destroyed = false;
@@ -75,27 +78,32 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
 
   mount(ctx: SubtitleAdapterMountContext): void {
     if (this.destroyed) return;
-    this.video = ctx.video;
+    this.video = ctx.video as VideoElementWithFrameCallback;
     this.offsetMs = ctx.offsetMs;
     this.videoFit = ctx.videoFit;
     ctx.onVttBlobUrlChange('');
 
     void (async () => {
       try {
-        let scriptText: string;
-        if (this.source.origin === 'server') {
-          const resp = await this.fetchImpl(this.source.url, {
-            signal: this.abortController.signal,
-            credentials: 'omit',
-          });
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          scriptText = await resp.text();
-          if (this.isAborted()) return;
-        } else {
-          scriptText = this.source.content;
-        }
+        // Fetch the .ass script and load the JASSUB runtime bundle in parallel.
+        const source = this.source;
+        const scriptPromise: Promise<string> =
+          source.origin === 'server'
+            ? (async () => {
+                const resp = await this.fetchImpl(source.url, {
+                  signal: this.abortController.signal,
+                  credentials: 'omit',
+                });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                return resp.text();
+              })()
+            : Promise.resolve(source.content);
 
-        const bundle = await this.loadRuntime();
+        const runtimePromise = this.loadRuntime();
+        scriptPromise.catch(() => undefined);
+        runtimePromise.catch(() => undefined);
+
+        const [scriptText, bundle] = await Promise.all([scriptPromise, runtimePromise]);
         if (this.isAborted()) return;
 
         const mountedCanvas = this.mountCanvas(ctx.assHost);
@@ -124,15 +132,9 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
         await instance.ready;
         if (this.isAborted() || this.instance !== instance) return;
 
-        // Track exact presented frame PTS via VideoFrameSync without duplicating
-        // JASSUB's internal playback rVFC loop; snap immediately on paused scrubs
-        // and seeks where JASSUB's own loop may hold a stale _lastDemandTime.
-        this.frameSync = new VideoFrameSync({
-          video: ctx.video,
-          listenWindowResize: false,
-          onFrame: this.handleFrameSync,
-        });
-        this.frameSync.start();
+        // Attach lightweight seek/pause/resize listeners only; JASSUB's own
+        // internal rVFC loop handles steady-state per-frame playback.
+        this.attachLightweightListeners(ctx.video, ctx.assHost);
 
         if (this.videoFit !== 'contain') {
           this.resize(true);
@@ -216,10 +218,9 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
     if (this.destroyed) return;
     this.destroyed = true;
     this.abortController.abort();
-    this.frameSync?.stop();
-    this.frameSync = null;
+    this.cancelPendingSeekRvfc();
+    this.detachLightweightListeners();
     this.video = null;
-    this.lastPresentedMediaTimeSec = null;
     this.lastFrameWidth = 0;
     this.lastFrameHeight = 0;
     const inst = this.instance;
@@ -231,45 +232,127 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
     this.mountedCanvas = undefined;
   }
 
-  private readonly handleFrameSync = (event: VideoFrameSyncEvent): void => {
+  private attachLightweightListeners(video: HTMLVideoElement, assHost: HTMLDivElement | null): void {
+    if (this.listenersAttached) return;
+    this.listenersAttached = true;
+
+    if (typeof video.addEventListener === 'function') {
+      video.addEventListener('seeked', this.onSeeked);
+      video.addEventListener('pause', this.onPauseOrEnded);
+      video.addEventListener('ended', this.onPauseOrEnded);
+      video.addEventListener('play', this.onPlay);
+      video.addEventListener('loadedmetadata', this.onLayoutChange);
+      video.addEventListener('resize', this.onLayoutChange);
+    }
+
+    if (typeof ResizeObserver === 'function') {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.onLayoutChange();
+      });
+      if (video && typeof (video as unknown as Element) === 'object') {
+        try {
+          this.resizeObserver.observe(video);
+          if (assHost && assHost !== (video as unknown)) {
+            this.resizeObserver.observe(assHost);
+          }
+        } catch {
+          // Ignore non-Element mocks in unit tests.
+        }
+      }
+    }
+  }
+
+  private detachLightweightListeners(): void {
+    if (this.listenersAttached && this.video && typeof this.video.removeEventListener === 'function') {
+      this.video.removeEventListener('seeked', this.onSeeked);
+      this.video.removeEventListener('pause', this.onPauseOrEnded);
+      this.video.removeEventListener('ended', this.onPauseOrEnded);
+      this.video.removeEventListener('play', this.onPlay);
+      this.video.removeEventListener('loadedmetadata', this.onLayoutChange);
+      this.video.removeEventListener('resize', this.onLayoutChange);
+    }
+    this.listenersAttached = false;
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
+  }
+
+  private cancelPendingSeekRvfc(): void {
+    if (
+      this.pendingSeekRvfcId !== null &&
+      this.video &&
+      typeof this.video.cancelVideoFrameCallback === 'function'
+    ) {
+      this.video.cancelVideoFrameCallback(this.pendingSeekRvfcId);
+    }
+    this.pendingSeekRvfcId = null;
+  }
+
+  private readonly onPlay = (): void => {
+    this.cancelPendingSeekRvfc();
+  };
+
+  private readonly onPauseOrEnded = (): void => {
+    if (this.destroyed || !this.instance) return;
+    const mediaTime = this.resolveCurrentMediaTimeSec();
+    if (mediaTime !== null) {
+      this.triggerManualRender(this.instance, mediaTime, true);
+    }
+  };
+
+  private readonly onSeeked = (): void => {
     if (this.destroyed || !this.instance || !this.video) return;
-
-    if (event.frameWidth && event.frameHeight) {
-      this.lastFrameWidth = event.frameWidth;
-      this.lastFrameHeight = event.frameHeight;
+    const mediaTime = this.resolveCurrentMediaTimeSec();
+    if (mediaTime !== null) {
+      this.triggerManualRender(this.instance, mediaTime, true);
     }
-
-    if (event.frameAccurate) {
-      this.lastPresentedMediaTimeSec = event.mediaTimeSec;
+    // When paused on browsers with rVFC, arm a single one-shot callback so once
+    // the decoder presents the seeked frame we snap to its exact metadata.mediaTime
+    // without running a continuous playback rVFC loop.
+    if (
+      this.video.paused &&
+      typeof this.video.requestVideoFrameCallback === 'function'
+    ) {
+      this.cancelPendingSeekRvfc();
+      this.pendingSeekRvfcId = this.video.requestVideoFrameCallback(this.onPausedSeekFrame);
     }
+  };
 
-    if (event.layoutChanged) {
-      this.resize(true);
-      return;
+  private readonly onPausedSeekFrame = (
+    _now: DOMHighResTimeStamp,
+    metadata: VideoFrameMetadataLike,
+  ): void => {
+    this.pendingSeekRvfcId = null;
+    if (this.destroyed || !this.instance || !this.video) return;
+    if (typeof metadata?.width === 'number' && metadata.width > 0) {
+      this.lastFrameWidth = metadata.width;
     }
-
-    // While actively playing without a seek/force event, JASSUB's internal rVFC
-    // loop already drives per-frame rendering; avoid redundant worker draws.
-    if (!this.video.paused && !this.video.ended && !event.force) {
-      return;
+    if (typeof metadata?.height === 'number' && metadata.height > 0) {
+      this.lastFrameHeight = metadata.height;
     }
+    const mediaTime =
+      typeof metadata?.mediaTime === 'number' && Number.isFinite(metadata.mediaTime)
+        ? metadata.mediaTime
+        : this.resolveCurrentMediaTimeSec();
+    if (mediaTime !== null) {
+      this.triggerManualRender(
+        this.instance,
+        mediaTime,
+        true,
+        typeof metadata?.expectedDisplayTime === 'number'
+          ? metadata.expectedDisplayTime
+          : undefined,
+      );
+    }
+  };
 
-    // Snap immediately on paused scrubs, seeked events, or post-seek rVFC frames.
-    this.triggerManualRender(
-      this.instance,
-      event.mediaTimeSec,
-      true,
-      event.expectedDisplayTime,
-    );
+  private readonly onLayoutChange = (): void => {
+    if (this.destroyed || !this.instance) return;
+    this.resize(true);
   };
 
   private resolveCurrentMediaTimeSec(): number | null {
-    if (
-      this.lastPresentedMediaTimeSec !== null &&
-      Number.isFinite(this.lastPresentedMediaTimeSec)
-    ) {
-      return this.lastPresentedMediaTimeSec;
-    }
     const t = this.video?.currentTime;
     return typeof t === 'number' && Number.isFinite(t) ? t : null;
   }
