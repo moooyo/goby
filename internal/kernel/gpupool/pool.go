@@ -16,8 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 )
 
 const (
@@ -59,7 +59,8 @@ func (e JobError) Error() string {
 }
 
 // Config configures a persistent resident goby-media-worker Pool communicating
-// over an inherited anonymous AF_UNIX socketpair with SCM_RIGHTS fd passing.
+// over an inherited anonymous AF_UNIX socketpair with SCM_RIGHTS fd passing
+// and optional resident shared memfd slab IPC.
 type Config struct {
 	HelperBin  string
 	HelperArgs []string
@@ -74,14 +75,23 @@ type Config struct {
 	// MinWarmProcs helpers (which may be 0 for scale-to-zero), additional
 	// helpers up to PoolSize spawn on demand when jobs arrive, and idle helpers
 	// above MinWarmProcs are gracefully retired after IdleReapTimeout.
-	IdleReapTimeout    time.Duration
-	MaxJobsPerHelper   int
+	IdleReapTimeout  time.Duration
+	MaxJobsPerHelper int
 	// MaxConcurrentJobsPerHelper enables bounded in-process concurrency for
 	// stateless CPU worker processes (`goby-cpu-worker`). Values <= 1 enforce
 	// strict single-slot execution (`1 Process = 1 Fault Domain`, required for
-	// GPU video workers and warm stateful audio_cmaf workers).
+	// GPU video workers).
 	MaxConcurrentJobsPerHelper int
-	StartupTimeout             time.Duration
+	// BackgroundMaxConcurrent caps concurrent `helperwire.LaneBackground` jobs
+	// inside a lane-multiplexed CPU pool so background bursts (`probe`,
+	// `analyze_video`, `extract_subs`) can never starve live `audio_cmaf` or
+	// interactive `resize_image`/`subset_font` jobs. Zero disables lane capping.
+	BackgroundMaxConcurrent int
+	// EnableSlabIPC negotiates a resident shared memory slab (`memfd` on Linux)
+	// during the Hello/Ready handshake for zero-pipe small stateless jobs.
+	// Enabled automatically when MaxConcurrentJobsPerHelper > 1.
+	EnableSlabIPC      bool
+	StartupTimeout     time.Duration
 	CancelTimeout      time.Duration
 	AcquireWait        time.Duration
 	RespawnBaseBackoff time.Duration
@@ -91,7 +101,7 @@ type Config struct {
 	Logger             *slog.Logger
 }
 
-// Stats exposes live operational metrics for a persistent GPU helper Pool.
+// Stats exposes live operational metrics for a persistent helper Pool.
 type Stats struct {
 	Enabled         bool   `json:"enabled"`
 	Lane            string `json:"lane,omitempty"`
@@ -99,7 +109,10 @@ type Stats struct {
 	HelperProcesses int    `json:"helper_processes,omitempty"`
 	WarmReady       int    `json:"warm_ready"`
 	Busy            int    `json:"busy"`
+	BackgroundBusy  int    `json:"background_busy,omitempty"`
+	BackgroundLimit int    `json:"background_limit,omitempty"`
 	JobsServed      int64  `json:"jobs_served"`
+	SlabJobsServed  int64  `json:"slab_jobs_served,omitempty"`
 	FastCancels     int64  `json:"fast_cancels"`
 	Respawns        int64  `json:"respawns"`
 	SessionHits     int64  `json:"session_hits"`
@@ -108,18 +121,22 @@ type Stats struct {
 	CacheDir        string `json:"cache_dir,omitempty"`
 }
 
-// Pool manages resident goby-media-worker subprocesses (`1 Process = 1 Fault Domain`)
-// that keep GPU device contexts, Vulkan derivations, shader caches, decoder
-// surface pools, and stateful StreamSessions warm across jobs and seeks with
-// session-pinned LRU acquisition.
+// Pool manages resident goby-video-worker / goby-cpu-worker subprocesses,
+// slot leases, warm-stream affinity lookup, and IPC job execution.
 type Pool struct {
 	cfg      Config
 	cacheDir string
 	cacheEnv []string
 
-	idleMu   sync.Mutex
-	idleList []*warmHelper // LRU ordered: index 0 = oldest, len-1 = most recently used
-	waiters  list.List     // FIFO directed handoff queue of *poolWaiter (protected by idleMu)
+	idleMu             sync.Mutex
+	idleList           []*warmHelper // LRU ordered: index 0 = oldest, len-1 = most recently used
+	interactiveWaiters list.List     // FIFO high-priority interactive/audio waiters
+	bgWaiters          list.List     // FIFO low-priority background waiters
+	bgBusy             int           // active LaneBackground jobs (guarded by idleMu)
+
+	// Lock-free snapshot of warm stream keys currently pinned on idle helpers so
+	// compute.Scheduler can evaluate warm affinity without nesting Scheduler.mu -> Pool.idleMu.
+	warmKeys atomic.Pointer[[]string]
 
 	mu                 sync.Mutex
 	started            bool
@@ -133,16 +150,18 @@ type Pool struct {
 	poolCancel context.CancelFunc
 	bgWG       sync.WaitGroup
 
-	jobSeq        atomic.Uint64
-	busy          atomic.Int64
-	waiting       atomic.Int64
-	jobsServed    atomic.Int64
-	fastCancels   atomic.Int64
-	respawns      atomic.Int64
-	sessionHits   atomic.Int64
-	sessionMisses atomic.Int64
-	shadersWarmed atomic.Int32
-	lastHelperPID atomic.Int64
+	jobSeq         atomic.Uint64
+	busy           atomic.Int64
+	bgBusyAtomic   atomic.Int64
+	waiting        atomic.Int64
+	jobsServed     atomic.Int64
+	slabJobsServed atomic.Int64
+	fastCancels    atomic.Int64
+	respawns       atomic.Int64
+	sessionHits    atomic.Int64
+	sessionMisses  atomic.Int64
+	shadersWarmed  atomic.Int32
+	lastHelperPID  atomic.Int64
 }
 
 type helperReadResult struct {
@@ -151,8 +170,14 @@ type helperReadResult struct {
 	err error
 }
 
+type slotLease struct {
+	lane     string
+	stateful bool
+}
+
 type poolWaiter struct {
 	streamKey string
+	lease     slotLease
 	grantCh   chan *warmHelper
 	elem      *list.Element
 	granted   bool
@@ -165,6 +190,7 @@ type warmHelper struct {
 
 	conn   *helperwire.Conn
 	stderr *syncLimitedBuffer
+	slab   *helperSlab
 
 	readyCh    chan helperReadResult
 	callMu     sync.Mutex
@@ -188,13 +214,15 @@ type warmHelper struct {
 	handoffCh        chan *warmHelper
 	handoffStreamKey string
 
-	stateMu    sync.Mutex
-	inFlight   int
-	jobsServed int
-	lastUsedAt time.Time
-	retired    bool
-	disposed   bool
-	respawned  bool
+	stateMu           sync.Mutex
+	statefulBusy      bool
+	statelessInFlight int
+	inFlight          int
+	jobsServed        int
+	lastUsedAt        time.Time
+	retired           bool
+	disposed          bool
+	respawned         bool
 
 	stopOnce  sync.Once
 	killOnce  sync.Once
@@ -245,8 +273,7 @@ func (t *trackingOutputReader) Read(p []byte) (int, error) {
 }
 
 // New constructs a Pool with safe defaults and prepares its persistent GPU
-// shader cache directory. Each slot is backed by its own isolated resident
-// helper process (`1 Process = 1 Fault Domain`).
+// shader cache directory.
 func New(cfg Config) *Pool {
 	if cfg.PoolSize <= 0 {
 		cfg.PoolSize = DefaultPoolSize
@@ -349,7 +376,10 @@ func (p *Pool) Stats() Stats {
 		HelperProcesses: helperProcs,
 		WarmReady:       warmReady,
 		Busy:            int(p.busy.Load()),
+		BackgroundBusy:  int(p.bgBusyAtomic.Load()),
+		BackgroundLimit: p.cfg.BackgroundMaxConcurrent,
 		JobsServed:      p.jobsServed.Load(),
+		SlabJobsServed:  p.slabJobsServed.Load(),
 		FastCancels:     p.fastCancels.Load(),
 		Respawns:        p.respawns.Load(),
 		SessionHits:     p.sessionHits.Load(),
@@ -376,10 +406,9 @@ func (p *Pool) ActiveHelperPIDs() []int {
 	return pids
 }
 
-// Start spawns PoolSize resident helper subprocesses in parallel, establishes
-// an inherited AF_UNIX socketpair per helper, sends op:"hello" with the lane
-// and hardware capability flags, and waits for each helper to reply op:"ready".
-// When HelperBin is empty, Start is a no-op.
+// Start spawns MinWarmProcs resident helper subprocesses in parallel, establishes
+// an inherited AF_UNIX socketpair per helper, sends op:"hello" with the lane,
+// hardware capability flags, and optional resident slab fd, and waits for op:"ready".
 func (p *Pool) Start(ctx context.Context) error {
 	if p.cfg.HelperBin == "" {
 		return nil
@@ -428,6 +457,7 @@ func (p *Pool) Start(ctx context.Context) error {
 				"hw_backend", h.ready.HWBackend,
 				"hw_device", h.ready.HWDevice,
 				"hw_context_warm", h.ready.HWContextWarm,
+				"slab_bytes", h.ready.SlabBytes,
 			)
 		}(i)
 	}
@@ -480,6 +510,7 @@ func (p *Pool) Close(ctx context.Context) error {
 		p.idleList[i] = nil
 	}
 	p.idleList = p.idleList[:0]
+	p.publishWarmKeysLocked()
 	p.idleMu.Unlock()
 
 	for _, h := range p.snapshotHelpers() {
@@ -564,6 +595,10 @@ func (p *Pool) shutdownTimeoutFor(ctx context.Context) time.Duration {
 	return timeout
 }
 
+func (p *Pool) wantSlabIPC() bool {
+	return p.cfg.EnableSlabIPC || p.cfg.MaxConcurrentJobsPerHelper > 1
+}
+
 func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 	parentConn, childFile, err := helperwire.NewSocketPair()
 	if err != nil {
@@ -596,11 +631,21 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 	}()
 
 	wantSlots := max(1, p.cfg.MaxConcurrentJobsPerHelper)
+	var slab *helperSlab
+	if p.wantSlabIPC() {
+		if s, serr := newHelperSlab(wantSlots); serr == nil {
+			slab = s
+		} else {
+			p.cfg.Logger.Warn("failed to create resident CPU slab; falling back to pipes", "err", serr)
+		}
+	}
+
 	h := &warmHelper{
 		cmd:        cmd,
 		procCancel: procCancel,
 		conn:       parentConn,
 		stderr:     stderrBuf,
+		slab:       slab,
 		readyCh:    make(chan helperReadResult, 1),
 		activeJobs: make(map[uint64]chan helperReadResult, wantSlots),
 		stopRead:   make(chan struct{}),
@@ -622,6 +667,9 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		h.closeConn()
 		readWG.Wait()
 		h.procCancel()
+		if h.slab != nil {
+			h.slab.close()
+		}
 		close(h.waitDone)
 	}()
 
@@ -637,7 +685,13 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		CacheDir:          xdgCacheDir,
 		MaxConcurrentJobs: wantSlots,
 	}
-	if err := h.conn.Send(hello); err != nil {
+	var helloFDs []*os.File
+	if slab != nil && slab.file != nil {
+		hello.FDs = []string{helperwire.FDRoleSlab}
+		hello.SlabBytes = slab.totalBytes()
+		helloFDs = []*os.File{slab.file}
+	}
+	if err := h.conn.Send(hello, helloFDs...); err != nil {
 		h.kill()
 		return nil, fmt.Errorf("send helper hello: %w", err)
 	}
@@ -666,6 +720,11 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		}
 		if wantSlots > 1 && ready.MaxConcurrentJobs > 1 {
 			h.maxSlots = min(wantSlots, ready.MaxConcurrentJobs)
+		}
+		if h.slab != nil && ready.SlabBytes < h.slab.totalBytes() {
+			// Worker did not map the slab (e.g. mock helper or video worker); release immediately.
+			h.slab.close()
+			h.slab = nil
 		}
 		return h, nil
 

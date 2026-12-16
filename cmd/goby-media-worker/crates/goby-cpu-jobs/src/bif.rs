@@ -1,12 +1,15 @@
 use std::ffi::c_int;
-use std::fs::File;
 use std::io::{self, Write};
 use std::ptr;
 use std::sync::Arc;
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
-use goby_helper_wire::{deserialize_null_default, CancelState, JobResult, WireError};
+use goby_helper_wire::{
+    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobOutput, JobResult,
+    WireError,
+};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, ffi, rational, AvCodecCtx, AvFrame, AvPacket,
     OpenInput, SwsScaler,
@@ -56,14 +59,8 @@ pub struct BuildBifSpec {
     pub max_frames: i32,
 }
 
-pub fn parse_build_bif_spec(spec: serde_json::Value) -> Result<BuildBifSpec, WireError> {
-    if spec.is_null() {
-        return Err(WireError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty build_bif spec",
-        )));
-    }
-    Ok(serde_json::from_value(spec)?)
+pub fn parse_build_bif_spec(spec: Option<&RawValue>) -> Result<BuildBifSpec, WireError> {
+    parse_raw_spec(spec, "build_bif")
 }
 
 pub(crate) fn normalize_bif_params(interval_ms: i64, width: i32, max_frames: i32) -> (i64, i32, i32) {
@@ -441,8 +438,8 @@ pub(crate) fn collect_bif_from_decoder(
 /// `KeyframeVideoDecoder` core, writing the BIF binary directly to `out_file`.
 pub fn run_build_bif(
     spec: &BuildBifSpec,
-    in_file: Option<File>,
-    mut out_file: File,
+    in_source: Option<JobInput>,
+    out_file: &mut JobOutput,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
     if cancel.is_canceled_or_shutdown() {
@@ -453,7 +450,7 @@ pub fn run_build_bif(
         normalize_bif_params(spec.interval_ms, spec.width, spec.max_frames);
 
     let mut dec = match KeyframeVideoDecoder::open(
-        OpenInput::new(&spec.input_url, &spec.input_format, in_file),
+        OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
         1,
         cancel,
     ) {
@@ -468,7 +465,7 @@ pub fn run_build_bif(
     }
 
     let frames = bif.into_frames();
-    if let Err(e) = encode_bif_v0(&mut out_file, interval_ms as u32, &frames) {
+    if let Err(e) = encode_bif_v0(out_file, interval_ms as u32, &frames) {
         if cancel.is_canceled_or_shutdown() {
             return JobResult::canceled(frames.len() as i64);
         }

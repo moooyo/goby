@@ -11,7 +11,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
 
-func TestBuildHelperPoolsAndRunnerInitializesThreeIsolatedPools(t *testing.T) {
+func TestBuildHelperPoolsAndRunnerInitializesIsolatedVideoAndMultiplexedCPUPools(t *testing.T) {
 	dir := t.TempDir()
 	workerBin := filepath.Join(dir, "goby-media-worker")
 	if err := os.WriteFile(workerBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
@@ -20,7 +20,7 @@ func TestBuildHelperPoolsAndRunnerInitializesThreeIsolatedPools(t *testing.T) {
 
 	sw := hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}
 	rt := BuildHelperPoolsAndRunner(HelperRuntimeConfig{
-		NodeID:        "test-3-pools",
+		NodeID:        "test-2-pools",
 		HelperBin:     workerBin,
 		LocalHardware: &sw,
 		GPUCacheDir:   filepath.Join(dir, "cache"),
@@ -33,47 +33,36 @@ func TestBuildHelperPoolsAndRunnerInitializesThreeIsolatedPools(t *testing.T) {
 		t.Fatalf("HelperBin = %q, want %q", rt.HelperBin, workerBin)
 	}
 
-	if rt.VideoPool == nil || rt.AudioCPUPool == nil || rt.InteractiveCPUPool == nil || rt.BackgroundCPUPool == nil {
-		t.Fatalf("expected all 4 pools initialized, got video=%v audioCPU=%v interactiveCPU=%v backgroundCPU=%v",
-			rt.VideoPool != nil, rt.AudioCPUPool != nil, rt.InteractiveCPUPool != nil, rt.BackgroundCPUPool != nil)
+	if rt.VideoPool == nil || rt.CPUPool == nil {
+		t.Fatalf("expected VideoPool and CPUPool initialized, got video=%v cpu=%v",
+			rt.VideoPool != nil, rt.CPUPool != nil)
 	}
 
-	// Verify distinct pool instances (zero shared pool pointer so UI resize bursts
-	// on InteractiveCPUPool cannot starve playback audio_cmaf on AudioCPUPool).
-	if rt.VideoPool == rt.AudioCPUPool || rt.VideoPool == rt.InteractiveCPUPool || rt.VideoPool == rt.BackgroundCPUPool ||
-		rt.AudioCPUPool == rt.InteractiveCPUPool || rt.AudioCPUPool == rt.BackgroundCPUPool ||
-		rt.InteractiveCPUPool == rt.BackgroundCPUPool {
-		t.Fatal("expected 4 distinct pool instances")
+	// VideoPool remains strictly isolated from CPUPool (1 Process = 1 Fault Domain).
+	if rt.VideoPool == rt.CPUPool {
+		t.Fatal("expected VideoPool and CPUPool to be distinct pool instances")
 	}
-	if hr, ok := rt.Runner.(*HelperPoolRunner); !ok || hr.AudioPool != rt.AudioCPUPool {
-		t.Fatalf("expected HelperPoolRunner.AudioPool to bind to dedicated AudioCPUPool")
+	if hr, ok := rt.Runner.(*HelperPoolRunner); !ok || hr.Pool != rt.VideoPool || hr.AudioPool != rt.CPUPool {
+		t.Fatalf("expected HelperPoolRunner to bind VideoPool and CPUPool")
 	}
 
 	if got := rt.VideoPool.Stats().Lane; got != helperwire.LaneInteractive {
 		t.Fatalf("VideoPool.Lane = %q, want %q", got, helperwire.LaneInteractive)
 	}
-	if got := rt.AudioCPUPool.Stats().Lane; got != helperwire.LaneInteractive {
-		t.Fatalf("AudioCPUPool.Lane = %q, want %q", got, helperwire.LaneInteractive)
+	cpuStats := rt.CPUPool.Stats()
+	if cpuStats.Lane != helperwire.LaneInteractive {
+		t.Fatalf("CPUPool.Lane = %q, want %q", cpuStats.Lane, helperwire.LaneInteractive)
 	}
-	if got := rt.InteractiveCPUPool.Stats().Lane; got != helperwire.LaneInteractive {
-		t.Fatalf("InteractiveCPUPool.Lane = %q, want %q", got, helperwire.LaneInteractive)
-	}
-	if got := rt.BackgroundCPUPool.Stats().Lane; got != helperwire.LaneBackground {
-		t.Fatalf("BackgroundCPUPool.Lane = %q, want %q", got, helperwire.LaneBackground)
+	if cpuStats.BackgroundLimit <= 0 {
+		t.Fatalf("CPUPool.BackgroundLimit = %d, want > 0 to isolate background bursts from interactive/audio", cpuStats.BackgroundLimit)
 	}
 
-	// Elastic pools (MinWarmProcs=0) must start without eagerly spawning processes
+	// Elastic CPUPool (MinWarmProcs=0) must start without eagerly spawning processes
 	// and shut down cleanly via Close().
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	for name, startFn := range map[string]func(context.Context) error{
-		"AudioCPUPool":       rt.AudioCPUPool.Start,
-		"InteractiveCPUPool": rt.InteractiveCPUPool.Start,
-		"BackgroundCPUPool":  rt.BackgroundCPUPool.Start,
-	} {
-		if err := startFn(ctx); err != nil {
-			t.Fatalf("%s.Start (elastic MinWarmProcs=0) failed: %v", name, err)
-		}
+	if err := rt.CPUPool.Start(ctx); err != nil {
+		t.Fatalf("CPUPool.Start (elastic MinWarmProcs=0) failed: %v", err)
 	}
 	if err := rt.Close(ctx); err != nil {
 		t.Fatalf("HelperRuntime.Close: %v", err)

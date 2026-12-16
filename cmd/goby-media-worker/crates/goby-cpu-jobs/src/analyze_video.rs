@@ -1,12 +1,15 @@
 use std::ffi::c_int;
-use std::fs::File;
-use std::io::{self, Write};
+use std::io::Write;
 use std::ptr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
-use goby_helper_wire::{deserialize_null_default, CancelState, JobResult, WireError};
+use goby_helper_wire::{
+    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobOutput, JobResult,
+    WireError,
+};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, rational, AvCodecCtx, AvFormatInput,
     AvFrame, AvPacket, OpenInput,
@@ -439,14 +442,8 @@ pub struct AnalyzeVideoSpec {
     pub black_luma_threshold: f32,
 }
 
-pub fn parse_analyze_video_spec(spec: serde_json::Value) -> Result<AnalyzeVideoSpec, WireError> {
-    if spec.is_null() {
-        return Err(WireError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty analyze_video spec",
-        )));
-    }
-    Ok(serde_json::from_value(spec)?)
+pub fn parse_analyze_video_spec(spec: Option<&RawValue>) -> Result<AnalyzeVideoSpec, WireError> {
+    parse_raw_spec(spec, "analyze_video")
 }
 
 /// Structured result emitted in `OutgoingMessage::Done.result` for `analyze_video`.
@@ -468,14 +465,14 @@ pub struct AnalyzeVideoOutput {
 /// and returns container chapters + duration alongside markers and BIF count.
 pub fn run_analyze_video(
     spec: &AnalyzeVideoSpec,
-    in_file: Option<File>,
-    mut out_file: Option<File>,
+    in_source: Option<JobInput>,
+    mut out_file: Option<&mut JobOutput>,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
     if cancel.is_canceled_or_shutdown() {
         return (JobResult::canceled(0), None);
     }
-    if in_file.is_none() && spec.input_url.is_empty() {
+    if in_source.is_none() && spec.input_url.is_empty() {
         return (
             JobResult::error(
                 "invalid_request",
@@ -502,7 +499,7 @@ pub fn run_analyze_video(
     }
 
     let mut dec = match KeyframeVideoDecoder::open(
-        OpenInput::new(&spec.input_url, &spec.input_format, in_file),
+        OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
         1,
         cancel,
     ) {
@@ -729,18 +726,22 @@ mod tests {
 
     #[test]
     fn parse_analyze_video_spec_handles_defaults_and_nulls() {
-        let parsed = parse_analyze_video_spec(serde_json::json!({
-            "job_id": "an-1",
-            "input_url": "/tmp/video.mkv",
-            "generate_bif": true,
-            "interval_ms": 10000,
-            "width": 320,
-            "max_frames": null,
-            "detect_markers": true,
-            "duration_ms": 1440000,
-            "black_luma_threshold": null
-        }))
+        let raw = RawValue::from_string(
+            serde_json::json!({
+                "job_id": "an-1",
+                "input_url": "/tmp/video.mkv",
+                "generate_bif": true,
+                "interval_ms": 10000,
+                "width": 320,
+                "max_frames": null,
+                "detect_markers": true,
+                "duration_ms": 1440000,
+                "black_luma_threshold": null
+            })
+            .to_string(),
+        )
         .unwrap();
+        let parsed = parse_analyze_video_spec(Some(raw.as_ref())).unwrap();
         assert_eq!(parsed.job_id, "an-1");
         assert!(parsed.generate_bif);
         assert!(parsed.detect_markers);

@@ -1,12 +1,15 @@
 use std::ffi::c_int;
-use std::fs::File;
 use std::io::Write;
 use std::ptr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 
-use goby_helper_wire::{deserialize_null_default, CancelState, JobResult};
+use goby_helper_wire::{
+    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobOutput, JobResult,
+    WireError,
+};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, ffi, rational, to_cstring, AvCodecCtx, AvDict,
     AvFormatInput, AvFrame, AvPacket, OpenInput, SwsScaler,
@@ -88,8 +91,8 @@ impl Default for ResizeImageSpec {
     }
 }
 
-pub fn parse_resize_image_spec(v: serde_json::Value) -> Result<ResizeImageSpec, serde_json::Error> {
-    serde_json::from_value(v)
+pub fn parse_resize_image_spec(v: Option<&RawValue>) -> Result<ResizeImageSpec, WireError> {
+    parse_raw_spec(v, "resize_image")
 }
 
 /// Maps a 1..=100 quality setting to FFmpeg's MJPEG qscale range 31..=2
@@ -230,12 +233,12 @@ fn decode_single_frame(
     Ok(false)
 }
 
-/// Decodes a single image from `in_file`, downscales via direct `libswscale` (`SWS_AREA`),
+/// Decodes a single image from `in_source`, downscales via direct `libswscale` (`SWS_AREA`),
 /// encodes to JPEG/WebP/PNG, and writes the encoded image directly to `out_file`.
 pub fn run_resize_image(
     spec: &ResizeImageSpec,
-    in_file: Option<File>,
-    mut out_file: File,
+    in_source: Option<JobInput>,
+    out_file: &mut JobOutput,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
     if cancel.is_canceled_or_shutdown() {
@@ -265,7 +268,7 @@ pub fn run_resize_image(
         spec.max_pixels
     };
 
-    let mut ifmt = match AvFormatInput::open(OpenInput::new("", "", in_file), cancel) {
+    let mut ifmt = match AvFormatInput::open(OpenInput::from_job_input("", "", in_source), cancel) {
         Ok(i) => i,
         Err(res) => return res,
     };
@@ -615,7 +618,8 @@ mod tests {
 
     #[test]
     fn parse_resize_image_spec_defaults_and_nulls() {
-        let minimal = parse_resize_image_spec(serde_json::json!({})).unwrap();
+        let mk = |v: serde_json::Value| RawValue::from_string(v.to_string()).unwrap();
+        let minimal = parse_resize_image_spec(Some(mk(serde_json::json!({})).as_ref())).unwrap();
         assert_eq!(minimal.job_id, "");
         assert_eq!(minimal.target_width, 0);
         assert_eq!(minimal.target_height, 0);
@@ -623,14 +627,17 @@ mod tests {
         assert_eq!(minimal.output_format, "jpeg");
         assert_eq!(minimal.max_pixels, 64_000_000);
 
-        let with_nulls = parse_resize_image_spec(serde_json::json!({
-            "job_id": "img-1",
-            "target_width": 480,
-            "target_height": null,
-            "quality": null,
-            "output_format": null,
-            "max_pixels": null
-        }))
+        let with_nulls = parse_resize_image_spec(Some(
+            mk(serde_json::json!({
+                "job_id": "img-1",
+                "target_width": 480,
+                "target_height": null,
+                "quality": null,
+                "output_format": null,
+                "max_pixels": null
+            }))
+            .as_ref(),
+        ))
         .unwrap();
         assert_eq!(with_nulls.job_id, "img-1");
         assert_eq!(with_nulls.target_width, 480);
@@ -639,14 +646,17 @@ mod tests {
         assert_eq!(with_nulls.output_format, "jpeg");
         assert_eq!(with_nulls.max_pixels, 64_000_000);
 
-        let explicit = parse_resize_image_spec(serde_json::json!({
-            "job_id": "img-2",
-            "target_width": 720,
-            "target_height": 1080,
-            "quality": 90,
-            "output_format": "webp",
-            "max_pixels": 16_000_000
-        }))
+        let explicit = parse_resize_image_spec(Some(
+            mk(serde_json::json!({
+                "job_id": "img-2",
+                "target_width": 720,
+                "target_height": 1080,
+                "quality": 90,
+                "output_format": "webp",
+                "max_pixels": 16_000_000
+            }))
+            .as_ref(),
+        ))
         .unwrap();
         assert_eq!(explicit.job_id, "img-2");
         assert_eq!(explicit.target_width, 720);

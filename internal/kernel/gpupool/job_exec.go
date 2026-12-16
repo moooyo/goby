@@ -16,11 +16,20 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
 
+// DefaultLaneForJobKind returns the default priority lane for a media job kind
+// on a lane-multiplexed CPU pool.
+func DefaultLaneForJobKind(kind string) string {
+	switch kind {
+	case helperwire.JobKindTranscode,
+		helperwire.JobKindResizeImage,
+		helperwire.JobKindSubsetFont:
+		return helperwire.LaneInteractive
+	default:
+		return helperwire.LaneBackground
+	}
+}
+
 // RunJob executes one transcode job on a pre-warmed resident helper subprocess.
-// Bulk output bytes from the per-job output pipe are fed into consumeOutput(r).
-// If consumeOutput returns early (earlyStop=true, err=nil) or ctx is canceled,
-// RunJob closes the per-job pipes and sends an instant op:"cancel" over the
-// control socketpair, returning the helper warm to the pool.
 func (p *Pool) RunJob(
 	ctx context.Context,
 	payload helperwire.JobStartPayload,
@@ -87,6 +96,7 @@ func (p *Pool) RunJobWithArenaPinned(
 
 	_, err := p.runJobWithFDs(
 		ctx,
+		helperwire.LaneInteractive,
 		helperwire.JobKindTranscode,
 		payload,
 		inFile,
@@ -98,14 +108,15 @@ func (p *Pool) RunJobWithArenaPinned(
 		func(ready *helperwire.ReadyPayload) bool {
 			return helperReadyMatchesBackends(sel, needVulkanToneMap, ready)
 		},
+		false,
 	)
 	return err
 }
 
 // RunJobWithFDs dispatches a generic media job of the given kind over the
-// control socketpair, passing optional input (either a read-only *os.File for
-// zero-copy pread/mmap or a streaming io.Reader via os.Pipe) and optional
-// streaming output (os.Pipe consumed by consumeOutput) using SCM_RIGHTS.
+// control socketpair. On lane-multiplexed pools (BackgroundMaxConcurrent > 0),
+// the priority lane defaults to DefaultLaneForJobKind(kind); otherwise it uses
+// the pool's configured lane.
 func (p *Pool) RunJobWithFDs(
 	ctx context.Context,
 	kind string,
@@ -115,7 +126,32 @@ func (p *Pool) RunJobWithFDs(
 	wantOutput bool,
 	consumeOutput func(io.Reader) (bool, error),
 ) (json.RawMessage, error) {
-	return p.runJobWithFDs(ctx, kind, spec, inFile, input, nil, nil, wantOutput, consumeOutput, nil)
+	lane := p.cfg.Lane
+	if p.cfg.BackgroundMaxConcurrent > 0 {
+		lane = DefaultLaneForJobKind(kind)
+	}
+	return p.RunJobWithFDsInLane(ctx, lane, kind, spec, inFile, input, wantOutput, consumeOutput)
+}
+
+// RunJobWithFDsInLane dispatches a generic media job in an explicit priority
+// lane (`helperwire.LaneInteractive` or `helperwire.LaneBackground`). Small
+// stateless inputs and bounded outputs (`resize_image`, `subset_font`)
+// automatically use the helper's resident shared `memfd` slab when negotiated,
+// eliminating per-job `os.Pipe()` creation and `SCM_RIGHTS` FD passing.
+func (p *Pool) RunJobWithFDsInLane(
+	ctx context.Context,
+	lane string,
+	kind string,
+	spec any,
+	inFile *os.File,
+	input io.Reader,
+	wantOutput bool,
+	consumeOutput func(io.Reader) (bool, error),
+) (json.RawMessage, error) {
+	if lane == "" {
+		lane = p.cfg.Lane
+	}
+	return p.runJobWithFDs(ctx, lane, kind, spec, inFile, input, nil, nil, wantOutput, consumeOutput, nil, true)
 }
 
 type jobPipes struct {
@@ -165,6 +201,65 @@ func (jp *jobPipes) closeAll() {
 	jp.inR, jp.inW, jp.outR, jp.outW = nil, nil, nil, nil
 }
 
+func kindAllowsSlabOutput(kind string) bool {
+	return kind == helperwire.JobKindResizeImage || kind == helperwire.JobKindSubsetFont
+}
+
+// stageSlabInput tries to read input directly into dst (a resident slab slot's
+// input slice). If input fits within len(dst), returns (n, true, nil, nil). If
+// input exceeds len(dst), returns (0, false, stitchedReader, nil) so the caller
+// falls back seamlessly to os.Pipe without losing already-read bytes.
+func stageSlabInput(input io.Reader, dst []byte) (int, bool, io.Reader, error) {
+	if input == nil || len(dst) == 0 {
+		return 0, false, input, nil
+	}
+	if br, ok := input.(*bytes.Reader); ok {
+		rem := br.Len()
+		if rem == 0 || rem > len(dst) {
+			return 0, false, input, nil
+		}
+		n, err := io.ReadFull(br, dst[:rem])
+		if err != nil {
+			return 0, false, nil, err
+		}
+		return n, true, nil, nil
+	}
+
+	var total int
+	for total < len(dst) {
+		n, err := input.Read(dst[total:])
+		total += n
+		if errors.Is(err, io.EOF) {
+			if total == 0 {
+				return 0, false, bytes.NewReader(nil), nil
+			}
+			return total, true, nil, nil
+		}
+		if err != nil {
+			return 0, false, nil, err
+		}
+	}
+
+	// Filled dst exactly; probe 1 more byte to see whether input ended right at len(dst).
+	var extra [1]byte
+	n, err := input.Read(extra[:])
+	if n == 0 && errors.Is(err, io.EOF) {
+		return total, true, nil, nil
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return 0, false, nil, err
+	}
+	prefix := make([]byte, total+n)
+	copy(prefix, dst[:total])
+	if n > 0 {
+		prefix[total] = extra[0]
+	}
+	if errors.Is(err, io.EOF) {
+		return 0, false, bytes.NewReader(prefix), nil
+	}
+	return 0, false, io.MultiReader(bytes.NewReader(prefix), input), nil
+}
+
 type ctrlOutcome uint8
 
 const (
@@ -195,6 +290,7 @@ func classifyCtrlMessage(msg helperwire.Message, seq uint64) ctrlOutcome {
 
 func (p *Pool) runJobWithFDs(
 	ctx context.Context,
+	lane string,
 	kind string,
 	spec any,
 	inFile *os.File,
@@ -204,6 +300,7 @@ func (p *Pool) runJobWithFDs(
 	wantOutput bool,
 	consumeOutput func(io.Reader) (bool, error),
 	validateReady func(*helperwire.ReadyPayload) bool,
+	allowSlabOut bool,
 ) (json.RawMessage, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -223,6 +320,9 @@ func (p *Pool) runJobWithFDs(
 		return nil, err
 	}
 
+	stateful := kind == helperwire.JobKindTranscode
+	lease := slotLease{lane: lane, stateful: stateful}
+
 	var h *warmHelper
 	if handoff != nil {
 		h = handoff.take(ctx)
@@ -231,7 +331,7 @@ func (p *Pool) runJobWithFDs(
 		}
 	}
 	if h == nil {
-		h, err = p.acquireHelperForStream(ctx, extractStreamKeyFromSpec(spec))
+		h, err = p.acquireHelper(ctx, lease, extractStreamKeyFromSpec(spec))
 		if err != nil {
 			return nil, err
 		}
@@ -240,19 +340,66 @@ func (p *Pool) runJobWithFDs(
 	// Guard against helpers that exited while sitting idle in the pool.
 	select {
 	case <-h.waitDone:
-		p.retireHelperAndRespawn(h)
+		p.retireHelperAndRespawn(h, lease)
 		return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
 	default:
 	}
 
 	if validateReady != nil && !validateReady(&h.ready) {
-		p.releaseHelper(h, false)
+		p.releaseHelper(h, lease, false)
 		return nil, fmt.Errorf("%w: warm helper hardware context mismatch", ErrHelperUnavailable)
 	}
 
-	jp, err := openJobPipes(inFile, input, arenaFile, wantOutput)
+	// Attempt zero-pipe resident memfd slab IPC for small stateless jobs.
+	var (
+		slabSlot       slabSlotLease
+		hasSlabSlot    bool
+		useSlabIn      bool
+		slabInLen      int
+		useSlabOut     bool
+		pipeInput      = input
+		pipeWantOutput = wantOutput
+	)
+	if !stateful && arenaFile == nil && h.slab != nil {
+		trySlabIn := inFile == nil && input != nil
+		trySlabOut := allowSlabOut && wantOutput && kindAllowsSlabOutput(kind)
+		if trySlabIn || trySlabOut {
+			if sl, ok := h.slab.acquireSlot(); ok {
+				slabSlot = sl
+				hasSlabSlot = true
+				if trySlabIn {
+					n, fits, fallbackR, rerr := stageSlabInput(input, slabSlot.inSlice())
+					if rerr != nil {
+						slabSlot.release()
+						p.releaseHelper(h, lease, false)
+						return nil, rerr
+					}
+					if fits {
+						useSlabIn = true
+						slabInLen = n
+						pipeInput = nil
+					} else {
+						pipeInput = fallbackR
+					}
+				}
+				if trySlabOut {
+					useSlabOut = true
+					pipeWantOutput = false
+				}
+				if !useSlabIn && !useSlabOut {
+					slabSlot.release()
+					hasSlabSlot = false
+				}
+			}
+		}
+	}
+
+	jp, err := openJobPipes(inFile, pipeInput, arenaFile, pipeWantOutput)
 	if err != nil {
-		p.releaseHelper(h, false)
+		if hasSlabSlot {
+			slabSlot.release()
+		}
+		p.releaseHelper(h, lease, false)
 		return nil, err
 	}
 
@@ -260,28 +407,49 @@ func (p *Pool) runJobWithFDs(
 	respCh, regErr := h.registerJob(seq)
 	if regErr != nil {
 		jp.closeAll()
-		p.retireHelperAndRespawn(h)
+		if hasSlabSlot {
+			slabSlot.release()
+		}
+		p.retireHelperAndRespawn(h, lease)
 		return nil, fmt.Errorf("%w: helper closed before dispatch: %v", ErrHelperUnavailable, regErr)
 	}
 	defer h.unregisterJob(seq)
 
-	sendErr := h.conn.Send(helperwire.Message{
+	runMsg := helperwire.Message{
 		Op:   helperwire.OpRun,
 		ID:   seq,
 		Kind: kind,
 		FDs:  jp.fdRoles,
 		Spec: specJSON,
-	}, jp.sendFDs...)
+	}
+	if useSlabIn {
+		runMsg.SlabInOffset = slabSlot.inOffset
+		runMsg.SlabInLen = slabInLen
+	}
+	if useSlabOut {
+		runMsg.SlabOutOffset = slabSlot.outOffset
+		runMsg.SlabOutCap = slabSlot.outCap
+	}
+
+	sendErr := h.conn.Send(runMsg, jp.sendFDs...)
 	// Immediately close child-side pipe ends in the parent so EOF and EPIPE
 	// propagate cleanly as soon as the child closes its descriptors.
 	jp.closeChildEnds()
 	if sendErr != nil {
 		jp.closeAll()
-		p.retireHelperAndRespawn(h)
+		if hasSlabSlot {
+			slabSlot.release()
+		}
+		p.retireHelperAndRespawn(h, lease)
 		return nil, fmt.Errorf("%w: send run failed: %v", ErrHelperUnavailable, sendErr)
 	}
 
 	p.lastHelperPID.Store(int64(h.pid))
+
+	// Zero-goroutine fast path when neither input nor output uses os.Pipe!
+	if jp.inW == nil && jp.outR == nil {
+		return p.awaitNoPipeJob(ctx, h, lease, kind, spec, inFile, wantOutput, consumeOutput, respCh, seq, &slabSlot, hasSlabSlot, useSlabIn, slabInLen, useSlabOut)
+	}
 
 	var (
 		emittedAny    atomic.Bool
@@ -315,9 +483,9 @@ func (p *Pool) runJobWithFDs(
 	var (
 		consumeDone        chan consumeResult
 		consumeRes         consumeResult
-		consumeResReceived = !wantOutput
+		consumeResReceived = !pipeWantOutput
 	)
-	if wantOutput {
+	if pipeWantOutput {
 		consumeDone = make(chan consumeResult, 1)
 		go func() {
 			tr := &trackingOutputReader{r: jp.outR, emitted: &emittedAny, hitEOF: &outputHitEOF}
@@ -342,7 +510,7 @@ func (p *Pool) runJobWithFDs(
 		inputPumpFinished = jp.inW == nil
 	)
 	if jp.inW != nil {
-		inputPumpDone = startInputPump(input, jp.inW, inputStop, &inputConsumed, closeInW)
+		inputPumpDone = startInputPump(pipeInput, jp.inW, inputStop, &inputConsumed, closeInW)
 	}
 	drainInputPump := func() {
 		if !inputPumpFinished && drainInputPumpBounded(inputPumpDone, min(defaultInputPumpDrainWait, p.cfg.CancelTimeout)) {
@@ -381,9 +549,6 @@ func (p *Pool) runJobWithFDs(
 				goto handleCancel
 			}
 			if res.err != nil {
-				// If the helper already delivered its terminal control frame or closed
-				// outW with EOF before emitting any bytes (e.g. right before sending
-				// OpErr), stay in the loop so normal completion returns JobError.
 				if ctrlDone || (outputHitEOF.Load() && !emittedAny.Load()) {
 					continue
 				}
@@ -416,17 +581,56 @@ func (p *Pool) runJobWithFDs(
 		}
 	}
 
-	// Normal helper completion (both control terminal message and output EOF seen).
+	// Normal helper completion.
 	stopIO()
 	drainInputPump()
 
 	if helperErr != nil {
-		p.releaseHelper(h, false)
+		var retryIn []byte
+		if useSlabOut && helperErr.Code == "slab_overflow" {
+			if useSlabIn {
+				retryIn = append([]byte(nil), slabSlot.inSlice()[:slabInLen]...)
+			}
+		}
+		if hasSlabSlot {
+			slabSlot.release()
+		}
+		p.releaseHelper(h, lease, false)
+		if useSlabOut && helperErr.Code == "slab_overflow" {
+			// Transparently retry over os.Pipe if output exceeded 1 MiB slab slot capacity.
+			var retryReader io.Reader
+			if len(retryIn) > 0 {
+				retryReader = bytes.NewReader(retryIn)
+			}
+			if inFile != nil || retryReader != nil {
+				return p.runJobWithFDs(ctx, lane, kind, spec, inFile, retryReader, nil, nil, wantOutput, consumeOutput, validateReady, false)
+			}
+		}
 		return nil, JobError{Code: helperErr.Code, Message: helperErr.Message}
 	}
 
+	if useSlabOut {
+		if helperDone.SlabOutOffset != slabSlot.outOffset {
+			slabSlot.release()
+			p.releaseHelper(h, lease, false)
+			return nil, fmt.Errorf("gpupool: slab output offset mismatch (%d != %d)", helperDone.SlabOutOffset, slabSlot.outOffset)
+		}
+		outBytes, ok := slabSlot.outSlice(helperDone.SlabOutLen)
+		if !ok {
+			slabSlot.release()
+			p.releaseHelper(h, lease, false)
+			return nil, fmt.Errorf("gpupool: slab output length %d exceeds cap %d", helperDone.SlabOutLen, slabSlot.outCap)
+		}
+		_, cerr := consumeOutput(bytes.NewReader(outBytes))
+		consumeRes.err = cerr
+	}
+
+	if hasSlabSlot {
+		slabSlot.release()
+		p.slabJobsServed.Add(1)
+	}
 	p.jobsServed.Add(1)
-	p.releaseHelper(h, true)
+	p.releaseHelper(h, lease, true)
 	if consumeRes.err != nil && !consumeRes.earlyStop {
 		return helperDone.Result, consumeRes.err
 	}
@@ -508,16 +712,22 @@ handleCancel:
 				<-cancelSent
 			}
 			drainInputPump()
-			p.retireHelperAndRespawn(h)
+			if hasSlabSlot {
+				slabSlot.release()
+			}
+			p.retireHelperAndRespawn(h, lease)
 			return nil, cancelReturnError(consumeRes.earlyStop, consumeRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
 		}
 
+		if hasSlabSlot {
+			slabSlot.release()
+		}
 		if consumeRes.earlyStop && ctx.Err() == nil {
 			p.jobsServed.Add(1)
 		} else {
 			p.fastCancels.Add(1)
 		}
-		p.releaseHelper(h, true)
+		p.releaseHelper(h, lease, true)
 
 		if consumeRes.earlyStop && ctx.Err() == nil {
 			return helperDone.Result, nil
@@ -536,11 +746,178 @@ handleIPCError:
 	stderrMsg := strings.TrimSpace(h.stderr.String())
 	h.kill()
 	drainInputPump()
-	p.retireHelperAndRespawn(h)
+	if hasSlabSlot {
+		slabSlot.release()
+	}
+	p.retireHelperAndRespawn(h, lease)
 	if stderrMsg != "" {
 		return nil, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
 	}
 	return nil, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
+}
+
+// awaitNoPipeJob handles the hot zero-goroutine execution path (no input pipe,
+// no output pipe — e.g. resident slab resize_image/subset_font or file-backed probe).
+func (p *Pool) awaitNoPipeJob(
+	ctx context.Context,
+	h *warmHelper,
+	lease slotLease,
+	kind string,
+	spec any,
+	inFile *os.File,
+	wantOutput bool,
+	consumeOutput func(io.Reader) (bool, error),
+	respCh <-chan helperReadResult,
+	seq uint64,
+	slabSlot *slabSlotLease,
+	hasSlabSlot bool,
+	useSlabIn bool,
+	slabInLen int,
+	useSlabOut bool,
+) (json.RawMessage, error) {
+	for {
+		select {
+		case <-ctx.Done():
+			cancelTimer := time.NewTimer(p.cfg.CancelTimeout)
+			defer cancelTimer.Stop()
+			cancelSent := make(chan error, 1)
+			go func() {
+				cancelSent <- h.conn.Send(helperwire.Message{Op: helperwire.OpCancel, ID: seq})
+			}()
+			cancelSendDone := false
+			ctrlDone := false
+			cancelOK := true
+			for cancelOK && (!cancelSendDone || !ctrlDone) {
+				var ctrlCh <-chan helperReadResult
+				if !ctrlDone {
+					ctrlCh = respCh
+				}
+				select {
+				case sendErr := <-cancelSent:
+					cancelSent = nil
+					if sendErr != nil {
+						cancelOK = false
+					} else {
+						cancelSendDone = true
+					}
+				case res, ok := <-ctrlCh:
+					closeFiles(res.fds)
+					if !ok || res.err != nil {
+						cancelOK = false
+						break
+					}
+					switch classifyCtrlMessage(res.msg, seq) {
+					case ctrlMsgDone, ctrlMsgErr:
+						ctrlDone = true
+					case ctrlMsgIgnore:
+					case ctrlMsgInvalid:
+						cancelOK = false
+					}
+				case <-cancelTimer.C:
+					cancelOK = false
+				}
+			}
+			if !cancelOK {
+				h.kill()
+				if cancelSent != nil {
+					<-cancelSent
+				}
+				if hasSlabSlot {
+					slabSlot.release()
+				}
+				p.retireHelperAndRespawn(h, lease)
+				return nil, ctx.Err()
+			}
+			if hasSlabSlot {
+				slabSlot.release()
+			}
+			p.fastCancels.Add(1)
+			p.releaseHelper(h, lease, true)
+			return nil, ctx.Err()
+
+		case ctrlRes, ok := <-respCh:
+			closeFiles(ctrlRes.fds)
+			if !ok || ctrlRes.err != nil {
+				ipcErr := ctrlRes.err
+				if ipcErr == nil {
+					ipcErr = io.ErrUnexpectedEOF
+				}
+				stderrMsg := strings.TrimSpace(h.stderr.String())
+				h.kill()
+				if hasSlabSlot {
+					slabSlot.release()
+				}
+				p.retireHelperAndRespawn(h, lease)
+				if stderrMsg != "" {
+					return nil, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
+				}
+				return nil, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
+			}
+			switch classifyCtrlMessage(ctrlRes.msg, seq) {
+			case ctrlMsgIgnore:
+				continue
+			case ctrlMsgInvalid:
+				ipcErr := fmt.Errorf("unexpected helper control op %q", ctrlRes.msg.Op)
+				stderrMsg := strings.TrimSpace(h.stderr.String())
+				h.kill()
+				if hasSlabSlot {
+					slabSlot.release()
+				}
+				p.retireHelperAndRespawn(h, lease)
+				if stderrMsg != "" {
+					return nil, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
+				}
+				return nil, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
+			case ctrlMsgErr:
+				helperErr := ctrlRes.msg
+				var retryIn []byte
+				if useSlabOut && helperErr.Code == "slab_overflow" && useSlabIn {
+					retryIn = append([]byte(nil), slabSlot.inSlice()[:slabInLen]...)
+				}
+				if hasSlabSlot {
+					slabSlot.release()
+				}
+				p.releaseHelper(h, lease, false)
+				if useSlabOut && helperErr.Code == "slab_overflow" {
+					var retryReader io.Reader
+					if len(retryIn) > 0 {
+						retryReader = bytes.NewReader(retryIn)
+					}
+					if inFile != nil || retryReader != nil {
+						return p.runJobWithFDs(ctx, lease.lane, kind, spec, inFile, retryReader, nil, nil, wantOutput, consumeOutput, nil, false)
+					}
+				}
+				return nil, JobError{Code: helperErr.Code, Message: helperErr.Message}
+			case ctrlMsgDone:
+				helperDone := ctrlRes.msg
+				var consumeErr error
+				if useSlabOut {
+					if helperDone.SlabOutOffset != slabSlot.outOffset {
+						slabSlot.release()
+						p.releaseHelper(h, lease, false)
+						return nil, fmt.Errorf("gpupool: slab output offset mismatch (%d != %d)", helperDone.SlabOutOffset, slabSlot.outOffset)
+					}
+					outBytes, ok := slabSlot.outSlice(helperDone.SlabOutLen)
+					if !ok {
+						slabSlot.release()
+						p.releaseHelper(h, lease, false)
+						return nil, fmt.Errorf("gpupool: slab output length %d exceeds cap %d", helperDone.SlabOutLen, slabSlot.outCap)
+					}
+					_, consumeErr = consumeOutput(bytes.NewReader(outBytes))
+				}
+				if hasSlabSlot {
+					slabSlot.release()
+					p.slabJobsServed.Add(1)
+				}
+				p.jobsServed.Add(1)
+				p.releaseHelper(h, lease, true)
+				if consumeErr != nil {
+					return helperDone.Result, consumeErr
+				}
+				return helperDone.Result, nil
+			}
+		}
+	}
 }
 
 func startInputPump(

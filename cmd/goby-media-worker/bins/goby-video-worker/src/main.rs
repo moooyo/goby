@@ -3,9 +3,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::value::RawValue;
+
 use goby_helper_wire::{
-    ignore_sigpipe, parse_transcode_spec, run_helper_main, CancelState, HelperHandler, JobResult,
-    ReadyInfo,
+    ignore_sigpipe, parse_transcode_spec, run_worker_main, CancelState, DispatchPolicy,
+    HelperHandler, JobInput, JobOutput, JobResult, ReadyInfo,
 };
 use goby_libav::{libav_version_string, set_log_level_warning};
 use goby_video::{probe_hardware_matrix, run_window_cmaf, warmup_gpu_caches, PersistentHwState};
@@ -18,9 +20,9 @@ impl HelperHandler for VideoHandler {
     fn execute(
         &mut self,
         kind: &str,
-        spec: serde_json::Value,
-        in_file: Option<File>,
-        out_file: Option<File>,
+        spec: Option<&RawValue>,
+        input: Option<JobInput>,
+        output: Option<&mut JobOutput>,
         arena_file: Option<File>,
         cancel: &Arc<CancelState>,
     ) -> (String, JobResult, Option<serde_json::Value>) {
@@ -49,17 +51,34 @@ impl HelperHandler for VideoHandler {
                 );
             }
         };
-        let Some(out_file) = out_file else {
-            return (
-                job.job_id,
-                JobResult::error(
-                    "invalid_request",
-                    false,
-                    "transcode job requires an attached 'out' fd",
-                ),
-                None,
-            );
+        let out_file = match output {
+            Some(JobOutput::File(f)) => match f.try_clone() {
+                Ok(cloned) => cloned,
+                Err(e) => {
+                    return (
+                        job.job_id,
+                        JobResult::error(
+                            "io_error",
+                            false,
+                            format!("clone transcode out fd failed: {}", e),
+                        ),
+                        None,
+                    );
+                }
+            },
+            _ => {
+                return (
+                    job.job_id,
+                    JobResult::error(
+                        "invalid_request",
+                        false,
+                        "transcode job requires an attached 'out' fd",
+                    ),
+                    None,
+                );
+            }
         };
+        let in_file = input.and_then(JobInput::into_file);
         let jid = job.job_id.clone();
         let res = match job.mode.as_str() {
             "window_cmaf" => run_window_cmaf(&job, &self.hw, in_file, out_file, arena_file, cancel),
@@ -143,19 +162,25 @@ fn main() -> ExitCode {
     }
 
     set_log_level_warning();
-    run_helper_main("goby-video-worker", |hello| {
-        let mut hw = PersistentHwState::new();
-        if !hello.lane.eq_ignore_ascii_case("background") {
-            hw.init(&hello);
-        }
-        let ready = ReadyInfo {
-            hw_backend: hw.hw_backend.clone(),
-            hw_device: hw.hw_device.clone(),
-            hw_context_warm: hw.hw_context_warm,
-            libav_version: libav_version_string(),
-            supported_jobs: vec!["transcode".to_string()],
-            max_concurrent_jobs: 1,
-        };
-        (VideoHandler { hw }, ready)
-    })
+    run_worker_main(
+        "goby-video-worker",
+        DispatchPolicy::SingleSlot {
+            init_handler: Box::new(|hello| {
+                let mut hw = PersistentHwState::new();
+                if !hello.lane.eq_ignore_ascii_case("background") {
+                    hw.init(&hello);
+                }
+                let ready = ReadyInfo {
+                    hw_backend: hw.hw_backend.clone(),
+                    hw_device: hw.hw_device.clone(),
+                    hw_context_warm: hw.hw_context_warm,
+                    libav_version: libav_version_string(),
+                    supported_jobs: vec!["transcode".to_string()],
+                    max_concurrent_jobs: 1,
+                    slab_bytes: 0,
+                };
+                (VideoHandler { hw }, ready)
+            }),
+        },
+    )
 }

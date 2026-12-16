@@ -6,7 +6,7 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
-goby-libav.workspace = true
+goby-libav = { workspace = true, features = ["swscale"] }
 goby-placebo.workspace = true
 goby-sub-render.workspace = true
 goby-mediaframe.workspace = true

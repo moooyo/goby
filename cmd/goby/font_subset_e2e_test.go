@@ -22,9 +22,9 @@ import (
 )
 
 func TestRealRustHelperFontSubsetEndToEnd(t *testing.T) {
-	helperBin := compute.ResolveLocalHelperBin("")
+	_, helperBin := compute.ResolveWorkerBins("")
 	if helperBin == "" {
-		t.Skip("goby-media-worker not found; skipping real Rust font subset E2E")
+		t.Skip("goby-cpu-worker not found; skipping real Rust font subset E2E")
 	}
 	if _, err := os.Stat(helperBin); err != nil {
 		t.Skipf("helper binary %q unavailable: %v", helperBin, err)
@@ -53,11 +53,12 @@ func TestRealRustHelperFontSubsetEndToEnd(t *testing.T) {
 
 	ctx := context.Background()
 	bgPool := gpupool.New(gpupool.Config{
-		HelperBin:      helperBin,
-		HelperArgs:     []string{"--profile", "cpu"},
-		Lane:           helperwire.LaneInteractive,
-		PoolSize:       1,
-		StartupTimeout: 10 * time.Second,
+		HelperBin:                  helperBin,
+		Lane:                       helperwire.LaneInteractive,
+		PoolSize:                   1,
+		MaxConcurrentJobsPerHelper: 2,
+		EnableSlabIPC:              true,
+		StartupTimeout:             10 * time.Second,
 	})
 	if err := bgPool.Start(ctx); err != nil {
 		t.Fatalf("bgPool.Start: %v", err)

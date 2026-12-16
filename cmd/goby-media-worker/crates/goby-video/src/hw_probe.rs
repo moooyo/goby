@@ -5,10 +5,6 @@ use goby_libav::{ffi, libav_version_string, to_cstring, AvDict};
 
 use crate::hw_device::PersistentHwState;
 
-fn is_false_bool(v: &bool) -> bool {
-    !*v
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeCodecCap {
     pub codec: String,
@@ -24,17 +20,11 @@ pub struct ProbeFilterCap {
     #[serde(default)]
     pub scale_vaapi: bool,
     #[serde(default)]
-    pub deinterlace_vaapi: bool,
-    #[serde(default)]
     pub vulkan_libplacebo: bool,
     #[serde(default)]
     pub vulkan_yadif: bool,
     #[serde(default)]
     pub scale_cuda: bool,
-    #[serde(default, skip_serializing_if = "is_false_bool")]
-    pub tonemap_cuda: bool,
-    #[serde(default)]
-    pub scale_qsv: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -418,6 +408,7 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
         cache_dir: String::new(),
         lane: "interactive".to_string(),
         max_concurrent_jobs: 1,
+        ..Default::default()
     };
     hw.init(&hello);
     if !hw.hw_context_warm || hw.hw_device_ctx.is_none() {
@@ -470,12 +461,9 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
         scale_vaapi: backend_norm == "vaapi"
             && has_direct_placebo
             && goby_placebo::ffi::has_vaapi(),
-        deinterlace_vaapi: false,
         vulkan_libplacebo: has_direct_placebo,
         vulkan_yadif: has_direct_placebo,
         scale_cuda: is_cuda_backend && has_direct_placebo,
-        tonemap_cuda: false,
-        scale_qsv: false,
     };
 
     if encode_caps.is_empty() && decode_caps.is_empty() && !filters.vulkan_libplacebo {
@@ -525,6 +513,7 @@ pub fn warmup_gpu_caches(requested_backend: &str, requested_device: &str, cache_
         cache_dir: cache_dir.trim().to_string(),
         lane: "interactive".to_string(),
         max_concurrent_jobs: 1,
+        ..Default::default()
     };
     hw.init(&hello);
     let mut warmed = 0;
@@ -619,12 +608,9 @@ mod tests {
             }],
             filters: ProbeFilterCap {
                 scale_vaapi: true,
-                deinterlace_vaapi: true,
                 vulkan_libplacebo: true,
                 vulkan_yadif: false,
                 scale_cuda: false,
-                tonemap_cuda: false,
-                scale_qsv: false,
             },
             software_encoders: vec!["h264".to_string()],
         };
@@ -639,27 +625,22 @@ mod tests {
     }
 
     #[test]
-    fn probe_filter_cap_serializes_tonemap_cuda_only_when_true() {
-        let without = ProbeFilterCap {
-            scale_cuda: true,
-            tonemap_cuda: false,
-            ..Default::default()
+    fn probe_filter_cap_round_trips_live_fields() {
+        let cap = ProbeFilterCap {
+            scale_vaapi: true,
+            vulkan_libplacebo: true,
+            vulkan_yadif: true,
+            scale_cuda: false,
         };
-        let raw_without =
-            String::from_utf8(goby_helper_wire::wire::to_json_vec(&without).unwrap()).unwrap();
-        assert!(raw_without.contains("\"scale_cuda\":true"));
-        assert!(!raw_without.contains("tonemap_cuda"));
-
-        let with = ProbeFilterCap {
-            scale_cuda: true,
-            tonemap_cuda: true,
-            ..Default::default()
-        };
-        let raw_with =
-            String::from_utf8(goby_helper_wire::wire::to_json_vec(&with).unwrap()).unwrap();
-        assert!(raw_with.contains("\"tonemap_cuda\":true"));
+        let raw =
+            String::from_utf8(goby_helper_wire::wire::to_json_vec(&cap).unwrap()).unwrap();
+        assert!(raw.contains("\"scale_vaapi\":true"));
+        assert!(raw.contains("\"vulkan_libplacebo\":true"));
+        assert!(!raw.contains("deinterlace_vaapi"));
+        assert!(!raw.contains("tonemap_cuda"));
+        assert!(!raw.contains("scale_qsv"));
         let roundtrip: ProbeFilterCap =
-            goby_helper_wire::wire::from_json_slice(raw_with.as_bytes()).unwrap();
-        assert_eq!(roundtrip, with);
+            goby_helper_wire::wire::from_json_slice(raw.as_bytes()).unwrap();
+        assert_eq!(roundtrip, cap);
     }
 }

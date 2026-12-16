@@ -2,14 +2,6 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const LIBAV_PKGS: &[&str] = &[
-    "libavformat",
-    "libavcodec",
-    "libavutil",
-    "libswresample",
-    "libswscale",
-];
-
 fn run_pkg_config(flag: &str, pkgs: &[&str]) -> Vec<String> {
     let output = Command::new("pkg-config")
         .arg(flag)
@@ -47,10 +39,23 @@ fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-changed=ffi_shims.h");
     println!("cargo:rerun-if-changed=ffi_shims.c");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SWRESAMPLE");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SWSCALE");
+
+    let has_swresample = env::var_os("CARGO_FEATURE_SWRESAMPLE").is_some();
+    let has_swscale = env::var_os("CARGO_FEATURE_SWSCALE").is_some();
+
+    let mut pkgs = vec!["libavformat", "libavcodec", "libavutil"];
+    if has_swresample {
+        pkgs.push("libswresample");
+    }
+    if has_swscale {
+        pkgs.push("libswscale");
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let cflags = run_pkg_config("--cflags", LIBAV_PKGS);
-    let libs = run_pkg_config("--libs", LIBAV_PKGS);
+    let cflags = run_pkg_config("--cflags", &pkgs);
+    let libs = run_pkg_config("--libs", &pkgs);
 
     // 1. Compile tiny C11 ABI shims (AVERROR/MKTAG macros, FFmpeg 6/7 API shims).
     let shim_obj = out_dir.join("ffi_shims.o");
@@ -88,6 +93,23 @@ fn main() {
     emit_link_flags(&libs);
 
     // 2. Generate targeted libav + ffi_shims bindings via bindgen CLI.
+    let mut fn_allow = String::from("av_.*|avcodec_.*|avformat_.*|avio_.*|goby_.*");
+    let mut ty_allow = String::from("AV.*");
+    let mut var_allow =
+        String::from("AV_.*|AVFMT_.*|AVCODEC_.*|AVMEDIA_.*|AVCOL_.*|AVSEEK_.*");
+    let mut extra_clang_args: Vec<&str> = Vec::new();
+    if has_swresample {
+        fn_allow.push_str("|swr_.*");
+        ty_allow.push_str("|SwrContext");
+        extra_clang_args.push("-DGOBY_LIBAV_SWRESAMPLE");
+    }
+    if has_swscale {
+        fn_allow.push_str("|sws_.*");
+        ty_allow.push_str("|SwsContext");
+        var_allow.push_str("|SWS_.*");
+        extra_clang_args.push("-DGOBY_LIBAV_SWSCALE");
+    }
+
     let bindings_path = out_dir.join("libav_bindings.rs");
     let bindgen_bin = env::var("BINDGEN_BIN").unwrap_or_else(|_| "bindgen".to_string());
     let bindgen_status = Command::new(&bindgen_bin)
@@ -98,16 +120,11 @@ fn main() {
         .arg("--no-layout-tests")
         .arg("--no-prepend-enum-name")
         .arg("--default-enum-style=consts")
-        .args([
-            "--allowlist-function",
-            "av_.*|avcodec_.*|avformat_.*|avio_.*|swr_.*|sws_.*|goby_.*",
-        ])
-        .args(["--allowlist-type", "AV.*|SwrContext|SwsContext"])
-        .args([
-            "--allowlist-var",
-            "AV_.*|AVFMT_.*|AVCODEC_.*|AVMEDIA_.*|AVCOL_.*|AVSEEK_.*|SWS_.*",
-        ])
+        .args(["--allowlist-function", &fn_allow])
+        .args(["--allowlist-type", &ty_allow])
+        .args(["--allowlist-var", &var_allow])
         .arg("--")
+        .args(&extra_clang_args)
         .args(&cflags)
         .status()
         .unwrap_or_else(|e| panic!("failed to invoke bindgen CLI '{}': {}", bindgen_bin, e));

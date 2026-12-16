@@ -1,11 +1,12 @@
 use std::ffi::c_int;
-use std::fs::File;
-use std::io;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
-use goby_helper_wire::{deserialize_null_default, CancelState, JobResult, WireError};
+use goby_helper_wire::{
+    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobResult, WireError,
+};
 use goby_libav::{ffi, OpenInput};
 
 use crate::analyze_video::KeyframeVideoDecoder;
@@ -40,14 +41,8 @@ pub struct DetectMarkersSpec {
     pub black_luma_threshold: f32,
 }
 
-pub fn parse_detect_markers_spec(spec: serde_json::Value) -> Result<DetectMarkersSpec, WireError> {
-    if spec.is_null() {
-        return Err(WireError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty detect_markers spec",
-        )));
-    }
-    Ok(serde_json::from_value(spec)?)
+pub fn parse_detect_markers_spec(spec: Option<&RawValue>) -> Result<DetectMarkersSpec, WireError> {
+    parse_raw_spec(spec, "detect_markers")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -453,10 +448,10 @@ pub(crate) fn collect_marker_samples_from_decoder(
 /// Executes an in-process keyframe luma scan using the shared `KeyframeVideoDecoder`.
 pub fn run_detect_markers(
     spec: &DetectMarkersSpec,
-    in_file: Option<File>,
+    in_source: Option<JobInput>,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
-    if in_file.is_none() && spec.input_url.is_empty() {
+    if in_source.is_none() && spec.input_url.is_empty() {
         return (
             JobResult::error(
                 "invalid_request",
@@ -469,7 +464,7 @@ pub fn run_detect_markers(
 
     let cfg = DetectionConfig::from_spec(spec);
     let mut dec = match KeyframeVideoDecoder::open(
-        OpenInput::new(&spec.input_url, &spec.input_format, in_file),
+        OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
         2,
         cancel,
     ) {

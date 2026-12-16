@@ -333,8 +333,9 @@ func RunExtractSubtitles(
 		subs  []ExtractedSub
 		fonts []ExtractedFont
 	)
-	_, err = pool.RunJobWithFDs(
+	_, err = pool.RunJobWithFDsInLane(
 		ctx,
+		helperwire.LaneBackground,
 		helperwire.JobKindExtractSubs,
 		spec,
 		inFile,
@@ -391,8 +392,9 @@ func RunBuildBIF(
 	}
 
 	var raw []byte
-	_, err = pool.RunJobWithFDs(
+	_, err = pool.RunJobWithFDsInLane(
 		ctx,
+		helperwire.LaneBackground,
 		helperwire.JobKindBuildBIF,
 		spec,
 		inFile,
@@ -447,8 +449,9 @@ func RunDetectMarkers(
 		spec.InputURL = rangeURL
 	}
 
-	rawRes, err := pool.RunJobWithFDs(
+	rawRes, err := pool.RunJobWithFDsInLane(
 		ctx,
+		helperwire.LaneBackground,
 		helperwire.JobKindDetectMarkers,
 		spec,
 		inFile,
@@ -531,8 +534,9 @@ func RunAnalyzeVideo(
 		}
 	}
 
-	rawRes, err := pool.RunJobWithFDs(
+	rawRes, err := pool.RunJobWithFDsInLane(
 		ctx,
+		helperwire.LaneBackground,
 		helperwire.JobKindAnalyzeVideo,
 		spec,
 		inFile,
@@ -654,7 +658,7 @@ func resizeImageWithInput(
 		return nil, "", gpupool.ErrHelperUnavailable
 	}
 	var out bytes.Buffer
-	_, err := pool.RunJobWithFDs(ctx, helperwire.JobKindResizeImage, map[string]any{
+	_, err := pool.RunJobWithFDsInLane(ctx, helperwire.LaneInteractive, helperwire.JobKindResizeImage, map[string]any{
 		"job_id":        "img-resize",
 		"target_width":  width,
 		"target_height": height,
@@ -719,7 +723,7 @@ func subsetFontWithInput(
 		return nil, "", gpupool.ErrHelperUnavailable
 	}
 	var out bytes.Buffer
-	rawRes, err := pool.RunJobWithFDs(ctx, helperwire.JobKindSubsetFont, map[string]any{
+	rawRes, err := pool.RunJobWithFDsInLane(ctx, helperwire.LaneInteractive, helperwire.JobKindSubsetFont, map[string]any{
 		"job_id":        "font-subset",
 		"face_index":    faceIndex,
 		"codepoints":    codepoints,

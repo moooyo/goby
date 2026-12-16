@@ -1,11 +1,11 @@
 use std::ffi::{c_char, c_int, CStr};
-use std::fs::File;
 use std::ptr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
-use goby_helper_wire::{CancelState, JobResult};
+use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobResult, WireError};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_nopts, ffi, pix_fmt_name, rational, to_cstring, AvCodecCtx,
     AvFormatInput, AvFrame, AvPacket, OpenInput,
@@ -907,14 +907,18 @@ pub(crate) unsafe fn extract_chapters(fmt: *const ffi::AVFormatContext) -> Vec<P
     chapters
 }
 
+pub fn parse_probe_spec(spec: Option<&RawValue>) -> Result<ProbeSpec, WireError> {
+    parse_raw_spec(spec, "probe")
+}
+
 /// video reorder depth via libavformat without spawning external processes.
 pub fn run_probe(
     spec: &ProbeSpec,
-    in_file: Option<File>,
+    in_source: Option<JobInput>,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
     let mut input = match AvFormatInput::open(
-        OpenInput::new(&spec.input_url, &spec.input_format, in_file),
+        OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
         cancel,
     ) {
         Ok(v) => v,

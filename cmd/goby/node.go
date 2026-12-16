@@ -357,13 +357,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	lc.AddCloser("mediaplane", func(context.Context) error { return mediaPlaneSvc.Close() })
 	pressure.add(mediaPlaneSvc.IOPressure)
 
-	if helperRT.InteractiveCPUPool != nil {
-		interactiveCPU := helperRT.InteractiveCPUPool
+	if helperRT.CPUPool != nil {
+		cpuPool := helperRT.CPUPool
 		mediaPlaneSvc.SetExternalResizer(func(rctx context.Context, src []byte, width, height, quality int, format string) ([]byte, string, error) {
-			return media.ResizeImage(rctx, interactiveCPU, src, width, height, quality, format)
+			return media.ResizeImage(rctx, cpuPool, src, width, height, quality, format)
 		})
 		mediaPlaneSvc.SetExternalFontSubsetter(func(rctx context.Context, src []byte, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {
-			return media.SubsetFont(rctx, interactiveCPU, src, faceIndex, codepoints, outputFormat)
+			return media.SubsetFont(rctx, cpuPool, src, faceIndex, codepoints, outputFormat)
 		})
 	}
 	interactiveIndexBuilder := deps.MediaIndexBuilder
@@ -382,8 +382,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	}
 	mediaProber := deps.Prober
-	if helperRT.BackgroundCPUPool != nil {
-		mediaProber = media.NewRustMediaProber(helperRT.BackgroundCPUPool, mediaProber)
+	if helperRT.CPUPool != nil {
+		mediaProber = media.NewRustMediaProber(helperRT.CPUPool, mediaProber)
 	}
 	probeRepo, _ := deps.IngestRepo.(ingest.AssetProbeRepository)
 
@@ -543,7 +543,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	pCfg := media.PipelinesConfig{
 		Logger:         logger,
 		Blobs:          derivedBlobs,
-		BGPool:         helperRT.BackgroundCPUPool,
+		BGPool:         helperRT.CPUPool,
 		Prober:         mediaProber,
 		ProbeRepo:      probeRepo,
 		TargetResolver: deps.LibraryTargetResolver,

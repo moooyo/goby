@@ -72,7 +72,8 @@ COPY cmd/goby-media-worker ./cmd/goby-media-worker
 COPY cmd/goby-search ./cmd/goby-search
 RUN mkdir -p /out \
     && (cd cmd/goby-media-worker \
-        && cargo build --release --locked --bin goby-video-worker --bin goby-cpu-worker \
+        && cargo build --release --locked --bin goby-video-worker \
+        && cargo build --release --locked --bin goby-cpu-worker \
         && cp target/release/goby-video-worker /out/goby-video-worker \
         && cp target/release/goby-cpu-worker /out/goby-cpu-worker) \
     && (cd cmd/goby-search \

@@ -8,16 +8,19 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde_json::value::RawValue;
+
 use crate::cancel::CancelState;
+use crate::slab::{JobInput, JobOutput, SlabMapping};
 use crate::wire::{
-    read_ctrl_message, HelloPayload, IncomingMessage, JobResult, OutgoingMessage,
-    SocketControlWriter, WireError,
+    extract_spec_meta, CtrlReader, HelloPayload, IncomingMessage, JobResult, OutgoingMessage,
+    SlabRange, SocketControlWriter, WireError,
 };
 
 /// Inherited anonymous AF_UNIX control socket passed by the Go host on fd 3.
 pub const CONTROL_FD: RawFd = 3;
 
-/// Default idle TTL (seconds) before the single worker thread evicts pinned
+/// Default idle TTL (seconds) before a stateful worker thread evicts pinned
 /// VRAM and session caches while keeping the lightweight device context warm.
 /// Overridable via `GOBY_HELPER_IDLE_VRAM_TTL_SECS` (0 disables idle eviction).
 pub const DEFAULT_IDLE_VRAM_TTL_SECS: u64 = 60;
@@ -32,22 +35,6 @@ pub fn resolve_idle_vram_ttl() -> Duration {
     }
 }
 
-fn extract_stream_key(spec: &serde_json::Value) -> String {
-    spec.get("stream_key")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string()
-}
-
-fn extract_job_id(spec: &serde_json::Value) -> String {
-    spec.get("job_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchOutcome {
     Dispatched,
@@ -60,7 +47,8 @@ pub struct PendingJob {
     pub kind: String,
     pub stream_key: String,
     pub fds: Vec<String>,
-    pub spec: serde_json::Value,
+    pub slab: SlabRange,
+    pub spec: Option<Box<RawValue>>,
     pub files: Vec<File>,
     pub cancel: Arc<CancelState>,
 }
@@ -109,11 +97,12 @@ impl SingleSlotDispatcher {
         &self,
         id: u64,
         kind: String,
+        stream_key: String,
         fds: Vec<String>,
-        spec: serde_json::Value,
+        slab: SlabRange,
+        spec: Option<Box<RawValue>>,
         files: Vec<File>,
     ) -> DispatchOutcome {
-        let stream_key = extract_stream_key(&spec);
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if g.shutdown {
             drop(files);
@@ -134,6 +123,7 @@ impl SingleSlotDispatcher {
             kind,
             stream_key,
             fds,
+            slab,
             spec,
             files,
             cancel,
@@ -234,6 +224,127 @@ impl SingleSlotDispatcher {
     }
 }
 
+struct ConcurrentState {
+    shutdown: bool,
+    max_concurrent: usize,
+    active: HashMap<u64, Arc<CancelState>>,
+    queue: VecDeque<PendingJob>,
+}
+
+/// Bounded multi-slot dispatcher for stateless CPU jobs (`probe`, `analyze_video`,
+/// `build_bif`, `detect_markers`, `extract_subs`, `resize_image`, `subset_font`),
+/// tracking per-job `CancelState` so cancelling one job never disturbs peers.
+pub struct ConcurrentDispatcher {
+    state: Mutex<ConcurrentState>,
+    work_ready: Condvar,
+}
+
+impl ConcurrentDispatcher {
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            state: Mutex::new(ConcurrentState {
+                shutdown: false,
+                max_concurrent: max_concurrent.max(1),
+                active: HashMap::new(),
+                queue: VecDeque::new(),
+            }),
+            work_ready: Condvar::new(),
+        }
+    }
+
+    pub fn dispatch(
+        &self,
+        id: u64,
+        kind: String,
+        stream_key: String,
+        fds: Vec<String>,
+        slab: SlabRange,
+        spec: Option<Box<RawValue>>,
+        files: Vec<File>,
+    ) -> DispatchOutcome {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.shutdown {
+            drop(files);
+            return DispatchOutcome::Shutdown;
+        }
+        if g.active.len() >= g.max_concurrent {
+            drop(files);
+            return DispatchOutcome::Busy;
+        }
+        let cancel = Arc::new(CancelState::new());
+        cancel.set_active_job_id(id);
+        g.active.insert(id, Arc::clone(&cancel));
+        g.queue.push_back(PendingJob {
+            id,
+            kind,
+            stream_key,
+            fds,
+            slab,
+            spec,
+            files,
+            cancel,
+        });
+        self.work_ready.notify_one();
+        DispatchOutcome::Dispatched
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .len()
+    }
+
+    pub fn cancel_job(&self, id: u64) {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if id == 0 {
+            for c in g.active.values() {
+                c.set_canceled(true);
+            }
+        } else if let Some(c) = g.active.get(&id) {
+            c.set_canceled(true);
+        }
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown
+    }
+
+    pub fn trigger_shutdown(&self, ctrl_writer: Option<&SocketControlWriter>) {
+        {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.shutdown = true;
+            for c in g.active.values() {
+                c.set_shutdown(true);
+                c.set_canceled(true);
+            }
+            self.work_ready.notify_all();
+        }
+        if let Some(w) = ctrl_writer {
+            w.shutdown_both();
+        }
+    }
+
+    pub fn take_job(&self) -> Option<PendingJob> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = g.queue.pop_front() {
+                return Some(job);
+            }
+            if g.shutdown {
+                return None;
+            }
+            g = self.work_ready.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub fn finish_job(&self, id: u64) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.active.remove(&id);
+    }
+}
+
 /// Metadata advertised in the initial `OutgoingMessage::Ready` handshake.
 #[derive(Debug, Clone)]
 pub struct ReadyInfo {
@@ -243,6 +354,7 @@ pub struct ReadyInfo {
     pub libav_version: String,
     pub supported_jobs: Vec<String>,
     pub max_concurrent_jobs: u32,
+    pub slab_bytes: usize,
 }
 
 pub fn emit_ready(ctrl_writer: &SocketControlWriter, info: ReadyInfo) -> Result<(), WireError> {
@@ -254,10 +366,12 @@ pub fn emit_ready(ctrl_writer: &SocketControlWriter, info: ReadyInfo) -> Result<
         libav_version: info.libav_version,
         supported_jobs: info.supported_jobs,
         max_concurrent_jobs: info.max_concurrent_jobs,
+        slab_bytes: info.slab_bytes,
     };
     ctrl_writer.write_message(&ready)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_job_done(
     ctrl_writer: &SocketControlWriter,
     id: u64,
@@ -265,6 +379,8 @@ pub fn emit_job_done(
     canceled: bool,
     encode_ms: i64,
     frames: i64,
+    slab_out_offset: usize,
+    slab_out_len: usize,
     result: Option<serde_json::Value>,
 ) {
     let msg = OutgoingMessage::Done {
@@ -273,6 +389,8 @@ pub fn emit_job_done(
         canceled,
         encode_ms,
         frames,
+        slab_out_offset,
+        slab_out_len,
         result,
     };
     let _ = ctrl_writer.write_message(&msg);
@@ -343,16 +461,73 @@ pub fn split_job_fds(
     Ok((in_file, out_file, arena_file))
 }
 
+fn attach_hello_slab(hello: &HelloPayload, files: Vec<File>) -> Option<Arc<SlabMapping>> {
+    if hello.slab_bytes == 0 || hello.fds.len() != files.len() {
+        drop(files);
+        return None;
+    }
+    for (role, file) in hello.fds.iter().zip(files.into_iter()) {
+        if role == "slab" {
+            return SlabMapping::from_file(&file, hello.slab_bytes).ok();
+        }
+    }
+    None
+}
+
+fn resolve_job_io(
+    fds: Vec<String>,
+    files: Vec<File>,
+    slab_range: SlabRange,
+    slab_map: Option<&Arc<SlabMapping>>,
+) -> Result<(Option<JobInput>, Option<JobOutput>, Option<File>), String> {
+    let (in_file, out_file, arena_file) = split_job_fds(fds, files)?;
+
+    let job_in = if let Some(f) = in_file {
+        if slab_range.has_input() {
+            return Err("cannot specify both 'in' fd and slab input range".to_string());
+        }
+        Some(JobInput::File(f))
+    } else if slab_range.has_input() {
+        let Some(map) = slab_map else {
+            return Err("slab input requested without negotiated slab mapping".to_string());
+        };
+        Some(JobInput::Slab(
+            map.slice(slab_range.in_offset, slab_range.in_len)?,
+        ))
+    } else {
+        None
+    };
+
+    let job_out = if let Some(f) = out_file {
+        if slab_range.has_output() {
+            return Err("cannot specify both 'out' fd and slab output range".to_string());
+        }
+        Some(JobOutput::File(f))
+    } else if slab_range.has_output() {
+        let Some(map) = slab_map else {
+            return Err("slab output requested without negotiated slab mapping".to_string());
+        };
+        Some(JobOutput::Slab(
+            map.writer(slab_range.out_offset, slab_range.out_cap)?,
+        ))
+    } else {
+        None
+    };
+
+    Ok((job_in, job_out, arena_file))
+}
+
 /// Worker-thread job handler implemented by each specialized helper binary.
-/// Constructed inside the single worker thread so `!Send` state (such as GPU
-/// device/filter caches) stays strictly thread-affine.
+/// Constructed inside the single stateful worker thread so `!Send` state
+/// (such as GPU device/filter caches or `AudioSessionCache`) stays strictly
+/// thread-affine.
 pub trait HelperHandler {
     fn execute(
         &mut self,
         kind: &str,
-        spec: serde_json::Value,
-        in_file: Option<File>,
-        out_file: Option<File>,
+        spec: Option<&RawValue>,
+        input: Option<JobInput>,
+        output: Option<&mut JobOutput>,
         arena_file: Option<File>,
         cancel: &Arc<CancelState>,
     ) -> (String, JobResult, Option<serde_json::Value>);
@@ -362,72 +537,82 @@ pub trait HelperHandler {
     fn after_job(&mut self, _idle_ttl: Duration) {}
 }
 
-fn execute_pending<H: HelperHandler>(
-    pending: PendingJob,
-    handler: &mut H,
-    idle_ttl: Duration,
-    dispatcher: &SingleSlotDispatcher,
-    ctrl_writer: &Arc<SocketControlWriter>,
+/// Pure function signature for stateless CPU jobs that can execute concurrently
+/// on any worker thread inside `goby-cpu-worker`.
+pub type StatelessJobFn = fn(
+    &str,
+    Option<&RawValue>,
+    Option<JobInput>,
+    Option<&mut JobOutput>,
+    Option<File>,
+    &Arc<CancelState>,
+) -> (String, JobResult, Option<serde_json::Value>);
+
+/// Parameterized execution policy passed to `run_worker_main`.
+pub enum DispatchPolicy<H: HelperHandler> {
+    /// Strictly single-slot worker (`1 Process = 1 Fault Domain`, e.g. `goby-video-worker`).
+    /// Eagerly constructs `H` on the worker thread so GPU/Vulkan contexts are warm
+    /// before emitting `Ready`.
+    SingleSlot {
+        init_handler: Box<dyn FnOnce(HelloPayload) -> (H, ReadyInfo) + Send + 'static>,
+    },
+    /// Lane-multiplexed CPU worker (`goby-cpu-worker`): emits `Ready` immediately
+    /// (with optional resident `SlabMapping`), runs stateless jobs concurrently on
+    /// lazily-spawned threads up to `max_concurrent_jobs`, and spawns the single
+    /// stateful `cpu-audio` thread lazily only upon the first `transcode` job.
+    MultiplexedCpu {
+        build_ready: Box<dyn FnOnce(&HelloPayload, usize) -> ReadyInfo>,
+        init_stateful: Box<dyn FnOnce(HelloPayload) -> H + Send + 'static>,
+        run_stateless: StatelessJobFn,
+    },
+}
+
+fn emit_job_outcome(
+    ctrl_writer: &SocketControlWriter,
+    req_id: u64,
+    job_id: &str,
+    cancel: &CancelState,
+    t0: Instant,
+    res: JobResult,
+    slab_out: Option<(usize, usize, bool)>,
+    result_json: Option<serde_json::Value>,
 ) {
-    let cancel = &pending.cancel;
-    let t0 = Instant::now();
-    let req_id = pending.id;
-    let stream_key = pending.stream_key;
-
-    let (in_file, out_file, arena_file) = match split_job_fds(pending.fds, pending.files) {
-        Ok(triple) => triple,
-        Err(msg) => {
-            dispatcher.finish_job(req_id, &stream_key);
-            emit_job_error(ctrl_writer, req_id, "", "invalid_request", &msg, false);
-            return;
-        }
-    };
-
-    if cancel.is_canceled_or_shutdown() {
-        drop(in_file);
-        drop(out_file);
-        drop(arena_file);
-        handler.after_job(idle_ttl);
-        dispatcher.finish_job(req_id, &stream_key);
-        emit_job_done(
-            ctrl_writer,
-            req_id,
-            "",
-            true,
-            t0.elapsed().as_millis() as i64,
-            0,
-            None,
-        );
-        return;
-    }
-
-    let (job_id, res, result_json) =
-        handler.execute(&pending.kind, pending.spec, in_file, out_file, arena_file, cancel);
-
-    // Run post-job maintenance and mark the slot idle BEFORE emitting OpDone/OpErr
-    // so the Go host never races a back-to-back seek into `busy: worker slot busy`.
-    handler.after_job(idle_ttl);
-    dispatcher.finish_job(req_id, &stream_key);
-
     let elapsed_ms = t0.elapsed().as_millis() as i64;
     if res.canceled || cancel.is_canceled() {
         emit_job_done(
             ctrl_writer,
             req_id,
-            &job_id,
+            job_id,
             true,
             elapsed_ms,
             res.frames,
+            0,
+            0,
             None,
         );
+    } else if matches!(slab_out, Some((_, _, true))) {
+        emit_job_error(
+            ctrl_writer,
+            req_id,
+            job_id,
+            "slab_overflow",
+            "job output exceeds resident slab slot capacity",
+            true,
+        );
     } else if res.ok {
+        let (out_off, out_len) = match slab_out {
+            Some((off, len, false)) if len > 0 => (off, len),
+            _ => (0, 0),
+        };
         emit_job_done(
             ctrl_writer,
             req_id,
-            &job_id,
+            job_id,
             false,
             elapsed_ms,
             res.frames,
+            out_off,
+            out_len,
             result_json,
         );
     } else {
@@ -441,35 +626,124 @@ fn execute_pending<H: HelperHandler>(
         } else {
             res.message.as_str()
         };
-        emit_job_error(
-            ctrl_writer,
-            req_id,
-            &job_id,
-            code,
-            msg,
-            res.fallback_ok,
-        );
+        emit_job_error(ctrl_writer, req_id, job_id, code, msg, res.fallback_ok);
     }
 }
 
-fn ctrl_reader_main(
+fn execute_job_common<RunFn, FinishFn>(
+    pending: PendingJob,
+    slab_map: Option<&Arc<SlabMapping>>,
+    ctrl_writer: &Arc<SocketControlWriter>,
+    run_fn: RunFn,
+    finish_fn: FinishFn,
+) where
+    RunFn: FnOnce(
+        &str,
+        Option<&RawValue>,
+        Option<JobInput>,
+        Option<&mut JobOutput>,
+        Option<File>,
+        &Arc<CancelState>,
+    ) -> (String, JobResult, Option<serde_json::Value>),
+    FinishFn: FnOnce(u64, &str),
+{
+    let cancel = pending.cancel;
+    let t0 = Instant::now();
+    let req_id = pending.id;
+    let stream_key = pending.stream_key;
+
+    let (job_in, mut job_out, arena_file) =
+        match resolve_job_io(pending.fds, pending.files, pending.slab, slab_map) {
+            Ok(triple) => triple,
+            Err(msg) => {
+                finish_fn(req_id, &stream_key);
+                emit_job_error(ctrl_writer, req_id, "", "invalid_request", &msg, false);
+                return;
+            }
+        };
+
+    if cancel.is_canceled_or_shutdown() {
+        drop(job_in);
+        drop(job_out);
+        drop(arena_file);
+        finish_fn(req_id, &stream_key);
+        emit_job_done(
+            ctrl_writer,
+            req_id,
+            "",
+            true,
+            t0.elapsed().as_millis() as i64,
+            0,
+            0,
+            0,
+            None,
+        );
+        return;
+    }
+
+    let (job_id, res, result_json) = run_fn(
+        &pending.kind,
+        pending.spec.as_deref(),
+        job_in,
+        job_out.as_mut(),
+        arena_file,
+        &cancel,
+    );
+    let slab_out = job_out.as_ref().and_then(JobOutput::slab_result);
+    // Drop job_out (closing any output pipe FD) BEFORE emitting OpDone so the
+    // Go host observes pipe EOF alongside the terminal control message.
+    drop(job_out);
+
+    // Mark the slot idle BEFORE emitting OpDone/OpErr so back-to-back seeks
+    // never race into `busy: worker slot busy`.
+    finish_fn(req_id, &stream_key);
+
+    emit_job_outcome(
+        ctrl_writer,
+        req_id,
+        &job_id,
+        &cancel,
+        t0,
+        res,
+        slab_out,
+        result_json,
+    );
+}
+
+fn run_ctrl_loop<DispatchFn, CancelFn, ShutdownFn, IsShutdownFn>(
     bin_name: &str,
-    mut ctrl_read: UnixStream,
-    ctrl_writer: Arc<SocketControlWriter>,
-    dispatcher: Arc<SingleSlotDispatcher>,
-) {
+    ctrl_read: &mut CtrlReader,
+    ctrl_writer: &Arc<SocketControlWriter>,
+    mut on_run: DispatchFn,
+    mut on_cancel: CancelFn,
+    mut on_shutdown: ShutdownFn,
+    mut is_shutdown: IsShutdownFn,
+) where
+    DispatchFn: FnMut(
+        u64,
+        String,
+        String,
+        Vec<String>,
+        SlabRange,
+        Option<Box<RawValue>>,
+        Vec<File>,
+    ) -> DispatchOutcome,
+    CancelFn: FnMut(u64),
+    ShutdownFn: FnMut(),
+    IsShutdownFn: FnMut() -> bool,
+{
     loop {
-        let (msg, files) = match read_ctrl_message(&mut ctrl_read) {
+        let (msg, files) = match ctrl_read.read_message() {
             Ok(Some(m)) => m,
             Ok(None) => {
-                dispatcher.trigger_shutdown(Some(&ctrl_writer));
+                on_shutdown();
                 break;
             }
             Err(e) => {
-                if !dispatcher.is_shutdown() {
+                if !is_shutdown() {
                     eprintln!("{}: ctrl socket read error: {}", bin_name, e);
                 }
-                dispatcher.trigger_shutdown(Some(&ctrl_writer));
+                on_shutdown();
                 break;
             }
         };
@@ -481,20 +755,30 @@ fn ctrl_reader_main(
             }
             IncomingMessage::Cancel { id } => {
                 drop(files);
-                dispatcher.cancel_job(id);
+                on_cancel(id);
             }
             IncomingMessage::Run {
                 id,
                 kind,
                 fds,
+                slab_in_offset,
+                slab_in_len,
+                slab_out_offset,
+                slab_out_cap,
                 spec,
             } => {
-                let job_id = extract_job_id(&spec);
-                match dispatcher.dispatch(id, kind, fds, spec, files) {
+                let (job_id, stream_key) = extract_spec_meta(spec.as_deref());
+                let slab = SlabRange {
+                    in_offset: slab_in_offset,
+                    in_len: slab_in_len,
+                    out_offset: slab_out_offset,
+                    out_cap: slab_out_cap,
+                };
+                match on_run(id, kind, stream_key, fds, slab, spec, files) {
                     DispatchOutcome::Dispatched => {}
                     DispatchOutcome::Busy => {
                         emit_job_error(
-                            &ctrl_writer,
+                            ctrl_writer,
                             id,
                             &job_id,
                             "busy",
@@ -502,14 +786,12 @@ fn ctrl_reader_main(
                             true,
                         );
                     }
-                    DispatchOutcome::Shutdown => {
-                        return;
-                    }
+                    DispatchOutcome::Shutdown => return,
                 }
             }
             IncomingMessage::Shutdown => {
                 drop(files);
-                dispatcher.trigger_shutdown(Some(&ctrl_writer));
+                on_shutdown();
                 return;
             }
             IncomingMessage::Hello(_) => {
@@ -523,491 +805,277 @@ fn ctrl_reader_main(
     }
 }
 
-/// Runs the standard resident helper control loop over inherited fd 3:
-/// 1. Waits synchronously for `Hello` (handling pre-hello `Ping`/`Shutdown`).
-/// 2. Spawns the single dedicated worker thread (`1 Process = 1 Session`),
-///    constructs the binary's `HelperHandler`, and emits `Ready`.
-/// 3. Drives the non-blocking control reader on the main thread until EOF or `Shutdown`.
-pub fn run_helper_main<H, F>(bin_name: &'static str, init_handler: F) -> ExitCode
-where
-    H: HelperHandler,
-    F: FnOnce(HelloPayload) -> (H, ReadyInfo) + Send + 'static,
-{
-    let ctrl_stream = unsafe { UnixStream::from_raw_fd(CONTROL_FD) };
-    let mut ctrl_read = match ctrl_stream.try_clone() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "{}: failed to clone inherited ctrl socket fd 3: {}",
-                bin_name, e
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    let ctrl_writer = Arc::new(SocketControlWriter::new(ctrl_stream));
-
-    // Phase 1: Wait synchronously on control socket for Hello.
-    let hello = loop {
-        let (msg, _files) = match read_ctrl_message(&mut ctrl_read) {
-            Ok(Some(m)) => m,
-            Ok(None) | Err(_) => return ExitCode::SUCCESS,
-        };
-        match msg {
-            IncomingMessage::Ping => {
-                let _ = ctrl_writer.write_message(&OutgoingMessage::Pong);
-            }
-            IncomingMessage::Shutdown => return ExitCode::SUCCESS,
-            IncomingMessage::Hello(hello) => break hello,
-            other => {
-                eprintln!(
-                    "{}: ignoring pre-hello ctrl message: {:?}",
-                    bin_name, other
-                );
-            }
-        }
-    };
-
-    // Phase 2: Spawn the single worker thread (`1 Process = 1 Session`), then
-    // drive the non-blocking control reader on the main thread.
-    let dispatcher = Arc::new(SingleSlotDispatcher::new());
-    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-    let worker = {
-        let disp = Arc::clone(&dispatcher);
-        let cw = Arc::clone(&ctrl_writer);
-        match thread::Builder::new()
-            .name("worker".to_string())
-            .spawn(move || {
-                let (mut handler, ready_info) = init_handler(hello);
-                let ready_res = emit_ready(&cw, ready_info);
-                let ready_ok = ready_res.is_ok();
-                let _ = ready_tx.send(ready_res);
-                if !ready_ok {
-                    return;
-                }
-
-                let idle_ttl = resolve_idle_vram_ttl();
-                while let Some(pending) = disp.take_job_with_idle_eviction(idle_ttl, || {
-                    handler.on_idle();
-                }) {
-                    execute_pending(pending, &mut handler, idle_ttl, &disp, &cw);
-                }
-                drop(handler);
-            }) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("{}: failed to start worker thread: {}", bin_name, e);
-                return ExitCode::FAILURE;
-            }
-        }
-    };
-
-    match ready_rx.recv() {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            eprintln!("{}: failed to emit Ready: {}", bin_name, e);
-            dispatcher.trigger_shutdown(Some(&ctrl_writer));
-            let _ = worker.join();
-            return ExitCode::FAILURE;
-        }
-        Err(_) => {
-            dispatcher.trigger_shutdown(Some(&ctrl_writer));
-            let _ = worker.join();
-            return ExitCode::FAILURE;
-        }
-    }
-
-    ctrl_reader_main(
-        bin_name,
-        ctrl_read,
-        Arc::clone(&ctrl_writer),
-        Arc::clone(&dispatcher),
-    );
-    dispatcher.trigger_shutdown(Some(&ctrl_writer));
-    let _ = worker.join();
-    ExitCode::SUCCESS
-}
-
-/// Pure function signature for stateless CPU jobs that can execute concurrently
-/// on any worker thread inside `goby-cpu-worker`.
-pub type StatelessJobFn = fn(
-    &str,
-    serde_json::Value,
-    Option<File>,
-    Option<File>,
-    Option<File>,
-    &Arc<CancelState>,
-) -> (String, JobResult, Option<serde_json::Value>);
-
-struct ConcurrentState {
-    shutdown: bool,
-    max_concurrent: usize,
-    active: HashMap<u64, Arc<CancelState>>,
-    queue: VecDeque<PendingJob>,
-}
-
-/// Bounded multi-slot dispatcher for stateless CPU jobs (`probe`, `analyze_video`,
-/// `build_bif`, `detect_markers`, `extract_subs`, `resize_image`, `subset_font`),
-/// tracking per-job `CancelState` so cancelling one job never disturbs peers.
-pub struct ConcurrentDispatcher {
-    state: Mutex<ConcurrentState>,
-    work_ready: Condvar,
-}
-
-impl ConcurrentDispatcher {
-    pub fn new(max_concurrent: usize) -> Self {
-        Self {
-            state: Mutex::new(ConcurrentState {
-                shutdown: false,
-                max_concurrent: max_concurrent.max(1),
-                active: HashMap::new(),
-                queue: VecDeque::new(),
-            }),
-            work_ready: Condvar::new(),
-        }
-    }
-
-    pub fn dispatch(
-        &self,
-        id: u64,
-        kind: String,
-        fds: Vec<String>,
-        spec: serde_json::Value,
-        files: Vec<File>,
-    ) -> DispatchOutcome {
-        let stream_key = extract_stream_key(&spec);
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if g.shutdown {
-            drop(files);
-            return DispatchOutcome::Shutdown;
-        }
-        if g.active.len() >= g.max_concurrent {
-            drop(files);
-            return DispatchOutcome::Busy;
-        }
-        let cancel = Arc::new(CancelState::new());
-        cancel.set_active_job_id(id);
-        g.active.insert(id, Arc::clone(&cancel));
-        g.queue.push_back(PendingJob {
-            id,
-            kind,
-            stream_key,
-            fds,
-            spec,
-            files,
-            cancel,
-        });
-        self.work_ready.notify_one();
-        DispatchOutcome::Dispatched
-    }
-
-    pub fn cancel_job(&self, id: u64) {
-        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if id == 0 {
-            for c in g.active.values() {
-                c.set_canceled(true);
-            }
-        } else if let Some(c) = g.active.get(&id) {
-            c.set_canceled(true);
-        }
-    }
-
-    pub fn is_shutdown(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown
-    }
-
-    pub fn trigger_shutdown(&self, ctrl_writer: Option<&SocketControlWriter>) {
-        {
-            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.shutdown = true;
-            for c in g.active.values() {
-                c.set_shutdown(true);
-                c.set_canceled(true);
-            }
-            self.work_ready.notify_all();
-        }
-        if let Some(w) = ctrl_writer {
-            w.shutdown_both();
-        }
-    }
-
-    pub fn take_job(&self) -> Option<PendingJob> {
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(job) = g.queue.pop_front() {
-                return Some(job);
-            }
-            if g.shutdown {
-                return None;
-            }
-            g = self.work_ready.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    pub fn finish_job(&self, id: u64) {
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.active.remove(&id);
-    }
-}
-
-fn execute_stateless_pending(
-    pending: PendingJob,
-    run_stateless: StatelessJobFn,
-    dispatcher: &ConcurrentDispatcher,
-    ctrl_writer: &Arc<SocketControlWriter>,
-) {
-    let cancel = &pending.cancel;
-    let t0 = Instant::now();
-    let req_id = pending.id;
-
-    let (in_file, out_file, arena_file) = match split_job_fds(pending.fds, pending.files) {
-        Ok(triple) => triple,
-        Err(msg) => {
-            dispatcher.finish_job(req_id);
-            emit_job_error(ctrl_writer, req_id, "", "invalid_request", &msg, false);
-            return;
-        }
-    };
-
-    if cancel.is_canceled_or_shutdown() {
-        drop(in_file);
-        drop(out_file);
-        drop(arena_file);
-        dispatcher.finish_job(req_id);
-        emit_job_done(
-            ctrl_writer,
-            req_id,
-            "",
-            true,
-            t0.elapsed().as_millis() as i64,
-            0,
-            None,
-        );
-        return;
-    }
-
-    let (job_id, res, result_json) =
-        run_stateless(&pending.kind, pending.spec, in_file, out_file, arena_file, cancel);
-
-    dispatcher.finish_job(req_id);
-
-    let elapsed_ms = t0.elapsed().as_millis() as i64;
-    if res.canceled || cancel.is_canceled() {
-        emit_job_done(ctrl_writer, req_id, &job_id, true, elapsed_ms, res.frames, None);
-    } else if res.ok {
-        emit_job_done(
-            ctrl_writer,
-            req_id,
-            &job_id,
-            false,
-            elapsed_ms,
-            res.frames,
-            result_json,
-        );
-    } else {
-        let code = if res.code.is_empty() {
-            "job_failed"
-        } else {
-            res.code.as_str()
-        };
-        let msg = if res.message.is_empty() {
-            "job failed"
-        } else {
-            res.message.as_str()
-        };
-        emit_job_error(ctrl_writer, req_id, &job_id, code, msg, res.fallback_ok);
-    }
-}
-
-/// Runs the `goby-cpu-worker` control loop supporting BOTH:
-/// - `max_concurrent_jobs == 1`: single-slot stateful execution (preserving warm
-///   `AudioSessionCache` across consecutive `audio_cmaf` seeks).
-/// - `max_concurrent_jobs > 1`: bounded concurrent thread pool for stateless CPU
-///   jobs (`probe`, `analyze_video`, `build_bif`, `detect_markers`, `extract_subs`,
-///   `resize_image`, `subset_font`), while routing stateful `transcode` jobs onto
-///   the dedicated single-slot audio worker thread.
-pub fn run_cpu_helper_main<H, F>(
-    bin_name: &'static str,
-    init_stateful: F,
-    run_stateless: StatelessJobFn,
-) -> ExitCode
-where
-    H: HelperHandler,
-    F: FnOnce(HelloPayload) -> (H, ReadyInfo) + Send + 'static,
-{
-    let ctrl_stream = unsafe { UnixStream::from_raw_fd(CONTROL_FD) };
-    let mut ctrl_read = match ctrl_stream.try_clone() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "{}: failed to clone inherited ctrl socket fd 3: {}",
-                bin_name, e
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    let ctrl_writer = Arc::new(SocketControlWriter::new(ctrl_stream));
-
-    let hello = loop {
-        let (msg, _files) = match read_ctrl_message(&mut ctrl_read) {
-            Ok(Some(m)) => m,
-            Ok(None) | Err(_) => return ExitCode::SUCCESS,
-        };
-        match msg {
-            IncomingMessage::Ping => {
-                let _ = ctrl_writer.write_message(&OutgoingMessage::Pong);
-            }
-            IncomingMessage::Shutdown => return ExitCode::SUCCESS,
-            IncomingMessage::Hello(hello) => break hello,
-            other => {
-                eprintln!(
-                    "{}: ignoring pre-hello ctrl message: {:?}",
-                    bin_name, other
-                );
-            }
-        }
-    };
-
-    let requested_concurrency = hello.max_concurrent_jobs.clamp(1, 16) as usize;
-    let stateful_disp = Arc::new(SingleSlotDispatcher::new());
-    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-    let stateful_worker = {
-        let disp = Arc::clone(&stateful_disp);
-        let cw = Arc::clone(&ctrl_writer);
-        match thread::Builder::new()
-            .name("cpu-audio".to_string())
-            .spawn(move || {
-                let (mut handler, mut ready_info) = init_stateful(hello);
-                ready_info.max_concurrent_jobs = requested_concurrency as u32;
-                let ready_res = emit_ready(&cw, ready_info);
-                let ready_ok = ready_res.is_ok();
-                let _ = ready_tx.send(ready_res);
-                if !ready_ok {
-                    return;
-                }
-                let idle_ttl = resolve_idle_vram_ttl();
-                while let Some(pending) = disp.take_job_with_idle_eviction(idle_ttl, || {
-                    handler.on_idle();
-                }) {
-                    execute_pending(pending, &mut handler, idle_ttl, &disp, &cw);
-                }
-                drop(handler);
-            }) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("{}: failed to start stateful worker thread: {}", bin_name, e);
-                return ExitCode::FAILURE;
-            }
-        }
-    };
-
-    match ready_rx.recv() {
-        Ok(Ok(())) => {}
-        _ => {
-            stateful_disp.trigger_shutdown(Some(&ctrl_writer));
-            let _ = stateful_worker.join();
-            return ExitCode::FAILURE;
-        }
-    }
-
-    if requested_concurrency <= 1 {
-        ctrl_reader_main(
-            bin_name,
-            ctrl_read,
-            Arc::clone(&ctrl_writer),
-            Arc::clone(&stateful_disp),
-        );
-        stateful_disp.trigger_shutdown(Some(&ctrl_writer));
-        let _ = stateful_worker.join();
-        return ExitCode::SUCCESS;
-    }
-
-    let stateless_disp = Arc::new(ConcurrentDispatcher::new(requested_concurrency));
-    let mut stateless_workers = Vec::with_capacity(requested_concurrency);
-    for idx in 0..requested_concurrency {
-        let disp = Arc::clone(&stateless_disp);
-        let cw = Arc::clone(&ctrl_writer);
-        if let Ok(handle) = thread::Builder::new()
-            .name(format!("cpu-stateless-{}", idx))
-            .spawn(move || {
-                while let Some(pending) = disp.take_job() {
-                    execute_stateless_pending(pending, run_stateless, &disp, &cw);
-                }
-            })
-        {
-            stateless_workers.push(handle);
-        }
-    }
-
+fn wait_for_hello(
+    bin_name: &str,
+    ctrl_read: &mut CtrlReader,
+    ctrl_writer: &SocketControlWriter,
+) -> Option<(HelloPayload, Vec<File>)> {
     loop {
-        let (msg, files) = match read_ctrl_message(&mut ctrl_read) {
+        let (msg, files) = match ctrl_read.read_message() {
             Ok(Some(m)) => m,
-            Ok(None) => break,
-            Err(e) => {
-                if !stateless_disp.is_shutdown() {
-                    eprintln!("{}: ctrl socket read error: {}", bin_name, e);
-                }
-                break;
-            }
+            Ok(None) | Err(_) => return None,
         };
         match msg {
             IncomingMessage::Ping => {
                 drop(files);
                 let _ = ctrl_writer.write_message(&OutgoingMessage::Pong);
-            }
-            IncomingMessage::Cancel { id } => {
-                drop(files);
-                stateful_disp.cancel_job(id);
-                stateless_disp.cancel_job(id);
-            }
-            IncomingMessage::Run {
-                id,
-                kind,
-                fds,
-                spec,
-            } => {
-                let job_id = extract_job_id(&spec);
-                let outcome = if kind == "transcode" {
-                    stateful_disp.dispatch(id, kind, fds, spec, files)
-                } else {
-                    stateless_disp.dispatch(id, kind, fds, spec, files)
-                };
-                match outcome {
-                    DispatchOutcome::Dispatched => {}
-                    DispatchOutcome::Busy => {
-                        emit_job_error(
-                            &ctrl_writer,
-                            id,
-                            &job_id,
-                            "busy",
-                            "worker slot busy",
-                            true,
-                        );
-                    }
-                    DispatchOutcome::Shutdown => break,
-                }
             }
             IncomingMessage::Shutdown => {
                 drop(files);
-                break;
+                return None;
             }
-            IncomingMessage::Hello(_) => {
+            IncomingMessage::Hello(hello) => return Some((hello, files)),
+            other => {
                 drop(files);
+                eprintln!(
+                    "{}: ignoring pre-hello ctrl message: {:?}",
+                    bin_name, other
+                );
             }
         }
     }
+}
 
-    stateful_disp.trigger_shutdown(Some(&ctrl_writer));
-    stateless_disp.trigger_shutdown(Some(&ctrl_writer));
-    let _ = stateful_worker.join();
-    for w in stateless_workers {
-        let _ = w.join();
+/// Unified resident helper control loop over inherited fd 3 parameterized by `DispatchPolicy`.
+pub fn run_worker_main<H: HelperHandler + 'static>(
+    bin_name: &'static str,
+    policy: DispatchPolicy<H>,
+) -> ExitCode {
+    let ctrl_stream = unsafe { UnixStream::from_raw_fd(CONTROL_FD) };
+    let ctrl_read_stream = match ctrl_stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "{}: failed to clone inherited ctrl socket fd 3: {}",
+                bin_name, e
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut ctrl_read = CtrlReader::new(ctrl_read_stream);
+    let ctrl_writer = Arc::new(SocketControlWriter::new(ctrl_stream));
+
+    let Some((hello, hello_files)) = wait_for_hello(bin_name, &mut ctrl_read, &ctrl_writer) else {
+        return ExitCode::SUCCESS;
+    };
+
+    match policy {
+        DispatchPolicy::SingleSlot { init_handler } => {
+            drop(hello_files);
+            let dispatcher = Arc::new(SingleSlotDispatcher::new());
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let worker = {
+                let disp = Arc::clone(&dispatcher);
+                let cw = Arc::clone(&ctrl_writer);
+                match thread::Builder::new()
+                    .name("worker".to_string())
+                    .spawn(move || {
+                        let (mut handler, ready_info) = init_handler(hello);
+                        let ready_res = emit_ready(&cw, ready_info);
+                        let ready_ok = ready_res.is_ok();
+                        let _ = ready_tx.send(ready_res);
+                        if !ready_ok {
+                            return;
+                        }
+                        let idle_ttl = resolve_idle_vram_ttl();
+                        while let Some(pending) =
+                            disp.take_job_with_idle_eviction(idle_ttl, || handler.on_idle())
+                        {
+                            execute_job_common(
+                                pending,
+                                None,
+                                &cw,
+                                |kind, spec, job_in, job_out, arena, cancel| {
+                                    let out = handler
+                                        .execute(kind, spec, job_in, job_out, arena, cancel);
+                                    handler.after_job(idle_ttl);
+                                    out
+                                },
+                                |req_id, stream_key| {
+                                    disp.finish_job(req_id, stream_key);
+                                },
+                            );
+                        }
+                        drop(handler);
+                    }) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("{}: failed to start worker thread: {}", bin_name, e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+
+            match ready_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    eprintln!("{}: failed to emit Ready: {}", bin_name, e);
+                    dispatcher.trigger_shutdown(Some(&ctrl_writer));
+                    let _ = worker.join();
+                    return ExitCode::FAILURE;
+                }
+                Err(_) => {
+                    dispatcher.trigger_shutdown(Some(&ctrl_writer));
+                    let _ = worker.join();
+                    return ExitCode::FAILURE;
+                }
+            }
+
+            run_ctrl_loop(
+                bin_name,
+                &mut ctrl_read,
+                &ctrl_writer,
+                |id, kind, stream_key, fds, slab, spec, files| {
+                    dispatcher.dispatch(id, kind, stream_key, fds, slab, spec, files)
+                },
+                |id| dispatcher.cancel_job(id),
+                || dispatcher.trigger_shutdown(Some(&ctrl_writer)),
+                || dispatcher.is_shutdown(),
+            );
+            dispatcher.trigger_shutdown(Some(&ctrl_writer));
+            let _ = worker.join();
+            ExitCode::SUCCESS
+        }
+
+        DispatchPolicy::MultiplexedCpu {
+            build_ready,
+            init_stateful,
+            run_stateless,
+        } => {
+            let slab_map = attach_hello_slab(&hello, hello_files);
+            let slab_bytes = slab_map.as_ref().map(|m| m.len()).unwrap_or(0);
+            let requested_concurrency = hello.max_concurrent_jobs.clamp(1, 16) as usize;
+
+            let mut ready_info = build_ready(&hello, slab_bytes);
+            ready_info.max_concurrent_jobs = requested_concurrency as u32;
+            ready_info.slab_bytes = slab_bytes;
+            if let Err(e) = emit_ready(&ctrl_writer, ready_info) {
+                eprintln!("{}: failed to emit Ready: {}", bin_name, e);
+                return ExitCode::FAILURE;
+            }
+
+            let stateful_disp = Arc::new(SingleSlotDispatcher::new());
+            let stateless_disp = Arc::new(ConcurrentDispatcher::new(requested_concurrency));
+            let mut init_stateful_opt = Some((init_stateful, hello));
+            let mut stateful_worker: Option<thread::JoinHandle<()>> = None;
+            let mut stateless_workers: Vec<thread::JoinHandle<()>> =
+                Vec::with_capacity(requested_concurrency);
+
+            run_ctrl_loop(
+                bin_name,
+                &mut ctrl_read,
+                &ctrl_writer,
+                |id, kind, stream_key, fds, slab, spec, files| {
+                    if kind == "transcode" {
+                        // Lazily spawn the dedicated `cpu-audio` thread only when an
+                        // `audio_cmaf` job actually arrives so stateless CPU helpers
+                        // keep zero idle audio threads.
+                        if stateful_worker.is_none() {
+                            if let Some((init_fn, hello_cfg)) = init_stateful_opt.take() {
+                                let disp = Arc::clone(&stateful_disp);
+                                let cw = Arc::clone(&ctrl_writer);
+                                let sm = slab_map.clone();
+                                match thread::Builder::new()
+                                    .name("cpu-audio".to_string())
+                                    .spawn(move || {
+                                        let mut handler = init_fn(hello_cfg);
+                                        let idle_ttl = resolve_idle_vram_ttl();
+                                        while let Some(pending) = disp
+                                            .take_job_with_idle_eviction(idle_ttl, || {
+                                                handler.on_idle()
+                                            })
+                                        {
+                                            execute_job_common(
+                                                pending,
+                                                sm.as_ref(),
+                                                &cw,
+                                                |k, s, ji, jo, ar, c| {
+                                                    let out = handler.execute(k, s, ji, jo, ar, c);
+                                                    handler.after_job(idle_ttl);
+                                                    out
+                                                },
+                                                |rid, sk| {
+                                                    disp.finish_job(rid, sk);
+                                                },
+                                            );
+                                        }
+                                        drop(handler);
+                                    }) {
+                                    Ok(h) => stateful_worker = Some(h),
+                                    Err(e) => {
+                                        eprintln!(
+                                            "{}: failed to spawn lazy cpu-audio thread: {}",
+                                            bin_name, e
+                                        );
+                                        drop(files);
+                                        return DispatchOutcome::Busy;
+                                    }
+                                }
+                            }
+                        }
+                        return stateful_disp.dispatch(id, kind, stream_key, fds, slab, spec, files);
+                    }
+
+                    let outcome =
+                        stateless_disp.dispatch(id, kind, stream_key, fds, slab, spec, files);
+                    if outcome == DispatchOutcome::Dispatched
+                        && stateless_workers.len() < requested_concurrency
+                        && stateless_workers.len() < stateless_disp.active_count()
+                    {
+                        let idx = stateless_workers.len();
+                        let disp = Arc::clone(&stateless_disp);
+                        let cw = Arc::clone(&ctrl_writer);
+                        let sm = slab_map.clone();
+                        if let Ok(handle) = thread::Builder::new()
+                            .name(format!("cpu-stateless-{}", idx))
+                            .spawn(move || {
+                                while let Some(pending) = disp.take_job() {
+                                    execute_job_common(
+                                        pending,
+                                        sm.as_ref(),
+                                        &cw,
+                                        run_stateless,
+                                        |rid, _| disp.finish_job(rid),
+                                    );
+                                }
+                            })
+                        {
+                            stateless_workers.push(handle);
+                        }
+                    }
+                    outcome
+                },
+                |id| {
+                    stateful_disp.cancel_job(id);
+                    stateless_disp.cancel_job(id);
+                },
+                || {
+                    stateful_disp.trigger_shutdown(Some(&ctrl_writer));
+                    stateless_disp.trigger_shutdown(Some(&ctrl_writer));
+                },
+                || stateless_disp.is_shutdown() || stateful_disp.is_shutdown(),
+            );
+
+            stateful_disp.trigger_shutdown(Some(&ctrl_writer));
+            stateless_disp.trigger_shutdown(Some(&ctrl_writer));
+            if let Some(w) = stateful_worker {
+                let _ = w.join();
+            }
+            for w in stateless_workers {
+                let _ = w.join();
+            }
+            ExitCode::SUCCESS
+        }
     }
-    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw_spec(json: &str) -> Option<Box<RawValue>> {
+        Some(RawValue::from_string(json.to_string()).expect("valid raw json"))
+    }
 
     #[test]
     fn dispatcher_reuses_cancel_state_and_ignores_stale_cancel() {
@@ -1017,8 +1085,10 @@ mod tests {
             disp.dispatch(
                 1,
                 "transcode".to_string(),
+                "movie-a".to_string(),
                 vec![],
-                serde_json::json!({"stream_key": "movie-a"}),
+                SlabRange::default(),
+                raw_spec(r#"{"stream_key":"movie-a"}"#),
                 vec![],
             ),
             DispatchOutcome::Dispatched
@@ -1030,14 +1100,15 @@ mod tests {
         assert!(j1.cancel.is_canceled());
         disp.finish_job(j1.id, &j1.stream_key);
 
-        // Next job reuses the exact same Arc<CancelState> with canceled reset to false.
         let cancel_ptr = Arc::as_ptr(&j1.cancel);
         assert_eq!(
             disp.dispatch(
                 2,
                 "transcode".to_string(),
+                "movie-b".to_string(),
                 vec![],
-                serde_json::json!({"stream_key": "movie-b"}),
+                SlabRange::default(),
+                raw_spec(r#"{"stream_key":"movie-b"}"#),
                 vec![],
             ),
             DispatchOutcome::Dispatched
@@ -1047,11 +1118,10 @@ mod tests {
         assert_eq!(Arc::as_ptr(&j2.cancel), cancel_ptr);
         assert!(!j2.cancel.is_canceled());
 
-        // A stale cancel for already-finished job 1 must NOT cancel active job 2.
+        // Stale cancel for already-finished job 1 must NOT cancel active job 2.
         disp.cancel_job(1);
         assert!(!j2.cancel.is_canceled());
 
-        // Shutdown cancels active job 2 cleanly.
         disp.trigger_shutdown(None);
         assert!(j2.cancel.is_shutdown());
         assert!(j2.cancel.is_canceled());
@@ -1060,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_returns_immediately_when_busy_and_ctrl_reader_stays_non_blocking() {
+    fn dispatch_returns_immediately_when_busy_and_ctrl_loop_stays_non_blocking() {
         use std::io::{Read, Write};
 
         let disp = Arc::new(SingleSlotDispatcher::new());
@@ -1068,8 +1138,10 @@ mod tests {
             disp.dispatch(
                 1,
                 "transcode".to_string(),
+                "movie-a".to_string(),
                 vec![],
-                serde_json::json!({"job_id": "j1", "stream_key": "movie-a"}),
+                SlabRange::default(),
+                raw_spec(r#"{"job_id":"j1","stream_key":"movie-a"}"#),
                 vec![],
             ),
             DispatchOutcome::Dispatched
@@ -1077,35 +1149,46 @@ mod tests {
         let j1 = disp.take_job().expect("slot job");
         assert_eq!(j1.id, 1);
 
-        // Direct dispatch when the single slot is busy must return Busy immediately without blocking.
         assert_eq!(
             disp.dispatch(
                 2,
                 "transcode".to_string(),
+                String::new(),
                 vec![],
-                serde_json::json!({"job_id": "j2"}),
+                SlabRange::default(),
+                raw_spec(r#"{"job_id":"j2"}"#),
                 vec![],
             ),
             DispatchOutcome::Busy
         );
         assert!(!j1.cancel.is_canceled());
 
-        // Verify ctrl_reader_main emits an immediate busy error and still processes
-        // Ping, Cancel, and Shutdown without blocking while the worker remains occupied.
         let (mut host_sock, child_sock) = UnixStream::pair().expect("UnixStream::pair");
         let child_read = child_sock.try_clone().expect("clone child_sock");
         let child_writer = Arc::new(SocketControlWriter::new(child_sock));
         let reader_disp = Arc::clone(&disp);
         let reader_writer = Arc::clone(&child_writer);
         let reader_thread = thread::spawn(move || {
-            ctrl_reader_main("test-helper", child_read, reader_writer, reader_disp);
+            let mut cr = CtrlReader::new(child_read);
+            run_ctrl_loop(
+                "test-helper",
+                &mut cr,
+                &reader_writer,
+                |id, kind, stream_key, fds, slab, spec, files| {
+                    reader_disp.dispatch(id, kind, stream_key, fds, slab, spec, files)
+                },
+                |id| reader_disp.cancel_job(id),
+                || reader_disp.trigger_shutdown(Some(&reader_writer)),
+                || reader_disp.is_shutdown(),
+            );
         });
 
         let send_frame = |sock: &mut UnixStream, raw: &serde_json::Value| {
             let bytes = serde_json::to_vec(raw).expect("serialize frame");
-            sock.write_all(&(bytes.len() as u32).to_be_bytes())
-                .expect("write frame len");
-            sock.write_all(&bytes).expect("write frame payload");
+            let mut frame = Vec::with_capacity(4 + bytes.len());
+            frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&bytes);
+            sock.write_all(&frame).expect("write frame");
             sock.flush().expect("flush frame");
         };
         let recv_frame = |sock: &mut UnixStream| -> OutgoingMessage {
@@ -1143,7 +1226,7 @@ mod tests {
 
         send_frame(&mut host_sock, &serde_json::json!({"op": "cancel", "id": 1}));
         send_frame(&mut host_sock, &serde_json::json!({"op": "shutdown"}));
-        reader_thread.join().expect("ctrl_reader_main thread join");
+        reader_thread.join().expect("ctrl loop thread join");
 
         assert!(j1.cancel.is_canceled());
         assert!(j1.cancel.is_shutdown());
@@ -1159,8 +1242,10 @@ mod tests {
             disp.dispatch(
                 1,
                 "transcode".to_string(),
+                "movie-warm".to_string(),
                 vec![],
-                serde_json::json!({"stream_key": "movie-warm"}),
+                SlabRange::default(),
+                raw_spec(r#"{"stream_key":"movie-warm"}"#),
                 vec![],
             ),
             DispatchOutcome::Dispatched
@@ -1178,23 +1263,22 @@ mod tests {
             job.map(|j| j.id)
         });
 
-        // Wait long enough for idle TTL to trigger once (must not busy-loop).
         thread::sleep(Duration::from_millis(90));
         assert_eq!(evictions.load(Ordering::SeqCst), 1);
 
-        // Verify affinity key was cleared on idle eviction.
         {
             let g = disp.state.lock().unwrap();
             assert!(g.last_stream_key.is_empty());
         }
 
-        // Dispatch a follow-up job to confirm the slot remains healthy and responsive.
         assert_eq!(
             disp.dispatch(
                 2,
                 "transcode".to_string(),
+                "movie-next".to_string(),
                 vec![],
-                serde_json::json!({"stream_key": "movie-next"}),
+                SlabRange::default(),
+                raw_spec(r#"{"stream_key":"movie-next"}"#),
                 vec![],
             ),
             DispatchOutcome::Dispatched
@@ -1230,15 +1314,39 @@ mod tests {
     fn concurrent_dispatcher_isolates_per_job_cancel_and_enforces_bound() {
         let disp = ConcurrentDispatcher::new(2);
         assert_eq!(
-            disp.dispatch(10, "probe".to_string(), vec![], serde_json::json!({}), vec![]),
+            disp.dispatch(
+                10,
+                "probe".to_string(),
+                String::new(),
+                vec![],
+                SlabRange::default(),
+                raw_spec("{}"),
+                vec![]
+            ),
             DispatchOutcome::Dispatched
         );
         assert_eq!(
-            disp.dispatch(11, "resize_image".to_string(), vec![], serde_json::json!({}), vec![]),
+            disp.dispatch(
+                11,
+                "resize_image".to_string(),
+                String::new(),
+                vec![],
+                SlabRange::default(),
+                raw_spec("{}"),
+                vec![]
+            ),
             DispatchOutcome::Dispatched
         );
         assert_eq!(
-            disp.dispatch(12, "subset_font".to_string(), vec![], serde_json::json!({}), vec![]),
+            disp.dispatch(
+                12,
+                "subset_font".to_string(),
+                String::new(),
+                vec![],
+                SlabRange::default(),
+                raw_spec("{}"),
+                vec![]
+            ),
             DispatchOutcome::Busy
         );
 
@@ -1247,14 +1355,21 @@ mod tests {
         assert_eq!(j10.id, 10);
         assert_eq!(j11.id, 11);
 
-        // Canceling job 10 must not cancel job 11.
         disp.cancel_job(10);
         assert!(j10.cancel.is_canceled());
         assert!(!j11.cancel.is_canceled());
 
         disp.finish_job(10);
         assert_eq!(
-            disp.dispatch(12, "subset_font".to_string(), vec![], serde_json::json!({}), vec![]),
+            disp.dispatch(
+                12,
+                "subset_font".to_string(),
+                String::new(),
+                vec![],
+                SlabRange::default(),
+                raw_spec("{}"),
+                vec![]
+            ),
             DispatchOutcome::Dispatched
         );
         let j12 = disp.take_job().expect("j12");

@@ -283,11 +283,6 @@ mod tests {
             64
         )));
 
-        assert_eq!(pool.acquire_slot_index(), 0);
-        assert_eq!(pool.acquire_slot_index(), 1);
-        assert_eq!(pool.acquire_slot_index(), 2);
-        assert_eq!(pool.acquire_slot_index(), 0);
-
         let f1 = pool.alloc_frame().expect("alloc software pooled frame");
         let f2 = pool
             .alloc_frame()

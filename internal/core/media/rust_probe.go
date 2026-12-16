@@ -160,8 +160,9 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 		return p.delegateFallback(ctx, backend, relPath, fmt.Errorf("%w: rust probe pool unavailable", gpupool.ErrHelperUnavailable))
 	}
 
-	rawResult, err := p.pool.RunJobWithFDs(
+	rawResult, err := p.pool.RunJobWithFDsInLane(
 		runCtx,
+		helperwire.LaneBackground,
 		helperwire.JobKindProbe,
 		spec,
 		inFile,

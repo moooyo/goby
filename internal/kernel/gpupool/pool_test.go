@@ -1371,59 +1371,61 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 		t.Fatalf("failed to seed idle helpers")
 	}
 
+	lease := slotLease{lane: helperwire.LaneInteractive, stateful: true}
+
 	// 1. Cold acquisitions bind distinct streams to cold helpers without eviction.
-	a, err := p.acquireHelperForStream(ctx, "stream-A")
+	a, err := p.acquireHelper(ctx, lease, "stream-A")
 	if err != nil || a.pid != 101 {
 		t.Fatalf("stream-A cold acquire got helper=%v err=%v, want 101", a, err)
 	}
-	p.releaseHelper(a, false)
+	p.releaseHelper(a, lease, false)
 
-	b, err := p.acquireHelperForStream(ctx, "stream-B")
+	b, err := p.acquireHelper(ctx, lease, "stream-B")
 	if err != nil || b.pid != 102 {
 		t.Fatalf("stream-B cold acquire got helper=%v err=%v, want 102", b, err)
 	}
-	p.releaseHelper(b, false)
+	p.releaseHelper(b, lease, false)
 
-	c, err := p.acquireHelperForStream(ctx, "stream-C")
+	c, err := p.acquireHelper(ctx, lease, "stream-C")
 	if err != nil || c.pid != 103 {
 		t.Fatalf("stream-C cold acquire got helper=%v err=%v, want 103", c, err)
 	}
-	p.releaseHelper(c, false)
+	p.releaseHelper(c, lease, false)
 
 	// 2. Re-acquiring stream-A must hit h1 (exact affinity), moving h1 to MRU tail.
-	a2, err := p.acquireHelperForStream(ctx, "stream-A")
+	a2, err := p.acquireHelper(ctx, lease, "stream-A")
 	if err != nil || a2.pid != 101 {
 		t.Fatalf("stream-A affinity hit got pid=%d err=%v, want 101", a2.pid, err)
 	}
-	p.releaseHelper(a2, false)
+	p.releaseHelper(a2, lease, false)
 
 	// Idle LRU order is now: [h2 (stream-B, oldest), h3 (stream-C), h1 (stream-A, MRU)].
 	// 3. A new stream-D must evict LRU h2 (stream-B), preserving h3 and h1.
-	d, err := p.acquireHelperForStream(ctx, "stream-D")
+	d, err := p.acquireHelper(ctx, lease, "stream-D")
 	if err != nil || d.pid != 102 {
 		t.Fatalf("stream-D LRU eviction got pid=%d err=%v, want 102 (oldest)", d.pid, err)
 	}
-	p.releaseHelper(d, false)
+	p.releaseHelper(d, lease, false)
 
 	// 4. Directed affinity handoff under saturation: when all helpers are busy and
 	//    both stream-E and stream-A are queued, releasing h1 (warm for stream-A)
 	//    hands h1 directly to stream-A with zero grace-wait sleep.
-	aBusy, err := p.acquireHelperForStream(ctx, "stream-A")
+	aBusy, err := p.acquireHelper(ctx, lease, "stream-A")
 	if err != nil || aBusy.pid != 101 {
 		t.Fatalf("stream-A busy acquire got pid=%d err=%v, want 101", aBusy.pid, err)
 	}
-	cBusy, err := p.acquireHelperForStream(ctx, "stream-C")
+	cBusy, err := p.acquireHelper(ctx, lease, "stream-C")
 	if err != nil || cBusy.pid != 103 {
 		t.Fatalf("stream-C busy acquire got pid=%d err=%v, want 103", cBusy.pid, err)
 	}
-	dBusy, err := p.acquireHelperForStream(ctx, "stream-D")
+	dBusy, err := p.acquireHelper(ctx, lease, "stream-D")
 	if err != nil || dBusy.pid != 102 {
 		t.Fatalf("stream-D busy acquire got pid=%d err=%v, want 102", dBusy.pid, err)
 	}
 	eDone := make(chan *warmHelper, 1)
 	aDone := make(chan *warmHelper, 1)
 	go func() {
-		h, _ := p.acquireHelperForStream(ctx, "stream-E")
+		h, _ := p.acquireHelper(ctx, lease, "stream-E")
 		eDone <- h
 	}()
 	// Wait until stream-E is queued ahead of stream-A.
@@ -1431,25 +1433,25 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	go func() {
-		h, _ := p.acquireHelperForStream(ctx, "stream-A")
+		h, _ := p.acquireHelper(ctx, lease, "stream-A")
 		aDone <- h
 	}()
 	for p.waiting.Load() < 2 {
 		time.Sleep(time.Millisecond)
 	}
-	p.releaseHelper(aBusy, false)
+	p.releaseHelper(aBusy, lease, false)
 	aNext := <-aDone
 	if aNext == nil || aNext.pid != 101 {
 		t.Fatalf("stream-A directed handoff got %+v, want pid 101", aNext)
 	}
-	p.releaseHelper(cBusy, false)
+	p.releaseHelper(cBusy, lease, false)
 	eNext := <-eDone
 	if eNext == nil || eNext.pid != 103 {
 		t.Fatalf("stream-E FIFO handoff got %+v, want pid 103", eNext)
 	}
-	p.releaseHelper(aNext, false)
-	p.releaseHelper(eNext, false)
-	p.releaseHelper(dBusy, false)
+	p.releaseHelper(aNext, lease, false)
+	p.releaseHelper(eNext, lease, false)
+	p.releaseHelper(dBusy, lease, false)
 
 	st := p.Stats()
 	if st.SessionHits != 5 {

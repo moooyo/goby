@@ -212,64 +212,19 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			seg.totalSize += plen
 		}
 		var (
-			contiguousArena  *segcache.ArenaFile
-			contiguousOffset int64
-			contiguousLen    int64
-			completeBytes    []byte
-			assembled        bool
-			readErr          error
+			coalesced arenaRangeCoalescer
+			readErr   error
 		)
-		if len(seg.parts) > 0 && seg.parts[0].arena != nil {
-			a := seg.parts[0].arena
-			startOff := seg.parts[0].offset
-			curOff := startOff
-			allContiguous := true
-			for _, p := range seg.parts {
-				if p.arena != a || p.offset != curOff || p.length <= 0 {
-					allContiguous = false
-					break
-				}
-				curOff += p.length
-			}
-			if allContiguous && curOff > startOff {
-				contiguousArena = a
-				contiguousOffset = startOff
-				contiguousLen = curOff - startOff
+		for _, p := range seg.parts {
+			if err := coalesced.add(p.arena, p.offset, p.length, p.data, seg.totalSize); err != nil {
+				readErr = err
+				break
 			}
 		}
-		if contiguousArena != nil && segIdx == -1 && contiguousLen <= maxInlineInitSegmentBytes {
+		if readErr == nil && segIdx == -1 {
 			// Copy small init.mp4 out of the shared ArenaFile so a ~1 KiB init
 			// segment never pins a multi-segment memfd batch in segcache.
-			completeBytes, readErr = contiguousArena.ReadRange(contiguousOffset, contiguousLen)
-			assembled = true
-			contiguousArena = nil
-		}
-		if contiguousArena == nil && len(completeBytes) == 0 && readErr == nil {
-			assembled = len(seg.parts) > 1
-			switch len(seg.parts) {
-			case 0:
-			case 1:
-				if seg.parts[0].arena != nil {
-					completeBytes, readErr = seg.parts[0].arena.ReadRange(seg.parts[0].offset, seg.parts[0].length)
-					assembled = true
-				} else {
-					completeBytes = seg.parts[0].data
-				}
-			default:
-				completeBytes = make([]byte, 0, seg.totalSize)
-				for _, p := range seg.parts {
-					if p.arena != nil {
-						raw, rerr := p.arena.ReadRange(p.offset, p.length)
-						if rerr != nil {
-							readErr = rerr
-							break
-						}
-						completeBytes = append(completeBytes, raw...)
-					} else {
-						completeBytes = append(completeBytes, p.data...)
-					}
-				}
-			}
+			readErr = coalesced.materializeIfAtMost(maxInlineInitSegmentBytes)
 		}
 		seg.mu.Unlock()
 		if readErr != nil {
@@ -284,22 +239,22 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		}
 
 		key := req.CacheKey(segIdx)
-		if contiguousArena != nil && contiguousLen > 0 {
+		if coalesced.arena != nil && coalesced.length > 0 {
 			putCtx := context.WithoutCancel(st.ctx)
-			if err := segcache.PutArenaSegment(putCtx, s.cache, key, contiguousArena, contiguousOffset, contiguousLen); err != nil {
+			if err := segcache.PutArenaSegment(putCtx, s.cache, key, coalesced.arena, coalesced.offset, coalesced.length); err != nil {
 				return err
 			}
 			s.mu.Lock()
 			s.notifyStreamLocked(st.streamKey)
 			s.mu.Unlock()
-		} else if len(completeBytes) > 0 {
+		} else if len(coalesced.buf) > 0 {
 			putCtx := context.WithoutCancel(st.ctx)
 			var err error
-			if assembled {
-				err = segcache.PutOwned(putCtx, s.cache, key, completeBytes)
+			if coalesced.assembled {
+				err = segcache.PutOwned(putCtx, s.cache, key, coalesced.buf)
 			} else {
 				// A single part still aliases the runner and live subscribers.
-				err = s.cache.Put(putCtx, key, completeBytes)
+				err = s.cache.Put(putCtx, key, coalesced.buf)
 			}
 			if err != nil {
 				return err

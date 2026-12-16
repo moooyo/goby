@@ -18,7 +18,11 @@
 #include <libavutil/pixfmt.h>
 #include <libavutil/rational.h>
 #include <libavutil/samplefmt.h>
+#ifdef GOBY_LIBAV_SWRESAMPLE
 #include <libswresample/swresample.h>
+#endif
+#ifdef GOBY_LIBAV_SWSCALE
 #include <libswscale/swscale.h>
+#endif
 
 #include "ffi_shims.h"

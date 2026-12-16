@@ -17,7 +17,6 @@ use crate::ffi;
 pub struct OutputSurfacePool {
     key: OutputPoolKey,
     capacity: usize,
-    next_slot: usize,
     hw_frames_ctx: Option<AvBufferRef>,
 }
 
@@ -26,7 +25,6 @@ impl fmt::Debug for OutputSurfacePool {
         f.debug_struct("OutputSurfacePool")
             .field("key", &self.key)
             .field("capacity", &self.capacity)
-            .field("next_slot", &self.next_slot)
             .field("has_hw_frames_ctx", &self.hw_frames_ctx.is_some())
             .finish()
     }
@@ -51,7 +49,6 @@ impl OutputSurfacePool {
         Ok(Self {
             key: OutputPoolKey::software(sw_format, width, height),
             capacity: capacity.max(1),
-            next_slot: 0,
             hw_frames_ctx: None,
         })
     }
@@ -93,7 +90,6 @@ impl OutputSurfacePool {
         let pool = Self {
             key: OutputPoolKey::vaapi(sw_format, width, height),
             capacity,
-            next_slot: 0,
             hw_frames_ctx: Some(frames_ctx),
         };
         pool.verify_frames_ctx()?;
@@ -137,7 +133,6 @@ impl OutputSurfacePool {
         let pool = Self {
             key: OutputPoolKey::cuda(sw_format, width, height),
             capacity,
-            next_slot: 0,
             hw_frames_ctx: Some(frames_ctx),
         };
         pool.verify_frames_ctx()?;
@@ -182,7 +177,6 @@ impl OutputSurfacePool {
         let pool = Self {
             key: OutputPoolKey::vulkan(sw_format, width, height),
             capacity,
-            next_slot: 0,
             hw_frames_ctx: Some(frames_ctx),
         };
         pool.verify_frames_ctx()?;
@@ -313,18 +307,11 @@ impl OutputSurfacePool {
         Ok(())
     }
 
-    pub fn acquire_slot_index(&mut self) -> usize {
-        let idx = self.next_slot % self.capacity;
-        self.next_slot = (idx + 1) % self.capacity;
-        idx
-    }
-
     /// Allocates a fresh output `AvFrame` from the typed `AVHWFramesContext`
-    /// pool (for VA-API/CUDA) or a standard aligned software buffer (for
+    /// pool (for VA-API/CUDA/Vulkan) or a standard aligned software buffer (for
     /// software), verifying the resulting frame matches `self.key`.
     pub fn alloc_frame(&mut self) -> Result<AvFrame, String> {
         self.verify_frames_ctx()?;
-        let _ = self.acquire_slot_index();
         let mut frame = AvFrame::alloc().ok_or_else(|| "av_frame_alloc failed".to_string())?;
         if let Some(ref frames_ctx) = self.hw_frames_ctx {
             let rc = unsafe {

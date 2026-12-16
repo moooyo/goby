@@ -171,6 +171,131 @@ type MediaFrameConsumeOptions struct {
 	RequireEOS  bool // when true, raw io.EOF before TypeEOS returns io.ErrUnexpectedEOF
 }
 
+// arenaRangeCoalescer merges sequential CMAF parts into a single zero-copy
+// contiguous byte range inside one ArenaFile whenever possible, falling back
+// cleanly to an owned byte slice only when parts are non-contiguous, inline,
+// or explicitly materialized (e.g. small init.mp4 segments).
+type arenaRangeCoalescer struct {
+	arena     *segcache.ArenaFile
+	offset    int64
+	length    int64
+	buf       []byte
+	count     int
+	assembled bool // true when buf is freshly allocated/owned (safe for PutOwned)
+}
+
+func (c *arenaRangeCoalescer) empty() bool {
+	return c.count == 0
+}
+
+func (c *arenaRangeCoalescer) reset() {
+	c.arena = nil
+	c.offset = 0
+	c.length = 0
+	c.buf = nil
+	c.count = 0
+	c.assembled = false
+}
+
+func (c *arenaRangeCoalescer) add(arena *segcache.ArenaFile, offset, length int64, data []byte, sizeHint int) error {
+	if arena != nil {
+		if length <= 0 {
+			return nil
+		}
+	} else if len(data) == 0 {
+		return nil
+	}
+
+	if c.count == 0 {
+		if arena != nil {
+			c.arena = arena
+			c.offset = offset
+			c.length = length
+		} else {
+			c.buf = data
+		}
+		c.count = 1
+		return nil
+	}
+
+	if c.arena != nil && len(c.buf) == 0 && arena == c.arena && offset == c.offset+c.length {
+		c.length += length
+		c.count++
+		return nil
+	}
+
+	// Non-contiguous or mixed inline/arena: materialize into an owned byte slice.
+	if c.arena != nil && len(c.buf) == 0 {
+		raw, err := c.arena.ReadRange(c.offset, c.length)
+		if err != nil {
+			return err
+		}
+		if capHint := max(sizeHint, int(c.length)+int(length)+len(data)); cap(raw) < capHint {
+			grown := make([]byte, len(raw), capHint)
+			copy(grown, raw)
+			raw = grown
+		}
+		c.buf = raw
+		c.arena = nil
+		c.offset = 0
+		c.length = 0
+		c.assembled = true
+	} else if !c.assembled {
+		capHint := max(sizeHint, len(c.buf)+int(length)+len(data))
+		owned := make([]byte, len(c.buf), capHint)
+		copy(owned, c.buf)
+		c.buf = owned
+		c.assembled = true
+	}
+
+	if arena != nil {
+		raw, err := arena.ReadRange(offset, length)
+		if err != nil {
+			return err
+		}
+		c.buf = append(c.buf, raw...)
+	} else {
+		c.buf = append(c.buf, data...)
+	}
+	c.count++
+	return nil
+}
+
+// materializeIfAtMost copies a small contiguous ArenaFile range out into an
+// owned byte slice so tiny init.mp4 payloads never pin multi-segment memfds.
+func (c *arenaRangeCoalescer) materializeIfAtMost(maxBytes int64) error {
+	if c.arena == nil || c.length <= 0 || c.length > maxBytes {
+		return nil
+	}
+	raw, err := c.arena.ReadRange(c.offset, c.length)
+	if err != nil {
+		return err
+	}
+	c.buf = raw
+	c.arena = nil
+	c.offset = 0
+	c.length = 0
+	c.assembled = true
+	return nil
+}
+
+func (c *arenaRangeCoalescer) streamPart(hdr mediaframe.Header) StreamPart {
+	if c.arena != nil && len(c.buf) == 0 {
+		hdr.PayloadLen = uint32(c.length)
+		return StreamPart{
+			Header: hdr,
+			Arena:  c.arena,
+			Offset: c.offset,
+			Length: c.length,
+		}
+	}
+	hdr.PayloadLen = uint32(len(c.buf))
+	return StreamPart{
+		Header: hdr,
+		Data:   c.buf,
+	}
+}
+
 // ConsumeMediaFrameArenaParts consumes a structured 32-byte mediaframe.v1 stream
 // supporting both inline payloads (FlagArenaOffset == 0) and zero-copy shared
 // Arena FD offset descriptors (FlagArenaOffset != 0). When opts.Chunked is false
@@ -187,22 +312,16 @@ func ConsumeMediaFrameArenaParts(
 	openSeg := -1
 	lastFinalizedSeg := -1
 	var (
-		accSeg    int = -1
-		accHdr    mediaframe.Header
-		accDurUS  uint64
-		accBuf    []byte
-		accArena  *segcache.ArenaFile
-		accOffset int64
-		accLen    int64
+		accSeg   int = -1
+		accHdr   mediaframe.Header
+		accDurUS uint64
+		acc      arenaRangeCoalescer
 	)
 	hasAccum := func() bool {
-		return len(accBuf) > 0 || (accArena != nil && accLen > 0)
+		return !acc.empty()
 	}
 	resetAccum := func() {
-		accBuf = nil
-		accArena = nil
-		accOffset = 0
-		accLen = 0
+		acc.reset()
 		accSeg = -1
 		accDurUS = 0
 	}
@@ -218,23 +337,7 @@ func ConsumeMediaFrameArenaParts(
 			accHdr.DurationUS = uint32(accDurUS)
 		}
 		seg := accSeg
-		hdr := accHdr
-		var outPart StreamPart
-		if accArena != nil && len(accBuf) == 0 {
-			hdr.PayloadLen = uint32(accLen)
-			outPart = StreamPart{
-				Header: hdr,
-				Arena:  accArena,
-				Offset: accOffset,
-				Length: accLen,
-			}
-		} else {
-			hdr.PayloadLen = uint32(len(accBuf))
-			outPart = StreamPart{
-				Header: hdr,
-				Data:   accBuf,
-			}
-		}
+		outPart := acc.streamPart(accHdr)
 		resetAccum()
 		return emit(seg, outPart, true)
 	}
@@ -244,31 +347,9 @@ func ConsumeMediaFrameArenaParts(
 			accHdr = part.Header
 			accHdr.PartIndex = 0
 			accDurUS = 0
-			if part.Arena != nil {
-				accArena = part.Arena
-				accOffset = part.Offset
-				accLen = part.Length
-			} else {
-				accBuf = append(accBuf, part.Data...)
-			}
-		} else if accArena != nil && len(accBuf) == 0 && part.Arena == accArena && part.Offset == accOffset+accLen {
-			accLen += part.Length
-		} else {
-			if accArena != nil && len(accBuf) == 0 {
-				raw, rerr := accArena.ReadRange(accOffset, accLen)
-				if rerr != nil {
-					return rerr
-				}
-				accBuf = raw
-				accArena = nil
-				accOffset = 0
-				accLen = 0
-			}
-			raw, rerr := part.Bytes()
-			if rerr != nil {
-				return rerr
-			}
-			accBuf = append(accBuf, raw...)
+		}
+		if err := acc.add(part.Arena, part.Offset, part.Length, part.Data, 0); err != nil {
+			return err
 		}
 		accDurUS += uint64(part.Header.DurationUS)
 		accHdr.Flags |= part.Header.Flags & (mediaframe.FlagVideo | mediaframe.FlagAudio | mediaframe.FlagDiscont)

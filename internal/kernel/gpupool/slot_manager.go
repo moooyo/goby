@@ -1,13 +1,14 @@
 package gpupool
 
 import (
+	"container/list"
 	"context"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 )
 
 // SeekHandoff reserves direct ownership transfer of the warm resident helper
@@ -25,10 +26,10 @@ type SeekHandoff struct {
 	done      atomic.Bool
 }
 
-// ReserveSeekHandoff pins the currently busy single-slot helper serving
+// ReserveSeekHandoff pins the currently busy stateful helper slot serving
 // streamKey so that when its active job finishes or cancels, ownership transfers
-// directly into the returned SeekHandoff. Returns nil if no matching busy
-// single-slot helper is active or if another handoff is already reserved.
+// directly into the returned SeekHandoff. Works for both single-slot video
+// helpers and the stateful audio slot inside multiplexed CPU helpers.
 func (p *Pool) ReserveSeekHandoff(streamKey string) *SeekHandoff {
 	if p == nil || streamKey == "" || p.isClosed() {
 		return nil
@@ -37,11 +38,11 @@ func (p *Pool) ReserveSeekHandoff(streamKey string) *SeekHandoff {
 	p.idleMu.Lock()
 	defer p.idleMu.Unlock()
 	for _, h := range helpers {
-		if h == nil || h.maxSlots > 1 || h.activeStreamKey != streamKey || h.handoffCh != nil {
+		if h == nil || h.activeStreamKey != streamKey || h.handoffCh != nil {
 			continue
 		}
 		h.stateMu.Lock()
-		eligible := !h.retired && h.inFlight == 1
+		eligible := !h.retired && h.statefulBusy
 		h.stateMu.Unlock()
 		if !eligible {
 			continue
@@ -102,7 +103,7 @@ func (sh *SeekHandoff) detachOrRelease() {
 	// releaseHelper already took ownership of sh.ch and either delivered sh.helper
 	// or closed sh.ch on retirement. Drain and return it so no helper leaks.
 	if h, ok := <-sh.ch; ok && h != nil {
-		sh.pool.releaseHelper(h, false)
+		sh.pool.releaseHelper(h, slotLease{lane: helperwire.LaneInteractive, stateful: true}, false)
 	}
 }
 
@@ -114,39 +115,58 @@ func (p *Pool) PoolSize() int {
 	return p.cfg.PoolSize
 }
 
-// HasWarmStream reports whether an idle warm helper in this pool currently
-// retains a cached StreamSession pinned to streamKey.
+// publishWarmKeysLocked publishes an immutable snapshot of warm stream keys
+// currently pinned on helpers in p.idleList so HasWarmStream and WarmStreamKeys
+// are 100% lock-free (eliminating Scheduler.mu -> Pool.idleMu lock nesting).
+// Caller must hold p.idleMu.
+func (p *Pool) publishWarmKeysLocked() {
+	if len(p.idleList) == 0 {
+		p.warmKeys.Store(nil)
+		return
+	}
+	keys := make([]string, 0, len(p.idleList))
+	for i := len(p.idleList) - 1; i >= 0; i-- {
+		if k := p.idleList[i].lastStreamKey; k != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		p.warmKeys.Store(nil)
+		return
+	}
+	p.warmKeys.Store(&keys)
+}
+
+// HasWarmStream reports (lock-free) whether an idle warm helper in this pool
+// currently retains a cached StreamSession pinned to streamKey.
 func (p *Pool) HasWarmStream(streamKey string) bool {
 	if p == nil || streamKey == "" {
 		return false
 	}
-	p.idleMu.Lock()
-	defer p.idleMu.Unlock()
-	for _, h := range p.idleList {
-		if h.lastStreamKey == streamKey {
+	ptr := p.warmKeys.Load()
+	if ptr == nil {
+		return false
+	}
+	for _, k := range *ptr {
+		if k == streamKey {
 			return true
 		}
 	}
 	return false
 }
 
-// WarmStreamKeys returns the stream keys currently pinned on idle warm helpers
-// in this pool (most recently used first).
+// WarmStreamKeys returns (lock-free) the stream keys currently pinned on idle
+// warm helpers in this pool (most recently used first).
 func (p *Pool) WarmStreamKeys() []string {
 	if p == nil {
 		return nil
 	}
-	p.idleMu.Lock()
-	defer p.idleMu.Unlock()
-	if len(p.idleList) == 0 {
+	ptr := p.warmKeys.Load()
+	if ptr == nil || len(*ptr) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(p.idleList))
-	for i := len(p.idleList) - 1; i >= 0; i-- {
-		if k := p.idleList[i].lastStreamKey; k != "" {
-			out = append(out, k)
-		}
-	}
+	out := make([]string, len(*ptr))
+	copy(out, *ptr)
 	return out
 }
 
@@ -157,58 +177,194 @@ func (h *warmHelper) slotLimit() int {
 	return h.maxSlots
 }
 
-func (p *Pool) claimHelperForStreamLocked(h *warmHelper, streamKey string, exactHit bool) {
-	if streamKey != "" {
-		if exactHit {
-			p.sessionHits.Add(1)
-		} else {
-			p.sessionMisses.Add(1)
-		}
+func (h *warmHelper) canAcceptLocked(stateful bool) bool {
+	if h.retired {
+		return false
 	}
-	h.activeStreamKey = streamKey
+	if h.slotLimit() <= 1 {
+		return h.inFlight == 0
+	}
+	if stateful {
+		return !h.statefulBusy
+	}
+	return h.statelessInFlight < h.slotLimit()
 }
 
-// handoffHelperLocked delivers a warm or newly spawned helper directly to a
-// queued waiter (preferring an exact streamKey affinity match, else FIFO head)
-// without broadcast wakeups or re-locking. Caller must hold p.idleMu.
-func (p *Pool) handoffHelperLocked(h *warmHelper) bool {
-	front := p.waiters.Front()
+func (h *warmHelper) hasAnyCapacityLocked() bool {
+	if h.retired {
+		return false
+	}
+	if h.slotLimit() <= 1 {
+		return h.inFlight == 0
+	}
+	return !h.statefulBusy || h.statelessInFlight < h.slotLimit()
+}
+
+func (h *warmHelper) claimSlotLocked(stateful bool) {
+	if stateful {
+		h.statefulBusy = true
+	} else {
+		h.statelessInFlight++
+	}
+	h.inFlight++
+}
+
+func (h *warmHelper) releaseSlotLocked(stateful bool) {
+	if stateful {
+		h.statefulBusy = false
+	} else if h.statelessInFlight > 0 {
+		h.statelessInFlight--
+	}
+	if h.inFlight > 0 {
+		h.inFlight--
+	}
+}
+
+func (p *Pool) isBackgroundLane(lane string) bool {
+	return lane == helperwire.LaneBackground
+}
+
+func (p *Pool) canAdmitBackgroundLocked() bool {
+	return p.cfg.BackgroundMaxConcurrent <= 0 || p.bgBusy < p.cfg.BackgroundMaxConcurrent
+}
+
+func (p *Pool) claimHelperForStreamLocked(h *warmHelper, lease slotLease, streamKey string, exactHit bool) {
+	if lease.stateful {
+		if streamKey != "" {
+			if exactHit {
+				p.sessionHits.Add(1)
+			} else {
+				p.sessionMisses.Add(1)
+			}
+		}
+		h.activeStreamKey = streamKey
+	}
+	if p.isBackgroundLane(lease.lane) {
+		p.bgBusy++
+		p.bgBusyAtomic.Store(int64(p.bgBusy))
+	}
+}
+
+func (p *Pool) removeFromIdleLocked(idx int) {
+	h := p.idleList[idx]
+	copy(p.idleList[idx:], p.idleList[idx+1:])
+	p.idleList[len(p.idleList)-1] = nil
+	p.idleList = p.idleList[:len(p.idleList)-1]
+	h.inIdleList = false
+	p.publishWarmKeysLocked()
+}
+
+func (p *Pool) removeHelperFromIdleLocked(h *warmHelper) {
+	if !h.inIdleList {
+		return
+	}
+	for i, item := range p.idleList {
+		if item == h {
+			p.removeFromIdleLocked(i)
+			return
+		}
+	}
+	h.inIdleList = false
+}
+
+// handoffFromQueueLocked tries to hand h directly to an eligible waiter in q
+// (preferring an exact warm streamKey match for stateful jobs, else FIFO head).
+// Caller must hold p.idleMu.
+func (p *Pool) handoffFromQueueLocked(h *warmHelper, q *list.List) bool {
+	front := q.Front()
 	if front == nil {
 		return false
 	}
-	chosen := front
+	h.stateMu.Lock()
+	canStateful := h.canAcceptLocked(true)
+	canStateless := h.canAcceptLocked(false)
+	h.stateMu.Unlock()
+	if !canStateful && !canStateless {
+		return false
+	}
+
+	var chosen *list.Element
 	exactHit := false
-	if h.lastStreamKey != "" {
+	if canStateful && h.lastStreamKey != "" {
 		for e := front; e != nil; e = e.Next() {
 			w := e.Value.(*poolWaiter)
-			if w.streamKey == h.lastStreamKey {
+			if w.lease.stateful && w.streamKey == h.lastStreamKey {
 				chosen = e
 				exactHit = true
 				break
 			}
 		}
 	}
+	if chosen == nil {
+		for e := front; e != nil; e = e.Next() {
+			w := e.Value.(*poolWaiter)
+			if (w.lease.stateful && canStateful) || (!w.lease.stateful && canStateless) {
+				chosen = e
+				break
+			}
+		}
+	}
+	if chosen == nil {
+		return false
+	}
+
 	w := chosen.Value.(*poolWaiter)
-	p.waiters.Remove(chosen)
+	q.Remove(chosen)
 	w.elem = nil
 	w.granted = true
 	p.waiting.Add(-1)
 
 	h.stateMu.Lock()
-	if h.retired || h.inFlight >= h.slotLimit() {
+	if !h.canAcceptLocked(w.lease.stateful) {
 		h.stateMu.Unlock()
 		w.granted = false
-		w.elem = p.waiters.PushFront(w)
+		w.elem = q.PushFront(w)
 		p.waiting.Add(1)
 		return false
 	}
-	h.inFlight++
+	h.claimSlotLocked(w.lease.stateful)
+	stillHasCap := h.hasAnyCapacityLocked()
 	h.stateMu.Unlock()
 
-	p.claimHelperForStreamLocked(h, w.streamKey, exactHit)
+	if !stillHasCap {
+		p.removeHelperFromIdleLocked(h)
+	}
+	p.claimHelperForStreamLocked(h, w.lease, w.streamKey, exactHit)
 	p.busy.Add(1)
 	w.grantCh <- h
 	return true
+}
+
+// handoffHelperLocked delivers a warm or newly spawned helper directly to a
+// queued waiter: interactive/audio waiters ALWAYS strictly precede background
+// waiters, and background waiters respect BackgroundMaxConcurrent.
+// Caller must hold p.idleMu.
+func (p *Pool) handoffHelperLocked(h *warmHelper) bool {
+	if p.handoffFromQueueLocked(h, &p.interactiveWaiters) {
+		return true
+	}
+	if p.canAdmitBackgroundLocked() && p.handoffFromQueueLocked(h, &p.bgWaiters) {
+		return true
+	}
+	return false
+}
+
+// drainBgWaitersFromIdleLocked wakes queued background waiters when a
+// BackgroundMaxConcurrent permit opens up while another helper is already idle.
+// Caller must hold p.idleMu.
+func (p *Pool) drainBgWaitersFromIdleLocked() {
+	for p.bgWaiters.Len() > 0 && p.canAdmitBackgroundLocked() && len(p.idleList) > 0 {
+		progressed := false
+		for i := 0; i < len(p.idleList); i++ {
+			if p.handoffFromQueueLocked(p.idleList[i], &p.bgWaiters) {
+				progressed = true
+				break
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
 }
 
 // pushIdleLocked ensures h is present in p.idleList when it has available
@@ -219,65 +375,106 @@ func (p *Pool) pushIdleLocked(h *warmHelper) {
 	}
 	h.inIdleList = true
 	p.idleList = append(p.idleList, h)
+	p.publishWarmKeysLocked()
 }
 
-// popIdleLocked selects an idle/available helper under p.idleMu:
-//  1. Exact streamKey affinity match (highest priority — hits warm StreamSession).
-//  2. Prefers a cold helper (lastStreamKey == "") first, then falls back to the
-//     least-recently-used (index 0) helper so active users' warm sessions stay pinned.
-func (p *Pool) popIdleLocked(streamKey string) (*warmHelper, bool) {
+// popIdleLocked selects an available helper under p.idleMu for (lease, streamKey):
+//   - Stateful jobs prefer exact streamKey affinity, then cold helper, then LRU.
+//   - Stateless jobs prefer the helper with lowest statelessInFlight to spread CPU load.
+func (p *Pool) popIdleLocked(lease slotLease, streamKey string) (*warmHelper, bool) {
 	if len(p.idleList) == 0 {
 		return nil, false
 	}
+	if p.isBackgroundLane(lease.lane) && !p.canAdmitBackgroundLocked() {
+		return nil, false
+	}
+
 	pickIdx := -1
 	exactHit := false
-	if streamKey != "" {
-		for i := len(p.idleList) - 1; i >= 0; i-- {
-			if p.idleList[i].lastStreamKey == streamKey {
+	if lease.stateful {
+		if streamKey != "" {
+			for i := len(p.idleList) - 1; i >= 0; i-- {
+				h := p.idleList[i]
+				if h.lastStreamKey != streamKey {
+					continue
+				}
+				h.stateMu.Lock()
+				ok := h.canAcceptLocked(true)
+				h.stateMu.Unlock()
+				if ok {
+					pickIdx = i
+					exactHit = true
+					break
+				}
+			}
+		}
+		if pickIdx < 0 {
+			for i, h := range p.idleList {
+				if h.lastStreamKey != "" {
+					continue
+				}
+				h.stateMu.Lock()
+				ok := h.canAcceptLocked(true)
+				h.stateMu.Unlock()
+				if ok {
+					pickIdx = i
+					break
+				}
+			}
+		}
+		if pickIdx < 0 {
+			for i, h := range p.idleList {
+				h.stateMu.Lock()
+				ok := h.canAcceptLocked(true)
+				h.stateMu.Unlock()
+				if ok {
+					pickIdx = i
+					break
+				}
+			}
+		}
+	} else {
+		bestLoad := int(^uint(0) >> 1)
+		for i, h := range p.idleList {
+			h.stateMu.Lock()
+			ok := h.canAcceptLocked(false)
+			load := h.statelessInFlight
+			h.stateMu.Unlock()
+			if ok && load < bestLoad {
+				bestLoad = load
 				pickIdx = i
-				exactHit = true
-				break
+				if load == 0 {
+					break
+				}
 			}
 		}
 	}
 	if pickIdx < 0 {
-		for i, h := range p.idleList {
-			if h.lastStreamKey == "" {
-				pickIdx = i
-				break
-			}
-		}
-		if pickIdx < 0 {
-			pickIdx = 0 // LRU eviction
-		}
+		return nil, false
 	}
 
 	h := p.idleList[pickIdx]
 	h.stateMu.Lock()
-	if h.retired || h.inFlight >= h.slotLimit() {
+	if !h.canAcceptLocked(lease.stateful) {
+		noCap := !h.hasAnyCapacityLocked()
 		h.stateMu.Unlock()
-		copy(p.idleList[pickIdx:], p.idleList[pickIdx+1:])
-		p.idleList[len(p.idleList)-1] = nil
-		p.idleList = p.idleList[:len(p.idleList)-1]
-		h.inIdleList = false
+		if noCap {
+			p.removeFromIdleLocked(pickIdx)
+		}
 		return nil, false
 	}
-	h.inFlight++
-	stillHasCap := h.inFlight < h.slotLimit()
+	h.claimSlotLocked(lease.stateful)
+	stillHasCap := h.hasAnyCapacityLocked()
 	h.stateMu.Unlock()
 
 	if !stillHasCap {
-		copy(p.idleList[pickIdx:], p.idleList[pickIdx+1:])
-		p.idleList[len(p.idleList)-1] = nil
-		p.idleList = p.idleList[:len(p.idleList)-1]
-		h.inIdleList = false
+		p.removeFromIdleLocked(pickIdx)
 	}
-
-	p.claimHelperForStreamLocked(h, streamKey, exactHit)
+	p.claimHelperForStreamLocked(h, lease, streamKey, exactHit)
 	return h, true
 }
 
-func (p *Pool) acquireHelperForStream(ctx context.Context, streamKey string) (*warmHelper, error) {
+func (p *Pool) acquireHelper(ctx context.Context, lease slotLease, streamKey string) (*warmHelper, error) {
 	if p.cfg.HelperBin == "" || p.isClosed() {
 		return nil, ErrHelperUnavailable
 	}
@@ -287,19 +484,28 @@ func (p *Pool) acquireHelperForStream(ctx context.Context, streamKey string) (*w
 		wait = defaultAcquireWait
 	}
 
+	isBg := p.isBackgroundLane(lease.lane)
 	p.idleMu.Lock()
-	for len(p.idleList) > 0 {
-		if h, ok := p.popIdleLocked(streamKey); ok {
+	// Background jobs never barge ahead of queued interactive waiters.
+	canFastPop := !isBg || (p.interactiveWaiters.Len() == 0 && p.canAdmitBackgroundLocked())
+	if canFastPop {
+		if h, ok := p.popIdleLocked(lease, streamKey); ok {
 			p.idleMu.Unlock()
 			p.busy.Add(1)
 			return h, nil
 		}
 	}
+
+	q := &p.interactiveWaiters
+	if isBg {
+		q = &p.bgWaiters
+	}
 	w := &poolWaiter{
 		streamKey: streamKey,
+		lease:     lease,
 		grantCh:   make(chan *warmHelper, 1),
 	}
-	w.elem = p.waiters.PushBack(w)
+	w.elem = q.PushBack(w)
 	p.waiting.Add(1)
 	p.idleMu.Unlock()
 
@@ -316,12 +522,12 @@ func (p *Pool) acquireHelperForStream(ctx context.Context, streamKey string) (*w
 			p.idleMu.Unlock()
 			// A helper was handed off concurrently; return it cleanly so none leaks.
 			if h := <-w.grantCh; h != nil {
-				p.releaseHelper(h, false)
+				p.releaseHelper(h, w.lease, false)
 			}
 			return
 		}
 		if w.elem != nil {
-			p.waiters.Remove(w.elem)
+			q.Remove(w.elem)
 			w.elem = nil
 		}
 		p.waiting.Add(-1)
@@ -348,8 +554,9 @@ func (p *Pool) acquireHelperForStream(ctx context.Context, streamKey string) (*w
 	}
 }
 
-func (p *Pool) releaseHelper(h *warmHelper, countJob bool) {
+func (p *Pool) releaseHelper(h *warmHelper, lease slotLease, countJob bool) {
 	closed := p.isClosed()
+	isBg := p.isBackgroundLane(lease.lane)
 
 	p.idleMu.Lock()
 	h.stateMu.Lock()
@@ -360,10 +567,10 @@ func (p *Pool) releaseHelper(h *warmHelper, countJob bool) {
 	shouldRetire := closed || h.retired || h.jobsServed >= p.cfg.MaxJobsPerHelper
 
 	// Fast pinned-helper seek handoff: when a same-session seek reserved this
-	// exact warm single-slot helper, keep h.inFlight == 1 and p.busy unchanged
+	// exact warm stateful slot, keep statefulBusy == true and p.busy unchanged
 	// and transfer ownership straight into h.handoffCh without touching idleList
 	// or unrelated waiters.
-	if !shouldRetire && h.slotLimit() == 1 && h.handoffCh != nil {
+	if !shouldRetire && lease.stateful && h.handoffCh != nil {
 		ch := h.handoffCh
 		targetKey := h.handoffStreamKey
 		h.handoffCh = nil
@@ -372,25 +579,31 @@ func (p *Pool) releaseHelper(h *warmHelper, countJob bool) {
 		if targetKey != "" {
 			h.lastStreamKey = targetKey
 		}
-		p.claimHelperForStreamLocked(h, targetKey, true)
+		if isBg && p.bgBusy > 0 {
+			p.bgBusy--
+			p.bgBusyAtomic.Store(int64(p.bgBusy))
+		}
+		p.claimHelperForStreamLocked(h, slotLease{lane: helperwire.LaneInteractive, stateful: true}, targetKey, true)
 		ch <- h
 		p.idleMu.Unlock()
 		return
 	}
 
 	var failedHandoff chan *warmHelper
-	if h.handoffCh != nil {
+	if lease.stateful && h.handoffCh != nil {
 		failedHandoff = h.handoffCh
 		h.handoffCh = nil
 		h.handoffStreamKey = ""
 	}
 
-	if h.inFlight > 0 {
-		h.inFlight--
-	}
+	h.releaseSlotLocked(lease.stateful)
 	p.busy.Add(-1)
+	if isBg && p.bgBusy > 0 {
+		p.bgBusy--
+		p.bgBusyAtomic.Store(int64(p.bgBusy))
+	}
 
-	if h.inFlight == 0 {
+	if lease.stateful && !h.statefulBusy {
 		if !closed && h.activeStreamKey != "" {
 			h.lastStreamKey = h.activeStreamKey
 		}
@@ -398,29 +611,28 @@ func (p *Pool) releaseHelper(h *warmHelper, countJob bool) {
 	}
 
 	if !shouldRetire {
+		hasCap := h.hasAnyCapacityLocked()
 		h.stateMu.Unlock()
 		if failedHandoff != nil {
 			close(failedHandoff)
 		}
-		if !p.handoffHelperLocked(h) {
+		for p.handoffHelperLocked(h) {
+		}
+		h.stateMu.Lock()
+		hasCap = h.hasAnyCapacityLocked()
+		h.stateMu.Unlock()
+		if hasCap {
 			p.pushIdleLocked(h)
+		}
+		if isBg {
+			p.drainBgWaitersFromIdleLocked()
 		}
 		p.idleMu.Unlock()
 		return
 	}
 
 	h.retired = true
-	if h.inIdleList {
-		for i, item := range p.idleList {
-			if item == h {
-				copy(p.idleList[i:], p.idleList[i+1:])
-				p.idleList[len(p.idleList)-1] = nil
-				p.idleList = p.idleList[:len(p.idleList)-1]
-				break
-			}
-		}
-		h.inIdleList = false
-	}
+	p.removeHelperFromIdleLocked(h)
 	needRespawn := !closed && !h.respawned
 	if needRespawn {
 		h.respawned = true
@@ -432,6 +644,9 @@ func (p *Pool) releaseHelper(h *warmHelper, countJob bool) {
 	h.stateMu.Unlock()
 	if failedHandoff != nil {
 		close(failedHandoff)
+	}
+	if isBg {
+		p.drainBgWaitersFromIdleLocked()
 	}
 	p.idleMu.Unlock()
 
@@ -455,9 +670,10 @@ func (p *Pool) releaseHelper(h *warmHelper, countJob bool) {
 	}
 }
 
-func (p *Pool) retireHelperAndRespawn(h *warmHelper) {
+func (p *Pool) retireHelperAndRespawn(h *warmHelper, lease slotLease) {
 	p.busy.Add(-1)
 	closed := p.isClosed()
+	isBg := p.isBackgroundLane(lease.lane)
 
 	p.idleMu.Lock()
 	var failedHandoff chan *warmHelper
@@ -466,22 +682,16 @@ func (p *Pool) retireHelperAndRespawn(h *warmHelper) {
 		h.handoffCh = nil
 		h.handoffStreamKey = ""
 	}
-	if h.inIdleList {
-		for i, item := range p.idleList {
-			if item == h {
-				copy(p.idleList[i:], p.idleList[i+1:])
-				p.idleList[len(p.idleList)-1] = nil
-				p.idleList = p.idleList[:len(p.idleList)-1]
-				break
-			}
-		}
-		h.inIdleList = false
+	p.removeHelperFromIdleLocked(h)
+	if lease.stateful {
+		h.activeStreamKey = ""
 	}
-	h.activeStreamKey = ""
+	if isBg && p.bgBusy > 0 {
+		p.bgBusy--
+		p.bgBusyAtomic.Store(int64(p.bgBusy))
+	}
 	h.stateMu.Lock()
-	if h.inFlight > 0 {
-		h.inFlight--
-	}
+	h.releaseSlotLocked(lease.stateful)
 	h.retired = true
 	needRespawn := !closed && !h.respawned
 	if needRespawn {
@@ -494,6 +704,9 @@ func (p *Pool) retireHelperAndRespawn(h *warmHelper) {
 	h.stateMu.Unlock()
 	if failedHandoff != nil {
 		close(failedHandoff)
+	}
+	if isBg {
+		p.drainBgWaitersFromIdleLocked()
 	}
 	p.idleMu.Unlock()
 
@@ -554,6 +767,21 @@ func (p *Pool) countActiveHelpersLocked() int {
 	return activeHelpers
 }
 
+func (p *Pool) demandWaiterCount() int {
+	p.idleMu.Lock()
+	defer p.idleMu.Unlock()
+	n := p.interactiveWaiters.Len()
+	bgW := p.bgWaiters.Len()
+	if bgW > 0 {
+		if p.cfg.BackgroundMaxConcurrent <= 0 {
+			n += bgW
+		} else if rem := p.cfg.BackgroundMaxConcurrent - p.bgBusy; rem > 0 {
+			n += min(bgW, rem)
+		}
+	}
+	return n
+}
+
 func (p *Pool) shouldRespawnLocked() bool {
 	if p.closed {
 		return false
@@ -570,6 +798,11 @@ func (p *Pool) shouldRespawnLocked() bool {
 }
 
 func (p *Pool) tryStartDemandSpawn() {
+	waiting := p.demandWaiterCount()
+	if waiting <= 0 {
+		return
+	}
+
 	p.mu.Lock()
 	if p.closed || !p.started {
 		p.mu.Unlock()
@@ -584,8 +817,7 @@ func (p *Pool) tryStartDemandSpawn() {
 		p.mu.Unlock()
 		return
 	}
-	waiting := int(p.waiting.Load())
-	if waiting <= 0 || p.spawning >= waiting {
+	if p.spawning >= waiting {
 		p.mu.Unlock()
 		return
 	}
@@ -618,6 +850,7 @@ func (p *Pool) tryStartDemandSpawn() {
 			"pid", h.pid,
 			"hw_backend", h.ready.HWBackend,
 			"hw_context_warm", h.ready.HWContextWarm,
+			"slab_bytes", h.ready.SlabBytes,
 		)
 	}()
 }
@@ -683,6 +916,9 @@ func (p *Pool) reapIdleHelpersOnce(now time.Time) {
 		p.idleList[i] = nil
 	}
 	p.idleList = p.idleList[:kept]
+	if len(toReap) > 0 {
+		p.publishWarmKeysLocked()
+	}
 	p.idleMu.Unlock()
 
 	for _, h := range toReap {
@@ -761,10 +997,12 @@ func (p *Pool) addHelper(h *warmHelper, decSpawning bool) bool {
 	p.idleMu.Lock()
 	added := false
 	if len(p.idleList) < p.cfg.PoolSize {
-		limit := h.slotLimit()
-		for h.inFlight < limit && p.handoffHelperLocked(h) {
+		for p.handoffHelperLocked(h) {
 		}
-		if h.inFlight < limit {
+		h.stateMu.Lock()
+		hasCap := h.hasAnyCapacityLocked()
+		h.stateMu.Unlock()
+		if hasCap {
 			p.pushIdleLocked(h)
 		}
 		added = true

@@ -6,7 +6,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-pub use goby_helper_wire::CancelState;
+pub use goby_helper_wire::{CancelState, JobInput, SlabSlice};
 use goby_helper_wire::JobResult;
 
 /// File identity fingerprint so a cached `AvFormatInput` is automatically
@@ -53,11 +53,40 @@ pub struct OpenInput<'a> {
     pub url: &'a str,
     pub format: &'a str,
     pub file: Option<File>,
+    pub slab: Option<SlabSlice>,
 }
 
 impl<'a> OpenInput<'a> {
     pub fn new(url: &'a str, format: &'a str, file: Option<File>) -> Self {
-        Self { url, format, file }
+        Self {
+            url,
+            format,
+            file,
+            slab: None,
+        }
+    }
+
+    pub fn from_job_input(url: &'a str, format: &'a str, input: Option<JobInput>) -> Self {
+        match input {
+            Some(JobInput::File(file)) => Self {
+                url,
+                format,
+                file: Some(file),
+                slab: None,
+            },
+            Some(JobInput::Slab(slab)) => Self {
+                url,
+                format,
+                file: None,
+                slab: Some(slab),
+            },
+            None => Self {
+                url,
+                format,
+                file: None,
+                slab: None,
+            },
+        }
     }
 }
 
@@ -333,10 +362,12 @@ impl Drop for AvDict {
     }
 }
 
+#[cfg(feature = "swresample")]
 pub struct SwrCtx {
     ptr: *mut ffi::SwrContext,
 }
 
+#[cfg(feature = "swresample")]
 impl SwrCtx {
     pub fn from_raw(ptr: *mut ffi::SwrContext) -> Option<Self> {
         if ptr.is_null() {
@@ -351,6 +382,7 @@ impl SwrCtx {
     }
 }
 
+#[cfg(feature = "swresample")]
 impl Drop for SwrCtx {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
@@ -359,6 +391,7 @@ impl Drop for SwrCtx {
     }
 }
 
+#[cfg(feature = "swscale")]
 fn is_yuvj_pix_fmt(fmt: ffi::AVPixelFormat) -> bool {
     matches!(
         fmt,
@@ -370,6 +403,7 @@ fn is_yuvj_pix_fmt(fmt: ffi::AVPixelFormat) -> bool {
     )
 }
 
+#[cfg(feature = "swscale")]
 fn sws_cs_from_av_colorspace(cs: ffi::AVColorSpace) -> c_int {
     match cs {
         ffi::AVCOL_SPC_BT709 => ffi::SWS_CS_ITU709 as c_int,
@@ -382,11 +416,13 @@ fn sws_cs_from_av_colorspace(cs: ffi::AVColorSpace) -> c_int {
 
 /// RAII wrapper around `libswscale`'s `SwsContext` for direct SIMD scaling and
 /// pixel-format conversion without constructing an `AVFilterGraph`.
+#[cfg(feature = "swscale")]
 pub struct SwsScaler {
     ptr: *mut ffi::SwsContext,
     last_cs: Option<(*mut ffi::SwsContext, c_int, c_int, c_int, c_int)>,
 }
 
+#[cfg(feature = "swscale")]
 impl SwsScaler {
     pub fn new() -> Self {
         Self {
@@ -508,12 +544,14 @@ impl SwsScaler {
     }
 }
 
+#[cfg(feature = "swscale")]
 impl Default for SwsScaler {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "swscale")]
 impl Drop for SwsScaler {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
@@ -749,10 +787,67 @@ unsafe extern "C" fn file_seekable_avio_seek(
     new_pos
 }
 
+struct SlabAvioOpaque {
+    slab: SlabSlice,
+    pos: AtomicU64,
+    cancel: Arc<CancelState>,
+}
+
+unsafe extern "C" fn slab_avio_read(
+    opaque: *mut c_void,
+    dst: *mut u8,
+    buf_size: c_int,
+) -> c_int {
+    if buf_size <= 0 || opaque.is_null() || dst.is_null() {
+        return 0;
+    }
+    let st = &*(opaque as *const SlabAvioOpaque);
+    if st.cancel.is_canceled_or_shutdown() {
+        return av_err_exit();
+    }
+    let src = st.slab.as_slice();
+    let pos = st.pos.load(Ordering::Relaxed) as usize;
+    if pos >= src.len() {
+        return av_err_eof();
+    }
+    let n = (src.len() - pos).min(buf_size as usize);
+    ptr::copy_nonoverlapping(src.as_ptr().add(pos), dst, n);
+    st.pos.store((pos + n) as u64, Ordering::Relaxed);
+    n as c_int
+}
+
+unsafe extern "C" fn slab_avio_seek(
+    opaque: *mut c_void,
+    offset: i64,
+    whence: c_int,
+) -> i64 {
+    if opaque.is_null() {
+        return -1;
+    }
+    let st = &*(opaque as *const SlabAvioOpaque);
+    let size = st.slab.len() as i64;
+    if (whence & (ffi::AVSEEK_SIZE as c_int)) != 0 {
+        return size;
+    }
+    let base_whence = whence & !(ffi::AVSEEK_FORCE as c_int);
+    let new_pos: i64 = match base_whence {
+        0 => offset,
+        1 => (st.pos.load(Ordering::Relaxed) as i64).saturating_add(offset),
+        2 => size.saturating_add(offset),
+        _ => return -1,
+    };
+    if new_pos < 0 {
+        return -1;
+    }
+    st.pos.store(new_pos as u64, Ordering::Relaxed);
+    new_pos
+}
+
 #[allow(dead_code)]
 enum InputAvioOpaque {
     Pipe(Box<PipeInputAvioOpaque>),
     SeekableFile(Box<FileSeekableAvioOpaque>),
+    Slab(Box<SlabAvioOpaque>),
 }
 
 /// RAII wrapper around an opened input `AVFormatContext` and optional custom `AVIOContext`.
@@ -804,7 +899,54 @@ impl AvFormatInput {
         let mut read_opaque: Option<InputAvioOpaque> = None;
         let seekable: bool;
 
-        let err = if let Some(file) = input.file {
+        let err = if let Some(slab) = input.slab {
+            let io_buf = unsafe { ffi::av_malloc(AVIO_BUF_SIZE) as *mut u8 };
+            if io_buf.is_null() {
+                unsafe { ffi::avformat_free_context(fmt) };
+                return Err(JobResult::error(
+                    "oom",
+                    false,
+                    "failed to allocate input AVIO buffer",
+                ));
+            }
+            seekable = true;
+            let opaque = Box::new(SlabAvioOpaque {
+                slab,
+                pos: AtomicU64::new(0),
+                cancel: Arc::clone(cancel),
+            });
+            let opaque_ptr = (&*opaque as *const SlabAvioOpaque) as *mut c_void;
+            let pb = unsafe {
+                ffi::avio_alloc_context(
+                    io_buf,
+                    AVIO_BUF_SIZE as c_int,
+                    0,
+                    opaque_ptr,
+                    Some(slab_avio_read),
+                    None,
+                    Some(slab_avio_seek),
+                )
+            };
+            read_opaque = Some(InputAvioOpaque::Slab(opaque));
+            if pb.is_null() {
+                unsafe {
+                    ffi::av_free(io_buf as *mut c_void);
+                    ffi::avformat_free_context(fmt);
+                }
+                return Err(JobResult::error(
+                    "oom",
+                    false,
+                    "failed to allocate input AVIOContext",
+                ));
+            }
+            unsafe {
+                (*fmt).pb = pb;
+                (*fmt).flags |= ffi::AVFMT_FLAG_CUSTOM_IO as c_int;
+            }
+            pb_guard = AvIoCtx::from_raw(pb);
+
+            unsafe { ffi::avformat_open_input(&mut fmt, ptr::null(), ifmt, ptr::null_mut()) }
+        } else if let Some(file) = input.file {
             let io_buf = unsafe { ffi::av_malloc(AVIO_BUF_SIZE) as *mut u8 };
             if io_buf.is_null() {
                 unsafe { ffi::avformat_free_context(fmt) };

@@ -73,6 +73,7 @@ const (
 	FDRoleIn    = "in"
 	FDRoleOut   = "out"
 	FDRoleArena = "arena"
+	FDRoleSlab  = "slab"
 )
 
 var (
@@ -101,12 +102,20 @@ type Message struct {
 	HWDevice          string `json:"hw_device,omitempty"`
 	CacheDir          string `json:"cache_dir,omitempty"`
 	MaxConcurrentJobs int    `json:"max_concurrent_jobs,omitempty"`
+	SlabBytes         int    `json:"slab_bytes,omitempty"`
 
 	// Ready fields
 	PID           int      `json:"pid,omitempty"`
 	HWContextWarm bool     `json:"hw_context_warm,omitempty"`
 	LibavVersion  string   `json:"libav_version,omitempty"`
 	SupportedJobs []string `json:"supported_jobs,omitempty"`
+
+	// Resident memfd slab byte ranges (Run / Done)
+	SlabInOffset  int `json:"slab_in_offset,omitempty"`
+	SlabInLen     int `json:"slab_in_len,omitempty"`
+	SlabOutOffset int `json:"slab_out_offset,omitempty"`
+	SlabOutCap    int `json:"slab_out_cap,omitempty"`
+	SlabOutLen    int `json:"slab_out_len,omitempty"`
 
 	// Done / Err fields
 	JobID    string `json:"job_id,omitempty"`
@@ -127,6 +136,7 @@ type ReadyPayload struct {
 	LibavVersion      string   `json:"libav_version,omitempty"`
 	SupportedJobs     []string `json:"supported_jobs,omitempty"`
 	MaxConcurrentJobs int      `json:"max_concurrent_jobs,omitempty"`
+	SlabBytes         int      `json:"slab_bytes,omitempty"`
 }
 
 // SegmentWindow describes one variable-duration target segment boundary [StartMS, EndMS)
@@ -204,6 +214,7 @@ func (m Message) ReadyPayload() ReadyPayload {
 		LibavVersion:      m.LibavVersion,
 		SupportedJobs:     append([]string(nil), m.SupportedJobs...),
 		MaxConcurrentJobs: m.MaxConcurrentJobs,
+		SlabBytes:         m.SlabBytes,
 	}
 }
 
@@ -283,8 +294,17 @@ func (c *Conn) Close() error {
 	return c.uc.Close()
 }
 
+var seqpacketRecvPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, seqpacketChunkBytes)
+		return &b
+	},
+}
+
 // Send marshals msg to JSON and writes a framed control message with optional
-// SCM_RIGHTS file descriptors attached atomically to the 4-byte length header.
+// SCM_RIGHTS file descriptors attached atomically. Frames whose combined header
+// and JSON payload fit in <= 64 KiB are emitted in a single write/sendmsg
+// syscall; larger frames split into a 4-byte header followed by <= 64 KiB chunks.
 func (c *Conn) Send(msg any, fds ...*os.File) error {
 	if len(fds) > MaxControlFDs {
 		return fmt.Errorf("%w: %d > %d", ErrTooManyFDs, len(fds), MaxControlFDs)
@@ -300,9 +320,6 @@ func (c *Conn) Send(msg any, fds ...*os.File) error {
 		return fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, len(raw), MaxControlFrameBytes)
 	}
 
-	var hdr [FrameHeaderBytes]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(raw)))
-
 	var oob []byte
 	if len(fds) > 0 {
 		rawFDs := make([]int, len(fds))
@@ -317,6 +334,30 @@ func (c *Conn) Send(msg any, fds ...*os.File) error {
 
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+
+	if FrameHeaderBytes+len(raw) <= seqpacketChunkBytes {
+		frame := make([]byte, FrameHeaderBytes+len(raw))
+		binary.BigEndian.PutUint32(frame[:FrameHeaderBytes], uint32(len(raw)))
+		copy(frame[FrameHeaderBytes:], raw)
+		if len(oob) > 0 {
+			n, oobn, werr := c.uc.WriteMsgUnix(frame, oob, nil)
+			runtime.KeepAlive(fds)
+			if werr != nil {
+				return werr
+			}
+			if oobn != len(oob) {
+				return io.ErrShortWrite
+			}
+			if n < len(frame) {
+				return writeAll(c.uc, frame[n:])
+			}
+			return nil
+		}
+		return writeAll(c.uc, frame)
+	}
+
+	var hdr [FrameHeaderBytes]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(raw)))
 
 	if len(oob) > 0 {
 		n, oobn, werr := c.uc.WriteMsgUnix(hdr[:], oob, nil)
@@ -358,10 +399,21 @@ func (c *Conn) Send(msg any, fds ...*os.File) error {
 // descriptors. All received fds have FD_CLOEXEC set immediately and are closed
 // automatically if any framing or truncation error occurs.
 func (c *Conn) Recv() ([]byte, []*os.File, error) {
-	var hdr [FrameHeaderBytes]byte
-	oob := make([]byte, syscall.CmsgSpace(MaxControlFDs*4))
+	var (
+		hdrArr  [FrameHeaderBytes]byte
+		readBuf []byte
+		poolPtr *[]byte
+	)
+	if c.seqpacket {
+		poolPtr = seqpacketRecvPool.Get().(*[]byte)
+		readBuf = *poolPtr
+		defer seqpacketRecvPool.Put(poolPtr)
+	} else {
+		readBuf = hdrArr[:]
+	}
 
-	n, oobn, flags, _, err := c.uc.ReadMsgUnix(hdr[:], oob)
+	oob := make([]byte, syscall.CmsgSpace(MaxControlFDs*4))
+	n, oobn, flags, _, err := c.uc.ReadMsgUnix(readBuf, oob)
 
 	var fds []*os.File
 	closeFDs := func() {
@@ -421,13 +473,14 @@ func (c *Conn) Recv() ([]byte, []*os.File, error) {
 	}
 
 	if n < FrameHeaderBytes {
-		if _, rerr := io.ReadFull(c.uc, hdr[n:]); rerr != nil {
+		if _, rerr := io.ReadFull(c.uc, readBuf[n:FrameHeaderBytes]); rerr != nil {
 			closeFDs()
 			return nil, nil, rerr
 		}
+		n = FrameHeaderBytes
 	}
 
-	length := binary.BigEndian.Uint32(hdr[:])
+	length := binary.BigEndian.Uint32(readBuf[:FrameHeaderBytes])
 	if length == 0 {
 		closeFDs()
 		return nil, nil, fmt.Errorf("%w: zero-length control frame", ErrInvalidFrame)
@@ -437,10 +490,21 @@ func (c *Conn) Recv() ([]byte, []*os.File, error) {
 		return nil, nil, fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, length, MaxControlFrameBytes)
 	}
 
-	raw := make([]byte, length)
-	if _, rerr := io.ReadFull(c.uc, raw); rerr != nil {
+	gotPayload := n - FrameHeaderBytes
+	if gotPayload > int(length) {
 		closeFDs()
-		return nil, nil, rerr
+		return nil, nil, fmt.Errorf("%w: control packet payload %d exceeds declared length %d", ErrInvalidFrame, gotPayload, length)
+	}
+
+	raw := make([]byte, length)
+	if gotPayload > 0 {
+		copy(raw, readBuf[FrameHeaderBytes:n])
+	}
+	if gotPayload < int(length) {
+		if _, rerr := io.ReadFull(c.uc, raw[gotPayload:]); rerr != nil {
+			closeFDs()
+			return nil, nil, rerr
+		}
 	}
 	return raw, fds, nil
 }

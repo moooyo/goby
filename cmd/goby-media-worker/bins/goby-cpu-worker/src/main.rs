@@ -3,27 +3,28 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::value::RawValue;
+
 use goby_audio::{run_audio_cmaf, AudioSessionCache};
 use goby_cpu_jobs::{analyze_video, bif, detect_markers, extract_subs, imaging, probe};
 use goby_font_subset::{parse_subset_font_spec, run_subset_font};
 use goby_helper_wire::{
-    ignore_sigpipe, parse_transcode_spec, run_cpu_helper_main, CancelState, HelperHandler,
-    JobResult, ReadyInfo,
+    ignore_sigpipe, parse_transcode_spec, run_worker_main, CancelState, DispatchPolicy,
+    HelperHandler, JobInput, JobOutput, JobResult, ReadyInfo,
 };
 use goby_libav::{libav_version_string, set_log_level_warning};
 
 fn execute_stateless_job(
     kind: &str,
-    spec: serde_json::Value,
-    in_file: Option<File>,
-    out_file: Option<File>,
+    spec: Option<&RawValue>,
+    input: Option<JobInput>,
+    output: Option<&mut JobOutput>,
     _arena_file: Option<File>,
     cancel: &Arc<CancelState>,
 ) -> (String, JobResult, Option<serde_json::Value>) {
     match kind {
         "probe" => {
-            drop(out_file);
-            let spec: probe::ProbeSpec = match serde_json::from_value(spec) {
+            let spec = match probe::parse_probe_spec(spec) {
                 Ok(s) => s,
                 Err(e) => {
                     return (
@@ -38,7 +39,7 @@ fn execute_stateless_job(
                 }
             };
             let jid = spec.job_id.clone();
-            let (r, val) = probe::run_probe(&spec, in_file, cancel);
+            let (r, val) = probe::run_probe(&spec, input, cancel);
             (jid, r, val)
         }
         "extract_subs" => {
@@ -56,7 +57,7 @@ fn execute_stateless_job(
                     );
                 }
             };
-            let Some(out_file) = out_file else {
+            let Some(out_file) = output else {
                 return (
                     spec.job_id,
                     JobResult::error(
@@ -70,7 +71,7 @@ fn execute_stateless_job(
             let jid = spec.job_id.clone();
             (
                 jid,
-                extract_subs::run_extract_subs(&spec, in_file, out_file, cancel),
+                extract_subs::run_extract_subs(&spec, input, out_file, cancel),
                 None,
             )
         }
@@ -89,7 +90,7 @@ fn execute_stateless_job(
                     );
                 }
             };
-            let Some(out_file) = out_file else {
+            let Some(out_file) = output else {
                 return (
                     spec.job_id,
                     JobResult::error(
@@ -101,7 +102,7 @@ fn execute_stateless_job(
                 );
             };
             let jid = spec.job_id.clone();
-            (jid, bif::run_build_bif(&spec, in_file, out_file, cancel), None)
+            (jid, bif::run_build_bif(&spec, input, out_file, cancel), None)
         }
         "analyze_video" => {
             let spec = match analyze_video::parse_analyze_video_spec(spec) {
@@ -119,7 +120,7 @@ fn execute_stateless_job(
                 }
             };
             let jid = spec.job_id.clone();
-            let (r, val) = analyze_video::run_analyze_video(&spec, in_file, out_file, cancel);
+            let (r, val) = analyze_video::run_analyze_video(&spec, input, output, cancel);
             (jid, r, val)
         }
         "resize_image" => {
@@ -137,13 +138,13 @@ fn execute_stateless_job(
                     );
                 }
             };
-            let Some(out_file) = out_file else {
+            let Some(out_file) = output else {
                 return (
                     spec.job_id,
                     JobResult::error(
                         "invalid_request",
                         false,
-                        "resize_image job requires an attached 'out' fd",
+                        "resize_image job requires an attached 'out' fd or slab output",
                     ),
                     None,
                 );
@@ -151,12 +152,11 @@ fn execute_stateless_job(
             let jid = spec.job_id.clone();
             (
                 jid,
-                imaging::run_resize_image(&spec, in_file, out_file, cancel),
+                imaging::run_resize_image(&spec, input, out_file, cancel),
                 None,
             )
         }
         "detect_markers" => {
-            drop(out_file);
             let spec = match detect_markers::parse_detect_markers_spec(spec) {
                 Ok(s) => s,
                 Err(e) => {
@@ -172,7 +172,7 @@ fn execute_stateless_job(
                 }
             };
             let jid = spec.job_id.clone();
-            let (r, val) = detect_markers::run_detect_markers(&spec, in_file, cancel);
+            let (r, val) = detect_markers::run_detect_markers(&spec, input, cancel);
             (jid, r, val)
         }
         "subset_font" => {
@@ -190,19 +190,19 @@ fn execute_stateless_job(
                     );
                 }
             };
-            let Some(out_file) = out_file else {
+            let Some(out_file) = output else {
                 return (
                     spec.job_id,
                     JobResult::error(
                         "invalid_request",
                         true,
-                        "subset_font job requires an attached 'out' fd",
+                        "subset_font job requires an attached 'out' fd or slab output",
                     ),
                     None,
                 );
             };
             let jid = spec.job_id.clone();
-            let (r, val) = run_subset_font(&spec, in_file, out_file, cancel);
+            let (r, val) = run_subset_font(&spec, input, out_file, cancel);
             (jid, r, val)
         }
         other => (
@@ -225,9 +225,9 @@ impl HelperHandler for CpuHandler {
     fn execute(
         &mut self,
         kind: &str,
-        spec: serde_json::Value,
-        in_file: Option<File>,
-        out_file: Option<File>,
+        spec: Option<&RawValue>,
+        input: Option<JobInput>,
+        output: Option<&mut JobOutput>,
         arena_file: Option<File>,
         cancel: &Arc<CancelState>,
     ) -> (String, JobResult, Option<serde_json::Value>) {
@@ -246,17 +246,34 @@ impl HelperHandler for CpuHandler {
                     );
                 }
             };
-            let Some(out_file) = out_file else {
-                return (
-                    job.job_id,
-                    JobResult::error(
-                        "invalid_request",
-                        false,
-                        "transcode job requires an attached 'out' fd",
-                    ),
-                    None,
-                );
+            let out_file = match output {
+                Some(JobOutput::File(f)) => match f.try_clone() {
+                    Ok(cloned) => cloned,
+                    Err(e) => {
+                        return (
+                            job.job_id,
+                            JobResult::error(
+                                "io_error",
+                                false,
+                                format!("clone transcode out fd failed: {}", e),
+                            ),
+                            None,
+                        );
+                    }
+                },
+                _ => {
+                    return (
+                        job.job_id,
+                        JobResult::error(
+                            "invalid_request",
+                            false,
+                            "transcode job requires an attached 'out' fd",
+                        ),
+                        None,
+                    );
+                }
             };
+            let in_file = input.and_then(JobInput::into_file);
             let jid = job.job_id.clone();
             let res = match job.mode.as_str() {
                 "audio_cmaf" => {
@@ -270,7 +287,7 @@ impl HelperHandler for CpuHandler {
             };
             return (jid, res, None);
         }
-        execute_stateless_job(kind, spec, in_file, out_file, arena_file, cancel)
+        execute_stateless_job(kind, spec, input, output, arena_file, cancel)
     }
 
     fn on_idle(&mut self) {
@@ -286,10 +303,10 @@ fn main() -> ExitCode {
     ignore_sigpipe();
     set_log_level_warning();
 
-    run_cpu_helper_main(
+    run_worker_main(
         "goby-cpu-worker",
-        |hello| {
-            let ready = ReadyInfo {
+        DispatchPolicy::MultiplexedCpu {
+            build_ready: Box::new(|hello, slab_bytes| ReadyInfo {
                 hw_backend: "software".to_string(),
                 hw_device: String::new(),
                 hw_context_warm: false,
@@ -305,14 +322,12 @@ fn main() -> ExitCode {
                     "subset_font".to_string(),
                 ],
                 max_concurrent_jobs: hello.max_concurrent_jobs.clamp(1, 16),
-            };
-            (
-                CpuHandler {
-                    audio_cache: AudioSessionCache::new(),
-                },
-                ready,
-            )
+                slab_bytes,
+            }),
+            init_stateful: Box::new(|_hello| CpuHandler {
+                audio_cache: AudioSessionCache::new(),
+            }),
+            run_stateless: execute_stateless_job,
         },
-        execute_stateless_job,
     )
 }

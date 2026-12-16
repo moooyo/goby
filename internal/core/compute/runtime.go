@@ -31,22 +31,20 @@ type HelperRuntimeConfig struct {
 	Logger            *slog.Logger
 }
 
-// HelperRuntime holds the latency- and binary-isolated resident Rust worker pools:
-//   - VideoPool          (`goby-video-worker`, interactive): GPU/SW video-only window_cmaf
-//   - AudioCPUPool       (`goby-cpu-worker`, interactive): dedicated stateful audio_cmaf
-//   - InteractiveCPUPool (`goby-cpu-worker`, interactive): concurrent resize_image, subset_font
-//   - BackgroundCPUPool  (`goby-cpu-worker`, background):  concurrent probe, extract_subs, build_bif, analyze_video, detect_markers
+// HelperRuntime holds the binary-isolated resident Rust worker pools:
+//   - VideoPool (`goby-video-worker`, 1 Process = 1 Fault Domain): GPU/SW video-only window_cmaf
+//   - CPUPool   (`goby-cpu-worker`, lane-multiplexed + resident memfd slab IPC):
+//     - interactive/audio high-priority lane: stateful audio_cmaf + resize_image + subset_font
+//     - background low-priority lane (bounded concurrency): probe, extract_subs, build_bif, analyze_video, detect_markers
 type HelperRuntime struct {
-	HelperBin          string
-	VideoWorkerBin     string
-	CPUWorkerBin       string
-	LocalHW            hwspec.HardwareMatrix
-	LocalSWEncoders    []string
-	VideoPool          *gpupool.Pool
-	AudioCPUPool       *gpupool.Pool
-	InteractiveCPUPool *gpupool.Pool
-	BackgroundCPUPool  *gpupool.Pool
-	Runner             BackendRunner
+	HelperBin       string
+	VideoWorkerBin  string
+	CPUWorkerBin    string
+	LocalHW         hwspec.HardwareMatrix
+	LocalSWEncoders []string
+	VideoPool       *gpupool.Pool
+	CPUPool         *gpupool.Pool
+	Runner          BackendRunner
 
 	nodeID string
 	logger *slog.Logger
@@ -101,10 +99,8 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 	}
 
 	var (
-		videoPool          *gpupool.Pool
-		audioCPUPool       *gpupool.Pool
-		interactiveCPUPool *gpupool.Pool
-		backgroundCPUPool  *gpupool.Pool
+		videoPool *gpupool.Pool
+		cpuPool   *gpupool.Pool
 	)
 	if videoBin != "" || cpuBin != "" {
 		resolvedCacheDir, _, cacheErr := gpupool.PrepareGPUCacheEnv(cfg.GPUCacheDir)
@@ -136,6 +132,8 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 		}
 		swHW := hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}
 		cpuPoolSize := defaultCPUPoolSize()
+		bgMaxConcurrent := max(1, (cpuPoolSize*statelessConcurrency)/2)
+
 		videoPool = gpupool.New(gpupool.Config{
 			HelperBin:        videoBin,
 			HelperArgs:       workerArgs(videoBin, "gpu"),
@@ -149,22 +147,11 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 			Hardware:         localHW,
 			Logger:           cfg.Logger,
 		})
-		// Dedicated elastic CPU pool for stateful audio_cmaf (`1 Process = 1 Session`).
-		audioCPUPool = gpupool.New(gpupool.Config{
-			HelperBin:        cpuBin,
-			HelperArgs:       workerArgs(cpuBin, "cpu"),
-			Lane:             helperwire.LaneInteractive,
-			PoolSize:         cpuPoolSize,
-			MinWarmProcs:     0,
-			IdleReapTimeout:  60 * time.Second,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			AcquireWait:      3 * time.Second,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         swHW,
-			Logger:           cfg.Logger,
-		})
-		// Elastic interactive CPU pool for resize_image and subset_font.
-		interactiveCPUPool = gpupool.New(gpupool.Config{
+		// Unified lane-aware multiplexed CPU pool (`goby-cpu-worker`):
+		// serves stateful audio_cmaf, interactive resize_image/subset_font (high
+		// priority + resident memfd slab IPC), and bounded background media jobs
+		// (`BackgroundMaxConcurrent`) without background bursts starving live playback.
+		cpuPool = gpupool.New(gpupool.Config{
 			HelperBin:                  cpuBin,
 			HelperArgs:                 workerArgs(cpuBin, "cpu"),
 			Lane:                       helperwire.LaneInteractive,
@@ -173,21 +160,8 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 			IdleReapTimeout:            60 * time.Second,
 			MaxJobsPerHelper:           cfg.MaxJobsPerHelper,
 			MaxConcurrentJobsPerHelper: statelessConcurrency,
-			AcquireWait:                3 * time.Second,
-			CacheDir:                   resolvedCacheDir,
-			Hardware:                   swHW,
-			Logger:                     cfg.Logger,
-		})
-		// Background batch pool for probe, extract_subs, build_bif, analyze_video, detect_markers.
-		backgroundCPUPool = gpupool.New(gpupool.Config{
-			HelperBin:                  cpuBin,
-			HelperArgs:                 workerArgs(cpuBin, "cpu"),
-			Lane:                       helperwire.LaneBackground,
-			PoolSize:                   cpuPoolSize,
-			MinWarmProcs:               0,
-			IdleReapTimeout:            60 * time.Second,
-			MaxJobsPerHelper:           cfg.MaxJobsPerHelper,
-			MaxConcurrentJobsPerHelper: statelessConcurrency,
+			BackgroundMaxConcurrent:    bgMaxConcurrent,
+			EnableSlabIPC:              isSplitCPU,
 			AcquireWait:                3 * time.Second,
 			CacheDir:                   resolvedCacheDir,
 			Hardware:                   swHW,
@@ -199,25 +173,23 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 	if tcRunner == nil {
 		tcRunner = &HelperPoolRunner{
 			Pool:      videoPool,
-			AudioPool: audioCPUPool,
+			AudioPool: cpuPool,
 			Hardware:  localHW,
 			Now:       cfg.Now,
 		}
 	}
 
 	return &HelperRuntime{
-		HelperBin:          helperBin,
-		VideoWorkerBin:     videoBin,
-		CPUWorkerBin:       cpuBin,
-		LocalHW:            localHW,
-		LocalSWEncoders:    localSWEncoders,
-		VideoPool:          videoPool,
-		AudioCPUPool:       audioCPUPool,
-		InteractiveCPUPool: interactiveCPUPool,
-		BackgroundCPUPool:  backgroundCPUPool,
-		Runner:             tcRunner,
-		nodeID:             cfg.NodeID,
-		logger:             cfg.Logger,
+		HelperBin:       helperBin,
+		VideoWorkerBin:  videoBin,
+		CPUWorkerBin:    cpuBin,
+		LocalHW:         localHW,
+		LocalSWEncoders: localSWEncoders,
+		VideoPool:       videoPool,
+		CPUPool:         cpuPool,
+		Runner:          tcRunner,
+		nodeID:          cfg.NodeID,
+		logger:          cfg.Logger,
 	}
 }
 
@@ -269,9 +241,7 @@ func (rt *HelperRuntime) Start(ctx context.Context) {
 		startCancel()
 	}
 
-	rt.startElasticPool(ctx, rt.AudioCPUPool, "audio CPU")
-	rt.startElasticPool(ctx, rt.InteractiveCPUPool, "interactive CPU")
-	rt.startElasticPool(ctx, rt.BackgroundCPUPool, "background CPU")
+	rt.startElasticPool(ctx, rt.CPUPool, "multiplexed CPU")
 }
 
 // Close gracefully terminates all configured resident helper pools.
@@ -281,9 +251,7 @@ func (rt *HelperRuntime) Close(ctx context.Context) error {
 	}
 	var errs []error
 	for _, pool := range []*gpupool.Pool{
-		rt.BackgroundCPUPool,
-		rt.InteractiveCPUPool,
-		rt.AudioCPUPool,
+		rt.CPUPool,
 		rt.VideoPool,
 	} {
 		if pool != nil {

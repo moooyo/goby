@@ -1,13 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
-use std::fs::File;
 use std::io::{self, Write};
 use std::ptr;
 use std::sync::Arc;
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
-use goby_helper_wire::{deserialize_null_default, CancelState, JobResult, WireError};
+use goby_helper_wire::{
+    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobOutput, JobResult,
+    WireError,
+};
 use goby_libav::{
     av_err_eof, av_err_string, av_nopts, ffi, rational, to_cstring, AvFormatInput, AvPacket,
     OpenInput,
@@ -43,14 +46,8 @@ pub struct ExtractSubsSpec {
     pub extract_attachments: bool,
 }
 
-pub fn parse_extract_subs_spec(spec: serde_json::Value) -> Result<ExtractSubsSpec, WireError> {
-    if spec.is_null() {
-        return Err(WireError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty extract_subs spec",
-        )));
-    }
-    Ok(serde_json::from_value(spec)?)
+pub fn parse_extract_subs_spec(spec: Option<&RawValue>) -> Result<ExtractSubsSpec, WireError> {
+    parse_raw_spec(spec, "extract_subs")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -563,8 +560,8 @@ fn has_text_track_headers(input: &mut AvFormatInput, indices: &[i32]) -> bool {
 /// writing length-prefixed binary records directly to `out_file`.
 pub fn run_extract_subs(
     spec: &ExtractSubsSpec,
-    in_file: Option<File>,
-    mut out_file: File,
+    in_source: Option<JobInput>,
+    out_file: &mut JobOutput,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
     if cancel.is_canceled_or_shutdown() {
@@ -572,7 +569,7 @@ pub fn run_extract_subs(
     }
 
     let mut ifmt = match AvFormatInput::open_headers(
-        OpenInput::new(&spec.input_url, &spec.input_format, in_file),
+        OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
         cancel,
     ) {
         Ok(i) => i,
@@ -620,7 +617,7 @@ pub fn run_extract_subs(
             let data = unsafe { std::slice::from_raw_parts(extradata, extradata_size as usize) };
 
             if let Err(e) =
-                write_attachment_record(&mut out_file, idx as i32, &filename, &mime, data)
+                write_attachment_record(out_file, idx as i32, &filename, &mime, data)
             {
                 if cancel.is_canceled_or_shutdown() {
                     return JobResult::canceled(emitted_count);
@@ -785,7 +782,7 @@ pub fn run_extract_subs(
                 continue;
             }
             if let Err(e) = write_subtitle_record(
-                &mut out_file,
+                out_file,
                 col.stream_index,
                 col.format.codec_name(),
                 &col.buf,

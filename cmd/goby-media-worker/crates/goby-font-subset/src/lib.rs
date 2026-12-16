@@ -1,10 +1,13 @@
-use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
-use goby_helper_wire::{deserialize_null_default, CancelState, JobResult};
+use goby_helper_wire::{
+    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobOutput, JobResult,
+    WireError,
+};
 
 /// Maximum input font payload accepted for subsetting (128 MiB, covers large CJK TTCs).
 const MAX_FONT_INPUT_BYTES: usize = 128 << 20;
@@ -34,8 +37,8 @@ pub struct SubsetFontOutput {
     pub face_count: u32,
 }
 
-pub fn parse_subset_font_spec(v: serde_json::Value) -> Result<SubsetFontSpec, serde_json::Error> {
-    serde_json::from_value(v)
+pub fn parse_subset_font_spec(v: Option<&RawValue>) -> Result<SubsetFontSpec, WireError> {
+    parse_raw_spec(v, "subset_font")
 }
 
 #[cfg(has_harfbuzz_subset)]
@@ -209,16 +212,16 @@ pub fn subset_font_bytes(
 
 pub fn run_subset_font(
     spec: &SubsetFontSpec,
-    in_file: Option<File>,
-    mut out_file: File,
+    in_source: Option<JobInput>,
+    out_file: &mut JobOutput,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
-    let Some(mut reader) = in_file else {
+    let Some(source) = in_source else {
         return (
             JobResult::error(
                 "invalid_request",
                 true,
-                "subset_font job requires an attached 'in' fd",
+                "subset_font job requires an attached 'in' fd or slab input",
             ),
             None,
         );
@@ -227,12 +230,11 @@ pub fn run_subset_font(
         return (JobResult::canceled(0), None);
     }
 
-    // Fast path for regular files passed via SCM_RIGHTS: validate size before
-    // allocating and pre-size the buffer to avoid reallocations.
-    let mut input = if let Ok(meta) = reader.metadata() {
-        if meta.is_file() {
-            let file_len = meta.len() as usize;
-            if file_len > MAX_FONT_INPUT_BYTES {
+    let owned_buf: Vec<u8>;
+    let slab_ref;
+    let input: &[u8] = match source {
+        JobInput::Slab(s) => {
+            if s.len() > MAX_FONT_INPUT_BYTES {
                 return (
                     JobResult::error(
                         "invalid_request",
@@ -242,30 +244,51 @@ pub fn run_subset_font(
                     None,
                 );
             }
-            Vec::with_capacity(file_len)
-        } else {
-            Vec::new()
+            slab_ref = s;
+            slab_ref.as_slice()
         }
-    } else {
-        Vec::new()
+        JobInput::File(mut reader) => {
+            let mut buf = if let Ok(meta) = reader.metadata() {
+                if meta.is_file() {
+                    let file_len = meta.len() as usize;
+                    if file_len > MAX_FONT_INPUT_BYTES {
+                        return (
+                            JobResult::error(
+                                "invalid_request",
+                                true,
+                                format!("font input exceeds {} byte cap", MAX_FONT_INPUT_BYTES),
+                            ),
+                            None,
+                        );
+                    }
+                    Vec::with_capacity(file_len)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let mut limited = Read::by_ref(&mut reader).take((MAX_FONT_INPUT_BYTES + 1) as u64);
+            if let Err(e) = limited.read_to_end(&mut buf) {
+                return (
+                    JobResult::error("io_error", true, format!("read font input failed: {}", e)),
+                    None,
+                );
+            }
+            if buf.len() > MAX_FONT_INPUT_BYTES {
+                return (
+                    JobResult::error(
+                        "invalid_request",
+                        true,
+                        format!("font input exceeds {} byte cap", MAX_FONT_INPUT_BYTES),
+                    ),
+                    None,
+                );
+            }
+            owned_buf = buf;
+            &owned_buf
+        }
     };
-    let mut limited = Read::by_ref(&mut reader).take((MAX_FONT_INPUT_BYTES + 1) as u64);
-    if let Err(e) = limited.read_to_end(&mut input) {
-        return (
-            JobResult::error("io_error", true, format!("read font input failed: {}", e)),
-            None,
-        );
-    }
-    if input.len() > MAX_FONT_INPUT_BYTES {
-        return (
-            JobResult::error(
-                "invalid_request",
-                true,
-                format!("font input exceeds {} byte cap", MAX_FONT_INPUT_BYTES),
-            ),
-            None,
-        );
-    }
     if cancel.is_canceled() {
         return (JobResult::canceled(0), None);
     }
@@ -274,7 +297,7 @@ pub fn run_subset_font(
         && !spec.output_format.eq_ignore_ascii_case("ttf")
         && !spec.output_format.eq_ignore_ascii_case("otf");
 
-    match subset_font_bytes(&input, spec.face_index, &spec.codepoints, want_woff2) {
+    match subset_font_bytes(input, spec.face_index, &spec.codepoints, want_woff2) {
         Ok((bytes, meta)) => {
             if cancel.is_canceled() {
                 return (JobResult::canceled(0), None);
@@ -299,28 +322,35 @@ mod tests {
 
     #[test]
     fn parse_subset_font_spec_defaults_and_nulls() {
-        let minimal = parse_subset_font_spec(serde_json::json!({})).unwrap();
+        let mk = |v: serde_json::Value| RawValue::from_string(v.to_string()).unwrap();
+        let minimal = parse_subset_font_spec(Some(mk(serde_json::json!({})).as_ref())).unwrap();
         assert_eq!(minimal.job_id, "");
         assert_eq!(minimal.face_index, 0);
         assert!(minimal.codepoints.is_empty());
         assert_eq!(minimal.output_format, "");
 
-        let with_nulls = parse_subset_font_spec(serde_json::json!({
-            "job_id": null,
-            "face_index": null,
-            "codepoints": null,
-            "output_format": null,
-        }))
+        let with_nulls = parse_subset_font_spec(Some(
+            mk(serde_json::json!({
+                "job_id": null,
+                "face_index": null,
+                "codepoints": null,
+                "output_format": null,
+            }))
+            .as_ref(),
+        ))
         .unwrap();
         assert_eq!(with_nulls.face_index, 0);
         assert!(with_nulls.codepoints.is_empty());
 
-        let explicit = parse_subset_font_spec(serde_json::json!({
-            "job_id": "font-1",
-            "face_index": 2,
-            "codepoints": [65, 66, 20320, 22909],
-            "output_format": "woff2",
-        }))
+        let explicit = parse_subset_font_spec(Some(
+            mk(serde_json::json!({
+                "job_id": "font-1",
+                "face_index": 2,
+                "codepoints": [65, 66, 20320, 22909],
+                "output_format": "woff2",
+            }))
+            .as_ref(),
+        ))
         .unwrap();
         assert_eq!(explicit.job_id, "font-1");
         assert_eq!(explicit.face_index, 2);

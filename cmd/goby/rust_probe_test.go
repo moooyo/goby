@@ -800,8 +800,8 @@ func TestPG17TwoPhaseColdScanAndOnDemandRustProbe(t *testing.T) {
 	}
 	defer func() { _ = node.Close(context.Background()) }()
 
-	if err := node.helperRuntime.BackgroundCPUPool.Start(ctx); err != nil {
-		t.Fatalf("bgPool.Start: %v", err)
+	if err := node.helperRuntime.CPUPool.Start(ctx); err != nil {
+		t.Fatalf("cpuPool.Start: %v", err)
 	}
 
 	var libID int64

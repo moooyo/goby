@@ -5,6 +5,6 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-goby-libav.workspace = true
+goby-libav = { workspace = true, features = ["swresample"] }
 goby-mediaframe.workspace = true
 goby-helper-wire.workspace = true
