@@ -643,6 +643,10 @@ func (c *helperLiveSeekController) SendSeek(spec helperwire.SeekSpec) error {
 	prevMax := c.maxSegs
 	prevArena := c.arenas[epoch]
 	if newArena != nil {
+		// Pin an extra reference across c.handle.SendSeek so a concurrent c.close()
+		// cannot close arenaOSFile while SCM_RIGHTS is inspecting its FD.
+		newArena.Acquire()
+		defer func() { _ = newArena.Release() }()
 		c.arenas[epoch] = newArena
 	}
 	c.activeEpoch = epoch
