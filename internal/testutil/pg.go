@@ -4,7 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -51,36 +50,10 @@ func FindCPUWorkerBin() string {
 	return ""
 }
 
-// RequireTantivyBin returns GOBY_SEARCH_BIN or a locally built cmd/goby-search
-// binary, skipping the test when neither is available.
+// RequireTantivyBin is retained for test helper compatibility; full-text search
+// now runs in-process in pure Go and requires no external binary.
 func RequireTantivyBin(t testing.TB) string {
 	t.Helper()
-	if env := strings.TrimSpace(os.Getenv("GOBY_SEARCH_BIN")); env != "" {
-		return env
-	}
-	dir, err := os.Getwd()
-	if err == nil {
-		for {
-			if _, statErr := os.Stat(filepath.Join(dir, "go.mod")); statErr == nil {
-				for _, rel := range []string{
-					filepath.Join("cmd", "goby-search", "target", "release", "goby-search"),
-					filepath.Join("cmd", "goby-search", "target", "debug", "goby-search"),
-				} {
-					candidate := filepath.Join(dir, rel)
-					if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
-						return candidate
-					}
-				}
-				break
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
-	}
-	t.Skip("set GOBY_SEARCH_BIN or build cmd/goby-search to run Tantivy integration tests")
 	return ""
 }
 

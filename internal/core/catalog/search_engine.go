@@ -247,6 +247,7 @@ type SearchSyncer struct {
 	bootstrapped      bool
 	needsFullRebuild  bool
 	needsSweep        bool
+	pendingUpsertIDs  map[int64]struct{}
 	pendingDeleteIDs  map[int64]struct{}
 	pendingDeleteLibs map[int64]struct{}
 	dirtySince        time.Time
@@ -288,6 +289,7 @@ func NewSearchSyncer(store SearchStore, engine SearchEngine, cfg SearchSyncerCon
 		sweepInterval:     cfg.SweepInterval,
 		batchSize:         cfg.BatchSize,
 		sweepPageSize:     cfg.SweepPageSize,
+		pendingUpsertIDs:  make(map[int64]struct{}),
 		pendingDeleteIDs:  make(map[int64]struct{}),
 		pendingDeleteLibs: make(map[int64]struct{}),
 		wakeCh:            make(chan struct{}, 1),
@@ -386,9 +388,10 @@ func (sy *SearchSyncer) signalWake() {
 }
 
 // EnqueueDelta notifies the syncer of a committed catalog mutation.
-// Soft-deletes and upserts are picked up via catalog_items.search_updated_at;
-// hard-deleted libraries/items (e.g. DeleteLibraryRecord, MergeItems) are
-// tracked explicitly so evicted rows leave zero ghosts.
+// Explicit ItemIDs are queued for direct PK fetch via FetchSearchDocsByItemIDs
+// (avoiding search_updated_at sweeps on the hot write path); library-wide
+// deltas without item IDs trigger a bounded catch-up sweep, and hard-deleted
+// libraries/items are evicted directly.
 func (sy *SearchSyncer) EnqueueDelta(delta CatalogDelta) {
 	if sy == nil || delta.AssetOnly {
 		return
@@ -406,6 +409,7 @@ func (sy *SearchSyncer) EnqueueDelta(delta CatalogDelta) {
 			} else {
 				for _, id := range delta.DeletedItemIDs {
 					if id > 0 {
+						delete(sy.pendingUpsertIDs, id)
 						sy.pendingDeleteIDs[id] = struct{}{}
 					}
 				}
@@ -415,7 +419,20 @@ func (sy *SearchSyncer) EnqueueDelta(delta CatalogDelta) {
 		if delta.Reindexed && delta.LibraryID > 0 {
 			sy.needsFullRebuild = true
 			changed = true
-		} else if len(delta.ItemIDs) > 0 || delta.LibraryID > 0 {
+		} else if len(delta.ItemIDs) > 0 {
+			if len(sy.pendingUpsertIDs)+len(delta.ItemIDs) > maxCoalescedDirtyItems {
+				clear(sy.pendingUpsertIDs)
+				sy.needsSweep = true
+			} else {
+				for _, id := range delta.ItemIDs {
+					if id > 0 {
+						delete(sy.pendingDeleteIDs, id)
+						sy.pendingUpsertIDs[id] = struct{}{}
+					}
+				}
+			}
+			changed = true
+		} else if delta.LibraryID > 0 {
 			sy.needsSweep = true
 			changed = true
 		}
@@ -538,6 +555,7 @@ func (sy *SearchSyncer) hasPendingWork() bool {
 	return !sy.bootstrapped ||
 		sy.needsFullRebuild ||
 		sy.needsSweep ||
+		len(sy.pendingUpsertIDs) > 0 ||
 		len(sy.pendingDeleteIDs) > 0 ||
 		len(sy.pendingDeleteLibs) > 0
 }
@@ -588,7 +606,7 @@ func (sy *SearchSyncer) recordSynced(ts time.Time, committed bool) {
 		sy.lastIndexedAt = ts.UTC()
 	}
 	if !sy.needsFullRebuild && !sy.needsSweep &&
-		len(sy.pendingDeleteIDs) == 0 && len(sy.pendingDeleteLibs) == 0 {
+		len(sy.pendingUpsertIDs) == 0 && len(sy.pendingDeleteIDs) == 0 && len(sy.pendingDeleteLibs) == 0 {
 		sy.dirtySince = time.Time{}
 	}
 	sy.mu.Unlock()
@@ -687,25 +705,39 @@ func (sy *SearchSyncer) Sync(ctx context.Context) error {
 	}
 	delLibs := mapKeysInt64(sy.pendingDeleteLibs)
 	delIDs := mapKeysInt64(sy.pendingDeleteIDs)
+	upsertIDs := mapKeysInt64(sy.pendingUpsertIDs)
 	needSweep := sy.needsSweep
 	lastWatermark := sy.lastIndexedAt
 	since := sy.lastIndexedAt.Add(-searchSweepOverlap)
 	clear(sy.pendingDeleteLibs)
 	clear(sy.pendingDeleteIDs)
+	clear(sy.pendingUpsertIDs)
 	sy.needsSweep = false
 	sy.mu.Unlock()
 
-	if len(delLibs) == 0 && len(delIDs) == 0 && !needSweep {
+	if len(delLibs) == 0 && len(delIDs) == 0 && len(upsertIDs) == 0 && !needSweep {
 		return nil
 	}
 
-	failSync := func(err error, promoteFullRebuild bool) error {
+	failSync := func(err error, promoteFullRebuild bool, requeueUpserts []int64, retainSweep bool) error {
 		sy.mu.Lock()
 		if promoteFullRebuild {
 			// Avoid requeue bookkeeping by promoting uncommitted hard deletes to FullRebuild.
 			sy.needsFullRebuild = true
 		} else {
-			sy.needsSweep = true
+			if retainSweep {
+				sy.needsSweep = true
+			}
+			if len(requeueUpserts) > 0 {
+				if len(sy.pendingUpsertIDs)+len(requeueUpserts) > maxCoalescedDirtyItems {
+					clear(sy.pendingUpsertIDs)
+					sy.needsSweep = true
+				} else {
+					for _, id := range requeueUpserts {
+						sy.pendingUpsertIDs[id] = struct{}{}
+					}
+				}
+			}
 		}
 		if sy.dirtySince.IsZero() {
 			sy.dirtySince = time.Now()
@@ -719,21 +751,30 @@ func (sy *SearchSyncer) Sync(ctx context.Context) error {
 	preDirty := false
 	for _, libID := range delLibs {
 		if err := eng.DeleteLibrary(ctx, libID, false); err != nil {
-			return failSync(err, true)
+			return failSync(err, true, nil, false)
 		}
 		preDirty = true
 	}
 	if len(delIDs) > 0 {
 		if err := eng.DeleteItems(ctx, delIDs, false); err != nil {
-			return failSync(err, true)
+			return failSync(err, true, nil, false)
 		}
 		preDirty = true
+	}
+	if len(upsertIDs) > 0 {
+		upsertDirty, err := sy.applySweepItems(ctx, eng, upsertIDs, nil)
+		if err != nil {
+			return failSync(err, hadHardDeletes, upsertIDs, needSweep)
+		}
+		if upsertDirty {
+			preDirty = true
+		}
 	}
 
 	if needSweep {
 		finalCommitted, syncedAt, preDirtyCommitted, err := sy.sweepSinceLocked(ctx, eng, since, preDirty)
 		if err != nil {
-			return failSync(err, hadHardDeletes && !preDirtyCommitted)
+			return failSync(err, hadHardDeletes && !preDirtyCommitted, nil, true)
 		}
 		sy.recordSynced(syncedAt, finalCommitted)
 		return nil
@@ -741,7 +782,7 @@ func (sy *SearchSyncer) Sync(ctx context.Context) error {
 
 	if preDirty {
 		if err := persistWatermarkToEngine(ctx, eng, lastWatermark, true, true); err != nil {
-			return failSync(err, true)
+			return failSync(err, hadHardDeletes, upsertIDs, false)
 		}
 	}
 	eng.SetReady(true)
@@ -910,6 +951,7 @@ func (sy *SearchSyncer) fullRebuildLocked(ctx context.Context, eng SearchEngine)
 	sy.rebuilding = true
 	sy.needsFullRebuild = false
 	sy.needsSweep = false
+	clear(sy.pendingUpsertIDs)
 	clear(sy.pendingDeleteIDs)
 	clear(sy.pendingDeleteLibs)
 	sy.mu.Unlock()

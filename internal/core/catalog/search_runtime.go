@@ -12,11 +12,11 @@ import (
 
 const defaultSearchStartTimeout = 15 * time.Second
 
-// SearchRuntimeConfig configures the local single-node Tantivy search
-// sidecar and its incremental search_updated_at syncer.
+// SearchRuntimeConfig configures the local single-node in-process pure-Go
+// search engine and its incremental SearchSyncer.
 type SearchRuntimeConfig struct {
 	NodeID              string
-	DisableSearchClient bool // test-only: skip spawning goby-search
+	DisableSearchClient bool // test-only: skip attaching in-process search engine
 	BinPath             string
 	IndexDir            string
 	SearchStore         SearchStore
@@ -25,7 +25,7 @@ type SearchRuntimeConfig struct {
 	Logger              *slog.Logger
 }
 
-// SearchRuntime owns the local Tantivy search client, SearchSyncer, and restart
+// SearchRuntime owns the local in-process search client, SearchSyncer, and restart
 // counter. A nil *SearchRuntime is safe to Start and Close as a no-op.
 type SearchRuntime struct {
 	Client   *search.Client
@@ -107,10 +107,10 @@ func (r *SearchRuntime) Status() SearchSyncerStatus {
 	return r.Syncer.Status()
 }
 
-// Start launches the local Tantivy search subprocess and starts the syncer.
-// If goby-search fails to start, full-text search fails fast with
-// ErrSearchUnavailable while PostgreSQL-backed catalog grids, Home, detail,
-// and drill-down reads continue serving normally.
+// Start activates the local in-process search engine and starts the syncer.
+// If startup fails, full-text search fails fast with ErrSearchUnavailable while
+// PostgreSQL-backed catalog grids, Home, detail, and drill-down reads continue
+// serving normally.
 func (r *SearchRuntime) Start(ctx context.Context) {
 	if r == nil || r.Syncer == nil {
 		return
@@ -120,7 +120,7 @@ func (r *SearchRuntime) Start(ctx context.Context) {
 		err := r.Client.Start(startCtx)
 		cancel()
 		if err != nil {
-			r.logger.Warn("tantivy goby-search startup failed; full-text search will return ErrSearchUnavailable",
+			r.logger.Warn("in-process search startup failed; full-text search will return ErrSearchUnavailable",
 				"node_id", r.nodeID,
 				"err", err,
 			)
@@ -133,7 +133,7 @@ func (r *SearchRuntime) Start(ctx context.Context) {
 	r.Syncer.Start(ctx)
 }
 
-// Close stops the syncer and terminates the local Tantivy search subprocess.
+// Close stops the syncer and releases the local in-process search engine.
 func (r *SearchRuntime) Close(ctx context.Context) error {
 	if r == nil {
 		return nil
