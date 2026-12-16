@@ -60,7 +60,7 @@ func (a *libraryAdminAdapter) CreateLibrary(ctx context.Context, input CreateLib
 	if _, err := storage.ValidateStorageURI(a.mediaRoot, input.StorageURI); err != nil {
 		return LibrarySummary{}, fmt.Errorf("%w: %v", ErrInvalidStorageURI, err)
 	}
-	rec, err := a.store.CreateLibraryRecord(ctx, input.Name, input.Kind, input.StorageURI)
+	rec, err := a.store.CreateLibraryRecord(ctx, input.Name, string(input.Kind), input.StorageURI)
 	if err != nil {
 		return LibrarySummary{}, mapLibraryAdminError(err)
 	}
@@ -75,7 +75,12 @@ func (a *libraryAdminAdapter) UpdateLibrary(ctx context.Context, libraryID int64
 	if a == nil || a.store == nil {
 		return LibrarySummary{}, errors.New("library admin: nil store")
 	}
-	rec, err := a.store.UpdateLibraryRecord(ctx, libraryID, input.Name, input.DefaultOrderingScheme)
+	var schemePtr *string
+	if input.DefaultOrderingScheme != nil {
+		s := string(*input.DefaultOrderingScheme)
+		schemePtr = &s
+	}
+	rec, err := a.store.UpdateLibraryRecord(ctx, libraryID, input.Name, schemePtr)
 	if err != nil {
 		return LibrarySummary{}, mapLibraryAdminError(err)
 	}
@@ -103,9 +108,9 @@ func librarySummaryFromRecord(rec catalog.LibraryAdminRecord) LibrarySummary {
 	return LibrarySummary{
 		ID:                    rec.ID,
 		Name:                  rec.Name,
-		Kind:                  rec.Kind,
+		Kind:                  catalog.LibraryKind(rec.Kind),
 		StorageURI:            rec.StorageURI,
-		DefaultOrderingScheme: rec.DefaultOrderingScheme,
+		DefaultOrderingScheme: catalog.OrderingScheme(rec.DefaultOrderingScheme),
 		ItemCount:             rec.ItemCount,
 	}
 }

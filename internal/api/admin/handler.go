@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
@@ -124,7 +126,6 @@ type Config struct {
 	Libraries           LibraryAdmin
 	OnLibraryDeleted    func(libraryID int64)
 	StopPlaybackSession func(ctx context.Context, sessionID int64) error
-	SetupLock           SetupLock
 	SegmentStats        SegmentStatsProvider
 	Diagnostics         *playback.DecisionLog
 	MediaDiagnostics    MediaDiagnosticsAdmin
@@ -152,7 +153,6 @@ type Handler struct {
 	libraries           LibraryAdmin
 	onLibraryDeleted    func(libraryID int64)
 	stopPlaybackSession func(ctx context.Context, sessionID int64) error
-	setupLock           SetupLock
 	segmentStats        SegmentStatsProvider
 	diagnostics         *playback.DecisionLog
 	mediaDiagnostics    MediaDiagnosticsAdmin
@@ -194,7 +194,6 @@ func NewHandler(cfg Config) *Handler {
 		libraries:           cfg.Libraries,
 		onLibraryDeleted:    cfg.OnLibraryDeleted,
 		stopPlaybackSession: cfg.StopPlaybackSession,
-		setupLock:           cfg.SetupLock,
 		segmentStats:        cfg.SegmentStats,
 		diagnostics:         cfg.Diagnostics,
 		mediaDiagnostics:    cfg.MediaDiagnostics,
@@ -224,31 +223,25 @@ func (h *Handler) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		checkCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if err := h.healthChecker(checkCtx); err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, HealthResponse{
+			httpedge.WriteJSON(w, http.StatusServiceUnavailable, HealthResponse{
 				Status: "unavailable",
 				NodeID: h.nodeID,
 			})
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, HealthResponse{
+	httpedge.WriteJSON(w, http.StatusOK, HealthResponse{
 		Status: "ok",
 		NodeID: h.nodeID,
 	})
 }
 
-type adminHandler = httpedge.AuthedHandler
-
-func (h *Handler) requireAdmin(next adminHandler) http.HandlerFunc {
-	return httpedge.Authenticator{Identity: h.identity}.RequireAdmin(next)
-}
-
-func (h *Handler) requireAdminOrMetricsToken(next adminHandler) http.HandlerFunc {
-	return httpedge.Authenticator{Identity: h.identity}.RequireAdminOrStaticToken(h.metricsToken, nil, next)
-}
-
-func (h *Handler) requireAdminOrWebhookToken(next adminHandler) http.HandlerFunc {
-	return httpedge.Authenticator{Identity: h.identity}.RequireAdminOrStaticToken(h.webhookToken, httpedge.ExtractWebhookToken, next)
+func (h *Handler) authenticator() httpedge.Authenticator {
+	return httpedge.Authenticator{
+		Identity:     h.identity,
+		MetricsToken: h.metricsToken,
+		WebhookToken: h.webhookToken,
+	}
 }
 
 func (h *Handler) audit(w http.ResponseWriter, r *http.Request, principal identity.Principal, action, target string, status int) {
@@ -287,27 +280,39 @@ func requestIDFromHTTP(w http.ResponseWriter, r *http.Request) string {
 	return ""
 }
 
-type (
-	apiErrorEnvelope = httpedge.ErrorEnvelope
-	apiErrorDetail   = httpedge.ErrorDetail
-)
-
-func extractBearerToken(authHeader string) (string, bool) {
-	return httpedge.ExtractBearerToken(authHeader)
-}
-
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	httpedge.WriteJSON(w, status, payload)
-}
-
-func writeError(w http.ResponseWriter, status int, code, message string) {
-	httpedge.WriteError(w, status, code, message)
-}
-
-func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
-	return httpedge.DecodeJSONBody(w, r, dst, allowEmpty)
-}
-
-func parsePositiveID(raw string) (int64, bool) {
-	return httpedge.ParsePositiveID(raw)
+// mapAdminError translates shared metadata and diagnostics domain sentinels into HTTP errors.
+func mapAdminError(w http.ResponseWriter, err error) (int, bool) {
+	switch {
+	case errors.Is(err, ErrMetadataNotFound):
+		httpedge.WriteError(w, http.StatusNotFound, "not_found", "item metadata not found")
+		return http.StatusNotFound, true
+	case errors.Is(err, ErrUnknownMetadataProvider):
+		httpedge.WriteError(w, http.StatusBadRequest, "unknown_provider", err.Error())
+		return http.StatusBadRequest, true
+	case errors.Is(err, ErrInvalidArtworkSlot):
+		httpedge.WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return http.StatusBadRequest, true
+	case errors.Is(err, ErrInvalidArtworkImage):
+		httpedge.WriteError(w, http.StatusBadRequest, "invalid_image", err.Error())
+		return http.StatusBadRequest, true
+	case errors.Is(err, ErrArtworkTooLarge), errors.Is(err, metacodec.ErrPayloadTooLarge):
+		httpedge.WriteError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
+		return http.StatusRequestEntityTooLarge, true
+	case errors.Is(err, metacodec.ErrUnknownCodec),
+		errors.Is(err, metacodec.ErrInvalidFormat),
+		errors.Is(err, metacodec.ErrUnsupportedVersion),
+		errors.Is(err, metacodec.ErrEmptyPayload):
+		httpedge.WriteError(w, http.StatusBadRequest, "invalid_metadata", err.Error())
+		return http.StatusBadRequest, true
+	case errors.Is(err, ErrDiagnosticTargetNotFound):
+		httpedge.WriteError(w, http.StatusNotFound, "not_found", "requested media diagnostic target not found")
+		return http.StatusNotFound, true
+	case errors.Is(err, ErrInvalidMediaDiagnosticsRequest), errors.Is(err, diagnostics.ErrInvalidDiagnosticsFilter):
+		httpedge.WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return http.StatusBadRequest, true
+	case errors.Is(err, catalog.ErrNotFound):
+		httpedge.WriteError(w, http.StatusNotFound, "not_found", "requested resource not found")
+		return http.StatusNotFound, true
+	}
+	return 0, false
 }

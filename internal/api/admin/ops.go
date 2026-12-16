@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"runtime"
-	runtimemetrics "runtime/metrics"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
@@ -21,12 +20,10 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/search"
-	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const (
-	openMetricsContentType          = "application/openmetrics-text; version=1.0.0; charset=utf-8"
 	DefaultExtendedJobStatsCacheTTL = 5 * time.Second
 	extendedJobStatsQueryTimeout    = 250 * time.Millisecond
 )
@@ -127,20 +124,8 @@ func (a *extendedOpsMetricsCollector) sampleJobCounts(now time.Time) (queued, ru
 	return q, r, f
 }
 
-// ExtendedOpsMetricsSnapshot captures point-in-time search sync and background
-// job queue telemetry.
-type ExtendedOpsMetricsSnapshot struct {
-	InvalidationAge     time.Duration
-	SearchVisibilityLag time.Duration
-	SearchRebuilding    bool
-	SearchDegraded      bool
-	SearchReady         bool
-	SearchLastSeq       int64
-	SearchRestarts      int64
-	JobsQueued          int64
-	JobsRunning         int64
-	JobsFailed          int64
-}
+// ExtendedOpsMetricsSnapshot reuses obs.ExtendedOpsMetricsSnapshot directly.
+type ExtendedOpsMetricsSnapshot = obs.ExtendedOpsMetricsSnapshot
 
 // ExtendedOpsMetricsProvider exposes extended operational telemetry for
 // OpenMetrics rendering on GET /admin/v1/metrics.
@@ -217,34 +202,22 @@ type JobsResponse struct {
 	Total int          `json:"total"`
 }
 
-func (h *Handler) handleEnqueueLibraryScan(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleEnqueueLibraryScan(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req ScanLibraryRequest, audit *httpedge.AuditScope) (ScanLibraryResponse, error) {
 	if h.jobs == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "job runner unavailable")
-		h.audit(w, r, principal, "library.scan", "", http.StatusServiceUnavailable)
-		return
+		return ScanLibraryResponse{}, httpedge.ServiceUnavailable("job runner unavailable")
 	}
-	libraryID, ok := parsePositiveID(r.PathValue("libraryId"))
+	libraryID, ok := httpedge.ParsePositiveID(r.PathValue("libraryId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid libraryId")
-		h.audit(w, r, principal, "library.scan", "", http.StatusBadRequest)
-		return
+		return ScanLibraryResponse{}, httpedge.BadRequest("invalid libraryId")
 	}
-	target := fmt.Sprintf("library:%d", libraryID)
-	var req ScanLibraryRequest
-	if err := decodeJSONBody(w, r, &req, true); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid scan request payload")
-		h.audit(w, r, principal, "library.scan", target, http.StatusBadRequest)
-		return
-	}
+	audit.SetTarget(fmt.Sprintf("library:%d", libraryID))
 
 	var cleanPrefix string
 	if rawPrefix := strings.TrimSpace(req.Prefix); rawPrefix != "" {
 		var err error
 		cleanPrefix, err = storage.CleanRelPath(rawPrefix)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_request", "invalid scan prefix")
-			h.audit(w, r, principal, "library.scan", target, http.StatusBadRequest)
-			return
+			return ScanLibraryResponse{}, httpedge.BadRequest("invalid scan prefix")
 		}
 	}
 
@@ -265,18 +238,15 @@ func (h *Handler) handleEnqueueLibraryScan(w http.ResponseWriter, r *http.Reques
 		Payload:     payload,
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to enqueue library scan")
-		h.audit(w, r, principal, "library.scan", target, http.StatusInternalServerError)
-		return
+		return ScanLibraryResponse{}, httpedge.InternalError("failed to enqueue library scan")
 	}
-	writeJSON(w, http.StatusAccepted, ScanLibraryResponse{
+	return ScanLibraryResponse{
 		JobID:     jobID,
 		Kind:      jobs.KindLibraryScan,
 		LibraryID: libraryID,
 		Prefix:    cleanPrefix,
 		Enqueued:  inserted,
-	})
-	h.audit(w, r, principal, "library.scan", target, http.StatusAccepted)
+	}, nil
 }
 
 const (
@@ -284,17 +254,15 @@ const (
 	maxJobsLimit     = 200
 )
 
-func (h *Handler) handleListJobs(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleListJobs(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (JobsResponse, error) {
 	if h.jobsQueue == nil && h.jobs == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "job queue unavailable")
-		return
+		return JobsResponse{}, httpedge.ServiceUnavailable("job queue unavailable")
 	}
 	limit := defaultJobsLimit
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed <= 0 {
-			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
-			return
+			return JobsResponse{}, httpedge.BadRequest("limit must be a positive integer")
 		}
 		limit = parsed
 	}
@@ -309,8 +277,7 @@ func (h *Handler) handleListJobs(w http.ResponseWriter, r *http.Request, _ ident
 	case string(jobs.StateQueued), string(jobs.StateRunning), string(jobs.StateDone), string(jobs.StateFailed):
 		state = jobs.JobState(stateStr)
 	default:
-		writeError(w, http.StatusBadRequest, "invalid_request", "state must be one of queued|running|done|failed")
-		return
+		return JobsResponse{}, httpedge.BadRequest("state must be one of queued|running|done|failed")
 	}
 	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 
@@ -324,8 +291,7 @@ func (h *Handler) handleListJobs(w http.ResponseWriter, r *http.Request, _ ident
 		list, err = h.jobs.ListRecent(r.Context(), limit, state, kind)
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list jobs")
-		return
+		return JobsResponse{}, httpedge.InternalError("failed to list jobs")
 	}
 	out := make([]JobSummary, 0, len(list))
 	for _, j := range list {
@@ -343,13 +309,10 @@ func (h *Handler) handleListJobs(w http.ResponseWriter, r *http.Request, _ ident
 			UpdatedAt:   j.UpdatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, JobsResponse{
-		Jobs:  out,
-		Total: len(out),
-	})
+	return JobsResponse{Jobs: out, Total: len(out)}, nil
 }
 
-func (h *Handler) handleActivePlayback(w http.ResponseWriter, _ *http.Request, _ identity.Principal) {
+func (h *Handler) handleActivePlayback(_ http.ResponseWriter, _ *http.Request, _ identity.Principal, _ httpedge.NoBody) (ActivePlaybackResponse, error) {
 	var streams []playstate.ActiveStream
 	if h.playstate != nil {
 		streams = h.playstate.ActiveStreams(h.now().UTC())
@@ -363,24 +326,17 @@ func (h *Handler) handleActivePlayback(w http.ResponseWriter, _ *http.Request, _
 		}
 		return streams[i].SessionID < streams[j].SessionID
 	})
-	writeJSON(w, http.StatusOK, ActivePlaybackResponse{
-		Streams: streams,
-		Total:   len(streams),
-	})
+	return ActivePlaybackResponse{Streams: streams, Total: len(streams)}, nil
 }
 
-func (h *Handler) handleStopActivePlayback(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	sessionID, ok := parsePositiveID(r.PathValue("sessionId"))
+func (h *Handler) handleStopActivePlayback(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
+	sessionID, ok := httpedge.ParsePositiveID(r.PathValue("sessionId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid sessionId")
-		h.audit(w, r, principal, "playback.stop", "", http.StatusBadRequest)
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid sessionId")
 	}
-	target := fmt.Sprintf("session:%d", sessionID)
+	audit.SetTarget(fmt.Sprintf("session:%d", sessionID))
 	if h.stopPlaybackSession == nil && h.playstate == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playback control unavailable")
-		h.audit(w, r, principal, "playback.stop", target, http.StatusServiceUnavailable)
-		return
+		return httpedge.NoBody{}, httpedge.ServiceUnavailable("playback control unavailable")
 	}
 	if h.playstate != nil {
 		if st, exists := h.playstate.GetPlaybackInstance(sessionID, h.now().UTC()); exists {
@@ -389,23 +345,18 @@ func (h *Handler) handleStopActivePlayback(w http.ResponseWriter, r *http.Reques
 				PositionMS: st.PositionMS, Presented: &st.Presented, Reason: playstate.StopReasonAborted, TerminalOpID: fmt.Sprintf("admin:%d", sessionID), Now: h.now().UTC(),
 			})
 			if err != nil {
-				writeError(w, http.StatusConflict, "stop_failed", "playback has changed")
-				h.audit(w, r, principal, "playback.stop", target, http.StatusConflict)
-				return
+				return httpedge.NoBody{}, httpedge.Conflict("stop_failed", "playback has changed")
 			}
 		}
 	}
 	if h.stopPlaybackSession != nil {
 		if err := h.stopPlaybackSession(r.Context(), sessionID); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to stop playback session")
-			h.audit(w, r, principal, "playback.stop", target, http.StatusInternalServerError)
-			return
+			return httpedge.NoBody{}, httpedge.InternalError("failed to stop playback session")
 		}
 	} else {
 		h.playstate.ClearActiveStream(r.Context(), sessionID)
 	}
-	w.WriteHeader(http.StatusNoContent)
-	h.audit(w, r, principal, "playback.stop", target, http.StatusNoContent)
+	return httpedge.NoBody{}, nil
 }
 
 const (
@@ -413,34 +364,31 @@ const (
 	maxDiagnosticsLimit     = 256
 )
 
-func (h *Handler) handlePlaybackDiagnostics(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handlePlaybackDiagnostics(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (PlaybackDiagnosticsResponse, error) {
 	limit := defaultDiagnosticsLimit
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed <= 0 {
-			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
-			return
+			return PlaybackDiagnosticsResponse{}, httpedge.BadRequest("limit must be a positive integer")
 		}
 		limit = parsed
 	}
 	if limit > maxDiagnosticsLimit {
 		limit = maxDiagnosticsLimit
 	}
-
-	writeJSON(w, http.StatusOK, PlaybackDiagnosticsResponse{
+	return PlaybackDiagnosticsResponse{
 		Summary: h.diagnostics.Summary(),
 		Recent:  h.diagnostics.Recent(limit),
-	})
+	}, nil
 }
 
-func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleMetrics(w http.ResponseWriter, _ *http.Request, _ identity.Principal) {
 	now := h.now().UTC()
-
 	var activeStreams []playstate.ActiveStream
 	if h.playstate != nil {
 		activeStreams = h.playstate.ActiveStreams(now)
 	}
-	tierCounts := map[string]int{}
+	tierCounts := make(map[string]int, len(activeStreams))
 	for _, st := range activeStreams {
 		tier := strings.TrimSpace(st.Tier)
 		if tier == "" {
@@ -449,293 +397,61 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 		tierCounts[tier]++
 	}
 
-	var cacheStats segcache.Stats
+	snap := obs.NodeMetricsSnapshot{
+		ActiveStreams:       len(activeStreams),
+		ActiveStreamsByTier: tierCounts,
+		POSIXRootOpens:      storage.POSIXRootOpens(),
+	}
 	if h.segmentStats != nil {
-		cacheStats = h.segmentStats.Stats()
-	}
-
-	var sb strings.Builder
-	sb.WriteString("# HELP goby_playback_active_streams Number of active playback streams observed across the cluster.\n")
-	sb.WriteString("# TYPE goby_playback_active_streams gauge\n")
-	fmt.Fprintf(&sb, "goby_playback_active_streams %d\n", len(activeStreams))
-
-	if len(tierCounts) > 0 {
-		tiers := make([]string, 0, len(tierCounts))
-		for t := range tierCounts {
-			tiers = append(tiers, t)
-		}
-		sort.Strings(tiers)
-		sb.WriteString("# HELP goby_playback_active_streams_by_tier Active playback streams partitioned by delivery tier.\n")
-		sb.WriteString("# TYPE goby_playback_active_streams_by_tier gauge\n")
-		for _, t := range tiers {
-			fmt.Fprintf(&sb, "goby_playback_active_streams_by_tier{tier=%q} %d\n", t, tierCounts[t])
+		cs := h.segmentStats.Stats()
+		snap.SegCache = obs.SegCacheMetricsSnapshot{
+			Hits: cs.Hits, Misses: cs.Misses, Coalesced: cs.Coalesced,
+			Entries: cs.Entries, UsedBytes: cs.UsedBytes, MaxBytes: cs.MaxBytes,
+			SpillFiles: cs.SpillFiles, SpillBytes: cs.SpillBytes,
+			L2Hits: cs.L2Hits, L2Writes: cs.L2Writes,
 		}
 	}
-
-	sb.WriteString("# HELP goby_segcache_hits_total Total CMAF segment cache hits.\n")
-	sb.WriteString("# TYPE goby_segcache_hits_total counter\n")
-	fmt.Fprintf(&sb, "goby_segcache_hits_total %d\n", cacheStats.Hits)
-
-	sb.WriteString("# HELP goby_segcache_misses_total Total CMAF segment cache misses.\n")
-	sb.WriteString("# TYPE goby_segcache_misses_total counter\n")
-	fmt.Fprintf(&sb, "goby_segcache_misses_total %d\n", cacheStats.Misses)
-
-	sb.WriteString("# HELP goby_segcache_coalesced_total Total singleflight-coalesced segment computations.\n")
-	sb.WriteString("# TYPE goby_segcache_coalesced_total counter\n")
-	fmt.Fprintf(&sb, "goby_segcache_coalesced_total %d\n", cacheStats.Coalesced)
-
-	sb.WriteString("# HELP goby_segcache_entries Current number of cached CMAF segments.\n")
-	sb.WriteString("# TYPE goby_segcache_entries gauge\n")
-	fmt.Fprintf(&sb, "goby_segcache_entries %d\n", cacheStats.Entries)
-
-	sb.WriteString("# HELP goby_segcache_used_bytes Current RAM bytes occupied by the CMAF segment cache.\n")
-	sb.WriteString("# TYPE goby_segcache_used_bytes gauge\n")
-	fmt.Fprintf(&sb, "goby_segcache_used_bytes %d\n", cacheStats.UsedBytes)
-
-	sb.WriteString("# HELP goby_segcache_max_bytes Configured RAM budget in bytes for the CMAF segment cache.\n")
-	sb.WriteString("# TYPE goby_segcache_max_bytes gauge\n")
-	fmt.Fprintf(&sb, "goby_segcache_max_bytes %d\n", cacheStats.MaxBytes)
-
-	sb.WriteString("# HELP goby_segcache_spill_files Current number of NVMe spilled segment files.\n")
-	sb.WriteString("# TYPE goby_segcache_spill_files gauge\n")
-	fmt.Fprintf(&sb, "goby_segcache_spill_files %d\n", cacheStats.SpillFiles)
-
-	sb.WriteString("# HELP goby_segcache_spill_bytes Current bytes occupied by NVMe spilled segment files.\n")
-	sb.WriteString("# TYPE goby_segcache_spill_bytes gauge\n")
-	fmt.Fprintf(&sb, "goby_segcache_spill_bytes %d\n", cacheStats.SpillBytes)
-
-	sb.WriteString("# HELP goby_segcache_l2_hits_total Total L2 persistent segment cache hits.\n")
-	sb.WriteString("# TYPE goby_segcache_l2_hits_total counter\n")
-	fmt.Fprintf(&sb, "goby_segcache_l2_hits_total %d\n", cacheStats.L2Hits)
-
-	sb.WriteString("# HELP goby_segcache_l2_writes_total Total L2 persistent segment cache writes.\n")
-	sb.WriteString("# TYPE goby_segcache_l2_writes_total counter\n")
-	fmt.Fprintf(&sb, "goby_segcache_l2_writes_total %d\n", cacheStats.L2Writes)
-
 	if h.schedulerStats != nil {
-		sched := h.schedulerStats.Stats()
-		sb.WriteString("# HELP goby_scheduler_active_sessions Current number of active transcode scheduler sessions.\n")
-		sb.WriteString("# TYPE goby_scheduler_active_sessions gauge\n")
-		fmt.Fprintf(&sb, "goby_scheduler_active_sessions %d\n", sched.ActiveSessions)
-
-		sb.WriteString("# HELP goby_scheduler_active_streams Current number of running transcode scheduler streams.\n")
-		sb.WriteString("# TYPE goby_scheduler_active_streams gauge\n")
-		fmt.Fprintf(&sb, "goby_scheduler_active_streams %d\n", sched.ActiveStreams)
-
-		sb.WriteString("# HELP goby_scheduler_used_slots Currently occupied hardware transcode pool slots.\n")
-		sb.WriteString("# TYPE goby_scheduler_used_slots gauge\n")
-		fmt.Fprintf(&sb, "goby_scheduler_used_slots %d\n", sched.UsedSlots)
-
-		sb.WriteString("# HELP goby_scheduler_max_slots Configured maximum hardware transcode pool slots.\n")
-		sb.WriteString("# TYPE goby_scheduler_max_slots gauge\n")
-		fmt.Fprintf(&sb, "goby_scheduler_max_slots %d\n", sched.MaxSlots)
-
-		sb.WriteString("# HELP goby_scheduler_preemptions_total Total seek-preempted transcode streams.\n")
-		sb.WriteString("# TYPE goby_scheduler_preemptions_total counter\n")
-		fmt.Fprintf(&sb, "goby_scheduler_preemptions_total %d\n", sched.Preemptions)
-
-		sb.WriteString("# HELP goby_scheduler_pool_busy_rejects_total Total transcode requests rejected due to busy pool.\n")
-		sb.WriteString("# TYPE goby_scheduler_pool_busy_rejects_total counter\n")
-		fmt.Fprintf(&sb, "goby_scheduler_pool_busy_rejects_total %d\n", sched.PoolBusyRejects)
+		ss := h.schedulerStats.Stats()
+		snap.Scheduler = &obs.SchedulerMetricsSnapshot{
+			ActiveSessions: ss.ActiveSessions, ActiveStreams: ss.ActiveStreams,
+			UsedSlots: ss.UsedSlots, MaxSlots: ss.MaxSlots,
+			Preemptions: ss.Preemptions, PoolBusyRejects: ss.PoolBusyRejects,
+		}
 	}
-
 	if h.catalogStats != nil {
 		cat := h.catalogStats.Stats()
-		sb.WriteString("# HELP goby_catalog_cached_users Number of user playstate overlays cached in memory.\n")
-		sb.WriteString("# TYPE goby_catalog_cached_users gauge\n")
-		fmt.Fprintf(&sb, "goby_catalog_cached_users %d\n", cat.CachedUsers)
-
-		sb.WriteString("# HELP goby_catalog_user_state_bytes Estimated memory bytes occupied by cached user playstate overlays.\n")
-		sb.WriteString("# TYPE goby_catalog_user_state_bytes gauge\n")
-		fmt.Fprintf(&sb, "goby_catalog_user_state_bytes %d\n", cat.UserStateBytes)
-
-		sb.WriteString("# HELP goby_catalog_detail_cache_bytes Estimated memory bytes occupied by the item detail cache.\n")
-		sb.WriteString("# TYPE goby_catalog_detail_cache_bytes gauge\n")
-		fmt.Fprintf(&sb, "goby_catalog_detail_cache_bytes %d\n", cat.DetailCacheBytes)
+		snap.Catalog = &obs.CatalogMetricsSnapshot{
+			CachedUsers: cat.CachedUsers, UserStateBytes: cat.UserStateBytes,
+			DetailCacheBytes: cat.DetailCacheBytes,
+		}
 	}
-
 	if h.diagnostics != nil {
-		diagSummary := h.diagnostics.Summary()
-		if len(diagSummary.ByTier) > 0 {
-			tiers := make([]string, 0, len(diagSummary.ByTier))
-			for t := range diagSummary.ByTier {
-				tiers = append(tiers, t)
-			}
-			sort.Strings(tiers)
-			sb.WriteString("# HELP goby_playback_plans_total Total playback decisions partitioned by delivery tier.\n")
-			sb.WriteString("# TYPE goby_playback_plans_total counter\n")
-			for _, t := range tiers {
-				fmt.Fprintf(&sb, "goby_playback_plans_total{tier=%q} %d\n", t, diagSummary.ByTier[t])
-			}
-		}
-		if len(diagSummary.ByReason) > 0 {
-			reasons := make([]string, 0, len(diagSummary.ByReason))
-			for r := range diagSummary.ByReason {
-				reasons = append(reasons, r)
-			}
-			sort.Strings(reasons)
-			sb.WriteString("# HELP goby_playback_transcode_reasons_total Total transcode decisions partitioned by reason.\n")
-			sb.WriteString("# TYPE goby_playback_transcode_reasons_total counter\n")
-			for _, r := range reasons {
-				fmt.Fprintf(&sb, "goby_playback_transcode_reasons_total{reason=%q} %d\n", r, diagSummary.ByReason[r])
-			}
+		ds := h.diagnostics.Summary()
+		snap.PlaybackDiag = &obs.PlaybackDiagMetricsSnapshot{
+			ByTier: ds.ByTier, ByReason: ds.ByReason,
 		}
 	}
-
 	if h.httpMetrics != nil {
-		httpSnap := h.httpMetrics.Snapshot()
-		if len(httpSnap.Requests) > 0 {
-			reqs := append([]obs.MetricCount(nil), httpSnap.Requests...)
-			sort.Slice(reqs, func(i, j int) bool {
-				if reqs[i].Group != reqs[j].Group {
-					return reqs[i].Group < reqs[j].Group
-				}
-				if reqs[i].Method != reqs[j].Method {
-					return reqs[i].Method < reqs[j].Method
-				}
-				return reqs[i].Status < reqs[j].Status
-			})
-			sb.WriteString("# HELP goby_http_requests_total Total HTTP requests handled partitioned by route group, method, and status code.\n")
-			sb.WriteString("# TYPE goby_http_requests_total counter\n")
-			for _, c := range reqs {
-				fmt.Fprintf(&sb, "goby_http_requests_total{group=%q,method=%q,status=%q} %d\n", c.Group, c.Method, c.Status, c.Count)
-			}
-		}
-		if len(httpSnap.Histograms) > 0 {
-			hists := append([]obs.HistogramSnapshot(nil), httpSnap.Histograms...)
-			sort.Slice(hists, func(i, j int) bool {
-				return hists[i].Group < hists[j].Group
-			})
-			sb.WriteString("# HELP goby_http_request_duration_seconds HTTP request duration histogram in seconds partitioned by route group.\n")
-			sb.WriteString("# TYPE goby_http_request_duration_seconds histogram\n")
-			for _, hist := range hists {
-				n := min(len(hist.Buckets), len(hist.BucketCounts))
-				for i := 0; i < n; i++ {
-					fmt.Fprintf(&sb, "goby_http_request_duration_seconds_bucket{group=%q,le=%q} %d\n",
-						hist.Group, strconv.FormatFloat(hist.Buckets[i], 'f', -1, 64), hist.BucketCounts[i])
-				}
-				fmt.Fprintf(&sb, "goby_http_request_duration_seconds_bucket{group=%q,le=\"+Inf\"} %d\n", hist.Group, hist.Count)
-				fmt.Fprintf(&sb, "goby_http_request_duration_seconds_sum{group=%q} %s\n", hist.Group, strconv.FormatFloat(hist.SumSeconds, 'f', 6, 64))
-				fmt.Fprintf(&sb, "goby_http_request_duration_seconds_count{group=%q} %d\n", hist.Group, hist.Count)
-			}
-		}
+		hs := h.httpMetrics.Snapshot()
+		snap.HTTP = &hs
 	}
-
 	if h.pgPoolStats != nil {
-		poolStats := append([]PGPoolStatsSnapshot(nil), h.pgPoolStats.PGPoolStats()...)
-		if len(poolStats) > 0 {
-			sort.Slice(poolStats, func(i, j int) bool {
-				return poolStats[i].Pool < poolStats[j].Pool
-			})
-			sb.WriteString("# HELP goby_pg_pool_acquired_conns Currently acquired PostgreSQL connection pool connections.\n")
-			sb.WriteString("# TYPE goby_pg_pool_acquired_conns gauge\n")
-			for _, ps := range poolStats {
-				fmt.Fprintf(&sb, "goby_pg_pool_acquired_conns{pool=%q} %d\n", ps.Pool, ps.AcquiredConns)
-			}
-
-			sb.WriteString("# HELP goby_pg_pool_idle_conns Currently idle PostgreSQL connection pool connections.\n")
-			sb.WriteString("# TYPE goby_pg_pool_idle_conns gauge\n")
-			for _, ps := range poolStats {
-				fmt.Fprintf(&sb, "goby_pg_pool_idle_conns{pool=%q} %d\n", ps.Pool, ps.IdleConns)
-			}
-
-			sb.WriteString("# HELP goby_pg_pool_total_conns Total open PostgreSQL connection pool connections.\n")
-			sb.WriteString("# TYPE goby_pg_pool_total_conns gauge\n")
-			for _, ps := range poolStats {
-				fmt.Fprintf(&sb, "goby_pg_pool_total_conns{pool=%q} %d\n", ps.Pool, ps.TotalConns)
-			}
-
-			sb.WriteString("# HELP goby_pg_pool_max_conns Configured maximum PostgreSQL connection pool connections.\n")
-			sb.WriteString("# TYPE goby_pg_pool_max_conns gauge\n")
-			for _, ps := range poolStats {
-				fmt.Fprintf(&sb, "goby_pg_pool_max_conns{pool=%q} %d\n", ps.Pool, ps.MaxConns)
+		rawPools := h.pgPoolStats.PGPoolStats()
+		snap.PGPools = make([]obs.PGPoolMetricsSnapshot, len(rawPools))
+		for i, ps := range rawPools {
+			snap.PGPools[i] = obs.PGPoolMetricsSnapshot{
+				Pool: ps.Pool, AcquiredConns: ps.AcquiredConns,
+				IdleConns: ps.IdleConns, TotalConns: ps.TotalConns, MaxConns: ps.MaxConns,
 			}
 		}
 	}
-
 	if extProvider := h.extendedOpsMetrics(); extProvider != nil {
 		ext := extProvider.ExtendedOpsMetrics()
-		searchReady := 0
-		if ext.SearchReady {
-			searchReady = 1
-		}
-
-		sb.WriteString("# HELP goby_search_ready Whether the local Tantivy search index is running and caught up (1=ready, 0=not ready).\n")
-		sb.WriteString("# TYPE goby_search_ready gauge\n")
-		fmt.Fprintf(&sb, "goby_search_ready %d\n", searchReady)
-
-		fmt.Fprintf(&sb, "# TYPE goby_catalog_invalidation_age_seconds gauge\ngoby_catalog_invalidation_age_seconds %g\n", ext.InvalidationAge.Seconds())
-		fmt.Fprintf(&sb, "# TYPE goby_search_visibility_lag_seconds gauge\ngoby_search_visibility_lag_seconds %g\n", ext.SearchVisibilityLag.Seconds())
-		rebuilding, degraded := 0, 0
-		if ext.SearchRebuilding {
-			rebuilding = 1
-		}
-		if ext.SearchDegraded {
-			degraded = 1
-		}
-		fmt.Fprintf(&sb, "# TYPE goby_search_rebuilding gauge\ngoby_search_rebuilding %d\n", rebuilding)
-		fmt.Fprintf(&sb, "# TYPE goby_search_degraded gauge\ngoby_search_degraded %d\n", degraded)
-		sb.WriteString("# HELP goby_search_last_seq Highest search sync timestamp committed to the local Tantivy search index.\n")
-		sb.WriteString("# TYPE goby_search_last_seq gauge\n")
-		fmt.Fprintf(&sb, "goby_search_last_seq %d\n", ext.SearchLastSeq)
-
-		sb.WriteString("# HELP goby_search_restarts_total Total automatic goby-search subprocess restarts.\n")
-		sb.WriteString("# TYPE goby_search_restarts_total counter\n")
-		fmt.Fprintf(&sb, "goby_search_restarts_total %d\n", ext.SearchRestarts)
-
-		sb.WriteString("# HELP goby_jobs_queued Number of queued background jobs.\n")
-		sb.WriteString("# TYPE goby_jobs_queued gauge\n")
-		fmt.Fprintf(&sb, "goby_jobs_queued %d\n", ext.JobsQueued)
-
-		sb.WriteString("# HELP goby_jobs_running Number of currently running background jobs.\n")
-		sb.WriteString("# TYPE goby_jobs_running gauge\n")
-		fmt.Fprintf(&sb, "goby_jobs_running %d\n", ext.JobsRunning)
-
-		sb.WriteString("# HELP goby_jobs_failed Number of failed background jobs.\n")
-		sb.WriteString("# TYPE goby_jobs_failed gauge\n")
-		fmt.Fprintf(&sb, "goby_jobs_failed %d\n", ext.JobsFailed)
+		snap.ExtendedOps = &ext
 	}
 
-	samples := []runtimemetrics.Sample{
-		{Name: "/memory/classes/heap/objects:bytes"},
-		{Name: "/memory/classes/total:bytes"},
-		{Name: "/gc/cycles/total:gc-cycles"},
-	}
-	runtimemetrics.Read(samples)
-	var heapAllocBytes, memoryTotalBytes, gcCycles uint64
-	if samples[0].Value.Kind() == runtimemetrics.KindUint64 {
-		heapAllocBytes = samples[0].Value.Uint64()
-	}
-	if samples[1].Value.Kind() == runtimemetrics.KindUint64 {
-		memoryTotalBytes = samples[1].Value.Uint64()
-	}
-	if samples[2].Value.Kind() == runtimemetrics.KindUint64 {
-		gcCycles = samples[2].Value.Uint64()
-	}
-
-	sb.WriteString("# HELP goby_go_goroutines Current number of active Go goroutines.\n")
-	sb.WriteString("# TYPE goby_go_goroutines gauge\n")
-	fmt.Fprintf(&sb, "goby_go_goroutines %d\n", runtime.NumGoroutine())
-
-	sb.WriteString("# HELP goby_go_heap_alloc_bytes Current bytes of allocated heap objects.\n")
-	sb.WriteString("# TYPE goby_go_heap_alloc_bytes gauge\n")
-	fmt.Fprintf(&sb, "goby_go_heap_alloc_bytes %d\n", heapAllocBytes)
-
-	sb.WriteString("# HELP goby_go_memory_total_bytes Total bytes of memory mapped by the Go runtime.\n")
-	sb.WriteString("# TYPE goby_go_memory_total_bytes gauge\n")
-	fmt.Fprintf(&sb, "goby_go_memory_total_bytes %d\n", memoryTotalBytes)
-
-	sb.WriteString("# HELP goby_go_gc_cycles_total Total completed Go garbage collection cycles.\n")
-	sb.WriteString("# TYPE goby_go_gc_cycles_total counter\n")
-	fmt.Fprintf(&sb, "goby_go_gc_cycles_total %d\n", gcCycles)
-
-	sb.WriteString("# HELP goby_storage_posix_root_opens_total Total lazy POSIX media root descriptor opens.\n")
-	sb.WriteString("# TYPE goby_storage_posix_root_opens_total counter\n")
-	fmt.Fprintf(&sb, "goby_storage_posix_root_opens_total %d\n", storage.POSIXRootOpens())
-
-	sb.WriteString("# EOF\n")
-
-	w.Header().Set("Content-Type", openMetricsContentType)
+	w.Header().Set("Content-Type", obs.OpenMetricsContentType)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(sb.String()))
+	_, _ = w.Write([]byte(obs.FormatNodeOpenMetrics(snap)))
 }

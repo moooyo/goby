@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -68,34 +69,42 @@ func (h *Handler) hydrateCollectionDetail(
 ) CollectionDetailResponse {
 	h.signCollection(principal, &detail.Collection)
 
-	access := userAccessFromPrincipal(principal)
 	entries := make([]CollectionEntryResponse, 0, len(detail.Entries))
 	items := make([]catalog.ItemSummary, 0, len(detail.Entries))
 
-	for _, e := range detail.Entries {
-		if h.catalog == nil {
+	if h.catalog == nil {
+		for _, e := range detail.Entries {
 			entries = append(entries, CollectionEntryResponse{
 				ItemID:   e.ItemID,
 				Position: e.Position,
 				AddedAt:  e.AddedAt,
 			})
-			continue
 		}
-		sum, err := h.catalog.GetItemSummary(ctx, access, e.ItemID)
-		if err != nil {
-			// Enforce catalog RBAC strictly: skip forbidden or deleted items so
-			// restricted media never leaks through shared or public collections.
-			continue
+	} else if len(detail.Entries) > 0 {
+		ids := make([]int64, 0, len(detail.Entries))
+		for _, e := range detail.Entries {
+			if e.ItemID > 0 {
+				ids = append(ids, e.ItemID)
+			}
 		}
-		h.signItemSummary(principal, &sum)
-		sumCopy := sum
-		entries = append(entries, CollectionEntryResponse{
-			ItemID:   e.ItemID,
-			Position: e.Position,
-			AddedAt:  e.AddedAt,
-			Item:     &sumCopy,
-		})
-		items = append(items, sum)
+		// Single batched PostgreSQL round-trip enforcing catalog RBAC strictly so
+		// restricted media never leaks through shared or public collections.
+		summaries, _ := h.catalog.GetItemSummaries(ctx, userAccessFromPrincipal(principal), ids)
+		for _, e := range detail.Entries {
+			sum, ok := summaries[e.ItemID]
+			if !ok {
+				continue
+			}
+			h.signItemSummary(principal, &sum)
+			sumCopy := sum
+			entries = append(entries, CollectionEntryResponse{
+				ItemID:   e.ItemID,
+				Position: e.Position,
+				AddedAt:  e.AddedAt,
+				Item:     &sumCopy,
+			})
+			items = append(items, sum)
+		}
 	}
 
 	col := detail.Collection
@@ -126,288 +135,192 @@ func (h *Handler) verifyCatalogItemAccess(ctx context.Context, principal identit
 	return nil
 }
 
-func (h *Handler) handleListCollections(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) requireCollectionsService() error {
 	if h.collections == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "collections service unavailable")
-		return
+		return httpedge.ServiceUnavailable("collections service unavailable")
 	}
-	offset, ok := parseIntQuery(r, "offset", 0, 0, 1_000_000)
-	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid offset parameter")
-		return
+	return nil
+}
+
+func (h *Handler) handleListCollections(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (CollectionListResponse, error) {
+	if err := h.requireCollectionsService(); err != nil {
+		return CollectionListResponse{}, err
 	}
-	limit, ok := parseIntQuery(r, "limit", 50, 1, 500)
+	offset, ok := httpedge.ParseIntQuery(r, "offset", 0, 0, 1_000_000)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid limit parameter")
-		return
+		return CollectionListResponse{}, httpedge.BadRequest("invalid offset parameter")
+	}
+	limit, ok := httpedge.ParseIntQuery(r, "limit", 50, 1, 500)
+	if !ok {
+		return CollectionListResponse{}, httpedge.BadRequest("invalid limit parameter")
 	}
 
 	kind := collections.Kind(strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind"))))
-	actor := collectionActorFromPrincipal(principal)
-	cols, total, err := h.collections.List(r.Context(), actor, collections.ListFilter{
+	cols, total, err := h.collections.List(r.Context(), collectionActorFromPrincipal(principal), collections.ListFilter{
 		Kind:   kind,
 		Limit:  limit,
 		Offset: offset,
 	})
 	if err != nil {
-		writeCollectionsError(w, err)
-		return
+		return CollectionListResponse{}, err
 	}
 	for i := range cols {
 		h.signCollection(principal, &cols[i])
 	}
-	writeJSON(w, http.StatusOK, CollectionListResponse{
+	return CollectionListResponse{
 		Collections: cols,
 		Total:       total,
 		Offset:      offset,
 		Limit:       limit,
-	})
+	}, nil
 }
 
-func (h *Handler) handleCreateCollection(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.collections == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "collections service unavailable")
-		return
-	}
-	var req collections.CreateInput
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
-		return
+func (h *Handler) handleCreateCollection(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req collections.CreateInput) (CollectionDetailResponse, error) {
+	if err := h.requireCollectionsService(); err != nil {
+		return CollectionDetailResponse{}, err
 	}
 	if err := h.verifyCatalogItemAccess(r.Context(), principal, req.ItemIDs); err != nil {
-		writeCollectionsError(w, err)
-		return
+		return CollectionDetailResponse{}, err
 	}
-
 	actor := collectionActorFromPrincipal(principal)
 	created, err := h.collections.Create(r.Context(), actor, req)
 	if err != nil {
-		writeCollectionsError(w, err)
-		return
+		return CollectionDetailResponse{}, err
 	}
 	detail, err := h.collections.Get(r.Context(), actor, created.ID)
 	if err != nil {
-		writeCollectionsError(w, err)
-		return
+		return CollectionDetailResponse{}, err
 	}
-	writeJSON(w, http.StatusCreated, h.hydrateCollectionDetail(r.Context(), principal, detail))
+	return h.hydrateCollectionDetail(r.Context(), principal, detail), nil
 }
 
-func (h *Handler) handleGetCollection(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.collections == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "collections service unavailable")
-		return
+func (h *Handler) handleGetCollection(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (CollectionDetailResponse, error) {
+	if err := h.requireCollectionsService(); err != nil {
+		return CollectionDetailResponse{}, err
 	}
-	collectionID, ok := parsePositiveID(r.PathValue("collectionId"))
+	collectionID, ok := httpedge.ParsePositiveID(r.PathValue("collectionId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid collectionId")
-		return
+		return CollectionDetailResponse{}, httpedge.BadRequest("invalid collectionId")
 	}
-
-	actor := collectionActorFromPrincipal(principal)
-	detail, err := h.collections.Get(r.Context(), actor, collectionID)
+	detail, err := h.collections.Get(r.Context(), collectionActorFromPrincipal(principal), collectionID)
 	if err != nil {
-		writeCollectionsError(w, err)
-		return
+		return CollectionDetailResponse{}, err
 	}
-	writeJSON(w, http.StatusOK, h.hydrateCollectionDetail(r.Context(), principal, detail))
+	return h.hydrateCollectionDetail(r.Context(), principal, detail), nil
 }
 
-func (h *Handler) handleUpdateCollection(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.collections == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "collections service unavailable")
-		return
+func (h *Handler) handleUpdateCollection(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req collections.UpdateInput) (collections.Collection, error) {
+	if err := h.requireCollectionsService(); err != nil {
+		return collections.Collection{}, err
 	}
-	collectionID, ok := parsePositiveID(r.PathValue("collectionId"))
+	collectionID, ok := httpedge.ParsePositiveID(r.PathValue("collectionId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid collectionId")
-		return
+		return collections.Collection{}, httpedge.BadRequest("invalid collectionId")
 	}
-	var req collections.UpdateInput
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
-		return
-	}
-
-	actor := collectionActorFromPrincipal(principal)
-	updated, err := h.collections.Update(r.Context(), actor, collectionID, req)
+	updated, err := h.collections.Update(r.Context(), collectionActorFromPrincipal(principal), collectionID, req)
 	if err != nil {
-		writeCollectionsError(w, err)
-		return
+		return collections.Collection{}, err
 	}
 	h.signCollection(principal, &updated)
-	writeJSON(w, http.StatusOK, updated)
+	return updated, nil
 }
 
-func (h *Handler) handleDeleteCollection(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.collections == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "collections service unavailable")
-		return
+func (h *Handler) handleDeleteCollection(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (httpedge.NoBody, error) {
+	if err := h.requireCollectionsService(); err != nil {
+		return httpedge.NoBody{}, err
 	}
-	collectionID, ok := parsePositiveID(r.PathValue("collectionId"))
+	collectionID, ok := httpedge.ParsePositiveID(r.PathValue("collectionId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid collectionId")
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid collectionId")
 	}
-
-	actor := collectionActorFromPrincipal(principal)
-	if err := h.collections.Delete(r.Context(), actor, collectionID); err != nil {
-		writeCollectionsError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	return httpedge.NoBody{}, h.collections.Delete(r.Context(), collectionActorFromPrincipal(principal), collectionID)
 }
 
-func (h *Handler) handleAddCollectionItems(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.collections == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "collections service unavailable")
-		return
+func (h *Handler) handleAddCollectionItems(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req collectionItemsRequest) (CollectionDetailResponse, error) {
+	if err := h.requireCollectionsService(); err != nil {
+		return CollectionDetailResponse{}, err
 	}
-	collectionID, ok := parsePositiveID(r.PathValue("collectionId"))
+	collectionID, ok := httpedge.ParsePositiveID(r.PathValue("collectionId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid collectionId")
-		return
-	}
-	var req collectionItemsRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
-		return
+		return CollectionDetailResponse{}, httpedge.BadRequest("invalid collectionId")
 	}
 	if err := h.verifyCatalogItemAccess(r.Context(), principal, req.ItemIDs); err != nil {
-		writeCollectionsError(w, err)
-		return
+		return CollectionDetailResponse{}, err
 	}
-
-	actor := collectionActorFromPrincipal(principal)
-	detail, err := h.collections.AddItems(r.Context(), actor, collectionID, req.ItemIDs)
+	detail, err := h.collections.AddItems(r.Context(), collectionActorFromPrincipal(principal), collectionID, req.ItemIDs)
 	if err != nil {
-		writeCollectionsError(w, err)
-		return
+		return CollectionDetailResponse{}, err
 	}
-	writeJSON(w, http.StatusOK, h.hydrateCollectionDetail(r.Context(), principal, detail))
+	return h.hydrateCollectionDetail(r.Context(), principal, detail), nil
 }
 
-func (h *Handler) handleRemoveCollectionItem(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.collections == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "collections service unavailable")
-		return
+func (h *Handler) handleRemoveCollectionItem(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (CollectionDetailResponse, error) {
+	if err := h.requireCollectionsService(); err != nil {
+		return CollectionDetailResponse{}, err
 	}
-	collectionID, ok := parsePositiveID(r.PathValue("collectionId"))
+	collectionID, ok := httpedge.ParsePositiveID(r.PathValue("collectionId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid collectionId")
-		return
+		return CollectionDetailResponse{}, httpedge.BadRequest("invalid collectionId")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		return
+		return CollectionDetailResponse{}, httpedge.BadRequest("invalid itemId")
 	}
-
-	actor := collectionActorFromPrincipal(principal)
-	detail, err := h.collections.RemoveItems(r.Context(), actor, collectionID, []int64{itemID})
+	detail, err := h.collections.RemoveItems(r.Context(), collectionActorFromPrincipal(principal), collectionID, []int64{itemID})
 	if err != nil {
-		writeCollectionsError(w, err)
-		return
+		return CollectionDetailResponse{}, err
 	}
-	writeJSON(w, http.StatusOK, h.hydrateCollectionDetail(r.Context(), principal, detail))
+	return h.hydrateCollectionDetail(r.Context(), principal, detail), nil
 }
 
-func (h *Handler) handleReorderCollectionItems(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.collections == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "collections service unavailable")
-		return
+func (h *Handler) handleReorderCollectionItems(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req collectionItemsRequest) (CollectionDetailResponse, error) {
+	if err := h.requireCollectionsService(); err != nil {
+		return CollectionDetailResponse{}, err
 	}
-	collectionID, ok := parsePositiveID(r.PathValue("collectionId"))
+	collectionID, ok := httpedge.ParsePositiveID(r.PathValue("collectionId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid collectionId")
-		return
+		return CollectionDetailResponse{}, httpedge.BadRequest("invalid collectionId")
 	}
-	var req collectionItemsRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
-		return
-	}
-
-	actor := collectionActorFromPrincipal(principal)
-	detail, err := h.collections.ReorderItems(r.Context(), actor, collectionID, req.ItemIDs)
+	detail, err := h.collections.ReorderItems(r.Context(), collectionActorFromPrincipal(principal), collectionID, req.ItemIDs)
 	if err != nil {
-		writeCollectionsError(w, err)
-		return
+		return CollectionDetailResponse{}, err
 	}
-	writeJSON(w, http.StatusOK, h.hydrateCollectionDetail(r.Context(), principal, detail))
+	return h.hydrateCollectionDetail(r.Context(), principal, detail), nil
 }
 
-func (h *Handler) handleSetCollectionShare(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.collections == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "collections service unavailable")
-		return
+func (h *Handler) handleSetCollectionShare(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req collectionShareRequest) (collections.Share, error) {
+	if err := h.requireCollectionsService(); err != nil {
+		return collections.Share{}, err
 	}
-	collectionID, ok := parsePositiveID(r.PathValue("collectionId"))
+	collectionID, ok := httpedge.ParsePositiveID(r.PathValue("collectionId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid collectionId")
-		return
+		return collections.Share{}, httpedge.BadRequest("invalid collectionId")
 	}
-	targetUserID, ok := parsePositiveID(r.PathValue("userId"))
+	targetUserID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
-		return
+		return collections.Share{}, httpedge.BadRequest("invalid userId")
 	}
-	var req collectionShareRequest
-	if err := decodeJSONBody(w, r, &req, true); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
-		return
+	if err := h.collections.SetShare(r.Context(), collectionActorFromPrincipal(principal), collectionID, targetUserID, req.CanEdit); err != nil {
+		return collections.Share{}, err
 	}
-
-	actor := collectionActorFromPrincipal(principal)
-	if err := h.collections.SetShare(r.Context(), actor, collectionID, targetUserID, req.CanEdit); err != nil {
-		writeCollectionsError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, collections.Share{
+	return collections.Share{
 		CollectionID: collectionID,
 		UserID:       targetUserID,
 		CanEdit:      req.CanEdit,
-	})
+	}, nil
 }
 
-func (h *Handler) handleRemoveCollectionShare(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.collections == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "collections service unavailable")
-		return
+func (h *Handler) handleRemoveCollectionShare(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (httpedge.NoBody, error) {
+	if err := h.requireCollectionsService(); err != nil {
+		return httpedge.NoBody{}, err
 	}
-	collectionID, ok := parsePositiveID(r.PathValue("collectionId"))
+	collectionID, ok := httpedge.ParsePositiveID(r.PathValue("collectionId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid collectionId")
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid collectionId")
 	}
-	targetUserID, ok := parsePositiveID(r.PathValue("userId"))
+	targetUserID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid userId")
 	}
-
-	actor := collectionActorFromPrincipal(principal)
-	if err := h.collections.RemoveShare(r.Context(), actor, collectionID, targetUserID); err != nil {
-		writeCollectionsError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func writeCollectionsError(w http.ResponseWriter, err error) {
-	if errors.Is(err, context.Canceled) {
-		return
-	}
-	switch {
-	case errors.Is(err, collections.ErrInvalidInput):
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-	case errors.Is(err, collections.ErrForbidden):
-		writeError(w, http.StatusForbidden, "forbidden", "access denied")
-	case errors.Is(err, collections.ErrNotFound):
-		writeError(w, http.StatusNotFound, "not_found", "collection not found")
-	case errors.Is(err, collections.ErrConflict):
-		writeError(w, http.StatusConflict, "conflict", "collection conflict")
-	default:
-		writeError(w, http.StatusInternalServerError, "internal_error", "collections operation failed")
-	}
+	return httpedge.NoBody{}, h.collections.RemoveShare(r.Context(), collectionActorFromPrincipal(principal), collectionID, targetUserID)
 }

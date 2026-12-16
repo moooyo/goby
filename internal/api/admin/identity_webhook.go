@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
@@ -87,146 +88,99 @@ type WebhookIngestResponse struct {
 	LibraryID    int64    `json:"library_id"`
 }
 
-func (h *Handler) handleMergeItems(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleMergeItems(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req MergeItemsRequest, audit *httpedge.AuditScope) (catalog.MergeResult, error) {
 	if h.identityGraph == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "identity graph service unavailable")
-		h.audit(w, r, principal, "items.merge", "", http.StatusServiceUnavailable)
-		return
-	}
-	var req MergeItemsRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid merge request payload")
-		h.audit(w, r, principal, "items.merge", "", http.StatusBadRequest)
-		return
+		return catalog.MergeResult{}, httpedge.ServiceUnavailable("identity graph service unavailable")
 	}
 	if req.TargetItemID <= 0 || len(req.SourceItemIDs) == 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "target_item_id and non-empty source_item_ids are required")
-		h.audit(w, r, principal, "items.merge", "", http.StatusBadRequest)
-		return
+		return catalog.MergeResult{}, httpedge.BadRequest("target_item_id and non-empty source_item_ids are required")
 	}
-	target := fmt.Sprintf("item:%d", req.TargetItemID)
+	audit.SetTarget(fmt.Sprintf("item:%d", req.TargetItemID))
 	res, err := h.identityGraph.MergeItems(r.Context(), req.TargetItemID, req.SourceItemIDs)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrIdentityItemNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "catalog item not found")
-			h.audit(w, r, principal, "items.merge", target, http.StatusNotFound)
+			return catalog.MergeResult{}, httpedge.NotFound("catalog item not found")
 		case errors.Is(err, ErrInvalidMergeRequest):
-			writeError(w, http.StatusBadRequest, "invalid_merge", "items cannot be merged (must be distinct items of the same library and kind)")
-			h.audit(w, r, principal, "items.merge", target, http.StatusBadRequest)
+			return catalog.MergeResult{}, httpedge.NewError(http.StatusBadRequest, "invalid_merge", "items cannot be merged (must be distinct items of the same library and kind)")
 		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to merge items")
-			h.audit(w, r, principal, "items.merge", target, http.StatusInternalServerError)
+			return catalog.MergeResult{}, httpedge.InternalError("failed to merge items")
 		}
-		return
 	}
 	if res.MergedSourceIDs == nil {
 		res.MergedSourceIDs = []int64{}
 	}
-	writeJSON(w, http.StatusOK, res)
-	h.audit(w, r, principal, "items.merge", target, http.StatusOK)
+	return res, nil
 }
 
-func (h *Handler) handleSplitVersion(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleSplitVersion(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req SplitVersionRequest, audit *httpedge.AuditScope) (SplitVersionResult, error) {
 	if h.identityGraph == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "identity graph service unavailable")
-		h.audit(w, r, principal, "items.split", "", http.StatusServiceUnavailable)
-		return
+		return SplitVersionResult{}, httpedge.ServiceUnavailable("identity graph service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		h.audit(w, r, principal, "items.split", "", http.StatusBadRequest)
-		return
+		return SplitVersionResult{}, httpedge.BadRequest("invalid itemId")
 	}
-	target := fmt.Sprintf("item:%d", itemID)
-	var req SplitVersionRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid split request payload")
-		h.audit(w, r, principal, "items.split", target, http.StatusBadRequest)
-		return
-	}
+	audit.SetTarget(fmt.Sprintf("item:%d", itemID))
 	if req.VersionID <= 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "positive version_id is required")
-		h.audit(w, r, principal, "items.split", target, http.StatusBadRequest)
-		return
+		return SplitVersionResult{}, httpedge.BadRequest("positive version_id is required")
 	}
 	res, err := h.identityGraph.SplitVersion(r.Context(), itemID, req.VersionID, req.Title)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrIdentityItemNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "catalog item or version not found")
-			h.audit(w, r, principal, "items.split", target, http.StatusNotFound)
+			return SplitVersionResult{}, httpedge.NotFound("catalog item or version not found")
 		case errors.Is(err, ErrCannotSplitVersion):
-			writeError(w, http.StatusConflict, "cannot_split", "item must have at least two versions to split")
-			h.audit(w, r, principal, "items.split", target, http.StatusConflict)
+			return SplitVersionResult{}, httpedge.Conflict("cannot_split", "item must have at least two versions to split")
 		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to split item version")
-			h.audit(w, r, principal, "items.split", target, http.StatusInternalServerError)
+			return SplitVersionResult{}, httpedge.InternalError("failed to split item version")
 		}
-		return
 	}
-	writeJSON(w, http.StatusCreated, SplitVersionResult{
+	return SplitVersionResult{
 		SourceItemID:     res.SourceItemID,
 		NewItemID:        res.NewItemID,
 		MovedVersionID:   res.MovedVersionID,
 		CopiedPlaystates: res.CopiedPlaystates,
 		LibraryID:        res.LibraryID,
-	})
-	h.audit(w, r, principal, "items.split", target, http.StatusCreated)
+	}, nil
 }
 
-func (h *Handler) handleWebhookIngest(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleWebhookIngest(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req WebhookIngestRequest, audit *httpedge.AuditScope) (WebhookIngestResponse, error) {
 	if h.jobs == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "job runner unavailable")
-		h.audit(w, r, principal, "webhooks.ingest", "", http.StatusServiceUnavailable)
-		return
-	}
-	var req WebhookIngestRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid webhook payload")
-		h.audit(w, r, principal, "webhooks.ingest", "", http.StatusBadRequest)
-		return
+		return WebhookIngestResponse{}, httpedge.ServiceUnavailable("job runner unavailable")
 	}
 
 	rawPaths, err := extractWebhookRawPaths(req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-		h.audit(w, r, principal, "webhooks.ingest", "", http.StatusBadRequest)
-		return
+		return WebhookIngestResponse{}, httpedge.BadRequest(err.Error())
 	}
 	if len(rawPaths) == 0 {
 		if strings.EqualFold(strings.TrimSpace(req.EventType), "Test") {
-			writeJSON(w, http.StatusAccepted, WebhookIngestResponse{
+			audit.SetTarget("test")
+			return WebhookIngestResponse{
 				JobsEnqueued: 0,
 				Prefixes:     []string{},
 				LibraryID:    req.LibraryID,
-			})
-			h.audit(w, r, principal, "webhooks.ingest", "test", http.StatusAccepted)
-			return
+			}, nil
 		}
-		writeError(w, http.StatusBadRequest, "invalid_request", "webhook payload contains no ingest paths")
-		h.audit(w, r, principal, "webhooks.ingest", "", http.StatusBadRequest)
-		return
+		return WebhookIngestResponse{}, httpedge.BadRequest("webhook payload contains no ingest paths")
 	}
 
 	var libs []LibrarySummary
 	if h.libraries != nil {
 		libs, err = h.libraries.ListLibraries(r.Context())
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to list libraries")
-			h.audit(w, r, principal, "webhooks.ingest", "", http.StatusInternalServerError)
-			return
+			return WebhookIngestResponse{}, httpedge.InternalError("failed to list libraries")
 		}
 	}
 
 	libraryID, prefixes, statusErr, code, msg := resolveWebhookTarget(req.LibraryID, rawPaths, libs)
 	if statusErr != 0 {
-		writeError(w, statusErr, code, msg)
-		h.audit(w, r, principal, "webhooks.ingest", fmt.Sprintf("library:%d", req.LibraryID), statusErr)
-		return
+		audit.SetTarget(fmt.Sprintf("library:%d", req.LibraryID))
+		return WebhookIngestResponse{}, httpedge.NewError(statusErr, code, msg)
 	}
 
+	audit.SetTarget(fmt.Sprintf("library:%d", libraryID))
 	jobsEnqueued := 0
 	for _, pfx := range prefixes {
 		resourceKey := fmt.Sprintf("library:%d:prefix:%s", libraryID, pfx)
@@ -240,21 +194,18 @@ func (h *Handler) handleWebhookIngest(w http.ResponseWriter, r *http.Request, pr
 			},
 		})
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to enqueue targeted library scan")
-			h.audit(w, r, principal, "webhooks.ingest", fmt.Sprintf("library:%d", libraryID), http.StatusInternalServerError)
-			return
+			return WebhookIngestResponse{}, httpedge.InternalError("failed to enqueue targeted library scan")
 		}
 		if inserted {
 			jobsEnqueued++
 		}
 	}
 
-	writeJSON(w, http.StatusAccepted, WebhookIngestResponse{
+	return WebhookIngestResponse{
 		JobsEnqueued: jobsEnqueued,
 		Prefixes:     prefixes,
 		LibraryID:    libraryID,
-	})
-	h.audit(w, r, principal, "webhooks.ingest", fmt.Sprintf("library:%d", libraryID), http.StatusAccepted)
+	}, nil
 }
 
 func extractWebhookRawPaths(req WebhookIngestRequest) ([]string, error) {

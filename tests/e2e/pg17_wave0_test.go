@@ -1,4 +1,4 @@
-package main
+package e2e_test
 
 import (
 	"context"
@@ -18,6 +18,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 // TestPG17Wave0Hardening verifies Wave 0 PostgreSQL 17 SQL paths end-to-end against real PG17:
@@ -29,11 +30,11 @@ import (
 //  5. Catalog SQL fallback enforces case-insensitive BlockedTags and pushes kinds filter before LIMIT.
 //  6. Identity HasAnyUser and EnableUser remove persisted revocations across restart (WarmRevocations).
 func TestPG17Wave0Hardening(t *testing.T) {
-	dbURL := requirePG17TestURL(t)
+	dbURL := testutil.RequirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	pool := resetCleanRoomDB(t, ctx, dbURL)
+	pool := testutil.ResetCleanRoomDB(t, ctx, dbURL)
 	defer pool.Close()
 
 	// 1. Verify migration idempotency.
@@ -99,7 +100,7 @@ func TestPG17Wave0Hardening(t *testing.T) {
 		t.Fatalf("mkdir movie dir: %v", err)
 	}
 	mp4Path := filepath.Join(movieDir, "Arrival (2016).mp4")
-	if err := os.WriteFile(mp4Path, buildSyntheticMP4(t), 0o644); err != nil {
+	if err := os.WriteFile(mp4Path, testutil.BuildSyntheticMP4(t), 0o644); err != nil {
 		t.Fatalf("write mp4: %v", err)
 	}
 	oldTime := time.Now().UTC().Add(-2 * time.Hour)

@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
 )
@@ -28,25 +30,25 @@ var ErrLibraryConflict = errors.New("adminapi: library already exists")
 
 // LibrarySummary describes a configured media library in /admin/v1.
 type LibrarySummary struct {
-	ID                    int64  `json:"id"`
-	Name                  string `json:"name"`
-	Kind                  string `json:"kind"`
-	StorageURI            string `json:"storage_uri"`
-	DefaultOrderingScheme string `json:"default_ordering_scheme,omitempty"`
-	ItemCount             int    `json:"item_count"`
+	ID                    int64                  `json:"id"`
+	Name                  string                 `json:"name"`
+	Kind                  catalog.LibraryKind    `json:"kind"`
+	StorageURI            string                 `json:"storage_uri"`
+	DefaultOrderingScheme catalog.OrderingScheme `json:"default_ordering_scheme,omitempty"`
+	ItemCount             int                    `json:"item_count"`
 }
 
 // CreateLibraryInput specifies parameters for creating a media library.
 type CreateLibraryInput struct {
-	Name       string `json:"name"`
-	Kind       string `json:"kind"`
-	StorageURI string `json:"storage_uri"`
+	Name       string              `json:"name"`
+	Kind       catalog.LibraryKind `json:"kind"`
+	StorageURI string              `json:"storage_uri"`
 }
 
 // UpdateLibraryInput specifies mutable library attributes for PATCH /admin/v1/libraries/{libraryId}.
 type UpdateLibraryInput struct {
-	Name                  *string `json:"name,omitempty"`
-	DefaultOrderingScheme *string `json:"default_ordering_scheme,omitempty"`
+	Name                  *string                 `json:"name,omitempty"`
+	DefaultOrderingScheme *catalog.OrderingScheme `json:"default_ordering_scheme,omitempty"`
 }
 
 // LibraryAdmin abstracts media library CRUD for /admin/v1 and initial bootstrap
@@ -58,12 +60,6 @@ type LibraryAdmin interface {
 	DeleteLibrary(ctx context.Context, libraryID int64) error
 }
 
-// SetupLock optionally coordinates first-run initialization across homogeneous
-// replicas (e.g. via a PostgreSQL advisory lock).
-type SetupLock interface {
-	WithSetupLock(ctx context.Context, fn func(context.Context) error) error
-}
-
 // SetupStatusResponse is returned by GET /admin/v1/setup/status.
 type SetupStatusResponse struct {
 	Initialized bool `json:"initialized"`
@@ -71,11 +67,11 @@ type SetupStatusResponse struct {
 
 // InitializeSetupRequest is the payload for POST /admin/v1/setup/initialize.
 type InitializeSetupRequest struct {
-	Username    string `json:"username"`
-	Password    string `json:"password"`
-	LibraryName string `json:"library_name,omitempty"`
-	LibraryKind string `json:"library_kind,omitempty"`
-	LibraryPath string `json:"library_path,omitempty"`
+	Username    string              `json:"username"`
+	Password    string              `json:"password"`
+	LibraryName string              `json:"library_name,omitempty"`
+	LibraryKind catalog.LibraryKind `json:"library_kind,omitempty"`
+	LibraryPath string              `json:"library_path,omitempty"`
 }
 
 // InitializeSetupResponse is returned by POST /admin/v1/setup/initialize.
@@ -96,33 +92,24 @@ type LibrariesResponse struct {
 
 var processSetupMu sync.Mutex
 
-func (h *Handler) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleSetupStatus(_ http.ResponseWriter, r *http.Request, _ httpedge.NoBody) (SetupStatusResponse, error) {
 	if h.identity == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "identity service unavailable")
-		return
+		return SetupStatusResponse{}, httpedge.ServiceUnavailable("identity service unavailable")
 	}
 	initialized, err := h.identity.HasAnyUser(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to inspect initialization status")
-		return
+		return SetupStatusResponse{}, httpedge.InternalError("failed to inspect initialization status")
 	}
-	writeJSON(w, http.StatusOK, SetupStatusResponse{Initialized: initialized})
+	return SetupStatusResponse{Initialized: initialized}, nil
 }
 
-func (h *Handler) handleSetupInitialize(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleSetupInitialize(w http.ResponseWriter, r *http.Request, req InitializeSetupRequest) (InitializeSetupResponse, error) {
 	if h.identity == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "identity service unavailable")
-		return
-	}
-	var req InitializeSetupRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid setup payload")
-		return
+		return InitializeSetupResponse{}, httpedge.ServiceUnavailable("identity service unavailable")
 	}
 	username := strings.TrimSpace(req.Username)
 	if username == "" || len(req.Password) < 8 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "username is required and password must be at least 8 characters")
-		return
+		return InitializeSetupResponse{}, httpedge.BadRequest("username is required and password must be at least 8 characters")
 	}
 
 	var resp InitializeSetupResponse
@@ -146,9 +133,9 @@ func (h *Handler) handleSetupInitialize(w http.ResponseWriter, r *http.Request) 
 			if libName == "" {
 				libName = "Movies"
 			}
-			libKind := strings.ToLower(strings.TrimSpace(req.LibraryKind))
+			libKind := catalog.LibraryKind(strings.ToLower(strings.TrimSpace(string(req.LibraryKind))))
 			if libKind == "" {
-				libKind = "movie"
+				libKind = catalog.LibraryKindMovie
 			}
 			if !isValidLibraryKind(libKind) {
 				return fmt.Errorf("%w: invalid library_kind %q", errBadSetupInput, libKind)
@@ -221,135 +208,94 @@ func (h *Handler) handleSetupInitialize(w http.ResponseWriter, r *http.Request) 
 		return nil
 	}
 
-	var err error
-	if h.setupLock != nil {
-		err = h.setupLock.WithSetupLock(r.Context(), run)
-	} else {
-		processSetupMu.Lock()
-		err = run(r.Context())
-		processSetupMu.Unlock()
-	}
+	processSetupMu.Lock()
+	err := run(r.Context())
+	processSetupMu.Unlock()
 	if err != nil {
+		var apiErr *httpedge.APIError
 		switch {
 		case errors.Is(err, ErrAlreadyInitialized):
-			writeError(w, http.StatusConflict, "already_initialized", "server is already initialized")
-			h.audit(w, r, identity.Principal{}, "setup.initialize", "username:"+username, http.StatusConflict)
+			apiErr = httpedge.Conflict("already_initialized", "server is already initialized")
 		case errors.Is(err, errBadSetupInput), errors.Is(err, ErrInvalidStorageURI):
-			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-			h.audit(w, r, identity.Principal{}, "setup.initialize", "username:"+username, http.StatusBadRequest)
+			apiErr = httpedge.BadRequest(err.Error())
 		case errors.Is(err, identity.ErrConflict):
-			writeError(w, http.StatusConflict, "already_initialized", "user already exists")
-			h.audit(w, r, identity.Principal{}, "setup.initialize", "username:"+username, http.StatusConflict)
+			apiErr = httpedge.Conflict("already_initialized", "user already exists")
 		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to initialize server")
-			h.audit(w, r, identity.Principal{}, "setup.initialize", "username:"+username, http.StatusInternalServerError)
+			apiErr = httpedge.InternalError("failed to initialize server")
 		}
-		return
+		h.audit(w, r, identity.Principal{}, "setup.initialize", "username:"+username, apiErr.Status)
+		return InitializeSetupResponse{}, apiErr
 	}
 
-	writeJSON(w, http.StatusCreated, resp)
 	h.audit(w, r, identity.Principal{User: resp.User, SessionID: resp.SessionID}, "setup.initialize", fmt.Sprintf("user:%d", resp.User.ID), http.StatusCreated)
+	return resp, nil
 }
 
 var errBadSetupInput = errors.New("invalid setup input")
 
-func (h *Handler) handleListLibraries(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleListLibraries(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (LibrariesResponse, error) {
 	if h.libraries == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "library management unavailable")
-		return
+		return LibrariesResponse{}, httpedge.ServiceUnavailable("library management unavailable")
 	}
 	libs, err := h.libraries.ListLibraries(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list libraries")
-		return
+		return LibrariesResponse{}, httpedge.InternalError("failed to list libraries")
 	}
 	if libs == nil {
 		libs = []LibrarySummary{}
 	}
-	writeJSON(w, http.StatusOK, LibrariesResponse{
-		Libraries: libs,
-		Total:     len(libs),
-	})
+	return LibrariesResponse{Libraries: libs, Total: len(libs)}, nil
 }
 
-func (h *Handler) handleCreateLibrary(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleCreateLibrary(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req CreateLibraryInput, audit *httpedge.AuditScope) (LibrarySummary, error) {
 	if h.libraries == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "library management unavailable")
-		h.audit(w, r, principal, "library.create", "", http.StatusServiceUnavailable)
-		return
-	}
-	var req CreateLibraryInput
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid library payload")
-		h.audit(w, r, principal, "library.create", "", http.StatusBadRequest)
-		return
+		return LibrarySummary{}, httpedge.ServiceUnavailable("library management unavailable")
 	}
 	req.Name = strings.TrimSpace(req.Name)
-	req.Kind = strings.ToLower(strings.TrimSpace(req.Kind))
+	req.Kind = catalog.LibraryKind(strings.ToLower(strings.TrimSpace(string(req.Kind))))
 	req.StorageURI = strings.TrimSpace(req.StorageURI)
+	audit.SetTarget("name:" + req.Name)
 	if req.Name == "" || !isValidLibraryKind(req.Kind) || req.StorageURI == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "name, valid kind (movie|tv|music|mixed), and storage_uri are required")
-		h.audit(w, r, principal, "library.create", "name:"+req.Name, http.StatusBadRequest)
-		return
+		return LibrarySummary{}, httpedge.BadRequest("name, valid kind (movie|tv|music|mixed), and storage_uri are required")
 	}
 	created, err := h.libraries.CreateLibrary(r.Context(), req)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidStorageURI):
-			writeError(w, http.StatusBadRequest, "invalid_storage_uri", err.Error())
-			h.audit(w, r, principal, "library.create", "name:"+req.Name, http.StatusBadRequest)
+			return LibrarySummary{}, httpedge.NewError(http.StatusBadRequest, "invalid_storage_uri", err.Error())
 		case errors.Is(err, ErrLibraryConflict):
-			writeError(w, http.StatusConflict, "conflict", "library name already exists")
-			h.audit(w, r, principal, "library.create", "name:"+req.Name, http.StatusConflict)
+			return LibrarySummary{}, httpedge.Conflict("conflict", "library name already exists")
 		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to create library")
-			h.audit(w, r, principal, "library.create", "name:"+req.Name, http.StatusInternalServerError)
+			return LibrarySummary{}, httpedge.InternalError("failed to create library")
 		}
-		return
 	}
-	writeJSON(w, http.StatusCreated, created)
-	h.audit(w, r, principal, "library.create", fmt.Sprintf("library:%d", created.ID), http.StatusCreated)
+	audit.SetTarget(fmt.Sprintf("library:%d", created.ID))
+	return created, nil
 }
 
-func (h *Handler) handleUpdateLibrary(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleUpdateLibrary(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req UpdateLibraryInput, audit *httpedge.AuditScope) (LibrarySummary, error) {
 	if h.libraries == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "library management unavailable")
-		h.audit(w, r, principal, "library.update", "", http.StatusServiceUnavailable)
-		return
+		return LibrarySummary{}, httpedge.ServiceUnavailable("library management unavailable")
 	}
-	libraryID, ok := parsePositiveID(r.PathValue("libraryId"))
+	libraryID, ok := httpedge.ParsePositiveID(r.PathValue("libraryId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid libraryId")
-		h.audit(w, r, principal, "library.update", "", http.StatusBadRequest)
-		return
+		return LibrarySummary{}, httpedge.BadRequest("invalid libraryId")
 	}
-	target := fmt.Sprintf("library:%d", libraryID)
-	var req UpdateLibraryInput
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid library update payload")
-		h.audit(w, r, principal, "library.update", target, http.StatusBadRequest)
-		return
-	}
+	audit.SetTarget(fmt.Sprintf("library:%d", libraryID))
 	if req.Name == nil && req.DefaultOrderingScheme == nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "at least one of name or default_ordering_scheme is required")
-		h.audit(w, r, principal, "library.update", target, http.StatusBadRequest)
-		return
+		return LibrarySummary{}, httpedge.BadRequest("at least one of name or default_ordering_scheme is required")
 	}
 	if req.Name != nil {
 		trimmed := strings.TrimSpace(*req.Name)
 		if trimmed == "" {
-			writeError(w, http.StatusBadRequest, "invalid_request", "name must not be empty")
-			h.audit(w, r, principal, "library.update", target, http.StatusBadRequest)
-			return
+			return LibrarySummary{}, httpedge.BadRequest("name must not be empty")
 		}
 		req.Name = &trimmed
 	}
 	if req.DefaultOrderingScheme != nil {
-		scheme := strings.ToLower(strings.TrimSpace(*req.DefaultOrderingScheme))
+		scheme := catalog.OrderingScheme(strings.ToLower(strings.TrimSpace(string(*req.DefaultOrderingScheme))))
 		if !isValidOrderingScheme(scheme) {
-			writeError(w, http.StatusBadRequest, "invalid_request", "default_ordering_scheme must be one of aired|dvd|absolute|custom")
-			h.audit(w, r, principal, "library.update", target, http.StatusBadRequest)
-			return
+			return LibrarySummary{}, httpedge.BadRequest("default_ordering_scheme must be one of aired|dvd|absolute|custom")
 		}
 		req.DefaultOrderingScheme = &scheme
 	}
@@ -357,63 +303,49 @@ func (h *Handler) handleUpdateLibrary(w http.ResponseWriter, r *http.Request, pr
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrLibraryNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "library not found")
-			h.audit(w, r, principal, "library.update", target, http.StatusNotFound)
+			return LibrarySummary{}, httpedge.NotFound("library not found")
 		case errors.Is(err, ErrLibraryConflict):
-			writeError(w, http.StatusConflict, "conflict", "library name already exists")
-			h.audit(w, r, principal, "library.update", target, http.StatusConflict)
+			return LibrarySummary{}, httpedge.Conflict("conflict", "library name already exists")
 		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update library")
-			h.audit(w, r, principal, "library.update", target, http.StatusInternalServerError)
+			return LibrarySummary{}, httpedge.InternalError("failed to update library")
 		}
-		return
 	}
-	writeJSON(w, http.StatusOK, updated)
-	h.audit(w, r, principal, "library.update", target, http.StatusOK)
+	return updated, nil
 }
 
-func (h *Handler) handleDeleteLibrary(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleDeleteLibrary(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
 	if h.libraries == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "library management unavailable")
-		h.audit(w, r, principal, "library.delete", "", http.StatusServiceUnavailable)
-		return
+		return httpedge.NoBody{}, httpedge.ServiceUnavailable("library management unavailable")
 	}
-	libraryID, ok := parsePositiveID(r.PathValue("libraryId"))
+	libraryID, ok := httpedge.ParsePositiveID(r.PathValue("libraryId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid libraryId")
-		h.audit(w, r, principal, "library.delete", "", http.StatusBadRequest)
-		return
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid libraryId")
 	}
-	target := fmt.Sprintf("library:%d", libraryID)
+	audit.SetTarget(fmt.Sprintf("library:%d", libraryID))
 	if err := h.libraries.DeleteLibrary(r.Context(), libraryID); err != nil {
 		if errors.Is(err, ErrLibraryNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "library not found")
-			h.audit(w, r, principal, "library.delete", target, http.StatusNotFound)
-			return
+			return httpedge.NoBody{}, httpedge.NotFound("library not found")
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete library")
-		h.audit(w, r, principal, "library.delete", target, http.StatusInternalServerError)
-		return
+		return httpedge.NoBody{}, httpedge.InternalError("failed to delete library")
 	}
 	if h.onLibraryDeleted != nil {
 		h.onLibraryDeleted(libraryID)
 	}
-	w.WriteHeader(http.StatusNoContent)
-	h.audit(w, r, principal, "library.delete", target, http.StatusNoContent)
+	return httpedge.NoBody{}, nil
 }
 
-func isValidLibraryKind(kind string) bool {
+func isValidLibraryKind(kind catalog.LibraryKind) bool {
 	switch kind {
-	case "movie", "tv", "music", "mixed":
+	case catalog.LibraryKindMovie, catalog.LibraryKindTV, catalog.LibraryKindMusic, catalog.LibraryKindMixed:
 		return true
 	default:
 		return false
 	}
 }
 
-func isValidOrderingScheme(scheme string) bool {
+func isValidOrderingScheme(scheme catalog.OrderingScheme) bool {
 	switch scheme {
-	case "aired", "dvd", "absolute", "custom":
+	case catalog.OrderingAired, catalog.OrderingDVD, catalog.OrderingAbsolute, catalog.OrderingCustom:
 		return true
 	default:
 		return false

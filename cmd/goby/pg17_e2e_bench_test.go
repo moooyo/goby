@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,34 +34,18 @@ import (
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
-	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 func requirePG17TestURL(t *testing.T) string {
 	t.Helper()
-	u := strings.TrimSpace(os.Getenv("GOBY_PG17_TEST_URL"))
-	if u == "" {
-		t.Skip("set GOBY_PG17_TEST_URL to run real PostgreSQL 17 integration and scale benchmarks")
-	}
-	return u
+	return testutil.RequirePG17TestURL(t)
 }
 
 func resetCleanRoomDB(t *testing.T, ctx context.Context, dbURL string) *pgxpool.Pool {
 	t.Helper()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("pgxpool.New: %v", err)
-	}
-	if _, err := pool.Exec(ctx, "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"); err != nil {
-		pool.Close()
-		t.Fatalf("reset schema: %v", err)
-	}
-	if err := pg.Migrate(ctx, pool); err != nil {
-		pool.Close()
-		t.Fatalf("pg.Migrate: %v", err)
-	}
-	return pool
+	return testutil.ResetCleanRoomDB(t, ctx, dbURL)
 }
 
 // TestPG17TwoNodeE2EAndRealFFmpeg runs a real end-to-end verification against
@@ -631,9 +614,9 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 			if len(initSeg) == 0 || len(seg1) == 0 {
 				t.Fatalf("expected init + seg1 bytes, got init=%d seg1=%d", len(initSeg), len(seg1))
 			}
-			frag := parseTestFMP4Fragment(t, initSeg, seg1)
+			frag := testutil.ParseFMP4Fragment(t, initSeg, seg1)
 			gotStartMS := int64(frag.BaseDecodeTime) * 1000 / int64(frag.Timescale)
-			wantSeq := uint32(1)*testChunkedSequenceStride + 1
+			wantSeq := uint32(1)*testutil.ChunkedSequenceStride + 1
 			if frag.Sequence != wantSeq {
 				t.Fatalf("expected seeked seg1 mfhd.sequence_number=%d, got %d", wantSeq, frag.Sequence)
 			}
@@ -698,32 +681,7 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 // Report deltas separately so setup and catalog work cannot mask media costs.
 func benchCPUPhase(t *testing.T, name string) func() {
 	t.Helper()
-	pgStat := os.Getenv("GOBY_BENCH_PG_CPU_STAT")
-	if pgStat == "" {
-		return func() {}
-	}
-	read := func(path string) int64 {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for line := range strings.SplitSeq(string(raw), "\n") {
-			if value, ok := strings.CutPrefix(line, "usage_usec "); ok {
-				n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return n
-			}
-		}
-		t.Fatalf("missing cgroup usage_usec: %s", path)
-		return 0
-	}
-	const localStat = "/sys/fs/cgroup/cpu.stat"
-	local, pg := read(localStat), read(pgStat)
-	return func() {
-		fmt.Printf("BENCH_CPU phase=%s server_and_driver_us=%d pg_us=%d\n", name, read(localStat)-local, read(pgStat)-pg)
-	}
+	return testutil.BenchCPUPhase(t, name)
 }
 
 // TestPG17ScaleBenchmarks runs the 4 core scale benchmarks against real
@@ -1356,39 +1314,13 @@ func mustGetOK(t *testing.T, u string) []byte {
 	return b
 }
 
-func sha256Bytes(data []byte) []byte {
-	sum := sha256.Sum256(data)
-	return sum[:]
-}
+func sha256Bytes(data []byte) []byte { return testutil.SHA256Bytes(data) }
 
-// buildSyntheticMP4 builds a compact self-contained MP4 parseable by both
-// pure-Go kernel/probe and kernel/cmaf. When ffmpeg is available, it synthesizes
-// a real 8s AV1+AAC MP4 (4 natural GOPs) so native pure-Go probing succeeds with
-// zero ffprobe fallbacks even when FallbackProber is enabled on NewPGNode.
 func buildSyntheticMP4(t *testing.T) []byte {
 	t.Helper()
 	_ = strconv.Itoa(0)
 	_ = cmaf.CodecH264
-	if ffmpegBin, err := exec.LookPath("ffmpeg"); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		outPath := filepath.Join(t.TempDir(), "bench_fixture.mp4")
-		cmd := exec.CommandContext(ctx, ffmpegBin,
-			"-hide_banner", "-loglevel", "error", "-y",
-			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=8",
-			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
-			"-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-threads", "2", "-g", "48",
-			"-c:a", "aac", "-b:a", "64k", "-ac", "2",
-			"-movflags", "+faststart",
-			outPath,
-		)
-		if err := cmd.Run(); err == nil {
-			if raw, readErr := os.ReadFile(outPath); readErr == nil && len(raw) > 0 {
-				return raw
-			}
-		}
-	}
-	return buildSyntheticAVMP4()
+	return testutil.BuildSyntheticMP4(t)
 }
 
 // TestPG17CJKBigramOrderedSearchAccuracy verifies Step 3b's O(K) pre-sorted

@@ -5,6 +5,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
@@ -22,66 +23,57 @@ type ItemDownloadResponse struct {
 	ExpiresInMS int64  `json:"expires_in_ms"`
 }
 
-func (h *Handler) handleItemDownload(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleItemDownload(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (ItemDownloadResponse, error) {
 	if h.catalog == nil || h.mediaPlane == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "download service unavailable")
-		return
+		return ItemDownloadResponse{}, httpedge.ServiceUnavailable("download service unavailable")
 	}
 	if !principal.User.AllowDownload {
-		writeError(w, http.StatusForbidden, "download_forbidden", "download permission is not enabled for this account")
-		return
+		return ItemDownloadResponse{}, httpedge.NewError(http.StatusForbidden, "download_forbidden", "download permission is not enabled for this account")
 	}
 
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		return
+		return ItemDownloadResponse{}, httpedge.BadRequest("invalid itemId")
 	}
 
 	var requestedAssetID, requestedVersionID int64
 	if raw := strings.TrimSpace(r.URL.Query().Get("asset_id")); raw != "" {
-		id, valid := parsePositiveID(raw)
+		id, valid := httpedge.ParsePositiveID(raw)
 		if !valid {
-			writeError(w, http.StatusBadRequest, "invalid_request", "invalid asset_id parameter")
-			return
+			return ItemDownloadResponse{}, httpedge.BadRequest("invalid asset_id parameter")
 		}
 		requestedAssetID = id
 	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("version_id")); raw != "" {
-		id, valid := parsePositiveID(raw)
+		id, valid := httpedge.ParsePositiveID(raw)
 		if !valid {
-			writeError(w, http.StatusBadRequest, "invalid_request", "invalid version_id parameter")
-			return
+			return ItemDownloadResponse{}, httpedge.BadRequest("invalid version_id parameter")
 		}
 		requestedVersionID = id
 	}
 
-	access := userAccessFromPrincipal(principal)
-	detail, err := h.catalog.PlaybackSources(r.Context(), access, itemID)
+	detail, err := h.catalog.PlaybackSources(r.Context(), userAccessFromPrincipal(principal), itemID)
 	if err != nil {
-		writeCatalogError(w, err)
-		return
+		return ItemDownloadResponse{}, err
 	}
 
 	asset, found := selectDownloadAsset(detail, requestedVersionID, requestedAssetID)
 	if !found {
-		writeError(w, http.StatusNotFound, "not_found", "no downloadable media asset found for item")
-		return
+		return ItemDownloadResponse{}, httpedge.NotFound("no downloadable media asset found for item")
 	}
 
 	ttl := h.ticketTTL
 	claims := playback.BuildDownloadClaims(principal, detail.LibraryID, asset)
 	downloadURL, err := h.mediaPlane.SignedDownloadURL(asset.ID, claims, ttl)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to sign download URL")
-		return
+		return ItemDownloadResponse{}, httpedge.InternalError("failed to sign download URL")
 	}
 
 	filename := path.Base(asset.RelPath)
 	if filename == "" || filename == "." || filename == "/" {
 		filename = detail.Title
 	}
-	writeJSON(w, http.StatusOK, ItemDownloadResponse{
+	return ItemDownloadResponse{
 		ItemID:      detail.ID,
 		AssetID:     asset.ID,
 		Filename:    filename,
@@ -89,7 +81,7 @@ func (h *Handler) handleItemDownload(w http.ResponseWriter, r *http.Request, pri
 		Container:   asset.Container,
 		DownloadURL: downloadURL,
 		ExpiresInMS: ttl.Milliseconds(),
-	})
+	}, nil
 }
 
 func selectDownloadAsset(detail *catalog.ItemDetail, versionID, assetID int64) (catalog.MediaAsset, bool) {

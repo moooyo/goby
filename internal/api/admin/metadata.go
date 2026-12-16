@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
@@ -56,39 +56,34 @@ type UnlockMetadataFieldsRequest struct {
 	UnlockAll bool     `json:"unlock_all,omitempty"`
 }
 
-func (h *Handler) handleListMetadataProviders(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleListMetadataProviders(_ http.ResponseWriter, _ *http.Request, _ identity.Principal, _ httpedge.NoBody) (MetadataProvidersResponse, error) {
 	if h.metadata == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
-		return
+		return MetadataProvidersResponse{}, httpedge.ServiceUnavailable("metadata service unavailable")
 	}
 	providers := h.metadata.ProviderNames()
 	if providers == nil {
 		providers = []string{}
 	}
-	writeJSON(w, http.StatusOK, MetadataProvidersResponse{Providers: providers})
+	return MetadataProvidersResponse{Providers: providers}, nil
 }
 
-func (h *Handler) handleSearchMetadata(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleSearchMetadata(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (MetadataSearchResponse, error) {
 	if h.metadata == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
-		return
+		return MetadataSearchResponse{}, httpedge.ServiceUnavailable("metadata service unavailable")
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "query parameter q is required")
-		return
+		return MetadataSearchResponse{}, httpedge.BadRequest("query parameter q is required")
 	}
 	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
 	if kind != "" && !metacodec.ValidKind(kind) {
-		writeError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("invalid kind %q", kind))
-		return
+		return MetadataSearchResponse{}, httpedge.BadRequest(fmt.Sprintf("invalid kind %q", kind))
 	}
 	var year int
 	if rawYear := strings.TrimSpace(r.URL.Query().Get("year")); rawYear != "" {
 		parsed, err := strconv.Atoi(rawYear)
 		if err != nil || parsed < 0 {
-			writeError(w, http.StatusBadRequest, "invalid_request", "invalid year parameter")
-			return
+			return MetadataSearchResponse{}, httpedge.BadRequest("invalid year parameter")
 		}
 		year = parsed
 	}
@@ -102,77 +97,51 @@ func (h *Handler) handleSearchMetadata(w http.ResponseWriter, r *http.Request, _
 		Language: language,
 	})
 	if err != nil {
-		writeMetadataError(w, err)
-		return
+		return MetadataSearchResponse{}, err
 	}
 	if candidates == nil {
 		candidates = []MetadataCandidate{}
 	}
-	writeJSON(w, http.StatusOK, MetadataSearchResponse{Candidates: candidates})
+	return MetadataSearchResponse{Candidates: candidates}, nil
 }
 
-func (h *Handler) handleScrapeMetadata(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleScrapeMetadata(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req ScrapeMetadataRequest, audit *httpedge.AuditScope) (MetadataDocument, error) {
 	if h.metadata == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
-		h.audit(w, r, principal, "metadata.scrape", "", http.StatusServiceUnavailable)
-		return
+		return MetadataDocument{}, httpedge.ServiceUnavailable("metadata service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		h.audit(w, r, principal, "metadata.scrape", "", http.StatusBadRequest)
-		return
+		return MetadataDocument{}, httpedge.BadRequest("invalid itemId")
 	}
-	target := fmt.Sprintf("item:%d", itemID)
-	var req ScrapeMetadataRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid metadata scrape payload")
-		h.audit(w, r, principal, "metadata.scrape", target, http.StatusBadRequest)
-		return
-	}
+	audit.SetTarget(fmt.Sprintf("item:%d", itemID))
 	provider := strings.TrimSpace(req.Provider)
 	externalID := strings.TrimSpace(req.ExternalID)
 	if provider == "" || externalID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "provider and external_id are required")
-		h.audit(w, r, principal, "metadata.scrape", target, http.StatusBadRequest)
-		return
+		return MetadataDocument{}, httpedge.BadRequest("provider and external_id are required")
 	}
 	canon, locks, err := h.metadata.ReidentifyItem(r.Context(), itemID, provider, externalID, req.UnlockAll)
 	if err != nil {
-		status := writeMetadataError(w, err)
-		h.audit(w, r, principal, "metadata.scrape", target, status)
-		return
+		return MetadataDocument{}, err
 	}
 	if locks == nil {
 		locks = []string{}
 	}
-	writeJSON(w, http.StatusOK, MetadataDocument{
+	return MetadataDocument{
 		ItemID:       itemID,
 		Metadata:     canon,
 		LockedFields: locks,
-	})
-	h.audit(w, r, principal, "metadata.scrape", target, http.StatusOK)
+	}, nil
 }
 
-func (h *Handler) handleUnlockMetadataFields(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleUnlockMetadataFields(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req UnlockMetadataFieldsRequest, audit *httpedge.AuditScope) (MetadataDocument, error) {
 	if h.metadata == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
-		h.audit(w, r, principal, "metadata.unlock", "", http.StatusServiceUnavailable)
-		return
+		return MetadataDocument{}, httpedge.ServiceUnavailable("metadata service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		h.audit(w, r, principal, "metadata.unlock", "", http.StatusBadRequest)
-		return
+		return MetadataDocument{}, httpedge.BadRequest("invalid itemId")
 	}
-	target := fmt.Sprintf("item:%d", itemID)
-	var req UnlockMetadataFieldsRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid metadata unlock payload")
-		h.audit(w, r, principal, "metadata.unlock", target, http.StatusBadRequest)
-		return
-	}
+	audit.SetTarget(fmt.Sprintf("item:%d", itemID))
 	cleanFields := make([]string, 0, len(req.Fields))
 	for _, f := range req.Fields {
 		if trimmed := strings.TrimSpace(f); trimmed != "" {
@@ -180,9 +149,7 @@ func (h *Handler) handleUnlockMetadataFields(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	if !req.UnlockAll && len(cleanFields) == 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "fields must be non-empty unless unlock_all is true")
-		h.audit(w, r, principal, "metadata.unlock", target, http.StatusBadRequest)
-		return
+		return MetadataDocument{}, httpedge.BadRequest("fields must be non-empty unless unlock_all is true")
 	}
 	var (
 		stored metadata.StoredMetadata
@@ -194,51 +161,35 @@ func (h *Handler) handleUnlockMetadataFields(w http.ResponseWriter, r *http.Requ
 		stored, err = h.metadata.UnlockFields(r.Context(), itemID, cleanFields)
 	}
 	if err != nil {
-		status := writeMetadataError(w, err)
-		h.audit(w, r, principal, "metadata.unlock", target, status)
-		return
+		return MetadataDocument{}, err
 	}
-	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
-	h.audit(w, r, principal, "metadata.unlock", target, http.StatusOK)
+	return toMetadataDocument(stored), nil
 }
 
-func (h *Handler) handleGetMetadata(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleGetMetadata(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (MetadataDocument, error) {
 	if h.metadata == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
-		return
+		return MetadataDocument{}, httpedge.ServiceUnavailable("metadata service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		return
+		return MetadataDocument{}, httpedge.BadRequest("invalid itemId")
 	}
 	stored, err := h.metadata.Get(r.Context(), itemID)
 	if err != nil {
-		writeMetadataError(w, err)
-		return
+		return MetadataDocument{}, err
 	}
-	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
+	return toMetadataDocument(stored), nil
 }
 
-func (h *Handler) handleUpdateMetadata(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleUpdateMetadata(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req UpdateMetadataRequest, audit *httpedge.AuditScope) (MetadataDocument, error) {
 	if h.metadata == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
-		h.audit(w, r, principal, "metadata.update", "", http.StatusServiceUnavailable)
-		return
+		return MetadataDocument{}, httpedge.ServiceUnavailable("metadata service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		h.audit(w, r, principal, "metadata.update", "", http.StatusBadRequest)
-		return
+		return MetadataDocument{}, httpedge.BadRequest("invalid itemId")
 	}
-	target := fmt.Sprintf("item:%d", itemID)
-	var req UpdateMetadataRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid metadata update payload")
-		h.audit(w, r, principal, "metadata.update", target, http.StatusBadRequest)
-		return
-	}
+	audit.SetTarget(fmt.Sprintf("item:%d", itemID))
 	if req.Metadata.Format == "" {
 		req.Metadata.Format = metacodec.FormatTag
 	}
@@ -246,33 +197,24 @@ func (h *Handler) handleUpdateMetadata(w http.ResponseWriter, r *http.Request, p
 		req.Metadata.Version = metacodec.FormatVersion
 	}
 	if err := req.Metadata.Validate(); err != nil {
-		status := writeMetadataError(w, err)
-		h.audit(w, r, principal, "metadata.update", target, status)
-		return
+		return MetadataDocument{}, err
 	}
 	stored, err := h.metadata.UpdateManual(r.Context(), itemID, req.Metadata, req.LockFields)
 	if err != nil {
-		status := writeMetadataError(w, err)
-		h.audit(w, r, principal, "metadata.update", target, status)
-		return
+		return MetadataDocument{}, err
 	}
-	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
-	h.audit(w, r, principal, "metadata.update", target, http.StatusOK)
+	return toMetadataDocument(stored), nil
 }
 
-func (h *Handler) handleImportMetadata(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleImportMetadata(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (MetadataDocument, error) {
 	if h.metadata == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
-		h.audit(w, r, principal, "metadata.import", "", http.StatusServiceUnavailable)
-		return
+		return MetadataDocument{}, httpedge.ServiceUnavailable("metadata service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		h.audit(w, r, principal, "metadata.import", "", http.StatusBadRequest)
-		return
+		return MetadataDocument{}, httpedge.BadRequest("invalid itemId")
 	}
-	target := fmt.Sprintf("item:%d", itemID)
+	audit.SetTarget(fmt.Sprintf("item:%d", itemID))
 	format := normalizeMetadataFormat(r.URL.Query().Get("format"))
 	var body io.Reader = bytes.NewReader(nil)
 	if r.Body != nil {
@@ -280,84 +222,61 @@ func (h *Handler) handleImportMetadata(w http.ResponseWriter, r *http.Request, p
 	}
 	stored, err := h.metadata.ImportReader(r.Context(), itemID, format, body)
 	if err != nil {
-		status := writeMetadataError(w, err)
-		h.audit(w, r, principal, "metadata.import", target, status)
-		return
+		return MetadataDocument{}, err
 	}
-	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
-	h.audit(w, r, principal, "metadata.import", target, http.StatusOK)
+	return toMetadataDocument(stored), nil
 }
 
-func (h *Handler) handleUploadItemArtwork(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleUploadItemArtwork(w http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (MetadataDocument, error) {
 	if h.metadata == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
-		h.audit(w, r, principal, "metadata.artwork_upload", "", http.StatusServiceUnavailable)
-		return
+		return MetadataDocument{}, httpedge.ServiceUnavailable("metadata service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		h.audit(w, r, principal, "metadata.artwork_upload", "", http.StatusBadRequest)
-		return
+		return MetadataDocument{}, httpedge.BadRequest("invalid itemId")
 	}
 	slot := strings.ToLower(strings.TrimSpace(r.PathValue("slot")))
-	target := fmt.Sprintf("item:%d:artwork:%s", itemID, slot)
+	audit.SetTarget(fmt.Sprintf("item:%d:artwork:%s", itemID, slot))
 	if !isSupportedArtworkSlot(slot) {
-		writeError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("unsupported artwork slot %q", slot))
-		h.audit(w, r, principal, "metadata.artwork_upload", target, http.StatusBadRequest)
-		return
+		return MetadataDocument{}, httpedge.BadRequest(fmt.Sprintf("unsupported artwork slot %q", slot))
 	}
 
-	data, status, errCode, errMsg := readArtworkUploadBody(w, r)
-	if status != 0 {
-		writeError(w, status, errCode, errMsg)
-		h.audit(w, r, principal, "metadata.artwork_upload", target, status)
-		return
+	data, apiErr := readArtworkUploadBody(w, r)
+	if apiErr != nil {
+		return MetadataDocument{}, apiErr
 	}
 
 	stored, err := h.metadata.UploadArtwork(r.Context(), itemID, slot, data)
 	if err != nil {
-		errStatus := writeMetadataError(w, err)
-		h.audit(w, r, principal, "metadata.artwork_upload", target, errStatus)
-		return
+		return MetadataDocument{}, err
 	}
-	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
-	h.audit(w, r, principal, "metadata.artwork_upload", target, http.StatusOK)
+	return toMetadataDocument(stored), nil
 }
 
-func (h *Handler) handleDeleteItemArtwork(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleDeleteItemArtwork(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (MetadataDocument, error) {
 	if h.metadata == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
-		h.audit(w, r, principal, "metadata.artwork_delete", "", http.StatusServiceUnavailable)
-		return
+		return MetadataDocument{}, httpedge.ServiceUnavailable("metadata service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		h.audit(w, r, principal, "metadata.artwork_delete", "", http.StatusBadRequest)
-		return
+		return MetadataDocument{}, httpedge.BadRequest("invalid itemId")
 	}
 	slot := strings.ToLower(strings.TrimSpace(r.PathValue("slot")))
-	target := fmt.Sprintf("item:%d:artwork:%s", itemID, slot)
+	audit.SetTarget(fmt.Sprintf("item:%d:artwork:%s", itemID, slot))
 	if !isSupportedArtworkSlot(slot) {
-		writeError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("unsupported artwork slot %q", slot))
-		h.audit(w, r, principal, "metadata.artwork_delete", target, http.StatusBadRequest)
-		return
+		return MetadataDocument{}, httpedge.BadRequest(fmt.Sprintf("unsupported artwork slot %q", slot))
 	}
 
 	stored, err := h.metadata.DeleteArtwork(r.Context(), itemID, slot)
 	if err != nil {
-		errStatus := writeMetadataError(w, err)
-		h.audit(w, r, principal, "metadata.artwork_delete", target, errStatus)
-		return
+		return MetadataDocument{}, err
 	}
-	writeJSON(w, http.StatusOK, toMetadataDocument(stored))
-	h.audit(w, r, principal, "metadata.artwork_delete", target, http.StatusOK)
+	return toMetadataDocument(stored), nil
 }
 
-func readArtworkUploadBody(w http.ResponseWriter, r *http.Request) ([]byte, int, string, string) {
+func readArtworkUploadBody(w http.ResponseWriter, r *http.Request) ([]byte, *httpedge.APIError) {
 	if r.Body == nil {
-		return nil, http.StatusBadRequest, "invalid_image", "artwork image payload is required"
+		return nil, httpedge.NewError(http.StatusBadRequest, "invalid_image", "artwork image payload is required")
 	}
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "multipart/form-data") {
@@ -365,42 +284,42 @@ func readArtworkUploadBody(w http.ResponseWriter, r *http.Request) ([]byte, int,
 		if err := r.ParseMultipartForm(4 << 20); err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
-				return nil, http.StatusRequestEntityTooLarge, "payload_too_large", "artwork image exceeds 32 MiB limit"
+				return nil, httpedge.NewError(http.StatusRequestEntityTooLarge, "payload_too_large", "artwork image exceeds 32 MiB limit")
 			}
-			return nil, http.StatusBadRequest, "invalid_request", "invalid multipart artwork payload"
+			return nil, httpedge.BadRequest("invalid multipart artwork payload")
 		}
 		if r.MultipartForm != nil {
 			defer func() { _ = r.MultipartForm.RemoveAll() }()
 		}
 		file, _, err := r.FormFile("file")
 		if err != nil {
-			return nil, http.StatusBadRequest, "invalid_request", "multipart field \"file\" is required"
+			return nil, httpedge.BadRequest("multipart field \"file\" is required")
 		}
 		defer func() { _ = file.Close() }()
 		data, err := io.ReadAll(io.LimitReader(file, maxArtworkUploadBytes+1))
 		if err != nil {
-			return nil, http.StatusBadRequest, "invalid_request", "failed to read artwork upload"
+			return nil, httpedge.BadRequest("failed to read artwork upload")
 		}
 		if int64(len(data)) > maxArtworkUploadBytes {
-			return nil, http.StatusRequestEntityTooLarge, "payload_too_large", "artwork image exceeds 32 MiB limit"
+			return nil, httpedge.NewError(http.StatusRequestEntityTooLarge, "payload_too_large", "artwork image exceeds 32 MiB limit")
 		}
 		if len(data) == 0 {
-			return nil, http.StatusBadRequest, "invalid_image", "artwork image payload is empty"
+			return nil, httpedge.NewError(http.StatusBadRequest, "invalid_image", "artwork image payload is empty")
 		}
-		return data, 0, "", ""
+		return data, nil
 	}
 
 	data, err := io.ReadAll(io.LimitReader(r.Body, maxArtworkUploadBytes+1))
 	if err != nil {
-		return nil, http.StatusBadRequest, "invalid_request", "failed to read artwork upload"
+		return nil, httpedge.BadRequest("failed to read artwork upload")
 	}
 	if int64(len(data)) > maxArtworkUploadBytes {
-		return nil, http.StatusRequestEntityTooLarge, "payload_too_large", "artwork image exceeds 32 MiB limit"
+		return nil, httpedge.NewError(http.StatusRequestEntityTooLarge, "payload_too_large", "artwork image exceeds 32 MiB limit")
 	}
 	if len(data) == 0 {
-		return nil, http.StatusBadRequest, "invalid_image", "artwork image payload is empty"
+		return nil, httpedge.NewError(http.StatusBadRequest, "invalid_image", "artwork image payload is empty")
 	}
-	return data, 0, "", ""
+	return data, nil
 }
 
 func isSupportedArtworkSlot(slot string) bool {
@@ -418,33 +337,4 @@ func normalizeMetadataFormat(raw string) string {
 		return "emby_nfo"
 	}
 	return f
-}
-
-func writeMetadataError(w http.ResponseWriter, err error) int {
-	switch {
-	case errors.Is(err, ErrMetadataNotFound), errors.Is(err, catalog.ErrNotFound):
-		writeError(w, http.StatusNotFound, "not_found", "item metadata not found")
-		return http.StatusNotFound
-	case errors.Is(err, ErrUnknownMetadataProvider):
-		writeError(w, http.StatusBadRequest, "unknown_provider", err.Error())
-		return http.StatusBadRequest
-	case errors.Is(err, ErrInvalidArtworkSlot):
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-		return http.StatusBadRequest
-	case errors.Is(err, ErrInvalidArtworkImage):
-		writeError(w, http.StatusBadRequest, "invalid_image", err.Error())
-		return http.StatusBadRequest
-	case errors.Is(err, ErrArtworkTooLarge), errors.Is(err, metacodec.ErrPayloadTooLarge):
-		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
-		return http.StatusRequestEntityTooLarge
-	case errors.Is(err, metacodec.ErrUnknownCodec),
-		errors.Is(err, metacodec.ErrInvalidFormat),
-		errors.Is(err, metacodec.ErrUnsupportedVersion),
-		errors.Is(err, metacodec.ErrEmptyPayload):
-		writeError(w, http.StatusBadRequest, "invalid_metadata", err.Error())
-		return http.StatusBadRequest
-	default:
-		writeError(w, http.StatusInternalServerError, "internal_error", "metadata operation failed")
-		return http.StatusInternalServerError
-	}
 }

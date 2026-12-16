@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/moooyo/goby/internal/core/identity"
 )
 
 var (
@@ -66,6 +68,9 @@ type OpMeta struct {
 	Summary             string
 	Tags                []string
 	Auth                AuthMode
+	AuthQueryParam      string // optional query-parameter bearer fallback (e.g. "access_token" for SSE)
+	AuditAction         string // optional structured audit action emitted automatically by HandleAudited
+	DecodeErrorMessage  string // optional 400 error message override when JSON decoding fails
 	PathParams          []ParamSpec
 	QueryParams         []ParamSpec
 	RequestBody         any
@@ -99,11 +104,14 @@ type fieldKey struct {
 }
 
 // Registry wraps a stdlib *http.ServeMux and records code-first HTTP operation
-// contracts so live routing, OpenAPI 3.1 JSON, and TypeScript SDKs share a
-// single source of truth.
+// contracts so live routing, auth enforcement, OpenAPI 3.1 JSON, and TypeScript
+// SDKs share a single source of truth.
 type Registry struct {
 	info           APIInfo
 	mux            *http.ServeMux
+	auth           Authenticator
+	errorMapper    ErrorMapper
+	auditor        Auditor
 	ops            []OpMeta
 	typeNames      map[reflect.Type]string
 	enumOrder      []reflect.Type
@@ -123,6 +131,22 @@ func NewRegistry(info APIInfo) *Registry {
 	}
 }
 
+// SetAuthenticator configures the Authenticator automatically enforced on all
+// routes registered on r according to each route's OpMeta.Auth.
+func (r *Registry) SetAuthenticator(auth Authenticator) {
+	r.auth = auth
+}
+
+// SetErrorMapper configures the domain-error-to-HTTP mapper used by typed handlers.
+func (r *Registry) SetErrorMapper(mapper ErrorMapper) {
+	r.errorMapper = mapper
+}
+
+// SetAuditor configures the structured audit callback invoked by HandleAudited routes.
+func (r *Registry) SetAuditor(auditor Auditor) {
+	r.auditor = auditor
+}
+
 // Mux returns the underlying stdlib *http.ServeMux.
 func (r *Registry) Mux() *http.ServeMux { return r.mux }
 
@@ -136,7 +160,8 @@ func (r *Registry) Operations() []OpMeta {
 	return out
 }
 
-// Handle registers an HTTP operation's metadata and mounts h on the underlying ServeMux.
+// Handle registers an HTTP operation's metadata and mounts h on the underlying
+// ServeMux, automatically enforcing meta.Auth via the registry's Authenticator.
 // When h is nil (e.g. contract-only registration), only metadata is recorded.
 func (r *Registry) Handle(meta OpMeta, h http.HandlerFunc) {
 	meta.Method = strings.ToUpper(strings.TrimSpace(meta.Method))
@@ -144,7 +169,23 @@ func (r *Registry) Handle(meta OpMeta, h http.HandlerFunc) {
 		meta.SuccessStatus = http.StatusOK
 	}
 	if h != nil {
-		r.mux.HandleFunc(meta.Method+" "+meta.Path, h)
+		wrapped := r.auth.Wrap(meta.Auth, meta.AuthQueryParam, func(w http.ResponseWriter, req *http.Request, _ identity.Principal) {
+			h(w, req)
+		})
+		r.mux.HandleFunc(meta.Method+" "+meta.Path, wrapped)
+	}
+	r.ops = append(r.ops, meta)
+}
+
+// HandleAuthed registers an authenticated HTTP operation and mounts h wrapped
+// automatically with the middleware dictated by meta.Auth.
+func (r *Registry) HandleAuthed(meta OpMeta, h AuthedHandler) {
+	meta.Method = strings.ToUpper(strings.TrimSpace(meta.Method))
+	if meta.SuccessStatus == 0 {
+		meta.SuccessStatus = http.StatusOK
+	}
+	if h != nil {
+		r.mux.HandleFunc(meta.Method+" "+meta.Path, r.auth.Wrap(meta.Auth, meta.AuthQueryParam, h))
 	}
 	r.ops = append(r.ops, meta)
 }
@@ -157,13 +198,7 @@ func (r *Registry) HandleRaw(pattern string, h http.Handler) {
 	}
 }
 
-// HandleJSON registers a typed JSON HTTP endpoint that decodes Req from the request
-// body (when Req is non-empty struct) and writes Resp with meta.SuccessStatus.
-func HandleJSON[Req, Resp any](
-	reg *Registry,
-	meta OpMeta,
-	fn func(w http.ResponseWriter, r *http.Request, req Req) (Resp, error),
-) {
+func prepareTypedMeta[Req, Resp any](meta OpMeta) (OpMeta, reflect.Type) {
 	reqType := reflect.TypeOf((*Req)(nil)).Elem()
 	respType := reflect.TypeOf((*Resp)(nil)).Elem()
 	if meta.RequestBody == nil && reqType.Kind() == reflect.Struct && reqType.NumField() > 0 {
@@ -179,17 +214,29 @@ func HandleJSON[Req, Resp any](
 		}
 		meta.Responses = []ResponseSpec{{Status: meta.SuccessStatus, Body: body}}
 	}
-	reg.Handle(meta, func(w http.ResponseWriter, r *http.Request) {
+	return meta, reqType
+}
+
+// HandleJSON registers a typed JSON HTTP endpoint that automatically enforces
+// meta.Auth, decodes Req (when Req is a non-empty struct), maps returned errors
+// through the registry's ErrorMapper / APIError, and writes Resp with meta.SuccessStatus.
+func HandleJSON[Req, Resp any](
+	reg *Registry,
+	meta OpMeta,
+	fn func(w http.ResponseWriter, r *http.Request, req Req) (Resp, error),
+) {
+	meta, reqType := prepareTypedMeta[Req, Resp](meta)
+	reg.HandleAuthed(meta, func(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
 		var req Req
 		if reqType.Kind() == reflect.Struct && reqType.NumField() > 0 {
 			if err := DecodeJSONBody(w, r, &req, meta.RequestBodyOptional); err != nil {
-				WriteError(w, http.StatusBadRequest, "invalid_request", "invalid JSON payload")
+				writeDecodedError(w, err, meta.DecodeErrorMessage)
 				return
 			}
 		}
 		resp, err := fn(w, r, req)
 		if err != nil {
-			WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			writeMappedError(w, reg.errorMapper, err)
 			return
 		}
 		if meta.SuccessStatus == http.StatusNoContent {
@@ -197,6 +244,77 @@ func HandleJSON[Req, Resp any](
 			return
 		}
 		WriteJSON(w, meta.SuccessStatus, resp)
+	})
+}
+
+// HandleAuthed registers a typed authenticated JSON HTTP endpoint that enforces
+// meta.Auth, decodes Req, passes the resolved identity.Principal to fn, maps
+// returned errors, and writes Resp (or 204 No Content).
+func HandleAuthed[Req, Resp any](
+	reg *Registry,
+	meta OpMeta,
+	fn func(w http.ResponseWriter, r *http.Request, principal identity.Principal, req Req) (Resp, error),
+) {
+	meta, reqType := prepareTypedMeta[Req, Resp](meta)
+	reg.HandleAuthed(meta, func(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+		var req Req
+		if reqType.Kind() == reflect.Struct && reqType.NumField() > 0 {
+			if err := DecodeJSONBody(w, r, &req, meta.RequestBodyOptional); err != nil {
+				writeDecodedError(w, err, meta.DecodeErrorMessage)
+				return
+			}
+		}
+		resp, err := fn(w, r, principal, req)
+		if err != nil {
+			writeMappedError(w, reg.errorMapper, err)
+			return
+		}
+		if meta.SuccessStatus == http.StatusNoContent {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		WriteJSON(w, meta.SuccessStatus, resp)
+	})
+}
+
+// HandleAudited registers a typed authenticated JSON mutation endpoint that
+// enforces meta.Auth, decodes Req, passes principal and an *AuditScope to fn,
+// maps returned errors, writes Resp (or 204), and automatically emits a
+// structured audit record via reg's configured Auditor on both errors and success.
+func HandleAudited[Req, Resp any](
+	reg *Registry,
+	meta OpMeta,
+	fn func(w http.ResponseWriter, r *http.Request, principal identity.Principal, req Req, audit *AuditScope) (Resp, error),
+) {
+	meta, reqType := prepareTypedMeta[Req, Resp](meta)
+	action := meta.AuditAction
+	reg.HandleAuthed(meta, func(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+		emitAudit := func(target string, status int) {
+			if reg.auditor != nil && action != "" && status > 0 {
+				reg.auditor(w, r, principal, action, target, status)
+			}
+		}
+		var req Req
+		if reqType.Kind() == reflect.Struct && reqType.NumField() > 0 {
+			if err := DecodeJSONBody(w, r, &req, meta.RequestBodyOptional); err != nil {
+				status := writeDecodedError(w, err, meta.DecodeErrorMessage)
+				emitAudit("", status)
+				return
+			}
+		}
+		var scope AuditScope
+		resp, err := fn(w, r, principal, req, &scope)
+		if err != nil {
+			status := writeMappedError(w, reg.errorMapper, err)
+			emitAudit(scope.Target, status)
+			return
+		}
+		if meta.SuccessStatus == http.StatusNoContent {
+			w.WriteHeader(http.StatusNoContent)
+		} else {
+			WriteJSON(w, meta.SuccessStatus, resp)
+		}
+		emitAudit(scope.Target, meta.SuccessStatus)
 	})
 }
 

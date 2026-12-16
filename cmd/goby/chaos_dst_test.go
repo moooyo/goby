@@ -32,6 +32,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -224,7 +225,7 @@ func TestChaosDST_OnDemandRemuxAndConcurrentRevocations(t *testing.T) {
 		PlaystateStore:    psStore,
 		JobQueue:          jobQueue,
 		AssetResolver: resolver,
-		RemuxEngine:   newTestStubRemuxEngine(),
+		RemuxEngine:   testutil.NewStubRemuxEngine(),
 		PlaystateConfig: playstate.Config{
 			NodeID:        "chaos-node",
 			FlushInterval: 100 * time.Millisecond,

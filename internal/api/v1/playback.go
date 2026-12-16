@@ -2,12 +2,10 @@ package apiv1
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 
-	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -15,6 +13,12 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 )
+
+// PlaybackSelection enumerates version/asset selection modes on POST /api/v1/playback/sessions.
+type PlaybackSelection string
+
+// PlaybackStopReason enumerates terminal playback stop reasons on POST /api/v1/playback/stop.
+type PlaybackStopReason string
 
 // RenditionInfo advertises one canonical transcode ladder rung.
 type RenditionInfo struct {
@@ -51,7 +55,7 @@ type CapabilitiesResponse struct {
 type CreatePlaybackSessionRequest struct {
 	TrackSourceAssetID   int64                     `json:"track_source_asset_id,omitempty"`
 	RequireSubtitle      bool                      `json:"require_subtitle,omitempty"`
-	Selection            string                    `json:"selection,omitempty"`
+	Selection            PlaybackSelection         `json:"selection,omitempty"`
 	PlaybackID           string                    `json:"playback_id,omitempty"`
 	CreateOpID           string                    `json:"create_op_id,omitempty"`
 	IntentRevision       int64                     `json:"intent_revision,omitempty"`
@@ -210,9 +214,9 @@ type PlaybackProgressRequest struct {
 // PlaybackStopRequest synchronously commits stop/completion playstate.
 type PlaybackStopRequest struct {
 	PlaybackProgressRequest
-	TerminalOpID string `json:"terminal_op_id"`
-	Reason       string `json:"reason"`
-	DurationMS   int64  `json:"duration_ms,omitempty"` // Client observation only. Never the completion denominator.
+	TerminalOpID string             `json:"terminal_op_id"`
+	Reason       PlaybackStopReason `json:"reason"`
+	DurationMS   int64              `json:"duration_ms,omitempty"` // Client observation only. Never the completion denominator.
 }
 
 func (req PlaybackProgressRequest) instanceID() (int64, error) {
@@ -222,19 +226,20 @@ func (req PlaybackProgressRequest) instanceID() (int64, error) {
 	return playstate.ParsePlaybackID(req.PlaybackID)
 }
 
-func writePlaybackInstanceError(w http.ResponseWriter, err error) {
+func playbackInstanceError(err error) error {
 	switch {
-	case errors.Is(err, playstate.ErrConcurrencyLimit):
-		w.Header().Set("Retry-After", "5")
-		writeError(w, http.StatusTooManyRequests, "concurrency_limit", "maximum concurrent playback sessions reached")
-	case errors.Is(err, playstate.ErrPlaybackNotFound), errors.Is(err, playstate.ErrPlaybackMismatch):
-		writeError(w, http.StatusNotFound, "unknown_playback", "playback instance not found")
-	case errors.Is(err, playstate.ErrPlaybackTerminal), errors.Is(err, playstate.ErrStaleIntentRevision), errors.Is(err, playstate.ErrStaleStop), errors.Is(err, playstate.ErrTerminalOpConflict):
-		writeError(w, http.StatusConflict, "stale_playback", "playback is terminal or has been superseded")
-	case errors.Is(err, playstate.ErrInvalidPlaybackID), errors.Is(err, playstate.ErrInvalidStopReason):
-		writeError(w, http.StatusBadRequest, "invalid_playback", "invalid playback event")
+	case errors.Is(err, playstate.ErrConcurrencyLimit),
+		errors.Is(err, playstate.ErrPlaybackNotFound),
+		errors.Is(err, playstate.ErrPlaybackMismatch),
+		errors.Is(err, playstate.ErrPlaybackTerminal),
+		errors.Is(err, playstate.ErrStaleIntentRevision),
+		errors.Is(err, playstate.ErrStaleStop),
+		errors.Is(err, playstate.ErrTerminalOpConflict),
+		errors.Is(err, playstate.ErrInvalidPlaybackID),
+		errors.Is(err, playstate.ErrInvalidStopReason):
+		return err
 	default:
-		writeError(w, http.StatusServiceUnavailable, "playback_unavailable", "could not commit playback event")
+		return httpedge.NewError(http.StatusServiceUnavailable, "playback_unavailable", "could not commit playback event")
 	}
 }
 
@@ -265,7 +270,7 @@ func (h *Handler) effectiveGridDurationMS() int64 {
 	return hls.DefaultGridDurationMS
 }
 
-func (h *Handler) handlePlaybackCapabilities(w http.ResponseWriter, _ *http.Request, _ identity.Principal) {
+func (h *Handler) handlePlaybackCapabilities(_ http.ResponseWriter, _ *http.Request, _ identity.Principal, _ httpedge.NoBody) (CapabilitiesResponse, error) {
 	ladder := make([]RenditionInfo, len(playback.StandardLadder))
 	for i, r := range playback.StandardLadder {
 		ladder[i] = RenditionInfo{
@@ -275,7 +280,7 @@ func (h *Handler) handlePlaybackCapabilities(w http.ResponseWriter, _ *http.Requ
 			BitrateBPS: r.BitrateBPS,
 		}
 	}
-	writeJSON(w, http.StatusOK, CapabilitiesResponse{
+	return CapabilitiesResponse{
 		ParallelLimit:    h.mediaPlane.ParallelLimit(),
 		APIVersion:       "v1",
 		MediaBasePath:    "/media/v1",
@@ -297,25 +302,21 @@ func (h *Handler) handlePlaybackCapabilities(w http.ResponseWriter, _ *http.Requ
 			ExternalSubtitles:  true,
 			SingleRTTBootstrap: true,
 		},
-	})
+	}, nil
 }
 
-func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleCreatePlaybackSession(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req CreatePlaybackSessionRequest) (PlaybackSessionResponse, error) {
 	if h.catalog == nil || h.mediaPlane == nil || h.playbackFacade == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playback services unavailable")
-		return
+		return PlaybackSessionResponse{}, httpedge.ServiceUnavailable("playback services unavailable")
 	}
-	var req CreatePlaybackSessionRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil || req.ItemID <= 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "valid item_id and playback payload are required")
-		return
+	if req.ItemID <= 0 {
+		return PlaybackSessionResponse{}, httpedge.BadRequest("valid item_id and playback payload are required")
 	}
 
 	now := h.now().UTC()
 	access := userAccessFromPrincipal(principal)
 	if req.TrackSourceAssetID < 0 || (req.TrackSourceAssetID > 0 && (req.PlaybackID == "" || req.VersionID == 0 || req.AssetID != 0)) || req.IntentRevision < 0 || req.VersionID < 0 || req.AssetID < 0 || len(req.CreateOpID) > 128 || (req.PlaybackID != "" && (req.IntentRevision <= 0 || req.CreateOpID != "")) {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid playback identity or revision")
-		return
+		return PlaybackSessionResponse{}, httpedge.BadRequest("invalid playback identity or revision")
 	}
 	selection := playback.SelectionAuto
 	switch {
@@ -323,8 +324,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		selection = playback.SelectionPinned
 	case (req.Selection == "" || req.Selection == "auto") && req.VersionID == 0 && req.AssetID == 0:
 	default:
-		writeError(w, http.StatusBadRequest, "invalid_selection", "selection does not match version_id or asset_id")
-		return
+		return PlaybackSessionResponse{}, httpedge.NewError(http.StatusBadRequest, "invalid_selection", "selection does not match version_id or asset_id")
 	}
 	var id int64
 	var err error
@@ -334,12 +334,10 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		id, err = playstate.NewPlaybackID()
 	}
 	if err != nil {
-		writePlaybackInstanceError(w, err)
-		return
+		return PlaybackSessionResponse{}, playbackInstanceError(err)
 	}
 	if h.playstate == nil && (principal.User.MaxActiveSessions > 0 || req.PlaybackID != "") {
-		writePlaybackInstanceError(w, playstate.ErrAdmissionUnavailable)
-		return
+		return PlaybackSessionResponse{}, playbackInstanceError(playstate.ErrAdmissionUnavailable)
 	}
 	parallelLimit := h.mediaPlane.ParallelLimit()
 	if parallelLimit == 1 {
@@ -373,26 +371,24 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		switch {
 		case errors.Is(err, playback.ErrServiceUnavailable):
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playback services unavailable")
+			return PlaybackSessionResponse{}, httpedge.ServiceUnavailable("playback services unavailable")
 		case errors.Is(err, playback.ErrConcurrencyLimit):
-			w.Header().Set("Retry-After", "5")
-			writeError(w, http.StatusTooManyRequests, "concurrency_limit", "maximum concurrent playback sessions reached")
+			return PlaybackSessionResponse{}, httpedge.NewError(http.StatusTooManyRequests, "concurrency_limit", "maximum concurrent playback sessions reached").WithHeader("Retry-After", "5")
 		case errors.Is(err, playback.ErrNotPlayable):
-			writeError(w, http.StatusUnprocessableEntity, "not_playable", "catalog item is not directly playable")
+			return PlaybackSessionResponse{}, httpedge.NewError(http.StatusUnprocessableEntity, "not_playable", "catalog item is not directly playable")
 		case errors.Is(err, playback.ErrIncompletePresentation):
-			writeError(w, http.StatusUnprocessableEntity, "incomplete_presentation", err.Error())
+			return PlaybackSessionResponse{}, httpedge.NewError(http.StatusUnprocessableEntity, "incomplete_presentation", err.Error())
 		case errors.Is(err, playback.ErrAssetNotFound):
-			writeError(w, http.StatusNotFound, "asset_not_found", "no playable media asset found for item")
+			return PlaybackSessionResponse{}, httpedge.NewError(http.StatusNotFound, "asset_not_found", "no playable media asset found for item")
 		case errors.Is(err, playback.ErrTranscodeDisallowed):
-			writeError(w, http.StatusForbidden, "transcode_disallowed", err.Error())
+			return PlaybackSessionResponse{}, httpedge.NewError(http.StatusForbidden, "transcode_disallowed", err.Error())
 		case errors.Is(err, playback.ErrUnplayableProfile):
-			writeError(w, http.StatusUnprocessableEntity, "unplayable_profile", err.Error())
+			return PlaybackSessionResponse{}, httpedge.NewError(http.StatusUnprocessableEntity, "unplayable_profile", err.Error())
 		case errors.Is(err, playback.ErrTicketSignFailed):
-			writeError(w, http.StatusInternalServerError, "ticket_sign_failed", "failed to sign media ticket")
+			return PlaybackSessionResponse{}, httpedge.NewError(http.StatusInternalServerError, "ticket_sign_failed", "failed to sign media ticket")
 		default:
-			writeCatalogError(w, err)
+			return PlaybackSessionResponse{}, err
 		}
-		return
 	}
 
 	detail := planned.Detail
@@ -430,8 +426,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	if remuxWindow {
 		anchor, err = h.mediaPlane.RemuxAnchorMS(r.Context(), asset.ID, asset.MediaRevision, segStartMS)
 		if err != nil {
-			writeError(w, http.StatusUnprocessableEntity, "timeline_unavailable", "cannot resolve playback window")
-			return
+			return PlaybackSessionResponse{}, httpedge.NewError(http.StatusUnprocessableEntity, "timeline_unavailable", "cannot resolve playback window")
 		}
 	}
 	admitted, err := h.playbackFacade.AdmitPlayback(r.Context(), playback.AdmitPlaybackRequest{
@@ -449,11 +444,9 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	})
 	if err != nil {
 		if errors.Is(err, playback.ErrTicketSignFailed) {
-			writeError(w, http.StatusInternalServerError, "ticket_sign_failed", "failed to renew media ticket")
-			return
+			return PlaybackSessionResponse{}, httpedge.NewError(http.StatusInternalServerError, "ticket_sign_failed", "failed to renew media ticket")
 		}
-		writePlaybackInstanceError(w, err)
-		return
+		return PlaybackSessionResponse{}, playbackInstanceError(err)
 	}
 	admission := admitted.Admission
 	if admitted.RemintedTicket != "" {
@@ -577,7 +570,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		}
 		nativeStream.setWindowAnchor(segStartMS, anchor)
 	}
-	writeJSON(w, http.StatusOK, PlaybackSessionResponse{
+	return PlaybackSessionResponse{
 		PartVersionID: part.VersionID, PartOffsetMS: part.OffsetMS, PartDurationMS: part.DurationMS,
 		ParallelLimit: parallelLimit,
 		PlaybackID:    playstate.FormatPlaybackID(admission.PlaybackID), IntentRevision: admission.IntentRevision, PlanRevision: admission.PlanRevision,
@@ -603,31 +596,25 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		SubtitleTracks:   subTracks,
 		FontURLs:         fontURLs,
 		Markers:          markers,
-	})
+	}, nil
 }
 
-func (h *Handler) handlePlaybackProgress(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handlePlaybackProgress(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req PlaybackProgressRequest) (httpedge.NoBody, error) {
 	if h.playstate == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playstate service unavailable")
-		return
+		return httpedge.NoBody{}, httpedge.ServiceUnavailable("playstate service unavailable")
 	}
-	var req PlaybackProgressRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil || req.ItemID <= 0 || req.PositionMS < 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "valid item_id and non-negative position_ms are required")
-		return
+	if req.ItemID <= 0 || req.PositionMS < 0 {
+		return httpedge.NoBody{}, httpedge.BadRequest("valid item_id and non-negative position_ms are required")
 	}
 	if h.catalog != nil {
-		access := userAccessFromPrincipal(principal)
-		if err := h.catalog.CheckItemAccess(r.Context(), access, req.ItemID); err != nil {
-			writeCatalogError(w, err)
-			return
+		if err := h.catalog.CheckItemAccess(r.Context(), userAccessFromPrincipal(principal), req.ItemID); err != nil {
+			return httpedge.NoBody{}, err
 		}
 	}
 
 	id, err := req.instanceID()
 	if err != nil {
-		writePlaybackInstanceError(w, err)
-		return
+		return httpedge.NoBody{}, playbackInstanceError(err)
 	}
 	state := playstate.PlaybackStatePlanned
 	if *req.Presented {
@@ -639,74 +626,56 @@ func (h *Handler) handlePlaybackProgress(w http.ResponseWriter, r *http.Request,
 	})
 	if !result.Accepted && result.RejectReason != playstate.RejectDuplicateSeq {
 		if result.RejectReason == playstate.RejectPrincipalMismatch || result.RejectReason == playstate.RejectUnknownPlayback {
-			writePlaybackInstanceError(w, playstate.ErrPlaybackMismatch)
-			return
+			return httpedge.NoBody{}, playbackInstanceError(playstate.ErrPlaybackMismatch)
 		}
-		writeError(w, http.StatusConflict, "stale_playback", string(result.RejectReason))
-		return
+		return httpedge.NoBody{}, httpedge.Conflict("stale_playback", string(result.RejectReason))
 	}
 	if result.Accepted && *req.Presented {
 		h.diagnostics.Observe(id, req.IntentRevision, req.AssetID, "", "", true)
 	}
-	w.WriteHeader(http.StatusNoContent)
+	return httpedge.NoBody{}, nil
 }
 
-func (h *Handler) handlePlaybackStop(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handlePlaybackStop(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req PlaybackStopRequest) (PlaystateResponse, error) {
 	if h.catalog == nil || h.playstate == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playstate service unavailable")
-		return
+		return PlaystateResponse{}, httpedge.ServiceUnavailable("playstate service unavailable")
 	}
-	var req PlaybackStopRequest
-	if err := decodeJSONBody(w, r, &req, false); err != nil || req.ItemID <= 0 || req.PositionMS < 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "valid item_id and non-negative position_ms are required")
-		return
+	if req.ItemID <= 0 || req.PositionMS < 0 {
+		return PlaystateResponse{}, httpedge.BadRequest("valid item_id and non-negative position_ms are required")
 	}
 
 	id, err := req.instanceID()
 	if err != nil {
-		writePlaybackInstanceError(w, err)
-		return
+		return PlaystateResponse{}, playbackInstanceError(err)
 	}
-	reason, err := playstate.NormalizeStopReason(req.Reason)
-	if err != nil || strings.TrimSpace(req.Reason) == "" || reason == playstate.StopReasonExpired || strings.TrimSpace(req.TerminalOpID) == "" || len(req.TerminalOpID) > 128 {
-		writePlaybackInstanceError(w, playstate.ErrInvalidStopReason)
-		return
+	reason, err := playstate.NormalizeStopReason(string(req.Reason))
+	if err != nil || strings.TrimSpace(string(req.Reason)) == "" || reason == playstate.StopReasonExpired || strings.TrimSpace(req.TerminalOpID) == "" || len(req.TerminalOpID) > 128 {
+		return PlaystateResponse{}, playbackInstanceError(playstate.ErrInvalidStopReason)
 	}
 	if err = h.catalog.CheckItemAccess(r.Context(), userAccessFromPrincipal(principal), req.ItemID); err != nil {
-		writeCatalogError(w, err)
-		return
+		return PlaystateResponse{}, err
 	}
 	result, err := h.playbackFacade.StopPlayback(r.Context(), playstate.StopPlaybackRequest{
 		PlaybackID: id, TerminalOpID: req.TerminalOpID, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: req.ItemID, AssetID: req.AssetID, DeliveryTier: req.Tier,
 		PositionMS: req.PositionMS, Reason: reason, EventSeq: req.EventSeq, IntentRevision: req.IntentRevision, PlanRevision: req.PlanRevision, Presented: req.Presented, Now: h.now().UTC(),
 	}, 0)
 	if err != nil {
-		writePlaybackInstanceError(w, err)
-		return
+		return PlaystateResponse{}, playbackInstanceError(err)
 	}
-	writeJSON(w, http.StatusOK, playstateResponseFromCore(result.State))
+	return playstateResponseFromCore(result.State), nil
 }
 
-func (h *Handler) handleSetWatched(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleSetWatched(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req WatchedRequest) (PlaystateResponse, error) {
 	if h.playstate == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playstate service unavailable")
-		return
+		return PlaystateResponse{}, httpedge.ServiceUnavailable("playstate service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		return
-	}
-	var req WatchedRequest
-	if err := decodeJSONBody(w, r, &req, true); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid watched payload")
-		return
+		return PlaystateResponse{}, httpedge.BadRequest("invalid itemId")
 	}
 	if h.catalog != nil {
-		access := userAccessFromPrincipal(principal)
-		if _, err := h.catalog.GetItemSummary(r.Context(), access, itemID); err != nil {
-			writeCatalogError(w, err)
-			return
+		if _, err := h.catalog.GetItemSummary(r.Context(), userAccessFromPrincipal(principal), itemID); err != nil {
+			return PlaystateResponse{}, err
 		}
 	}
 
@@ -716,32 +685,22 @@ func (h *Handler) handleSetWatched(w http.ResponseWriter, r *http.Request, princ
 	}
 	st, err := h.playstate.SetWatched(r.Context(), principal.User.ID, itemID, watched, h.now().UTC())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update watched state")
-		return
+		return PlaystateResponse{}, httpedge.InternalError("failed to update watched state")
 	}
-	writeJSON(w, http.StatusOK, playstateResponseFromCore(st))
+	return playstateResponseFromCore(st), nil
 }
 
-func (h *Handler) handleSetFavorite(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+func (h *Handler) handleSetFavorite(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req FavoriteRequest) (PlaystateResponse, error) {
 	if h.playstate == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playstate service unavailable")
-		return
+		return PlaystateResponse{}, httpedge.ServiceUnavailable("playstate service unavailable")
 	}
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
-		return
-	}
-	var req FavoriteRequest
-	if err := decodeJSONBody(w, r, &req, true); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid favorite payload")
-		return
+		return PlaystateResponse{}, httpedge.BadRequest("invalid itemId")
 	}
 	if h.catalog != nil {
-		access := userAccessFromPrincipal(principal)
-		if _, err := h.catalog.GetItemSummary(r.Context(), access, itemID); err != nil {
-			writeCatalogError(w, err)
-			return
+		if _, err := h.catalog.GetItemSummary(r.Context(), userAccessFromPrincipal(principal), itemID); err != nil {
+			return PlaystateResponse{}, err
 		}
 	}
 
@@ -751,10 +710,9 @@ func (h *Handler) handleSetFavorite(w http.ResponseWriter, r *http.Request, prin
 	}
 	st, err := h.playstate.SetFavorite(r.Context(), principal.User.ID, itemID, favorite)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update favorite state")
-		return
+		return PlaystateResponse{}, httpedge.InternalError("failed to update favorite state")
 	}
-	writeJSON(w, http.StatusOK, playstateResponseFromCore(st))
+	return playstateResponseFromCore(st), nil
 }
 
 func playstateResponseFromCore(st playstate.ItemState) PlaystateResponse {
@@ -765,167 +723,5 @@ func playstateResponseFromCore(st playstate.ItemState) PlaystateResponse {
 		PlayCount:      st.PlayCount,
 		Favorite:       st.Favorite,
 		LastPlayedUnix: st.LastPlayedUnix,
-	}
-}
-
-func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan, client playback.ClientCapability, signedTicket string, durationMS int64) *NativeStreamManifestDTO {
-	if plan.Tier == playback.TierDirectPlay {
-		return nil
-	}
-	if plan.Tier != playback.TierCMAFRemux && plan.Tier != playback.TierDemuxedHybrid && plan.Tier != playback.TierWindowTranscode {
-		return nil
-	}
-
-	qTicket := ticket.QueryParam + "=" + url.QueryEscape(signedTicket)
-	desc := playback.BuildAssetDescriptor(asset)
-	m := &NativeStreamManifestDTO{
-		DurationMS:     durationMS,
-		GridDurationMS: plan.GridDurationMS,
-	}
-
-	if variants := playback.BuildVideoVariantLadder(desc, plan); len(variants) > 0 {
-		m.VideoVariants = make([]NativeStreamVideoVariantDTO, 0, len(variants))
-		for _, v := range variants {
-			urls := nativeVideoVariantURLs(asset.ID, qTicket, v)
-			m.VideoVariants = append(m.VideoVariants, NativeStreamVideoVariantDTO{
-				ID:                 v.ID,
-				Label:              v.Label,
-				Width:              v.Width,
-				Height:             v.Height,
-				BitrateBPS:         v.BitrateBPS,
-				Codec:              v.Codec,
-				InitURL:            urls.initURL,
-				SegmentURLTemplate: urls.segTemplate,
-				SeekURLTemplate:    urls.seekTemplate,
-			})
-		}
-		m.Video = &NativeStreamTrackDTO{
-			Codec:              m.VideoVariants[0].Codec,
-			InitURL:            m.VideoVariants[0].InitURL,
-			SegmentURLTemplate: m.VideoVariants[0].SegmentURLTemplate,
-			SeekURLTemplate:    m.VideoVariants[0].SeekURLTemplate,
-		}
-	}
-
-	if plan.SelectedAudioIdx >= 0 {
-		urls := nativePrimaryAudioURLs(asset.ID, qTicket, plan)
-		m.Audio = &NativeStreamTrackDTO{
-			Codec:              playback.SelectedAudioRFC6381Codec(desc, plan),
-			InitURL:            urls.initURL,
-			SegmentURLTemplate: urls.segTemplate,
-			SeekURLTemplate:    urls.seekTemplate,
-			WasmRaw:            plan.ClientWasmAudio,
-			Channels:           plan.TargetChannels,
-		}
-	}
-
-	audioSpecs := playback.FilterCMAFAudioTracks(desc, plan, client)
-	m.AudioTracks = make([]NativeStreamAudioTrackDTO, 0, len(audioSpecs))
-	for _, spec := range audioSpecs {
-		urls := nativeAudioTrackURLs(asset.ID, qTicket, spec)
-		m.AudioTracks = append(m.AudioTracks, NativeStreamAudioTrackDTO{
-			Index:              spec.Index,
-			Codec:              spec.Codec,
-			Channels:           spec.Channels,
-			Language:           spec.Language,
-			Title:              spec.Title,
-			IsDefault:          spec.IsDefault,
-			InitURL:            urls.initURL,
-			SegmentURLTemplate: urls.segTemplate,
-			SeekURLTemplate:    urls.seekTemplate,
-			WasmRaw:            spec.WasmRaw,
-		})
-	}
-	return m
-}
-
-func (m *NativeStreamManifestDTO) setWindowAnchor(start, anchor int64) {
-	m.PrerollMS = start - anchor
-	if m.Video != nil {
-		m.Video.TimestampOffsetMS = -anchor
-	}
-	if m.Audio != nil {
-		m.Audio.TimestampOffsetMS = -anchor
-	}
-	for i := range m.VideoVariants {
-		m.VideoVariants[i].TimestampOffsetMS = -anchor
-	}
-	for i := range m.AudioTracks {
-		m.AudioTracks[i].TimestampOffsetMS = -anchor
-	}
-}
-
-type cmafTrackURLs struct {
-	initURL      string
-	segTemplate  string
-	seekTemplate string
-}
-
-func buildCMAFTrackURLs(basePath, qTicket string, variableGOP bool) cmafTrackURLs {
-	u := cmafTrackURLs{
-		initURL:     fmt.Sprintf("%s/init.mp4?%s", basePath, qTicket),
-		segTemplate: fmt.Sprintf("%s/seg/{index}.m4s?%s", basePath, qTicket),
-	}
-	if variableGOP {
-		u.seekTemplate = fmt.Sprintf("%s/seg/at.m4s?from_ms={ms}&%s", basePath, qTicket)
-	}
-	return u
-}
-
-func nativeVideoVariantURLs(assetID int64, qTicket string, v playback.VideoVariantSpec) cmafTrackURLs {
-	switch v.Tier {
-	case playback.TierCMAFRemux, playback.TierDemuxedHybrid:
-		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, "video"), qTicket, true)
-	default:
-		return buildCMAFTrackURLs(mediaplane.TranscodeProfileBase(assetID, v.ProfileHash), qTicket, true)
-	}
-}
-
-func buildRawAudioTrackURLs(basePath, qTicket string) cmafTrackURLs {
-	return cmafTrackURLs{
-		initURL:      "",
-		segTemplate:  fmt.Sprintf("%s/seg/{index}.gbra?%s", basePath, qTicket),
-		seekTemplate: fmt.Sprintf("%s/seg/at.gbra?from_ms={ms}&%s", basePath, qTicket),
-	}
-}
-
-func nativePrimaryAudioURLs(assetID int64, qTicket string, plan playback.MediaPlan) cmafTrackURLs {
-	if plan.Tier == playback.TierWindowTranscode && plan.AudioAction == playback.TrackActionCopy {
-		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, fmt.Sprintf("audio-%d", plan.SelectedAudioIdx)), qTicket, true)
-	}
-	if plan.ClientWasmAudio && plan.SelectedAudioIdx >= 0 {
-		return buildRawAudioTrackURLs(mediaplane.RemuxTrackBase(assetID, fmt.Sprintf("raw-audio-%d", plan.SelectedAudioIdx)), qTicket)
-	}
-	track := fmt.Sprintf("audio-%d", plan.SelectedAudioIdx)
-	if plan.SelectedAudioIdx < 0 {
-		track = "audio"
-	}
-	switch plan.Tier {
-	case playback.TierCMAFRemux:
-		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, track), qTicket, true)
-	case playback.TierDemuxedHybrid:
-		return buildCMAFTrackURLs(mediaplane.HybridAudioBase(assetID, plan.ProfileHash, track), qTicket, true)
-	default:
-		audioProfile := plan.AudioProfileHash
-		if audioProfile == "" {
-			audioProfile = plan.ProfileHash
-		}
-		return buildCMAFTrackURLs(mediaplane.HybridAudioBase(assetID, audioProfile, track), qTicket, true)
-	}
-}
-
-func nativeAudioTrackURLs(assetID int64, qTicket string, spec playback.AudioTrackSpec) cmafTrackURLs {
-	if spec.WasmRaw && spec.Index >= 0 {
-		return buildRawAudioTrackURLs(mediaplane.RemuxTrackBase(assetID, fmt.Sprintf("raw-audio-%d", spec.Index)), qTicket)
-	}
-	track := fmt.Sprintf("audio-%d", spec.Index)
-	if spec.Index < 0 {
-		track = "audio"
-	}
-	switch spec.Tier {
-	case playback.TierCMAFRemux:
-		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, track), qTicket, true)
-	default:
-		return buildCMAFTrackURLs(mediaplane.HybridAudioBase(assetID, spec.ProfileHash, track), qTicket, true)
 	}
 }

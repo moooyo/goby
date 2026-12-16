@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 )
@@ -18,38 +19,31 @@ type EditionUpdateRequest struct {
 	Undo      bool    `json:"undo,omitempty"`
 }
 
-func (h *Handler) handleEdition(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	itemID, ok := parsePositiveID(r.PathValue("itemId"))
-	var body EditionUpdateRequest
-	if !ok || decodeJSONBody(w, r, &body, false) != nil || body.VersionID <= 0 || body.Revision == nil || body.Undo == (body.Key != nil) {
-		writeError(w, http.StatusBadRequest, "invalid_request", "specify a version, revision and either an edition key or undo")
-		return
+func (h *Handler) handleEdition(_ http.ResponseWriter, r *http.Request, _ identity.Principal, body EditionUpdateRequest, audit *httpedge.AuditScope) (catalog.EditionState, error) {
+	itemID, ok := httpedge.ParsePositiveID(r.PathValue("itemId"))
+	if !ok || body.VersionID <= 0 || body.Revision == nil || body.Undo == (body.Key != nil) {
+		return catalog.EditionState{}, httpedge.BadRequest("specify a version, revision and either an edition key or undo")
 	}
 	graph, ok := h.identityGraph.(interface {
 		UpdateEdition(context.Context, int64, int64, int64, string, bool) (catalog.EditionState, error)
 	})
 	if !ok {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "edition changes unavailable")
-		return
+		return catalog.EditionState{}, httpedge.NewError(http.StatusServiceUnavailable, "unavailable", "edition changes unavailable")
 	}
+	audit.SetTarget(fmt.Sprintf("item:%d:version:%d:revision:%d:undo:%t", itemID, body.VersionID, *body.Revision, body.Undo))
 	key := ""
 	if body.Key != nil {
 		key = *body.Key
 	}
 	result, err := graph.UpdateEdition(r.Context(), itemID, body.VersionID, *body.Revision, key, body.Undo)
-	status := http.StatusOK
 	switch {
 	case errors.Is(err, catalog.ErrEditionConflict):
-		status = http.StatusConflict
-		writeError(w, status, "edition_conflict", "Version changed or no longer has an undo. Reload the item before editing.")
+		return catalog.EditionState{}, httpedge.Conflict("edition_conflict", "Version changed or no longer has an undo. Reload the item before editing.")
 	case errors.Is(err, catalog.ErrInvalidEdition):
-		status = http.StatusBadRequest
-		writeError(w, status, "invalid_edition", "Use at most 80 printable characters and a valid revision.")
+		return catalog.EditionState{}, httpedge.NewError(http.StatusBadRequest, "invalid_edition", "Use at most 80 printable characters and a valid revision.")
 	case err != nil:
-		status = http.StatusInternalServerError
-		writeError(w, status, "internal_error", "Unable to save edition.")
+		return catalog.EditionState{}, httpedge.InternalError("Unable to save edition.")
 	default:
-		writeJSON(w, status, result)
+		return result, nil
 	}
-	h.audit(w, r, principal, "items.edition", fmt.Sprintf("item:%d:version:%d:revision:%d:undo:%t", itemID, body.VersionID, *body.Revision, body.Undo), status)
 }
