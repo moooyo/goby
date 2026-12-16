@@ -19,12 +19,11 @@ COPY web/shared/package.json ./shared/
 COPY web/player/package.json ./player/
 COPY web/admin/package.json ./admin/
 RUN npm ci --no-audit --no-fund
+COPY web/vite.config.ts ./
 COPY web/shared ./shared
 COPY web/player ./player
 COPY web/admin ./admin
-RUN GOMAXPROCS=2 npm run build:player \
-    && GOMAXPROCS=2 npm run typecheck --workspace=@goby/admin \
-    && GOMAXPROCS=2 npm exec --workspace=@goby/admin -- vite build --base=/admin/
+RUN GOMAXPROCS=2 npm run build
 
 FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS builder
 ARG TARGETOS=linux
@@ -40,8 +39,7 @@ COPY internal/mediaplane ./internal/mediaplane
 COPY internal/api ./internal/api
 COPY internal/compat ./internal/compat
 COPY internal/webui ./internal/webui
-COPY --from=ui-builder /app/player/dist ./internal/webui/dist/player
-COPY --from=ui-builder /app/admin/dist ./internal/webui/dist/admin
+COPY --from=ui-builder /app/dist ./internal/webui/dist
 RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARCH)}" \
     go build -tags embed_ui -trimpath -ldflags="-s -w" -o /out/goby ./cmd/goby
 

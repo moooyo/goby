@@ -26,6 +26,7 @@ export type RealtimeEventListener<TEvent extends RealtimeEventEnvelope> = (event
 export interface SharedRealtimeClientOptions<TEvent extends RealtimeEventEnvelope> {
   getUrl: () => string | null;
   onEvent?: (event: TEvent) => void;
+  onReconnect?: () => void;
   onSessionRevoked?: (reason: string) => void;
   onStatusChange?: (status: SharedRealtimeStatus) => void;
   EventSourceImpl?: SharedEventSourceConstructor;
@@ -37,6 +38,7 @@ export interface SharedRealtimeClientOptions<TEvent extends RealtimeEventEnvelop
 export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
   private readonly getUrl: () => string | null;
   private readonly onEvent?: (event: TEvent) => void;
+  private readonly onReconnect?: () => void;
   private readonly listeners = new Set<RealtimeEventListener<TEvent>>();
   private readonly onSessionRevoked?: (reason: string) => void;
   private readonly onStatusChange?: (status: SharedRealtimeStatus) => void;
@@ -48,6 +50,8 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
   private es: SharedEventSourceLike | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
+  private hasConnectedOnce = false;
+  private pendingReconnect = false;
   private started = false;
   private disposed = false;
   private revoked = false;
@@ -57,6 +61,7 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
   constructor(opts: SharedRealtimeClientOptions<TEvent>) {
     this.getUrl = opts.getUrl;
     this.onEvent = opts.onEvent;
+    this.onReconnect = opts.onReconnect;
     this.onSessionRevoked = opts.onSessionRevoked;
     this.onStatusChange = opts.onStatusChange;
     this.esCtor =
@@ -96,10 +101,23 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
   stop(): void {
     this.disposed = true;
     this.started = false;
+    this.hasConnectedOnce = false;
+    this.pendingReconnect = false;
     this.clearReconnectTimer();
     this.detachVisibilityListener();
     this.teardownSource();
     this.setStatus('disconnected');
+  }
+
+  private markConnected(): void {
+    this.reconnectAttempts = 0;
+    const isReconnect = this.pendingReconnect;
+    this.hasConnectedOnce = true;
+    this.pendingReconnect = false;
+    this.setStatus('connected');
+    if (isReconnect) {
+      this.onReconnect?.();
+    }
   }
 
   getStatus(): SharedRealtimeStatus {
@@ -185,8 +203,7 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
 
     src.onopen = () => {
       if (this.es !== src || this.disposed) return;
-      this.reconnectAttempts = 0;
-      this.setStatus('connected');
+      this.markConnected();
     };
 
     src.onmessage = (msg) => {
@@ -203,8 +220,7 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
       }
       const event = parsed as TEvent;
       if (event.type === 'connected') {
-        this.reconnectAttempts = 0;
-        this.setStatus('connected');
+        this.markConnected();
       }
       if (event.type === 'session_revoked') {
         this.revoked = true;
@@ -220,6 +236,9 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
 
     src.onerror = () => {
       if (this.es !== src) return;
+      if (this.hasConnectedOnce) {
+        this.pendingReconnect = true;
+      }
       this.teardownSource();
       this.setStatus('disconnected');
       if (this.disposed || this.revoked) {

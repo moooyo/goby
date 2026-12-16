@@ -1,6 +1,7 @@
 package httpedge
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/identity"
 )
@@ -197,5 +199,70 @@ func TestDeclarativeAuditedAndErrorMapper(t *testing.T) {
 		if audits[i] != wantAudits[i] {
 			t.Errorf("audit[%d] = %+v, want %+v", i, audits[i], wantAudits[i])
 		}
+	}
+}
+
+func TestSessionCookieHelpersAndPrecedence(t *testing.T) {
+	// 1. Token resolution precedence: Bearer > goby_session cookie > query param.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/events?access_token=q-tok", nil)
+	if tok, ok := resolveSessionToken(req, "access_token"); !ok || tok != "q-tok" {
+		t.Fatalf("query fallback = (%q, %v), want (q-tok, true)", tok, ok)
+	}
+	if tok, ok := resolveSessionToken(req, ""); ok || tok != "" {
+		t.Fatalf("no query param allowed = (%q, %v), want (\"\", false)", tok, ok)
+	}
+
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "  cookie-tok  "})
+	if tok, ok := resolveSessionToken(req, "access_token"); !ok || tok != "cookie-tok" {
+		t.Fatalf("cookie over query = (%q, %v), want (cookie-tok, true)", tok, ok)
+	}
+	if tok, ok := resolveSessionToken(req, ""); !ok || tok != "cookie-tok" {
+		t.Fatalf("cookie without query = (%q, %v), want (cookie-tok, true)", tok, ok)
+	}
+
+	req.Header.Set("Authorization", "Bearer bearer-tok")
+	if tok, ok := resolveSessionToken(req, "access_token"); !ok || tok != "bearer-tok" {
+		t.Fatalf("bearer over cookie = (%q, %v), want (bearer-tok, true)", tok, ok)
+	}
+
+	// Blank cookie value is ignored.
+	reqBlank := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqBlank.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "   "})
+	if tok, ok := ExtractSessionCookie(reqBlank); ok || tok != "" {
+		t.Fatalf("blank cookie = (%q, %v), want (\"\", false)", tok, ok)
+	}
+
+	// 2. SetSessionCookie & ClearSessionCookie attributes and Secure detection.
+	recHTTP := httptest.NewRecorder()
+	httpReq := httptest.NewRequest(http.MethodPost, "http://goby.local/api/v1/auth/login", nil)
+	SetSessionCookie(recHTTP, httpReq, "sess-123", 12*time.Hour)
+	cookies := recHTTP.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("cookies len = %d, want 1", len(cookies))
+	}
+	c := cookies[0]
+	if c.Name != SessionCookieName || c.Value != "sess-123" || c.Path != "/" || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode || c.Secure || c.MaxAge != 43200 {
+		t.Fatalf("unexpected HTTP session cookie: %+v", c)
+	}
+
+	recHTTPS := httptest.NewRecorder()
+	httpsReq := httptest.NewRequest(http.MethodPost, "http://goby.local/api/v1/auth/login", nil)
+	httpsReq.Header.Set("X-Forwarded-Proto", "https, http")
+	SetSessionCookie(recHTTPS, httpsReq, "sess-456", time.Hour)
+	if !recHTTPS.Result().Cookies()[0].Secure {
+		t.Fatal("expected Secure=true when X-Forwarded-Proto=https")
+	}
+
+	tlsReq := httptest.NewRequest(http.MethodPost, "https://goby.local/api/v1/auth/login", nil)
+	tlsReq.TLS = &tls.ConnectionState{}
+	if !IsSecureRequest(tlsReq) {
+		t.Fatal("expected IsSecureRequest=true for TLS request")
+	}
+
+	recClear := httptest.NewRecorder()
+	ClearSessionCookie(recClear, httpsReq)
+	cleared := recClear.Result().Cookies()
+	if len(cleared) != 1 || cleared[0].Name != SessionCookieName || cleared[0].MaxAge >= 0 || !cleared[0].HttpOnly || cleared[0].SameSite != http.SameSiteLaxMode || !cleared[0].Secure {
+		t.Fatalf("unexpected cleared cookie: %+v", cleared)
 	}
 }

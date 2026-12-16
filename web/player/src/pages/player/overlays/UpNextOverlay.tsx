@@ -2,15 +2,14 @@ import { memo } from 'react';
 import { formatEpisodeCode } from '../../../lib/format.ts';
 import { Icon } from '../../../components/Icons';
 import { shallowEqual, usePlayerSelector } from '../playerContext.tsx';
-import { usePlayerUI } from '../playerUIContext.tsx';
+import { usePlayerHud, usePlayerUI } from '../playerUIContext.tsx';
 
 export const UpNextOverlay = memo(function UpNextOverlay() {
+  const { upNextCountdown, upNextProgressPct } = usePlayerHud();
   const {
     upNextVisible,
     nextEpisodeThumbUrl,
     autoPlayNext,
-    upNextCountdown,
-    upNextProgressPct,
     onPlayNextEpisode,
     onDismissUpNext,
     onToggleAutoPlayNext,

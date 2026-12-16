@@ -807,3 +807,42 @@ test('PlayerApiClient.reportProgressKeepalive posts to /api/v1/playback/progress
   assert.equal(calls[0]!.auth, 'Bearer tok-keepalive');
 });
 
+test('PlayerApiClient.restoreCookieSession restores HttpOnly session without writing secrets to localStorage', async () => {
+  const storage = new MemoryStorage();
+  const captured: Array<{ url: string; credentials?: RequestCredentials; auth: string | null }> = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
+    const headers = new Headers(init?.headers);
+    captured.push({ url: urlStr, credentials: init?.credentials, auth: headers.get('Authorization') });
+    if (urlStr.endsWith('/api/v1/auth/me')) {
+      return new Response(
+        JSON.stringify({ session_id: 55, protocol: 'native', user: SAMPLE_USER }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  await withMockFetch(mockFetch, async () => {
+    const client = new PlayerApiClient('', storage);
+    const restored = await client.restoreCookieSession();
+    assert.ok(restored);
+    assert.equal(restored.sessionId, 55);
+    assert.equal(restored.token, '');
+    assert.equal(restored.user.username, 'alice');
+    assert.equal(storage.getItem('goby.player.native.session.v1'), null);
+    assert.equal(
+      client.getEventsUrl('http://localhost:8096'),
+      'http://localhost:8096/api/v1/events',
+    );
+    await client.logout();
+    assert.equal(client.getSession(), null);
+  });
+
+  assert.equal(captured.length, 2);
+  assert.equal(captured[0]!.credentials, 'same-origin');
+  assert.equal(captured[0]!.auth, null);
+  assert.equal(captured[1]!.url, '/api/v1/auth/logout');
+  assert.equal(captured[1]!.credentials, 'same-origin');
+});
+

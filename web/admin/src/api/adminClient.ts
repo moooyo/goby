@@ -45,6 +45,7 @@ import {
   type ItemListResponse,
   type ItemSummary,
   type LoginResponse,
+  type MeResponse,
   type MediaAsset,
   type MediaStream,
   type MediaVersion,
@@ -58,6 +59,7 @@ export type {
   ItemListResponse,
   ItemSummary,
   LoginResponse,
+  MeResponse,
   MediaAsset,
   MediaStream,
   MediaVersion,
@@ -159,15 +161,19 @@ export class AdminClient {
   }
 
   hasSession(): boolean {
-    return this.http.hasToken();
+    return this.http.hasAuth();
   }
 
   setSession(credential: string | null): void {
     this.http.setToken(credential);
+    if (!credential) {
+      this.http.setCookieAuth(false);
+    }
   }
 
   clearSession(): void {
     this.http.setToken(null);
+    this.http.setCookieAuth(false);
   }
 
   setUnauthorizedHandler(handler: (() => void) | undefined): void {
@@ -176,6 +182,31 @@ export class AdminClient {
 
   getEventsUrl(locationOrigin?: string): string | null {
     return this.http.buildEventsUrl(locationOrigin);
+  }
+
+  getMe(signal?: AbortSignal): Promise<MeResponse> {
+    return this.v1('getCurrentUser', { options: { signal } });
+  }
+
+  /**
+   * Probes GET /api/v1/auth/me via the same-origin HttpOnly goby_session cookie
+   * so admins stay logged in across reloads and share the Player (/) session
+   * without persisting any secret in browser storage.
+   */
+  async restoreSession(signal?: AbortSignal): Promise<User | null> {
+    try {
+      const me = await this.v1('getCurrentUser', {
+        options: { signal, suppressUnauthorized: true },
+      });
+      if (me.user.role !== 'admin') {
+        this.http.setCookieAuth(false);
+        return null;
+      }
+      this.http.setCookieAuth(true);
+      return me.user;
+    } catch {
+      return null;
+    }
   }
 
   async login(
@@ -193,16 +224,18 @@ export class AdminClient {
       options: { anonymous: true },
     });
     this.http.setToken(res.access_token);
+    this.http.setCookieAuth(true);
     return res;
   }
 
   async logout(): Promise<void> {
     try {
-      if (this.http.hasToken()) {
+      if (this.http.hasAuth()) {
         await this.v1('logoutNative');
       }
     } finally {
       this.http.setToken(null);
+      this.http.setCookieAuth(false);
     }
   }
 

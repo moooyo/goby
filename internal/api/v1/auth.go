@@ -36,7 +36,7 @@ type MeResponse struct {
 	User       identity.User `json:"user"`
 }
 
-func (h *Handler) handleLogin(_ http.ResponseWriter, r *http.Request, req LoginRequest) (LoginResponse, error) {
+func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request, req LoginRequest) (LoginResponse, error) {
 	if h.identity == nil {
 		return LoginResponse{}, httpedge.ServiceUnavailable("identity service unavailable")
 	}
@@ -71,6 +71,7 @@ func (h *Handler) handleLogin(_ http.ResponseWriter, r *http.Request, req LoginR
 		}
 	}
 
+	httpedge.SetSessionCookie(w, r, rawToken, h.sessionTTL)
 	return LoginResponse{
 		AccessToken: rawToken,
 		TokenType:   "Bearer",
@@ -79,12 +80,13 @@ func (h *Handler) handleLogin(_ http.ResponseWriter, r *http.Request, req LoginR
 	}, nil
 }
 
-func (h *Handler) handleLogout(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (httpedge.NoBody, error) {
+func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (httpedge.NoBody, error) {
 	if err := h.identity.RevokeSession(r.Context(), principal.SessionID); err != nil && !errors.Is(err, identity.ErrNotFound) {
 		return httpedge.NoBody{}, httpedge.InternalError("failed to revoke session")
 	}
 	h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, principal.SessionID)
 	h.events.revokeSession(principal.SessionID, "logout")
+	httpedge.ClearSessionCookie(w, r)
 	return httpedge.NoBody{}, nil
 }
 
@@ -127,7 +129,7 @@ type UserSessionsResponse struct {
 	Sessions         []UserSessionItem `json:"sessions"`
 }
 
-func (h *Handler) handleChangeOwnPassword(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req ChangePasswordRequest) (LoginResponse, error) {
+func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request, principal identity.Principal, req ChangePasswordRequest) (LoginResponse, error) {
 	if req.CurrentPassword == "" || len(req.NewPassword) < 8 {
 		return LoginResponse{}, httpedge.BadRequest("current_password is required and new_password must be at least 8 characters")
 	}
@@ -154,6 +156,7 @@ func (h *Handler) handleChangeOwnPassword(_ http.ResponseWriter, r *http.Request
 	if err != nil {
 		return LoginResponse{}, httpedge.InternalError("password updated, but failed to issue replacement session")
 	}
+	httpedge.SetSessionCookie(w, r, rawToken, h.sessionTTL)
 	return LoginResponse{
 		AccessToken: rawToken,
 		TokenType:   "Bearer",
@@ -210,7 +213,7 @@ func (h *Handler) handleListOwnSessions(_ http.ResponseWriter, r *http.Request, 
 	}, nil
 }
 
-func (h *Handler) handleRevokeOwnSession(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (httpedge.NoBody, error) {
+func (h *Handler) handleRevokeOwnSession(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (httpedge.NoBody, error) {
 	sessionID, ok := httpedge.ParsePositiveID(r.PathValue("sessionId"))
 	if !ok {
 		return httpedge.NoBody{}, httpedge.BadRequest("invalid sessionId")
@@ -223,5 +226,8 @@ func (h *Handler) handleRevokeOwnSession(_ http.ResponseWriter, r *http.Request,
 	}
 	h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, sessionID)
 	h.events.revokeSession(sessionID, "session_revoked")
+	if sessionID == principal.SessionID {
+		httpedge.ClearSessionCookie(w, r)
+	}
 	return httpedge.NoBody{}, nil
 }

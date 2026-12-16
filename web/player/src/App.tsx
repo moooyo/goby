@@ -175,6 +175,9 @@ export function App() {
 function PlayerShell() {
   const queryCache = useQueryCache();
   const [session, setSession] = useState<PlayerAuthSession | null>(() => api.getSession());
+  const [checkingCookieSession, setCheckingCookieSession] = useState<boolean>(
+    () => !api.getSession(),
+  );
   const [route, setRoute] = useState<Route>(readRoute);
   const [toast, setToast] = useState('');
   const [audioQueue, setAudioQueue] = useState<AudioQueueState>(EMPTY_AUDIO_QUEUE);
@@ -369,9 +372,28 @@ function PlayerShell() {
     return () => window.removeEventListener('goby:session', syncSession);
   }, []);
 
-  // Validate stored session on startup via GET /api/v1/auth/me.
+  // Probe HttpOnly goby_session cookie on startup when localStorage has no stored bearer token.
   useEffect(() => {
-    if (!session) return;
+    if (!checkingCookieSession) return;
+    const controller = new AbortController();
+    api
+      .restoreCookieSession(controller.signal)
+      .then((restored) => {
+        if (!controller.signal.aborted && restored) {
+          setSession(restored);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setCheckingCookieSession(false);
+        }
+      });
+    return () => controller.abort();
+  }, [checkingCookieSession]);
+
+  // Validate stored bearer session on startup via GET /api/v1/auth/me.
+  useEffect(() => {
+    if (!session?.token) return;
     const controller = new AbortController();
     api
       .getMe(controller.signal)
@@ -394,9 +416,12 @@ function PlayerShell() {
 
   // Subscribe to native /api/v1/events SSE stream and bridge directly into QueryCache.
   useEffect(() => {
-    if (!session?.token) return;
+    if (!session) return;
     const rt = new RealtimeEventClient({
       getUrl: () => api.getEventsUrl(),
+      onReconnect: () => {
+        queryCache.invalidateMany(PLAYER_INVALIDATION_KEYS);
+      },
       onSessionRevoked: () => {
         api.clearSession();
         queryCache.clear();
@@ -420,7 +445,7 @@ function PlayerShell() {
       unbind();
       rt.stop();
     };
-  }, [session?.token, queryCache, notify]);
+  }, [session?.sessionId, session?.token, queryCache, notify]);
 
   // Auto-dismiss toast notifications.
   useEffect(() => {
@@ -511,12 +536,20 @@ function PlayerShell() {
   );
 
   if (!session) {
+    if (checkingCookieSession) {
+      return (
+        <ErrorBoundary fallback={renderPlayerErrorFallback}>
+          <RouteLoadingFallback />
+        </ErrorBoundary>
+      );
+    }
     return (
       <ErrorBoundary fallback={renderPlayerErrorFallback}>
         <Suspense fallback={<RouteLoadingFallback />}>
           <LoginPage
             onAuthenticated={(next) => {
               queryCache.clear();
+              setCheckingCookieSession(false);
               setSession(next);
               navigate({ page: 'home' });
             }}
