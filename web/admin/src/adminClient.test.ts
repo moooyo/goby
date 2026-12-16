@@ -1207,6 +1207,76 @@ test('AdminClient covers media diagnostics, asset/library reprobe, and item resc
   assert.equal(calls.length, 6);
 });
 
+test('AdminClient.restoreSession restores admin cookie session, rejects non-admin, and suppresses 401 notice', async () => {
+  let mode: 'unauth' | 'user' | 'admin' = 'unauth';
+  let unauthCalls = 0;
+  const captured: Array<{ url: string; method: string; credentials?: RequestCredentials }> = [];
+  const fetchImpl: FetchFn = async (input, init) => {
+    captured.push({ url: input, method: init?.method ?? 'GET', credentials: init?.credentials });
+    if (input === '/api/v1/auth/logout') {
+      return new Response(null, { status: 204 });
+    }
+    if (mode === 'unauth') {
+      return new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'no cookie' } }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        session_id: 88,
+        protocol: 'native',
+        user: {
+          id: mode === 'admin' ? 1 : 2,
+          username: mode === 'admin' ? 'rootadmin' : 'alice',
+          role: mode === 'admin' ? 'admin' : 'user',
+          disabled: false,
+          max_bitrate_bps: 0,
+          max_active_sessions: 0,
+          allow_transcode: true,
+          allow_download: true,
+          policy_version: 1,
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z',
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  const client = new AdminClient('', fetchImpl, () => {
+    unauthCalls += 1;
+  });
+
+  // 1. 401 on fresh visit does not trigger onUnauthorized.
+  assert.equal(await client.restoreSession(), null);
+  assert.equal(client.hasSession(), false);
+  assert.equal(unauthCalls, 0);
+  assert.equal(captured[0].credentials, 'same-origin');
+
+  // 2. Non-admin Player cookie does not grant Admin session.
+  mode = 'user';
+  assert.equal(await client.restoreSession(), null);
+  assert.equal(client.hasSession(), false);
+
+  // 3. Admin cookie restores session, powers cookie SSE URL, and sends POST /logout on sign-out.
+  mode = 'admin';
+  const restored = await client.restoreSession();
+  assert.ok(restored);
+  assert.equal(restored.username, 'rootadmin');
+  assert.equal(client.hasSession(), true);
+  assert.equal(
+    client.getEventsUrl('https://goby.local'),
+    'https://goby.local/api/v1/events',
+  );
+
+  await client.logout();
+  assert.equal(client.hasSession(), false);
+  assert.equal(captured[captured.length - 1].url, '/api/v1/auth/logout');
+  assert.equal(captured[captured.length - 1].method, 'POST');
+  assert.equal(captured[captured.length - 1].credentials, 'same-origin');
+});
+
 test('AdminClient covers uploadItemArtwork and deleteItemArtwork endpoints', async () => {
   const { fetchImpl, calls } = createMockFetch((call) => {
     if (call.method === 'POST' && call.url === '/admin/v1/items/42/artwork/poster') {

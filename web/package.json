@@ -14,7 +14,7 @@
   "scripts": {
     "typecheck": "npm run typecheck --workspaces",
     "test:unit": "npm run test:unit --workspaces",
-    "build": "npm run build:player && npm run build:admin",
+    "build": "npm run typecheck && vite build",
     "build:player": "npm run build --workspace=@goby/player",
     "build:admin": "npm run build --workspace=@goby/admin"
   },

@@ -39,11 +39,12 @@ type Config struct {
 }
 
 type cachedAsset struct {
-	name        string
-	raw         []byte
-	gz          []byte
-	etag        string
-	contentType string
+	name          string
+	raw           []byte
+	gz            []byte
+	precompressed bool
+	etag          string
+	contentType   string
 }
 
 type spaAssets struct {
@@ -54,6 +55,15 @@ type spaAssets struct {
 type handler struct {
 	player *spaAssets
 	admin  *spaAssets
+}
+
+func hasDiskUIIndex(dir string) bool {
+	for _, rel := range []string{"index.html", "player/index.html", "admin/index.html"} {
+		if info, err := os.Stat(path.Join(dir, rel)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 // NewHandler constructs an HTTP handler serving the Player SPA at "/" and the
@@ -71,7 +81,7 @@ func NewHandler(cfg Config) (http.Handler, bool) {
 		return nil, false
 	}
 
-	if info, err := os.Stat(path.Join(defaultDiskUIDir, "player", "index.html")); err == nil && !info.IsDir() {
+	if hasDiskUIIndex(defaultDiskUIDir) {
 		if h, ok := newHandlerFromFS(os.DirFS(defaultDiskUIDir), false); ok {
 			return h, true
 		}
@@ -91,14 +101,18 @@ func newHandlerFromFS(root fs.FS, immutable bool) (*handler, bool) {
 		return nil, false
 	}
 	var player, admin *spaAssets
+	// Support both the legacy two-folder layout (player/index.html + admin/index.html)
+	// and the unified multi-entry layout (index.html + admin/index.html + shared assets/).
 	if st, err := fs.Stat(root, "player/index.html"); err == nil && !st.IsDir() {
 		if sub, err := fs.Sub(root, "player"); err == nil {
-			player = buildSPAAssets(sub, immutable)
+			player = buildSPAAssets(sub, immutable, false)
 		}
+	} else if st, err := fs.Stat(root, "index.html"); err == nil && !st.IsDir() {
+		player = buildSPAAssets(root, immutable, true)
 	}
 	if st, err := fs.Stat(root, "admin/index.html"); err == nil && !st.IsDir() {
 		if sub, err := fs.Sub(root, "admin"); err == nil {
-			admin = buildSPAAssets(sub, immutable)
+			admin = buildSPAAssets(sub, immutable, false)
 		}
 	}
 	if player == nil && admin == nil {
@@ -110,14 +124,23 @@ func newHandlerFromFS(root fs.FS, immutable bool) (*handler, bool) {
 	}, true
 }
 
-func buildSPAAssets(fsys fs.FS, immutable bool) *spaAssets {
+func buildSPAAssets(fsys fs.FS, immutable, skipAdminDir bool) *spaAssets {
 	spa := &spaAssets{fsys: fsys}
 	if !immutable {
 		return spa
 	}
 	cached := make(map[string]*cachedAsset)
 	_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if skipAdminDir && p == "admin" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(strings.ToLower(p), ".gz") {
 			return nil
 		}
 		raw, readErr := fs.ReadFile(fsys, p)
@@ -132,11 +155,16 @@ func buildSPAAssets(fsys fs.FS, immutable bool) *spaAssets {
 			contentType: contentTypeForName(p),
 		}
 		if isCompressible(p) && len(raw) > 0 {
-			var buf bytes.Buffer
-			gw, gzErr := gzip.NewWriterLevel(&buf, gzip.BestCompression)
-			if gzErr == nil {
-				if _, wErr := gw.Write(raw); wErr == nil && gw.Close() == nil && buf.Len() > 0 {
-					entry.gz = buf.Bytes()
+			if gzRaw, gzErr := fs.ReadFile(fsys, p+".gz"); gzErr == nil && len(gzRaw) > 0 {
+				entry.gz = gzRaw
+				entry.precompressed = true
+			} else {
+				var buf bytes.Buffer
+				gw, gzErr := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+				if gzErr == nil {
+					if _, wErr := gw.Write(raw); wErr == nil && gw.Close() == nil && buf.Len() > 0 {
+						entry.gz = buf.Bytes()
+					}
 				}
 			}
 		}
@@ -200,7 +228,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func setSecurityHeaders(hdr http.Header) {
 	hdr.Set("X-Content-Type-Options", "nosniff")
 	hdr.Set("Referrer-Policy", "no-referrer")
-	hdr.Set("X-Frame-Options", "SAMEORIGIN")
+	hdr.Set("X-Frame-Options", "DENY")
 	hdr.Set("Content-Security-Policy", contentSecurityPolicy)
 }
 
@@ -272,6 +300,9 @@ func serveFile(w http.ResponseWriter, r *http.Request, spa *spaAssets, name, cac
 }
 
 func serveFileIfExists(w http.ResponseWriter, r *http.Request, spa *spaAssets, name, cacheControl string) bool {
+	if strings.HasSuffix(strings.ToLower(name), ".gz") {
+		return false
+	}
 	if spa.cached != nil {
 		entry, ok := spa.cached[name]
 		if !ok {
@@ -316,6 +347,9 @@ func serveFileIfExists(w http.ResponseWriter, r *http.Request, spa *spaAssets, n
 	if isCompressible(name) {
 		addVaryHeader(w.Header(), "Accept-Encoding")
 		if st.Size() > 0 && r.Method == http.MethodGet && r.Header.Get("Range") == "" && acceptsGzip(r) {
+			if servePrecompressedDiskGzip(w, r, spa.fsys, name, st) {
+				return true
+			}
 			gzw = &gzipResponseWriter{ResponseWriter: w}
 			defer gzw.Close()
 			target = gzw
@@ -333,6 +367,30 @@ func serveFileIfExists(w http.ResponseWriter, r *http.Request, spa *spaAssets, n
 		return true
 	}
 	http.ServeContent(target, r, st.Name(), modTimeOrZero(st), bytes.NewReader(raw))
+	return true
+}
+
+func servePrecompressedDiskGzip(w http.ResponseWriter, r *http.Request, fsys fs.FS, name string, origStat fs.FileInfo) bool {
+	gzFile, err := fsys.Open(name + ".gz")
+	if err != nil {
+		return false
+	}
+	defer func() { _ = gzFile.Close() }()
+
+	gzStat, err := gzFile.Stat()
+	if err != nil || gzStat.IsDir() || gzStat.Size() <= 0 {
+		return false
+	}
+	w.Header().Set("Content-Encoding", "gzip")
+	if rs, ok := gzFile.(io.ReadSeeker); ok {
+		http.ServeContent(w, r, origStat.Name(), modTimeOrZero(origStat), rs)
+		return true
+	}
+	raw, err := io.ReadAll(gzFile)
+	if err != nil {
+		return false
+	}
+	http.ServeContent(w, r, origStat.Name(), modTimeOrZero(origStat), bytes.NewReader(raw))
 	return true
 }
 

@@ -1,11 +1,11 @@
 import { memo } from 'react';
 import { Icon } from '../../../components/Icons';
-import { usePlayerUI } from '../playerUIContext.tsx';
+import { usePlayerHud, usePlayerUI } from '../playerUIContext.tsx';
 import { blurOnPointerClick } from '../types.ts';
 
 export const MarkerSkipOverlay = memo(function MarkerSkipOverlay() {
+  const { activeMarker } = usePlayerHud();
   const {
-    activeMarker,
     upNextVisible,
     undoAutoSkip,
     onSkipActiveMarker,

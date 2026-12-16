@@ -1,8 +1,6 @@
 // Shared protocol-neutral HTTP transport for Goby web frontends.
-// HttpClient holds bearer credentials in volatile memory; individual app wrappers
-// (e.g. AdminClient in-memory vs PlayerApiClient localStorage persistence, since
-// /api/v1/auth/login issues opaque Bearer tokens without HttpOnly cookies) govern
-// cross-reload session storage.
+// Supports same-origin HttpOnly; SameSite=Lax session cookies (goby_session)
+// alongside optional in-memory Bearer credentials for cross-origin or CLI callers.
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -32,6 +30,7 @@ export interface HttpClientConfig {
 export interface HttpRequestOptions {
   signal?: AbortSignal;
   anonymous?: boolean;
+  suppressUnauthorized?: boolean;
   headers?: Record<string, string>;
   keepalive?: boolean;
 }
@@ -279,9 +278,10 @@ export class HttpClient {
   private readonly baseUrl: string;
   private readonly fetchImpl?: FetchFn;
   private readonly createError: ErrorFactory;
-  private readonly credentials?: RequestCredentials;
+  private credentials: RequestCredentials;
   private readonly cache?: RequestCache;
   private bearerToken: string | null = null;
+  private cookieAuth = false;
   private onUnauthorized?: () => void;
 
   constructor(config: HttpClientConfig = {}) {
@@ -289,12 +289,20 @@ export class HttpClient {
     this.fetchImpl = config.fetchImpl;
     this.onUnauthorized = config.onUnauthorized;
     this.createError = config.createError ?? defaultErrorFactory;
-    this.credentials = config.credentials;
+    this.credentials = config.credentials ?? 'same-origin';
     this.cache = config.cache;
   }
 
   getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  getCredentials(): RequestCredentials {
+    return this.credentials;
+  }
+
+  setCredentials(credentials: RequestCredentials): void {
+    this.credentials = credentials;
   }
 
   getToken(): string | null {
@@ -309,12 +317,41 @@ export class HttpClient {
     this.bearerToken = token && token.trim().length > 0 ? token.trim() : null;
   }
 
+  hasCookieAuth(): boolean {
+    return this.cookieAuth;
+  }
+
+  setCookieAuth(active: boolean): void {
+    this.cookieAuth = active;
+  }
+
+  hasAuth(): boolean {
+    return this.hasToken() || this.cookieAuth;
+  }
+
   setUnauthorizedHandler(handler: (() => void) | undefined): void {
     this.onUnauthorized = handler;
   }
 
+  private isSameOriginTarget(locationOrigin?: string): boolean {
+    if (!this.baseUrl) {
+      return true;
+    }
+    const locOrigin =
+      locationOrigin ||
+      (typeof location !== 'undefined' && location.origin ? location.origin : '');
+    if (!locOrigin) {
+      return false;
+    }
+    try {
+      return new URL(this.baseUrl).origin === new URL(locOrigin).origin;
+    } catch {
+      return false;
+    }
+  }
+
   buildEventsUrl(locationOrigin?: string): string | null {
-    if (!this.bearerToken) {
+    if (!this.bearerToken && !this.cookieAuth) {
       return null;
     }
     const origin =
@@ -325,6 +362,15 @@ export class HttpClient {
       return null;
     }
     const httpOrigin = origin.replace(/\/+$/, '');
+    // Same-origin EventSource sends the HttpOnly goby_session cookie automatically,
+    // avoiding ?access_token= query string leakage. Fall back to ?access_token= only
+    // when cross-origin or credentials are explicitly omitted.
+    if (this.credentials !== 'omit' && this.isSameOriginTarget(locationOrigin)) {
+      return `${httpOrigin}/api/v1/events`;
+    }
+    if (!this.bearerToken) {
+      return null;
+    }
     return `${httpOrigin}/api/v1/events?access_token=${encodeURIComponent(this.bearerToken)}`;
   }
 
@@ -343,17 +389,17 @@ export class HttpClient {
       method,
       headers,
       body,
+      credentials: this.credentials,
     };
     if (options.signal !== undefined) init.signal = options.signal;
     if (options.keepalive !== undefined) init.keepalive = options.keepalive;
-    if (this.credentials !== undefined) init.credentials = this.credentials;
     if (this.cache !== undefined) init.cache = this.cache;
 
     const doFetch: FetchFn = this.fetchImpl ?? ((input, reqInit) => globalThis.fetch(input, reqInit));
     const resp = await doFetch(`${this.baseUrl}${path}`, init);
     if (!resp.ok) {
       const error = await parseErrorResponse(resp, this.createError);
-      if (resp.status === 401 && !options.anonymous) {
+      if (resp.status === 401 && !options.anonymous && !options.suppressUnauthorized) {
         this.onUnauthorized?.();
       }
       throw error;
@@ -453,7 +499,7 @@ export class HttpClient {
     body: unknown,
     options: Omit<HttpRequestOptions, 'keepalive'> = {},
   ): void {
-    if (!options.anonymous && !this.bearerToken) {
+    if (!options.anonymous && !this.bearerToken && !this.cookieAuth) {
       return;
     }
     const headers: Record<string, string> = {
@@ -471,6 +517,7 @@ export class HttpClient {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
+        credentials: this.credentials,
         keepalive: true,
       }).catch(() => undefined);
     } catch {

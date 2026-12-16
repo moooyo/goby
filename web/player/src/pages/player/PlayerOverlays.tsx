@@ -1,15 +1,30 @@
 import { memo } from 'react';
 import { Icon } from '../../components/Icons';
 import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
-import { usePlayerUI } from './playerUIContext.tsx';
+import { usePlayerHud, usePlayerUI } from './playerUIContext.tsx';
 import { MarkerSkipOverlay } from './overlays/MarkerSkipOverlay.tsx';
 import { MobileActionSheet } from './overlays/MobileActionSheet.tsx';
 import { ShortcutsModal } from './overlays/ShortcutsModal.tsx';
 import { UpNextOverlay } from './overlays/UpNextOverlay.tsx';
 
+const HudFeedbackBanner = memo(function HudFeedbackBanner() {
+  const { hudFeedback } = usePlayerHud();
+  return (
+    <div
+      className={`player-hud-feedback ${hudFeedback ? '' : 'is-hidden'}`}
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+    >
+      {hudFeedback?.icon && <Icon name={hudFeedback.icon} size={20} />}
+      <span>{hudFeedback?.label ?? ''}</span>
+    </div>
+  );
+});
+
 export const PlayerOverlays = memo(function PlayerOverlays() {
   const controller = usePlayerController();
-  const { hudFeedback, onExit } = usePlayerUI();
+  const { onExit } = usePlayerUI();
   const { loading, buffering, error } = usePlayerSelector(
     (s) => ({
       loading: s.loading,
@@ -22,15 +37,7 @@ export const PlayerOverlays = memo(function PlayerOverlays() {
   return (
     <>
       {/* Keep the live region mounted so screen readers announce sequential HUD updates reliably. */}
-      <div
-        className={`player-hud-feedback ${hudFeedback ? '' : 'is-hidden'}`}
-        role="status"
-        aria-live="polite"
-        aria-atomic="true"
-      >
-        {hudFeedback?.icon && <Icon name={hudFeedback.icon} size={20} />}
-        <span>{hudFeedback?.label ?? ''}</span>
-      </div>
+      <HudFeedbackBanner />
 
       {buffering && !loading && !error && (
         <div

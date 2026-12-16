@@ -89,6 +89,7 @@ export class PlayerApiClient extends GobyNativeClient {
 
   constructor(baseUrl = '', storage: StorageLike | null = getLocalStorage()) {
     super(baseUrl);
+    this.http.setCredentials('same-origin');
     this.storage = storage;
     this.session = loadStoredSession(storage);
     if (this.session) {
@@ -105,8 +106,9 @@ export class PlayerApiClient extends GobyNativeClient {
 
   setSession(next: PlayerAuthSession | null): void {
     this.session = next;
-    this.setToken(next?.token ?? null);
-    if (next) {
+    this.setToken(next?.token || null);
+    this.http.setCookieAuth(next !== null);
+    if (next && next.token.length > 0) {
       this.storage?.setItem(SESSION_STORAGE_KEY, JSON.stringify(next));
     } else {
       this.storage?.removeItem(SESSION_STORAGE_KEY);
@@ -115,10 +117,27 @@ export class PlayerApiClient extends GobyNativeClient {
   }
 
   clearSession(): void {
-    if (this.session === null && this.getToken() === null) {
+    if (this.session === null && this.getToken() === null && !this.http.hasCookieAuth()) {
       return;
     }
     this.setSession(null);
+  }
+
+  async restoreCookieSession(signal?: AbortSignal): Promise<PlayerAuthSession | null> {
+    try {
+      const me = await this.v1('getCurrentUser', {
+        options: { signal, suppressUnauthorized: true },
+      });
+      const next: PlayerAuthSession = {
+        token: '',
+        sessionId: me.session_id,
+        user: me.user,
+      };
+      this.setSession(next);
+      return next;
+    } catch {
+      return null;
+    }
   }
 
   async login(username: string, password: string, signal?: AbortSignal): Promise<PlayerAuthSession> {
@@ -135,7 +154,9 @@ export class PlayerApiClient extends GobyNativeClient {
 
   override async logout(signal?: AbortSignal): Promise<void> {
     try {
-      await super.logout(signal);
+      if (this.http.hasAuth()) {
+        await this.v1('logoutNative', { options: { signal } });
+      }
     } finally {
       this.setSession(null);
     }
@@ -150,7 +171,15 @@ export class PlayerApiClient extends GobyNativeClient {
         user: me.user,
       };
       this.session = updated;
-      this.storage?.setItem(SESSION_STORAGE_KEY, JSON.stringify(updated));
+      if (updated.token.length > 0) {
+        this.storage?.setItem(SESSION_STORAGE_KEY, JSON.stringify(updated));
+      }
+    } else {
+      this.setSession({
+        token: '',
+        sessionId: me.session_id,
+        user: me.user,
+      });
     }
     return me;
   }

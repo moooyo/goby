@@ -242,3 +242,35 @@ test('interpolatePath, buildOperationPath, and HttpClient.callOp dispatch typed 
     { url: 'https://goby.example/api/items/9', method: 'DELETE' },
   ]);
 });
+
+test('HttpClient defaults to same-origin credentials and omits SSE access_token on cookie auth', async () => {
+  const inits: RequestInit[] = [];
+  let unauthCalls = 0;
+  const client = new HttpClient({
+    fetchImpl: async (_input, init) => {
+      inits.push(init ?? {});
+      return new Response(null, { status: 401 });
+    },
+    onUnauthorized: () => {
+      unauthCalls += 1;
+    },
+  });
+
+  assert.equal(client.getCredentials(), 'same-origin');
+  assert.equal(client.hasAuth(), false);
+  assert.equal(client.buildEventsUrl('https://goby.local'), null);
+
+  client.setCookieAuth(true);
+  assert.equal(client.hasAuth(), true);
+  assert.equal(
+    client.buildEventsUrl('https://goby.local'),
+    'https://goby.local/api/v1/events',
+  );
+
+  // suppressUnauthorized avoids firing onUnauthorized on startup cookie probes.
+  await assert.rejects(() =>
+    client.requestJson('GET', '/api/v1/auth/me', undefined, { suppressUnauthorized: true }),
+  );
+  assert.equal(unauthCalls, 0);
+  assert.equal(inits[0]?.credentials, 'same-origin');
+});
