@@ -47,25 +47,31 @@ pub unsafe fn render_frame_auto(
 /// overlays (`GpuBitmapOverlayCache` for RGBA8 and/or `GpuMonoOverlayCache` for
 /// R8 tinted monochrome glyphs).
 ///
+/// When `sync_gpu` is `false` and `dst` is a cached VA-API surface, submits
+/// work non-blockingly via `pl_gpu_flush` so the caller can overlap GPU
+/// execution with the next frame and later synchronize `dst` via
+/// [`wait_vaapi_frame`].
+///
 /// # Safety
 /// `src` and `dst` must be valid initialized `AVFrame` pointers backed by
 /// allocated buffers.
-pub unsafe fn render_frame_with_overlays(
+pub unsafe fn render_frame_with_overlays_ex(
     ctx: &PlGpuContext,
     src: *const goby_libav::ffi::AVFrame,
     dst: *mut goby_libav::ffi::AVFrame,
     req: &RenderRequest,
     bmp_cache: Option<&mut GpuBitmapOverlayCache>,
     mono_cache: Option<&mut GpuMonoOverlayCache>,
+    sync_gpu: bool,
 ) -> Result<(), String> {
     if src.is_null() || dst.is_null() {
-        return Err("render_frame_with_overlays received null AVFrame pointer".to_string());
+        return Err("render_frame_with_overlays_ex received null AVFrame pointer".to_string());
     }
     let vaapi_fmt = goby_libav::ffi::AV_PIX_FMT_VAAPI as i32;
     let allow_vaapi = i32::from((*src).format == vaapi_fmt || (*dst).format == vaapi_fmt);
     let bmp_ptr = bmp_cache.map_or(ptr::null_mut(), |c| c.as_mut_ptr());
     let mono_ptr = mono_cache.map_or(ptr::null_mut(), |c| c.as_mut_ptr());
-    let rc = ffi::goby_pl_render_with_overlays(
+    let rc = ffi::goby_pl_render_with_overlays_ex(
         ctx.renderer(),
         ctx.gpu(),
         ctx.tex_pool(),
@@ -77,14 +83,42 @@ pub unsafe fn render_frame_with_overlays(
         allow_vaapi,
         bmp_ptr,
         mono_ptr,
+        i32::from(sync_gpu),
     );
     if rc != 0 {
         return Err(format!(
-            "goby_pl_render_with_overlays failed (vaapi={}) with status {}",
+            "goby_pl_render_with_overlays_ex failed (vaapi={}, sync={}) with status {}",
             allow_vaapi != 0,
+            sync_gpu,
             rc
         ));
     }
     ctx.mark_cache_dirty();
     Ok(())
+}
+
+/// Renders `src` into `dst` synchronously through `pl_renderer` with optional
+/// generic GPU overlays.
+///
+/// # Safety
+/// `src` and `dst` must be valid initialized `AVFrame` pointers backed by
+/// allocated buffers.
+pub unsafe fn render_frame_with_overlays(
+    ctx: &PlGpuContext,
+    src: *const goby_libav::ffi::AVFrame,
+    dst: *mut goby_libav::ffi::AVFrame,
+    req: &RenderRequest,
+    bmp_cache: Option<&mut GpuBitmapOverlayCache>,
+    mono_cache: Option<&mut GpuMonoOverlayCache>,
+) -> Result<(), String> {
+    render_frame_with_overlays_ex(ctx, src, dst, req, bmp_cache, mono_cache, true)
+}
+
+/// Waits only for pending GPU writes to the cached VA-API `pl_tex` planes
+/// backing `dst` (falling back to `pl_gpu_finish` if `dst` is not cached).
+///
+/// # Safety
+/// `dst` must be null or a valid pointer to an initialized `AVFrame`.
+pub unsafe fn wait_vaapi_frame(ctx: &PlGpuContext, dst: *const goby_libav::ffi::AVFrame) {
+    ctx.wait_vaapi_frame(dst);
 }

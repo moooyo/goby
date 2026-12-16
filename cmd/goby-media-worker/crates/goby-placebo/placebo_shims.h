@@ -145,7 +145,30 @@ int goby_pl_vaapi_export_import_tex(
  * Renders src into dst through pl_renderer with optional generic GPU overlays:
  *   - bmp_cache:  RGBA8 atlas (PL_OVERLAY_NORMAL)
  *   - mono_cache: R8 tinted glyph atlas (PL_OVERLAY_MONOCHROME)
+ * When `sync_gpu` is non-zero, VA-API output frames call `pl_gpu_finish(gpu)`
+ * before returning. When `sync_gpu` is zero, VA-API output frames submit work
+ * non-blockingly via `pl_gpu_flush(gpu)` so the caller can overlap GPU
+ * execution and later synchronize that exact surface via
+ * `goby_pl_wait_vaapi_frame`.
  * Returns 0 on success or a negative error code on failure.
+ */
+int goby_pl_render_with_overlays_ex(
+    pl_renderer rr,
+    pl_gpu gpu,
+    struct goby_pl_tex_pool *tex_pool,
+    const struct AVFrame *src,
+    struct AVFrame *dst,
+    int preset,
+    int preserve_hdr,
+    int deinterlace,
+    int allow_vaapi,
+    struct goby_pl_bitmap_cache *bmp_cache,
+    struct goby_pl_mono_cache *mono_cache,
+    int sync_gpu
+);
+
+/*
+ * Synchronous wrapper around `goby_pl_render_with_overlays_ex(..., sync_gpu=1)`.
  */
 int goby_pl_render_with_overlays(
     pl_renderer rr,
@@ -159,6 +182,18 @@ int goby_pl_render_with_overlays(
     int allow_vaapi,
     struct goby_pl_bitmap_cache *bmp_cache,
     struct goby_pl_mono_cache *mono_cache
+);
+
+/*
+ * Waits for all pending GPU writes to the VA-API surface backing `dst` by
+ * polling its cached `pl_tex` planes via `pl_tex_poll(gpu, plane, UINT64_MAX)`.
+ * Falls back to `pl_gpu_finish(gpu)` if `pool` is NULL or the surface is not
+ * present in `pool`.
+ */
+void goby_pl_wait_vaapi_frame(
+    pl_gpu gpu,
+    struct goby_pl_tex_pool *pool,
+    const struct AVFrame *dst
 );
 
 /*

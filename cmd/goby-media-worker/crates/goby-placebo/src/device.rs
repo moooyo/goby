@@ -290,6 +290,16 @@ impl PlGpuContext {
         }
     }
 
+    /// Waits for all pending GPU writes targeting the VA-API surface backing
+    /// `dst` via per-plane `pl_tex_poll`, falling back to `pl_gpu_finish` if
+    /// the surface is not cached in `tex_pool`.
+    ///
+    /// # Safety
+    /// `dst` must be null or a valid pointer to an initialized `AVFrame`.
+    pub unsafe fn wait_vaapi_frame(&self, dst: *const goby_libav::ffi::AVFrame) {
+        ffi::goby_pl_wait_vaapi_frame(self.vulkan.gpu(), self.tex_pool, dst.cast::<ffi::AVFrame>());
+    }
+
     /// Resets `pl_renderer` temporal state (peak-detection rolling average and
     /// deinterlace history) on seek in O(1) without destroying the context.
     pub fn flush_cache(&self) {

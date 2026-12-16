@@ -15,7 +15,8 @@ pub use device::{
     DEFAULT_CACHE_MAX_TOTAL_BYTES,
 };
 pub use interop::{
-    check_non_blank_luma, render_frame_auto, render_frame_with_overlays, strip_hdr_side_data,
+    check_non_blank_luma, render_frame_auto, render_frame_with_overlays,
+    render_frame_with_overlays_ex, strip_hdr_side_data, wait_vaapi_frame,
 };
 pub use overlay::{
     BitmapOverlayCue, BitmapOverlayRectRef, GpuBitmapOverlayCache, GpuMonoOverlayCache,
@@ -420,6 +421,23 @@ mod tests {
             let mut pool = ffi::goby_pl_tex_pool_create();
             assert!(!pool.is_null());
             assert_eq!(ffi::goby_pl_tex_pool_vaapi_count(pool), 0);
+            ffi::goby_pl_wait_vaapi_frame(ptr::null_mut(), pool, ptr::null());
+            ffi::goby_pl_wait_vaapi_frame(ptr::null_mut(), ptr::null_mut(), ptr::null());
+            let rc = ffi::goby_pl_render_with_overlays_ex(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                pool,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+            );
+            assert_eq!(rc, -1);
             ffi::goby_pl_tex_pool_clear(pool, ptr::null_mut());
             assert_eq!(ffi::goby_pl_tex_pool_vaapi_count(pool), 0);
             ffi::goby_pl_tex_pool_destroy(&mut pool, ptr::null_mut());

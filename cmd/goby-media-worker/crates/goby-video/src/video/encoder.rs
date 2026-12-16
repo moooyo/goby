@@ -242,7 +242,7 @@ pub fn resolve_video_encoder_name(codec: &str, encode_backend: &str) -> Option<&
 }
 
 /// Active frame-processing route for a `VideoEncPipe`.
-enum FrameProcessor {
+pub(super) enum FrameProcessor {
     Placebo(PlaceboProcessor),
     Cpu(CpuVideoPipeline),
 }
@@ -260,7 +260,7 @@ impl FrameProcessor {
         }
     }
 
-    fn placebo_output_key(&self) -> Option<OutputPoolKey> {
+    pub(super) fn placebo_output_key(&self) -> Option<OutputPoolKey> {
         match self {
             FrameProcessor::Placebo(p) => Some(p.output_key),
             FrameProcessor::Cpu(_) => None,
@@ -268,9 +268,333 @@ impl FrameProcessor {
     }
 }
 
+/// Exclusive encoder + CMAF mux-timing state owned by Stage 3 of the 3-stage
+/// async pipeline (and reused directly by the synchronous path).
+pub(super) struct VideoEncoderState {
+    pub(super) enc_ctx: Option<AvCodecCtx>,
+    pub(super) enc_name: &'static str,
+    pub(super) enc_use_hw: bool,
+    pub(super) enc_epoch_base: i64,
+    pub(super) enc_out_origin: i64,
+    pub(super) enc_origin_set: bool,
+    pub(super) enc_last_internal_pts: i64,
+    pub(super) enc_drained: bool,
+    pub(super) next_kf_rel_us: i64,
+    pub(super) last_enc_pts: i64,
+    pub(super) encoded_frames: i64,
+    pub(super) grid_ms: i64,
+    pub(super) chunk_ms: i64,
+    pub(super) first_chunk_ms: i64,
+    pub(super) first_chunk_flushed: bool,
+    pub(super) next_chunk_flush_us: i64,
+    pub(super) has_unflushed_video: bool,
+}
+
+// SAFETY: `VideoEncoderState` exclusively owns its `AvCodecCtx` (which has no
+// thread-affinity requirement when accessed by one thread at a time) and
+// primitive timing/chunk counters. Inside the 3-stage pipeline scope, Stage 3
+// holds the sole `&mut VideoEncoderState` borrow.
+unsafe impl Send for VideoEncoderState {}
+
+impl VideoEncoderState {
+    fn new() -> Self {
+        let nopts = av_nopts();
+        Self {
+            enc_ctx: None,
+            enc_name: "",
+            enc_use_hw: false,
+            enc_epoch_base: 0,
+            enc_out_origin: 0,
+            enc_origin_set: false,
+            enc_last_internal_pts: 0,
+            enc_drained: false,
+            next_kf_rel_us: 0,
+            last_enc_pts: nopts,
+            encoded_frames: 0,
+            grid_ms: 4000,
+            chunk_ms: 0,
+            first_chunk_ms: 0,
+            first_chunk_flushed: false,
+            next_chunk_flush_us: nopts,
+            has_unflushed_video: false,
+        }
+    }
+
+    pub(super) fn framerate_step_us(&self) -> i64 {
+        let Some(ref enc) = self.enc_ctx else {
+            return 33_333;
+        };
+        unsafe {
+            let fr = (*enc.as_ptr()).framerate;
+            if fr.num > 0 && fr.den > 0 {
+                ffi::av_rescale_q(1, av_inv_q(fr), rational(1, 1_000_000))
+            } else {
+                33_333
+            }
+        }
+    }
+
+    pub(super) fn expected_hw_frames_addr(
+        &self,
+        key: &OutputPoolKey,
+    ) -> Result<Option<usize>, String> {
+        let enc_ptr = self
+            .enc_ctx
+            .as_ref()
+            .map(|c| c.as_ptr())
+            .unwrap_or(ptr::null());
+        unsafe { PlaceboProcessor::extract_expected_hw_frames_addr(key, enc_ptr) }
+    }
+
+    pub(super) fn try_reset_drained_encoder(&mut self) -> bool {
+        if self.enc_name == "libx264" {
+            return false;
+        }
+        let Some(ref mut enc) = self.enc_ctx else {
+            return false;
+        };
+        let ep = enc.as_mut_ptr();
+        if unsafe { goby_libav::codec_supports_encoder_flush(ep) } {
+            unsafe {
+                ffi::avcodec_flush_buffers(ep);
+            }
+            self.enc_drained = false;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn drain_encoder(
+        &mut self,
+        cmaf: &mut CmafFileOutput,
+        enc_pkt: *mut ffi::AVPacket,
+        cancel: &CancelState,
+    ) -> c_int {
+        let eagain = av_err_eagain();
+        let eof = av_err_eof();
+        let nopts = av_nopts();
+        let enc_ptr = self.enc_ctx.as_mut().unwrap().as_mut_ptr();
+
+        loop {
+            if cancel.is_canceled_or_shutdown() {
+                return av_err_exit();
+            }
+            let err = unsafe { ffi::avcodec_receive_packet(enc_ptr, enc_pkt) };
+            if err == eagain || err == eof {
+                return 0;
+            }
+            if err < 0 {
+                return err;
+            }
+
+            if self.enc_epoch_base > 0 {
+                let raw_ts = unsafe {
+                    if (*enc_pkt).pts != nopts {
+                        (*enc_pkt).pts
+                    } else {
+                        (*enc_pkt).dts
+                    }
+                };
+                if raw_ts != nopts && raw_ts < self.enc_epoch_base {
+                    unsafe { ffi::av_packet_unref(enc_pkt) };
+                    continue;
+                }
+                let delta = self.enc_out_origin - self.enc_epoch_base;
+                unsafe {
+                    if (*enc_pkt).pts != nopts {
+                        (*enc_pkt).pts += delta;
+                    }
+                    if (*enc_pkt).dts != nopts {
+                        (*enc_pkt).dts += delta;
+                    }
+                }
+            }
+
+            let (pkt_dts, pkt_pts, pkt_dur, pkt_us, is_kf) = unsafe {
+                let enc_tb = (*enc_ptr).time_base;
+                let dts = (*enc_pkt).dts;
+                let pts = (*enc_pkt).pts;
+                let primary_ts = if dts != nopts { dts } else { pts };
+                let us = if primary_ts != nopts {
+                    ffi::av_rescale_q(primary_ts, enc_tb, rational(1, 1_000_000))
+                } else {
+                    nopts
+                };
+                let kf = ((*enc_pkt).flags & (ffi::AV_PKT_FLAG_KEY as c_int)) != 0;
+                (dts, pts, (*enc_pkt).duration.max(0) as u32, us, kf)
+            };
+
+            if self.has_unflushed_video {
+                let hit_chunk = self.chunk_ms > 0
+                    && pkt_us != nopts
+                    && self.next_chunk_flush_us != nopts
+                    && pkt_us >= self.next_chunk_flush_us;
+                if is_kf || hit_chunk {
+                    let next_dts = if pkt_dts != nopts {
+                        Some(pkt_dts)
+                    } else if pkt_pts != nopts {
+                        Some(pkt_pts)
+                    } else {
+                        None
+                    };
+                    if cmaf.flush_fragment(next_dts).is_err() {
+                        unsafe { ffi::av_packet_unref(enc_pkt) };
+                        return av_err_unknown();
+                    }
+                    self.has_unflushed_video = false;
+                    self.first_chunk_flushed = true;
+                    self.next_chunk_flush_us = nopts;
+                }
+            }
+
+            let push_res = unsafe {
+                let data = if !(*enc_pkt).data.is_null() && (*enc_pkt).size > 0 {
+                    std::slice::from_raw_parts((*enc_pkt).data, (*enc_pkt).size as usize)
+                } else {
+                    &[]
+                };
+                let res = cmaf.push_sample(SampleInput {
+                    dts: if pkt_dts != nopts { pkt_dts } else { NOPTS },
+                    pts: if pkt_pts != nopts { pkt_pts } else { NOPTS },
+                    duration: pkt_dur,
+                    is_keyframe: is_kf,
+                    data,
+                });
+                ffi::av_packet_unref(enc_pkt);
+                res
+            };
+            if push_res.is_err() {
+                return av_err_unknown();
+            }
+
+            self.has_unflushed_video = true;
+            if self.chunk_ms > 0 && self.next_chunk_flush_us == nopts && pkt_us != nopts {
+                let step_ms = if !self.first_chunk_flushed && self.first_chunk_ms > 0 {
+                    self.first_chunk_ms
+                } else {
+                    self.chunk_ms
+                };
+                self.next_chunk_flush_us = pkt_us + step_ms * 1000;
+            }
+        }
+    }
+
+    /// Stamps keyframe flags and monotonic/rebased PTS onto a rendered `frame`,
+    /// sends it to the encoder, unrefs `frame` immediately to return its surface
+    /// to the output pool, and drains resulting packets into `cmaf`.
+    pub(super) fn encode_and_mux_rendered_frame(
+        &mut self,
+        job: &JobStartPayload,
+        cmaf: &mut CmafFileOutput,
+        frame: *mut ffi::AVFrame,
+        rel_us: i64,
+        enc_pkt: *mut ffi::AVPacket,
+        cancel: &CancelState,
+    ) -> c_int {
+        let nopts = av_nopts();
+        let enc_ptr = self.enc_ctx.as_mut().unwrap().as_mut_ptr();
+
+        unsafe {
+            if rel_us >= self.next_kf_rel_us {
+                (*frame).pict_type = ffi::AV_PICTURE_TYPE_I;
+                ffi::goby_frame_set_key(frame, 1);
+                let grid_us = self.grid_ms * 1000;
+                self.next_kf_rel_us = ((rel_us / grid_us) + 1) * grid_us;
+            } else {
+                (*frame).pict_type = ffi::AV_PICTURE_TYPE_NONE;
+                ffi::goby_frame_set_key(frame, 0);
+            }
+        }
+
+        let mut out_pts = unsafe {
+            ffi::av_rescale_q(
+                rel_us + job.start_ms * 1000,
+                rational(1, 1_000_000),
+                (*enc_ptr).time_base,
+            )
+        };
+        if self.last_enc_pts != nopts && out_pts <= self.last_enc_pts {
+            out_pts = self.last_enc_pts + 1;
+        }
+        self.last_enc_pts = out_pts;
+        let feed_pts = if self.enc_epoch_base > 0 {
+            if !self.enc_origin_set {
+                self.enc_out_origin = out_pts;
+                self.enc_origin_set = true;
+            }
+            let internal_pts = self.enc_epoch_base + (out_pts - self.enc_out_origin);
+            self.enc_last_internal_pts = internal_pts;
+            internal_pts
+        } else {
+            if out_pts > self.enc_last_internal_pts {
+                self.enc_last_internal_pts = out_pts;
+            }
+            out_pts
+        };
+        unsafe {
+            (*frame).pts = feed_pts;
+        }
+
+        let serr = unsafe {
+            let rc = ffi::avcodec_send_frame(enc_ptr, frame);
+            ffi::av_frame_unref(frame);
+            rc
+        };
+        if serr < 0 {
+            return serr;
+        }
+        self.encoded_frames += 1;
+
+        self.drain_encoder(cmaf, enc_pkt, cancel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_and_mux_frame(
+        &mut self,
+        job: &JobStartPayload,
+        cmaf: &mut CmafFileOutput,
+        frame: *mut ffi::AVFrame,
+        frame_tb: ffi::AVRational,
+        enc_pkt: *mut ffi::AVPacket,
+        target_start_us: i64,
+        rel_origin_set: &mut bool,
+        rel_origin_us: &mut i64,
+        reached_end: &mut bool,
+        cancel: &CancelState,
+    ) -> c_int {
+        let nopts = av_nopts();
+        let frame_us = unsafe {
+            if (*frame).pts != nopts {
+                ffi::av_rescale_q((*frame).pts, frame_tb, rational(1, 1_000_000))
+            } else {
+                let step_us = self.framerate_step_us();
+                (if *rel_origin_set {
+                    *rel_origin_us
+                } else {
+                    target_start_us
+                }) + self.encoded_frames * step_us
+            }
+        };
+
+        if !*rel_origin_set {
+            *rel_origin_set = true;
+            *rel_origin_us = target_start_us.min(frame_us);
+        }
+
+        let rel_us = (frame_us - *rel_origin_us).max(0);
+        if job.duration_ms > 0 && rel_us >= job.duration_ms * 1000 {
+            *reached_end = true;
+            unsafe { ffi::av_frame_unref(frame) };
+            return 0;
+        }
+
+        self.encode_and_mux_rendered_frame(job, cmaf, frame, rel_us, enc_pkt, cancel)
+    }
+}
+
 pub(super) struct VideoEncPipe<'a> {
     hw: &'a PersistentHwState,
-    processor: Option<FrameProcessor>,
+    pub(super) processor: Option<FrameProcessor>,
     /// Warm `libplacebo` + `libass` state carried over from a completed window
     /// whose non-flushable encoder had to be drained and reopened.
     stashed_placebo: Option<CachedPlaceboVideoState>,
@@ -278,27 +602,11 @@ pub(super) struct VideoEncPipe<'a> {
     init_pl_output_pool_epoch: u64,
     pub(super) filter_failed: bool,
     src_tb: ffi::AVRational,
-    pub(super) enc_ctx: Option<AvCodecCtx>,
-    pub(super) enc_name: &'static str,
-    enc_use_hw: bool,
-    enc_epoch_base: i64,
-    enc_out_origin: i64,
-    enc_origin_set: bool,
-    enc_last_internal_pts: i64,
-    pub(super) enc_drained: bool,
+    pub(super) enc: VideoEncoderState,
     dst_bit_depth: u8,
     hdr_mdcv: Option<[u8; 24]>,
     hdr_clli: Option<[u8; 4]>,
     pub(super) initialized: bool,
-    next_kf_rel_us: i64,
-    last_enc_pts: i64,
-    pub(super) encoded_frames: i64,
-    grid_ms: i64,
-    pub(super) chunk_ms: i64,
-    first_chunk_ms: i64,
-    first_chunk_flushed: bool,
-    next_chunk_flush_us: i64,
-    has_unflushed_video: bool,
 }
 
 impl<'a> VideoEncPipe<'a> {
@@ -311,32 +619,17 @@ impl<'a> VideoEncPipe<'a> {
             init_pl_output_pool_epoch: 0,
             filter_failed: false,
             src_tb: rational(0, 1),
-            enc_ctx: None,
-            enc_name: "",
-            enc_use_hw: false,
-            enc_epoch_base: 0,
-            enc_out_origin: 0,
-            enc_origin_set: false,
-            enc_last_internal_pts: 0,
-            enc_drained: false,
+            enc: VideoEncoderState::new(),
             dst_bit_depth: 8,
             hdr_mdcv: None,
             hdr_clli: None,
             initialized: false,
-            next_kf_rel_us: 0,
-            last_enc_pts: av_nopts(),
-            encoded_frames: 0,
-            grid_ms: 4000,
-            chunk_ms: 0,
-            first_chunk_ms: 0,
-            first_chunk_flushed: false,
-            next_chunk_flush_us: av_nopts(),
-            has_unflushed_video: false,
         }
     }
 
     pub(super) fn track_config(&self, vcodec: &str) -> Result<TrackConfig, JobResult> {
         let ep = self
+            .enc
             .enc_ctx
             .as_ref()
             .ok_or_else(|| {
@@ -482,14 +775,14 @@ impl<'a> VideoEncPipe<'a> {
                 }
             }
         }
-        self.grid_ms = if job.grid_duration_ms > 0 {
+        self.enc.grid_ms = if job.grid_duration_ms > 0 {
             job.grid_duration_ms
         } else {
             4000
         };
-        self.chunk_ms = resolve_chunk_duration_ms(self.grid_ms, job.chunk_duration_ms);
-        self.first_chunk_ms = resolve_first_chunk_duration_ms(self.chunk_ms);
-        self.first_chunk_flushed = false;
+        self.enc.chunk_ms = resolve_chunk_duration_ms(self.enc.grid_ms, job.chunk_duration_ms);
+        self.enc.first_chunk_ms = resolve_first_chunk_duration_ms(self.enc.chunk_ms);
+        self.enc.first_chunk_flushed = false;
         self.init_dec_frames_epoch = dec_frames_epoch;
         self.init_pl_output_pool_epoch = pl_output_pool_epoch;
         self.filter_failed = false;
@@ -497,25 +790,25 @@ impl<'a> VideoEncPipe<'a> {
         self.hdr_clli = placebo.hdr_clli;
         self.processor = Some(FrameProcessor::Placebo(PlaceboProcessor::from_cached(placebo)));
         self.src_tb = unsafe { (*in_vstream).time_base };
-        self.enc_ctx = Some(enc_ctx);
-        self.enc_name = venc_name;
-        self.enc_use_hw = venc_use_hw;
-        self.enc_epoch_base = venc_last_internal_pts.saturating_add(90_000).max(90_000);
-        self.enc_out_origin = 0;
-        self.enc_origin_set = false;
-        self.enc_last_internal_pts = self.enc_epoch_base;
-        self.enc_drained = false;
+        self.enc.enc_ctx = Some(enc_ctx);
+        self.enc.enc_name = venc_name;
+        self.enc.enc_use_hw = venc_use_hw;
+        self.enc.enc_epoch_base = venc_last_internal_pts.saturating_add(90_000).max(90_000);
+        self.enc.enc_out_origin = 0;
+        self.enc.enc_origin_set = false;
+        self.enc.enc_last_internal_pts = self.enc.enc_epoch_base;
+        self.enc.enc_drained = false;
         self.dst_bit_depth = if job.target_bit_depth == 10 || should_preserve_hdr(job) {
             10
         } else {
             8
         };
         self.initialized = true;
-        self.next_kf_rel_us = 0;
-        self.last_enc_pts = nopts;
-        self.encoded_frames = 0;
-        self.next_chunk_flush_us = nopts;
-        self.has_unflushed_video = false;
+        self.enc.next_kf_rel_us = 0;
+        self.enc.last_enc_pts = nopts;
+        self.enc.encoded_frames = 0;
+        self.enc.next_chunk_flush_us = nopts;
+        self.enc.has_unflushed_video = false;
         self.hw.flush_placebo_cache();
         Ok(())
     }
@@ -553,11 +846,11 @@ impl<'a> VideoEncPipe<'a> {
         // If the encoder had to be drained (e.g. non-flushable libx264/VA-API/NVENC
         // at normal window EOF), drop only the drained `enc_ctx` while keeping the
         // warm demuxer, HW decoder, and `libplacebo`/`libass` state alive.
-        let enc_ctx = if self.enc_drained {
-            let _ = self.enc_ctx.take();
+        let enc_ctx = if self.enc.enc_drained {
+            let _ = self.enc.enc_ctx.take();
             None
         } else {
-            self.enc_ctx.take()
+            self.enc.enc_ctx.take()
         };
         let placebo = placebo_proc.into_cached(self.hdr_mdcv, self.hdr_clli);
         self.initialized = false;
@@ -566,28 +859,10 @@ impl<'a> VideoEncPipe<'a> {
             enc_ctx,
             self.init_dec_frames_epoch,
             self.init_pl_output_pool_epoch,
-            self.enc_last_internal_pts,
-            self.enc_name,
-            self.enc_use_hw,
+            self.enc.enc_last_internal_pts,
+            self.enc.enc_name,
+            self.enc.enc_use_hw,
         ))
-    }
-
-    pub(super) fn try_reset_drained_encoder(&mut self) -> bool {
-        if self.enc_name == "libx264" {
-            return false;
-        }
-        let Some(ref mut enc) = self.enc_ctx else {
-            return false;
-        };
-        let ep = enc.as_mut_ptr();
-        if unsafe { goby_libav::codec_supports_encoder_flush(ep) } {
-            unsafe {
-                ffi::avcodec_flush_buffers(ep);
-            }
-            self.enc_drained = false;
-            return true;
-        }
-        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -601,18 +876,19 @@ impl<'a> VideoEncPipe<'a> {
         use_hw_encode: bool,
     ) -> Result<(), JobResult> {
         let nopts = av_nopts();
-        self.grid_ms = if job.grid_duration_ms > 0 {
+        self.enc.grid_ms = if job.grid_duration_ms > 0 {
             job.grid_duration_ms
         } else {
             4000
         };
-        self.chunk_ms = resolve_chunk_duration_ms(self.grid_ms, job.chunk_duration_ms);
-        self.first_chunk_ms = resolve_first_chunk_duration_ms(self.chunk_ms);
-        self.first_chunk_flushed = false;
-        self.next_kf_rel_us = 0;
-        self.next_chunk_flush_us = nopts;
-        self.has_unflushed_video = false;
-        self.last_enc_pts = nopts;
+        self.enc.chunk_ms = resolve_chunk_duration_ms(self.enc.grid_ms, job.chunk_duration_ms);
+        self.enc.first_chunk_ms = resolve_first_chunk_duration_ms(self.enc.chunk_ms);
+        self.enc.first_chunk_flushed = false;
+        self.enc.next_kf_rel_us = 0;
+        self.enc.next_chunk_flush_us = nopts;
+        self.enc.has_unflushed_video = false;
+        self.enc.last_enc_pts = nopts;
+        self.enc.encoded_frames = 0;
 
         let preserve_hdr = should_preserve_hdr(job);
         let dst_depth = if job.target_bit_depth == 10 || preserve_hdr {
@@ -795,7 +1071,7 @@ impl<'a> VideoEncPipe<'a> {
             let fr = resolve_clamped_framerate(rational(0, 1), guessed_fr, avg_fr);
             (*ctx).framerate = fr;
 
-            let gop = (ffi::av_rescale_q(self.grid_ms, rational(1, 1000), av_inv_q(fr)) + 15)
+            let gop = (ffi::av_rescale_q(self.enc.grid_ms, rational(1, 1000), av_inv_q(fr)) + 15)
                 .clamp(12, 600);
             (*ctx).gop_size = gop as c_int;
             if use_hw_encode {
@@ -974,14 +1250,14 @@ impl<'a> VideoEncPipe<'a> {
             (None, None)
         };
 
-        self.enc_ctx = Some(enc_ctx);
-        self.enc_name = enc_name;
-        self.enc_use_hw = use_hw_encode;
-        self.enc_epoch_base = 0;
-        self.enc_out_origin = 0;
-        self.enc_origin_set = false;
-        self.enc_last_internal_pts = 0;
-        self.enc_drained = false;
+        self.enc.enc_ctx = Some(enc_ctx);
+        self.enc.enc_name = enc_name;
+        self.enc.enc_use_hw = use_hw_encode;
+        self.enc.enc_epoch_base = 0;
+        self.enc.enc_out_origin = 0;
+        self.enc.enc_origin_set = false;
+        self.enc.enc_last_internal_pts = 0;
+        self.enc.enc_drained = false;
         self.dst_bit_depth = dst_depth as u8;
         self.hdr_mdcv = hdr_mdcv;
         self.hdr_clli = hdr_clli;
@@ -989,223 +1265,8 @@ impl<'a> VideoEncPipe<'a> {
         Ok(())
     }
 
-    pub(super) fn drain_encoder(
-        &mut self,
-        cmaf: &mut CmafFileOutput,
-        enc_pkt: *mut ffi::AVPacket,
-        cancel: &CancelState,
-    ) -> c_int {
-        let eagain = av_err_eagain();
-        let eof = av_err_eof();
-        let nopts = av_nopts();
-        let enc_ptr = self.enc_ctx.as_mut().unwrap().as_mut_ptr();
-
-        loop {
-            if cancel.is_canceled_or_shutdown() {
-                return av_err_exit();
-            }
-            let err = unsafe { ffi::avcodec_receive_packet(enc_ptr, enc_pkt) };
-            if err == eagain || err == eof {
-                return 0;
-            }
-            if err < 0 {
-                return err;
-            }
-
-            if self.enc_epoch_base > 0 {
-                let raw_ts = unsafe {
-                    if (*enc_pkt).pts != nopts {
-                        (*enc_pkt).pts
-                    } else {
-                        (*enc_pkt).dts
-                    }
-                };
-                if raw_ts != nopts && raw_ts < self.enc_epoch_base {
-                    unsafe { ffi::av_packet_unref(enc_pkt) };
-                    continue;
-                }
-                let delta = self.enc_out_origin - self.enc_epoch_base;
-                unsafe {
-                    if (*enc_pkt).pts != nopts {
-                        (*enc_pkt).pts += delta;
-                    }
-                    if (*enc_pkt).dts != nopts {
-                        (*enc_pkt).dts += delta;
-                    }
-                }
-            }
-
-            let (pkt_dts, pkt_pts, pkt_dur, pkt_us, is_kf) = unsafe {
-                let enc_tb = (*enc_ptr).time_base;
-                let dts = (*enc_pkt).dts;
-                let pts = (*enc_pkt).pts;
-                let primary_ts = if dts != nopts { dts } else { pts };
-                let us = if primary_ts != nopts {
-                    ffi::av_rescale_q(primary_ts, enc_tb, rational(1, 1_000_000))
-                } else {
-                    nopts
-                };
-                let kf = ((*enc_pkt).flags & (ffi::AV_PKT_FLAG_KEY as c_int)) != 0;
-                (dts, pts, (*enc_pkt).duration.max(0) as u32, us, kf)
-            };
-
-            if self.has_unflushed_video {
-                let hit_chunk = self.chunk_ms > 0
-                    && pkt_us != nopts
-                    && self.next_chunk_flush_us != nopts
-                    && pkt_us >= self.next_chunk_flush_us;
-                if is_kf || hit_chunk {
-                    let next_dts = if pkt_dts != nopts {
-                        Some(pkt_dts)
-                    } else if pkt_pts != nopts {
-                        Some(pkt_pts)
-                    } else {
-                        None
-                    };
-                    if cmaf.flush_fragment(next_dts).is_err() {
-                        unsafe { ffi::av_packet_unref(enc_pkt) };
-                        return av_err_unknown();
-                    }
-                    self.has_unflushed_video = false;
-                    self.first_chunk_flushed = true;
-                    self.next_chunk_flush_us = nopts;
-                }
-            }
-
-            let push_res = unsafe {
-                let data = if !(*enc_pkt).data.is_null() && (*enc_pkt).size > 0 {
-                    std::slice::from_raw_parts((*enc_pkt).data, (*enc_pkt).size as usize)
-                } else {
-                    &[]
-                };
-                let res = cmaf.push_sample(SampleInput {
-                    dts: if pkt_dts != nopts { pkt_dts } else { NOPTS },
-                    pts: if pkt_pts != nopts { pkt_pts } else { NOPTS },
-                    duration: pkt_dur,
-                    is_keyframe: is_kf,
-                    data,
-                });
-                ffi::av_packet_unref(enc_pkt);
-                res
-            };
-            if push_res.is_err() {
-                return av_err_unknown();
-            }
-
-            self.has_unflushed_video = true;
-            if self.chunk_ms > 0 && self.next_chunk_flush_us == nopts && pkt_us != nopts {
-                let step_ms = if !self.first_chunk_flushed && self.first_chunk_ms > 0 {
-                    self.first_chunk_ms
-                } else {
-                    self.chunk_ms
-                };
-                self.next_chunk_flush_us = pkt_us + step_ms * 1000;
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_and_mux_frame(
-        &mut self,
-        job: &JobStartPayload,
-        cmaf: &mut CmafFileOutput,
-        frame: *mut ffi::AVFrame,
-        frame_tb: ffi::AVRational,
-        enc_pkt: *mut ffi::AVPacket,
-        target_start_us: i64,
-        rel_origin_set: &mut bool,
-        rel_origin_us: &mut i64,
-        reached_end: &mut bool,
-        cancel: &CancelState,
-    ) -> c_int {
-        let nopts = av_nopts();
-        let enc_ptr = self.enc_ctx.as_mut().unwrap().as_mut_ptr();
-        let frame_us = unsafe {
-            if (*frame).pts != nopts {
-                ffi::av_rescale_q((*frame).pts, frame_tb, rational(1, 1_000_000))
-            } else {
-                let fr = (*enc_ptr).framerate;
-                let step_us = if fr.num > 0 && fr.den > 0 {
-                    ffi::av_rescale_q(1, av_inv_q(fr), rational(1, 1_000_000))
-                } else {
-                    33333
-                };
-                (if *rel_origin_set {
-                    *rel_origin_us
-                } else {
-                    target_start_us
-                }) + self.encoded_frames * step_us
-            }
-        };
-
-        if !*rel_origin_set {
-            *rel_origin_set = true;
-            *rel_origin_us = target_start_us.min(frame_us);
-        }
-
-        let rel_us = (frame_us - *rel_origin_us).max(0);
-        if job.duration_ms > 0 && rel_us >= job.duration_ms * 1000 {
-            *reached_end = true;
-            unsafe { ffi::av_frame_unref(frame) };
-            return 0;
-        }
-
-        unsafe {
-            if rel_us >= self.next_kf_rel_us {
-                (*frame).pict_type = ffi::AV_PICTURE_TYPE_I;
-                ffi::goby_frame_set_key(frame, 1);
-                let grid_us = self.grid_ms * 1000;
-                self.next_kf_rel_us = ((rel_us / grid_us) + 1) * grid_us;
-            } else {
-                (*frame).pict_type = ffi::AV_PICTURE_TYPE_NONE;
-                ffi::goby_frame_set_key(frame, 0);
-            }
-        }
-
-        let mut out_pts = unsafe {
-            ffi::av_rescale_q(
-                rel_us + job.start_ms * 1000,
-                rational(1, 1_000_000),
-                (*enc_ptr).time_base,
-            )
-        };
-        if self.last_enc_pts != nopts && out_pts <= self.last_enc_pts {
-            out_pts = self.last_enc_pts + 1;
-        }
-        self.last_enc_pts = out_pts;
-        let feed_pts = if self.enc_epoch_base > 0 {
-            if !self.enc_origin_set {
-                self.enc_out_origin = out_pts;
-                self.enc_origin_set = true;
-            }
-            let internal_pts = self.enc_epoch_base + (out_pts - self.enc_out_origin);
-            self.enc_last_internal_pts = internal_pts;
-            internal_pts
-        } else {
-            if out_pts > self.enc_last_internal_pts {
-                self.enc_last_internal_pts = out_pts;
-            }
-            out_pts
-        };
-        unsafe {
-            (*frame).pts = feed_pts;
-        }
-
-        let serr = unsafe {
-            let rc = ffi::avcodec_send_frame(enc_ptr, frame);
-            ffi::av_frame_unref(frame);
-            rc
-        };
-        if serr < 0 {
-            return serr;
-        }
-        self.encoded_frames += 1;
-
-        self.drain_encoder(cmaf, enc_pkt, cancel)
-    }
-
     /// Processes a single decoded frame through `FrameProcessor::{Placebo, Cpu}`,
-    /// then encodes and muxes the resulting output frame.
+    /// then encodes and muxes the resulting output frame synchronously.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn push_and_encode_frame(
         &mut self,
@@ -1223,10 +1284,11 @@ impl<'a> VideoEncPipe<'a> {
         cancel: &CancelState,
     ) -> Result<(), JobResult> {
         if cancel.is_canceled_or_shutdown() {
-            return Err(JobResult::canceled(self.encoded_frames));
+            return Err(JobResult::canceled(self.enc.encoded_frames));
         }
 
         let enc_ptr_ro = self
+            .enc
             .enc_ctx
             .as_ref()
             .map(|c| c.as_ptr())
@@ -1268,7 +1330,7 @@ impl<'a> VideoEncPipe<'a> {
             }
         };
 
-        let eerr = self.encode_and_mux_frame(
+        let eerr = self.enc.encode_and_mux_frame(
             job,
             cmaf,
             encode_target,
@@ -1284,7 +1346,7 @@ impl<'a> VideoEncPipe<'a> {
 
         if eerr < 0 {
             if cancel.is_canceled_or_shutdown() {
-                return Err(JobResult::canceled(self.encoded_frames));
+                return Err(JobResult::canceled(self.enc.encoded_frames));
             }
             if cmaf.write_failed() {
                 return Err(JobResult::error(
@@ -1306,7 +1368,7 @@ impl<'a> VideoEncPipe<'a> {
 impl Drop for VideoEncPipe<'_> {
     fn drop(&mut self) {
         self.processor = None;
-        self.enc_ctx = None;
+        self.enc.enc_ctx = None;
         self.initialized = false;
     }
 }
@@ -1649,7 +1711,7 @@ mod tests {
         .expect("attach session");
 
         // Mark encoder drained (simulating non-flushable libx264/VA-API window EOF).
-        vp.enc_drained = true;
+        vp.enc.enc_drained = true;
         let taken = vp
             .take_for_session()
             .expect("drained encoder must still preserve warm placebo state");

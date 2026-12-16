@@ -1354,7 +1354,8 @@ static int goby_pl_render_internal(
     int deinterlace,
     int allow_vaapi,
     struct goby_pl_bitmap_cache *bmp_cache,
-    struct goby_pl_mono_cache *mono_cache
+    struct goby_pl_mono_cache *mono_cache,
+    int sync_gpu
 ) {
     if (!rr || !gpu || !src || !dst) {
         return -1;
@@ -1637,7 +1638,11 @@ static int goby_pl_render_internal(
 
     bool ok = pl_render_image(rr, &src_frame, &dst_frame, &render_params);
     if (ok && dst_is_vaapi) {
-        pl_gpu_finish(gpu);
+        if (sync_gpu || !dst_borrowed) {
+            pl_gpu_finish(gpu);
+        } else {
+            pl_gpu_flush(gpu);
+        }
     }
     if (ok && dst_recreated) {
         AVFrame *dl_target = dst_cuda_sw_upload ? cuda_mapped_dst : dst;
@@ -1694,6 +1699,36 @@ cleanup:
     return rc;
 }
 
+int goby_pl_render_with_overlays_ex(
+    pl_renderer rr,
+    pl_gpu gpu,
+    struct goby_pl_tex_pool *tex_pool,
+    const struct AVFrame *src,
+    struct AVFrame *dst,
+    int preset,
+    int preserve_hdr,
+    int deinterlace,
+    int allow_vaapi,
+    struct goby_pl_bitmap_cache *bmp_cache,
+    struct goby_pl_mono_cache *mono_cache,
+    int sync_gpu
+) {
+    return goby_pl_render_internal(
+        rr,
+        gpu,
+        tex_pool,
+        src,
+        dst,
+        preset,
+        preserve_hdr,
+        deinterlace,
+        allow_vaapi,
+        bmp_cache,
+        mono_cache,
+        sync_gpu
+    );
+}
+
 int goby_pl_render_with_overlays(
     pl_renderer rr,
     pl_gpu gpu,
@@ -1708,8 +1743,61 @@ int goby_pl_render_with_overlays(
     struct goby_pl_mono_cache *mono_cache
 ) {
     return goby_pl_render_internal(
-        rr, gpu, tex_pool, src, dst, preset, preserve_hdr, deinterlace, allow_vaapi, bmp_cache, mono_cache
+        rr,
+        gpu,
+        tex_pool,
+        src,
+        dst,
+        preset,
+        preserve_hdr,
+        deinterlace,
+        allow_vaapi,
+        bmp_cache,
+        mono_cache,
+        1
     );
+}
+
+void goby_pl_wait_vaapi_frame(
+    pl_gpu gpu,
+    struct goby_pl_tex_pool *pool,
+    const struct AVFrame *dst
+) {
+    if (!gpu) {
+        return;
+    }
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (pool && dst &&
+        dst->format == AV_PIX_FMT_VAAPI &&
+        dst->hw_frames_ctx &&
+        dst->hw_frames_ctx->data) {
+        VASurfaceID surface_id = (VASurfaceID)(uintptr_t)dst->data[3];
+        if (surface_id != VA_INVALID_SURFACE) {
+            uintptr_t frames_key = (uintptr_t)dst->hw_frames_ctx->data;
+            for (int i = 0; i < GOBY_PL_VAAPI_TEX_CACHE_CAP; i++) {
+                struct goby_pl_vaapi_tex_entry *e = &pool->vaapi[i];
+                if (e->used &&
+                    e->hw_frames_data == frames_key &&
+                    e->surface_id == (uint32_t)surface_id &&
+                    e->writable == 1) {
+                    for (int p = 0; p < e->num_planes && p < 4; p++) {
+                        if (e->planes[p]) {
+                            if (pl_tex_poll(gpu, e->planes[p], UINT64_MAX)) {
+                                pl_gpu_finish(gpu);
+                                return;
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+#else
+    (void)pool;
+    (void)dst;
+#endif
+    pl_gpu_finish(gpu);
 }
 
 static int goby_pl_check_sw_luma(const struct AVFrame *frame) {

@@ -114,9 +114,9 @@ mod tests {
     fn video_enc_pipe_try_reset_drained_encoder_respects_encoder_flush_cap() {
         let hw = PersistentHwState::software_only();
         let mut vp = VideoEncPipe::new(&hw);
-        vp.enc_drained = true;
-        assert!(!vp.try_reset_drained_encoder());
-        assert!(vp.enc_drained);
+        vp.enc.enc_drained = true;
+        assert!(!vp.enc.try_reset_drained_encoder());
+        assert!(vp.enc.enc_drained);
 
         let codec = ["mpeg4", "libx264"].iter().find_map(|name| {
             let c = to_cstring(name)?;
@@ -140,12 +140,12 @@ mod tests {
 
         let supports_flush =
             name != "libx264" && unsafe { goby_libav::codec_supports_encoder_flush(enc_ctx.as_ptr()) };
-        vp.enc_ctx = Some(enc_ctx);
-        vp.enc_name = name;
-        vp.enc_drained = true;
-        let reset_ok = vp.try_reset_drained_encoder();
+        vp.enc.enc_ctx = Some(enc_ctx);
+        vp.enc.enc_name = name;
+        vp.enc.enc_drained = true;
+        let reset_ok = vp.enc.try_reset_drained_encoder();
         assert_eq!(reset_ok, supports_flush);
-        assert_eq!(vp.enc_drained, !supports_flush);
+        assert_eq!(vp.enc.enc_drained, !supports_flush);
     }
 
     #[test]

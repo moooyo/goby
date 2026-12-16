@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{c_int, c_void};
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use goby_helper_wire::HelloPayload;
 use goby_libav::{
@@ -48,6 +49,31 @@ pub struct PersistentHwState {
     pub qsv_low_power: bool,
     pub dec_frames_epoch: Cell<u64>,
     pub pl_output_pool_epoch: Cell<u64>,
+    /// True while Stage 1 of the 3-stage async pipeline is running on a scoped
+    /// worker thread, preventing `hw_get_format` from mutating `!Sync` GPU
+    /// state (`pl_ctx`, `cached_dec_hw_frames`) on a mid-stream resolution change.
+    pub async_stage1_active: AtomicBool,
+    /// Latched by Stage 1 if a mid-stream resolution change occurred during
+    /// `hw_get_format`; drained on the owning thread once the scope joins.
+    pub async_dec_frames_dirty: AtomicBool,
+}
+
+/// RAII guard marking Stage 1 active for the duration of the 3-stage pipeline
+/// scope and reconciling any deferred decoder-pool invalidation on drop.
+pub struct AsyncStage1Guard<'a> {
+    hw: &'a PersistentHwState,
+}
+
+impl Drop for AsyncStage1Guard<'_> {
+    fn drop(&mut self) {
+        self.hw.async_stage1_active.store(false, Ordering::Release);
+        if self.hw.async_dec_frames_dirty.swap(false, Ordering::AcqRel) {
+            self.hw.invalidate_dec_hw_frames();
+            self.hw
+                .dec_frames_epoch
+                .set(self.hw.dec_frames_epoch.get().wrapping_add(1));
+        }
+    }
 }
 
 impl Default for PersistentHwState {
@@ -73,7 +99,15 @@ impl PersistentHwState {
             qsv_low_power: false,
             dec_frames_epoch: Cell::new(0),
             pl_output_pool_epoch: Cell::new(0),
+            async_stage1_active: AtomicBool::new(false),
+            async_dec_frames_dirty: AtomicBool::new(false),
         }
+    }
+
+    pub fn enter_async_stage1(&self) -> AsyncStage1Guard<'_> {
+        self.async_dec_frames_dirty.store(false, Ordering::Release);
+        self.async_stage1_active.store(true, Ordering::Release);
+        AsyncStage1Guard { hw: self }
     }
 
     #[allow(dead_code)]
@@ -675,6 +709,15 @@ impl PersistentHwState {
                     return;
                 }
             }
+        }
+
+        if self.async_stage1_active.load(Ordering::Acquire) {
+            // Mid-stream resolution/format change on Stage 1 thread: never
+            // mutate `!Sync` `pl_ctx` or `cached_dec_hw_frames` off the owning
+            // thread. Let libavcodec allocate a fresh internal pool and bump
+            // `dec_frames_epoch` once the scope joins.
+            self.async_dec_frames_dirty.store(true, Ordering::Release);
+            return;
         }
 
         let frames_ref = ffi::av_hwframe_ctx_alloc(hw_dev.as_ptr());

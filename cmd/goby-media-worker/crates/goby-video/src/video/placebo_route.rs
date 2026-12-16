@@ -423,14 +423,41 @@ impl PlaceboProcessor {
         }
     }
 
-    pub(super) unsafe fn render_frame(
+    pub(super) unsafe fn extract_expected_hw_frames_addr(
+        output_key: &OutputPoolKey,
+        enc_ctx: *const ffi::AVCodecContext,
+    ) -> Result<Option<usize>, String> {
+        if output_key.kind.is_hardware() {
+            let addr = if !enc_ctx.is_null()
+                && !(*enc_ctx).hw_frames_ctx.is_null()
+                && !(*(*enc_ctx).hw_frames_ctx).data.is_null()
+            {
+                Some((*(*enc_ctx).hw_frames_ctx).data as usize)
+            } else {
+                None
+            };
+            if addr.is_none() {
+                return Err(format!(
+                    "{} encoder missing AVHWFramesContext for direct libplacebo output",
+                    output_key.kind.as_str()
+                ));
+            }
+            Ok(addr)
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn render_frame_ex(
         &mut self,
         hw: &PersistentHwState,
         job: &JobStartPayload,
-        enc_ctx: *const ffi::AVCodecContext,
+        expected_frames_addr: Option<usize>,
         sub_burner: Option<&BitmapSubtitleBurner>,
         in_frame: *mut ffi::AVFrame,
         frame_us: i64,
+        sync_gpu: bool,
     ) -> Result<AvFrame, String> {
         let Some(pl_ctx) = hw.pl_ctx.as_ref() else {
             return Err("direct libplacebo context unavailable".to_string());
@@ -490,26 +517,6 @@ impl PlaceboProcessor {
             }
         }
 
-        let expected_frames_addr = if self.output_key.kind.is_hardware() {
-            let addr = if !enc_ctx.is_null()
-                && !(*enc_ctx).hw_frames_ctx.is_null()
-                && !(*(*enc_ctx).hw_frames_ctx).data.is_null()
-            {
-                Some((*(*enc_ctx).hw_frames_ctx).data as usize)
-            } else {
-                None
-            };
-            if addr.is_none() {
-                return Err(format!(
-                    "{} encoder missing AVHWFramesContext for direct libplacebo output",
-                    self.output_key.kind.as_str()
-                ));
-            }
-            addr
-        } else {
-            None
-        };
-
         let mut dst_frame =
             hw.alloc_placebo_output_frame(&self.output_key, expected_frames_addr)?;
         let dst_ptr = dst_frame.as_mut_ptr();
@@ -529,15 +536,38 @@ impl PlaceboProcessor {
         } else {
             None
         };
-        goby_placebo::render_frame_with_overlays(
+        goby_placebo::render_frame_with_overlays_ex(
             pl_ctx,
             in_frame,
             dst_ptr,
             &self.req,
             bmp_opt,
             mono_opt,
+            sync_gpu,
         )?;
         Ok(dst_frame)
+    }
+
+    pub(super) unsafe fn render_frame(
+        &mut self,
+        hw: &PersistentHwState,
+        job: &JobStartPayload,
+        enc_ctx: *const ffi::AVCodecContext,
+        sub_burner: Option<&BitmapSubtitleBurner>,
+        in_frame: *mut ffi::AVFrame,
+        frame_us: i64,
+    ) -> Result<AvFrame, String> {
+        let expected_frames_addr =
+            Self::extract_expected_hw_frames_addr(&self.output_key, enc_ctx)?;
+        self.render_frame_ex(
+            hw,
+            job,
+            expected_frames_addr,
+            sub_burner,
+            in_frame,
+            frame_us,
+            true,
+        )
     }
 }
 
