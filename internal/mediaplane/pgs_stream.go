@@ -22,7 +22,6 @@ import (
 )
 
 const (
-	maxPGSBlobBytes        = 64 << 20 // 64 MiB cap for full Blu-ray .sup tracks
 	defaultPGSManifestEnts = 128
 	defaultPGSFlightTime   = 30 * time.Second
 )
@@ -94,33 +93,15 @@ func (s *Service) loadPGSManifest(ctx context.Context, blobKey string) (subtitle
 		if cached, ok := s.pgs.get(blobKey); ok {
 			return cached, nil
 		}
-		// Fast path: load precomputed <blobKey>.pgs-manifest.json (~1-4 KiB)
-		// emitted during extract_subs instead of reading up to 64 MiB of .sup bytes.
-		if rawManifest, serr := blob.GetSidecar(fctx, s.derivedBlobs, blobKey, blob.SidecarPGSManifest); serr == nil && len(rawManifest) > 0 {
-			var manifest subtitle.PGSWindowManifest
-			if uerr := json.Unmarshal(rawManifest, &manifest); uerr == nil && manifest.Version > 0 && manifest.WindowMS > 0 {
-				s.pgs.put(blobKey, manifest)
-				return manifest, nil
-			}
+		// Load precomputed <blobKey>.pgs-manifest.json (~1-4 KiB) emitted by
+		// goby-cpu-worker (`extract_subs`) instead of parsing 64 MiB .sup in Go.
+		rawManifest, serr := blob.GetSidecar(fctx, s.derivedBlobs, blobKey, blob.SidecarPGSManifest)
+		if serr != nil || len(rawManifest) == 0 {
+			return subtitle.PGSWindowManifest{}, fmt.Errorf("%w: %w", ErrBlobNotFound, subtitle.ErrPrecomputedManifestRequired)
 		}
-		rc, size, err := s.derivedBlobs.Get(fctx, blobKey)
-		if err != nil {
-			return subtitle.PGSWindowManifest{}, mapBlobError(err)
-		}
-		defer func() { _ = rc.Close() }()
-		if size > maxPGSBlobBytes {
-			return subtitle.PGSWindowManifest{}, fmt.Errorf("%w: PGS subtitle exceeds size cap", ErrInvalidRequest)
-		}
-		raw, err := io.ReadAll(io.LimitReader(rc, maxPGSBlobBytes+1))
-		if err != nil {
-			return subtitle.PGSWindowManifest{}, err
-		}
-		if len(raw) > maxPGSBlobBytes {
-			return subtitle.PGSWindowManifest{}, fmt.Errorf("%w: PGS subtitle exceeds size cap", ErrInvalidRequest)
-		}
-		manifest, err := subtitle.BuildPGSWindowManifest(raw, subtitle.DefaultPGSWindowMS)
-		if err != nil {
-			return subtitle.PGSWindowManifest{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		var manifest subtitle.PGSWindowManifest
+		if uerr := json.Unmarshal(rawManifest, &manifest); uerr != nil || manifest.Version <= 0 || manifest.WindowMS <= 0 {
+			return subtitle.PGSWindowManifest{}, fmt.Errorf("%w: invalid precomputed PGS manifest", ErrInvalidRequest)
 		}
 		s.pgs.put(blobKey, manifest)
 		return manifest, nil

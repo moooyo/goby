@@ -104,8 +104,8 @@ type streamEntry struct {
 type activeStream struct {
 	sessionID         int64
 	streamKey         streamIdentity
-	warmStreamKey     string               // helper stream_key for warm CachedStreamSession affinity on release
-	seekHandoff       *gpupool.SeekHandoff // optional pinned warm helper reserved from preempted same-session stream
+	warmStreamKey     string          // helper stream_key for warm CachedStreamSession affinity on release
+	pinnedHandle      *gpupool.Handle // optional checked-out warm helper owned by Scheduler across same-session seek
 	startSeg          int
 	jumpStart         bool // immutable after registration; only yield speculative work
 	burstClamped      bool // immutable after registration; rapid back-to-back seek clamped to 1 segment
@@ -452,6 +452,7 @@ type sessionState struct {
 	laneKey        sessionLaneKey
 	intentRev      int64
 	holdsSlot      bool
+	pinnedHandle   *gpupool.Handle // checked-out warm helper retained across same-session seek; release outside s.mu
 	gen            uint64
 	genCh          chan struct{}
 	pendingCount   int
@@ -564,6 +565,7 @@ func (s *Scheduler) unsubscribeFromStream(sess *sessionState, ref *sessionSubRef
 	if ref == nil {
 		return
 	}
+	var releasedHandle *gpupool.Handle
 	s.mu.Lock()
 	if sess != nil && sess.subs != nil {
 		delete(sess.subs, ref)
@@ -574,9 +576,10 @@ func (s *Scheduler) unsubscribeFromStream(sess *sessionState, ref *sessionSubRef
 		shouldCancel = false
 	}
 	if sess != nil {
-		s.maybeReleaseSlotLocked(sess)
+		releasedHandle = s.maybeReleaseSlotLocked(sess)
 	}
 	s.mu.Unlock()
+	releasedHandle.Release()
 	if shouldCancel {
 		ref.st.cancel()
 	}
@@ -841,6 +844,7 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 
 	sess := s.sessions[sessionLaneKey{sessionID: req.SessionID, lane: lane}]
 	retired := false
+	var releasedHandle *gpupool.Handle
 
 	if sess != nil {
 		if req.IntentRevision > sess.intentRev {
@@ -871,12 +875,13 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 			retired = true
 		}
 		if retired {
-			s.maybeReleaseSlotLocked(sess)
+			releasedHandle = s.maybeReleaseSlotLocked(sess)
 		}
 	}
 
 	s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
 	s.mu.Unlock()
+	releasedHandle.Release()
 }
 
 func (s *Scheduler) getOrCreateStreamEntryLocked(sKey streamIdentity) *streamEntry {
@@ -1008,11 +1013,12 @@ func (s *Scheduler) retireObsoleteSessionLocked(
 	targetKey streamIdentity,
 	targetSeg int,
 	intentRev int64,
-) {
+) *gpupool.Handle {
 	normSeg := targetSeg
 	if normSeg < 0 {
 		normSeg = 0
 	}
+	var releasedHandle *gpupool.Handle
 	if sess != nil {
 		if intentRev > sess.intentRev {
 			sess.intentRev = intentRev
@@ -1031,10 +1037,11 @@ func (s *Scheduler) retireObsoleteSessionLocked(
 		if sess.id > 0 {
 			s.cancelObsoleteSessionPrefetchesLocked(sess.id, sess.laneKey.lane, targetKey, normSeg, intentRev)
 		}
-		s.maybeReleaseSlotLocked(sess)
+		releasedHandle = s.maybeReleaseSlotLocked(sess)
 	} else if sessionID > 0 {
 		s.cancelObsoleteSessionPrefetchesLocked(sessionID, lane, targetKey, normSeg, intentRev)
 	}
+	return releasedHandle
 }
 
 func (s *Scheduler) enterStreamWatch(sKey streamIdentity) {

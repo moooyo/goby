@@ -20,10 +20,6 @@ import (
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
-type seekHandoffProvider interface {
-	ReserveSeekHandoff(mode, streamKey string) *gpupool.SeekHandoff
-}
-
 var schedulerNodeSeq atomic.Uint64
 
 const (
@@ -227,6 +223,20 @@ type ArenaBackendRunner interface {
 	RunStreamArenaFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, part StreamPart, isFinal bool) error) error
 }
 
+// PinnedArenaBackendRunner is optionally implemented by BackendRunner
+// implementations (such as HelperPoolRunner) that execute directly on a
+// caller-owned *gpupool.Handle and return the still-checked-out handle so
+// Scheduler can reuse the exact warm worker process across same-session seeks
+// without smuggling state through context.Context.
+type PinnedArenaBackendRunner interface {
+	RunStreamWithHandle(
+		ctx context.Context,
+		req SegmentRequest,
+		handle *gpupool.Handle,
+		emitPart func(segIndex int, part StreamPart, isFinal bool) error,
+	) (retained *gpupool.Handle, err error)
+}
+
 // BatchRunner is optionally implemented by BackendRunner implementations (such
 // as HelperPoolRunner) that produce bounded short batches at full speed and
 // immediately release GPU slots upon batch completion instead of holding slots
@@ -302,12 +312,11 @@ type SchedulerStats struct {
 //   - immediate same-session seek preemption, rapid-burst single-segment batch clamping, and zero-429 slot reuse,
 //   - bounded cross-user hardware pool protection returning ErrPoolBusy on saturation.
 type Scheduler struct {
-	runner       BackendRunner
-	warmAffinity warmAffinityProvider
-	cache        segcache.Store
-	cfg          SchedulerConfig
-	nodeID       string
-	now          func() time.Time
+	runner BackendRunner
+	cache  segcache.Store
+	cfg    SchedulerConfig
+	nodeID string
+	now    func() time.Time
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -322,6 +331,7 @@ type Scheduler struct {
 	fgPendingStarts          int
 	waitQueue                list.List
 	waiterSeq                uint64
+	warmKeys                 []string // LRU of recently-released warm stream keys (index 0 = oldest, len-1 = MRU)
 	lastAffinityKey          string
 	consecutiveAffinity      int
 	consecutiveSeqPromotions int
@@ -399,13 +409,8 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 			audioSem = make(chan struct{}, audioSlots)
 		}
 	}
-	var warmAffinity warmAffinityProvider
-	if wa, ok := runner.(warmAffinityProvider); ok {
-		warmAffinity = wa
-	}
 	s := &Scheduler{
 		runner:         runner,
-		warmAffinity:   warmAffinity,
 		cache:          cache,
 		cfg:            cfg,
 		nodeID:         nodeID,
@@ -658,7 +663,7 @@ func (s *Scheduler) streamSegment(
 		if prod := s.findCoveringProducerLocked(sKey, req.SegmentIndex, ownStream, sess); prod != nil {
 			if prod.phase == producerRunning {
 				peer := prod.stream
-				s.retireObsoleteSessionLocked(sess, req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
+				retiredHandle := s.retireObsoleteSessionLocked(sess, req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
 				if sess == nil && req.SessionID > 0 {
 					lKey := sessionLaneKey{sessionID: req.SessionID, lane: lane}
 					sess = &sessionState{
@@ -678,6 +683,7 @@ func (s *Scheduler) streamSegment(
 				}
 				subRef := s.subscribeToStreamLocked(sess, peer, req.SessionID, lane, req.SegmentIndex, req.IntentRevision)
 				s.mu.Unlock()
+				retiredHandle.Release()
 				s.coalescedWaits.Add(1)
 				wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, peer, key, writeHandle)
 				if ok {
@@ -709,8 +715,9 @@ func (s *Scheduler) streamSegment(
 					prod.owner.waiter.deadline = dl
 				}
 			}
-			s.retireObsoleteSessionLocked(sess, req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
+			retiredHandle := s.retireObsoleteSessionLocked(sess, req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
 			s.mu.Unlock()
+			retiredHandle.Release()
 			s.coalescedWaits.Add(1)
 			var waitErr error
 			select {
@@ -788,23 +795,6 @@ func (s *Scheduler) streamSegment(
 		normalizedStartSeg := max(0, req.SegmentIndex)
 		myProd := s.registerPendingProducerLocked(sess, sKey, normalizedStartSeg)
 
-		// Reserve pinned warm-helper handoff BEFORE canceling oldStream so
-		// same-session seeks reuse the exact warm helper process without
-		// releasing/re-acquiring its pool slot.
-		var seekHandoff *gpupool.SeekHandoff
-		wantWarmKey := StreamKeyForRequest(req)
-		if wantWarmKey != "" && sess.stream != nil && sess.stream.warmStreamKey == wantWarmKey && !s.shouldYieldReusedSlotLocked() {
-			if hp, ok := s.runner.(seekHandoffProvider); ok {
-				seekHandoff = hp.ReserveSeekHandoff(req.Mode, wantWarmKey)
-			}
-		}
-		cancelHandoff := func() {
-			if seekHandoff != nil {
-				seekHandoff.Cancel()
-				seekHandoff = nil
-			}
-		}
-
 		oldStream := s.detachSessionStreamLocked(sess, true, true)
 		if oldStream == nil {
 			oldStream = sess.teardownStream
@@ -816,15 +806,15 @@ func (s *Scheduler) streamSegment(
 		s.mu.Unlock()
 
 		abortPending := func() {
-			cancelHandoff()
 			s.mu.Lock()
 			sess.pendingCount--
 			if s.fgPendingStarts > 0 {
 				s.fgPendingStarts--
 			}
 			s.clearSessionPendingProducerLocked(sess, myProd)
-			s.maybeReleaseSlotLocked(sess)
+			releasedHandle := s.maybeReleaseSlotLocked(sess)
 			s.mu.Unlock()
+			releasedHandle.Release()
 		}
 
 		// Wait cleanly for any preempted stream's worker teardown so there are
@@ -859,10 +849,11 @@ func (s *Scheduler) streamSegment(
 			abortPending()
 			return false, 0, ErrPreempted
 		}
-		yieldedSlot := false
+		var yieldedHandle *gpupool.Handle
 		if sess.holdsSlot && s.shouldYieldReusedSlotLocked() {
-			yieldedSlot = true
 			sess.holdsSlot = false
+			yieldedHandle = sess.pinnedHandle
+			sess.pinnedHandle = nil
 			releasedWarmKey := StreamKeyForRequest(req)
 			if oldStream != nil && oldStream.warmStreamKey != "" {
 				releasedWarmKey = oldStream.warmStreamKey
@@ -872,9 +863,7 @@ func (s *Scheduler) streamSegment(
 		useAudioPool := s.usesDedicatedAudioPool(req.Mode)
 		needSlot := !useAudioPool && !sess.holdsSlot
 		s.mu.Unlock()
-		if yieldedSlot {
-			cancelHandoff()
-		}
+		yieldedHandle.Release()
 
 		acquiredAudioSlot := false
 		releaseAudioIfHeld := func() {
@@ -1053,8 +1042,9 @@ func (s *Scheduler) streamSegment(
 		streamParent := reqid.WithContext(s.baseCtx, reqid.FromContext(ctx))
 		st := newActiveStream(streamParent, sess.id, sKey, startReq.SegmentIndex)
 		st.warmStreamKey = StreamKeyForRequest(startReq)
-		st.seekHandoff = seekHandoff
-		seekHandoff = nil
+		st.pinnedHandle = sess.pinnedHandle
+		sess.pinnedHandle = nil
+		s.consumeWarmKeyLocked(st.warmStreamKey)
 		st.jumpStart = isJumpStart
 		st.burstClamped = inSeekBurst
 		if b := s.effectiveBatchSize(startReq); b > 0 {
@@ -1137,14 +1127,14 @@ func (s *Scheduler) ReleaseSessionIntent(sessionID int64, intentRevision int64) 
 	s.releaseSession(sessionID, intentRevision)
 }
 
-func (s *Scheduler) detachSessionLaneLocked(lKey sessionLaneKey) []*activeStream {
+func (s *Scheduler) detachSessionLaneLocked(lKey sessionLaneKey) ([]*activeStream, *gpupool.Handle) {
 	var oldStreams []*activeStream
 	if canceledPF := s.cancelSessionPrefetchesForLaneLocked(lKey.sessionID, lKey.lane); len(canceledPF) > 0 {
 		oldStreams = append(oldStreams, canceledPF...)
 	}
 	sess, ok := s.sessions[lKey]
 	if !ok {
-		return oldStreams
+		return oldStreams, nil
 	}
 	sess.gen++
 	close(sess.genCh)
@@ -1162,8 +1152,14 @@ func (s *Scheduler) detachSessionLaneLocked(lKey sessionLaneKey) []*activeStream
 	if canceledSubs := s.detachAllSubsLocked(sess); len(canceledSubs) > 0 {
 		oldStreams = append(oldStreams, canceledSubs...)
 	}
-	s.maybeReleaseSlotLocked(sess)
-	return oldStreams
+	releasedHandle := s.maybeReleaseSlotLocked(sess)
+	if sess.pinnedHandle != nil {
+		if releasedHandle == nil {
+			releasedHandle = sess.pinnedHandle
+		}
+		sess.pinnedHandle = nil
+	}
+	return oldStreams, releasedHandle
 }
 
 func (s *Scheduler) releaseSession(sessionID int64, intentRevision int64) {
@@ -1180,7 +1176,10 @@ func (s *Scheduler) releaseSession(sessionID int64, intentRevision int64) {
 		s.mu.Unlock()
 		return
 	}
-	var oldStreams []*activeStream
+	var (
+		oldStreams      []*activeStream
+		releasedHandles []*gpupool.Handle
+	)
 	for _, lane := range []string{"video", "audio"} {
 		lKey := sessionLaneKey{sessionID: sessionID, lane: lane}
 		if intentRevision > 0 {
@@ -1196,10 +1195,17 @@ func (s *Scheduler) releaseSession(sessionID int64, intentRevision int64) {
 			st.stoppedRev = st.intentRev
 			s.setIntentStateLocked(lKey, st)
 		}
-		oldStreams = append(oldStreams, s.detachSessionLaneLocked(lKey)...)
+		detached, h := s.detachSessionLaneLocked(lKey)
+		oldStreams = append(oldStreams, detached...)
+		if h != nil {
+			releasedHandles = append(releasedHandles, h)
+		}
 	}
 	s.mu.Unlock()
 
+	for _, h := range releasedHandles {
+		h.Release()
+	}
 	for _, oldStream := range oldStreams {
 		<-oldStream.done
 	}
@@ -1228,9 +1234,10 @@ func (s *Scheduler) DetachSessionLane(sessionID int64, trackOrLane string, inten
 		}
 		s.recordLocalIntentLocked(sessionID, lane, intentRevision)
 	}
-	oldStreams := s.detachSessionLaneLocked(lKey)
+	oldStreams, releasedHandle := s.detachSessionLaneLocked(lKey)
 	s.mu.Unlock()
 
+	releasedHandle.Release()
 	for _, oldStream := range oldStreams {
 		<-oldStream.done
 	}
@@ -1246,11 +1253,16 @@ func (s *Scheduler) Close() error {
 		return nil
 	}
 	s.closed = true
+	var releasedHandles []*gpupool.Handle
 	for _, sess := range s.sessions {
 		sess.gen++
 		close(sess.genCh)
 		sess.genCh = make(chan struct{})
 		s.clearSessionPendingProducerLocked(sess, nil)
+		if sess.pinnedHandle != nil {
+			releasedHandles = append(releasedHandles, sess.pinnedHandle)
+			sess.pinnedHandle = nil
+		}
 		for ref := range sess.subs {
 			if !ref.closed {
 				ref.closed = true
@@ -1274,8 +1286,12 @@ func (s *Scheduler) Close() error {
 		delete(s.sessionBatches, k)
 	}
 	clear(s.batchLanes)
+	s.warmKeys = nil
 	s.mu.Unlock()
 
+	for _, h := range releasedHandles {
+		h.Release()
+	}
 	s.baseCancel()
 	s.wg.Wait()
 	return nil

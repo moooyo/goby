@@ -54,8 +54,60 @@ func (s *Scheduler) nowTime() time.Time {
 	return time.Now()
 }
 
-type warmAffinityProvider interface {
-	HasWarmStream(streamKey string) bool
+// recordWarmKeyLocked tracks a recently-released warm stream key inside
+// Scheduler (single owner of slot accounting, EDF queues, and warm affinity).
+// Caller must hold s.mu.
+func (s *Scheduler) recordWarmKeyLocked(streamKey string) {
+	if streamKey == "" || s.cfg.MaxPoolSlots <= 0 {
+		return
+	}
+	for i, k := range s.warmKeys {
+		if k == streamKey {
+			copy(s.warmKeys[i:], s.warmKeys[i+1:])
+			s.warmKeys[len(s.warmKeys)-1] = streamKey
+			return
+		}
+	}
+	idleCap := max(1, s.cfg.MaxPoolSlots-s.usedSlots)
+	if len(s.warmKeys) >= idleCap {
+		drop := len(s.warmKeys) - idleCap + 1
+		copy(s.warmKeys, s.warmKeys[drop:])
+		s.warmKeys = s.warmKeys[:len(s.warmKeys)-drop]
+	}
+	s.warmKeys = append(s.warmKeys, streamKey)
+}
+
+func (s *Scheduler) consumeWarmKeyLocked(streamKey string) {
+	if len(s.warmKeys) == 0 {
+		return
+	}
+	if streamKey != "" {
+		for i := len(s.warmKeys) - 1; i >= 0; i-- {
+			if s.warmKeys[i] == streamKey {
+				copy(s.warmKeys[i:], s.warmKeys[i+1:])
+				s.warmKeys = s.warmKeys[:len(s.warmKeys)-1]
+				return
+			}
+		}
+	}
+	idleCap := max(0, s.cfg.MaxPoolSlots-s.usedSlots)
+	if len(s.warmKeys) > idleCap {
+		drop := len(s.warmKeys) - idleCap
+		copy(s.warmKeys, s.warmKeys[drop:])
+		s.warmKeys = s.warmKeys[:idleCap]
+	}
+}
+
+func (s *Scheduler) hasWarmKeyLocked(streamKey string) bool {
+	if streamKey == "" {
+		return false
+	}
+	for _, k := range s.warmKeys {
+		if k == streamKey {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scheduler) usesDedicatedAudioPool(mode string) bool {
@@ -287,7 +339,7 @@ func (s *Scheduler) pickNextWaiterWithAffinityLocked(warmStreamKey string) *slot
 			if warmStreamKey != "" && streamKey == warmStreamKey {
 				return true
 			}
-			return s.warmAffinity != nil && s.warmAffinity.HasWarmStream(streamKey)
+			return s.hasWarmKeyLocked(streamKey)
 		}
 
 		for e := front; e != nil; e = e.Next() {
@@ -370,6 +422,9 @@ func (s *Scheduler) releaseSlotWithAffinityLocked(isBg bool, warmStreamKey strin
 		s.fgUsedSlots.Store(int64(s.usedSlots - s.bgUsedSlots))
 		w.grantCh <- struct{}{}
 		return
+	}
+	if warmStreamKey != "" {
+		s.recordWarmKeyLocked(warmStreamKey)
 	}
 	s.fgUsedSlots.Store(int64(s.usedSlots - s.bgUsedSlots))
 }

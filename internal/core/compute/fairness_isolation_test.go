@@ -341,6 +341,37 @@ func TestSchedulerAffinityAwareEDFAndDedicatedAudioSlots(t *testing.T) {
 	}
 	sched.mu.Unlock()
 
+	func() {
+		sched.mu.Lock()
+		defer sched.mu.Unlock()
+		// Scheduler-owned LRU warm-key tracking (no external atomic warmAffinityProvider):
+		// With MaxPoolSlots=1, recording stream-warm-2 evicts LRU stream-warm-1.
+		sched.recordWarmKeyLocked("stream-warm-1")
+		if !sched.hasWarmKeyLocked("stream-warm-1") {
+			t.Fatalf("expected stream-warm-1 recorded, got %v", sched.warmKeys)
+		}
+		sched.recordWarmKeyLocked("stream-warm-2")
+		if sched.hasWarmKeyLocked("stream-warm-1") || !sched.hasWarmKeyLocked("stream-warm-2") {
+			t.Fatalf("expected LRU eviction to keep only stream-warm-2, got %v", sched.warmKeys)
+		}
+		wCold := sched.enqueueSlotWaiterLocked(slotDemandSpec{
+			deadline: now.Add(10 * time.Second), streamKey: "stream-cold", isJump: false,
+		}, now)
+		wWarm := sched.enqueueSlotWaiterLocked(slotDemandSpec{
+			deadline: now.Add(10*time.Second + 100*time.Millisecond), streamKey: "stream-warm-2", isJump: false,
+		}, now)
+		if got := sched.pickNextWaiterWithAffinityLocked(""); got != wWarm {
+			t.Fatalf("scheduler warm-key affinity pick = %v, want wWarm", got)
+		}
+		if got := sched.pickNextWaiterWithAffinityLocked(""); got != wCold {
+			t.Fatalf("remaining pick = %v, want wCold", got)
+		}
+		sched.consumeWarmKeyLocked("stream-warm-2")
+		if sched.hasWarmKeyLocked("stream-warm-2") {
+			t.Fatalf("expected consumed warm key evicted, got %v", sched.warmKeys)
+		}
+	}()
+
 	// 2. Dedicated AudioPool accounting: ModeAudioCMAF uses audioSem without consuming
 	//    video UsedSlots or triggering video PlaybackPressure().
 	audioStarted := make(chan struct{})

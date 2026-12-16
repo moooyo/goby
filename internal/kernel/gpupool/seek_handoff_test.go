@@ -112,7 +112,7 @@ func writeConcurrentMockWrapper(t *testing.T) string {
 	return wrapper
 }
 
-func TestSeekHandoff_PinnedReuseBeatsCompetingWaiter(t *testing.T) {
+func TestHandle_PinnedReuseBeatsCompetingWaiter(t *testing.T) {
 	t.Setenv(envWantGPUPoolMock, "1")
 	t.Setenv(envGPUPoolMockLog, filepath.Join(t.TempDir(), "mock.log"))
 	p := New(Config{
@@ -130,18 +130,28 @@ func TestSeekHandoff_PinnedReuseBeatsCompetingWaiter(t *testing.T) {
 	}
 	defer func() { _ = p.Close(context.Background()) }()
 
-	// Start a long-running job for stream "stream-alpha".
+	handle, err := p.Checkout(context.Background(), "stream-alpha")
+	if err != nil {
+		t.Fatalf("Checkout: %v", err)
+	}
+	defer handle.Release()
+	firstPID := handle.PID()
+	if firstPID <= 0 {
+		t.Fatalf("expected positive firstPID, got %d", firstPID)
+	}
+
+	// Start a long-running job for stream "stream-alpha" directly on the checked-out Handle.
 	job1Ctx, job1Cancel := context.WithCancel(context.Background())
 	job1Started := make(chan struct{})
 	job1Done := make(chan error, 1)
 	go func() {
-		job1Done <- p.RunJob(job1Ctx, helperwire.JobStartPayload{
+		job1Done <- handle.RunTranscode(job1Ctx, helperwire.JobStartPayload{
 			JobID:      "cancel-under-bulk-alpha-1",
 			StreamKey:  "stream-alpha",
 			Mode:       "window_cmaf",
 			InputMode:  "demux_stream",
 			VideoCodec: "h264",
-		}, bytes.NewReader([]byte("in")), func(r io.Reader) (bool, error) {
+		}, bytes.NewReader([]byte("in")), nil, func(r io.Reader) (bool, error) {
 			var b [1]byte
 			_, err := r.Read(b[:])
 			if err == nil {
@@ -156,10 +166,6 @@ func TestSeekHandoff_PinnedReuseBeatsCompetingWaiter(t *testing.T) {
 	case <-job1Started:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for job1 to start")
-	}
-	firstPID := p.LastHelperPID()
-	if firstPID <= 0 {
-		t.Fatalf("expected positive firstPID, got %d", firstPID)
 	}
 
 	// Queue an unrelated competing waiter on the 1-slot pool.
@@ -176,50 +182,45 @@ func TestSeekHandoff_PinnedReuseBeatsCompetingWaiter(t *testing.T) {
 			return false, nil
 		})
 	}()
-	// Give the competing waiter a moment to enter p.waiters.
-	time.Sleep(30 * time.Millisecond)
-
-	// Reserve pinned seek handoff BEFORE canceling job1.
-	handoff := p.ReserveSeekHandoff("stream-alpha")
-	if handoff == nil {
-		t.Fatal("expected non-nil SeekHandoff for active stream-alpha")
-	}
-	// Duplicate reservation for the same active helper must return nil.
-	if dup := p.ReserveSeekHandoff("stream-alpha"); dup != nil {
-		dup.Cancel()
-		t.Fatal("expected nil duplicate SeekHandoff")
+	for p.waiting.Load() < 1 {
+		time.Sleep(time.Millisecond)
 	}
 
+	// Cancel job1 and immediately issue the seek job on the SAME checked-out Handle
+	// without releasing it back to the pool or racing competing waiters.
 	job1Cancel()
 	<-job1Done
+	if !handle.Alive() {
+		t.Fatal("expected Handle to remain Alive after clean OpCancel")
+	}
 
-	// Replacement job MUST take the exact pinned warm helper directly ahead of
-	// the competing waiter without losing its warm session!
 	var seekOut bytes.Buffer
-	if err := p.RunJobWithArenaPinned(context.Background(), helperwire.JobStartPayload{
+	if err := handle.RunTranscode(context.Background(), helperwire.JobStartPayload{
 		JobID:      "alpha-seek-2",
 		StreamKey:  "stream-alpha",
 		Mode:       "window_cmaf",
 		InputMode:  "demux_stream",
 		VideoCodec: "h264",
-	}, bytes.NewReader([]byte("seek")), nil, handoff, func(r io.Reader) (bool, error) {
+	}, bytes.NewReader([]byte("seek")), nil, func(r io.Reader) (bool, error) {
 		_, err := io.Copy(&seekOut, r)
 		return false, err
 	}); err != nil {
-		t.Fatalf("RunJobWithArenaPinned: %v", err)
+		t.Fatalf("handle.RunTranscode(seek): %v", err)
 	}
 	if p.LastHelperPID() != firstPID {
-		t.Fatalf("expected pinned handoff to keep PID %d, got %d", firstPID, p.LastHelperPID())
+		t.Fatalf("expected pinned handle reuse to keep PID %d, got %d", firstPID, p.LastHelperPID())
 	}
 
-	// Competing waiter must subsequently complete cleanly once seek job releases.
+	handle.Release()
+
+	// Competing waiter must subsequently complete cleanly once handle is released.
 	select {
 	case err := <-competingDone:
 		if err != nil {
 			t.Fatalf("competing job failed: %v", err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("competing waiter stalled after pinned handoff completed")
+		t.Fatal("competing waiter stalled after handle release")
 	}
 
 	st := p.Stats()
@@ -231,7 +232,7 @@ func TestSeekHandoff_PinnedReuseBeatsCompetingWaiter(t *testing.T) {
 	}
 }
 
-func TestSeekHandoff_CancelNeverLeaksHelper(t *testing.T) {
+func TestHandle_ReleaseIdempotentNeverLeaksHelper(t *testing.T) {
 	t.Setenv(envWantGPUPoolMock, "1")
 	t.Setenv(envGPUPoolMockLog, filepath.Join(t.TempDir(), "mock.log"))
 	p := New(Config{
@@ -249,17 +250,21 @@ func TestSeekHandoff_CancelNeverLeaksHelper(t *testing.T) {
 	}
 	defer func() { _ = p.Close(context.Background()) }()
 
+	handle, err := p.Checkout(context.Background(), "stream-leak")
+	if err != nil {
+		t.Fatalf("Checkout: %v", err)
+	}
 	job1Ctx, job1Cancel := context.WithCancel(context.Background())
 	job1Started := make(chan struct{})
 	job1Done := make(chan error, 1)
 	go func() {
-		job1Done <- p.RunJob(job1Ctx, helperwire.JobStartPayload{
+		job1Done <- handle.RunTranscode(job1Ctx, helperwire.JobStartPayload{
 			JobID:      "cancel-under-bulk-leak-1",
 			StreamKey:  "stream-leak",
 			Mode:       "window_cmaf",
 			InputMode:  "demux_stream",
 			VideoCodec: "h264",
-		}, bytes.NewReader([]byte("in")), func(r io.Reader) (bool, error) {
+		}, bytes.NewReader([]byte("in")), nil, func(r io.Reader) (bool, error) {
 			var b [1]byte
 			_, err := r.Read(b[:])
 			if err == nil {
@@ -271,21 +276,15 @@ func TestSeekHandoff_CancelNeverLeaksHelper(t *testing.T) {
 	}()
 	<-job1Started
 
-	handoff := p.ReserveSeekHandoff("stream-leak")
-	if handoff == nil {
-		t.Fatal("expected non-nil SeekHandoff")
-	}
-	// Cancel job1 first so releaseHelper delivers the helper into handoff.ch,
-	// THEN cancel the unconsumed handoff -> must return the helper to idleList!
 	job1Cancel()
 	<-job1Done
-	handoff.Cancel()
-	// Second Cancel must be an idempotent no-op.
-	handoff.Cancel()
+	handle.Release()
+	// Second Release must be an idempotent no-op.
+	handle.Release()
 
 	st := p.Stats()
 	if st.Busy != 0 || st.WarmReady != 1 {
-		t.Fatalf("helper leaked after SeekHandoff.Cancel(): %+v", st)
+		t.Fatalf("helper leaked after Handle.Release(): %+v", st)
 	}
 }
 

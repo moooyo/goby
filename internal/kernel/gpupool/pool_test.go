@@ -1108,287 +1108,61 @@ func TestSingleSlotCancelAndCrashRecovery(t *testing.T) {
 	}
 }
 
-func TestHelperSupportsJobDolbyVisionPreserveHDR(t *testing.T) {
-	// VAAPI matrix WITHOUT Vulkan libplacebo: HDR10-compatible DoVi (P8.1 / P7)
-	// with PreserveHDR=true must be supported without requiring libplacebo, while
-	// DoVi P5 (IPTPQc2, non-HDR10-compatible) cannot preserve HDR and must require
-	// Vulkan libplacebo tone-mapping.
-	vaapiNoPlacebo := hwspec.HardwareMatrix{
-		Backend:    hwspec.BackendVAAPI,
-		DevicePath: "/dev/dri/renderD128",
-		Decode:     []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
-		Encode:     []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
-		Filters:    hwspec.FilterCap{ScaleVAAPI: true, VulkanLibplacebo: false},
-	}
-	ready := &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true}
-
-	p81 := helperwire.JobStartPayload{
-		Mode:             "window_cmaf",
-		VideoCodec:       "hevc",
-		TargetBitDepth:   10,
-		SourceCodec:      "hevc",
-		SourceBitDepth:   10,
-		SourceHDR:        hwspec.HDRDolbyVision,
-		DVProfile:        8,
-		DVBLCompatID:     1,
-		PreserveHDR:      true,
-		AudioStreamIndex: -1,
-	}
-	if !HelperSupportsJob(p81, vaapiNoPlacebo, ready) {
-		t.Fatal("expected HelperSupportsJob=true for DoVi P8.1 PreserveHDR=true on VAAPI without libplacebo")
-	}
-
-	p5 := p81
-	p5.DVProfile = 5
-	p5.DVBLCompatID = 0
-	if HelperSupportsJob(p5, vaapiNoPlacebo, ready) {
-		t.Fatal("expected HelperSupportsJob=false for DoVi P5 without Vulkan libplacebo")
-	}
-}
-
-func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
-	baseInterlaced := helperwire.JobStartPayload{
-		Mode:             "window_cmaf",
-		VideoCodec:       "h264",
-		SourceCodec:      "h264",
-		SourceBitDepth:   8,
-		TargetBitDepth:   8,
-		SourceInterlaced: true,
-		AudioStreamIndex: -1,
-	}
-
+func TestHelperReadyMatchesPayload(t *testing.T) {
 	cases := []struct {
 		name    string
 		payload helperwire.JobStartPayload
-		hw      hwspec.HardwareMatrix
 		ready   *helperwire.ReadyPayload
 		want    bool
 	}{
 		{
-			name:    "interlaced software",
-			payload: baseInterlaced,
-			hw:      hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+			name:    "software pipeline works on software helper",
+			payload: helperwire.JobStartPayload{DecodeBackend: hwspec.BackendSoftware, FilterBackend: hwspec.BackendSoftware, EncodeBackend: hwspec.BackendSoftware},
+			ready:   &helperwire.ReadyPayload{HWBackend: hwspec.BackendSoftware, HWContextWarm: false},
 			want:    true,
 		},
 		{
-			name:    "interlaced vaapi without external filter graph",
-			payload: baseInterlaced,
-			hw:      testVAAPIMatrix(false),
+			name:    "vaapi decode+encode matches warm vaapi helper",
+			payload: helperwire.JobStartPayload{DecodeBackend: hwspec.BackendVAAPI, FilterBackend: hwspec.BackendVAAPI, EncodeBackend: hwspec.BackendVAAPI},
 			ready:   &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true},
 			want:    true,
 		},
 		{
-			name:    "interlaced vaapi with VulkanYadif enabled stays supported without Vulkan filter",
-			payload: baseInterlaced,
-			hw: func() hwspec.HardwareMatrix {
-				m := testVAAPIMatrix(false)
-				m.Filters.VulkanYadif = true
-				return m
-			}(),
-			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true},
-			want:  true,
+			name:    "vaapi encode rejected on cold helper",
+			payload: helperwire.JobStartPayload{EncodeBackend: hwspec.BackendVAAPI},
+			ready:   &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: false},
+			want:    false,
 		},
 		{
-			name: "interlaced HDR10 with explicit Vulkan filter rejected",
-			payload: func() helperwire.JobStartPayload {
-				p := baseInterlaced
-				p.SourceHDR = hwspec.HDR10
-				p.FilterBackend = hwspec.BackendVulkan
-				return p
-			}(),
-			hw:    testVAAPIMatrix(false),
-			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true},
-			want:  false,
+			name:    "vulkan filter allowed on warm vaapi interop helper",
+			payload: helperwire.JobStartPayload{DecodeBackend: hwspec.BackendVAAPI, FilterBackend: hwspec.BackendVulkan, EncodeBackend: hwspec.BackendVAAPI},
+			ready:   &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true},
+			want:    true,
 		},
 		{
-			name: "bitmap PGS burn subtitle codec supported",
-			payload: func() helperwire.JobStartPayload {
-				p := baseInterlaced
-				p.SourceInterlaced = false
-				p.BurnSubtitleCodec = "pgs"
-				return p
-			}(),
-			hw:   testVAAPIMatrix(false),
-			want: true,
+			name:    "vulkan filter rejected on software helper",
+			payload: helperwire.JobStartPayload{FilterBackend: hwspec.BackendVulkan},
+			ready:   &helperwire.ReadyPayload{HWBackend: hwspec.BackendSoftware, HWContextWarm: false},
+			want:    false,
 		},
 		{
-			name: "bitmap VobSub burn subtitle codec supported",
-			payload: func() helperwire.JobStartPayload {
-				p := baseInterlaced
-				p.SourceInterlaced = false
-				p.BurnSubtitleCodec = "vobsub"
-				return p
-			}(),
-			hw:   testVAAPIMatrix(false),
-			want: true,
+			name:    "cuda+nvenc matches warm cuda helper",
+			payload: helperwire.JobStartPayload{DecodeBackend: hwspec.BackendCUDA, FilterBackend: hwspec.BackendCUDA, EncodeBackend: hwspec.BackendNVENC},
+			ready:   &helperwire.ReadyPayload{HWBackend: hwspec.BackendCUDA, HWContextWarm: true},
+			want:    true,
 		},
 		{
-			name: "bitmap DVB burn subtitle codec supported",
-			payload: func() helperwire.JobStartPayload {
-				p := baseInterlaced
-				p.SourceInterlaced = false
-				p.BurnSubtitleCodec = "dvb_subtitle"
-				return p
-			}(),
-			hw:   testVAAPIMatrix(false),
-			want: true,
-		},
-		{
-			name: "unknown bitmap burn subtitle codec rejected",
-			payload: func() helperwire.JobStartPayload {
-				p := baseInterlaced
-				p.SourceInterlaced = false
-				p.BurnSubtitleCodec = "xsub"
-				return p
-			}(),
-			hw:   testVAAPIMatrix(false),
-			want: false,
-		},
-		{
-			name: "interlaced cuda",
-			payload: func() helperwire.JobStartPayload {
-				p := baseInterlaced
-				p.DecodeBackend = hwspec.BackendCUDA
-				p.FilterBackend = hwspec.BackendCUDA
-				p.EncodeBackend = hwspec.BackendNVENC
-				return p
-			}(),
-			hw:    hwspec.HardwareMatrix{Backend: hwspec.BackendCUDA},
-			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendCUDA, HWContextWarm: true},
-			want:  true,
-		},
-		{
-			name: "interlaced qsv",
-			payload: func() helperwire.JobStartPayload {
-				p := baseInterlaced
-				p.DecodeBackend = hwspec.BackendQSV
-				p.FilterBackend = hwspec.BackendQSV
-				p.EncodeBackend = hwspec.BackendQSV
-				return p
-			}(),
-			hw:    hwspec.HardwareMatrix{Backend: hwspec.BackendQSV},
-			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendQSV, HWContextWarm: true},
-			want:  true,
-		},
-		{
-			name: "interlaced videotoolbox h264",
-			payload: func() helperwire.JobStartPayload {
-				p := baseInterlaced
-				p.DecodeBackend = hwspec.BackendVideoToolbox
-				p.EncodeBackend = hwspec.BackendVideoToolbox
-				return p
-			}(),
-			hw:    hwspec.HardwareMatrix{Backend: hwspec.BackendVideoToolbox},
-			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVideoToolbox, HWContextWarm: true},
-			want:  true,
-		},
-		{
-			name: "native vulkan video progressive and interlaced supported when warm",
-			payload: func() helperwire.JobStartPayload {
-				p := baseInterlaced
-				p.DecodeBackend = hwspec.BackendVulkan
-				p.FilterBackend = hwspec.BackendVulkan
-				p.EncodeBackend = hwspec.BackendVulkan
-				return p
-			}(),
-			hw: hwspec.HardwareMatrix{
-				Backend: hwspec.BackendVulkan,
-				Decode:  []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
-				Encode:  []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
-				Filters: hwspec.FilterCap{VulkanLibplacebo: true, VulkanYadif: true},
-			},
-			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVulkan, HWContextWarm: true},
-			want:  true,
-		},
-		{
-			name: "native vulkan video 10-bit HEVC PreserveHDR auto-selected end-to-end",
-			payload: helperwire.JobStartPayload{
-				Mode:             "window_cmaf",
-				VideoCodec:       "hevc",
-				SourceCodec:      "hevc",
-				SourceBitDepth:   10,
-				TargetBitDepth:   10,
-				SourceHDR:        hwspec.HDR10,
-				PreserveHDR:      true,
-				AudioStreamIndex: -1,
-			},
-			hw: hwspec.HardwareMatrix{
-				Backend: hwspec.BackendVulkan,
-				Decode:  []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
-				Encode:  []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
-				Filters: hwspec.FilterCap{VulkanLibplacebo: true, VulkanYadif: true},
-			},
-			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVulkan, HWContextWarm: true},
-			want:  true,
-		},
-		{
-			name: "native vulkan video interlaced -> software AV1 fallback supported",
-			payload: helperwire.JobStartPayload{
-				Mode:             "window_cmaf",
-				VideoCodec:       "av1",
-				SourceCodec:      "h264",
-				SourceBitDepth:   8,
-				TargetBitDepth:   8,
-				SourceInterlaced: true,
-				AudioStreamIndex: -1,
-			},
-			hw: hwspec.HardwareMatrix{
-				Backend: hwspec.BackendVulkan,
-				Decode:  []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
-				Encode:  []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{hwspec.Chroma420}}},
-				Filters: hwspec.FilterCap{VulkanLibplacebo: true, VulkanYadif: true},
-			},
-			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVulkan, HWContextWarm: true},
-			want:  true,
-		},
-		{
-			name: "progressive videotoolbox hevc auto-selected via HardwareMatrix",
-			payload: helperwire.JobStartPayload{
-				Mode:             "window_cmaf",
-				VideoCodec:       "hevc",
-				SourceCodec:      "hevc",
-				AudioStreamIndex: -1,
-			},
-			hw: hwspec.HardwareMatrix{
-				Backend: hwspec.BackendVideoToolbox,
-				Decode:  []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{hwspec.Chroma420}}},
-				Encode:  []hwspec.CodecCap{{Codec: "hevc", MaxBitDepth: 10}},
-			},
-			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVideoToolbox, HWContextWarm: true},
-			want:  true,
-		},
-		{
-			name: "videotoolbox av1 unsupported",
-			payload: helperwire.JobStartPayload{
-				Mode:             "window_cmaf",
-				VideoCodec:       "av1",
-				SourceCodec:      "h264",
-				EncodeBackend:    "videotoolbox",
-				AudioStreamIndex: -1,
-			},
-			hw:   hwspec.HardwareMatrix{Backend: "videotoolbox"},
-			want: false,
-		},
-		{
-			name: "videotoolbox backend mismatch with vaapi helper",
-			payload: helperwire.JobStartPayload{
-				Mode:             "window_cmaf",
-				VideoCodec:       "h264",
-				SourceCodec:      "h264",
-				EncodeBackend:    "videotoolbox",
-				AudioStreamIndex: -1,
-			},
-			hw:    hwspec.HardwareMatrix{Backend: "videotoolbox"},
-			ready: &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true},
-			want:  false,
+			name:    "videotoolbox backend mismatch with vaapi helper",
+			payload: helperwire.JobStartPayload{EncodeBackend: hwspec.BackendVideoToolbox},
+			ready:   &helperwire.ReadyPayload{HWBackend: hwspec.BackendVAAPI, HWContextWarm: true},
+			want:    false,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := HelperSupportsJob(tc.payload, tc.hw, tc.ready)
-			if got != tc.want {
-				t.Fatalf("HelperSupportsJob = %v, want %v", got, tc.want)
+			if got := helperReadyMatchesPayload(tc.payload, tc.ready); got != tc.want {
+				t.Fatalf("helperReadyMatchesPayload = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -1419,26 +1193,26 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	if err != nil || a.pid != 101 {
 		t.Fatalf("stream-A cold acquire got helper=%v err=%v, want 101", a, err)
 	}
-	p.releaseHelper(a, lease, false)
+	p.releaseHelper(a, lease, "stream-A", false, false)
 
 	b, err := p.acquireHelper(ctx, lease, "stream-B")
 	if err != nil || b.pid != 102 {
 		t.Fatalf("stream-B cold acquire got helper=%v err=%v, want 102", b, err)
 	}
-	p.releaseHelper(b, lease, false)
+	p.releaseHelper(b, lease, "stream-B", false, false)
 
 	c, err := p.acquireHelper(ctx, lease, "stream-C")
 	if err != nil || c.pid != 103 {
 		t.Fatalf("stream-C cold acquire got helper=%v err=%v, want 103", c, err)
 	}
-	p.releaseHelper(c, lease, false)
+	p.releaseHelper(c, lease, "stream-C", false, false)
 
 	// 2. Re-acquiring stream-A must hit h1 (exact affinity), moving h1 to MRU tail.
 	a2, err := p.acquireHelper(ctx, lease, "stream-A")
 	if err != nil || a2.pid != 101 {
 		t.Fatalf("stream-A affinity hit got pid=%d err=%v, want 101", a2.pid, err)
 	}
-	p.releaseHelper(a2, lease, false)
+	p.releaseHelper(a2, lease, "stream-A", false, false)
 
 	// Idle LRU order is now: [h2 (stream-B, oldest), h3 (stream-C), h1 (stream-A, MRU)].
 	// 3. A new stream-D must evict LRU h2 (stream-B), preserving h3 and h1.
@@ -1446,7 +1220,7 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	if err != nil || d.pid != 102 {
 		t.Fatalf("stream-D LRU eviction got pid=%d err=%v, want 102 (oldest)", d.pid, err)
 	}
-	p.releaseHelper(d, lease, false)
+	p.releaseHelper(d, lease, "stream-D", false, false)
 
 	// 4. Directed affinity handoff under saturation: when all helpers are busy and
 	//    both stream-E and stream-A are queued, releasing h1 (warm for stream-A)
@@ -1480,19 +1254,19 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	for p.waiting.Load() < 2 {
 		time.Sleep(time.Millisecond)
 	}
-	p.releaseHelper(aBusy, lease, false)
+	p.releaseHelper(aBusy, lease, "stream-A", false, false)
 	aNext := <-aDone
 	if aNext == nil || aNext.pid != 101 {
 		t.Fatalf("stream-A directed handoff got %+v, want pid 101", aNext)
 	}
-	p.releaseHelper(cBusy, lease, false)
+	p.releaseHelper(cBusy, lease, "stream-C", false, false)
 	eNext := <-eDone
 	if eNext == nil || eNext.pid != 103 {
 		t.Fatalf("stream-E FIFO handoff got %+v, want pid 103", eNext)
 	}
-	p.releaseHelper(aNext, lease, false)
-	p.releaseHelper(eNext, lease, false)
-	p.releaseHelper(dBusy, lease, false)
+	p.releaseHelper(aNext, lease, "stream-A", false, false)
+	p.releaseHelper(eNext, lease, "stream-E", false, false)
+	p.releaseHelper(dBusy, lease, "stream-D", false, false)
 
 	st := p.Stats()
 	if st.SessionHits != 5 {

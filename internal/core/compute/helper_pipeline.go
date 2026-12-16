@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
@@ -74,19 +73,7 @@ func BuildHelperPayload(
 		if s.Hardware.Backend != "" {
 			hw = s.Hardware
 		}
-		sel := hw.SelectBackend(hwspec.BackendRequest{
-			SourceCodec:      s.SourceCodec,
-			SourceBitDepth:   s.SourceBitDepth,
-			SourceChroma:     s.SourceChroma,
-			SourceHDR:        s.SourceHDR,
-			DVProfile:        s.DVProfile,
-			DVBLCompatID:     s.DVBLCompatID,
-			SourceInterlaced: s.SourceInterlaced,
-			PreserveHDR:      s.PreserveHDR,
-			TargetCodec:      s.VideoCodec,
-			TargetBitDepth:   s.TargetBitDepth,
-			BurnSubtitle:     s.BurnSubtitlePath != "" || len(s.BurnSubtitleData) > 0 || strings.TrimSpace(s.BurnSubtitleCodec) != "",
-		})
+		sel := hw.SelectBackend(s.BackendRequest())
 
 		payload.InputFormat = s.InputFormat
 		payload.StartMS = s.StartMS

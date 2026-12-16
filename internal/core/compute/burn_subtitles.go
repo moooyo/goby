@@ -2,6 +2,7 @@ package compute
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -34,20 +36,13 @@ type FontMaterializer interface {
 	MaterializeMatchedFonts(destDir string, families []string, maxTotalBytes int64) (int, error)
 }
 
-// BurnSubtitleInput describes one candidate subtitle stream for burn-in caching.
-type BurnSubtitleInput struct {
-	Index      int
-	Codec      string
-	BlobKey    string
-	IsExternal bool
-}
+// BurnSubtitleInput aliases media.SubtitleMeta directly so mediaplane callers
+// pass asset subtitle slices with zero struct mirroring or slice copying.
+type BurnSubtitleInput = media.SubtitleMeta
 
-// BurnAttachmentInput describes one embedded font attachment for burn-in caching.
-type BurnAttachmentInput struct {
-	Filename string
-	MimeType string
-	BlobKey  string
-}
+// BurnAttachmentInput aliases media.AttachmentMeta directly so mediaplane callers
+// pass asset attachment slices with zero struct mirroring or slice copying.
+type BurnAttachmentInput = media.AttachmentMeta
 
 // BurnSubtitleCacheConfig configures bounded tmpfs materialization of text
 // subtitles and matched font attachments for local worker burn-in.
@@ -309,9 +304,14 @@ func (c *BurnSubtitleCache) MaterializeFonts(
 	if c.sharedFonts != nil && c.sharedFonts.Count() > 0 && burnSubPath != "" {
 		ext := strings.ToLower(filepath.Ext(burnSubPath))
 		if ext == ".ass" || ext == ".ssa" {
-			if rawSub, rErr := os.ReadFile(burnSubPath); rErr == nil && len(rawSub) > 0 {
-				analysis := subtitle.AnalyzeASS(rawSub)
-				sharedRefFonts = analysis.ReferencedFonts
+			blobKey := strings.TrimSuffix(filepath.Base(burnSubPath), filepath.Ext(burnSubPath))
+			if blob.IsValidKey(blobKey) {
+				if rawManifest, serr := c.getSubtitleSidecar(ctx, blobKey, blob.SidecarASSFonts); serr == nil && len(rawManifest) > 0 {
+					var analysis subtitle.ASSFontAnalysis
+					if uerr := json.Unmarshal(rawManifest, &analysis); uerr == nil {
+						sharedRefFonts = analysis.ReferencedFonts
+					}
+				}
 			}
 		}
 	}
@@ -414,30 +414,22 @@ func (c *BurnSubtitleCache) MaterializeFonts(
 	return fontsDir, nil
 }
 
+func (c *BurnSubtitleCache) getSubtitleSidecar(ctx context.Context, blobKey, suffix string) ([]byte, error) {
+	if c.derivedBlobs != nil {
+		if data, err := blob.GetSidecar(ctx, c.derivedBlobs, blobKey, suffix); err == nil {
+			return data, nil
+		}
+	}
+	if c.customBlobs != nil && !sameBlobStore(c.derivedBlobs, c.customBlobs) {
+		if data, err := blob.GetSidecar(ctx, c.customBlobs, blobKey, suffix); err == nil {
+			return data, nil
+		}
+	}
+	return nil, blob.ErrNotFound
+}
+
 func isFontAttachment(att BurnAttachmentInput) bool {
-	if !blob.IsValidKey(att.BlobKey) {
-		return false
-	}
-	mime := strings.ToLower(strings.TrimSpace(att.MimeType))
-	if strings.HasPrefix(mime, "font/") {
-		return true
-	}
-	switch mime {
-	case "application/x-truetype-font",
-		"application/vnd.ms-opentype",
-		"application/font-sfnt",
-		"application/font-woff",
-		"application/font-woff2",
-		"application/x-font-ttf",
-		"application/x-font-otf":
-		return true
-	}
-	switch strings.ToLower(filepath.Ext(strings.TrimSpace(att.Filename))) {
-	case ".ttf", ".otf", ".ttc", ".woff", ".woff2":
-		return true
-	default:
-		return false
-	}
+	return blob.IsValidKey(att.BlobKey) && subtitle.IsFontAttachment(att.Filename, att.MimeType)
 }
 
 func sanitizeBurnFontFilename(att BurnAttachmentInput) string {
