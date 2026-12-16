@@ -572,31 +572,8 @@ static int goby_pl_frame_from_vaapi(
             av_frame_get_side_data(va_frame, AV_FRAME_DATA_DOVI_METADATA);
         if (sd && sd->data && sd->size >= sizeof(AVDOVIMetadata)) {
             const AVDOVIMetadata *metadata = (const AVDOVIMetadata *)sd->data;
-            const AVDOVIRpuDataHeader *header = av_dovi_get_header(metadata);
-            if (header && header->disable_residual_flag) {
-                memset(dovi_buf, 0, sizeof(*dovi_buf));
-                pl_map_avdovi_metadata(dovi_buf, metadata);
-                out->repr.dovi = dovi_buf;
-                out->repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
-                out->color.primaries = PL_COLOR_PRIM_BT_2020;
-                out->color.transfer = PL_COLOR_TRC_PQ;
-                if (header->bl_signal_compatibility_id == 0) {
-                    out->repr.levels = PL_COLOR_LEVELS_FULL;
-                }
-                const AVDOVIColorMetadata *color = av_dovi_get_color(metadata);
-                if (color && color->source_max_pq > 0) {
-                    out->color.hdr.min_luma = pl_hdr_rescale(
-                        PL_HDR_PQ,
-                        PL_HDR_NITS,
-                        (float)color->source_min_pq / 4095.0f
-                    );
-                    out->color.hdr.max_luma = pl_hdr_rescale(
-                        PL_HDR_PQ,
-                        PL_HDR_NITS,
-                        (float)color->source_max_pq / 4095.0f
-                    );
-                }
-            }
+            memset(dovi_buf, 0, sizeof(*dovi_buf));
+            pl_map_avdovi_metadata(&out->color, &out->repr, dovi_buf, metadata);
         }
     }
 #else
