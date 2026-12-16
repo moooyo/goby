@@ -209,7 +209,7 @@ func TestPGStoreSQLUsesUserItemStateWithoutLeaseOrReceiptTables(t *testing.T) {
 }
 
 func TestTerminalRingBoundedNoLeakAndFIFO(t *testing.T) {
-	ring := newTerminalRing(4)
+	ring := newRingBuf[int64](4, 64)
 	for i := int64(1); i <= 4; i++ {
 		if evicted, ok := ring.push(i); ok || evicted != 0 {
 			t.Fatalf("push(%d) unexpectedly evicted %d", i, evicted)
@@ -226,8 +226,13 @@ func TestTerminalRingBoundedNoLeakAndFIFO(t *testing.T) {
 	}
 
 	svc := NewService(nil, Config{NodeID: "ring-svc"})
+	for i := range svc.activeShards {
+		if svc.activeShards[i].active != nil || svc.pidShards[i].terminalSet != nil {
+			t.Fatalf("shard %d maps must be lazily initialized on first write", i)
+		}
+	}
 	// Configure shard 0 ring cap=3 and pick 5 playback IDs that all hash to shard 0.
-	svc.pidShards[0].terminalRing = newTerminalRing(3)
+	svc.pidShards[0].terminalRing = newRingBuf[int64](3, 64)
 	var ids []int64
 	for cand := int64(1); len(ids) < 5; cand++ {
 		if overlayShardIndex(cand) == 0 {

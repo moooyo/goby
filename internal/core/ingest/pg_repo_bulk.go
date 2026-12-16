@@ -341,9 +341,10 @@ func (r *PGRepository) upsertAssetsBulkTx(
 		return nil, err
 	}
 
-	// Stage 4: Single pipelined pgx.Batch for stale segment cleanup, playable_segments,
-	// media_streams, media_markers, and search_updated_at.
-	pgBatch := &pgx.Batch{}
+	// Stage 4: Clean up stale segments / old streams / old container chapters,
+	// bulk COPY-upsert playable_segments, media_streams, and media_markers,
+	// then refresh materialized summaries and search_updated_at in one final batch.
+	preDeleteBatch := &pgx.Batch{}
 
 	// Clean up stale playable_segments in one UNNEST DELETE when existing assets
 	// were rebound to a different version or part (e.g. a different work replaced the path).
@@ -370,13 +371,18 @@ func (r *PGRepository) upsertAssetsBulkTx(
 			}
 		}
 		if len(staleAssetIDs) > 0 {
-			pgBatch.Queue(`
+			preDeleteBatch.Queue(`
 				DELETE FROM playable_segments ps
 				USING unnest($1::bigint[], $2::bigint[]) AS u(aid, vid)
 				WHERE ps.asset_id = u.aid AND ps.version_id = u.vid`,
 				staleAssetIDs, staleVersionIDs,
 			)
 		}
+	}
+	queueBulkDeleteMediaStreams(preDeleteBatch, existingAssetIDs)
+	queueBulkDeleteContainerChapters(preDeleteBatch, existingAssetIDs)
+	if err := execPGXBatchTx(ctx, tx, preDeleteBatch); err != nil {
+		return nil, err
 	}
 
 	segments := buildBulkPlayableSegments(graph.entries, itemIDByKey, versionIDByKey, assetIDByPath)
@@ -398,11 +404,31 @@ func (r *PGRepository) upsertAssetsBulkTx(
 			return cmp.Or(cmp.Compare(a.VersionID, b.VersionID), cmp.Compare(a.PartIndex, b.PartIndex))
 		})
 	}
-	queueBulkPlayableSegments(pgBatch, segments)
+	if err := copyUpsertPlayableSegmentsTx(ctx, tx, segments); err != nil {
+		return nil, err
+	}
 	for _, seg := range segments {
 		affectedVersionIDs = append(affectedVersionIDs, seg.VersionID)
 	}
-	pg.QueueRefreshVersionSummaries(pgBatch, affectedVersionIDs)
+
+	// Reorder allPhysicalAssets in-place by ascending asset_id so stream and chapter
+	// writes lock rows deterministically without copying ScannedAsset structs.
+	slices.SortFunc(allPhysicalAssets, func(a, b bulkPhysicalAsset) int {
+		return cmp.Compare(assetIDByPath[a.Asset.RelPath], assetIDByPath[b.Asset.RelPath])
+	})
+
+	streamRows := buildBulkMediaStreamRowsFromPhysical(allPhysicalAssets, assetIDByPath)
+	if err := copyUpsertMediaStreamsTx(ctx, tx, streamRows); err != nil {
+		return nil, err
+	}
+
+	chapRows := buildBulkChapterRowsFromPhysical(allPhysicalAssets, assetIDByPath)
+	if err := copyUpsertContainerChaptersTx(ctx, tx, chapRows); err != nil {
+		return nil, err
+	}
+
+	postBatch := &pgx.Batch{}
+	pg.QueueRefreshVersionSummaries(postBatch, affectedVersionIDs)
 
 	if len(orderings) > 0 {
 		affectedContainers := make([]int64, 0, len(orderings)*2)
@@ -414,22 +440,8 @@ func (r *PGRepository) upsertAssetsBulkTx(
 				affectedContainers = append(affectedContainers, *o.SeriesID)
 			}
 		}
-		pg.QueueRefreshContainerCounts(pgBatch, affectedContainers)
+		pg.QueueRefreshContainerCounts(postBatch, affectedContainers)
 	}
-
-	// Reorder allPhysicalAssets in-place by ascending asset_id so stream and chapter
-	// writes lock rows deterministically without copying ScannedAsset structs.
-	slices.SortFunc(allPhysicalAssets, func(a, b bulkPhysicalAsset) int {
-		return cmp.Compare(assetIDByPath[a.Asset.RelPath], assetIDByPath[b.Asset.RelPath])
-	})
-
-	streamCols := buildBulkMediaStreamColumnsFromPhysical(allPhysicalAssets, assetIDByPath)
-	queueBulkDeleteMediaStreams(pgBatch, existingAssetIDs)
-	queueBulkMediaStreams(pgBatch, streamCols)
-
-	chapCols := buildBulkChapterColumnsFromPhysical(allPhysicalAssets, assetIDByPath)
-	queueBulkDeleteContainerChapters(pgBatch, existingAssetIDs)
-	queueBulkContainerChapters(pgBatch, chapCols)
 
 	// Collect UpsertedRecords and pipeline search_updated_at.
 	records := make([]UpsertedRecord, 0, len(graph.entries)+len(preservedAssets))
@@ -470,13 +482,13 @@ func (r *PGRepository) upsertAssetsBulkTx(
 
 	if len(unstampedIDs) > 0 {
 		if touchSearchInBatch {
-			queueBulkTouchSearchUpdatedAt(pgBatch, dedupSortedPositiveIDs(unstampedIDs))
+			queueBulkTouchSearchUpdatedAt(postBatch, dedupSortedPositiveIDs(unstampedIDs))
 		} else if extraUnstampedItemIDs != nil {
 			*extraUnstampedItemIDs = append(*extraUnstampedItemIDs, unstampedIDs...)
 		}
 	}
 
-	if err := execPGXBatchTx(ctx, tx, pgBatch); err != nil {
+	if err := execPGXBatchTx(ctx, tx, postBatch); err != nil {
 		return nil, err
 	}
 	return records, nil
@@ -602,9 +614,9 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 	return idByKey, insertedByKey, unstampedIDs, nil
 }
 
-func queueBulkItemExternalIDs(pgBatch *pgx.Batch, extByItem map[int64]map[string]string) error {
+func queueBulkItemExternalIDs(pgBatch *pgx.Batch, extByItem map[int64]map[string]string) {
 	if len(extByItem) == 0 {
-		return nil
+		return
 	}
 
 	itemIDs := make([]int64, 0, len(extByItem))
@@ -614,7 +626,7 @@ func queueBulkItemExternalIDs(pgBatch *pgx.Batch, extByItem map[int64]map[string
 		}
 	}
 	if len(itemIDs) == 0 {
-		return nil
+		return
 	}
 	slices.Sort(itemIDs)
 
@@ -622,8 +634,6 @@ func queueBulkItemExternalIDs(pgBatch *pgx.Batch, extByItem map[int64]map[string
 		pairItemIDs = make([]int64, 0, len(itemIDs))
 		providers   = make([]string, 0, len(itemIDs))
 		extIDs      = make([]string, 0, len(itemIDs))
-		metaItemIDs = make([]int64, 0, len(itemIDs))
-		metaJSONs   = make([]string, 0, len(itemIDs))
 	)
 	var keysBuf [8]string
 	for _, iid := range itemIDs {
@@ -641,15 +651,9 @@ func queueBulkItemExternalIDs(pgBatch *pgx.Batch, extByItem map[int64]map[string
 			providers = append(providers, p)
 			extIDs = append(extIDs, norm[p])
 		}
-		rawJSON, err := json.Marshal(norm)
-		if err != nil {
-			return err
-		}
-		metaItemIDs = append(metaItemIDs, iid)
-		metaJSONs = append(metaJSONs, string(rawJSON))
 	}
 	if len(pairItemIDs) == 0 {
-		return nil
+		return
 	}
 
 	for start := 0; start < len(pairItemIDs); start += maxBulkUnnestRows {
@@ -664,22 +668,6 @@ func queueBulkItemExternalIDs(pgBatch *pgx.Batch, extByItem map[int64]map[string
 			pairItemIDs[start:end], providers[start:end], extIDs[start:end],
 		)
 	}
-
-	for start := 0; start < len(metaItemIDs); start += maxBulkUnnestRows {
-		end := min(start+maxBulkUnnestRows, len(metaItemIDs))
-		pgBatch.Queue(`
-			UPDATE catalog_items ci
-			SET external_ids        = COALESCE(ci.external_ids, '{}'::jsonb) || u.ext::jsonb,
-			    metadata_updated_at = now(),
-			    updated_at          = now()
-			FROM unnest($1::bigint[], $2::text[]) AS u(iid, ext)
-			WHERE ci.id = u.iid
-			  AND COALESCE(ci.external_ids, '{}'::jsonb)
-				IS DISTINCT FROM (COALESCE(ci.external_ids, '{}'::jsonb) || u.ext::jsonb)`,
-			metaItemIDs[start:end], metaJSONs[start:end],
-		)
-	}
-	return nil
 }
 
 func queueBulkCatalogOrderings(pgBatch *pgx.Batch, orderings []bulkCatalogOrdering) {
@@ -778,9 +766,7 @@ func (r *PGRepository) pipelinePostItemWritesTx(
 	insertedByKey map[string]bool,
 ) (map[versionCacheKey]int64, error) {
 	pgBatch := &pgx.Batch{}
-	if err := queueBulkItemExternalIDs(pgBatch, extByItem); err != nil {
-		return nil, err
-	}
+	queueBulkItemExternalIDs(pgBatch, extByItem)
 	queueBulkCatalogOrderings(pgBatch, orderings)
 
 	if len(entries) == 0 {
@@ -993,89 +979,189 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 	return assetIDByPath, revByPath, existingAssetIDs, nil
 }
 
-func queueBulkPlayableSegments(pgBatch *pgx.Batch, segments []bulkPlayableSegment) {
-	for start := 0; start < len(segments); start += maxBulkUnnestRows {
-		chunk := segments[start:min(start+maxBulkUnnestRows, len(segments))]
-		n := len(chunk)
-		segVerIDs := make([]int64, n)
-		segParts := make([]int, n)
-		segAssetIDs := make([]int64, n)
-		segStarts := make([]int64, n)
-		segEnds := make([]int64, n)
-		for i, sr := range chunk {
-			segVerIDs[i] = sr.VersionID
-			segParts[i] = sr.PartIndex
-			segAssetIDs[i] = sr.AssetID
-			segStarts[i] = sr.StartMS
-			segEnds[i] = sr.EndMS
-		}
-		pgBatch.Queue(`
-			INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
-			SELECT vid, pi, aid, sms, ems
-			FROM unnest($1::bigint[], $2::integer[], $3::bigint[], $4::bigint[], $5::bigint[]) AS u(vid, pi, aid, sms, ems)
-			ON CONFLICT (version_id, part_index) DO UPDATE SET
-				asset_id = EXCLUDED.asset_id,
-				start_ms = EXCLUDED.start_ms,
-				end_ms   = EXCLUDED.end_ms
-			WHERE playable_segments.asset_id IS DISTINCT FROM EXCLUDED.asset_id
-			   OR playable_segments.start_ms IS DISTINCT FROM EXCLUDED.start_ms
-			   OR playable_segments.end_ms   IS DISTINCT FROM EXCLUDED.end_ms`,
-			segVerIDs, segParts, segAssetIDs, segStarts, segEnds,
+const (
+	upsertPlayableSegmentRowSQL = `
+		INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (version_id, part_index) DO UPDATE SET
+			asset_id = EXCLUDED.asset_id,
+			start_ms = EXCLUDED.start_ms,
+			end_ms   = EXCLUDED.end_ms
+		WHERE playable_segments.asset_id IS DISTINCT FROM EXCLUDED.asset_id
+		   OR playable_segments.start_ms IS DISTINCT FROM EXCLUDED.start_ms
+		   OR playable_segments.end_ms   IS DISTINCT FROM EXCLUDED.end_ms`
+
+	mediaStreamColumnListSQL = `
+		asset_id, stream_index, kind, codec, profile, codec_level, bit_depth, chroma,
+		width, height, bitrate_bps, frame_rate, is_interlaced, color_space, color_transfer, dv_profile, dv_bl_compat_id,
+		channels, channel_layout, sample_rate, language, title,
+		is_default, is_forced, is_external, blob_key`
+
+	mediaStreamConflictUpdateSQL = `
+		ON CONFLICT (asset_id, stream_index) DO UPDATE SET
+			kind            = EXCLUDED.kind,
+			codec           = EXCLUDED.codec,
+			profile         = EXCLUDED.profile,
+			codec_level     = EXCLUDED.codec_level,
+			bit_depth       = EXCLUDED.bit_depth,
+			chroma          = EXCLUDED.chroma,
+			width           = EXCLUDED.width,
+			height          = EXCLUDED.height,
+			bitrate_bps     = EXCLUDED.bitrate_bps,
+			frame_rate      = EXCLUDED.frame_rate,
+			is_interlaced   = EXCLUDED.is_interlaced,
+			color_space     = EXCLUDED.color_space,
+			color_transfer  = EXCLUDED.color_transfer,
+			dv_profile      = EXCLUDED.dv_profile,
+			dv_bl_compat_id = EXCLUDED.dv_bl_compat_id,
+			channels        = EXCLUDED.channels,
+			channel_layout  = EXCLUDED.channel_layout,
+			sample_rate     = EXCLUDED.sample_rate,
+			language        = EXCLUDED.language,
+			title           = EXCLUDED.title,
+			is_default      = EXCLUDED.is_default,
+			is_forced       = EXCLUDED.is_forced,
+			is_external     = EXCLUDED.is_external,
+			blob_key        = EXCLUDED.blob_key`
+
+	upsertMediaStreamRowSQL = `INSERT INTO media_streams (` + mediaStreamColumnListSQL + `)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)` + mediaStreamConflictUpdateSQL
+
+	upsertContainerChapterRowSQL = `
+		INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+		VALUES ($1, 'chapter', $2, $3, $4, 'container')
+		ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+			end_ms = EXCLUDED.end_ms,
+			title  = EXCLUDED.title,
+			source = EXCLUDED.source`
+)
+
+var (
+	playableSegmentCopyCols = []string{"version_id", "part_index", "asset_id", "start_ms", "end_ms"}
+	mediaStreamCopyCols     = []string{
+		"asset_id", "stream_index", "kind", "codec", "profile", "codec_level", "bit_depth", "chroma",
+		"width", "height", "bitrate_bps", "frame_rate", "is_interlaced", "color_space", "color_transfer", "dv_profile", "dv_bl_compat_id",
+		"channels", "channel_layout", "sample_rate", "language", "title",
+		"is_default", "is_forced", "is_external", "blob_key",
+	}
+	containerChapterCopyCols = []string{"asset_id", "start_ms", "end_ms", "title"}
+)
+
+func copyUpsertPlayableSegmentsTx(ctx context.Context, tx pgx.Tx, segments []bulkPlayableSegment) error {
+	if len(segments) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS _goby_stage_segments (LIKE playable_segments) ON COMMIT DROP`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `TRUNCATE _goby_stage_segments`); err != nil {
+		return err
+	}
+	if _, err := tx.CopyFrom(ctx, pgx.Identifier{"_goby_stage_segments"}, playableSegmentCopyCols, pgx.CopyFromSlice(len(segments), func(i int) ([]any, error) {
+		s := segments[i]
+		return []any{s.VersionID, s.PartIndex, s.AssetID, s.StartMS, s.EndMS}, nil
+	})); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
+		SELECT version_id, part_index, asset_id, start_ms, end_ms
+		FROM _goby_stage_segments
+		ORDER BY version_id ASC, part_index ASC
+		ON CONFLICT (version_id, part_index) DO UPDATE SET
+			asset_id = EXCLUDED.asset_id,
+			start_ms = EXCLUDED.start_ms,
+			end_ms   = EXCLUDED.end_ms
+		WHERE playable_segments.asset_id IS DISTINCT FROM EXCLUDED.asset_id
+		   OR playable_segments.start_ms IS DISTINCT FROM EXCLUDED.start_ms
+		   OR playable_segments.end_ms   IS DISTINCT FROM EXCLUDED.end_ms`)
+	return err
+}
+
+func copyUpsertMediaStreamsTx(ctx context.Context, tx pgx.Tx, rows []bulkMediaStreamRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS _goby_stage_media_streams (LIKE media_streams) ON COMMIT DROP`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `TRUNCATE _goby_stage_media_streams`); err != nil {
+		return err
+	}
+	if _, err := tx.CopyFrom(ctx, pgx.Identifier{"_goby_stage_media_streams"}, mediaStreamCopyCols, pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) {
+		r := &rows[i]
+		return []any{
+			r.AssetID, r.StreamIndex, r.Kind, r.Codec, r.Profile, r.CodecLevel, r.BitDepth, r.Chroma,
+			r.Width, r.Height, r.BitrateBPS, r.FrameRate, r.IsInterlaced, r.ColorSpace, r.ColorTransfer, r.DVProfile, r.DVBLCompatID,
+			r.Channels, r.ChannelLayout, r.SampleRate, r.Language, r.Title,
+			r.IsDefault, r.IsForced, r.IsExternal, r.BlobKey,
+		}, nil
+	})); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO media_streams (`+mediaStreamColumnListSQL+`)
+		SELECT `+mediaStreamColumnListSQL+`
+		FROM _goby_stage_media_streams
+		ORDER BY asset_id ASC, stream_index ASC`+mediaStreamConflictUpdateSQL)
+	return err
+}
+
+func copyUpsertContainerChaptersTx(ctx context.Context, tx pgx.Tx, rows []bulkChapterRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
+		CREATE TEMP TABLE IF NOT EXISTS _goby_stage_chapters (
+			asset_id BIGINT NOT NULL,
+			start_ms BIGINT NOT NULL,
+			end_ms   BIGINT NOT NULL,
+			title    TEXT NOT NULL
+		) ON COMMIT DROP`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `TRUNCATE _goby_stage_chapters`); err != nil {
+		return err
+	}
+	if _, err := tx.CopyFrom(ctx, pgx.Identifier{"_goby_stage_chapters"}, containerChapterCopyCols, pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) {
+		r := rows[i]
+		return []any{r.AssetID, r.StartMS, r.EndMS, r.Title}, nil
+	})); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+		SELECT asset_id, 'chapter', start_ms, end_ms, title, 'container'
+		FROM _goby_stage_chapters
+		ORDER BY asset_id ASC, start_ms ASC
+		ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+			end_ms = EXCLUDED.end_ms,
+			title  = EXCLUDED.title,
+			source = EXCLUDED.source`)
+	return err
+}
+
+func queuePlayableSegmentRows(pgBatch *pgx.Batch, segments []bulkPlayableSegment) {
+	for _, s := range segments {
+		pgBatch.Queue(upsertPlayableSegmentRowSQL, s.VersionID, s.PartIndex, s.AssetID, s.StartMS, s.EndMS)
+	}
+}
+
+func queueMediaStreamRows(pgBatch *pgx.Batch, rows []bulkMediaStreamRow) {
+	for i := range rows {
+		r := &rows[i]
+		pgBatch.Queue(upsertMediaStreamRowSQL,
+			r.AssetID, r.StreamIndex, r.Kind, r.Codec, r.Profile, r.CodecLevel, r.BitDepth, r.Chroma,
+			r.Width, r.Height, r.BitrateBPS, r.FrameRate, r.IsInterlaced, r.ColorSpace, r.ColorTransfer, r.DVProfile, r.DVBLCompatID,
+			r.Channels, r.ChannelLayout, r.SampleRate, r.Language, r.Title,
+			r.IsDefault, r.IsForced, r.IsExternal, r.BlobKey,
 		)
 	}
 }
 
-const bulkInsertMediaStreamsSQL = `
-	INSERT INTO media_streams (
-		asset_id, stream_index, kind, codec, profile, codec_level, bit_depth, chroma,
-		width, height, bitrate_bps, frame_rate, is_interlaced, color_space, color_transfer, dv_profile, dv_bl_compat_id,
-		channels, channel_layout, sample_rate, language, title,
-		is_default, is_forced, is_external, blob_key
-	)
-	SELECT aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, dvbc, ch, cl, sr, lang, ttl, def, frc, ext, bk
-	FROM unnest(
-		$1::bigint[], $2::integer[], $3::text[], $4::text[], $5::text[],
-		$6::integer[], $7::smallint[], $8::text[], $9::integer[], $10::integer[],
-		$11::bigint[], $12::real[], $13::boolean[], $14::text[], $15::text[],
-		$16::smallint[], $17::smallint[], $18::smallint[], $19::text[], $20::integer[], $21::text[],
-		$22::text[], $23::boolean[], $24::boolean[], $25::boolean[], $26::text[]
-	) AS u(aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, dvbc, ch, cl, sr, lang, ttl, def, frc, ext, bk)
-	ON CONFLICT (asset_id, stream_index) DO UPDATE SET
-		kind            = EXCLUDED.kind,
-		codec           = EXCLUDED.codec,
-		profile         = EXCLUDED.profile,
-		codec_level     = EXCLUDED.codec_level,
-		bit_depth       = EXCLUDED.bit_depth,
-		chroma          = EXCLUDED.chroma,
-		width           = EXCLUDED.width,
-		height          = EXCLUDED.height,
-		bitrate_bps     = EXCLUDED.bitrate_bps,
-		frame_rate      = EXCLUDED.frame_rate,
-		is_interlaced   = EXCLUDED.is_interlaced,
-		color_space     = EXCLUDED.color_space,
-		color_transfer  = EXCLUDED.color_transfer,
-		dv_profile      = EXCLUDED.dv_profile,
-		dv_bl_compat_id = EXCLUDED.dv_bl_compat_id,
-		channels        = EXCLUDED.channels,
-		channel_layout  = EXCLUDED.channel_layout,
-		sample_rate     = EXCLUDED.sample_rate,
-		language        = EXCLUDED.language,
-		title           = EXCLUDED.title,
-		is_default      = EXCLUDED.is_default,
-		is_forced       = EXCLUDED.is_forced,
-		is_external     = EXCLUDED.is_external,
-		blob_key        = EXCLUDED.blob_key`
-
-func queueBulkMediaStreams(pgBatch *pgx.Batch, cols bulkMediaStreamColumns) {
-	for start := 0; start < len(cols.assetIDs); start += maxBulkUnnestRows {
-		end := min(start+maxBulkUnnestRows, len(cols.assetIDs))
-		pgBatch.Queue(bulkInsertMediaStreamsSQL,
-			cols.assetIDs[start:end], cols.indices[start:end], cols.kinds[start:end], cols.codecs[start:end], cols.profiles[start:end],
-			cols.codecLevels[start:end], cols.bitDepths[start:end], cols.chromas[start:end], cols.widths[start:end], cols.heights[start:end],
-			cols.bitrates[start:end], cols.frameRates[start:end], cols.interlaced[start:end], cols.colorSpaces[start:end], cols.colorTransfers[start:end],
-			cols.dvProfiles[start:end], cols.dvBLCompatIDs[start:end], cols.channels[start:end], cols.channelLayouts[start:end], cols.sampleRates[start:end], cols.languages[start:end],
-			cols.titles[start:end], cols.isDefaults[start:end], cols.isForced[start:end], cols.isExternal[start:end], cols.blobKeys[start:end],
-		)
+func queueContainerChapterRows(pgBatch *pgx.Batch, rows []bulkChapterRow) {
+	for _, r := range rows {
+		pgBatch.Queue(upsertContainerChapterRowSQL, r.AssetID, r.StartMS, r.EndMS, r.Title)
 	}
 }
 
@@ -1091,24 +1177,6 @@ func execPGXBatchTx(ctx context.Context, tx pgx.Tx, pgBatch *pgx.Batch) error {
 		}
 	}
 	return br.Close()
-}
-
-const bulkUpsertContainerChaptersSQL = `
-	INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
-	SELECT aid, 'chapter', sms, ems, ttl, 'container'
-	FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::text[]) AS u(aid, sms, ems, ttl)
-	ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
-		end_ms = EXCLUDED.end_ms,
-		title  = EXCLUDED.title,
-		source = EXCLUDED.source`
-
-func queueBulkContainerChapters(pgBatch *pgx.Batch, chapCols bulkChapterColumns) {
-	for start := 0; start < len(chapCols.assetIDs); start += maxBulkUnnestRows {
-		end := min(start+maxBulkUnnestRows, len(chapCols.assetIDs))
-		pgBatch.Queue(bulkUpsertContainerChaptersSQL,
-			chapCols.assetIDs[start:end], chapCols.startMS[start:end], chapCols.endMS[start:end], chapCols.titles[start:end],
-		)
-	}
 }
 
 func queueBulkIDSlice(pgBatch *pgx.Batch, sql string, ids []int64) {

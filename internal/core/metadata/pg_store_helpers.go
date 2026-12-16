@@ -12,18 +12,21 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
-type pgQuerier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+type pgBatchSender interface {
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
 }
 
-func (r *PGRepository) loadEntities(ctx context.Context, itemIDs []int64) (map[int64][]metacodec.EntityRef, error) {
-	return loadEntitiesFrom(ctx, r.pool, itemIDs)
-}
-
-func loadEntitiesFrom(ctx context.Context, q pgQuerier, itemIDs []int64) (map[int64][]metacodec.EntityRef, error) {
-	rows, err := q.Query(ctx, `
+func queueMetadataRelationsBatch(batch *pgx.Batch, itemIDs []int64) {
+	batch.Queue(`
+		SELECT item_id, provider, ext_id
+		FROM catalog_item_external_ids
+		WHERE item_id = ANY($1::bigint[])
+		ORDER BY item_id ASC, provider ASC
+	`, itemIDs)
+	batch.Queue(`
 		SELECT
 			ie.item_id,
 			e.kind,
@@ -33,62 +36,130 @@ func loadEntitiesFrom(ctx context.Context, q pgQuerier, itemIDs []int64) (map[in
 			ie.sort_order
 		FROM item_entities ie
 		JOIN entities e ON e.id = ie.entity_id
-		WHERE ie.item_id = ANY($1)
+		WHERE ie.item_id = ANY($1::bigint[])
 		ORDER BY ie.item_id ASC, ie.sort_order ASC, e.id ASC
 	`, itemIDs)
-	if err != nil {
-		return nil, fmt.Errorf("metadata: load item_entities: %w", err)
-	}
-	defer rows.Close()
+	batch.Queue(`
+		SELECT item_id, scheme, group_num, item_num
+		FROM catalog_orderings
+		WHERE item_id = ANY($1::bigint[])
+		ORDER BY item_id ASC, scheme ASC
+	`, itemIDs)
+}
 
-	res := make(map[int64][]metacodec.EntityRef, len(itemIDs))
-	for rows.Next() {
+func readMetadataRelationsBatch(br pgx.BatchResults, items []StoredMetadata) error {
+	if len(items) == 0 {
+		return nil
+	}
+	idxByID := make(map[int64]int, len(items))
+	for i := range items {
+		idxByID[items[i].ItemID] = i
+	}
+
+	extRows, err := br.Query()
+	if err != nil {
+		return fmt.Errorf("metadata: load catalog_item_external_ids: %w", err)
+	}
+	for extRows.Next() {
+		var (
+			itemID   int64
+			provider string
+			extID    string
+		)
+		if err := extRows.Scan(&itemID, &provider, &extID); err != nil {
+			extRows.Close()
+			return fmt.Errorf("metadata: scan catalog_item_external_id: %w", err)
+		}
+		if provider == "" || extID == "" {
+			continue
+		}
+		if idx, ok := idxByID[itemID]; ok {
+			if items[idx].Canonical.ExternalIDs == nil {
+				items[idx].Canonical.ExternalIDs = make(map[string]string, 4)
+			}
+			items[idx].Canonical.ExternalIDs[provider] = extID
+		}
+	}
+	extRows.Close()
+	if err := extRows.Err(); err != nil {
+		return fmt.Errorf("metadata: iterate catalog_item_external_ids: %w", err)
+	}
+
+	entRows, err := br.Query()
+	if err != nil {
+		return fmt.Errorf("metadata: load item_entities: %w", err)
+	}
+	for entRows.Next() {
 		var (
 			itemID int64
 			ref    metacodec.EntityRef
 		)
-		if err := rows.Scan(&itemID, &ref.Kind, &ref.Name, &ref.Role, &ref.Character, &ref.SortOrder); err != nil {
-			return nil, fmt.Errorf("metadata: scan item_entity: %w", err)
+		if err := entRows.Scan(&itemID, &ref.Kind, &ref.Name, &ref.Role, &ref.Character, &ref.SortOrder); err != nil {
+			entRows.Close()
+			return fmt.Errorf("metadata: scan item_entity: %w", err)
 		}
-		res[itemID] = append(res[itemID], ref)
+		if idx, ok := idxByID[itemID]; ok {
+			items[idx].Canonical.Entities = append(items[idx].Canonical.Entities, ref)
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("metadata: iterate item_entities: %w", err)
+	entRows.Close()
+	if err := entRows.Err(); err != nil {
+		return fmt.Errorf("metadata: iterate item_entities: %w", err)
 	}
-	return res, nil
-}
 
-func (r *PGRepository) loadOrderings(ctx context.Context, itemIDs []int64) (map[int64][]metacodec.Ordering, error) {
-	return loadOrderingsFrom(ctx, r.pool, itemIDs)
-}
-
-func loadOrderingsFrom(ctx context.Context, q pgQuerier, itemIDs []int64) (map[int64][]metacodec.Ordering, error) {
-	rows, err := q.Query(ctx, `
-		SELECT item_id, scheme, group_num, item_num
-		FROM catalog_orderings
-		WHERE item_id = ANY($1)
-		ORDER BY item_id ASC, scheme ASC
-	`, itemIDs)
+	ordRows, err := br.Query()
 	if err != nil {
-		return nil, fmt.Errorf("metadata: load catalog_orderings: %w", err)
+		return fmt.Errorf("metadata: load catalog_orderings: %w", err)
 	}
-	defer rows.Close()
-
-	res := make(map[int64][]metacodec.Ordering, len(itemIDs))
-	for rows.Next() {
+	for ordRows.Next() {
 		var (
 			itemID int64
 			ord    metacodec.Ordering
 		)
-		if err := rows.Scan(&itemID, &ord.Scheme, &ord.GroupNum, &ord.ItemNum); err != nil {
-			return nil, fmt.Errorf("metadata: scan catalog_ordering: %w", err)
+		if err := ordRows.Scan(&itemID, &ord.Scheme, &ord.GroupNum, &ord.ItemNum); err != nil {
+			ordRows.Close()
+			return fmt.Errorf("metadata: scan catalog_ordering: %w", err)
 		}
-		res[itemID] = append(res[itemID], ord)
+		if idx, ok := idxByID[itemID]; ok {
+			items[idx].Canonical.Orderings = append(items[idx].Canonical.Orderings, ord)
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("metadata: iterate catalog_orderings: %w", err)
+	ordRows.Close()
+	if err := ordRows.Err(); err != nil {
+		return fmt.Errorf("metadata: iterate catalog_orderings: %w", err)
 	}
-	return res, nil
+	return nil
+}
+
+func hydrateMetadataRelations(ctx context.Context, sender pgBatchSender, items []StoredMetadata, itemIDs []int64) error {
+	if len(items) == 0 || len(itemIDs) == 0 {
+		return nil
+	}
+	batch := &pgx.Batch{}
+	queueMetadataRelationsBatch(batch, itemIDs)
+	br := sender.SendBatch(ctx, batch)
+	defer func() { _ = br.Close() }()
+	return readMetadataRelationsBatch(br, items)
+}
+
+// projectTaxonomyColumns normalizes canonical taxonomy slices into the indexed
+// catalog_items.(studio_names, genres, tags) array columns in one place so zero-join
+// RBAC and browse filters never drift from canonical metadata.
+func projectTaxonomyColumns(doc *metacodec.CanonicalMetadata) (studios, genres, tags []string) {
+	studios = nonNilStringSlice(doc.Studios)
+	genres = pg.NormalizeLowerTags(doc.Genres)
+	tags = pg.NormalizeLowerTags(doc.Tags)
+	if len(genres) > 0 {
+		doc.Genres = genres
+	} else {
+		doc.Genres = nil
+	}
+	if len(tags) > 0 {
+		doc.Tags = tags
+	} else {
+		doc.Tags = nil
+	}
+	return studios, genres, tags
 }
 
 type preparedEntity struct {
@@ -380,7 +451,6 @@ func scanStoredMetadataRow(row rowScanner) (StoredMetadata, error) {
 		studios         []string
 		genres          []string
 		tags            []string
-		extRaw          []byte
 		ratingsRaw      []byte
 		artworkRaw      []byte
 		extraRaw        []byte
@@ -405,7 +475,6 @@ func scanStoredMetadataRow(row rowScanner) (StoredMetadata, error) {
 		&studios,
 		&genres,
 		&tags,
-		&extRaw,
 		&ratingsRaw,
 		&artworkRaw,
 		&extraRaw,
@@ -436,15 +505,6 @@ func scanStoredMetadataRow(row rowScanner) (StoredMetadata, error) {
 	}
 	if len(tags) > 0 {
 		stored.Canonical.Tags = tags
-	}
-	if len(extRaw) > 0 {
-		var m map[string]string
-		if err := json.Unmarshal(extRaw, &m); err != nil {
-			return StoredMetadata{}, fmt.Errorf("unmarshal external_ids: %w", err)
-		}
-		if len(m) > 0 {
-			stored.Canonical.ExternalIDs = m
-		}
 	}
 	if len(ratingsRaw) > 0 {
 		var m map[string]float64

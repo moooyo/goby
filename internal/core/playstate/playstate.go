@@ -161,32 +161,39 @@ type userOpKey struct {
 	opID   string
 }
 
-type criticalRing struct {
-	buf  []userItemKey
-	cap  int
-	head int
+// ringBuf is a fixed-capacity FIFO ring buffer. Unlike slice reslicing
+// (buf = buf[1:]), it never leaks backing-array capacity across steady-state evictions.
+type ringBuf[T any] struct {
+	buf     []T
+	cap     int
+	initCap int
+	head    int
 }
 
-func newCriticalRing(capacity int) criticalRing {
+func newRingBuf[T any](capacity, initCap int) ringBuf[T] {
 	if capacity < 1 {
 		capacity = 1
 	}
-	return criticalRing{cap: capacity}
+	if initCap < 1 {
+		initCap = 16
+	}
+	return ringBuf[T]{cap: capacity, initCap: initCap}
 }
 
-func (r *criticalRing) push(k userItemKey) (evicted userItemKey, didEvict bool) {
+func (r *ringBuf[T]) push(v T) (evicted T, didEvict bool) {
 	if len(r.buf) < r.cap {
 		if len(r.buf) == cap(r.buf) {
-			nextCap := min(max(cap(r.buf)*2, 16), r.cap)
-			grown := make([]userItemKey, len(r.buf), nextCap)
+			nextCap := min(max(cap(r.buf)*2, r.initCap), r.cap)
+			grown := make([]T, len(r.buf), nextCap)
 			copy(grown, r.buf)
 			r.buf = grown
 		}
-		r.buf = append(r.buf, k)
-		return userItemKey{}, false
+		r.buf = append(r.buf, v)
+		var zero T
+		return zero, false
 	}
 	evicted = r.buf[r.head]
-	r.buf[r.head] = k
+	r.buf[r.head] = v
 	r.head++
 	if r.head == r.cap {
 		r.head = 0
@@ -203,16 +210,26 @@ type activeShard struct {
 	mu              sync.RWMutex
 	active          map[int64]ActiveStream
 	userActive      map[int64]map[int64]struct{}
-	createOps       map[userOpKey]int64         // (userID, createOpID) -> playbackID
-	activeOwners    map[userItemKey]int64       // (userID, itemID) -> latest presenting playbackID
-	ownerVersions   map[userItemKey]int64       // (userID, itemID) -> monotonic local version
+	createOps       map[userOpKey]int64 // (userID, createOpID) -> playbackID
+	activeOwners    map[userItemKey]int64 // (userID, itemID) -> latest presenting playbackID
+	ownerVersions   map[userItemKey]int64 // (userID, itemID) -> monotonic local version
 	pendingProgress map[userItemKey]ProgressDelta
 	lastCritical    map[userItemKey]int64
-	criticalRing    criticalRing
-	terminalOps     map[userOpKey]int64         // (userID, terminalOpID) -> playbackID
+	criticalRing    ringBuf[userItemKey]
+	terminalOps     map[userOpKey]int64 // (userID, terminalOpID) -> playbackID
+}
+
+func (sh *activeShard) setActiveOwnerLocked(key userItemKey, playbackID int64) {
+	if sh.activeOwners == nil {
+		sh.activeOwners = make(map[userItemKey]int64)
+	}
+	sh.activeOwners[key] = playbackID
 }
 
 func (sh *activeShard) recordCriticalLocked(key userItemKey, ts int64) {
+	if sh.lastCritical == nil {
+		sh.lastCritical = make(map[userItemKey]int64)
+	}
 	if _, exists := sh.lastCritical[key]; !exists {
 		if oldKey, evicted := sh.criticalRing.push(key); evicted {
 			delete(sh.lastCritical, oldKey)
@@ -224,44 +241,8 @@ func (sh *activeShard) recordCriticalLocked(key userItemKey, ts int64) {
 type pidShard struct {
 	mu           sync.RWMutex
 	users        map[int64]int64           // playbackID -> userID
-	terminalRing terminalRing              // bounded FIFO ring of terminal playbackIDs
+	terminalRing ringBuf[int64]            // bounded FIFO ring of terminal playbackIDs
 	terminalSet  map[int64]TerminalReceipt // playbackID -> terminal receipt
-}
-
-// terminalRing is a fixed-capacity FIFO ring buffer of tracked terminal
-// playback IDs. Unlike slice reslicing (buf = buf[1:]), it never leaks
-// backing-array capacity across steady-state evictions.
-type terminalRing struct {
-	buf  []int64
-	cap  int
-	head int
-}
-
-func newTerminalRing(capacity int) terminalRing {
-	if capacity < 1 {
-		capacity = 1
-	}
-	return terminalRing{cap: capacity}
-}
-
-func (r *terminalRing) push(id int64) (evicted int64, didEvict bool) {
-	if len(r.buf) < r.cap {
-		if len(r.buf) == cap(r.buf) {
-			nextCap := min(max(cap(r.buf)*2, 64), r.cap)
-			grown := make([]int64, len(r.buf), nextCap)
-			copy(grown, r.buf)
-			r.buf = grown
-		}
-		r.buf = append(r.buf, id)
-		return 0, false
-	}
-	evicted = r.buf[r.head]
-	r.buf[r.head] = id
-	r.head++
-	if r.head == r.cap {
-		r.head = 0
-	}
-	return evicted, true
 }
 
 // Service coordinates single-instance in-memory active playback streams,
@@ -308,22 +289,8 @@ func NewService(store Store, cfg Config) *Service {
 		overlay: newLiveOverlay(cfg.MaxCachedUsers, cfg.OverlayTTL, cfg.Now),
 	}
 	for i := range s.activeShards {
-		s.activeShards[i] = activeShard{
-			active:          make(map[int64]ActiveStream),
-			userActive:      make(map[int64]map[int64]struct{}),
-			createOps:       make(map[userOpKey]int64),
-			activeOwners:    make(map[userItemKey]int64),
-			ownerVersions:   make(map[userItemKey]int64),
-			pendingProgress: make(map[userItemKey]ProgressDelta),
-			lastCritical:    make(map[userItemKey]int64),
-			criticalRing:    newCriticalRing(maxLastCriticalPerShard),
-			terminalOps:     make(map[userOpKey]int64),
-		}
-		s.pidShards[i] = pidShard{
-			users:        make(map[int64]int64),
-			terminalRing: newTerminalRing(maxTerminalPerShard),
-			terminalSet:  make(map[int64]TerminalReceipt),
-		}
+		s.activeShards[i].criticalRing = newRingBuf[userItemKey](maxLastCriticalPerShard, 16)
+		s.pidShards[i].terminalRing = newRingBuf[int64](maxTerminalPerShard, 64)
 	}
 	return s
 }
@@ -673,6 +640,9 @@ func (s *Service) AdmitPlayback(_ context.Context, req AdmitPlaybackRequest) (Ad
 		s.putActiveEntryLocked(sh, playbackID, stream)
 		liveChanged = true
 		if req.CreateOpID != "" {
+			if sh.createOps == nil {
+				sh.createOps = make(map[userOpKey]int64)
+			}
 			sh.createOps[userOpKey{userID: req.UserID, opID: req.CreateOpID}] = playbackID
 		}
 		sh.mu.Unlock()
@@ -740,7 +710,7 @@ func (s *Service) ConfirmPlaybackPresented(_ context.Context, req ConfirmPresent
 	uiKey := userItemKey{userID: req.UserID, itemID: req.ItemID}
 	if !cur.Presented || sh.activeOwners[uiKey] != req.PlaybackID {
 		cur.OwnerVersion = s.nextOwnerVersionLocked(sh, uiKey)
-		sh.activeOwners[uiKey] = req.PlaybackID
+		sh.setActiveOwnerLocked(uiKey, req.PlaybackID)
 		liveChanged = true
 	}
 	cur.Presented = true
@@ -818,7 +788,7 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 					} else {
 						uiKey := userItemKey{userID: req.UserID, itemID: req.ItemID}
 						restored.OwnerVersion = s.nextOwnerVersionLocked(sh, uiKey)
-						sh.activeOwners[uiKey] = req.PlaybackID
+						sh.setActiveOwnerLocked(uiKey, req.PlaybackID)
 						s.setActiveLocked(sh, req.PlaybackID, restored)
 						cur = restored
 						exists = true
@@ -881,9 +851,9 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 	if newlyPresented {
 		cur.Presented = true
 		cur.OwnerVersion = s.nextOwnerVersionLocked(sh, uiKey)
-		sh.activeOwners[uiKey] = req.PlaybackID
+		sh.setActiveOwnerLocked(uiKey, req.PlaybackID)
 	} else if cur.Presented && sh.activeOwners[uiKey] == 0 {
-		sh.activeOwners[uiKey] = req.PlaybackID
+		sh.setActiveOwnerLocked(uiKey, req.PlaybackID)
 	}
 	activeOwner := sh.activeOwners[uiKey]
 	superseded := cur.Presented && activeOwner > 0 && activeOwner != req.PlaybackID
@@ -1457,6 +1427,9 @@ func (s *Service) enqueueProgressDelta(delta ProgressDelta) bool {
 		sh.mu.Unlock()
 		return false
 	}
+	if sh.pendingProgress == nil {
+		sh.pendingProgress = make(map[userItemKey]ProgressDelta)
+	}
 	sh.pendingProgress[uiKey] = delta
 	sh.mu.Unlock()
 	return true
@@ -1496,6 +1469,9 @@ func (s *Service) requeueProgress(deltas []ProgressDelta) {
 				continue
 			}
 		}
+		if sh.pendingProgress == nil {
+			sh.pendingProgress = make(map[userItemKey]ProgressDelta)
+		}
 		sh.pendingProgress[k] = d
 		sh.mu.Unlock()
 	}
@@ -1507,6 +1483,9 @@ func (s *Service) recordTerminalReceipt(rec TerminalReceipt) {
 
 	psh := s.pidShardForPlayback(rec.PlaybackID)
 	psh.mu.Lock()
+	if psh.terminalSet == nil {
+		psh.terminalSet = make(map[int64]TerminalReceipt)
+	}
 	if _, exists := psh.terminalSet[rec.PlaybackID]; !exists {
 		if oldest, evicted := psh.terminalRing.push(rec.PlaybackID); evicted {
 			if oldRec, ok := psh.terminalSet[oldest]; ok {
@@ -1524,6 +1503,9 @@ func (s *Service) recordTerminalReceipt(rec TerminalReceipt) {
 	if rec.TerminalOpID != "" {
 		sh := s.activeShardForUser(rec.UserID)
 		sh.mu.Lock()
+		if sh.terminalOps == nil {
+			sh.terminalOps = make(map[userOpKey]int64)
+		}
 		sh.terminalOps[userOpKey{userID: rec.UserID, opID: rec.TerminalOpID}] = rec.PlaybackID
 		sh.mu.Unlock()
 	}
@@ -1561,6 +1543,9 @@ func (s *Service) terminalOpsCount() int {
 
 func (s *Service) nextOwnerVersionLocked(sh *activeShard, key userItemKey) int64 {
 	v := max(sh.ownerVersions[key]+1, s.ownerSeq.Add(1))
+	if sh.ownerVersions == nil {
+		sh.ownerVersions = make(map[userItemKey]int64)
+	}
 	sh.ownerVersions[key] = v
 	return v
 }
@@ -1574,6 +1559,9 @@ func (s *Service) claimPlaybackIDLocked(playbackID, userID int64) (int64, bool) 
 	if existingUID, exists := psh.users[playbackID]; exists && existingUID != userID {
 		psh.mu.Unlock()
 		return existingUID, false
+	}
+	if psh.users == nil {
+		psh.users = make(map[int64]int64)
 	}
 	psh.users[playbackID] = userID
 	psh.mu.Unlock()
@@ -1589,8 +1577,14 @@ func (s *Service) putActiveEntryLocked(sh *activeShard, playbackID int64, stream
 			}
 		}
 	}
+	if sh.active == nil {
+		sh.active = make(map[int64]ActiveStream)
+	}
 	sh.active[playbackID] = stream
 	if stream.UserID > 0 {
+		if sh.userActive == nil {
+			sh.userActive = make(map[int64]map[int64]struct{})
+		}
 		set := sh.userActive[stream.UserID]
 		if set == nil {
 			set = make(map[int64]struct{})
@@ -1605,6 +1599,9 @@ func (s *Service) setActiveLocked(sh *activeShard, playbackID int64, stream Acti
 	if stream.UserID > 0 {
 		psh := s.pidShardForPlayback(playbackID)
 		psh.mu.Lock()
+		if psh.users == nil {
+			psh.users = make(map[int64]int64)
+		}
 		psh.users[playbackID] = stream.UserID
 		psh.mu.Unlock()
 	}

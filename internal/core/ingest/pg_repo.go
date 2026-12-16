@@ -1021,15 +1021,15 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 					EndMS:     epSlices[i].EndMS,
 				}
 			}
-			queueBulkPlayableSegments(writeBatch, bulkSegs)
+			queuePlayableSegmentRows(writeBatch, bulkSegs)
 		}
 
 		queueBulkDeleteMediaStreams(writeBatch, singleAsset)
-		queueBulkMediaStreams(writeBatch, buildProbedMediaStreamColumns(assetID, facts.Streams, externalStreams))
+		queueMediaStreamRows(writeBatch, buildProbedMediaStreamRows(assetID, facts.Streams, externalStreams))
 
 		if len(facts.Chapters) > 0 {
 			queueBulkDeleteContainerChapters(writeBatch, singleAsset)
-			queueBulkContainerChapters(writeBatch, buildBulkChapterColumnsForAsset(assetID, facts.Chapters))
+			queueContainerChapterRows(writeBatch, buildBulkChapterRowsForAsset(assetID, facts.Chapters))
 		}
 
 		pg.QueueRefreshVersionSummariesByAssetIDs(writeBatch, singleAsset)

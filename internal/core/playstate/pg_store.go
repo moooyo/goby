@@ -79,6 +79,12 @@ const (
 			END,
 			updated_at = now()`
 
+	pgProgressFenceNotTerminatedSQL = `NOT (EXCLUDED.active_playback_id > 0 AND user_item_state.last_playback_id = EXCLUDED.active_playback_id)`
+	pgProgressCanSwitchActiveSQL    = `(user_item_state.active_playback_id = 0 OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now()))`
+	pgProgressCanClaimActiveSQL     = `(user_item_state.active_playback_id = EXCLUDED.active_playback_id OR ` + pgProgressCanSwitchActiveSQL + `)`
+	pgProgressUnfencedNewerSQL      = `(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL OR EXCLUDED.position_updated_at IS NULL OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at)`
+	pgProgressCanUpdatePosSQL       = `((EXCLUDED.active_playback_id > 0 AND ` + pgProgressCanClaimActiveSQL + `) OR (EXCLUDED.active_playback_id = 0 AND ` + pgProgressUnfencedNewerSQL + `))`
+
 	// pgUpsertProgressBatchSQL persists coalesced heartbeat progress deltas in
 	// canonical (user_id, item_id) order, fenced by active_playback_id / last_playback_id
 	// so delayed flushes from an already-stopped playback never overwrite newer state.
@@ -95,102 +101,34 @@ const (
 		JOIN catalog_items ci ON ci.id = u.item_id AND ci.deleted_at IS NULL
 		ON CONFLICT (user_id, item_id) DO UPDATE SET
 			position_ms = CASE
-				WHEN EXCLUDED.active_playback_id > 0 AND user_item_state.last_playback_id = EXCLUDED.active_playback_id
-				THEN user_item_state.position_ms
-				WHEN EXCLUDED.active_playback_id > 0
-				  AND (
-					user_item_state.active_playback_id = EXCLUDED.active_playback_id
-					OR user_item_state.active_playback_id = 0
-					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now())
-				  )
-				THEN EXCLUDED.position_ms
-				WHEN EXCLUDED.active_playback_id = 0
-				  AND (
-					COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
-					OR EXCLUDED.position_updated_at IS NULL
-					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at
-				  )
+				WHEN ` + pgProgressCanUpdatePosSQL + `
 				THEN EXCLUDED.position_ms
 				ELSE user_item_state.position_ms
 			END,
 			active_playback_id = CASE
-				WHEN EXCLUDED.active_playback_id > 0 AND user_item_state.last_playback_id = EXCLUDED.active_playback_id
-				THEN user_item_state.active_playback_id
-				WHEN EXCLUDED.active_playback_id > 0
-				  AND (
-					user_item_state.active_playback_id = EXCLUDED.active_playback_id
-					OR user_item_state.active_playback_id = 0
-					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now())
-				  )
+				WHEN EXCLUDED.active_playback_id > 0 AND ` + pgProgressCanClaimActiveSQL + `
 				THEN EXCLUDED.active_playback_id
 				ELSE user_item_state.active_playback_id
 			END,
 			last_played_at = CASE
-				WHEN EXCLUDED.active_playback_id > 0 AND user_item_state.last_playback_id = EXCLUDED.active_playback_id
-				THEN user_item_state.last_played_at
 				WHEN EXCLUDED.last_played_at IS NULL THEN user_item_state.last_played_at
 				WHEN user_item_state.last_played_at IS NULL
-				  OR (
-					EXCLUDED.active_playback_id > 0
-					AND user_item_state.active_playback_id IS DISTINCT FROM EXCLUDED.active_playback_id
-					AND (
-						user_item_state.active_playback_id = 0
-						OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now())
-					)
-				  )
+				  OR (EXCLUDED.active_playback_id > 0 AND user_item_state.active_playback_id IS DISTINCT FROM EXCLUDED.active_playback_id AND ` + pgProgressCanSwitchActiveSQL + `)
 				  OR EXCLUDED.last_played_at - user_item_state.last_played_at >= interval '5 minutes'
 				THEN GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at)
 				ELSE user_item_state.last_played_at
 			END,
 			position_updated_at = CASE
-				WHEN EXCLUDED.active_playback_id > 0 AND user_item_state.last_playback_id = EXCLUDED.active_playback_id
-				THEN user_item_state.position_updated_at
 				WHEN EXCLUDED.position_updated_at IS NULL THEN user_item_state.position_updated_at
 				ELSE GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at)
 			END,
 			updated_at = now()
-		WHERE NOT (EXCLUDED.active_playback_id > 0 AND user_item_state.last_playback_id = EXCLUDED.active_playback_id)
+		WHERE ` + pgProgressFenceNotTerminatedSQL + `
 		  AND (
-			(
-				user_item_state.position_ms IS DISTINCT FROM EXCLUDED.position_ms
-				AND (
-					(
-						EXCLUDED.active_playback_id > 0
-						AND (
-							user_item_state.active_playback_id = EXCLUDED.active_playback_id
-							OR user_item_state.active_playback_id = 0
-							OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now())
-						)
-					)
-					OR (
-						EXCLUDED.active_playback_id = 0
-						AND (
-							COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
-							OR EXCLUDED.position_updated_at IS NULL
-							OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at
-						)
-					)
-				)
-			)
-			OR (
-				EXCLUDED.active_playback_id > 0
-				AND user_item_state.active_playback_id IS DISTINCT FROM EXCLUDED.active_playback_id
-				AND (
-					user_item_state.active_playback_id = 0
-					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now())
-				)
-			)
-			OR (
-				EXCLUDED.last_played_at IS NOT NULL
-				AND (
-					user_item_state.last_played_at IS NULL
-					OR EXCLUDED.last_played_at - user_item_state.last_played_at >= interval '5 minutes'
-				)
-			)
-			OR (
-				EXCLUDED.position_updated_at IS NOT NULL
-				AND (user_item_state.position_updated_at IS NULL OR EXCLUDED.position_updated_at > user_item_state.position_updated_at)
-			)
+			(user_item_state.position_ms IS DISTINCT FROM EXCLUDED.position_ms AND ` + pgProgressCanUpdatePosSQL + `)
+			OR (EXCLUDED.active_playback_id > 0 AND user_item_state.active_playback_id IS DISTINCT FROM EXCLUDED.active_playback_id AND ` + pgProgressCanSwitchActiveSQL + `)
+			OR (EXCLUDED.last_played_at IS NOT NULL AND (user_item_state.last_played_at IS NULL OR EXCLUDED.last_played_at - user_item_state.last_played_at >= interval '5 minutes'))
+			OR (EXCLUDED.position_updated_at IS NOT NULL AND (user_item_state.position_updated_at IS NULL OR EXCLUDED.position_updated_at > user_item_state.position_updated_at))
 		  )`
 
 	pgSetFavoriteStateSQL = `
@@ -393,188 +331,7 @@ const (
 		)
 		FROM ordered`
 
-	pgRefreshContainerRollupsSQL = `
-		WITH affected_containers AS (
-			SELECT DISTINCT
-				ancestors.container_id,
-				ci.kind AS container_kind,
-				ancestors.scheme
-			FROM (
-				SELECT co.parent_id AS container_id, co.scheme
-				FROM catalog_orderings co
-				WHERE co.item_id = ANY($2::bigint[])
-				  AND co.parent_id IS NOT NULL
-				UNION
-				SELECT co.series_id AS container_id, co.scheme
-				FROM catalog_orderings co
-				WHERE co.item_id = ANY($2::bigint[])
-				  AND co.series_id IS NOT NULL
-			) ancestors
-			JOIN catalog_items ci
-			  ON ci.id = ancestors.container_id
-			 AND ci.deleted_at IS NULL
-		),
-		container_children AS (
-			SELECT
-				ac.container_id,
-				ac.scheme,
-				child_co.item_id,
-				child_co.group_num,
-				child_co.item_num,
-				COALESCE(uis.watched, FALSE) AS watched,
-				uis.last_played_at
-			FROM affected_containers ac
-			CROSS JOIN LATERAL (
-				SELECT child_co.item_id, child_co.group_num, child_co.item_num
-				FROM catalog_orderings child_co
-				WHERE child_co.scheme = ac.scheme
-				  AND child_co.parent_id = ac.container_id
-				UNION ALL
-				SELECT child_co.item_id, child_co.group_num, child_co.item_num
-				FROM catalog_orderings child_co
-				WHERE child_co.scheme = ac.scheme
-				  AND child_co.series_id = ac.container_id
-				  AND (child_co.parent_id IS NULL OR child_co.parent_id <> ac.container_id)
-			) child_co
-			JOIN catalog_items child_ci
-			  ON child_ci.id = child_co.item_id
-			 AND child_ci.deleted_at IS NULL
-			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-			JOIN user_item_state uis
-			  ON uis.user_id = $1::bigint
-			 AND uis.item_id = child_co.item_id
-			WHERE uis.watched OR uis.last_played_at IS NOT NULL
-		),
-		agg AS (
-			SELECT
-				cc.container_id,
-				cc.scheme,
-				COUNT(*) FILTER (WHERE cc.watched)::integer AS watched_count,
-				MAX(cc.last_played_at) AS last_played_at
-			FROM container_children cc
-			GROUP BY cc.container_id, cc.scheme
-		),
-		top_watched AS (
-			SELECT DISTINCT ON (cc.container_id, cc.scheme)
-				cc.container_id,
-				cc.scheme,
-				cc.item_id AS last_watched_item_id,
-				cc.group_num AS last_watched_group_num,
-				cc.item_num AS last_watched_item_num,
-				cc.last_played_at AS last_watched_at
-			FROM container_children cc
-			WHERE cc.watched
-			ORDER BY
-				cc.container_id ASC,
-				cc.scheme ASC,
-				cc.last_played_at DESC NULLS LAST,
-				cc.group_num DESC,
-				cc.item_num DESC,
-				cc.item_id DESC
-		),
-		rollup AS (
-			SELECT
-				$1::bigint AS user_id,
-				ac.container_id,
-				ac.scheme,
-				ac.container_kind,
-				COALESCE(a.watched_count, 0)::integer AS watched_count,
-				a.last_played_at,
-				tw.last_watched_item_id,
-				tw.last_watched_group_num,
-				tw.last_watched_item_num,
-				tw.last_watched_at
-			FROM affected_containers ac
-			LEFT JOIN agg a
-			  ON a.container_id = ac.container_id
-			 AND a.scheme = ac.scheme
-			LEFT JOIN top_watched tw
-			  ON tw.container_id = ac.container_id
-			 AND tw.scheme = ac.scheme
-		),
-		prune_empty AS (
-			DELETE FROM user_container_state ucs
-			USING rollup r
-			WHERE ucs.user_id = r.user_id
-			  AND ucs.container_id = r.container_id
-			  AND ucs.scheme = r.scheme
-			  AND r.watched_count = 0
-			  AND r.last_played_at IS NULL
-		)
-		INSERT INTO user_container_state (
-			user_id, container_id, scheme, container_kind,
-			watched_count, last_played_at,
-			last_watched_item_id, last_watched_group_num, last_watched_item_num, last_watched_at,
-			updated_at
-		)
-		SELECT
-			user_id, container_id, scheme, container_kind,
-			watched_count, last_played_at,
-			last_watched_item_id, last_watched_group_num, last_watched_item_num, last_watched_at,
-			now()
-		FROM rollup
-		WHERE watched_count > 0 OR last_played_at IS NOT NULL
-		ORDER BY user_id ASC, container_id ASC, scheme ASC
-		ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET
-			container_kind         = EXCLUDED.container_kind,
-			watched_count          = EXCLUDED.watched_count,
-			last_played_at         = EXCLUDED.last_played_at,
-			last_watched_item_id   = EXCLUDED.last_watched_item_id,
-			last_watched_group_num = EXCLUDED.last_watched_group_num,
-			last_watched_item_num  = EXCLUDED.last_watched_item_num,
-			last_watched_at        = EXCLUDED.last_watched_at,
-			updated_at             = now()
-		WHERE user_container_state.container_kind         IS DISTINCT FROM EXCLUDED.container_kind
-		   OR user_container_state.watched_count          IS DISTINCT FROM EXCLUDED.watched_count
-		   OR user_container_state.last_played_at         IS DISTINCT FROM EXCLUDED.last_played_at
-		   OR user_container_state.last_watched_item_id   IS DISTINCT FROM EXCLUDED.last_watched_item_id
-		   OR user_container_state.last_watched_group_num IS DISTINCT FROM EXCLUDED.last_watched_group_num
-		   OR user_container_state.last_watched_item_num  IS DISTINCT FROM EXCLUDED.last_watched_item_num
-		   OR user_container_state.last_watched_at        IS DISTINCT FROM EXCLUDED.last_watched_at`
-
-	pgLockContainerRollupsByIDsSQL = `
-		WITH ordered AS MATERIALIZED (
-			SELECT DISTINCT container_id
-			FROM unnest($2::bigint[]) AS container_id
-			WHERE container_id > 0
-			ORDER BY container_id ASC
-		)
-		SELECT pg_advisory_xact_lock(
-			hashtextextended('goby_ucs:' || $1::bigint::text || ':' || container_id::text, 0)
-		)
-		FROM ordered`
-
-	pgRefreshContainerRollupsByIDsSQL = `
-		WITH target_ids AS (
-			SELECT DISTINCT cid AS container_id
-			FROM unnest($2::bigint[]) AS cid
-			WHERE cid > 0
-		),
-		affected_containers AS (
-			SELECT DISTINCT
-				schemes.container_id,
-				ci.kind AS container_kind,
-				schemes.scheme
-			FROM (
-				SELECT ucs.container_id, ucs.scheme
-				FROM user_container_state ucs
-				JOIN target_ids t ON t.container_id = ucs.container_id
-				WHERE ucs.user_id = $1::bigint
-				UNION
-				SELECT co.parent_id AS container_id, co.scheme
-				FROM catalog_orderings co
-				JOIN target_ids t ON t.container_id = co.parent_id
-				WHERE co.parent_id IS NOT NULL
-				UNION
-				SELECT co.series_id AS container_id, co.scheme
-				FROM catalog_orderings co
-				JOIN target_ids t ON t.container_id = co.series_id
-				WHERE co.series_id IS NOT NULL
-			) schemes
-			LEFT JOIN catalog_items ci
-			  ON ci.id = schemes.container_id
-			 AND ci.deleted_at IS NULL
-		),
+	pgContainerRollupBodySQL = `,
 		container_children AS (
 			SELECT
 				ac.container_id,
@@ -696,6 +453,72 @@ const (
 		   OR user_container_state.last_watched_group_num IS DISTINCT FROM EXCLUDED.last_watched_group_num
 		   OR user_container_state.last_watched_item_num  IS DISTINCT FROM EXCLUDED.last_watched_item_num
 		   OR user_container_state.last_watched_at        IS DISTINCT FROM EXCLUDED.last_watched_at`
+
+	pgRefreshContainerRollupsSQL = `
+		WITH affected_containers AS (
+			SELECT DISTINCT
+				ancestors.container_id,
+				ci.kind AS container_kind,
+				ancestors.scheme
+			FROM (
+				SELECT co.parent_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				WHERE co.item_id = ANY($2::bigint[])
+				  AND co.parent_id IS NOT NULL
+				UNION
+				SELECT co.series_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				WHERE co.item_id = ANY($2::bigint[])
+				  AND co.series_id IS NOT NULL
+			) ancestors
+			JOIN catalog_items ci
+			  ON ci.id = ancestors.container_id
+			 AND ci.deleted_at IS NULL
+		)` + pgContainerRollupBodySQL
+
+	pgLockContainerRollupsByIDsSQL = `
+		WITH ordered AS MATERIALIZED (
+			SELECT DISTINCT container_id
+			FROM unnest($2::bigint[]) AS container_id
+			WHERE container_id > 0
+			ORDER BY container_id ASC
+		)
+		SELECT pg_advisory_xact_lock(
+			hashtextextended('goby_ucs:' || $1::bigint::text || ':' || container_id::text, 0)
+		)
+		FROM ordered`
+
+	pgRefreshContainerRollupsByIDsSQL = `
+		WITH target_ids AS (
+			SELECT DISTINCT cid AS container_id
+			FROM unnest($2::bigint[]) AS cid
+			WHERE cid > 0
+		),
+		affected_containers AS (
+			SELECT DISTINCT
+				schemes.container_id,
+				ci.kind AS container_kind,
+				schemes.scheme
+			FROM (
+				SELECT ucs.container_id, ucs.scheme
+				FROM user_container_state ucs
+				JOIN target_ids t ON t.container_id = ucs.container_id
+				WHERE ucs.user_id = $1::bigint
+				UNION
+				SELECT co.parent_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				JOIN target_ids t ON t.container_id = co.parent_id
+				WHERE co.parent_id IS NOT NULL
+				UNION
+				SELECT co.series_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				JOIN target_ids t ON t.container_id = co.series_id
+				WHERE co.series_id IS NOT NULL
+			) schemes
+			LEFT JOIN catalog_items ci
+			  ON ci.id = schemes.container_id
+			 AND ci.deleted_at IS NULL
+		)` + pgContainerRollupBodySQL
 
 	pgInsertPlaybackEventSQL = `
 		INSERT INTO playback_events (

@@ -3,7 +3,6 @@ package ingest
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/cache"
@@ -133,97 +132,6 @@ func addBufferedSidecar(idx *sidecarIndex, seen map[string]struct{}, sc buffered
 	case sidecarKindArtwork:
 		idx.addArtwork(sc.relPath, sc.size, sc.mtimeNS)
 	}
-}
-
-type stemBufferedSidecar struct {
-	lowerStem string
-	sc        bufferedSidecar
-}
-
-// preindexedDirSidecars partitions a large flat directory's sidecars once so
-// chunking the directory into PartitionSize batches stays O(M log S + S log S)
-// instead of passing all S sidecars into every chunk (O(M/P * S)).
-type preindexedDirSidecars struct {
-	shared      []bufferedSidecar
-	exactByStem map[string][]bufferedSidecar
-	sortedSubs  []stemBufferedSidecar
-}
-
-func newPreindexedDirSidecars(sidecars []bufferedSidecar) preindexedDirSidecars {
-	var idx preindexedDirSidecars
-	for _, sc := range sidecars {
-		if sc.kind == sidecarKindSubtitle {
-			idx.sortedSubs = append(idx.sortedSubs, stemBufferedSidecar{
-				lowerStem: lowerStemOfRelPath(sc.relPath),
-				sc:        sc,
-			})
-			continue
-		}
-		if isDirSharedSidecar(sc) {
-			idx.shared = append(idx.shared, sc)
-			continue
-		}
-		stem := lowerStemOfRelPath(sc.relPath)
-		targetStem := stem
-		if sc.kind == sidecarKindArtwork {
-			m, ok := sidecar.ClassifyArtworkStem(stem, 0)
-			if !ok || m.IsShared {
-				continue
-			}
-			targetStem = m.TargetStem
-		}
-		if idx.exactByStem == nil {
-			idx.exactByStem = make(map[string][]bufferedSidecar, 16)
-		}
-		idx.exactByStem[targetStem] = append(idx.exactByStem[targetStem], sc)
-	}
-	if len(idx.sortedSubs) > 1 {
-		slices.SortFunc(idx.sortedSubs, func(a, b stemBufferedSidecar) int {
-			return strings.Compare(a.lowerStem, b.lowerStem)
-		})
-	}
-	return idx
-}
-
-func (idx *preindexedDirSidecars) forMediaChunk(mediaChunk []storage.FileEntry) []bufferedSidecar {
-	out := make([]bufferedSidecar, len(idx.shared), len(idx.shared)+len(mediaChunk))
-	copy(out, idx.shared)
-	if len(idx.exactByStem) == 0 && len(idx.sortedSubs) == 0 {
-		return out
-	}
-	seenStems := make(map[string]struct{}, len(mediaChunk))
-	for _, m := range mediaChunk {
-		stem := lowerStemOfRelPath(m.RelPath)
-		if _, dup := seenStems[stem]; dup {
-			continue
-		}
-		seenStems[stem] = struct{}{}
-		if matched := idx.exactByStem[stem]; len(matched) > 0 {
-			out = append(out, matched...)
-		}
-		if len(idx.sortedSubs) > 0 {
-			subs := idx.sortedSubs
-			i, _ := slices.BinarySearchFunc(subs, stem, func(e stemBufferedSidecar, target string) int {
-				return strings.Compare(e.lowerStem, target)
-			})
-			for i < len(subs) && subs[i].lowerStem == stem {
-				out = append(out, subs[i].sc)
-				i++
-			}
-			dotPrefix := stem + "."
-			if i < len(subs) && subs[i].lowerStem < dotPrefix {
-				j, _ := slices.BinarySearchFunc(subs[i:], dotPrefix, func(e stemBufferedSidecar, target string) int {
-					return strings.Compare(e.lowerStem, target)
-				})
-				i += j
-			}
-			for i < len(subs) && strings.HasPrefix(subs[i].lowerStem, dotPrefix) {
-				out = append(out, subs[i].sc)
-				i++
-			}
-		}
-	}
-	return out
 }
 
 // treeScanState coordinates directory-grouped storage traversal, bounded batch
@@ -711,11 +619,11 @@ func (st *treeScanState) addDirEntries(ctx context.Context, rawDir string, entri
 	}
 
 	var (
-		preindexed     preindexedDirSidecars
-		usePreindexed  = mediaCount > partSize && len(dirSidecars) > 0
+		preindexed    *sidecarIndex
+		usePreindexed = mediaCount > partSize && len(dirSidecars) > 0
 	)
 	if usePreindexed {
-		preindexed = newPreindexedDirSidecars(dirSidecars)
+		preindexed = newDirSidecarIndex(dirSidecars)
 	}
 
 	enqueueChunk := func(mediaChunk []storage.FileEntry) error {
@@ -724,7 +632,7 @@ func (st *treeScanState) addDirEntries(ctx context.Context, rawDir string, entri
 		}
 		chunkSidecars := dirSidecars
 		if usePreindexed {
-			chunkSidecars = preindexed.forMediaChunk(mediaChunk)
+			chunkSidecars = preindexed.collectBufferedForDirChunk(normDir, mediaChunk)
 		}
 		if st.pendingByDir == nil {
 			st.pendingByDir = make(map[string]*dirGroup, 16)

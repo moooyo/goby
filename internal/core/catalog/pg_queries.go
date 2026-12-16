@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // QueryLibrary serves deterministic single-library browse grids directly
@@ -50,7 +52,14 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 		return nil, 0, nil
 	}
 
-	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	queryArgs := args
+	if isDynamicLongTailQuery(access, filter) {
+		queryArgs = make([]any, 0, len(args)+1)
+		queryArgs = append(queryArgs, pgx.QueryExecModeExec)
+		queryArgs = append(queryArgs, args...)
+	}
+
+	rows, err := r.pool.Query(ctx, selectSQL, queryArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("catalog: long-tail query: %w", err)
 	}
@@ -74,6 +83,58 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 		return nil, 0, err
 	}
 	return items, total, nil
+}
+
+func isDynamicLongTailQuery(access UserAccess, filter LongTailFilter) bool {
+	return len(filter.Genres) > 0 ||
+		len(filter.Tags) > 0 ||
+		filter.EntityID > 0 ||
+		len(filter.Years) > 0 ||
+		filter.YearMin != nil ||
+		filter.YearMax != nil ||
+		strings.TrimSpace(filter.NameStartsWith) != "" ||
+		strings.TrimSpace(filter.Codec) != "" ||
+		filter.MinHeight > 0 ||
+		filter.MaxHeight > 0 ||
+		filter.Watched != nil ||
+		filter.Favorite != nil ||
+		access.MaxParentalRating != nil ||
+		len(access.BlockedTags) > 0
+}
+
+func assembleLongTailPageSQL(
+	prefixCTEs string,
+	countedSQL string,
+	pageFrom string,
+	pageWhere string,
+	orderSQL string,
+	pageLimitSQL string,
+	userArg string,
+	includeRollup bool,
+) string {
+	var b strings.Builder
+	b.WriteString("\n\t\tWITH ")
+	if prefixCTEs != "" {
+		b.WriteString(prefixCTEs)
+		b.WriteString(",\n\t\t")
+	}
+	b.WriteString("counted AS (\n\t\t\t")
+	b.WriteString(countedSQL)
+	b.WriteString("\n\t\t),\n\t\tpage_ids AS (\n\t\t\tSELECT ci.id\n\t\t\tFROM ")
+	b.WriteString(pageFrom)
+	if pageWhere != "" {
+		b.WriteString("\n\t\t\tWHERE ")
+		b.WriteString(pageWhere)
+	}
+	b.WriteString("\n\t\t\tORDER BY ")
+	b.WriteString(orderSQL)
+	b.WriteString("\n\t\t\t")
+	b.WriteString(pageLimitSQL)
+	b.WriteString("\n\t\t),\n\t\tpage AS (\n\t\t\tSELECT id, ROW_NUMBER() OVER () AS rn\n\t\t\tFROM page_ids\n\t\t),\n\t\t")
+	b.WriteString(pageDurationsCTE)
+	b.WriteString("\n\t\t")
+	b.WriteString(buildCountedPageWithUserTail(userArg, includeRollup))
+	return b.String()
 }
 
 func buildDirectWatchedExistsSQL(userArg string) string {
@@ -269,68 +330,22 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 			if filter.SkipTotal {
 				countedSQL = "SELECT -1::int AS total_count"
 			}
-			selectSQL := fmt.Sprintf(`
-				WITH counted AS (
-					%s
-				),
-				page_ids AS (
-					SELECT ci.id
-					FROM catalog_items ci
-					WHERE %s
-					  AND NOT %s
-					  AND NOT %s
-					ORDER BY %s
-					%s
-				),
-				page AS (
-					SELECT id, ROW_NUMBER() OVER () AS rn
-					FROM page_ids
-				),
-				%s
-				%s`,
-				countedSQL,
-				appendCursorCond(baseWhere), buildDirectWatchedExistsSQL(userArg), buildContainerWatchedExistsSQL(userArg),
-				orderSQL, pageLimitSQL,
-				pageDurationsCTE,
-				buildCountedPageWithUserTail(userArg, true),
-			)
-			return selectSQL, args, true
+			pageWhere := fmt.Sprintf("%s\n\t\t\t  AND NOT %s\n\t\t\t  AND NOT %s",
+				appendCursorCond(baseWhere), buildDirectWatchedExistsSQL(userArg), buildContainerWatchedExistsSQL(userArg))
+			return assembleLongTailPageSQL("", countedSQL, "catalog_items ci", pageWhere, orderSQL, pageLimitSQL, userArg, true), args, true
 		}
 
 		countedSQL := "SELECT COUNT(*)::int AS total_count FROM matched"
 		if filter.SkipTotal {
 			countedSQL = "SELECT -1::int AS total_count"
 		}
-		pageWhere := ""
-		if cursorCond != "" {
-			pageWhere = "\n\t\t\t\tWHERE " + cursorCond
-		}
-		selectSQL := fmt.Sprintf(`
-			WITH watched_ids AS (%s),
-			matched AS (
-				SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
-				FROM watched_ids w
-				JOIN catalog_items ci ON ci.id = w.item_id
-			),
-			counted AS (%s),
-			page_ids AS (
-				SELECT ci.id
-				FROM matched ci%s
-				ORDER BY %s
-				%s
-			),
-			page AS (
-				SELECT id, ROW_NUMBER() OVER () AS rn
-				FROM page_ids
-			),
-			%s
-			%s`,
-			buildUserWatchedItemIDsUnionSQL(userArg, baseWhere),
-			countedSQL, pageWhere,
-			orderSQL, pageLimitSQL, pageDurationsCTE,
-			buildCountedPageWithUserTail(userArg, true),
-		)
-		return selectSQL, args, true
+		prefixCTEs := fmt.Sprintf(`watched_ids AS (%s),
+		matched AS (
+			SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
+			FROM watched_ids w
+			JOIN catalog_items ci ON ci.id = w.item_id
+		)`, buildUserWatchedItemIDsUnionSQL(userArg, baseWhere))
+		return assembleLongTailPageSQL(prefixCTEs, countedSQL, "matched ci", cursorCond, orderSQL, pageLimitSQL, userArg, true), args, true
 	}
 
 	// Fast Path 2: pure Favorite=true without static facets or access filters.
@@ -343,38 +358,15 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		if filter.SkipTotal {
 			countedSQL = "SELECT -1::int AS total_count"
 		}
-		pageWhere := ""
-		if cursorCond != "" {
-			pageWhere = "\n\t\t\tWHERE " + cursorCond
-		}
-		selectSQL := fmt.Sprintf(`
-			WITH matched AS (
-				SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
-				FROM user_item_state uis
-				JOIN catalog_items ci ON ci.id = uis.item_id
-				WHERE uis.user_id = %s
-				  AND uis.favorite
-				  AND %s
-			),
-			counted AS (%s),
-			page_ids AS (
-				SELECT ci.id
-				FROM matched ci%s
-				ORDER BY %s
-				%s
-			),
-			page AS (
-				SELECT id, ROW_NUMBER() OVER () AS rn
-				FROM page_ids
-			),
-			%s
-			%s`,
-			userArg, baseWhere,
-			countedSQL, pageWhere,
-			orderSQL, pageLimitSQL, pageDurationsCTE,
-			buildCountedPageWithUserTail(userArg, true),
-		)
-		return selectSQL, args, true
+		prefixCTEs := fmt.Sprintf(`matched AS (
+			SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
+			FROM user_item_state uis
+			JOIN catalog_items ci ON ci.id = uis.item_id
+			WHERE uis.user_id = %s
+			  AND uis.favorite
+			  AND %s
+		)`, userArg, baseWhere)
+		return assembleLongTailPageSQL(prefixCTEs, countedSQL, "matched ci", cursorCond, orderSQL, pageLimitSQL, userArg, true), args, true
 	}
 
 	if access.MaxParentalRating != nil {
@@ -463,83 +455,20 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 	// Fast Path 3: unfiltered library browse streams partial sort indexes directly
 	// without materializing a doubly-referenced matched CTE, stopping after LIMIT+OFFSET
 	// or keyset cursor seek.
-	if !hasStaticFacet && !hasAccessFilter && filter.Watched == nil && filter.Favorite == nil {
-		countedSQL := fmt.Sprintf("SELECT COUNT(*)::int AS total_count FROM catalog_items ci WHERE %s", whereSQL)
-		if filter.SkipTotal {
-			countedSQL = "SELECT -1::int AS total_count"
+	if (!hasStaticFacet && !hasAccessFilter && filter.Watched == nil && filter.Favorite == nil) || filter.SkipTotal {
+		countedSQL := "SELECT -1::int AS total_count"
+		if !filter.SkipTotal {
+			countedSQL = fmt.Sprintf("SELECT COUNT(*)::int AS total_count FROM catalog_items ci WHERE %s", whereSQL)
 		}
-		selectSQL := fmt.Sprintf(`
-			WITH counted AS (
-				%s
-			),
-			page_ids AS (
-				SELECT ci.id
-				FROM catalog_items ci
-				WHERE %s
-				ORDER BY %s
-				%s
-			),
-			page AS (
-				SELECT id, ROW_NUMBER() OVER () AS rn
-				FROM page_ids
-			),
-			%s
-			%s`,
-			countedSQL, appendCursorCond(whereSQL), orderSQL, pageLimitSQL, pageDurationsCTE,
-			buildCountedPageWithUserTail(userArg, access.UserID > 0),
-		)
-		return selectSQL, args, true
+		return assembleLongTailPageSQL("", countedSQL, "catalog_items ci", appendCursorCond(whereSQL), orderSQL, pageLimitSQL, userArg, access.UserID > 0), args, true
 	}
 
-	if filter.SkipTotal {
-		selectSQL := fmt.Sprintf(`
-			WITH counted AS (SELECT -1::int AS total_count),
-			page_ids AS (
-				SELECT ci.id
-				FROM catalog_items ci
-				WHERE %s
-				ORDER BY %s
-				%s
-			),
-			page AS (
-				SELECT id, ROW_NUMBER() OVER () AS rn
-				FROM page_ids
-			),
-			%s
-			%s`,
-			appendCursorCond(whereSQL), orderSQL, pageLimitSQL, pageDurationsCTE,
-			buildCountedPageWithUserTail(userArg, access.UserID > 0),
-		)
-		return selectSQL, args, true
-	}
-
-	pageWhere := ""
-	if cursorCond != "" {
-		pageWhere = "\n\t\t\tWHERE " + cursorCond
-	}
-	selectSQL := fmt.Sprintf(`
-		WITH matched AS (
-			SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
-			FROM catalog_items ci
-			WHERE %s
-		),
-		counted AS (SELECT COUNT(*)::int AS total_count FROM matched),
-		page_ids AS (
-			SELECT ci.id
-			FROM matched ci%s
-			ORDER BY %s
-			%s
-		),
-		page AS (
-			SELECT id, ROW_NUMBER() OVER () AS rn
-			FROM page_ids
-		),
-		%s
-		%s`,
-		whereSQL, pageWhere, orderSQL, pageLimitSQL, pageDurationsCTE,
-		buildCountedPageWithUserTail(userArg, access.UserID > 0),
-	)
-	return selectSQL, args, true
+	prefixCTEs := fmt.Sprintf(`matched AS (
+		SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
+		FROM catalog_items ci
+		WHERE %s
+	)`, whereSQL)
+	return assembleLongTailPageSQL(prefixCTEs, "SELECT COUNT(*)::int AS total_count FROM matched", "matched ci", cursorCond, orderSQL, pageLimitSQL, userArg, access.UserID > 0), args, true
 }
 
 func buildKeysetCursorSQL(

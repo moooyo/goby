@@ -305,7 +305,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 	const displayQ = `,
 			ci.overview, ci.tagline,
 			ci.genres, ci.studio_names,
-			ci.external_ids, ci.ratings`
+			ci.ratings`
 	const itemFrom = `
 		FROM catalog_items ci
 		JOIN libraries l ON l.id = ci.library_id
@@ -385,6 +385,13 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		ORDER BY ie.item_id ASC, ie.sort_order ASC, e.id ASC
 	`
 
+	const externalIDsQ = `
+		SELECT item_id, provider, ext_id
+		FROM catalog_item_external_ids
+		WHERE item_id = ANY($1::bigint[])
+		ORDER BY item_id ASC, provider ASC
+	`
+
 	batch := &pgx.Batch{}
 	batch.Queue(summaryQ+displayQ+itemFrom, uniqueIDs)
 	batch.Queue(versionsQ, uniqueIDs)
@@ -400,6 +407,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		batch.Queue(markersQ+` FROM media_markers mm WHERE mm.asset_id`+bulkAssetIDs+markersOrder, uniqueIDs)
 	}
 	batch.Queue(entitiesQ, uniqueIDs)
+	batch.Queue(externalIDsQ, uniqueIDs)
 
 	br := r.pool.SendBatch(ctx, batch)
 	defer func() { _ = br.Close() }()
@@ -423,7 +431,6 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 			parentID        *int64
 			groupNum        *int32
 			itemNum         *int32
-			extRaw          []byte
 			ratingsRaw      []byte
 		)
 		fields := []any{
@@ -445,7 +452,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 			&groupNum,
 			&itemNum,
 			&detail.Tags,
-			&detail.Overview, &detail.Tagline, &detail.Genres, &detail.Studios, &extRaw, &ratingsRaw,
+			&detail.Overview, &detail.Tagline, &detail.Genres, &detail.Studios, &ratingsRaw,
 		}
 		if err := baseRows.Scan(fields...); err != nil {
 			baseRows.Close()
@@ -466,12 +473,6 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		)
 		if len(detail.Tags) > 0 {
 			detail.ItemSummary.Tags = append([]string(nil), detail.Tags...)
-		}
-		if len(extRaw) > 0 {
-			var m map[string]string
-			if err := json.Unmarshal(extRaw, &m); err == nil && len(m) > 0 {
-				detail.ExternalIDs = m
-			}
 		}
 		if len(ratingsRaw) > 0 {
 			var m map[string]float32
@@ -719,6 +720,36 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 	eRows.Close()
 	if err := eRows.Err(); err != nil {
 		return nil, fmt.Errorf("catalog: iterate item_entities batch: %w", err)
+	}
+
+	// 8. catalog_item_external_ids.
+	extRows, err := br.Query()
+	if err != nil {
+		return nil, fmt.Errorf("catalog: load catalog_item_external_ids batch: %w", err)
+	}
+	for extRows.Next() {
+		var (
+			itemID   int64
+			provider string
+			extID    string
+		)
+		if err := extRows.Scan(&itemID, &provider, &extID); err != nil {
+			extRows.Close()
+			return nil, fmt.Errorf("catalog: scan catalog_item_external_id: %w", err)
+		}
+		if provider == "" || extID == "" {
+			continue
+		}
+		if det := details[itemID]; det != nil {
+			if det.ExternalIDs == nil {
+				det.ExternalIDs = make(map[string]string, 4)
+			}
+			det.ExternalIDs[provider] = extID
+		}
+	}
+	extRows.Close()
+	if err := extRows.Err(); err != nil {
+		return nil, fmt.Errorf("catalog: iterate catalog_item_external_ids batch: %w", err)
 	}
 	if err := br.Close(); err != nil {
 		return nil, fmt.Errorf("catalog: close item details batch: %w", err)

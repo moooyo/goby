@@ -116,7 +116,6 @@ CREATE TABLE IF NOT EXISTS catalog_items (
     studio_names        TEXT[] NOT NULL DEFAULT '{}',
     genres              TEXT[] NOT NULL DEFAULT '{}',
     tags                TEXT[] NOT NULL DEFAULT '{}',
-    external_ids        JSONB NOT NULL DEFAULT '{}'::jsonb,
     ratings             JSONB NOT NULL DEFAULT '{}'::jsonb,
     artwork             JSONB NOT NULL DEFAULT '{}'::jsonb,
     extra               JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -156,7 +155,8 @@ CREATE INDEX IF NOT EXISTS catalog_items_lib_added_all_active_idx
     WHERE deleted_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS catalog_items_lib_premiere_year_idx
-    ON catalog_items (library_id, premiere_date DESC NULLS LAST, release_year DESC NULLS LAST, id DESC);
+    ON catalog_items (library_id, premiere_date DESC NULLS LAST, release_year DESC NULLS LAST, id DESC)
+    WHERE deleted_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS catalog_items_lib_rating_active_idx
     ON catalog_items (library_id, community_rating DESC NULLS LAST, id DESC)
@@ -294,10 +294,6 @@ CREATE TABLE IF NOT EXISTS playable_segments (
 CREATE INDEX IF NOT EXISTS playable_segments_asset_idx
     ON playable_segments (asset_id, version_id)
     INCLUDE (part_index);
-
-CREATE INDEX IF NOT EXISTS playable_segments_version_part_idx
-    ON playable_segments (version_id, part_index)
-    INCLUDE (asset_id, start_ms, end_ms);
 
 CREATE TABLE IF NOT EXISTS media_streams (
     asset_id       BIGINT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
