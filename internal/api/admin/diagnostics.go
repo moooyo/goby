@@ -63,8 +63,9 @@ type ReprobeLibraryResponse struct {
 	Kind          string `json:"kind"`
 }
 
-// RescrapeItemResponse is returned by POST /admin/v1/items/{itemId}/rescrape (202 Accepted).
-type RescrapeItemResponse struct {
+// ItemJobEnqueueResponse is returned by item-scoped background job enqueue
+// endpoints (POST /admin/v1/items/{itemId}/rescrape and /reimport-sidecars).
+type ItemJobEnqueueResponse struct {
 	ItemID    int64  `json:"item_id"`
 	LibraryID int64  `json:"library_id"`
 	RelPath   string `json:"rel_path,omitempty"`
@@ -73,15 +74,11 @@ type RescrapeItemResponse struct {
 	Enqueued  bool   `json:"enqueued"`
 }
 
+// RescrapeItemResponse is returned by POST /admin/v1/items/{itemId}/rescrape (202 Accepted).
+type RescrapeItemResponse = ItemJobEnqueueResponse
+
 // ReimportSidecarsResponse is returned by POST /admin/v1/items/{itemId}/reimport-sidecars (202 Accepted).
-type ReimportSidecarsResponse struct {
-	ItemID    int64  `json:"item_id"`
-	LibraryID int64  `json:"library_id"`
-	RelPath   string `json:"rel_path,omitempty"`
-	JobID     int64  `json:"job_id"`
-	Kind      string `json:"kind"`
-	Enqueued  bool   `json:"enqueued"`
-}
+type ReimportSidecarsResponse = ItemJobEnqueueResponse
 
 // MediaDiagnosticsAdmin abstracts media health inspection, probe retry, online
 // item rescrape, and explicit local sidecar re-import orchestration without

@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 )
 
 // --- Catalog HTTP Handlers ---
@@ -199,7 +198,7 @@ func parseItemListFilter(r *http.Request) (itemListFilter, error) {
 			if part = strings.TrimSpace(part); part == "" {
 				continue
 			}
-			id, err := idcodec.ParseFlexibleID(part)
+			id, err := ParseFlexibleID(part)
 			if err != nil {
 				return itemListFilter{}, errors.New("invalid Ids")
 			}

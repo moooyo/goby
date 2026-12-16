@@ -9,7 +9,6 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 )
 
 // --- Playstate Write-Through Endpoints (ms <-> 100ns ticks at edge) ---
@@ -64,14 +63,14 @@ func parsePlaybackProgressBody(w http.ResponseWriter, r *http.Request, badBodyMs
 		writeEmbyDecodeError(w, err, badBodyMsg)
 		return req, 0, 0, false
 	}
-	itemID, err := idcodec.ParseFlexibleID(req.ItemID)
+	itemID, err := ParseFlexibleID(req.ItemID)
 	if err != nil {
 		writeEmbyError(w, http.StatusBadRequest, "invalid ItemId")
 		return req, 0, 0, false
 	}
 	var assetID int64
 	if strings.TrimSpace(req.MediaSourceID) != "" {
-		if id, err := idcodec.ParseFlexibleID(req.MediaSourceID); err == nil {
+		if id, err := ParseFlexibleID(req.MediaSourceID); err == nil {
 			assetID = id
 		}
 	}
@@ -102,7 +101,7 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 
 	var playbackID int64
 	if req.PlaySessionID != "" {
-		id, err := idcodec.ParseFlexibleID(req.PlaySessionID)
+		id, err := ParseFlexibleID(req.PlaySessionID)
 		if err != nil {
 			writeEmbyError(w, http.StatusBadRequest, "invalid PlaySessionId")
 			return
@@ -169,7 +168,7 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 
 	hasExplicitSession := req.PlaySessionID != ""
 	if hasExplicitSession {
-		id, err := idcodec.ParseFlexibleID(req.PlaySessionID)
+		id, err := ParseFlexibleID(req.PlaySessionID)
 		if err != nil {
 			writeEmbyError(w, http.StatusBadRequest, "invalid PlaySessionId")
 			return
@@ -266,7 +265,7 @@ func playstateToUserItemDataDto(st playstate.ItemState) userItemDataDto {
 		IsFavorite:            st.Favorite,
 		Played:                st.Watched,
 		LastPlayedDate:        formatUnixTimestamp(st.LastPlayedUnix),
-		Key:                   idcodec.EncodeHex32(st.ItemID),
+		Key:                   EncodeHex32(st.ItemID),
 	}
 }
 
@@ -314,8 +313,8 @@ func (a *Adapter) handleGetSessions(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			dto := sessionInfoDto{
-				ID:               idcodec.EncodeHex32(st.SessionID),
-				UserID:           idcodec.EncodeHex32(st.UserID),
+				ID:               EncodeHex32(st.SessionID),
+				UserID:           EncodeHex32(st.UserID),
 				ServerID:         a.serverID,
 				LastActivityDate: formatUnixTimestamp(st.UpdatedAt),
 				PlayState: &playerStateInfoDto{

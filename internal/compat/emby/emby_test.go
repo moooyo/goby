@@ -19,7 +19,6 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -321,7 +320,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 		t.Fatalf("NewSigner: %v", err)
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer:       signer,
+		Signer:      signer,
 		Revocations: idSvc.RevocationCache(),
 		RemuxEngine: newDefaultEmbyMP4RemuxEngine(),
 		Assets: &testAssetResolver{
@@ -431,7 +430,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	if authRes.AccessToken == "" {
 		t.Fatalf("empty AccessToken")
 	}
-	userHex := idcodec.EncodeHex32(user.ID)
+	userHex := EncodeHex32(user.ID)
 	if authRes.User.ID != userHex {
 		t.Fatalf("User.Id = %q, want %q", authRes.User.ID, userHex)
 	}
@@ -461,11 +460,11 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	}
 
 	authHdr := map[string]string{"X-Emby-Token": token}
-	lib1Hex := idcodec.EncodeHex32(1)
-	movieHex := idcodec.EncodeHex32(movieItemID)
-	seriesHex := idcodec.EncodeHex32(seriesItemID)
-	ep1Hex := idcodec.EncodeHex32(ep1ItemID)
-	ep2Hex := idcodec.EncodeHex32(ep2ItemID)
+	lib1Hex := EncodeHex32(1)
+	movieHex := EncodeHex32(movieItemID)
+	seriesHex := EncodeHex32(seriesItemID)
+	ep1Hex := EncodeHex32(ep1ItemID)
+	ep2Hex := EncodeHex32(ep2ItemID)
 
 	// --- Step D: Case-insensitive Items grid + Zero-Redundancy Fields= projection ---
 	catRepo.detailCalls.Store(0)
@@ -594,7 +593,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 			subURL = st.DeliveryURL
 		}
 	}
-	wantSubPrefix := fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=", movieHex, idcodec.EncodeHex32(movieAssetID))
+	wantSubPrefix := fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=", movieHex, EncodeHex32(movieAssetID))
 	if !strings.HasPrefix(subURL, wantSubPrefix) {
 		t.Fatalf("unexpected external subtitle DeliveryUrl: %q, want prefix %q", subURL, wantSubPrefix)
 	}
@@ -795,7 +794,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	resp = doReq(http.MethodPost, "/emby/Sessions/Playing", playbackProgressRequest{
 		PlaySessionID: pb0.PlaySessionID,
 		ItemID:        movieHex,
-		MediaSourceID: idcodec.EncodeHex32(movieAssetID),
+		MediaSourceID: EncodeHex32(movieAssetID),
 		PositionTicks: 1_000 * TicksPerMillisecond,
 		PlayMethod:    "DirectPlay",
 	}, authHdr)
@@ -806,7 +805,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	resp = doReq(http.MethodPost, "/emby/Sessions/Playing/Progress", playbackProgressRequest{
 		PlaySessionID: pb0.PlaySessionID,
 		ItemID:        movieHex,
-		MediaSourceID: idcodec.EncodeHex32(movieAssetID),
+		MediaSourceID: EncodeHex32(movieAssetID),
 		PositionTicks: 3_000 * TicksPerMillisecond,
 		PlayMethod:    "DirectPlay",
 	}, authHdr)
@@ -901,7 +900,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	}
 
 	// RBAC check: forbidden library 3 item returns 403.
-	resp = doReq(http.MethodGet, "/emby/Users/"+userHex+"/Items/"+idcodec.EncodeHex32(hiddenItemID), nil, authHdr)
+	resp = doReq(http.MethodGet, "/emby/Users/"+userHex+"/Items/"+EncodeHex32(hiddenItemID), nil, authHdr)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("forbidden item status = %d, want 403", resp.StatusCode)
@@ -1080,7 +1079,7 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 		t.Fatalf("NewSigner: %v", err)
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer:       signer,
+		Signer:      signer,
 		Revocations: idSvc.RevocationCache(),
 		RemuxEngine: newDefaultEmbyMP4RemuxEngine(),
 		Assets: &testAssetResolver{
@@ -1182,10 +1181,10 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 		t.Fatalf("Authenticate: %v", err)
 	}
 	authHdr := map[string]string{"X-Emby-Token": rawToken}
-	userHex := idcodec.EncodeHex32(user.ID)
-	otherHex := idcodec.EncodeHex32(otherUser.ID)
-	movieHex := idcodec.EncodeHex32(movieItemID)
-	assetHex := idcodec.EncodeHex32(movieAssetID)
+	userHex := EncodeHex32(user.ID)
+	otherHex := EncodeHex32(otherUser.ID)
+	movieHex := EncodeHex32(movieItemID)
+	assetHex := EncodeHex32(movieAssetID)
 
 	// 4. Authenticated System/Info
 	resp = doReq(http.MethodGet, "/emby/System/Info", nil, authHdr)
@@ -1404,7 +1403,7 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated subtitle stream = %d, want 401", resp.StatusCode)
 	}
-	resp = doReq(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt", idcodec.EncodeHex32(hiddenItemID), assetHex), nil, authHdr)
+	resp = doReq(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt", EncodeHex32(hiddenItemID), assetHex), nil, authHdr)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("forbidden item subtitle stream = %d, want 403", resp.StatusCode)
@@ -1780,7 +1779,7 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 		t.Fatalf("marshal request: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/emby/Items/"+idcodec.EncodeHex32(itemID)+"/PlaybackInfo", bytes.NewReader(bodyBytes))
+	req := httptest.NewRequest(http.MethodPost, "/emby/Items/"+EncodeHex32(itemID)+"/PlaybackInfo", bytes.NewReader(bodyBytes))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Emby-Token", tok)
 	rec := httptest.NewRecorder()
@@ -1905,7 +1904,7 @@ func TestEmbyPlaybackInfoServerVideoCodecsAndInterlaced(t *testing.T) {
 	})
 
 	body := `{"DeviceProfile":{"DirectPlayProfiles":[{"Container":"mp4","VideoCodec":"h264,av1","AudioCodec":"aac","Type":"Video"}]}}`
-	req := httptest.NewRequest(http.MethodPost, "/emby/Items/"+idcodec.EncodeHex32(itemID)+"/PlaybackInfo", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/emby/Items/"+EncodeHex32(itemID)+"/PlaybackInfo", strings.NewReader(body))
 	req.Header.Set("X-Emby-Token", tok)
 	rec := httptest.NewRecorder()
 	adapter.Handler().ServeHTTP(rec, req)
@@ -2020,7 +2019,7 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 		t.Fatalf("NewSigner: %v", err)
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer:      signer,
+		Signer:       signer,
 		Revocations:  idSvc.RevocationCache(),
 		CustomBlobs:  blobStore,
 		DerivedBlobs: blobStore,
@@ -2056,7 +2055,7 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 	if rec := doReq(http.MethodPost, "/emby/Sessions/Capabilities/Full", aliceTok2); rec.Code != http.StatusNoContent {
 		t.Fatalf("Alice TV capabilities status = %d, want 204", rec.Code)
 	}
-	if rec := doReq(http.MethodPost, "/emby/Sessions/"+idcodec.EncodeHex32(bobP.SessionID)+"/Playing/Pause", aliceTok1); rec.Code != http.StatusNotImplemented {
+	if rec := doReq(http.MethodPost, "/emby/Sessions/"+EncodeHex32(bobP.SessionID)+"/Playing/Pause", aliceTok1); rec.Code != http.StatusNotImplemented {
 		t.Fatalf("remote play command status = %d, want 501", rec.Code)
 	}
 	_ = aliceP1
@@ -2064,8 +2063,8 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 	_ = adminTok
 
 	// --- 2. Emby Image Endpoint Authorization ---
-	pubHex := idcodec.EncodeHex32(pubItemID)
-	privHex := idcodec.EncodeHex32(privItemID)
+	pubHex := EncodeHex32(pubItemID)
+	privHex := EncodeHex32(privItemID)
 
 	// Anonymous request MUST be rejected with 401 Unauthorized (never AllLibraries=true!).
 	if rec := doReq(http.MethodGet, "/emby/Items/"+pubHex+"/Images/Primary", ""); rec.Code != http.StatusUnauthorized {
@@ -2250,8 +2249,8 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 	})
 	h := adapter.Handler()
 
-	itemHex := idcodec.EncodeHex32(itemID)
-	assetHex := idcodec.EncodeHex32(assetID)
+	itemHex := EncodeHex32(itemID)
+	assetHex := EncodeHex32(assetID)
 
 	// Well-formed forged b1 blob tickets carrying matching 8-char prefixes, valid epoch,
 	// future expiry, and fake 22-char MACs MUST be rejected by HMAC verification with
@@ -2426,11 +2425,11 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 	})
 	h := adapter.Handler()
 
-	itemAHex := idcodec.EncodeHex32(itemAID)
-	itemBHex := idcodec.EncodeHex32(itemBID)
-	missingHex := idcodec.EncodeHex32(missingID)
-	assetAHex := idcodec.EncodeHex32(assetAID)
-	assetBHex := idcodec.EncodeHex32(assetBID)
+	itemAHex := EncodeHex32(itemAID)
+	itemBHex := EncodeHex32(itemBID)
+	missingHex := EncodeHex32(missingID)
+	assetAHex := EncodeHex32(assetAID)
+	assetBHex := EncodeHex32(assetBID)
 
 	// Mint an expired b1 ticket using Signer directly with a past timestamp.
 	expiredSubTok, _, err := signer.SignBlob(ticket.BlobClaims{
@@ -2598,9 +2597,9 @@ func TestEmbyBaseItemChaptersExcludeNonChapterMarkers(t *testing.T) {
 	})
 	h := adapter.Handler()
 
-	userHex := idcodec.EncodeHex32(user.ID)
-	mixedHex := idcodec.EncodeHex32(mixedItemID)
-	segOnlyHex := idcodec.EncodeHex32(segmentsOnlyID)
+	userHex := EncodeHex32(user.ID)
+	mixedHex := EncodeHex32(mixedItemID)
+	segOnlyHex := EncodeHex32(segmentsOnlyID)
 
 	doAuthGet := func(path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -2841,8 +2840,8 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Authenticate: %v", err)
 	}
-	userHex := idcodec.EncodeHex32(user.ID)
-	lib1Hex := idcodec.EncodeHex32(1)
+	userHex := EncodeHex32(user.ID)
+	lib1Hex := EncodeHex32(1)
 
 	ltRepo := &batchLongTailCatalogRepo{testCatalogRepo: baseRepo, supportsLongTail: true}
 	ltCatSvc := catalog.NewService(ltRepo)
@@ -3074,7 +3073,7 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal payload: %v", err)
 		}
-		req := httptest.NewRequest(http.MethodPost, "/emby/Items/"+idcodec.EncodeHex32(itemID)+"/PlaybackInfo", bytes.NewReader(raw))
+		req := httptest.NewRequest(http.MethodPost, "/emby/Items/"+EncodeHex32(itemID)+"/PlaybackInfo", bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Emby-Token", tok)
 		rec := httptest.NewRecorder()
@@ -3097,7 +3096,7 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 		// Server only has H.264 encoder: must transcode 4K HEVC to H.264, never HEVC.
 		hH264 := mkAdapter([]string{"h264"})
 		rec := postPlaybackInfo(hH264, itemOrderA, playbackInfoRequest{
-			MediaSourceID:    idcodec.EncodeHex32(asset4KID),
+			MediaSourceID:    EncodeHex32(asset4KID),
 			EnableDirectPlay: &dpFalse,
 			DeviceProfile:    e2Profile,
 		})
@@ -3115,7 +3114,7 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 		// Server only has AV1 encoder: empty intersection with HLS H.264 profile must fail (403), never speculate!
 		hAV1 := mkAdapter([]string{"av1"})
 		recEmpty := postPlaybackInfo(hAV1, itemOrderA, playbackInfoRequest{
-			MediaSourceID:    idcodec.EncodeHex32(asset4KID),
+			MediaSourceID:    EncodeHex32(asset4KID),
 			EnableDirectPlay: &dpFalse,
 			DeviceProfile:    e2Profile,
 		})
@@ -3133,7 +3132,7 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 
 		// EnableDirectStream=true -> Tier 1 Remux (/remux/master.m3u8)
 		recRemux := postPlaybackInfo(hH264, itemOrderA, playbackInfoRequest{
-			MediaSourceID:      idcodec.EncodeHex32(asset1080),
+			MediaSourceID:      EncodeHex32(asset1080),
 			EnableDirectPlay:   &dpFalse,
 			EnableDirectStream: &dsTrue,
 			DeviceProfile:      e2Profile,
@@ -3149,7 +3148,7 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 
 		// EnableDirectStream=false -> Tier 3 Transcode (/transcode/.../master.m3u8)
 		recTC := postPlaybackInfo(hH264, itemOrderA, playbackInfoRequest{
-			MediaSourceID:      idcodec.EncodeHex32(asset1080),
+			MediaSourceID:      EncodeHex32(asset1080),
 			EnableDirectPlay:   &dpFalse,
 			EnableDirectStream: &dsFalse,
 			DeviceProfile:      e2Profile,
@@ -3165,7 +3164,7 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 
 		// EnableDirectPlay=false + EnableDirectStream=false + EnableTranscoding=false -> 403
 		recNone := postPlaybackInfo(hH264, itemOrderA, playbackInfoRequest{
-			MediaSourceID:      idcodec.EncodeHex32(asset1080),
+			MediaSourceID:      EncodeHex32(asset1080),
 			EnableDirectPlay:   &dpFalse,
 			EnableDirectStream: &dsFalse,
 			EnableTranscoding:  &tcFalse,
@@ -3198,14 +3197,14 @@ func TestEmbyRFCv6E1AndE2DeviceProfileAndPlaybackInfo(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &pb); err != nil {
 				t.Fatalf("unmarshal: %v", err)
 			}
-			if len(pb.MediaSources) != 1 || pb.MediaSources[0].ID != idcodec.EncodeHex32(asset1080) {
-				t.Fatalf("item %d expected only compatible 1080p asset %s, got %+v", itemID, idcodec.EncodeHex32(asset1080), pb.MediaSources)
+			if len(pb.MediaSources) != 1 || pb.MediaSources[0].ID != EncodeHex32(asset1080) {
+				t.Fatalf("item %d expected only compatible 1080p asset %s, got %+v", itemID, EncodeHex32(asset1080), pb.MediaSources)
 			}
 		}
 
 		// Pinning the incompatible 4K source via MediaSourceId must still fail with 403.
 		recPin := postPlaybackInfo(hH264, itemOrderA, playbackInfoRequest{
-			MediaSourceID:     idcodec.EncodeHex32(asset4KID),
+			MediaSourceID:     EncodeHex32(asset4KID),
 			EnableTranscoding: &tcFalse,
 			DeviceProfile:     h264Profile,
 		})

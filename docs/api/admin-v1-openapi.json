@@ -1903,7 +1903,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RescrapeItemResponse"
+                  "$ref": "#/components/schemas/ItemJobEnqueueResponse"
                 }
               }
             }
@@ -1970,7 +1970,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ReimportSidecarsResponse"
+                  "$ref": "#/components/schemas/ItemJobEnqueueResponse"
                 }
               }
             }
@@ -3496,6 +3496,13 @@
           "library_id": {
             "type": "integer",
             "format": "int64"
+          },
+          "affected_user_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         }
       },
@@ -3817,40 +3824,7 @@
           }
         }
       },
-      "RescrapeItemResponse": {
-        "type": "object",
-        "required": [
-          "item_id",
-          "library_id",
-          "job_id",
-          "kind",
-          "enqueued"
-        ],
-        "properties": {
-          "item_id": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "library_id": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "rel_path": {
-            "type": "string"
-          },
-          "job_id": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "kind": {
-            "type": "string"
-          },
-          "enqueued": {
-            "type": "boolean"
-          }
-        }
-      },
-      "ReimportSidecarsResponse": {
+      "ItemJobEnqueueResponse": {
         "type": "object",
         "required": [
           "item_id",

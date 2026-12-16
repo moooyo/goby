@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/platform/search"
 )
 
@@ -88,7 +88,7 @@ func TestPG17MixedDelivery(t *testing.T) {
 	tr := client.Transport.(*http.Transport)
 	tr.MaxIdleConnsPerHost, tr.MaxIdleConns = viewers, viewers
 	defer tr.CloseIdleConnections()
-	item := idcodec.EncodeHex32(1)
+	item := emby.EncodeHex32(1)
 	seen := make(map[string]bool)
 	for i := range viewers {
 		info := pgTestPostEmby(t, srv.URL+"/emby/Items/"+item+"/PlaybackInfo", tokens[i], map[string]any{

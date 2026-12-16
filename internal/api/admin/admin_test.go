@@ -1276,8 +1276,9 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 }
 
 type stubIdentityGraphAdmin struct {
-	mergeFn func(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (catalog.MergeResult, error)
-	splitFn func(ctx context.Context, sourceItemID int64, versionID int64, title string) (catalog.SplitResult, error)
+	mergeFn   func(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (catalog.MergeResult, error)
+	splitFn   func(ctx context.Context, sourceItemID int64, versionID int64, title string) (catalog.SplitResult, error)
+	editionFn func(ctx context.Context, itemID, versionID, revision int64, key string, undo bool) (catalog.EditionState, error)
 }
 
 func (s *stubIdentityGraphAdmin) MergeItems(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (catalog.MergeResult, error) {
@@ -1286,6 +1287,13 @@ func (s *stubIdentityGraphAdmin) MergeItems(ctx context.Context, targetItemID in
 
 func (s *stubIdentityGraphAdmin) SplitVersion(ctx context.Context, sourceItemID int64, versionID int64, title string) (catalog.SplitResult, error) {
 	return s.splitFn(ctx, sourceItemID, versionID, title)
+}
+
+func (s *stubIdentityGraphAdmin) UpdateEdition(ctx context.Context, itemID, versionID, revision int64, key string, undo bool) (catalog.EditionState, error) {
+	if s.editionFn != nil {
+		return s.editionFn(ctx, itemID, versionID, revision, key, undo)
+	}
+	return catalog.EditionState{}, errors.New("not implemented")
 }
 
 type stubWebhookLibAdmin struct {

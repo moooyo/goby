@@ -189,6 +189,71 @@ func TestAdminOnlyMarkersAndExternalSubtitleUpload(t *testing.T) {
 	}
 }
 
+func TestAdminCurationRoutesEmitAuditRecords(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	_, err := env.idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "auditadmin",
+		Password: "admin-password-audit",
+		Role:     identity.RoleAdmin,
+	})
+	if err != nil {
+		t.Fatalf("create auditadmin: %v", err)
+	}
+	adminTok, _, err := env.idSvc.Authenticate(ctx, "auditadmin", "admin-password-audit", "web", "aud-1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth auditadmin: %v", err)
+	}
+
+	type auditEvent struct {
+		actor  string
+		action string
+		target string
+		status int
+	}
+	var events []auditEvent
+	h := apiv1.NewHandler(apiv1.Config{
+		Identity: env.idSvc,
+		Catalog:  env.catSvc,
+		Curator:  newStubMediaCurator(env.catRepo, env.catSvc),
+		Auditor: func(_ http.ResponseWriter, _ *http.Request, p identity.Principal, action, target string, status int) {
+			events = append(events, auditEvent{actor: p.User.Username, action: action, target: target, status: status})
+		},
+	})
+	t.Cleanup(func() { _ = h.Close() })
+	mux := h.Routes()
+
+	if rec := doJSON(t, mux, http.MethodPut, "/api/v1/items/101/markers", adminTok, map[string]any{
+		"kind": "intro", "start_ms": 1000, "end_ms": 5000,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("PUT marker status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, mux, http.MethodDelete, "/api/v1/items/101/markers/intro", adminTok, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE marker status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	vttB64 := base64.StdEncoding.EncodeToString([]byte("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n"))
+	if rec := doJSON(t, mux, http.MethodPost, "/api/v1/items/101/subtitles", adminTok, map[string]any{
+		"codec": "vtt", "language": "eng", "content_base64": vttB64,
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("POST subtitle status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	want := []auditEvent{
+		{actor: "auditadmin", action: "item.marker_upsert", target: "item:101:marker:intro", status: http.StatusOK},
+		{actor: "auditadmin", action: "item.marker_delete", target: "item:101:marker:intro", status: http.StatusNoContent},
+		{actor: "auditadmin", action: "item.subtitle_upload", target: "item:101:subtitle:vtt", status: http.StatusCreated},
+	}
+	if len(events) != len(want) {
+		t.Fatalf("got %d audit events %+v, want %d", len(events), events, len(want))
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("audit[%d] = %+v, want %+v", i, events[i], want[i])
+		}
+	}
+}
+
 func TestAdminOnlySSETelemetrySignals(t *testing.T) {
 	env := setupTestEnv(t)
 	srv := httptest.NewServer(env.mux)

@@ -1,4 +1,4 @@
-package idcodec
+package emby
 
 import (
 	"math"
@@ -41,6 +41,29 @@ func TestParseFlexibleID(t *testing.T) {
 		if _, err := ParseFlexibleID(bad); err == nil {
 			t.Fatalf("ParseFlexibleID(%q) expected error", bad)
 		}
+	}
+}
+
+func TestCollectionIDDisjointFromCatalogID(t *testing.T) {
+	colHex := encodeEmbyCollectionID(42)
+	itemHex := EncodeHex32(42)
+	if colHex == itemHex {
+		t.Fatalf("collection ID %q collided with catalog item ID", colHex)
+	}
+	if got, ok := decodeEmbyCollectionID(colHex); !ok || got != 42 {
+		t.Fatalf("decodeEmbyCollectionID(%q) = (%d, %v), want (42, true)", colHex, got, ok)
+	}
+	if _, ok := decodeEmbyCollectionID(itemHex); ok {
+		t.Fatalf("decodeEmbyCollectionID unexpectedly accepted catalog item ID %q", itemHex)
+	}
+	if _, err := DecodeHex32(colHex); err == nil {
+		t.Fatalf("DecodeHex32 unexpectedly accepted collection ID %q", colHex)
+	}
+	if got, err := parseEmbyCollectionID(colHex); err != nil || got != 42 {
+		t.Fatalf("parseEmbyCollectionID(colHex) = (%d, %v), want (42, nil)", got, err)
+	}
+	if got, err := parseEmbyCollectionID("42"); err != nil || got != 42 {
+		t.Fatalf("parseEmbyCollectionID(dec) = (%d, %v), want (42, nil)", got, err)
 	}
 }
 

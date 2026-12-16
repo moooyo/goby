@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/ingest"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -164,7 +164,7 @@ func TestPG17DirectScaling(t *testing.T) {
 					continue
 				}
 				if protocol == "emby" {
-					urls[i] = srv.URL + "/emby/Videos/" + idcodec.EncodeHex32(id) + "/stream?Static=true"
+					urls[i] = srv.URL + "/emby/Videos/" + emby.EncodeHex32(id) + "/stream?Static=true"
 					continue
 				}
 				tok, prefix, err := node.MediaPlane().MintAssetTicket(ticket.Claims{UserID: id, SessionID: p.SessionID, AssetID: id, MediaRevision: 1, PolicyVersion: p.User.PolicyVersion, AuthGen: p.User.AuthGen, AllowDirect: true}, time.Hour)
@@ -285,7 +285,7 @@ func TestPG17DirectScaling(t *testing.T) {
 					t.Fatalf("independent active streams: %d/%d", active, n)
 				}
 				for i, id := range plays {
-					pgTestPostEmby(t, srv.URL+"/emby/Sessions/Playing/Stopped", tokens[i], map[string]any{"ItemId": idcodec.EncodeHex32(int64(i + 1)), "PlaySessionId": id, "PositionTicks": 0})
+					pgTestPostEmby(t, srv.URL+"/emby/Sessions/Playing/Stopped", tokens[i], map[string]any{"ItemId": emby.EncodeHex32(int64(i + 1)), "PlaySessionId": id, "PositionTicks": 0})
 				}
 				if active := len(node.Playstate().ActiveStreams(time.Now().UTC())); active != 0 {
 					t.Fatalf("leaked active streams: %d", active)
@@ -299,7 +299,7 @@ func TestPG17DirectScaling(t *testing.T) {
 // the returned signed URL. The fixture's extra stream rows model catalog cost.
 func directPlan(ctx context.Context, client *http.Client, origin, token string, id int64) (string, string, error) {
 	const profile = `{"DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mp4","VideoCodec":"mpeg4","AudioCodec":"aac"}]}}`
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/emby/Items/"+idcodec.EncodeHex32(id)+"/PlaybackInfo", strings.NewReader(profile))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/emby/Items/"+emby.EncodeHex32(id)+"/PlaybackInfo", strings.NewReader(profile))
 	if err != nil {
 		return "", "", err
 	}

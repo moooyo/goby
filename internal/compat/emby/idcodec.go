@@ -1,18 +1,25 @@
-package idcodec
+package emby
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"strconv"
+	"strings"
 )
 
-// ErrInvalidID indicates a malformed encoded identifier.
-var ErrInvalidID = errors.New("idcodec: invalid identifier")
+// ErrInvalidID indicates a malformed encoded Emby identifier.
+var ErrInvalidID = errors.New("emby: invalid identifier")
 
 const (
 	hexDigits    = "0123456789abcdef"
 	hexIDLen     = 32
 	v1MagicUpper = 0x676f627900010000 // "goby" + version 1
+
+	// embyCollectionMagicUpper distinguishes collection/playlist hex32 IDs from
+	// catalog item and library hex32 IDs (which use v1MagicUpper) so independent
+	// PostgreSQL IDENTITY sequences never collide in ParentId or ItemId.
+	embyCollectionMagicUpper uint64 = 0x676f627900010002
 )
 
 // EncodeHex32 encodes a positive int64 canonical primary key into a
@@ -83,8 +90,8 @@ func DecodeHex32(s string) (int64, error) {
 	return id, nil
 }
 
-// ParseFlexibleID parses either a canonical positive base-10 int64 ID (Native /
-// Plex ratingKey) or a 32-char hex ID (Emby).
+// ParseFlexibleID parses either a canonical positive base-10 int64 ID or an
+// Emby 32-char hex ID.
 func ParseFlexibleID(s string) (int64, error) {
 	if s == "" {
 		return 0, ErrInvalidID
@@ -101,6 +108,33 @@ func ParseFlexibleID(s string) (int64, error) {
 	return id, nil
 }
 
+func encodeEmbyCollectionID(id int64) string {
+	var raw [16]byte
+	binary.BigEndian.PutUint64(raw[0:8], embyCollectionMagicUpper)
+	binary.BigEndian.PutUint64(raw[8:16], uint64(id))
+	return hex.EncodeToString(raw[:])
+}
+
+func decodeEmbyCollectionID(s string) (int64, bool) {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
+	if len(cleaned) != hexIDLen {
+		return 0, false
+	}
+	raw, err := hex.DecodeString(cleaned)
+	if err != nil || len(raw) != 16 || binary.BigEndian.Uint64(raw[0:8]) != embyCollectionMagicUpper {
+		return 0, false
+	}
+	id := int64(binary.BigEndian.Uint64(raw[8:16]))
+	return id, id > 0
+}
+
+func parseEmbyCollectionID(raw string) (int64, error) {
+	if id, ok := decodeEmbyCollectionID(raw); ok {
+		return id, nil
+	}
+	return ParseFlexibleID(strings.TrimSpace(raw))
+}
+
 // mix64 is a bijective SplitMix64-style permutation over uint64.
 func mix64(x uint64) uint64 {
 	x ^= x >> 30
@@ -113,11 +147,11 @@ func mix64(x uint64) uint64 {
 
 // unmix64 is the exact algebraic inverse of mix64.
 func unmix64(x uint64) uint64 {
-	x ^= x >> 31 ^ x >> 62
+	x ^= x>>31 ^ x>>62
 	x *= 0x319642b2d24d8ec3
-	x ^= x >> 27 ^ x >> 54
+	x ^= x>>27 ^ x>>54
 	x *= 0x96de1b173f119089
-	x ^= x >> 30 ^ x >> 60
+	x ^= x>>30 ^ x>>60
 	return x
 }
 

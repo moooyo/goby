@@ -80,7 +80,9 @@ type Config struct {
 	SearchIndexDir   string
 	HWBackend        string
 	HWDevice         string
-	HelperBin        string
+	HelperBin        string // GOBY_MEDIA_WORKER_BIN (primary helper path or sibling discovery anchor)
+	VideoWorkerBin   string // GOBY_VIDEO_WORKER_BIN (explicit goby-video-worker override)
+	CPUWorkerBin     string // GOBY_CPU_WORKER_BIN (explicit goby-cpu-worker override)
 	HelperArgs       []string
 	WarmPoolSize     int
 	MaxPoolSlots     int
@@ -152,14 +154,12 @@ func (p *envParser) posInt(key string, def int) int {
 	}
 	return def
 }
-
 func (p *envParser) posInt32(key string, def int32) int32 {
 	if v, ok := p.parsePosInt(key, 32); ok {
 		return int32(v)
 	}
 	return def
 }
-
 func (p *envParser) posInt64(key string, def int64) int64 {
 	if v, ok := p.parsePosInt(key, 64); ok {
 		return v
@@ -194,9 +194,7 @@ func (p *envParser) durationMaxSec(key string, maxSec int) time.Duration {
 }
 
 // LoadConfigFromEnv reads goby configuration from process environment variables.
-func LoadConfigFromEnv() (Config, error) {
-	return LoadConfig(os.Getenv)
-}
+func LoadConfigFromEnv() (Config, error) { return LoadConfig(os.Getenv) }
 
 // LoadConfig reads goby configuration using the provided environment lookup function.
 func LoadConfig(getenv func(string) string) (Config, error) {
@@ -268,6 +266,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		HWBackend:        p.lower("GOBY_HW_BACKEND", ""),
 		HWDevice:         p.str("GOBY_HW_DEVICE", ""),
 		HelperBin:        p.str("GOBY_MEDIA_WORKER_BIN", ""),
+		VideoWorkerBin:   p.str("GOBY_VIDEO_WORKER_BIN", ""),
+		CPUWorkerBin:     p.str("GOBY_CPU_WORKER_BIN", ""),
 		WarmPoolSize:     p.posInt("GOBY_WARM_POOL_SIZE", 0),
 		MaxPoolSlots:     p.intRange("GOBY_MAX_POOL_SLOTS", 0, 1, 4096),
 		QueueTimeout:     p.durationMaxSec("GOBY_QUEUE_TIMEOUT", 60),
@@ -311,13 +311,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 // Validate checks general server configuration invariants across all sub-config groups.
 func (c Config) Validate() error {
-	if err := c.validateCoreLimits(); err != nil {
-		return err
+	for _, fn := range []func() error{c.validateCoreLimits, c.validateCompute, c.validateSecurityAndMetadata} {
+		if err := fn(); err != nil {
+			return err
+		}
 	}
-	if err := c.validateCompute(); err != nil {
-		return err
-	}
-	return c.validateSecurityAndMetadata()
+	return nil
 }
 
 func (c Config) validateCoreLimits() error {
@@ -370,16 +369,10 @@ func (c Config) validateSecurityAndMetadata() error {
 		return fmt.Errorf("config: GOBY_TICKET_PREVIOUS_SECRET must be at least %d bytes", minSecretBytes)
 	}
 	for _, f := range []struct{ env, val string }{
-		{"GOBY_HW_DEVICE", c.HWDevice},
-		{"GOBY_SEARCH_BIN", c.SearchBin},
-		{"GOBY_SEARCH_DIR", c.SearchIndexDir},
-		{"GOBY_MEDIA_WORKER_BIN", c.HelperBin},
-		{"GOBY_GPU_CACHE_DIR", c.GPUCacheDir},
-		{"GOBY_FONT_DIR", c.FontDir},
-		{"GOBY_METRICS_TOKEN", c.MetricsToken},
-		{"GOBY_WEBHOOK_TOKEN", c.WebhookToken},
-		{"GOBY_UI_DIR", c.UIDir},
-		{"GOBY_SECRETS_FILE", c.SecretsFile},
+		{"GOBY_HW_DEVICE", c.HWDevice}, {"GOBY_SEARCH_BIN", c.SearchBin}, {"GOBY_SEARCH_DIR", c.SearchIndexDir},
+		{"GOBY_MEDIA_WORKER_BIN", c.HelperBin}, {"GOBY_VIDEO_WORKER_BIN", c.VideoWorkerBin}, {"GOBY_CPU_WORKER_BIN", c.CPUWorkerBin},
+		{"GOBY_GPU_CACHE_DIR", c.GPUCacheDir}, {"GOBY_FONT_DIR", c.FontDir}, {"GOBY_METRICS_TOKEN", c.MetricsToken},
+		{"GOBY_WEBHOOK_TOKEN", c.WebhookToken}, {"GOBY_UI_DIR", c.UIDir}, {"GOBY_SECRETS_FILE", c.SecretsFile},
 		{"GOBY_METADATA_PROVIDERS", c.MetadataProviders},
 	} {
 		if strings.ContainsAny(f.val, "\x00\r\n") {

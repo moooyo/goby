@@ -3,6 +3,7 @@ package apiv1
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -58,7 +59,7 @@ type UploadExternalSubtitleRequest struct {
 	ContentBase64 string `json:"content_base64"`
 }
 
-func (h *Handler) handleUpsertMarker(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req UpsertMarkerRequest) (catalog.MediaMarker, error) {
+func (h *Handler) handleUpsertMarker(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req UpsertMarkerRequest, audit *httpedge.AuditScope) (catalog.MediaMarker, error) {
 	if h.catalog == nil || h.curator == nil {
 		return catalog.MediaMarker{}, httpedge.ServiceUnavailable("curation service unavailable")
 	}
@@ -66,12 +67,14 @@ func (h *Handler) handleUpsertMarker(_ http.ResponseWriter, r *http.Request, pri
 	if !ok {
 		return catalog.MediaMarker{}, httpedge.BadRequest("invalid itemId")
 	}
+	audit.SetTarget(fmt.Sprintf("item:%d", itemID))
 	kind := strings.ToLower(strings.TrimSpace(string(req.Kind)))
 	switch kind {
 	case "intro", "credits", "recap":
 	default:
 		return catalog.MediaMarker{}, httpedge.BadRequest("kind must be intro, credits, or recap")
 	}
+	audit.SetTarget(fmt.Sprintf("item:%d:marker:%s", itemID, kind))
 	if req.StartMS < 0 || req.EndMS <= req.StartMS {
 		return catalog.MediaMarker{}, httpedge.BadRequest("end_ms must be greater than start_ms (>= 0)")
 	}
@@ -99,7 +102,7 @@ func (h *Handler) handleUpsertMarker(_ http.ResponseWriter, r *http.Request, pri
 	return saved, nil
 }
 
-func (h *Handler) handleDeleteMarker(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (httpedge.NoBody, error) {
+func (h *Handler) handleDeleteMarker(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
 	if h.catalog == nil || h.curator == nil {
 		return httpedge.NoBody{}, httpedge.ServiceUnavailable("curation service unavailable")
 	}
@@ -107,12 +110,14 @@ func (h *Handler) handleDeleteMarker(_ http.ResponseWriter, r *http.Request, pri
 	if !ok {
 		return httpedge.NoBody{}, httpedge.BadRequest("invalid itemId")
 	}
+	audit.SetTarget(fmt.Sprintf("item:%d", itemID))
 	kind := strings.ToLower(strings.TrimSpace(r.PathValue("kind")))
 	switch kind {
 	case "intro", "credits", "recap":
 	default:
 		return httpedge.NoBody{}, httpedge.BadRequest("kind must be intro, credits, or recap")
 	}
+	audit.SetTarget(fmt.Sprintf("item:%d:marker:%s", itemID, kind))
 
 	var requestedAssetID int64
 	if raw := strings.TrimSpace(r.URL.Query().Get("asset_id")); raw != "" {
@@ -138,7 +143,7 @@ func (h *Handler) handleDeleteMarker(_ http.ResponseWriter, r *http.Request, pri
 	return httpedge.NoBody{}, nil
 }
 
-func (h *Handler) handleUploadExternalSubtitle(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req UploadExternalSubtitleRequest) (catalog.MediaStream, error) {
+func (h *Handler) handleUploadExternalSubtitle(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req UploadExternalSubtitleRequest, audit *httpedge.AuditScope) (catalog.MediaStream, error) {
 	if h.catalog == nil || h.curator == nil {
 		return catalog.MediaStream{}, httpedge.ServiceUnavailable("curation service unavailable")
 	}
@@ -146,11 +151,13 @@ func (h *Handler) handleUploadExternalSubtitle(_ http.ResponseWriter, r *http.Re
 	if !ok {
 		return catalog.MediaStream{}, httpedge.BadRequest("invalid itemId")
 	}
+	audit.SetTarget(fmt.Sprintf("item:%d", itemID))
 
 	codec, ok := normalizeSubtitleUploadCodec(req.Codec)
 	if !ok {
 		return catalog.MediaStream{}, httpedge.BadRequest("unsupported subtitle codec (supported: srt, vtt, ass, ssa, pgs, sup)")
 	}
+	audit.SetTarget(fmt.Sprintf("item:%d:subtitle:%s", itemID, codec))
 
 	rawBase64 := strings.TrimSpace(req.ContentBase64)
 	if rawBase64 == "" {

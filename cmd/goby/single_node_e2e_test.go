@@ -22,6 +22,7 @@ import (
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
+	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -30,7 +31,6 @@ import (
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -491,9 +491,9 @@ func TestSingleNodeEmbyFirstClassPlayback(t *testing.T) {
 		t.Fatalf("invalid emby auth response: %+v", embyAuth)
 	}
 
-	ep1Hex := idcodec.EncodeHex32(ep1ID)
-	ep2Hex := idcodec.EncodeHex32(ep2ID)
-	movieHex := idcodec.EncodeHex32(movieID)
+	ep1Hex := emby.EncodeHex32(ep1ID)
+	ep2Hex := emby.EncodeHex32(ep2ID)
+	movieHex := emby.EncodeHex32(movieID)
 
 	// 2. Emby PlaybackInfo on Episode 1.
 	pbReq, _ := http.NewRequest(http.MethodPost, embySrv.URL+"/emby/Items/"+ep1Hex+"/PlaybackInfo",

@@ -39,6 +39,7 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 	reg.RenameType(metacodec.EntityRef{}, "MetadataEntityRef")
 	reg.RenameType(metadata.ProviderCandidate{}, "MetadataCandidate")
 	reg.RenameType(catalog.MergeResult{}, "MergeItemsResult")
+	reg.RenameType(catalog.SplitResult{}, "SplitVersionResult")
 	reg.RenameType(EditionUpdateRequest{}, "EditionUpdate")
 	reg.RenameType(webhookFolderRef{}, "WebhookFolderRef")
 	reg.RenameType(webhookPathRef{}, "WebhookPathRef")

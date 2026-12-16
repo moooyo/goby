@@ -16,7 +16,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -193,7 +192,7 @@ func TestEmbyPlaybackInfoDirectRangeIsStatelessAndSubtitleSkipsUserState(t *test
 			},
 		},
 	})
-	pbReq := httptest.NewRequest(http.MethodPost, "/emby/Items/"+idcodec.EncodeHex32(itemID)+"/PlaybackInfo", bytes.NewReader(pbBody))
+	pbReq := httptest.NewRequest(http.MethodPost, "/emby/Items/"+EncodeHex32(itemID)+"/PlaybackInfo", bytes.NewReader(pbBody))
 	pbReq.Header.Set("X-Emby-Token", embyTok)
 	pbReq.Header.Set("Content-Type", "application/json")
 	pbRec := httptest.NewRecorder()
@@ -439,8 +438,8 @@ func TestEmbyTicketMediaAuthZeroGetUserAndCachedSubtitleDelivery(t *testing.T) {
 	h := adapter.Handler()
 
 	// Warm access via standard authenticated PlaybackInfo call (normal Emby client startup).
-	itemHex := idcodec.EncodeHex32(itemID)
-	assetHex := idcodec.EncodeHex32(assetID)
+	itemHex := EncodeHex32(itemID)
+	assetHex := EncodeHex32(assetID)
 	pbRec := httptest.NewRecorder()
 	pbReq := httptest.NewRequest(http.MethodPost, "/emby/Items/"+itemHex+"/PlaybackInfo", bytes.NewReader([]byte(`{}`)))
 	pbReq.Header.Set("X-Emby-Token", embyTok)

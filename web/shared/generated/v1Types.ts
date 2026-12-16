@@ -652,7 +652,7 @@ export interface V1Operations {
       200: UserSessionsResponse;
     };
   };
-  /** Revoke one active login session owned by the authenticated user and push session_revoked over WebSocket */
+  /** Revoke one active login session owned by the authenticated user and push session_revoked over SSE */
   revokeOwnSession: {
     method: 'DELETE';
     path: '/api/v1/auth/me/sessions/{sessionId}';

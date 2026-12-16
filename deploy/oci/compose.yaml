@@ -1,10 +1,11 @@
 # Goby 2-Container Single-Instance Stack
 #
 # Components:
-#   - postgres: PostgreSQL 17 (authoritative state + SKIP LOCKED jobs)
+#   - postgres: PostgreSQL 17 (sole authoritative state & backup target: goby-pgdata)
 #   - goby:     Hardened rootless server with embedded Player (/) and Admin (/admin/) SPAs,
-#               resident Rust goby-video-worker + goby-cpu-worker + goby-search (Tantivy),
-#               and auto-generated persistent first-boot secrets.
+#               in-process catalog search, resident Rust goby-video-worker + goby-cpu-worker,
+#               and one rebuildable local cache volume (goby-cache:/var/cache/goby).
+#               Set GOBY_TICKET_SECRET (>=32 bytes) to make the goby container 100% stateless.
 #
 # Quick start (zero manual secret setup):
 #   GOBY_MEDIA_DIR=/path/to/media docker compose -f deploy/oci/compose.yaml up -d --build
@@ -94,7 +95,9 @@ services:
       GOBY_SERVE_UI: "${GOBY_SERVE_UI:-true}"
       GOBY_UI_DIR: "${GOBY_UI_DIR:-}"
       GOBY_AUTO_SECRETS: "true"
-      GOBY_SECRETS_FILE: "${GOBY_SECRETS_FILE:-/var/lib/goby/blobs/.goby-secrets.json}"
+      GOBY_SECRETS_FILE: "${GOBY_SECRETS_FILE:-/var/cache/goby/blobs/.goby-secrets.json}"
+      # Set an explicit >=32-byte GOBY_TICKET_SECRET to make the goby container 100% stateless
+      # (leaving goby-pgdata as the sole volume requiring backup).
       GOBY_TICKET_SECRET: ${GOBY_TICKET_SECRET:-}
       GOBY_ENABLE_EMBY: "${GOBY_ENABLE_EMBY:-true}"
       GOBY_LOG_LEVEL: ${GOBY_LOG_LEVEL:-info}
@@ -105,10 +108,9 @@ services:
       GOBY_PG_FG_CONNS: ${GOBY_PG_FG_CONNS:-20}
       GOBY_PG_BG_CONNS: ${GOBY_PG_BG_CONNS:-8}
       GOBY_MEDIA_ROOT: /media
-      GOBY_BLOB_DIR: /var/lib/goby/blobs
-      GOBY_SEARCH_DIR: ${GOBY_SEARCH_DIR:-}
+      GOBY_BLOB_DIR: "${GOBY_BLOB_DIR:-/var/cache/goby/blobs}"
       GOBY_SEGCACHE_MAX_MB: ${GOBY_SEGCACHE_MAX_MB:-256}
-      GOBY_SEGCACHE_SPILL_DIR: ${GOBY_SEGCACHE_SPILL_DIR:-/var/cache/goby/segcache}
+      GOBY_SEGCACHE_SPILL_DIR: "${GOBY_SEGCACHE_SPILL_DIR:-/var/cache/goby/segcache}"
       GOBY_HW_BACKEND: ${GOBY_HW_BACKEND:-software}
       GOBY_HW_DEVICE: ${GOBY_HW_DEVICE:-}
       GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-video-worker
@@ -116,7 +118,7 @@ services:
       GOBY_MAX_POOL_SLOTS: ${GOBY_MAX_POOL_SLOTS:-}
       GOBY_MAX_JOBS_PER_HELPER: ${GOBY_MAX_JOBS_PER_HELPER:-}
       GOBY_QUEUE_TIMEOUT: ${GOBY_QUEUE_TIMEOUT:-}
-      GOBY_GPU_CACHE_DIR: /var/cache/goby-gpu
+      GOBY_GPU_CACHE_DIR: "${GOBY_GPU_CACHE_DIR:-/var/cache/goby/gpu}"
       GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-4000}
       GOBY_MAX_DOWNLOADS_PER_USER: ${GOBY_MAX_DOWNLOADS_PER_USER:-4}
       GOBY_MAX_BANDWIDTH_MBPS_PER_USER: ${GOBY_MAX_BANDWIDTH_MBPS_PER_USER:-0}
@@ -138,14 +140,8 @@ services:
       - goby-internal
     volumes:
       - type: volume
-        source: goby-blobs
-        target: /var/lib/goby/blobs
-      - type: volume
-        source: goby-segcache
-        target: /var/cache/goby/segcache
-      - type: volume
-        source: goby-gpu-cache
-        target: /var/cache/goby-gpu
+        source: goby-cache
+        target: /var/cache/goby
       - type: bind
         source: ${GOBY_MEDIA_DIR:?Set the read-only host media directory}
         target: /media
@@ -170,6 +166,4 @@ networks:
 
 volumes:
   goby-pgdata:
-  goby-blobs:
-  goby-segcache:
-  goby-gpu-cache:
+  goby-cache:

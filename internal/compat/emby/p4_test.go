@@ -19,7 +19,6 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -305,7 +304,7 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 	}
 
 	adapter := NewAdapter(Config{
-		ServerID:   idcodec.EncodeHex32(42),
+		ServerID:   EncodeHex32(42),
 		ServerName: "Goby-P4",
 		Identity:   idSvc,
 		Catalog:    catSvc,
@@ -341,7 +340,7 @@ func TestEmbyActiveEncodingsCancellationAndRBAC(t *testing.T) {
 	}
 
 	// 2. Non-admin cannot cancel another user's PlaySessionId.
-	req = httptest.NewRequest(http.MethodDelete, "/emby/Videos/ActiveEncodings?PlaySessionId="+idcodec.EncodeHex32(env.bobPrincipal.SessionID), nil)
+	req = httptest.NewRequest(http.MethodDelete, "/emby/Videos/ActiveEncodings?PlaySessionId="+EncodeHex32(env.bobPrincipal.SessionID), nil)
 	req.Header.Set("X-Emby-Token", env.aliceToken)
 	rec = httptest.NewRecorder()
 	env.handler.ServeHTTP(rec, req)
@@ -350,7 +349,7 @@ func TestEmbyActiveEncodingsCancellationAndRBAC(t *testing.T) {
 	}
 
 	// 3. Admin can cancel another user's PlaySessionId.
-	req = httptest.NewRequest(http.MethodDelete, "/emby/Videos/ActiveEncodings?PlaySessionId="+idcodec.EncodeHex32(env.bobPrincipal.SessionID), nil)
+	req = httptest.NewRequest(http.MethodDelete, "/emby/Videos/ActiveEncodings?PlaySessionId="+EncodeHex32(env.bobPrincipal.SessionID), nil)
 	req.Header.Set("X-Emby-Token", env.adminToken)
 	rec = httptest.NewRecorder()
 	env.handler.ServeHTTP(rec, req)
@@ -378,7 +377,7 @@ func TestEmbyConsumerEndpointsAndItemFilters(t *testing.T) {
 	}
 
 	// 2. GET /emby/MediaSegments/{itemId}
-	epHex := idcodec.EncodeHex32(203)
+	epHex := EncodeHex32(203)
 	req = httptest.NewRequest(http.MethodGet, "/emby/MediaSegments/"+epHex, nil)
 	req.Header.Set("X-Emby-Token", env.aliceToken)
 	rec = httptest.NewRecorder()
@@ -398,7 +397,7 @@ func TestEmbyConsumerEndpointsAndItemFilters(t *testing.T) {
 	}
 
 	// Restricted item MediaSegments -> 403.
-	req = httptest.NewRequest(http.MethodGet, "/emby/MediaSegments/"+idcodec.EncodeHex32(301), nil)
+	req = httptest.NewRequest(http.MethodGet, "/emby/MediaSegments/"+EncodeHex32(301), nil)
 	req.Header.Set("X-Emby-Token", env.aliceToken)
 	rec = httptest.NewRecorder()
 	env.handler.ServeHTTP(rec, req)
@@ -423,7 +422,7 @@ func TestEmbyConsumerEndpointsAndItemFilters(t *testing.T) {
 	}
 
 	// 4. GET /emby/Users/{userId}/Items/Counts
-	aliceHex := idcodec.EncodeHex32(env.alicePrincipal.User.ID)
+	aliceHex := EncodeHex32(env.alicePrincipal.User.ID)
 	req = httptest.NewRequest(http.MethodGet, "/emby/Users/"+aliceHex+"/Items/Counts", nil)
 	req.Header.Set("X-Emby-Token", env.aliceToken)
 	rec = httptest.NewRecorder()
@@ -457,7 +456,7 @@ func TestEmbyConsumerEndpointsAndItemFilters(t *testing.T) {
 	}
 
 	// 6. /Items filters: IsUnplayed, IsPlayed, IsFavorite, Genres, Years, NameStartsWith, Ids.
-	lib1Hex := idcodec.EncodeHex32(1)
+	lib1Hex := EncodeHex32(1)
 	checkFilter := func(query string, wantNames ...string) {
 		t.Helper()
 		u := "/emby/Users/" + aliceHex + "/Items?" + query
@@ -489,7 +488,7 @@ func TestEmbyConsumerEndpointsAndItemFilters(t *testing.T) {
 	checkFilter("ParentId="+lib1Hex+"&Years=2014,2021", "Dune", "Interstellar")
 	checkFilter("ParentId="+lib1Hex+"&NameStartsWith=i", "Interstellar")
 	checkFilter("ParentId="+lib1Hex+"&NameStartsWith=%23", "2001: A Space Odyssey")
-	checkFilter("Ids="+idcodec.EncodeHex32(101)+","+idcodec.EncodeHex32(301), "Interstellar")
+	checkFilter("Ids="+EncodeHex32(101)+","+EncodeHex32(301), "Interstellar")
 
 	// 7. POST /emby/Sessions/Logout revokes session immediately.
 	req = httptest.NewRequest(http.MethodPost, "/emby/Sessions/Logout", nil)
@@ -584,7 +583,7 @@ func TestEmbyDeviceProfileFidelityConditions(t *testing.T) {
 
 func TestEmbyImageResizeAndLRU(t *testing.T) {
 	env := newP4EmbyEnv(t)
-	itemHex := idcodec.EncodeHex32(101)
+	itemHex := EncodeHex32(101)
 
 	// 1. Downscale 800x600 PNG with maxWidth=200 (quantized upward to canonical bucket 240 -> 240x180 JPEG).
 	req := httptest.NewRequest(http.MethodGet, "/emby/Items/"+itemHex+"/Images/Primary?maxWidth=200&quality=75", nil)
@@ -641,8 +640,8 @@ func TestEmbyImageResizeAndLRU(t *testing.T) {
 
 func TestEmbySubtitleConversionAndStartPosTicksShift(t *testing.T) {
 	env := newP4EmbyEnv(t)
-	itemHex := idcodec.EncodeHex32(101)
-	assetHex := idcodec.EncodeHex32(5001)
+	itemHex := EncodeHex32(101)
+	assetHex := EncodeHex32(5001)
 
 	// 1. Stored ASS (index 2) requested as Stream.srt must convert to real SRT (never raw ASS!).
 	req := httptest.NewRequest(http.MethodGet, "/emby/Videos/"+itemHex+"/"+assetHex+"/Subtitles/2/Stream.srt", nil)
@@ -743,10 +742,10 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 	defer adapter.Close()
 	handler := adapter.Handler()
 
-	userHex := idcodec.EncodeHex32(principal.User.ID)
-	lib1Hex := idcodec.EncodeHex32(1)
-	season2Hex := idcodec.EncodeHex32(2)
-	series100Hex := idcodec.EncodeHex32(100)
+	userHex := EncodeHex32(principal.User.ID)
+	lib1Hex := EncodeHex32(1)
+	season2Hex := EncodeHex32(2)
+	series100Hex := EncodeHex32(100)
 
 	fetchItems := func(query string) []baseItemDto {
 		t.Helper()
@@ -796,7 +795,7 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 
 	// 5. Non-colliding Series #100 and Season #2 drill-downs work even without IncludeItemTypes.
 	seasonsOf100 := fetchItems("ParentId=" + series100Hex)
-	if len(seasonsOf100) != 1 || seasonsOf100[0].ID != idcodec.EncodeHex32(101) {
+	if len(seasonsOf100) != 1 || seasonsOf100[0].ID != EncodeHex32(101) {
 		t.Fatalf("ParentId=100 = %+v, want [Season 1 (#101)]", seasonsOf100)
 	}
 	episodesOf2 := fetchItems("ParentId=" + season2Hex)
@@ -885,7 +884,7 @@ func TestHandleItemCountsSingleQuery(t *testing.T) {
 
 	// Non-admin restricted to library 1 & 2 sees only those counts in a single call.
 	viewer := identity.Principal{User: identity.User{ID: 2, Username: "viewer", Role: identity.RoleUser, AllowedLibraries: []int64{1, 2}}}
-	gotViewer := runCounts(viewer, "/emby/Users/"+idcodec.EncodeHex32(2)+"/Items/Counts")
+	gotViewer := runCounts(viewer, "/emby/Users/"+EncodeHex32(2)+"/Items/Counts")
 	if gotViewer.MovieCount != 11 || gotViewer.SeriesCount != 3 || gotViewer.EpisodeCount != 42 || gotViewer.AlbumCount != 0 || gotViewer.SongCount != 0 || gotViewer.ItemCount != 56 {
 		t.Fatalf("viewer counts = %+v, want {11 3 42 0 0 56}", gotViewer)
 	}
@@ -894,4 +893,3 @@ func TestHandleItemCountsSingleQuery(t *testing.T) {
 			repo.countCalls.Load(), repo.browseCalls.Load())
 	}
 }
-

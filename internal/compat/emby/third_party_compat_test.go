@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 )
 
 func TestThirdPartyEmbyClientCompat(t *testing.T) {
@@ -59,8 +58,8 @@ func TestThirdPartyEmbyClientCompat(t *testing.T) {
 		t.Fatalf("unexpected User.Configuration: %+v", authRes.User.Configuration)
 	}
 	tok := authRes.AccessToken
-	userHex := idcodec.EncodeHex32(env.alicePrincipal.User.ID)
-	movieHex := idcodec.EncodeHex32(101)
+	userHex := EncodeHex32(env.alicePrincipal.User.ID)
+	movieHex := EncodeHex32(101)
 
 	// 2. X-Emby-Token in query param + bare /Items/{itemId} route (Fileball / SenPlayer / VidHub).
 	itemReq := httptest.NewRequest(http.MethodGet, "/Items/"+movieHex+"?X-Emby-Token="+tok, nil)

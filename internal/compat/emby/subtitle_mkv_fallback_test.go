@@ -13,7 +13,6 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
-	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -280,8 +279,8 @@ func TestEmbySubtitleOnTheFlyMKVFallbackWhenBlobKeyEmpty(t *testing.T) {
 		Now:        time.Now,
 	})
 	handler := adapter.Handler()
-	itemHex := idcodec.EncodeHex32(901)
-	assetHex := idcodec.EncodeHex32(9001)
+	itemHex := EncodeHex32(901)
+	assetHex := EncodeHex32(9001)
 
 	// 1. WebVTT extraction on the fly for SRT track (index 1, BlobKey == "").
 	req := httptest.NewRequest(http.MethodGet, "/emby/Videos/"+itemHex+"/"+assetHex+"/Subtitles/1/Stream.vtt", nil)
