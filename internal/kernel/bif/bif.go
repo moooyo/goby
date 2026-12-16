@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 )
 
 const (
@@ -29,10 +28,10 @@ const (
 	// the header field is zero.
 	DefaultIntervalMS uint32 = 1000
 
-	// MaxFrames bounds the number of thumbnails accepted by Encode and Decode.
+	// MaxFrames bounds the number of thumbnails accepted by Decode and Validate.
 	MaxFrames = 100_000
 
-	// MaxArchiveBytes bounds total encoded/decoded BIF size (128 MiB).
+	// MaxArchiveBytes bounds total decoded BIF size (128 MiB).
 	MaxArchiveBytes = 128 << 20
 )
 
@@ -63,69 +62,6 @@ type Archive struct {
 	Version    uint32
 	IntervalMS uint32
 	Frames     []Frame
-}
-
-// Encode writes a spec-compliant BIF v0 binary archive containing frames at
-// fixed intervalMS millisecond intervals to w.
-func Encode(w io.Writer, intervalMS uint32, frames [][]byte) error {
-	if w == nil {
-		return errors.New("bif: nil writer")
-	}
-	if len(frames) > MaxFrames {
-		return fmt.Errorf("%w: %d frames exceeds max %d", ErrArchiveTooLarge, len(frames), MaxFrames)
-	}
-	if intervalMS == 0 {
-		intervalMS = DefaultIntervalMS
-	}
-
-	indexBytes := uint64(len(frames)+1) * IndexEntrySize
-	curOffset := uint64(HeaderSize) + indexBytes
-	offsets := make([]uint32, len(frames)+1)
-
-	for i, frame := range frames {
-		if curOffset > MaxArchiveBytes || curOffset > math.MaxUint32 {
-			return fmt.Errorf("%w: offset %d exceeds limit", ErrArchiveTooLarge, curOffset)
-		}
-		offsets[i] = uint32(curOffset)
-		frameLen := uint64(len(frame))
-		if frameLen > MaxArchiveBytes || curOffset+frameLen > MaxArchiveBytes || curOffset+frameLen > math.MaxUint32 {
-			return fmt.Errorf("%w: total size exceeds limit", ErrArchiveTooLarge)
-		}
-		curOffset += frameLen
-	}
-	offsets[len(frames)] = uint32(curOffset)
-
-	var hdr [HeaderSize]byte
-	copy(hdr[0:8], Magic)
-	binary.LittleEndian.PutUint32(hdr[8:12], Version0)
-	binary.LittleEndian.PutUint32(hdr[12:16], uint32(len(frames)))
-	binary.LittleEndian.PutUint32(hdr[16:20], intervalMS)
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-
-	idxBuf := make([]byte, indexBytes)
-	for i := 0; i < len(frames); i++ {
-		pos := i * IndexEntrySize
-		binary.LittleEndian.PutUint32(idxBuf[pos:pos+4], uint32(i))
-		binary.LittleEndian.PutUint32(idxBuf[pos+4:pos+8], offsets[i])
-	}
-	sentinelPos := len(frames) * IndexEntrySize
-	binary.LittleEndian.PutUint32(idxBuf[sentinelPos:sentinelPos+4], SentinelTimestamp)
-	binary.LittleEndian.PutUint32(idxBuf[sentinelPos+4:sentinelPos+8], offsets[len(frames)])
-	if _, err := w.Write(idxBuf); err != nil {
-		return err
-	}
-
-	for _, frame := range frames {
-		if len(frame) == 0 {
-			continue
-		}
-		if _, err := w.Write(frame); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func validateRaw(raw []byte) (version, frameCount, intervalMS, sentinelOffset uint32, indexEnd uint64, err error) {

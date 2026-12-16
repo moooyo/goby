@@ -19,6 +19,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 const envWantRustMediaJobsMock = "GO_WANT_RUST_MEDIA_JOBS_MOCK"
@@ -263,7 +264,7 @@ func runRustMediaJobsMockHelper() int {
 					{0xFF, 0xD8, 0xFF, 0xE0, byte(len(inPayload) & 0xFF), 0xFF, 0xD9},
 					{0xFF, 0xD8, 0xFF, 0xE0, 0x42, 0xFF, 0xD9},
 				}
-				if err := bif.Encode(outFD, uint32(spec.IntervalMS), fakeFrames); err != nil {
+				if err := testutil.EncodeBIF(outFD, uint32(spec.IntervalMS), fakeFrames); err != nil {
 					closeAll()
 					_ = conn.Send(helperwire.Message{
 						Op:      helperwire.OpErr,
@@ -300,7 +301,7 @@ func runRustMediaJobsMockHelper() int {
 						{0xFF, 0xD8, 0xFF, 0xE0, byte(len(inPayload) & 0xFF), 0xFF, 0xD9},
 					}
 					bifFrames = len(fakeFrames)
-					_ = bif.Encode(outFD, uint32(spec.IntervalMS), fakeFrames)
+					_ = testutil.EncodeBIF(outFD, uint32(spec.IntervalMS), fakeFrames)
 				}
 				closeAll()
 				resBytes, _ := json.Marshal(media.RustAnalyzeVideoOutput{

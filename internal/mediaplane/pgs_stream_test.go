@@ -18,6 +18,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil/mediafmt"
 )
 
 func buildPGSTestDS(ptsMS int64, compState, objCount byte) []byte {
@@ -72,7 +73,7 @@ func TestServePGSManifestAndChunkedWindows(t *testing.T) {
 		t.Fatalf("put pgs: %v", err)
 	}
 	// Persist Rust-precomputed PGS window manifest sidecar (<pgsKey>.pgs-manifest.json).
-	precomputed, err := subtitle.BuildPGSWindowManifest(supBytes, subtitle.DefaultPGSWindowMS)
+	precomputed, err := mediafmt.BuildPGSWindowManifest(supBytes, subtitle.DefaultPGSWindowMS)
 	if err != nil {
 		t.Fatalf("BuildPGSWindowManifest: %v", err)
 	}
@@ -215,7 +216,7 @@ func TestPGSPrecomputedSidecarAndByteRangeRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("put pgs: %v", err)
 	}
-	precomputed, err := subtitle.BuildPGSWindowManifest(supBytes, subtitle.DefaultPGSWindowMS)
+	precomputed, err := mediafmt.BuildPGSWindowManifest(supBytes, subtitle.DefaultPGSWindowMS)
 	if err != nil {
 		t.Fatalf("BuildPGSWindowManifest: %v", err)
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 func TestRealRustHelperFontSubsetEndToEnd(t *testing.T) {
@@ -431,7 +432,7 @@ func TestRealRustHelperScanFontNamesMmapSubsetAndPrecomputedManifests(t *testing
 		t.Fatalf("unexpected precomputed PGSWindowManifest: %+v", pgsManifest)
 	}
 	// Verify Rust precomputed manifest matches Go BuildPGSWindowManifest identically.
-	goManifest, err := subtitle.BuildPGSWindowManifest(gotPGS.Data, subtitle.DefaultPGSWindowMS)
+	goManifest, err := testutil.BuildPGSWindowManifest(gotPGS.Data, subtitle.DefaultPGSWindowMS)
 	if err != nil {
 		t.Fatalf("BuildPGSWindowManifest: %v", err)
 	}
