@@ -24,23 +24,39 @@ type costRunner struct {
 	bytes, segments atomic.Int64
 }
 
+func (r *costRunner) record(i int, h mediaframe.Header, n int64, final bool) error {
+	if i >= 0 {
+		if h.Type == mediaframe.TypePart && h.PartIndex == 0 && !h.IsIDR() {
+			return fmt.Errorf("segment %d starts on a dependent frame", i)
+		}
+		r.bytes.Add(n)
+		if final {
+			// All requested fixture windows are full grid segments. A
+			// shortened job must not return only a valid leading fragment.
+			if h.Type != mediaframe.TypeSegDone || h.DurationUS < 3_900_000 || h.DurationUS > 4_100_000 {
+				return fmt.Errorf("segment %d: unexpected terminal frame %d, duration %d us", i, h.Type, h.DurationUS)
+			}
+			r.segments.Add(1)
+		}
+	}
+	return nil
+}
+
 func (r *costRunner) RunStreamFrames(ctx context.Context, req compute.SegmentRequest, emit func(int, mediaframe.Header, []byte, bool) error) error {
 	return r.HelperPoolRunner.RunStreamFrames(ctx, req, func(i int, h mediaframe.Header, p []byte, final bool) error {
-		if i >= 0 {
-			if h.Type == mediaframe.TypePart && h.PartIndex == 0 && !h.IsIDR() {
-				return fmt.Errorf("segment %d starts on a dependent frame", i)
-			}
-			r.bytes.Add(int64(len(p)))
-			if final {
-				// All requested fixture windows are full grid segments. A
-				// shortened job must not return only a valid leading fragment.
-				if h.Type != mediaframe.TypeSegDone || h.DurationUS < 3_900_000 || h.DurationUS > 4_100_000 {
-					return fmt.Errorf("segment %d: unexpected terminal frame %d, duration %d us", i, h.Type, h.DurationUS)
-				}
-				r.segments.Add(1)
-			}
+		if err := r.record(i, h, int64(len(p)), final); err != nil {
+			return err
 		}
 		return emit(i, h, p, final)
+	})
+}
+
+func (r *costRunner) RunStreamArenaFrames(ctx context.Context, req compute.SegmentRequest, emit func(int, compute.StreamPart, bool) error) error {
+	return r.HelperPoolRunner.RunStreamArenaFrames(ctx, req, func(i int, part compute.StreamPart, final bool) error {
+		if err := r.record(i, part.Header, part.Len(), final); err != nil {
+			return err
+		}
+		return emit(i, part, final)
 	})
 }
 
