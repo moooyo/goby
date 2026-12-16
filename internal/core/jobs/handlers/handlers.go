@@ -290,11 +290,11 @@ func RegisterAll(deps Deps) {
 				probedChapters = probeRes.Facts.Chapters
 				inlineSubIndices = probeRes.EmbeddedSubIndices
 				inlineSubItemID = probeRes.PrimaryItemID
-				if refreshed, refreshedBE, rerr := deps.AssetResolver.ResolveAsset(ctx, payload.AssetID); rerr == nil {
-					asset = refreshed
-					if refreshedBE != nil {
-						backend = refreshedBE
-					}
+				if probeRes.Facts.DurationMS > 0 {
+					asset.DurationMS = probeRes.Facts.DurationMS
+				}
+				if probeRes.PrimaryItemID > 0 && asset.ItemID <= 0 {
+					asset.ItemID = probeRes.PrimaryItemID
 				}
 			}
 		}
@@ -638,13 +638,11 @@ func RunAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			probedChapters = probeRes.Facts.Chapters
 			inlineSubIndices = probeRes.EmbeddedSubIndices
 			inlineSubItemID = probeRes.PrimaryItemID
-			if deps.AssetResolver != nil {
-				if refreshed, refreshedBE, rerr := deps.AssetResolver.ResolveAsset(ctx, asset.AssetID); rerr == nil {
-					asset = refreshed
-					if refreshedBE != nil {
-						backend = refreshedBE
-					}
-				}
+			if probeRes.Facts.DurationMS > 0 {
+				asset.DurationMS = probeRes.Facts.DurationMS
+			}
+			if probeRes.PrimaryItemID > 0 && asset.ItemID <= 0 {
+				asset.ItemID = probeRes.PrimaryItemID
 			}
 		}
 	}

@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +64,7 @@ type Dependencies struct {
 	IngestRepo        ingest.Repository
 	JobQueue          jobs.Queue
 	AssetResolver     media.AssetResolver
+	BGAssetResolver   media.AssetResolver
 
 	TranscodeRunner       compute.BackendRunner
 	LocalHardware         *hwspec.HardwareMatrix
@@ -77,6 +77,8 @@ type Dependencies struct {
 
 	PlaystateConfig playstate.Config
 	JobsConfig      jobs.RunnerConfig
+
+	pgDepsFilled bool
 }
 
 // Node is a complete, homogeneous, stateless goby server node.
@@ -147,6 +149,13 @@ func fillPGDependencies(cfg Config, pools *pg.Pools, storageReg *storage.Backend
 		bg = fg
 	}
 	if fg != nil {
+		var fgCatalogRepo *catalog.PGRepository
+		getFGCatalogRepo := func() *catalog.PGRepository {
+			if fgCatalogRepo == nil {
+				fgCatalogRepo = catalog.NewPGRepository(fg)
+			}
+			return fgCatalogRepo
+		}
 		if deps.IdentityRepo == nil {
 			if pools.Background != nil {
 				deps.IdentityRepo = identity.NewPGRepositoryWithMaintenance(fg, pools.Background)
@@ -155,19 +164,19 @@ func fillPGDependencies(cfg Config, pools *pg.Pools, storageReg *storage.Backend
 			}
 		}
 		if deps.CatalogRepo == nil {
-			deps.CatalogRepo = catalog.NewPGRepository(fg)
+			deps.CatalogRepo = getFGCatalogRepo()
 		}
 		if deps.CollectionsRepo == nil {
 			deps.CollectionsRepo = collections.NewPGRepository(fg)
 		}
 		if deps.CuratorStore == nil {
-			deps.CuratorStore = catalog.NewPGRepository(fg)
+			deps.CuratorStore = getFGCatalogRepo()
 		}
 		if deps.PlaystateStore == nil {
 			deps.PlaystateStore = playstate.NewPGStoreWithMaintenance(fg, pools.Background)
 		}
 		if deps.LibraryAdmin == nil {
-			deps.LibraryAdmin = adminapi.NewLibraryAdmin(catalog.NewPGRepository(fg), nil, cfg.MediaRoot)
+			deps.LibraryAdmin = adminapi.NewLibraryAdmin(getFGCatalogRepo(), nil, cfg.MediaRoot)
 		}
 		if deps.AssetResolver == nil && storageReg != nil {
 			deps.AssetResolver = media.NewPGAssetResolver(fg, storageReg)
@@ -189,12 +198,55 @@ func fillPGDependencies(cfg Config, pools *pg.Pools, storageReg *storage.Backend
 		if deps.ExternalSubtitleStore == nil {
 			deps.ExternalSubtitleStore = media.NewPGExternalSubtitleStore(bg)
 		}
+		if deps.BGAssetResolver == nil && storageReg != nil {
+			deps.BGAssetResolver = media.NewPGAssetResolver(bg, storageReg)
+		}
 		if deps.LibraryTargetResolver == nil && storageReg != nil {
 			bgPool := bg
 			deps.LibraryTargetResolver = func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
 				return media.ResolveLibraryTarget(resolveCtx, bgPool, storageReg, libraryID)
 			}
 		}
+	}
+	deps.pgDepsFilled = true
+}
+
+// dualAssetInvalidator wraps the foreground and background AssetResolvers so
+// CatalogProjector invalidations evict both caches without sharing pools or
+// letting background sweeps evict hot foreground playback entries.
+type dualAssetInvalidator struct {
+	media.AssetResolver
+	secondary media.AssetResolver
+}
+
+func (d dualAssetInvalidator) ContainsAssetResolver(target media.AssetResolver) bool {
+	return target != nil && (target == d.AssetResolver || target == d.secondary)
+}
+
+func (d dualAssetInvalidator) InvalidateAsset(assetID int64) {
+	if inv, ok := d.AssetResolver.(media.AssetCacheInvalidator); ok {
+		inv.InvalidateAsset(assetID)
+	}
+	if inv, ok := d.secondary.(media.AssetCacheInvalidator); ok {
+		inv.InvalidateAsset(assetID)
+	}
+}
+
+func (d dualAssetInvalidator) InvalidateLibrary(libraryID int64) {
+	if inv, ok := d.AssetResolver.(media.AssetCacheInvalidator); ok {
+		inv.InvalidateLibrary(libraryID)
+	}
+	if inv, ok := d.secondary.(media.AssetCacheInvalidator); ok {
+		inv.InvalidateLibrary(libraryID)
+	}
+}
+
+func (d dualAssetInvalidator) InvalidateAll() {
+	if inv, ok := d.AssetResolver.(media.AssetCacheInvalidator); ok {
+		inv.InvalidateAll()
+	}
+	if inv, ok := d.secondary.(media.AssetCacheInvalidator); ok {
+		inv.InvalidateAll()
 	}
 }
 
@@ -254,7 +306,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	if deps.Pools != nil {
+	if deps.Pools != nil && !deps.pgDepsFilled {
 		fillPGDependencies(cfg, deps.Pools, nil, &deps)
 	}
 
@@ -371,10 +423,17 @@ func (b *nodeBuilder) buildStorageAndCatalog() error {
 		b.searchRuntime.Close,
 	)
 
+	projAssetResolver := b.deps.AssetResolver
+	if b.deps.BGAssetResolver != nil && b.deps.BGAssetResolver != b.deps.AssetResolver {
+		projAssetResolver = dualAssetInvalidator{
+			AssetResolver: b.deps.AssetResolver,
+			secondary:     b.deps.BGAssetResolver,
+		}
+	}
 	b.projector = media.NewCatalogProjector(media.CatalogSyncConfig{
 		NodeID:        b.cfg.NodeID,
 		Catalog:       b.catalog,
-		AssetResolver: b.deps.AssetResolver,
+		AssetResolver: projAssetResolver,
 		OnProjected: func(batch catalog.CatalogProjectionBatch) {
 			if h := b.apiSink.Load(); h != nil {
 				h.NotifyCatalogProjected(batch)
@@ -650,6 +709,11 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 		},
 	})
 
+	bgAssetResolver := b.deps.BGAssetResolver
+	if bgAssetResolver == nil {
+		bgAssetResolver = b.deps.AssetResolver
+	}
+
 	pCfg := media.PipelinesConfig{
 		Logger:         b.logger,
 		Blobs:          b.derivedBlobs,
@@ -657,7 +721,7 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 		Prober:         mediaProber,
 		ProbeRepo:      probeRepo,
 		TargetResolver: b.deps.LibraryTargetResolver,
-		AssetResolver:  b.deps.AssetResolver,
+		AssetResolver:  bgAssetResolver,
 		Catalog:        b.catalog,
 		Notifier:       b.projector,
 		JobsRunner:     b.jobsRunner,
@@ -679,7 +743,7 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 		Metadata:              b.metadata,
 		Blobs:                 b.derivedBlobs,
 		Notifier:              b.projector,
-		AssetResolver:         b.deps.AssetResolver,
+		AssetResolver:         bgAssetResolver,
 		TargetResolver:        b.deps.LibraryTargetResolver,
 		ExternalSubtitleStore: b.deps.ExternalSubtitleStore,
 		AssetItemIDResolver:   pipelines.AssetItemIDResolver,
@@ -688,11 +752,17 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 	}
 	if hasSweepRepo {
 		handlerDeps.LocalIngestMarker = sweepRepo.MarkLocalIngestRevision
+		// AssetLocalIngestSweeper.processOne already calls MarkLocalIngestRevision
+		// on success, so omit LocalIngestMarker inside the sweeper callback to
+		// avoid double-writing media_assets.local_ingest_revision while preserving
+		// revision marking for standalone durable KindAssetLocalIngest jobs.
+		sweepHandlerDeps := handlerDeps
+		sweepHandlerDeps.LocalIngestMarker = nil
 		b.sweeper = ingest.NewAssetLocalIngestSweeper(sweepRepo, ingest.LocalIngestSweeperConfig{
 			PlaybackPressure: b.pressure.active,
 			Logger:           b.logger,
 			Process: func(sweepCtx context.Context, asset ingest.PendingLocalIngestAsset) error {
-				return handlers.RunAssetLocalIngest(sweepCtx, handlerDeps, ingest.AssetLocalIngestPayload{
+				return handlers.RunAssetLocalIngest(sweepCtx, sweepHandlerDeps, ingest.AssetLocalIngestPayload{
 					LibraryID:     asset.LibraryID,
 					AssetID:       asset.AssetID,
 					ItemID:        asset.ItemID,
@@ -891,24 +961,20 @@ func resolveNodeBlobs(cfg Config, deps Dependencies) (custom, derived blob.Store
 		if customPool == nil {
 			customPool = deps.Pools.Foreground
 		}
-		if derived == nil {
-			if strings.TrimSpace(cfg.BlobDir) != "" {
-				derived, err = blob.BuildStore(blob.StoreConfig{BlobDir: cfg.BlobDir})
-				if err != nil {
-					return nil, nil, err
-				}
-			} else {
-				derived = blob.NewMemoryStore()
-			}
-		}
-		var customStore blob.Store = blob.NewPGCustomBlobStore(customPool)
 		if strings.TrimSpace(cfg.BlobDir) != "" {
-			customStore, err = blob.NewDiskReadThroughCache(customStore, filepath.Join(cfg.BlobDir, "custom-cache"), blob.DefaultCustomBlobCacheMaxBytes)
-			if err != nil {
-				return nil, nil, err
+			customStore, builtDerived, buildErr := blob.BuildStores(blob.StoreConfig{BlobDir: cfg.BlobDir}, customPool)
+			if buildErr != nil {
+				return nil, nil, buildErr
 			}
+			if derived == nil {
+				derived = builtDerived
+			}
+			return customStore, derived, nil
 		}
-		return customStore, derived, nil
+		if derived == nil {
+			derived = blob.NewMemoryStore()
+		}
+		return blob.NewPGCustomBlobStore(customPool), derived, nil
 	}
 	if derived == nil {
 		derived = blob.NewMemoryStore()
@@ -951,8 +1017,17 @@ func buildPGAdminProviders(
 	}
 	if diagPool != nil {
 		var invFn func(int64)
-		if inv, ok := deps.AssetResolver.(interface{ InvalidateAsset(int64) }); ok {
-			invFn = inv.InvalidateAsset
+		fgInv, hasFGInv := deps.AssetResolver.(interface{ InvalidateAsset(int64) })
+		bgInv, hasBGInv := deps.BGAssetResolver.(interface{ InvalidateAsset(int64) })
+		if hasFGInv || hasBGInv {
+			invFn = func(assetID int64) {
+				if hasFGInv {
+					fgInv.InvalidateAsset(assetID)
+				}
+				if hasBGInv && deps.BGAssetResolver != deps.AssetResolver {
+					bgInv.InvalidateAsset(assetID)
+				}
+			}
 		}
 		mediaDiag = adminapi.NewMediaDiagnosticsAdmin(
 			catalogdiag.NewDiagnosticsStore(diagPool),

@@ -43,6 +43,7 @@ type ProbeFlightResult struct {
 	Updated            bool
 	EmbeddedSubIndices []int
 	PrimaryItemID      int64
+	ItemIDs            []int64
 }
 
 // AnalyzerConfig configures an Analyzer coordinating on-demand probing,
@@ -117,36 +118,46 @@ func NormalizeTrickplayIntervalMS(raw uint32) uint32 {
 	return raw
 }
 
-// InvalidateAssetAndItems performs targeted DetailCache + AssetResolver
-// invalidation for all catalog items referencing assetID (across both
-// media_versions and playable_segments) without triggering a full-library
-// RefreshLibrary wipe.
-func InvalidateAssetAndItems(
+func assetResolverCoveredBy(projResolver, target AssetResolver) bool {
+	if projResolver == nil || target == nil {
+		return false
+	}
+	if projResolver == target {
+		return true
+	}
+	if checker, ok := projResolver.(interface{ ContainsAssetResolver(AssetResolver) bool }); ok {
+		return checker.ContainsAssetResolver(target)
+	}
+	return false
+}
+
+func invalidateAssetWithKnownItems(
 	ctx context.Context,
 	assetResolver AssetResolver,
 	cat *catalog.Service,
 	notifier catalog.CatalogNotifier,
-	assetID, libraryID, fallbackItemID int64,
+	assetID, libraryID int64,
+	itemIDs []int64,
 	reason string,
 ) {
-	if inv, ok := assetResolver.(interface{ InvalidateAsset(int64) }); ok && assetID > 0 {
-		inv.InvalidateAsset(assetID)
-	}
-	var itemIDs []int64
-	if r, ok := assetResolver.(interface {
-		ResolveAssetItemIDs(context.Context, int64) ([]int64, error)
-	}); ok && assetID > 0 {
-		if resolved, err := r.ResolveAssetItemIDs(ctx, assetID); err == nil && len(resolved) > 0 {
-			itemIDs = resolved
+	proj, isProj := notifier.(*CatalogProjector)
+	if !(isProj && proj != nil && assetResolverCoveredBy(proj.cfg.AssetResolver, assetResolver)) {
+		if inv, ok := assetResolver.(interface{ InvalidateAsset(int64) }); ok && assetID > 0 {
+			inv.InvalidateAsset(assetID)
 		}
 	}
-	if len(itemIDs) == 0 && fallbackItemID > 0 {
-		itemIDs = []int64{fallbackItemID}
-	}
-	if cat != nil {
-		for _, id := range itemIDs {
-			if id > 0 {
-				cat.InvalidateDetail(id)
+	// When notifier is a CatalogProjector bound to cat, NotifyCatalogChanged
+	// already performs a single library-scoped RefreshItems for itemIDs. Calling
+	// cat.InvalidateDetail first would duplicate detail eviction and bump the
+	// global catalog generation whenever a cold item is absent from detailCache.
+	if !(isProj && proj != nil && proj.cfg.Catalog == cat) && cat != nil && len(itemIDs) > 0 {
+		if libraryID > 0 {
+			_ = cat.RefreshItems(ctx, libraryID, itemIDs)
+		} else {
+			for _, id := range itemIDs {
+				if id > 0 {
+					cat.InvalidateDetail(id)
+				}
 			}
 		}
 	}
@@ -159,6 +170,32 @@ func InvalidateAssetAndItems(
 			Reason:    reason,
 		})
 	}
+}
+
+// InvalidateAssetAndItems performs targeted DetailCache + AssetResolver
+// invalidation for all catalog items referencing assetID (across both
+// media_versions and playable_segments) without triggering a full-library
+// RefreshLibrary wipe.
+func InvalidateAssetAndItems(
+	ctx context.Context,
+	assetResolver AssetResolver,
+	cat *catalog.Service,
+	notifier catalog.CatalogNotifier,
+	assetID, libraryID, fallbackItemID int64,
+	reason string,
+) {
+	var itemIDs []int64
+	if r, ok := assetResolver.(interface {
+		ResolveAssetItemIDs(context.Context, int64) ([]int64, error)
+	}); ok && assetID > 0 {
+		if resolved, err := r.ResolveAssetItemIDs(ctx, assetID); err == nil && len(resolved) > 0 {
+			itemIDs = resolved
+		}
+	}
+	if len(itemIDs) == 0 && fallbackItemID > 0 {
+		itemIDs = []int64{fallbackItemID}
+	}
+	invalidateAssetWithKnownItems(ctx, assetResolver, cat, notifier, assetID, libraryID, itemIDs, reason)
 }
 
 // RunMediaAnalysis generates trickplay BIF archives and extracts container
@@ -442,26 +479,10 @@ func (a *Analyzer) EnsureAssetProbedEx(
 			if len(itemIDs) > 0 {
 				primaryItemID = itemIDs[0]
 			}
-			if len(facts.Chapters) > 0 {
-				_ = a.replaceContainerChapters(flightCtx, assetID, facts.Chapters, nil)
-			}
-			if inv, ok := a.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
-				inv.InvalidateAsset(assetID)
-			}
-			if a.catalog != nil {
-				for _, itemID := range itemIDs {
-					a.catalog.InvalidateDetail(itemID)
-				}
-			}
-			if a.notifier != nil {
-				a.notifier.NotifyCatalogChanged(flightCtx, catalog.CatalogDelta{
-					LibraryID: libraryID,
-					ItemIDs:   itemIDs,
-					AssetIDs:  []int64{assetID},
-					AssetOnly: true,
-					Reason:    "rust_probe",
-				})
-			}
+			// UpdateAssetProbeFacts already persisted container chapters (including
+			// promoted intro/credits markers) atomically in the same transaction;
+			// emit a single deduplicated cache/projector invalidation here.
+			invalidateAssetWithKnownItems(flightCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, itemIDs, "rust_probe")
 			isMKV := isMKVRelPathOrContainer(facts.Container, relPath)
 			for _, st := range facts.Streams {
 				if st.Kind == probe.KindSubtitle {
@@ -494,6 +515,7 @@ func (a *Analyzer) EnsureAssetProbedEx(
 			Updated:            updated,
 			EmbeddedSubIndices: embeddedSubIndices,
 			PrimaryItemID:      primaryItemID,
+			ItemIDs:            itemIDs,
 		}, nil
 	}
 
@@ -540,7 +562,7 @@ func (a *Analyzer) AnalyzeChaptersAndMarkers(
 				"err", chErr,
 			)
 		}
-	} else if len(chapters) > 0 {
+	} else if !alreadyProbed && len(chapters) > 0 {
 		if err := a.replaceContainerChapters(ctx, assetID, chapters, subStore); err != nil {
 			return false, err
 		}
@@ -658,23 +680,7 @@ func (a *Analyzer) upsertAutoDetectedMarkers(
 // ClassifyChapterMarkerKind maps common multilingual chapter titles to "intro"
 // or "credits" marker kinds, or "" when the chapter is a regular scene marker.
 func ClassifyChapterMarkerKind(title string) string {
-	norm := strings.ToLower(strings.TrimSpace(title))
-	if norm == "" {
-		return ""
-	}
-	switch norm {
-	case "intro", "opening", "op", "opening credits", "opening theme", "title sequence", "片头", "片头曲":
-		return "intro"
-	case "credits", "end credits", "ending", "ed", "outro", "closing", "closing credits", "ending theme", "片尾", "片尾曲":
-		return "credits"
-	}
-	if strings.HasPrefix(norm, "opening ") || strings.HasPrefix(norm, "op ") || strings.Contains(norm, "opening theme") {
-		return "intro"
-	}
-	if strings.HasPrefix(norm, "ending ") || strings.HasPrefix(norm, "end credits") || strings.Contains(norm, "closing credits") {
-		return "credits"
-	}
-	return ""
+	return ingest.ClassifyChapterMarkerKind(title)
 }
 
 func chapterMarkersCoverIntroCredits(chapters []probe.ChapterFacts) (hasIntro, hasCredits bool) {

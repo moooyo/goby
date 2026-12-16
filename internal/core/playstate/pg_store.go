@@ -581,13 +581,22 @@ func NewPGStore(pool *pgxpool.Pool) *PGStore {
 	return NewPGStoreWithMaintenance(pool, pool)
 }
 
-// NewPGStoreWithMaintenance keeps telemetry, async rollups, and retention off
-// the foreground progress and stop pool. Both pools must address the same DB.
+// NewPGStoreWithMaintenance keeps coalesced heartbeat progress flushes,
+// telemetry, async rollups, and retention off the foreground stop/toggle pool.
+// Both pools must address the same DB.
 func NewPGStoreWithMaintenance(pool, maintenance *pgxpool.Pool) *PGStore {
 	if maintenance == nil {
 		maintenance = pool
 	}
 	return &PGStore{pool: pool, maintenance: maintenance}
+}
+
+// SetBackgroundPool overrides the background pool used for coalesced heartbeat
+// progress flushes, telemetry, async rollups, and retention maintenance.
+func (p *PGStore) SetBackgroundPool(bg *pgxpool.Pool) {
+	if p != nil && bg != nil {
+		p.maintenance = bg
+	}
 }
 
 func eventUnixMS(t time.Time) int64 {
@@ -738,10 +747,18 @@ func isOrderedProgressByUserItem(items []ProgressDelta) bool {
 }
 
 // UpsertProgressBatch persists coalesced playback position deltas in canonical
-// (user_id ASC, item_id ASC) lock order across bounded UNNEST chunks. Unknown
-// item_ids are silently skipped via INNER JOIN catalog_items.
+// (user_id ASC, item_id ASC) lock order across bounded UNNEST chunks on the
+// background pool. Unknown or soft-deleted item_ids are silently skipped via
+// INNER JOIN catalog_items.
 func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelta) error {
-	if p == nil || p.pool == nil || len(deltas) == 0 {
+	if p == nil || len(deltas) == 0 {
+		return nil
+	}
+	bgPool := p.maintenance
+	if bgPool == nil {
+		bgPool = p.pool
+	}
+	if bgPool == nil {
 		return nil
 	}
 	ordered := deltas
@@ -775,7 +792,7 @@ func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelt
 		}
 		var err error
 		for attempt := 0; attempt <= pgDeadlockMaxRetries; attempt++ {
-			_, err = p.pool.Exec(ctx, pgUpsertProgressBatchSQL,
+			_, err = bgPool.Exec(ctx, pgUpsertProgressBatchSQL,
 				userIDs, itemIDs, posMS, lastPlayed, playbackIDs,
 			)
 			if err == nil || !isPGDeadlock(err) || attempt == pgDeadlockMaxRetries || ctx.Err() != nil {
