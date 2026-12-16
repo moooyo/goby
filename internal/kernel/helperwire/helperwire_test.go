@@ -175,6 +175,30 @@ func TestSocketPairTaggedEnvelopeRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected cancel: %+v err=%v", gotCancel, err)
 	}
 
+	seekSpecJSON, err := json.Marshal(SeekSpec{
+		StartMS:         12000,
+		StartSeg:        3,
+		SegmentCount:    4,
+		SeekEpoch:       2,
+		SeekAnchorMS:    12000,
+		TotalDurationMS: 60000,
+		SegmentGridMS:   4000,
+	})
+	if err != nil {
+		t.Fatalf("marshal seek spec: %v", err)
+	}
+	if err := parent.Send(Message{Op: OpSeek, ID: 7, Spec: seekSpecJSON}); err != nil {
+		t.Fatalf("Send seek: %v", err)
+	}
+	gotSeek, _, err := child.RecvMessage()
+	if err != nil || gotSeek.Op != OpSeek || gotSeek.ID != 7 {
+		t.Fatalf("unexpected seek: %+v err=%v", gotSeek, err)
+	}
+	var decodedSeek SeekSpec
+	if err := json.Unmarshal(gotSeek.Spec, &decodedSeek); err != nil || decodedSeek.StartMS != 12000 || decodedSeek.StartSeg != 3 || decodedSeek.SeekEpoch != 2 || decodedSeek.SegmentGridMS != 4000 {
+		t.Fatalf("unexpected seek spec: %+v err=%v", decodedSeek, err)
+	}
+
 	if err := child.Send(Message{Op: OpDone, ID: 7, JobID: "j-1", Canceled: true, EncodeMS: 12, Frames: 5, Result: json.RawMessage(`{"ok":true}`)}); err != nil {
 		t.Fatalf("Send done: %v", err)
 	}

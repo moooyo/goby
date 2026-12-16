@@ -200,9 +200,10 @@ type warmHelper struct {
 	waitDone chan struct{}
 	waitErr  error
 
-	pid      int
-	maxSlots int
-	ready    helperwire.ReadyPayload
+	pid          int
+	maxSlots     int
+	ready        helperwire.ReadyPayload
+	activeJobSeq atomic.Uint64
 
 	// Affinity key and idleList membership are guarded exclusively by Pool.idleMu.
 	lastStreamKey string

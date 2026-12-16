@@ -4,7 +4,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
-use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
+use goby_helper_wire::{CancelState, JobResult, JobStartPayload, SeekRequest};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, rational, to_cstring, AvCodecCtx,
     AvFormatInput, AvFrame, AvPacket, OpenInput,
@@ -33,6 +33,14 @@ const PIPELINE_Q1_CAPACITY: usize = 3;
 /// Preserves generous headroom inside the 16-surface hardware encode pool.
 const PIPELINE_Q2_CAPACITY: usize = 3;
 
+/// Pre-allocated `AvFrame` free-list ring capacity for Stage 1 <-> Stage 2.
+/// Covers `Q1[3]` + Stage 1 active decode slot + Stage 2 active render + 1 VA-API overlap slot.
+const Q1_FRAME_RING_SIZE: usize = 6;
+
+/// Pre-allocated `AvFrame` free-list ring capacity for Stage 2 <-> Stage 3.
+/// Covers `Q2[3]` + Stage 2 render slot + Stage 3 encode slot + headroom.
+const Q2_FRAME_RING_SIZE: usize = 6;
+
 /// Uniquely owned `AvFrame` transferred between pipeline stages.
 ///
 /// SAFETY: `AVFrame` owns its struct allocation exclusively and uses thread-safe
@@ -40,6 +48,47 @@ const PIPELINE_Q2_CAPACITY: usize = 3;
 /// for underlying pixel/HW-surface buffers.
 struct SendAvFrame(AvFrame);
 unsafe impl Send for SendAvFrame {}
+
+/// Unrefs `frame` immediately (releasing any underlying HW surface / pixel
+/// buffer back to its pool) and returns the empty `AVFrame` shell to the
+/// non-blocking return ring. Never blocks on shutdown or ring overflow.
+#[inline]
+fn recycle_av_frame(mut frame: AvFrame, ret_tx: &mpsc::SyncSender<SendAvFrame>) {
+    frame.unref();
+    let _ = ret_tx.try_send(SendAvFrame(frame));
+}
+
+/// Acquires a recycled empty `AvFrame` shell from the return ring without
+/// blocking, falling back to `AvFrame::alloc()` only if the ring is momentarily
+/// empty.
+#[inline]
+fn acquire_recycled_frame(ret_rx: Option<&mpsc::Receiver<SendAvFrame>>) -> Option<AvFrame> {
+    if let Some(rx) = ret_rx {
+        if let Ok(SendAvFrame(frame)) = rx.try_recv() {
+            return Some(frame);
+        }
+    }
+    AvFrame::alloc()
+}
+
+fn preseed_frame_ring(ret_tx: &mpsc::SyncSender<SendAvFrame>, count: usize) {
+    for _ in 0..count {
+        if let Some(frame) = AvFrame::alloc() {
+            if ret_tx.try_send(SendAvFrame(frame)).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+struct SeekBarrier {
+    start_ms: i64,
+    start_seg: u32,
+    seek_epoch: u64,
+    seek_anchor_ms: i64,
+    grid_ms: i64,
+    arena_file: Option<File>,
+}
 
 struct DecodedFrameMsg {
     frame: SendAvFrame,
@@ -53,12 +102,23 @@ struct RenderedFrameMsg {
     rel_us: i64,
 }
 
+enum Stage1Event {
+    Frame(DecodedFrameMsg),
+    SeekReset(SeekBarrier),
+}
+
+enum Stage2Event {
+    Frame(RenderedFrameMsg),
+    SeekReset(SeekBarrier),
+}
+
 enum DemuxDecodeEvent {
     Frame {
         frame: AvFrame,
         frame_us: i64,
         bitmap_cue: Option<Arc<BitmapCue>>,
     },
+    SeekPending,
     Eof,
     Stopped,
 }
@@ -140,13 +200,130 @@ impl<'a> VideoDemuxDecoder<'a> {
         Some(rel_us)
     }
 
+    /// Repositions the demuxer, flushes the video decoder & optional bitmap
+    /// subtitle decoder, and resets `DemuxTimingState` for an in-place `OpSeek`.
+    fn apply_seek(
+        &mut self,
+        seek: SeekRequest,
+        default_grid_ms: i64,
+        initial_duration_ms: i64,
+    ) -> Result<(SeekBarrier, i64), JobResult> {
+        if !self.ifmt.is_seekable() {
+            return Err(JobResult::error(
+                "seek_failed",
+                true,
+                "in-place OpSeek requires a seekable input stream",
+            ));
+        }
+
+        self.pkt.unref();
+        self.vdec_frame.unref();
+        self.has_pending_pkt = false;
+        self.flushing = false;
+        self.eof = false;
+        self.emitted_frames = 0;
+
+        self.ifmt.reset_for_seek();
+
+        let nopts = av_nopts();
+        let start_time = unsafe { (*self.ifmt.as_mut_ptr()).start_time };
+        let base_us = if start_time != nopts { start_time } else { 0 };
+        let start_ms = seek.spec.start_ms.max(0);
+        let pre_roll_ms = if seek.spec.pre_roll_ms > 0 {
+            seek.spec.pre_roll_ms
+        } else {
+            self.pre_roll_ms
+        };
+        let seek_ms = if pre_roll_ms > 0 {
+            start_ms.saturating_sub(pre_roll_ms)
+        } else {
+            start_ms
+        };
+
+        let serr = unsafe {
+            ffi::av_seek_frame(
+                self.ifmt.as_mut_ptr(),
+                -1,
+                base_us + seek_ms * 1000,
+                ffi::AVSEEK_FLAG_BACKWARD as c_int,
+            )
+        };
+        if serr < 0 {
+            return Err(JobResult::error(
+                "seek_failed",
+                true,
+                format!("in-place OpSeek av_seek_frame failed: {}", av_err_string(serr)),
+            ));
+        }
+
+        unsafe {
+            ffi::avcodec_flush_buffers(self.vdec_ctx.as_mut_ptr());
+        }
+        if let Some(ref mut b) = self.sub_burner {
+            b.flush();
+        }
+
+        let trim_enabled = start_ms > 0;
+        let target_start_us = base_us + start_ms * 1000;
+        self.timing = DemuxTimingState {
+            in_vstream_tb: self.timing.in_vstream_tb,
+            is_seekable: true,
+            trim_enabled,
+            first_ts_seen: start_time != nopts,
+            base_us,
+            target_start_us,
+            rel_origin_set: trim_enabled,
+            rel_origin_us: target_start_us,
+        };
+
+        let grid_ms = if seek.spec.segment_grid_ms > 0 {
+            seek.spec.segment_grid_ms
+        } else if default_grid_ms > 0 {
+            default_grid_ms
+        } else {
+            4000
+        };
+        let start_seg = if seek.spec.start_seg >= 0 {
+            seek.spec.start_seg as u32
+        } else {
+            (start_ms / grid_ms) as u32
+        };
+        let seek_anchor_ms = if seek.spec.seek_anchor_ms > 0 {
+            seek.spec.seek_anchor_ms
+        } else {
+            start_ms
+        };
+        let new_duration_ms = if seek.spec.duration_ms > 0 {
+            seek.spec.duration_ms
+        } else if seek.spec.segment_count > 0 {
+            (seek.spec.segment_count as i64).saturating_mul(grid_ms)
+        } else if seek.spec.total_duration_ms > start_ms {
+            seek.spec.total_duration_ms - start_ms
+        } else {
+            initial_duration_ms
+        };
+
+        Ok((
+            SeekBarrier {
+                start_ms,
+                start_seg,
+                seek_epoch: seek.spec.seek_epoch,
+                seek_anchor_ms,
+                grid_ms,
+                arena_file: seek.arena_file,
+            },
+            new_duration_ms,
+        ))
+    }
+
     /// Advances the demuxer and decoder until the next non-trimmed visible
-    /// video frame is produced, container + DPB flush reaches EOF, or
-    /// `should_stop()` triggers early shutdown.
+    /// video frame is produced, an in-band `OpSeek` arrives, container + DPB
+    /// flush reaches EOF, or `should_stop()` triggers early shutdown.
     fn next_frame(
         &mut self,
         should_stop: &impl Fn() -> bool,
         cancel: &CancelState,
+        ret_q1_rx: Option<&mpsc::Receiver<SendAvFrame>>,
     ) -> Result<DemuxDecodeEvent, JobResult> {
         if self.eof {
             return Ok(DemuxDecodeEvent::Eof);
@@ -160,6 +337,9 @@ impl<'a> VideoDemuxDecoder<'a> {
             loop {
                 if should_stop() {
                     return Ok(DemuxDecodeEvent::Stopped);
+                }
+                if cancel.has_seek() {
+                    return Ok(DemuxDecodeEvent::SeekPending);
                 }
                 let rerr = unsafe {
                     ffi::avcodec_receive_frame(
@@ -209,7 +389,7 @@ impl<'a> VideoDemuxDecoder<'a> {
                     None
                 };
 
-                let Some(next_buf) = AvFrame::alloc() else {
+                let Some(next_buf) = acquire_recycled_frame(ret_q1_rx) else {
                     self.vdec_frame.unref();
                     return Err(JobResult::error(
                         "oom",
@@ -236,6 +416,11 @@ impl<'a> VideoDemuxDecoder<'a> {
                     self.pkt.unref();
                     self.has_pending_pkt = false;
                     return Ok(DemuxDecodeEvent::Stopped);
+                }
+                if cancel.has_seek() {
+                    self.pkt.unref();
+                    self.has_pending_pkt = false;
+                    return Ok(DemuxDecodeEvent::SeekPending);
                 }
                 let serr = unsafe {
                     ffi::avcodec_send_packet(self.vdec_ctx.as_mut_ptr(), self.pkt.as_ptr())
@@ -269,6 +454,9 @@ impl<'a> VideoDemuxDecoder<'a> {
             loop {
                 if should_stop() {
                     return Ok(DemuxDecodeEvent::Stopped);
+                }
+                if cancel.has_seek() {
+                    return Ok(DemuxDecodeEvent::SeekPending);
                 }
                 let err = unsafe {
                     ffi::av_read_frame(self.ifmt.as_mut_ptr(), self.pkt.as_mut_ptr())
@@ -341,7 +529,7 @@ impl<'a> VideoDemuxDecoder<'a> {
 /// Keeps `src` alive until `wait_vaapi_frame(dst)` completes so the decoder
 /// cannot recycle `src`'s VA-API surface while Vulkan is still sampling it.
 struct PendingVaapiFrame {
-    _src: AvFrame,
+    src: AvFrame,
     dst: AvFrame,
     rel_us: i64,
 }
@@ -590,6 +778,7 @@ pub fn run_window_cmaf(
         track_flags: goby_mediaframe::FLAG_VIDEO,
     };
 
+    let out_file_dup = out_file.try_clone().ok();
     let mut cmaf = CmafFileOutput::new(out_file, arena_file, framing, cancel);
 
     let mut reused_session = false;
@@ -787,6 +976,7 @@ pub fn run_window_cmaf(
         header_written,
         &mut ifmt,
         &mut cmaf,
+        out_file_dup,
         vidx,
         in_vstream,
         &mut vdec_ctx,
@@ -842,6 +1032,7 @@ fn run_window_cmaf_body(
     mut header_written: bool,
     ifmt: &mut AvFormatInput,
     cmaf: &mut CmafFileOutput,
+    out_file_dup: Option<File>,
     vidx: i32,
     in_vstream: *mut ffi::AVStream,
     vdec_ctx: &mut AvCodecCtx,
@@ -949,6 +1140,7 @@ fn run_window_cmaf_body(
         use_hw_encode,
         ifmt,
         cmaf,
+        out_file_dup,
         vidx,
         in_vstream,
         vdec_ctx,
@@ -1008,7 +1200,8 @@ fn run_window_cmaf_body(
 
 /// Unified `ColdInit -> Streaming` 3-stage bounded-ring video transcode
 /// pipeline handling all jobs (including interleaved PGS / VobSub / DVB bitmap
-/// subtitle burn-in):
+/// subtitle burn-in, recycled `AvFrame` free-list rings, and in-place `OpSeek`
+/// repositioning without reopening the live encoder):
 /// `Stage 1 (Demux + Decode + BitmapSub) -> Q1[3] -> Stage 2 (Render + Overlays) -> Q2[3] -> Stage 3 (Encode + CMAF)`.
 #[allow(clippy::too_many_arguments)]
 fn run_window_cmaf_unified(
@@ -1019,6 +1212,7 @@ fn run_window_cmaf_unified(
     use_hw_encode: bool,
     ifmt: &mut AvFormatInput,
     cmaf: &mut CmafFileOutput,
+    out_file_dup: Option<File>,
     vidx: i32,
     in_vstream: *mut ffi::AVStream,
     vdec_ctx: &mut AvCodecCtx,
@@ -1038,42 +1232,83 @@ fn run_window_cmaf_unified(
         vp.enc.encoded_frames,
     )?;
 
+    let default_grid_ms = if job.grid_duration_ms > 0 {
+        job.grid_duration_ms
+    } else {
+        4000
+    };
+    let mut active_start_ms = job.start_ms;
+    let mut active_duration_ms = job.duration_ms;
+
     // Cold-init transition: decode frame 0 on the owning thread so `vp.init()`,
     // `OutputSurfacePool`, `venc_ctx`, and CMAF `TYPE_INIT` complete cleanly
     // before spawning the 3-stage scope. Frame 0 itself is forwarded directly
     // into Stage 1 -> Stage 2 -> Stage 3 alongside all subsequent frames.
     let initial_frame = if !vp.initialized {
         let stop_cold = || cancel.is_canceled_or_shutdown();
-        match demux_dec.next_frame(&stop_cold, cancel)? {
-            DemuxDecodeEvent::Eof => return Ok(()),
-            DemuxDecodeEvent::Stopped => return Err(JobResult::canceled(vp.enc.encoded_frames)),
-            DemuxDecodeEvent::Frame {
-                frame,
-                frame_us,
-                bitmap_cue,
-            } => {
-                vp.init(
-                    job,
-                    demux_dec.ifmt_mut_ptr(),
-                    in_vstream,
-                    frame.as_ptr(),
-                    enc_name,
-                    use_hw_encode,
-                )?;
-                attach_video_track_and_emit_init(cmaf, vp, vcodec, cancel)?;
-                *header_written = true;
+        loop {
+            if let Some(seek_req) = cancel.take_seek() {
+                let (barrier, new_dur_ms) =
+                    demux_dec.apply_seek(seek_req, default_grid_ms, job.duration_ms)?;
+                active_start_ms = barrier.start_ms;
+                active_duration_ms = new_dur_ms;
+                if let Some(ref out_tmpl) = out_file_dup {
+                    let new_out = out_tmpl.try_clone().map_err(|e| {
+                        JobResult::error(
+                            "io_error",
+                            false,
+                            format!("clone output fd for cold-init seek failed: {}", e),
+                        )
+                    })?;
+                    let new_framing = MediaFrameConfig {
+                        stream_epoch: barrier.seek_epoch as u32,
+                        grid_duration_ms: barrier.grid_ms,
+                        anchor_start_ms: barrier.seek_anchor_ms,
+                        start_sequence: 0,
+                        start_segment: barrier.start_seg,
+                        schedule: Vec::new(),
+                        track_flags: goby_mediaframe::FLAG_VIDEO,
+                    };
+                    *cmaf = CmafFileOutput::new(new_out, barrier.arena_file, new_framing, cancel);
+                }
+                hw.flush_placebo_cache();
+                continue;
+            }
+            match demux_dec.next_frame(&stop_cold, cancel, None)? {
+                DemuxDecodeEvent::SeekPending => continue,
+                DemuxDecodeEvent::Eof => return Ok(()),
+                DemuxDecodeEvent::Stopped => return Err(JobResult::canceled(vp.enc.encoded_frames)),
+                DemuxDecodeEvent::Frame {
+                    frame,
+                    frame_us,
+                    bitmap_cue,
+                } => {
+                    vp.init(
+                        job,
+                        demux_dec.ifmt_mut_ptr(),
+                        in_vstream,
+                        frame.as_ptr(),
+                        enc_name,
+                        use_hw_encode,
+                    )?;
+                    attach_video_track_and_emit_init(cmaf, vp, vcodec, cancel)?;
+                    *header_written = true;
 
-                let step_us = vp.enc.framerate_step_us();
-                match demux_dec.compute_rel_us_and_advance(frame_us, step_us, job.duration_ms) {
-                    Some(rel_us) => Some(DecodedFrameMsg {
-                        frame: SendAvFrame(frame),
-                        frame_us,
-                        rel_us,
-                        bitmap_cue,
-                    }),
-                    None => {
-                        drop(frame);
-                        return Ok(());
+                    let step_us = vp.enc.framerate_step_us();
+                    match demux_dec.compute_rel_us_and_advance(frame_us, step_us, active_duration_ms)
+                    {
+                        Some(rel_us) => {
+                            break Some(DecodedFrameMsg {
+                                frame: SendAvFrame(frame),
+                                frame_us,
+                                rel_us,
+                                bitmap_cue,
+                            })
+                        }
+                        None => {
+                            drop(frame);
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1087,6 +1322,7 @@ fn run_window_cmaf_unified(
     }
 
     let step_us = vp.enc.framerate_step_us();
+    let seek_track_cfg = vp.track_config(vcodec)?;
     let expected_frames_addr = match vp.processor.as_ref().and_then(|p| p.placebo_output_key()) {
         Some(key) => vp
             .enc
@@ -1109,10 +1345,15 @@ fn run_window_cmaf_unified(
     } = vp;
 
     let stop = AtomicBool::new(false);
-    let (q1_tx, q1_rx) = mpsc::sync_channel::<DecodedFrameMsg>(PIPELINE_Q1_CAPACITY);
-    let (q2_tx, q2_rx) = mpsc::sync_channel::<RenderedFrameMsg>(PIPELINE_Q2_CAPACITY);
+    let (q1_tx, q1_rx) = mpsc::sync_channel::<Stage1Event>(PIPELINE_Q1_CAPACITY);
+    let (q2_tx, q2_rx) = mpsc::sync_channel::<Stage2Event>(PIPELINE_Q2_CAPACITY);
+    let (ret_q1_tx, ret_q1_rx) = mpsc::sync_channel::<SendAvFrame>(Q1_FRAME_RING_SIZE);
+    let (ret_q2_tx, ret_q2_rx) = mpsc::sync_channel::<SendAvFrame>(Q2_FRAME_RING_SIZE);
+    preseed_frame_ring(&ret_q1_tx, Q1_FRAME_RING_SIZE);
+    preseed_frame_ring(&ret_q2_tx, Q2_FRAME_RING_SIZE);
 
-    let job_duration_ms = job.duration_ms;
+    let initial_duration_ms = job.duration_ms;
+    let job_chunk_ms = job.chunk_duration_ms;
 
     let (stage1_res, stage2_res, stage3_res) = std::thread::scope(|scope| {
         // -------------------------------------------------------------------
@@ -1120,44 +1361,77 @@ fn run_window_cmaf_unified(
         // -------------------------------------------------------------------
         let stop_s1 = &stop;
         let cancel_s1 = cancel.as_ref();
+        let mut stage1_duration_ms = active_duration_ms;
         let s1_handle = scope.spawn(move || -> Result<(), JobResult> {
             let should_stop =
                 || stop_s1.load(Ordering::Acquire) || cancel_s1.is_canceled_or_shutdown();
             let mut stage1_result: Result<(), JobResult> = Ok(());
 
             if let Some(first_msg) = initial_frame {
-                if should_stop() || q1_tx.send(first_msg).is_err() {
+                if cancel_s1.has_seek() {
+                    drop(first_msg);
+                } else if should_stop() || q1_tx.send(Stage1Event::Frame(first_msg)).is_err() {
                     drop(q1_tx);
+                    drop(ret_q1_rx);
                     return Ok(());
                 }
             }
 
             while !should_stop() {
-                match demux_dec.next_frame(&should_stop, cancel_s1) {
+                if let Some(seek_req) = cancel_s1.take_seek() {
+                    match demux_dec.apply_seek(seek_req, default_grid_ms, initial_duration_ms) {
+                        Ok((barrier, new_dur_ms)) => {
+                            stage1_duration_ms = new_dur_ms;
+                            if q1_tx.send(Stage1Event::SeekReset(barrier)).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(err) => {
+                            stop_s1.store(true, Ordering::Release);
+                            stage1_result = Err(err);
+                            break;
+                        }
+                    }
+                }
+
+                match demux_dec.next_frame(&should_stop, cancel_s1, Some(&ret_q1_rx)) {
+                    Ok(DemuxDecodeEvent::SeekPending) => continue,
                     Ok(DemuxDecodeEvent::Frame {
                         frame,
                         frame_us,
                         bitmap_cue,
                     }) => {
-                        let Some(rel_us) =
-                            demux_dec.compute_rel_us_and_advance(frame_us, step_us, job_duration_ms)
-                        else {
+                        let Some(rel_us) = demux_dec.compute_rel_us_and_advance(
+                            frame_us,
+                            step_us,
+                            stage1_duration_ms,
+                        ) else {
                             drop(frame);
+                            if cancel_s1.has_seek() {
+                                continue;
+                            }
                             break;
                         };
                         if q1_tx
-                            .send(DecodedFrameMsg {
+                            .send(Stage1Event::Frame(DecodedFrameMsg {
                                 frame: SendAvFrame(frame),
                                 frame_us,
                                 rel_us,
                                 bitmap_cue,
-                            })
+                            }))
                             .is_err()
                         {
                             break;
                         }
                     }
-                    Ok(DemuxDecodeEvent::Eof | DemuxDecodeEvent::Stopped) => break,
+                    Ok(DemuxDecodeEvent::Eof) => {
+                        if cancel_s1.has_seek() {
+                            continue;
+                        }
+                        break;
+                    }
+                    Ok(DemuxDecodeEvent::Stopped) => break,
                     Err(err) => {
                         stop_s1.store(true, Ordering::Release);
                         stage1_result = Err(err);
@@ -1167,6 +1441,7 @@ fn run_window_cmaf_unified(
             }
 
             drop(q1_tx);
+            drop(ret_q1_rx);
             stage1_result
         });
 
@@ -1175,12 +1450,14 @@ fn run_window_cmaf_unified(
         // -------------------------------------------------------------------
         let stop_s3 = &stop;
         let cancel_s3 = cancel.as_ref();
+        let mut stage3_start_ms = active_start_ms;
         let s3_handle = scope.spawn(move || -> Result<(), JobResult> {
             let should_stop =
                 || stop_s3.load(Ordering::Acquire) || cancel_s3.is_canceled_or_shutdown();
             let Some(mut enc_pkt) = AvPacket::alloc() else {
                 stop_s3.store(true, Ordering::Release);
                 drop(q2_rx);
+                drop(ret_q2_tx);
                 return Err(JobResult::error(
                     "oom",
                     false,
@@ -1189,51 +1466,118 @@ fn run_window_cmaf_unified(
             };
 
             let mut stage3_result: Result<(), JobResult> = Ok(());
-            while let Ok(msg) = q2_rx.recv() {
+            while let Ok(ev) = q2_rx.recv() {
                 if should_stop() {
-                    drop(msg);
-                    break;
-                }
-                let RenderedFrameMsg {
-                    frame: SendAvFrame(mut dst_frame),
-                    rel_us,
-                } = msg;
-
-                let eerr = enc.encode_and_mux_rendered_frame(
-                    job,
-                    cmaf,
-                    dst_frame.as_mut_ptr(),
-                    rel_us,
-                    enc_pkt.as_mut_ptr(),
-                    cancel_s3,
-                );
-                // Immediately release encoded frame back to OutputSurfacePool.
-                drop(dst_frame);
-
-                if eerr < 0 {
-                    stop_s3.store(true, Ordering::Release);
-                    if cancel_s3.is_canceled_or_shutdown() {
-                        stage3_result = Err(JobResult::canceled(enc.encoded_frames));
-                    } else if cmaf.write_failed() {
-                        stage3_result = Err(JobResult::error(
-                            "output_write_failed",
-                            false,
-                            "output pipe write failed",
-                        ));
-                    } else {
-                        stage3_result = Err(JobResult::error(
-                            "video_encode_failed",
-                            false,
-                            format!("video encode failed: {}", av_err_string(eerr)),
-                        ));
+                    if let Stage2Event::Frame(msg) = ev {
+                        recycle_av_frame(msg.frame.0, &ret_q2_tx);
                     }
                     break;
+                }
+                match ev {
+                    Stage2Event::SeekReset(barrier) => {
+                        enc.reset_for_in_place_seek(barrier.grid_ms, job_chunk_ms);
+                        stage3_start_ms = barrier.start_ms;
+                        let Some(ref out_tmpl) = out_file_dup else {
+                            stop_s3.store(true, Ordering::Release);
+                            stage3_result = Err(JobResult::error(
+                                "seek_failed",
+                                true,
+                                "in-place OpSeek requires a cloned output fd",
+                            ));
+                            break;
+                        };
+                        let new_out = match out_tmpl.try_clone() {
+                            Ok(f) => f,
+                            Err(e) => {
+                                stop_s3.store(true, Ordering::Release);
+                                stage3_result = Err(JobResult::error(
+                                    "io_error",
+                                    false,
+                                    format!("clone output fd for in-place seek failed: {}", e),
+                                ));
+                                break;
+                            }
+                        };
+                        let new_framing = MediaFrameConfig {
+                            stream_epoch: barrier.seek_epoch as u32,
+                            grid_duration_ms: barrier.grid_ms,
+                            anchor_start_ms: barrier.seek_anchor_ms,
+                            start_sequence: 0,
+                            start_segment: barrier.start_seg,
+                            schedule: Vec::new(),
+                            track_flags: goby_mediaframe::FLAG_VIDEO,
+                        };
+                        *cmaf =
+                            CmafFileOutput::new(new_out, barrier.arena_file, new_framing, cancel);
+                        if let Err(e) = cmaf.set_track(seek_track_cfg.clone()) {
+                            stop_s3.store(true, Ordering::Release);
+                            stage3_result = Err(JobResult::error("mux_init_failed", true, e));
+                            break;
+                        }
+                        if let Err(e) = cmaf.emit_init() {
+                            stop_s3.store(true, Ordering::Release);
+                            stage3_result = if cancel_s3.is_canceled_or_shutdown() {
+                                Err(JobResult::canceled(enc.encoded_frames))
+                            } else {
+                                Err(JobResult::error(
+                                    "mux_header_failed",
+                                    true,
+                                    format!("emit CMAF video init after seek failed: {}", e),
+                                ))
+                            };
+                            break;
+                        }
+                    }
+                    Stage2Event::Frame(msg) => {
+                        let RenderedFrameMsg {
+                            frame: SendAvFrame(mut dst_frame),
+                            rel_us,
+                        } = msg;
+                        if cancel_s3.has_seek() {
+                            // Discard pre-seek frame immediately so Q2 drains and Stage 1
+                            // processes the pending OpSeek without delay.
+                            recycle_av_frame(dst_frame, &ret_q2_tx);
+                            continue;
+                        }
+
+                        let eerr = enc.encode_and_mux_rendered_frame(
+                            stage3_start_ms,
+                            cmaf,
+                            dst_frame.as_mut_ptr(),
+                            rel_us,
+                            enc_pkt.as_mut_ptr(),
+                            cancel_s3,
+                        );
+                        // Immediately unref surface and recycle AvFrame shell back to Stage 2.
+                        recycle_av_frame(dst_frame, &ret_q2_tx);
+
+                        if eerr < 0 {
+                            stop_s3.store(true, Ordering::Release);
+                            if cancel_s3.is_canceled_or_shutdown() {
+                                stage3_result = Err(JobResult::canceled(enc.encoded_frames));
+                            } else if cmaf.write_failed() {
+                                stage3_result = Err(JobResult::error(
+                                    "output_write_failed",
+                                    false,
+                                    "output pipe write failed",
+                                ));
+                            } else {
+                                stage3_result = Err(JobResult::error(
+                                    "video_encode_failed",
+                                    false,
+                                    format!("video encode failed: {}", av_err_string(eerr)),
+                                ));
+                            }
+                            break;
+                        }
+                    }
                 }
             }
 
             // Drop receiver immediately so any buffered frames return to
             // OutputSurfacePool and Stage 2 wakes promptly if blocked on send.
             drop(q2_rx);
+            drop(ret_q2_tx);
             stage3_result
         });
 
@@ -1248,6 +1592,8 @@ fn run_window_cmaf_unified(
             stop.store(true, Ordering::Release);
             drop(q2_tx);
             drop(q1_rx);
+            drop(ret_q1_tx);
+            drop(ret_q2_rx);
             let s1 = s1_handle.join().expect("stage 1 thread panicked");
             let s3 = s3_handle.join().expect("stage 3 thread panicked");
             return (
@@ -1267,151 +1613,192 @@ fn run_window_cmaf_unified(
         );
         let mut pending_vaapi: Option<PendingVaapiFrame> = None;
 
-        while let Ok(msg) = q1_rx.recv() {
+        while let Ok(ev) = q1_rx.recv() {
             if should_stop_s2() {
-                drop(msg);
+                if let Stage1Event::Frame(msg) = ev {
+                    recycle_av_frame(msg.frame.0, &ret_q1_tx);
+                }
                 break;
             }
-            let DecodedFrameMsg {
-                frame: SendAvFrame(mut src_frame),
-                frame_us,
-                rel_us,
-                bitmap_cue,
-            } = msg;
-
-            match proc_ref {
-                FrameProcessor::Placebo(p) if use_vaapi_async => {
-                    let render_res = unsafe {
-                        p.render_frame_ex(
-                            hw,
-                            job,
-                            expected_frames_addr,
-                            bitmap_cue.as_deref(),
-                            src_frame.as_mut_ptr(),
-                            frame_us,
-                            false,
-                        )
-                    };
-                    let dst_frame = match render_res {
-                        Ok(f) => f,
-                        Err(err) => {
-                            drop(src_frame);
-                            *filter_failed = true;
-                            stop.store(true, Ordering::Release);
-                            stage2_result = Err(JobResult::error("filter_failed", true, err));
-                            break;
-                        }
-                    };
-
+            match ev {
+                Stage1Event::SeekReset(barrier) => {
+                    // Synchronize and discard any in-flight pre-seek VA-API frame
+                    // before flushing libplacebo render history and forwarding the barrier.
                     if let Some(prev) = pending_vaapi.take() {
                         if let Some(ref pl_ctx) = hw.pl_ctx {
                             unsafe {
                                 goby_placebo::wait_vaapi_frame(pl_ctx, prev.dst.as_ptr());
                             }
                         }
-                        drop(prev._src);
-                        if q2_tx
-                            .send(RenderedFrameMsg {
-                                frame: SendAvFrame(prev.dst),
-                                rel_us: prev.rel_us,
-                            })
-                            .is_err()
-                        {
-                            if let Some(ref pl_ctx) = hw.pl_ctx {
-                                unsafe {
-                                    goby_placebo::wait_vaapi_frame(pl_ctx, dst_frame.as_ptr());
-                                }
-                            }
-                            drop(src_frame);
-                            drop(dst_frame);
-                            stop.store(true, Ordering::Release);
-                            break;
-                        }
+                        recycle_av_frame(prev.src, &ret_q1_tx);
+                        drop(prev.dst);
+                    }
+                    if matches!(proc_ref, FrameProcessor::Placebo(_)) {
+                        hw.flush_placebo_cache();
+                    }
+                    if q2_tx.send(Stage2Event::SeekReset(barrier)).is_err() {
+                        stop.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                Stage1Event::Frame(msg) => {
+                    let DecodedFrameMsg {
+                        frame: SendAvFrame(mut src_frame),
+                        frame_us,
+                        rel_us,
+                        bitmap_cue,
+                    } = msg;
+
+                    if cancel.has_seek() {
+                        // Fast-drain pre-seek frames so Stage 1 unblocks and seeks immediately.
+                        recycle_av_frame(src_frame, &ret_q1_tx);
+                        continue;
                     }
 
-                    pending_vaapi = Some(PendingVaapiFrame {
-                        _src: src_frame,
-                        dst: dst_frame,
-                        rel_us,
-                    });
-                }
-                FrameProcessor::Placebo(p) => {
-                    let sync_gpu = if p.output_key.kind == OutputPoolKind::Vulkan {
-                        unsafe { (*src_frame.as_ptr()).format == ffi::AV_PIX_FMT_VAAPI as c_int }
-                    } else {
-                        true
-                    };
-                    let render_res = unsafe {
-                        p.render_frame_ex(
-                            hw,
-                            job,
-                            expected_frames_addr,
-                            bitmap_cue.as_deref(),
-                            src_frame.as_mut_ptr(),
-                            frame_us,
-                            sync_gpu,
-                        )
-                    };
-                    drop(src_frame);
-                    match render_res {
-                        Ok(dst_frame) => {
+                    match proc_ref {
+                        FrameProcessor::Placebo(p) if use_vaapi_async => {
+                            let render_res = unsafe {
+                                p.render_frame_ex(
+                                    hw,
+                                    job,
+                                    expected_frames_addr,
+                                    bitmap_cue.as_deref(),
+                                    src_frame.as_mut_ptr(),
+                                    frame_us,
+                                    false,
+                                )
+                            };
+                            let dst_frame = match render_res {
+                                Ok(f) => f,
+                                Err(err) => {
+                                    recycle_av_frame(src_frame, &ret_q1_tx);
+                                    *filter_failed = true;
+                                    stop.store(true, Ordering::Release);
+                                    stage2_result =
+                                        Err(JobResult::error("filter_failed", true, err));
+                                    break;
+                                }
+                            };
+
+                            if let Some(prev) = pending_vaapi.take() {
+                                if let Some(ref pl_ctx) = hw.pl_ctx {
+                                    unsafe {
+                                        goby_placebo::wait_vaapi_frame(pl_ctx, prev.dst.as_ptr());
+                                    }
+                                }
+                                recycle_av_frame(prev.src, &ret_q1_tx);
+                                if q2_tx
+                                    .send(Stage2Event::Frame(RenderedFrameMsg {
+                                        frame: SendAvFrame(prev.dst),
+                                        rel_us: prev.rel_us,
+                                    }))
+                                    .is_err()
+                                {
+                                    if let Some(ref pl_ctx) = hw.pl_ctx {
+                                        unsafe {
+                                            goby_placebo::wait_vaapi_frame(
+                                                pl_ctx,
+                                                dst_frame.as_ptr(),
+                                            );
+                                        }
+                                    }
+                                    recycle_av_frame(src_frame, &ret_q1_tx);
+                                    drop(dst_frame);
+                                    stop.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+
+                            pending_vaapi = Some(PendingVaapiFrame {
+                                src: src_frame,
+                                dst: dst_frame,
+                                rel_us,
+                            });
+                        }
+                        FrameProcessor::Placebo(p) => {
+                            let sync_gpu = if p.output_key.kind == OutputPoolKind::Vulkan {
+                                unsafe {
+                                    (*src_frame.as_ptr()).format == ffi::AV_PIX_FMT_VAAPI as c_int
+                                }
+                            } else {
+                                true
+                            };
+                            let render_res = unsafe {
+                                p.render_frame_ex(
+                                    hw,
+                                    job,
+                                    expected_frames_addr,
+                                    bitmap_cue.as_deref(),
+                                    src_frame.as_mut_ptr(),
+                                    frame_us,
+                                    sync_gpu,
+                                )
+                            };
+                            recycle_av_frame(src_frame, &ret_q1_tx);
+                            match render_res {
+                                Ok(dst_frame) => {
+                                    if q2_tx
+                                        .send(Stage2Event::Frame(RenderedFrameMsg {
+                                            frame: SendAvFrame(dst_frame),
+                                            rel_us,
+                                        }))
+                                        .is_err()
+                                    {
+                                        stop.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    *filter_failed = true;
+                                    stop.store(true, Ordering::Release);
+                                    stage2_result =
+                                        Err(JobResult::error("filter_failed", true, err));
+                                    break;
+                                }
+                            }
+                        }
+                        FrameProcessor::Cpu(cp) => {
+                            let Some(mut dst_frame) = acquire_recycled_frame(Some(&ret_q2_rx))
+                            else {
+                                recycle_av_frame(src_frame, &ret_q1_tx);
+                                *filter_failed = true;
+                                stop.store(true, Ordering::Release);
+                                stage2_result = Err(JobResult::error(
+                                    "oom",
+                                    false,
+                                    "failed to allocate CPU output AvFrame",
+                                ));
+                                break;
+                            };
+                            let proc_res = unsafe {
+                                cp.process_frame(
+                                    job,
+                                    src_frame.as_mut_ptr(),
+                                    bitmap_cue.as_deref(),
+                                    frame_us,
+                                    dst_frame.as_mut_ptr(),
+                                )
+                            };
+                            recycle_av_frame(src_frame, &ret_q1_tx);
+                            if let Err(err) = proc_res {
+                                drop(dst_frame);
+                                *filter_failed = true;
+                                stop.store(true, Ordering::Release);
+                                stage2_result =
+                                    Err(JobResult::error("filter_failed", true, err));
+                                break;
+                            }
                             if q2_tx
-                                .send(RenderedFrameMsg {
+                                .send(Stage2Event::Frame(RenderedFrameMsg {
                                     frame: SendAvFrame(dst_frame),
                                     rel_us,
-                                })
+                                }))
                                 .is_err()
                             {
                                 stop.store(true, Ordering::Release);
                                 break;
                             }
                         }
-                        Err(err) => {
-                            *filter_failed = true;
-                            stop.store(true, Ordering::Release);
-                            stage2_result = Err(JobResult::error("filter_failed", true, err));
-                            break;
-                        }
-                    }
-                }
-                FrameProcessor::Cpu(cp) => {
-                    let Some(mut dst_frame) = AvFrame::alloc() else {
-                        drop(src_frame);
-                        *filter_failed = true;
-                        stop.store(true, Ordering::Release);
-                        stage2_result = Err(JobResult::error(
-                            "oom",
-                            false,
-                            "failed to allocate CPU output AvFrame",
-                        ));
-                        break;
-                    };
-                    let proc_res = unsafe {
-                        cp.process_frame(
-                            job,
-                            src_frame.as_mut_ptr(),
-                            bitmap_cue.as_deref(),
-                            frame_us,
-                            dst_frame.as_mut_ptr(),
-                        )
-                    };
-                    drop(src_frame);
-                    if let Err(err) = proc_res {
-                        drop(dst_frame);
-                        *filter_failed = true;
-                        stop.store(true, Ordering::Release);
-                        stage2_result = Err(JobResult::error("filter_failed", true, err));
-                        break;
-                    }
-                    if q2_tx
-                        .send(RenderedFrameMsg {
-                            frame: SendAvFrame(dst_frame),
-                            rel_us,
-                        })
-                        .is_err()
-                    {
-                        stop.store(true, Ordering::Release);
-                        break;
                     }
                 }
             }
@@ -1425,21 +1812,23 @@ fn run_window_cmaf_unified(
                     goby_placebo::wait_vaapi_frame(pl_ctx, prev.dst.as_ptr());
                 }
             }
-            drop(prev._src);
+            recycle_av_frame(prev.src, &ret_q1_tx);
             if stage2_result.is_ok() && !should_stop_s2() {
-                let _ = q2_tx.send(RenderedFrameMsg {
+                let _ = q2_tx.send(Stage2Event::Frame(RenderedFrameMsg {
                     frame: SendAvFrame(prev.dst),
                     rel_us: prev.rel_us,
-                });
+                }));
             } else {
                 drop(prev.dst);
             }
         }
 
-        // Close Q2 (signals EOF to Stage 3) and drop Q1 receiver (drains any
-        // buffered decoded frames and wakes Stage 1 if blocked on send).
+        // Close Q2 (signals EOF to Stage 3) and drop Q1 receiver + return rings
+        // (drains any buffered decoded frames and wakes Stage 1 if blocked on send).
         drop(q2_tx);
         drop(q1_rx);
+        drop(ret_q1_tx);
+        drop(ret_q2_rx);
 
         let s1 = s1_handle.join().expect("stage 1 thread panicked");
         let s3 = s3_handle.join().expect("stage 3 thread panicked");
@@ -1496,6 +1885,7 @@ mod tests {
     struct ParsedMediaFrame {
         frame_type: u8,
         flags: u8,
+        stream_epoch: u32,
         seg_index: u32,
         start_us: i64,
         duration_us: u32,
@@ -1516,6 +1906,7 @@ mod tests {
             assert_eq!(h[2] >> 4, VERSION_1, "bad mediaframe version");
             let frame_type = h[2] & 0x0F;
             let flags = h[3];
+            let stream_epoch = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
             let seg_index = u32::from_be_bytes([h[8], h[9], h[10], h[11]]);
             let start_us = i64::from_be_bytes([
                 h[16], h[17], h[18], h[19], h[20], h[21], h[22], h[23],
@@ -1534,6 +1925,7 @@ mod tests {
             out.push(ParsedMediaFrame {
                 frame_type,
                 flags,
+                stream_epoch,
                 seg_index,
                 start_us,
                 duration_us,
@@ -1983,6 +2375,7 @@ mod tests {
             false,
             &mut ifmt,
             &mut cmaf1,
+            None,
             vidx,
             in_vstream,
             &mut vdec_ctx,
@@ -2059,6 +2452,7 @@ mod tests {
             true,
             &mut ifmt,
             &mut cmaf2,
+            None,
             vidx,
             in_vstream,
             &mut vdec_ctx,
@@ -2085,5 +2479,262 @@ mod tests {
             assert!(p.start_us > prev_start, "warm window 2 PTS must be strictly monotonic");
             prev_start = p.start_us;
         }
+    }
+
+    #[test]
+    fn in_place_op_seek_reuses_live_encoder_without_reopen_and_emits_monotonic_cmaf() {
+        let in_path = unique_temp_path("opseek-in", "mp4");
+        let _in_guard = TempFileGuard(in_path.clone());
+
+        // 20s @ 30fps (600 frames) so socket backpressure guarantees the job is
+        // actively streaming when the reader fires an in-band OpSeek after 2 parts.
+        if !write_synthetic_h264_mp4(&in_path, 320, 240, 30, 600) {
+            return;
+        }
+
+        let (mut rd_sock, wr_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let out_file = File::from(OwnedFd::from(wr_sock));
+        let out_dup = out_file.try_clone().expect("clone output socket fd");
+
+        let cancel = Arc::new(CancelState::new());
+        let cancel_reader = Arc::clone(&cancel);
+
+        let reader_handle = std::thread::spawn(move || -> Vec<ParsedMediaFrame> {
+            let mut parsed = Vec::new();
+            let mut hdr = [0u8; HEADER_SIZE];
+            let mut epoch1_parts = 0usize;
+            let mut seek_sent = false;
+            while rd_sock.read_exact(&mut hdr).is_ok() {
+                assert_eq!(&hdr[0..2], &MAGIC, "bad mediaframe magic");
+                assert_eq!(hdr[2] >> 4, VERSION_1, "bad mediaframe version");
+                let frame_type = hdr[2] & 0x0F;
+                let flags = hdr[3];
+                let stream_epoch = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                let seg_index = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                let start_us = i64::from_be_bytes([
+                    hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+                ]);
+                let duration_us = u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+                let payload_len =
+                    u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+                let mut payload = vec![0u8; payload_len];
+                if payload_len > 0 && rd_sock.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if frame_type == TYPE_PART && stream_epoch == 1 {
+                    epoch1_parts += 1;
+                    if !seek_sent && epoch1_parts == 2 {
+                        seek_sent = true;
+                        cancel_reader.request_seek(
+                            goby_helper_wire::SeekSpec {
+                                start_ms: 8000,
+                                start_seg: 4,
+                                segment_count: 2,
+                                seek_epoch: 2,
+                                seek_anchor_ms: 8000,
+                                total_duration_ms: 20_000,
+                                segment_grid_ms: 2000,
+                                ..Default::default()
+                            },
+                            None,
+                        );
+                    }
+                }
+                parsed.push(ParsedMediaFrame {
+                    frame_type,
+                    flags,
+                    stream_epoch,
+                    seg_index,
+                    start_us,
+                    duration_us,
+                    payload,
+                });
+            }
+            parsed
+        });
+
+        let hw = PersistentHwState::software_only();
+        let mut ifmt = AvFormatInput::open(
+            OpenInput::new(in_path.to_str().unwrap(), "", None),
+            &cancel,
+        )
+        .expect("open input");
+        let vidx = unsafe {
+            ffi::av_find_best_stream(
+                ifmt.as_mut_ptr(),
+                ffi::AVMEDIA_TYPE_VIDEO,
+                -1,
+                -1,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(vidx >= 0);
+        let in_vstream = unsafe { *(*ifmt.as_mut_ptr()).streams.add(vidx as usize) };
+        let vdec = unsafe { ffi::avcodec_find_decoder((*(*in_vstream).codecpar).codec_id) };
+        assert!(!vdec.is_null());
+        let mut vdec_ctx = AvCodecCtx::alloc(vdec).expect("alloc vdec");
+        unsafe {
+            assert!(
+                ffi::avcodec_parameters_to_context(vdec_ctx.as_mut_ptr(), (*in_vstream).codecpar)
+                    >= 0
+            );
+            assert!(ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) >= 0);
+        }
+
+        let mut job = base_test_job(&in_path, 0, 20_000);
+        job.target_width = 320;
+        job.target_height = 240;
+        job.video_bitrate_bps = 1_500_000;
+        job.chunk_duration_ms = 250;
+        job.stream_epoch = 1;
+
+        let mut cmaf = CmafFileOutput::new(
+            out_file,
+            None,
+            MediaFrameConfig {
+                stream_epoch: 1,
+                grid_duration_ms: 2000,
+                anchor_start_ms: 0,
+                start_sequence: 0,
+                start_segment: 0,
+                schedule: Vec::new(),
+                track_flags: goby_mediaframe::FLAG_VIDEO,
+            },
+            &cancel,
+        );
+        let mut vp = VideoEncPipe::new(&hw);
+
+        let res = run_window_cmaf_body(
+            &job,
+            &hw,
+            "h264",
+            "libx264",
+            false,
+            false,
+            false,
+            false,
+            &mut ifmt,
+            &mut cmaf,
+            Some(out_dup),
+            vidx,
+            in_vstream,
+            &mut vdec_ctx,
+            &mut vp,
+            &cancel,
+        );
+        drop(cmaf);
+        let frames = reader_handle.join().expect("reader thread panicked");
+
+        assert!(res.ok, "in-place OpSeek job must succeed, got {:?}", res);
+        assert!(!res.canceled);
+        assert_eq!(
+            vp.enc.open_count, 1,
+            "encoder must be opened exactly ONCE across in-place OpSeek (zero reopen)"
+        );
+        assert!(
+            vp.enc.enc_epoch_base > 0,
+            "in-place OpSeek must advance enc_epoch_base"
+        );
+        assert!(
+            vp.enc.enc_last_internal_pts > vp.enc.enc_epoch_base,
+            "internal encoder PTS must advance monotonically past enc_epoch_base: {} <= {}",
+            vp.enc.enc_last_internal_pts,
+            vp.enc.enc_epoch_base
+        );
+
+        let epoch1: Vec<&ParsedMediaFrame> =
+            frames.iter().filter(|f| f.stream_epoch == 1).collect();
+        let epoch2: Vec<&ParsedMediaFrame> =
+            frames.iter().filter(|f| f.stream_epoch == 2).collect();
+
+        assert!(
+            epoch1.iter().any(|f| f.frame_type == TYPE_INIT
+                && has_box_fourcc(&f.payload, b"ftyp")
+                && has_box_fourcc(&f.payload, b"moov")),
+            "expected valid pre-seek TYPE_INIT in epoch 1"
+        );
+        let e1_parts: Vec<&ParsedMediaFrame> = epoch1
+            .iter()
+            .copied()
+            .filter(|f| f.frame_type == TYPE_PART)
+            .collect();
+        assert!(
+            e1_parts.len() >= 2,
+            "expected >=2 pre-seek TYPE_PART frames in epoch 1, got {}",
+            e1_parts.len()
+        );
+        for p in &e1_parts {
+            assert!(has_box_fourcc(&p.payload, b"moof"));
+            assert!(has_box_fourcc(&p.payload, b"mdat"));
+        }
+
+        assert!(!epoch2.is_empty(), "expected post-seek frames in epoch 2");
+        assert_eq!(
+            epoch2[0].frame_type, TYPE_INIT,
+            "post-seek epoch 2 must begin with TYPE_INIT"
+        );
+        assert!(has_box_fourcc(&epoch2[0].payload, b"ftyp"));
+        assert!(has_box_fourcc(&epoch2[0].payload, b"moov"));
+        assert_eq!(
+            epoch2.last().unwrap().frame_type,
+            TYPE_EOS,
+            "post-seek epoch 2 must terminate with TYPE_EOS"
+        );
+
+        let e2_parts: Vec<&ParsedMediaFrame> = epoch2
+            .iter()
+            .copied()
+            .filter(|f| f.frame_type == TYPE_PART)
+            .collect();
+        assert!(
+            e2_parts.len() >= 4,
+            "expected chunked post-seek parts across segments 4 and 5, got {}",
+            e2_parts.len()
+        );
+        assert_eq!(
+            e2_parts[0].seg_index, 4,
+            "first post-seek part must belong to segment 4"
+        );
+        assert_ne!(
+            e2_parts[0].flags & FLAG_IDR,
+            0,
+            "first post-seek part must start with an IDR keyframe"
+        );
+        assert!(
+            e2_parts[0].start_us >= 7_950_000 && e2_parts[0].start_us <= 8_100_000,
+            "first post-seek part start_us must anchor near 8.0s, got {}",
+            e2_parts[0].start_us
+        );
+
+        let mut prev_start = i64::MIN;
+        let mut seg5_idr = false;
+        for p in &e2_parts {
+            assert!(has_box_fourcc(&p.payload, b"moof"));
+            assert!(has_box_fourcc(&p.payload, b"mdat"));
+            assert!(
+                p.start_us > prev_start,
+                "post-seek part start_us must be strictly monotonic: {} <= {}",
+                p.start_us,
+                prev_start
+            );
+            assert!(p.duration_us > 0);
+            prev_start = p.start_us;
+            if p.seg_index == 5 && (p.flags & FLAG_IDR) != 0 {
+                seg5_idr = true;
+            }
+        }
+        assert!(seg5_idr, "post-seek segment 5 must start with an IDR keyframe");
+
+        let e2_seg_dones: Vec<u32> = epoch2
+            .iter()
+            .filter(|f| f.frame_type == TYPE_SEG_DONE)
+            .map(|f| f.seg_index)
+            .collect();
+        assert_eq!(
+            e2_seg_dones,
+            vec![4, 5],
+            "expected TYPE_SEG_DONE for post-seek segments 4 and 5"
+        );
     }
 }

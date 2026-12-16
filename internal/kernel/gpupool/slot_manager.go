@@ -97,6 +97,38 @@ func (h *Handle) Ready() helperwire.ReadyPayload {
 	return h.helper.ready
 }
 
+// ActiveJobID returns the control-wire sequence ID of the currently executing
+// stateful job on this Handle, or 0 if no job is active.
+func (h *Handle) ActiveJobID() uint64 {
+	if h == nil || h.helper == nil {
+		return 0
+	}
+	return h.helper.activeJobSeq.Load()
+}
+
+// SendSeek sends an in-band OpSeek control message (with an optional shared
+// Arena FD passed via SCM_RIGHTS) over the control socket without canceling
+// the live job. Passing jobID == 0 targets the currently active job on this
+// Handle and returns ErrHelperUnavailable if no job is active.
+func (h *Handle) SendSeek(jobID uint64, spec helperwire.SeekSpec, arenaFD *os.File) error {
+	if h == nil || h.pool == nil || h.helper == nil {
+		return fmt.Errorf("%w: nil helper handle", ErrHelperUnavailable)
+	}
+	h.mu.Lock()
+	dead := h.released || h.retired
+	h.mu.Unlock()
+	if dead || h.pool.isClosed() {
+		return fmt.Errorf("%w: helper handle already released or retired", ErrHelperUnavailable)
+	}
+	if jobID == 0 {
+		jobID = h.helper.activeJobSeq.Load()
+		if jobID == 0 {
+			return fmt.Errorf("%w: no active job on helper handle", ErrHelperUnavailable)
+		}
+	}
+	return h.helper.sendSeek(jobID, spec, arenaFD)
+}
+
 // Alive reports whether this Handle still owns a live, non-expired helper
 // process eligible for another RunTranscode call.
 func (h *Handle) Alive() bool {

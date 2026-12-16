@@ -476,6 +476,10 @@ func (p *Pool) execOnHelper(
 		return nil, true, true, fmt.Errorf("%w: send run failed: %v", ErrHelperUnavailable, sendErr)
 	}
 
+	if lease.stateful {
+		h.activeJobSeq.Store(seq)
+		defer h.activeJobSeq.Store(0)
+	}
 	p.lastHelperPID.Store(int64(h.pid))
 
 	// Zero-goroutine fast path when neither input nor output uses os.Pipe!
@@ -1000,6 +1004,32 @@ func startInputPump(
 		done <- pumpErr
 	}()
 	return done
+}
+
+func (h *warmHelper) sendSeek(jobID uint64, spec helperwire.SeekSpec, arenaFD *os.File) error {
+	if h == nil || h.conn == nil {
+		return fmt.Errorf("%w: nil helper connection", ErrHelperUnavailable)
+	}
+	select {
+	case <-h.waitDone:
+		return fmt.Errorf("%w: helper exited", ErrHelperUnavailable)
+	default:
+	}
+	specJSON, err := marshalJobSpec(spec)
+	if err != nil {
+		return err
+	}
+	msg := helperwire.Message{
+		Op:   helperwire.OpSeek,
+		ID:   jobID,
+		Spec: specJSON,
+	}
+	var fds []*os.File
+	if arenaFD != nil {
+		msg.FDs = []string{helperwire.FDRoleArena}
+		fds = []*os.File{arenaFD}
+	}
+	return h.conn.Send(msg, fds...)
 }
 
 func marshalJobSpec(spec any) (json.RawMessage, error) {

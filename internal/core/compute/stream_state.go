@@ -106,10 +106,12 @@ type activeStream struct {
 	streamKey         streamIdentity
 	warmStreamKey     string          // helper stream_key for warm CachedStreamSession affinity on release
 	pinnedHandle      *gpupool.Handle // optional checked-out warm helper owned by Scheduler across same-session seek
-	startSeg          int
-	jumpStart         bool // immutable after registration; only yield speculative work
-	burstClamped      bool // immutable after registration; rapid back-to-back seek clamped to 1 segment
-	startedAsPrefetch bool // immutable after registration; gates speculative prefetch yield check without locking
+	startSeg          int             // guarded by st.mu (mirrored to startSegAtom for lock-free reads)
+	startSegAtom      atomic.Int32
+	jumpStart         atomic.Bool // only yield speculative work
+	burstClamped      atomic.Bool // rapid back-to-back seek clamped to 1 segment
+	startedAsPrefetch bool        // immutable after registration; gates speculative prefetch yield check without locking
+	seekEpoch         atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -124,6 +126,7 @@ type activeStream struct {
 	retainSlotOnExit bool
 
 	mu            sync.Mutex
+	liveSeek      LiveSeekController
 	maxEmitted    int
 	hasMedia      bool
 	batchSize     atomic.Int32
@@ -144,7 +147,7 @@ type activeStream struct {
 
 func newActiveStream(parent context.Context, sessionID int64, key streamIdentity, startSeg int) *activeStream {
 	ctx, cancel := context.WithCancel(parent)
-	return &activeStream{
+	st := &activeStream{
 		sessionID:     sessionID,
 		streamKey:     key,
 		startSeg:      startSeg,
@@ -158,6 +161,93 @@ func newActiveStream(parent context.Context, sessionID int64, key streamIdentity
 		subs:          make(map[uint64]streamSubscription),
 		emitCh:        make(chan struct{}),
 	}
+	st.startSegAtom.Store(int32(startSeg))
+	return st
+}
+
+func (st *activeStream) setLiveSeek(ctrl LiveSeekController) {
+	st.mu.Lock()
+	st.liveSeek = ctrl
+	st.mu.Unlock()
+}
+
+func (st *activeStream) clearLiveSeek() {
+	st.mu.Lock()
+	st.liveSeek = nil
+	st.mu.Unlock()
+}
+
+func (st *activeStream) activeSeekEpoch() uint64 {
+	return st.seekEpoch.Load()
+}
+
+func (st *activeStream) currentStartSeg() int {
+	return int(st.startSegAtom.Load())
+}
+
+func (st *activeStream) windowBounds() (startSeg int, batchSize int) {
+	st.mu.Lock()
+	startSeg = st.startSeg
+	batchSize = int(st.batchSize.Load())
+	st.mu.Unlock()
+	return startSeg, batchSize
+}
+
+// liveSeekForSoleOwner returns the live OpSeek controller iff this stream is
+// active, non-prefetch, un-preempted, un-trimmed, and has no subscribers from
+// any other session (so seeking in-place never disrupts coalesced peers).
+func (st *activeStream) liveSeekForSoleOwner(sessionID int64) (LiveSeekController, bool) {
+	if sessionID <= 0 {
+		return nil, false
+	}
+	select {
+	case <-st.done:
+		return nil, false
+	default:
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.finished || st.preempted || st.trimmed || !st.ownerAttached || st.isPrefetch || st.liveSeek == nil {
+		return nil, false
+	}
+	for _, sub := range st.subs {
+		if sub.sessionID != sessionID {
+			return nil, false
+		}
+	}
+	return st.liveSeek, true
+}
+
+// prepareInPlaceSeek atomically resets stream coverage, in-flight segment map,
+// and seek epoch for an in-place OpSeek. Caller must hold Scheduler.mu.
+func (st *activeStream) prepareInPlaceSeek(targetSeg int, targetBatch int, jumpStart bool, burstClamped bool) uint64 {
+	st.mu.Lock()
+	nextEpoch := st.seekEpoch.Add(1)
+	st.startSeg = targetSeg
+	st.startSegAtom.Store(int32(targetSeg))
+	if targetBatch > 0 {
+		st.batchSize.Store(int32(targetBatch))
+	}
+	st.jumpStart.Store(jumpStart)
+	st.burstClamped.Store(burstClamped)
+	st.maxEmitted = -2
+	st.hasMedia = false
+	clear(st.emitted)
+	for idx, seg := range st.inFlight {
+		seg.mu.Lock()
+		if !seg.complete && seg.err == nil {
+			seg.err = ErrPreempted
+			close(seg.notify)
+			seg.notify = make(chan struct{})
+		}
+		seg.mu.Unlock()
+		delete(st.inFlight, idx)
+	}
+	st.mu.Unlock()
+	if st.producer != nil {
+		st.producer.startSeg = targetSeg
+	}
+	return nextEpoch
 }
 
 func (st *activeStream) retainArena(a *segcache.ArenaFile) {
@@ -975,7 +1065,7 @@ func (s *Scheduler) promoteProducerToRunningLocked(prod *streamProducer, st *act
 func (s *Scheduler) registerRunningProducerLocked(sKey streamIdentity, st *activeStream) *streamProducer {
 	prod := &streamProducer{
 		key:         sKey,
-		startSeg:    st.startSeg,
+		startSeg:    st.currentStartSeg(),
 		phase:       producerRunning,
 		readyClosed: true,
 		stream:      st,

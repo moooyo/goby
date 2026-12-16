@@ -215,6 +215,8 @@ pub(super) struct VideoEncoderState {
     pub(super) enc_origin_set: bool,
     pub(super) enc_last_internal_pts: i64,
     pub(super) enc_drained: bool,
+    pub(super) force_next_idr: bool,
+    pub(super) open_count: u64,
     pub(super) next_kf_rel_us: i64,
     pub(super) last_enc_pts: i64,
     pub(super) encoded_frames: i64,
@@ -244,6 +246,8 @@ impl VideoEncoderState {
             enc_origin_set: false,
             enc_last_internal_pts: 0,
             enc_drained: false,
+            force_next_idr: false,
+            open_count: 0,
             next_kf_rel_us: 0,
             last_enc_pts: nopts,
             encoded_frames: 0,
@@ -268,6 +272,60 @@ impl VideoEncoderState {
                 33_333
             }
         }
+    }
+
+    pub(super) fn framerate_step_ticks(&self) -> i64 {
+        let Some(ref enc) = self.enc_ctx else {
+            return 3_000;
+        };
+        unsafe {
+            let ep = enc.as_ptr();
+            let fr = (*ep).framerate;
+            let tb = (*ep).time_base;
+            if fr.num > 0 && fr.den > 0 && tb.num > 0 && tb.den > 0 {
+                ffi::av_rescale_q(1, av_inv_q(fr), tb).max(1)
+            } else {
+                3_000
+            }
+        }
+    }
+
+    /// Advances the internal encoder PTS epoch and forces an IDR keyframe for
+    /// an in-place `OpSeek` WITHOUT draining (`avcodec_send_frame(NULL)`) or
+    /// reopening `enc_ctx`, keeping the live encoder 100% warm.
+    pub(super) fn reset_for_in_place_seek(&mut self, grid_ms: i64, requested_chunk_ms: i64) {
+        let nopts = av_nopts();
+        if let Some(ref mut enc) = self.enc_ctx {
+            if let Some(mut tmp_pkt) = AvPacket::alloc() {
+                unsafe {
+                    let ep = enc.as_mut_ptr();
+                    while ffi::avcodec_receive_packet(ep, tmp_pkt.as_mut_ptr()) >= 0 {
+                        tmp_pkt.unref();
+                    }
+                }
+            }
+        }
+        let step_ticks = self.framerate_step_ticks().max(1);
+        let min_jump = step_ticks.saturating_mul(2).max(90_000);
+        self.enc_epoch_base = self
+            .enc_last_internal_pts
+            .saturating_add(min_jump)
+            .max(90_000);
+        self.enc_out_origin = 0;
+        self.enc_origin_set = false;
+        self.enc_last_internal_pts = self.enc_epoch_base;
+        self.enc_drained = false;
+        if grid_ms > 0 {
+            self.grid_ms = grid_ms;
+        }
+        self.chunk_ms = resolve_chunk_duration_ms(self.grid_ms, requested_chunk_ms);
+        self.first_chunk_ms = resolve_first_chunk_duration_ms(self.chunk_ms);
+        self.first_chunk_flushed = false;
+        self.next_kf_rel_us = 0;
+        self.force_next_idr = true;
+        self.last_enc_pts = nopts;
+        self.next_chunk_flush_us = nopts;
+        self.has_unflushed_video = false;
     }
 
     pub(super) fn expected_hw_frames_addr(
@@ -420,7 +478,7 @@ impl VideoEncoderState {
     /// to the output pool, and drains resulting packets into `cmaf`.
     pub(super) fn encode_and_mux_rendered_frame(
         &mut self,
-        job: &JobStartPayload,
+        start_ms: i64,
         cmaf: &mut CmafFileOutput,
         frame: *mut ffi::AVFrame,
         rel_us: i64,
@@ -431,7 +489,8 @@ impl VideoEncoderState {
         let enc_ptr = self.enc_ctx.as_mut().unwrap().as_mut_ptr();
 
         unsafe {
-            if rel_us >= self.next_kf_rel_us {
+            if self.force_next_idr || rel_us >= self.next_kf_rel_us {
+                self.force_next_idr = false;
                 (*frame).pict_type = ffi::AV_PICTURE_TYPE_I;
                 ffi::goby_frame_set_key(frame, 1);
                 let grid_us = self.grid_ms * 1000;
@@ -444,7 +503,7 @@ impl VideoEncoderState {
 
         let mut out_pts = unsafe {
             ffi::av_rescale_q(
-                rel_us + job.start_ms * 1000,
+                rel_us + start_ms * 1000,
                 rational(1, 1_000_000),
                 (*enc_ptr).time_base,
             )
@@ -708,6 +767,7 @@ impl<'a> VideoEncPipe<'a> {
         };
         self.initialized = true;
         self.enc.next_kf_rel_us = 0;
+        self.enc.force_next_idr = true;
         self.enc.last_enc_pts = nopts;
         self.enc.encoded_frames = 0;
         self.enc.next_chunk_flush_us = nopts;
@@ -1185,6 +1245,7 @@ impl<'a> VideoEncPipe<'a> {
         };
 
         self.enc.enc_ctx = Some(enc_ctx);
+        self.enc.open_count = self.enc.open_count.saturating_add(1);
         self.enc.enc_name = enc_name;
         self.enc.enc_use_hw = use_hw_encode;
         self.enc.enc_epoch_base = 0;
@@ -1192,6 +1253,7 @@ impl<'a> VideoEncPipe<'a> {
         self.enc.enc_origin_set = false;
         self.enc.enc_last_internal_pts = 0;
         self.enc.enc_drained = false;
+        self.enc.force_next_idr = true;
         self.dst_bit_depth = dst_depth as u8;
         self.hdr_mdcv = hdr_mdcv;
         self.hdr_clli = hdr_clli;

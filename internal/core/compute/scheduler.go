@@ -14,6 +14,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/reqid"
@@ -237,6 +238,25 @@ type PinnedArenaBackendRunner interface {
 	) (retained *gpupool.Handle, err error)
 }
 
+// LiveSeekController sends an in-band OpSeek control message to a live video
+// transcode stream without canceling or reopening its encoder context.
+type LiveSeekController interface {
+	SendSeek(spec helperwire.SeekSpec) error
+}
+
+// SeekableArenaBackendRunner is optionally implemented by BackendRunner
+// implementations (such as HelperPoolRunner) capable of in-place OpSeek on a
+// live video transcode stream while retaining the checked-out warm handle.
+type SeekableArenaBackendRunner interface {
+	RunSeekableStreamWithHandle(
+		ctx context.Context,
+		req SegmentRequest,
+		handle *gpupool.Handle,
+		onLiveSeek func(ctrl LiveSeekController),
+		emitPart func(segIndex int, part StreamPart, isFinal bool) error,
+	) (retained *gpupool.Handle, err error)
+}
+
 // BatchRunner is optionally implemented by BackendRunner implementations (such
 // as HelperPoolRunner) that produce bounded short batches at full speed and
 // immediately release GPU slots upon batch completion instead of holding slots
@@ -297,6 +317,7 @@ type SchedulerStats struct {
 	CacheHits           int64
 	CoalescedWaits      int64
 	Preemptions         int64
+	InPlaceSeeks        int64
 	PoolBusyRejects     int64
 	OverlapSaves        int64
 	SeekSlotYields      int64
@@ -352,6 +373,7 @@ type Scheduler struct {
 	cacheHits           atomic.Int64
 	coalescedWaits      atomic.Int64
 	preemptions         atomic.Int64
+	inPlaceSeeks        atomic.Int64
 	poolBusyRejects     atomic.Int64
 	overlapSaves        atomic.Int64
 	seekSlotYields      atomic.Int64
@@ -736,6 +758,163 @@ func (s *Scheduler) streamSegment(
 			continue
 		}
 
+		// 2b. Live seek-in-place (OpSeek) fast path for same-session, same-stream
+		// video seeks when this session is the sole owner of a live seekable stream
+		// and fairness does not require yielding the slot. Any profile/subtitle/codec
+		// change, shared peer subscriber, finished stream, or SendSeek error falls
+		// back seamlessly to Step 3 (warm-session OpCancel + OpRun).
+		if sess != nil && sess.stream != nil &&
+			req.Mode == ModeWindowCMAF &&
+			req.SegmentIndex >= 0 &&
+			req.SessionID > 0 &&
+			sess.stream.streamKey == sKey &&
+			sess.stream.warmStreamKey == StreamKeyForRequest(req) &&
+			!s.shouldYieldReusedSlotLocked() {
+			st := sess.stream
+			if ctrl, ok := st.liveSeekForSoleOwner(req.SessionID); ok {
+				seekReq := req
+				now := s.nowTime()
+				state := s.intentStates[sess.laneKey]
+				isSequentialContinuation := state.hasStreamHistory &&
+					!req.SeekByTime &&
+					state.lastStreamKey == sKey &&
+					req.SegmentIndex >= state.lastStartSeg &&
+					req.SegmentIndex <= state.lastNextSeq
+				isNonSequentialJump := state.hasStreamHistory && !isSequentialContinuation
+				isJumpStart := req.SeekByTime || isNonSequentialJump || !isSequentialContinuation
+				inSeekBurst := s.cfg.SeekBurstWindow > 0 && isJumpStart &&
+					!state.lastSeekAt.IsZero() && now.Sub(state.lastSeekAt) <= s.cfg.SeekBurstWindow
+				if seekReq.SeekByTime && s.defaultBatchSize() > 1 {
+					probeState := state
+					limit := true
+					if req.IntentRevision > 0 {
+						limit = probeState.noteJump(now, req.SegmentIndex)
+					}
+					if limit || s.fgWaiters.Load() > 0 || (s.usedSlots >= s.cfg.MaxPoolSlots && s.fgPendingStarts > sess.pendingCount) {
+						seekReq.MaxBatchSegments = 1
+					} else {
+						seekReq.SeekByTime = false
+					}
+				}
+				if inSeekBurst {
+					seekReq.MaxBatchSegments = 1
+				}
+
+				canInPlace := true
+				var cacheLimit int
+				if b := s.effectiveBatchSize(seekReq); b > 1 {
+					s.mu.Unlock()
+					cacheLimit = s.probeCacheBoundary(ctx, seekReq, seekReq.SegmentIndex, b)
+					s.mu.Lock()
+					if s.closed {
+						s.mu.Unlock()
+						return false, 0, ErrSchedulerClosed
+					}
+					if cerr := ctx.Err(); cerr != nil {
+						s.mu.Unlock()
+						return false, 0, cerr
+					}
+					if req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision) {
+						s.mu.Unlock()
+						return false, 0, ErrPreempted
+					}
+					if sess.stream != st || s.shouldYieldReusedSlotLocked() || s.findCoveringProducerLocked(sKey, req.SegmentIndex, st, sess) != nil {
+						canInPlace = false
+					} else if latestCtrl, stillOK := st.liveSeekForSoleOwner(req.SessionID); !stillOK {
+						canInPlace = false
+					} else {
+						ctrl = latestCtrl
+						if clamped := s.clampBatchAgainstPeersLocked(sKey, seekReq.SegmentIndex, cacheLimit); clamped > 0 && clamped < b {
+							seekReq.MaxBatchSegments = clamped
+							s.overlapSaves.Add(int64(b - clamped))
+						}
+						if s.hasForegroundWaitersLocked() {
+							contendedCap := 1
+							if !isJumpStart {
+								contendedCap = contendedSequentialBatchSegments
+							}
+							if seekReq.MaxBatchSegments <= 0 || seekReq.MaxBatchSegments > contendedCap {
+								seekReq.MaxBatchSegments = contendedCap
+							}
+						}
+					}
+				}
+
+				if canInPlace {
+					targetBatch := max(s.effectiveBatchSize(seekReq), 1)
+					if req.IntentRevision > sess.intentRev {
+						sess.intentRev = req.IntentRevision
+					}
+					state = s.intentStates[sess.laneKey]
+					if req.SeekByTime && req.IntentRevision > 0 && s.defaultBatchSize() > 1 {
+						state.noteJump(now, req.SegmentIndex)
+					}
+					if s.cfg.SeekBurstWindow > 0 && isJumpStart {
+						state.lastSeekAt = now
+					}
+					state.hasStreamHistory = true
+					state.lastStreamKey = sKey
+					state.lastStartSeg = req.SegmentIndex
+					state.lastNextSeq = req.SegmentIndex + targetBatch
+					s.setIntentStateLocked(sess.laneKey, state)
+
+					sess.gen++
+					close(sess.genCh)
+					sess.genCh = make(chan struct{})
+
+					for ref := range sess.subs {
+						if ref.st == st {
+							delete(sess.subs, ref)
+							if !ref.closed {
+								ref.closed = true
+								close(ref.cancelCh)
+							}
+							st.removeSubscriber(ref.subID)
+						}
+					}
+					s.detachObsoleteSubsLocked(sess, sKey, req.SegmentIndex, req.IntentRevision)
+					s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
+
+					nextEpoch := st.prepareInPlaceSeek(req.SegmentIndex, targetBatch, isJumpStart, inSeekBurst)
+					subRef := s.subscribeToStreamLocked(sess, st, req.SessionID, lane, req.SegmentIndex, req.IntentRevision)
+					seekSpec := buildSeekSpec(seekReq, targetBatch, nextEpoch)
+					s.mu.Unlock()
+
+					if seekErr := ctrl.SendSeek(seekSpec); seekErr != nil {
+						s.unsubscribeFromStream(sess, subRef, false)
+						s.mu.Lock()
+						var oldSt *activeStream
+						if sess.stream == st {
+							oldSt = s.detachSessionStreamLocked(sess, true, false)
+						}
+						s.mu.Unlock()
+						if oldSt != nil {
+							select {
+							case <-oldSt.done:
+							case <-ctx.Done():
+								return false, 0, ctx.Err()
+							}
+						}
+						continue
+					}
+
+					s.preemptions.Add(1)
+					s.inPlaceSeeks.Add(1)
+					wrote, ok, waitErr := s.streamFromActive(ctx, sess, subRef, st, key, writeHandle)
+					if ok {
+						return false, wrote, nil
+					}
+					if waitErr != nil {
+						return false, wrote, waitErr
+					}
+					if wrote > 0 {
+						return false, wrote, io.ErrUnexpectedEOF
+					}
+					continue
+				}
+			}
+		}
+
 		// 3. Cold start or same-session seek preemption.
 		// Anonymous / zero-session requests receive an isolated negative ephemeral
 		// session ID so concurrent SessionID==0 callers never collide on s.sessions[0]
@@ -1045,8 +1224,8 @@ func (s *Scheduler) streamSegment(
 		st.pinnedHandle = sess.pinnedHandle
 		sess.pinnedHandle = nil
 		s.consumeWarmKeyLocked(st.warmStreamKey)
-		st.jumpStart = isJumpStart
-		st.burstClamped = inSeekBurst
+		st.jumpStart.Store(isJumpStart)
+		st.burstClamped.Store(inSeekBurst)
 		if b := s.effectiveBatchSize(startReq); b > 0 {
 			st.batchSize.Store(int32(b))
 		}
@@ -1327,6 +1506,7 @@ func (s *Scheduler) Stats() SchedulerStats {
 		CacheHits:           s.cacheHits.Load(),
 		CoalescedWaits:      s.coalescedWaits.Load(),
 		Preemptions:         s.preemptions.Load(),
+		InPlaceSeeks:        s.inPlaceSeeks.Load(),
 		PoolBusyRejects:     s.poolBusyRejects.Load(),
 		OverlapSaves:        s.overlapSaves.Load(),
 		SeekSlotYields:      s.seekSlotYields.Load(),
@@ -1334,4 +1514,32 @@ func (s *Scheduler) Stats() SchedulerStats {
 		BackgroundYields:    s.bgYields.Load(),
 		DeadlinePromotions:  s.deadlinePromotions.Load(),
 	}
+}
+
+func buildSeekSpec(req SegmentRequest, segmentCount int, seekEpoch uint64) helperwire.SeekSpec {
+	gridMS := req.GridDurationMS
+	if gridMS <= 0 {
+		gridMS = defaultGridDurationMS
+	}
+	startMS := int64(req.SegmentIndex) * gridMS
+	spec := helperwire.SeekSpec{
+		StartMS:         startMS,
+		StartSeg:        req.SegmentIndex,
+		SegmentCount:    segmentCount,
+		SeekEpoch:       seekEpoch,
+		SeekAnchorMS:    startMS,
+		TotalDurationMS: req.TotalDurationMS,
+		SegmentGridMS:   gridMS,
+	}
+	if req.WindowSpec != nil {
+		if req.WindowSpec.StartMS > 0 {
+			spec.StartMS = req.WindowSpec.StartMS
+			spec.SeekAnchorMS = req.WindowSpec.StartMS
+		}
+		spec.PreRollMS = req.WindowSpec.PreRollMS
+		if req.WindowSpec.DurationMS > 0 {
+			spec.DurationMS = req.WindowSpec.DurationMS
+		}
+	}
+	return spec
 }
