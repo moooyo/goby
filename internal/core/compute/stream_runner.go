@@ -131,7 +131,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 	}
 	runCtx := withBatchModeRecorder(st.ctx, &st.batchSize)
 
-	recordedBatch := false
+	var recordedEpoch uint64 = ^uint64(0)
 	emitArenaPart := func(segIdx int, part StreamPart, isFinal bool) error {
 		if err := st.ctx.Err(); err != nil {
 			return err
@@ -139,9 +139,15 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		if st.isPreempted() {
 			return ErrPreempted
 		}
+		curEpoch := st.activeSeekEpoch()
+		if curEpoch > 0 && part.Header.StreamEpoch < uint32(curEpoch) {
+			// Discard stale pre-seek fragments still draining from the output
+			// pipe before the worker's in-place SeekReset barrier arrives.
+			return nil
+		}
 
-		curBatch := int(st.batchSize.Load())
-		if curBatch > 0 && segIdx >= st.startSeg+curBatch {
+		startSeg, curBatch := st.windowBounds()
+		if curBatch > 0 && segIdx >= startSeg+curBatch {
 			return errBatchComplete
 		}
 
@@ -264,30 +270,30 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			return nil
 		}
 
-		curBatch = int(st.batchSize.Load())
+		startSeg, curBatch = st.windowBounds()
 		if curBatch <= 0 {
 			curBatch = s.defaultBatchSize()
 		}
-		if segIdx+1 < st.startSeg+curBatch && s.fgWaiters.Load() > 0 {
-			shouldYield := st.jumpStart || st.startedAsPrefetch || (segIdx-st.startSeg+1) >= contendedSequentialBatchSegments
+		if segIdx+1 < startSeg+curBatch && s.fgWaiters.Load() > 0 {
+			shouldYield := st.jumpStart.Load() || st.startedAsPrefetch || (segIdx-startSeg+1) >= contendedSequentialBatchSegments
 			if shouldYield && s.yieldSpeculativeLookahead(st, segIdx) {
 				return errBatchComplete
 			}
 		}
-		if !recordedBatch && req.SessionID > 0 && !req.SeekByTime && !st.burstClamped {
-			recordedBatch = true
+		if recordedEpoch != curEpoch && req.SessionID > 0 && !req.SeekByTime && !st.burstClamped.Load() {
+			recordedEpoch = curEpoch
 			s.mu.Lock()
 			if st.isAttachedOwner() {
-				s.recordBatchWindowLocked(req.SessionID, st.streamKey, st.startSeg, curBatch, req.IntentRevision)
+				s.recordBatchWindowLocked(req.SessionID, st.streamKey, startSeg, curBatch, req.IntentRevision)
 			}
 			s.mu.Unlock()
 		}
 		// Stop early if the very next segment in the batch is already warm in
 		// segcache (e.g. finished by an overlapping peer session) before we reach
 		// the batch ceiling.
-		if segIdx+1 < st.startSeg+curBatch {
+		if segIdx+1 < startSeg+curBatch {
 			if segcache.Resident(s.cache, req.CacheKey(segIdx+1)) {
-				s.overlapSaves.Add(int64((st.startSeg + curBatch) - (segIdx + 1)))
+				s.overlapSaves.Add(int64((startSeg + curBatch) - (segIdx + 1)))
 				return errBatchComplete
 			}
 		}
@@ -297,7 +303,14 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 	}
 
 	var runErr error
-	if pr, ok := s.runner.(PinnedArenaBackendRunner); ok {
+	if sr, ok := s.runner.(SeekableArenaBackendRunner); ok {
+		inHandle := st.pinnedHandle
+		st.pinnedHandle = nil
+		var retained *gpupool.Handle
+		retained, runErr = sr.RunSeekableStreamWithHandle(runCtx, req, inHandle, st.setLiveSeek, emitArenaPart)
+		st.clearLiveSeek()
+		st.pinnedHandle = retained
+	} else if pr, ok := s.runner.(PinnedArenaBackendRunner); ok {
 		inHandle := st.pinnedHandle
 		st.pinnedHandle = nil
 		var retained *gpupool.Handle
@@ -351,6 +364,7 @@ func (s *Scheduler) yieldSpeculativeLookahead(st *activeStream, segIdx int) bool
 
 func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	st.mu.Lock()
+	st.liveSeek = nil
 	st.finished = true
 	st.err = runErr
 	finalSegErr := runErr

@@ -462,6 +462,10 @@ pub fn parse_transcode_spec(spec: Option<&RawValue>) -> Result<JobStartPayload, 
     parse_raw_spec(spec, "transcode")
 }
 
+pub fn parse_seek_spec(spec: Option<&RawValue>) -> Result<crate::job_specs_gen::SeekSpec, WireError> {
+    parse_raw_spec(spec, "seek")
+}
+
 /// Serializes any `Serialize` value to compact UTF-8 JSON bytes using the
 /// workspace's `serde_json` dependency without requiring downstream crates to
 /// depend on `serde_json` directly.
@@ -847,6 +851,26 @@ mod tests {
 
         let cancel: IncomingMessage = serde_json::from_slice(br#"{"op":"cancel","id":3}"#).unwrap();
         assert!(matches!(cancel, IncomingMessage::Cancel { id: 3 }));
+
+        let seek: IncomingMessage = serde_json::from_slice(
+            br#"{"op":"seek","id":3,"fds":["arena"],"spec":{"start_ms":8000,"start_seg":2,"segment_count":4,"seek_epoch":2,"seek_anchor_ms":8000,"total_duration_ms":60000,"segment_grid_ms":4000}}"#,
+        )
+        .unwrap();
+        match seek {
+            IncomingMessage::Seek { id, fds, spec } => {
+                assert_eq!(id, 3);
+                assert_eq!(fds, vec!["arena"]);
+                let s = parse_seek_spec(spec.as_deref()).unwrap();
+                assert_eq!(s.start_ms, 8000);
+                assert_eq!(s.start_seg, 2);
+                assert_eq!(s.segment_count, 4);
+                assert_eq!(s.seek_epoch, 2);
+                assert_eq!(s.seek_anchor_ms, 8000);
+                assert_eq!(s.total_duration_ms, 60000);
+                assert_eq!(s.segment_grid_ms, 4000);
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
 
         let ping: IncomingMessage = serde_json::from_slice(br#"{"op":"ping"}"#).unwrap();
         assert!(matches!(ping, IncomingMessage::Ping));

@@ -163,6 +163,19 @@ type ExtractPGSWindowSpec struct {
 	ArenaOffset int64  `json:"arena_offset,omitempty"`
 }
 
+// SeekSpec is the request payload for op: "seek" to reposition a live video transcode session in-place without reopening the encoder.
+type SeekSpec struct {
+	StartMS         int64  `json:"start_ms"`
+	PreRollMS       int64  `json:"pre_roll_ms,omitempty"`
+	DurationMS      int64  `json:"duration_ms,omitempty"`
+	StartSeg        int    `json:"start_seg"`
+	SegmentCount    int    `json:"segment_count,omitempty"`
+	SeekEpoch       uint64 `json:"seek_epoch"`
+	SeekAnchorMS    int64  `json:"seek_anchor_ms,omitempty"`
+	TotalDurationMS int64  `json:"total_duration_ms,omitempty"`
+	SegmentGridMS   int64  `json:"segment_grid_ms,omitempty"`
+}
+
 // ProbeStreamFact holds elementary stream metadata extracted by libavformat/libavcodec.
 type ProbeStreamFact struct {
 	StreamIndex   int     `json:"stream_index"`

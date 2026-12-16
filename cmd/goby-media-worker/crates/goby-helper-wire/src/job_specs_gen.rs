@@ -543,6 +543,30 @@ impl Default for ExtractPgsWindowSpec {
     }
 }
 
+/// SeekSpec is the request payload for op: "seek" to reposition a live video transcode session in-place without reopening the encoder.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SeekSpec {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub pre_roll_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub duration_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start_seg: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub segment_count: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub seek_epoch: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub seek_anchor_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub total_duration_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub segment_grid_ms: i64,
+}
+
 /// ProbeStreamFact holds elementary stream metadata extracted by libavformat/libavcodec.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]

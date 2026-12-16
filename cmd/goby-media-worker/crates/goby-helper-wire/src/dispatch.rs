@@ -13,8 +13,8 @@ use serde_json::value::RawValue;
 use crate::cancel::CancelState;
 use crate::slab::{JobInput, JobOutput, SlabMapping};
 use crate::wire::{
-    extract_spec_meta, CtrlReader, HelloPayload, IncomingMessage, JobResult, OutgoingMessage,
-    SlabRange, SocketControlWriter, WireError,
+    extract_spec_meta, parse_seek_spec, CtrlReader, HelloPayload, IncomingMessage, JobResult,
+    OutgoingMessage, SlabRange, SocketControlWriter, WireError,
 };
 
 /// Inherited anonymous AF_UNIX control socket passed by the Go host on fd 3.
@@ -115,6 +115,7 @@ impl SingleSlotDispatcher {
 
         let cancel = Arc::clone(&g.cancel);
         cancel.set_canceled(false);
+        cancel.clear_seek();
         cancel.set_active_job_id(id);
         g.active_job_id = id;
         g.busy = true;
@@ -137,6 +138,43 @@ impl SingleSlotDispatcher {
         if id == 0 || (g.busy && g.active_job_id == id && g.cancel.active_job_id() == id) {
             g.cancel.set_canceled(true);
         }
+    }
+
+    /// Delivers an in-band `OpSeek` request (with an optional new `"arena"` FD)
+    /// to the active job's `CancelState` mailbox without canceling or tearing
+    /// down the running job. Returns `true` if delivered to a matching live job.
+    pub fn seek_job(
+        &self,
+        id: u64,
+        fds: Vec<String>,
+        spec: Option<Box<RawValue>>,
+        files: Vec<File>,
+    ) -> bool {
+        let seek_spec = match parse_seek_spec(spec.as_deref()) {
+            Ok(s) => s,
+            Err(_) => {
+                drop(files);
+                return false;
+            }
+        };
+        let (in_f, out_f, arena_file) = match split_job_fds(fds, files) {
+            Ok(triple) => triple,
+            Err(_) => return false,
+        };
+        drop(in_f);
+        drop(out_f);
+
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.shutdown {
+            drop(arena_file);
+            return false;
+        }
+        if g.busy && (id == 0 || (g.active_job_id == id && g.cancel.active_job_id() == id)) {
+            g.cancel.request_seek(seek_spec, arena_file);
+            return true;
+        }
+        drop(arena_file);
+        false
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -217,6 +255,7 @@ impl SingleSlotDispatcher {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.active_job_id = 0;
         g.cancel.set_active_job_id(0);
+        g.cancel.clear_seek();
         g.busy = false;
         if !stream_key.is_empty() {
             g.last_stream_key = stream_key.to_string();
@@ -710,11 +749,13 @@ fn execute_job_common<RunFn, FinishFn>(
     );
 }
 
-fn run_ctrl_loop<DispatchFn, CancelFn, ShutdownFn, IsShutdownFn>(
+#[allow(clippy::too_many_arguments)]
+fn run_ctrl_loop<DispatchFn, SeekFn, CancelFn, ShutdownFn, IsShutdownFn>(
     bin_name: &str,
     ctrl_read: &mut CtrlReader,
     ctrl_writer: &Arc<SocketControlWriter>,
     mut on_run: DispatchFn,
+    mut on_seek: SeekFn,
     mut on_cancel: CancelFn,
     mut on_shutdown: ShutdownFn,
     mut is_shutdown: IsShutdownFn,
@@ -728,6 +769,7 @@ fn run_ctrl_loop<DispatchFn, CancelFn, ShutdownFn, IsShutdownFn>(
         Option<Box<RawValue>>,
         Vec<File>,
     ) -> DispatchOutcome,
+    SeekFn: FnMut(u64, Vec<String>, Option<Box<RawValue>>, Vec<File>),
     CancelFn: FnMut(u64),
     ShutdownFn: FnMut(),
     IsShutdownFn: FnMut() -> bool,
@@ -752,6 +794,9 @@ fn run_ctrl_loop<DispatchFn, CancelFn, ShutdownFn, IsShutdownFn>(
             IncomingMessage::Ping => {
                 drop(files);
                 let _ = ctrl_writer.write_message(&OutgoingMessage::Pong);
+            }
+            IncomingMessage::Seek { id, fds, spec } => {
+                on_seek(id, fds, spec, files);
             }
             IncomingMessage::Cancel { id } => {
                 drop(files);
@@ -928,6 +973,9 @@ pub fn run_worker_main<H: HelperHandler + 'static>(
                 |id, kind, stream_key, fds, slab, spec, files| {
                     dispatcher.dispatch(id, kind, stream_key, fds, slab, spec, files)
                 },
+                |id, fds, spec, files| {
+                    let _ = dispatcher.seek_job(id, fds, spec, files);
+                },
                 |id| dispatcher.cancel_job(id),
                 || dispatcher.trigger_shutdown(Some(&ctrl_writer)),
                 || dispatcher.is_shutdown(),
@@ -939,7 +987,7 @@ pub fn run_worker_main<H: HelperHandler + 'static>(
 
         DispatchPolicy::MultiplexedCpu {
             build_ready,
-            init_stateful,
+            init_stateful: _init_stateful,
             run_stateless,
         } => {
             let slab_map = attach_hello_slab(&hello, hello_files);
@@ -954,10 +1002,7 @@ pub fn run_worker_main<H: HelperHandler + 'static>(
                 return ExitCode::FAILURE;
             }
 
-            let stateful_disp = Arc::new(SingleSlotDispatcher::new());
             let stateless_disp = Arc::new(ConcurrentDispatcher::new(requested_concurrency));
-            let mut init_stateful_opt = Some((init_stateful, hello));
-            let mut stateful_worker: Option<thread::JoinHandle<()>> = None;
             let mut stateless_workers: Vec<thread::JoinHandle<()>> =
                 Vec::with_capacity(requested_concurrency);
 
@@ -966,56 +1011,9 @@ pub fn run_worker_main<H: HelperHandler + 'static>(
                 &mut ctrl_read,
                 &ctrl_writer,
                 |id, kind, stream_key, fds, slab, spec, files| {
-                    if kind == "transcode" {
-                        // Lazily spawn the dedicated `cpu-audio` thread only when an
-                        // `audio_cmaf` job actually arrives so stateless CPU helpers
-                        // keep zero idle audio threads.
-                        if stateful_worker.is_none() {
-                            if let Some((init_fn, hello_cfg)) = init_stateful_opt.take() {
-                                let disp = Arc::clone(&stateful_disp);
-                                let cw = Arc::clone(&ctrl_writer);
-                                let sm = slab_map.clone();
-                                match thread::Builder::new()
-                                    .name("cpu-audio".to_string())
-                                    .spawn(move || {
-                                        let mut handler = init_fn(hello_cfg);
-                                        let idle_ttl = resolve_idle_vram_ttl();
-                                        while let Some(pending) = disp
-                                            .take_job_with_idle_eviction(idle_ttl, || {
-                                                handler.on_idle()
-                                            })
-                                        {
-                                            execute_job_common(
-                                                pending,
-                                                sm.as_ref(),
-                                                &cw,
-                                                |k, s, ji, jo, ar, c| {
-                                                    let out = handler.execute(k, s, ji, jo, ar, c);
-                                                    handler.after_job(idle_ttl);
-                                                    out
-                                                },
-                                                |rid, sk| {
-                                                    disp.finish_job(rid, sk);
-                                                },
-                                            );
-                                        }
-                                        drop(handler);
-                                    }) {
-                                    Ok(h) => stateful_worker = Some(h),
-                                    Err(e) => {
-                                        eprintln!(
-                                            "{}: failed to spawn lazy cpu-audio thread: {}",
-                                            bin_name, e
-                                        );
-                                        drop(files);
-                                        return DispatchOutcome::Busy;
-                                    }
-                                }
-                            }
-                        }
-                        return stateful_disp.dispatch(id, kind, stream_key, fds, slab, spec, files);
-                    }
-
+                    // Route all CPU jobs (including `transcode` / `audio_cmaf`)
+                    // through `ConcurrentDispatcher` so `goby-cpu-worker` runs up
+                    // to `max_concurrent_jobs` concurrent audio transcodes in parallel.
                     let outcome =
                         stateless_disp.dispatch(id, kind, stream_key, fds, slab, spec, files);
                     if outcome == DispatchOutcome::Dispatched
@@ -1045,22 +1043,19 @@ pub fn run_worker_main<H: HelperHandler + 'static>(
                     }
                     outcome
                 },
+                |_id, _fds, _spec, files| {
+                    drop(files);
+                },
                 |id| {
-                    stateful_disp.cancel_job(id);
                     stateless_disp.cancel_job(id);
                 },
                 || {
-                    stateful_disp.trigger_shutdown(Some(&ctrl_writer));
                     stateless_disp.trigger_shutdown(Some(&ctrl_writer));
                 },
-                || stateless_disp.is_shutdown() || stateful_disp.is_shutdown(),
+                || stateless_disp.is_shutdown(),
             );
 
-            stateful_disp.trigger_shutdown(Some(&ctrl_writer));
             stateless_disp.trigger_shutdown(Some(&ctrl_writer));
-            if let Some(w) = stateful_worker {
-                let _ = w.join();
-            }
             for w in stateless_workers {
                 let _ = w.join();
             }
@@ -1176,6 +1171,9 @@ mod tests {
                 &reader_writer,
                 |id, kind, stream_key, fds, slab, spec, files| {
                     reader_disp.dispatch(id, kind, stream_key, fds, slab, spec, files)
+                },
+                |id, fds, spec, files| {
+                    let _ = reader_disp.seek_job(id, fds, spec, files);
                 },
                 |id| reader_disp.cancel_job(id),
                 || reader_disp.trigger_shutdown(Some(&reader_writer)),
@@ -1381,5 +1379,199 @@ mod tests {
         disp.finish_job(11);
         disp.finish_job(12);
         assert!(disp.take_job().is_none());
+    }
+
+    #[test]
+    fn single_slot_seek_job_delivers_in_band_without_canceling_and_ignores_stale_ids() {
+        let disp = Arc::new(SingleSlotDispatcher::new());
+        assert_eq!(
+            disp.dispatch(
+                5,
+                "transcode".to_string(),
+                "movie-seek".to_string(),
+                vec![],
+                SlabRange::default(),
+                raw_spec(r#"{"job_id":"j5","stream_key":"movie-seek"}"#),
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
+        let j5 = disp.take_job().expect("job 5");
+        assert!(!j5.cancel.has_seek());
+
+        // Stale job ID must be ignored.
+        assert!(!disp.seek_job(
+            4,
+            vec![],
+            raw_spec(r#"{"start_ms":4000,"start_seg":1,"seek_epoch":1}"#),
+            vec![],
+        ));
+        assert!(!j5.cancel.has_seek());
+
+        // Matching job ID with optional arena FD delivers seek WITHOUT canceling.
+        let arena1 = File::open("/dev/null").expect("open /dev/null");
+        assert!(disp.seek_job(
+            5,
+            vec!["arena".to_string()],
+            raw_spec(r#"{"start_ms":8000,"start_seg":2,"segment_count":4,"seek_epoch":2,"seek_anchor_ms":8000,"segment_grid_ms":4000}"#),
+            vec![arena1],
+        ));
+        assert!(!j5.cancel.is_canceled());
+        assert!(j5.cancel.has_seek());
+
+        // A second rapid seek coalesces/replaces the first in the mailbox.
+        let arena2 = File::open("/dev/null").expect("open /dev/null");
+        assert!(disp.seek_job(
+            5,
+            vec!["arena".to_string()],
+            raw_spec(r#"{"start_ms":16000,"start_seg":4,"segment_count":2,"seek_epoch":3,"seek_anchor_ms":16000,"segment_grid_ms":4000}"#),
+            vec![arena2],
+        ));
+        let req = j5.cancel.take_seek().expect("pending seek");
+        assert!(!j5.cancel.has_seek());
+        assert_eq!(req.spec.start_ms, 16000);
+        assert_eq!(req.spec.start_seg, 4);
+        assert_eq!(req.spec.segment_count, 2);
+        assert_eq!(req.spec.seek_epoch, 3);
+        assert!(req.arena_file.is_some());
+        assert!(!j5.cancel.is_canceled());
+
+        // Unconsumed seek is cleared on finish_job so next job never sees stale seek.
+        assert!(disp.seek_job(
+            5,
+            vec![],
+            raw_spec(r#"{"start_ms":20000,"start_seg":5,"seek_epoch":4}"#),
+            vec![],
+        ));
+        assert!(j5.cancel.has_seek());
+        disp.finish_job(j5.id, &j5.stream_key);
+        assert!(!j5.cancel.has_seek());
+    }
+
+    #[test]
+    fn ctrl_loop_routes_op_seek_to_active_job_without_canceling() {
+        use std::io::Write;
+
+        let disp = Arc::new(SingleSlotDispatcher::new());
+        assert_eq!(
+            disp.dispatch(
+                9,
+                "transcode".to_string(),
+                "movie-ctrl-seek".to_string(),
+                vec![],
+                SlabRange::default(),
+                raw_spec(r#"{"job_id":"j9","stream_key":"movie-ctrl-seek"}"#),
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
+        let j9 = disp.take_job().expect("job 9");
+
+        let (mut host_sock, child_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let child_read = child_sock.try_clone().expect("clone child_sock");
+        let child_writer = Arc::new(SocketControlWriter::new(child_sock));
+        let reader_disp = Arc::clone(&disp);
+        let reader_writer = Arc::clone(&child_writer);
+        let reader_thread = thread::spawn(move || {
+            let mut cr = CtrlReader::new(child_read);
+            run_ctrl_loop(
+                "test-helper",
+                &mut cr,
+                &reader_writer,
+                |id, kind, stream_key, fds, slab, spec, files| {
+                    reader_disp.dispatch(id, kind, stream_key, fds, slab, spec, files)
+                },
+                |id, fds, spec, files| {
+                    let _ = reader_disp.seek_job(id, fds, spec, files);
+                },
+                |id| reader_disp.cancel_job(id),
+                || reader_disp.trigger_shutdown(Some(&reader_writer)),
+                || reader_disp.is_shutdown(),
+            );
+        });
+
+        let send_frame = |sock: &mut UnixStream, raw: &serde_json::Value| {
+            let bytes = serde_json::to_vec(raw).expect("serialize frame");
+            let mut frame = Vec::with_capacity(4 + bytes.len());
+            frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&bytes);
+            sock.write_all(&frame).expect("write frame");
+            sock.flush().expect("flush frame");
+        };
+
+        send_frame(
+            &mut host_sock,
+            &serde_json::json!({
+                "op": "seek",
+                "id": 9,
+                "spec": {
+                    "start_ms": 12000,
+                    "start_seg": 3,
+                    "segment_count": 2,
+                    "seek_epoch": 5,
+                    "seek_anchor_ms": 12000,
+                    "total_duration_ms": 60000,
+                    "segment_grid_ms": 4000
+                }
+            }),
+        );
+        send_frame(&mut host_sock, &serde_json::json!({"op": "ping"}));
+        let mut hdr = [0u8; 4];
+        std::io::Read::read_exact(&mut host_sock, &mut hdr).expect("read pong hdr");
+        let len = u32::from_be_bytes(hdr) as usize;
+        let mut pong_buf = vec![0u8; len];
+        std::io::Read::read_exact(&mut host_sock, &mut pong_buf).expect("read pong");
+        assert_eq!(
+            serde_json::from_slice::<OutgoingMessage>(&pong_buf).unwrap(),
+            OutgoingMessage::Pong
+        );
+
+        assert!(!j9.cancel.is_canceled());
+        let seek = j9.cancel.take_seek().expect("seek delivered via ctrl loop");
+        assert_eq!(seek.spec.start_ms, 12000);
+        assert_eq!(seek.spec.start_seg, 3);
+        assert_eq!(seek.spec.seek_epoch, 5);
+
+        send_frame(&mut host_sock, &serde_json::json!({"op": "shutdown"}));
+        reader_thread.join().expect("ctrl loop join");
+        disp.finish_job(j9.id, &j9.stream_key);
+    }
+
+    #[test]
+    fn concurrent_dispatcher_allows_parallel_audio_transcode_jobs() {
+        let disp = ConcurrentDispatcher::new(3);
+        for id in 1..=3 {
+            assert_eq!(
+                disp.dispatch(
+                    id,
+                    "transcode".to_string(),
+                    format!("audio-{}", id),
+                    vec![],
+                    SlabRange::default(),
+                    raw_spec(r#"{"mode":"audio_cmaf"}"#),
+                    vec![],
+                ),
+                DispatchOutcome::Dispatched
+            );
+        }
+        assert_eq!(disp.active_count(), 3);
+        assert_eq!(
+            disp.dispatch(
+                4,
+                "transcode".to_string(),
+                "audio-4".to_string(),
+                vec![],
+                SlabRange::default(),
+                raw_spec(r#"{"mode":"audio_cmaf"}"#),
+                vec![],
+            ),
+            DispatchOutcome::Busy
+        );
+        for id in 1..=3 {
+            let j = disp.take_job().expect("audio job");
+            assert_eq!(j.id, id);
+            assert_eq!(j.kind, "transcode");
+            disp.finish_job(j.id);
+        }
     }
 }
