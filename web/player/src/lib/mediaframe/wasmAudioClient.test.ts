@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { GobyAudioWasmModule } from './wasmAudioWorker.ts';
 import {
+  WasmAudioWorkerClient,
   acquireSharedWasmAudioDecoder,
   releaseSharedWasmAudioDecoder,
 } from './wasmAudioClient.ts';
@@ -295,3 +296,74 @@ test('real WASM goby_audio_transcode_gbra emits spec-compliant FLAC CMAF ftyp+mo
     mod._goby_audio_destroy(ctx);
   }
 });
+
+test('WasmAudioWorkerClient.reset() rejects and clears pending transcode promises with AbortError', async () => {
+  const prevWorker = (globalThis as { Worker?: unknown }).Worker;
+  const posted: Array<{ readonly id: number; readonly kind: string; readonly epoch?: number }> = [];
+  let activeWorker: { onmessage: ((ev: MessageEvent) => void) | null } | null = null;
+
+  class MockAudioWorker {
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: ((ev: ErrorEvent) => void) | null = null;
+    constructor() {
+      activeWorker = this;
+    }
+    postMessage(msg: { readonly id: number; readonly kind: string; readonly epoch?: number }): void {
+      posted.push(msg);
+    }
+    terminate(): void {}
+  }
+
+  (globalThis as { Worker?: unknown }).Worker = MockAudioWorker;
+  const client = new WasmAudioWorkerClient('/assets/goby_audio.mjs', '/assets/goby_audio.wasm');
+  try {
+    const p1 = client.transcode(new Uint8Array([1, 2, 3, 4]), {
+      sequenceNumber: 1,
+      targetChannels: 2,
+      reset: true,
+      flushEof: false,
+      needInit: true,
+    });
+    const p2 = client.transcode(new Uint8Array([5, 6, 7, 8]), {
+      sequenceNumber: 2,
+      targetChannels: 2,
+      reset: false,
+      flushEof: false,
+      needInit: false,
+    });
+
+    // Rapid seek triggers reset() before worker replies to p1/p2.
+    client.reset();
+
+    await assert.rejects(p1, (err: unknown) => err instanceof Error && err.name === 'AbortError');
+    await assert.rejects(p2, (err: unknown) => err instanceof Error && err.name === 'AbortError');
+    assert.ok(posted.some((m) => m.kind === 'reset' && m.epoch === 1));
+
+    // Client remains healthy and accepts subsequent transcodes in the new epoch.
+    assert.equal(client.isHealthy(), true);
+    const p3 = client.transcode(new Uint8Array([9, 10]), {
+      sequenceNumber: 3,
+      targetChannels: 2,
+      reset: true,
+      flushEof: true,
+      needInit: true,
+    });
+    const req3 = posted[posted.length - 1]!;
+    assert.equal(req3.kind, 'transcode');
+    assert.equal(req3.epoch, 1);
+
+    activeWorker!.onmessage!({
+      data: { id: req3.id, ok: true, mediaSegment: new Uint8Array([0xaa, 0xbb]).buffer },
+    } as MessageEvent);
+    const res3 = await p3;
+    assert.deepEqual(Array.from(res3.mediaSegment ?? []), [0xaa, 0xbb]);
+  } finally {
+    client.destroy();
+    if (prevWorker === undefined) {
+      delete (globalThis as { Worker?: unknown }).Worker;
+    } else {
+      (globalThis as { Worker?: unknown }).Worker = prevWorker;
+    }
+  }
+});
+

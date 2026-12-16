@@ -95,6 +95,7 @@ services:
       GOBY_UI_DIR: "${GOBY_UI_DIR:-}"
       GOBY_AUTO_SECRETS: "true"
       GOBY_SECRETS_FILE: "${GOBY_SECRETS_FILE:-/var/lib/goby/blobs/.goby-secrets.json}"
+      GOBY_TICKET_SECRET: ${GOBY_TICKET_SECRET:-}
       GOBY_ENABLE_EMBY: "${GOBY_ENABLE_EMBY:-true}"
       GOBY_LOG_LEVEL: ${GOBY_LOG_LEVEL:-info}
       GOBY_METRICS_TOKEN: ${GOBY_METRICS_TOKEN:-}
@@ -105,11 +106,16 @@ services:
       GOBY_PG_BG_CONNS: ${GOBY_PG_BG_CONNS:-8}
       GOBY_MEDIA_ROOT: /media
       GOBY_BLOB_DIR: /var/lib/goby/blobs
+      GOBY_SEARCH_DIR: ${GOBY_SEARCH_DIR:-}
       GOBY_SEGCACHE_MAX_MB: ${GOBY_SEGCACHE_MAX_MB:-256}
       GOBY_SEGCACHE_SPILL_DIR: ${GOBY_SEGCACHE_SPILL_DIR:-/var/cache/goby/segcache}
       GOBY_HW_BACKEND: ${GOBY_HW_BACKEND:-software}
       GOBY_HW_DEVICE: ${GOBY_HW_DEVICE:-}
       GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-video-worker
+      GOBY_WARM_POOL_SIZE: ${GOBY_WARM_POOL_SIZE:-}
+      GOBY_MAX_POOL_SLOTS: ${GOBY_MAX_POOL_SLOTS:-}
+      GOBY_MAX_JOBS_PER_HELPER: ${GOBY_MAX_JOBS_PER_HELPER:-}
+      GOBY_QUEUE_TIMEOUT: ${GOBY_QUEUE_TIMEOUT:-}
       GOBY_GPU_CACHE_DIR: /var/cache/goby-gpu
       GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-4000}
       GOBY_MAX_DOWNLOADS_PER_USER: ${GOBY_MAX_DOWNLOADS_PER_USER:-4}
@@ -118,6 +124,7 @@ services:
       GOBY_TMDB_API_KEY: ${GOBY_TMDB_API_KEY:-}
       GOBY_TMDB_LANGUAGE: ${GOBY_TMDB_LANGUAGE:-zh-CN}
       GOBY_METADATA_PROVIDERS: ${GOBY_METADATA_PROVIDERS:-}
+      GOBY_FONT_DIR: ${GOBY_FONT_DIR:-}
       XDG_CACHE_HOME: /tmp
       GOBY_BOOTSTRAP_ADMIN_USER: ${GOBY_BOOTSTRAP_ADMIN_USER:-}
       GOBY_BOOTSTRAP_ADMIN_PASSWORD: ${GOBY_BOOTSTRAP_ADMIN_PASSWORD:-}
@@ -148,7 +155,7 @@ services:
     tmpfs:
       - /tmp:rw,nosuid,nodev,noexec,size=67108864,mode=0700,uid=10001,gid=10001
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8096 && printf \"GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && head -n 1 <&3 | grep -q \"200\"'"]
+      test: ["CMD", "/usr/local/bin/goby", "healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 6

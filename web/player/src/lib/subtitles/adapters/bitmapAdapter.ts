@@ -35,6 +35,14 @@ export abstract class BitmapSubtitleAdapterBase implements SubtitleAdapter {
     this.config = config;
   }
 
+  protected getRenderer(): BitmapRendererLike | null {
+    return this.renderer;
+  }
+
+  protected isDestroyed(): boolean {
+    return this.destroyed;
+  }
+
   protected abstract createRendererForMount(
     ctx: SubtitleAdapterMountContext & { readonly bitmapCanvas: HTMLCanvasElement },
   ): BitmapRendererLike;

@@ -310,15 +310,17 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 	}, h.handleDeleteMarker)
 
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
-		OperationID:   "uploadExternalSubtitle",
-		Method:        http.MethodPost,
-		Path:          "/api/v1/items/{itemId}/subtitles",
-		Summary:       "Admin-only upload of an external subtitle file (.srt, .vtt, .ass, .ssa, .sup/.pgs) stored in CAS blobs",
-		Tags:          []string{"Catalog"},
-		Auth:          httpedge.AuthAdmin,
-		PathParams:    []httpedge.ParamSpec{idParam("itemId")},
-		RequestBody:   UploadExternalSubtitleRequest{},
-		SuccessStatus: http.StatusCreated,
+		OperationID:        "uploadExternalSubtitle",
+		Method:             http.MethodPost,
+		Path:               "/api/v1/items/{itemId}/subtitles",
+		Summary:            "Admin-only upload of an external subtitle file (.srt, .vtt, .ass, .ssa, .sup/.pgs) stored in CAS blobs",
+		Tags:               []string{"Catalog"},
+		Auth:               httpedge.AuthAdmin,
+		DecodeErrorMessage: "invalid subtitle upload JSON payload",
+		MaxBodyBytes:       maxSubtitleRequestBytes,
+		PathParams:         []httpedge.ParamSpec{idParam("itemId")},
+		RequestBody:        UploadExternalSubtitleRequest{},
+		SuccessStatus:      http.StatusCreated,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusCreated, Body: catalog.MediaStream{}},
 			{Status: http.StatusForbidden, Body: httpedge.ErrorEnvelope{}},

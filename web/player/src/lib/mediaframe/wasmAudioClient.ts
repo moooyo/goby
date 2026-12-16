@@ -279,6 +279,14 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
 
   reset(): void {
     this.epoch += 1;
+    if (this.pending.size > 0) {
+      const err = new DOMException('WASM audio decoder reset', 'AbortError');
+      const entries = [...this.pending.values()];
+      this.pending.clear();
+      for (const p of entries) {
+        p.reject(err);
+      }
+    }
     if (!this.worker || this.destroyed) return;
     const id = this.nextId++;
     this.worker.postMessage({ id, kind: 'reset', epoch: this.epoch } satisfies WasmAudioWorkerRequest);

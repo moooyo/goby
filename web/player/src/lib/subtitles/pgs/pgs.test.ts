@@ -1230,3 +1230,119 @@ test('shared bitmap decode worker pool refcounts and reuses one Worker across PG
     }
   }
 });
+
+test('PgsTrackSource refreshes windowed PGS tickets on updateSource without tearing down loaded windows', async () => {
+  const pts0 = 2 * PGS_CLOCK_HZ;
+  const supWin0 = concatBytes(
+    buildSegment(
+      PGS_SEG_PCS,
+      pts0,
+      buildPcsPayload({
+        videoWidth: 1920,
+        videoHeight: 1080,
+        compositionState: 0x80,
+        paletteId: 0,
+        objects: [{ objectId: 1, windowId: 0, x: 100, y: 900 }],
+      }),
+    ),
+    buildSegment(PGS_SEG_PDS, pts0, buildPdsPayload(0, 0, [[1, 235, 128, 128, 255]])),
+    buildSegment(
+      PGS_SEG_ODS,
+      pts0,
+      buildOdsFirstPayload({
+        objectId: 1,
+        seqFlag: 0xc0,
+        totalRleLen: 3,
+        width: 1,
+        height: 1,
+        rleChunk: new Uint8Array([1, 0, 0]),
+      }),
+    ),
+    buildSegment(PGS_SEG_END, pts0, new Uint8Array(0)),
+  );
+  const supBuf = new Uint8Array(supWin0).buffer as ArrayBuffer;
+
+  const fetchedUrls: string[] = [];
+  let acceptOldTicket = true;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    fetchedUrls.push(url);
+    if (url.includes('manifest.json')) {
+      return new Response(
+        JSON.stringify({
+          version: 1,
+          window_ms: 60_000,
+          duration_ms: 240_000,
+          total_bytes: supWin0.byteLength * 4,
+          windows: [
+            { index: 0, start_ms: 0, end_ms: 60_000, byte_offset: 0, byte_length: supWin0.byteLength, cue_count: 1 },
+            { index: 1, start_ms: 60_000, end_ms: 120_000, byte_offset: 0, byte_length: supWin0.byteLength, cue_count: 1 },
+            { index: 3, start_ms: 180_000, end_ms: 240_000, byte_offset: 0, byte_length: supWin0.byteLength, cue_count: 1 },
+          ],
+          window_url_template: '/media/v1/assets/1/sub/2/pgs/{window}.sup?ticket=old-ticket',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('ticket=old-ticket') && !acceptOldTicket) {
+      return new Response('expired', { status: 401 });
+    }
+    return new Response(supBuf.slice(0), { status: 200 });
+  }) as typeof fetch;
+
+  const client = new BitmapDecodeWorkerClient();
+  let repaints = 0;
+  const source = new PgsTrackSource({
+    url: '/media/v1/blobs/full.sup?ticket=old-ticket',
+    manifestUrl: '/media/v1/assets/1/sub/2/pgs/manifest.json?ticket=old-ticket',
+    resolveWindowUrl: (raw) => `https://goby.local${raw}`,
+    workerClient: client,
+  });
+
+  try {
+    const ac = new AbortController();
+    await source.load({
+      signal: ac.signal,
+      getInitialTimeSec: () => 2,
+      requestRepaint: () => {
+        repaints += 1;
+      },
+      evictTexture: () => {},
+    });
+
+    assert.ok(fetchedUrls.some((u) => u === 'https://goby.local/media/v1/assets/1/sub/2/pgs/0.sup?ticket=old-ticket'));
+
+    // Rotate ticket on renegotiation: old ticket now returns 401.
+    acceptOldTicket = false;
+    source.updateSource({
+      url: '/media/v1/blobs/full.sup?ticket=fresh-ticket',
+      manifestUrl: '/media/v1/assets/1/sub/2/pgs/manifest.json?ticket=fresh-ticket',
+    });
+    assert.ok(repaints >= 1, 'updateSource with refreshed ticket requests repaint');
+
+    // Seek to window 3 -> must fetch using fresh-ticket without re-fetching manifest.json.
+    source.resolveCue(185, 1920, 1080);
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(
+      fetchedUrls.filter((u) => u.includes('manifest.json')).length,
+      1,
+      'must not re-fetch manifest on ticket rotation',
+    );
+    assert.ok(
+      fetchedUrls.includes('https://goby.local/media/v1/assets/1/sub/2/pgs/3.sup?ticket=fresh-ticket'),
+      `expected window 3 fetch with fresh-ticket, got: ${JSON.stringify(fetchedUrls)}`,
+    );
+    assert.equal(
+      source.resolveCue(185, 1920, 1080).key,
+      'w3:0',
+      'window 3 cue should resolve cleanly after ticket refresh',
+    );
+  } finally {
+    source.dispose();
+    client.dispose();
+    globalThis.fetch = origFetch;
+  }
+});
+

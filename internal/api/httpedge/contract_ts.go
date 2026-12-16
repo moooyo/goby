@@ -62,8 +62,7 @@ func (r *Registry) EmitTypeScriptSDK(prefix, sourceHint string) ([]byte, error) 
 			if op.RequestBodyOptional {
 				opt = "?"
 			}
-			bt := unwrapReflectType(op.RequestBody)
-			fmt.Fprintf(&buf, "    requestBody%s: %s;\n", opt, r.tsTypeExpr(bt, FieldOverride{}))
+			fmt.Fprintf(&buf, "    requestBody%s: %s;\n", opt, r.tsResponseType(op.RequestBody))
 		}
 		buf.WriteString("    responses: {\n")
 		for _, resp := range op.Responses {

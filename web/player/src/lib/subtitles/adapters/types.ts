@@ -96,6 +96,7 @@ export interface SubtitleAdapterUpdateState {
   readonly offsetMs?: number;
   readonly bottomOffset?: number;
   readonly videoFit?: SubtitleVideoFitMode;
+  readonly source?: ResolvedSubtitleSource;
 }
 
 export interface SubtitleAdapter {

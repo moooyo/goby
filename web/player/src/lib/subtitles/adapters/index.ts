@@ -179,7 +179,7 @@ export function resolveSubtitleSource(
   return null;
 }
 
-function normalizeStableSubtitleUrl(rawUrl: string): string {
+export function normalizeStableSubtitleUrl(rawUrl: string): string {
   if (!rawUrl || rawUrl.startsWith('blob:')) return rawUrl;
   try {
     const parsed = new URL(rawUrl, 'http://goby.local');
