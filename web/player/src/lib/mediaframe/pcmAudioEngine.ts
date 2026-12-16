@@ -18,6 +18,20 @@ export interface PcmAudioSegment {
   readonly ptsSec: number;
 }
 
+export interface PcmExternalClockOptions {
+  readonly clockSec?: number;
+  readonly playing?: boolean;
+  readonly playbackRate?: number;
+  readonly volume?: number;
+  readonly muted?: boolean;
+}
+
+export interface PcmExternalPlaybackState {
+  readonly playing: boolean;
+  readonly clockSec: number;
+  readonly playbackRate?: number;
+}
+
 export interface PcmMessagePortLike {
   postMessage(message: PcmWorkletCommand, transfer?: Transferable[]): void;
 }
@@ -107,8 +121,8 @@ async function defaultResolveWorkletModuleUrl(): Promise<string> {
 
 /**
  * Manages an `AudioContext` + `AudioWorkletNode` (`goby-pcm-ring-processor`) +
- * `GainNode` synced to `<video>` playback state, volume/mute, playbackRate,
- * seeking, and rAF clock ticks.
+ * `GainNode` synced either to an `<video>` element or to an external playback
+ * clock (e.g., `WebCodecsPlaybackAdapter`).
  */
 export class PcmAudioEngine {
   private readonly deps: PcmAudioEngineDeps;
@@ -119,6 +133,12 @@ export class PcmAudioEngine {
   private audioCtx: PcmAudioContextLike | null = null;
   private workletNode: PcmWorkletNodeLike | null = null;
   private gainNode: PcmGainNodeLike | null = null;
+
+  private externalClockMode = false;
+  private externalClockSec = 0;
+  private externalPlaybackRate = 1.0;
+  private externalVolume = 1.0;
+  private externalMuted = false;
 
   private sampleRate = 48_000;
   private channels = 2;
@@ -180,6 +200,10 @@ export class PcmAudioEngine {
     return this.gainNode;
   }
 
+  isExternalClockMode(): boolean {
+    return this.externalClockMode;
+  }
+
   async init(
     videoEl: HTMLVideoElement,
     sampleRate = 48_000,
@@ -190,71 +214,110 @@ export class PcmAudioEngine {
     }
     if (this.initialized) return;
 
-    const requestedSr =
-      Number.isFinite(sampleRate) && sampleRate > 0 ? Math.floor(sampleRate) : 48_000;
-    const ctx = this.createContext(requestedSr);
-    const actualSr =
-      Number.isFinite(ctx.sampleRate) && ctx.sampleRate > 0
-        ? Math.floor(ctx.sampleRate)
-        : requestedSr;
-    const hwMaxCh =
-      typeof ctx.destination.maxChannelCount === 'number' &&
-      ctx.destination.maxChannelCount > 0
-        ? Math.min(8, Math.floor(ctx.destination.maxChannelCount))
-        : 2;
-    const clampedCh = Math.max(1, Math.min(hwMaxCh, Math.floor(channels || 2)));
-    const capacityFrames = Math.max(128, Math.round(actualSr * PCM_RING_DEFAULT_CAPACITY_SEC));
+    const ready = await this.initAudioGraph(sampleRate, channels);
+    if (!ready) return;
 
-    try {
-      const moduleUrl = await (this.deps.resolveWorkletModuleUrl ?? defaultResolveWorkletModuleUrl)();
-      if (this.disposed) {
-        await ctx.close().catch(() => undefined);
-        return;
-      }
-      await ctx.audioWorklet.addModule(moduleUrl);
-      if (this.disposed) {
-        await ctx.close().catch(() => undefined);
-        return;
-      }
+    this.externalClockMode = false;
+    this.video = videoEl;
+    this.initialized = true;
 
-      const workletOpts = {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [clampedCh],
-        processorOptions: {
-          channels: clampedCh,
-          sampleRate: actualSr,
-          capacityFrames,
-        },
-      };
-      const node = this.createWorkletNode(ctx, PCM_WORKLET_PROCESSOR_NAME, workletOpts);
-      const gain = ctx.createGain();
-      node.connect(gain);
-      gain.connect(ctx.destination);
+    this.syncVolume();
+    this.bindVideoEvents(videoEl);
 
-      this.video = videoEl;
-      this.audioCtx = ctx;
-      this.workletNode = node;
-      this.gainNode = gain;
-      this.sampleRate = actualSr;
-      this.channels = clampedCh;
-      this.maxChannels = hwMaxCh;
-      this.initialized = true;
-
-      this.syncVolume();
-      this.bindVideoEvents(videoEl);
-
-      const isCurrentlyPlaying = !videoEl.paused && !videoEl.ended && videoEl.readyState >= 2;
-      this.playing = isCurrentlyPlaying;
-      this.postSync(isCurrentlyPlaying);
-      if (isCurrentlyPlaying) {
-        this.resumeContextIfNeeded();
-        this.startRafSync();
-      }
-    } catch (err) {
-      await ctx.close().catch(() => undefined);
-      throw err;
+    const isCurrentlyPlaying = !videoEl.paused && !videoEl.ended && videoEl.readyState >= 2;
+    this.playing = isCurrentlyPlaying;
+    this.postSync(isCurrentlyPlaying);
+    if (isCurrentlyPlaying) {
+      this.resumeContextIfNeeded();
+      this.startRafSync();
     }
+  }
+
+  /**
+   * Initializes the engine without binding to an `HTMLVideoElement`.
+   * Playback state, clock progression, and volume/mute are driven explicitly via
+   * `setExternalPlaybackState()` and `setVolume()`.
+   */
+  async initExternalClock(
+    sampleRate = 48_000,
+    channels = 2,
+    opts: PcmExternalClockOptions = {},
+  ): Promise<void> {
+    if (this.disposed) {
+      throw new Error('PcmAudioEngine has been disposed');
+    }
+    if (this.initialized) return;
+
+    const ready = await this.initAudioGraph(sampleRate, channels);
+    if (!ready) return;
+
+    this.externalClockMode = true;
+    this.video = null;
+    if (opts.clockSec !== undefined && Number.isFinite(opts.clockSec)) {
+      this.externalClockSec = Math.max(0, opts.clockSec);
+    }
+    if (
+      opts.playbackRate !== undefined &&
+      Number.isFinite(opts.playbackRate) &&
+      opts.playbackRate > 0
+    ) {
+      this.externalPlaybackRate = opts.playbackRate;
+    }
+    if (opts.volume !== undefined && Number.isFinite(opts.volume)) {
+      this.externalVolume = Math.max(0, Math.min(1, opts.volume));
+    }
+    if (opts.muted !== undefined) {
+      this.externalMuted = Boolean(opts.muted);
+    }
+    if (opts.playing !== undefined) {
+      this.playing = Boolean(opts.playing);
+    }
+    this.initialized = true;
+
+    this.applyGain(this.externalVolume, this.externalMuted);
+    this.postSync(this.playing);
+    if (this.playing) {
+      this.resumeContextIfNeeded();
+    }
+  }
+
+  /**
+   * Updates external-clock playback state (`playing`, `clockSec`, optional `playbackRate`),
+   * posts a `sync` command to the AudioWorklet, resumes `AudioContext` if playing,
+   * and advances buffer/backpressure tracking.
+   */
+  setExternalPlaybackState(state: PcmExternalPlaybackState): void {
+    if (this.disposed) return;
+    this.playing = Boolean(state.playing);
+    if (Number.isFinite(state.clockSec)) {
+      this.externalClockSec = Math.max(0, state.clockSec);
+    }
+    if (
+      state.playbackRate !== undefined &&
+      Number.isFinite(state.playbackRate) &&
+      state.playbackRate > 0
+    ) {
+      this.externalPlaybackRate = state.playbackRate;
+    }
+    if (this.playing) {
+      this.resumeContextIfNeeded();
+    }
+    this.postSync(this.playing);
+    this.onTimeUpdate(this.externalClockSec);
+  }
+
+  /**
+   * Sets output volume (`[0, 1]`) and optional mute state directly on the `GainNode`.
+   */
+  setVolume(volume: number, muted?: boolean): void {
+    if (this.disposed) return;
+    if (Number.isFinite(volume)) {
+      this.externalVolume = Math.max(0, Math.min(1, volume));
+    }
+    if (muted !== undefined) {
+      this.externalMuted = Boolean(muted);
+    }
+    this.applyGain(this.externalVolume, this.externalMuted);
   }
 
   /**
@@ -316,6 +379,9 @@ export class PcmAudioEngine {
    */
   flush(targetTimeSec: number): void {
     const clampedTarget = Number.isFinite(targetTimeSec) ? Math.max(0, targetTimeSec) : 0;
+    if (this.externalClockMode) {
+      this.externalClockSec = clampedTarget;
+    }
     this.bufferedStartSec = clampedTarget;
     this.bufferedEndSecVal = clampedTarget;
     this.hasBufferedData = false;
@@ -333,9 +399,11 @@ export class PcmAudioEngine {
     return this.hasBufferedData ? this.bufferedEndSecVal : 0;
   }
 
-  getBufferedAheadSec(nowSec?: number): number {
+  getBufferedAheadSec(currentTimeSec?: number): number {
     if (!this.hasBufferedData) return 0;
-    const now = nowSec ?? this.video?.currentTime ?? 0;
+    const now =
+      currentTimeSec ??
+      (this.externalClockMode ? this.externalClockSec : (this.video?.currentTime ?? 0));
     if (now < this.bufferedStartSec - 0.5 || now > this.bufferedEndSecVal) {
       return 0;
     }
@@ -351,14 +419,21 @@ export class PcmAudioEngine {
 
   onTimeUpdate(nowSec: number): void {
     if (this.disposed) return;
-    if (this.hasBufferedData && nowSec > this.bufferedStartSec) {
+    const clampedNow = Number.isFinite(nowSec) ? Math.max(0, nowSec) : 0;
+    if (this.externalClockMode) {
+      this.externalClockSec = clampedNow;
+    }
+    if (this.hasBufferedData && clampedNow > this.bufferedStartSec) {
       // Advance tracked ring head as audio plays past older frames.
-      const playedStart = Math.min(this.bufferedEndSecVal, Math.max(this.bufferedStartSec, nowSec - 0.1));
+      const playedStart = Math.min(
+        this.bufferedEndSecVal,
+        Math.max(this.bufferedStartSec, clampedNow - 0.1),
+      );
       if (playedStart > this.bufferedStartSec) {
         this.bufferedStartSec = playedStart;
       }
     }
-    if (this.getBufferedAheadSec(nowSec) < this.resumeBufferAheadSec) {
+    if (this.getBufferedAheadSec(clampedNow) < this.resumeBufferAheadSec) {
       this.pausedForForwardBuffer = false;
       this.wakeBackpressure();
     }
@@ -368,9 +443,13 @@ export class PcmAudioEngine {
    * Backpressure guard keeping the 12-second AudioWorklet ring buffer filled
    * comfortably ahead of playback without overflowing unread PCM frames.
    */
-  async waitForBudget(isStale: () => boolean, signal: AbortSignal): Promise<void> {
+  async waitForBudget(
+    isStale: () => boolean,
+    signal: AbortSignal,
+    getCurrentTimeSec?: () => number,
+  ): Promise<void> {
     while (!this.disposed && !isStale() && !signal.aborted) {
-      const ahead = this.getBufferedAheadSec();
+      const ahead = this.getBufferedAheadSec(getCurrentTimeSec?.());
       if (ahead >= this.bufferAheadSec) {
         this.pausedForForwardBuffer = true;
       } else if (this.pausedForForwardBuffer && ahead < this.resumeBufferAheadSec) {
@@ -431,6 +510,64 @@ export class PcmAudioEngine {
     this.wakeBackpressure();
   }
 
+  private async initAudioGraph(sampleRate: number, channels: number): Promise<boolean> {
+    const requestedSr =
+      Number.isFinite(sampleRate) && sampleRate > 0 ? Math.floor(sampleRate) : 48_000;
+    const ctx = this.createContext(requestedSr);
+    const actualSr =
+      Number.isFinite(ctx.sampleRate) && ctx.sampleRate > 0
+        ? Math.floor(ctx.sampleRate)
+        : requestedSr;
+    const hwMaxCh =
+      typeof ctx.destination.maxChannelCount === 'number' &&
+      ctx.destination.maxChannelCount > 0
+        ? Math.min(8, Math.floor(ctx.destination.maxChannelCount))
+        : 2;
+    const clampedCh = Math.max(1, Math.min(hwMaxCh, Math.floor(channels || 2)));
+    const capacityFrames = Math.max(128, Math.round(actualSr * PCM_RING_DEFAULT_CAPACITY_SEC));
+
+    try {
+      const moduleUrl = await (
+        this.deps.resolveWorkletModuleUrl ?? defaultResolveWorkletModuleUrl
+      )();
+      if (this.disposed) {
+        await ctx.close().catch(() => undefined);
+        return false;
+      }
+      await ctx.audioWorklet.addModule(moduleUrl);
+      if (this.disposed) {
+        await ctx.close().catch(() => undefined);
+        return false;
+      }
+
+      const workletOpts = {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [clampedCh],
+        processorOptions: {
+          channels: clampedCh,
+          sampleRate: actualSr,
+          capacityFrames,
+        },
+      };
+      const node = this.createWorkletNode(ctx, PCM_WORKLET_PROCESSOR_NAME, workletOpts);
+      const gain = ctx.createGain();
+      node.connect(gain);
+      gain.connect(ctx.destination);
+
+      this.audioCtx = ctx;
+      this.workletNode = node;
+      this.gainNode = gain;
+      this.sampleRate = actualSr;
+      this.channels = clampedCh;
+      this.maxChannels = hwMaxCh;
+      return true;
+    } catch (err) {
+      await ctx.close().catch(() => undefined);
+      throw err;
+    }
+  }
+
   private createContext(sampleRate: number): PcmAudioContextLike {
     if (this.deps.createAudioContext) {
       return this.deps.createAudioContext(sampleRate);
@@ -476,10 +613,10 @@ export class PcmAudioEngine {
     }
   }
 
-  private syncVolume(): void {
-    if (!this.gainNode || !this.video) return;
-    const rawVol = Number.isFinite(this.video.volume) ? this.video.volume : 1;
-    const targetGain = this.video.muted ? 0 : Math.max(0, Math.min(1, rawVol));
+  private applyGain(volume: number, muted: boolean): void {
+    if (!this.gainNode) return;
+    const rawVol = Number.isFinite(volume) ? volume : 1;
+    const targetGain = muted ? 0 : Math.max(0, Math.min(1, rawVol));
     const now = this.audioCtx?.currentTime;
     if (
       typeof this.gainNode.gain.setTargetAtTime === 'function' &&
@@ -492,8 +629,27 @@ export class PcmAudioEngine {
     }
   }
 
+  private syncVolume(): void {
+    if (this.externalClockMode) {
+      this.applyGain(this.externalVolume, this.externalMuted);
+      return;
+    }
+    if (!this.video) return;
+    this.applyGain(this.video.volume, this.video.muted);
+  }
+
   private postSync(isPlaying: boolean): void {
-    if (this.disposed || !this.workletNode || !this.video) return;
+    if (this.disposed || !this.workletNode) return;
+    if (this.externalClockMode) {
+      this.workletNode.port.postMessage({
+        kind: 'sync',
+        videoTimeSec: this.externalClockSec,
+        playing: isPlaying,
+        playbackRate: this.externalPlaybackRate,
+      });
+      return;
+    }
+    if (!this.video) return;
     const rate =
       Number.isFinite(this.video.playbackRate) && this.video.playbackRate > 0
         ? this.video.playbackRate

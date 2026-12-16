@@ -1410,3 +1410,607 @@ test('parseCmafFragment handles multiple moof+mdat pairs and filters traf by tra
   assert.equal(samples[1]!.isKey, false);
   assert.deepEqual(Array.from(samples[1]!.data), [0xcc, 0xdd]);
 });
+
+// ---------------------------------------------------------------------------
+// 6. Regression Tests: External-Clock Audio Sync, >8s Backpressure, Variant Switch
+// ---------------------------------------------------------------------------
+
+test('WebCodecsPlaybackAdapter drives AudioWorklet out of silence with unloaded video and unblocks waitForBudget past 8s', async () => {
+  MockVideoFrame.resetCounters();
+  MockAudioData.resetCounters();
+  MockVideoDecoder.instances = [];
+  MockAudioDecoder.instances = [];
+  MockVideoDecoder.supportedConfig = true;
+
+  const avcInit = buildVideoInitSegment({
+    trackId: 1,
+    timescale: 90_000,
+    width: 1280,
+    height: 720,
+    entryType: 'avc1',
+    configBox: box('avcC', new Uint8Array([0x01, 0x64, 0x00, 0x1f])),
+  });
+  const videoSeg = (seq: number, baseTicks: number) =>
+    buildCmafFragment({
+      trackId: 1,
+      sequenceNumber: seq,
+      baseMediaDecodeTime: baseTicks,
+      samples: [
+        { duration: 3750, flags: 0x02000000, cto: 0, payload: new Uint8Array([0x65, seq]) },
+      ],
+    });
+
+  const aacInit = buildAudioInitSegment({
+    trackId: 2,
+    timescale: 48_000,
+    channels: 2,
+    sampleRate: 48_000,
+    entryType: 'mp4a',
+    configBox: buildEsdsBox(0x40, new Uint8Array([0x11, 0x90])),
+  });
+  const audioSeg = (idx: number) =>
+    buildCmafFragment({
+      trackId: 2,
+      sequenceNumber: idx + 1,
+      baseMediaDecodeTime: idx * 4 * 48_000,
+      samples: [
+        {
+          duration: 4 * 48_000,
+          flags: 0x02000000,
+          cto: 0,
+          payload: new Uint8Array([0xaa, idx]),
+        },
+      ],
+    });
+
+  // Custom AudioDecoder emitting full 4-second (192,000-frame) AudioData buffers so
+  // PcmAudioEngine's 7s forward-buffer backpressure engages right at 8s.
+  class FourSecMockAudioDecoder extends MockAudioDecoder {
+    override decode(chunk: EncodedAudioChunkLike): void {
+      this.decodedChunks.push(chunk);
+      const outCb = (this as unknown as { outputCb: (d: AudioDataLike) => void }).outputCb;
+      outCb(new MockAudioData(chunk.timestamp, 192_000, 2, 48_000));
+    }
+  }
+
+  const fetchedAudioUrls: string[] = [];
+  const urlMap = new Map<string, Uint8Array>([
+    ['/media/v1/ext/video/init.mp4', avcInit],
+    ['/media/v1/ext/video/0.m4s', videoSeg(1, 0)],
+    ['/media/v1/ext/video/1.m4s', videoSeg(2, 4 * 90_000)],
+    ['/media/v1/ext/video/2.m4s', videoSeg(3, 8 * 90_000)],
+    ['/media/v1/ext/video/3.m4s', videoSeg(4, 12 * 90_000)],
+    ['/media/v1/ext/audio/init.mp4', aacInit],
+    ['/media/v1/ext/audio/0.m4s', audioSeg(0)],
+    ['/media/v1/ext/audio/1.m4s', audioSeg(1)],
+    ['/media/v1/ext/audio/2.m4s', audioSeg(2)],
+    ['/media/v1/ext/audio/3.m4s', audioSeg(3)],
+  ]);
+
+  const origFetch = globalThis.fetch;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+
+  let nextRafId = 1;
+  const rafQueue = new Map<number, FrameRequestCallback>();
+  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  }) as typeof requestAnimationFrame;
+  globalThis.cancelAnimationFrame = ((id: number) => {
+    rafQueue.delete(id);
+  }) as typeof cancelAnimationFrame;
+
+  globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('/ext/audio/') && url.endsWith('.m4s')) {
+      fetchedAudioUrls.push(url);
+    }
+    const payload = urlMap.get(url);
+    if (!payload) {
+      return new Response(null, { status: 404 });
+    }
+    return new Response(payload.slice(), {
+      status: 200,
+      headers: { 'X-Goby-Seg-Count': '4' },
+    });
+  }) as typeof fetch;
+
+  const workletCommands: PcmWorkletCommand[] = [];
+  const audioState = {
+    state: 'suspended' as 'suspended' | 'running',
+    currentTime: 0,
+    gainValue: 1,
+    resumedCount: 0,
+  };
+
+  const createMockPcmEngine = (): PcmAudioEngine => {
+    const mockGain: PcmGainNodeLike = {
+      gain: {
+        get value() {
+          return audioState.gainValue;
+        },
+        set value(v: number) {
+          audioState.gainValue = v;
+        },
+      },
+      connect: () => undefined,
+      disconnect: () => undefined,
+    };
+    const mockWorklet: PcmWorkletNodeLike = {
+      port: {
+        postMessage: (msg) => {
+          workletCommands.push(msg);
+        },
+      },
+      connect: () => undefined,
+      disconnect: () => undefined,
+    };
+    const mockAudioCtx: PcmAudioContextLike = {
+      sampleRate: 48_000,
+      get state() {
+        return audioState.state;
+      },
+      get currentTime() {
+        return audioState.currentTime;
+      },
+      destination: { maxChannelCount: 2 },
+      audioWorklet: { addModule: async () => undefined },
+      createGain: () => mockGain,
+      resume: async () => {
+        audioState.resumedCount += 1;
+        audioState.state = 'running';
+      },
+      close: async () => undefined,
+    };
+    return new PcmAudioEngine({
+      createAudioContext: () => mockAudioCtx,
+      createWorkletNode: () => mockWorklet,
+      resolveWorkletModuleUrl: async () => '/worklet.js',
+    });
+  };
+
+  try {
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 16_000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.64001F',
+        init_url: '/media/v1/ext/video/init.mp4',
+        segment_url_template: '/media/v1/ext/video/{index}.m4s',
+      },
+      audio: {
+        codec: 'mp4a.40.2',
+        channels: 2,
+        init_url: '/media/v1/ext/audio/init.mp4',
+        segment_url_template: '/media/v1/ext/audio/{index}.m4s',
+      },
+    };
+
+    const session = {
+      playback_id: 'pb-wc-ext-clock',
+      intent_revision: 1,
+      plan_revision: 1,
+      session_id: 1,
+      item_id: 1,
+      asset_id: 1,
+      media_revision: 1,
+      tier: 'remux',
+      profile_hash: 'abc',
+      stream_url: '/media/v1/hls/master.m3u8',
+      native_stream: manifest,
+      ticket: 't',
+      expires_at_unix_ms: Date.now() + 60_000,
+      duration_ms: 16_000,
+      position_ms: 0,
+      grid_duration_ms: 4000,
+      selected_audio_idx: 0,
+      selected_sub_idx: -1,
+      subtitle_delivery: 'sidecar',
+      audio_tracks: [],
+      subtitle_tracks: [],
+      markers: [],
+    } as unknown as PlaybackSessionResponse;
+
+    // Realistic unloaded <video> element: paused=true, readyState=0, currentTime=0 forever!
+    const unloadedVideo = {
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      currentTime: 0,
+      paused: true,
+      ended: false,
+      readyState: 0,
+      canPlayType: () => '',
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as HTMLVideoElement;
+
+    let readyFired = false;
+    const ctx: PlaybackAdapterContext = {
+      video: unloadedVideo,
+      session,
+      resolvedUrl: '/media/v1/hls/master.m3u8',
+      startSec: 0,
+      parallelDownloads: 1,
+      initialAudioTrackIdx: undefined,
+      resolveUrl: (p) => p,
+      getPlaybackPrefs: () => ({ volume: 0.65, muted: false, playbackRate: 1 }),
+      isStillCurrent: () => true,
+      onBytes: () => {},
+      onPresentationConfirmed: () => {},
+      onLoadedMetadata: () => {},
+      onReady: () => {
+        readyFired = true;
+      },
+      onVideoVariantChanged: () => {},
+      onFallback: (reason) => assert.fail(`unexpected fallback: ${reason}`),
+      onError: (msg) => assert.fail(`unexpected error: ${msg}`),
+      onUnsupported: (msg) => assert.fail(`unexpected unsupported: ${msg}`),
+    };
+
+    const adapter = new WebCodecsPlaybackAdapter(ctx, {
+      getContext2d: () => ({ clearRect: () => {}, drawImage: () => {} }),
+      getCanvasSize: () => ({ width: 1280, height: 720 }),
+      videoDecoderCtor: MockVideoDecoder,
+      encodedVideoChunkCtor: MockEncodedVideoChunk,
+      audioDecoderCtor: FourSecMockAudioDecoder,
+      encodedAudioChunkCtor: MockEncodedAudioChunk,
+      pcmAudioEngineFactory: createMockPcmEngine,
+    });
+
+    adapter.attach();
+
+    // Wait for initial 2 audio segments (8s buffered) to be pushed and hit forward backpressure.
+    await waitFor(
+      () =>
+        readyFired &&
+        workletCommands.filter((c) => c.kind === 'push').length === 2,
+    );
+
+    // Must have initialized in external-clock mode, resumed AudioContext, applied volume pref,
+    // and posted playing=true sync even though <video> is paused & readyState=0!
+    assert.equal(adapter.getPcmAudioEngine()?.isExternalClockMode(), true);
+    assert.ok(audioState.resumedCount >= 1);
+    assert.equal(audioState.gainValue, 0.65);
+    assert.ok(
+      workletCommands.some((c) => c.kind === 'sync' && c.playing === true),
+      'AudioWorklet must receive playing=true sync from play()',
+    );
+
+    // Backpressure pauses at 8s buffered while clockSec=0 -> seg 2 must not be fetched yet.
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fetchedAudioUrls.length, 2);
+
+    // Helper to step rAF ticks by deltaSec (0.2s per step to stay within 0.25s clamp).
+    let wallMs = performance.now();
+    const advancePlaybackSec = (totalSec: number) => {
+      const steps = Math.ceil(totalSec / 0.2);
+      const stepSec = totalSec / steps;
+      for (let i = 0; i < steps; i += 1) {
+        audioState.currentTime += stepSec;
+        wallMs += stepSec * 1000;
+        const pending = [...rafQueue.entries()];
+        rafQueue.clear();
+        for (const [, cb] of pending) {
+          cb(wallMs);
+        }
+      }
+    };
+
+    // Advance playback clock to 4.6s -> ahead drops to 3.4s (< 3.5s) -> unblocks seg 2 (8..12s),
+    // then pauses again because 12.0 - 4.6 = 7.4s >= 7.0s!
+    advancePlaybackSec(4.6);
+    await waitFor(() => workletCommands.filter((c) => c.kind === 'push').length === 3);
+    assert.equal(fetchedAudioUrls.length, 3);
+    assert.ok(
+      workletCommands.some((c) => c.kind === 'sync' && c.playing === true && c.videoTimeSec >= 4.5),
+      'rAF tick must sync advancing clockSec to AudioWorklet',
+    );
+
+    // Advance playback clock past 8s to 9.0s (while unloaded video.currentTime stays 0!)
+    // -> ahead drops to 3.0s (< 3.5s) -> unblocks seg 3 (12..16s) with zero 8s deadlock!
+    advancePlaybackSec(4.4);
+    assert.equal(unloadedVideo.currentTime, 0);
+    await waitFor(() => workletCommands.filter((c) => c.kind === 'push').length === 4);
+    assert.equal(fetchedAudioUrls.length, 4);
+
+    // Verify volume, mute, playbackRate, and pause sync cleanly.
+    adapter.setVolume(0.3, true);
+    assert.equal(audioState.gainValue, 0);
+    adapter.setVolume(0.3, false);
+    assert.equal(audioState.gainValue, 0.3);
+
+    adapter.setPlaybackRate(1.5);
+    assert.ok(
+      workletCommands.some((c) => c.kind === 'sync' && c.playing === true && c.playbackRate === 1.5),
+    );
+
+    adapter.pause();
+    const lastSync = [...workletCommands].reverse().find((c) => c.kind === 'sync');
+    assert.ok(lastSync && lastSync.kind === 'sync' && lastSync.playing === false);
+
+    adapter.dispose();
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+  }
+});
+
+test('WebCodecsPlaybackAdapter selectVideoVariant keeps audio pump alive and delivering PCM chunks', async () => {
+  MockVideoFrame.resetCounters();
+  MockAudioData.resetCounters();
+  MockVideoDecoder.instances = [];
+  MockAudioDecoder.instances = [];
+  MockVideoDecoder.supportedConfig = true;
+
+  const v720Init = buildVideoInitSegment({
+    trackId: 1,
+    timescale: 90_000,
+    width: 1280,
+    height: 720,
+    entryType: 'avc1',
+    configBox: box('avcC', new Uint8Array([0x01, 0x64, 0x00, 0x1f])),
+  });
+  const v1080Init = buildVideoInitSegment({
+    trackId: 1,
+    timescale: 90_000,
+    width: 1920,
+    height: 1080,
+    entryType: 'avc1',
+    configBox: box('avcC', new Uint8Array([0x01, 0x64, 0x00, 0x28])),
+  });
+  const makeVideoSeg = (seq: number, marker: number) =>
+    buildCmafFragment({
+      trackId: 1,
+      sequenceNumber: seq,
+      baseMediaDecodeTime: (seq - 1) * 4 * 90_000,
+      samples: [
+        { duration: 3750, flags: 0x02000000, cto: 0, payload: new Uint8Array([0x65, marker]) },
+      ],
+    });
+
+  const aacInit = buildAudioInitSegment({
+    trackId: 2,
+    timescale: 48_000,
+    channels: 2,
+    sampleRate: 48_000,
+    entryType: 'mp4a',
+    configBox: buildEsdsBox(0x40, new Uint8Array([0x11, 0x90])),
+  });
+  const makeAudioSeg = (idx: number) =>
+    buildCmafFragment({
+      trackId: 2,
+      sequenceNumber: idx + 1,
+      baseMediaDecodeTime: idx * 1024,
+      samples: [
+        { duration: 1024, flags: 0x02000000, cto: 0, payload: new Uint8Array([0xbe, idx]) },
+      ],
+    });
+
+  const urlMap = new Map<string, Uint8Array>([
+    ['/media/v1/var/720/init.mp4', v720Init],
+    ['/media/v1/var/720/0.m4s', makeVideoSeg(1, 0x72)],
+    ['/media/v1/var/1080/init.mp4', v1080Init],
+    ['/media/v1/var/1080/0.m4s', makeVideoSeg(1, 0x10)],
+    ['/media/v1/var/audio/init.mp4', aacInit],
+    ['/media/v1/var/audio/0.m4s', makeAudioSeg(0)],
+    ['/media/v1/var/audio/1.m4s', makeAudioSeg(1)],
+    ['/media/v1/var/audio/2.m4s', makeAudioSeg(2)],
+  ]);
+
+  // Gate audio segment 1 behind a deferred promise so selectVideoVariant(1) runs
+  // deterministically while runAudioPump is active mid-stream.
+  let audioSeg1Started = false;
+  let audioSeg1Aborted = false;
+  let releaseAudioSeg1!: () => void;
+  const audioSeg1Gate = new Promise<void>((resolve) => {
+    releaseAudioSeg1 = resolve;
+  });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url === '/media/v1/var/audio/1.m4s') {
+      audioSeg1Started = true;
+      const sig = init?.signal;
+      if (sig) {
+        sig.addEventListener('abort', () => {
+          audioSeg1Aborted = true;
+        });
+      }
+      await audioSeg1Gate;
+      if (sig?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+    }
+    const payload = urlMap.get(url);
+    if (!payload) {
+      return new Response(null, { status: 404 });
+    }
+    const segCount = url.includes('/audio/') ? '3' : '1';
+    return new Response(payload.slice(), {
+      status: 200,
+      headers: { 'X-Goby-Seg-Count': segCount },
+    });
+  }) as typeof fetch;
+
+  const workletCommands: PcmWorkletCommand[] = [];
+  const createMockPcmEngine = (): PcmAudioEngine => {
+    const mockGain: PcmGainNodeLike = {
+      gain: { value: 1 },
+      connect: () => undefined,
+      disconnect: () => undefined,
+    };
+    const mockWorklet: PcmWorkletNodeLike = {
+      port: {
+        postMessage: (msg) => {
+          workletCommands.push(msg);
+        },
+      },
+      connect: () => undefined,
+      disconnect: () => undefined,
+    };
+    const mockAudioCtx: PcmAudioContextLike = {
+      sampleRate: 48_000,
+      state: 'running',
+      currentTime: 0,
+      destination: { maxChannelCount: 2 },
+      audioWorklet: { addModule: async () => undefined },
+      createGain: () => mockGain,
+      resume: async () => undefined,
+      close: async () => undefined,
+    };
+    return new PcmAudioEngine({
+      createAudioContext: () => mockAudioCtx,
+      createWorkletNode: () => mockWorklet,
+      resolveWorkletModuleUrl: async () => '/worklet.js',
+    });
+  };
+
+  try {
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 12_000,
+      grid_duration_ms: 4000,
+      video_variants: [
+        {
+          id: 'v720',
+          label: '720p',
+          codec: 'avc1.64001F',
+          width: 1280,
+          height: 720,
+          bitrate_bps: 3_000_000,
+          init_url: '/media/v1/var/720/init.mp4',
+          segment_url_template: '/media/v1/var/720/{index}.m4s',
+        },
+        {
+          id: 'v1080',
+          label: '1080p',
+          codec: 'avc1.640028',
+          width: 1920,
+          height: 1080,
+          bitrate_bps: 8_000_000,
+          init_url: '/media/v1/var/1080/init.mp4',
+          segment_url_template: '/media/v1/var/1080/{index}.m4s',
+        },
+      ],
+      audio: {
+        codec: 'mp4a.40.2',
+        channels: 2,
+        init_url: '/media/v1/var/audio/init.mp4',
+        segment_url_template: '/media/v1/var/audio/{index}.m4s',
+      },
+    };
+
+    const session = {
+      playback_id: 'pb-wc-variant-audio',
+      intent_revision: 1,
+      plan_revision: 1,
+      session_id: 1,
+      item_id: 1,
+      asset_id: 1,
+      media_revision: 1,
+      tier: 'remux',
+      profile_hash: 'abc',
+      stream_url: '/media/v1/hls/master.m3u8',
+      native_stream: manifest,
+      ticket: 't',
+      expires_at_unix_ms: Date.now() + 60_000,
+      duration_ms: 12_000,
+      position_ms: 0,
+      grid_duration_ms: 4000,
+      selected_audio_idx: 0,
+      selected_sub_idx: -1,
+      subtitle_delivery: 'sidecar',
+      audio_tracks: [],
+      subtitle_tracks: [],
+      markers: [],
+    } as unknown as PlaybackSessionResponse;
+
+    const fakeVideo = {
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      currentTime: 0,
+      paused: true,
+      ended: false,
+      readyState: 0,
+      canPlayType: () => '',
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as HTMLVideoElement;
+
+    const variantChanges: number[] = [];
+    const ctx: PlaybackAdapterContext = {
+      video: fakeVideo,
+      session,
+      resolvedUrl: '/media/v1/hls/master.m3u8',
+      startSec: 0,
+      parallelDownloads: 1,
+      initialAudioTrackIdx: undefined,
+      resolveUrl: (p) => p,
+      getPlaybackPrefs: () => ({ volume: 1, muted: false, playbackRate: 1 }),
+      isStillCurrent: () => true,
+      onBytes: () => {},
+      onPresentationConfirmed: () => {},
+      onLoadedMetadata: () => {},
+      onReady: () => {},
+      onVideoVariantChanged: (_v, idx) => {
+        variantChanges.push(idx);
+      },
+      onFallback: (reason) => assert.fail(`unexpected fallback: ${reason}`),
+      onError: (msg) => assert.fail(`unexpected error: ${msg}`),
+      onUnsupported: (msg) => assert.fail(`unexpected unsupported: ${msg}`),
+    };
+
+    const adapter = new WebCodecsPlaybackAdapter(ctx, {
+      getContext2d: () => ({ clearRect: () => {}, drawImage: () => {} }),
+      getCanvasSize: () => ({ width: 1920, height: 1080 }),
+      videoDecoderCtor: MockVideoDecoder,
+      encodedVideoChunkCtor: MockEncodedVideoChunk,
+      audioDecoderCtor: MockAudioDecoder,
+      encodedAudioChunkCtor: MockEncodedAudioChunk,
+      pcmAudioEngineFactory: createMockPcmEngine,
+    });
+
+    adapter.attach();
+
+    // Wait until variant 0 video decoded, audio seg 0 pushed, and audio seg 1 is in-flight.
+    await waitFor(
+      () =>
+        MockVideoDecoder.instances.length === 1 &&
+        MockVideoDecoder.instances[0]!.decodedChunks.length >= 1 &&
+        workletCommands.filter((c) => c.kind === 'push').length === 1 &&
+        audioSeg1Started,
+    );
+
+    // Switch video variant to 1080p mid-playback!
+    assert.equal(adapter.selectVideoVariant(1), true);
+    assert.deepEqual(variantChanges, [1]);
+
+    // Wait for video decoder to reconfigure for 1080p and decode variant 1 segment.
+    await waitFor(
+      () =>
+        MockVideoDecoder.instances[0]!.configs.some((c) => c.codedHeight === 1080) &&
+        MockVideoDecoder.instances[0]!.decodedChunks.length >= 2,
+    );
+
+    // Audio pump MUST NOT have been aborted or flushed by the video variant switch!
+    assert.equal(audioSeg1Aborted, false);
+    assert.equal(workletCommands.some((c) => c.kind === 'flush'), false);
+    assert.equal(MockAudioDecoder.instances[0]!.resetCount, 0);
+
+    // Release audio seg 1 -> audio pump MUST remain alive and push seg 1 AND seg 2!
+    releaseAudioSeg1();
+    await waitFor(() => workletCommands.filter((c) => c.kind === 'push').length === 3);
+    assert.equal(MockAudioDecoder.instances[0]!.decodedChunks.length, 3);
+
+    adapter.dispose();
+    assert.equal(MockVideoFrame.closedCount, MockVideoFrame.createdCount);
+    assert.equal(MockAudioData.closedCount, MockAudioData.createdCount);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
