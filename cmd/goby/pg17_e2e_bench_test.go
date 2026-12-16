@@ -788,7 +788,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	}
 
 	node, err := NewPGNode(ctx, Config{
-		SearchBin: os.Getenv("GOBY_SEARCH_BIN"), SearchIndexDir: t.TempDir(), LogLevel: "warn",
+		SearchBin: os.Getenv("GOBY_SEARCH_BIN"), LogLevel: "warn",
 		NodeID:             "bench-node",
 		ListenAddr:         "127.0.0.1:0",
 		EnableEmby:         true,
@@ -919,7 +919,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	}
 	node.helperRuntime.Start(ctx)
 	node.searchRuntime.Start(ctx)
-	if err := node.searchRuntime.Syncer.CatchUp(ctx); err != nil {
+	if err := node.searchRuntime.Syncer.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
 	cqrsWarmWall := time.Since(tWarm)

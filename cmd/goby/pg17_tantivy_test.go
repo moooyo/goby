@@ -165,8 +165,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	tantivySvc := catalog.NewService(pgRepo)
 
 	client := search.NewClient(search.Config{
-		BinPath:  searchBin,
-		IndexDir: filepath.Join(t.TempDir(), "tantivy-idx"),
+		BinPath: searchBin,
 	})
 	if err := client.Start(ctx); err != nil {
 		t.Fatalf("start goby-search: %v", err)
@@ -276,7 +275,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	readHome(otherAccess, "Fresh title")
 	rename(seeds[0].title)
 	readHome(allAccess, seeds[0].title)
-	if err := syncer.CatchUp(ctx); err != nil {
+	if err := syncer.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -485,8 +484,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 7. Restart goby-search on the same persisted index dir and verify search_outbox cursor resume.
-	indexDir := client.IndexDir()
+	// 7. Restart stateless goby-search and verify FullRebuild picks up offline inserts.
 	seqBeforeRestart := syncer.LastSeq()
 	_ = client.Close(ctx)
 
@@ -514,7 +512,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		}
 	}
 
-	client2 := search.NewClient(search.Config{BinPath: searchBin, IndexDir: indexDir})
+	client2 := search.NewClient(search.Config{BinPath: searchBin})
 	if err := client2.Start(ctx); err != nil {
 		t.Fatalf("restart goby-search: %v", err)
 	}
@@ -623,8 +621,7 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 	tantivySvc := catalog.NewService(pgRepo)
 
 	client := search.NewClient(search.Config{
-		BinPath:  searchBin,
-		IndexDir: filepath.Join(t.TempDir(), "tantivy-10k"),
+		BinPath: searchBin,
 	})
 	if err := client.Start(ctx); err != nil {
 		t.Fatalf("start goby-search: %v", err)
@@ -767,8 +764,7 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	tantivySvc := catalog.NewService(pgRepo)
 
 	client := search.NewClient(search.Config{
-		BinPath:  searchBin,
-		IndexDir: filepath.Join(t.TempDir(), "tantivy-outbox"),
+		BinPath: searchBin,
 	})
 	if err := client.Start(ctx); err != nil {
 		t.Fatalf("start goby-search: %v", err)
@@ -825,13 +821,13 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 		}
 	}
 
-	// 2. MergeItems hard-deletes sourceID -> dirty queue deletes sourceID from Tantivy!
+	// 2. MergeItems hard-deletes sourceID -> EnqueueDelta deletes sourceID from Tantivy!
 	if _, err := tantivySvc.MergeItems(ctx, targetID, []int64{sourceID}); err != nil {
 		t.Fatalf("MergeItems: %v", err)
 	}
-	syncer.EnqueueDeleteItems([]int64{sourceID})
-	if err := syncer.FlushDirty(ctx); err != nil {
-		t.Fatalf("FlushDirty after MergeItems: %v", err)
+	syncer.EnqueueDelta(catalog.CatalogDelta{DeletedItemIDs: []int64{sourceID}})
+	if err := syncer.Sync(ctx); err != nil {
+		t.Fatalf("Sync after MergeItems: %v", err)
 	}
 	dupHits, err := tantivySvc.Search(ctx, allAccess, "Duplicate", nil, 10)
 	if err != nil || len(dupHits) != 0 {
@@ -857,13 +853,13 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 		t.Fatalf("Search after entity rename = %+v (err=%v), want %d", entHits, err, targetID)
 	}
 
-	// 4. Hard-delete libDoomed -> EnqueueDeleteLibrary evicts doomedID with zero ghosts.
+	// 4. Hard-delete libDoomed -> EnqueueDelta evicts doomedID with zero ghosts.
 	if err := pgRepo.DeleteLibraryRecord(ctx, libDoomed); err != nil {
 		t.Fatalf("DeleteLibraryRecord(libDoomed): %v", err)
 	}
-	syncer.EnqueueDeleteLibrary(libDoomed)
-	if err := syncer.FlushDirty(ctx); err != nil {
-		t.Fatalf("FlushDirty after DeleteLibrary: %v", err)
+	syncer.EnqueueDelta(catalog.CatalogDelta{LibraryID: libDoomed, Deleted: true})
+	if err := syncer.Sync(ctx); err != nil {
+		t.Fatalf("Sync after DeleteLibrary: %v", err)
 	}
 	ghostHits, err := tantivySvc.Search(ctx, allAccess, "Ghost", nil, 10)
 	if err != nil || len(ghostHits) != 0 {

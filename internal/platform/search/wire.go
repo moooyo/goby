@@ -5,14 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"time"
 )
 
 const (
 	// MaxFrameBytes bounds a single IPC frame exchanged with goby-search.
 	MaxFrameBytes = 32 << 20
 	// SchemaVersion is the binary wire schema version negotiated during hello.
-	SchemaVersion = 4
+	SchemaVersion = 5
 )
 
 const (
@@ -88,36 +87,32 @@ type SearchQuery struct {
 	Limit  int          `json:"limit,omitempty"`
 }
 
-// Stats reports live Tantivy index counts and the atomic commit sync watermark
-// persisted inside Tantivy's commit metadata.
+// Stats reports live in-RAM Tantivy index counts.
 type Stats struct {
 	SchemaVersion uint32
 	DocCount      uint64
 	SegmentCount  int
-	SyncWatermark time.Time
 }
 
 type wireRequest struct {
-	Op          uint8
-	Seq         uint64
-	Docs        []Document
-	ItemIDs     []int64
-	LibraryID   int64
-	Commit      bool
-	WatermarkNS int64
-	Query       *SearchQuery
-	RawQuery    []byte // pre-encoded binary SearchQuery body (avoids double encoding)
+	Op        uint8
+	Seq       uint64
+	Docs      []Document
+	ItemIDs   []int64
+	LibraryID int64
+	Commit    bool
+	Query     *SearchQuery
+	RawQuery  []byte // pre-encoded binary SearchQuery body (avoids double encoding)
 }
 
 type wireResponse struct {
-	Seq             uint64
-	OK              bool
-	Error           string
-	SchemaVersion   uint32
-	DocCount        uint64
-	SegmentCount    int
-	SyncWatermarkNS int64
-	ItemIDs         []int64
+	Seq           uint64
+	OK            bool
+	Error         string
+	SchemaVersion uint32
+	DocCount      uint64
+	SegmentCount  int
+	ItemIDs       []int64
 }
 
 func appendBool(dst []byte, v bool) []byte {
@@ -179,10 +174,9 @@ func encodeRequest(req wireRequest) ([]byte, error) {
 	buf = binary.LittleEndian.AppendUint64(buf, req.Seq)
 
 	switch req.Op {
-	case opHello, opPing, opStats, opReset, opShutdown:
+	case opHello, opPing, opStats, opReset, opCommit, opShutdown:
 	case opUpsertBatch:
 		buf = appendBool(buf, req.Commit)
-		buf = binary.LittleEndian.AppendUint64(buf, uint64(req.WatermarkNS))
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(req.Docs)))
 		for i := range req.Docs {
 			d := &req.Docs[i]
@@ -198,14 +192,10 @@ func encodeRequest(req wireRequest) ([]byte, error) {
 		}
 	case opDeleteItems:
 		buf = appendBool(buf, req.Commit)
-		buf = binary.LittleEndian.AppendUint64(buf, uint64(req.WatermarkNS))
 		buf = appendInt64Slice(buf, req.ItemIDs)
 	case opDeleteLibrary:
 		buf = appendBool(buf, req.Commit)
-		buf = binary.LittleEndian.AppendUint64(buf, uint64(req.WatermarkNS))
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(req.LibraryID))
-	case opCommit:
-		buf = binary.LittleEndian.AppendUint64(buf, uint64(req.WatermarkNS))
 	case opSearch:
 		if len(req.RawQuery) > 0 {
 			buf = append(buf, req.RawQuery...)
@@ -232,7 +222,7 @@ func encodeResponse(resp wireResponse) ([]byte, error) {
 	if resp.Error != "" {
 		flags |= respFlagError
 	}
-	if resp.SchemaVersion != 0 || resp.DocCount != 0 || resp.SegmentCount != 0 || resp.SyncWatermarkNS != 0 {
+	if resp.SchemaVersion != 0 || resp.DocCount != 0 || resp.SegmentCount != 0 {
 		flags |= respFlagStats
 	}
 	if resp.ItemIDs != nil {
@@ -248,7 +238,6 @@ func encodeResponse(resp wireResponse) ([]byte, error) {
 		buf = binary.LittleEndian.AppendUint32(buf, resp.SchemaVersion)
 		buf = binary.LittleEndian.AppendUint64(buf, resp.DocCount)
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(resp.SegmentCount))
-		buf = binary.LittleEndian.AppendUint64(buf, uint64(resp.SyncWatermarkNS))
 	}
 	if flags&respFlagItemIDs != 0 {
 		buf = appendInt64Slice(buf, resp.ItemIDs)
@@ -292,14 +281,13 @@ func decodeResponse(buf []byte) (wireResponse, error) {
 		pos += n
 	}
 	if flags&respFlagStats != 0 {
-		if len(buf)-pos < 24 {
+		if len(buf)-pos < 16 {
 			return wireResponse{}, errors.New("search: truncated response stats")
 		}
 		resp.SchemaVersion = binary.LittleEndian.Uint32(buf[pos : pos+4])
 		resp.DocCount = binary.LittleEndian.Uint64(buf[pos+4 : pos+12])
 		resp.SegmentCount = int(binary.LittleEndian.Uint32(buf[pos+12 : pos+16]))
-		resp.SyncWatermarkNS = int64(binary.LittleEndian.Uint64(buf[pos+16 : pos+24]))
-		pos += 24
+		pos += 16
 	}
 	if flags&respFlagItemIDs != 0 {
 		if len(buf)-pos < 4 {
@@ -361,15 +349,4 @@ func writeFull(w io.Writer, data []byte) error {
 		data = data[n:]
 	}
 	return nil
-}
-
-func watermarkOptNS(watermark []time.Time) int64 {
-	if len(watermark) == 0 || watermark[0].IsZero() {
-		return 0
-	}
-	ns := watermark[0].UTC().UnixNano()
-	if ns <= 0 {
-		return 0
-	}
-	return ns
 }

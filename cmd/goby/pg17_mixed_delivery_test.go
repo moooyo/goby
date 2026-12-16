@@ -75,7 +75,7 @@ func TestPG17MixedDelivery(t *testing.T) {
 	}
 	exec(`ANALYZE catalog_items,users,media_assets,media_versions,media_streams`)
 	node, err := NewPGNode(ctx, Config{NodeID: "test", DatabaseURL: dsn, EnableEmby: true, MediaRoot: root, LogLevel: "warn",
-		BlobDir: t.TempDir(), SearchIndexDir: t.TempDir(), TicketSecret: rand.Text() + rand.Text(), SegCacheMaxMB: 64})
+		BlobDir: t.TempDir(), TicketSecret: rand.Text() + rand.Text(), SegCacheMaxMB: 64})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestPG17MixedDelivery(t *testing.T) {
 		}
 	}
 	check(`SELECT count(*) FROM user_item_state u WHERE u.active_playback_id > 0 AND u.position_ms=999+u.user_id`, viewers)
-	c := search.NewClient(search.Config{BinPath: bin, IndexDir: t.TempDir(), WriterHeapMB: 64, ReadThreads: 4})
+	c := search.NewClient(search.Config{BinPath: bin, WriterHeapMB: 64, ReadThreads: 4})
 	if err := c.Start(ctx); err != nil {
 		t.Fatal(err)
 	}

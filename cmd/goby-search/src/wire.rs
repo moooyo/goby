@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 const OP_HELLO: u8 = 1;
 const OP_PING: u8 = 2;
@@ -38,23 +38,19 @@ pub enum Request {
         seq: u64,
         docs: Vec<SearchDocument>,
         commit: bool,
-        watermark_ns: Option<i64>,
     },
     DeleteItems {
         seq: u64,
         item_ids: Vec<i64>,
         commit: bool,
-        watermark_ns: Option<i64>,
     },
     DeleteLibrary {
         seq: u64,
         library_id: i64,
         commit: bool,
-        watermark_ns: Option<i64>,
     },
     Commit {
         seq: u64,
-        watermark_ns: Option<i64>,
     },
     Search {
         seq: u64,
@@ -131,7 +127,6 @@ pub struct Response {
     pub schema_version: Option<u32>,
     pub doc_count: Option<u64>,
     pub segment_count: Option<usize>,
-    pub sync_watermark_ns: Option<i64>,
     pub item_ids: Option<Vec<i64>>,
 }
 
@@ -144,7 +139,6 @@ impl Response {
             schema_version: None,
             doc_count: None,
             segment_count: None,
-            sync_watermark_ns: None,
             item_ids: None,
         }
     }
@@ -157,7 +151,6 @@ impl Response {
             schema_version: None,
             doc_count: None,
             segment_count: None,
-            sync_watermark_ns: None,
             item_ids: None,
         }
     }
@@ -228,15 +221,6 @@ impl<'a> CursorReader<'a> {
         ]))
     }
 
-    fn read_opt_watermark(&mut self) -> io::Result<Option<i64>> {
-        let v = self.read_i64()?;
-        if v > 0 {
-            Ok(Some(v))
-        } else {
-            Ok(None)
-        }
-    }
-
     fn read_str(&mut self) -> io::Result<String> {
         let len = self.read_u32()? as usize;
         let bytes = self.take(len)?;
@@ -297,7 +281,6 @@ pub fn decode_request(frame: &[u8]) -> io::Result<Request> {
         OP_RESET => Request::Reset { seq },
         OP_UPSERT_BATCH => {
             let commit = r.read_bool()?;
-            let watermark_ns = r.read_opt_watermark()?;
             let count = r.read_u32()? as usize;
             // Each doc has at least 42 bytes of fixed headers/length prefixes.
             if count > r.remaining() / 18 {
@@ -329,39 +312,27 @@ pub fn decode_request(frame: &[u8]) -> io::Result<Request> {
                     entity_names,
                 });
             }
-            Request::UpsertBatch {
-                seq,
-                docs,
-                commit,
-                watermark_ns,
-            }
+            Request::UpsertBatch { seq, docs, commit }
         }
         OP_DELETE_ITEMS => {
             let commit = r.read_bool()?;
-            let watermark_ns = r.read_opt_watermark()?;
             let item_ids = r.read_i64_vec()?;
             Request::DeleteItems {
                 seq,
                 item_ids,
                 commit,
-                watermark_ns,
             }
         }
         OP_DELETE_LIBRARY => {
             let commit = r.read_bool()?;
-            let watermark_ns = r.read_opt_watermark()?;
             let library_id = r.read_i64()?;
             Request::DeleteLibrary {
                 seq,
                 library_id,
                 commit,
-                watermark_ns,
             }
         }
-        OP_COMMIT => {
-            let watermark_ns = r.read_opt_watermark()?;
-            Request::Commit { seq, watermark_ns }
-        }
+        OP_COMMIT => Request::Commit { seq },
         OP_SEARCH => {
             let q = r.read_str()?;
             let all_libraries = r.read_bool()?;
@@ -416,7 +387,6 @@ pub fn encode_response(resp: &Response, out: &mut Vec<u8>) -> io::Result<()> {
     if resp.schema_version.is_some()
         || resp.doc_count.is_some()
         || resp.segment_count.is_some()
-        || resp.sync_watermark_ns.is_some()
     {
         flags |= RESP_FLAG_STATS;
     }
@@ -437,7 +407,6 @@ pub fn encode_response(resp: &Response, out: &mut Vec<u8>) -> io::Result<()> {
         out.extend_from_slice(&resp.schema_version.unwrap_or(0).to_le_bytes());
         out.extend_from_slice(&resp.doc_count.unwrap_or(0).to_le_bytes());
         out.extend_from_slice(&(resp.segment_count.unwrap_or(0) as u32).to_le_bytes());
-        out.extend_from_slice(&resp.sync_watermark_ns.unwrap_or(0).to_le_bytes());
     }
     if let Some(ref ids) = resp.item_ids {
         out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
@@ -508,7 +477,6 @@ mod tests {
         upsert_buf.push(OP_UPSERT_BATCH);
         upsert_buf.extend_from_slice(&7u64.to_le_bytes());
         upsert_buf.push(1); // commit=true
-        upsert_buf.extend_from_slice(&1_700_000_000_123_456_789i64.to_le_bytes());
         upsert_buf.extend_from_slice(&1u32.to_le_bytes()); // 1 doc
         upsert_buf.extend_from_slice(&101i64.to_le_bytes());
         upsert_buf.extend_from_slice(&2i64.to_le_bytes());
@@ -524,14 +492,8 @@ mod tests {
         assert_eq!(upsert.seq(), 7);
         assert!(upsert.is_write());
         match upsert {
-            Request::UpsertBatch {
-                docs,
-                commit,
-                watermark_ns,
-                ..
-            } => {
+            Request::UpsertBatch { docs, commit, .. } => {
                 assert!(commit);
-                assert_eq!(watermark_ns, Some(1_700_000_000_123_456_789));
                 assert_eq!(docs.len(), 1);
                 assert_eq!(docs[0].item_id, 101);
                 assert_eq!(docs[0].title, "进击的巨人");
@@ -575,7 +537,6 @@ mod tests {
         resp.schema_version = Some(SCHEMA_VERSION);
         resp.doc_count = Some(123);
         resp.segment_count = Some(4);
-        resp.sync_watermark_ns = Some(1_700_000_000_000_000_000);
         resp.item_ids = Some(vec![10, 20, 30]);
 
         let mut buf = Vec::new();
@@ -591,7 +552,6 @@ mod tests {
         assert_eq!(r.read_u32().unwrap(), SCHEMA_VERSION);
         assert_eq!(r.read_u64().unwrap(), 123);
         assert_eq!(r.read_u32().unwrap(), 4);
-        assert_eq!(r.read_i64().unwrap(), 1_700_000_000_000_000_000);
         assert_eq!(r.read_i64_vec().unwrap(), vec![10, 20, 30]);
         r.ensure_eof().unwrap();
         assert!(read_frame(&mut cur).expect("eof").is_none());

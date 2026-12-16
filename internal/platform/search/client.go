@@ -68,10 +68,9 @@ func (b *cappedBuffer) String() string {
 	return string(b.buf)
 }
 
-// Config configures the resident Rust goby-search Tantivy subprocess.
+// Config configures the resident stateless Rust goby-search Tantivy subprocess.
 type Config struct {
 	BinPath           string
-	IndexDir          string
 	WriterHeapMB      int
 	WriterIdleTimeout time.Duration
 	ReadThreads       int
@@ -174,11 +173,6 @@ func (c *Client) SetOnRestart(fn func()) {
 	c.lifeMu.Unlock()
 }
 
-// IndexDir returns the configured persistent index directory (empty for in-RAM mode).
-func (c *Client) IndexDir() string {
-	return strings.TrimSpace(c.cfg.IndexDir)
-}
-
 // Start spawns the goby-search subprocess, starts the concurrent response demuxer
 // and crash-restart supervisor, and completes the hello handshake.
 func (c *Client) Start(ctx context.Context) error {
@@ -271,9 +265,6 @@ func (c *Client) spawnLocked() error {
 	}
 	if c.cfg.ReadThreads > 0 {
 		args = append(args, "--read-threads", fmt.Sprintf("%d", c.cfg.ReadThreads))
-	}
-	if dir := strings.TrimSpace(c.cfg.IndexDir); dir != "" {
-		args = append(args, "--index-dir", dir)
 	}
 
 	procCtx, procCancel := context.WithCancel(context.Background())
@@ -448,85 +439,71 @@ func (c *Client) Ready() bool {
 	return c.ready.Load()
 }
 
-// Stats returns live Tantivy document, segment counts, and the persisted atomic sync watermark.
+// Stats returns live in-RAM Tantivy document and segment counts.
 func (c *Client) Stats(ctx context.Context) (Stats, error) {
 	resp, err := c.call(ctx, wireRequest{Op: opStats})
 	if err != nil {
 		return Stats{}, err
 	}
-	var wm time.Time
-	if resp.SyncWatermarkNS > 0 {
-		wm = time.Unix(0, resp.SyncWatermarkNS).UTC()
-	}
 	return Stats{
 		SchemaVersion: resp.SchemaVersion,
 		DocCount:      resp.DocCount,
 		SegmentCount:  resp.SegmentCount,
-		SyncWatermark: wm,
 	}, nil
 }
 
-// Reset clears all indexed documents and the persisted sync watermark from Tantivy.
+// Reset clears all indexed documents from the in-RAM Tantivy index.
 func (c *Client) Reset(ctx context.Context) error {
 	_, err := c.call(ctx, wireRequest{Op: opReset})
 	return err
 }
 
-// UpsertBatch indexes or replaces docs in Tantivy, optionally committing immediately
-// with an atomic commit-metadata watermark.
-func (c *Client) UpsertBatch(ctx context.Context, docs []Document, commit bool, watermark ...time.Time) error {
-	wmNS := watermarkOptNS(watermark)
+// UpsertBatch indexes or replaces docs in Tantivy, optionally committing immediately.
+func (c *Client) UpsertBatch(ctx context.Context, docs []Document, commit bool) error {
 	if len(docs) == 0 {
 		if !commit {
 			return nil
 		}
-		_, err := c.call(ctx, wireRequest{Op: opCommit, WatermarkNS: wmNS})
+		_, err := c.call(ctx, wireRequest{Op: opCommit})
 		return err
 	}
 	_, err := c.call(ctx, wireRequest{
-		Op:          opUpsertBatch,
-		Docs:        docs,
-		Commit:      commit,
-		WatermarkNS: wmNS,
+		Op:     opUpsertBatch,
+		Docs:   docs,
+		Commit: commit,
 	})
 	return err
 }
 
 // DeleteItems removes the specified item IDs from Tantivy.
-func (c *Client) DeleteItems(ctx context.Context, itemIDs []int64, commit bool, watermark ...time.Time) error {
+func (c *Client) DeleteItems(ctx context.Context, itemIDs []int64, commit bool) error {
 	if len(itemIDs) == 0 {
 		return nil
 	}
 	_, err := c.call(ctx, wireRequest{
-		Op:          opDeleteItems,
-		ItemIDs:     itemIDs,
-		Commit:      commit,
-		WatermarkNS: watermarkOptNS(watermark),
+		Op:      opDeleteItems,
+		ItemIDs: itemIDs,
+		Commit:  commit,
 	})
 	return err
 }
 
 // DeleteLibrary removes all documents belonging to libraryID from Tantivy.
-func (c *Client) DeleteLibrary(ctx context.Context, libraryID int64, commit bool, watermark ...time.Time) error {
+func (c *Client) DeleteLibrary(ctx context.Context, libraryID int64, commit bool) error {
 	if libraryID <= 0 {
 		return nil
 	}
 	_, err := c.call(ctx, wireRequest{
-		Op:          opDeleteLibrary,
-		LibraryID:   libraryID,
-		Commit:      commit,
-		WatermarkNS: watermarkOptNS(watermark),
+		Op:        opDeleteLibrary,
+		LibraryID: libraryID,
+		Commit:    commit,
 	})
 	return err
 }
 
-// Commit flushes buffered writes, atomically stores an optional sync watermark in
-// Tantivy's commit metadata, and reloads the Tantivy IndexReader.
-func (c *Client) Commit(ctx context.Context, watermark ...time.Time) error {
-	_, err := c.call(ctx, wireRequest{
-		Op:          opCommit,
-		WatermarkNS: watermarkOptNS(watermark),
-	})
+// Commit flushes buffered writes and reloads the Tantivy IndexReader.
+func (c *Client) Commit(ctx context.Context) error {
+	_, err := c.call(ctx, wireRequest{Op: opCommit})
 	return err
 }
 

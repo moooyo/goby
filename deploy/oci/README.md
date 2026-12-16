@@ -42,7 +42,7 @@ GOBY_MEDIA_DIR=/path/to/media docker compose \
 
 ## Backup and Restore
 
-All authoritative state lives in PostgreSQL 17 (including user-uploaded artwork in `custom_blobs`). Local NVMe derivative caches (`/var/cache/goby/segcache`, `/var/lib/goby/blobs`) and the Tantivy search directory (`/var/lib/goby/search-index`) are strictly rebuildable and never need to be backed up.
+All authoritative state lives in PostgreSQL 17 (including user-uploaded artwork in `custom_blobs`). Local NVMe derivative caches (`/var/cache/goby/segcache`, `/var/lib/goby/blobs`) are strictly rebuildable and never need to be backed up; the `goby-search` Tantivy index runs statelessly in RAM and rebuilds automatically on startup.
 
 ```bash
 # Backup (or configure pgBackRest for continuous WAL archiving)

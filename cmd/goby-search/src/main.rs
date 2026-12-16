@@ -6,7 +6,6 @@ use std::env;
 use std::io::{self, Write};
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::thread;
@@ -18,7 +17,6 @@ use engine::{open_engine, SearchReader, SearchWriter};
 use wire::{decode_request, read_frame, write_frame_buf, Request, Response, SCHEMA_VERSION};
 
 struct CliArgs {
-    index_dir: Option<PathBuf>,
     writer_heap_mb: usize,
     writer_idle_secs: u64,
     read_threads: usize,
@@ -26,7 +24,6 @@ struct CliArgs {
 
 fn parse_args() -> CliArgs {
     let mut args = env::args().skip(1);
-    let mut index_dir: Option<PathBuf> = None;
     let mut writer_heap_mb: usize = 16;
     let mut writer_idle_secs: u64 = 60;
     let mut read_threads: usize = thread::available_parallelism()
@@ -35,13 +32,6 @@ fn parse_args() -> CliArgs {
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--index-dir" => {
-                if let Some(val) = args.next() {
-                    if !val.trim().is_empty() && val != ":memory:" {
-                        index_dir = Some(PathBuf::from(val));
-                    }
-                }
-            }
             "--writer-heap-mb" => {
                 if let Some(val) = args.next() {
                     if let Ok(n) = val.parse::<usize>() {
@@ -72,7 +62,6 @@ fn parse_args() -> CliArgs {
     }
 
     CliArgs {
-        index_dir,
         writer_heap_mb,
         writer_idle_secs,
         read_threads,
@@ -83,16 +72,11 @@ fn handle_read(reader: &SearchReader, req: Request) -> Response {
     let seq = req.seq();
     match req {
         Request::Hello { .. } | Request::Stats { .. } => {
-            let (docs, segs, watermark_ns) = reader.stats();
+            let (docs, segs) = reader.stats();
             let mut r = Response::ok(seq);
             r.schema_version = Some(SCHEMA_VERSION);
             r.doc_count = Some(docs);
             r.segment_count = Some(segs);
-            r.sync_watermark_ns = if watermark_ns > 0 {
-                Some(watermark_ns)
-            } else {
-                None
-            };
             r
         }
         Request::Ping { .. } => Response::ok(seq),
@@ -115,34 +99,23 @@ fn handle_write(writer: &mut SearchWriter, req: Request) -> Response {
             Ok(()) => Response::ok(seq),
             Err(e) => Response::err(seq, format!("reset: {e}")),
         },
-        Request::UpsertBatch {
-            docs,
-            commit,
-            watermark_ns,
-            ..
-        } => match writer.upsert_batch(&docs, commit, watermark_ns) {
+        Request::UpsertBatch { docs, commit, .. } => match writer.upsert_batch(&docs, commit) {
             Ok(()) => Response::ok(seq),
             Err(e) => Response::err(seq, format!("upsert_batch: {e}")),
         },
         Request::DeleteItems {
-            item_ids,
-            commit,
-            watermark_ns,
-            ..
-        } => match writer.delete_items(&item_ids, commit, watermark_ns) {
+            item_ids, commit, ..
+        } => match writer.delete_items(&item_ids, commit) {
             Ok(()) => Response::ok(seq),
             Err(e) => Response::err(seq, format!("delete_items: {e}")),
         },
         Request::DeleteLibrary {
-            library_id,
-            commit,
-            watermark_ns,
-            ..
-        } => match writer.delete_library(library_id, commit, watermark_ns) {
+            library_id, commit, ..
+        } => match writer.delete_library(library_id, commit) {
             Ok(()) => Response::ok(seq),
             Err(e) => Response::err(seq, format!("delete_library: {e}")),
         },
-        Request::Commit { watermark_ns, .. } => match writer.commit(watermark_ns) {
+        Request::Commit { .. } => match writer.commit() {
             Ok(()) => Response::ok(seq),
             Err(e) => Response::err(seq, format!("commit: {e}")),
         },
@@ -152,14 +125,13 @@ fn handle_write(writer: &mut SearchWriter, req: Request) -> Response {
 
 fn main() {
     let cli = parse_args();
-    let (search_reader, mut search_writer) =
-        match open_engine(cli.index_dir.as_deref(), cli.writer_heap_mb) {
-            Ok(pair) => pair,
-            Err(err) => {
-                eprintln!("goby-search: failed to open tantivy index: {err}");
-                process::exit(2);
-            }
-        };
+    let (search_reader, mut search_writer) = match open_engine(cli.writer_heap_mb) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("goby-search: failed to open tantivy index: {err}");
+            process::exit(2);
+        }
+    };
 
     // Inherited anonymous AF_UNIX socketpair passed by Go via cmd.ExtraFiles on fd 3.
     let stream = unsafe { UnixStream::from_raw_fd(3) };

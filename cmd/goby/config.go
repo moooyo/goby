@@ -76,7 +76,6 @@ type Config struct {
 
 	// Search & Compute
 	SearchBin        string
-	SearchIndexDir   string
 	HWBackend        string
 	HWDevice         string
 	HelperBin        string
@@ -263,7 +262,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 		// Search & Compute
 		SearchBin:        p.str("GOBY_SEARCH_BIN", ""),
-		SearchIndexDir:   p.str("GOBY_SEARCH_INDEX_DIR", ""),
 		HWBackend:        p.lower("GOBY_HW_BACKEND", ""),
 		HWDevice:         p.str("GOBY_HW_DEVICE", ""),
 		HelperBin:        p.str("GOBY_MEDIA_WORKER_BIN", ""),

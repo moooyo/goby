@@ -107,7 +107,6 @@ services:
       GOBY_BLOB_DIR: /var/lib/goby/blobs
       GOBY_SEGCACHE_MAX_MB: ${GOBY_SEGCACHE_MAX_MB:-256}
       GOBY_SEGCACHE_SPILL_DIR: ${GOBY_SEGCACHE_SPILL_DIR:-/var/cache/goby/segcache}
-      GOBY_SEARCH_INDEX_DIR: ${GOBY_SEARCH_INDEX_DIR:-/var/lib/goby/search-index}
       GOBY_HW_BACKEND: ${GOBY_HW_BACKEND:-software}
       GOBY_HW_DEVICE: ${GOBY_HW_DEVICE:-}
       GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-video-worker
@@ -134,9 +133,6 @@ services:
       - type: volume
         source: goby-blobs
         target: /var/lib/goby/blobs
-      - type: volume
-        source: goby-search-index
-        target: /var/lib/goby/search-index
       - type: volume
         source: goby-segcache
         target: /var/cache/goby/segcache
@@ -168,6 +164,5 @@ networks:
 volumes:
   goby-pgdata:
   goby-blobs:
-  goby-search-index:
   goby-segcache:
   goby-gpu-cache:

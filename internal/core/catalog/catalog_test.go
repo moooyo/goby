@@ -1592,7 +1592,6 @@ type stubSearchEngine struct {
 	searchErr     error
 }
 
-func (e *stubSearchEngine) IndexDir() string { return e.indexDir }
 func (e *stubSearchEngine) Ready() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1606,55 +1605,42 @@ func (e *stubSearchEngine) SetReady(ready bool) {
 func (e *stubSearchEngine) Stats(context.Context) (search.Stats, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return search.Stats{SchemaVersion: search.SchemaVersion, DocCount: e.docCount, SegmentCount: 1, SyncWatermark: e.syncWatermark}, nil
+	return search.Stats{SchemaVersion: search.SchemaVersion, DocCount: e.docCount, SegmentCount: 1}, nil
 }
 func (e *stubSearchEngine) Reset(context.Context) error {
 	e.mu.Lock()
 	e.resetCalls++
 	e.docCount = 0
-	e.syncWatermark = time.Time{}
 	e.mu.Unlock()
 	return nil
 }
-func (e *stubSearchEngine) UpsertBatch(_ context.Context, docs []search.Document, commit bool, watermark ...time.Time) error {
+func (e *stubSearchEngine) UpsertBatch(_ context.Context, docs []search.Document, _ bool) error {
 	e.mu.Lock()
 	for _, d := range docs {
 		e.upsertedIDs = append(e.upsertedIDs, d.ItemID)
 	}
 	e.docCount += uint64(len(docs))
-	if commit && len(watermark) > 0 && !watermark[0].IsZero() {
-		e.syncWatermark = watermark[0].UTC()
-	}
 	e.mu.Unlock()
 	return nil
 }
-func (e *stubSearchEngine) DeleteItems(_ context.Context, itemIDs []int64, commit bool, watermark ...time.Time) error {
+func (e *stubSearchEngine) DeleteItems(_ context.Context, itemIDs []int64, _ bool) error {
 	e.mu.Lock()
 	e.deletedItems = append(e.deletedItems, itemIDs...)
-	if commit && len(watermark) > 0 && !watermark[0].IsZero() {
-		e.syncWatermark = watermark[0].UTC()
-	}
 	e.mu.Unlock()
 	return nil
 }
-func (e *stubSearchEngine) DeleteLibrary(_ context.Context, libraryID int64, commit bool, watermark ...time.Time) error {
+func (e *stubSearchEngine) DeleteLibrary(_ context.Context, libraryID int64, _ bool) error {
 	e.mu.Lock()
 	e.deletedLibs = append(e.deletedLibs, libraryID)
-	if commit && len(watermark) > 0 && !watermark[0].IsZero() {
-		e.syncWatermark = watermark[0].UTC()
-	}
 	e.mu.Unlock()
 	return nil
 }
-func (e *stubSearchEngine) Commit(_ context.Context, watermark ...time.Time) error {
+func (e *stubSearchEngine) Commit(_ context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.commitCalls++
 	if e.failCommit {
 		return errors.New("simulated commit failure")
-	}
-	if len(watermark) > 0 && !watermark[0].IsZero() {
-		e.syncWatermark = watermark[0].UTC()
 	}
 	return nil
 }
@@ -1980,37 +1966,38 @@ func TestSingleNodeSearchSyncerQueueSweepAndRebuild(t *testing.T) {
 		BatchSize:     100,
 	})
 
-	// 1. Cold CatchUp triggers FullRebuild and persists atomic commit watermark.
-	if err := sy.CatchUp(ctx); err != nil {
-		t.Fatalf("cold CatchUp: %v", err)
+	// 1. Cold Sync triggers FullRebuild and marks engine ready.
+	if err := sy.Sync(ctx); err != nil {
+		t.Fatalf("cold Sync: %v", err)
 	}
 	if !eng.Ready() || eng.resetCalls != 1 {
 		t.Fatalf("expected cold rebuild: ready=%v resets=%d", eng.Ready(), eng.resetCalls)
 	}
-	if st, err := eng.Stats(ctx); err != nil || st.SyncWatermark.IsZero() {
-		t.Fatalf("expected persisted atomic commit watermark: stats=%+v err=%v", st, err)
+	if sy.Status().LastIndexedAt.IsZero() {
+		t.Fatal("expected LastIndexedAt set after cold FullRebuild")
 	}
 
-	// 2. Coalesced dirty queue handles upserts, missing deletions, and library deletes.
+	// 2. EnqueueDelta sweeps updated items and evicts hard-deleted item IDs.
 	store.mu.Lock()
 	store.docsByID[3] = search.Document{ItemID: 3, LibraryID: 1, Kind: "movie", Title: "Gamma"}
+	store.updatedAt[3] = time.Now().UTC()
 	delete(store.docsByID, 2)
 	store.mu.Unlock()
 
-	sy.EnqueueItems([]int64{3, 2})
-	if err := sy.FlushDirty(ctx); err != nil {
-		t.Fatalf("FlushDirty: %v", err)
+	sy.EnqueueDelta(CatalogDelta{LibraryID: 1, ItemIDs: []int64{3}, DeletedItemIDs: []int64{2}})
+	if err := sy.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
 	}
 	eng.mu.Lock()
 	upserted := slices.Clone(eng.upsertedIDs)
 	deleted := slices.Clone(eng.deletedItems)
 	eng.mu.Unlock()
 	if !slices.Contains(upserted, int64(3)) || !slices.Contains(deleted, int64(2)) {
-		t.Fatalf("dirty flush mismatch: upserted=%v deleted=%v", upserted, deleted)
+		t.Fatalf("sync mismatch: upserted=%v deleted=%v", upserted, deleted)
 	}
 
 	// 3. Library-wide EnqueueDelta without explicit ItemIDs sets needsSweep so
-	// FlushDirty executes SweepUpdated immediately instead of waiting for SweepInterval.
+	// Sync executes an incremental sweep immediately instead of waiting for SweepInterval.
 	store.mu.Lock()
 	store.docsByID[4] = search.Document{ItemID: 4, LibraryID: 1, Kind: "movie", Title: "Delta"}
 	store.updatedAt[4] = time.Now().UTC()
@@ -2020,17 +2007,17 @@ func TestSingleNodeSearchSyncerQueueSweepAndRebuild(t *testing.T) {
 	if !sy.hasPendingWork() {
 		t.Fatal("expected hasPendingWork() == true after library-wide EnqueueDelta")
 	}
-	if err := sy.FlushDirty(ctx); err != nil {
-		t.Fatalf("FlushDirty (needsSweep): %v", err)
+	if err := sy.Sync(ctx); err != nil {
+		t.Fatalf("Sync (needsSweep): %v", err)
 	}
 	if sy.hasPendingWork() {
-		t.Fatal("expected hasPendingWork() == false after FlushDirty sweep")
+		t.Fatal("expected hasPendingWork() == false after Sync sweep")
 	}
 	eng.mu.Lock()
 	has4 := slices.Contains(eng.upsertedIDs, int64(4))
 	eng.mu.Unlock()
 	if !has4 {
-		t.Fatalf("FlushDirty needsSweep did not pick up item 4: upserted=%v", eng.upsertedIDs)
+		t.Fatalf("Sync needsSweep did not pick up item 4: upserted=%v", eng.upsertedIDs)
 	}
 }
 

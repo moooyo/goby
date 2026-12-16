@@ -4,8 +4,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -14,14 +12,12 @@ import (
 
 const defaultSearchStartTimeout = 15 * time.Second
 
-// SearchRuntimeConfig configures the local single-node Tantivy search sidecar
-// and its in-process dirty-queue / timestamp-sweep syncer.
+// SearchRuntimeConfig configures the stateless local single-node Tantivy search
+// sidecar and its incremental search_updated_at syncer.
 type SearchRuntimeConfig struct {
 	NodeID              string
 	DisableSearchClient bool // test-only: skip spawning goby-search
 	BinPath             string
-	IndexDir            string
-	BlobDir             string
 	SearchStore         SearchStore
 	CatalogRepo         Repository
 	Catalog             *Service
@@ -79,13 +75,8 @@ func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 
 	var engine SearchEngine
 	if !cfg.DisableSearchClient {
-		indexDir := strings.TrimSpace(cfg.IndexDir)
-		if indexDir == "" && strings.TrimSpace(cfg.BlobDir) != "" {
-			indexDir = filepath.Join(filepath.Dir(cfg.BlobDir), "search-index")
-		}
 		client := search.NewClient(search.Config{
-			BinPath:  cfg.BinPath,
-			IndexDir: indexDir,
+			BinPath: cfg.BinPath,
 			OnRestart: func() {
 				rt.Restarts.Add(1)
 			},

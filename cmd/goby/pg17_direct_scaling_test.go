@@ -136,7 +136,7 @@ func TestPG17DirectScaling(t *testing.T) {
 	}
 	for _, protocol := range protocols {
 		t.Run(protocol, func(t *testing.T) {
-			node, err := NewPGNode(ctx, Config{NodeID: "test", DatabaseURL: dsn, EnableEmby: true, MediaRoot: root, LogLevel: "warn", BlobDir: t.TempDir(), SearchIndexDir: t.TempDir(), TicketSecret: rand.Text() + rand.Text(), SegCacheMaxMB: 16})
+			node, err := NewPGNode(ctx, Config{NodeID: "test", DatabaseURL: dsn, EnableEmby: true, MediaRoot: root, LogLevel: "warn", BlobDir: t.TempDir(), TicketSecret: rand.Text() + rand.Text(), SegCacheMaxMB: 16})
 			if err != nil {
 				t.Fatal(err)
 			}
