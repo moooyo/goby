@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/compat"
@@ -82,6 +83,9 @@ type Adapter struct {
 	playbackFacade *playback.SessionFacade
 	now            func() time.Time
 
+	accessMu    sync.RWMutex
+	accessCache map[int64]cachedUserAccess
+
 	handler http.Handler
 }
 
@@ -123,6 +127,7 @@ func NewAdapter(cfg Config) *Adapter {
 		diagnostics:    cfg.Diagnostics,
 		releaseSession: cfg.ReleaseSession,
 		now:            nowFn,
+		accessCache:    make(map[int64]cachedUserAccess),
 		playbackFacade: playback.NewSessionFacade(playback.FacadeConfig{
 			Catalog:                   cfg.Catalog,
 			Playstate:                 cfg.Playstate,
@@ -154,8 +159,7 @@ func (a *Adapter) SetOnDemandProber(fn func(ctx context.Context, detail *catalog
 // DefaultListenAddr returns the default HTTP bind address (":8096").
 func (a *Adapter) DefaultListenAddr() string { return a.listenAddr }
 
-// Handler returns the HTTP handler serving Emby consumption routes (plus direct
-// /media/v1/ ticketed delivery when MediaPlane is configured).
+// Handler returns the HTTP handler serving Emby consumption routes.
 func (a *Adapter) Handler() http.Handler { return a.handler }
 
 // Start is a no-op for the stateless single-instance Emby adapter.

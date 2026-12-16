@@ -40,6 +40,7 @@ type FacadeConfig struct {
 	Tickets                   TicketMinter
 	Diagnostics               *DecisionLog
 	ReleaseSession            func(sessionID int64)
+	ReleaseSessionIntent      func(playbackID, intentRevision int64)
 	ServerVideoCodecs         []string
 	ServerVideoCodecsProvider func() []string
 	GridDurationMS            int64
@@ -57,6 +58,7 @@ type SessionFacade struct {
 	tickets                   TicketMinter
 	diagnostics               *DecisionLog
 	releaseSession            func(sessionID int64)
+	releaseSessionIntent      func(playbackID, intentRevision int64)
 	serverVideoCodecs         []string
 	serverVideoCodecsProvider func() []string
 	gridDurationMS            int64
@@ -83,6 +85,7 @@ func NewSessionFacade(cfg FacadeConfig) *SessionFacade {
 		tickets:                   cfg.Tickets,
 		diagnostics:               cfg.Diagnostics,
 		releaseSession:            cfg.ReleaseSession,
+		releaseSessionIntent:      cfg.ReleaseSessionIntent,
 		serverVideoCodecs:         append([]string(nil), cfg.ServerVideoCodecs...),
 		serverVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
 		gridDurationMS:            cfg.GridDurationMS,
@@ -185,23 +188,26 @@ type RejectedSource struct {
 // SingleSessionRequest requests planning and ticket minting for one chosen asset
 // of an item (used by Native POST /api/v1/playback/sessions).
 type SingleSessionRequest struct {
-	TrackSourceAssetID int64
-	StartPositionMS    *int64
-	IntentRevision     int64
-	Protocol           string
-	Principal          identity.Principal
-	Access             catalog.UserAccess
-	ItemID             int64
-	VersionID          int64
-	AssetID            int64
-	PlaybackID         int64
-	SelectionMode      SelectionMode // "" defaults to SelectionPinned when VersionID/AssetID > 0, else SelectionAuto
-	Client             ClientCapability
-	PreferredAudioIdx  *int
-	PreferredSubIdx    *int
-	RequireSubtitle    bool
-	AllowTranscode     *bool // nil uses principal.User.AllowTranscode; may only narrow policy, never broaden it
-	ForceTranscode     bool  // skips Tier 0/1/2 (e.g., cue-less MKV fallback after HTTP 422)
+	TrackSourceAssetID   int64
+	StartPositionMS      *int64
+	IntentRevision       int64
+	Protocol             string
+	Principal            identity.Principal
+	Access               catalog.UserAccess
+	ItemID               int64
+	VersionID            int64
+	AssetID              int64
+	PlaybackID           int64
+	SelectionMode        SelectionMode // "" defaults to SelectionPinned when VersionID/AssetID > 0, else SelectionAuto
+	Client               ClientCapability
+	PreferredAudioIdx    *int
+	PreferredSubIdx      *int
+	PreferredAudioLang   string
+	PreferredSubLang     string
+	PreferredSubDisabled bool
+	RequireSubtitle      bool
+	AllowTranscode       *bool // nil uses principal.User.AllowTranscode; may only narrow policy, never broaden it
+	ForceTranscode       bool  // skips Tier 0/1/2 (e.g., cue-less MKV fallback after HTTP 422)
 	// SkipConcurrencyCheck bypasses the in-memory pre-planning concurrency check
 	// when the caller performs atomic durable admission after planning.
 	SkipConcurrencyCheck bool
@@ -220,10 +226,36 @@ type AllSourcesRequest struct {
 	Client               ClientCapability
 	PreferredAudioIdx    *int
 	PreferredSubIdx      *int
+	PreferredAudioLang   string
+	PreferredSubLang     string
+	PreferredSubDisabled bool
 	RequireSubtitle      bool
 	AllowTranscode       *bool // nil uses principal.User.AllowTranscode; may only narrow policy, never broaden it
 	SkipConcurrencyCheck bool
 	AllowedPrefixFn      func(itemID, assetID int64, plan MediaPlan) string
+}
+
+// AdmitPlaybackRequest describes a protocol-neutral durable admission request
+// for an already-planned playback source.
+type AdmitPlaybackRequest struct {
+	Principal         identity.Principal
+	PlaybackID        int64
+	Renegotiate       bool
+	CreateOpID        string
+	ItemID            int64
+	AssetID           int64
+	Tier              string
+	LogicalDurationMS int64
+	PositionMS        int64
+	IntentRevision    int64
+	Claims            *ticket.Claims
+}
+
+// AdmitPlaybackResult returns the committed admission receipt plus an optional
+// re-minted ticket when CreateOpID replayed an existing PlaybackID.
+type AdmitPlaybackResult struct {
+	Admission      playstate.AdmitPlaybackResult
+	RemintedTicket string
 }
 
 // PlannedSource represents one planned and ticket-signed playable media source.
@@ -353,8 +385,9 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 		src, err := f.planAndMintSource(
 			req.Protocol, req.Principal, req.PlaybackID, req.IntentRevision, detail, versionLabel, asset,
 			segStartMS, segEndMS, hasSubWindow,
-			req.Client, req.PreferredAudioIdx, req.PreferredSubIdx, req.RequireSubtitle,
-			allowTranscode, req.ForceTranscode, req.AllowedPrefixFn, now,
+			req.Client, req.PreferredAudioIdx, req.PreferredSubIdx,
+			req.PreferredAudioLang, req.PreferredSubLang, req.PreferredSubDisabled,
+			req.RequireSubtitle, allowTranscode, req.ForceTranscode, req.AllowedPrefixFn, now,
 		)
 		if err != nil {
 			return nil, err
@@ -382,8 +415,15 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 	for idx, cand := range candidates {
 		audioIdx := req.PreferredAudioIdx
 		subIdx := req.PreferredSubIdx
+		audioLang := req.PreferredAudioLang
+		subLang := req.PreferredSubLang
+		subDisabled := req.PreferredSubDisabled
 		if !cand.isPrimary {
-			mappedAudio, mappedSub, reason, equiv := resolveEquivalentCandidate(primary, cand, req.Client, req.PreferredAudioIdx, req.PreferredSubIdx)
+			mappedAudio, mappedSub, reason, equiv := resolveEquivalentCandidate(
+				primary, cand, req.Client,
+				req.PreferredAudioIdx, req.PreferredSubIdx,
+				req.PreferredAudioLang, req.PreferredSubLang, req.PreferredSubDisabled,
+			)
 			if !equiv {
 				rejections = append(rejections, RejectedSource{
 					VersionID:    cand.version.ID,
@@ -395,13 +435,20 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 			}
 			audioIdx = mappedAudio
 			subIdx = mappedSub
+			if mappedAudio != nil {
+				audioLang = ""
+			}
+			if mappedSub != nil {
+				subLang = ""
+			}
 		}
 
 		planned, planErr := f.planCandidate(
 			req.Principal, cand.asset,
 			cand.segStartMS, cand.segEndMS, cand.hasSubWindow,
-			req.Client, audioIdx, subIdx, req.RequireSubtitle,
-			allowTranscode, req.ForceTranscode,
+			req.Client, audioIdx, subIdx,
+			audioLang, subLang, subDisabled,
+			req.RequireSubtitle, allowTranscode, req.ForceTranscode,
 		)
 		if planErr != nil {
 			if cand.isPrimary {
@@ -489,8 +536,9 @@ func (f *SessionFacade) PlanAllSources(ctx context.Context, req AllSourcesReques
 			planned, planErr := f.planCandidate(
 				req.Principal, asset,
 				segStartMS, segEndMS, hasSubWindow,
-				req.Client, req.PreferredAudioIdx, req.PreferredSubIdx, req.RequireSubtitle,
-				allowTranscode, false,
+				req.Client, req.PreferredAudioIdx, req.PreferredSubIdx,
+				req.PreferredAudioLang, req.PreferredSubLang, req.PreferredSubDisabled,
+				req.RequireSubtitle, allowTranscode, false,
 			)
 			if planErr != nil {
 				if isCandidateLocalPlanError(planErr) {
@@ -532,6 +580,100 @@ func isCandidateLocalPlanError(err error) bool {
 	return errors.Is(err, ErrTranscodeDisallowed) || errors.Is(err, ErrUnplayableProfile)
 }
 
+// AdmitPlayback performs atomic durable playback admission via playstate and,
+// when an idempotent CreateOpID resolves to an already-admitted PlaybackID,
+// verifies principal/asset ownership and re-mints the decision-bound ticket.
+func (f *SessionFacade) AdmitPlayback(ctx context.Context, req AdmitPlaybackRequest) (AdmitPlaybackResult, error) {
+	intentRev := max(int64(1), req.IntentRevision)
+	if f == nil || f.playstate == nil {
+		if req.Principal.User.MaxActiveSessions > 0 || req.Renegotiate {
+			return AdmitPlaybackResult{}, playstate.ErrAdmissionUnavailable
+		}
+		return AdmitPlaybackResult{
+			Admission: playstate.AdmitPlaybackResult{
+				PlaybackID:     req.PlaybackID,
+				IntentRevision: intentRev,
+				PlanRevision:   1,
+			},
+		}, nil
+	}
+	admission, err := f.playstate.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+		PlaybackID:        req.PlaybackID,
+		Renegotiate:       req.Renegotiate,
+		CreateOpID:        req.CreateOpID,
+		AuthSessionID:     req.Principal.SessionID,
+		UserID:            req.Principal.User.ID,
+		ItemID:            req.ItemID,
+		AssetID:           req.AssetID,
+		LogicalDurationMS: req.LogicalDurationMS,
+		Tier:              req.Tier,
+		PositionMS:        req.PositionMS,
+		IntentRevision:    intentRev,
+		MaxActiveSessions: req.Principal.User.MaxActiveSessions,
+		StrictAdmission:   req.Principal.User.MaxActiveSessions > 0,
+		Now:               f.now().UTC(),
+	})
+	if err != nil {
+		return AdmitPlaybackResult{}, err
+	}
+	out := AdmitPlaybackResult{Admission: admission}
+	if admission.PlaybackID != req.PlaybackID && req.Claims != nil {
+		if admission.AssetID != req.AssetID || admission.AuthSessionID != req.Principal.SessionID {
+			return AdmitPlaybackResult{}, playstate.ErrPlaybackMismatch
+		}
+		if f.tickets == nil {
+			return AdmitPlaybackResult{}, ErrServiceUnavailable
+		}
+		claims := *req.Claims
+		claims.PlaybackID = admission.PlaybackID
+		tok, _, mintErr := f.tickets.MintAssetTicket(claims, f.ticketTTL)
+		if mintErr != nil {
+			return AdmitPlaybackResult{}, fmt.Errorf("%w: %v", ErrTicketSignFailed, mintErr)
+		}
+		out.RemintedTicket = tok
+	}
+	return out, nil
+}
+
+// StopPlayback synchronously commits a terminal playback stop and releases any
+// associated compute/transcode session resources unless the stop was deduplicated.
+// When releaseFallbackSessionID > 0 and differs from req.PlaybackID, that session
+// is also released (used by legacy Emby clients that omit PlaySessionId).
+func (f *SessionFacade) StopPlayback(
+	ctx context.Context,
+	req playstate.StopPlaybackRequest,
+	releaseFallbackSessionID int64,
+) (playstate.StopPlaybackResult, error) {
+	if f == nil || f.playstate == nil {
+		return playstate.StopPlaybackResult{}, ErrServiceUnavailable
+	}
+	if req.Now.IsZero() {
+		req.Now = f.now().UTC()
+	}
+	result, err := f.playstate.StopPlayback(ctx, req)
+	if err != nil {
+		return playstate.StopPlaybackResult{}, err
+	}
+	if !result.Deduplicated {
+		if f.releaseSessionIntent != nil && result.Receipt.IntentRevision > 0 {
+			f.releaseSessionIntent(req.PlaybackID, result.Receipt.IntentRevision)
+		} else if f.releaseSession != nil {
+			f.releaseSession(req.PlaybackID)
+		}
+	}
+	if f.releaseSession != nil && releaseFallbackSessionID > 0 && releaseFallbackSessionID != req.PlaybackID {
+		f.releaseSession(releaseFallbackSessionID)
+	}
+	return result, nil
+}
+
+// ReleasePlaybackSession releases active transcode/compute resources bound to sessionID.
+func (f *SessionFacade) ReleasePlaybackSession(sessionID int64) {
+	if f != nil && f.releaseSession != nil && sessionID > 0 {
+		f.releaseSession(sessionID)
+	}
+}
+
 // ReleaseLogin detaches all consumers of a revoked login, not sibling devices.
 func (f *SessionFacade) ReleaseLogin(ctx context.Context, userID, authSessionID int64) {
 	if f == nil || authSessionID <= 0 {
@@ -569,6 +711,9 @@ func (f *SessionFacade) planCandidate(
 	clientCap ClientCapability,
 	preferredAudioIdx *int,
 	preferredSubIdx *int,
+	preferredAudioLang string,
+	preferredSubLang string,
+	preferredSubDisabled bool,
 	requireSubtitle bool,
 	allowTranscode bool,
 	forceTranscode bool,
@@ -586,17 +731,20 @@ func (f *SessionFacade) planCandidate(
 
 	planStart := time.Now()
 	input := PlanRequest{
-		Asset:             desc,
-		Client:            assetCap,
-		PreferredAudioIdx: preferredAudioIdx,
-		PreferredSubIdx:   preferredSubIdx,
-		RequireSubtitle:   requireSubtitle,
-		UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
-		AllowTranscode:    allowTranscode,
-		ForceTranscode:    forceTranscode,
-		HasSubWindow:      hasSubWindow,
-		ServerVideoCodecs: f.effectiveVideoCodecs(),
-		GridDurationMS:    f.effectiveGridMS(),
+		Asset:                desc,
+		Client:               assetCap,
+		PreferredAudioIdx:    preferredAudioIdx,
+		PreferredSubIdx:      preferredSubIdx,
+		PreferredAudioLang:   preferredAudioLang,
+		PreferredSubLang:     preferredSubLang,
+		PreferredSubDisabled: preferredSubDisabled,
+		RequireSubtitle:      requireSubtitle,
+		UserMaxBitrateBPS:    principal.User.MaxBitrateBPS,
+		AllowTranscode:       allowTranscode,
+		ForceTranscode:       forceTranscode,
+		HasSubWindow:         hasSubWindow,
+		ServerVideoCodecs:    f.effectiveVideoCodecs(),
+		GridDurationMS:       f.effectiveGridMS(),
 	}
 	plan, err := Plan(input)
 	shadowTier := DeliveryTier("")
@@ -695,6 +843,9 @@ func (f *SessionFacade) planAndMintSource(
 	clientCap ClientCapability,
 	preferredAudioIdx *int,
 	preferredSubIdx *int,
+	preferredAudioLang string,
+	preferredSubLang string,
+	preferredSubDisabled bool,
 	requireSubtitle bool,
 	allowTranscode bool,
 	forceTranscode bool,
@@ -703,8 +854,9 @@ func (f *SessionFacade) planAndMintSource(
 ) (PlannedSource, error) {
 	planned, err := f.planCandidate(
 		principal, asset, segStartMS, segEndMS, hasSubWindow,
-		clientCap, preferredAudioIdx, preferredSubIdx, requireSubtitle,
-		allowTranscode, forceTranscode,
+		clientCap, preferredAudioIdx, preferredSubIdx,
+		preferredAudioLang, preferredSubLang, preferredSubDisabled,
+		requireSubtitle, allowTranscode, forceTranscode,
 	)
 	if err != nil {
 		return PlannedSource{}, err
@@ -794,6 +946,8 @@ func resolveEquivalentCandidate(
 	primary, alt sourceCandidate,
 	client ClientCapability,
 	preferredAudioIdx, preferredSubIdx *int,
+	preferredAudioLang, preferredSubLang string,
+	preferredSubDisabled bool,
 ) (mappedAudioIdx *int, mappedSubIdx *int, rejectReason string, ok bool) {
 	// 1. Both candidates must be probed (never assume unprobed alternatives equivalent).
 	if strings.EqualFold(primary.asset.ProbeSource, "pending") || strings.EqualFold(alt.asset.ProbeSource, "pending") {
@@ -850,7 +1004,7 @@ func resolveEquivalentCandidate(
 		}
 		idx := matched.Index
 		mappedAudioIdx = &idx
-	} else if primaryAudio := pickAudio(primaryDesc.AudioStreams, nil); primaryAudio != nil {
+	} else if primaryAudio := pickAudioWithLang(primaryDesc.AudioStreams, nil, preferredAudioLang); primaryAudio != nil {
 		matched, found := matchSemanticAudio(altDesc.AudioStreams, *primaryAudio, client)
 		if !found {
 			return nil, nil, "default_audio_role_mismatch", false
@@ -869,6 +1023,13 @@ func resolveEquivalentCandidate(
 		if wantSub == nil {
 			return nil, nil, "preferred_subtitle_not_found", false
 		}
+		matchedSub, found := matchSemanticSubtitle(altDesc.Subtitles, *wantSub, client)
+		if !found {
+			return nil, nil, "preferred_subtitle_missing", false
+		}
+		idx := matchedSub.Index
+		mappedSubIdx = &idx
+	} else if wantSub := pickSubtitleWithLang(primaryDesc.Subtitles, preferredSubIdx, preferredSubLang, preferredSubDisabled); wantSub != nil {
 		matchedSub, found := matchSemanticSubtitle(altDesc.Subtitles, *wantSub, client)
 		if !found {
 			return nil, nil, "preferred_subtitle_missing", false
@@ -995,7 +1156,7 @@ func isBitrateTag(tok string) bool {
 
 func normalizeLanguage(lang string) string {
 	s := strings.ToLower(strings.TrimSpace(lang))
-	if s == "" || s == "und" || s == "unknown" || s == "zxx" || s == "mul" {
+	if s == "" || s == "und" || s == "unknown" || s == "zxx" || s == "mul" || s == "off" || s == "none" {
 		return ""
 	}
 	if head, _, ok := strings.Cut(s, "-"); ok {
@@ -1005,25 +1166,25 @@ func normalizeLanguage(lang string) string {
 		s = head
 	}
 	switch s {
-	case "en", "eng":
+	case "en", "eng", "english":
 		return "eng"
-	case "ja", "jp", "jpn":
+	case "ja", "jp", "jpn", "japanese":
 		return "jpn"
-	case "zh", "zho", "chi", "cmn", "yue":
+	case "zh", "zho", "chi", "cmn", "yue", "chs", "cht", "chinese":
 		return "zho"
-	case "fr", "fra", "fre":
+	case "fr", "fra", "fre", "french":
 		return "fra"
-	case "de", "deu", "ger":
+	case "de", "deu", "ger", "german":
 		return "deu"
-	case "es", "spa":
+	case "es", "spa", "spanish":
 		return "spa"
-	case "ko", "kor":
+	case "ko", "kr", "kor", "korean":
 		return "kor"
-	case "it", "ita":
+	case "it", "ita", "italian":
 		return "ita"
-	case "pt", "por":
+	case "pt", "por", "portuguese":
 		return "por"
-	case "ru", "rus":
+	case "ru", "rus", "russian":
 		return "rus"
 	default:
 		return s
@@ -1379,6 +1540,23 @@ func BuildTicketClaims(
 		claims.MaxVideoHeight = plan.TargetHeight
 		claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
 	}
+	return claims
+}
+
+// BuildDownloadClaims constructs stateless route-bound capability claims for
+// signed original-file downloads so protocol edges do not duplicate route/ETag assembly.
+func BuildDownloadClaims(principal identity.Principal, detailLibraryID int64, asset catalog.MediaAsset) ticket.Claims {
+	claims := ticket.Claims{
+		UserID:        principal.User.ID,
+		SessionID:     principal.SessionID,
+		AssetID:       asset.ID,
+		MediaRevision: asset.MediaRevision,
+		PolicyVersion: principal.User.PolicyVersion,
+		AuthGen:       principal.User.AuthGen,
+		AllowDirect:   true,
+		AllowDownload: true,
+	}
+	populateAssetRouteClaims(&claims, detailLibraryID, asset)
 	return claims
 }
 

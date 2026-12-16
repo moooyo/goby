@@ -4,7 +4,13 @@ import type { PlayerControllerDeps, TimerHandle } from './playerState.ts';
 import { BUFFERING_DEBOUNCE_MS, HEARTBEAT_INTERVAL_MS } from './types.ts';
 
 const SEEKED_PROGRESS_DEBOUNCE_MS = 350;
-const BIF_PREFETCH_DELAY_MS = 250;
+export const BIF_PREFETCH_MIN_BUFFER_SEC = 15;
+export const BIF_PREFETCH_POLL_MS = 1_000;
+
+export interface BifBufferState {
+  readonly aheadSec: number;
+  readonly remainingSec: number;
+}
 
 /**
  * Manages playback progress heartbeats, debounced seek/pause/presentation
@@ -174,6 +180,10 @@ export class ProgressReporter {
     getCurrentMediaEpoch: () => number,
     onBifReady: () => void,
   ): void {
+    if (this.bifPrefetchTimer !== null) {
+      this.deps.clearTimeout(this.bifPrefetchTimer);
+      this.bifPrefetchTimer = null;
+    }
     if (!session || !session.asset_id || !session.ticket) return;
     const key = `${session.asset_id}:${session.media_revision}`;
     if (this.bifFetchKey === key) return;
@@ -212,13 +222,40 @@ export class ProgressReporter {
   scheduleBifPrefetch(
     hasSession: boolean,
     onPrefetch: () => void,
+    getBufferState?: () => BifBufferState | null,
   ): void {
     if (!hasSession || this.bifFetchKey !== '') return;
-    if (this.bifPrefetchTimer !== null) return;
-    this.bifPrefetchTimer = this.deps.setTimeout(() => {
-      this.bifPrefetchTimer = null;
+
+    const readyToPrefetch = (): boolean => {
+      const buf = getBufferState?.() ?? null;
+      if (!buf) return false;
+      const requiredSec =
+        buf.remainingSec > 0 && Number.isFinite(buf.remainingSec)
+          ? Math.min(BIF_PREFETCH_MIN_BUFFER_SEC, Math.max(0, buf.remainingSec - 1))
+          : BIF_PREFETCH_MIN_BUFFER_SEC;
+      return buf.aheadSec >= requiredSec;
+    };
+
+    if (readyToPrefetch()) {
+      if (this.bifPrefetchTimer !== null) {
+        this.deps.clearTimeout(this.bifPrefetchTimer);
+        this.bifPrefetchTimer = null;
+      }
       onPrefetch();
-    }, BIF_PREFETCH_DELAY_MS);
+      return;
+    }
+
+    if (this.bifPrefetchTimer !== null) return;
+    const poll = () => {
+      this.bifPrefetchTimer = null;
+      if (this.bifFetchKey !== '') return;
+      if (!getBufferState || readyToPrefetch()) {
+        onPrefetch();
+        return;
+      }
+      this.bifPrefetchTimer = this.deps.setTimeout(poll, BIF_PREFETCH_POLL_MS);
+    };
+    this.bifPrefetchTimer = this.deps.setTimeout(poll, BIF_PREFETCH_POLL_MS);
   }
 
   disposeBifCache(): void {

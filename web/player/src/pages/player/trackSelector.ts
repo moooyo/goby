@@ -70,19 +70,54 @@ export class TrackSelector {
     return idx;
   }
 
-  resolveNegotiationSubtitleParams(
-    selectedSubIdx: number,
-    preferredSubLang: string,
-  ): { preferredSubIdx: number | undefined; requireSubtitle: boolean } {
+  resolveNegotiationTrackHints(params: {
+    target: PlayerMediaTarget;
+    state: PlayerState;
+    prefs: UserPlaybackPrefs;
+  }): {
+    preferredSubIdx: number | undefined;
+    requireSubtitle: boolean;
+    preferredAudioLang: string | undefined;
+    preferredSubLang: string | undefined;
+    preferredSubDisabled: boolean | undefined;
+  } {
+    const { target, state, prefs } = params;
     const preferredSubIdx = resolveRequestedSubIdx({
-      selectedSubIdx,
+      selectedSubIdx: state.selectedSubIdx,
       subPreferenceTouched: this.subPreferenceTouched,
-      preferredSubLang,
+      preferredSubLang: prefs.preferred_sub_lang,
     });
+    const requireSubtitle =
+      this.userSubTouched && preferredSubIdx !== undefined && preferredSubIdx >= 0;
+
+    const knownSeriesId = state.item?.series_id ?? target.seriesId;
+    const remembered = this.deps.loadTrackMemory(target.itemId, knownSeriesId);
+
+    const preferredAudioLang =
+      state.negotiatedAudioIdx === undefined
+        ? remembered?.audio?.language?.trim() || prefs.preferred_audio_lang.trim() || undefined
+        : undefined;
+
+    let preferredSubLang: string | undefined;
+    let preferredSubDisabled: boolean | undefined;
+    if (preferredSubIdx === undefined) {
+      if (
+        remembered?.subtitle?.off === true ||
+        prefs.preferred_sub_lang.trim().toLowerCase() === 'off'
+      ) {
+        preferredSubDisabled = true;
+      } else {
+        preferredSubLang =
+          remembered?.subtitle?.language?.trim() || prefs.preferred_sub_lang.trim() || undefined;
+      }
+    }
+
     return {
       preferredSubIdx,
-      requireSubtitle:
-        this.userSubTouched && preferredSubIdx !== undefined && preferredSubIdx >= 0,
+      requireSubtitle,
+      preferredAudioLang,
+      preferredSubLang,
+      preferredSubDisabled,
     };
   }
 
@@ -291,7 +326,7 @@ export class TrackSelector {
 
     if (!this.prefTracksApplied) {
       this.prefTracksApplied = true;
-      const knownSeriesId = state.item?.series_id;
+      const knownSeriesId = state.item?.series_id ?? target.seriesId;
       if (knownSeriesId) {
         this.seriesMemoryApplied = true;
       }

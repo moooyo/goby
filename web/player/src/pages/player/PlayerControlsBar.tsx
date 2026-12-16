@@ -9,47 +9,58 @@ import type { DownloadMeter } from '../../lib/downloadMeter.ts';
 import { computeBufferAheadSec } from '../../lib/playerStats.ts';
 import type { PlaybackClock } from './playbackClock.ts';
 import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
-import { blurOnPointerClick, type ScrubPreviewState } from './types.ts';
+import { blurOnPointerClick } from './types.ts';
+import { useScrubPreview } from './useScrubPreview.ts';
 
 interface PlayerScrubberProps {
-  scrubberTrackRef: RefObject<HTMLDivElement | null>;
+  resetScrubRef: RefObject<() => void>;
   videoRef?: RefObject<HTMLVideoElement | null>;
   playbackClock: PlaybackClock;
-  scrubbingMs: number | null;
   isChromeHidden: boolean;
   durationMs: number;
   sessionDurationMs?: number;
   prerollMs: number;
   effectiveDurationMs: number;
-  scrubPreview: ScrubPreviewState | null;
   chapters: readonly PlaybackMarker[];
-  onScrubTrackPointerMove: (clientX: number) => void;
-  onScrubTrackPointerLeave: () => void;
-  onScrubPointerDown: (currentMs: number) => void;
-  onScrubPointerEnd: () => void;
-  onScrubBlur: () => void;
-  onScrubChange: (nextMs: number) => void;
+  seekToMs: (targetMs: number) => void;
+  onScrubbingChange: (scrubbing: boolean) => void;
 }
 
 const PlayerScrubber = memo(function PlayerScrubber({
-  scrubberTrackRef,
+  resetScrubRef,
   videoRef,
   playbackClock,
-  scrubbingMs,
   isChromeHidden,
   durationMs,
   sessionDurationMs,
   prerollMs,
   effectiveDurationMs,
-  scrubPreview,
   chapters,
-  onScrubTrackPointerMove,
-  onScrubTrackPointerLeave,
-  onScrubPointerDown,
-  onScrubPointerEnd,
-  onScrubBlur,
-  onScrubChange,
+  seekToMs,
+  onScrubbingChange,
 }: PlayerScrubberProps) {
+  const controller = usePlayerController();
+  const bifReadyNonce = usePlayerSelector((s) => s.bifReadyNonce);
+  const {
+    scrubberTrackRef,
+    scrubPreview,
+    scrubbingMs,
+    handleTrackPointerMove,
+    handleTrackPointerLeave,
+    handlePointerDown,
+    handlePointerEnd,
+    commitActiveScrub,
+    handleScrubChange,
+  } = useScrubPreview({
+    controller,
+    chapters,
+    effectiveDurationMs,
+    bifReadyNonce,
+    resetScrubRef,
+    seekToMs,
+    onScrubbingChange,
+  });
+
   const [clockPositionMs, setClockPositionMs] = useState<number>(() => playbackClock.getPositionMs());
   const [bufferedPct, setBufferedPct] = useState<number>(0);
   const [showRemaining, setShowRemaining] = useState<boolean>(false);
@@ -92,10 +103,10 @@ const PlayerScrubber = memo(function PlayerScrubber({
   const totalMs = durationMs || sessionDurationMs || 0;
   const remainingMs = Math.max(0, totalMs - displayedPositionMs);
 
-  // Clamp hover preview dynamically against track width so narrow viewports never clip it.
+  // Clamp hover preview dynamically against cached track width (zero synchronous layout reads).
   let previewLeftPct = scrubPreview ? scrubPreview.ratio * 100 : 50;
   if (scrubPreview) {
-    const trackW = scrubberTrackRef.current?.clientWidth ?? 0;
+    const trackW = scrubPreview.trackWidth;
     const halfPreviewPct = trackW > 0 ? Math.min(45, (96 / trackW) * 100) : 10;
     previewLeftPct = Math.max(halfPreviewPct, Math.min(100 - halfPreviewPct, previewLeftPct));
   }
@@ -106,9 +117,9 @@ const PlayerScrubber = memo(function PlayerScrubber({
       <div
         className="player-scrubber__track"
         ref={scrubberTrackRef}
-        onPointerEnter={(e) => onScrubTrackPointerMove(e.clientX)}
-        onPointerMove={(e) => onScrubTrackPointerMove(e.clientX)}
-        onPointerLeave={onScrubTrackPointerLeave}
+        onPointerEnter={(e) => handleTrackPointerMove(e.clientX)}
+        onPointerMove={(e) => handleTrackPointerMove(e.clientX)}
+        onPointerLeave={handleTrackPointerLeave}
       >
         {bufferedPct > 0 && (
           <div className="player-scrubber__buffered" aria-hidden="true">
@@ -179,7 +190,7 @@ const PlayerScrubber = memo(function PlayerScrubber({
             } catch {
               // Ignore synthetic pointer events without active pointerId.
             }
-            onScrubPointerDown(displayedPositionMs);
+            handlePointerDown(displayedPositionMs);
           }}
           onPointerUp={(e) => {
             try {
@@ -189,11 +200,11 @@ const PlayerScrubber = memo(function PlayerScrubber({
             } catch {
               // Ignore release errors.
             }
-            onScrubPointerEnd();
+            handlePointerEnd();
           }}
-          onPointerCancel={onScrubPointerEnd}
-          onBlur={onScrubBlur}
-          onChange={(e) => onScrubChange(Number(e.target.value))}
+          onPointerCancel={handlePointerEnd}
+          onBlur={commitActiveScrub}
+          onChange={(e) => handleScrubChange(Number(e.target.value))}
         />
       </div>
       <button
@@ -244,14 +255,12 @@ function BufferStatus({
 }
 
 export interface PlayerControlsBarProps {
-  scrubberTrackRef: RefObject<HTMLDivElement | null>;
+  resetScrubRef: RefObject<() => void>;
   subTuneAnchorRef: RefObject<HTMLDivElement | null>;
   videoRef?: RefObject<HTMLVideoElement | null>;
-  scrubbingMs: number | null;
   isChromeHidden: boolean;
   isFullscreen?: boolean;
   effectiveDurationMs: number;
-  scrubPreview: ScrubPreviewState | null;
   chapters: readonly PlaybackMarker[];
   activeChapter: PlaybackMarker | null;
   qualityOptions: readonly QualityOption[];
@@ -269,12 +278,7 @@ export interface PlayerControlsBarProps {
   onHoverChange: (hovering: boolean) => void;
   onFocusChange: (focused: boolean) => void;
   onWakeChrome: () => void;
-  onScrubTrackPointerMove: (clientX: number) => void;
-  onScrubTrackPointerLeave: () => void;
-  onScrubPointerDown: (currentMs: number) => void;
-  onScrubPointerEnd: () => void;
-  onScrubBlur: () => void;
-  onScrubChange: (nextMs: number) => void;
+  onScrubbingChange: (scrubbing: boolean) => void;
   onTogglePlayPause: () => void;
   onSeekByMs: (deltaMs: number) => void;
   onToggleMute: () => void;
@@ -296,14 +300,12 @@ export interface PlayerControlsBarProps {
 }
 
 export const PlayerControlsBar = memo(function PlayerControlsBar({
-  scrubberTrackRef,
+  resetScrubRef,
   subTuneAnchorRef,
   videoRef,
-  scrubbingMs,
   isChromeHidden,
   isFullscreen = false,
   effectiveDurationMs,
-  scrubPreview,
   chapters,
   activeChapter,
   qualityOptions,
@@ -321,12 +323,7 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
   onHoverChange,
   onFocusChange,
   onWakeChrome,
-  onScrubTrackPointerMove,
-  onScrubTrackPointerLeave,
-  onScrubPointerDown,
-  onScrubPointerEnd,
-  onScrubBlur,
-  onScrubChange,
+  onScrubbingChange,
   onTogglePlayPause,
   onSeekByMs,
   onToggleMute,
@@ -391,23 +388,17 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
     >
       {!isChromeHidden && session && <BufferStatus videoRef={videoRef} meter={meter} buffering={buffering} />}
       <PlayerScrubber
-        scrubberTrackRef={scrubberTrackRef}
+        resetScrubRef={resetScrubRef}
         videoRef={videoRef}
         playbackClock={playbackClock}
-        scrubbingMs={scrubbingMs}
         isChromeHidden={isChromeHidden}
         durationMs={durationMs}
         sessionDurationMs={session?.duration_ms}
         prerollMs={(session?.native_stream?.preroll_ms ?? 0) - (session?.part_offset_ms ?? 0)}
         effectiveDurationMs={effectiveDurationMs}
-        scrubPreview={scrubPreview}
         chapters={chapters}
-        onScrubTrackPointerMove={onScrubTrackPointerMove}
-        onScrubTrackPointerLeave={onScrubTrackPointerLeave}
-        onScrubPointerDown={onScrubPointerDown}
-        onScrubPointerEnd={onScrubPointerEnd}
-        onScrubBlur={onScrubBlur}
-        onScrubChange={onScrubChange}
+        seekToMs={onSelectChapter}
+        onScrubbingChange={onScrubbingChange}
       />
 
       <div

@@ -422,6 +422,9 @@ export interface PlaybackSessionRequest {
   asset_id?: number;
   preferred_audio_idx?: number;
   preferred_sub_idx?: number;
+  preferred_audio_lang?: string;
+  preferred_sub_lang?: string;
+  preferred_sub_disabled?: boolean;
   start_position_ms?: number;
   force_transcode?: boolean;
   client: PlaybackClientCapability;

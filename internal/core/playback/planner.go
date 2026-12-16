@@ -161,12 +161,15 @@ type SubtitleStream struct {
 
 // PlanRequest specifies user preferences and constraints for planning playback.
 type PlanRequest struct {
-	Asset             AssetDescriptor
-	Client            ClientCapability
-	PreferredAudioIdx *int
-	PreferredSubIdx   *int
-	UserMaxBitrateBPS int64
-	AllowTranscode    bool
+	Asset                AssetDescriptor
+	Client               ClientCapability
+	PreferredAudioIdx    *int
+	PreferredSubIdx      *int
+	PreferredAudioLang   string
+	PreferredSubLang     string
+	PreferredSubDisabled bool
+	UserMaxBitrateBPS    int64
+	AllowTranscode       bool
 	// ServerVideoCodecs optionally restricts Tier 3 target video codecs to encoders
 	// available on the transcode host (e.g. ["av1"] on free-codec Linux builds).
 	// When empty, all standard target codecs ("hevc", "h264", "av1") are allowed.
@@ -366,11 +369,11 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	effectiveBitrate := minPositive(client.MaxBitrateBPS, req.UserMaxBitrateBPS)
 
 	// 1. Select audio and subtitle tracks.
-	audio := pickAudio(asset.AudioStreams, req.PreferredAudioIdx)
+	audio := pickAudioWithLang(asset.AudioStreams, req.PreferredAudioIdx, req.PreferredAudioLang)
 	if audio != nil {
 		plan.SelectedAudioIdx = audio.Index
 	}
-	sub := pickSubtitle(asset.Subtitles, req.PreferredSubIdx)
+	sub := pickSubtitleWithLang(asset.Subtitles, req.PreferredSubIdx, req.PreferredSubLang, req.PreferredSubDisabled)
 	if sub != nil {
 		plan.SelectedSubIdx = sub.Index
 		plan.SubtitleDelivery = negotiateSubtitle(*sub, client)
@@ -646,6 +649,10 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 }
 
 func pickAudio(streams []AudioStream, preferred *int) *AudioStream {
+	return pickAudioWithLang(streams, preferred, "")
+}
+
+func pickAudioWithLang(streams []AudioStream, preferred *int, preferredLang string) *AudioStream {
 	if len(streams) == 0 {
 		return nil
 	}
@@ -654,6 +661,23 @@ func pickAudio(streams []AudioStream, preferred *int) *AudioStream {
 			if streams[i].Index == *preferred {
 				return &streams[i]
 			}
+		}
+	}
+	if wantLang := normalizeLanguage(preferredLang); wantLang != "" {
+		var fallback *AudioStream
+		for i := range streams {
+			if normalizeLanguage(streams[i].Language) != wantLang {
+				continue
+			}
+			if !isCommentaryTitle(streams[i].Title) {
+				return &streams[i]
+			}
+			if fallback == nil {
+				fallback = &streams[i]
+			}
+		}
+		if fallback != nil {
+			return fallback
 		}
 	}
 	for i := range streams {
@@ -665,15 +689,47 @@ func pickAudio(streams []AudioStream, preferred *int) *AudioStream {
 }
 
 func pickSubtitle(streams []SubtitleStream, preferred *int) *SubtitleStream {
-	if len(streams) == 0 || preferred == nil || *preferred < 0 {
+	return pickSubtitleWithLang(streams, preferred, "", false)
+}
+
+func pickSubtitleWithLang(streams []SubtitleStream, preferred *int, preferredLang string, disabled bool) *SubtitleStream {
+	if len(streams) == 0 {
 		return nil
 	}
+	if preferred != nil {
+		if *preferred < 0 {
+			return nil
+		}
+		for i := range streams {
+			if streams[i].Index == *preferred {
+				return &streams[i]
+			}
+		}
+		return nil
+	}
+	if disabled {
+		return nil
+	}
+	if raw := strings.ToLower(strings.TrimSpace(preferredLang)); raw == "" || raw == "off" || raw == "none" {
+		return nil
+	}
+	wantLang := normalizeLanguage(preferredLang)
+	if wantLang == "" {
+		return nil
+	}
+	var forcedFallback *SubtitleStream
 	for i := range streams {
-		if streams[i].Index == *preferred {
+		if normalizeLanguage(streams[i].Language) != wantLang {
+			continue
+		}
+		if !streams[i].IsForced {
 			return &streams[i]
 		}
+		if forcedFallback == nil {
+			forcedFallback = &streams[i]
+		}
 	}
-	return nil
+	return forcedFallback
 }
 
 // planZeroTranscodePassthrough performs a best-effort Tier 0 / Tier 1 plan when
@@ -709,7 +765,7 @@ func planZeroTranscodePassthrough(
 
 	// Keep external client-rendered subtitles; drop burn-in rather than failing
 	// unless the caller marked the subtitle as strictly required.
-	if sub := pickSubtitle(asset.Subtitles, req.PreferredSubIdx); sub != nil {
+	if sub := pickSubtitleWithLang(asset.Subtitles, req.PreferredSubIdx, req.PreferredSubLang, req.PreferredSubDisabled); sub != nil {
 		deliv := negotiateSubtitle(*sub, client)
 		if deliv == SubtitleBurnIn {
 			if req.RequireSubtitle {
@@ -741,7 +797,7 @@ func planZeroTranscodePassthrough(
 
 	// Tier 0: Direct Play candidate.
 	if canDirectPlayForRequest(req, asset, client) && isDirectVideoZeroTranscodePlayable(video, client, req.UserMaxBitrateBPS, asset.BitrateBPS) {
-		audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, client, false, func(a *AudioStream) bool {
+		audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, req.PreferredAudioLang, client, false, func(a *AudioStream) bool {
 			return directPlayContainerComboOK(asset, video, a, client)
 		})
 		if ok && (len(asset.AudioStreams) > 0 || directPlayContainerComboOK(asset, video, nil, client)) {
@@ -755,7 +811,7 @@ func planZeroTranscodePassthrough(
 
 	// Tier 1: Pure-Go Zero-Transcode CMAF Remux.
 	if allowDirectStream(client) && isCMAFIndexable(asset.Container) && isCMAFVideoCodec(video) && isOutputVideoZeroTranscodePlayable(video, client, req.UserMaxBitrateBPS, asset.BitrateBPS) {
-		audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, client, true, func(a *AudioStream) bool {
+		audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, req.PreferredAudioLang, client, true, func(a *AudioStream) bool {
 			return isCMAFAudioCodec(a)
 		})
 		if ok {
@@ -765,7 +821,7 @@ func planZeroTranscodePassthrough(
 			fillAudioMeta(&plan, audio, TrackActionCopy)
 			return plan, true
 		}
-		if wasmAudio, wasmOK := pickZeroTranscodeWasmAudio(asset.AudioStreams, req.PreferredAudioIdx, client); wasmOK {
+		if wasmAudio, wasmOK := pickZeroTranscodeWasmAudio(asset.AudioStreams, req.PreferredAudioIdx, req.PreferredAudioLang, client); wasmOK {
 			plan.Tier = TierCMAFRemux
 			plan.ProfileHash = "cmaf-remux"
 			plan.ClientWasmAudio = true
@@ -829,6 +885,7 @@ func isVideoZeroTranscodePlayableWith(
 func pickZeroTranscodeAudio(
 	streams []AudioStream,
 	preferred *int,
+	preferredLang string,
 	client ClientCapability,
 	forOutput bool,
 	deliveryOK func(*AudioStream) bool,
@@ -850,9 +907,22 @@ func pickZeroTranscodeAudio(
 		return a, true
 	}
 
-	// Pass 1: prefer a track that satisfies both codec and MaxAudioChannels (default track first).
+	wantLang := normalizeLanguage(preferredLang)
+	betterAudio := func(cand, cur *AudioStream) bool {
+		if cur == nil {
+			return true
+		}
+		candLangMatch := wantLang != "" && normalizeLanguage(cand.Language) == wantLang
+		curLangMatch := wantLang != "" && normalizeLanguage(cur.Language) == wantLang
+		if candLangMatch != curLangMatch {
+			return candLangMatch
+		}
+		return cand.IsDefault && !cur.IsDefault
+	}
+
+	// Pass 1: prefer a track that satisfies both codec and MaxAudioChannels (language/default first).
 	var bestStrict *AudioStream
-	// Pass 2: fallback to any codec-compatible track the client can downmix (default track first).
+	// Pass 2: fallback to any codec-compatible track the client can downmix (language/default first).
 	var bestRelaxed *AudioStream
 	for i := range streams {
 		a := &streams[i]
@@ -860,10 +930,10 @@ func pickZeroTranscodeAudio(
 			continue
 		}
 		if strictCompat(a, client) {
-			if bestStrict == nil || (a.IsDefault && !bestStrict.IsDefault) {
+			if betterAudio(a, bestStrict) {
 				bestStrict = a
 			}
-		} else if bestRelaxed == nil || (a.IsDefault && !bestRelaxed.IsDefault) {
+		} else if betterAudio(a, bestRelaxed) {
 			bestRelaxed = a
 		}
 	}
@@ -912,7 +982,7 @@ func clampWasmAudioChannels(srcCh int, c ClientCapability) int {
 	return ch
 }
 
-func pickZeroTranscodeWasmAudio(streams []AudioStream, preferred *int, client ClientCapability) (*AudioStream, bool) {
+func pickZeroTranscodeWasmAudio(streams []AudioStream, preferred *int, preferredLang string, client ClientCapability) (*AudioStream, bool) {
 	if len(streams) == 0 || len(client.ClientWasmAudioCodecs) == 0 {
 		return nil, false
 	}
@@ -923,13 +993,26 @@ func pickZeroTranscodeWasmAudio(streams []AudioStream, preferred *int, client Cl
 		}
 		return nil, false
 	}
+	wantLang := normalizeLanguage(preferredLang)
 	var best *AudioStream
 	for i := range streams {
 		a := &streams[i]
 		if !clientSupportsWasmAudioCodec(client, a.Codec) || !isRawAudioWasmCodec(a) {
 			continue
 		}
-		if best == nil || (a.IsDefault && !best.IsDefault) {
+		if best == nil {
+			best = a
+			continue
+		}
+		aLang := wantLang != "" && normalizeLanguage(a.Language) == wantLang
+		bLang := wantLang != "" && normalizeLanguage(best.Language) == wantLang
+		if aLang != bLang {
+			if aLang {
+				best = a
+			}
+			continue
+		}
+		if a.IsDefault && !best.IsDefault {
 			best = a
 		}
 	}

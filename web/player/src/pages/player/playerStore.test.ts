@@ -1247,9 +1247,12 @@ test('PlayerController preserves BIF fetch across same-asset renegotiation and r
   controller.loadMedia({ itemId: 101, restart: false });
   await flushMicrotasks();
 
-  // Schedule BIF prefetch after loadeddata; fires after 250ms.
+  // Schedule BIF prefetch without mounted video; deferred past BIF_PREFETCH_POLL_MS (1000ms), not 250ms.
   controller.scheduleBifPrefetch();
   clock.advance(250);
+  await flushMicrotasks();
+  assert.equal(fetchedUrls.length, 0);
+  clock.advance(750);
   await flushMicrotasks();
   assert.equal(fetchedUrls.length, 1);
 
@@ -1271,6 +1274,134 @@ test('PlayerController preserves BIF fetch across same-asset renegotiation and r
   assert.equal(fetchedUrls.length, 2);
 
   controller.dispose();
+});
+
+test('PlayerController defers BIF prefetch until >=15s buffered and fetches immediately on scrubber interaction', async () => {
+  const fetchedUrls: string[] = [];
+  let bufferedEndSec = 4;
+  const listeners = new Map<string, Set<() => void>>();
+  const fakeVideo = {
+    currentTime: 0,
+    duration: 3600,
+    paused: false,
+    ended: false,
+    playbackRate: 1,
+    volume: 1,
+    muted: false,
+    videoHeight: 1080,
+    buffered: {
+      get length() {
+        return 1;
+      },
+      start: () => 0,
+      end: () => bufferedEndSec,
+    },
+    addEventListener(ev: string, fn: () => void) {
+      let set = listeners.get(ev);
+      if (!set) {
+        set = new Set();
+        listeners.set(ev, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(ev: string, fn: () => void) {
+      listeners.get(ev)?.delete(fn);
+    },
+    canPlayType: () => '',
+  } as unknown as HTMLVideoElement;
+
+  const harness = createHarness({
+    depsOverrides: {
+      fetchFn: (async (input: RequestInfo | URL) => {
+        fetchedUrls.push(String(input));
+        return new Response(new Uint8Array(0), { status: 404 });
+      }) as typeof fetch,
+    },
+  });
+  const { controller, clock } = harness;
+  controller.mountVideo(fakeVideo, { pipSupported: false });
+  controller.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+
+  // At 4s buffered (< 15s cushion), loadeddata + timer polls must NOT download BIF yet.
+  for (const fn of listeners.get('loadeddata') ?? []) fn();
+  clock.advance(5_000);
+  await flushMicrotasks();
+  assert.equal(fetchedUrls.length, 0);
+
+  // Once buffer cushion reaches >= 15s, progress triggers BIF prefetch cleanly.
+  bufferedEndSec = 16;
+  for (const fn of listeners.get('progress') ?? []) fn();
+  await flushMicrotasks();
+  assert.equal(fetchedUrls.length, 1);
+
+  // On a new media load with < 15s buffered, explicit ensureBifLoaded() (hover/seek) fetches immediately.
+  bufferedEndSec = 2;
+  controller.loadMedia({ itemId: 102, restart: false });
+  await flushMicrotasks();
+  for (const fn of listeners.get('loadeddata') ?? []) fn();
+  clock.advance(2_000);
+  await flushMicrotasks();
+  assert.equal(fetchedUrls.length, 1);
+
+  controller.ensureBifLoaded();
+  await flushMicrotasks();
+  assert.equal(fetchedUrls.length, 2);
+
+  controller.dispose();
+});
+
+test('PlayerController sends preferred and series-remembered language hints on the initial 1-RTT session request', async () => {
+  const seenRequests: PlaybackSessionRequest[] = [];
+  const harness = createHarness({
+    prefs: {
+      ...DEFAULT_USER_PREFS,
+      preferred_audio_lang: 'eng',
+      preferred_sub_lang: 'spa',
+    },
+    apiOverrides: {
+      getItem: async (id) => makeItemDetail({ id, series_id: 77 }),
+      startPlaybackSession: async (req) => {
+        seenRequests.push(req);
+        return makeSession({
+          item_id: req.item_id,
+          selected_audio_idx: req.preferred_audio_lang === 'jpn' ? 2 : 1,
+          selected_sub_idx: req.preferred_sub_lang === 'zho' ? 4 : -1,
+          audio_tracks: [
+            { index: 1, codec: 'aac', channels: 2, language: 'eng', is_default: true },
+            { index: 2, codec: 'aac', channels: 2, language: 'jpn', is_default: false },
+          ],
+          subtitle_tracks: [
+            { index: 3, codec: 'vtt', language: 'spa', is_default: false, is_forced: false, is_external: true, url: '/media/v1/blobs/s3' },
+            { index: 4, codec: 'vtt', language: 'zho', is_default: false, is_forced: false, is_external: true, url: '/media/v1/blobs/s4' },
+          ],
+        });
+      },
+    },
+    depsOverrides: {
+      loadTrackMemory: (_itemId, seriesId) =>
+        seriesId === 77
+          ? {
+              audio: { language: 'jpn' },
+              subtitle: { off: false, language: 'zho' },
+              updatedAt: 1,
+            }
+          : null,
+    },
+  });
+
+  // Seed seriesId from QueryCache -> remembered series language hints are sent on RTT #1 with ZERO renegotiation!
+  harness.controller.loadMedia({ itemId: 202, seriesId: 77, restart: false });
+  await flushMicrotasks();
+
+  assert.equal(seenRequests.length, 1);
+  assert.equal(seenRequests[0]!.preferred_audio_lang, 'jpn');
+  assert.equal(seenRequests[0]!.preferred_sub_lang, 'zho');
+  assert.equal(seenRequests[0]!.preferred_sub_disabled, undefined);
+  assert.equal(harness.controller.getSnapshot().selectedAudioIdx, 2);
+  assert.equal(harness.controller.getSnapshot().selectedSubIdx, 4);
+
+  harness.controller.dispose();
 });
 
 

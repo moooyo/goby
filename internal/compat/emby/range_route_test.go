@@ -16,7 +16,7 @@ func BenchmarkCanonicalMediaRoute(b *testing.B) {
 		if r.URL.Path != "/emby/videos/00000000000000000000000000000001/stream" || r.URL.RawQuery != original.RawQuery || r.Header.Get("Range") != "bytes=4096-65535" {
 			b.Fatal("bad routing")
 		}
-	}), nil)
+	}))
 	b.ReportAllocs()
 	for b.Loop() {
 		h.ServeHTTP(nil, req)

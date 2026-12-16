@@ -7,7 +7,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/core/playback"
 )
 
 // ItemDownloadResponse returns a short-lived signed attachment download URL
@@ -70,27 +70,7 @@ func (h *Handler) handleItemDownload(w http.ResponseWriter, r *http.Request, pri
 	}
 
 	ttl := h.ticketTTL
-	libID := asset.LibraryID
-	if libID <= 0 {
-		libID = detail.LibraryID
-	}
-	claims := ticket.Claims{
-		UserID:        principal.User.ID,
-		SessionID:     principal.SessionID,
-		AssetID:       asset.ID,
-		LibraryID:     libID,
-		RelPath:       asset.RelPath,
-		FileSize:      asset.FileSize,
-		Container:     asset.Container,
-		MediaRevision: asset.MediaRevision,
-		PolicyVersion: principal.User.PolicyVersion,
-		AuthGen:       principal.User.AuthGen,
-		AllowDirect:   true,
-		AllowDownload: true,
-	}
-	if asset.ID > 0 && asset.MediaRevision > 0 && asset.FileSize > 0 {
-		claims.ETag = ticket.DirectETag(asset.ID, asset.MediaRevision, asset.FileSize)
-	}
+	claims := playback.BuildDownloadClaims(principal, detail.LibraryID, asset)
 	downloadURL, err := h.mediaPlane.SignedDownloadURL(asset.ID, claims, ttl)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to sign download URL")

@@ -49,20 +49,23 @@ type CapabilitiesResponse struct {
 
 // CreatePlaybackSessionRequest is the 1-RTT playback bootstrap request.
 type CreatePlaybackSessionRequest struct {
-	TrackSourceAssetID int64            `json:"track_source_asset_id,omitempty"`
-	RequireSubtitle    bool             `json:"require_subtitle,omitempty"`
-	Selection          string           `json:"selection,omitempty"`
-	PlaybackID         string           `json:"playback_id,omitempty"`
-	CreateOpID         string           `json:"create_op_id,omitempty"`
-	IntentRevision     int64            `json:"intent_revision,omitempty"`
-	ItemID             int64            `json:"item_id"`
-	VersionID          int64            `json:"version_id,omitempty"`
-	AssetID            int64            `json:"asset_id,omitempty"`
-	PreferredAudioIdx  *int             `json:"preferred_audio_idx,omitempty"`
-	PreferredSubIdx    *int             `json:"preferred_sub_idx,omitempty"`
-	StartPositionMS    *int64           `json:"start_position_ms,omitempty"`
-	ForceTranscode     bool                      `json:"force_transcode,omitempty"`
-	Client             playback.ClientCapability `json:"client"`
+	TrackSourceAssetID   int64                     `json:"track_source_asset_id,omitempty"`
+	RequireSubtitle      bool                      `json:"require_subtitle,omitempty"`
+	Selection            string                    `json:"selection,omitempty"`
+	PlaybackID           string                    `json:"playback_id,omitempty"`
+	CreateOpID           string                    `json:"create_op_id,omitempty"`
+	IntentRevision       int64                     `json:"intent_revision,omitempty"`
+	ItemID               int64                     `json:"item_id"`
+	VersionID            int64                     `json:"version_id,omitempty"`
+	AssetID              int64                     `json:"asset_id,omitempty"`
+	PreferredAudioIdx    *int                      `json:"preferred_audio_idx,omitempty"`
+	PreferredSubIdx      *int                      `json:"preferred_sub_idx,omitempty"`
+	PreferredAudioLang   string                    `json:"preferred_audio_lang,omitempty"`
+	PreferredSubLang     string                    `json:"preferred_sub_lang,omitempty"`
+	PreferredSubDisabled bool                      `json:"preferred_sub_disabled,omitempty"`
+	StartPositionMS      *int64                    `json:"start_position_ms,omitempty"`
+	ForceTranscode       bool                      `json:"force_transcode,omitempty"`
+	Client               playback.ClientCapability `json:"client"`
 }
 
 // AudioTrackDTO describes a selectable audio stream in a playback session.
@@ -343,21 +346,26 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		req.Client.PreferParallelBuffering = false
 	}
 	planned, err := h.playbackFacade.PlanSingle(r.Context(), playback.SingleSessionRequest{
-		TrackSourceAssetID: req.TrackSourceAssetID,
-		StartPositionMS:    req.StartPositionMS,
-		IntentRevision:     max(1, req.IntentRevision),
-		PlaybackID:         id, SelectionMode: selection, SkipConcurrencyCheck: h.playstate != nil,
-		Protocol:          "native",
-		Principal:         principal,
-		Access:            access,
-		ItemID:            req.ItemID,
-		VersionID:         req.VersionID,
-		AssetID:           req.AssetID,
-		Client:            req.Client,
-		PreferredAudioIdx: req.PreferredAudioIdx,
-		PreferredSubIdx:   req.PreferredSubIdx,
-		RequireSubtitle:   req.RequireSubtitle,
-		ForceTranscode:    req.ForceTranscode,
+		TrackSourceAssetID:   req.TrackSourceAssetID,
+		StartPositionMS:      req.StartPositionMS,
+		IntentRevision:       max(1, req.IntentRevision),
+		PlaybackID:           id,
+		SelectionMode:        selection,
+		SkipConcurrencyCheck: h.playstate != nil,
+		Protocol:             "native",
+		Principal:            principal,
+		Access:               access,
+		ItemID:               req.ItemID,
+		VersionID:            req.VersionID,
+		AssetID:              req.AssetID,
+		Client:               req.Client,
+		PreferredAudioIdx:    req.PreferredAudioIdx,
+		PreferredSubIdx:      req.PreferredSubIdx,
+		PreferredAudioLang:   req.PreferredAudioLang,
+		PreferredSubLang:     req.PreferredSubLang,
+		PreferredSubDisabled: req.PreferredSubDisabled,
+		RequireSubtitle:      req.RequireSubtitle,
+		ForceTranscode:       req.ForceTranscode,
 		AllowedPrefixFn: func(_, assetID int64, _ playback.MediaPlan) string {
 			return mediaplane.AssetPrefix(assetID)
 		},
@@ -426,30 +434,30 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
-	admission := playstate.AdmitPlaybackResult{PlaybackID: id, IntentRevision: max(1, req.IntentRevision), PlanRevision: 1}
-	if h.playstate != nil {
-		admission, err = h.playstate.AdmitPlayback(r.Context(), playstate.AdmitPlaybackRequest{
-			PlaybackID: id, Renegotiate: req.PlaybackID != "", CreateOpID: req.CreateOpID, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: detail.ID,
-			AssetID: asset.ID, LogicalDurationMS: durationMS, Tier: string(plan.Tier), PositionMS: positionMS, IntentRevision: max(1, req.IntentRevision),
-			MaxActiveSessions: principal.User.MaxActiveSessions, StrictAdmission: principal.User.MaxActiveSessions > 0, Now: now,
-		})
-		if err != nil {
-			writePlaybackInstanceError(w, err)
+	admitted, err := h.playbackFacade.AdmitPlayback(r.Context(), playback.AdmitPlaybackRequest{
+		Principal:         principal,
+		PlaybackID:        id,
+		Renegotiate:       req.PlaybackID != "",
+		CreateOpID:        req.CreateOpID,
+		ItemID:            detail.ID,
+		AssetID:           asset.ID,
+		Tier:              string(plan.Tier),
+		LogicalDurationMS: durationMS,
+		PositionMS:        positionMS,
+		IntentRevision:    max(1, req.IntentRevision),
+		Claims:            &planned.Claims,
+	})
+	if err != nil {
+		if errors.Is(err, playback.ErrTicketSignFailed) {
+			writeError(w, http.StatusInternalServerError, "ticket_sign_failed", "failed to renew media ticket")
 			return
 		}
-		if admission.PlaybackID != id {
-			if admission.AssetID != asset.ID || admission.AuthSessionID != principal.SessionID {
-				writePlaybackInstanceError(w, playstate.ErrPlaybackMismatch)
-				return
-			}
-			claims := planned.Claims
-			claims.PlaybackID = admission.PlaybackID
-			tok, _, err = h.mediaPlane.MintAssetTicket(claims, h.ticketTTL)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "ticket_sign_failed", "failed to renew media ticket")
-				return
-			}
-		}
+		writePlaybackInstanceError(w, err)
+		return
+	}
+	admission := admitted.Admission
+	if admitted.RemintedTicket != "" {
+		tok = admitted.RemintedTicket
 	}
 	streamURL := mediaplane.BuildStreamURL(asset.ID, plan, tok, 0)
 
@@ -668,20 +676,13 @@ func (h *Handler) handlePlaybackStop(w http.ResponseWriter, r *http.Request, pri
 		writeCatalogError(w, err)
 		return
 	}
-	result, err := h.playstate.StopPlayback(r.Context(), playstate.StopPlaybackRequest{
+	result, err := h.playbackFacade.StopPlayback(r.Context(), playstate.StopPlaybackRequest{
 		PlaybackID: id, TerminalOpID: req.TerminalOpID, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: req.ItemID, AssetID: req.AssetID, DeliveryTier: req.Tier,
 		PositionMS: req.PositionMS, Reason: reason, EventSeq: req.EventSeq, IntentRevision: req.IntentRevision, PlanRevision: req.PlanRevision, Presented: req.Presented, Now: h.now().UTC(),
-	})
+	}, 0)
 	if err != nil {
 		writePlaybackInstanceError(w, err)
 		return
-	}
-	if !result.Deduplicated {
-		if h.releaseSessionIntent != nil {
-			h.releaseSessionIntent(id, result.Receipt.IntentRevision)
-		} else if h.releaseSession != nil {
-			h.releaseSession(id)
-		}
 	}
 	writeJSON(w, http.StatusOK, playstateResponseFromCore(result.State))
 }

@@ -8,6 +8,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import type { RealtimeEventEnvelope, SharedRealtimeClient } from './realtimeEvents.ts';
@@ -15,7 +16,18 @@ import type { RealtimeEventEnvelope, SharedRealtimeClient } from './realtimeEven
 export type QueryKeyPart = string | number | boolean | null | undefined;
 export type QueryKey = string | readonly QueryKeyPart[];
 
+export const DEFAULT_MAX_QUERY_CACHE_ENTRIES = 256;
+
 const KEY_SEP = '\x1f';
+
+const EMPTY_SNAPSHOT: QuerySnapshot<never> = Object.freeze({
+  data: undefined,
+  hasData: false,
+  error: null,
+  updatedAt: 0,
+  invalidationVersion: 0,
+  isFetching: false,
+});
 
 export function serializeQueryKey(key: QueryKey): string {
   if (typeof key === 'string') {
@@ -63,10 +75,12 @@ interface InternalEntry<T = unknown> {
   inFlightController: AbortController | null;
   inFlightSeq: number;
   listeners: Set<() => void>;
+  snapshot: QuerySnapshot<T>;
 }
 
 export interface QueryCacheOptions {
   defaultStaleTimeMs?: number;
+  maxEntries?: number;
   now?: () => number;
 }
 
@@ -75,14 +89,53 @@ export interface FetchQueryOptions {
   force?: boolean;
 }
 
+function buildSnapshot<T>(entry: InternalEntry<T>): QuerySnapshot<T> {
+  return {
+    data: entry.data,
+    hasData: entry.hasData,
+    error: entry.error,
+    updatedAt: entry.updatedAt,
+    invalidationVersion: entry.invalidationVersion,
+    isFetching: entry.inFlight !== null,
+  };
+}
+
 export class QueryCache {
   private readonly entries = new Map<string, InternalEntry>();
   private readonly defaultStaleTimeMs: number;
+  private readonly maxEntries: number;
   private readonly now: () => number;
 
   constructor(opts: QueryCacheOptions = {}) {
     this.defaultStaleTimeMs = Math.max(0, opts.defaultStaleTimeMs ?? 0);
+    this.maxEntries =
+      opts.maxEntries !== undefined
+        ? Math.max(0, Math.floor(opts.maxEntries))
+        : DEFAULT_MAX_QUERY_CACHE_ENTRIES;
     this.now = opts.now ?? Date.now;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  private touchEntry(serializedKey: string, entry: InternalEntry): void {
+    this.entries.delete(serializedKey);
+    this.entries.set(serializedKey, entry);
+  }
+
+  private evictIfNeeded(): void {
+    if (this.maxEntries <= 0 || this.entries.size <= this.maxEntries) {
+      return;
+    }
+    for (const [key, entry] of this.entries) {
+      if (this.entries.size <= this.maxEntries) {
+        break;
+      }
+      if (entry.listeners.size === 0 && entry.inFlight === null) {
+        this.entries.delete(key);
+      }
+    }
   }
 
   private getOrCreateEntry<T>(serializedKey: string): InternalEntry<T> {
@@ -98,43 +151,40 @@ export class QueryCache {
         inFlightController: null,
         inFlightSeq: 0,
         listeners: new Set(),
+        snapshot: EMPTY_SNAPSHOT as QuerySnapshot<T>,
       };
       this.entries.set(serializedKey, entry as InternalEntry);
+      this.evictIfNeeded();
+    } else {
+      this.touchEntry(serializedKey, entry as InternalEntry);
     }
     return entry;
   }
 
-  private notify(entry: InternalEntry): void {
+  private commitAndNotify(entry: InternalEntry): void {
+    entry.snapshot = buildSnapshot(entry);
     for (const listener of entry.listeners) {
       listener();
     }
   }
 
   getSnapshot<T>(key: QueryKey): QuerySnapshot<T> {
-    const entry = this.entries.get(serializeQueryKey(key)) as InternalEntry<T> | undefined;
+    const serialized = serializeQueryKey(key);
+    const entry = this.entries.get(serialized) as InternalEntry<T> | undefined;
     if (!entry) {
-      return {
-        data: undefined,
-        hasData: false,
-        error: null,
-        updatedAt: 0,
-        invalidationVersion: 0,
-        isFetching: false,
-      };
+      return EMPTY_SNAPSHOT as QuerySnapshot<T>;
     }
-    return {
-      data: entry.data,
-      hasData: entry.hasData,
-      error: entry.error,
-      updatedAt: entry.updatedAt,
-      invalidationVersion: entry.invalidationVersion,
-      isFetching: entry.inFlight !== null,
-    };
+    return entry.snapshot;
   }
 
   getQueryData<T>(key: QueryKey): T | undefined {
-    const entry = this.entries.get(serializeQueryKey(key)) as InternalEntry<T> | undefined;
-    return entry?.hasData ? entry.data : undefined;
+    const serialized = serializeQueryKey(key);
+    const entry = this.entries.get(serialized) as InternalEntry<T> | undefined;
+    if (!entry) {
+      return undefined;
+    }
+    this.touchEntry(serialized, entry as InternalEntry);
+    return entry.hasData ? entry.data : undefined;
   }
 
   setQueryData<T>(key: QueryKey, updater: T | ((prev: T | undefined) => T | undefined)): void {
@@ -150,11 +200,15 @@ export class QueryCache {
       return;
     }
     const entry = existing ?? this.getOrCreateEntry<T>(serialized);
+    if (existing) {
+      this.touchEntry(serialized, entry as InternalEntry);
+    }
     entry.data = next as T;
     entry.hasData = true;
     entry.error = null;
     entry.updatedAt = this.now();
-    this.notify(entry as InternalEntry);
+    this.commitAndNotify(entry as InternalEntry);
+    this.evictIfNeeded();
   }
 
   isFresh(key: QueryKey, staleTimeMs?: number): boolean {
@@ -201,33 +255,35 @@ export class QueryCache {
     }
 
     const promise = rawPromise.then(
-        (data) => {
-          if (entry.inFlightSeq === seq && this.entries.get(serialized) === entry) {
-            entry.data = data;
-            entry.hasData = true;
-            entry.error = null;
-            entry.updatedAt = this.now();
-            entry.inFlight = null;
-            entry.inFlightController = null;
-            this.notify(entry as InternalEntry);
+      (data) => {
+        if (entry.inFlightSeq === seq && this.entries.get(serialized) === entry) {
+          entry.data = data;
+          entry.hasData = true;
+          entry.error = null;
+          entry.updatedAt = this.now();
+          entry.inFlight = null;
+          entry.inFlightController = null;
+          this.commitAndNotify(entry as InternalEntry);
+          this.evictIfNeeded();
+        }
+        return data;
+      },
+      (err: unknown) => {
+        if (entry.inFlightSeq === seq && this.entries.get(serialized) === entry) {
+          entry.inFlight = null;
+          entry.inFlightController = null;
+          if (!controller.signal.aborted && !isAbortError(err)) {
+            entry.error = toError(err);
           }
-          return data;
-        },
-        (err: unknown) => {
-          if (entry.inFlightSeq === seq && this.entries.get(serialized) === entry) {
-            entry.inFlight = null;
-            entry.inFlightController = null;
-            if (!controller.signal.aborted && !isAbortError(err)) {
-              entry.error = toError(err);
-            }
-            this.notify(entry as InternalEntry);
-          }
-          throw err;
-        },
-      );
+          this.commitAndNotify(entry as InternalEntry);
+          this.evictIfNeeded();
+        }
+        throw err;
+      },
+    );
 
     entry.inFlight = promise;
-    this.notify(entry as InternalEntry);
+    this.commitAndNotify(entry as InternalEntry);
     return promise;
   }
 
@@ -240,15 +296,19 @@ export class QueryCache {
     }
     entry.updatedAt = 0;
     entry.invalidationVersion += 1;
-    this.notify(entry);
+    this.commitAndNotify(entry);
   }
 
   invalidate(prefix: QueryKey): void {
     const serializedPrefix = serializeQueryKey(prefix);
+    const matched: InternalEntry[] = [];
     for (const [entryKey, entry] of this.entries) {
       if (matchesPrefix(entryKey, serializedPrefix)) {
-        this.invalidateEntry(entry);
+        matched.push(entry);
       }
+    }
+    for (const entry of matched) {
+      this.invalidateEntry(entry);
     }
   }
 
@@ -257,10 +317,14 @@ export class QueryCache {
       return;
     }
     const serialized = prefixes.map(serializeQueryKey);
+    const matched: InternalEntry[] = [];
     for (const [entryKey, entry] of this.entries) {
       if (serialized.some((p) => matchesPrefix(entryKey, p))) {
-        this.invalidateEntry(entry);
+        matched.push(entry);
       }
+    }
+    for (const entry of matched) {
+      this.invalidateEntry(entry);
     }
   }
 
@@ -278,11 +342,15 @@ export class QueryCache {
     entry.listeners.add(listener);
     return () => {
       entry.listeners.delete(listener);
-      if (entry.listeners.size === 0 && entry.inFlightController) {
-        entry.inFlightSeq += 1;
-        entry.inFlightController.abort();
-        entry.inFlight = null;
-        entry.inFlightController = null;
+      if (entry.listeners.size === 0) {
+        if (entry.inFlightController) {
+          entry.inFlightSeq += 1;
+          entry.inFlightController.abort();
+          entry.inFlight = null;
+          entry.inFlightController = null;
+          entry.snapshot = buildSnapshot(entry);
+        }
+        this.evictIfNeeded();
       }
     };
   }
@@ -295,7 +363,7 @@ export class QueryCache {
       entry.inFlightController?.abort();
       entry.inFlight = null;
       entry.inFlightController = null;
-      this.notify(entry);
+      this.commitAndNotify(entry);
     }
   }
 }
@@ -423,22 +491,29 @@ export function useQuery<T>(
   onErrorRef.current = opts.onError;
   const mountedRef = useRef(true);
   const previousDataRef = useRef<T | undefined>(undefined);
+  const lastInvalidationKeyRef = useRef<string | null>(serializedKey);
   const lastInvalidationRef = useRef<number>(
     serializedKey !== null ? cache.getSnapshot<T>(serializedKey).invalidationVersion : 0,
   );
 
-  const [snapshot, setSnapshot] = useState<QuerySnapshot<T>>(() =>
-    serializedKey !== null
-      ? cache.getSnapshot<T>(serializedKey)
-      : {
-          data: undefined,
-          hasData: false,
-          error: null,
-          updatedAt: 0,
-          invalidationVersion: 0,
-          isFetching: false,
-        },
+  const subscribeToKey = useCallback(
+    (onStoreChange: () => void) => {
+      if (!enabled || serializedKey === null) {
+        return () => undefined;
+      }
+      return cache.subscribe(serializedKey, onStoreChange);
+    },
+    [cache, enabled, serializedKey],
   );
+
+  const getKeySnapshot = useCallback((): QuerySnapshot<T> => {
+    if (serializedKey === null) {
+      return EMPTY_SNAPSHOT as QuerySnapshot<T>;
+    }
+    return cache.getSnapshot<T>(serializedKey);
+  }, [cache, serializedKey]);
+
+  const snapshot = useSyncExternalStore(subscribeToKey, getKeySnapshot, getKeySnapshot);
   const [manualRefreshing, setManualRefreshing] = useState(false);
 
   useEffect(() => {
@@ -485,48 +560,38 @@ export function useQuery<T>(
     [cache, enabled, serializedKey, opts.staleTimeMs],
   );
 
+  // Trigger initial fetch when stale, and refetch on SSE / manual invalidationVersion bumps.
   useEffect(() => {
     if (!enabled || serializedKey === null) {
-      setSnapshot(
-        serializedKey !== null
-          ? cache.getSnapshot<T>(serializedKey)
-          : {
-              data: undefined,
-              hasData: false,
-              error: null,
-              updatedAt: 0,
-              invalidationVersion: 0,
-              isFetching: false,
-            },
-      );
-      return undefined;
+      lastInvalidationKeyRef.current = serializedKey;
+      lastInvalidationRef.current = snapshot.invalidationVersion;
+      return;
     }
 
-    const initial = cache.getSnapshot<T>(serializedKey);
-    lastInvalidationRef.current = initial.invalidationVersion;
-    setSnapshot(initial);
+    const keyChanged = lastInvalidationKeyRef.current !== serializedKey;
+    const invalidated =
+      !keyChanged && snapshot.invalidationVersion !== lastInvalidationRef.current;
 
-    const unsubscribe = cache.subscribe(serializedKey, () => {
-      if (!mountedRef.current) {
-        return;
-      }
-      const next = cache.getSnapshot<T>(serializedKey);
-      setSnapshot(next);
-      if (next.invalidationVersion !== lastInvalidationRef.current) {
-        lastInvalidationRef.current = next.invalidationVersion;
-        // invalidateEntry() already cleared updatedAt and aborted any pre-invalidation
-        // in-flight request, so force:false starts exactly one fresh request and lets
-        // sibling subscribers on the same key deduplicate onto it.
-        void runFetch({ force: false, silent: true });
-      }
-    });
+    lastInvalidationKeyRef.current = serializedKey;
+    lastInvalidationRef.current = snapshot.invalidationVersion;
 
-    if (!cache.isFresh(serializedKey, opts.staleTimeMs)) {
-      void runFetch({ force: false, silent: initial.hasData });
+    if (invalidated) {
+      // invalidateEntry() already cleared updatedAt and aborted any pre-invalidation
+      // in-flight request, so force:false starts exactly one fresh request and lets
+      // sibling subscribers on the same key deduplicate onto it.
+      void runFetch({ force: false, silent: true });
+    } else if (!cache.isFresh(serializedKey, opts.staleTimeMs)) {
+      void runFetch({ force: false, silent: snapshot.hasData });
     }
-
-    return unsubscribe;
-  }, [cache, enabled, serializedKey, opts.staleTimeMs, runFetch]);
+  }, [
+    cache,
+    enabled,
+    serializedKey,
+    opts.staleTimeMs,
+    snapshot.invalidationVersion,
+    snapshot.hasData,
+    runFetch,
+  ]);
 
   useEffect(() => {
     const intervalMs = opts.pollIntervalMs;
@@ -554,7 +619,8 @@ export function useQuery<T>(
       : opts.keepPreviousData
         ? previousDataRef.current
         : undefined;
-  const hasVisibleData = snapshot.hasData || (Boolean(opts.keepPreviousData) && previousDataRef.current !== undefined);
+  const hasVisibleData =
+    snapshot.hasData || (Boolean(opts.keepPreviousData) && previousDataRef.current !== undefined);
 
   return {
     data: resolvedData,
@@ -565,76 +631,4 @@ export function useQuery<T>(
     updatedAt: snapshot.updatedAt,
     refetch,
   };
-}
-
-export interface UseMutationOptions<TResult> {
-  invalidateKeys?: readonly QueryKey[];
-  onSuccess?: (result: TResult) => void;
-  onError?: (err: Error) => void;
-}
-
-export interface UseMutationResult<TArgs extends unknown[], TResult> {
-  readonly mutate: (...args: TArgs) => Promise<TResult>;
-  readonly isPending: boolean;
-  readonly error: Error | null;
-  readonly reset: () => void;
-}
-
-export function useMutation<TArgs extends unknown[], TResult>(
-  fn: (...args: TArgs) => Promise<TResult>,
-  opts: UseMutationOptions<TResult> = {},
-): UseMutationResult<TArgs, TResult> {
-  const cache = useQueryCache();
-  const fnRef = useRef(fn);
-  fnRef.current = fn;
-  const optsRef = useRef(opts);
-  optsRef.current = opts;
-  const mountedRef = useRef(true);
-  const [isPending, setIsPending] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const reset = useCallback(() => {
-    setError(null);
-  }, []);
-
-  const mutate = useCallback(
-    async (...args: TArgs): Promise<TResult> => {
-      if (mountedRef.current) {
-        setIsPending(true);
-        setError(null);
-      }
-      try {
-        const result = await fnRef.current(...args);
-        const keys = optsRef.current.invalidateKeys;
-        if (keys && keys.length > 0) {
-          cache.invalidateMany(keys);
-        }
-        if (mountedRef.current) {
-          optsRef.current.onSuccess?.(result);
-        }
-        return result;
-      } catch (err: unknown) {
-        const normalized = toError(err);
-        if (mountedRef.current) {
-          setError(normalized);
-          optsRef.current.onError?.(normalized);
-        }
-        throw err;
-      } finally {
-        if (mountedRef.current) {
-          setIsPending(false);
-        }
-      }
-    },
-    [cache],
-  );
-
-  return { mutate, isPending, error, reset };
 }

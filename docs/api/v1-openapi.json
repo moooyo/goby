@@ -4608,6 +4608,15 @@
           "preferred_sub_idx": {
             "type": "integer"
           },
+          "preferred_audio_lang": {
+            "type": "string"
+          },
+          "preferred_sub_lang": {
+            "type": "string"
+          },
+          "preferred_sub_disabled": {
+            "type": "boolean"
+          },
           "start_position_ms": {
             "type": "integer",
             "format": "int64"

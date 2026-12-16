@@ -304,10 +304,21 @@ function AdminShell() {
       queryCache,
       rt,
       {
-        catalog_changed: ['libraries', 'jobs', 'diagnostics', 'overview', 'health'],
-        jobs_changed: ['libraries', 'jobs', 'diagnostics', 'overview', 'health'],
-        live_sessions_changed: ['playback', 'overview', 'health'],
-        playstate_changed: ['playback', 'overview', 'health'],
+        catalog_changed: ['libraries', 'diagnostics', 'overview'],
+        jobs_changed: (event) => {
+          const reason = (event.reason ?? '').toLowerCase();
+          if (
+            reason === 'completed' ||
+            reason === 'failed' ||
+            reason === 'canceled' ||
+            reason === 'cancelled'
+          ) {
+            return ['jobs', 'libraries', 'diagnostics'];
+          }
+          return ['jobs'];
+        },
+        live_sessions_changed: ['playback', 'overview'],
+        playstate_changed: ['playback', 'overview'],
       },
       { debounceMs: 300 },
     );
@@ -527,6 +538,7 @@ function AdminShell() {
             {section === 'libraries' && (
               <LibrariesPage
                 client={client}
+                realtimeStatus={realtimeStatus}
                 initialTab={librariesInitialTab}
                 initialJobStateFilter={librariesInitialJobFilter}
               />

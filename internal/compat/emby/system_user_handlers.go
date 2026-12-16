@@ -213,6 +213,7 @@ func (a *Adapter) handleAuthenticateByName(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	a.rememberUserAccess(principal.User)
 	writeJSON(w, http.StatusOK, authenticationResultDto{
 		User: a.toEmbyUserDto(principal.User),
 		SessionInfo: sessionInfoDto{

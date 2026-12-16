@@ -101,6 +101,7 @@ func NewHandler(cfg Config) *Handler {
 		Tickets:                   ticketMinter,
 		Diagnostics:               cfg.Diagnostics,
 		ReleaseSession:            cfg.ReleaseSession,
+		ReleaseSessionIntent:      cfg.ReleaseSessionIntent,
 		ServerVideoCodecs:         cfg.ServerVideoCodecs,
 		ServerVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
 		GridDurationMS:            cfg.GridDurationMS,

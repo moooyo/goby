@@ -1,7 +1,6 @@
 package emby
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,11 +13,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
-)
-
-const (
-	subtitleCacheControl = "private, max-age=86400"
-	maxSubtitleBytes     = 64 << 20 // 64 MiB safety cap for in-memory subtitle conversion
 )
 
 // GET/HEAD /emby/Videos/{itemId}/{mediaSourceId}/Subtitles/{index}/Stream.{format}
@@ -82,57 +76,24 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reqFmt := normalizeSubtitleCodec(format)
-	switch reqFmt {
-	case "vtt", "srt", "ass", "ssa":
-	default:
-		writeEmbyError(w, http.StatusUnsupportedMediaType, "unsupported subtitle format")
-		return
-	}
-
-	var out []byte
-	if subStream.BlobKey == "" {
-		// On-the-fly pure-Go MKV text subtitle extraction fallback while background
-		// extraction has not yet persisted a BlobStore key.
-		extracted, _, extractErr := a.mediaPlane.ExtractEmbeddedSubtitle(r.Context(), mediaSourceID, streamIndex, reqFmt)
-		if extractErr != nil {
-			if errors.Is(extractErr, mediaplane.ErrTrackNotFound) {
-				writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
-			} else {
-				writeMediaPlaneError(w, extractErr)
-			}
-			return
-		}
-		out = extracted
-	} else {
-		raw, err := a.readSubtitleBlobBytes(r.Context(), subStream.BlobKey, subStream.IsExternal)
-		if err != nil {
+	err = a.mediaPlane.ServeSubtitle(r.Context(), w, r, mediaplane.SubtitleDeliveryRequest{
+		AssetID:       mediaSourceID,
+		StreamIndex:   streamIndex,
+		Codec:         subStream.Codec,
+		BlobKey:       subStream.BlobKey,
+		IsExternal:    subStream.IsExternal,
+		Format:        format,
+		StartOffsetMS: ticksToMS(startPosTicks),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, mediaplane.ErrUnsupportedSubtitleFormat):
+			writeEmbyError(w, http.StatusUnsupportedMediaType, "unsupported subtitle format")
+		case errors.Is(err, mediaplane.ErrTrackNotFound):
+			writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
+		default:
 			writeMediaPlaneError(w, err)
-			return
 		}
-		srcCodec := firstNonEmpty(normalizeSubtitleCodec(subStream.Codec), reqFmt)
-		if reqFmt == srcCodec && reqFmt != "vtt" {
-			out = raw
-		} else {
-			converted, convErr := subtitle.Convert(srcCodec, reqFmt, raw)
-			if convErr != nil {
-				writeEmbyError(w, http.StatusUnsupportedMediaType, "unsupported subtitle conversion")
-				return
-			}
-			out = converted
-		}
-	}
-
-	if offsetMS := ticksToMS(startPosTicks); offsetMS > 0 {
-		out = []byte(subtitle.ShiftTimestamps(string(out), reqFmt, offsetMS))
-	}
-
-	w.Header().Set("Content-Type", subtitle.ContentType(reqFmt))
-	w.Header().Set("Cache-Control", subtitleCacheControl)
-	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(out)
 	}
 }
 
@@ -152,13 +113,6 @@ func (a *Adapter) mintSubtitleTicket(principal identity.Principal, itemID, asset
 		return ""
 	}
 	return tok
-}
-
-func (a *Adapter) readSubtitleBlobBytes(ctx context.Context, blobKey string, isExternal bool) ([]byte, error) {
-	if a.mediaPlane == nil {
-		return nil, mediaplane.ErrBlobNotFound
-	}
-	return a.mediaPlane.ReadSubtitleBlob(ctx, blobKey, isExternal, maxSubtitleBytes)
 }
 
 func findSubtitleStream(versions []catalog.MediaVersion, assetID int64, streamIndex int) (catalog.MediaStream, bool) {

@@ -99,7 +99,8 @@ func (f *SessionFacade) planOrderedVersion(req SingleSessionRequest, detail *cat
 		}
 	}
 	src, err := f.planAndMintSource(req.Protocol, req.Principal, req.PlaybackID, req.IntentRevision, detail, version.Label, selected.asset,
-		selected.segStartMS, selected.segEndMS, selected.hasSubWindow, req.Client, req.PreferredAudioIdx, req.PreferredSubIdx, req.RequireSubtitle,
+		selected.segStartMS, selected.segEndMS, selected.hasSubWindow, req.Client, req.PreferredAudioIdx, req.PreferredSubIdx,
+		req.PreferredAudioLang, req.PreferredSubLang, req.PreferredSubDisabled, req.RequireSubtitle,
 		allowTranscode, req.ForceTranscode, req.AllowedPrefixFn, f.now().UTC())
 	if err != nil {
 		return nil, err

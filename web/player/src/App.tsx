@@ -35,6 +35,7 @@ import {
   ScrollPositionCache,
   serializeItemSeasonQuery,
 } from './lib/routeQuery.ts';
+import { resolvePlayerRealtimeInvalidationKeys } from './lib/realtimeInvalidation.ts';
 import { Icon } from './components/Icons';
 
 const MusicPlayerBar = lazy(() =>
@@ -181,8 +182,9 @@ function PlayerShell() {
   const cancelScrollRestoreRef = useRef<(() => void) | null>(null);
 
   const homeQuery = useQuery('home', (signal) => api.getHome(20, signal), {
-    enabled: Boolean(session),
+    enabled: Boolean(session) && route.page !== 'play',
     staleTimeMs: 30_000,
+    keepPreviousData: true,
   });
   const views = homeQuery.data?.views ?? [];
 
@@ -401,10 +403,10 @@ function PlayerShell() {
       queryCache,
       rt,
       {
-        catalog_changed: () =>
-          routePageRef.current === 'play' ? ['home'] : PLAYER_INVALIDATION_KEYS,
-        playstate_changed: () =>
-          routePageRef.current === 'play' ? [] : PLAYER_INVALIDATION_KEYS,
+        catalog_changed: (event) =>
+          resolvePlayerRealtimeInvalidationKeys(event, routePageRef.current),
+        playstate_changed: (event) =>
+          resolvePlayerRealtimeInvalidationKeys(event, routePageRef.current),
       },
       { debounceMs: 350 },
     );

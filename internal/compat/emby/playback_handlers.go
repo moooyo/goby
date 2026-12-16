@@ -118,20 +118,16 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(planned.Sources) > 0 && a.playstate != nil {
+	if len(planned.Sources) > 0 {
 		src := planned.Sources[0]
-		_, err = a.playstate.AdmitPlayback(r.Context(), playstate.AdmitPlaybackRequest{
+		_, err = a.playbackFacade.AdmitPlayback(r.Context(), playback.AdmitPlaybackRequest{
+			Principal:         principal,
 			PlaybackID:        playbackID,
-			AuthSessionID:     principal.SessionID,
-			UserID:            principal.User.ID,
 			ItemID:            itemID,
 			AssetID:           src.Asset.ID,
 			Tier:              string(src.Plan.Tier),
 			LogicalDurationMS: src.Asset.DurationMS,
 			PositionMS:        startMS,
-			MaxActiveSessions: principal.User.MaxActiveSessions,
-			StrictAdmission:   principal.User.MaxActiveSessions > 0,
-			Now:               a.now().UTC(),
 		})
 		if errors.Is(err, playstate.ErrConcurrencyLimit) {
 			w.Header().Set("Retry-After", "5")
@@ -390,9 +386,7 @@ func (a *Adapter) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	if a.releaseSession != nil && targetSessionID > 0 {
-		a.releaseSession(targetSessionID)
-	}
+	a.playbackFacade.ReleasePlaybackSession(targetSessionID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

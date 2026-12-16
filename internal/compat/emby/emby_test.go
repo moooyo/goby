@@ -29,6 +29,16 @@ import (
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
+func mountEmbyAndMedia(embyHandler, mediaHandler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/media/v1/") && mediaHandler != nil {
+			mediaHandler.ServeHTTP(w, r)
+			return
+		}
+		embyHandler.ServeHTTP(w, r)
+	})
+}
+
 type testAssetResolver struct {
 	assets  map[int64]mediaplane.AssetMeta
 	backend storage.Backend
@@ -360,7 +370,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	}
 	defer func() { _ = adapter.Close() }()
 
-	srv := httptest.NewServer(adapter.Handler())
+	srv := httptest.NewServer(mountEmbyAndMedia(adapter.Handler(), mpSvc.Handler()))
 	defer srv.Close()
 
 	// Disable automatic redirect following to assert ZERO HTTP 302 redirects.

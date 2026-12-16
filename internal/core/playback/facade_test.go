@@ -706,7 +706,7 @@ func TestParallelBufferingPrefersRemuxWithoutForcingConversion(t *testing.T) {
 	} {
 		asset := mkTestAsset(11, 1, tc.container, "h264", 1280, 720, 8, 300000, audio, nil)
 		client := ClientCapability{Containers: []string{tc.container, "cmaf"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, PreferParallelBuffering: tc.enabled, SupportsDirectRanges: tc.ranges}
-		got, err := f.planCandidate(identity.Principal{}, asset, 0, 0, false, client, nil, nil, false, tc.allow, false)
+		got, err := f.planCandidate(identity.Principal{}, asset, 0, 0, false, client, nil, nil, "", "", false, false, tc.allow, false)
 		if err != nil || got.plan.Tier != tc.want {
 			t.Errorf("%+v got %s: %v", tc, got.plan.Tier, err)
 		}
@@ -816,5 +816,143 @@ func TestSessionFacadePopulatesStatelessDirectRouteClaims(t *testing.T) {
 			c.MediaRevision != 4 {
 			t.Fatalf("%s missing direct route claims: %+v", tc.name, c)
 		}
+	}
+}
+
+func TestPlanPreferredLanguageTrackNegotiationAndFacadeLifecycle(t *testing.T) {
+	client := ClientCapability{
+		Containers:  []string{"mp4", "cmaf"},
+		VideoCodecs: []string{"h264"},
+		AudioCodecs: []string{"aac"},
+		ClientVTT:   true,
+	}
+	asset := AssetDescriptor{
+		AssetID:   500,
+		Container: "mkv",
+		Video:     &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+		AudioStreams: []AudioStream{
+			{Index: 1, Codec: "aac", Channels: 2, Language: "eng", Title: "English", IsDefault: true},
+			{Index: 2, Codec: "aac", Channels: 2, Language: "jpn", Title: "Director's Commentary"},
+			{Index: 3, Codec: "aac", Channels: 2, Language: "jpn", Title: "Japanese Main"},
+		},
+		Subtitles: []SubtitleStream{
+			{Index: 4, Codec: "vtt", Language: "eng", IsDefault: true},
+			{Index: 5, Codec: "vtt", Language: "zh-Hans", IsForced: true, IsExternal: true},
+			{Index: 6, Codec: "vtt", Language: "zh-Hans", IsForced: false, IsExternal: true},
+		},
+	}
+
+	// 1. Language hints select non-commentary Japanese audio (idx 3) and non-forced Chinese subtitle (idx 6) in 1 RTT.
+	plan, err := Plan(PlanRequest{
+		Asset:              asset,
+		Client:             client,
+		PreferredAudioLang: "ja",
+		PreferredSubLang:   "zho",
+		AllowTranscode:     true,
+	})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if plan.SelectedAudioIdx != 3 {
+		t.Fatalf("SelectedAudioIdx = %d, want 3 (non-commentary jpn)", plan.SelectedAudioIdx)
+	}
+	if plan.SelectedSubIdx != 6 || plan.SubtitleDelivery != SubtitleExternal {
+		t.Fatalf("SelectedSubIdx=%d delivery=%s, want 6 external (non-forced zho)", plan.SelectedSubIdx, plan.SubtitleDelivery)
+	}
+
+	// 2. PreferredSubDisabled suppresses subtitle selection even when PreferredSubLang is set.
+	planOff, err := Plan(PlanRequest{
+		Asset:                asset,
+		Client:               client,
+		PreferredAudioLang:   "jpn",
+		PreferredSubLang:     "zho",
+		PreferredSubDisabled: true,
+		AllowTranscode:       true,
+	})
+	if err != nil {
+		t.Fatalf("Plan(sub disabled): %v", err)
+	}
+	if planOff.SelectedSubIdx != -1 || planOff.SubtitleDelivery != SubtitleNone {
+		t.Fatalf("expected disabled subtitle, got idx=%d delivery=%s", planOff.SelectedSubIdx, planOff.SubtitleDelivery)
+	}
+
+	// 3. Explicit stream index takes strict precedence over language hint.
+	explicitAudio := 1
+	explicitSub := 4
+	planExplicit, err := Plan(PlanRequest{
+		Asset:              asset,
+		Client:             client,
+		PreferredAudioIdx:  &explicitAudio,
+		PreferredSubIdx:    &explicitSub,
+		PreferredAudioLang: "jpn",
+		PreferredSubLang:   "zho",
+		AllowTranscode:     true,
+	})
+	if err != nil {
+		t.Fatalf("Plan(explicit): %v", err)
+	}
+	if planExplicit.SelectedAudioIdx != 1 || planExplicit.SelectedSubIdx != 4 {
+		t.Fatalf("explicit index override failed: audio=%d sub=%d, want 1/4", planExplicit.SelectedAudioIdx, planExplicit.SelectedSubIdx)
+	}
+
+	// 4. SessionFacade.AdmitPlayback + StopPlayback orchestrate playstate and release hooks cleanly.
+	var releasedIntents []int64
+	var releasedSessions []int64
+	ps := playstate.NewService(nil, playstate.Config{
+		NodeID: "test-node", ActiveTTL: 5 * time.Minute, FlushInterval: time.Hour,
+	})
+	minter := &stubTicketMinter{}
+	fac := NewSessionFacade(FacadeConfig{
+		Playstate: ps,
+		Tickets:   minter,
+		ReleaseSession: func(id int64) {
+			releasedSessions = append(releasedSessions, id)
+		},
+		ReleaseSessionIntent: func(playbackID, intentRev int64) {
+			releasedIntents = append(releasedIntents, playbackID*100+intentRev)
+		},
+	})
+	principal := identity.Principal{
+		SessionID: 44,
+		User:      identity.User{ID: 7, MaxActiveSessions: 2, PolicyVersion: 1, AuthGen: 1},
+	}
+	admitted, err := fac.AdmitPlayback(context.Background(), AdmitPlaybackRequest{
+		Principal:         principal,
+		PlaybackID:        9001,
+		ItemID:            101,
+		AssetID:           500,
+		Tier:              string(TierCMAFRemux),
+		LogicalDurationMS: 120_000,
+		PositionMS:        10_000,
+		IntentRevision:    1,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback: %v", err)
+	}
+	if admitted.Admission.PlaybackID != 9001 {
+		t.Fatalf("PlaybackID = %d, want 9001", admitted.Admission.PlaybackID)
+	}
+	presented := true
+	if _, err := fac.StopPlayback(context.Background(), playstate.StopPlaybackRequest{
+		PlaybackID:     9001,
+		TerminalOpID:   "op-9001",
+		AuthSessionID:  44,
+		UserID:         7,
+		ItemID:         101,
+		AssetID:        500,
+		PositionMS:     25_000,
+		Reason:         playstate.StopReasonNormal,
+		EventSeq:       2,
+		IntentRevision: 1,
+		PlanRevision:   1,
+		Presented:      &presented,
+	}, 44); err != nil {
+		t.Fatalf("StopPlayback: %v", err)
+	}
+	if len(releasedIntents) != 1 || releasedIntents[0] != 900101 {
+		t.Fatalf("releasedIntents = %v, want [900101]", releasedIntents)
+	}
+	if len(releasedSessions) != 1 || releasedSessions[0] != 44 {
+		t.Fatalf("releasedSessions (fallback) = %v, want [44]", releasedSessions)
 	}
 }

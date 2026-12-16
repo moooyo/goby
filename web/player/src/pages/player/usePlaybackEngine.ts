@@ -1,4 +1,6 @@
 import { useEffect, useRef, type RefObject } from 'react';
+import { useQueryCache } from '@goby/shared/queryCache';
+import type { ItemDetail } from '../../lib/api.ts';
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
 import { PlayerController } from './playerStore.ts';
 
@@ -31,6 +33,7 @@ export function usePlaybackEngine({
   onStateChanged,
   onAssetReset,
 }: UsePlaybackEngineOptions): UsePlaybackEngineResult {
+  const queryCache = useQueryCache();
   const controllerRef = useRef<PlayerController | null>(null);
   if (!controllerRef.current) {
     controllerRef.current = new PlayerController({ prefs });
@@ -68,8 +71,15 @@ export function usePlaybackEngine({
 
   // Bootstrap item metadata and 1-RTT playback session whenever target changes.
   useEffect(() => {
-    controller.loadMedia({ itemId, assetId, versionId, restart });
-  }, [controller, itemId, assetId, versionId, restart]);
+    const cachedItem = queryCache.getQueryData<ItemDetail>(['item', itemId]);
+    controller.loadMedia({
+      itemId,
+      assetId,
+      versionId,
+      seriesId: cachedItem?.series_id,
+      restart,
+    });
+  }, [controller, queryCache, itemId, assetId, versionId, restart]);
 
   return { controller };
 }

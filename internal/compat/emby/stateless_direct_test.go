@@ -3,8 +3,10 @@ package emby
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,10 +16,12 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -176,7 +180,7 @@ func TestEmbyPlaybackInfoDirectRangeIsStatelessAndSubtitleSkipsUserState(t *test
 		Now:        clock,
 	})
 	t.Cleanup(func() { _ = adapter.Close() })
-	h := adapter.Handler()
+	h := mountEmbyAndMedia(adapter.Handler(), mpSvc.Handler())
 
 	// 1. Negotiate via PlaybackInfo -> DirectStreamURL must carry full signed route claims.
 	pbBody, _ := json.Marshal(playbackInfoRequest{
@@ -277,5 +281,261 @@ func TestEmbyPlaybackInfoDirectRangeIsStatelessAndSubtitleSkipsUserState(t *test
 	}
 	if delta := catRepo.userStateCalls.Load() - stateBefore; delta != 0 {
 		t.Fatalf("subtitle requests triggered %d LoadUserItemStates calls, want 0", delta)
+	}
+}
+
+type countingGetBlobStore struct {
+	blob.Store
+	getCalls atomic.Int64
+}
+
+func (c *countingGetBlobStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	c.getCalls.Add(1)
+	return c.Store.Get(ctx, key)
+}
+
+func TestEmbyTicketMediaAuthZeroGetUserAndCachedSubtitleDelivery(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_730_000_000, 0).UTC()
+	clock := func() time.Time { return now }
+
+	rawStore := blob.NewMemoryStore(blob.WithClock(clock))
+	posterBytes := []byte("\xff\xd8\xff\xe0stateless-poster")
+	posterKey, _, err := rawStore.Put(ctx, bytes.NewReader(posterBytes))
+	if err != nil {
+		t.Fatalf("put poster: %v", err)
+	}
+	subSRT := []byte("1\n00:00:10,000 --> 00:00:12,000\nCached subtitle\n")
+	subKey, _, err := rawStore.Put(ctx, bytes.NewReader(subSRT))
+	if err != nil {
+		t.Fatalf("put sub: %v", err)
+	}
+	var bifBuf bytes.Buffer
+	if err := bif.Encode(&bifBuf, 10_000, [][]byte{{0xFF, 0xD8, 0xFF, 0xD9}}); err != nil {
+		t.Fatalf("bif.Encode: %v", err)
+	}
+	bifBytes := bifBuf.Bytes()
+	bifKey, _, err := rawStore.Put(ctx, bytes.NewReader(bifBytes))
+	if err != nil {
+		t.Fatalf("put bif: %v", err)
+	}
+	blobStore := &countingGetBlobStore{Store: rawStore}
+
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"Movies/Dune.mkv": []byte("movie"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	t.Cleanup(func() { _ = memBackend.Close() })
+
+	const (
+		userID  int64 = 42
+		sessID  int64 = 99
+		itemID  int64 = 301
+		assetID int64 = 7001
+		embyTok       = "stateless-emby-token"
+	)
+	movie := catalog.ItemSummary{
+		ID:            itemID,
+		LibraryID:     1,
+		Kind:          catalog.KindMovie,
+		Title:         "Dune",
+		SortTitle:     "Dune",
+		PosterBlobKey: posterKey,
+	}
+	catRepo := &stubCatalogRepo{
+		libs: []catalog.LibraryView{{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1}},
+		items: map[int64]catalog.ItemSummary{
+			itemID: movie,
+		},
+		details: map[int64]*catalog.ItemDetail{
+			itemID: {
+				ItemSummary: movie,
+				Versions: []catalog.MediaVersion{{
+					ID: 2001, ItemID: itemID, Label: "1080p", IsDefault: true,
+					Assets: []catalog.MediaAsset{{
+						ID: assetID, VersionID: 2001, LibraryID: 1, RelPath: "Movies/Dune.mkv", Container: "mkv", DurationMS: 120_000, Status: "active",
+						Streams: []catalog.MediaStream{
+							{AssetID: assetID, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080},
+							{AssetID: assetID, StreamIndex: 2, Kind: "subtitle", Codec: "srt", Language: "eng", BlobKey: subKey},
+						},
+					}},
+				}},
+			},
+		},
+	}
+	catSvc := catalog.NewService(catRepo)
+
+	user := identity.User{
+		ID:               userID,
+		Username:         "edgeviewer",
+		Role:             identity.RoleUser,
+		AllowTranscode:   true,
+		AllowedLibraries: []int64{1},
+		PolicyVersion:    2,
+		AuthGen:          1,
+	}
+	tokHash := sha256.Sum256([]byte(embyTok))
+	idRepo := &stubIdentityRepo{
+		users: map[int64]identity.User{userID: user},
+		sessions: map[string]identity.Session{
+			string(tokHash[:]): {
+				ID:        sessID,
+				UserID:    userID,
+				Protocol:  "emby",
+				ExpiresAt: now.Add(time.Hour),
+			},
+		},
+	}
+	idSvc := identity.NewService(idRepo, identity.WithClock(clock))
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	ring, err := ticket.ParseKeyRing("", strings.Repeat("f", 32))
+	if err != nil {
+		t.Fatalf("ParseKeyRing: %v", err)
+	}
+	signer, err := ticket.NewSigner(ring)
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	segStore, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("segcache.NewRingStore: %v", err)
+	}
+	t.Cleanup(func() { _ = segStore.Close() })
+
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:       signer,
+		Revocations:  idSvc.RevocationCache(),
+		Segments:     segStore,
+		CustomBlobs:  blobStore,
+		DerivedBlobs: blobStore,
+		Assets: &testAssetResolver{
+			assets: map[int64]mediaplane.AssetMeta{
+				assetID: {
+					AssetID: assetID, ItemID: itemID, LibraryID: 1, RelPath: "Movies/Dune.mkv", Container: "mkv",
+					Attachments: []mediaplane.AttachmentMeta{
+						{Filename: mediaplane.TrickplayBIFFilename, MimeType: mediaplane.ContentTypeBIF, BlobKey: bifKey},
+					},
+				},
+			},
+			backend: memBackend,
+		},
+		Now: clock,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = mpSvc.Close() })
+
+	adapter := NewAdapter(Config{
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		MediaPlane: mpSvc,
+		Now:        clock,
+	})
+	t.Cleanup(func() { _ = adapter.Close() })
+	h := adapter.Handler()
+
+	// Warm access via standard authenticated PlaybackInfo call (normal Emby client startup).
+	itemHex := idcodec.EncodeHex32(itemID)
+	assetHex := idcodec.EncodeHex32(assetID)
+	pbRec := httptest.NewRecorder()
+	pbReq := httptest.NewRequest(http.MethodPost, "/emby/Items/"+itemHex+"/PlaybackInfo", bytes.NewReader([]byte(`{}`)))
+	pbReq.Header.Set("X-Emby-Token", embyTok)
+	h.ServeHTTP(pbRec, pbReq)
+	if pbRec.Code != http.StatusOK {
+		t.Fatalf("PlaybackInfo status = %d, want 200 (body=%s)", pbRec.Code, pbRec.Body.String())
+	}
+
+	posterB1, _, err := mpSvc.MintScopedBlobTicket(ticket.BlobClaims{
+		UserID: user.ID, SessionID: sessID, PolicyVersion: user.PolicyVersion, AuthGen: user.AuthGen, BlobKey: posterKey,
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintScopedBlobTicket: %v", err)
+	}
+	subT1, _, err := mpSvc.MintAssetTicket(ticket.Claims{
+		UserID: user.ID, SessionID: sessID, AssetID: assetID, PolicyVersion: user.PolicyVersion, AuthGen: user.AuthGen,
+		AllowedPrefix: fmt.Sprintf("/emby/videos/%s/%s/subtitles/2/", itemHex, assetHex),
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintAssetTicket(sub): %v", err)
+	}
+	bifT1, _, err := mpSvc.MintAssetTicket(ticket.Claims{
+		UserID: user.ID, SessionID: sessID, AssetID: assetID, PolicyVersion: user.PolicyVersion, AuthGen: user.AuthGen,
+		AllowedPrefix: "/emby/videos/",
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintAssetTicket(bif): %v", err)
+	}
+
+	getUserBefore := idRepo.getUserCalls.Load()
+
+	// 1. Repeated ticketed image, subtitle (including startPosTicks offset), and BIF requests execute ZERO GetUser calls.
+	for i := 0; i < 3; i++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Items/%s/Images/Primary?tag=%s&ticket=%s", itemHex, posterKey, posterB1), nil))
+		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), posterBytes) {
+			t.Fatalf("image[%d] status=%d len=%d", i, rec.Code, rec.Body.Len())
+		}
+	}
+
+	subGetsBefore := blobStore.getCalls.Load()
+	for i := 0; i < 3; i++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=%s", itemHex, assetHex, subT1), nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "00:00:10.000 --> 00:00:12.000") {
+			t.Fatalf("subtitle[%d] status=%d body=%q", i, rec.Code, rec.Body.String())
+		}
+	}
+	// Shifted subtitle (5s = 50_000_000 ticks) reuses cached base conversion without reopening blob!
+	shiftRec := httptest.NewRecorder()
+	h.ServeHTTP(shiftRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/50000000/Stream.vtt?ticket=%s", itemHex, assetHex, subT1), nil))
+	if shiftRec.Code != http.StatusOK || !strings.Contains(shiftRec.Body.String(), "00:00:05.000 --> 00:00:07.000") {
+		t.Fatalf("shifted subtitle status=%d body=%q", shiftRec.Code, shiftRec.Body.String())
+	}
+	if subGets := blobStore.getCalls.Load() - subGetsBefore; subGets != 1 {
+		t.Fatalf("subtitle blob Get calls across 4 requests = %d, want 1 (cached in mediaplane segcache)", subGets)
+	}
+
+	bifRec := httptest.NewRecorder()
+	h.ServeHTTP(bifRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/Trickplay/320/0.bif?ticket=%s", itemHex, bifT1), nil))
+	if bifRec.Code != http.StatusOK || !bytes.Equal(bifRec.Body.Bytes(), bifBytes) {
+		t.Fatalf("bif status=%d len=%d", bifRec.Code, bifRec.Body.Len())
+	}
+
+	if delta := idRepo.getUserCalls.Load() - getUserBefore; delta != 0 {
+		t.Fatalf("ticketed image/subtitle/BIF requests executed %d identity.GetUser calls, want 0", delta)
+	}
+	if catRepo.seenAllLibs.Load() {
+		t.Fatal("ticketed requests must never bypass library RBAC via AllLibraries: true")
+	}
+
+	// 2. Policy bump and user disable immediately revoke existing tickets via RevocationCache with ZERO GetUser calls.
+	getUserBeforeRevoke := idRepo.getUserCalls.Load()
+	idSvc.RevocationCache().ApplyUserAuthState(identity.UserAuthState{
+		UserID:        user.ID,
+		AuthGen:       user.AuthGen + 1,
+		PolicyVersion: user.PolicyVersion + 1,
+	})
+	revRec := httptest.NewRecorder()
+	h.ServeHTTP(revRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Items/%s/Images/Primary?tag=%s&ticket=%s", itemHex, posterKey, posterB1), nil))
+	if revRec.Code != http.StatusUnauthorized {
+		t.Fatalf("stale policy ticket status = %d, want 401", revRec.Code)
+	}
+	idSvc.RevocationCache().ApplyUserAuthState(identity.UserAuthState{
+		UserID:        user.ID,
+		AuthGen:       user.AuthGen + 2,
+		PolicyVersion: user.PolicyVersion + 1,
+		Disabled:      true,
+	})
+	disRec := httptest.NewRecorder()
+	h.ServeHTTP(disRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=%s", itemHex, assetHex, subT1), nil))
+	if disRec.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled user ticket status = %d, want 401", disRec.Code)
+	}
+	if delta := idRepo.getUserCalls.Load() - getUserBeforeRevoke; delta != 0 {
+		t.Fatalf("revocation checks executed %d identity.GetUser calls, want 0", delta)
 	}
 }
