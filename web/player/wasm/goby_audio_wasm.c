@@ -343,11 +343,7 @@ static void reset_stream_state(GobyAudioCtx *ctx) {
     ctx->stream_have_seg_base = 0;
 }
 
-static void reset_pcm_state(GobyAudioCtx *ctx) {
-    if (ctx->pcm_fifo) {
-        av_audio_fifo_free(ctx->pcm_fifo);
-        ctx->pcm_fifo = NULL;
-    }
+static void reset_pcm_swr(GobyAudioCtx *ctx) {
     if (ctx->pcm_swr_ctx) {
         swr_free(&ctx->pcm_swr_ctx);
     }
@@ -356,6 +352,14 @@ static void reset_pcm_state(GobyAudioCtx *ctx) {
     ctx->pcm_swr_in_sample_rate = 0;
     ctx->pcm_swr_configured = 0;
     ctx->pcm_swr_passthrough = 0;
+}
+
+static void reset_pcm_state(GobyAudioCtx *ctx) {
+    if (ctx->pcm_fifo) {
+        av_audio_fifo_free(ctx->pcm_fifo);
+        ctx->pcm_fifo = NULL;
+    }
+    reset_pcm_swr(ctx);
     ctx->pcm_out_channels = 0;
     ctx->pcm_out_sample_rate = 0;
     ctx->pcm_frames = 0;
@@ -1537,12 +1541,7 @@ static int configure_pcm_swr(
     int out_channels,
     int out_sr
 ) {
-    if (ctx->pcm_swr_ctx) {
-        swr_free(&ctx->pcm_swr_ctx);
-    }
-    av_channel_layout_uninit(&ctx->pcm_swr_in_ch_layout);
-    ctx->pcm_swr_configured = 0;
-    ctx->pcm_swr_passthrough = 0;
+    reset_pcm_swr(ctx);
 
     AVChannelLayout out_ch_layout = {0};
     av_channel_layout_default(&out_ch_layout, out_channels);
@@ -1716,8 +1715,16 @@ int goby_audio_decode_gbra_pcm(
         double cont_pts_ms = ((double)ctx->pcm_next_sample_pts * 1000.0) / (double)out_sr;
         double diff_ms = hdr_pts_ms - cont_pts_ms;
         if (diff_ms > 50.0 || diff_ms < -50.0) {
+            // Seek discontinuity: flush residual MDCT/filterbank overlap frames
+            // from the decoder and reset the resampler so pre-seek delay samples
+            // cannot bleed into the head of the post-seek PCM buffer.
+            if (ctx->dec_ctx) {
+                avcodec_flush_buffers(ctx->dec_ctx);
+            }
+            reset_pcm_swr(ctx);
             ctx->pcm_next_sample_pts = (uint64_t)((hdr_pts_ms * (double)out_sr) / 1000.0 + 0.5);
             ctx->pcm_first_pts_ms = hdr_pts_ms;
+            ctx->pcm_has_pts = 1;
         } else {
             ctx->pcm_first_pts_ms = cont_pts_ms;
         }
