@@ -34,6 +34,7 @@ export interface HudFeedback {
 export interface ScrubPreviewState {
   ms: number;
   ratio: number;
+  trackWidth: number;
   thumbUrl: string | null;
   chapterTitle?: string;
 }

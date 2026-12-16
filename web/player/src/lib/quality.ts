@@ -259,6 +259,11 @@ export function resolveSubtitleSwitchAction(params: {
     return { mode: 'client' };
   }
 
+  if (currentlyBurnIn && session?.selected_sub_idx === nextIdx) {
+    // The active stream already has this exact subtitle track burned in (e.g., 1-RTT language negotiation).
+    return { mode: 'client' };
+  }
+
   return {
     mode: 'renegotiate',
     reason: track.url ? 'server_burn_in' : 'missing_external_url',

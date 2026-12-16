@@ -256,6 +256,9 @@ export class SessionNegotiator {
     supportsNativeHls: boolean;
     forceTranscode: boolean;
     preferredSubIdx: number | undefined;
+    preferredAudioLang?: string;
+    preferredSubLang?: string;
+    preferredSubDisabled?: boolean;
     requireSubtitle: boolean;
     onNewPlayback: () => void;
     onSuccess: (resp: PlaybackSessionResponse) => void;
@@ -313,6 +316,9 @@ export class SessionNegotiator {
         ? params.state.selectedAudioIdx
         : params.state.negotiatedAudioIdx,
       preferred_sub_idx: params.preferredSubIdx,
+      preferred_audio_lang: crossing ? undefined : params.preferredAudioLang,
+      preferred_sub_lang: params.preferredSubLang,
+      preferred_sub_disabled: params.preferredSubDisabled || undefined,
       start_position_ms: this.resumeTargetMs,
       force_transcode: params.forceTranscode || undefined,
       client: capability,

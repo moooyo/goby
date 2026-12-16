@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ConfirmDialog } from '@goby/shared/ConfirmDialog';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
+import type { RealtimeStatus } from '@goby/shared/realtimeEvents';
 import type {
   AdminClient,
   JobState,
@@ -22,12 +23,14 @@ import type { LibrariesTab, ScanHistoryEntry } from './libraries/librariesHelper
 
 export interface LibrariesPageProps {
   client: AdminClient;
+  realtimeStatus?: RealtimeStatus;
   initialTab?: LibrariesTab;
   initialJobStateFilter?: '' | JobState;
 }
 
 export function LibrariesPage({
   client,
+  realtimeStatus = 'disconnected',
   initialTab,
   initialJobStateFilter,
 }: LibrariesPageProps) {
@@ -92,7 +95,7 @@ export function LibrariesPage({
   }, []);
 
   const hasJobFilters = Boolean(jobStateFilter || jobKindFilter);
-  const pollMs = jobsAutoPoll ? 5000 : undefined;
+  const pollMs = jobsAutoPoll && realtimeStatus !== 'connected' ? 5000 : undefined;
 
   const librariesQuery = useQuery(
     'libraries',

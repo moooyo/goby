@@ -22,13 +22,12 @@ import (
 const pgEmbySummarySelect = `
 	SELECT ci.id, ci.library_id, ci.kind, ci.title, ci.sort_title, ci.original_title,
 		ci.release_year, ci.premiere_date, ci.parental_rating, ci.community_rating, ci.added_at,
-		COALESCE(cm.artwork->>'poster', ''), COALESCE(cm.artwork->>'backdrop', ''),
+		COALESCE(ci.artwork->>'poster', ''), COALESCE(ci.artwork->>'backdrop', ''),
 		COALESCE((SELECT mv.duration_ms FROM media_versions mv WHERE mv.item_id = ci.id AND mv.primary_asset_id IS NOT NULL ORDER BY mv.is_default DESC, mv.id ASC LIMIT 1), 0),
-		co.series_id, co.parent_id, co.group_num, co.item_num, COALESCE(cm.tags, '{}'::text[])
+		co.series_id, co.parent_id, co.group_num, co.item_num, COALESCE(ci.tags, '{}'::text[])
 	FROM catalog_items ci
 	JOIN libraries l ON l.id = ci.library_id
-	LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-	LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id`
+	LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme`
 
 type testLibraryData struct {
 	Library catalog.LibraryView
@@ -261,7 +260,7 @@ func (r *testCatalogRepo) syncToPG(t testing.TB) {
 		artJ, _ := json.Marshal(art)
 		extJ, _ := json.Marshal(extIDs)
 		ratJ, _ := json.Marshal(ratings)
-		batch.Queue(`INSERT INTO catalog_metadata (item_id, overview, tagline, studio_names, genres, tags, external_ids, ratings, artwork) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb) ON CONFLICT (item_id) DO NOTHING`,
+		batch.Queue(`UPDATE catalog_items SET overview = $2, tagline = $3, studio_names = $4, genres = $5, tags = $6, external_ids = $7::jsonb, ratings = $8::jsonb, artwork = $9::jsonb WHERE id = $1`,
 			it.ID, overview, tagline, studios, genres, tags, string(extJ), string(ratJ), string(artJ))
 		for prov, ext := range extIDs {
 			batch.Queue(`INSERT INTO catalog_item_external_ids (item_id, provider, ext_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, it.ID, prov, ext)
@@ -453,7 +452,7 @@ func appendEmbyAccessConds(conds []string, args *[]any, access catalog.UserAcces
 			}
 		}
 		if len(lower) > 0 {
-			conds = append(conds, "NOT EXISTS (SELECT 1 FROM unnest(COALESCE(cm.tags, '{}')) tg WHERE lower(tg) = ANY("+add(lower)+"::text[]))")
+			conds = append(conds, "NOT EXISTS (SELECT 1 FROM unnest(COALESCE(ci.tags, '{}')) tg WHERE lower(tg) = ANY("+add(lower)+"::text[]))")
 		}
 	}
 	return conds
@@ -472,7 +471,7 @@ func (r *testCatalogRepo) QueryLibrary(
 	conds = appendEmbyAccessConds(conds, &args, access)
 	where := strings.Join(conds, " AND ")
 	var total int
-	if err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM catalog_items ci JOIN libraries l ON l.id = ci.library_id LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id WHERE `+where, args...).Scan(&total); err != nil {
+	if err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM catalog_items ci JOIN libraries l ON l.id = ci.library_id WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	dir := "ASC"

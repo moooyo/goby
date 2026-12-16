@@ -24,6 +24,58 @@ func principalFromContext(ctx context.Context) (identity.Principal, bool) {
 	return p, ok
 }
 
+const maxCachedTicketAccessEntries = 4096
+
+type cachedUserAccess struct {
+	policyVersion int32
+	authGen       int64
+	access        catalog.UserAccess
+}
+
+func (a *Adapter) rememberUserAccess(u identity.User) {
+	if a == nil || u.ID <= 0 || u.Disabled {
+		return
+	}
+	entry := cachedUserAccess{
+		policyVersion: u.PolicyVersion,
+		authGen:       u.AuthGen,
+		access:        u.CatalogAccess(),
+	}
+	a.accessMu.Lock()
+	if a.accessCache == nil {
+		a.accessCache = make(map[int64]cachedUserAccess)
+	}
+	if cur, ok := a.accessCache[u.ID]; ok && cur.policyVersion == entry.policyVersion && cur.authGen == entry.authGen {
+		a.accessCache[u.ID] = entry
+		a.accessMu.Unlock()
+		return
+	}
+	if len(a.accessCache) >= maxCachedTicketAccessEntries {
+		clear(a.accessCache)
+	}
+	a.accessCache[u.ID] = entry
+	a.accessMu.Unlock()
+}
+
+func (a *Adapter) lookupUserAccess(userID int64, policyVersion int32, authGen int64, allowZeroPolicy bool) (catalog.UserAccess, bool) {
+	if a == nil || userID <= 0 {
+		return catalog.UserAccess{}, false
+	}
+	a.accessMu.RLock()
+	entry, ok := a.accessCache[userID]
+	a.accessMu.RUnlock()
+	if !ok {
+		return catalog.UserAccess{}, false
+	}
+	if authGen > 0 && entry.authGen > 0 && authGen != entry.authGen {
+		return catalog.UserAccess{}, false
+	}
+	if (!allowZeroPolicy || policyVersion > 0) && policyVersion != entry.policyVersion {
+		return catalog.UserAccess{}, false
+	}
+	return entry.access, true
+}
+
 func (a *Adapter) resolveEmbyToken(w http.ResponseWriter, r *http.Request, tok string) (identity.Principal, bool) {
 	if a.identity == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
@@ -38,6 +90,7 @@ func (a *Adapter) resolveEmbyToken(w http.ResponseWriter, r *http.Request, tok s
 		}
 		return identity.Principal{}, false
 	}
+	a.rememberUserAccess(p.User)
 	return p, true
 }
 
@@ -63,28 +116,53 @@ func (a *Adapter) requireAuth(next http.HandlerFunc) http.Handler {
 	})
 }
 
-func (a *Adapter) verifyTicketUser(w http.ResponseWriter, r *http.Request, userID int64, policyVersion int32, allowZeroPolicy bool) (identity.User, bool) {
-	if userID <= 0 {
+// verifyTicketClaimsStateless validates HMAC-verified capability ticket claims
+// against identity's lock-free RevocationCache and the per-epoch cached
+// catalog.UserAccess (populated on token auth), executing zero PostgreSQL
+// queries on the hot path while immediately rejecting disabled users, revoked
+// sessions, and stale AuthGen/PolicyVersion epochs.
+func (a *Adapter) verifyTicketClaimsStateless(w http.ResponseWriter, r *http.Request, claims ticket.Claims, allowZeroPolicy bool) (catalog.UserAccess, bool) {
+	if claims.UserID <= 0 {
 		writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
-		return identity.User{}, false
+		return catalog.UserAccess{}, false
 	}
-	u, err := a.identity.GetUser(r.Context(), userID)
+	if !allowZeroPolicy && claims.PolicyVersion <= 0 {
+		writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
+		return catalog.UserAccess{}, false
+	}
+	if rev := a.identity.RevocationCache(); rev != nil {
+		if err := rev.CheckTicket(claims, a.now().UTC()); err != nil {
+			writeEmbyError(w, http.StatusUnauthorized, "ticket revoked or stale policy")
+			return catalog.UserAccess{}, false
+		}
+	}
+	if access, ok := a.lookupUserAccess(claims.UserID, claims.PolicyVersion, claims.AuthGen, allowZeroPolicy); ok {
+		return access, true
+	}
+	// Cold cache miss only (e.g., ticket minted before any token request on this instance):
+	// load once, verify policy/disabled state, and cache for subsequent ticket requests.
+	u, err := a.identity.GetUser(r.Context(), claims.UserID)
 	if err != nil {
 		writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
-		return identity.User{}, false
+		return catalog.UserAccess{}, false
 	}
 	if u.Disabled {
 		writeEmbyError(w, http.StatusForbidden, "user account disabled")
-		return identity.User{}, false
+		return catalog.UserAccess{}, false
 	}
-	if (!allowZeroPolicy || policyVersion > 0) && policyVersion < u.PolicyVersion {
+	if (!allowZeroPolicy || claims.PolicyVersion > 0) && claims.PolicyVersion < u.PolicyVersion {
 		writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
-		return identity.User{}, false
+		return catalog.UserAccess{}, false
 	}
-	return u, true
+	if claims.AuthGen > 0 && u.AuthGen > 0 && claims.AuthGen < u.AuthGen {
+		writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
+		return catalog.UserAccess{}, false
+	}
+	a.rememberUserAccess(u)
+	return u.CatalogAccess(), true
 }
 
-func (a *Adapter) authorizeBlobTicketForUser(w http.ResponseWriter, r *http.Request, blobKey string) (identity.User, bool) {
+func (a *Adapter) authorizeBlobTicketStateless(w http.ResponseWriter, r *http.Request, blobKey string, allowZeroPolicy bool) (catalog.UserAccess, bool) {
 	claims, err := a.mediaPlane.AuthorizeBlobRequest(r, blobKey)
 	if err != nil {
 		if errors.Is(err, mediaplane.ErrForbidden) {
@@ -92,9 +170,9 @@ func (a *Adapter) authorizeBlobTicketForUser(w http.ResponseWriter, r *http.Requ
 		} else {
 			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
 		}
-		return identity.User{}, false
+		return catalog.UserAccess{}, false
 	}
-	return a.verifyTicketUser(w, r, claims.UserID, claims.PolicyVersion, false)
+	return a.verifyTicketClaimsStateless(w, r, claims.ToRevocationClaims(), allowZeroPolicy)
 }
 
 type embyMediaAuthOptions struct {
@@ -110,8 +188,9 @@ type embyMediaAuthResult struct {
 	SuppliedBlobKey string
 }
 
-// authorizeEmbyMediaRequest unifies Emby token and dual-ticket (b1. blob ticket
-// or t1. asset ticket) authorization for image, subtitle, and trickplay BIF routes.
+// authorizeEmbyMediaRequest unifies Emby token and stateless dual-ticket
+// (b1. blob ticket or t1. asset ticket) authorization for image, subtitle, and
+// trickplay BIF routes with zero database round trips on ticket paths.
 func (a *Adapter) authorizeEmbyMediaRequest(w http.ResponseWriter, r *http.Request, opts embyMediaAuthOptions) (embyMediaAuthResult, bool) {
 	if tok := extractEmbyToken(r); tok != "" {
 		p, ok := a.resolveEmbyToken(w, r, tok)
@@ -138,19 +217,19 @@ func (a *Adapter) authorizeEmbyMediaRequest(w http.ResponseWriter, r *http.Reque
 			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
 			return embyMediaAuthResult{}, false
 		}
-		// Verify object-bound b1 HMAC + revocation cache BEFORE any catalog or identity lookup.
-		u, ok := a.authorizeBlobTicketForUser(w, r, suppliedBlobKey)
+		// Verify object-bound b1 HMAC + lock-free revocation cache BEFORE any catalog lookup.
+		access, ok := a.authorizeBlobTicketStateless(w, r, suppliedBlobKey, opts.AllowZeroPolicy)
 		if !ok {
 			return embyMediaAuthResult{}, false
 		}
 		return embyMediaAuthResult{
-			Access:          u.CatalogAccess(),
+			Access:          access,
 			ViaTicket:       true,
 			SuppliedBlobKey: suppliedBlobKey,
 		}, true
 	}
 
-	// Verify path-scoped t1 HMAC + revocation cache BEFORE any catalog or identity lookup.
+	// Verify path-scoped t1 HMAC + lock-free revocation cache BEFORE any catalog lookup.
 	claims, err := a.mediaPlane.AuthorizeRequest(r)
 	if err != nil {
 		if errors.Is(err, mediaplane.ErrForbidden) {
@@ -164,12 +243,12 @@ func (a *Adapter) authorizeEmbyMediaRequest(w http.ResponseWriter, r *http.Reque
 		writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
 		return embyMediaAuthResult{}, false
 	}
-	u, ok := a.verifyTicketUser(w, r, claims.UserID, claims.PolicyVersion, opts.AllowZeroPolicy)
+	access, ok := a.verifyTicketClaimsStateless(w, r, claims, opts.AllowZeroPolicy)
 	if !ok {
 		return embyMediaAuthResult{}, false
 	}
 	return embyMediaAuthResult{
-		Access:        u.CatalogAccess(),
+		Access:        access,
 		ViaTicket:     true,
 		TicketAssetID: claims.AssetID,
 	}, true

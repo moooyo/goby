@@ -183,19 +183,18 @@ func TestTranscodeAdapterBuildSegmentRequestAudioBitrateScaling(t *testing.T) {
 type stubAdapterFrameRunner struct{}
 
 func (stubAdapterFrameRunner) RunStreamFrames(
-	_ context.Context,
+	ctx context.Context,
 	req compute.SegmentRequest,
 	emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error,
 ) error {
 	if err := emitPart(-1, mediaframe.Header{Type: mediaframe.TypeInit}, []byte("init"), true); err != nil {
 		return err
 	}
-	for seg := req.SegmentIndex; seg < req.SegmentIndex+12; seg++ {
-		if err := emitPart(seg, mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart}, []byte("seg"), true); err != nil {
-			return err
-		}
+	if err := emitPart(req.SegmentIndex, mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart}, []byte("seg"), true); err != nil {
+		return err
 	}
-	return nil
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func TestTranscodeAdapterPropagatesIntentRevisionToSegmentRequest(t *testing.T) {

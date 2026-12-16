@@ -1,7 +1,9 @@
 import type { PlaybackSessionResponse } from '../../lib/api.ts';
 import type { BifThumbnailCache } from '../../lib/bif.ts';
+import { warmHardwareDecodeCapabilities } from '../../lib/capabilities.ts';
 import { DownloadMeter, effectiveDownloads } from '../../lib/downloadMeter.ts';
 import { msToSeconds, secondsToMs } from '../../lib/format.ts';
+import { computeBufferAheadSec } from '../../lib/playerStats.ts';
 import {
   computeRetryResumeTargetMs,
   formatVideoMediaError,
@@ -177,6 +179,7 @@ export class PlayerController {
       this.handleVideoElementError(this.state.sessionEpoch, video.error);
     };
     const onLoadedData = () => this.scheduleBifPrefetch();
+    const onProgress = () => this.scheduleBifPrefetch();
     const onTimeUpdate = () => this.onVideoTimeUpdate(this.toPresentationMs(video.currentTime));
     const onDurationChange = () => {
       if (Number.isFinite(video.duration) && video.duration > 0) {
@@ -207,6 +210,7 @@ export class PlayerController {
       ['pause', onPause],
       ['error', onError],
       ['loadeddata', onLoadedData],
+      ['progress', onProgress],
       ['timeupdate', onTimeUpdate],
       ['durationchange', onDurationChange],
       ['resize', onResize],
@@ -277,6 +281,7 @@ export class PlayerController {
   }
 
   loadCapabilities(): void {
+    void warmHardwareDecodeCapabilities();
     this.metadata.loadCapabilities((renditionLadder) => this.patchState({ renditionLadder }));
   }
 
@@ -683,7 +688,26 @@ export class PlayerController {
   };
 
   readonly scheduleBifPrefetch = (): void => {
-    this.progress.scheduleBifPrefetch(this.state.session !== null, this.ensureBifLoaded);
+    this.progress.scheduleBifPrefetch(
+      this.state.session !== null,
+      this.ensureBifLoaded,
+      this.videoElement
+        ? () => {
+            const v = this.videoElement;
+            if (!v || !v.buffered) return null;
+            const nowSec = Number.isFinite(v.currentTime) ? v.currentTime : 0;
+            const aheadSec = computeBufferAheadSec(v.buffered, nowSec);
+            const totalSec =
+              Number.isFinite(v.duration) && v.duration > 0
+                ? v.duration
+                : this.latestDurMs > 0
+                  ? this.latestDurMs / 1000
+                  : 0;
+            const remainingSec = totalSec > 0 ? Math.max(0, totalSec - nowSec) : 0;
+            return { aheadSec, remainingSec };
+          }
+        : undefined,
+    );
   };
 
   readonly sendStopOnce = (): void => {
@@ -848,10 +872,17 @@ export class PlayerController {
       createNegotiatingPatch(nextSessionEpoch, this.state.renegotiateCount, isRenegotiate),
     );
 
-    const { preferredSubIdx, requireSubtitle } = this.tracks.resolveNegotiationSubtitleParams(
-      this.state.selectedSubIdx,
-      this.prefs.preferred_sub_lang,
-    );
+    const {
+      preferredSubIdx,
+      requireSubtitle,
+      preferredAudioLang,
+      preferredSubLang,
+      preferredSubDisabled,
+    } = this.tracks.resolveNegotiationTrackHints({
+      target,
+      state: this.state,
+      prefs: this.prefs,
+    });
 
     const supportsNativeHls = this.callbacks.getSupportsNativeHls
       ? this.callbacks.getSupportsNativeHls()
@@ -865,6 +896,9 @@ export class PlayerController {
       supportsNativeHls,
       forceTranscode: this.isForceTranscodeActive(),
       preferredSubIdx,
+      preferredAudioLang,
+      preferredSubLang,
+      preferredSubDisabled,
       requireSubtitle,
       onNewPlayback: () => this.progress.resetForNewPlayback(),
       isStillCurrent: () => this.state.sessionEpoch === nextSessionEpoch,

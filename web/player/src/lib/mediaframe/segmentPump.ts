@@ -15,6 +15,7 @@ export const MAX_SEGMENT_RETRIES = 3;
 export const SEGMENT_RETRY_BACKOFF_MS: readonly number[] = [250, 750, 1500];
 export const ONLINE_WAIT_TIMEOUT_MS = 30_000;
 const SHORT_TAIL_EOS_TOLERANCE_MS = 250;
+const PARALLEL_RECOVERY_SEGMENTS = 2;
 
 export function isNonRetryableHttpStatus(status: number): boolean {
   return (
@@ -370,7 +371,7 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
   let segIdx = initPos.segIdx;
   let pendingSeekMs: number | null = initPos.pendingSeekMs;
   let segRetries = 0;
-  let parallelFailed = false;
+  let parallelCooldownSegs = 0;
   let wasmFirstInEpoch = true;
   let hasReceivedAnySegment = false;
   let lastSegEndMs: number | null = null;
@@ -540,7 +541,7 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
             ctx.onFatalError('Unexpected CMAF segment index', { deterministic: true });
             return;
           }
-          const width = parallelFailed ? 1 : Math.min(4, Math.max(1, Math.floor(ctx.downloadWidth())));
+          const width = parallelCooldownSegs > 0 ? 1 : Math.min(4, Math.max(1, Math.floor(ctx.downloadWidth())));
           ahead.fill(meta.segIdx, authoritativeTotalSegs, width, (index) =>
             buildSegmentUrl(ctx.track, index, null, ctx.resolveUrl),
           );
@@ -578,7 +579,7 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
           const nextIdx: number = resolvedIdx + 1;
           const canLookahead =
             !isLastSeg &&
-            !parallelFailed &&
+            parallelCooldownSegs === 0 &&
             (pendingSeekMs === null || meta.segIdx !== null) &&
             Number.isFinite(knownTotalSegs) &&
             nextIdx < knownTotalSegs &&
@@ -678,6 +679,7 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
             segEndMs: meta.segEndMs,
           });
           segRetries = 0;
+          if (parallelCooldownSegs > 0) parallelCooldownSegs -= 1;
           pendingSeekMs = null;
           segIdx = resolvedIdx + 1;
           if (Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
@@ -834,6 +836,7 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
         if (switched) return;
 
         segRetries = 0;
+        if (parallelCooldownSegs > 0) parallelCooldownSegs -= 1;
         pendingSeekMs = null;
         segIdx = resolvedIdx + 1;
 
@@ -842,9 +845,10 @@ async function runSegmentPump(ctx: SegmentPumpContext, ahead?: DownloadWindow): 
           return;
         }
       } catch (err) {
-        // A proxy that dislikes concurrent requests must not trigger a retry
-        // storm. Resume sequentially until a new seek or track epoch.
-        parallelFailed = true;
+        // Back off to sequential reads for a bounded cooldown after a transient
+        // failure to avoid retry storms, then automatically resume parallel reads
+        // once subsequent segments succeed cleanly.
+        parallelCooldownSegs = PARALLEL_RECOVERY_SEGMENTS;
         ahead?.cancel();
         cancelWasmLookahead();
         segAc.abort();

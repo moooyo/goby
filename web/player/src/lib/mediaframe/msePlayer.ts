@@ -213,9 +213,7 @@ export class NativeMediaFramePlayer {
     this.usesPooledWasmAudio = !opts.wasmAudioDecoder;
     this.engine = engine;
     this.budget = new BufferBudget(engine.kind);
-    this.seekCoordinator = new SeekCoordinator({
-      rapidSeekDebounceMs: this.rapidSeekDebounceMs,
-    });
+    this.seekCoordinator = new SeekCoordinator();
 
     this.videoVariants = (opts.manifest.video_variants ?? []).filter(
       (v) => engine.ctor.isTypeSupported(trackMimeType('video', v.codec)),

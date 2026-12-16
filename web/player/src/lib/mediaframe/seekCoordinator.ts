@@ -2,16 +2,10 @@ import type {
   NativeStreamManifestDTO,
   NativeStreamTrackDTO,
 } from '@goby/shared/nativeSdk';
-import {
-  MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
-  MSE_RAPID_SEEK_BURST_WINDOW_MS,
-} from './mseFsm.ts';
 
 export const MAX_GAP_JUMP_SEC = 1.5;
 export const GAP_JUMP_NUDGE_SEC = 0.01;
 export const GAP_JUMP_COOLDOWN_MS = 500;
-export const RAPID_SEEK_BURST_WINDOW_MS = MSE_RAPID_SEEK_BURST_WINDOW_MS;
-export const DEFAULT_RAPID_SEEK_DEBOUNCE_MS = MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS;
 
 export interface InitialPullPosition {
   readonly segIdx: number;
@@ -322,57 +316,24 @@ export function buildSegmentUrl(
 }
 
 export interface SeekCoordinatorOptions {
-  readonly rapidSeekDebounceMs?: number;
   readonly nowMs?: () => number;
 }
 
-export type SeekHandlingOutcome =
-  | 'ignored_initial'
-  | 'ignored_gap_jump'
-  | 'buffered'
-  | 'debounced'
-  | 'committed';
-
-export interface SeekHandlingCallbacks {
-  readonly isBuffered: (targetSec: number) => boolean;
-  readonly onAbortInFlight: () => void;
-  readonly onCommitSeek: (targetSec: number, seekEpoch: number) => void;
-  /**
-   * Invoked when a seek (or the landing target of a debounced rapid seek burst)
-   * falls inside an already-buffered range so the caller can verify active
-   * forward supply on every track without re-downloading buffered data.
-   */
-  readonly onBufferedSeek?: (targetSec: number, hadPendingAbort: boolean) => void;
-}
-
 /**
- * Coordinates monotonic seek epochs, startup initial-seek deduplication,
- * rapid-seek coalescing/debounce, and PTS/IDR buffer-gap jump cooldowns.
+ * Coordinates startup initial-seek deduplication and PTS/IDR buffer-gap jump
+ * cooldowns alongside the deterministic MSE seek FSM (`mseFsm.ts`).
  */
 export class SeekCoordinator {
-  private readonly rapidSeekDebounceMs: number;
   private readonly nowMs: () => number;
 
   private destroyed = false;
-  private seekEpoch = 0;
   private pendingInitialSeekSec: number | null = null;
   private lastGapJumpTarget: number | null = null;
   private lastGapJumpAtMs = -Infinity;
   private stallPendingGapCheck = false;
-  private lastUnbufferedSeekAtMs = -Infinity;
-  private seekDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingDebouncedSeekSec: number | null = null;
 
   constructor(opts: SeekCoordinatorOptions = {}) {
-    this.rapidSeekDebounceMs = Math.max(
-      0,
-      opts.rapidSeekDebounceMs ?? DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
-    );
     this.nowMs = opts.nowMs ?? (() => performance.now());
-  }
-
-  getSeekEpoch(): number {
-    return this.seekEpoch;
   }
 
   setPendingInitialSeek(sec: number | null): void {
@@ -457,84 +418,10 @@ export class SeekCoordinator {
     return null;
   }
 
-  /**
-   * Handles a `<video>` `seeking` event: suppresses duplicate startup seeks and
-   * self-triggered gap jumps, skips buffered seeks, coalesces rapid unbuffered
-   * seek bursts via `rapidSeekDebounceMs`, and commits isolated unbuffered seeks
-   * immediately.
-   */
-  handleSeeking(
-    targetSec: number,
-    callbacks: SeekHandlingCallbacks,
-  ): SeekHandlingOutcome {
-    if (this.destroyed) return 'buffered';
-
-    const ignored = this.shouldIgnoreSeeking(targetSec);
-    if (ignored) {
-      return ignored;
-    }
-
-    if (callbacks.isBuffered(targetSec)) {
-      const hadPendingAbort = this.seekDebounceTimer !== null;
-      this.clearDebounceTimer();
-      if (hadPendingAbort) {
-        this.seekEpoch += 1;
-      }
-      callbacks.onBufferedSeek?.(targetSec, hadPendingAbort);
-      return 'buffered';
-    }
-
-    const now = this.nowMs();
-    const isRapidBurst =
-      this.rapidSeekDebounceMs > 0 &&
-      (this.seekDebounceTimer !== null ||
-        now - this.lastUnbufferedSeekAtMs < RAPID_SEEK_BURST_WINDOW_MS);
-    this.lastUnbufferedSeekAtMs = now;
-
-    if (isRapidBurst) {
-      // Abort in-flight requests immediately so rapid keyboard/skip taps do not
-      // pile up redundant server transcode/remux starts, then coalesce onto the final target.
-      this.seekEpoch += 1;
-      this.pendingDebouncedSeekSec = targetSec;
-      callbacks.onAbortInFlight();
-      if (this.seekDebounceTimer !== null) {
-        clearTimeout(this.seekDebounceTimer);
-      }
-      this.seekDebounceTimer = setTimeout(() => {
-        this.seekDebounceTimer = null;
-        const finalTarget = this.pendingDebouncedSeekSec;
-        this.pendingDebouncedSeekSec = null;
-        if (this.destroyed || finalTarget === null) return;
-        if (callbacks.isBuffered(finalTarget)) {
-          callbacks.onBufferedSeek?.(finalTarget, true);
-          return;
-        }
-        this.seekEpoch += 1;
-        this.stallPendingGapCheck = true;
-        callbacks.onCommitSeek(finalTarget, this.seekEpoch);
-      }, this.rapidSeekDebounceMs);
-      return 'debounced';
-    }
-
-    this.seekEpoch += 1;
-    this.stallPendingGapCheck = true;
-    callbacks.onCommitSeek(targetSec, this.seekEpoch);
-    return 'committed';
-  }
-
   destroy(): void {
     this.destroyed = true;
     this.pendingInitialSeekSec = null;
     this.lastGapJumpTarget = null;
     this.stallPendingGapCheck = false;
-    this.clearDebounceTimer();
-  }
-
-  private clearDebounceTimer(): void {
-    this.pendingDebouncedSeekSec = null;
-    if (this.seekDebounceTimer !== null) {
-      clearTimeout(this.seekDebounceTimer);
-      this.seekDebounceTimer = null;
-    }
   }
 }

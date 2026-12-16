@@ -1048,6 +1048,31 @@ test('failed speculative request is retried in sequence; missing segment is fata
   assert.equal(calls.filter((n) => n === 1).length, 2);
 });
 
+test('parallel lookahead recovers after a transient single-segment failure once cooldown segments succeed', async (t) => {
+  const appended: number[] = [];
+  const speculative: number[] = [];
+  let seg1Failures = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const i = Number(url.split('/').pop()!.split('.')[0]);
+    if (init?.priority === 'low') speculative.push(i);
+    if (i === 1 && seg1Failures === 0) {
+      seg1Failures += 1;
+      throw new TypeError('transient hiccup');
+    }
+    return makeChunkedResponse([makeFrag(i)], segmentHeaders(i, 6));
+  });
+  await parallelPump(new AbortController().signal, appended, {
+    retryBackoffMs: [0],
+  });
+  assert.deepEqual(appended, [0, 1, 2, 3, 4, 5]);
+  // After seg 1 transient failure -> seg 1 retry and seg 2 run sequentially (cooldown=2),
+  // then parallel lookahead resumes for later segments (e.g. seg 4/5)!
+  assert.ok(
+    speculative.some((idx) => idx >= 4),
+    `expected parallel lookahead to recover on later segments, got speculative=${JSON.stringify(speculative)}`,
+  );
+});
+
 test('runtime server downgrade retires future reads without aborting ordered playback', async (t) => {
   const appended: number[] = [];
   const speculative: number[] = [];

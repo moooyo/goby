@@ -94,28 +94,15 @@ func (a *Adapter) buildHandler() http.Handler {
 	auth("POST /emby/sessions/capabilities/full", handleNoContent)
 	auth("POST /emby/sessions/{sessionId}/playing/{command}", a.handleRemotePlayCommand)
 
-	var mpHandler http.Handler
-	if a.mediaPlane != nil {
-		mpHandler = a.mediaPlane.Handler()
-	}
-	return canonicalizeEmbyPath(mux, mpHandler)
+	return canonicalizeEmbyPath(mux)
 }
 
-// canonicalizeEmbyPath routes /media/v1/* directly to the stateless mediaplane
-// handler (preserving exact path casing and skipping Emby auth), and normalizes
-// both /emby/... and bare /... Emby paths in arbitrary casing to lowercase /emby/...
-func canonicalizeEmbyPath(embyMux, mediaPlaneHandler http.Handler) http.Handler {
+// canonicalizeEmbyPath normalizes both /emby/... and bare /... Emby paths in
+// arbitrary casing to lowercase /emby/... (/media/v1/* is mounted directly by
+// router.BuildPrimaryHandler and never enters the Emby adapter).
+func canonicalizeEmbyPath(embyMux http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origPath := r.URL.Path
-		if strings.HasPrefix(origPath, "/media/v1/") {
-			if mediaPlaneHandler != nil {
-				mediaPlaneHandler.ServeHTTP(w, r)
-				return
-			}
-			http.NotFound(w, r)
-			return
-		}
-
 		canon := normalizeEmbyPath(origPath)
 		if canon == origPath {
 			embyMux.ServeHTTP(w, r)

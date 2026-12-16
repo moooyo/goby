@@ -203,22 +203,17 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 	}
 
 	stopReq.TerminalOpID = "emby:" + playstate.FormatPlaybackID(stopReq.PlaybackID)
-	result, err := a.playstate.StopPlayback(r.Context(), stopReq)
-	if err != nil {
+	var fallbackSessionID int64
+	if !hasExplicitSession && principal.SessionID > 0 {
+		fallbackSessionID = principal.SessionID
+	}
+	if _, err := a.playbackFacade.StopPlayback(r.Context(), stopReq, fallbackSessionID); err != nil {
 		if hasExplicitSession {
 			writeEmbyError(w, http.StatusConflict, "could not stop playback")
 		} else {
 			writeEmbyError(w, http.StatusInternalServerError, "failed to record playback stop")
 		}
 		return
-	}
-	if a.releaseSession != nil {
-		if !result.Deduplicated {
-			a.releaseSession(stopReq.PlaybackID)
-		}
-		if !hasExplicitSession && principal.SessionID > 0 && principal.SessionID != stopReq.PlaybackID {
-			a.releaseSession(principal.SessionID)
-		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

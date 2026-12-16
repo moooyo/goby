@@ -4,37 +4,18 @@ import {
   useMemo,
   useRef,
   useState,
-  type Dispatch,
   type RefObject,
-  type SetStateAction,
 } from 'react';
 import type { PlaybackMarker } from '../../lib/api.ts';
 import { extractChapterMarkers, findActiveChapter } from '../../lib/bif.ts';
+import type { PlaybackClock } from './playbackClock.ts';
 import type { PlayerController } from './playerStore.ts';
 import type { ScrubPreviewState } from './types.ts';
 
-export interface UseScrubPreviewOptions {
-  controller: PlayerController;
-  scrubberTrackRef: RefObject<HTMLDivElement | null>;
-  markers: readonly PlaybackMarker[] | undefined;
-  effectiveDurationMs: number;
-  bifReadyNonce: number;
-  setScrubPreview: Dispatch<SetStateAction<ScrubPreviewState | null>>;
-  setScrubbingMs: Dispatch<SetStateAction<number | null>>;
-  seekToMs: (targetMs: number) => void;
-}
-
-export function useScrubPreview({
-  controller,
-  scrubberTrackRef,
-  markers,
-  effectiveDurationMs,
-  bifReadyNonce,
-  setScrubPreview,
-  setScrubbingMs,
-  seekToMs,
-}: UseScrubPreviewOptions) {
-  const { playbackClock, scrubTracker, ensureBifLoaded } = controller;
+export function useChapterMarkers(
+  markers: readonly PlaybackMarker[] | undefined,
+  playbackClock: PlaybackClock,
+) {
   const chapters = useMemo(() => extractChapterMarkers(markers), [markers]);
   const [activeChapter, setActiveChapter] = useState<PlaybackMarker | null>(null);
 
@@ -54,20 +35,71 @@ export function useScrubPreview({
     return playbackClock.subscribe(update);
   }, [chapters, playbackClock]);
 
-  // Refresh active hover thumbnail once a lazy BIF fetch finishes.
-  useEffect(() => {
-    if (bifReadyNonce === 0) return;
-    setScrubPreview((prev) => {
-      if (!prev) return prev;
-      const thumbUrl = controller.isCurrentPart(prev.ms) ? controller.getBifCache()?.getUrlAtMs(controller.toSourceMs(prev.ms)) ?? null : null;
-      return thumbUrl === prev.thumbUrl ? prev : { ...prev, thumbUrl };
-    });
-  }, [bifReadyNonce, controller, setScrubPreview]);
+  return { chapters, activeChapter };
+}
+
+export interface UseScrubPreviewOptions {
+  controller: PlayerController;
+  chapters: readonly PlaybackMarker[];
+  effectiveDurationMs: number;
+  bifReadyNonce: number;
+  resetScrubRef: RefObject<() => void>;
+  seekToMs: (targetMs: number) => void;
+  onScrubbingChange: (scrubbing: boolean) => void;
+}
+
+/**
+ * Isolates 60fps scrubber hover preview and pointer-drag state inside
+ * `PlayerScrubber` so pointermove frames never re-render `PlayerPageBody` or
+ * `PlayerControlsBar`, and caches track width in `ScrubPreviewState` to avoid
+ * synchronous layout reads during render.
+ */
+export function useScrubPreview({
+  controller,
+  chapters,
+  effectiveDurationMs,
+  bifReadyNonce,
+  resetScrubRef,
+  seekToMs,
+  onScrubbingChange,
+}: UseScrubPreviewOptions) {
+  const { scrubTracker, ensureBifLoaded } = controller;
+  const scrubberTrackRef = useRef<HTMLDivElement>(null);
+  const [scrubPreview, setScrubPreview] = useState<ScrubPreviewState | null>(null);
+  const [scrubbingMs, setScrubbingMs] = useState<number | null>(null);
 
   // Cache track geometry between resizes and coalesce pointermove hover updates via rAF.
   const cachedTrackRectRef = useRef<{ left: number; width: number } | null>(null);
   const pendingHoverClientXRef = useRef<number | null>(null);
   const hoverRafIdRef = useRef<number | null>(null);
+
+  const clearPendingScrubHover = useCallback(() => {
+    pendingHoverClientXRef.current = null;
+    cachedTrackRectRef.current = null;
+    if (hoverRafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(hoverRafIdRef.current);
+      hoverRafIdRef.current = null;
+    }
+  }, []);
+
+  resetScrubRef.current = () => {
+    clearPendingScrubHover();
+    setScrubbingMs(null);
+    setScrubPreview(null);
+    onScrubbingChange(false);
+  };
+
+  // Refresh active hover thumbnail once a lazy BIF fetch finishes.
+  useEffect(() => {
+    if (bifReadyNonce === 0) return;
+    setScrubPreview((prev) => {
+      if (!prev) return prev;
+      const thumbUrl = controller.isCurrentPart(prev.ms)
+        ? (controller.getBifCache()?.getUrlAtMs(controller.toSourceMs(prev.ms)) ?? null)
+        : null;
+      return thumbUrl === prev.thumbUrl ? prev : { ...prev, thumbUrl };
+    });
+  }, [bifReadyNonce, controller]);
 
   useEffect(() => {
     const invalidateRect = () => {
@@ -83,26 +115,35 @@ export function useScrubPreview({
     };
   }, []);
 
+  const readCachedTrackRect = useCallback(() => {
+    const track = scrubberTrackRef.current;
+    if (!track) return null;
+    let rect = cachedTrackRectRef.current;
+    if (!rect || rect.width <= 0) {
+      const measured = track.getBoundingClientRect();
+      if (measured.width <= 0) return null;
+      rect = { left: measured.left, width: measured.width };
+      cachedTrackRectRef.current = rect;
+    }
+    return rect;
+  }, []);
+
   const applyHoverClientX = useCallback(
     (clientX: number) => {
-      const track = scrubberTrackRef.current;
-      if (!track) return;
-      let rect = cachedTrackRectRef.current;
-      if (!rect || rect.width <= 0) {
-        const measured = track.getBoundingClientRect();
-        if (measured.width <= 0) return;
-        rect = { left: measured.left, width: measured.width };
-        cachedTrackRectRef.current = rect;
-      }
+      const rect = readCachedTrackRect();
+      if (!rect) return;
       ensureBifLoaded();
       const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
       const hoverMs = Math.round(ratio * effectiveDurationMs);
-      const thumbUrl = controller.isCurrentPart(hoverMs) ? controller.getBifCache()?.getUrlAtMs(controller.toSourceMs(hoverMs)) ?? null : null;
+      const thumbUrl = controller.isCurrentPart(hoverMs)
+        ? (controller.getBifCache()?.getUrlAtMs(controller.toSourceMs(hoverMs)) ?? null)
+        : null;
       const hoverChapter = findActiveChapter(chapters, hoverMs);
       setScrubPreview((prev) => {
         if (
           prev &&
           prev.ms === hoverMs &&
+          prev.trackWidth === rect.width &&
           prev.thumbUrl === thumbUrl &&
           prev.chapterTitle === hoverChapter?.title &&
           Math.abs(prev.ratio - ratio) < 0.0005
@@ -112,15 +153,16 @@ export function useScrubPreview({
         return {
           ms: hoverMs,
           ratio,
+          trackWidth: rect.width,
           thumbUrl,
           chapterTitle: hoverChapter?.title,
         };
       });
     },
-    [scrubberTrackRef, ensureBifLoaded, effectiveDurationMs, chapters, controller, setScrubPreview],
+    [readCachedTrackRect, ensureBifLoaded, effectiveDurationMs, chapters, controller],
   );
 
-  const updateScrubPreviewFromClientX = useCallback(
+  const handleTrackPointerMove = useCallback(
     (clientX: number) => {
       pendingHoverClientXRef.current = clientX;
       if (typeof requestAnimationFrame !== 'function') {
@@ -140,22 +182,36 @@ export function useScrubPreview({
     [applyHoverClientX],
   );
 
-  const clearPendingScrubHover = useCallback(() => {
-    pendingHoverClientXRef.current = null;
-    cachedTrackRectRef.current = null;
-    if (hoverRafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(hoverRafIdRef.current);
-      hoverRafIdRef.current = null;
+  const handleTrackPointerLeave = useCallback(() => {
+    clearPendingScrubHover();
+    if (!scrubTracker.isDragging()) {
+      setScrubPreview(null);
     }
-  }, []);
+  }, [clearPendingScrubHover, scrubTracker]);
+
+  const handlePointerDown = useCallback(
+    (currentMs: number) => {
+      ensureBifLoaded();
+      scrubTracker.beginPointerDrag(currentMs);
+      setScrubbingMs(currentMs);
+      onScrubbingChange(true);
+    },
+    [ensureBifLoaded, scrubTracker, onScrubbingChange],
+  );
 
   const commitActiveScrub = useCallback(() => {
     const targetMs = scrubTracker.commitPointerDrag();
     setScrubbingMs(null);
+    onScrubbingChange(false);
     if (targetMs !== null) {
       seekToMs(targetMs);
     }
-  }, [seekToMs, scrubTracker, setScrubbingMs]);
+  }, [seekToMs, scrubTracker, onScrubbingChange]);
+
+  const handlePointerEnd = useCallback(() => {
+    commitActiveScrub();
+    setScrubPreview(null);
+  }, [commitActiveScrub]);
 
   const handleScrubChange = useCallback(
     (nextMs: number) => {
@@ -165,35 +221,34 @@ export function useScrubPreview({
       } else {
         setScrubbingMs(nextMs);
       }
-      const thumbUrl = controller.isCurrentPart(nextMs) ? controller.getBifCache()?.getUrlAtMs(controller.toSourceMs(nextMs)) ?? null : null;
+      const thumbUrl = controller.isCurrentPart(nextMs)
+        ? (controller.getBifCache()?.getUrlAtMs(controller.toSourceMs(nextMs)) ?? null)
+        : null;
       const ch = findActiveChapter(chapters, nextMs);
       const isDragging = scrubTracker.isDragging();
+      const trackWidth = readCachedTrackRect()?.width ?? 0;
       setScrubPreview((prev) => {
         if (!prev && !isDragging) return prev;
         return {
           ms: nextMs,
           ratio: Math.max(0, Math.min(1, nextMs / effectiveDurationMs)),
+          trackWidth: trackWidth || prev?.trackWidth || 0,
           thumbUrl,
           chapterTitle: ch?.title,
         };
       });
     },
-    [
-      scrubTracker,
-      seekToMs,
-      setScrubbingMs,
-      controller,
-      chapters,
-      setScrubPreview,
-      effectiveDurationMs,
-    ],
+    [scrubTracker, seekToMs, controller, chapters, effectiveDurationMs, readCachedTrackRect],
   );
 
   return {
-    chapters,
-    activeChapter,
-    updateScrubPreviewFromClientX,
-    clearPendingScrubHover,
+    scrubberTrackRef,
+    scrubPreview,
+    scrubbingMs,
+    handleTrackPointerMove,
+    handleTrackPointerLeave,
+    handlePointerDown,
+    handlePointerEnd,
     commitActiveScrub,
     handleScrubChange,
   };

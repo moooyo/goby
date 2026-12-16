@@ -22,6 +22,7 @@
     "./hashRouter": "./hashRouter.ts",
     "./generated/v1Types": "./generated/v1Types.ts",
     "./generated/adminV1Types": "./generated/adminV1Types.ts",
-    "./tokens.css": "./tokens.css"
+    "./tokens.css": "./tokens.css",
+    "./fonts.css": "./fonts.css"
   }
 }

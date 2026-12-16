@@ -2,8 +2,8 @@ package mediaplane
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"path"
 	"strconv"
@@ -12,9 +12,31 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
-const maxHLSSubtitleBytes = 16 << 20 // 16 MiB cap for WebVTT HLS delivery
+const (
+	maxHLSSubtitleBytes = 16 << 20 // 16 MiB cap for WebVTT HLS delivery
+	maxSubtitleBytes    = 64 << 20 // 64 MiB safety cap for general subtitle conversion
+)
+
+// ErrUnsupportedSubtitleFormat is returned when a requested subtitle delivery
+// format or conversion target is unsupported.
+var ErrUnsupportedSubtitleFormat = errors.New("mediaplane: unsupported subtitle format")
+
+// SubtitleDeliveryRequest specifies a text subtitle stream to load or extract,
+// convert to Format (vtt/srt/ass/ssa), optionally shift by StartOffsetMS, and
+// serve over HTTP.
+type SubtitleDeliveryRequest struct {
+	AssetID       int64
+	StreamIndex   int
+	Codec         string
+	BlobKey       string
+	IsExternal    bool
+	Format        string
+	StartOffsetMS int64
+	MaxBytes      int64
+}
 
 func parseSubtitleTrackIndex(track string) (int, error) {
 	raw := strings.TrimSpace(track)
@@ -162,10 +184,91 @@ func (s *Service) ServeSubtitlePlaylist(
 	return nil
 }
 
+// ServeSubtitle loads or extracts a text subtitle track, converts it to
+// req.Format (caching converted blob outputs in segcache.Store when configured),
+// applies an optional req.StartOffsetMS timestamp shift, and writes the HTTP
+// response (honoring HEAD).
+func (s *Service) ServeSubtitle(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	req SubtitleDeliveryRequest,
+) error {
+	reqFmt := canonicalSubtitleOutputFormat(req.Format)
+	switch reqFmt {
+	case "vtt", "srt", "ass", "ssa":
+	default:
+		return fmt.Errorf("%w: %q", ErrUnsupportedSubtitleFormat, req.Format)
+	}
+
+	out, err := s.loadConvertedSubtitleBytes(ctx, req, reqFmt)
+	if err != nil {
+		return err
+	}
+	if req.StartOffsetMS > 0 {
+		out = []byte(subtitle.ShiftTimestamps(string(out), reqFmt, req.StartOffsetMS))
+	}
+	writeBytesResponse(w, r, subtitle.ContentType(reqFmt), cacheControlSubtitle, out)
+	return nil
+}
+
+func (s *Service) loadConvertedSubtitleBytes(
+	ctx context.Context,
+	req SubtitleDeliveryRequest,
+	reqFmt string,
+) ([]byte, error) {
+	if req.BlobKey == "" {
+		if req.IsExternal {
+			return nil, ErrTrackNotFound
+		}
+		extracted, _, err := s.ExtractEmbeddedSubtitle(ctx, req.AssetID, req.StreamIndex, reqFmt)
+		if err != nil {
+			return nil, err
+		}
+		return extracted, nil
+	}
+
+	maxBytes := req.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = maxSubtitleBytes
+	}
+	srcCodec := canonicalSubtitleOutputFormat(req.Codec)
+	if srcCodec == "" {
+		srcCodec = reqFmt
+	}
+
+	compute := func(computeCtx context.Context) ([]byte, error) {
+		raw, err := s.ReadSubtitleBlob(computeCtx, req.BlobKey, req.IsExternal, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+		if reqFmt == srcCodec && reqFmt != "vtt" {
+			return raw, nil
+		}
+		converted, convErr := subtitle.Convert(srcCodec, reqFmt, raw)
+		if convErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUnsupportedSubtitleFormat, convErr)
+		}
+		return converted, nil
+	}
+
+	if s.segments != nil && blob.IsValidKey(req.BlobKey) {
+		key := segcache.SegmentKey{
+			AssetID:       req.AssetID,
+			MediaRevision: 0,
+			ProfileHash:   "sub-blob-" + req.BlobKey,
+			Track:         fmt.Sprintf("sub-%s-%s", srcCodec, reqFmt),
+			Index:         0,
+		}
+		return s.segments.GetOrCompute(ctx, key, compute)
+	}
+	return compute(ctx)
+}
+
 // ServeSubtitleVTT serves a text subtitle track as UTF-8 WebVTT, backed by
-// BlobStore (with pure-Go conversion from SRT/ASS/SSA) or live pure-Go MKV
-// cluster extraction via ExtractEmbeddedSubtitle, honoring any ticket
-// [SegmentStartMS, SegmentEndMS) window offset.
+// BlobStore (with pure-Go conversion from SRT/ASS/SSA cached in segcache) or
+// live pure-Go MKV cluster extraction via ExtractEmbeddedSubtitle, honoring
+// any ticket [SegmentStartMS, SegmentEndMS) window offset.
 func (s *Service) ServeSubtitleVTT(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -192,39 +295,28 @@ func (s *Service) ServeSubtitleVTT(
 		return ErrTrackNotFound
 	}
 
-	var vttBytes []byte
+	blobKey := ""
 	if blob.IsValidKey(found.BlobKey) && s.hasSubtitleBlobStore(found.IsExternal) {
-		rc, _, bErr := s.openSubtitleBlob(ctx, found.BlobKey, found.IsExternal)
-		if bErr != nil {
-			return bErr
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(rc, maxHLSSubtitleBytes+1))
-		_ = rc.Close()
-		if readErr != nil {
-			return readErr
-		}
-		if len(raw) > maxHLSSubtitleBytes {
-			return ErrInvalidRequest
-		}
-		converted, convErr := subtitle.ToWebVTT(found.Codec, raw)
-		if convErr != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidRequest, convErr)
-		}
-		vttBytes = converted
-	} else if !found.IsExternal {
-		extracted, _, extErr := s.ExtractEmbeddedSubtitle(ctx, assetID, subIdx, "vtt")
-		if extErr != nil {
-			return extErr
-		}
-		vttBytes = extracted
-	} else {
+		blobKey = found.BlobKey
+	} else if found.IsExternal {
 		return ErrTrackNotFound
 	}
 
 	win := resolveMediaWindow(ctx, nil, asset.DurationMS)
-	if win.startMS > 0 {
-		vttBytes = []byte(subtitle.ShiftTimestamps(string(vttBytes), "vtt", win.startMS))
+	if err := s.ServeSubtitle(ctx, w, r, SubtitleDeliveryRequest{
+		AssetID:       assetID,
+		StreamIndex:   subIdx,
+		Codec:         found.Codec,
+		BlobKey:       blobKey,
+		IsExternal:    found.IsExternal,
+		Format:        "vtt",
+		StartOffsetMS: win.startMS,
+		MaxBytes:      maxHLSSubtitleBytes,
+	}); err != nil {
+		if errors.Is(err, ErrUnsupportedSubtitleFormat) {
+			return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		}
+		return err
 	}
-	writeBytesResponse(w, r, subtitleFormatContentType("vtt"), cacheControlSubtitle, vttBytes)
 	return nil
 }

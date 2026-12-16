@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GobyNativeClient } from '@goby/shared/nativeSdk';
-import { buildClientCapability } from './capabilities.ts';
+import {
+  buildClientCapability,
+  clearClientCapabilityCache,
+  warmHardwareDecodeCapabilities,
+} from './capabilities.ts';
+import { clearHardwareDecodeProbeCache } from './hardwareDecode.ts';
 import {
   disableClientPGS,
   disableClientVobSub,
@@ -179,5 +184,79 @@ test('direct FLAC, screen size and AC3 support are not MSE or decode limits', ()
   assert.equal(cap.client_wasm_audio_codecs, undefined);
   for (const limit of [cap.max_width, cap.max_height, cap.max_bitrate_bps, cap.max_audio_channels]) {
     assert.equal(limit, undefined);
+  }
+});
+
+test('buildClientCapability validates MSE codecs via mseTypeSupported and excludes non-smooth software codecs from MediaCapabilities', async () => {
+  clearClientCapabilityCache();
+  clearHardwareDecodeProbeCache();
+  try {
+    // MSE probe says H.264 + HEVC + AV1 are supported in MSE, VP9 is NOT (even if canPlayType says probably).
+    const capBefore = buildClientCapability({
+      canPlayType: () => 'probably',
+      supportsMseHls: true,
+      mseTypeSupported: (mime) => !mime.includes('vp9'),
+      matchMedia: () => ({ matches: true }),
+    });
+    assert.deepEqual(capBefore.video_codecs, ['h264', 'hevc', 'av1']);
+    assert.equal(capBefore.supports_10bit, true);
+    assert.equal(capBefore.supports_hdr, true);
+
+    // MediaCapabilities reports AV1 as unaccelerated non-smooth software decode while HEVC is smooth hardware.
+    await warmHardwareDecodeCapabilities({
+      codecs: ['hevc', 'av1', 'vp9'],
+      mediaCapabilities: {
+        decodingInfo: async (cfg) => {
+          if (cfg.video.contentType.includes('av01')) {
+            return { supported: true, smooth: false, powerEfficient: false };
+          }
+          return { supported: true, smooth: true, powerEfficient: true };
+        },
+      },
+    });
+
+    const capAfter = buildClientCapability({
+      canPlayType: () => 'probably',
+      supportsMseHls: true,
+      mseTypeSupported: (mime) => !mime.includes('vp9'),
+      matchMedia: () => ({ matches: true }),
+    });
+    assert.deepEqual(capAfter.video_codecs, ['h264', 'hevc']);
+    assert.equal(capAfter.supports_10bit, true);
+    assert.equal(capAfter.supports_hdr, true);
+  } finally {
+    clearClientCapabilityCache();
+    clearHardwareDecodeProbeCache();
+  }
+});
+
+test('buildClientCapability memoizes default static codec probing across repeated negotiations', () => {
+  clearClientCapabilityCache();
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  let createVideoCalls = 0;
+  (globalThis as { document?: unknown }).document = {
+    createElement: (tag: string) => {
+      if (tag === 'video') {
+        createVideoCalls += 1;
+      }
+      return {
+        canPlayType: (mime: string) =>
+          mime.includes('avc1') || mime.includes('mp4a') ? 'probably' : '',
+      };
+    },
+  };
+  try {
+    const first = buildClientCapability({ supportsMseHls: false, maxHeight: 1080 });
+    const second = buildClientCapability({ supportsMseHls: false, maxHeight: 720 });
+    assert.equal(createVideoCalls, 1);
+    assert.equal(first.max_height, 1080);
+    assert.equal(second.max_height, 720);
+    // Returned arrays must be fresh copies so caller mutations cannot corrupt the cache.
+    first.video_codecs?.push('av1');
+    const third = buildClientCapability({ supportsMseHls: false });
+    assert.deepEqual(third.video_codecs, ['h264']);
+  } finally {
+    (globalThis as { document?: unknown }).document = prevDoc;
+    clearClientCapabilityCache();
   }
 });

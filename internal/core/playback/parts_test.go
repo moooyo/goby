@@ -49,16 +49,16 @@ func TestExplicitEditionGroupStillChecksDurationAndNeverMixesUngrouped(t *testin
 	primary := sourceCandidate{version: catalog.MediaVersion{Label: "disc A"}, asset: catalog.MediaAsset{DurationMS: 600000}}
 	other := primary
 	primary.version.Key = "reviewed"
-	if _, _, reason, ok := resolveEquivalentCandidate(primary, other, ClientCapability{}, nil, nil); ok || reason != "edition_mismatch" {
+	if _, _, reason, ok := resolveEquivalentCandidate(primary, other, ClientCapability{}, nil, nil, "", "", false); ok || reason != "edition_mismatch" {
 		t.Fatal("substituted unreviewed cut")
 	}
 	other.version.Label = "disc B"
 	other.version.Key = primary.version.Key
-	if _, _, reason, ok := resolveEquivalentCandidate(primary, other, ClientCapability{}, nil, nil); !ok {
+	if _, _, reason, ok := resolveEquivalentCandidate(primary, other, ClientCapability{}, nil, nil, "", "", false); !ok {
 		t.Fatalf("reviewed equivalent rejected: %s", reason)
 	}
 	other.asset.DurationMS += 60000
-	if _, _, reason, ok := resolveEquivalentCandidate(primary, other, ClientCapability{}, nil, nil); ok || reason != "duration_mismatch" {
+	if _, _, reason, ok := resolveEquivalentCandidate(primary, other, ClientCapability{}, nil, nil, "", "", false); ok || reason != "duration_mismatch" {
 		t.Fatal("manual grouping bypassed duration check")
 	}
 }

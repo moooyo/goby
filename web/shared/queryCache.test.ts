@@ -375,3 +375,41 @@ test('serializeQueryKey and hashRouter helpers handle edge cases cleanly', () =>
   assert.deepEqual(nested.segments, ['metadata', '123']);
   assert.equal(nested.query, '');
 });
+
+test('QueryCache enforces bounded LRU eviction on unsubscribed entries while preserving active subscribers and in-flight requests', async () => {
+  const cache = new QueryCache({ maxEntries: 3 });
+
+  // Subscribe to k1 so it cannot be evicted even as the oldest key.
+  const unsubK1 = cache.subscribe('k1', () => undefined);
+  cache.setQueryData('k1', 'v1');
+  cache.setQueryData('k2', 'v2');
+  cache.setQueryData('k3', 'v3');
+  assert.equal(cache.size, 3);
+
+  // Touch k2 so k3 becomes LRU among unsubscribed entries.
+  assert.equal(cache.getQueryData('k2'), 'v2');
+
+  // Adding k4 evicts k3 (oldest unsubscribed), keeping subscribed k1 and recently-read k2.
+  cache.setQueryData('k4', 'v4');
+  assert.equal(cache.size, 3);
+  assert.equal(cache.getQueryData('k1'), 'v1');
+  assert.equal(cache.getQueryData('k2'), 'v2');
+  assert.equal(cache.getQueryData('k3'), undefined);
+  assert.equal(cache.getQueryData('k4'), 'v4');
+
+  // Snapshot reference stability for useSyncExternalStore.
+  const snapA = cache.getSnapshot('k4');
+  const snapB = cache.getSnapshot('k4');
+  assert.equal(snapA, snapB);
+
+  // In-flight entries are protected from eviction until settled.
+  const inflight = deferred<string>();
+  const pendingPromise = cache.fetch('k5', () => inflight.promise);
+  cache.setQueryData('k6', 'v6');
+  assert.equal(cache.getSnapshot('k5').isFetching, true);
+
+  inflight.resolve('v5');
+  assert.equal(await pendingPromise, 'v5');
+  unsubK1();
+  assert.ok(cache.size <= 3);
+});

@@ -39,6 +39,7 @@ export interface PlayerMediaTarget {
   readonly itemId: number;
   readonly assetId?: number;
   readonly versionId?: number;
+  readonly seriesId?: number;
   readonly restart: boolean;
 }
 

@@ -21,7 +21,7 @@ import {
   usePlayerSelector,
 } from './player/playerContext.tsx';
 import { computeSubtitleOffsetMs, computeTimelineOffsets } from './player/sessionNegotiator.ts';
-import type { PlayerPageProps, ScrubPreviewState } from './player/types.ts';
+import type { PlayerPageProps } from './player/types.ts';
 import { useLocalSubtitleDrop } from './player/useLocalSubtitleDrop.ts';
 import { useMediaSession } from './player/useMediaSession.ts';
 import { usePlaybackEngine } from './player/usePlaybackEngine.ts';
@@ -29,7 +29,7 @@ import { usePlayerChrome } from './player/usePlayerChrome.ts';
 import { usePlayerInput } from './player/usePlayerInput.ts';
 import { usePlayerTracksAndQuality } from './player/usePlayerTracksAndQuality.ts';
 import { usePlayerTransport } from './player/usePlayerTransport.ts';
-import { useScrubPreview } from './player/useScrubPreview.ts';
+import { useChapterMarkers } from './player/useScrubPreview.ts';
 import { useSecondarySubtitle } from './player/useSecondarySubtitle.ts';
 import { useSubtitlePrefs } from './player/useSubtitlePrefs.ts';
 import { useSubtitleRenderer } from './player/useSubtitleRenderer.ts';
@@ -177,27 +177,20 @@ function PlayerPageBody({
   const viewportRef = useRef<HTMLDivElement>(null);
   const assContainerRef = useRef<HTMLDivElement>(null);
   const pgsCanvasRef = useRef<HTMLCanvasElement>(null);
-  const scrubberTrackRef = useRef<HTMLDivElement>(null);
   const subTuneAnchorRef = useRef<HTMLDivElement>(null);
 
   const mediaKey = `${itemId}:${assetId ?? 0}:${versionId ?? 0}:${restart ? 'restart' : 'resume'}`;
   const prevMediaKeyRef = useRef(mediaKey);
 
-  // Pure UI / modal state local to the page shell.
+  // Pure UI / modal state local to the page shell (60fps scrub state lives inside PlayerScrubber).
   const [hoveringControls, setHoveringControls] = useState(false);
   const [controlsFocused, setControlsFocused] = useState(false);
+  const [isScrubbing, setIsScrubbing] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showStats, setShowStats] = useState(false);
   const [showEpisodes, setShowEpisodes] = useState(false);
   const [showMobileSheet, setShowMobileSheet] = useState(false);
   const [showSubTune, setShowSubTune] = useState(false);
-  const [scrubPreview, setScrubPreview] = useState<ScrubPreviewState | null>(null);
-  const [scrubbingMs, setScrubbingMs] = useState<number | null>(null);
-
-  resetScrubRef.current = () => {
-    setScrubbingMs(null);
-    setScrubPreview(null);
-  };
 
   const flashHudRef = useRef<(label: string, icon?: IconName) => void>(() => undefined);
   const {
@@ -222,9 +215,9 @@ function PlayerPageBody({
     setLocalSubtitle(null);
     setShowMobileSheet(false);
     setShowSubTune(false);
-    setScrubPreview(null);
-    setScrubbingMs(null);
-  }, [mediaKey, setLocalSubtitle]);
+    setIsScrubbing(false);
+    resetScrubRef.current();
+  }, [mediaKey, setLocalSubtitle, resetScrubRef]);
 
   const {
     subFontScale,
@@ -257,7 +250,6 @@ function PlayerPageBody({
     ended,
     durationMs,
     playbackRate,
-    bifReadyNonce,
   } = usePlayerSelector(
     (s) => ({
       item: s.item,
@@ -274,12 +266,11 @@ function PlayerPageBody({
       ended: s.ended,
       durationMs: s.durationMs,
       playbackRate: s.playbackRate,
-      bifReadyNonce: s.bifReadyNonce,
     }),
     shallowEqual,
   );
 
-  const { playbackClock, scrubTracker } = controller;
+  const { playbackClock } = controller;
 
   const { vttBlobUrl, setVideoFit: setSubtitleVideoFit } = useSubtitleRenderer({
     videoRef,
@@ -349,7 +340,7 @@ function PlayerPageBody({
     allowManualHide &&
     !paused &&
     !showStats &&
-    scrubbingMs === null &&
+    !isScrubbing &&
     !hoveringControls &&
     !controlsFocused;
 
@@ -416,23 +407,7 @@ function PlayerPageBody({
 
   const effectiveDurationMs = Math.max(durationMs, session?.duration_ms ?? 0, 1);
 
-  const {
-    chapters,
-    activeChapter,
-    updateScrubPreviewFromClientX,
-    clearPendingScrubHover,
-    commitActiveScrub,
-    handleScrubChange,
-  } = useScrubPreview({
-    controller,
-    scrubberTrackRef,
-    markers: session?.markers,
-    effectiveDurationMs,
-    bifReadyNonce,
-    setScrubPreview,
-    setScrubbingMs,
-    seekToMs,
-  });
+  const { chapters, activeChapter } = useChapterMarkers(session?.markers, playbackClock);
 
   const handleExit = useCallback(() => {
     flushDebouncedPrefs();
@@ -606,24 +581,6 @@ function PlayerPageBody({
     (rate: number) => updatePlaybackRate(rate, true),
     [updatePlaybackRate],
   );
-  const handleScrubTrackPointerLeave = useCallback(() => {
-    clearPendingScrubHover();
-    if (!scrubTracker.isDragging()) {
-      setScrubPreview(null);
-    }
-  }, [clearPendingScrubHover, scrubTracker]);
-  const handleScrubPointerDown = useCallback(
-    (currentMs: number) => {
-      controller.ensureBifLoaded();
-      scrubTracker.beginPointerDrag(currentMs);
-      setScrubbingMs(currentMs);
-    },
-    [controller, scrubTracker],
-  );
-  const handleScrubPointerEnd = useCallback(() => {
-    commitActiveScrub();
-    setScrubPreview(null);
-  }, [commitActiveScrub]);
   const handleControlPlayPause = useCallback(() => togglePlayPause(false), [togglePlayPause]);
   const handleControlSeekByMs = useCallback(
     (deltaMs: number) => seekByMs(deltaMs, true),
@@ -813,14 +770,12 @@ function PlayerPageBody({
       />
 
       <PlayerControlsBar
-        scrubberTrackRef={scrubberTrackRef}
+        resetScrubRef={resetScrubRef}
         subTuneAnchorRef={subTuneAnchorRef}
         videoRef={videoRef}
-        scrubbingMs={scrubbingMs}
         isChromeHidden={isChromeHidden}
         isFullscreen={isFullscreen}
         effectiveDurationMs={effectiveDurationMs}
-        scrubPreview={scrubPreview}
         chapters={chapters}
         activeChapter={activeChapter}
         qualityOptions={qualityOptions}
@@ -838,12 +793,7 @@ function PlayerPageBody({
         onHoverChange={setHoveringControls}
         onFocusChange={setControlsFocused}
         onWakeChrome={wakeChrome}
-        onScrubTrackPointerMove={updateScrubPreviewFromClientX}
-        onScrubTrackPointerLeave={handleScrubTrackPointerLeave}
-        onScrubPointerDown={handleScrubPointerDown}
-        onScrubPointerEnd={handleScrubPointerEnd}
-        onScrubBlur={commitActiveScrub}
-        onScrubChange={handleScrubChange}
+        onScrubbingChange={setIsScrubbing}
         onTogglePlayPause={handleControlPlayPause}
         onSeekByMs={handleControlSeekByMs}
         onToggleMute={handleControlMute}
