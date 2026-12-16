@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { PlaybackSessionResponse, SubtitleTrackDTO } from '../../../shared/nativeSdk.ts';
+import type { PlaybackSessionResponse, PlaybackSubtitleTrack } from '@goby/shared/nativeSdk';
 import {
   computeRetryResumeTargetMs,
   formatVideoMediaError,
@@ -197,7 +197,7 @@ test('resolveRequestedSubIdx sends -1 immediately when preferred_sub_lang is off
 });
 
 test('resolveInitialSubtitlePreference handles Always Off burn-in override and preferred language renegotiation', () => {
-  const vttEng: SubtitleTrackDTO = {
+  const vttEng: PlaybackSubtitleTrack = {
     index: 2,
     codec: 'webvtt',
     language: 'eng',
@@ -206,7 +206,7 @@ test('resolveInitialSubtitlePreference handles Always Off burn-in override and p
     is_external: true,
     url: '/media/v1/blobs/eng.vtt?ticket=t',
   };
-  const pgsZhoNoUrl: SubtitleTrackDTO = {
+  const pgsZhoNoUrl: PlaybackSubtitleTrack = {
     index: 3,
     codec: 'hdmv_pgs_subtitle',
     language: 'zho',
@@ -214,7 +214,7 @@ test('resolveInitialSubtitlePreference handles Always Off burn-in override and p
     is_forced: false,
     is_external: false,
   };
-  const pgsJpnWithUrl: SubtitleTrackDTO = {
+  const pgsJpnWithUrl: PlaybackSubtitleTrack = {
     index: 4,
     codec: 'pgs',
     language: 'jpn',

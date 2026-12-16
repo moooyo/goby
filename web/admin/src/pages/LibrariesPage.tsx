@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AdminApiError } from '../api/adminClient';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ConfirmDialog } from '@goby/shared/ConfirmDialog';
+import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import type {
   AdminClient,
-  BackgroundJob,
   JobState,
   LibrarySummary,
 } from '../api/adminClient';
-import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
 import { BackgroundJobsPanel } from './libraries/BackgroundJobsPanel';
 import { LibrariesTablePanel } from './libraries/LibrariesTablePanel';
@@ -23,30 +22,23 @@ import type { LibrariesTab, ScanHistoryEntry } from './libraries/librariesHelper
 
 export interface LibrariesPageProps {
   client: AdminClient;
-  realtimeTick?: number;
-  onUnauthorized: () => void;
   initialTab?: LibrariesTab;
   initialJobStateFilter?: '' | JobState;
 }
 
 export function LibrariesPage({
   client,
-  realtimeTick = 0,
-  onUnauthorized,
   initialTab,
   initialJobStateFilter,
 }: LibrariesPageProps) {
+  const queryCache = useQueryCache();
   const { pushToast } = useToast();
   const [activeTab, setActiveTab] = useState<LibrariesTab>(initialTab ?? 'libraries');
-  const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
-  const [initialLibsLoading, setInitialLibsLoading] = useState(true);
-  const [manualLibsRefreshing, setManualLibsRefreshing] = useState(false);
   const [busyActionKeys, setBusyActionKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [scanningAll, setScanningAll] = useState(false);
   const [forceScan, setForceScan] = useState(false);
   const [expandedPrefixLibId, setExpandedPrefixLibId] = useState<number | null>(null);
   const [scanPrefixes, setScanPrefixes] = useState<Record<number, string>>({});
-  const libsLoadedRef = useRef(false);
 
   // Add library collapsible panel state
   const [createPanelOpen, setCreatePanelOpen] = useState(false);
@@ -60,22 +52,12 @@ export function LibrariesPage({
   const [pendingDeleteLib, setPendingDeleteLib] = useState<LibrarySummary | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
 
-  // Live background jobs panel (filtered view + unfiltered snapshot for counts & per-library status)
-  const [jobs, setJobs] = useState<BackgroundJob[]>([]);
-  const [allJobs, setAllJobs] = useState<BackgroundJob[]>([]);
-  const [initialJobsLoading, setInitialJobsLoading] = useState(true);
-  const [manualJobsRefreshing, setManualJobsRefreshing] = useState(false);
+  // Live background jobs filter & auto-poll state
   const [jobsAutoPoll, setJobsAutoPoll] = useState(true);
   const [jobStateFilter, setJobStateFilter] = useState<'' | JobState>(
     initialJobStateFilter ?? '',
   );
   const [jobKindFilter, setJobKindFilter] = useState('');
-  const [jobsError, setJobsError] = useState<string | null>(null);
-  const [jobsLastUpdated, setJobsLastUpdated] = useState<string | null>(null);
-  const jobsLoadedRef = useRef(false);
-
-  // Page-level load failure error only (action results use toasts).
-  const [loadError, setLoadError] = useState<string | null>(null);
   const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
 
   useEffect(() => {
@@ -109,114 +91,51 @@ export function LibrariesPage({
     });
   }, []);
 
-  const loadLibraries = useCallback(
-    async (opts: { silent?: boolean } = {}) => {
-      const silent = opts.silent ?? false;
-      if (!silent) {
-        if (libsLoadedRef.current) {
-          setManualLibsRefreshing(true);
-        } else {
-          setInitialLibsLoading(true);
-        }
-        setLoadError(null);
-      }
-      try {
-        const res = await client.listLibraries();
-        libsLoadedRef.current = true;
-        setLibraries(res.libraries);
-        if (silent) {
-          setLoadError(null);
-        }
-      } catch (err: unknown) {
-        if (err instanceof AdminApiError && err.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        setLoadError(err instanceof Error ? err.message : 'Failed to load libraries.');
-      } finally {
-        setInitialLibsLoading(false);
-        setManualLibsRefreshing(false);
-      }
-    },
-    [client, onUnauthorized],
+  const hasJobFilters = Boolean(jobStateFilter || jobKindFilter);
+  const pollMs = jobsAutoPoll ? 5000 : undefined;
+
+  const librariesQuery = useQuery(
+    'libraries',
+    (signal) => client.listLibraries(signal),
+    { staleTimeMs: 30_000 },
+  );
+  const allJobsQuery = useQuery(
+    ['jobs', 'summary'] as const,
+    (signal) => client.listJobs({ limit: 50 }, signal),
+    { staleTimeMs: 5_000, pollIntervalMs: pollMs },
+  );
+  const filteredJobsQuery = useQuery(
+    hasJobFilters ? (['jobs', 'list', jobStateFilter, jobKindFilter] as const) : null,
+    (signal) =>
+      client.listJobs(
+        {
+          limit: 50,
+          state: jobStateFilter || undefined,
+          kind: jobKindFilter || undefined,
+        },
+        signal,
+      ),
+    { staleTimeMs: 5_000, pollIntervalMs: pollMs, keepPreviousData: true },
   );
 
-  const loadJobs = useCallback(
-    async (opts: { silent?: boolean } = {}) => {
-      const silent = opts.silent ?? false;
-      if (!silent) {
-        if (jobsLoadedRef.current) {
-          setManualJobsRefreshing(true);
-        } else {
-          setInitialJobsLoading(true);
-        }
-        setJobsError(null);
-      }
-      const hasFilters = Boolean(jobStateFilter || jobKindFilter);
-      try {
-        if (!hasFilters) {
-          const res = await client.listJobs({ limit: 50 });
-          const nextJobs = res.jobs ?? [];
-          jobsLoadedRef.current = true;
-          setJobs(nextJobs);
-          setAllJobs(nextJobs);
-        } else {
-          const [filteredRes, summaryRes] = await Promise.all([
-            client.listJobs({
-              limit: 50,
-              state: jobStateFilter || undefined,
-              kind: jobKindFilter || undefined,
-            }),
-            client.listJobs({ limit: 50 }),
-          ]);
-          jobsLoadedRef.current = true;
-          setJobs(filteredRes.jobs ?? []);
-          setAllJobs(summaryRes.jobs ?? []);
-        }
-        setJobsLastUpdated(new Date().toLocaleTimeString());
-        if (silent) {
-          setJobsError(null);
-        }
-      } catch (err: unknown) {
-        if (err instanceof AdminApiError && err.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        setJobsError(err instanceof Error ? err.message : 'Failed to load background jobs.');
-      } finally {
-        setInitialJobsLoading(false);
-        setManualJobsRefreshing(false);
-      }
-    },
-    [client, jobStateFilter, jobKindFilter, onUnauthorized],
-  );
+  const libraries = librariesQuery.data?.libraries ?? [];
+  const allJobs = allJobsQuery.data?.jobs ?? [];
+  const jobs = hasJobFilters ? (filteredJobsQuery.data?.jobs ?? []) : allJobs;
+  const loadError = librariesQuery.error?.message ?? null;
+  const jobsError =
+    (hasJobFilters ? filteredJobsQuery.error : allJobsQuery.error)?.message ?? null;
+  const latestJobsUpdatedAt = Math.max(allJobsQuery.updatedAt, filteredJobsQuery.updatedAt);
+  const jobsLastUpdated =
+    latestJobsUpdatedAt > 0 ? new Date(latestJobsUpdatedAt).toLocaleTimeString() : null;
+  const initialLibsLoading = librariesQuery.isLoading;
+  const initialJobsLoading = hasJobFilters ? filteredJobsQuery.isLoading : allJobsQuery.isLoading;
 
-  useEffect(() => {
-    void loadLibraries({ silent: false });
-  }, [loadLibraries]);
-
-  useEffect(() => {
-    void loadJobs({ silent: false });
-  }, [loadJobs]);
-
-  useEffect(() => {
-    if (realtimeTick > 0) {
-      void loadLibraries({ silent: true });
-      void loadJobs({ silent: true });
-    }
-  }, [realtimeTick, loadLibraries, loadJobs]);
-
-  useEffect(() => {
-    if (!jobsAutoPoll) {
-      return undefined;
-    }
-    const timer = window.setInterval(() => {
-      if (!document.hidden) {
-        void loadJobs({ silent: true });
-      }
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [jobsAutoPoll, loadJobs]);
+  const refreshJobs = useCallback(async () => {
+    await Promise.all([
+      allJobsQuery.refetch(),
+      hasJobFilters ? filteredJobsQuery.refetch() : Promise.resolve(undefined),
+    ]);
+  }, [allJobsQuery.refetch, filteredJobsQuery.refetch, hasJobFilters]);
 
   async function handleScanLibrary(library: LibrarySummary, force: boolean, explicitPrefix: string) {
     const busyKey = `scan:${library.id}`;
@@ -241,12 +160,8 @@ export function LibrariesPage({
         ? `Scan job #${res.job_id} queued for "${library.name}"${scopeLabel}.`
         : `Scan already queued for "${library.name}"${scopeLabel} (job #${res.job_id}).`;
       pushToast('ok', msg);
-      void loadJobs({ silent: true });
+      queryCache.invalidate('jobs');
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to enqueue library scan.';
       pushToast('err', msg);
     } finally {
@@ -262,7 +177,6 @@ export function LibrariesPage({
     let enqueued = 0;
     let deduplicated = 0;
     let failed = 0;
-    let unauthorized = false;
     const newEntries: ScanHistoryEntry[] = [];
     const requestedAt = new Date().toLocaleTimeString();
 
@@ -282,11 +196,7 @@ export function LibrariesPage({
           } else {
             deduplicated += 1;
           }
-        } catch (err: unknown) {
-          if (err instanceof AdminApiError && err.status === 401) {
-            unauthorized = true;
-            return;
-          }
+        } catch {
           failed += 1;
         } finally {
           clearBusy(busyKey);
@@ -295,16 +205,12 @@ export function LibrariesPage({
     );
 
     setScanningAll(false);
-    if (unauthorized) {
-      onUnauthorized();
-      return;
-    }
     if (newEntries.length > 0) {
       setHistory((prev) => [...newEntries, ...prev]);
     }
     const summary = formatScanAllSummary(enqueued, deduplicated, failed);
     pushToast(summary.tone, summary.message);
-    void loadJobs({ silent: true });
+    queryCache.invalidate('jobs');
   }
 
   function handleToggleCreatePanel() {
@@ -341,7 +247,9 @@ export function LibrariesPage({
     setDeletingId(lib.id);
     try {
       await client.deleteLibrary(lib.id);
-      setLibraries((prev) => prev.filter((entry) => entry.id !== lib.id));
+      queryCache.setQueryData('libraries', (prev: typeof librariesQuery.data) =>
+        prev ? { ...prev, libraries: prev.libraries.filter((entry) => entry.id !== lib.id) } : prev,
+      );
       if (editingLibrary?.id === lib.id) {
         setEditingLibrary(null);
       }
@@ -353,11 +261,8 @@ export function LibrariesPage({
         'ok',
         `Deleted library "${lib.name}" (#${lib.id}). Source media files on disk were not modified.`,
       );
+      queryCache.invalidateMany(['libraries', 'diagnostics']);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to delete library.';
       pushToast('err', msg);
       setPendingDeleteLib(null);
@@ -375,8 +280,9 @@ export function LibrariesPage({
   const activeJobBadgeCount =
     totalJobCounts.running + totalJobCounts.queued + totalJobCounts.failed;
 
-  const libsRefreshBusy = initialLibsLoading || manualLibsRefreshing;
-  const jobsRefreshBusy = initialJobsLoading || manualJobsRefreshing;
+  const libsRefreshBusy = initialLibsLoading || librariesQuery.isRefreshing;
+  const jobsRefreshBusy =
+    initialJobsLoading || allJobsQuery.isRefreshing || filteredJobsQuery.isRefreshing;
 
   return (
     <section className="page">
@@ -411,8 +317,8 @@ export function LibrariesPage({
             type="button"
             className="btn btn-ghost"
             onClick={() => {
-              void loadLibraries({ silent: false });
-              void loadJobs({ silent: false });
+              void librariesQuery.refetch();
+              void refreshJobs();
             }}
             disabled={libsRefreshBusy && jobsRefreshBusy}
           >
@@ -482,11 +388,10 @@ export function LibrariesPage({
               onCreated={async (created) => {
                 setCreatePanelOpen(false);
                 pushToast('ok', `Created library "${created.name}" (ID #${created.id}).`);
-                await loadLibraries({ silent: true });
+                queryCache.invalidate('libraries');
               }}
               onError={(msg) => pushToast('err', msg)}
               onClose={() => setCreatePanelOpen(false)}
-              onUnauthorized={onUnauthorized}
             />
           )}
 
@@ -519,15 +424,21 @@ export function LibrariesPage({
               library={editingLibrary}
               focusNonce={editFocusNonce}
               onUpdated={(updated) => {
-                setLibraries((prev) =>
-                  prev.map((lib) => (lib.id === updated.id ? updated : lib)),
+                queryCache.setQueryData('libraries', (prev: typeof librariesQuery.data) =>
+                  prev
+                    ? {
+                        ...prev,
+                        libraries: prev.libraries.map((lib) =>
+                          lib.id === updated.id ? updated : lib,
+                        ),
+                      }
+                    : prev,
                 );
                 setEditingLibrary(null);
                 pushToast('ok', `Updated library #${updated.id} ("${updated.name}").`);
               }}
               onError={(msg) => pushToast('err', msg)}
               onClose={() => setEditingLibrary(null)}
-              onUnauthorized={onUnauthorized}
             />
           )}
         </>
@@ -552,7 +463,7 @@ export function LibrariesPage({
             setJobStateFilter('');
             setJobKindFilter('');
           }}
-          onRefreshJobs={() => void loadJobs({ silent: false })}
+          onRefreshJobs={() => void refreshJobs()}
         />
       )}
 
@@ -568,10 +479,9 @@ export function LibrariesPage({
                 'ok',
                 `Webhook ingest queued ${res.jobs_enqueued} job(s) for library #${res.library_id} (${prefixSummary}).`,
               );
-              void loadJobs({ silent: true });
+              queryCache.invalidate('jobs');
             }}
             onError={(msg) => pushToast('err', msg)}
-            onUnauthorized={onUnauthorized}
           />
 
           <ScanHistoryPanel history={history} />

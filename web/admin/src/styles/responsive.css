@@ -1,0 +1,122 @@
+@media (max-width: 900px) {
+  .admin-shell {
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+  }
+
+  .mobile-topbar {
+    position: sticky;
+    top: 0;
+    z-index: 700;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    background: var(--s1);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .mobile-topbar-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .mobile-topbar-titles {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .mobile-topbar-title {
+    font-family: var(--disp);
+    font-size: 19px;
+    letter-spacing: 0.06em;
+    line-height: 1;
+    color: var(--ink);
+  }
+
+  .mobile-topbar-section {
+    font-size: 11px;
+    color: var(--ink3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mobile-topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .mobile-drawer-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 800;
+    background: rgba(0, 0, 0, 0.55);
+  }
+
+  .admin-sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 850;
+    width: min(290px, 84vw);
+    overflow-y: auto;
+    visibility: hidden;
+    transform: translateX(-105%);
+    transition: transform 180ms ease;
+    border-right: 1px solid var(--line2);
+    border-bottom: none;
+  }
+
+  .admin-sidebar.is-open {
+    visibility: visible;
+    transform: translateX(0);
+  }
+
+  .admin-main {
+    padding: 18px 14px;
+  }
+
+  .panel {
+    padding: 16px 14px;
+  }
+
+  .search-input {
+    width: 100%;
+  }
+
+  .candidate-row {
+    flex-wrap: wrap;
+  }
+
+  .diag-tab-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .diag-dup-item {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .diag-batch-bar {
+    width: 100%;
+  }
+
+  .toast-stack {
+    left: 50%;
+    right: auto;
+    bottom: 14px;
+    transform: translateX(-50%);
+    width: calc(100vw - 24px);
+    max-width: 420px;
+  }
+}

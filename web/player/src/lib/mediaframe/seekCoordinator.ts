@@ -1,7 +1,7 @@
 import type {
   NativeStreamManifestDTO,
   NativeStreamTrackDTO,
-} from '../../../../shared/nativeSdk.ts';
+} from '@goby/shared/nativeSdk';
 import {
   MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
   MSE_RAPID_SEEK_BURST_WINDOW_MS,

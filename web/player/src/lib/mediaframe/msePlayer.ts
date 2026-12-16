@@ -3,7 +3,7 @@ import type {
   NativeStreamManifestDTO,
   NativeStreamTrackDTO,
   NativeStreamVideoVariantDTO,
-} from '../../../../shared/nativeSdk.ts';
+} from '@goby/shared/nativeSdk';
 import {
   loadPersistedAbrBandwidthBps,
   savePersistedAbrBandwidthBps,

@@ -1,9 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
+import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import {
   api,
-  type CollectionDetail,
   type CollectionKind,
-  type CollectionSummary,
   type CollectionVisibility,
   type ItemSummary,
 } from '../lib/api.ts';
@@ -14,7 +13,6 @@ interface CollectionsPageProps {
   collectionId?: number;
   currentUserId: number;
   isAdmin: boolean;
-  revision: number;
   onOpenCollection: (collectionId: number) => void;
   onBackToList: () => void;
   onOpenItem: (item: ItemSummary) => void;
@@ -43,20 +41,15 @@ export function CollectionsPage({
   collectionId,
   currentUserId,
   isAdmin,
-  revision,
   onOpenCollection,
   onBackToList,
   onOpenItem,
   onPlayItem,
   onNotify,
 }: CollectionsPageProps) {
+  const queryCache = useQueryCache();
   const [kindFilter, setKindFilter] = useState<KindFilter>('all');
-  const [collections, setCollections] = useState<CollectionSummary[]>([]);
-  const [detail, setDetail] = useState<CollectionDetail | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [retryNonce, setRetryNonce] = useState(0);
 
   // Create form state.
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -65,64 +58,27 @@ export function CollectionsPage({
   const [newVisibility, setNewVisibility] = useState<CollectionVisibility>('private');
   const [newOverview, setNewOverview] = useState('');
 
-  // Load list view when collectionId is unset.
-  useEffect(() => {
-    if (collectionId) return;
-    const controller = new AbortController();
-    setLoading(true);
-    setError('');
-    setDetail(null);
+  const listQuery = useQuery(
+    collectionId ? null : (['collections', 'list', kindFilter] as const),
+    (signal) =>
+      api.listCollections(
+        { kind: kindFilter === 'all' ? undefined : kindFilter, limit: 100 },
+        signal,
+      ),
+    { staleTimeMs: 30_000 },
+  );
 
-    api
-      .listCollections(
-        {
-          kind: kindFilter === 'all' ? undefined : kindFilter,
-          limit: 100,
-        },
-        controller.signal,
-      )
-      .then((res) => {
-        setCollections(res.collections ?? []);
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted) {
-          setError(err instanceof Error ? err.message : 'Failed to load collections.');
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-        }
-      });
+  const detailKey = collectionId ? (['collections', 'detail', collectionId] as const) : null;
+  const detailQuery = useQuery(
+    detailKey,
+    (signal) => api.getCollection(collectionId!, signal),
+    { staleTimeMs: 30_000 },
+  );
 
-    return () => controller.abort();
-  }, [collectionId, kindFilter, revision, retryNonce]);
-
-  // Load detail view when collectionId is present.
-  useEffect(() => {
-    if (!collectionId) return;
-    const controller = new AbortController();
-    setLoading(true);
-    setError('');
-
-    api
-      .getCollection(collectionId, controller.signal)
-      .then((res) => {
-        setDetail(res);
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted) {
-          setError(err instanceof Error ? err.message : 'Failed to load collection.');
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-        }
-      });
-
-    return () => controller.abort();
-  }, [collectionId, revision, retryNonce]);
+  const collections = listQuery.data?.collections ?? [];
+  const detail = detailQuery.data ?? null;
+  const loading = collectionId ? detailQuery.isLoading : listQuery.isLoading;
+  const error = (collectionId ? detailQuery.error : listQuery.error)?.message ?? '';
 
   async function handleCreateSubmit(event: FormEvent) {
     event.preventDefault();
@@ -139,6 +95,7 @@ export function CollectionsPage({
       setNewTitle('');
       setNewOverview('');
       setShowCreateForm(false);
+      queryCache.invalidate('collections');
       onNotify(`${formatCollectionKind(created.kind)} "${created.title}" created.`);
       onOpenCollection(created.id);
     } catch (err) {
@@ -149,7 +106,7 @@ export function CollectionsPage({
   }
 
   async function handleMoveEntry(index: number, delta: -1 | 1) {
-    if (!detail || busy) return;
+    if (!detail || !detailKey || busy) return;
     const target = index + delta;
     if (target < 0 || target >= detail.entries.length) return;
     const orderedIds = detail.entries.map((e) => e.item_id);
@@ -158,7 +115,7 @@ export function CollectionsPage({
     setBusy(true);
     try {
       const updated = await api.reorderCollectionItems(detail.id, orderedIds);
-      setDetail(updated);
+      queryCache.setQueryData(detailKey, updated);
       onNotify('Updated item order.');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to reorder items.');
@@ -168,11 +125,12 @@ export function CollectionsPage({
   }
 
   async function handleRemoveEntry(itemId: number) {
-    if (!detail || busy) return;
+    if (!detail || !detailKey || busy) return;
     setBusy(true);
     try {
       const updated = await api.removeCollectionItem(detail.id, itemId);
-      setDetail(updated);
+      queryCache.setQueryData(detailKey, updated);
+      queryCache.invalidate(['collections', 'list']);
       onNotify('Removed item from list.');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to remove item.');
@@ -186,6 +144,7 @@ export function CollectionsPage({
     setBusy(true);
     try {
       await api.deleteCollection(detail.id);
+      queryCache.invalidate('collections');
       onNotify(`Deleted "${detail.title}".`);
       onBackToList();
     } catch (err) {
@@ -220,7 +179,7 @@ export function CollectionsPage({
             <button
               type="button"
               className="btn btn--primary"
-              onClick={() => setRetryNonce((n) => n + 1)}
+              onClick={() => void detailQuery.refetch()}
             >
               Retry
             </button>
@@ -491,7 +450,7 @@ export function CollectionsPage({
           <button
             type="button"
             className="btn btn--primary"
-            onClick={() => setRetryNonce((n) => n + 1)}
+            onClick={() => void listQuery.refetch()}
           >
             Retry
           </button>

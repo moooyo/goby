@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, type ItemSummary, type MarkerDTO, type PlaybackSessionResponse } from '../../lib/api.ts';
+import { api, type ItemSummary, type PlaybackMarker, type PlaybackSessionResponse } from '../../lib/api.ts';
 import {
   DEFAULT_UP_NEXT_COUNTDOWN_SEC,
   shouldShowUpNext,
@@ -8,7 +8,7 @@ import {
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
 import type { PlaybackClock } from './playbackClock.ts';
 
-function isSameMarker(a: MarkerDTO | undefined, b: MarkerDTO | undefined): boolean {
+function isSameMarker(a: PlaybackMarker | undefined, b: PlaybackMarker | undefined): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
   return a.kind === b.kind && a.start_ms === b.start_ms && a.end_ms === b.end_ms && a.title === b.title;
@@ -60,7 +60,7 @@ export function useUpNextAndMarkers({
   const [upNextCountdown, setUpNextCountdown] = useState<number>(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
   const [autoPlayNext, setAutoPlayNext] = useState<boolean>(prefs.auto_play_next);
   const [upNextVisible, setUpNextVisible] = useState(false);
-  const [activeMarker, setActiveMarker] = useState<MarkerDTO | undefined>(undefined);
+  const [activeMarker, setActiveMarker] = useState<PlaybackMarker | undefined>(undefined);
   const [undoAutoSkip, setUndoAutoSkip] = useState<AutoSkipUndoState | null>(null);
   const autoSkippedMarkersRef = useRef<Set<string>>(new Set());
   const undoTimerRef = useRef<number | null>(null);

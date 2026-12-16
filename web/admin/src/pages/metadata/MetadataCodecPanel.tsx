@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
-import { AdminApiError } from '../../api/adminClient';
 import type { AdminClient, MetadataDocument, MetadataFormat } from '../../api/adminClient';
 import { CODEC_FORMATS } from './metadataHelpers';
 
@@ -9,7 +8,6 @@ export interface MetadataCodecPanelProps {
   loadedDoc: MetadataDocument;
   onMetadataUpdated: (doc: MetadataDocument, message: string) => void;
   onError: (message: string | null, toast?: boolean) => void;
-  onUnauthorized: () => void;
 }
 
 export function MetadataCodecPanel({
@@ -17,7 +15,6 @@ export function MetadataCodecPanel({
   loadedDoc,
   onMetadataUpdated,
   onError,
-  onUnauthorized,
 }: MetadataCodecPanelProps) {
   const [importFormat, setImportFormat] = useState<MetadataFormat>('emby_nfo');
   const [importPayload, setImportPayload] = useState('');
@@ -39,10 +36,6 @@ export function MetadataCodecPanel({
         `Imported ${importFormat} metadata into item #${updated.item_id} (preserving ${updated.locked_fields.length} locked fields).`,
       );
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to import metadata.';
       onError(msg, true);
     } finally {

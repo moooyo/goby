@@ -1,6 +1,6 @@
 // Protocol-neutral client capability builder for POST /api/v1/playback/sessions.
 
-import type { ClientCapability } from '../../../shared/nativeSdk.ts';
+import type { ClientCapability } from '@goby/shared/nativeSdk';
 import {
   detectSubtitleCapabilities,
   type SubtitleCapabilityEnv,

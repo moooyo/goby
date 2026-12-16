@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { AdminApiError } from '../../api/adminClient';
 import { mbpsInputToBps } from '../../lib/presets';
 import type {
   AdminClient,
-  AdminUser,
   CreateUserRequest,
   LibrarySummary,
+  User,
   UserRole,
 } from '../../api/adminClient';
 import type { LibraryAccessMode } from '../../lib/adminHelpers';
@@ -18,10 +17,9 @@ export interface UserCreatePanelProps {
   libraries: LibrarySummary[];
   librariesError: string | null;
   focusNonce?: number;
-  onUserCreated: (user: AdminUser) => void;
+  onUserCreated: (user: User) => void;
   onError: (message: string) => void;
   onClose?: () => void;
-  onUnauthorized: () => void;
 }
 
 export function UserCreatePanel({
@@ -32,7 +30,6 @@ export function UserCreatePanel({
   onUserCreated,
   onError,
   onClose,
-  onUnauthorized,
 }: UserCreatePanelProps) {
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -111,10 +108,6 @@ export function UserCreatePanel({
       setNewAllowedLibraryIds([]);
       onUserCreated(created);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to create user.';
       onError(msg);
     } finally {

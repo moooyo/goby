@@ -1,15 +1,17 @@
-import { useEffect, useId, useRef } from 'react';
-import type { ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode } from 'react';
 
-export interface ConfirmDialogProps {
-  open: boolean;
+export interface ConfirmDialogSpec {
   title: string;
   description: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
   variant?: 'danger' | 'primary';
-  busy?: boolean;
   onConfirm: () => void;
+}
+
+export interface ConfirmDialogProps extends ConfirmDialogSpec {
+  open: boolean;
+  busy?: boolean;
   onCancel: () => void;
 }
 

@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { AdminApiError } from '../../api/adminClient';
 import { LOCKABLE_METADATA_FIELDS } from '../../lib/presets';
 import type {
   AdminClient,
@@ -18,7 +17,6 @@ export interface MetadataFieldsEditorPanelProps {
   onMetadataUpdated: (doc: MetadataDocument, message: string) => void;
   onUnlockFields: (fields: string[], unlockAll: boolean) => void;
   onError: (message: string | null, toast?: boolean) => void;
-  onUnauthorized: () => void;
 }
 
 export function MetadataFieldsEditorPanel({
@@ -28,7 +26,6 @@ export function MetadataFieldsEditorPanel({
   onMetadataUpdated,
   onUnlockFields,
   onError,
-  onUnauthorized,
 }: MetadataFieldsEditorPanelProps) {
   const [kind, setKind] = useState<CanonicalKind>('movie');
   const [title, setTitle] = useState('');
@@ -135,10 +132,6 @@ export function MetadataFieldsEditorPanel({
         `Saved goby.meta.v1 metadata for item #${updated.item_id} (${updated.locked_fields.length} locked fields).`,
       );
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to save item metadata.';
       onError(msg, true);
     } finally {

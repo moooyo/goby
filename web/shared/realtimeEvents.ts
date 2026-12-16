@@ -2,6 +2,8 @@
 // Provides exponential-backoff reconnect with jitter, tab-visibility wake-up,
 // clean shutdown, and permanent reconnect halt upon session revocation.
 
+import type { RealtimeEvent } from './generated/v1Types.ts';
+
 export interface SharedEventSourceLike {
   readonly readyState: number;
   onopen: ((ev: unknown) => void) | null;
@@ -19,9 +21,11 @@ export interface RealtimeEventEnvelope {
   reason?: string;
 }
 
+export type RealtimeEventListener<TEvent extends RealtimeEventEnvelope> = (event: TEvent) => void;
+
 export interface SharedRealtimeClientOptions<TEvent extends RealtimeEventEnvelope> {
   getUrl: () => string | null;
-  onEvent: (event: TEvent) => void;
+  onEvent?: (event: TEvent) => void;
   onSessionRevoked?: (reason: string) => void;
   onStatusChange?: (status: SharedRealtimeStatus) => void;
   EventSourceImpl?: SharedEventSourceConstructor;
@@ -32,7 +36,8 @@ export interface SharedRealtimeClientOptions<TEvent extends RealtimeEventEnvelop
 
 export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
   private readonly getUrl: () => string | null;
-  private readonly onEvent: (event: TEvent) => void;
+  private readonly onEvent?: (event: TEvent) => void;
+  private readonly listeners = new Set<RealtimeEventListener<TEvent>>();
   private readonly onSessionRevoked?: (reason: string) => void;
   private readonly onStatusChange?: (status: SharedRealtimeStatus) => void;
   private readonly esCtor: SharedEventSourceConstructor | null;
@@ -62,6 +67,20 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
     this.baseReconnectMs = Math.max(100, opts.baseReconnectMs ?? 1000);
     this.maxReconnectMs = Math.max(this.baseReconnectMs, opts.maxReconnectMs ?? 30_000);
     this.random = opts.random ?? Math.random;
+  }
+
+  addListener(listener: RealtimeEventListener<TEvent>): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitEvent(event: TEvent): void {
+    this.onEvent?.(event);
+    for (const listener of this.listeners) {
+      listener(event);
+    }
   }
 
   start(): void {
@@ -192,11 +211,11 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
         this.clearReconnectTimer();
         this.teardownSource();
         this.setStatus('disconnected');
-        this.onEvent(event);
+        this.emitEvent(event);
         this.onSessionRevoked?.(event.reason ?? 'session_revoked');
         return;
       }
-      this.onEvent(event);
+      this.emitEvent(event);
     };
 
     src.onerror = () => {
@@ -224,3 +243,14 @@ export class SharedRealtimeClient<TEvent extends RealtimeEventEnvelope> {
     }, delayMs);
   }
 }
+
+export type EventSourceLike = SharedEventSourceLike;
+export type EventSourceConstructor = SharedEventSourceConstructor;
+export type RealtimeStatus = SharedRealtimeStatus;
+export type RealtimeEventClientOptions = SharedRealtimeClientOptions<RealtimeEvent>;
+
+/**
+ * Typed SSE client for Goby's `/api/v1/events` stream shared by web/player and web/admin.
+ */
+export class RealtimeEventClient extends SharedRealtimeClient<RealtimeEvent> {}
+

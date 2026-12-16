@@ -11,8 +11,8 @@ import {
   positiveInt,
   trimNonEmpty,
   type FetchFn,
-} from '../../../shared/httpClient.ts';
-import { NativeApiError } from '../../../shared/nativeSdk.ts';
+} from '@goby/shared/httpClient';
+import { NativeApiError } from '@goby/shared/nativeSdk';
 
 test('HttpClient injects Bearer token, skips auth on anonymous requests, and triggers onUnauthorized on 401', async () => {
   const calls: Array<{ url: string; init?: RequestInit }> = [];

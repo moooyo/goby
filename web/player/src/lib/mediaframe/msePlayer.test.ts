@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { NativeStreamManifestDTO } from '../../../../shared/nativeSdk.ts';
+import type { NativeStreamManifestDTO } from '@goby/shared/nativeSdk';
 import { NativeMediaFramePlayer, type DetectedMseEngine } from './msePlayer.ts';
 
 function makeBox(fourcc: string, body: Uint8Array): Uint8Array {

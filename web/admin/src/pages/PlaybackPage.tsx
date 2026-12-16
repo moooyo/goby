@@ -1,15 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AdminApiError } from '../api/adminClient';
+import { useCallback, useMemo, useState } from 'react';
+import { ConfirmDialog } from '@goby/shared/ConfirmDialog';
+import { useQuery, useQueryCache } from '@goby/shared/queryCache';
+import type { RealtimeStatus } from '@goby/shared/realtimeEvents';
 import { formatBitrate, formatDurationMs } from '../lib/format';
 import type {
   ActiveStream,
   AdminClient,
   PlaybackDecisionTrace,
-  PlaybackDiagnosticsResponse,
 } from '../api/adminClient';
-import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
-import type { AdminRealtimeStatus } from '../lib/events';
 import {
   countStreamsByTier,
   filterActiveStreams,
@@ -22,10 +21,8 @@ import { formatAdminHash } from '../router';
 
 export interface PlaybackPageProps {
   client: AdminClient;
-  realtimeTick?: number;
-  realtimeStatus?: AdminRealtimeStatus;
+  realtimeStatus?: RealtimeStatus;
   onInspectItem?: (itemId: number) => void;
-  onUnauthorized: () => void;
 }
 
 function streamId(stream: ActiveStream): number {
@@ -112,28 +109,56 @@ function formatTraceMediaSummary(trace: PlaybackDecisionTrace): string {
 
 export function PlaybackPage({
   client,
-  realtimeTick = 0,
   realtimeStatus = 'disconnected',
   onInspectItem,
-  onUnauthorized,
 }: PlaybackPageProps) {
+  const queryCache = useQueryCache();
   const { pushToast } = useToast();
-  const [streams, setStreams] = useState<ActiveStream[]>([]);
-  const [diagnostics, setDiagnostics] = useState<PlaybackDiagnosticsResponse | null>(null);
-  const [diagError, setDiagError] = useState<string | null>(null);
-  const [userNames, setUserNames] = useState<ReadonlyMap<number, string>>(() => new Map());
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [initialLoading, setInitialLoading] = useState(true);
-  const [manualRefreshing, setManualRefreshing] = useState(false);
   const [pendingStopStream, setPendingStopStream] = useState<ActiveStream | null>(null);
   const [stoppingSessionId, setStoppingSessionId] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [tierFilter, setTierFilter] = useState<PlaybackTierFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [diagTierFilter, setDiagTierFilter] = useState<string | null>(null);
   const [diagReasonFilter, setDiagReasonFilter] = useState<string | null>(null);
-  const hasLoadedRef = useRef(false);
+
+  const pollIntervalMs = autoRefresh ? (realtimeStatus === 'connected' ? 15_000 : 5_000) : undefined;
+
+  const usersQuery = useQuery(
+    ['users', 'directory'] as const,
+    (signal) => client.listUsers({ limit: 200 }, signal),
+    { staleTimeMs: 60_000 },
+  );
+  const activeQuery = useQuery(
+    ['playback', 'active'] as const,
+    (signal) => client.listActivePlayback(signal),
+    { staleTimeMs: 5_000, pollIntervalMs },
+  );
+  const diagQuery = useQuery(
+    ['playback', 'diagnostics', 50] as const,
+    (signal) => client.getPlaybackDiagnostics(50, signal),
+    { staleTimeMs: 5_000, pollIntervalMs },
+  );
+
+  const userNames = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const u of usersQuery.data?.users ?? []) {
+      if (u.id > 0 && u.username) {
+        map.set(u.id, u.username);
+      }
+    }
+    return map as ReadonlyMap<number, string>;
+  }, [usersQuery.data]);
+
+  const streams = activeQuery.data?.streams ?? [];
+  const diagnostics = diagQuery.data ?? null;
+  const error = actionError ?? activeQuery.error?.message ?? null;
+  const diagError = diagQuery.error?.message ?? null;
+  const initialLoading = activeQuery.isLoading || diagQuery.isLoading;
+  const manualRefreshing = activeQuery.isRefreshing || diagQuery.isRefreshing;
+  const latestUpdatedAt = Math.max(activeQuery.updatedAt, diagQuery.updatedAt);
+  const lastUpdated = latestUpdatedAt > 0 ? new Date(latestUpdatedAt).toLocaleTimeString() : null;
 
   const tierCounts = useMemo(() => countStreamsByTier(streams), [streams]);
   const filteredStreams = useMemo(
@@ -141,135 +166,32 @@ export function PlaybackPage({
     [streams, tierFilter, searchQuery, userNames],
   );
 
-  // Best-effort non-blocking user directory lookup for human-readable user display.
-  useEffect(() => {
-    let active = true;
-    void client
-      .listUsers({ limit: 200 })
-      .then((res) => {
-        if (!active) {
-          return;
-        }
-        const next = new Map<number, string>();
-        for (const u of res.users ?? []) {
-          if (u.id > 0 && u.username) {
-            next.set(u.id, u.username);
-          }
-        }
-        setUserNames(next);
-      })
-      .catch((err: unknown) => {
-        if (!active) {
-          return;
-        }
-        if (err instanceof AdminApiError && err.status === 401) {
-          onUnauthorized();
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [client, onUnauthorized]);
-
-  const loadPlaybackData = useCallback(
-    async (opts: { silent?: boolean } = {}) => {
-      const silent = opts.silent ?? false;
-      if (!silent) {
-        if (hasLoadedRef.current) {
-          setManualRefreshing(true);
-        } else {
-          setInitialLoading(true);
-        }
-        setError(null);
-      }
-      try {
-        const [activeSettled, diagSettled] = await Promise.allSettled([
-          client.listActivePlayback(),
-          client.getPlaybackDiagnostics(50),
-        ]);
-
-        if ([activeSettled, diagSettled].some((result) =>
-          result.status === 'rejected' && result.reason instanceof AdminApiError && result.reason.status === 401,
-        )) {
-          onUnauthorized();
-          return;
-        }
-
-        if (activeSettled.status === 'fulfilled') {
-          hasLoadedRef.current = true;
-          setStreams(activeSettled.value.streams);
-          setError(null);
-        } else {
-          setError(
-            activeSettled.reason instanceof Error
-              ? activeSettled.reason.message
-              : 'Failed to load active playback streams.',
-          );
-        }
-
-        if (diagSettled.status === 'fulfilled') {
-          setDiagnostics(diagSettled.value);
-          setDiagError(null);
-        } else {
-          setDiagError(
-            diagSettled.reason instanceof Error
-              ? diagSettled.reason.message
-              : 'Failed to load playback diagnostics.',
-          );
-        }
-
-        if (activeSettled.status === 'fulfilled' || diagSettled.status === 'fulfilled') {
-          setLastUpdated(new Date().toLocaleTimeString());
-        }
-      } finally {
-        setInitialLoading(false);
-        setManualRefreshing(false);
-      }
-    },
-    [client, onUnauthorized],
-  );
-
-  useEffect(() => {
-    void loadPlaybackData({ silent: false });
-  }, [loadPlaybackData]);
-
-  useEffect(() => {
-    if (realtimeTick > 0) {
-      void loadPlaybackData({ silent: true });
-    }
-  }, [realtimeTick, loadPlaybackData]);
-
-  const pollIntervalMs = realtimeStatus === 'connected' ? 15_000 : 5_000;
-
-  useEffect(() => {
-    if (!autoRefresh) {
-      return undefined;
-    }
-    const timer = window.setInterval(() => {
-      if (!document.hidden) {
-        void loadPlaybackData({ silent: true });
-      }
-    }, pollIntervalMs);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, pollIntervalMs, loadPlaybackData]);
+  const handleRefresh = useCallback(async () => {
+    setActionError(null);
+    await Promise.all([activeQuery.refetch(), diagQuery.refetch()]);
+  }, [activeQuery.refetch, diagQuery.refetch]);
 
   async function executeStopStream(stream: ActiveStream) {
-    setStoppingSessionId(streamId(stream));
-    setError(null);
+    const targetId = streamId(stream);
+    setStoppingSessionId(targetId);
+    setActionError(null);
     try {
-      await client.stopActiveStream(streamId(stream));
-      setStreams((prev) => prev.filter((s) => streamId(s) !== streamId(stream)));
-      const msg = `Stopped active stream for session #${streamId(stream)} (item #${stream.item_id}).`;
+      await client.stopActiveStream(targetId);
+      queryCache.setQueryData(['playback', 'active'] as const, (prev: typeof activeQuery.data) =>
+        prev
+          ? {
+              ...prev,
+              streams: prev.streams.filter((s) => streamId(s) !== targetId),
+            }
+          : prev,
+      );
+      const msg = `Stopped active stream for session #${targetId} (item #${stream.item_id}).`;
       pushToast('ok', msg);
       setPendingStopStream(null);
-      void loadPlaybackData({ silent: true });
+      queryCache.invalidate('playback');
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       const msg = err instanceof Error ? err.message : 'Failed to stop active stream.';
-      setError(msg);
+      setActionError(msg);
       pushToast('err', msg);
       setPendingStopStream(null);
     } finally {
@@ -334,7 +256,7 @@ export function PlaybackPage({
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void loadPlaybackData({ silent: false })}
+            onClick={() => void handleRefresh()}
             disabled={refreshBusy}
           >
             {refreshBusy ? 'Refreshing...' : 'Refresh'}

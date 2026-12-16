@@ -4,8 +4,8 @@ import { PlayerApiClient, type RealtimeEvent } from './api.ts';
 import {
   RealtimeEventClient,
   type EventSourceLike,
-  type RealtimeConnectionStatus,
-} from './events.ts';
+  type RealtimeStatus,
+} from '@goby/shared/realtimeEvents';
 
 class FakeEventSource implements EventSourceLike {
   static instances: FakeEventSource[] = [];
@@ -87,7 +87,7 @@ test('RealtimeEventClient dispatches SSE events, reconnects with backoff, and ha
   t.mock.timers.enable({ apis: ['setTimeout'] });
 
   const received: RealtimeEvent[] = [];
-  const statuses: RealtimeConnectionStatus[] = [];
+  const statuses: RealtimeStatus[] = [];
   const revoked: string[] = [];
 
   const client = new RealtimeEventClient({

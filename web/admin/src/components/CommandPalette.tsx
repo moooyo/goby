@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { AdminClient, CatalogSearchItem, LibrarySummary } from '../api/adminClient';
+import type { AdminClient, ItemSummary, LibrarySummary } from '../api/adminClient';
 import {
   buildAdminCommands,
   buildCatalogSearchCommands,
@@ -26,7 +26,7 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
-  const [catalogHits, setCatalogHits] = useState<CatalogSearchItem[]>([]);
+  const [catalogHits, setCatalogHits] = useState<ItemSummary[]>([]);
   const [searchingCatalog, setSearchingCatalog] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const searchSeqRef = useRef(0);

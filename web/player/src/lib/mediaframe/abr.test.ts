@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { NativeStreamVideoVariantDTO } from '../../../../shared/nativeSdk.ts';
+import type { NativeStreamVideoVariantDTO } from '@goby/shared/nativeSdk';
 import {
   clearPersistedAbrBandwidth,
   loadPersistedAbrBandwidthBps,

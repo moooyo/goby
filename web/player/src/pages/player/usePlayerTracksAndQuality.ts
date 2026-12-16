@@ -1,6 +1,6 @@
 import { useCallback, useMemo, type Dispatch, type SetStateAction } from 'react';
 import type { IconName } from '../../components/Icons';
-import type { SubtitleTrackDTO } from '../../lib/api.ts';
+import type { PlaybackSubtitleTrack } from '../../lib/api.ts';
 import { formatSubtitleLabel } from '../../lib/format.ts';
 import { isWasmAudioActiveForSession } from '../../lib/playerStats.ts';
 import { buildQualityOptions, extractSourceVideoMeta } from '../../lib/quality.ts';
@@ -74,7 +74,7 @@ export function usePlayerTracksAndQuality({
     return 'auto';
   }, [qualityOptions, selectedQualityId]);
 
-  const activeSubtitleTrack: SubtitleTrackDTO | undefined = useMemo(
+  const activeSubtitleTrack: PlaybackSubtitleTrack | undefined = useMemo(
     () =>
       selectedSubIdx >= 0
         ? session?.subtitle_tracks.find((t) => t.index === selectedSubIdx)

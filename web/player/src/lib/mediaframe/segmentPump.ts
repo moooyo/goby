@@ -1,4 +1,4 @@
-import type { NativeStreamTrackDTO } from '../../../../shared/nativeSdk.ts';
+import type { NativeStreamTrackDTO } from '@goby/shared/nativeSdk';
 import { DownloadWindow } from './downloadWindow.ts';
 import { CmafFrameError, CmafFragmentFramer } from './cmafFramer.ts';
 import {

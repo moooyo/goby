@@ -3,9 +3,9 @@
 import type {
   ItemDetail,
   PlaybackSessionResponse,
+  PlaybackSubtitleTrack,
   RenditionInfo,
-  SubtitleTrackDTO,
-} from '../../../shared/nativeSdk.ts';
+} from '@goby/shared/nativeSdk';
 import { formatBitrateBps } from './format.ts';
 import { isAssCodec, isPgsCodec, isVobSubCodec, isVttOrSrtCodec } from './subtitles/vtt.ts';
 
@@ -216,7 +216,7 @@ export interface SubtitleSwitchDecision {
 }
 
 export function canRenderSubtitleOnClient(
-  track: SubtitleTrackDTO | undefined,
+  track: PlaybackSubtitleTrack | undefined,
   opts: { clientAssEnabled: boolean; clientPgsEnabled?: boolean; clientVobSubEnabled?: boolean },
 ): boolean {
   if (!track || (!track.url && !track.manifest_url)) return false;

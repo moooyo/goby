@@ -7,8 +7,8 @@ import {
   formatTimestampMs,
   msToSeconds,
   secondsToMs,
-} from '../../../shared/format.ts';
-import type { DeliveryTier, ItemKind, ItemSummary, SubtitleTrackDTO } from '../../../shared/nativeSdk.ts';
+} from '@goby/shared/format';
+import type { DeliveryTier, ItemKind, ItemSummary, PlaybackSubtitleTrack } from '@goby/shared/nativeSdk';
 
 export { formatBytes, formatDurationMs, formatTimestampMs, msToSeconds, secondsToMs };
 
@@ -89,7 +89,7 @@ export function formatTierLabel(tier: DeliveryTier | string): string {
   }
 }
 
-export function formatSubtitleLabel(track: SubtitleTrackDTO): string {
+export function formatSubtitleLabel(track: PlaybackSubtitleTrack): string {
   const parts = [
     track.title || track.language?.toUpperCase() || `Track ${track.index}`,
     track.codec ? track.codec.toUpperCase() : '',

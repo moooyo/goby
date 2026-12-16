@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AdminClient } from './api/adminClient.ts';
 import {
-  AdminRealtimeClient,
-  type AdminEventSourceLike,
-  type AdminRealtimeEvent,
-} from './lib/events.ts';
+  RealtimeEventClient,
+  type EventSourceLike,
+} from '@goby/shared/realtimeEvents';
+import type { RealtimeEvent } from '@goby/shared/generated/v1Types';
 
-class FakeAdminES implements AdminEventSourceLike {
+class FakeAdminES implements EventSourceLike {
   static instances: FakeAdminES[] = [];
   readyState = 0;
   onopen: ((ev: unknown) => void) | null = null;
@@ -48,14 +48,14 @@ test('AdminClient.getEventsUrl uses in-memory credential only', () => {
   assert.equal(client.getEventsUrl(), null);
 });
 
-test('AdminRealtimeClient dispatches admin SSE telemetry signals and halts on revocation', (t) => {
+test('RealtimeEventClient dispatches admin SSE telemetry signals and halts on revocation', (t) => {
   FakeAdminES.instances = [];
   t.mock.timers.enable({ apis: ['setTimeout'] });
 
-  const events: AdminRealtimeEvent[] = [];
+  const events: RealtimeEvent[] = [];
   const revoked: string[] = [];
 
-  const rt = new AdminRealtimeClient({
+  const rt = new RealtimeEventClient({
     getUrl: () => 'http://127.0.0.1:8096/api/v1/events?access_token=adm',
     onEvent: (ev) => events.push(ev),
     onSessionRevoked: (r) => revoked.push(r),

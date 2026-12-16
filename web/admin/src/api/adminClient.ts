@@ -12,7 +12,7 @@ import {
   trimNonEmpty,
   type FetchFn,
   type OperationCaller,
-} from '../../../shared/httpClient.ts';
+} from '@goby/shared/httpClient';
 import {
   ADMIN_V1_OPERATION_SPECS,
   type AdminV1Operations,
@@ -26,21 +26,18 @@ import {
   type LibrarySummary,
   type MediaDiagnosticsReport,
   type MergeItemsRequest,
-  type MergeItemsResult,
   type MetadataDocument,
   type ReprobeLibraryRequest,
   type ScanLibraryRequest,
   type ScrapeMetadataRequest,
   type SplitVersionRequest,
-  type SplitVersionResult,
   type UnlockMetadataFieldsRequest,
   type UpdateLibraryInput,
   type UpdateMetadataRequest,
   type UpdatePolicyRequest,
   type User,
-  type UserSessionSummary,
   type WebhookIngestRequest,
-} from '../../../shared/generated/adminV1Types.ts';
+} from '@goby/shared/generated/adminV1Types';
 import {
   V1_OPERATION_SPECS,
   type ItemDetail,
@@ -51,29 +48,31 @@ import {
   type MediaStream,
   type MediaVersion,
   type V1Operations,
-} from '../../../shared/nativeSdk.ts';
+} from '@goby/shared/generated/v1Types';
 
 export { ADMIN_V1_OPERATION_SPECS, ApiError };
-export type { FetchFn, LoginResponse };
-export type * from '../../../shared/generated/adminV1Types.ts';
+export type {
+  FetchFn,
+  ItemDetail,
+  ItemListResponse,
+  ItemSummary,
+  LoginResponse,
+  MediaAsset,
+  MediaStream,
+  MediaVersion,
+  OperationCaller,
+};
+export type * from '@goby/shared/generated/adminV1Types';
 
-export type AdminUser = User;
-export type UserRole = AdminUser['role'];
+export type UserRole = User['role'];
 export type UserStatusFilter = NonNullable<
   AdminV1Operations['listUsers']['queryParams']['status']
 >;
 export type ListUsersOptions = AdminV1Operations['listUsers']['queryParams'];
 export type ListJobsOptions = AdminV1Operations['listJobs']['queryParams'];
-export type UpdateUserPolicyRequest = UpdatePolicyRequest;
-export type UserSession = UserSessionSummary;
 export type LibraryKind = LibrarySummary['kind'];
 export type OrderingScheme = NonNullable<LibrarySummary['default_ordering_scheme']>;
-export type CreateLibraryRequest = CreateLibraryInput;
-export type UpdateLibraryRequest = UpdateLibraryInput;
-export type BackgroundJob = JobSummary;
 export type JobState = JobSummary['state'];
-export type MergeItemsResponse = MergeItemsResult;
-export type SplitVersionResponse = SplitVersionResult;
 export type CanonicalKind = Exclude<CanonicalMetadata['kind'], ''>;
 export type MetadataFormat = NonNullable<
   AdminV1Operations['importItemMetadata']['queryParams']['format']
@@ -91,13 +90,6 @@ export interface GetMediaDiagnosticsOptions {
   offset?: number;
 }
 
-export type CatalogMediaStream = MediaStream;
-export type CatalogMediaAsset = MediaAsset;
-export type CatalogMediaVersion = MediaVersion;
-export type CatalogSearchItem = ItemSummary;
-export type CatalogSearchResponse = ItemListResponse;
-export type CatalogItemDetail = ItemDetail;
-
 export class AdminApiError extends ApiError {
   constructor(status: number, code: string, message: string) {
     super(status, code, message, 'AdminApiError');
@@ -106,17 +98,18 @@ export class AdminApiError extends ApiError {
 
 export class AdminClient {
   private readonly http: HttpClient;
-  private readonly adminOp: OperationCaller<AdminV1Operations>;
-  private readonly v1Op: OperationCaller<V1Operations>;
+  readonly admin: OperationCaller<AdminV1Operations>;
+  readonly v1: OperationCaller<V1Operations>;
 
-  constructor(baseUrl = '', fetchImpl?: FetchFn) {
+  constructor(baseUrl = '', fetchImpl?: FetchFn, onUnauthorized?: () => void) {
     this.http = new HttpClient({
       baseUrl,
       fetchImpl,
+      onUnauthorized,
       createError: (status, code, message) => new AdminApiError(status, code, message),
     });
-    this.adminOp = this.http.op<AdminV1Operations>(ADMIN_V1_OPERATION_SPECS);
-    this.v1Op = this.http.op<V1Operations>(V1_OPERATION_SPECS);
+    this.admin = this.http.op<AdminV1Operations>(ADMIN_V1_OPERATION_SPECS);
+    this.v1 = this.http.op<V1Operations>(V1_OPERATION_SPECS);
   }
 
   hasSession(): boolean {
@@ -131,6 +124,10 @@ export class AdminClient {
     this.http.setToken(null);
   }
 
+  setUnauthorizedHandler(handler: (() => void) | undefined): void {
+    this.http.setUnauthorizedHandler(handler);
+  }
+
   getEventsUrl(locationOrigin?: string): string | null {
     return this.http.buildEventsUrl(locationOrigin);
   }
@@ -140,7 +137,7 @@ export class AdminClient {
     password: string,
     opts: { clientName?: string; deviceId?: string } = {},
   ): Promise<LoginResponse> {
-    const res = await this.v1Op('loginNative', {
+    const res = await this.v1('loginNative', {
       body: {
         username: username.trim(),
         password,
@@ -156,15 +153,15 @@ export class AdminClient {
   async logout(): Promise<void> {
     try {
       if (this.http.hasToken()) {
-        await this.v1Op('logoutNative');
+        await this.v1('logoutNative');
       }
     } finally {
       this.http.setToken(null);
     }
   }
 
-  getSetupStatus() {
-    return this.adminOp('getSetupStatus', { options: { anonymous: true } });
+  getSetupStatus(signal?: AbortSignal) {
+    return this.admin('getSetupStatus', { options: { anonymous: true, signal } });
   }
 
   async initializeSetup(req: InitializeSetupRequest): Promise<InitializeSetupResponse> {
@@ -174,16 +171,10 @@ export class AdminClient {
     };
     const libName = trimNonEmpty(req.library_name);
     const libPath = trimNonEmpty(req.library_path);
-    if (libName) {
-      payload.library_name = libName;
-    }
-    if (req.library_kind && (libName || libPath)) {
-      payload.library_kind = req.library_kind;
-    }
-    if (libPath) {
-      payload.library_path = libPath;
-    }
-    const res = await this.adminOp('initializeSetup', {
+    if (libName) payload.library_name = libName;
+    if (req.library_kind && (libName || libPath)) payload.library_kind = req.library_kind;
+    if (libPath) payload.library_path = libPath;
+    const res = await this.admin('initializeSetup', {
       body: payload,
       options: { anonymous: true },
     });
@@ -191,12 +182,12 @@ export class AdminClient {
     return res;
   }
 
-  getHealth() {
-    return this.adminOp('getHealthz', { options: { anonymous: true } });
+  getHealth(signal?: AbortSignal) {
+    return this.admin('getHealthz', { options: { anonymous: true, signal } });
   }
 
-  listUsers(options?: ListUsersOptions) {
-    return this.adminOp('listUsers', {
+  listUsers(options?: ListUsersOptions, signal?: AbortSignal) {
+    return this.admin('listUsers', {
       query: {
         q: trimNonEmpty(options?.q),
         role: options?.role,
@@ -204,46 +195,50 @@ export class AdminClient {
         limit: positiveInt(options?.limit),
         cursor: trimNonEmpty(options?.cursor),
       },
+      options: { signal },
     });
   }
 
   createUser(req: CreateUserRequest) {
-    return this.adminOp('createUser', { body: req });
+    return this.admin('createUser', { body: req });
   }
 
-  async updateUserPolicy(userId: number, req: UpdateUserPolicyRequest) {
-    return this.adminOp('updateUserPolicy', { path: { userId: requirePositiveId(userId) }, body: req });
+  async updateUserPolicy(userId: number, req: UpdatePolicyRequest) {
+    return this.admin('updateUserPolicy', { path: { userId: requirePositiveId(userId) }, body: req });
   }
 
   async disableUser(userId: number) {
-    return this.adminOp('disableUser', { path: { userId: requirePositiveId(userId) } });
+    return this.admin('disableUser', { path: { userId: requirePositiveId(userId) } });
   }
 
   async enableUser(userId: number) {
-    return this.adminOp('enableUser', { path: { userId: requirePositiveId(userId) } });
+    return this.admin('enableUser', { path: { userId: requirePositiveId(userId) } });
   }
 
   async resetUserPassword(userId: number, password: string) {
-    return this.adminOp('resetUserPassword', {
+    return this.admin('resetUserPassword', {
       path: { userId: requirePositiveId(userId) },
       body: { password },
     });
   }
 
-  async listUserSessions(userId: number) {
-    return this.adminOp('listUserSessions', { path: { userId: requirePositiveId(userId) } });
+  async listUserSessions(userId: number, signal?: AbortSignal) {
+    return this.admin('listUserSessions', {
+      path: { userId: requirePositiveId(userId) },
+      options: { signal },
+    });
   }
 
   async revokeSession(sessionId: number) {
-    return this.adminOp('revokeSession', { path: { sessionId: requirePositiveId(sessionId) } });
+    return this.admin('revokeSession', { path: { sessionId: requirePositiveId(sessionId) } });
   }
 
-  listLibraries() {
-    return this.adminOp('listLibraries');
+  listLibraries(signal?: AbortSignal) {
+    return this.admin('listLibraries', { options: { signal } });
   }
 
-  createLibrary(req: CreateLibraryRequest) {
-    return this.adminOp('createLibrary', {
+  createLibrary(req: CreateLibraryInput) {
+    return this.admin('createLibrary', {
       body: {
         name: req.name.trim(),
         kind: req.kind,
@@ -252,66 +247,56 @@ export class AdminClient {
     });
   }
 
-  async updateLibrary(libraryId: number, req: UpdateLibraryRequest) {
-    const payload: UpdateLibraryRequest = {};
-    if (req.name !== undefined) {
-      payload.name = req.name.trim();
-    }
-    if (req.default_ordering_scheme) {
-      payload.default_ordering_scheme = req.default_ordering_scheme;
-    }
-    return this.adminOp('updateLibrary', {
+  async updateLibrary(libraryId: number, req: UpdateLibraryInput) {
+    const payload: UpdateLibraryInput = {};
+    if (req.name !== undefined) payload.name = req.name.trim();
+    if (req.default_ordering_scheme) payload.default_ordering_scheme = req.default_ordering_scheme;
+    return this.admin('updateLibrary', {
       path: { libraryId: requirePositiveId(libraryId) },
       body: payload,
     });
   }
 
   async deleteLibrary(libraryId: number) {
-    return this.adminOp('deleteLibrary', { path: { libraryId: requirePositiveId(libraryId) } });
+    return this.admin('deleteLibrary', { path: { libraryId: requirePositiveId(libraryId) } });
   }
 
   async enqueueLibraryScan(libraryId: number, req: ScanLibraryRequest = {}) {
     const payload: ScanLibraryRequest = {};
-    if (req.force !== undefined) {
-      payload.force = req.force;
-    }
+    if (req.force !== undefined) payload.force = req.force;
     const trimmedPrefix = trimNonEmpty(req.prefix);
-    if (trimmedPrefix) {
-      payload.prefix = trimmedPrefix;
-    }
-    return this.adminOp('enqueueLibraryScan', {
+    if (trimmedPrefix) payload.prefix = trimmedPrefix;
+    return this.admin('enqueueLibraryScan', {
       path: { libraryId: requirePositiveId(libraryId) },
       body: payload,
     });
   }
 
-  triggerLibraryScan(libraryId: number, req: ScanLibraryRequest = {}) {
-    return this.enqueueLibraryScan(libraryId, req);
-  }
-
-  listJobs(opts: number | ListJobsOptions = 50) {
+  listJobs(opts: number | ListJobsOptions = 50, signal?: AbortSignal) {
     const normalized: ListJobsOptions = typeof opts === 'number' ? { limit: opts } : opts;
-    return this.adminOp('listJobs', {
+    return this.admin('listJobs', {
       query: {
         limit: positiveInt(normalized.limit) ?? 50,
         state: normalized.state,
         kind: trimNonEmpty(normalized.kind),
       },
+      options: { signal },
     });
   }
 
-  listActivePlayback() {
-    return this.adminOp('listActivePlayback');
+  listActivePlayback(signal?: AbortSignal) {
+    return this.admin('listActivePlayback', { options: { signal } });
   }
 
-  getPlaybackDiagnostics(limit = 50) {
-    return this.adminOp('getPlaybackDiagnostics', {
+  getPlaybackDiagnostics(limit = 50, signal?: AbortSignal) {
+    return this.admin('getPlaybackDiagnostics', {
       query: { limit: positiveInt(limit) ?? 50 },
+      options: { signal },
     });
   }
 
   async stopActiveStream(sessionId: number) {
-    return this.adminOp('stopActivePlaybackSession', {
+    return this.admin('stopActivePlaybackSession', {
       path: { sessionId: requirePositiveId(sessionId) },
     });
   }
@@ -319,28 +304,34 @@ export class AdminClient {
   searchCatalog(
     query: string,
     opts: { limit?: number; kinds?: CanonicalKind[] } = {},
-  ): Promise<CatalogSearchResponse> {
-    return this.v1Op('searchCatalog', {
+    signal?: AbortSignal,
+  ): Promise<ItemListResponse> {
+    return this.v1('searchCatalog', {
       query: {
         q: query.trim(),
         limit: positiveInt(opts.limit),
         kinds: opts.kinds,
       },
+      options: { signal },
     });
   }
 
-  async getCatalogItem(itemId: number): Promise<CatalogItemDetail> {
-    return this.v1Op('getItemDetail', {
+  async getCatalogItem(itemId: number, signal?: AbortSignal): Promise<ItemDetail> {
+    return this.v1('getItemDetail', {
       path: { itemId: requirePositiveId(itemId) },
+      options: { signal },
     });
   }
 
-  async getItemMetadata(itemId: number) {
-    return this.adminOp('getItemMetadata', { path: { itemId: requirePositiveId(itemId) } });
+  async getItemMetadata(itemId: number, signal?: AbortSignal) {
+    return this.admin('getItemMetadata', {
+      path: { itemId: requirePositiveId(itemId) },
+      options: { signal },
+    });
   }
 
   async updateItemMetadata(itemId: number, req: UpdateMetadataRequest) {
-    return this.adminOp('updateItemMetadata', {
+    return this.admin('updateItemMetadata', {
       path: { itemId: requirePositiveId(itemId) },
       body: req,
     });
@@ -362,8 +353,8 @@ export class AdminClient {
     return (await resp.json()) as MetadataDocument;
   }
 
-  listMetadataProviders() {
-    return this.adminOp('listMetadataProviders');
+  listMetadataProviders(signal?: AbortSignal) {
+    return this.admin('listMetadataProviders', { options: { signal } });
   }
 
   async searchMetadataCandidates(
@@ -379,7 +370,7 @@ export class AdminClient {
     if (!trimmed) {
       throw new AdminApiError(400, 'invalid_request', 'Search query is required.');
     }
-    return this.adminOp('searchMetadataCandidates', {
+    return this.admin('searchMetadataCandidates', {
       query: {
         q: trimmed,
         kind: opts.kind,
@@ -397,10 +388,8 @@ export class AdminClient {
       throw new AdminApiError(400, 'invalid_request', 'Provider and external_id are required.');
     }
     const payload: ScrapeMetadataRequest = { provider, external_id: externalId };
-    if (req.unlock_all !== undefined) {
-      payload.unlock_all = req.unlock_all;
-    }
-    return this.adminOp('scrapeItemMetadata', {
+    if (req.unlock_all !== undefined) payload.unlock_all = req.unlock_all;
+    return this.admin('scrapeItemMetadata', {
       path: { itemId: requirePositiveId(itemId) },
       body: payload,
     });
@@ -416,13 +405,9 @@ export class AdminClient {
       );
     }
     const payload: UnlockMetadataFieldsRequest = {};
-    if (fields.length > 0) {
-      payload.fields = fields;
-    }
-    if (req.unlock_all) {
-      payload.unlock_all = true;
-    }
-    return this.adminOp('unlockItemMetadataFields', {
+    if (fields.length > 0) payload.fields = fields;
+    if (req.unlock_all) payload.unlock_all = true;
+    return this.admin('unlockItemMetadataFields', {
       path: { itemId: requirePositiveId(itemId) },
       body: payload,
     });
@@ -451,7 +436,7 @@ export class AdminClient {
 
   async deleteItemArtwork(itemId: number, slot: ArtworkSlot) {
     const cleanSlot = slot.trim().toLowerCase() as ArtworkSlot;
-    return this.adminOp('deleteItemArtwork', {
+    return this.admin('deleteItemArtwork', {
       path: { itemId: requirePositiveId(itemId), slot: cleanSlot },
     });
   }
@@ -468,7 +453,7 @@ export class AdminClient {
     for (const sourceId of req.source_item_ids) {
       requirePositiveId(sourceId);
     }
-    return this.adminOp('mergeCatalogItems', {
+    return this.admin('mergeCatalogItems', {
       body: {
         target_item_id: req.target_item_id,
         source_item_ids: req.source_item_ids,
@@ -477,7 +462,7 @@ export class AdminClient {
   }
 
   async updateEdition(itemId: number, change: EditionUpdate) {
-    return this.adminOp('updateEdition', {
+    return this.admin('updateEdition', {
       path: { itemId: requirePositiveId(itemId) },
       body: change,
     });
@@ -488,10 +473,8 @@ export class AdminClient {
     requirePositiveId(req.version_id);
     const payload: SplitVersionRequest = { version_id: req.version_id };
     const trimmedTitle = trimNonEmpty(req.title);
-    if (trimmedTitle) {
-      payload.title = trimmedTitle;
-    }
-    return this.adminOp('splitCatalogItemVersion', {
+    if (trimmedTitle) payload.title = trimmedTitle;
+    return this.admin('splitCatalogItemVersion', {
       path: { itemId: validItemId },
       body: payload,
     });
@@ -499,7 +482,7 @@ export class AdminClient {
 
   triggerWebhookIngest(payload: WebhookIngestRequest, webhookToken?: string) {
     const trimmedToken = trimNonEmpty(webhookToken);
-    return this.adminOp('webhookIngest', {
+    return this.admin('webhookIngest', {
       body: payload,
       options: {
         anonymous: Boolean(trimmedToken),
@@ -508,8 +491,8 @@ export class AdminClient {
     });
   }
 
-  async getMediaDiagnostics(opts: GetMediaDiagnosticsOptions = {}) {
-    return this.adminOp('getMediaDiagnostics', {
+  async getMediaDiagnostics(opts: GetMediaDiagnosticsOptions = {}, signal?: AbortSignal) {
+    return this.admin('getMediaDiagnostics', {
       query: {
         library_id: opts.libraryId !== undefined ? requirePositiveId(opts.libraryId) : undefined,
         category: opts.category,
@@ -518,45 +501,39 @@ export class AdminClient {
         limit: positiveInt(opts.limit),
         offset: nonNegativeInt(opts.offset),
       },
+      options: { signal },
     });
   }
 
   async reprobeAsset(assetId: number) {
-    return this.adminOp('reprobeMediaAsset', {
-      path: { assetId: requirePositiveId(assetId) },
-    });
+    return this.admin('reprobeMediaAsset', { path: { assetId: requirePositiveId(assetId) } });
   }
 
   async reprobeLibrary(libraryId: number, opts: ReprobeLibraryRequest = {}) {
     const payload: ReprobeLibraryRequest = {};
-    if (opts.scope) {
-      payload.scope = opts.scope;
-    }
+    if (opts.scope) payload.scope = opts.scope;
     const limit = positiveInt(opts.limit);
-    if (limit !== undefined) {
-      payload.limit = limit;
-    }
-    return this.adminOp('reprobeLibraryAssets', {
+    if (limit !== undefined) payload.limit = limit;
+    return this.admin('reprobeLibraryAssets', {
       path: { libraryId: requirePositiveId(libraryId) },
       body: payload,
     });
   }
 
   async rescrapeItem(itemId: number) {
-    return this.adminOp('rescrapeCatalogItem', {
-      path: { itemId: requirePositiveId(itemId) },
-    });
+    return this.admin('rescrapeCatalogItem', { path: { itemId: requirePositiveId(itemId) } });
   }
 
   async reimportItemSidecars(itemId: number) {
-    return this.adminOp('reimportCatalogItemSidecars', {
+    return this.admin('reimportCatalogItemSidecars', {
       path: { itemId: requirePositiveId(itemId) },
     });
   }
 
-  getMetrics(): Promise<string> {
+  getMetrics(signal?: AbortSignal): Promise<string> {
     const spec = ADMIN_V1_OPERATION_SPECS.getAdminMetrics;
     return this.http.requestText(spec.method, spec.path, {
+      signal,
       headers: { Accept: 'application/openmetrics-text; version=1.0.0, text/plain' },
     });
   }

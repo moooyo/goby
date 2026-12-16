@@ -1,4 +1,4 @@
-import type { CatalogSearchItem, LibrarySummary } from './api/adminClient';
+import type { ItemSummary, LibrarySummary } from './api/adminClient';
 import type { AdminSection, DiagnosticsRouteCategory } from './router';
 
 export type CommandAction =
@@ -137,7 +137,7 @@ export function buildAdminCommands(
 }
 
 export function buildCatalogSearchCommands(
-  items: readonly Pick<CatalogSearchItem, 'id' | 'title' | 'kind' | 'release_year'>[],
+  items: readonly Pick<ItemSummary, 'id' | 'title' | 'kind' | 'release_year'>[],
 ): CommandPaletteItem[] {
   return items.map((item) => ({
     id: `catalog:${item.id}`,

@@ -1,6 +1,6 @@
 // Multi-version formatting, playback speed options, and Up Next episode resolution helpers.
 
-import type { ItemSummary, MediaVersion } from '../../../shared/nativeSdk.ts';
+import type { ItemSummary, MediaVersion } from '@goby/shared/nativeSdk';
 import { formatBitrateBps } from './format.ts';
 
 export const PLAYBACK_SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2] as const;

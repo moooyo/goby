@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery } from '@goby/shared/queryCache';
 import {
   api,
   type ItemKind,
@@ -40,7 +41,6 @@ interface LibraryPageProps {
   libraryId: number;
   library?: LibraryView;
   routeQuery?: string;
-  revision: number;
   onQueryChange?: (libraryId: number, query: string) => void;
   onOpenItem: (item: ItemSummary) => void;
   onPlayItem: (item: ItemSummary, restart?: boolean) => void;
@@ -50,7 +50,6 @@ export function LibraryPage({
   libraryId,
   library,
   routeQuery,
-  revision,
   onQueryChange,
   onOpenItem,
   onPlayItem,
@@ -69,11 +68,6 @@ export function LibraryPage({
   const [tagInput, setTagInput] = useState(initial.tag);
   const [tagFilter, setTagFilter] = useState(initial.tag);
   const [offset, setOffset] = useState((initial.page - 1) * PAGE_SIZE);
-  const [items, setItems] = useState<ItemSummary[]>([]);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [retryNonce, setRetryNonce] = useState(0);
 
   const hydratedKeyRef = useRef<string>(`${libraryId}?${routeQuery ?? ''}`);
 
@@ -151,15 +145,46 @@ export function LibraryPage({
     return () => window.clearTimeout(timer);
   }, [tagInput, tagFilter]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    setError('');
-    const { year_min, year_max } = resolveDecadeRange(decadeFilter);
-    const watched =
-      statusFilter === 'watched' ? true : statusFilter === 'unwatched' ? false : undefined;
-    api
-      .browseLibrary(
+  const queryKey = useMemo(
+    () =>
+      [
+        'library',
+        libraryId,
+        kindFilter,
+        sortBy,
+        desc,
+        statusFilter,
+        favoriteOnly,
+        minHeightFilter,
+        codecFilter,
+        decadeFilter,
+        genreFilter,
+        tagFilter,
+        offset,
+      ] as const,
+    [
+      libraryId,
+      kindFilter,
+      sortBy,
+      desc,
+      statusFilter,
+      favoriteOnly,
+      minHeightFilter,
+      codecFilter,
+      decadeFilter,
+      genreFilter,
+      tagFilter,
+      offset,
+    ],
+  );
+
+  const libraryQuery = useQuery(
+    queryKey,
+    (signal) => {
+      const { year_min, year_max } = resolveDecadeRange(decadeFilter);
+      const watched =
+        statusFilter === 'watched' ? true : statusFilter === 'unwatched' ? false : undefined;
+      return api.browseLibrary(
         libraryId,
         {
           kind: kindFilter || undefined,
@@ -176,39 +201,16 @@ export function LibraryPage({
           genre: genreFilter || undefined,
           tag: tagFilter || undefined,
         },
-        controller.signal,
-      )
-      .then((page) => {
-        setItems(page.items ?? []);
-        setTotal(page.total ?? 0);
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted) {
-          setError(err instanceof Error ? err.message : 'Failed to load library.');
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-        }
-      });
-    return () => controller.abort();
-  }, [
-    libraryId,
-    kindFilter,
-    sortBy,
-    desc,
-    statusFilter,
-    favoriteOnly,
-    minHeightFilter,
-    codecFilter,
-    decadeFilter,
-    genreFilter,
-    tagFilter,
-    offset,
-    revision,
-    retryNonce,
-  ]);
+        signal,
+      );
+    },
+    { staleTimeMs: 30_000, keepPreviousData: true },
+  );
+
+  const items = libraryQuery.data?.items ?? [];
+  const total = libraryQuery.data?.total ?? 0;
+  const loading = libraryQuery.isLoading || libraryQuery.isFetching;
+  const error = libraryQuery.error?.message ?? '';
 
   const commitGenre = () => {
     const trimmed = genreInput.trim();
@@ -452,7 +454,7 @@ export function LibraryPage({
           <button
             type="button"
             className="btn btn--primary"
-            onClick={() => setRetryNonce((n) => n + 1)}
+            onClick={() => void libraryQuery.refetch()}
           >
             Retry
           </button>

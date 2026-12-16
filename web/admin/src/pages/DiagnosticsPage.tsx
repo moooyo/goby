@@ -1,18 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AdminApiError } from '../api/adminClient';
+import { ConfirmDialog, type ConfirmDialogSpec } from '@goby/shared/ConfirmDialog';
+import { useQuery, useQueryCache } from '@goby/shared/queryCache';
+import type { RealtimeStatus } from '@goby/shared/realtimeEvents';
 import { parentDirPrefix } from '../lib/presets';
 import type {
   AdminClient,
-  LibrarySummary,
   MediaDiagnosticEntry,
   MediaDiagnosticsCategory,
-  MediaDiagnosticsReport,
   MediaDuplicateGroup,
   ReprobeLibraryScope,
 } from '../api/adminClient';
 import { useToast } from '../components/ToastStack';
-import type { AdminRealtimeStatus } from '../lib/events';
-import { DiagnosticsConfirmDialogs } from './diagnostics/DiagnosticsConfirmDialogs';
 import { DiagnosticsDuplicatesList } from './diagnostics/DiagnosticsDuplicatesList';
 import { DiagnosticsFiltersPanel } from './diagnostics/DiagnosticsFiltersPanel';
 import { DiagnosticsMetadataTable } from './diagnostics/DiagnosticsMetadataTable';
@@ -31,22 +29,14 @@ import {
   rescanActionKey,
   resolveDuplicateTargetId,
 } from './diagnostics/diagnosticsHelpers';
-import type {
-  FailedProbeJobInfo,
-  PendingBatchReprobe,
-  PendingMergeConfirm,
-} from './diagnostics/diagnosticsHelpers';
 
 export interface DiagnosticsPageProps {
   client: AdminClient;
   initialCategory?: MediaDiagnosticsCategory;
   onCategoryChange?: (category: MediaDiagnosticsCategory) => void;
   onOpenLibraries?: () => void;
-  librariesTick?: number;
-  refreshTick?: number;
-  realtimeStatus?: AdminRealtimeStatus;
+  realtimeStatus?: RealtimeStatus;
   onOpenMetadata: (itemId: number) => void;
-  onUnauthorized: () => void;
 }
 
 export function DiagnosticsPage({
@@ -54,12 +44,10 @@ export function DiagnosticsPage({
   initialCategory,
   onCategoryChange,
   onOpenLibraries,
-  librariesTick = 0,
-  refreshTick = 0,
   realtimeStatus = 'disconnected',
   onOpenMetadata,
-  onUnauthorized,
 }: DiagnosticsPageProps) {
+  const queryCache = useQueryCache();
   const { pushToast } = useToast();
 
   // Filter & navigation state
@@ -72,16 +60,8 @@ export function DiagnosticsPage({
   const [debouncedQuery, setDebouncedQuery] = useState<string>('');
   const [offset, setOffset] = useState<number>(0);
 
-  // Data state
-  const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
-  const [batchLibraryId, setBatchLibraryId] = useState<string>('');
-  const [report, setReport] = useState<MediaDiagnosticsReport | null>(null);
-  const [initialLoading, setInitialLoading] = useState(true);
-  const [manualRefreshing, setManualRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshedAt, setRefreshedAt] = useState<string | null>(null);
-
   // Action & confirmation state (per-row Set prevents concurrent actions clearing each other's lock)
+  const [batchLibraryId, setBatchLibraryId] = useState<string>('');
   const [busyActionKeys, setBusyActionKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedItemIds, setSelectedItemIds] = useState<ReadonlySet<number>>(() => new Set());
   const [batchRescraping, setBatchRescraping] = useState(false);
@@ -89,19 +69,11 @@ export function DiagnosticsPage({
     done: number;
     total: number;
   } | null>(null);
-  const [failedProbeJobs, setFailedProbeJobs] = useState<ReadonlyMap<number, FailedProbeJobInfo>>(
-    () => new Map(),
-  );
   const [orphanNoticeDismissed, setOrphanNoticeDismissed] = useState(false);
   const [selectedTargets, setSelectedTargets] = useState<Record<string, number>>({});
-  const [pendingBatchReprobe, setPendingBatchReprobe] = useState<PendingBatchReprobe | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<ConfirmDialogSpec | null>(null);
   const [batchReprobing, setBatchReprobing] = useState(false);
-  const [pendingMerge, setPendingMerge] = useState<PendingMergeConfirm | null>(null);
   const [merging, setMerging] = useState(false);
-  const [pendingRootRescan, setPendingRootRescan] = useState<MediaDiagnosticEntry | null>(null);
-
-  const hasLoadedRef = useRef(false);
-  const requestSeqRef = useRef(0);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -154,32 +126,23 @@ export function DiagnosticsPage({
         return next;
       });
     }, 250);
-    return () => {
-      window.clearTimeout(timer);
-    };
+    return () => window.clearTimeout(timer);
   }, [searchInput]);
 
-  // Load libraries for filter & batch re-probe selector
-  const loadLibraries = useCallback(async () => {
-    try {
-      const res = await client.listLibraries();
-      setLibraries(res.libraries);
-      setBatchLibraryId((prev) => {
-        if (prev && res.libraries.some((l) => String(l.id) === prev)) {
-          return prev;
-        }
-        return res.libraries.length > 0 ? String(res.libraries[0].id) : '';
-      });
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-      }
-    }
-  }, [client, onUnauthorized]);
+  // Shared cached libraries query
+  const librariesQuery = useQuery('libraries', (signal) => client.listLibraries(signal), {
+    staleTimeMs: 30_000,
+  });
+  const libraries = librariesQuery.data?.libraries ?? [];
 
   useEffect(() => {
-    void loadLibraries();
-  }, [loadLibraries, librariesTick]);
+    setBatchLibraryId((prev) => {
+      if (prev && libraries.some((l) => String(l.id) === prev)) {
+        return prev;
+      }
+      return libraries.length > 0 ? String(libraries[0].id) : '';
+    });
+  }, [libraries]);
 
   const parsedLibraryId = useMemo(() => parsePositiveIntFilter(libraryFilter), [libraryFilter]);
 
@@ -188,110 +151,56 @@ export function DiagnosticsPage({
     setSelectedItemIds(new Set());
   }, [category, parsedLibraryId, kindFilter, debouncedQuery, offset]);
 
-  const loadDiagnostics = useCallback(
-    async (opts: { silent?: boolean } = {}) => {
-      const silent = opts.silent ?? false;
-      const reqId = ++requestSeqRef.current;
-      if (!silent) {
-        if (hasLoadedRef.current) {
-          setManualRefreshing(true);
-        } else {
-          setInitialLoading(true);
-        }
-        setError(null);
-      }
-      try {
-        const diagPromise = client.getMediaDiagnostics({
+  const pollIntervalMs = realtimeStatus === 'connected' ? undefined : 10_000;
+
+  const diagQueryKey = useMemo(
+    () => ['diagnostics', 'report', parsedLibraryId, category, kindFilter, debouncedQuery, offset] as const,
+    [parsedLibraryId, category, kindFilter, debouncedQuery, offset],
+  );
+
+  const diagQuery = useQuery(
+    diagQueryKey,
+    (signal) =>
+      client.getMediaDiagnostics(
+        {
           libraryId: parsedLibraryId,
           category,
           kind: kindFilter || undefined,
           q: debouncedQuery || undefined,
           limit: PAGE_LIMIT,
           offset,
-        });
-        const jobsPromise =
-          category === 'probe_failed'
-            ? client.listJobs({ state: 'failed', limit: 200 })
-            : Promise.resolve(null);
-
-        const [diagSettled, jobsSettled] = await Promise.allSettled([diagPromise, jobsPromise]);
-        if (reqId !== requestSeqRef.current) {
-          return;
-        }
-
-        if (
-          (diagSettled.status === 'rejected' &&
-            diagSettled.reason instanceof AdminApiError &&
-            diagSettled.reason.status === 401) ||
-          (jobsSettled.status === 'rejected' &&
-            jobsSettled.reason instanceof AdminApiError &&
-            jobsSettled.reason.status === 401)
-        ) {
-          onUnauthorized();
-          return;
-        }
-
-        if (jobsSettled.status === 'fulfilled' && jobsSettled.value !== null) {
-          setFailedProbeJobs(indexFailedProbeJobsByAsset(jobsSettled.value.jobs ?? []));
-        }
-
-        if (diagSettled.status === 'rejected') {
-          throw diagSettled.reason;
-        }
-
-        const res = diagSettled.value;
-        hasLoadedRef.current = true;
-        setReport(res);
-        setRefreshedAt(new Date().toLocaleTimeString());
-        if (silent) {
-          setError(null);
-        }
-      } catch (err: unknown) {
-        if (reqId !== requestSeqRef.current) {
-          return;
-        }
-        if (err instanceof AdminApiError && err.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        const msg = err instanceof Error ? err.message : 'Failed to load media diagnostics.';
-        setError(msg);
-      } finally {
-        if (reqId === requestSeqRef.current) {
-          setInitialLoading(false);
-          setManualRefreshing(false);
-        }
-      }
-    },
-    [client, parsedLibraryId, category, kindFilter, debouncedQuery, offset, onUnauthorized],
+        },
+        signal,
+      ),
+    { staleTimeMs: 10_000, pollIntervalMs, keepPreviousData: true },
   );
 
-  useEffect(() => {
-    void loadDiagnostics({ silent: false });
-  }, [loadDiagnostics]);
+  const failedProbeJobsQuery = useQuery(
+    category === 'probe_failed' ? (['jobs', 'failed-probes'] as const) : null,
+    (signal) => client.listJobs({ state: 'failed', limit: 200 }, signal),
+    { staleTimeMs: 10_000, pollIntervalMs },
+  );
 
-  useEffect(() => {
-    if (refreshTick > 0) {
-      void loadDiagnostics({ silent: true });
-    }
-  }, [refreshTick, loadDiagnostics]);
+  const report = diagQuery.data ?? null;
+  const failedProbeJobs = useMemo(
+    () => indexFailedProbeJobsByAsset(failedProbeJobsQuery.data?.jobs ?? []),
+    [failedProbeJobsQuery.data],
+  );
+  const initialLoading = diagQuery.isLoading;
+  const refreshBusy = initialLoading || diagQuery.isRefreshing;
+  const error = diagQuery.error?.message ?? null;
+  const refreshedAt =
+    diagQuery.updatedAt > 0 ? new Date(diagQuery.updatedAt).toLocaleTimeString() : null;
 
-  // Run 10s fallback polling while WebSocket is disconnected and tab is visible.
-  useEffect(() => {
-    if (realtimeStatus === 'connected') {
-      return undefined;
-    }
-    const timer = window.setInterval(() => {
-      if (!document.hidden) {
-        void loadDiagnostics({ silent: true });
-      }
-    }, 10_000);
-    return () => window.clearInterval(timer);
-  }, [realtimeStatus, loadDiagnostics]);
+  const handleRefresh = useCallback(async () => {
+    await Promise.all([
+      diagQuery.refetch(),
+      category === 'probe_failed' ? failedProbeJobsQuery.refetch() : Promise.resolve(undefined),
+    ]);
+  }, [diagQuery.refetch, failedProbeJobsQuery.refetch, category]);
 
   const summary = report?.summary ?? EMPTY_SUMMARY;
   const activeTabMeta = CATEGORY_TABS.find((t) => t.id === category) ?? CATEGORY_TABS[0];
-  const refreshBusy = initialLoading || manualRefreshing;
 
   useEffect(() => {
     if (summary.orphan_assets === 0) {
@@ -314,7 +223,6 @@ export function DiagnosticsPage({
   const allPageSelected =
     pageSelectableIds.length > 0 && selectedOnPageIds.length === pageSelectableIds.length;
 
-  // Resolve target library for contextual batch re-probe bar
   const effectiveBatchLibraryId = useMemo(
     () => parsedLibraryId ?? parsePositiveIntFilter(batchLibraryId),
     [parsedLibraryId, batchLibraryId],
@@ -364,22 +272,16 @@ export function DiagnosticsPage({
     let queued = 0;
     let failed = 0;
     let done = 0;
-    let unauthorized = false;
     let nextIdx = 0;
     const concurrency = Math.min(4, ids.length);
 
     const runWorker = async () => {
-      while (nextIdx < ids.length && !unauthorized && mountedRef.current) {
+      while (nextIdx < ids.length && mountedRef.current) {
         const id = ids[nextIdx++];
         try {
           await client.rescrapeItem(id);
           queued += 1;
-        } catch (err: unknown) {
-          if (err instanceof AdminApiError && err.status === 401) {
-            unauthorized = true;
-            onUnauthorized();
-            return;
-          }
+        } catch {
           failed += 1;
         } finally {
           done += 1;
@@ -392,13 +294,13 @@ export function DiagnosticsPage({
 
     try {
       await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
-      if (!mountedRef.current || unauthorized) {
+      if (!mountedRef.current) {
         return;
       }
       const outcome = formatBatchRescrapeSummary(queued, failed);
       pushToast(outcome.tone, outcome.message);
       setSelectedItemIds(new Set());
-      void loadDiagnostics({ silent: true });
+      queryCache.invalidateMany(['diagnostics', 'jobs']);
     } finally {
       if (mountedRef.current) {
         setBatchRescraping(false);
@@ -443,12 +345,8 @@ export function DiagnosticsPage({
       const res = await client.rescrapeItem(entry.item_id);
       const label = entry.title ? `"${entry.title}"` : `item #${entry.item_id}`;
       pushToast('ok', `Queued metadata scrape job #${res.job_id} for ${label}.`);
-      void loadDiagnostics({ silent: true });
+      queryCache.invalidateMany(['diagnostics', 'jobs']);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue metadata scrape.');
     } finally {
       clearBusy(key);
@@ -465,12 +363,8 @@ export function DiagnosticsPage({
       const res = await client.reimportItemSidecars(entry.item_id);
       const label = entry.title ? `"${entry.title}"` : `item #${entry.item_id}`;
       pushToast('ok', `Queued local sidecar import job #${res.job_id} for ${label}.`);
-      void loadDiagnostics({ silent: true });
+      queryCache.invalidateMany(['diagnostics', 'jobs']);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue local sidecar import.');
     } finally {
       clearBusy(key);
@@ -486,12 +380,8 @@ export function DiagnosticsPage({
     try {
       const res = await client.reprobeAsset(entry.asset_id);
       pushToast('ok', `Queued re-probe job #${res.job_id} for asset #${res.asset_id}.`);
-      void loadDiagnostics({ silent: true });
+      queryCache.invalidateMany(['diagnostics', 'jobs']);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue asset re-probe.');
     } finally {
       clearBusy(key);
@@ -503,7 +393,7 @@ export function DiagnosticsPage({
     const key = rescanActionKey(entry);
     markBusy(key);
     try {
-      const res = await client.triggerLibraryScan(entry.library_id, {
+      const res = await client.enqueueLibraryScan(entry.library_id, {
         force: true,
         prefix: prefix || undefined,
       });
@@ -513,15 +403,11 @@ export function DiagnosticsPage({
           ? `Queued folder rescan job #${res.job_id} for "${prefix}".`
           : `Queued full library rescan job #${res.job_id} for "${entry.library_name}".`,
       );
-      setPendingRootRescan(null);
-      void loadDiagnostics({ silent: true });
+      setPendingConfirm(null);
+      queryCache.invalidateMany(['diagnostics', 'jobs']);
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
       pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue folder rescan.');
-      setPendingRootRescan(null);
+      setPendingConfirm(null);
     } finally {
       clearBusy(key);
     }
@@ -530,53 +416,89 @@ export function DiagnosticsPage({
   function handleRequestRescan(entry: MediaDiagnosticEntry) {
     const prefix = parentDirPrefix(entry.rel_path ?? '');
     if (!prefix) {
-      setPendingRootRescan(entry);
+      setPendingConfirm({
+        title: `Force Full Rescan of Library "${entry.library_name}"?`,
+        description: (
+          <p style={{ margin: 0 }}>
+            <code>{entry.rel_path || '(library root)'}</code> sits at the root of{' '}
+            <strong>{entry.library_name}</strong> (no parent subfolder prefix). Confirming will
+            enqueue a <strong>forced full-library scan</strong> across the entire library.
+          </p>
+        ),
+        confirmLabel: 'Rescan Full Library',
+        variant: 'danger',
+        onConfirm: () => void executeRescanEntry(entry),
+      });
       return;
     }
     void executeRescanEntry(entry);
+  }
+
+  async function executeBatchReprobe(libraryId: number, libraryName: string, scope: ReprobeLibraryScope) {
+    setBatchReprobing(true);
+    try {
+      const res = await client.reprobeLibrary(libraryId, { scope });
+      pushToast(
+        'ok',
+        `Queued ${res.jobs_enqueued} re-probe job(s) across ${res.matched_assets} ${res.scope} asset(s) in "${libraryName}".`,
+      );
+      setPendingConfirm(null);
+      queryCache.invalidateMany(['diagnostics', 'jobs']);
+    } catch (err: unknown) {
+      pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue batch re-probe.');
+      setPendingConfirm(null);
+    } finally {
+      setBatchReprobing(false);
+    }
   }
 
   function handleRequestBatchReprobe() {
     if (!effectiveBatchLibrary) {
       return;
     }
+    const { id: libraryId, name: libraryName } = effectiveBatchLibrary;
     const scope: ReprobeLibraryScope = category === 'probe_failed' ? 'failed' : 'pending';
-    setPendingBatchReprobe({
-      libraryId: effectiveBatchLibrary.id,
-      libraryName: effectiveBatchLibrary.name,
-      scope,
+    setPendingConfirm({
+      title:
+        scope === 'failed'
+          ? `Re-probe All Failed Assets in "${libraryName}"`
+          : `Re-probe All Pending Assets in "${libraryName}"`,
+      description: (
+        <p style={{ margin: 0 }}>
+          Reset matching <strong>{scope}</strong> active assets in library{' '}
+          <strong>{libraryName}</strong> (#{libraryId}) and enqueue background Rust probe and index
+          build jobs?
+        </p>
+      ),
+      confirmLabel: scope === 'failed' ? 'Confirm Re-probe Failed' : 'Confirm Re-probe Pending',
+      variant: 'primary',
+      onConfirm: () => void executeBatchReprobe(libraryId, libraryName, scope),
     });
   }
 
-  async function handleConfirmBatchReprobe() {
-    if (!pendingBatchReprobe) {
-      return;
-    }
-    setBatchReprobing(true);
+  async function executeMergeGroup(targetId: number, sourceIds: number[]) {
+    setMerging(true);
     try {
-      const res = await client.reprobeLibrary(pendingBatchReprobe.libraryId, {
-        scope: pendingBatchReprobe.scope,
+      const res = await client.mergeItems({
+        target_item_id: targetId,
+        source_item_ids: sourceIds,
       });
       pushToast(
         'ok',
-        `Queued ${res.jobs_enqueued} re-probe job(s) across ${res.matched_assets} ${res.scope} asset(s) in "${pendingBatchReprobe.libraryName}".`,
+        `Merged ${res.merged_source_ids.length} item(s) into #${res.target_item_id} (${res.moved_versions} version(s) moved, ${res.merged_playstates} playstate(s) merged).`,
       );
-      setPendingBatchReprobe(null);
-      void loadDiagnostics({ silent: true });
+      setPendingConfirm(null);
+      queryCache.invalidate('diagnostics');
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue batch re-probe.');
-      setPendingBatchReprobe(null);
+      pushToast('err', err instanceof Error ? err.message : 'Failed to merge duplicate items.');
+      setPendingConfirm(null);
     } finally {
-      setBatchReprobing(false);
+      setMerging(false);
     }
   }
 
   function handleRequestMergeGroup(group: MediaDuplicateGroup) {
-    const key = duplicateGroupKey(group);
+    duplicateGroupKey(group);
     const targetId = resolveDuplicateTargetId(group, selectedTargets);
     const targetItem = group.items.find((item) => item.item_id === targetId) ?? group.items[0];
     if (!targetItem) {
@@ -586,40 +508,29 @@ export function DiagnosticsPage({
     if (sourceItems.length === 0) {
       return;
     }
-    setPendingMerge({
-      groupKey: key,
-      group,
-      targetItem,
-      sourceItems,
+    setPendingConfirm({
+      title: `Merge Duplicate Group into #${targetItem.item_id}`,
+      description: (
+        <>
+          <p style={{ margin: '0 0 8px' }}>
+            Keep <strong>{targetItem.title}</strong> (<code>#{targetItem.item_id}</code>) and
+            losslessly merge <strong>{sourceItems.length}</strong> duplicate item(s):{' '}
+            {sourceItems.map((s) => `#${s.item_id} (${s.title})`).join(', ')}.
+          </p>
+          <p style={{ margin: 0 }}>
+            All media versions, playstates, collections, and external IDs from the merged items will
+            be moved into the target item.
+          </p>
+        </>
+      ),
+      confirmLabel: 'Confirm Merge',
+      variant: 'danger',
+      onConfirm: () =>
+        void executeMergeGroup(
+          targetItem.item_id,
+          sourceItems.map((s) => s.item_id),
+        ),
     });
-  }
-
-  async function handleConfirmMerge() {
-    if (!pendingMerge) {
-      return;
-    }
-    setMerging(true);
-    try {
-      const res = await client.mergeItems({
-        target_item_id: pendingMerge.targetItem.item_id,
-        source_item_ids: pendingMerge.sourceItems.map((s) => s.item_id),
-      });
-      pushToast(
-        'ok',
-        `Merged ${res.merged_source_ids.length} item(s) into #${res.target_item_id} (${res.moved_versions} version(s) moved, ${res.merged_playstates} playstate(s) merged).`,
-      );
-      setPendingMerge(null);
-      await loadDiagnostics({ silent: false });
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      pushToast('err', err instanceof Error ? err.message : 'Failed to merge duplicate items.');
-      setPendingMerge(null);
-    } finally {
-      setMerging(false);
-    }
   }
 
   const totalCount = report?.total ?? 0;
@@ -629,6 +540,7 @@ export function DiagnosticsPage({
     computePagination(totalCount, report?.limit, currentCount, offset);
 
   const showBatchReprobeBar = category === 'probe_failed' || category === 'probe_pending';
+  const confirmBusy = batchReprobing || merging || busyActionKeys.size > 0;
 
   return (
     <section className="page">
@@ -654,7 +566,7 @@ export function DiagnosticsPage({
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void loadDiagnostics({ silent: false })}
+            onClick={() => void handleRefresh()}
             disabled={refreshBusy}
           >
             {refreshBusy ? 'Refreshing...' : 'Refresh'}
@@ -717,7 +629,7 @@ export function DiagnosticsPage({
           <button
             type="button"
             className="btn btn-ghost btn-sm"
-            onClick={() => void loadDiagnostics({ silent: false })}
+            onClick={() => void handleRefresh()}
           >
             Retry
           </button>
@@ -891,19 +803,15 @@ export function DiagnosticsPage({
         )}
       </div>
 
-      <DiagnosticsConfirmDialogs
-        pendingBatchReprobe={pendingBatchReprobe}
-        batchReprobing={batchReprobing}
-        onConfirmBatchReprobe={() => void handleConfirmBatchReprobe()}
-        onCancelBatchReprobe={() => setPendingBatchReprobe(null)}
-        pendingRootRescan={pendingRootRescan}
-        busyActionKeys={busyActionKeys}
-        onConfirmRootRescan={(entry) => void executeRescanEntry(entry)}
-        onCancelRootRescan={() => setPendingRootRescan(null)}
-        pendingMerge={pendingMerge}
-        merging={merging}
-        onConfirmMerge={() => void handleConfirmMerge()}
-        onCancelMerge={() => setPendingMerge(null)}
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        title={pendingConfirm?.title ?? ''}
+        description={pendingConfirm?.description ?? null}
+        confirmLabel={pendingConfirm?.confirmLabel}
+        variant={pendingConfirm?.variant ?? 'danger'}
+        busy={confirmBusy}
+        onConfirm={() => pendingConfirm?.onConfirm()}
+        onCancel={() => setPendingConfirm(null)}
       />
     </section>
   );

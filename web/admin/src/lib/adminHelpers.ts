@@ -5,7 +5,7 @@ import { mbpsInputToBps } from './presets.ts';
 import type {
   MediaDiagnosticsCategory,
   MediaDiagnosticsSummary,
-  UpdateUserPolicyRequest,
+  UpdatePolicyRequest,
   UserRole,
 } from '../api/adminClient.ts';
 
@@ -69,11 +69,11 @@ export interface UserPolicyFormValues {
 }
 
 export type PolicyPayloadBuildResult =
-  | { ok: true; request: UpdateUserPolicyRequest }
+  | { ok: true; request: UpdatePolicyRequest }
   | { ok: false; error: string };
 
 /**
- * Build a validated UpdateUserPolicyRequest from UsersPage form state.
+ * Build a validated UpdatePolicyRequest from UsersPage form state.
  * - Automatically sends clear_max_parental=true when the user previously had a
  *   parental rating limit and the admin selects Unlimited (blank).
  * - Prevents silent escalation to unrestricted access when restricted library mode
@@ -117,7 +117,7 @@ export function buildUserPolicyUpdateRequest(
       ? []
       : [...values.allowedLibraryIds].sort((a, b) => a - b);
 
-  const request: UpdateUserPolicyRequest = {
+  const request: UpdatePolicyRequest = {
     role: values.role,
     max_bitrate_bps: maxBitrate,
     max_active_sessions: maxSessions,

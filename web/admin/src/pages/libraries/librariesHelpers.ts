@@ -1,6 +1,6 @@
 import { formatBytes } from '../../lib/format.ts';
 import type {
-  BackgroundJob,
+  JobSummary,
   JobState,
   LibraryKind,
   OrderingScheme,
@@ -124,7 +124,7 @@ export function summarizeJobPayload(payload?: Record<string, unknown>): string[]
   return parts;
 }
 
-export function collectAvailableJobKinds(jobs: ReadonlyArray<Pick<BackgroundJob, 'kind'>>): string[] {
+export function collectAvailableJobKinds(jobs: ReadonlyArray<Pick<JobSummary, 'kind'>>): string[] {
   const set = new Set<string>(STANDARD_JOB_KINDS);
   for (const job of jobs) {
     if (job.kind) {
@@ -185,7 +185,7 @@ function normalizeJobLifecycleBucket(state: string): 'running' | 'queued' | 'fai
 }
 
 export function extractJobLibraryId(
-  job: Pick<BackgroundJob, 'resource_key' | 'payload'>,
+  job: Pick<JobSummary, 'resource_key' | 'payload'>,
 ): number | null {
   const rawPayloadId = job.payload?.library_id;
   if (typeof rawPayloadId === 'number' && Number.isSafeInteger(rawPayloadId) && rawPayloadId > 0) {
@@ -210,7 +210,7 @@ export function extractJobLibraryId(
 }
 
 export function summarizeLibraryJobStatuses(
-  jobs: ReadonlyArray<Pick<BackgroundJob, 'state' | 'resource_key' | 'payload'>>,
+  jobs: ReadonlyArray<Pick<JobSummary, 'state' | 'resource_key' | 'payload'>>,
 ): Record<number, LibraryJobStatus> {
   const result: Record<number, LibraryJobStatus> = {};
   for (const job of jobs) {
@@ -230,7 +230,7 @@ export function summarizeLibraryJobStatuses(
 }
 
 export function countJobsByState(
-  jobs: ReadonlyArray<Pick<BackgroundJob, 'state' | 'kind'>>,
+  jobs: ReadonlyArray<Pick<JobSummary, 'state' | 'kind'>>,
   kindFilter = '',
 ): JobStateCounts {
   const counts: JobStateCounts = {

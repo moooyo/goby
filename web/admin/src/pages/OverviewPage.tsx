@@ -1,15 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AdminApiError } from '../api/adminClient';
+import { useCallback, useMemo, useState } from 'react';
+import { useQuery } from '@goby/shared/queryCache';
+import type { RealtimeStatus } from '@goby/shared/realtimeEvents';
 import type {
-  ActiveStream,
   AdminClient,
-  BackgroundJob,
   HealthResponse,
   MediaDiagnosticsCategory,
-  MediaDiagnosticsSummary,
 } from '../api/adminClient';
 import { pickPrimaryDiagnosticsCategory } from '../lib/adminHelpers';
-import type { AdminRealtimeStatus } from '../lib/events';
 import { formatBytes } from '../lib/format';
 import {
   evaluateHealthAlerts,
@@ -22,12 +19,10 @@ import { formatAdminHash } from '../router';
 
 export interface OverviewPageProps {
   client: AdminClient;
-  realtimeTick?: number;
-  realtimeStatus?: AdminRealtimeStatus;
+  realtimeStatus?: RealtimeStatus;
   onHealthUpdate: (health: HealthResponse) => void;
   onOpenSection?: (section: AdminSection) => void;
   onOpenDiagnostics?: (category?: MediaDiagnosticsCategory) => void;
-  onUnauthorized: () => void;
 }
 
 function severityBadgeClass(sev: HealthAlertSeverity): string {
@@ -57,138 +52,74 @@ function findLabeledMetric(
 
 export function OverviewPage({
   client,
-  realtimeTick = 0,
   realtimeStatus = 'disconnected',
   onHealthUpdate,
   onOpenSection,
   onOpenDiagnostics,
-  onUnauthorized,
 }: OverviewPageProps) {
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [streams, setStreams] = useState<ActiveStream[]>([]);
-  const [recentJobs, setRecentJobs] = useState<BackgroundJob[]>([]);
-  const [metricsText, setMetricsText] = useState('');
-  const [mediaDiagSummary, setMediaDiagSummary] = useState<MediaDiagnosticsSummary | null>(null);
   const [metricFilter, setMetricFilter] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [initialLoading, setInitialLoading] = useState(true);
-  const [manualRefreshing, setManualRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshedAt, setRefreshedAt] = useState<string | null>(null);
-  const hasLoadedRef = useRef(false);
 
-  const loadOverview = useCallback(
-    async (opts: { silent?: boolean } = {}) => {
-      const silent = opts.silent ?? false;
-      if (!silent) {
-        if (hasLoadedRef.current) {
-          setManualRefreshing(true);
-        } else {
-          setInitialLoading(true);
-        }
-        setError(null);
-      }
-      try {
-        const [healthRes, playbackRes, metricsRes, mediaDiagRes, jobsRes] = await Promise.all([
-          client.getHealth(),
-          client.listActivePlayback(),
-          client.getMetrics(),
-          client.getMediaDiagnostics({ limit: 1 }).catch((err: unknown) => {
-            if (err instanceof AdminApiError && err.status === 401) {
-              throw err;
-            }
-            return null;
-          }),
-          client.listJobs({ limit: 20 }).catch((err: unknown) => {
-            if (err instanceof AdminApiError && err.status === 401) {
-              throw err;
-            }
-            return null;
-          }),
-        ]);
-        hasLoadedRef.current = true;
-        setHealth(healthRes);
-        onHealthUpdate(healthRes);
-        setStreams(playbackRes.streams);
-        setMetricsText(metricsRes);
-        setMediaDiagSummary(mediaDiagRes ? mediaDiagRes.summary : null);
-        if (jobsRes) {
-          setRecentJobs(jobsRes.jobs ?? []);
-        }
-        setRefreshedAt(new Date().toLocaleTimeString());
-        if (silent) {
-          setError(null);
-        }
-      } catch (err: unknown) {
-        if (err instanceof AdminApiError && err.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        const msg = err instanceof Error ? err.message : 'Failed to load server overview.';
-        setError(msg);
-      } finally {
-        setInitialLoading(false);
-        setManualRefreshing(false);
-      }
-    },
-    [client, onHealthUpdate, onUnauthorized],
+  const fallbackPollMs = realtimeStatus === 'connected' ? undefined : 10_000;
+  const telemetryPollMs =
+    realtimeStatus === 'connected' ? (autoRefresh ? 15_000 : undefined) : 10_000;
+
+  const healthQuery = useQuery('health', (signal) => client.getHealth(signal), {
+    staleTimeMs: 10_000,
+    pollIntervalMs: telemetryPollMs,
+    onSuccess: onHealthUpdate,
+  });
+  const playbackQuery = useQuery(
+    ['playback', 'active'] as const,
+    (signal) => client.listActivePlayback(signal),
+    { staleTimeMs: 10_000, pollIntervalMs: fallbackPollMs },
+  );
+  const metricsQuery = useQuery(
+    ['overview', 'metrics'] as const,
+    (signal) => client.getMetrics(signal),
+    { staleTimeMs: 10_000, pollIntervalMs: telemetryPollMs },
+  );
+  const diagQuery = useQuery(
+    ['diagnostics', 'summary'] as const,
+    (signal) => client.getMediaDiagnostics({ limit: 1 }, signal),
+    { staleTimeMs: 15_000, pollIntervalMs: fallbackPollMs },
+  );
+  const jobsQuery = useQuery(
+    ['jobs', 'summary'] as const,
+    (signal) => client.listJobs({ limit: 50 }, signal),
+    { staleTimeMs: 10_000, pollIntervalMs: fallbackPollMs },
   );
 
-  const refreshTelemetry = useCallback(async () => {
-    try {
-      const [healthRes, metricsRes] = await Promise.all([
-        client.getHealth(),
-        client.getMetrics(),
-      ]);
-      setHealth(healthRes);
-      onHealthUpdate(healthRes);
-      setMetricsText(metricsRes);
-      setRefreshedAt(new Date().toLocaleTimeString());
-      setError(null);
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      setError(err instanceof Error ? err.message : 'Failed to refresh server telemetry.');
-    }
-  }, [client, onHealthUpdate, onUnauthorized]);
+  const handleRefreshAll = useCallback(async () => {
+    await Promise.all([
+      healthQuery.refetch(),
+      playbackQuery.refetch(),
+      metricsQuery.refetch(),
+      diagQuery.refetch(),
+      jobsQuery.refetch(),
+    ]);
+  }, [healthQuery.refetch, playbackQuery.refetch, metricsQuery.refetch, diagQuery.refetch, jobsQuery.refetch]);
 
-  useEffect(() => {
-    void loadOverview({ silent: false });
-  }, [loadOverview]);
-
-  useEffect(() => {
-    if (realtimeTick > 0) {
-      void loadOverview({ silent: true });
-    }
-  }, [realtimeTick, loadOverview]);
-
-  // Run 10s fallback polling while WebSocket is disconnected and tab is visible.
-  useEffect(() => {
-    if (realtimeStatus === 'connected') {
-      return undefined;
-    }
-    const timer = window.setInterval(() => {
-      if (!document.hidden) {
-        void loadOverview({ silent: true });
-      }
-    }, 10_000);
-    return () => window.clearInterval(timer);
-  }, [realtimeStatus, loadOverview]);
-
-  // Keep /admin/v1/metrics and /healthz fresh while WebSocket is connected (toggleable 15s interval).
-  useEffect(() => {
-    if (!autoRefresh || realtimeStatus !== 'connected') {
-      return undefined;
-    }
-    const timer = window.setInterval(() => {
-      if (!document.hidden) {
-        void refreshTelemetry();
-      }
-    }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, realtimeStatus, refreshTelemetry]);
+  const health = healthQuery.data ?? null;
+  const streams = playbackQuery.data?.streams ?? [];
+  const recentJobs = jobsQuery.data?.jobs ?? [];
+  const metricsText = metricsQuery.data ?? '';
+  const mediaDiagSummary = diagQuery.data?.summary ?? null;
+  const initialLoading =
+    healthQuery.isLoading || playbackQuery.isLoading || metricsQuery.isLoading;
+  const manualRefreshing =
+    healthQuery.isRefreshing || playbackQuery.isRefreshing || metricsQuery.isRefreshing;
+  const error =
+    healthQuery.error?.message ??
+    playbackQuery.error?.message ??
+    metricsQuery.error?.message ??
+    null;
+  const latestUpdatedAt = Math.max(
+    healthQuery.updatedAt,
+    playbackQuery.updatedAt,
+    metricsQuery.updatedAt,
+  );
+  const refreshedAt = latestUpdatedAt > 0 ? new Date(latestUpdatedAt).toLocaleTimeString() : null;
 
   const parsedMetrics = useMemo(() => parseOpenMetrics(metricsText), [metricsText]);
   const healthAlerts = useMemo(
@@ -324,7 +255,7 @@ export function OverviewPage({
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void loadOverview({ silent: false })}
+            onClick={() => void handleRefreshAll()}
             disabled={refreshBusy}
           >
             {refreshBusy ? 'Refreshing...' : 'Refresh'}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {
-  BackgroundJob,
+  JobSummary,
   MediaDiagnosticEntry,
   MediaDuplicateGroup,
   MediaDuplicateItem,
@@ -190,7 +190,7 @@ function makeDiagEntry(overrides: Partial<MediaDiagnosticEntry> = {}): MediaDiag
   };
 }
 
-function makeJob(overrides: Partial<BackgroundJob> = {}): BackgroundJob {
+function makeJob(overrides: Partial<JobSummary> = {}): JobSummary {
   return {
     id: 1,
     kind: 'probe_media',

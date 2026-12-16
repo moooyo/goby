@@ -1,10 +1,19 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { frontendContributions } from './build/frontend-contributions.ts';
 
+const sharedDir = fileURLToPath(new URL('../shared', import.meta.url));
+
 export default defineConfig({
   plugins: [react(), frontendContributions()],
   base: '/',
+  resolve: {
+    alias: [
+      { find: /^@goby\/shared$/, replacement: `${sharedDir}/index.ts` },
+      { find: '@goby/shared', replacement: sharedDir },
+    ],
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,

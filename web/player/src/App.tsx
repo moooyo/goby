@@ -1,5 +1,4 @@
 import {
-  Component,
   Suspense,
   lazy,
   useCallback,
@@ -7,15 +6,23 @@ import {
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from 'react';
+import { ErrorBoundary } from '@goby/shared/ErrorBoundary';
+import { parseHashLocation, parsePositiveId } from '@goby/shared/hashRouter';
+import {
+  QueryCache,
+  QueryCacheProvider,
+  bindRealtimeInvalidation,
+  useQuery,
+  useQueryCache,
+} from '@goby/shared/queryCache';
+import { RealtimeEventClient } from '@goby/shared/realtimeEvents';
 import {
   api,
   type ItemSummary,
   type LibraryView,
   type PlayerAuthSession,
 } from './lib/api.ts';
-import { RealtimeEventClient } from './lib/events.ts';
 import { parseUserPrefs, toUiPrefsPatch, type UserPlaybackPrefs } from './lib/preferences.ts';
 import {
   appendToQueue,
@@ -84,23 +91,12 @@ type Route =
   | { page: 'settings' }
   | { page: 'play'; id: number; restart?: boolean; assetId?: number; versionId?: number };
 
-function parsePositiveId(raw: string | undefined): number | null {
-  if (!raw) return null;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
-}
-
 function readRoute(): Route {
-  const rawHash = location.hash.replace(/^#\/?/, '');
-  const qIdx = rawHash.indexOf('?');
-  const pathPart = qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash;
-  const queryPart = qIdx >= 0 ? rawHash.slice(qIdx + 1) : '';
-  const parts = pathPart.split('/').filter(Boolean);
-  const [page, rawId, flag] = parts;
-  const params = queryPart ? new URLSearchParams(queryPart) : null;
+  const { segments, query, params } = parseHashLocation(location.hash);
+  const [page, rawId, flag] = segments;
   if (page === 'library') {
     const id = parsePositiveId(rawId);
-    if (id) return queryPart ? { page: 'library', id, query: queryPart } : { page: 'library', id };
+    if (id) return query ? { page: 'library', id, query } : { page: 'library', id };
   }
   if (page === 'collections') {
     const id = parsePositiveId(rawId);
@@ -108,17 +104,17 @@ function readRoute(): Route {
   }
   if (page === 'item') {
     const id = parsePositiveId(rawId);
-    const seasonId = parseItemSeasonQuery(queryPart);
+    const seasonId = parseItemSeasonQuery(query);
     if (id) return seasonId ? { page: 'item', id, seasonId } : { page: 'item', id };
   }
   if (page === 'play') {
     const id = parsePositiveId(rawId);
-    const assetId = parsePositiveId(params?.get('asset') ?? undefined) ?? undefined;
-    const versionId = assetId ? undefined : parsePositiveId(params?.get('version') ?? undefined) ?? undefined;
+    const assetId = parsePositiveId(params.get('asset')) ?? undefined;
+    const versionId = assetId ? undefined : parsePositiveId(params.get('version')) ?? undefined;
     if (id) return { page: 'play', id, restart: flag === 'restart', assetId, versionId };
   }
   if (page === 'search') {
-    return queryPart ? { page: 'search', query: queryPart } : { page: 'search' };
+    return query ? { page: 'search', query } : { page: 'search' };
   }
   if (page === 'settings') {
     return { page: 'settings' };
@@ -149,35 +145,32 @@ function routeToHash(route: Route): string {
   }
 }
 
-class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
+const renderPlayerErrorFallback = (reload: () => void) => (
+  <section className="page-state">
+    <p className="alert alert--error" role="alert">
+      Something went wrong while rendering the player.
+    </p>
+    <button type="button" className="btn btn--primary" onClick={reload}>
+      Reload
+    </button>
+  </section>
+);
 
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-
-  render() {
-    if (this.state.failed) {
-      return (
-        <section className="page-state">
-          <p className="alert alert--error" role="alert">
-            Something went wrong while rendering the player.
-          </p>
-          <button type="button" className="btn btn--primary" onClick={() => location.reload()}>
-            Reload
-          </button>
-        </section>
-      );
-    }
-    return this.props.children;
-  }
-}
+const PLAYER_INVALIDATION_KEYS = ['home', 'library', 'collections', 'item'] as const;
 
 export function App() {
+  const [queryCache] = useState(() => new QueryCache({ defaultStaleTimeMs: 30_000 }));
+  return (
+    <QueryCacheProvider cache={queryCache}>
+      <PlayerShell />
+    </QueryCacheProvider>
+  );
+}
+
+function PlayerShell() {
+  const queryCache = useQueryCache();
   const [session, setSession] = useState<PlayerAuthSession | null>(() => api.getSession());
   const [route, setRoute] = useState<Route>(readRoute);
-  const [views, setViews] = useState<LibraryView[]>([]);
-  const [revision, setRevision] = useState(0);
   const [toast, setToast] = useState('');
   const [audioQueue, setAudioQueue] = useState<AudioQueueState>(EMPTY_AUDIO_QUEUE);
   const routePageRef = useRef<Route['page']>(route.page);
@@ -186,6 +179,12 @@ export function App() {
   const currentHashRef = useRef<string>(location.hash || routeToHash(route));
   const restoringScrollRef = useRef<boolean>(false);
   const cancelScrollRestoreRef = useRef<(() => void) | null>(null);
+
+  const homeQuery = useQuery('home', (signal) => api.getHome(20, signal), {
+    enabled: Boolean(session),
+    staleTimeMs: 30_000,
+  });
+  const views = homeQuery.data?.views ?? [];
 
   const cancelPendingScrollRestore = useCallback(() => {
     if (cancelScrollRestoreRef.current) {
@@ -258,7 +257,9 @@ export function App() {
   );
 
   const notify = useCallback((message: string) => setToast(message), []);
-  const bumpRevision = useCallback(() => setRevision((v) => v + 1), []);
+  const invalidatePlayerData = useCallback(() => {
+    queryCache.invalidateMany(PLAYER_INVALIDATION_KEYS);
+  }, [queryCache]);
   const userPrefs = useMemo<UserPlaybackPrefs>(
     () => parseUserPrefs(session?.user.ui_prefs as Record<string, unknown> | undefined),
     [session?.user.ui_prefs],
@@ -385,91 +386,35 @@ export function App() {
     return () => controller.abort();
   }, [session?.token]);
 
-  // Hydrate top-nav library views when reloading directly on non-home routes.
-  useEffect(() => {
-    if (!session) {
-      setViews([]);
-      return;
-    }
-    if (views.length > 0 || route.page === 'home') return;
-    const controller = new AbortController();
-    api
-      .getHome(1, controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted && res.views && res.views.length > 0) {
-          setViews(res.views);
-        }
-      })
-      .catch(() => {
-        // Non-fatal: HomePage also hydrates views when visited.
-      });
-    return () => controller.abort();
-  }, [session?.token, views.length, route.page]);
-
-  // Subscribe to native /api/v1/events WebSocket for real-time catalog, playstate,
-  // and session revocation synchronization across tabs and devices.
+  // Subscribe to native /api/v1/events SSE stream and bridge directly into QueryCache.
   useEffect(() => {
     if (!session?.token) return;
-    let refreshTimer: number | null = null;
-    let pendingViewsRefresh = false;
-    let viewsAbort: AbortController | null = null;
-
-    const scheduleRefresh = (refreshViews: boolean) => {
-      if (refreshViews) {
-        pendingViewsRefresh = true;
-      }
-      if (refreshTimer !== null) return;
-      refreshTimer = window.setTimeout(() => {
-        refreshTimer = null;
-        const shouldRefreshViews = pendingViewsRefresh;
-        pendingViewsRefresh = false;
-
-        if (routePageRef.current !== 'play') {
-          bumpRevision();
-        }
-        if (shouldRefreshViews && routePageRef.current !== 'home') {
-          viewsAbort?.abort();
-          viewsAbort = new AbortController();
-          api
-            .getHome(1, viewsAbort.signal)
-            .then((res) => {
-              if (!viewsAbort?.signal.aborted && res.views) {
-                setViews(res.views);
-              }
-            })
-            .catch(() => {
-              // Non-fatal: views refresh again on next Home visit.
-            });
-        }
-      }, 350);
-    };
-
-    const client = new RealtimeEventClient({
+    const rt = new RealtimeEventClient({
       getUrl: () => api.getEventsUrl(),
-      onEvent: (event) => {
-        if (event.type === 'catalog_changed') {
-          scheduleRefresh(true);
-        } else if (event.type === 'playstate_changed') {
-          if (routePageRef.current !== 'play') {
-            scheduleRefresh(false);
-          }
-        }
-      },
       onSessionRevoked: () => {
         api.clearSession();
+        queryCache.clear();
         notify('Your session was signed out.');
       },
     });
-    client.start();
+    const unbind = bindRealtimeInvalidation(
+      queryCache,
+      rt,
+      {
+        catalog_changed: () =>
+          routePageRef.current === 'play' ? ['home'] : PLAYER_INVALIDATION_KEYS,
+        playstate_changed: () =>
+          routePageRef.current === 'play' ? [] : PLAYER_INVALIDATION_KEYS,
+      },
+      { debounceMs: 350 },
+    );
+    rt.start();
 
     return () => {
-      client.stop();
-      if (refreshTimer !== null) {
-        window.clearTimeout(refreshTimer);
-      }
-      viewsAbort?.abort();
+      unbind();
+      rt.stop();
     };
-  }, [session?.token, bumpRevision, notify]);
+  }, [session?.token, queryCache, notify]);
 
   // Auto-dismiss toast notifications.
   useEffect(() => {
@@ -498,14 +443,14 @@ export function App() {
     try {
       await api.logout();
     } finally {
+      queryCache.clear();
       setSession(null);
-      setViews([]);
       setAudioQueue(EMPTY_AUDIO_QUEUE);
       setRoute({ page: 'home' });
       currentHashRef.current = '#/home';
       history.replaceState({}, '', '#/home');
     }
-  }, []);
+  }, [queryCache]);
 
   const openLibrary = useCallback(
     (library: LibraryView) => {
@@ -561,10 +506,11 @@ export function App() {
 
   if (!session) {
     return (
-      <ErrorBoundary>
+      <ErrorBoundary fallback={renderPlayerErrorFallback}>
         <Suspense fallback={<RouteLoadingFallback />}>
           <LoginPage
             onAuthenticated={(next) => {
+              queryCache.clear();
               setSession(next);
               navigate({ page: 'home' });
             }}
@@ -584,7 +530,7 @@ export function App() {
   const hasVisibleMusicBar = audioQueue.items.length > 0 && route.page !== 'play';
 
   return (
-    <ErrorBoundary>
+    <ErrorBoundary fallback={renderPlayerErrorFallback}>
       {route.page !== 'play' && (
         <header className="topbar">
           <div className="topbar__inner">
@@ -685,8 +631,6 @@ export function App() {
         <Suspense fallback={<RouteLoadingFallback fullScreen={route.page === 'play'} />}>
           {route.page === 'home' && (
             <HomePage
-              revision={revision}
-              onViewsLoaded={setViews}
               onOpenLibrary={openLibrary}
               onOpenItem={openItem}
               onPlayItem={playSummary}
@@ -698,7 +642,6 @@ export function App() {
               libraryId={route.id}
               library={activeLibrary}
               routeQuery={route.query}
-              revision={revision}
               onQueryChange={replaceLibraryQuery}
               onOpenItem={openItem}
               onPlayItem={playSummary}
@@ -710,7 +653,6 @@ export function App() {
               collectionId={route.id}
               currentUserId={session.user.id}
               isAdmin={session.user.role === 'admin'}
-              revision={revision}
               onOpenCollection={(id) => navigate({ page: 'collections', id })}
               onBackToList={() => navigate({ page: 'collections' })}
               onOpenItem={openItem}
@@ -723,7 +665,6 @@ export function App() {
             <DetailPage
               itemId={route.id}
               initialSeasonId={route.seasonId}
-              revision={revision}
               allowDownload={Boolean(session.user.allow_download)}
               isAdmin={session.user.role === 'admin'}
               onBack={goBack}
@@ -732,7 +673,7 @@ export function App() {
               onPlayItem={playById}
               onPlayTracks={playTracks}
               onEnqueueTrack={enqueueTrack}
-              onStateChanged={bumpRevision}
+              onStateChanged={invalidatePlayerData}
               onNotify={notify}
             />
           )}
@@ -761,7 +702,7 @@ export function App() {
               onUpdatePrefs={updateUserPrefs}
               onExit={goBack}
               onPlayItem={playById}
-              onStateChanged={bumpRevision}
+              onStateChanged={invalidatePlayerData}
               onNotify={notify}
             />
           )}
@@ -776,7 +717,7 @@ export function App() {
             onChangeQueue={setAudioQueue}
             onClearQueue={() => setAudioQueue(EMPTY_AUDIO_QUEUE)}
             onOpenItem={openItem}
-            onStateChanged={bumpRevision}
+            onStateChanged={invalidatePlayerData}
             onNotify={notify}
           />
         </Suspense>

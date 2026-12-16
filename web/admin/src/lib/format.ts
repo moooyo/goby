@@ -1,10 +1,10 @@
-// Admin console display formatters backed by web/shared/format.ts.
+// Admin console display formatters backed by @goby/shared/format.
 
 import {
   formatBitrate as formatBitrateShared,
   formatBytes,
   formatTimestampMs,
-} from '../../../shared/format.ts';
+} from '@goby/shared/format';
 
 export { formatBytes };
 

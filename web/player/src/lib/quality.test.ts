@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { ItemDetail, PlaybackSessionResponse, SubtitleTrackDTO } from '../../../shared/nativeSdk.ts';
+import type { ItemDetail, PlaybackSessionResponse, PlaybackSubtitleTrack } from '@goby/shared/nativeSdk';
 import {
   buildQualityOptions,
   DEFAULT_RENDITION_LADDER,
@@ -131,7 +131,7 @@ test('buildQualityOptions binds loaded HLS ABR levels for zero-renegotiation ins
 });
 
 test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in to renegotiation', () => {
-  const subVtt: SubtitleTrackDTO = {
+  const subVtt: PlaybackSubtitleTrack = {
     index: 2,
     codec: 'webvtt',
     language: 'eng',
@@ -140,7 +140,7 @@ test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in
     is_external: true,
     url: '/media/v1/blobs/vtt1?ticket=t',
   };
-  const subAss: SubtitleTrackDTO = {
+  const subAss: PlaybackSubtitleTrack = {
     index: 3,
     codec: 'ass',
     language: 'jpn',
@@ -149,7 +149,7 @@ test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in
     is_external: true,
     url: '/media/v1/blobs/ass1?ticket=t',
   };
-  const subPgs: SubtitleTrackDTO = {
+  const subPgs: PlaybackSubtitleTrack = {
     index: 4,
     codec: 'hdmv_pgs_subtitle',
     language: 'eng',
@@ -158,7 +158,7 @@ test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in
     is_external: false,
     url: '/media/v1/blobs/pgs1?ticket=t',
   };
-  const subNoUrl: SubtitleTrackDTO = {
+  const subNoUrl: PlaybackSubtitleTrack = {
     index: 5,
     codec: 'subrip',
     language: 'zho',
@@ -166,7 +166,7 @@ test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in
     is_forced: false,
     is_external: false,
   };
-  const subPgsNoUrl: SubtitleTrackDTO = {
+  const subPgsNoUrl: PlaybackSubtitleTrack = {
     index: 6,
     codec: 'pgs',
     language: 'jpn',
@@ -174,7 +174,7 @@ test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in
     is_forced: false,
     is_external: false,
   };
-  const subVobSub: SubtitleTrackDTO = {
+  const subVobSub: PlaybackSubtitleTrack = {
     index: 7,
     codec: 'vobsub',
     language: 'eng',

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { ItemSummary, MediaVersion } from '../../../shared/nativeSdk.ts';
+import type { ItemSummary, MediaVersion } from '@goby/shared/nativeSdk';
 import {
   formatPlaybackSpeedLabel,
   formatVersionOptionLabel,

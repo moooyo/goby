@@ -15,7 +15,11 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
-    "types": ["vite/client", "node"]
+    "types": ["vite/client", "node"],
+    "paths": {
+      "@goby/shared": ["../shared/index.ts"],
+      "@goby/shared/*": ["../shared/*.ts", "../shared/*.tsx", "../shared/*"]
+    }
   },
-  "include": ["src", "build", "vite.config.ts", "../shared/format.ts", "../shared/httpClient.ts", "../shared/nativeSdk.ts", "../shared/generated/v1Types.ts", "../shared/generated/adminV1Types.ts"]
+  "include": ["src", "build", "vite.config.ts"]
 }

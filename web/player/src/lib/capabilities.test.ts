@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { GobyNativeClient } from '../../../shared/nativeSdk.ts';
+import { GobyNativeClient } from '@goby/shared/nativeSdk';
 import { buildClientCapability } from './capabilities.ts';
 import {
   disableClientPGS,

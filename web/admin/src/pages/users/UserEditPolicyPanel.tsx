@@ -1,11 +1,11 @@
 import { useEffect, useRef } from 'react';
 import type { Dispatch, FormEvent, SetStateAction } from 'react';
-import type { AdminUser, LibrarySummary, UserRole } from '../../api/adminClient';
+import type { User, LibrarySummary, UserRole } from '../../api/adminClient';
 import { BitrateField, LibraryAccessPicker, ParentalRatingField } from './UserPolicyFields';
 import type { PolicyDraft } from './usersHelpers';
 
 export interface UserEditPolicyPanelProps {
-  user: AdminUser;
+  user: User;
   draft: PolicyDraft;
   setDraft: Dispatch<SetStateAction<PolicyDraft | null>>;
   libraries: LibrarySummary[];
