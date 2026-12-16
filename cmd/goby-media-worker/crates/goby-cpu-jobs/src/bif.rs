@@ -3,13 +3,10 @@ use std::io::{self, Write};
 use std::ptr;
 use std::sync::Arc;
 
-use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use goby_helper_wire::{
-    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobOutput, JobResult,
-    WireError,
-};
+use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobOutput, JobResult, WireError};
+pub use goby_helper_wire::BuildBifSpec;
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, ffi, rational, AvCodecCtx, AvFrame, AvPacket,
     OpenInput, SwsScaler,
@@ -42,22 +39,6 @@ pub(crate) const MAX_PACKETS_PER_SEEK: usize = 2048;
 /// Matches FFmpeg's `#define FF_QP2LAMBDA 118` (not included in bindgen allowlist).
 const QP2LAMBDA: c_int = 118;
 const MJPEG_QSCALE: c_int = 8;
-
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
-pub struct BuildBifSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub job_id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub input_url: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub input_format: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub interval_ms: i64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub width: i32,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub max_frames: i32,
-}
 
 pub fn parse_build_bif_spec(spec: Option<&RawValue>) -> Result<BuildBifSpec, WireError> {
     parse_raw_spec(spec, "build_bif")

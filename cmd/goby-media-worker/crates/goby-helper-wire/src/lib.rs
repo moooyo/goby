@@ -1,5 +1,6 @@
 pub mod cancel;
 pub mod dispatch;
+pub mod job_specs_gen;
 pub mod slab;
 pub mod wire;
 pub mod wire_types_gen;
@@ -11,6 +12,7 @@ pub use dispatch::{
     PendingJob, ReadyInfo, SingleSlotDispatcher, StatelessJobFn, CONTROL_FD,
     DEFAULT_IDLE_VRAM_TTL_SECS,
 };
+pub use job_specs_gen::*;
 pub use slab::{JobInput, JobOutput, SlabMapping, SlabOutputWriter, SlabSlice};
 pub use wire::{
     ignore_sigpipe, is_seqpacket_socket, parse_raw_spec, parse_transcode_spec, read_ctrl_message,

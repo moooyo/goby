@@ -7,12 +7,13 @@ use std::os::unix::io::AsRawFd;
 use std::ptr;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use goby_helper_wire::{
-    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobOutput, JobResult,
-    SlabSlice, WireError,
+    parse_raw_spec, CancelState, JobInput, JobOutput, JobResult, SlabSlice, WireError,
+};
+pub use goby_helper_wire::{
+    ScanFontNamesOutput, ScanFontNamesSpec, ScannedFontFace, SubsetFontOutput, SubsetFontSpec,
 };
 
 /// Maximum input font payload accepted for subsetting or scanning (128 MiB, covers large CJK TTCs).
@@ -168,52 +169,6 @@ impl FontInputBytes {
             Self::Owned(v) => v.as_slice(),
         }
     }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct SubsetFontSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub job_id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub face_index: u32,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub codepoints: Vec<u32>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub output_format: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SubsetFontOutput {
-    pub format: String,
-    pub content_type: String,
-    pub input_bytes: usize,
-    pub output_bytes: usize,
-    pub face_index: u32,
-    pub face_count: u32,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct ScanFontNamesSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub job_id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub max_faces: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ScannedFontFace {
-    pub face_index: u32,
-    pub family_names: Vec<String>,
-    pub full_names: Vec<String>,
-    pub postscript_names: Vec<String>,
-    pub names: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ScanFontNamesOutput {
-    pub valid: bool,
-    pub face_count: u32,
-    pub faces: Vec<ScannedFontFace>,
 }
 
 pub fn parse_subset_font_spec(v: Option<&RawValue>) -> Result<SubsetFontSpec, WireError> {

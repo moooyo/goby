@@ -23,60 +23,13 @@ const (
 	MaxRustProbePipeBytes = 16 << 20
 )
 
-// RustProbeSpec mirrors cmd/goby-media-worker/src/probe.rs ProbeSpec.
-type RustProbeSpec struct {
-	JobID            string `json:"job_id,omitempty"`
-	InputURL         string `json:"input_url,omitempty"`
-	InputFormat      string `json:"input_format,omitempty"`
-	ScanReorderDepth bool   `json:"scan_reorder_depth,omitempty"`
-}
-
-// RustProbeStreamFact mirrors cmd/goby-media-worker/src/probe.rs ProbeStreamFact.
-type RustProbeStreamFact struct {
-	StreamIndex   int     `json:"stream_index"`
-	Kind          string  `json:"kind"`
-	Codec         string  `json:"codec"`
-	Profile       string  `json:"profile"`
-	CodecLevel    int     `json:"codec_level"`
-	BitDepth      int     `json:"bit_depth"`
-	Chroma        string  `json:"chroma"`
-	Width         int     `json:"width"`
-	Height        int     `json:"height"`
-	BitrateBPS    int64   `json:"bitrate_bps"`
-	FrameRate     float32 `json:"frame_rate"`
-	ColorSpace    string  `json:"color_space"`
-	ColorTransfer string  `json:"color_transfer"`
-	DVProfile     int     `json:"dv_profile"`
-	DVBLCompatID  int     `json:"dv_bl_compat_id,omitempty"`
-	DVELPresent   bool    `json:"dv_el_present,omitempty"`
-	HDR10Plus     bool    `json:"hdr10_plus,omitempty"`
-	IsVFR         bool    `json:"is_vfr,omitempty"`
-	Interlaced    bool    `json:"interlaced"`
-	Channels      int     `json:"channels"`
-	ChannelLayout string  `json:"channel_layout"`
-	SampleRate    int     `json:"sample_rate"`
-	Language      string  `json:"language"`
-	Title         string  `json:"title"`
-	IsDefault     bool    `json:"is_default"`
-	IsForced      bool    `json:"is_forced"`
-}
-
-// RustProbeChapterFact mirrors cmd/goby-media-worker/src/probe.rs ProbeChapterFact.
-type RustProbeChapterFact struct {
-	StartMS int64  `json:"start_ms"`
-	EndMS   int64  `json:"end_ms"`
-	Title   string `json:"title"`
-}
-
-// RustProbeResult mirrors cmd/goby-media-worker/src/probe.rs ProbeResult.
-type RustProbeResult struct {
-	Container            string                 `json:"container"`
-	DurationMS           int64                  `json:"duration_ms"`
-	BitrateBPS           int64                  `json:"bitrate_bps"`
-	Streams              []RustProbeStreamFact  `json:"streams"`
-	Chapters             []RustProbeChapterFact `json:"chapters"`
-	MaxVideoReorderDepth int                    `json:"max_video_reorder_depth"`
-}
+// Wire types generated from internal/kernel/helperwire/schema.json.
+type (
+	RustProbeSpec        = helperwire.ProbeSpec
+	RustProbeStreamFact  = helperwire.ProbeStreamFact
+	RustProbeChapterFact = helperwire.ProbeChapterFact
+	RustProbeResult      = helperwire.ProbeResult
+)
 
 // RustMediaProber executes zero-fork libavformat media probing on a resident
 // background gpupool.Pool via SCM_RIGHTS file descriptor passing, optionally

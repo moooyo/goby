@@ -957,4 +957,58 @@ mod tests {
         let decoded: OutgoingMessage = serde_json::from_slice(&reply_buf).unwrap();
         assert_eq!(decoded, big_err);
     }
+
+    #[test]
+    fn generated_job_specs_defaults_nulls_and_conditional_serialization() {
+        use crate::job_specs_gen::*;
+
+        let resize_empty: ResizeImageSpec = serde_json::from_str("{}").unwrap();
+        assert_eq!(resize_empty.quality, 85);
+        assert_eq!(resize_empty.output_format, "jpeg");
+        assert_eq!(resize_empty.max_pixels, 64_000_000);
+
+        let resize_nulls: ResizeImageSpec = serde_json::from_str(
+            r#"{"job_id":"r1","quality":null,"output_format":null,"max_pixels":null}"#,
+        )
+        .unwrap();
+        assert_eq!(resize_nulls.quality, 85);
+        assert_eq!(resize_nulls.output_format, "jpeg");
+        assert_eq!(resize_nulls.max_pixels, 64_000_000);
+
+        let idx_empty: BuildIndexSpec = serde_json::from_str("{}").unwrap();
+        assert_eq!(idx_empty.grid_ms, 4_000);
+        assert_eq!(idx_empty.video_stream_index, -1);
+
+        let seg_empty: RemuxSegmentSpec = serde_json::from_str("{}").unwrap();
+        assert_eq!(seg_empty.stream_index, -1);
+        assert_eq!(seg_empty.track_id, 1);
+        assert_eq!(seg_empty.sequence_number, 1);
+        assert_eq!(seg_empty.include_styp, Some(true));
+
+        let seg_false: RemuxSegmentSpec =
+            serde_json::from_str(r#"{"include_styp":false}"#).unwrap();
+        assert_eq!(seg_false.include_styp, Some(false));
+
+        let seg_null: RemuxSegmentSpec =
+            serde_json::from_str(r#"{"include_styp":null}"#).unwrap();
+        assert_eq!(seg_null.include_styp, None);
+
+        let sdr = ProbeStreamFact {
+            stream_index: 0,
+            kind: "video".to_string(),
+            codec: "h264".to_string(),
+            ..Default::default()
+        };
+        let sdr_json = serde_json::to_value(&sdr).unwrap();
+        assert!(sdr_json.get("dv_bl_compat_id").is_none());
+        assert!(sdr_json.get("dv_el_present").is_none());
+        assert!(sdr_json.get("hdr10_plus").is_none());
+        assert!(sdr_json.get("is_vfr").is_none());
+
+        let vtrack = IndexVideoTrack::default();
+        let vtrack_json = serde_json::to_value(&vtrack).unwrap();
+        assert!(vtrack_json.get("pixel_aspect").is_none());
+        assert!(vtrack_json.get("color_info").is_none());
+        assert!(vtrack_json.get("codec_config_b64").is_none());
+    }
 }

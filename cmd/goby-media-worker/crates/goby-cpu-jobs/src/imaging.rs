@@ -3,13 +3,10 @@ use std::io::Write;
 use std::ptr;
 use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
-use goby_helper_wire::{
-    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobOutput, JobResult,
-    WireError,
-};
+use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobOutput, JobResult, WireError};
+pub use goby_helper_wire::ResizeImageSpec;
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, ffi, rational, to_cstring, AvCodecCtx, AvDict,
     AvFormatInput, AvFrame, AvPacket, OpenInput, SwsScaler,
@@ -21,75 +18,6 @@ const MAX_DECODE_PACKETS: usize = 64;
 
 /// Matches FFmpeg's `#define FF_QP2LAMBDA 118` (not included in bindgen allowlist).
 const QP2LAMBDA: c_int = 118;
-
-fn default_quality() -> i32 {
-    DEFAULT_QUALITY
-}
-
-fn default_output_format() -> String {
-    "jpeg".to_string()
-}
-
-fn default_max_pixels() -> i64 {
-    DEFAULT_MAX_PIXELS
-}
-
-fn deserialize_null_quality<'de, D>(deserializer: D) -> Result<i32, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or(DEFAULT_QUALITY))
-}
-
-fn deserialize_null_output_format<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_output_format))
-}
-
-fn deserialize_null_max_pixels<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or(DEFAULT_MAX_PIXELS))
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct ResizeImageSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub job_id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub target_width: i32,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub target_height: i32,
-    #[serde(default = "default_quality", deserialize_with = "deserialize_null_quality")]
-    pub quality: i32,
-    #[serde(
-        default = "default_output_format",
-        deserialize_with = "deserialize_null_output_format"
-    )]
-    pub output_format: String,
-    #[serde(
-        default = "default_max_pixels",
-        deserialize_with = "deserialize_null_max_pixels"
-    )]
-    pub max_pixels: i64,
-}
-
-impl Default for ResizeImageSpec {
-    fn default() -> Self {
-        Self {
-            job_id: String::new(),
-            target_width: 0,
-            target_height: 0,
-            quality: DEFAULT_QUALITY,
-            output_format: default_output_format(),
-            max_pixels: DEFAULT_MAX_PIXELS,
-        }
-    }
-}
 
 pub fn parse_resize_image_spec(v: Option<&RawValue>) -> Result<ResizeImageSpec, WireError> {
     parse_raw_spec(v, "resize_image")

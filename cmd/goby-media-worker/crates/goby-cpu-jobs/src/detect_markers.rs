@@ -1,12 +1,10 @@
 use std::ffi::c_int;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use goby_helper_wire::{
-    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobResult, WireError,
-};
+use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobResult, WireError};
+pub use goby_helper_wire::{DetectMarkersOutput, DetectMarkersSpec, DetectedMarker};
 use goby_libav::{ffi, OpenInput};
 
 use crate::analyze_video::KeyframeVideoDecoder;
@@ -23,42 +21,8 @@ const DEFAULT_CREDITS_DARK_LUMA: f32 = 48.0;
 pub(crate) const MAX_SCAN_FRAMES: usize = 600;
 pub(crate) const MAX_SCAN_PACKETS: usize = 250_000;
 
-#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-pub struct DetectMarkersSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub job_id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub input_url: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub input_format: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub duration_ms: i64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub min_media_duration_ms: i64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub intro_max_ms: i64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub black_luma_threshold: f32,
-}
-
 pub fn parse_detect_markers_spec(spec: Option<&RawValue>) -> Result<DetectMarkersSpec, WireError> {
     parse_raw_spec(spec, "detect_markers")
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct DetectedMarker {
-    pub kind: String,
-    pub start_ms: i64,
-    pub end_ms: i64,
-    pub title: String,
-    pub confidence: f32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct DetectMarkersOutput {
-    pub markers: Vec<DetectedMarker>,
-    pub frames_scanned: usize,
-    pub duration_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

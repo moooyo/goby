@@ -3,13 +3,10 @@ use std::io::Write;
 use std::ptr;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use goby_helper_wire::{
-    deserialize_null_default, parse_raw_spec, CancelState, JobInput, JobOutput, JobResult,
-    WireError,
-};
+use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobOutput, JobResult, WireError};
+pub use goby_helper_wire::{AnalyzeVideoOutput, AnalyzeVideoSpec};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, rational, AvCodecCtx, AvFormatInput,
     AvFrame, AvPacket, OpenInput,
@@ -19,8 +16,8 @@ use crate::bif::{
     encode_bif_v0, normalize_bif_params, BifCollector, MAX_PACKETS_PER_SEEK,
 };
 use crate::detect_markers::{
-    detect_markers_from_samples, sample_frame_luma, DetectedMarker, DetectionConfig,
-    FrameLumaSample, MAX_SCAN_FRAMES, MAX_SCAN_PACKETS,
+    detect_markers_from_samples, sample_frame_luma, DetectionConfig, FrameLumaSample,
+    MAX_SCAN_FRAMES, MAX_SCAN_PACKETS,
 };
 use crate::probe::{extract_chapters, ProbeChapterFact};
 
@@ -407,56 +404,8 @@ impl KeyframeVideoDecoder {
     }
 }
 
-/// Request payload for `op: "run", kind: "analyze_video"`.
-/// Fuses `build_bif` and `detect_markers` into a single keyframe decode pass,
-/// also returning container chapters and duration without any extra re-probe.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-pub struct AnalyzeVideoSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub job_id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub input_url: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub input_format: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub duration_ms: i64,
-
-    // BIF controls
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub generate_bif: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub interval_ms: i64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub width: i32,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub max_frames: i32,
-
-    // Marker detection controls
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub detect_markers: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub min_media_duration_ms: i64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub intro_max_ms: i64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub black_luma_threshold: f32,
-}
-
 pub fn parse_analyze_video_spec(spec: Option<&RawValue>) -> Result<AnalyzeVideoSpec, WireError> {
     parse_raw_spec(spec, "analyze_video")
-}
-
-/// Structured result emitted in `OutgoingMessage::Done.result` for `analyze_video`.
-/// When `generate_bif` is true and an `out` FD is attached, the binary BIF v0
-/// archive is streamed to `out` and `bif_frames` reports its frame count.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct AnalyzeVideoOutput {
-    pub bif_frames: usize,
-    pub bif_interval_ms: u32,
-    pub markers: Vec<DetectedMarker>,
-    pub chapters: Vec<ProbeChapterFact>,
-    pub frames_scanned: usize,
-    pub duration_ms: i64,
 }
 
 /// Single-pass `analyze_video` execution: opens the video demuxer & keyframe
@@ -723,6 +672,7 @@ pub fn run_analyze_video(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::detect_markers::DetectedMarker;
 
     #[test]
     fn parse_analyze_video_spec_handles_defaults_and_nulls() {
