@@ -370,7 +370,6 @@ func TestNoCLIFfmpegInProductionCode(t *testing.T) {
 		"internal/kernel/gpupool/pool.go":    true,
 		"internal/kernel/gpupool/hwprobe.go": true,
 		"internal/kernel/gpupool/warmup.go":  true,
-		"internal/platform/search/client.go": true, // resident Rust goby-search (Tantivy) subprocess
 		"internal/testutil/ffmpeg.go":        true, // test-only synthetic fixture helper (guarded by TestNoTestutilInProductionCode)
 	}
 	for _, pf := range loadProdGoFiles(t) {
