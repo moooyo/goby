@@ -6,20 +6,10 @@ use goby_libav::{av_err_string, av_nopts, ffi, AvBufferRef, AvFrame, SwsScaler};
 use goby_sub_render::AssOverlayRenderer;
 
 use crate::hw_device::{hw_pix_fmt_for_device_type, PersistentHwState};
+use crate::session::{CachedCpuVideoState, HdrTonemapLuts};
 
 use super::bitmap_sub::BitmapCue;
 use super::color::{is_hdr_source, is_hlg_source};
-
-/// Precomputed 10-bit PQ/HLG -> 8-bit BT.709 SDR tone-mapping tables.
-/// Keeps non-Vulkan CPU HDR fallback strictly zero-`libavfilter` while avoiding
-/// per-pixel transcendental math on the hot frame loop.
-struct HdrTonemapLuts {
-    /// Maps 10-bit limited-range Y (`[0..1023]`) to 8-bit BT.709 limited-range Y (`[16..235]`).
-    y_lut: [u8; 1024],
-    /// Fixed-point 8.8 chroma attenuation factor (`256 == 1.0`) per 10-bit Y level
-    /// so bright HDR highlights desaturate smoothly instead of clipping.
-    chroma_scale: [u16; 1024],
-}
 
 fn hable_partial(x: f64) -> f64 {
     const A: f64 = 0.15;
@@ -95,6 +85,7 @@ impl HdrTonemapLuts {
         Self {
             y_lut,
             chroma_scale,
+            is_hlg,
         }
     }
 
@@ -283,6 +274,103 @@ impl CpuVideoPipeline {
         })
     }
 
+    pub(super) fn from_cached(cached: CachedCpuVideoState) -> Self {
+        Self {
+            out_w: cached.out_w,
+            out_h: cached.out_h,
+            sw_out_fmt: cached.sw_out_fmt,
+            enc_pix_fmt: cached.enc_pix_fmt,
+            dst_sar: cached.dst_sar,
+            deinterlace: cached.deinterlace,
+            hdr_tonemap: cached.hdr_tonemap,
+            preserve_hdr: cached.preserve_hdr,
+            hw_upload_frames: cached.hw_upload_frames,
+            scaler: cached.scaler,
+            sw_dl_buf: None,
+            deint_buf: None,
+            hdr_10bit_buf: None,
+            sw_out_buf: None,
+            tonemap_luts: cached.tonemap_luts,
+            ass: cached.ass,
+        }
+    }
+
+    pub(super) fn into_cached(
+        self,
+        hdr_mdcv: Option<[u8; 24]>,
+        hdr_clli: Option<[u8; 4]>,
+    ) -> CachedCpuVideoState {
+        // Explicitly drop all per-frame scratch buffers (`sw_dl_buf`, `deint_buf`,
+        // `hdr_10bit_buf`, `sw_out_buf`) so zero stale frame state or pool
+        // references leak across sequential windows or seeks.
+        drop(self.sw_dl_buf);
+        drop(self.deint_buf);
+        drop(self.hdr_10bit_buf);
+        drop(self.sw_out_buf);
+        CachedCpuVideoState {
+            out_w: self.out_w,
+            out_h: self.out_h,
+            sw_out_fmt: self.sw_out_fmt,
+            enc_pix_fmt: self.enc_pix_fmt,
+            dst_sar: self.dst_sar,
+            deinterlace: self.deinterlace,
+            hdr_tonemap: self.hdr_tonemap,
+            preserve_hdr: self.preserve_hdr,
+            hw_upload_frames: self.hw_upload_frames,
+            scaler: self.scaler,
+            tonemap_luts: self.tonemap_luts,
+            ass: self.ass,
+            hdr_mdcv,
+            hdr_clli,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn matches_warm(
+        cached: &CachedCpuVideoState,
+        job: &JobStartPayload,
+        hw: &PersistentHwState,
+        out_w: i32,
+        out_h: i32,
+        sw_out_fmt: ffi::AVPixelFormat,
+        dst_sar: ffi::AVRational,
+        use_hw_encode: bool,
+        preserve_hdr: bool,
+    ) -> bool {
+        let hdr_tonemap = is_hdr_source(&job.source_hdr) && !preserve_hdr;
+        let is_hlg = is_hlg_source(&job.source_hdr);
+        let needs_hw_upload_pool =
+            use_hw_encode && hw.hw_device_type != ffi::AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+        let expected_enc_pix_fmt = if needs_hw_upload_pool {
+            hw_pix_fmt_for_device_type(hw.hw_device_type)
+        } else {
+            sw_out_fmt
+        };
+        let luts_ok = if hdr_tonemap {
+            cached
+                .tonemap_luts
+                .as_ref()
+                .map(|l| l.is_hlg == is_hlg)
+                .unwrap_or(false)
+        } else {
+            cached.tonemap_luts.is_none()
+        };
+        let ass_ok = !job.burn_subtitle_path.is_empty() == cached.ass.is_some();
+
+        cached.out_w == out_w
+            && cached.out_h == out_h
+            && cached.sw_out_fmt == sw_out_fmt
+            && cached.enc_pix_fmt == expected_enc_pix_fmt
+            && cached.dst_sar.num == dst_sar.num
+            && cached.dst_sar.den == dst_sar.den
+            && cached.deinterlace == job.source_interlaced
+            && cached.hdr_tonemap == hdr_tonemap
+            && cached.preserve_hdr == preserve_hdr
+            && cached.hw_upload_frames.is_some() == needs_hw_upload_pool
+            && luts_ok
+            && ass_ok
+    }
+
     pub(super) fn out_w(&self) -> i32 {
         self.out_w
     }
@@ -318,6 +406,8 @@ impl CpuVideoPipeline {
         if in_frame.is_null() || out_frame.is_null() {
             return Err("CpuVideoPipeline::process_frame called with null frame".to_string());
         }
+        let in_pts = (*in_frame).pts;
+        let nopts = av_nopts();
 
         // 1. Download hardware surfaces (e.g. VAAPI/QSV/VideoToolbox decode) to CPU memory.
         let sw_in: *const ffi::AVFrame = if !(*in_frame).hw_frames_ctx.is_null() {
@@ -357,92 +447,148 @@ impl CpuVideoPipeline {
             sw_in
         };
 
-        // 3. Allocate/prepare CPU output frame (either directly into out_frame, or into
-        // sw_out_buf when a final HW upload pass is needed).
-        let dst_sw_ptr: *mut ffi::AVFrame = if self.hw_upload_frames.is_some() {
-            ensure_sw_frame(&mut self.sw_out_buf, self.out_w, self.out_h, self.sw_out_fmt)?
-        } else {
-            ffi::av_frame_unref(out_frame);
-            (*out_frame).width = self.out_w;
-            (*out_frame).height = self.out_h;
-            (*out_frame).format = self.sw_out_fmt as c_int;
-            let rc = ffi::av_frame_get_buffer(out_frame, 32);
-            if rc < 0 {
-                return Err(format!("av_frame_get_buffer failed: {}", av_err_string(rc)));
-            }
-            out_frame
-        };
-
-        // 4. Scale / pixel-format convert / LUT HDR->SDR tone-map.
         let src_w = (*proc_in).width;
         let src_h = (*proc_in).height;
         let src_fmt = (*proc_in).format as ffi::AVPixelFormat;
+        let direct_passthrough =
+            !self.hdr_tonemap && src_w == self.out_w && src_h == self.out_h && src_fmt == self.sw_out_fmt;
+        let has_subtitles = self.ass.is_some() || bitmap_cue.is_some();
 
-        if self.hdr_tonemap {
-            let tmp10 = ensure_sw_frame(
-                &mut self.hdr_10bit_buf,
-                self.out_w,
-                self.out_h,
-                ffi::AV_PIX_FMT_YUV420P10LE,
-            )?;
-            if src_w == self.out_w
-                && src_h == self.out_h
-                && src_fmt == ffi::AV_PIX_FMT_YUV420P10LE
-            {
-                let rc = ffi::av_frame_copy(tmp10, proc_in);
-                if rc < 0 {
-                    return Err(format!("av_frame_copy(hdr10) failed: {}", av_err_string(rc)));
+        // Fast-path A: direct HW upload without intermediate `sw_out_buf` copy when
+        // `proc_in` already matches target geometry/format and no subtitles burn.
+        if direct_passthrough && !has_subtitles {
+            if let Some(ref hw_frames) = self.hw_upload_frames {
+                ffi::av_frame_unref(out_frame);
+                let alloc_rc =
+                    ffi::av_hwframe_get_buffer(hw_frames.as_ptr() as *mut _, out_frame, 0);
+                if alloc_rc < 0 {
+                    return Err(format!(
+                        "av_hwframe_get_buffer failed: {}",
+                        av_err_string(alloc_rc)
+                    ));
                 }
+                let up_rc = ffi::av_hwframe_transfer_data(out_frame, proc_in, 0);
+                if up_rc < 0 {
+                    return Err(format!(
+                        "av_hwframe_transfer_data(upload) failed: {}",
+                        av_err_string(up_rc)
+                    ));
+                }
+                copy_color_tags(job, proc_in, out_frame, self.preserve_hdr);
+                (*out_frame).pts = in_pts;
+                (*out_frame).sample_aspect_ratio = self.dst_sar;
+                return Ok(());
+            }
+        }
+
+        // 3 & 4. Prepare CPU output frame and scale / format-convert / LUT tone-map.
+        let dst_sw_ptr: *mut ffi::AVFrame = if direct_passthrough {
+            let target = if self.hw_upload_frames.is_some() {
+                if self.sw_out_buf.is_none() {
+                    self.sw_out_buf =
+                        Some(AvFrame::alloc().ok_or_else(|| "failed to alloc AVFrame".to_string())?);
+                }
+                self.sw_out_buf.as_mut().unwrap().as_mut_ptr()
             } else {
+                out_frame
+            };
+            // Zero-copy buffer transfer: move/ref `proc_in` directly instead of
+            // allocating a fresh plane buffer and running `av_frame_copy`. Any
+            // subsequent subtitle burn calls `av_frame_make_writable` (CoW only
+            // if the buffer is shared with decoder DPB or scratch slots).
+            ffi::av_frame_unref(target);
+            if ptr::eq(proc_in, in_frame as *const ffi::AVFrame) {
+                ffi::av_frame_move_ref(target, in_frame);
+            } else {
+                let rc = ffi::av_frame_ref(target, proc_in);
+                if rc < 0 {
+                    return Err(format!("av_frame_ref failed: {}", av_err_string(rc)));
+                }
+            }
+            // Clear stale decoder properties so encoders receive clean frame flags.
+            (*target).flags = 0;
+            (*target).repeat_pict = 0;
+            (*target).pict_type = ffi::AV_PICTURE_TYPE_NONE;
+            (*target).pkt_dts = nopts;
+            (*target).duration = 0;
+            (*target).best_effort_timestamp = nopts;
+            copy_color_tags(job, target, target, self.preserve_hdr);
+            target
+        } else {
+            let dst = if self.hw_upload_frames.is_some() {
+                ensure_sw_frame(&mut self.sw_out_buf, self.out_w, self.out_h, self.sw_out_fmt)?
+            } else {
+                ffi::av_frame_unref(out_frame);
+                (*out_frame).width = self.out_w;
+                (*out_frame).height = self.out_h;
+                (*out_frame).format = self.sw_out_fmt as c_int;
+                let rc = ffi::av_frame_get_buffer(out_frame, 32);
+                if rc < 0 {
+                    return Err(format!("av_frame_get_buffer failed: {}", av_err_string(rc)));
+                }
+                out_frame
+            };
+
+            if self.hdr_tonemap {
+                let src10: *const ffi::AVFrame = if src_w == self.out_w
+                    && src_h == self.out_h
+                    && src_fmt == ffi::AV_PIX_FMT_YUV420P10LE
+                {
+                    // Already 10-bit YUV420P10LE at target dimensions: read directly
+                    // into the LUT pass with zero intermediate allocation or copy.
+                    proc_in
+                } else {
+                    let tmp10 = ensure_sw_frame(
+                        &mut self.hdr_10bit_buf,
+                        self.out_w,
+                        self.out_h,
+                        ffi::AV_PIX_FMT_YUV420P10LE,
+                    )?;
+                    self.scaler.scale_frame(
+                        proc_in,
+                        tmp10,
+                        ffi::AVCOL_SPC_BT2020_NCL,
+                        ffi::AVCOL_RANGE_MPEG,
+                        ffi::AVCOL_SPC_BT2020_NCL,
+                        ffi::AVCOL_RANGE_MPEG,
+                        ffi::SWS_BICUBIC as c_int,
+                    )?;
+                    tmp10 as *const ffi::AVFrame
+                };
+                let luts = self
+                    .tonemap_luts
+                    .as_ref()
+                    .ok_or_else(|| "missing HDR tonemap LUTs".to_string())?;
+                luts.apply_10bit_to_8bit(src10, dst)?;
+                goby_placebo::strip_hdr_side_data(dst);
+                (*dst).color_primaries = ffi::AVCOL_PRI_BT709;
+                (*dst).color_trc = ffi::AVCOL_TRC_BT709;
+                (*dst).colorspace = ffi::AVCOL_SPC_BT709;
+                (*dst).color_range = ffi::AVCOL_RANGE_MPEG;
+            } else {
+                let dst_cs = if self.preserve_hdr {
+                    ffi::AVCOL_SPC_BT2020_NCL
+                } else {
+                    ffi::AVCOL_SPC_BT709
+                };
                 self.scaler.scale_frame(
                     proc_in,
-                    tmp10,
-                    ffi::AVCOL_SPC_BT2020_NCL,
-                    ffi::AVCOL_RANGE_MPEG,
-                    ffi::AVCOL_SPC_BT2020_NCL,
+                    dst,
+                    (*proc_in).colorspace,
+                    (*proc_in).color_range,
+                    dst_cs,
                     ffi::AVCOL_RANGE_MPEG,
                     ffi::SWS_BICUBIC as c_int,
                 )?;
+                copy_color_tags(job, proc_in, dst, self.preserve_hdr);
             }
-            let luts = self
-                .tonemap_luts
-                .as_ref()
-                .ok_or_else(|| "missing HDR tonemap LUTs".to_string())?;
-            luts.apply_10bit_to_8bit(tmp10, dst_sw_ptr)?;
-            goby_placebo::strip_hdr_side_data(dst_sw_ptr);
-            (*dst_sw_ptr).color_primaries = ffi::AVCOL_PRI_BT709;
-            (*dst_sw_ptr).color_trc = ffi::AVCOL_TRC_BT709;
-            (*dst_sw_ptr).colorspace = ffi::AVCOL_SPC_BT709;
-            (*dst_sw_ptr).color_range = ffi::AVCOL_RANGE_MPEG;
-        } else if src_w == self.out_w && src_h == self.out_h && src_fmt == self.sw_out_fmt {
-            let rc = ffi::av_frame_copy(dst_sw_ptr, proc_in);
-            if rc < 0 {
-                return Err(format!("av_frame_copy failed: {}", av_err_string(rc)));
-            }
-            copy_color_tags(job, proc_in, dst_sw_ptr, self.preserve_hdr);
-        } else {
-            let dst_cs = if self.preserve_hdr {
-                ffi::AVCOL_SPC_BT2020_NCL
-            } else {
-                ffi::AVCOL_SPC_BT709
-            };
-            self.scaler.scale_frame(
-                proc_in,
-                dst_sw_ptr,
-                (*proc_in).colorspace,
-                (*proc_in).color_range,
-                dst_cs,
-                ffi::AVCOL_RANGE_MPEG,
-                ffi::SWS_BICUBIC as c_int,
-            )?;
-            copy_color_tags(job, proc_in, dst_sw_ptr, self.preserve_hdr);
-        }
+            dst
+        };
 
-        (*dst_sw_ptr).pts = (*in_frame).pts;
+        (*dst_sw_ptr).pts = in_pts;
         (*dst_sw_ptr).sample_aspect_ratio = self.dst_sar;
 
         // 5. Burn text (ASS/SRT/VTT via direct libass) and bitmap (PGS/VobSub) subtitles.
-        let nopts = av_nopts();
         let frame_ms = if frame_us != nopts {
             frame_us.max(0) / 1000
         } else {
@@ -694,5 +840,119 @@ mod tests {
                 assert_eq!(row[0], 120, "row {} should blend alternating fields to 120", r);
             }
         }
+    }
+
+    #[test]
+    fn cpu_pipeline_passthrough_moves_buffer_zero_copy_and_skips_hdr_copy() {
+        let hw = PersistentHwState::software_only();
+        let sdr_job = JobStartPayload {
+            encode_backend: "software".to_string(),
+            ..Default::default()
+        };
+        let mut sdr_pipe = CpuVideoPipeline::new(
+            &sdr_job,
+            &hw,
+            32,
+            32,
+            ffi::AV_PIX_FMT_YUV420P,
+            goby_libav::rational(1, 1),
+            false,
+            false,
+        )
+        .expect("init sdr cpu pipe");
+
+        unsafe {
+            let mut in_f = AvFrame::alloc().expect("alloc in");
+            let mut out_f = AvFrame::alloc().expect("alloc out");
+            let ip = in_f.as_mut_ptr();
+            (*ip).width = 32;
+            (*ip).height = 32;
+            (*ip).format = ffi::AV_PIX_FMT_YUV420P as c_int;
+            (*ip).pts = 12345;
+            (*ip).flags = ffi::AV_FRAME_FLAG_INTERLACED as c_int;
+            assert!(ffi::av_frame_get_buffer(ip, 32) >= 0);
+            let orig_y_ptr = (*ip).data[0];
+
+            sdr_pipe
+                .process_frame(&sdr_job, ip, None, 0, out_f.as_mut_ptr())
+                .expect("zero-copy passthrough");
+            assert_eq!(
+                (*out_f.as_ptr()).data[0],
+                orig_y_ptr,
+                "matching SDR passthrough must transfer buffer without av_frame_copy"
+            );
+            assert_eq!((*out_f.as_ptr()).pts, 12345);
+            assert_eq!((*out_f.as_ptr()).flags, 0);
+        }
+
+        // HDR10 YUV420P10LE at target dimensions must tonemap directly without allocating hdr_10bit_buf.
+        let hdr_job = JobStartPayload {
+            source_hdr: "hdr10".to_string(),
+            encode_backend: "software".to_string(),
+            ..Default::default()
+        };
+        let mut hdr_pipe = CpuVideoPipeline::new(
+            &hdr_job,
+            &hw,
+            32,
+            32,
+            ffi::AV_PIX_FMT_YUV420P,
+            goby_libav::rational(1, 1),
+            false,
+            false,
+        )
+        .expect("init hdr cpu pipe");
+
+        unsafe {
+            let mut in_f = AvFrame::alloc().expect("alloc hdr in");
+            let mut out_f = AvFrame::alloc().expect("alloc hdr out");
+            let ip = in_f.as_mut_ptr();
+            (*ip).width = 32;
+            (*ip).height = 32;
+            (*ip).format = ffi::AV_PIX_FMT_YUV420P10LE as c_int;
+            assert!(ffi::av_frame_get_buffer(ip, 32) >= 0);
+            let y_ls = (*ip).linesize[0] as usize;
+            for r in 0..32usize {
+                std::slice::from_raw_parts_mut((*ip).data[0].add(r * y_ls) as *mut u16, 32)
+                    .fill(512);
+            }
+            for p in 1..=2usize {
+                let ls = (*ip).linesize[p] as usize;
+                for r in 0..16usize {
+                    std::slice::from_raw_parts_mut((*ip).data[p].add(r * ls) as *mut u16, 16)
+                        .fill(512);
+                }
+            }
+
+            hdr_pipe
+                .process_frame(&hdr_job, ip, None, 0, out_f.as_mut_ptr())
+                .expect("direct hdr tonemap");
+            assert!(
+                hdr_pipe.hdr_10bit_buf.is_none(),
+                "matching YUV420P10LE input must not allocate hdr_10bit_buf"
+            );
+            assert_eq!((*out_f.as_ptr()).format, ffi::AV_PIX_FMT_YUV420P as c_int);
+            assert_eq!((*out_f.as_ptr()).color_primaries, ffi::AVCOL_PRI_BT709);
+        }
+
+        // Round-trip into_cached -> from_cached preserves LUTs and clears scratch frames.
+        let cached = hdr_pipe.into_cached(None, None);
+        assert!(CpuVideoPipeline::matches_warm(
+            &cached,
+            &hdr_job,
+            &hw,
+            32,
+            32,
+            ffi::AV_PIX_FMT_YUV420P,
+            goby_libav::rational(1, 1),
+            false,
+            false,
+        ));
+        let restored = CpuVideoPipeline::from_cached(cached);
+        assert!(restored.tonemap_luts.is_some());
+        assert!(restored.sw_dl_buf.is_none());
+        assert!(restored.deint_buf.is_none());
+        assert!(restored.hdr_10bit_buf.is_none());
+        assert!(restored.sw_out_buf.is_none());
     }
 }

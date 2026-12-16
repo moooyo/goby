@@ -19,8 +19,9 @@ use tantivy::schema::{
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
 
 use crate::tokenizer::{
-    extract_cjk_bigrams, extract_fold_tokens, fold_text, CjkBigramTokenizer, EdgePrefixTokenizer,
-    FoldTokenizer, TOKENIZER_CJK_BIGRAM, TOKENIZER_EDGE_PREFIX, TOKENIZER_FOLD,
+    extract_cjk_bigrams_folded, extract_fold_tokens_folded, fold_text, CjkBigramTokenizer,
+    EdgePrefixTokenizer, FoldTokenizer, TOKENIZER_CJK_BIGRAM, TOKENIZER_EDGE_PREFIX,
+    TOKENIZER_FOLD,
 };
 use crate::wire::{AccessFilter, SearchDocument, SearchRequest, SCHEMA_VERSION};
 
@@ -511,7 +512,7 @@ impl SearchReader {
         }
 
         // 2. CJK bigram query across titles (3.0) and entities/genres/tags (1.5).
-        let cjk_bigrams = extract_cjk_bigrams(q_trimmed);
+        let cjk_bigrams = extract_cjk_bigrams_folded(q_trimmed);
         if !cjk_bigrams.is_empty() {
             let build_cjk_and = |field: Field, boost: f32| -> Box<dyn Query> {
                 let cjk_sub: Vec<(Occur, Box<dyn Query>)> = cjk_bigrams
@@ -535,7 +536,7 @@ impl SearchReader {
 
         // 3. Folded word tokens across title (3.0), original_title (2.0), and search_extra (1.0),
         // plus multi-word type-ahead prefix matching (e.g. "dark knigh" -> "The Dark Knight").
-        let tokens = extract_fold_tokens(q_trimmed);
+        let tokens = extract_fold_tokens_folded(q_trimmed);
         if !tokens.is_empty() {
             let build_field_and = |field: Field, boost: f32| -> Box<dyn Query> {
                 let subs: Vec<(Occur, Box<dyn Query>)> = tokens

@@ -82,6 +82,9 @@ struct AudioPipe {
     fifo: AvAudioFifo,
     dec_frame: AvFrame,
     enc_frame: AvFrame,
+    enc_frame_cap: c_int,
+    conv_buf: Option<AvSamplesBuf>,
+    conv_cap: c_int,
     enc_pkt: AvPacket,
     frame_size: i32,
     start_ms: i64,
@@ -283,7 +286,7 @@ impl AudioPipe {
         } else {
             1024
         };
-        let (Some(fifo), Some(dec_frame), Some(enc_frame), Some(enc_pkt)) = (
+        let (Some(fifo), Some(dec_frame), Some(mut enc_frame), Some(enc_pkt)) = (
             AvAudioFifo::alloc(sample_fmt, enc_nb_channels, frame_size * 4),
             AvFrame::alloc(),
             AvFrame::alloc(),
@@ -294,6 +297,31 @@ impl AudioPipe {
                 false,
                 "failed to allocate audio pipeline buffers",
             ));
+        };
+
+        // Pre-allocate the encoder input frame buffer once; `encode_fifo` reuses
+        // it in place whenever the encoder has released its reference.
+        let enc_frame_cap = unsafe {
+            let fp = enc_frame.as_mut_ptr();
+            (*fp).nb_samples = frame_size;
+            if ffi::av_channel_layout_copy(&mut (*fp).ch_layout, &(*enc_ctx.as_ptr()).ch_layout) < 0
+            {
+                return Err(JobResult::error(
+                    "oom",
+                    false,
+                    "failed to copy audio encoder channel layout",
+                ));
+            }
+            (*fp).format = sample_fmt as c_int;
+            (*fp).sample_rate = sample_rate;
+            if ffi::av_frame_get_buffer(fp, 0) < 0 {
+                return Err(JobResult::error(
+                    "oom",
+                    false,
+                    "failed to pre-allocate audio encoder frame buffer",
+                ));
+            }
+            frame_size
         };
 
         let effective_start_ms = effective_audio_start_ms(job);
@@ -319,6 +347,9 @@ impl AudioPipe {
             fifo,
             dec_frame,
             enc_frame,
+            enc_frame_cap,
+            conv_buf: None,
+            conv_cap: 0,
             enc_pkt,
             frame_size,
             start_ms: effective_start_ms,
@@ -604,6 +635,25 @@ impl AudioPipe {
         0
     }
 
+    fn ensure_conv_buf(&mut self, min_samples: c_int) -> Result<*mut *mut u8, c_int> {
+        if min_samples <= 0 {
+            return Err(av_err_enomem());
+        }
+        if self.conv_buf.is_none() || min_samples > self.conv_cap {
+            let (enc_ch, enc_fmt) = unsafe {
+                let ep = self.enc_ctx.as_ptr();
+                ((*ep).ch_layout.nb_channels, (*ep).sample_fmt)
+            };
+            let alloc_cap = min_samples
+                .max(self.frame_size.saturating_mul(2))
+                .max(1024);
+            let buf = AvSamplesBuf::alloc(enc_ch, alloc_cap, enc_fmt)?;
+            self.conv_buf = Some(buf);
+            self.conv_cap = alloc_cap;
+        }
+        Ok(self.conv_buf.as_ref().unwrap().data)
+    }
+
     fn drain_encoder(&mut self, cmaf: &mut CmafFileOutput, cancel: &CancelState) -> c_int {
         let eagain = av_err_eagain();
         let eof = av_err_eof();
@@ -659,19 +709,29 @@ impl AudioPipe {
             let fifo_ptr = self.fifo.as_mut_ptr();
 
             unsafe {
-                ffi::av_frame_unref(frame_ptr);
+                let need_alloc = (*frame_ptr).buf[0].is_null()
+                    || nb > self.enc_frame_cap
+                    || ffi::av_frame_is_writable(frame_ptr) == 0;
+                if need_alloc {
+                    let alloc_samples = self.frame_size.max(nb);
+                    ffi::av_frame_unref(frame_ptr);
+                    (*frame_ptr).nb_samples = alloc_samples;
+                    if ffi::av_channel_layout_copy(
+                        &mut (*frame_ptr).ch_layout,
+                        &(*enc_ptr).ch_layout,
+                    ) < 0
+                    {
+                        return av_err_enomem();
+                    }
+                    (*frame_ptr).format = (*enc_ptr).sample_fmt as c_int;
+                    (*frame_ptr).sample_rate = (*enc_ptr).sample_rate;
+                    let err = ffi::av_frame_get_buffer(frame_ptr, 0);
+                    if err < 0 {
+                        return err;
+                    }
+                    self.enc_frame_cap = alloc_samples;
+                }
                 (*frame_ptr).nb_samples = nb;
-                if ffi::av_channel_layout_copy(&mut (*frame_ptr).ch_layout, &(*enc_ptr).ch_layout)
-                    < 0
-                {
-                    return av_err_enomem();
-                }
-                (*frame_ptr).format = (*enc_ptr).sample_fmt as c_int;
-                (*frame_ptr).sample_rate = (*enc_ptr).sample_rate;
-                let err = ffi::av_frame_get_buffer(frame_ptr, 0);
-                if err < 0 {
-                    return err;
-                }
                 if ffi::av_audio_fifo_read(
                     fifo_ptr,
                     (*frame_ptr).data.as_mut_ptr() as *mut *mut c_void,
@@ -768,13 +828,7 @@ impl AudioPipe {
         }
 
         let swr_ptr = self.swr_ctx.as_mut().unwrap().as_mut_ptr();
-        let (enc_sr, enc_ch, enc_fmt) = unsafe {
-            (
-                (*enc_ptr).sample_rate,
-                (*enc_ptr).ch_layout.nb_channels,
-                (*enc_ptr).sample_fmt,
-            )
-        };
+        let enc_sr = unsafe { (*enc_ptr).sample_rate };
         let delay = unsafe { ffi::swr_get_delay(swr_ptr, in_sr as i64) };
         let out_cap = unsafe {
             ffi::av_rescale_rnd(
@@ -788,14 +842,14 @@ impl AudioPipe {
             return 0;
         }
 
-        let conv = match AvSamplesBuf::alloc(enc_ch, out_cap, enc_fmt) {
-            Ok(b) => b,
+        let conv_data = match self.ensure_conv_buf(out_cap) {
+            Ok(d) => d,
             Err(e) => return e,
         };
         let converted = unsafe {
             ffi::swr_convert(
                 swr_ptr,
-                conv.data,
+                conv_data,
                 out_cap,
                 (*in_frame).extended_data as *mut *const u8,
                 nb_samples,
@@ -811,7 +865,7 @@ impl AudioPipe {
                 return av_err_enomem();
             }
             if unsafe {
-                ffi::av_audio_fifo_write(fifo_ptr, conv.data as *mut *mut c_void, converted)
+                ffi::av_audio_fifo_write(fifo_ptr, conv_data as *mut *mut c_void, converted)
             } < converted
             {
                 return av_err_unknown();
@@ -828,7 +882,6 @@ impl AudioPipe {
                 }
             }
         }
-        drop(conv);
 
         self.encode_fifo(cmaf, false, cancel)
     }
@@ -923,22 +976,18 @@ impl AudioPipe {
 
         // Drain resampler delay buffer.
         if self.swr_ctx.is_some() && !self.reached_end {
-            let (enc_ch, enc_fmt) = unsafe {
-                let ep = self.enc_ctx.as_ptr();
-                ((*ep).ch_layout.nb_channels, (*ep).sample_fmt)
-            };
             loop {
                 if cancel.is_canceled_or_shutdown() {
                     return av_err_exit();
                 }
                 let out_cap = 1024;
-                let conv = match AvSamplesBuf::alloc(enc_ch, out_cap, enc_fmt) {
-                    Ok(b) => b,
+                let conv_data = match self.ensure_conv_buf(out_cap) {
+                    Ok(d) => d,
                     Err(e) => return e,
                 };
                 let swr_ptr = self.swr_ctx.as_mut().unwrap().as_mut_ptr();
                 let got = unsafe {
-                    ffi::swr_convert(swr_ptr, conv.data, out_cap, ptr::null_mut(), 0)
+                    ffi::swr_convert(swr_ptr, conv_data, out_cap, ptr::null_mut(), 0)
                 };
                 if got <= 0 {
                     break;
@@ -948,10 +997,9 @@ impl AudioPipe {
                 unsafe {
                     if ffi::av_audio_fifo_realloc(fifo_ptr, want) >= 0 {
                         let _ =
-                            ffi::av_audio_fifo_write(fifo_ptr, conv.data as *mut *mut c_void, got);
+                            ffi::av_audio_fifo_write(fifo_ptr, conv_data as *mut *mut c_void, got);
                     }
                 }
-                drop(conv);
                 let err = self.encode_fifo(cmaf, false, cancel);
                 if err < 0 || self.reached_end {
                     break;
@@ -1708,6 +1756,9 @@ mod tests {
             fifo,
             dec_frame: AvFrame::alloc().unwrap(),
             enc_frame: AvFrame::alloc().unwrap(),
+            enc_frame_cap: 0,
+            conv_buf: None,
+            conv_cap: 0,
             enc_pkt: AvPacket::alloc().unwrap(),
             frame_size: 1024,
             start_ms: 0,
@@ -1783,5 +1834,15 @@ mod tests {
         }
         assert_eq!(ap.ensure_swr(frame.as_ptr()), 0);
         assert_eq!(ap.swr_in_sample_fmt, ffi::AV_SAMPLE_FMT_S16);
+
+        // 6. Scratch AvSamplesBuf reuses the same allocation until capacity is exceeded.
+        let p1 = ap.ensure_conv_buf(512).expect("initial scratch alloc");
+        let cap1 = ap.conv_cap;
+        assert!(cap1 >= 2048);
+        let p2 = ap.ensure_conv_buf(1024).expect("reuse scratch");
+        assert_eq!(p1, p2, "scratch buffer must reuse allocation when within capacity");
+        assert_eq!(ap.conv_cap, cap1);
+        let _p3 = ap.ensure_conv_buf(cap1 + 512).expect("grow scratch");
+        assert!(ap.conv_cap >= cap1 + 512);
     }
 }
