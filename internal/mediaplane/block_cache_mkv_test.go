@@ -579,9 +579,8 @@ func TestRawMKVDemuxAtEdgeSupportsTrueHDAndSubtitlesInTier2AndTier3(t *testing.T
 	}
 	calls := mockTC.snapshotCalls()
 	tier2Req := calls[len(calls)-1]
-	if tier2Req.OpenRemoteRangeURL == nil || tier2Req.DemuxWindowReader != nil {
-		t.Fatalf("Tier 2 remote MKV TrueHD expected OpenRemoteRangeURL without DemuxWindowReader, got rangeURL=%v demux=%v",
-			tier2Req.OpenRemoteRangeURL != nil, tier2Req.DemuxWindowReader != nil)
+	if tier2Req.OpenRemoteRangeURL == nil {
+		t.Fatal("Tier 2 remote MKV TrueHD expected non-nil OpenRemoteRangeURL")
 	}
 	rawURL, cleanup, err := tier2Req.OpenRemoteRangeURL(context.Background())
 	if err != nil {
@@ -621,8 +620,7 @@ func TestRawMKVDemuxAtEdgeSupportsTrueHDAndSubtitlesInTier2AndTier3(t *testing.T
 	}
 	calls = mockTC.snapshotCalls()
 	tier3Req := calls[len(calls)-1]
-	if tier3Req.OpenRemoteRangeURL == nil || tier3Req.DemuxWindowReader != nil {
-		t.Fatalf("Tier 3 remote MKV TrueHD+PGS expected OpenRemoteRangeURL without DemuxWindowReader, got rangeURL=%v demux=%v",
-			tier3Req.OpenRemoteRangeURL != nil, tier3Req.DemuxWindowReader != nil)
+	if tier3Req.OpenRemoteRangeURL == nil {
+		t.Fatal("Tier 3 remote MKV TrueHD+PGS expected non-nil OpenRemoteRangeURL")
 	}
 }

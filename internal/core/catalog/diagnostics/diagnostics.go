@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 )
 
 // Diagnostic category constants accepted by DiagnosticsStore.QueryMediaDiagnostics.
@@ -35,6 +37,9 @@ const (
 	maxMediaDiagnosticsLimit     = 200
 	defaultReprobeLibraryLimit   = 500
 	maxReprobeLibraryLimit       = 2000
+	defaultSummaryCacheTTL       = 30 * time.Second
+	defaultSummaryFlightTimeout  = 30 * time.Second
+	maxSummaryCacheEntries       = 256
 )
 
 // ErrInvalidDiagnosticsFilter indicates an unsupported diagnostic category, kind, or reprobe scope.
@@ -102,6 +107,7 @@ type MediaDiagnosticsFilter struct {
 	Query     string
 	Limit     int
 	Offset    int
+	Refresh   bool // bypass short-TTL summary cache when true
 }
 
 // MediaDiagnosticsReport is returned by DiagnosticsStore.QueryMediaDiagnostics.
@@ -134,9 +140,21 @@ type ItemRescrapeTarget struct {
 	RelPath      string `json:"rel_path"`
 }
 
+type summaryCacheEntry struct {
+	summary   MediaDiagnosticsSummary
+	expiresAt time.Time
+}
+
 // DiagnosticsStore executes read-only media diagnostics queries and probe-reset updates against PostgreSQL.
 type DiagnosticsStore struct {
 	pool *pgxpool.Pool
+
+	summaryMu      sync.RWMutex
+	summaryCache   map[int64]summaryCacheEntry
+	summaryFlight  *singleflight.Group[int64, MediaDiagnosticsSummary]
+	summaryTTL     time.Duration
+	now            func() time.Time
+	querySummaryFn func(ctx context.Context, libraryID int64) (MediaDiagnosticsSummary, error)
 }
 
 // NewDiagnosticsStore creates a PostgreSQL-backed DiagnosticsStore.
@@ -144,7 +162,33 @@ func NewDiagnosticsStore(pool *pgxpool.Pool) *DiagnosticsStore {
 	if pool == nil {
 		return nil
 	}
-	return &DiagnosticsStore{pool: pool}
+	return &DiagnosticsStore{
+		pool:          pool,
+		summaryCache:  make(map[int64]summaryCacheEntry),
+		summaryFlight: singleflight.New[int64, MediaDiagnosticsSummary](defaultSummaryFlightTimeout),
+		summaryTTL:    defaultSummaryCacheTTL,
+		now:           time.Now,
+	}
+}
+
+// InvalidateSummary evicts cached diagnostics summary counters for libraryID
+// (and the server-wide libraryID=0 rollup). Passing libraryID <= 0 clears all
+// cached summaries.
+func (s *DiagnosticsStore) InvalidateSummary(libraryID int64) {
+	if s == nil {
+		return
+	}
+	s.summaryMu.Lock()
+	defer s.summaryMu.Unlock()
+	if s.summaryCache == nil {
+		return
+	}
+	if libraryID <= 0 {
+		clear(s.summaryCache)
+		return
+	}
+	delete(s.summaryCache, libraryID)
+	delete(s.summaryCache, 0)
 }
 
 // NormalizeDiagnosticsCategory validates and normalizes a media diagnostics category string.
@@ -253,7 +297,7 @@ func (s *DiagnosticsStore) QueryMediaDiagnostics(
 	}
 	pattern := escapeILIKEPattern(filter.Query)
 
-	summary, err := s.querySummary(ctx, filter.LibraryID)
+	summary, err := s.getSummary(ctx, filter.LibraryID, filter.Refresh)
 	if err != nil {
 		return MediaDiagnosticsReport{}, err
 	}
@@ -294,6 +338,98 @@ func (s *DiagnosticsStore) QueryMediaDiagnostics(
 	return report, nil
 }
 
+func (s *DiagnosticsStore) summaryNow() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *DiagnosticsStore) summaryCacheTTL() time.Duration {
+	if s != nil && s.summaryTTL > 0 {
+		return s.summaryTTL
+	}
+	return defaultSummaryCacheTTL
+}
+
+func (s *DiagnosticsStore) readCachedSummary(libraryID int64, now time.Time) (MediaDiagnosticsSummary, bool) {
+	s.summaryMu.RLock()
+	ent, ok := s.summaryCache[libraryID]
+	s.summaryMu.RUnlock()
+	if !ok || !now.Before(ent.expiresAt) {
+		return MediaDiagnosticsSummary{}, false
+	}
+	return ent.summary, true
+}
+
+func (s *DiagnosticsStore) storeCachedSummary(libraryID int64, summary MediaDiagnosticsSummary, now time.Time) {
+	ttl := s.summaryCacheTTL()
+	s.summaryMu.Lock()
+	if s.summaryCache == nil {
+		s.summaryCache = make(map[int64]summaryCacheEntry)
+	}
+	if len(s.summaryCache) >= maxSummaryCacheEntries {
+		for k, v := range s.summaryCache {
+			if !now.Before(v.expiresAt) {
+				delete(s.summaryCache, k)
+			}
+		}
+		if len(s.summaryCache) >= maxSummaryCacheEntries {
+			clear(s.summaryCache)
+		}
+	}
+	s.summaryCache[libraryID] = summaryCacheEntry{
+		summary:   summary,
+		expiresAt: now.Add(ttl),
+	}
+	s.summaryMu.Unlock()
+}
+
+func (s *DiagnosticsStore) fetchSummary(ctx context.Context, libraryID int64) (MediaDiagnosticsSummary, error) {
+	if s.querySummaryFn != nil {
+		return s.querySummaryFn(ctx, libraryID)
+	}
+	return s.querySummary(ctx, libraryID)
+}
+
+func (s *DiagnosticsStore) getSummary(ctx context.Context, libraryID int64, refresh bool) (MediaDiagnosticsSummary, error) {
+	if !refresh {
+		if cached, ok := s.readCachedSummary(libraryID, s.summaryNow()); ok {
+			return cached, nil
+		}
+	}
+	if refresh {
+		summary, err := s.fetchSummary(ctx, libraryID)
+		if err != nil {
+			return MediaDiagnosticsSummary{}, err
+		}
+		s.storeCachedSummary(libraryID, summary, s.summaryNow())
+		return summary, nil
+	}
+
+	fg := s.summaryFlight
+	if fg == nil {
+		summary, err := s.fetchSummary(ctx, libraryID)
+		if err != nil {
+			return MediaDiagnosticsSummary{}, err
+		}
+		s.storeCachedSummary(libraryID, summary, s.summaryNow())
+		return summary, nil
+	}
+
+	return fg.Do(ctx, libraryID, func(flightCtx context.Context) (MediaDiagnosticsSummary, error) {
+		if cached, ok := s.readCachedSummary(libraryID, s.summaryNow()); ok {
+			return cached, nil
+		}
+		summary, err := s.fetchSummary(flightCtx, libraryID)
+		if err != nil {
+			return MediaDiagnosticsSummary{}, err
+		}
+		s.storeCachedSummary(libraryID, summary, s.summaryNow())
+		return summary, nil
+	})
+}
+
 func (s *DiagnosticsStore) querySummary(ctx context.Context, libraryID int64) (MediaDiagnosticsSummary, error) {
 	var summary MediaDiagnosticsSummary
 	err := s.pool.QueryRow(ctx, `
@@ -330,62 +466,48 @@ func (s *DiagnosticsStore) querySummary(ctx context.Context, libraryID int64) (M
 				  AND ed.kind = ty.kind
 				  AND ed.item_ids @> ty.item_ids
 			)
+		),
+		item_stats AS (
+			SELECT
+				COUNT(*) FILTER (
+					WHERE ci.kind <> 'season'
+					  AND NOT EXISTS (
+						  SELECT 1 FROM catalog_item_external_ids e WHERE e.item_id = ci.id
+					  )
+				)::int AS unmatched_items,
+				COUNT(*) FILTER (
+					WHERE ci.kind IN ('movie', 'series', 'album', 'other')
+					  AND COALESCE(ci.artwork->>'poster', '') = ''
+				)::int AS missing_artwork_items
+			FROM catalog_items ci
+			JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
+			WHERE ci.deleted_at IS NULL
+			  AND ($1::bigint = 0 OR ci.library_id = $1)
+		),
+		asset_stats AS (
+			SELECT
+				COUNT(*) FILTER (WHERE ma.status = 'active' AND ma.probe_source = 'failed')::int AS probe_failed_assets,
+				COUNT(*) FILTER (WHERE ma.status = 'active' AND ma.probe_source = 'pending')::int AS probe_pending_assets,
+				COUNT(*) FILTER (WHERE ma.status = 'missing')::int AS missing_assets,
+				COUNT(*) FILTER (
+					WHERE NOT EXISTS (SELECT 1 FROM playable_segments ps WHERE ps.asset_id = ma.id)
+				)::int AS orphan_assets
+			FROM media_assets ma
+			JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
+			WHERE ($1::bigint = 0 OR ma.library_id = $1)
 		)
 		SELECT
-			(
-				SELECT COUNT(*)::int
-				FROM catalog_items ci
-				JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
-				WHERE ci.deleted_at IS NULL
-				  AND ci.kind <> 'season'
-				  AND ($1::bigint = 0 OR ci.library_id = $1)
-				  AND NOT EXISTS (
-					  SELECT 1 FROM catalog_item_external_ids e WHERE e.item_id = ci.id
-				  )
-			) AS unmatched_items,
-			(
-				SELECT COUNT(*)::int
-				FROM catalog_items ci
-				JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
-				WHERE ci.deleted_at IS NULL
-				  AND ci.kind IN ('movie', 'series', 'album', 'other')
-				  AND ($1::bigint = 0 OR ci.library_id = $1)
-				  AND COALESCE(ci.artwork->>'poster', '') = ''
-			) AS missing_artwork_items,
-			(
-				SELECT COUNT(*)::int
-				FROM media_assets ma
-				JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
-				WHERE ma.status = 'active'
-				  AND ma.probe_source = 'failed'
-				  AND ($1::bigint = 0 OR ma.library_id = $1)
-			) AS probe_failed_assets,
-			(
-				SELECT COUNT(*)::int
-				FROM media_assets ma
-				JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
-				WHERE ma.status = 'active'
-				  AND ma.probe_source = 'pending'
-				  AND ($1::bigint = 0 OR ma.library_id = $1)
-			) AS probe_pending_assets,
-			(
-				SELECT COUNT(*)::int
-				FROM media_assets ma
-				JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
-				WHERE ma.status = 'missing'
-				  AND ($1::bigint = 0 OR ma.library_id = $1)
-			) AS missing_assets,
-			(
-				SELECT COUNT(*)::int
-				FROM media_assets ma
-				JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
-				WHERE NOT EXISTS (SELECT 1 FROM playable_segments ps WHERE ps.asset_id = ma.id)
-				  AND ($1::bigint = 0 OR ma.library_id = $1)
-			) AS orphan_assets,
+			item_stats.unmatched_items,
+			item_stats.missing_artwork_items,
+			asset_stats.probe_failed_assets,
+			asset_stats.probe_pending_assets,
+			asset_stats.missing_assets,
+			asset_stats.orphan_assets,
 			(
 				(SELECT COUNT(*)::int FROM ext_dups) +
 				(SELECT COUNT(*)::int FROM title_year_dups)
 			) AS duplicate_groups
+		FROM item_stats, asset_stats
 	`, libraryID).Scan(
 		&summary.UnmatchedItems,
 		&summary.MissingArtworkItems,
@@ -940,6 +1062,7 @@ func (s *DiagnosticsStore) ResetAssetProbePending(ctx context.Context, assetID i
 	if err := tx.Commit(ctx); err != nil {
 		return AssetReprobeTarget{}, fmt.Errorf("catalog: commit reset asset %d probe_source: %w", assetID, err)
 	}
+	s.InvalidateSummary(target.LibraryID)
 	return target, nil
 }
 
@@ -1060,6 +1183,9 @@ func (s *DiagnosticsStore) ResetLibraryProbesPending(
 	_ = assetIDs
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("catalog: commit reset library %d probes: %w", libraryID, err)
+	}
+	if normScope != ReprobeScopePending && len(targets) > 0 {
+		s.InvalidateSummary(libraryID)
 	}
 	return targets, nil
 }

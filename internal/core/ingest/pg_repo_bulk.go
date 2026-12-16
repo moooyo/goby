@@ -256,7 +256,6 @@ func (r *PGRepository) upsertAssetsBulkTx(
 	libraryID int64,
 	assets []ScannedAsset,
 	libraryEmpty bool,
-	markJobsSynced bool,
 	touchSearchInBatch bool,
 	extraUnstampedItemIDs *[]int64,
 ) ([]UpsertedRecord, error) {
@@ -336,7 +335,7 @@ func (r *PGRepository) upsertAssetsBulkTx(
 	}
 
 	assetIDByPath, revByPath, existingAssetIDs, err := r.bulkUpsertMediaAssets(
-		ctx, tx, libraryID, allPhysicalAssets, itemIDByKey, versionIDByKey, markJobsSynced,
+		ctx, tx, libraryID, allPhysicalAssets, itemIDByKey, versionIDByKey,
 	)
 	if err != nil {
 		return nil, err
@@ -889,7 +888,6 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 	physicalAssets []bulkPhysicalAsset,
 	itemIDByKey map[string]int64,
 	versionIDByKey map[versionCacheKey]int64,
-	markJobsSynced bool,
 ) (map[string]int64, map[string]int32, []int64, error) {
 	assetIDByPath := make(map[string]int64, len(physicalAssets))
 	revByPath := make(map[string]int32, len(physicalAssets))
@@ -908,7 +906,6 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 		durations := make([]int64, n)
 		bitrates := make([]int64, n)
 		revs := make([]int32, n)
-		jobsRevs := make([]int32, n)
 		probeSrcs := make([]string, n)
 		sidecarDigests := make([]string, n)
 
@@ -932,11 +929,7 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 			containers[i] = container
 			durations[i] = max(a.Facts.DurationMS, int64(0))
 			bitrates[i] = max(a.Facts.BitrateBPS, int64(0))
-			rev := max(a.MediaRevision, int32(1))
-			revs[i] = rev
-			if markJobsSynced {
-				jobsRevs[i] = rev
-			}
+			revs[i] = max(a.MediaRevision, int32(1))
 			probeSrcs[i] = normalizeProbeSource(a.Facts.ProbeSource)
 			sidecarDigests[i] = a.SidecarDigest
 		}
@@ -945,14 +938,14 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 			INSERT INTO media_assets (
 				library_id, rel_path, file_size, mtime_ns, etag,
 				fingerprint, source_key, container, duration_ms, bitrate_bps, media_revision,
-				jobs_revision, status, probe_source, sidecar_digest, updated_at
+				status, probe_source, sidecar_digest, updated_at
 			)
-			SELECT $1, rp, fs, mt, et, fp, sk, c, dur, br, rev, jrev, 'active', ps, sd, now()
+			SELECT $1, rp, fs, mt, et, fp, sk, c, dur, br, rev, 'active', ps, sd, now()
 			FROM unnest(
 				$2::text[], $3::bigint[], $4::bigint[], $5::text[],
 				$6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::integer[],
-				$12::integer[], $13::text[], $14::text[]
-			) AS u(rp, fs, mt, et, fp, sk, c, dur, br, rev, jrev, ps, sd)
+				$12::text[], $13::text[]
+			) AS u(rp, fs, mt, et, fp, sk, c, dur, br, rev, ps, sd)
 			ON CONFLICT (library_id, rel_path) DO UPDATE SET
 				file_size      = EXCLUDED.file_size,
 				mtime_ns       = EXCLUDED.mtime_ns,
@@ -963,18 +956,14 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 				duration_ms    = EXCLUDED.duration_ms,
 				bitrate_bps    = EXCLUDED.bitrate_bps,
 				media_revision = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
-				jobs_revision  = CASE
-					WHEN $15::boolean THEN GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision)
-					ELSE 0
-				END,
 				status         = 'active',
 				probe_source   = EXCLUDED.probe_source,
 				sidecar_digest = EXCLUDED.sidecar_digest,
 				updated_at     = now()
 			RETURNING rel_path, id, media_revision, (xmax = 0)`,
 			libraryID, relPaths, fileSizes, mtimes, etags,
-			fps, sourceKeys, containers, durations, bitrates, revs, jobsRevs,
-			probeSrcs, sidecarDigests, markJobsSynced,
+			fps, sourceKeys, containers, durations, bitrates, revs,
+			probeSrcs, sidecarDigests,
 		)
 		if err != nil {
 			return nil, nil, nil, err
