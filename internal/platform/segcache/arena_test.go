@@ -4,10 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
+
+	"github.com/moooyo/goby/internal/platform/obs"
 )
 
 func TestArenaFileRefCountAndWriteRangeTo(t *testing.T) {
@@ -386,6 +392,92 @@ func TestArenaWriteRangeToTCPConnAndEvictionPunchRace(t *testing.T) {
 	if got := arena.Refs(); got != 1 {
 		t.Fatalf("arena Refs = %d, want 1 (only k1)", got)
 	}
+}
+
+func TestArenaWriteRangeToHTTPServerWithStatusResponseWriter(t *testing.T) {
+	arena, err := NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile: %v", err)
+	}
+	defer arena.Release()
+
+	const totalSize = 512 << 10
+	payload := make([]byte, totalSize)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	if _, err := arena.File().Write(payload); err != nil {
+		t.Fatalf("arena Write: %v", err)
+	}
+
+	// Verify SegmentHandle.ReadAt reads small prefixes without mutating arena cursor.
+	h, err := NewArenaHandle(arena, 123, 64)
+	if err != nil {
+		t.Fatalf("NewArenaHandle: %v", err)
+	}
+	var prefix [12]byte
+	pn, perr := h.ReadAt(prefix[:], 0)
+	if perr != nil || pn != 12 || !bytes.Equal(prefix[:], payload[123:135]) {
+		t.Fatalf("ReadAt prefix = (%d, %v), want 12 matching bytes", pn, perr)
+	}
+	_ = h.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rw := obs.NewStatusResponseWriter(w)
+		off, _ := strconv.ParseInt(r.URL.Query().Get("off"), 10, 64)
+		length, _ := strconv.ParseInt(r.URL.Query().Get("len"), 10, 64)
+		rw.Header().Set("Content-Type", "application/octet-stream")
+		rw.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		rw.WriteHeader(http.StatusOK)
+		n, werr := arena.WriteRangeTo(rw, off, length)
+		if werr != nil || n != length {
+			t.Errorf("WriteRangeTo(off=%d, len=%d) = (%d, %v)", off, length, n, werr)
+			return
+		}
+		if rw.Bytes() != length {
+			t.Errorf("StatusResponseWriter.Bytes() = %d, want %d", rw.Bytes(), length)
+		}
+	}))
+	defer srv.Close()
+
+	ranges := [][2]int64{
+		{0, 128 << 10},
+		{37, 96 << 10},
+		{128 << 10, 192 << 10},
+		{256 << 10, 128 << 10},
+		{320 << 10, 192 << 10},
+		{4097, 65535},
+	}
+
+	client := srv.Client()
+	var wg sync.WaitGroup
+	for round := range 4 {
+		for _, rg := range ranges {
+			wg.Add(1)
+			go func(round int, off, length int64) {
+				defer wg.Done()
+				resp, gerr := client.Get(fmt.Sprintf("%s/?off=%d&len=%d", srv.URL, off, length))
+				if gerr != nil {
+					t.Errorf("round %d GET(%d,%d): %v", round, off, length, gerr)
+					return
+				}
+				defer resp.Body.Close()
+				body, rerr := io.ReadAll(resp.Body)
+				if rerr != nil {
+					t.Errorf("round %d ReadAll(%d,%d): %v", round, off, length, rerr)
+					return
+				}
+				if resp.StatusCode != http.StatusOK {
+					t.Errorf("round %d status(%d,%d) = %d", round, off, length, resp.StatusCode)
+					return
+				}
+				if !bytes.Equal(body, payload[off:off+length]) {
+					t.Errorf("round %d payload mismatch for range [%d, %d): got %d bytes", round, off, off+length, len(body))
+				}
+			}(round, rg[0], rg[1])
+		}
+	}
+	wg.Wait()
 }
 
 func BenchmarkRingStorePutAndGetBytes_2MiB(b *testing.B) {

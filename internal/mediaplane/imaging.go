@@ -212,8 +212,8 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	}
 
 	var (
-		rendered []byte
-		err      error
+		handle *segcache.SegmentHandle
+		err    error
 	)
 	if s.imageL2 != nil {
 		segKey := segcache.SegmentKey{
@@ -223,9 +223,13 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 			Track:         "img",
 			Index:         0,
 		}
-		rendered, err = s.imageL2.GetOrCompute(ctx, segKey, compute)
+		handle, _, err = segcache.OpenOrCompute(ctx, s.imageL2, segKey, compute)
 	} else {
+		var rendered []byte
 		rendered, err = s.imaging.flights.Do(ctx, derivedHex, compute)
+		if err == nil {
+			handle = segcache.NewBytesHandle(rendered)
+		}
 	}
 
 	if err != nil {
@@ -235,9 +239,12 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 		}
 		return err
 	}
+	defer func() { _ = handle.Close() }()
 
-	contentType := detectRenderedImageContentType(rendered, outFmt)
-	return writeRenderedImage(w, r, rendered, contentType, etag)
+	var magic [12]byte
+	mn, _ := handle.ReadAt(magic[:], 0)
+	contentType := detectRenderedImageContentType(magic[:mn], outFmt)
+	return writeRenderedImageHandle(w, r, handle, contentType, etag)
 }
 
 func contentTypeForImageFormat(outFmt string) string {
@@ -346,7 +353,7 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 	return out.Bytes(), nil
 }
 
-func writeRenderedImage(w http.ResponseWriter, r *http.Request, data []byte, contentType, etag string) error {
+func writeRenderedImageHandle(w http.ResponseWriter, r *http.Request, handle *segcache.SegmentHandle, contentType, etag string) error {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", cacheControlImmutable)
 	w.Header().Set("ETag", etag)
@@ -354,10 +361,10 @@ func writeRenderedImage(w http.ResponseWriter, r *http.Request, data []byte, con
 		w.WriteHeader(http.StatusNotModified)
 		return nil
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("Content-Length", strconv.FormatInt(handle.Len(), 10))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		if _, err := w.Write(data); err != nil {
+		if _, err := handle.WriteTo(w); err != nil {
 			return err
 		}
 	}

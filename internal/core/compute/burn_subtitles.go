@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/media"
-	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/platform/blob"
 )
@@ -115,24 +114,6 @@ func (c *BurnSubtitleCache) openSubtitleBlob(ctx context.Context, blobKey string
 		return c.customBlobs.Get(ctx, blobKey)
 	}
 	return nil, 0, blob.ErrNotFound
-}
-
-// ReadInlineBurnSubtitleFile reads a materialized text subtitle file into memory
-// when its size fits within hwspec.MaxInlineBurnSubtitleBytes (4 MiB).
-func ReadInlineBurnSubtitleFile(path string) ([]byte, string, bool) {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > hwspec.MaxInlineBurnSubtitleBytes {
-		return nil, "", false
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) == 0 || len(raw) > hwspec.MaxInlineBurnSubtitleBytes {
-		return nil, "", false
-	}
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext == "" {
-		ext = ".srt"
-	}
-	return raw, ext, true
 }
 
 // HasSharedFonts reports whether a non-empty shared font library is attached.

@@ -2,6 +2,7 @@ package mediaplane
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strconv"
 	"sync"
@@ -170,6 +171,9 @@ func (b *bandwidthLimiter) bucketFor(userID int64, rateBps int64) *userTokenBuck
 }
 
 func (tb *userTokenBucket) wait(ctx context.Context, n int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if n <= 0 || tb == nil || tb.rate <= 0 {
 		return nil
 	}
@@ -207,6 +211,19 @@ func (tb *userTokenBucket) wait(ctx context.Context, n int) error {
 	return nil
 }
 
+func (tb *userTokenBucket) refund(n int) {
+	if n <= 0 || tb == nil || tb.rate <= 0 {
+		return
+	}
+	tb.mu.Lock()
+	tb.tokens = min(tb.burst, tb.tokens+float64(n))
+	tb.mu.Unlock()
+}
+
+type throttledWriterOnly struct {
+	io.Writer
+}
+
 type throttledResponseWriter struct {
 	http.ResponseWriter
 	ctx    context.Context
@@ -232,6 +249,89 @@ func (t *throttledResponseWriter) Write(p []byte) (int, error) {
 		p = p[n:]
 	}
 	return written, nil
+}
+
+// ReadFrom preserves kernel sendfile(2) for throttled Direct Play and Arena
+// deliveries by unwrapping any caller *io.LimitedReader and pacing transfers
+// through the underlying ResponseWriter's io.ReaderFrom in bounded chunks.
+func (t *throttledResponseWriter) ReadFrom(src io.Reader) (int64, error) {
+	rf, ok := t.ResponseWriter.(io.ReaderFrom)
+	if !ok {
+		return io.Copy(throttledWriterOnly{t}, src)
+	}
+	const maxChunk int64 = 256 << 10
+
+	var (
+		unwrapped [4]*io.LimitedReader
+		numLR     int
+		baseSrc   = src
+		remaining = int64(-1)
+	)
+	for numLR < len(unwrapped) {
+		lr, isLR := baseSrc.(*io.LimitedReader)
+		if !isLR {
+			break
+		}
+		unwrapped[numLR] = lr
+		numLR++
+		if remaining < 0 || lr.N < remaining {
+			remaining = lr.N
+		}
+		baseSrc = lr.R
+	}
+
+	var total int64
+	defer func() {
+		if total > 0 {
+			for i := 0; i < numLR; i++ {
+				unwrapped[i].N -= total
+				if unwrapped[i].N < 0 {
+					unwrapped[i].N = 0
+				}
+			}
+		}
+	}()
+
+	for {
+		if err := t.ctx.Err(); err != nil {
+			return total, err
+		}
+		chunk := maxChunk
+		if remaining >= 0 {
+			if remaining == 0 {
+				return total, nil
+			}
+			if chunk > remaining {
+				chunk = remaining
+			}
+			if err := t.bucket.wait(t.ctx, int(chunk)); err != nil {
+				return total, err
+			}
+		}
+
+		lr := io.LimitedReader{R: baseSrc, N: chunk}
+		n, err := rf.ReadFrom(&lr)
+		total += n
+		if remaining >= 0 {
+			remaining -= n
+			if n < chunk {
+				t.bucket.refund(int(chunk - n))
+			}
+		} else if n > 0 {
+			if werr := t.bucket.wait(t.ctx, int(n)); werr != nil {
+				if err != nil {
+					return total, err
+				}
+				return total, werr
+			}
+		}
+		if err != nil {
+			return total, err
+		}
+		if n == 0 || lr.N > 0 {
+			return total, nil
+		}
+	}
 }
 
 func (t *throttledResponseWriter) Flush() {

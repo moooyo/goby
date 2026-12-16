@@ -2,8 +2,11 @@ package playback
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const decisionShardCount = 64
 
 // DefaultDecisionLogCapacity is the default number of recent playback decision
 // traces retained in memory by DecisionLog.
@@ -62,16 +65,44 @@ func (t DecisionTrace) key() decisionKey {
 	return decisionKey{t.PlaybackID, t.IntentRevision, t.AssetID}
 }
 
+func decisionShardIndex(playbackID int64) int {
+	h := uint64(playbackID) * 0x9e3779b97f4a7c15
+	return int(h >> 58)
+}
+
+type observedRouteState struct {
+	videoRoute string
+	audioRoute string
+	presented  bool
+}
+
+type observedRoute struct {
+	state atomic.Pointer[observedRouteState]
+}
+
+type decisionShard struct {
+	entries atomic.Pointer[map[decisionKey]*observedRoute]
+	_       [120]byte // pad to 128B cache line to avoid false sharing
+}
+
+type ringSlot struct {
+	trace DecisionTrace
+	obs   *observedRoute
+}
+
 // DecisionLog bounds both planning traces and their execution lookup index.
+// Record, Recent, and Summary synchronize on mu, while Observe (invoked on
+// every media HTTP segment request) is completely lock-free across 64 padded
+// copy-on-write shards and atomic observed-state pointers.
 type DecisionLog struct {
-	byInstance map[decisionKey]int
-	mu         sync.RWMutex
-	ring       []DecisionTrace
-	head       int
-	count      int
-	total      int64
-	byTier     map[string]int64
-	byReason   map[string]int64
+	shards   [decisionShardCount]decisionShard
+	mu       sync.RWMutex
+	ring     []ringSlot
+	head     int
+	count    int
+	total    int64
+	byTier   map[string]int64
+	byReason map[string]int64
 }
 
 // NewDecisionLog creates a DecisionLog retaining up to capacity recent traces.
@@ -81,10 +112,63 @@ func NewDecisionLog(capacity int) *DecisionLog {
 		capacity = DefaultDecisionLogCapacity
 	}
 	return &DecisionLog{
-		ring:     make([]DecisionTrace, capacity),
+		ring:     make([]ringSlot, capacity),
 		byTier:   make(map[string]int64),
 		byReason: make(map[string]int64),
 	}
+}
+
+func (l *DecisionLog) indexedCount() int {
+	total := 0
+	for i := range l.shards {
+		if mp := l.shards[i].entries.Load(); mp != nil {
+			total += len(*mp)
+		}
+	}
+	return total
+}
+
+func (l *DecisionLog) updateShardLocked(
+	shardIdx int,
+	delKey decisionKey,
+	delObs *observedRoute,
+	addKey decisionKey,
+	addObs *observedRoute,
+) {
+	sh := &l.shards[shardIdx]
+	curPtr := sh.entries.Load()
+	var cur map[decisionKey]*observedRoute
+	if curPtr != nil {
+		cur = *curPtr
+	}
+
+	shouldDelete := delObs != nil && cur[delKey] == delObs
+	if !shouldDelete && addObs == nil {
+		return
+	}
+
+	nextCap := len(cur)
+	if addObs != nil {
+		nextCap++
+	}
+	if shouldDelete && nextCap > 0 {
+		nextCap--
+	}
+	if nextCap == 0 {
+		sh.entries.Store(nil)
+		return
+	}
+	next := make(map[decisionKey]*observedRoute, nextCap)
+	for k, v := range cur {
+		if shouldDelete && k == delKey {
+			continue
+		}
+		next[k] = v
+	}
+	if addObs != nil {
+		next[addKey] = addObs
+	}
+	sh.entries.Store(&next)
 }
 
 // Record appends trace to the bounded ring buffer and updates cumulative counters.
@@ -99,18 +183,36 @@ func (l *DecisionLog) Record(trace DecisionTrace) {
 	capN := len(l.ring)
 	if capN == 0 {
 		capN = DefaultDecisionLogCapacity
-		l.ring = make([]DecisionTrace, capN)
+		l.ring = make([]ringSlot, capN)
 	}
-	if old := l.ring[l.head]; old.PlaybackID > 0 && l.byInstance[old.key()] == l.head {
-		delete(l.byInstance, old.key())
-	}
+
+	old := l.ring[l.head]
+	var newObs *observedRoute
 	if trace.PlaybackID > 0 {
-		if l.byInstance == nil {
-			l.byInstance = make(map[decisionKey]int)
+		newObs = &observedRoute{}
+		if trace.VideoRoute != "" || trace.AudioRoute != "" || trace.Presented {
+			newObs.state.Store(&observedRouteState{
+				videoRoute: trace.VideoRoute,
+				audioRoute: trace.AudioRoute,
+				presented:  trace.Presented,
+			})
 		}
-		l.byInstance[trace.key()] = l.head
 	}
-	l.ring[l.head] = trace
+
+	oldActive := old.trace.PlaybackID > 0 && old.obs != nil
+	newActive := newObs != nil
+	if oldActive && newActive && decisionShardIndex(old.trace.PlaybackID) == decisionShardIndex(trace.PlaybackID) {
+		l.updateShardLocked(decisionShardIndex(trace.PlaybackID), old.trace.key(), old.obs, trace.key(), newObs)
+	} else {
+		if oldActive {
+			l.updateShardLocked(decisionShardIndex(old.trace.PlaybackID), old.trace.key(), old.obs, decisionKey{}, nil)
+		}
+		if newActive {
+			l.updateShardLocked(decisionShardIndex(trace.PlaybackID), decisionKey{}, nil, trace.key(), newObs)
+		}
+	}
+
+	l.ring[l.head] = ringSlot{trace: trace, obs: newObs}
 	l.head = (l.head + 1) % capN
 	if l.count < capN {
 		l.count++
@@ -133,39 +235,50 @@ func (l *DecisionLog) Record(trace DecisionTrace) {
 
 // Observe records only what this node witnessed. A served route does not
 // establish hardware execution, nor does it prove the client presented a frame.
+// Observe is completely lock-free and allocates zero bytes once steady-state
+// routes are recorded.
 func (l *DecisionLog) Observe(playbackID, intent, assetID int64, video, audio string, presented bool) {
 	if l == nil || playbackID <= 0 {
 		return
 	}
-	key := decisionKey{playbackID, intent, assetID}
-	// A steady stream repeats the same observation for every segment. Avoid
-	// serializing those reads behind an exclusive lock or writing the ring.
-	l.mu.RLock()
-	idx, ok := l.byInstance[key]
-	if !ok {
-		l.mu.RUnlock()
+	mp := l.shards[decisionShardIndex(playbackID)].entries.Load()
+	if mp == nil {
 		return
 	}
-	trace := &l.ring[idx]
-	changed := (video != "" && trace.VideoRoute != video) || (audio != "" && trace.AudioRoute != audio) || (presented && !trace.Presented)
-	l.mu.RUnlock()
-	if !changed {
+	obs := (*mp)[decisionKey{playbackID: playbackID, intent: intent, assetID: assetID}]
+	if obs == nil {
 		return
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	idx, ok = l.byInstance[key]
-	if !ok {
-		return
+	for {
+		cur := obs.state.Load()
+		var (
+			curVideo, curAudio string
+			curPresented       bool
+		)
+		if cur != nil {
+			curVideo, curAudio, curPresented = cur.videoRoute, cur.audioRoute, cur.presented
+		}
+		nextVideo := curVideo
+		if video != "" {
+			nextVideo = video
+		}
+		nextAudio := curAudio
+		if audio != "" {
+			nextAudio = audio
+		}
+		nextPresented := curPresented || presented
+		if nextVideo == curVideo && nextAudio == curAudio && nextPresented == curPresented {
+			return
+		}
+		next := &observedRouteState{
+			videoRoute: nextVideo,
+			audioRoute: nextAudio,
+			presented:  nextPresented,
+		}
+		if obs.state.CompareAndSwap(cur, next) {
+			return
+		}
 	}
-	t := &l.ring[idx]
-	if video != "" {
-		t.VideoRoute = video
-	}
-	if audio != "" {
-		t.AudioRoute = audio
-	}
-	t.Presented = t.Presented || presented
 }
 
 // Recent returns up to limit most recent traces in newest-first order.
@@ -191,7 +304,16 @@ func (l *DecisionLog) Recent(limit int) []DecisionTrace {
 		if idx < 0 {
 			idx += capN
 		}
-		out[i] = l.ring[idx]
+		slot := l.ring[idx]
+		trace := slot.trace
+		if slot.obs != nil {
+			if st := slot.obs.state.Load(); st != nil {
+				trace.VideoRoute = st.videoRoute
+				trace.AudioRoute = st.audioRoute
+				trace.Presented = st.presented
+			}
+		}
+		out[i] = trace
 	}
 	return out
 }

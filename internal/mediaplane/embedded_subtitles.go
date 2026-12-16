@@ -11,16 +11,22 @@ import (
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
-// ExtractEmbeddedSubtitle extracts an embedded text subtitle track on the fly
-// via the canonical Rust remux engine (backed by segcache.Store and either
-// POSIX SCM_RIGHTS FD or loopback Range proxy). Returns ErrTrackNotFound when
-// the asset is not MKV or the requested stream is not an extractable text subtitle.
-func (s *Service) ExtractEmbeddedSubtitle(
+func (s *Service) subtitleCache() segcache.Store {
+	if s == nil {
+		return nil
+	}
+	if s.imageL2 != nil {
+		return s.imageL2
+	}
+	return s.segments
+}
+
+func (s *Service) openEmbeddedSubtitleHandle(
 	ctx context.Context,
 	assetID int64,
 	streamIndex int,
 	format string,
-) (data []byte, canonicalFormat string, err error) {
+) (handle *segcache.SegmentHandle, canonicalFormat string, err error) {
 	if streamIndex < 0 {
 		return nil, "", ErrInvalidRequest
 	}
@@ -89,18 +95,36 @@ func (s *Service) ExtractEmbeddedSubtitle(
 		return res.Data, nil
 	}
 
-	if s.segments != nil {
-		key := segcache.SegmentKey{
-			AssetID:       asset.AssetID,
-			MediaRevision: asset.MediaRevision,
-			ProfileHash:   "mkv-sub-extract",
-			Track:         fmt.Sprintf("sub-%d-%s", streamIndex, outFmt),
-			Index:         0,
-		}
-		data, err = s.segments.GetOrCompute(ctx, key, compute)
-	} else {
-		data, err = compute(ctx)
+	key := segcache.SegmentKey{
+		AssetID:       asset.AssetID,
+		MediaRevision: asset.MediaRevision,
+		ProfileHash:   "mkv-sub-extract",
+		Track:         fmt.Sprintf("sub-%d-%s", streamIndex, outFmt),
+		Index:         0,
 	}
+	handle, _, err = segcache.OpenOrCompute(ctx, s.subtitleCache(), key, compute)
+	if err != nil {
+		return nil, "", err
+	}
+	return handle, outFmt, nil
+}
+
+// ExtractEmbeddedSubtitle extracts an embedded text subtitle track on the fly
+// via the canonical Rust remux engine (backed by segcache.Store and either
+// POSIX SCM_RIGHTS FD or loopback Range proxy). Returns ErrTrackNotFound when
+// the asset is not MKV or the requested stream is not an extractable text subtitle.
+func (s *Service) ExtractEmbeddedSubtitle(
+	ctx context.Context,
+	assetID int64,
+	streamIndex int,
+	format string,
+) (data []byte, canonicalFormat string, err error) {
+	handle, outFmt, err := s.openEmbeddedSubtitleHandle(ctx, assetID, streamIndex, format)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = handle.Close() }()
+	data, err = handle.Bytes()
 	if err != nil {
 		return nil, "", err
 	}
@@ -118,11 +142,12 @@ func (s *Service) ServeEmbeddedSubtitle(
 	streamIndex int,
 	format string,
 ) error {
-	data, outFmt, err := s.ExtractEmbeddedSubtitle(ctx, assetID, streamIndex, format)
+	handle, outFmt, err := s.openEmbeddedSubtitleHandle(ctx, assetID, streamIndex, format)
 	if err != nil {
 		return err
 	}
-	writeBytesResponse(w, r, subtitleFormatContentType(outFmt), cacheControlSubtitle, data)
+	defer func() { _ = handle.Close() }()
+	writeSegmentHandleResponse(w, r, subtitleFormatContentType(outFmt), cacheControlSubtitle, handle)
 	return nil
 }
 

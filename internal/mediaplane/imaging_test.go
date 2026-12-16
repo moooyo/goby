@@ -684,3 +684,75 @@ func TestExternalImageResizerErrorFallsBackToPureGo(t *testing.T) {
 		t.Fatalf("fallback bounds = %dx%d, want 480x360", img.Bounds().Dx(), img.Bounds().Dy())
 	}
 }
+
+func TestTextSubtitlesCachedInImageL2IsolatedFromVideoSegments(t *testing.T) {
+	ctx := context.Background()
+	blobStore := blob.NewMemoryStore()
+	srt := []byte("1\n00:00:01,000 --> 00:00:03,000\nHello isolated L2\n")
+	subKey, _, err := blobStore.Put(ctx, bytes.NewReader(srt))
+	if err != nil {
+		t.Fatalf("blobStore.Put: %v", err)
+	}
+
+	videoSegCache, err := segcache.NewRingStore(8<<10, "")
+	if err != nil {
+		t.Fatalf("NewRingStore(video): %v", err)
+	}
+	defer videoSegCache.Close()
+
+	imageL2, err := segcache.NewRingStore(64<<10, "")
+	if err != nil {
+		t.Fatalf("NewRingStore(imageL2): %v", err)
+	}
+	defer imageL2.Close()
+
+	svc, err := NewService(Config{
+		Signer:       newTestSigner(t),
+		DerivedBlobs: blobStore,
+		Segments:     videoSegCache,
+		ImageL2Cache: imageL2,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	req := SubtitleDeliveryRequest{
+		AssetID:     901,
+		StreamIndex: 2,
+		Codec:       "srt",
+		BlobKey:     subKey,
+		Format:      "vtt",
+	}
+	rec1 := httptest.NewRecorder()
+	if err := svc.ServeSubtitle(ctx, rec1, httptest.NewRequest(http.MethodGet, "/sub.vtt", nil), req); err != nil {
+		t.Fatalf("ServeSubtitle(1): %v", err)
+	}
+	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "Hello isolated L2") {
+		t.Fatalf("unexpected subtitle response: status=%d body=%q", rec1.Code, rec1.Body.String())
+	}
+	if st := videoSegCache.Stats(); st.Entries != 0 {
+		t.Fatalf("expected 0 subtitle entries in videoSegCache, got %+v", st)
+	}
+	if st := imageL2.Stats(); st.Entries != 1 {
+		t.Fatalf("expected 1 subtitle entry in imageL2, got %+v", st)
+	}
+
+	// Churn videoSegCache heavily: subtitle in imageL2 must remain warm (hit).
+	for i := range 8 {
+		k := segcache.SegmentKey{AssetID: 901, MediaRevision: 1, ProfileHash: "4k", Track: "video", Index: i}
+		if err := videoSegCache.Put(ctx, k, bytes.Repeat([]byte{byte(i + 1)}, 4<<10)); err != nil {
+			t.Fatalf("videoSegCache.Put(%d): %v", i, err)
+		}
+	}
+	rec2 := httptest.NewRecorder()
+	if err := svc.ServeSubtitle(ctx, rec2, httptest.NewRequest(http.MethodGet, "/sub.vtt", nil), req); err != nil {
+		t.Fatalf("ServeSubtitle(2): %v", err)
+	}
+	if !bytes.Equal(rec2.Body.Bytes(), rec1.Body.Bytes()) {
+		t.Fatalf("warm subtitle mismatch after video churn")
+	}
+	if st := imageL2.Stats(); st.Hits < 1 {
+		t.Fatalf("expected warm imageL2 cache hit for subtitle, got %+v", st)
+	}
+}

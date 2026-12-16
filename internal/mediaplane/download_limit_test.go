@@ -1,14 +1,22 @@
 package mediaplane
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/obs"
+	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -106,6 +114,178 @@ func TestDownloadLimitOnLiveHTTPRanges(t *testing.T) {
 			if len(s.downloads.shards[i].lanes) != 0 {
 				t.Fatal("download lanes leaked after completion")
 			}
+		}
+	})
+}
+
+type spyReaderFromWriter struct {
+	*httptest.ResponseRecorder
+	readFromCalls int
+	sawDirectFile int
+	chunkSizes    []int64
+}
+
+func (s *spyReaderFromWriter) ReadFrom(src io.Reader) (int64, error) {
+	s.readFromCalls++
+	if lr, ok := src.(*io.LimitedReader); ok {
+		if _, isFile := lr.R.(*os.File); isFile {
+			s.sawDirectFile++
+		}
+	}
+	n, err := io.Copy(s.ResponseRecorder, src)
+	s.chunkSizes = append(s.chunkSizes, n)
+	return n, err
+}
+
+func TestThrottledResponseWriterReadFromPreservesSendfileAndPacing(t *testing.T) {
+	t.Run("bounded_limited_os_file_unwraps_single_limited_reader", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "throttle-*.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+
+		const total = (512 << 10) + 12345 // 2 full 256 KiB chunks + 1 partial chunk
+		payload := make([]byte, total)
+		_, _ = rand.Read(payload)
+		if _, err := f.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+
+		spy := &spyReaderFromWriter{ResponseRecorder: httptest.NewRecorder()}
+		var bl bandwidthLimiter
+		bucket := bl.bucketFor(1, 50<<20) // fast rate so test stays instant
+		tw := &throttledResponseWriter{
+			ResponseWriter: spy,
+			ctx:            context.Background(),
+			bucket:         bucket,
+		}
+
+		src := &io.LimitedReader{R: f, N: total}
+		n, err := tw.ReadFrom(src)
+		if err != nil {
+			t.Fatalf("ReadFrom: %v", err)
+		}
+		if n != total || src.N != 0 {
+			t.Fatalf("ReadFrom = %d (remaining %d), want %d (remaining 0)", n, src.N, total)
+		}
+		if spy.readFromCalls != 3 || spy.sawDirectFile != 3 {
+			t.Fatalf("expected 3 paced ReadFrom calls with single LimitedReader->*os.File, got calls=%d directFile=%d chunks=%v",
+				spy.readFromCalls, spy.sawDirectFile, spy.chunkSizes)
+		}
+		if !bytes.Equal(spy.Body.Bytes(), payload) {
+			t.Fatal("ReadFrom payload mismatch")
+		}
+	})
+
+	t.Run("unbounded_exact_chunk_multiple_terminates_cleanly", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "throttle-exact-*.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+
+		const total = 512 << 10 // exact multiple of 256 KiB
+		payload := make([]byte, total)
+		_, _ = rand.Read(payload)
+		if _, err := f.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+
+		spy := &spyReaderFromWriter{ResponseRecorder: httptest.NewRecorder()}
+		var bl bandwidthLimiter
+		tw := &throttledResponseWriter{
+			ResponseWriter: spy,
+			ctx:            context.Background(),
+			bucket:         bl.bucketFor(2, 50<<20),
+		}
+		n, err := tw.ReadFrom(f)
+		if err != nil || n != total {
+			t.Fatalf("ReadFrom(unbounded exact) = (%d, %v), want (%d, nil)", n, err, total)
+		}
+		if !bytes.Equal(spy.Body.Bytes(), payload) {
+			t.Fatal("unbounded payload mismatch")
+		}
+	})
+
+	t.Run("fallback_without_readerfrom_and_context_cancel", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("ABCD"), 40<<10) // 160 KiB
+		rec := httptest.NewRecorder()
+		var bl bandwidthLimiter
+		tw := &throttledResponseWriter{
+			ResponseWriter: rec,
+			ctx:            context.Background(),
+			bucket:         bl.bucketFor(3, 50<<20),
+		}
+		n, err := io.Copy(tw, bytes.NewReader(payload))
+		if err != nil || n != int64(len(payload)) || !bytes.Equal(rec.Body.Bytes(), payload) {
+			t.Fatalf("fallback io.Copy = (%d, %v)", n, err)
+		}
+
+		// Canceled context must abort ReadFrom promptly.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		spy := &spyReaderFromWriter{ResponseRecorder: httptest.NewRecorder()}
+		twCanceled := &throttledResponseWriter{
+			ResponseWriter: spy,
+			ctx:            ctx,
+			bucket:         bl.bucketFor(4, 1<<10),
+		}
+		_, err = twCanceled.ReadFrom(&io.LimitedReader{R: bytes.NewReader(payload), N: int64(len(payload))})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("http_server_arena_sendfile_with_status_and_throttle", func(t *testing.T) {
+		arena, err := segcache.NewArenaFile()
+		if err != nil {
+			t.Fatalf("NewArenaFile: %v", err)
+		}
+		defer arena.Release()
+
+		const segLen = (300 << 10) + 17
+		payload := make([]byte, segLen)
+		_, _ = rand.Read(payload)
+		if _, err := arena.File().Write(payload); err != nil {
+			t.Fatal(err)
+		}
+
+		var bl bandwidthLimiter
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rw := obs.NewStatusResponseWriter(w)
+			tw := &throttledResponseWriter{
+				ResponseWriter: rw,
+				ctx:            r.Context(),
+				bucket:         bl.bucketFor(5, 50<<20),
+			}
+			tw.Header().Set("Content-Type", "video/iso.segment")
+			tw.Header().Set("Content-Length", strconv.Itoa(segLen))
+			tw.WriteHeader(http.StatusOK)
+			n, werr := arena.WriteRangeTo(tw, 0, segLen)
+			if werr != nil || n != segLen {
+				t.Errorf("arena.WriteRangeTo(throttled) = (%d, %v)", n, werr)
+			}
+		}))
+		defer srv.Close()
+
+		resp, err := srv.Client().Get(srv.URL)
+		if err != nil {
+			t.Fatalf("GET: %v", err)
+		}
+		defer resp.Body.Close()
+		got, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("throttled HTTP Arena payload mismatch: got %d bytes", len(got))
 		}
 	})
 }
