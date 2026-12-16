@@ -930,7 +930,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	if os.Getenv("GOBY_BENCH_ANALYZE") == "1" {
 		endPhase = benchCPUPhase(t, "analyze")
 		if _, err := adminPool.Exec(ctx, `ANALYZE catalog_items, libraries, media_versions, media_assets,
-			playable_segments, media_streams, catalog_metadata, catalog_orderings, users,
+			playable_segments, media_streams, catalog_orderings, users,
 			user_library_grants, user_item_state, user_container_state`); err != nil {
 			t.Fatal(err)
 		}
@@ -1438,8 +1438,8 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 	idSubZ := insertItem("电影 星际穿越 Z", "", "z-sub", "sub-z")
 	idSubA := insertItem("电影 星际穿越 A", "", "a-sub", "sub-a")
 	idPrefixOrig := insertItem("Interstellar", "星际远征", "b-prefix-orig", "pref-orig")
-	idPrefix := insertItem("星际战警", "", "c-prefix", "pref-title")
-	idExact := insertItem("星际", "", "z-exact", "exact")
+	idPrefix := insertItem("星际战警", "", "星际战警", "pref-title")
+	idExact := insertItem("星际", "", "星际", "exact")
 	idToDelete := insertItem("电影 星际迷航", "", "0-delete-me", "del-me")
 
 	repo := catalog.NewPGRepository(pool)

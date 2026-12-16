@@ -14,13 +14,12 @@ import (
 const pgTestSummarySelect = `
 	SELECT ci.id, ci.library_id, ci.kind, ci.title, ci.sort_title, ci.original_title,
 		ci.release_year, ci.premiere_date, ci.parental_rating, ci.community_rating, ci.added_at,
-		COALESCE(cm.artwork->>'poster', ''), COALESCE(cm.artwork->>'backdrop', ''),
+		COALESCE(ci.artwork->>'poster', ''), COALESCE(ci.artwork->>'backdrop', ''),
 		COALESCE((SELECT mv.duration_ms FROM media_versions mv WHERE mv.item_id = ci.id AND mv.primary_asset_id IS NOT NULL ORDER BY mv.is_default DESC, mv.id ASC LIMIT 1), 0),
-		co.series_id, co.parent_id, co.group_num, co.item_num, COALESCE(cm.tags, '{}'::text[])
+		co.series_id, co.parent_id, co.group_num, co.item_num, ci.tags
 	FROM catalog_items ci
 	JOIN libraries l ON l.id = ci.library_id
-	LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-	LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id`
+	LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme`
 
 // pgTestCatalogFallback wraps *catalog.PGRepository with a SQL SearchFallbackRepository
 // for cmd/goby tests that run without an external Tantivy subprocess (grid queries
@@ -52,7 +51,7 @@ func appendAccessConds(conds []string, args *[]any, access catalog.UserAccess) [
 			}
 		}
 		if len(lower) > 0 {
-			conds = append(conds, "NOT EXISTS (SELECT 1 FROM unnest(COALESCE(cm.tags, '{}')) tg WHERE lower(tg) = ANY("+add(lower)+"::text[]))")
+			conds = append(conds, "NOT EXISTS (SELECT 1 FROM unnest(COALESCE(ci.tags, '{}')) tg WHERE lower(tg) = ANY("+add(lower)+"::text[]))")
 		}
 	}
 	return conds

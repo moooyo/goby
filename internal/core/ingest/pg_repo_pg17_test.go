@@ -47,7 +47,6 @@ func TestPG17UnifiedBulkUpsertBatchAllShapes(t *testing.T) {
 			media_versions,
 			catalog_orderings,
 			catalog_item_external_ids,
-			catalog_metadata,
 			catalog_items,
 			libraries
 		RESTART IDENTITY CASCADE`); err != nil {
@@ -395,7 +394,6 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 			media_versions,
 			catalog_orderings,
 			catalog_item_external_ids,
-			catalog_metadata,
 			catalog_items,
 			libraries
 		RESTART IDENTITY CASCADE`); err != nil {
@@ -644,7 +642,6 @@ func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
 			media_versions,
 			catalog_orderings,
 			catalog_item_external_ids,
-			catalog_metadata,
 			catalog_items,
 			libraries
 		RESTART IDENTITY CASCADE`); err != nil {

@@ -347,11 +347,10 @@ func (s *DiagnosticsStore) querySummary(ctx context.Context, libraryID int64) (M
 				SELECT COUNT(*)::int
 				FROM catalog_items ci
 				JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
-				LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 				WHERE ci.deleted_at IS NULL
 				  AND ci.kind IN ('movie', 'series', 'album', 'other')
 				  AND ($1::bigint = 0 OR ci.library_id = $1)
-				  AND (cm.item_id IS NULL OR COALESCE(cm.artwork->>'poster', '') = '')
+				  AND COALESCE(ci.artwork->>'poster', '') = ''
 			) AS missing_artwork_items,
 			(
 				SELECT COUNT(*)::int
@@ -416,7 +415,7 @@ func (s *DiagnosticsStore) queryItemDiagnostics(
 	case DiagCategoryUnmatched:
 		catPredicate = `ci.kind <> 'season' AND NOT EXISTS (SELECT 1 FROM catalog_item_external_ids e WHERE e.item_id = ci.id)`
 	case DiagCategoryMissingArtwork:
-		catPredicate = `ci.kind IN ('movie', 'series', 'album', 'other') AND (cm.item_id IS NULL OR COALESCE(cm.artwork->>'poster', '') = '')`
+		catPredicate = `ci.kind IN ('movie', 'series', 'album', 'other') AND COALESCE(ci.artwork->>'poster', '') = ''`
 	default:
 		return nil, 0, fmt.Errorf("%w: invalid item category %q", ErrInvalidDiagnosticsFilter, category)
 	}
@@ -445,7 +444,6 @@ func (s *DiagnosticsStore) queryItemDiagnostics(
 		SELECT COUNT(*)::int
 		FROM catalog_items ci
 		JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 	` + whereClause
 	if err := s.pool.QueryRow(ctx, countSQL, libraryID, kind, pattern).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("catalog: count %s diagnostics: %w", category, err)
@@ -469,13 +467,12 @@ func (s *DiagnosticsStore) queryItemDiagnostics(
 			COALESCE(pa.probe_source, ''),
 			COALESCE(pa.duration_ms, 0),
 			COALESCE(pa.file_size, 0),
-			COALESCE(cm.artwork->>'poster', '') <> '' AS has_poster,
-			COALESCE(cm.overview, '') <> '' AS has_overview,
+			COALESCE(ci.artwork->>'poster', '') <> '' AS has_poster,
+			COALESCE(ci.overview, '') <> '' AS has_overview,
 			(SELECT COUNT(*)::int FROM catalog_item_external_ids e WHERE e.item_id = ci.id) AS external_id_count,
 			ci.updated_at
 		FROM catalog_items ci
 		JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		LEFT JOIN LATERAL (
 			SELECT
 				ma.id AS asset_id,
@@ -607,8 +604,8 @@ func (s *DiagnosticsStore) queryAssetDiagnostics(
 			ma.probe_source,
 			ma.duration_ms,
 			ma.file_size,
-			COALESCE(cm.artwork->>'poster', '') <> '' AS has_poster,
-			COALESCE(cm.overview, '') <> '' AS has_overview,
+			COALESCE(ci.artwork->>'poster', '') <> '' AS has_poster,
+			COALESCE(ci.overview, '') <> '' AS has_overview,
 			CASE WHEN ci.id IS NULL THEN 0
 			     ELSE (SELECT COUNT(*)::int FROM catalog_item_external_ids e WHERE e.item_id = ci.id)
 			END AS external_id_count,
@@ -616,7 +613,6 @@ func (s *DiagnosticsStore) queryAssetDiagnostics(
 		FROM media_assets ma
 		JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL` + primarySegJoin + `
 		LEFT JOIN catalog_items ci ON ci.id = mv.item_id AND ci.deleted_at IS NULL
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 	` + whereClause + `
 		ORDER BY ma.updated_at DESC, ma.id DESC
 		LIMIT $4 OFFSET $5
@@ -848,9 +844,8 @@ func (s *DiagnosticsStore) loadDuplicateItems(ctx context.Context, itemIDs []int
 				),
 				''
 			) AS rel_path,
-			COALESCE(cm.artwork->>'poster', '') <> '' AS has_poster
+			COALESCE(ci.artwork->>'poster', '') <> '' AS has_poster
 		FROM catalog_items ci
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		WHERE ci.id = ANY($1::bigint[])
 		  AND ci.deleted_at IS NULL
 	`, itemIDs)

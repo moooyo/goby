@@ -283,10 +283,17 @@ type ScannerConfig struct {
 	// SyncProbe forces inline Prober execution during Phase 1 scan instead of
 	// deferring container probing to Phase 2 background jobs + on-demand playback.
 	SyncProbe bool
+	// DeferProbeOnlyToSweeper skips inserting durable jobs rows for probe-only
+	// assets (no discovered sidecar files/subtitles), letting AssetLocalIngestSweeper
+	// claim them in keyset batches via media_assets.(local_ingest_revision < media_revision).
+	DeferProbeOnlyToSweeper bool
 	// OnCatalogDelta is invoked after a scan modifies catalog items or assets.
 	OnCatalogDelta func(ctx context.Context, ev CatalogDeltaEvent)
 	// OnJobsEnqueued is invoked after a scan enqueues background follow-up jobs.
 	OnJobsEnqueued func()
+	// OnLocalIngestPending is invoked after a scan commits media_assets that may
+	// need background local ingest sweeping.
+	OnLocalIngestPending func()
 }
 
 // LibraryTarget describes one library root to scan read-only.
@@ -596,5 +603,8 @@ func (s *Scanner) finalizeScanStatsAndNotify(
 	}
 	if stats.JobsEnqueued > 0 && s.cfg.OnJobsEnqueued != nil {
 		s.cfg.OnJobsEnqueued()
+	}
+	if stats.Upserted > 0 && s.cfg.OnLocalIngestPending != nil {
+		s.cfg.OnLocalIngestPending()
 	}
 }

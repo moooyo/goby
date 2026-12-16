@@ -659,10 +659,10 @@ func TestSQLFallbackBlockedTagsCaseInsensitiveAndSingleSearchEngineContract(t *t
 	}
 	sqlText, args := buildHomeLatestQuery(access, []int64{1}, 2)
 
-	if strings.Contains(sqlText, "unnest(cm.tags)") {
-		t.Fatalf("home latest SQL must use array overlap instead of unnest(cm.tags):\n%s", sqlText)
+	if strings.Contains(sqlText, "unnest(ci.tags)") || strings.Contains(sqlText, "catalog_metadata") {
+		t.Fatalf("home latest SQL must use array overlap on catalog_items.tags without catalog_metadata join:\n%s", sqlText)
 	}
-	if !strings.Contains(sqlText, "(cm.tags IS NULL OR NOT (cm.tags && ") {
+	if !strings.Contains(sqlText, "(ci.tags IS NULL OR NOT (ci.tags && ") {
 		t.Fatalf("home latest SQL missing BlockedTags predicate:\n%s", sqlText)
 	}
 	foundLowerBlockedArg := false
@@ -781,8 +781,8 @@ func TestAllSQLQueriesUsePlayableSegmentsSummary(t *testing.T) {
 		"catalog_items_lib_added_all_active_idx",
 		"catalog_items_lib_premiere_year_idx",
 		"catalog_items_lib_rating_active_idx",
-		"catalog_metadata_genres_gin_idx",
-		"catalog_metadata_tags_gin_idx",
+		"catalog_items_genres_gin_idx",
+		"catalog_items_tags_gin_idx",
 	} {
 		if !strings.Contains(migSQL, must) {
 			t.Errorf("baseline migration missing required clause %q", must)
@@ -827,13 +827,13 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		"QueryItemSummaryFallback":     itemSQL,
 	}
 
-	// 1. Every catalog query must filter soft-deleted items and avoid unnest(cm.tags).
+	// 1. Every catalog query must filter soft-deleted items and avoid unnest(ci.tags) / catalog_metadata joins.
 	for name, q := range allQueries {
 		if !strings.Contains(q, "ci.deleted_at IS NULL") {
 			t.Errorf("%s SQL missing soft-delete predicate ci.deleted_at IS NULL:\n%s", name, q)
 		}
-		if strings.Contains(q, "unnest(cm.tags)") || strings.Contains(q, "unnest(sm.tags)") {
-			t.Errorf("%s SQL still uses unnest on tags:\n%s", name, q)
+		if strings.Contains(q, "unnest(ci.tags)") || strings.Contains(q, "unnest(s.tags)") || strings.Contains(q, "catalog_metadata") {
+			t.Errorf("%s SQL still uses unnest on tags or retired catalog_metadata join:\n%s", name, q)
 		}
 	}
 
@@ -844,11 +844,11 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		"queryHomeNextUp":              nextUpSQL,
 		"QuerySeriesDrillDownFallback": drillSQL,
 	} {
-		if !strings.Contains(q, "(cm.tags IS NULL OR NOT (cm.tags && ") {
+		if !strings.Contains(q, "(ci.tags IS NULL OR NOT (ci.tags && ") {
 			t.Errorf("%s SQL missing blocked-tags overlap predicate:\n%s", name, q)
 		}
 	}
-	if !strings.Contains(nextUpSQL, "(sm.tags IS NULL OR NOT (sm.tags && ") {
+	if !strings.Contains(nextUpSQL, "(s.tags IS NULL OR NOT (s.tags && ") {
 		t.Errorf("queryHomeNextUp SQL missing series blocked-tags overlap predicate:\n%s", nextUpSQL)
 	}
 	for _, must := range []string{
@@ -1856,17 +1856,16 @@ func TestBuildLongTailQueryAndRankedHydrationSQL(t *testing.T) {
 		t.Fatalf("expected valid long-tail query, got ok=%v args=%v", ok, args)
 	}
 	for _, want := range []string{
-		"cm.genres &&",
-		"cm.tags &&",
+		"ci.genres &&",
+		"ci.tags &&",
 		"item_entities ie",
 		"ci.release_year = ANY(",
 		"ci.release_year >=",
 		"ci.release_year <=",
-		"lower(btrim(ci.sort_title)) LIKE",
-		"ms.kind = 'video'",
-		"lower(ms.codec) = lower(",
-		"ms.height >=",
-		"ms.height <=",
+		`lower(ci.sort_title) COLLATE "C" LIKE`,
+		"ci.primary_video_codec = lower(",
+		"ci.max_video_height >=",
+		"ci.max_video_height > 0 AND ci.max_video_height <=",
 		"uis.watched",
 		"uis.favorite",
 		"ci.community_rating DESC NULLS LAST",
@@ -2076,9 +2075,9 @@ func TestBuildCountItemsByKindQuery(t *testing.T) {
 		MaxParentalRating: &maxRating,
 		BlockedTags:       []string{"NSFW"},
 	}, []int64{1})
-	if !strings.Contains(q2, "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id") ||
+	if strings.Contains(q2, "catalog_metadata") ||
 		!strings.Contains(q2, "ci.parental_rating <= $2") ||
-		!strings.Contains(q2, "(cm.tags IS NULL OR NOT (cm.tags && $3::text[]))") {
+		!strings.Contains(q2, "(ci.tags IS NULL OR NOT (ci.tags && $3::text[]))") {
 		t.Fatalf("filtered SQL missing expected RBAC predicates:\n%s", q2)
 	}
 	if len(args2) != 3 {

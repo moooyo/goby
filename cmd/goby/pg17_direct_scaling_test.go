@@ -81,8 +81,7 @@ func TestPG17DirectScaling(t *testing.T) {
 	exec(`INSERT INTO libraries(id,name,kind,storage_uri) VALUES (1,'Test','movie',$1)`, root)
 	exec(`INSERT INTO users(id,username,password_hash,role,allow_transcode) SELECT i,'viewer-'||i,'unused','user',false FROM generate_series(1,$1::int)i`, n)
 	exec(`INSERT INTO user_library_grants(user_id,library_id) SELECT id,1 FROM users`)
-	exec(`INSERT INTO catalog_items(id,library_id,kind,title,sort_title) SELECT id,1,'movie','Film '||id,'film-'||id FROM users`)
-	exec(`INSERT INTO catalog_metadata(item_id,tags,overview) SELECT id,ARRAY['sample'],repeat('synopsis ',100) FROM users`)
+	exec(`INSERT INTO catalog_items(id,library_id,kind,title,sort_title,tags,overview) SELECT id,1,'movie','Film '||id,'film-'||id,ARRAY['sample'],repeat('synopsis ',100) FROM users`)
 	exec(`INSERT INTO media_assets(id,library_id,rel_path,file_size,mtime_ns,container,duration_ms)
 		SELECT id,1,id||'.mp4',$1,1,'mp4',5000 FROM users`, len(seed)+16)
 	exec(`INSERT INTO media_versions(id,item_id,is_default,duration_ms,primary_asset_id) SELECT id,id,true,5000,id FROM users`)
@@ -102,7 +101,7 @@ func TestPG17DirectScaling(t *testing.T) {
 		tokens[i] = rand.Text()
 		exec(`INSERT INTO auth_sessions(id,user_id,device_id,token_hash,protocol,expires_at) VALUES ($1,$1,$2,$3,'emby',now()+interval '1 day')`, i+1, strconv.Itoa(i), sha256Bytes([]byte(tokens[i])))
 	}
-	exec(`ANALYZE users,auth_sessions,catalog_items,catalog_metadata,media_versions,media_assets,media_streams,media_attachments,media_markers`)
+	exec(`ANALYZE users,auth_sessions,catalog_items,media_versions,media_assets,media_streams,media_attachments,media_markers`)
 	protocols := []string{"emby", "native", "negotiated"}
 	var scan *ingest.LibraryTarget
 	if os.Getenv("GOBY_DIRECT_SCAN") == "1" {

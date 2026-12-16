@@ -28,18 +28,27 @@ func BuildStore(cfg StoreConfig) (Store, error) {
 
 // BuildStores constructs explicit split blob persistence:
 //   - When pool != nil: custom stores irreplaceable curated assets (artwork and
-//     user-uploaded subtitles) in PostgreSQL custom_blobs, and derived stores
-//     rebuildable derivatives (extracted subtitles, embedded fonts, PGS streams,
-//     and trickplay.bif) in the local disposable NVMe directory.
+//     user-uploaded subtitles) in PostgreSQL custom_blobs fronted by a bounded
+//     local disk read-through cache under <BlobDir>/custom-cache, and derived
+//     stores rebuildable derivatives (extracted subtitles, embedded fonts, PGS
+//     streams, and trickplay.bif) in the local disposable NVMe directory.
 //   - When pool == nil: both return the single local store.
 func BuildStores(cfg StoreConfig, pool *pgxpool.Pool) (custom Store, derived Store, err error) {
-	derived, err = BuildStore(cfg)
+	blobDir := cfg.BlobDir
+	if blobDir == "" {
+		blobDir = filepath.Join(os.TempDir(), "goby-blobs")
+	}
+	derived, err = BuildStore(StoreConfig{BlobDir: blobDir})
 	if err != nil {
 		return nil, nil, err
 	}
 	if pool == nil {
 		return derived, derived, nil
 	}
-	custom = NewPGCustomBlobStore(pool)
+	pgCustom := NewPGCustomBlobStore(pool)
+	custom, err = NewDiskReadThroughCache(pgCustom, filepath.Join(blobDir, "custom-cache"), DefaultCustomBlobCacheMaxBytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("init custom blob read-through cache: %w", err)
+	}
 	return custom, derived, nil
 }

@@ -181,11 +181,9 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		p := addArg(*access.MaxParentalRating)
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 	}
-	pageMetaJoin := ""
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
-		pageMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
 		p := addArg(blockedTags)
-		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
+		conds = append(conds, blockedTagsNotMatchSQL("ci.tags", p))
 	}
 	limitArg := addArg(limit)
 
@@ -208,6 +206,8 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 				ci.parental_rating,
 				ci.community_rating,
 				ci.added_at,
+				ci.artwork,
+				ci.tags,
 				uis.watched,
 				uis.position_ms,
 				uis.play_count,
@@ -226,16 +226,16 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 					ci.premiere_date,
 					ci.parental_rating,
 					ci.community_rating,
-					ci.added_at
+					ci.added_at,
+					ci.artwork,
+					ci.tags
 				FROM catalog_items ci
-				%s
 				WHERE ci.id = uis.item_id
 				  AND %s
 				LIMIT 1
 			) ci
 			WHERE uis.user_id = %s
-			  AND uis.position_ms > 0
-			  AND NOT uis.watched
+			  AND uis.in_progress
 			ORDER BY uis.last_played_at DESC NULLS LAST, uis.item_id DESC
 			LIMIT %s
 		),
@@ -256,14 +256,14 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			p.parental_rating,
 			p.community_rating,
 			p.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(p.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(p.artwork->>'backdrop', '') AS backdrop_blob_key,
 			COALESCE(dur.duration_ms, 0) AS duration_ms,
 			co.series_id,
 			co.parent_id,
 			co.group_num,
 			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags,
+			p.tags AS tags,
 			p.watched,
 			p.position_ms,
 			p.play_count,
@@ -276,10 +276,9 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			SELECT series_id, parent_id, group_num, item_num FROM catalog_orderings
 			WHERE item_id = p.id AND scheme = l.default_ordering_scheme LIMIT 1
 		) co ON TRUE
-		LEFT JOIN catalog_metadata cm ON cm.item_id = p.id
 		LEFT JOIN page_durations dur ON dur.item_id = p.id
 		ORDER BY p.rn ASC
-	`, pageMetaJoin, strings.Join(conds, " AND "), userArg, limitArg, pageDurationsCTE)
+	`, strings.Join(conds, " AND "), userArg, limitArg, pageDurationsCTE)
 	return selectSQL, args
 }
 
@@ -324,11 +323,9 @@ func buildHomeLatestQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		p := addArg(*access.MaxParentalRating)
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 	}
-	pageMetaJoin := ""
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
-		pageMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
 		p := addArg(blockedTags)
-		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
+		conds = append(conds, blockedTagsNotMatchSQL("ci.tags", p))
 	}
 	limitArg := addArg(limit)
 
@@ -341,7 +338,6 @@ func buildHomeLatestQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			CROSS JOIN LATERAL (
 				SELECT ci.id, ci.added_at
 				FROM catalog_items ci
-				%s
 				WHERE %s
 				ORDER BY ci.added_at DESC, ci.id DESC
 				LIMIT %s
@@ -355,7 +351,7 @@ func buildHomeLatestQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		),
 		%s
 		%s`,
-		libsArg, pageMetaJoin, strings.Join(conds, " AND "), limitArg, limitArg, pageDurationsCTE,
+		libsArg, strings.Join(conds, " AND "), limitArg, limitArg, pageDurationsCTE,
 		buildPageItemWithUserTail(userArg, access.UserID > 0))
 	return selectSQL, args
 }
@@ -394,19 +390,15 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 
 	var epAccessConds []string
 	var seriesAccessConds []string
-	epMetaJoin := ""
-	seriesMetaJoin := ""
 	if access.MaxParentalRating != nil {
 		p := addArg(*access.MaxParentalRating)
 		epAccessConds = append(epAccessConds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 		seriesAccessConds = append(seriesAccessConds, fmt.Sprintf("(s.parental_rating IS NULL OR s.parental_rating <= %s)", p))
 	}
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
-		epMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
-		seriesMetaJoin = "LEFT JOIN catalog_metadata sm ON sm.item_id = s.id"
 		p := addArg(blockedTags)
-		epAccessConds = append(epAccessConds, blockedTagsNotMatchSQL("cm.tags", p))
-		seriesAccessConds = append(seriesAccessConds, blockedTagsNotMatchSQL("sm.tags", p))
+		epAccessConds = append(epAccessConds, blockedTagsNotMatchSQL("ci.tags", p))
+		seriesAccessConds = append(seriesAccessConds, blockedTagsNotMatchSQL("s.tags", p))
 	}
 	limitArg := addArg(limit)
 	candidateCapArg := addArg(max(limit*8, 64))
@@ -444,7 +436,6 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 				JOIN catalog_container_counts ccc
 					ON ccc.container_id = s.id
 				   AND ccc.scheme = ucs.scheme
-				%s
 				WHERE s.id = ucs.container_id
 				  AND s.deleted_at IS NULL
 				  AND s.kind = 'series'
@@ -481,7 +472,6 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 				CROSS JOIN LATERAL (
 					SELECT ci.id
 					FROM catalog_items ci
-					%s
 					WHERE ci.id = co.item_id
 					  AND ci.deleted_at IS NULL
 					  AND ci.kind = 'episode'%s
@@ -525,11 +515,10 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		JOIN catalog_items ci ON ci.id = p.id
 		JOIN libraries l ON l.id = ci.library_id
 		LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC
-	`, seriesMetaJoin, libsArg, seriesFilterSQL, userArg, candidateCapArg,
-		epMetaJoin, epFilterSQL, userArg, limitArg, pageDurationsCTE, userArg)
+	`, libsArg, seriesFilterSQL, userArg, candidateCapArg,
+		epFilterSQL, userArg, limitArg, pageDurationsCTE, userArg)
 	return selectSQL, args
 }

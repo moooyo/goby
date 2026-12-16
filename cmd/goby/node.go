@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -243,7 +244,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		publish(bus, st)
 	})
 	playstateSvc.OnProgressDelta(func(delta playstate.ProgressDelta) {
-		catalogSvc.BumpUserPlaystateGen(delta.UserID)
+		if delta.Transition {
+			catalogSvc.BumpUserPlaystateGen(delta.UserID)
+		}
 	})
 	playstateSvc.OnLiveSessionChanged(func() {
 		publish(bus, liveSessionsChangedEvent{})
@@ -405,7 +408,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	jobsRunner := jobs.NewRunner(jobQueue, jobsCfg)
 	jobsRunner.OnChanged(func() { publish(bus, jobsChangedEvent{}) })
 
-	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, mediaProber, ingest.ScannerConfig{
+	sweepRepo, hasSweepRepo := deps.IngestRepo.(ingest.LocalIngestSweepRepository)
+	var localIngestSweeper *ingest.AssetLocalIngestSweeper
+
+	scannerCfg := ingest.ScannerConfig{
+		DeferProbeOnlyToSweeper: hasSweepRepo,
 		OnCatalogDelta: func(evCtx context.Context, ev ingest.CatalogDeltaEvent) {
 			projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
 				LibraryID:     ev.LibraryID,
@@ -415,7 +422,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			})
 		},
 		OnJobsEnqueued: jobsRunner.Wake,
-	})
+		OnLocalIngestPending: func() {
+			if localIngestSweeper != nil {
+				localIngestSweeper.Wake()
+			}
+		},
+	}
+	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, mediaProber, scannerCfg)
 
 	// 5. HTTP Edge Handlers (v1, admin, Emby)
 	loginRLCfg := identity.DefaultLoginRateLimiterConfig()
@@ -561,7 +574,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	}
 
-	handlers.RegisterAll(handlers.Deps{
+	handlerDeps := handlers.Deps{
 		NodeID:                cfg.NodeID,
 		Logger:                logger,
 		Now:                   nowFn,
@@ -579,10 +592,39 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		AssetItemIDResolver:   pipelines.AssetItemIDResolver,
 		Analyzer:              pipelines.Analyzer,
 		Subtitles:             pipelines.Subtitles,
-	})
+	}
+	if hasSweepRepo {
+		handlerDeps.LocalIngestMarker = sweepRepo.MarkLocalIngestRevision
+		localIngestSweeper = ingest.NewAssetLocalIngestSweeper(sweepRepo, ingest.LocalIngestSweeperConfig{
+			PlaybackPressure: pressure.active,
+			Logger:           logger,
+			Process: func(sweepCtx context.Context, asset ingest.PendingLocalIngestAsset) error {
+				return handlers.RunAssetLocalIngest(sweepCtx, handlerDeps, ingest.AssetLocalIngestPayload{
+					LibraryID:     asset.LibraryID,
+					AssetID:       asset.AssetID,
+					ItemID:        asset.ItemID,
+					RelPath:       asset.RelPath,
+					MediaRevision: asset.MediaRevision,
+					NeedsProbe:    true,
+				})
+			},
+		})
+	}
+	handlers.RegisterAll(handlerDeps)
 
 	// Register late-starting / early-stopping lifecycle hooks in exact FIFO start / LIFO close order:
-	// On Close: HTTP drains first -> playstate flushes dirty rows -> jobsRunner stops -> adapters/pools close.
+	// On Close: HTTP drains first -> playstate flushes dirty rows -> sweeper & jobsRunner stop -> adapters/pools close.
+	if localIngestSweeper != nil {
+		lc.Add("local_ingest_sweeper",
+			func(ctx context.Context) error { localIngestSweeper.Start(ctx); return nil },
+			func(context.Context) error {
+				if lc.isStarted() {
+					localIngestSweeper.Stop()
+				}
+				return nil
+			},
+		)
+	}
 	lc.Add("jobs",
 		func(ctx context.Context) error { jobsRunner.Start(ctx); return nil },
 		func(context.Context) error {
@@ -641,7 +683,11 @@ func resolveNodeBlobs(cfg Config, deps Dependencies) (custom, derived blob.Store
 		}
 		return deps.CustomBlobs, derived, nil
 	}
-	if deps.Pools != nil && deps.Pools.Foreground != nil {
+	if deps.Pools != nil && (deps.Pools.Background != nil || deps.Pools.Foreground != nil) {
+		customPool := deps.Pools.Background
+		if customPool == nil {
+			customPool = deps.Pools.Foreground
+		}
 		if derived == nil {
 			if strings.TrimSpace(cfg.BlobDir) != "" {
 				derived, err = blob.BuildStore(blob.StoreConfig{BlobDir: cfg.BlobDir})
@@ -652,7 +698,14 @@ func resolveNodeBlobs(cfg Config, deps Dependencies) (custom, derived blob.Store
 				derived = blob.NewMemoryStore()
 			}
 		}
-		return blob.NewPGCustomBlobStore(deps.Pools.Foreground), derived, nil
+		var customStore blob.Store = blob.NewPGCustomBlobStore(customPool)
+		if strings.TrimSpace(cfg.BlobDir) != "" {
+			customStore, err = blob.NewDiskReadThroughCache(customStore, filepath.Join(cfg.BlobDir, "custom-cache"), blob.DefaultCustomBlobCacheMaxBytes)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		return customStore, derived, nil
 	}
 	if derived == nil {
 		derived = blob.NewMemoryStore()

@@ -16,9 +16,8 @@ import (
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
-// PGRepository implements Repository against Goby's RFC v1.2 PostgreSQL 17
-// schema (catalog_items, catalog_metadata, entities, item_entities, and
-// catalog_orderings).
+// PGRepository implements Repository against Goby's normalized PostgreSQL 17
+// schema (catalog_items, entities, item_entities, and catalog_orderings).
 type PGRepository struct {
 	pool *pgxpool.Pool
 }
@@ -66,20 +65,19 @@ func (r *PGRepository) Get(ctx context.Context, itemID int64) (StoredMetadata, e
 			ci.parental_rating,
 			ci.community_rating,
 			ci.updated_at,
-			COALESCE(cm.format_version, 1),
-			COALESCE(cm.overview, ''),
-			COALESCE(cm.tagline, ''),
-			COALESCE(cm.studio_names, '{}'),
-			COALESCE(cm.genres, '{}'),
-			COALESCE(cm.tags, '{}'),
-			COALESCE(cm.external_ids, '{}'::jsonb),
-			COALESCE(cm.ratings, '{}'::jsonb),
-			COALESCE(cm.artwork, '{}'::jsonb),
-			COALESCE(cm.extra, '{}'::jsonb),
-			COALESCE(cm.locked_fields, '{}'),
-			cm.updated_at
+			ci.format_version,
+			ci.overview,
+			ci.tagline,
+			ci.studio_names,
+			ci.genres,
+			ci.tags,
+			ci.external_ids,
+			ci.ratings,
+			ci.artwork,
+			ci.extra,
+			ci.locked_fields,
+			ci.metadata_updated_at
 		FROM catalog_items ci
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		WHERE ci.id = $1
 	`
 
@@ -264,20 +262,19 @@ func (r *PGRepository) updateWithDeltaReason(
 			ci.parental_rating,
 			ci.community_rating,
 			ci.updated_at,
-			COALESCE(cm.format_version, 1),
-			COALESCE(cm.overview, ''),
-			COALESCE(cm.tagline, ''),
-			COALESCE(cm.studio_names, '{}'),
-			COALESCE(cm.genres, '{}'),
-			COALESCE(cm.tags, '{}'),
-			COALESCE(cm.external_ids, '{}'::jsonb),
-			COALESCE(cm.ratings, '{}'::jsonb),
-			COALESCE(cm.artwork, '{}'::jsonb),
-			COALESCE(cm.extra, '{}'::jsonb),
-			COALESCE(cm.locked_fields, '{}'),
-			cm.updated_at
+			ci.format_version,
+			ci.overview,
+			ci.tagline,
+			ci.studio_names,
+			ci.genres,
+			ci.tags,
+			ci.external_ids,
+			ci.ratings,
+			ci.artwork,
+			ci.extra,
+			ci.locked_fields,
+			ci.metadata_updated_at
 		FROM catalog_items ci
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		WHERE ci.id = $1
 		FOR UPDATE OF ci
 	`
@@ -347,48 +344,6 @@ func saveTx(
 		communityRating = &v
 	}
 
-	var (
-		libraryID     int64
-		itemUpdatedAt time.Time
-	)
-	err = tx.QueryRow(ctx, `
-		UPDATE catalog_items ci
-		SET
-			kind             = CASE WHEN $2 <> '' THEN $2 ELSE ci.kind END,
-			canonical_key    = CASE WHEN $3 <> '' THEN $3 ELSE ci.canonical_key END,
-			title            = CASE WHEN $4 <> '' THEN $4 ELSE ci.title END,
-			sort_title       = CASE
-				WHEN $5 <> '' THEN $5
-				WHEN $4 <> '' AND ci.sort_title = '' THEN $4
-				ELSE ci.sort_title
-			END,
-			original_title   = $6,
-			release_year     = $7,
-			premiere_date    = $8,
-			parental_rating  = $9,
-			community_rating = $10,
-			updated_at       = now()
-		WHERE ci.id = $1
-		RETURNING ci.library_id, ci.updated_at
-	`,
-		itemID,
-		prepared.Kind,
-		prepared.CanonicalKey,
-		prepared.Title,
-		prepared.SortTitle,
-		prepared.OriginalTitle,
-		releaseYear,
-		premiereDate,
-		parentalScore,
-		communityRating,
-	).Scan(&libraryID, &itemUpdatedAt)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return StoredMetadata{}, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
-		}
-		return StoredMetadata{}, fmt.Errorf("metadata: update catalog_items %d: %w", itemID, err)
-	}
-
 	extJSON, err := marshalJSONObject(prepared.ExternalIDs)
 	if err != nil {
 		return StoredMetadata{}, fmt.Errorf("metadata: marshal external_ids: %w", err)
@@ -430,36 +385,55 @@ func saveTx(
 	} else {
 		prepared.Tags = nil
 	}
+	prepared.SortTitle = strings.TrimSpace(prepared.SortTitle)
 
-	var metaUpdatedAt time.Time
+	var (
+		libraryID     int64
+		itemUpdatedAt time.Time
+		metaUpdatedAt time.Time
+	)
 	err = tx.QueryRow(ctx, `
-		INSERT INTO catalog_metadata (
-			item_id, format_version, overview, tagline,
-			studio_names, genres, tags,
-			external_ids, ratings, artwork, extra,
-			locked_fields, updated_at
-		) VALUES (
-			$1, $2, $3, $4,
-			$5, $6, $7,
-			$8::jsonb, $9::jsonb, $10::jsonb, $11::jsonb,
-			$12, now()
-		)
-		ON CONFLICT (item_id) DO UPDATE SET
-			format_version = EXCLUDED.format_version,
-			overview       = EXCLUDED.overview,
-			tagline        = EXCLUDED.tagline,
-			studio_names   = EXCLUDED.studio_names,
-			genres         = EXCLUDED.genres,
-			tags           = EXCLUDED.tags,
-			external_ids   = EXCLUDED.external_ids,
-			ratings        = EXCLUDED.ratings,
-			artwork        = EXCLUDED.artwork,
-			extra          = EXCLUDED.extra,
-			locked_fields  = EXCLUDED.locked_fields,
-			updated_at     = now()
-		RETURNING updated_at
+		UPDATE catalog_items ci
+		SET
+			kind                = CASE WHEN $2 <> '' THEN $2 ELSE ci.kind END,
+			canonical_key       = CASE WHEN $3 <> '' THEN $3 ELSE ci.canonical_key END,
+			title               = CASE WHEN $4 <> '' THEN $4 ELSE ci.title END,
+			sort_title          = CASE
+				WHEN $5 <> '' THEN $5
+				WHEN $4 <> '' AND ci.sort_title = '' THEN btrim($4)
+				ELSE ci.sort_title
+			END,
+			original_title      = $6,
+			release_year        = $7,
+			premiere_date       = $8,
+			parental_rating     = $9,
+			community_rating    = $10,
+			format_version      = $11,
+			overview            = $12,
+			tagline             = $13,
+			studio_names        = $14,
+			genres              = $15,
+			tags                = $16,
+			external_ids        = $17::jsonb,
+			ratings             = $18::jsonb,
+			artwork             = $19::jsonb,
+			extra               = $20::jsonb,
+			locked_fields       = $21,
+			metadata_updated_at = now(),
+			updated_at          = now()
+		WHERE ci.id = $1
+		RETURNING ci.library_id, ci.updated_at, ci.metadata_updated_at
 	`,
 		itemID,
+		prepared.Kind,
+		prepared.CanonicalKey,
+		prepared.Title,
+		prepared.SortTitle,
+		prepared.OriginalTitle,
+		releaseYear,
+		premiereDate,
+		parentalScore,
+		communityRating,
 		prepared.Version,
 		prepared.Overview,
 		prepared.Tagline,
@@ -472,9 +446,12 @@ func saveTx(
 		string(artworkJSON),
 		string(extraJSON),
 		locksArr,
-	).Scan(&metaUpdatedAt)
+	).Scan(&libraryID, &itemUpdatedAt, &metaUpdatedAt)
 	if err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: upsert catalog_metadata %d: %w", itemID, err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return StoredMetadata{}, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
+		}
+		return StoredMetadata{}, fmt.Errorf("metadata: update catalog_items %d: %w", itemID, err)
 	}
 
 	if err := syncItemExternalIDsTx(ctx, tx, itemID, prepared.ExternalIDs); err != nil {
@@ -563,20 +540,19 @@ func (r *PGRepository) ListByLibrary(ctx context.Context, libraryID int64) ([]St
 			ci.parental_rating,
 			ci.community_rating,
 			ci.updated_at,
-			COALESCE(cm.format_version, 1),
-			COALESCE(cm.overview, ''),
-			COALESCE(cm.tagline, ''),
-			COALESCE(cm.studio_names, '{}'),
-			COALESCE(cm.genres, '{}'),
-			COALESCE(cm.tags, '{}'),
-			COALESCE(cm.external_ids, '{}'::jsonb),
-			COALESCE(cm.ratings, '{}'::jsonb),
-			COALESCE(cm.artwork, '{}'::jsonb),
-			COALESCE(cm.extra, '{}'::jsonb),
-			COALESCE(cm.locked_fields, '{}'),
-			cm.updated_at
+			ci.format_version,
+			ci.overview,
+			ci.tagline,
+			ci.studio_names,
+			ci.genres,
+			ci.tags,
+			ci.external_ids,
+			ci.ratings,
+			ci.artwork,
+			ci.extra,
+			ci.locked_fields,
+			ci.metadata_updated_at
 		FROM catalog_items ci
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		WHERE ci.library_id = $1
 		ORDER BY ci.id ASC
 	`
@@ -659,20 +635,19 @@ func (r *PGRepository) ListByLibraryPage(
 			ci.parental_rating,
 			ci.community_rating,
 			ci.updated_at,
-			COALESCE(cm.format_version, 1),
-			COALESCE(cm.overview, ''),
-			COALESCE(cm.tagline, ''),
-			COALESCE(cm.studio_names, '{}'),
-			COALESCE(cm.genres, '{}'),
-			COALESCE(cm.tags, '{}'),
-			COALESCE(cm.external_ids, '{}'::jsonb),
-			COALESCE(cm.ratings, '{}'::jsonb),
-			COALESCE(cm.artwork, '{}'::jsonb),
-			COALESCE(cm.extra, '{}'::jsonb),
-			COALESCE(cm.locked_fields, '{}'),
-			cm.updated_at
+			ci.format_version,
+			ci.overview,
+			ci.tagline,
+			ci.studio_names,
+			ci.genres,
+			ci.tags,
+			ci.external_ids,
+			ci.ratings,
+			ci.artwork,
+			ci.extra,
+			ci.locked_fields,
+			ci.metadata_updated_at
 		FROM catalog_items ci
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		WHERE ci.library_id = $1
 		  AND ci.id > $2
 		ORDER BY ci.id ASC
@@ -724,7 +699,7 @@ func (r *PGRepository) ListByLibraryPage(
 }
 
 // GetParentSeriesExternalIDs loads external_ids from the parent series of itemID
-// via catalog_orderings.series_id -> catalog_metadata.external_ids.
+// via catalog_orderings.series_id -> catalog_items.external_ids.
 func (r *PGRepository) GetParentSeriesExternalIDs(ctx context.Context, itemID int64) (map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -738,9 +713,9 @@ func (r *PGRepository) GetParentSeriesExternalIDs(ctx context.Context, itemID in
 
 	var extRaw []byte
 	err := r.pool.QueryRow(ctx, `
-		SELECT COALESCE(cm.external_ids, '{}'::jsonb)
+		SELECT COALESCE(s.external_ids, '{}'::jsonb)
 		FROM catalog_orderings co
-		JOIN catalog_metadata cm ON cm.item_id = co.series_id
+		JOIN catalog_items s ON s.id = co.series_id
 		WHERE co.item_id = $1 AND co.series_id IS NOT NULL
 		ORDER BY CASE co.scheme WHEN 'aired' THEN 0 ELSE 1 END, co.scheme ASC
 		LIMIT 1

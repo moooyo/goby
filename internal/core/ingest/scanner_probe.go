@@ -552,8 +552,13 @@ func (s *Scanner) buildBatchJobs(
 		// Coalesce all local-disk work for this physical asset revision (Rust probe,
 		// embedded + sidecar subtitle/font extraction, chapter/marker analysis, and
 		// local NFO/artwork import) into ONE KindAssetLocalIngest job claim.
+		// When DeferProbeOnlyToSweeper is enabled, pure probe-only assets without
+		// walk-discovered sidecars are left for AssetLocalIngestSweeper via
+		// media_assets.(local_ingest_revision < media_revision) to avoid flooding
+		// the jobs table during large initial scans.
 		needsProbe := asset.Facts.ProbeSource == probe.SourcePending
-		if needsProbe || len(embeddedSubIndices) > 0 || len(asset.SidecarSubtitles) > 0 || len(sidecarItems) > 0 {
+		hasSidecarOrEmbedded := len(embeddedSubIndices) > 0 || len(asset.SidecarSubtitles) > 0 || len(sidecarItems) > 0
+		if (needsProbe && !s.cfg.DeferProbeOnlyToSweeper) || hasSidecarOrEmbedded {
 			prio := priorityProbeMedia
 			if len(sidecarItems) > 0 {
 				prio = priorityMetadataImport

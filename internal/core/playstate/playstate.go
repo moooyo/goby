@@ -58,6 +58,10 @@ type ProgressDelta struct {
 	EventSeq       int64
 	PositionMS     int64
 	LastPlayedUnix int64 // Unix timestamp in milliseconds
+	// Transition is true on the first progress heartbeat for an item in the live
+	// overlay, on newly presented playbacks, or when position transitions across 0.
+	// Steady-state in-place heartbeats leave Transition false so Home caches stay warm.
+	Transition bool
 }
 
 // PlaybackEvent represents an append-only playback or watch-state event
@@ -897,7 +901,8 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 			LastPlayedUnix: now.UTC().UnixMilli(),
 		}
 		if s.enqueueProgressDelta(delta) {
-			s.overlay.applyProgress(delta.UserID, delta.ItemID, delta.PositionMS, delta.LastPlayedUnix)
+			overlayTransition := s.overlay.applyProgress(delta.UserID, delta.ItemID, delta.PositionMS, delta.LastPlayedUnix)
+			delta.Transition = newlyPresented || overlayTransition
 			s.emitProgressHooks(delta)
 		}
 	}

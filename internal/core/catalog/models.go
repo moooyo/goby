@@ -1,8 +1,12 @@
 package catalog
 
 import (
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Standard domain errors returned by the catalog package.
@@ -111,8 +115,10 @@ type ItemSummary struct {
 	ParentID        int64           `json:"parent_id,omitempty"`
 	GroupNum        int32           `json:"group_num,omitempty"`
 	ItemNum         int32           `json:"item_num,omitempty"`
-	Tags            []string        `json:"tags,omitempty"`
-	UserState       UserItemSummary `json:"user_state"`
+	Tags               []string        `json:"tags,omitempty"`
+	UserState          UserItemSummary `json:"user_state"`
+	addedAtExact       time.Time
+	hasCommunityRating bool
 }
 
 // MediaStream describes an individual video, audio, or subtitle stream within a MediaAsset.
@@ -349,4 +355,123 @@ type LongTailFilter struct {
 	Desc           bool
 	Offset         int
 	Limit          int
+	// Optional keyset cursor pagination fields (activated when AfterID > 0).
+	// When SkipTotal is true, COUNT(*) is skipped and total is returned as -1.
+	AfterSortKey string
+	AfterID      int64
+	SkipTotal    bool
+}
+
+// BrowseSortKey extracts the canonical sort-key string for keyset cursor
+// pagination from item under sortBy.
+func BrowseSortKey(sortBy SortField, item ItemSummary) string {
+	switch sortBy {
+	case SortByAddedAt:
+		if !item.addedAtExact.IsZero() {
+			return item.addedAtExact.UTC().Format(time.RFC3339Nano)
+		}
+		return strconv.FormatInt(item.AddedAtUnix, 10)
+	case SortByPremiereDate:
+		if item.ReleaseYear > 0 {
+			return item.PremiereDate + "|" + strconv.Itoa(int(item.ReleaseYear))
+		}
+		return item.PremiereDate + "|"
+	case SortByCommunityRating:
+		if !item.hasCommunityRating && item.CommunityRating == 0 {
+			return ""
+		}
+		return strconv.FormatFloat(float64(item.CommunityRating), 'g', -1, 32)
+	default: // SortBySortTitle
+		return strings.ToLower(item.SortTitle)
+	}
+}
+
+// EncodeBrowseCursor encodes (sortKey, item.ID) into an opaque URL-safe cursor token.
+func EncodeBrowseCursor(sortBy SortField, item ItemSummary) string {
+	if item.ID <= 0 {
+		return ""
+	}
+	raw := fmt.Sprintf("%d\x00%s", item.ID, BrowseSortKey(sortBy, item))
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// DecodeBrowseCursor decodes a cursor token produced by EncodeBrowseCursor.
+func DecodeBrowseCursor(cursor string) (sortKey string, id int64, ok bool) {
+	if cursor == "" {
+		return "", 0, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return "", 0, false
+	}
+	idPart, keyPart, found := strings.Cut(string(raw), "\x00")
+	if !found {
+		return "", 0, false
+	}
+	parsedID, err := strconv.ParseInt(idPart, 10, 64)
+	if err != nil || parsedID <= 0 {
+		return "", 0, false
+	}
+	return keyPart, parsedID, true
+}
+
+// ValidateBrowseCursorKey validates whether afterSortKey is syntactically valid
+// for sortBy when AfterID > 0.
+func ValidateBrowseCursorKey(sortBy SortField, afterSortKey string) bool {
+	switch sortBy {
+	case SortByAddedAt:
+		_, ok := parseAddedAtCursor(afterSortKey)
+		return ok
+	case SortByPremiereDate:
+		_, _, ok := parsePremiereDateCursor(afterSortKey)
+		return ok
+	case SortByCommunityRating:
+		if afterSortKey == "" {
+			return true
+		}
+		_, err := strconv.ParseFloat(afterSortKey, 32)
+		return err == nil
+	default:
+		return true
+	}
+}
+
+func parseAddedAtCursor(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if ms, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		return time.UnixMilli(ms).UTC(), true
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func parsePremiereDateCursor(raw string) (premiereDate *time.Time, releaseYear *int16, ok bool) {
+	if raw == "" {
+		return nil, nil, true
+	}
+	datePart, yearPart, hasSep := strings.Cut(raw, "|")
+	datePart = strings.TrimSpace(datePart)
+	yearPart = strings.TrimSpace(yearPart)
+	if datePart != "" {
+		t, err := time.Parse("2006-01-02", datePart)
+		if err != nil {
+			return nil, nil, false
+		}
+		u := t.UTC()
+		premiereDate = &u
+	}
+	if hasSep && yearPart != "" {
+		y, err := strconv.ParseInt(yearPart, 10, 16)
+		if err != nil {
+			return nil, nil, false
+		}
+		v := int16(y)
+		releaseYear = &v
+	}
+	return premiereDate, releaseYear, true
 }

@@ -390,6 +390,35 @@
             }
           },
           {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after_sort_key",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after_id",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "skip_total",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "genre",
             "in": "query",
             "schema": {
@@ -3591,6 +3620,9 @@
           },
           "limit": {
             "type": "integer"
+          },
+          "next_cursor": {
+            "type": "string"
           }
         }
       },

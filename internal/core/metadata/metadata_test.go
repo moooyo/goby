@@ -234,11 +234,11 @@ func TestImportSidecarUsesNFOAndRejectsBadImage(t *testing.T) {
 		t.Fatalf("expected 0 committed blobs after invalid image rejection, got %d", blobCount)
 	}
 	var metaRows int
-	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM catalog_metadata WHERE item_id = 202").Scan(&metaRows); err != nil {
-		t.Fatalf("count catalog_metadata for 202: %v", err)
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM catalog_items WHERE id = 202 AND metadata_updated_at IS NOT NULL").Scan(&metaRows); err != nil {
+		t.Fatalf("count catalog_items metadata for 202: %v", err)
 	}
 	if metaRows != 0 {
-		t.Fatalf("expected item 202 to remain uncommitted in catalog_metadata, got %d rows", metaRows)
+		t.Fatalf("expected item 202 to remain uncommitted in catalog_items metadata, got %d rows", metaRows)
 	}
 }
 

@@ -51,12 +51,12 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 	}
 	key := homeCacheKey{userID: access.UserID, kind: kind, allLibs: access.AllLibraries, limit: limit, libsHash: hashLibraryIDs(ids)}
 	if cached, hit := s.homeCache.GetSection(key, ids, catGen, psGen); hit {
-		return cached, nil
+		return s.applySectionOverlay(ctx, kind, access, cached, limit), nil
 	}
 	flightKey := homeFlightKey{cacheKey: key, catGen: catGen, psGen: psGen}
 	items, err, shared := s.sectionFlight.DoShared(ctx, flightKey, func(work context.Context) ([]ItemSummary, error) {
 		if cached, hit := s.homeCache.GetSection(key, ids, catGen, psGen); hit {
-			return cached, nil
+			return s.applySectionOverlay(work, kind, access, cached, limit), nil
 		}
 		loaded, err := s.loadHomeSection(work, kind, access, ids, limit, catGen)
 		if err != nil {
@@ -71,6 +71,46 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 		items = cloneItemSummaries(items)
 	}
 	return items, err
+}
+
+func (s *Service) applySectionOverlay(ctx context.Context, kind homeCacheKind, access UserAccess, items []ItemSummary, limit int) []ItemSummary {
+	if access.UserID == 0 {
+		return items
+	}
+	ov := s.playstateOverlay()
+	if ov == nil || !ov.HasUserOverlay(access.UserID) {
+		return items
+	}
+	switch kind {
+	case homeKindResume:
+		return s.overlayWriteThroughResume(ctx, access, items, ov.RecentUserDeltas(access.UserID), limit)
+	case homeKindNextUp:
+		return filterWriteThroughNextUp(items, ov.RecentUserDeltas(access.UserID))
+	default:
+		s.overlayWriteThroughList(access.UserID, items)
+		return items
+	}
+}
+
+func (s *Service) applyHomeOverlay(ctx context.Context, access UserAccess, res *HomeResult, limit int) {
+	if res == nil || access.UserID == 0 {
+		return
+	}
+	ov := s.playstateOverlay()
+	if ov == nil || !ov.HasUserOverlay(access.UserID) {
+		return
+	}
+	deltas := ov.RecentUserDeltas(access.UserID)
+	if len(deltas) == 0 {
+		return
+	}
+	res.Resume = s.overlayWriteThroughResume(ctx, access, res.Resume, deltas, limit)
+	res.NextUp = filterWriteThroughNextUp(res.NextUp, deltas)
+	for i := range res.Latest {
+		if d, ok := deltas[res.Latest[i].ID]; ok {
+			ApplyOverlayEntry(&res.Latest[i], d)
+		}
+	}
 }
 
 type userStateSummaryLoader interface {
@@ -194,6 +234,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 			libsHash: hashLibraryIDs(sortedLibIDs),
 		}
 		if cached, ok := s.homeCache.GetFull(cacheKey, sortedLibIDs, catGen, psGen); ok {
+			s.applyHomeOverlay(ctx, access, &cached, limit)
 			return cached, nil
 		}
 		if s.homeFlight != nil {
@@ -205,6 +246,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 			}
 			res, err, shared := s.homeFlight.DoShared(ctx, flightKey, func(flightCtx context.Context) (HomeResult, error) {
 				if cached, ok := s.homeCache.GetFull(cacheKey, queryLibIDs, catGen, psGen); ok {
+					s.applyHomeOverlay(flightCtx, access, &cached, limit)
 					return cached, nil
 				}
 				loaded, err := s.loadHomePG(flightCtx, access, limit)

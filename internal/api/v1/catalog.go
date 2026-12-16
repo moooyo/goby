@@ -22,10 +22,11 @@ const (
 
 // ItemPageResponse wraps a paginated slice of protocol-neutral ItemSummary records.
 type ItemPageResponse struct {
-	Items  []catalog.ItemSummary `json:"items"`
-	Total  int                   `json:"total"`
-	Offset int                   `json:"offset"`
-	Limit  int                   `json:"limit"`
+	Items      []catalog.ItemSummary `json:"items"`
+	Total      int                   `json:"total"`
+	Offset     int                   `json:"offset"`
+	Limit      int                   `json:"limit"`
+	NextCursor string                `json:"next_cursor,omitempty"`
 }
 
 // ItemListResponse wraps an unpaginated list of ItemSummary records.
@@ -226,6 +227,49 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 	}
 	startsWith := strings.TrimSpace(r.URL.Query().Get("starts_with"))
 
+	skipTotalParam, ok := parseOptionalBoolQuery(r, "skip_total")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid skip_total parameter")
+		return
+	}
+	skipTotal := skipTotalParam != nil && *skipTotalParam
+
+	rawCursor := strings.TrimSpace(r.URL.Query().Get("cursor"))
+	rawAfterID := strings.TrimSpace(r.URL.Query().Get("after_id"))
+	rawAfterSortKey := r.URL.Query().Get("after_sort_key")
+	var (
+		afterSortKey string
+		afterID      int64
+	)
+	if rawCursor != "" {
+		if rawAfterID != "" || rawAfterSortKey != "" {
+			writeError(w, http.StatusBadRequest, "invalid_request", "cursor cannot be combined with after_id or after_sort_key")
+			return
+		}
+		k, id, valid := catalog.DecodeBrowseCursor(rawCursor)
+		if !valid {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid cursor parameter")
+			return
+		}
+		afterSortKey = k
+		afterID = id
+	} else if rawAfterID != "" {
+		id, valid := parsePositiveID(rawAfterID)
+		if !valid {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid after_id parameter")
+			return
+		}
+		afterID = id
+		afterSortKey = rawAfterSortKey
+	} else if rawAfterSortKey != "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "after_sort_key requires after_id")
+		return
+	}
+	if afterID > 0 && !catalog.ValidateBrowseCursorKey(sortBy, afterSortKey) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid after_sort_key for sort_by")
+		return
+	}
+
 	hasFacetFilter := len(genres) > 0 ||
 		len(tags) > 0 ||
 		len(years) > 0 ||
@@ -238,14 +282,18 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 		favorite != nil ||
 		startsWith != ""
 
+	useKeysetOrSkipTotal := afterID > 0 || skipTotal
+
 	access := userAccessFromPrincipal(principal)
 	var (
-		items []catalog.ItemSummary
-		total int
-		err   error
+		items   []catalog.ItemSummary
+		total   int
+		hasMore bool
+		err     error
 	)
-	if !hasFacetFilter {
+	if !hasFacetFilter && !useKeysetOrSkipTotal {
 		items, total, err = h.catalog.BrowseLibrary(r.Context(), access, libraryID, kind, sortBy, desc, offset, limit)
+		hasMore = offset+len(items) < total
 	} else {
 		if !access.AllowsLibrary(libraryID) {
 			writeCatalogError(w, catalog.ErrForbidden)
@@ -254,6 +302,10 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 		var kinds []catalog.ItemKind
 		if kind != "" {
 			kinds = []catalog.ItemKind{kind}
+		}
+		queryLimit := limit
+		if useKeysetOrSkipTotal {
+			queryLimit = limit + 1
 		}
 		lt := catalog.LongTailFilter{
 			LibraryIDs:     []int64{libraryID},
@@ -272,9 +324,22 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 			SortBy:         sortBy,
 			Desc:           desc,
 			Offset:         offset,
-			Limit:          limit,
+			Limit:          queryLimit,
+			AfterSortKey:   afterSortKey,
+			AfterID:        afterID,
+			SkipTotal:      skipTotal,
 		}
 		items, total, err = h.catalog.QueryLongTail(r.Context(), access, lt)
+		if err == nil {
+			if useKeysetOrSkipTotal {
+				if len(items) > limit {
+					hasMore = true
+					items = items[:limit]
+				}
+			} else {
+				hasMore = offset+len(items) < total
+			}
+		}
 	}
 	if err != nil {
 		writeCatalogError(w, err)
@@ -283,12 +348,17 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 	if items == nil {
 		items = []catalog.ItemSummary{}
 	}
+	var nextCursor string
+	if hasMore && len(items) > 0 {
+		nextCursor = catalog.EncodeBrowseCursor(sortBy, items[len(items)-1])
+	}
 	h.signItemSummaries(principal, items)
 	writeJSON(w, http.StatusOK, ItemPageResponse{
-		Items:  items,
-		Total:  total,
-		Offset: offset,
-		Limit:  limit,
+		Items:      items,
+		Total:      total,
+		Offset:     offset,
+		Limit:      limit,
+		NextCursor: nextCursor,
 	})
 }
 

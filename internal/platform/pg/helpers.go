@@ -75,6 +75,180 @@ const (
 		WHERE mv.id = agg.version_id
 		  AND (mv.duration_ms IS DISTINCT FROM agg.duration_ms OR mv.primary_asset_id IS DISTINCT FROM agg.primary_asset_id)`
 
+	refreshItemVideoSummariesSQL = `
+		WITH target AS (
+			SELECT unnest($1::bigint[]) AS item_id
+		),
+		video_streams AS (
+			SELECT
+				mv.item_id,
+				mv.is_default AS ver_default,
+				mv.id AS version_id,
+				ps.part_index,
+				ms.is_default AS stream_default,
+				ms.stream_index,
+				lower(ms.codec) AS codec,
+				ms.height,
+				(
+					ms.dv_profile > 0
+					OR lower(ms.color_transfer) IN ('smpte2084', 'arib-std-b67', 'pq', 'hlg')
+					OR lower(ms.color_space) LIKE '%2020%'
+				) AS is_hdr
+			FROM target t
+			JOIN media_versions mv ON mv.item_id = t.item_id
+			JOIN playable_segments ps ON ps.version_id = mv.id
+			JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
+			JOIN media_streams ms ON ms.asset_id = ma.id AND ms.kind = 'video'
+		),
+		primary_codec AS (
+			SELECT DISTINCT ON (item_id)
+				item_id,
+				codec AS primary_video_codec
+			FROM video_streams
+			ORDER BY item_id ASC, ver_default DESC, version_id ASC, part_index ASC, stream_default DESC, height DESC, stream_index ASC
+		),
+		agg AS (
+			SELECT
+				t.item_id,
+				COALESCE(pc.primary_video_codec, '') AS primary_video_codec,
+				COALESCE(MAX(vs.height), 0)::integer AS max_video_height,
+				COALESCE(BOOL_OR(vs.is_hdr), FALSE) AS has_hdr
+			FROM target t
+			LEFT JOIN primary_codec pc ON pc.item_id = t.item_id
+			LEFT JOIN video_streams vs ON vs.item_id = t.item_id
+			GROUP BY t.item_id, pc.primary_video_codec
+		)
+		UPDATE catalog_items ci
+		SET primary_video_codec = agg.primary_video_codec,
+		    max_video_height    = agg.max_video_height,
+		    has_hdr             = agg.has_hdr
+		FROM agg
+		WHERE ci.id = agg.item_id
+		  AND (
+			ci.primary_video_codec IS DISTINCT FROM agg.primary_video_codec
+			OR ci.max_video_height IS DISTINCT FROM agg.max_video_height
+			OR ci.has_hdr IS DISTINCT FROM agg.has_hdr
+		  )`
+
+	refreshItemVideoSummariesByVersionIDsSQL = `
+		WITH target AS (
+			SELECT DISTINCT mv.item_id
+			FROM media_versions mv
+			WHERE mv.id = ANY($1::bigint[])
+			  AND mv.item_id > 0
+			ORDER BY mv.item_id ASC
+		),
+		video_streams AS (
+			SELECT
+				mv.item_id,
+				mv.is_default AS ver_default,
+				mv.id AS version_id,
+				ps.part_index,
+				ms.is_default AS stream_default,
+				ms.stream_index,
+				lower(ms.codec) AS codec,
+				ms.height,
+				(
+					ms.dv_profile > 0
+					OR lower(ms.color_transfer) IN ('smpte2084', 'arib-std-b67', 'pq', 'hlg')
+					OR lower(ms.color_space) LIKE '%2020%'
+				) AS is_hdr
+			FROM target t
+			JOIN media_versions mv ON mv.item_id = t.item_id
+			JOIN playable_segments ps ON ps.version_id = mv.id
+			JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
+			JOIN media_streams ms ON ms.asset_id = ma.id AND ms.kind = 'video'
+		),
+		primary_codec AS (
+			SELECT DISTINCT ON (item_id)
+				item_id,
+				codec AS primary_video_codec
+			FROM video_streams
+			ORDER BY item_id ASC, ver_default DESC, version_id ASC, part_index ASC, stream_default DESC, height DESC, stream_index ASC
+		),
+		agg AS (
+			SELECT
+				t.item_id,
+				COALESCE(pc.primary_video_codec, '') AS primary_video_codec,
+				COALESCE(MAX(vs.height), 0)::integer AS max_video_height,
+				COALESCE(BOOL_OR(vs.is_hdr), FALSE) AS has_hdr
+			FROM target t
+			LEFT JOIN primary_codec pc ON pc.item_id = t.item_id
+			LEFT JOIN video_streams vs ON vs.item_id = t.item_id
+			GROUP BY t.item_id, pc.primary_video_codec
+		)
+		UPDATE catalog_items ci
+		SET primary_video_codec = agg.primary_video_codec,
+		    max_video_height    = agg.max_video_height,
+		    has_hdr             = agg.has_hdr
+		FROM agg
+		WHERE ci.id = agg.item_id
+		  AND (
+			ci.primary_video_codec IS DISTINCT FROM agg.primary_video_codec
+			OR ci.max_video_height IS DISTINCT FROM agg.max_video_height
+			OR ci.has_hdr IS DISTINCT FROM agg.has_hdr
+		  )`
+
+	refreshItemVideoSummariesByAssetIDsSQL = `
+		WITH target AS (
+			SELECT DISTINCT mv.item_id
+			FROM playable_segments ps
+			JOIN media_versions mv ON mv.id = ps.version_id
+			WHERE ps.asset_id = ANY($1::bigint[])
+			  AND mv.item_id > 0
+			ORDER BY mv.item_id ASC
+		),
+		video_streams AS (
+			SELECT
+				mv.item_id,
+				mv.is_default AS ver_default,
+				mv.id AS version_id,
+				ps.part_index,
+				ms.is_default AS stream_default,
+				ms.stream_index,
+				lower(ms.codec) AS codec,
+				ms.height,
+				(
+					ms.dv_profile > 0
+					OR lower(ms.color_transfer) IN ('smpte2084', 'arib-std-b67', 'pq', 'hlg')
+					OR lower(ms.color_space) LIKE '%2020%'
+				) AS is_hdr
+			FROM target t
+			JOIN media_versions mv ON mv.item_id = t.item_id
+			JOIN playable_segments ps ON ps.version_id = mv.id
+			JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
+			JOIN media_streams ms ON ms.asset_id = ma.id AND ms.kind = 'video'
+		),
+		primary_codec AS (
+			SELECT DISTINCT ON (item_id)
+				item_id,
+				codec AS primary_video_codec
+			FROM video_streams
+			ORDER BY item_id ASC, ver_default DESC, version_id ASC, part_index ASC, stream_default DESC, height DESC, stream_index ASC
+		),
+		agg AS (
+			SELECT
+				t.item_id,
+				COALESCE(pc.primary_video_codec, '') AS primary_video_codec,
+				COALESCE(MAX(vs.height), 0)::integer AS max_video_height,
+				COALESCE(BOOL_OR(vs.is_hdr), FALSE) AS has_hdr
+			FROM target t
+			LEFT JOIN primary_codec pc ON pc.item_id = t.item_id
+			LEFT JOIN video_streams vs ON vs.item_id = t.item_id
+			GROUP BY t.item_id, pc.primary_video_codec
+		)
+		UPDATE catalog_items ci
+		SET primary_video_codec = agg.primary_video_codec,
+		    max_video_height    = agg.max_video_height,
+		    has_hdr             = agg.has_hdr
+		FROM agg
+		WHERE ci.id = agg.item_id
+		  AND (
+			ci.primary_video_codec IS DISTINCT FROM agg.primary_video_codec
+			OR ci.max_video_height IS DISTINCT FROM agg.max_video_height
+			OR ci.has_hdr IS DISTINCT FROM agg.has_hdr
+		  )`
+
 	refreshContainerCountsUpsertSQL = `
 		WITH target AS (
 			SELECT ci.id AS container_id, ci.kind
@@ -83,13 +257,24 @@ const (
 			  AND ci.deleted_at IS NULL
 			  AND ci.kind IN ('series', 'season', 'album')
 		),
-		schemes AS (
-			SELECT unnest(ARRAY['aired', 'dvd', 'absolute', 'custom']::text[]) AS scheme
+		active_schemes AS (
+			SELECT DISTINCT t.container_id, t.kind, s.scheme
+			FROM target t
+			CROSS JOIN LATERAL (
+				SELECT co.scheme
+				FROM catalog_orderings co
+				WHERE co.parent_id = t.container_id
+				UNION
+				SELECT co.scheme
+				FROM catalog_orderings co
+				WHERE t.kind = 'series'
+				  AND co.series_id = t.container_id
+			) s
 		),
 		computed AS (
 			SELECT
 				t.container_id,
-				s.scheme,
+				t.scheme,
 				CASE
 					WHEN t.kind = 'series' THEN (
 						SELECT COUNT(*)::integer
@@ -98,7 +283,7 @@ const (
 						  ON child_ci.id = child_co.item_id
 						 AND child_ci.deleted_at IS NULL
 						 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-						WHERE child_co.scheme = s.scheme
+						WHERE child_co.scheme = t.scheme
 						  AND child_co.series_id = t.container_id
 					) + (
 						SELECT COUNT(*)::integer
@@ -107,7 +292,7 @@ const (
 						  ON child_ci.id = child_co.item_id
 						 AND child_ci.deleted_at IS NULL
 						 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-						WHERE child_co.scheme = s.scheme
+						WHERE child_co.scheme = t.scheme
 						  AND child_co.parent_id = t.container_id
 						  AND (child_co.series_id IS NULL OR child_co.series_id <> t.container_id)
 					)
@@ -118,12 +303,11 @@ const (
 						  ON child_ci.id = child_co.item_id
 						 AND child_ci.deleted_at IS NULL
 						 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-						WHERE child_co.scheme = s.scheme
+						WHERE child_co.scheme = t.scheme
 						  AND child_co.parent_id = t.container_id
 					)
 				END AS leaf_count
-			FROM target t
-			CROSS JOIN schemes s
+			FROM active_schemes t
 		),
 		upserted AS (
 			INSERT INTO catalog_container_counts (container_id, scheme, leaf_count)
@@ -172,13 +356,24 @@ const (
 			WHERE ci.deleted_at IS NULL
 			  AND ci.kind IN ('series', 'season', 'album')
 		),
-		schemes AS (
-			SELECT unnest(ARRAY['aired', 'dvd', 'absolute', 'custom']::text[]) AS scheme
+		active_schemes AS (
+			SELECT DISTINCT t.container_id, t.kind, s.scheme
+			FROM target t
+			CROSS JOIN LATERAL (
+				SELECT co.scheme
+				FROM catalog_orderings co
+				WHERE co.parent_id = t.container_id
+				UNION
+				SELECT co.scheme
+				FROM catalog_orderings co
+				WHERE t.kind = 'series'
+				  AND co.series_id = t.container_id
+			) s
 		),
 		computed AS (
 			SELECT
 				t.container_id,
-				s.scheme,
+				t.scheme,
 				CASE
 					WHEN t.kind = 'series' THEN (
 						SELECT COUNT(*)::integer
@@ -187,7 +382,7 @@ const (
 						  ON child_ci.id = child_co.item_id
 						 AND child_ci.deleted_at IS NULL
 						 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-						WHERE child_co.scheme = s.scheme
+						WHERE child_co.scheme = t.scheme
 						  AND child_co.series_id = t.container_id
 					) + (
 						SELECT COUNT(*)::integer
@@ -196,7 +391,7 @@ const (
 						  ON child_ci.id = child_co.item_id
 						 AND child_ci.deleted_at IS NULL
 						 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-						WHERE child_co.scheme = s.scheme
+						WHERE child_co.scheme = t.scheme
 						  AND child_co.parent_id = t.container_id
 						  AND (child_co.series_id IS NULL OR child_co.series_id <> t.container_id)
 					)
@@ -207,12 +402,11 @@ const (
 						  ON child_ci.id = child_co.item_id
 						 AND child_ci.deleted_at IS NULL
 						 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
-						WHERE child_co.scheme = s.scheme
+						WHERE child_co.scheme = t.scheme
 						  AND child_co.parent_id = t.container_id
 					)
 				END AS leaf_count
-			FROM target t
-			CROSS JOIN schemes s
+			FROM active_schemes t
 		),
 		upserted AS (
 			INSERT INTO catalog_container_counts (container_id, scheme, leaf_count)
@@ -274,7 +468,7 @@ func TouchLibrarySearchUpdatedAtTx(ctx context.Context, tx pgx.Tx, libraryID int
 }
 
 // QueueRefreshVersionSummaries queues a set-based media_versions.(duration_ms,
-// primary_asset_id) refresh for versionIDs onto batch.
+// primary_asset_id) and catalog_items video summary refresh for versionIDs onto batch.
 func QueueRefreshVersionSummaries(batch *pgx.Batch, versionIDs []int64) {
 	if batch == nil {
 		return
@@ -284,10 +478,11 @@ func QueueRefreshVersionSummaries(batch *pgx.Batch, versionIDs []int64) {
 		return
 	}
 	batch.Queue(refreshVersionSummariesSQL, norm)
+	batch.Queue(refreshItemVideoSummariesByVersionIDsSQL, norm)
 }
 
 // QueueRefreshVersionSummariesByAssetIDs queues a set-based media_versions
-// summary refresh for all versions referencing assetIDs via playable_segments.
+// and catalog_items video summary refresh for all versions referencing assetIDs via playable_segments.
 func QueueRefreshVersionSummariesByAssetIDs(batch *pgx.Batch, assetIDs []int64) {
 	if batch == nil {
 		return
@@ -297,10 +492,11 @@ func QueueRefreshVersionSummariesByAssetIDs(batch *pgx.Batch, assetIDs []int64) 
 		return
 	}
 	batch.Queue(refreshVersionSummariesByAssetIDsSQL, norm)
+	batch.Queue(refreshItemVideoSummariesByAssetIDsSQL, norm)
 }
 
 // RefreshVersionSummariesTx recomputes materialized media_versions.(duration_ms,
-// primary_asset_id) for versionIDs inside tx.
+// primary_asset_id) and catalog_items video summaries for versionIDs inside tx.
 func RefreshVersionSummariesTx(ctx context.Context, tx pgx.Tx, versionIDs []int64) error {
 	if tx == nil {
 		return errors.New("pg: nil tx in RefreshVersionSummariesTx")
@@ -312,11 +508,14 @@ func RefreshVersionSummariesTx(ctx context.Context, tx pgx.Tx, versionIDs []int6
 	if _, err := tx.Exec(ctx, refreshVersionSummariesSQL, norm); err != nil {
 		return fmt.Errorf("pg: refresh media_versions summaries: %w", err)
 	}
+	if _, err := tx.Exec(ctx, refreshItemVideoSummariesByVersionIDsSQL, norm); err != nil {
+		return fmt.Errorf("pg: refresh catalog_items video summaries by versions: %w", err)
+	}
 	return nil
 }
 
 // RefreshVersionSummariesByAssetIDsTx recomputes materialized media_versions
-// summaries for all versions linked to assetIDs inside tx.
+// and catalog_items video summaries for all versions linked to assetIDs inside tx.
 func RefreshVersionSummariesByAssetIDsTx(ctx context.Context, tx pgx.Tx, assetIDs []int64) error {
 	if tx == nil {
 		return errors.New("pg: nil tx in RefreshVersionSummariesByAssetIDsTx")
@@ -328,7 +527,39 @@ func RefreshVersionSummariesByAssetIDsTx(ctx context.Context, tx pgx.Tx, assetID
 	if _, err := tx.Exec(ctx, refreshVersionSummariesByAssetIDsSQL, norm); err != nil {
 		return fmt.Errorf("pg: refresh media_versions summaries by assets: %w", err)
 	}
+	if _, err := tx.Exec(ctx, refreshItemVideoSummariesByAssetIDsSQL, norm); err != nil {
+		return fmt.Errorf("pg: refresh catalog_items video summaries by assets: %w", err)
+	}
 	return nil
+}
+
+// RefreshItemVideoSummariesTx recomputes materialized catalog_items.(primary_video_codec,
+// max_video_height, has_hdr) for itemIDs inside tx.
+func RefreshItemVideoSummariesTx(ctx context.Context, tx pgx.Tx, itemIDs []int64) error {
+	if tx == nil {
+		return errors.New("pg: nil tx in RefreshItemVideoSummariesTx")
+	}
+	norm := normalizePositiveIDs(itemIDs)
+	if len(norm) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, refreshItemVideoSummariesSQL, norm); err != nil {
+		return fmt.Errorf("pg: refresh catalog_items video summaries: %w", err)
+	}
+	return nil
+}
+
+// QueueRefreshItemVideoSummaries queues a set-based catalog_items video summary
+// refresh for itemIDs onto batch.
+func QueueRefreshItemVideoSummaries(batch *pgx.Batch, itemIDs []int64) {
+	if batch == nil {
+		return
+	}
+	norm := normalizePositiveIDs(itemIDs)
+	if len(norm) == 0 {
+		return
+	}
+	batch.Queue(refreshItemVideoSummariesSQL, norm)
 }
 
 // QueueRefreshContainerCounts queues a set-based catalog_container_counts
@@ -394,6 +625,14 @@ func RefreshAllMaterializedSummaries(ctx context.Context, pool *pgxpool.Pool) er
 		return fmt.Errorf("pg: list media_versions: %w", err)
 	}
 	if err := RefreshVersionSummariesTx(ctx, tx, versionIDs); err != nil {
+		return err
+	}
+
+	var allItemIDs []int64
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(ARRAY(SELECT id FROM catalog_items ORDER BY id ASC), '{}'::bigint[])`).Scan(&allItemIDs); err != nil {
+		return fmt.Errorf("pg: list catalog_items: %w", err)
+	}
+	if err := RefreshItemVideoSummariesTx(ctx, tx, allItemIDs); err != nil {
 		return err
 	}
 

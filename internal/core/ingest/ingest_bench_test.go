@@ -701,7 +701,6 @@ func BenchmarkPG17IngestLargeScale(b *testing.B) {
 				media_versions,
 				catalog_orderings,
 				catalog_item_external_ids,
-				catalog_metadata,
 				catalog_items,
 				libraries
 			RESTART IDENTITY CASCADE`); err != nil {

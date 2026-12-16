@@ -16,7 +16,6 @@ var (
 )
 
 const searchDocFromJoinsSQL = `
-LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 LEFT JOIN LATERAL (
 	SELECT ARRAY_AGG(DISTINCT e.name) AS entity_names
 	FROM item_entities ie
@@ -32,16 +31,16 @@ const searchDocSelectColsSQL = `
 	ci.title,
 	COALESCE(ci.original_title, ''),
 	COALESCE(ci.parental_rating, 0),
-	COALESCE(cm.genres, '{}'::text[]),
-	COALESCE(cm.tags, '{}'::text[]),
+	ci.genres,
+	ci.tags,
 	COALESCE(ent.entity_names, '{}'::text[])
 `
 
-// Page live items before evaluating metadata and entity projections.
+// Page live items before evaluating entity projections.
 // The library check must precede LIMIT: otherwise a page of deleted libraries
 // could look like the end of the catalog and truncate the cold rebuild.
 const searchDocPageSQL = `WITH page AS MATERIALIZED (
-	SELECT c.id, c.library_id, c.kind, c.title, c.original_title, c.parental_rating
+	SELECT c.id, c.library_id, c.kind, c.title, c.original_title, c.parental_rating, c.genres, c.tags
 	FROM catalog_items c
 	JOIN libraries l ON l.id = c.library_id AND l.deleted_at IS NULL
 	WHERE c.deleted_at IS NULL AND `
@@ -290,10 +289,8 @@ func buildLoadItemSummariesByIDsQuery(access UserAccess, orderedIDs []int64) (st
 	if access.MaxParentalRating != nil {
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", addArg(*access.MaxParentalRating)))
 	}
-	pageMetaJoin := ""
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
-		pageMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
-		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", addArg(blockedTags)))
+		conds = append(conds, blockedTagsNotMatchSQL("ci.tags", addArg(blockedTags)))
 	}
 
 	selectSQL := fmt.Sprintf(`
@@ -302,12 +299,11 @@ func buildLoadItemSummariesByIDsQuery(access UserAccess, orderedIDs []int64) (st
 			FROM unnest(%s::bigint[]) WITH ORDINALITY AS u(id, rn)
 			JOIN catalog_items ci ON ci.id = u.id
 			JOIN libraries l ON l.id = ci.library_id
-			%s
 			WHERE %s
 		),
 		%s
 		%s`,
-		idsArg, pageMetaJoin, strings.Join(conds, " AND "), pageDurationsCTE,
+		idsArg, strings.Join(conds, " AND "), pageDurationsCTE,
 		buildPageItemWithUserTail(userArg, access.UserID > 0),
 	)
 	return selectSQL, args, true

@@ -34,14 +34,14 @@ const itemSummarySelectCols = `ci.id,
 			ci.parental_rating,
 			ci.community_rating,
 			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(ci.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(ci.artwork->>'backdrop', '') AS backdrop_blob_key,
 			COALESCE(dur.duration_ms, 0) AS duration_ms,
 			co.series_id,
 			co.parent_id,
 			co.group_num,
 			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags`
+			ci.tags AS tags`
 
 const (
 	rollupWatchedExprSQL  = `CASE WHEN ci.kind IN ('series', 'season', 'album') AND COALESCE(cic.leaf_count, 0) > 0 THEN COALESCE(ucs.watched_count, 0) >= cic.leaf_count ELSE COALESCE(uis.watched, FALSE) END`
@@ -77,7 +77,6 @@ func buildPageItemWithUserTail(userArg string, includeRollup bool) string {
 		JOIN catalog_items ci ON ci.id = p.id
 		JOIN libraries l ON l.id = ci.library_id
 		LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s%s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC`, watchedExpr, lastPlayedExpr, rollupCols, userArg, rollupJoin)
@@ -109,14 +108,14 @@ func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
 			ci.parental_rating,
 			ci.community_rating,
 			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(ci.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(ci.artwork->>'backdrop', '') AS backdrop_blob_key,
 			COALESCE(dur.duration_ms, 0) AS duration_ms,
 			co.series_id,
 			co.parent_id,
 			co.group_num,
 			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags,
+			COALESCE(ci.tags, '{}'::text[]) AS tags,
 			%s,
 			COALESCE(uis.position_ms, 0),
 			COALESCE(uis.play_count, 0),
@@ -128,7 +127,6 @@ func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
 		LEFT JOIN catalog_items ci ON ci.id = p.id
 		LEFT JOIN libraries l ON l.id = ci.library_id
 		LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s%s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC NULLS LAST`, watchedExpr, lastPlayedExpr, rollupCols, userArg, rollupJoin)
@@ -199,17 +197,15 @@ func (r *PGRepository) ListLibraries(ctx context.Context) ([]LibraryView, error)
 func buildCountItemsByKindQuery(access UserAccess, libraryIDs []int64) (string, []any) {
 	args := []any{libraryIDs}
 	conds := []string{"ci.library_id = ANY($1::bigint[])", "ci.deleted_at IS NULL"}
-	metaJoin := ""
 	if access.MaxParentalRating != nil {
 		args = append(args, *access.MaxParentalRating)
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= $%d)", len(args)))
 	}
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
-		metaJoin = " LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
 		args = append(args, blockedTags)
-		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", fmt.Sprintf("$%d", len(args))))
+		conds = append(conds, blockedTagsNotMatchSQL("ci.tags", fmt.Sprintf("$%d", len(args))))
 	}
-	q := fmt.Sprintf("SELECT ci.kind, COUNT(*)::int FROM catalog_items ci%s WHERE %s GROUP BY ci.kind", metaJoin, strings.Join(conds, " AND "))
+	q := fmt.Sprintf("SELECT ci.kind, COUNT(*)::int FROM catalog_items ci WHERE %s GROUP BY ci.kind", strings.Join(conds, " AND "))
 	return q, args
 }
 
@@ -299,24 +295,22 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 			ci.parental_rating,
 			ci.community_rating,
 			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(ci.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(ci.artwork->>'backdrop', '') AS backdrop_blob_key,
 			co.series_id,
 			co.parent_id,
 			co.group_num,
 			co.item_num,
-			COALESCE(cm.tags, '{}'::text[])`
+			ci.tags`
 	const displayQ = `,
-			COALESCE(cm.overview, ''), COALESCE(cm.tagline, ''),
-			COALESCE(cm.genres, '{}'::text[]), COALESCE(cm.studio_names, '{}'::text[]),
-			COALESCE(cm.external_ids, '{}'::jsonb), COALESCE(cm.ratings, '{}'::jsonb)`
+			ci.overview, ci.tagline,
+			ci.genres, ci.studio_names,
+			ci.external_ids, ci.ratings`
 	const itemFrom = `
 		FROM catalog_items ci
 		JOIN libraries l ON l.id = ci.library_id
 		LEFT JOIN catalog_orderings co
 			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm
-			ON cm.item_id = ci.id
 		WHERE ci.id = ANY($1::bigint[]) AND ci.deleted_at IS NULL AND l.deleted_at IS NULL
 	`
 
@@ -1059,6 +1053,7 @@ func applyScannedItemFields(
 ) {
 	it.Kind = ItemKind(kind)
 	it.AddedAtUnix = addedAt.UTC().UnixMilli()
+	it.addedAtExact = addedAt.UTC()
 	if releaseYear != nil {
 		it.ReleaseYear = *releaseYear
 	}
@@ -1070,6 +1065,7 @@ func applyScannedItemFields(
 	}
 	if communityRating != nil {
 		it.CommunityRating = *communityRating
+		it.hasCommunityRating = true
 	}
 	if seriesID != nil {
 		it.SeriesID = *seriesID

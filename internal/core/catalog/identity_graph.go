@@ -414,9 +414,12 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		affectedContainers = append(affectedContainers, targetItemID)
 	}
 
-	// 9. Delete merged source catalog_items (cascades obsolete metadata, orderings, and old playstates).
+	// 9. Delete merged source catalog_items (cascades obsolete orderings and old playstates).
 	if _, err := tx.Exec(ctx, `DELETE FROM catalog_items WHERE id = ANY($1::bigint[])`, dedupSources); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: delete merged source items: %w", err)
+	}
+	if err := pg.RefreshItemVideoSummariesTx(ctx, tx, []int64{targetItemID}); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: refresh target video summary on merge: %w", err)
 	}
 
 	// 10. Refresh Go-maintained sparse user_container_state rollups for all surviving
@@ -541,11 +544,21 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO catalog_items (
 			library_id, kind, canonical_key, title, sort_title,
-			original_title, release_year, premiere_date, parental_rating, community_rating
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			original_title, release_year, premiere_date, parental_rating, community_rating,
+			format_version, overview, tagline, studio_names, genres, tags,
+			external_ids, ratings, artwork, extra, locked_fields, metadata_updated_at
+		)
+		SELECT
+			$1, $2, $3, $4, $5,
+			$6, $7, $8, $9, $10,
+			src.format_version, src.overview, src.tagline, src.studio_names, src.genres, src.tags,
+			src.external_ids, src.ratings, src.artwork, src.extra, src.locked_fields, now()
+		FROM catalog_items src
+		WHERE src.id = $11
 		RETURNING id`,
-		libraryID, kind, canonicalKey, title, sortTitle,
+		libraryID, kind, canonicalKey, title, strings.TrimSpace(sortTitle),
 		originalTitle, releaseYear, premiereDate, parentalRating, communityRating,
+		sourceItemID,
 	).Scan(&newItemID); err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: insert split item: %w", err)
 	}
@@ -562,22 +575,7 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 		return SplitResult{}, fmt.Errorf("catalog: copy split orderings: %w", err)
 	}
 
-	// Copy catalog_metadata, item_entities, and catalog_item_external_ids so split items are never blank.
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO catalog_metadata (
-			item_id, format_version, overview, tagline, studio_names, genres, tags,
-			external_ids, ratings, artwork, extra, locked_fields, updated_at
-		)
-		SELECT
-			$1, format_version, overview, tagline, studio_names, genres, tags,
-			external_ids, ratings, artwork, extra, locked_fields, now()
-		FROM catalog_metadata
-		WHERE item_id = $2
-		ON CONFLICT (item_id) DO NOTHING`,
-		newItemID, sourceItemID,
-	); err != nil {
-		return SplitResult{}, fmt.Errorf("catalog: copy split metadata: %w", err)
-	}
+	// Copy item_entities and catalog_item_external_ids so split items are never blank.
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO item_entities (item_id, entity_id, role, character_name, sort_order)
 		SELECT $1, entity_id, role, character_name, sort_order
@@ -627,6 +625,9 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 		if _, err := tx.Exec(ctx, `UPDATE media_versions SET is_default = TRUE WHERE id = $1`, fallbackDefaultID); err != nil {
 			return SplitResult{}, fmt.Errorf("catalog: restore source default version: %w", err)
 		}
+	}
+	if err := pg.RefreshItemVideoSummariesTx(ctx, tx, []int64{sourceItemID, newItemID}); err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: refresh video summaries on split: %w", err)
 	}
 
 	// Losslessly copy user_item_state onto the new item and collect exact affected user IDs.
@@ -949,11 +950,11 @@ type rawCatalogMetadata struct {
 func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, allIDs []int64) error {
 	rows, err := tx.Query(ctx, `
 		SELECT
-			item_id, format_version, overview, tagline, studio_names, genres, tags,
+			id, format_version, overview, tagline, studio_names, genres, tags,
 			external_ids, ratings, artwork, extra, locked_fields
-		FROM catalog_metadata
-		WHERE item_id = ANY($1::bigint[])
-		ORDER BY item_id ASC
+		FROM catalog_items
+		WHERE id = ANY($1::bigint[])
+		ORDER BY id ASC
 		FOR UPDATE`, allIDs)
 	if err != nil {
 		return fmt.Errorf("catalog: load merge metadata: %w", err)
@@ -1049,32 +1050,27 @@ func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, 
 	extraBytes := marshalJSONObject(merged.extra)
 
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO catalog_metadata (
-			item_id, format_version, overview, tagline, studio_names, genres, tags,
-			external_ids, ratings, artwork, extra, locked_fields, updated_at
-		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7,
-			$8::jsonb, $9::jsonb, $10::jsonb, $11::jsonb, $12, now()
-		)
-		ON CONFLICT (item_id) DO UPDATE SET
-			format_version = EXCLUDED.format_version,
-			overview       = EXCLUDED.overview,
-			tagline        = EXCLUDED.tagline,
-			studio_names   = EXCLUDED.studio_names,
-			genres         = EXCLUDED.genres,
-			tags           = EXCLUDED.tags,
-			external_ids   = EXCLUDED.external_ids,
-			ratings        = EXCLUDED.ratings,
-			artwork        = EXCLUDED.artwork,
-			extra          = EXCLUDED.extra,
-			locked_fields  = EXCLUDED.locked_fields,
-			updated_at     = now()`,
+		UPDATE catalog_items
+		SET format_version      = $2,
+		    overview            = $3,
+		    tagline             = $4,
+		    studio_names        = $5,
+		    genres              = $6,
+		    tags                = $7,
+		    external_ids        = $8::jsonb,
+		    ratings             = $9::jsonb,
+		    artwork             = $10::jsonb,
+		    extra               = $11::jsonb,
+		    locked_fields       = $12,
+		    metadata_updated_at = now(),
+		    updated_at          = now()
+		WHERE id = $1`,
 		targetItemID, merged.formatVersion, merged.overview, merged.tagline,
 		nonNilStrings(merged.studioNames), pg.NormalizeLowerTags(merged.genres), pg.NormalizeLowerTags(merged.tags),
 		string(extBytes), string(ratingsBytes), string(artworkBytes), string(extraBytes),
 		nonNilStrings(merged.lockedFields),
 	); err != nil {
-		return fmt.Errorf("catalog: upsert merged metadata: %w", err)
+		return fmt.Errorf("catalog: update merged metadata: %w", err)
 	}
 	return nil
 }

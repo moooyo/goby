@@ -44,7 +44,7 @@ func (r *PGRepository) ListEntities(ctx context.Context, access UserAccess, kind
 	if err = r.ensurePool(); err != nil {
 		return nil, 0, err
 	}
-	conds, args, metaJoin := []string{"ci.deleted_at IS NULL"}, []any{}, ""
+	conds, args := []string{"ci.deleted_at IS NULL"}, []any{}
 	arg := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
 	if nk := strings.ToLower(strings.TrimSpace(kind)); nk != "" {
 		conds = append(conds, "e.kind = "+arg(nk))
@@ -56,9 +56,9 @@ func (r *PGRepository) ListEntities(ctx context.Context, access UserAccess, kind
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", arg(*access.MaxParentalRating)))
 	}
 	if bt := normalizeBlockedTagsLower(access.BlockedTags); len(bt) > 0 {
-		metaJoin, conds = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id", append(conds, blockedTagsNotMatchSQL("cm.tags", arg(bt)))
+		conds = append(conds, blockedTagsNotMatchSQL("ci.tags", arg(bt)))
 	}
-	rows, err := r.pool.Query(ctx, fmt.Sprintf(`WITH m AS (SELECT e.id, e.kind, e.name, COALESCE(e.image_blob_key,'') img, COUNT(DISTINCT ie.item_id)::int cnt FROM entities e JOIN item_entities ie ON ie.entity_id = e.id JOIN catalog_items ci ON ci.id = ie.item_id %s WHERE %s GROUP BY e.id, e.kind, e.name, e.image_blob_key), c AS (SELECT COUNT(*)::int tot FROM m), p AS (SELECT id, kind, name, img, cnt FROM m ORDER BY lower(name), id LIMIT COALESCE(NULLIF(%s,0),100) OFFSET %s) SELECT c.tot, COALESCE(p.id,0), COALESCE(p.kind,''), COALESCE(p.name,''), COALESCE(p.img,''), COALESCE(p.cnt,0) FROM c LEFT JOIN p ON TRUE ORDER BY lower(p.name) ASC NULLS LAST, p.id ASC NULLS LAST`, metaJoin, strings.Join(conds, " AND "), arg(max(limit, 0)), arg(max(offset, 0))), args...)
+	rows, err := r.pool.Query(ctx, fmt.Sprintf(`WITH m AS (SELECT e.id, e.kind, e.name, COALESCE(e.image_blob_key,'') img, COUNT(DISTINCT ie.item_id)::int cnt FROM entities e JOIN item_entities ie ON ie.entity_id = e.id JOIN catalog_items ci ON ci.id = ie.item_id WHERE %s GROUP BY e.id, e.kind, e.name, e.image_blob_key), c AS (SELECT COUNT(*)::int tot FROM m), p AS (SELECT id, kind, name, img, cnt FROM m ORDER BY lower(name), id LIMIT COALESCE(NULLIF(%s,0),100) OFFSET %s) SELECT c.tot, COALESCE(p.id,0), COALESCE(p.kind,''), COALESCE(p.name,''), COALESCE(p.img,''), COALESCE(p.cnt,0) FROM c LEFT JOIN p ON TRUE ORDER BY lower(p.name) ASC NULLS LAST, p.id ASC NULLS LAST`, strings.Join(conds, " AND "), arg(max(limit, 0)), arg(max(offset, 0))), args...)
 	if err != nil {
 		return nil, 0, err
 	}

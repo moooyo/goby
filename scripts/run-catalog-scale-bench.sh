@@ -165,14 +165,11 @@ SELECT
 FROM (SELECT id FROM libraries ORDER BY id LIMIT 1) AS lib
 CROSS JOIN generate_series(1, :item_count) AS g;
 
-INSERT INTO catalog_metadata (item_id, overview, genres, tags)
-SELECT
-  ci.id,
-  'Synthetic scale benchmark movie #' || ci.id,
-  ARRAY[CASE (ci.id % 4) WHEN 0 THEN 'Sci-Fi' WHEN 1 THEN 'Drama' WHEN 2 THEN 'Action' ELSE 'Thriller' END],
-  ARRAY['bench', 'hd']
-FROM catalog_items ci
-ON CONFLICT (item_id) DO NOTHING;
+UPDATE catalog_items ci
+SET overview = 'Synthetic scale benchmark movie #' || ci.id,
+    genres = ARRAY[CASE (ci.id % 4) WHEN 0 THEN 'sci-fi' WHEN 1 THEN 'drama' WHEN 2 THEN 'action' ELSE 'thriller' END],
+    tags = ARRAY['bench', 'hd'],
+    metadata_updated_at = NOW();
 
 -- W5 uses admitted viewing instances. Seed only the synthetic metadata needed
 -- to negotiate those plans; no source bytes are read during this workload.

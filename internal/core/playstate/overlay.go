@@ -274,9 +274,9 @@ func (o *liveOverlay) applyState(userID, itemID int64, state OverlayState) {
 	}
 }
 
-func (o *liveOverlay) applyProgress(userID, itemID, positionMS, lastPlayedUnix int64) {
+func (o *liveOverlay) applyProgress(userID, itemID, positionMS, lastPlayedUnix int64) bool {
 	if o == nil || userID == 0 || itemID <= 0 {
-		return
+		return false
 	}
 	now := o.now()
 	shardIdx := overlayShardIndex(userID)
@@ -286,13 +286,17 @@ func (o *liveOverlay) applyProgress(userID, itemID, positionMS, lastPlayedUnix i
 	o.pruneExpiredLocked(u, now)
 
 	expiresAt := now.Add(o.entryTTL())
+	transition := false
 	if existing, ok := u.deltas[itemID]; ok {
 		if lastPlayedUnix > 0 && existing.entry.State.LastPlayedUnix > lastPlayedUnix {
 			sh.mu.Unlock()
 			if overflow {
 				o.evictGlobalOverflow(shardIdx)
 			}
-			return
+			return false
+		}
+		if (existing.entry.State.PositionMS == 0) != (positionMS == 0) {
+			transition = true
 		}
 		existing.entry.State.PositionMS = positionMS
 		if lastPlayedUnix > 0 || existing.entry.State.LastPlayedUnix == 0 {
@@ -301,6 +305,7 @@ func (o *liveOverlay) applyProgress(userID, itemID, positionMS, lastPlayedUnix i
 		existing.expiresAt = expiresAt
 		u.deltas[itemID] = existing
 	} else {
+		transition = true
 		u.deltas[itemID] = overlayDelta{
 			entry: OverlayEntry{
 				State: OverlayState{
@@ -317,6 +322,7 @@ func (o *liveOverlay) applyProgress(userID, itemID, positionMS, lastPlayedUnix i
 	if overflow {
 		o.evictGlobalOverflow(shardIdx)
 	}
+	return transition
 }
 
 func (o *liveOverlay) hasUser(userID int64) bool {

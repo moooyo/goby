@@ -119,9 +119,11 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		ids[i] = id
 
 		if _, err := pool.Exec(ctx, `
-			INSERT INTO catalog_metadata (item_id, genres, tags) VALUES ($1, $2, $3)
-		`, id, s.genres, s.tags); err != nil {
-			t.Fatalf("insert metadata %s: %v", s.key, err)
+			UPDATE catalog_items
+			SET genres = $2, tags = $3, primary_video_codec = lower($4), max_video_height = $5, metadata_updated_at = now()
+			WHERE id = $1
+		`, id, s.genres, s.tags, s.codec, s.height); err != nil {
+			t.Fatalf("update metadata %s: %v", s.key, err)
 		}
 
 		var verID, assetID int64
@@ -582,24 +584,18 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 				(5.0 + (g % 50) * 0.1)::real AS rating,
 				CASE WHEN g % 10 = 0 THEN 18 ELSE 12 END::smallint AS pr
 			FROM generate_series(1, $2) AS g
-		),
-		ins_items AS (
-			INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year, community_rating, parental_rating, added_at)
-			SELECT $1, 'movie', 'scale:' || g, title, sort_title, yr, rating, pr, now() - (g || ' seconds')::interval
-			FROM gen
-			RETURNING id, canonical_key
 		)
-		INSERT INTO catalog_metadata (item_id, genres, tags)
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year, community_rating, parental_rating, added_at, genres, tags)
 		SELECT
-			i.id,
-			CASE (substring(i.canonical_key FROM 7)::int % 4)
+			$1, 'movie', 'scale:' || g, title, sort_title, yr, rating, pr, now() - (g || ' seconds')::interval,
+			CASE (g % 4)
 				WHEN 0 THEN ARRAY['sci-fi', 'action']
 				WHEN 1 THEN ARRAY['drama', 'thriller']
 				WHEN 2 THEN ARRAY['animation', 'sci-fi']
 				ELSE ARRAY['comedy', 'family']
 			END,
-			CASE WHEN substring(i.canonical_key FROM 7)::int % 10 = 0 THEN ARRAY['nsfw', 'vip'] ELSE ARRAY['hd'] END
-		FROM ins_items i
+			CASE WHEN g % 10 = 0 THEN ARRAY['nsfw', 'vip'] ELSE ARRAY['hd'] END
+		FROM gen
 	`, libID, totalItems); err != nil {
 		t.Fatalf("seed 10k items: %v", err)
 	}
@@ -880,7 +876,7 @@ func TestPG17SearchProjectionPageBoundaries(t *testing.T) {
 			(1,'movie','hidden','Hidden','hidden',0),(2,'movie','first','First','first',13),
 			(3,'movie','other','Other','other',0),(2,'movie','deleted','Deleted','deleted',0),(2,'movie','last','Last','last',0);
 		UPDATE catalog_items SET deleted_at=now() WHERE id=4;
-		INSERT INTO catalog_metadata(item_id,genres,tags) VALUES (2, ARRAY['sci-fi'], ARRAY['imax']);
+		UPDATE catalog_items SET genres=ARRAY['sci-fi'], tags=ARRAY['imax'] WHERE id=2;
 		INSERT INTO entities(kind,name,norm_name) VALUES ('person','Denis Villeneuve','denis villeneuve');
 		INSERT INTO item_entities(item_id,entity_id,role) VALUES (2,1,'director');`)
 	if err != nil {

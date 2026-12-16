@@ -537,9 +537,9 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 			if title == "" {
 				title = it.CanonicalKey
 			}
-			sortTitle := it.SortTitle
+			sortTitle := strings.TrimSpace(it.SortTitle)
 			if sortTitle == "" {
-				sortTitle = makeSortTitle(title)
+				sortTitle = strings.TrimSpace(makeSortTitle(title))
 			}
 			kinds[i] = normalizeCatalogKind(it.Kind)
 			canonicalKeys[i] = it.CanonicalKey
@@ -669,14 +669,14 @@ func queueBulkItemExternalIDs(pgBatch *pgx.Batch, extByItem map[int64]map[string
 	for start := 0; start < len(metaItemIDs); start += maxBulkUnnestRows {
 		end := min(start+maxBulkUnnestRows, len(metaItemIDs))
 		pgBatch.Queue(`
-			INSERT INTO catalog_metadata (item_id, external_ids, updated_at)
-			SELECT iid, ext::jsonb, now()
+			UPDATE catalog_items ci
+			SET external_ids        = COALESCE(ci.external_ids, '{}'::jsonb) || u.ext::jsonb,
+			    metadata_updated_at = now(),
+			    updated_at          = now()
 			FROM unnest($1::bigint[], $2::text[]) AS u(iid, ext)
-			ON CONFLICT (item_id) DO UPDATE SET
-				external_ids = COALESCE(catalog_metadata.external_ids, '{}'::jsonb) || EXCLUDED.external_ids,
-				updated_at   = now()
-			WHERE COALESCE(catalog_metadata.external_ids, '{}'::jsonb)
-				IS DISTINCT FROM (COALESCE(catalog_metadata.external_ids, '{}'::jsonb) || EXCLUDED.external_ids)`,
+			WHERE ci.id = u.iid
+			  AND COALESCE(ci.external_ids, '{}'::jsonb)
+				IS DISTINCT FROM (COALESCE(ci.external_ids, '{}'::jsonb) || u.ext::jsonb)`,
 			metaItemIDs[start:end], metaJSONs[start:end],
 		)
 	}

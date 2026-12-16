@@ -147,6 +147,7 @@ export interface ItemPageResponse {
   total: number;
   offset: number;
   limit: number;
+  next_cursor?: string;
 }
 
 export interface ItemListResponse {
@@ -697,6 +698,10 @@ export interface V1Operations {
       desc?: boolean;
       offset?: number;
       limit?: number;
+      cursor?: string;
+      after_sort_key?: string;
+      after_id?: number;
+      skip_total?: boolean;
       genre?: string | string[];
       tag?: string | string[];
       year?: number | number[];

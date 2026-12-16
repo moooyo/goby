@@ -202,9 +202,9 @@ func resolveCatalogItemTitle(rawTitle, fallbackTitle, key, rawSort string) (stri
 	if title == "" {
 		title = key
 	}
-	sortTitle := rawSort
+	sortTitle := strings.TrimSpace(rawSort)
 	if sortTitle == "" {
-		sortTitle = makeSortTitle(title)
+		sortTitle = strings.TrimSpace(makeSortTitle(title))
 	}
 	return title, sortTitle
 }

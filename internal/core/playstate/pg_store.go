@@ -129,7 +129,18 @@ const (
 				WHEN EXCLUDED.active_playback_id > 0 AND user_item_state.last_playback_id = EXCLUDED.active_playback_id
 				THEN user_item_state.last_played_at
 				WHEN EXCLUDED.last_played_at IS NULL THEN user_item_state.last_played_at
-				ELSE GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at)
+				WHEN user_item_state.last_played_at IS NULL
+				  OR (
+					EXCLUDED.active_playback_id > 0
+					AND user_item_state.active_playback_id IS DISTINCT FROM EXCLUDED.active_playback_id
+					AND (
+						user_item_state.active_playback_id = 0
+						OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now())
+					)
+				  )
+				  OR EXCLUDED.last_played_at - user_item_state.last_played_at >= interval '5 minutes'
+				THEN GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at)
+				ELSE user_item_state.last_played_at
 			END,
 			position_updated_at = CASE
 				WHEN EXCLUDED.active_playback_id > 0 AND user_item_state.last_playback_id = EXCLUDED.active_playback_id
@@ -171,7 +182,10 @@ const (
 			)
 			OR (
 				EXCLUDED.last_played_at IS NOT NULL
-				AND (user_item_state.last_played_at IS NULL OR EXCLUDED.last_played_at > user_item_state.last_played_at)
+				AND (
+					user_item_state.last_played_at IS NULL
+					OR EXCLUDED.last_played_at - user_item_state.last_played_at >= interval '5 minutes'
+				)
 			)
 			OR (
 				EXCLUDED.position_updated_at IS NOT NULL

@@ -54,9 +54,13 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
 	}
 
+	customPool := pools.Background
+	if customPool == nil {
+		customPool = pools.Foreground
+	}
 	customBlobs, derivedBlobs, err := blob.BuildStores(blob.StoreConfig{
 		BlobDir: cfg.BlobDir,
-	}, pools.Foreground)
+	}, customPool)
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: %w", err)
 	}

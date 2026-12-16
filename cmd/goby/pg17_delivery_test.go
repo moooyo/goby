@@ -51,8 +51,7 @@ func TestPG17DeliveryPointAndBatchParity(t *testing.T) {
 	// Add a default edition sharing an asset with another version. Its
 	// explicit part order overrides physical ownership and duplicate parts.
 	if _, err := pool.Exec(ctx, `
-		UPDATE catalog_items SET parental_rating=15 WHERE id=2;
-		INSERT INTO catalog_metadata(item_id,tags) VALUES (2,ARRAY['Restricted']);
+		UPDATE catalog_items SET parental_rating=15, tags=ARRAY['Restricted'] WHERE id=2;
 		INSERT INTO media_assets(id,library_id,rel_path,file_size,mtime_ns,status)
 		VALUES (24,1,'fourth.mp4',321,4,'missing');
 		INSERT INTO media_versions(id,item_id,label,is_default,duration_ms,primary_asset_id) VALUES (12,2,'alternate',true,2000,22);
@@ -102,7 +101,7 @@ func TestPG17DeliveryPointAndBatchParity(t *testing.T) {
 	if _, err := resolver.ResolveDirectMeta(ctx, 24); !errors.Is(err, media.ErrAssetNotFound) {
 		t.Fatalf("missing asset %v", err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE media_assets SET media_revision=2,rel_path='updated.mkv' WHERE id=22; UPDATE catalog_metadata SET tags=ARRAY['New'] WHERE item_id=2`); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE media_assets SET media_revision=2,rel_path='updated.mkv' WHERE id=22; UPDATE catalog_items SET tags=ARRAY['New'] WHERE id=2`); err != nil {
 		t.Fatal(err)
 	}
 	resolver.InvalidateAsset(22)
