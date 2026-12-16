@@ -249,7 +249,6 @@ type Config struct {
 	BlockCacheMaxBytes              int64 // total unified BlockReadAheadCache SLRU budget (default 128 MiB)
 	BlockCacheMaxInFlightBytes      int64 // max concurrent in-flight origin read bytes (default 32 MiB)
 	BlockCacheMaxForegroundRequests int   // max concurrent foreground origin storage requests (default 16)
-	MediaInFlightMaxBytes           int64 // unused; retained for config struct compatibility
 	GridDurationMS                  int64
 	Now                             func() time.Time
 }

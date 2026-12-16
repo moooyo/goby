@@ -555,7 +555,6 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 	b.mediaPlane, err = mediaplane.NewService(mediaplane.Config{
 		BlockCacheMaxInFlightBytes:      int64(b.cfg.OriginInFlightMB) << 20,
 		BlockCacheMaxForegroundRequests: b.cfg.OriginRequests,
-		MediaInFlightMaxBytes:           int64(b.cfg.RemuxInFlightMB) << 20,
 		MaxDownloadsPerUser:             b.cfg.MaxDownloadsPerUser,
 		MaxBandwidthBytesPerSec:         int64(b.cfg.MaxBandwidthMBps) << 20,
 		Diagnostics:                     b.diagnostics,
@@ -809,21 +808,17 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 	}
 
 	b.apiV1 = apiv1.NewHandler(apiv1.Config{
-		NodeID:                    b.cfg.NodeID,
-		Identity:                  b.identity,
-		LoginRateLimiter:          loginLimiter,
-		Catalog:                   b.catalog,
-		Collections:               b.collections,
-		Playstate:                 b.playstate,
-		MediaPlane:                b.mediaPlane,
-		PlaybackFacade:            sharedFacade,
-		Curator:                   mediaCurator,
-		Diagnostics:               b.diagnostics,
-		ReleaseSession:            b.scheduler.ReleaseSession,
-		ReleaseSessionIntent:      b.scheduler.ReleaseSessionIntent,
-		ServerVideoCodecsProvider: b.codecProvider.Codecs,
-		GridDurationMS:            b.cfg.TranscodeGridMS,
-		Now:                       b.nowFn,
+		NodeID:           b.cfg.NodeID,
+		Identity:         b.identity,
+		LoginRateLimiter: loginLimiter,
+		Catalog:          b.catalog,
+		Collections:      b.collections,
+		Playstate:        b.playstate,
+		MediaPlane:       b.mediaPlane,
+		PlaybackFacade:   sharedFacade,
+		Curator:          mediaCurator,
+		GridDurationMS:   b.cfg.TranscodeGridMS,
+		Now:              b.nowFn,
 	})
 	b.lc.AddCloser("api_v1", func(context.Context) error { return b.apiV1.Close() })
 	b.apiSink.Store(b.apiV1)
@@ -878,21 +873,19 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 	var embyHandler http.Handler
 	if b.cfg.EnableEmby {
 		embyAdapter := emby.NewAdapter(emby.Config{
-			ServerName:                "Goby",
-			ListenAddr:                b.cfg.ListenAddr,
-			ServerVideoCodecsProvider: b.codecProvider.Codecs,
-			GridDurationMS:            b.cfg.TranscodeGridMS,
-			TrustedProxies:            b.cfg.TrustedProxies,
-			Identity:                  b.identity,
-			LoginRateLimiter:          loginLimiter,
-			Catalog:                   b.catalog,
-			Collections:               b.collections,
-			Playstate:                 b.playstate,
-			MediaPlane:                b.mediaPlane,
-			PlaybackFacade:            sharedFacade,
-			Diagnostics:               b.diagnostics,
-			ReleaseSession:            b.scheduler.ReleaseSession,
-			Now:                       b.nowFn,
+			ServerName:       "Goby",
+			ListenAddr:       b.cfg.ListenAddr,
+			TrustedProxies:   b.cfg.TrustedProxies,
+			Identity:         b.identity,
+			LoginRateLimiter: loginLimiter,
+			Catalog:          b.catalog,
+			Collections:      b.collections,
+			Playstate:        b.playstate,
+			MediaPlane:       b.mediaPlane,
+			PlaybackFacade:   sharedFacade,
+			Diagnostics:      b.diagnostics,
+			ReleaseSession:   b.scheduler.ReleaseSession,
+			Now:              b.nowFn,
 		})
 		embyHandler = embyAdapter.Handler()
 		b.lc.Add("emby", embyAdapter.Start, func(context.Context) error { return embyAdapter.Close() })

@@ -380,11 +380,11 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	if err != nil || !strings.Contains(string(rawSub), "BurnTest") {
 		t.Fatalf("expected materialized subtitle file content, err=%v raw=%q", err, string(rawSub))
 	}
-	if len(got2.WindowSpec.BurnSubtitleData) == 0 || got2.WindowSpec.BurnSubtitleExt != ".ass" || !strings.Contains(string(got2.WindowSpec.BurnSubtitleData), "BurnTest") {
-		t.Fatalf("expected inline BurnSubtitleData (.ass) for remote-safe burn-in, got ext=%q len=%d", got2.WindowSpec.BurnSubtitleExt, len(got2.WindowSpec.BurnSubtitleData))
+	if len(got2.WindowSpec.BurnSubtitleData) != 0 || got2.WindowSpec.BurnSubtitleExt != "" {
+		t.Fatalf("expected materialized BurnSubtitlePath to avoid redundant inline BurnSubtitleData copy, got ext=%q len=%d", got2.WindowSpec.BurnSubtitleExt, len(got2.WindowSpec.BurnSubtitleData))
 	}
 	if got2.OpenRemoteRangeURL == nil {
-		t.Fatal("expected remote-safe inline burn-in to preserve OpenRemoteRangeURL")
+		t.Fatal("expected local burn-in path to preserve OpenRemoteRangeURL")
 	}
 
 	// 3. Interlaced + PreserveHDR (10-bit HDR10 with ToneMapSDR=false) + Bitmap PGS burn-in.
