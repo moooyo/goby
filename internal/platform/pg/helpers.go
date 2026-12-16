@@ -19,21 +19,14 @@ const (
 			agg AS (
 				SELECT
 					t.version_id,
-					COALESCE((
-						SELECT SUM(CASE WHEN ps.end_ms > ps.start_ms THEN ps.end_ms - ps.start_ms ELSE ma.duration_ms END)::bigint
-						FROM playable_segments ps
-						JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
-						WHERE ps.version_id = t.version_id
-					), 0::bigint) AS duration_ms,
-					(
-						SELECT ps.asset_id
-						FROM playable_segments ps
-						JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
-						WHERE ps.version_id = t.version_id
-						ORDER BY ps.part_index ASC, ps.asset_id ASC
-						LIMIT 1
-					) AS primary_asset_id
+					COALESCE(SUM(CASE WHEN ps.end_ms > ps.start_ms THEN ps.end_ms - ps.start_ms ELSE ma.duration_ms END), 0)::bigint AS duration_ms,
+					(ARRAY_AGG(ps.asset_id ORDER BY ps.part_index ASC, ps.asset_id ASC) FILTER (WHERE ma.id IS NOT NULL))[1] AS primary_asset_id
 				FROM target t
+				LEFT JOIN (
+					playable_segments ps
+					JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
+				) ON ps.version_id = t.version_id
+				GROUP BY t.version_id
 			)
 			UPDATE media_versions mv
 			SET duration_ms = agg.duration_ms,
