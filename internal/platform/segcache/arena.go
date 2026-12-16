@@ -534,19 +534,28 @@ func (h *SegmentHandle) ReadAt(p []byte, off int64) (int, error) {
 		return 0, io.EOF
 	}
 	rem := h.length - off
-	if int64(len(p)) > rem {
+	shortRead := int64(len(p)) > rem
+	if shortRead {
 		p = p[:rem]
 	}
-	if h.data != nil {
-		return copy(p, h.data[off:]), nil
+	var (
+		n   int
+		err error
+	)
+	switch {
+	case h.data != nil:
+		n = copy(p, h.data[off:])
+	case h.arena != nil:
+		n, err = h.arena.ReadAt(p, h.offset+off)
+	case h.file != nil:
+		n, err = h.file.ReadAt(p, h.offset+off)
+	default:
+		return 0, io.EOF
 	}
-	if h.arena != nil {
-		return h.arena.ReadAt(p, h.offset+off)
+	if err == nil && shortRead {
+		return n, io.EOF
 	}
-	if h.file != nil {
-		return h.file.ReadAt(p, h.offset+off)
-	}
-	return 0, io.EOF
+	return n, err
 }
 
 // Bytes returns the segment bytes as a slice (zero-copy when already in RAM,

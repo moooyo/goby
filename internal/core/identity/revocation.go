@@ -228,26 +228,48 @@ func (c *RevocationCache) applyUserAuthStateOverflow(st UserAuthState) bool {
 	if st.UserID > 0 && st.UserID < maxDenseUserID {
 		ch := c.ensureUserChunk(int(uint64(st.UserID) >> userChunkShift))
 		slot = &ch.slots[uint64(st.UserID)&userChunkMask]
+	}
+
+	_, existedBefore := c.overflowMap[st.UserID]
+	if slot != nil {
 		for {
 			cur := slot.Load()
 			if cur == overflowSentinel {
 				break
 			}
+			base, hasBase := c.overflowMap[st.UserID]
 			if cur != 0 {
 				// Migrate existing dense state before installing overflow sentinel.
 				existing := unpackUserAuthState(st.UserID, cur)
-				if prev, ok := c.overflowMap[st.UserID]; ok {
-					merged, _ := mergeUserAuthState(prev, existing)
-					c.overflowMap[st.UserID] = merged
+				if hasBase {
+					base, _ = mergeUserAuthState(base, existing)
 				} else {
-					c.overflowMap[st.UserID] = existing
+					base = existing
+					hasBase = true
 				}
+			}
+			var next UserAuthState
+			if hasBase {
+				next, _ = mergeUserAuthState(base, st)
+			} else {
+				next = st
+			}
+			// Publish overflowSnap and overflowCount BEFORE installing overflowSentinel
+			// into the dense slot so concurrent lock-free readers never observe the
+			// sentinel before the migrated state is visible in overflowSnap.
+			c.overflowMap[st.UserID] = next
+			cloned := maps.Clone(c.overflowMap)
+			c.overflowSnap.Store(&cloned)
+			if !existedBefore {
+				c.overflowCount.Add(1)
+				existedBefore = true
 			}
 			if slot.CompareAndSwap(cur, overflowSentinel) {
 				if cur == 0 {
 					c.adjustCounts(1, 0)
 				}
-				break
+				c.overflowMu.Unlock()
+				return next.Disabled
 			}
 		}
 	}
@@ -261,10 +283,6 @@ func (c *RevocationCache) applyUserAuthStateOverflow(st UserAuthState) bool {
 		next = st
 		changed = true
 		c.overflowMap[st.UserID] = next
-		c.overflowCount.Add(1)
-		if slot == nil {
-			c.adjustCounts(1, 0)
-		}
 	} else {
 		next, changed = mergeUserAuthState(cur, st)
 		if changed {
@@ -274,6 +292,12 @@ func (c *RevocationCache) applyUserAuthStateOverflow(st UserAuthState) bool {
 	if changed {
 		cloned := maps.Clone(c.overflowMap)
 		c.overflowSnap.Store(&cloned)
+	}
+	if !existed {
+		c.overflowCount.Add(1)
+		if slot == nil {
+			c.adjustCounts(1, 0)
+		}
 	}
 	c.overflowMu.Unlock()
 	return next.Disabled

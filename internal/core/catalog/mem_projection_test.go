@@ -802,6 +802,72 @@ func TestMemProjectionIncrementalRefreshAndInvalidation(t *testing.T) {
 	}
 }
 
+func TestMemProjectionRefreshItemsLibraryIDZeroDiscoversNewItems(t *testing.T) {
+	ctx := context.Background()
+	repo := seedProjectionTestDataset(t)
+	svc := NewService(repo)
+	if err := svc.WarmProjection(ctx); err != nil {
+		t.Fatalf("WarmProjection: %v", err)
+	}
+	acc := UserAccess{AllLibraries: true}
+
+	// Insert a brand-new item 999 into library 1 in the backing repo without passing libraryID.
+	repo.mu.Lock()
+	items := slices.Clone(repo.projItemsByLib[1])
+	items = append(items, ProjectionItem{
+		Summary: ItemSummary{
+			ID:          999,
+			LibraryID:   1,
+			Kind:        KindMovie,
+			Title:       "Zeta Arrival",
+			SortTitle:   "zeta arrival",
+			ReleaseYear: 2026,
+			AddedAtUnix: time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC).UnixMilli(),
+		},
+		Genres: []string{"Sci-Fi"}, PrimaryVideoCodec: "av1", MaxVideoHeight: 2160,
+	})
+	repo.mu.Unlock()
+	repo.setProjectionLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie}, items)
+
+	genBefore := svc.ProjectionStats().Generation
+	if err := svc.RefreshItems(ctx, 0, []int64{999}); err != nil {
+		t.Fatalf("RefreshItems(libraryID=0, [999]): %v", err)
+	}
+	if svc.ProjectionStats().Generation <= genBefore {
+		t.Fatal("expected RefreshItems(libraryID=0) to discover new item's library and advance generation")
+	}
+
+	repo.resetCallCounters()
+	gotSummary, err := svc.GetItemStaticSummary(ctx, acc, 999)
+	if err != nil {
+		t.Fatalf("GetItemStaticSummary(999): %v", err)
+	}
+	if gotSummary.ID != 999 || gotSummary.Title != "Zeta Arrival" || gotSummary.LibraryID != 1 {
+		t.Fatalf("GetItemStaticSummary(999) = %+v", gotSummary)
+	}
+
+	browsed, total, err := svc.BrowseLibrary(ctx, acc, 1, "", SortBySortTitle, false, 0, 20)
+	if err != nil {
+		t.Fatalf("BrowseLibrary(1): %v", err)
+	}
+	if total != 7 || !slices.Contains(extractIDs(browsed), 999) {
+		t.Fatalf("BrowseLibrary(1) after RefreshItems(0, [999]) = (total=%d ids=%v), want total=7 containing 999", total, extractIDs(browsed))
+	}
+	if repo.fallbackCalls.Load() != 0 || repo.summaryFallbackCalls.Load() != 0 || repo.detailCalls.Load() != 0 {
+		t.Fatalf("expected 0 repo calls reading projected item 999, got fallback=%d summary=%d detail=%d",
+			repo.fallbackCalls.Load(), repo.summaryFallbackCalls.Load(), repo.detailCalls.Load())
+	}
+
+	// Refreshing unknown/unwarmed IDs with libraryID == 0 must be a clean no-op without bumping generation.
+	genAfter := svc.ProjectionStats().Generation
+	if err := svc.RefreshItems(ctx, 0, []int64{888888}); err != nil {
+		t.Fatalf("RefreshItems(libraryID=0, unknown): %v", err)
+	}
+	if svc.ProjectionStats().Generation != genAfter {
+		t.Fatalf("expected unknown ID refresh to leave generation at %d, got %d", genAfter, svc.ProjectionStats().Generation)
+	}
+}
+
 func TestMemProjectionConcurrentReadsAndMutationsRace(t *testing.T) {
 	ctx := context.Background()
 	repo := seedProjectionTestDataset(t)

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -733,7 +736,92 @@ func TestRingStorePutLargeSegmentManagedArenaAndOpenOrCompute(t *testing.T) {
 	if _, err := hHit.WriteTo(&outHit); err != nil || !bytes.Equal(outHit.Bytes(), payload) {
 		t.Fatalf("warm OpenOrCompute WriteTo mismatch: err=%v", err)
 	}
-	_ = hHit.Close()
+	if err := hHit.Close(); err != nil {
+		t.Fatalf("hHit.Close: %v", err)
+	}
+}
+
+func TestSegmentHandleReadAtEOFContract(t *testing.T) {
+	payload := []byte("0123456789abcdef") // 16 bytes
+	prefix := []byte("PREFIX")
+	suffix := []byte("SUFFIX")
+
+	arena, err := NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile: %v", err)
+	}
+	defer arena.Release()
+	if _, err := arena.File().Write(append(append(append([]byte(nil), prefix...), payload...), suffix...)); err != nil {
+		t.Fatalf("arena write: %v", err)
+	}
+	arenaHandle, err := NewArenaHandle(arena, int64(len(prefix)), int64(len(payload)))
+	if err != nil {
+		t.Fatalf("NewArenaHandle: %v", err)
+	}
+	defer arenaHandle.Close()
+
+	spillPath := filepath.Join(t.TempDir(), "spill.seg")
+	if err := os.WriteFile(spillPath, append(append(append([]byte(nil), prefix...), payload...), suffix...), 0o600); err != nil {
+		t.Fatalf("os.WriteFile: %v", err)
+	}
+	spillFile, err := os.Open(spillPath)
+	if err != nil {
+		t.Fatalf("os.Open: %v", err)
+	}
+	fileHandle := &SegmentHandle{
+		file:   spillFile,
+		offset: int64(len(prefix)),
+		length: int64(len(payload)),
+	}
+	defer fileHandle.Close()
+
+	handles := []struct {
+		name string
+		h    *SegmentHandle
+	}{
+		{"memory", NewBytesHandle(payload)},
+		{"arena", arenaHandle},
+		{"file", fileHandle},
+	}
+
+	for _, tc := range handles {
+		t.Run(tc.name, func(t *testing.T) {
+			// Empty slice read returns (0, nil).
+			if n, err := tc.h.ReadAt(nil, 0); n != 0 || err != nil {
+				t.Fatalf("ReadAt(nil, 0) = (%d, %v), want (0, nil)", n, err)
+			}
+
+			// Full middle read returns (len(buf), nil).
+			buf := make([]byte, 6)
+			n, err := tc.h.ReadAt(buf, 4)
+			if err != nil || n != 6 || !bytes.Equal(buf, payload[4:10]) {
+				t.Fatalf("full middle ReadAt = (%d, %q, %v), want (6, %q, nil)", n, buf, err, payload[4:10])
+			}
+
+			// Exact-tail read (off + len == length) returns (len(buf), nil).
+			exact := make([]byte, 6)
+			n, err = tc.h.ReadAt(exact, 10)
+			if err != nil || n != 6 || !bytes.Equal(exact, payload[10:16]) {
+				t.Fatalf("exact tail ReadAt = (%d, %q, %v), want (6, %q, nil)", n, exact, err, payload[10:16])
+			}
+
+			// Short tail read (off + len > length) MUST return (rem, io.EOF)
+			// and never bleed into trailing bytes outside [offset, offset+length).
+			tail := bytes.Repeat([]byte{'X'}, 10)
+			n, err = tc.h.ReadAt(tail, 12)
+			if !errors.Is(err, io.EOF) || n != 4 || !bytes.Equal(tail[:4], payload[12:16]) || !bytes.Equal(tail[4:], bytes.Repeat([]byte{'X'}, 6)) {
+				t.Fatalf("short tail ReadAt = (%d, %q, %v), want (4, %q+XXXXXX, io.EOF)", n, tail, err, payload[12:16])
+			}
+
+			// off == length, off > length, and off < 0 return (0, io.EOF).
+			for _, off := range []int64{int64(len(payload)), int64(len(payload)) + 5, -1} {
+				n, err = tc.h.ReadAt(buf, off)
+				if !errors.Is(err, io.EOF) || n != 0 {
+					t.Fatalf("ReadAt(off=%d) = (%d, %v), want (0, io.EOF)", off, n, err)
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkRingStorePutAndOpenManagedArena_2MiB(b *testing.B) {

@@ -586,3 +586,124 @@ func TestConsumeSeekableMediaFrameParts_MultiEpochArenaSwapAndStaleDrop(t *testi
 		}
 	}
 }
+
+func TestHelperLiveSeekControllerEvictsSupersededArenasOnEpochAdvance(t *testing.T) {
+	newArena := func(payload string) *segcache.ArenaFile {
+		t.Helper()
+		a, err := segcache.NewArenaFile()
+		if err != nil {
+			t.Fatalf("NewArenaFile: %v", err)
+		}
+		if _, err := a.File().Write([]byte(payload)); err != nil {
+			_ = a.Release()
+			t.Fatalf("arena write: %v", err)
+		}
+		return a
+	}
+
+	arena0 := newArena("E0-SEG0")
+	arena1 := newArena("E1-SEG1")
+	arena2 := newArena("E2-SKIP")
+	arena3 := newArena("E3-SEG3")
+
+	ctrl := newHelperLiveSeekController(nil, arena0, 2)
+	defer ctrl.close()
+	ctrl.mu.Lock()
+	ctrl.arenas[1] = arena1
+	ctrl.arenas[2] = arena2
+	ctrl.arenas[3] = arena3
+	ctrl.mu.Unlock()
+
+	var wire bytes.Buffer
+	writeArenaFrame := func(h mediaframe.Header, off uint64) {
+		h.Version = mediaframe.Version1
+		h.Flags |= mediaframe.FlagArenaOffset
+		var hdrBuf [mediaframe.HeaderSize]byte
+		if err := mediaframe.EncodeHeader(&hdrBuf, h); err != nil {
+			t.Fatal(err)
+		}
+		wire.Write(hdrBuf[:])
+		var offBuf [8]byte
+		binary.BigEndian.PutUint64(offBuf[:], off)
+		wire.Write(offBuf[:])
+	}
+	writeEOS := func(epoch uint32) {
+		h := mediaframe.Header{
+			Version:     mediaframe.Version1,
+			Type:        mediaframe.TypeEOS,
+			StreamEpoch: epoch,
+			SegIndex:    mediaframe.NoSegment,
+			PartIndex:   mediaframe.NoPart,
+		}
+		var hdrBuf [mediaframe.HeaderSize]byte
+		if err := mediaframe.EncodeHeader(&hdrBuf, h); err != nil {
+			t.Fatal(err)
+		}
+		wire.Write(hdrBuf[:])
+	}
+
+	// Epoch 0 -> Epoch 1 -> Epoch 3 (skipping Epoch 2 entirely).
+	writeArenaFrame(mediaframe.Header{Type: mediaframe.TypePart, StreamEpoch: 0, SegIndex: 0, Flags: mediaframe.FlagFinalPart, PayloadLen: 7}, 0)
+	writeArenaFrame(mediaframe.Header{Type: mediaframe.TypePart, StreamEpoch: 1, SegIndex: 1, Flags: mediaframe.FlagFinalPart, PayloadLen: 7}, 0)
+	writeArenaFrame(mediaframe.Header{Type: mediaframe.TypePart, StreamEpoch: 3, SegIndex: 3, Flags: mediaframe.FlagFinalPart, PayloadLen: 7}, 0)
+	writeEOS(3)
+
+	_, err := consumeSeekableMediaFrameParts(&wire, ctrl, MediaFrameConsumeOptions{Chunked: true, MaxSegments: 2}, func(segIdx int, part StreamPart, isFinal bool) error {
+		b, berr := part.Bytes()
+		if berr != nil {
+			return berr
+		}
+		switch part.Header.StreamEpoch {
+		case 0:
+			if string(b) != "E0-SEG0" {
+				t.Fatalf("epoch 0 payload = %q", string(b))
+			}
+			ctrl.mu.Lock()
+			ctrl.activeEpoch = 1
+			ctrl.mu.Unlock()
+		case 1:
+			if string(b) != "E1-SEG1" {
+				t.Fatalf("epoch 1 payload = %q", string(b))
+			}
+			if arena0.Refs() != 0 {
+				t.Fatalf("arena0 Refs after advancing to epoch 1 = %d, want 0", arena0.Refs())
+			}
+			ctrl.mu.Lock()
+			if _, ok := ctrl.arenas[0]; ok {
+				ctrl.mu.Unlock()
+				t.Fatal("epoch 0 arena still retained in ctrl.arenas after advancing to epoch 1")
+			}
+			ctrl.activeEpoch = 3
+			ctrl.mu.Unlock()
+		case 3:
+			if string(b) != "E3-SEG3" {
+				t.Fatalf("epoch 3 payload = %q", string(b))
+			}
+		default:
+			t.Fatalf("unexpected epoch %d", part.Header.StreamEpoch)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("consumeSeekableMediaFrameParts: %v", err)
+	}
+
+	ctrl.mu.Lock()
+	remaining := len(ctrl.arenas)
+	activeArena := ctrl.arenas[3]
+	ctrl.mu.Unlock()
+	if remaining != 1 || activeArena != arena3 {
+		t.Fatalf("ctrl.arenas after epoch 3 = len %d (epoch3=%v), want len 1 containing only arena3", remaining, activeArena == arena3)
+	}
+	if arena0.Refs() != 0 || arena1.Refs() != 0 || arena2.Refs() != 0 {
+		t.Fatalf("superseded arenas leaked refs: a0=%d a1=%d a2=%d, want 0,0,0", arena0.Refs(), arena1.Refs(), arena2.Refs())
+	}
+	if arena3.Refs() != 1 {
+		t.Fatalf("active arena3 Refs before close = %d, want 1", arena3.Refs())
+	}
+
+	ctrl.close()
+	if arena3.Refs() != 0 {
+		t.Fatalf("arena3 Refs after close = %d, want 0", arena3.Refs())
+	}
+}

@@ -146,6 +146,17 @@ const (
 			updated_at = now()
 		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, active_playback_id, last_playback_id, last_stop_reason`
 
+	// pgLockUserItemStateSQL serializes watched-state mutations for a single
+	// (user_id, item_id) pair inside an explicit transaction before reading
+	// prev_watched under READ COMMITTED. Taking the advisory lock in a separate
+	// statement ensures the subsequent upsert acquires a fresh MVCC snapshot
+	// after any concurrent writer commits, preventing duplicate +1/-1
+	// watched_count deltas on both existing rows and first-time inserts.
+	pgLockUserItemStateSQL = `
+		SELECT pg_advisory_xact_lock(
+			hashtextextended('goby_uis:' || $1::bigint::text || ':' || $2::bigint::text, 0)
+		)`
+
 	pgSetWatchedTrueSQL = `
 		WITH prior AS (
 			SELECT watched AS prev_watched
@@ -1759,15 +1770,73 @@ func (p *PGStore) RecordPlaybackEvent(ctx context.Context, ev PlaybackEvent) err
 	return err
 }
 
-func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
+type pgWatchedTx interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Commit(ctx context.Context) error
+	Rollback(ctx context.Context) error
+}
+
+func execSetWatchedStateTx(
+	ctx context.Context,
+	tx pgWatchedTx,
+	userID, itemID int64,
+	watched bool,
+	updatedAt time.Time,
+) (ItemState, bool, time.Time, error) {
 	sqlStmt := pgSetWatchedFalseSQL
-	eventKind := "unwatched"
 	if watched {
 		sqlStmt = pgSetWatchedTrueSQL
+	}
+	if _, err := tx.Exec(ctx, pgLockUserItemStateSQL, userID, itemID); err != nil {
+		return ItemState{}, false, time.Time{}, err
+	}
+	st, prevWatched, lpExact, err := scanWatchedItemState(tx.QueryRow(ctx, sqlStmt, userID, itemID, nullableUTC(updatedAt)))
+	if err != nil {
+		return ItemState{}, false, time.Time{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ItemState{}, false, time.Time{}, err
+	}
+	return st, prevWatched, lpExact, nil
+}
+
+func execRecordStoppedCompletedTx(
+	ctx context.Context,
+	tx pgWatchedTx,
+	userID, itemID int64,
+	tsArg *time.Time,
+	playbackID int64,
+	reason string,
+) (ItemState, bool, bool, time.Time, error) {
+	if _, err := tx.Exec(ctx, pgLockUserItemStateSQL, userID, itemID); err != nil {
+		return ItemState{}, false, false, time.Time{}, err
+	}
+	st, duplicate, prevWatched, lpExact, err := scanStopCompletedItemState(
+		tx.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, tsArg, playbackID, reason),
+	)
+	if err != nil {
+		return ItemState{}, false, false, time.Time{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ItemState{}, false, false, time.Time{}, err
+	}
+	return st, duplicate, prevWatched, lpExact, nil
+}
+
+func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
+	eventKind := "unwatched"
+	if watched {
 		eventKind = "watched"
 	}
 
-	st, prevWatched, lpExact, err := scanWatchedItemState(p.pool.QueryRow(ctx, sqlStmt, userID, itemID, nullableUTC(updatedAt)))
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return ItemState{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	st, prevWatched, lpExact, err := execSetWatchedStateTx(ctx, tx, userID, itemID, watched, updatedAt)
 	if err != nil {
 		return ItemState{}, err
 	}
@@ -1829,7 +1898,16 @@ func (p *PGStore) CommitPlaybackStop(ctx context.Context, req StopPlaybackReques
 		err         error
 	)
 	if completed {
-		st, duplicate, prevWatched, lpExact, err = scanStopCompletedItemState(p.pool.QueryRow(ctx, pgRecordStoppedCompletedSQL, req.UserID, req.ItemID, tsArg, req.PlaybackID, string(req.Reason)))
+		var tx pgx.Tx
+		tx, err = p.pool.Begin(ctx)
+		if err == nil {
+			st, duplicate, prevWatched, lpExact, err = execRecordStoppedCompletedTx(
+				ctx, tx, req.UserID, req.ItemID, tsArg, req.PlaybackID, string(req.Reason),
+			)
+			if err != nil {
+				_ = tx.Rollback(ctx)
+			}
+		}
 	} else {
 		st, duplicate, err = scanStopItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, req.UserID, req.ItemID, pos, tsArg, req.PlaybackID, string(req.Reason)))
 	}
