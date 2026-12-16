@@ -1,6 +1,6 @@
 # Goby
 
-Goby is a single-instance Linux media server for Web Player, Web Admin, and third-party Emby-compatible clients. One Go server (`CGO_ENABLED=0`) pairs with PostgreSQL 17 and two local Rust subprocesses (`goby-search` Tantivy and zero-network `goby-media-worker --profile gpu|cpu|font`), embedding both Web Player (`/`) and Web Admin (`/admin/`) directly inside the binary.
+Goby is a single-instance Linux media server for Web Player, Web Admin, and third-party Emby-compatible clients. One Go server (`CGO_ENABLED=0`) pairs with PostgreSQL 17 and three zero-network local Rust subprocess binaries (`goby-search` stateless in-RAM Tantivy, `goby-video-worker` GPU fault domain, and `goby-cpu-worker` multiplexed lane-aware CPU/remux/font worker), embedding both Web Player (`/`) and Web Admin (`/admin/`) directly inside the binary.
 
 ## Architecture
 

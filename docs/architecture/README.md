@@ -30,16 +30,16 @@ flowchart LR
     Emby --> Media
     Media --> Origin[("Read-only media")]
     Media --> Blobs[("Explicit split blobs: PG custom_blobs & local NVMe derivatives")]
-    Media --> Cache["Local segment cache (Arena FD + sendfile)"]
+    Media --> Cache["Local segment cache (memfd Arena + sendfile)"]
     Media --> Scheduler["Compute scheduler"]
-    Scheduler -->|"SCM_RIGHTS (in/out/arena FD)"| Worker["goby-media-worker (--profile gpu|cpu)"]
+    Scheduler -->|"SCM_RIGHTS + resident memfd Slab"| Worker["goby-video-worker / goby-cpu-worker"]
     Jobs["Ingest and maintenance"] --> PG
     Jobs --> Origin
     Jobs --> Blobs
     Jobs --> Worker
 ```
 
-One `goby` server process owns all HTTP surfaces (including optional embedded Web Player and Web Admin SPAs served via `internal/webui` with gzip and content-hashed WASM/JS assets when built with `-tags embed_ui`), domain services, scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary and also stores small irreplaceable curated assets (`custom_blobs`). Two locally managed Rust subprocesses isolate native dependencies: `goby-search` owns the local Tantivy full-text index, and `goby-media-worker` (`--profile gpu|cpu`, with `subset_font` running on `--profile cpu`) isolates FFmpeg/libplacebo/libass/HarfBuzz media execution and pure-Rust zero-copy CMAF muxing (`goby-mediaframe`) without opening network sockets.
+One `goby` server process owns all HTTP surfaces (including optional embedded Web Player and Web Admin SPAs served via `internal/webui` with precompressed gzip, startup ETags, and content-hashed WASM/JS assets when built with `-tags embed_ui`), domain services, scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary and also stores small irreplaceable curated assets (`custom_blobs`). Three locally managed, zero-network Rust subprocess binaries isolate native dependencies: `goby-search` owns the stateless in-RAM Tantivy full-text index, `goby-video-worker` isolates GPU/FFmpeg/libplacebo/libass transcoding, and `goby-cpu-worker` executes canonical Tier-1 MKV/MP4 indexing & CMAF/GBRA remuxing (`goby-mediaframe`), probing, subtitle extraction, thumbnails/BIF, and zero-copy `mmap` HarfBuzz font scanning/subsetting.
 
 ### Four decisions that shape the system
 
@@ -69,7 +69,7 @@ The first-party product is web-only. Native means Goby's own protocol, not an in
 1. A directory-tree scan discovers a file under a library root without requiring global lexical walk ordering. The ingest transaction records the item, version, physical asset and applicable presentation segments, queues durable follow-up work and passes a typed `CatalogDelta` directly to `CatalogProjector`. Discovery can succeed while probe facts are still pending.
 2. `CatalogProjector` synchronously invalidates cached item/asset details in the unified `catalog.Service`, queues incremental Tantivy indexing (`SearchSyncer.EnqueueDelta`) from committed PostgreSQL rows, and pushes SSE refresh hints.
 3. The player negotiates a playback session. The selected plan fixes the source revision, timeline, allowed routes, immutable direct route claims and compatible tracks.
-4. A direct reader validates the signed route claims and seeks in the original file with zero database lookups on hot Range requests (bypassing `BlockReadAheadCache` on local POSIX files in favor of the OS page cache, and sharing a 64-sharded `BlockReadAheadCache` on remote S3/WebDAV backends). A remux reader builds or reuses a pure-Go MP4/MKV container index directly in memory and copies selected samples into fMP4. A transcode subscribes to a local single-slot `gpupool` `goby-media-worker` producer only on a cache miss, writing fMP4 via the pure-Rust zero-copy CMAF writer (`goby-mediaframe`) into shared Arena FDs streamed via `sendfile(2)`; if a second viewer joins, one viewer's seek cannot invalidate the other's bytes.
+4. A direct reader validates the signed route claims and seeks in the original file with zero database lookups on hot Range requests (bypassing `BlockReadAheadCache` on local POSIX files in favor of the OS page cache, and sharing a lazy-initialized `ShardedSIEVE` `BlockReadAheadCache` on remote S3/WebDAV backends). A Tier-1 remux reader delegates on-demand container indexing, fMP4 remuxing, GBRA raw-audio packing, and embedded subtitle extraction to `goby-cpu-worker` (`RustRemuxEngine` + `goby-mediaframe`), writing segments directly into `segcache` `memfd` Arena FDs served via `sendfile(2)` (using direct `SCM_RIGHTS` FDs for local POSIX and a loopback nonce-protected Range proxy for remote backends). A transcode subscribes to a local `gpupool` `goby-video-worker` producer only on a cache miss, streaming `goby-mediaframe` output through shared Arena FDs via `sendfile(2)`; if a second viewer joins, one viewer's seek cannot invalidate the other's bytes.
 5. First presentation updates durable resume state, 64×64 sharded in-memory active sessions, and the single authoritative 64-shard `playstateoverlay` live overlay. Progress is coalesced; stop commits synchronously. A lost connection leaves an expired in-memory active session, not a fabricated completion.
 6. A replacement file increments `media_revision`, invalidating cached pages, container indexes and segments for that asset.
 

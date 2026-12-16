@@ -9,12 +9,12 @@ The library is a set of logical works and presentations backed by physical evide
 | Record | Meaning | Identity that must survive |
 | --- | --- | --- |
 | `libraries` | Access and scan boundary, storage URI and library type | Library membership and grants across ordinary rescans |
-| `catalog_items` | Movie, series, season, episode or another logical catalog entry | User history, metadata, collections, ordering and parent relationships |
+| `catalog_items` | Movie, series, season, episode or another logical catalog entry, including 1:1 canonical metadata fields, locks, artwork references, and materialized video summary columns (`primary_video_codec`, `max_video_height`, `has_hdr`) | User history, curated metadata, collections, ordering and parent relationships |
 | `media_versions` | A selectable presentation of one item, including edition review information | A user's explicit version choice and curated edition equivalence |
-| `media_assets` | Physical evidence: library-relative path, validators, size, fingerprint, `media_revision` and technical facts | File identity across a confirmed move; revision changes when old derived data is no longer valid |
+| `media_assets` | Physical evidence: library-relative path, validators, size, fingerprint, `media_revision`, `local_ingest_revision` and technical facts | File identity across a confirmed move; revision changes when old derived data is no longer valid |
 | `playable_segments` | Ordered mapping of a version to asset windows | Which portion of which file represents each part or episode |
 | `media_streams`, `media_attachments`, `media_markers` | Tracks, embedded resources and timed information | Meaning within an asset or presentation, not a global stream index |
-| `catalog_metadata`, `entities`, `item_entities` | Canonical fields, locks, artwork references and shared people or other entities | Curated values and all relationships affected by shared edits |
+| `entities`, `item_entities` | Shared people, studios, genres or other entities and their item bindings | Relationships affected by shared edits |
 | `user_item_state`, `user_container_state` | Per-user resume, favorites, watched state and container summaries | User and logical item, independent of selected rendition |
 | `collections`, `collection_entries`, `collection_shares` | Membership, order, ownership and explicit sharing | A share is not a grant to otherwise inaccessible media |
 
@@ -57,17 +57,17 @@ The unified [catalog.Service](../../internal/core/catalog/service.go) (which rep
 | Class | Implementations and purpose | Loss and replacement |
 | --- | --- | --- |
 | Source | [POSIX, S3 or WebDAV](../../internal/platform/storage) behind concurrent directory walk, stat, range and random-access operations | External read-only origin of media bytes. Preserve separately. |
-| Curated custom blobs | PostgreSQL `custom_blobs` TOAST table ([PGCustomBlobStore](../../internal/platform/blob/custom_pg.go)) | Holds irreplaceable user-uploaded/curated posters, backdrops, avatars and uploaded external subtitles. Backed up atomically with PostgreSQL. |
-| Rebuildable local derivatives | Local NVMe directory ([LocalCAS](../../internal/platform/blob/local_cas.go)), routed explicitly by `mediaplane` (`DerivedBlobs` / `BlobScopeDerived`) separately from `CustomBlobs` | Holds extracted subtitles, embedded ASS fonts and generated BIF/thumbnails. Safe to wipe; rebuilt automatically on demand or rescan. |
-| Media index | Pure-Go on-demand MP4/MKV sample/keyframe index built directly in memory by [internal/kernel/cmaf](../../internal/kernel/cmaf) and cached in process LRU (zero binary serialization or disk blob persistence) | Pure in-memory accelerator; rebuilt transparently on cache miss or `media_revision` bump. |
-| Delivery cache | Local POSIX reads bypass `BlockReadAheadCache` directly via the OS page cache; remote S3/WebDAV origins share the 64-sharded 64 KiB page [BlockReadAheadCache](../../internal/mediaplane/block_cache.go), paired with the zero-copy Arena FD / NVMe-spill [segment ring](../../internal/platform/segcache/segcache.go) | Pure accelerator; safe to discard at any time. |
-| Search | Local `goby-search` Tantivy index directory | Pure projection; rebuilt automatically from PostgreSQL when absent or reset. |
+| Curated custom blobs | PostgreSQL `custom_blobs` TOAST table ([PGCustomBlobStore](../../internal/platform/blob/custom_pg.go)) paired with a local disk read-through cache served on `Pools.Background` | Holds irreplaceable user-uploaded/curated posters, backdrops, avatars and uploaded external subtitles. Backed up atomically with PostgreSQL. |
+| Rebuildable local derivatives | Local NVMe directory ([LocalCAS](../../internal/platform/blob/local_cas.go)), routed explicitly by `mediaplane` (`DerivedBlobs` / `BlobScopeDerived`) separately from `CustomBlobs` | Holds extracted subtitles (including precomputed PGS/ASS sidecar manifests), embedded ASS fonts and generated BIF/thumbnails. Safe to wipe; rebuilt automatically on demand or rescan. |
+| Media index | On-demand MP4/MKV sample/keyframe index built in Rust (`goby-cpu-worker` via [RustRemuxEngine](../../internal/core/media/rust_remux.go)) and cached in process `ShardedSIEVE` (lean Go types in [internal/kernel/cmaf](../../internal/kernel/cmaf)) | Pure in-memory accelerator; rebuilt transparently on cache miss or `media_revision` bump. |
+| Delivery cache | Local POSIX reads bypass `BlockReadAheadCache` directly via the OS page cache; remote S3/WebDAV origins lazily initialize the `ShardedSIEVE` 64 KiB page [BlockReadAheadCache](../../internal/mediaplane/block_cache.go), paired with the zero-copy `memfd` Arena / `sendfile(2)` [segment ring](../../internal/platform/segcache/segcache.go) | Pure accelerator; safe to discard at any time. |
+| Search | Stateless in-RAM `goby-search` Tantivy index (zero on-disk index directory) | Pure in-memory projection; rebuilt automatically from PostgreSQL on startup. |
 
 ## Backup, restore and schema boundary
 
 Disaster recovery uses standard PostgreSQL operational primitives rather than a custom archive format:
 
 1. Take a consistent PostgreSQL 17 backup (`pgBackRest` WAL-incremental backup or `pg_dump -Fc`), which automatically captures 100% of authoritative state including `custom_blobs`, alongside your environment secret (`GOBY_SIGNING_SECRET`).
-2. To restore, stop `goby`, restore PostgreSQL (`pgBackRest` / `pg_restore`), clear local derived directories (`GOBY_BLOB_DIR`, `GOBY_SEARCH_DIR`, `GOBY_SEGCACHE_DIR`), and start `goby`. Tantivy, derived artifacts and delivery caches rebuild cleanly from committed PostgreSQL rows.
+2. To restore, stop `goby`, restore PostgreSQL (`pgBackRest` / `pg_restore`), clear local derived directories (`GOBY_BLOB_DIR`, `GOBY_SEGCACHE_DIR`), and start `goby`. The stateless in-RAM Tantivy index, derived artifacts and delivery caches rebuild cleanly from committed PostgreSQL rows.
 
 The project maintains one flattened pre-release [PG17 baseline](../../internal/platform/pg/migrations/0001_baseline.sql) rather than a legacy migration chain. Repository tests run against real ephemeral PG17 template databases via [internal/platform/pg/pgtest](../../internal/platform/pg/pgtest) rather than hand-written in-memory database emulators. See the [deployment guide](../../deploy/oci/README.md) for operational setup.

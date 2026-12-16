@@ -52,9 +52,8 @@ for cmd in docker go curl; do
   fi
 done
 
-mkdir -p "${WORK_DIR}/media" "${WORK_DIR}/blobs" "${WORK_DIR}/search-index" "${WORK_DIR}/segcache"
-chmod 0777 "${WORK_DIR}/blobs" "${WORK_DIR}/search-index" "${WORK_DIR}/segcache"
-chmod 0777 "${WORK_DIR}/blobs"
+mkdir -p "${WORK_DIR}/media" "${WORK_DIR}/blobs" "${WORK_DIR}/segcache"
+chmod 0777 "${WORK_DIR}/blobs" "${WORK_DIR}/segcache"
 
 echo "=== 1. Building Goby server (${BUILD_MODE}) and benchmark driver ==="
 if [[ "$BUILD_MODE" == "oci" ]]; then
@@ -89,7 +88,6 @@ if [[ "$BUILD_MODE" == "oci" ]]; then
     -p "127.0.0.1:${API_PORT}:8096" \
     -v "${WORK_DIR}/media:/media:ro" \
     -v "${WORK_DIR}/blobs:/blobs" \
-    -v "${WORK_DIR}/search-index:/var/lib/goby/search-index" \
     -v "${WORK_DIR}/segcache:/var/cache/goby/segcache" \
     -e "GOBY_DATABASE_URL=postgres://goby:goby@${CID_PG}:5432/goby?sslmode=disable" \
     -e "GOBY_LISTEN=0.0.0.0:8096" \
@@ -97,7 +95,6 @@ if [[ "$BUILD_MODE" == "oci" ]]; then
     -e "GOBY_METRICS_TOKEN=bench-metrics-token" \
     -e "GOBY_MEDIA_ROOT=/media" \
     -e "GOBY_BLOB_DIR=/blobs" \
-    -e "GOBY_SEARCH_INDEX_DIR=/var/lib/goby/search-index" \
     -e "GOBY_SEGCACHE_SPILL_DIR=/var/cache/goby/segcache" \
     -e "GOBY_BOOTSTRAP_ADMIN_USER=admin" \
     -e "GOBY_BOOTSTRAP_ADMIN_PASSWORD=admin-bench-pass" \
@@ -216,16 +213,15 @@ ON CONFLICT DO NOTHING;
 ANALYZE;
 SELECT
   (SELECT COUNT(*) FROM catalog_items) AS items,
-  (SELECT COALESCE(MAX(search_seq), 0) FROM catalog_items) AS max_search_seq,
+  (SELECT MAX(search_updated_at) FROM catalog_items) AS max_search_updated_at,
   (SELECT COUNT(*) FROM user_item_state) AS playstates;
 SQL
 
 if [[ "$BUILD_MODE" == "oci" ]]; then
-  TARGET_OUTBOX_SEQ="$(docker exec "$CID_PG" psql -U goby -d goby -tAc "SELECT COALESCE(MAX(seq), 0) FROM search_outbox;")"
   for _ in $(seq 1 90); do
-    CUR_SEQ="$(curl -sf -H "Authorization: Bearer bench-metrics-token" "http://127.0.0.1:${API_PORT}/admin/v1/metrics" | awk '/^goby_search_last_seq /{print $2}' || echo 0)"
-    if [[ "${CUR_SEQ:-0}" -ge "${TARGET_OUTBOX_SEQ:-0}" && "${TARGET_OUTBOX_SEQ:-0}" -gt 0 ]]; then
-      echo "Tantivy synced: goby_search_last_seq=${CUR_SEQ}/${TARGET_OUTBOX_SEQ}"
+    READY="$(curl -sf -H "Authorization: Bearer bench-metrics-token" "http://127.0.0.1:${API_PORT}/admin/v1/metrics" | awk '/^goby_search_ready /{print $2}' || echo 0)"
+    if [[ "${READY:-0}" -ge 1 ]]; then
+      echo "Tantivy ready: goby_search_ready=${READY}"
       break
     fi
     sleep 1
