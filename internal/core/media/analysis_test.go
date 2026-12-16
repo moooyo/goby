@@ -13,12 +13,12 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
-	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil/mediafmt"
 )
 
 const envWantAnalysisMock = "GO_WANT_MEDIA_ANALYSIS_MOCK"
@@ -79,7 +79,7 @@ func TestMediaAnalysisMockHelper(t *testing.T) {
 		}
 		if msg.Kind == helperwire.JobKindAnalyzeVideo {
 			if outFD != nil {
-				_ = bif.Encode(outFD, 10_000, [][]byte{{0xFF, 0xD8, 0x01, 0xFF, 0xD9}})
+				_ = mediafmt.EncodeBIF(outFD, 10_000, [][]byte{{0xFF, 0xD8, 0x01, 0xFF, 0xD9}})
 				_ = outFD.Close()
 			}
 			res, _ := json.Marshal(RustAnalyzeVideoOutput{

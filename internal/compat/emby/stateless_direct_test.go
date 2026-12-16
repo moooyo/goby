@@ -16,13 +16,13 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 type embyStatelessSpyResolver struct {
@@ -311,8 +311,8 @@ func TestEmbyTicketMediaAuthZeroGetUserAndCachedSubtitleDelivery(t *testing.T) {
 		t.Fatalf("put sub: %v", err)
 	}
 	var bifBuf bytes.Buffer
-	if err := bif.Encode(&bifBuf, 10_000, [][]byte{{0xFF, 0xD8, 0xFF, 0xD9}}); err != nil {
-		t.Fatalf("bif.Encode: %v", err)
+	if err := testutil.EncodeBIF(&bifBuf, 10_000, [][]byte{{0xFF, 0xD8, 0xFF, 0xD9}}); err != nil {
+		t.Fatalf("testutil.EncodeBIF: %v", err)
 	}
 	bifBytes := bifBuf.Bytes()
 	bifKey, _, err := rawStore.Put(ctx, bytes.NewReader(bifBytes))

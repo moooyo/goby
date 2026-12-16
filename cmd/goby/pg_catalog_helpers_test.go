@@ -4,12 +4,19 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/testutil"
 )
+
+func requireTantivyBin(t *testing.T) string {
+	t.Helper()
+	return testutil.RequireTantivyBin(t)
+}
 
 const pgTestSummarySelect = `
 	SELECT ci.id, ci.library_id, ci.kind, ci.title, ci.sort_title, ci.original_title,

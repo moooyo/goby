@@ -31,6 +31,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 type memEmbeddedSubtitleAndAttachmentStore struct {
@@ -197,7 +198,7 @@ func TestNodeJobsFakeBGHelperProcess(t *testing.T) {
 				}
 			case helperwire.JobKindBuildBIF:
 				var bifBuf bytes.Buffer
-				_ = bif.Encode(&bifBuf, media.DefaultTrickplayIntervalMS, [][]byte{
+				_ = testutil.EncodeBIF(&bifBuf, media.DefaultTrickplayIntervalMS, [][]byte{
 					[]byte("\xff\xd8\xff\xe0FRAME1\xff\xd9"),
 					[]byte("\xff\xd8\xff\xe0FRAME2\xff\xd9"),
 					[]byte("\xff\xd8\xff\xe0FRAME3\xff\xd9"),
@@ -208,7 +209,7 @@ func TestNodeJobsFakeBGHelperProcess(t *testing.T) {
 				}
 			case helperwire.JobKindAnalyzeVideo:
 				var bifBuf bytes.Buffer
-				_ = bif.Encode(&bifBuf, media.DefaultTrickplayIntervalMS, [][]byte{
+				_ = testutil.EncodeBIF(&bifBuf, media.DefaultTrickplayIntervalMS, [][]byte{
 					[]byte("\xff\xd8\xff\xe0FRAME1\xff\xd9"),
 					[]byte("\xff\xd8\xff\xe0FRAME2\xff\xd9"),
 					[]byte("\xff\xd8\xff\xe0FRAME3\xff\xd9"),

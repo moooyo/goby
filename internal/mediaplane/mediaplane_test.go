@@ -19,13 +19,13 @@ import (
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
-	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil/mediafmt"
 )
 
 // Compile-time check that *identity.RevocationCache satisfies RevocationChecker.
@@ -2933,11 +2933,11 @@ func TestServeTrickplayBIF(t *testing.T) {
 	memBackend := storage.NewMemoryBackend()
 
 	var bifBuf bytes.Buffer
-	if err := bif.Encode(&bifBuf, 10_000, [][]byte{
+	if err := mediafmt.EncodeBIF(&bifBuf, 10_000, [][]byte{
 		{0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0xFF, 0xD9},
 		{0xFF, 0xD8, 0xFF, 0xE0, 0x02, 0xFF, 0xD9},
 	}); err != nil {
-		t.Fatalf("bif.Encode: %v", err)
+		t.Fatalf("mediafmt.EncodeBIF: %v", err)
 	}
 	bifKey, _, err := blobs.Put(ctx, bytes.NewReader(bifBuf.Bytes()))
 	if err != nil {
@@ -3096,8 +3096,8 @@ func TestExplicitCustomAndDerivedBlobRouting(t *testing.T) {
 		t.Fatalf("put font: %v", err)
 	}
 	var bifBuf bytes.Buffer
-	if err := bif.Encode(&bifBuf, 10_000, [][]byte{{0xFF, 0xD8, 0xFF, 0xD9}}); err != nil {
-		t.Fatalf("bif.Encode: %v", err)
+	if err := mediafmt.EncodeBIF(&bifBuf, 10_000, [][]byte{{0xFF, 0xD8, 0xFF, 0xD9}}); err != nil {
+		t.Fatalf("mediafmt.EncodeBIF: %v", err)
 	}
 	bifBytes := bifBuf.Bytes()
 	bifKey, _, err := derivedStore.Put(ctx, bytes.NewReader(bifBytes))
