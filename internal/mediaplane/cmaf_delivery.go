@@ -370,10 +370,8 @@ func (s *Service) serveRemuxDelivery(
 	}
 	defer s.mediaInFlight.release(estBytes)
 
-	cacheHit := true
 	var computedBackend storage.Backend
-	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
-		cacheHit = false
+	handle, cacheHit, err := segcache.OpenOrCompute(ctx, s.segments, key, func(computeCtx context.Context) ([]byte, error) {
 		backend, beErr := s.resolveBackend(computeCtx, asset)
 		if beErr != nil {
 			return nil, beErr
@@ -389,6 +387,7 @@ func (s *Service) serveRemuxDelivery(
 	if err != nil {
 		return err
 	}
+	defer handle.Close()
 
 	// Trigger non-blocking background prefetch for seg N+1 on cold remote misses
 	// so sequential playback hits warm aligned blocks.
@@ -401,7 +400,7 @@ func (s *Service) serveRemuxDelivery(
 		status = "MISS"
 	}
 	setCMAFSegmentHeaders(w, status, segIndex, len(segments), relEndMS)
-	writeBytesResponse(w, r, ct, cc, data)
+	writeSegmentHandleResponse(w, r, ct, cc, handle)
 	return nil
 }
 

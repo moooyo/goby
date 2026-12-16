@@ -71,11 +71,13 @@ func (s *Service) ExtractEmbeddedSubtitle(
 			return nil, beErr
 		}
 		var ra io.ReaderAt
-		if s.blockCache != nil && !isLocalPOSIXBackend(backend) {
-			bcra := s.newMKVReaderAt(computeCtx, backend, asset)
-			defer func() { _ = bcra.Close() }()
-			ra = bcra
-		} else {
+		if !isLocalPOSIXBackend(backend) {
+			if bcra := s.newMKVReaderAt(computeCtx, backend, asset); bcra != nil {
+				defer func() { _ = bcra.Close() }()
+				ra = bcra
+			}
+		}
+		if ra == nil {
 			rac, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
 			if openErr != nil {
 				return nil, mapStorageError(openErr)

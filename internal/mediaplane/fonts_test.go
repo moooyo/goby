@@ -287,9 +287,6 @@ Dialogue: Sign,看板文字
 	}
 
 	// Unified cache check: subset bytes live solely in imageL2 (no redundant fallback RAM copy).
-	if got := svc.fonts.fallback.UsedBytes(); got != 0 {
-		t.Fatalf("expected 0 fallback bytes when imageL2 is active, got %d", got)
-	}
 	if st := svc.imageL2.Stats(); st.Entries < 1 {
 		t.Fatalf("expected unified imageL2 cache to hold font subset, stats=%+v", st)
 	}

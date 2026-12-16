@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -37,14 +38,40 @@ func sysMemfdCreate() (uintptr, bool) {
 	}
 }
 
-func createArenaOSFile() (*os.File, error) {
-	if nr, ok := sysMemfdCreate(); ok {
-		if namePtr, err := syscall.BytePtrFromString("goby-arena"); err == nil {
-			fd, _, errno := syscall.Syscall(nr, uintptr(unsafe.Pointer(namePtr)), uintptr(mfdCloexec), 0)
-			if errno == 0 {
-				return os.NewFile(fd, "goby-arena"), nil
-			}
+var (
+	memfdProbeOnce sync.Once
+	memfdSupported bool
+)
+
+func createMemfdOSFile() (*os.File, bool) {
+	nr, ok := sysMemfdCreate()
+	if !ok {
+		return nil, false
+	}
+	namePtr, err := syscall.BytePtrFromString("goby-arena")
+	if err != nil {
+		return nil, false
+	}
+	fd, _, errno := syscall.Syscall(nr, uintptr(unsafe.Pointer(namePtr)), uintptr(mfdCloexec), 0)
+	if errno != 0 {
+		return nil, false
+	}
+	return os.NewFile(fd, "goby-arena"), true
+}
+
+func arenaSupportsManagedZeroCopy() bool {
+	memfdProbeOnce.Do(func() {
+		if f, ok := createMemfdOSFile(); ok {
+			_ = f.Close()
+			memfdSupported = true
 		}
+	})
+	return memfdSupported
+}
+
+func createArenaOSFile() (*os.File, error) {
+	if f, ok := createMemfdOSFile(); ok {
+		return f, nil
 	}
 	return createUnlinkedTempArena()
 }

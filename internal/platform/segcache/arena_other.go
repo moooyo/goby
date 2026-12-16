@@ -7,6 +7,10 @@ import (
 	"os"
 )
 
+func arenaSupportsManagedZeroCopy() bool {
+	return false
+}
+
 func createArenaOSFile() (*os.File, error) {
 	return createUnlinkedTempArena()
 }

@@ -157,15 +157,12 @@ func TestImageQuantizationSingleflightAndTwoTierCache(t *testing.T) {
 	if st := svc.imageL2.Stats(); st.Entries < 1 {
 		t.Fatalf("expected dedicated imageL2 cache to be populated, stats=%+v", st)
 	}
-	if got := svc.imaging.fallback.UsedBytes(); got != 0 {
-		t.Fatalf("expected 0 fallback RAM bytes when imageL2 is active, got %d", got)
-	}
 	if st := segStore.Stats(); st.Entries != 0 {
 		t.Fatalf("expected video segStore to remain untouched by image resizing, stats=%+v", st)
 	}
 
-	// Clear L1 cache to prove L2 serves subsequent request with zero re-decode!
-	svc.imaging = newImageService(defaultImageCacheEntries, defaultImageCacheBytes)
+	// Reset imaging service to prove imageL2 serves subsequent request with zero re-decode!
+	svc.imaging = newImageService(defaultImageCacheEntries)
 	recL2 := httptest.NewRecorder()
 	handler.ServeHTTP(recL2, httptest.NewRequest(http.MethodGet, "/media/v1/images/"+posterKey+"?w=460&q=82&ticket="+tok, nil))
 	if recL2.Code != http.StatusOK || !bytes.Equal(recL2.Body.Bytes(), results[0]) {
@@ -619,7 +616,7 @@ func TestExternalImageResizerCacheMissWebPAndL1L2Hits(t *testing.T) {
 	}
 
 	// 3. Clearing L1 proves L2 cache hit also serves with 0 ExternalImageResizer calls.
-	svc.imaging = newImageService(defaultImageCacheEntries, defaultImageCacheBytes)
+	svc.imaging = newImageService(defaultImageCacheEntries)
 	svc.SetExternalResizer(resizer)
 	rec3 := httptest.NewRecorder()
 	handler.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, urlPath, nil))

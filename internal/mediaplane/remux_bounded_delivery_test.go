@@ -1626,6 +1626,11 @@ func (s *statsCountingStore) GetOrCompute(ctx context.Context, key segcache.Segm
 	return s.RingStore.GetOrCompute(ctx, key, compute)
 }
 
+func (s *statsCountingStore) OpenOrCompute(ctx context.Context, key segcache.SegmentKey, compute func(context.Context) ([]byte, error)) (*segcache.SegmentHandle, bool, error) {
+	s.getOrComputeCalls.Add(1)
+	return s.RingStore.OpenOrCompute(ctx, key, compute)
+}
+
 func TestRemuxBoundedDelivery_WarmHitHotPathNoStatsOrExtraGet(t *testing.T) {
 	t.Parallel()
 

@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/media"
@@ -283,7 +285,11 @@ type Service struct {
 	gridMS              int64
 	now                 func() time.Time
 	indexCache          *mediaIndexCache
+	blockCacheOpts      BlockCacheOptions
+	blockCacheMu        sync.Mutex
+	blockCacheClosed    bool
 	blockCache          *BlockReadAheadCache
+	blockCachePtr       atomic.Pointer[BlockReadAheadCache]
 	mediaInFlight       *mediaMemoryBudget
 	imaging             *imageService
 	fonts               *fontService
@@ -352,15 +358,15 @@ func NewService(cfg Config) (*Service, error) {
 		transcoder:          cfg.Transcoder,
 		gridMS:              gridMS,
 		now:                 nowFn,
-		indexCache:          newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
-		blockCache: NewBlockReadAheadCacheWithOptions(BlockCacheOptions{
+		indexCache: newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
+		blockCacheOpts: BlockCacheOptions{
 			BlockSize:             cfg.BlockCacheBlockSize,
 			MaxBytes:              cfg.BlockCacheMaxBytes,
 			MaxInFlightBytes:      cfg.BlockCacheMaxInFlightBytes,
 			MaxForegroundRequests: cfg.BlockCacheMaxForegroundRequests,
-		}),
-		mediaInFlight:  newMediaMemoryBudget(cfg.MediaInFlightMaxBytes),
-		imaging:        newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
+		},
+		mediaInFlight: newMediaMemoryBudget(cfg.MediaInFlightMaxBytes),
+		imaging:        newImageService(defaultImageCacheEntries),
 		fonts:          newFontService(),
 		pgs:           newPGSStreamService(),
 		indexBuilder:  cfg.IndexBuilder,
@@ -376,12 +382,35 @@ func (s *Service) SetMediaIndexBuilder(b MediaIndexBuilder) {
 	s.indexBuilder = b
 }
 
-// BlockCache returns the Service's unified BlockReadAheadCache.
+// ensureBlockCache lazily constructs the Service's BlockReadAheadCache on first
+// non-POSIX/remote backend access so POSIX-only deployments allocate zero
+// block-cache shards or background structures.
+func (s *Service) ensureBlockCache() *BlockReadAheadCache {
+	if s == nil {
+		return nil
+	}
+	if bc := s.blockCachePtr.Load(); bc != nil {
+		return bc
+	}
+	s.blockCacheMu.Lock()
+	defer s.blockCacheMu.Unlock()
+	if s.blockCacheClosed {
+		return nil
+	}
+	if s.blockCache == nil {
+		s.blockCache = NewBlockReadAheadCacheWithOptions(s.blockCacheOpts)
+		s.blockCachePtr.Store(s.blockCache)
+	}
+	return s.blockCache
+}
+
+// BlockCache returns the Service's unified BlockReadAheadCache, initializing it
+// lazily if not yet constructed.
 func (s *Service) BlockCache() *BlockReadAheadCache {
 	if s == nil {
 		return nil
 	}
-	return s.blockCache
+	return s.ensureBlockCache()
 }
 
 // IOPressure reports whether foreground media I/O or in-flight media memory
@@ -392,22 +421,31 @@ func (s *Service) IOPressure() bool {
 	if s == nil {
 		return false
 	}
-	return s.blockCache.IOPressure() || s.mediaInFlight.underPressure()
+	return s.blockCachePtr.Load().IOPressure() || s.mediaInFlight.underPressure()
 }
 
-// Close stops background block prefetch workers and releases cached buffers.
+// Close stops background block prefetch workers and releases cached buffers
+// without initializing BlockReadAheadCache if it was never used.
 func (s *Service) Close() error {
-	if s == nil || s.blockCache == nil {
+	if s == nil {
 		return nil
 	}
-	return s.blockCache.Close()
+	s.blockCacheMu.Lock()
+	s.blockCacheClosed = true
+	bc := s.blockCache
+	s.blockCacheMu.Unlock()
+	if bc == nil {
+		return nil
+	}
+	return bc.Close()
 }
 
 func (s *Service) newMKVReaderAt(ctx context.Context, backend storage.Backend, asset AssetMeta) *BlockCachedReaderAt {
-	if s.blockCache == nil {
+	bc := s.ensureBlockCache()
+	if bc == nil {
 		return nil
 	}
-	return s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
+	return bc.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
 }
 
 // LookupTranscodeSpec statelessly reconstructs the structured TranscodeSpec

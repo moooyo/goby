@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/cache"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -32,10 +33,8 @@ const (
 	maxFontSubsetFaceIndex   = 64
 	defaultFontFlightTimeout = 30 * time.Second
 
-	defaultFontSubsetFallbackEntries = 512
-	defaultFontSubsetFallbackBytes   = 32 << 20 // fallback budget used only when Service.imageL2 is nil
-	defaultASSAnalysisEntries        = 256
-	defaultSFNTNameEntries           = 512
+	defaultASSAnalysisEntries = 256
+	defaultSFNTNameEntries    = 512
 )
 
 // ExternalFontSubsetter offloads cold-path OpenType/TrueType/TTC subsetting and
@@ -70,12 +69,10 @@ type fontService struct {
 	assGroup    *singleflight.Group[string, subtitle.ASSFontAnalysis]
 	sfntGroup   *singleflight.Group[string, sfntNameEntry]
 
-	// Fallback byte cache for subsetted fonts used only when Service.imageL2 is nil.
-	fallback *byteLRU[string, cachedFontSubset]
-	// Bounded LRU for parsed ASS font/codepoint analyses (keyed by subtitle blobKey).
-	assCache *entryLRU[string, subtitle.ASSFontAnalysis]
-	// Bounded LRU for immutable SFNT/TTC name-table metadata (keyed by font blobKey).
-	sfntCache *entryLRU[string, sfntNameEntry]
+	// Bounded SIEVE cache for parsed ASS font/codepoint analyses (keyed by subtitle blobKey).
+	assCache *cache.ShardedSIEVE[string, subtitle.ASSFontAnalysis]
+	// Bounded SIEVE cache for immutable SFNT/TTC name-table metadata (keyed by font blobKey).
+	sfntCache *cache.ShardedSIEVE[string, sfntNameEntry]
 }
 
 func newFontService() *fontService {
@@ -83,9 +80,8 @@ func newFontService() *fontService {
 		subsetGroup: singleflight.New[string, cachedFontSubset](defaultFontFlightTimeout),
 		assGroup:    singleflight.New[string, subtitle.ASSFontAnalysis](defaultFontFlightTimeout),
 		sfntGroup:   singleflight.New[string, sfntNameEntry](defaultFontFlightTimeout),
-		fallback:    newByteLRU[string, cachedFontSubset](defaultFontSubsetFallbackEntries, defaultFontSubsetFallbackBytes, false),
-		assCache:    newEntryLRU[string, subtitle.ASSFontAnalysis](defaultASSAnalysisEntries),
-		sfntCache:   newEntryLRU[string, sfntNameEntry](defaultSFNTNameEntries),
+		assCache:    cache.NewShardedSIEVE[string, subtitle.ASSFontAnalysis](8, defaultASSAnalysisEntries, nil),
+		sfntCache:   cache.NewShardedSIEVE[string, sfntNameEntry](8, defaultSFNTNameEntries, nil),
 	}
 }
 
@@ -103,19 +99,19 @@ func (fs *fontService) getSubsetter() ExternalFontSubsetter {
 }
 
 func (fs *fontService) getASS(blobKey string) (subtitle.ASSFontAnalysis, bool) {
-	return fs.assCache.Get(blobKey)
+	return fs.assCache.Get(blobKey, 0)
 }
 
 func (fs *fontService) putASS(blobKey string, analysis subtitle.ASSFontAnalysis) {
-	fs.assCache.Put(blobKey, analysis)
+	fs.assCache.Put(blobKey, analysis, 0)
 }
 
 func (fs *fontService) getSFNT(blobKey string) (sfntNameEntry, bool) {
-	return fs.sfntCache.Get(blobKey)
+	return fs.sfntCache.Get(blobKey, 0)
 }
 
 func (fs *fontService) putSFNT(entry sfntNameEntry) {
-	fs.sfntCache.Put(entry.key, entry)
+	fs.sfntCache.Put(entry.key, entry, 0)
 }
 
 // SetExternalFontSubsetter attaches an out-of-process Rust CPU-pool font
@@ -556,20 +552,20 @@ func (s *Service) ServeSubtitleFont(
 	}
 
 	getCachedSubset := func(gctx context.Context) (cachedFontSubset, bool) {
-		if s.imageL2 != nil {
-			if raw, gErr := s.imageL2.Get(gctx, l2Key); gErr == nil {
-				if ct, data, decOK := decodeFontL2(raw); decOK {
-					return cachedFontSubset{
-						key:         cacheKey,
-						data:        data,
-						contentType: ct,
-						etag:        etag,
-					}, true
-				}
-			}
+		if s.imageL2 == nil {
 			return cachedFontSubset{}, false
 		}
-		return s.fonts.fallback.Get(cacheKey)
+		if raw, gErr := s.imageL2.Get(gctx, l2Key); gErr == nil {
+			if ct, data, decOK := decodeFontL2(raw); decOK {
+				return cachedFontSubset{
+					key:         cacheKey,
+					data:        data,
+					contentType: ct,
+					etag:        etag,
+				}, true
+			}
+		}
+		return cachedFontSubset{}, false
 	}
 
 	// Unified cache check (single in-process store, no redundant L1+L2 RAM copy).
@@ -615,8 +611,6 @@ func (s *Service) ServeSubtitleFont(
 		}
 		if s.imageL2 != nil {
 			_ = s.imageL2.Put(subCtx, l2Key, encodeFontL2(contentType, subsetBytes))
-		} else {
-			s.fonts.fallback.Put(cacheKey, e, int64(len(subsetBytes)))
 		}
 		return e, nil
 	})
