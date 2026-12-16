@@ -545,13 +545,13 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 		INSERT INTO catalog_items (
 			library_id, kind, canonical_key, title, sort_title,
 			original_title, release_year, premiere_date, parental_rating, community_rating,
-			format_version, overview, tagline, studio_names, genres, tags,
+			overview, tagline, studio_names, genres, tags,
 			external_ids, ratings, artwork, extra, locked_fields, metadata_updated_at
 		)
 		SELECT
 			$1, $2, $3, $4, $5,
 			$6, $7, $8, $9, $10,
-			src.format_version, src.overview, src.tagline, src.studio_names, src.genres, src.tags,
+			src.overview, src.tagline, src.studio_names, src.genres, src.tags,
 			src.external_ids, src.ratings, src.artwork, src.extra, src.locked_fields, now()
 		FROM catalog_items src
 		WHERE src.id = $11
@@ -933,24 +933,23 @@ func mergeUserPlaystates(states []rawUserState) rawUserState {
 }
 
 type rawCatalogMetadata struct {
-	itemID        int64
-	formatVersion int
-	overview      string
-	tagline       string
-	studioNames   []string
-	genres        []string
-	tags          []string
-	externalIDs   map[string]string
-	ratings       map[string]any
-	artwork       map[string]any
-	extra         map[string]any
-	lockedFields  []string
+	itemID       int64
+	overview     string
+	tagline      string
+	studioNames  []string
+	genres       []string
+	tags         []string
+	externalIDs  map[string]string
+	ratings      map[string]any
+	artwork      map[string]any
+	extra        map[string]any
+	lockedFields []string
 }
 
 func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, allIDs []int64) error {
 	rows, err := tx.Query(ctx, `
 		SELECT
-			id, format_version, overview, tagline, studio_names, genres, tags,
+			id, overview, tagline, studio_names, genres, tags,
 			external_ids, ratings, artwork, extra, locked_fields
 		FROM catalog_items
 		WHERE id = ANY($1::bigint[])
@@ -967,7 +966,7 @@ func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, 
 			extRaw, ratingsRaw, artworkRaw, extJSON []byte
 		)
 		if err := rows.Scan(
-			&m.itemID, &m.formatVersion, &m.overview, &m.tagline, &m.studioNames, &m.genres, &m.tags,
+			&m.itemID, &m.overview, &m.tagline, &m.studioNames, &m.genres, &m.tags,
 			&extRaw, &ratingsRaw, &artworkRaw, &extJSON, &m.lockedFields,
 		); err != nil {
 			rows.Close()
@@ -1051,21 +1050,20 @@ func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, 
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE catalog_items
-		SET format_version      = $2,
-		    overview            = $3,
-		    tagline             = $4,
-		    studio_names        = $5,
-		    genres              = $6,
-		    tags                = $7,
-		    external_ids        = $8::jsonb,
-		    ratings             = $9::jsonb,
-		    artwork             = $10::jsonb,
-		    extra               = $11::jsonb,
-		    locked_fields       = $12,
+		SET overview            = $2,
+		    tagline             = $3,
+		    studio_names        = $4,
+		    genres              = $5,
+		    tags                = $6,
+		    external_ids        = $7::jsonb,
+		    ratings             = $8::jsonb,
+		    artwork             = $9::jsonb,
+		    extra               = $10::jsonb,
+		    locked_fields       = $11,
 		    metadata_updated_at = now(),
 		    updated_at          = now()
 		WHERE id = $1`,
-		targetItemID, merged.formatVersion, merged.overview, merged.tagline,
+		targetItemID, merged.overview, merged.tagline,
 		nonNilStrings(merged.studioNames), pg.NormalizeLowerTags(merged.genres), pg.NormalizeLowerTags(merged.tags),
 		string(extBytes), string(ratingsBytes), string(artworkBytes), string(extraBytes),
 		nonNilStrings(merged.lockedFields),
@@ -1077,17 +1075,13 @@ func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, 
 
 func mergeCatalogMetadata(target *rawCatalogMetadata, sources []rawCatalogMetadata, unionedExt map[string]string) rawCatalogMetadata {
 	out := rawCatalogMetadata{
-		formatVersion: 1,
-		externalIDs:   make(map[string]string),
-		ratings:       make(map[string]any),
-		artwork:       make(map[string]any),
-		extra:         make(map[string]any),
+		externalIDs: make(map[string]string),
+		ratings:     make(map[string]any),
+		artwork:     make(map[string]any),
+		extra:       make(map[string]any),
 	}
 	locked := make(map[string]struct{})
 	if target != nil {
-		if target.formatVersion > 0 {
-			out.formatVersion = target.formatVersion
-		}
 		out.overview = target.overview
 		out.tagline = target.tagline
 		out.studioNames = append([]string(nil), target.studioNames...)
@@ -1118,9 +1112,6 @@ func mergeCatalogMetadata(target *rawCatalogMetadata, sources []rawCatalogMetada
 	}
 
 	for _, src := range sources {
-		if target == nil && src.formatVersion > out.formatVersion {
-			out.formatVersion = src.formatVersion
-		}
 		if out.overview == "" && src.overview != "" && !isLocked("overview") {
 			out.overview = src.overview
 		}

@@ -371,7 +371,6 @@ type rowScanner interface {
 func scanStoredMetadataRow(row rowScanner) (StoredMetadata, error) {
 	var (
 		stored          StoredMetadata
-		formatVersion   int
 		releaseYear     *int16
 		premiereDate    *time.Time
 		parentalRating  *int16
@@ -401,7 +400,6 @@ func scanStoredMetadataRow(row rowScanner) (StoredMetadata, error) {
 		&parentalRating,
 		&communityRating,
 		&itemUpdatedAt,
-		&formatVersion,
 		&stored.Canonical.Overview,
 		&stored.Canonical.Tagline,
 		&studios,
@@ -419,10 +417,7 @@ func scanStoredMetadataRow(row rowScanner) (StoredMetadata, error) {
 	}
 
 	stored.Canonical.Format = metacodec.FormatTag
-	if formatVersion <= 0 {
-		formatVersion = metacodec.FormatVersion
-	}
-	stored.Canonical.Version = formatVersion
+	stored.Canonical.Version = metacodec.FormatVersion
 
 	if releaseYear != nil {
 		stored.Canonical.ReleaseYear = int(*releaseYear)

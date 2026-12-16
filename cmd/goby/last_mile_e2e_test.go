@@ -292,7 +292,7 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 		DerivedBlobs: memBlobs,
 	})
 
-	// 1. Widescreen TranscodeSpec + DemuxWindowReader propagates exact dimensions and DemuxRemapped.
+	// 1. Widescreen TranscodeSpec + OpenRemoteRangeURL propagates exact dimensions and remote range opener.
 	_, err = adapter.EnsureSegment(ctx, mediaplane.TranscodeRequest{
 		Mode:          mediaplane.TranscodeModeWindowCMAF,
 		Asset:         mediaplane.AssetMeta{AssetID: 801, MediaRevision: 1, DurationMS: 120_000, Video: &mediaplane.VideoTrackMeta{Index: 0, Codec: "hevc", BitDepth: 10}},
@@ -313,10 +313,9 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 			SelectedAudioIdx: 3,
 			BurnSubtitleIdx:  -1,
 		},
-		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, int64, error) {
-			return io.NopCloser(strings.NewReader("fmp4")), 0, nil
+		OpenRemoteRangeURL: func(context.Context) (string, func(), error) {
+			return "http://127.0.0.1:18080/range/801", func() {}, nil
 		},
-		DemuxInputFormat: "mp4",
 	})
 	if err != nil {
 		t.Fatalf("EnsureSegment widescreen spec: %v", err)
@@ -330,11 +329,11 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 		got1.WindowSpec.AudioStreamIndex != 3 {
 		t.Fatalf("expected structured TranscodeSpec applied verbatim, got %+v", got1.WindowSpec)
 	}
-	if !got1.DemuxRemapped || got1.DemuxInputFormat != "mp4" || got1.DemuxWindowReader == nil {
-		t.Fatalf("expected DemuxWindowReader + DemuxRemapped + DemuxInputFormat=mp4, got remapped=%v fmt=%q", got1.DemuxRemapped, got1.DemuxInputFormat)
+	if got1.OpenRemoteRangeURL == nil {
+		t.Fatal("expected OpenRemoteRangeURL propagated on SegmentRequest")
 	}
 
-	// 2. Subtitle burn-in materializes blob to temp file and clears remote/demux bypass.
+	// 2. Subtitle burn-in materializes blob to temp file and preserves remote range opener.
 	_, err = adapter.EnsureSegment(ctx, mediaplane.TranscodeRequest{
 		Mode: mediaplane.TranscodeModeWindowCMAF,
 		Asset: mediaplane.AssetMeta{
@@ -363,10 +362,9 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 			SelectedAudioIdx: 1,
 			BurnSubtitleIdx:  4,
 		},
-		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, int64, error) {
-			return io.NopCloser(strings.NewReader("fmp4")), 0, nil
+		OpenRemoteRangeURL: func(context.Context) (string, func(), error) {
+			return "http://127.0.0.1:18080/range/802", func() {}, nil
 		},
-		DemuxInputFormat: "mp4",
 	})
 	if err != nil {
 		t.Fatalf("EnsureSegment burn subtitle: %v", err)
@@ -385,8 +383,8 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	if len(got2.WindowSpec.BurnSubtitleData) == 0 || got2.WindowSpec.BurnSubtitleExt != ".ass" || !strings.Contains(string(got2.WindowSpec.BurnSubtitleData), "BurnTest") {
 		t.Fatalf("expected inline BurnSubtitleData (.ass) for remote-safe burn-in, got ext=%q len=%d", got2.WindowSpec.BurnSubtitleExt, len(got2.WindowSpec.BurnSubtitleData))
 	}
-	if got2.DemuxWindowReader == nil || !got2.DemuxRemapped {
-		t.Fatalf("expected remote-safe inline burn-in (<=4 MiB) to preserve DemuxWindowReader, got reader=%v remapped=%v", got2.DemuxWindowReader != nil, got2.DemuxRemapped)
+	if got2.OpenRemoteRangeURL == nil {
+		t.Fatal("expected remote-safe inline burn-in to preserve OpenRemoteRangeURL")
 	}
 
 	// 3. Interlaced + PreserveHDR (10-bit HDR10 with ToneMapSDR=false) + Bitmap PGS burn-in.
@@ -416,7 +414,7 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	})
 	_, err = adapterWithRange.EnsureSegment(ctx, mediaplane.TranscodeRequest{
 		Mode:    mediaplane.TranscodeModeWindowCMAF,
-		Backend: memBackend, // non-POSIX backend without DemuxWindowReader
+		Backend: memBackend,
 		Asset: mediaplane.AssetMeta{
 			AssetID:       803,
 			RelPath:       "movies/hdr-pgs.mkv",
@@ -457,45 +455,6 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	}
 	if got3.WindowSpec.BurnSubtitleStreamIndex != 5 || got3.WindowSpec.BurnSubtitleCodec != "pgs" || got3.WindowSpec.BurnSubtitlePath != "" {
 		t.Fatalf("expected bitmap PGS burn-in stream=5 codec=pgs, got %+v", got3.WindowSpec)
-	}
-	if got3.DemuxWindowReader != nil {
-		t.Fatalf("non-POSIX unindexable asset must NOT fabricate fake OpenRange(0,0) DemuxWindowReader")
-	}
-
-	// 4. Raw Matroska DemuxWindowReader preserves DemuxInputFormat="matroska", DemuxRemapped=false
-	//    (original container stream indices), and stays enabled even for bitmap PGS burn-in.
-	_, err = adapterWithRange.EnsureSegment(ctx, mediaplane.TranscodeRequest{
-		Mode:    mediaplane.TranscodeModeWindowCMAF,
-		Backend: memBackend,
-		Asset: mediaplane.AssetMeta{
-			AssetID:       804,
-			RelPath:       "movies/hdr-pgs.mkv",
-			Container:     "mkv",
-			MediaRevision: 1,
-			DurationMS:    120_000,
-			Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "hevc", BitDepth: 10},
-			Subtitles:     []mediaplane.SubtitleMeta{{Index: 5, Codec: "hdmv_pgs_subtitle"}},
-		},
-		Claims:        ticket.Claims{UserID: 1, SessionID: 14, AssetID: 804},
-		ProfileHash:   hdrPgsProfile,
-		Track:         "muxed",
-		AudioTrackIdx: 2,
-		SegmentIndex:  0,
-		GridMS:        4000,
-		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, int64, error) {
-			return io.NopCloser(strings.NewReader("mkv-window")), 0, nil
-		},
-		DemuxInputFormat: "matroska",
-	})
-	if err != nil {
-		t.Fatalf("EnsureSegment raw mkv+pgs: %v", err)
-	}
-	runner.mu.Lock()
-	got4 := runner.lastReq
-	runner.mu.Unlock()
-	if got4.DemuxWindowReader == nil || got4.DemuxInputFormat != "matroska" || got4.DemuxRemapped {
-		t.Fatalf("expected raw matroska DemuxWindowReader with DemuxRemapped=false, got reader=%v fmt=%q remapped=%v",
-			got4.DemuxWindowReader != nil, got4.DemuxInputFormat, got4.DemuxRemapped)
 	}
 }
 

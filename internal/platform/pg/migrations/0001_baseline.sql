@@ -111,7 +111,6 @@ CREATE TABLE IF NOT EXISTS catalog_items (
     premiere_date       DATE,
     parental_rating     SMALLINT,
     community_rating    REAL,
-    format_version      INTEGER NOT NULL DEFAULT 1,
     overview            TEXT NOT NULL DEFAULT '',
     tagline             TEXT NOT NULL DEFAULT '',
     studio_names        TEXT[] NOT NULL DEFAULT '{}',
@@ -234,7 +233,6 @@ CREATE TABLE IF NOT EXISTS media_assets (
     duration_ms    BIGINT NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
     bitrate_bps    BIGINT NOT NULL DEFAULT 0 CHECK (bitrate_bps >= 0),
     media_revision        INTEGER NOT NULL DEFAULT 1,
-    jobs_revision         INTEGER NOT NULL DEFAULT 0,
     local_ingest_revision BIGINT NOT NULL DEFAULT 0,
     status                TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'missing')),
     probe_source          TEXT NOT NULL DEFAULT 'pending' CHECK (probe_source IN ('pending', 'rust', 'failed')),
@@ -255,6 +253,10 @@ CREATE INDEX IF NOT EXISTS media_assets_lib_fp_idx
 CREATE INDEX IF NOT EXISTS media_assets_local_ingest_pending_idx
     ON media_assets (library_id, id)
     WHERE status = 'active' AND local_ingest_revision < media_revision;
+
+CREATE INDEX IF NOT EXISTS media_assets_probe_attention_idx
+    ON media_assets (library_id, id)
+    WHERE status = 'active' AND probe_source IN ('failed', 'pending');
 
 CREATE TABLE IF NOT EXISTS media_versions (
     edition_key          TEXT NOT NULL DEFAULT '' CHECK (char_length(edition_key) <= 80),
@@ -286,7 +288,6 @@ CREATE TABLE IF NOT EXISTS playable_segments (
     asset_id     BIGINT  NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
     start_ms     BIGINT  NOT NULL DEFAULT 0 CHECK (start_ms >= 0),
     end_ms       BIGINT  NOT NULL DEFAULT 0 CHECK (end_ms = 0 OR end_ms > start_ms),
-    playlist_ref TEXT    NOT NULL DEFAULT '',
     PRIMARY KEY (version_id, part_index)
 );
 

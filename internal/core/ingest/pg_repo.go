@@ -510,12 +510,11 @@ func (r *PGRepository) upsertBatchInternal(
 		enqueued int
 	)
 	err := r.runTx(ctx, func(tx pgx.Tx) error {
-		markJobsSynced := txEnq != nil
 		touchSearchInBatch := len(batch.MissingPaths) == 0
 		var unstampedItemIDs []int64
 		if len(batch.Assets) > 0 {
 			var err error
-			records, err = r.upsertAssetsBulkTx(ctx, tx, libraryID, batch.Assets, batch.LibraryWasEmpty, markJobsSynced, touchSearchInBatch, &unstampedItemIDs)
+			records, err = r.upsertAssetsBulkTx(ctx, tx, libraryID, batch.Assets, batch.LibraryWasEmpty, touchSearchInBatch, &unstampedItemIDs)
 			if err != nil {
 				return err
 			}

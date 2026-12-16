@@ -1223,7 +1223,7 @@ func TestTranscodeSpecStatelessDecodeAndPropagation(t *testing.T) {
 	}
 }
 
-func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
+func TestRemoteRangeURLInputAttachment(t *testing.T) {
 	// Build a 16-second (4 GOP x 4s) MP4 with substantial payloads so a single 4s
 	// window is provably much smaller than the full file.
 	mp4Bytes := buildMultiGOPSyntheticAVMP4(4, 4, 4096, 512)
@@ -1236,10 +1236,10 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	}
 	defer func() { _ = memStore.Close() }()
 
-	mockTC := &mockTranscodeProvider{nodeTag: "demux-node"}
+	mockTC := &mockTranscodeProvider{nodeTag: "range-node"}
 	svc, err := NewService(Config{
-		Signer:       newTestSigner(t),
-		Transcoder:   mockTC,
+		Signer:      newTestSigner(t),
+		Transcoder:  mockTC,
 		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
@@ -1262,8 +1262,7 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 					Container:     "mp4",
 					DurationMS:    16_000,
 					MediaRevision: 1,
-					// Non-CMAF audio codec -> must NOT attach DemuxWindowReader!
-					AudioTracks: []TrackMeta{{Index: 1, Codec: "truehd", Language: "eng", Channels: 8, IsDefault: true}},
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "truehd", Language: "eng", Channels: 8, IsDefault: true}},
 				},
 				503: {
 					AssetID:       503,
@@ -1286,7 +1285,7 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 501, MediaRevision: 1, AllowTranscode: true}
 	defer func() { _ = svc.Close() }()
 
-	// 1. Tier 3 remote MP4 -> OpenRemoteRangeURL attached (no Go fMP4 DemuxWindowReader double-mux).
+	// 1. Tier 3 remote MP4 -> OpenRemoteRangeURL attached.
 	rec := httptest.NewRecorder()
 	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 501, "1080p-8m-h264-aac-111111", 2); err != nil {
 		t.Fatalf("ServeTranscodeSegment (remote mp4): %v", err)
@@ -1295,8 +1294,8 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 call, got %d", len(calls))
 	}
-	if calls[0].OpenRemoteRangeURL == nil || calls[0].DemuxWindowReader != nil {
-		t.Fatalf("expected OpenRemoteRangeURL and nil DemuxWindowReader for remote MP4, got rangeURL=%v demux=%v", calls[0].OpenRemoteRangeURL != nil, calls[0].DemuxWindowReader != nil)
+	if calls[0].OpenRemoteRangeURL == nil {
+		t.Fatal("expected OpenRemoteRangeURL for remote MP4")
 	}
 	rangeURL, cleanupRange, err := calls[0].OpenRemoteRangeURL(context.Background())
 	if err != nil {
@@ -1323,8 +1322,8 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	}
 	calls = mockTC.snapshotCalls()
 	audioReq := calls[len(calls)-1]
-	if audioReq.OpenRemoteRangeURL == nil || audioReq.DemuxWindowReader != nil {
-		t.Fatalf("expected audio OpenRemoteRangeURL without Go fMP4 re-mux, got rangeURL=%v demux=%v", audioReq.OpenRemoteRangeURL != nil, audioReq.DemuxWindowReader != nil)
+	if audioReq.OpenRemoteRangeURL == nil {
+		t.Fatal("expected audio OpenRemoteRangeURL")
 	}
 
 	// 3. Non-CMAF audio (TrueHD) on a remote MP4: both Tier 3 video AND Tier 2 audio
@@ -1334,15 +1333,15 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims502, 502, "1080p-8m-h264-aac-333333", 0); err != nil {
 		t.Fatalf("ServeTranscodeSegment (truehd video-only): %v", err)
 	}
-	if last := mockTC.snapshotCalls()[len(mockTC.snapshotCalls())-1]; last.OpenRemoteRangeURL == nil || last.DemuxWindowReader != nil {
-		t.Fatalf("expected OpenRemoteRangeURL for remote MP4 with TrueHD audio, got rangeURL=%v demux=%v", last.OpenRemoteRangeURL != nil, last.DemuxWindowReader != nil)
+	if last := mockTC.snapshotCalls()[len(mockTC.snapshotCalls())-1]; last.OpenRemoteRangeURL == nil {
+		t.Fatal("expected OpenRemoteRangeURL for remote MP4 with TrueHD audio")
 	}
 	rec = httptest.NewRecorder()
 	if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims502, 502, "audio-aac-c2-an", "audio-1", 0); err != nil {
 		t.Fatalf("ServeHybridAudioSegment (truehd): %v", err)
 	}
-	if last := mockTC.snapshotCalls()[len(mockTC.snapshotCalls())-1]; last.OpenRemoteRangeURL == nil || last.DemuxWindowReader != nil {
-		t.Fatalf("expected OpenRemoteRangeURL for remote TrueHD audio track, got rangeURL=%v demux=%v", last.OpenRemoteRangeURL != nil, last.DemuxWindowReader != nil)
+	if last := mockTC.snapshotCalls()[len(mockTC.snapshotCalls())-1]; last.OpenRemoteRangeURL == nil {
+		t.Fatal("expected OpenRemoteRangeURL for remote TrueHD audio track")
 	}
 
 	// 4. Embedded subtitle burn-in on remote asset -> OpenRemoteRangeURL preserves all container streams.
@@ -1362,8 +1361,8 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 501, burnProfile, 0); err != nil {
 		t.Fatalf("ServeTranscodeSegment (burn-in): %v", err)
 	}
-	if last := mockTC.snapshotCalls()[len(mockTC.snapshotCalls())-1]; last.OpenRemoteRangeURL == nil || last.DemuxWindowReader != nil {
-		t.Fatalf("expected OpenRemoteRangeURL for remote embedded subtitle burn-in, got rangeURL=%v demux=%v", last.OpenRemoteRangeURL != nil, last.DemuxWindowReader != nil)
+	if last := mockTC.snapshotCalls()[len(mockTC.snapshotCalls())-1]; last.OpenRemoteRangeURL == nil {
+		t.Fatal("expected OpenRemoteRangeURL for remote embedded subtitle burn-in")
 	}
 
 	// 5. Exotic remote container (.avi) -> OpenRemoteRangeURL works uniformly across all containers.
@@ -1372,12 +1371,12 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims503, 503, "1080p-8m-h264-aac-444444", 0); err != nil {
 		t.Fatalf("ServeTranscodeSegment (avi): %v", err)
 	}
-	if last := mockTC.snapshotCalls()[len(mockTC.snapshotCalls())-1]; last.OpenRemoteRangeURL == nil || last.DemuxWindowReader != nil {
-		t.Fatalf("expected OpenRemoteRangeURL for remote AVI container, got rangeURL=%v demux=%v", last.OpenRemoteRangeURL != nil, last.DemuxWindowReader != nil)
+	if last := mockTC.snapshotCalls()[len(mockTC.snapshotCalls())-1]; last.OpenRemoteRangeURL == nil {
+		t.Fatal("expected OpenRemoteRangeURL for remote AVI container")
 	}
 }
 
-func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T) {
+func TestLocalPOSIXBackendSkipsRemoteRangeAndTier3IndexBuild(t *testing.T) {
 	mp4Bytes := buildMultiGOPSyntheticAVMP4(4, 4, 2048, 256)
 	mkvBytes := buildTestMultiTrackMKV(t, 3)
 
@@ -1438,7 +1437,7 @@ func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T)
 		}
 	}
 
-	t.Run("POSIX backend never attaches DemuxWindowReader and skips Tier 3 index build", func(t *testing.T) {
+	t.Run("POSIX backend skips OpenRemoteRangeURL and Tier 3 index build", func(t *testing.T) {
 		spy := newTestRemuxEngine()
 		mockTC := &mockTranscodeProvider{nodeTag: "posix-node"}
 		svc, err := NewService(Config{
@@ -1452,7 +1451,7 @@ func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T)
 		}
 		defer func() { _ = svc.Close() }()
 
-		// Tier 3 video transcode on POSIX MP4 and MKV must NOT attach DemuxWindowReader
+		// Tier 3 video transcode on POSIX MP4 and MKV must NOT attach OpenRemoteRangeURL
 		// and must NOT invoke RemuxEngine.BuildIndex.
 		for _, assetID := range []int64{801, 802} {
 			claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: assetID, MediaRevision: 1, AllowTranscode: true}
@@ -1462,16 +1461,15 @@ func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T)
 			}
 			calls := mockTC.snapshotCalls()
 			last := calls[len(calls)-1]
-			if last.DemuxWindowReader != nil || last.DemuxInputFormat != "" {
-				t.Fatalf("Tier 3 POSIX asset=%d attached DemuxWindowReader=%v fmt=%q, want nil/empty",
-					assetID, last.DemuxWindowReader != nil, last.DemuxInputFormat)
+			if last.OpenRemoteRangeURL != nil {
+				t.Fatalf("Tier 3 POSIX asset=%d unexpectedly attached OpenRemoteRangeURL", assetID)
 			}
 		}
 		if got := spy.buildCalls.Load(); got != 0 {
 			t.Fatalf("Tier 3 POSIX transcode invoked BuildIndex %d times, want 0", got)
 		}
 
-		// Tier 2 hybrid audio on POSIX MP4 and MKV must NOT attach DemuxWindowReader,
+		// Tier 2 hybrid audio on POSIX MP4 and MKV must NOT attach OpenRemoteRangeURL,
 		// while preserving natural-GOP SegmentSchedule alignment.
 		for _, tc := range []struct {
 			assetID int64
@@ -1487,9 +1485,8 @@ func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T)
 			}
 			calls := mockTC.snapshotCalls()
 			last := calls[len(calls)-1]
-			if last.DemuxWindowReader != nil || last.DemuxInputFormat != "" {
-				t.Fatalf("Tier 2 POSIX asset=%d attached DemuxWindowReader=%v fmt=%q, want nil/empty",
-					tc.assetID, last.DemuxWindowReader != nil, last.DemuxInputFormat)
+			if last.OpenRemoteRangeURL != nil {
+				t.Fatalf("Tier 2 POSIX asset=%d unexpectedly attached OpenRemoteRangeURL", tc.assetID)
 			}
 			if len(last.SegmentSchedule) == 0 {
 				t.Fatalf("Tier 2 POSIX asset=%d expected natural-GOP SegmentSchedule to be preserved", tc.assetID)
@@ -1525,9 +1522,8 @@ func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T)
 			}
 			calls := mockTC.snapshotCalls()
 			last := calls[len(calls)-1]
-			if last.OpenRemoteRangeURL == nil || last.DemuxWindowReader != nil {
-				t.Fatalf("Tier 3 non-POSIX asset=%d got rangeURL=%v demux=%v, want non-nil/nil",
-					tc.assetID, last.OpenRemoteRangeURL != nil, last.DemuxWindowReader != nil)
+			if last.OpenRemoteRangeURL == nil {
+				t.Fatalf("Tier 3 non-POSIX asset=%d missing OpenRemoteRangeURL", tc.assetID)
 			}
 
 			rec = httptest.NewRecorder()
@@ -1536,9 +1532,8 @@ func TestLocalPOSIXBackendSkipsDemuxWindowReaderAndTier3IndexBuild(t *testing.T)
 			}
 			calls = mockTC.snapshotCalls()
 			last = calls[len(calls)-1]
-			if last.OpenRemoteRangeURL == nil || last.DemuxWindowReader != nil {
-				t.Fatalf("Tier 2 non-POSIX asset=%d got rangeURL=%v demux=%v, want non-nil/nil",
-					tc.assetID, last.OpenRemoteRangeURL != nil, last.DemuxWindowReader != nil)
+			if last.OpenRemoteRangeURL == nil {
+				t.Fatalf("Tier 2 non-POSIX asset=%d missing OpenRemoteRangeURL", tc.assetID)
 			}
 			if len(last.SegmentSchedule) == 0 {
 				t.Fatalf("Tier 2 non-POSIX asset=%d expected SegmentSchedule", tc.assetID)

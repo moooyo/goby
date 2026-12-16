@@ -97,9 +97,6 @@ func (p *Pool) RunJobWithArenaPinned(
 			defer inFile.Close()
 		}
 	}
-	if payload.InputMode == "demux_stream" && input == nil && inFile == nil {
-		input = bytes.NewReader(nil)
-	}
 
 	_, err := p.runJobWithFDs(
 		ctx,

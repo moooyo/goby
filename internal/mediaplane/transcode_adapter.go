@@ -156,13 +156,10 @@ func mapComputeError(err error) error {
 }
 
 // BuildSegmentRequest translates a TranscodeRequest into a compute.SegmentRequest
-// with confined POSIX FD opening, Demux-at-Edge window metadata, and materialized
-// burn-in subtitles/fonts.
+// with confined POSIX FD opening, remote loopback range proxy attachment, and
+// materialized burn-in subtitles/fonts.
 func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req TranscodeRequest) (compute.SegmentRequest, error) {
-	var (
-		inputPath     string
-		openLocalFile func(context.Context) (*os.File, error)
-	)
+	var openLocalFile func(context.Context) (*os.File, error)
 	if posix, ok := req.Backend.(*storage.POSIXBackend); ok && posix != nil {
 		if _, err := posix.Stat(ctx, req.Asset.RelPath); err != nil {
 			return compute.SegmentRequest{}, err
@@ -198,13 +195,6 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 
 	if openLocalFile == nil && req.OpenRemoteRangeURL != nil {
 		segReq.OpenRemoteRangeURL = req.OpenRemoteRangeURL
-	} else if openLocalFile == nil && req.DemuxWindowReader != nil {
-		segReq.DemuxWindowReader = req.DemuxWindowReader
-		segReq.DemuxInputFormat = req.DemuxInputFormat
-		segReq.DemuxRemapped = req.DemuxInputFormat != "matroska"
-		if inputPath == "" {
-			inputPath = "pipe:0"
-		}
 	}
 
 	resolvedSpec := resolveTranscodeSpec(req.Spec, req.ProfileHash)
@@ -235,7 +225,6 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 			audioDurCapMS = req.Claims.SegmentEndMS - req.StartMS
 		}
 		segReq.AudioSpec = &hwspec.AudioTranscodeSpec{
-			Input:             inputPath,
 			AudioStreamIndex:  audioIdx,
 			AudioCodec:        audioCodec,
 			Channels:          channels,
@@ -292,11 +281,6 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 				if sub, ok := findSubtitleMeta(req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); ok && isBitmapSubtitleCodec(sub.Codec) {
 					burnSubStreamIdx = sub.Index
 					burnSubCodec = canonicalBitmapSubtitleCodec(sub.Codec)
-					if segReq.DemuxInputFormat != "matroska" {
-						segReq.DemuxWindowReader = nil
-						segReq.DemuxInputFormat = ""
-						segReq.DemuxRemapped = false
-					}
 				} else if p, bErr := a.MaterializeBurnSubtitle(ctx, req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); bErr == nil && p != "" {
 					burnSubPath = p
 					if len(req.Asset.Attachments) > 0 || a.burnCache.HasSharedFonts() {
@@ -320,10 +304,6 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 					if inlineBytes, ext, ok := compute.ReadInlineBurnSubtitleFile(p); ok {
 						burnSubData = inlineBytes
 						burnSubExt = ext
-					} else {
-						segReq.DemuxWindowReader = nil
-						segReq.DemuxInputFormat = ""
-						segReq.DemuxRemapped = false
 					}
 				}
 			}
@@ -346,7 +326,6 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 		}
 
 		wSpec := &hwspec.WindowTranscodeSpec{
-			Input:                   inputPath,
 			VideoStreamIndex:        0,
 			AudioStreamIndex:        audioIdx,
 			StartMS:                 req.StartMS,

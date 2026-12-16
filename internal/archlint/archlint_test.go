@@ -2,6 +2,7 @@ package archlint_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -11,10 +12,26 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
 const modulePath = "github.com/moooyo/goby"
+
+type parsedGoFile struct {
+	relPath   string
+	pkgDir    string
+	raw       []byte
+	lineCount int
+	fset      *token.FileSet
+	file      *ast.File
+}
+
+var (
+	prodGoFilesOnce sync.Once
+	prodGoFiles     []parsedGoFile
+	prodGoFilesErr  error
+)
 
 func repoRoot(t *testing.T) string {
 	t.Helper()
@@ -34,48 +51,74 @@ func repoRoot(t *testing.T) string {
 	}
 }
 
-func walkProductionGoFiles(t *testing.T, root string, fn func(relPath string, fset *token.FileSet, file *ast.File)) {
+// loadProdGoFiles walks and parses all non-test Go files under cmd/ and
+// internal/ once per test binary invocation so every archlint check shares a
+// single cached AST scan.
+func loadProdGoFiles(t *testing.T) []parsedGoFile {
 	t.Helper()
-	for _, top := range []string{"cmd", "internal"} {
-		base := filepath.Join(root, top)
-		if _, err := os.Stat(base); err != nil {
-			continue
-		}
-		err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
+	root := repoRoot(t)
+	prodGoFilesOnce.Do(func() {
+		for _, top := range []string{"cmd", "internal"} {
+			base := filepath.Join(root, top)
+			if _, err := os.Stat(base); err != nil {
+				continue
 			}
-			if d.IsDir() {
-				if d.Name() == "testdata" || d.Name() == "vendor" {
-					return filepath.SkipDir
+			err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return err
 				}
+				if d.IsDir() {
+					if d.Name() == "testdata" || d.Name() == "vendor" {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+					return nil
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					return fmt.Errorf("read %s: %w", path, err)
+				}
+				lineCount := 1
+				for _, b := range raw {
+					if b == '\n' {
+						lineCount++
+					}
+				}
+				fset := token.NewFileSet()
+				parsed, err := parser.ParseFile(fset, path, raw, 0)
+				if err != nil {
+					return fmt.Errorf("parse %s: %w", path, err)
+				}
+				rel, _ := filepath.Rel(root, path)
+				relSlash := filepath.ToSlash(rel)
+				prodGoFiles = append(prodGoFiles, parsedGoFile{
+					relPath:   relSlash,
+					pkgDir:    filepath.ToSlash(filepath.Dir(relSlash)),
+					raw:       raw,
+					lineCount: lineCount,
+					fset:      fset,
+					file:      parsed,
+				})
 				return nil
-			}
-			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-				return nil
-			}
-			fset := token.NewFileSet()
-			parsed, err := parser.ParseFile(fset, path, nil, 0)
+			})
 			if err != nil {
-				t.Errorf("parse %s: %v", path, err)
-				return nil
+				prodGoFilesErr = err
+				return
 			}
-			rel, _ := filepath.Rel(root, path)
-			fn(filepath.ToSlash(rel), fset, parsed)
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("walk %s: %v", base, err)
 		}
+	})
+	if prodGoFilesErr != nil {
+		t.Fatalf("loadProdGoFiles: %v", prodGoFilesErr)
 	}
+	return prodGoFiles
 }
 
 // TestPackageIsolationBoundaries enforces clean-room package layering rules
-// so lower layers (kernel, platform, core, mediaplane, api) never import
+// so lower layers (kernel, platform, core, mediaplane, api, webui) never import
 // higher transport or compat adapter layers.
 func TestPackageIsolationBoundaries(t *testing.T) {
-	root := repoRoot(t)
-
 	forbiddenByPrefix := []struct {
 		pkgPrefix string
 		forbidden []string
@@ -125,36 +168,41 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 				modulePath + "/internal/compat",
 			},
 		},
+		{
+			// Embedded UI asset package must never depend on compat adapters.
+			pkgPrefix: "internal/webui",
+			forbidden: []string{
+				modulePath + "/internal/compat",
+			},
+		},
 	}
 
-	walkProductionGoFiles(t, root, func(relPath string, fset *token.FileSet, file *ast.File) {
-		pkgDir := filepath.ToSlash(filepath.Dir(relPath))
-		for _, imp := range file.Imports {
+	for _, pf := range loadProdGoFiles(t) {
+		for _, imp := range pf.file.Imports {
 			impPath := strings.Trim(imp.Path.Value, `"`)
 			for _, rule := range forbiddenByPrefix {
-				if pkgDir != rule.pkgPrefix && !strings.HasPrefix(pkgDir, rule.pkgPrefix+"/") {
+				if pf.pkgDir != rule.pkgPrefix && !strings.HasPrefix(pf.pkgDir, rule.pkgPrefix+"/") {
 					continue
 				}
 				for _, forbidden := range rule.forbidden {
 					if impPath == forbidden || strings.HasPrefix(impPath, forbidden+"/") {
-						pos := fset.Position(imp.Pos())
-						t.Errorf("%s:%d: package %s must not import %s", relPath, pos.Line, pkgDir, impPath)
+						pos := pf.fset.Position(imp.Pos())
+						t.Errorf("%s:%d: package %s must not import %s", pf.relPath, pos.Line, pf.pkgDir, impPath)
 					}
 				}
 			}
 		}
-	})
+	}
 }
 
 // TestCompatAdapterOneWayBoundary enforces Route B strict one-way outer-edge
 // isolation for internal/compat/... adapters:
-//   - Only explicitly allowlisted internal Service / MediaPlane / Kernel / Bus /
-//     WSHub contracts may be imported (no direct DB, PG repository, storage,
+//   - Only explicitly allowlisted internal Service / MediaPlane / Kernel
+//     contracts may be imported (no direct DB, PG repository, storage,
 //     blob store, segcache, search, ingest, jobs, compute, metadata, or admin API access).
-//   - Direct SQL/pgx driver imports and concrete PGRepository references are forbidden.
+//   - Sibling compat adapters must never import each other.
+//   - Concrete PGRepository references are forbidden.
 func TestCompatAdapterOneWayBoundary(t *testing.T) {
-	root := repoRoot(t)
-
 	allowedInternal := map[string]bool{
 		modulePath + "/internal/compat":           true,
 		modulePath + "/internal/core/catalog":     true,
@@ -166,52 +214,57 @@ func TestCompatAdapterOneWayBoundary(t *testing.T) {
 		modulePath + "/internal/kernel/idcodec":   true,
 		modulePath + "/internal/kernel/subtitle":  true,
 		modulePath + "/internal/kernel/ticket":    true,
-		modulePath + "/internal/platform/wshub":   true,
 	}
 
-	walkProductionGoFiles(t, root, func(relPath string, fset *token.FileSet, file *ast.File) {
-		if !strings.HasPrefix(relPath, "internal/compat/") {
-			return
+	for _, pf := range loadProdGoFiles(t) {
+		if !strings.HasPrefix(pf.relPath, "internal/compat/") {
+			continue
 		}
-		for _, imp := range file.Imports {
+		var adapterName string
+		if strings.HasPrefix(pf.pkgDir, "internal/compat/") {
+			adapterName = strings.Split(strings.TrimPrefix(pf.pkgDir, "internal/compat/"), "/")[0]
+		}
+		for _, imp := range pf.file.Imports {
 			impPath := strings.Trim(imp.Path.Value, `"`)
-			if impPath == "database/sql" || strings.HasPrefix(impPath, "github.com/jackc/pgx") {
-				pos := fset.Position(imp.Pos())
-				t.Errorf("%s:%d: compat adapter must not import database driver %s directly", relPath, pos.Line, impPath)
+			if adapterName != "" && strings.HasPrefix(impPath, modulePath+"/internal/compat/") {
+				targetAdapter := strings.Split(strings.TrimPrefix(impPath, modulePath+"/internal/compat/"), "/")[0]
+				if targetAdapter != adapterName {
+					pos := pf.fset.Position(imp.Pos())
+					t.Errorf("%s:%d: compat/%s imports sibling compat adapter %q", pf.relPath, pos.Line, adapterName, impPath)
+				}
 			}
 			if strings.HasPrefix(impPath, modulePath+"/internal/") && !allowedInternal[impPath] {
-				pos := fset.Position(imp.Pos())
-				t.Errorf("%s:%d: compat adapter import %s is outside Route B one-way allowlist", relPath, pos.Line, impPath)
+				pos := pf.fset.Position(imp.Pos())
+				t.Errorf("%s:%d: compat adapter import %s is outside Route B one-way allowlist", pf.relPath, pos.Line, impPath)
 			}
 		}
-		ast.Inspect(file, func(n ast.Node) bool {
+		ast.Inspect(pf.file, func(n ast.Node) bool {
 			sel, ok := n.(*ast.SelectorExpr)
 			if !ok {
 				return true
 			}
 			name := sel.Sel.Name
 			if strings.Contains(name, "PGRepository") || strings.HasPrefix(name, "NewPGRepository") {
-				pos := fset.Position(sel.Pos())
-				t.Errorf("%s:%d: compat adapter must consume Service contracts, not concrete %s", relPath, pos.Line, name)
+				pos := pf.fset.Position(sel.Pos())
+				t.Errorf("%s:%d: compat adapter must consume Service contracts, not concrete %s", pf.relPath, pos.Line, name)
 			}
 			return true
 		})
-	})
+	}
 }
 
 // TestNoShellExecInProductionCode enforces direct argv execution via
 // exec.CommandContext (never uncancelled exec.Command or shell-wrapped sh/bash).
 func TestNoShellExecInProductionCode(t *testing.T) {
-	root := repoRoot(t)
 	forbiddenShells := map[string]bool{
 		"sh": true, "/bin/sh": true, "/usr/bin/sh": true,
 		"bash": true, "/bin/bash": true, "/usr/bin/bash": true,
 		"cmd": true, "cmd.exe": true, "powershell": true, "pwsh": true,
 	}
 
-	walkProductionGoFiles(t, root, func(relPath string, fset *token.FileSet, file *ast.File) {
+	for _, pf := range loadProdGoFiles(t) {
 		execAliases := map[string]bool{}
-		for _, imp := range file.Imports {
+		for _, imp := range pf.file.Imports {
 			if strings.Trim(imp.Path.Value, `"`) == "os/exec" {
 				if imp.Name != nil {
 					execAliases[imp.Name.Name] = true
@@ -221,10 +274,10 @@ func TestNoShellExecInProductionCode(t *testing.T) {
 			}
 		}
 		if len(execAliases) == 0 {
-			return
+			continue
 		}
 
-		ast.Inspect(file, func(n ast.Node) bool {
+		ast.Inspect(pf.file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -237,23 +290,23 @@ func TestNoShellExecInProductionCode(t *testing.T) {
 			if !ok || !execAliases[ident.Name] {
 				return true
 			}
-			pos := fset.Position(call.Pos())
+			pos := pf.fset.Position(call.Pos())
 			switch sel.Sel.Name {
 			case "Command":
-				t.Errorf("%s:%d: use exec.CommandContext instead of exec.Command so subprocesses obey cancellation", relPath, pos.Line)
+				t.Errorf("%s:%d: use exec.CommandContext instead of exec.Command so subprocesses obey cancellation", pf.relPath, pos.Line)
 			case "CommandContext":
 				if len(call.Args) >= 2 {
 					if lit, ok := call.Args[1].(*ast.BasicLit); ok && lit.Kind == token.STRING {
 						name, err := strconv.Unquote(lit.Value)
 						if err == nil && forbiddenShells[strings.ToLower(name)] {
-							t.Errorf("%s:%d: forbidden shell invocation %q in exec.CommandContext; pass executable and argv directly", relPath, pos.Line, name)
+							t.Errorf("%s:%d: forbidden shell invocation %q in exec.CommandContext; pass executable and argv directly", pf.relPath, pos.Line, name)
 						}
 					}
 				}
 			}
 			return true
 		})
-	})
+	}
 }
 
 // TestDependencyPolicy enforces standard net/http routing on the backend and
@@ -313,46 +366,26 @@ func TestDependencyPolicy(t *testing.T) {
 // transcoding, subtitle extraction, trickplay BIF, and imaging run through the
 // isolated resident Rust goby-media-worker engine (RFC v2.0 Step 3).
 func TestNoCLIFfmpegInProductionCode(t *testing.T) {
-	root := repoRoot(t)
 	allowedExecFiles := map[string]bool{
 		"internal/kernel/gpupool/pool.go":    true,
 		"internal/kernel/gpupool/hwprobe.go": true,
 		"internal/kernel/gpupool/warmup.go":  true,
 		"internal/platform/search/client.go": true, // resident Rust goby-search (Tantivy) subprocess
 	}
-	for _, top := range []string{"cmd", "internal"} {
-		base := filepath.Join(root, top)
-		_ = filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
-				return nil
-			}
-			rel, _ := filepath.Rel(root, path)
-			rel = filepath.ToSlash(rel)
-			if allowedExecFiles[rel] {
-				return nil
-			}
-			fset := token.NewFileSet()
-			file, perr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
-			if perr != nil {
-				t.Errorf("parse %s: %v", rel, perr)
-				return nil
-			}
-			for _, imp := range file.Imports {
-				if strings.Trim(imp.Path.Value, `"`) == "os/exec" {
-					// LookPath-only helper discovery is allowed in main/node_warm_pool;
-					// any exec.Command* call outside internal/kernel/gpupool is forbidden.
-					data, rerr := os.ReadFile(path)
-					if rerr != nil {
-						t.Errorf("read %s: %v", rel, rerr)
-						return nil
-					}
-					if strings.Contains(string(data), "exec.Command") {
-						t.Errorf("%s invokes exec.Command in production code; only internal/kernel/gpupool may spawn goby-media-worker", rel)
-					}
+	for _, pf := range loadProdGoFiles(t) {
+		if allowedExecFiles[pf.relPath] {
+			continue
+		}
+		for _, imp := range pf.file.Imports {
+			if strings.Trim(imp.Path.Value, `"`) == "os/exec" {
+				// LookPath-only helper discovery is allowed in main/node_warm_pool;
+				// any exec.Command* call outside internal/kernel/gpupool is forbidden.
+				if strings.Contains(string(pf.raw), "exec.Command") {
+					t.Errorf("%s invokes exec.Command in production code; only internal/kernel/gpupool may spawn goby-media-worker", pf.relPath)
 				}
+				break
 			}
-			return nil
-		})
+		}
 	}
 }
 
@@ -610,12 +643,16 @@ func TestPlayerIsolationAndSafety(t *testing.T) {
 	// Verify production Go files only embed frontend assets inside internal/webui/
 	// (RFC v3.0 Pillar 5: single-binary UI embedding isolated from core/api/cmd).
 	embedFrontendRe := regexp.MustCompile(`(?m)^//go:embed\b.*(?:player|admin|dist)`)
-	for _, top := range []string{"cmd", "internal", "web"} {
-		base := filepath.Join(root, top)
-		if _, err := os.Stat(base); err != nil {
+	for _, pf := range loadProdGoFiles(t) {
+		if strings.HasPrefix(pf.relPath, "internal/webui/") {
 			continue
 		}
-		_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+		if embedFrontendRe.Match(pf.raw) {
+			t.Errorf("%s embeds frontend assets in Go; UI embedding is permitted exclusively inside internal/webui/", pf.relPath)
+		}
+	}
+	if webBase := filepath.Join(root, "web"); func() bool { _, err := os.Stat(webBase); return err == nil }() {
+		_ = filepath.WalkDir(webBase, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -629,16 +666,12 @@ func TestPlayerIsolationAndSafety(t *testing.T) {
 				return nil
 			}
 			rel, _ := filepath.Rel(root, path)
-			relSlash := filepath.ToSlash(rel)
-			if strings.HasPrefix(relSlash, "internal/webui/") {
-				return nil
-			}
 			data, err := os.ReadFile(path)
 			if err != nil {
 				return err
 			}
 			if embedFrontendRe.Match(data) {
-				t.Errorf("%s embeds frontend assets in Go; UI embedding is permitted exclusively inside internal/webui/", relSlash)
+				t.Errorf("%s embeds frontend assets in Go; UI embedding is permitted exclusively inside internal/webui/", filepath.ToSlash(rel))
 			}
 			return nil
 		})

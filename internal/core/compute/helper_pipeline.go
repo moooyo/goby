@@ -89,9 +89,6 @@ func BuildHelperPayload(
 		})
 
 		payload.InputFormat = s.InputFormat
-		if payload.InputFormat == "" && payload.InputMode == InputModeDemuxStream && req.DemuxInputFormat != "" {
-			payload.InputFormat = req.DemuxInputFormat
-		}
 		payload.StartMS = s.StartMS
 		payload.PreRollMS = s.PreRollMS
 		payload.DurationMS = s.DurationMS
@@ -140,9 +137,6 @@ func BuildHelperPayload(
 			s.StartMS = startMS
 		}
 		payload.InputFormat = s.InputFormat
-		if payload.InputFormat == "" && payload.InputMode == InputModeDemuxStream && req.DemuxInputFormat != "" {
-			payload.InputFormat = req.DemuxInputFormat
-		}
 		payload.StartMS = s.StartMS
 		payload.PreRollMS = s.PreRollMS
 		payload.DurationMS = s.DurationMS
