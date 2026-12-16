@@ -249,7 +249,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 					s.applyHomeOverlay(flightCtx, access, &cached, limit)
 					return cached, nil
 				}
-				loaded, err := s.loadHomePG(flightCtx, access, limit)
+				loaded, err := s.loadHomePG(flightCtx, access, limit, catGen)
 				if err != nil {
 					return HomeResult{}, err
 				}
@@ -268,7 +268,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 		}
 	}
 
-	res, err := s.loadHomePG(ctx, access, limit)
+	res, err := s.loadHomePG(ctx, access, limit, catGen)
 	if err != nil {
 		return HomeResult{}, err
 	}
@@ -278,7 +278,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 	return res, nil
 }
 
-func (s *Service) loadHomePG(ctx context.Context, access UserAccess, limit int) (HomeResult, error) {
+func (s *Service) loadHomePG(ctx context.Context, access UserAccess, limit int, catGen uint64) (HomeResult, error) {
 	libs, err := s.getLibrariesPG(ctx)
 	if err != nil {
 		return HomeResult{}, err
@@ -294,23 +294,51 @@ func (s *Service) loadHomePG(ctx context.Context, access UserAccess, limit int) 
 	if len(libIDs) == 0 {
 		return res, nil
 	}
+	if !slices.IsSorted(libIDs) {
+		slices.Sort(libIDs)
+	}
+	usedSharedLatest := false
 	if s.repo != nil {
-		resume, nextUp, latest, err := s.repo.QueryHome(ctx, access, libIDs, limit)
-		if err != nil {
-			return HomeResult{}, err
+		_, canOverlay := s.repo.(userStateSummaryLoader)
+		if canOverlay && s.homeCache != nil && !access.HasItemFilters() && limit <= 100 {
+			latest, err := s.loadHomeLatestShared(ctx, access, libIDs, limit, catGen)
+			if err != nil {
+				return HomeResult{}, err
+			}
+			res.Latest = latest
+			usedSharedLatest = true
+			if access.UserID != 0 {
+				resume, err := s.repo.QueryHomeResume(ctx, access, libIDs, limit)
+				if err != nil {
+					return HomeResult{}, err
+				}
+				nextUp, err := s.repo.QueryHomeNextUp(ctx, access, libIDs, limit)
+				if err != nil {
+					return HomeResult{}, err
+				}
+				res.Resume = resume
+				res.NextUp = nextUp
+			}
+		} else {
+			resume, nextUp, latest, err := s.repo.QueryHome(ctx, access, libIDs, limit)
+			if err != nil {
+				return HomeResult{}, err
+			}
+			res.Resume = resume
+			res.NextUp = nextUp
+			res.Latest = latest
 		}
-		res.Resume = resume
-		res.NextUp = nextUp
-		res.Latest = latest
 	}
 
 	deltas := s.getWriteThroughDeltas(access.UserID)
 	if len(deltas) > 0 {
 		res.Resume = s.overlayWriteThroughResume(ctx, access, res.Resume, deltas, limit)
 		res.NextUp = filterWriteThroughNextUp(res.NextUp, deltas)
-		for i := range res.Latest {
-			if d, ok := deltas[res.Latest[i].ID]; ok {
-				ApplyOverlayEntry(&res.Latest[i], d)
+		if !usedSharedLatest {
+			for i := range res.Latest {
+				if d, ok := deltas[res.Latest[i].ID]; ok {
+					ApplyOverlayEntry(&res.Latest[i], d)
+				}
 			}
 		}
 	}

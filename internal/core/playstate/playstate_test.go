@@ -33,8 +33,8 @@ func (c *countingPGStore) Get(ctx context.Context, userID, itemID int64) (ItemSt
 	return c.PGStore.Get(ctx, userID, itemID)
 }
 
-func (c *countingPGStore) BatchCount() int   { return int(c.batches.Load()) }
-func (c *countingPGStore) GetCount() int64   { return c.gets.Load() }
+func (c *countingPGStore) BatchCount() int { return int(c.batches.Load()) }
+func (c *countingPGStore) GetCount() int64 { return c.gets.Load() }
 
 func TestWriteThroughCoalescingAndReadYourWrites(t *testing.T) {
 	pool := pgtest.Open(t)
@@ -1127,6 +1127,106 @@ func TestTelemetryBatcherMicroBatchFlushAndGracefulStop(t *testing.T) {
 	}
 }
 
+func TestHeartbeatHotPathHookSnapshotConcurrencyAndBGPool(t *testing.T) {
+	ctx := context.Background()
+	svc := NewService(nil, Config{NodeID: "node-hot", FlushInterval: time.Hour})
+
+	var progressHits atomic.Int64
+	svc.OnProgressDelta(func(ProgressDelta) { progressHits.Add(1) })
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	adm, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 1,
+		UserID:        11,
+		ItemID:        22,
+		Now:           now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback: %v", err)
+	}
+	if _, err := svc.ConfirmPlaybackPresented(ctx, ConfirmPresentedRequest{
+		PlaybackID:    adm.PlaybackID,
+		AuthSessionID: 1,
+		UserID:        11,
+		ItemID:        22,
+		Now:           now,
+	}); err != nil {
+		t.Fatalf("ConfirmPlaybackPresented: %v", err)
+	}
+
+	// Concurrent hook registration + steady-state heartbeats must be race-free
+	// and preserve pidShard mapping + coalesced pending progress.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 1; i <= 100; i++ {
+			res := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+				PlaybackID:    adm.PlaybackID,
+				AuthSessionID: 1,
+				UserID:        11,
+				ItemID:        22,
+				PositionMS:    int64(i * 1000),
+				EventSeq:      int64(i),
+				Presented:     true,
+				Now:           now.Add(time.Duration(i) * time.Second),
+			})
+			if !res.Accepted {
+				t.Errorf("heartbeat %d rejected: %+v", i, res)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 8 {
+			svc.OnProgressDelta(func(ProgressDelta) {})
+			svc.OnDelta(func(ItemState) {})
+			svc.OnLiveSessionChanged(func() {})
+		}
+	}()
+	wg.Wait()
+
+	if progressHits.Load() != 100 {
+		t.Fatalf("progress hook hits = %d, want 100", progressHits.Load())
+	}
+	if got := svc.pendingProgressCount(); got != 1 {
+		t.Fatalf("coalesced pendingProgressCount = %d, want 1", got)
+	}
+	if st, ok := svc.GetPlaybackInstance(adm.PlaybackID, now.Add(100*time.Second)); !ok || st.PositionMS != 100_000 {
+		t.Fatalf("GetPlaybackInstance = (%+v, %v), want pos=100000", st, ok)
+	}
+}
+
+func TestPG17UpsertProgressBatchUsesBackgroundPool(t *testing.T) {
+	ctx := context.Background()
+	pools := pgtest.OpenPools(t)
+	pgtest.SeedUser(t, pools.Background, 7, "", "")
+	pgtest.SeedItem(t, pools.Background, 42, 1, "movie", "")
+
+	// Construct PGStore with nil foreground pool and non-nil background pool to
+	// prove UpsertProgressBatch executes strictly on the background pool.
+	store := NewPGStore(nil)
+	store.SetBackgroundPool(pools.Background)
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if err := store.UpsertProgressBatch(ctx, []ProgressDelta{{
+		UserID:         7,
+		ItemID:         42,
+		PlaybackID:     9001,
+		PositionMS:     33_000,
+		LastPlayedUnix: now.UnixMilli(),
+	}}); err != nil {
+		t.Fatalf("UpsertProgressBatch on bg pool: %v", err)
+	}
+
+	readStore := NewPGStore(pools.Foreground)
+	st, ok, err := readStore.Get(ctx, 7, 42)
+	if err != nil || !ok || st.PositionMS != 33_000 || st.ActivePlaybackID != 9001 {
+		t.Fatalf("Get after bg UpsertProgressBatch = (%+v, %v, %v)", st, ok, err)
+	}
+}
+
 func TestAdmitPlaybackConcurrentPreMintedIDCollisionAndSameShardExpiry(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
@@ -1152,11 +1252,11 @@ func TestAdmitPlaybackConcurrentPreMintedIDCollisionAndSameShardExpiry(t *testin
 		pid := int64(900_000 + round)
 		startCh := make(chan struct{})
 		var (
-			wg        sync.WaitGroup
-			mu        sync.Mutex
-			winners   []int64
+			wg         sync.WaitGroup
+			mu         sync.Mutex
+			winners    []int64
 			mismatches int
-			otherErrs []error
+			otherErrs  []error
 		)
 		for _, uid := range diffUsers {
 			wg.Add(1)
@@ -1284,4 +1384,3 @@ func TestAdmitPlaybackConcurrentPreMintedIDCollisionAndSameShardExpiry(t *testin
 		t.Fatalf("userB active stream count = %d, want 1", got)
 	}
 }
-

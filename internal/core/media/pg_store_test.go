@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -222,5 +224,59 @@ func TestPGAssetResolverBackendForLibraryCacheAndEpochFence(t *testing.T) {
 	r.InvalidateAll()
 	if _, err := r.BackendForLibrary(context.Background(), 20); !errors.Is(err, ErrAssetNotFound) {
 		t.Fatalf("after InvalidateAll: err = %v, want ErrAssetNotFound", err)
+	}
+}
+
+func TestPG17ReplaceContainerChaptersUnnestPromotesAndPreservesManual(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+
+	var libID, assetID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('ChLib', 'movie', '/media/ch') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO media_assets (library_id, rel_path, file_size, mtime_ns, container, duration_ms, media_revision, status, probe_source)
+		VALUES ($1, 'ep01.mkv', 1024, 1, 'mkv', 1200000, 1, 'active', 'rust')
+		RETURNING id`, libID).Scan(&assetID); err != nil {
+		t.Fatalf("insert asset: %v", err)
+	}
+	// Seed a manual intro marker at start_ms=0 that must never be overwritten.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+		VALUES ($1, 'intro', 0, 45000, 'Curated Intro', 'manual')`, assetID); err != nil {
+		t.Fatalf("insert manual intro: %v", err)
+	}
+
+	store := NewPGMediaStore(pool)
+	chapters := []probe.ChapterFacts{
+		{StartMS: 0, EndMS: 90_000, Title: "Opening"},
+		{StartMS: 0, EndMS: 85_000, Title: "Opening"}, // duplicate start_ms must deduplicate cleanly in UNNEST
+		{StartMS: 90_000, EndMS: 1_100_000, Title: "Main"},
+		{StartMS: 1_100_000, EndMS: 1_200_000, Title: "End Credits"},
+	}
+	if err := store.ReplaceContainerChapters(ctx, assetID, chapters); err != nil {
+		t.Fatalf("ReplaceContainerChapters: %v", err)
+	}
+
+	var introEnd int64
+	var introTitle, introSource string
+	if err := pool.QueryRow(ctx, `SELECT end_ms, title, source FROM media_markers WHERE asset_id = $1 AND kind = 'intro' AND start_ms = 0`, assetID).
+		Scan(&introEnd, &introTitle, &introSource); err != nil {
+		t.Fatalf("query intro marker: %v", err)
+	}
+	if introSource != "manual" || introEnd != 45_000 || introTitle != "Curated Intro" {
+		t.Fatalf("manual intro overwritten: end=%d title=%q source=%q", introEnd, introTitle, introSource)
+	}
+
+	var creditsSource string
+	if err := pool.QueryRow(ctx, `SELECT source FROM media_markers WHERE asset_id = $1 AND kind = 'credits' AND start_ms = 1100000`, assetID).
+		Scan(&creditsSource); err != nil || creditsSource != "container" {
+		t.Fatalf("promoted credits marker = (%q, %v), want ('container', nil)", creditsSource, err)
+	}
+
+	var chapCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM media_markers WHERE asset_id = $1 AND kind = 'chapter'`, assetID).Scan(&chapCount); err != nil || chapCount != 3 {
+		t.Fatalf("chapter marker count = (%d, %v), want (3, nil)", chapCount, err)
 	}
 }

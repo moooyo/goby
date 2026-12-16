@@ -2,7 +2,6 @@ package playstate
 
 import (
 	"context"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -210,7 +209,7 @@ type activeShard struct {
 	mu              sync.RWMutex
 	active          map[int64]ActiveStream
 	userActive      map[int64]map[int64]struct{}
-	createOps       map[userOpKey]int64 // (userID, createOpID) -> playbackID
+	createOps       map[userOpKey]int64   // (userID, createOpID) -> playbackID
 	activeOwners    map[userItemKey]int64 // (userID, itemID) -> latest presenting playbackID
 	ownerVersions   map[userItemKey]int64 // (userID, itemID) -> monotonic local version
 	pendingProgress map[userItemKey]ProgressDelta
@@ -258,10 +257,10 @@ type Service struct {
 	pidShards    [activeShardCount]pidShard
 	ownerSeq     atomic.Int64
 
-	hooksMu          sync.RWMutex
-	hooks            []DeltaHook
-	progressHooks    []ProgressDeltaHook
-	liveSessionHooks []func()
+	hooksMu          sync.Mutex
+	hooks            atomic.Pointer[[]DeltaHook]
+	progressHooks    atomic.Pointer[[]ProgressDeltaHook]
+	liveSessionHooks atomic.Pointer[[]func()]
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -331,7 +330,14 @@ func (s *Service) OnDelta(hook DeltaHook) {
 		return
 	}
 	s.hooksMu.Lock()
-	s.hooks = append(s.hooks, hook)
+	var cur []DeltaHook
+	if p := s.hooks.Load(); p != nil {
+		cur = *p
+	}
+	next := make([]DeltaHook, len(cur)+1)
+	copy(next, cur)
+	next[len(cur)] = hook
+	s.hooks.Store(&next)
 	s.hooksMu.Unlock()
 }
 
@@ -340,7 +346,14 @@ func (s *Service) OnProgressDelta(hook ProgressDeltaHook) {
 		return
 	}
 	s.hooksMu.Lock()
-	s.progressHooks = append(s.progressHooks, hook)
+	var cur []ProgressDeltaHook
+	if p := s.progressHooks.Load(); p != nil {
+		cur = *p
+	}
+	next := make([]ProgressDeltaHook, len(cur)+1)
+	copy(next, cur)
+	next[len(cur)] = hook
+	s.progressHooks.Store(&next)
 	s.hooksMu.Unlock()
 }
 
@@ -351,7 +364,14 @@ func (s *Service) OnLiveSessionChanged(fn func()) {
 		return
 	}
 	s.hooksMu.Lock()
-	s.liveSessionHooks = append(s.liveSessionHooks, fn)
+	var cur []func()
+	if p := s.liveSessionHooks.Load(); p != nil {
+		cur = *p
+	}
+	next := make([]func(), len(cur)+1)
+	copy(next, cur)
+	next[len(cur)] = fn
+	s.liveSessionHooks.Store(&next)
 	s.hooksMu.Unlock()
 }
 
@@ -492,7 +512,7 @@ func (s *Service) AdmitPlayback(_ context.Context, req AdmitPlaybackRequest) (Ad
 			cur.PositionMS = req.PositionMS
 		}
 		cur.UpdatedAt = now.UTC().Unix()
-		s.setActiveLocked(sh, req.PlaybackID, cur)
+		sh.active[req.PlaybackID] = cur
 		sh.mu.Unlock()
 		liveChanged = true
 		return AdmitPlaybackResult{
@@ -725,7 +745,7 @@ func (s *Service) ConfirmPlaybackPresented(_ context.Context, req ConfirmPresent
 		cur.PlanRevision = req.PlanRevision
 	}
 	cur.UpdatedAt = now.UTC().Unix()
-	s.setActiveLocked(sh, req.PlaybackID, cur)
+	sh.active[req.PlaybackID] = cur
 	sh.mu.Unlock()
 	return ConfirmPresentedResult{
 		PlaybackID:   cur.PlaybackID,
@@ -857,12 +877,18 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 	}
 	activeOwner := sh.activeOwners[uiKey]
 	superseded := cur.Presented && activeOwner > 0 && activeOwner != req.PlaybackID
-	s.setActiveLocked(sh, req.PlaybackID, cur)
-	sh.mu.Unlock()
+	// PlaybackID -> UserID is already mapped in pidShard upon admission or
+	// post-restart restore; update the active entry in place and coalesce the
+	// progress delta under the same activeShard lock.
+	sh.active[req.PlaybackID] = cur
 
+	var (
+		delta    ProgressDelta
+		enqueued bool
+	)
 	// Only a presented, non-superseded playback instance mutates resume progress.
 	if cur.Presented && !superseded {
-		delta := ProgressDelta{
+		delta = ProgressDelta{
 			UserID:         req.UserID,
 			ItemID:         req.ItemID,
 			PlaybackID:     req.PlaybackID,
@@ -870,11 +896,14 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 			PositionMS:     cur.PositionMS,
 			LastPlayedUnix: now.UTC().UnixMilli(),
 		}
-		if s.enqueueProgressDelta(delta) {
-			overlayTransition := s.overlay.applyProgress(delta.UserID, delta.ItemID, delta.PositionMS, delta.LastPlayedUnix)
-			delta.Transition = newlyPresented || overlayTransition
-			s.emitProgressHooks(delta)
-		}
+		enqueued = s.enqueueProgressDeltaLocked(sh, uiKey, delta)
+	}
+	sh.mu.Unlock()
+
+	if enqueued {
+		overlayTransition := s.overlay.applyProgress(delta.UserID, delta.ItemID, delta.PositionMS, delta.LastPlayedUnix)
+		delta.Transition = newlyPresented || overlayTransition
+		s.emitProgressHooks(delta)
 	}
 
 	return ProgressResult{
@@ -1415,23 +1444,17 @@ func (s *Service) Flush(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) enqueueProgressDelta(delta ProgressDelta) bool {
-	uiKey := userItemKey{userID: delta.UserID, itemID: delta.ItemID}
-	sh := s.activeShardForUser(delta.UserID)
-	sh.mu.Lock()
+func (s *Service) enqueueProgressDeltaLocked(sh *activeShard, uiKey userItemKey, delta ProgressDelta) bool {
 	if ts, ok := sh.lastCritical[uiKey]; ok && delta.LastPlayedUnix <= ts {
-		sh.mu.Unlock()
 		return false
 	}
 	if prev, ok := sh.pendingProgress[uiKey]; ok && delta.PlaybackID == prev.PlaybackID && delta.EventSeq > 0 && delta.EventSeq < prev.EventSeq {
-		sh.mu.Unlock()
 		return false
 	}
 	if sh.pendingProgress == nil {
 		sh.pendingProgress = make(map[userItemKey]ProgressDelta)
 	}
 	sh.pendingProgress[uiKey] = delta
-	sh.mu.Unlock()
 	return true
 }
 
@@ -1751,35 +1774,33 @@ func (s *Service) loadCurrent(ctx context.Context, userID, itemID int64) (ItemSt
 }
 
 func (s *Service) emitLiveSessionChanged() {
-	s.hooksMu.RLock()
-	hooks := slices.Clone(s.liveSessionHooks)
-	s.hooksMu.RUnlock()
-	for _, fn := range hooks {
+	p := s.liveSessionHooks.Load()
+	if p == nil {
+		return
+	}
+	for _, fn := range *p {
 		fn()
 	}
 }
 
 func (s *Service) emitLocalHooks(st ItemState) {
-	s.hooksMu.RLock()
-	hooks := slices.Clone(s.hooks)
-	s.hooksMu.RUnlock()
-	for _, fn := range hooks {
+	p := s.hooks.Load()
+	if p == nil {
+		return
+	}
+	for _, fn := range *p {
 		fn(st)
 	}
 }
 
 func (s *Service) emitProgressHooks(delta ProgressDelta) {
-	s.hooksMu.RLock()
-	pHooks := slices.Clone(s.progressHooks)
-	dHooks := slices.Clone(s.hooks)
-	s.hooksMu.RUnlock()
-	if len(pHooks) > 0 {
-		for _, fn := range pHooks {
+	if p := s.progressHooks.Load(); p != nil && len(*p) > 0 {
+		for _, fn := range *p {
 			fn(delta)
 		}
 		return
 	}
-	if len(dHooks) > 0 {
+	if p := s.hooks.Load(); p != nil && len(*p) > 0 {
 		partial := ItemState{
 			UserID:          delta.UserID,
 			ItemID:          delta.ItemID,
@@ -1787,7 +1808,7 @@ func (s *Service) emitProgressHooks(delta ProgressDelta) {
 			LastPlayedUnix:  delta.LastPlayedUnix,
 			PartialProgress: true,
 		}
-		for _, fn := range dHooks {
+		for _, fn := range *p {
 			fn(partial)
 		}
 	}

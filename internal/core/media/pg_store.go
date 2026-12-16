@@ -1,9 +1,11 @@
 package media
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -738,11 +740,62 @@ var (
 )
 
 // ReplaceContainerChapters atomically replaces container-sourced chapter/intro/credits
-// markers for assetID while never overwriting manually curated markers.
+// markers for assetID using a single DELETE + UNNEST INSERT while never overwriting
+// manually curated markers.
 func (s *PGMediaStore) ReplaceContainerChapters(ctx context.Context, assetID int64, chapters []probe.ChapterFacts) error {
 	if s == nil || s.pool == nil || assetID <= 0 || len(chapters) == 0 {
 		return nil
 	}
+	type markerKey struct {
+		kind    string
+		startMS int64
+	}
+	type markerRow struct {
+		kind    string
+		startMS int64
+		endMS   int64
+		title   string
+	}
+	rows := make([]markerRow, 0, len(chapters)+2)
+	posByKey := make(map[markerKey]int, len(chapters)+2)
+	put := func(kind string, startMS, endMS int64, title string) {
+		k := markerKey{kind: kind, startMS: startMS}
+		row := markerRow{kind: kind, startMS: startMS, endMS: endMS, title: title}
+		if idx, dup := posByKey[k]; dup {
+			rows[idx] = row
+			return
+		}
+		posByKey[k] = len(rows)
+		rows = append(rows, row)
+	}
+	for _, ch := range chapters {
+		startMS := max(ch.StartMS, int64(0))
+		endMS := max(ch.EndMS, startMS)
+		title := strings.TrimSpace(ch.Title)
+		put("chapter", startMS, endMS, title)
+		if promotedKind := ClassifyChapterMarkerKind(title); promotedKind != "" && endMS > startMS {
+			put(promotedKind, startMS, endMS, title)
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	slices.SortFunc(rows, func(a, b markerRow) int {
+		return cmp.Or(strings.Compare(a.kind, b.kind), cmp.Compare(a.startMS, b.startMS))
+	})
+
+	n := len(rows)
+	kinds := make([]string, n)
+	startMSs := make([]int64, n)
+	endMSs := make([]int64, n)
+	titles := make([]string, n)
+	for i, r := range rows {
+		kinds[i] = r.kind
+		startMSs[i] = r.startMS
+		endMSs[i] = r.endMS
+		titles[i] = r.title
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -756,33 +809,17 @@ func (s *PGMediaStore) ReplaceContainerChapters(ctx context.Context, assetID int
 		return err
 	}
 
-	for _, ch := range chapters {
-		startMS := max(ch.StartMS, int64(0))
-		endMS := max(ch.EndMS, startMS)
-		title := strings.TrimSpace(ch.Title)
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
-			VALUES ($1, 'chapter', $2, $3, $4, 'container')
-			ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
-				end_ms = EXCLUDED.end_ms,
-				title  = EXCLUDED.title,
-				source = EXCLUDED.source
-		`, assetID, startMS, endMS, title); err != nil {
-			return fmt.Errorf("jobs: upsert container chapter marker: %w", err)
-		}
-		if promotedKind := ClassifyChapterMarkerKind(title); promotedKind != "" && endMS > startMS {
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
-				VALUES ($1, $2, $3, $4, $5, 'container')
-				ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
-					end_ms = EXCLUDED.end_ms,
-					title  = EXCLUDED.title,
-					source = EXCLUDED.source
-				WHERE media_markers.source <> 'manual'
-			`, assetID, promotedKind, startMS, endMS, title); err != nil {
-				return fmt.Errorf("jobs: upsert promoted %s marker: %w", promotedKind, err)
-			}
-		}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+		SELECT $1, u.kind, u.start_ms, u.end_ms, u.title, 'container'
+		FROM unnest($2::text[], $3::bigint[], $4::bigint[], $5::text[]) AS u(kind, start_ms, end_ms, title)
+		ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+			end_ms = EXCLUDED.end_ms,
+			title  = EXCLUDED.title,
+			source = EXCLUDED.source
+		WHERE media_markers.kind = 'chapter' OR media_markers.source <> 'manual'
+	`, assetID, kinds, startMSs, endMSs, titles); err != nil {
+		return fmt.Errorf("jobs: upsert container chapter markers: %w", err)
 	}
 	return tx.Commit(ctx)
 }
