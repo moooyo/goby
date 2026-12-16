@@ -9,6 +9,7 @@ import defaultWasmBinaryUrl from '../../assets/wasm/goby_audio.wasm?url';
 
 export interface GobyAudioWasmModule {
   HEAPU8: Uint8Array;
+  HEAPF32?: Float32Array;
   _malloc(size: number): number;
   _free(ptr: number): void;
   _goby_audio_create(): number;
@@ -51,6 +52,27 @@ export interface GobyAudioWasmModule {
     emitThresholdFrames: number,
   ): number;
   _goby_audio_stream_finish?(ctx: number, flushEof: number): number;
+  // Optional direct Float32 planar PCM decode exports (bypasses FLAC + MSE completely).
+  _goby_audio_decode_gbra_pcm?(
+    ctx: number,
+    gbraPtr: number,
+    gbraLen: number,
+    codecId: number,
+    maxChannels: number,
+    targetSampleRate: number,
+  ): number;
+  _goby_audio_pcm_ptr?(ctx: number): number;
+  _goby_audio_pcm_frames?(ctx: number): number;
+  _goby_audio_pcm_channels?(ctx: number): number;
+  _goby_audio_pcm_sample_rate?(ctx: number): number;
+  _goby_audio_pcm_first_pts_ms?(ctx: number): number;
+}
+
+export interface WasmAudioPcmPayload {
+  readonly channels: Float32Array[];
+  readonly frames: number;
+  readonly sampleRate: number;
+  readonly firstPtsMs: number;
 }
 
 export type WasmAudioWorkerRequest =
@@ -64,6 +86,18 @@ export type WasmAudioWorkerRequest =
       readonly reset: boolean;
       readonly flushEof: boolean;
       readonly needInit: boolean;
+      readonly wasmModuleUrl?: string;
+      readonly wasmBinaryUrl?: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'decode-pcm';
+      readonly epoch?: number;
+      readonly gbra: ArrayBuffer;
+      readonly codecId: number;
+      readonly maxChannels: number;
+      readonly targetSampleRate: number;
+      readonly reset?: boolean;
       readonly wasmModuleUrl?: string;
       readonly wasmBinaryUrl?: string;
     }
@@ -113,7 +147,9 @@ export type WasmAudioWorkerResponse =
       readonly ok: true;
       readonly initSegment?: ArrayBuffer;
       readonly mediaSegment?: ArrayBuffer;
+      readonly pcm?: WasmAudioPcmPayload;
       readonly supportsStreaming?: boolean;
+      readonly directPcmSupported?: boolean;
     }
   | {
       readonly id: number;
@@ -147,6 +183,17 @@ function hasNativeStreaming(mod: GobyAudioWasmModule): boolean {
     typeof mod._goby_audio_stream_begin === 'function' &&
     typeof mod._goby_audio_feed_gbra_chunk === 'function' &&
     typeof mod._goby_audio_stream_finish === 'function'
+  );
+}
+
+function hasDirectPcm(mod: GobyAudioWasmModule): boolean {
+  return (
+    typeof mod._goby_audio_decode_gbra_pcm === 'function' &&
+    typeof mod._goby_audio_pcm_ptr === 'function' &&
+    typeof mod._goby_audio_pcm_frames === 'function' &&
+    typeof mod._goby_audio_pcm_channels === 'function' &&
+    typeof mod._goby_audio_pcm_sample_rate === 'function' &&
+    typeof mod._goby_audio_pcm_first_pts_ms === 'function'
   );
 }
 
@@ -243,7 +290,12 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
       req.wasmModuleUrl ?? defaultWasmModuleUrl,
       req.wasmBinaryUrl ?? (req.wasmModuleUrl ? undefined : defaultWasmBinaryUrl),
     ).then((mod) => ({
-      resp: { id: req.id, ok: true, supportsStreaming: hasNativeStreaming(mod) },
+      resp: {
+        id: req.id,
+        ok: true,
+        supportsStreaming: hasNativeStreaming(mod),
+        directPcmSupported: hasDirectPcm(mod),
+      },
       transfer: [],
     }));
   }
@@ -275,6 +327,73 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
   // Drop superseded transcode requests queued before a seek/reset epoch bump.
   if (req.epoch !== undefined && req.epoch < latestEpoch) {
     return Promise.resolve({ resp: { id: req.id, ok: true }, transfer: [] });
+  }
+
+  if (req.kind === 'decode-pcm') {
+    return (async () => {
+      const mod = await ensureModule(
+        req.wasmModuleUrl ?? defaultWasmModuleUrl,
+        req.wasmBinaryUrl ?? (req.wasmModuleUrl ? undefined : defaultWasmBinaryUrl),
+      );
+      if (req.epoch !== undefined && req.epoch < latestEpoch) {
+        return { resp: { id: req.id, ok: true }, transfer: [] };
+      }
+      if (!hasDirectPcm(mod)) {
+        throw new Error('WASM audio module does not export direct PCM decode');
+      }
+      if (req.reset) {
+        mod._goby_audio_reset(audioCtxPtr);
+      }
+      const input = new Uint8Array(req.gbra);
+      const inPtr = ensureScratchBuffer(mod, input.byteLength);
+      mod.HEAPU8.set(input, inPtr);
+
+      const rc = mod._goby_audio_decode_gbra_pcm!(
+        audioCtxPtr,
+        inPtr,
+        input.byteLength,
+        req.codecId,
+        req.maxChannels,
+        req.targetSampleRate,
+      );
+      if (rc < 0) {
+        throw new Error(`WASM audio direct PCM decode failed (code ${rc})`);
+      }
+
+      const frames = mod._goby_audio_pcm_frames!(audioCtxPtr);
+      const numChannels = mod._goby_audio_pcm_channels!(audioCtxPtr);
+      const sampleRate = mod._goby_audio_pcm_sample_rate!(audioCtxPtr);
+      const firstPtsMs = mod._goby_audio_pcm_first_pts_ms!(audioCtxPtr);
+      const pcmPtr = mod._goby_audio_pcm_ptr!(audioCtxPtr);
+
+      const channels: Float32Array[] = [];
+      const transfer: Transferable[] = [];
+      if (frames > 0 && numChannels > 0 && pcmPtr) {
+        const heapF32 = mod.HEAPF32 ?? new Float32Array(mod.HEAPU8.buffer);
+        const baseFloatIdx = pcmPtr >>> 2;
+        for (let c = 0; c < numChannels; c += 1) {
+          const start = baseFloatIdx + c * frames;
+          const plane = heapF32.slice(start, start + frames);
+          channels.push(plane);
+          transfer.push(plane.buffer as ArrayBuffer);
+        }
+      }
+
+      return {
+        resp: {
+          id: req.id,
+          ok: true,
+          directPcmSupported: true,
+          pcm: {
+            channels,
+            frames,
+            sampleRate,
+            firstPtsMs,
+          },
+        },
+        transfer,
+      };
+    })();
   }
 
   if (req.kind === 'stream-begin') {
