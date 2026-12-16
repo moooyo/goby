@@ -7,10 +7,15 @@ import {
   ApiError,
   HttpClient,
   buildOperationPath,
+  createOperationBinders,
   nonNegativeInt,
   positiveInt,
   trimNonEmpty,
   type FetchFn,
+  type OpById,
+  type OpByIdBody,
+  type OpNoArgs,
+  type OpWithBody,
   type OperationCaller,
 } from '@goby/shared/httpClient';
 import {
@@ -18,8 +23,6 @@ import {
   type AdminV1Operations,
   type CanonicalMetadata,
   type CreateLibraryInput,
-  type CreateUserRequest,
-  type EditionUpdate,
   type InitializeSetupRequest,
   type InitializeSetupResponse,
   type JobSummary,
@@ -33,8 +36,6 @@ import {
   type SplitVersionRequest,
   type UnlockMetadataFieldsRequest,
   type UpdateLibraryInput,
-  type UpdateMetadataRequest,
-  type UpdatePolicyRequest,
   type User,
   type WebhookIngestRequest,
 } from '@goby/shared/generated/adminV1Types';
@@ -101,6 +102,28 @@ export class AdminClient {
   readonly admin: OperationCaller<AdminV1Operations>;
   readonly v1: OperationCaller<V1Operations>;
 
+  // Concise bound 1-to-1 operations (with positive-ID validation where required)
+  readonly getSetupStatus: OpNoArgs<AdminV1Operations, 'getSetupStatus'>;
+  readonly getHealth: OpNoArgs<AdminV1Operations, 'getHealthz'>;
+  readonly createUser: OpWithBody<AdminV1Operations, 'createUser'>;
+  readonly updateUserPolicy: OpByIdBody<AdminV1Operations, 'updateUserPolicy'>;
+  readonly disableUser: OpById<AdminV1Operations, 'disableUser'>;
+  readonly enableUser: OpById<AdminV1Operations, 'enableUser'>;
+  readonly listUserSessions: OpById<AdminV1Operations, 'listUserSessions'>;
+  readonly revokeSession: OpById<AdminV1Operations, 'revokeSession'>;
+  readonly listLibraries: OpNoArgs<AdminV1Operations, 'listLibraries'>;
+  readonly deleteLibrary: OpById<AdminV1Operations, 'deleteLibrary'>;
+  readonly listActivePlayback: OpNoArgs<AdminV1Operations, 'listActivePlayback'>;
+  readonly stopActiveStream: OpById<AdminV1Operations, 'stopActivePlaybackSession'>;
+  readonly getCatalogItem: OpById<V1Operations, 'getItemDetail'>;
+  readonly getItemMetadata: OpById<AdminV1Operations, 'getItemMetadata'>;
+  readonly updateItemMetadata: OpByIdBody<AdminV1Operations, 'updateItemMetadata'>;
+  readonly listMetadataProviders: OpNoArgs<AdminV1Operations, 'listMetadataProviders'>;
+  readonly updateEdition: OpByIdBody<AdminV1Operations, 'updateEdition'>;
+  readonly reprobeAsset: OpById<AdminV1Operations, 'reprobeMediaAsset'>;
+  readonly rescrapeItem: OpById<AdminV1Operations, 'rescrapeCatalogItem'>;
+  readonly reimportItemSidecars: OpById<AdminV1Operations, 'reimportCatalogItemSidecars'>;
+
   constructor(baseUrl = '', fetchImpl?: FetchFn, onUnauthorized?: () => void) {
     this.http = new HttpClient({
       baseUrl,
@@ -110,6 +133,29 @@ export class AdminClient {
     });
     this.admin = this.http.op<AdminV1Operations>(ADMIN_V1_OPERATION_SPECS);
     this.v1 = this.http.op<V1Operations>(V1_OPERATION_SPECS);
+
+    const a = createOperationBinders(this.admin);
+    const v = createOperationBinders(this.v1);
+    this.getSetupStatus = a.noArgs('getSetupStatus', { anonymous: true });
+    this.getHealth = a.noArgs('getHealthz', { anonymous: true });
+    this.createUser = a.withBody('createUser');
+    this.updateUserPolicy = a.byIdBody('updateUserPolicy', 'userId', requirePositiveId);
+    this.disableUser = a.byId('disableUser', 'userId', requirePositiveId);
+    this.enableUser = a.byId('enableUser', 'userId', requirePositiveId);
+    this.listUserSessions = a.byId('listUserSessions', 'userId', requirePositiveId);
+    this.revokeSession = a.byId('revokeSession', 'sessionId', requirePositiveId);
+    this.listLibraries = a.noArgs('listLibraries');
+    this.deleteLibrary = a.byId('deleteLibrary', 'libraryId', requirePositiveId);
+    this.listActivePlayback = a.noArgs('listActivePlayback');
+    this.stopActiveStream = a.byId('stopActivePlaybackSession', 'sessionId', requirePositiveId);
+    this.getCatalogItem = v.byId('getItemDetail', 'itemId', requirePositiveId);
+    this.getItemMetadata = a.byId('getItemMetadata', 'itemId', requirePositiveId);
+    this.updateItemMetadata = a.byIdBody('updateItemMetadata', 'itemId', requirePositiveId);
+    this.listMetadataProviders = a.noArgs('listMetadataProviders');
+    this.updateEdition = a.byIdBody('updateEdition', 'itemId', requirePositiveId);
+    this.reprobeAsset = a.byId('reprobeMediaAsset', 'assetId', requirePositiveId);
+    this.rescrapeItem = a.byId('rescrapeCatalogItem', 'itemId', requirePositiveId);
+    this.reimportItemSidecars = a.byId('reimportCatalogItemSidecars', 'itemId', requirePositiveId);
   }
 
   hasSession(): boolean {
@@ -160,10 +206,6 @@ export class AdminClient {
     }
   }
 
-  getSetupStatus(signal?: AbortSignal) {
-    return this.admin('getSetupStatus', { options: { anonymous: true, signal } });
-  }
-
   async initializeSetup(req: InitializeSetupRequest): Promise<InitializeSetupResponse> {
     const payload: InitializeSetupRequest = {
       username: req.username.trim(),
@@ -182,10 +224,6 @@ export class AdminClient {
     return res;
   }
 
-  getHealth(signal?: AbortSignal) {
-    return this.admin('getHealthz', { options: { anonymous: true, signal } });
-  }
-
   listUsers(options?: ListUsersOptions, signal?: AbortSignal) {
     return this.admin('listUsers', {
       query: {
@@ -199,42 +237,11 @@ export class AdminClient {
     });
   }
 
-  createUser(req: CreateUserRequest) {
-    return this.admin('createUser', { body: req });
-  }
-
-  async updateUserPolicy(userId: number, req: UpdatePolicyRequest) {
-    return this.admin('updateUserPolicy', { path: { userId: requirePositiveId(userId) }, body: req });
-  }
-
-  async disableUser(userId: number) {
-    return this.admin('disableUser', { path: { userId: requirePositiveId(userId) } });
-  }
-
-  async enableUser(userId: number) {
-    return this.admin('enableUser', { path: { userId: requirePositiveId(userId) } });
-  }
-
   async resetUserPassword(userId: number, password: string) {
     return this.admin('resetUserPassword', {
       path: { userId: requirePositiveId(userId) },
       body: { password },
     });
-  }
-
-  async listUserSessions(userId: number, signal?: AbortSignal) {
-    return this.admin('listUserSessions', {
-      path: { userId: requirePositiveId(userId) },
-      options: { signal },
-    });
-  }
-
-  async revokeSession(sessionId: number) {
-    return this.admin('revokeSession', { path: { sessionId: requirePositiveId(sessionId) } });
-  }
-
-  listLibraries(signal?: AbortSignal) {
-    return this.admin('listLibraries', { options: { signal } });
   }
 
   createLibrary(req: CreateLibraryInput) {
@@ -255,10 +262,6 @@ export class AdminClient {
       path: { libraryId: requirePositiveId(libraryId) },
       body: payload,
     });
-  }
-
-  async deleteLibrary(libraryId: number) {
-    return this.admin('deleteLibrary', { path: { libraryId: requirePositiveId(libraryId) } });
   }
 
   async enqueueLibraryScan(libraryId: number, req: ScanLibraryRequest = {}) {
@@ -284,20 +287,10 @@ export class AdminClient {
     });
   }
 
-  listActivePlayback(signal?: AbortSignal) {
-    return this.admin('listActivePlayback', { options: { signal } });
-  }
-
   getPlaybackDiagnostics(limit = 50, signal?: AbortSignal) {
     return this.admin('getPlaybackDiagnostics', {
       query: { limit: positiveInt(limit) ?? 50 },
       options: { signal },
-    });
-  }
-
-  async stopActiveStream(sessionId: number) {
-    return this.admin('stopActivePlaybackSession', {
-      path: { sessionId: requirePositiveId(sessionId) },
     });
   }
 
@@ -307,33 +300,8 @@ export class AdminClient {
     signal?: AbortSignal,
   ): Promise<ItemListResponse> {
     return this.v1('searchCatalog', {
-      query: {
-        q: query.trim(),
-        limit: positiveInt(opts.limit),
-        kinds: opts.kinds,
-      },
+      query: { q: query.trim(), limit: positiveInt(opts.limit), kinds: opts.kinds },
       options: { signal },
-    });
-  }
-
-  async getCatalogItem(itemId: number, signal?: AbortSignal): Promise<ItemDetail> {
-    return this.v1('getItemDetail', {
-      path: { itemId: requirePositiveId(itemId) },
-      options: { signal },
-    });
-  }
-
-  async getItemMetadata(itemId: number, signal?: AbortSignal) {
-    return this.admin('getItemMetadata', {
-      path: { itemId: requirePositiveId(itemId) },
-      options: { signal },
-    });
-  }
-
-  async updateItemMetadata(itemId: number, req: UpdateMetadataRequest) {
-    return this.admin('updateItemMetadata', {
-      path: { itemId: requirePositiveId(itemId) },
-      body: req,
     });
   }
 
@@ -353,18 +321,9 @@ export class AdminClient {
     return (await resp.json()) as MetadataDocument;
   }
 
-  listMetadataProviders(signal?: AbortSignal) {
-    return this.admin('listMetadataProviders', { options: { signal } });
-  }
-
   async searchMetadataCandidates(
     query: string,
-    opts: {
-      kind?: CanonicalKind;
-      year?: number;
-      provider?: string;
-      language?: string;
-    } = {},
+    opts: { kind?: CanonicalKind; year?: number; provider?: string; language?: string } = {},
   ) {
     const trimmed = trimNonEmpty(query);
     if (!trimmed) {
@@ -454,17 +413,7 @@ export class AdminClient {
       requirePositiveId(sourceId);
     }
     return this.admin('mergeCatalogItems', {
-      body: {
-        target_item_id: req.target_item_id,
-        source_item_ids: req.source_item_ids,
-      },
-    });
-  }
-
-  async updateEdition(itemId: number, change: EditionUpdate) {
-    return this.admin('updateEdition', {
-      path: { itemId: requirePositiveId(itemId) },
-      body: change,
+      body: { target_item_id: req.target_item_id, source_item_ids: req.source_item_ids },
     });
   }
 
@@ -505,10 +454,6 @@ export class AdminClient {
     });
   }
 
-  async reprobeAsset(assetId: number) {
-    return this.admin('reprobeMediaAsset', { path: { assetId: requirePositiveId(assetId) } });
-  }
-
   async reprobeLibrary(libraryId: number, opts: ReprobeLibraryRequest = {}) {
     const payload: ReprobeLibraryRequest = {};
     if (opts.scope) payload.scope = opts.scope;
@@ -517,16 +462,6 @@ export class AdminClient {
     return this.admin('reprobeLibraryAssets', {
       path: { libraryId: requirePositiveId(libraryId) },
       body: payload,
-    });
-  }
-
-  async rescrapeItem(itemId: number) {
-    return this.admin('rescrapeCatalogItem', { path: { itemId: requirePositiveId(itemId) } });
-  }
-
-  async reimportItemSidecars(itemId: number) {
-    return this.admin('reimportCatalogItemSidecars', {
-      path: { itemId: requirePositiveId(itemId) },
     });
   }
 

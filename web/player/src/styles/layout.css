@@ -342,21 +342,7 @@ button.user-pill.is-active {
   color: var(--ink);
 }
 
-/* Toast */
-.toast {
-  position: fixed;
-  right: max(20px, env(safe-area-inset-right));
-  bottom: max(20px, env(safe-area-inset-bottom));
-  z-index: 60;
-  pointer-events: none;
-  padding: 10px 16px;
-  border-radius: 10px;
-  background: var(--s2);
-  border: 1px solid var(--line2);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
-  font-size: 13px;
-}
-
+/* Player toast offset when music bar is mounted */
 .toast--above-music-bar {
   bottom: max(96px, calc(84px + env(safe-area-inset-bottom)));
 }

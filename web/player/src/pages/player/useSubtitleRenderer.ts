@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { api, type PlaybackSessionResponse } from '../../lib/api.ts';
-import { loadJassubRuntime } from '../../lib/subtitles/ass/jassubRuntime.ts';
-import type { SubtitleVideoFitMode } from '../../lib/subtitles/pgs/renderer.ts';
+import type { SubtitleVideoFitMode } from '../../lib/subtitles/bitmap/renderer.ts';
 import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
 import {
   createSubtitleAdapter,
@@ -27,6 +26,8 @@ export interface UseSubtitleRendererOptions {
 
 const resolveMediaUrl = (rawUrl: string): string => api.resolveMediaUrl(rawUrl);
 
+const EMPTY_VTT_LINES: readonly string[] = [];
+
 export function useSubtitleRenderer({
   videoRef,
   assContainerRef,
@@ -39,8 +40,13 @@ export function useSubtitleRenderer({
   videoFit = 'contain',
   onNotify,
   onFallbackRenegotiate,
-}: UseSubtitleRendererOptions): { vttBlobUrl: string; setVideoFit: (fit: SubtitleVideoFitMode) => void } {
+}: UseSubtitleRendererOptions): {
+  vttBlobUrl: string;
+  primaryVttLines: readonly string[];
+  setVideoFit: (fit: SubtitleVideoFitMode) => void;
+} {
   const [vttBlobUrl, setVttBlobUrl] = useState<string>('');
+  const [primaryVttLines, setPrimaryVttLines] = useState<readonly string[]>(EMPTY_VTT_LINES);
 
   const subtitleOffsetMsRef = useRef<number>(subtitleOffsetMs);
   subtitleOffsetMsRef.current = subtitleOffsetMs;
@@ -77,32 +83,53 @@ export function useSubtitleRenderer({
     if (!source) {
       assHost?.replaceChildren();
       setVttBlobUrl('');
+      setPrimaryVttLines(EMPTY_VTT_LINES);
       return;
     }
 
-    const adapter = createSubtitleAdapter(source, {
-      loadAssRuntime: loadJassubRuntime,
-      resolveMediaUrl,
-    });
-    adapterRef.current = adapter;
+    let cancelled = false;
+    let mountedAdapter: SubtitleAdapter | null = null;
 
-    adapter.mount({
-      video,
-      assHost,
-      bitmapCanvas,
-      offsetMs: subtitleOffsetMsRef.current,
-      bottomOffset: subBottomOffsetRef.current,
-      videoFit: videoFitRef.current,
-      onVttBlobUrlChange: setVttBlobUrl,
-      onNotify: (msg) => onNotifyRef.current(msg),
-      onFallbackRenegotiate: () => onFallbackRenegotiateRef.current(),
-    });
+    void createSubtitleAdapter(source, { resolveMediaUrl })
+      .then((adapter) => {
+        if (cancelled) {
+          adapter.destroy();
+          return;
+        }
+        mountedAdapter = adapter;
+        adapterRef.current = adapter;
+
+        adapter.mount({
+          video,
+          assHost,
+          bitmapCanvas,
+          offsetMs: subtitleOffsetMsRef.current,
+          bottomOffset: subBottomOffsetRef.current,
+          videoFit: videoFitRef.current,
+          onVttBlobUrlChange: setVttBlobUrl,
+          onVttLinesChange: setPrimaryVttLines,
+          onNotify: (msg) => onNotifyRef.current(msg),
+          onFallbackRenegotiate: () => onFallbackRenegotiateRef.current(),
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        onNotifyRef.current(
+          err instanceof Error
+            ? `Failed to load subtitle renderer: ${err.message}`
+            : 'Failed to load subtitle renderer.',
+        );
+      });
 
     return () => {
-      if (adapterRef.current === adapter) {
-        adapterRef.current = null;
+      cancelled = true;
+      if (mountedAdapter) {
+        if (adapterRef.current === mountedAdapter) {
+          adapterRef.current = null;
+        }
+        mountedAdapter.destroy();
+        mountedAdapter = null;
       }
-      adapter.destroy();
     };
   }, [videoRef, assContainerRef, pgsCanvasRef, sourceIdentityKey]);
 
@@ -149,5 +176,5 @@ export function useSubtitleRenderer({
     adapterRef.current?.update({ videoFit: fit });
   }, []);
 
-  return { vttBlobUrl, setVideoFit };
+  return { vttBlobUrl, primaryVttLines, setVideoFit };
 }

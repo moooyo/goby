@@ -19,7 +19,25 @@ import {
   releaseSharedBitmapDecodeWorker,
 } from '../bitmap/workerClient.ts';
 import type { GpuCompositorBackend, SubtitleBitmapItem } from '../gpuCompositor.ts';
-import { findVobSubCueIndexAtTime } from './parser.ts';
+
+function findParsedVobSubCueIndexAtTime(track: ParsedVobSubTrack, timeSec: number): number {
+  const cues = track.cues;
+  if (cues.length === 0 || !Number.isFinite(timeSec) || timeSec < 0) return -1;
+  let lo = 0;
+  let hi = cues.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cues[mid]!.startSec <= timeSec) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (best < 0) return -1;
+  return timeSec < cues[best]!.endSec ? best : -1;
+}
 
 export const DEFAULT_VOBSUB_DECODED_CUE_CACHE_SIZE = 10;
 
@@ -112,7 +130,7 @@ export class VobSubTrackSource implements BitmapTrackSource {
       return { key: 'vobsub:none', items: [] };
     }
 
-    const cueIdx = findVobSubCueIndexAtTime(track, effectiveSec);
+    const cueIdx = findParsedVobSubCueIndexAtTime(track, effectiveSec);
     if (cueIdx < 0) {
       return { key: 'vobsub:-1', items: [] };
     }

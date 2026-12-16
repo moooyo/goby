@@ -20,6 +20,7 @@ import {
   usePlayerController,
   usePlayerSelector,
 } from './player/playerContext.tsx';
+import { PlayerUIProvider, type PlayerUIContextValue } from './player/playerUIContext.tsx';
 import { computeSubtitleOffsetMs, computeTimelineOffsets } from './player/sessionNegotiator.ts';
 import type { PlayerPageProps } from './player/types.ts';
 import { useLocalSubtitleDrop } from './player/useLocalSubtitleDrop.ts';
@@ -272,7 +273,7 @@ function PlayerPageBody({
 
   const { playbackClock } = controller;
 
-  const { vttBlobUrl, setVideoFit: setSubtitleVideoFit } = useSubtitleRenderer({
+  const { vttBlobUrl, primaryVttLines, setVideoFit: setSubtitleVideoFit } = useSubtitleRenderer({
     videoRef,
     assContainerRef,
     pgsCanvasRef,
@@ -592,7 +593,144 @@ function PlayerPageBody({
     [updateVolume],
   );
 
+  const videoFitLabel = formatVideoFitLabel(videoFit);
+  const hasLocalSubtitle = localSubtitle !== null;
+  const canUpdatePrefs = Boolean(onUpdatePrefs);
+  const nightAudioActive = nightAudioMode === 'night';
+
+  const uiContextValue = useMemo<PlayerUIContextValue>(
+    () => ({
+      videoRef,
+      resetScrubRef,
+      subTuneAnchorRef,
+      isChromeHidden,
+      isFullscreen,
+      pipSupported,
+      effectiveDurationMs,
+      chapters,
+      activeChapter,
+      nightAudioActive,
+      videoFitLabel,
+      qualityOptions,
+      activeQualityOptionId,
+      secondarySubCandidates,
+      hasLocalSubtitle,
+      canUpdatePrefs,
+      subFontScale,
+      subBgOpacity,
+      subBottomOffset,
+      subBrightness,
+      showSubTune,
+      showMobileSheet,
+      showShortcuts,
+      hudFeedback,
+      activeMarker,
+      undoAutoSkip,
+      upNextVisible,
+      nextEpisodeThumbUrl,
+      autoPlayNext,
+      upNextCountdown,
+      upNextProgressPct,
+      onHoverChange: setHoveringControls,
+      onFocusChange: setControlsFocused,
+      onWakeChrome: wakeChrome,
+      onScrubbingChange: setIsScrubbing,
+      onTogglePlayPause: handleControlPlayPause,
+      onSeekByMs: handleControlSeekByMs,
+      onToggleMute: handleControlMute,
+      onVolumeChange: handleControlVolume,
+      onSelectChapter: seekToMs,
+      onQualityChange: handleQualityChange,
+      onAudioChange: handleAudioChange,
+      onSubtitleChange: handleSubtitleChange,
+      onPickLocalSubtitle: pickLocalSubtitle,
+      onToggleSubTune: handleToggleSubTune,
+      onCloseSubTune: handleCloseSubTune,
+      onSubFontScaleChange: handleInlineSubFontScale,
+      onSubBgOpacityChange: handleInlineSubBgOpacity,
+      onSubBottomOffsetChange: handleInlineSubBottomOffset,
+      onSubBrightnessChange: handleInlineSubBrightness,
+      onPlaybackRateChange: handlePlaybackRateSelect,
+      onToggleMobileSheet: handleToggleMobileSheet,
+      onCloseMobileSheet: handleCloseMobileSheet,
+      onCloseShortcuts: handleCloseShortcuts,
+      onToggleNightAudio: toggleNightAudio,
+      onCycleVideoFit: cycleVideoFit,
+      onTogglePip: togglePip,
+      onToggleFullscreen: toggleFullscreen,
+      onExit: handleExit,
+      onSkipActiveMarker: triggerSkipActiveMarker,
+      onUndoAutoSkip: handleUndoAutoSkip,
+      onPlayNextEpisode: handlePlayNextEpisode,
+      onDismissUpNext: dismissUpNext,
+      onToggleAutoPlayNext: handleToggleAutoPlayNext,
+    }),
+    [
+      videoRef,
+      resetScrubRef,
+      isChromeHidden,
+      isFullscreen,
+      pipSupported,
+      effectiveDurationMs,
+      chapters,
+      activeChapter,
+      nightAudioActive,
+      videoFitLabel,
+      qualityOptions,
+      activeQualityOptionId,
+      secondarySubCandidates,
+      hasLocalSubtitle,
+      canUpdatePrefs,
+      subFontScale,
+      subBgOpacity,
+      subBottomOffset,
+      subBrightness,
+      showSubTune,
+      showMobileSheet,
+      showShortcuts,
+      hudFeedback,
+      activeMarker,
+      undoAutoSkip,
+      upNextVisible,
+      nextEpisodeThumbUrl,
+      autoPlayNext,
+      upNextCountdown,
+      upNextProgressPct,
+      wakeChrome,
+      handleControlPlayPause,
+      handleControlSeekByMs,
+      handleControlMute,
+      handleControlVolume,
+      seekToMs,
+      handleQualityChange,
+      handleAudioChange,
+      handleSubtitleChange,
+      pickLocalSubtitle,
+      handleToggleSubTune,
+      handleCloseSubTune,
+      handleInlineSubFontScale,
+      handleInlineSubBgOpacity,
+      handleInlineSubBottomOffset,
+      handleInlineSubBrightness,
+      handlePlaybackRateSelect,
+      handleToggleMobileSheet,
+      handleCloseMobileSheet,
+      handleCloseShortcuts,
+      toggleNightAudio,
+      cycleVideoFit,
+      togglePip,
+      toggleFullscreen,
+      handleExit,
+      triggerSkipActiveMarker,
+      handleUndoAutoSkip,
+      handlePlayNextEpisode,
+      dismissUpNext,
+      handleToggleAutoPlayNext,
+    ],
+  );
+
   return (
+    <PlayerUIProvider value={uiContextValue}>
     <div
       className={`player-shell ${isChromeHidden ? 'player-shell--idle' : ''}`}
       ref={stageRef}
@@ -659,55 +797,18 @@ function PlayerPageBody({
           data-subtitle-layer="bitmap"
           aria-hidden="true"
         />
+        {primaryVttLines.length > 0 && (
+          <div className="player-primary-sub" data-testid="player-primary-sub" aria-live="off">
+            {primaryVttLines.map((line, i) => (
+              <div key={i} className="player-primary-sub__line" dir="auto">
+                {line}
+              </div>
+            ))}
+          </div>
+        )}
         <SecondarySubtitleOverlay />
 
-        <PlayerOverlays
-          hudFeedback={hudFeedback}
-          onExit={handleExit}
-          activeMarker={activeMarker}
-          onSkipActiveMarker={triggerSkipActiveMarker}
-          undoAutoSkip={undoAutoSkip}
-          onUndoAutoSkip={handleUndoAutoSkip}
-          upNextVisible={upNextVisible}
-          nextEpisodeThumbUrl={nextEpisodeThumbUrl}
-          autoPlayNext={autoPlayNext}
-          upNextCountdown={upNextCountdown}
-          upNextProgressPct={upNextProgressPct}
-          onPlayNextEpisode={handlePlayNextEpisode}
-          onDismissUpNext={dismissUpNext}
-          onToggleAutoPlayNext={handleToggleAutoPlayNext}
-          showShortcuts={showShortcuts}
-          onCloseShortcuts={handleCloseShortcuts}
-          showMobileSheet={showMobileSheet}
-          onCloseMobileSheet={handleCloseMobileSheet}
-          qualityOptions={qualityOptions}
-          activeQualityOptionId={activeQualityOptionId}
-          onQualityChange={handleQualityChange}
-          onAudioChange={handleAudioChange}
-          onSubtitleChange={handleSubtitleChange}
-          secondarySubCandidates={secondarySubCandidates}
-          hasLocalSubtitle={localSubtitle !== null}
-          onPickLocalSubtitle={pickLocalSubtitle}
-          nightAudioActive={nightAudioMode === 'night'}
-          onToggleNightAudio={toggleNightAudio}
-          videoFitLabel={formatVideoFitLabel(videoFit)}
-          onCycleVideoFit={cycleVideoFit}
-          canUpdatePrefs={Boolean(onUpdatePrefs)}
-          subFontScale={subFontScale}
-          subBgOpacity={subBgOpacity}
-          subBottomOffset={subBottomOffset}
-          subBrightness={subBrightness}
-          onSubFontScaleChange={handleInlineSubFontScale}
-          onSubBgOpacityChange={handleInlineSubBgOpacity}
-          onSubBottomOffsetChange={handleInlineSubBottomOffset}
-          onSubBrightnessChange={handleInlineSubBrightness}
-          onPlaybackRateChange={handlePlaybackRateSelect}
-          chapters={chapters}
-          activeChapter={activeChapter}
-          onSelectChapter={seekToMs}
-          pipSupported={pipSupported}
-          onTogglePip={togglePip}
-        />
+        <PlayerOverlays />
 
         {longPressBoostRate !== null && (
           <div
@@ -769,50 +870,8 @@ function PlayerPageBody({
         onWakeChrome={wakeChrome}
       />
 
-      <PlayerControlsBar
-        resetScrubRef={resetScrubRef}
-        subTuneAnchorRef={subTuneAnchorRef}
-        videoRef={videoRef}
-        isChromeHidden={isChromeHidden}
-        isFullscreen={isFullscreen}
-        effectiveDurationMs={effectiveDurationMs}
-        chapters={chapters}
-        activeChapter={activeChapter}
-        qualityOptions={qualityOptions}
-        activeQualityOptionId={activeQualityOptionId}
-        secondarySubCandidates={secondarySubCandidates}
-        hasLocalSubtitle={localSubtitle !== null}
-        showSubTune={showSubTune}
-        canUpdatePrefs={Boolean(onUpdatePrefs)}
-        subFontScale={subFontScale}
-        subBgOpacity={subBgOpacity}
-        subBottomOffset={subBottomOffset}
-        subBrightness={subBrightness}
-        showMobileSheet={showMobileSheet}
-        pipSupported={pipSupported}
-        onHoverChange={setHoveringControls}
-        onFocusChange={setControlsFocused}
-        onWakeChrome={wakeChrome}
-        onScrubbingChange={setIsScrubbing}
-        onTogglePlayPause={handleControlPlayPause}
-        onSeekByMs={handleControlSeekByMs}
-        onToggleMute={handleControlMute}
-        onVolumeChange={handleControlVolume}
-        onSelectChapter={seekToMs}
-        onQualityChange={handleQualityChange}
-        onAudioChange={handleAudioChange}
-        onSubtitleChange={handleSubtitleChange}
-        onToggleSubTune={handleToggleSubTune}
-        onCloseSubTune={handleCloseSubTune}
-        onSubFontScaleChange={handleInlineSubFontScale}
-        onSubBgOpacityChange={handleInlineSubBgOpacity}
-        onSubBottomOffsetChange={handleInlineSubBottomOffset}
-        onSubBrightnessChange={handleInlineSubBrightness}
-        onPlaybackRateChange={handlePlaybackRateSelect}
-        onToggleMobileSheet={handleToggleMobileSheet}
-        onTogglePip={togglePip}
-        onToggleFullscreen={toggleFullscreen}
-      />
+      <PlayerControlsBar />
     </div>
+    </PlayerUIProvider>
   );
 }

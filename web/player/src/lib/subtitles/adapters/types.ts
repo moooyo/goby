@@ -1,6 +1,6 @@
 // Unified SubtitleAdapter lifecycle contract and source resolution types.
 
-import type { SubtitleVideoFitMode } from '../pgs/renderer.ts';
+import type { SubtitleVideoFitMode } from '../bitmap/renderer.ts';
 import type { LocalSubtitleTrack } from '../localSubtitle.ts';
 
 export type SubtitleAdapterKind = 'vtt' | 'ass' | 'pgs' | 'vobsub';
@@ -87,6 +87,7 @@ export interface SubtitleAdapterMountContext {
   readonly bottomOffset: number;
   readonly videoFit: SubtitleVideoFitMode;
   readonly onVttBlobUrlChange: (url: string) => void;
+  readonly onVttLinesChange?: (lines: readonly string[]) => void;
   readonly onNotify: (message: string) => void;
   readonly onFallbackRenegotiate: () => void;
 }

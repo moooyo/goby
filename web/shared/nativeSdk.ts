@@ -5,22 +5,21 @@ import {
   ApiError,
   HttpClient,
   buildOperationPath,
+  createOperationBinders,
   positiveInt,
   trimNonEmpty,
   type FetchFn,
+  type OpById,
+  type OpByIdBody,
+  type OpNoArgs,
+  type OpWithBody,
   type OperationCaller,
 } from './httpClient.ts';
 import {
   V1_OPERATION_SPECS,
-  type CollectionCreateRequest,
-  type CollectionUpdateRequest,
   type LoginResponse,
   type PlaybackClientCapability,
   type PlaybackProgressRequest,
-  type PlaybackSessionRequest,
-  type PlaybackStopRequest,
-  type UploadExternalSubtitleRequest,
-  type UpsertMarkerRequest,
   type User,
   type V1Operations,
 } from './generated/v1Types.ts';
@@ -50,6 +49,22 @@ export class GobyNativeClient {
   protected readonly http: HttpClient;
   readonly v1: OperationCaller<V1Operations>;
 
+  // Bound 1-to-1 /api/v1 operations
+  readonly getSeriesSeasons: OpById<V1Operations, 'listSeriesSeasons'>;
+  readonly getItem: OpById<V1Operations, 'getItemDetail'>;
+  readonly getPlaybackCapabilities: OpNoArgs<V1Operations, 'getPlaybackCapabilities'>;
+  readonly startPlaybackSession: OpWithBody<V1Operations, 'createPlaybackSession'>;
+  readonly reportProgress: OpWithBody<V1Operations, 'reportPlaybackProgress'>;
+  readonly reportStop: OpWithBody<V1Operations, 'reportPlaybackStop'>;
+  readonly listOwnSessions: OpNoArgs<V1Operations, 'listOwnSessions'>;
+  readonly revokeOwnSession: OpById<V1Operations, 'revokeOwnSession'>;
+  readonly upsertManualMarker: OpByIdBody<V1Operations, 'upsertManualMarker'>;
+  readonly uploadExternalSubtitle: OpByIdBody<V1Operations, 'uploadExternalSubtitle'>;
+  readonly createCollection: OpWithBody<V1Operations, 'createCollection'>;
+  readonly getCollection: OpById<V1Operations, 'getCollection'>;
+  readonly updateCollection: OpByIdBody<V1Operations, 'updateCollection'>;
+  readonly deleteCollection: OpById<V1Operations, 'deleteCollection'>;
+
   constructor(baseUrl = '', onUnauthorized?: () => void, fetchImpl?: FetchFn) {
     this.http = new HttpClient({
       baseUrl,
@@ -60,6 +75,22 @@ export class GobyNativeClient {
       createError: (status, code, message) => new NativeApiError(status, code, message),
     });
     this.v1 = this.http.op<V1Operations>(V1_OPERATION_SPECS);
+    const b = createOperationBinders(this.v1);
+
+    this.getSeriesSeasons = b.byId('listSeriesSeasons', 'seriesId');
+    this.getItem = b.byId('getItemDetail', 'itemId');
+    this.getPlaybackCapabilities = b.noArgs('getPlaybackCapabilities');
+    this.startPlaybackSession = b.withBody('createPlaybackSession');
+    this.reportProgress = b.withBody('reportPlaybackProgress');
+    this.reportStop = b.withBody('reportPlaybackStop');
+    this.listOwnSessions = b.noArgs('listOwnSessions');
+    this.revokeOwnSession = b.byId('revokeOwnSession', 'sessionId');
+    this.upsertManualMarker = b.byIdBody('upsertManualMarker', 'itemId');
+    this.uploadExternalSubtitle = b.byIdBody('uploadExternalSubtitle', 'itemId');
+    this.createCollection = b.withBody('createCollection');
+    this.getCollection = b.byId('getCollection', 'collectionId');
+    this.updateCollection = b.byIdBody('updateCollection', 'collectionId');
+    this.deleteCollection = b.byId('deleteCollection', 'collectionId');
   }
 
   setToken(token: string | null): void {
@@ -106,6 +137,14 @@ export class GobyNativeClient {
     );
   }
 
+  getEventsUrl(locationOrigin?: string): string | null {
+    return this.http.buildEventsUrl(locationOrigin);
+  }
+
+  reportProgressKeepalive(payload: PlaybackProgressRequest): void {
+    this.http.sendJsonKeepalive(V1_OPERATION_SPECS.reportPlaybackProgress.path, payload);
+  }
+
   protected async authenticate(
     username: string,
     password: string,
@@ -131,90 +170,6 @@ export class GobyNativeClient {
     }
   }
 
-  getMe(signal?: AbortSignal) {
-    return this.v1('getCurrentUser', { options: { signal } });
-  }
-
-  getHome(limit = 20, signal?: AbortSignal) {
-    return this.v1('getHome', { query: { limit }, options: { signal } });
-  }
-
-  browseLibrary(libraryId: number, opts: BrowseLibraryOptions = {}, signal?: AbortSignal) {
-    return this.v1('browseLibrary', {
-      path: { libraryId },
-      query: {
-        kind: opts.kind,
-        sort_by: opts.sort_by,
-        desc: opts.desc,
-        offset: opts.offset,
-        limit: opts.limit,
-        genre: Array.isArray(opts.genre) ? opts.genre : trimNonEmpty(opts.genre),
-        tag: Array.isArray(opts.tag) ? opts.tag : trimNonEmpty(opts.tag),
-        year: opts.year,
-        year_min: opts.year_min,
-        year_max: opts.year_max,
-        codec: trimNonEmpty(opts.codec)?.toLowerCase(),
-        min_height: opts.min_height,
-        max_height: opts.max_height,
-        watched: opts.watched,
-        favorite: opts.favorite,
-        starts_with: trimNonEmpty(opts.starts_with),
-      },
-      options: { signal },
-    });
-  }
-
-  getSeriesSeasons(seriesId: number, signal?: AbortSignal) {
-    return this.v1('listSeriesSeasons', { path: { seriesId }, options: { signal } });
-  }
-
-  getSeriesEpisodes(seriesId: number, seasonId?: number, signal?: AbortSignal) {
-    return this.v1('listSeriesEpisodes', {
-      path: { seriesId },
-      query: { season_id: positiveInt(seasonId) },
-      options: { signal },
-    });
-  }
-
-  getItem(itemId: number, signal?: AbortSignal) {
-    return this.v1('getItemDetail', { path: { itemId }, options: { signal } });
-  }
-
-  search(query: string, opts: SearchOptions = {}, signal?: AbortSignal) {
-    return this.v1('searchCatalog', {
-      query: { q: query, limit: opts.limit, kinds: opts.kinds },
-      options: { signal },
-    });
-  }
-
-  getPlaybackCapabilities(signal?: AbortSignal) {
-    return this.v1('getPlaybackCapabilities', { options: { signal } });
-  }
-
-  startPlaybackSession(req: PlaybackSessionRequest, signal?: AbortSignal) {
-    return this.v1('createPlaybackSession', { body: req, options: { signal } });
-  }
-
-  reportProgress(payload: PlaybackProgressRequest, signal?: AbortSignal) {
-    return this.v1('reportPlaybackProgress', { body: payload, options: { signal } });
-  }
-
-  reportProgressKeepalive(payload: PlaybackProgressRequest): void {
-    this.http.sendJsonKeepalive(V1_OPERATION_SPECS.reportPlaybackProgress.path, payload);
-  }
-
-  reportStop(payload: PlaybackStopRequest, signal?: AbortSignal) {
-    return this.v1('reportPlaybackStop', { body: payload, options: { signal } });
-  }
-
-  setWatched(itemId: number, watched: boolean, signal?: AbortSignal) {
-    return this.v1('setItemWatched', { path: { itemId }, body: { watched }, options: { signal } });
-  }
-
-  setFavorite(itemId: number, favorite: boolean, signal?: AbortSignal) {
-    return this.v1('setItemFavorite', { path: { itemId }, body: { favorite }, options: { signal } });
-  }
-
   async changeOwnPassword(
     currentPassword: string,
     newPassword: string,
@@ -228,16 +183,53 @@ export class GobyNativeClient {
     return res;
   }
 
+  getMe(signal?: AbortSignal) {
+    return this.v1('getCurrentUser', { options: { signal } });
+  }
+
+  getHome(limit = 20, signal?: AbortSignal) {
+    return this.v1('getHome', { query: { limit }, options: { signal } });
+  }
+
+  browseLibrary(libraryId: number, opts: BrowseLibraryOptions = {}, signal?: AbortSignal) {
+    return this.v1('browseLibrary', {
+      path: { libraryId },
+      query: {
+        ...opts,
+        genre: Array.isArray(opts.genre) ? opts.genre : trimNonEmpty(opts.genre),
+        tag: Array.isArray(opts.tag) ? opts.tag : trimNonEmpty(opts.tag),
+        codec: trimNonEmpty(opts.codec)?.toLowerCase(),
+        starts_with: trimNonEmpty(opts.starts_with),
+      },
+      options: { signal },
+    });
+  }
+
+  getSeriesEpisodes(seriesId: number, seasonId?: number, signal?: AbortSignal) {
+    return this.v1('listSeriesEpisodes', {
+      path: { seriesId },
+      query: { season_id: positiveInt(seasonId) },
+      options: { signal },
+    });
+  }
+
+  search(query: string, opts: SearchOptions = {}, signal?: AbortSignal) {
+    return this.v1('searchCatalog', {
+      query: { q: query, limit: opts.limit, kinds: opts.kinds },
+      options: { signal },
+    });
+  }
+
+  setWatched(itemId: number, watched: boolean, signal?: AbortSignal) {
+    return this.v1('setItemWatched', { path: { itemId }, body: { watched }, options: { signal } });
+  }
+
+  setFavorite(itemId: number, favorite: boolean, signal?: AbortSignal) {
+    return this.v1('setItemFavorite', { path: { itemId }, body: { favorite }, options: { signal } });
+  }
+
   updateOwnPreferences(uiPrefs: Record<string, unknown>, signal?: AbortSignal) {
     return this.v1('updateOwnPreferences', { body: { ui_prefs: uiPrefs }, options: { signal } });
-  }
-
-  listOwnSessions(signal?: AbortSignal) {
-    return this.v1('listOwnSessions', { options: { signal } });
-  }
-
-  revokeOwnSession(sessionId: number, signal?: AbortSignal) {
-    return this.v1('revokeOwnSession', { path: { sessionId }, options: { signal } });
   }
 
   getItemDownloadUrl(
@@ -247,16 +239,9 @@ export class GobyNativeClient {
   ) {
     return this.v1('getItemDownloadUrl', {
       path: { itemId },
-      query: {
-        asset_id: positiveInt(opts?.asset_id),
-        version_id: positiveInt(opts?.version_id),
-      },
+      query: { asset_id: positiveInt(opts?.asset_id), version_id: positiveInt(opts?.version_id) },
       options: { signal },
     });
-  }
-
-  upsertManualMarker(itemId: number, payload: UpsertMarkerRequest, signal?: AbortSignal) {
-    return this.v1('upsertManualMarker', { path: { itemId }, body: payload, options: { signal } });
   }
 
   deleteManualMarker(
@@ -272,43 +257,8 @@ export class GobyNativeClient {
     });
   }
 
-  uploadExternalSubtitle(
-    itemId: number,
-    payload: UploadExternalSubtitleRequest,
-    signal?: AbortSignal,
-  ) {
-    return this.v1('uploadExternalSubtitle', {
-      path: { itemId },
-      body: payload,
-      options: { signal },
-    });
-  }
-
   listCollections(opts?: ListCollectionsOptions, signal?: AbortSignal) {
-    return this.v1('listCollections', {
-      query: { kind: opts?.kind, offset: opts?.offset, limit: opts?.limit },
-      options: { signal },
-    });
-  }
-
-  createCollection(input: CollectionCreateRequest, signal?: AbortSignal) {
-    return this.v1('createCollection', { body: input, options: { signal } });
-  }
-
-  getCollection(collectionId: number, signal?: AbortSignal) {
-    return this.v1('getCollection', { path: { collectionId }, options: { signal } });
-  }
-
-  updateCollection(collectionId: number, input: CollectionUpdateRequest, signal?: AbortSignal) {
-    return this.v1('updateCollection', {
-      path: { collectionId },
-      body: input,
-      options: { signal },
-    });
-  }
-
-  deleteCollection(collectionId: number, signal?: AbortSignal) {
-    return this.v1('deleteCollection', { path: { collectionId }, options: { signal } });
+    return this.v1('listCollections', { query: opts, options: { signal } });
   }
 
   addCollectionItems(collectionId: number, itemIds: number[], signal?: AbortSignal) {
@@ -320,10 +270,7 @@ export class GobyNativeClient {
   }
 
   removeCollectionItem(collectionId: number, itemId: number, signal?: AbortSignal) {
-    return this.v1('removeCollectionItem', {
-      path: { collectionId, itemId },
-      options: { signal },
-    });
+    return this.v1('removeCollectionItem', { path: { collectionId, itemId }, options: { signal } });
   }
 
   reorderCollectionItems(collectionId: number, itemIds: number[], signal?: AbortSignal) {
@@ -343,13 +290,6 @@ export class GobyNativeClient {
   }
 
   removeCollectionShare(collectionId: number, userId: number, signal?: AbortSignal) {
-    return this.v1('removeCollectionShare', {
-      path: { collectionId, userId },
-      options: { signal },
-    });
-  }
-
-  getEventsUrl(locationOrigin?: string): string | null {
-    return this.http.buildEventsUrl(locationOrigin);
+    return this.v1('removeCollectionShare', { path: { collectionId, userId }, options: { signal } });
   }
 }

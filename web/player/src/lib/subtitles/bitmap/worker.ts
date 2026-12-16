@@ -11,6 +11,8 @@ import {
 } from '../pgs/parser.ts';
 import { decodeVobSubCueRgba, parseGvob, type VobSubTrack } from '../vobsub/parser.ts';
 
+export { parseGvob, parsePgsSup };
+
 export interface ParsedPgsCueMeta {
   readonly startSec: number;
   readonly videoWidth: number;
