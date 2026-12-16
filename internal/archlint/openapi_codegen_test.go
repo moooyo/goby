@@ -2,201 +2,86 @@ package archlint_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/moooyo/goby/internal/archlint"
 )
 
-func TestOpenAPICodegenFeaturesAndDeterminism(t *testing.T) {
-	sample := []byte(`openapi: 3.1.0
-info:
-  title: Sample API
-  version: 1.0.0
-  description: |
-    Multi-line block scalar description
-    with # hash inside text
-paths:
-  /sample/users/{userId}/enable:
-    post:
-      operationId: enableSampleUser
-      summary: Re-enable user with 204 void response
-      parameters:
-        - name: userId
-          in: path
-          required: true
-          schema:
-            type: integer
-            format: int64
-        - name: dry_run
-          in: query
-          schema:
-            type: boolean
-        - $ref: '#/components/parameters/RequestIdHeader'
-        - $ref: '#/components/parameters/SessionCookie'
-      responses:
-        '204':
-          description: Enabled
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-  /sample/items:
-    post:
-      operationId: createSampleItem
-      requestBody:
-        $ref: '#/components/requestBodies/CreateSampleItemBody'
-      responses:
-        '201':
-          description: Created
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SampleItem'
-components:
-  parameters:
-    RequestIdHeader:
-      name: X-Request-Id
-      in: header
-      required: true
-      schema:
-        type: string
-    SessionCookie:
-      name: goby_sid
-      in: cookie
-      schema:
-        type: string
-  requestBodies:
-    CreateSampleItemBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/SampleItem'
-  responses:
-    NotFoundError:
-      description: Missing
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/ErrBody'
-  schemas:
-    ErrBody:
-      type: object
-      required: [error]
-      properties:
-        error:
-          type: object
-          required: [code, message]
-          properties:
-            code:
-              type: string
-            message:
-              type: string
-    SampleItem:
-      type: object
-      required: [id, role]
-      properties:
-        id:
-          type: integer
-          format: int64
-        role:
-          type: string
-          enum: [admin, user, ""]
-        rating:
-          type: integer
-          nullable: true
-        tags:
-          type: array
-          items:
-            type: string
-        labels:
-          type: object
-          additionalProperties:
-            type: string
-        strictEmpty:
-          type: object
-          additionalProperties: false
-        extra:
-          type: object
-        multiScalar:
-          type: [string, integer]
-        nullableMultiScalar:
-          type: [string, integer, "null"]
-    ExtendedItem:
-      allOf:
-        - $ref: '#/components/schemas/SampleItem'
-        - type: object
-          required: [extended]
-          properties:
-            extended:
-              type: boolean
-    ChoicePayload:
-      oneOf:
-        - $ref: '#/components/schemas/SampleItem'
-        - $ref: '#/components/schemas/ErrBody'
-    FlexiblePayload:
-      anyOf:
-        - type: string
-        - type: integer
-`)
+// TestGeneratedAPIContractsInSync regenerates both OpenAPI 3.1.0 JSON specs and
+// both TypeScript SDK files in memory directly from the live Go route registries,
+// verifying contract invariants (unique operationIds, unique METHOD /path keys,
+// path parameter consistency), byte-for-byte determinism, and zero drift with disk.
+func TestGeneratedAPIContractsInSync(t *testing.T) {
+	root := repoRoot(t)
 
-	first, err := archlint.GenerateTypeScriptFromOpenAPI("sample.yaml", sample, "Sample")
-	if err != nil {
-		t.Fatalf("GenerateTypeScriptFromOpenAPI: %v", err)
-	}
-	second, err := archlint.GenerateTypeScriptFromOpenAPI("sample.yaml", sample, "Sample")
-	if err != nil {
-		t.Fatalf("GenerateTypeScriptFromOpenAPI second run: %v", err)
-	}
-	if !bytes.Equal(first, second) {
-		t.Fatal("generator output is not byte-for-byte deterministic")
-	}
+	for _, target := range archlint.DefaultContractTargets() {
+		t.Run(target.Name, func(t *testing.T) {
+			reg := target.Registry()
+			if err := reg.Validate(); err != nil {
+				t.Fatalf("contract validation failed: %v", err)
+			}
+			if len(reg.Operations()) == 0 {
+				t.Fatalf("contract registry %s registered 0 operations", target.Name)
+			}
 
-	got := string(first)
-	mustContain := []string{
-		"export interface ErrBody {",
-		"code: string;",
-		"message: string;",
-		"export interface SampleItem {",
-		"id: number;",
-		"role: 'admin' | 'user' | '';",
-		"rating?: number | null;",
-		"tags?: string[];",
-		"labels?: Record<string, string>;",
-		"strictEmpty?: Record<string, never>;",
-		"extra?: Record<string, unknown>;",
-		"multiScalar?: string | number;",
-		"nullableMultiScalar?: string | number | null;",
-		"export type ExtendedItem = SampleItem & {\n  extended: boolean;\n};",
-		"export type ChoicePayload = SampleItem | ErrBody;",
-		"export type FlexiblePayload = string | number;",
-		"export interface SampleOperations {",
-		"enableSampleUser: {",
-		"method: 'POST';",
-		"path: '/sample/users/{userId}/enable';",
-		"userId: number;",
-		"dry_run?: boolean;",
-		"headerParams: {\n      'X-Request-Id': string;\n    };",
-		"cookieParams: {\n      goby_sid?: string;\n    };",
-		"204: void;",
-		"404: ErrBody;",
-		"requestBody: SampleItem;",
-		"export interface SampleRoutes {",
-		"'POST /sample/users/{userId}/enable': SampleOperations['enableSampleUser'];",
-		"'POST /sample/items': SampleOperations['createSampleItem'];",
-		"export const SAMPLE_OPERATION_SPECS = {",
-		"enableSampleUser: { method: 'POST', path: '/sample/users/{userId}/enable' },",
-		"createSampleItem: { method: 'POST', path: '/sample/items' },",
-		"} as const;",
-	}
-	for _, needle := range mustContain {
-		if !strings.Contains(got, needle) {
-			t.Errorf("generated output missing expected snippet %q\n--- output ---\n%s", needle, got)
-		}
-	}
-	if strings.Contains(got, "strictEmpty?: Record<string, unknown>;") {
-		t.Errorf("additionalProperties: false must not emit Record<string, unknown>\n--- output ---\n%s", got)
+			// 1. OpenAPI 3.1.0 JSON determinism & disk parity.
+			oa1, err := reg.EmitOpenAPIJSON()
+			if err != nil {
+				t.Fatalf("EmitOpenAPIJSON: %v", err)
+			}
+			oa2, err := reg.EmitOpenAPIJSON()
+			if err != nil {
+				t.Fatalf("EmitOpenAPIJSON second run: %v", err)
+			}
+			if !bytes.Equal(oa1, oa2) {
+				t.Fatal("EmitOpenAPIJSON is not byte-for-byte deterministic")
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal(oa1, &parsed); err != nil {
+				t.Fatalf("generated OpenAPI JSON invalid: %v", err)
+			}
+			if parsed["openapi"] != "3.1.0" {
+				t.Fatalf("openapi version = %v, want 3.1.0", parsed["openapi"])
+			}
+
+			oaPath := filepath.Join(root, filepath.FromSlash(target.OpenAPIRelPath))
+			actualOA, err := os.ReadFile(oaPath)
+			if err != nil {
+				t.Fatalf("read %s: %v (run: go run ./scripts/gen-openapi-ts.go)", target.OpenAPIRelPath, err)
+			}
+			if !bytes.Equal(actualOA, oa1) {
+				t.Errorf("%s is out of sync with live Go registry (%s); run: go run ./scripts/gen-openapi-ts.go",
+					target.OpenAPIRelPath, firstLineDiff(actualOA, oa1))
+			}
+
+			// 2. TypeScript SDK determinism & disk parity.
+			ts1, err := reg.EmitTypeScriptSDK(target.Prefix, target.OpenAPIRelPath)
+			if err != nil {
+				t.Fatalf("EmitTypeScriptSDK: %v", err)
+			}
+			ts2, err := reg.EmitTypeScriptSDK(target.Prefix, target.OpenAPIRelPath)
+			if err != nil {
+				t.Fatalf("EmitTypeScriptSDK second run: %v", err)
+			}
+			if !bytes.Equal(ts1, ts2) {
+				t.Fatal("EmitTypeScriptSDK is not byte-for-byte deterministic")
+			}
+
+			tsPath := filepath.Join(root, filepath.FromSlash(target.TSRelPath))
+			actualTS, err := os.ReadFile(tsPath)
+			if err != nil {
+				t.Fatalf("read %s: %v (run: go run ./scripts/gen-openapi-ts.go)", target.TSRelPath, err)
+			}
+			if !bytes.Equal(actualTS, ts1) {
+				t.Errorf("%s is out of sync with live Go registry (%s); run: go run ./scripts/gen-openapi-ts.go",
+					target.TSRelPath, firstLineDiff(actualTS, ts1))
+			}
+		})
 	}
 }
 
@@ -230,7 +115,6 @@ func TestOpenAPIGeneratedAdminContractsCoverCriticalOps(t *testing.T) {
 		}
 	}
 
-	// Verify enableUser specifically maps 204 to void so 204-handling regressions cannot recur.
 	enableIdx := strings.Index(text, "enableUser: {")
 	if enableIdx < 0 {
 		t.Fatal("adminV1Types.ts missing enableUser operation")
@@ -264,4 +148,23 @@ func TestOpenAPIGeneratedV1ContractsResolveAllOf(t *testing.T) {
 			t.Errorf("v1Types.ts missing expected operation spec snippet %q", needle)
 		}
 	}
+}
+
+func firstLineDiff(actual, expected []byte) string {
+	aLines := strings.Split(string(actual), "\n")
+	eLines := strings.Split(string(expected), "\n")
+	maxLines := max(len(aLines), len(eLines))
+	for i := 0; i < maxLines; i++ {
+		var a, e string
+		if i < len(aLines) {
+			a = aLines[i]
+		}
+		if i < len(eLines) {
+			e = eLines[i]
+		}
+		if a != e {
+			return "first diff at line " + strconv.Itoa(i+1) + ": got " + strconv.Quote(a) + ", want " + strconv.Quote(e)
+		}
+	}
+	return "byte length mismatch"
 }

@@ -15,46 +15,9 @@ import (
 // routes behind stateless HMAC capability ticket verification.
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
-
-	// Tier 0: Direct Play & Authorized Original File Download
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/direct", s.handleDirect)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/download", s.handleDownload)
-
-	// Tier 1: Pure-Go CMAF Remux
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/master.m3u8", s.handleRemuxMaster)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/main.m3u8", s.handleRemuxPlaylist)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/init.mp4", s.handleRemuxInit)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/seg/{segment}", s.handleRemuxSegment)
-
-	// Tier 2: Demuxed Hybrid (Pure-Go video + Audio-only transcode)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/master.m3u8", s.handleHybridMaster)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/main.m3u8", s.handleHybridAudioPlaylist)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/init.mp4", s.handleHybridAudioInit)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/seg/{segment}", s.handleHybridAudioSegment)
-
-	// Tier 3: Windowed Deterministic Transcode (decoupled video-only track + audio/subtitle groups)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/master.m3u8", s.handleTranscodeMaster)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/main.m3u8", s.handleTranscodePlaylist)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/init.mp4", s.handleTranscodeInit)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/seg/{segment}", s.handleTranscodeSegment)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/video/main.m3u8", s.handleTranscodePlaylist)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/video/init.mp4", s.handleTranscodeInit)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/video/seg/{segment}", s.handleTranscodeSegment)
-
-	// WebVTT HLS subtitle playlists, subsetted ASS fonts & chunked PGS streaming
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/main.m3u8", s.handleSubtitlePlaylist)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/sub.vtt", s.handleSubtitleVTT)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/fonts/{blobKey}", s.handleSubtitleFont)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/pgs/manifest.json", s.handlePGSManifest)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/pgs/{window}", s.handlePGSWindow)
-
-	// Trickplay BIF scrub thumbnails (authenticated via asset capability ticket)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/trickplay.bif", s.handleTrickplayBIF)
-
-	// Content-addressed immutable Blobs & quantized resized Images (per-object scoped b1 tickets)
-	mux.HandleFunc("GET /media/v1/blobs/{blobKey}", s.handleBlob)
-	mux.HandleFunc("GET /media/v1/images/{blobKey}", s.handleImage)
-
+	for _, r := range mediaRouteTable {
+		mux.HandleFunc(r.contract.Method+" "+r.contract.Path, r.handler(s))
+	}
 	return mux
 }
 

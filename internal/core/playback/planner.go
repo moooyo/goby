@@ -66,44 +66,44 @@ type CodecConstraint struct {
 // ClientCapability is the protocol-neutral playback negotiation input;
 // protocol adapters translate wire profiles into ClientCapability at the edge.
 type ClientCapability struct {
-	Containers              []string // e.g. "mp4", "mkv", "webm", "cmaf"
-	VideoCodecs             []string // e.g. "h264", "hevc", "av1"
-	AudioCodecs             []string // e.g. "aac", "opus", "ac3", "eac3", "flac"
-	MaxWidth                int
-	MaxHeight               int
-	MaxBitrateBPS           int64
-	MaxAudioChannels        int
-	SupportsHDR             bool
-	SupportsDV              bool
-	Supports10Bit           bool
-	ClientASS               bool     // e.g. JASSUB WASM or native ASS renderer
-	ClientPGS               bool     // client-side bitmap PGS decoder
-	ClientVobSub            bool     // client-side bitmap DVD VobSub decoder
-	ClientVTT               bool     // standard WebVTT / SRT external text subtitles
-	ClientWasmAudioCodecs   []string // e.g. "truehd", "mlp", "dts", "ac3", "eac3" decoded client-side via WASM->FLAC CMAF
-	PreferCMAFHLS           bool
-	PreferParallelBuffering bool
-	SupportsDirectRanges    bool
+	Containers              []string `json:"containers,omitempty"`                // e.g. "mp4", "mkv", "webm", "cmaf"
+	VideoCodecs             []string `json:"video_codecs,omitempty"`              // e.g. "h264", "hevc", "av1"
+	AudioCodecs             []string `json:"audio_codecs,omitempty"`              // e.g. "aac", "opus", "ac3", "eac3", "flac"
+	ClientWasmAudioCodecs   []string `json:"client_wasm_audio_codecs,omitempty"`  // e.g. "truehd", "mlp", "dts", "ac3", "eac3" decoded client-side via WASM->FLAC CMAF
+	MaxWidth                int      `json:"max_width,omitempty"`
+	MaxHeight               int      `json:"max_height,omitempty"`
+	MaxBitrateBPS           int64    `json:"max_bitrate_bps,omitempty"`
+	MaxAudioChannels        int      `json:"max_audio_channels,omitempty"`
+	SupportsHDR             bool     `json:"supports_hdr,omitempty"`
+	SupportsDV              bool     `json:"supports_dv,omitempty"`
+	Supports10Bit           bool     `json:"supports_10bit,omitempty"`
+	ClientASS               bool     `json:"client_ass,omitempty"`    // e.g. JASSUB WASM or native ASS renderer
+	ClientPGS               bool     `json:"client_pgs,omitempty"`    // client-side bitmap PGS decoder
+	ClientVobSub            bool     `json:"client_vobsub,omitempty"` // client-side bitmap DVD VobSub decoder
+	ClientVTT               bool     `json:"client_vtt,omitempty"`    // standard WebVTT / SRT external text subtitles
+	PreferCMAFHLS           bool     `json:"prefer_cmaf_hls,omitempty"`
+	SupportsDirectRanges    bool     `json:"supports_direct_ranges,omitempty"`
+	PreferParallelBuffering bool     `json:"prefer_parallel_buffering,omitempty"`
 	// RequireAudioSelection forbids Direct Play on multi-audio assets (including
 	// zero-transcode fallback) when the receiver cannot reliably select among
 	// embedded audio tracks in native file playback (e.g. Chrome without audioTracks).
-	RequireAudioSelection bool
+	RequireAudioSelection bool `json:"require_audio_selection,omitempty"`
 
-	DirectPlayProfiles []ContainerProfile
-	VideoConstraints   map[string]CodecConstraint // keyed by normalized codec name, e.g. "h264", "hevc", "av1"
-	AudioConstraints   map[string]CodecConstraint // keyed by normalized codec name, e.g. "aac", "eac3", "opus"
+	DirectPlayProfiles []ContainerProfile         `json:"-"`
+	VideoConstraints   map[string]CodecConstraint `json:"-"` // keyed by normalized codec name, e.g. "h264", "hevc", "av1"
+	AudioConstraints   map[string]CodecConstraint `json:"-"` // keyed by normalized codec name, e.g. "aac", "eac3", "opus"
 
 	// TranscodeVideoCodecs and TranscodeAudioCodecs declare receiver output codec
 	// support for CMAF/HLS remux, hybrid, and transcode delivery independently of
 	// DirectPlayProfiles / direct container playback. When non-empty, output
 	// planning intersects against these lists instead of direct VideoCodecs/AudioCodecs.
-	TranscodeVideoCodecs      []string
-	TranscodeAudioCodecs      []string
-	TranscodeMaxAudioChannels int
+	TranscodeVideoCodecs      []string `json:"-"`
+	TranscodeAudioCodecs      []string `json:"-"`
+	TranscodeMaxAudioChannels int      `json:"-"`
 
 	// Optional explicit transport-method permissions (nil means allowed).
-	AllowDirectPlay   *bool
-	AllowDirectStream *bool
+	AllowDirectPlay   *bool `json:"-"`
+	AllowDirectStream *bool `json:"-"`
 }
 
 // AssetDescriptor is the protocol-neutral technical input describing a playable asset.

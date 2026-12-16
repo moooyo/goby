@@ -2,7 +2,6 @@ package adminapi
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,16 +9,17 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-// Identity graph admin errors mapped to deterministic HTTP status codes.
+// Identity graph admin error aliases pointing directly to core/catalog sentinels.
 var (
-	ErrIdentityItemNotFound = errors.New("adminapi: catalog item not found")
-	ErrInvalidMergeRequest  = errors.New("adminapi: invalid merge request")
-	ErrCannotSplitVersion   = errors.New("adminapi: cannot split item with fewer than two versions")
+	ErrIdentityItemNotFound = catalog.ErrNotFound
+	ErrInvalidMergeRequest  = catalog.ErrInvalidMerge
+	ErrCannotSplitVersion   = catalog.ErrCannotSplitSingleVersion
 )
 
 // MergeItemsRequest is the JSON payload for POST /admin/v1/items/merge.
@@ -28,14 +28,8 @@ type MergeItemsRequest struct {
 	SourceItemIDs []int64 `json:"source_item_ids"`
 }
 
-// MergeItemsResult is returned by POST /admin/v1/items/merge.
-type MergeItemsResult struct {
-	TargetItemID     int64   `json:"target_item_id"`
-	MergedSourceIDs  []int64 `json:"merged_source_ids"`
-	MovedVersions    int     `json:"moved_versions"`
-	MergedPlaystates int     `json:"merged_playstates"`
-	LibraryID        int64   `json:"library_id"`
-}
+// MergeItemsResult reuses catalog.MergeResult directly.
+type MergeItemsResult = catalog.MergeResult
 
 // SplitVersionRequest is the JSON payload for POST /admin/v1/items/{itemId}/split.
 type SplitVersionRequest struct {
@@ -52,11 +46,10 @@ type SplitVersionResult struct {
 	LibraryID        int64 `json:"library_id"`
 }
 
-// IdentityGraphAdmin abstracts transactional catalog identity merge and split
-// operations without coupling adminapi to SQL or concrete catalog repositories.
+// IdentityGraphAdmin is satisfied directly by *catalog.Service (and unit test fakes).
 type IdentityGraphAdmin interface {
-	MergeItems(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (MergeItemsResult, error)
-	SplitVersion(ctx context.Context, sourceItemID int64, versionID int64, title string) (SplitVersionResult, error)
+	MergeItems(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (catalog.MergeResult, error)
+	SplitVersion(ctx context.Context, sourceItemID int64, versionID int64, title string) (catalog.SplitResult, error)
 }
 
 // WebhookIngestRequest accepts either Goby's native targeted ingest payload
@@ -92,33 +85,6 @@ type WebhookIngestResponse struct {
 	JobsEnqueued int      `json:"jobs_enqueued"`
 	Prefixes     []string `json:"prefixes"`
 	LibraryID    int64    `json:"library_id"`
-}
-
-func (h *Handler) requireAdminOrWebhookToken(next adminHandler) http.HandlerFunc {
-	adminChecked := h.requireAdmin(next)
-	return func(w http.ResponseWriter, r *http.Request) {
-		if h.webhookToken != "" {
-			if tok, ok := extractWebhookToken(r); ok {
-				if subtle.ConstantTimeCompare([]byte(tok), []byte(h.webhookToken)) == 1 {
-					next(w, r, identity.Principal{})
-					return
-				}
-			}
-		}
-		adminChecked(w, r)
-	}
-}
-
-func extractWebhookToken(r *http.Request) (string, bool) {
-	if tok, ok := extractBearerToken(r.Header.Get("Authorization")); ok {
-		return tok, true
-	}
-	for _, hdr := range []string{"X-Webhook-Token", "X-Api-Key"} {
-		if tok := strings.TrimSpace(r.Header.Get(hdr)); tok != "" {
-			return tok, true
-		}
-	}
-	return "", false
 }
 
 func (h *Handler) handleMergeItems(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
@@ -200,7 +166,13 @@ func (h *Handler) handleSplitVersion(w http.ResponseWriter, r *http.Request, pri
 		}
 		return
 	}
-	writeJSON(w, http.StatusCreated, res)
+	writeJSON(w, http.StatusCreated, SplitVersionResult{
+		SourceItemID:     res.SourceItemID,
+		NewItemID:        res.NewItemID,
+		MovedVersionID:   res.MovedVersionID,
+		CopiedPlaystates: res.CopiedPlaystates,
+		LibraryID:        res.LibraryID,
+	})
 	h.audit(w, r, principal, "items.split", target, http.StatusCreated)
 }
 

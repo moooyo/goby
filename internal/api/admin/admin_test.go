@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
@@ -27,25 +28,26 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
 type memMetadataAdmin struct {
 	mu         sync.RWMutex
-	docs       map[int64]adminapi.MetadataDocument
+	docs       map[int64]metadata.StoredMetadata
 	registry   *metacodec.Registry
 	providers  []string
-	candidates map[string][]adminapi.MetadataCandidate
+	candidates map[string][]metadata.ProviderCandidate
 	remoteDocs map[string]metacodec.CanonicalMetadata
 }
 
 func newMemMetadataAdmin() *memMetadataAdmin {
 	return &memMetadataAdmin{
-		docs:       make(map[int64]adminapi.MetadataDocument),
+		docs:       make(map[int64]metadata.StoredMetadata),
 		registry:   metacodec.DefaultRegistry(),
 		providers:  []string{"bangumi", "tmdb"},
-		candidates: make(map[string][]adminapi.MetadataCandidate),
+		candidates: make(map[string][]metadata.ProviderCandidate),
 		remoteDocs: make(map[string]metacodec.CanonicalMetadata),
 	}
 }
@@ -53,74 +55,65 @@ func newMemMetadataAdmin() *memMetadataAdmin {
 func (m *memMetadataAdmin) seed(itemID int64, doc metacodec.CanonicalMetadata, locked []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.docs[itemID] = adminapi.MetadataDocument{
+	m.docs[itemID] = metadata.StoredMetadata{
 		ItemID:       itemID,
-		Metadata:     doc.Clone(),
+		Canonical:    doc.Clone(),
 		LockedFields: append([]string(nil), locked...),
 	}
 }
 
-func (m *memMetadataAdmin) GetMetadata(_ context.Context, itemID int64) (adminapi.MetadataDocument, error) {
+func (m *memMetadataAdmin) Get(_ context.Context, itemID int64) (metadata.StoredMetadata, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	doc, ok := m.docs[itemID]
 	if !ok {
-		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+		return metadata.StoredMetadata{}, metadata.ErrNotFound
 	}
-	return adminapi.MetadataDocument{
-		ItemID:       doc.ItemID,
-		Metadata:     doc.Metadata.Clone(),
-		LockedFields: append([]string(nil), doc.LockedFields...),
-	}, nil
+	return doc.Clone(), nil
 }
 
-func (m *memMetadataAdmin) UpdateMetadata(_ context.Context, itemID int64, doc metacodec.CanonicalMetadata, lockFields []string) (adminapi.MetadataDocument, error) {
+func (m *memMetadataAdmin) UpdateManual(_ context.Context, itemID int64, doc metacodec.CanonicalMetadata, lockFields []string) (metadata.StoredMetadata, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.docs[itemID]; !ok {
-		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+		return metadata.StoredMetadata{}, metadata.ErrNotFound
 	}
-	updated := adminapi.MetadataDocument{
+	updated := metadata.StoredMetadata{
 		ItemID:       itemID,
-		Metadata:     doc.Clone(),
+		Canonical:    doc.Clone(),
 		LockedFields: append([]string(nil), lockFields...),
 	}
 	m.docs[itemID] = updated
-	return updated, nil
+	return updated.Clone(), nil
 }
 
-func (m *memMetadataAdmin) ImportMetadata(_ context.Context, itemID int64, format string, r io.Reader) (adminapi.MetadataDocument, error) {
+func (m *memMetadataAdmin) ImportReader(_ context.Context, itemID int64, format string, r io.Reader) (metadata.StoredMetadata, error) {
 	codec, ok := m.registry.Get(format)
 	if !ok {
-		return adminapi.MetadataDocument{}, metacodec.ErrUnknownCodec
+		return metadata.StoredMetadata{}, metacodec.ErrUnknownCodec
 	}
 	incoming, err := codec.Decode(r)
 	if err != nil {
-		return adminapi.MetadataDocument{}, err
+		return metadata.StoredMetadata{}, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur, exists := m.docs[itemID]
 	if !exists {
-		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+		return metadata.StoredMetadata{}, metadata.ErrNotFound
 	}
-	merged := metacodec.ApplyWithLocks(cur.Metadata, incoming, cur.LockedFields)
-	cur.Metadata = merged
+	cur.Canonical = metacodec.ApplyWithLocks(cur.Canonical, incoming, cur.LockedFields)
 	m.docs[itemID] = cur
-	return adminapi.MetadataDocument{
-		ItemID:       cur.ItemID,
-		Metadata:     cur.Metadata.Clone(),
-		LockedFields: append([]string(nil), cur.LockedFields...),
-	}, nil
+	return cur.Clone(), nil
 }
 
-func (m *memMetadataAdmin) ListMetadataProviders(_ context.Context) []string {
+func (m *memMetadataAdmin) ProviderNames() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return append([]string(nil), m.providers...)
 }
 
-func (m *memMetadataAdmin) SearchMetadata(_ context.Context, provider string, req adminapi.MetadataSearchRequest) ([]adminapi.MetadataCandidate, error) {
+func (m *memMetadataAdmin) SearchProviders(_ context.Context, provider string, _ metadata.ProviderSearchRequest) ([]metadata.ProviderCandidate, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if provider != "" {
@@ -132,18 +125,18 @@ func (m *memMetadataAdmin) SearchMetadata(_ context.Context, provider string, re
 			}
 		}
 		if !found {
-			return nil, adminapi.ErrUnknownMetadataProvider
+			return nil, metadata.ErrUnknownProvider
 		}
-		return append([]adminapi.MetadataCandidate(nil), m.candidates[strings.ToLower(provider)]...), nil
+		return append([]metadata.ProviderCandidate(nil), m.candidates[strings.ToLower(provider)]...), nil
 	}
-	var all []adminapi.MetadataCandidate
+	var all []metadata.ProviderCandidate
 	for _, p := range m.providers {
 		all = append(all, m.candidates[p]...)
 	}
 	return all, nil
 }
 
-func (m *memMetadataAdmin) ScrapeMetadata(_ context.Context, itemID int64, provider, externalID string, unlockAll bool) (adminapi.MetadataDocument, error) {
+func (m *memMetadataAdmin) ReidentifyItem(_ context.Context, itemID int64, provider, externalID string, unlockAll bool) (metacodec.CanonicalMetadata, []string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	prov := strings.ToLower(strings.TrimSpace(provider))
@@ -155,118 +148,110 @@ func (m *memMetadataAdmin) ScrapeMetadata(_ context.Context, itemID int64, provi
 		}
 	}
 	if !known {
-		return adminapi.MetadataDocument{}, adminapi.ErrUnknownMetadataProvider
+		return metacodec.CanonicalMetadata{}, nil, metadata.ErrUnknownProvider
 	}
 	cur, exists := m.docs[itemID]
 	if !exists {
-		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+		return metacodec.CanonicalMetadata{}, nil, metadata.ErrNotFound
 	}
 	incoming, ok := m.remoteDocs[prov+":"+externalID]
 	if !ok {
-		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+		return metacodec.CanonicalMetadata{}, nil, metadata.ErrNotFound
 	}
 	locks := cur.LockedFields
 	if unlockAll {
 		locks = nil
 	}
-	merged := metacodec.ApplyWithLocks(cur.Metadata, incoming, locks)
+	merged := metacodec.ApplyWithLocks(cur.Canonical, incoming, locks)
 	if merged.ExternalIDs == nil {
 		merged.ExternalIDs = map[string]string{}
 	}
 	merged.ExternalIDs[prov] = externalID
-	cur.Metadata = merged
+	cur.Canonical = merged
 	cur.LockedFields = append([]string(nil), locks...)
 	m.docs[itemID] = cur
-	return adminapi.MetadataDocument{
-		ItemID:       cur.ItemID,
-		Metadata:     cur.Metadata.Clone(),
-		LockedFields: append([]string(nil), cur.LockedFields...),
-	}, nil
+	return cur.Canonical.Clone(), append([]string(nil), cur.LockedFields...), nil
 }
 
-func (m *memMetadataAdmin) UnlockMetadataFields(_ context.Context, itemID int64, fields []string, unlockAll bool) (adminapi.MetadataDocument, error) {
+func (m *memMetadataAdmin) UnlockFields(_ context.Context, itemID int64, fields []string) (metadata.StoredMetadata, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur, exists := m.docs[itemID]
 	if !exists {
-		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+		return metadata.StoredMetadata{}, metadata.ErrNotFound
 	}
-	if unlockAll {
-		cur.LockedFields = []string{}
-	} else {
-		drop := make(map[string]struct{}, len(fields))
-		for _, f := range fields {
-			drop[strings.ToLower(strings.TrimSpace(f))] = struct{}{}
-		}
-		remaining := make([]string, 0, len(cur.LockedFields))
-		for _, f := range cur.LockedFields {
-			if _, ok := drop[strings.ToLower(strings.TrimSpace(f))]; !ok {
-				remaining = append(remaining, f)
-			}
-		}
-		cur.LockedFields = remaining
+	drop := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		drop[strings.ToLower(strings.TrimSpace(f))] = struct{}{}
 	}
+	remaining := make([]string, 0, len(cur.LockedFields))
+	for _, f := range cur.LockedFields {
+		if _, ok := drop[strings.ToLower(strings.TrimSpace(f))]; !ok {
+			remaining = append(remaining, f)
+		}
+	}
+	cur.LockedFields = remaining
 	m.docs[itemID] = cur
-	return adminapi.MetadataDocument{
-		ItemID:       cur.ItemID,
-		Metadata:     cur.Metadata.Clone(),
-		LockedFields: append([]string(nil), cur.LockedFields...),
-	}, nil
+	return cur.Clone(), nil
 }
 
-func (m *memMetadataAdmin) UploadItemArtwork(_ context.Context, itemID int64, slot string, data []byte) (adminapi.MetadataDocument, error) {
+func (m *memMetadataAdmin) UnlockAllFields(_ context.Context, itemID int64) (metadata.StoredMetadata, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, exists := m.docs[itemID]
+	if !exists {
+		return metadata.StoredMetadata{}, metadata.ErrNotFound
+	}
+	cur.LockedFields = []string{}
+	m.docs[itemID] = cur
+	return cur.Clone(), nil
+}
+
+func (m *memMetadataAdmin) UploadArtwork(_ context.Context, itemID int64, slot string, data []byte) (metadata.StoredMetadata, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, err := metadata.DetectImageFormat(data); err != nil {
-		return adminapi.MetadataDocument{}, adminapi.ErrInvalidArtworkImage
+		return metadata.StoredMetadata{}, metadata.ErrInvalidImage
 	}
 	cur, exists := m.docs[itemID]
 	if !exists {
-		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+		return metadata.StoredMetadata{}, metadata.ErrNotFound
 	}
 	normSlot, ok := metadata.NormalizeArtworkSlot(slot)
 	if !ok {
-		return adminapi.MetadataDocument{}, adminapi.ErrInvalidArtworkSlot
+		return metadata.StoredMetadata{}, metadata.ErrInvalidArtworkSlot
 	}
-	if cur.Metadata.Artwork == nil {
-		cur.Metadata.Artwork = make(map[string]string)
+	if cur.Canonical.Artwork == nil {
+		cur.Canonical.Artwork = make(map[string]string)
 	}
-	cur.Metadata.Artwork[normSlot] = "blob-" + normSlot
+	cur.Canonical.Artwork[normSlot] = "blob-" + normSlot
 	if !slices.Contains(cur.LockedFields, "artwork") {
 		cur.LockedFields = append(cur.LockedFields, "artwork")
 	}
 	m.docs[itemID] = cur
-	return adminapi.MetadataDocument{
-		ItemID:       cur.ItemID,
-		Metadata:     cur.Metadata.Clone(),
-		LockedFields: append([]string(nil), cur.LockedFields...),
-	}, nil
+	return cur.Clone(), nil
 }
 
-func (m *memMetadataAdmin) DeleteItemArtwork(_ context.Context, itemID int64, slot string) (adminapi.MetadataDocument, error) {
+func (m *memMetadataAdmin) DeleteArtwork(_ context.Context, itemID int64, slot string) (metadata.StoredMetadata, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur, exists := m.docs[itemID]
 	if !exists {
-		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+		return metadata.StoredMetadata{}, metadata.ErrNotFound
 	}
 	normSlot, ok := metadata.NormalizeArtworkSlot(slot)
 	if !ok {
-		return adminapi.MetadataDocument{}, adminapi.ErrInvalidArtworkSlot
+		return metadata.StoredMetadata{}, metadata.ErrInvalidArtworkSlot
 	}
-	delete(cur.Metadata.Artwork, normSlot)
-	if len(cur.Metadata.Artwork) == 0 {
-		cur.Metadata.Artwork = nil
+	delete(cur.Canonical.Artwork, normSlot)
+	if len(cur.Canonical.Artwork) == 0 {
+		cur.Canonical.Artwork = nil
 	}
 	if !slices.Contains(cur.LockedFields, "artwork") {
 		cur.LockedFields = append(cur.LockedFields, "artwork")
 	}
 	m.docs[itemID] = cur
-	return adminapi.MetadataDocument{
-		ItemID:       cur.ItemID,
-		Metadata:     cur.Metadata.Clone(),
-		LockedFields: append([]string(nil), cur.LockedFields...),
-	}, nil
+	return cur.Clone(), nil
 }
 
 type adminTestEnv struct {
@@ -715,10 +700,10 @@ type stubSchedulerStats struct {
 func (s stubSchedulerStats) Stats() compute.SchedulerStats { return s.stats }
 
 type stubCatalogStats struct {
-	snap adminapi.CatalogMetricsSnapshot
+	snap catalog.ServiceStats
 }
 
-func (s stubCatalogStats) CatalogMetrics() adminapi.CatalogMetricsSnapshot { return s.snap }
+func (s stubCatalogStats) Stats() catalog.ServiceStats { return s.snap }
 
 func TestAdminPlaybackDiagnosticsAndExpandedOpenMetrics(t *testing.T) {
 	env := setupAdminEnv(t)
@@ -773,7 +758,7 @@ func TestAdminPlaybackDiagnosticsAndExpandedOpenMetrics(t *testing.T) {
 			Preemptions:     11,
 			PoolBusyRejects: 2,
 		}},
-		CatalogStats: stubCatalogStats{snap: adminapi.CatalogMetricsSnapshot{
+		CatalogStats: stubCatalogStats{snap: catalog.ServiceStats{
 			CachedUsers:      9,
 			UserStateBytes:   16384,
 			DetailCacheBytes: 4096000,
@@ -928,10 +913,10 @@ func TestAdminPrefixScopedLibraryScanAndValidation(t *testing.T) {
 }
 
 type staticHTTPMetricsProvider struct {
-	snap adminapi.HTTPMetricsSnapshot
+	snap obs.MetricsSnapshot
 }
 
-func (p staticHTTPMetricsProvider) HTTPMetrics() adminapi.HTTPMetricsSnapshot { return p.snap }
+func (p staticHTTPMetricsProvider) Snapshot() obs.MetricsSnapshot { return p.snap }
 
 type staticPGPoolStatsProvider struct {
 	stats []adminapi.PGPoolStatsSnapshot
@@ -1097,11 +1082,11 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 			return nil
 		},
 		HTTPMetrics: staticHTTPMetricsProvider{
-			snap: adminapi.HTTPMetricsSnapshot{
-				Requests: []adminapi.HTTPMetricCount{
+			snap: obs.MetricsSnapshot{
+				Requests: []obs.MetricCount{
 					{Group: "/api/v1", Method: "GET", Status: "200", Count: 17},
 				},
-				Histograms: []adminapi.HTTPHistogramSnapshot{
+				Histograms: []obs.HistogramSnapshot{
 					{
 						Group:        "/api/v1",
 						Buckets:      []float64{0.01, 0.1},
@@ -1291,15 +1276,15 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 }
 
 type stubIdentityGraphAdmin struct {
-	mergeFn func(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (adminapi.MergeItemsResult, error)
-	splitFn func(ctx context.Context, sourceItemID int64, versionID int64, title string) (adminapi.SplitVersionResult, error)
+	mergeFn func(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (catalog.MergeResult, error)
+	splitFn func(ctx context.Context, sourceItemID int64, versionID int64, title string) (catalog.SplitResult, error)
 }
 
-func (s *stubIdentityGraphAdmin) MergeItems(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (adminapi.MergeItemsResult, error) {
+func (s *stubIdentityGraphAdmin) MergeItems(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (catalog.MergeResult, error) {
 	return s.mergeFn(ctx, targetItemID, sourceItemIDs)
 }
 
-func (s *stubIdentityGraphAdmin) SplitVersion(ctx context.Context, sourceItemID int64, versionID int64, title string) (adminapi.SplitVersionResult, error) {
+func (s *stubIdentityGraphAdmin) SplitVersion(ctx context.Context, sourceItemID int64, versionID int64, title string) (catalog.SplitResult, error) {
 	return s.splitFn(ctx, sourceItemID, versionID, title)
 }
 
@@ -1386,14 +1371,14 @@ func TestIdentityMergeSplitAndWebhookIngestEndpoints(t *testing.T) {
 				LibraryID:        1,
 			}, nil
 		},
-		splitFn: func(_ context.Context, sourceItemID int64, versionID int64, _ string) (adminapi.SplitVersionResult, error) {
+		splitFn: func(_ context.Context, sourceItemID int64, versionID int64, _ string) (catalog.SplitResult, error) {
 			if sourceItemID == 404 {
-				return adminapi.SplitVersionResult{}, adminapi.ErrIdentityItemNotFound
+				return catalog.SplitResult{}, adminapi.ErrIdentityItemNotFound
 			}
 			if sourceItemID == 409 {
-				return adminapi.SplitVersionResult{}, adminapi.ErrCannotSplitVersion
+				return catalog.SplitResult{}, adminapi.ErrCannotSplitVersion
 			}
-			return adminapi.SplitVersionResult{
+			return catalog.SplitResult{
 				SourceItemID:     sourceItemID,
 				NewItemID:        9001,
 				MovedVersionID:   versionID,

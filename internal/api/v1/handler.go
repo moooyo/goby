@@ -155,94 +155,19 @@ func (h *Handler) Close() error {
 }
 
 // Routes returns an http.Handler mounting all native /api/v1 endpoints on a
-// standard library http.ServeMux.
+// standard library http.ServeMux via the code-first contract registry.
 func (h *Handler) Routes() http.Handler {
-	mux := http.NewServeMux()
-
-	// Auth (native Authorization: Bearer <token>)
-	mux.HandleFunc("POST /api/v1/auth/login", h.handleLogin)
-	mux.HandleFunc("POST /api/v1/auth/logout", h.withAuth(h.handleLogout))
-	mux.HandleFunc("GET /api/v1/auth/me", h.withAuth(h.handleMe))
-	mux.HandleFunc("POST /api/v1/auth/me/password", h.withAuth(h.handleChangeOwnPassword))
-	mux.HandleFunc("PATCH /api/v1/auth/me/preferences", h.withAuth(h.handleUpdateOwnPreferences))
-	mux.HandleFunc("GET /api/v1/auth/me/sessions", h.withAuth(h.handleListOwnSessions))
-	mux.HandleFunc("DELETE /api/v1/auth/me/sessions/{sessionId}", h.withAuth(h.handleRevokeOwnSession))
-
-	// Realtime WebSocket state synchronization (RFC 6455)
-	mux.HandleFunc("GET /api/v1/events", h.handleEvents)
-
-	// Catalog & Search (all timestamps/durations in ms, IDs as int64)
-	mux.HandleFunc("GET /api/v1/home", h.withAuth(h.handleHome))
-	mux.HandleFunc("GET /api/v1/libraries/{libraryId}/items", h.withAuth(h.handleLibraryItems))
-	mux.HandleFunc("GET /api/v1/series/{seriesId}/seasons", h.withAuth(h.handleSeriesSeasons))
-	mux.HandleFunc("GET /api/v1/series/{seriesId}/episodes", h.withAuth(h.handleSeriesEpisodes))
-	mux.HandleFunc("GET /api/v1/items/{itemId}", h.withAuth(h.handleGetItem))
-	mux.HandleFunc("GET /api/v1/items/{itemId}/download", h.withAuth(h.handleItemDownload))
-	mux.HandleFunc("PUT /api/v1/items/{itemId}/markers", h.withAdmin(h.handleUpsertMarker))
-	mux.HandleFunc("DELETE /api/v1/items/{itemId}/markers/{kind}", h.withAdmin(h.handleDeleteMarker))
-	mux.HandleFunc("POST /api/v1/items/{itemId}/subtitles", h.withAdmin(h.handleUploadExternalSubtitle))
-	mux.HandleFunc("GET /api/v1/search", h.withAuth(h.handleSearch))
-
-	// Collections & Playlists (boxsets + ordered playlists with per-user ACL shares)
-	mux.HandleFunc("GET /api/v1/collections", h.withAuth(h.handleListCollections))
-	mux.HandleFunc("POST /api/v1/collections", h.withAuth(h.handleCreateCollection))
-	mux.HandleFunc("GET /api/v1/collections/{collectionId}", h.withAuth(h.handleGetCollection))
-	mux.HandleFunc("PATCH /api/v1/collections/{collectionId}", h.withAuth(h.handleUpdateCollection))
-	mux.HandleFunc("DELETE /api/v1/collections/{collectionId}", h.withAuth(h.handleDeleteCollection))
-	mux.HandleFunc("POST /api/v1/collections/{collectionId}/items", h.withAuth(h.handleAddCollectionItems))
-	mux.HandleFunc("DELETE /api/v1/collections/{collectionId}/items/{itemId}", h.withAuth(h.handleRemoveCollectionItem))
-	mux.HandleFunc("PUT /api/v1/collections/{collectionId}/items/order", h.withAuth(h.handleReorderCollectionItems))
-	mux.HandleFunc("PUT /api/v1/collections/{collectionId}/shares/{userId}", h.withAuth(h.handleSetCollectionShare))
-	mux.HandleFunc("DELETE /api/v1/collections/{collectionId}/shares/{userId}", h.withAuth(h.handleRemoveCollectionShare))
-
-	// Playback (1-RTT bootstrap minting /media/v1/... signed ?ticket= URLs)
-	mux.HandleFunc("GET /api/v1/playback/capabilities", h.withAuth(h.handlePlaybackCapabilities))
-	mux.HandleFunc("POST /api/v1/playback/sessions", h.withAuth(h.handleCreatePlaybackSession))
-	mux.HandleFunc("POST /api/v1/playback/progress", h.withAuth(h.handlePlaybackProgress))
-	mux.HandleFunc("POST /api/v1/playback/stop", h.withAuth(h.handlePlaybackStop))
-	mux.HandleFunc("POST /api/v1/items/{itemId}/watched", h.withAuth(h.handleSetWatched))
-	mux.HandleFunc("POST /api/v1/items/{itemId}/favorite", h.withAuth(h.handleSetFavorite))
-
-	return mux
+	return h.buildRegistry(false).Handler()
 }
 
-type authedHandler func(w http.ResponseWriter, r *http.Request, principal identity.Principal)
+type authedHandler = httpedge.AuthedHandler
 
 func (h *Handler) withAuth(next authedHandler) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if h.identity == nil {
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "identity service unavailable")
-			return
-		}
-		tok, ok := extractBearerToken(r.Header.Get("Authorization"))
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
-			return
-		}
-		principal, err := h.identity.ResolveToken(r.Context(), tok)
-		if err != nil {
-			switch {
-			case errors.Is(err, identity.ErrDisabled):
-				writeError(w, http.StatusForbidden, "user_disabled", "user account is disabled")
-			case errors.Is(err, identity.ErrUnauthorized):
-				writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session token")
-			default:
-				writeError(w, http.StatusInternalServerError, "internal_error", "authentication failed")
-			}
-			return
-		}
-		next(w, r, principal)
-	}
+	return httpedge.Authenticator{Identity: h.identity}.RequireAuth(next)
 }
 
 func (h *Handler) withAdmin(next authedHandler) http.HandlerFunc {
-	return h.withAuth(func(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-		if !principal.User.IsAdmin() {
-			writeError(w, http.StatusForbidden, "forbidden", "administrator privileges required")
-			return
-		}
-		next(w, r, principal)
-	})
+	return httpedge.Authenticator{Identity: h.identity}.RequireAdmin(next)
 }
 
 func extractBearerToken(authHeader string) (string, bool) {
@@ -250,21 +175,7 @@ func extractBearerToken(authHeader string) (string, bool) {
 }
 
 func userAccessFromPrincipal(p identity.Principal) catalog.UserAccess {
-	u := p.User
-	access := catalog.UserAccess{
-		UserID:            u.ID,
-		AllLibraries:      u.IsAdmin(),
-		MaxParentalRating: u.MaxParentalRating,
-		BlockedTags:       u.BlockedTags,
-	}
-	if !access.AllLibraries {
-		allowed := make(map[int64]struct{}, len(u.AllowedLibraries))
-		for _, id := range u.AllowedLibraries {
-			allowed[id] = struct{}{}
-		}
-		access.AllowedLibraries = allowed
-	}
-	return access
+	return p.User.CatalogAccess()
 }
 
 type (

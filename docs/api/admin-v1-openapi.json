@@ -1,0 +1,3867 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Goby Admin API v1",
+    "version": "1.0.0",
+    "description": "Administrative control plane (/admin/v1) and liveness/readiness probe (/healthz)."
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "getHealthz",
+        "summary": "Liveness and readiness check",
+        "tags": [
+          "System"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/setup/status": {
+      "get": {
+        "operationId": "getSetupStatus",
+        "summary": "Check whether initial administrator bootstrap has completed",
+        "tags": [
+          "Setup"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupStatusResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/setup/initialize": {
+      "post": {
+        "operationId": "initializeSetup",
+        "summary": "Create the first administrator (and optional initial library) on a fresh instance",
+        "tags": [
+          "Setup"
+        ],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InitializeSetupRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InitializeSetupResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/libraries": {
+      "get": {
+        "operationId": "listLibraries",
+        "summary": "List configured media libraries",
+        "tags": [
+          "Libraries"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibrariesResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createLibrary",
+        "summary": "Create a read-only media library",
+        "tags": [
+          "Libraries"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateLibraryInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibrarySummary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/libraries/{libraryId}": {
+      "patch": {
+        "operationId": "updateLibrary",
+        "summary": "Rename a media library or update its default ordering scheme",
+        "tags": [
+          "Libraries"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "libraryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateLibraryInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibrarySummary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteLibrary",
+        "summary": "Delete a media library and evict its CQRS shard across the cluster",
+        "tags": [
+          "Libraries"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "libraryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/libraries/{libraryId}/scan": {
+      "post": {
+        "operationId": "enqueueLibraryScan",
+        "summary": "Enqueue a deduplicated distributed library scan job (full library or targeted prefix)",
+        "tags": [
+          "Libraries"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "libraryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScanLibraryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScanLibraryResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/jobs": {
+      "get": {
+        "operationId": "listJobs",
+        "summary": "List recent, running, queued, done, or failed background jobs",
+        "tags": [
+          "Jobs"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "queued",
+                "running",
+                "done",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/users": {
+      "get": {
+        "operationId": "listUsers",
+        "summary": "List a bounded cursor-paginated page of managed users and normalized RBAC policies",
+        "tags": [
+          "Users"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "admin",
+                "user"
+              ]
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "active",
+                "disabled"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsersResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createUser",
+        "summary": "Create a managed user with normalized RBAC settings",
+        "tags": [
+          "Users"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateUserRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/users/{userId}/policy": {
+      "patch": {
+        "operationId": "updateUserPolicy",
+        "summary": "Update normalized RBAC policy and bump policy_version",
+        "tags": [
+          "Users"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePolicyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/users/{userId}/disable": {
+      "post": {
+        "operationId": "disableUser",
+        "summary": "Disable user and broadcast immediate cross-node ticket revocation",
+        "tags": [
+          "Users"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          }
+        }
+      }
+    },
+    "/admin/v1/users/{userId}/enable": {
+      "post": {
+        "operationId": "enableUser",
+        "summary": "Re-enable a disabled user account and clear local user-scoped revocation block",
+        "tags": [
+          "Users"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/users/{userId}/password": {
+      "post": {
+        "operationId": "resetUserPassword",
+        "summary": "Reset a user's password with bcrypt and revoke all existing active sessions",
+        "tags": [
+          "Users"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResetPasswordRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/users/{userId}/sessions": {
+      "get": {
+        "operationId": "listUserSessions",
+        "summary": "List active (non-revoked, unexpired) sessions for a user without exposing token hashes",
+        "tags": [
+          "Users"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserSessionsResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/sessions/{sessionId}": {
+      "delete": {
+        "operationId": "revokeSession",
+        "summary": "Revoke a single auth session and broadcast revocation",
+        "tags": [
+          "Users"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          }
+        }
+      }
+    },
+    "/admin/v1/playback/active": {
+      "get": {
+        "operationId": "listActivePlayback",
+        "summary": "List active playback observations across the cluster",
+        "tags": [
+          "Playback"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivePlaybackResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/playback/active/{sessionId}/stop": {
+      "post": {
+        "operationId": "stopActivePlaybackSession",
+        "summary": "Cancel transcode scheduler work and clear an active playback stream by session ID",
+        "tags": [
+          "Playback"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          }
+        }
+      }
+    },
+    "/admin/v1/playback/diagnostics": {
+      "get": {
+        "operationId": "getPlaybackDiagnostics",
+        "summary": "Inspect recent four-tier playback decision traces and summary counts",
+        "tags": [
+          "Playback"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaybackDiagnosticsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/metadata/providers": {
+      "get": {
+        "operationId": "listMetadataProviders",
+        "summary": "List registered built-in and out-of-process HTTP metadata providers",
+        "tags": [
+          "Metadata"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataProvidersResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/metadata/search": {
+      "get": {
+        "operationId": "searchMetadataCandidates",
+        "summary": "Search registered metadata providers for candidate matches",
+        "tags": [
+          "Metadata"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "movie",
+                "series",
+                "season",
+                "episode",
+                "album",
+                "track",
+                "other"
+              ]
+            }
+          },
+          {
+            "name": "year",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataSearchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/items/{itemId}/metadata": {
+      "get": {
+        "operationId": "getItemMetadata",
+        "summary": "Read canonical goby.meta.v1 metadata and locked fields",
+        "tags": [
+          "Metadata"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataDocument"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateItemMetadata",
+        "summary": "Manually update canonical metadata and lock edited fields",
+        "tags": [
+          "Metadata"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateMetadataRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataDocument"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/items/{itemId}/metadata/scrape": {
+      "post": {
+        "operationId": "scrapeItemMetadata",
+        "summary": "Re-identify an item by fetching canonical metadata from a named provider while respecting locked_fields (unless unlock_all is true)",
+        "tags": [
+          "Metadata"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScrapeMetadataRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/items/{itemId}/metadata/unlock": {
+      "post": {
+        "operationId": "unlockItemMetadataFields",
+        "summary": "Unlock specific locked metadata fields (or all fields when unlock_all is true) so future scrapes and imports may update them",
+        "tags": [
+          "Metadata"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnlockMetadataFieldsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/items/{itemId}/metadata/import": {
+      "post": {
+        "operationId": "importItemMetadata",
+        "summary": "Import metadata using emby_nfo codec respecting locked_fields",
+        "tags": [
+          "Metadata"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "emby_nfo"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataDocument"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/items/{itemId}/artwork/{slot}": {
+      "post": {
+        "operationId": "uploadItemArtwork",
+        "summary": "Upload a custom JPEG, PNG, or WebP artwork image for an item slot and lock artwork",
+        "tags": [
+          "Metadata"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "slot",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "poster",
+                "backdrop",
+                "logo",
+                "thumb",
+                "banner",
+                "clearart"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request Entity Too Large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteItemArtwork",
+        "summary": "Remove an item's artwork slot binding and lock artwork",
+        "tags": [
+          "Metadata"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "slot",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "poster",
+                "backdrop",
+                "logo",
+                "thumb",
+                "banner",
+                "clearart"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/webhooks/ingest": {
+      "post": {
+        "operationId": "webhookIngest",
+        "summary": "Trigger event-driven targeted prefix scan jobs from native or Sonarr/Radarr/Lidarr webhooks",
+        "tags": [
+          "Libraries"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookIngestRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookIngestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/items/merge": {
+      "post": {
+        "operationId": "mergeCatalogItems",
+        "summary": "Transactionally merge duplicate catalog items into one target item while preserving versions, playstates, collections, and external IDs",
+        "tags": [
+          "IdentityGraph"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MergeItemsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeItemsResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/items/{itemId}/edition": {
+      "put": {
+        "operationId": "updateEdition",
+        "summary": "Assign a reviewed edition group or undo the last change at the expected revision",
+        "tags": [
+          "IdentityGraph"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditionUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EditionState"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/items/{itemId}/split": {
+      "post": {
+        "operationId": "splitCatalogItemVersion",
+        "summary": "Transactionally split a media version into a new catalog item while preserving orderings and copying user playstates losslessly",
+        "tags": [
+          "IdentityGraph"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SplitVersionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitVersionResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/diagnostics/media": {
+      "get": {
+        "operationId": "getMediaDiagnostics",
+        "summary": "Inspect unmatched catalog items, missing artwork, probe failures, pending probes, missing/orphan assets, and duplicate groups",
+        "tags": [
+          "Diagnostics"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "unmatched",
+                "missing_artwork",
+                "probe_failed",
+                "probe_pending",
+                "missing_files",
+                "duplicates"
+              ]
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "movie",
+                "series",
+                "season",
+                "episode",
+                "album",
+                "track",
+                "other"
+              ]
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaDiagnosticsReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/assets/{assetId}/reprobe": {
+      "post": {
+        "operationId": "reprobeMediaAsset",
+        "summary": "Reset an active media asset to probe_source=pending and enqueue a background Rust probe/index build job",
+        "tags": [
+          "Diagnostics"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "assetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReprobeAssetResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/libraries/{libraryId}/reprobe": {
+      "post": {
+        "operationId": "reprobeLibraryAssets",
+        "summary": "Reset matching active assets in a library (failed, pending, or all) to probe_source=pending and enqueue Rust probe/index jobs",
+        "tags": [
+          "Diagnostics"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "libraryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "failed",
+                "pending",
+                "all"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReprobeLibraryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReprobeLibraryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/items/{itemId}/rescrape": {
+      "post": {
+        "operationId": "rescrapeCatalogItem",
+        "summary": "Enqueue a background metadata_scrape job (pure online scraper, zero media storage access) for a catalog item",
+        "tags": [
+          "Diagnostics"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RescrapeItemResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/items/{itemId}/reimport-sidecars": {
+      "post": {
+        "operationId": "reimportCatalogItemSidecars",
+        "summary": "Enqueue a background sidecar_import job to explicitly re-read local sidecar metadata and artwork from media storage",
+        "tags": [
+          "Diagnostics"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReimportSidecarsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/metrics": {
+      "get": {
+        "operationId": "getAdminMetrics",
+        "summary": "OpenMetrics 1.0.0 runtime telemetry (HTTP, PG pools, CQRS, segcache, scheduler, playback, Go runtime)",
+        "tags": [
+          "Observability"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/openmetrics-text; version=1.0.0": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      },
+      "mediaTicket": {
+        "type": "apiKey",
+        "in": "query",
+        "name": "ticket"
+      }
+    },
+    "schemas": {
+      "ErrorDetail": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          }
+        }
+      },
+      "HealthResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "node_id"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          }
+        }
+      },
+      "SetupStatusResponse": {
+        "type": "object",
+        "required": [
+          "initialized"
+        ],
+        "properties": {
+          "initialized": {
+            "type": "boolean"
+          }
+        }
+      },
+      "InitializeSetupRequest": {
+        "type": "object",
+        "required": [
+          "username",
+          "password"
+        ],
+        "properties": {
+          "username": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          },
+          "library_name": {
+            "type": "string"
+          },
+          "library_kind": {
+            "type": "string",
+            "enum": [
+              "movie",
+              "tv",
+              "music",
+              "mixed"
+            ]
+          },
+          "library_path": {
+            "type": "string"
+          }
+        }
+      },
+      "User": {
+        "type": "object",
+        "required": [
+          "id",
+          "username",
+          "role",
+          "disabled",
+          "max_bitrate_bps",
+          "max_active_sessions",
+          "allow_transcode",
+          "allow_download",
+          "policy_version",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "username": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "admin",
+              "user"
+            ]
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "max_parental_rating": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "blocked_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "max_bitrate_bps": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "max_active_sessions": {
+            "type": "integer"
+          },
+          "allow_transcode": {
+            "type": "boolean"
+          },
+          "allow_download": {
+            "type": "boolean"
+          },
+          "ui_prefs": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "policy_version": {
+            "type": "integer"
+          },
+          "auth_gen": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "allowed_libraries": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "LibrarySummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "storage_uri",
+          "item_count"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "movie",
+              "tv",
+              "music",
+              "mixed"
+            ]
+          },
+          "storage_uri": {
+            "type": "string"
+          },
+          "default_ordering_scheme": {
+            "type": "string",
+            "enum": [
+              "aired",
+              "dvd",
+              "absolute",
+              "custom"
+            ]
+          },
+          "item_count": {
+            "type": "integer"
+          }
+        }
+      },
+      "InitializeSetupResponse": {
+        "type": "object",
+        "required": [
+          "access_token",
+          "token_type",
+          "session_id",
+          "user"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string"
+          },
+          "token_type": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "user": {
+            "$ref": "#/components/schemas/User"
+          },
+          "library": {
+            "$ref": "#/components/schemas/LibrarySummary"
+          },
+          "scan_job_id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "LibrariesResponse": {
+        "type": "object",
+        "required": [
+          "libraries",
+          "total"
+        ],
+        "properties": {
+          "libraries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibrarySummary"
+            }
+          },
+          "total": {
+            "type": "integer"
+          }
+        }
+      },
+      "CreateLibraryInput": {
+        "type": "object",
+        "required": [
+          "name",
+          "kind",
+          "storage_uri"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "movie",
+              "tv",
+              "music",
+              "mixed"
+            ]
+          },
+          "storage_uri": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdateLibraryInput": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "default_ordering_scheme": {
+            "type": "string",
+            "enum": [
+              "aired",
+              "dvd",
+              "absolute",
+              "custom"
+            ]
+          }
+        }
+      },
+      "ScanLibraryRequest": {
+        "type": "object",
+        "properties": {
+          "force": {
+            "type": "boolean"
+          },
+          "prefix": {
+            "type": "string",
+            "description": "Optional relative subdirectory prefix within the library to scan incrementally."
+          }
+        }
+      },
+      "ScanLibraryResponse": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "kind",
+          "library_id",
+          "enqueued"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "enqueued": {
+            "type": "boolean"
+          }
+        }
+      },
+      "JobSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "resource_key",
+          "priority",
+          "state",
+          "attempts",
+          "max_attempts",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "resource_key": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "done",
+              "failed"
+            ]
+          },
+          "attempts": {
+            "type": "integer"
+          },
+          "max_attempts": {
+            "type": "integer"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "JobsResponse": {
+        "type": "object",
+        "required": [
+          "jobs",
+          "total"
+        ],
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JobSummary"
+            }
+          },
+          "total": {
+            "type": "integer"
+          }
+        }
+      },
+      "UsersResponse": {
+        "type": "object",
+        "required": [
+          "users",
+          "total",
+          "limit",
+          "has_more"
+        ],
+        "properties": {
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/User"
+            }
+          },
+          "total": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateUserRequest": {
+        "type": "object",
+        "required": [
+          "username",
+          "password"
+        ],
+        "properties": {
+          "username": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "admin",
+              "user"
+            ]
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "max_parental_rating": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "blocked_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "max_bitrate_bps": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "max_active_sessions": {
+            "type": "integer"
+          },
+          "allow_transcode": {
+            "type": "boolean"
+          },
+          "allow_download": {
+            "type": "boolean"
+          },
+          "ui_prefs": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "allowed_libraries": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        }
+      },
+      "UpdatePolicyRequest": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "admin",
+              "user"
+            ]
+          },
+          "max_parental_rating": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "clear_max_parental": {
+            "type": "boolean"
+          },
+          "blocked_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "max_bitrate_bps": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "max_active_sessions": {
+            "type": "integer"
+          },
+          "allow_transcode": {
+            "type": "boolean"
+          },
+          "allow_download": {
+            "type": "boolean"
+          },
+          "ui_prefs": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "allowed_libraries": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        }
+      },
+      "ResetPasswordRequest": {
+        "type": "object",
+        "required": [
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string"
+          }
+        }
+      },
+      "UserSessionSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "client_name",
+          "device_id",
+          "protocol",
+          "expires_at",
+          "last_seen_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "client_name": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "UserSessionsResponse": {
+        "type": "object",
+        "required": [
+          "sessions",
+          "total"
+        ],
+        "properties": {
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserSessionSummary"
+            }
+          },
+          "total": {
+            "type": "integer"
+          }
+        }
+      },
+      "ActiveStream": {
+        "type": "object",
+        "required": [
+          "session_id",
+          "user_id",
+          "item_id",
+          "asset_id",
+          "tier",
+          "position_ms",
+          "paused",
+          "node_id",
+          "updated_at"
+        ],
+        "properties": {
+          "playback_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "session_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "user_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "item_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "asset_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "logical_duration_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "direct_play",
+              "cmaf_remux",
+              "demuxed_hybrid",
+              "window_transcode",
+              "transcode"
+            ]
+          },
+          "position_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "planned",
+              "presenting",
+              "paused",
+              "seeking",
+              "recovering",
+              "terminal"
+            ]
+          },
+          "event_seq": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "intent_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "plan_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "owner_version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "presented": {
+            "type": "boolean"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ActivePlaybackResponse": {
+        "type": "object",
+        "required": [
+          "streams",
+          "total"
+        ],
+        "properties": {
+          "streams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActiveStream"
+            }
+          },
+          "total": {
+            "type": "integer"
+          }
+        }
+      },
+      "PlaybackDecisionSummary": {
+        "type": "object",
+        "required": [
+          "total_plans",
+          "by_tier",
+          "by_reason"
+        ],
+        "properties": {
+          "total_plans": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "by_tier": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "by_reason": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        }
+      },
+      "PlaybackDecisionTrace": {
+        "type": "object",
+        "required": [
+          "timestamp",
+          "protocol",
+          "user_id",
+          "session_id",
+          "item_id",
+          "asset_id",
+          "tier",
+          "profile_hash",
+          "subtitle_delivery",
+          "plan_duration_us"
+        ],
+        "properties": {
+          "playback_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "intent_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "observed_video_route": {
+            "type": "string"
+          },
+          "observed_audio_route": {
+            "type": "string"
+          },
+          "presented": {
+            "type": "boolean"
+          },
+          "shadow_asset_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "shadow_tier": {
+            "type": "string"
+          },
+          "video_action": {
+            "type": "string"
+          },
+          "audio_action": {
+            "type": "string"
+          },
+          "grid_duration_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "has_sub_window": {
+            "type": "boolean"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "session_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "item_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "asset_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "tier": {
+            "type": "string"
+          },
+          "profile_hash": {
+            "type": "string"
+          },
+          "audio_profile_hash": {
+            "type": "string"
+          },
+          "transcode_reason": {
+            "type": "string"
+          },
+          "subtitle_delivery": {
+            "type": "string"
+          },
+          "source_video_codec": {
+            "type": "string"
+          },
+          "source_width": {
+            "type": "integer"
+          },
+          "source_height": {
+            "type": "integer"
+          },
+          "source_hdr": {
+            "type": "boolean"
+          },
+          "target_video_codec": {
+            "type": "string"
+          },
+          "target_width": {
+            "type": "integer"
+          },
+          "target_height": {
+            "type": "integer"
+          },
+          "target_bitrate_bps": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "target_audio_codec": {
+            "type": "string"
+          },
+          "target_bit_depth": {
+            "type": "integer"
+          },
+          "tone_map_sdr": {
+            "type": "boolean"
+          },
+          "plan_duration_us": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "PlaybackDiagnosticsResponse": {
+        "type": "object",
+        "required": [
+          "summary",
+          "recent"
+        ],
+        "properties": {
+          "summary": {
+            "$ref": "#/components/schemas/PlaybackDecisionSummary"
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlaybackDecisionTrace"
+            }
+          }
+        }
+      },
+      "MetadataProvidersResponse": {
+        "type": "object",
+        "required": [
+          "providers"
+        ],
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "MetadataCandidate": {
+        "type": "object",
+        "required": [
+          "provider",
+          "external_id",
+          "title"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "original_title": {
+            "type": "string"
+          },
+          "year": {
+            "type": "integer"
+          },
+          "overview": {
+            "type": "string"
+          },
+          "poster_url": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": "number"
+          }
+        }
+      },
+      "MetadataSearchResponse": {
+        "type": "object",
+        "required": [
+          "candidates"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetadataCandidate"
+            }
+          }
+        }
+      },
+      "MetadataOrdering": {
+        "type": "object",
+        "required": [
+          "scheme"
+        ],
+        "properties": {
+          "scheme": {
+            "type": "string",
+            "enum": [
+              "aired",
+              "dvd",
+              "absolute",
+              "custom"
+            ]
+          },
+          "group_num": {
+            "type": "integer"
+          },
+          "item_num": {
+            "type": "integer"
+          }
+        }
+      },
+      "MetadataEntityRef": {
+        "type": "object",
+        "required": [
+          "kind",
+          "name"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "person",
+              "genre",
+              "studio",
+              "network",
+              "tag"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "character": {
+            "type": "string"
+          },
+          "sort_order": {
+            "type": "integer"
+          }
+        }
+      },
+      "CanonicalMetadata": {
+        "type": "object",
+        "required": [
+          "format",
+          "version",
+          "kind"
+        ],
+        "properties": {
+          "format": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "movie",
+              "series",
+              "season",
+              "episode",
+              "album",
+              "track",
+              "other",
+              ""
+            ]
+          },
+          "canonical_key": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "sort_title": {
+            "type": "string"
+          },
+          "original_title": {
+            "type": "string"
+          },
+          "overview": {
+            "type": "string"
+          },
+          "tagline": {
+            "type": "string"
+          },
+          "release_year": {
+            "type": "integer"
+          },
+          "premiere_date": {
+            "type": "string"
+          },
+          "parental_rating": {
+            "type": "string"
+          },
+          "community_rating": {
+            "type": "number"
+          },
+          "orderings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetadataOrdering"
+            }
+          },
+          "genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "studios": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "external_ids": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "ratings": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          },
+          "entities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetadataEntityRef"
+            }
+          },
+          "artwork": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "extra": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "MetadataDocument": {
+        "type": "object",
+        "required": [
+          "item_id",
+          "metadata",
+          "locked_fields"
+        ],
+        "properties": {
+          "item_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/CanonicalMetadata"
+          },
+          "locked_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "UpdateMetadataRequest": {
+        "type": "object",
+        "required": [
+          "metadata"
+        ],
+        "properties": {
+          "metadata": {
+            "$ref": "#/components/schemas/CanonicalMetadata"
+          },
+          "lock_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ScrapeMetadataRequest": {
+        "type": "object",
+        "required": [
+          "provider",
+          "external_id"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "unlock_all": {
+            "type": "boolean"
+          }
+        }
+      },
+      "UnlockMetadataFieldsRequest": {
+        "type": "object",
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unlock_all": {
+            "type": "boolean"
+          }
+        }
+      },
+      "WebhookFolderRef": {
+        "type": "object",
+        "properties": {
+          "folderPath": {
+            "type": "string"
+          }
+        }
+      },
+      "WebhookFileRef": {
+        "type": "object",
+        "properties": {
+          "relativePath": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "WebhookPathRef": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "WebhookIngestRequest": {
+        "type": "object",
+        "properties": {
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "eventType": {
+            "type": "string"
+          },
+          "movie": {
+            "$ref": "#/components/schemas/WebhookFolderRef"
+          },
+          "movieFile": {
+            "$ref": "#/components/schemas/WebhookFileRef"
+          },
+          "series": {
+            "$ref": "#/components/schemas/WebhookPathRef"
+          },
+          "episodeFile": {
+            "$ref": "#/components/schemas/WebhookFileRef"
+          },
+          "episodeFiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WebhookFileRef"
+            }
+          },
+          "artist": {
+            "$ref": "#/components/schemas/WebhookPathRef"
+          },
+          "trackFiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WebhookFileRef"
+            }
+          }
+        }
+      },
+      "WebhookIngestResponse": {
+        "type": "object",
+        "required": [
+          "jobs_enqueued",
+          "prefixes",
+          "library_id"
+        ],
+        "properties": {
+          "jobs_enqueued": {
+            "type": "integer"
+          },
+          "prefixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "MergeItemsRequest": {
+        "type": "object",
+        "required": [
+          "target_item_id",
+          "source_item_ids"
+        ],
+        "properties": {
+          "target_item_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "source_item_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        }
+      },
+      "MergeItemsResult": {
+        "type": "object",
+        "required": [
+          "target_item_id",
+          "merged_source_ids",
+          "moved_versions",
+          "merged_playstates",
+          "library_id"
+        ],
+        "properties": {
+          "target_item_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "merged_source_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "moved_versions": {
+            "type": "integer"
+          },
+          "merged_playstates": {
+            "type": "integer"
+          },
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "EditionUpdate": {
+        "type": "object",
+        "required": [
+          "version_id",
+          "edition_revision"
+        ],
+        "properties": {
+          "version_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "edition_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "edition_key": {
+            "type": "string",
+            "description": "Set a group within this item, or an empty string for automatic matching. Omit for undo."
+          },
+          "undo": {
+            "type": "boolean"
+          }
+        }
+      },
+      "EditionState": {
+        "type": "object",
+        "required": [
+          "edition_key",
+          "edition_revision",
+          "can_undo_edition"
+        ],
+        "properties": {
+          "edition_key": {
+            "type": "string"
+          },
+          "edition_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "can_undo_edition": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SplitVersionRequest": {
+        "type": "object",
+        "required": [
+          "version_id"
+        ],
+        "properties": {
+          "version_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "SplitVersionResult": {
+        "type": "object",
+        "required": [
+          "source_item_id",
+          "new_item_id",
+          "moved_version_id",
+          "copied_playstates",
+          "library_id"
+        ],
+        "properties": {
+          "source_item_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "new_item_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "moved_version_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "copied_playstates": {
+            "type": "integer"
+          },
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "MediaDiagnosticsSummary": {
+        "type": "object",
+        "required": [
+          "unmatched_items",
+          "missing_artwork_items",
+          "probe_failed_assets",
+          "probe_pending_assets",
+          "missing_assets",
+          "orphan_assets",
+          "duplicate_groups"
+        ],
+        "properties": {
+          "unmatched_items": {
+            "type": "integer"
+          },
+          "missing_artwork_items": {
+            "type": "integer"
+          },
+          "probe_failed_assets": {
+            "type": "integer"
+          },
+          "probe_pending_assets": {
+            "type": "integer"
+          },
+          "missing_assets": {
+            "type": "integer"
+          },
+          "orphan_assets": {
+            "type": "integer"
+          },
+          "duplicate_groups": {
+            "type": "integer"
+          }
+        }
+      },
+      "MediaDiagnosticEntry": {
+        "type": "object",
+        "required": [
+          "library_id",
+          "library_name",
+          "has_poster",
+          "has_overview",
+          "external_id_count",
+          "issues",
+          "updated_at"
+        ],
+        "properties": {
+          "item_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "library_name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "release_year": {
+            "type": "integer"
+          },
+          "asset_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "rel_path": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "probe_source": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "file_size": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "has_poster": {
+            "type": "boolean"
+          },
+          "has_overview": {
+            "type": "boolean"
+          },
+          "external_id_count": {
+            "type": "integer"
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "MediaDuplicateItem": {
+        "type": "object",
+        "required": [
+          "item_id",
+          "title",
+          "version_count",
+          "asset_count",
+          "has_poster"
+        ],
+        "properties": {
+          "item_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "title": {
+            "type": "string"
+          },
+          "release_year": {
+            "type": "integer"
+          },
+          "version_count": {
+            "type": "integer"
+          },
+          "asset_count": {
+            "type": "integer"
+          },
+          "rel_path": {
+            "type": "string"
+          },
+          "has_poster": {
+            "type": "boolean"
+          }
+        }
+      },
+      "MediaDuplicateGroup": {
+        "type": "object",
+        "required": [
+          "match_type",
+          "match_key",
+          "library_id",
+          "library_name",
+          "kind",
+          "items"
+        ],
+        "properties": {
+          "match_type": {
+            "type": "string",
+            "enum": [
+              "external_id",
+              "title_year"
+            ]
+          },
+          "match_key": {
+            "type": "string"
+          },
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "library_name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaDuplicateItem"
+            }
+          }
+        }
+      },
+      "MediaDiagnosticsReport": {
+        "type": "object",
+        "required": [
+          "summary",
+          "category",
+          "total",
+          "limit",
+          "offset",
+          "items",
+          "duplicates"
+        ],
+        "properties": {
+          "summary": {
+            "$ref": "#/components/schemas/MediaDiagnosticsSummary"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "unmatched",
+              "missing_artwork",
+              "probe_failed",
+              "probe_pending",
+              "missing_files",
+              "duplicates"
+            ]
+          },
+          "total": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaDiagnosticEntry"
+            }
+          },
+          "duplicates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaDuplicateGroup"
+            }
+          }
+        }
+      },
+      "ReprobeAssetResponse": {
+        "type": "object",
+        "required": [
+          "asset_id",
+          "library_id",
+          "rel_path",
+          "job_id",
+          "kind",
+          "enqueued"
+        ],
+        "properties": {
+          "asset_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "rel_path": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "enqueued": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ReprobeLibraryRequest": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "failed",
+              "pending",
+              "all"
+            ]
+          },
+          "limit": {
+            "type": "integer"
+          }
+        }
+      },
+      "ReprobeLibraryResponse": {
+        "type": "object",
+        "required": [
+          "library_id",
+          "scope",
+          "matched_assets",
+          "jobs_enqueued",
+          "kind"
+        ],
+        "properties": {
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "failed",
+              "pending",
+              "all"
+            ]
+          },
+          "matched_assets": {
+            "type": "integer"
+          },
+          "jobs_enqueued": {
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          }
+        }
+      },
+      "RescrapeItemResponse": {
+        "type": "object",
+        "required": [
+          "item_id",
+          "library_id",
+          "job_id",
+          "kind",
+          "enqueued"
+        ],
+        "properties": {
+          "item_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "rel_path": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "enqueued": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ReimportSidecarsResponse": {
+        "type": "object",
+        "required": [
+          "item_id",
+          "library_id",
+          "job_id",
+          "kind",
+          "enqueued"
+        ],
+        "properties": {
+          "item_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "rel_path": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "enqueued": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

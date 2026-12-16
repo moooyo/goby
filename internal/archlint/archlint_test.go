@@ -525,8 +525,8 @@ func TestReleaseArtifactReferencesExist(t *testing.T) {
 		"deploy/oci/seccomp.amd.json",
 		"docs/architecture/target-architecture.md",
 		"docs/architecture/clean-room-architecture-rfc.md",
-		"docs/api/v1-openapi.yaml",
-		"docs/api/admin-v1-openapi.yaml",
+		"docs/api/v1-openapi.json",
+		"docs/api/admin-v1-openapi.json",
 		"scripts/verify-arch.sh",
 	}
 	for _, rel := range required {

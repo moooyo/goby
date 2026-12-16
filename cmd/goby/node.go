@@ -27,15 +27,14 @@ import (
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/segcache"
-	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 // Dependencies supplies clean-room substrates for constructing a single-instance Node.
@@ -68,8 +67,6 @@ type Dependencies struct {
 	LibraryTargetResolver media.LibraryTargetResolver
 	ExternalSubtitleStore media.ExternalSubtitleStore
 	MediaIndexBuilder     media.MediaIndexBuilder
-	AssetLibraryResolver  func(ctx context.Context, assetID int64) (int64, bool)
-	AssetItemResolver     func(ctx context.Context, assetID int64) (int64, bool)
 	LibraryAdmin          adminapi.LibraryAdmin
 	SetupLock             adminapi.SetupLock
 
@@ -77,27 +74,17 @@ type Dependencies struct {
 	JobsConfig      jobs.RunnerConfig
 }
 
-// Node is a complete, homogeneous, stateless goby-next server node. Every node
-// runs identical control, catalog CQRS, playstate, media delivery, and job
-// runner logic with zero leader role split.
+// Node is a complete, homogeneous, stateless goby server node.
 type Node struct {
 	cfg    Config
 	logger *slog.Logger
 
-	pools        *pg.Pools
-	ownsPools    bool
-	ownedStorage *storage.BackendRegistry
-
+	pools         *pg.Pools
 	customBlobs   blob.Store
 	blobs         blob.Store
 	segments      segcache.Store
-	segStack      *segcache.Stack
 	ticketSigner  *ticket.Signer
-	codecProvider *compute.ServerVideoCodecProvider
 	helperRuntime *compute.HelperRuntime
-	localHW       hwspec.HardwareMatrix
-	warmPool      *gpupool.Pool
-	bgPool        *gpupool.Pool
 	searchRuntime *catalog.SearchRuntime
 	identity      *identity.Service
 	catalog       *catalog.Service
@@ -107,23 +94,20 @@ type Node struct {
 	jobsRunner    *jobs.Runner
 	scheduler     *compute.Scheduler
 	mediaPlane    *mediaplane.Service
-
-	apiV1       *apiv1.Handler
-	embyAdapter *emby.Adapter
+	apiV1         *apiv1.Handler
 
 	primaryHandler http.Handler
+	lifecycle      *lifecycleGroup
 
 	mu         sync.Mutex
-	started    bool
-	closed     bool
-	bgCancel   context.CancelFunc
-	bgWG       sync.WaitGroup
 	primaryLn  net.Listener
 	primarySrv *http.Server
 	srvWG      sync.WaitGroup
 }
 
-// NewNode constructs a homogeneous stateless Node from cfg and injected deps.
+// NewNode constructs a homogeneous stateless Node from cfg and injected deps
+// using a top-down DAG wired through an in-process typed eventBus and managed
+// by a strict LIFO lifecycleGroup.
 func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	cfg = cfg.withDefaults()
 	if err := cfg.Validate(); err != nil {
@@ -139,16 +123,16 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 
+	lc := &lifecycleGroup{}
 	ok := false
-	var cleanups []func()
-	addCleanup := func(fn func()) { cleanups = append(cleanups, fn) }
 	defer func() {
 		if !ok {
-			for i := len(cleanups) - 1; i >= 0; i-- {
-				cleanups[i]()
-			}
+			_ = lc.Close(context.Background())
 		}
 	}()
+
+	bus := newEventBus()
+	pressure := &pressureRegistry{}
 
 	customBlobs, derivedBlobs, err := resolveNodeBlobs(cfg, deps)
 	if err != nil {
@@ -157,7 +141,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	signer := deps.TicketSigner
 	if signer == nil {
-		var err error
 		signer, err = identity.BuildTicketSigner(cfg.TicketSecret, cfg.TicketPreviousSecret)
 		if err != nil {
 			return nil, fmt.Errorf("goby-next: %w", err)
@@ -172,9 +155,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: %w", err)
 	}
-	addCleanup(func() { _ = segStack.Close(context.Background()) })
+	lc.AddCloser("segcache", segStack.Close)
 	segments := segStack.Store
 
+	// 1. Identity & Catalog core
 	identityRepo := deps.IdentityRepo
 	if identityRepo == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
 		if deps.Pools.Background != nil {
@@ -185,9 +169,20 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	idOpts := append([]identity.Option{identity.WithClock(nowFn)}, deps.IdentityOpts...)
 	identitySvc := identity.NewService(identityRepo, idOpts...)
-	addCleanup(func() { _ = identitySvc.Close() })
+	identitySvc.OnRevocation(func(ev identity.RevocationEntry) { publish(bus, ev) })
+	lc.Add("identity",
+		func(ctx context.Context) error {
+			if err := identitySvc.WarmRevocations(ctx); err != nil {
+				return err
+			}
+			identitySvc.StartPruneLoop(ctx, 0)
+			return nil
+		},
+		func(context.Context) error { return identitySvc.Close() },
+	)
 
 	catalogSvc := catalog.NewService(deps.CatalogRepo)
+	lc.Add("catalog", catalogSvc.RefreshAll, nil)
 
 	searchRuntime := catalog.NewSearchRuntime(catalog.SearchRuntimeConfig{
 		NodeID:      cfg.NodeID,
@@ -199,17 +194,23 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Catalog:     catalogSvc,
 		Logger:      logger,
 	})
+	subscribe(bus, func(delta catalog.CatalogDelta) {
+		searchRuntime.Syncer.EnqueueDelta(delta)
+	})
+	lc.Add("search",
+		func(ctx context.Context) error { searchRuntime.Start(ctx); return nil },
+		searchRuntime.Close,
+	)
 
-	var apiV1Handler *apiv1.Handler
 	projector := media.NewCatalogProjector(media.CatalogSyncConfig{
 		NodeID:        cfg.NodeID,
 		Catalog:       catalogSvc,
 		AssetResolver: deps.AssetResolver,
 		OnProjected: func(batch catalog.CatalogProjectionBatch) {
-			apiV1Handler.NotifyCatalogProjected(batch)
+			publish(bus, batch)
 		},
 		OnSearchDelta: func(delta catalog.CatalogDelta) {
-			searchRuntime.Syncer.EnqueueDelta(delta)
+			publish(bus, delta)
 		},
 		Logger: logger,
 	})
@@ -218,6 +219,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		setter.SetCatalogNotifier(projector)
 	}
 
+	// 2. Collections, Playstate & Metadata
 	collectionsRepo := deps.CollectionsRepo
 	if collectionsRepo == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
 		collectionsRepo = collections.NewPGRepository(deps.Pools.Foreground)
@@ -240,9 +242,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	catalogSvc.SetPlaystateOverlay(playstateSvc.LiveOverlay())
 	playstateSvc.OnDelta(func(st playstate.ItemState) {
 		catalogSvc.BumpUserPlaystateGen(st.UserID)
+		publish(bus, st)
 	})
 	playstateSvc.OnProgressDelta(func(delta playstate.ProgressDelta) {
 		catalogSvc.BumpUserPlaystateGen(delta.UserID)
+	})
+	playstateSvc.OnLiveSessionChanged(func() {
+		publish(bus, liveSessionsChangedEvent{})
 	})
 
 	metaRepo := deps.MetadataRepo
@@ -256,13 +262,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Reason:    ev.Reason,
 		})
 	}))
-	metaReg, err := metadata.NewDefaultRegistry(metadata.DefaultRegistryConfig{
-		TMDBAPIKey:        cfg.TMDBAPIKey,
-		TMDBLanguage:      cfg.TMDBLanguage,
-		TMDBBaseURL:       cfg.TMDBBaseURL,
-		TMDBImageBaseURL:  cfg.TMDBImageBaseURL,
-		MetadataProviders: cfg.MetadataProviders,
-	})
+	metaReg, err := metadata.NewDefaultRegistry(cfg.metadataRegistryConfig())
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: %w", err)
 	}
@@ -270,20 +270,29 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: %w", err)
 	}
 
+	// 3. Compute Runtime, Scheduler, Fonts & MediaPlane
 	helperRT := compute.BuildHelperPoolsAndRunner(compute.HelperRuntimeConfig{
 		NodeID:           cfg.NodeID,
 		HelperBin:        cfg.HelperBin,
 		HelperArgs:       cfg.HelperArgs,
 		HWBackend:        cfg.HWBackend,
-		HWDevice:          cfg.HWDevice,
-		LocalHardware:     deps.LocalHardware,
-		GPUCacheDir:       cfg.GPUCacheDir,
-		WarmPoolSize:      cfg.WarmPoolSize,
-		MaxJobsPerHelper:  cfg.MaxJobsPerHelper,
-		TranscodeRunner:   deps.TranscodeRunner,
-		Now:               nowFn,
-		Logger:            logger,
+		HWDevice:         cfg.HWDevice,
+		LocalHardware:    deps.LocalHardware,
+		GPUCacheDir:      cfg.GPUCacheDir,
+		WarmPoolSize:     cfg.WarmPoolSize,
+		MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+		TranscodeRunner:  deps.TranscodeRunner,
+		Now:              nowFn,
+		Logger:           logger,
 	})
+	lc.Add("helper_runtime",
+		func(ctx context.Context) error { helperRT.Start(ctx); return nil },
+		helperRT.Close,
+	)
+
+	codecProvider := compute.NewServerVideoCodecProvider(helperRT.LocalSWEncoders, helperRT.LocalHW)
+	lc.AddCloser("codec_provider", func(context.Context) error { codecProvider.Close(); return nil })
+
 	schedCfg := deps.SchedulerConfig
 	if schedCfg.MaxPoolSlots <= 0 && cfg.MaxPoolSlots > 0 {
 		schedCfg.MaxPoolSlots = cfg.MaxPoolSlots
@@ -301,14 +310,15 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: init compute scheduler: %w", err)
 	}
-	addCleanup(func() { _ = scheduler.Close() })
+	lc.AddCloser("scheduler", func(context.Context) error { return scheduler.Close() })
+	pressure.add(scheduler.PlaybackPressure)
 
 	sharedFonts, err := mediaplane.OpenSharedFontLibrary(cfg.FontDir)
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: open shared font library: %w", err)
 	}
 	if sharedFonts != nil {
-		addCleanup(func() { _ = sharedFonts.Close() })
+		lc.AddCloser("shared_fonts", func(context.Context) error { return sharedFonts.Close() })
 		logger.Info("goby-next shared font library loaded", "dir", cfg.FontDir, "fonts", sharedFonts.Count())
 	}
 
@@ -321,6 +331,47 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Logger:       logger,
 	})
 
+	diagnostics := playback.NewDecisionLog(256)
+	mediaPlaneSvc, err := mediaplane.NewService(mediaplane.Config{
+		BlockCacheMaxInFlightBytes:      int64(cfg.OriginInFlightMB) << 20,
+		BlockCacheMaxForegroundRequests: cfg.OriginRequests,
+		MediaInFlightMaxBytes:           int64(cfg.RemuxInFlightMB) << 20,
+		MaxDownloadsPerUser:             cfg.MaxDownloadsPerUser,
+		MaxBandwidthBytesPerSec:         int64(cfg.MaxBandwidthMBps) << 20,
+		Diagnostics:                     diagnostics,
+		Signer:                          signer,
+		Revocations:                     identitySvc.RevocationCache(),
+		Assets:                          deps.AssetResolver,
+		Segments:                        segments,
+		CustomBlobs:                     customBlobs,
+		DerivedBlobs:                    derivedBlobs,
+		SharedFonts:                     sharedFonts,
+		Transcoder:                      transcodeAdapter,
+		GridDurationMS:                  cfg.TranscodeGridMS,
+		Now:                             nowFn,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
+	}
+	lc.AddCloser("mediaplane", func(context.Context) error { return mediaPlaneSvc.Close() })
+	pressure.add(mediaPlaneSvc.IOPressure)
+
+	if helperRT.InteractiveCPUPool != nil {
+		interactiveCPU := helperRT.InteractiveCPUPool
+		mediaPlaneSvc.SetExternalResizer(func(rctx context.Context, src []byte, width, height, quality int, format string) ([]byte, string, error) {
+			return media.ResizeImage(rctx, interactiveCPU, src, width, height, quality, format)
+		})
+		mediaPlaneSvc.SetExternalFontSubsetter(func(rctx context.Context, src []byte, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {
+			return media.SubsetFont(rctx, interactiveCPU, src, faceIndex, codepoints, outputFormat)
+		})
+	}
+	interactiveIndexBuilder := deps.MediaIndexBuilder
+	if interactiveIndexBuilder == nil {
+		interactiveIndexBuilder = media.NewPureGoMediaIndexBuilder()
+	}
+	mediaPlaneSvc.SetMediaIndexBuilder(interactiveIndexBuilder)
+
+	// 4. Jobs Runner & Ingest Scanner
 	jobQueue := deps.JobQueue
 	if jobQueue == nil && deps.Pools != nil {
 		if deps.Pools.Background != nil {
@@ -349,12 +400,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if jobsCfg.NodeID == "" {
 		jobsCfg.NodeID = cfg.NodeID
 	}
-	var mediaPlaneSvc *mediaplane.Service
-	priorPressure := jobsCfg.PlaybackPressure
-	jobsCfg.PlaybackPressure = func() bool {
-		return scheduler.PlaybackPressure() || mediaPlaneSvc.IOPressure() || (priorPressure != nil && priorPressure())
+	if jobsCfg.PlaybackPressure != nil {
+		pressure.add(jobsCfg.PlaybackPressure)
 	}
+	jobsCfg.PlaybackPressure = pressure.active
 	jobsRunner := jobs.NewRunner(jobQueue, jobsCfg)
+	jobsRunner.OnChanged(func() { publish(bus, jobsChangedEvent{}) })
 
 	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, mediaProber, ingest.ScannerConfig{
 		OnCatalogDelta: func(evCtx context.Context, ev ingest.CatalogDeltaEvent) {
@@ -368,45 +419,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		OnJobsEnqueued: jobsRunner.Wake,
 	})
 
-	diagnostics := playback.NewDecisionLog(256)
-	mediaPlaneSvc, err = mediaplane.NewService(mediaplane.Config{
-		BlockCacheMaxInFlightBytes:      int64(cfg.OriginInFlightMB) << 20,
-		BlockCacheMaxForegroundRequests: cfg.OriginRequests,
-		MediaInFlightMaxBytes:           int64(cfg.RemuxInFlightMB) << 20,
-		MaxDownloadsPerUser:             cfg.MaxDownloadsPerUser,
-		MaxBandwidthBytesPerSec:         int64(cfg.MaxBandwidthMBps) << 20,
-		Diagnostics:                     diagnostics,
-		Signer:                          signer,
-		Revocations:                     identitySvc.RevocationCache(),
-		Assets:                          deps.AssetResolver,
-		Segments:                        segments,
-		CustomBlobs:                     customBlobs,
-		DerivedBlobs:                    derivedBlobs,
-		SharedFonts:                     sharedFonts,
-		Transcoder:                      transcodeAdapter,
-		GridDurationMS:                  cfg.TranscodeGridMS,
-		Now:                             nowFn,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
-	}
-	addCleanup(func() { _ = mediaPlaneSvc.Close() })
-	if helperRT.InteractiveCPUPool != nil {
-		interactiveCPU := helperRT.InteractiveCPUPool
-		mediaPlaneSvc.SetExternalResizer(func(rctx context.Context, src []byte, width, height, quality int, format string) ([]byte, string, error) {
-			return media.ResizeImage(rctx, interactiveCPU, src, width, height, quality, format)
-		})
-		mediaPlaneSvc.SetExternalFontSubsetter(func(rctx context.Context, src []byte, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {
-			return media.SubsetFont(rctx, interactiveCPU, src, faceIndex, codepoints, outputFormat)
-		})
-	}
-	interactiveIndexBuilder := deps.MediaIndexBuilder
-	if interactiveIndexBuilder == nil {
-		interactiveIndexBuilder = media.NewPureGoMediaIndexBuilder()
-	}
-	mediaPlaneSvc.SetMediaIndexBuilder(interactiveIndexBuilder)
-
-	codecProvider := compute.NewServerVideoCodecProvider(helperRT.LocalSWEncoders, helperRT.LocalHW)
+	// 5. HTTP Edge Handlers (v1, admin, Emby)
 	loginRLCfg := identity.DefaultLoginRateLimiterConfig()
 	loginRLCfg.TrustedProxies = cfg.TrustedProxies
 	loginRLCfg.Now = nowFn
@@ -421,7 +434,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		mediaCurator = apiv1.NewMediaCurator(curatorStore, customBlobs, catalogSvc, projector)
 	}
 
-	apiV1Handler = apiv1.NewHandler(apiv1.Config{
+	apiV1Handler := apiv1.NewHandler(apiv1.Config{
 		NodeID:                    cfg.NodeID,
 		Identity:                  identitySvc,
 		LoginRateLimiter:          loginLimiter,
@@ -437,26 +450,28 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		GridDurationMS:            cfg.TranscodeGridMS,
 		Now:                       nowFn,
 	})
-	identitySvc.OnRevocation(apiV1Handler.NotifyRevocation)
-	playstateSvc.OnDelta(apiV1Handler.NotifyPlaystateChanged)
-	playstateSvc.OnLiveSessionChanged(apiV1Handler.NotifyLiveSessionsChanged)
-	jobsRunner.OnChanged(apiV1Handler.NotifyJobsChanged)
+	lc.AddCloser("api_v1", func(context.Context) error { return apiV1Handler.Close() })
+	subscribe(bus, apiV1Handler.NotifyCatalogProjected)
+	subscribe(bus, apiV1Handler.NotifyRevocation)
+	subscribe(bus, apiV1Handler.NotifyPlaystateChanged)
+	subscribe(bus, func(liveSessionsChangedEvent) { apiV1Handler.NotifyLiveSessionsChanged() })
+	subscribe(bus, func(jobsChangedEvent) { apiV1Handler.NotifyJobsChanged() })
 
 	httpStats := obs.NewHTTPMetrics()
 	pgPoolStats, healthChecker, mediaDiag := buildPGAdminProviders(deps, jobsRunner, projector)
 
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
-		NodeID:          cfg.NodeID,
-		Logger:          logger,
-		MetricsToken:    cfg.MetricsToken,
-		WebhookToken:    cfg.WebhookToken,
-		Identity:        identitySvc,
-		Playstate:       playstateSvc,
-		Jobs:            jobsRunner,
-		JobsQueue:       jobQueue,
-		Metadata:        adminapi.NewMetadataAdmin(metadataSvc),
-		IdentityGraph:   adminapi.NewIdentityGraphAdmin(catalogSvc),
-		Libraries:       deps.LibraryAdmin,
+		NodeID:        cfg.NodeID,
+		Logger:        logger,
+		MetricsToken:  cfg.MetricsToken,
+		WebhookToken:  cfg.WebhookToken,
+		Identity:      identitySvc,
+		Playstate:     playstateSvc,
+		Jobs:          jobsRunner,
+		JobsQueue:     jobQueue,
+		Metadata:      metadataSvc,
+		IdentityGraph: catalogSvc,
+		Libraries:     deps.LibraryAdmin,
 		OnLibraryDeleted: func(libraryID int64) {
 			catalogSvc.RemoveLibrary(libraryID)
 		},
@@ -468,8 +483,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		SetupLock:        deps.SetupLock,
 		SegmentStats:     segments,
 		SchedulerStats:   scheduler,
-		CatalogStats:     adminapi.NewCatalogMetricsProvider(catalogSvc),
-		HTTPMetrics:      adminapi.NewHTTPMetricsProvider(httpStats),
+		CatalogStats:     catalogSvc,
+		HTTPMetrics:      httpStats,
 		PGPoolStats:      pgPoolStats,
 		Diagnostics:      diagnostics,
 		MediaDiagnostics: mediaDiag,
@@ -497,15 +512,14 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Now:                       nowFn,
 		})
 		embyHandler = embyAdapter.Handler()
+		lc.Add("emby", embyAdapter.Start, func(context.Context) error { return embyAdapter.Close() })
 	}
 
 	primaryHandler := router.AssembleHandlers(router.AssemblyConfig{
 		EnableEmby:     cfg.EnableEmby,
 		ServeUI:        cfg.ServeUI,
 		UIDir:          cfg.UIDir,
-		MetricsToken:   cfg.MetricsToken,
 		TrustedProxies: cfg.TrustedProxies,
-		Identity:       identitySvc,
 		Admin:          adminAPIHandler.Routes(),
 		APIV1:          apiV1Handler.Routes(),
 		Media:          mediaPlaneSvc.Handler(),
@@ -514,6 +528,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Logger:         logger,
 	})
 
+	// 6. Media Pipelines, Extended Telemetry & Job Registration
 	pCfg := media.PipelinesConfig{
 		Logger:         logger,
 		Blobs:          derivedBlobs,
@@ -533,39 +548,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	pipelines := media.BuildPipelines(pCfg)
 
-	n := &Node{
-		cfg:            cfg,
-		logger:         logger,
-		pools:          deps.Pools,
-		customBlobs:    customBlobs,
-		blobs:          derivedBlobs,
-		segments:       segments,
-		segStack:       segStack,
-		ticketSigner:   signer,
-		codecProvider:  codecProvider,
-		helperRuntime:  helperRT,
-		localHW:        helperRT.LocalHW,
-		warmPool:       helperRT.VideoPool,
-		bgPool:         helperRT.BackgroundCPUPool,
-		searchRuntime:  searchRuntime,
-		identity:       identitySvc,
-		catalog:        catalogSvc,
-		playstate:      playstateSvc,
-		metadata:       metadataSvc,
-		scanner:        scanner,
-		jobsRunner:     jobsRunner,
-		scheduler:      scheduler,
-		mediaPlane:     mediaPlaneSvc,
-		apiV1:          apiV1Handler,
-		embyAdapter:    embyAdapter,
-		primaryHandler: primaryHandler,
-	}
-
 	adminAPIHandler.SetExtendedOpsMetrics(adminapi.NewExtendedOpsMetricsCollector(adminapi.ExtendedOpsMetricsConfig{
 		SearchClient:   searchRuntime.Client,
 		SearchSyncer:   searchRuntime.Syncer,
 		SearchRestarts: searchRuntime.Restarts,
-		Identity:       identitySvc,
 		JobQueue:       jobQueue,
 		JobCacheTTL:    jobCacheTTL,
 		Now:            nowFn,
@@ -596,6 +582,54 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Analyzer:              pipelines.Analyzer,
 		Subtitles:             pipelines.Subtitles,
 	})
+
+	// Register late-starting / early-stopping lifecycle hooks in exact FIFO start / LIFO close order:
+	// On Close: HTTP drains first -> playstate flushes dirty rows -> jobsRunner stops -> adapters/pools close.
+	lc.Add("jobs",
+		func(ctx context.Context) error { jobsRunner.Start(ctx); return nil },
+		func(context.Context) error {
+			if lc.isStarted() {
+				jobsRunner.Stop()
+			}
+			return nil
+		},
+	)
+	lc.Add("playstate",
+		func(ctx context.Context) error { playstateSvc.Start(ctx); return nil },
+		func(ctx context.Context) error {
+			if lc.isStarted() {
+				playstateSvc.Stop()
+			} else {
+				_ = playstateSvc.Flush(ctx)
+			}
+			return nil
+		},
+	)
+
+	n := &Node{
+		cfg:            cfg,
+		logger:         logger,
+		pools:          deps.Pools,
+		customBlobs:    customBlobs,
+		blobs:          derivedBlobs,
+		segments:       segments,
+		ticketSigner:   signer,
+		helperRuntime:  helperRT,
+		searchRuntime:  searchRuntime,
+		identity:       identitySvc,
+		catalog:        catalogSvc,
+		playstate:      playstateSvc,
+		metadata:       metadataSvc,
+		scanner:        scanner,
+		jobsRunner:     jobsRunner,
+		scheduler:      scheduler,
+		mediaPlane:     mediaPlaneSvc,
+		apiV1:          apiV1Handler,
+		primaryHandler: primaryHandler,
+		lifecycle:      lc,
+	}
+
+	lc.Add("http_listener", n.startPrimaryListener, n.stopPrimaryListener)
 
 	ok = true
 	return n, nil
@@ -714,14 +748,19 @@ func (n *Node) Scheduler() *compute.Scheduler { return n.scheduler }
 
 // LocalHardware returns the probed local GPU hardware matrix for single-node
 // hardware transcoding (or a software matrix when GPU acceleration is disabled).
-func (n *Node) LocalHardware() hwspec.HardwareMatrix { return n.localHW }
+func (n *Node) LocalHardware() hwspec.HardwareMatrix {
+	if n.helperRuntime == nil {
+		return hwspec.HardwareMatrix{}
+	}
+	return n.helperRuntime.LocalHW
+}
 
 // WarmPoolStats returns live operational stats for the local resident Rust GPU
-// helper pool when configured, or nil when running CLI FFmpeg only.
+// helper pool when configured, or nil when disabled.
 func (n *Node) WarmPoolStats() *gpupool.Stats {
-	if n.warmPool == nil {
+	if n.helperRuntime == nil || n.helperRuntime.VideoPool == nil {
 		return nil
 	}
-	st := n.warmPool.Stats()
+	st := n.helperRuntime.VideoPool.Stats()
 	return &st
 }

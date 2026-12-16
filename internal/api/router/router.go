@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strings"
 
-	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/webui"
@@ -26,9 +25,7 @@ type AssemblyConfig struct {
 	EnableEmby     bool
 	ServeUI        bool
 	UIDir          string
-	MetricsToken   string
 	TrustedProxies []string
-	Identity       *identity.Service
 	Admin          http.Handler
 	APIV1          http.Handler
 	Media          http.Handler
@@ -38,7 +35,8 @@ type AssemblyConfig struct {
 }
 
 // AssembleHandlers constructs the observability-wrapped primary HTTP handler
-// (including authenticated /admin/v1/debug/pprof/* and optional embedded Web UI).
+// (including optional embedded Web UI). Authenticated /admin/v1/debug/pprof/*
+// is mounted directly inside adminapi.Handler.Routes().
 func AssembleHandlers(cfg AssemblyConfig) http.Handler {
 	defaultPrimaryGroup := "/other"
 	if cfg.EnableEmby {
@@ -49,20 +47,16 @@ func AssembleHandlers(cfg AssemblyConfig) http.Handler {
 		Enabled: cfg.ServeUI,
 		Dir:     cfg.UIDir,
 	})
-	pprofHandler := adminapi.NewPprofHandler(cfg.Identity, cfg.MetricsToken)
-	primaryMux := http.NewServeMux()
-	primaryMux.Handle("/admin/v1/debug/pprof/", pprofHandler)
-	primaryMux.Handle("/admin/v1/debug/pprof", pprofHandler)
-	primaryMux.Handle("/", BuildPrimaryHandler(PrimaryRoutes{
+	primary := BuildPrimaryHandler(PrimaryRoutes{
 		Admin: cfg.Admin,
 		APIV1: cfg.APIV1,
 		Media: cfg.Media,
 		Emby:  cfg.Emby,
 		UI:    uiHandler,
-	}))
+	})
 
 	return obs.WrapObservability(
-		primaryMux,
+		primary,
 		cfg.Logger,
 		cfg.HTTPStats,
 		defaultPrimaryGroup,

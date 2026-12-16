@@ -1,12 +1,10 @@
 package apiv1
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"path"
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
@@ -17,107 +15,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 )
-
-// ClientCapability is the protocol-neutral JSON wire form of playback.ClientCapability.
-// UnmarshalJSON accepts both snake_case native JSON and Go-marshaled playback.ClientCapability.
-type ClientCapability struct {
-	SupportsDirectRanges    bool     `json:"supports_direct_ranges,omitempty"`
-	PreferParallelBuffering bool     `json:"prefer_parallel_buffering,omitempty"`
-	RequireAudioSelection   bool     `json:"require_audio_selection,omitempty"`
-	Containers              []string `json:"containers,omitempty"`
-	VideoCodecs             []string `json:"video_codecs,omitempty"`
-	AudioCodecs             []string `json:"audio_codecs,omitempty"`
-	MaxWidth                int      `json:"max_width,omitempty"`
-	MaxHeight               int      `json:"max_height,omitempty"`
-	MaxBitrateBPS           int64    `json:"max_bitrate_bps,omitempty"`
-	MaxAudioChannels        int      `json:"max_audio_channels,omitempty"`
-	SupportsHDR             bool     `json:"supports_hdr,omitempty"`
-	SupportsDV              bool     `json:"supports_dv,omitempty"`
-	Supports10Bit           bool     `json:"supports_10bit,omitempty"`
-	ClientASS               bool     `json:"client_ass,omitempty"`
-	ClientPGS               bool     `json:"client_pgs,omitempty"`
-	ClientVobSub            bool     `json:"client_vobsub,omitempty"`
-	ClientVTT               bool     `json:"client_vtt,omitempty"`
-	ClientWasmAudioCodecs   []string `json:"client_wasm_audio_codecs,omitempty"`
-	PreferCMAFHLS           bool     `json:"prefer_cmaf_hls,omitempty"`
-}
-
-// ToCore converts ClientCapability into playback.ClientCapability.
-func (c ClientCapability) ToCore() playback.ClientCapability {
-	return playback.ClientCapability{
-		SupportsDirectRanges:    c.SupportsDirectRanges,
-		PreferParallelBuffering: c.PreferParallelBuffering,
-		RequireAudioSelection:   c.RequireAudioSelection,
-		Containers:              c.Containers,
-		VideoCodecs:             c.VideoCodecs,
-		AudioCodecs:             c.AudioCodecs,
-		MaxWidth:                c.MaxWidth,
-		MaxHeight:               c.MaxHeight,
-		MaxBitrateBPS:           c.MaxBitrateBPS,
-		MaxAudioChannels:        c.MaxAudioChannels,
-		SupportsHDR:             c.SupportsHDR,
-		SupportsDV:              c.SupportsDV,
-		Supports10Bit:           c.Supports10Bit,
-		ClientASS:               c.ClientASS,
-		ClientPGS:               c.ClientPGS,
-		ClientVobSub:            c.ClientVobSub,
-		ClientVTT:               c.ClientVTT,
-		ClientWasmAudioCodecs:   c.ClientWasmAudioCodecs,
-		PreferCMAFHLS:           c.PreferCMAFHLS,
-	}
-}
-
-// UnmarshalJSON accepts snake_case native JSON fields and falls back to PascalCase
-// fields from playback.ClientCapability when marshaled directly.
-func (c *ClientCapability) UnmarshalJSON(data []byte) error {
-	type alias ClientCapability
-	var snake alias
-	if err := json.Unmarshal(data, &snake); err != nil {
-		return err
-	}
-	var core playback.ClientCapability
-	if err := json.Unmarshal(data, &core); err != nil {
-		return err
-	}
-	merged := ClientCapability(snake)
-	if len(merged.Containers) == 0 && len(core.Containers) > 0 {
-		merged.Containers = core.Containers
-	}
-	if len(merged.VideoCodecs) == 0 && len(core.VideoCodecs) > 0 {
-		merged.VideoCodecs = core.VideoCodecs
-	}
-	if len(merged.AudioCodecs) == 0 && len(core.AudioCodecs) > 0 {
-		merged.AudioCodecs = core.AudioCodecs
-	}
-	if merged.MaxWidth == 0 && core.MaxWidth != 0 {
-		merged.MaxWidth = core.MaxWidth
-	}
-	if merged.MaxHeight == 0 && core.MaxHeight != 0 {
-		merged.MaxHeight = core.MaxHeight
-	}
-	if merged.MaxBitrateBPS == 0 && core.MaxBitrateBPS != 0 {
-		merged.MaxBitrateBPS = core.MaxBitrateBPS
-	}
-	if merged.MaxAudioChannels == 0 && core.MaxAudioChannels != 0 {
-		merged.MaxAudioChannels = core.MaxAudioChannels
-	}
-	merged.SupportsHDR = merged.SupportsHDR || core.SupportsHDR
-	merged.SupportsDV = merged.SupportsDV || core.SupportsDV
-	merged.Supports10Bit = merged.Supports10Bit || core.Supports10Bit
-	merged.ClientASS = merged.ClientASS || core.ClientASS
-	merged.ClientPGS = merged.ClientPGS || core.ClientPGS
-	merged.ClientVobSub = merged.ClientVobSub || core.ClientVobSub
-	merged.ClientVTT = merged.ClientVTT || core.ClientVTT
-	if len(merged.ClientWasmAudioCodecs) == 0 && len(core.ClientWasmAudioCodecs) > 0 {
-		merged.ClientWasmAudioCodecs = core.ClientWasmAudioCodecs
-	}
-	merged.SupportsDirectRanges = merged.SupportsDirectRanges || core.SupportsDirectRanges
-	merged.PreferParallelBuffering = merged.PreferParallelBuffering || core.PreferParallelBuffering
-	merged.PreferCMAFHLS = merged.PreferCMAFHLS || core.PreferCMAFHLS
-	merged.RequireAudioSelection = merged.RequireAudioSelection || core.RequireAudioSelection
-	*c = merged
-	return nil
-}
 
 // RenditionInfo advertises one canonical transcode ladder rung.
 type RenditionInfo struct {
@@ -164,8 +61,8 @@ type CreatePlaybackSessionRequest struct {
 	PreferredAudioIdx  *int             `json:"preferred_audio_idx,omitempty"`
 	PreferredSubIdx    *int             `json:"preferred_sub_idx,omitempty"`
 	StartPositionMS    *int64           `json:"start_position_ms,omitempty"`
-	ForceTranscode     bool             `json:"force_transcode,omitempty"`
-	Client             ClientCapability `json:"client"`
+	ForceTranscode     bool                      `json:"force_transcode,omitempty"`
+	Client             playback.ClientCapability `json:"client"`
 }
 
 // AudioTrackDTO describes a selectable audio stream in a playback session.
@@ -456,13 +353,13 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		ItemID:            req.ItemID,
 		VersionID:         req.VersionID,
 		AssetID:           req.AssetID,
-		Client:            req.Client.ToCore(),
+		Client:            req.Client,
 		PreferredAudioIdx: req.PreferredAudioIdx,
 		PreferredSubIdx:   req.PreferredSubIdx,
 		RequireSubtitle:   req.RequireSubtitle,
 		ForceTranscode:    req.ForceTranscode,
 		AllowedPrefixFn: func(_, assetID int64, _ playback.MediaPlan) string {
-			return fmt.Sprintf("/media/v1/assets/%d/", assetID)
+			return mediaplane.AssetPrefix(assetID)
 		},
 	})
 	if err != nil {
@@ -554,7 +451,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 			}
 		}
 	}
-	streamURL := buildStreamURL(asset.ID, plan, tok)
+	streamURL := mediaplane.BuildStreamURL(asset.ID, plan, tok, 0)
 
 	audioTracks := make([]AudioTrackDTO, 0)
 	subTracks := make([]SubtitleTrackDTO, 0)
@@ -626,7 +523,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	var fontURLs []string
 	seenFontBlobs := make(map[string]struct{}, len(asset.Attachments))
 	for _, att := range asset.Attachments {
-		if att.BlobKey == "" || !isFontAttachment(att.Filename, att.MimeType) {
+		if att.BlobKey == "" || !mediaplane.IsFontAttachment(att.Filename, att.MimeType) {
 			continue
 		}
 		if _, dup := seenFontBlobs[att.BlobKey]; dup {
@@ -665,7 +562,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		})
 	}
 
-	nativeStream := buildNativeStreamManifest(asset, plan, req.Client.ToCore(), tok, partDuration)
+	nativeStream := buildNativeStreamManifest(asset, plan, req.Client, tok, partDuration)
 	if nativeStream != nil && hasSubWindow {
 		if !remuxWindow {
 			anchor = segStartMS
@@ -870,48 +767,6 @@ func playstateResponseFromCore(st playstate.ItemState) PlaystateResponse {
 	}
 }
 
-func isFontAttachment(filename, mimeType string) bool {
-	mime := strings.ToLower(strings.TrimSpace(mimeType))
-	if strings.HasPrefix(mime, "font/") {
-		return true
-	}
-	switch mime {
-	case "application/x-truetype-font",
-		"application/x-font-ttf",
-		"application/x-font-truetype",
-		"application/x-font-opentype",
-		"application/vnd.ms-opentype",
-		"application/font-sfnt",
-		"application/font-woff",
-		"application/font-woff2":
-		return true
-	}
-	switch strings.ToLower(path.Ext(strings.TrimSpace(filename))) {
-	case ".ttf", ".otf", ".ttc", ".woff", ".woff2":
-		return true
-	default:
-		return false
-	}
-}
-
-func buildStreamURL(assetID int64, plan playback.MediaPlan, signedTicket string) string {
-	q := ticket.QueryParam + "=" + url.QueryEscape(signedTicket)
-	switch plan.Tier {
-	case playback.TierDirectPlay:
-		return fmt.Sprintf("/media/v1/assets/%d/direct?%s", assetID, q)
-	case playback.TierCMAFRemux:
-		return fmt.Sprintf("/media/v1/assets/%d/remux/master.m3u8?%s", assetID, q)
-	case playback.TierDemuxedHybrid:
-		return fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/master.m3u8?%s", assetID, url.PathEscape(plan.ProfileHash), q)
-	default:
-		extra := ""
-		if plan.AudioProfileHash != "" {
-			extra = "&audio_profile=" + url.QueryEscape(plan.AudioProfileHash)
-		}
-		return fmt.Sprintf("/media/v1/assets/%d/transcode/%s/master.m3u8?%s%s", assetID, url.PathEscape(plan.ProfileHash), q, extra)
-	}
-}
-
 func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan, client playback.ClientCapability, signedTicket string, durationMS int64) *NativeStreamManifestDTO {
 	if plan.Tier == playback.TierDirectPlay {
 		return nil
@@ -1019,9 +874,9 @@ func buildCMAFTrackURLs(basePath, qTicket string, variableGOP bool) cmafTrackURL
 func nativeVideoVariantURLs(assetID int64, qTicket string, v playback.VideoVariantSpec) cmafTrackURLs {
 	switch v.Tier {
 	case playback.TierCMAFRemux, playback.TierDemuxedHybrid:
-		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/video", assetID), qTicket, true)
+		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, "video"), qTicket, true)
 	default:
-		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/transcode/%s", assetID, url.PathEscape(v.ProfileHash)), qTicket, true)
+		return buildCMAFTrackURLs(mediaplane.TranscodeProfileBase(assetID, v.ProfileHash), qTicket, true)
 	}
 }
 
@@ -1035,10 +890,10 @@ func buildRawAudioTrackURLs(basePath, qTicket string) cmafTrackURLs {
 
 func nativePrimaryAudioURLs(assetID int64, qTicket string, plan playback.MediaPlan) cmafTrackURLs {
 	if plan.Tier == playback.TierWindowTranscode && plan.AudioAction == playback.TrackActionCopy {
-		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/audio-%d", assetID, plan.SelectedAudioIdx), qTicket, true)
+		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, fmt.Sprintf("audio-%d", plan.SelectedAudioIdx)), qTicket, true)
 	}
 	if plan.ClientWasmAudio && plan.SelectedAudioIdx >= 0 {
-		return buildRawAudioTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/raw-audio-%d", assetID, plan.SelectedAudioIdx), qTicket)
+		return buildRawAudioTrackURLs(mediaplane.RemuxTrackBase(assetID, fmt.Sprintf("raw-audio-%d", plan.SelectedAudioIdx)), qTicket)
 	}
 	track := fmt.Sprintf("audio-%d", plan.SelectedAudioIdx)
 	if plan.SelectedAudioIdx < 0 {
@@ -1046,21 +901,21 @@ func nativePrimaryAudioURLs(assetID int64, qTicket string, plan playback.MediaPl
 	}
 	switch plan.Tier {
 	case playback.TierCMAFRemux:
-		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/%s", assetID, track), qTicket, true)
+		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, track), qTicket, true)
 	case playback.TierDemuxedHybrid:
-		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/audio/%s", assetID, url.PathEscape(plan.ProfileHash), track), qTicket, true)
+		return buildCMAFTrackURLs(mediaplane.HybridAudioBase(assetID, plan.ProfileHash, track), qTicket, true)
 	default:
 		audioProfile := plan.AudioProfileHash
 		if audioProfile == "" {
 			audioProfile = plan.ProfileHash
 		}
-		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/audio/%s", assetID, url.PathEscape(audioProfile), track), qTicket, true)
+		return buildCMAFTrackURLs(mediaplane.HybridAudioBase(assetID, audioProfile, track), qTicket, true)
 	}
 }
 
 func nativeAudioTrackURLs(assetID int64, qTicket string, spec playback.AudioTrackSpec) cmafTrackURLs {
 	if spec.WasmRaw && spec.Index >= 0 {
-		return buildRawAudioTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/raw-audio-%d", assetID, spec.Index), qTicket)
+		return buildRawAudioTrackURLs(mediaplane.RemuxTrackBase(assetID, fmt.Sprintf("raw-audio-%d", spec.Index)), qTicket)
 	}
 	track := fmt.Sprintf("audio-%d", spec.Index)
 	if spec.Index < 0 {
@@ -1068,8 +923,8 @@ func nativeAudioTrackURLs(assetID int64, qTicket string, spec playback.AudioTrac
 	}
 	switch spec.Tier {
 	case playback.TierCMAFRemux:
-		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/%s", assetID, track), qTicket, true)
+		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, track), qTicket, true)
 	default:
-		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/audio/%s", assetID, url.PathEscape(spec.ProfileHash), track), qTicket, true)
+		return buildCMAFTrackURLs(mediaplane.HybridAudioBase(assetID, spec.ProfileHash, track), qTicket, true)
 	}
 }

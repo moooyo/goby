@@ -173,7 +173,6 @@ func buildPlannedMediaSource(
 	signSub func(itemID, assetID int64, streamIndex int32) string,
 	startMS int64,
 ) mediaSourceDto {
-	escapedTok := url.QueryEscape(assetToken)
 	ms := mediaSourceDto{
 		Protocol:     "File",
 		ID:           idcodec.EncodeHex32(asset.ID),
@@ -195,38 +194,24 @@ func buildPlannedMediaSource(
 		ms.DefaultSubStreamIdx = &idx
 	}
 
+	streamURL := mediaplane.BuildStreamURL(asset.ID, plan, assetToken, startMS)
 	if plan.Tier == playback.TierDirectPlay {
 		ms.SupportsDirectPlay = true
 		ms.SupportsDirectStream = true
-		ms.DirectStreamURL = fmt.Sprintf("/media/v1/assets/%d/direct?%s=%s", asset.ID, ticket.QueryParam, escapedTok)
+		ms.DirectStreamURL = streamURL
 		return ms
 	}
 
-	startParam := ""
-	if startMS > 0 {
-		startParam = fmt.Sprintf("&start_ms=%d", startMS)
-	}
 	ms.SupportsTranscoding = true
 	ms.TranscodingSubProtocol = "hls"
 	ms.TranscodingContainer = "mp4"
-
+	ms.TranscodingURL = streamURL
 	switch plan.Tier {
 	case playback.TierCMAFRemux:
-		remuxURL := fmt.Sprintf("/media/v1/assets/%d/remux/master.m3u8?%s=%s%s", asset.ID, ticket.QueryParam, escapedTok, startParam)
 		ms.SupportsDirectStream = true
-		ms.DirectStreamURL = remuxURL
-		ms.TranscodingURL = remuxURL
+		ms.DirectStreamURL = streamURL
 	case playback.TierDemuxedHybrid:
 		ms.SupportsDirectStream = true
-		ms.TranscodingURL = fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/master.m3u8?%s=%s%s",
-			asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam)
-	default: // playback.TierWindowTranscode
-		audioParam := ""
-		if plan.AudioProfileHash != "" {
-			audioParam = "&audio_profile=" + url.QueryEscape(plan.AudioProfileHash)
-		}
-		ms.TranscodingURL = fmt.Sprintf("/media/v1/assets/%d/transcode/%s/master.m3u8?%s=%s%s%s",
-			asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam, audioParam)
 	}
 	return ms
 }
@@ -449,78 +434,15 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	}
 	imageType := strings.ToLower(strings.TrimSpace(r.PathValue("imageType")))
 
-	if tok := extractEmbyToken(r); tok != "" {
-		p, ok := a.resolveEmbyToken(w, r, tok)
-		if !ok {
-			return
-		}
-		_, blobKey, supported, _, err := a.resolveImageTarget(r.Context(), userAccessFromUser(p.User), itemID, imageType)
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		if !supported {
-			writeEmbyError(w, http.StatusNotFound, "unsupported image type")
-			return
-		}
-		if blobKey == "" {
-			writeEmbyError(w, http.StatusNotFound, "image not found")
-			return
-		}
-		if err := a.mediaPlane.ServeImage(r.Context(), w, r, parseImageRequest(r, blobKey)); err != nil {
-			writeMediaPlaneError(w, err)
-		}
+	authRes, ok := a.authorizeEmbyMediaRequest(w, r, embyMediaAuthOptions{
+		AllowBlobTicket: true,
+		ExpectedAssetID: itemID,
+	})
+	if !ok {
 		return
 	}
 
-	ticketTok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam)
-	if ticketTok == "" {
-		writeEmbyError(w, http.StatusUnauthorized, "missing authentication token")
-		return
-	}
-	if a.identity == nil {
-		writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
-		return
-	}
-
-	var (
-		u               identity.User
-		suppliedBlobKey string
-	)
-	if strings.HasPrefix(ticketTok, "b1.") {
-		q := r.URL.Query()
-		suppliedBlobKey = firstNonEmpty(queryParam(q, "tag"), queryParam(q, "blob"))
-		if suppliedBlobKey == "" {
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
-			return
-		}
-		// Verify object-bound b1 HMAC + revocation cache BEFORE any catalog or identity lookup.
-		u, ok = a.authorizeBlobTicketForUser(w, r, suppliedBlobKey)
-		if !ok {
-			return
-		}
-	} else {
-		// Verify path-scoped t1 HMAC + revocation cache BEFORE any catalog or identity lookup.
-		claims, err := a.mediaPlane.AuthorizeRequest(r)
-		if err != nil {
-			if errors.Is(err, mediaplane.ErrForbidden) {
-				writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
-			} else {
-				writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
-			}
-			return
-		}
-		if claims.AssetID != itemID {
-			writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
-			return
-		}
-		u, ok = a.verifyTicketUser(w, r, claims.UserID, claims.PolicyVersion, false)
-		if !ok {
-			return
-		}
-	}
-
-	_, blobKey, supported, _, err := a.resolveImageTarget(r.Context(), userAccessFromUser(u), itemID, imageType)
+	_, blobKey, supported, _, err := a.resolveImageTarget(r.Context(), authRes.Access, itemID, imageType)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
@@ -533,7 +455,7 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusNotFound, "image not found")
 		return
 	}
-	if suppliedBlobKey != "" && blobKey != suppliedBlobKey {
+	if authRes.SuppliedBlobKey != "" && blobKey != authRes.SuppliedBlobKey {
 		writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
 		return
 	}
@@ -613,38 +535,12 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var access catalog.UserAccess
-	var requiredID int64
-	if tok := extractEmbyToken(r); tok != "" {
-		p, ok := a.resolveEmbyToken(w, r, tok)
-		if !ok {
-			return
-		}
-		access = userAccessFromUser(p.User)
-	} else if ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam) != "" {
-		if a.identity == nil {
-			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
-			return
-		}
-		claims, err := a.mediaPlane.AuthorizeRequest(r)
-		if err != nil {
-			if errors.Is(err, mediaplane.ErrForbidden) {
-				writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
-			} else {
-				writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
-			}
-			return
-		}
-		u, ok := a.verifyTicketUser(w, r, claims.UserID, claims.PolicyVersion, true)
-		if !ok {
-			return
-		}
-		access = userAccessFromUser(u)
-		requiredID = claims.AssetID
-	} else {
-		writeEmbyError(w, http.StatusUnauthorized, "missing authentication token")
+	authRes, ok := a.authorizeEmbyMediaRequest(w, r, embyMediaAuthOptions{AllowZeroPolicy: true})
+	if !ok {
 		return
 	}
+	access := authRes.Access
+	requiredID := authRes.TicketAssetID
 
 	asset, err := a.deliveryAsset(r.Context(), access, itemID, queryParam(r.URL.Query(), "MediaSourceId"), requiredID)
 	if err != nil {
