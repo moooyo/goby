@@ -13,7 +13,7 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
-	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 // RequirePG17TestURL returns GOBY_PG17_TEST_URL or skips the test when unset.
@@ -26,23 +26,18 @@ func RequirePG17TestURL(t testing.TB) string {
 	return u
 }
 
-// ResetCleanRoomDB opens a pgxpool against dbURL, drops and recreates the public
-// schema, and runs all clean-room SQL migrations.
-func ResetCleanRoomDB(t testing.TB, ctx context.Context, dbURL string) *pgxpool.Pool {
+// ResetCleanRoomDB creates a fresh isolated PostgreSQL 17 test database cloned
+// from the migrated clean-room baseline template (parallel-safe across packages).
+func ResetCleanRoomDB(t testing.TB, _ context.Context, _ string) *pgxpool.Pool {
 	t.Helper()
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("pgxpool.New: %v", err)
-	}
-	if _, err := pool.Exec(ctx, "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"); err != nil {
-		pool.Close()
-		t.Fatalf("reset schema: %v", err)
-	}
-	if err := pg.Migrate(ctx, pool); err != nil {
-		pool.Close()
-		t.Fatalf("pg.Migrate: %v", err)
-	}
-	return pool
+	return pgtest.Open(t)
+}
+
+// OpenCleanRoomDBURL creates a fresh isolated PostgreSQL 17 test database cloned
+// from the migrated clean-room baseline template and returns both pool and URL.
+func OpenCleanRoomDBURL(t testing.TB) (*pgxpool.Pool, string) {
+	t.Helper()
+	return pgtest.OpenURL(t)
 }
 
 // FindCPUWorkerBin locates a compiled Rust CPU worker binary via environment variables.

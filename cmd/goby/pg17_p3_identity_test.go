@@ -23,6 +23,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
 type pg17StaticProber struct{}
@@ -47,13 +48,11 @@ func (pg17StaticProber) Probe(_ context.Context, _ storage.Backend, _ string) (p
 //  5. Transactional lossless POST /admin/v1/items/{id}/split (new item, default version preservation, copied playstates).
 //  6. Event-driven POST /admin/v1/webhooks/ingest (native, Radarr, Sonarr targeted prefix jobs).
 func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
-	dbURL := requirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	// 1. Reset DB and verify migrations v1..v4 run idempotently twice.
-	pool := resetCleanRoomDB(t, ctx, dbURL)
-	defer pool.Close()
+	// 1. Open isolated DB and verify migrations v1..v4 run idempotently twice.
+	pool, dbURL := testutil.OpenCleanRoomDBURL(t)
 	if err := pg.Migrate(ctx, pool); err != nil {
 		t.Fatalf("second idempotent pg.Migrate: %v", err)
 	}

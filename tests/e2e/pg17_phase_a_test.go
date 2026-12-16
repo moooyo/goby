@@ -12,9 +12,8 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/probe"
-	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
-	"github.com/moooyo/goby/internal/testutil"
 )
 
 // TestPG17PhaseAStopBleedingInvariants verifies all RFC v4.0 Phase A PostgreSQL 17
@@ -24,21 +23,10 @@ import (
 //  3. ListLibraries (catalog.PGRepository + pgLibraryAdmin) filters deleted_at IS NULL and computes live indexed counts.
 //  4. identity.PGRepository.UpdateUserUIPrefs persists ui_prefs without incrementing auth_gen or policy_version.
 func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
-	dbURL := testutil.RequirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	resetPool := testutil.ResetCleanRoomDB(t, ctx, dbURL)
-	resetPool.Close()
-
-	pools, err := pg.Open(ctx, pg.Config{DatabaseURL: dbURL})
-	if err != nil {
-		t.Fatalf("pg.Open: %v", err)
-	}
-	defer pools.Close()
-	if err := pg.Migrate(ctx, pools.Background); err != nil {
-		t.Fatalf("pg.Migrate: %v", err)
-	}
+	pools := pgtest.OpenPools(t)
 
 	fg := pools.Foreground
 	catRepo := catalog.NewPGRepository(fg)
@@ -193,21 +181,10 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 // TestPG17SingleInstanceCatalogWakeupSyncE2E verifies direct in-process
 // TopicCatalogWakeup invalidation of PGAssetResolver and Catalog caches.
 func TestPG17SingleInstanceCatalogWakeupSyncE2E(t *testing.T) {
-	dbURL := testutil.RequirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	resetPool := testutil.ResetCleanRoomDB(t, ctx, dbURL)
-	resetPool.Close()
-
-	pools, err := pg.Open(ctx, pg.Config{DatabaseURL: dbURL})
-	if err != nil {
-		t.Fatalf("pg.Open: %v", err)
-	}
-	defer pools.Close()
-	if err := pg.Migrate(ctx, pools.Background); err != nil {
-		t.Fatalf("pg.Migrate: %v", err)
-	}
+	pools := pgtest.OpenPools(t)
 
 	fg := pools.Foreground
 	catRepo := catalog.NewPGRepository(fg)

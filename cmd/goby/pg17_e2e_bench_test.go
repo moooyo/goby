@@ -54,12 +54,10 @@ func resetCleanRoomDB(t *testing.T, ctx context.Context, dbURL string) *pgxpool.
 // across Tier 0 Direct Play, Tier 1 Pure-Go CMAF Remux, Tier 2 Audio-Only
 // FFmpeg CMAF, and Tier 3 4s Deterministic-Grid FFmpeg CMAF.
 func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
-	dbURL := requirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	adminPool := resetCleanRoomDB(t, ctx, dbURL)
-	defer adminPool.Close()
+	adminPool, dbURL := testutil.OpenCleanRoomDBURL(t)
 
 	mediaRoot := t.TempDir()
 	blobDir := t.TempDir()
@@ -152,6 +150,9 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 	// Start background helper/playstate loops (HTTP served via httptest).
 	for _, nd := range []*Node{nodeA, nodeB} {
 		nd.helperRuntime.Start(ctx)
+		if nd.helperRuntime.CPUPool == nil && nd.mediaPlane != nil {
+			nd.mediaPlane.SetRemuxEngine(testutil.NewStubRemuxEngine())
+		}
 	}
 	nodeA.playstate.Start(ctx)
 	nodeB.playstate.Start(ctx)
@@ -425,12 +426,10 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 //   - Jobs PGQueue PruneFinished deleting aged done/failed jobs
 //   - Real FFmpeg seeked Tier 3 CMAF emitting canonical absolute tfdt & sequence
 func TestPG17ArchHardeningVerification(t *testing.T) {
-	dbURL := requirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	adminPool := resetCleanRoomDB(t, ctx, dbURL)
-	defer adminPool.Close()
+	adminPool, _ := testutil.OpenCleanRoomDBURL(t)
 
 	// 1. Multi-library canonical_key isolation + WalkStream ingest.
 	root1 := t.TempDir()
@@ -691,12 +690,10 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	if os.Getenv("GOBY_RUN_SCALE_BENCH") != "1" {
 		t.Skip("set GOBY_RUN_SCALE_BENCH=1 to execute 4 core scale benchmarks against real PG17")
 	}
-	dbURL := requirePG17TestURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	adminPool := resetCleanRoomDB(t, ctx, dbURL)
-	defer adminPool.Close()
+	adminPool, dbURL := testutil.OpenCleanRoomDBURL(t)
 
 	// -------------------------------------------------------------------------
 	// Benchmark 1: 10,000-Item Cold Scan & Warm Rescan (local ext4 synthetic MP4s)

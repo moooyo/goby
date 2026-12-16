@@ -1077,7 +1077,7 @@ func dedupSortStringsCI(vals []string) []string {
 	for _, v := range vals {
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
 			key := strings.ToLower(trimmed)
-			if _, exists := seen[key]; !exists {
+			if prev, exists := seen[key]; !exists || (prev == key && trimmed != key) {
 				seen[key] = trimmed
 			}
 		}

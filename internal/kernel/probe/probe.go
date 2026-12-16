@@ -65,7 +65,7 @@ type StreamFacts struct {
 
 // ChapterFacts describes one chapter marker in milliseconds.
 type ChapterFacts struct {
-	StartMS int64
-	EndMS   int64
-	Title   string
+	StartMS int64  `json:"start_ms"`
+	EndMS   int64  `json:"end_ms"`
+	Title   string `json:"title"`
 }
