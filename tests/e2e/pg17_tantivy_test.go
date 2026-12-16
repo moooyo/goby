@@ -108,9 +108,9 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 
 		var verID, assetID int64
 		if err := pool.QueryRow(ctx, `
-			INSERT INTO media_assets (library_id, rel_path, file_size, mtime_ns, duration_ms, status)
-			VALUES ($1, $2, 1000, 1, 7200000, 'active') RETURNING id
-		`, s.libID, fmt.Sprintf("%s.mkv", s.key)).Scan(&assetID); err != nil {
+			INSERT INTO media_assets (library_id, rel_path, file_size, mtime_ns, duration_ms, status, streams)
+			VALUES ($1, $2, 1000, 1, 7200000, 'active', jsonb_build_array(jsonb_build_object('stream_index', 0, 'kind', 'video', 'codec', $3::text, 'width', 3840, 'height', $4::integer))) RETURNING id
+		`, s.libID, fmt.Sprintf("%s.mkv", s.key), s.codec, s.height).Scan(&assetID); err != nil {
 			t.Fatalf("insert asset %s: %v", s.key, err)
 		}
 		if err := pool.QueryRow(ctx, `
@@ -122,12 +122,6 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 			INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms) VALUES ($1, 0, $2, 0, 7200000)
 		`, verID, assetID); err != nil {
 			t.Fatalf("insert segment %s: %v", s.key, err)
-		}
-		if _, err := pool.Exec(ctx, `
-			INSERT INTO media_streams (asset_id, stream_index, kind, codec, width, height)
-			VALUES ($1, 0, 'video', $2, 3840, $3)
-		`, assetID, s.codec, s.height); err != nil {
-			t.Fatalf("insert stream %s: %v", s.key, err)
 		}
 
 		if s.watched || s.favorite {

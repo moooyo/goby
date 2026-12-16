@@ -1,11 +1,9 @@
 package media
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +17,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cache"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -347,11 +346,16 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 			return m, nil
 		}
 
-		var batch pgx.Batch
-		batch.Queue(`
+		var (
+			meta           AssetMeta
+			streamsRaw     []byte
+			attachmentsRaw []byte
+		)
+		err := r.pool.QueryRow(loadCtx, `
 			SELECT
 				ma.id, COALESCE(ps_mv.item_id, 0), ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
-				ma.container, ma.duration_ms, ma.media_revision, ma.probe_source, l.storage_uri
+				ma.container, ma.duration_ms, ma.media_revision, ma.probe_source, l.storage_uri,
+				ma.streams, ma.attachments
 			FROM media_assets ma
 			LEFT JOIN LATERAL (
 				SELECT mv2.item_id
@@ -363,28 +367,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 			) ps_mv ON TRUE
 			JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
 			WHERE ma.id = $1 AND ma.status = 'active'
-		`, assetID)
-		batch.Queue(`
-			SELECT
-				stream_index, kind, codec, profile, bit_depth, chroma, width, height,
-				color_space, color_transfer, dv_profile, dv_bl_compat_id, is_interlaced,
-				language, title, channels, is_default, is_forced, is_external, blob_key
-			FROM media_streams
-			WHERE asset_id = $1
-			ORDER BY stream_index ASC
-		`, assetID)
-		batch.Queue(`
-			SELECT filename, mime_type, blob_key
-			FROM media_attachments
-			WHERE asset_id = $1
-			ORDER BY filename ASC
-		`, assetID)
-
-		br := r.pool.SendBatch(loadCtx, &batch)
-		defer func() { _ = br.Close() }()
-
-		var meta AssetMeta
-		err := br.QueryRow().Scan(
+		`, assetID).Scan(
 			&meta.AssetID,
 			&meta.ItemID,
 			&meta.LibraryID,
@@ -396,6 +379,8 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 			&meta.MediaRevision,
 			&meta.ProbeSource,
 			&meta.StorageURI,
+			&streamsRaw,
+			&attachmentsRaw,
 		)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -404,104 +389,66 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 			return AssetMeta{}, err
 		}
 
-		rows, err := br.Query()
+		streams, err := pg.DecodeAssetStreams(streamsRaw)
 		if err != nil {
 			return AssetMeta{}, err
 		}
-		for rows.Next() {
-			var (
-				idx           int32
-				kind          string
-				codec         string
-				profile       string
-				bitDepth      int16
-				chroma        string
-				width         int32
-				height        int32
-				colorSpace    string
-				colorTransfer string
-				dvProfile     int16
-				dvBLCompatID  int16
-				isInterlaced  bool
-				language      string
-				title         string
-				channels      int16
-				isDefault     bool
-				isForced      bool
-				isExternal    bool
-				blobKey       string
-			)
-			if err := rows.Scan(
-				&idx, &kind, &codec, &profile, &bitDepth, &chroma, &width, &height,
-				&colorSpace, &colorTransfer, &dvProfile, &dvBLCompatID, &isInterlaced,
-				&language, &title, &channels, &isDefault, &isForced, &isExternal, &blobKey,
-			); err != nil {
-				rows.Close()
-				return AssetMeta{}, err
-			}
-			switch strings.ToLower(strings.TrimSpace(kind)) {
+		for _, st := range streams {
+			switch strings.ToLower(strings.TrimSpace(st.Kind)) {
 			case "video":
 				if meta.Video == nil {
 					meta.Video = &VideoTrackMeta{
-						Index:         int(idx),
-						Codec:         codec,
-						Profile:       profile,
-						BitDepth:      int(bitDepth),
-						Chroma:        chroma,
-						Width:         int(width),
-						Height:        int(height),
-						ColorSpace:    colorSpace,
-						ColorTransfer: colorTransfer,
-						DVProfile:     int(dvProfile),
-						DVBLCompatID:  int(dvBLCompatID),
-						Interlaced:    isInterlaced,
+						Index:         int(st.StreamIndex),
+						Codec:         st.Codec,
+						Profile:       st.Profile,
+						BitDepth:      int(st.BitDepth),
+						Chroma:        st.Chroma,
+						Width:         int(st.Width),
+						Height:        int(st.Height),
+						ColorSpace:    st.ColorSpace,
+						ColorTransfer: st.ColorTransfer,
+						DVProfile:     int(st.DVProfile),
+						DVBLCompatID:  int(st.DVBLCompatID),
+						Interlaced:    st.IsInterlaced,
 					}
 				}
 			case "audio":
 				meta.AudioTracks = append(meta.AudioTracks, TrackMeta{
-					Index:     int(idx),
-					Codec:     codec,
-					Language:  language,
-					Title:     title,
-					Channels:  int(channels),
-					IsDefault: isDefault,
+					Index:     int(st.StreamIndex),
+					Codec:     st.Codec,
+					Language:  st.Language,
+					Title:     st.Title,
+					Channels:  int(st.Channels),
+					IsDefault: st.IsDefault,
 				})
 			case "subtitle":
 				meta.Subtitles = append(meta.Subtitles, SubtitleMeta{
-					Index:      int(idx),
-					Codec:      codec,
-					Language:   language,
-					Title:      title,
-					IsDefault:  isDefault,
-					IsForced:   isForced,
-					IsExternal: isExternal,
-					BlobKey:    blobKey,
+					Index:      int(st.StreamIndex),
+					Codec:      st.Codec,
+					Language:   st.Language,
+					Title:      st.Title,
+					IsDefault:  st.IsDefault,
+					IsForced:   st.IsForced,
+					IsExternal: st.IsExternal,
+					BlobKey:    st.BlobKey,
 				})
 			}
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return AssetMeta{}, err
-		}
-		rows.Close()
 
-		attRows, err := br.Query()
+		atts, err := pg.DecodeAssetAttachments(attachmentsRaw)
 		if err != nil {
 			return AssetMeta{}, err
 		}
-		for attRows.Next() {
-			var att AttachmentMeta
-			if err := attRows.Scan(&att.Filename, &att.MimeType, &att.BlobKey); err != nil {
-				attRows.Close()
-				return AssetMeta{}, err
+		if len(atts) > 0 {
+			meta.Attachments = make([]AttachmentMeta, len(atts))
+			for i, att := range atts {
+				meta.Attachments[i] = AttachmentMeta{
+					Filename: att.Filename,
+					MimeType: att.MimeType,
+					BlobKey:  att.BlobKey,
+				}
 			}
-			meta.Attachments = append(meta.Attachments, att)
 		}
-		if err := attRows.Err(); err != nil {
-			attRows.Close()
-			return AssetMeta{}, err
-		}
-		attRows.Close()
 
 		r.putLibraryURIIfEpoch(meta.LibraryID, libEpoch, meta.StorageURI)
 		r.putCachedIfEpoch(assetID, startEpoch, meta)
@@ -641,7 +588,7 @@ func ResolveLibraryTarget(
 }
 
 // PGExternalSubtitleStore persists external sidecar and extracted embedded
-// subtitle blobs in PostgreSQL media_streams.
+// subtitle blobs in PostgreSQL media_assets.streams JSONB.
 type PGExternalSubtitleStore struct {
 	pool *pgxpool.Pool
 }
@@ -666,20 +613,28 @@ func (s *PGExternalSubtitleStore) ReplaceExternalSubtitles(ctx context.Context, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var maxEmbedded int32
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(MAX(stream_index), -1)
-		FROM media_streams
-		WHERE asset_id = $1 AND is_external = FALSE
-	`, assetID).Scan(&maxEmbedded); err != nil {
+	var raw []byte
+	if err := tx.QueryRow(ctx, `SELECT streams FROM media_assets WHERE id = $1 FOR UPDATE`, assetID).Scan(&raw); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) && len(subs) == 0 {
+			return nil
+		}
+		return err
+	}
+	existing, err := pg.DecodeAssetStreams(raw)
+	if err != nil {
 		return err
 	}
 
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM media_streams
-		WHERE asset_id = $1 AND is_external = TRUE
-	`, assetID); err != nil {
-		return err
+	var maxEmbedded int32 = -1
+	next := make([]pg.AssetStreamJSON, 0, len(existing)+len(subs))
+	for _, st := range existing {
+		if st.IsExternal {
+			continue
+		}
+		if st.StreamIndex > maxEmbedded {
+			maxEmbedded = st.StreamIndex
+		}
+		next = append(next, st)
 	}
 
 	baseIdx := maxEmbedded + 1
@@ -694,14 +649,24 @@ func (s *PGExternalSubtitleStore) ReplaceExternalSubtitles(ctx context.Context, 
 		if codec == "" {
 			codec = "srt"
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO media_streams (
-				asset_id, stream_index, kind, codec,
-				language, title, is_default, is_forced, is_external, blob_key
-			) VALUES ($1, $2, 'subtitle', $3, $4, $5, $6, $7, TRUE, $8)
-		`, assetID, baseIdx+int32(i), codec, sub.Language, sub.Title, sub.IsDefault, sub.IsForced, sub.BlobKey); err != nil {
-			return err
-		}
+		next = append(next, pg.AssetStreamJSON{
+			StreamIndex: baseIdx + int32(i),
+			Kind:        "subtitle",
+			Codec:       codec,
+			Language:    sub.Language,
+			Title:       sub.Title,
+			IsDefault:   sub.IsDefault,
+			IsForced:    sub.IsForced,
+			IsExternal:  true,
+			BlobKey:     sub.BlobKey,
+		})
+	}
+	encoded, err := pg.EncodeAssetStreams(next)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE media_assets SET streams = $2::jsonb WHERE id = $1`, assetID, encoded); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }
@@ -710,12 +675,44 @@ func (s *PGExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, a
 	if s == nil || s.pool == nil || assetID <= 0 || strings.TrimSpace(blobKey) == "" {
 		return nil
 	}
-	_, err := s.pool.Exec(ctx, `
-		UPDATE media_streams
-		SET blob_key = $3
-		WHERE asset_id = $1 AND stream_index = $2 AND kind = 'subtitle' AND is_external = FALSE
-	`, assetID, streamIndex, blobKey)
-	return err
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var raw []byte
+	if err := tx.QueryRow(ctx, `SELECT streams FROM media_assets WHERE id = $1 FOR UPDATE`, assetID).Scan(&raw); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	streams, err := pg.DecodeAssetStreams(raw)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for i := range streams {
+		if streams[i].StreamIndex == int32(streamIndex) && streams[i].Kind == "subtitle" && !streams[i].IsExternal {
+			if streams[i].BlobKey != blobKey {
+				streams[i].BlobKey = blobKey
+				changed = true
+			}
+			break
+		}
+	}
+	if !changed {
+		return tx.Commit(ctx)
+	}
+	encoded, err := pg.EncodeAssetStreams(streams)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE media_assets SET streams = $2::jsonb WHERE id = $1`, assetID, encoded); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // PGMediaStore persists container chapters, auto-detected intro/credits markers,
@@ -740,60 +737,35 @@ var (
 )
 
 // ReplaceContainerChapters atomically replaces container-sourced chapter/intro/credits
-// markers for assetID using a single DELETE + UNNEST INSERT while never overwriting
-// manually curated markers.
+// markers in media_assets.markers JSONB while never overwriting manually curated markers.
 func (s *PGMediaStore) ReplaceContainerChapters(ctx context.Context, assetID int64, chapters []probe.ChapterFacts) error {
 	if s == nil || s.pool == nil || assetID <= 0 || len(chapters) == 0 {
 		return nil
 	}
-	type markerKey struct {
-		kind    string
-		startMS int64
-	}
-	type markerRow struct {
-		kind    string
-		startMS int64
-		endMS   int64
-		title   string
-	}
-	rows := make([]markerRow, 0, len(chapters)+2)
-	posByKey := make(map[markerKey]int, len(chapters)+2)
-	put := func(kind string, startMS, endMS int64, title string) {
-		k := markerKey{kind: kind, startMS: startMS}
-		row := markerRow{kind: kind, startMS: startMS, endMS: endMS, title: title}
-		if idx, dup := posByKey[k]; dup {
-			rows[idx] = row
-			return
-		}
-		posByKey[k] = len(rows)
-		rows = append(rows, row)
-	}
+	incoming := make([]pg.AssetMarkerJSON, 0, len(chapters)+2)
 	for _, ch := range chapters {
 		startMS := max(ch.StartMS, int64(0))
 		endMS := max(ch.EndMS, startMS)
 		title := strings.TrimSpace(ch.Title)
-		put("chapter", startMS, endMS, title)
+		incoming = append(incoming, pg.AssetMarkerJSON{
+			Kind:    "chapter",
+			StartMS: startMS,
+			EndMS:   endMS,
+			Title:   title,
+			Source:  "container",
+		})
 		if promotedKind := ClassifyChapterMarkerKind(title); promotedKind != "" && endMS > startMS {
-			put(promotedKind, startMS, endMS, title)
+			incoming = append(incoming, pg.AssetMarkerJSON{
+				Kind:    promotedKind,
+				StartMS: startMS,
+				EndMS:   endMS,
+				Title:   title,
+				Source:  "container",
+			})
 		}
 	}
-	if len(rows) == 0 {
+	if len(incoming) == 0 {
 		return nil
-	}
-	slices.SortFunc(rows, func(a, b markerRow) int {
-		return cmp.Or(strings.Compare(a.kind, b.kind), cmp.Compare(a.startMS, b.startMS))
-	})
-
-	n := len(rows)
-	kinds := make([]string, n)
-	startMSs := make([]int64, n)
-	endMSs := make([]int64, n)
-	titles := make([]string, n)
-	for i, r := range rows {
-		kinds[i] = r.kind
-		startMSs[i] = r.startMS
-		endMSs[i] = r.endMS
-		titles[i] = r.title
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -802,30 +774,27 @@ func (s *PGMediaStore) ReplaceContainerChapters(ctx context.Context, assetID int
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM media_markers
-		WHERE asset_id = $1 AND source = 'container' AND kind IN ('chapter', 'intro', 'credits')
-	`, assetID); err != nil {
+	var raw []byte
+	if err := tx.QueryRow(ctx, `SELECT markers FROM media_assets WHERE id = $1 FOR UPDATE`, assetID).Scan(&raw); err != nil {
+		return fmt.Errorf("jobs: upsert container chapter markers: %w", err)
+	}
+	existing, err := pg.DecodeAssetMarkers(raw)
+	if err != nil {
 		return err
 	}
-
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
-		SELECT $1, u.kind, u.start_ms, u.end_ms, u.title, 'container'
-		FROM unnest($2::text[], $3::bigint[], $4::bigint[], $5::text[]) AS u(kind, start_ms, end_ms, title)
-		ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
-			end_ms = EXCLUDED.end_ms,
-			title  = EXCLUDED.title,
-			source = EXCLUDED.source
-		WHERE media_markers.kind = 'chapter' OR media_markers.source <> 'manual'
-	`, assetID, kinds, startMSs, endMSs, titles); err != nil {
+	merged := pg.MergeContainerMarkers(existing, incoming)
+	encoded, err := pg.EncodeAssetMarkers(merged)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE media_assets SET markers = $2::jsonb WHERE id = $1`, assetID, encoded); err != nil {
 		return fmt.Errorf("jobs: upsert container chapter markers: %w", err)
 	}
 	return tx.Commit(ctx)
 }
 
-// UpsertAutoDetectedMarkers persists auto-detected intro/credits markers while
-// preserving any manual or container-sourced markers.
+// UpsertAutoDetectedMarkers persists auto-detected intro/credits markers in
+// media_assets.markers JSONB while preserving any manual or container-sourced markers.
 func (s *PGMediaStore) UpsertAutoDetectedMarkers(ctx context.Context, assetID int64, markers []DetectedMarker) error {
 	if s == nil || s.pool == nil || assetID <= 0 || len(markers) == 0 {
 		return nil
@@ -836,25 +805,33 @@ func (s *PGMediaStore) UpsertAutoDetectedMarkers(ctx context.Context, assetID in
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var raw []byte
+	if err := tx.QueryRow(ctx, `SELECT markers FROM media_assets WHERE id = $1 FOR UPDATE`, assetID).Scan(&raw); err != nil {
+		return err
+	}
+	cur, err := pg.DecodeAssetMarkers(raw)
+	if err != nil {
+		return err
+	}
+
 	for _, m := range markers {
 		if (m.Kind != "intro" && m.Kind != "credits") || m.EndMS <= m.StartMS {
 			continue
 		}
 		// Never overwrite manually curated or container-chapter markers.
-		if _, err := tx.Exec(ctx, `
-			DELETE FROM media_markers
-			WHERE asset_id = $1 AND kind = $2 AND source = 'auto_detect'
-		`, assetID, m.Kind); err != nil {
-			return fmt.Errorf("jobs: clear stale auto_detect %s marker: %w", m.Kind, err)
+		filtered := cur[:0]
+		hasProtected := false
+		for _, em := range cur {
+			if em.Kind == m.Kind && em.Source == "auto_detect" {
+				continue
+			}
+			if em.Kind == m.Kind && (em.Source == "manual" || em.Source == "container") {
+				hasProtected = true
+			}
+			filtered = append(filtered, em)
 		}
-		var existingManualOrContainer int
-		if err := tx.QueryRow(ctx, `
-			SELECT COUNT(*) FROM media_markers
-			WHERE asset_id = $1 AND kind = $2 AND source IN ('manual', 'container')
-		`, assetID, m.Kind).Scan(&existingManualOrContainer); err != nil {
-			return err
-		}
-		if existingManualOrContainer > 0 {
+		cur = filtered
+		if hasProtected {
 			continue
 		}
 		title := strings.TrimSpace(m.Title)
@@ -865,23 +842,44 @@ func (s *PGMediaStore) UpsertAutoDetectedMarkers(ctx context.Context, assetID in
 				title = "Credits"
 			}
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
-			VALUES ($1, $2, $3, $4, $5, 'auto_detect')
-			ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
-				end_ms = EXCLUDED.end_ms,
-				title  = EXCLUDED.title,
-				source = EXCLUDED.source
-			WHERE media_markers.source = 'auto_detect'
-		`, assetID, m.Kind, max(m.StartMS, int64(0)), m.EndMS, title); err != nil {
-			return fmt.Errorf("jobs: upsert auto_detect %s marker: %w", m.Kind, err)
+		startMS := max(m.StartMS, int64(0))
+		replaced := false
+		blocked := false
+		for i := range cur {
+			if cur[i].Kind == m.Kind && cur[i].StartMS == startMS {
+				if cur[i].Source == "auto_detect" {
+					cur[i].EndMS = m.EndMS
+					cur[i].Title = title
+					replaced = true
+				} else {
+					blocked = true
+				}
+				break
+			}
 		}
+		if !replaced && !blocked {
+			cur = append(cur, pg.AssetMarkerJSON{
+				Kind:    m.Kind,
+				StartMS: startMS,
+				EndMS:   m.EndMS,
+				Title:   title,
+				Source:  "auto_detect",
+			})
+		}
+	}
+
+	encoded, err := pg.EncodeAssetMarkers(cur)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE media_assets SET markers = $2::jsonb WHERE id = $1`, assetID, encoded); err != nil {
+		return fmt.Errorf("jobs: upsert auto_detect markers: %w", err)
 	}
 	return tx.Commit(ctx)
 }
 
 // UpsertMediaAttachments upserts deduplicated media attachments (fonts, BIF)
-// for assetID in a single transaction.
+// into media_assets.attachments JSONB in a single transaction.
 func (s *PGMediaStore) UpsertMediaAttachments(ctx context.Context, assetID int64, attachments []catalog.MediaAttachment) error {
 	if s == nil || s.pool == nil || assetID <= 0 || len(attachments) == 0 {
 		return nil
@@ -891,6 +889,15 @@ func (s *PGMediaStore) UpsertMediaAttachments(ctx context.Context, assetID int64
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	var raw []byte
+	if err := tx.QueryRow(ctx, `SELECT attachments FROM media_assets WHERE id = $1 FOR UPDATE`, assetID).Scan(&raw); err != nil {
+		return fmt.Errorf("jobs: load media_assets.attachments: %w", err)
+	}
+	cur, err := pg.DecodeAssetAttachments(raw)
+	if err != nil {
+		return err
+	}
 	for _, att := range attachments {
 		if strings.TrimSpace(att.Filename) == "" || strings.TrimSpace(att.BlobKey) == "" {
 			continue
@@ -899,15 +906,18 @@ func (s *PGMediaStore) UpsertMediaAttachments(ctx context.Context, assetID int64
 		if mimeType == "" {
 			mimeType = "application/octet-stream"
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO media_attachments (asset_id, filename, mime_type, blob_key)
-			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (asset_id, filename) DO UPDATE
-			SET mime_type = EXCLUDED.mime_type,
-			    blob_key  = EXCLUDED.blob_key
-		`, assetID, att.Filename, mimeType, att.BlobKey); err != nil {
-			return fmt.Errorf("jobs: upsert media_attachment %q: %w", att.Filename, err)
-		}
+		cur = append(cur, pg.AssetAttachmentJSON{
+			Filename: att.Filename,
+			MimeType: mimeType,
+			BlobKey:  att.BlobKey,
+		})
+	}
+	encoded, err := pg.EncodeAssetAttachments(cur)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE media_assets SET attachments = $2::jsonb WHERE id = $1`, assetID, encoded); err != nil {
+		return fmt.Errorf("jobs: upsert media_assets.attachments: %w", err)
 	}
 	return tx.Commit(ctx)
 }

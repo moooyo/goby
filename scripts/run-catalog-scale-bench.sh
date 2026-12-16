@@ -173,8 +173,9 @@ SET overview = 'Synthetic scale benchmark movie #' || ci.id,
 WITH seeded_items AS (
   SELECT id, library_id FROM catalog_items ORDER BY id LIMIT 1000
 ), assets AS (
-  INSERT INTO media_assets (library_id, rel_path, file_size, mtime_ns, container, duration_ms, probe_source)
-  SELECT library_id, 'bench/' || id || '.mp4', 1000000, 1, 'mp4', 7200000, 'rust'
+  INSERT INTO media_assets (library_id, rel_path, file_size, mtime_ns, container, duration_ms, probe_source, streams)
+  SELECT library_id, 'bench/' || id || '.mp4', 1000000, 1, 'mp4', 7200000, 'rust',
+         '[{"stream_index":0,"kind":"video","codec":"h264","width":1280,"height":720,"bit_depth":8}]'::jsonb
   FROM seeded_items
   RETURNING id, rel_path
 ), versions AS (
@@ -183,12 +184,9 @@ WITH seeded_items AS (
   FROM seeded_items s
   JOIN assets a ON a.rel_path = 'bench/' || s.id || '.mp4'
   RETURNING id, primary_asset_id
-), segs AS (
-  INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
-  SELECT id, 0, primary_asset_id, 0, 7200000 FROM versions
 )
-INSERT INTO media_streams (asset_id, stream_index, kind, codec, width, height, bit_depth)
-SELECT id, 0, 'video', 'h264', 1280, 720, 8 FROM assets;
+INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
+SELECT id, 0, primary_asset_id, 0, 7200000 FROM versions;
 
 ANALYZE;
 SQL

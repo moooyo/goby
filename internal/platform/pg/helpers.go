@@ -1,7 +1,10 @@
 package pg
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -16,21 +19,14 @@ const (
 			agg AS (
 				SELECT
 					t.version_id,
-					COALESCE((
-						SELECT SUM(CASE WHEN ps.end_ms > ps.start_ms THEN ps.end_ms - ps.start_ms ELSE ma.duration_ms END)::bigint
-						FROM playable_segments ps
-						JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
-						WHERE ps.version_id = t.version_id
-					), 0::bigint) AS duration_ms,
-					(
-						SELECT ps.asset_id
-						FROM playable_segments ps
-						JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
-						WHERE ps.version_id = t.version_id
-						ORDER BY ps.part_index ASC, ps.asset_id ASC
-						LIMIT 1
-					) AS primary_asset_id
+					COALESCE(SUM(CASE WHEN ps.end_ms > ps.start_ms THEN ps.end_ms - ps.start_ms ELSE ma.duration_ms END), 0)::bigint AS duration_ms,
+					(ARRAY_AGG(ps.asset_id ORDER BY ps.part_index ASC, ps.asset_id ASC) FILTER (WHERE ma.id IS NOT NULL))[1] AS primary_asset_id
 				FROM target t
+				LEFT JOIN (
+					playable_segments ps
+					JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
+				) ON ps.version_id = t.version_id
+				GROUP BY t.version_id
 			)
 			UPDATE media_versions mv
 			SET duration_ms = agg.duration_ms,
@@ -59,20 +55,21 @@ const (
 					mv.is_default AS ver_default,
 					mv.id AS version_id,
 					ps.part_index,
-					ms.is_default AS stream_default,
-					ms.stream_index,
-					lower(ms.codec) AS codec,
-					ms.height,
+					COALESCE((ms_t.ms->>'is_default')::boolean, FALSE) AS stream_default,
+					COALESCE((ms_t.ms->>'stream_index')::integer, 0) AS stream_index,
+					lower(COALESCE(ms_t.ms->>'codec', '')) AS codec,
+					COALESCE((ms_t.ms->>'height')::integer, 0) AS height,
 					(
-						ms.dv_profile > 0
-						OR lower(ms.color_transfer) IN ('smpte2084', 'arib-std-b67', 'pq', 'hlg')
-						OR lower(ms.color_space) LIKE '%2020%'
+						COALESCE((ms_t.ms->>'dv_profile')::smallint, 0) > 0
+						OR lower(COALESCE(ms_t.ms->>'color_transfer', '')) IN ('smpte2084', 'arib-std-b67', 'pq', 'hlg')
+						OR lower(COALESCE(ms_t.ms->>'color_space', '')) LIKE '%2020%'
 					) AS is_hdr
 				FROM target t
 				JOIN media_versions mv ON mv.item_id = t.item_id
 				JOIN playable_segments ps ON ps.version_id = mv.id
 				JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
-				JOIN media_streams ms ON ms.asset_id = ma.id AND ms.kind = 'video'
+				CROSS JOIN LATERAL jsonb_array_elements(ma.streams) AS ms_t(ms)
+				WHERE ms_t.ms->>'kind' = 'video'
 			),
 			primary_codec AS (
 				SELECT DISTINCT ON (item_id)
@@ -496,4 +493,286 @@ func normalizePositiveIDs(ids []int64) []int64 {
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+// AssetStreamJSON is the canonical JSONB element stored in media_assets.streams.
+type AssetStreamJSON struct {
+	StreamIndex   int32   `json:"stream_index"`
+	Kind          string  `json:"kind"`
+	Codec         string  `json:"codec"`
+	Profile       string  `json:"profile,omitempty"`
+	CodecLevel    int32   `json:"codec_level,omitempty"`
+	BitDepth      int16   `json:"bit_depth,omitempty"`
+	Chroma        string  `json:"chroma,omitempty"`
+	Width         int32   `json:"width,omitempty"`
+	Height        int32   `json:"height,omitempty"`
+	BitrateBPS    int64   `json:"bitrate_bps,omitempty"`
+	FrameRate     float32 `json:"frame_rate,omitempty"`
+	IsInterlaced  bool    `json:"is_interlaced,omitempty"`
+	ColorSpace    string  `json:"color_space,omitempty"`
+	ColorTransfer string  `json:"color_transfer,omitempty"`
+	DVProfile     int16   `json:"dv_profile,omitempty"`
+	DVBLCompatID  int16   `json:"dv_bl_compat_id,omitempty"`
+	Channels      int16   `json:"channels,omitempty"`
+	ChannelLayout string  `json:"channel_layout,omitempty"`
+	SampleRate    int32   `json:"sample_rate,omitempty"`
+	Language      string  `json:"language,omitempty"`
+	Title         string  `json:"title,omitempty"`
+	IsDefault     bool    `json:"is_default,omitempty"`
+	IsForced      bool    `json:"is_forced,omitempty"`
+	IsExternal    bool    `json:"is_external,omitempty"`
+	BlobKey       string  `json:"blob_key,omitempty"`
+}
+
+// AssetAttachmentJSON is the canonical JSONB element stored in media_assets.attachments.
+type AssetAttachmentJSON struct {
+	Filename string `json:"filename"`
+	MimeType string `json:"mime_type,omitempty"`
+	BlobKey  string `json:"blob_key"`
+}
+
+// AssetMarkerJSON is the canonical JSONB element stored in media_assets.markers.
+type AssetMarkerJSON struct {
+	Kind    string `json:"kind"`
+	StartMS int64  `json:"start_ms"`
+	EndMS   int64  `json:"end_ms"`
+	Title   string `json:"title,omitempty"`
+	Source  string `json:"source,omitempty"`
+}
+
+func isEmptyJSONArray(raw []byte) bool {
+	s := bytes.TrimSpace(raw)
+	return len(s) == 0 || bytes.Equal(s, []byte("[]")) || bytes.Equal(s, []byte("null"))
+}
+
+// DecodeAssetStreams unmarshals media_assets.streams JSONB in canonical StreamIndex ASC order.
+func DecodeAssetStreams(raw []byte) ([]AssetStreamJSON, error) {
+	if isEmptyJSONArray(raw) {
+		return nil, nil
+	}
+	var out []AssetStreamJSON
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("pg: decode media_assets.streams: %w", err)
+	}
+	for i := 1; i < len(out); i++ {
+		if out[i].StreamIndex < out[i-1].StreamIndex {
+			slices.SortFunc(out, func(a, b AssetStreamJSON) int {
+				return cmp.Compare(a.StreamIndex, b.StreamIndex)
+			})
+			break
+		}
+	}
+	return out, nil
+}
+
+// EncodeAssetStreams deduplicates by StreamIndex (last-write-wins), sorts by StreamIndex ASC,
+// and marshals to canonical JSONB text.
+func EncodeAssetStreams(streams []AssetStreamJSON) (string, error) {
+	if len(streams) == 0 {
+		return "[]", nil
+	}
+	strictlyAsc := true
+	for i := 1; i < len(streams); i++ {
+		if streams[i].StreamIndex <= streams[i-1].StreamIndex {
+			strictlyAsc = false
+			break
+		}
+	}
+	canon := streams
+	if !strictlyAsc {
+		posByIdx := make(map[int32]int, len(streams))
+		canon = make([]AssetStreamJSON, 0, len(streams))
+		for _, st := range streams {
+			if pos, dup := posByIdx[st.StreamIndex]; dup {
+				canon[pos] = st
+				continue
+			}
+			posByIdx[st.StreamIndex] = len(canon)
+			canon = append(canon, st)
+		}
+		slices.SortFunc(canon, func(a, b AssetStreamJSON) int {
+			return cmp.Compare(a.StreamIndex, b.StreamIndex)
+		})
+	}
+	b, err := json.Marshal(canon)
+	if err != nil {
+		return "", fmt.Errorf("pg: encode media_assets.streams: %w", err)
+	}
+	return string(b), nil
+}
+
+// DecodeAssetAttachments unmarshals media_assets.attachments JSONB in canonical Filename ASC order.
+func DecodeAssetAttachments(raw []byte) ([]AssetAttachmentJSON, error) {
+	if isEmptyJSONArray(raw) {
+		return nil, nil
+	}
+	var out []AssetAttachmentJSON
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("pg: decode media_assets.attachments: %w", err)
+	}
+	sorted := true
+	for i := range out {
+		if out[i].MimeType == "" {
+			out[i].MimeType = "application/octet-stream"
+		}
+		if i > 0 && out[i].Filename < out[i-1].Filename {
+			sorted = false
+		}
+	}
+	if !sorted {
+		slices.SortFunc(out, func(a, b AssetAttachmentJSON) int {
+			return strings.Compare(a.Filename, b.Filename)
+		})
+	}
+	return out, nil
+}
+
+// EncodeAssetAttachments deduplicates by Filename (last-write-wins), sorts by Filename ASC,
+// and marshals to canonical JSONB text.
+func EncodeAssetAttachments(atts []AssetAttachmentJSON) (string, error) {
+	if len(atts) == 0 {
+		return "[]", nil
+	}
+	posByName := make(map[string]int, len(atts))
+	canon := make([]AssetAttachmentJSON, 0, len(atts))
+	for _, att := range atts {
+		if att.MimeType == "" {
+			att.MimeType = "application/octet-stream"
+		}
+		if pos, dup := posByName[att.Filename]; dup {
+			canon[pos] = att
+			continue
+		}
+		posByName[att.Filename] = len(canon)
+		canon = append(canon, att)
+	}
+	slices.SortFunc(canon, func(a, b AssetAttachmentJSON) int {
+		return strings.Compare(a.Filename, b.Filename)
+	})
+	b, err := json.Marshal(canon)
+	if err != nil {
+		return "", fmt.Errorf("pg: encode media_assets.attachments: %w", err)
+	}
+	return string(b), nil
+}
+
+// ValidateAssetMarker verifies the domain invariants previously enforced by CHECK constraints.
+func ValidateAssetMarker(m AssetMarkerJSON) error {
+	switch m.Kind {
+	case "intro", "credits", "chapter", "recap":
+	default:
+		return fmt.Errorf("pg: invalid marker kind %q", m.Kind)
+	}
+	if m.StartMS < 0 {
+		return fmt.Errorf("pg: marker start_ms %d must be >= 0", m.StartMS)
+	}
+	if m.EndMS < m.StartMS {
+		return fmt.Errorf("pg: marker end_ms %d < start_ms %d", m.EndMS, m.StartMS)
+	}
+	return nil
+}
+
+// DecodeAssetMarkers unmarshals media_assets.markers JSONB in canonical (StartMS ASC, Kind ASC) order.
+func DecodeAssetMarkers(raw []byte) ([]AssetMarkerJSON, error) {
+	if isEmptyJSONArray(raw) {
+		return nil, nil
+	}
+	var out []AssetMarkerJSON
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("pg: decode media_assets.markers: %w", err)
+	}
+	sorted := true
+	for i := range out {
+		if out[i].Source == "" {
+			out[i].Source = "auto"
+		}
+		if i > 0 && cmp.Or(cmp.Compare(out[i].StartMS, out[i-1].StartMS), strings.Compare(out[i].Kind, out[i-1].Kind)) < 0 {
+			sorted = false
+		}
+	}
+	if !sorted {
+		slices.SortFunc(out, func(a, b AssetMarkerJSON) int {
+			return cmp.Or(cmp.Compare(a.StartMS, b.StartMS), strings.Compare(a.Kind, b.Kind))
+		})
+	}
+	return out, nil
+}
+
+// EncodeAssetMarkers deduplicates by (Kind, StartMS) (last-write-wins), sorts by (StartMS ASC, Kind ASC),
+// and marshals to canonical JSONB text.
+func EncodeAssetMarkers(markers []AssetMarkerJSON) (string, error) {
+	if len(markers) == 0 {
+		return "[]", nil
+	}
+	type markerKey struct {
+		kind    string
+		startMS int64
+	}
+	posByKey := make(map[markerKey]int, len(markers))
+	canon := make([]AssetMarkerJSON, 0, len(markers))
+	for _, m := range markers {
+		if m.Source == "" {
+			m.Source = "auto"
+		}
+		k := markerKey{kind: m.Kind, startMS: m.StartMS}
+		if pos, dup := posByKey[k]; dup {
+			canon[pos] = m
+			continue
+		}
+		posByKey[k] = len(canon)
+		canon = append(canon, m)
+	}
+	slices.SortFunc(canon, func(a, b AssetMarkerJSON) int {
+		return cmp.Or(cmp.Compare(a.StartMS, b.StartMS), strings.Compare(a.Kind, b.Kind))
+	})
+	b, err := json.Marshal(canon)
+	if err != nil {
+		return "", fmt.Errorf("pg: encode media_assets.markers: %w", err)
+	}
+	return string(b), nil
+}
+
+// MergeContainerMarkers replaces container-sourced chapter/intro/credits markers
+// with incoming container markers while preserving manually curated non-chapter markers.
+func MergeContainerMarkers(existing, incoming []AssetMarkerJSON) []AssetMarkerJSON {
+	type markerKey struct {
+		kind    string
+		startMS int64
+	}
+	merged := make([]AssetMarkerJSON, 0, len(existing)+len(incoming))
+	posByKey := make(map[markerKey]int, len(existing)+len(incoming))
+	for _, m := range existing {
+		src := m.Source
+		if src == "" {
+			src = "auto"
+		}
+		if src == "container" && (m.Kind == "chapter" || m.Kind == "intro" || m.Kind == "credits") {
+			continue
+		}
+		m.Source = src
+		k := markerKey{kind: m.Kind, startMS: m.StartMS}
+		if pos, dup := posByKey[k]; dup {
+			merged[pos] = m
+			continue
+		}
+		posByKey[k] = len(merged)
+		merged = append(merged, m)
+	}
+	for _, inc := range incoming {
+		inc.Source = "container"
+		k := markerKey{kind: inc.Kind, startMS: inc.StartMS}
+		if pos, dup := posByKey[k]; dup {
+			cur := merged[pos]
+			if cur.Kind == "chapter" || cur.Source != "manual" {
+				merged[pos] = inc
+			}
+			continue
+		}
+		posByKey[k] = len(merged)
+		merged = append(merged, inc)
+	}
+	slices.SortFunc(merged, func(a, b AssetMarkerJSON) int {
+		return cmp.Or(cmp.Compare(a.StartMS, b.StartMS), strings.Compare(a.Kind, b.Kind))
+	})
+	return merged
 }

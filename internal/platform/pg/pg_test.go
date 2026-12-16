@@ -39,7 +39,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"v_version_playable_summary", "media_assets_version_idx",
 		"media_assets_version_active_idx", "media_assets_orphan_gc_idx",
 		"catalog_metadata", "jobs_claim_idx", "playable_segments_version_part_idx",
-		"media_streams_video_codec_height_idx", "user_item_state_watched_recent_idx",
+		"media_streams", "media_attachments", "media_markers",
+		"user_item_state_watched_recent_idx",
 		"collections_active_idx", "media_assets_lib_rel_path_c_idx",
 		"catalog_orderings_parent_rev_idx", "catalog_orderings_series_rev_idx",
 		"catalog_items_search_updated_at_idx",
@@ -62,7 +63,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"users", "user_library_grants", "auth_sessions",
 		"libraries",
 		"catalog_items", "catalog_orderings", "catalog_container_counts", "catalog_item_external_ids",
-		"media_versions", "media_assets", "playable_segments", "media_streams", "media_attachments", "media_markers",
+		"media_versions", "media_assets", "playable_segments",
 		"collections", "collection_entries", "collection_shares",
 		"entities", "item_entities",
 		"user_item_state", "user_container_state",
@@ -98,9 +99,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"sidecar_digest TEXT NOT NULL DEFAULT ''",
 		"CREATE INDEX IF NOT EXISTS playable_segments_asset_idx",
 		"bitrate_bps    BIGINT NOT NULL DEFAULT 0 CHECK (bitrate_bps >= 0)",
-		"frame_rate     REAL NOT NULL DEFAULT 0 CHECK (frame_rate >= 0)",
-		"is_interlaced  BOOLEAN NOT NULL DEFAULT FALSE",
-		"codec_level    INTEGER NOT NULL DEFAULT 0",
+		"streams               JSONB NOT NULL DEFAULT '[]'::jsonb",
+		"attachments           JSONB NOT NULL DEFAULT '[]'::jsonb",
+		"markers               JSONB NOT NULL DEFAULT '[]'::jsonb",
 		"CREATE INDEX IF NOT EXISTS collection_entries_item_idx",
 		"CREATE INDEX IF NOT EXISTS catalog_items_genres_gin_idx",
 		"CREATE INDEX IF NOT EXISTS catalog_items_tags_gin_idx",
@@ -205,5 +206,127 @@ func TestDefaultConfigAndPoolConfigBuilder(t *testing.T) {
 	}
 	if simpleCfg.ConnConfig.DefaultQueryExecMode != pgx.QueryExecModeSimpleProtocol {
 		t.Fatalf("DefaultQueryExecMode = %v, want QueryExecModeSimpleProtocol", simpleCfg.ConnConfig.DefaultQueryExecMode)
+	}
+}
+
+func TestAssetJSONBCodecsAndMerge(t *testing.T) {
+	// Empty fast paths.
+	if s, err := EncodeAssetStreams(nil); err != nil || s != "[]" {
+		t.Fatalf("EncodeAssetStreams(nil) = (%q, %v)", s, err)
+	}
+	if dec, err := DecodeAssetStreams([]byte("[]")); err != nil || len(dec) != 0 {
+		t.Fatalf("DecodeAssetStreams([]) = (%+v, %v)", dec, err)
+	}
+	if dec, err := DecodeAssetAttachments([]byte("null")); err != nil || len(dec) != 0 {
+		t.Fatalf("DecodeAssetAttachments(null) = (%+v, %v)", dec, err)
+	}
+	if dec, err := DecodeAssetMarkers(nil); err != nil || len(dec) != 0 {
+		t.Fatalf("DecodeAssetMarkers(nil) = (%+v, %v)", dec, err)
+	}
+
+	// Streams: deduplication (last-write-wins), StreamIndex ASC sorting, and full field round-trip.
+	rawStreams := []AssetStreamJSON{
+		{
+			StreamIndex: 2, Kind: "subtitle", Codec: "ass", Language: "eng", Title: "Signs",
+			IsDefault: true, IsForced: true, IsExternal: true, BlobKey: "sub-key",
+		},
+		{
+			StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1280, Height: 720,
+		},
+		{
+			StreamIndex: 0, Kind: "video", Codec: "hevc", Profile: "Main 10", CodecLevel: 153,
+			BitDepth: 10, Chroma: "4:2:0", Width: 3840, Height: 2160, BitrateBPS: 25_000_000,
+			FrameRate: 23.976, IsInterlaced: false, ColorSpace: "bt2020nc", ColorTransfer: "smpte2084",
+			DVProfile: 8, DVBLCompatID: 1, IsDefault: true,
+		},
+		{
+			StreamIndex: 1, Kind: "audio", Codec: "eac3", Channels: 6, ChannelLayout: "5.1(side)",
+			SampleRate: 48000, Language: "jpn", Title: "Original", IsDefault: true,
+		},
+	}
+	encStreams, err := EncodeAssetStreams(rawStreams)
+	if err != nil {
+		t.Fatalf("EncodeAssetStreams: %v", err)
+	}
+	decStreams, err := DecodeAssetStreams([]byte(encStreams))
+	if err != nil {
+		t.Fatalf("DecodeAssetStreams: %v", err)
+	}
+	if len(decStreams) != 3 {
+		t.Fatalf("len(decStreams) = %d, want 3", len(decStreams))
+	}
+	if decStreams[0].StreamIndex != 0 || decStreams[0].Codec != "hevc" || decStreams[0].DVProfile != 8 || decStreams[0].DVBLCompatID != 1 || decStreams[0].CodecLevel != 153 || decStreams[0].BitrateBPS != 25_000_000 {
+		t.Fatalf("unexpected decoded video stream: %+v", decStreams[0])
+	}
+	if decStreams[1].StreamIndex != 1 || decStreams[1].ChannelLayout != "5.1(side)" || decStreams[1].SampleRate != 48000 {
+		t.Fatalf("unexpected decoded audio stream: %+v", decStreams[1])
+	}
+	if decStreams[2].StreamIndex != 2 || !decStreams[2].IsExternal || decStreams[2].BlobKey != "sub-key" {
+		t.Fatalf("unexpected decoded subtitle stream: %+v", decStreams[2])
+	}
+
+	// Attachments: default mime_type, deduplication by filename, Filename ASC sorting.
+	decAtts, err := DecodeAssetAttachments([]byte(`[{"filename":"z.ttf","blob_key":"b2"},{"filename":"a.ttf","blob_key":"b1"}]`))
+	if err != nil {
+		t.Fatalf("DecodeAssetAttachments: %v", err)
+	}
+	if len(decAtts) != 2 || decAtts[0].Filename != "a.ttf" || decAtts[0].MimeType != "application/octet-stream" {
+		t.Fatalf("unexpected decoded attachments: %+v", decAtts)
+	}
+	encAtts, err := EncodeAssetAttachments([]AssetAttachmentJSON{
+		{Filename: "font.ttf", BlobKey: "old"},
+		{Filename: "font.ttf", MimeType: "font/ttf", BlobKey: "new"},
+		{Filename: "aaa.otf", MimeType: "font/otf", BlobKey: "k0"},
+	})
+	if err != nil {
+		t.Fatalf("EncodeAssetAttachments: %v", err)
+	}
+	decAtts, err = DecodeAssetAttachments([]byte(encAtts))
+	if err != nil || len(decAtts) != 2 || decAtts[0].Filename != "aaa.otf" || decAtts[1].BlobKey != "new" || decAtts[1].MimeType != "font/ttf" {
+		t.Fatalf("round-trip attachments = (%+v, %v)", decAtts, err)
+	}
+
+	// Markers: validation, default source, MergeContainerMarkers preserving manual non-chapter markers.
+	if err := ValidateAssetMarker(AssetMarkerJSON{Kind: "bad", StartMS: 0, EndMS: 10}); err == nil {
+		t.Fatal("expected error for invalid marker kind")
+	}
+	if err := ValidateAssetMarker(AssetMarkerJSON{Kind: "intro", StartMS: 100, EndMS: 50}); err == nil {
+		t.Fatal("expected error for end_ms < start_ms")
+	}
+	existing := []AssetMarkerJSON{
+		{Kind: "intro", StartMS: 0, EndMS: 45_000, Title: "Manual Intro", Source: "manual"},
+		{Kind: "chapter", StartMS: 0, EndMS: 30_000, Title: "Stale Chapter", Source: "container"},
+		{Kind: "recap", StartMS: 5_000, EndMS: 15_000, Title: "Recap", Source: "auto_detect"},
+	}
+	incoming := []AssetMarkerJSON{
+		{Kind: "chapter", StartMS: 0, EndMS: 90_000, Title: "Opening", Source: "container"},
+		{Kind: "intro", StartMS: 0, EndMS: 90_000, Title: "Opening", Source: "container"},
+		{Kind: "chapter", StartMS: 90_000, EndMS: 200_000, Title: "Main", Source: "container"},
+		{Kind: "credits", StartMS: 200_000, EndMS: 260_000, Title: "End Credits", Source: "container"},
+	}
+	merged := MergeContainerMarkers(existing, incoming)
+	encMarkers, err := EncodeAssetMarkers(merged)
+	if err != nil {
+		t.Fatalf("EncodeAssetMarkers: %v", err)
+	}
+	decMarkers, err := DecodeAssetMarkers([]byte(encMarkers))
+	if err != nil {
+		t.Fatalf("DecodeAssetMarkers: %v", err)
+	}
+	if len(decMarkers) != 5 {
+		t.Fatalf("len(decMarkers) = %d, want 5: %+v", len(decMarkers), decMarkers)
+	}
+	// At start_ms=0: chapter then intro (manual preserved).
+	if decMarkers[0].Kind != "chapter" || decMarkers[0].EndMS != 90_000 || decMarkers[0].Source != "container" {
+		t.Fatalf("marker[0] = %+v, want replaced container chapter", decMarkers[0])
+	}
+	if decMarkers[1].Kind != "intro" || decMarkers[1].EndMS != 45_000 || decMarkers[1].Source != "manual" || decMarkers[1].Title != "Manual Intro" {
+		t.Fatalf("marker[1] = %+v, want preserved manual intro", decMarkers[1])
+	}
+	if decMarkers[2].Kind != "recap" || decMarkers[2].Source != "auto_detect" {
+		t.Fatalf("marker[2] = %+v, want preserved recap", decMarkers[2])
+	}
+	if decMarkers[4].Kind != "credits" || decMarkers[4].Source != "container" {
+		t.Fatalf("marker[4] = %+v, want promoted container credits", decMarkers[4])
 	}
 }

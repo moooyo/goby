@@ -1,6 +1,7 @@
 package apiv1_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -1609,5 +1611,142 @@ func TestLibraryItemsMultiFacetFilteringAndValidation(t *testing.T) {
 		if badRec.Code != http.StatusBadRequest {
 			t.Fatalf("query %q status=%d, want 400 (body=%s)", qs, badRec.Code, badRec.Body.String())
 		}
+	}
+}
+
+func TestSessionCookieAuthLoginMeEventsAndLogout(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// 1. Login issues HttpOnly, SameSite=Lax goby_session cookie alongside Bearer response.
+	loginBody := `{"username":"alice","password":"secret123","client_name":"web-player","device_id":"dev-cookie"}`
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(loginBody))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("X-Forwarded-Proto", "https")
+	loginRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+
+	var loginResp apiv1.LoginResponse
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatalf("decode login: %v", err)
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == httpedge.SessionCookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("expected %s cookie on login response", httpedge.SessionCookieName)
+	}
+	if sessionCookie.Value != loginResp.AccessToken || !sessionCookie.HttpOnly || sessionCookie.SameSite != http.SameSiteLaxMode || sessionCookie.Path != "/" || !sessionCookie.Secure || sessionCookie.MaxAge <= 0 {
+		t.Fatalf("unexpected session cookie: %+v", sessionCookie)
+	}
+
+	// 2. Cookie-authenticated GET /api/v1/auth/me succeeds with no Authorization header.
+	meReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	meReq.AddCookie(sessionCookie)
+	meRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("cookie /auth/me status=%d body=%s", meRec.Code, meRec.Body.String())
+	}
+	var meResp apiv1.MeResponse
+	if err := json.Unmarshal(meRec.Body.Bytes(), &meResp); err != nil {
+		t.Fatalf("decode me: %v", err)
+	}
+	if meResp.User.Username != "alice" || meResp.SessionID != loginResp.SessionID {
+		t.Fatalf("unexpected /auth/me response: %+v", meResp)
+	}
+
+	// 3. Cookie-authenticated GET /api/v1/events succeeds without ?access_token=.
+	srv := httptest.NewServer(env.mux)
+	t.Cleanup(srv.Close)
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/api/v1/events", nil)
+	if err != nil {
+		t.Fatalf("new SSE req: %v", err)
+	}
+	sseReq.AddCookie(sessionCookie)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("cookie SSE dial: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("cookie SSE status=%d, want 200", sseResp.StatusCode)
+	}
+	sc := bufio.NewScanner(sseResp.Body)
+	var firstEvent apiv1.RealtimeEvent
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "data: ") {
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &firstEvent); err != nil {
+				t.Fatalf("unmarshal SSE event: %v", err)
+			}
+			break
+		}
+	}
+	sseCancel()
+	if firstEvent.Type != apiv1.EventTypeConnected || firstEvent.SessionID != loginResp.SessionID {
+		t.Fatalf("first cookie SSE event = %+v, want connected for session %d", firstEvent, loginResp.SessionID)
+	}
+
+	// 4. Explicit Authorization: Bearer header takes precedence over goby_session cookie.
+	_, err = env.idSvc.CreateUser(context.Background(), identity.CreateUserInput{
+		Username: "bob",
+		Password: "bobpassword",
+		Role:     identity.RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("create bob: %v", err)
+	}
+	bobTok, _, err := env.idSvc.Authenticate(context.Background(), "bob", "bobpassword", "cli", "b1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth bob: %v", err)
+	}
+	precReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	precReq.AddCookie(sessionCookie)
+	precReq.Header.Set("Authorization", "Bearer "+bobTok)
+	precRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(precRec, precReq)
+	if precRec.Code != http.StatusOK {
+		t.Fatalf("precedence /auth/me status=%d body=%s", precRec.Code, precRec.Body.String())
+	}
+	var precResp apiv1.MeResponse
+	if err := json.Unmarshal(precRec.Body.Bytes(), &precResp); err != nil {
+		t.Fatalf("decode precedence me: %v", err)
+	}
+	if precResp.User.Username != "bob" {
+		t.Fatalf("Bearer precedence resolved user=%q, want bob", precResp.User.Username)
+	}
+
+	// 5. Logout with cookie clears goby_session cookie and revokes the session.
+	logoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	logoutReq.AddCookie(sessionCookie)
+	logoutRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusNoContent {
+		t.Fatalf("cookie logout status=%d body=%s", logoutRec.Code, logoutRec.Body.String())
+	}
+	var clearedCookie *http.Cookie
+	for _, c := range logoutRec.Result().Cookies() {
+		if c.Name == httpedge.SessionCookieName {
+			clearedCookie = c
+		}
+	}
+	if clearedCookie == nil || clearedCookie.MaxAge >= 0 || !clearedCookie.HttpOnly || clearedCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected cleared %s cookie on logout, got %+v", httpedge.SessionCookieName, clearedCookie)
+	}
+
+	afterReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	afterReq.AddCookie(sessionCookie)
+	afterRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(afterRec, afterReq)
+	if afterRec.Code != http.StatusUnauthorized {
+		t.Fatalf("post-logout cookie /auth/me status=%d, want 401", afterRec.Code)
 	}
 }

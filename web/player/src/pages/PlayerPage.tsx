@@ -20,7 +20,12 @@ import {
   usePlayerController,
   usePlayerSelector,
 } from './player/playerContext.tsx';
-import { PlayerUIProvider, type PlayerUIContextValue } from './player/playerUIContext.tsx';
+import {
+  PlayerHudProvider,
+  PlayerUIProvider,
+  type PlayerHudContextValue,
+  type PlayerUIContextValue,
+} from './player/playerUIContext.tsx';
 import { computeSubtitleOffsetMs, computeTimelineOffsets } from './player/sessionNegotiator.ts';
 import type { PlayerPageProps } from './player/types.ts';
 import { useLocalSubtitleDrop } from './player/useLocalSubtitleDrop.ts';
@@ -608,12 +613,10 @@ function PlayerPageBody({
       videoRef,
       resetScrubRef,
       subTuneAnchorRef,
-      isChromeHidden,
       isFullscreen,
       pipSupported,
       effectiveDurationMs,
       chapters,
-      activeChapter,
       nightAudioActive,
       videoFitLabel,
       qualityOptions,
@@ -628,14 +631,10 @@ function PlayerPageBody({
       showSubTune,
       showMobileSheet,
       showShortcuts,
-      hudFeedback,
-      activeMarker,
       undoAutoSkip,
       upNextVisible,
       nextEpisodeThumbUrl,
       autoPlayNext,
-      upNextCountdown,
-      upNextProgressPct,
       onHoverChange: setHoveringControls,
       onFocusChange: setControlsFocused,
       onWakeChrome: wakeChrome,
@@ -673,12 +672,10 @@ function PlayerPageBody({
     [
       videoRef,
       resetScrubRef,
-      isChromeHidden,
       isFullscreen,
       pipSupported,
       effectiveDurationMs,
       chapters,
-      activeChapter,
       nightAudioActive,
       videoFitLabel,
       qualityOptions,
@@ -693,14 +690,10 @@ function PlayerPageBody({
       showSubTune,
       showMobileSheet,
       showShortcuts,
-      hudFeedback,
-      activeMarker,
       undoAutoSkip,
       upNextVisible,
       nextEpisodeThumbUrl,
       autoPlayNext,
-      upNextCountdown,
-      upNextProgressPct,
       wakeChrome,
       handleControlPlayPause,
       handleControlSeekByMs,
@@ -734,8 +727,28 @@ function PlayerPageBody({
     ],
   );
 
+  const hudContextValue = useMemo<PlayerHudContextValue>(
+    () => ({
+      isChromeHidden,
+      activeChapter,
+      hudFeedback,
+      activeMarker,
+      upNextCountdown,
+      upNextProgressPct,
+    }),
+    [
+      isChromeHidden,
+      activeChapter,
+      hudFeedback,
+      activeMarker,
+      upNextCountdown,
+      upNextProgressPct,
+    ],
+  );
+
   return (
     <PlayerUIProvider value={uiContextValue}>
+    <PlayerHudProvider value={hudContextValue}>
     <div
       className={`player-shell ${isChromeHidden ? 'player-shell--idle' : ''}`}
       ref={stageRef}
@@ -877,6 +890,7 @@ function PlayerPageBody({
 
       <PlayerControlsBar />
     </div>
+    </PlayerHudProvider>
     </PlayerUIProvider>
   );
 }

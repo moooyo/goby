@@ -21,7 +21,7 @@ import (
 const (
 	// SharedFontKeyPrefix identifies a font served from the operator-configured
 	// read-only shared font directory (GOBY_FONT_DIR) rather than an asset's
-	// embedded media_attachments table.
+	// embedded attachments JSONB.
 	SharedFontKeyPrefix = "shared-"
 
 	maxSharedFontFiles = 4096

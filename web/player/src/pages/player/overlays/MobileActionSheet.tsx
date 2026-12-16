@@ -5,7 +5,31 @@ import { formatPlaybackSpeedLabel, PLAYBACK_SPEED_OPTIONS } from '../../../lib/u
 import { formatSubtitleOffsetMs } from '../../../lib/preferences.ts';
 import { Icon } from '../../../components/Icons';
 import { shallowEqual, usePlayerController, usePlayerSelector } from '../playerContext.tsx';
-import { usePlayerUI } from '../playerUIContext.tsx';
+import { usePlayerHud, usePlayerUI } from '../playerUIContext.tsx';
+
+const MobileChapterPicker = memo(function MobileChapterPicker() {
+  const { chapters, onSelectChapter, onCloseMobileSheet } = usePlayerUI();
+  const { activeChapter } = usePlayerHud();
+  if (chapters.length === 0) return null;
+  return (
+    <label className="player-mobile-sheet__field">
+      <span>Chapters</span>
+      <select
+        value={activeChapter ? activeChapter.start_ms : chapters[0]!.start_ms}
+        onChange={(e) => {
+          onSelectChapter(Number(e.target.value));
+          onCloseMobileSheet();
+        }}
+      >
+        {chapters.map((ch, idx) => (
+          <option key={`${ch.start_ms}-${idx}`} value={ch.start_ms}>
+            {`${formatTimestampMs(ch.start_ms)} · ${ch.title || `Chapter ${idx + 1}`}`}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+});
 
 export const MobileActionSheet = memo(function MobileActionSheet() {
   const controller = usePlayerController();
@@ -252,24 +276,7 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
             </select>
           </label>
 
-          {ui.chapters.length > 0 && (
-            <label className="player-mobile-sheet__field">
-              <span>Chapters</span>
-              <select
-                value={ui.activeChapter ? ui.activeChapter.start_ms : ui.chapters[0]!.start_ms}
-                onChange={(e) => {
-                  ui.onSelectChapter(Number(e.target.value));
-                  ui.onCloseMobileSheet();
-                }}
-              >
-                {ui.chapters.map((ch, idx) => (
-                  <option key={`${ch.start_ms}-${idx}`} value={ch.start_ms}>
-                    {`${formatTimestampMs(ch.start_ms)} · ${ch.title || `Chapter ${idx + 1}`}`}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
+          <MobileChapterPicker />
 
           <button
             type="button"

@@ -885,7 +885,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	if os.Getenv("GOBY_BENCH_ANALYZE") == "1" {
 		endPhase = benchCPUPhase(t, "analyze")
 		if _, err := adminPool.Exec(ctx, `ANALYZE catalog_items, libraries, media_versions, media_assets,
-			playable_segments, media_streams, catalog_orderings, users,
+			playable_segments, catalog_orderings, users,
 			user_library_grants, user_item_state, user_container_state`); err != nil {
 			t.Fatal(err)
 		}

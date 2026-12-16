@@ -42,7 +42,7 @@ class FakeEventSource implements EventSourceLike {
   }
 }
 
-test('PlayerApiClient.getEventsUrl builds HTTP(S) SSE URLs with encoded access_token', () => {
+test('PlayerApiClient.getEventsUrl omits access_token on same-origin cookie auth and encodes it cross-origin', () => {
   const storageMap = new Map<string, string>();
   const storage = {
     getItem: (k: string) => storageMap.get(k) ?? null,
@@ -75,24 +75,29 @@ test('PlayerApiClient.getEventsUrl builds HTTP(S) SSE URLs with encoded access_t
     'https://media.example.com/api/v1/events?access_token=tok%2B1%2F2%3D3',
   );
 
+  // Same-origin client relies on HttpOnly goby_session cookie with zero ?access_token= leakage.
   const localClient = new PlayerApiClient('', storage);
   assert.equal(
     localClient.getEventsUrl('http://127.0.0.1:18080'),
-    'http://127.0.0.1:18080/api/v1/events?access_token=tok%2B1%2F2%3D3',
+    'http://127.0.0.1:18080/api/v1/events',
   );
 });
 
-test('RealtimeEventClient dispatches SSE events, reconnects with backoff, and halts on revocation', (t) => {
+test('RealtimeEventClient dispatches SSE events, fires onReconnect after error recovery, and halts on revocation', (t) => {
   FakeEventSource.instances = [];
   t.mock.timers.enable({ apis: ['setTimeout'] });
 
   const received: RealtimeEvent[] = [];
   const statuses: RealtimeStatus[] = [];
   const revoked: string[] = [];
+  let reconnectCount = 0;
 
   const client = new RealtimeEventClient({
-    getUrl: () => 'http://127.0.0.1:8080/api/v1/events?access_token=abc',
+    getUrl: () => 'http://127.0.0.1:8080/api/v1/events',
     onEvent: (ev) => received.push(ev),
+    onReconnect: () => {
+      reconnectCount += 1;
+    },
     onStatusChange: (s) => statuses.push(s),
     onSessionRevoked: (r) => revoked.push(r),
     EventSourceImpl: FakeEventSource,
@@ -106,6 +111,7 @@ test('RealtimeEventClient dispatches SSE events, reconnects with backoff, and ha
   const src1 = FakeEventSource.instances[0]!;
   src1.emitOpen();
   src1.emitMessage({ type: 'connected', timestamp_ms: 100, session_id: 9 });
+  assert.equal(reconnectCount, 0, 'initial connect must not trigger onReconnect');
   src1.emitMessage({ type: 'catalog_changed', timestamp_ms: 101, library_id: 2, upserted: 3 });
   src1.emitMessage({
     type: 'playstate_changed',
@@ -127,7 +133,9 @@ test('RealtimeEventClient dispatches SSE events, reconnects with backoff, and ha
 
   const src2 = FakeEventSource.instances[1]!;
   src2.emitOpen();
-  src2.emitMessage({ type: 'session_revoked', timestamp_ms: 103, reason: 'session_revoked' });
+  src2.emitMessage({ type: 'connected', timestamp_ms: 103, session_id: 9 });
+  assert.equal(reconnectCount, 1, 'reconnect must trigger onReconnect exactly once per recovery');
+  src2.emitMessage({ type: 'session_revoked', timestamp_ms: 104, reason: 'session_revoked' });
   assert.deepEqual(revoked, ['session_revoked']);
 
   t.mock.timers.tick(60_000);

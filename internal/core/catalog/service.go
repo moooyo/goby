@@ -114,6 +114,7 @@ type Service struct {
 	repo         Repository
 	detailCache  *detailCache
 	homeCache    *userHomeCache
+	memProj      *catalogProjection
 	notifier     CatalogNotifier
 	searchEngine SearchEngine
 
@@ -142,14 +143,15 @@ type Service struct {
 // NewService creates a catalog Service backed by repo.
 func NewService(repo Repository) *Service {
 	return &Service{
-		repo:              repo,
-		detailCache:       newDetailCache(defaultDetailCacheCap),
-		homeCache:         newUserHomeCache(defaultHomeCacheCap),
+		repo:               repo,
+		detailCache:        newDetailCache(defaultDetailCacheCap),
+		homeCache:          newUserHomeCache(defaultHomeCacheCap),
+		memProj:            newCatalogProjection(),
 		homeFlight:         singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
 		sectionFlight:      singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
 		sharedLatestFlight: singleflight.New[sharedLatestFlightKey, []ItemSummary](singleflightLoadTimeout),
 		detailFlight:       singleflight.New[int64, *ItemDetail](singleflightLoadTimeout),
-		batchDetailFlight: singleflight.New[string, map[int64]*ItemDetail](singleflightLoadTimeout),
+		batchDetailFlight:  singleflight.New[string, map[int64]*ItemDetail](singleflightLoadTimeout),
 	}
 }
 
@@ -288,6 +290,9 @@ func (s *Service) InvalidateDetail(itemID int64) {
 	if s.detailCache != nil {
 		libID, _ = s.detailCache.InvalidateItem(itemID)
 	}
+	if projLibID := s.memProj.evictItemLibrary(itemID); libID == 0 && projLibID > 0 {
+		libID = projLibID
+	}
 	if libID > 0 {
 		s.bumpLibraryCatalogGen(libID)
 		return
@@ -303,6 +308,7 @@ func (s *Service) InvalidateLibraryDetails(libraryID int64) {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
+	s.memProj.evictLibrary(libraryID, true)
 	s.bumpLibraryCatalogGen(libraryID)
 }
 
@@ -417,9 +423,18 @@ func (s *Service) RefreshAll(ctx context.Context) error {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateAll()
 	}
+	if s.memProj != nil && s.memProj.enabled.Load() {
+		s.memProj.clearSnapshot()
+	}
 	s.bumpGlobalCatalogGen()
-	_, err := s.refreshCachedLibraries(ctx)
-	return err
+	libs, err := s.refreshCachedLibraries(ctx)
+	if err != nil {
+		return err
+	}
+	if s.memProj != nil && s.memProj.enabled.Load() {
+		return s.warmProjectionWithLibs(ctx, libs)
+	}
+	return nil
 }
 
 func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
@@ -429,7 +444,13 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 		return ErrNotFound
 	}
 	_, err := s.refreshCachedLibraries(ctx)
-	return err
+	if err != nil {
+		return err
+	}
+	if s.memProj != nil && s.memProj.enabled.Load() {
+		s.refreshProjectionLibrary(ctx, libraryID)
+	}
+	return nil
 }
 
 // RemoveLibrary removes a deleted library from cached navigation views and
@@ -453,16 +474,21 @@ func (s *Service) RemoveLibrary(libraryID int64) {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
+	s.memProj.evictLibrary(libraryID, false)
 	s.bumpGlobalCatalogGen()
 }
 
-// RefreshItems invalidates cached ItemDetails for itemIDs and advances the
-// library catalog generation so cached Home views refresh on the next read.
-func (s *Service) RefreshItems(_ context.Context, libraryID int64, groups ...[]int64) error {
+// RefreshItems invalidates cached ItemDetails for itemIDs, synchronously updates
+// the in-memory catalog projection when enabled, and advances the library catalog
+// generation so cached Home views refresh on the next read.
+func (s *Service) RefreshItems(ctx context.Context, libraryID int64, groups ...[]int64) error {
 	if s.detailCache != nil {
 		for _, ids := range groups {
 			s.detailCache.invalidateItems(ids)
 		}
+	}
+	if s.memProj != nil && s.memProj.enabled.Load() {
+		s.refreshProjectionItems(ctx, libraryID, groups)
 	}
 	s.bumpLibraryCatalogGen(libraryID)
 	return nil

@@ -1,9 +1,11 @@
 // Raw GBRA audio segment pump over the shared retry/EOS harness.
-// Supports progressive chunk streaming via WasmAudioDecoder.transcodeStream when
-// available, 1-slot lookahead pipelining, and whole-segment fallback.
+// Supports direct Float32 planar PCM decoding into AudioWorklet (bypassing FLAC +
+// MSE completely), progressive chunk streaming via WasmAudioDecoder.transcodeStream,
+// 1-slot lookahead pipelining, and whole-segment FLAC-in-MSE fallback.
 
 import { buildSegmentUrl } from './seekCoordinator.ts';
-import type { WasmAudioTranscodeResult } from './wasmAudioClient.ts';
+import type { PcmAudioSegment } from './pcmAudioEngine.ts';
+import type { WasmAudioPcmResult, WasmAudioTranscodeResult } from './wasmAudioClient.ts';
 import {
   createLinkedAbortController,
   handleHttpErrorStatus,
@@ -15,6 +17,18 @@ import {
   type SegmentStepOutcome,
   type TrackPumpLoopState,
 } from './segmentPump.ts';
+
+export interface WasmPcmAudioSink {
+  readonly sampleRate: number;
+  readonly maxChannels: number;
+  readonly timestampOffsetSec?: number;
+  appendPcmSegment(segment: PcmAudioSegment): void;
+}
+
+export interface WasmAudioPumpContext extends SegmentPumpContext {
+  /** Optional direct-PCM AudioWorklet sink bypassing FLAC/MSE when supported. */
+  readonly directPcmSink?: WasmPcmAudioSink;
+}
 
 interface WasmLookaheadResult {
   readonly resp: Response;
@@ -29,7 +43,7 @@ interface WasmLookaheadSlot {
   readonly promise: Promise<WasmLookaheadResult>;
 }
 
-export async function pumpWasmAudioTrack(ctx: SegmentPumpContext): Promise<void> {
+export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<void> {
   let wasmFirstInEpoch = true;
   let wasmLookahead: WasmLookaheadSlot | null = null;
 
@@ -210,8 +224,90 @@ export async function pumpWasmAudioTrack(ctx: SegmentPumpContext): Promise<void>
           nextIdx < state.knownTotalSegs &&
           !wasmLookahead;
 
-        const useStreaming = Boolean(!preReadRawBuf && resp.body && ctx.streamWasmAudio?.());
-        if (useStreaming) {
+        const pcmSink = ctx.directPcmSink;
+        const useStreaming = Boolean(
+          !pcmSink && !preReadRawBuf && resp.body && ctx.streamWasmAudio?.(),
+        );
+
+        if (pcmSink) {
+          const rawBuf =
+            preReadRawBuf ??
+            (await readResponseBytesAbortable(resp, segAc.signal, countBytes));
+          if (!respReleased) {
+            ctx.store.releaseResponse(resp);
+            respReleased = true;
+          }
+          if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
+          if (rawBuf.byteLength === 0) {
+            throw new RetryableSegmentError('CMAF segment empty response body');
+          }
+
+          const decoder = ctx.getWasmAudioDecoder();
+          if (decoder.directPcmSupported && typeof decoder.decodePcm === 'function') {
+            let decodeFailed = false;
+            const targetChannels = Math.max(
+              1,
+              Math.min(ctx.track.channels ?? 2, pcmSink.maxChannels),
+            );
+            const decodePromise = decoder.decodePcm(
+              rawBuf,
+              ctx.track.codec,
+              targetChannels,
+              pcmSink.sampleRate,
+              segAc.signal,
+              { reset: wasmFirstInEpoch, transferInput: true },
+            );
+            decodePromise.catch(() => {
+              decodeFailed = true;
+            });
+
+            if (canLookahead) {
+              scheduleLookahead(nextIdx, () => decodeFailed);
+            }
+
+            let decodedPcm: WasmAudioPcmResult;
+            try {
+              decodedPcm = await decodePromise;
+            } catch (werr) {
+              cancelLookahead();
+              if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
+              if (werr instanceof Error && werr.name === 'AbortError') return 'stop';
+              const msg = werr instanceof Error ? werr.message : 'WASM audio PCM decode failed';
+              ctx.onFatalError(msg, { code: 'wasm_decode_failed', deterministic: true });
+              return 'stop';
+            }
+            wasmFirstInEpoch = false;
+            if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
+
+            if (!ctx.isInitSent()) {
+              ctx.markInitSent();
+            }
+            if (decodedPcm.frames > 0 && decodedPcm.channels.length > 0) {
+              const ptsSec =
+                decodedPcm.firstPtsMs / 1000 + (pcmSink.timestampOffsetSec ?? 0);
+              pcmSink.appendPcmSegment({
+                channels: decodedPcm.channels,
+                frames: decodedPcm.frames,
+                sampleRate: decodedPcm.sampleRate || pcmSink.sampleRate,
+                ptsSec,
+              });
+              state.hasReceivedAnySegment = true;
+            }
+            if (isLastSeg && !state.hasReceivedAnySegment) {
+              ctx.onFatalError('WASM audio decoder produced no frames', {
+                code: 'wasm_decode_failed',
+                deterministic: true,
+              });
+              return 'stop';
+            }
+          } else {
+            ctx.onFatalError('WASM audio decoder does not support direct PCM decode', {
+              code: 'wasm_decode_failed',
+              deterministic: true,
+            });
+            return 'stop';
+          }
+        } else if (useStreaming) {
           const decoder = ctx.getWasmAudioDecoder();
           if (typeof decoder.transcodeStream !== 'function') {
             throw new Error('WASM audio decoder does not implement transcodeStream');

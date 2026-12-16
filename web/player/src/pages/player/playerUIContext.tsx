@@ -10,13 +10,11 @@ export interface PlayerUIContextValue {
   readonly resetScrubRef: RefObject<() => void>;
   readonly subTuneAnchorRef: RefObject<HTMLDivElement | null>;
 
-  // Chrome & transport state
-  readonly isChromeHidden: boolean;
+  // Stable chrome & transport state
   readonly isFullscreen: boolean;
   readonly pipSupported: boolean;
   readonly effectiveDurationMs: number;
   readonly chapters: readonly PlaybackMarker[];
-  readonly activeChapter: PlaybackMarker | null;
   readonly nightAudioActive: boolean;
   readonly videoFitLabel: string;
 
@@ -31,18 +29,14 @@ export interface PlayerUIContextValue {
   readonly subBottomOffset: number;
   readonly subBrightness: number;
 
-  // Popover, sheet, modal & overlay state
+  // Popover, sheet, modal & overlay visibility state
   readonly showSubTune: boolean;
   readonly showMobileSheet: boolean;
   readonly showShortcuts: boolean;
-  readonly hudFeedback: HudFeedback | null;
-  readonly activeMarker: PlaybackMarker | undefined;
   readonly undoAutoSkip: AutoSkipUndoState | null;
   readonly upNextVisible: boolean;
   readonly nextEpisodeThumbUrl: string;
   readonly autoPlayNext: boolean;
-  readonly upNextCountdown: number;
-  readonly upNextProgressPct: number;
 
   // Callbacks & actions
   readonly onHoverChange: (hovering: boolean) => void;
@@ -80,7 +74,22 @@ export interface PlayerUIContextValue {
   readonly onToggleAutoPlayNext: (next: boolean) => void;
 }
 
+/**
+ * High-churn transient HUD state isolated from PlayerUIContext so 1-second Up Next
+ * ticks, HUD flashes, chapter transitions, and idle chrome hides do not re-render
+ * stable control bar and modal consumers.
+ */
+export interface PlayerHudContextValue {
+  readonly isChromeHidden: boolean;
+  readonly activeChapter: PlaybackMarker | null;
+  readonly hudFeedback: HudFeedback | null;
+  readonly activeMarker: PlaybackMarker | undefined;
+  readonly upNextCountdown: number;
+  readonly upNextProgressPct: number;
+}
+
 const PlayerUIContext = createContext<PlayerUIContextValue | null>(null);
+const PlayerHudContext = createContext<PlayerHudContextValue | null>(null);
 
 export interface PlayerUIProviderProps {
   readonly value: PlayerUIContextValue;
@@ -95,6 +104,23 @@ export function usePlayerUI(): PlayerUIContextValue {
   const ctx = useContext(PlayerUIContext);
   if (!ctx) {
     throw new Error('usePlayerUI must be used within a PlayerUIProvider');
+  }
+  return ctx;
+}
+
+export interface PlayerHudProviderProps {
+  readonly value: PlayerHudContextValue;
+  readonly children: ReactNode;
+}
+
+export function PlayerHudProvider({ value, children }: PlayerHudProviderProps) {
+  return <PlayerHudContext.Provider value={value}>{children}</PlayerHudContext.Provider>;
+}
+
+export function usePlayerHud(): PlayerHudContextValue {
+  const ctx = useContext(PlayerHudContext);
+  if (!ctx) {
+    throw new Error('usePlayerHud must be used within a PlayerHudProvider');
   }
   return ctx;
 }

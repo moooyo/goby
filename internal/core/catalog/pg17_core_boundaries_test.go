@@ -84,9 +84,8 @@ func TestPG17CoreBoundaries(t *testing.T) {
 		INSERT INTO media_assets(id,library_id,rel_path,file_size,mtime_ns,duration_ms) VALUES(1,1,'first.mp4',123,1,5000),(2,1,'next.mp4',123,1,6000);
 		INSERT INTO media_versions(id,item_id,is_default,duration_ms,primary_asset_id) VALUES(1,1,true,11000,1);
 		INSERT INTO playable_segments(version_id,part_index,asset_id,start_ms,end_ms) VALUES(1,0,1,0,5000),(1,1,2,0,6000);
-		INSERT INTO media_streams(asset_id,stream_index,kind,codec) SELECT id,0,'video','h264' FROM media_assets;
-		INSERT INTO media_attachments(asset_id,filename,blob_key) VALUES(2,'face.ttf','test');
-		INSERT INTO media_markers(asset_id,kind,start_ms,end_ms) VALUES(2,'chapter',200,300);
+		UPDATE media_assets SET streams = '[{"stream_index":0,"kind":"video","codec":"h264"}]'::jsonb;
+		UPDATE media_assets SET attachments = '[{"filename":"face.ttf","blob_key":"test"}]'::jsonb, markers = '[{"kind":"chapter","start_ms":200,"end_ms":300}]'::jsonb WHERE id = 2;
 		INSERT INTO user_item_state(user_id,item_id,position_ms) VALUES(1,1,5500),(2,1,2200)`)
 	svc := catalog.NewService(catalog.NewPGRepository(db))
 	user := catalog.UserAccess{AllLibraries: true, UserID: 1}

@@ -81,6 +81,15 @@ const pageFallback = (
 type SetupState = 'checking' | 'setup' | 'ready';
 
 const THEME_PREF_KEY = 'goby_admin_theme';
+const ADMIN_RECONNECT_INVALIDATION_KEYS = [
+  'health',
+  'libraries',
+  'jobs',
+  'diagnostics',
+  'playback',
+  'overview',
+  'users',
+] as const;
 
 function detectInitialTheme(): 'dark' | 'light' {
   if (typeof window === 'undefined') {
@@ -210,10 +219,24 @@ function AdminShell() {
     setSetupCheckError(null);
     client
       .getSetupStatus(controller.signal)
-      .then((status) => {
-        if (!controller.signal.aborted) {
-          setSetupState(status.initialized ? 'ready' : 'setup');
+      .then(async (status) => {
+        if (controller.signal.aborted) {
+          return;
         }
+        if (!status.initialized) {
+          setSetupState('setup');
+          return;
+        }
+        // Probe same-origin HttpOnly goby_session cookie so admins stay signed in
+        // across reloads and share sessions with the / Player SPA.
+        const restored = await client.restoreSession(controller.signal);
+        if (controller.signal.aborted) {
+          return;
+        }
+        if (restored) {
+          setUser(restored);
+        }
+        setSetupState('ready');
       })
       .catch((err: unknown) => {
         if (!controller.signal.aborted) {
@@ -299,6 +322,9 @@ function AdminShell() {
       getUrl: () => client.getEventsUrl(),
       onStatusChange: setRealtimeStatus,
       onSessionRevoked: handleUnauthorized,
+      onReconnect: () => {
+        queryCache.invalidateMany(ADMIN_RECONNECT_INVALIDATION_KEYS);
+      },
     });
     const unbind = bindRealtimeInvalidation(
       queryCache,

@@ -25,9 +25,10 @@ func TestPG17DeliveryPointAndBatchParity(t *testing.T) {
         INSERT INTO media_versions(id,item_id,duration_ms,primary_asset_id) VALUES (10,2,3000,21),(11,3,0,23);
         INSERT INTO playable_segments(version_id,part_index,asset_id,start_ms,end_ms)
           VALUES (10,0,21,0,1000),(10,1,21,1000,2000),(10,2,22,0,1000),(11,0,23,0,0);
-        INSERT INTO media_streams(asset_id,stream_index,kind,codec) SELECT id,0,'video','h264' FROM media_assets;
-        INSERT INTO media_attachments(asset_id,filename,blob_key) SELECT id,'font.ttf','demo' FROM media_assets;
-        INSERT INTO media_markers(asset_id,kind,start_ms,end_ms) SELECT id,'chapter',id,id+1 FROM media_assets;`)
+        UPDATE media_assets
+        SET streams = '[{"stream_index":0,"kind":"video","codec":"h264"}]'::jsonb,
+            attachments = '[{"filename":"font.ttf","blob_key":"demo"}]'::jsonb,
+            markers = jsonb_build_array(jsonb_build_object('kind','chapter','start_ms',id,'end_ms',id+1));`)
 	if err != nil {
 		t.Fatal(err)
 	}

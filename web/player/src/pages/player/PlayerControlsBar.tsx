@@ -8,7 +8,7 @@ import type { DownloadMeter } from '../../lib/downloadMeter.ts';
 import { computeBufferAheadSec } from '../../lib/playerStats.ts';
 import type { PlaybackClock } from './playbackClock.ts';
 import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
-import { usePlayerUI } from './playerUIContext.tsx';
+import { usePlayerHud, usePlayerUI } from './playerUIContext.tsx';
 import { blurOnPointerClick } from './types.ts';
 import { useScrubPreview } from './useScrubPreview.ts';
 
@@ -254,17 +254,65 @@ function BufferStatus({
   </span>;
 }
 
+const HudBufferStatus = memo(function HudBufferStatus({
+  hasSession,
+  videoRef,
+  meter,
+  buffering,
+}: {
+  hasSession: boolean;
+  videoRef?: RefObject<HTMLVideoElement | null>;
+  meter: DownloadMeter;
+  buffering: boolean;
+}) {
+  const { isChromeHidden } = usePlayerHud();
+  if (isChromeHidden || !hasSession) return null;
+  return <BufferStatus videoRef={videoRef} meter={meter} buffering={buffering} />;
+});
+
+const HudScrubber = memo(function HudScrubber(
+  props: Omit<PlayerScrubberProps, 'isChromeHidden'>,
+) {
+  const { isChromeHidden } = usePlayerHud();
+  return <PlayerScrubber {...props} isChromeHidden={isChromeHidden} />;
+});
+
+const HudChapterPicker = memo(function HudChapterPicker({
+  chapters,
+  onSelectChapter,
+}: {
+  chapters: readonly PlaybackMarker[];
+  onSelectChapter: (startMs: number) => void;
+}) {
+  const { activeChapter } = usePlayerHud();
+  if (chapters.length === 0) return null;
+  return (
+    <label className="track-picker" data-testid="chapter-picker">
+      <Icon name="collections" size={16} />
+      <select
+        aria-label="Chapters"
+        value={activeChapter ? activeChapter.start_ms : chapters[0]!.start_ms}
+        onChange={(e) => onSelectChapter(Number(e.target.value))}
+      >
+        {chapters.map((ch, idx) => (
+          <option key={`${ch.start_ms}-${idx}`} value={ch.start_ms}>
+            {`${formatTimestampMs(ch.start_ms)} · ${ch.title || `Chapter ${idx + 1}`}`}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+});
+
 export const PlayerControlsBar = memo(function PlayerControlsBar() {
   const controller = usePlayerController();
   const {
     resetScrubRef,
     subTuneAnchorRef,
     videoRef,
-    isChromeHidden,
     isFullscreen,
     effectiveDurationMs,
     chapters,
-    activeChapter,
     qualityOptions,
     activeQualityOptionId,
     secondarySubCandidates,
@@ -342,12 +390,16 @@ export const PlayerControlsBar = memo(function PlayerControlsBar() {
       onPointerLeave={() => onHoverChange(false)}
       onFocus={onWakeChrome}
     >
-      {!isChromeHidden && session && <BufferStatus videoRef={videoRef} meter={meter} buffering={buffering} />}
-      <PlayerScrubber
+      <HudBufferStatus
+        hasSession={Boolean(session)}
+        videoRef={videoRef}
+        meter={meter}
+        buffering={buffering}
+      />
+      <HudScrubber
         resetScrubRef={resetScrubRef}
         videoRef={videoRef}
         playbackClock={playbackClock}
-        isChromeHidden={isChromeHidden}
         durationMs={durationMs}
         sessionDurationMs={session?.duration_ms}
         prerollMs={(session?.native_stream?.preroll_ms ?? 0) - (session?.part_offset_ms ?? 0)}
@@ -429,22 +481,7 @@ export const PlayerControlsBar = memo(function PlayerControlsBar() {
 
         <div className="player-bar__group">
           <div className="player-bar__secondary">
-            {chapters.length > 0 && (
-              <label className="track-picker" data-testid="chapter-picker">
-                <Icon name="collections" size={16} />
-                <select
-                  aria-label="Chapters"
-                  value={activeChapter ? activeChapter.start_ms : chapters[0]!.start_ms}
-                  onChange={(e) => onSelectChapter(Number(e.target.value))}
-                >
-                  {chapters.map((ch, idx) => (
-                    <option key={`${ch.start_ms}-${idx}`} value={ch.start_ms}>
-                      {`${formatTimestampMs(ch.start_ms)} · ${ch.title || `Chapter ${idx + 1}`}`}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
+            <HudChapterPicker chapters={chapters} onSelectChapter={onSelectChapter} />
 
             {session && qualityOptions.length > 1 && (
               <label className="track-picker">

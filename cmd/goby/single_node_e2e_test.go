@@ -707,15 +707,13 @@ func (s *pgTestCatalogStore) insertMP4Asset(ctx context.Context, itemID, library
 		s.t.Fatalf("update media_version summary: %v", err)
 	}
 	if _, err := s.pool.Exec(ctx, `
-		INSERT INTO media_streams (asset_id, stream_index, kind, codec, width, height, bit_depth, is_default)
-		VALUES ($1, 0, 'video', 'h264', 1280, 720, 8, TRUE),
-		       ($1, 1, 'audio', 'aac', 0, 0, 0, TRUE)`, assetID); err != nil {
-		s.t.Fatalf("insert media_streams: %v", err)
-	}
-	if _, err := s.pool.Exec(ctx, `
-		UPDATE media_streams SET channels = 2, sample_rate = 48000, language = 'eng'
-		WHERE asset_id = $1 AND stream_index = 1`, assetID); err != nil {
-		s.t.Fatalf("update audio stream: %v", err)
+		UPDATE media_assets
+		SET streams = '[
+			{"stream_index":0,"kind":"video","codec":"h264","width":1280,"height":720,"bit_depth":8,"is_default":true},
+			{"stream_index":1,"kind":"audio","codec":"aac","channels":2,"sample_rate":48000,"language":"eng","is_default":true}
+		]'::jsonb
+		WHERE id = $1`, assetID); err != nil {
+		s.t.Fatalf("update asset streams: %v", err)
 	}
 	return verID, assetID
 }
@@ -798,11 +796,15 @@ func (s *pgTestCatalogStore) SeedSeriesTwoEpisodes(
 }
 
 func (s *pgTestCatalogStore) ResolveAsset(ctx context.Context, assetID int64) (mediaplane.AssetMeta, storage.Backend, error) {
-	var meta mediaplane.AssetMeta
+	var (
+		meta       mediaplane.AssetMeta
+		streamsRaw []byte
+	)
 	err := s.pool.QueryRow(ctx, `
 		SELECT
 			ma.id, COALESCE(ps_mv.item_id, 0), ma.library_id, ma.rel_path,
-			ma.file_size, ma.mtime_ns, ma.container, ma.duration_ms, ma.media_revision
+			ma.file_size, ma.mtime_ns, ma.container, ma.duration_ms, ma.media_revision,
+			ma.streams
 		FROM media_assets ma
 		LEFT JOIN LATERAL (
 			SELECT mv.item_id
@@ -815,6 +817,7 @@ func (s *pgTestCatalogStore) ResolveAsset(ctx context.Context, assetID int64) (m
 		WHERE ma.id = $1`, assetID).Scan(
 		&meta.AssetID, &meta.ItemID, &meta.LibraryID, &meta.RelPath,
 		&meta.FileSize, &meta.MtimeNS, &meta.Container, &meta.DurationMS, &meta.MediaRevision,
+		&streamsRaw,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -822,21 +825,22 @@ func (s *pgTestCatalogStore) ResolveAsset(ctx context.Context, assetID int64) (m
 		}
 		return mediaplane.AssetMeta{}, nil, err
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT stream_index, codec, language, title, channels, is_default
-		FROM media_streams
-		WHERE asset_id = $1 AND kind = 'audio'
-		ORDER BY stream_index ASC`, assetID)
+	streams, err := pg.DecodeAssetStreams(streamsRaw)
 	if err != nil {
 		return mediaplane.AssetMeta{}, nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var tr mediaplane.TrackMeta
-		if err := rows.Scan(&tr.Index, &tr.Codec, &tr.Language, &tr.Title, &tr.Channels, &tr.IsDefault); err != nil {
-			return mediaplane.AssetMeta{}, nil, err
+	for _, st := range streams {
+		if st.Kind != "audio" {
+			continue
 		}
-		meta.AudioTracks = append(meta.AudioTracks, tr)
+		meta.AudioTracks = append(meta.AudioTracks, mediaplane.TrackMeta{
+			Index:     int(st.StreamIndex),
+			Codec:     st.Codec,
+			Language:  st.Language,
+			Title:     st.Title,
+			Channels:  int(st.Channels),
+			IsDefault: st.IsDefault,
+		})
 	}
 	s.mu.RLock()
 	backend := s.backends[meta.LibraryID]

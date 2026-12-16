@@ -230,6 +230,9 @@ CREATE TABLE IF NOT EXISTS media_assets (
     local_ingest_revision BIGINT NOT NULL DEFAULT 0,
     status                TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'missing')),
     probe_source          TEXT NOT NULL DEFAULT 'pending' CHECK (probe_source IN ('pending', 'rust', 'failed')),
+    streams               JSONB NOT NULL DEFAULT '[]'::jsonb,
+    attachments           JSONB NOT NULL DEFAULT '[]'::jsonb,
+    markers               JSONB NOT NULL DEFAULT '[]'::jsonb,
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (library_id, rel_path)
 );
@@ -285,54 +288,6 @@ CREATE TABLE IF NOT EXISTS playable_segments (
 CREATE INDEX IF NOT EXISTS playable_segments_asset_idx
     ON playable_segments (asset_id, version_id)
     INCLUDE (part_index);
-
-CREATE TABLE IF NOT EXISTS media_streams (
-    asset_id       BIGINT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
-    stream_index   INTEGER NOT NULL,
-    kind           TEXT NOT NULL CHECK (kind IN ('video', 'audio', 'subtitle')),
-    codec          TEXT NOT NULL,
-    profile        TEXT NOT NULL DEFAULT '',
-    codec_level    INTEGER NOT NULL DEFAULT 0,
-    bit_depth      SMALLINT NOT NULL DEFAULT 0,
-    chroma         TEXT NOT NULL DEFAULT '',
-    width          INTEGER NOT NULL DEFAULT 0,
-    height         INTEGER NOT NULL DEFAULT 0,
-    bitrate_bps    BIGINT NOT NULL DEFAULT 0 CHECK (bitrate_bps >= 0),
-    frame_rate     REAL NOT NULL DEFAULT 0 CHECK (frame_rate >= 0),
-    is_interlaced  BOOLEAN NOT NULL DEFAULT FALSE,
-    color_space     TEXT NOT NULL DEFAULT '',
-    color_transfer  TEXT NOT NULL DEFAULT '',
-    dv_profile      SMALLINT NOT NULL DEFAULT 0,
-    dv_bl_compat_id SMALLINT NOT NULL DEFAULT 0,
-    channels        SMALLINT NOT NULL DEFAULT 0,
-    channel_layout TEXT NOT NULL DEFAULT '',
-    sample_rate    INTEGER NOT NULL DEFAULT 0,
-    language       TEXT NOT NULL DEFAULT '',
-    title          TEXT NOT NULL DEFAULT '',
-    is_default     BOOLEAN NOT NULL DEFAULT FALSE,
-    is_forced      BOOLEAN NOT NULL DEFAULT FALSE,
-    is_external    BOOLEAN NOT NULL DEFAULT FALSE,
-    blob_key       TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (asset_id, stream_index)
-);
-
-CREATE TABLE IF NOT EXISTS media_attachments (
-    asset_id  BIGINT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
-    filename  TEXT NOT NULL,
-    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
-    blob_key  TEXT NOT NULL,
-    PRIMARY KEY (asset_id, filename)
-);
-
-CREATE TABLE IF NOT EXISTS media_markers (
-    asset_id BIGINT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
-    kind     TEXT NOT NULL CHECK (kind IN ('intro', 'credits', 'chapter', 'recap')),
-    start_ms BIGINT NOT NULL CHECK (start_ms >= 0),
-    end_ms   BIGINT NOT NULL CHECK (end_ms >= start_ms),
-    title    TEXT NOT NULL DEFAULT '',
-    source   TEXT NOT NULL DEFAULT 'auto',
-    PRIMARY KEY (asset_id, kind, start_ms)
-);
 
 -- ============================================================================
 -- D. Collections & Playlists

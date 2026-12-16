@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"bytes"
 	"compress/gzip"
 	"io"
 	"net/http"
@@ -50,8 +51,8 @@ func assertSecurityHeaders(t *testing.T, hdr http.Header) {
 	if got := hdr.Get("Referrer-Policy"); got != "no-referrer" {
 		t.Errorf("Referrer-Policy = %q, want no-referrer", got)
 	}
-	if got := hdr.Get("X-Frame-Options"); got != "SAMEORIGIN" {
-		t.Errorf("X-Frame-Options = %q, want SAMEORIGIN", got)
+	if got := hdr.Get("X-Frame-Options"); got != "DENY" {
+		t.Errorf("X-Frame-Options = %q, want DENY", got)
 	}
 	csp := hdr.Get("Content-Security-Policy")
 	for _, directive := range []string{
@@ -477,5 +478,144 @@ func TestImmutableEmbeddedETag304AndPrecompressedGzip(t *testing.T) {
 	}
 	if body := gunzipBytes(t, recWasm.Body.Bytes()); body != wasmPayload {
 		t.Fatalf("GET wasm decoded mismatch len=%d want=%d", len(body), len(wasmPayload))
+	}
+}
+
+func gzipFixtureBytes(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		t.Fatalf("gzip.NewWriterLevel: %v", err)
+	}
+	if _, err := gw.Write(raw); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestUnifiedMultiEntryLayoutAndPrecompressedGzSiblings(t *testing.T) {
+	playerHTML := []byte("<!doctype html><html><body>unified-player</body></html>")
+	adminHTML := []byte("<!doctype html><html><body>unified-admin</body></html>")
+	sharedVendorJS := []byte("export const reactVendor = true;" + strings.Repeat(" ", 64))
+	wasmPayload := []byte("\x00asm\x01\x00\x00\x00" + strings.Repeat("B", 256))
+	// Use a distinct marker gzip payload for sharedVendorJS.gz so we can prove
+	// buildSPAAssets served the build-time .gz bytes verbatim without re-compressing.
+	precompressedVendorGZ := gzipFixtureBytes(t, []byte("precompressed-vendor-marker"))
+	precompressedWasmGZ := gzipFixtureBytes(t, wasmPayload)
+
+	mfs := fstest.MapFS{
+		"index.html":                  &fstest.MapFile{Data: playerHTML},
+		"index.html.gz":               &fstest.MapFile{Data: gzipFixtureBytes(t, playerHTML)},
+		"admin/index.html":            &fstest.MapFile{Data: adminHTML},
+		"admin/index.html.gz":         &fstest.MapFile{Data: gzipFixtureBytes(t, adminHTML)},
+		"assets/react-vendor-1.js":    &fstest.MapFile{Data: sharedVendorJS},
+		"assets/react-vendor-1.js.gz": &fstest.MapFile{Data: precompressedVendorGZ},
+		"assets/jassub.wasm":          &fstest.MapFile{Data: wasmPayload},
+		"assets/jassub.wasm.gz":       &fstest.MapFile{Data: precompressedWasmGZ},
+		"assets/fallback.css":         &fstest.MapFile{Data: []byte("body{margin:0}")},
+	}
+
+	h, ok := newHandlerFromFS(mfs, true)
+	if !ok || h == nil {
+		t.Fatal("expected unified newHandlerFromFS(immutable=true) to succeed")
+	}
+
+	// Verify buildSPAAssets loaded .gz siblings directly and skipped .gz as standalone routes.
+	if !h.player.cached["assets/react-vendor-1.js"].precompressed {
+		t.Fatal("expected assets/react-vendor-1.js to use precompressed .gz sibling")
+	}
+	if h.player.cached["assets/fallback.css"].precompressed {
+		t.Fatal("expected assets/fallback.css without .gz sibling to fall back to runtime gzip")
+	}
+	if _, leaked := h.player.cached["assets/react-vendor-1.js.gz"]; leaked {
+		t.Fatal("expected .gz sibling not to be registered as standalone asset")
+	}
+	if _, leaked := h.player.cached["admin/index.html"]; leaked {
+		t.Fatal("expected player SPA cache to skip admin/ subtree in unified layout")
+	}
+	if !h.admin.cached["index.html"].precompressed {
+		t.Fatal("expected admin/index.html to use precompressed .gz sibling")
+	}
+
+	// Player root & SPA fallback.
+	for _, p := range []string{"/", "/library/7"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
+			t.Fatalf("GET %s status=%d enc=%q", p, rec.Code, rec.Header().Get("Content-Encoding"))
+		}
+		if got := gunzipBytes(t, rec.Body.Bytes()); got != string(playerHTML) {
+			t.Fatalf("GET %s body=%q, want unified player", p, got)
+		}
+		assertSecurityHeaders(t, rec.Header())
+	}
+
+	// Admin root & SPA fallback.
+	for _, p := range []string{"/admin/", "/admin/libraries"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
+			t.Fatalf("GET %s status=%d enc=%q", p, rec.Code, rec.Header().Get("Content-Encoding"))
+		}
+		if got := gunzipBytes(t, rec.Body.Bytes()); got != string(adminHTML) {
+			t.Fatalf("GET %s body=%q, want unified admin", p, got)
+		}
+	}
+
+	// Shared /assets/ serves verbatim build-time .gz bytes when gzip accepted.
+	reqVendor := httptest.NewRequest(http.MethodGet, "/assets/react-vendor-1.js", nil)
+	reqVendor.Header.Set("Accept-Encoding", "gzip")
+	recVendor := httptest.NewRecorder()
+	h.ServeHTTP(recVendor, reqVendor)
+	if recVendor.Code != http.StatusOK || !bytes.Equal(recVendor.Body.Bytes(), precompressedVendorGZ) {
+		t.Fatalf("GET shared vendor asset did not serve verbatim precompressed .gz bytes (status=%d)", recVendor.Code)
+	}
+	if recVendor.Header().Get("Cache-Control") != cacheImmutable {
+		t.Fatalf("shared vendor Cache-Control=%q, want %q", recVendor.Header().Get("Cache-Control"), cacheImmutable)
+	}
+
+	// Requesting .gz sibling directly returns 404 (not exposed as standalone route).
+	reqGz := httptest.NewRequest(http.MethodGet, "/assets/react-vendor-1.js.gz", nil)
+	recGz := httptest.NewRecorder()
+	h.ServeHTTP(recGz, reqGz)
+	if recGz.Code != http.StatusNotFound {
+		t.Fatalf("GET .gz sibling status=%d, want 404", recGz.Code)
+	}
+
+	// Disk mode (immutable=false) also supports unified layout and serves .gz sibling directly.
+	diskDir := t.TempDir()
+	for rel, mf := range mfs {
+		full := filepath.Join(diskDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(full, mf.Data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	dh, ok := NewHandler(Config{Enabled: true, Dir: diskDir})
+	if !ok || dh == nil {
+		t.Fatal("expected disk unified NewHandler to succeed")
+	}
+	reqDisk := httptest.NewRequest(http.MethodGet, "/assets/react-vendor-1.js", nil)
+	reqDisk.Header.Set("Accept-Encoding", "gzip")
+	recDisk := httptest.NewRecorder()
+	dh.ServeHTTP(recDisk, reqDisk)
+	if recDisk.Code != http.StatusOK || recDisk.Header().Get("Content-Encoding") != "gzip" || !bytes.Equal(recDisk.Body.Bytes(), precompressedVendorGZ) {
+		t.Fatalf("disk GET shared vendor status=%d enc=%q bodyMatch=%v", recDisk.Code, recDisk.Header().Get("Content-Encoding"), bytes.Equal(recDisk.Body.Bytes(), precompressedVendorGZ))
+	}
+	reqDiskGz := httptest.NewRequest(http.MethodGet, "/assets/react-vendor-1.js.gz", nil)
+	recDiskGz := httptest.NewRecorder()
+	dh.ServeHTTP(recDiskGz, reqDiskGz)
+	if recDiskGz.Code != http.StatusNotFound {
+		t.Fatalf("disk GET .gz sibling status=%d, want 404", recDiskGz.Code)
 	}
 }

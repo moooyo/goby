@@ -94,6 +94,26 @@ typedef struct {
     uint64_t stream_emitted_samples;
     uint64_t stream_segment_base_pts;
     int stream_have_seg_base;
+
+    // Direct planar Float32 PCM decode state (goby_audio_decode_gbra_pcm).
+    // Planar layout in pcm_buf: [ch0: pcm_frames floats][ch1: pcm_frames floats]...
+    SwrContext *pcm_swr_ctx;
+    AVChannelLayout pcm_swr_in_ch_layout;
+    enum AVSampleFormat pcm_swr_in_fmt;
+    int pcm_swr_in_sample_rate;
+    int pcm_swr_configured;
+    int pcm_swr_passthrough;
+    int pcm_out_channels;
+    int pcm_out_sample_rate;
+    AVAudioFifo *pcm_fifo;
+    float *pcm_buf;
+    int pcm_buf_cap_floats;
+    int pcm_frames;
+    int pcm_channels;
+    int pcm_sample_rate;
+    double pcm_first_pts_ms;
+    uint64_t pcm_next_sample_pts;
+    int pcm_has_pts;
 } GobyAudioCtx;
 
 static uint16_t read_be16(const uint8_t *p) {
@@ -218,6 +238,26 @@ static int ensure_u8_buf(uint8_t **buf, int *cap, int need) {
     return 0;
 }
 
+static int ensure_f32_buf(float **buf, int *cap, int need) {
+    if (need <= *cap) return 0;
+    const int max_floats = MAX_WASM_BUF_BYTES / (int)sizeof(float);
+    if (need > max_floats) return -1;
+    int next = *cap > 0 ? *cap : 16384;
+    while (next < need) {
+        if (next > (max_floats / 2)) {
+            next = max_floats;
+            break;
+        }
+        next *= 2;
+    }
+    if (next < need) return -1;
+    float *grown = (float *)realloc(*buf, (size_t)next * sizeof(float));
+    if (!grown) return -1;
+    *buf = grown;
+    *cap = next;
+    return 0;
+}
+
 static int ensure_frame_cap(GobyAudioCtx *ctx, int need) {
     if (need <= ctx->frame_cap) return 0;
     if (need > MAX_WASM_FRAME_COUNT) return -1;
@@ -303,6 +343,29 @@ static void reset_stream_state(GobyAudioCtx *ctx) {
     ctx->stream_have_seg_base = 0;
 }
 
+static void reset_pcm_state(GobyAudioCtx *ctx) {
+    if (ctx->pcm_fifo) {
+        av_audio_fifo_free(ctx->pcm_fifo);
+        ctx->pcm_fifo = NULL;
+    }
+    if (ctx->pcm_swr_ctx) {
+        swr_free(&ctx->pcm_swr_ctx);
+    }
+    av_channel_layout_uninit(&ctx->pcm_swr_in_ch_layout);
+    ctx->pcm_swr_in_fmt = AV_SAMPLE_FMT_NONE;
+    ctx->pcm_swr_in_sample_rate = 0;
+    ctx->pcm_swr_configured = 0;
+    ctx->pcm_swr_passthrough = 0;
+    ctx->pcm_out_channels = 0;
+    ctx->pcm_out_sample_rate = 0;
+    ctx->pcm_frames = 0;
+    ctx->pcm_channels = 0;
+    ctx->pcm_sample_rate = 0;
+    ctx->pcm_first_pts_ms = 0.0;
+    ctx->pcm_next_sample_pts = 0;
+    ctx->pcm_has_pts = 0;
+}
+
 static void close_codecs(GobyAudioCtx *ctx) {
     if (ctx->fifo) {
         av_audio_fifo_free(ctx->fifo);
@@ -340,6 +403,7 @@ static void close_codecs(GobyAudioCtx *ctx) {
     ctx->media_offset = 0;
     ctx->media_len = 0;
     reset_stream_state(ctx);
+    reset_pcm_state(ctx);
 }
 
 static int alloc_enc_frame(GobyAudioCtx *ctx, int fs) {
@@ -472,6 +536,7 @@ static int open_decoder_if_needed(
     ctx->next_sample_pts = 0;
     ctx->has_pts = 0;
     ctx->stream_active = saved_active;
+    reset_pcm_state(ctx);
 
     enum AVCodecID cid = map_codec_tag(codec_tag);
     const AVCodec *dec = avcodec_find_decoder(cid);
@@ -989,6 +1054,7 @@ GobyAudioCtx *goby_audio_create(void) {
     if (!ctx) return NULL;
     ctx->swr_in_fmt = AV_SAMPLE_FMT_NONE;
     ctx->swr_buf_fmt = AV_SAMPLE_FMT_NONE;
+    ctx->pcm_swr_in_fmt = AV_SAMPLE_FMT_NONE;
     ctx->out_bits_per_sample = 16;
     ctx->in_pkt = av_packet_alloc();
     ctx->out_pkt = av_packet_alloc();
@@ -1024,6 +1090,7 @@ void goby_audio_destroy(GobyAudioCtx *ctx) {
     if (ctx->frame_sizes) free(ctx->frame_sizes);
     if (ctx->media_buf) free(ctx->media_buf);
     if (ctx->stream_buf) free(ctx->stream_buf);
+    if (ctx->pcm_buf) free(ctx->pcm_buf);
     free(ctx);
 }
 
@@ -1437,4 +1504,297 @@ int goby_audio_transcode_gbra(
         payload_pos,
         emitted_samples,
         need_init);
+}
+
+static int flush_pcm_swr_to_fifo(GobyAudioCtx *ctx) {
+    if (!ctx->pcm_swr_ctx || !ctx->pcm_fifo || ctx->pcm_out_channels <= 0) return 0;
+    while (1) {
+        int max_out = swr_get_out_samples(ctx->pcm_swr_ctx, 0);
+        if (max_out <= 0) max_out = 4096;
+        if (ensure_swr_buf(ctx, ctx->pcm_out_channels, AV_SAMPLE_FMT_FLTP, max_out) < 0) {
+            return -25;
+        }
+        int conv_n = swr_convert(ctx->pcm_swr_ctx, ctx->swr_buf, max_out, NULL, 0);
+        if (conv_n < 0) {
+            return -25;
+        }
+        if (conv_n == 0) {
+            break;
+        }
+        if (av_audio_fifo_realloc(ctx->pcm_fifo, av_audio_fifo_size(ctx->pcm_fifo) + conv_n) < 0) {
+            return -26;
+        }
+        av_audio_fifo_write(ctx->pcm_fifo, (void **)ctx->swr_buf, conv_n);
+    }
+    return 0;
+}
+
+static int configure_pcm_swr(
+    GobyAudioCtx *ctx,
+    const AVChannelLayout *in_ch_layout,
+    enum AVSampleFormat in_fmt,
+    int in_sr,
+    int out_channels,
+    int out_sr
+) {
+    if (ctx->pcm_swr_ctx) {
+        swr_free(&ctx->pcm_swr_ctx);
+    }
+    av_channel_layout_uninit(&ctx->pcm_swr_in_ch_layout);
+    ctx->pcm_swr_configured = 0;
+    ctx->pcm_swr_passthrough = 0;
+
+    AVChannelLayout out_ch_layout = {0};
+    av_channel_layout_default(&out_ch_layout, out_channels);
+
+    // Fast path: AC-3/E-AC-3 already decode to AV_SAMPLE_FMT_FLTP; skip swresample
+    // when sample format, rate, and channel layout already match the Web Audio output.
+    if (
+        in_fmt == AV_SAMPLE_FMT_FLTP &&
+        in_sr == out_sr &&
+        av_channel_layout_compare(in_ch_layout, &out_ch_layout) == 0
+    ) {
+        av_channel_layout_uninit(&out_ch_layout);
+        if (av_channel_layout_copy(&ctx->pcm_swr_in_ch_layout, in_ch_layout) < 0) {
+            return -23;
+        }
+        ctx->pcm_swr_in_fmt = in_fmt;
+        ctx->pcm_swr_in_sample_rate = in_sr;
+        ctx->pcm_swr_passthrough = 1;
+        ctx->pcm_swr_configured = 1;
+        return 0;
+    }
+
+    int rc = swr_alloc_set_opts2(
+        &ctx->pcm_swr_ctx,
+        &out_ch_layout,
+        AV_SAMPLE_FMT_FLTP,
+        out_sr,
+        in_ch_layout,
+        in_fmt,
+        in_sr,
+        0,
+        NULL);
+    av_channel_layout_uninit(&out_ch_layout);
+    if (rc < 0 || swr_init(ctx->pcm_swr_ctx) < 0) {
+        if (ctx->pcm_swr_ctx) swr_free(&ctx->pcm_swr_ctx);
+        return -23;
+    }
+    if (av_channel_layout_copy(&ctx->pcm_swr_in_ch_layout, in_ch_layout) < 0) {
+        swr_free(&ctx->pcm_swr_ctx);
+        return -23;
+    }
+    ctx->pcm_swr_in_fmt = in_fmt;
+    ctx->pcm_swr_in_sample_rate = in_sr;
+    ctx->pcm_swr_passthrough = 0;
+    ctx->pcm_swr_configured = 1;
+    return 0;
+}
+
+static int process_decoded_frame_pcm(
+    GobyAudioCtx *ctx,
+    uint32_t default_sample_rate,
+    int out_channels,
+    int out_sr
+) {
+    int in_sr = ctx->dec_frame->sample_rate > 0 ? ctx->dec_frame->sample_rate : (int)default_sample_rate;
+    enum AVSampleFormat in_fmt = (enum AVSampleFormat)ctx->dec_frame->format;
+
+    if (
+        !ctx->pcm_swr_configured ||
+        in_fmt != ctx->pcm_swr_in_fmt ||
+        in_sr != ctx->pcm_swr_in_sample_rate ||
+        av_channel_layout_compare(&ctx->dec_frame->ch_layout, &ctx->pcm_swr_in_ch_layout) != 0
+    ) {
+        if (ctx->pcm_swr_configured && !ctx->pcm_swr_passthrough) {
+            int flerr = flush_pcm_swr_to_fifo(ctx);
+            if (flerr < 0) return flerr;
+        }
+        int serr = configure_pcm_swr(ctx, &ctx->dec_frame->ch_layout, in_fmt, in_sr, out_channels, out_sr);
+        if (serr < 0) return serr;
+    }
+
+    if (ctx->pcm_swr_passthrough) {
+        int nb = ctx->dec_frame->nb_samples;
+        if (nb > 0) {
+            if (av_audio_fifo_realloc(ctx->pcm_fifo, av_audio_fifo_size(ctx->pcm_fifo) + nb) < 0) {
+                return -26;
+            }
+            av_audio_fifo_write(ctx->pcm_fifo, (void **)ctx->dec_frame->data, nb);
+        }
+        return 0;
+    }
+
+    int max_out = swr_get_out_samples(ctx->pcm_swr_ctx, ctx->dec_frame->nb_samples);
+    if (max_out <= 0) return 0;
+    if (ensure_swr_buf(ctx, out_channels, AV_SAMPLE_FMT_FLTP, max_out) < 0) {
+        return -25;
+    }
+    int conv_n = swr_convert(
+        ctx->pcm_swr_ctx,
+        ctx->swr_buf,
+        max_out,
+        (const uint8_t **)ctx->dec_frame->data,
+        ctx->dec_frame->nb_samples);
+    if (conv_n < 0) {
+        return -25;
+    }
+    if (conv_n > 0) {
+        if (av_audio_fifo_realloc(ctx->pcm_fifo, av_audio_fifo_size(ctx->pcm_fifo) + conv_n) < 0) {
+            return -26;
+        }
+        av_audio_fifo_write(ctx->pcm_fifo, (void **)ctx->swr_buf, conv_n);
+    }
+    return 0;
+}
+
+// Decodes one GBRA v1 segment directly to contiguous planar Float32 PCM
+// ([ch0: N floats][ch1: N floats]...) in ctx->pcm_buf, bypassing FLAC encoding
+// and ISO-BMFF muxing completely. Returns 0 on success or negative on error.
+EMSCRIPTEN_KEEPALIVE
+int goby_audio_decode_gbra_pcm(
+    GobyAudioCtx *ctx,
+    const uint8_t *gbra,
+    int gbra_len,
+    int codec_id,
+    int max_channels,
+    int target_sample_rate
+) {
+    if (!ctx) return -1;
+    ctx->pcm_frames = 0;
+    ctx->pcm_channels = 0;
+    ctx->pcm_sample_rate = 0;
+    ctx->pcm_first_pts_ms = 0.0;
+    if (!gbra || gbra_len < GBRA_HEADER_SIZE) return -1;
+    if (gbra[0] != 'G' || gbra[1] != 'B' || gbra[2] != 'R' || gbra[3] != 'A' || gbra[4] != 1) {
+        return -2;
+    }
+
+    int codec_tag = codec_id > 0 ? codec_id : (int)gbra[5];
+    uint16_t src_channels = read_be16(gbra + 6);
+    uint32_t sample_rate = read_be32(gbra + 8);
+    uint32_t timescale = read_be32(gbra + 12);
+    uint64_t base_decode_time = read_be64(gbra + 16);
+    uint32_t pkt_count = read_be32(gbra + 24);
+    uint32_t cfg_len = read_be32(gbra + 28);
+
+    if (sample_rate == 0) sample_rate = 48000;
+    if (timescale == 0) timescale = sample_rate;
+    int ch_cap = max_channels > 0 ? (max_channels > 8 ? 8 : max_channels) : 2;
+    int desired_ch = (src_channels > 0 && (int)src_channels < ch_cap) ? (int)src_channels : ch_cap;
+    int out_sr = target_sample_rate > 0 ? target_sample_rate : (int)sample_rate;
+
+    int pos = GBRA_HEADER_SIZE;
+    if (cfg_len > (uint32_t)(gbra_len - pos)) return -3;
+    const uint8_t *codec_cfg = cfg_len > 0 ? (gbra + pos) : NULL;
+    pos += (int)cfg_len;
+
+    int oerr = open_decoder_if_needed(
+        ctx, codec_tag, src_channels, desired_ch, codec_cfg, cfg_len, 0);
+    if (oerr < 0) return oerr;
+
+    if (
+        !ctx->pcm_fifo ||
+        ctx->pcm_out_channels != desired_ch ||
+        ctx->pcm_out_sample_rate != out_sr
+    ) {
+        reset_pcm_state(ctx);
+        ctx->pcm_fifo = av_audio_fifo_alloc(AV_SAMPLE_FMT_FLTP, desired_ch, 16384);
+        if (!ctx->pcm_fifo) return -24;
+        ctx->pcm_out_channels = desired_ch;
+        ctx->pcm_out_sample_rate = out_sr;
+    } else {
+        av_audio_fifo_reset(ctx->pcm_fifo);
+    }
+
+    double hdr_pts_ms = ((double)base_decode_time * 1000.0) / (double)timescale;
+    if (!ctx->pcm_has_pts) {
+        ctx->pcm_next_sample_pts = (uint64_t)((hdr_pts_ms * (double)out_sr) / 1000.0 + 0.5);
+        ctx->pcm_first_pts_ms = hdr_pts_ms;
+        ctx->pcm_has_pts = 1;
+    } else {
+        double cont_pts_ms = ((double)ctx->pcm_next_sample_pts * 1000.0) / (double)out_sr;
+        double diff_ms = hdr_pts_ms - cont_pts_ms;
+        if (diff_ms > 50.0 || diff_ms < -50.0) {
+            ctx->pcm_next_sample_pts = (uint64_t)((hdr_pts_ms * (double)out_sr) / 1000.0 + 0.5);
+            ctx->pcm_first_pts_ms = hdr_pts_ms;
+        } else {
+            ctx->pcm_first_pts_ms = cont_pts_ms;
+        }
+    }
+
+    for (uint32_t i = 0; i < pkt_count; i++) {
+        if (pos + 8 > gbra_len) return -9;
+        uint32_t pkt_size = read_be32(gbra + pos + 4);
+        pos += 8;
+        if (pkt_size > (uint32_t)(gbra_len - pos)) return -9;
+
+        if (prepare_input_packet(ctx, gbra + pos, pkt_size) < 0) {
+            return -9;
+        }
+        pos += (int)pkt_size;
+
+        if (avcodec_send_packet(ctx->dec_ctx, ctx->in_pkt) < 0) {
+            continue;
+        }
+        while (avcodec_receive_frame(ctx->dec_ctx, ctx->dec_frame) == 0) {
+            int perr = process_decoded_frame_pcm(ctx, sample_rate, desired_ch, out_sr);
+            av_frame_unref(ctx->dec_frame);
+            if (perr < 0) return perr;
+        }
+    }
+
+    int total_frames = av_audio_fifo_size(ctx->pcm_fifo);
+    ctx->pcm_channels = desired_ch;
+    ctx->pcm_sample_rate = out_sr;
+    if (total_frames <= 0) {
+        ctx->pcm_frames = 0;
+        return 0;
+    }
+
+    const int max_floats = MAX_WASM_BUF_BYTES / (int)sizeof(float);
+    if (total_frames > max_floats / desired_ch) {
+        return -30;
+    }
+    int total_floats = total_frames * desired_ch;
+    if (ensure_f32_buf(&ctx->pcm_buf, &ctx->pcm_buf_cap_floats, total_floats) < 0) {
+        return -30;
+    }
+
+    void *planes[8] = {0};
+    for (int c = 0; c < desired_ch; c++) {
+        planes[c] = ctx->pcm_buf + (size_t)c * (size_t)total_frames;
+    }
+    int read_n = av_audio_fifo_read(ctx->pcm_fifo, planes, total_frames);
+    if (read_n < 0) {
+        return -31;
+    }
+    ctx->pcm_frames = read_n;
+    ctx->pcm_next_sample_pts += (uint64_t)read_n;
+    return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+float *goby_audio_pcm_ptr(GobyAudioCtx *ctx) {
+    return (ctx && ctx->pcm_buf && ctx->pcm_frames > 0) ? ctx->pcm_buf : NULL;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int goby_audio_pcm_frames(GobyAudioCtx *ctx) {
+    return ctx ? ctx->pcm_frames : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int goby_audio_pcm_channels(GobyAudioCtx *ctx) {
+    return ctx ? ctx->pcm_channels : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int goby_audio_pcm_sample_rate(GobyAudioCtx *ctx) {
+    return ctx ? ctx->pcm_sample_rate : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+double goby_audio_pcm_first_pts_ms(GobyAudioCtx *ctx) {
+    return ctx ? ctx->pcm_first_pts_ms : 0.0;
 }
