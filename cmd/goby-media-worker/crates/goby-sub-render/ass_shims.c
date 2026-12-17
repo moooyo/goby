@@ -1,6 +1,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +18,217 @@ int goby_ass_has_libass(void) {
 #else
     return 0;
 #endif
+}
+
+enum goby_ass_bom_state {
+    GOBY_ASS_BOM_0 = 0,
+    GOBY_ASS_BOM_EF,
+    GOBY_ASS_BOM_EF_BB,
+    GOBY_ASS_BOM_FF,
+    GOBY_ASS_BOM_FE,
+    GOBY_ASS_BOM_DONE
+};
+
+enum goby_ass_line_state {
+    GOBY_ASS_LINE_START = 0,
+    GOBY_ASS_LINE_MATCH,
+    GOBY_ASS_LINE_MATCHED_TRAIL,
+    GOBY_ASS_LINE_SKIP
+};
+
+struct goby_ass_font_scan {
+    enum goby_ass_bom_state bom_state;
+    enum goby_ass_line_state line_state;
+    size_t match_pos;
+    int found;
+};
+
+static inline uint8_t goby_ass_ascii_lower(uint8_t b) {
+    return (b >= (uint8_t)'A' && b <= (uint8_t)'Z') ? (uint8_t)(b + ('a' - 'A')) : b;
+}
+
+static inline int goby_ass_is_hspace(uint8_t b) {
+    return b == (uint8_t)' ' || b == (uint8_t)'\t' || b == (uint8_t)'\v' || b == (uint8_t)'\f';
+}
+
+static void goby_ass_font_scan_init(struct goby_ass_font_scan *s) {
+    s->bom_state = GOBY_ASS_BOM_0;
+    s->line_state = GOBY_ASS_LINE_START;
+    s->match_pos = 0;
+    s->found = 0;
+}
+
+static int goby_ass_font_scan_feed(
+    struct goby_ass_font_scan *s,
+    const uint8_t *buf,
+    size_t len
+) {
+    static const uint8_t target[7] = { '[', 'f', 'o', 'n', 't', 's', ']' };
+
+    if (s->found) {
+        return 1;
+    }
+
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = buf[i];
+
+        if (s->bom_state != GOBY_ASS_BOM_DONE) {
+            switch (s->bom_state) {
+            case GOBY_ASS_BOM_0:
+                if (b == 0xEFu) {
+                    s->bom_state = GOBY_ASS_BOM_EF;
+                    continue;
+                }
+                if (b == 0xFFu) {
+                    s->bom_state = GOBY_ASS_BOM_FF;
+                    continue;
+                }
+                if (b == 0xFEu) {
+                    s->bom_state = GOBY_ASS_BOM_FE;
+                    continue;
+                }
+                if (b == 0x00u) {
+                    /* Leading NUL indicates UTF-16BE / UTF-32BE or binary input; fail safe. */
+                    s->found = 1;
+                    return 1;
+                }
+                s->bom_state = GOBY_ASS_BOM_DONE;
+                break;
+            case GOBY_ASS_BOM_EF:
+                if (b == 0xBBu) {
+                    s->bom_state = GOBY_ASS_BOM_EF_BB;
+                } else {
+                    s->bom_state = GOBY_ASS_BOM_DONE;
+                    s->line_state = (b == (uint8_t)'\r' || b == (uint8_t)'\n')
+                        ? GOBY_ASS_LINE_START
+                        : GOBY_ASS_LINE_SKIP;
+                }
+                continue;
+            case GOBY_ASS_BOM_EF_BB:
+                s->bom_state = GOBY_ASS_BOM_DONE;
+                if (b == 0xBFu || b == (uint8_t)'\r' || b == (uint8_t)'\n') {
+                    /* Valid UTF-8 BOM consumed, or newline after partial sequence. */
+                    s->line_state = GOBY_ASS_LINE_START;
+                } else {
+                    s->line_state = GOBY_ASS_LINE_SKIP;
+                }
+                continue;
+            case GOBY_ASS_BOM_FF:
+                if (b == 0xFEu) {
+                    /* UTF-16LE / UTF-32LE BOM; fail safe so libass can recode and extract fonts. */
+                    s->found = 1;
+                    return 1;
+                }
+                s->bom_state = GOBY_ASS_BOM_DONE;
+                s->line_state = (b == (uint8_t)'\r' || b == (uint8_t)'\n')
+                    ? GOBY_ASS_LINE_START
+                    : GOBY_ASS_LINE_SKIP;
+                continue;
+            case GOBY_ASS_BOM_FE:
+                if (b == 0xFFu) {
+                    /* UTF-16BE BOM; fail safe so libass can recode and extract fonts. */
+                    s->found = 1;
+                    return 1;
+                }
+                s->bom_state = GOBY_ASS_BOM_DONE;
+                s->line_state = (b == (uint8_t)'\r' || b == (uint8_t)'\n')
+                    ? GOBY_ASS_LINE_START
+                    : GOBY_ASS_LINE_SKIP;
+                continue;
+            case GOBY_ASS_BOM_DONE:
+                break;
+            }
+        }
+
+        switch (s->line_state) {
+        case GOBY_ASS_LINE_START:
+            if (b == (uint8_t)'\r' || b == (uint8_t)'\n' || goby_ass_is_hspace(b)) {
+                break;
+            }
+            if (b == target[0]) {
+                s->line_state = GOBY_ASS_LINE_MATCH;
+                s->match_pos = 1;
+            } else {
+                s->line_state = GOBY_ASS_LINE_SKIP;
+            }
+            break;
+        case GOBY_ASS_LINE_MATCH:
+            if (b == (uint8_t)'\r' || b == (uint8_t)'\n') {
+                s->line_state = GOBY_ASS_LINE_START;
+            } else if (goby_ass_ascii_lower(b) == target[s->match_pos]) {
+                s->match_pos++;
+                if (s->match_pos == sizeof(target)) {
+                    s->line_state = GOBY_ASS_LINE_MATCHED_TRAIL;
+                }
+            } else {
+                s->line_state = GOBY_ASS_LINE_SKIP;
+            }
+            break;
+        case GOBY_ASS_LINE_MATCHED_TRAIL:
+            if (b == (uint8_t)'\r' || b == (uint8_t)'\n') {
+                s->found = 1;
+                return 1;
+            }
+            if (!goby_ass_is_hspace(b)) {
+                s->line_state = GOBY_ASS_LINE_SKIP;
+            }
+            break;
+        case GOBY_ASS_LINE_SKIP:
+            if (b == (uint8_t)'\r' || b == (uint8_t)'\n') {
+                s->line_state = GOBY_ASS_LINE_START;
+            }
+            break;
+        }
+    }
+
+    return 0;
+}
+
+static int goby_ass_font_scan_finish(const struct goby_ass_font_scan *s) {
+    return (s->found || s->line_state == GOBY_ASS_LINE_MATCHED_TRAIL) ? 1 : 0;
+}
+
+int goby_ass_buf_has_embedded_fonts(const char *data, size_t len) {
+    if (!data || len == 0) {
+        return 0;
+    }
+    struct goby_ass_font_scan scan;
+    goby_ass_font_scan_init(&scan);
+    if (goby_ass_font_scan_feed(&scan, (const uint8_t *)data, len)) {
+        return 1;
+    }
+    return goby_ass_font_scan_finish(&scan);
+}
+
+int goby_ass_file_has_embedded_fonts(const char *sub_path) {
+    if (!sub_path || sub_path[0] == '\0') {
+        return 1;
+    }
+    FILE *fp = fopen(sub_path, "rb");
+    if (!fp) {
+        return 1;
+    }
+    struct goby_ass_font_scan scan;
+    goby_ass_font_scan_init(&scan);
+    uint8_t buf[8192];
+    for (;;) {
+        size_t n = fread(buf, 1, sizeof(buf), fp);
+        if (n > 0) {
+            if (goby_ass_font_scan_feed(&scan, buf, n)) {
+                fclose(fp);
+                return 1;
+            }
+        }
+        if (n < sizeof(buf)) {
+            if (ferror(fp)) {
+                fclose(fp);
+                return 1;
+            }
+            break;
+        }
+    }
+    fclose(fp);
+    return goby_ass_font_scan_finish(&scan);
 }
 
 #if defined(GOBY_SUB_HAVE_LIBASS) && GOBY_SUB_HAVE_LIBASS
@@ -78,9 +290,12 @@ static int goby_ass_checkout_warm(
 }
 
 /*
- * Returns ownership of (lib, renderer, fonts_dir) to a free warm cache slot.
+ * Returns ownership of a poolable (lib, renderer, fonts_dir) tuple to a free
+ * warm cache slot. Pooled libraries are strictly created with
+ * ass_set_extract_fonts(lib, 0), so lib->fontdata remains permanently empty
+ * and ass_clear_fonts() is never called while renderer is alive.
  * Returns 1 if cached (caller must NOT free them), or 0 if all slots are
- * occupied (caller must destroy renderer/lib and free fonts_dir).
+ * occupied (caller must destroy renderer then lib and free fonts_dir).
  */
 static int goby_ass_return_warm(
     ASS_Library *lib,
@@ -90,9 +305,6 @@ static int goby_ass_return_warm(
     if (!lib || !renderer || !fonts_dir) {
         return 0;
     }
-    /* Drop any embedded track fonts extracted into ASS_Library while keeping
-     * ASS_Renderer's Fontconfig provider warm across tracks. */
-    ass_clear_fonts(lib);
 
     pthread_mutex_lock(&goby_ass_cache_mu);
     for (int i = 0; i < GOBY_ASS_WARM_SLOTS; i++) {
@@ -117,6 +329,7 @@ struct goby_ass_ctx {
     int frame_w;
     int frame_h;
     int has_rendered;
+    int poolable;
     struct goby_ass_glyph_rect *rects;
     int num_rects;
     int cap_rects;
@@ -125,7 +338,8 @@ struct goby_ass_ctx {
 static struct goby_ass_ctx *goby_ass_init_common(
     const char *fonts_dir,
     int frame_w,
-    int frame_h
+    int frame_h,
+    int extract_fonts
 ) {
     if (frame_w <= 0 || frame_h <= 0) {
         return NULL;
@@ -140,8 +354,9 @@ static struct goby_ass_ctx *goby_ass_init_common(
         free(c);
         return NULL;
     }
+    c->poolable = extract_fonts ? 0 : 1;
 
-    if (goby_ass_checkout_warm(norm_dir, &c->lib, &c->renderer)) {
+    if (c->poolable && goby_ass_checkout_warm(norm_dir, &c->lib, &c->renderer)) {
         ass_set_frame_size(c->renderer, frame_w, frame_h);
         ass_set_storage_size(c->renderer, frame_w, frame_h);
         c->frame_w = frame_w;
@@ -156,7 +371,7 @@ static struct goby_ass_ctx *goby_ass_init_common(
         return NULL;
     }
     ass_set_message_cb(c->lib, goby_ass_silent_msg_cb, NULL);
-    ass_set_extract_fonts(c->lib, 1);
+    ass_set_extract_fonts(c->lib, extract_fonts ? 1 : 0);
     if (norm_dir[0] != '\0') {
         ass_set_fonts_dir(c->lib, norm_dir);
     }
@@ -197,7 +412,10 @@ struct goby_ass_ctx *goby_ass_create_from_file(
     if (!sub_path || sub_path[0] == '\0') {
         return NULL;
     }
-    struct goby_ass_ctx *c = goby_ass_init_common(fonts_dir, frame_w, frame_h);
+    int has_embedded_fonts = goby_ass_file_has_embedded_fonts(sub_path);
+    struct goby_ass_ctx *c = goby_ass_init_common(
+        fonts_dir, frame_w, frame_h, has_embedded_fonts
+    );
     if (!c) {
         return NULL;
     }
@@ -227,7 +445,10 @@ struct goby_ass_ctx *goby_ass_create_from_memory(
     if (!data || len == 0) {
         return NULL;
     }
-    struct goby_ass_ctx *c = goby_ass_init_common(fonts_dir, frame_w, frame_h);
+    int has_embedded_fonts = goby_ass_buf_has_embedded_fonts((const char *)data, len);
+    struct goby_ass_ctx *c = goby_ass_init_common(
+        fonts_dir, frame_w, frame_h, has_embedded_fonts
+    );
     if (!c) {
         return NULL;
     }
@@ -258,7 +479,9 @@ void goby_ass_destroy(struct goby_ass_ctx **ctx) {
         ass_free_track(c->track);
         c->track = NULL;
     }
-    if (!goby_ass_return_warm(c->lib, c->renderer, c->fonts_dir)) {
+    if (!c->poolable || !goby_ass_return_warm(c->lib, c->renderer, c->fonts_dir)) {
+        /* Tear down strictly in order: track -> renderer -> library so FreeType
+         * FT_Face handles inside renderer are freed before lib->fontdata. */
         if (c->renderer) {
             ass_renderer_done(c->renderer);
         }
