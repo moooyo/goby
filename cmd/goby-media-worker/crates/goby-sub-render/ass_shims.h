@@ -24,6 +24,21 @@ int goby_ass_has_libass(void);
  */
 uint64_t goby_ass_warm_cache_hits(void);
 
+/*
+ * Scans an in-memory ASS/SSA buffer line-by-line (skipping an optional UTF-8
+ * BOM and leading ASCII whitespace) for a case-insensitive `[Fonts]` section
+ * header. Returns 1 if an embedded fonts section (or non-UTF-8 Unicode BOM) is
+ * detected, or 0 otherwise.
+ */
+int goby_ass_buf_has_embedded_fonts(const char *data, size_t len);
+
+/*
+ * Scans an ASS/SSA file on disk for an embedded `[Fonts]` section header.
+ * Returns 1 if an embedded fonts section is detected or if the file cannot be
+ * opened/read cleanly (conservative fallback), or 0 otherwise.
+ */
+int goby_ass_file_has_embedded_fonts(const char *sub_path);
+
 struct goby_ass_ctx *goby_ass_create_from_file(
     const char *sub_path,
     const char *fonts_dir,

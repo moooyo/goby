@@ -256,6 +256,12 @@ impl Drop for AssOverlayRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    // Serialize libass warm-pool tests so process-wide warm_cache_hits()
+    // assertions are deterministic under parallel `cargo test` execution.
+    static LIBASS_TEST_MU: Mutex<()> = Mutex::new(());
 
     const SAMPLE_ASS: &str = "\
 [Script Info]
@@ -274,6 +280,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,HELLO GOBY
 
     #[test]
     fn cpu_libass_renders_onto_yuv420p_frame_and_emits_glyphs() {
+        let _lock = LIBASS_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
         if !has_libass() {
             return;
         }
@@ -377,8 +384,203 @@ Dialogue: 0,0:00:00.20,0:00:02.50,Alt,,0,0,0,,WARM CACHE TEST
         }
     }
 
+    fn ass_uuencode(data: &[u8]) -> String {
+        let mut out = String::with_capacity((data.len() * 4) / 3 + data.len() / 50 + 16);
+        let mut col = 0usize;
+        let push_ch = |ch: u8, out: &mut String, col: &mut usize| {
+            out.push(ch as char);
+            *col += 1;
+            if *col == 80 {
+                out.push('\n');
+                *col = 0;
+            }
+        };
+        let mut chunks = data.chunks_exact(3);
+        for chunk in &mut chunks {
+            let b0 = chunk[0];
+            let b1 = chunk[1];
+            let b2 = chunk[2];
+            push_ch(((b0 >> 2) & 0x3F) + 33, &mut out, &mut col);
+            push_ch(
+                (((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)) + 33,
+                &mut out,
+                &mut col,
+            );
+            push_ch(
+                (((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03)) + 33,
+                &mut out,
+                &mut col,
+            );
+            push_ch((b2 & 0x3F) + 33, &mut out, &mut col);
+        }
+        match chunks.remainder() {
+            [b0] => {
+                push_ch(((b0 >> 2) & 0x3F) + 33, &mut out, &mut col);
+                push_ch(((b0 & 0x03) << 4) + 33, &mut out, &mut col);
+            }
+            [b0, b1] => {
+                push_ch(((b0 >> 2) & 0x3F) + 33, &mut out, &mut col);
+                push_ch(
+                    (((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)) + 33,
+                    &mut out,
+                    &mut col,
+                );
+                push_ch(((b1 & 0x0F) << 2) + 33, &mut out, &mut col);
+            }
+            _ => {}
+        }
+        if col != 0 {
+            out.push('\n');
+        }
+        out
+    }
+
+    fn find_system_font_bytes() -> Option<Vec<u8>> {
+        fn walk(dir: &Path, depth: usize, visited: &mut usize, best: &mut Option<(u64, PathBuf)>) {
+            if depth == 0 || *visited >= 256 {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                if *visited >= 256 {
+                    break;
+                }
+                *visited += 1;
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, depth - 1, visited, best);
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if !matches!(ext.as_deref(), Some("ttf") | Some("otf")) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let size = meta.len();
+                if size == 0 || size > 2 * 1024 * 1024 {
+                    continue;
+                }
+                let replace = match best {
+                    None => true,
+                    Some((best_size, _)) => size < *best_size,
+                };
+                if replace {
+                    *best = Some((size, path));
+                }
+            }
+        }
+
+        let mut best: Option<(u64, PathBuf)> = None;
+        let mut visited = 0usize;
+        for root in [
+            "/usr/share/fonts",
+            "/usr/local/share/fonts",
+            "/System/Library/Fonts",
+        ] {
+            walk(Path::new(root), 4, &mut visited, &mut best);
+        }
+        best.and_then(|(_, path)| std::fs::read(path).ok())
+    }
+
+    fn build_ass_with_embedded_fonts(bom: bool, header_line: &str, font_bytes: &[u8]) -> Vec<u8> {
+        let encoded = ass_uuencode(font_bytes);
+        let mut out = Vec::with_capacity(encoded.len() + 1024);
+        if bom {
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        }
+        let script = format!(
+            "[Script Info]\r\n\
+             ScriptType: v4.00+\r\n\
+             PlayResX: 320\r\n\
+             PlayResY: 180\r\n\
+             \r\n\
+             [V4+ Styles]\r\n\
+             Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\r\n\
+             Style: Default,Sans,28,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1\r\n\
+             \r\n\
+             {header_line}\
+             fontname: GobyTestEmbedded_0.ttf\r\n\
+             {encoded}\r\n\
+             [Events]\r\n\
+             Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n\
+             Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,EMBEDDED FONT TEST\r\n"
+        );
+        out.extend_from_slice(script.as_bytes());
+        out
+    }
+
+    #[test]
+    fn buf_and_file_embedded_fonts_scanner_handles_edge_cases() {
+        let scan_buf = |bytes: &[u8]| unsafe {
+            ffi::goby_ass_buf_has_embedded_fonts(
+                bytes.as_ptr() as *const std::ffi::c_char,
+                bytes.len(),
+            ) != 0
+        };
+
+        assert!(!scan_buf(b""));
+        assert!(!scan_buf(SAMPLE_ASS.as_bytes()));
+        assert!(!scan_buf(
+            b"[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,[Fonts]\n"
+        ));
+        assert!(!scan_buf(b"[Fonts]extra\n"));
+        assert!(!scan_buf(b"[Fonts2]\n"));
+
+        assert!(scan_buf(b"[Fonts]\nfontname: test.ttf\n"));
+        assert!(scan_buf(b"\xEF\xBB\xBF   \t[fOnTs]  \r\n"));
+        assert!(scan_buf(b"[Script Info]\r[FONTS]\rfontname: a.ttf\r"));
+        assert!(scan_buf(b"[Script Info]\n[Fonts]"));
+        assert!(scan_buf(b"[Script Info]\n  [fonts]  \t"));
+        assert!(scan_buf(b"\xFF\xFE[\x00F\x00o\x00n\x00t\x00s\x00]\x00"));
+        assert!(scan_buf(b"\xFE\xFF\x00[\x00F\x00o\x00n\x00t\x00s\x00]"));
+
+        // Nonexistent file must conservatively report embedded fonts.
+        let missing = CString::new("/nonexistent/goby_ass_scanner_missing.ass").unwrap();
+        assert_ne!(
+            unsafe { ffi::goby_ass_file_has_embedded_fonts(missing.as_ptr()) },
+            0
+        );
+
+        // File spanning the 8192-byte chunk boundary right inside `[fOnTs]`.
+        let base_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let clean_path = base_dir.join(format!("goby_ass_scan_clean_{}.ass", pid));
+        let split_path = base_dir.join(format!("goby_ass_scan_split_{}.ass", pid));
+
+        std::fs::write(&clean_path, SAMPLE_ASS.as_bytes()).expect("write clean ass");
+        let c_clean = CString::new(clean_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { ffi::goby_ass_file_has_embedded_fonts(c_clean.as_ptr()) },
+            0
+        );
+
+        let mut split_bytes = Vec::with_capacity(9000);
+        split_bytes.extend_from_slice(b"\xEF\xBB\xBF[Script Info]\n;");
+        while split_bytes.len() < 8189 {
+            split_bytes.push(b'x');
+        }
+        split_bytes.extend_from_slice(b"\n[fOnTs]\r\nfontname: split.ttf\r\n");
+        std::fs::write(&split_path, &split_bytes).expect("write split ass");
+        let c_split = CString::new(split_path.to_str().unwrap()).unwrap();
+        assert_ne!(
+            unsafe { ffi::goby_ass_file_has_embedded_fonts(c_split.as_ptr()) },
+            0
+        );
+
+        let _ = std::fs::remove_file(&clean_path);
+        let _ = std::fs::remove_file(&split_path);
+    }
+
     #[test]
     fn warm_ass_library_reuses_renderer_across_tracks_resolutions_and_concurrency() {
+        let _lock = LIBASS_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
         if !has_libass() {
             return;
         }
@@ -425,5 +627,118 @@ Dialogue: 0,0:00:00.20,0:00:02.50,Alt,,0,0,0,,WARM CACHE TEST
         assert_crisp_glyphs(r3.render_glyphs(1500, 480, 270).unwrap(), "concurrent r3 resized");
         drop(r3);
         drop(r4);
+    }
+
+    #[test]
+    fn embedded_fonts_ass_bypasses_warm_pool_without_uaf_or_cross_session_leak() {
+        let _lock = LIBASS_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
+        if !has_libass() {
+            return;
+        }
+
+        // Hold two live poolable renderers to drain any pre-existing warm slots
+        // for fonts_dir = "" so the warm pool is deterministically empty.
+        let _guard1 = AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), "", 320, 180)
+            .expect("drain warm slot 1");
+        let _guard2 = AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), "", 320, 180)
+            .expect("drain warm slot 2");
+
+        let font_bytes =
+            find_system_font_bytes().unwrap_or_else(|| b"GOBY_SYNTHETIC_FONT".to_vec());
+        let embedded_mem_ass = build_ass_with_embedded_fonts(false, "[Fonts]\r\n", &font_bytes);
+        let embedded_file_ass =
+            build_ass_with_embedded_fonts(true, "  \t[fOnTs]  \r\n", &font_bytes);
+
+        let hits_start = warm_cache_hits();
+
+        // Track 1 (with [Fonts]) must allocate a dedicated non-pooled context,
+        // render cleanly, and tear down track -> renderer -> library without
+        // returning anything to the warm pool.
+        {
+            let mut t1 = AssOverlayRenderer::from_memory(&embedded_mem_ass, "", 320, 180)
+                .expect("open track 1 with embedded [Fonts]");
+            assert_eq!(
+                warm_cache_hits(),
+                hits_start,
+                "track with [Fonts] must not check out from warm pool"
+            );
+            assert_crisp_glyphs(
+                t1.render_glyphs(1500, 320, 180).unwrap(),
+                "track1 embedded [Fonts]",
+            );
+        }
+
+        // Track 2 (without [Fonts], same fonts_dir) must miss because Track 1
+        // did not contaminate or populate any warm slot; dropping Track 2
+        // populates a clean extract_fonts=0 warm slot.
+        {
+            let mut t2 = AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), "", 320, 180)
+                .expect("open track 2 without [Fonts]");
+            assert_eq!(
+                warm_cache_hits(),
+                hits_start,
+                "track 1 with [Fonts] must not have populated the warm pool"
+            );
+            assert_crisp_glyphs(
+                t2.render_glyphs(1500, 320, 180).unwrap(),
+                "track2 clean cold",
+            );
+        }
+
+        // Track 3 (without [Fonts], same fonts_dir) must hit the clean warm slot
+        // populated by Track 2 and render without UAF.
+        {
+            let mut t3 = AssOverlayRenderer::from_memory(SAMPLE_ASS_ALT.as_bytes(), "", 640, 360)
+                .expect("open track 3 without [Fonts]");
+            assert_eq!(
+                warm_cache_hits(),
+                hits_start + 1,
+                "track 3 without [Fonts] must reuse clean warm slot"
+            );
+            assert_crisp_glyphs(
+                t3.render_glyphs(1000, 640, 360).unwrap(),
+                "track3 clean warm hit",
+            );
+        }
+
+        // Track 4 via from_path (temp file with UTF-8 BOM + mixed-case [fOnTs])
+        // must bypass the now-populated warm slot and not contaminate it.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "goby_ass_embedded_fonts_{}.ass",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &embedded_file_ass).expect("write temp embedded [fOnTs] ass");
+
+        let hits_before_file = warm_cache_hits();
+        {
+            let mut t4 = AssOverlayRenderer::from_path(tmp_path.to_str().unwrap(), "", 320, 180)
+                .expect("open temp .ass file with BOM and [fOnTs]");
+            assert_eq!(
+                warm_cache_hits(),
+                hits_before_file,
+                "file track with BOM + [fOnTs] must bypass populated warm pool"
+            );
+            assert_crisp_glyphs(
+                t4.render_glyphs(1500, 320, 180).unwrap(),
+                "track4 file BOM + [fOnTs]",
+            );
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // Track 5 (without [Fonts]) must still cleanly hit the warm slot left
+        // untouched by Track 4.
+        {
+            let mut t5 = AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), "", 320, 180)
+                .expect("open track 5 without [Fonts]");
+            assert_eq!(
+                warm_cache_hits(),
+                hits_before_file + 1,
+                "warm slot must remain reusable after [fOnTs] file track teardown"
+            );
+            assert_crisp_glyphs(
+                t5.render_glyphs(1500, 320, 180).unwrap(),
+                "track5 clean warm hit after file track",
+            );
+        }
     }
 }
