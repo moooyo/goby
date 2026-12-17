@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -49,6 +51,10 @@ func TestPG17RealEncodedSegmentTail(t *testing.T) {
 	mediaRoot, samplesDir := t.TempDir(), t.TempDir()
 
 	const videoFrames = 197
+	pulsePath := filepath.Join(samplesDir, "tail-pulse.s16le")
+	if err := os.WriteFile(pulsePath, encodedTailPulseFixture(), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	// The video ends after five frames past 8s; the PCM stream makes the
 	// container end exactly 1ms below, or at, the grid's 250ms threshold.
 	const videoEnd = videoFrames * time.Second / 24
@@ -68,8 +74,8 @@ func TestPG17RealEncodedSegmentTail(t *testing.T) {
 			path := filepath.Join(mediaRoot, title+" (2026).mov")
 			runEncodedTailTool(t, ctx, ffmpeg, "-nostdin", "-v", "error",
 				"-f", "lavfi", "-i", source+"=size=192x128:rate=24:duration=9",
-				"-f", "lavfi", "-i", "sine=frequency=560:sample_rate=48000:duration=9",
-				"-vf", fmt.Sprintf("trim=end_frame=%d", videoFrames), "-af", fmt.Sprintf("atrim=end_sample=%d", endMS*48),
+				"-f", "s16le", "-ar", "48000", "-ac", "1", "-i", pulsePath,
+				"-vf", fmt.Sprintf("trim=end_frame=%d", videoFrames), "-af", fmt.Sprintf("atrim=end_sample=%d", endMS*encodedTailSampleRate/1000),
 				"-c:v", "mpeg4", "-threads:v", "1", "-g", "48", "-c:a", "pcm_s16le", path)
 			cases = append(cases, tailCase{title: title, endMS: endMS, seek: mode == "Seek"})
 		}
@@ -211,26 +217,104 @@ func TestPG17RealEncodedSegmentTail(t *testing.T) {
 						t.Fatal(err)
 					}
 					end, frames := encodedTailEnd(t, ctx, ffprobe, file, lane.codec)
-					runEncodedTailTool(t, ctx, ffmpeg, "-nostdin", "-v", "error", "-xerror", "-i", file, "-f", "null", "-")
 					t.Logf("HLS durations %v; %s decodes %d frames through %s", durations, lane.codec, frames, end)
 					if lane.codec == "h264" {
+						runEncodedTailTool(t, ctx, ffmpeg, "-nostdin", "-v", "error", "-xerror", "-i", file, "-f", "null", "-")
 						wantFrames := videoFrames - index*4*24
 						if frames != wantFrames || end < videoEnd-time.Millisecond || end > videoEnd+time.Millisecond {
 							t.Errorf("encoded video has %d frames ending at %s, want %d frames ending at source video end %s", frames, end, wantFrames, videoEnd)
 						}
 					} else {
 						wantEnd := time.Duration(tc.endMS) * time.Millisecond
-						const aacFrame = 1024 * time.Second / 48000
+						const aacFrame = 1024 * time.Second / encodedTailSampleRate
 						// The worker timestamps AAC priming inside the output timeline.
 						// Preserve source coverage, allowing one frame of priming and
 						// millisecond rounding rather than dropping the final packet.
 						if end < wantEnd-time.Millisecond || end > wantEnd+aacFrame+time.Millisecond {
 							t.Errorf("encoded AAC ends at %s, want source coverage through %s with at most one frame of priming", end, wantEnd)
 						}
+						pcm := runEncodedTailTool(t, ctx, ffmpeg, "-nostdin", "-v", "error", "-xerror", "-i", file,
+							"-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1")
+						assertEncodedTailPulse(t, pcm)
 					}
 				})
 			}
 		})
+	}
+}
+
+const (
+	encodedTailSampleRate     = 48000
+	encodedTailPulseFrequency = 3550
+	encodedTailMinAmplitude   = 0.25
+)
+
+func encodedTailPulseFixture() []byte {
+	// Put the only audible signal after the last source video frame, but
+	// entirely before the end of both audio fixtures. Keep each file's
+	// duration independent of the pulse (the caller trims the silent PCM).
+	const start = 8221 * encodedTailSampleRate / 1000
+	const length = 23 * encodedTailSampleRate / 1000
+	pcm := make([]byte, 2*9*encodedTailSampleRate)
+	for i := range length {
+		gain := min(1.0, float64(min(i, length-1-i))/90)
+		tone := math.Sin(2 * math.Pi * encodedTailPulseFrequency * float64(i) / encodedTailSampleRate)
+		binary.LittleEndian.PutUint16(pcm[2*(start+i):], uint16(int16(math.Round(12000*gain*tone))))
+	}
+	return pcm
+}
+
+func assertEncodedTailPulse(t *testing.T, pcm []byte) {
+	t.Helper()
+	if len(pcm)%4 != 0 {
+		t.Fatalf("FFmpeg returned %d bytes, not complete float PCM samples", len(pcm))
+	}
+	peak := encodedTailPulseAmplitude(pcm)
+	t.Logf("decoded AAC tail pulse at %d Hz: amplitude %.3f", encodedTailPulseFrequency, peak)
+	if peak < encodedTailMinAmplitude {
+		t.Errorf("decoded AAC lost the %d Hz tail pulse (amplitude %.3f < %.2f)", encodedTailPulseFrequency, peak, encodedTailMinAmplitude)
+	}
+}
+
+func encodedTailPulseAmplitude(pcm []byte) float64 {
+	// Search relative to the end of the decoded fragment so that AAC priming
+	// and final packet padding do not make a surviving pulse fail by a few ms.
+	const span = 85 * encodedTailSampleRate / 1000
+	const width = 16 * encodedTailSampleRate / 1000
+	const step = 2 * encodedTailSampleRate / 1000
+	n := len(pcm) / 4
+	var peak float64
+	for start := max(0, n-span); start+width <= n; start += step {
+		var real, imag float64
+		for i := range width {
+			v := float64(math.Float32frombits(binary.LittleEndian.Uint32(pcm[(start+i)*4:])))
+			sin, cos := math.Sincos(2 * math.Pi * encodedTailPulseFrequency * float64(i) / encodedTailSampleRate)
+			real += v * cos
+			imag += v * sin
+		}
+		peak = max(peak, 2*math.Hypot(real, imag)/width)
+	}
+	return peak
+}
+
+func TestEncodedTailPulseRejectsSilencedTail(t *testing.T) {
+	// Preserve the PCM length while removing the end of the signal; this is
+	// intentionally not a duration regression.
+	const start = 8200 * encodedTailSampleRate / 1000
+	const end = 8275 * encodedTailSampleRate / 1000
+	const cut = 8227 * encodedTailSampleRate / 1000
+	fixture := encodedTailPulseFixture()
+	pcm := make([]byte, 4*(end-start))
+	for i := start; i < end; i++ {
+		v := float32(int16(binary.LittleEndian.Uint16(fixture[i*2:]))) / 32768
+		binary.LittleEndian.PutUint32(pcm[(i-start)*4:], math.Float32bits(v))
+	}
+	if got := encodedTailPulseAmplitude(pcm); got < encodedTailMinAmplitude {
+		t.Fatalf("intact fixture amplitude %.3f, want >= %.2f", got, encodedTailMinAmplitude)
+	}
+	clear(pcm[(cut-start)*4:])
+	if got := encodedTailPulseAmplitude(pcm); got >= encodedTailMinAmplitude {
+		t.Fatalf("partially silenced fixture amplitude %.3f, want < %.2f", got, encodedTailMinAmplitude)
 	}
 }
 
