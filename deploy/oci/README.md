@@ -50,17 +50,17 @@ For zero-copy timeline-semaphore encoding directly from `libplacebo` into FFmpeg
 
 ## Backup and Restore
 
-All authoritative state lives in PostgreSQL 17 (`goby-pgdata`, including user-uploaded artwork and curated subtitles in `custom_blobs`). All local derivative caches share a single rebuildable volume (`goby-cache` mounted at `/var/cache/goby` with `blobs/`, `segcache/`, and `gpu/`), and catalog search runs entirely in-process with zero on-disk index.
+PostgreSQL 17 (`goby-pgdata`) holds catalog records, playback state, uploaded artwork, and curated subtitles. In Compose, scraped and sidecar image originals live in the `goby-artwork` volume at `/var/lib/goby/artwork`. Back up that volume alongside the database: the catalog references those exact bytes. With `GOBY_ARTWORK_DIR` unset outside Compose (or explicitly empty in Compose), imported images also go to PostgreSQL. Do not put an artwork directory inside the disposable cache.
 
-Set an explicit >=32-byte `GOBY_TICKET_SECRET` in `deploy/oci/.env` so the `goby` container is 100% stateless and `goby-pgdata` is the sole volume requiring backup. When `GOBY_TICKET_SECRET` is omitted, `GOBY_AUTO_SECRETS=true` stores an auto-generated secret at `/var/cache/goby/blobs/.goby-secrets.json` (wiping `goby-cache` simply rotates signing keys and requires active playback sessions to re-negotiate).
+Stop Goby while capturing or restoring the database and artwork together. Preserve `GOBY_TICKET_SECRET` or the auto-generated `/var/cache/goby/blobs/.goby-secrets.json` separately. The rest of `goby-cache` is rebuildable.
 
 ```bash
-# Backup (or configure pgBackRest for continuous WAL archiving)
+# Backup: stop Goby and snapshot goby-artwork before restarting it.
+docker compose -f deploy/oci/compose.yaml stop goby
 docker compose -f deploy/oci/compose.yaml exec -T postgres \
   pg_dump -U goby -Fc goby > goby-backup.dump
 
-# Restore
-docker compose -f deploy/oci/compose.yaml stop goby
+# Restore: with Goby stopped, also restore the matching artwork snapshot.
 docker compose -f deploy/oci/compose.yaml exec -T postgres \
   pg_restore -U goby -d goby --clean --if-exists < goby-backup.dump
 docker compose -f deploy/oci/compose.yaml up -d goby

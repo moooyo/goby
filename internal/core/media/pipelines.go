@@ -18,6 +18,7 @@ type PipelinesConfig struct {
 	Logger         *slog.Logger
 	Blobs          blob.Store
 	BGPool         *gpupool.Pool
+	RangeProxy     *LoopbackRangeProxy
 	Prober         ingest.Prober
 	ProbeRepo      ingest.AssetProbeRepository
 	TargetResolver LibraryTargetResolver
@@ -57,6 +58,7 @@ func BuildPipelines(cfg PipelinesConfig) Pipelines {
 			Logger:          cfg.Logger,
 			Blobs:           cfg.Blobs,
 			BGPool:          cfg.BGPool,
+			RangeProxy:      cfg.RangeProxy,
 			Prober:          cfg.Prober,
 			ProbeRepo:       cfg.ProbeRepo,
 			TargetResolver:  cfg.TargetResolver,
@@ -71,6 +73,7 @@ func BuildPipelines(cfg PipelinesConfig) Pipelines {
 		Subtitles: NewSubtitlePipeline(SubtitlePipelineConfig{
 			Blobs:           cfg.Blobs,
 			BGPool:          cfg.BGPool,
+			RangeProxy:      cfg.RangeProxy,
 			AttachmentStore: attStore,
 			Logger:          cfg.Logger,
 		}),

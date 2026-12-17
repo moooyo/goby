@@ -101,24 +101,20 @@ func (s *Service) prefetchNextRemuxSegment(
 	r *http.Request,
 	backend storage.Backend,
 	asset AssetMeta,
-	cached *cachedMediaIndex,
-	physicalIdx, segIndex, segCount int,
-	isSeekAlias bool,
+	p remuxStreamParams,
 ) {
-	if backend == nil || isLocalPOSIXBackend(backend) {
+	if !p.key.Timeline.Natural || backend == nil || isLocalPOSIXBackend(backend) {
 		return
 	}
-	if segIndex+1 >= segCount || isSeekAlias || r == nil || r.Method != http.MethodGet {
+	if p.segIndex+1 >= p.segCount || p.isSeekAlias || r == nil || r.Method != http.MethodGet {
 		return
 	}
-	if physicalIdx+1 >= len(cached.segments) {
-		return
-	}
+	next := p.cached.segments[p.physicalIdx+1]
 	bc := s.ensureBlockCache()
 	if bc == nil {
 		return
 	}
-	if nextOff, nextLen, ok := cached.index.SegmentByteRange(cached.segments[physicalIdx+1]); ok {
+	if nextOff, nextLen, ok := p.cached.index.SegmentByteRange(next); ok {
 		bc.PrefetchRange(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath, nextOff, nextLen)
 	}
 }
@@ -287,7 +283,7 @@ func (s *Service) serveRemuxSegmentWithEngine(
 
 	if winnerHandle != nil {
 		defer func() { _ = winnerHandle.Close() }()
-		s.prefetchNextRemuxSegment(ctx, r, winnerBackend, p.asset, p.cached, p.physicalIdx, p.segIndex, p.segCount, p.isSeekAlias)
+		s.prefetchNextRemuxSegment(ctx, r, winnerBackend, p.asset, p)
 		setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.relEndMS)
 		writeSegmentHandleResponse(w, r, p.contentType, p.cacheControl, winnerHandle)
 		return nil
@@ -309,7 +305,7 @@ func (s *Service) serveRemuxSegmentWithEngine(
 		return rerr
 	}
 	defer func() { _ = handle.Close() }()
-	s.prefetchNextRemuxSegment(ctx, r, backend, p.asset, p.cached, p.physicalIdx, p.segIndex, p.segCount, p.isSeekAlias)
+	s.prefetchNextRemuxSegment(ctx, r, backend, p.asset, p)
 	setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.relEndMS)
 	writeSegmentHandleResponse(w, r, p.contentType, p.cacheControl, handle)
 	return nil

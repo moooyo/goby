@@ -832,12 +832,13 @@ func cloneRequestForSegment(req SegmentRequest, targetSeg int) SegmentRequest {
 	deltaMS := int64(targetSeg-origSeg) * cp.GridDurationMS
 	if cp.WindowSpec != nil {
 		ws := *cp.WindowSpec
-		if len(cp.SegmentSchedule) > targetSeg {
-			ws.StartMS = cp.SegmentSchedule[targetSeg].StartMS
-		} else if ws.StartMS > 0 {
-			ws.StartMS = max(int64(0), ws.StartMS+deltaMS)
+		if ws.StartMS > 0 {
+			ws.StartMS += deltaMS
 		} else {
 			ws.StartMS = int64(targetSeg) * cp.GridDurationMS
+		}
+		if ws.DurationMS > 0 {
+			ws.DurationMS -= deltaMS
 		}
 		cp.WindowSpec = &ws
 	}
@@ -849,6 +850,9 @@ func cloneRequestForSegment(req SegmentRequest, targetSeg int) SegmentRequest {
 			as.StartMS = max(int64(0), as.StartMS+deltaMS)
 		} else {
 			as.StartMS = int64(targetSeg) * cp.GridDurationMS
+		}
+		if as.DurationMS > 0 && len(cp.SegmentSchedule) == 0 {
+			as.DurationMS -= deltaMS
 		}
 		cp.AudioSpec = &as
 	}

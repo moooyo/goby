@@ -236,10 +236,11 @@ type Config struct {
 	Revocations                     RevocationChecker
 	Assets                          AssetResolver
 	Segments                        segcache.Store
-	ImageL2Cache                    segcache.Store // optional dedicated L2 image cache; defaults to an isolated bounded RingStore
-	ImageL2MaxBytes                 int64          // defaults to 64 MiB when ImageL2Cache is nil
-	CustomBlobs                     blob.Store     // authoritative custom blobs (artwork and user-uploaded subtitles)
-	DerivedBlobs                    blob.Store     // rebuildable local derivative blobs (extracted subtitles, fonts, PGS, trickplay.bif)
+	ImageL2Cache                    segcache.Store     // optional dedicated L2 image cache; defaults to an isolated bounded RingStore
+	ImageL2MaxBytes                 int64              // defaults to 64 MiB when ImageL2Cache is nil
+	CustomBlobs                     blob.Store         // PostgreSQL-backed curated blobs
+	ImportedArtwork                 blob.Store         // optional local store for imported image originals
+	DerivedBlobs                    blob.Store         // rebuildable local derivative blobs (extracted subtitles, fonts, PGS, trickplay.bif)
 	SharedFonts                     *SharedFontLibrary // optional read-only operator font directory (GOBY_FONT_DIR)
 	Transcoder                      TranscodeProvider
 	RemuxEngine                     RemuxEngine
@@ -270,6 +271,7 @@ type Service struct {
 	remuxAdmissionLimit int64
 	imageL2             segcache.Store
 	customBlobs         blob.Store
+	imageBlobs          blob.Store
 	derivedBlobs        blob.Store
 	sharedFonts         *SharedFontLibrary
 	transcoder          TranscodeProvider
@@ -283,10 +285,7 @@ type Service struct {
 	blockCacheClosed    bool
 	blockCache          *BlockReadAheadCache
 	blockCachePtr       atomic.Pointer[BlockReadAheadCache]
-	rangeProxyMu     sync.Mutex
-	rangeProxyClosed bool
-	rangeProxy       *media.LoopbackRangeProxy
-	rangeProxyPtr    atomic.Pointer[media.LoopbackRangeProxy]
+	rangeProxy          media.LoopbackRangeProxy
 	imaging             *imageService
 	fonts               *fontService
 	pgs                 *pgsStreamService
@@ -348,6 +347,7 @@ func NewService(cfg Config) (*Service, error) {
 		segments:            segStore,
 		imageL2:             imageL2,
 		customBlobs:         cfg.CustomBlobs,
+		imageBlobs:          blob.NewReadFallbackStore(cfg.ImportedArtwork, cfg.CustomBlobs),
 		derivedBlobs:        cfg.DerivedBlobs,
 		sharedFonts:         cfg.SharedFonts,
 		transcoder:          cfg.Transcoder,
@@ -425,17 +425,7 @@ func (s *Service) Close() error {
 	if s == nil {
 		return nil
 	}
-	s.rangeProxyMu.Lock()
-	s.rangeProxyClosed = true
-	rp := s.rangeProxy
-	s.rangeProxy = nil
-	s.rangeProxyPtr.Store(nil)
-	s.rangeProxyMu.Unlock()
-
-	var rpErr error
-	if rp != nil {
-		rpErr = rp.Close()
-	}
+	rpErr := s.rangeProxy.Close()
 
 	s.blockCacheMu.Lock()
 	s.blockCacheClosed = true
@@ -718,33 +708,27 @@ func (s *Service) LookupCachedInitSegment(
 	mediaRev int32,
 	profileHash string,
 	track string,
-	preferNatural bool,
+	natural bool,
 ) ([]byte, bool) {
 	if s == nil || s.segments == nil || assetID <= 0 || profileHash == "" || track == "" {
 		return nil, false
 	}
-	order := [2]bool{preferNatural, !preferNatural}
-	for i, natural := range order {
-		if i > 0 && profileHash == "cmaf-remux" {
-			break
-		}
-		key := segcache.SegmentKey{
-			Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: natural},
-			AssetID:       assetID,
-			MediaRevision: mediaRev,
-			ProfileHash:   profileHash,
-			Track:         track,
-			Index:         -1,
-		}
-		if !segcache.Resident(s.segments, key) {
-			continue
-		}
-		data, err := s.segments.Get(ctx, key)
-		if err == nil && len(data) > 0 && len(data) <= maxInlineInitSegmentBytes {
-			return data, true
-		}
+	key := segcache.SegmentKey{
+		Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: natural},
+		AssetID:       assetID,
+		MediaRevision: mediaRev,
+		ProfileHash:   profileHash,
+		Track:         track,
+		Index:         -1,
 	}
-	return nil, false
+	if !segcache.Resident(s.segments, key) {
+		return nil, false
+	}
+	data, err := s.segments.Get(ctx, key)
+	if err != nil || len(data) == 0 || len(data) > maxInlineInitSegmentBytes {
+		return nil, false
+	}
+	return data, true
 }
 
 type writerOnly struct {

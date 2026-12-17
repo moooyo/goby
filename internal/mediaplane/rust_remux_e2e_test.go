@@ -267,15 +267,12 @@ func TestMediaPlaneService_LiveRustRemuxEndToEnd(t *testing.T) {
 			if stats := svc.BlockCache().Stats(); stats.Entries == 0 {
 				t.Fatalf("remote backend expected BlockReadAheadCache entries > 0, got %+v", stats)
 			}
-			if rp := svc.rangeProxyPtr.Load(); rp == nil || rp.ActiveLeases() != 0 {
-				t.Fatalf("remote backend expected loopbackRangeProxy with 0 active leases after requests, got %v", rp)
+			if n := svc.RangeProxy().ActiveLeases(); n != 0 {
+				t.Fatalf("remote backend left %d active worker leases", n)
 			}
 		} else {
 			if svc.blockCachePtr.Load() != nil {
 				t.Fatal("local POSIX backend must not allocate BlockReadAheadCache")
-			}
-			if svc.rangeProxyPtr.Load() != nil {
-				t.Fatal("local POSIX backend must not start loopbackRangeProxy")
 			}
 		}
 	}

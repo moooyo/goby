@@ -60,6 +60,7 @@ type Config struct {
 	MediaRoot           string
 	FontDir             string
 	BlobDir             string
+	ArtworkDir          string
 	SegCacheMaxMB       int
 	SegCacheSpillDir    string
 	OriginInFlightMB    int32
@@ -245,6 +246,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		MediaRoot:           p.str("GOBY_MEDIA_ROOT", ""),
 		FontDir:             p.str("GOBY_FONT_DIR", ""),
 		BlobDir:             p.str("GOBY_BLOB_DIR", ""),
+		ArtworkDir:          p.str("GOBY_ARTWORK_DIR", ""),
 		SegCacheMaxMB:       p.posInt("GOBY_SEGCACHE_MAX_MB", defaultSegCacheMaxMB),
 		SegCacheSpillDir:    p.str("GOBY_SEGCACHE_SPILL_DIR", ""),
 		OriginInFlightMB:    p.posInt32("GOBY_ORIGIN_INFLIGHT_MB", 0),

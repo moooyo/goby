@@ -29,7 +29,7 @@ flowchart LR
     Web -->|"stateless signed media requests"| Media["Media delivery"]
     Emby --> Media
     Media --> Origin[("Read-only media")]
-    Media --> Blobs[("Explicit split blobs: PG custom_blobs & local NVMe derivatives")]
+    Media --> Blobs[("Curated blobs, imported artwork, and derivative cache")]
     Media --> Cache["Local segment cache (memfd Arena + /proc/self/fd sendfile)"]
     Media --> Scheduler["Compute scheduler (EDF + in-place OpSeek)"]
     Scheduler -->|"single-parse helperwire + SCM_RIGHTS + memfd Slab"| Worker["goby-video-worker / goby-cpu-worker"]
@@ -39,7 +39,7 @@ flowchart LR
     Jobs --> Worker
 ```
 
-One `goby` server process owns all HTTP surfaces (including the unified multi-entry embedded Web Player and Web Admin SPA built with build-time `.gz` sidecars and served via `internal/webui` when built with `-tags embed_ui`), domain services, pure-Go BM25/CJK/prefix search (`internal/platform/search`), scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary and stores inlined JSONB stream/attachment/marker metadata on `media_assets` alongside user-uploaded `custom_blobs` (while scraped/sidecar artwork lives in local NVMe `LocalCAS` with read-through fallback). Two locally managed, loopback-only Rust subprocess binaries isolate native media dependencies: `goby-video-worker` isolates GPU/FFmpeg/libplacebo/libass transcoding (unified 3-stage async pipeline with in-place `OpSeek`, recycled `AvFrame` rings, natural-GOP Tier-3 alignment with explicit HW batch bounds, hybrid Vulkan/VA-API/QSV backend pairing, safe Rust `libplacebo` atlas/VA-API/QSV/CUDA/DoVi texture pools, HDR-calibrated 10-bit CPU subtitle blending + bilinear PGS scaling, and warm `ASS_Library` pooling for tracks without embedded `[Fonts]`), and `goby-cpu-worker` executes pure-Rust `#![forbid(unsafe_code)]` Tier-1 MKV/MP4 indexing & CMAF/GBRA remuxing with a single-flight LRU index cache (`mp4_demux.rs`/`mkv_demux.rs`/`demux_cache.rs`), AssetID-affinity dispatch, Arena-backed >512 KiB `BuildIndex` handoff, multi-slot concurrent `AudioSessionPool` transcoding, zero-decode HEVC/HDR10+ probing, parallel BIF generation, direct-codec image resizing, subtitle extraction, and `mmap` HarfBuzz font subsetting.
+One `goby` server process owns all HTTP surfaces (including the unified multi-entry embedded Web Player and Web Admin SPA built with build-time `.gz` sidecars and served via `internal/webui` when built with `-tags embed_ui`), domain services, pure-Go BM25/CJK/prefix search (`internal/platform/search`), scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary and stores inlined JSONB stream/attachment/marker metadata on `media_assets` alongside curated `custom_blobs`. When `GOBY_ARTWORK_DIR` is configured, scraped and sidecar originals live in a separate persistent `LocalCAS`. Two locally managed, loopback-only Rust subprocess binaries isolate native media dependencies: `goby-video-worker` isolates GPU/FFmpeg/libplacebo/libass transcoding (unified 3-stage async pipeline with in-place `OpSeek`, recycled `AvFrame` rings, fixed-grid Tier-3 with explicit batch bounds for every backend, hybrid Vulkan/VA-API/QSV backend pairing, safe Rust `libplacebo` atlas/VA-API/QSV/CUDA/DoVi texture pools, HDR-calibrated 10-bit CPU subtitle blending + bilinear PGS scaling, and warm `ASS_Library` pooling for tracks without embedded `[Fonts]`), and `goby-cpu-worker` executes pure-Rust `#![forbid(unsafe_code)]` Tier-1 MKV/MP4 indexing & CMAF/GBRA remuxing with a single-flight LRU index cache (`mp4_demux.rs`/`mkv_demux.rs`/`demux_cache.rs`), AssetID-affinity dispatch, Arena-backed >512 KiB `BuildIndex` handoff, multi-slot concurrent `AudioSessionPool` transcoding, zero-decode HEVC/HDR10+ probing, parallel BIF generation, direct-codec image resizing, subtitle extraction, and `mmap` HarfBuzz font subsetting.
 
 ### Four decisions that shape the system
 
@@ -49,7 +49,7 @@ One `goby` server process owns all HTTP surfaces (including the unified multi-en
 
 **Keep work proportional to current demand.** The frequent path is another byte range or fragment, not a full catalog load. Avoid decoding or moving unnecessary bytes first; then bound retained and in-flight memory separately. Reads may share immutable pages, viewers may share a producer, transcode output flows through shared Arena file descriptors and kernel `sendfile(2)` without copying video payloads into Go heap, and immediate playhead demand always preempts speculative prefetch. None of these imply shared file position, shared authorization or shared resume ownership.
 
-**Recover through durable facts, not live connections.** PostgreSQL commits catalog state, curated custom blobs, playback history and durable jobs. Standard PostgreSQL backups (`pgBackRest` or `pg_dump`/`pg_restore`) capture 100% of authoritative state. Local derivative caches, segment spills and Tantivy indexes rebuild cleanly from committed rows.
+**Recover through durable facts, not live connections.** Back up PostgreSQL and the imported artwork store together when artwork is stored outside PostgreSQL. Local derivative caches, segment spills, and the in-process search index can be discarded and rebuilt.
 
 ## Product and protocol boundaries
 

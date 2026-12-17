@@ -29,18 +29,23 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 	})
 }
 
-// ServeRemuxPlaylist implements Tier 1 Pure-Go CMAF Remux natural-GOP media playlist generation.
+// ServeRemuxPlaylist uses source GOPs except for copied audio accompanying fixed-grid video.
 func (s *Service) ServeRemuxPlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, track, rawQuery string) error {
 	asset, cached, err := s.loadAssetIndex(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	if _, _, _, err := resolveRemuxTrack(cached.index, track); err != nil {
+	isVideo, _, _, err := resolveRemuxTrack(cached.index, track)
+	if err != nil {
 		return err
 	}
 	startMS, tq, err := parsePlaylistQuery(rawQuery)
 	if err != nil {
 		return err
+	}
+	claims, _ := requestClaimsFromContext(ctx)
+	if !isVideo && claims.FixedAudioGrid {
+		return s.writeFixedGridPlaylist(ctx, w, r, asset, startMS, tq)
 	}
 	return writeNaturalGOPPlaylist(ctx, w, r, cached, asset, startMS, tq)
 }
@@ -188,10 +193,7 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 	})
 }
 
-// ServeTranscodePlaylist implements Tier 3 Windowed Transcode video media
-// playlist generation. For CMAF-indexable containers it aligns 1:1 with the
-// natural-GOP keyframe schedule (matching Tier 1/2 audio); for unindexable
-// containers or FixedAudioGrid tickets it falls back to the fixed-grid playlist.
+// ServeTranscodePlaylist advertises the same fixed grid the video worker encodes.
 func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, rawQuery string) error {
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
@@ -203,14 +205,6 @@ func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWri
 	startMS, tq, err := parsePlaylistQuery(rawQuery)
 	if err != nil {
 		return err
-	}
-	claims, _ := requestClaimsFromContext(ctx)
-	cached, err := s.resolveTranscodeSchedule(ctx, asset, claims)
-	if err != nil {
-		return err
-	}
-	if cached != nil {
-		return writeNaturalGOPPlaylist(ctx, w, r, cached, asset, startMS, tq)
 	}
 	return s.writeFixedGridPlaylist(ctx, w, r, asset, startMS, tq)
 }

@@ -284,7 +284,7 @@ func TestRustProbe_ZeroCopyPOSIXAndChapters(t *testing.T) {
 	t.Cleanup(func() { _ = backend.Close() })
 
 	fallback := &stubFallbackProber{}
-	prober := media.NewRustMediaProber(pool, fallback)
+	prober := media.NewRustMediaProber(pool, nil, fallback)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -369,7 +369,7 @@ func TestRustProbe_StreamingNonPOSIXBackend(t *testing.T) {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
 	}
 
-	prober := media.NewRustMediaProber(pool, nil)
+	prober := media.NewRustMediaProber(pool, nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -409,7 +409,7 @@ func TestRustProbe_FallbackWhenPoolDisabledOrNil(t *testing.T) {
 
 	// Case 1: nil pool
 	fb1 := &stubFallbackProber{facts: want}
-	pNil := media.NewRustMediaProber(nil, fb1)
+	pNil := media.NewRustMediaProber(nil, nil, fb1)
 	got, err := pNil.Probe(context.Background(), mem, "movies/test.avi")
 	if err != nil {
 		t.Fatalf("nil pool Probe: %v", err)
@@ -424,7 +424,7 @@ func TestRustProbe_FallbackWhenPoolDisabledOrNil(t *testing.T) {
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	fb2 := &stubFallbackProber{facts: want}
-	pDisabled := media.NewRustMediaProber(disabledPool, fb2)
+	pDisabled := media.NewRustMediaProber(disabledPool, nil, fb2)
 	chapters, err := pDisabled.ProbeChapters(context.Background(), mem, "movies/test.avi")
 	if err != nil {
 		t.Fatalf("disabled pool ProbeChapters: %v", err)
@@ -434,7 +434,7 @@ func TestRustProbe_FallbackWhenPoolDisabledOrNil(t *testing.T) {
 	}
 
 	// Case 3: nil pool with nil fallback returns ErrHelperUnavailable
-	pNoFallback := media.NewRustMediaProber(nil, nil)
+	pNoFallback := media.NewRustMediaProber(nil, nil, nil)
 	_, err = pNoFallback.Probe(context.Background(), mem, "movies/test.avi")
 	if !errors.Is(err, gpupool.ErrHelperUnavailable) {
 		t.Fatalf("expected ErrHelperUnavailable, got %v", err)
@@ -466,7 +466,7 @@ func TestRustProbe_FallbackOnHelperDeclined(t *testing.T) {
 		},
 	}
 
-	prober := media.NewRustMediaProber(pool, fb)
+	prober := media.NewRustMediaProber(pool, nil, fb)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -780,14 +780,14 @@ func TestPG17TwoPhaseColdScanAndOnDemandRustProbe(t *testing.T) {
 	}
 
 	node, err := NewPGNode(ctx, Config{
-		NodeID:             "pg-twophase-test",
-		ListenAddr:         "127.0.0.1:0",
-		DatabaseURL:        dbURL,
-		TicketSecret:       strings.Repeat("t", 32),
-		MediaRoot:          mediaRoot,
-		BlobDir:            blobDir,
-		HelperBin:          helperBin,
-		SegCacheMaxMB:      32,
+		NodeID:        "pg-twophase-test",
+		ListenAddr:    "127.0.0.1:0",
+		DatabaseURL:   dbURL,
+		TicketSecret:  strings.Repeat("t", 32),
+		MediaRoot:     mediaRoot,
+		BlobDir:       blobDir,
+		HelperBin:     helperBin,
+		SegCacheMaxMB: 32,
 	})
 	if err != nil {
 		t.Fatalf("NewPGNode: %v", err)

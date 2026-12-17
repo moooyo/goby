@@ -157,11 +157,11 @@ func TestPGCustomBlobStoreEdgeCases(t *testing.T) {
 	}
 }
 
-func TestBuildStoresNilPool(t *testing.T) {
+func TestResolveNodeStoresWithoutPostgresSharesMemoryStore(t *testing.T) {
 	ctx := context.Background()
-	custom, derived, err := BuildStores(StoreConfig{BlobDir: t.TempDir()}, nil)
-	if err != nil {
-		t.Fatalf("BuildStores(nil pool): %v", err)
+	custom, derived, artwork, err := ResolveNodeStores(StoreConfig{}, nil, nil, nil)
+	if err != nil || artwork != nil {
+		t.Fatalf("ResolveNodeStores(nil pool): artwork=%v err=%v", artwork, err)
 	}
 	key1, _, err := custom.Put(ctx, bytes.NewReader([]byte("one")))
 	if err != nil {

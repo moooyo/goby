@@ -21,6 +21,7 @@ import (
 type SubtitlePipelineConfig struct {
 	Blobs           blob.Store
 	BGPool          *gpupool.Pool
+	RangeProxy      *LoopbackRangeProxy
 	AttachmentStore MediaAttachmentStore
 	Logger          *slog.Logger
 }
@@ -30,6 +31,7 @@ type SubtitlePipelineConfig struct {
 type SubtitlePipeline struct {
 	blobs           blob.Store
 	bgPool          *gpupool.Pool
+	rangeProxy      *LoopbackRangeProxy
 	attachmentStore MediaAttachmentStore
 	logger          *slog.Logger
 }
@@ -39,6 +41,7 @@ func NewSubtitlePipeline(cfg SubtitlePipelineConfig) *SubtitlePipeline {
 	return &SubtitlePipeline{
 		blobs:           cfg.Blobs,
 		bgPool:          cfg.BGPool,
+		rangeProxy:      cfg.RangeProxy,
 		attachmentStore: cfg.AttachmentStore,
 		logger:          cfg.Logger,
 	}
@@ -113,7 +116,7 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 		}
 		return false, nil
 	}
-	rustSubs, rustFonts, rustErr := RunExtractSubtitles(ctx, p.bgPool, backend, payload.RelPath, payload.EmbeddedStreamIndices, true)
+	rustSubs, rustFonts, rustErr := RunExtractSubtitles(ctx, p.bgPool, p.rangeProxy, backend, payload.RelPath, payload.EmbeddedStreamIndices, true)
 	if rustErr != nil {
 		if p.logger != nil {
 			p.logger.Warn("rust embedded subtitle extraction failed",

@@ -88,8 +88,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libwoff1 \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/* \
     && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \
-    && mkdir -p /var/cache/goby/blobs /var/cache/goby/segcache /var/cache/goby/gpu /media \
-    && chown -R 10001:10001 /var/cache/goby
+    && mkdir -p /var/cache/goby/blobs /var/cache/goby/segcache /var/cache/goby/gpu /var/lib/goby/artwork /media \
+    && chown -R 10001:10001 /var/cache/goby /var/lib/goby/artwork
 COPY --from=builder /out/goby /usr/local/bin/goby
 COPY --from=helper-builder /out/goby-video-worker /usr/local/bin/goby-video-worker
 COPY --from=helper-builder /out/goby-cpu-worker /usr/local/bin/goby-cpu-worker

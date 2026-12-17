@@ -53,6 +53,7 @@ type AnalyzerConfig struct {
 	Logger          *slog.Logger
 	Blobs           blob.Store
 	BGPool          *gpupool.Pool
+	RangeProxy      *LoopbackRangeProxy
 	Prober          ingest.Prober
 	ProbeRepo       ingest.AssetProbeRepository
 	TargetResolver  LibraryTargetResolver
@@ -71,6 +72,7 @@ type Analyzer struct {
 	logger          *slog.Logger
 	blobs           blob.Store
 	bgPool          *gpupool.Pool
+	rangeProxy      *LoopbackRangeProxy
 	mediaProber     ingest.Prober
 	probeRepo       ingest.AssetProbeRepository
 	targetResolver  LibraryTargetResolver
@@ -90,6 +92,7 @@ func NewAnalyzer(cfg AnalyzerConfig) *Analyzer {
 		logger:          cfg.Logger,
 		blobs:           cfg.Blobs,
 		bgPool:          cfg.BGPool,
+		rangeProxy:      cfg.RangeProxy,
 		mediaProber:     cfg.Prober,
 		probeRepo:       cfg.ProbeRepo,
 		targetResolver:  cfg.TargetResolver,
@@ -267,6 +270,7 @@ func (a *Analyzer) RunMediaAnalysis(
 		rawBIF, out, rustErr := RunAnalyzeVideo(
 			ctx,
 			a.bgPool,
+			a.rangeProxy,
 			backend,
 			relPath,
 			int64(intervalMS),
@@ -578,7 +582,7 @@ func (a *Analyzer) AnalyzeChaptersAndMarkers(
 
 	hasIntro, hasCredits := chapterMarkersCoverIntroCredits(chapters)
 	if (!hasIntro || !hasCredits) && a.bgPool != nil && a.bgPool.Enabled() {
-		detected, detErr := RunDetectMarkers(ctx, a.bgPool, backend, relPath, durationMS)
+		detected, detErr := RunDetectMarkers(ctx, a.bgPool, a.rangeProxy, backend, relPath, durationMS)
 		if detErr != nil {
 			if a.logger != nil {
 				a.logger.Debug("auto intro/credits marker detection skipped",

@@ -260,18 +260,18 @@ type nodeBuilder struct {
 	apiSink  atomic.Pointer[apiv1.Handler]
 
 	// Stage 1: storage & catalog
-	customBlobs         blob.Store
-	derivedBlobs        blob.Store
-	scrapedArtworkBlobs blob.Store
-	signer              *ticket.Signer
-	segments            segcache.Store
-	identity            *identity.Service
-	catalog             *catalog.Service
-	searchRuntime       *catalog.SearchRuntime
-	projector           *media.CatalogProjector
-	collections         *collections.Service
-	playstate           *playstate.Service
-	metadata            *metadata.Service
+	customBlobs     blob.Store
+	derivedBlobs    blob.Store
+	importedArtwork blob.Store
+	signer          *ticket.Signer
+	segments        segcache.Store
+	identity        *identity.Service
+	catalog         *catalog.Service
+	searchRuntime   *catalog.SearchRuntime
+	projector       *media.CatalogProjector
+	collections     *collections.Service
+	playstate       *playstate.Service
+	metadata        *metadata.Service
 
 	// Stage 2: compute & mediaplane
 	helperRT      *compute.HelperRuntime
@@ -366,8 +366,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 func (b *nodeBuilder) buildStorageAndCatalog() error {
 	var err error
-	b.customBlobs, b.derivedBlobs, b.scrapedArtworkBlobs, err = blob.ResolveNodeStores(
-		b.cfg.BlobDir, b.deps.Pools.PreferredBackground(), b.deps.CustomBlobs, b.deps.Blobs,
+	b.customBlobs, b.derivedBlobs, b.importedArtwork, err = blob.ResolveNodeStores(
+		blob.StoreConfig{BlobDir: b.cfg.BlobDir, ArtworkDir: b.cfg.ArtworkDir},
+		b.deps.Pools.PreferredBackground(), b.deps.CustomBlobs, b.deps.Blobs,
 	)
 	if err != nil {
 		return fmt.Errorf("goby: %w", err)
@@ -481,7 +482,7 @@ func (b *nodeBuilder) buildStorageAndCatalog() error {
 	})
 
 	b.metadata = metadata.NewService(b.deps.MetadataRepo, b.customBlobs,
-		metadata.WithDerivedBlobs(b.scrapedArtworkBlobs),
+		metadata.WithImportedArtwork(b.importedArtwork),
 		metadata.WithCatalogDeltaHook(func(evCtx context.Context, ev metadata.CatalogDeltaEvent) {
 			b.projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
 				LibraryID: ev.LibraryID,
@@ -558,8 +559,6 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 		Logger:       b.logger,
 	})
 
-	mediaPlaneCustomBlobs := blob.NewReadFallbackStore(b.scrapedArtworkBlobs, b.customBlobs)
-
 	b.diagnostics = playback.NewDecisionLog(256)
 	b.mediaPlane, err = mediaplane.NewService(mediaplane.Config{
 		BlockCacheMaxInFlightBytes:      int64(b.cfg.OriginInFlightMB) << 20,
@@ -571,7 +570,8 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 		Revocations:                     b.identity.RevocationCache(),
 		Assets:                          b.deps.AssetResolver,
 		Segments:                        b.segments,
-		CustomBlobs:                     mediaPlaneCustomBlobs,
+		CustomBlobs:                     b.customBlobs,
+		ImportedArtwork:                 b.importedArtwork,
 		DerivedBlobs:                    b.derivedBlobs,
 		SharedFonts:                     sharedFonts,
 		Transcoder:                      transcodeAdapter,
@@ -669,7 +669,7 @@ func (b *nodeBuilder) buildSharedFonts() (*mediaplane.SharedFontLibrary, error) 
 func (b *nodeBuilder) buildBackgroundWorkers() {
 	mediaProber := b.deps.Prober
 	if b.helperRT.CPUPool != nil {
-		mediaProber = media.NewRustMediaProber(b.helperRT.CPUPool, mediaProber)
+		mediaProber = media.NewRustMediaProber(b.helperRT.CPUPool, b.mediaPlane.RangeProxy(), mediaProber)
 	}
 	probeRepo, _ := b.deps.IngestRepo.(ingest.AssetProbeRepository)
 
@@ -733,6 +733,7 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 		Logger:         b.logger,
 		Blobs:          b.derivedBlobs,
 		BGPool:         b.helperRT.CPUPool,
+		RangeProxy:     b.mediaPlane.RangeProxy(),
 		Prober:         mediaProber,
 		ProbeRepo:      probeRepo,
 		TargetResolver: b.deps.LibraryTargetResolver,

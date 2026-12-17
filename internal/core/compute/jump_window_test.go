@@ -50,29 +50,6 @@ func TestBoundVideoBatch(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("natural_gop_schedule_bounds_hw_batch_and_clamps_windows", func(t *testing.T) {
-		p := helperwire.JobStartPayload{
-			Mode:             ModeWindowCMAF,
-			AudioStreamIndex: -1,
-			EncodeBackend:    hwspec.BackendVAAPI,
-			GridDurationMS:   4000,
-			StartMS:          12_340,
-			SegmentSchedule: []helperwire.SegmentWindow{
-				{StartMS: 12_340, EndMS: 17_500},
-				{StartMS: 17_500, EndMS: 22_100},
-				{StartMS: 22_100, EndMS: 27_900},
-				{StartMS: 27_900, EndMS: 33_000},
-			},
-		}
-		boundVideoBatch(&p, 2)
-		if p.DurationMS != 9_760 { // 22_100 - 12_340
-			t.Fatalf("natural GOP DurationMS = %d, want 9760", p.DurationMS)
-		}
-		if len(p.SegmentSchedule) != 2 || p.SegmentSchedule[1].EndMS != 22_100 {
-			t.Fatalf("clamped SegmentSchedule = %+v, want 2 windows ending at 22100", p.SegmentSchedule)
-		}
-	})
 }
 
 // Use a single slot and suspend the first jump while another viewer queues.

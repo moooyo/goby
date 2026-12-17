@@ -7,8 +7,8 @@ import (
 )
 
 // readFallbackStore serves content-addressed reads by checking readFirst
-// (e.g., local NVMe scraped artwork) before falling back to primary (e.g.,
-// PostgreSQL custom_blobs). Writes, deletes, and walks target primary.
+// (e.g., imported artwork) alongside primary (e.g., uploaded artwork in PG).
+// Writes, deletes, and walks target primary.
 type readFallbackStore struct {
 	readFirst Store
 	primary   Store

@@ -472,7 +472,7 @@ func TestRustSubtitleExtract_EndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	subs, fonts, err := media.RunExtractSubtitles(ctx, pool, backend, "episode01.mkv", []int{2, 3}, true)
+	subs, fonts, err := media.RunExtractSubtitles(ctx, pool, nil, backend, "episode01.mkv", []int{2, 3}, true)
 	if err != nil {
 		t.Fatalf("runRustSubtitleExtract: %v", err)
 	}
@@ -511,7 +511,7 @@ func TestRustBuildBIF_EndToEnd(t *testing.T) {
 	defer cancel()
 
 	// 1. Zero-copy POSIX file fd path.
-	raw, err := media.RunBuildBIF(ctx, pool, posixBackend, "movie.mp4", 5_000, 320)
+	raw, err := media.RunBuildBIF(ctx, pool, nil, posixBackend, "movie.mp4", 5_000, 320)
 	if err != nil {
 		t.Fatalf("runRustBuildBIF (POSIX): %v", err)
 	}
@@ -533,7 +533,7 @@ func TestRustBuildBIF_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
 	}
-	rawMem, err := media.RunBuildBIF(ctx, pool, memBackend, "stream.mkv", 10_000, 320)
+	rawMem, err := media.RunBuildBIF(ctx, pool, nil, memBackend, "stream.mkv", 10_000, 320)
 	if err != nil {
 		t.Fatalf("runRustBuildBIF (MemoryBackend): %v", err)
 	}
@@ -546,7 +546,7 @@ func TestRustBuildBIF_EndToEnd(t *testing.T) {
 	}
 
 	// 3. Disabled pool returns ErrHelperUnavailable.
-	if _, err := media.RunBuildBIF(ctx, nil, posixBackend, "movie.mp4", 10_000, 320); !errors.Is(err, gpupool.ErrHelperUnavailable) {
+	if _, err := media.RunBuildBIF(ctx, nil, nil, posixBackend, "movie.mp4", 10_000, 320); !errors.Is(err, gpupool.ErrHelperUnavailable) {
 		t.Fatalf("expected ErrHelperUnavailable for nil pool, got %v", err)
 	}
 }
@@ -566,7 +566,7 @@ func TestRustDetectMarkers_EndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	markers, err := media.RunDetectMarkers(ctx, pool, backend, "ep01.mkv", 1_440_000)
+	markers, err := media.RunDetectMarkers(ctx, pool, nil, backend, "ep01.mkv", 1_440_000)
 	if err != nil {
 		t.Fatalf("runRustDetectMarkers: %v", err)
 	}
@@ -596,7 +596,7 @@ func TestRustAnalyzeVideoAndSCMRightsFileJobs_EndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	bifRaw, out, err := media.RunAnalyzeVideo(ctx, pool, backend, "ep01.mkv", 10_000, 320, 1_440_000, true, true)
+	bifRaw, out, err := media.RunAnalyzeVideo(ctx, pool, nil, backend, "ep01.mkv", 10_000, 320, 1_440_000, true, true)
 	if err != nil {
 		t.Fatalf("RunAnalyzeVideo: %v", err)
 	}

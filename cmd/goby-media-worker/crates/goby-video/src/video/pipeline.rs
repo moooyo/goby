@@ -2953,14 +2953,15 @@ mod tests {
         let _in_guard = TempFileGuard(in_path.clone());
         let _out_guard = TempFileGuard(out_path.clone());
 
-        // 10s @ 30fps (300 frames), request a 2-segment batch of 4000ms starting at seg 1 (2000ms).
+        // A 2s grid with a source offset of 4300ms must still start at slot 0.
         if !write_synthetic_h264_mp4(&in_path, 160, 120, 30, 300) {
             return;
         }
 
         let hw = PersistentHwState::software_only();
         let cancel = Arc::new(CancelState::new());
-        let job = base_test_job(&in_path, 2000, 4000);
+        let mut job = base_test_job(&in_path, 4300, 4000);
+        job.start_segment = 0;
         let out_file = File::create(&out_path).expect("create output file");
 
         let res = run_window_cmaf(&job, &hw, None, out_file, None, &cancel);
@@ -2977,11 +2978,7 @@ mod tests {
             .filter(|f| f.frame_type == TYPE_SEG_DONE)
             .map(|f| f.seg_index)
             .collect();
-        assert_eq!(
-            seg_dones,
-            vec![1, 2],
-            "bounded batch [2000ms, 6000ms) must emit SEG_DONE only for segs 1 and 2"
-        );
+        assert_eq!(seg_dones, vec![0, 1], "segment IDs are relative to the window");
         assert_eq!(
             frames.last().unwrap().frame_type,
             TYPE_EOS,
@@ -2991,8 +2988,8 @@ mod tests {
             frames
                 .iter()
                 .filter(|f| f.frame_type == TYPE_PART)
-                .all(|f| f.seg_index == 1 || f.seg_index == 2),
-            "zero TYPE_PART frames may spill into seg 3"
+                .all(|f| f.seg_index < 2),
+            "no frame may spill into the next batch"
         );
     }
 }

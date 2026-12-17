@@ -133,6 +133,60 @@ func makeSplitTestPNG(t *testing.T, c color.RGBA) []byte {
 	return buf.Bytes()
 }
 
+func TestPGNodeStoresImportedArtworkOutsideCache(t *testing.T) {
+	pool, dsn := pgtest.OpenURL(t)
+	ctx := t.Context()
+	mediaRoot, state := t.TempDir(), t.TempDir()
+	if _, err := pool.Exec(ctx, `INSERT INTO libraries (id, name, kind, storage_uri) VALUES (1, 'Movies', 'movie', $1)`, mediaRoot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog_items (id, library_id, kind, title, sort_title) VALUES (1, 1, 'movie', 'Film', 'Film')`); err != nil {
+		t.Fatal(err)
+	}
+	artworkDir := filepath.Join(state, "artwork")
+	node, err := NewPGNode(ctx, Config{
+		DatabaseURL: dsn, TicketSecret: testTicketSecret, MediaRoot: mediaRoot,
+		BlobDir: filepath.Join(state, "cache"), ArtworkDir: artworkDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close(context.Background()) })
+	poster := makeSplitTestPNG(t, color.RGBA{R: 80, G: 160, B: 200, A: 255})
+	backend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"poster.png": poster})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+	imported, err := node.Metadata().ImportSidecarWithHints(ctx, 1, backend, "film.mp4", metadata.SidecarHints{
+		Known: true, PosterPaths: []string{"poster.png"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := imported.Canonical.Artwork["poster"]
+	if !blob.IsValidKey(key) {
+		t.Fatalf("expected a stored poster, got %q", key)
+	}
+	if _, err := os.Stat(filepath.Join(artworkDir, key[:2], key[2:4], key)); err != nil {
+		t.Fatalf("imported poster missing from the persistent store: %v", err)
+	}
+	if _, err := node.customBlobs.Stat(ctx, key); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("imported poster also present in PG custom store: %v", err)
+	}
+	if _, err := node.blobs.Stat(ctx, key); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("imported poster also present in the disposable cache: %v", err)
+	}
+	resp := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	if err := node.MediaPlane().ServeImage(ctx, resp, req, mediaplane.ImageRequest{BlobKey: key}); err != nil || !bytes.Equal(resp.Body.Bytes(), poster) {
+		t.Fatalf("image route did not serve the imported poster: %v", err)
+	}
+	if err := node.MediaPlane().ServeBlob(ctx, httptest.NewRecorder(), req, key); !errors.Is(err, mediaplane.ErrBlobNotFound) {
+		t.Fatalf("raw custom blob route should not access the imported artwork store: %v", err)
+	}
+}
+
 func TestNodeSplitBlobPersistenceRouting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

@@ -221,6 +221,7 @@ func ParseExtractedSubStream(r io.Reader) (subs []ExtractedSub, fonts []Extracte
 // temp file.
 func openRustMediaJobInput(
 	ctx context.Context,
+	proxy *LoopbackRangeProxy,
 	backend storage.Backend,
 	relPath string,
 ) (inFile *os.File, rangeURL string, cleanup func(), err error) {
@@ -243,7 +244,7 @@ func openRustMediaJobInput(
 	}
 
 	if storage.BackendProfile(backend) == storage.ProfileRemoteObject {
-		u, release, rerr := registerRemoteRangeInput(ctx, backend, relPath)
+		u, release, rerr := proxy.Register(ctx, backend, relPath)
 		if rerr != nil {
 			return nil, "", nil, rerr
 		}
@@ -278,6 +279,7 @@ func openRustMediaJobInput(
 func RunExtractSubtitles(
 	ctx context.Context,
 	pool *gpupool.Pool,
+	proxy *LoopbackRangeProxy,
 	backend storage.Backend,
 	relPath string,
 	streamIndices []int,
@@ -286,7 +288,7 @@ func RunExtractSubtitles(
 	if pool == nil || !pool.Enabled() {
 		return nil, nil, fmt.Errorf("%w: background helper pool disabled", gpupool.ErrHelperUnavailable)
 	}
-	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, proxy, backend, relPath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -332,6 +334,7 @@ func RunExtractSubtitles(
 func RunBuildBIF(
 	ctx context.Context,
 	pool *gpupool.Pool,
+	proxy *LoopbackRangeProxy,
 	backend storage.Backend,
 	relPath string,
 	intervalMS int64,
@@ -347,7 +350,7 @@ func RunBuildBIF(
 		width = DefaultRustBIFWidth
 	}
 
-	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, proxy, backend, relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -400,6 +403,7 @@ func RunBuildBIF(
 func RunDetectMarkers(
 	ctx context.Context,
 	pool *gpupool.Pool,
+	proxy *LoopbackRangeProxy,
 	backend storage.Backend,
 	relPath string,
 	durationMS int64,
@@ -407,7 +411,7 @@ func RunDetectMarkers(
 	if pool == nil || !pool.Enabled() {
 		return nil, fmt.Errorf("%w: background helper pool disabled", gpupool.ErrHelperUnavailable)
 	}
-	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, proxy, backend, relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -453,6 +457,7 @@ func RunDetectMarkers(
 func RunAnalyzeVideo(
 	ctx context.Context,
 	pool *gpupool.Pool,
+	proxy *LoopbackRangeProxy,
 	backend storage.Backend,
 	relPath string,
 	intervalMS int64,
@@ -471,7 +476,7 @@ func RunAnalyzeVideo(
 		width = DefaultRustBIFWidth
 	}
 
-	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, proxy, backend, relPath)
 	if err != nil {
 		return nil, RustAnalyzeVideoOutput{}, err
 	}

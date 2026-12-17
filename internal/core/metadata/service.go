@@ -97,15 +97,10 @@ func WithCatalogDeltaHook(fn func(ctx context.Context, ev CatalogDeltaEvent)) Op
 	}
 }
 
-// WithDerivedBlobs configures a separate blob.Store (such as local NVMe LocalCAS)
-// for rebuildable scraped and sidecar artwork, leaving the primary blob store
-// strictly for irreplaceable admin-uploaded artwork.
-func WithDerivedBlobs(store blob.Store) Option {
-	return func(s *Service) {
-		if store != nil {
-			s.derivedBlobs = store
-		}
-	}
+// WithImportedArtwork sends scraped and sidecar originals to a separate store.
+// If unset, those originals use the primary store alongside uploaded artwork.
+func WithImportedArtwork(store blob.Store) Option {
+	return func(s *Service) { s.importedArtwork = store }
 }
 
 // Service orchestrates canonical metadata ingestion, read-only .nfo sidecar
@@ -114,7 +109,7 @@ func WithDerivedBlobs(store blob.Store) Option {
 type Service struct {
 	repo                  Repository
 	blobs                 blob.Store
-	derivedBlobs          blob.Store
+	importedArtwork       blob.Store
 	onCatalogDelta        func(ctx context.Context, ev CatalogDeltaEvent)
 	registry              *metacodec.Registry
 	providerSearchTimeout time.Duration
@@ -124,8 +119,8 @@ type Service struct {
 }
 
 func (s *Service) scrapedArtworkStore() blob.Store {
-	if s.derivedBlobs != nil {
-		return s.derivedBlobs
+	if s.importedArtwork != nil {
+		return s.importedArtwork
 	}
 	return s.blobs
 }

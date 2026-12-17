@@ -748,8 +748,10 @@ impl CmafWriter {
                 }
             }
         }
+        // Fragment timestamps are in source time; grid slots are relative to the window.
         let grid_us = self.cfg.grid_duration_ms.max(1000) * 1000;
-        let slot = (start_us.max(0) / grid_us) as u32;
+        let elapsed_us = start_us.saturating_sub(self.anchor_us);
+        let slot = self.cfg.start_segment.saturating_add((elapsed_us.max(0) / grid_us) as u32);
         if self.cfg.track_flags & FLAG_VIDEO == 0 {
             return slot;
         }
@@ -757,7 +759,7 @@ impl CmafWriter {
         // the first DTS to the seek anchor can shift the next IDR slightly
         // before the boundary. Never split the GOP at a later non-IDR part.
         let Some(current) = self.current_seg else {
-            return slot.max(self.cfg.start_segment);
+            return slot;
         };
         // Allow one frame at 12 fps; an unrelated mid-grid IDR stays in place.
         // Do not change tfdt, advance on a non-IDR part (which would split a
@@ -767,8 +769,8 @@ impl CmafWriter {
             return current;
         }
         if slot == current {
-            let next_grid_us = (i64::from(current) + 1).saturating_mul(grid_us);
-            if next_grid_us.saturating_sub(start_us) <= 83_334 {
+            let next_grid_us = (i64::from(current - self.cfg.start_segment) + 1) * grid_us;
+            if next_grid_us.saturating_sub(elapsed_us) <= 83_334 {
                 return current.saturating_add(1);
             }
         }

@@ -448,9 +448,6 @@ func TestLocalPOSIXBackendBypassesBlockCacheOnTier1Remux(t *testing.T) {
 	if svc.blockCachePtr.Load() != nil {
 		t.Fatal("local POSIX Tier-1 remux must not lazily allocate BlockReadAheadCache")
 	}
-	if svc.rangeProxyPtr.Load() != nil {
-		t.Fatal("local POSIX Tier-1 remux must not lazily start loopbackRangeProxy")
-	}
 	bcStats := svc.BlockCache().Stats()
 	if bcStats.Entries != 0 || bcStats.Misses != 0 || bcStats.Prefetches != 0 {
 		t.Fatalf("local POSIX Tier-1 remux must bypass BlockReadAheadCache completely, got stats=%+v", bcStats)

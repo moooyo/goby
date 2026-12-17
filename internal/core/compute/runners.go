@@ -301,30 +301,19 @@ func (r *HelperPoolRunner) BatchSize() int {
 	return DefaultRemoteBatchSegments
 }
 
-// boundVideoBatch sets an explicit DurationMS (and clamps natural-GOP
-// SegmentSchedule) on finite-batch video-only transcode windows across ALL
-// encode backends (software and hardware VAAPI/NVENC/QSV/VideoToolbox/Vulkan)
-// so encoders stop cleanly at the batch boundary instead of over-encoding into
-// subsequent GOPs and requiring an OpCancel roundtrip on every batch.
-// Shorter explicit windows are preserved, and audio/muxed pipelines are left untouched.
+// End finite video-only batches at the encoder for both software and hardware.
 func boundVideoBatch(p *helperwire.JobStartPayload, batch int) {
-	if batch <= 0 || p.Mode != ModeWindowCMAF || p.AudioStreamIndex >= 0 {
-		return
+	if batch > 0 && p.Mode == ModeWindowCMAF && p.AudioStreamIndex < 0 {
+		p.DurationMS = boundGridBatch(p.DurationMS, p.GridDurationMS, batch)
 	}
-	var limitMS int64
-	if len(p.SegmentSchedule) > 0 {
-		endIdx := min(batch, len(p.SegmentSchedule))
-		p.SegmentSchedule = p.SegmentSchedule[:endIdx]
-		limitMS = p.SegmentSchedule[endIdx-1].EndMS - p.SegmentSchedule[0].StartMS
-	} else if p.GridDurationMS > 0 {
-		limitMS = int64(batch) * p.GridDurationMS
+}
+
+func boundGridBatch(durationMS, gridMS int64, batch int) int64 {
+	limitMS := int64(batch) * gridMS
+	if durationMS > 0 {
+		return min(durationMS, limitMS)
 	}
-	if limitMS <= 0 {
-		return
-	}
-	if p.DurationMS <= 0 || p.DurationMS > limitMS {
-		p.DurationMS = limitMS
-	}
+	return limitMS
 }
 
 var (

@@ -13,7 +13,6 @@ import (
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/api/router"
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -47,25 +46,12 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby: migrate postgres schema: %w", err)
 	}
 
-	customPool := pools.Background
-	if customPool == nil {
-		customPool = pools.Foreground
-	}
-	customBlobs, derivedBlobs, err := blob.BuildStores(blob.StoreConfig{
-		BlobDir: cfg.BlobDir,
-	}, customPool)
-	if err != nil {
-		return nil, fmt.Errorf("goby: %w", err)
-	}
-
 	storageReg := storage.NewBackendRegistry(cfg.storageRegistryConfig())
 	preLC.AddCloser("storage_registry", func(context.Context) error { storageReg.Close(); return nil })
 
 	deps := Dependencies{
 		Logger:       logger,
 		Pools:        pools,
-		CustomBlobs:  customBlobs,
-		Blobs:        derivedBlobs,
 		IdentityOpts: []identity.Option{identity.WithRequireAuthGen(true)},
 	}
 	fillPGDependencies(cfg, pools, storageReg, &deps)

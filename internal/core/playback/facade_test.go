@@ -100,7 +100,7 @@ func TestBuildTicketClaimsAppliesUserBitrateCapAndBurnInProfile(t *testing.T) {
 	}
 
 	claims := BuildTicketClaims(principal, 101, 4, plan, true, "/media/v1/assets/101/")
-	if claims.AllowDirect || !claims.AllowTranscode || claims.AllowDownload {
+	if claims.AllowDirect || !claims.AllowTranscode || claims.AllowDownload || !claims.FixedAudioGrid {
 		t.Fatalf("unexpected grant flags: %+v", claims)
 	}
 	if claims.MaxBitrateBPS != 8_000_000 {

@@ -176,15 +176,14 @@ func newImageService(maxEntries int) *imageService {
 // ServeImage delivers an artwork blob, performing quantized proportional
 // downscaling and unified caching with singleflight deduplication. When no
 // resize or format conversion is needed (or the source is already smaller than
-// the target bounds), it serves the original blob directly via ServeBlob
-// without upscaling.
+// the target bounds), it serves the original without upscaling.
 func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http.Request, req ImageRequest) error {
 	qReq := QuantizeImageRequest(req)
 	if !blob.IsValidKey(qReq.BlobKey) {
 		return fmt.Errorf("%w: invalid blob key", ErrInvalidRequest)
 	}
 	if qReq.MaxWidth == 0 && qReq.MaxHeight == 0 && qReq.Format == "" {
-		return s.ServeBlob(ctx, w, r, qReq.BlobKey)
+		return s.serveBlobFrom(ctx, w, r, s.imageBlobs, qReq.BlobKey)
 	}
 
 	outFmt := qReq.Format
@@ -204,7 +203,7 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	etag := `"img-` + derivedHex[:24] + `"`
 
 	if _, ok := s.imaging.passthrough.Get(cacheKey, 0); ok {
-		return s.ServeBlob(ctx, w, r, qReq.BlobKey)
+		return s.serveBlobFrom(ctx, w, r, s.imageBlobs, qReq.BlobKey)
 	}
 
 	compute := func(computeCtx context.Context) ([]byte, error) {
@@ -235,7 +234,7 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	if err != nil {
 		if errors.Is(err, errImagePassthrough) {
 			s.imaging.passthrough.Put(cacheKey, struct{}{}, 0)
-			return s.ServeBlob(ctx, w, r, qReq.BlobKey)
+			return s.serveBlobFrom(ctx, w, r, s.imageBlobs, qReq.BlobKey)
 		}
 		return err
 	}
@@ -272,10 +271,10 @@ func detectRenderedImageContentType(data []byte, outFmt string) string {
 }
 
 func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFmt string) ([]byte, error) {
-	if s.customBlobs == nil {
+	if s.imageBlobs == nil {
 		return nil, ErrBlobNotFound
 	}
-	rc, _, err := s.customBlobs.Get(ctx, qReq.BlobKey)
+	rc, _, err := s.imageBlobs.Get(ctx, qReq.BlobKey)
 	if err != nil {
 		return nil, mapBlobError(err)
 	}

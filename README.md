@@ -8,7 +8,7 @@ Goby is a single-instance Linux media server for Web Player, Web Admin, and thir
 - [Architecture index](docs/architecture/README.md) — runtime boundaries, storage, and playback contracts.
 - [Runtime, ownership and consistency](docs/architecture/clean-room-architecture-rfc.md) — process boundaries and transaction ownership.
 - [Library, storage and recovery](docs/architecture/library-and-storage.md) — 4-layer logical catalog, physical evidence, local derivative caches, and PostgreSQL backup.
-- [Playback, delivery and compute](docs/architecture/playback.md) — direct play, unified track-independent CMAF/MSE & WebCodecs single-pass compositor, 4-coordinate timeline, client direct-PCM `AudioWorklet` WASM audio & Canvas 2D `ImageBitmap` subtitle compositing, pure-Rust MKV/MP4 Tier-1 remux, and in-place `OpSeek` compute scheduling.
+- [Playback, delivery and compute](docs/architecture/playback.md) — direct play, track-independent CMAF/MSE, fixed-grid video transcode, WASM audio, and in-place seek.
 - [Native and Media API](docs/api/v1-openapi.json) and [Admin API](docs/api/admin-v1-openapi.json) — OpenAPI contracts.
 - [Capacity measurements](docs/benchmarks/execution-boundaries.md) and [v9 A/B benchmarks](docs/benchmarks/v9-architecture-convergence.md) — tested loads, execution boundaries, and v8 → v9 measurements.
 - [Decision archive](docs/history/README.md) — historical RFCs and verification records.
@@ -31,7 +31,7 @@ Open Web Player at `http://127.0.0.1:8096/` and Web Admin at `http://127.0.0.1:8
 
 - **Two first-party delivery paths:** Direct HTTP File (native `<video>` HTTP Range) and Unified Track-Independent CMAF/MSE (with thin HLS `.m3u8` formatting for Emby clients and legacy Safari).
 - **Server-side rate limiting:** Per-user concurrent media download caps (`GOBY_MAX_DOWNLOADS_PER_USER`) and optional token-bucket bandwidth limits (`GOBY_MAX_BANDWIDTH_MBPS_PER_USER`) are enforced in Go HTTP middleware across both `/media/v1/*` and Emby streaming routes.
-- **Backup and restore:** All authoritative state lives in PostgreSQL 17 (including custom artwork in `custom_blobs`). Back up with `pgBackRest` or `pg_dump`; with `GOBY_TICKET_SECRET` set, the `goby` container uses a single rebuildable cache volume (`goby-cache:/var/cache/goby`) and the in-process search index rebuilds automatically on startup.
+- **Backup and restore:** Back up PostgreSQL 17 (including uploaded artwork and curated subtitles) along with the imported artwork volume. The separate `goby-cache` volume is rebuildable. See the [backup procedure](deploy/oci/README.md#backup-and-restore).
 
 ## Verification
 

@@ -146,7 +146,7 @@ func (p *fakeArtworkProvider) FetchWithArtwork(context.Context, ProviderMetadata
 	return p.doc.Clone(), p.artwork, nil
 }
 
-func TestScrapedAndSidecarArtworkRouteToDerivedBlobs(t *testing.T) {
+func TestScrapedAndSidecarArtworkUseImportedStore(t *testing.T) {
 	ctx := context.Background()
 	repo := &memMetadataRepo{
 		items: map[int64]StoredMetadata{
@@ -156,14 +156,14 @@ func TestScrapedAndSidecarArtworkRouteToDerivedBlobs(t *testing.T) {
 		},
 	}
 	customBlobs := blob.NewMemoryStore()
-	derivedBlobs := blob.NewMemoryStore()
+	importedArtwork := blob.NewMemoryStore()
 
 	scrapedPNG := append(append([]byte(nil), pngMagic...), 0x01, 0x02, 0x03, 0x04)
 	sidecarJPG := append(append([]byte(nil), jpegMagic...), 0xAA, 0xBB, 0xCC, 0xDD)
 	uploadedPNG := append(append([]byte(nil), pngMagic...), 0x09, 0x08, 0x07, 0x06)
 
 	svc := NewService(repo, customBlobs,
-		WithDerivedBlobs(derivedBlobs),
+		WithImportedArtwork(importedArtwork),
 		WithProvider(&fakeArtworkProvider{
 			name:    "tmdb",
 			doc:     metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "movie", Title: "Dune"},
@@ -171,20 +171,20 @@ func TestScrapedAndSidecarArtworkRouteToDerivedBlobs(t *testing.T) {
 		}),
 	)
 
-	// 1. Scraped artwork -> derivedBlobs ONLY (zero writes to customBlobs).
+	// 1. Scraped artwork -> importedArtwork ONLY (zero writes to customBlobs).
 	scraped, err := svc.RunScraper(ctx, 1, "tmdb", ScrapeRequest{Kind: "movie", Title: "Dune"})
 	if err != nil {
 		t.Fatalf("RunScraper: %v", err)
 	}
 	scrapedKey := scraped.Canonical.Artwork["poster"]
-	if _, err := derivedBlobs.Stat(ctx, scrapedKey); err != nil {
-		t.Fatalf("expected scraped poster in derivedBlobs: %v", err)
+	if _, err := importedArtwork.Stat(ctx, scrapedKey); err != nil {
+		t.Fatalf("expected scraped poster in importedArtwork: %v", err)
 	}
 	if _, err := customBlobs.Stat(ctx, scrapedKey); !errors.Is(err, blob.ErrNotFound) {
 		t.Fatalf("expected scraped poster absent from customBlobs, got %v", err)
 	}
 
-	// 2. Sidecar artwork -> derivedBlobs ONLY (zero writes to customBlobs).
+	// 2. Sidecar artwork -> importedArtwork ONLY (zero writes to customBlobs).
 	be := storage.NewMemoryBackend()
 	if err := be.Put("Arrival (2016)/poster.jpg", sidecarJPG, 1, ""); err != nil {
 		t.Fatalf("Put sidecar: %v", err)
@@ -197,14 +197,14 @@ func TestScrapedAndSidecarArtworkRouteToDerivedBlobs(t *testing.T) {
 		t.Fatalf("ImportSidecarWithHints: %v", err)
 	}
 	sidecarKey := sidecarMeta.Canonical.Artwork["poster"]
-	if _, err := derivedBlobs.Stat(ctx, sidecarKey); err != nil {
-		t.Fatalf("expected sidecar poster in derivedBlobs: %v", err)
+	if _, err := importedArtwork.Stat(ctx, sidecarKey); err != nil {
+		t.Fatalf("expected sidecar poster in importedArtwork: %v", err)
 	}
 	if _, err := customBlobs.Stat(ctx, sidecarKey); !errors.Is(err, blob.ErrNotFound) {
 		t.Fatalf("expected sidecar poster absent from customBlobs, got %v", err)
 	}
 
-	// 3. Admin UploadArtwork -> customBlobs ONLY (zero writes to derivedBlobs).
+	// 3. Admin UploadArtwork -> customBlobs ONLY (zero writes to importedArtwork).
 	uploaded, err := svc.UploadArtwork(ctx, 3, "poster", uploadedPNG)
 	if err != nil {
 		t.Fatalf("UploadArtwork: %v", err)
@@ -213,7 +213,7 @@ func TestScrapedAndSidecarArtworkRouteToDerivedBlobs(t *testing.T) {
 	if _, err := customBlobs.Stat(ctx, uploadedKey); err != nil {
 		t.Fatalf("expected uploaded poster in customBlobs: %v", err)
 	}
-	if _, err := derivedBlobs.Stat(ctx, uploadedKey); !errors.Is(err, blob.ErrNotFound) {
-		t.Fatalf("expected uploaded poster absent from derivedBlobs, got %v", err)
+	if _, err := importedArtwork.Stat(ctx, uploadedKey); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("expected uploaded poster absent from importedArtwork, got %v", err)
 	}
 }

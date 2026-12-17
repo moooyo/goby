@@ -382,7 +382,7 @@ func TestRealRustHelperScanFontNamesMmapSubsetAndPrecomputedManifests(t *testing
 	}
 	defer func() { _ = posixBE.Close() }()
 
-	subs, fonts, err := media.RunExtractSubtitles(ctx, cpuPool, posixBE, "subs.mkv", []int{1, 2}, true)
+	subs, fonts, err := media.RunExtractSubtitles(ctx, cpuPool, nil, posixBE, "subs.mkv", []int{1, 2}, true)
 	if err != nil {
 		t.Fatalf("RunExtractSubtitles: %v", err)
 	}

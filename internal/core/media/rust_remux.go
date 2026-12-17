@@ -16,7 +16,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/platform/netguard"
 	"github.com/moooyo/goby/internal/platform/segcache"
-	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const (
@@ -27,16 +26,10 @@ const (
 
 var rustRemuxJobSeq atomic.Uint64
 
-// RustRemuxInput identifies the media source for a RustRemuxEngine job.
-// Callers may supply:
-//   - File (an open read-only *os.File passed zero-copy via SCM_RIGHTS; caller owns lifecycle),
-//   - RangeURL (a loopback HTTP Range proxy URL or local file path), or
-//   - Backend + RelPath (resolved automatically to a POSIX FD, loopback range bridge URL, or temp file).
+// RustRemuxInput is a caller-owned file descriptor or a loopback Range lease.
 type RustRemuxInput struct {
 	File        *os.File
 	RangeURL    string
-	Backend     storage.Backend
-	RelPath     string
 	InputFormat string
 	// StreamKey optionally identifies the logical asset revision (for example
 	// "asset:42:r1") so stateless CPU worker pool dispatch routes repeated
@@ -47,9 +40,6 @@ type RustRemuxInput struct {
 func remuxStreamKey(in RustRemuxInput) string {
 	if k := strings.TrimSpace(in.StreamKey); k != "" {
 		return k
-	}
-	if p := strings.TrimSpace(in.RelPath); p != "" {
-		return "path:" + p
 	}
 	if in.File != nil {
 		if name := strings.TrimSpace(in.File.Name()); name != "" {
@@ -276,34 +266,18 @@ func (e *RustRemuxEngine) Enabled() bool {
 	return e != nil && e.pool != nil && e.pool.Enabled()
 }
 
-func (e *RustRemuxEngine) resolveInput(
-	ctx context.Context,
-	in RustRemuxInput,
-) (inFile *os.File, inputMode, inputURL string, cleanup func(), err error) {
+func resolveRemuxInput(in RustRemuxInput) (file *os.File, mode, rawURL string, err error) {
 	if in.File != nil {
-		return in.File, "fd", "", func() {}, nil
+		return in.File, "fd", "", nil
 	}
-	if u := strings.TrimSpace(in.RangeURL); u != "" {
-		lower := strings.ToLower(u)
-		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-			if !strings.HasPrefix(lower, "http://") || !netguard.IsLoopbackURL(u) {
-				return nil, "", "", nil, fmt.Errorf("rust_remux: %w: non-loopback range_url rejected", netguard.ErrBlockedAddress)
-			}
-			return nil, "range_url", u, func() {}, nil
-		}
-		return nil, "local_file", u, func() {}, nil
+	u := strings.TrimSpace(in.RangeURL)
+	if u == "" {
+		return nil, "", "", errors.New("rust_remux: input requires a file descriptor or Range URL")
 	}
-	if in.Backend != nil && strings.TrimSpace(in.RelPath) != "" {
-		f, rURL, clean, oerr := openRustMediaJobInput(ctx, in.Backend, in.RelPath)
-		if oerr != nil {
-			return nil, "", "", nil, oerr
-		}
-		if f != nil {
-			return f, "fd", "", clean, nil
-		}
-		return nil, "range_url", rURL, clean, nil
+	if !strings.HasPrefix(strings.ToLower(u), "http://") || !netguard.IsLoopbackURL(u) {
+		return nil, "", "", fmt.Errorf("rust_remux: %w: non-loopback range_url rejected", netguard.ErrBlockedAddress)
 	}
-	return nil, "", "", nil, errors.New("rust_remux: input requires File, RangeURL, or Backend+RelPath")
+	return nil, "range_url", u, nil
 }
 
 // BuildIndex opens an MKV/MP4 container on goby-cpu-worker and returns its
@@ -318,11 +292,10 @@ func (e *RustRemuxEngine) BuildIndex(
 	if !e.Enabled() {
 		return nil, fmt.Errorf("%w: rust remux cpu pool disabled", gpupool.ErrHelperUnavailable)
 	}
-	inFile, inputMode, inputURL, cleanup, err := e.resolveInput(ctx, input)
+	inFile, inputMode, inputURL, err := resolveRemuxInput(input)
 	if err != nil {
 		return nil, err
 	}
-	defer cleanup()
 
 	if gridMS <= 0 {
 		gridMS = cmaf.DefaultSegmentDurationMS
@@ -378,11 +351,10 @@ func (e *RustRemuxEngine) BuildInit(
 	if !e.Enabled() {
 		return nil, fmt.Errorf("%w: rust remux cpu pool disabled", gpupool.ErrHelperUnavailable)
 	}
-	inFile, inputMode, inputURL, cleanup, err := e.resolveInput(ctx, input)
+	inFile, inputMode, inputURL, err := resolveRemuxInput(input)
 	if err != nil {
 		return nil, err
 	}
-	defer cleanup()
 
 	spec := helperwire.RemuxInitSpec{
 		JobID:       fmt.Sprintf("remux-init-%d", rustRemuxJobSeq.Add(1)),
@@ -460,11 +432,10 @@ func (e *RustRemuxEngine) RemuxSegmentToArena(
 	if arena == nil || arena.File() == nil {
 		return RemuxSegmentResult{}, errors.New("rust_remux: nil arena file")
 	}
-	inFile, inputMode, inputURL, cleanup, err := e.resolveInput(ctx, input)
+	inFile, inputMode, inputURL, err := resolveRemuxInput(input)
 	if err != nil {
 		return RemuxSegmentResult{}, err
 	}
-	defer cleanup()
 
 	spec := buildRemuxSegmentSpec(inputMode, inputURL, input.InputFormat, req)
 	rawRes, err := e.pool.RunJobWithFDsAndArenaInLane(
@@ -499,11 +470,10 @@ func (e *RustRemuxEngine) RemuxSegment(
 	if !e.Enabled() {
 		return nil, RemuxSegmentResult{}, fmt.Errorf("%w: rust remux cpu pool disabled", gpupool.ErrHelperUnavailable)
 	}
-	inFile, inputMode, inputURL, cleanup, err := e.resolveInput(ctx, input)
+	inFile, inputMode, inputURL, err := resolveRemuxInput(input)
 	if err != nil {
 		return nil, RemuxSegmentResult{}, err
 	}
-	defer cleanup()
 
 	spec := buildRemuxSegmentSpec(inputMode, inputURL, input.InputFormat, req)
 	var out bytes.Buffer
@@ -567,11 +537,10 @@ func (e *RustRemuxEngine) RemuxRawAudioToArena(
 	if arena == nil || arena.File() == nil {
 		return RemuxRawAudioResult{}, errors.New("rust_remux: nil arena file")
 	}
-	inFile, inputMode, inputURL, cleanup, err := e.resolveInput(ctx, input)
+	inFile, inputMode, inputURL, err := resolveRemuxInput(input)
 	if err != nil {
 		return RemuxRawAudioResult{}, err
 	}
-	defer cleanup()
 
 	spec := buildRemuxRawAudioSpec(inputMode, inputURL, input.InputFormat, req)
 	rawRes, err := e.pool.RunJobWithFDsAndArenaInLane(
@@ -606,11 +575,10 @@ func (e *RustRemuxEngine) RemuxRawAudio(
 	if !e.Enabled() {
 		return nil, RemuxRawAudioResult{}, fmt.Errorf("%w: rust remux cpu pool disabled", gpupool.ErrHelperUnavailable)
 	}
-	inFile, inputMode, inputURL, cleanup, err := e.resolveInput(ctx, input)
+	inFile, inputMode, inputURL, err := resolveRemuxInput(input)
 	if err != nil {
 		return nil, RemuxRawAudioResult{}, err
 	}
-	defer cleanup()
 
 	spec := buildRemuxRawAudioSpec(inputMode, inputURL, input.InputFormat, req)
 	var out bytes.Buffer
@@ -658,11 +626,10 @@ func (e *RustRemuxEngine) ExtractTextSubtitles(
 	if !e.Enabled() {
 		return ExtractTextSubsResult{}, fmt.Errorf("%w: rust remux cpu pool disabled", gpupool.ErrHelperUnavailable)
 	}
-	inFile, inputMode, inputURL, cleanup, err := e.resolveInput(ctx, input)
+	inFile, inputMode, inputURL, err := resolveRemuxInput(input)
 	if err != nil {
 		return ExtractTextSubsResult{}, err
 	}
-	defer cleanup()
 
 	spec := helperwire.ExtractTextSubsSpec{
 		JobID:        fmt.Sprintf("remux-sub-%d", rustRemuxJobSeq.Add(1)),
@@ -724,11 +691,10 @@ func (e *RustRemuxEngine) ExtractPGSWindow(
 	if !e.Enabled() {
 		return ExtractPGSWindowResult{}, fmt.Errorf("%w: rust remux cpu pool disabled", gpupool.ErrHelperUnavailable)
 	}
-	inFile, inputMode, inputURL, cleanup, err := e.resolveInput(ctx, input)
+	inFile, inputMode, inputURL, err := resolveRemuxInput(input)
 	if err != nil {
 		return ExtractPGSWindowResult{}, err
 	}
-	defer cleanup()
 
 	spec := helperwire.ExtractPGSWindowSpec{
 		JobID:       fmt.Sprintf("remux-pgs-%d", rustRemuxJobSeq.Add(1)),

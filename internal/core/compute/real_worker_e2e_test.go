@@ -103,7 +103,7 @@ func TestRealWorkerEndToEnd_SlabAndTranscode(t *testing.T) {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
 	}
 	beforeProbeSlab := rt.CPUPool.Stats().SlabJobsServed
-	prober := media.NewRustMediaProber(rt.CPUPool, nil)
+	prober := media.NewRustMediaProber(rt.CPUPool, nil, nil)
 	facts, err := prober.Probe(ctx, memBE, "clip.mp4")
 	if err != nil {
 		t.Fatalf("RustMediaProber.Probe (slab): %v", err)

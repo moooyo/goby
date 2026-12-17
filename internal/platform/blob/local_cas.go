@@ -18,10 +18,8 @@ import (
 const defaultLocalCASTmpSweepAge = 1 * time.Hour
 
 // LocalCAS is the local disposable NVMe derivative directory store, sharded as
-// <root>/<key[0:2]>/<key[2:4]>/<key>. Deleting this directory is always safe
-// because authoritative curated assets live in PostgreSQL custom_blobs while
-// local derivatives (indexes, extracted subtitles, fonts, trickplay BIFs) are
-// rebuildable from source media.
+// <root>/<key[0:2]>/<key[2:4]>/<key>. The caller decides whether the store holds
+// rebuildable derivatives or persistent originals.
 type LocalCAS struct {
 	root         string
 	tmpDir       string
@@ -48,7 +46,7 @@ func (s *sectionFileReadCloser) Close() error {
 	return s.f.Close()
 }
 
-// NewLocalCAS initializes a local disposable NVMe derivative blob store rooted at root.
+// NewLocalCAS initializes a local content-addressed store rooted at root.
 func NewLocalCAS(root string, opts ...Option) (*LocalCAS, error) {
 	if strings.TrimSpace(root) == "" {
 		return nil, errors.New("blob: empty root directory")

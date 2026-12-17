@@ -207,18 +207,16 @@ func populateInlineInitSegments(
 
 	if m.Video != nil && m.Video.InitURL != "" {
 		var (
-			profile       = "cmaf-remux"
-			track         = "video"
-			preferNatural = true
+			profile = "cmaf-remux"
+			track   = "video"
+			natural = true
 		)
 		if plan.Tier == playback.TierWindowTranscode {
 			profile = plan.ProfileHash
-			if plan.ForceTranscode || hasSubWindow {
-				preferNatural = false
-				track = windowTrack("video")
-			}
+			natural = false
+			track = windowTrack("video")
 		}
-		if raw, ok := mp.LookupCachedInitSegment(ctx, asset.ID, asset.MediaRevision, profile, track, preferNatural); ok {
+		if raw, ok := mp.LookupCachedInitSegment(ctx, asset.ID, asset.MediaRevision, profile, track, natural); ok {
 			b64 := base64.StdEncoding.EncodeToString(raw)
 			m.Video.InitMP4B64 = b64
 			if len(m.VideoVariants) > 0 && m.VideoVariants[0].InitURL == m.Video.InitURL {
@@ -230,9 +228,9 @@ func populateInlineInitSegments(
 	if m.Audio != nil && !m.Audio.WasmRaw && m.Audio.InitURL != "" && plan.SelectedAudioIdx >= 0 {
 		baseTrack := fmt.Sprintf("audio-%d", plan.SelectedAudioIdx)
 		var (
-			profile       = "cmaf-remux"
-			track         = baseTrack
-			preferNatural = true
+			profile = "cmaf-remux"
+			track   = baseTrack
+			natural = true
 		)
 		switch {
 		case plan.Tier == playback.TierCMAFRemux,
@@ -245,12 +243,10 @@ func populateInlineInitSegments(
 			if profile == "" {
 				profile = plan.ProfileHash
 			}
-			if plan.ForceTranscode || hasSubWindow {
-				preferNatural = false
-				track = windowTrack(baseTrack)
-			}
+			natural = false
+			track = windowTrack(baseTrack)
 		}
-		if raw, ok := mp.LookupCachedInitSegment(ctx, asset.ID, asset.MediaRevision, profile, track, preferNatural); ok {
+		if raw, ok := mp.LookupCachedInitSegment(ctx, asset.ID, asset.MediaRevision, profile, track, natural); ok {
 			b64 := base64.StdEncoding.EncodeToString(raw)
 			m.Audio.InitMP4B64 = b64
 			for i := range m.AudioTracks {

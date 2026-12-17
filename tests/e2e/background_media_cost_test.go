@@ -47,23 +47,28 @@ func startBackgroundMediaCost(t *testing.T, ctx context.Context, dir string, pre
 				close(done)
 			}
 		}()
-		facts, err := media.NewRustMediaProber(pool, nil).Probe(ctx, backend, "sample.mp4")
+		facts, err := media.NewRustMediaProber(pool, nil, nil).Probe(ctx, backend, "sample.mp4")
 		if err != nil || facts.DurationMS < 15000 {
 			t.Errorf("probe: dur=%d err=%v", facts.DurationMS, err)
 			return jobs.PermanentError(fmt.Errorf("bad probe"))
 		}
+		file, _, err := backend.OpenSeekable(ctx, "sample.mp4")
+		if err != nil {
+			return jobs.PermanentError(err)
+		}
+		defer file.Close()
 		remuxEng := media.NewRustRemuxEngine(pool)
-		idx, idxErr := remuxEng.BuildIndex(ctx, media.RustRemuxInput{Backend: backend, RelPath: "sample.mp4"}, 4000, 0, []int{1})
+		idx, idxErr := remuxEng.BuildIndex(ctx, media.RustRemuxInput{File: file.(*os.File)}, 4000, 0, []int{1})
 		if idxErr != nil || idx == nil {
 			t.Errorf("rust build_index: err=%v", idxErr)
 			return jobs.PermanentError(fmt.Errorf("bad index"))
 		}
-		subs, _, err := media.RunExtractSubtitles(ctx, pool, backend, "caption.mkv", []int{2}, false)
+		subs, _, err := media.RunExtractSubtitles(ctx, pool, nil, backend, "caption.mkv", []int{2}, false)
 		if err != nil || len(subs) != 1 || !bytes.Contains(subs[0].Data, []byte("Mixed media")) {
 			t.Errorf("subtitle: %v", err)
 			return jobs.PermanentError(fmt.Errorf("bad subtitle"))
 		}
-		data, err := media.RunBuildBIF(ctx, pool, backend, "sample.mp4", 10000, 320)
+		data, err := media.RunBuildBIF(ctx, pool, nil, backend, "sample.mp4", 10000, 320)
 		if err != nil {
 			t.Error(err)
 			return jobs.PermanentError(err)

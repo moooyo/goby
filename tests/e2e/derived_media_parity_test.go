@@ -60,11 +60,11 @@ func TestDerivedMediaHelperParity(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer local.Close()
-			a, _, err := media.RunExtractSubtitles(ctx, old, local, name, []int{2}, false)
+			a, _, err := media.RunExtractSubtitles(ctx, old, nil, local, name, []int{2}, false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			b, _, err := media.RunExtractSubtitles(ctx, newPool, local, name, []int{2}, false)
+			b, _, err := media.RunExtractSubtitles(ctx, newPool, nil, local, name, []int{2}, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -77,11 +77,11 @@ func TestDerivedMediaHelperParity(t *testing.T) {
 		t.Run(filepath.Base(name), func(t *testing.T) {
 			if name == "sample.mkv" {
 				for _, indices := range [][]int{{2}, {2, 2}, {2, 999}, nil} {
-					a, f, err := media.RunExtractSubtitles(ctx, old, backend, name, indices, true)
+					a, f, err := media.RunExtractSubtitles(ctx, old, nil, backend, name, indices, true)
 					if err != nil {
 						t.Fatal(err)
 					}
-					b, g, err := media.RunExtractSubtitles(ctx, newPool, backend, name, indices, true)
+					b, g, err := media.RunExtractSubtitles(ctx, newPool, nil, backend, name, indices, true)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -91,11 +91,11 @@ func TestDerivedMediaHelperParity(t *testing.T) {
 				}
 			}
 			for _, interval := range []int64{3000, 10000} {
-				a, err := media.RunBuildBIF(ctx, old, backend, name, interval, 320)
+				a, err := media.RunBuildBIF(ctx, old, nil, backend, name, interval, 320)
 				if err != nil {
 					t.Fatal(err)
 				}
-				b, err := media.RunBuildBIF(ctx, newPool, backend, name, interval, 320)
+				b, err := media.RunBuildBIF(ctx, newPool, nil, backend, name, interval, 320)
 				if err != nil {
 					t.Fatal(err)
 				}

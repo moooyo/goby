@@ -308,8 +308,8 @@ func TestTier1PureGoCMAFRemuxZeroFFmpeg(t *testing.T) {
 
 	// Transcoder is intentionally nil to prove Tier 1 runs 100% pure-Go with zero FFmpeg.
 	svc, err := NewService(Config{
-		Signer:       newTestSigner(t),
-		Segments:     segStore,
+		Signer:      newTestSigner(t),
+		Segments:    segStore,
 		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
@@ -445,8 +445,8 @@ func TestTier2DemuxedHybridPureGoVideoAndTranscodedAudioOnly(t *testing.T) {
 
 	mockTC := &mockTranscodeProvider{nodeTag: "node1"}
 	svc, err := NewService(Config{
-		Signer:       newTestSigner(t),
-		Transcoder:   mockTC,
+		Signer:      newTestSigner(t),
+		Transcoder:  mockTC,
 		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
@@ -729,7 +729,7 @@ func TestBlobServingImmutableAnd304NotModified(t *testing.T) {
 	}
 
 	svc, err := NewService(Config{
-		Signer: newTestSigner(t),
+		Signer:      newTestSigner(t),
 		CustomBlobs: blobStore,
 	})
 	if err != nil {
@@ -839,7 +839,7 @@ func TestIndexCacheConcurrentSingleflight(t *testing.T) {
 
 	countingBackend := &countingReaderAtBackend{Backend: memStore, opens: &openCount}
 	svc, err := NewService(Config{
-		Signer:       newTestSigner(t),
+		Signer:      newTestSigner(t),
 		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
@@ -1015,7 +1015,7 @@ func TestServeHybridMasterSubpathAndPrefixResolution(t *testing.T) {
 	defer func() { _ = memStore.Close() }()
 
 	svc, err := NewService(Config{
-		Signer:       newTestSigner(t),
+		Signer:      newTestSigner(t),
 		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
@@ -1437,7 +1437,7 @@ func TestLocalPOSIXBackendSkipsRemoteRangeAndTier3IndexBuild(t *testing.T) {
 		}
 	}
 
-	t.Run("POSIX backend skips OpenRemoteRangeURL and shares natural-GOP index across Tier 3 and Tier 2", func(t *testing.T) {
+	t.Run("POSIX video transcode bypasses the remote proxy and the source index", func(t *testing.T) {
 		spy := newTestRemuxEngine()
 		mockTC := &mockTranscodeProvider{nodeTag: "posix-node"}
 		svc, err := NewService(Config{
@@ -1451,20 +1451,6 @@ func TestLocalPOSIXBackendSkipsRemoteRangeAndTier3IndexBuild(t *testing.T) {
 		}
 		defer func() { _ = svc.Close() }()
 
-		// Forced fixed-grid Tier 3 skips BuildIndex completely.
-		for _, assetID := range []int64{801, 802} {
-			claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: assetID, MediaRevision: 1, AllowTranscode: true, FixedAudioGrid: true}
-			rec := httptest.NewRecorder()
-			if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, assetID, "1080p-8m-h264-aac-111111", 0); err != nil {
-				t.Fatalf("ServeTranscodeSegment(fixed asset=%d): %v", assetID, err)
-			}
-		}
-		if got := spy.buildCalls.Load(); got != 0 {
-			t.Fatalf("FixedAudioGrid Tier 3 invoked BuildIndex %d times, want 0", got)
-		}
-
-		// Default Tier 3 video transcode on POSIX MP4 and MKV must NOT attach
-		// OpenRemoteRangeURL, and resolves the natural-GOP SegmentSchedule once per asset.
 		for _, assetID := range []int64{801, 802} {
 			claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: assetID, MediaRevision: 1, AllowTranscode: true}
 			rec := httptest.NewRecorder()
@@ -1476,16 +1462,15 @@ func TestLocalPOSIXBackendSkipsRemoteRangeAndTier3IndexBuild(t *testing.T) {
 			if last.OpenRemoteRangeURL != nil {
 				t.Fatalf("Tier 3 POSIX asset=%d unexpectedly attached OpenRemoteRangeURL", assetID)
 			}
-			if len(last.SegmentSchedule) == 0 {
-				t.Fatalf("Tier 3 POSIX asset=%d expected natural-GOP SegmentSchedule", assetID)
+			if len(last.SegmentSchedule) != 0 {
+				t.Fatalf("Tier 3 POSIX asset=%d unexpectedly used the source schedule", assetID)
 			}
 		}
-		if got := spy.buildCalls.Load(); got != 2 {
-			t.Fatalf("Tier 3 POSIX transcode invoked BuildIndex %d times, want 2", got)
+		if got := spy.buildCalls.Load(); got != 0 {
+			t.Fatalf("Tier 3 POSIX transcode invoked BuildIndex %d times, want 0", got)
 		}
 
-		// Tier 2 hybrid audio on POSIX MP4 and MKV reuses the cached natural-GOP index
-		// with zero additional BuildIndex calls and zero OpenRemoteRangeURL attachment.
+		// Tier 2 alone loads the natural-GOP indexes and still uses local files.
 		for _, tc := range []struct {
 			assetID int64
 			track   string
@@ -1508,7 +1493,7 @@ func TestLocalPOSIXBackendSkipsRemoteRangeAndTier3IndexBuild(t *testing.T) {
 			}
 		}
 		if got := spy.buildCalls.Load(); got != 2 {
-			t.Fatalf("expected Tier 2 to reuse cached index from Tier 3 (buildCalls=%d, want 2)", got)
+			t.Fatalf("Tier 2 BuildIndex calls = %d, want 2", got)
 		}
 	})
 
@@ -1557,129 +1542,92 @@ func TestLocalPOSIXBackendSkipsRemoteRangeAndTier3IndexBuild(t *testing.T) {
 				t.Fatalf("Tier 2 non-POSIX asset=%d expected SegmentSchedule", tc.assetID)
 			}
 		}
-		// Tier 3 and Tier 2 share the exact same cached natural-GOP index (1 BuildIndex per asset).
+		// Only Tier 2 builds an index (one per asset).
 		if got := spy.buildCalls.Load(); got != 2 {
 			t.Fatalf("non-POSIX Tier 3 + Tier 2 invoked BuildIndex %d times, want 2", got)
 		}
 	})
 }
 
-func TestTier3NaturalGOPPlaylistAndSegmentAlignment(t *testing.T) {
-	// Variable natural-GOP MP4 schedule: [0..5000), [5000..11000), [11000..14000).
-	mp4FixtureBytes := buildVariableGOPSyntheticAVMP4([]int{5, 6, 3})
-	aviBytes := bytes.Repeat([]byte("RIFF-AVI-UNINDEXABLE"), 16)
-
-	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{
-		"movies/ngop.mp4":   mp4FixtureBytes,
-		"movies/legacy.avi": aviBytes,
-	})
+func TestTier3FixedGridPlaylistAndSeekIgnoreSourceGOP(t *testing.T) {
+	// The input has natural 5s, 6s, and 3s segments; the encoder uses a 4s grid.
+	fixture := buildVariableGOPSyntheticAVMP4([]int{5, 6, 3})
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movie.mp4": fixture})
 	if err != nil {
-		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+		t.Fatal(err)
 	}
-	defer func() { _ = mem.Close() }()
-
-	remuxEng := newTestRemuxEngine()
-	mockTC := &mockTranscodeProvider{nodeTag: "ngop-node"}
+	t.Cleanup(func() { _ = mem.Close() })
+	remux := newTestRemuxEngine()
+	transcoder := &mockTranscodeProvider{nodeTag: "fixed-grid"}
+	asset := AssetMeta{
+		AssetID: 1, LibraryID: 1, RelPath: "movie.mp4", FileSize: int64(len(fixture)),
+		Container: "mp4", DurationMS: 14_000, MediaRevision: 1,
+	}
 	svc, err := NewService(Config{
-		Signer:      newTestSigner(t),
-		Transcoder:  mockTC,
-		RemuxEngine: remuxEng,
-		Assets: &mapAssetResolver{
-			backend: mem,
-			assets: map[int64]AssetMeta{
-				9501: {
-					AssetID:       9501,
-					LibraryID:     1,
-					RelPath:       "movies/ngop.mp4",
-					FileSize:      int64(len(mp4FixtureBytes)),
-					Container:     "mp4",
-					DurationMS:    14_000,
-					MediaRevision: 1,
-					AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
-				},
-				9502: {
-					AssetID:       9502,
-					LibraryID:     1,
-					RelPath:       "movies/legacy.avi",
-					FileSize:      int64(len(aviBytes)),
-					Container:     "avi",
-					DurationMS:    14_000,
-					MediaRevision: 1,
-				},
-			},
-		},
+		Signer: newTestSigner(t), Transcoder: transcoder, RemuxEngine: remux,
+		Assets: &mapAssetResolver{backend: mem, assets: map[int64]AssetMeta{asset.AssetID: asset}},
 	})
 	if err != nil {
-		t.Fatalf("NewService: %v", err)
+		t.Fatal(err)
 	}
-	defer func() { _ = svc.Close() }()
+	t.Cleanup(func() { _ = svc.Close() })
+	if _, err := svc.getOrLoadIndex(t.Context(), asset); err != nil {
+		t.Fatalf("prime source index: %v", err)
+	}
 
 	const profile = "1080p-8m-h264-none-1920x1080-b8000-c0-d8-tm0-an-sn"
-	claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 9501, MediaRevision: 1, AllowTranscode: true}
-	ctx := WithTicketClaims(context.Background(), claims)
+	for _, tc := range []struct {
+		name       string
+		start, end int64
+		wantCount  string
+		wantEnd    string
+	}{
+		{"whole", 0, 0, "4", "8000"},
+		{"subwindow", 5_500, 12_500, "2", "7000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: asset.AssetID, MediaRevision: 1, AllowTranscode: true,
+				SegmentStartMS: tc.start, SegmentEndMS: tc.end}
+			ctx := WithTicketClaims(t.Context(), claims)
+			pl := httptest.NewRecorder()
+			if err := svc.ServeTranscodePlaylist(ctx, pl, httptest.NewRequest(http.MethodGet, "/", nil), asset.AssetID, profile, ""); err != nil {
+				t.Fatal(err)
+			}
+			if body := pl.Body.String(); !strings.Contains(body, "#EXTINF:4.000,") || strings.Contains(body, "#EXTINF:5.000,") {
+				t.Fatalf("playlist does not use the fixed grid: %s", body)
+			}
 
-	// 1. Tier-3 playlist for indexable MKV emits exact natural-GOP #EXTINF durations (5.000, 6.000, 3.000).
-	plRec := httptest.NewRecorder()
-	if err := svc.ServeTranscodePlaylist(ctx, plRec, httptest.NewRequest(http.MethodGet, "/", nil), 9501, profile, ""); err != nil {
-		t.Fatalf("ServeTranscodePlaylist(mkv): %v", err)
-	}
-	plBody := plRec.Body.String()
-	for _, want := range []string{"#EXTINF:5.000,", "#EXTINF:6.000,", "#EXTINF:3.000,"} {
-		if !strings.Contains(plBody, want) {
-			t.Fatalf("Tier-3 MKV playlist missing %q:\n%s", want, plBody)
-		}
-	}
+			out := httptest.NewRecorder()
+			seek := httptest.NewRequest(http.MethodGet, "/seg/at.m4s?from_ms=4800", nil)
+			if err := svc.ServeTranscodeSegment(ctx, out, seek, claims, asset.AssetID, profile, seekByTimeSegmentIndex); err != nil {
+				t.Fatal(err)
+			}
+			if h := out.Header(); h.Get(headerGobySegIndex) != "1" || h.Get(headerGobySegCount) != tc.wantCount || h.Get(headerGobySegEndMS) != tc.wantEnd {
+				t.Fatalf("unexpected seek headers: %v", h)
+			}
+			calls := transcoder.snapshotCalls()
+			got := calls[len(calls)-1]
+			if got.SegmentIndex != 1 || got.StartMS != tc.start+4_000 || got.GridMS != 4_000 || len(got.SegmentSchedule) != 0 {
+				t.Fatalf("seek dispatched on the wrong timeline: %+v", got)
+			}
 
-	// 2. Tier-3 segment 1 delivers natural-GOP [5000, 11000) StartMS/DurationMS,
-	// attaches SegmentSchedule, and emits matching X-Goby-Seg-End-MS: 11000 header.
-	segRec := httptest.NewRecorder()
-	if err := svc.ServeTranscodeSegment(ctx, segRec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 9501, profile, 1); err != nil {
-		t.Fatalf("ServeTranscodeSegment(mkv seg 1): %v", err)
-	}
-	if got := segRec.Header().Get(headerGobySegEndMS); got != "11000" {
-		t.Fatalf("X-Goby-Seg-End-MS = %q, want 11000", got)
-	}
-	if got := segRec.Header().Get(headerGobySegCount); got != "3" {
-		t.Fatalf("X-Goby-Seg-Count = %q, want 3", got)
-	}
-	calls := mockTC.snapshotCalls()
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 transcode call, got %d", len(calls))
-	}
-	if calls[0].StartMS != 5000 || calls[0].DurationMS != 6000 || len(calls[0].SegmentSchedule) != 3 {
-		t.Fatalf("Tier-3 MKV seg 1 req = start:%d dur:%d schedLen:%d, want 5000/6000/3", calls[0].StartMS, calls[0].DurationMS, len(calls[0].SegmentSchedule))
-	}
-
-	// 3. Time-addressed seek alias at.m4s?from_ms=7500 resolves to natural-GOP seg 1 (5000..11000).
-	seekRec := httptest.NewRecorder()
-	if err := svc.ServeTranscodeSegment(ctx, seekRec, httptest.NewRequest(http.MethodGet, "/seg/at.m4s?from_ms=7500", nil), claims, 9501, profile, seekByTimeSegmentIndex); err != nil {
-		t.Fatalf("ServeTranscodeSegment(mkv seek): %v", err)
-	}
-	if got := seekRec.Header().Get(headerGobySegIndex); got != "1" {
-		t.Fatalf("seek X-Goby-Seg-Index = %q, want 1", got)
-	}
-	if got := seekRec.Header().Get(headerGobySegEndMS); got != "11000" {
-		t.Fatalf("seek X-Goby-Seg-End-MS = %q, want 11000", got)
-	}
-
-	// 4. Unindexable AVI falls back cleanly to 4.000s fixed grid without error.
-	aviClaims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 9502, MediaRevision: 1, AllowTranscode: true}
-	aviCtx := WithTicketClaims(context.Background(), aviClaims)
-	aviPlRec := httptest.NewRecorder()
-	if err := svc.ServeTranscodePlaylist(aviCtx, aviPlRec, httptest.NewRequest(http.MethodGet, "/", nil), 9502, profile, ""); err != nil {
-		t.Fatalf("ServeTranscodePlaylist(avi): %v", err)
-	}
-	if !strings.Contains(aviPlRec.Body.String(), "#EXTINF:4.000,") {
-		t.Fatalf("AVI fallback playlist should use 4.000s fixed grid:\n%s", aviPlRec.Body.String())
-	}
-	aviSegRec := httptest.NewRecorder()
-	if err := svc.ServeTranscodeSegment(aviCtx, aviSegRec, httptest.NewRequest(http.MethodGet, "/", nil), aviClaims, 9502, profile, 1); err != nil {
-		t.Fatalf("ServeTranscodeSegment(avi seg 1): %v", err)
-	}
-	calls = mockTC.snapshotCalls()
-	last := calls[len(calls)-1]
-	if last.StartMS != 4000 || last.DurationMS != 4000 || len(last.SegmentSchedule) != 0 {
-		t.Fatalf("AVI fallback req = start:%d dur:%d schedLen:%d, want 4000/4000/0", last.StartMS, last.DurationMS, len(last.SegmentSchedule))
+			claims.FixedAudioGrid = true
+			ctx = WithTicketClaims(t.Context(), claims)
+			audioPlaylist := httptest.NewRecorder()
+			if err := svc.ServeRemuxPlaylist(ctx, audioPlaylist, httptest.NewRequest(http.MethodGet, "/", nil), asset.AssetID, "audio-1", ""); err != nil {
+				t.Fatal(err)
+			}
+			if audioPlaylist.Body.String() != pl.Body.String() {
+				t.Fatalf("copied audio and transcoded video must advertise the same grid: %s", audioPlaylist.Body.String())
+			}
+			audioOut := httptest.NewRecorder()
+			if err := svc.ServeRemuxSegment(ctx, audioOut, seek, asset.AssetID, "audio-1", seekByTimeSegmentIndex); err != nil {
+				t.Fatal(err)
+			}
+			if h := audioOut.Header(); h.Get(headerGobySegIndex) != "1" || h.Get(headerGobySegCount) != tc.wantCount || h.Get(headerGobySegEndMS) != tc.wantEnd {
+				t.Fatalf("copied audio seek is not on the video grid: %v", h)
+			}
+		})
 	}
 }
 
@@ -1837,8 +1785,8 @@ func TestTier2HybridAudioNaturalGOPPlaylistAndScheduleAlignment(t *testing.T) {
 
 	mockTC := &mockTranscodeProvider{nodeTag: "align-node"}
 	svc, err := NewService(Config{
-		Signer:       newTestSigner(t),
-		Transcoder:   mockTC,
+		Signer:      newTestSigner(t),
+		Transcoder:  mockTC,
 		RemuxEngine: newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
@@ -3104,8 +3052,8 @@ func TestServeTrickplayBIF(t *testing.T) {
 	}
 
 	svc, err := NewService(Config{
-		Signer: signer,
-		Assets: resolver,
+		Signer:       signer,
+		Assets:       resolver,
 		DerivedBlobs: blobs,
 	})
 	if err != nil {

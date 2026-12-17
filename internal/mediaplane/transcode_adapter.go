@@ -218,8 +218,8 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 				aSpec.Channels = ap.AudioChannels
 			}
 		}
-		if len(req.SegmentSchedule) == 0 && req.Claims.SegmentEndMS > 0 && req.Claims.SegmentEndMS > req.StartMS {
-			aSpec.DurationMS = req.Claims.SegmentEndMS - req.StartMS
+		if len(req.SegmentSchedule) == 0 && totalDurMS > 0 {
+			aSpec.DurationMS = totalDurMS - int64(max(0, req.SegmentIndex))*req.GridMS
 		}
 		aSpec.BitrateBPS = hwspec.DefaultAudioBitrateBPS(aSpec.AudioCodec, aSpec.Channels)
 		segReq.AudioSpec = aSpec
@@ -276,8 +276,8 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 		} else if wSpec.AudioCodec != "" && !strings.EqualFold(wSpec.AudioCodec, "copy") {
 			wSpec.AudioBitrateBPS = hwspec.DefaultAudioBitrateBPS(wSpec.AudioCodec, wSpec.AudioChannels)
 		}
-		if len(req.SegmentSchedule) == 0 && req.Claims.SegmentEndMS > 0 && req.Claims.SegmentEndMS > req.StartMS {
-			wSpec.DurationMS = req.Claims.SegmentEndMS - req.StartMS
+		if remaining := totalDurMS - int64(max(0, req.SegmentIndex))*req.GridMS; remaining > 0 {
+			wSpec.DurationMS = remaining
 		}
 		if v := req.Asset.Video; v != nil {
 			wSpec.VideoStreamIndex = v.Index

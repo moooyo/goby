@@ -37,6 +37,7 @@ type (
 // an unsupported container.
 type RustMediaProber struct {
 	pool     *gpupool.Pool
+	proxy    *LoopbackRangeProxy
 	fallback ingest.Prober
 	timeout  time.Duration
 }
@@ -45,9 +46,10 @@ var _ ingest.Prober = (*RustMediaProber)(nil)
 
 // NewRustMediaProber constructs a RustMediaProber backed by pool with an
 // optional fallback prober.
-func NewRustMediaProber(pool *gpupool.Pool, fallback ingest.Prober) *RustMediaProber {
+func NewRustMediaProber(pool *gpupool.Pool, proxy *LoopbackRangeProxy, fallback ingest.Prober) *RustMediaProber {
 	return &RustMediaProber{
 		pool:     pool,
+		proxy:    proxy,
 		fallback: fallback,
 		timeout:  DefaultRustProbeLimit,
 	}
@@ -90,7 +92,7 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 		err         error
 	)
 	if storage.BackendProfile(backend) == storage.ProfileRemoteObject {
-		u, release, rerr := registerRemoteRangeInput(runCtx, backend, relPath)
+		u, release, rerr := p.proxy.Register(runCtx, backend, relPath)
 		if rerr != nil {
 			return probe.AssetFacts{}, fmt.Errorf("rust_probe: open %s: %w", relPath, rerr)
 		}

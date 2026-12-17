@@ -29,16 +29,16 @@ const (
 	// ModeWindowCMAF executes Tier 3 Windowed Deterministic-Grid CMAF transcoding.
 	ModeWindowCMAF = "window_cmaf"
 
-	defaultGridDurationMS         int64 = 4000
-	defaultMaxPoolSlots                 = 8
-	defaultQueueTimeout                 = 8 * time.Second
-	defaultSeekBurstWindow              = 300 * time.Millisecond
-	defaultLookaheadSegments         = 6 // 24s lookahead on a 4s deterministic grid
-	defaultMaxForwardSkipSegments    = 1 // preempt forward jumps skipping >=2 un-encoded segments (>=8s) instead of waiting linearly
-	contendedSequentialBatchSegments = 2 // bounded sequential batch under contention to amortize encoder cold starts while keeping jump fairness
-	defaultIdleTimeout               = 30 * time.Second
-	maxSessionBatchTrackers             = 4096
-	maxIntentStateEntries               = 8192
+	defaultGridDurationMS            int64 = 4000
+	defaultMaxPoolSlots                    = 8
+	defaultQueueTimeout                    = 8 * time.Second
+	defaultSeekBurstWindow                 = 300 * time.Millisecond
+	defaultLookaheadSegments               = 6 // 24s lookahead on a 4s deterministic grid
+	defaultMaxForwardSkipSegments          = 1 // preempt forward jumps skipping >=2 un-encoded segments (>=8s) instead of waiting linearly
+	contendedSequentialBatchSegments       = 2 // bounded sequential batch under contention to amortize encoder cold starts while keeping jump fairness
+	defaultIdleTimeout                     = 30 * time.Second
+	maxSessionBatchTrackers                = 4096
+	maxIntentStateEntries                  = 8192
 )
 
 type poolBusyError string
@@ -106,10 +106,8 @@ type SegmentRequest struct {
 	// with zero Go fMP4 re-muxing and zero io.Pipe copies.
 	OpenRemoteRangeURL func(ctx context.Context) (url string, cleanup func(), err error)
 
-	// SegmentSchedule optionally provides exact natural-GOP [StartMS, EndMS)
-	// boundaries per segment index. When non-empty in ModeAudioCMAF or
-	// ModeWindowCMAF, runners anchor to SegmentSchedule[startSeg].StartMS and
-	// align fragments 1:1 with Tier 1 natural keyframe segment boundaries.
+	// SegmentSchedule aligns Tier-2 audio to Tier-1 natural GOP boundaries.
+	// Video transcode always uses the fixed grid.
 	SegmentSchedule []cmaf.SegmentSpec
 
 	// MaxBatchSegments optionally clamps how many consecutive media segments a
@@ -355,8 +353,8 @@ type Scheduler struct {
 
 	wg sync.WaitGroup
 
-	ephemeralSeq       atomic.Uint64
-	activeStreamsCount atomic.Int64
+	ephemeralSeq        atomic.Uint64
+	activeStreamsCount  atomic.Int64
 	fgUsedSlots         atomic.Int64
 	fgWaiters           atomic.Int64
 	cacheHits           atomic.Int64
@@ -1496,40 +1494,21 @@ func buildSeekSpec(req SegmentRequest, segmentCount int, seekEpoch uint64) helpe
 		gridMS = defaultGridDurationMS
 	}
 	startMS := int64(req.SegmentIndex) * gridMS
-	useSchedule := req.SegmentIndex >= 0 && len(req.SegmentSchedule) > req.SegmentIndex
-	if useSchedule {
-		startMS = req.SegmentSchedule[req.SegmentIndex].StartMS
-	}
 	spec := helperwire.SeekSpec{
-		StartMS:         startMS,
 		StartSeg:        req.SegmentIndex,
 		SegmentCount:    segmentCount,
 		SeekEpoch:       seekEpoch,
-		SeekAnchorMS:    startMS,
 		TotalDurationMS: req.TotalDurationMS,
 		SegmentGridMS:   gridMS,
 	}
 	if req.WindowSpec != nil {
-		if !useSchedule && req.WindowSpec.StartMS > 0 {
-			spec.StartMS = req.WindowSpec.StartMS
-			spec.SeekAnchorMS = req.WindowSpec.StartMS
+		if req.WindowSpec.StartMS > 0 {
+			startMS = req.WindowSpec.StartMS
 		}
 		spec.PreRollMS = req.WindowSpec.PreRollMS
-		if req.WindowSpec.DurationMS > 0 {
-			spec.DurationMS = req.WindowSpec.DurationMS
-		}
+		spec.DurationMS = req.WindowSpec.DurationMS
 	}
-	if segmentCount > 0 {
-		var limitMS int64
-		if useSchedule {
-			endIdx := min(req.SegmentIndex+segmentCount, len(req.SegmentSchedule))
-			limitMS = req.SegmentSchedule[endIdx-1].EndMS - req.SegmentSchedule[req.SegmentIndex].StartMS
-		} else {
-			limitMS = int64(segmentCount) * gridMS
-		}
-		if limitMS > 0 && (spec.DurationMS <= 0 || spec.DurationMS > limitMS) {
-			spec.DurationMS = limitMS
-		}
-	}
+	spec.StartMS, spec.SeekAnchorMS = startMS, startMS
+	spec.DurationMS = boundGridBatch(spec.DurationMS, gridMS, segmentCount)
 	return spec
 }

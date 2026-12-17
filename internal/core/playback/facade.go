@@ -1450,19 +1450,19 @@ func BuildAssetDescriptor(asset catalog.MediaAsset) AssetDescriptor {
 		case "video":
 			if desc.Video == nil {
 				desc.Video = &VideoStream{
-					Index:       int(st.StreamIndex),
-					Codec:       st.Codec,
-					Profile:     st.Profile,
-					BitDepth:    int(st.BitDepth),
-					Chroma:      st.Chroma,
-					Width:       int(st.Width),
-					Height:      int(st.Height),
+					Index:        int(st.StreamIndex),
+					Codec:        st.Codec,
+					Profile:      st.Profile,
+					BitDepth:     int(st.BitDepth),
+					Chroma:       st.Chroma,
+					Width:        int(st.Width),
+					Height:       int(st.Height),
 					HDR:          st.DVProfile > 0 || isHDRColorTransfer(st.ColorTransfer),
 					DolbyVision:  st.DVProfile > 0,
 					DVProfile:    int(st.DVProfile),
 					DVBLCompatID: int(st.DVBLCompatID),
 					Interlaced:   st.IsInterlaced,
-					BitrateBPS:  asset.BitrateBPS,
+					BitrateBPS:   asset.BitrateBPS,
 				}
 			}
 		case "audio":
@@ -1514,7 +1514,7 @@ func BuildTicketClaims(
 		UserID:         principal.User.ID,
 		SessionID:      principal.SessionID,
 		GridMS:         plan.GridDurationMS,
-		FixedAudioGrid: plan.Tier == TierWindowTranscode && (plan.ForceTranscode || plan.HasSubWindow),
+		FixedAudioGrid: plan.Tier == TierWindowTranscode,
 		AssetID:        assetID,
 		MediaRevision:  mediaRev,
 		PolicyVersion:  principal.User.PolicyVersion,

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +22,45 @@ import (
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
+
+func TestPlaybackAndBackgroundShareRangeListener(t *testing.T) {
+	backend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movie.mp4": []byte("0123456789")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+	svc, err := NewService(Config{Signer: newTestSigner(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	proxy := svc.RangeProxy()
+	bgURL, releaseBG, err := proxy.Register(t.Context(), backend, "movie.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(releaseBG)
+	fgURL, releaseFG, err := svc.OpenRemoteRangeInput(t.Context(), AssetMeta{AssetID: 1, MediaRevision: 1, RelPath: "movie.mp4"}, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(releaseFG)
+	bg, _ := url.Parse(bgURL)
+	fg, _ := url.Parse(fgURL)
+	if bg.Host != fg.Host || bg.Path == fg.Path || proxy.ActiveLeases() != 2 {
+		t.Fatalf("expected two separate leases on one listener, got %s and %s", bg.Host, fg.Host)
+	}
+	releaseBG()
+	if n := proxy.ActiveLeases(); n != 1 {
+		t.Fatalf("closing background input left %d leases, want 1", n)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if proxy.ActiveLeases() != 0 {
+		t.Fatal("closing the media service must revoke all worker leases")
+	}
+}
 
 type rangeProxyCountingBackend struct {
 	storage.Backend
@@ -78,7 +118,7 @@ func TestLoopbackRangeProxy_HTTPMethodsRangesAuthAndLeaseCleanup(t *testing.T) {
 	if !strings.HasPrefix(rawURL, "http://127.0.0.1:") || !strings.Contains(rawURL, "/range/") {
 		t.Fatalf("unexpected loopback range proxy URL: %q", rawURL)
 	}
-	if got := svc.rangeProxyPtr.Load().ActiveLeases(); got != 1 {
+	if got := svc.RangeProxy().ActiveLeases(); got != 1 {
 		t.Fatalf("ActiveLeases = %d, want 1", got)
 	}
 
@@ -233,7 +273,7 @@ func TestLoopbackRangeProxy_HTTPMethodsRangesAuthAndLeaseCleanup(t *testing.T) {
 	// 6. Lease cleanup revokes the single-use job nonce immediately (subsequent requests -> 403).
 	cleanup()
 	cleanup() // idempotent
-	if got := svc.rangeProxyPtr.Load().ActiveLeases(); got != 0 {
+	if got := svc.RangeProxy().ActiveLeases(); got != 0 {
 		t.Fatalf("ActiveLeases after cleanup = %d, want 0", got)
 	}
 	res, err = client.Get(rawURL)
@@ -447,7 +487,7 @@ func TestLoopbackRangeProxy_LiveRustRemuxEndToEnd(t *testing.T) {
 	}
 
 	cleanup()
-	if got := svc.rangeProxyPtr.Load().ActiveLeases(); got != 0 {
+	if got := svc.RangeProxy().ActiveLeases(); got != 0 {
 		t.Fatalf("ActiveLeases after cleanup = %d, want 0", got)
 	}
 }

@@ -32,7 +32,7 @@ func newTestLoopbackS3Server(t *testing.T, bucket, objKey string, payload []byte
 			return
 		}
 		if rng := r.Header.Get("Range"); rng != "" {
-			start, end, ok := parseRemoteByteRange(rng, int64(len(payload)))
+			start, end, ok := ParseSingleByteRange(rng, int64(len(payload)))
 			if !ok {
 				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(payload)))
 				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
@@ -72,11 +72,8 @@ func TestRemoteRangeBridge_HeadGetRangeAndInvalidNonce(t *testing.T) {
 	}
 	defer func() { _ = s3Backend.Close() }()
 
-	bridge, err := newRemoteRangeBridge()
-	if err != nil {
-		t.Fatalf("newRemoteRangeBridge: %v", err)
-	}
-	defer func() { _ = bridge.Close() }()
+	bridge := new(LoopbackRangeProxy)
+	t.Cleanup(func() { _ = bridge.Close() })
 
 	rawURL, release, err := bridge.Register(context.Background(), s3Backend, "movies/clip.mkv")
 	if err != nil {
@@ -85,7 +82,7 @@ func TestRemoteRangeBridge_HeadGetRangeAndInvalidNonce(t *testing.T) {
 	if bridge.ActiveLeases() != 1 {
 		t.Fatalf("ActiveLeases = %d, want 1", bridge.ActiveLeases())
 	}
-	if !strings.HasPrefix(rawURL, "http://127.0.0.1:") || !strings.Contains(rawURL, remoteRangeBridgePathPrefix) {
+	if !strings.HasPrefix(rawURL, "http://127.0.0.1:") || !strings.Contains(rawURL, rangeProxyPathPrefix) {
 		t.Fatalf("unexpected bridge URL: %q", rawURL)
 	}
 
@@ -177,11 +174,11 @@ func TestRemoteRangeBridge_HeadGetRangeAndInvalidNonce(t *testing.T) {
 		t.Fatalf("bad range status = %d, want 416", badRangeResp.StatusCode)
 	}
 
-	// 6. Invalid nonce / unknown path -> 404
+	// 6. Invalid nonce / unknown path -> 403
 	baseAddr := "http://" + bridge.addr
 	for _, badPath := range []string{
-		"/r/" + strings.Repeat("0", remoteRangeBridgeNonceBytes*2),
-		"/r/short-nonce",
+		rangeProxyPathPrefix + strings.Repeat("0", remoteRangeBridgeNonceBytes*2),
+		rangeProxyPathPrefix + "short-nonce",
 		"/other/path",
 	} {
 		resp, err := client.Get(baseAddr + badPath)
@@ -189,8 +186,8 @@ func TestRemoteRangeBridge_HeadGetRangeAndInvalidNonce(t *testing.T) {
 			t.Fatalf("GET %s: %v", badPath, err)
 		}
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("GET %s status = %d, want 404", badPath, resp.StatusCode)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("GET %s status = %d, want 403", badPath, resp.StatusCode)
 		}
 	}
 
@@ -204,7 +201,7 @@ func TestRemoteRangeBridge_HeadGetRangeAndInvalidNonce(t *testing.T) {
 		t.Fatalf("POST status = %d, want 405", postResp.StatusCode)
 	}
 
-	// 8. Release revokes lease immediately -> 404
+	// 8. Release revokes lease immediately -> 403
 	release()
 	if bridge.ActiveLeases() != 0 {
 		t.Fatalf("ActiveLeases after release = %d, want 0", bridge.ActiveLeases())
@@ -214,8 +211,8 @@ func TestRemoteRangeBridge_HeadGetRangeAndInvalidNonce(t *testing.T) {
 		t.Fatalf("GET after release: %v", err)
 	}
 	_ = revokedResp.Body.Close()
-	if revokedResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("GET after release status = %d, want 404", revokedResp.StatusCode)
+	if revokedResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET after release status = %d, want 403", revokedResp.StatusCode)
 	}
 }
 
@@ -257,11 +254,8 @@ func TestRemoteRangeBridge_BlocksUpstreamRedirectViaNetguard(t *testing.T) {
 	}
 	defer func() { _ = s3Backend.Close() }()
 
-	bridge, err := newRemoteRangeBridge()
-	if err != nil {
-		t.Fatalf("newRemoteRangeBridge: %v", err)
-	}
-	defer func() { _ = bridge.Close() }()
+	bridge := new(LoopbackRangeProxy)
+	t.Cleanup(func() { _ = bridge.Close() })
 
 	rawURL, release, err := bridge.Register(context.Background(), s3Backend, "movies/clip.mkv")
 	if err != nil {
@@ -290,6 +284,8 @@ func TestRemoteRangeBridge_BlocksUpstreamRedirectViaNetguard(t *testing.T) {
 }
 
 func TestOpenRustMediaJobInput_RoutesRemoteS3AndWebDAVThroughLoopbackBridge(t *testing.T) {
+	bridge := new(LoopbackRangeProxy)
+	t.Cleanup(func() { _ = bridge.Close() })
 	payload := []byte("goby-remote-object-zero-tmp-download-payload")
 
 	t.Run("S3Backend uses loopback bridge instead of external presigned URL or /tmp", func(t *testing.T) {
@@ -309,7 +305,7 @@ func TestOpenRustMediaJobInput_RoutesRemoteS3AndWebDAVThroughLoopbackBridge(t *t
 		}
 		defer func() { _ = s3Backend.Close() }()
 
-		inFile, rangeURL, cleanup, err := openRustMediaJobInput(context.Background(), s3Backend, "shows/ep1.mkv")
+		inFile, rangeURL, cleanup, err := openRustMediaJobInput(context.Background(), bridge, s3Backend, "shows/ep1.mkv")
 		if err != nil {
 			t.Fatalf("openRustMediaJobInput(S3): %v", err)
 		}
@@ -317,7 +313,7 @@ func TestOpenRustMediaJobInput_RoutesRemoteS3AndWebDAVThroughLoopbackBridge(t *t
 			cleanup()
 			t.Fatalf("expected nil inFile (no /tmp download), got %v", inFile.Name())
 		}
-		if !netguard.IsLoopbackURL(rangeURL) || !strings.Contains(rangeURL, remoteRangeBridgePathPrefix) {
+		if !netguard.IsLoopbackURL(rangeURL) || !strings.Contains(rangeURL, rangeProxyPathPrefix) {
 			cleanup()
 			t.Fatalf("expected loopback bridge URL, got %q", rangeURL)
 		}
@@ -346,8 +342,8 @@ func TestOpenRustMediaJobInput_RoutesRemoteS3AndWebDAVThroughLoopbackBridge(t *t
 			t.Fatalf("GET after cleanup: %v", err)
 		}
 		_ = afterResp.Body.Close()
-		if afterResp.StatusCode != http.StatusNotFound {
-			t.Fatalf("GET after cleanup status = %d, want 404", afterResp.StatusCode)
+		if afterResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("GET after cleanup status = %d, want 403", afterResp.StatusCode)
 		}
 	})
 
@@ -364,7 +360,7 @@ func TestOpenRustMediaJobInput_RoutesRemoteS3AndWebDAVThroughLoopbackBridge(t *t
 				return
 			}
 			if rng := r.Header.Get("Range"); rng != "" {
-				start, end, ok := parseRemoteByteRange(rng, int64(len(payload)))
+				start, end, ok := ParseSingleByteRange(rng, int64(len(payload)))
 				if !ok {
 					w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 					return
@@ -391,7 +387,7 @@ func TestOpenRustMediaJobInput_RoutesRemoteS3AndWebDAVThroughLoopbackBridge(t *t
 		}
 		defer func() { _ = davBackend.Close() }()
 
-		inFile, rangeURL, cleanup, err := openRustMediaJobInput(context.Background(), davBackend, "films/demo.mp4")
+		inFile, rangeURL, cleanup, err := openRustMediaJobInput(context.Background(), bridge, davBackend, "films/demo.mp4")
 		if err != nil {
 			t.Fatalf("openRustMediaJobInput(WebDAV): %v", err)
 		}
@@ -399,7 +395,7 @@ func TestOpenRustMediaJobInput_RoutesRemoteS3AndWebDAVThroughLoopbackBridge(t *t
 		if inFile != nil {
 			t.Fatalf("expected nil inFile (no /tmp download), got %v", inFile.Name())
 		}
-		if !netguard.IsLoopbackURL(rangeURL) || !strings.Contains(rangeURL, remoteRangeBridgePathPrefix) {
+		if !netguard.IsLoopbackURL(rangeURL) || !strings.Contains(rangeURL, rangeProxyPathPrefix) {
 			t.Fatalf("expected loopback bridge URL, got %q", rangeURL)
 		}
 
@@ -418,25 +414,21 @@ func TestOpenRustMediaJobInput_RoutesRemoteS3AndWebDAVThroughLoopbackBridge(t *t
 }
 
 func TestRustRemuxEngine_ResolveInputRejectsNonLoopbackRangeURL(t *testing.T) {
-	eng := NewRustRemuxEngine(nil)
-	ctx := context.Background()
-
 	for _, bad := range []string{
 		"http://169.254.169.254/latest/meta-data/",
 		"https://s3.amazonaws.com/bucket/clip.mkv",
 		"http://10.0.0.5:9000/bucket/clip.mkv",
 		"https://127.0.0.1:8080/r/abc",
 	} {
-		if _, _, _, _, err := eng.resolveInput(ctx, RustRemuxInput{RangeURL: bad}); !errors.Is(err, netguard.ErrBlockedAddress) {
+		if _, _, _, err := resolveRemuxInput(RustRemuxInput{RangeURL: bad}); !errors.Is(err, netguard.ErrBlockedAddress) {
 			t.Fatalf("resolveInput(%q) err = %v, want netguard.ErrBlockedAddress", bad, err)
 		}
 	}
 
-	inFile, mode, urlOut, cleanup, err := eng.resolveInput(ctx, RustRemuxInput{RangeURL: "http://127.0.0.1:18080/r/abc"})
+	inFile, mode, urlOut, err := resolveRemuxInput(RustRemuxInput{RangeURL: "http://127.0.0.1:18080/r/abc"})
 	if err != nil {
 		t.Fatalf("resolveInput(loopback): %v", err)
 	}
-	defer cleanup()
 	if inFile != nil || mode != "range_url" || urlOut != "http://127.0.0.1:18080/r/abc" {
 		t.Fatalf("resolveInput(loopback) = (%v, %q, %q), want (nil, range_url, http://127.0.0.1:18080/r/abc)", inFile, mode, urlOut)
 	}
@@ -457,7 +449,7 @@ func TestRustMediaProber_RemoteObjectBlockedByNetguard(t *testing.T) {
 	}
 	defer func() { _ = s3Backend.Close() }()
 
-	prober := NewRustMediaProber(nil, nil)
+	prober := NewRustMediaProber(nil, new(LoopbackRangeProxy), nil)
 	_, err = prober.Probe(context.Background(), s3Backend, "movies/clip.mkv")
 	if !errors.Is(err, netguard.ErrBlockedAddress) {
 		t.Fatalf("Probe(IMDS S3) err = %v, want netguard.ErrBlockedAddress", err)
