@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -13,7 +14,26 @@ const (
 	defaultLocalIngestSweepConcurrency   = 2
 	defaultLocalIngestSweepFallbackDelay = 30 * time.Second
 	defaultLocalIngestPressureBackoff    = 250 * time.Millisecond
+	maxLocalIngestAttempts               = 5
 )
+
+var localIngestRetryBackoffs = [...]time.Duration{
+	1 * time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+	60 * time.Minute,
+}
+
+func localIngestRetryDelay(attempt int) time.Duration {
+	if attempt <= 0 || attempt >= maxLocalIngestAttempts {
+		return 0
+	}
+	idx := attempt - 1
+	if idx >= len(localIngestRetryBackoffs) {
+		idx = len(localIngestRetryBackoffs) - 1
+	}
+	return localIngestRetryBackoffs[idx]
+}
 
 // PendingLocalIngestAsset describes one active media_assets row whose
 // local_ingest_revision lags behind media_revision and needs background
@@ -25,6 +45,7 @@ type PendingLocalIngestAsset struct {
 	RelPath       string
 	MediaRevision int32
 	ProbeSource   string
+	Attempts      int
 }
 
 // LocalIngestSweepRepository claims and marks media_assets rows for revision-based
@@ -32,13 +53,15 @@ type PendingLocalIngestAsset struct {
 type LocalIngestSweepRepository interface {
 	ClaimPendingLocalIngestAssets(ctx context.Context, afterID int64, limit int) ([]PendingLocalIngestAsset, error)
 	MarkLocalIngestRevision(ctx context.Context, assetID int64, mediaRevision int32) error
+	RecordLocalIngestFailure(ctx context.Context, assetID int64, mediaRevision int32, retryAfter time.Duration) error
 }
 
 var _ LocalIngestSweepRepository = (*PGRepository)(nil)
 
 // ClaimPendingLocalIngestAssets returns the next keyset page of active
-// media_assets rows where local_ingest_revision < media_revision, backed by
-// the sparse partial index media_assets_local_ingest_pending_idx.
+// media_assets rows where local_ingest_revision < media_revision and retry
+// backoff has elapsed, backed by the sparse partial index
+// media_assets_local_ingest_pending_idx.
 func (r *PGRepository) ClaimPendingLocalIngestAssets(ctx context.Context, afterID int64, limit int) ([]PendingLocalIngestAsset, error) {
 	if r == nil || r.pool == nil {
 		return nil, errors.New("ingest: nil pg pool")
@@ -53,7 +76,8 @@ func (r *PGRepository) ClaimPendingLocalIngestAssets(ctx context.Context, afterI
 			COALESCE(v.item_id, 0),
 			ma.rel_path,
 			ma.media_revision,
-			ma.probe_source
+			ma.probe_source,
+			ma.local_ingest_attempts
 		FROM media_assets ma
 		LEFT JOIN LATERAL (
 			SELECT mv.item_id
@@ -65,10 +89,12 @@ func (r *PGRepository) ClaimPendingLocalIngestAssets(ctx context.Context, afterI
 		) v ON TRUE
 		WHERE ma.status = 'active'
 		  AND ma.local_ingest_revision < ma.media_revision
+		  AND ma.local_ingest_attempts < $3
+		  AND (ma.local_ingest_next_retry_at IS NULL OR ma.local_ingest_next_retry_at <= now())
 		  AND ma.id > $1
 		ORDER BY ma.id ASC
 		LIMIT $2`,
-		afterID, limit,
+		afterID, limit, maxLocalIngestAttempts,
 	)
 	if err != nil {
 		return nil, err
@@ -78,7 +104,7 @@ func (r *PGRepository) ClaimPendingLocalIngestAssets(ctx context.Context, afterI
 	var out []PendingLocalIngestAsset
 	for rows.Next() {
 		var a PendingLocalIngestAsset
-		if err := rows.Scan(&a.AssetID, &a.LibraryID, &a.ItemID, &a.RelPath, &a.MediaRevision, &a.ProbeSource); err != nil {
+		if err := rows.Scan(&a.AssetID, &a.LibraryID, &a.ItemID, &a.RelPath, &a.MediaRevision, &a.ProbeSource, &a.Attempts); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -97,11 +123,40 @@ func (r *PGRepository) MarkLocalIngestRevision(ctx context.Context, assetID int6
 	}
 	_, err := r.pool.Exec(ctx, `
 		UPDATE media_assets
-		SET local_ingest_revision = GREATEST(local_ingest_revision, $2::bigint),
-		    updated_at            = now()
+		SET local_ingest_revision      = GREATEST(local_ingest_revision, $2::bigint),
+		    local_ingest_attempts      = 0,
+		    local_ingest_next_retry_at = NULL,
+		    updated_at                 = now()
 		WHERE id = $1
 		  AND local_ingest_revision < $2::bigint`,
 		assetID, mediaRevision,
+	)
+	return err
+}
+
+// RecordLocalIngestFailure increments media_assets.local_ingest_attempts and
+// schedules exponential retry backoff (stopping permanently at maxLocalIngestAttempts
+// until a rescan bumps media_revision).
+func (r *PGRepository) RecordLocalIngestFailure(ctx context.Context, assetID int64, mediaRevision int32, retryAfter time.Duration) error {
+	if r == nil || r.pool == nil || assetID <= 0 || mediaRevision <= 0 {
+		return nil
+	}
+	delaySec := retryAfter.Seconds()
+	if delaySec < 0 {
+		delaySec = 0
+	}
+	_, err := r.pool.Exec(ctx, `
+		UPDATE media_assets
+		SET local_ingest_attempts = local_ingest_attempts + 1,
+		    local_ingest_next_retry_at = CASE
+		        WHEN local_ingest_attempts + 1 >= $3::integer THEN NULL
+		        ELSE now() + ($4::double precision * interval '1 second')
+		    END,
+		    updated_at = now()
+		WHERE id = $1
+		  AND media_revision = $2::integer
+		  AND local_ingest_revision < media_revision`,
+		assetID, mediaRevision, maxLocalIngestAttempts, delaySec,
 	)
 	return err
 }
@@ -210,65 +265,97 @@ func (s *AssetLocalIngestSweeper) SweepOnce(ctx context.Context, afterID int64) 
 	if len(batch) == 0 {
 		return 0, 0, false, nil
 	}
-	nextAfterID = batch[len(batch)-1].AssetID
 	more = len(batch) >= s.cfg.BatchSize
 
 	workers := min(s.cfg.Concurrency, len(batch))
 	if workers <= 1 {
+		nextAfterID = afterID
 		for _, a := range batch {
 			if ctx.Err() != nil {
 				return processed, nextAfterID, true, ctx.Err()
 			}
 			if s.cfg.PlaybackPressure != nil && s.cfg.PlaybackPressure() {
-				return processed, a.AssetID - 1, true, nil
+				return processed, nextAfterID, true, nil
 			}
-			if err := s.processOne(ctx, a); err == nil {
+			if pErr := s.processOne(ctx, a); pErr == nil {
 				processed++
 			}
+			nextAfterID = a.AssetID
 		}
 		return processed, nextAfterID, more, nil
 	}
 
+	attempted := make([]atomic.Bool, len(batch))
 	var (
-		mu   sync.Mutex
-		work = make(chan PendingLocalIngestAsset, len(batch))
-		wg   sync.WaitGroup
+		nextIdx        atomic.Int64
+		processedCount atomic.Int64
+		interrupted    atomic.Bool
+		wg             sync.WaitGroup
 	)
-	for _, a := range batch {
-		work <- a
-	}
-	close(work)
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for a := range work {
+			for {
 				if ctx.Err() != nil {
+					interrupted.Store(true)
 					return
 				}
 				if s.cfg.PlaybackPressure != nil && s.cfg.PlaybackPressure() {
+					interrupted.Store(true)
 					return
 				}
-				if err := s.processOne(ctx, a); err == nil {
-					mu.Lock()
-					processed++
-					mu.Unlock()
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(batch) {
+					return
+				}
+				attempted[idx].Store(true)
+				if pErr := s.processOne(ctx, batch[idx]); pErr == nil {
+					processedCount.Add(1)
 				}
 			}
 		}()
 	}
 	wg.Wait()
+
+	processed = int(processedCount.Load())
+	nextAfterID = afterID
+	allAttempted := true
+	for i := range batch {
+		if !attempted[i].Load() {
+			allAttempted = false
+			break
+		}
+		nextAfterID = batch[i].AssetID
+	}
+	if !allAttempted || interrupted.Load() {
+		more = true
+	}
+	if ctx.Err() != nil {
+		return processed, nextAfterID, true, ctx.Err()
+	}
 	return processed, nextAfterID, more, nil
 }
 
 func (s *AssetLocalIngestSweeper) processOne(ctx context.Context, asset PendingLocalIngestAsset) error {
 	if err := s.cfg.Process(ctx, asset); err != nil {
-		if s.cfg.Logger != nil && ctx.Err() == nil {
-			s.cfg.Logger.Warn("local ingest sweep asset failed",
-				"asset_id", asset.AssetID,
-				"rel_path", asset.RelPath,
-				"err", err,
-			)
+		if ctx.Err() == nil {
+			delay := localIngestRetryDelay(asset.Attempts + 1)
+			if rErr := s.repo.RecordLocalIngestFailure(ctx, asset.AssetID, asset.MediaRevision, delay); rErr != nil && s.cfg.Logger != nil {
+				s.cfg.Logger.Warn("local ingest sweep record failure error",
+					"asset_id", asset.AssetID,
+					"err", rErr,
+				)
+			}
+			if s.cfg.Logger != nil {
+				s.cfg.Logger.Warn("local ingest sweep asset failed",
+					"asset_id", asset.AssetID,
+					"rel_path", asset.RelPath,
+					"attempt", asset.Attempts+1,
+					"retry_after", delay,
+					"err", err,
+				)
+			}
 		}
 		return err
 	}

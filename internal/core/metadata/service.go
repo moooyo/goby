@@ -97,18 +97,37 @@ func WithCatalogDeltaHook(fn func(ctx context.Context, ev CatalogDeltaEvent)) Op
 	}
 }
 
+// WithDerivedBlobs configures a separate blob.Store (such as local NVMe LocalCAS)
+// for rebuildable scraped and sidecar artwork, leaving the primary blob store
+// strictly for irreplaceable admin-uploaded artwork.
+func WithDerivedBlobs(store blob.Store) Option {
+	return func(s *Service) {
+		if store != nil {
+			s.derivedBlobs = store
+		}
+	}
+}
+
 // Service orchestrates canonical metadata ingestion, read-only .nfo sidecar
 // discovery, admin edits with field locks, and unified metadata providers
 // without ever mutating read-only media roots.
 type Service struct {
 	repo                  Repository
 	blobs                 blob.Store
+	derivedBlobs          blob.Store
 	onCatalogDelta        func(ctx context.Context, ev CatalogDeltaEvent)
 	registry              *metacodec.Registry
 	providerSearchTimeout time.Duration
 
 	mu        sync.RWMutex
 	providers map[string]MetadataProvider
+}
+
+func (s *Service) scrapedArtworkStore() blob.Store {
+	if s.derivedBlobs != nil {
+		return s.derivedBlobs
+	}
+	return s.blobs
 }
 
 // NewService constructs a metadata Service wired to repo and blobs.
@@ -427,7 +446,8 @@ func (s *Service) persistFetchedMetadata(
 
 	artworkLocked := !unlockAll && isFieldLocked(existing.LockedFields, "artwork")
 	if len(slots) > 0 && !artworkLocked {
-		if s.blobs == nil {
+		artStore := s.scrapedArtworkStore()
+		if artStore == nil {
 			return StoredMetadata{}, errors.New("metadata: nil blob store")
 		}
 		incoming.Artwork = make(map[string]string, len(slots))
@@ -436,7 +456,7 @@ func (s *Service) persistFetchedMetadata(
 			if normSlot == "" {
 				continue
 			}
-			blobKey, _, err := s.blobs.Put(ctx, bytes.NewReader(rawArtwork[slot]))
+			blobKey, _, err := artStore.Put(ctx, bytes.NewReader(rawArtwork[slot]))
 			if err != nil {
 				return StoredMetadata{}, fmt.Errorf("metadata: store %s artwork %q: %w", sourceLabel, normSlot, err)
 			}

@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -260,17 +262,18 @@ type nodeBuilder struct {
 	apiSink  atomic.Pointer[apiv1.Handler]
 
 	// Stage 1: storage & catalog
-	customBlobs   blob.Store
-	derivedBlobs  blob.Store
-	signer        *ticket.Signer
-	segments      segcache.Store
-	identity      *identity.Service
-	catalog       *catalog.Service
-	searchRuntime *catalog.SearchRuntime
-	projector     *media.CatalogProjector
-	collections   *collections.Service
-	playstate     *playstate.Service
-	metadata      *metadata.Service
+	customBlobs         blob.Store
+	derivedBlobs        blob.Store
+	scrapedArtworkBlobs blob.Store
+	signer              *ticket.Signer
+	segments            segcache.Store
+	identity            *identity.Service
+	catalog             *catalog.Service
+	searchRuntime       *catalog.SearchRuntime
+	projector           *media.CatalogProjector
+	collections         *collections.Service
+	playstate           *playstate.Service
+	metadata            *metadata.Service
 
 	// Stage 2: compute & mediaplane
 	helperRT      *compute.HelperRuntime
@@ -283,6 +286,7 @@ type nodeBuilder struct {
 	jobsRunner    *jobs.Runner
 	scanner       *ingest.Scanner
 	sweeper       *ingest.AssetLocalIngestSweeper
+	metaSweeper   *metadata.MetadataScrapeSweeper
 	onDemandProbe func(ctx context.Context, detail *catalog.ItemDetail) bool
 
 	// Stage 4: edge handlers
@@ -364,7 +368,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 func (b *nodeBuilder) buildStorageAndCatalog() error {
 	var err error
-	b.customBlobs, b.derivedBlobs, err = resolveNodeBlobs(b.cfg, b.deps)
+	b.customBlobs, b.derivedBlobs, b.scrapedArtworkBlobs, err = resolveNodeBlobs(b.cfg, b.deps)
 	if err != nil {
 		return fmt.Errorf("goby: %w", err)
 	}
@@ -476,13 +480,16 @@ func (b *nodeBuilder) buildStorageAndCatalog() error {
 		}
 	})
 
-	b.metadata = metadata.NewService(b.deps.MetadataRepo, b.customBlobs, metadata.WithCatalogDeltaHook(func(evCtx context.Context, ev metadata.CatalogDeltaEvent) {
-		b.projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
-			LibraryID: ev.LibraryID,
-			ItemIDs:   []int64{ev.ItemID},
-			Reason:    ev.Reason,
-		})
-	}))
+	b.metadata = metadata.NewService(b.deps.MetadataRepo, b.customBlobs,
+		metadata.WithDerivedBlobs(b.scrapedArtworkBlobs),
+		metadata.WithCatalogDeltaHook(func(evCtx context.Context, ev metadata.CatalogDeltaEvent) {
+			b.projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
+				LibraryID: ev.LibraryID,
+				ItemIDs:   []int64{ev.ItemID},
+				Reason:    ev.Reason,
+			})
+		}),
+	)
 	metaReg, err := metadata.NewDefaultRegistry(b.cfg.metadataRegistryConfig())
 	if err != nil {
 		return fmt.Errorf("goby: %w", err)
@@ -551,6 +558,14 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 		Logger:       b.logger,
 	})
 
+	mediaPlaneCustomBlobs := b.customBlobs
+	if b.scrapedArtworkBlobs != nil {
+		mediaPlaneCustomBlobs = &artworkReadFallbackStore{
+			scraped: b.scrapedArtworkBlobs,
+			custom:  b.customBlobs,
+		}
+	}
+
 	b.diagnostics = playback.NewDecisionLog(256)
 	b.mediaPlane, err = mediaplane.NewService(mediaplane.Config{
 		BlockCacheMaxInFlightBytes:      int64(b.cfg.OriginInFlightMB) << 20,
@@ -562,7 +577,7 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 		Revocations:                     b.identity.RevocationCache(),
 		Assets:                          b.deps.AssetResolver,
 		Segments:                        b.segments,
-		CustomBlobs:                     b.customBlobs,
+		CustomBlobs:                     mediaPlaneCustomBlobs,
 		DerivedBlobs:                    b.derivedBlobs,
 		SharedFonts:                     sharedFonts,
 		Transcoder:                      transcodeAdapter,
@@ -690,8 +705,10 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 	})
 
 	sweepRepo, hasSweepRepo := b.deps.IngestRepo.(ingest.LocalIngestSweepRepository)
+	metaSweepRepo, hasMetaSweepRepo := b.deps.MetadataRepo.(metadata.MetadataScrapeSweepRepository)
 	b.scanner = ingest.NewScanner(b.deps.IngestRepo, b.deps.JobQueue, mediaProber, ingest.ScannerConfig{
-		DeferProbeOnlyToSweeper: hasSweepRepo,
+		DeferProbeOnlyToSweeper:      hasSweepRepo,
+		DeferMetadataScrapeToSweeper: hasMetaSweepRepo,
 		OnCatalogDelta: func(evCtx context.Context, ev ingest.CatalogDeltaEvent) {
 			b.projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
 				LibraryID:     ev.LibraryID,
@@ -704,6 +721,11 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 		OnLocalIngestPending: func() {
 			if b.sweeper != nil {
 				b.sweeper.Wake()
+			}
+		},
+		OnMetadataScrapePending: func() {
+			if b.metaSweeper != nil {
+				b.metaSweeper.Wake()
 			}
 		},
 	})
@@ -769,6 +791,17 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 					MediaRevision: asset.MediaRevision,
 					NeedsProbe:    true,
 				})
+			},
+		})
+	}
+	if hasMetaSweepRepo && strings.TrimSpace(b.cfg.TMDBAPIKey) != "" && b.metadata != nil {
+		tmdbLang := b.cfg.TMDBLanguage
+		b.metaSweeper = metadata.NewMetadataScrapeSweeper(metaSweepRepo, metadata.MetadataScrapeSweeperConfig{
+			PlaybackPressure: b.pressure.active,
+			Logger:           b.logger,
+			Process: func(sweepCtx context.Context, item metadata.PendingMetadataScrapeItem) error {
+				_, err := b.metadata.RunScraper(sweepCtx, item.ItemID, "tmdb", metadata.BuildScrapeRequest(item, tmdbLang))
+				return err
 			},
 		})
 	}
@@ -919,6 +952,17 @@ func (b *nodeBuilder) registerWorkerLifecycle() {
 			},
 		)
 	}
+	if b.metaSweeper != nil {
+		b.lc.Add("metadata_scrape_sweeper",
+			func(ctx context.Context) error { b.metaSweeper.Start(ctx); return nil },
+			func(context.Context) error {
+				if b.lc.isStarted() {
+					b.metaSweeper.Stop()
+				}
+				return nil
+			},
+		)
+	}
 	b.lc.Add("jobs",
 		func(ctx context.Context) error { b.jobsRunner.Start(ctx); return nil },
 		func(context.Context) error {
@@ -941,13 +985,57 @@ func (b *nodeBuilder) registerWorkerLifecycle() {
 	)
 }
 
-func resolveNodeBlobs(cfg Config, deps Dependencies) (custom, derived blob.Store, err error) {
+// artworkReadFallbackStore serves content-addressed artwork for mediaplane by
+// checking local NVMe scraped artwork first (zero PG RTTs) and falling back to
+// PG-backed customBlobs for irreplaceable admin-uploaded artwork and subtitles.
+// Disposable media derivatives (subtitles/fonts/BIF in derivedBlobs) are never
+// exposed on custom routes.
+type artworkReadFallbackStore struct {
+	scraped blob.Store
+	custom  blob.Store
+}
+
+func (s *artworkReadFallbackStore) Put(ctx context.Context, r io.Reader) (string, int64, error) {
+	return s.custom.Put(ctx, r)
+}
+
+func (s *artworkReadFallbackStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	if s.scraped != nil {
+		if rc, sz, err := s.scraped.Get(ctx, key); err == nil {
+			return rc, sz, nil
+		} else if !errors.Is(err, blob.ErrNotFound) {
+			return nil, 0, err
+		}
+	}
+	return s.custom.Get(ctx, key)
+}
+
+func (s *artworkReadFallbackStore) Stat(ctx context.Context, key string) (blob.BlobInfo, error) {
+	if s.scraped != nil {
+		if info, err := s.scraped.Stat(ctx, key); err == nil {
+			return info, nil
+		} else if !errors.Is(err, blob.ErrNotFound) {
+			return blob.BlobInfo{}, err
+		}
+	}
+	return s.custom.Stat(ctx, key)
+}
+
+func (s *artworkReadFallbackStore) Delete(ctx context.Context, key string) error {
+	return s.custom.Delete(ctx, key)
+}
+
+func (s *artworkReadFallbackStore) Walk(ctx context.Context, fn func(blob.BlobInfo) error) error {
+	return s.custom.Walk(ctx, fn)
+}
+
+func resolveNodeBlobs(cfg Config, deps Dependencies) (custom, derived, scrapedArtwork blob.Store, err error) {
 	derived = deps.Blobs
 	if deps.CustomBlobs != nil {
 		if derived == nil {
 			derived = blob.NewMemoryStore()
 		}
-		return deps.CustomBlobs, derived, nil
+		return deps.CustomBlobs, derived, nil, nil
 	}
 	if deps.Pools != nil && (deps.Pools.Background != nil || deps.Pools.Foreground != nil) {
 		customPool := deps.Pools.Background
@@ -957,22 +1045,26 @@ func resolveNodeBlobs(cfg Config, deps Dependencies) (custom, derived blob.Store
 		if strings.TrimSpace(cfg.BlobDir) != "" {
 			customStore, builtDerived, buildErr := blob.BuildStores(blob.StoreConfig{BlobDir: cfg.BlobDir}, customPool)
 			if buildErr != nil {
-				return nil, nil, buildErr
+				return nil, nil, nil, buildErr
+			}
+			artStore, artErr := blob.NewLocalCAS(filepath.Join(cfg.BlobDir, "artwork"))
+			if artErr != nil {
+				return nil, nil, nil, fmt.Errorf("init scraped artwork blob store: %w", artErr)
 			}
 			if derived == nil {
 				derived = builtDerived
 			}
-			return customStore, derived, nil
+			return customStore, derived, artStore, nil
 		}
 		if derived == nil {
 			derived = blob.NewMemoryStore()
 		}
-		return blob.NewPGCustomBlobStore(customPool), derived, nil
+		return blob.NewPGCustomBlobStore(customPool), derived, nil, nil
 	}
 	if derived == nil {
 		derived = blob.NewMemoryStore()
 	}
-	return derived, derived, nil
+	return derived, derived, nil, nil
 }
 
 func buildPGAdminProviders(

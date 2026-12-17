@@ -1,0 +1,213 @@
+package metadata
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type fakeMetaScrapeRow struct {
+	item        PendingMetadataScrapeItem
+	pending     bool
+	nextRetryAt time.Time
+}
+
+type fakeMetaScrapeRepo struct {
+	mu      sync.Mutex
+	now     time.Time
+	rows    []*fakeMetaScrapeRow
+	retries []time.Duration
+}
+
+func (r *fakeMetaScrapeRepo) ClaimPendingMetadataScrapeItems(_ context.Context, afterID int64, limit int) ([]PendingMetadataScrapeItem, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []PendingMetadataScrapeItem
+	for _, row := range r.rows {
+		if row.item.ItemID <= afterID || !row.pending {
+			continue
+		}
+		if row.item.Attempts >= maxMetadataScrapeAttempts {
+			continue
+		}
+		if !row.nextRetryAt.IsZero() && row.nextRetryAt.After(r.now) {
+			continue
+		}
+		out = append(out, row.item)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (r *fakeMetaScrapeRepo) MarkMetadataScrapeDone(_ context.Context, itemID int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, row := range r.rows {
+		if row.item.ItemID == itemID {
+			row.pending = false
+			row.item.Attempts = 0
+			row.nextRetryAt = time.Time{}
+		}
+	}
+	return nil
+}
+
+func (r *fakeMetaScrapeRepo) RecordMetadataScrapeFailure(_ context.Context, itemID int64, retryAfter time.Duration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, row := range r.rows {
+		if row.item.ItemID == itemID && row.pending {
+			row.item.Attempts++
+			r.retries = append(r.retries, retryAfter)
+			if row.item.Attempts < maxMetadataScrapeAttempts && retryAfter > 0 {
+				row.nextRetryAt = r.now.Add(retryAfter)
+			} else {
+				row.nextRetryAt = time.Time{}
+			}
+		}
+	}
+	return nil
+}
+
+func TestBuildScrapeRequest(t *testing.T) {
+	epReq := BuildScrapeRequest(PendingMetadataScrapeItem{
+		ItemID:        42,
+		Kind:          "episode",
+		Title:         "Pilot",
+		SeriesTitle:   "Andor",
+		ReleaseYear:   2022,
+		SeasonNumber:  1,
+		EpisodeNumber: 2,
+	}, "en-US")
+	if epReq.Title != "Andor" || epReq.SeasonNumber != 1 || epReq.EpisodeNumber != 2 || epReq.Language != "en-US" {
+		t.Fatalf("unexpected episode ScrapeRequest: %+v", epReq)
+	}
+
+	movReq := BuildScrapeRequest(PendingMetadataScrapeItem{
+		ItemID:      99,
+		Kind:        "movie",
+		Title:       "Dune",
+		ReleaseYear: 2021,
+	}, "zh-CN")
+	if movReq.Title != "Dune" || movReq.ReleaseYear != 2021 || movReq.Kind != "movie" {
+		t.Fatalf("unexpected movie ScrapeRequest: %+v", movReq)
+	}
+}
+
+func TestMetadataScrapeSweeperRetryBackoffAndNotFoundClearsPending(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	repo := &fakeMetaScrapeRepo{
+		now: t0,
+		rows: []*fakeMetaScrapeRow{
+			{item: PendingMetadataScrapeItem{ItemID: 1, Kind: "movie", Title: "Missing On TMDB"}, pending: true},
+			{item: PendingMetadataScrapeItem{ItemID: 2, Kind: "movie", Title: "Failing Item"}, pending: true},
+		},
+	}
+
+	var calls [3]atomic.Int32
+	sweeper := NewMetadataScrapeSweeper(repo, MetadataScrapeSweeperConfig{
+		BatchSize:   8,
+		Concurrency: 1,
+		Process: func(_ context.Context, item PendingMetadataScrapeItem) error {
+			calls[item.ItemID].Add(1)
+			if item.ItemID == 1 {
+				return ErrNotFound
+			}
+			return errors.New("tmdb 503")
+		},
+	})
+
+	wantDelays := []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 60 * time.Minute, 0}
+	for attempt := 0; attempt < maxMetadataScrapeAttempts; attempt++ {
+		processed, _, _, err := sweeper.SweepOnce(ctx, 0)
+		if err != nil {
+			t.Fatalf("attempt %d: SweepOnce err = %v", attempt+1, err)
+		}
+		if attempt == 0 && processed != 1 {
+			t.Fatalf("attempt 1: processed = %d, want 1 (ErrNotFound item cleared)", processed)
+		}
+		if repo.rows[0].pending {
+			t.Fatal("ErrNotFound item must have metadata_scrape_pending cleared immediately")
+		}
+		if got := int(calls[2].Load()); got != attempt+1 {
+			t.Fatalf("attempt %d: item 2 calls = %d, want %d", attempt+1, got, attempt+1)
+		}
+		if delay := repo.retries[attempt]; delay != wantDelays[attempt] {
+			t.Fatalf("attempt %d: retry delay = %v, want %v", attempt+1, delay, wantDelays[attempt])
+		}
+		if wantDelays[attempt] > 0 {
+			repo.mu.Lock()
+			repo.now = repo.now.Add(wantDelays[attempt])
+			repo.mu.Unlock()
+		}
+	}
+
+	repo.mu.Lock()
+	repo.now = repo.now.Add(24 * time.Hour)
+	repo.mu.Unlock()
+	if _, _, _, err := sweeper.SweepOnce(ctx, 0); err != nil {
+		t.Fatalf("post-cap SweepOnce: %v", err)
+	}
+	if got := int(calls[2].Load()); got != maxMetadataScrapeAttempts {
+		t.Fatalf("post-cap calls = %d, want %d", got, maxMetadataScrapeAttempts)
+	}
+}
+
+func TestMetadataScrapeSweeperPlaybackPressureCursorSafety(t *testing.T) {
+	ctx := context.Background()
+	repo := &fakeMetaScrapeRepo{now: time.Now()}
+	for id := int64(10); id <= 60; id += 10 {
+		repo.rows = append(repo.rows, &fakeMetaScrapeRow{
+			item:    PendingMetadataScrapeItem{ItemID: id, Kind: "movie", Title: "Movie"},
+			pending: true,
+		})
+	}
+
+	var (
+		pressure atomic.Bool
+		tripped  atomic.Bool
+		mu       sync.Mutex
+		seen     []int64
+	)
+	sweeper := NewMetadataScrapeSweeper(repo, MetadataScrapeSweeperConfig{
+		BatchSize:        6,
+		Concurrency:      2,
+		PlaybackPressure: pressure.Load,
+		Process: func(_ context.Context, item PendingMetadataScrapeItem) error {
+			mu.Lock()
+			seen = append(seen, item.ItemID)
+			n := len(seen)
+			mu.Unlock()
+			if n >= 2 && tripped.CompareAndSwap(false, true) {
+				pressure.Store(true)
+			}
+			time.Sleep(5 * time.Millisecond)
+			return nil
+		},
+	})
+
+	p1, next1, more1, err := sweeper.SweepOnce(ctx, 0)
+	if err != nil || !more1 || p1 >= 6 {
+		t.Fatalf("SweepOnce #1 = (%d, %d, %v, %v)", p1, next1, more1, err)
+	}
+	pressure.Store(false)
+	p2, _, _, err := sweeper.SweepOnce(ctx, next1)
+	if err != nil || p1+p2 != 6 {
+		t.Fatalf("SweepOnce #2 = (%d, %v); total = %d, want 6", p2, err, p1+p2)
+	}
+	mu.Lock()
+	slices.Sort(seen)
+	got := slices.Clone(seen)
+	mu.Unlock()
+	want := []int64{10, 20, 30, 40, 50, 60}
+	if !slices.Equal(got, want) {
+		t.Fatalf("scraped IDs = %v, want %v", got, want)
+	}
+}

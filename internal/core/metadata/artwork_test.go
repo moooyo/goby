@@ -9,6 +9,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 func TestUploadAndDeleteArtwork(t *testing.T) {
@@ -85,5 +86,134 @@ func TestUploadAndDeleteArtwork(t *testing.T) {
 	}
 	if !slices.Contains(deleted.LockedFields, "artwork") {
 		t.Fatalf("expected 'artwork' lock retained, got %v", deleted.LockedFields)
+	}
+}
+
+type memMetadataRepo struct {
+	items map[int64]StoredMetadata
+}
+
+func (r *memMetadataRepo) Get(_ context.Context, itemID int64) (StoredMetadata, error) {
+	st, ok := r.items[itemID]
+	if !ok {
+		return StoredMetadata{}, ErrNotFound
+	}
+	return st.Clone(), nil
+}
+
+func (r *memMetadataRepo) Save(_ context.Context, itemID int64, doc metacodec.CanonicalMetadata, lockedFields []string) (StoredMetadata, error) {
+	st := StoredMetadata{ItemID: itemID, LibraryID: 1, Canonical: doc.Clone(), LockedFields: slices.Clone(lockedFields)}
+	r.items[itemID] = st
+	return st.Clone(), nil
+}
+
+func (r *memMetadataRepo) Update(_ context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error) {
+	existing, ok := r.items[itemID]
+	if !ok {
+		existing = StoredMetadata{ItemID: itemID, LibraryID: 1}
+	}
+	doc, locks, err := fn(existing.Clone(), ok)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+	st := StoredMetadata{ItemID: itemID, LibraryID: 1, Canonical: doc.Clone(), LockedFields: slices.Clone(locks)}
+	r.items[itemID] = st
+	return st.Clone(), nil
+}
+
+func (r *memMetadataRepo) ListByLibrary(_ context.Context, _ int64) ([]StoredMetadata, error) {
+	return nil, nil
+}
+
+func (r *memMetadataRepo) ListByLibraryPage(_ context.Context, _, _ int64, _ int) ([]StoredMetadata, error) {
+	return nil, nil
+}
+
+type fakeArtworkProvider struct {
+	name    string
+	doc     metacodec.CanonicalMetadata
+	artwork map[string][]byte
+}
+
+func (p *fakeArtworkProvider) Name() string { return p.name }
+func (p *fakeArtworkProvider) Search(context.Context, ProviderSearchRequest) ([]ProviderCandidate, error) {
+	return nil, nil
+}
+func (p *fakeArtworkProvider) Fetch(context.Context, ProviderMetadataRequest) (metacodec.CanonicalMetadata, error) {
+	return p.doc.Clone(), nil
+}
+func (p *fakeArtworkProvider) FetchWithArtwork(context.Context, ProviderMetadataRequest) (metacodec.CanonicalMetadata, map[string][]byte, error) {
+	return p.doc.Clone(), p.artwork, nil
+}
+
+func TestScrapedAndSidecarArtworkRouteToDerivedBlobs(t *testing.T) {
+	ctx := context.Background()
+	repo := &memMetadataRepo{
+		items: map[int64]StoredMetadata{
+			1: {ItemID: 1, LibraryID: 1, Canonical: metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "movie", Title: "Dune"}},
+			2: {ItemID: 2, LibraryID: 1, Canonical: metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "movie", Title: "Arrival"}},
+			3: {ItemID: 3, LibraryID: 1, Canonical: metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "movie", Title: "Blade Runner"}},
+		},
+	}
+	customBlobs := blob.NewMemoryStore()
+	derivedBlobs := blob.NewMemoryStore()
+
+	scrapedPNG := append(append([]byte(nil), pngMagic...), 0x01, 0x02, 0x03, 0x04)
+	sidecarJPG := append(append([]byte(nil), jpegMagic...), 0xAA, 0xBB, 0xCC, 0xDD)
+	uploadedPNG := append(append([]byte(nil), pngMagic...), 0x09, 0x08, 0x07, 0x06)
+
+	svc := NewService(repo, customBlobs,
+		WithDerivedBlobs(derivedBlobs),
+		WithProvider(&fakeArtworkProvider{
+			name:    "tmdb",
+			doc:     metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "movie", Title: "Dune"},
+			artwork: map[string][]byte{"poster": scrapedPNG},
+		}),
+	)
+
+	// 1. Scraped artwork -> derivedBlobs ONLY (zero writes to customBlobs).
+	scraped, err := svc.RunScraper(ctx, 1, "tmdb", ScrapeRequest{Kind: "movie", Title: "Dune"})
+	if err != nil {
+		t.Fatalf("RunScraper: %v", err)
+	}
+	scrapedKey := scraped.Canonical.Artwork["poster"]
+	if _, err := derivedBlobs.Stat(ctx, scrapedKey); err != nil {
+		t.Fatalf("expected scraped poster in derivedBlobs: %v", err)
+	}
+	if _, err := customBlobs.Stat(ctx, scrapedKey); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("expected scraped poster absent from customBlobs, got %v", err)
+	}
+
+	// 2. Sidecar artwork -> derivedBlobs ONLY (zero writes to customBlobs).
+	be := storage.NewMemoryBackend()
+	if err := be.Put("Arrival (2016)/poster.jpg", sidecarJPG, 1, ""); err != nil {
+		t.Fatalf("Put sidecar: %v", err)
+	}
+	sidecarMeta, err := svc.ImportSidecarWithHints(ctx, 2, be, "Arrival (2016)/Arrival.mkv", SidecarHints{
+		Known:       true,
+		PosterPaths: []string{"Arrival (2016)/poster.jpg"},
+	})
+	if err != nil {
+		t.Fatalf("ImportSidecarWithHints: %v", err)
+	}
+	sidecarKey := sidecarMeta.Canonical.Artwork["poster"]
+	if _, err := derivedBlobs.Stat(ctx, sidecarKey); err != nil {
+		t.Fatalf("expected sidecar poster in derivedBlobs: %v", err)
+	}
+	if _, err := customBlobs.Stat(ctx, sidecarKey); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("expected sidecar poster absent from customBlobs, got %v", err)
+	}
+
+	// 3. Admin UploadArtwork -> customBlobs ONLY (zero writes to derivedBlobs).
+	uploaded, err := svc.UploadArtwork(ctx, 3, "poster", uploadedPNG)
+	if err != nil {
+		t.Fatalf("UploadArtwork: %v", err)
+	}
+	uploadedKey := uploaded.Canonical.Artwork["poster"]
+	if _, err := customBlobs.Stat(ctx, uploadedKey); err != nil {
+		t.Fatalf("expected uploaded poster in customBlobs: %v", err)
+	}
+	if _, err := derivedBlobs.Stat(ctx, uploadedKey); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("expected uploaded poster absent from derivedBlobs, got %v", err)
 	}
 }

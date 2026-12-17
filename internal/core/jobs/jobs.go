@@ -128,7 +128,7 @@ type ResultHandler func(ctx context.Context, job Job) (json.RawMessage, error)
 type RunnerConfig struct {
 	// AcceptKind restricts claims, never enqueues; other roles share the durable queue.
 	AcceptKind func(string) bool
-	// ClaimLimit is sampled before taking a lease. At least one worker can progress.
+	// ClaimLimit is sampled before taking a lease. Returning <= 0 pauses new claims.
 	ClaimLimit  func(int) int
 	NodeID      string
 	Concurrency int
@@ -423,8 +423,18 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 
 			if r.cfg.FinishedRetention > 0 {
 				if pq, ok := r.queue.(PrunableQueue); ok {
-					if _, err := pq.PruneFinished(ctx, r.cfg.FinishedRetention); err != nil && ctx.Err() == nil {
-						r.logWarn("jobs: prune finished jobs failed", "node_id", r.cfg.NodeID, "err", err)
+					const maxPruneBatchesPerTick = 4
+					for range maxPruneBatchesPerTick {
+						pruned, err := pq.PruneFinished(ctx, r.cfg.FinishedRetention)
+						if err != nil {
+							if ctx.Err() == nil {
+								r.logWarn("jobs: prune finished jobs failed", "node_id", r.cfg.NodeID, "err", err)
+							}
+							break
+						}
+						if pruned < maintenanceBatchLimit {
+							break
+						}
 					}
 				}
 			}
@@ -435,14 +445,15 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 }
 
 func (r *Runner) reserveClaim() bool {
-	if r.claiming.CompareAndSwap(0, 1) {
-		return true
-	}
 	limit := r.cfg.Concurrency
+	if r.cfg.ClaimLimit != nil {
+		limit = min(limit, r.cfg.ClaimLimit(limit))
+	}
 	if r.cfg.PlaybackPressure != nil && r.cfg.PlaybackPressure() {
-		limit = 1
-	} else if r.cfg.ClaimLimit != nil {
-		limit = max(1, min(limit, r.cfg.ClaimLimit(limit)))
+		limit = min(limit, 1)
+	}
+	if limit <= 0 {
+		return false
 	}
 	for {
 		active := r.claiming.Load()

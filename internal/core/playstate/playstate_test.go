@@ -1384,3 +1384,71 @@ func TestAdmitPlaybackConcurrentPreMintedIDCollisionAndSameShardExpiry(t *testin
 		t.Fatalf("userB active stream count = %d, want 1", got)
 	}
 }
+
+func TestOwnerVersionMonotonicWithoutShardLeak(t *testing.T) {
+	ctx := context.Background()
+	svc := NewService(nil, Config{NodeID: "leak-test", ActiveTTL: 30 * time.Second})
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	var prevVer int64
+	for i := int64(1); i <= 500; i++ {
+		pid := MinPlaybackID + i
+		admit, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+			PlaybackID:        pid,
+			AuthSessionID:     i,
+			UserID:            (i % 10) + 1,
+			ItemID:            i,
+			AssetID:           i * 10,
+			LogicalDurationMS: 600_000,
+			Now:               t0.Add(time.Duration(i) * time.Second),
+		})
+		if err != nil {
+			t.Fatalf("AdmitPlayback(%d): %v", i, err)
+		}
+		if admit.OwnerVersion <= prevVer {
+			t.Fatalf("OwnerVersion not strictly monotonic at %d: got %d <= %d", i, admit.OwnerVersion, prevVer)
+		}
+		prevVer = admit.OwnerVersion
+
+		if _, err := svc.StopPlayback(ctx, StopPlaybackRequest{
+			PlaybackID:        pid,
+			AuthSessionID:     i,
+			UserID:            (i % 10) + 1,
+			ItemID:            i,
+			PositionMS:        30_000,
+			LogicalDurationMS: 600_000,
+			Reason:            StopReasonNormal,
+			Now:               t0.Add(time.Duration(i)*time.Second + 500*time.Millisecond),
+		}); err != nil {
+			t.Fatalf("StopPlayback(%d): %v", i, err)
+		}
+	}
+
+	for i := range svc.activeShards {
+		sh := &svc.activeShards[i]
+		sh.mu.RLock()
+		activeLen := len(sh.active)
+		ownersLen := len(sh.activeOwners)
+		userActiveLen := len(sh.userActive)
+		sh.mu.RUnlock()
+		if activeLen != 0 || ownersLen != 0 || userActiveLen != 0 {
+			t.Fatalf("shard %d leaked entries after stop: active=%d owners=%d userActive=%d", i, activeLen, ownersLen, userActiveLen)
+		}
+	}
+
+	reopen, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		PlaybackID:        MinPlaybackID + 9999,
+		AuthSessionID:     9999,
+		UserID:            2,
+		ItemID:            1,
+		AssetID:           10,
+		LogicalDurationMS: 600_000,
+		Now:               t0.Add(1000 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("reopen AdmitPlayback: %v", err)
+	}
+	if reopen.OwnerVersion <= prevVer {
+		t.Fatalf("reopen OwnerVersion = %d, want > %d", reopen.OwnerVersion, prevVer)
+	}
+}
