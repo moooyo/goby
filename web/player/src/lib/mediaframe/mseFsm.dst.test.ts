@@ -524,6 +524,59 @@ test('forward eviction abort and single-track resume preserve sibling epoch and 
   assert.deepEqual(ignoredResume.effects, []);
 });
 
+test('forward quota eviction preserves the latest coalesced seek timer', () => {
+  const initial = step(bootDualTrack(), {
+    type: 'SEEK_REQUESTED',
+    targetSec: 180,
+    nowMs: 1000,
+    buffered: false,
+  }).state;
+  const intermediate = step(initial, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 140,
+    nowMs: 1020,
+    buffered: false,
+  });
+  const latest = step(intermediate.state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 100,
+    nowMs: 1040,
+    buffered: false,
+  });
+  const timer = latest.effects.find((effect) => effect.type === 'SCHEDULE_SEEK_TIMER');
+  assert.ok(timer);
+
+  // A queued append can hit quota even after the seek aborted both pumps.
+  const evicted = step(latest.state, { type: 'TRACK_ABORT_FOR_EVICTION', track: 'video' });
+  const rewind = step(evicted.state, {
+    type: 'TRACK_RESUME',
+    track: 'video',
+    startSec: 106,
+    mode: 'rewind',
+  });
+  assert.deepEqual(rewind.effects, []);
+  const stale = step(rewind.state, {
+    type: 'SEEK_TIMER_FIRED',
+    epoch: intermediate.state.epoch,
+    nowMs: 1080,
+  });
+  assert.deepEqual(stale.effects, []);
+
+  const committed = step(stale.state, {
+    type: 'SEEK_TIMER_FIRED',
+    epoch: timer.epoch,
+    nowMs: 1100,
+  });
+  assert.equal(committed.state.seek.timerActive, false);
+  const reset = committed.effects.find((effect) => effect.type === 'RESET_BUFFERS_AND_SEEK');
+  assert.equal(reset?.targetSec, 100);
+  const pumps = committed.effects.filter((effect) => effect.type === 'START_TRACK_PUMP');
+  assert.deepEqual(pumps.map(({ track, startSec }) => [track, startSec]), [
+    ['video', 100],
+    ['audio', 100],
+  ]);
+});
+
 test('late TRACK_EOS, TRACK_ERROR, TRACK_PROGRESS, and TRACK_INIT_APPENDED from superseded epochs are strictly ignored', () => {
   let state = bootDualTrack(0);
   const oldEpoch = state.epoch;

@@ -878,7 +878,8 @@ export function transitionMseFsm(
       if (trackState.phase === 'disabled') {
         return { state, effects: [] };
       }
-      const nextEpoch = state.epoch + 1;
+      // A pending seek already fenced all pumps; keep its timer valid during eviction.
+      const nextEpoch = state.seek.timerActive ? state.epoch : state.epoch + 1;
       const nextTrack: TrackFsmState = {
         ...trackState,
         phase: 'idle',
