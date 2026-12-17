@@ -46,7 +46,7 @@ func (pg17StaticProber) Probe(_ context.Context, _ storage.Backend, _ string) (p
 //  3. External-ID normalization & lookup via catalog_item_external_ids.
 //  4. Transactional lossless POST /admin/v1/items/merge (versions, user_item_state, collections, external IDs, CQRS).
 //  5. Transactional lossless POST /admin/v1/items/{id}/split (new item, default version preservation, copied playstates).
-//  6. Event-driven POST /admin/v1/webhooks/ingest (native, Radarr, Sonarr targeted prefix jobs).
+//  6. Event-driven POST /admin/v1/webhooks/ingest (native, Radarr, Sonarr file deltas).
 func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -407,7 +407,7 @@ func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 		t.Fatalf("expected original item to retain 1 default version, got %+v", origAfterSplit.Versions)
 	}
 
-	// 6. POST /admin/v1/webhooks/ingest -> native, Radarr, and Sonarr payloads enqueue targeted prefix jobs in PG.
+	// 6. POST /admin/v1/webhooks/ingest -> native, Radarr, and Sonarr payloads enqueue file deltas in PG.
 	var nativeResp adminapi.WebhookIngestResponse
 	doJSON(t, client, http.MethodPost, srv.URL+"/admin/v1/webhooks/ingest", "p3-webhook-secret", map[string]any{
 		"library_id": movieLibID,
@@ -437,39 +437,41 @@ func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 		t.Fatalf("unexpected sonarr webhook response: %+v", sonarrResp)
 	}
 
-	// Verify all 3 targeted KindLibraryScan jobs are persisted in PG jobs table with non-empty prefix.
-	jRows, err := pool.Query(ctx, `
-		SELECT resource_key, payload
-		FROM jobs
-		WHERE kind = $1
-		ORDER BY id ASC`, jobs.KindLibraryScan)
+	// The API reports affected directories, but each job must retain the exact file path.
+	jRows, err := pool.Query(ctx, `SELECT payload FROM jobs WHERE kind = $1`, jobs.KindLibraryScan)
 	if err != nil {
 		t.Fatalf("query pg jobs: %v", err)
 	}
 	defer jRows.Close()
 
-	seenPrefixes := map[string]bool{}
+	wantChanges := map[string]int64{
+		"Blade Runner (1982)/Blade Runner (1982).mp4": movieLibID,
+		"Dune (2021)/Dune (2021).mkv":                 movieLibID,
+		"Arcane/Season 01/Arcane.S01E01-E02.mp4":      tvLibID,
+	}
 	for jRows.Next() {
-		var rkey string
 		var rawPayload []byte
-		if err := jRows.Scan(&rkey, &rawPayload); err != nil {
+		if err := jRows.Scan(&rawPayload); err != nil {
 			t.Fatalf("scan job row: %v", err)
 		}
 		var jp struct {
-			LibraryID int64  `json:"library_id"`
-			Prefix    string `json:"prefix"`
+			LibraryID    int64    `json:"library_id"`
+			Prefix       string   `json:"prefix"`
+			ChangedPaths []string `json:"changed_paths"`
+			DeletedPaths []string `json:"deleted_paths"`
 		}
 		if err := json.Unmarshal(rawPayload, &jp); err != nil {
 			t.Fatalf("unmarshal pg job payload: %v", err)
 		}
-		if jp.Prefix == "" {
-			t.Fatalf("pg job %s has empty prefix", rkey)
+		if jp.Prefix != "" || len(jp.ChangedPaths) != 1 || len(jp.DeletedPaths) != 0 || jp.LibraryID <= 0 || wantChanges[jp.ChangedPaths[0]] != jp.LibraryID {
+			t.Fatalf("unexpected targeted PG scan job: %s", rawPayload)
 		}
-		seenPrefixes[jp.Prefix] = true
+		delete(wantChanges, jp.ChangedPaths[0])
 	}
-	for _, want := range []string{"Blade Runner (1982)", "Dune (2021)", "Arcane/Season 01"} {
-		if !seenPrefixes[want] {
-			t.Fatalf("missing targeted PG scan job prefix %q (seen=%+v)", want, seenPrefixes)
-		}
+	if err := jRows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(wantChanges) != 0 {
+		t.Fatalf("missing targeted PG scan jobs for %v", wantChanges)
 	}
 }
