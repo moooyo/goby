@@ -2,11 +2,12 @@ package adminapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/moooyo/goby/internal/api/httpedge"
@@ -165,46 +166,21 @@ func (h *Handler) handleWebhookIngest(_ http.ResponseWriter, r *http.Request, _ 
 		}
 	}
 
-	libraryID, prefixes, deltaByPrefix, statusErr, code, msg := resolveWebhookTarget(req.LibraryID, rawChanged, rawDeleted, libs)
-	if statusErr != 0 {
+	target, err := resolveWebhookTarget(req.LibraryID, rawChanged, rawDeleted, libs)
+	if err != nil {
 		audit.SetTarget(fmt.Sprintf("library:%d", req.LibraryID))
-		return WebhookIngestResponse{}, httpedge.NewError(statusErr, code, msg)
+		return WebhookIngestResponse{}, err
 	}
 
-	audit.SetTarget(fmt.Sprintf("library:%d", libraryID))
-	jobsEnqueued := 0
-	for _, pfx := range prefixes {
-		resourceKey := fmt.Sprintf("library:%d:prefix:%s", libraryID, pfx)
-		payload := map[string]any{
-			"library_id": libraryID,
-			"prefix":     pfx,
-		}
-		if d := deltaByPrefix[pfx]; len(d.changedPaths) > 0 || len(d.deletedPaths) > 0 {
-			if len(d.changedPaths) > 0 {
-				payload["changed_paths"] = d.changedPaths
-			}
-			if len(d.deletedPaths) > 0 {
-				payload["deleted_paths"] = d.deletedPaths
-			}
-		}
-		_, inserted, err := h.jobs.Enqueue(r.Context(), jobs.EnqueueRequest{
-			Kind:        jobs.KindLibraryScan,
-			ResourceKey: resourceKey,
-			Priority:    50,
-			Payload:     payload,
-		})
-		if err != nil {
-			return WebhookIngestResponse{}, httpedge.InternalError("failed to enqueue targeted library scan")
-		}
-		if inserted {
-			jobsEnqueued++
-		}
+	audit.SetTarget(fmt.Sprintf("library:%d", target.libraryID))
+	jobsEnqueued, err := h.jobs.EnqueueBatch(r.Context(), target.scanJobs())
+	if err != nil {
+		return WebhookIngestResponse{}, httpedge.InternalError("failed to enqueue targeted library scan")
 	}
-
 	return WebhookIngestResponse{
 		JobsEnqueued: jobsEnqueued,
-		Prefixes:     prefixes,
-		LibraryID:    libraryID,
+		Prefixes:     target.prefixes,
+		LibraryID:    target.libraryID,
 	}, nil
 }
 
@@ -413,9 +389,48 @@ func validateRawWebhookPath(p string) error {
 	return nil
 }
 
-type webhookPrefixDelta struct {
+type webhookTarget struct {
+	libraryID    int64
+	prefixes     []string
+	scanPrefixes []string
 	changedPaths []string
 	deletedPaths []string
+}
+
+type webhookScanPayload struct {
+	LibraryID    int64    `json:"library_id"`
+	Prefix       string   `json:"prefix,omitempty"`
+	ChangedPaths []string `json:"changed_paths,omitempty"`
+	DeletedPaths []string `json:"deleted_paths,omitempty"`
+}
+
+func (t webhookTarget) scanJobs() []jobs.EnqueueRequest {
+	reqs := make([]jobs.EnqueueRequest, 0, len(t.scanPrefixes)+1)
+	if len(t.changedPaths) > 0 || len(t.deletedPaths) > 0 {
+		// Only identical path sets can supersede each other in the queue. NUL
+		// separates paths and the two sets unambiguously (no path contains NUL).
+		intent := strings.Join(t.changedPaths, "\x00") + "\x00\x00" + strings.Join(t.deletedPaths, "\x00")
+		sum := sha256.Sum256([]byte(intent))
+		// Keep the delta together so ScanDelta can reconcile moves across
+		// directories before marking absent paths.
+		reqs = append(reqs, jobs.EnqueueRequest{
+			Kind:        jobs.KindLibraryScan,
+			ResourceKey: fmt.Sprintf("library:%d:delta:%x", t.libraryID, sum),
+			Priority:    50,
+			Payload: webhookScanPayload{
+				LibraryID: t.libraryID, ChangedPaths: t.changedPaths, DeletedPaths: t.deletedPaths,
+			},
+		})
+	}
+	for _, prefix := range t.scanPrefixes {
+		reqs = append(reqs, jobs.EnqueueRequest{
+			Kind:        jobs.KindLibraryScan,
+			ResourceKey: fmt.Sprintf("library:%d:prefix:%s", t.libraryID, prefix),
+			Priority:    50,
+			Payload:     webhookScanPayload{LibraryID: t.libraryID, Prefix: prefix},
+		})
+	}
+	return reqs
 }
 
 func resolveWebhookTarget(
@@ -423,116 +438,82 @@ func resolveWebhookTarget(
 	rawChanged []string,
 	rawDeleted []string,
 	libs []LibrarySummary,
-) (libraryID int64, prefixes []string, deltaByPrefix map[string]webhookPrefixDelta, statusErr int, errCode string, errMsg string) {
+) (webhookTarget, error) {
+	target := webhookTarget{libraryID: requestedLibraryID}
 	var selectedLib *LibrarySummary
-	if requestedLibraryID > 0 {
-		libraryID = requestedLibraryID
-		if len(libs) > 0 {
-			for i := range libs {
-				if libs[i].ID == requestedLibraryID {
-					selectedLib = &libs[i]
-					break
-				}
+	if requestedLibraryID > 0 && len(libs) > 0 {
+		for i := range libs {
+			if libs[i].ID == requestedLibraryID {
+				selectedLib = &libs[i]
+				break
 			}
-			if selectedLib == nil {
-				return 0, nil, nil, http.StatusNotFound, "not_found", "library not found"
-			}
+		}
+		if selectedLib == nil {
+			return webhookTarget{}, httpedge.NotFound("library not found")
 		}
 	}
 
-	totalPaths := len(rawChanged) + len(rawDeleted)
-	seen := make(map[string]struct{}, totalPaths)
-	prefixes = make([]string, 0, totalPaths)
-	deltaByPrefix = make(map[string]webhookPrefixDelta, totalPaths)
-	seenChanged := make(map[string]struct{}, len(rawChanged))
-	seenDeleted := make(map[string]struct{}, len(rawDeleted))
-
-	resolveOne := func(raw string) (string, int, string, string) {
-		var rel string
+	resolveOne := func(raw string) (string, error) {
+		rel := raw
 		if strings.HasPrefix(raw, "/") {
 			cleanAbs := path.Clean(raw)
 			if selectedLib != nil {
 				root := normalizeLibraryRoot(selectedLib.StorageURI)
 				stripped, ok := stripLibraryRoot(cleanAbs, root)
 				if !ok {
-					return "", http.StatusBadRequest, "invalid_request", "path does not reside under target library storage_uri"
+					return "", httpedge.BadRequest("path does not reside under target library storage_uri")
 				}
 				rel = stripped
 			} else {
 				matchedLib, stripped, ok := matchLibraryByAbsPath(libs, cleanAbs)
 				if !ok {
-					return "", http.StatusNotFound, "not_found", "no configured library matches webhook path"
+					return "", httpedge.NotFound("no configured library matches webhook path")
 				}
-				if libraryID == 0 {
-					libraryID = matchedLib.ID
-					selectedLib = matchedLib
-				} else if libraryID != matchedLib.ID {
-					return "", http.StatusBadRequest, "invalid_request", "webhook paths must target a single library"
+				if target.libraryID > 0 && target.libraryID != matchedLib.ID {
+					return "", httpedge.BadRequest("webhook paths must target a single library")
 				}
+				target.libraryID = matchedLib.ID
+				selectedLib = matchedLib
 				rel = stripped
 			}
-		} else {
-			if libraryID <= 0 {
-				return "", http.StatusBadRequest, "invalid_request", "library_id is required for relative paths"
-			}
-			rel = raw
+		} else if target.libraryID <= 0 {
+			return "", httpedge.BadRequest("library_id is required for relative paths")
 		}
 
 		cleanRel, err := storage.CleanRelPath(rel)
 		if err != nil {
-			return "", http.StatusBadRequest, "invalid_request", "invalid target ingest path"
+			return "", httpedge.BadRequest("invalid target ingest path")
 		}
-		return cleanRel, 0, "", ""
+		return cleanRel, nil
 	}
 
 	for _, raw := range rawChanged {
-		cleanRel, st, code, msg := resolveOne(raw)
-		if st != 0 {
-			return 0, nil, nil, st, code, msg
+		cleanRel, err := resolveOne(raw)
+		if err != nil {
+			return webhookTarget{}, err
 		}
-		pfx := targetPrefixFromRel(cleanRel)
-		if _, dup := seen[pfx]; !dup {
-			seen[pfx] = struct{}{}
-			prefixes = append(prefixes, pfx)
-		}
+		prefix := targetPrefixFromRel(cleanRel)
+		target.prefixes = append(target.prefixes, prefix)
 		if isKnownMediaOrSidecarExt(strings.ToLower(path.Ext(cleanRel))) {
-			if _, dup := seenChanged[cleanRel]; !dup {
-				seenChanged[cleanRel] = struct{}{}
-				d := deltaByPrefix[pfx]
-				d.changedPaths = append(d.changedPaths, cleanRel)
-				deltaByPrefix[pfx] = d
-			}
+			target.changedPaths = append(target.changedPaths, cleanRel)
+		} else {
+			target.scanPrefixes = append(target.scanPrefixes, prefix)
 		}
 	}
-
 	for _, raw := range rawDeleted {
-		cleanRel, st, code, msg := resolveOne(raw)
-		if st != 0 {
-			return 0, nil, nil, st, code, msg
+		cleanRel, err := resolveOne(raw)
+		if err != nil {
+			return webhookTarget{}, err
 		}
-		pfx := targetPrefixFromRel(cleanRel)
-		if _, dup := seen[pfx]; !dup {
-			seen[pfx] = struct{}{}
-			prefixes = append(prefixes, pfx)
-		}
-		if _, dup := seenDeleted[cleanRel]; !dup {
-			seenDeleted[cleanRel] = struct{}{}
-			d := deltaByPrefix[pfx]
-			d.deletedPaths = append(d.deletedPaths, cleanRel)
-			deltaByPrefix[pfx] = d
-		}
+		target.prefixes = append(target.prefixes, targetPrefixFromRel(cleanRel))
+		target.deletedPaths = append(target.deletedPaths, cleanRel)
 	}
 
-	if libraryID <= 0 || len(prefixes) == 0 {
-		return 0, nil, nil, http.StatusBadRequest, "invalid_request", "no valid target prefixes resolved"
+	for _, paths := range []*[]string{&target.prefixes, &target.scanPrefixes, &target.changedPaths, &target.deletedPaths} {
+		slices.Sort(*paths)
+		*paths = slices.Compact(*paths)
 	}
-	sort.Strings(prefixes)
-	for pfx, d := range deltaByPrefix {
-		sort.Strings(d.changedPaths)
-		sort.Strings(d.deletedPaths)
-		deltaByPrefix[pfx] = d
-	}
-	return libraryID, prefixes, deltaByPrefix, 0, "", ""
+	return target, nil
 }
 
 func normalizeLibraryRoot(storageURI string) string {

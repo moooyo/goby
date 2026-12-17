@@ -1527,24 +1527,24 @@ func TestIdentityMergeSplitAndWebhookIngestEndpoints(t *testing.T) {
 		t.Fatalf("expected 401 for wrong webhook token, got %d", rr.Code)
 	}
 
-	// 8. Verify exact KindLibraryScan jobs queued with clean prefixes (zero full-library scans).
+	// 8. Each webhook queued a targeted delta rather than a full-library scan.
 	queued, err := jobQueue.ListRecent(ctx, 20, jobs.StateQueued, jobs.KindLibraryScan)
 	if err != nil {
 		t.Fatalf("ListRecent: %v", err)
 	}
 	if len(queued) != 3 {
-		t.Fatalf("expected 3 deduplicated library_scan jobs, got %d: %+v", len(queued), queued)
+		t.Fatalf("expected 3 library_scan jobs, got %d: %+v", len(queued), queued)
 	}
 	for _, j := range queued {
 		var p struct {
-			LibraryID int64  `json:"library_id"`
-			Prefix    string `json:"prefix"`
+			LibraryID    int64    `json:"library_id"`
+			ChangedPaths []string `json:"changed_paths"`
 		}
 		if err := json.Unmarshal(j.Payload, &p); err != nil {
 			t.Fatalf("unmarshal job payload: %v", err)
 		}
-		if p.Prefix == "" {
-			t.Fatalf("webhook job %d has empty prefix (must never trigger full-library walk)", j.ID)
+		if p.LibraryID <= 0 || len(p.ChangedPaths) == 0 {
+			t.Fatalf("webhook job %d is missing its targeted delta: %+v", j.ID, p)
 		}
 	}
 }
