@@ -25,7 +25,7 @@ flowchart LR
     Ops --> Core
     Emby --> Core
     Core --> PG[("PostgreSQL 17 (state + JSONB media_assets + custom_blobs)")]
-    Core -->|"direct CatalogDelta"| Index["In-process Go search + memProjection"]
+    Core -->|"direct CatalogDelta"| Index["In-process Go search (BM25 + CJK + prefix)"]
     Web -->|"stateless signed media requests"| Media["Media delivery"]
     Emby --> Media
     Media --> Origin[("Read-only media")]
@@ -39,7 +39,7 @@ flowchart LR
     Jobs --> Worker
 ```
 
-One `goby` server process owns all HTTP surfaces (including the unified multi-entry embedded Web Player and Web Admin SPA built with build-time `.gz` sidecars and served via `internal/webui` when built with `-tags embed_ui`), domain services, lock-free in-memory catalog projection & pure-Go BM25/CJK/prefix search (`internal/platform/search`), scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary and stores inlined JSONB stream/attachment/marker metadata on `media_assets` alongside curated `custom_blobs`. Two locally managed, loopback-only Rust subprocess binaries isolate native media dependencies: `goby-video-worker` isolates GPU/FFmpeg/libplacebo/libass transcoding (unified 3-stage async pipeline with in-place `OpSeek`, recycled `AvFrame` rings, safe Rust `libplacebo` atlas/VA-API/QSV/CUDA/DoVi texture pools, and warm `ASS_Library` pooling for tracks without embedded `[Fonts]`), and `goby-cpu-worker` executes pure-Rust `#![forbid(unsafe_code)]` Tier-1 MKV/MP4 indexing & CMAF/GBRA remuxing with an in-worker LRU index cache (`mp4_demux.rs`/`mkv_demux.rs`/`demux_cache.rs`), multi-slot concurrent `AudioSessionPool` transcoding, zero-decode HEVC/HDR10+ probing, parallel BIF generation, direct-codec image resizing, subtitle extraction, and `mmap` HarfBuzz font subsetting.
+One `goby` server process owns all HTTP surfaces (including the unified multi-entry embedded Web Player and Web Admin SPA built with build-time `.gz` sidecars and served via `internal/webui` when built with `-tags embed_ui`), domain services, pure-Go BM25/CJK/prefix search (`internal/platform/search`), scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary and stores inlined JSONB stream/attachment/marker metadata on `media_assets` alongside user-uploaded `custom_blobs` (while scraped/sidecar artwork lives in local NVMe `LocalCAS` with read-through fallback). Two locally managed, loopback-only Rust subprocess binaries isolate native media dependencies: `goby-video-worker` isolates GPU/FFmpeg/libplacebo/libass transcoding (unified 3-stage async pipeline with in-place `OpSeek`, recycled `AvFrame` rings, natural-GOP Tier-3 alignment with explicit HW batch bounds, hybrid Vulkan/VA-API/QSV backend pairing, safe Rust `libplacebo` atlas/VA-API/QSV/CUDA/DoVi texture pools, HDR-calibrated 10-bit CPU subtitle blending + bilinear PGS scaling, and warm `ASS_Library` pooling for tracks without embedded `[Fonts]`), and `goby-cpu-worker` executes pure-Rust `#![forbid(unsafe_code)]` Tier-1 MKV/MP4 indexing & CMAF/GBRA remuxing with a single-flight LRU index cache (`mp4_demux.rs`/`mkv_demux.rs`/`demux_cache.rs`), AssetID-affinity dispatch, Arena-backed >512 KiB `BuildIndex` handoff, multi-slot concurrent `AudioSessionPool` transcoding, zero-decode HEVC/HDR10+ probing, parallel BIF generation, direct-codec image resizing, subtitle extraction, and `mmap` HarfBuzz font subsetting.
 
 ### Four decisions that shape the system
 
