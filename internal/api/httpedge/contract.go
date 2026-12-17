@@ -2,6 +2,7 @@ package httpedge
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -220,6 +221,9 @@ func prepareTypedMeta[Req, Resp any](meta OpMeta) (OpMeta, reflect.Type) {
 }
 
 func decodeOpJSONBody(w http.ResponseWriter, r *http.Request, dst any, meta OpMeta) error {
+	if _, fromCookie := resolveSessionToken(r, meta.AuthQueryParam); fromCookie && !meta.RequestBodyOptional && strings.TrimSpace(r.Header.Get("Content-Type")) == "" {
+		return httputil.ErrUnsupportedMediaType
+	}
 	maxBytes := meta.MaxBodyBytes
 	if maxBytes <= 0 {
 		maxBytes = MaxJSONBodyBytes
@@ -244,7 +248,13 @@ func handleTyped[Req, Resp any](
 		var req Req
 		if reqType.Kind() == reflect.Struct && reqType.NumField() > 0 {
 			if err := decodeOpJSONBody(w, r, &req, meta); err != nil {
-				status := writeDecodedError(w, err, meta.DecodeErrorMessage)
+				var status int
+				if errors.Is(err, httputil.ErrUnsupportedMediaType) {
+					WriteError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+					status = http.StatusUnsupportedMediaType
+				} else {
+					status = writeDecodedError(w, err, meta.DecodeErrorMessage)
+				}
 				emitAudit("", status)
 				return
 			}

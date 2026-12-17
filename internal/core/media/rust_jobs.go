@@ -11,7 +11,6 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
-	"time"
 
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
@@ -215,10 +214,11 @@ func ParseExtractedSubStream(r io.Reader) (subs []ExtractedSub, fonts []Extracte
 }
 
 // openRustMediaJobInput opens a read-only *os.File for zero-copy SCM_RIGHTS
-// pread when the storage backend is POSIX-backed, passes a direct presigned URL
-// when the backend supports presigning, or streams non-POSIX input into an
-// immediately unlinked seekable temp file so libavformat stays seekable with
-// zero loopback HTTP server overhead.
+// pread when the storage backend is POSIX-backed, registers a netguard-enforced
+// loopback Range bridge URL for remote object backends (S3, WebDAV) so workers
+// never dial external hosts or download full files to /tmp, or streams local
+// non-POSIX input (e.g. MemoryBackend) into an immediately unlinked seekable
+// temp file.
 func openRustMediaJobInput(
 	ctx context.Context,
 	backend storage.Backend,
@@ -246,13 +246,12 @@ func openRustMediaJobInput(
 		}
 	}
 
-	type presigner interface {
-		PresignGetURL(ctx context.Context, relPath string, ttl time.Duration) (string, error)
-	}
-	if ps, ok := backend.(presigner); ok {
-		if u, uerr := ps.PresignGetURL(ctx, relPath, 15*time.Minute); uerr == nil && u != "" {
-			return nil, u, func() {}, nil
+	if storage.BackendProfile(backend) == storage.ProfileRemoteObject {
+		u, release, rerr := registerRemoteRangeInput(ctx, backend, relPath)
+		if rerr != nil {
+			return nil, "", nil, rerr
 		}
+		return nil, u, release, nil
 	}
 
 	rc, oerr := backend.OpenRange(ctx, relPath, 0, -1)

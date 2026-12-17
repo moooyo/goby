@@ -2,7 +2,10 @@ package httputil
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -11,6 +14,10 @@ import (
 
 // MaxJSONBodyBytes caps JSON request bodies accepted by HTTP edge handlers (1 MiB).
 const MaxJSONBodyBytes int64 = 1 << 20
+
+// ErrUnsupportedMediaType is returned by DecodeJSONBody when a request carries a
+// non-empty Content-Type that is neither application/json nor a +json media type.
+var ErrUnsupportedMediaType = errors.New("unsupported media type: expected application/json")
 
 // ExtractBearerToken parses an HTTP Authorization header carrying a Bearer token.
 func ExtractBearerToken(authHeader string) (string, bool) {
@@ -38,9 +45,20 @@ func WriteJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 // DecodeJSONBody reads up to maxBytes (defaulting to MaxJSONBodyBytes when <= 0)
-// from r.Body and unmarshals JSON into dst. When allowEmpty is true, nil or
+// from r.Body and unmarshals JSON into dst. When Content-Type is present, it
+// must parse as application/json or a +json structured media type; otherwise
+// ErrUnsupportedMediaType is returned. When allowEmpty is true, nil or
 // whitespace-only bodies return nil without modifying dst.
 func DecodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64, allowEmpty bool) error {
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrUnsupportedMediaType, err)
+		}
+		if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
+			return fmt.Errorf("%w: %s", ErrUnsupportedMediaType, mediaType)
+		}
+	}
 	if r.Body == nil {
 		if allowEmpty {
 			return nil

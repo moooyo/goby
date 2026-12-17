@@ -2,6 +2,14 @@
 // Supports same-origin HttpOnly; SameSite=Lax session cookies (goby_session)
 // alongside optional in-memory Bearer credentials for cross-origin or CLI callers.
 
+export const CSRF_HEADER_NAME = 'X-Goby-CSRF';
+export const CSRF_HEADER_VALUE = '1';
+
+function isSafeMethod(method: string): boolean {
+  const upper = method.trim().toUpperCase();
+  return upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS';
+}
+
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 export type ErrorFactory = (status: number, code: string, message: string) => ApiError;
@@ -381,6 +389,9 @@ export class HttpClient {
     options: HttpRequestOptions = {},
   ): Promise<Response> {
     const headers: Record<string, string> = { ...options.headers };
+    if (!isSafeMethod(method)) {
+      headers[CSRF_HEADER_NAME] = CSRF_HEADER_VALUE;
+    }
     if (!options.anonymous && this.bearerToken) {
       headers.Authorization = `Bearer ${this.bearerToken}`;
     }
@@ -506,6 +517,7 @@ export class HttpClient {
       Accept: 'application/json',
       'Content-Type': 'application/json',
       ...options.headers,
+      [CSRF_HEADER_NAME]: CSRF_HEADER_VALUE,
     };
     if (!options.anonymous && this.bearerToken) {
       headers.Authorization = `Bearer ${this.bearerToken}`;
