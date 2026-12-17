@@ -16,6 +16,10 @@ import (
 
 // ServeRemuxMaster implements Tier 1 Pure-Go CMAF Remux master.m3u8 generation.
 func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, rawQuery string) error {
+	query, err := masterPlaylistQuery(rawQuery)
+	if err != nil {
+		return err
+	}
 	asset, cached, video, err := s.loadRemuxVideoSource(ctx, assetID)
 	if err != nil {
 		return err
@@ -25,7 +29,7 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 		Video:     video,
 		Audio:     buildRemuxAudioRenditions(asset, cached),
 		Subtitles: buildMasterSubtitleRenditions(r, asset, -1),
-		Query:     ticketQueryOnly(rawQuery),
+		Query:     query,
 	})
 }
 
@@ -114,6 +118,10 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
 	}
+	query, err := masterPlaylistQuery(rawQuery)
+	if err != nil {
+		return err
+	}
 	asset, _, video, err := s.loadRemuxVideoSource(ctx, assetID)
 	if err != nil {
 		return err
@@ -127,7 +135,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 		Video:     video,
 		Audio:     s.buildHybridAudioRenditions(asset, profile),
 		Subtitles: buildMasterSubtitleRenditions(r, asset, -1),
-		Query:     ticketQueryOnly(rawQuery),
+		Query:     query,
 	})
 }
 
@@ -180,8 +188,25 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 	if win.durationMS <= 0 {
 		return ErrInvalidRequest
 	}
-	if _, err := parseStartMSQuery(rawQuery); err != nil {
+	query, err := masterPlaylistQuery(rawQuery)
+	if err != nil {
 		return err
+	}
+
+	if audio, ok := playback.DecodeProfileToken(profile); ok && audio.IsAudioOnly() {
+		track := "audio"
+		if audio.SelectedAudioIdx >= 0 {
+			track = fmt.Sprintf("audio-%d", audio.SelectedAudioIdx)
+		}
+		uri := resolveAssetSubpathURI(r, assetID, fmt.Sprintf("hybrid/%s/audio/%s/main.m3u8", profile, track))
+		return writeMasterPlaylist(w, r, hls.MasterPlaylistSpec{
+			Video: hls.VideoRendition{
+				BandwidthBPS: DefaultAudioBitrateBPS(audio.AudioCodec, audio.AudioChannels),
+				Codec:        playback.RFC6381AudioCodec(audio.AudioCodec),
+				URI:          uri,
+			},
+			Query: query,
+		})
 	}
 
 	meta := resolveTranscodeMasterMeta(s, profile, asset)
@@ -189,7 +214,7 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 		Variants:  buildTranscodeABRVariants(r, asset, profile, meta),
 		Audio:     s.buildTranscodeAudioRenditions(ctx, r, asset, !win.active, meta, rawQuery),
 		Subtitles: buildMasterSubtitleRenditions(r, asset, meta.burnSubtitleIdx),
-		Query:     transcodeMasterQuery(rawQuery),
+		Query:     query,
 	})
 }
 
@@ -294,15 +319,18 @@ func parsePlaylistQuery(rawQuery string) (startMS int64, ticketQuery string, err
 	return startMS, ticketQueryOnly(rawQuery), nil
 }
 
-func transcodeMasterQuery(rawQuery string) string {
-	query := ticketQueryOnly(rawQuery)
-	if rawStart := ticket.ExtractQueryParam(rawQuery, "start_ms"); rawStart != "" {
-		if query != "" {
-			return query + "&start_ms=" + rawStart
-		}
-		return "start_ms=" + rawStart
+// masterPlaylistQuery forwards the requested start to the rendition playlists.
+// Segment and init URLs only need the ticket (see parsePlaylistQuery).
+func masterPlaylistQuery(rawQuery string) (string, error) {
+	startMS, query, err := parsePlaylistQuery(rawQuery)
+	if err != nil || startMS == 0 {
+		return query, err
 	}
-	return query
+	start := fmt.Sprintf("start_ms=%d", startMS)
+	if query == "" {
+		return start, nil
+	}
+	return query + "&" + start, nil
 }
 
 // --- Audio & ABR rendition builders ---

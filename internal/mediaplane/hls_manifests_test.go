@@ -4,10 +4,13 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -113,19 +116,193 @@ func TestResolveMasterRelativeURIAndForwardedPrefix(t *testing.T) {
 	}
 }
 
-func TestTranscodeMasterQueryForwarding(t *testing.T) {
-	if got := transcodeMasterQuery("ticket=abc&foo=bar&start_ms=12000"); got != "ticket=abc&start_ms=12000" {
-		t.Fatalf("got %q, want ticket=abc&start_ms=12000", got)
+func TestMasterPlaylistQueryForwarding(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"ticket=abc&foo=bar&start_ms=12000", "ticket=abc&start_ms=12000"},
+		{"start_ms=5000&extra=1", "start_ms=5000"},
+		{"ticket=xyz&audio_profile=p1", "ticket=xyz"},
+		{"foo=bar", ""},
+	} {
+		if got, err := masterPlaylistQuery(tc.raw); err != nil || got != tc.want {
+			t.Fatalf("masterPlaylistQuery(%q) = %q, %v; want %q", tc.raw, got, err, tc.want)
+		}
 	}
-	if got := transcodeMasterQuery("start_ms=5000&extra=1"); got != "start_ms=5000" {
-		t.Fatalf("got %q, want start_ms=5000", got)
+	if _, err := masterPlaylistQuery("ticket=abc&start_ms=-1"); err == nil {
+		t.Fatal("negative start must be rejected")
 	}
-	if got := transcodeMasterQuery("ticket=xyz&audio_profile=p1"); got != "ticket=xyz" {
-		t.Fatalf("got %q, want ticket=xyz", got)
+}
+
+func TestHLSMasterForwardsResumeToVideoAndAudio(t *testing.T) {
+	raw := buildSyntheticAVMP4()
+	backend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"film.mp4": raw})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := transcodeMasterQuery("foo=bar"); got != "" {
-		t.Fatalf("got %q, want empty", got)
+	defer backend.Close()
+	asset := AssetMeta{
+		AssetID: 1, LibraryID: 1, RelPath: "film.mp4", FileSize: int64(len(raw)), Container: "mp4", DurationMS: 8000, MediaRevision: 1,
+		Video:       &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720},
+		AudioTracks: []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
 	}
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t), Transcoder: &mockTranscodeProvider{}, RemuxEngine: newTestRemuxEngine(),
+		Assets: &mapAssetResolver{backend: backend, assets: map[int64]AssetMeta{asset.AssetID: asset}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	handler := svc.Handler()
+	principal := identity.Principal{SessionID: 1, User: identity.User{ID: 1, AllowTranscode: true}}
+	for _, plan := range []playback.MediaPlan{
+		{Tier: playback.TierCMAFRemux, ProfileHash: "cmaf-remux"},
+		{Tier: playback.TierDemuxedHybrid, ProfileHash: playback.EncodeProfileToken(playback.ProfileSpec{
+			Label: "hybrid", VideoCodec: "h264", AudioCodec: "aac", TargetWidth: 1280, TargetHeight: 720,
+			AudioChannels: 2, SelectedAudioIdx: 1, BurnSubtitleIdx: -1,
+		})},
+		{Tier: playback.TierWindowTranscode, ProfileHash: playback.EncodeVideoProfileToken(playback.ProfileSpec{
+			Label: "720p", VideoCodec: "h264", TargetWidth: 1280, TargetHeight: 720, VideoBitrateBPS: 3_000_000, BurnSubtitleIdx: -1,
+		})},
+	} {
+		t.Run(string(plan.Tier), func(t *testing.T) {
+			tok, _, err := svc.MintAssetTicket(playback.BuildTicketClaims(principal, asset.AssetID, 1, plan, true, AssetPrefix(asset.AssetID)), time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			masterURL := BuildStreamURL(asset.AssetID, plan, tok, 2500)
+			master := fetchHLSBody(t, handler, masterURL)
+			videoCount, audioCount := 0, 0
+			for _, line := range strings.Split(master, "\n") {
+				var uri string
+				switch {
+				case line != "" && line[0] != '#':
+					videoCount++
+					uri = line
+				case strings.HasPrefix(line, "#EXT-X-MEDIA:TYPE=AUDIO,"):
+					audioCount++
+					uri = hlsURIAttribute(t, line)
+				default:
+					continue
+				}
+				child := fetchHLSBody(t, handler, resolveHLSURI(t, masterURL, uri))
+				if !strings.Contains(child, "#EXT-X-START:TIME-OFFSET=2.500,PRECISE=YES\n") {
+					t.Errorf("resume offset missing from rendition %q", strings.SplitN(uri, "?", 2)[0])
+				}
+				if strings.Contains(child, "start_ms=") {
+					t.Error("resume offset leaked into segment or init URLs")
+				}
+			}
+			if videoCount == 0 || audioCount == 0 {
+				t.Fatalf("expected both video and audio renditions, got %d and %d", videoCount, audioCount)
+			}
+		})
+	}
+}
+
+func TestAudioOnlyTranscodeHLSUsesAudioRendition(t *testing.T) {
+	plan, err := playback.Plan(playback.PlanRequest{
+		Asset: playback.AssetDescriptor{AssetID: 2, MediaRevision: 1, DurationMS: 8000, Container: "flac",
+			AudioStreams: []playback.AudioStream{{Index: 0, Codec: "flac", Channels: 2}}},
+		AllowTranscode: true,
+		Client:         playback.ClientCapability{Containers: []string{"mp4"}, AudioCodecs: []string{"aac"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"track.flac": []byte("synthetic audio")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	tc := &mockTranscodeProvider{}
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t), Transcoder: tc,
+		Assets: &mapAssetResolver{backend: backend, assets: map[int64]AssetMeta{
+			2: {AssetID: 2, LibraryID: 1, RelPath: "track.flac", FileSize: 15, Container: "flac", DurationMS: 8000, MediaRevision: 1,
+				AudioTracks: []TrackMeta{{Index: 0, Codec: "flac", Channels: 2, IsDefault: true}}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	handler := svc.Handler()
+	principal := identity.Principal{SessionID: 1, User: identity.User{ID: 1, AllowTranscode: true}}
+	tok, _, err := svc.MintAssetTicket(playback.BuildTicketClaims(principal, 2, 1, plan, true, AssetPrefix(2)), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	masterURL := BuildStreamURL(2, plan, tok, 4500)
+	master := fetchHLSBody(t, handler, masterURL)
+	variantPath := hlsURILine(t, master)
+	if !strings.Contains(variantPath, "/hybrid/"+plan.AudioProfileHash+"/audio/audio-0/main.m3u8?") ||
+		!strings.Contains(master, `CODECS="mp4a.40.2"`) || strings.Contains(master, "RESOLUTION=") || strings.Contains(master, "TYPE=AUDIO") {
+		t.Fatal("audio-only master must advertise a single audio variant, without a video or separate audio group")
+	}
+	playlistURL := resolveHLSURI(t, masterURL, variantPath)
+	playlist := fetchHLSBody(t, handler, playlistURL)
+	if !strings.Contains(playlist, "#EXT-X-START:TIME-OFFSET=4.500,PRECISE=YES\n") {
+		t.Fatal("audio playlist lost the resume offset")
+	}
+	_, mapTag, found := strings.Cut(playlist, "#EXT-X-MAP:")
+	if !found {
+		t.Fatal("audio playlist has no initialization segment")
+	}
+	fetchHLSBody(t, handler, resolveHLSURI(t, playlistURL, hlsURIAttribute(t, mapTag)))
+	fetchHLSBody(t, handler, resolveHLSURI(t, playlistURL, hlsURILine(t, playlist)))
+	calls := tc.snapshotCalls()
+	if len(calls) != 2 || calls[0].SegmentIndex != -1 || calls[1].SegmentIndex != 0 {
+		t.Fatalf("expected one init and one media segment request, got %+v", calls)
+	}
+	for _, req := range calls {
+		if req.Mode != TranscodeModeAudioCMAF || req.ProfileHash != plan.AudioProfileHash || req.AudioTrackIdx != 0 {
+			t.Fatalf("unexpected audio request: mode=%q profile=%q track=%d", req.Mode, req.ProfileHash, req.AudioTrackIdx)
+		}
+	}
+}
+
+func fetchHLSBody(t *testing.T, handler http.Handler, uri string) string {
+	t.Helper()
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, uri, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET %s: %d %s", strings.SplitN(uri, "?", 2)[0], w.Code, w.Body)
+	}
+	return w.Body.String()
+}
+
+func resolveHLSURI(t *testing.T, parent, child string) string {
+	t.Helper()
+	base, err := url.Parse(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := base.Parse(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target.String()
+}
+
+func hlsURILine(t *testing.T, playlist string) string {
+	t.Helper()
+	for _, line := range strings.Split(playlist, "\n") {
+		if line != "" && line[0] != '#' {
+			return line
+		}
+	}
+	t.Fatal("playlist has no URI line")
+	return ""
+}
+
+func hlsURIAttribute(t *testing.T, line string) string {
+	t.Helper()
+	_, tail, found := strings.Cut(line, `URI="`)
+	uri, _, closed := strings.Cut(tail, `"`)
+	if !found || !closed || uri == "" {
+		t.Fatal("playlist is missing an URI attribute")
+	}
+	return uri
 }
 
 type countingAssetMetaResolver struct {
@@ -230,9 +407,9 @@ func TestNonDirectAssetRequestResolvesAssetMetaOnce(t *testing.T) {
 			t.Fatalf("NewRingStore: %v", err)
 		}
 		svc, err := NewService(Config{
-			Signer:       signer,
-			Assets:       resolver,
-			Segments:     segStore,
+			Signer:      signer,
+			Assets:      resolver,
+			Segments:    segStore,
 			RemuxEngine: newTestRemuxEngine(),
 		})
 		if err != nil {
@@ -262,9 +439,9 @@ func TestNonDirectAssetRequestResolvesAssetMetaOnce(t *testing.T) {
 			t.Fatalf("NewRingStore: %v", err)
 		}
 		svc, err := NewService(Config{
-			Signer:       signer,
-			Assets:       resolver,
-			Segments:     segStore,
+			Signer:      signer,
+			Assets:      resolver,
+			Segments:    segStore,
 			RemuxEngine: newTestRemuxEngine(),
 		})
 		if err != nil {
