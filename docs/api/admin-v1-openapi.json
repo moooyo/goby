@@ -3301,6 +3301,12 @@
               "type": "string"
             }
           },
+          "deleted_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "eventType": {
             "type": "string"
           },
@@ -3317,6 +3323,12 @@
             "$ref": "#/components/schemas/WebhookFileRef"
           },
           "episodeFiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WebhookFileRef"
+            }
+          },
+          "deletedFiles": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/WebhookFileRef"

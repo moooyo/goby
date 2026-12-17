@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -51,4 +52,40 @@ func BuildStores(cfg StoreConfig, pool *pgxpool.Pool) (custom Store, derived Sto
 		return nil, nil, fmt.Errorf("init custom blob read-through cache: %w", err)
 	}
 	return custom, derived, nil
+}
+
+// ResolveNodeStores constructs the custom, derived, and local scraped-artwork
+// blob stores for a Goby node from optional overrides, local BlobDir, and PG pool.
+func ResolveNodeStores(blobDir string, pool *pgxpool.Pool, customOverride, derivedOverride Store) (custom, derived, scrapedArtwork Store, err error) {
+	derived = derivedOverride
+	if customOverride != nil {
+		if derived == nil {
+			derived = NewMemoryStore()
+		}
+		return customOverride, derived, nil, nil
+	}
+	if pool != nil {
+		if strings.TrimSpace(blobDir) != "" {
+			customStore, builtDerived, buildErr := BuildStores(StoreConfig{BlobDir: blobDir}, pool)
+			if buildErr != nil {
+				return nil, nil, nil, buildErr
+			}
+			artStore, artErr := NewLocalCAS(filepath.Join(blobDir, "artwork"))
+			if artErr != nil {
+				return nil, nil, nil, fmt.Errorf("init scraped artwork blob store: %w", artErr)
+			}
+			if derived == nil {
+				derived = builtDerived
+			}
+			return customStore, derived, artStore, nil
+		}
+		if derived == nil {
+			derived = NewMemoryStore()
+		}
+		return NewPGCustomBlobStore(pool), derived, nil, nil
+	}
+	if derived == nil {
+		derived = NewMemoryStore()
+	}
+	return derived, derived, nil, nil
 }

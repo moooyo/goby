@@ -2,14 +2,12 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -368,7 +366,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 func (b *nodeBuilder) buildStorageAndCatalog() error {
 	var err error
-	b.customBlobs, b.derivedBlobs, b.scrapedArtworkBlobs, err = resolveNodeBlobs(b.cfg, b.deps)
+	b.customBlobs, b.derivedBlobs, b.scrapedArtworkBlobs, err = blob.ResolveNodeStores(
+		b.cfg.BlobDir, b.deps.Pools.PreferredBackground(), b.deps.CustomBlobs, b.deps.Blobs,
+	)
 	if err != nil {
 		return fmt.Errorf("goby: %w", err)
 	}
@@ -558,13 +558,7 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 		Logger:       b.logger,
 	})
 
-	mediaPlaneCustomBlobs := b.customBlobs
-	if b.scrapedArtworkBlobs != nil {
-		mediaPlaneCustomBlobs = &artworkReadFallbackStore{
-			scraped: b.scrapedArtworkBlobs,
-			custom:  b.customBlobs,
-		}
-	}
+	mediaPlaneCustomBlobs := blob.NewReadFallbackStore(b.scrapedArtworkBlobs, b.customBlobs)
 
 	b.diagnostics = playback.NewDecisionLog(256)
 	b.mediaPlane, err = mediaplane.NewService(mediaplane.Config{
@@ -983,88 +977,6 @@ func (b *nodeBuilder) registerWorkerLifecycle() {
 			return nil
 		},
 	)
-}
-
-// artworkReadFallbackStore serves content-addressed artwork for mediaplane by
-// checking local NVMe scraped artwork first (zero PG RTTs) and falling back to
-// PG-backed customBlobs for irreplaceable admin-uploaded artwork and subtitles.
-// Disposable media derivatives (subtitles/fonts/BIF in derivedBlobs) are never
-// exposed on custom routes.
-type artworkReadFallbackStore struct {
-	scraped blob.Store
-	custom  blob.Store
-}
-
-func (s *artworkReadFallbackStore) Put(ctx context.Context, r io.Reader) (string, int64, error) {
-	return s.custom.Put(ctx, r)
-}
-
-func (s *artworkReadFallbackStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
-	if s.scraped != nil {
-		if rc, sz, err := s.scraped.Get(ctx, key); err == nil {
-			return rc, sz, nil
-		} else if !errors.Is(err, blob.ErrNotFound) {
-			return nil, 0, err
-		}
-	}
-	return s.custom.Get(ctx, key)
-}
-
-func (s *artworkReadFallbackStore) Stat(ctx context.Context, key string) (blob.BlobInfo, error) {
-	if s.scraped != nil {
-		if info, err := s.scraped.Stat(ctx, key); err == nil {
-			return info, nil
-		} else if !errors.Is(err, blob.ErrNotFound) {
-			return blob.BlobInfo{}, err
-		}
-	}
-	return s.custom.Stat(ctx, key)
-}
-
-func (s *artworkReadFallbackStore) Delete(ctx context.Context, key string) error {
-	return s.custom.Delete(ctx, key)
-}
-
-func (s *artworkReadFallbackStore) Walk(ctx context.Context, fn func(blob.BlobInfo) error) error {
-	return s.custom.Walk(ctx, fn)
-}
-
-func resolveNodeBlobs(cfg Config, deps Dependencies) (custom, derived, scrapedArtwork blob.Store, err error) {
-	derived = deps.Blobs
-	if deps.CustomBlobs != nil {
-		if derived == nil {
-			derived = blob.NewMemoryStore()
-		}
-		return deps.CustomBlobs, derived, nil, nil
-	}
-	if deps.Pools != nil && (deps.Pools.Background != nil || deps.Pools.Foreground != nil) {
-		customPool := deps.Pools.Background
-		if customPool == nil {
-			customPool = deps.Pools.Foreground
-		}
-		if strings.TrimSpace(cfg.BlobDir) != "" {
-			customStore, builtDerived, buildErr := blob.BuildStores(blob.StoreConfig{BlobDir: cfg.BlobDir}, customPool)
-			if buildErr != nil {
-				return nil, nil, nil, buildErr
-			}
-			artStore, artErr := blob.NewLocalCAS(filepath.Join(cfg.BlobDir, "artwork"))
-			if artErr != nil {
-				return nil, nil, nil, fmt.Errorf("init scraped artwork blob store: %w", artErr)
-			}
-			if derived == nil {
-				derived = builtDerived
-			}
-			return customStore, derived, artStore, nil
-		}
-		if derived == nil {
-			derived = blob.NewMemoryStore()
-		}
-		return blob.NewPGCustomBlobStore(customPool), derived, nil, nil
-	}
-	if derived == nil {
-		derived = blob.NewMemoryStore()
-	}
-	return derived, derived, nil, nil
 }
 
 func buildPGAdminProviders(

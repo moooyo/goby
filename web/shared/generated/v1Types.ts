@@ -434,6 +434,7 @@ export interface PlaybackSessionRequest {
 export interface NativeStreamTrackDTO {
   codec: string;
   init_url: string;
+  init_mp4_b64?: string;
   segment_url_template: string;
   seek_url_template?: string;
   timestamp_offset_ms?: number;
@@ -449,6 +450,7 @@ export interface NativeStreamVideoVariantDTO {
   bitrate_bps: number;
   codec: string;
   init_url: string;
+  init_mp4_b64?: string;
   segment_url_template: string;
   seek_url_template?: string;
   timestamp_offset_ms?: number;
@@ -462,6 +464,7 @@ export interface NativeStreamAudioTrackDTO {
   title?: string;
   is_default: boolean;
   init_url: string;
+  init_mp4_b64?: string;
   segment_url_template: string;
   seek_url_template?: string;
   timestamp_offset_ms?: number;

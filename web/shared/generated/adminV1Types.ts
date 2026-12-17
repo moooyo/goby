@@ -337,12 +337,14 @@ export interface WebhookPathRef {
 export interface WebhookIngestRequest {
   library_id?: number;
   paths?: string[];
+  deleted_paths?: string[];
   eventType?: string;
   movie?: WebhookFolderRef;
   movieFile?: WebhookFileRef;
   series?: WebhookPathRef;
   episodeFile?: WebhookFileRef;
   episodeFiles?: WebhookFileRef[];
+  deletedFiles?: WebhookFileRef[];
   artist?: WebhookPathRef;
   trackFiles?: WebhookFileRef[];
 }

@@ -4675,6 +4675,9 @@
           "init_url": {
             "type": "string"
           },
+          "init_mp4_b64": {
+            "type": "string"
+          },
           "segment_url_template": {
             "type": "string"
           },
@@ -4728,6 +4731,9 @@
           "init_url": {
             "type": "string"
           },
+          "init_mp4_b64": {
+            "type": "string"
+          },
           "segment_url_template": {
             "type": "string"
           },
@@ -4769,6 +4775,9 @@
             "type": "boolean"
           },
           "init_url": {
+            "type": "string"
+          },
+          "init_mp4_b64": {
             "type": "string"
           },
           "segment_url_template": {
