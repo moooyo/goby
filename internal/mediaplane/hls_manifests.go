@@ -133,7 +133,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	)
 	return writeMasterPlaylist(w, r, hls.MasterPlaylistSpec{
 		Video:     video,
-		Audio:     s.buildHybridAudioRenditions(asset, profile),
+		Audio:     buildHybridAudioRenditions(asset, profile),
 		Subtitles: buildMasterSubtitleRenditions(r, asset, -1),
 		Query:     query,
 	})
@@ -194,11 +194,8 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 	}
 
 	if audio, ok := playback.DecodeProfileToken(profile); ok && audio.IsAudioOnly() {
-		track := "audio"
-		if audio.SelectedAudioIdx >= 0 {
-			track = fmt.Sprintf("audio-%d", audio.SelectedAudioIdx)
-		}
-		uri := resolveAssetSubpathURI(r, assetID, fmt.Sprintf("hybrid/%s/audio/%s/main.m3u8", profile, track))
+		track := playback.AudioTrackSpec{Index: audio.SelectedAudioIdx, Tier: playback.TierWindowTranscode, ProfileHash: profile}
+		uri := resolveAssetSubpathURI(r, assetID, audioTrackSubpath(track)+"/main.m3u8")
 		return writeMasterPlaylist(w, r, hls.MasterPlaylistSpec{
 			Video: hls.VideoRendition{
 				BandwidthBPS: DefaultAudioBitrateBPS(audio.AudioCodec, audio.AudioChannels),
@@ -388,22 +385,22 @@ func buildRemuxAudioRenditions(asset AssetMeta, cached *cachedMediaIndex) []hls.
 	return out
 }
 
-func (s *Service) buildHybridAudioRenditions(asset AssetMeta, profile string) []hls.AudioRendition {
-	targetCodec := inferHybridAudioCodecString(profile)
-	if spec, ok := s.LookupTranscodeSpec(profile); ok && spec.AudioCodec != "" {
-		targetCodec = inferHybridAudioCodecString(spec.AudioCodec)
+func buildHybridAudioRenditions(asset AssetMeta, profile string) []hls.AudioRendition {
+	codec, channels, selected := inferHybridAudioCodecString(profile), 2, -1
+	if audio, ok := playback.DecodeAudioProfileToken(profile); ok {
+		codec, selected = playback.RFC6381AudioCodec(audio.AudioCodec), audio.SelectedAudioIdx
+		if audio.AudioChannels > 0 {
+			channels = audio.AudioChannels
+		}
 	}
 	if len(asset.AudioTracks) == 0 {
-		return []hls.AudioRendition{
-			makeAudioRendition("", "", 2, targetCodec, true, "audio/audio-1/main.m3u8", 1),
-		}
+		return nil
 	}
 	out := make([]hls.AudioRendition, 0, len(asset.AudioTracks))
 	for i, tr := range asset.AudioTracks {
-		out = append(out, makeAudioRendition(
-			tr.Title, tr.Language, tr.Channels, targetCodec, tr.IsDefault,
-			fmt.Sprintf("audio/audio-%d/main.m3u8", tr.Index), i+1,
-		))
+		isDefault := tr.Index == selected || (selected < 0 && tr.IsDefault)
+		out = append(out, makeAudioRendition(tr.Title, tr.Language, channels, codec, isDefault,
+			fmt.Sprintf("audio/audio-%d/main.m3u8", tr.Index), i+1))
 	}
 	return out
 }
@@ -422,56 +419,28 @@ type transcodeMasterMeta struct {
 }
 
 func buildTranscodeABRVariants(r *http.Request, asset AssetMeta, profile string, meta transcodeMasterMeta) []hls.VideoRendition {
-	variants := make([]hls.VideoRendition, 0, len(playback.StandardLadder)+1)
-	variants = append(variants, hls.VideoRendition{
-		BandwidthBPS: meta.bps,
-		Width:        meta.width,
-		Height:       meta.height,
-		Codec:        buildTranscodeRFC6381Codecs(meta.vcodec, "", meta.width, meta.height, meta.bitDepth, false),
-		URI:          "video/main.m3u8",
-	})
-	if meta.burnSubtitleIdx >= 0 || isAtOrBelowLowestABRRung(meta.width, meta.height, meta.bps) {
-		return variants
-	}
-
-	srcW, srcH := meta.width, meta.height
+	source := playback.VideoStream{Width: meta.width, Height: meta.height}
 	if asset.Video != nil && asset.Video.Width > 0 && asset.Video.Height > 0 {
-		srcW, srcH = asset.Video.Width, asset.Video.Height
+		source.Width, source.Height = asset.Video.Width, asset.Video.Height
 	}
-	for _, rung := range playback.StandardLadder {
-		if rung.BitrateBPS >= meta.bps {
-			continue
-		}
-		if meta.width > 0 && meta.height > 0 && rung.Width > meta.width && rung.Height > meta.height {
-			continue
-		}
-		rungW, rungH := playback.FitDimensions(srcW, srcH, rung.Width, rung.Height)
-		if rungW <= 0 || rungH <= 0 || (meta.width > 0 && rungW > meta.width) || (meta.height > 0 && rungH > meta.height) {
-			continue
-		}
-		rungProfile := playback.EncodeVideoProfileToken(playback.ProfileSpec{
-			Label:           rung.Name,
-			VideoCodec:      meta.vcodec,
-			TargetWidth:     rungW,
-			TargetHeight:    rungH,
-			VideoBitrateBPS: rung.BitrateBPS,
-			TargetBitDepth:  meta.bitDepth,
-			ToneMapSDR:      meta.toneMapSDR,
-			BurnSubtitleIdx: -1,
-		})
-		if !isValidProfileHash(rungProfile) || rungProfile == profile {
-			continue
+	plan := playback.MediaPlan{
+		Tier: playback.TierWindowTranscode, ProfileHash: profile,
+		TargetVideoCodec: meta.vcodec, TargetBitDepth: meta.bitDepth, ToneMapSDR: meta.toneMapSDR,
+		TargetWidth: meta.width, TargetHeight: meta.height, TargetBitrateBPS: meta.bps,
+	}
+	if meta.burnSubtitleIdx >= 0 {
+		plan.SubtitleDelivery = playback.SubtitleBurnIn
+	}
+	specs := playback.BuildVideoVariantLadder(playback.AssetDescriptor{Video: &source}, plan)
+	variants := make([]hls.VideoRendition, 0, len(specs))
+	for i, spec := range specs {
+		uri := "video/main.m3u8"
+		if i > 0 {
+			uri = resolveMasterRelativeURI(r, asset.AssetID, "/"+profile+"/master.m3u8", "/transcode/", true,
+				"/"+spec.ProfileHash+"/video/main.m3u8", "transcode/"+spec.ProfileHash+"/video/main.m3u8")
 		}
 		variants = append(variants, hls.VideoRendition{
-			BandwidthBPS: rung.BitrateBPS,
-			Width:        rungW,
-			Height:       rungH,
-			Codec:        buildTranscodeRFC6381Codecs(meta.vcodec, "", rungW, rungH, meta.bitDepth, false),
-			URI: resolveMasterRelativeURI(
-				r, asset.AssetID,
-				"/"+profile+"/master.m3u8", "/transcode/", true,
-				"/"+rungProfile+"/video/main.m3u8", "transcode/"+rungProfile+"/video/main.m3u8",
-			),
+			BandwidthBPS: spec.BitrateBPS, Width: spec.Width, Height: spec.Height, Codec: spec.Codec, URI: uri,
 		})
 	}
 	return variants
@@ -489,73 +458,59 @@ func (s *Service) buildTranscodeAudioRenditions(
 		return nil
 	}
 
-	targetAudioCodec := meta.acodec
-	targetChannels := meta.audioChannels
-	selectedAudioIdx := meta.selectedAudioIdx
-	if rawAudioProf := strings.TrimSpace(ticket.ExtractQueryParam(rawQuery, "audio_profile")); rawAudioProf != "" {
-		if apSpec, ok := playback.DecodeProfileToken(rawAudioProf); ok {
-			if apSpec.AudioCodec != "" {
-				targetAudioCodec = apSpec.AudioCodec
-			}
-			if apSpec.AudioChannels > 0 {
-				targetChannels = apSpec.AudioChannels
-			}
-			if apSpec.SelectedAudioIdx >= 0 {
-				selectedAudioIdx = apSpec.SelectedAudioIdx
-			}
+	claims, _ := requestClaimsFromContext(ctx)
+	targetAudioCodec, targetChannels, selectedAudioIdx := meta.acodec, meta.audioChannels, meta.selectedAudioIdx
+	audioProfile := claims.AudioProfile
+	if audioProfile == "" {
+		audioProfile = ticket.ExtractQueryParam(rawQuery, "audio_profile")
+	}
+	if audio, ok := playback.DecodeAudioProfileToken(audioProfile); ok {
+		targetAudioCodec, selectedAudioIdx = audio.AudioCodec, audio.SelectedAudioIdx
+		if audio.AudioChannels > 0 {
+			targetChannels = audio.AudioChannels
 		}
 	}
-	if targetAudioCodec == "" {
-		targetAudioCodec = "aac"
-	}
-
-	// Best-effort check for CMAF-indexable assets so compatible audio tracks reuse
-	// Tier 1 Pure-Go audio remux (zero FFmpeg) while incompatible tracks route to
-	// Tier 2 Audio-Only CMAF transcode.
 	var cached *cachedMediaIndex
-	if tryIndex && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
-		if c, err := s.getOrLoadIndex(ctx, asset); err == nil && c != nil && c.index != nil {
-			cached = c
-		}
+	if tryIndex && claims.AudioMode != ticket.AudioModeEncodeAll && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+		cached, _ = s.getOrLoadIndex(ctx, asset)
 	}
-
-	fallbackCodec := inferHybridAudioCodecString(targetAudioCodec)
-	renditions := make([]hls.AudioRendition, 0, len(asset.AudioTracks))
-	for i, tr := range asset.AudioTracks {
-		srcCh := tr.Channels
-		if srcCh <= 0 {
-			srcCh = 2
+	streams := make([]playback.AudioStream, 0, len(asset.AudioTracks))
+	for _, tr := range asset.AudioTracks {
+		streams = append(streams, playback.AudioStream{
+			Index: tr.Index, Codec: tr.Codec, Channels: tr.Channels,
+			Language: tr.Language, Title: tr.Title, IsDefault: tr.IsDefault,
+		})
+	}
+	encodeCodec := targetAudioCodec
+	if encodeCodec == "copy" {
+		encodeCodec = ""
+	}
+	tracks := playback.BuildWindowAudioTracks(streams, selectedAudioIdx, encodeCodec, targetChannels, func(st playback.AudioStream) string {
+		if cached == nil {
+			return ""
 		}
-		isDef := tr.IsDefault
-		if selectedAudioIdx >= 0 {
-			isDef = tr.Index == selectedAudioIdx
+		primary := st.Index == selectedAudioIdx
+		if primary && claims.AudioMode == string(playback.TrackActionTranscode) {
+			return ""
 		}
-
-		if cached != nil {
-			if pos := findAudioTrackPos(cached.index, tr.Index); pos >= 0 &&
-				normalizeAudioCodecName(tr.Codec) == targetAudioCodec &&
-				(targetChannels <= 0 || srcCh <= targetChannels) {
-				codecStr := fallbackCodec
-				if pos < len(cached.audioCodecs) && cached.audioCodecs[pos] != "" {
-					codecStr = cached.audioCodecs[pos]
-				}
-				renditions = append(renditions, makeAudioRendition(
-					tr.Title, tr.Language, srcCh, codecStr, isDef,
-					resolveAssetSubpathURI(r, asset.AssetID, fmt.Sprintf("remux/audio-%d/main.m3u8", tr.Index)), i+1,
-				))
-				continue
-			}
+		if !(primary && claims.AudioMode == string(playback.TrackActionCopy)) &&
+			((targetAudioCodec != "copy" && normalizeAudioCodecName(st.Codec) != targetAudioCodec) ||
+				(targetChannels > 0 && st.Channels > targetChannels)) {
+			return ""
 		}
-
-		outCh := srcCh
-		if targetChannels > 0 && outCh > targetChannels {
-			outCh = targetChannels
+		pos := findAudioTrackPos(cached.index, st.Index)
+		if pos < 0 {
+			return ""
 		}
-		audioProfile := playback.EncodeAudioProfileToken(targetAudioCodec, outCh, -1)
-		renditions = append(renditions, makeAudioRendition(
-			tr.Title, tr.Language, outCh, fallbackCodec, isDef,
-			resolveAssetSubpathURI(r, asset.AssetID, fmt.Sprintf("hybrid/%s/audio/audio-%d/main.m3u8", audioProfile, tr.Index)), i+1,
-		))
+		if pos < len(cached.audioCodecs) && cached.audioCodecs[pos] != "" {
+			return cached.audioCodecs[pos]
+		}
+		return playback.RFC6381AudioCodec(st.Codec)
+	})
+	renditions := make([]hls.AudioRendition, 0, len(tracks))
+	for i, tr := range tracks {
+		renditions = append(renditions, makeAudioRendition(tr.Title, tr.Language, tr.Channels, tr.Codec, tr.IsDefault,
+			resolveAssetSubpathURI(r, asset.AssetID, audioTrackSubpath(tr)+"/main.m3u8"), i+1))
 	}
 	return renditions
 }
@@ -660,60 +615,6 @@ func resolveTranscodeMasterMeta(s *Service, profile string, asset AssetMeta) tra
 		}
 	}
 	return meta
-}
-
-func isAtOrBelowLowestABRRung(width, height int, bps int64) bool {
-	lowest := playback.StandardLadder[len(playback.StandardLadder)-1]
-	return bps <= lowest.BitrateBPS || (width > 0 && height > 0 && width <= lowest.Width && height <= lowest.Height)
-}
-
-var (
-	av1LevelByTier  = [5]string{"04", "05", "08", "12", "13"} // 480p, 720p, 1080p, 4K, >4K
-	hevcLevelByTier = [5]string{"L90", "L93", "L120", "L150", "L153"}
-	h264LevelByTier = [5]string{"1E", "1F", "28", "33", "34"}
-)
-
-func rfc6381ResolutionTier(width, height int) int {
-	pixels := int64(width) * int64(height)
-	switch {
-	case pixels > 4096*2160 || width > 4096 || height > 2160:
-		return 4
-	case pixels > 1920*1080 || width > 1920 || height > 1080:
-		return 3
-	case pixels > 0 && pixels <= 854*480 && width <= 854 && height <= 576:
-		return 0
-	case pixels > 0 && pixels <= 1280*720 && width <= 1280 && height <= 720:
-		return 1
-	default:
-		return 2
-	}
-}
-
-// buildTranscodeRFC6381Codecs computes an accurate RFC 6381 codec/profile/level
-// string for a rendition's actual dimensions, bit depth, and audio codec.
-func buildTranscodeRFC6381Codecs(vcodec, acodec string, width, height, bitDepth int, hasAudio bool) string {
-	tier := rfc6381ResolutionTier(width, height)
-	var vTag string
-	switch vcodec {
-	case "av1":
-		bdStr := "08"
-		if bitDepth >= 10 {
-			bdStr = "10"
-		}
-		vTag = fmt.Sprintf("av01.0.%sM.%s", av1LevelByTier[tier], bdStr)
-	case "hevc", "h265":
-		profileCompat := "1.6"
-		if bitDepth >= 10 {
-			profileCompat = "2.4"
-		}
-		vTag = fmt.Sprintf("hvc1.%s.%s.B0", profileCompat, hevcLevelByTier[tier])
-	default:
-		vTag = "avc1.6400" + h264LevelByTier[tier]
-	}
-	if !hasAudio {
-		return vTag
-	}
-	return vTag + "," + inferHybridAudioCodecString(acodec)
 }
 
 // --- Manifest URI resolution helpers ---

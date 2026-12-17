@@ -18,43 +18,6 @@ import (
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-func TestBuildTranscodeRFC6381CodecsMatrix(t *testing.T) {
-	cases := []struct {
-		vcodec   string
-		acodec   string
-		w, h     int
-		bitDepth int
-		hasAudio bool
-		want     string
-	}{
-		// H.264 across all 5 resolution tiers
-		{"h264", "", 854, 480, 8, false, "avc1.64001E"},
-		{"h264", "", 1280, 720, 8, false, "avc1.64001F"},
-		{"h264", "", 1920, 1080, 8, false, "avc1.640028"},
-		{"h264", "", 3840, 2160, 8, false, "avc1.640033"},
-		{"h264", "", 7680, 4320, 8, false, "avc1.640034"},
-		// HEVC 8-bit and 10-bit across tiers
-		{"hevc", "", 854, 480, 8, false, "hvc1.1.6.L90.B0"},
-		{"hevc", "", 1280, 720, 8, false, "hvc1.1.6.L93.B0"},
-		{"h265", "", 1920, 1080, 10, false, "hvc1.2.4.L120.B0"},
-		{"hevc", "", 3840, 2160, 10, false, "hvc1.2.4.L150.B0"},
-		{"hevc", "aac", 7680, 4320, 10, true, "hvc1.2.4.L153.B0,mp4a.40.2"},
-		// AV1 8-bit and 10-bit across tiers
-		{"av1", "", 854, 480, 8, false, "av01.0.04M.08"},
-		{"av1", "", 1280, 720, 8, false, "av01.0.05M.08"},
-		{"av1", "aac", 1920, 1080, 8, true, "av01.0.08M.08,mp4a.40.2"},
-		{"av1", "opus", 3840, 2160, 10, true, "av01.0.12M.10,opus"},
-		{"av1", "", 7680, 4320, 10, false, "av01.0.13M.10"},
-	}
-	for _, tc := range cases {
-		got := buildTranscodeRFC6381Codecs(tc.vcodec, tc.acodec, tc.w, tc.h, tc.bitDepth, tc.hasAudio)
-		if got != tc.want {
-			t.Errorf("buildTranscodeRFC6381Codecs(%q,%q,%dx%d,%d,%v) = %q, want %q",
-				tc.vcodec, tc.acodec, tc.w, tc.h, tc.bitDepth, tc.hasAudio, got, tc.want)
-		}
-	}
-}
-
 func TestResolveTranscodeMasterMetaLegacyAndToken(t *testing.T) {
 	svc := &Service{}
 	asset := AssetMeta{

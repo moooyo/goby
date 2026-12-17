@@ -50,18 +50,63 @@ For zero-copy timeline-semaphore encoding directly from `libplacebo` into FFmpeg
 
 ## Backup and Restore
 
-PostgreSQL 17 (`goby-pgdata`) holds catalog records, playback state, uploaded artwork, and curated subtitles. In Compose, scraped and sidecar image originals live in the `goby-artwork` volume at `/var/lib/goby/artwork`. Back up that volume alongside the database: the catalog references those exact bytes. With `GOBY_ARTWORK_DIR` unset outside Compose (or explicitly empty in Compose), imported images also go to PostgreSQL. Do not put an artwork directory inside the disposable cache.
+| Compose volume | Contents | Recovery |
+| --- | --- | --- |
+| `goby-pgdata` | PostgreSQL 17 catalog, accounts, playback state, uploaded artwork and curated subtitles | Restore a PostgreSQL backup. |
+| `goby-artwork` | Scraped and sidecar originals at `/var/lib/goby/artwork` | Restore the snapshot that matches the PostgreSQL backup. The catalog references those exact bytes. |
+| `goby-state` | Automatic ticket signing key at `/var/lib/goby/state/.goby-secrets.json` | Restore the private key file, or reuse the same externally supplied `GOBY_TICKET_SECRET`. |
+| `goby-cache` | Rebuildable data at `/var/cache/goby` | Leave empty; do not back it up. |
 
-Stop Goby while capturing or restoring the database and artwork together. Preserve `GOBY_TICKET_SECRET` or the auto-generated `/var/cache/goby/blobs/.goby-secrets.json` separately. The rest of `goby-cache` is rebuildable.
+With `GOBY_ARTWORK_DIR` unset outside Compose (or explicitly empty in Compose), imported images live in PostgreSQL. Outside Compose, setting `GOBY_AUTO_SECRETS=true` without an explicit ticket secret requires `GOBY_SECRETS_FILE` on persistent storage. Do not place that file or imported artwork inside a cache directory.
+
+Stop Goby while capturing PostgreSQL, artwork, and signing state. Keep backups private. The following example uses the default Compose names and paths; retain the project's usual `--env-file` and project selection when using a configured deployment. Skip the signing state archive when using an explicit secret and preserve that secret separately. Back up the source media separately, if needed.
 
 ```bash
-# Backup: stop Goby and snapshot goby-artwork before restarting it.
-docker compose -f deploy/oci/compose.yaml stop goby
-docker compose -f deploy/oci/compose.yaml exec -T postgres \
-  pg_dump -U goby -Fc goby > goby-backup.dump
-
-# Restore: with Goby stopped, also restore the matching artwork snapshot.
-docker compose -f deploy/oci/compose.yaml exec -T postgres \
-  pg_restore -U goby -d goby --clean --if-exists < goby-backup.dump
-docker compose -f deploy/oci/compose.yaml up -d goby
+compose() { docker compose -f deploy/oci/compose.yaml "$@"; }
+umask 077
+compose stop goby
+compose exec -T postgres pg_dump -U goby -Fc --no-owner goby > goby-backup.dump
+compose run --rm --no-deps -T --entrypoint tar goby \
+  -C /var/lib/goby/artwork -cf - . > goby-artwork.tar
+compose run --rm --no-deps -T --entrypoint tar goby \
+  -C /var/lib/goby/state -cf - .goby-secrets.json > goby-state.tar
+compose up -d goby
 ```
+
+Restore into a fresh stack with Goby stopped, replacing the project selection in the function above. Start only PostgreSQL, restore all three artifacts, then start Goby. Do not use `down --volumes` on a deployment to reset its cache: it would also delete the durable volumes.
+
+```bash
+compose up -d --wait postgres
+compose exec -T postgres pg_restore -U goby -d goby --exit-on-error --no-owner \
+  < goby-backup.dump
+compose run --rm --no-deps -T --entrypoint tar goby \
+  -C /var/lib/goby/artwork -xf - < goby-artwork.tar
+compose run --rm --no-deps -T --entrypoint tar goby \
+  -C /var/lib/goby/state -xf - < goby-state.tar
+compose up -d goby
+```
+
+### Moving an existing automatic secret out of the cache
+
+If the current deployment uses the old default file, stop Goby and move the signing state **before** starting the new image or clearing the old cache. Use the same Compose project and cache volume, remove any old `GOBY_SECRETS_FILE` override, and use the updated Compose file. Build the new image as shown (or use the equivalent prebuilt image):
+
+```bash
+compose stop goby
+compose build goby
+compose run --rm --no-deps -T --entrypoint sh goby -eu -c '
+  old=/var/cache/goby/blobs/.goby-secrets.json
+  new=/var/lib/goby/state/.goby-secrets.json
+  test -s "$old"
+  test ! -e "$new"
+  umask 077
+  cp -- "$old" "$new"
+  cmp -- "$old" "$new"
+'
+compose up -d goby
+```
+
+This copies without overwriting an existing key. Back up the new state and verify a previously signed, unexpired image URL before discarding the old cache. Deployments already supplying `GOBY_TICKET_SECRET` or using a file outside the cache do not need to copy it.
+
+### Disposable recovery rehearsal
+
+Run `bash scripts/run-recovery-rehearsal.sh` from the repository root on Linux with local Docker Compose, FFmpeg, jq and curl. The drill requires a locally available `postgres:17-bookworm` image by default; set `GOBY_RECOVERY_POSTGRES_IMAGE` to use another local PostgreSQL 17 image. Pass `--image <tag>` to reuse a current locally built Goby runtime image. The drill uses synthetic local media, two isolated Compose projects and random loopback ports. It replaces the source cache volume, then restores PostgreSQL, original artwork and the signing key into a fresh project without a cache backup. Success means a saved session, favorite and catalog item survive, and an existing signed URL returns the original artwork bytes even after removal of the sidecar. The drill removes its temporary projects, volumes, files and its own image tag on exit.

@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -666,7 +666,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 	if len(req.SegmentSchedule) > 0 {
 		windowEnd = min(windowEnd, len(req.SegmentSchedule))
 	} else if req.TotalDurationMS > 0 {
-		windowEnd = min(windowEnd, int(hls.FixedGridCount(req.TotalDurationMS, req.GridDurationMS)))
+		windowEnd = int(min(int64(windowEnd), cmaf.NewFixedGridSchedule(req.TotalDurationMS, req.GridDurationMS).Count()))
 	}
 	if nextStart >= windowEnd {
 		s.mu.Unlock()

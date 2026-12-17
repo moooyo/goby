@@ -38,14 +38,15 @@ export interface TrackFsmState {
 }
 
 export interface MseSeekFsmState {
+  // User intent advances independently of track pump epochs.
+  readonly intentId: number;
   readonly pendingSec: number | null;
-  readonly timerActive: boolean;
   readonly lastCommitAtMs: number;
-  readonly burstCount: number;
 }
 
 export interface MseFsmState {
   readonly phase: MsePhase;
+  // Allocator for pump epochs; callbacks are fenced by their own track's epoch.
   readonly epoch: number;
   readonly startSec: number;
   readonly hasPlayedFrame: boolean;
@@ -84,7 +85,7 @@ export type MseFsmEvent =
     }
   | {
       readonly type: 'SEEK_TIMER_FIRED';
-      readonly epoch?: number;
+      readonly intentId: number;
       readonly buffered?: boolean;
       readonly nowMs?: number;
     }
@@ -170,18 +171,16 @@ export type MseFsmEffect =
   | {
       readonly type: 'SCHEDULE_SEEK_TIMER';
       readonly delayMs: number;
-      readonly targetSec: number;
-      readonly epoch: number;
+      readonly intentId: number;
     }
   | {
       readonly type: 'RESET_BUFFERS_AND_SEEK';
       readonly targetSec: number;
-      readonly epoch: number;
+      readonly intentId: number;
     }
   | {
       readonly type: 'VERIFY_BUFFERED_SUPPLY';
       readonly targetSec: number;
-      readonly hadPendingAbort: boolean;
     }
   | {
       readonly type: 'START_TRACK_PUMP';

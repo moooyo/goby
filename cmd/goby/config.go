@@ -298,7 +298,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		cfg.SearchIndexDir = filepath.Join(cfg.BlobDir, "search")
 	}
 	if cfg.AutoSecrets {
-		sec, secFile, err := identity.EnsureAutoTicketSecret(cfg.SecretsFile, cfg.BlobDir, cfg.TicketSecret)
+		sec, secFile, err := identity.EnsureAutoTicketSecret(cfg.SecretsFile, cfg.TicketSecret)
 		if err != nil {
 			return Config{}, err
 		}

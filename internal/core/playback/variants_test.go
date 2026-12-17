@@ -107,8 +107,9 @@ func TestBuildVideoVariantLadder(t *testing.T) {
 			if variants[i].BitrateBPS >= variants[i-1].BitrateBPS {
 				t.Fatalf("variants not strictly descending by bitrate: %+v", variants)
 			}
-			if variants[i].Height < 2160 && variants[i].Codec != "hvc1.2.4.L120.B0" {
-				t.Fatalf("sub-4K variant[%d] codec = %q, want hvc1.2.4.L120.B0", i, variants[i].Codec)
+			want := map[int]string{1080: "hvc1.2.4.L120.B0", 720: "hvc1.2.4.L93.B0", 480: "hvc1.2.4.L90.B0"}[variants[i].Height]
+			if variants[i].Codec != want {
+				t.Fatalf("variant[%d] codec = %q, want %q", i, variants[i].Codec, want)
 			}
 		}
 	})
@@ -337,4 +338,39 @@ func TestFilterCMAFAudioTracks(t *testing.T) {
 			t.Fatalf("opus track 2 must transcode when TranscodeAudioCodecs=[aac], got %+v", tracks[1])
 		}
 	})
+}
+
+func TestTranscodeVideoRFC6381Codec(t *testing.T) {
+	cases := []struct {
+		vcodec   string
+		w, h     int
+		bitDepth int
+		want     string
+	}{
+		// H.264 across all 5 resolution tiers
+		{"h264", 854, 480, 8, "avc1.64001E"},
+		{"h264", 1280, 720, 8, "avc1.64001F"},
+		{"h264", 1920, 1080, 8, "avc1.640028"},
+		{"h264", 3840, 2160, 8, "avc1.640033"},
+		{"h264", 7680, 4320, 8, "avc1.640034"},
+		// HEVC 8-bit and 10-bit across tiers
+		{"hevc", 854, 480, 8, "hvc1.1.6.L90.B0"},
+		{"hevc", 1280, 720, 8, "hvc1.1.6.L93.B0"},
+		{"h265", 1920, 1080, 10, "hvc1.2.4.L120.B0"},
+		{"hevc", 3840, 2160, 10, "hvc1.2.4.L150.B0"},
+		{"hevc", 7680, 4320, 10, "hvc1.2.4.L153.B0"},
+		// AV1 8-bit and 10-bit across tiers
+		{"av1", 854, 480, 8, "av01.0.04M.08"},
+		{"av1", 1280, 720, 8, "av01.0.05M.08"},
+		{"av1", 1920, 1080, 8, "av01.0.08M.08"},
+		{"av1", 3840, 2160, 10, "av01.0.12M.10"},
+		{"av1", 7680, 4320, 10, "av01.0.13M.10"},
+	}
+	for _, tc := range cases {
+		got := TranscodeVideoRFC6381Codec(tc.vcodec, tc.bitDepth, tc.w, tc.h)
+		if got != tc.want {
+			t.Errorf("TranscodeVideoRFC6381Codec(%q,%d,%dx%d) = %q, want %q",
+				tc.vcodec, tc.bitDepth, tc.w, tc.h, got, tc.want)
+		}
+	}
 }

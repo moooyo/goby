@@ -66,10 +66,10 @@ type CodecConstraint struct {
 // ClientCapability is the protocol-neutral playback negotiation input;
 // protocol adapters translate wire profiles into ClientCapability at the edge.
 type ClientCapability struct {
-	Containers              []string `json:"containers,omitempty"`                // e.g. "mp4", "mkv", "webm", "cmaf"
-	VideoCodecs             []string `json:"video_codecs,omitempty"`              // e.g. "h264", "hevc", "av1"
-	AudioCodecs             []string `json:"audio_codecs,omitempty"`              // e.g. "aac", "opus", "ac3", "eac3", "flac"
-	ClientWasmAudioCodecs   []string `json:"client_wasm_audio_codecs,omitempty"`  // e.g. "truehd", "mlp", "dts", "ac3", "eac3" decoded client-side via WASM->FLAC CMAF
+	Containers              []string `json:"containers,omitempty"`               // e.g. "mp4", "mkv", "webm", "cmaf"
+	VideoCodecs             []string `json:"video_codecs,omitempty"`             // e.g. "h264", "hevc", "av1"
+	AudioCodecs             []string `json:"audio_codecs,omitempty"`             // e.g. "aac", "opus", "ac3", "eac3", "flac"
+	ClientWasmAudioCodecs   []string `json:"client_wasm_audio_codecs,omitempty"` // e.g. "truehd", "mlp", "dts", "ac3", "eac3" decoded client-side via WASM->FLAC CMAF
 	MaxWidth                int      `json:"max_width,omitempty"`
 	MaxHeight               int      `json:"max_height,omitempty"`
 	MaxBitrateBPS           int64    `json:"max_bitrate_bps,omitempty"`
@@ -323,27 +323,28 @@ func roundEvenRatio(num, den int64) int {
 
 // MediaPlan is the deterministic playback decision produced by Plan.
 type MediaPlan struct {
-	Tier              DeliveryTier
-	VideoAction       TrackAction
-	AudioAction       TrackAction
-	ProfileHash       string
-	AudioProfileHash  string
-	GridDurationMS    int64
-	SelectedAudioIdx  int
-	SelectedSubIdx    int
-	SubtitleDelivery  SubtitleDelivery
-	TargetVideoCodec  string
-	TargetAudioCodec  string
-	TargetWidth       int
-	TargetHeight      int
-	TargetBitrateBPS  int64
-	TargetChannels    int
-	TargetBitDepth    int
-	ToneMapSDR        bool
-	ClientWasmAudio   bool // true when Tier 1 CMAF remux delivers raw audio packets (.gbra) for client WASM->FLAC decode
-	HasSubWindow      bool
-	ForceTranscode    bool
-	TranscodeReason   string
+	Tier             DeliveryTier
+	VideoAction      TrackAction
+	AudioAction      TrackAction
+	ProfileHash      string
+	AudioProfileHash string
+	GridDurationMS   int64
+	SelectedAudioIdx int
+	SelectedSubIdx   int
+	SubtitleDelivery SubtitleDelivery
+	TargetVideoCodec string
+	TargetAudioCodec string
+	TargetWidth      int
+	TargetHeight     int
+	TargetBitrateBPS int64
+	TargetChannels   int
+	TargetBitDepth   int
+	ToneMapSDR       bool
+	ClientWasmAudio  bool // true when Tier 1 CMAF remux delivers raw audio packets (.gbra) for client WASM->FLAC decode
+	HasSubWindow     bool
+	ForceTranscode   bool
+	NoAudioCopy      bool // Tier 3 cannot copy companion audio when DirectStream is disabled.
+	TranscodeReason  string
 }
 
 // Plan evaluates a protocol-neutral playback request across Tier 0 -> Tier 1 ->
@@ -357,13 +358,13 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	}
 	plan := MediaPlan{
 		VideoAction:      TrackActionNone,
-		AudioAction:       TrackActionNone,
-		SelectedAudioIdx:  -1,
-		SelectedSubIdx:    -1,
-		SubtitleDelivery:  SubtitleNone,
-		GridDurationMS:    gridMS,
-		HasSubWindow:      req.HasSubWindow,
-		ForceTranscode:    req.ForceTranscode,
+		AudioAction:      TrackActionNone,
+		SelectedAudioIdx: -1,
+		SelectedSubIdx:   -1,
+		SubtitleDelivery: SubtitleNone,
+		GridDurationMS:   gridMS,
+		HasSubWindow:     req.HasSubWindow,
+		ForceTranscode:   req.ForceTranscode,
 	}
 
 	effectiveBitrate := minPositive(client.MaxBitrateBPS, req.UserMaxBitrateBPS)
@@ -612,6 +613,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	}
 
 	plan.Tier = TierWindowTranscode
+	plan.NoAudioCopy = !canDirectStream
 	if video != nil {
 		plan.VideoAction = TrackActionTranscode
 	}

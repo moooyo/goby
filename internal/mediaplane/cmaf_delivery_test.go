@@ -174,17 +174,6 @@ func TestUnifiedChunkedCMAFDeliveryHeadersProgressiveAndSeekByTime(t *testing.T)
 	if recOld.Code != http.StatusNotFound {
 		t.Fatalf("legacy /stream status = %d, want 404", recOld.Code)
 	}
-
-	// 6. totalGridSegments matches gridSlotBounds tail-sliver folding (e.g. 16021ms -> 4 segments, not 5).
-	if got := svc.totalGridSegments(16_021); got != 4 {
-		t.Fatalf("totalGridSegments(16021) = %d, want 4", got)
-	}
-	if _, _, err := svc.gridSlotBounds(16_021, 3); err != nil {
-		t.Fatalf("gridSlotBounds(16021, 3) unexpected err: %v", err)
-	}
-	if _, _, err := svc.gridSlotBounds(16_021, 4); err == nil {
-		t.Fatalf("gridSlotBounds(16021, 4) expected ErrInvalidSegment")
-	}
 }
 
 func TestSeekByTimeAliasColdPathMarksSeekByTimeAndSharesCacheKey(t *testing.T) {

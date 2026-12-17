@@ -233,19 +233,12 @@ func TestBuildFixedGridPlaylist(t *testing.T) {
 	}); !errors.Is(err, ErrInvalidManifest) {
 		t.Fatalf("expected ErrInvalidManifest for StartMS >= DurationMS, got %v", err)
 	}
-	// Sub-250ms AAC priming tail slivers fold into the preceding final segment.
-	tailSegs, err := FixedGridSegments(60_021, DefaultGridDurationMS)
-	if err != nil {
-		t.Fatalf("FixedGridSegments(60_021): %v", err)
-	}
-	if len(tailSegs) != 15 {
-		t.Fatalf("expected 15 segments with 21ms tail folded, got %d", len(tailSegs))
-	}
-	if last := tailSegs[len(tailSegs)-1]; last.StartMS != 56_000 || last.EndMS != 60_021 {
-		t.Fatalf("unexpected final folded segment: %+v", last)
-	}
-
-	if _, err := FixedGridSegments(int64(MaxManifestSegments+1)*DefaultGridDurationMS, DefaultGridDurationMS); !errors.Is(err, ErrManifestLimit) {
+	// Reject an oversized grid before rendering any URLs.
+	if _, err := BuildFixedGridPlaylist(FixedGridPlaylistSpec{
+		DurationMS: (MaxManifestSegments + 1) * DefaultGridDurationMS,
+		InitURI:    "init.mp4",
+		SegmentURI: func(int, int64, int64) string { t.Fatal("rendered oversized grid"); return "" },
+	}); !errors.Is(err, ErrManifestLimit) {
 		t.Fatalf("expected ErrManifestLimit for oversized grid, got %v", err)
 	}
 }

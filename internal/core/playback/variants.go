@@ -25,7 +25,7 @@ type AudioTrackSpec struct {
 	IsDefault   bool
 	Tier        DeliveryTier // TierCMAFRemux, TierDemuxedHybrid, or TierWindowTranscode
 	ProfileHash string       // Encoded profile token for hybrid/transcode audio tracks
-	WasmRaw     bool         // true when served as raw GBRA segments for browser WASM->FLAC decode
+	WasmRaw     bool         // true when served as raw GBRA segments for browser WASM decode
 }
 
 // RFC6381VideoCodec formats an RFC 6381 MIME codecs parameter for a video codec,
@@ -67,6 +67,40 @@ func RFC6381VideoCodec(codec string, bitDepth, height int) string {
 			return "avc1.640033"
 		}
 		return "avc1.640028"
+	}
+}
+
+// TranscodeVideoRFC6381Codec describes the encoded rendition at its actual dimensions.
+func TranscodeVideoRFC6381Codec(codec string, bitDepth, width, height int) string {
+	pixels := int64(width) * int64(height)
+	tier := 2 // 1080p
+	switch {
+	case pixels > 4096*2160 || width > 4096 || height > 2160:
+		tier = 4
+	case pixels > 1920*1080 || width > 1920 || height > 1080:
+		tier = 3
+	case pixels > 0 && pixels <= 854*480 && width <= 854 && height <= 576:
+		tier = 0
+	case pixels > 0 && pixels <= 1280*720 && width <= 1280 && height <= 720:
+		tier = 1
+	}
+	switch normalize(codec) {
+	case "av1", "av01":
+		depth := "08"
+		if bitDepth >= 10 {
+			depth = "10"
+		}
+		return "av01.0." + [...]string{"04", "05", "08", "12", "13"}[tier] + "M." + depth
+	case "hevc", "h265", "hvc1", "hev1":
+		profile := "1.6"
+		if bitDepth >= 10 {
+			profile = "2.4"
+		}
+		return "hvc1." + profile + "." + [...]string{"L90", "L93", "L120", "L150", "L153"}[tier] + ".B0"
+	case "vp9":
+		return RFC6381VideoCodec(codec, bitDepth, height)
+	default:
+		return "avc1.6400" + [...]string{"1E", "1F", "28", "33", "34"}[tier]
 	}
 }
 
@@ -180,7 +214,7 @@ func BuildVideoVariantLadder(desc AssetDescriptor, plan MediaPlan) []VideoVarian
 				targetBitDepth = srcBitDepth
 			}
 		}
-		videoCodec := RFC6381VideoCodec(effectiveCodec, targetBitDepth, primaryH)
+		videoCodec := TranscodeVideoRFC6381Codec(effectiveCodec, targetBitDepth, primaryW, primaryH)
 		primaryLabel := RungLabel("", primaryH)
 		if primaryLabel == "" {
 			primaryLabel = "primary"
@@ -196,8 +230,10 @@ func BuildVideoVariantLadder(desc AssetDescriptor, plan MediaPlan) []VideoVarian
 			ProfileHash: plan.ProfileHash,
 		}}
 
-		// Emit every lower authorized ABR rung matching ServeTranscodeMaster when not burning subtitles.
-		if plan.SubtitleDelivery != SubtitleBurnIn && primaryBps > 0 {
+		// A burned rendition cannot switch to an unburned encode.
+		lowest := StandardLadder[len(StandardLadder)-1]
+		aboveLowest := primaryBps > lowest.BitrateBPS && (primaryW > lowest.Width || primaryH > lowest.Height)
+		if plan.SubtitleDelivery != SubtitleBurnIn && aboveLowest {
 			fitSrcW, fitSrcH := primaryW, primaryH
 			if srcW > 0 && srcH > 0 {
 				fitSrcW, fitSrcH = srcW, srcH
@@ -218,18 +254,18 @@ func BuildVideoVariantLadder(desc AssetDescriptor, plan MediaPlan) []VideoVarian
 				}
 				rungProfile := EncodeVideoProfileToken(ProfileSpec{
 					Label:           rung.Name,
-					VideoCodec:      plan.TargetVideoCodec,
+					VideoCodec:      effectiveCodec,
 					TargetWidth:     rungW,
 					TargetHeight:    rungH,
 					VideoBitrateBPS: rung.BitrateBPS,
-					TargetBitDepth:  plan.TargetBitDepth,
+					TargetBitDepth:  targetBitDepth,
 					ToneMapSDR:      plan.ToneMapSDR,
 					BurnSubtitleIdx: -1,
 				})
 				if rungProfile == "" || rungProfile == plan.ProfileHash {
 					continue
 				}
-				rungCodec := RFC6381VideoCodec(effectiveCodec, targetBitDepth, rungH)
+				rungCodec := TranscodeVideoRFC6381Codec(effectiveCodec, targetBitDepth, rungW, rungH)
 				variants = append(variants, VideoVariantSpec{
 					ID:          rung.Name,
 					Label:       rung.Name,
@@ -249,6 +285,71 @@ func BuildVideoVariantLadder(desc AssetDescriptor, plan MediaPlan) []VideoVarian
 	}
 }
 
+// PrimaryCMAFAudioTrack is the negotiated audio route, not a second choice
+// among the switchable renditions. Both the codec label and the URL are
+// derived from the same track spec.
+func PrimaryCMAFAudioTrack(desc AssetDescriptor, plan MediaPlan) (AudioTrackSpec, bool) {
+	if plan.SelectedAudioIdx < 0 {
+		return AudioTrackSpec{}, false
+	}
+	spec := AudioTrackSpec{
+		Index: plan.SelectedAudioIdx, Codec: SelectedAudioRFC6381Codec(desc, plan),
+		Channels: plan.TargetChannels, IsDefault: true, Tier: plan.Tier,
+	}
+	switch {
+	case plan.ClientWasmAudio:
+		spec.Tier, spec.WasmRaw = TierCMAFRemux, true
+	case plan.Tier == TierWindowTranscode && plan.AudioAction == TrackActionCopy:
+		spec.Tier = TierCMAFRemux
+	case plan.Tier == TierDemuxedHybrid:
+		spec.ProfileHash = plan.ProfileHash
+	case plan.Tier == TierWindowTranscode:
+		spec.ProfileHash = plan.AudioProfileHash
+		if spec.ProfileHash == "" {
+			spec.ProfileHash = plan.ProfileHash
+		}
+	}
+	return spec, true
+}
+
+// BuildWindowAudioTracks assigns a common CMAF route to copied or encoded audio.
+// A protocol supplies its copy eligibility and codec string (HLS has an actual
+// container index; Native negotiates from client capabilities). An empty output
+// codec means only copy is available. The per-track profile token names the same
+// encode regardless of which manifest advertises it.
+func BuildWindowAudioTracks(streams []AudioStream, selected int, encodeCodec string, channelLimit int, copyCodec func(AudioStream) string) []AudioTrackSpec {
+	var tracks []AudioTrackSpec
+	for _, st := range streams {
+		st.Channels = audioChannelCount(st)
+		spec := AudioTrackSpec{
+			Index: st.Index, Channels: st.Channels, Language: st.Language,
+			Title: st.Title, IsDefault: st.Index == selected || (selected < 0 && st.IsDefault),
+		}
+		if spec.Codec = copyCodec(st); spec.Codec != "" {
+			spec.Tier = TierCMAFRemux
+		} else {
+			if encodeCodec == "" {
+				continue
+			}
+			if channelLimit > 0 {
+				spec.Channels = min(spec.Channels, channelLimit)
+			}
+			spec.Codec = RFC6381AudioCodec(encodeCodec)
+			spec.Tier = TierWindowTranscode
+			spec.ProfileHash = EncodeAudioProfileToken(encodeCodec, spec.Channels, st.Index)
+		}
+		tracks = append(tracks, spec)
+	}
+	return tracks
+}
+
+func audioChannelCount(st AudioStream) int {
+	if st.Channels > 0 {
+		return st.Channels
+	}
+	return 2
+}
+
 // FilterCMAFAudioTracks determines which audio tracks from desc are playable
 // under plan and client capability constraints, assigning each track its RFC 6381
 // codec string, delivery tier, channel count, and transcode profile token.
@@ -266,25 +367,36 @@ func FilterCMAFAudioTracks(desc AssetDescriptor, plan MediaPlan, client ClientCa
 		targetCh = 2
 	}
 
-	transcodeAudioCodec, hasTranscodeAudioCodec := resolveTranscodeAudioCodec(plan, client)
-	canCopyInTranscode := !plan.HasSubWindow &&
-		!plan.ForceTranscode &&
-		isCMAFIndexable(desc.Container) &&
-		allowDirectStream(client)
+	canRemux := func(st AudioStream) bool {
+		codec := normalize(st.Codec)
+		maxCh := effectiveOutputMaxAudioChannels(client, codec)
+		return IsCMAFRemuxableAudioCodec(codec) &&
+			(!hasOutputAudioList || clientSupportsOutputAudioCodec(client, codec)) &&
+			(maxCh <= 0 || audioChannelCount(st) <= maxCh)
+	}
+	if plan.Tier == TierWindowTranscode {
+		encodeCodec := resolveTranscodeAudioCodec(plan, client)
+		canCopy := !plan.HasSubWindow && !plan.ForceTranscode && !plan.NoAudioCopy && isCMAFIndexable(desc.Container) && allowDirectStream(client)
+		channelLimit := effectiveOutputMaxAudioChannels(client, encodeCodec)
+		if audio, ok := DecodeAudioProfileToken(plan.AudioProfileHash); ok {
+			channelLimit = int(minPositive(int64(channelLimit), int64(audio.AudioChannels)))
+		} else if plan.AudioAction != TrackActionCopy && plan.TargetChannels > 0 {
+			channelLimit = int(minPositive(int64(channelLimit), int64(targetCh)))
+		}
+		return BuildWindowAudioTracks(desc.AudioStreams, plan.SelectedAudioIdx, encodeCodec, channelLimit, func(st AudioStream) string {
+			if canCopy && canRemux(st) && (st.Index != plan.SelectedAudioIdx || plan.AudioAction != TrackActionTranscode) {
+				return RFC6381AudioCodec(st.Codec)
+			}
+			return ""
+		})
+	}
 
 	tracks := make([]AudioTrackSpec, 0, len(desc.AudioStreams))
 	for _, st := range desc.AudioStreams {
 		idx := st.Index
 		srcCodec := normalize(st.Codec)
-		srcCh := st.Channels
-		if srcCh <= 0 {
-			srcCh = 2
-		}
-		clientSupportsSrc := !hasOutputAudioList || clientSupportsOutputAudioCodec(client, srcCodec)
-		maxCh := effectiveOutputMaxAudioChannels(client, srcCodec)
-		canRemuxTrack := IsCMAFRemuxableAudioCodec(srcCodec) &&
-			clientSupportsSrc &&
-			(maxCh <= 0 || srcCh <= maxCh)
+		srcCh := audioChannelCount(st)
+		canRemuxTrack := canRemux(st)
 		canWasmRawTrack := !canRemuxTrack &&
 			clientSupportsWasmAudioCodec(client, srcCodec) &&
 			isRawAudioWasmCodec(&st)
@@ -316,6 +428,9 @@ func FilterCMAFAudioTracks(desc AssetDescriptor, plan MediaPlan, client ClientCa
 				spec.Codec = RFC6381AudioCodec(targetAudioCodec)
 				spec.Tier = TierDemuxedHybrid
 				spec.ProfileHash = plan.ProfileHash
+				if plan.TargetChannels > 0 {
+					spec.Channels = plan.TargetChannels
+				}
 				tracks = append(tracks, spec)
 			} else if canRemuxTrack {
 				spec.Codec = RFC6381AudioCodec(srcCodec)
@@ -328,52 +443,24 @@ func FilterCMAFAudioTracks(desc AssetDescriptor, plan MediaPlan, client ClientCa
 				spec.WasmRaw = true
 				tracks = append(tracks, spec)
 			}
-
-		case TierWindowTranscode:
-			if canCopyInTranscode && canRemuxTrack {
-				spec.Codec = RFC6381AudioCodec(srcCodec)
-				spec.Channels = srcCh
-				spec.Tier = TierCMAFRemux
-				tracks = append(tracks, spec)
-				continue
-			}
-			if !hasTranscodeAudioCodec {
-				continue
-			}
-			ch := srcCh
-			if plan.AudioAction != TrackActionCopy && plan.TargetChannels > 0 && ch > targetCh {
-				ch = targetCh
-			}
-			if outMaxCh := effectiveOutputMaxAudioChannels(client, transcodeAudioCodec); outMaxCh > 0 && ch > outMaxCh {
-				ch = outMaxCh
-			}
-			if ch <= 0 {
-				ch = 2
-			}
-			spec.Codec = RFC6381AudioCodec(transcodeAudioCodec)
-			spec.Channels = ch
-			spec.Tier = TierWindowTranscode
-			spec.ProfileHash = EncodeAudioProfileToken(transcodeAudioCodec, ch, idx)
-			tracks = append(tracks, spec)
 		}
 	}
 	return tracks
 }
 
-func resolveTranscodeAudioCodec(plan MediaPlan, client ClientCapability) (string, bool) {
-	if plan.AudioProfileHash != "" {
-		if ap, ok := DecodeProfileToken(plan.AudioProfileHash); ok {
-			if ap.AudioCodec == "aac" || ap.AudioCodec == "opus" {
-				return ap.AudioCodec, true
-			}
+func resolveTranscodeAudioCodec(plan MediaPlan, client ClientCapability) string {
+	if audio, ok := DecodeAudioProfileToken(plan.AudioProfileHash); ok {
+		if audio.AudioCodec == "copy" {
+			return ""
 		}
+		return audio.AudioCodec
 	}
-	if enc, ok := pickTargetAudioCodec(client); ok {
-		return enc, true
+	if codec, ok := pickTargetAudioCodec(client); ok {
+		return codec
 	}
-	tc := normalize(plan.TargetAudioCodec)
-	if tc == "aac" || tc == "opus" {
-		return tc, true
+	codec := normalize(plan.TargetAudioCodec)
+	if codec == "aac" || codec == "opus" {
+		return codec
 	}
-	return "", false
+	return ""
 }

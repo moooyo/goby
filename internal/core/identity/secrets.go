@@ -47,21 +47,15 @@ func BuildTicketSigner(secret, previousSecret string) (*ticket.Signer, error) {
 }
 
 // EnsureAutoTicketSecret returns currentSecret when already configured, or
-// loads/generates and persists a ticket signing secret at secretsFile (falling
-// back to <fallbackDir>/.goby-secrets.json).
-func EnsureAutoTicketSecret(secretsFile, fallbackDir, currentSecret string) (string, string, error) {
+// loads/generates and persists a signing secret at the configured state path.
+func EnsureAutoTicketSecret(secretsFile, currentSecret string) (string, string, error) {
 	if strings.TrimSpace(currentSecret) != "" {
 		return currentSecret, secretsFile, nil
 	}
 
 	secretsPath := strings.TrimSpace(secretsFile)
 	if secretsPath == "" {
-		if dir := strings.TrimSpace(fallbackDir); dir != "" {
-			secretsPath = filepath.Join(dir, ".goby-secrets.json")
-		}
-	}
-	if secretsPath == "" {
-		return "", "", errors.New("config: auto ticket secret requires GOBY_SECRETS_FILE or GOBY_BLOB_DIR")
+		return "", "", errors.New("config: auto ticket secret requires GOBY_SECRETS_FILE on persistent storage")
 	}
 	if strings.ContainsAny(secretsPath, "\x00\r\n") {
 		return "", "", errors.New("config: GOBY_SECRETS_FILE contains control characters")

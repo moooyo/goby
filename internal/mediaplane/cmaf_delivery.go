@@ -10,7 +10,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -69,27 +68,26 @@ func setCMAFSegmentHeaders(w http.ResponseWriter, cacheStatus string, segIndex, 
 	}
 }
 
-func (s *Service) totalGridSegments(durationMS int64) int {
-	return max(1, int(hls.FixedGridCount(durationMS, s.gridMS)))
-}
-
-func (s *Service) resolveGridSeekSegmentIndex(durationMS, fromMS int64) int {
-	gridMS := s.gridMS
-	if gridMS <= 0 {
-		gridMS = playback.DefaultGridDurationMS
+// resolveGridSegment returns a window-relative slot for HTTP delivery. Init
+// requests use the window origin and do not have a media slot of their own.
+func (s *Service) resolveGridSegment(r *http.Request, durationMS int64, index int) (cmaf.SegmentSpec, int, int, error) {
+	schedule := cmaf.NewFixedGridSchedule(durationMS, s.gridMS)
+	count := max(1, int(schedule.Count()))
+	if index == -1 {
+		return cmaf.SegmentSpec{}, index, count, nil
 	}
-	total := s.totalGridSegments(durationMS)
-	if fromMS <= 0 {
-		return 0
+	if index == seekByTimeSegmentIndex {
+		fromMS, err := parseSeekFromMS(r)
+		if err != nil {
+			return cmaf.SegmentSpec{}, 0, 0, err
+		}
+		index = int(schedule.SeekIndex(fromMS))
 	}
-	idx := int(fromMS / gridMS)
-	if idx >= total {
-		idx = total - 1
+	seg, ok := schedule.SegmentAt(int64(index))
+	if !ok {
+		return cmaf.SegmentSpec{}, 0, 0, ErrInvalidSegment
 	}
-	if idx < 0 {
-		idx = 0
-	}
-	return idx
+	return seg, index, count, nil
 }
 
 type cachedDemandObserver interface {
@@ -283,36 +281,30 @@ func (s *Service) serveRemuxDelivery(
 	claims, _ := requestClaimsFromContext(ctx)
 	fixed := !isVideo && claims.FixedAudioGrid
 	isSeekAlias := segIndex == seekByTimeSegmentIndex
-	var fromMS int64
-	if isSeekAlias {
-		fromMS, err = parseSeekFromMS(r)
-		if err != nil {
-			return err
-		}
-	}
 	var segSpec cmaf.SegmentSpec
 	var physicalIdx, segCount int
 	var endAtEOF bool
 	var relEndMS int64
 	if fixed {
 		win := resolveMediaWindow(ctx, &claims, asset.DurationMS)
-		if isSeekAlias {
-			segIndex = s.resolveGridSeekSegmentIndex(win.durationMS, fromMS)
-		}
-		start, duration, err := s.gridSlotBounds(win.durationMS, segIndex)
+		var slot cmaf.SegmentSpec
+		slot, segIndex, segCount, err = s.resolveGridSegment(r, win.durationMS, segIndex)
 		if err != nil {
 			return err
 		}
-		segCount = s.totalGridSegments(win.durationMS)
 		physicalIdx = segIndex
-		relEndMS = start + duration
-		segSpec = cmaf.SegmentSpec{StartMS: win.startMS + start, EndMS: win.startMS + relEndMS}
+		relEndMS = slot.EndMS
+		segSpec = cmaf.SegmentSpec{StartMS: win.startMS + slot.StartMS, EndMS: win.startMS + slot.EndMS}
 		canonicalTrack = windowScopedTrack(canonicalTrack, win)
 	} else {
 		win := resolveMediaWindow(ctx, &claims, max(cached.index.DurationMS, asset.DurationMS))
 		segments, firstIdx := sliceWindowSegments(cached.segments, win)
 		segCount = len(segments)
 		if isSeekAlias {
+			fromMS, err := parseSeekFromMS(r)
+			if err != nil {
+				return err
+			}
 			segIndex = findSegmentIndexForMS(segments, win.startMS+fromMS)
 		}
 		if segIndex >= segCount {
@@ -471,27 +463,14 @@ func (s *Service) ServeHybridAudioSegment(
 		}
 	} else {
 		win := resolveMediaWindow(ctx, &claims, asset.DurationMS)
-		segCount = s.totalGridSegments(win.durationMS)
-		if isSeekAlias {
-			fromMS, parseErr := parseSeekFromMS(r)
-			if parseErr != nil {
-				return parseErr
-			}
-			segIndex = s.resolveGridSeekSegmentIndex(win.durationMS, fromMS)
-			cacheIdx = segIndex
-			reqSegIndex = segIndex
-		}
-		var relStartMS int64
-		relStartMS, durMS, err = s.gridSlotBounds(win.durationMS, segIndex)
+		var slot cmaf.SegmentSpec
+		slot, segIndex, segCount, err = s.resolveGridSegment(r, win.durationMS, segIndex)
 		if err != nil {
 			return err
 		}
-		startMS = win.startMS + relStartMS
-		if segIndex == -1 {
-			startMS = win.startMS
-		} else {
-			relEndMS = relStartMS + durMS
-		}
+		cacheIdx, reqSegIndex = segIndex, segIndex
+		startMS = win.startMS + slot.StartMS
+		durMS, relEndMS = slot.DurationMS(), slot.EndMS
 		trackKey = windowScopedTrack(canonicalTrack, win)
 	}
 
@@ -580,18 +559,11 @@ func (s *Service) ServeTranscodeSegment(
 	}
 	win := resolveMediaWindow(ctx, &claims, asset.DurationMS)
 	isSeekAlias := segIndex == seekByTimeSegmentIndex
-	if isSeekAlias {
-		fromMS, err := parseSeekFromMS(r)
-		if err != nil {
-			return err
-		}
-		segIndex = s.resolveGridSeekSegmentIndex(win.durationMS, fromMS)
-	}
-	relStartMS, durMS, err := s.gridSlotBounds(win.durationMS, segIndex)
+	slot, segIndex, segCount, err := s.resolveGridSegment(r, win.durationMS, segIndex)
 	if err != nil {
 		return err
 	}
-	startMS := win.startMS + relStartMS
+	startMS := win.startMS + slot.StartMS
 	key := segcache.SegmentKey{
 		Timeline:      segcache.Timeline{GridMS: s.gridMS},
 		AssetID:       asset.AssetID,
@@ -615,14 +587,14 @@ func (s *Service) ServeTranscodeSegment(
 		contentType:  ct,
 		cacheControl: cc,
 		segIndex:     segIndex,
-		segCount:     s.totalGridSegments(win.durationMS),
-		segEndMS:     relStartMS + durMS,
+		segCount:     segCount,
+		segEndMS:     slot.EndMS,
 		buildReq: func(computeCtx context.Context) (TranscodeRequest, error) {
 			backend, beErr := s.resolveBackend(computeCtx, asset)
 			if beErr != nil {
 				return TranscodeRequest{}, beErr
 			}
-			req := s.buildTranscodeVideoRequest(asset, backend, claims, profile, key.Track, segIndex, startMS, durMS)
+			req := s.buildTranscodeVideoRequest(asset, backend, claims, profile, key.Track, segIndex, startMS, slot.DurationMS())
 			req.SeekByTime = isSeekAlias
 			return req, nil
 		},

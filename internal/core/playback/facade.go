@@ -1526,6 +1526,12 @@ func BuildTicketClaims(
 	}
 	switch plan.Tier {
 	case TierWindowTranscode:
+		claims.AudioProfile = plan.AudioProfileHash
+		if plan.NoAudioCopy || plan.ForceTranscode || plan.HasSubWindow {
+			claims.AudioMode = ticket.AudioModeEncodeAll
+		} else if plan.AudioAction == TrackActionCopy || plan.AudioAction == TrackActionTranscode {
+			claims.AudioMode = string(plan.AudioAction)
+		}
 		claims.MaxVideoWidth = plan.TargetWidth
 		claims.MaxVideoHeight = plan.TargetHeight
 		claims.MaxBitrateBPS = plan.TargetBitrateBPS

@@ -4,8 +4,8 @@
 #   - postgres: PostgreSQL 17 (catalog, playback state, and curated blobs: goby-pgdata)
 #   - goby:     Hardened rootless server with embedded Player (/) and Admin (/admin/) SPAs,
 #               in-process catalog search, resident Rust goby-video-worker + goby-cpu-worker,
-#               one rebuildable cache volume (goby-cache), and imported artwork (goby-artwork).
-#               An explicit GOBY_TICKET_SECRET (>=32 bytes) survives cache resets.
+#               one rebuildable cache volume (goby-cache), imported artwork
+#               (goby-artwork), and signing state (goby-state).
 #
 # Quick start (zero manual secret setup):
 #   GOBY_MEDIA_DIR=/path/to/media docker compose -f deploy/oci/compose.yaml up -d --build
@@ -95,8 +95,8 @@ services:
       GOBY_SERVE_UI: "${GOBY_SERVE_UI:-true}"
       GOBY_UI_DIR: "${GOBY_UI_DIR:-}"
       GOBY_AUTO_SECRETS: "true"
-      GOBY_SECRETS_FILE: "${GOBY_SECRETS_FILE:-/var/cache/goby/blobs/.goby-secrets.json}"
-      # Set an explicit >=32-byte secret so the cache can be reset independently.
+      GOBY_SECRETS_FILE: "${GOBY_SECRETS_FILE:-/var/lib/goby/state/.goby-secrets.json}"
+      # Optional external signing secret (>=32 bytes), instead of the automatic file.
       GOBY_TICKET_SECRET: ${GOBY_TICKET_SECRET:-}
       GOBY_ENABLE_EMBY: "${GOBY_ENABLE_EMBY:-true}"
       GOBY_LOG_LEVEL: ${GOBY_LOG_LEVEL:-info}
@@ -145,6 +145,9 @@ services:
       - type: volume
         source: goby-artwork
         target: /var/lib/goby/artwork
+      - type: volume
+        source: goby-state
+        target: /var/lib/goby/state
       - type: bind
         source: ${GOBY_MEDIA_DIR:?Set the read-only host media directory}
         target: /media
@@ -170,4 +173,5 @@ networks:
 volumes:
   goby-pgdata:
   goby-artwork:
+  goby-state:
   goby-cache:

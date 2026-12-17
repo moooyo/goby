@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -44,8 +45,8 @@ func TestWave2DecoupledTier3CrossAudioSegcacheSharingAndSubtitles(t *testing.T) 
 		Signer:       newTestSigner(t),
 		Segments:     segStore,
 		DerivedBlobs: blobStore,
-		Transcoder:  mockTC,
-		RemuxEngine: newTestRemuxEngine(),
+		Transcoder:   mockTC,
+		RemuxEngine:  newTestRemuxEngine(),
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				9501: {
@@ -112,7 +113,7 @@ func TestWave2DecoupledTier3CrossAudioSegcacheSharingAndSubtitles(t *testing.T) 
 	tokJpn, _, _ := svc.MintAssetTicket(ticket.Claims{UserID: 2, SessionID: 202, AssetID: 9501, MediaRevision: 1, AllowTranscode: true}, time.Hour)
 
 	// 1. Both users fetch master.m3u8 with their own audio_profile -> English gets a1 default (reusing Tier 1 Pure-Go /remux/audio-1/),
-	//    Japanese gets a2 default (routing incompatible TrueHD to Tier 2 /hybrid/audio-aac-c2-an/audio/audio-2/), AND both get SUBTITLES="subs"!
+	//    Japanese gets a2 default; the incompatible TrueHD track uses the same audio profile as Native.
 	recEngMaster := httptest.NewRecorder()
 	handler.ServeHTTP(recEngMaster, httptest.NewRequest(http.MethodGet,
 		fmt.Sprintf("/media/v1/assets/9501/transcode/%s/master.m3u8?ticket=%s&audio_profile=%s", planEng.ProfileHash, tokEng, planEng.AudioProfileHash), nil))
@@ -123,12 +124,59 @@ func TestWave2DecoupledTier3CrossAudioSegcacheSharingAndSubtitles(t *testing.T) 
 	if !strings.Contains(engMaster, `NAME="English",LANGUAGE="eng",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2",URI="/media/v1/assets/9501/remux/audio-1/main.m3u8`) {
 		t.Fatalf("expected compatible AAC English track to reuse Tier 1 /remux/audio-1/ as DEFAULT=YES:\n%s", engMaster)
 	}
-	if !strings.Contains(engMaster, `NAME="Japanese",LANGUAGE="jpn",DEFAULT=NO,AUTOSELECT=YES,CHANNELS="2",URI="/media/v1/assets/9501/hybrid/audio-aac-c2-an/audio/audio-2/main.m3u8`) {
+	if !strings.Contains(engMaster, `NAME="Japanese",LANGUAGE="jpn",DEFAULT=NO,AUTOSELECT=YES,CHANNELS="2",URI="/media/v1/assets/9501/hybrid/audio-aac-c2-a2/audio/audio-2/main.m3u8`) {
 		t.Fatalf("expected incompatible TrueHD Japanese track to route to Tier 2 audio-only transcode:\n%s", engMaster)
 	}
 	if !strings.Contains(engMaster, `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",DEFAULT=YES`) ||
 		!strings.Contains(engMaster, `SUBTITLES="subs"`) {
 		t.Fatalf("expected WebVTT SUBTITLES group in Tier 3 master playlist:\n%s", engMaster)
+	}
+
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("signed_route_parity_force_%t", force), func(t *testing.T) {
+			plan, err := playback.Plan(playback.PlanRequest{
+				Asset: assetDesc, Client: client, PreferredAudioIdx: &engIdx, AllowTranscode: true, ForceTranscode: force,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			principal := identity.Principal{SessionID: 101, User: identity.User{ID: 1, AllowTranscode: true}}
+			claims := playback.BuildTicketClaims(principal, assetDesc.AssetID, 1, plan, true, AssetPrefix(assetDesc.AssetID))
+			signed, _, err := svc.MintAssetTicket(claims, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			masterURL := BuildStreamURL(assetDesc.AssetID, plan, signed, 2500)
+			// An HLS request may choose presentation offsets, not a different negotiated audio profile.
+			masterURL = strings.Replace(masterURL, plan.AudioProfileHash, "audio-opus-c6-a2", 1)
+			master := fetchHLSBody(t, handler, masterURL)
+			variants := parseMasterVariants(master)
+			nativeVariants := playback.BuildVideoVariantLadder(assetDesc, plan)
+			if len(variants) != len(nativeVariants) {
+				t.Fatalf("HLS has %d variants, Native has %d", len(variants), len(nativeVariants))
+			}
+			for i, v := range nativeVariants {
+				wantURL := TranscodeProfileBase(assetDesc.AssetID, v.ProfileHash) + "/video/main.m3u8?"
+				if !strings.HasPrefix(resolveHLSURI(t, masterURL, variants[i].uri), wantURL) ||
+					!strings.Contains(variants[i].streamInf, `CODECS="`+v.Codec+`,`) {
+					t.Fatalf("HLS video %+v does not project Native %+v", variants[i], v)
+				}
+			}
+			tracks := playback.FilterCMAFAudioTracks(assetDesc, plan, client)
+			if len(tracks) != 2 || !tracks[0].IsDefault || strings.Contains(master, "audio-opus") {
+				t.Fatalf("unexpected audio routes: %+v\n%s", tracks, master)
+			}
+			for _, audio := range tracks {
+				base := AudioTrackBase(assetDesc.AssetID, audio)
+				if !strings.Contains(master, `URI="`+base+`/main.m3u8?`) {
+					t.Fatalf("HLS does not expose Native track %+v:\n%s", audio, master)
+				}
+				child := fetchHLSBody(t, handler, base+"/main.m3u8?ticket="+signed+"&start_ms=2500")
+				if !strings.Contains(child, "#EXT-X-START:TIME-OFFSET=2.500,PRECISE=YES") {
+					t.Fatalf("audio playlist lost resume position:\n%s", child)
+				}
+			}
+		})
 	}
 
 	// 2. Fetch video seg/0.m4s for English session (cold miss -> 1 video transcode call),

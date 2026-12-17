@@ -80,10 +80,9 @@ export function createInitialMseFsmState(config: MseFsmConfig): MseFsmState {
     activeAudioTrackIdx: config.initialAudioTrackIdx ?? -1,
     pendingAudioTrackIdx: null,
     seek: {
+      intentId: 0,
       pendingSec: null,
-      timerActive: false,
       lastCommitAtMs: -Infinity,
-      burstCount: 0,
     },
     tracks: {
       video: makeTrackState('video', config.hasVideo),
@@ -140,7 +139,7 @@ function enterTerminal(
   const enabled = getEnabledTrackKinds(state.tracks);
   const effects: MseFsmEffect[] = [];
 
-  if (state.seek.timerActive) {
+  if (state.seek.pendingSec !== null) {
     effects.push({ type: 'CLEAR_SEEK_TIMER' });
   }
   if (enabled.length > 0 && state.phase !== 'idle') {
@@ -148,12 +147,7 @@ function enterTerminal(
   }
   effects.push({ type: 'TEARDOWN_RESOURCES' });
 
-  const clearedSeek = {
-    pendingSec: null,
-    timerActive: false,
-    lastCommitAtMs: state.seek.lastCommitAtMs,
-    burstCount: 0,
-  };
+  const clearedSeek = { ...state.seek, pendingSec: null };
 
   if (targetPhase === 'fallback') {
     const reason = opts.reason && opts.reason.length > 0 ? opts.reason : 'fallback';
@@ -329,7 +323,7 @@ function drainPendingSwitchesOrSettle(
       ? { ...state, pendingVideoVariantIdx: null, pendingAudioTrackIdx: null }
       : state;
 
-  if (!clearedState.seek.timerActive && allEnabledTracksEosAndIdle(clearedState.tracks)) {
+  if (clearedState.seek.pendingSec === null && allEnabledTracksEosAndIdle(clearedState.tracks)) {
     if (!clearedState.endOfStreamSignaled) {
       return {
         state: { ...clearedState, phase: 'ended', endOfStreamSignaled: true },
@@ -365,6 +359,7 @@ function commitUnbufferedSeek(
   state: MseFsmState,
   targetSec: number,
   nowMs: number,
+  effects: MseFsmEffect[] = [],
 ): MseFsmTransition {
   const nextEpoch = state.epoch + 1;
   const enabled = getEnabledTrackKinds(state.tracks);
@@ -388,10 +383,10 @@ function commitUnbufferedSeek(
   const nextVideo = startTrackForEpoch(state.tracks.video, nextEpoch, targetSec);
   const nextAudio = startTrackForEpoch(state.tracks.audio, nextEpoch, targetSec);
 
-  const effects: MseFsmEffect[] = [
+  effects.push(
     { type: 'ABORT_ACTIVE_PUMPS', epoch: nextEpoch, tracks: enabled },
-    { type: 'RESET_BUFFERS_AND_SEEK', targetSec, epoch: nextEpoch },
-  ];
+    { type: 'RESET_BUFFERS_AND_SEEK', targetSec, intentId: state.seek.intentId },
+  );
 
   if (nextVideo.phase !== 'disabled') {
     effects.push({
@@ -430,12 +425,7 @@ function commitUnbufferedSeek(
       pendingVideoVariantIdx: null,
       activeAudioTrackIdx: nextAudioIdx,
       pendingAudioTrackIdx: null,
-      seek: {
-        pendingSec: null,
-        timerActive: false,
-        lastCommitAtMs: nowMs,
-        burstCount: 0,
-      },
+      seek: { ...state.seek, pendingSec: null, lastCommitAtMs: nowMs },
       tracks: { video: nextVideo, audio: nextAudio },
     },
     effects,
@@ -521,27 +511,16 @@ function handleSeekRequested(
   const nowMs = sanitizeMs(event.nowMs, 0);
   const debounceMs = Math.max(0, sanitizeMs(event.debounceMs, MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS));
 
+  const intentId = state.seek.intentId + 1;
+  const hadPendingSeek = state.seek.pendingSec !== null;
+  const effects: MseFsmEffect[] = hadPendingSeek ? [{ type: 'CLEAR_SEEK_TIMER' }] : [];
+  const nextState: MseFsmState = {
+    ...state,
+    seek: { ...state.seek, intentId, pendingSec: null },
+  };
+
   if (event.buffered) {
-    const hadPendingAbort = state.seek.timerActive;
-    const effects: MseFsmEffect[] = [];
-    let nextState = state;
-
-    if (hadPendingAbort) {
-      effects.push({ type: 'CLEAR_SEEK_TIMER' });
-      nextState = {
-        ...nextState,
-        epoch: nextState.epoch + 1,
-        seek: {
-          pendingSec: null,
-          timerActive: false,
-          lastCommitAtMs: nextState.seek.lastCommitAtMs,
-          burstCount: 0,
-        },
-      };
-    }
-
-    effects.push({ type: 'VERIFY_BUFFERED_SUPPLY', targetSec, hadPendingAbort });
-
+    effects.push({ type: 'VERIFY_BUFFERED_SUPPLY', targetSec });
     if (nextState.phase === 'seeking') {
       return drainPendingSwitchesOrSettle(nextState, effects, targetSec);
     }
@@ -550,78 +529,50 @@ function handleSeekRequested(
 
   const isRapidBurst =
     debounceMs > 0 &&
-    (state.seek.timerActive ||
-      nowMs - state.seek.lastCommitAtMs < MSE_RAPID_SEEK_BURST_WINDOW_MS);
+    (hadPendingSeek || nowMs - state.seek.lastCommitAtMs < MSE_RAPID_SEEK_BURST_WINDOW_MS);
 
   if (isRapidBurst) {
-    const nextEpoch = state.epoch + 1;
-    const enabled = getEnabledTrackKinds(state.tracks);
-    const effects: MseFsmEffect[] = [];
-    if (state.seek.timerActive) {
-      effects.push({ type: 'CLEAR_SEEK_TIMER' });
+    // The first queued seek fences all pumps. Replacing the queued target only replaces its timer.
+    const nextEpoch = hadPendingSeek ? state.epoch : state.epoch + 1;
+    if (!hadPendingSeek) {
+      effects.push({
+        type: 'ABORT_ACTIVE_PUMPS',
+        epoch: nextEpoch,
+        tracks: getEnabledTrackKinds(state.tracks),
+      });
     }
-    effects.push({ type: 'ABORT_ACTIVE_PUMPS', epoch: nextEpoch, tracks: enabled });
-    effects.push({
-      type: 'SCHEDULE_SEEK_TIMER',
-      delayMs: debounceMs,
-      targetSec,
-      epoch: nextEpoch,
-    });
+    effects.push({ type: 'SCHEDULE_SEEK_TIMER', delayMs: debounceMs, intentId });
     return {
       state: {
-        ...state,
+        ...nextState,
         phase: 'seeking',
         epoch: nextEpoch,
         endOfStreamSignaled: false,
-        seek: {
-          pendingSec: targetSec,
-          timerActive: true,
-          lastCommitAtMs: nowMs,
-          burstCount: state.seek.burstCount + 1,
-        },
-        tracks: stopEnabledTracks(state.tracks, nextEpoch),
+        seek: { intentId, pendingSec: targetSec, lastCommitAtMs: nowMs },
+        tracks: hadPendingSeek ? state.tracks : stopEnabledTracks(state.tracks, nextEpoch),
       },
       effects,
     };
   }
 
-  return commitUnbufferedSeek(state, targetSec, nowMs);
+  return commitUnbufferedSeek(nextState, targetSec, nowMs, effects);
 }
 
 function handleSeekTimerFired(
   state: MseFsmState,
   event: Extract<MseFsmEvent, { type: 'SEEK_TIMER_FIRED' }>,
 ): MseFsmTransition {
-  if (state.phase === 'idle' || state.phase === 'opening') {
-    return { state, effects: [] };
-  }
-  if (!state.seek.timerActive || state.seek.pendingSec === null) {
-    return { state, effects: [] };
-  }
-  if (event.epoch !== undefined && event.epoch !== state.epoch) {
+  const { intentId, pendingSec: targetSec, lastCommitAtMs } = state.seek;
+  if (targetSec === null || event.intentId !== intentId) {
     return { state, effects: [] };
   }
 
-  const targetSec = state.seek.pendingSec;
-  const nowMs =
-    event.nowMs !== undefined
-      ? sanitizeMs(event.nowMs, state.seek.lastCommitAtMs)
-      : state.seek.lastCommitAtMs;
+  const nowMs = sanitizeMs(event.nowMs, lastCommitAtMs);
 
   if (event.buffered) {
-    const cleared: MseFsmState = {
-      ...state,
-      epoch: state.epoch + 1,
-      seek: {
-        pendingSec: null,
-        timerActive: false,
-        lastCommitAtMs: nowMs,
-        burstCount: 0,
-      },
-    };
     return drainPendingSwitchesOrSettle(
-      cleared,
-      [{ type: 'VERIFY_BUFFERED_SUPPLY', targetSec, hadPendingAbort: true }],
+      { ...state, seek: { intentId, pendingSec: null, lastCommitAtMs: nowMs } },
+      [{ type: 'VERIFY_BUFFERED_SUPPLY', targetSec }],
       targetSec,
     );
   }
@@ -631,7 +582,7 @@ function handleSeekTimerFired(
 
 function maybeFinalizeEndOfStream(nextState: MseFsmState): MseFsmTransition {
   if (
-    !nextState.seek.timerActive &&
+    nextState.seek.pendingSec === null &&
     nextState.pendingVideoVariantIdx === null &&
     nextState.pendingAudioTrackIdx === null &&
     !nextState.endOfStreamSignaled &&
@@ -650,7 +601,7 @@ function settleIfSeekingOrSwitching(
   nextState: MseFsmState,
 ): MseFsmTransition | null {
   if (
-    (prevState.phase === 'seeking' && !prevState.seek.timerActive) ||
+    (prevState.phase === 'seeking' && prevState.seek.pendingSec === null) ||
     prevState.phase === 'switching'
   ) {
     if (allEnabledTracksSettled(nextState.tracks)) {
@@ -878,8 +829,7 @@ export function transitionMseFsm(
       if (trackState.phase === 'disabled') {
         return { state, effects: [] };
       }
-      // A pending seek already fenced all pumps; keep its timer valid during eviction.
-      const nextEpoch = state.seek.timerActive ? state.epoch : state.epoch + 1;
+      const nextEpoch = state.epoch + 1;
       const nextTrack: TrackFsmState = {
         ...trackState,
         phase: 'idle',
@@ -900,7 +850,7 @@ export function transitionMseFsm(
     }
 
     case 'TRACK_RESUME': {
-      if (state.phase === 'idle' || state.phase === 'opening' || state.seek.timerActive) {
+      if (state.phase === 'idle' || state.phase === 'opening' || state.seek.pendingSec !== null) {
         return { state, effects: [] };
       }
       const trackState = state.tracks[event.track];

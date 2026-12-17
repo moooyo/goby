@@ -394,16 +394,15 @@ export class NativeMediaFramePlayer {
       }
 
       case 'SCHEDULE_SEEK_TIMER': {
-        if (this.isTerminal() || effect.epoch !== this.fsm.epoch) return;
-        this.clearSeekTimer();
-        const scheduledEpoch = effect.epoch;
-        const scheduledTargetSec = effect.targetSec;
+        const { intentId, pendingSec } = this.fsm.seek;
+        if (effect.intentId !== intentId || pendingSec === null) return;
         this.seekDebounceTimer = setTimeout(() => {
+          if (this.fsm.seek.intentId !== intentId || this.fsm.seek.pendingSec === null) return;
           this.seekDebounceTimer = null;
           this.dispatch({
             type: 'SEEK_TIMER_FIRED',
-            epoch: scheduledEpoch,
-            buffered: this.isTargetBuffered(scheduledTargetSec),
+            intentId,
+            buffered: this.isTargetBuffered(pendingSec),
             nowMs: performance.now(),
           });
         }, effect.delayMs);
@@ -422,7 +421,7 @@ export class NativeMediaFramePlayer {
       }
 
       case 'RESET_BUFFERS_AND_SEEK': {
-        if (this.isTerminal() || effect.epoch !== this.fsm.epoch) return;
+        if (this.isTerminal() || effect.intentId !== this.fsm.seek.intentId) return;
         this.seekCoordinator.markStallPendingGapCheck(true);
         const hasWasmAudio = this.tracks.some((t) => Boolean(t.track.wasm_raw));
         if (hasWasmAudio) {

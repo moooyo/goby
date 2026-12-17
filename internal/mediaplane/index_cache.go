@@ -10,34 +10,10 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cache"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
-
-func (s *Service) gridSlotBounds(durationMS int64, segIndex int) (startMS, durMS int64, err error) {
-	if segIndex == -1 {
-		return 0, 0, nil
-	}
-	if segIndex < 0 {
-		return 0, 0, ErrInvalidSegment
-	}
-	startMS = int64(segIndex) * s.gridMS
-	if durationMS > 0 {
-		rem := durationMS - startMS
-		if rem <= 0 || (segIndex > 0 && rem < hls.MinFixedGridTailMS) {
-			return 0, 0, ErrInvalidSegment
-		}
-		durMS = min(s.gridMS, rem)
-		if rem > s.gridMS && rem-s.gridMS < hls.MinFixedGridTailMS {
-			durMS = rem
-		}
-	} else {
-		durMS = s.gridMS
-	}
-	return startMS, durMS, nil
-}
 
 func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta) (*cachedMediaIndex, error) {
 	key := indexCacheKey{assetID: asset.AssetID, mediaRev: asset.MediaRevision}

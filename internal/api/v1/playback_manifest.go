@@ -51,15 +51,15 @@ func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan
 		}
 	}
 
-	if plan.SelectedAudioIdx >= 0 {
-		urls := nativePrimaryAudioURLs(asset.ID, qTicket, plan)
+	if spec, ok := playback.PrimaryCMAFAudioTrack(desc, plan); ok {
+		urls := nativeAudioTrackURLs(asset.ID, qTicket, spec)
 		m.Audio = &NativeStreamTrackDTO{
-			Codec:              playback.SelectedAudioRFC6381Codec(desc, plan),
+			Codec:              spec.Codec,
 			InitURL:            urls.initURL,
 			SegmentURLTemplate: urls.segTemplate,
 			SeekURLTemplate:    urls.seekTemplate,
-			WasmRaw:            plan.ClientWasmAudio,
-			Channels:           plan.TargetChannels,
+			WasmRaw:            spec.WasmRaw,
+			Channels:           spec.Channels,
 		}
 	}
 
@@ -133,45 +133,12 @@ func buildRawAudioTrackURLs(basePath, qTicket string) cmafTrackURLs {
 	}
 }
 
-func nativePrimaryAudioURLs(assetID int64, qTicket string, plan playback.MediaPlan) cmafTrackURLs {
-	if plan.Tier == playback.TierWindowTranscode && plan.AudioAction == playback.TrackActionCopy {
-		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, fmt.Sprintf("audio-%d", plan.SelectedAudioIdx)), qTicket, true)
-	}
-	if plan.ClientWasmAudio && plan.SelectedAudioIdx >= 0 {
-		return buildRawAudioTrackURLs(mediaplane.RemuxTrackBase(assetID, fmt.Sprintf("raw-audio-%d", plan.SelectedAudioIdx)), qTicket)
-	}
-	track := fmt.Sprintf("audio-%d", plan.SelectedAudioIdx)
-	if plan.SelectedAudioIdx < 0 {
-		track = "audio"
-	}
-	switch plan.Tier {
-	case playback.TierCMAFRemux:
-		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, track), qTicket, true)
-	case playback.TierDemuxedHybrid:
-		return buildCMAFTrackURLs(mediaplane.HybridAudioBase(assetID, plan.ProfileHash, track), qTicket, true)
-	default:
-		audioProfile := plan.AudioProfileHash
-		if audioProfile == "" {
-			audioProfile = plan.ProfileHash
-		}
-		return buildCMAFTrackURLs(mediaplane.HybridAudioBase(assetID, audioProfile, track), qTicket, true)
-	}
-}
-
 func nativeAudioTrackURLs(assetID int64, qTicket string, spec playback.AudioTrackSpec) cmafTrackURLs {
-	if spec.WasmRaw && spec.Index >= 0 {
-		return buildRawAudioTrackURLs(mediaplane.RemuxTrackBase(assetID, fmt.Sprintf("raw-audio-%d", spec.Index)), qTicket)
+	base := mediaplane.AudioTrackBase(assetID, spec)
+	if spec.WasmRaw {
+		return buildRawAudioTrackURLs(base, qTicket)
 	}
-	track := fmt.Sprintf("audio-%d", spec.Index)
-	if spec.Index < 0 {
-		track = "audio"
-	}
-	switch spec.Tier {
-	case playback.TierCMAFRemux:
-		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, track), qTicket, true)
-	default:
-		return buildCMAFTrackURLs(mediaplane.HybridAudioBase(assetID, spec.ProfileHash, track), qTicket, true)
-	}
+	return buildCMAFTrackURLs(base, qTicket, true)
 }
 
 // populateInlineInitSegments attaches base64-encoded init.mp4 bytes directly on

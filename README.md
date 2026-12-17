@@ -31,7 +31,7 @@ Open Web Player at `http://127.0.0.1:8096/` and Web Admin at `http://127.0.0.1:8
 
 - **Two first-party delivery paths:** Direct HTTP File (native `<video>` HTTP Range) and Unified Track-Independent CMAF/MSE (with thin HLS `.m3u8` formatting for Emby clients and legacy Safari).
 - **Server-side rate limiting:** Per-user concurrent media download caps (`GOBY_MAX_DOWNLOADS_PER_USER`) and optional token-bucket bandwidth limits (`GOBY_MAX_BANDWIDTH_MBPS_PER_USER`) are enforced in Go HTTP middleware across both `/media/v1/*` and Emby streaming routes.
-- **Backup and restore:** Back up PostgreSQL 17 (including uploaded artwork and curated subtitles) along with the imported artwork volume. The separate `goby-cache` volume is rebuildable. See the [backup procedure](deploy/oci/README.md#backup-and-restore).
+- **Backup and restore:** Back up PostgreSQL 17 (including uploaded artwork and curated subtitles), imported artwork originals, and the signing key. The separate `goby-cache` volume is rebuildable. See the [backup procedure](deploy/oci/README.md#backup-and-restore).
 
 ## Verification
 

@@ -589,12 +589,14 @@ func TestAutoSecretsAndUIConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("auto_secrets_generates_persists_0600_and_reloads_across_restarts", func(t *testing.T) {
-		blobDir := t.TempDir()
+	t.Run("auto_secrets_survives_cache_replacement", func(t *testing.T) {
+		root := t.TempDir()
+		wantSecretsPath := filepath.Join(root, "state", ".goby-secrets.json")
 		env := map[string]string{
 			"GOBY_DATABASE_URL": "postgres://goby:pass@127.0.0.1:5432/goby?sslmode=disable",
-			"GOBY_BLOB_DIR":     blobDir,
+			"GOBY_BLOB_DIR":     filepath.Join(root, "cache"),
 			"GOBY_AUTO_SECRETS": "true",
+			"GOBY_SECRETS_FILE": wantSecretsPath,
 		}
 
 		cfg1, err := LoadConfig(func(k string) string { return env[k] })
@@ -604,7 +606,6 @@ func TestAutoSecretsAndUIConfig(t *testing.T) {
 		if !cfg1.AutoSecrets {
 			t.Fatal("expected AutoSecrets=true")
 		}
-		wantSecretsPath := filepath.Join(blobDir, ".goby-secrets.json")
 		if cfg1.SecretsFile != wantSecretsPath {
 			t.Fatalf("SecretsFile = %q, want %q", cfg1.SecretsFile, wantSecretsPath)
 		}
@@ -623,13 +624,14 @@ func TestAutoSecretsAndUIConfig(t *testing.T) {
 			t.Fatalf("secrets file mode = %04o, want 0600", perm)
 		}
 
-		// Simulated restart must reload identical secret from disk.
+		// Start with an entirely different cache root, but keep the private state.
+		env["GOBY_BLOB_DIR"] = filepath.Join(root, "empty-cache")
 		cfg2, err := LoadConfig(func(k string) string { return env[k] })
 		if err != nil {
 			t.Fatalf("second boot LoadConfig: %v", err)
 		}
 		if cfg2.TicketSecret != cfg1.TicketSecret {
-			t.Fatalf("secret changed across restart: first=%q second=%q", cfg1.TicketSecret, cfg2.TicketSecret)
+			t.Fatal("secret changed after cache replacement")
 		}
 	})
 
@@ -650,14 +652,13 @@ func TestAutoSecretsAndUIConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("auto_secrets_requires_path_or_blob_dir", func(t *testing.T) {
-		if _, err := LoadConfig(func(k string) string {
-			if k == "GOBY_AUTO_SECRETS" {
-				return "true"
-			}
-			return ""
-		}); err == nil {
-			t.Fatal("expected error when GOBY_AUTO_SECRETS=true without GOBY_SECRETS_FILE or GOBY_BLOB_DIR")
+	t.Run("auto_secrets_does_not_fall_back_to_blob_dir", func(t *testing.T) {
+		env := map[string]string{
+			"GOBY_AUTO_SECRETS": "true",
+			"GOBY_BLOB_DIR":     t.TempDir(),
+		}
+		if _, err := LoadConfig(func(k string) string { return env[k] }); err == nil || !strings.Contains(err.Error(), "GOBY_SECRETS_FILE") {
+			t.Fatalf("expected a persistent secrets path error, got %v", err)
 		}
 	})
 

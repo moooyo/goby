@@ -2389,19 +2389,6 @@ func TestServeTranscodeMasterABRRungsMatchPlaybackPlanAndPerRungCodecs(t *testin
 		t.Fatalf("720p ABR rung URI = %q, want %q (must match playback.Plan)", variants[3].uri, want720URI)
 	}
 
-	// Verify AV1 per-rung RFC 6381 levels across 4K, 1080p, 720p, 480p.
-	if got := buildTranscodeRFC6381Codecs("av1", "opus", 3840, 2160, 10, true); got != "av01.0.12M.10,opus" {
-		t.Fatalf("4K AV1 10-bit CODECS = %q, want av01.0.12M.10,opus", got)
-	}
-	if got := buildTranscodeRFC6381Codecs("av1", "aac", 1920, 1080, 8, true); got != "av01.0.08M.08,mp4a.40.2" {
-		t.Fatalf("1080p AV1 8-bit CODECS = %q, want av01.0.08M.08,mp4a.40.2", got)
-	}
-	if got := buildTranscodeRFC6381Codecs("av1", "aac", 1280, 720, 8, false); got != "av01.0.05M.08" {
-		t.Fatalf("720p AV1 video-only CODECS = %q, want av01.0.05M.08", got)
-	}
-	if got := buildTranscodeRFC6381Codecs("av1", "aac", 854, 480, 8, false); got != "av01.0.04M.08" {
-		t.Fatalf("480p AV1 video-only CODECS = %q, want av01.0.04M.08", got)
-	}
 }
 
 func TestResolveVideoTrackIndexPrefersAssetVideoIndex(t *testing.T) {

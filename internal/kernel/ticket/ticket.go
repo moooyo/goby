@@ -28,6 +28,8 @@ const (
 	// InternalTTL is the short-lived ticket lifetime used for internal worker range URLs (5 minutes).
 	InternalTTL = 5 * time.Minute
 
+	AudioModeEncodeAll = "encode-all"
+
 	minSecretLen = 32
 	cacheShards  = 16
 	shardCap     = 1024
@@ -70,6 +72,8 @@ type Claims struct {
 	MaxVideoHeight int    `json:"mh,omitempty"`
 	MaxBitrateBPS  int64  `json:"mb,omitempty"`
 	AllowedProfile string `json:"ap,omitempty"`
+	AudioProfile   string `json:"au,omitempty"`
+	AudioMode      string `json:"am,omitempty"` // negotiated primary mode: copy, transcode, or encode-all
 	SegmentStartMS int64  `json:"ss,omitempty"`
 	SegmentEndMS   int64  `json:"se,omitempty"`
 }
@@ -425,10 +429,17 @@ func isValidGrantClaims(c Claims) bool {
 	if c.SegmentEndMS > 0 && c.SegmentEndMS <= c.SegmentStartMS {
 		return false
 	}
-	if len(c.AllowedProfile) > 128 || strings.ContainsAny(c.AllowedProfile, "\x00\r\n/?#\\") {
+	for _, profile := range [...]string{c.AllowedProfile, c.AudioProfile} {
+		if len(profile) > 128 || strings.ContainsAny(profile, "\x00\r\n/?#\\") {
+			return false
+		}
+	}
+	switch c.AudioMode {
+	case "", "copy", "transcode", AudioModeEncodeAll:
+		return true
+	default:
 		return false
 	}
-	return true
 }
 
 func isCleanRequestPath(p string) bool {

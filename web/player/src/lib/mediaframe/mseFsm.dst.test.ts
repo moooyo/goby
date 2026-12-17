@@ -103,9 +103,9 @@ test('isolated unbuffered seek and buffered seek commit immediately (0ms); rapid
     buffered: true,
   });
   assert.equal(bufSeek.state.phase, 'ready');
-  assert.equal(bufSeek.state.seek.timerActive, false);
+  assert.equal(bufSeek.state.seek.pendingSec, null);
   assert.deepEqual(bufSeek.effects, [
-    { type: 'VERIFY_BUFFERED_SUPPLY', targetSec: 3.5, hadPendingAbort: false },
+    { type: 'VERIFY_BUFFERED_SUPPLY', targetSec: 3.5 },
   ]);
   state = bufSeek.state;
 
@@ -118,7 +118,6 @@ test('isolated unbuffered seek and buffered seek commit immediately (0ms); rapid
     debounceMs: MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
   });
   assert.equal(isoSeek.state.phase, 'seeking');
-  assert.equal(isoSeek.state.seek.timerActive, false);
   assert.equal(isoSeek.state.seek.pendingSec, null);
   assert.equal(isoSeek.state.epoch, 2);
   assert.deepEqual(
@@ -136,14 +135,12 @@ test('isolated unbuffered seek and buffered seek commit immediately (0ms); rapid
     debounceMs: 60,
   });
   assert.equal(rapid1.state.phase, 'seeking');
-  assert.equal(rapid1.state.seek.timerActive, true);
   assert.equal(rapid1.state.seek.pendingSec, 130);
-  assert.equal(rapid1.state.seek.burstCount, 1);
   assert.deepEqual(
     rapid1.effects.map((e) => e.type),
     ['ABORT_ACTIVE_PUMPS', 'SCHEDULE_SEEK_TIMER'],
   );
-  const timerEpoch1 = rapid1.state.epoch;
+  const firstIntentId = rapid1.state.seek.intentId;
 
   const rapid2 = step(rapid1.state, {
     type: 'SEEK_REQUESTED',
@@ -152,18 +149,16 @@ test('isolated unbuffered seek and buffered seek commit immediately (0ms); rapid
     buffered: false,
     debounceMs: 60,
   });
-  assert.equal(rapid2.state.seek.timerActive, true);
   assert.equal(rapid2.state.seek.pendingSec, 180);
-  assert.equal(rapid2.state.seek.burstCount, 2);
-  assert.deepEqual(
-    rapid2.effects.map((e) => e.type),
-    ['CLEAR_SEEK_TIMER', 'ABORT_ACTIVE_PUMPS', 'SCHEDULE_SEEK_TIMER'],
-  );
+  assert.ok(rapid2.state.seek.intentId > firstIntentId);
+  assert.equal(rapid2.state.tracks, rapid1.state.tracks);
+  assert.equal(rapid2.state.epoch, rapid1.state.epoch);
+  assert.deepEqual(rapid2.effects.map((e) => e.type), ['CLEAR_SEEK_TIMER', 'SCHEDULE_SEEK_TIMER']);
 
-  // Stale timer callback from rapid1 epoch is strictly ignored.
+  // A stale timer is ignored even though both intents share the same pump epochs.
   const staleTimer = step(rapid2.state, {
     type: 'SEEK_TIMER_FIRED',
-    epoch: timerEpoch1,
+    intentId: firstIntentId,
     nowMs: 1140,
   });
   assert.equal(staleTimer.state, rapid2.state);
@@ -172,13 +167,11 @@ test('isolated unbuffered seek and buffered seek commit immediately (0ms); rapid
   // Live timer fires and commits ONCE onto 180s.
   const committed = step(rapid2.state, {
     type: 'SEEK_TIMER_FIRED',
-    epoch: rapid2.state.epoch,
+    intentId: rapid2.state.seek.intentId,
     nowMs: 1170,
   });
   assert.equal(committed.state.phase, 'seeking');
-  assert.equal(committed.state.seek.timerActive, false);
   assert.equal(committed.state.seek.pendingSec, null);
-  assert.equal(committed.state.seek.burstCount, 0);
   const pumpEffects = committed.effects.filter((e) => e.type === 'START_TRACK_PUMP');
   assert.equal(pumpEffects.length, 2);
   for (const eff of pumpEffects) {
@@ -203,28 +196,29 @@ test('buffered seek during pending rapid burst cancels timer and stale timer aft
     nowMs: 1020,
     buffered: false,
   });
-  const pendingTimerEpoch = debounced.state.epoch;
-  assert.equal(debounced.state.seek.timerActive, true);
+  const pendingIntentId = debounced.state.seek.intentId;
+  assert.equal(debounced.state.seek.pendingSec, 260);
 
-  // Buffered seek cancels pending timer immediately and bumps epoch.
+  // Buffered seek cancels the pending intent without changing pump epochs.
   const bufCancel = step(debounced.state, {
     type: 'SEEK_REQUESTED',
     targetSec: 1.5,
     nowMs: 1040,
     buffered: true,
   });
-  assert.equal(bufCancel.state.seek.timerActive, false);
+  assert.equal(bufCancel.state.seek.pendingSec, null);
   assert.equal(bufCancel.state.phase, 'ready');
-  assert.ok(bufCancel.state.epoch > pendingTimerEpoch);
+  assert.ok(bufCancel.state.seek.intentId > pendingIntentId);
+  assert.equal(bufCancel.state.epoch, debounced.state.epoch);
   assert.deepEqual(bufCancel.effects, [
     { type: 'CLEAR_SEEK_TIMER' },
-    { type: 'VERIFY_BUFFERED_SUPPLY', targetSec: 1.5, hadPendingAbort: true },
+    { type: 'VERIFY_BUFFERED_SUPPLY', targetSec: 1.5 },
   ]);
 
   // Late timer callback from cancelled burst is ignored.
   const lateAfterCancel = step(bufCancel.state, {
     type: 'SEEK_TIMER_FIRED',
-    epoch: pendingTimerEpoch,
+    intentId: pendingIntentId,
   });
   assert.deepEqual(lateAfterCancel.effects, []);
 
@@ -243,13 +237,13 @@ test('buffered seek during pending rapid burst cancels timer and stale timer aft
   });
   const timerBuf = step(debounced2.state, {
     type: 'SEEK_TIMER_FIRED',
-    epoch: debounced2.state.epoch,
+    intentId: debounced2.state.seek.intentId,
     buffered: true,
     nowMs: 2090,
   });
   assert.equal(timerBuf.state.phase, 'ready');
   assert.deepEqual(timerBuf.effects, [
-    { type: 'VERIFY_BUFFERED_SUPPLY', targetSec: 340, hadPendingAbort: true },
+    { type: 'VERIFY_BUFFERED_SUPPLY', targetSec: 340 },
   ]);
 
   // Stale timer after DESTROY and FALLBACK_TRIGGERED produces zero effects.
@@ -267,11 +261,11 @@ test('buffered seek during pending rapid burst cancels timer and stale timer aft
       buffered: false,
     },
   );
-  const timerEpoch3 = debounced3.state.epoch;
+  const terminalIntentId = debounced3.state.seek.intentId;
   const destroyed = step(debounced3.state, { type: 'DESTROY' });
   assert.ok(destroyed.effects.some((e) => e.type === 'CLEAR_SEEK_TIMER'));
   assert.deepEqual(
-    step(destroyed.state, { type: 'SEEK_TIMER_FIRED', epoch: timerEpoch3 }).effects,
+    step(destroyed.state, { type: 'SEEK_TIMER_FIRED', intentId: terminalIntentId }).effects,
     [],
   );
 
@@ -281,7 +275,7 @@ test('buffered seek during pending rapid burst cancels timer and stale timer aft
   });
   assert.ok(fallback.effects.some((e) => e.type === 'CLEAR_SEEK_TIMER'));
   assert.deepEqual(
-    step(fallback.state, { type: 'SEEK_TIMER_FIRED', epoch: timerEpoch3 }).effects,
+    step(fallback.state, { type: 'SEEK_TIMER_FIRED', intentId: terminalIntentId }).effects,
     [],
   );
 });
@@ -410,7 +404,7 @@ test('seek racing with in-flight ABR video variant switch & audio track switch q
   sBurst = step(sBurst, { type: 'SWITCH_AUDIO_TRACK', audioTrackIdx: 4 }).state;
   const merged = step(sBurst, {
     type: 'SEEK_TIMER_FIRED',
-    epoch: sBurst.epoch,
+    intentId: sBurst.seek.intentId,
     nowMs: 5090,
   });
   assert.equal(merged.state.activeVideoVariantIdx, 2);
@@ -473,6 +467,33 @@ test('seek racing with in-flight ABR video variant switch & audio track switch q
   );
 });
 
+test('immediate seek cancels a queued timer without suppressing a later debounced seek', () => {
+  const first = step(bootDualTrack(), {
+    type: 'SEEK_REQUESTED', targetSec: 100, nowMs: 1000, buffered: false,
+  }).state;
+  const pending = step(first, {
+    type: 'SEEK_REQUESTED', targetSec: 140, nowMs: 1020, buffered: false,
+  }).state;
+  assert.equal(pending.seek.pendingSec, 140);
+
+  const immediate = step(pending, {
+    type: 'SEEK_REQUESTED', targetSec: 180, nowMs: 1040, buffered: false, debounceMs: 0,
+  });
+  assert.equal(immediate.effects[0]?.type, 'CLEAR_SEEK_TIMER');
+  assert.equal(immediate.state.seek.pendingSec, null);
+  const immediateReset = immediate.effects.find((effect) => effect.type === 'RESET_BUFFERS_AND_SEEK');
+  assert.equal(immediateReset?.targetSec, 180);
+
+  const later = step(immediate.state, {
+    type: 'SEEK_REQUESTED', targetSec: 200, nowMs: 1060, buffered: false,
+  }).state;
+  const stale = step(later, { type: 'SEEK_TIMER_FIRED', intentId: pending.seek.intentId });
+  assert.equal(stale.state, later);
+  const committed = step(later, { type: 'SEEK_TIMER_FIRED', intentId: later.seek.intentId });
+  const laterReset = committed.effects.find((effect) => effect.type === 'RESET_BUFFERS_AND_SEEK');
+  assert.equal(laterReset?.targetSec, 200);
+});
+
 test('forward eviction abort and single-track resume preserve sibling epoch and respect active seek debounce', () => {
   let state = bootDualTrack(0);
   const initialAudioEpoch = state.tracks.audio.epoch;
@@ -513,7 +534,7 @@ test('forward eviction abort and single-track resume preserve sibling epoch and 
     nowMs: 1020,
     buffered: false,
   }).state;
-  assert.equal(s.seek.timerActive, true);
+  assert.equal(s.seek.pendingSec, 140);
   const ignoredResume = step(s, {
     type: 'TRACK_RESUME',
     track: 'video',
@@ -524,7 +545,7 @@ test('forward eviction abort and single-track resume preserve sibling epoch and 
   assert.deepEqual(ignoredResume.effects, []);
 });
 
-test('forward quota eviction preserves the latest coalesced seek timer', () => {
+test('quota eviction fences only its track while the latest seek and queued switches survive', () => {
   const initial = step(bootDualTrack(), {
     type: 'SEEK_REQUESTED',
     targetSec: 180,
@@ -548,6 +569,16 @@ test('forward quota eviction preserves the latest coalesced seek timer', () => {
 
   // A queued append can hit quota even after the seek aborted both pumps.
   const evicted = step(latest.state, { type: 'TRACK_ABORT_FOR_EVICTION', track: 'video' });
+  assert.ok(evicted.state.tracks.video.epoch > latest.state.tracks.video.epoch);
+  assert.equal(evicted.state.tracks.audio, latest.state.tracks.audio);
+  assert.equal(evicted.state.seek, latest.state.seek);
+  const oldProgress = step(evicted.state, {
+    type: 'TRACK_PROGRESS',
+    track: 'video',
+    epoch: latest.state.tracks.video.epoch,
+    supplyCursorSec: 160,
+  });
+  assert.equal(oldProgress.state, evicted.state);
   const rewind = step(evicted.state, {
     type: 'TRACK_RESUME',
     track: 'video',
@@ -555,26 +586,31 @@ test('forward quota eviction preserves the latest coalesced seek timer', () => {
     mode: 'rewind',
   });
   assert.deepEqual(rewind.effects, []);
-  const stale = step(rewind.state, {
+  const videoSwitch = step(rewind.state, { type: 'SWITCH_VIDEO_VARIANT', variantIdx: 2 });
+  const audioSwitch = step(videoSwitch.state, { type: 'SWITCH_AUDIO_TRACK', audioTrackIdx: 3 });
+  assert.deepEqual([...videoSwitch.effects, ...audioSwitch.effects], []);
+  const stale = step(audioSwitch.state, {
     type: 'SEEK_TIMER_FIRED',
-    epoch: intermediate.state.epoch,
+    intentId: intermediate.state.seek.intentId,
     nowMs: 1080,
   });
+  assert.equal(stale.state, audioSwitch.state);
   assert.deepEqual(stale.effects, []);
 
   const committed = step(stale.state, {
     type: 'SEEK_TIMER_FIRED',
-    epoch: timer.epoch,
+    intentId: timer.intentId,
     nowMs: 1100,
   });
-  assert.equal(committed.state.seek.timerActive, false);
+  assert.equal(committed.state.seek.pendingSec, null);
   const reset = committed.effects.find((effect) => effect.type === 'RESET_BUFFERS_AND_SEEK');
   assert.equal(reset?.targetSec, 100);
+  assert.equal(reset?.intentId, timer.intentId);
   const pumps = committed.effects.filter((effect) => effect.type === 'START_TRACK_PUMP');
-  assert.deepEqual(pumps.map(({ track, startSec }) => [track, startSec]), [
-    ['video', 100],
-    ['audio', 100],
-  ]);
+  assert.deepEqual(
+    pumps.map(({ track, startSec, variantIdx, audioTrackIdx }) => [track, startSec, variantIdx ?? audioTrackIdx]),
+    [['video', 100, 2], ['audio', 100, 3]],
+  );
 });
 
 test('late TRACK_EOS, TRACK_ERROR, TRACK_PROGRESS, and TRACK_INIT_APPENDED from superseded epochs are strictly ignored', () => {
@@ -746,7 +782,7 @@ test('error routing distinguishes fallback vs fatal error and terminal fallback/
     { type: 'PLAYING' },
     { type: 'SEEK_REQUESTED', targetSec: 10, nowMs: 5000, buffered: false },
     { type: 'SEEK_REQUESTED', targetSec: 2, nowMs: 5050, buffered: true },
-    { type: 'SEEK_TIMER_FIRED', epoch: fbRes.state.epoch, nowMs: 5110 },
+    { type: 'SEEK_TIMER_FIRED', intentId: fbRes.state.seek.intentId, nowMs: 5110 },
     { type: 'SWITCH_VIDEO_VARIANT', variantIdx: 1, currentTimeSec: 10 },
     { type: 'SWITCH_AUDIO_TRACK', audioTrackIdx: 2, currentTimeSec: 10 },
     { type: 'TRACK_INIT_APPENDED', track: 'video', epoch: fbRes.state.epoch },
@@ -838,8 +874,8 @@ test('DST seeded simulation: 60 seeds x 300 randomized interleaved events (18,00
     let teardownCount = 0;
     let fallbackNotifyCount = 0;
     let errorNotifyCount = 0;
-    let scheduledTimerEpoch: number | null = null;
-    const staleTimerEpochs: number[] = [];
+    let scheduledIntentId: number | null = null;
+    const staleIntentIds: number[] = [];
 
     for (let stepIdx = 0; stepIdx < STEPS_PER_SEED; stepIdx += 1) {
       clockMs += randInt(rng, 5, 240);
@@ -880,16 +916,16 @@ test('DST seeded simulation: 60 seeds x 300 randomized interleaved events (18,00
             debounceMs: pick(rng, [0, 30, 60]),
           };
         } else if (roll < 0.41) {
-          const activeTimerEpoch: number | null = scheduledTimerEpoch;
-          const useLiveTimer = activeTimerEpoch !== null && rng() < 0.75;
-          const timerEpoch: number = useLiveTimer
-            ? activeTimerEpoch
-            : staleTimerEpochs.length > 0
-              ? pick(rng, staleTimerEpochs)
-              : chosenEpoch;
+          const activeIntentId: number | null = scheduledIntentId;
+          const useLiveTimer = activeIntentId !== null && rng() < 0.75;
+          const intentId: number = useLiveTimer
+            ? activeIntentId
+            : staleIntentIds.length > 0
+              ? pick(rng, staleIntentIds)
+              : state.seek.intentId + 1;
           event = {
             type: 'SEEK_TIMER_FIRED',
-            epoch: timerEpoch,
+            intentId,
             buffered: rng() < 0.2,
             nowMs: clockMs,
           };
@@ -973,7 +1009,10 @@ test('DST seeded simulation: 60 seeds x 300 randomized interleaved events (18,00
       // 1. State invariants always hold.
       assertMseFsmInvariants(nextState);
 
-      // 2. Monotonic epochs.
+      // 2. Only a user seek changes the intent ID; track epochs advance separately.
+      const acceptedSeek = event.type === 'SEEK_REQUESTED' &&
+        prevState.phase !== 'idle' && prevState.phase !== 'opening' && !isTerminalPhase(prevState.phase);
+      assert.equal(nextState.seek.intentId, prevState.seek.intentId + Number(acceptedSeek));
       assert.ok(nextState.epoch >= prevState.epoch);
       assert.ok(nextState.tracks.video.epoch >= prevState.tracks.video.epoch);
       assert.ok(nextState.tracks.audio.epoch >= prevState.tracks.audio.epoch);
@@ -1003,22 +1042,22 @@ test('DST seeded simulation: 60 seeds x 300 randomized interleaved events (18,00
             break;
 
           case 'CLEAR_SEEK_TIMER':
-            if (scheduledTimerEpoch !== null) {
-              staleTimerEpochs.push(scheduledTimerEpoch);
-              scheduledTimerEpoch = null;
+            if (scheduledIntentId !== null) {
+              staleIntentIds.push(scheduledIntentId);
+              scheduledIntentId = null;
             }
             break;
 
           case 'SCHEDULE_SEEK_TIMER':
-            assert.equal(nextState.seek.timerActive, true);
-            assert.equal(eff.epoch, nextState.epoch);
-            scheduledTimerEpoch = eff.epoch;
+            assert.notEqual(nextState.seek.pendingSec, null);
+            assert.equal(eff.intentId, nextState.seek.intentId);
+            scheduledIntentId = eff.intentId;
             break;
 
           case 'RESET_BUFFERS_AND_SEEK':
             totalSeekCommits += 1;
-            scheduledTimerEpoch = null;
-            assert.equal(eff.epoch, nextState.epoch);
+            scheduledIntentId = null;
+            assert.equal(eff.intentId, nextState.seek.intentId);
             break;
 
           case 'START_TRACK_PUMP':
@@ -1079,8 +1118,8 @@ test('DST seeded simulation: 60 seeds x 300 randomized interleaved events (18,00
       if (nextState.phase === 'destroyed' && prevState.phase !== 'destroyed') {
         totalDestroys += 1;
       }
-      if (!nextState.seek.timerActive) {
-        scheduledTimerEpoch = null;
+      if (nextState.seek.pendingSec === null) {
+        scheduledIntentId = null;
       }
 
       state = nextState;

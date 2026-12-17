@@ -15,7 +15,7 @@ import (
 const (
 	// DefaultGridDurationMS is the default deterministic fixed-grid segment
 	// length in milliseconds for Tier 3 windowed transcodes (4.0s).
-	DefaultGridDurationMS int64 = 4_000
+	DefaultGridDurationMS = cmaf.DefaultSegmentDurationMS
 
 	// DefaultAudioGroupID is the HLS EXT-X-MEDIA GROUP-ID for demuxed audio renditions.
 	DefaultAudioGroupID = "audio"
@@ -35,13 +35,6 @@ const (
 
 	// MaxManifestSegments bounds the maximum number of media segments per VOD playlist.
 	MaxManifestSegments = 16_384
-
-	// MinFixedGridTailMS is the minimum standalone duration of a trailing fixed-grid
-	// segment when at least one preceding segment exists. Sub-250ms container tails
-	// (common when AAC priming padding extends container duration slightly past the
-	// last video frame) are folded into the final segment so video-only playlists
-	// never advertise an empty frameless trailing segment.
-	MinFixedGridTailMS int64 = 250
 )
 
 var (
@@ -279,49 +272,6 @@ type FixedGridPlaylistSpec struct {
 	Discontinuity     bool
 }
 
-// FixedGridCount returns the number of addressable slots without allocating a playlist.
-func FixedGridCount(durationMS, gridMS int64) int64 {
-	if durationMS <= 0 {
-		return 0
-	}
-	if gridMS <= 0 {
-		gridMS = DefaultGridDurationMS
-	}
-	full, tail := durationMS/gridMS, durationMS%gridMS
-	if full == 0 {
-		return 1
-	}
-	if tail >= MinFixedGridTailMS {
-		return full + 1
-	}
-	return full
-}
-
-// FixedGridSegments computes deterministic fixed-grid cmaf.SegmentSpec entries covering
-// [0, durationMS) with grid size gridMS (defaulting to DefaultGridDurationMS).
-func FixedGridSegments(durationMS, gridMS int64) ([]cmaf.SegmentSpec, error) {
-	if durationMS <= 0 {
-		return nil, ErrInvalidManifest
-	}
-	if gridMS <= 0 {
-		gridMS = DefaultGridDurationMS
-	}
-	count := FixedGridCount(durationMS, gridMS)
-	if count <= 0 || count > MaxManifestSegments {
-		return nil, ErrManifestLimit
-	}
-	segs := make([]cmaf.SegmentSpec, count)
-	for i := int64(0); i < count; i++ {
-		start := i * gridMS
-		end := min(start+gridMS, durationMS)
-		if i == count-1 {
-			end = durationMS
-		}
-		segs[i] = cmaf.SegmentSpec{StartMS: start, EndMS: end}
-	}
-	return segs, nil
-}
-
 // BuildFixedGridPlaylist generates a complete HLS v7 CMAF VOD media playlist
 // deterministically from spec.DurationMS on a fixed grid (default 4,000 ms) in
 // 0ms without probing keyframes or spawning FFmpeg.
@@ -333,9 +283,13 @@ func BuildFixedGridPlaylist(spec FixedGridPlaylistSpec) ([]byte, error) {
 		return nil, ErrInvalidManifest
 	}
 
-	segments, err := FixedGridSegments(spec.DurationMS, spec.GridMS)
-	if err != nil {
-		return nil, err
+	schedule := cmaf.NewFixedGridSchedule(spec.DurationMS, spec.GridMS)
+	if schedule.Count() > MaxManifestSegments {
+		return nil, ErrManifestLimit
+	}
+	segments := make([]cmaf.SegmentSpec, schedule.Count())
+	for i := range segments {
+		segments[i], _ = schedule.SegmentAt(int64(i))
 	}
 
 	return writeVODMediaPlaylist(vodMediaPlaylistConfig{

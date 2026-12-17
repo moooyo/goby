@@ -45,9 +45,23 @@ func RemuxTrackBase(assetID int64, track string) string {
 	return fmt.Sprintf("/media/v1/assets/%d/remux/%s", assetID, track)
 }
 
-// HybridAudioBase returns "/media/v1/assets/{assetID}/hybrid/{profile}/audio/{track}".
-func HybridAudioBase(assetID int64, profile, track string) string {
-	return fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/audio/%s", assetID, url.PathEscape(profile), track)
+// AudioTrackBase is the media route shared by both manifest projections.
+func AudioTrackBase(assetID int64, spec playback.AudioTrackSpec) string {
+	return AssetPrefix(assetID) + audioTrackSubpath(spec)
+}
+
+func audioTrackSubpath(spec playback.AudioTrackSpec) string {
+	track := "audio"
+	if spec.Index >= 0 {
+		track = fmt.Sprintf("audio-%d", spec.Index)
+	}
+	if spec.WasmRaw {
+		return "remux/raw-" + track
+	}
+	if spec.Tier == playback.TierCMAFRemux {
+		return "remux/" + track
+	}
+	return "hybrid/" + url.PathEscape(spec.ProfileHash) + "/audio/" + track
 }
 
 // TranscodeProfileBase returns "/media/v1/assets/{assetID}/transcode/{profile}".

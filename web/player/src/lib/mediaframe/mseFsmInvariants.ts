@@ -66,37 +66,26 @@ export function assertMseFsmInvariants(state: MseFsmState): void {
     }
   }
 
-  // Seek timer invariants.
+  // A queued user intent owns the timer irrespective of track epochs.
   invariant(
-    state.seek.timerActive === (state.seek.pendingSec !== null),
-    `seek.timerActive (${state.seek.timerActive}) must match pendingSec !== null (${state.seek.pendingSec})`,
+    Number.isInteger(state.seek.intentId) && state.seek.intentId >= 0,
+    `seek.intentId must be a non-negative integer, got ${state.seek.intentId}`,
   );
-  if (state.seek.timerActive) {
+  if (state.seek.pendingSec !== null) {
     invariant(
-      state.phase === 'seeking',
-      `seek.timerActive requires phase='seeking', got '${state.phase}'`,
+      state.phase === 'seeking' && state.seek.intentId > 0,
+      `pending seek must have an intent and phase='seeking', got '${state.phase}'`,
     );
     invariant(
-      state.seek.pendingSec !== null &&
-        Number.isFinite(state.seek.pendingSec) &&
-        state.seek.pendingSec >= 0,
-      'seek.pendingSec must be finite >= 0 when timerActive',
-    );
-    invariant(
-      Number.isInteger(state.seek.burstCount) && state.seek.burstCount >= 1,
-      `seek.burstCount must be >= 1 when timerActive, got ${state.seek.burstCount}`,
+      Number.isFinite(state.seek.pendingSec) && state.seek.pendingSec >= 0,
+      'pending seek target must be finite and >= 0',
     );
     for (const kind of getEnabledTrackKinds(state.tracks)) {
       invariant(
         state.tracks[kind].phase === 'idle',
-        `enabled ${kind} track must be 'idle' while seek debounce timer is active, got '${state.tracks[kind].phase}'`,
+        `enabled ${kind} track must be 'idle' during seek debounce, got '${state.tracks[kind].phase}'`,
       );
     }
-  } else {
-    invariant(
-      state.seek.burstCount === 0,
-      `seek.burstCount must be 0 when timerActive is false, got ${state.seek.burstCount}`,
-    );
   }
 
   // Pending switch invariants.
