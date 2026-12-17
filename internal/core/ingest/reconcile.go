@@ -37,7 +37,7 @@ func (s *Scanner) reconcileBatch(ctx context.Context, plan reconcilePlan) error 
 	// 1. Bounded (size, partial_fingerprint) move/rename relocation.
 	if !plan.libraryWasEmpty && len(changedTasks) > 0 {
 		var err error
-		changedTasks, err = s.relocateBatchAssets(ctx, plan, changedTasks)
+		changedTasks, err = s.relocateBatchAssets(ctx, &plan)
 		if err != nil {
 			return err
 		}
@@ -64,7 +64,7 @@ func (s *Scanner) reconcileBatch(ctx context.Context, plan reconcilePlan) error 
 		}
 	}
 
-	// 4. Sidecar change detection for unchanged media files in this batch.
+	// 4. Refresh sidecars for unchanged and relocated media in this batch.
 	if s.queue != nil && len(plan.unchanged) > 0 {
 		if err := s.reconcileUnchangedSidecars(ctx, plan); err != nil {
 			return err
@@ -74,11 +74,8 @@ func (s *Scanner) reconcileBatch(ctx context.Context, plan reconcilePlan) error 
 	return nil
 }
 
-func (s *Scanner) relocateBatchAssets(
-	ctx context.Context,
-	plan reconcilePlan,
-	changedTasks []probeTask,
-) ([]probeTask, error) {
+func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) ([]probeTask, error) {
+	changedTasks := plan.changedTasks
 	var candTaskIndices []int
 	for i, task := range changedTasks {
 		if !task.existsAtPath {
@@ -188,6 +185,7 @@ func (s *Scanner) relocateBatchAssets(
 	}
 
 	var relocations []RelocateRequest
+	var moved []ExistingAsset
 	remainingTasks := changedTasks[:0]
 	for idx, task := range changedTasks {
 		if pos, isCand := candPosByTask[idx]; isCand {
@@ -240,6 +238,11 @@ func (s *Scanner) relocateBatchAssets(
 						ETag:       task.entry.ETag,
 						SourceKey:  taskParsed.CanonicalKey,
 					})
+					if s.queue != nil {
+						cand.RelPath = task.relPath
+						cand.MtimeNS = task.entry.MtimeNS
+						moved = append(moved, cand)
+					}
 					continue
 				}
 			}
@@ -260,6 +263,8 @@ func (s *Scanner) relocateBatchAssets(
 			plan.touchedItemIDs.add(rec.ItemID)
 			plan.seenIDs.Add(rec.AssetID)
 		}
+		// The media bytes and revision are unchanged, but the sidecar paths are not.
+		plan.unchanged = append(plan.unchanged, moved...)
 	}
 	return changedTasks, nil
 }

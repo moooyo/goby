@@ -62,9 +62,9 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 	}
 
 	var (
-		dirPrefixes         []string
-		rootMediaEntries    []storage.FileEntry
-		refreshRootSidecars bool
+		dirPrefixes     []string
+		rootMediaPaths  []string
+		rootSidecarSeen bool
 	)
 	for _, p := range changedPaths {
 		if err := ctx.Err(); err != nil {
@@ -89,10 +89,9 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 		}
 		switch classifyCleanPath(p) {
 		case scanFileMedia:
-			entry.RelPath = p
-			rootMediaEntries = append(rootMediaEntries, entry)
+			rootMediaPaths = append(rootMediaPaths, p)
 		case scanFileSubtitle, scanFileMetadata, scanFileArtwork:
-			refreshRootSidecars = true
+			rootSidecarSeen = true
 		}
 	}
 
@@ -125,18 +124,16 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 
 	for p := range deletedSet {
 		if cleanDir(p) == "." && IsSidecarFile(p) {
-			refreshRootSidecars = true
+			rootSidecarSeen = true
 			break
 		}
 	}
-	// Use the current sibling files for a root sidecar notice, including
-	// deletions. The listing, not the notification, determines the snapshot.
-	if refreshRootSidecars {
-		if err := s.reconcileRootDeltaDirectory(ctx, target, relocatedOld, &stats, &touchedItemIDs); err != nil {
-			return stats, err
+	// Root file notices need a sibling snapshot, not a recursive walk.
+	if rootSidecarSeen || len(rootMediaPaths) > 0 {
+		if rootSidecarSeen {
+			rootMediaPaths = nil // A sidecar can affect multiple sibling assets.
 		}
-	} else if len(rootMediaEntries) > 0 {
-		if err := s.reconcileRootDeltaMedia(ctx, target, rootMediaEntries, relocatedOld, &stats, &touchedItemIDs); err != nil {
+		if err := s.reconcileRootDeltaDirectory(ctx, target, rootMediaPaths, relocatedOld, &stats, &touchedItemIDs); err != nil {
 			return stats, err
 		}
 	}
@@ -228,7 +225,7 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 	return stats, nil
 }
 
-func (s *Scanner) reconcileRootDeltaDirectory(ctx context.Context, target DeltaTarget, relocatedOld map[string]struct{}, stats *ScanStats, touched *touchedItemSet) error {
+func (s *Scanner) reconcileRootDeltaDirectory(ctx context.Context, target DeltaTarget, mediaPaths []string, relocatedOld map[string]struct{}, stats *ScanStats, touched *touchedItemSet) error {
 	reader, ok := target.Backend.(storage.DirReader)
 	if !ok {
 		return errors.New("ingest: storage cannot list root directory for sidecar reconciliation")
@@ -236,6 +233,12 @@ func (s *Scanner) reconcileRootDeltaDirectory(ctx context.Context, target DeltaT
 	entries, err := reader.ReadDir(ctx, "")
 	if err != nil {
 		return fmt.Errorf("ingest: list root sidecars for library %d: %w", target.LibraryID, err)
+	}
+	if len(mediaPaths) > 0 {
+		entries = slices.DeleteFunc(entries, func(entry storage.FileEntry) bool {
+			_, selected := slices.BinarySearch(mediaPaths, entry.RelPath)
+			return !selected && IsMediaFile(entry.RelPath)
+		})
 	}
 	state := treeScanState{
 		scanner:         s,
@@ -249,60 +252,6 @@ func (s *Scanner) reconcileRootDeltaDirectory(ctx context.Context, target DeltaT
 		return err
 	}
 	return state.flushPending(ctx)
-}
-
-func (s *Scanner) reconcileRootDeltaMedia(
-	ctx context.Context,
-	target DeltaTarget,
-	rootMediaEntries []storage.FileEntry,
-	relocatedOld map[string]struct{},
-	stats *ScanStats,
-	touchedItemIDs *touchedItemSet,
-) error {
-	var changedTasks []probeTask
-	for _, entry := range rootMediaEntries {
-		rel := entry.RelPath
-		stats.FilesVisited++
-		prev, hasPrev, err := s.loadSingleExistingAsset(ctx, target.LibraryID, rel)
-		if err != nil {
-			return fmt.Errorf("ingest: load existing asset %q for library %d: %w", rel, target.LibraryID, err)
-		}
-		if hasPrev && isUnchangedMedia(prev, entry, s.cfg.MtimeTolerance) {
-			stats.UnchangedSkipped++
-			continue
-		}
-		nextRev := int32(1)
-		if hasPrev && prev.MediaRevision >= 1 {
-			nextRev = prev.MediaRevision + 1
-		}
-		changedTasks = append(changedTasks, probeTask{
-			entry:        entry,
-			relPath:      rel,
-			nextRevision: nextRev,
-			existsAtPath: hasPrev,
-			existing:     prev,
-		})
-	}
-
-	lt := LibraryTarget{
-		LibraryID: target.LibraryID,
-		Kind:      target.Kind,
-		Backend:   target.Backend,
-	}
-	if err := s.reconcileBatch(ctx, reconcilePlan{
-		target:          lt,
-		changedTasks:    changedTasks,
-		enqueuedParents: make(map[string]struct{}),
-		relocatedOld:    relocatedOld,
-		stats:           stats,
-		touchedItemIDs:  touchedItemIDs,
-	}); err != nil {
-		return err
-	}
-	if len(changedTasks) > 0 {
-		stats.Partitions++
-	}
-	return nil
 }
 
 func (s *Scanner) loadSingleExistingAsset(ctx context.Context, libraryID int64, relPath string) (ExistingAsset, bool, error) {

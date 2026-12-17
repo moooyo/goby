@@ -233,6 +233,7 @@ func TestPG17SidecarReconciliationPreservesManualSubtitles(t *testing.T) {
 	}
 
 	const rel, sub = "Film (2024).mkv", "Film (2024).en.default.srt"
+	const mediaBytes = "synthetic media"
 	mem := storage.NewMemoryBackend()
 	defer mem.Close()
 	put := func(path, contents string, mtime int64) {
@@ -241,7 +242,7 @@ func TestPG17SidecarReconciliationPreservesManualSubtitles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	put(rel, "synthetic media", 1)
+	put(rel, mediaBytes, 1)
 	put(sub, "1\n00:00:01,000 --> 00:00:02,000\nFirst\n", 1)
 	target := ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: mem}
 	q := jobs.NewPGQueue(pool)
@@ -253,13 +254,15 @@ func TestPG17SidecarReconciliationPreservesManualSubtitles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	deltaScan := func(changed, deleted []string) {
+	deltaScan := func(changed, deleted []string) ingest.ScanStats {
 		t.Helper()
-		if _, err := scanner.ScanDelta(ctx, ingest.DeltaTarget{
+		stats, err := scanner.ScanDelta(ctx, ingest.DeltaTarget{
 			LibraryID: libID, Kind: target.Kind, Backend: mem, ChangedPaths: changed, DeletedPaths: deleted,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
+		return stats
 	}
 	fullScan()
 	var assetID int64
@@ -362,18 +365,55 @@ func TestPG17SidecarReconciliationPreservesManualSubtitles(t *testing.T) {
 	put(nfo, "<movie><title>Film</title></movie>", 2)
 	deltaScan([]string{nfo}, nil)
 	drain(jobs.KindSubtitleExtract, 1)
-	if _, _, key := readStreams(1, 1); key == oldKey {
+	_, _, rootKey := readStreams(1, 1)
+	if rootKey == oldKey {
 		t.Fatal("changed sidecar was not published")
+	}
+
+	move := func(from, to string, mtime int64) {
+		t.Helper()
+		if err := mem.Delete(from); err != nil {
+			t.Fatal(err)
+		}
+		put(to, mediaBytes, mtime)
+		stats := deltaScan([]string{to}, []string{from})
+		if stats.Relocated != 1 || stats.Upserted != 0 || stats.MarkedMissing != 0 {
+			t.Fatalf("expected an in-place move: %+v", stats)
+		}
+		var path string
+		var movedRev int32
+		if err := pool.QueryRow(ctx, `SELECT rel_path, media_revision FROM media_assets WHERE id = $1`, assetID).Scan(&path, &movedRev); err != nil {
+			t.Fatal(err)
+		}
+		if path != to || movedRev != rev {
+			t.Fatalf("move changed identity: path=%q revision=%d, want %q at revision %d", path, movedRev, to, rev)
+		}
+	}
+	// Only notify media paths. Old sidecars must go away in the new directory,
+	// and the root media notice must discover them again when it moves back.
+	const archive = "Archive/Film (2024).mkv"
+	move(rel, archive, 3)
+	drain(jobs.KindSubtitleExtract, 2)
+	readStreams(0, 1)
+	const unrelated = "Unnotified (2024).mkv"
+	put(unrelated, "not part of the move", 4)
+	move(archive, rel, 4)
+	drain(jobs.KindSubtitleExtract, 3)
+	if _, _, key := readStreams(1, 1); key != rootKey {
+		t.Fatal("move back did not discover the root sidecar")
+	}
+	if err := mem.Delete(unrelated); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := mem.Delete(sub); err != nil {
 		t.Fatal(err)
 	}
 	deltaScan(nil, []string{sub})
-	drain(jobs.KindSubtitleExtract, 2)
+	drain(jobs.KindSubtitleExtract, 4)
 	readStreams(0, 1)
 
-	put(rel, "replaced media", 3)
+	put(rel, "replaced media", 5)
 	fullScan()
 	newRev, digest, _ := readStreams(0, 0)
 	if newRev != rev+1 {
