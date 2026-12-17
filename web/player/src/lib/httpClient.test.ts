@@ -73,16 +73,17 @@ test('HttpClient injects Bearer token, skips auth on anonymous requests, and tri
     'https://goby.example/api/v1/events?access_token=tok-abc',
   );
 
-  // Anonymous request does not send Authorization header.
+  // Anonymous GET request does not send Authorization or X-Goby-CSRF header.
   const pub = await client.requestJson<{ ok: boolean }>('GET', '/api/v1/public', undefined, {
     anonymous: true,
   });
   assert.equal(pub.ok, true);
   assert.equal((calls[0].init?.headers as Record<string, string>).Authorization, undefined);
+  assert.equal((calls[0].init?.headers as Record<string, string>)['X-Goby-CSRF'], undefined);
   assert.equal(calls[0].init?.credentials, 'omit');
   assert.equal(calls[0].init?.cache, 'no-store');
 
-  // Authenticated JSON request sends Bearer token and forwards AbortSignal.
+  // Authenticated JSON POST sends Bearer token, X-Goby-CSRF: 1, and forwards AbortSignal.
   const controller = new AbortController();
   const data = await client.requestJson<{ value: number }>(
     'POST',
@@ -96,12 +97,16 @@ test('HttpClient injects Bearer token, skips auth on anonymous requests, and tri
     (calls[1].init?.headers as Record<string, string>)['Content-Type'],
     'application/json',
   );
+  assert.equal((calls[1].init?.headers as Record<string, string>)['X-Goby-CSRF'], '1');
   assert.equal(calls[1].init?.signal, controller.signal);
 
-  // 204 returns undefined, text and blob helpers decode cleanly.
+  // 204 returns undefined, text and blob helpers decode cleanly; DELETE/POST include X-Goby-CSRF: 1.
   assert.equal(await client.requestJson<void>('DELETE', '/api/v1/empty'), undefined);
+  assert.equal((calls[2].init?.headers as Record<string, string>)['X-Goby-CSRF'], '1');
   await client.requestVoid('POST', '/api/v1/empty', { done: true });
+  assert.equal((calls[3].init?.headers as Record<string, string>)['X-Goby-CSRF'], '1');
   assert.equal(await client.requestText('GET', '/api/v1/text'), 'hello text');
+  assert.equal((calls[4].init?.headers as Record<string, string>)['X-Goby-CSRF'], undefined);
   const blob = await client.requestBlob('GET', '/api/v1/blob');
   assert.equal(blob.size, 3);
 
@@ -124,7 +129,7 @@ test('HttpClient injects Bearer token, skips auth on anonymous requests, and tri
   );
   assert.equal(unauthorizedCalls, 1);
 
-  // Keepalive fire-and-forget posts with keepalive=true when token is present.
+  // Keepalive fire-and-forget posts with keepalive=true and X-Goby-CSRF: 1 when token is present.
   client.sendJsonKeepalive('/api/v1/playback/progress', { position_ms: 1234 });
   const keepaliveCall = calls[calls.length - 1];
   assert.equal(keepaliveCall.url, 'https://goby.example/api/v1/playback/progress');
@@ -133,6 +138,7 @@ test('HttpClient injects Bearer token, skips auth on anonymous requests, and tri
     (keepaliveCall.init?.headers as Record<string, string>).Authorization,
     'Bearer tok-abc',
   );
+  assert.equal((keepaliveCall.init?.headers as Record<string, string>)['X-Goby-CSRF'], '1');
 
   // Blank token clears session.
   client.setToken('   ');
@@ -273,4 +279,40 @@ test('HttpClient defaults to same-origin credentials and omits SSE access_token 
   );
   assert.equal(unauthCalls, 0);
   assert.equal(inits[0]?.credentials, 'same-origin');
+  assert.equal((inits[0]?.headers as Record<string, string>)['X-Goby-CSRF'], undefined);
+
+  // Cookie-authenticated sendJsonKeepalive attaches X-Goby-CSRF: 1 without Authorization.
+  client.sendJsonKeepalive('/api/v1/playback/progress', { position_ms: 999 });
+  const cookieKeepalive = inits[inits.length - 1];
+  assert.equal(cookieKeepalive?.credentials, 'same-origin');
+  assert.equal(cookieKeepalive?.keepalive, true);
+  assert.equal((cookieKeepalive?.headers as Record<string, string>).Authorization, undefined);
+  assert.equal((cookieKeepalive?.headers as Record<string, string>)['X-Goby-CSRF'], '1');
+});
+
+test('HttpClient attaches X-Goby-CSRF: 1 on unsafe methods only', async () => {
+  const seen: Array<{ method: string; csrf: string | undefined }> = [];
+  const client = new HttpClient({
+    fetchImpl: async (_input, init) => {
+      seen.push({
+        method: init?.method ?? '',
+        csrf: (init?.headers as Record<string, string> | undefined)?.['X-Goby-CSRF'],
+      });
+      return new Response(null, { status: 204 });
+    },
+  });
+
+  for (const method of ['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE']) {
+    await client.requestRaw(method, '/api/v1/ping');
+  }
+
+  assert.deepEqual(seen, [
+    { method: 'GET', csrf: undefined },
+    { method: 'HEAD', csrf: undefined },
+    { method: 'OPTIONS', csrf: undefined },
+    { method: 'POST', csrf: '1' },
+    { method: 'PUT', csrf: '1' },
+    { method: 'PATCH', csrf: '1' },
+    { method: 'DELETE', csrf: '1' },
+  ]);
 });

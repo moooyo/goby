@@ -1724,9 +1724,22 @@ func TestSessionCookieAuthLoginMeEventsAndLogout(t *testing.T) {
 		t.Fatalf("Bearer precedence resolved user=%q, want bob", precResp.User.Username)
 	}
 
-	// 5. Logout with cookie clears goby_session cookie and revokes the session.
-	logoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	// 5. Cross-origin cookie POST logout is rejected with 403 csrf_rejected.
+	csrfLogoutReq := httptest.NewRequest(http.MethodPost, "https://goby.example.com/api/v1/auth/logout", nil)
+	csrfLogoutReq.AddCookie(sessionCookie)
+	csrfLogoutReq.Header.Set("Sec-Fetch-Site", "same-site")
+	csrfLogoutReq.Header.Set("Origin", "https://other.example.com")
+	csrfLogoutRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(csrfLogoutRec, csrfLogoutReq)
+	if csrfLogoutRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin cookie logout status=%d, want 403 (body=%s)", csrfLogoutRec.Code, csrfLogoutRec.Body.String())
+	}
+
+	// 6. Same-origin logout with cookie clears goby_session cookie and revokes the session.
+	logoutReq := httptest.NewRequest(http.MethodPost, "https://goby.example.com/api/v1/auth/logout", nil)
 	logoutReq.AddCookie(sessionCookie)
+	logoutReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	logoutReq.Header.Set("Origin", "https://goby.example.com")
 	logoutRec := httptest.NewRecorder()
 	env.mux.ServeHTTP(logoutRec, logoutReq)
 	if logoutRec.Code != http.StatusNoContent {

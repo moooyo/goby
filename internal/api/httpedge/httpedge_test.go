@@ -1,6 +1,9 @@
 package httpedge
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/httputil"
 )
 
 func TestExtractBearerToken(t *testing.T) {
@@ -205,24 +209,24 @@ func TestDeclarativeAuditedAndErrorMapper(t *testing.T) {
 func TestSessionCookieHelpersAndPrecedence(t *testing.T) {
 	// 1. Token resolution precedence: Bearer > goby_session cookie > query param.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/events?access_token=q-tok", nil)
-	if tok, ok := resolveSessionToken(req, "access_token"); !ok || tok != "q-tok" {
-		t.Fatalf("query fallback = (%q, %v), want (q-tok, true)", tok, ok)
+	if tok, fromCookie := resolveSessionToken(req, "access_token"); tok != "q-tok" || fromCookie {
+		t.Fatalf("query fallback = (%q, %v), want (q-tok, false)", tok, fromCookie)
 	}
-	if tok, ok := resolveSessionToken(req, ""); ok || tok != "" {
-		t.Fatalf("no query param allowed = (%q, %v), want (\"\", false)", tok, ok)
+	if tok, fromCookie := resolveSessionToken(req, ""); tok != "" || fromCookie {
+		t.Fatalf("no query param allowed = (%q, %v), want (\"\", false)", tok, fromCookie)
 	}
 
 	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "  cookie-tok  "})
-	if tok, ok := resolveSessionToken(req, "access_token"); !ok || tok != "cookie-tok" {
-		t.Fatalf("cookie over query = (%q, %v), want (cookie-tok, true)", tok, ok)
+	if tok, fromCookie := resolveSessionToken(req, "access_token"); tok != "cookie-tok" || !fromCookie {
+		t.Fatalf("cookie over query = (%q, %v), want (cookie-tok, true)", tok, fromCookie)
 	}
-	if tok, ok := resolveSessionToken(req, ""); !ok || tok != "cookie-tok" {
-		t.Fatalf("cookie without query = (%q, %v), want (cookie-tok, true)", tok, ok)
+	if tok, fromCookie := resolveSessionToken(req, ""); tok != "cookie-tok" || !fromCookie {
+		t.Fatalf("cookie without query = (%q, %v), want (cookie-tok, true)", tok, fromCookie)
 	}
 
 	req.Header.Set("Authorization", "Bearer bearer-tok")
-	if tok, ok := resolveSessionToken(req, "access_token"); !ok || tok != "bearer-tok" {
-		t.Fatalf("bearer over cookie = (%q, %v), want (bearer-tok, true)", tok, ok)
+	if tok, fromCookie := resolveSessionToken(req, "access_token"); tok != "bearer-tok" || fromCookie {
+		t.Fatalf("bearer over cookie = (%q, %v), want (bearer-tok, false)", tok, fromCookie)
 	}
 
 	// Blank cookie value is ignored.
@@ -264,5 +268,367 @@ func TestSessionCookieHelpersAndPrecedence(t *testing.T) {
 	cleared := recClear.Result().Cookies()
 	if len(cleared) != 1 || cleared[0].Name != SessionCookieName || cleared[0].MaxAge >= 0 || !cleared[0].HttpOnly || cleared[0].SameSite != http.SameSiteLaxMode || !cleared[0].Secure {
 		t.Fatalf("unexpected cleared cookie: %+v", cleared)
+	}
+}
+
+type stubIdentityRepo struct {
+	identity.Repository
+	tokenHash [32]byte
+	session   identity.Session
+	user      identity.User
+}
+
+func (s *stubIdentityRepo) GetSessionByTokenHash(_ context.Context, tokenHash []byte) (identity.Session, identity.User, error) {
+	if bytes.Equal(tokenHash, s.tokenHash[:]) {
+		return s.session, s.user, nil
+	}
+	return identity.Session{}, identity.User{}, identity.ErrUnauthorized
+}
+
+func (s *stubIdentityRepo) TouchSession(_ context.Context, _ int64, _ time.Time) error {
+	return nil
+}
+
+func newTestAuthenticator(t *testing.T, rawToken string) Authenticator {
+	t.Helper()
+	now := time.Now().UTC()
+	repo := &stubIdentityRepo{
+		tokenHash: sha256.Sum256([]byte(rawToken)),
+		session: identity.Session{
+			ID:         1,
+			UserID:     1,
+			CreatedAt:  now,
+			LastSeenAt: now,
+			ExpiresAt:  now.Add(time.Hour),
+		},
+		user: identity.User{
+			ID:       1,
+			Username: "admin",
+			Role:     identity.RoleAdmin,
+		},
+	}
+	return Authenticator{
+		Identity:     identity.NewService(repo),
+		MetricsToken: "static-metrics",
+		WebhookToken: "static-webhook",
+	}
+}
+
+func TestCookieCSRFProtectionAndJSONContentType(t *testing.T) {
+	const rawTok = "test-session-token-123"
+	auth := newTestAuthenticator(t, rawTok)
+
+	reg := NewRegistry(APIInfo{Title: "CSRF Test", Version: "1.0.0"})
+	reg.SetAuthenticator(auth)
+
+	type mutReq struct {
+		Name string `json:"name"`
+	}
+	type mutResp struct {
+		OK bool `json:"ok"`
+	}
+
+	HandleAuthed(reg, OpMeta{
+		OperationID: "getStatus",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/status",
+		Auth:        AuthBearer,
+	}, func(_ http.ResponseWriter, _ *http.Request, _ identity.Principal, _ NoBody) (mutResp, error) {
+		return mutResp{OK: true}, nil
+	})
+
+	HandleAuthed(reg, OpMeta{
+		OperationID: "createUser",
+		Method:      http.MethodPost,
+		Path:        "/admin/v1/users",
+		Auth:        AuthAdmin,
+	}, func(_ http.ResponseWriter, _ *http.Request, _ identity.Principal, _ mutReq) (mutResp, error) {
+		return mutResp{OK: true}, nil
+	})
+
+	HandleAuthed(reg, OpMeta{
+		OperationID: "triggerHook",
+		Method:      http.MethodPost,
+		Path:        "/admin/v1/hooks",
+		Auth:        AuthAdminOrWebhookToken,
+	}, func(_ http.ResponseWriter, _ *http.Request, _ identity.Principal, _ mutReq) (mutResp, error) {
+		return mutResp{OK: true}, nil
+	})
+
+	tests := []struct {
+		name       string
+		method     string
+		target     string
+		host       string
+		body       string
+		useCookie  bool
+		useBearer  bool
+		headers    map[string]string
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:      "cookie_post_same_site_sibling_subdomain_rejected",
+			method:    http.MethodPost,
+			target:    "https://goby.example.com/admin/v1/users",
+			body:      `{"name":"mallory"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type":   "application/json",
+				"Sec-Fetch-Site": "same-site",
+				"Origin":         "https://other.example.com",
+			},
+			wantStatus: http.StatusForbidden,
+			wantCode:   "csrf_rejected",
+		},
+		{
+			name:      "cookie_post_different_port_same_ip_rejected",
+			method:    http.MethodPost,
+			target:    "http://10.0.0.5:8096/admin/v1/users",
+			host:      "10.0.0.5:8096",
+			body:      `{"name":"mallory"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Origin":       "http://10.0.0.5:9000",
+			},
+			wantStatus: http.StatusForbidden,
+			wantCode:   "csrf_rejected",
+		},
+		{
+			name:      "cookie_post_cross_site_rejected",
+			method:    http.MethodPost,
+			target:    "https://goby.example.com/admin/v1/users",
+			body:      `{"name":"mallory"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type":   "application/json",
+				"Sec-Fetch-Site": "cross-site",
+				"Origin":         "https://evil.example.net",
+			},
+			wantStatus: http.StatusForbidden,
+			wantCode:   "csrf_rejected",
+		},
+		{
+			name:      "cookie_post_sec_fetch_site_none_rejected",
+			method:    http.MethodPost,
+			target:    "https://goby.example.com/admin/v1/users",
+			body:      `{"name":"mallory"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type":   "application/json",
+				"Sec-Fetch-Site": "none",
+			},
+			wantStatus: http.StatusForbidden,
+			wantCode:   "csrf_rejected",
+		},
+		{
+			name:      "cookie_post_missing_all_csrf_headers_rejected",
+			method:    http.MethodPost,
+			target:    "https://goby.example.com/admin/v1/users",
+			body:      `{"name":"mallory"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type": "application/json",
+			},
+			wantStatus: http.StatusForbidden,
+			wantCode:   "csrf_rejected",
+		},
+		{
+			name:      "cookie_post_admin_or_static_token_cross_origin_rejected",
+			method:    http.MethodPost,
+			target:    "https://goby.example.com/admin/v1/hooks",
+			body:      `{"name":"mallory"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type":   "application/json",
+				"Sec-Fetch-Site": "same-site",
+				"Origin":         "https://other.example.com",
+			},
+			wantStatus: http.StatusForbidden,
+			wantCode:   "csrf_rejected",
+		},
+		{
+			name:      "cookie_post_same_origin_and_matching_origin_allowed",
+			method:    http.MethodPost,
+			target:    "https://goby.example.com/admin/v1/users",
+			body:      `{"name":"alice"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type":   "application/json",
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         "https://goby.example.com",
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:      "cookie_post_default_https_port_normalized_allowed",
+			method:    http.MethodPost,
+			target:    "http://goby.example.com:443/admin/v1/users",
+			host:      "goby.example.com:443",
+			body:      `{"name":"alice"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type":      "application/json",
+				"X-Forwarded-Proto": "https",
+				"Origin":            "https://goby.example.com",
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:      "cookie_post_scheme_mismatch_rejected",
+			method:    http.MethodPost,
+			target:    "http://goby.example.com/admin/v1/users",
+			body:      `{"name":"alice"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type":      "application/json",
+				"X-Forwarded-Proto": "https",
+				"Origin":            "http://goby.example.com",
+			},
+			wantStatus: http.StatusForbidden,
+			wantCode:   "csrf_rejected",
+		},
+		{
+			name:      "cookie_post_matching_referer_without_origin_allowed",
+			method:    http.MethodPost,
+			target:    "http://10.0.0.5:8096/admin/v1/users",
+			host:      "10.0.0.5:8096",
+			body:      `{"name":"alice"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Referer":      "http://10.0.0.5:8096/admin/users?page=1",
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:      "cookie_post_cross_origin_referer_rejected",
+			method:    http.MethodPost,
+			target:    "http://10.0.0.5:8096/admin/v1/users",
+			host:      "10.0.0.5:8096",
+			body:      `{"name":"alice"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Referer":      "http://10.0.0.5:9000/evil",
+				CSRFHeaderName: "1",
+			},
+			wantStatus: http.StatusForbidden,
+			wantCode:   "csrf_rejected",
+		},
+		{
+			name:      "cookie_post_custom_csrf_header_fallback_allowed",
+			method:    http.MethodPost,
+			target:    "https://goby.example.com/admin/v1/users",
+			body:      `{"name":"alice"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				CSRFHeaderName: "1",
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:      "cookie_post_missing_content_type_rejected_415",
+			method:    http.MethodPost,
+			target:    "https://goby.example.com/admin/v1/users",
+			body:      `{"name":"alice"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         "https://goby.example.com",
+			},
+			wantStatus: http.StatusUnsupportedMediaType,
+			wantCode:   "unsupported_media_type",
+		},
+		{
+			name:      "cookie_get_same_site_safe_method_allowed",
+			method:    http.MethodGet,
+			target:    "https://goby.example.com/api/v1/status",
+			useCookie: true,
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-site",
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "bearer_post_without_origin_or_sec_fetch_site_allowed",
+			method:     http.MethodPost,
+			target:     "https://goby.example.com/admin/v1/users",
+			body:       `{"name":"cli"}`,
+			useBearer:  true,
+			headers:    map[string]string{"Content-Type": "application/json"},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "bearer_post_text_plain_rejected_415",
+			method:     http.MethodPost,
+			target:     "https://goby.example.com/admin/v1/users",
+			body:       `{"name":"cli"}`,
+			useBearer:  true,
+			headers:    map[string]string{"Content-Type": "text/plain"},
+			wantStatus: http.StatusUnsupportedMediaType,
+			wantCode:   "unsupported_media_type",
+		},
+		{
+			name:      "cookie_post_same_origin_text_plain_rejected_415",
+			method:    http.MethodPost,
+			target:    "https://goby.example.com/admin/v1/users",
+			body:      `{"name":"alice"}`,
+			useCookie: true,
+			headers: map[string]string{
+				"Content-Type":   "text/plain; charset=utf-8",
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         "https://goby.example.com",
+			},
+			wantStatus: http.StatusUnsupportedMediaType,
+			wantCode:   "unsupported_media_type",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader io.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			}
+			req := httptest.NewRequest(tc.method, tc.target, bodyReader)
+			if tc.host != "" {
+				req.Host = tc.host
+			}
+			if tc.useCookie {
+				req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: rawTok})
+			}
+			if tc.useBearer {
+				req.Header.Set("Authorization", "Bearer "+rawTok)
+			}
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			reg.Handler().ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantCode != "" {
+				var env ErrorEnvelope
+				if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+					t.Fatalf("unmarshal error envelope: %v (body=%s)", err, rec.Body.String())
+				}
+				if env.Error.Code != tc.wantCode {
+					t.Fatalf("error.code = %q, want %q", env.Error.Code, tc.wantCode)
+				}
+			}
+		})
+	}
+
+	// Direct DecodeJSONBody wrapper propagates httputil.ErrUnsupportedMediaType.
+	var dst mutReq
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"x"}`))
+	req.Header.Set("Content-Type", "text/plain")
+	if err := DecodeJSONBody(rec, req, &dst, false); !errors.Is(err, httputil.ErrUnsupportedMediaType) {
+		t.Fatalf("DecodeJSONBody(text/plain) err=%v, want ErrUnsupportedMediaType", err)
 	}
 }

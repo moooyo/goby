@@ -4,7 +4,10 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +17,11 @@ import (
 // SessionCookieName is the HttpOnly session cookie issued on login and accepted
 // by HTTP auth middleware when no Authorization: Bearer header is sent.
 const SessionCookieName = "goby_session"
+
+// CSRFHeaderName is the non-safelisted custom header sent by first-party web
+// clients on unsafe requests as defense-in-depth when proxies strip Origin and
+// Sec-Fetch-Site headers.
+const CSRFHeaderName = "X-Goby-CSRF"
 
 // AuthMode declares the authentication mechanism enforced by a registered HTTP operation.
 type AuthMode string
@@ -139,19 +147,143 @@ func ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func resolveSessionToken(r *http.Request, queryParam string) (string, bool) {
+func resolveSessionToken(r *http.Request, queryParam string) (token string, fromCookie bool) {
 	if tok, ok := ExtractBearerToken(r.Header.Get("Authorization")); ok {
-		return tok, true
+		return tok, false
 	}
 	if tok, ok := ExtractSessionCookie(r); ok {
 		return tok, true
 	}
 	if queryParam != "" {
 		if tok := strings.TrimSpace(r.URL.Query().Get(queryParam)); tok != "" {
-			return tok, true
+			return tok, false
 		}
 	}
 	return "", false
+}
+
+func isSafeHTTPMethod(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
+// validateCookieSameOrigin enforces strict same-origin CSRF protection for
+// cookie-authenticated unsafe HTTP requests.
+func validateCookieSameOrigin(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if len(r.Header.Values("Sec-Fetch-Site")) > 1 || len(r.Header.Values("Origin")) > 1 {
+		return false
+	}
+	secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+
+	if secFetchSite != "" {
+		if !strings.EqualFold(secFetchSite, "same-origin") {
+			return false
+		}
+		if origin != "" {
+			return matchesRequestOrigin(origin, r, true)
+		}
+		return true
+	}
+
+	if origin != "" {
+		return matchesRequestOrigin(origin, r, true)
+	}
+
+	// Both Sec-Fetch-Site and Origin are absent: require either an exact
+	// same-origin Referer or the non-safelisted X-Goby-CSRF: 1 header.
+	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+		return matchesRequestOrigin(referer, r, false)
+	}
+	return strings.TrimSpace(r.Header.Get(CSRFHeaderName)) == "1"
+}
+
+func matchesRequestOrigin(rawURL string, r *http.Request, strictOrigin bool) bool {
+	reqScheme := "http"
+	if IsSecureRequest(r) {
+		reqScheme = "https"
+	}
+	reqHost := strings.TrimSpace(r.Host)
+	if reqHost == "" && r.URL != nil {
+		reqHost = strings.TrimSpace(r.URL.Host)
+	}
+	wantHost, wantPort, ok := normalizeHostPort(reqScheme, reqHost)
+	if !ok {
+		return false
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil || u.User != nil {
+		return false
+	}
+	if strictOrigin && (u.Path != "" || u.RawQuery != "" || u.Fragment != "") {
+		return false
+	}
+	gotScheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if gotScheme != reqScheme {
+		return false
+	}
+	gotHost, gotPort, ok := normalizeHostPort(gotScheme, u.Host)
+	if !ok {
+		return false
+	}
+	return gotHost == wantHost && gotPort == wantPort
+}
+
+func normalizeHostPort(scheme, hostport string) (host, port string, ok bool) {
+	hostport = strings.TrimSpace(hostport)
+	if hostport == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(hostport, "[") {
+		if strings.HasSuffix(hostport, "]") {
+			host = hostport[1 : len(hostport)-1]
+		} else {
+			var err error
+			host, port, err = net.SplitHostPort(hostport)
+			if err != nil {
+				return "", "", false
+			}
+		}
+	} else if strings.Contains(hostport, ":") {
+		var err error
+		host, port, err = net.SplitHostPort(hostport)
+		if err != nil {
+			return "", "", false
+		}
+	} else {
+		host = hostport
+	}
+
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" || strings.ContainsAny(host, " \t\r\n/") {
+		return "", "", false
+	}
+	port = strings.TrimSpace(port)
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		default:
+			return "", "", false
+		}
+	} else {
+		n, err := strconv.Atoi(port)
+		if err != nil || n <= 0 || n > 65535 {
+			return "", "", false
+		}
+		port = strconv.Itoa(n)
+	}
+	return host, port, true
 }
 
 // RequireAuth validates an Authorization: Bearer token or, when absent, the
@@ -178,9 +310,13 @@ func (a Authenticator) requireAuthWithExtractor(extract func(*http.Request) (str
 			WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "identity service unavailable")
 			return
 		}
-		tok, ok := extract(r)
-		if !ok {
+		tok, fromCookie := extract(r)
+		if tok == "" {
 			WriteError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+			return
+		}
+		if fromCookie && !isSafeHTTPMethod(r.Method) && !validateCookieSameOrigin(r) {
+			WriteError(w, http.StatusForbidden, "csrf_rejected", "cross-origin cookie request rejected")
 			return
 		}
 		principal, err := a.Identity.ResolveToken(r.Context(), tok)

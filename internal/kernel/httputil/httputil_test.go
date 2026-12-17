@@ -1,0 +1,89 @@
+package httputil
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestDecodeJSONBodyContentType(t *testing.T) {
+	type payload struct {
+		Name string `json:"name"`
+	}
+
+	validTypes := []string{
+		"",
+		"application/json",
+		"application/json; charset=utf-8",
+		"Application/JSON; Charset=UTF-8",
+		"application/problem+json",
+		"application/merge-patch+json; charset=utf-8",
+	}
+	for _, ct := range validTypes {
+		t.Run("accept_"+ct, func(t *testing.T) {
+			var dst payload
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"goby"}`))
+			if ct != "" {
+				req.Header.Set("Content-Type", ct)
+			}
+			if err := DecodeJSONBody(rec, req, &dst, MaxJSONBodyBytes, false); err != nil {
+				t.Fatalf("Content-Type %q returned err: %v", ct, err)
+			}
+			if dst.Name != "goby" {
+				t.Fatalf("got %q, want goby", dst.Name)
+			}
+		})
+	}
+
+	invalidTypes := []string{
+		"text/plain",
+		"text/plain; charset=utf-8",
+		"multipart/form-data; boundary=abc",
+		"application/x-www-form-urlencoded",
+		"text/html",
+		"application/octet-stream",
+		"not a valid / content type;;;",
+	}
+	for _, ct := range invalidTypes {
+		t.Run("reject_"+ct, func(t *testing.T) {
+			var dst payload
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"goby"}`))
+			req.Header.Set("Content-Type", ct)
+			err := DecodeJSONBody(rec, req, &dst, MaxJSONBodyBytes, false)
+			if !errors.Is(err, ErrUnsupportedMediaType) {
+				t.Fatalf("Content-Type %q returned err=%v, want ErrUnsupportedMediaType", ct, err)
+			}
+		})
+	}
+
+	t.Run("empty_body_still_rejects_non_json_content_type", func(t *testing.T) {
+		var dst payload
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(""))
+		req.Header.Set("Content-Type", "text/plain")
+		err := DecodeJSONBody(rec, req, &dst, MaxJSONBodyBytes, true)
+		if !errors.Is(err, ErrUnsupportedMediaType) {
+			t.Fatalf("empty body with text/plain returned err=%v, want ErrUnsupportedMediaType", err)
+		}
+	})
+
+	t.Run("empty_body_with_json_content_type_respects_allowEmpty", func(t *testing.T) {
+		var dst payload
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("  "))
+		req.Header.Set("Content-Type", "application/json")
+		if err := DecodeJSONBody(rec, req, &dst, MaxJSONBodyBytes, true); err != nil {
+			t.Fatalf("allowEmpty=true returned err: %v", err)
+		}
+		req2 := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("  "))
+		req2.Header.Set("Content-Type", "application/json")
+		if err := DecodeJSONBody(rec, req2, &dst, MaxJSONBodyBytes, false); !errors.Is(err, io.EOF) {
+			t.Fatalf("allowEmpty=false returned err=%v, want io.EOF", err)
+		}
+	})
+}
