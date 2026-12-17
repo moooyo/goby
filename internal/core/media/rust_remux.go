@@ -14,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/platform/netguard"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -29,8 +30,8 @@ var rustRemuxJobSeq atomic.Uint64
 // RustRemuxInput identifies the media source for a RustRemuxEngine job.
 // Callers may supply:
 //   - File (an open read-only *os.File passed zero-copy via SCM_RIGHTS; caller owns lifecycle),
-//   - RangeURL (an HTTP/HTTPS URL such as mediaplane's loopback Range proxy or presigned S3 URL), or
-//   - Backend + RelPath (resolved automatically to a POSIX FD, presigned URL, or temp file).
+//   - RangeURL (a loopback HTTP Range proxy URL or local file path), or
+//   - Backend + RelPath (resolved automatically to a POSIX FD, loopback range bridge URL, or temp file).
 type RustRemuxInput struct {
 	File        *os.File
 	RangeURL    string
@@ -256,6 +257,9 @@ func (e *RustRemuxEngine) resolveInput(
 	if u := strings.TrimSpace(in.RangeURL); u != "" {
 		lower := strings.ToLower(u)
 		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			if !strings.HasPrefix(lower, "http://") || !netguard.IsLoopbackURL(u) {
+				return nil, "", "", nil, fmt.Errorf("rust_remux: %w: non-loopback range_url rejected", netguard.ErrBlockedAddress)
+			}
 			return nil, "range_url", u, func() {}, nil
 		}
 		return nil, "local_file", u, func() {}, nil
