@@ -137,11 +137,16 @@ func (r *PGRepository) Save(
 // Update locks the catalog_items row FOR UPDATE, hydrates the latest canonical
 // metadata and locked_fields inside the same transaction, executes fn, and
 // commits the updated state atomically.
-func (r *PGRepository) Update(
-	ctx context.Context,
-	itemID int64,
-	fn UpdateFunc,
-) (StoredMetadata, error) {
+func (r *PGRepository) Update(ctx context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error) {
+	return r.update(ctx, itemID, fn, false)
+}
+
+// UpdateFromProvider persists fetched metadata and completes pending online scraping atomically.
+func (r *PGRepository) UpdateFromProvider(ctx context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error) {
+	return r.update(ctx, itemID, fn, true)
+}
+
+func (r *PGRepository) update(ctx context.Context, itemID int64, fn UpdateFunc, completeScrape bool) (StoredMetadata, error) {
 	if err := ctx.Err(); err != nil {
 		return StoredMetadata{}, err
 	}
@@ -192,6 +197,11 @@ func (r *PGRepository) Update(
 	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields, &prev)
 	if err != nil {
 		return StoredMetadata{}, err
+	}
+	if completeScrape {
+		if _, err := tx.Exec(ctx, markMetadataScrapeDoneSQL, itemID); err != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: complete scrape for item %d: %w", itemID, err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return StoredMetadata{}, fmt.Errorf("metadata: commit update tx: %w", err)
@@ -357,12 +367,9 @@ func saveTx(
 			ratings             = $16::jsonb,
 			artwork             = $17::jsonb,
 			extra               = $18::jsonb,
-			locked_fields                 = $19,
-			metadata_updated_at           = now(),
-			metadata_scrape_pending       = FALSE,
-			metadata_scrape_attempts      = 0,
-			metadata_scrape_next_retry_at = NULL,
-			updated_at                    = now()
+			locked_fields       = $19,
+			metadata_updated_at = now(),
+			updated_at          = now()
 		WHERE ci.id = $1
 		RETURNING ci.library_id, ci.updated_at, ci.metadata_updated_at
 	`,

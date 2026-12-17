@@ -464,7 +464,7 @@ func (s *Service) persistFetchedMetadata(
 		return StoredMetadata{}, err
 	}
 
-	return s.updateAndPublish(ctx, itemID, deltaReason, func(latest StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+	stored, err := s.repo.UpdateFromProvider(ctx, itemID, func(latest StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
 		if requireExists && !exists {
 			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
@@ -475,6 +475,11 @@ func (s *Service) persistFetchedMetadata(
 		merged := metacodec.ApplyWithLocks(latest.Canonical, prepared, locks)
 		return merged, locks, nil
 	})
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+	s.publishDelta(ctx, stored, deltaReason)
+	return stored, nil
 }
 
 func normalizeCandidateProviders(cands []ProviderCandidate, defaultProvider string) []ProviderCandidate {

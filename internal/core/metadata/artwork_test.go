@@ -121,6 +121,10 @@ func (r *memMetadataRepo) Update(_ context.Context, itemID int64, fn UpdateFunc)
 	return st.Clone(), nil
 }
 
+func (r *memMetadataRepo) UpdateFromProvider(ctx context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error) {
+	return r.Update(ctx, itemID, fn)
+}
+
 func (r *memMetadataRepo) ListByLibrary(_ context.Context, _ int64) ([]StoredMetadata, error) {
 	return nil, nil
 }

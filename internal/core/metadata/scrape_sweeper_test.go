@@ -8,6 +8,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 type fakeMetaScrapeRow struct {
@@ -73,6 +76,57 @@ func (r *fakeMetaScrapeRepo) RecordMetadataScrapeFailure(_ context.Context, item
 		}
 	}
 	return nil
+}
+
+func TestPG17ManualMetadataEditPreservesPendingScrape(t *testing.T) {
+	ctx := t.Context()
+	pool := pgtest.Open(t)
+	const itemID int64 = 42
+	pgtest.SeedItem(t, pool, itemID, 1, "movie", "Original title")
+	var retryAt time.Time
+	if err := pool.QueryRow(ctx, `
+		UPDATE catalog_items
+		SET metadata_scrape_pending = true, metadata_scrape_attempts = 2,
+		    metadata_scrape_next_retry_at = now() + interval '1 hour'
+		WHERE id = $1
+		RETURNING metadata_scrape_next_retry_at`, itemID).Scan(&retryAt); err != nil {
+		t.Fatal(err)
+	}
+
+	provider := &mockScraper{
+		name: "test_provider",
+		doc:  metacodec.CanonicalMetadata{Kind: metacodec.KindMovie, Title: "Provider title", Overview: "Provider overview"},
+	}
+	repo := NewPGRepository(pool)
+	svc := NewService(repo, nil, WithProvider(provider))
+	assertState := func(wantPending bool, wantAttempts int, wantRetryAt *time.Time) {
+		t.Helper()
+		var pending bool
+		var attempts int
+		var nextRetryAt *time.Time
+		if err := pool.QueryRow(ctx, `SELECT metadata_scrape_pending, metadata_scrape_attempts, metadata_scrape_next_retry_at
+			FROM catalog_items WHERE id = $1`, itemID).Scan(&pending, &attempts, &nextRetryAt); err != nil {
+			t.Fatal(err)
+		}
+		if pending != wantPending || attempts != wantAttempts || (nextRetryAt == nil) != (wantRetryAt == nil) ||
+			(nextRetryAt != nil && !nextRetryAt.Equal(*wantRetryAt)) {
+			t.Fatalf("scrape state = (%v, %d, %v), want (%v, %d, %v)", pending, attempts, nextRetryAt, wantPending, wantAttempts, wantRetryAt)
+		}
+	}
+	if _, err := svc.UpdateManual(ctx, itemID, metacodec.CanonicalMetadata{Title: "Manual title"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertState(true, 2, &retryAt)
+
+	// A forced scrape can succeed during backoff; the sweeper must not pick it up again.
+	stored, err := svc.RunScraper(ctx, itemID, provider.Name(), ScrapeRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Canonical.Title != "Manual title" || stored.Canonical.Overview != "Provider overview" {
+		t.Fatalf("scrape did not preserve the manual field and fill the unlocked one: %+v", stored.Canonical)
+	}
+	assertState(false, 0, nil)
 }
 
 func TestBuildScrapeRequest(t *testing.T) {

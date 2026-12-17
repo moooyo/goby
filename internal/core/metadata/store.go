@@ -64,6 +64,8 @@ type Repository interface {
 	// under an exclusive PostgreSQL FOR UPDATE row lock so concurrent manual
 	// edits and background imports/scrapes cannot clobber each other.
 	Update(ctx context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error)
+	// UpdateFromProvider also completes pending online scraping in the same transaction.
+	UpdateFromProvider(ctx context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error)
 	ListByLibrary(ctx context.Context, libraryID int64) ([]StoredMetadata, error)
 	// ListByLibraryPage returns up to limit stored metadata records in libraryID
 	// with ItemID strictly greater than afterItemID, ordered by ItemID ASC,

@@ -157,22 +157,22 @@ func (r *PGRepository) ClaimPendingMetadataScrapeItems(ctx context.Context, afte
 	return out, nil
 }
 
+const markMetadataScrapeDoneSQL = `
+	UPDATE catalog_items
+	SET metadata_scrape_pending       = FALSE,
+	    metadata_scrape_attempts      = 0,
+	    metadata_scrape_next_retry_at = NULL,
+	    updated_at                    = now()
+	WHERE id = $1
+	  AND metadata_scrape_pending`
+
 // MarkMetadataScrapeDone clears metadata_scrape_pending so itemID leaves
 // catalog_items_metadata_scrape_pending_idx.
 func (r *PGRepository) MarkMetadataScrapeDone(ctx context.Context, itemID int64) error {
 	if r == nil || r.pool == nil || itemID <= 0 {
 		return nil
 	}
-	_, err := r.pool.Exec(ctx, `
-		UPDATE catalog_items
-		SET metadata_scrape_pending       = FALSE,
-		    metadata_scrape_attempts      = 0,
-		    metadata_scrape_next_retry_at = NULL,
-		    updated_at                    = now()
-		WHERE id = $1
-		  AND metadata_scrape_pending`,
-		itemID,
-	)
+	_, err := r.pool.Exec(ctx, markMetadataScrapeDoneSQL, itemID)
 	return err
 }
 
