@@ -227,6 +227,8 @@ type MetadataImportPayload struct {
 }
 
 // SubtitleExtractPayload is the job payload enqueued for jobs.KindSubtitleExtract.
+// A nil SidecarSubtitles list leaves sidecars alone; an empty list removes them.
+// SubtitleDigest binds the replacement to the discovered subtitle set.
 type SubtitleExtractPayload struct {
 	LibraryID             int64    `json:"library_id"`
 	ItemID                int64    `json:"item_id,omitempty"`
@@ -234,7 +236,8 @@ type SubtitleExtractPayload struct {
 	RelPath               string   `json:"rel_path"`
 	MediaRevision         int32    `json:"media_revision"`
 	EmbeddedStreamIndices []int    `json:"embedded_stream_indices,omitempty"`
-	SidecarSubtitles      []string `json:"sidecar_subtitles,omitempty"`
+	SidecarSubtitles      []string `json:"sidecar_subtitles"`
+	SubtitleDigest        string   `json:"subtitle_digest,omitempty"`
 }
 
 // ProbeMediaPayload is the job payload enqueued for jobs.KindProbeMedia.
@@ -257,7 +260,8 @@ type AssetLocalIngestPayload struct {
 	MediaRevision         int32                   `json:"media_revision"`
 	NeedsProbe            bool                    `json:"needs_probe,omitempty"`
 	EmbeddedStreamIndices []int                   `json:"embedded_stream_indices,omitempty"`
-	SidecarSubtitles      []string                `json:"sidecar_subtitles,omitempty"`
+	SidecarSubtitles      []string                `json:"sidecar_subtitles"`
+	SubtitleDigest        string                  `json:"subtitle_digest,omitempty"`
 	SidecarItems          []MetadataImportPayload `json:"sidecar_items,omitempty"`
 }
 

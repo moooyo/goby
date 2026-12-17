@@ -521,6 +521,7 @@ type AssetStreamJSON struct {
 	IsDefault     bool    `json:"is_default,omitempty"`
 	IsForced      bool    `json:"is_forced,omitempty"`
 	IsExternal    bool    `json:"is_external,omitempty"`
+	FromSidecar   bool    `json:"from_sidecar,omitempty"` // owned by library scans, not manual uploads
 	BlobKey       string  `json:"blob_key,omitempty"`
 }
 

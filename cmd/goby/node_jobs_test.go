@@ -23,9 +23,9 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/bif"
-	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -42,8 +42,8 @@ type memEmbeddedSubtitleAndAttachmentStore struct {
 	chapters    map[int64][]probe.ChapterFacts
 }
 
-func (s *memEmbeddedSubtitleAndAttachmentStore) ReplaceExternalSubtitles(context.Context, int64, []media.ExternalSubtitleRecord) error {
-	return nil
+func (s *memEmbeddedSubtitleAndAttachmentStore) ReplaceSidecarSubtitles(context.Context, int64, int32, string, []media.ExternalSubtitleRecord) (bool, error) {
+	return true, nil
 }
 
 func (s *memEmbeddedSubtitleAndAttachmentStore) SetEmbeddedSubtitleBlob(_ context.Context, _ int64, streamIndex int, blobKey string) error {
@@ -398,8 +398,8 @@ type stubSubtitleItemResolverStore struct {
 	itemIDByAsset map[int64]int64
 }
 
-func (s *stubSubtitleItemResolverStore) ReplaceExternalSubtitles(context.Context, int64, []media.ExternalSubtitleRecord) error {
-	return nil
+func (s *stubSubtitleItemResolverStore) ReplaceSidecarSubtitles(context.Context, int64, int32, string, []media.ExternalSubtitleRecord) (bool, error) {
+	return true, nil
 }
 
 func (s *stubSubtitleItemResolverStore) ResolveAssetItemID(_ context.Context, assetID int64) (int64, error) {

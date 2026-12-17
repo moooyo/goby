@@ -920,6 +920,7 @@ func bulkStreamRowsToJSON(rows []bulkMediaStreamRow) []pg.AssetStreamJSON {
 			IsDefault:     r.IsDefault,
 			IsForced:      r.IsForced,
 			IsExternal:    r.IsExternal,
+			FromSidecar:   r.FromSidecar,
 			BlobKey:       r.BlobKey,
 		}
 	}
@@ -1043,7 +1044,18 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 				status                     = 'active',
 				probe_source   = EXCLUDED.probe_source,
 				sidecar_digest = EXCLUDED.sidecar_digest,
-				streams        = EXCLUDED.streams,
+				streams        = CASE
+					WHEN media_assets.source_key = EXCLUDED.source_key THEN EXCLUDED.streams || COALESCE((
+						SELECT jsonb_agg(s.track || jsonb_build_object('stream_index', fresh.max_index + s.ordinality) ORDER BY s.ordinality)
+						FROM jsonb_array_elements(media_assets.streams) WITH ORDINALITY AS s(track, ordinality)
+						CROSS JOIN (
+							SELECT COALESCE(MAX((t.track->>'stream_index')::integer), -1) AS max_index
+							FROM jsonb_array_elements(EXCLUDED.streams) AS t(track)
+						) fresh
+						WHERE s.track->>'is_external' = 'true' AND s.track->>'from_sidecar' IS DISTINCT FROM 'true'
+					), '[]'::jsonb)
+					ELSE EXCLUDED.streams
+				END,
 				markers        = CASE
 					WHEN media_assets.markers = '[]'::jsonb THEN EXCLUDED.markers
 					WHEN EXCLUDED.markers = '[]'::jsonb THEN COALESCE(

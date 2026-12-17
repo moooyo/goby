@@ -347,24 +347,17 @@ func checkUnchangedAssetSidecars(
 	if cleanPrefix != "" && cleanPrefix == rel {
 		return
 	}
-	if sidecars.isEmpty() {
-		if prev.SidecarDigest == "" {
-			return
-		}
-		if prev.AssetID > 0 {
-			*digestUpdates = append(*digestUpdates, SidecarDigestUpdate{
-				AssetID:       prev.AssetID,
-				SidecarDigest: "",
-			})
-		}
-		return
-	}
 	if sidecars.combinedDigestMatches(rel, prev.SidecarDigest, sc) {
 		return
 	}
 
-	metaPaths, posterPaths, backdropPaths, maxMetaMtime, metaDigest := sidecars.matchMediaSidecarsWithScratch(rel, sc)
-	subPaths, maxSubMtime, subDigest := sidecars.matchSubtitlesWithScratch(rel, sc)
+	var metaPaths, posterPaths, backdropPaths, subPaths []string
+	var maxMetaMtime int64
+	var metaDigest, subDigest string
+	if !sidecars.isEmpty() {
+		metaPaths, posterPaths, backdropPaths, maxMetaMtime, metaDigest = sidecars.matchMediaSidecarsWithScratch(rel, sc)
+		subPaths, _, subDigest = sidecars.matchSubtitlesWithScratch(rel, sc)
+	}
 	currentDigest := formatCombinedSidecarDigest(metaDigest, subDigest)
 	if currentDigest == prev.SidecarDigest {
 		return
@@ -398,13 +391,15 @@ func checkUnchangedAssetSidecars(
 		})
 	}
 
-	subChanged := (hasPrevDigest && subDigest != prevSubDigest) || (!hasPrevDigest && maxSubMtime > prev.MtimeNS)
-	if subChanged && len(subPaths) > 0 {
+	if subDigest != prevSubDigest {
+		if subPaths == nil {
+			subPaths = []string{}
+		}
 		rev := prev.MediaRevision
 		if rev < 1 {
 			rev = 1
 		}
-		subKey := formatSidecarSubKey(target.LibraryID, rel, subDigest)
+		subKey := formatAssetRevKey(target.LibraryID, prev.AssetID, rel, rev) + ":sub:" + subDigest
 		*sidecarJobs = append(*sidecarJobs, jobs.EnqueueRequest{
 			Kind:        jobs.KindSubtitleExtract,
 			ResourceKey: subKey,
@@ -416,6 +411,7 @@ func checkUnchangedAssetSidecars(
 				RelPath:          rel,
 				MediaRevision:    rev,
 				SidecarSubtitles: subPaths,
+				SubtitleDigest:   subDigest,
 			},
 		})
 	}

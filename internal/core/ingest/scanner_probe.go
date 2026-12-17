@@ -49,17 +49,6 @@ func formatSidecarMetaKey(libraryID, itemID int64, metaDigest string) string {
 	return string(b)
 }
 
-func formatSidecarSubKey(libraryID int64, relPath, subDigest string) string {
-	var buf [192]byte
-	b := append(buf[:0], "lib:"...)
-	b = strconv.AppendInt(b, libraryID, 10)
-	b = append(b, ":asset:"...)
-	b = append(b, relPath...)
-	b = append(b, ":sub:"...)
-	b = append(b, subDigest...)
-	return string(b)
-}
-
 func recordTouchedItemIDs(records []UpsertedRecord, touchedItemIDs *touchedItemSet) {
 	if touchedItemIDs == nil || touchedItemIDs.overflow {
 		return
@@ -589,6 +578,7 @@ func (s *Scanner) buildBatchJobs(
 					NeedsProbe:            needsProbe,
 					EmbeddedStreamIndices: embeddedSubIndices,
 					SidecarSubtitles:      asset.SidecarSubtitles,
+					SubtitleDigest:        SubtitleSidecarDigest(asset.SidecarDigest),
 					SidecarItems:          sidecarItems,
 				},
 			})

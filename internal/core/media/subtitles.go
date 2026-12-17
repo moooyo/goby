@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -47,8 +48,8 @@ func NewSubtitlePipeline(cfg SubtitlePipelineConfig) *SubtitlePipeline {
 	}
 }
 
-// IngestSidecarSubtitles reads sidecar subtitle files from backend, stores
-// them in BlobStore, and replaces the asset's external subtitle stream records.
+// IngestSidecarSubtitles replaces the scan-owned tracks after reading the full
+// sidecar set. A nil list does not request sidecar reconciliation.
 func (p *SubtitlePipeline) IngestSidecarSubtitles(
 	ctx context.Context,
 	backend storage.Backend,
@@ -56,18 +57,24 @@ func (p *SubtitlePipeline) IngestSidecarSubtitles(
 	subStore ExternalSubtitleStore,
 	maxSubtitleBytes int,
 ) (bool, error) {
-	if p == nil || p.blobs == nil || len(payload.SidecarSubtitles) == 0 || subStore == nil {
+	if p == nil || p.blobs == nil || payload.SidecarSubtitles == nil || subStore == nil {
 		return false, nil
 	}
 	records := make([]ExternalSubtitleRecord, 0, len(payload.SidecarSubtitles))
 	for _, subRelPath := range payload.SidecarSubtitles {
 		rc, err := backend.OpenRange(ctx, subRelPath, 0, 0)
-		if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
 			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("jobs: open sidecar subtitle %q: %w", subRelPath, err)
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(rc, int64(maxSubtitleBytes)+1))
 		_ = rc.Close()
-		if readErr != nil || len(raw) == 0 || len(raw) > maxSubtitleBytes {
+		if readErr != nil {
+			return false, fmt.Errorf("jobs: read sidecar subtitle %q: %w", subRelPath, readErr)
+		}
+		if len(raw) == 0 || len(raw) > maxSubtitleBytes {
 			continue
 		}
 		key, _, putErr := p.blobs.Put(ctx, bytes.NewReader(raw))
@@ -84,10 +91,7 @@ func (p *SubtitlePipeline) IngestSidecarSubtitles(
 			BlobKey:   key,
 		})
 	}
-	if err := subStore.ReplaceExternalSubtitles(ctx, payload.AssetID, records); err != nil {
-		return false, err
-	}
-	return true, nil
+	return subStore.ReplaceSidecarSubtitles(ctx, payload.AssetID, payload.MediaRevision, payload.SubtitleDigest, records)
 }
 
 // ExtractEmbeddedSubtitles extracts embedded subtitle tracks and font

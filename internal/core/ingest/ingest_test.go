@@ -5119,18 +5119,73 @@ func (b virtualPrefixStorage) Stat(ctx context.Context, rel string) (storage.Fil
 func TestDeltaMissingPrefixDoesNotHideExistingChildren(t *testing.T) {
 	mem := storage.NewMemoryBackend()
 	defer mem.Close()
-	if err := mem.Put("media/Still (2024).mkv", []byte("still"), 1, ""); err != nil {
+	const rel, sub = "media/Still (2024).mkv", "media/Still (2024).en.srt"
+	if err := mem.Put(rel, []byte("still"), 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Put(sub, []byte("subtitle"), 1, ""); err != nil {
 		t.Fatal(err)
 	}
 	repo := newMemoryRepo()
-	scanner := NewScanner(repo, nil, nil, ScannerConfig{})
+	queue := newRecordingJobQueue()
+	scanner := NewScanner(repo, queue, nil, ScannerConfig{})
 	ctx := t.Context()
 	if _, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}); err != nil {
 		t.Fatal(err)
 	}
-	stats, err := scanner.ScanDelta(ctx, DeltaTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: virtualPrefixStorage{mem}, DeletedPaths: []string{"media"}})
-	if err != nil || stats.MarkedMissing != 0 || repo.assetsByLibPath["1:media/Still (2024).mkv"].Status != "active" {
-		t.Fatalf("stale delete: %+v %v", stats, err)
+	if err := mem.Delete(sub); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := scanner.ScanDelta(ctx, DeltaTarget{
+		LibraryID: 1, Kind: LibraryKindMovie, Backend: virtualPrefixStorage{mem}, DeletedPaths: []string{"media", sub},
+	})
+	asset := repo.assetsByLibPath["1:"+rel]
+	if err != nil || stats.MarkedMissing != 0 || asset.Status != "active" || asset.SidecarDigest != "" {
+		t.Fatalf("virtual prefix delete: %+v asset=%+v err=%v", stats, asset, err)
+	}
+	queued, err := queue.ListRecent(ctx, 10, jobs.StateQueued, jobs.KindSubtitleExtract)
+	if err != nil || len(queued) != 1 {
+		t.Fatalf("queued subtitle refreshes = %d, err=%v", len(queued), err)
+	}
+	var payload SubtitleExtractPayload
+	if err := json.Unmarshal(queued[0].Payload, &payload); err != nil || payload.SidecarSubtitles == nil || len(payload.SidecarSubtitles) != 0 {
+		t.Fatalf("expected an explicit empty sidecar snapshot: %s (%v)", queued[0].Payload, err)
+	}
+}
+
+type failedStatStorage struct {
+	storage.Backend
+	err error
+}
+
+func (b failedStatStorage) Stat(context.Context, string) (storage.FileEntry, error) {
+	return storage.FileEntry{}, b.err
+}
+
+func TestScanDeltaRetriesUnverifiedDeletion(t *testing.T) {
+	ctx := t.Context()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+	const rel = "Gone (2024).mkv"
+	if err := mem.Put(rel, []byte("synthetic media"), 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	repo := newMemoryRepo()
+	scanner := NewScanner(repo, nil, nil, ScannerConfig{})
+	if _, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Delete(rel); err != nil {
+		t.Fatal(err)
+	}
+	unavailable := errors.New("storage temporarily unavailable")
+	delta := DeltaTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: failedStatStorage{mem, unavailable}, DeletedPaths: []string{rel}}
+	if stats, err := scanner.ScanDelta(ctx, delta); !errors.Is(err, unavailable) || stats.MarkedMissing != 0 {
+		t.Fatalf("unverified deletion: %+v %v", stats, err)
+	}
+	delta.Backend = mem
+	if stats, err := scanner.ScanDelta(ctx, delta); err != nil || stats.MarkedMissing != 1 {
+		t.Fatalf("retried deletion: %+v %v", stats, err)
 	}
 }
 

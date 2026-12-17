@@ -603,41 +603,46 @@ var (
 	_ EmbeddedSubtitleStore = (*PGExternalSubtitleStore)(nil)
 )
 
-func (s *PGExternalSubtitleStore) ReplaceExternalSubtitles(ctx context.Context, assetID int64, subs []ExternalSubtitleRecord) error {
-	if s == nil || s.pool == nil || assetID <= 0 {
-		return nil
-	}
+// ReplaceSidecarSubtitles writes only while the scan snapshot still owns the asset.
+func (s *PGExternalSubtitleStore) ReplaceSidecarSubtitles(ctx context.Context, assetID int64, mediaRevision int32, subtitleDigest string, subs []ExternalSubtitleRecord) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var raw []byte
-	if err := tx.QueryRow(ctx, `SELECT streams FROM media_assets WHERE id = $1 FOR UPDATE`, assetID).Scan(&raw); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) && len(subs) == 0 {
-			return nil
+	var digest string
+	if err := tx.QueryRow(ctx, `
+		SELECT streams, sidecar_digest FROM media_assets
+		WHERE id = $1 AND media_revision = $2 AND status = 'active'
+		FOR UPDATE`, assetID, mediaRevision).Scan(&raw, &digest); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
 		}
-		return err
+		return false, err
+	}
+	if ingest.SubtitleSidecarDigest(digest) != subtitleDigest {
+		return false, nil
 	}
 	existing, err := pg.DecodeAssetStreams(raw)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	var maxEmbedded int32 = -1
+	var maxPreserved int32 = -1
+	var manualDefault bool
 	next := make([]pg.AssetStreamJSON, 0, len(existing)+len(subs))
 	for _, st := range existing {
-		if st.IsExternal {
+		if st.FromSidecar {
 			continue
 		}
-		if st.StreamIndex > maxEmbedded {
-			maxEmbedded = st.StreamIndex
-		}
+		maxPreserved = max(maxPreserved, st.StreamIndex)
+		manualDefault = manualDefault || st.IsExternal && st.IsDefault
 		next = append(next, st)
 	}
 
-	baseIdx := maxEmbedded + 1
+	baseIdx := maxPreserved + 1
 	if baseIdx < 100 {
 		baseIdx = 100
 	}
@@ -655,20 +660,24 @@ func (s *PGExternalSubtitleStore) ReplaceExternalSubtitles(ctx context.Context, 
 			Codec:       codec,
 			Language:    sub.Language,
 			Title:       sub.Title,
-			IsDefault:   sub.IsDefault,
+			IsDefault:   sub.IsDefault && !manualDefault,
 			IsForced:    sub.IsForced,
 			IsExternal:  true,
+			FromSidecar: true,
 			BlobKey:     sub.BlobKey,
 		})
 	}
 	encoded, err := pg.EncodeAssetStreams(next)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE media_assets SET streams = $2::jsonb WHERE id = $1`, assetID, encoded); err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *PGExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, assetID int64, streamIndex int, blobKey string) error {

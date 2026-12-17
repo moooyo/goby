@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,8 +14,10 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -91,14 +94,14 @@ type stubExtSubStore struct {
 	subs map[int64][]media.ExternalSubtitleRecord
 }
 
-func (s *stubExtSubStore) ReplaceExternalSubtitles(_ context.Context, assetID int64, subs []media.ExternalSubtitleRecord) error {
+func (s *stubExtSubStore) ReplaceSidecarSubtitles(_ context.Context, assetID int64, _ int32, _ string, subs []media.ExternalSubtitleRecord) (bool, error) {
 	s.mu.Lock()
 	if s.subs == nil {
 		s.subs = make(map[int64][]media.ExternalSubtitleRecord)
 	}
 	s.subs[assetID] = append([]media.ExternalSubtitleRecord(nil), subs...)
 	s.mu.Unlock()
-	return nil
+	return true, nil
 }
 
 func TestAssetLocalIngestCoalescesSubtitlesAndSidecarNFO(t *testing.T) {
@@ -220,6 +223,167 @@ func TestAssetLocalIngestCoalescesSubtitlesAndSidecarNFO(t *testing.T) {
 	t.Fatalf("job %d did not reach state %q in time", jobID, jobs.StateDone)
 }
 
+func TestPG17SidecarReconciliationPreservesManualSubtitles(t *testing.T) {
+	pool := pgtest.Open(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	var libID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Movies', 'movie', '/media/movies') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatal(err)
+	}
+
+	const rel, sub = "Film (2024).mkv", "Film (2024).en.default.srt"
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+	put := func(path, contents string, mtime int64) {
+		t.Helper()
+		if err := mem.Put(path, []byte(contents), mtime, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(rel, "synthetic media", 1)
+	put(sub, "1\n00:00:01,000 --> 00:00:02,000\nFirst\n", 1)
+	target := ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: mem}
+	q := jobs.NewPGQueue(pool)
+	repo := ingest.NewPGRepository(pool)
+	scanner := ingest.NewScanner(repo, q, nil, ingest.ScannerConfig{DeferMetadataScrapeToSweeper: true})
+	fullScan := func() {
+		t.Helper()
+		if _, err := scanner.ScanLibrary(ctx, target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deltaScan := func(changed, deleted []string) {
+		t.Helper()
+		if _, err := scanner.ScanDelta(ctx, ingest.DeltaTarget{
+			LibraryID: libID, Kind: target.Kind, Backend: mem, ChangedPaths: changed, DeletedPaths: deleted,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fullScan()
+	var assetID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM media_assets WHERE library_id = $1 AND rel_path = $2`, libID, rel).Scan(&assetID); err != nil {
+		t.Fatal(err)
+	}
+	blobs := blob.NewMemoryStore()
+	manualKey, _, err := blobs.Put(ctx, strings.NewReader("manual translation"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.NewPGRepository(pool).AddExternalSubtitleStream(ctx, assetID, catalog.MediaStream{
+		Codec: "srt", Language: "fr", Title: "Manual", BlobKey: manualKey, IsDefault: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store := media.NewPGExternalSubtitleStore(pool)
+	runner := jobs.NewRunner(q, jobs.RunnerConfig{NodeID: "subtitle-test", Concurrency: 1, FallbackInterval: 10 * time.Millisecond})
+	RegisterAll(Deps{
+		Runner: runner, Blobs: blobs, ExternalSubtitleStore: store,
+		Subtitles:      media.NewSubtitlePipeline(media.SubtitlePipelineConfig{Blobs: blobs}),
+		TargetResolver: func(context.Context, int64) (ingest.LibraryTarget, error) { return target, nil },
+	})
+	drain := func(kind string, count int) {
+		t.Helper()
+		runner.Start(ctx)
+		defer runner.Stop()
+		for ctx.Err() == nil {
+			list, err := q.ListRecent(ctx, 10, "", kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := 0
+			for _, j := range list {
+				if j.State == jobs.StateFailed {
+					t.Fatalf("%s failed: %s", kind, j.LastError)
+				}
+				if j.State == jobs.StateDone {
+					done++
+				}
+			}
+			if done == count {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d %s jobs", count, kind)
+	}
+	readStreams := func(wantSidecars, wantEmbedded int) (revision int32, digest, sidecarKey string) {
+		t.Helper()
+		var raw []byte
+		if err := pool.QueryRow(ctx, `SELECT media_revision, sidecar_digest, streams FROM media_assets WHERE id = $1`, assetID).
+			Scan(&revision, &digest, &raw); err != nil {
+			t.Fatal(err)
+		}
+		streams, err := pg.DecodeAssetStreams(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var manual, sidecars, embedded int
+		indices := make(map[int32]bool)
+		for _, st := range streams {
+			if indices[st.StreamIndex] {
+				t.Fatalf("duplicate subtitle stream index: %+v", streams)
+			}
+			indices[st.StreamIndex] = true
+			switch {
+			case st.FromSidecar && st.IsExternal && !st.IsDefault && st.BlobKey != "":
+				sidecars++
+				sidecarKey = st.BlobKey
+			case st.IsExternal && !st.FromSidecar && st.IsDefault && st.BlobKey == manualKey && st.Title == "Manual":
+				manual++
+			case !st.IsExternal && !st.FromSidecar && st.StreamIndex == 2 && st.Codec == "srt":
+				embedded++
+			}
+		}
+		if manual != 1 || sidecars != wantSidecars || embedded != wantEmbedded || len(streams) != 1+wantSidecars+wantEmbedded {
+			t.Fatalf("unexpected streams: %+v", streams)
+		}
+		return revision, ingest.SubtitleSidecarDigest(digest), sidecarKey
+	}
+
+	drain(jobs.KindAssetLocalIngest, 1)
+	rev, oldDigest, oldKey := readStreams(1, 0)
+	if updated, _, err := repo.UpdateAssetProbeFacts(ctx, assetID, rev, probe.AssetFacts{
+		Container: "mkv", ProbeSource: probe.SourceRust,
+		Streams: []probe.StreamFacts{{Index: 2, Kind: probe.KindSubtitle, Codec: "srt"}},
+	}); err != nil || !updated {
+		t.Fatalf("update probe facts: %v, %v", updated, err)
+	}
+	readStreams(1, 1)
+
+	put(sub, "1\n00:00:01,000 --> 00:00:02,000\nUpdated\n", 2)
+	deltaScan([]string{sub}, nil)
+	if updated, err := store.ReplaceSidecarSubtitles(ctx, assetID, rev, oldDigest, nil); err != nil || updated {
+		t.Fatalf("outdated subtitle snapshot published: %v, %v", updated, err)
+	}
+	// An NFO-only change must not supersede the queued subtitle snapshot.
+	const nfo = "Film (2024).nfo"
+	put(nfo, "<movie><title>Film</title></movie>", 2)
+	deltaScan([]string{nfo}, nil)
+	drain(jobs.KindSubtitleExtract, 1)
+	if _, _, key := readStreams(1, 1); key == oldKey {
+		t.Fatal("changed sidecar was not published")
+	}
+
+	if err := mem.Delete(sub); err != nil {
+		t.Fatal(err)
+	}
+	deltaScan(nil, []string{sub})
+	drain(jobs.KindSubtitleExtract, 2)
+	readStreams(0, 1)
+
+	put(rel, "replaced media", 3)
+	fullScan()
+	newRev, digest, _ := readStreams(0, 0)
+	if newRev != rev+1 {
+		t.Fatalf("replacement revision = %d, want %d", newRev, rev+1)
+	}
+	if updated, err := store.ReplaceSidecarSubtitles(ctx, assetID, rev, digest, []media.ExternalSubtitleRecord{{BlobKey: oldKey}}); err != nil || updated {
+		t.Fatalf("outdated media revision published subtitles: %v, %v", updated, err)
+	}
+}
+
 type countingAssetResolver struct {
 	meta    media.AssetMeta
 	backend storage.Backend
@@ -318,6 +482,78 @@ func TestRunAssetLocalIngestSingleResolveAndMarkerDelegation(t *testing.T) {
 	}
 	if got := markCalls.Load(); got != 1 {
 		t.Fatalf("LocalIngestMarker calls after sweeper path = %d, want 1", got)
+	}
+}
+
+type failOnceIngestProber struct{ calls int }
+
+func (p *failOnceIngestProber) Probe(context.Context, storage.Backend, string) (probe.AssetFacts, error) {
+	p.calls++
+	if p.calls == 1 {
+		return probe.AssetFacts{}, gpupool.ErrPoolBusy
+	}
+	return probe.AssetFacts{Container: "mkv", DurationMS: 60_000, ProbeSource: probe.SourceRust}, nil
+}
+
+func TestPG17LocalIngestRetriesProbeBeforeCompleting(t *testing.T) {
+	ctx := t.Context()
+	pool := pgtest.Open(t)
+	repo := ingest.NewPGRepository(pool)
+	var libID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Movies', 'movie', '/media/movies') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatal(err)
+	}
+	const rel = "Film (2024).mkv"
+	recs, err := repo.UpsertBatch(ctx, libID, ingest.IngestBatch{LibraryWasEmpty: true, Assets: []ingest.ScannedAsset{{
+		RelPath: rel, FileSize: 1, MtimeNS: 1, Parsed: ingest.ParsePath(ingest.LibraryKindMovie, rel),
+	}}})
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("seed asset: %+v, %v", recs, err)
+	}
+	assetID := recs[0].AssetID
+	backend := storage.NewMemoryBackend()
+	t.Cleanup(func() { _ = backend.Close() })
+	resolver := &countingAssetResolver{backend: backend, meta: media.AssetMeta{
+		LibraryID: libID, AssetID: assetID, RelPath: rel, MediaRevision: 1, ProbeSource: probe.SourcePending,
+	}}
+	prober := &failOnceIngestProber{}
+	deps := Deps{AssetResolver: resolver, Analyzer: media.NewAnalyzer(media.AnalyzerConfig{
+		Prober: prober, ProbeRepo: repo, AssetResolver: resolver,
+	})}
+	sweeper := ingest.NewAssetLocalIngestSweeper(repo, ingest.LocalIngestSweeperConfig{
+		Process: func(ctx context.Context, a ingest.PendingLocalIngestAsset) error {
+			return RunAssetLocalIngest(ctx, deps, ingest.AssetLocalIngestPayload{
+				AssetID: a.AssetID, MediaRevision: a.MediaRevision, NeedsProbe: true,
+			})
+		},
+	})
+	if n, _, _, err := sweeper.SweepOnce(ctx, 0); err != nil || n != 0 {
+		t.Fatalf("busy probe completed %d assets, err=%v", n, err)
+	}
+	var revision int64
+	var attempts int
+	var source string
+	var waiting bool
+	if err := pool.QueryRow(ctx, `SELECT local_ingest_revision, local_ingest_attempts, probe_source,
+		COALESCE(local_ingest_next_retry_at > now(), false) FROM media_assets WHERE id = $1`, assetID).
+		Scan(&revision, &attempts, &source, &waiting); err != nil {
+		t.Fatal(err)
+	}
+	if revision != 0 || attempts != 1 || source != probe.SourcePending || !waiting || prober.calls != 1 {
+		t.Fatalf("busy probe: revision=%d attempts=%d source=%q backoff=%v calls=%d", revision, attempts, source, waiting, prober.calls)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE media_assets SET local_ingest_next_retry_at = now() WHERE id = $1`, assetID); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, err := sweeper.SweepOnce(ctx, 0); err != nil || n != 1 {
+		t.Fatalf("retry completed %d assets, err=%v", n, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT local_ingest_revision, local_ingest_attempts, probe_source FROM media_assets WHERE id = $1`, assetID).
+		Scan(&revision, &attempts, &source); err != nil {
+		t.Fatal(err)
+	}
+	if revision != 1 || attempts != 0 || source != probe.SourceRust || prober.calls != 2 {
+		t.Fatalf("successful retry: revision=%d attempts=%d source=%q calls=%d", revision, attempts, source, prober.calls)
 	}
 }
 

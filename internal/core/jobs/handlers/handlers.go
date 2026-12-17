@@ -227,7 +227,7 @@ func RegisterAll(deps Deps) {
 		if payload.AssetID <= 0 || deps.TargetResolver == nil || deps.Blobs == nil || deps.Subtitles == nil {
 			return nil
 		}
-		if len(payload.SidecarSubtitles) == 0 && len(payload.EmbeddedStreamIndices) == 0 {
+		if payload.SidecarSubtitles == nil && len(payload.EmbeddedStreamIndices) == 0 {
 			return nil
 		}
 		target, err := deps.TargetResolver(ctx, payload.LibraryID)
@@ -568,14 +568,17 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			media.DefaultRustProbeLimit,
 			false,
 		)
-		if probeErr != nil && deps.Logger != nil {
-			deps.Logger.Warn("background rust media probe failed",
-				"asset_id", asset.AssetID,
-				"rel_path", asset.RelPath,
-				"err", probeErr,
-			)
-		}
-		if probeRes.Updated {
+		if probeErr != nil {
+			if !probeRes.Updated {
+				return probeErr
+			}
+			// The analyzer recorded a terminal probe failure. Local sidecars still apply.
+			asset.ProbeSource = probe.SourceFailed
+			if deps.Logger != nil {
+				deps.Logger.Warn("background rust media probe failed",
+					"asset_id", asset.AssetID, "rel_path", asset.RelPath, "err", probeErr)
+			}
+		} else if probeRes.Updated {
 			alreadyProbed = true
 			probedChapters = probeRes.Facts.Chapters
 			inlineSubIndices = probeRes.EmbeddedSubIndices
@@ -592,7 +595,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 	// 2. Sidecar + embedded subtitle/font extraction within the same disk wake-up.
 	var subChanged bool
 	mergedEmbedded := mergeUniqueInts(payload.EmbeddedStreamIndices, inlineSubIndices)
-	if assetID > 0 && deps.Subtitles != nil && (len(payload.SidecarSubtitles) > 0 || len(mergedEmbedded) > 0) {
+	if assetID > 0 && deps.Subtitles != nil && (payload.SidecarSubtitles != nil || len(mergedEmbedded) > 0) {
 		subPayload := ingest.SubtitleExtractPayload{
 			LibraryID:             libraryID,
 			ItemID:                firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID),
@@ -601,8 +604,9 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			MediaRevision:         mediaRev,
 			EmbeddedStreamIndices: mergedEmbedded,
 			SidecarSubtitles:      payload.SidecarSubtitles,
+			SubtitleDigest:        payload.SubtitleDigest,
 		}
-		if len(subPayload.SidecarSubtitles) > 0 {
+		if subPayload.SidecarSubtitles != nil {
 			sidecarUpdated, err := deps.Subtitles.IngestSidecarSubtitles(ctx, backend, subPayload, deps.ExternalSubtitleStore, maxSubtitleBytes)
 			if err != nil {
 				return err
@@ -633,7 +637,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 
 	// 3. Container chapter promotion and fast Intro/Credits marker analysis.
 	var markersChanged bool
-	if payload.NeedsProbe && deps.Analyzer != nil && asset.AssetID > 0 {
+	if payload.NeedsProbe && deps.Analyzer != nil && asset.AssetID > 0 && asset.ProbeSource != probe.SourceFailed {
 		markersUpdated, mErr := deps.Analyzer.AnalyzeChaptersAndMarkers(
 			ctx,
 			asset.AssetID,
@@ -710,7 +714,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 		}
 	}
 	if deps.LocalIngestMarker != nil && assetID > 0 && mediaRev > 0 {
-		_ = deps.LocalIngestMarker(ctx, assetID, mediaRev)
+		return deps.LocalIngestMarker(ctx, assetID, mediaRev)
 	}
 	return nil
 }

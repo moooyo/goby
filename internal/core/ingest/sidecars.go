@@ -732,6 +732,12 @@ func formatCombinedSidecarDigest(metaDigest, subDigest string) string {
 	return "m:" + metaDigest + "|s:" + subDigest
 }
 
+// SubtitleSidecarDigest returns just the subtitle component of a scan digest.
+func SubtitleSidecarDigest(combined string) string {
+	_, digest, _ := parseCombinedSidecarDigest(combined)
+	return digest
+}
+
 func parseCombinedSidecarDigest(combined string) (metaDigest, subDigest string, hasDigest bool) {
 	if combined == "" {
 		return "", "", false

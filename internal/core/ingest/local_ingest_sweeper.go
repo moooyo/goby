@@ -115,20 +115,20 @@ func (r *PGRepository) ClaimPendingLocalIngestAssets(ctx context.Context, afterI
 	return out, nil
 }
 
-// MarkLocalIngestRevision advances media_assets.local_ingest_revision to at
-// least mediaRevision so the asset leaves media_assets_local_ingest_pending_idx.
+// MarkLocalIngestRevision completes local ingest for the current media revision.
 func (r *PGRepository) MarkLocalIngestRevision(ctx context.Context, assetID int64, mediaRevision int32) error {
 	if r == nil || r.pool == nil || assetID <= 0 || mediaRevision <= 0 {
 		return nil
 	}
 	_, err := r.pool.Exec(ctx, `
 		UPDATE media_assets
-		SET local_ingest_revision      = GREATEST(local_ingest_revision, $2::bigint),
+		SET local_ingest_revision      = media_revision,
 		    local_ingest_attempts      = 0,
 		    local_ingest_next_retry_at = NULL,
 		    updated_at                 = now()
 		WHERE id = $1
-		  AND local_ingest_revision < $2::bigint`,
+		  AND media_revision = $2::integer
+		  AND local_ingest_revision < media_revision`,
 		assetID, mediaRevision,
 	)
 	return err

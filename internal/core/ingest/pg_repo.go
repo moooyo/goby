@@ -880,18 +880,19 @@ type AssetProbeRepository interface {
 }
 
 type preservedExternalStream struct {
-	kind      string
-	codec     string
-	language  string
-	title     string
-	isDefault bool
-	isForced  bool
-	blobKey   string
+	kind        string
+	codec       string
+	language    string
+	title       string
+	isDefault   bool
+	isForced    bool
+	fromSidecar bool
+	blobKey     string
 }
 
 // UpdateAssetProbeFacts atomically persists Rust probe metadata onto media_assets,
 // replaces embedded streams in media_assets.streams JSONB while preserving and
-// re-indexing external sidecar streams, backfills unprobed playable_segments windows
+// re-indexing all external streams, backfills unprobed playable_segments windows
 // (including multi-episode chapter splits), and merges container chapter markers into
 // media_assets.markers JSONB while preserving manual markers.
 func (r *PGRepository) UpdateAssetProbeFacts(
@@ -944,13 +945,14 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 				continue
 			}
 			externalStreams = append(externalStreams, preservedExternalStream{
-				kind:      st.Kind,
-				codec:     st.Codec,
-				language:  st.Language,
-				title:     st.Title,
-				isDefault: st.IsDefault,
-				isForced:  st.IsForced,
-				blobKey:   st.BlobKey,
+				kind:        st.Kind,
+				codec:       st.Codec,
+				language:    st.Language,
+				title:       st.Title,
+				isDefault:   st.IsDefault,
+				isForced:    st.IsForced,
+				fromSidecar: st.FromSidecar,
+				blobKey:     st.BlobKey,
 			})
 		}
 		probedStreamRows := buildProbedMediaStreamRows(assetID, facts.Streams, externalStreams)

@@ -105,11 +105,11 @@ type splitBlobSubStore struct {
 	subs []media.ExternalSubtitleRecord
 }
 
-func (s *splitBlobSubStore) ReplaceExternalSubtitles(_ context.Context, _ int64, subs []media.ExternalSubtitleRecord) error {
+func (s *splitBlobSubStore) ReplaceSidecarSubtitles(_ context.Context, _ int64, _ int32, _ string, subs []media.ExternalSubtitleRecord) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.subs = append([]media.ExternalSubtitleRecord(nil), subs...)
-	return nil
+	return true, nil
 }
 
 func (s *splitBlobSubStore) snapshot() []media.ExternalSubtitleRecord {

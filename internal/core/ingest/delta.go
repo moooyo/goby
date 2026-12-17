@@ -11,11 +11,6 @@ import (
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-type rootDeltaMediaEntry struct {
-	relPath string
-	entry   storage.FileEntry
-}
-
 // ScanDelta applies an optional trusted incremental set of changed and deleted
 // paths without walking or loading the full library.
 //
@@ -67,9 +62,9 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 	}
 
 	var (
-		dirPrefixes      []string
-		rootMediaEntries []rootDeltaMediaEntry
-		rootSidecars     []bufferedSidecar
+		dirPrefixes         []string
+		rootMediaEntries    []storage.FileEntry
+		refreshRootSidecars bool
 	)
 	for _, p := range changedPaths {
 		if err := ctx.Err(); err != nil {
@@ -77,39 +72,27 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 		}
 		entry, statErr := target.Backend.Stat(ctx, p)
 		if statErr != nil {
-			if isContextError(statErr) {
-				return stats, statErr
-			}
 			if isStorageNotFound(statErr) {
 				deletedSet[p] = struct{}{}
-				if IsSidecarFile(p) {
-					if dir := cleanDir(p); dir != "." && dir != "" {
-						dirPrefixes = append(dirPrefixes, dir)
-					}
-				}
 				continue
 			}
-			stats.Errors++
-			continue
+			return stats, fmt.Errorf("ingest: stat changed path %q: %w", p, statErr)
 		}
 		if entry.IsDir {
 			dirPrefixes = append(dirPrefixes, p)
 			continue
 		}
 		dir := cleanDir(p)
-		if dir != "." && dir != "" {
+		if dir != "." {
 			dirPrefixes = append(dirPrefixes, dir)
 			continue
 		}
 		switch classifyCleanPath(p) {
 		case scanFileMedia:
-			rootMediaEntries = append(rootMediaEntries, rootDeltaMediaEntry{relPath: p, entry: entry})
-		case scanFileSubtitle:
-			rootSidecars = append(rootSidecars, bufferedSidecar{kind: sidecarKindSubtitle, relPath: p, size: entry.Size, mtimeNS: entry.MtimeNS})
-		case scanFileMetadata:
-			rootSidecars = append(rootSidecars, bufferedSidecar{kind: sidecarKindMetadata, relPath: p, size: entry.Size, mtimeNS: entry.MtimeNS})
-		case scanFileArtwork:
-			rootSidecars = append(rootSidecars, bufferedSidecar{kind: sidecarKindArtwork, relPath: p, size: entry.Size, mtimeNS: entry.MtimeNS})
+			entry.RelPath = p
+			rootMediaEntries = append(rootMediaEntries, entry)
+		case scanFileSubtitle, scanFileMetadata, scanFileArtwork:
+			refreshRootSidecars = true
 		}
 	}
 
@@ -140,10 +123,20 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 		}
 	}
 
-	// Reconcile any media files located directly at the library root without
-	// walking the entire root tree.
-	if len(rootMediaEntries) > 0 {
-		if err := s.reconcileRootDeltaMedia(ctx, target, rootMediaEntries, rootSidecars, relocatedOld, &stats, &touchedItemIDs); err != nil {
+	for p := range deletedSet {
+		if cleanDir(p) == "." && IsSidecarFile(p) {
+			refreshRootSidecars = true
+			break
+		}
+	}
+	// Use the current sibling files for a root sidecar notice, including
+	// deletions. The listing, not the notification, determines the snapshot.
+	if refreshRootSidecars {
+		if err := s.reconcileRootDeltaDirectory(ctx, target, relocatedOld, &stats, &touchedItemIDs); err != nil {
+			return stats, err
+		}
+	} else if len(rootMediaEntries) > 0 {
+		if err := s.reconcileRootDeltaMedia(ctx, target, rootMediaEntries, relocatedOld, &stats, &touchedItemIDs); err != nil {
 			return stats, err
 		}
 	}
@@ -185,18 +178,13 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 				// Path still exists on storage; ignore stale delete notification.
 				continue
 			}
-			if isContextError(statErr) {
-				return stats, statErr
-			}
 			if !isStorageNotFound(statErr) {
-				// Transient storage error; cannot prove deletion.
-				stats.Errors++
-				continue
+				return stats, fmt.Errorf("ingest: confirm deletion of %q: %w", d, statErr)
 			}
 
 			switch {
 			case IsSidecarFile(d):
-				if dir := cleanDir(d); dir != "." && dir != "" && !prefixCoveredBy(dir, dirPrefixes) {
+				if dir := cleanDir(d); dir != "." && !prefixCoveredBy(dir, dirPrefixes) {
 					refreshSidecarDs = append(refreshSidecarDs, dir)
 				}
 			case IsMediaFile(d):
@@ -219,12 +207,8 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 			}
 		}
 
-		// Reconcile directories where a sidecar was deleted so sidecar_digest updates.
+		// Walk the prefix directly: object stores need no directory entry.
 		for _, dir := range collapseNestedPrefixes(refreshSidecarDs) {
-			entry, statErr := target.Backend.Stat(ctx, dir)
-			if statErr != nil || !entry.IsDir {
-				continue
-			}
 			if err := runPrefixScan(dir); err != nil {
 				return stats, err
 			}
@@ -244,28 +228,40 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 	return stats, nil
 }
 
+func (s *Scanner) reconcileRootDeltaDirectory(ctx context.Context, target DeltaTarget, relocatedOld map[string]struct{}, stats *ScanStats, touched *touchedItemSet) error {
+	reader, ok := target.Backend.(storage.DirReader)
+	if !ok {
+		return errors.New("ingest: storage cannot list root directory for sidecar reconciliation")
+	}
+	entries, err := reader.ReadDir(ctx, "")
+	if err != nil {
+		return fmt.Errorf("ingest: list root sidecars for library %d: %w", target.LibraryID, err)
+	}
+	state := treeScanState{
+		scanner:         s,
+		target:          LibraryTarget{LibraryID: target.LibraryID, Kind: target.Kind, Backend: target.Backend},
+		stats:           stats,
+		touchedItemIDs:  touched,
+		relocatedOld:    relocatedOld,
+		enqueuedParents: make(map[string]struct{}),
+	}
+	if err := state.addDirEntries(ctx, "", entries); err != nil {
+		return err
+	}
+	return state.flushPending(ctx)
+}
+
 func (s *Scanner) reconcileRootDeltaMedia(
 	ctx context.Context,
 	target DeltaTarget,
-	rootMediaEntries []rootDeltaMediaEntry,
-	rootSidecars []bufferedSidecar,
+	rootMediaEntries []storage.FileEntry,
 	relocatedOld map[string]struct{},
 	stats *ScanStats,
 	touchedItemIDs *touchedItemSet,
 ) error {
-	partSidecars := newSidecarIndex()
-	for _, sc := range rootSidecars {
-		addBufferedSidecar(partSidecars, nil, sc)
-	}
-	partSidecars.finalize()
-
-	var (
-		changedTasks []probeTask
-		unchanged    []ExistingAsset
-	)
-	for _, rm := range rootMediaEntries {
-		rel := rm.relPath
-		entry := rm.entry
+	var changedTasks []probeTask
+	for _, entry := range rootMediaEntries {
+		rel := entry.RelPath
 		stats.FilesVisited++
 		prev, hasPrev, err := s.loadSingleExistingAsset(ctx, target.LibraryID, rel)
 		if err != nil {
@@ -273,9 +269,6 @@ func (s *Scanner) reconcileRootDeltaMedia(
 		}
 		if hasPrev && isUnchangedMedia(prev, entry, s.cfg.MtimeTolerance) {
 			stats.UnchangedSkipped++
-			if s.queue != nil && !partSidecars.isEmpty() {
-				unchanged = append(unchanged, prev)
-			}
 			continue
 		}
 		nextRev := int32(1)
@@ -299,8 +292,6 @@ func (s *Scanner) reconcileRootDeltaMedia(
 	if err := s.reconcileBatch(ctx, reconcilePlan{
 		target:          lt,
 		changedTasks:    changedTasks,
-		unchanged:       unchanged,
-		sidecars:        partSidecars,
 		enqueuedParents: make(map[string]struct{}),
 		relocatedOld:    relocatedOld,
 		stats:           stats,
@@ -308,7 +299,7 @@ func (s *Scanner) reconcileRootDeltaMedia(
 	}); err != nil {
 		return err
 	}
-	if len(changedTasks) > 0 || len(unchanged) > 0 {
+	if len(changedTasks) > 0 {
 		stats.Partitions++
 	}
 	return nil

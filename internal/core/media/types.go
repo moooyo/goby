@@ -122,7 +122,7 @@ type ExternalSubtitleRecord struct {
 
 // ExternalSubtitleStore persists external sidecar subtitle streams for an asset.
 type ExternalSubtitleStore interface {
-	ReplaceExternalSubtitles(ctx context.Context, assetID int64, subs []ExternalSubtitleRecord) error
+	ReplaceSidecarSubtitles(ctx context.Context, assetID int64, mediaRevision int32, subtitleDigest string, subs []ExternalSubtitleRecord) (bool, error)
 }
 
 // EmbeddedSubtitleStore optionally updates extracted blob keys on embedded

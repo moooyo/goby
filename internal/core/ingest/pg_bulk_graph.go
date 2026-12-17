@@ -630,6 +630,7 @@ type bulkMediaStreamRow struct {
 	IsDefault     bool
 	IsForced      bool
 	IsExternal    bool
+	FromSidecar   bool
 	BlobKey       string
 }
 
@@ -736,6 +737,7 @@ func appendAssetStreamRows(dst []bulkMediaStreamRow, aid int64, a *ScannedAsset)
 			IsDefault:   info.IsDefault,
 			IsForced:    info.IsForced,
 			IsExternal:  true,
+			FromSidecar: true,
 		})
 		nextExternalIdx++
 	}
@@ -815,6 +817,7 @@ func buildProbedMediaStreamRows(
 			IsDefault:   es.isDefault,
 			IsForced:    es.isForced,
 			IsExternal:  true,
+			FromSidecar: es.fromSidecar,
 			BlobKey:     es.blobKey,
 		})
 		nextExtIdx++

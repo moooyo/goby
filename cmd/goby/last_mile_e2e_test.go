@@ -122,8 +122,8 @@ type memEmbeddedSubStore struct {
 	blobs  map[int]string
 }
 
-func (s *memEmbeddedSubStore) ReplaceExternalSubtitles(context.Context, int64, []media.ExternalSubtitleRecord) error {
-	return nil
+func (s *memEmbeddedSubStore) ReplaceSidecarSubtitles(context.Context, int64, int32, string, []media.ExternalSubtitleRecord) (bool, error) {
+	return true, nil
 }
 
 func (s *memEmbeddedSubStore) SetEmbeddedSubtitleBlob(_ context.Context, _ int64, streamIndex int, blobKey string) error {
