@@ -1442,6 +1442,72 @@ test('natural completion cancels queued progress and ignores late pause', async 
 });
 
 
+test('replay after completion opens a new progress session at the selected position', async (t) => {
+  for (const [name, seekMs] of [['from the beginning', null], ['after seeking back', 2_390_000]] as const) {
+    await t.test(name, async () => {
+      const progress: PlaybackProgressRequest[] = [];
+      const stops: PlaybackStopRequest[] = [];
+      const h = createHarness({ apiOverrides: {
+        startPlaybackSession: async (req) => {
+          h.sessionCalls.push({ req });
+          return makeSession({
+            playback_id: String(1_200_000_000_000 + h.sessionCalls.length),
+            position_ms: req.start_position_ms ?? 0,
+          });
+        },
+        reportProgress: async (req) => { progress.push(req); },
+        reportStop: async (req) => {
+          stops.push(req);
+          return { item_id: req.item_id, watched: true, position_ms: 0, play_count: 1, favorite: false, last_played_unix: 1 };
+        },
+      } });
+      const c = h.controller;
+      c.loadMedia({ itemId: 101, restart: false });
+      await flushMicrotasks();
+      const firstSession = c.getSnapshot().session!;
+      c.confirmPresentation(c.getSnapshot().sessionEpoch);
+      c.onVideoEnded(firstSession.duration_ms / 1000);
+      assert.equal(c.getSnapshot().ended, true);
+      assert.equal(stops[0]?.reason, 'completed');
+
+      if (seekMs !== null) {
+        c.onVideoSeeked(seekMs, false, true);
+        assert.equal(c.getSnapshot().ended, false);
+        h.clock.advance(8_000);
+        assert.equal(progress.length, 1, 'seeking must not report progress on the stopped session');
+        assert.equal(h.sessionCalls.length, 1, 'seeking alone must not open a new session');
+      }
+
+      c.onVideoPlay();
+      await flushMicrotasks();
+      const startMs = seekMs ?? 0;
+      assert.equal(h.sessionCalls.length, 2);
+      const replay = h.sessionCalls[1]!.req;
+      assert.equal(replay.playback_id, undefined);
+      assert.notEqual(replay.create_op_id, h.sessionCalls[0]!.req.create_op_id);
+      assert.equal(replay.start_position_ms, startMs);
+      const replayId = c.getSnapshot().session!.playback_id;
+      assert.notEqual(replayId, firstSession.playback_id);
+
+      c.onVideoPlay();
+      c.confirmPresentation(c.getSnapshot().sessionEpoch);
+      c.onVideoTimeUpdate(startMs + 1_000);
+      h.clock.advance(8_000);
+      assert.equal(h.sessionCalls.length, 2, 'attaching the replay must not open another session');
+      assert.deepEqual(progress.slice(1).map((req) => [req.playback_id, req.event_seq, req.position_ms]), [
+        [replayId, 1, startMs],
+        [replayId, 2, startMs + 1_000],
+      ]);
+      c.sendStopOnce();
+      assert.deepEqual(stops.map((req) => [req.playback_id, req.reason]), [
+        [firstSession.playback_id, 'completed'],
+        [replayId, 'normal'],
+      ]);
+      c.dispose();
+    });
+  }
+});
+
 test('presentation and stop use one sequence; retries reuse the entire terminal operation', async () => {
   const progress: PlaybackProgressRequest[] = [];
   const stops: PlaybackStopRequest[] = [];

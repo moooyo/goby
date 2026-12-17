@@ -32,7 +32,7 @@ export class ProgressReporter {
   private eventSeq = 0;
   private presented = false;
   private presentedEpoch = -1;
-  private stopped = false;
+  private stopKind: 'ended' | 'other' | null = null;
   private unloadFlushed = false;
 
   constructor(deps: PlayerControllerDeps) {
@@ -40,7 +40,11 @@ export class ProgressReporter {
   }
 
   isStopped(): boolean {
-    return this.stopped;
+    return this.stopKind !== null;
+  }
+
+  isStoppedAfterEnd(): boolean {
+    return this.stopKind === 'ended';
   }
 
   getBifCache(): BifThumbnailCache | null {
@@ -50,7 +54,7 @@ export class ProgressReporter {
   resetForMediaLoad(): void {
     this.clearTimers();
     this.disposeBifCache();
-    this.stopped = false;
+    this.stopKind = null;
     this.unloadFlushed = false;
   }
 
@@ -62,7 +66,7 @@ export class ProgressReporter {
   prepareForNegotiation(): void {
     this.stopHeartbeat();
     this.clearSeekedProgressTimer();
-    this.stopped = false;
+    this.stopKind = null;
     this.unloadFlushed = false;
   }
 
@@ -72,7 +76,7 @@ export class ProgressReporter {
     latestPosMs: number,
     isActiveValid: boolean,
   ): void {
-    if (!session || this.stopped || this.presentedEpoch === epoch || !isActiveValid) return;
+    if (!session || this.isStopped() || this.presentedEpoch === epoch || !isActiveValid) return;
     this.presentedEpoch = epoch;
     this.presented = true;
     void this.deps.api
@@ -144,8 +148,8 @@ export class ProgressReporter {
     isEnded: boolean,
     onStateChanged?: () => void,
   ): void {
-    if (this.stopped || !session) return;
-    this.stopped = true;
+    if (this.isStopped() || !session) return;
+    this.stopKind = isEnded ? 'ended' : 'other';
     this.stopHeartbeat();
     this.clearSeekedProgressTimer();
     const event: PlaybackStopRequest = {
@@ -158,7 +162,7 @@ export class ProgressReporter {
   }
 
   flushOnUnload(session: PlaybackSessionResponse | null, latestPosMs: number): void {
-    if (this.unloadFlushed || this.stopped || !session) return;
+    if (this.unloadFlushed || this.isStopped() || !session) return;
     this.unloadFlushed = true;
     this.deps.api.reportProgressKeepalive({
       ...this.nextEvent(session, latestPosMs),

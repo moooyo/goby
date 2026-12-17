@@ -565,8 +565,9 @@ export class PlayerController {
   }
 
   onVideoPlay(): void {
-    if (this.progress.isStopped() && this.state.ended) {
-      this.negotiator.setResumeTargetMs(0);
+    // Seeking away from the end clears the UI flag, not the terminal session.
+    if (this.progress.isStoppedAfterEnd() && this.isSessionAttached(this.state.sessionEpoch)) {
+      this.negotiator.setResumeTargetMs(this.state.ended ? 0 : this.latestPosMs);
       this.startNegotiation(true);
       return;
     }
