@@ -230,44 +230,46 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
         );
 
         if (pcmSink) {
-          const rawBuf =
-            preReadRawBuf ??
-            (await readResponseBytesAbortable(resp, segAc.signal, countBytes));
-          if (!respReleased) {
-            ctx.store.releaseResponse(resp);
-            respReleased = true;
-          }
-          if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
-          if (rawBuf.byteLength === 0) {
-            throw new RetryableSegmentError('CMAF segment empty response body');
-          }
-
           const decoder = ctx.getWasmAudioDecoder();
-          if (decoder.directPcmSupported && typeof decoder.decodePcm === 'function') {
-            let decodeFailed = false;
-            const targetChannels = Math.max(
-              1,
-              Math.min(ctx.track.channels ?? 2, pcmSink.maxChannels),
-            );
-            const decodePromise = decoder.decodePcm(
-              rawBuf,
-              ctx.track.codec,
-              targetChannels,
-              pcmSink.sampleRate,
-              segAc.signal,
-              { reset: wasmFirstInEpoch, transferInput: true },
-            );
-            decodePromise.catch(() => {
-              decodeFailed = true;
-            });
+          const targetChannels = Math.max(
+            1,
+            Math.min(ctx.track.channels ?? 2, pcmSink.maxChannels),
+          );
+          const useStreamingPcm = Boolean(
+            !preReadRawBuf &&
+              resp.body &&
+              decoder.streamingPcmSupported &&
+              typeof decoder.decodePcmStream === 'function',
+          );
 
-            if (canLookahead) {
-              scheduleLookahead(nextIdx, () => decodeFailed);
-            }
-
-            let decodedPcm: WasmAudioPcmResult;
+          if (useStreamingPcm) {
+            let streamResult: { readonly totalBytes: number; readonly emittedChunks: number };
             try {
-              decodedPcm = await decodePromise;
+              streamResult = await decoder.decodePcmStream!(resp.body!, {
+                codec: ctx.track.codec,
+                maxChannels: targetChannels,
+                targetSampleRate: pcmSink.sampleRate,
+                reset: wasmFirstInEpoch,
+                flushEof: isLastSeg,
+                signal: segAc.signal,
+                onBytes: countBytes,
+                onPcmChunk: (chunk) => {
+                  if (!ctx.isActive() || ctx.signal.aborted) return;
+                  if (!ctx.isInitSent()) {
+                    ctx.markInitSent();
+                  }
+                  if (chunk.frames > 0 && chunk.channels.length > 0) {
+                    const ptsSec = chunk.firstPtsMs / 1000 + (pcmSink.timestampOffsetSec ?? 0);
+                    pcmSink.appendPcmSegment({
+                      channels: chunk.channels,
+                      frames: chunk.frames,
+                      sampleRate: chunk.sampleRate || pcmSink.sampleRate,
+                      ptsSec,
+                    });
+                    state.hasReceivedAnySegment = true;
+                  }
+                },
+              });
             } catch (werr) {
               cancelLookahead();
               if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
@@ -276,22 +278,17 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
               ctx.onFatalError(msg, { code: 'wasm_decode_failed', deterministic: true });
               return 'stop';
             }
-            wasmFirstInEpoch = false;
+            if (!respReleased) {
+              ctx.store.releaseResponse(resp);
+              respReleased = true;
+            }
             if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
-
+            if (streamResult.totalBytes === 0) {
+              throw new RetryableSegmentError('CMAF segment empty response body');
+            }
+            wasmFirstInEpoch = false;
             if (!ctx.isInitSent()) {
               ctx.markInitSent();
-            }
-            if (decodedPcm.frames > 0 && decodedPcm.channels.length > 0) {
-              const ptsSec =
-                decodedPcm.firstPtsMs / 1000 + (pcmSink.timestampOffsetSec ?? 0);
-              pcmSink.appendPcmSegment({
-                channels: decodedPcm.channels,
-                frames: decodedPcm.frames,
-                sampleRate: decodedPcm.sampleRate || pcmSink.sampleRate,
-                ptsSec,
-              });
-              state.hasReceivedAnySegment = true;
             }
             if (isLastSeg && !state.hasReceivedAnySegment) {
               ctx.onFatalError('WASM audio decoder produced no frames', {
@@ -300,12 +297,82 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
               });
               return 'stop';
             }
+            if (canLookahead) {
+              scheduleLookahead(nextIdx, () => false);
+            }
           } else {
-            ctx.onFatalError('WASM audio decoder does not support direct PCM decode', {
-              code: 'wasm_decode_failed',
-              deterministic: true,
-            });
-            return 'stop';
+            const rawBuf =
+              preReadRawBuf ??
+              (await readResponseBytesAbortable(resp, segAc.signal, countBytes));
+            if (!respReleased) {
+              ctx.store.releaseResponse(resp);
+              respReleased = true;
+            }
+            if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
+            if (rawBuf.byteLength === 0) {
+              throw new RetryableSegmentError('CMAF segment empty response body');
+            }
+
+            if (decoder.directPcmSupported && typeof decoder.decodePcm === 'function') {
+              let decodeFailed = false;
+              const decodePromise = decoder.decodePcm(
+                rawBuf,
+                ctx.track.codec,
+                targetChannels,
+                pcmSink.sampleRate,
+                segAc.signal,
+                { reset: wasmFirstInEpoch, transferInput: true },
+              );
+              decodePromise.catch(() => {
+                decodeFailed = true;
+              });
+
+              if (canLookahead) {
+                scheduleLookahead(nextIdx, () => decodeFailed);
+              }
+
+              let decodedPcm: WasmAudioPcmResult;
+              try {
+                decodedPcm = await decodePromise;
+              } catch (werr) {
+                cancelLookahead();
+                if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
+                if (werr instanceof Error && werr.name === 'AbortError') return 'stop';
+                const msg = werr instanceof Error ? werr.message : 'WASM audio PCM decode failed';
+                ctx.onFatalError(msg, { code: 'wasm_decode_failed', deterministic: true });
+                return 'stop';
+              }
+              wasmFirstInEpoch = false;
+              if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
+
+              if (!ctx.isInitSent()) {
+                ctx.markInitSent();
+              }
+              if (decodedPcm.frames > 0 && decodedPcm.channels.length > 0) {
+                const ptsSec =
+                  decodedPcm.firstPtsMs / 1000 + (pcmSink.timestampOffsetSec ?? 0);
+                pcmSink.appendPcmSegment({
+                  channels: decodedPcm.channels,
+                  frames: decodedPcm.frames,
+                  sampleRate: decodedPcm.sampleRate || pcmSink.sampleRate,
+                  ptsSec,
+                });
+                state.hasReceivedAnySegment = true;
+              }
+              if (isLastSeg && !state.hasReceivedAnySegment) {
+                ctx.onFatalError('WASM audio decoder produced no frames', {
+                  code: 'wasm_decode_failed',
+                  deterministic: true,
+                });
+                return 'stop';
+              }
+            } else {
+              ctx.onFatalError('WASM audio decoder does not support direct PCM decode', {
+                code: 'wasm_decode_failed',
+                deterministic: true,
+              });
+              return 'stop';
+            }
           }
         } else if (useStreaming) {
           const decoder = ctx.getWasmAudioDecoder();

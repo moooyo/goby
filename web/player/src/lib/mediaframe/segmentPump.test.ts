@@ -1491,3 +1491,76 @@ test('pumpWasmAudioTrack streams GBRA chunks progressively via transcodeStream w
     globalThis.fetch = origFetch;
   }
 });
+
+test('pumpTrackSegments consumes inlined init_mp4_b64 directly without issuing GET init.mp4', async () => {
+  const origFetch = globalThis.fetch;
+  const fetchedUrls: string[] = [];
+  const initBytes = makeInit(0x5a);
+  const initB64 = Buffer.from(initBytes).toString('base64');
+  const frag0 = makeFrag(1);
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    fetchedUrls.push(url);
+    if (url.includes('init.mp4')) {
+      assert.fail(`unexpected GET init.mp4 request when init_mp4_b64 is inlined: ${url}`);
+    }
+    return makeChunkedResponse([frag0], {
+      'X-Goby-Seg-Index': '0',
+      'X-Goby-Seg-Count': '1',
+    });
+  }) as typeof fetch;
+
+  try {
+    const store = new SegmentFetchStore();
+    const ac = new AbortController();
+    const appended: Array<{ readonly bytes: Uint8Array; readonly isInit: boolean }> = [];
+    let initSent = false;
+    let eosCount = 0;
+
+    const track: NativeStreamTrackDTO = {
+      codec: 'avc1.640028',
+      init_url: '/media/v1/assets/9/video/init.mp4',
+      init_mp4_b64: initB64,
+      segment_url_template: '/media/v1/assets/9/video/seg/{index}.m4s',
+    };
+
+    await pumpTrackSegments({
+      manifest: { duration_ms: 4000, grid_duration_ms: 4000 },
+      track,
+      fromMs: 0,
+      signal: ac.signal,
+      store,
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => initSent,
+      markInitSent: () => {
+        initSent = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: (data, isInit) => {
+        appended.push({ bytes: data.slice(), isInit: Boolean(isInit) });
+      },
+      getWasmAudioDecoder: () => {
+        throw new Error('WASM decoder should not be used for video track');
+      },
+      onEndOfStream: () => {
+        eosCount += 1;
+      },
+      onFatalError: (r) => assert.fail(`unexpected fatal error: ${r}`),
+    });
+
+    assert.equal(eosCount, 1);
+    assert.equal(initSent, true);
+    assert.equal(fetchedUrls.length, 1);
+    assert.ok(!fetchedUrls.some((u) => u.includes('init.mp4')));
+    assert.equal(appended.length, 2);
+    assert.equal(appended[0]!.isInit, true);
+    assert.deepEqual(appended[0]!.bytes, initBytes);
+    assert.equal(appended[1]!.isInit, false);
+    assert.deepEqual(appended[1]!.bytes, frag0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

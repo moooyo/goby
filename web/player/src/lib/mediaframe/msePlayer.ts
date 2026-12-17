@@ -28,6 +28,7 @@ import {
   SeekCoordinator,
 } from './seekCoordinator.ts';
 import { MediaTransport } from './mediaTransport.ts';
+import { decodeBase64InitMp4 } from './cmafSegmentPump.ts';
 import {
   pumpTrackSegments,
   type SegmentPumpSample,
@@ -71,6 +72,8 @@ export interface NativeMediaFramePlayerOptions {
   wasmAudioDecoder?: WasmAudioDecoder;
   /** Optional factory for injecting a custom PcmAudioEngine (used in unit tests). */
   pcmAudioEngineFactory?: () => PcmAudioEngine;
+  /** Initial Night Mode / Dialogue Boost state applied to Direct PCM AudioWorklet graph. */
+  nightMode?: boolean;
   /** Optional debounce window (ms) for coalescing rapid consecutive unbuffered seeks. */
   rapidSeekDebounceMs?: number;
 }
@@ -139,6 +142,7 @@ export class NativeMediaFramePlayer {
   private seekDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private autoQuality = true;
   private mmsStreamingAllowed = true;
+  private nightMode = false;
 
   constructor(opts: NativeMediaFramePlayerOptions, engine: DetectedMseEngine) {
     this.video = opts.video;
@@ -147,6 +151,7 @@ export class NativeMediaFramePlayer {
     this.startSec = Math.max(0, opts.startSec ?? 0);
     this.parallelDownloads = opts.parallelDownloads ?? 1;
     this.onBytes = opts.onBytes;
+    this.nightMode = Boolean(opts.nightMode);
     const prerollMs = this.manifest.preroll_ms;
     this.leadSec =
       typeof prerollMs === 'number' && Number.isFinite(prerollMs) && prerollMs > 0
@@ -189,6 +194,7 @@ export class NativeMediaFramePlayer {
       ? {
           codec: requestedAudio.codec,
           init_url: requestedAudio.init_url,
+          init_mp4_b64: requestedAudio.init_mp4_b64,
           segment_url_template: requestedAudio.segment_url_template,
           seek_url_template: requestedAudio.seek_url_template,
           wasm_raw: requestedAudio.wasm_raw,
@@ -349,6 +355,14 @@ export class NativeMediaFramePlayer {
 
   attach(): void {
     this.dispatch({ type: 'START' });
+  }
+
+  setNightMode(enabled: boolean): void {
+    this.nightMode = Boolean(enabled);
+    if (this.isTerminal()) return;
+    for (const tp of this.tracks) {
+      tp.pcmEngine?.setNightMode(this.nightMode);
+    }
   }
 
   destroy(): void {
@@ -602,6 +616,7 @@ export class NativeMediaFramePlayer {
         return {
           codec: variant.codec,
           init_url: variant.init_url,
+          init_mp4_b64: variant.init_mp4_b64,
           segment_url_template: variant.segment_url_template,
           seek_url_template: variant.seek_url_template,
           timestamp_offset_ms: variant.timestamp_offset_ms,
@@ -614,6 +629,7 @@ export class NativeMediaFramePlayer {
         return {
           codec: target.codec,
           init_url: target.init_url,
+          init_mp4_b64: target.init_mp4_b64,
           segment_url_template: target.segment_url_template,
           seek_url_template: target.seek_url_template,
           wasm_raw: target.wasm_raw,
@@ -720,11 +736,22 @@ export class NativeMediaFramePlayer {
     for (const track of initialTracks) {
       if (track.wasm_raw) {
         this.getWasmAudioDecoder().prewarm?.();
-      } else if (track.init_url) {
-        try {
-          this.fetchStore.prefetchInit(this.resolveUrl(track.init_url));
-        } catch {
-          // Defer invalid URL error handling to pumpTrackSegments after sourceopen.
+      } else {
+        const inlinedInit = decodeBase64InitMp4(track.init_mp4_b64);
+        if (inlinedInit) {
+          if (track.init_url) {
+            try {
+              this.fetchStore.setCachedInit(this.resolveUrl(track.init_url), inlinedInit);
+            } catch {
+              // Ignore invalid init_url when inlined init_mp4_b64 is already present.
+            }
+          }
+        } else if (track.init_url) {
+          try {
+            this.fetchStore.prefetchInit(this.resolveUrl(track.init_url));
+          } catch {
+            // Defer invalid URL error handling to pumpTrackSegments after sourceopen.
+          }
         }
       }
 
@@ -933,6 +960,9 @@ export class NativeMediaFramePlayer {
     const engine = this.pcmAudioEngineFactory
       ? this.pcmAudioEngineFactory()
       : new PcmAudioEngine();
+    if (this.nightMode) {
+      engine.setNightMode(true);
+    }
     try {
       await engine.init(this.video, 48_000, audioTrack.channels ?? 2);
     } catch {
@@ -1176,6 +1206,7 @@ export class NativeMediaFramePlayer {
     const trackChanged =
       (tp.queue ? nextMimeType !== tp.queue.getMimeType() : nextTrack.codec !== tp.track.codec) ||
       nextTrack.init_url !== tp.track.init_url ||
+      nextTrack.init_mp4_b64 !== tp.track.init_mp4_b64 ||
       nextTrack.segment_url_template !== tp.track.segment_url_template ||
       this.trackTimestampOffsetSec(nextTrack) !== this.trackTimestampOffsetSec(tp.track);
     tp.abortController?.abort();
