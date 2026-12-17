@@ -12,7 +12,7 @@ This document set describes the current single-instance implementation. The [his
 | How does a file become a searchable item? What is preserved on rename, deletion or restore? | [Library, storage and recovery](library-and-storage.md) |
 | What is a play, where does the time come from, and who may cancel work? | [Playback, delivery and compute](playback.md) |
 | What guided the single-instance convergence? | [Target architecture](target-architecture.md) |
-| Which workload limits are measured and what remains open? | [Post-simplification benchmarks](../benchmarks/single-instance-simplification.md), [capacity evidence](../benchmarks/execution-boundaries.md) and [engineering handoff](../handoff.md) |
+| Which workload limits are measured and what remains open? | [v9 A/B benchmarks](../benchmarks/v9-architecture-convergence.md), [post-simplification benchmarks](../benchmarks/single-instance-simplification.md), [capacity evidence](../benchmarks/execution-boundaries.md) and [engineering handoff](../handoff.md) |
 
 ## System model
 
@@ -24,22 +24,22 @@ flowchart LR
     Native --> Core["Catalog, identity, planning and playstate"]
     Ops --> Core
     Emby --> Core
-    Core --> PG[("PostgreSQL 17 (state + custom_blobs)")]
-    Core -->|"CatalogProjector / direct callbacks"| Index["goby-search (disk mmap Tantivy)"]
+    Core --> PG[("PostgreSQL 17 (state + JSONB media_assets + custom_blobs)")]
+    Core -->|"direct CatalogDelta"| Index["In-process Go search + memProjection"]
     Web -->|"stateless signed media requests"| Media["Media delivery"]
     Emby --> Media
     Media --> Origin[("Read-only media")]
     Media --> Blobs[("Explicit split blobs: PG custom_blobs & local NVMe derivatives")]
-    Media --> Cache["Local segment cache (memfd Arena + sendfile)"]
-    Media --> Scheduler["Compute scheduler (EDF + handle reuse)"]
-    Scheduler -->|"helperwire IDL + SCM_RIGHTS + memfd Slab"| Worker["goby-video-worker / goby-cpu-worker"]
+    Media --> Cache["Local segment cache (memfd Arena + /proc/self/fd sendfile)"]
+    Media --> Scheduler["Compute scheduler (EDF + in-place OpSeek)"]
+    Scheduler -->|"single-parse helperwire + SCM_RIGHTS + memfd Slab"| Worker["goby-video-worker / goby-cpu-worker"]
     Jobs["Ingest and maintenance"] --> PG
     Jobs --> Origin
     Jobs --> Blobs
     Jobs --> Worker
 ```
 
-One `goby` server process owns all HTTP surfaces (including optional embedded Web Player and Web Admin SPAs served via `internal/webui` with precompressed gzip, startup ETags, and content-hashed WASM/JS assets when built with `-tags embed_ui`), domain services, scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary and also stores small irreplaceable curated assets (`custom_blobs`). Three locally managed, zero-network Rust subprocess binaries isolate native dependencies: `goby-search` owns the disk-backed `MmapDirectory` Tantivy full-text index (`GOBY_SEARCH_DIR`, defaulting to `<GOBY_BLOB_DIR>/search`, with an atomic `goby_search_meta.json` watermark for zero-downtime warm restarts and an in-RAM fallback for tests), `goby-video-worker` isolates GPU/FFmpeg/libplacebo/libass transcoding (unified 3-stage async pipeline with safe Rust `libplacebo` atlas and VA-API texture-pool management), and `goby-cpu-worker` executes canonical Tier-1 MKV/MP4 indexing & CMAF/GBRA remuxing (`goby-mediaframe`), probing, subtitle extraction with authoritative `.ass-fonts.json` / `.pgs-manifest.json` sidecars, thumbnails/BIF, and zero-copy `mmap` HarfBuzz font scanning/subsetting (`scan_font_names`).
+One `goby` server process owns all HTTP surfaces (including the unified multi-entry embedded Web Player and Web Admin SPA built with build-time `.gz` sidecars and served via `internal/webui` when built with `-tags embed_ui`), domain services, lock-free in-memory catalog projection & pure-Go BM25/CJK/prefix search (`internal/platform/search`), scheduling, and background jobs. PostgreSQL 17 is the sole durable transaction boundary and stores inlined JSONB stream/attachment/marker metadata on `media_assets` alongside curated `custom_blobs`. Two locally managed, loopback-only Rust subprocess binaries isolate native media dependencies: `goby-video-worker` isolates GPU/FFmpeg/libplacebo/libass transcoding (unified 3-stage async pipeline with in-place `OpSeek`, recycled `AvFrame` rings, safe Rust `libplacebo` atlas/VA-API/QSV/CUDA/DoVi texture pools, and warm `ASS_Library` pooling for tracks without embedded `[Fonts]`), and `goby-cpu-worker` executes pure-Rust `#![forbid(unsafe_code)]` Tier-1 MKV/MP4 indexing & CMAF/GBRA remuxing with an in-worker LRU index cache (`mp4_demux.rs`/`mkv_demux.rs`/`demux_cache.rs`), multi-slot concurrent `AudioSessionPool` transcoding, zero-decode HEVC/HDR10+ probing, parallel BIF generation, direct-codec image resizing, subtitle extraction, and `mmap` HarfBuzz font subsetting.
 
 ### Four decisions that shape the system
 
