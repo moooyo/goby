@@ -61,6 +61,17 @@ type Pools struct {
 	Background *pgxpool.Pool
 }
 
+// PreferredBackground returns Background if configured, falling back to Foreground.
+func (p *Pools) PreferredBackground() *pgxpool.Pool {
+	if p == nil {
+		return nil
+	}
+	if p.Background != nil {
+		return p.Background
+	}
+	return p.Foreground
+}
+
 // PoolStats captures point-in-time connection statistics for one named PG pool.
 type PoolStats struct {
 	Pool          string

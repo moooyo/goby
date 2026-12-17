@@ -50,7 +50,7 @@ emcc -O3 -flto -msimd128 goby_audio_wasm.c \
   -sMODULARIZE=1 -sEXPORT_ES6=1 -sALLOW_MEMORY_GROWTH=1 \
   -sFILESYSTEM=0 -sSUPPORT_ERRNO=0 -sMALLOC=emmalloc -sASSERTIONS=0 \
   -sENVIRONMENT=web,worker,node \
-  -sEXPORTED_FUNCTIONS='["_goby_audio_create","_goby_audio_reset","_goby_audio_destroy","_goby_audio_init_ptr","_goby_audio_init_len","_goby_audio_media_ptr","_goby_audio_media_len","_goby_audio_build_flac_init","_goby_audio_transcode_gbra","_goby_audio_stream_begin","_goby_audio_feed_gbra_chunk","_goby_audio_stream_finish","_goby_audio_decode_gbra_pcm","_goby_audio_pcm_ptr","_goby_audio_pcm_frames","_goby_audio_pcm_channels","_goby_audio_pcm_sample_rate","_goby_audio_pcm_first_pts_ms","_malloc","_free"]' \
+  -sEXPORTED_FUNCTIONS='["_goby_audio_create","_goby_audio_reset","_goby_audio_destroy","_goby_audio_init_ptr","_goby_audio_init_len","_goby_audio_media_ptr","_goby_audio_media_len","_goby_audio_build_flac_init","_goby_audio_transcode_gbra","_goby_audio_stream_begin","_goby_audio_feed_gbra_chunk","_goby_audio_stream_finish","_goby_audio_decode_gbra_pcm","_goby_audio_pcm_stream_reset","_goby_audio_feed_gbra_pcm_chunk","_goby_audio_pcm_stream_flush","_goby_audio_pcm_ptr","_goby_audio_pcm_channel_ptr","_goby_audio_pcm_frames","_goby_audio_pcm_channels","_goby_audio_pcm_sample_rate","_goby_audio_pcm_first_pts_ms","_malloc","_free"]' \
   -sEXPORTED_RUNTIME_METHODS='["HEAPU8","HEAPF32"]' \
   -o /work/goby_audio.mjs
 EOF

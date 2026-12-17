@@ -276,7 +276,7 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 		} else if wSpec.AudioCodec != "" && !strings.EqualFold(wSpec.AudioCodec, "copy") {
 			wSpec.AudioBitrateBPS = hwspec.DefaultAudioBitrateBPS(wSpec.AudioCodec, wSpec.AudioChannels)
 		}
-		if req.Claims.SegmentEndMS > 0 && req.Claims.SegmentEndMS > req.StartMS {
+		if len(req.SegmentSchedule) == 0 && req.Claims.SegmentEndMS > 0 && req.Claims.SegmentEndMS > req.StartMS {
 			wSpec.DurationMS = req.Claims.SegmentEndMS - req.StartMS
 		}
 		if v := req.Asset.Video; v != nil {

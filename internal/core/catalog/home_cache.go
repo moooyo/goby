@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cache"
@@ -25,12 +26,86 @@ const (
 	homeKindLatest homeCacheKind = 4
 )
 
+type accessPolicyKey struct {
+	hasMaxRating bool
+	maxRating    int16
+	blockedTags  []string
+}
+
+func (p accessPolicyKey) equal(other accessPolicyKey) bool {
+	return p.hasMaxRating == other.hasMaxRating &&
+		p.maxRating == other.maxRating &&
+		slices.Equal(p.blockedTags, other.blockedTags)
+}
+
+func (p accessPolicyKey) clone() accessPolicyKey {
+	return accessPolicyKey{
+		hasMaxRating: p.hasMaxRating,
+		maxRating:    p.maxRating,
+		blockedTags:  slices.Clone(p.blockedTags),
+	}
+}
+
+func normalizeAccessPolicy(access UserAccess) (accessPolicyKey, uint64) {
+	if !access.HasItemFilters() {
+		return accessPolicyKey{}, 0
+	}
+	var pk accessPolicyKey
+	if access.MaxParentalRating != nil {
+		pk.hasMaxRating = true
+		pk.maxRating = *access.MaxParentalRating
+	}
+	if len(access.BlockedTags) > 0 {
+		tags := make([]string, 0, len(access.BlockedTags))
+		for _, raw := range access.BlockedTags {
+			if norm := strings.ToLower(strings.TrimSpace(raw)); norm != "" {
+				tags = append(tags, norm)
+			}
+		}
+		if len(tags) > 0 {
+			slices.Sort(tags)
+			tags = slices.Compact(tags)
+			pk.blockedTags = tags
+		}
+	}
+	if !pk.hasMaxRating && len(pk.blockedTags) == 0 {
+		return accessPolicyKey{}, 0
+	}
+	return pk, hashAccessPolicyKey(pk)
+}
+
+func hashAccessPolicyKey(pk accessPolicyKey) uint64 {
+	const (
+		offset64 uint64 = 14695981039346656037
+		prime64  uint64 = 1099511628211
+	)
+	h := offset64
+	if pk.hasMaxRating {
+		h ^= 1
+		h *= prime64
+		h ^= uint64(uint16(pk.maxRating))
+		h *= prime64
+	}
+	h ^= uint64(len(pk.blockedTags))
+	h *= prime64
+	for _, tag := range pk.blockedTags {
+		for i := 0; i < len(tag); i++ {
+			h ^= uint64(tag[i])
+			h *= prime64
+		}
+		h ^= 0xff
+		h *= prime64
+	}
+	return h
+}
+
 type homeCacheKey struct {
-	userID   int64
-	kind     homeCacheKind
-	allLibs  bool
-	limit    int
-	libsHash uint64
+	userID     int64
+	kind       homeCacheKind
+	allLibs    bool
+	limit      int
+	libsHash   uint64
+	policyHash uint64
 }
 
 type homeFlightKey struct {
@@ -40,9 +115,10 @@ type homeFlightKey struct {
 }
 
 type sharedLatestKey struct {
-	allLibs  bool
-	limit    int
-	libsHash uint64
+	allLibs    bool
+	limit      int
+	libsHash   uint64
+	policyHash uint64
 }
 
 type sharedLatestFlightKey struct {
@@ -52,6 +128,7 @@ type sharedLatestFlightKey struct {
 
 type homeCacheEntry struct {
 	libIDs []int64
+	policy accessPolicyKey
 	catGen uint64
 	psGen  uint64
 	full   HomeResult
@@ -60,12 +137,13 @@ type homeCacheEntry struct {
 
 type sharedLatestEntry struct {
 	libIDs []int64
+	policy accessPolicyKey
 	catGen uint64
 	items  []ItemSummary
 }
 
 func hashHomeKey(key homeCacheKey) uint64 {
-	h := uint64(key.userID) ^ (uint64(key.kind) * 0x9e3779b97f4a7c15) ^ key.libsHash
+	h := uint64(key.userID) ^ (uint64(key.kind) * 0x9e3779b97f4a7c15) ^ key.libsHash ^ (key.policyHash * 0xbf58476d1ce4e5b9)
 	h ^= h >> 33
 	h *= 0xff51afd7ed558ccd
 	h ^= h >> 33
@@ -73,7 +151,7 @@ func hashHomeKey(key homeCacheKey) uint64 {
 }
 
 func hashSharedLatestKey(key sharedLatestKey) uint64 {
-	h := key.libsHash ^ (uint64(key.limit) * 0x9e3779b97f4a7c15)
+	h := key.libsHash ^ (uint64(key.limit) * 0x9e3779b97f4a7c15) ^ (key.policyHash * 0xbf58476d1ce4e5b9)
 	if key.allLibs {
 		h ^= 1
 	}
@@ -198,7 +276,7 @@ func (c *userHomeCache) expireNano() int64 {
 	return c.now().Add(c.ttl).UnixNano()
 }
 
-func (c *userHomeCache) GetFull(key homeCacheKey, sortedLibs []int64, catGen, psGen uint64) (HomeResult, bool) {
+func (c *userHomeCache) GetFull(key homeCacheKey, sortedLibs []int64, policy accessPolicyKey, catGen, psGen uint64) (HomeResult, bool) {
 	if c == nil || c.inner == nil {
 		return HomeResult{}, false
 	}
@@ -206,34 +284,36 @@ func (c *userHomeCache) GetFull(key homeCacheKey, sortedLibs []int64, catGen, ps
 	if !ok || ent == nil {
 		return HomeResult{}, false
 	}
-	if ent.catGen != catGen || ent.psGen != psGen || !slices.Equal(ent.libIDs, sortedLibs) {
+	if ent.catGen != catGen || ent.psGen != psGen || !slices.Equal(ent.libIDs, sortedLibs) || !ent.policy.equal(policy) {
 		return HomeResult{}, false
 	}
 	return cloneHomeResult(ent.full), true
 }
 
-func (c *userHomeCache) SetFull(key homeCacheKey, sortedLibs []int64, catGen, psGen uint64, res HomeResult) {
+func (c *userHomeCache) SetFull(key homeCacheKey, sortedLibs []int64, policy accessPolicyKey, catGen, psGen uint64, res HomeResult) {
 	if c == nil || c.inner == nil {
 		return
 	}
 	cloned := cloneHomeResult(res)
 	libsCopy := slices.Clone(sortedLibs)
+	policyCopy := policy.clone()
 	exp := c.expireNano()
 	ent := &homeCacheEntry{
 		libIDs: libsCopy,
+		policy: policyCopy,
 		catGen: catGen,
 		psGen:  psGen,
 		full:   cloned,
 	}
 	c.inner.PutConditional(key, false, 0, func(existing *homeCacheEntry, exists bool) (*homeCacheEntry, int64, bool) {
-		if exists && existing != nil && slices.Equal(existing.libIDs, libsCopy) && (existing.catGen > catGen || existing.psGen > psGen) {
+		if exists && existing != nil && slices.Equal(existing.libIDs, libsCopy) && existing.policy.equal(policyCopy) && (existing.catGen > catGen || existing.psGen > psGen) {
 			return existing, 0, false
 		}
 		return ent, exp, true
 	}, nil)
 }
 
-func (c *userHomeCache) GetSection(key homeCacheKey, sortedLibs []int64, catGen, psGen uint64) ([]ItemSummary, bool) {
+func (c *userHomeCache) GetSection(key homeCacheKey, sortedLibs []int64, policy accessPolicyKey, catGen, psGen uint64) ([]ItemSummary, bool) {
 	if c == nil || c.inner == nil {
 		return nil, false
 	}
@@ -241,27 +321,29 @@ func (c *userHomeCache) GetSection(key homeCacheKey, sortedLibs []int64, catGen,
 	if !ok || ent == nil {
 		return nil, false
 	}
-	if ent.catGen != catGen || ent.psGen != psGen || !slices.Equal(ent.libIDs, sortedLibs) {
+	if ent.catGen != catGen || ent.psGen != psGen || !slices.Equal(ent.libIDs, sortedLibs) || !ent.policy.equal(policy) {
 		return nil, false
 	}
 	return cloneItemSummaries(ent.items), true
 }
 
-func (c *userHomeCache) SetSection(key homeCacheKey, sortedLibs []int64, catGen, psGen uint64, items []ItemSummary) {
+func (c *userHomeCache) SetSection(key homeCacheKey, sortedLibs []int64, policy accessPolicyKey, catGen, psGen uint64, items []ItemSummary) {
 	if c == nil || c.inner == nil {
 		return
 	}
 	cloned := cloneItemSummaries(items)
 	libsCopy := slices.Clone(sortedLibs)
+	policyCopy := policy.clone()
 	exp := c.expireNano()
 	ent := &homeCacheEntry{
 		libIDs: libsCopy,
+		policy: policyCopy,
 		catGen: catGen,
 		psGen:  psGen,
 		items:  cloned,
 	}
 	c.inner.PutConditional(key, false, 0, func(existing *homeCacheEntry, exists bool) (*homeCacheEntry, int64, bool) {
-		if exists && existing != nil && slices.Equal(existing.libIDs, libsCopy) && (existing.catGen > catGen || existing.psGen > psGen) {
+		if exists && existing != nil && slices.Equal(existing.libIDs, libsCopy) && existing.policy.equal(policyCopy) && (existing.catGen > catGen || existing.psGen > psGen) {
 			return existing, 0, false
 		}
 		return ent, exp, true
@@ -269,8 +351,8 @@ func (c *userHomeCache) SetSection(key homeCacheKey, sortedLibs []int64, catGen,
 }
 
 // GetSharedLatest returns a cloned user-state-free Latest shelf shared across
-// all users with the exact same library set and limit.
-func (c *userHomeCache) GetSharedLatest(key sharedLatestKey, sortedLibs []int64, catGen uint64) ([]ItemSummary, bool) {
+// all users with the exact same library set, item-filter policy, and limit.
+func (c *userHomeCache) GetSharedLatest(key sharedLatestKey, sortedLibs []int64, policy accessPolicyKey, catGen uint64) ([]ItemSummary, bool) {
 	if c == nil || c.sharedLatest == nil {
 		return nil, false
 	}
@@ -278,28 +360,30 @@ func (c *userHomeCache) GetSharedLatest(key sharedLatestKey, sortedLibs []int64,
 	if !ok || ent == nil {
 		return nil, false
 	}
-	if ent.catGen != catGen || !slices.Equal(ent.libIDs, sortedLibs) {
+	if ent.catGen != catGen || !slices.Equal(ent.libIDs, sortedLibs) || !ent.policy.equal(policy) {
 		return nil, false
 	}
 	return cloneStaticItemSummaries(ent.items), true
 }
 
 // SetSharedLatest stores a user-state-free Latest shelf shared across all users
-// with the same library set and limit.
-func (c *userHomeCache) SetSharedLatest(key sharedLatestKey, sortedLibs []int64, catGen uint64, items []ItemSummary) {
+// with the same library set, item-filter policy, and limit.
+func (c *userHomeCache) SetSharedLatest(key sharedLatestKey, sortedLibs []int64, policy accessPolicyKey, catGen uint64, items []ItemSummary) {
 	if c == nil || c.sharedLatest == nil {
 		return
 	}
 	cloned := cloneStaticItemSummaries(items)
 	libsCopy := slices.Clone(sortedLibs)
+	policyCopy := policy.clone()
 	exp := c.expireNano()
 	ent := &sharedLatestEntry{
 		libIDs: libsCopy,
+		policy: policyCopy,
 		catGen: catGen,
 		items:  cloned,
 	}
 	c.sharedLatest.PutConditional(key, false, 0, func(existing *sharedLatestEntry, exists bool) (*sharedLatestEntry, int64, bool) {
-		if exists && existing != nil && slices.Equal(existing.libIDs, libsCopy) && existing.catGen > catGen {
+		if exists && existing != nil && slices.Equal(existing.libIDs, libsCopy) && existing.policy.equal(policyCopy) && existing.catGen > catGen {
 			return existing, 0, false
 		}
 		return ent, exp, true

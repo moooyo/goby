@@ -52,21 +52,16 @@ func TestNodePlaybackPressureGatesBackgroundClaims(t *testing.T) {
 	n.Jobs().Start(ctx)
 	defer n.Jobs().Stop()
 	select {
-	case <-entered:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	select {
 	case k := <-entered:
 		t.Fatalf("claimed %s under foreground pressure", k)
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(80 * time.Millisecond):
 	}
-	if pending, running, _, err := q.CountByState(ctx); err != nil || pending != 2 || running != 1 {
+	if pending, running, _, err := q.CountByState(ctx); err != nil || pending != 3 || running != 0 {
 		t.Fatalf("queued=%d running=%d err=%v", pending, running, err)
 	}
 	stop()
 	n.Scheduler().ReleaseSession(11)
-	for range 2 {
+	for range 3 {
 		select {
 		case <-entered:
 		case <-ctx.Done():

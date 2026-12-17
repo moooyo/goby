@@ -569,18 +569,21 @@ const (
 			 AND ci.deleted_at IS NULL
 		)` + pgContainerRollupBodySQL
 
-	// pgApplyWatchedCountDeltaSQL performs an O(1) incremental watched_count update
-	// on warm user_container_state ancestor rows for a single-item watched flip
-	// ($3 = +1 for false->true, -1 for true->false) without scanning sibling episodes.
-	// Any ancestor that lacks a warm row, drops to watched_count=0, has its series
-	// NextUp anchor (last_watched_*) affected, or raced with a newer rollup refresh
-	// is returned in fallback_container_ids for exact full recomputation.
+	// pgApplyWatchedCountDeltaSQL performs an O(1) incremental watched_count and
+	// last_watched_* update on warm user_container_state ancestor rows for a
+	// single-item watched flip ($3 = +1 for false->true, -1 for true->false)
+	// without scanning sibling episodes. Forward series watching updates
+	// last_watched_* in place; any ancestor that lacks a warm row, drops to
+	// watched_count=0, unwatches its current last_watched_item_id, or raced with
+	// a newer rollup refresh is returned in fallback_container_ids for exact
+	// full recomputation.
 	pgApplyWatchedCountDeltaSQL = `
 		WITH item_meta AS (
 			SELECT
 				ci.id,
 				ci.kind,
 				COALESCE(uis.watched, FALSE) AS uis_watched,
+				uis.last_played_at AS uis_last_played_at,
 				uis.updated_at AS uis_updated_at
 			FROM catalog_items ci
 			LEFT JOIN user_item_state uis
@@ -598,6 +601,7 @@ const (
 				anc.group_num,
 				anc.item_num,
 				im.uis_watched,
+				GREATEST(im.uis_last_played_at, $4::timestamptz) AS effective_played_at,
 				im.uis_updated_at
 			FROM item_meta im
 			JOIN (
@@ -622,6 +626,7 @@ const (
 				a.container_kind,
 				a.group_num,
 				a.item_num,
+				a.effective_played_at,
 				COALESCE(ccc.leaf_count, 0) AS leaf_count,
 				(
 					ucs.container_id IS NOT NULL
@@ -632,41 +637,16 @@ const (
 						($3::integer > 0 AND a.uis_watched)
 						OR ($3::integer < 0 AND NOT a.uis_watched)
 					)
-					AND (
-						(
-							$3::integer < 0
-							AND ucs.watched_count + $3::integer > 0
-							AND ucs.last_watched_item_id IS DISTINCT FROM $2::bigint
-						)
-						OR (
-							$3::integer > 0
-							AND (
-								a.container_kind <> 'series'
-								OR (
-									ucs.last_watched_item_id IS NOT NULL
-									AND ucs.last_watched_item_id <> $2::bigint
-									AND (
-										($4::timestamptz IS NULL AND ucs.last_watched_at IS NOT NULL)
-										OR (ucs.last_watched_at IS NOT NULL AND $4::timestamptz IS NOT NULL AND ucs.last_watched_at > $4::timestamptz)
-										OR (
-											ucs.last_watched_at IS NOT DISTINCT FROM $4::timestamptz
-											AND (ucs.last_watched_group_num, ucs.last_watched_item_num, ucs.last_watched_item_id)
-												> (a.group_num, a.item_num, $2::bigint)
-										)
-									)
-								)
-							)
-						)
-					)
+					AND ucs.last_watched_item_id IS DISTINCT FROM $2::bigint
+					AND ($3::integer > 0 OR ucs.watched_count + $3::integer > 0)
 				) AS delta_safe,
 				(
 					$3::integer > 0
-					AND a.container_kind <> 'series'
 					AND (
 						ucs.last_watched_item_id IS NULL
-						OR ($4::timestamptz IS NOT NULL AND (ucs.last_watched_at IS NULL OR $4::timestamptz > ucs.last_watched_at))
+						OR (a.effective_played_at IS NOT NULL AND (ucs.last_watched_at IS NULL OR a.effective_played_at > ucs.last_watched_at))
 						OR (
-							ucs.last_watched_at IS NOT DISTINCT FROM $4::timestamptz
+							ucs.last_watched_at IS NOT DISTINCT FROM a.effective_played_at
 							AND (a.group_num, a.item_num, $2::bigint)
 								> (ucs.last_watched_group_num, ucs.last_watched_item_num, ucs.last_watched_item_id)
 						)
@@ -686,8 +666,8 @@ const (
 			SET
 				watched_count = LEAST(cs.leaf_count, GREATEST(0, ucs.watched_count + $3::integer)),
 				last_played_at = CASE
-					WHEN $4::timestamptz IS NULL THEN ucs.last_played_at
-					ELSE GREATEST(COALESCE(ucs.last_played_at, '-infinity'::timestamptz), $4::timestamptz)
+					WHEN cs.effective_played_at IS NULL THEN ucs.last_played_at
+					ELSE GREATEST(COALESCE(ucs.last_played_at, '-infinity'::timestamptz), cs.effective_played_at)
 				END,
 				last_watched_item_id = CASE
 					WHEN cs.replaces_last_watched THEN $2::bigint
@@ -702,7 +682,7 @@ const (
 					ELSE ucs.last_watched_item_num
 				END,
 				last_watched_at = CASE
-					WHEN cs.replaces_last_watched THEN $4::timestamptz
+					WHEN cs.replaces_last_watched THEN cs.effective_played_at
 					ELSE ucs.last_watched_at
 				END,
 				updated_at = clock_timestamp()
@@ -1182,7 +1162,7 @@ func orderingTupleGreater(g1, i1 int32, id1 int64, g2, i2 int32, id2 int64) bool
 }
 
 // isContainerDeltaSafe mirrors pgApplyWatchedCountDeltaSQL's delta_safe predicate
-// so callers and unit tests can verify exact O(1) eligibility vs NextUp fallback.
+// so callers and unit tests can verify exact O(1) eligibility vs fallback.
 func isContainerDeltaSafe(cs containerDeltaState, ev itemDeltaEvent) bool {
 	if ev.Delta != 1 && ev.Delta != -1 {
 		return false
@@ -1199,31 +1179,33 @@ func isContainerDeltaSafe(cs containerDeltaState, ev itemDeltaEvent) bool {
 	if (ev.Delta > 0 && !ev.ItemWatchedNow) || (ev.Delta < 0 && ev.ItemWatchedNow) {
 		return false
 	}
-	if ev.Delta < 0 {
-		return cs.WatchedCount+ev.Delta > 0 && cs.LastWatchedItemID != ev.ItemID
-	}
-	// ev.Delta > 0: non-series containers (season/album) do not drive HomeNextUp.
-	if cs.ContainerKind != "series" {
-		return true
-	}
-	// Series container is delta-safe only when its existing last_watched_* NextUp
-	// anchor strictly outranks the newly watched episode (marking an older/already-passed
-	// episode watched without invalidating HomeNextUp).
-	if cs.LastWatchedItemID <= 0 || cs.LastWatchedItemID == ev.ItemID {
+	if cs.LastWatchedItemID > 0 && cs.LastWatchedItemID == ev.ItemID {
 		return false
 	}
-	if !ev.HasLastPlayedAt && cs.HasLastWatchedAt {
+	if ev.Delta < 0 {
+		return cs.WatchedCount+ev.Delta > 0
+	}
+	return true
+}
+
+// containerDeltaReplacesLastWatched mirrors pgApplyWatchedCountDeltaSQL's
+// replaces_last_watched predicate for O(1) forward last_watched_* updates.
+func containerDeltaReplacesLastWatched(cs containerDeltaState, ev itemDeltaEvent) bool {
+	if ev.Delta <= 0 {
+		return false
+	}
+	if cs.LastWatchedItemID <= 0 {
 		return true
 	}
-	if cs.HasLastWatchedAt && ev.HasLastPlayedAt && cs.LastWatchedAt.After(ev.LastPlayedAt) {
+	if ev.HasLastPlayedAt && (!cs.HasLastWatchedAt || ev.LastPlayedAt.After(cs.LastWatchedAt)) {
 		return true
 	}
 	sameTimestamp := (!cs.HasLastWatchedAt && !ev.HasLastPlayedAt) ||
 		(cs.HasLastWatchedAt && ev.HasLastPlayedAt && cs.LastWatchedAt.Equal(ev.LastPlayedAt))
 	if sameTimestamp {
 		return orderingTupleGreater(
-			cs.LastWatchedGroupNum, cs.LastWatchedItemNum, cs.LastWatchedItemID,
 			ev.GroupNum, ev.ItemNum, ev.ItemID,
+			cs.LastWatchedGroupNum, cs.LastWatchedItemNum, cs.LastWatchedItemID,
 		)
 	}
 	return false

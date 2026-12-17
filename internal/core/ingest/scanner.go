@@ -77,6 +77,10 @@ type IngestBatch struct {
 	// library had zero persisted media_assets rows before the scan started.
 	// Only when true may PGRepository skip in-transaction FOR UPDATE binding lookups.
 	LibraryWasEmpty bool
+	// DeferMetadataScrape marks newly inserted scrapable catalog_items with
+	// metadata_scrape_pending = true so MetadataScrapeSweeper handles online
+	// metadata scraping without inserting per-item KindMetadataScrape jobs.
+	DeferMetadataScrape bool
 }
 
 // UpsertedRecord reports the persisted database identifiers for an upserted asset.
@@ -287,6 +291,10 @@ type ScannerConfig struct {
 	// assets (no discovered sidecar files/subtitles), letting AssetLocalIngestSweeper
 	// claim them in keyset batches via media_assets.(local_ingest_revision < media_revision).
 	DeferProbeOnlyToSweeper bool
+	// DeferMetadataScrapeToSweeper skips inserting per-item KindMetadataScrape rows
+	// into the durable jobs table, instead flagging newly inserted catalog_items with
+	// metadata_scrape_pending = true for MetadataScrapeSweeper.
+	DeferMetadataScrapeToSweeper bool
 	// OnCatalogDelta is invoked after a scan modifies catalog items or assets.
 	OnCatalogDelta func(ctx context.Context, ev CatalogDeltaEvent)
 	// OnJobsEnqueued is invoked after a scan enqueues background follow-up jobs.
@@ -294,6 +302,9 @@ type ScannerConfig struct {
 	// OnLocalIngestPending is invoked after a scan commits media_assets that may
 	// need background local ingest sweeping.
 	OnLocalIngestPending func()
+	// OnMetadataScrapePending is invoked after a scan commits catalog_items that
+	// may need background metadata scraping.
+	OnMetadataScrapePending func()
 }
 
 // LibraryTarget describes one library root to scan read-only.
@@ -606,5 +617,8 @@ func (s *Scanner) finalizeScanStatsAndNotify(
 	}
 	if stats.Upserted > 0 && s.cfg.OnLocalIngestPending != nil {
 		s.cfg.OnLocalIngestPending()
+	}
+	if stats.Upserted > 0 && s.cfg.OnMetadataScrapePending != nil {
+		s.cfg.OnMetadataScrapePending()
 	}
 }

@@ -1,14 +1,42 @@
-//! Shared CPU BT.709 limited-range YUV alpha-blending for 8-bit (`YUV420P`,
-//! `NV12`) and 10-bit (`YUV420P10LE`, `P010LE`) video frames.
+//! Shared CPU YUV alpha-blending for 8-bit (`YUV420P`, `NV12`) and 10-bit
+//! (`YUV420P10LE`, `P010LE`) SDR BT.709 and HDR10 PQ / HLG BT.2020 video frames.
 //!
 //! Serves both `libass` R8 monochrome glyph overlays (`blend_mono_rects`) and
 //! PGS / VobSub / DVB RGBA bitmap subtitle cues (`blend_rgba_rects`).
 
 use std::ffi::c_int;
+use std::sync::OnceLock;
 
 use goby_libav::ffi as av_ffi;
 
 use crate::AssGlyphRect;
+
+/// Target YUV color space & transfer function for CPU subtitle alpha-blending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetColorSpace {
+    /// Standard Dynamic Range BT.709 limited-range (8-bit or 10-bit).
+    #[default]
+    SdrBt709,
+    /// HDR10 / ST.2084 PQ (`AVCOL_TRC_SMPTE2084`) with BT.2020 NCL limited-range matrix.
+    HdrPqBt2020,
+    /// HLG / ARIB STD-B67 (`AVCOL_TRC_ARIB_STD_B67`) with BT.2020 NCL limited-range matrix.
+    HdrHlgBt2020,
+}
+
+impl TargetColorSpace {
+    /// Derives the subtitle blending color space from an `AVFrame`'s transfer
+    /// characteristic and matrix coefficients.
+    pub fn from_av_color(
+        color_trc: av_ffi::AVColorTransferCharacteristic,
+        _colorspace: av_ffi::AVColorSpace,
+    ) -> Self {
+        match color_trc {
+            av_ffi::AVCOL_TRC_SMPTE2084 => Self::HdrPqBt2020,
+            av_ffi::AVCOL_TRC_ARIB_STD_B67 => Self::HdrHlgBt2020,
+            _ => Self::SdrBt709,
+        }
+    }
+}
 
 /// Supported 4:2:0 CPU YUV pixel layouts for subtitle alpha-blending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +91,7 @@ pub struct YuvFramePlanes<'a> {
     pub width: i32,
     pub height: i32,
     pub format: YuvFormat,
+    pub color_space: TargetColorSpace,
     pub y: &'a mut [u8],
     pub y_ls: usize,
     pub chroma: ChromaPlanes<'a>,
@@ -132,10 +161,13 @@ impl<'a> YuvFramePlanes<'a> {
             }
         };
 
+        let color_space = TargetColorSpace::from_av_color(f.color_trc, f.colorspace);
+
         Ok(Self {
             width,
             height,
             format,
+            color_space,
             y,
             y_ls: ls0 as usize,
             chroma,
@@ -153,6 +185,90 @@ pub struct RgbaBitmapRect<'a> {
     pub rgba: &'a [u8],
 }
 
+/// ITU-R BT.2408 SDR-in-HDR graphics reference white: 203 nits / 10,000 nits.
+const PQ_SDR_REF_WHITE_SCALE: f64 = 203.0 / 10_000.0;
+/// ITU-R BT.2408 HLG graphics reference white (~75% HLG signal -> scene linear).
+const HLG_SDR_REF_WHITE_LINEAR: f64 = 0.264_962_560_421_007_24;
+const OETF_LUT_LEN: usize = 1024;
+
+struct HdrSubtitleLuts {
+    srgb_to_lin: [f32; 256],
+    pq_gray_y10: [u16; 256],
+    hlg_gray_y10: [u16; 256],
+    pq_oetf_sqrt: [f32; OETF_LUT_LEN + 1],
+    hlg_oetf_sqrt: [f32; OETF_LUT_LEN + 1],
+}
+
+fn pq_oetf(linear_norm: f64) -> f64 {
+    const M1: f64 = 2610.0 / 16384.0;
+    const M2: f64 = (2523.0 / 4096.0) * 128.0;
+    const C1: f64 = 3424.0 / 4096.0;
+    const C2: f64 = (2413.0 / 4096.0) * 32.0;
+    const C3: f64 = (2392.0 / 4096.0) * 32.0;
+    let x = linear_norm.clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let xm = x.powf(M1);
+    ((C1 + C2 * xm) / (1.0 + C3 * xm)).powf(M2)
+}
+
+fn hlg_oetf(scene_linear: f64) -> f64 {
+    const A: f64 = 0.178_832_77;
+    const B: f64 = 0.284_668_92;
+    const C: f64 = 0.559_910_73;
+    let e = scene_linear.clamp(0.0, 1.0);
+    if e <= 0.0 {
+        return 0.0;
+    }
+    if e <= 1.0 / 12.0 {
+        (3.0 * e).sqrt()
+    } else {
+        A * (12.0 * e - B).ln() + C
+    }
+}
+
+fn hdr_subtitle_luts() -> &'static HdrSubtitleLuts {
+    static LUTS: OnceLock<HdrSubtitleLuts> = OnceLock::new();
+    LUTS.get_or_init(|| {
+        let mut srgb_to_lin = [0.0f32; 256];
+        let mut pq_gray_y10 = [64u16; 256];
+        let mut hlg_gray_y10 = [64u16; 256];
+        for i in 0..256 {
+            let lin = (i as f64 / 255.0).powf(2.2);
+            srgb_to_lin[i] = lin as f32;
+            let pq_v = pq_oetf(lin * PQ_SDR_REF_WHITE_SCALE);
+            pq_gray_y10[i] = (64.0 + 876.0 * pq_v).round().clamp(64.0, 940.0) as u16;
+            let hlg_v = hlg_oetf(lin * HLG_SDR_REF_WHITE_LINEAR);
+            hlg_gray_y10[i] = (64.0 + 876.0 * hlg_v).round().clamp(64.0, 940.0) as u16;
+        }
+        let mut pq_oetf_sqrt = [0.0f32; OETF_LUT_LEN + 1];
+        let mut hlg_oetf_sqrt = [0.0f32; OETF_LUT_LEN + 1];
+        for i in 0..=OETF_LUT_LEN {
+            let t = i as f64 / OETF_LUT_LEN as f64;
+            let lin = t * t;
+            pq_oetf_sqrt[i] = pq_oetf(lin * PQ_SDR_REF_WHITE_SCALE) as f32;
+            hlg_oetf_sqrt[i] = hlg_oetf(lin * HLG_SDR_REF_WHITE_LINEAR) as f32;
+        }
+        HdrSubtitleLuts {
+            srgb_to_lin,
+            pq_gray_y10,
+            hlg_gray_y10,
+            pq_oetf_sqrt,
+            hlg_oetf_sqrt,
+        }
+    })
+}
+
+#[inline]
+fn lookup_sqrt_oetf(lut: &[f32; OETF_LUT_LEN + 1], linear: f32) -> f32 {
+    let x = linear.clamp(0.0, 1.0);
+    let u = x.sqrt() * (OETF_LUT_LEN as f32);
+    let idx = (u as usize).min(OETF_LUT_LEN - 1);
+    let frac = u - (idx as f32);
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+}
+
 /// Converts 8-bit full-range RGB to BT.709 limited-range 8-bit YUV
 /// (`Y` in `[16, 235]`, `U`/`V` in `[16, 240]`).
 #[inline]
@@ -161,6 +277,82 @@ pub fn rgb_to_yuv_bt709(r: i32, g: i32, b: i32) -> (u8, u8, u8) {
     let u = (128 + ((-26 * r - 86 * g + 112 * b + 128) >> 8)).clamp(16, 240) as u8;
     let v = (128 + ((112 * r - 102 * g - 10 * b + 128) >> 8)).clamp(16, 240) as u8;
     (y, u, v)
+}
+
+/// Converts 8-bit full-range sRGB subtitle color to 10-bit limited-range YCbCr
+/// (`Y` in `[64, 940]`, `Cb`/`Cr` in `[64, 960]`) for `color_space`:
+/// - `SdrBt709`: standard BT.709 limited-range 10-bit (`src8 << 2`)
+/// - `HdrPqBt2020`: sRGB (gamma 2.2) -> linear -> BT.709-to-BT.2020 3x3 ->
+///   203-nit SDR reference white -> ST.2084 PQ OETF -> BT.2020 NCL 10-bit YCbCr
+/// - `HdrHlgBt2020`: sRGB (gamma 2.2) -> linear -> BT.709-to-BT.2020 3x3 ->
+///   75% HLG reference white -> ARIB STD-B67 HLG OETF -> BT.2020 NCL 10-bit YCbCr
+#[inline]
+pub fn rgb_to_yuv10_hdr(r: u8, g: u8, b: u8, color_space: TargetColorSpace) -> (u16, u16, u16) {
+    if color_space == TargetColorSpace::SdrBt709 {
+        let (y8, u8_v, v8_v) = rgb_to_yuv_bt709(r as i32, g as i32, b as i32);
+        return ((y8 as u16) << 2, (u8_v as u16) << 2, (v8_v as u16) << 2);
+    }
+
+    let luts = hdr_subtitle_luts();
+    // Fast path for achromatic pixels (black, white, grays — the bulk of subtitle text/outlines).
+    if r == g && g == b {
+        let y10 = match color_space {
+            TargetColorSpace::HdrPqBt2020 => luts.pq_gray_y10[r as usize],
+            TargetColorSpace::HdrHlgBt2020 => luts.hlg_gray_y10[r as usize],
+            TargetColorSpace::SdrBt709 => unreachable!(),
+        };
+        return (y10, 512, 512);
+    }
+
+    let lr = luts.srgb_to_lin[r as usize];
+    let lg = luts.srgb_to_lin[g as usize];
+    let lb = luts.srgb_to_lin[b as usize];
+
+    // ITU-R BT.2087 exact BT.709 linear -> BT.2020 linear 3x3 matrix.
+    let r2020 = 0.627_403_9 * lr + 0.329_283_0 * lg + 0.043_313_1 * lb;
+    let g2020 = 0.069_097_3 * lr + 0.919_540_4 * lg + 0.011_362_3 * lb;
+    let b2020 = 0.016_391_4 * lr + 0.088_013_3 * lg + 0.895_595_3 * lb;
+
+    let oetf_lut = match color_space {
+        TargetColorSpace::HdrPqBt2020 => &luts.pq_oetf_sqrt,
+        TargetColorSpace::HdrHlgBt2020 => &luts.hlg_oetf_sqrt,
+        TargetColorSpace::SdrBt709 => unreachable!(),
+    };
+    let rp = lookup_sqrt_oetf(oetf_lut, r2020);
+    let gp = lookup_sqrt_oetf(oetf_lut, g2020);
+    let bp = lookup_sqrt_oetf(oetf_lut, b2020);
+
+    // ITU-R BT.2020 NCL YCbCr (Kr = 0.2627, Kg = 0.6780, Kb = 0.0593).
+    let yp = 0.2627 * rp + 0.6780 * gp + 0.0593 * bp;
+    let cb = (bp - yp) * (1.0 / 1.8814);
+    let cr = (rp - yp) * (1.0 / 1.4746);
+
+    let y10 = (64.0 + 876.0 * yp).round().clamp(64.0, 940.0) as u16;
+    let u10 = (512.0 + 896.0 * cb).round().clamp(64.0, 960.0) as u16;
+    let v10 = (512.0 + 896.0 * cr).round().clamp(64.0, 960.0) as u16;
+    (y10, u10, v10)
+}
+
+/// Converts 8-bit sRGB into native target-precision YUV samples (8-bit for
+/// `YUV420P`/`NV12`, 10-bit SDR or HDR PQ/HLG for `YUV420P10LE`/`P010LE`).
+#[inline]
+fn rgb_to_yuv_target(
+    r: u8,
+    g: u8,
+    b: u8,
+    format: YuvFormat,
+    color_space: TargetColorSpace,
+) -> (u32, u32, u32) {
+    match format {
+        YuvFormat::Yuv420p | YuvFormat::Nv12 => {
+            let (y, u, v) = rgb_to_yuv_bt709(r as i32, g as i32, b as i32);
+            (y as u32, u as u32, v as u32)
+        }
+        YuvFormat::Yuv420p10Le | YuvFormat::P010Le => {
+            let (y, u, v) = rgb_to_yuv10_hdr(r, g, b, color_space);
+            (y as u32, u as u32, v as u32)
+        }
+    }
 }
 
 /// Exact division by 255 for `v <= 65534` (covers all 8-bit alpha products and
@@ -189,23 +381,24 @@ pub fn blend_sample(dst: u32, src: u32, a: u8) -> u32 {
     }
 }
 
-/// Blends an 8-bit BT.709 Y/U/V sample into `buf[off..]` formatted as `format`.
+/// Blends a native-precision Y/U/V sample (`0..=255` for 8-bit formats,
+/// `0..=1023` for 10-bit formats) into `buf[off..]` formatted as `format`.
 #[inline]
-pub fn blend_plane_sample(buf: &mut [u8], off: usize, src8: u8, a: u8, format: YuvFormat) {
+pub fn blend_plane_sample_val(buf: &mut [u8], off: usize, src: u32, a: u8, format: YuvFormat) {
     match format {
         YuvFormat::Yuv420p | YuvFormat::Nv12 => {
-            buf[off] = blend_sample(buf[off] as u32, src8 as u32, a) as u8;
+            buf[off] = blend_sample(buf[off] as u32, src, a) as u8;
         }
         YuvFormat::Yuv420p10Le => {
             let cur = u16::from_le_bytes([buf[off], buf[off + 1]]) as u32;
-            let blended = blend_sample(cur, (src8 as u32) << 2, a) as u16;
+            let blended = blend_sample(cur, src, a) as u16;
             let le = blended.to_le_bytes();
             buf[off] = le[0];
             buf[off + 1] = le[1];
         }
         YuvFormat::P010Le => {
             let cur10 = (u16::from_le_bytes([buf[off], buf[off + 1]]) as u32) >> 6;
-            let blended10 = blend_sample(cur10, (src8 as u32) << 2, a) as u16;
+            let blended10 = blend_sample(cur10, src, a) as u16;
             let le = (blended10 << 6).to_le_bytes();
             buf[off] = le[0];
             buf[off + 1] = le[1];
@@ -213,31 +406,43 @@ pub fn blend_plane_sample(buf: &mut [u8], off: usize, src8: u8, a: u8, format: Y
     }
 }
 
+/// Blends an 8-bit BT.709 Y/U/V sample into `buf[off..]` formatted as `format`.
+#[inline]
+pub fn blend_plane_sample(buf: &mut [u8], off: usize, src8: u8, a: u8, format: YuvFormat) {
+    let src = match format {
+        YuvFormat::Yuv420p | YuvFormat::Nv12 => src8 as u32,
+        YuvFormat::Yuv420p10Le | YuvFormat::P010Le => (src8 as u32) << 2,
+    };
+    blend_plane_sample_val(buf, off, src, a, format);
+}
+
 #[inline]
 fn blend_chroma_cell(
     chroma: &mut ChromaPlanes<'_>,
     cx: usize,
     cy: usize,
-    u8_val: u8,
-    v8_val: u8,
+    u_val: u32,
+    v_val: u32,
     a: u8,
     format: YuvFormat,
 ) {
     let bpc = format.bytes_per_sample();
     match chroma {
         ChromaPlanes::Planar { u, u_ls, v, v_ls } => {
-            blend_plane_sample(u, cy * *u_ls + cx * bpc, u8_val, a, format);
-            blend_plane_sample(v, cy * *v_ls + cx * bpc, v8_val, a, format);
+            blend_plane_sample_val(u, cy * *u_ls + cx * bpc, u_val, a, format);
+            blend_plane_sample_val(v, cy * *v_ls + cx * bpc, v_val, a, format);
         }
         ChromaPlanes::SemiPlanar { uv, uv_ls } => {
             let off = cy * *uv_ls + cx * 2 * bpc;
-            blend_plane_sample(uv, off, u8_val, a, format);
-            blend_plane_sample(uv, off + bpc, v8_val, a, format);
+            blend_plane_sample_val(uv, off, u_val, a, format);
+            blend_plane_sample_val(uv, off + bpc, v_val, a, format);
         }
     }
 }
 
-/// Alpha-blends `libass` R8 monochrome tinted glyph rectangles onto `planes`.
+/// Alpha-blends `libass` R8 monochrome tinted glyph rectangles onto `planes`,
+/// using 2x2 coverage-averaged chroma subsampling for 4:2:0 planes and
+/// color-space-accurate 10-bit PQ/HLG HDR luminance mapping.
 pub fn blend_mono_rects(planes: &mut YuvFramePlanes<'_>, rects: &[AssGlyphRect<'_>]) {
     let dst_w = planes.width;
     let dst_h = planes.height;
@@ -245,7 +450,10 @@ pub fn blend_mono_rects(planes: &mut YuvFramePlanes<'_>, rects: &[AssGlyphRect<'
         return;
     }
     let format = planes.format;
+    let color_space = planes.color_space;
     let bpc = format.bytes_per_sample();
+    let cw_frame = (dst_w as usize).div_ceil(2);
+    let ch_frame = (dst_h as usize).div_ceil(2);
 
     for img in rects {
         if img.w <= 0 || img.h <= 0 || img.stride < img.w {
@@ -255,10 +463,10 @@ pub fn blend_mono_rects(planes: &mut YuvFramePlanes<'_>, rects: &[AssGlyphRect<'
         if inv_a == 0 {
             continue;
         }
-        let r = ((img.color_rgba >> 24) & 0xFF) as i32;
-        let g = ((img.color_rgba >> 16) & 0xFF) as i32;
-        let b = ((img.color_rgba >> 8) & 0xFF) as i32;
-        let (y8, u8_val, v8_val) = rgb_to_yuv_bt709(r, g, b);
+        let r = ((img.color_rgba >> 24) & 0xFF) as u8;
+        let g = ((img.color_rgba >> 16) & 0xFF) as u8;
+        let b = ((img.color_rgba >> 8) & 0xFF) as u8;
+        let (y_val, u_val, v_val) = rgb_to_yuv_target(r, g, b, format, color_space);
 
         let x0 = img.dst_x.max(0);
         let y0 = img.dst_y.max(0);
@@ -268,19 +476,24 @@ pub fn blend_mono_rects(planes: &mut YuvFramePlanes<'_>, rects: &[AssGlyphRect<'
             continue;
         }
 
+        let x0_u = x0 as usize;
+        let y0_u = y0 as usize;
+        let x1_u = x1 as usize;
+        let y1_u = y1 as usize;
         let src_x0 = (x0 - img.dst_x) as usize;
         let src_y0 = (y0 - img.dst_y) as usize;
         let stride = img.stride as usize;
-        let need_len = (src_y0 + (y1 - y0) as usize) * stride;
+        let need_len = (src_y0 + (y1_u - y0_u)) * stride;
         if img.bitmap.len() < need_len {
             continue;
         }
 
-        for dy in (y0 as usize)..(y1 as usize) {
-            let srow = &img.bitmap[(src_y0 + (dy - y0 as usize)) * stride..];
+        // Luma pass: per-pixel coverage blend.
+        for dy in y0_u..y1_u {
+            let srow = &img.bitmap[(src_y0 + (dy - y0_u)) * stride..];
             let yrow_off = dy * planes.y_ls;
-            for dx in (x0 as usize)..(x1 as usize) {
-                let cov = srow[src_x0 + (dx - x0 as usize)] as u32;
+            for dx in x0_u..x1_u {
+                let cov = srow[src_x0 + (dx - x0_u)] as u32;
                 if cov == 0 {
                     continue;
                 }
@@ -288,10 +501,43 @@ pub fn blend_mono_rects(planes: &mut YuvFramePlanes<'_>, rects: &[AssGlyphRect<'
                 if a == 0 {
                     continue;
                 }
-                blend_plane_sample(planes.y, yrow_off + dx * bpc, y8, a, format);
-                if (dx & 1) == 0 && (dy & 1) == 0 {
-                    blend_chroma_cell(&mut planes.chroma, dx >> 1, dy >> 1, u8_val, v8_val, a, format);
+                blend_plane_sample_val(planes.y, yrow_off + dx * bpc, y_val, a, format);
+            }
+        }
+
+        // Chroma pass: 2x2 weighted average alpha per 4:2:0 chroma cell so thin
+        // odd-aligned glyph strokes and outlines retain accurate chroma.
+        let cy0 = y0_u / 2;
+        let cy1 = y1_u.div_ceil(2).min(ch_frame);
+        let cx0 = x0_u / 2;
+        let cx1 = x1_u.div_ceil(2).min(cw_frame);
+        for cy in cy0..cy1 {
+            let base_y = cy * 2;
+            for cx in cx0..cx1 {
+                let base_x = cx * 2;
+                let mut cov_sum: u32 = 0;
+                for oy in 0..2 {
+                    let dy = base_y + oy;
+                    if dy < y0_u || dy >= y1_u {
+                        continue;
+                    }
+                    let srow = &img.bitmap[(src_y0 + (dy - y0_u)) * stride..];
+                    for ox in 0..2 {
+                        let dx = base_x + ox;
+                        if dx < x0_u || dx >= x1_u {
+                            continue;
+                        }
+                        cov_sum += srow[src_x0 + (dx - x0_u)] as u32;
+                    }
                 }
+                if cov_sum == 0 {
+                    continue;
+                }
+                let avg_a = div255_u16_range(((cov_sum * inv_a + 2) >> 2) + 127) as u8;
+                if avg_a == 0 {
+                    continue;
+                }
+                blend_chroma_cell(&mut planes.chroma, cx, cy, u_val, v_val, avg_a, format);
             }
         }
     }
@@ -302,6 +548,7 @@ struct ScaledRect {
     dst_y0_raw: i64,
     dst_w: i64,
     dst_h: i64,
+    is_unscaled: bool,
     x0: usize,
     y0: usize,
     x1: usize,
@@ -362,6 +609,7 @@ fn compute_scaled_rect(
         dst_y0_raw,
         dst_w,
         dst_h,
+        is_unscaled: dst_w == rect.w as i64 && dst_h == rect.h as i64,
         x0,
         y0,
         x1,
@@ -369,18 +617,81 @@ fn compute_scaled_rect(
     })
 }
 
+/// Samples a PGS/VobSub RGBA bitmap rectangle at destination pixel `(dx, dy)`.
+/// Uses a direct 1:1 lookup when unscaled and fixed-point alpha-weighted
+/// bilinear interpolation when scaled (avoiding dark halos along transparent edges).
 #[inline]
 fn sample_rect_rgba(rect: &RgbaBitmapRect<'_>, sr: &ScaledRect, dx: usize, dy: usize) -> [u8; 4] {
-    let sx = (((dx as i64 - sr.dst_x0_raw) * rect.w as i64) / sr.dst_w)
-        .clamp(0, rect.w as i64 - 1) as usize;
-    let sy = (((dy as i64 - sr.dst_y0_raw) * rect.h as i64) / sr.dst_h)
-        .clamp(0, rect.h as i64 - 1) as usize;
-    let off = (sy * rect.w as usize + sx) * 4;
+    let src_w = rect.w as usize;
+    let src_h = rect.h as usize;
+
+    if sr.is_unscaled {
+        let sx = (dx as i64 - sr.dst_x0_raw).clamp(0, src_w as i64 - 1) as usize;
+        let sy = (dy as i64 - sr.dst_y0_raw).clamp(0, src_h as i64 - 1) as usize;
+        let off = (sy * src_w + sx) * 4;
+        return [
+            rect.rgba[off],
+            rect.rgba[off + 1],
+            rect.rgba[off + 2],
+            rect.rgba[off + 3],
+        ];
+    }
+
+    // 8-bit fixed-point (256 = 1.0) pixel-center coordinate mapping.
+    let max_u = ((src_w - 1) as i64) << 8;
+    let max_v = ((src_h - 1) as i64) << 8;
+    let u_fp = ((((2 * (dx as i64 - sr.dst_x0_raw) + 1) * (src_w as i64) * 256) / (2 * sr.dst_w))
+        - 128)
+        .clamp(0, max_u);
+    let v_fp = ((((2 * (dy as i64 - sr.dst_y0_raw) + 1) * (src_h as i64) * 256) / (2 * sr.dst_h))
+        - 128)
+        .clamp(0, max_v);
+
+    let x0 = (u_fp >> 8) as usize;
+    let y0 = (v_fp >> 8) as usize;
+    let x1 = (x0 + 1).min(src_w - 1);
+    let y1 = (y0 + 1).min(src_h - 1);
+    let fx = (u_fp & 0xFF) as u32;
+    let fy = (v_fp & 0xFF) as u32;
+    let inv_fx = 256 - fx;
+    let inv_fy = 256 - fy;
+
+    let o00 = (y0 * src_w + x0) * 4;
+    let o10 = (y0 * src_w + x1) * 4;
+    let o01 = (y1 * src_w + x0) * 4;
+    let o11 = (y1 * src_w + x1) * 4;
+
+    let wa00 = (inv_fx * inv_fy) * (rect.rgba[o00 + 3] as u32);
+    let wa10 = (fx * inv_fy) * (rect.rgba[o10 + 3] as u32);
+    let wa01 = (inv_fx * fy) * (rect.rgba[o01 + 3] as u32);
+    let wa11 = (fx * fy) * (rect.rgba[o11 + 3] as u32);
+
+    let a_num = wa00 + wa10 + wa01 + wa11;
+    let out_a = ((a_num + 32_768) >> 16).min(255) as u8;
+    if out_a == 0 || a_num == 0 {
+        return [0, 0, 0, 0];
+    }
+
+    let a_num64 = a_num as u64;
+    let half = a_num64 >> 1;
+    let r_num = (wa00 as u64) * (rect.rgba[o00] as u64)
+        + (wa10 as u64) * (rect.rgba[o10] as u64)
+        + (wa01 as u64) * (rect.rgba[o01] as u64)
+        + (wa11 as u64) * (rect.rgba[o11] as u64);
+    let g_num = (wa00 as u64) * (rect.rgba[o00 + 1] as u64)
+        + (wa10 as u64) * (rect.rgba[o10 + 1] as u64)
+        + (wa01 as u64) * (rect.rgba[o01 + 1] as u64)
+        + (wa11 as u64) * (rect.rgba[o11 + 1] as u64);
+    let b_num = (wa00 as u64) * (rect.rgba[o00 + 2] as u64)
+        + (wa10 as u64) * (rect.rgba[o10 + 2] as u64)
+        + (wa01 as u64) * (rect.rgba[o01 + 2] as u64)
+        + (wa11 as u64) * (rect.rgba[o11 + 2] as u64);
+
     [
-        rect.rgba[off],
-        rect.rgba[off + 1],
-        rect.rgba[off + 2],
-        rect.rgba[off + 3],
+        ((r_num + half) / a_num64).min(255) as u8,
+        ((g_num + half) / a_num64).min(255) as u8,
+        ((b_num + half) / a_num64).min(255) as u8,
+        out_a,
     ]
 }
 
@@ -390,7 +701,9 @@ fn sample_chroma_uv_alpha(
     sr: &ScaledRect,
     cx: usize,
     cy: usize,
-) -> Option<(u8, u8, u8)> {
+    format: YuvFormat,
+    color_space: TargetColorSpace,
+) -> Option<(u32, u32, u8)> {
     let base_x = cx * 2;
     let base_y = cy * 2;
     let mut r_sum: u32 = 0;
@@ -428,10 +741,10 @@ fn sample_chroma_uv_alpha(
         return None;
     }
     let half = a_sum / 2;
-    let avg_r = ((r_sum + half) / a_sum) as i32;
-    let avg_g = ((g_sum + half) / a_sum) as i32;
-    let avg_b = ((b_sum + half) / a_sum) as i32;
-    let (_, u, v) = rgb_to_yuv_bt709(avg_r, avg_g, avg_b);
+    let avg_r = ((r_sum + half) / a_sum).min(255) as u8;
+    let avg_g = ((g_sum + half) / a_sum).min(255) as u8;
+    let avg_b = ((b_sum + half) / a_sum).min(255) as u8;
+    let (_, u, v) = rgb_to_yuv_target(avg_r, avg_g, avg_b, format, color_space);
     Some((u, v, avg_a))
 }
 
@@ -449,6 +762,7 @@ pub fn blend_rgba_rects(
         return;
     }
     let format = planes.format;
+    let color_space = planes.color_space;
     let bpc = format.bytes_per_sample();
     let cw_frame = (frame_w as usize).div_ceil(2);
     let ch_frame = (frame_h as usize).div_ceil(2);
@@ -465,8 +779,8 @@ pub fn blend_rgba_rects(
                 if a == 0 {
                     continue;
                 }
-                let (sy, _, _) = rgb_to_yuv_bt709(px[0] as i32, px[1] as i32, px[2] as i32);
-                blend_plane_sample(planes.y, row + dx * bpc, sy, a, format);
+                let (sy, _, _) = rgb_to_yuv_target(px[0], px[1], px[2], format, color_space);
+                blend_plane_sample_val(planes.y, row + dx * bpc, sy, a, format);
             }
         }
         let cy0 = sr.y0 / 2;
@@ -475,7 +789,9 @@ pub fn blend_rgba_rects(
         let cx1 = sr.x1.div_ceil(2).min(cw_frame);
         for cy in cy0..cy1 {
             for cx in cx0..cx1 {
-                let Some((su, sv, a)) = sample_chroma_uv_alpha(rect, &sr, cx, cy) else {
+                let Some((su, sv, a)) =
+                    sample_chroma_uv_alpha(rect, &sr, cx, cy, format, color_space)
+                else {
                     continue;
                 };
                 blend_chroma_cell(&mut planes.chroma, cx, cy, su, sv, a, format);
@@ -511,6 +827,7 @@ mod tests {
             width: 8,
             height: 8,
             format: YuvFormat::Nv12,
+            color_space: TargetColorSpace::SdrBt709,
             y: &mut y_nv12,
             y_ls: 8,
             chroma: ChromaPlanes::SemiPlanar {
@@ -529,6 +846,7 @@ mod tests {
             width: 4,
             height: 4,
             format: YuvFormat::P010Le,
+            color_space: TargetColorSpace::SdrBt709,
             y: &mut y_p010,
             y_ls: 8,
             chroma: ChromaPlanes::SemiPlanar {
@@ -623,5 +941,215 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hdr_pq_and_hlg_10bit_subtitles_avoid_peak_white_blowout() {
+        // SDR 10-bit white stays at BT.709 limited-range peak (940 = 235 << 2).
+        assert_eq!(
+            rgb_to_yuv10_hdr(255, 255, 255, TargetColorSpace::SdrBt709),
+            (940, 512, 512)
+        );
+        assert_eq!(
+            rgb_to_yuv10_hdr(0, 0, 0, TargetColorSpace::SdrBt709),
+            (64, 512, 512)
+        );
+
+        // PQ 10-bit white (~203 nits ITU-R BT.2408 graphics white) encodes near
+        // code value 573 (58% PQ), far below 10,000-nit blinding peak 940.
+        let (pq_y, pq_u, pq_v) = rgb_to_yuv10_hdr(255, 255, 255, TargetColorSpace::HdrPqBt2020);
+        assert!(
+            (565..=600).contains(&pq_y),
+            "expected PQ 203-nit white Y10 in [565, 600], got {}",
+            pq_y
+        );
+        assert_eq!((pq_u, pq_v), (512, 512));
+        assert_eq!(
+            rgb_to_yuv10_hdr(0, 0, 0, TargetColorSpace::HdrPqBt2020),
+            (64, 512, 512)
+        );
+
+        // HLG 10-bit white (~75% HLG reference white) encodes near 721, below 940.
+        let (hlg_y, hlg_u, hlg_v) =
+            rgb_to_yuv10_hdr(255, 255, 255, TargetColorSpace::HdrHlgBt2020);
+        assert!(
+            (715..=730).contains(&hlg_y),
+            "expected HLG 75% white Y10 near 721, got {}",
+            hlg_y
+        );
+        assert_eq!((hlg_u, hlg_v), (512, 512));
+
+        // Saturated red in PQ BT.2020 stays within legal limited-range bounds and below peak.
+        let (red_y, red_u, red_v) = rgb_to_yuv10_hdr(255, 0, 0, TargetColorSpace::HdrPqBt2020);
+        assert!(red_y > 64 && red_y < pq_y);
+        assert!(red_u >= 64 && red_u < 512);
+        assert!(red_v > 512 && red_v <= 960);
+
+        // End-to-end blend_mono_rects + blend_rgba_rects on YUV420P10LE & P010LE PQ frames.
+        let bitmap = [255u8; 4];
+        let glyph = AssGlyphRect {
+            dst_x: 0,
+            dst_y: 0,
+            w: 2,
+            h: 2,
+            stride: 2,
+            color_rgba: 0xFFFF_FF00, // opaque white
+            bitmap: &bitmap,
+        };
+        let mut y10 = vec![0u8; 4 * 4 * 2];
+        let mut u10 = vec![0u8; 2 * 2 * 2];
+        let mut v10 = vec![0u8; 2 * 2 * 2];
+        let mut planes_10p = YuvFramePlanes {
+            width: 4,
+            height: 4,
+            format: YuvFormat::Yuv420p10Le,
+            color_space: TargetColorSpace::HdrPqBt2020,
+            y: &mut y10,
+            y_ls: 8,
+            chroma: ChromaPlanes::Planar {
+                u: &mut u10,
+                u_ls: 4,
+                v: &mut v10,
+                v_ls: 4,
+            },
+        };
+        blend_mono_rects(&mut planes_10p, &[glyph]);
+        let blended_y10 = u16::from_le_bytes([y10[0], y10[1]]);
+        assert_eq!(blended_y10, pq_y);
+
+        // P010LE MSB-aligned PQ RGBA bitmap blend
+        let mut y_p010 = vec![0u8; 4 * 4 * 2];
+        let mut uv_p010 = vec![0u8; 2 * 2 * 4];
+        let mut planes_p010 = YuvFramePlanes {
+            width: 4,
+            height: 4,
+            format: YuvFormat::P010Le,
+            color_space: TargetColorSpace::HdrPqBt2020,
+            y: &mut y_p010,
+            y_ls: 8,
+            chroma: ChromaPlanes::SemiPlanar {
+                uv: &mut uv_p010,
+                uv_ls: 8,
+            },
+        };
+        let white_rgba = [255u8, 255, 255, 255].repeat(4);
+        let rect = RgbaBitmapRect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+            rgba: &white_rgba,
+        };
+        blend_rgba_rects(&mut planes_p010, 4, 4, &[rect]);
+        let p010_raw = u16::from_le_bytes([y_p010[0], y_p010[1]]);
+        assert_eq!(p010_raw & 0x3F, 0);
+        assert_eq!(p010_raw >> 6, pq_y);
+    }
+
+    #[test]
+    fn bilinear_bitmap_scaling_produces_smooth_intermediates_without_dark_halo() {
+        // 2x1 bitmap: left pixel black opaque, right pixel white opaque, upscaled 2x to 4x2.
+        let grad_rgba = [
+            0u8, 0, 0, 255, // (0, 0): black
+            255, 255, 255, 255, // (1, 0): white
+        ];
+        let rect = RgbaBitmapRect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 1,
+            rgba: &grad_rgba,
+        };
+        let sr = compute_scaled_rect(&rect, 2, 1, 4, 2).expect("scaled rect");
+        assert!(!sr.is_unscaled);
+        let p0 = sample_rect_rgba(&rect, &sr, 0, 0);
+        let p1 = sample_rect_rgba(&rect, &sr, 1, 0);
+        let p2 = sample_rect_rgba(&rect, &sr, 2, 0);
+        let p3 = sample_rect_rgba(&rect, &sr, 3, 0);
+        assert_eq!(p0, [0, 0, 0, 255]);
+        assert_eq!(p3, [255, 255, 255, 255]);
+        assert!(
+            p1[0] > 40 && p1[0] < 90,
+            "expected ~64 intermediate gray at dx=1, got {:?}",
+            p1
+        );
+        assert!(
+            p2[0] > 165 && p2[0] < 215,
+            "expected ~191 intermediate gray at dx=2, got {:?}",
+            p2
+        );
+        assert!(p0[0] < p1[0] && p1[0] < p2[0] && p2[0] < p3[0]);
+
+        // Transparent-to-white edge: alpha-weighted bilinear must keep RGB=255 (no dark fringe!).
+        let edge_rgba = [
+            0u8, 0, 0, 0, // transparent black
+            255, 255, 255, 255, // opaque white
+        ];
+        let edge_rect = RgbaBitmapRect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 1,
+            rgba: &edge_rgba,
+        };
+        let esr = compute_scaled_rect(&edge_rect, 2, 1, 4, 1).expect("edge scaled rect");
+        let mid1 = sample_rect_rgba(&edge_rect, &esr, 1, 0);
+        let mid2 = sample_rect_rgba(&edge_rect, &esr, 2, 0);
+        assert_eq!((mid1[0], mid1[1], mid1[2]), (255, 255, 255));
+        assert!(mid1[3] > 0 && mid1[3] < 128);
+        assert_eq!((mid2[0], mid2[1], mid2[2]), (255, 255, 255));
+        assert!(mid2[3] > 128 && mid2[3] < 255);
+    }
+
+    #[test]
+    fn mono_glyph_2x2_chroma_averaging_preserves_odd_aligned_1px_outline_chroma() {
+        // 1px vertical opaque red outline at odd x=3, spanning y=2..4.
+        // Previous point-sampling `(dx & 1) == 0 && (dy & 1) == 0` dropped 100% of chroma!
+        let bitmap = [255u8; 2];
+        let glyph = AssGlyphRect {
+            dst_x: 3,
+            dst_y: 2,
+            w: 1,
+            h: 2,
+            stride: 1,
+            color_rgba: 0xFF00_0000, // opaque pure red (R=255, G=0, B=0, A=255-0)
+            bitmap: &bitmap,
+        };
+        let (ry, ru, rv) = rgb_to_yuv_bt709(255, 0, 0);
+
+        let mut y = vec![16u8; 8 * 8];
+        let mut u = vec![128u8; 4 * 4];
+        let mut v = vec![128u8; 4 * 4];
+        let mut planes = YuvFramePlanes {
+            width: 8,
+            height: 8,
+            format: YuvFormat::Yuv420p,
+            color_space: TargetColorSpace::SdrBt709,
+            y: &mut y,
+            y_ls: 8,
+            chroma: ChromaPlanes::Planar {
+                u: &mut u,
+                u_ls: 4,
+                v: &mut v,
+                v_ls: 4,
+            },
+        };
+        blend_mono_rects(&mut planes, &[glyph]);
+
+        // Luma at (3, 2) and (3, 3) must be red luma; neighbors untouched.
+        assert_eq!(y[2 * 8 + 3], ry);
+        assert_eq!(y[3 * 8 + 3], ry);
+        assert_eq!(y[2 * 8 + 2], 16);
+
+        // Chroma cell (cx=1, cy=1) covers (2..4, 2..4): 2 of 4 luma pixels are red -> ~50% blend.
+        let expected_u = blend_sample(128, ru as u32, 128) as u8;
+        let expected_v = blend_sample(128, rv as u32, 128) as u8;
+        assert_eq!(u[1 * 4 + 1], expected_u, "odd-aligned outline U must be blended");
+        assert_eq!(v[1 * 4 + 1], expected_v, "odd-aligned outline V must be blended");
+        assert_ne!(u[1 * 4 + 1], 128);
+        assert_ne!(v[1 * 4 + 1], 128);
+        // Unrelated chroma cells stay untouched.
+        assert_eq!(u[0], 128);
+        assert_eq!(v[0], 128);
     }
 }

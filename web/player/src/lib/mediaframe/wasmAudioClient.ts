@@ -40,8 +40,20 @@ export interface WasmAudioStreamOptions extends Omit<WasmAudioTranscodeOptions, 
   readonly emitThresholdFrames?: number;
 }
 
+export interface WasmAudioPcmStreamOptions {
+  readonly codec: string | number;
+  readonly maxChannels: number;
+  readonly targetSampleRate: number;
+  readonly reset?: boolean;
+  readonly flushEof: boolean;
+  readonly signal: AbortSignal;
+  readonly onBytes?: (bytes: number) => void;
+  readonly onPcmChunk: (chunk: WasmAudioPcmResult) => void;
+}
+
 export interface WasmAudioDecoder {
   readonly directPcmSupported?: boolean;
+  readonly streamingPcmSupported?: boolean;
   transcode(gbra: Uint8Array, opts: WasmAudioTranscodeOptions): Promise<WasmAudioTranscodeResult>;
   decodePcm?(
     gbraBytes: Uint8Array,
@@ -51,6 +63,10 @@ export interface WasmAudioDecoder {
     signal?: AbortSignal,
     opts?: WasmAudioDecodePcmOptions,
   ): Promise<WasmAudioPcmResult>;
+  decodePcmStream?(
+    body: ReadableStream<Uint8Array>,
+    opts: WasmAudioPcmStreamOptions,
+  ): Promise<{ readonly totalBytes: number; readonly emittedChunks: number }>;
   transcodeStream?(
     body: ReadableStream<Uint8Array>,
     opts: WasmAudioStreamOptions,
@@ -136,6 +152,7 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
   private prewarmResolve: (() => void) | null = null;
   private nativeStreamingSupported = false;
   private directPcmCapable = false;
+  private streamingPcmCapable = false;
   private readonly wasmModuleUrl?: string;
   private readonly wasmBinaryUrl?: string;
 
@@ -154,6 +171,10 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
 
   get directPcmSupported(): boolean {
     return this.directPcmCapable;
+  }
+
+  get streamingPcmSupported(): boolean {
+    return this.streamingPcmCapable;
   }
 
   isHealthy(): boolean {
@@ -247,6 +268,9 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
         if (msg.ok && typeof msg.directPcmSupported === 'boolean') {
           this.directPcmCapable = msg.directPcmSupported;
         }
+        if (msg.ok && typeof msg.streamingPcmSupported === 'boolean') {
+          this.streamingPcmCapable = msg.streamingPcmSupported;
+        }
         if (this.prewarmId !== null && msg.id === this.prewarmId) {
           this.settlePrewarm();
         }
@@ -329,6 +353,37 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     return this.postRequest(req, [owned]);
   }
 
+  private postPcmRequest(
+    req: WasmAudioWorkerRequest,
+    transfer: Transferable[] = [],
+    signal?: AbortSignal,
+  ): Promise<WasmAudioPcmResult> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    const worker = this.ensureWorker();
+    return new Promise<WasmAudioPcmResult>((resolve, reject) => {
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+      };
+      if (signal) {
+        onAbort = () => {
+          if (this.pendingPcm.delete(req.id)) {
+            cleanup();
+            reject(new DOMException('Aborted', 'AbortError'));
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      this.pendingPcm.set(req.id, { resolve, reject, cleanup });
+      worker.postMessage(req, transfer);
+    });
+  }
+
   /**
    * Decodes one GBRA v1 segment directly to planar `Float32Array[]` PCM in the
    * Web Worker (bypassing FLAC encoding and ISO-BMFF muxing), honoring `signal`.
@@ -344,7 +399,6 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     if (signal?.aborted) {
       return Promise.reject(new DOMException('Aborted', 'AbortError'));
     }
-    const worker = this.ensureWorker();
     const id = this.nextId++;
     const owned = toOwnedArrayBuffer(gbraBytes, Boolean(opts?.transferInput));
     const req: WasmAudioWorkerRequest = {
@@ -359,27 +413,112 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       ...(this.wasmModuleUrl ? { wasmModuleUrl: this.wasmModuleUrl } : {}),
       ...(this.wasmBinaryUrl ? { wasmBinaryUrl: this.wasmBinaryUrl } : {}),
     };
+    return this.postPcmRequest(req, [owned], signal);
+  }
 
-    return new Promise<WasmAudioPcmResult>((resolve, reject) => {
-      let onAbort: (() => void) | undefined;
-      const cleanup = () => {
-        if (signal && onAbort) {
-          signal.removeEventListener('abort', onAbort);
-          onAbort = undefined;
+  /**
+   * Incrementally streams HTTP GBRA chunks into the WASM worker and invokes
+   * `opts.onPcmChunk` as decoded planar Float32 PCM frames become available.
+   */
+  async decodePcmStream(
+    body: ReadableStream<Uint8Array>,
+    opts: WasmAudioPcmStreamOptions,
+  ): Promise<{ readonly totalBytes: number; readonly emittedChunks: number }> {
+    const { signal } = opts;
+    if (signal.aborted) {
+      void body.cancel().catch(() => undefined);
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const capturedEpoch = this.epoch;
+    await this.postPcmRequest(
+      {
+        id: this.nextId++,
+        kind: 'pcm-stream-begin',
+        epoch: capturedEpoch,
+        codecId: mapAudioCodecToGbraId(opts.codec),
+        maxChannels: opts.maxChannels,
+        targetSampleRate: opts.targetSampleRate,
+        ...(opts.reset ? { reset: true } : {}),
+        ...(this.wasmModuleUrl ? { wasmModuleUrl: this.wasmModuleUrl } : {}),
+        ...(this.wasmBinaryUrl ? { wasmBinaryUrl: this.wasmBinaryUrl } : {}),
+      },
+      [],
+      signal,
+    );
+
+    const reader = body.getReader();
+    const onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    let totalBytes = 0;
+    let emittedChunks = 0;
+    let completed = false;
+    try {
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) {
+          completed = !signal.aborted;
+          break;
         }
-      };
-      if (signal) {
-        onAbort = () => {
-          if (this.pendingPcm.delete(id)) {
-            cleanup();
-            reject(new DOMException('Aborted', 'AbortError'));
-          }
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        opts.onBytes?.(value.byteLength);
+
+        const owned = toOwnedArrayBuffer(value, true);
+        const res = await this.postPcmRequest(
+          {
+            id: this.nextId++,
+            kind: 'pcm-stream-feed',
+            epoch: capturedEpoch,
+            chunk: owned,
+          },
+          [owned],
+          signal,
+        );
+        if (signal.aborted) break;
+        if (res.frames > 0 && res.channels.length > 0) {
+          emittedChunks += 1;
+          opts.onPcmChunk(res);
+        }
       }
-      this.pendingPcm.set(id, { resolve, reject, cleanup });
-      worker.postMessage(req, [owned]);
-    });
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      if (!completed) {
+        await reader.cancel().catch(() => undefined);
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if lock was already released.
+      }
+    }
+
+    if (signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const tail = await this.postPcmRequest(
+      {
+        id: this.nextId++,
+        kind: 'pcm-stream-flush',
+        epoch: capturedEpoch,
+        flushEof: opts.flushEof,
+      },
+      [],
+      signal,
+    );
+    if (signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    if (tail.frames > 0 && tail.channels.length > 0) {
+      emittedChunks += 1;
+      opts.onPcmChunk(tail);
+    }
+
+    return { totalBytes, emittedChunks };
   }
 
   async transcodeStream(

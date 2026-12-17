@@ -15,6 +15,12 @@ import {
   type PcmGainNodeLike,
   type PcmWorkletNodeLike,
 } from './pcmAudioEngine.ts';
+import {
+  BYPASS_AUDIO_PRESET,
+  NIGHT_AUDIO_PRESET,
+  type BiquadFilterNodeLike,
+  type DynamicsCompressorNodeLike,
+} from '../audioEnhancer.ts';
 import { mapAudioCodecToGbraId, WasmAudioWorkerClient } from './wasmAudioClient.ts';
 import { NativeMediaFramePlayer, type DetectedMseEngine } from './msePlayer.ts';
 
@@ -1035,3 +1041,556 @@ test('NativeMediaFramePlayer falls back seamlessly to FLAC-in-MSE when AudioWork
     URL.revokeObjectURL = origRevokeObjectURL;
   }
 });
+
+// ---------------------------------------------------------------------------
+// 5. Sample-rate resampling (44.1kHz / 96kHz -> 48kHz) & WSOLA pitch preservation
+// ---------------------------------------------------------------------------
+
+function makeSineWave(freqHz: number, sampleRate: number, durationSec: number): Float32Array {
+  const frames = Math.round(sampleRate * durationSec);
+  const out = new Float32Array(frames);
+  const omega = (2 * Math.PI * freqHz) / sampleRate;
+  for (let i = 0; i < frames; i += 1) {
+    out[i] = Math.sin(omega * i);
+  }
+  return out;
+}
+
+function estimateFrequencyHz(samples: Float32Array, sampleRate: number): number {
+  // Trim initial/final 5% transient edges and measure positive-going zero crossings
+  // with linear fractional interpolation for sub-sample frequency precision.
+  const start = Math.floor(samples.length * 0.08);
+  const end = Math.floor(samples.length * 0.92);
+  let firstCrossing = -1;
+  let lastCrossing = -1;
+  let crossings = 0;
+  for (let i = start + 1; i < end; i += 1) {
+    const prev = samples[i - 1]!;
+    const curr = samples[i]!;
+    if (prev <= 0 && curr > 0) {
+      const frac = -prev / (curr - prev);
+      const pos = i - 1 + frac;
+      if (firstCrossing < 0) firstCrossing = pos;
+      lastCrossing = pos;
+      crossings += 1;
+    }
+  }
+  assert.ok(crossings >= 10, `expected >= 10 zero crossings, got ${crossings}`);
+  const periods = crossings - 1;
+  const elapsedSec = (lastCrossing - firstCrossing) / sampleRate;
+  return periods / elapsedSec;
+}
+
+function computeRms(samples: Float32Array): number {
+  const start = Math.floor(samples.length * 0.1);
+  const end = Math.floor(samples.length * 0.9);
+  let sumSq = 0;
+  for (let i = start; i < end; i += 1) {
+    const s = samples[i]!;
+    sumSq += s * s;
+  }
+  return Math.sqrt(sumSq / Math.max(1, end - start));
+}
+
+test('PcmRingBuffer resamples 44.1 kHz and 96 kHz input onto 48 kHz worklet with exact pitch and clock advancement', () => {
+  // 44.1 kHz -> 48 kHz: without resampling, 440 Hz would play at ~479 Hz (+8.8% sharp).
+  const ring44 = new PcmRingBuffer(2, 96_000, 48_000, 48_000);
+  const sine44 = makeSineWave(440, 44_100, 1.0);
+  ring44.push([sine44, sine44], 0, 44_100);
+  assert.equal(ring44.getSampleRate(), 44_100);
+  assert.equal(ring44.getOutputSampleRate(), 48_000);
+
+  const outFrames44 = 38_400; // 0.8s @ 48 kHz
+  const rendered44 = new Float32Array(outFrames44);
+  const qL = new Float32Array(128);
+  const qR = new Float32Array(128);
+  for (let off = 0; off < outFrames44; off += 128) {
+    ring44.pullWithRate([qL, qR], 1.0, 128);
+    rendered44.set(qL, off);
+  }
+  const freq44 = estimateFrequencyHz(rendered44, 48_000);
+  approx(freq44, 440, 1.5, `44.1 kHz -> 48 kHz pitch shifted: got ${freq44} Hz`);
+  approx(ring44.getReadPtsSec(), 0.8, 0.002, `44.1 kHz clock drift: got ${ring44.getReadPtsSec()}`);
+  approx(computeRms(rendered44), Math.SQRT1_2, 0.03);
+
+  // 96 kHz -> 48 kHz: without resampling, 440 Hz would play at 220 Hz (-1 octave).
+  const ring96 = new PcmRingBuffer(2, 192_000, 48_000, 48_000);
+  const sine96 = makeSineWave(440, 96_000, 1.0);
+  ring96.push([sine96, sine96], 2.0, 96_000);
+
+  const outFrames96 = 188 * 128; // 24,064 samples (~0.5013s @ 48 kHz)
+  const rendered96 = new Float32Array(outFrames96);
+  for (let off = 0; off < outFrames96; off += 128) {
+    ring96.pullWithRate([qL, qR], 1.0, 128);
+    rendered96.set(qL, off);
+  }
+  const freq96 = estimateFrequencyHz(rendered96, 48_000);
+  approx(freq96, 440, 1.5, `96 kHz -> 48 kHz pitch shifted: got ${freq96} Hz`);
+  approx(
+    ring96.getReadPtsSec(),
+    2.0 + outFrames96 / 48_000,
+    0.002,
+    `96 kHz clock drift: got ${ring96.getReadPtsSec()}`,
+  );
+});
+
+test('PcmRingBuffer WSOLA preserves fundamental pitch at 1.5x and 2.0x playbackRate while advancing timeline accurately', () => {
+  const outFrames = 188 * 128; // 24,064 samples (~0.5013s wall-clock @ 48 kHz)
+  const wallSec = outFrames / 48_000;
+  for (const rate of [1.5, 2.0]) {
+    const ring = new PcmRingBuffer(2, 192_000, 48_000, 48_000);
+    const sine = makeSineWave(440, 48_000, 2.0);
+    ring.push([sine, sine], 10.0, 48_000);
+
+    const rendered = new Float32Array(outFrames);
+    const qL = new Float32Array(128);
+    const qR = new Float32Array(128);
+    for (let off = 0; off < outFrames; off += 128) {
+      ring.pullWithRate([qL, qR], rate, 128);
+      rendered.set(qL, off);
+    }
+
+    const expectedPts = 10.0 + wallSec * rate;
+    approx(
+      ring.getReadPtsSec(),
+      expectedPts,
+      0.005,
+      `WSOLA @ ${rate}x timeline mismatch: got ${ring.getReadPtsSec()}, expected ${expectedPts}`,
+    );
+
+    const freq = estimateFrequencyHz(rendered, 48_000);
+    approx(
+      freq,
+      440,
+      4.0,
+      `WSOLA @ ${rate}x did not preserve 440 Hz fundamental: got ${freq} Hz`,
+    );
+    approx(
+      computeRms(rendered),
+      Math.SQRT1_2,
+      0.08,
+      `WSOLA @ ${rate}x amplitude degraded`,
+    );
+  }
+
+  // Combined 44.1 kHz input at 1.5x playbackRate on a 48 kHz worklet.
+  const ringCombo = new PcmRingBuffer(2, 192_000, 48_000, 48_000);
+  const sine44 = makeSineWave(440, 44_100, 2.0);
+  ringCombo.push([sine44, sine44], 0, 44_100);
+  const rendered = new Float32Array(outFrames);
+  const qL = new Float32Array(128);
+  const qR = new Float32Array(128);
+  for (let off = 0; off < outFrames; off += 128) {
+    ringCombo.pullWithRate([qL, qR], 1.5, 128);
+    rendered.set(qL, off);
+  }
+  approx(ringCombo.getReadPtsSec(), wallSec * 1.5, 0.01);
+  approx(estimateFrequencyHz(rendered, 48_000), 440, 5.0);
+});
+
+// ---------------------------------------------------------------------------
+// 6. Night Mode DSP bus on PcmAudioEngine
+// ---------------------------------------------------------------------------
+
+test('PcmAudioEngine.setNightMode lazily wires vocal EQ + DynamicsCompressor + MakeupGain and true-bypasses when off', async () => {
+  const edges: Array<{ from: string; to: string }> = [];
+  const created = { filters: 0, compressors: 0, gains: 0 };
+
+  const makeParam = (initial = 0) => ({
+    value: initial,
+    setTargetAtTime(v: number) {
+      this.value = v;
+    },
+  });
+
+  const voiceEq: BiquadFilterNodeLike & { readonly tag: string } = {
+    tag: 'voiceEq',
+    type: 'lowpass',
+    frequency: makeParam(350),
+    Q: makeParam(1),
+    gain: makeParam(0),
+    connect(dest) {
+      edges.push({ from: 'voiceEq', to: (dest as { tag?: string }).tag ?? 'unknown' });
+    },
+    disconnect() {},
+  };
+
+  const compressor: DynamicsCompressorNodeLike & { readonly tag: string } = {
+    tag: 'compressor',
+    threshold: makeParam(0),
+    knee: makeParam(0),
+    ratio: makeParam(1),
+    attack: makeParam(0.003),
+    release: makeParam(0.25),
+    connect(dest) {
+      edges.push({ from: 'compressor', to: (dest as { tag?: string }).tag ?? 'unknown' });
+    },
+    disconnect() {},
+  };
+
+  const gains: Array<PcmGainNodeLike & { readonly tag: string }> = [];
+  const mockCtx: PcmAudioContextLike = {
+    sampleRate: 48_000,
+    state: 'running',
+    currentTime: 1.0,
+    destination: { maxChannelCount: 2, tag: 'destination' } as unknown as {
+      maxChannelCount: number;
+    },
+    audioWorklet: {
+      async addModule() {},
+    },
+    createGain() {
+      created.gains += 1;
+      const tag = created.gains === 1 ? 'masterGain' : 'nightMakeup';
+      const g: PcmGainNodeLike & { readonly tag: string } = {
+        tag,
+        gain: makeParam(1),
+        connect(dest) {
+          edges.push({ from: tag, to: (dest as { tag?: string }).tag ?? 'unknown' });
+        },
+        disconnect() {},
+      };
+      gains.push(g);
+      return g;
+    },
+    createBiquadFilter() {
+      created.filters += 1;
+      return voiceEq;
+    },
+    createDynamicsCompressor() {
+      created.compressors += 1;
+      return compressor;
+    },
+    async resume() {},
+    async close() {},
+  };
+
+  const workletNode: PcmWorkletNodeLike = {
+    port: { postMessage() {} },
+    connect(dest) {
+      edges.push({ from: 'worklet', to: (dest as { tag?: string }).tag ?? 'unknown' });
+    },
+    disconnect() {},
+  };
+
+  const engine = new PcmAudioEngine({
+    createAudioContext: () => mockCtx,
+    createWorkletNode: () => workletNode,
+    resolveWorkletModuleUrl: async () => '/assets/worklet.js',
+  });
+
+  const video = new SimpleMockVideo();
+  await engine.init(video as unknown as HTMLVideoElement, 48_000, 2);
+
+  // Night Mode off by default: zero filter/compressor nodes allocated, worklet -> masterGain.
+  assert.equal(engine.isNightModeEnabled(), false);
+  assert.equal(created.filters, 0);
+  assert.equal(created.compressors, 0);
+  assert.deepEqual(edges, [
+    { from: 'worklet', to: 'masterGain' },
+    { from: 'masterGain', to: 'destination' },
+  ]);
+
+  // Enable Night Mode: lazily builds voiceEq -> compressor -> nightMakeup -> masterGain.
+  edges.length = 0;
+  assert.equal(engine.setNightMode(true), true);
+  assert.equal(engine.isNightModeEnabled(), true);
+  assert.equal(created.filters, 1);
+  assert.equal(created.compressors, 1);
+  assert.equal(voiceEq.type, 'peaking');
+  approx(voiceEq.frequency.value, NIGHT_AUDIO_PRESET.voiceFreqHz);
+  approx(voiceEq.gain.value, NIGHT_AUDIO_PRESET.voiceGainDb);
+  approx(compressor.threshold.value, NIGHT_AUDIO_PRESET.compThresholdDb);
+  approx(compressor.ratio.value, NIGHT_AUDIO_PRESET.compRatio);
+  approx(gains[1]!.gain.value, NIGHT_AUDIO_PRESET.makeupGain);
+  assert.deepEqual(edges, [
+    { from: 'voiceEq', to: 'compressor' },
+    { from: 'compressor', to: 'nightMakeup' },
+    { from: 'nightMakeup', to: 'masterGain' },
+    { from: 'worklet', to: 'voiceEq' },
+  ]);
+
+  // Disable Night Mode: true-bypasses worklet -> masterGain and resets DSP params.
+  edges.length = 0;
+  assert.equal(engine.setNightMode(false), true);
+  assert.equal(engine.isNightModeEnabled(), false);
+  assert.deepEqual(edges, [{ from: 'worklet', to: 'masterGain' }]);
+  approx(voiceEq.gain.value, BYPASS_AUDIO_PRESET.voiceGainDb);
+  approx(compressor.ratio.value, BYPASS_AUDIO_PRESET.compRatio);
+  approx(gains[1]!.gain.value, BYPASS_AUDIO_PRESET.makeupGain);
+
+  engine.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// 7. Streaming WASM Direct PCM (WasmAudioWorkerClient.decodePcmStream + pump)
+// ---------------------------------------------------------------------------
+
+test('WasmAudioWorkerClient.decodePcmStream streams HTTP chunks incrementally and NativeMediaFramePlayer feeds PcmAudioEngine chunk-by-chunk', async () => {
+  const prevWorker = (globalThis as { Worker?: unknown }).Worker;
+  const posted: Array<{ readonly msg: Record<string, unknown> }> = [];
+  let activeWorker: { onmessage: ((ev: MessageEvent) => void) | null } | null = null;
+
+  class StreamingMockWorker {
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: ((ev: ErrorEvent) => void) | null = null;
+    private chunkIdx = 0;
+    constructor() {
+      activeWorker = this;
+    }
+    postMessage(msg: Record<string, unknown>): void {
+      posted.push({ msg });
+      const id = msg.id as number;
+      const kind = msg.kind as string;
+      queueMicrotask(() => {
+        if (kind === 'prewarm') {
+          this.onmessage?.({
+            data: {
+              id,
+              ok: true,
+              supportsStreaming: true,
+              directPcmSupported: true,
+              streamingPcmSupported: true,
+            },
+          } as MessageEvent);
+        } else if (kind === 'pcm-stream-begin') {
+          this.chunkIdx = 0;
+          this.onmessage?.({
+            data: { id, ok: true, directPcmSupported: true, streamingPcmSupported: true },
+          } as MessageEvent);
+        } else if (kind === 'pcm-stream-feed') {
+          const ptsMs = this.chunkIdx * 500;
+          this.chunkIdx += 1;
+          this.onmessage?.({
+            data: {
+              id,
+              ok: true,
+              pcm: {
+                channels: [new Float32Array(24_000).fill(0.25), new Float32Array(24_000).fill(-0.25)],
+                frames: 24_000,
+                sampleRate: 48_000,
+                firstPtsMs: ptsMs,
+              },
+            },
+          } as MessageEvent);
+        } else if (kind === 'pcm-stream-flush') {
+          this.onmessage?.({
+            data: {
+              id,
+              ok: true,
+              pcm: { channels: [], frames: 0, sampleRate: 48_000, firstPtsMs: 0 },
+            },
+          } as MessageEvent);
+        }
+      });
+    }
+    terminate(): void {}
+  }
+
+  (globalThis as { Worker?: unknown }).Worker = StreamingMockWorker;
+  try {
+    const client = new WasmAudioWorkerClient('/assets/goby_audio.mjs', '/assets/goby_audio.wasm');
+    client.prewarm();
+    await client.waitForPrewarm(500);
+    assert.ok(activeWorker);
+    assert.equal(client.directPcmSupported, true);
+    assert.equal(client.streamingPcmSupported, true);
+
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([0x47, 0x42, 0x52, 0x41]));
+        controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+        controller.enqueue(new Uint8Array([5, 6, 7, 8]));
+        controller.close();
+      },
+    });
+
+    const receivedPts: number[] = [];
+    let countedBytes = 0;
+    const ac = new AbortController();
+    const res = await client.decodePcmStream(body, {
+      codec: 'ac-3',
+      maxChannels: 2,
+      targetSampleRate: 48_000,
+      reset: true,
+      flushEof: true,
+      signal: ac.signal,
+      onBytes: (n) => {
+        countedBytes += n;
+      },
+      onPcmChunk: (chunk) => {
+        receivedPts.push(chunk.firstPtsMs);
+      },
+    });
+
+    assert.equal(res.totalBytes, 12);
+    assert.equal(countedBytes, 12);
+    assert.equal(res.emittedChunks, 3);
+    assert.deepEqual(receivedPts, [0, 500, 1000]);
+    assert.deepEqual(
+      posted.map((p) => p.msg.kind),
+      ['prewarm', 'pcm-stream-begin', 'pcm-stream-feed', 'pcm-stream-feed', 'pcm-stream-feed', 'pcm-stream-flush'],
+    );
+    client.destroy();
+  } finally {
+    if (prevWorker === undefined) {
+      delete (globalThis as { Worker?: unknown }).Worker;
+    } else {
+      (globalThis as { Worker?: unknown }).Worker = prevWorker;
+    }
+  }
+});
+
+test('NativeMediaFramePlayer uses streaming PCM + inlined init_mp4_b64 (zero GET init.mp4) and forwards setNightMode to PcmAudioEngine', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  URL.createObjectURL = () => 'blob:mock-streaming-pcm';
+  URL.revokeObjectURL = () => {};
+
+  let activeMs: MiniMockMediaSource | null = null;
+  const engine: DetectedMseEngine = {
+    kind: 'standard',
+    ctor: class extends MiniMockMediaSource {
+      constructor() {
+        super();
+        activeMs = this;
+      }
+    } as unknown as typeof MediaSource,
+  };
+
+  const makeBox = (tag: string, size = 16): Uint8Array => {
+    const b = new Uint8Array(size);
+    new DataView(b.buffer).setUint32(0, size, false);
+    for (let i = 0; i < 4; i += 1) b[4 + i] = tag.charCodeAt(i);
+    return b;
+  };
+  const fakeVideoInit = new Uint8Array(32);
+  fakeVideoInit.set(makeBox('ftyp'), 0);
+  fakeVideoInit.set(makeBox('moov'), 16);
+  const fakeVideoInitB64 = Buffer.from(fakeVideoInit).toString('base64');
+  const fakeVideoSeg = new Uint8Array(32);
+  fakeVideoSeg.set(makeBox('moof'), 0);
+  fakeVideoSeg.set(makeBox('mdat'), 16);
+
+  const fetchedUrls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    fetchedUrls.push(url);
+    if (url.includes('init.mp4')) {
+      assert.fail(`unexpected GET init.mp4 during prefetch or pump: ${url}`);
+    }
+    if (url.includes('/video/seg/')) {
+      return new Response(fakeVideoSeg, {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '1' },
+      });
+    }
+    if (url.includes('/raw-audio/')) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([0x47, 0x42, 0x52, 0x41, 1, 1]));
+          controller.enqueue(new Uint8Array([10, 20, 30, 40]));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '1' },
+      });
+    }
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+
+  const video = new SimpleMockVideo();
+  const pcmHarness = createMockPcmEngineHarness();
+  let streamDecodeCalls = 0;
+
+  try {
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 4000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/3/video/init.mp4',
+        init_mp4_b64: fakeVideoInitB64,
+        segment_url_template: '/media/v1/assets/3/video/seg/{index}.m4s',
+      },
+      audio: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/assets/3/raw-audio/seg/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+    };
+
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        nightMode: true,
+        pcmAudioEngineFactory: () => pcmHarness.engine,
+        wasmAudioDecoder: {
+          directPcmSupported: true,
+          streamingPcmSupported: true,
+          async transcode() {
+            throw new Error('should not call FLAC transcode');
+          },
+          async decodePcm() {
+            throw new Error('should prefer decodePcmStream over whole-segment decodePcm');
+          },
+          async decodePcmStream(body, opts) {
+            streamDecodeCalls += 1;
+            const reader = body.getReader();
+            let totalBytes = 0;
+            let emittedChunks = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              totalBytes += value.byteLength;
+              opts.onBytes?.(value.byteLength);
+              opts.onPcmChunk({
+                channels: [new Float32Array(24_000), new Float32Array(24_000)],
+                frames: 24_000,
+                sampleRate: opts.targetSampleRate,
+                firstPtsMs: emittedChunks * 500,
+              });
+              emittedChunks += 1;
+            }
+            return { totalBytes, emittedChunks };
+          },
+          reset() {},
+          destroy() {},
+        },
+      },
+      engine,
+    );
+
+    player.attach();
+    activeMs!.triggerSourceOpen();
+    await waitFor(() => activeMs!.ended, 3000);
+
+    // Zero GET init.mp4 requests (inlined init_mp4_b64 was used directly)!
+    assert.ok(!fetchedUrls.some((u) => u.includes('init.mp4')));
+    assert.deepEqual(activeMs!.sourceBuffers[0]!.appendedChunks[0], fakeVideoInit);
+
+    // Incremental streaming PCM delivered both chunks directly to AudioWorklet!
+    assert.equal(streamDecodeCalls, 1);
+    const pushCmds = pcmHarness.commands.filter((c) => c.kind === 'push');
+    assert.equal(pushCmds.length, 2);
+    assert.equal(pcmHarness.engine.isNightModeEnabled(), true);
+
+    player.setNightMode(false);
+    assert.equal(pcmHarness.engine.isNightModeEnabled(), false);
+
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+

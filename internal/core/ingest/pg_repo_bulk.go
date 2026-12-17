@@ -250,12 +250,45 @@ func (r *PGRepository) partitionPreservedAssetsTx(
 // stages within tx, preserving safe manual split/merge version bindings,
 // cleaning up stale playable_segments on rebind, maintaining strict deterministic
 // lock ordering across all tables, and returning one UpsertedRecord per logical entry.
+func markDeferredMetadataScrape(items []bulkCatalogItem, assets []ScannedAsset) {
+	if len(items) == 0 {
+		return
+	}
+	var hasSidecar map[string]struct{}
+	for i := range assets {
+		a := &assets[i]
+		if len(a.SidecarMetadata) == 0 && len(a.SidecarPosters) == 0 && len(a.SidecarBackdrops) == 0 {
+			continue
+		}
+		if hasSidecar == nil {
+			hasSidecar = make(map[string]struct{}, len(assets))
+		}
+		if span := MultiEpisodeSpan(a.Parsed); span > 1 {
+			for j := 0; j < span; j++ {
+				epParsed := ExpandMultiEpisodeParsed(a.Parsed, a.Parsed.EpisodeNumber+j)
+				hasSidecar[epParsed.CanonicalKey] = struct{}{}
+			}
+		} else {
+			hasSidecar[a.Parsed.CanonicalKey] = struct{}{}
+		}
+	}
+	for i := range items {
+		switch normalizeCatalogKind(items[i].Kind) {
+		case ItemKindMovie, ItemKindSeries, ItemKindSeason, ItemKindEpisode:
+			if _, local := hasSidecar[items[i].CanonicalKey]; !local {
+				items[i].MetadataScrapePending = true
+			}
+		}
+	}
+}
+
 func (r *PGRepository) upsertAssetsBulkTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	libraryID int64,
 	assets []ScannedAsset,
 	libraryEmpty bool,
+	deferMetadataScrape bool,
 	touchSearchInBatch bool,
 	extraUnstampedItemIDs *[]int64,
 ) ([]UpsertedRecord, error) {
@@ -271,6 +304,9 @@ func (r *PGRepository) upsertAssetsBulkTx(
 	}
 
 	graph := buildIngestBatchGraph(normalAssets)
+	if deferMetadataScrape {
+		markDeferredMetadataScrape(graph.items, normalAssets)
+	}
 
 	var (
 		itemIDByKey    map[string]int64
@@ -479,12 +515,12 @@ func (r *PGRepository) upsertAssetsBulkTx(
 
 const bulkUpsertCatalogItemsSQL = `
 	WITH input AS MATERIALIZED (
-		SELECT k, ck, t, st, NULLIF(ry, 0) AS ry
-		FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::smallint[]) AS u(k, ck, t, st, ry)
+		SELECT k, ck, t, st, NULLIF(ry, 0) AS ry, msp
+		FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::smallint[], $7::boolean[]) AS u(k, ck, t, st, ry, msp)
 	),
 	upserted AS (
-		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
-		SELECT $1, k, ck, t, st, ry
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year, metadata_scrape_pending)
+		SELECT $1, k, ck, t, st, ry, msp
 		FROM input
 		ON CONFLICT (library_id, canonical_key) WHERE deleted_at IS NULL DO UPDATE SET
 			title             = COALESCE(NULLIF(catalog_items.title, ''), EXCLUDED.title),
@@ -526,6 +562,7 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 		titles := make([]string, n)
 		sortTitles := make([]string, n)
 		years := make([]int16, n)
+		scrapePending := make([]bool, n)
 		for i, it := range chunk {
 			title := it.Title
 			if title == "" {
@@ -542,10 +579,11 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 			if it.ReleaseYear > 0 {
 				years[i] = it.ReleaseYear
 			}
+			scrapePending[i] = it.MetadataScrapePending
 		}
 
 		rows, err := tx.Query(ctx, bulkUpsertCatalogItemsSQL,
-			libraryID, kinds, canonicalKeys, titles, sortTitles, years,
+			libraryID, kinds, canonicalKeys, titles, sortTitles, years, scrapePending,
 		)
 		if err != nil {
 			return nil, nil, nil, err
@@ -999,8 +1037,10 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 				container      = EXCLUDED.container,
 				duration_ms    = EXCLUDED.duration_ms,
 				bitrate_bps    = EXCLUDED.bitrate_bps,
-				media_revision = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
-				status         = 'active',
+				media_revision             = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
+				local_ingest_attempts      = 0,
+				local_ingest_next_retry_at = NULL,
+				status                     = 'active',
 				probe_source   = EXCLUDED.probe_source,
 				sidecar_digest = EXCLUDED.sidecar_digest,
 				streams        = EXCLUDED.streams,

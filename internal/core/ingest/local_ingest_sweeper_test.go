@@ -2,6 +2,9 @@ package ingest
 
 import (
 	"context"
+	"errors"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -138,5 +141,269 @@ func TestPG17AssetLocalIngestSweeperKeysetBatchAndRevisionBump(t *testing.T) {
 	p4, _, _, err := sweeper.SweepOnce(ctx, 0)
 	if err != nil || p4 != 1 {
 		t.Fatalf("SweepOnce after rescan = (%d, %v), want (1, nil)", p4, err)
+	}
+}
+
+type fakeLocalIngestSweepRow struct {
+	asset          PendingLocalIngestAsset
+	localIngestRev int32
+	nextRetryAt    time.Time
+}
+
+type fakeLocalIngestSweepRepo struct {
+	mu      sync.Mutex
+	now     time.Time
+	rows    []*fakeLocalIngestSweepRow
+	retries []time.Duration
+}
+
+func (r *fakeLocalIngestSweepRepo) ClaimPendingLocalIngestAssets(_ context.Context, afterID int64, limit int) ([]PendingLocalIngestAsset, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []PendingLocalIngestAsset
+	for _, row := range r.rows {
+		if row.asset.AssetID <= afterID {
+			continue
+		}
+		if row.localIngestRev >= row.asset.MediaRevision {
+			continue
+		}
+		if row.asset.Attempts >= maxLocalIngestAttempts {
+			continue
+		}
+		if !row.nextRetryAt.IsZero() && row.nextRetryAt.After(r.now) {
+			continue
+		}
+		out = append(out, row.asset)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (r *fakeLocalIngestSweepRepo) MarkLocalIngestRevision(_ context.Context, assetID int64, mediaRevision int32) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, row := range r.rows {
+		if row.asset.AssetID == assetID && row.localIngestRev < mediaRevision {
+			row.localIngestRev = mediaRevision
+			row.asset.Attempts = 0
+			row.nextRetryAt = time.Time{}
+		}
+	}
+	return nil
+}
+
+func (r *fakeLocalIngestSweepRepo) RecordLocalIngestFailure(_ context.Context, assetID int64, mediaRevision int32, retryAfter time.Duration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, row := range r.rows {
+		if row.asset.AssetID == assetID && row.asset.MediaRevision == mediaRevision {
+			row.asset.Attempts++
+			r.retries = append(r.retries, retryAfter)
+			if row.asset.Attempts < maxLocalIngestAttempts && retryAfter > 0 {
+				row.nextRetryAt = r.now.Add(retryAfter)
+			} else {
+				row.nextRetryAt = time.Time{}
+			}
+		}
+	}
+	return nil
+}
+
+func TestAssetLocalIngestSweeperRetryBackoffAndCap(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	repo := &fakeLocalIngestSweepRepo{
+		now: t0,
+		rows: []*fakeLocalIngestSweepRow{
+			{asset: PendingLocalIngestAsset{AssetID: 10, LibraryID: 1, RelPath: "corrupt.mkv", MediaRevision: 1}},
+		},
+	}
+
+	var calls atomic.Int32
+	sweeper := NewAssetLocalIngestSweeper(repo, LocalIngestSweeperConfig{
+		BatchSize:   8,
+		Concurrency: 1,
+		Process: func(_ context.Context, _ PendingLocalIngestAsset) error {
+			calls.Add(1)
+			return errors.New("corrupt container header")
+		},
+	})
+
+	wantDelays := []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 60 * time.Minute, 0}
+	for attempt := 0; attempt < maxLocalIngestAttempts; attempt++ {
+		processed, _, _, err := sweeper.SweepOnce(ctx, 0)
+		if err != nil || processed != 0 {
+			t.Fatalf("attempt %d: SweepOnce = (%d, %v), want (0, nil)", attempt+1, processed, err)
+		}
+		if got := int(calls.Load()); got != attempt+1 {
+			t.Fatalf("attempt %d: calls = %d, want %d", attempt+1, got, attempt+1)
+		}
+		if delay := repo.retries[attempt]; delay != wantDelays[attempt] {
+			t.Fatalf("attempt %d: retry delay = %v, want %v", attempt+1, delay, wantDelays[attempt])
+		}
+		// Immediately re-sweeping before backoff elapses must NOT retry the corrupt file.
+		if _, _, _, err := sweeper.SweepOnce(ctx, 0); err != nil {
+			t.Fatalf("backoff check SweepOnce: %v", err)
+		}
+		if got := int(calls.Load()); got != attempt+1 {
+			t.Fatalf("attempt %d: retried before backoff elapsed (calls=%d)", attempt+1, got)
+		}
+		if wantDelays[attempt] > 0 {
+			repo.mu.Lock()
+			repo.now = repo.now.Add(wantDelays[attempt])
+			repo.mu.Unlock()
+		}
+	}
+
+	// After 5 attempts, even advancing the clock far into the future must NOT retry.
+	repo.mu.Lock()
+	repo.now = repo.now.Add(24 * time.Hour)
+	repo.mu.Unlock()
+	if _, _, _, err := sweeper.SweepOnce(ctx, 0); err != nil {
+		t.Fatalf("post-cap SweepOnce: %v", err)
+	}
+	if got := int(calls.Load()); got != maxLocalIngestAttempts {
+		t.Fatalf("post-cap calls = %d, want %d (corrupt file must not loop infinitely)", got, maxLocalIngestAttempts)
+	}
+}
+
+func TestAssetLocalIngestSweeperPlaybackPressureMidBatchCursorSafety(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 18, 11, 0, 0, 0, time.UTC)
+	repo := &fakeLocalIngestSweepRepo{now: t0}
+	for id := int64(10); id <= 60; id += 10 {
+		repo.rows = append(repo.rows, &fakeLocalIngestSweepRow{
+			asset: PendingLocalIngestAsset{AssetID: id, LibraryID: 1, RelPath: "f.mkv", MediaRevision: 1},
+		})
+	}
+
+	var (
+		pressure atomic.Bool
+		tripped  atomic.Bool
+		mu       sync.Mutex
+		seen     []int64
+	)
+	sweeper := NewAssetLocalIngestSweeper(repo, LocalIngestSweeperConfig{
+		BatchSize:        6,
+		Concurrency:      2,
+		PlaybackPressure: pressure.Load,
+		Process: func(_ context.Context, asset PendingLocalIngestAsset) error {
+			mu.Lock()
+			seen = append(seen, asset.AssetID)
+			n := len(seen)
+			mu.Unlock()
+			// Trigger playback pressure once mid-batch after 2 items begin processing.
+			if n >= 2 && tripped.CompareAndSwap(false, true) {
+				pressure.Store(true)
+			}
+			time.Sleep(5 * time.Millisecond)
+			return nil
+		},
+	})
+
+	processed1, next1, more1, err := sweeper.SweepOnce(ctx, 0)
+	if err != nil {
+		t.Fatalf("SweepOnce #1: %v", err)
+	}
+	if !more1 {
+		t.Fatalf("expected more=true after mid-batch pressure stop, got false (processed=%d next=%d)", processed1, next1)
+	}
+	if processed1 >= 6 {
+		t.Fatalf("expected mid-batch stop before all 6 items, processed=%d", processed1)
+	}
+	// next1 must never advance past the highest actually-processed AssetID.
+	mu.Lock()
+	maxSeen1 := slices.Max(seen)
+	mu.Unlock()
+	if next1 > maxSeen1 {
+		t.Fatalf("cursor advanced past processed items: nextAfterID=%d > maxSeen=%d", next1, maxSeen1)
+	}
+
+	// Clear pressure and resume strictly from next1: every remaining asset must be processed with zero skips!
+	pressure.Store(false)
+	processed2, _, _, err := sweeper.SweepOnce(ctx, next1)
+	if err != nil {
+		t.Fatalf("SweepOnce #2: %v", err)
+	}
+	if processed1+processed2 != 6 {
+		t.Fatalf("total processed = %d + %d = %d, want 6 (some assets were skipped!)", processed1, processed2, processed1+processed2)
+	}
+	mu.Lock()
+	slices.Sort(seen)
+	got := slices.Clone(seen)
+	mu.Unlock()
+	want := []int64{10, 20, 30, 40, 50, 60}
+	if !slices.Equal(got, want) {
+		t.Fatalf("processed asset IDs = %v, want %v", got, want)
+	}
+}
+
+func TestDeferMetadataScrapeToSweeperSkipsMetadataScrapeJobs(t *testing.T) {
+	ctx := context.Background()
+	repo := newMemoryRepo()
+	queue := newRecordingJobQueue()
+	var metaWakeCount atomic.Int32
+
+	scanner := NewScanner(repo, queue, nil, ScannerConfig{
+		Workers:                      2,
+		BatchSize:                    16,
+		DeferProbeOnlyToSweeper:      true,
+		DeferMetadataScrapeToSweeper: true,
+		OnMetadataScrapePending:      func() { metaWakeCount.Add(1) },
+	})
+
+	backend := storage.NewMemoryBackend()
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC).UnixNano()
+	files := map[string]string{
+		"TV/Andor (2022)/Season 01/Andor - S01E01.mkv": "fake-ep1",
+		"TV/Andor (2022)/Season 01/Andor - S01E02.mkv": "fake-ep2",
+		"TV/Severance (2022)/tvshow.nfo":               "<tvshow><title>Severance</title></tvshow>",
+		"TV/Severance (2022)/Season 01/S01E01.mkv":     "fake-sev1",
+	}
+	for rel, content := range files {
+		if err := backend.Put(rel, []byte(content), t0, ""); err != nil {
+			t.Fatalf("Put(%s): %v", rel, err)
+		}
+	}
+
+	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindTV,
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("ScanLibrary: %v", err)
+	}
+	if stats.Upserted != 3 {
+		t.Fatalf("Upserted = %d, want 3", stats.Upserted)
+	}
+	if metaWakeCount.Load() == 0 {
+		t.Fatal("expected OnMetadataScrapePending to be invoked")
+	}
+
+	// Zero KindMetadataScrape jobs should be enqueued; only Severance's local tvshow.nfo
+	// sidecar should enqueue a KindSidecarImport job.
+	var metaScrapeJobs, sidecarImportJobs int
+	for {
+		j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindMetadataScrape, jobs.KindSidecarImport}, time.Minute)
+		if err != nil || j == nil {
+			break
+		}
+		switch j.Kind {
+		case jobs.KindMetadataScrape:
+			metaScrapeJobs++
+		case jobs.KindSidecarImport:
+			sidecarImportJobs++
+		}
+		_ = queue.Complete(ctx, j.ID, "w1")
+	}
+	if metaScrapeJobs != 0 {
+		t.Fatalf("KindMetadataScrape jobs = %d, want 0 when DeferMetadataScrapeToSweeper=true", metaScrapeJobs)
+	}
+	if sidecarImportJobs != 1 {
+		t.Fatalf("KindSidecarImport jobs = %d, want 1 (for tvshow.nfo)", sidecarImportJobs)
 	}
 }

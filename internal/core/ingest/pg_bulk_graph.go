@@ -17,12 +17,13 @@ const (
 )
 
 type bulkCatalogItem struct {
-	Level        catalogItemLevel
-	Kind         string
-	CanonicalKey string
-	Title        string
-	SortTitle    string
-	ReleaseYear  int16
+	Level                 catalogItemLevel
+	Kind                  string
+	CanonicalKey          string
+	Title                 string
+	SortTitle             string
+	ReleaseYear           int16
+	MetadataScrapePending bool
 }
 
 type bulkOrderingSpec struct {

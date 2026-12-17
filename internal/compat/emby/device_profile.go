@@ -80,6 +80,7 @@ type playbackInfoRequest struct {
 	AudioStreamIndex    *int               `json:"AudioStreamIndex"`
 	SubtitleStreamIndex *int               `json:"SubtitleStreamIndex"`
 	MediaSourceID       string             `json:"MediaSourceId"`
+	IsPlayback          *bool              `json:"IsPlayback"`
 	EnableDirectPlay    *bool              `json:"EnableDirectPlay"`
 	EnableDirectStream  *bool              `json:"EnableDirectStream"`
 	EnableTranscoding   *bool              `json:"EnableTranscoding"`

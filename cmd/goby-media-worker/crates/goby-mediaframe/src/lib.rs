@@ -760,9 +760,13 @@ impl CmafWriter {
             return slot.max(self.cfg.start_segment);
         };
         // Allow one frame at 12 fps; an unrelated mid-grid IDR stays in place.
-        // Do not change tfdt, advance on a non-IDR early, or move backwards
-        // if a very short next part still falls before the nominal boundary.
-        if is_idr && slot == current {
+        // Do not change tfdt, advance on a non-IDR part (which would split a
+        // video GOP into an undecodable segment), or move backwards if a very
+        // short next part still falls before the nominal boundary.
+        if !is_idr {
+            return current;
+        }
+        if slot == current {
             let next_grid_us = (i64::from(current) + 1).saturating_mul(grid_us);
             if next_grid_us.saturating_sub(start_us) <= 83_334 {
                 return current.saturating_add(1);
@@ -2395,5 +2399,64 @@ mod tests {
         let trun = find_child_box(traf, b"trun").unwrap();
         let data_off = i32::from_be_bytes([trun[16], trun[17], trun[18], trun[19]]) as usize;
         assert_eq!(data_off, moof.len() + 8);
+    }
+
+    #[test]
+    fn non_idr_tail_part_past_grid_stays_in_current_video_segment() {
+        // Simulates a single-segment or batch-ending natural-GOP video segment
+        // whose final non-IDR chunk crosses the nominal 4s grid boundary without
+        // an IDR keyframe: it must stay in segment 0 and never open an orphan
+        // non-IDR segment 1.
+        let mut writer = CmafWriter::new(MediaFrameConfig {
+            stream_epoch: 2,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 0,
+            start_sequence: 0,
+            start_segment: 0,
+            schedule: Vec::new(),
+            track_flags: FLAG_VIDEO,
+        });
+        writer.set_track(make_h264_track()).unwrap();
+        let mut wire = Vec::new();
+        writer.emit_init(&mut wire).unwrap();
+
+        // IDR at t=0s (seg 0)
+        writer
+            .push_sample(SampleInput {
+                dts: 0,
+                pts: 0,
+                duration: 3_750,
+                is_keyframe: true,
+                data: &[0, 0, 0, 3, 0x65, 0x01, 0x02],
+            })
+            .unwrap();
+        writer.flush_fragment(&mut wire, Some(360_000)).unwrap();
+
+        // Non-IDR tail part at t=4.04s (363_600 ticks @ 90kHz) — must stay in seg 0.
+        writer
+            .push_sample(SampleInput {
+                dts: 363_600,
+                pts: 363_600,
+                duration: 3_750,
+                is_keyframe: false,
+                data: &[0, 0, 0, 3, 0x41, 0x03, 0x04],
+            })
+            .unwrap();
+        writer.finish(&mut wire).unwrap();
+
+        let frames = parse_wire_frames(&wire);
+        let seg_dones: Vec<u32> = frames
+            .iter()
+            .filter(|(h, _)| h.frame_type == TYPE_SEG_DONE)
+            .map(|(h, _)| h.seg_index)
+            .collect();
+        assert_eq!(seg_dones, vec![0], "must emit SEG_DONE only for seg 0");
+        assert_eq!(frames.last().unwrap().0.frame_type, TYPE_EOS);
+        let part_segs: Vec<u32> = frames
+            .iter()
+            .filter(|(h, _)| h.frame_type == TYPE_PART)
+            .map(|(h, _)| h.seg_index)
+            .collect();
+        assert_eq!(part_segs, vec![0, 0], "non-IDR tail part must not start seg 1");
     }
 }

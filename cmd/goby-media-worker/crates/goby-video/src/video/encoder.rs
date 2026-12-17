@@ -16,7 +16,9 @@ use crate::session::{verify_cpu_codec_ctx_agreement, CachedVideoProcessor};
 
 use super::color::{is_hdr_source, is_hlg_source, should_preserve_hdr};
 use super::cpu_pipe::CpuVideoPipeline;
-use super::pipeline::{resolve_chunk_duration_ms, resolve_first_chunk_duration_ms};
+use super::pipeline::{
+    resolve_chunk_duration_ms, resolve_first_chunk_duration_ms, SUB_MS_BOUNDARY_TOL_US,
+};
 use super::placebo_route::{
     resolve_placebo_init_key, resolve_sw_output_pixel_format, verify_cached_session_backend,
     verify_placebo_codec_ctx_agreement, PlaceboProcessor,
@@ -489,12 +491,13 @@ impl VideoEncoderState {
         let enc_ptr = self.enc_ctx.as_mut().unwrap().as_mut_ptr();
 
         unsafe {
-            if self.force_next_idr || rel_us >= self.next_kf_rel_us {
+            let aligned_rel_us = rel_us.saturating_add(SUB_MS_BOUNDARY_TOL_US);
+            if self.force_next_idr || aligned_rel_us >= self.next_kf_rel_us {
                 self.force_next_idr = false;
                 (*frame).pict_type = ffi::AV_PICTURE_TYPE_I;
                 ffi::goby_frame_set_key(frame, 1);
                 let grid_us = self.grid_ms * 1000;
-                self.next_kf_rel_us = ((rel_us / grid_us) + 1) * grid_us;
+                self.next_kf_rel_us = ((aligned_rel_us / grid_us) + 1) * grid_us;
             } else {
                 (*frame).pict_type = ffi::AV_PICTURE_TYPE_NONE;
                 ffi::goby_frame_set_key(frame, 0);
@@ -1101,7 +1104,7 @@ impl<'a> VideoEncPipe<'a> {
                 if use_hw_encode {
                     let dev_ctx = direct_output_key
                         .and_then(|k| self.hw.output_pool_device_ref(k.kind))
-                        .or(self.hw.hw_device_ctx.as_ref());
+                        .or_else(|| self.hw.encode_device_ref_for_backend(&job.encode_backend));
                     if let Some(dev_ctx) = dev_ctx {
                         (*ctx).hw_device_ctx = ffi::av_buffer_ref(dev_ctx.as_ptr());
                     }

@@ -114,6 +114,7 @@ type MarkerDTO struct {
 type NativeStreamTrackDTO struct {
 	Codec              string `json:"codec"`
 	InitURL            string `json:"init_url"`
+	InitMP4B64         string `json:"init_mp4_b64,omitempty"`
 	SegmentURLTemplate string `json:"segment_url_template"`
 	SeekURLTemplate    string `json:"seek_url_template,omitempty"`
 	TimestampOffsetMS  int64  `json:"timestamp_offset_ms,omitempty"`
@@ -131,6 +132,7 @@ type NativeStreamVideoVariantDTO struct {
 	BitrateBPS         int64  `json:"bitrate_bps"`
 	Codec              string `json:"codec"`
 	InitURL            string `json:"init_url"`
+	InitMP4B64         string `json:"init_mp4_b64,omitempty"`
 	SegmentURLTemplate string `json:"segment_url_template"`
 	SeekURLTemplate    string `json:"seek_url_template,omitempty"`
 	TimestampOffsetMS  int64  `json:"timestamp_offset_ms,omitempty"`
@@ -146,6 +148,7 @@ type NativeStreamAudioTrackDTO struct {
 	Title              string `json:"title,omitempty"`
 	IsDefault          bool   `json:"is_default"`
 	InitURL            string `json:"init_url"`
+	InitMP4B64         string `json:"init_mp4_b64,omitempty"`
 	SegmentURLTemplate string `json:"segment_url_template"`
 	SeekURLTemplate    string `json:"seek_url_template,omitempty"`
 	TimestampOffsetMS  int64  `json:"timestamp_offset_ms,omitempty"`
@@ -564,11 +567,14 @@ func (h *Handler) handleCreatePlaybackSession(_ http.ResponseWriter, r *http.Req
 	}
 
 	nativeStream := buildNativeStreamManifest(asset, plan, req.Client, tok, partDuration)
-	if nativeStream != nil && hasSubWindow {
-		if !remuxWindow {
-			anchor = segStartMS
+	if nativeStream != nil {
+		if hasSubWindow {
+			if !remuxWindow {
+				anchor = segStartMS
+			}
+			nativeStream.setWindowAnchor(segStartMS, anchor)
 		}
-		nativeStream.setWindowAnchor(segStartMS, anchor)
+		populateInlineInitSegments(r.Context(), h.mediaPlane, nativeStream, asset, plan, hasSubWindow, segStartMS, segEndMS)
 	}
 	return PlaybackSessionResponse{
 		PartVersionID: part.VersionID, PartOffsetMS: part.OffsetMS, PartDurationMS: part.DurationMS,

@@ -32,7 +32,7 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 	if s.repo == nil {
 		return nil, nil
 	}
-	cacheable := s.homeCache != nil && !access.HasItemFilters() && limit <= 100
+	cacheable := s.homeCache != nil && limit <= 100
 	var catGen, psGen uint64
 	if cacheable {
 		catGen = s.effectiveCatalogGen(access)
@@ -49,13 +49,14 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 	if !cacheable {
 		return s.loadHomeSection(ctx, kind, access, ids, limit, catGen)
 	}
-	key := homeCacheKey{userID: access.UserID, kind: kind, allLibs: access.AllLibraries, limit: limit, libsHash: hashLibraryIDs(ids)}
-	if cached, hit := s.homeCache.GetSection(key, ids, catGen, psGen); hit {
+	policy, policyHash := normalizeAccessPolicy(access)
+	key := homeCacheKey{userID: access.UserID, kind: kind, allLibs: access.AllLibraries, limit: limit, libsHash: hashLibraryIDs(ids), policyHash: policyHash}
+	if cached, hit := s.homeCache.GetSection(key, ids, policy, catGen, psGen); hit {
 		return s.applySectionOverlay(ctx, kind, access, cached, limit), nil
 	}
 	flightKey := homeFlightKey{cacheKey: key, catGen: catGen, psGen: psGen}
 	items, err, shared := s.sectionFlight.DoShared(ctx, flightKey, func(work context.Context) ([]ItemSummary, error) {
-		if cached, hit := s.homeCache.GetSection(key, ids, catGen, psGen); hit {
+		if cached, hit := s.homeCache.GetSection(key, ids, policy, catGen, psGen); hit {
 			return s.applySectionOverlay(work, kind, access, cached, limit), nil
 		}
 		loaded, err := s.loadHomeSection(work, kind, access, ids, limit, catGen)
@@ -63,7 +64,7 @@ func (s *Service) homeSection(ctx context.Context, access UserAccess, limit int,
 			return nil, err
 		}
 		if s.effectiveCatalogGen(access) == catGen && s.currentPlaystateGen(access.UserID) == psGen {
-			s.homeCache.SetSection(key, ids, catGen, psGen, loaded)
+			s.homeCache.SetSection(key, ids, policy, catGen, psGen, loaded)
 		}
 		return loaded, nil
 	})
@@ -118,11 +119,8 @@ type userStateSummaryLoader interface {
 }
 
 func (s *Service) loadHomeLatestShared(ctx context.Context, access UserAccess, ids []int64, limit int, catGen uint64) ([]ItemSummary, error) {
-	if items, err, hit := s.tryProjHomeLatest(ctx, access, ids, limit); hit {
-		return items, err
-	}
 	loader, canOverlay := s.repo.(userStateSummaryLoader)
-	if !canOverlay || s.homeCache == nil || access.HasItemFilters() || limit > 100 {
+	if !canOverlay || s.homeCache == nil || limit > 100 {
 		items, err := s.repo.QueryHomeLatest(ctx, access, ids, limit)
 		if err != nil {
 			return nil, err
@@ -131,19 +129,22 @@ func (s *Service) loadHomeLatestShared(ctx context.Context, access UserAccess, i
 		return items, nil
 	}
 
-	sKey := sharedLatestKey{allLibs: access.AllLibraries, limit: limit, libsHash: hashLibraryIDs(ids)}
-	base, hit := s.homeCache.GetSharedLatest(sKey, ids, catGen)
+	policy, policyHash := normalizeAccessPolicy(access)
+	sKey := sharedLatestKey{allLibs: access.AllLibraries, limit: limit, libsHash: hashLibraryIDs(ids), policyHash: policyHash}
+	base, hit := s.homeCache.GetSharedLatest(sKey, ids, policy, catGen)
 	if !hit {
 		anonAccess := UserAccess{
-			AllLibraries:     access.AllLibraries,
-			AllowedLibraries: access.AllowedLibraries,
+			AllLibraries:      access.AllLibraries,
+			AllowedLibraries:  access.AllowedLibraries,
+			MaxParentalRating: access.MaxParentalRating,
+			BlockedTags:       access.BlockedTags,
 		}
 		var err error
 		if s.sharedLatestFlight != nil {
 			fKey := sharedLatestFlightKey{key: sKey, catGen: catGen}
 			var shared bool
 			base, err, shared = s.sharedLatestFlight.DoShared(ctx, fKey, func(work context.Context) ([]ItemSummary, error) {
-				if cached, ok := s.homeCache.GetSharedLatest(sKey, ids, catGen); ok {
+				if cached, ok := s.homeCache.GetSharedLatest(sKey, ids, policy, catGen); ok {
 					return cached, nil
 				}
 				loaded, qErr := s.repo.QueryHomeLatest(work, anonAccess, ids, limit)
@@ -151,7 +152,7 @@ func (s *Service) loadHomeLatestShared(ctx context.Context, access UserAccess, i
 					return nil, qErr
 				}
 				if s.effectiveCatalogGen(access) == catGen {
-					s.homeCache.SetSharedLatest(sKey, ids, catGen, loaded)
+					s.homeCache.SetSharedLatest(sKey, ids, policy, catGen, loaded)
 				}
 				return loaded, nil
 			})
@@ -167,7 +168,7 @@ func (s *Service) loadHomeLatestShared(ctx context.Context, access UserAccess, i
 				return nil, err
 			}
 			if s.effectiveCatalogGen(access) == catGen {
-				s.homeCache.SetSharedLatest(sKey, ids, catGen, base)
+				s.homeCache.SetSharedLatest(sKey, ids, policy, catGen, base)
 			}
 		}
 	}
@@ -205,7 +206,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 	if limit <= 0 {
 		limit = 20
 	}
-	canCache := s.homeCache != nil && !access.HasItemFilters()
+	canCache := s.homeCache != nil
 	var (
 		catGen uint64
 		psGen  uint64
@@ -227,16 +228,22 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 		slices.Sort(sortedLibIDs)
 	}
 
-	var cacheKey homeCacheKey
+	var (
+		cacheKey homeCacheKey
+		policy   accessPolicyKey
+	)
 	if canCache {
+		var policyHash uint64
+		policy, policyHash = normalizeAccessPolicy(access)
 		cacheKey = homeCacheKey{
-			userID:   access.UserID,
-			kind:     homeKindFull,
-			allLibs:  access.AllLibraries,
-			limit:    limit,
-			libsHash: hashLibraryIDs(sortedLibIDs),
+			userID:     access.UserID,
+			kind:       homeKindFull,
+			allLibs:    access.AllLibraries,
+			limit:      limit,
+			libsHash:   hashLibraryIDs(sortedLibIDs),
+			policyHash: policyHash,
 		}
-		if cached, ok := s.homeCache.GetFull(cacheKey, sortedLibIDs, catGen, psGen); ok {
+		if cached, ok := s.homeCache.GetFull(cacheKey, sortedLibIDs, policy, catGen, psGen); ok {
 			s.applyHomeOverlay(ctx, access, &cached, limit)
 			return cached, nil
 		}
@@ -248,7 +255,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 				psGen:    psGen,
 			}
 			res, err, shared := s.homeFlight.DoShared(ctx, flightKey, func(flightCtx context.Context) (HomeResult, error) {
-				if cached, ok := s.homeCache.GetFull(cacheKey, queryLibIDs, catGen, psGen); ok {
+				if cached, ok := s.homeCache.GetFull(cacheKey, queryLibIDs, policy, catGen, psGen); ok {
 					s.applyHomeOverlay(flightCtx, access, &cached, limit)
 					return cached, nil
 				}
@@ -257,7 +264,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 					return HomeResult{}, err
 				}
 				if s.effectiveCatalogGen(access) == catGen && s.currentPlaystateGen(access.UserID) == psGen {
-					s.homeCache.SetFull(cacheKey, queryLibIDs, catGen, psGen, loaded)
+					s.homeCache.SetFull(cacheKey, queryLibIDs, policy, catGen, psGen, loaded)
 				}
 				return loaded, nil
 			})
@@ -276,7 +283,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 		return HomeResult{}, err
 	}
 	if canCache && s.effectiveCatalogGen(access) == catGen && s.currentPlaystateGen(access.UserID) == psGen {
-		s.homeCache.SetFull(cacheKey, sortedLibIDs, catGen, psGen, res)
+		s.homeCache.SetFull(cacheKey, sortedLibIDs, policy, catGen, psGen, res)
 	}
 	return res, nil
 }
@@ -303,8 +310,7 @@ func (s *Service) loadHomePG(ctx context.Context, access UserAccess, limit int, 
 	usedSharedLatest := false
 	if s.repo != nil {
 		_, canOverlay := s.repo.(userStateSummaryLoader)
-		projCoversLatest := s.memProj != nil && s.memProj.load().coversLibraries(libIDs)
-		if projCoversLatest || (canOverlay && s.homeCache != nil && !access.HasItemFilters() && limit <= 100) {
+		if canOverlay && s.homeCache != nil && limit <= 100 {
 			latest, err := s.loadHomeLatestShared(ctx, access, libIDs, limit, catGen)
 			if err != nil {
 				return HomeResult{}, err

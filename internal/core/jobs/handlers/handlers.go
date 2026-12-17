@@ -76,9 +76,11 @@ func RegisterAll(deps Deps) {
 
 	deps.Runner.Register(jobs.KindLibraryScan, func(ctx context.Context, job jobs.Job) error {
 		var payload struct {
-			LibraryID int64  `json:"library_id"`
-			Prefix    string `json:"prefix,omitempty"`
-			Force     bool   `json:"force,omitempty"`
+			LibraryID    int64    `json:"library_id"`
+			Prefix       string   `json:"prefix,omitempty"`
+			Force        bool     `json:"force,omitempty"`
+			ChangedPaths []string `json:"changed_paths,omitempty"`
+			DeletedPaths []string `json:"deleted_paths,omitempty"`
 		}
 		if len(job.Payload) > 0 {
 			if err := json.Unmarshal(job.Payload, &payload); err != nil {
@@ -95,16 +97,53 @@ func RegisterAll(deps Deps) {
 		if err != nil {
 			return err
 		}
-		if rawPrefix := strings.TrimSpace(payload.Prefix); rawPrefix != "" {
-			cleanPrefix, err := storage.CleanRelPath(rawPrefix)
-			if err != nil {
-				return jobs.PermanentError(fmt.Errorf("jobs: invalid library_scan prefix %q: %w", rawPrefix, err))
+
+		var stats ingest.ScanStats
+		if !payload.Force && (len(payload.ChangedPaths) > 0 || len(payload.DeletedPaths) > 0) {
+			changed := make([]string, 0, len(payload.ChangedPaths))
+			for _, raw := range payload.ChangedPaths {
+				if trimmed := strings.TrimSpace(raw); trimmed != "" {
+					clean, cErr := storage.CleanRelPath(trimmed)
+					if cErr != nil {
+						return jobs.PermanentError(fmt.Errorf("jobs: invalid library_scan changed_path %q: %w", raw, cErr))
+					}
+					changed = append(changed, clean)
+				}
 			}
-			target.Prefix = cleanPrefix
-		}
-		stats, err := deps.Scanner.ScanLibrary(ctx, target)
-		if err != nil {
-			return err
+			deleted := make([]string, 0, len(payload.DeletedPaths))
+			for _, raw := range payload.DeletedPaths {
+				if trimmed := strings.TrimSpace(raw); trimmed != "" {
+					clean, cErr := storage.CleanRelPath(trimmed)
+					if cErr != nil {
+						return jobs.PermanentError(fmt.Errorf("jobs: invalid library_scan deleted_path %q: %w", raw, cErr))
+					}
+					deleted = append(deleted, clean)
+				}
+			}
+			if len(changed) > 0 || len(deleted) > 0 {
+				stats, err = deps.Scanner.ScanDelta(ctx, ingest.DeltaTarget{
+					LibraryID:    target.LibraryID,
+					Kind:         target.Kind,
+					Backend:      target.Backend,
+					ChangedPaths: changed,
+					DeletedPaths: deleted,
+				})
+				if err != nil {
+					return err
+				}
+			}
+		} else {
+			if rawPrefix := strings.TrimSpace(payload.Prefix); rawPrefix != "" {
+				cleanPrefix, err := storage.CleanRelPath(rawPrefix)
+				if err != nil {
+					return jobs.PermanentError(fmt.Errorf("jobs: invalid library_scan prefix %q: %w", rawPrefix, err))
+				}
+				target.Prefix = cleanPrefix
+			}
+			stats, err = deps.Scanner.ScanLibrary(ctx, target)
+			if err != nil {
+				return err
+			}
 		}
 		if deps.Catalog != nil {
 			smallDelta := !payload.Force && stats.MarkedMissing == 0 && len(stats.ItemIDs) > 0 && len(stats.ItemIDs) <= 32

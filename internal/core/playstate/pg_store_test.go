@@ -64,11 +64,11 @@ func TestPGApplyWatchedCountDeltaSQLContract(t *testing.T) {
 		"ucs.updated_at < a.uis_updated_at",
 		"ucs.watched_count + $3::integer > 0",
 		"ucs.last_watched_item_id IS DISTINCT FROM $2::bigint",
-		"a.container_kind <> 'series'",
-		"ucs.last_watched_at > $4::timestamptz",
+		"a.effective_played_at > ucs.last_watched_at",
+		"AS replaces_last_watched",
 		"UPDATE user_container_state ucs",
 		"watched_count = LEAST(cs.leaf_count, GREATEST(0, ucs.watched_count + $3::integer))",
-		"GREATEST(COALESCE(ucs.last_played_at, '-infinity'::timestamptz), $4::timestamptz)",
+		"GREATEST(COALESCE(ucs.last_played_at, '-infinity'::timestamptz), cs.effective_played_at)",
 		"AS fallback_container_ids",
 	} {
 		if !strings.Contains(pgApplyWatchedCountDeltaSQL, mustContain) {
@@ -165,13 +165,14 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 	warmSeason.ContainerKind = "season"
 
 	tests := []struct {
-		name string
-		cs   containerDeltaState
-		ev   itemDeltaEvent
-		want bool
+		name        string
+		cs          containerDeltaState
+		ev          itemDeltaEvent
+		want        bool
+		wantReplace bool
 	}{
 		{
-			name: "series_mark_older_episode_watched_delta_safe",
+			name: "series_mark_older_episode_watched_delta_safe_keeps_anchor",
 			cs:   warmSeries,
 			ev: itemDeltaEvent{
 				ItemID: 102, Delta: 1, ItemWatchedNow: true,
@@ -179,10 +180,11 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				LastPlayedAt: t0, HasLastPlayedAt: true,
 				ItemUpdatedAt: t2,
 			},
-			want: true,
+			want:        true,
+			wantReplace: false,
 		},
 		{
-			name: "series_same_timestamp_lower_episode_delta_safe",
+			name: "series_same_timestamp_lower_episode_delta_safe_keeps_anchor",
 			cs:   warmSeries,
 			ev: itemDeltaEvent{
 				ItemID: 103, Delta: 1, ItemWatchedNow: true,
@@ -190,10 +192,11 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				LastPlayedAt: t1, HasLastPlayedAt: true,
 				ItemUpdatedAt: t2,
 			},
-			want: true,
+			want:        true,
+			wantReplace: false,
 		},
 		{
-			name: "series_finish_next_up_episode_falls_back",
+			name: "series_finish_next_up_episode_delta_safe_and_advances_anchor",
 			cs:   warmSeries,
 			ev: itemDeltaEvent{
 				ItemID: 106, Delta: 1, ItemWatchedNow: true,
@@ -201,10 +204,11 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				LastPlayedAt: t2, HasLastPlayedAt: true,
 				ItemUpdatedAt: t2,
 			},
-			want: false,
+			want:        true,
+			wantReplace: true,
 		},
 		{
-			name: "series_same_timestamp_higher_episode_falls_back",
+			name: "series_same_timestamp_higher_episode_delta_safe_and_advances_anchor",
 			cs:   warmSeries,
 			ev: itemDeltaEvent{
 				ItemID: 106, Delta: 1, ItemWatchedNow: true,
@@ -212,7 +216,39 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				LastPlayedAt: t1, HasLastPlayedAt: true,
 				ItemUpdatedAt: t2,
 			},
-			want: false,
+			want:        true,
+			wantReplace: true,
+		},
+		{
+			name: "series_warm_row_null_last_watched_delta_safe_and_sets_anchor",
+			cs: containerDeltaState{
+				HasRow:             true,
+				ContainerKind:      "series",
+				WatchedCount:       0,
+				LeafCount:          12,
+				LastWatchedItemID:  0,
+				ContainerUpdatedAt: t1,
+			},
+			ev: itemDeltaEvent{
+				ItemID: 101, Delta: 1, ItemWatchedNow: true,
+				GroupNum: 1, ItemNum: 1,
+				LastPlayedAt: t2, HasLastPlayedAt: true,
+				ItemUpdatedAt: t2,
+			},
+			want:        true,
+			wantReplace: true,
+		},
+		{
+			name: "series_same_item_as_existing_anchor_falls_back",
+			cs:   warmSeries,
+			ev: itemDeltaEvent{
+				ItemID: 105, Delta: 1, ItemWatchedNow: true,
+				GroupNum: 1, ItemNum: 5,
+				LastPlayedAt: t2, HasLastPlayedAt: true,
+				ItemUpdatedAt: t2,
+			},
+			want:        false,
+			wantReplace: true,
 		},
 		{
 			name: "season_finish_next_episode_delta_safe",
@@ -223,7 +259,8 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				LastPlayedAt: t2, HasLastPlayedAt: true,
 				ItemUpdatedAt: t2,
 			},
-			want: true,
+			want:        true,
+			wantReplace: true,
 		},
 		{
 			name: "series_unwatch_non_anchor_episode_delta_safe",
@@ -233,7 +270,8 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				GroupNum: 1, ItemNum: 2,
 				ItemUpdatedAt: t2,
 			},
-			want: true,
+			want:        true,
+			wantReplace: false,
 		},
 		{
 			name: "series_unwatch_current_last_watched_anchor_falls_back",
@@ -243,7 +281,8 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				GroupNum: 1, ItemNum: 5,
 				ItemUpdatedAt: t2,
 			},
-			want: false,
+			want:        false,
+			wantReplace: false,
 		},
 		{
 			name: "unwatch_last_remaining_episode_falls_back_for_prune",
@@ -255,7 +294,8 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				ItemID: 102, Delta: -1, ItemWatchedNow: false,
 				ItemUpdatedAt: t2,
 			},
-			want: false,
+			want:        false,
+			wantReplace: false,
 		},
 		{
 			name: "cold_missing_container_row_falls_back",
@@ -265,7 +305,8 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				LastPlayedAt: t2, HasLastPlayedAt: true,
 				ItemUpdatedAt: t2,
 			},
-			want: false,
+			want:        false,
+			wantReplace: true,
 		},
 		{
 			name: "concurrent_rollup_race_guard_falls_back",
@@ -275,7 +316,8 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				LastPlayedAt: t1, HasLastPlayedAt: true,
 				ItemUpdatedAt: t1, // NOT strictly newer than ContainerUpdatedAt
 			},
-			want: false,
+			want:        false,
+			wantReplace: true,
 		},
 		{
 			name: "stale_out_of_order_async_delta_falls_back",
@@ -284,7 +326,8 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				ItemID: 106, Delta: 1, ItemWatchedNow: false, // item was unwatched again
 				ItemUpdatedAt: t2,
 			},
-			want: false,
+			want:        false,
+			wantReplace: false,
 		},
 		{
 			name: "zero_delta_falls_back",
@@ -293,7 +336,8 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 				ItemID: 106, Delta: 0, ItemWatchedNow: true,
 				ItemUpdatedAt: t2,
 			},
-			want: false,
+			want:        false,
+			wantReplace: false,
 		},
 	}
 
@@ -301,6 +345,11 @@ func TestContainerDeltaSafeNextUpFallbackConditions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isContainerDeltaSafe(tc.cs, tc.ev); got != tc.want {
 				t.Fatalf("isContainerDeltaSafe(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+			if tc.want {
+				if gotRep := containerDeltaReplacesLastWatched(tc.cs, tc.ev); gotRep != tc.wantReplace {
+					t.Fatalf("containerDeltaReplacesLastWatched(%s) = %v, want %v", tc.name, gotRep, tc.wantReplace)
+				}
 			}
 		})
 	}

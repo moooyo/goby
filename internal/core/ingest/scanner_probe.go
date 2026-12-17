@@ -148,7 +148,7 @@ func (s *Scanner) probeAndUpsert(
 				records, inserted, err := s.repo.UpsertBatchWithQueue(
 					ctx,
 					target.LibraryID,
-					IngestBatch{Assets: batch, LibraryWasEmpty: libraryTrulyEmpty},
+					IngestBatch{Assets: batch, LibraryWasEmpty: libraryTrulyEmpty, DeferMetadataScrape: s.cfg.DeferMetadataScrapeToSweeper},
 					s.queue,
 					func(recs []UpsertedRecord) []jobs.EnqueueRequest {
 						return s.buildBatchJobs(target.LibraryID, batch, recs, sidecars, enqueuedParents, batchParents, workHasSidecar)
@@ -344,7 +344,11 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 		return nil, nil
 	}
 
-	records, err := s.repo.UpsertBatch(ctx, libraryID, IngestBatch{Assets: assets, LibraryWasEmpty: libraryTrulyEmpty})
+	records, err := s.repo.UpsertBatch(ctx, libraryID, IngestBatch{
+		Assets:              assets,
+		LibraryWasEmpty:     libraryTrulyEmpty,
+		DeferMetadataScrape: s.cfg.DeferMetadataScrapeToSweeper,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("ingest: upsert batch for library %d: %w", libraryID, err)
 	}
@@ -427,25 +431,28 @@ func (s *Scanner) buildBatchJobs(
 				seriesKey := formatWorkResourceKey(libraryID, asset.Parsed.SeriesCanonicalKey)
 				if !seenParent(seriesKey) {
 					sMeta, sPosters, sBackdrops := sidecars.matchSeriesSidecars(asset.RelPath)
-					pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-						Kind:        metadataJobKindForHints(sMeta, sPosters, sBackdrops),
-						ResourceKey: seriesKey,
-						Priority:    prioritySeriesMetadataImport,
-						Payload: MetadataImportPayload{
-							LibraryID:         libraryID,
-							ItemID:            primaryRec.SeriesID,
-							CanonicalKey:      asset.Parsed.SeriesCanonicalKey,
-							Kind:              ItemKindSeries,
-							RelPath:           asset.RelPath,
-							SidecarMetadata:   sMeta,
-							SidecarPosters:    sPosters,
-							SidecarBackdrops:  sBackdrops,
-							SidecarHintsKnown: true,
-							ExternalIDs:       asset.Parsed.ExternalIDs,
-							SeriesTitle:       asset.Parsed.SeriesTitle,
-							ReleaseYear:       int(asset.Parsed.ReleaseYear),
-						},
-					})
+					jobKind := metadataJobKindForHints(sMeta, sPosters, sBackdrops)
+					if jobKind == jobs.KindSidecarImport || !s.cfg.DeferMetadataScrapeToSweeper {
+						pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
+							Kind:        jobKind,
+							ResourceKey: seriesKey,
+							Priority:    prioritySeriesMetadataImport,
+							Payload: MetadataImportPayload{
+								LibraryID:         libraryID,
+								ItemID:            primaryRec.SeriesID,
+								CanonicalKey:      asset.Parsed.SeriesCanonicalKey,
+								Kind:              ItemKindSeries,
+								RelPath:           asset.RelPath,
+								SidecarMetadata:   sMeta,
+								SidecarPosters:    sPosters,
+								SidecarBackdrops:  sBackdrops,
+								SidecarHintsKnown: true,
+								ExternalIDs:       asset.Parsed.ExternalIDs,
+								SeriesTitle:       asset.Parsed.SeriesTitle,
+								ReleaseYear:       int(asset.Parsed.ReleaseYear),
+							},
+						})
+					}
 				}
 			}
 
@@ -453,26 +460,29 @@ func (s *Scanner) buildBatchJobs(
 				seasonKey := formatWorkResourceKey(libraryID, asset.Parsed.SeasonCanonicalKey)
 				if !seenParent(seasonKey) {
 					snMeta, snPosters, snBackdrops := sidecars.matchSeasonSidecars(asset.RelPath, asset.Parsed.SeasonNumber)
-					pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-						Kind:        metadataJobKindForHints(snMeta, snPosters, snBackdrops),
-						ResourceKey: seasonKey,
-						Priority:    prioritySeasonMetadataImport,
-						Payload: MetadataImportPayload{
-							LibraryID:         libraryID,
-							ItemID:            primaryRec.SeasonID,
-							CanonicalKey:      asset.Parsed.SeasonCanonicalKey,
-							Kind:              ItemKindSeason,
-							RelPath:           asset.RelPath,
-							SidecarMetadata:   snMeta,
-							SidecarPosters:    snPosters,
-							SidecarBackdrops:  snBackdrops,
-							SidecarHintsKnown: true,
-							ExternalIDs:       asset.Parsed.ExternalIDs,
-							SeriesTitle:       asset.Parsed.SeriesTitle,
-							ReleaseYear:       int(asset.Parsed.ReleaseYear),
-							SeasonNumber:      asset.Parsed.SeasonNumber,
-						},
-					})
+					jobKind := metadataJobKindForHints(snMeta, snPosters, snBackdrops)
+					if jobKind == jobs.KindSidecarImport || !s.cfg.DeferMetadataScrapeToSweeper {
+						pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
+							Kind:        jobKind,
+							ResourceKey: seasonKey,
+							Priority:    prioritySeasonMetadataImport,
+							Payload: MetadataImportPayload{
+								LibraryID:         libraryID,
+								ItemID:            primaryRec.SeasonID,
+								CanonicalKey:      asset.Parsed.SeasonCanonicalKey,
+								Kind:              ItemKindSeason,
+								RelPath:           asset.RelPath,
+								SidecarMetadata:   snMeta,
+								SidecarPosters:    snPosters,
+								SidecarBackdrops:  snBackdrops,
+								SidecarHintsKnown: true,
+								ExternalIDs:       asset.Parsed.ExternalIDs,
+								SeriesTitle:       asset.Parsed.SeriesTitle,
+								ReleaseYear:       int(asset.Parsed.ReleaseYear),
+								SeasonNumber:      asset.Parsed.SeasonNumber,
+							},
+						})
+					}
 				}
 			}
 		}
@@ -510,9 +520,9 @@ func (s *Scanner) buildBatchJobs(
 				})
 				continue
 			}
-			if workHasSidecar[canonicalKey] {
-				// Another version/part of this canonical work has local sidecars and
-				// will import them via KindAssetLocalIngest; skip redundant KindMetadataScrape.
+			if workHasSidecar[canonicalKey] || s.cfg.DeferMetadataScrapeToSweeper {
+				// Either another version/part has local sidecars or online metadata
+				// scraping is deferred to MetadataScrapeSweeper via catalog_items.metadata_scrape_pending.
 				continue
 			}
 			metaKey := formatWorkResourceKey(libraryID, canonicalKey)

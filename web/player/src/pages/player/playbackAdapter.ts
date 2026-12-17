@@ -1,26 +1,33 @@
 import type { PlaybackSessionResponse } from '../../lib/api.ts';
 import type { DetectedMseEngine } from '../../lib/mediaframe/mseDetect.ts';
 import type { NativeMediaFramePlayer } from '../../lib/mediaframe/msePlayer.ts';
-import {
-  WebCodecsPlaybackAdapter,
-  type WebCodecsPlaybackAdapterOptions,
-  type WebCodecsSupportOptions,
-} from '../../lib/mediaframe/webcodecsPlaybackAdapter.ts';
 import { isHlsStream } from './types.ts';
 
-export {
-  WebCodecsPlaybackAdapter,
-  type WebCodecsPlaybackAdapterOptions,
-  type WebCodecsSupportOptions,
-};
+let msePlayerModulePromise: Promise<typeof import('../../lib/mediaframe/msePlayer.ts')> | null =
+  null;
 
-export type PlaybackAdapterKind = 'direct' | 'mse' | 'safari_hls' | 'webcodecs';
+/**
+ * Starts loading the `msePlayer` JS chunk eagerly (e.g. in parallel with session
+ * negotiation) so the module is already warm when `MsePlaybackAdapter.attach()` runs.
+ */
+export function preloadMsePlayer(): Promise<typeof import('../../lib/mediaframe/msePlayer.ts')> {
+  if (!msePlayerModulePromise) {
+    msePlayerModulePromise = import('../../lib/mediaframe/msePlayer.ts').catch((err) => {
+      msePlayerModulePromise = null;
+      throw err;
+    });
+  }
+  return msePlayerModulePromise;
+}
+
+export type PlaybackAdapterKind = 'direct' | 'mse' | 'safari_hls';
 
 export interface PlaybackAdapter {
   readonly kind: PlaybackAdapterKind;
   attach(): void;
   selectAudioTrack(trackIndex: number): boolean;
   selectVideoVariant(target: 'auto' | number): boolean;
+  setNightMode?(enabled: boolean): void;
   dispose(): void;
 }
 
@@ -28,6 +35,7 @@ export interface PlaybackElementPrefs {
   readonly volume: number;
   readonly muted: boolean;
   readonly playbackRate: number;
+  readonly nightMode?: boolean;
 }
 
 export interface PlaybackAdapterContext {
@@ -61,11 +69,6 @@ export interface PlaybackAdapterContext {
 
 export interface PlaybackAdapterFactoryOptions {
   readonly forceSafariHls?: boolean;
-  /** Opt in to the WebCodecs single-pass canvas compositor when SDR & runtime-eligible. */
-  readonly preferWebCodecs?: boolean;
-  readonly isHdr?: boolean;
-  readonly isAirPlay?: boolean;
-  readonly webcodecs?: WebCodecsPlaybackAdapterOptions;
 }
 
 export type PlaybackAdapterFactory = (
@@ -240,7 +243,7 @@ export class MsePlaybackAdapter extends BaseVideoPlaybackAdapter {
       return;
     }
     this.bindElement();
-    void import('../../lib/mediaframe/msePlayer.ts')
+    void preloadMsePlayer()
       .then(({ NativeMediaFramePlayer }) => {
         if (this.disposed || !this.ctx.isStillCurrent()) return;
         const player = new NativeMediaFramePlayer(
@@ -252,6 +255,7 @@ export class MsePlaybackAdapter extends BaseVideoPlaybackAdapter {
             parallelDownloads: this.ctx.parallelDownloads,
             onBytes: this.ctx.onBytes,
             initialAudioTrackIdx: this.ctx.initialAudioTrackIdx,
+            nightMode: this.ctx.getPlaybackPrefs().nightMode,
             onReady: () => {
               if (this.disposed) return;
               this.ctx.onReady(this.nativePlayer?.getVideoVariants());
@@ -297,6 +301,10 @@ export class MsePlaybackAdapter extends BaseVideoPlaybackAdapter {
     return this.nativePlayer?.selectVideoVariant(target) ?? false;
   }
 
+  setNightMode(enabled: boolean): void {
+    this.nativePlayer?.setNightMode(enabled);
+  }
+
   protected override teardownEngine(): void {
     if (this.nativePlayer) {
       this.nativePlayer.destroy();
@@ -317,18 +325,6 @@ export function createDefaultPlaybackAdapter(
     const useHls = isHlsStream(ctx.session, ctx.resolvedUrl);
     if (!useHls) {
       return new DirectPlaybackAdapter(ctx);
-    }
-    if (
-      options?.preferWebCodecs &&
-      ctx.session.native_stream &&
-      WebCodecsPlaybackAdapter.isSupported({
-        session: ctx.session,
-        manifest: ctx.session.native_stream,
-        isHdr: options.isHdr,
-        isAirPlay: options.isAirPlay,
-      })
-    ) {
-      return new WebCodecsPlaybackAdapter(ctx, options.webcodecs);
     }
     const nativeEngine = detectMseEngine(ctx.session.native_stream);
     if (nativeEngine && ctx.session.native_stream) {

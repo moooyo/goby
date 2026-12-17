@@ -17,6 +17,52 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
 
+// KeyedSpec wraps a typed helperwire job spec with a stateless worker affinity
+// StreamKey (for example "asset:42:r1") carried in the outer OpRun envelope
+// without altering the inner Message.Spec JSON schema.
+type KeyedSpec struct {
+	Spec      any
+	StreamKey string
+}
+
+const maxArenaResultBytes int64 = 64 << 20
+
+type arenaResultEnvelope struct {
+	ArenaBytes int64 `json:"arena_bytes"`
+}
+
+func resolveArenaResult(rawRes json.RawMessage, arenaFile *os.File) (json.RawMessage, error) {
+	if len(rawRes) == 0 || arenaFile == nil {
+		return rawRes, nil
+	}
+	if !bytes.Contains(rawRes, []byte(`"arena_bytes"`)) {
+		return rawRes, nil
+	}
+	var env arenaResultEnvelope
+	if err := json.Unmarshal(rawRes, &env); err != nil || env.ArenaBytes <= 0 {
+		return rawRes, nil
+	}
+	if env.ArenaBytes > maxArenaResultBytes {
+		return nil, fmt.Errorf("gpupool: arena_bytes %d exceeds limit %d", env.ArenaBytes, maxArenaResultBytes)
+	}
+	buf := make([]byte, env.ArenaBytes)
+	var done int
+	for done < len(buf) {
+		n, rerr := arenaFile.ReadAt(buf[done:], int64(done))
+		done += n
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) && done == len(buf) {
+				break
+			}
+			return nil, fmt.Errorf("gpupool: read arena result (%d/%d bytes): %w", done, len(buf), rerr)
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("gpupool: read arena result: %w", io.ErrUnexpectedEOF)
+		}
+	}
+	return json.RawMessage(buf), nil
+}
+
 // DefaultLaneForJobKind returns the default priority lane for a media job kind
 // on a lane-multiplexed CPU pool.
 func DefaultLaneForJobKind(kind string) string {
@@ -321,6 +367,16 @@ func (p *Pool) runJobWithFDs(
 		}
 	}
 
+	var tempArena *os.File
+	if kind == helperwire.JobKindBuildIndex && arenaFile == nil {
+		if f, terr := os.CreateTemp("", "goby-build-index-arena-*"); terr == nil {
+			_ = os.Remove(f.Name())
+			tempArena = f
+			arenaFile = f
+			defer func() { _ = tempArena.Close() }()
+		}
+	}
+
 	res, _, _, err := p.execOnHelper(
 		ctx,
 		h,
@@ -336,7 +392,13 @@ func (p *Pool) runJobWithFDs(
 		allowSlabOut,
 		false,
 	)
-	return res, err
+	if err != nil {
+		return nil, err
+	}
+	if kind == helperwire.JobKindBuildIndex && arenaFile != nil {
+		return resolveArenaResult(res, arenaFile)
+	}
+	return res, nil
 }
 
 func (p *Pool) finishHelperJob(h *warmHelper, lease slotLease, streamKey string, countJob bool, keepCheckedOut bool) (needsRetire bool) {
@@ -1048,6 +1110,11 @@ func (h *warmHelper) sendSeek(jobID uint64, spec helperwire.SeekSpec, arenaFD *o
 }
 
 func marshalJobSpec(spec any) (json.RawMessage, error) {
+	if ks, ok := spec.(KeyedSpec); ok {
+		spec = ks.Spec
+	} else if ks, ok := spec.(*KeyedSpec); ok && ks != nil {
+		spec = ks.Spec
+	}
 	if spec == nil {
 		return nil, nil
 	}
@@ -1151,6 +1218,20 @@ func drainCtrlDoneNonBlocking(msgs <-chan helperReadResult, seq uint64, doneMsg 
 // populate the outer helperwire.Message envelope on every OpRun frame.
 func extractJobMetaFromSpec(spec any) (jobID, streamKey string) {
 	switch v := spec.(type) {
+	case KeyedSpec:
+		jid, sk := extractJobMetaFromSpec(v.Spec)
+		if sk == "" {
+			sk = strings.TrimSpace(v.StreamKey)
+		}
+		return jid, sk
+	case *KeyedSpec:
+		if v != nil {
+			jid, sk := extractJobMetaFromSpec(v.Spec)
+			if sk == "" {
+				sk = strings.TrimSpace(v.StreamKey)
+			}
+			return jid, sk
+		}
 	case helperwire.JobStartPayload:
 		return strings.TrimSpace(v.JobID), strings.TrimSpace(v.StreamKey)
 	case *helperwire.JobStartPayload:

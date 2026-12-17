@@ -26,9 +26,6 @@ func (s *Service) CountItemsByKind(ctx context.Context, access UserAccess) (map[
 	if len(libIDs) == 0 {
 		return out, nil
 	}
-	if counts, hit := s.tryProjCountItemsByKind(access, libIDs); hit {
-		return counts, nil
-	}
 	counts, err := s.repo.CountItemsByKind(ctx, access, libIDs)
 	if err != nil {
 		return nil, err
@@ -64,9 +61,6 @@ func (s *Service) BrowseLibrary(
 	}
 	if s.repo == nil {
 		return nil, 0, ErrNotFound
-	}
-	if items, total, err, hit := s.tryProjBrowseLibrary(ctx, access, libraryID, kind, sortBy, desc, offset, limit); hit {
-		return items, total, err
 	}
 
 	items, total, err := s.repo.QueryLibrary(ctx, access, libraryID, kind, sortBy, desc, offset, limit)
@@ -139,9 +133,6 @@ func (s *Service) GetItemSummaries(ctx context.Context, access UserAccess, itemI
 	if s == nil || s.repo == nil || len(itemIDs) == 0 {
 		return out, nil
 	}
-	if projected, err, hit := s.tryProjGetItemSummaries(ctx, access, itemIDs); hit {
-		return projected, err
-	}
 	if batchRepo, ok := s.repo.(interface {
 		QueryItemSummaries(context.Context, UserAccess, []int64) (map[int64]ItemSummary, error)
 	}); ok {
@@ -203,9 +194,6 @@ func (s *Service) ListFacets(ctx context.Context, access UserAccess, libraryID i
 	}
 	if len(libIDs) == 0 {
 		return empty, nil
-	}
-	if facets, hit := s.tryProjListFacets(access, libIDs, kinds); hit {
-		return facets, nil
 	}
 
 	if facetRepo, ok := s.repo.(interface {
@@ -286,9 +274,6 @@ func (s *Service) GetItemStaticSummary(ctx context.Context, access UserAccess, i
 	if itemID <= 0 {
 		return ItemSummary{}, ErrNotFound
 	}
-	if sum, err, hit := s.tryProjGetItemStaticSummary(access, itemID); hit {
-		return sum, err
-	}
 	if s.detailCache == nil || s.repo == nil {
 		return s.GetItemSummary(ctx, access, itemID)
 	}
@@ -306,9 +291,6 @@ func (s *Service) GetItemStaticSummary(ctx context.Context, access UserAccess, i
 func (s *Service) GetItemSummary(ctx context.Context, access UserAccess, itemID int64) (ItemSummary, error) {
 	if itemID <= 0 || s.repo == nil {
 		return ItemSummary{}, ErrNotFound
-	}
-	if sum, err, hit := s.tryProjGetItemSummary(ctx, access, itemID); hit {
-		return sum, err
 	}
 	it, err := s.repo.QueryItemSummary(ctx, access, itemID)
 	if err != nil {
@@ -656,14 +638,10 @@ func (s *Service) SupportsLongTail() bool {
 }
 
 // QueryLongTail executes deterministic catalog grids, sorting, and multi-facet
-// filtering against the lock-free in-memory projection when warm and eligible,
-// transparently falling back to PostgreSQL 17 for unprojected filters.
+// filtering directly against the backing Repository (PostgreSQL 17 in production).
 func (s *Service) QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error) {
 	if s.repo == nil {
 		return nil, 0, ErrNotFound
-	}
-	if items, total, err, hit := s.tryProjQueryLongTail(ctx, access, filter); hit {
-		return items, total, err
 	}
 	items, total, err := s.repo.QueryLongTail(ctx, access, filter)
 	if err != nil {

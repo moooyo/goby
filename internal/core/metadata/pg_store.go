@@ -357,9 +357,12 @@ func saveTx(
 			ratings             = $16::jsonb,
 			artwork             = $17::jsonb,
 			extra               = $18::jsonb,
-			locked_fields       = $19,
-			metadata_updated_at = now(),
-			updated_at          = now()
+			locked_fields                 = $19,
+			metadata_updated_at           = now(),
+			metadata_scrape_pending       = FALSE,
+			metadata_scrape_attempts      = 0,
+			metadata_scrape_next_retry_at = NULL,
+			updated_at                    = now()
 		WHERE ci.id = $1
 		RETURNING ci.library_id, ci.updated_at, ci.metadata_updated_at
 	`,

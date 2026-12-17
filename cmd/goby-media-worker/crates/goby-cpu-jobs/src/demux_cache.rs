@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use goby_helper_wire::{IndexKeyframe, IndexSegmentSpec, JobResult};
 use goby_mediaframe::Codec;
@@ -112,9 +112,93 @@ struct CacheEntry {
     tick: u64,
 }
 
-/// Mutex-protected bounded LRU cache enforcing both entry-count and byte-budget caps.
+struct InFlightState {
+    done: bool,
+    result: Option<CachedContainer>,
+}
+
+struct InFlightParse {
+    state: Mutex<InFlightState>,
+    ready: Condvar,
+}
+
+impl InFlightParse {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InFlightState {
+                done: false,
+                result: None,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> Option<CachedContainer> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.done {
+            guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.result.clone()
+    }
+
+    fn finish(&self, value: Option<CachedContainer>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.result = value;
+        guard.done = true;
+        self.ready.notify_all();
+    }
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a Mutex<DemuxCache>,
+    key: FileIdentity,
+    flight: Arc<InFlightParse>,
+    completed: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn complete(mut self, value: CachedContainer, est_bytes: usize) {
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .in_flight
+                .get(&self.key)
+                .map_or(false, |cur| Arc::ptr_eq(cur, &self.flight))
+            {
+                guard.in_flight.remove(&self.key);
+            }
+            guard.insert(self.key, value.clone(), est_bytes);
+        }
+        self.flight.finish(Some(value));
+        self.completed = true;
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .in_flight
+                .get(&self.key)
+                .map_or(false, |cur| Arc::ptr_eq(cur, &self.flight))
+            {
+                guard.in_flight.remove(&self.key);
+            }
+        }
+        self.flight.finish(None);
+    }
+}
+
+/// Mutex-protected bounded LRU cache enforcing both entry-count and byte-budget caps,
+/// with per-key single-flight coalescing so racing threads never duplicate `moov`/`Cues`
+/// parsing for the same uncached file.
 pub struct DemuxCache {
     entries: HashMap<FileIdentity, CacheEntry>,
+    in_flight: HashMap<FileIdentity, Arc<InFlightParse>>,
     max_entries: usize,
     max_bytes: usize,
     total_bytes: usize,
@@ -125,10 +209,60 @@ impl DemuxCache {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             entries: HashMap::with_capacity(max_entries.min(256)),
+            in_flight: HashMap::new(),
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(UNSUPPORTED_ENTRY_BYTES),
             total_bytes: 0,
             clock: 0,
+        }
+    }
+
+    /// Looks up `key` in `cache`, or elects a single leader thread to run `parse_fn`
+    /// outside the mutex while concurrent peers for the same `key` wait on a per-key
+    /// `Condvar` and reuse the resulting `CachedContainer`.
+    pub fn get_or_parse_with<F>(
+        cache: &Mutex<DemuxCache>,
+        key: FileIdentity,
+        parse_fn: F,
+    ) -> CachedContainer
+    where
+        F: FnOnce() -> (CachedContainer, usize),
+    {
+        let mut parse_once = Some(parse_fn);
+        loop {
+            let wait_flight = {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(hit) = guard.get(&key) {
+                    return hit;
+                }
+                if let Some(existing) = guard.in_flight.get(&key) {
+                    Some(Arc::clone(existing))
+                } else {
+                    let flight = Arc::new(InFlightParse::new());
+                    guard.in_flight.insert(key, Arc::clone(&flight));
+                    drop(guard);
+
+                    let in_flight_guard = InFlightGuard {
+                        cache,
+                        key,
+                        flight,
+                        completed: false,
+                    };
+                    let f = parse_once
+                        .take()
+                        .expect("single-flight leader must still own parse_fn");
+                    let (parsed, est_bytes) = f();
+                    in_flight_guard.complete(parsed.clone(), est_bytes);
+                    return parsed;
+                }
+            };
+
+            if let Some(flight) = wait_flight {
+                if let Some(val) = flight.wait() {
+                    return val;
+                }
+                // Leader unwound before producing a result; retry to elect a new leader.
+            }
         }
     }
 
@@ -212,7 +346,8 @@ fn global_cache() -> &'static Mutex<DemuxCache> {
 }
 
 /// Looks up a parsed container index in the worker-wide LRU cache, or parses
-/// the container headers via `pread` outside the lock on cache miss.
+/// the container headers via `pread` outside the lock on cache miss with
+/// single-flight coalescing so racing threads share one parse per file identity.
 ///
 /// Returns `None` if `file` is not a regular seekable file or is too small.
 pub fn get_or_parse_container(file: &File) -> Option<CachedContainer> {
@@ -221,19 +356,9 @@ pub fn get_or_parse_container(file: &File) -> Option<CachedContainer> {
         return Some(CachedContainer::Unsupported);
     }
 
-    if let Ok(mut cache) = global_cache().lock() {
-        if let Some(hit) = cache.get(&id) {
-            return Some(hit);
-        }
-    }
-
-    // Parse outside the cache mutex so concurrent jobs never serialize on I/O.
-    let (parsed, est_bytes) = parse_container_uncached(file, id.size);
-
-    if let Ok(mut cache) = global_cache().lock() {
-        cache.insert(id, parsed.clone(), est_bytes);
-    }
-    Some(parsed)
+    Some(DemuxCache::get_or_parse_with(global_cache(), id, || {
+        parse_container_uncached(file, id.size)
+    }))
 }
 
 fn parse_container_uncached(file: &File, file_size: u64) -> (CachedContainer, usize) {
@@ -900,5 +1025,47 @@ mod tests {
         assert_eq!(rescale_ticks(1, 1, 2, 1, 1), 1);
         assert_eq!(rescale_ticks(-1, 1, 2, 1, 1), -1);
         assert_eq!(rescale_ticks(1001, 1, 24_000, 1, 1_000), 42);
+    }
+
+    #[test]
+    fn demux_cache_single_flight_runs_parse_once_across_racing_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        let cache = Arc::new(Mutex::new(DemuxCache::new(16, 1024 * 1024)));
+        let key = fid(777);
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let parse_calls = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let c = Arc::clone(&cache);
+            let b = Arc::clone(&barrier);
+            let calls = Arc::clone(&parse_calls);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                DemuxCache::get_or_parse_with(&c, key, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    // Hold parse briefly so all peers race into the in_flight wait path.
+                    std::thread::sleep(Duration::from_millis(20));
+                    (CachedContainer::Unsupported, 128)
+                })
+            }));
+        }
+
+        for h in handles {
+            let res = h.join().expect("racing thread panicked");
+            assert!(matches!(res, CachedContainer::Unsupported));
+        }
+        assert_eq!(
+            parse_calls.load(Ordering::SeqCst),
+            1,
+            "single-flight DemuxCache must execute parse closure exactly once across N racing threads"
+        );
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert!(guard.in_flight.is_empty());
     }
 }

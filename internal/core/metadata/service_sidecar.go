@@ -208,14 +208,15 @@ func (s *Service) ImportSidecarWithHints(
 	// Write-before-commit: store validated artwork into blob.Store before entering
 	// the transactional metadata update so disk/network I/O never holds DB locks.
 	if len(rawArtwork) > 0 && !isFieldLocked(existing.LockedFields, "artwork") {
-		if s.blobs == nil {
+		artStore := s.scrapedArtworkStore()
+		if artStore == nil {
 			return StoredMetadata{}, errors.New("metadata: nil blob store")
 		}
 		if incoming.Artwork == nil {
 			incoming.Artwork = make(map[string]string, len(rawArtwork))
 		}
 		for _, slot := range sortedMapKeys(rawArtwork) {
-			key, _, err := s.blobs.Put(ctx, bytes.NewReader(rawArtwork[slot]))
+			key, _, err := artStore.Put(ctx, bytes.NewReader(rawArtwork[slot]))
 			if err != nil {
 				return StoredMetadata{}, fmt.Errorf("metadata: store artwork %q: %w", slot, err)
 			}

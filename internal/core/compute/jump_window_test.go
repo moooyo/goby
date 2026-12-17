@@ -18,7 +18,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
-func TestBoundSoftwareBatch(t *testing.T) {
+func TestBoundVideoBatch(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		batch          int
@@ -36,16 +36,43 @@ func TestBoundSoftwareBatch(t *testing.T) {
 		{"continuous", 0, -1, ModeWindowCMAF, hwspec.BackendSoftware, 0, 0},
 		{"audio", 1, 0, ModeAudioCMAF, hwspec.BackendSoftware, 0, 0},
 		{"muxed", 2, 1, ModeWindowCMAF, hwspec.BackendSoftware, 0, 0},
-		{"hardware", 2, -1, ModeWindowCMAF, hwspec.BackendVAAPI, 0, 0},
+		{"hardware_vaapi_batch_2", 2, -1, ModeWindowCMAF, hwspec.BackendVAAPI, 0, 8000},
+		{"hardware_nvenc_batch_4", 4, -1, ModeWindowCMAF, hwspec.BackendNVENC, 0, 16000},
+		{"hardware_qsv_batch_4", 4, -1, ModeWindowCMAF, hwspec.BackendQSV, 0, 16000},
+		{"hardware_videotoolbox_batch_2", 2, -1, ModeWindowCMAF, hwspec.BackendVideoToolbox, 25000, 8000},
+		{"hardware_vulkan_shorter_cap", 4, -1, ModeWindowCMAF, hwspec.BackendVulkan, 9500, 9500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := helperwire.JobStartPayload{Mode: tc.mode, AudioStreamIndex: tc.audio, EncodeBackend: tc.backend, GridDurationMS: 4000, DurationMS: tc.duration, StartMS: 32000}
-			boundSoftwareBatch(&p, tc.batch)
+			boundVideoBatch(&p, tc.batch)
 			if p.DurationMS != tc.want || p.StartMS != 32000 {
 				t.Fatalf("start=%d duration=%d, want 32000/%d", p.StartMS, p.DurationMS, tc.want)
 			}
 		})
 	}
+
+	t.Run("natural_gop_schedule_bounds_hw_batch_and_clamps_windows", func(t *testing.T) {
+		p := helperwire.JobStartPayload{
+			Mode:             ModeWindowCMAF,
+			AudioStreamIndex: -1,
+			EncodeBackend:    hwspec.BackendVAAPI,
+			GridDurationMS:   4000,
+			StartMS:          12_340,
+			SegmentSchedule: []helperwire.SegmentWindow{
+				{StartMS: 12_340, EndMS: 17_500},
+				{StartMS: 17_500, EndMS: 22_100},
+				{StartMS: 22_100, EndMS: 27_900},
+				{StartMS: 27_900, EndMS: 33_000},
+			},
+		}
+		boundVideoBatch(&p, 2)
+		if p.DurationMS != 9_760 { // 22_100 - 12_340
+			t.Fatalf("natural GOP DurationMS = %d, want 9760", p.DurationMS)
+		}
+		if len(p.SegmentSchedule) != 2 || p.SegmentSchedule[1].EndMS != 22_100 {
+			t.Fatalf("clamped SegmentSchedule = %+v, want 2 windows ending at 22100", p.SegmentSchedule)
+		}
+	})
 }
 
 // Use a single slot and suspend the first jump while another viewer queues.

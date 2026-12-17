@@ -13,10 +13,11 @@ import { ScrubCommitTracker } from '../../lib/playbackTuning.ts';
 import { DEFAULT_USER_PREFS, type UserPlaybackPrefs } from '../../lib/preferences.ts';
 import type { QualityCap, QualityOption } from '../../lib/quality.ts';
 import { ItemMetadataLoader } from './itemMetadataLoader.ts';
-import type {
-  PlaybackAdapter,
-  PlaybackAdapterContext,
-  PlaybackAdapterFactory,
+import {
+  preloadMsePlayer,
+  type PlaybackAdapter,
+  type PlaybackAdapterContext,
+  type PlaybackAdapterFactory,
 } from './playbackAdapter.ts';
 import { PlaybackClock } from './playbackClock.ts';
 import {
@@ -98,6 +99,7 @@ export class PlayerController {
   private downloadMeter = new DownloadMeter();
   private latestPosMs = 0;
   private latestDurMs = 0;
+  private nightMode = false;
 
   constructor(options: PlayerControllerOptions = {}) {
     this.deps = createDefaultDeps(options.deps);
@@ -414,6 +416,15 @@ export class PlayerController {
       this.videoElement.playbackRate = nextRate;
     }
     this.patchState({ playbackRate: nextRate });
+  }
+
+  setNightMode(enabled: boolean): void {
+    this.nightMode = Boolean(enabled);
+    this.getActiveAdapter()?.setNightMode?.(this.nightMode);
+  }
+
+  getNightMode(): boolean {
+    return this.nightMode;
   }
 
   readonly setPip = (isPip: boolean): void => {
@@ -798,6 +809,7 @@ export class PlayerController {
           volume: this.state.volume,
           muted: this.state.muted,
           playbackRate: this.state.playbackRate,
+          nightMode: this.nightMode,
         }),
         isStillCurrent: () => this.state.sessionEpoch === epoch,
         onBytes: this.downloadMeter.record,
@@ -887,6 +899,10 @@ export class PlayerController {
     const supportsNativeHls = this.callbacks.getSupportsNativeHls
       ? this.callbacks.getSupportsNativeHls()
       : Boolean(this.videoElement?.canPlayType?.('application/vnd.apple.mpegurl'));
+
+    // Warm the msePlayer chunk in parallel with POST /api/v1/playback/sessions so
+    // attachment does not wait on a sequential dynamic import after negotiation.
+    void preloadMsePlayer().catch(() => undefined);
 
     this.negotiator.beginRequest({
       target,

@@ -255,13 +255,16 @@ func (c *BurnSubtitleCache) MaterializeSubtitle(ctx context.Context, subs []Burn
 		touchNow = c.now()
 	}
 	_ = os.Chtimes(dst, touchNow, touchNow)
-	evictBurnSubCacheLocked(dir, dst, maxBytes, maxFiles, touchNow)
+	evictBurnSubCacheLocked(dir, dst, "", maxBytes, maxFiles, touchNow)
 	return dst, nil
 }
 
 // MaterializeFonts writes embedded font attachments (e.g. MKV ASS fonts) and
 // any matched shared fonts from GOBY_FONT_DIR into a deterministic per-asset
 // subdirectory inside the burn-subtitle cache dir so libass can load them.
+// Heavy blob reads and font file copies execute outside globalBurnSubMu into a
+// temporary staging directory; the global lock is held only for atomic move,
+// LRU timestamp refresh, and bounded cache eviction.
 func (c *BurnSubtitleCache) MaterializeFonts(
 	ctx context.Context,
 	assetID int64,
@@ -304,95 +307,186 @@ func (c *BurnSubtitleCache) MaterializeFonts(
 	if baseDir == "" {
 		baseDir = filepath.Join(os.TempDir(), "goby-burn-subs")
 	}
-	fontsDir := filepath.Join(baseDir, fmt.Sprintf("fonts-a%d-r%d", assetID, mediaRev))
-	if err := os.MkdirAll(fontsDir, 0o700); err != nil {
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
 		return "", err
 	}
-
+	maxBytes := c.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultBurnSubMaxBytes
+	}
+	maxFiles := c.maxFiles
+	if maxFiles <= 0 {
+		maxFiles = defaultBurnSubMaxFiles
+	}
 	maxFontBytes := defaultBurnSubFontMaxBytes
 	if c.maxBytes > maxFontBytes {
 		maxFontBytes = c.maxBytes
 	}
 
-	materialized := 0
-	var firstErr error
+	fontsDir := filepath.Join(baseDir, fmt.Sprintf("fonts-a%d-r%d", assetID, mediaRev))
+	nowFn := func() time.Time {
+		if c.now != nil {
+			return c.now()
+		}
+		return time.Now()
+	}
+
+	// Fast warm-hit check when only embedded attachments are required and every
+	// attachment is already present on disk.
+	var missingFonts []BurnAttachmentInput
+	existingCount := 0
+	globalBurnSubMu.Lock()
 	for _, att := range fonts {
 		dst := filepath.Join(fontsDir, sanitizeBurnFontFilename(att))
-		globalBurnSubMu.Lock()
-		_, statErr := os.Stat(dst)
-		globalBurnSubMu.Unlock()
-		if statErr == nil {
-			materialized++
-			continue
+		if _, err := os.Stat(dst); err == nil {
+			existingCount++
+		} else {
+			missingFonts = append(missingFonts, att)
 		}
+	}
+	if len(missingFonts) == 0 && len(sharedRefFonts) == 0 && existingCount > 0 {
+		touchNow := nowFn()
+		_ = os.Chtimes(fontsDir, touchNow, touchNow)
+		globalBurnSubMu.Unlock()
+		return fontsDir, nil
+	}
+	globalBurnSubMu.Unlock()
 
-		rc, _, err := c.derivedBlobs.Get(ctx, att.BlobKey)
-		if err != nil {
+	// Stage all missing embedded fonts and matched shared fonts into a unique
+	// temporary directory outside globalBurnSubMu so heavy disk/blob I/O never
+	// blocks concurrent subtitle or font cache lookups.
+	stageDir, err := os.MkdirTemp(baseDir, fmt.Sprintf("fonts-a%d-r%d-*.tmp", assetID, mediaRev))
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if stageDir != "" {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	stagedCount := 0
+	var firstErr error
+	for _, att := range missingFonts {
+		rc, _, getErr := c.derivedBlobs.Get(ctx, att.BlobKey)
+		if getErr != nil {
 			if firstErr == nil {
-				firstErr = err
+				firstErr = getErr
 			}
 			continue
 		}
-		tmp, err := os.CreateTemp(fontsDir, att.BlobKey+"-*.tmp")
-		if err != nil {
+		stageFile := filepath.Join(stageDir, sanitizeBurnFontFilename(att))
+		f, cerr := os.OpenFile(stageFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if cerr != nil {
 			_ = rc.Close()
 			if firstErr == nil {
-				firstErr = err
+				firstErr = cerr
 			}
 			continue
 		}
-		tmpName := tmp.Name()
-		written, copyErr := io.Copy(tmp, io.LimitReader(rc, maxFontBytes+1))
+		written, copyErr := io.Copy(f, io.LimitReader(rc, maxFontBytes+1))
 		_ = rc.Close()
+		closeErr := f.Close()
 		if copyErr != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
+			_ = os.Remove(stageFile)
 			if firstErr == nil {
 				firstErr = copyErr
 			}
 			continue
 		}
-		if written > maxFontBytes {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
-			continue
-		}
-		if err := tmp.Close(); err != nil {
-			_ = os.Remove(tmpName)
+		if closeErr != nil {
+			_ = os.Remove(stageFile)
 			if firstErr == nil {
-				firstErr = err
+				firstErr = closeErr
 			}
 			continue
 		}
-
-		globalBurnSubMu.Lock()
-		if err := os.Rename(tmpName, dst); err != nil {
-			_ = os.Remove(tmpName)
-			if _, existsErr := os.Stat(dst); existsErr == nil {
-				materialized++
-			} else if firstErr == nil {
-				firstErr = err
-			}
-		} else {
-			materialized++
+		if written > maxFontBytes {
+			_ = os.Remove(stageFile)
+			continue
 		}
-		globalBurnSubMu.Unlock()
+		stagedCount++
 	}
 
 	if len(sharedRefFonts) > 0 && c.sharedFonts != nil {
-		globalBurnSubMu.Lock()
-		n, sErr := c.sharedFonts.MaterializeMatchedFonts(fontsDir, sharedRefFonts, maxFontBytes)
-		globalBurnSubMu.Unlock()
-		materialized += n
+		n, sErr := c.sharedFonts.MaterializeMatchedFonts(stageDir, sharedRefFonts, maxFontBytes)
+		stagedCount += n
 		if sErr != nil && firstErr == nil {
 			firstErr = sErr
+		}
+	}
+
+	if stagedCount == 0 && existingCount == 0 {
+		return "", firstErr
+	}
+
+	// Commit staged files atomically under globalBurnSubMu and enforce the
+	// bounded byte/entry budget across both subtitle files and font subdirs.
+	globalBurnSubMu.Lock()
+	defer globalBurnSubMu.Unlock()
+
+	materialized := existingCount
+	if stagedCount > 0 {
+		if _, statErr := os.Stat(fontsDir); os.IsNotExist(statErr) {
+			if rerr := os.Rename(stageDir, fontsDir); rerr == nil {
+				stageDir = ""
+				materialized += stagedCount
+			} else {
+				if mkErr := os.MkdirAll(fontsDir, 0o700); mkErr != nil {
+					if firstErr == nil {
+						firstErr = mkErr
+					}
+				} else {
+					materialized += moveStagedFontFiles(stageDir, fontsDir, &firstErr)
+				}
+			}
+		} else {
+			if mkErr := os.MkdirAll(fontsDir, 0o700); mkErr != nil {
+				if firstErr == nil {
+					firstErr = mkErr
+				}
+			} else {
+				materialized += moveStagedFontFiles(stageDir, fontsDir, &firstErr)
+			}
 		}
 	}
 
 	if materialized == 0 {
 		return "", firstErr
 	}
+	touchNow := nowFn()
+	_ = os.Chtimes(fontsDir, touchNow, touchNow)
+	evictBurnSubCacheLocked(baseDir, fontsDir, burnSubPath, maxBytes, maxFiles, touchNow)
 	return fontsDir, nil
+}
+
+func moveStagedFontFiles(stageDir, fontsDir string, firstErr *error) int {
+	entries, err := os.ReadDir(stageDir)
+	if err != nil {
+		if *firstErr == nil {
+			*firstErr = err
+		}
+		return 0
+	}
+	moved := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		src := filepath.Join(stageDir, e.Name())
+		dst := filepath.Join(fontsDir, e.Name())
+		if rerr := os.Rename(src, dst); rerr != nil {
+			_ = os.Remove(src)
+			if _, existsErr := os.Stat(dst); existsErr == nil {
+				moved++
+			} else if *firstErr == nil {
+				*firstErr = rerr
+			}
+		} else {
+			moved++
+		}
+	}
+	return moved
 }
 
 func (c *BurnSubtitleCache) getSubtitleSidecar(ctx context.Context, blobKey, suffix string) ([]byte, error) {
@@ -441,23 +535,43 @@ func sanitizeBurnFontFilename(att BurnAttachmentInput) string {
 	}
 }
 
-type burnSubCacheFile struct {
+type burnSubCacheEntry struct {
 	path    string
 	size    int64
 	modTime time.Time
+	isDir   bool
 }
 
-func evictBurnSubCacheLocked(dir, keepPath string, maxBytes int64, maxFiles int, now time.Time) {
+func measureBurnSubDir(dirPath string, dirModTime time.Time) (int64, time.Time) {
+	var total int64
+	latest := dirModTime
+	_ = filepath.WalkDir(dirPath, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		if sz := info.Size(); sz > 0 {
+			total += sz
+		}
+		if info.ModTime().After(latest) {
+			latest = info.ModTime()
+		}
+		return nil
+	})
+	return total, latest
+}
+
+func evictBurnSubCacheLocked(dir, keepPath, keepPath2 string, maxBytes int64, maxFiles int, now time.Time) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	files := make([]burnSubCacheFile, 0, len(entries))
+	items := make([]burnSubCacheEntry, 0, len(entries))
 	var totalBytes int64
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
 		fullPath := filepath.Join(dir, entry.Name())
 		info, statErr := entry.Info()
 		if statErr != nil {
@@ -465,8 +579,19 @@ func evictBurnSubCacheLocked(dir, keepPath string, maxBytes int64, maxFiles int,
 		}
 		if strings.HasSuffix(entry.Name(), ".tmp") {
 			if now.Sub(info.ModTime()) > staleBurnSubTmpAge {
-				_ = os.Remove(fullPath)
+				_ = os.RemoveAll(fullPath)
 			}
+			continue
+		}
+		if entry.IsDir() {
+			sz, latestMod := measureBurnSubDir(fullPath, info.ModTime())
+			totalBytes += sz
+			items = append(items, burnSubCacheEntry{
+				path:    fullPath,
+				size:    sz,
+				modTime: latestMod,
+				isDir:   true,
+			})
 			continue
 		}
 		sz := info.Size()
@@ -474,31 +599,37 @@ func evictBurnSubCacheLocked(dir, keepPath string, maxBytes int64, maxFiles int,
 			sz = 0
 		}
 		totalBytes += sz
-		files = append(files, burnSubCacheFile{
+		items = append(items, burnSubCacheEntry{
 			path:    fullPath,
 			size:    sz,
 			modTime: info.ModTime(),
 		})
 	}
-	if totalBytes <= maxBytes && len(files) <= maxFiles {
+	if totalBytes <= maxBytes && len(items) <= maxFiles {
 		return
 	}
-	sort.Slice(files, func(i, j int) bool {
-		if !files[i].modTime.Equal(files[j].modTime) {
-			return files[i].modTime.Before(files[j].modTime)
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].modTime.Equal(items[j].modTime) {
+			return items[i].modTime.Before(items[j].modTime)
 		}
-		return files[i].path < files[j].path
+		return items[i].path < items[j].path
 	})
-	remaining := len(files)
-	for _, f := range files {
+	remaining := len(items)
+	for _, item := range items {
 		if totalBytes <= maxBytes && remaining <= maxFiles {
 			break
 		}
-		if f.path == keepPath {
+		if item.path == keepPath || (keepPath2 != "" && item.path == keepPath2) {
 			continue
 		}
-		if err := os.Remove(f.path); err == nil || os.IsNotExist(err) {
-			totalBytes -= f.size
+		var rmErr error
+		if item.isDir {
+			rmErr = os.RemoveAll(item.path)
+		} else {
+			rmErr = os.Remove(item.path)
+		}
+		if rmErr == nil || os.IsNotExist(rmErr) {
+			totalBytes -= item.size
 			remaining--
 		}
 	}

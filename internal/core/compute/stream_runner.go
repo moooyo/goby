@@ -832,7 +832,9 @@ func cloneRequestForSegment(req SegmentRequest, targetSeg int) SegmentRequest {
 	deltaMS := int64(targetSeg-origSeg) * cp.GridDurationMS
 	if cp.WindowSpec != nil {
 		ws := *cp.WindowSpec
-		if ws.StartMS > 0 {
+		if len(cp.SegmentSchedule) > targetSeg {
+			ws.StartMS = cp.SegmentSchedule[targetSeg].StartMS
+		} else if ws.StartMS > 0 {
 			ws.StartMS = max(int64(0), ws.StartMS+deltaMS)
 		} else {
 			ws.StartMS = int64(targetSeg) * cp.GridDurationMS

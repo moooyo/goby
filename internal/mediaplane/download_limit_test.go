@@ -289,3 +289,51 @@ func TestThrottledResponseWriterReadFromPreservesSendfileAndPacing(t *testing.T)
 		}
 	})
 }
+
+func TestBandwidthLimiterIdleEvictionAndMaxCap(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	bl := &bandwidthLimiter{
+		maxBuckets: 4,
+		idleTTL:    5 * time.Minute,
+		sweepEvery: 30 * time.Second,
+		now:        func() time.Time { return now },
+	}
+
+	// Create 3 user buckets at t=0.
+	b1 := bl.bucketFor(1, 10<<20)
+	_ = bl.bucketFor(2, 10<<20)
+	_ = bl.bucketFor(3, 10<<20)
+
+	// Keep user 1 active via wait() at t+4m (active stream must NOT be treated as idle).
+	now = now.Add(4 * time.Minute)
+	if err := b1.wait(context.Background(), 1024); err != nil {
+		t.Fatalf("b1.wait: %v", err)
+	}
+
+	// Advance to t+6m (users 2 & 3 idle for 6m > 5m TTL; user 1 idle only 2m).
+	now = now.Add(2 * time.Minute)
+	_ = bl.bucketFor(4, 10<<20)
+
+	bl.mu.Lock()
+	_, has1 := bl.buckets[1]
+	_, has2 := bl.buckets[2]
+	_, has3 := bl.buckets[3]
+	_, has4 := bl.buckets[4]
+	count := len(bl.buckets)
+	bl.mu.Unlock()
+	if !has1 || has2 || has3 || !has4 || count != 2 {
+		t.Fatalf("after idle eviction: has1=%v has2=%v has3=%v has4=%v count=%d, want (true,false,false,true,2)", has1, has2, has3, has4, count)
+	}
+
+	// Hammer 20 distinct active users within TTL -> total buckets MUST remain strictly <= maxBuckets (4).
+	for uid := int64(100); uid < 120; uid++ {
+		now = now.Add(time.Second)
+		_ = bl.bucketFor(uid, 10<<20)
+		bl.mu.Lock()
+		n := len(bl.buckets)
+		bl.mu.Unlock()
+		if n > bl.maxBuckets {
+			t.Fatalf("bucket count %d exceeded maxBuckets %d at uid=%d", n, bl.maxBuckets, uid)
+		}
+	}
+}

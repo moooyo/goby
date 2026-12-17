@@ -301,15 +301,27 @@ func (r *HelperPoolRunner) BatchSize() int {
 	return DefaultRemoteBatchSegments
 }
 
-// End finite-batch software video windows at the encoder rather than letting
-// the worker encode into the next GOP until Go cancels after observing the
-// batch boundary. Preserve shorter explicit windows and leave audio schedules
-// and hardware pipelines alone.
-func boundSoftwareBatch(p *helperwire.JobStartPayload, batch int) {
-	if batch <= 0 || p.Mode != ModeWindowCMAF || p.AudioStreamIndex >= 0 || p.EncodeBackend != hwspec.BackendSoftware || p.GridDurationMS <= 0 {
+// boundVideoBatch sets an explicit DurationMS (and clamps natural-GOP
+// SegmentSchedule) on finite-batch video-only transcode windows across ALL
+// encode backends (software and hardware VAAPI/NVENC/QSV/VideoToolbox/Vulkan)
+// so encoders stop cleanly at the batch boundary instead of over-encoding into
+// subsequent GOPs and requiring an OpCancel roundtrip on every batch.
+// Shorter explicit windows are preserved, and audio/muxed pipelines are left untouched.
+func boundVideoBatch(p *helperwire.JobStartPayload, batch int) {
+	if batch <= 0 || p.Mode != ModeWindowCMAF || p.AudioStreamIndex >= 0 {
 		return
 	}
-	limitMS := int64(batch) * p.GridDurationMS
+	var limitMS int64
+	if len(p.SegmentSchedule) > 0 {
+		endIdx := min(batch, len(p.SegmentSchedule))
+		p.SegmentSchedule = p.SegmentSchedule[:endIdx]
+		limitMS = p.SegmentSchedule[endIdx-1].EndMS - p.SegmentSchedule[0].StartMS
+	} else if p.GridDurationMS > 0 {
+		limitMS = int64(batch) * p.GridDurationMS
+	}
+	if limitMS <= 0 {
+		return
+	}
 	if p.DurationMS <= 0 || p.DurationMS > limitMS {
 		p.DurationMS = limitMS
 	}
@@ -467,7 +479,7 @@ func (r *HelperPoolRunner) RunSeekableStreamWithHandle(
 		maxSegs = req.MaxBatchSegments
 	}
 	setActiveBatchSize(ctx, maxSegs)
-	boundSoftwareBatch(&basePayload, maxSegs)
+	boundVideoBatch(&basePayload, maxSegs)
 
 	consumeOpts := MediaFrameConsumeOptions{
 		Chunked:     chunked,

@@ -2,8 +2,10 @@ package segcache
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ const (
 	managedArenaThreshold   = 32 << 10 // segments >= 32 KiB stored in managed memfd ArenaFile on Linux
 	managedArenaMinRotate   = 16 << 20
 	managedArenaMaxRotate   = 64 << 20
+	sharedArenaMaxIdleCount = 8
 )
 
 var arenaCopyBufPool = sync.Pool{
@@ -408,6 +411,309 @@ func (p *managedArenaPool) close() {
 	if old != nil {
 		_ = old.Release()
 	}
+}
+
+type sharedArenaWriter struct {
+	arena  *ArenaFile
+	offset int64
+}
+
+// sharedArenaWriterPool manages a bounded rotating pool of append-only shared
+// ArenaFiles for variable-size zero-copy producers (such as Tier-1 Rust remux)
+// whose exact byte length is only known after the worker finishes writing.
+// Each checked-out writer is exclusively owned while in flight and advances on
+// OS-page boundaries so evicted segments reclaim 100% of their pages via
+// FALLOC_FL_PUNCH_HOLE without allocating one memfd FD per cached segment.
+type sharedArenaWriterPool struct {
+	mu          sync.Mutex
+	closed      bool
+	maxIdle     int
+	rotateBytes int64
+	pageSize    int64
+	idle        []*sharedArenaWriter
+}
+
+func newSharedArenaWriterPool(maxBytes int64) *sharedArenaWriterPool {
+	pageSize := int64(os.Getpagesize())
+	if pageSize < 4096 {
+		pageSize = 4096
+	}
+	rotate := maxBytes
+	if rotate < managedArenaMinRotate {
+		rotate = managedArenaMinRotate
+	}
+	if rotate > managedArenaMaxRotate {
+		rotate = managedArenaMaxRotate
+	}
+	return &sharedArenaWriterPool{
+		maxIdle:     sharedArenaMaxIdleCount,
+		rotateBytes: rotate,
+		pageSize:    pageSize,
+		idle:        make([]*sharedArenaWriter, 0, sharedArenaMaxIdleCount),
+	}
+}
+
+func (p *sharedArenaWriterPool) alignUp(n int64) int64 {
+	return (n + p.pageSize - 1) &^ (p.pageSize - 1)
+}
+
+func (p *sharedArenaWriterPool) acquire() (*sharedArenaWriter, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, os.ErrClosed
+	}
+	if n := len(p.idle); n > 0 {
+		w := p.idle[n-1]
+		p.idle[n-1] = nil
+		p.idle = p.idle[:n-1]
+		p.mu.Unlock()
+		return w, nil
+	}
+	p.mu.Unlock()
+
+	a, err := NewArenaFile()
+	if err != nil {
+		return nil, err
+	}
+	return &sharedArenaWriter{arena: a}, nil
+}
+
+func (p *sharedArenaWriterPool) releaseWriter(w *sharedArenaWriter, bytesWritten int64) {
+	if w == nil || w.arena == nil {
+		return
+	}
+	if bytesWritten < 0 {
+		_ = w.arena.Release()
+		return
+	}
+	if bytesWritten > 0 {
+		w.offset += p.alignUp(bytesWritten)
+	}
+	if w.offset >= p.rotateBytes {
+		_ = w.arena.Release()
+		return
+	}
+	p.mu.Lock()
+	if p.closed || len(p.idle) >= p.maxIdle {
+		p.mu.Unlock()
+		_ = w.arena.Release()
+		return
+	}
+	p.idle = append(p.idle, w)
+	p.mu.Unlock()
+}
+
+func (p *sharedArenaWriterPool) close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.closed = true
+	old := p.idle
+	p.idle = nil
+	p.mu.Unlock()
+	for _, w := range old {
+		if w != nil && w.arena != nil {
+			_ = w.arena.Release()
+		}
+	}
+}
+
+// SharedArenaLease is an exclusive write lease into a shared rotating ArenaFile
+// (or a single-use ArenaFile fallback for non-RingStore implementations).
+// Callers write at Offset(), then call CommitAndOpen on success or Release on
+// abort/error.
+type SharedArenaLease struct {
+	store         *RingStore
+	fallbackStore Store
+	pool          *sharedArenaWriterPool
+	writer        *sharedArenaWriter
+	startOffset   int64
+	done          bool
+}
+
+// Arena returns the leased ArenaFile while the lease is active.
+func (l *SharedArenaLease) Arena() *ArenaFile {
+	if l == nil || l.writer == nil {
+		return nil
+	}
+	return l.writer.arena
+}
+
+// Offset returns the OS-page-aligned starting byte offset where the producer
+// must write its segment payload.
+func (l *SharedArenaLease) Offset() int64 {
+	if l == nil {
+		return 0
+	}
+	return l.startOffset
+}
+
+// CommitAndOpen finalizes a written segment of bytesWritten bytes, optionally
+// inserting it into the cache store without copying, and returns an owning
+// SegmentHandle whose reader refcount prevents premature hole-punching until
+// the caller closes the handle.
+func (l *SharedArenaLease) CommitAndOpen(ctx context.Context, key SegmentKey, bytesWritten int64, cacheable bool) (*SegmentHandle, bool, error) {
+	if l == nil || l.done || l.writer == nil || l.writer.arena == nil {
+		return nil, false, os.ErrClosed
+	}
+	l.done = true
+	w := l.writer
+	l.writer = nil
+
+	if bytesWritten <= 0 {
+		if l.pool != nil {
+			l.pool.releaseWriter(w, 0)
+		} else {
+			_ = w.arena.Release()
+		}
+		return nil, false, errors.New("segcache: invalid arena segment length")
+	}
+
+	arena := w.arena
+	off := l.startOffset
+
+	if l.store != nil && l.pool != nil {
+		alignedLen := l.pool.alignUp(bytesWritten)
+		sl := &arenaSlice{
+			arena:    arena,
+			offset:   off,
+			length:   bytesWritten,
+			punchLen: alignedLen,
+		}
+		if !sl.acquireReader() {
+			l.pool.releaseWriter(w, -1)
+			return nil, false, os.ErrClosed
+		}
+		h := &SegmentHandle{
+			arena:  arena,
+			slice:  sl,
+			offset: off,
+			length: bytesWritten,
+		}
+		cached := false
+		if cacheable {
+			cached = l.store.putManagedArenaSlice(key, sl)
+		}
+		if !cached {
+			// Mark evicted so h.Close() punches the page-aligned span as soon as the
+			// in-flight HTTP response finishes streaming.
+			sl.evicted.Store(true)
+		}
+		l.pool.releaseWriter(w, bytesWritten)
+		return h, cached, nil
+	}
+
+	cached := false
+	if cacheable && l.fallbackStore != nil {
+		if err := PutArenaSegment(ctx, l.fallbackStore, key, arena, off, bytesWritten); err == nil {
+			cached = true
+		}
+	}
+	h, hErr := NewArenaHandle(arena, off, bytesWritten)
+	_ = arena.Release()
+	return h, cached, hErr
+}
+
+// Release aborts an uncommitted lease, retiring the underlying writer so partial
+// failed writes never corrupt subsequent segments. Safe to call after CommitAndOpen.
+func (l *SharedArenaLease) Release() {
+	if l == nil || l.done || l.writer == nil {
+		return
+	}
+	l.done = true
+	w := l.writer
+	l.writer = nil
+	if l.pool != nil {
+		l.pool.releaseWriter(w, -1)
+		return
+	}
+	if w.arena != nil {
+		_ = w.arena.Release()
+	}
+}
+
+// SharedArenaStore is optionally implemented by Store substrates (such as
+// RingStore) that provide rotating shared ArenaFiles for zero-copy producers.
+type SharedArenaStore interface {
+	AcquireSharedArena() (*SharedArenaLease, error)
+}
+
+// AcquireSharedArena acquires an exclusive write lease into store's rotating
+// shared ArenaFile pool when supported, falling back to a standalone ArenaFile
+// otherwise. Callers must call CommitAndOpen or Release.
+func AcquireSharedArena(store Store) (*SharedArenaLease, error) {
+	if sas, ok := store.(SharedArenaStore); ok && sas != nil {
+		return sas.AcquireSharedArena()
+	}
+	a, err := NewArenaFile()
+	if err != nil {
+		return nil, err
+	}
+	return &SharedArenaLease{
+		fallbackStore: store,
+		writer:        &sharedArenaWriter{arena: a},
+		startOffset:   0,
+	}, nil
+}
+
+type httpResponseUnwrapper interface {
+	Unwrap() http.ResponseWriter
+}
+
+type ioWriterUnwrapper interface {
+	Unwrap() io.Writer
+}
+
+func unwrapWriter(w io.Writer) io.Writer {
+	cur := w
+	for range 16 {
+		if u, ok := cur.(httpResponseUnwrapper); ok {
+			next := u.Unwrap()
+			if next == nil || next == cur {
+				break
+			}
+			cur = next
+			continue
+		}
+		if u, ok := cur.(ioWriterUnwrapper); ok {
+			next := u.Unwrap()
+			if next == nil || next == cur {
+				break
+			}
+			cur = next
+			continue
+		}
+		break
+	}
+	return cur
+}
+
+// canUseReaderFromSendfile reports whether w can benefit from the /proc/self/fd
+// + io.ReaderFrom sendfile(2) path. Unwrapping ResponseWriter middleware skips
+// wasted openat/lseek/close syscalls on HTTP/2 writers (which do not implement
+// io.ReaderFrom and implement http.Pusher), TLS connections, and non-ReaderFrom
+// base writers such as httptest.ResponseRecorder.
+func canUseReaderFromSendfile(w io.Writer) bool {
+	if w == nil || w == io.Discard {
+		return false
+	}
+	if _, ok := w.(io.ReaderFrom); !ok {
+		return false
+	}
+	base := unwrapWriter(w)
+	if base == nil || base == io.Discard {
+		return false
+	}
+	if _, isTLS := base.(*tls.Conn); isTLS {
+		return false
+	}
+	if _, isH2 := base.(http.Pusher); isH2 {
+		return false
+	}
+	_, ok := base.(io.ReaderFrom)
+	return ok
 }
 
 func writeAllAt(f *os.File, data []byte, off int64) error {

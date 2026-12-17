@@ -420,7 +420,9 @@ fn decode_palette_bitmap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goby_sub_render::yuv_blend::{blend_sample, rgb_to_yuv_bt709, ChromaPlanes, YuvFormat};
+    use goby_sub_render::yuv_blend::{
+        blend_sample, rgb_to_yuv_bt709, ChromaPlanes, TargetColorSpace, YuvFormat,
+    };
 
     fn composite_cue_planes(
         cue: &BitmapCue,
@@ -435,6 +437,7 @@ mod tests {
             width: frame_w,
             height: frame_h,
             format,
+            color_space: TargetColorSpace::SdrBt709,
             y: y_plane,
             y_ls,
             chroma,

@@ -20,7 +20,8 @@ var (
 )
 
 const (
-	maintenanceBatchLimit = 500
+	maintenanceBatchLimit = 5000
+	maxListRecentLimit    = 500
 	maxEnqueueBatchRows   = 4096
 )
 
@@ -549,8 +550,8 @@ func (q *PGQueue) ListRecent(ctx context.Context, limit int, state JobState, kin
 	if limit <= 0 {
 		limit = 50
 	}
-	if limit > maintenanceBatchLimit {
-		limit = maintenanceBatchLimit
+	if limit > maxListRecentLimit {
+		limit = maxListRecentLimit
 	}
 	rows, err := q.pool.Query(ctx, `
 		SELECT id, kind, resource_key, priority, state, payload,

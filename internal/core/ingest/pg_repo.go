@@ -515,7 +515,7 @@ func (r *PGRepository) upsertBatchInternal(
 		var unstampedItemIDs []int64
 		if len(batch.Assets) > 0 {
 			var err error
-			records, err = r.upsertAssetsBulkTx(ctx, tx, libraryID, batch.Assets, batch.LibraryWasEmpty, touchSearchInBatch, &unstampedItemIDs)
+			records, err = r.upsertAssetsBulkTx(ctx, tx, libraryID, batch.Assets, batch.LibraryWasEmpty, batch.DeferMetadataScrape, touchSearchInBatch, &unstampedItemIDs)
 			if err != nil {
 				return err
 			}

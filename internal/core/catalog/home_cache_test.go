@@ -416,63 +416,89 @@ func TestHomePGCacheCatalogInvalidation(t *testing.T) {
 	}
 }
 
-func TestHomePGCacheBypassesItemFilters(t *testing.T) {
+func TestHomePGCacheKeysItemFiltersByPolicy(t *testing.T) {
 	ctx := context.Background()
 	repo := newHomeCacheTestRepo()
 	svc := NewService(repo)
 
-	maxRating := int16(13)
-	accRating := UserAccess{UserID: 1, AllLibraries: true, MaxParentalRating: &maxRating}
-	accTags := UserAccess{UserID: 1, AllLibraries: true, BlockedTags: []string{"mature"}}
+	maxRating13 := int16(13)
+	maxRating18 := int16(18)
+	accUnfiltered := UserAccess{UserID: 1, AllLibraries: true}
+	accRating13 := UserAccess{UserID: 1, AllLibraries: true, MaxParentalRating: &maxRating13}
+	accRating18 := UserAccess{UserID: 1, AllLibraries: true, MaxParentalRating: &maxRating18}
+	accTags := UserAccess{UserID: 1, AllLibraries: true, BlockedTags: []string{"mature", "gore"}}
+	accTagsReordered := UserAccess{UserID: 1, AllLibraries: true, BlockedTags: []string{"  GORE ", "Mature"}}
 
-	// MaxParentalRating must bypass cache on Home, HomeResume, and HomeNextUp.
-	h1, err := svc.Home(ctx, accRating, 10)
+	// 1. MaxParentalRating hits homeCache on repeat Home, HomeResume, and HomeLatest calls
+	// while remaining isolated from unfiltered and other rating levels.
+	h1, err := svc.Home(ctx, accRating13, 10)
 	if err != nil {
-		t.Fatalf("Home(rating) #1: %v", err)
+		t.Fatalf("Home(rating13) #1: %v", err)
 	}
 	if len(h1.Latest) != 2 {
 		t.Fatalf("expected mature item 102 filtered out, got %+v", h1.Latest)
 	}
-	if _, err := svc.Home(ctx, accRating, 10); err != nil {
-		t.Fatalf("Home(rating) #2: %v", err)
+	h2, err := svc.Home(ctx, accRating13, 10)
+	if err != nil {
+		t.Fatalf("Home(rating13) #2: %v", err)
 	}
-	if repo.homeFallbackCalls.Load() != 2 {
-		t.Fatalf("expected MaxParentalRating to bypass cache (2 calls), got %d", repo.homeFallbackCalls.Load())
+	if len(h2.Latest) != 2 {
+		t.Fatalf("expected cached rating13 result to keep item 102 filtered, got %+v", h2.Latest)
 	}
-
-	if _, err := svc.HomeResume(ctx, accRating, 10); err != nil {
-		t.Fatalf("HomeResume(rating) #1: %v", err)
-	}
-	if _, err := svc.HomeResume(ctx, accRating, 10); err != nil {
-		t.Fatalf("HomeResume(rating) #2: %v", err)
-	}
-	if repo.homeResumeCalls.Load() != 2 {
-		t.Fatalf("expected MaxParentalRating to bypass HomeResume cache (2 calls), got %d", repo.homeResumeCalls.Load())
+	if repo.homeFallbackCalls.Load() != 1 {
+		t.Fatalf("expected MaxParentalRating to hit homeCache (1 call), got %d", repo.homeFallbackCalls.Load())
 	}
 
-	// BlockedTags must bypass cache on Home and HomeNextUp.
-	ht, err := svc.Home(ctx, accTags, 10)
+	// Same user with different rating or unfiltered must use distinct policy keys and never leak.
+	h18, err := svc.Home(ctx, accRating18, 10)
+	if err != nil || len(h18.Latest) != 3 {
+		t.Fatalf("Home(rating18): len=%d err=%v, want 3", len(h18.Latest), err)
+	}
+	hUnf, err := svc.Home(ctx, accUnfiltered, 10)
+	if err != nil || len(hUnf.Latest) != 3 {
+		t.Fatalf("Home(unfiltered): len=%d err=%v, want 3", len(hUnf.Latest), err)
+	}
+	if repo.homeFallbackCalls.Load() != 3 {
+		t.Fatalf("expected 3 distinct policy cache entries, got %d calls", repo.homeFallbackCalls.Load())
+	}
+
+	if _, err := svc.HomeResume(ctx, accRating13, 10); err != nil {
+		t.Fatalf("HomeResume(rating13) #1: %v", err)
+	}
+	if _, err := svc.HomeResume(ctx, accRating13, 10); err != nil {
+		t.Fatalf("HomeResume(rating13) #2: %v", err)
+	}
+	if repo.homeResumeCalls.Load() != 1 {
+		t.Fatalf("expected MaxParentalRating to hit HomeResume cache (1 call), got %d", repo.homeResumeCalls.Load())
+	}
+
+	// 2. BlockedTags hits homeCache, and equivalent normalized tag sets share the same key.
+	ht1, err := svc.Home(ctx, accTags, 10)
 	if err != nil {
 		t.Fatalf("Home(tags) #1: %v", err)
 	}
-	if len(ht.Latest) != 2 {
-		t.Fatalf("expected blocked-tag item 102 filtered out, got %+v", ht.Latest)
+	if len(ht1.Latest) != 2 {
+		t.Fatalf("expected blocked-tag item 102 filtered out, got %+v", ht1.Latest)
 	}
-	if _, err := svc.Home(ctx, accTags, 10); err != nil {
-		t.Fatalf("Home(tags) #2: %v", err)
+	ht2, err := svc.Home(ctx, accTagsReordered, 10)
+	if err != nil {
+		t.Fatalf("Home(tags reordered) #2: %v", err)
+	}
+	if len(ht2.Latest) != 2 {
+		t.Fatalf("expected cached blocked-tag result, got %+v", ht2.Latest)
 	}
 	if repo.homeFallbackCalls.Load() != 4 {
-		t.Fatalf("expected BlockedTags to bypass cache (4 total calls), got %d", repo.homeFallbackCalls.Load())
+		t.Fatalf("expected normalized BlockedTags to share cache entry (4 total calls), got %d", repo.homeFallbackCalls.Load())
 	}
 
 	if _, err := svc.HomeNextUp(ctx, accTags, 10); err != nil {
 		t.Fatalf("HomeNextUp(tags) #1: %v", err)
 	}
-	if _, err := svc.HomeNextUp(ctx, accTags, 10); err != nil {
+	if _, err := svc.HomeNextUp(ctx, accTagsReordered, 10); err != nil {
 		t.Fatalf("HomeNextUp(tags) #2: %v", err)
 	}
-	if repo.homeNextUpCalls.Load() != 2 {
-		t.Fatalf("expected BlockedTags to bypass HomeNextUp cache (2 calls), got %d", repo.homeNextUpCalls.Load())
+	if repo.homeNextUpCalls.Load() != 1 {
+		t.Fatalf("expected BlockedTags to hit HomeNextUp cache (1 call), got %d", repo.homeNextUpCalls.Load())
 	}
 }
 
@@ -1123,13 +1149,13 @@ func TestLatestShelfFencesAndIsolation(t *testing.T) {
 		t.Fatal("library grant changed without filtering")
 	}
 	access.BlockedTags = []string{"mature"}
-	for _, n := range []int64{6, 7} {
+	for _, n := range []int64{6, 6} {
 		if len(load(access, 10, n)) != 2 {
 			t.Fatal("blocked tag bypassed")
 		}
 	}
+	load(other, 101, 7)
 	load(other, 101, 8)
-	load(other, 101, 9)
 }
 
 type sharedLatestTestRepo struct {
@@ -1199,6 +1225,20 @@ func TestSharedHomeLatestCrossUserAndPerLibraryInvalidation(t *testing.T) {
 	}
 	if repo.homeLatestCalls.Load() != callsBefore {
 		t.Fatalf("InvalidateDetail(lib1 item) unexpectedly evicted lib2 HomeLatest cache")
+	}
+
+	// Users with the same item-filter policy share a single QueryHomeLatest base scan,
+	// isolated from unfiltered users.
+	max13 := int16(13)
+	callsBeforeFilter := repo.homeLatestCalls.Load()
+	for uid := int64(50); uid <= 55; uid++ {
+		got, err := svc.HomeLatest(ctx, UserAccess{UserID: uid, AllLibraries: true, MaxParentalRating: &max13}, 10)
+		if err != nil || len(got) != 2 {
+			t.Fatalf("filtered HomeLatest(uid=%d) = (%d, %v), want 2", uid, len(got), err)
+		}
+	}
+	if repo.homeLatestCalls.Load() != callsBeforeFilter+1 {
+		t.Fatalf("expected 1 shared filtered QueryHomeLatest call across 6 users, got %d", repo.homeLatestCalls.Load()-callsBeforeFilter)
 	}
 }
 

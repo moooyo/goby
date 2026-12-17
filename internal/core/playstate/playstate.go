@@ -211,7 +211,6 @@ type activeShard struct {
 	userActive      map[int64]map[int64]struct{}
 	createOps       map[userOpKey]int64   // (userID, createOpID) -> playbackID
 	activeOwners    map[userItemKey]int64 // (userID, itemID) -> latest presenting playbackID
-	ownerVersions   map[userItemKey]int64 // (userID, itemID) -> monotonic local version
 	pendingProgress map[userItemKey]ProgressDelta
 	lastCritical    map[userItemKey]int64
 	criticalRing    ringBuf[userItemKey]
@@ -1564,13 +1563,8 @@ func (s *Service) terminalOpsCount() int {
 	return total
 }
 
-func (s *Service) nextOwnerVersionLocked(sh *activeShard, key userItemKey) int64 {
-	v := max(sh.ownerVersions[key]+1, s.ownerSeq.Add(1))
-	if sh.ownerVersions == nil {
-		sh.ownerVersions = make(map[userItemKey]int64)
-	}
-	sh.ownerVersions[key] = v
-	return v
+func (s *Service) nextOwnerVersionLocked(_ *activeShard, _ userItemKey) int64 {
+	return s.ownerSeq.Add(1)
 }
 
 func (s *Service) claimPlaybackIDLocked(playbackID, userID int64) (int64, bool) {

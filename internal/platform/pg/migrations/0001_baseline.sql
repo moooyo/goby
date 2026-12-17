@@ -125,14 +125,17 @@ CREATE TABLE IF NOT EXISTS catalog_items (
     artwork             JSONB NOT NULL DEFAULT '{}'::jsonb,
     extra               JSONB NOT NULL DEFAULT '{}'::jsonb,
     locked_fields       TEXT[] NOT NULL DEFAULT '{}',
-    primary_video_codec TEXT NOT NULL DEFAULT '',
-    max_video_height    INTEGER NOT NULL DEFAULT 0 CHECK (max_video_height >= 0),
-    has_hdr             BOOLEAN NOT NULL DEFAULT FALSE,
-    metadata_updated_at TIMESTAMPTZ,
-    deleted_at          TIMESTAMPTZ,
-    added_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
-    search_updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    primary_video_codec           TEXT NOT NULL DEFAULT '',
+    max_video_height              INTEGER NOT NULL DEFAULT 0 CHECK (max_video_height >= 0),
+    has_hdr                       BOOLEAN NOT NULL DEFAULT FALSE,
+    metadata_updated_at           TIMESTAMPTZ,
+    metadata_scrape_pending       BOOLEAN NOT NULL DEFAULT FALSE,
+    metadata_scrape_attempts      INTEGER NOT NULL DEFAULT 0 CHECK (metadata_scrape_attempts >= 0),
+    metadata_scrape_next_retry_at TIMESTAMPTZ,
+    deleted_at                    TIMESTAMPTZ,
+    added_at                      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    search_updated_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 ) WITH (fillfactor = 85);
 
 CREATE UNIQUE INDEX IF NOT EXISTS catalog_items_lib_canonical_active_uidx
@@ -180,6 +183,13 @@ CREATE INDEX IF NOT EXISTS catalog_items_lib_video_summary_idx
     ON catalog_items (library_id, primary_video_codec, max_video_height, id)
     WHERE deleted_at IS NULL AND primary_video_codec <> '';
 
+CREATE INDEX IF NOT EXISTS catalog_items_search_updated_at_idx
+    ON catalog_items (search_updated_at ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS catalog_items_metadata_scrape_pending_idx
+    ON catalog_items (id ASC)
+    WHERE deleted_at IS NULL AND metadata_scrape_pending AND metadata_scrape_attempts < 5;
+
 CREATE TABLE IF NOT EXISTS catalog_orderings (
     item_id   BIGINT NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
     scheme    TEXT NOT NULL CHECK (scheme IN ('aired', 'dvd', 'absolute', 'custom')),
@@ -226,9 +236,11 @@ CREATE TABLE IF NOT EXISTS media_assets (
     container      TEXT NOT NULL DEFAULT '',
     duration_ms    BIGINT NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
     bitrate_bps    BIGINT NOT NULL DEFAULT 0 CHECK (bitrate_bps >= 0),
-    media_revision        INTEGER NOT NULL DEFAULT 1,
-    local_ingest_revision BIGINT NOT NULL DEFAULT 0,
-    status                TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'missing')),
+    media_revision             INTEGER NOT NULL DEFAULT 1,
+    local_ingest_revision      BIGINT NOT NULL DEFAULT 0,
+    local_ingest_attempts      INTEGER NOT NULL DEFAULT 0 CHECK (local_ingest_attempts >= 0),
+    local_ingest_next_retry_at TIMESTAMPTZ,
+    status                     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'missing')),
     probe_source          TEXT NOT NULL DEFAULT 'pending' CHECK (probe_source IN ('pending', 'rust', 'failed')),
     streams               JSONB NOT NULL DEFAULT '[]'::jsonb,
     attachments           JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -245,8 +257,8 @@ CREATE INDEX IF NOT EXISTS media_assets_lib_fp_idx
     WHERE fingerprint <> '';
 
 CREATE INDEX IF NOT EXISTS media_assets_local_ingest_pending_idx
-    ON media_assets (library_id, id)
-    WHERE status = 'active' AND local_ingest_revision < media_revision;
+    ON media_assets (id ASC)
+    WHERE status = 'active' AND local_ingest_revision < media_revision AND local_ingest_attempts < 5;
 
 CREATE INDEX IF NOT EXISTS media_assets_probe_attention_idx
     ON media_assets (library_id, id)
@@ -446,7 +458,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS jobs_queued_dedup_idx
     WHERE state = 'queued';
 
 CREATE INDEX IF NOT EXISTS jobs_claim_kind_idx
-    ON jobs (kind, priority ASC, run_after ASC, id ASC)
+    ON jobs (priority ASC, run_after ASC, id ASC, kind)
     WHERE state = 'queued';
 
 CREATE INDEX IF NOT EXISTS jobs_expired_lease_idx
