@@ -539,6 +539,20 @@ func TestSingleNodeEmbyFirstClassPlayback(t *testing.T) {
 		"PlayMethod":    "DirectPlay",
 	}, http.StatusNoContent)
 
+	// Prime the empty NextUp cache before the completed stop.
+	type embyItemList struct {
+		Items []struct {
+			ID   string `json:"Id"`
+			Name string `json:"Name"`
+		} `json:"Items"`
+	}
+	nextUpURL := embySrv.URL + "/emby/Shows/NextUp?UserId=" + embyAuth.User.ID
+	var embyNextUp embyItemList
+	embyGetJSON(t, client, nextUpURL, embyAuth.AccessToken, &embyNextUp)
+	if len(embyNextUp.Items) != 0 {
+		t.Fatalf("expected empty NextUp before completing an episode, got %+v", embyNextUp.Items)
+	}
+
 	// 5. At t0+10s: Emby reports Stopped on Andor S01E01 at 7600ms (>=90% of 8000ms -> marks watched, promotes S01E02 to NextUp).
 	advanceClock(10 * time.Second)
 	embyPost(t, client, embySrv.URL+"/emby/Sessions/Playing/Stopped", embyAuth.AccessToken, map[string]any{
@@ -546,22 +560,16 @@ func TestSingleNodeEmbyFirstClassPlayback(t *testing.T) {
 		"PositionTicks": int64(7600) * 10_000,
 	}, http.StatusNoContent)
 
-	// 6. Emby Resume & NextUp reflect Read-Your-Writes immediately.
-	type embyItemList struct {
-		Items []struct {
-			ID   string `json:"Id"`
-			Name string `json:"Name"`
-		} `json:"Items"`
+	// 6. The first request after Stop must see the next episode, even with a warm cache.
+	embyGetJSON(t, client, nextUpURL, embyAuth.AccessToken, &embyNextUp)
+	if len(embyNextUp.Items) != 1 || embyNextUp.Items[0].ID != ep2Hex {
+		t.Fatalf("expected Emby NextUp=[Andor S01E02 (%s)], got %+v", ep2Hex, embyNextUp.Items)
 	}
-	var embyResume, embyNextUp embyItemList
+
+	var embyResume embyItemList
 	embyGetJSON(t, client, embySrv.URL+"/emby/Users/"+embyAuth.User.ID+"/Items/Resume", embyAuth.AccessToken, &embyResume)
 	if len(embyResume.Items) != 1 || embyResume.Items[0].ID != movieHex {
 		t.Fatalf("expected Emby Resume=[Blade Runner (%s)], got %+v", movieHex, embyResume.Items)
-	}
-
-	embyGetJSON(t, client, embySrv.URL+"/emby/Shows/NextUp?UserId="+embyAuth.User.ID, embyAuth.AccessToken, &embyNextUp)
-	if len(embyNextUp.Items) != 1 || embyNextUp.Items[0].ID != ep2Hex {
-		t.Fatalf("expected Emby NextUp=[Andor S01E02 (%s)], got %+v", ep2Hex, embyNextUp.Items)
 	}
 }
 

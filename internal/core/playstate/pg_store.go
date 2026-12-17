@@ -601,7 +601,7 @@ const (
 				anc.group_num,
 				anc.item_num,
 				im.uis_watched,
-				GREATEST(im.uis_last_played_at, $4::timestamptz) AS effective_played_at,
+				im.uis_last_played_at AS last_played_at,
 				im.uis_updated_at
 			FROM item_meta im
 			JOIN (
@@ -626,7 +626,7 @@ const (
 				a.container_kind,
 				a.group_num,
 				a.item_num,
-				a.effective_played_at,
+				a.last_played_at,
 				COALESCE(ccc.leaf_count, 0) AS leaf_count,
 				(
 					ucs.container_id IS NOT NULL
@@ -644,9 +644,9 @@ const (
 					$3::integer > 0
 					AND (
 						ucs.last_watched_item_id IS NULL
-						OR (a.effective_played_at IS NOT NULL AND (ucs.last_watched_at IS NULL OR a.effective_played_at > ucs.last_watched_at))
+						OR (a.last_played_at IS NOT NULL AND (ucs.last_watched_at IS NULL OR a.last_played_at > ucs.last_watched_at))
 						OR (
-							ucs.last_watched_at IS NOT DISTINCT FROM a.effective_played_at
+							ucs.last_watched_at IS NOT DISTINCT FROM a.last_played_at
 							AND (a.group_num, a.item_num, $2::bigint)
 								> (ucs.last_watched_group_num, ucs.last_watched_item_num, ucs.last_watched_item_id)
 						)
@@ -666,8 +666,8 @@ const (
 			SET
 				watched_count = LEAST(cs.leaf_count, GREATEST(0, ucs.watched_count + $3::integer)),
 				last_played_at = CASE
-					WHEN cs.effective_played_at IS NULL THEN ucs.last_played_at
-					ELSE GREATEST(COALESCE(ucs.last_played_at, '-infinity'::timestamptz), cs.effective_played_at)
+					WHEN cs.last_played_at IS NULL THEN ucs.last_played_at
+					ELSE GREATEST(COALESCE(ucs.last_played_at, '-infinity'::timestamptz), cs.last_played_at)
 				END,
 				last_watched_item_id = CASE
 					WHEN cs.replaces_last_watched THEN $2::bigint
@@ -682,7 +682,7 @@ const (
 					ELSE ucs.last_watched_item_num
 				END,
 				last_watched_at = CASE
-					WHEN cs.replaces_last_watched THEN cs.effective_played_at
+					WHEN cs.replaces_last_watched THEN cs.last_played_at
 					ELSE ucs.last_watched_at
 				END,
 				updated_at = clock_timestamp()
@@ -691,20 +691,13 @@ const (
 			  AND ucs.user_id = $1::bigint
 			  AND ucs.container_id = cs.container_id
 			  AND ucs.scheme = cs.scheme
-			RETURNING ucs.container_id, ucs.scheme
 		)
-		SELECT
-			(SELECT COUNT(*)::integer FROM ancestors) AS total_ancestors,
-			(SELECT COUNT(*)::integer FROM updated) AS updated_ancestors,
-			COALESCE(
-				ARRAY(
-					SELECT DISTINCT cs.container_id
-					FROM candidate_state cs
-					WHERE NOT cs.delta_safe
-					ORDER BY cs.container_id ASC
-				),
-				'{}'::bigint[]
-			) AS fallback_container_ids`
+		SELECT ARRAY(
+			SELECT DISTINCT cs.container_id
+			FROM candidate_state cs
+			WHERE NOT cs.delta_safe
+			ORDER BY cs.container_id ASC
+		) AS fallback_container_ids`
 
 	pgInsertPlaybackEventSQL = `
 		INSERT INTO playback_events (
@@ -740,10 +733,8 @@ const (
 )
 
 type rollupTask struct {
-	userID       int64
-	itemID       int64
-	watchedDelta int32 // +1 (false->true), -1 (true->false), 0 (full recompute)
-	lastPlayedAt time.Time
+	userID int64
+	itemID int64
 }
 
 // PGStore persists playstate batches using bulk UNNEST into user_item_state.
@@ -815,7 +806,7 @@ func scanItemState(row pgx.Row) (ItemState, error) {
 	return st, nil
 }
 
-func scanWatchedItemState(row pgx.Row) (ItemState, bool, time.Time, error) {
+func scanWatchedItemState(row pgx.Row) (ItemState, bool, error) {
 	var st ItemState
 	var lp *time.Time
 	var prevWatched bool
@@ -825,17 +816,15 @@ func scanWatchedItemState(row pgx.Row) (ItemState, bool, time.Time, error) {
 		&st.ActivePlaybackID, &st.LastPlaybackID, &st.LastStopReason,
 		&prevWatched,
 	); err != nil {
-		return ItemState{}, false, time.Time{}, err
+		return ItemState{}, false, err
 	}
-	var lpExact time.Time
 	if lp != nil {
-		lpExact = lp.UTC()
-		st.LastPlayedUnix = lpExact.UnixMilli()
+		st.LastPlayedUnix = lp.UnixMilli()
 	}
-	return st, prevWatched, lpExact, nil
+	return st, prevWatched, nil
 }
 
-func scanStopCompletedItemState(row pgx.Row) (ItemState, bool, bool, time.Time, error) {
+func scanStopCompletedItemState(row pgx.Row) (ItemState, bool, bool, error) {
 	var st ItemState
 	var lp *time.Time
 	var duplicate bool
@@ -846,14 +835,12 @@ func scanStopCompletedItemState(row pgx.Row) (ItemState, bool, bool, time.Time, 
 		&st.ActivePlaybackID, &st.LastPlaybackID, &st.LastStopReason,
 		&duplicate, &prevWatched,
 	); err != nil {
-		return ItemState{}, false, false, time.Time{}, err
+		return ItemState{}, false, false, err
 	}
-	var lpExact time.Time
 	if lp != nil {
-		lpExact = lp.UTC()
-		st.LastPlayedUnix = lpExact.UnixMilli()
+		st.LastPlayedUnix = lp.UnixMilli()
 	}
-	return st, duplicate, prevWatched, lpExact, nil
+	return st, duplicate, prevWatched, nil
 }
 
 func scanStopItemState(row pgx.Row) (ItemState, bool, error) {
@@ -1211,98 +1198,27 @@ func containerDeltaReplacesLastWatched(cs containerDeltaState, ev itemDeltaEvent
 	return false
 }
 
-func (p *PGStore) applyWatchedCountDeltaTx(
-	ctx context.Context,
-	tx pgx.Tx,
-	userID, itemID int64,
-	delta int32,
-	lastPlayedAt time.Time,
-) (applied bool, fallbackContainerIDs []int64, err error) {
-	if tx == nil || userID <= 0 || itemID <= 0 || (delta != 1 && delta != -1) {
-		return false, nil, nil
+// updateWatchedRollupsTx keeps the NextUp anchor in the same transaction as
+// its watched-state write. A replay can change the anchor without changing the count.
+func updateWatchedRollupsTx(ctx context.Context, tx pgWatchedTx, st ItemState, prevWatched bool) error {
+	delta := watchedFlipDelta(prevWatched, st.Watched)
+	itemIDs := []int64{st.ItemID}
+	if delta == 0 {
+		return refreshContainerRollupsExec(ctx, tx, st.UserID, itemIDs)
 	}
-	if _, err := tx.Exec(ctx, pgLockContainerRollupsSQL, userID, []int64{itemID}); err != nil {
-		return false, nil, err
-	}
-	var (
-		totalAncestors   int32
-		updatedAncestors int32
-	)
-	if err := tx.QueryRow(
-		ctx,
-		pgApplyWatchedCountDeltaSQL,
-		userID,
-		itemID,
-		delta,
-		nullableUTC(lastPlayedAt),
-	).Scan(&totalAncestors, &updatedAncestors, &fallbackContainerIDs); err != nil {
-		return false, nil, err
-	}
-	return len(fallbackContainerIDs) == 0, fallbackContainerIDs, nil
-}
-
-// ApplyWatchedCountDelta attempts an O(1) incremental watched_count update on
-// warm user_container_state ancestor rows for a single-item watched flip
-// (delta = +1 for false->true, -1 for true->false) on the maintenance pool.
-// When applied is false, fallbackContainerIDs lists any ancestor containers that
-// require exact RefreshContainerRollups / RefreshUserContainerStateByContainerIDsTx
-// recomputation (cold row, watched_count reaching 0, series NextUp anchor change,
-// or concurrent rollup race).
-func (p *PGStore) ApplyWatchedCountDelta(
-	ctx context.Context,
-	userID, itemID int64,
-	delta int32,
-	lastPlayedAt time.Time,
-) (applied bool, fallbackContainerIDs []int64, err error) {
-	if p == nil || p.maintenance == nil || userID <= 0 || itemID <= 0 || (delta != 1 && delta != -1) {
-		return false, nil, nil
-	}
-	tx, err := p.maintenance.Begin(ctx)
-	if err != nil {
-		return false, nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	applied, fallbackContainerIDs, err = p.applyWatchedCountDeltaTx(ctx, tx, userID, itemID, delta, lastPlayedAt)
-	if err != nil {
-		return false, nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return false, nil, err
-	}
-	return applied, fallbackContainerIDs, nil
-}
-
-func (p *PGStore) applyWatchedCountDeltaOrRefresh(
-	ctx context.Context,
-	userID, itemID int64,
-	delta int32,
-	lastPlayedAt time.Time,
-) error {
-	if p == nil || p.maintenance == nil || userID <= 0 || itemID <= 0 {
-		return nil
-	}
-	if delta != 1 && delta != -1 {
-		return p.RefreshContainerRollups(ctx, userID, []int64{itemID})
-	}
-	tx, err := p.maintenance.Begin(ctx)
-	if err != nil {
+	if _, err := tx.Exec(ctx, pgLockContainerRollupsSQL, st.UserID, itemIDs); err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	applied, fallbackIDs, err := p.applyWatchedCountDeltaTx(ctx, tx, userID, itemID, delta, lastPlayedAt)
-	if err != nil {
+	var fallbackIDs []int64
+	if err := tx.QueryRow(ctx, pgApplyWatchedCountDeltaSQL, st.UserID, st.ItemID, delta).Scan(&fallbackIDs); err != nil {
 		return err
 	}
-	if !applied && len(fallbackIDs) > 0 {
-		// All ancestor container locks for itemID are already held in canonical order
-		// within this transaction; recompute only the non-delta-safe containers.
-		if _, err := tx.Exec(ctx, pgRefreshContainerRollupsByIDsSQL, userID, fallbackIDs); err != nil {
-			return err
-		}
+	if len(fallbackIDs) > 0 {
+		// The ancestor locks are already held; refresh only the containers that need it.
+		_, err := tx.Exec(ctx, pgRefreshContainerRollupsByIDsSQL, st.UserID, fallbackIDs)
+		return err
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 // RefreshContainerRollups recomputes and upserts all ancestor container rollups
@@ -1389,10 +1305,6 @@ func (p *PGStore) runAsyncRollupsLoop(ctx context.Context, ch chan rollupTask, s
 		slices.Sort(uids)
 		for _, uid := range uids {
 			tasks := pending[uid]
-			if len(tasks) == 1 && (tasks[0].watchedDelta == 1 || tasks[0].watchedDelta == -1) {
-				_ = p.applyWatchedCountDeltaOrRefresh(flushCtx, uid, tasks[0].itemID, tasks[0].watchedDelta, tasks[0].lastPlayedAt)
-				continue
-			}
 			ids := make([]int64, len(tasks))
 			for i, t := range tasks {
 				ids[i] = t.itemID
@@ -1481,29 +1393,6 @@ func (p *PGStore) scheduleContainerRollup(ctx context.Context, userID int64, ite
 		p.rollupMu.RUnlock()
 	}
 	_ = p.RefreshContainerRollups(ctx, userID, itemIDs)
-}
-
-func (p *PGStore) scheduleContainerRollupDelta(ctx context.Context, userID, itemID int64, delta int32, lastPlayedAt time.Time) {
-	if p == nil || userID <= 0 || itemID <= 0 {
-		return
-	}
-	task := rollupTask{
-		userID:       userID,
-		itemID:       itemID,
-		watchedDelta: delta,
-		lastPlayedAt: lastPlayedAt,
-	}
-	p.rollupMu.RLock()
-	if p.rollupRunning.Load() && p.rollupCh != nil {
-		select {
-		case p.rollupCh <- task:
-			p.rollupMu.RUnlock()
-			return
-		default:
-		}
-	}
-	p.rollupMu.RUnlock()
-	_ = p.applyWatchedCountDeltaOrRefresh(ctx, userID, itemID, delta, lastPlayedAt)
 }
 
 // StartTelemetry launches the background micro-batcher for playback_events.
@@ -1765,22 +1654,27 @@ func execSetWatchedStateTx(
 	userID, itemID int64,
 	watched bool,
 	updatedAt time.Time,
-) (ItemState, bool, time.Time, error) {
+) (ItemState, error) {
 	sqlStmt := pgSetWatchedFalseSQL
 	if watched {
 		sqlStmt = pgSetWatchedTrueSQL
 	}
 	if _, err := tx.Exec(ctx, pgLockUserItemStateSQL, userID, itemID); err != nil {
-		return ItemState{}, false, time.Time{}, err
+		return ItemState{}, err
 	}
-	st, prevWatched, lpExact, err := scanWatchedItemState(tx.QueryRow(ctx, sqlStmt, userID, itemID, nullableUTC(updatedAt)))
+	st, prevWatched, err := scanWatchedItemState(tx.QueryRow(ctx, sqlStmt, userID, itemID, nullableUTC(updatedAt)))
 	if err != nil {
-		return ItemState{}, false, time.Time{}, err
+		return ItemState{}, err
+	}
+	if st.Watched || prevWatched {
+		if err := updateWatchedRollupsTx(ctx, tx, st, prevWatched); err != nil {
+			return ItemState{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return ItemState{}, false, time.Time{}, err
+		return ItemState{}, err
 	}
-	return st, prevWatched, lpExact, nil
+	return st, nil
 }
 
 func execRecordStoppedCompletedTx(
@@ -1790,20 +1684,25 @@ func execRecordStoppedCompletedTx(
 	tsArg *time.Time,
 	playbackID int64,
 	reason string,
-) (ItemState, bool, bool, time.Time, error) {
+) (ItemState, bool, error) {
 	if _, err := tx.Exec(ctx, pgLockUserItemStateSQL, userID, itemID); err != nil {
-		return ItemState{}, false, false, time.Time{}, err
+		return ItemState{}, false, err
 	}
-	st, duplicate, prevWatched, lpExact, err := scanStopCompletedItemState(
+	st, duplicate, prevWatched, err := scanStopCompletedItemState(
 		tx.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, tsArg, playbackID, reason),
 	)
 	if err != nil {
-		return ItemState{}, false, false, time.Time{}, err
+		return ItemState{}, false, err
+	}
+	if !duplicate {
+		if err := updateWatchedRollupsTx(ctx, tx, st, prevWatched); err != nil {
+			return ItemState{}, false, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return ItemState{}, false, false, time.Time{}, err
+		return ItemState{}, false, err
 	}
-	return st, duplicate, prevWatched, lpExact, nil
+	return st, duplicate, nil
 }
 
 func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
@@ -1818,15 +1717,11 @@ func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, wat
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	st, prevWatched, lpExact, err := execSetWatchedStateTx(ctx, tx, userID, itemID, watched, updatedAt)
+	st, err := execSetWatchedStateTx(ctx, tx, userID, itemID, watched, updatedAt)
 	if err != nil {
 		return ItemState{}, err
 	}
 	st.EventUnixMS = eventUnixMS(updatedAt)
-	delta := watchedFlipDelta(prevWatched, st.Watched)
-	if delta != 0 || st.Watched {
-		p.scheduleContainerRollupDelta(ctx, userID, itemID, delta, lpExact)
-	}
 
 	_ = p.RecordPlaybackEvent(ctx, PlaybackEvent{
 		UserID:     userID,
@@ -1837,9 +1732,8 @@ func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, wat
 	return st, nil
 }
 
-// CommitPlaybackStop persists a terminal playback transition directly on
-// user_item_state, using last_playback_id for cross-restart idempotency and
-// active_playback_id to prevent superseded instances from overwriting progress.
+// CommitPlaybackStop persists a terminal playback transition on user_item_state.
+// A completed stop also updates container rollups before the transaction commits.
 func (p *PGStore) CommitPlaybackStop(ctx context.Context, req StopPlaybackRequest, wasPresented, completed bool) (ItemState, bool, error) {
 	if p == nil || p.pool == nil {
 		return ItemState{}, false, ErrAdmissionUnavailable
@@ -1873,22 +1767,21 @@ func (p *PGStore) CommitPlaybackStop(ctx context.Context, req StopPlaybackReques
 
 	tsArg := nullableUTC(now)
 	var (
-		st          ItemState
-		duplicate   bool
-		prevWatched bool
-		lpExact     time.Time
-		err         error
+		st        ItemState
+		duplicate bool
+		err       error
 	)
 	if completed {
-		var tx pgx.Tx
-		tx, err = p.pool.Begin(ctx)
-		if err == nil {
-			st, duplicate, prevWatched, lpExact, err = execRecordStoppedCompletedTx(
-				ctx, tx, req.UserID, req.ItemID, tsArg, req.PlaybackID, string(req.Reason),
-			)
-			if err != nil {
-				_ = tx.Rollback(ctx)
-			}
+		tx, err := p.pool.Begin(ctx)
+		if err != nil {
+			return ItemState{}, false, err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		st, duplicate, err = execRecordStoppedCompletedTx(
+			ctx, tx, req.UserID, req.ItemID, tsArg, req.PlaybackID, string(req.Reason),
+		)
+		if err != nil {
+			return ItemState{}, false, err
 		}
 	} else {
 		st, duplicate, err = scanStopItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, req.UserID, req.ItemID, pos, tsArg, req.PlaybackID, string(req.Reason)))
@@ -1900,10 +1793,6 @@ func (p *PGStore) CommitPlaybackStop(ctx context.Context, req StopPlaybackReques
 	st.TerminalPlaybackID = req.PlaybackID
 	if duplicate {
 		return st, true, nil
-	}
-	if completed {
-		delta := watchedFlipDelta(prevWatched, st.Watched)
-		p.scheduleContainerRollupDelta(ctx, req.UserID, req.ItemID, delta, lpExact)
 	}
 
 	_ = p.RecordPlaybackEvent(ctx, PlaybackEvent{

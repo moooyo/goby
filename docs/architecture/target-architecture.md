@@ -106,7 +106,7 @@ Playstate moves from a distributed lease/receipt ledger to an in-memory coordina
 - **Idempotent stop without a receipt table.** Delete `playback_terminal_receipts` (7-day retention table). Record `last_playback_id` and terminal status directly on `user_item_state`; repeated stops for the same `playback_id` return `200 OK` idempotently without double-counting completion.
 - **Collapsed versioning.** Retain only `playback_id`, monotonic per-play `seq`, and `user_item_state.active_playback_id` (latest active presenter wins; delayed stops from a superseded `playback_id` cannot overwrite newer progress). Remove separate persisted `intent_revision`, `plan_revision`, and `resume_owner_version` state machines.
 - **Coalesced bulk flushes.** Heartbeats update in-memory state only. Dirty `(user_id, item_id)` rows flush to PG in bulk `UNNEST`/`COPY` batches every 10–30 seconds and promptly on stop, reducing playstate WAL volume by 1–2 orders of magnitude.
-- **Asynchronous container rollups.** `user_container_state` (Next Up / unwatched counts) updates asynchronously on stop or manual watched toggles rather than inside hot progress transactions.
+- **Atomic watched-state rollups.** A completed stop or manual watched toggle updates `user_item_state` and the affected `user_container_state` rows in one PostgreSQL transaction. Next Up caches are invalidated after commit. Heartbeat progress still flushes in batches and does not update watched counts.
 
 ## Storage, caching, and backup
 

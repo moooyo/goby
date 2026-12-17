@@ -12,7 +12,67 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
+
+func TestPG17WatchedWritesRollBackWhenContainerRollupFails(t *testing.T) {
+	pool := pgtest.Open(t)
+	ctx := t.Context()
+	pgtest.SeedUser(t, pool, 7, "", "")
+	pgtest.SeedItem(t, pool, 41, 1, "series", "Series")
+	pgtest.SeedItem(t, pool, 42, 1, "episode", "Episode")
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+		VALUES (42, 'aired', 41, 41, 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	store := NewPGStore(pool)
+	store.StartAsyncRollups(ctx)
+	defer store.StopAsyncRollups(ctx)
+
+	// Force the rollup write to fail without blocking the episode state write.
+	if _, err := pool.Exec(ctx, `ALTER TABLE user_container_state ADD CONSTRAINT test_reject_watched CHECK (watched_count = 0)`); err != nil {
+		t.Fatal(err)
+	}
+	req := StopPlaybackRequest{UserID: 7, ItemID: 42, PlaybackID: 99, Reason: StopReasonNormal, Now: time.Now().UTC()}
+	for _, tc := range []struct {
+		name string
+		run  func() error
+	}{
+		{"manual toggle", func() error {
+			_, err := store.SetWatchedState(ctx, req.UserID, req.ItemID, true, req.Now)
+			return err
+		}},
+		{"completed stop", func() error {
+			_, _, err := store.CommitPlaybackStop(ctx, req, true, true)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pgErr *pgconn.PgError
+			if err := tc.run(); !errors.As(err, &pgErr) || pgErr.ConstraintName != "test_reject_watched" {
+				t.Fatalf("expected the rollup constraint failure, got %v", err)
+			}
+			if st, found, err := store.Get(ctx, req.UserID, req.ItemID); err != nil || found {
+				t.Fatalf("failed rollup left an episode state: %+v, found=%v err=%v", st, found, err)
+			}
+		})
+	}
+
+	if _, err := pool.Exec(ctx, `ALTER TABLE user_container_state DROP CONSTRAINT test_reject_watched`); err != nil {
+		t.Fatal(err)
+	}
+	st, dup, err := store.CommitPlaybackStop(ctx, req, true, true)
+	if err != nil || dup || !st.Watched || st.PlayCount != 1 {
+		t.Fatalf("retry after rollback = %+v, duplicate=%v err=%v", st, dup, err)
+	}
+	var watchedCount int
+	var anchor int64
+	if err := pool.QueryRow(ctx, `SELECT watched_count, last_watched_item_id FROM user_container_state
+		WHERE user_id = $1 AND container_id = 41 AND scheme = 'aired'`, req.UserID).Scan(&watchedCount, &anchor); err != nil || watchedCount != 1 || anchor != req.ItemID {
+		t.Fatalf("rollup after retry = count %d anchor %d, err=%v", watchedCount, anchor, err)
+	}
+}
 
 func TestPGUpsertProgressBatchSQLPreservesHOTInvariants(t *testing.T) {
 	// Steady-state heartbeat updates must only touch last_played_at when:
@@ -64,11 +124,11 @@ func TestPGApplyWatchedCountDeltaSQLContract(t *testing.T) {
 		"ucs.updated_at < a.uis_updated_at",
 		"ucs.watched_count + $3::integer > 0",
 		"ucs.last_watched_item_id IS DISTINCT FROM $2::bigint",
-		"a.effective_played_at > ucs.last_watched_at",
+		"a.last_played_at > ucs.last_watched_at",
 		"AS replaces_last_watched",
 		"UPDATE user_container_state ucs",
 		"watched_count = LEAST(cs.leaf_count, GREATEST(0, ucs.watched_count + $3::integer))",
-		"GREATEST(COALESCE(ucs.last_played_at, '-infinity'::timestamptz), cs.effective_played_at)",
+		"GREATEST(COALESCE(ucs.last_played_at, '-infinity'::timestamptz), cs.last_played_at)",
 		"AS fallback_container_ids",
 	} {
 		if !strings.Contains(pgApplyWatchedCountDeltaSQL, mustContain) {
@@ -97,19 +157,6 @@ func TestPGApplyWatchedCountDeltaSQLContract(t *testing.T) {
 			t.Errorf("%s must return prev_watched and stamp clock_timestamp()", name)
 		}
 	}
-
-	// Verify nil-pool and invalid-delta guards never panic or error.
-	ctx := context.Background()
-	store := NewPGStore(nil)
-	if applied, fb, err := store.ApplyWatchedCountDelta(ctx, 1, 10, 1, time.Now()); err != nil || applied || len(fb) != 0 {
-		t.Fatalf("ApplyWatchedCountDelta(nil pool) = (%v, %v, %v), want (false, nil, nil)", applied, fb, err)
-	}
-	if applied, fb, err := store.ApplyWatchedCountDelta(ctx, 1, 10, 0, time.Now()); err != nil || applied || len(fb) != 0 {
-		t.Fatalf("ApplyWatchedCountDelta(delta=0) = (%v, %v, %v), want (false, nil, nil)", applied, fb, err)
-	}
-	if err := store.applyWatchedCountDeltaOrRefresh(ctx, 1, 10, 1, time.Now()); err != nil {
-		t.Fatalf("applyWatchedCountDeltaOrRefresh(nil pool) = %v, want nil", err)
-	}
 }
 
 func TestWatchedFlipDeltaAndBoundsClamping(t *testing.T) {
@@ -129,13 +176,13 @@ func TestWatchedFlipDeltaAndBoundsClamping(t *testing.T) {
 	clampCases := []struct {
 		cur, leaf, delta, want int32
 	}{
-		{0, 10, -1, 0},   // lower bound clamp at 0
-		{1, 10, -1, 0},   // exact zero
-		{5, 10, -1, 4},   // normal decrement
-		{5, 10, 1, 6},    // normal increment
-		{10, 10, 1, 10},  // upper bound clamp at leaf_count
-		{12, 10, 1, 10},  // stale over-count clamped down to leaf_count
-		{0, 0, 1, 0},     // zero-leaf container clamped to 0
+		{0, 10, -1, 0},  // lower bound clamp at 0
+		{1, 10, -1, 0},  // exact zero
+		{5, 10, -1, 4},  // normal decrement
+		{5, 10, 1, 6},   // normal increment
+		{10, 10, 1, 10}, // upper bound clamp at leaf_count
+		{12, 10, 1, 10}, // stale over-count clamped down to leaf_count
+		{0, 0, 1, 0},    // zero-leaf container clamped to 0
 	}
 	for _, tc := range clampCases {
 		if got := clampWatchedCountDelta(tc.cur, tc.leaf, tc.delta); got != tc.want {
@@ -375,8 +422,9 @@ type fakeWatchedTx struct {
 	lockCalls      int
 	queryCalls     int
 	committed      bool
-	rolledBack     bool
 	execErr        error
+	rollupErr      error
+	duplicate      bool
 	lockUserID     int64
 	lockItemID     int64
 	executedSQLs   []string
@@ -407,6 +455,11 @@ func (tx *fakeWatchedTx) Exec(_ context.Context, sql string, arguments ...any) (
 func (tx *fakeWatchedTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	tx.executedSQLs = append(tx.executedSQLs, sql)
 	tx.queryCalls++
+	if sql == pgApplyWatchedCountDeltaSQL {
+		return fakeWatchedRow{scanFn: func(...any) error {
+			return tx.rollupErr
+		}}
+	}
 	userID, _ := args[0].(int64)
 	itemID, _ := args[1].(int64)
 	now := time.Now().UTC()
@@ -423,7 +476,11 @@ func (tx *fakeWatchedTx) QueryRow(_ context.Context, sql string, args ...any) pg
 	case pgSetWatchedFalseSQL:
 		newWatched = false
 	}
-	tx.pendingWatched = &newWatched
+	if tx.duplicate {
+		newWatched = prevWatched
+	} else {
+		tx.pendingWatched = &newWatched
+	}
 
 	return fakeWatchedRow{scanFn: func(dest ...any) error {
 		*(dest[0].(*int64)) = userID
@@ -437,7 +494,7 @@ func (tx *fakeWatchedTx) QueryRow(_ context.Context, sql string, args ...any) pg
 		*(dest[8].(*int64)) = 0
 		*(dest[9].(*string)) = ""
 		if sql == pgRecordStoppedCompletedSQL {
-			*(dest[10].(*bool)) = false
+			*(dest[10].(*bool)) = tx.duplicate
 			*(dest[11].(*bool)) = prevWatched
 		} else {
 			*(dest[10].(*bool)) = prevWatched
@@ -461,7 +518,6 @@ func (tx *fakeWatchedTx) Commit(_ context.Context) error {
 }
 
 func (tx *fakeWatchedTx) Rollback(_ context.Context) error {
-	tx.rolledBack = true
 	if tx.releaseOnEnd && tx.locked {
 		tx.locked = false
 		tx.db.advisoryMu.Unlock()
@@ -490,74 +546,88 @@ func TestPGStoreWatchedMutationsSerializeWithAdvisoryLock(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 
-	// 2. Verify execSetWatchedStateTx (true/false) and execRecordStoppedCompletedTx
-	//    always execute pgLockUserItemStateSQL as a separate statement BEFORE the upsert.
+	// The item advisory lock precedes the state upsert; its rollup precedes commit.
 	for _, tc := range []struct {
-		name      string
-		wantQuery string
-		run       func(tx *fakeWatchedTx) (ItemState, bool, error)
+		name       string
+		wasWatched bool
+		duplicate  bool
+		wantQuery  string
+		wantRollup bool
+		run        func(tx *fakeWatchedTx) (ItemState, error)
 	}{
 		{
 			name:      "set_watched_true",
-			wantQuery: pgSetWatchedTrueSQL,
-			run: func(tx *fakeWatchedTx) (ItemState, bool, error) {
-				st, prev, _, err := execSetWatchedStateTx(ctx, tx, 7, 42, true, now)
-				return st, prev, err
+			wantQuery: pgSetWatchedTrueSQL, wantRollup: true,
+			run: func(tx *fakeWatchedTx) (ItemState, error) {
+				return execSetWatchedStateTx(ctx, tx, 7, 42, true, now)
 			},
 		},
 		{
-			name:      "set_watched_false",
-			wantQuery: pgSetWatchedFalseSQL,
-			run: func(tx *fakeWatchedTx) (ItemState, bool, error) {
-				st, prev, _, err := execSetWatchedStateTx(ctx, tx, 7, 42, false, now)
-				return st, prev, err
+			name: "set_watched_false", wasWatched: true,
+			wantQuery: pgSetWatchedFalseSQL, wantRollup: true,
+			run: func(tx *fakeWatchedTx) (ItemState, error) {
+				return execSetWatchedStateTx(ctx, tx, 7, 42, false, now)
 			},
 		},
 		{
 			name:      "record_stopped_completed",
+			wantQuery: pgRecordStoppedCompletedSQL, wantRollup: true,
+			run: func(tx *fakeWatchedTx) (ItemState, error) {
+				st, _, err := execRecordStoppedCompletedTx(ctx, tx, 7, 42, &now, 99, "ended")
+				return st, err
+			},
+		},
+		{
+			name: "duplicate_stop", wasWatched: true, duplicate: true,
 			wantQuery: pgRecordStoppedCompletedSQL,
-			run: func(tx *fakeWatchedTx) (ItemState, bool, error) {
-				st, _, prev, _, err := execRecordStoppedCompletedTx(ctx, tx, 7, 42, &now, 99, "ended")
-				return st, prev, err
+			run: func(tx *fakeWatchedTx) (ItemState, error) {
+				st, dup, err := execRecordStoppedCompletedTx(ctx, tx, 7, 42, &now, 99, "ended")
+				if !dup {
+					t.Error("expected a duplicate stop")
+				}
+				return st, err
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tx := &fakeWatchedTx{db: &fakeSerializedWatchedDB{}}
-			st, _, err := tc.run(tx)
+			tx := &fakeWatchedTx{db: &fakeSerializedWatchedDB{watched: tc.wasWatched}, duplicate: tc.duplicate}
+			defer func() { _ = tx.Rollback(ctx) }()
+			st, err := tc.run(tx)
 			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
+				t.Fatal(err)
 			}
-			if st.UserID != 7 || st.ItemID != 42 {
-				t.Fatalf("unexpected ItemState: %+v", st)
+			if st.UserID != 7 || st.ItemID != 42 || tx.lockUserID != 7 || tx.lockItemID != 42 {
+				t.Fatalf("wrong item state or lock: %+v, lock=(%d, %d)", st, tx.lockUserID, tx.lockItemID)
 			}
-			if !tx.committed || tx.lockCalls != 1 || tx.queryCalls != 1 {
-				t.Fatalf("unexpected tx state: committed=%v lockCalls=%d queryCalls=%d", tx.committed, tx.lockCalls, tx.queryCalls)
+			want := []string{pgLockUserItemStateSQL, tc.wantQuery}
+			if tc.wantRollup {
+				want = append(want, pgLockContainerRollupsSQL, pgApplyWatchedCountDeltaSQL)
 			}
-			if tx.lockUserID != 7 || tx.lockItemID != 42 {
-				t.Fatalf("advisory lock args = (%d, %d), want (7, 42)", tx.lockUserID, tx.lockItemID)
-			}
-			if len(tx.executedSQLs) != 2 || tx.executedSQLs[0] != pgLockUserItemStateSQL || tx.executedSQLs[1] != tc.wantQuery {
-				t.Fatalf("unexpected SQL statement order: len=%d, firstIsLock=%v, secondIsExpected=%v",
-					len(tx.executedSQLs),
-					len(tx.executedSQLs) > 0 && tx.executedSQLs[0] == pgLockUserItemStateSQL,
-					len(tx.executedSQLs) > 1 && tx.executedSQLs[1] == tc.wantQuery,
-				)
+			if !tx.committed || !slices.Equal(tx.executedSQLs, want) {
+				t.Fatalf("unexpected commit or SQL order: committed=%v statements=%d, want %d", tx.committed, len(tx.executedSQLs), len(want))
 			}
 		})
 	}
 
-	// 3. Lock acquisition error aborts before upsert or commit.
 	lockFailTx := &fakeWatchedTx{execErr: errors.New("lock failed")}
-	if _, _, _, err := execSetWatchedStateTx(ctx, lockFailTx, 7, 42, true, now); err == nil {
+	if _, err := execSetWatchedStateTx(ctx, lockFailTx, 7, 42, true, now); err == nil {
 		t.Fatal("expected error when advisory lock fails")
 	}
 	if lockFailTx.queryCalls != 0 || lockFailTx.committed {
-		t.Fatalf("lock failure must skip upsert and commit: queryCalls=%d committed=%v", lockFailTx.queryCalls, lockFailTx.committed)
+		t.Fatal("lock failure must skip upsert and commit")
 	}
 
-	// 4. Two concurrent SetWatched(true) calls serialized by pgLockUserItemStateSQL
-	//    must yield a combined watchedFlipDelta of exactly +1 (never +2).
+	rollupErr := errors.New("rollup failed")
+	rollupFailTx := &fakeWatchedTx{db: &fakeSerializedWatchedDB{}, rollupErr: rollupErr}
+	defer func() { _ = rollupFailTx.Rollback(ctx) }()
+	if _, _, err := execRecordStoppedCompletedTx(ctx, rollupFailTx, 7, 42, &now, 99, "ended"); !errors.Is(err, rollupErr) {
+		t.Fatalf("expected rollup error, got %v", err)
+	}
+	if rollupFailTx.committed || rollupFailTx.db.watched {
+		t.Fatal("rollup failure must not commit the watched write")
+	}
+
+	// Two concurrent SetWatched(true) calls must apply exactly one +1 delta.
 	db := &fakeSerializedWatchedDB{}
 	start := make(chan struct{})
 	var totalDelta atomic.Int32
@@ -568,18 +638,19 @@ func TestPGStoreWatchedMutationsSerializeWithAdvisoryLock(t *testing.T) {
 			defer wg.Done()
 			<-start
 			tx := &fakeWatchedTx{db: db}
-			st, prevWatched, _, err := execSetWatchedStateTx(ctx, tx, 7, 42, true, now)
-			if err != nil {
-				t.Errorf("concurrent execSetWatchedStateTx: %v", err)
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := execSetWatchedStateTx(ctx, tx, 7, 42, true, now); err != nil {
+				t.Error(err)
 				return
 			}
-			totalDelta.Add(watchedFlipDelta(prevWatched, st.Watched))
+			if slices.Contains(tx.executedSQLs, pgApplyWatchedCountDeltaSQL) {
+				totalDelta.Add(1)
+			}
 		}()
 	}
 	close(start)
 	wg.Wait()
 	if got := totalDelta.Load(); got != 1 {
-		t.Fatalf("concurrent SetWatched(true) total watchedFlipDelta = %d, want 1", got)
+		t.Fatalf("incremental watched updates = %d, want 1", got)
 	}
 }
-
