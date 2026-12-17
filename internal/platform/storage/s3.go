@@ -55,7 +55,7 @@ type S3Config struct {
 	Timeout          time.Duration // ResponseHeaderTimeout; streaming reads governed by caller ctx
 	MaxRetries       int           // retries on transient errors (0 uses default 3; <0 disables)
 	HTTPClient       *http.Client
-	NetguardOpts     *netguard.Options // optional SSRF policy when HTTPClient is nil
+	NetguardOpts     *netguard.Options // optional SSRF policy (dialer when HTTPClient is nil, and PresignGetURL)
 }
 
 // S3Backend implements storage.Backend and storage.StreamWalker over an
@@ -64,6 +64,8 @@ type S3Config struct {
 type S3Backend struct {
 	bucket     string
 	prefix     string
+	endpoint   string
+	ngOpts     netguard.Options
 	client     *s3.Client
 	presigner  *s3.PresignClient
 	httpClient *http.Client
@@ -195,16 +197,17 @@ func NewS3Backend(cfg S3Config) (*S3Backend, error) {
 		maxRetries = 0
 	}
 
+	ngOpts := netguard.Options{AllowPrivate: true}
+	if cfg.NetguardOpts != nil {
+		ngOpts = *cfg.NetguardOpts
+	}
+
 	hc := cfg.HTTPClient
 	ownsHTTP := false
 	if hc == nil {
 		headerTimeout := cfg.Timeout
 		if headerTimeout <= 0 {
 			headerTimeout = defaultS3ResponseHeaderTimeout
-		}
-		ngOpts := netguard.Options{AllowPrivate: true}
-		if cfg.NetguardOpts != nil {
-			ngOpts = *cfg.NetguardOpts
 		}
 		baseTransport := &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
@@ -265,6 +268,8 @@ func NewS3Backend(cfg S3Config) (*S3Backend, error) {
 	return &S3Backend{
 		bucket:     bucket,
 		prefix:     prefix,
+		endpoint:   rawEP,
+		ngOpts:     ngOpts,
 		client:     client,
 		presigner:  s3.NewPresignClient(client),
 		httpClient: hc,
@@ -599,7 +604,8 @@ func (b *S3Backend) OpenReaderAt(ctx context.Context, relPath string) (ReaderAtC
 }
 
 // PresignGetURL generates an AWS SigV4 query-string presigned GET URL for
-// relPath valid for expiry (clamped to [1s, 7d]).
+// relPath valid for expiry (clamped to [1s, 7d]), validating the endpoint and
+// resulting URL against the backend's netguard SSRF policy.
 func (b *S3Backend) PresignGetURL(ctx context.Context, relPath string, expiry time.Duration) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -610,6 +616,11 @@ func (b *S3Backend) PresignGetURL(ctx context.Context, relPath string, expiry ti
 	clean, err := CleanRelPath(relPath)
 	if err != nil {
 		return "", err
+	}
+	if b.endpoint != "" {
+		if err := netguard.ValidateURL(b.endpoint, b.ngOpts); err != nil {
+			return "", fmt.Errorf("storage/s3: presign endpoint blocked: %w", err)
+		}
 	}
 	ttl := expiry
 	if ttl < minS3PresignExpiry {
@@ -624,6 +635,9 @@ func (b *S3Backend) PresignGetURL(ctx context.Context, relPath string, expiry ti
 	}, s3.WithPresignExpires(ttl))
 	if err != nil {
 		return "", mapS3StorageError("PresignGetObject", clean, err)
+	}
+	if err := netguard.ValidateURL(req.URL, b.ngOpts); err != nil {
+		return "", fmt.Errorf("storage/s3: presigned URL blocked: %w", err)
 	}
 	return req.URL, nil
 }

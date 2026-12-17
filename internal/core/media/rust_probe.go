@@ -89,15 +89,13 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 		closer      io.Closer
 		err         error
 	)
-	type presigner interface {
-		PresignGetURL(ctx context.Context, relPath string, ttl time.Duration) (string, error)
-	}
 	if storage.BackendProfile(backend) == storage.ProfileRemoteObject {
-		if ps, ok := backend.(presigner); ok {
-			if u, uerr := ps.PresignGetURL(runCtx, relPath, 5*time.Minute); uerr == nil && u != "" {
-				spec.InputURL = u
-			}
+		u, release, rerr := registerRemoteRangeInput(runCtx, backend, relPath)
+		if rerr != nil {
+			return probe.AssetFacts{}, fmt.Errorf("rust_probe: open %s: %w", relPath, rerr)
 		}
+		defer release()
+		spec.InputURL = u
 	}
 	if spec.InputURL == "" {
 		inFile, inputReader, closer, err = OpenProbeInput(runCtx, backend, relPath)

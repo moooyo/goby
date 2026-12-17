@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/platform/netguard"
 )
 
 func hmacSHA256(key []byte, data string) []byte {
@@ -158,6 +160,7 @@ func TestS3BackendPresignGetURLPathAndVirtualHostStyles(t *testing.T) {
 			SecretAccessKey: sk,
 			SessionToken:    tok,
 			UsePathStyle:    true,
+			NetguardOpts:    &netguard.Options{AllowLoopback: true, AllowPrivate: true},
 		})
 		if err != nil {
 			t.Fatalf("NewS3Backend: %v", err)
@@ -254,6 +257,7 @@ func TestS3BackendPresignGetURLExpiryClampingAndErrors(t *testing.T) {
 		AccessKeyID:     "AKIAEXAMPLE",
 		SecretAccessKey: "SECRETEXAMPLE",
 		UsePathStyle:    true,
+		NetguardOpts:    &netguard.Options{AllowLoopback: true, AllowPrivate: true},
 	})
 	if err != nil {
 		t.Fatalf("NewS3Backend: %v", err)
@@ -330,6 +334,7 @@ func TestS3BackendPresignGetURLHTTPGetRoundTrip(t *testing.T) {
 		SecretAccessKey: sk,
 		UsePathStyle:    true,
 		HTTPClient:      srv.Client(),
+		NetguardOpts:    &netguard.Options{AllowLoopback: true, AllowPrivate: true},
 	})
 	if err != nil {
 		t.Fatalf("NewS3Backend: %v", err)
@@ -402,4 +407,105 @@ func TestS3BackendPresignGetURLHTTPGetRoundTrip(t *testing.T) {
 	if string(rangeBody) != "presigned" {
 		t.Fatalf("range body = %q, want %q", string(rangeBody), "presigned")
 	}
+}
+
+func TestS3BackendPresignGetURLNetguardPolicy(t *testing.T) {
+	const (
+		ak     = "AKIASECURITYTEST"
+		sk     = "SECRETSECURITYTESTKEY"
+		region = "us-east-1"
+	)
+
+	blockedCases := []struct {
+		name         string
+		endpoint     string
+		ngOpts       *netguard.Options
+		customClient *http.Client
+	}{
+		{
+			name:     "cloud IMDS blocked under default netguard policy",
+			endpoint: "http://169.254.169.254",
+		},
+		{
+			name:     "cloud IMDS blocked even with AllowLoopback and AllowPrivate",
+			endpoint: "http://169.254.169.254:80",
+			ngOpts:   &netguard.Options{AllowLoopback: true, AllowPrivate: true},
+		},
+		{
+			name:         "cloud IMDS blocked even with custom HTTPClient",
+			endpoint:     "http://169.254.169.254",
+			customClient: &http.Client{},
+		},
+		{
+			name:     "IPv4 loopback blocked under default netguard policy",
+			endpoint: "http://127.0.0.1:9000",
+		},
+		{
+			name:         "IPv4 loopback blocked even with custom HTTPClient under default netguard policy",
+			endpoint:     "http://127.0.0.1:9000",
+			customClient: &http.Client{},
+		},
+		{
+			name:     "IPv6 loopback blocked under default netguard policy",
+			endpoint: "http://[::1]:9000",
+		},
+		{
+			name:     "localhost blocked under default netguard policy",
+			endpoint: "http://localhost:9000",
+		},
+		{
+			name:     "link-local IPv6 blocked under default netguard policy",
+			endpoint: "http://[fe80::1]:9000",
+		},
+		{
+			name:     "private RFC1918 blocked when AllowPrivate is false",
+			endpoint: "http://10.0.0.5:9000",
+			ngOpts:   &netguard.Options{AllowPrivate: false},
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := NewS3Backend(S3Config{
+				Bucket:          "sec-bucket",
+				Endpoint:        tc.endpoint,
+				Region:          region,
+				AccessKeyID:     ak,
+				SecretAccessKey: sk,
+				UsePathStyle:    true,
+				HTTPClient:      tc.customClient,
+				NetguardOpts:    tc.ngOpts,
+			})
+			if err != nil {
+				t.Fatalf("NewS3Backend: %v", err)
+			}
+			defer func() { _ = b.Close() }()
+
+			raw, err := b.PresignGetURL(context.Background(), "movies/clip.mkv", 5*time.Minute)
+			if !errors.Is(err, netguard.ErrBlockedAddress) {
+				t.Fatalf("PresignGetURL(%s) = (%q, %v), want netguard.ErrBlockedAddress", tc.endpoint, raw, err)
+			}
+		})
+	}
+
+	t.Run("LAN private endpoint allowed under default netguard policy", func(t *testing.T) {
+		b, err := NewS3Backend(S3Config{
+			Bucket:          "lan-bucket",
+			Endpoint:        "http://10.0.0.5:9000",
+			Region:          region,
+			AccessKeyID:     ak,
+			SecretAccessKey: sk,
+			UsePathStyle:    true,
+		})
+		if err != nil {
+			t.Fatalf("NewS3Backend: %v", err)
+		}
+		defer func() { _ = b.Close() }()
+
+		raw, err := b.PresignGetURL(context.Background(), "movies/clip.mkv", 5*time.Minute)
+		if err != nil {
+			t.Fatalf("PresignGetURL(LAN): %v", err)
+		}
+		verifySigV4PresignedGetURL(t, raw, ak, sk, region, "")
+	})
 }

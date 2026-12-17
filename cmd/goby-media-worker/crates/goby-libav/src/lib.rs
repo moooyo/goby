@@ -1096,9 +1096,16 @@ impl AvFormatInput {
                 }
             };
             let mut opts = AvDict::new();
-            let is_http = input.url.starts_with("http://") || input.url.starts_with("https://");
-            if is_http {
-                opts.set("protocol_whitelist", "http,https,tcp,tls");
+            if has_http_scheme(input.url) {
+                if !is_loopback_http_url(input.url) {
+                    unsafe { ffi::avformat_free_context(fmt) };
+                    return Err(JobResult::error(
+                        "invalid_request",
+                        false,
+                        "non-loopback http(s) input_url is forbidden",
+                    ));
+                }
+                opts.set("protocol_whitelist", "http,tcp");
                 opts.set("reconnect", "1");
                 opts.set("reconnect_streamed", "1");
                 opts.set("reconnect_delay_max", "5");
@@ -1193,6 +1200,71 @@ impl Drop for AvFormatInput {
     }
 }
 
+fn has_http_scheme(url: &str) -> bool {
+    (url.len() >= 7 && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
+        || (url.len() >= 8 && url.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+}
+
+/// Reports whether `url` is a plain `http://` URL whose authority is strictly
+/// a numeric loopback address (`127.0.0.0/8` or `[::1]`) with an optional valid
+/// port and no userinfo, control characters, or DNS hostname.
+fn is_loopback_http_url(url: &str) -> bool {
+    if url.len() < 7 || !url.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        return false;
+    }
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let rest = &url[7..];
+    let authority_end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+
+    let validate_port = |port_str: &str| -> bool {
+        !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && matches!(port_str.parse::<u16>(), Ok(p) if p > 0)
+    };
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return false;
+        };
+        let host = &after_open[..close_idx];
+        let trailing = &after_open[close_idx + 1..];
+        if !trailing.is_empty() {
+            let Some(port_str) = trailing.strip_prefix(':') else {
+                return false;
+            };
+            if !validate_port(port_str) {
+                return false;
+            }
+        }
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    }
+
+    let host = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            if !validate_port(port_str) {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+
+    host.parse::<std::net::Ipv4Addr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1217,5 +1289,55 @@ mod tests {
         dict.set("preset", "veryfast");
         let q = av_inv_q(rational(24, 1));
         assert_eq!((q.num, q.den), (1, 24));
+    }
+
+    #[test]
+    fn loopback_http_url_policy_enforces_strict_loopback_literals() {
+        assert!(is_loopback_http_url("http://127.0.0.1:8080/r/deadbeef"));
+        assert!(is_loopback_http_url("http://127.0.0.1/r/deadbeef"));
+        assert!(is_loopback_http_url("http://[::1]:18080/range/token"));
+        assert!(is_loopback_http_url("http://[::1]/range/token"));
+        assert!(is_loopback_http_url("HTTP://127.0.0.1:9000/r/abc"));
+
+        for blocked in [
+            "https://127.0.0.1:8080/r/deadbeef",
+            "https://s3.amazonaws.com/bucket/key.mkv",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5:9000/bucket/key.mkv",
+            "http://localhost:8080/r/deadbeef",
+            "http://127.0.0.1:80@169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1\\@169.254.169.254/",
+            "http://127.0.0.1.evil.com/movie.mkv",
+            "http://[::ffff:127.0.0.1]:8080/r/deadbeef",
+            "http://127.0.0.1:0/r/deadbeef",
+            "http://127.0.0.1:99999/r/deadbeef",
+            "http://127.0.0.1:8080/r/abc\r\nX-Injected: 1",
+        ] {
+            assert!(has_http_scheme(blocked), "expected http scheme: {}", blocked);
+            assert!(
+                !is_loopback_http_url(blocked),
+                "expected URL to be rejected: {}",
+                blocked
+            );
+        }
+
+        assert!(!has_http_scheme("/tmp/local_movie.mkv"));
+        assert!(!has_http_scheme("file:///tmp/local_movie.mkv"));
+    }
+
+    #[test]
+    fn avformat_open_rejects_non_loopback_http_urls() {
+        let cancel = Arc::new(CancelState::new());
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://example.com/movie.mkv",
+            "http://127.0.0.1:80@169.254.169.254/",
+        ] {
+            let err = match AvFormatInput::open_headers(OpenInput::new(url, "", None), &cancel) {
+                Ok(_) => panic!("expected AvFormatInput::open_headers to reject {}", url),
+                Err(e) => e,
+            };
+            assert_eq!(err.code, "invalid_request", "url={}", url);
+        }
     }
 }
