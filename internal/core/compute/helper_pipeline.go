@@ -25,10 +25,10 @@ func BuildHelperPayload(
 	if gridMS <= 0 {
 		gridMS = defaultHelperGridMS
 	}
-	useAudioSchedule := req.Mode == ModeAudioCMAF && len(req.SegmentSchedule) > startSeg
+	useSchedule := len(req.SegmentSchedule) > startSeg
 	startMS := int64(startSeg) * gridMS
 	var wireSchedule []helperwire.SegmentWindow
-	if useAudioSchedule {
+	if useSchedule {
 		sched := req.SegmentSchedule[startSeg:]
 		startMS = sched[0].StartMS
 		wireSchedule = make([]helperwire.SegmentWindow, len(sched))
@@ -62,7 +62,7 @@ func BuildHelperPayload(
 		if s.GridDurationMS <= 0 {
 			s.GridDurationMS = gridMS
 		}
-		if s.StartMS == 0 && startMS > 0 {
+		if useSchedule || (s.StartMS == 0 && startMS > 0) {
 			s.StartMS = startMS
 		}
 		if chunkMS := hwspec.EffectiveChunkDurationMS(s.GridDurationMS, s.ChunkDurationMS); chunkMS > 0 && chunkMS < s.GridDurationMS {
@@ -120,7 +120,7 @@ func BuildHelperPayload(
 		if s.SegmentDurationMS <= 0 {
 			s.SegmentDurationMS = gridMS
 		}
-		if useAudioSchedule || (s.StartMS == 0 && startMS > 0) {
+		if useSchedule || (s.StartMS == 0 && startMS > 0) {
 			s.StartMS = startMS
 		}
 		payload.InputFormat = s.InputFormat

@@ -132,6 +132,7 @@ type Pool struct {
 
 	idleMu             sync.Mutex
 	idleList           []*warmHelper // LRU ordered: index 0 = oldest, len-1 = most recently used
+	liveHelpers        []*warmHelper // all non-retired helpers (guarded by idleMu) for stateless affinity
 	interactiveWaiters list.List     // FIFO high-priority interactive/audio waiters
 	bgWaiters          list.List     // FIFO low-priority background waiters
 	bgBusy             int           // active LaneBackground jobs (guarded by idleMu)

@@ -231,19 +231,15 @@ func openRustMediaJobInput(
 		return nil, "", nil, errors.New("rust_media_jobs: empty relPath")
 	}
 
-	if posixPath, perr := storage.ResolvePOSIXPath(backend, relPath); perr == nil && posixPath != "" {
-		if f, oerr := os.Open(posixPath); oerr == nil {
+	if so, ok := backend.(storage.SeekableOpener); ok {
+		rsc, _, serr := so.OpenSeekable(ctx, relPath)
+		if serr != nil {
+			return nil, "", nil, serr
+		}
+		if f, isFile := rsc.(*os.File); isFile {
 			return f, "", func() { _ = f.Close() }, nil
 		}
-	}
-
-	if so, ok := backend.(storage.SeekableOpener); ok {
-		if rsc, _, serr := so.OpenSeekable(ctx, relPath); serr == nil {
-			if f, isFile := rsc.(*os.File); isFile {
-				return f, "", func() { _ = f.Close() }, nil
-			}
-			_ = rsc.Close()
-		}
+		_ = rsc.Close()
 	}
 
 	if storage.BackendProfile(backend) == storage.ProfileRemoteObject {

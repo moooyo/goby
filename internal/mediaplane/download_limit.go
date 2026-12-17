@@ -4,16 +4,21 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/ticket"
 )
 
 const (
-	parallelLimitHeader        = "X-Goby-Parallel-Limit"
-	DefaultMaxDownloadsPerUser = 4
+	parallelLimitHeader           = "X-Goby-Parallel-Limit"
+	DefaultMaxDownloadsPerUser    = 4
+	defaultMaxBandwidthBuckets    = 16384
+	defaultBandwidthBucketIdleTTL = 10 * time.Minute
+	defaultBandwidthSweepInterval = 1 * time.Minute
 )
 
 // ParallelLimit returns the configured per-playback concurrent video download cap.
@@ -135,38 +140,130 @@ func (d *downloadLimiter) release(key downloadKey) {
 	sh.store(key, lane)
 }
 
-// bandwidthLimiter holds per-user token buckets when GOBY_MAX_BANDWIDTH_MBPS_PER_USER > 0.
+// bandwidthLimiter holds bounded per-user token buckets when
+// GOBY_MAX_BANDWIDTH_MBPS_PER_USER > 0, lazily evicting idle users and
+// capping total buckets to prevent unbounded memory growth under 100k+ users.
 type bandwidthLimiter struct {
-	mu      sync.Mutex
-	buckets map[int64]*userTokenBucket
+	mu         sync.Mutex
+	buckets    map[int64]*userTokenBucket
+	lastSweep  time.Time
+	maxBuckets int
+	idleTTL    time.Duration
+	sweepEvery time.Duration
+	now        func() time.Time
 }
 
 type userTokenBucket struct {
-	mu     sync.Mutex
-	rate   float64 // bytes/sec
-	burst  float64 // max tokens (1s burst)
-	tokens float64
-	last   time.Time
+	mu       sync.Mutex
+	rate     float64 // bytes/sec
+	burst    float64 // max tokens (1s burst)
+	tokens   float64
+	last     time.Time
+	lastUsed atomic.Int64 // UnixNano updated on bucketFor and wait
+	now      func() time.Time
+}
+
+func (b *bandwidthLimiter) currentTime() time.Time {
+	if b != nil && b.now != nil {
+		return b.now()
+	}
+	return time.Now()
+}
+
+func (b *bandwidthLimiter) capLimit() int {
+	if b != nil && b.maxBuckets > 0 {
+		return b.maxBuckets
+	}
+	return defaultMaxBandwidthBuckets
+}
+
+func (b *bandwidthLimiter) ttl() time.Duration {
+	if b != nil && b.idleTTL > 0 {
+		return b.idleTTL
+	}
+	return defaultBandwidthBucketIdleTTL
+}
+
+func (b *bandwidthLimiter) sweepInterval() time.Duration {
+	if b != nil && b.sweepEvery > 0 {
+		return b.sweepEvery
+	}
+	return defaultBandwidthSweepInterval
+}
+
+func (b *bandwidthLimiter) evictIdleLocked(now time.Time) {
+	cutoff := now.Add(-b.ttl()).UnixNano()
+	for uid, tb := range b.buckets {
+		if tb.lastUsed.Load() <= cutoff {
+			delete(b.buckets, uid)
+		}
+	}
+	b.lastSweep = now
+}
+
+func (b *bandwidthLimiter) evictOldestLocked(targetCap int) {
+	if len(b.buckets) <= targetCap {
+		return
+	}
+	type entry struct {
+		uid      int64
+		lastUsed int64
+	}
+	all := make([]entry, 0, len(b.buckets))
+	for uid, tb := range b.buckets {
+		all = append(all, entry{uid: uid, lastUsed: tb.lastUsed.Load()})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].lastUsed != all[j].lastUsed {
+			return all[i].lastUsed < all[j].lastUsed
+		}
+		return all[i].uid < all[j].uid
+	})
+	evictCount := len(all) - targetCap
+	for i := range evictCount {
+		delete(b.buckets, all[i].uid)
+	}
 }
 
 func (b *bandwidthLimiter) bucketFor(userID int64, rateBps int64) *userTokenBucket {
+	now := b.currentTime()
+	nowNano := now.UnixNano()
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.buckets == nil {
 		b.buckets = make(map[int64]*userTokenBucket)
+		b.lastSweep = now
 	}
-	tb, ok := b.buckets[userID]
-	if !ok {
-		rate := float64(rateBps)
-		burst := max(rate, float64(256<<10))
-		tb = &userTokenBucket{
-			rate:   rate,
-			burst:  burst,
-			tokens: burst,
-			last:   time.Now(),
+	if tb, ok := b.buckets[userID]; ok {
+		tb.lastUsed.Store(nowNano)
+		if now.Sub(b.lastSweep) >= b.sweepInterval() {
+			b.evictIdleLocked(now)
 		}
-		b.buckets[userID] = tb
+		return tb
 	}
+
+	maxCap := b.capLimit()
+	if len(b.buckets) >= maxCap || now.Sub(b.lastSweep) >= b.sweepInterval() {
+		b.evictIdleLocked(now)
+	}
+	if len(b.buckets) >= maxCap {
+		// Trim a small batch (1/16th, at least 1) so sustained 100k-user churn stays amortized O(1).
+		trimTo := max(0, maxCap-max(1, maxCap/16))
+		b.evictOldestLocked(trimTo)
+	}
+
+	rate := float64(rateBps)
+	burst := max(rate, float64(256<<10))
+	tb := &userTokenBucket{
+		rate:   rate,
+		burst:  burst,
+		tokens: burst,
+		last:   now,
+		now:    b.now,
+	}
+	tb.lastUsed.Store(nowNano)
+	b.buckets[userID] = tb
 	return tb
 }
 
@@ -181,6 +278,10 @@ func (tb *userTokenBucket) wait(ctx context.Context, n int) error {
 	for rem > 0 {
 		tb.mu.Lock()
 		now := time.Now()
+		if tb.now != nil {
+			now = tb.now()
+		}
+		tb.lastUsed.Store(now.UnixNano())
 		if elapsed := now.Sub(tb.last).Seconds(); elapsed > 0 {
 			tb.tokens = min(tb.burst, tb.tokens+elapsed*tb.rate)
 			tb.last = now

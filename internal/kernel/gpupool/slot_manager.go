@@ -524,6 +524,48 @@ func (p *Pool) drainBgWaitersFromIdleLocked() {
 	}
 }
 
+func (p *Pool) addLiveHelperLocked(h *warmHelper) {
+	for _, existing := range p.liveHelpers {
+		if existing == h {
+			return
+		}
+	}
+	p.liveHelpers = append(p.liveHelpers, h)
+}
+
+func (p *Pool) removeLiveHelperLocked(h *warmHelper) {
+	for i, existing := range p.liveHelpers {
+		if existing == h {
+			copy(p.liveHelpers[i:], p.liveHelpers[i+1:])
+			p.liveHelpers[len(p.liveHelpers)-1] = nil
+			p.liveHelpers = p.liveHelpers[:len(p.liveHelpers)-1]
+			return
+		}
+	}
+}
+
+func fnv32aString(s string) uint32 {
+	const (
+		offset32 uint32 = 2166136261
+		prime32  uint32 = 16777619
+	)
+	h := offset32
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= prime32
+	}
+	return h
+}
+
+func statelessAffinityScore(keyHash uint32, pid int) uint32 {
+	const prime32 uint32 = 16777619
+	h := keyHash ^ uint32(pid)
+	h *= prime32
+	h ^= uint32(pid >> 16)
+	h *= prime32
+	return h
+}
+
 // pushIdleLocked ensures h is present in p.idleList when it has available
 // capacity (deduplicated via h.inIdleList). Caller must hold p.idleMu.
 func (p *Pool) pushIdleLocked(h *warmHelper) {
@@ -590,17 +632,48 @@ func (p *Pool) popIdleLocked(lease slotLease, streamKey string) (*warmHelper, bo
 			}
 		}
 	} else {
-		bestLoad := int(^uint(0) >> 1)
-		for i, h := range p.idleList {
-			h.stateMu.Lock()
-			ok := h.canAcceptLocked(false)
-			load := h.statelessInFlight
-			h.stateMu.Unlock()
-			if ok && load < bestLoad {
-				bestLoad = load
-				pickIdx = i
-				if load == 0 {
+		if streamKey != "" && len(p.liveHelpers) > 0 {
+			keyHash := fnv32aString(streamKey)
+			var (
+				preferred *warmHelper
+				bestScore uint32
+			)
+			for _, lh := range p.liveHelpers {
+				score := statelessAffinityScore(keyHash, lh.pid)
+				if preferred == nil || score > bestScore || (score == bestScore && lh.pid < preferred.pid) {
+					preferred = lh
+					bestScore = score
+				}
+			}
+			if preferred != nil && preferred.inIdleList {
+				for i, h := range p.idleList {
+					if h != preferred {
+						continue
+					}
+					h.stateMu.Lock()
+					ok := h.canAcceptLocked(false)
+					h.stateMu.Unlock()
+					if ok {
+						pickIdx = i
+						exactHit = true
+					}
 					break
+				}
+			}
+		}
+		if pickIdx < 0 {
+			bestLoad := int(^uint(0) >> 1)
+			for i, h := range p.idleList {
+				h.stateMu.Lock()
+				ok := h.canAcceptLocked(false)
+				load := h.statelessInFlight
+				h.stateMu.Unlock()
+				if ok && load < bestLoad {
+					bestLoad = load
+					pickIdx = i
+					if load == 0 {
+						break
+					}
 				}
 			}
 		}
@@ -716,6 +789,7 @@ func (p *Pool) trySpawnDirectForCheckout(
 	}
 	p.busy.Add(1)
 	p.idleMu.Lock()
+	p.addLiveHelperLocked(h)
 	p.claimHelperForStreamLocked(h, lease, streamKey, false)
 	if stillHasCap {
 		for p.handoffHelperLocked(h) {
@@ -933,6 +1007,7 @@ func (p *Pool) releaseHelper(h *warmHelper, lease slotLease, streamKey string, c
 
 	h.retired = true
 	p.removeHelperFromIdleLocked(h)
+	p.removeLiveHelperLocked(h)
 	needRespawn := !closed && !h.respawned
 	if needRespawn {
 		h.respawned = true
@@ -1295,6 +1370,7 @@ func (p *Pool) addHelper(h *warmHelper, decSpawning bool) bool {
 	p.idleMu.Lock()
 	added := false
 	if len(p.idleList) < p.cfg.PoolSize {
+		p.addLiveHelperLocked(h)
 		for p.handoffHelperLocked(h) {
 		}
 		h.stateMu.Lock()
@@ -1330,6 +1406,9 @@ func (p *Pool) unregisterHelper(h *warmHelper) {
 	p.mu.Lock()
 	delete(p.allHelpers, h)
 	p.mu.Unlock()
+	p.idleMu.Lock()
+	p.removeLiveHelperLocked(h)
+	p.idleMu.Unlock()
 }
 
 func (p *Pool) snapshotHelpers() []*warmHelper {

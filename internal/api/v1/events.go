@@ -153,15 +153,27 @@ func (h *Handler) NotifyLiveSessionsChanged() {
 	if h == nil || h.events == nil {
 		return
 	}
-	h.events.pushAdminSignal(EventTypeLiveSessionsChanged)
+	h.events.pushAdminSignal(EventTypeLiveSessionsChanged, "")
 }
 
-// NotifyJobsChanged pushes a jobs_changed signal to admin SSE clients.
+// NotifyJobsChanged pushes a jobs_changed signal to admin SSE clients with the
+// default terminal reason "completed" so admin dashboards invalidate jobs,
+// libraries, and diagnostics caches cleanly.
 func (h *Handler) NotifyJobsChanged() {
+	h.NotifyJobsChangedWithReason("completed")
+}
+
+// NotifyJobsChangedWithReason pushes a jobs_changed signal to admin SSE clients
+// carrying an explicit reason (e.g. "completed", "failed", "canceled", "updated").
+func (h *Handler) NotifyJobsChangedWithReason(reason string) {
 	if h == nil || h.events == nil {
 		return
 	}
-	h.events.pushAdminSignal(EventTypeJobsChanged)
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "updated"
+	}
+	h.events.pushAdminSignal(EventTypeJobsChanged, reason)
 }
 
 func (hub *eventHub) register(c *sseClient) bool {
@@ -345,7 +357,7 @@ func (hub *eventHub) revokeUser(userID int64, reason string) {
 	}
 }
 
-func (hub *eventHub) pushAdminSignal(eventType RealtimeEventType) {
+func (hub *eventHub) pushAdminSignal(eventType RealtimeEventType, reason string) {
 	targets := hub.match(func(c *sseClient) bool { return c.isAdmin })
 	if len(targets) == 0 {
 		return
@@ -353,6 +365,7 @@ func (hub *eventHub) pushAdminSignal(eventType RealtimeEventType) {
 	raw, err := json.Marshal(RealtimeEvent{
 		Type:        eventType,
 		TimestampMS: hub.now().UnixMilli(),
+		Reason:      strings.TrimSpace(reason),
 	})
 	if err != nil {
 		return

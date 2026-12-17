@@ -87,7 +87,11 @@ export interface AudioContextLike {
 
 const PARAM_RAMP_TIME_CONSTANT_SEC = 0.015;
 
-function setAudioParamSmooth(param: AudioParamLike, value: number, currentTime?: number): void {
+export function setAudioParamSmooth(
+  param: AudioParamLike,
+  value: number,
+  currentTime?: number,
+): void {
   if (
     typeof param.setTargetAtTime === 'function' &&
     typeof currentTime === 'number' &&
@@ -96,6 +100,39 @@ function setAudioParamSmooth(param: AudioParamLike, value: number, currentTime?:
     param.setTargetAtTime(value, currentTime, PARAM_RAMP_TIME_CONSTANT_SEC);
   } else {
     param.value = value;
+  }
+}
+
+export interface NightAudioChainNodes {
+  readonly voiceEq?: BiquadFilterNodeLike | null;
+  readonly compressor?: DynamicsCompressorNodeLike | null;
+  readonly makeup?: GainNodeLike | null;
+}
+
+/**
+ * Applies either the vocal-boost + dynamic-range-compression Night Mode preset
+ * or unity bypass values smoothly onto a `{ voiceEq, compressor, makeup }` chain.
+ */
+export function applyNightAudioPreset(
+  nodes: NightAudioChainNodes,
+  mode: AudioEnhanceMode,
+  currentTime?: number,
+): void {
+  const p = presetForAudioMode(mode);
+  if (nodes.voiceEq) {
+    setAudioParamSmooth(nodes.voiceEq.frequency, p.voiceFreqHz, currentTime);
+    setAudioParamSmooth(nodes.voiceEq.Q, p.voiceQ, currentTime);
+    setAudioParamSmooth(nodes.voiceEq.gain, p.voiceGainDb, currentTime);
+  }
+  if (nodes.compressor) {
+    setAudioParamSmooth(nodes.compressor.threshold, p.compThresholdDb, currentTime);
+    setAudioParamSmooth(nodes.compressor.knee, p.compKneeDb, currentTime);
+    setAudioParamSmooth(nodes.compressor.ratio, p.compRatio, currentTime);
+    setAudioParamSmooth(nodes.compressor.attack, p.compAttackSec, currentTime);
+    setAudioParamSmooth(nodes.compressor.release, p.compReleaseSec, currentTime);
+  }
+  if (nodes.makeup) {
+    setAudioParamSmooth(nodes.makeup.gain, p.makeupGain, currentTime);
   }
 }
 
@@ -197,23 +234,15 @@ export class VideoAudioEnhancer {
       }
     }
 
-    const p = presetForAudioMode(mode);
-    const now = this.ctx?.currentTime;
-    if (this.voiceEq) {
-      setAudioParamSmooth(this.voiceEq.frequency, p.voiceFreqHz, now);
-      setAudioParamSmooth(this.voiceEq.Q, p.voiceQ, now);
-      setAudioParamSmooth(this.voiceEq.gain, p.voiceGainDb, now);
-    }
-    if (this.compressor) {
-      setAudioParamSmooth(this.compressor.threshold, p.compThresholdDb, now);
-      setAudioParamSmooth(this.compressor.knee, p.compKneeDb, now);
-      setAudioParamSmooth(this.compressor.ratio, p.compRatio, now);
-      setAudioParamSmooth(this.compressor.attack, p.compAttackSec, now);
-      setAudioParamSmooth(this.compressor.release, p.compReleaseSec, now);
-    }
-    if (this.makeup) {
-      setAudioParamSmooth(this.makeup.gain, p.makeupGain, now);
-    }
+    applyNightAudioPreset(
+      {
+        voiceEq: this.voiceEq,
+        compressor: this.compressor,
+        makeup: this.makeup,
+      },
+      mode,
+      this.ctx?.currentTime,
+    );
     if (this.ctx && isContextResumable(this.ctx.state)) {
       void this.ctx.resume().catch(() => undefined);
     }

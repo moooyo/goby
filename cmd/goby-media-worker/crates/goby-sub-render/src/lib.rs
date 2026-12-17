@@ -16,7 +16,8 @@ use std::ffi::{c_int, CString};
 use std::ptr;
 
 pub use yuv_blend::{
-    blend_mono_rects, blend_rgba_rects, ChromaPlanes, RgbaBitmapRect, YuvFormat, YuvFramePlanes,
+    blend_mono_rects, blend_rgba_rects, rgb_to_yuv10_hdr, ChromaPlanes, RgbaBitmapRect,
+    TargetColorSpace, YuvFormat, YuvFramePlanes,
 };
 
 /// Reports whether `goby-sub-render` was built with `libass` support.

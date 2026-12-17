@@ -830,19 +830,33 @@ impl PersistentHwState {
         self.decode_device_ref_for_backend(backend)
     }
 
+    /// Returns a borrowed reference to the warm hardware device context for
+    /// encoding `backend`, supporting hybrid Vulkan Video encode on a shared
+    /// Vulkan device alongside native primary-device encoding.
+    pub fn encode_device_ref_for_backend(&self, backend: &str) -> Option<&AvBufferRef> {
+        let req_type = parse_hw_backend_type(backend);
+        if req_type == ffi::AV_HWDEVICE_TYPE_NONE {
+            return None;
+        }
+        if req_type == ffi::AV_HWDEVICE_TYPE_VULKAN {
+            if self.supports_hybrid_vulkan_encode()
+                || self.hw_device_type == ffi::AV_HWDEVICE_TYPE_VULKAN
+            {
+                return self.vulkan_ctx.as_ref();
+            }
+            return None;
+        }
+        if self.hw_device_type == req_type {
+            self.hw_device_ctx.as_ref()
+        } else {
+            None
+        }
+    }
+
     /// Reports whether `backend` is available for hardware encoding on this
     /// warm helper (including hybrid Vulkan Video encode on shared Vulkan).
     pub fn supports_hw_encode_backend(&self, backend: &str) -> bool {
-        let req_type = parse_hw_backend_type(backend);
-        if req_type == ffi::AV_HWDEVICE_TYPE_NONE {
-            return false;
-        }
-        if req_type == ffi::AV_HWDEVICE_TYPE_VULKAN {
-            return self.supports_hybrid_vulkan_encode()
-                || (self.hw_device_type == ffi::AV_HWDEVICE_TYPE_VULKAN
-                    && self.vulkan_ctx.is_some());
-        }
-        self.hw_device_type == req_type && self.hw_device_ctx.is_some()
+        self.encode_device_ref_for_backend(backend).is_some()
     }
 
     /// Reports whether `(decode_backend, encode_backend)` can be paired on this

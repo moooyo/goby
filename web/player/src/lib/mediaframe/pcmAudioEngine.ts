@@ -3,6 +3,11 @@
 // fMP4 demux -> browser FLAC decode pipeline for TrueHD/MLP/DTS/AC-3/E-AC-3 tracks.
 
 import {
+  applyNightAudioPreset,
+  type BiquadFilterNodeLike,
+  type DynamicsCompressorNodeLike,
+} from '../audioEnhancer.ts';
+import {
   PCM_RING_DEFAULT_CAPACITY_SEC,
   PCM_WORKLET_PROCESSOR_NAME,
   type PcmWorkletCommand,
@@ -60,6 +65,8 @@ export interface PcmAudioContextLike {
     addModule(moduleUrl: string): Promise<void>;
   };
   createGain(): PcmGainNodeLike;
+  createBiquadFilter?(): BiquadFilterNodeLike;
+  createDynamicsCompressor?(): DynamicsCompressorNodeLike;
   resume(): Promise<void>;
   close(): Promise<void>;
 }
@@ -121,8 +128,8 @@ async function defaultResolveWorkletModuleUrl(): Promise<string> {
 
 /**
  * Manages an `AudioContext` + `AudioWorkletNode` (`goby-pcm-ring-processor`) +
- * `GainNode` synced either to an `<video>` element or to an external playback
- * clock (e.g., `WebCodecsPlaybackAdapter`).
+ * optional Night Mode DSP chain + `GainNode` synced either to a `<video>` element
+ * or to an external playback clock.
  */
 export class PcmAudioEngine {
   private readonly deps: PcmAudioEngineDeps;
@@ -133,6 +140,11 @@ export class PcmAudioEngine {
   private audioCtx: PcmAudioContextLike | null = null;
   private workletNode: PcmWorkletNodeLike | null = null;
   private gainNode: PcmGainNodeLike | null = null;
+  private nightVoiceEq: BiquadFilterNodeLike | null = null;
+  private nightCompressor: DynamicsCompressorNodeLike | null = null;
+  private nightMakeup: PcmGainNodeLike | null = null;
+  private nightModeEnabled = false;
+  private nightChainWired = false;
 
   private externalClockMode = false;
   private externalClockSec = 0;
@@ -202,6 +214,24 @@ export class PcmAudioEngine {
 
   isExternalClockMode(): boolean {
     return this.externalClockMode;
+  }
+
+  isNightModeEnabled(): boolean {
+    return this.nightModeEnabled;
+  }
+
+  /**
+   * Lazily inserts or true-bypasses the Night Mode / Dialogue Boost chain
+   * (`voiceEq -> compressor -> makeup`) between `workletNode` and `gainNode`.
+   * Zero DSP nodes are allocated until Night Mode is enabled.
+   */
+  setNightMode(enabled: boolean): boolean {
+    if (this.disposed) return false;
+    this.nightModeEnabled = Boolean(enabled);
+    if (!this.audioCtx || !this.workletNode || !this.gainNode) {
+      return true;
+    }
+    return this.applyNightModeGraph(this.nightModeEnabled);
   }
 
   async init(
@@ -493,6 +523,31 @@ export class PcmAudioEngine {
       }
       this.workletNode = null;
     }
+    if (this.nightVoiceEq) {
+      try {
+        this.nightVoiceEq.disconnect?.();
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.nightVoiceEq = null;
+    }
+    if (this.nightCompressor) {
+      try {
+        this.nightCompressor.disconnect?.();
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.nightCompressor = null;
+    }
+    if (this.nightMakeup) {
+      try {
+        this.nightMakeup.disconnect?.();
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.nightMakeup = null;
+    }
+    this.nightChainWired = false;
     if (this.gainNode) {
       try {
         this.gainNode.disconnect?.();
@@ -561,11 +616,89 @@ export class PcmAudioEngine {
       this.sampleRate = actualSr;
       this.channels = clampedCh;
       this.maxChannels = hwMaxCh;
+      if (this.nightModeEnabled) {
+        this.applyNightModeGraph(true);
+      }
       return true;
     } catch (err) {
       await ctx.close().catch(() => undefined);
       throw err;
     }
+  }
+
+  private applyNightModeGraph(enabled: boolean): boolean {
+    const ctx = this.audioCtx;
+    const worklet = this.workletNode;
+    const gain = this.gainNode;
+    if (!ctx || !worklet || !gain) return false;
+
+    if (!enabled) {
+      if (this.nightChainWired) {
+        try {
+          worklet.disconnect?.();
+          worklet.connect(gain);
+          this.nightChainWired = false;
+        } catch {
+          // Keep existing wiring if disconnect is unsupported.
+        }
+      }
+      if (this.nightVoiceEq || this.nightCompressor || this.nightMakeup) {
+        applyNightAudioPreset(
+          {
+            voiceEq: this.nightVoiceEq,
+            compressor: this.nightCompressor,
+            makeup: this.nightMakeup,
+          },
+          'off',
+          ctx.currentTime,
+        );
+      }
+      return true;
+    }
+
+    if (!this.nightVoiceEq || !this.nightCompressor || !this.nightMakeup) {
+      if (
+        typeof ctx.createBiquadFilter !== 'function' ||
+        typeof ctx.createDynamicsCompressor !== 'function'
+      ) {
+        return false;
+      }
+      try {
+        const voiceEq = ctx.createBiquadFilter();
+        voiceEq.type = 'peaking';
+        const compressor = ctx.createDynamicsCompressor();
+        const makeup = ctx.createGain();
+        voiceEq.connect(compressor);
+        compressor.connect(makeup);
+        makeup.connect(gain);
+        this.nightVoiceEq = voiceEq;
+        this.nightCompressor = compressor;
+        this.nightMakeup = makeup;
+      } catch {
+        return false;
+      }
+    }
+
+    if (!this.nightChainWired) {
+      try {
+        worklet.disconnect?.();
+        worklet.connect(this.nightVoiceEq);
+        this.nightChainWired = true;
+      } catch {
+        return false;
+      }
+    }
+
+    applyNightAudioPreset(
+      {
+        voiceEq: this.nightVoiceEq,
+        compressor: this.nightCompressor,
+        makeup: this.nightMakeup,
+      },
+      'night',
+      ctx.currentTime,
+    );
+    return true;
   }
 
   private createContext(sampleRate: number): PcmAudioContextLike {

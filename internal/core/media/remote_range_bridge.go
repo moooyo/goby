@@ -21,6 +21,7 @@ import (
 
 const (
 	remoteRangeBridgePathPrefix    = "/r/"
+	defaultRangeProxyPathPrefix    = "/range/"
 	remoteRangeBridgeNonceBytes    = 32 // 256-bit per-job nonce
 	remoteRangeBridgeCopyBufBytes  = 64 << 10
 	remoteRangeBridgeHeaderTimeout = 5 * time.Second
@@ -33,20 +34,41 @@ var remoteRangeBridgeBufPool = sync.Pool{
 	},
 }
 
-type remoteRangeLease struct {
-	nonce   string
-	backend storage.Backend
-	relPath string
-	size    int64
-	ctx     context.Context
-	cancel  context.CancelFunc
+// RangeReaderFactory optionally wraps a remote storage object in a cached
+// io.ReaderAt (such as mediaplane's BlockReadAheadCache) for LoopbackRangeProxy.
+// Returning ok=false falls back to direct backend.OpenRange streaming.
+type RangeReaderFactory func(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	size int64,
+) (ra io.ReaderAt, cancel context.CancelFunc, closeReader func() error, ok bool)
+
+// LoopbackRangeProxyConfig configures a unified process-local 127.0.0.1
+// HTTP/1.1 Range server shared by mediaplane and core/media workers.
+type LoopbackRangeProxyConfig struct {
+	PathPrefix    string             // defaults to "/range/"
+	RejectStatus  int                // status code for invalid/revoked nonces (defaults to 403)
+	ReaderFactory RangeReaderFactory // optional cached ReaderAt factory for Register()
+}
+
+type rangeProxyLease struct {
+	nonce       string
+	size        int64
+	contentType string
+	ra          io.ReaderAt
+	backend     storage.Backend
+	relPath     string
+	ctx         context.Context
+	cancel      context.CancelFunc
+	closeReader func() error
 
 	mu     sync.Mutex
 	active int
 	closed bool
 }
 
-func (l *remoteRangeLease) acquire() bool {
+func (l *rangeProxyLease) acquire() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
@@ -56,13 +78,21 @@ func (l *remoteRangeLease) acquire() bool {
 	return true
 }
 
-func (l *remoteRangeLease) release() {
+func (l *rangeProxyLease) release() {
 	l.mu.Lock()
 	l.active--
+	shouldClose := l.closed && l.active == 0
+	closeFn := l.closeReader
+	if shouldClose {
+		l.closeReader = nil
+	}
 	l.mu.Unlock()
+	if shouldClose && closeFn != nil {
+		_ = closeFn()
+	}
 }
 
-func (l *remoteRangeLease) revoke() {
+func (l *rangeProxyLease) revoke() {
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -70,59 +100,142 @@ func (l *remoteRangeLease) revoke() {
 	}
 	l.closed = true
 	cancel := l.cancel
+	shouldClose := l.active == 0
+	closeFn := l.closeReader
+	if shouldClose {
+		l.closeReader = nil
+	}
 	l.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
+	if shouldClose && closeFn != nil {
+		_ = closeFn()
+	}
 }
 
-// remoteRangeBridge is a process-local 127.0.0.1 HTTP/1.1 Range server that
-// bridges remote storage.Backend implementations (S3, WebDAV) to local Rust
-// libavformat workers. Every read delegates strictly to backend.Stat and
-// backend.OpenRange so Go's netguard dialer (IP/DNS rebinding protection) and
-// DisableRedirects policy are enforced on every upstream request while avoiding
-// full-file /tmp downloads.
-type remoteRangeBridge struct {
-	ln   net.Listener
-	srv  *http.Server
-	addr string
+// LoopbackRangeProxy is the single unified 127.0.0.1 HTTP/1.1 Range server that
+// bridges remote (S3/WebDAV/non-POSIX) storage assets to local Rust workers via
+// InputModeRangeURL. Leases may be backed directly by an io.ReaderAt (such as
+// BlockReadAheadCache) or by storage.Backend.OpenRange, ensuring Go's netguard
+// dialer and DisableRedirects policy govern every upstream read without
+// downloading full files to /tmp.
+type LoopbackRangeProxy struct {
+	ln            net.Listener
+	srv           *http.Server
+	addr          string
+	pathPrefix    string
+	rejectStatus  int
+	readerFactory RangeReaderFactory
 
 	mu     sync.RWMutex
 	closed bool
-	leases map[string]*remoteRangeLease
+	leases map[string]*rangeProxyLease
 }
 
-func newRemoteRangeBridge() (*remoteRangeBridge, error) {
+// NewLoopbackRangeProxy creates a LoopbackRangeProxy with default settings
+// (path prefix "/range/", 403 Forbidden on invalid/revoked nonces).
+func NewLoopbackRangeProxy() (*LoopbackRangeProxy, error) {
+	return NewLoopbackRangeProxyWithConfig(LoopbackRangeProxyConfig{})
+}
+
+// NewLoopbackRangeProxyWithConfig creates a LoopbackRangeProxy using cfg.
+func NewLoopbackRangeProxyWithConfig(cfg LoopbackRangeProxyConfig) (*LoopbackRangeProxy, error) {
+	prefix := cfg.PathPrefix
+	if prefix == "" {
+		prefix = defaultRangeProxyPathPrefix
+	}
+	rejectStatus := cfg.RejectStatus
+	if rejectStatus <= 0 {
+		rejectStatus = http.StatusForbidden
+	}
+
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, fmt.Errorf("media: listen remote range bridge: %w", err)
+		return nil, fmt.Errorf("media: listen loopback range proxy: %w", err)
 	}
-	b := &remoteRangeBridge{
-		ln:     ln,
-		addr:   ln.Addr().String(),
-		leases: make(map[string]*remoteRangeLease),
+	p := &LoopbackRangeProxy{
+		ln:            ln,
+		addr:          ln.Addr().String(),
+		pathPrefix:    prefix,
+		rejectStatus:  rejectStatus,
+		readerFactory: cfg.ReaderFactory,
+		leases:        make(map[string]*rangeProxyLease),
 	}
-	b.srv = &http.Server{
-		Handler:           b,
+	p.srv = &http.Server{
+		Handler:           p,
 		ReadHeaderTimeout: remoteRangeBridgeHeaderTimeout,
 	}
 	go func() {
-		_ = b.srv.Serve(ln)
+		_ = p.srv.Serve(ln)
 	}()
-	return b, nil
+	return p, nil
+}
+
+func newRemoteRangeBridge() (*LoopbackRangeProxy, error) {
+	return NewLoopbackRangeProxyWithConfig(LoopbackRangeProxyConfig{
+		PathPrefix:   remoteRangeBridgePathPrefix,
+		RejectStatus: http.StatusNotFound,
+	})
+}
+
+// RegisterReaderAt registers an io.ReaderAt (for example backed by
+// BlockReadAheadCache) under a fresh 256-bit single-use job nonce.
+// Callers must invoke cleanup once the job finishes or cancels.
+func (p *LoopbackRangeProxy) RegisterReaderAt(
+	ra io.ReaderAt,
+	size int64,
+	contentType string,
+	cancel context.CancelFunc,
+	closeReader func() error,
+) (rawURL string, cleanup func(), err error) {
+	if p == nil || ra == nil || size < 0 {
+		if cancel != nil {
+			cancel()
+		}
+		if closeReader != nil {
+			_ = closeReader()
+		}
+		return "", nil, fmt.Errorf("%w: invalid range proxy registration", storage.ErrInvalidPath)
+	}
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+
+	var nonceRaw [remoteRangeBridgeNonceBytes]byte
+	if _, err := rand.Read(nonceRaw[:]); err != nil {
+		if cancel != nil {
+			cancel()
+		}
+		if closeReader != nil {
+			_ = closeReader()
+		}
+		return "", nil, fmt.Errorf("media: generate range proxy nonce: %w", err)
+	}
+	nonce := hex.EncodeToString(nonceRaw[:])
+
+	lease := &rangeProxyLease{
+		nonce:       nonce,
+		size:        size,
+		contentType: contentType,
+		ra:          ra,
+		cancel:      cancel,
+		closeReader: closeReader,
+	}
+	return p.insertLease(lease)
 }
 
 // Register validates relPath via backend.Stat and mints a single-job loopback
-// Range URL (/r/<nonce>) backed by backend.OpenRange. Callers must invoke
-// release once the job finishes or cancels.
-func (b *remoteRangeBridge) Register(
+// Range URL backed by the proxy's RangeReaderFactory (when configured) or
+// backend.OpenRange. Callers must invoke release once the job finishes or cancels.
+func (p *LoopbackRangeProxy) Register(
 	ctx context.Context,
 	backend storage.Backend,
 	relPath string,
 ) (rawURL string, release func(), err error) {
-	if b == nil {
-		return "", nil, errors.New("media: nil remote range bridge")
+	if p == nil {
+		return "", nil, errors.New("media: nil loopback range proxy")
 	}
 	if backend == nil {
 		return "", nil, errors.New("media: nil storage backend")
@@ -146,80 +259,98 @@ func (b *remoteRangeBridge) Register(
 		resolvedPath = relPath
 	}
 
+	factory := p.readerFactory
+	if factory == nil {
+		if f := defaultRangeReaderFactoryPtr.Load(); f != nil {
+			factory = *f
+		}
+	}
+	if factory != nil {
+		if ra, cancel, closeReader, ok := factory(ctx, backend, resolvedPath, st.Size); ok && ra != nil {
+			return p.RegisterReaderAt(ra, st.Size, "application/octet-stream", cancel, closeReader)
+		}
+	}
+
 	var nonceRaw [remoteRangeBridgeNonceBytes]byte
 	if _, err := rand.Read(nonceRaw[:]); err != nil {
-		return "", nil, fmt.Errorf("media: generate remote range bridge nonce: %w", err)
+		return "", nil, fmt.Errorf("media: generate range proxy nonce: %w", err)
 	}
 	nonce := hex.EncodeToString(nonceRaw[:])
 
 	leaseCtx, leaseCancel := context.WithCancel(context.Background())
-	lease := &remoteRangeLease{
-		nonce:   nonce,
-		backend: backend,
-		relPath: resolvedPath,
-		size:    st.Size,
-		ctx:     leaseCtx,
-		cancel:  leaseCancel,
+	lease := &rangeProxyLease{
+		nonce:       nonce,
+		size:        st.Size,
+		contentType: "application/octet-stream",
+		backend:     backend,
+		relPath:     resolvedPath,
+		ctx:         leaseCtx,
+		cancel:      leaseCancel,
 	}
+	return p.insertLease(lease)
+}
 
-	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
+func (p *LoopbackRangeProxy) insertLease(lease *rangeProxyLease) (rawURL string, cleanup func(), err error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
 		lease.revoke()
-		return "", nil, errors.New("media: remote range bridge closed")
+		return "", nil, errors.New("media: loopback range proxy closed")
 	}
-	b.leases[nonce] = lease
-	b.mu.Unlock()
+	p.leases[lease.nonce] = lease
+	p.mu.Unlock()
 
 	var once sync.Once
-	release = func() {
+	cleanup = func() {
 		once.Do(func() {
-			b.mu.Lock()
-			delete(b.leases, nonce)
-			b.mu.Unlock()
+			p.mu.Lock()
+			delete(p.leases, lease.nonce)
+			p.mu.Unlock()
 			lease.revoke()
 		})
 	}
-	return "http://" + b.addr + remoteRangeBridgePathPrefix + nonce, release, nil
+	return "http://" + p.addr + p.pathPrefix + lease.nonce, cleanup, nil
 }
 
-func (b *remoteRangeBridge) ActiveLeases() int {
-	if b == nil {
+// ActiveLeases returns the number of currently registered Range leases.
+func (p *LoopbackRangeProxy) ActiveLeases() int {
+	if p == nil {
 		return 0
 	}
-	b.mu.RLock()
-	n := len(b.leases)
-	b.mu.RUnlock()
+	p.mu.RLock()
+	n := len(p.leases)
+	p.mu.RUnlock()
 	return n
 }
 
-func (b *remoteRangeBridge) Close() error {
-	if b == nil {
+// Close revokes all active leases and shuts down the loopback HTTP listener.
+func (p *LoopbackRangeProxy) Close() error {
+	if p == nil {
 		return nil
 	}
-	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
 		return nil
 	}
-	b.closed = true
-	old := b.leases
-	b.leases = nil
-	b.mu.Unlock()
+	p.closed = true
+	old := p.leases
+	p.leases = nil
+	p.mu.Unlock()
 
 	for _, lease := range old {
 		lease.revoke()
 	}
-	return b.srv.Close()
+	return p.srv.Close()
 }
 
-func (b *remoteRangeBridge) lookupLease(reqNonce string) *remoteRangeLease {
+func (p *LoopbackRangeProxy) lookupLease(reqNonce string) *rangeProxyLease {
 	if len(reqNonce) != remoteRangeBridgeNonceBytes*2 {
 		return nil
 	}
-	b.mu.RLock()
-	lease := b.leases[reqNonce]
-	b.mu.RUnlock()
+	p.mu.RLock()
+	lease := p.leases[reqNonce]
+	p.mu.RUnlock()
 	if lease == nil {
 		return nil
 	}
@@ -232,32 +363,44 @@ func (b *remoteRangeBridge) lookupLease(reqNonce string) *remoteRangeLease {
 	return lease
 }
 
-func (b *remoteRangeBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (p *LoopbackRangeProxy) writeReject(w http.ResponseWriter) {
+	if p.rejectStatus == http.StatusNotFound {
+		http.NotFound(w, &http.Request{})
+		return
+	}
+	http.Error(w, "forbidden", p.rejectStatus)
+}
+
+func (p *LoopbackRangeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	if !strings.HasPrefix(r.URL.Path, remoteRangeBridgePathPrefix) {
-		http.NotFound(w, r)
+	if !strings.HasPrefix(r.URL.Path, p.pathPrefix) {
+		p.writeReject(w)
 		return
 	}
-	reqNonce := strings.TrimPrefix(r.URL.Path, remoteRangeBridgePathPrefix)
-	lease := b.lookupLease(reqNonce)
+	reqNonce := strings.TrimPrefix(r.URL.Path, p.pathPrefix)
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		const bearerPrefix = "Bearer "
+		if !strings.HasPrefix(auth, bearerPrefix) ||
+			subtle.ConstantTimeCompare([]byte(strings.TrimSpace(auth[len(bearerPrefix):])), []byte(reqNonce)) != 1 {
+			p.writeReject(w)
+			return
+		}
+	}
+
+	lease := p.lookupLease(reqNonce)
 	if lease == nil {
-		http.NotFound(w, r)
+		p.writeReject(w)
 		return
 	}
 	defer lease.release()
 
-	reqCtx, reqCancel := context.WithCancel(r.Context())
-	defer reqCancel()
-	stopCancel := context.AfterFunc(lease.ctx, reqCancel)
-	defer stopCancel()
-
 	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Type", lease.contentType)
 	w.Header().Set("Cache-Control", "no-store")
 
 	rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
@@ -267,20 +410,27 @@ func (b *remoteRangeBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		if lease.ra != nil {
+			w.Header().Set("Content-Length", strconv.FormatInt(lease.size, 10))
+			w.WriteHeader(http.StatusOK)
+			streamReaderAtRange(r.Context(), w, lease.ra, 0, lease.size)
+			return
+		}
+		reqCtx, reqCancel := leaseRequestContext(r.Context(), lease.ctx)
+		defer reqCancel()
 		rc, err := lease.backend.OpenRange(reqCtx, lease.relPath, 0, lease.size)
 		if err != nil {
 			writeBridgeUpstreamError(w, err)
 			return
 		}
 		defer func() { _ = rc.Close() }()
-
 		w.Header().Set("Content-Length", strconv.FormatInt(lease.size, 10))
 		w.WriteHeader(http.StatusOK)
 		copyBridgeStream(w, io.LimitReader(rc, lease.size))
 		return
 	}
 
-	start, end, ok := parseRemoteByteRange(rangeHdr, lease.size)
+	start, end, ok := ParseSingleByteRange(rangeHdr, lease.size)
 	if !ok {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", lease.size))
 		http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
@@ -295,6 +445,16 @@ func (b *remoteRangeBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if lease.ra != nil {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, lease.size))
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		streamReaderAtRange(r.Context(), w, lease.ra, start, length)
+		return
+	}
+
+	reqCtx, reqCancel := leaseRequestContext(r.Context(), lease.ctx)
+	defer reqCancel()
 	rc, err := lease.backend.OpenRange(reqCtx, lease.relPath, start, length)
 	if err != nil {
 		writeBridgeUpstreamError(w, err)
@@ -306,6 +466,18 @@ func (b *remoteRangeBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	w.WriteHeader(http.StatusPartialContent)
 	copyBridgeStream(w, io.LimitReader(rc, length))
+}
+
+func leaseRequestContext(parent, leaseCtx context.Context) (context.Context, context.CancelFunc) {
+	reqCtx, reqCancel := context.WithCancel(parent)
+	if leaseCtx == nil {
+		return reqCtx, reqCancel
+	}
+	stop := context.AfterFunc(leaseCtx, reqCancel)
+	return reqCtx, func() {
+		stop()
+		reqCancel()
+	}
 }
 
 func writeBridgeUpstreamError(w http.ResponseWriter, err error) {
@@ -323,9 +495,44 @@ func copyBridgeStream(w io.Writer, r io.Reader) {
 	_, _ = io.CopyBuffer(w, r, buf)
 }
 
-// parseRemoteByteRange parses an RFC 9110 Section 14.1.2 single byte-range
+func streamReaderAtRange(ctx context.Context, w http.ResponseWriter, ra io.ReaderAt, offset, length int64) {
+	bufPtr := remoteRangeBridgeBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer remoteRangeBridgeBufPool.Put(bufPtr)
+
+	cur := offset
+	rem := length
+	for rem > 0 {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		want := int64(len(buf))
+		if want > rem {
+			want = rem
+		}
+		n, rerr := ra.ReadAt(buf[:want], cur)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			cur += int64(n)
+			rem -= int64(n)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) && rem == 0 {
+				return
+			}
+			return
+		}
+		if n == 0 {
+			return
+		}
+	}
+}
+
+// ParseSingleByteRange parses an RFC 9110 Section 14.1.2 single byte-range
 // header ("bytes=start-end", "bytes=start-", or "bytes=-suffix") against size.
-func parseRemoteByteRange(hdr string, size int64) (start, end int64, ok bool) {
+func ParseSingleByteRange(hdr string, size int64) (start, end int64, ok bool) {
 	if size <= 0 {
 		return 0, 0, false
 	}
@@ -374,12 +581,29 @@ func parseRemoteByteRange(hdr string, size int64) (start, end int64, ok bool) {
 	return s, e, true
 }
 
+func parseRemoteByteRange(hdr string, size int64) (start, end int64, ok bool) {
+	return ParseSingleByteRange(hdr, size)
+}
+
 var (
-	defaultRemoteRangeBridgeMu  sync.Mutex
-	defaultRemoteRangeBridgePtr atomic.Pointer[remoteRangeBridge]
+	defaultRemoteRangeBridgeMu   sync.Mutex
+	defaultRemoteRangeBridgePtr  atomic.Pointer[LoopbackRangeProxy]
+	defaultRangeReaderFactoryPtr atomic.Pointer[RangeReaderFactory]
 )
 
-func ensureDefaultRemoteRangeBridge() (*remoteRangeBridge, error) {
+// SetDefaultRangeReaderFactory installs an optional process-wide cached
+// ReaderAt factory (such as mediaplane's BlockReadAheadCache) used by
+// core/media background probes and jobs when serving remote objects through
+// the shared loopback Range proxy. Passing nil clears the factory.
+func SetDefaultRangeReaderFactory(fn RangeReaderFactory) {
+	if fn == nil {
+		defaultRangeReaderFactoryPtr.Store(nil)
+		return
+	}
+	defaultRangeReaderFactoryPtr.Store(&fn)
+}
+
+func ensureDefaultRemoteRangeBridge() (*LoopbackRangeProxy, error) {
 	if b := defaultRemoteRangeBridgePtr.Load(); b != nil {
 		return b, nil
 	}
@@ -397,7 +621,7 @@ func ensureDefaultRemoteRangeBridge() (*remoteRangeBridge, error) {
 }
 
 // registerRemoteRangeInput registers (backend, relPath) on the shared lazy
-// netguard-enforced loopback Range bridge.
+// netguard-enforced loopback Range proxy.
 func registerRemoteRangeInput(
 	ctx context.Context,
 	backend storage.Backend,

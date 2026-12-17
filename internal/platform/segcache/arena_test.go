@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -822,6 +823,143 @@ func TestSegmentHandleReadAtEOFContract(t *testing.T) {
 			}
 		})
 	}
+}
+
+type fakeH2ResponseWriter struct {
+	httptest.ResponseRecorder
+}
+
+func (*fakeH2ResponseWriter) Push(string, *http.PushOptions) error { return http.ErrNotSupported }
+
+type fakePlainReaderFromRW struct {
+	httptest.ResponseRecorder
+}
+
+func (f *fakePlainReaderFromRW) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(&f.ResponseRecorder, r)
+}
+
+func TestCanUseReaderFromSendfile(t *testing.T) {
+	if canUseReaderFromSendfile(nil) {
+		t.Fatal("nil writer must not use sendfile")
+	}
+	if canUseReaderFromSendfile(io.Discard) {
+		t.Fatal("io.Discard must not use sendfile")
+	}
+	if canUseReaderFromSendfile(&tls.Conn{}) {
+		t.Fatal("*tls.Conn must not use sendfile")
+	}
+	if canUseReaderFromSendfile(httptest.NewRecorder()) {
+		t.Fatal("ResponseRecorder without ReaderFrom must not use sendfile")
+	}
+	// Middleware StatusResponseWriter wrapping HTTP/2 ResponseWriter (implements http.Pusher, not io.ReaderFrom).
+	h2Wrapped := obs.NewStatusResponseWriter(&fakeH2ResponseWriter{})
+	if canUseReaderFromSendfile(h2Wrapped) {
+		t.Fatal("wrapped HTTP/2 writer must skip /proc/self/fd sendfile")
+	}
+	// Middleware StatusResponseWriter wrapping ResponseRecorder (non-ReaderFrom base).
+	recWrapped := obs.NewStatusResponseWriter(httptest.NewRecorder())
+	if canUseReaderFromSendfile(recWrapped) {
+		t.Fatal("wrapped non-ReaderFrom writer must skip /proc/self/fd sendfile")
+	}
+	// Middleware StatusResponseWriter wrapping plain HTTP/1.1 ReaderFrom base.
+	plainWrapped := obs.NewStatusResponseWriter(&fakePlainReaderFromRW{})
+	if !canUseReaderFromSendfile(plainWrapped) {
+		t.Fatal("wrapped plain HTTP/1.1 ReaderFrom writer must allow sendfile")
+	}
+}
+
+func TestSharedArenaLeaseReusesFDAndConcurrentRaceFree(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewRingStore(2<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer store.Close()
+
+	// Sequential writes reuse the exact same ArenaFile across many segments.
+	seenArenas := make(map[*ArenaFile]struct{})
+	for i := range 32 {
+		lease, err := AcquireSharedArena(store)
+		if err != nil {
+			t.Fatalf("AcquireSharedArena(%d): %v", i, err)
+		}
+		seenArenas[lease.Arena()] = struct{}{}
+		payload := bytes.Repeat([]byte{byte(i + 1)}, 12*1024+13)
+		if _, err := lease.Arena().File().WriteAt(payload, lease.Offset()); err != nil {
+			lease.Release()
+			t.Fatalf("WriteAt(%d): %v", i, err)
+		}
+		key := SegmentKey{AssetID: 900, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: i}
+		h, cached, err := lease.CommitAndOpen(ctx, key, int64(len(payload)), true)
+		if err != nil || !cached {
+			t.Fatalf("CommitAndOpen(%d): cached=%v err=%v", i, cached, err)
+		}
+		got, err := h.Bytes()
+		if err != nil || !bytes.Equal(got, payload) {
+			_ = h.Close()
+			t.Fatalf("handle bytes(%d) mismatch: err=%v len=%d", i, err, len(got))
+		}
+		_ = h.Close()
+	}
+	if len(seenArenas) != 1 {
+		t.Fatalf("expected 32 sequential remux segments to reuse 1 shared ArenaFile, got %d", len(seenArenas))
+	}
+
+	// Verify warm OpenSegment reads match exact bytes for every cached segment.
+	for i := range 32 {
+		key := SegmentKey{AssetID: 900, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: i}
+		h, err := OpenSegment(ctx, store, key)
+		if err != nil {
+			t.Fatalf("OpenSegment(%d): %v", i, err)
+		}
+		got, err := h.Bytes()
+		_ = h.Close()
+		want := bytes.Repeat([]byte{byte(i + 1)}, 12*1024+13)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("cached segment %d mismatch: err=%v len=%d", i, err, len(got))
+		}
+	}
+
+	// Concurrent writers + readers + evictions under -race.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := range 20 {
+				lease, err := AcquireSharedArena(store)
+				if err != nil {
+					t.Errorf("AcquireSharedArena: %v", err)
+					return
+				}
+				if j%7 == 0 {
+					// Simulate aborted/failed write path.
+					lease.Release()
+					continue
+				}
+				payload := bytes.Repeat([]byte{byte((worker*31 + j) & 0xFF)}, 8*1024+j)
+				if _, err := lease.Arena().File().WriteAt(payload, lease.Offset()); err != nil {
+					lease.Release()
+					t.Errorf("WriteAt: %v", err)
+					return
+				}
+				key := SegmentKey{AssetID: 901 + int64(worker), MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: j}
+				h, _, err := lease.CommitAndOpen(ctx, key, int64(len(payload)), j%5 != 0)
+				if err != nil {
+					t.Errorf("CommitAndOpen: %v", err)
+					return
+				}
+				got, err := h.Bytes()
+				_ = h.Close()
+				if err != nil || !bytes.Equal(got, payload) {
+					t.Errorf("concurrent handle mismatch worker=%d j=%d err=%v", worker, j, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }
 
 func BenchmarkRingStorePutAndOpenManagedArena_2MiB(b *testing.B) {

@@ -1514,7 +1514,7 @@ func BuildTicketClaims(
 		UserID:         principal.User.ID,
 		SessionID:      principal.SessionID,
 		GridMS:         plan.GridDurationMS,
-		FixedAudioGrid: plan.Tier == TierWindowTranscode,
+		FixedAudioGrid: plan.Tier == TierWindowTranscode && (plan.ForceTranscode || plan.HasSubWindow),
 		AssetID:        assetID,
 		MediaRevision:  mediaRev,
 		PolicyVersion:  principal.User.PolicyVersion,

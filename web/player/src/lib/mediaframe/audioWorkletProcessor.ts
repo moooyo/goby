@@ -12,6 +12,17 @@ export const PCM_ANTI_CLICK_FADE_FRAMES = 64;
 const PTS_CONTIGUOUS_TOLERANCE_SEC = 0.002;
 const PTS_MAX_PAD_OR_TRIM_SEC = 0.5;
 const MAX_LEAD_SILENCE_SEC = 2.0;
+const WSOLA_WINDOW_SEC = 0.02; // ~20ms Hann window (960 samples @ 48 kHz)
+const WSOLA_SEARCH_SEC = 0.005; // ~5ms similarity search half-window (240 samples @ 48 kHz)
+const WSOLA_RATE_TOLERANCE = 0.005;
+
+function cubicHermite4(y0: number, y1: number, y2: number, y3: number, t: number): number {
+  const c0 = y1;
+  const c1 = 0.5 * (y2 - y0);
+  const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+  const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+  return ((c3 * t + c2) * t + c1) * t + c0;
+}
 
 export type PcmWorkletCommand =
   | {
@@ -40,11 +51,14 @@ export interface PcmSyncOutcome {
 /**
  * Lock-free-style planar multi-channel circular buffer storing contiguous
  * `Float32Array` planes with exact frame-indexed PTS tracking, >40 ms A/V drift
- * snapping (skip or zero-pad), overflow clamping, and 64-sample anti-click crossfading.
+ * snapping (skip or zero-pad), overflow clamping, 64-sample anti-click crossfading,
+ * arbitrary sample-rate cubic Hermite resampling, and zero-allocation WSOLA
+ * pitch-preserving time-stretching for non-1.0x playback rates.
  */
 export class PcmRingBuffer {
   private channels: number;
   private sampleRate: number;
+  private outputSampleRate: number;
   private capacityFrames: number;
   private buffers: Float32Array[];
 
@@ -60,15 +74,40 @@ export class PcmRingBuffer {
   private fadeRemaining = 0;
   private fadeStartSamples: Float32Array;
   private lastOutputSamples: Float32Array;
-  private ratePhase = 0;
+
+  // Sample-rate resampling state (when input sampleRate != outputSampleRate).
+  private srPhase = 0;
+  private srPrevSamples: Float32Array;
+
+  // Pre-allocated WSOLA time-stretching state (zero allocations in process() loop).
+  private wsolaHalfW = 0;
+  private wsolaWindowLen = 0;
+  private wsolaDeltaMax = 0;
+  private wsolaHann: Float32Array = new Float32Array(0);
+  private wsolaReady: Float32Array[] = [];
+  private wsolaOverlap: Float32Array[] = [];
+  private wsolaRef: Float32Array = new Float32Array(0);
+  private wsolaSrPrev: Float32Array;
+  private wsolaInitialized = false;
+  private wsolaReadyPos = 0;
+  private wsolaReadyLen = 0;
+  private wsolaAnalysisPos = 0;
+  private wsolaLastRate = 1.0;
+  private wsolaSrPhase = 0;
 
   constructor(
     channels = 2,
     capacityFrames?: number,
     sampleRate = 48_000,
+    outputSampleRate?: number,
   ) {
     this.channels = Math.max(1, Math.min(8, Math.floor(channels)));
-    this.sampleRate = sampleRate > 0 && Number.isFinite(sampleRate) ? Math.floor(sampleRate) : 48_000;
+    this.sampleRate =
+      sampleRate > 0 && Number.isFinite(sampleRate) ? Math.floor(sampleRate) : 48_000;
+    this.outputSampleRate =
+      outputSampleRate !== undefined && outputSampleRate > 0 && Number.isFinite(outputSampleRate)
+        ? Math.floor(outputSampleRate)
+        : this.sampleRate;
     const defaultCap = Math.max(128, Math.round(this.sampleRate * PCM_RING_DEFAULT_CAPACITY_SEC));
     this.capacityFrames =
       capacityFrames !== undefined && capacityFrames > 0
@@ -77,6 +116,9 @@ export class PcmRingBuffer {
     this.buffers = Array.from({ length: this.channels }, () => new Float32Array(this.capacityFrames));
     this.fadeStartSamples = new Float32Array(this.channels);
     this.lastOutputSamples = new Float32Array(this.channels);
+    this.srPrevSamples = new Float32Array(this.channels);
+    this.wsolaSrPrev = new Float32Array(this.channels);
+    this.configureWsolaForSampleRate(this.sampleRate);
   }
 
   getChannels(): number {
@@ -85,6 +127,10 @@ export class PcmRingBuffer {
 
   getSampleRate(): number {
     return this.sampleRate;
+  }
+
+  getOutputSampleRate(): number {
+    return this.outputSampleRate;
   }
 
   getCapacityFrames(): number {
@@ -104,19 +150,35 @@ export class PcmRingBuffer {
   }
 
   hasData(): boolean {
-    return this.hasTimeline && (this.availableFrames > 0 || this.leadSilenceFrames > 0);
+    return (
+      this.hasTimeline &&
+      (this.availableFrames > 0 ||
+        this.leadSilenceFrames > 0 ||
+        this.wsolaReadyPos < this.wsolaReadyLen)
+    );
   }
 
   /**
-   * Exact PTS (in seconds) of the next frame that `pull()` will output.
+   * Exact PTS (in seconds) of the next frame that `pull()` / `pullWithRate()` will output.
    */
   getReadPtsSec(): number {
     if (!this.hasTimeline) {
       return this.anchorPtsSec;
     }
+    if (this.wsolaInitialized) {
+      const remainingReady = Math.max(
+        0,
+        this.wsolaReadyLen - (this.wsolaReadyPos + this.wsolaSrPhase),
+      );
+      const effectiveConsumed =
+        this.framesConsumedSinceAnchor +
+        this.wsolaAnalysisPos -
+        remainingReady * this.wsolaLastRate;
+      return this.anchorPtsSec + (effectiveConsumed - this.leadSilenceFrames) / this.sampleRate;
+    }
     return (
       this.anchorPtsSec +
-      (this.framesConsumedSinceAnchor - this.leadSilenceFrames) / this.sampleRate
+      (this.framesConsumedSinceAnchor + this.srPhase - this.leadSilenceFrames) / this.sampleRate
     );
   }
 
@@ -155,7 +217,9 @@ export class PcmRingBuffer {
       Number.isFinite(targetTimeSec) && targetTimeSec >= 0 ? targetTimeSec : 0;
     this.framesConsumedSinceAnchor = 0;
     this.hasTimeline = false;
-    this.ratePhase = 0;
+    this.srPhase = 0;
+    this.srPrevSamples.fill(0);
+    this.resetWsolaState();
     this.armAntiClickFade();
   }
 
@@ -180,7 +244,17 @@ export class PcmRingBuffer {
       Number.isFinite(sampleRate) &&
       Math.floor(sampleRate) !== this.sampleRate
     ) {
-      this.sampleRate = Math.floor(sampleRate);
+      const nextSr = Math.floor(sampleRate);
+      if (this.hasTimeline) {
+        // Re-anchor timeline cleanly across mid-stream input sample-rate switches.
+        this.anchorPtsSec = this.getReadPtsSec();
+        this.framesConsumedSinceAnchor = 0;
+        this.leadSilenceFrames = Math.round((this.leadSilenceFrames / this.sampleRate) * nextSr);
+        this.resetWsolaState();
+        this.srPhase = 0;
+      }
+      this.sampleRate = nextSr;
+      this.configureWsolaForSampleRate(nextSr);
     }
 
     let srcOffset = 0;
@@ -203,7 +277,9 @@ export class PcmRingBuffer {
         this.leadSilenceFrames = 0;
         this.anchorPtsSec = Math.max(0, ptsSec);
         this.framesConsumedSinceAnchor = 0;
-        this.ratePhase = 0;
+        this.srPhase = 0;
+        this.srPrevSamples.fill(0);
+        this.resetWsolaState();
         this.armAntiClickFade();
       } else if (gapSec > PTS_CONTIGUOUS_TOLERANCE_SEC) {
         const padFrames = Math.round(gapSec * this.sampleRate);
@@ -231,6 +307,8 @@ export class PcmRingBuffer {
       this.writePos = 0;
       this.availableFrames = 0;
       this.framesConsumedSinceAnchor += droppedTotal;
+      this.srPhase = 0;
+      this.resetWsolaState();
       this.armAntiClickFade();
     } else if (this.availableFrames + framesToWrite > this.capacityFrames) {
       // Evict oldest unread frames to make room without losing PTS accuracy.
@@ -238,6 +316,8 @@ export class PcmRingBuffer {
       this.readPos = (this.readPos + overflow) % this.capacityFrames;
       this.availableFrames -= overflow;
       this.framesConsumedSinceAnchor += overflow;
+      this.srPhase = 0;
+      this.resetWsolaState();
       this.armAntiClickFade();
     }
 
@@ -280,7 +360,11 @@ export class PcmRingBuffer {
     if (!this.hasTimeline || !Number.isFinite(videoTimeSec)) {
       return { snapped: false, driftSec: 0 };
     }
-    if (this.availableFrames === 0 && this.leadSilenceFrames === 0) {
+    if (
+      this.availableFrames === 0 &&
+      this.leadSilenceFrames === 0 &&
+      this.wsolaReadyPos >= this.wsolaReadyLen
+    ) {
       return { snapped: false, driftSec: 0 };
     }
 
@@ -288,6 +372,10 @@ export class PcmRingBuffer {
     const driftSec = videoTimeSec - ringPts;
     if (Math.abs(driftSec) <= driftThresholdSec) {
       return { snapped: false, driftSec };
+    }
+
+    if (this.wsolaInitialized) {
+      this.commitWsolaPositionAndReset();
     }
 
     if (driftSec > 0) {
@@ -300,11 +388,9 @@ export class PcmRingBuffer {
       }
       if (framesToSkip > 0 && this.availableFrames > 0) {
         const actualSkip = Math.min(framesToSkip, this.availableFrames);
-        this.readPos = (this.readPos + actualSkip) % this.capacityFrames;
-        this.availableFrames -= actualSkip;
-        this.framesConsumedSinceAnchor += actualSkip;
+        this.advanceRingInternal(actualSkip);
       }
-      this.ratePhase = 0;
+      this.srPhase = 0;
       this.armAntiClickFade();
       return { snapped: true, driftSec };
     }
@@ -313,22 +399,34 @@ export class PcmRingBuffer {
     const maxLeadFrames = Math.round(MAX_LEAD_SILENCE_SEC * this.sampleRate);
     const neededLead = Math.round(-driftSec * this.sampleRate);
     this.leadSilenceFrames = Math.min(maxLeadFrames, this.leadSilenceFrames + neededLead);
-    this.ratePhase = 0;
+    this.srPhase = 0;
     this.armAntiClickFade();
     return { snapped: true, driftSec };
   }
 
   /**
    * Pulls `frameCount` planar frames (typically one 128-sample Web Audio render
-   * quantum) into `outputs`, applying lead silence, underrun zero-padding, and
-   * any active 64-sample anti-click crossfade. Returns the number of real PCM
-   * frames read from the ring (excluding silence padding).
+   * quantum) into `outputs` at unity playbackRate, applying sample-rate resampling
+   * whenever `sampleRate !== outputSampleRate`, lead silence, underrun zero-padding,
+   * and any active 64-sample anti-click crossfade. Returns the number of input PCM
+   * frames consumed from the ring (excluding silence padding).
    */
   pull(outputs: readonly Float32Array[], frameCount?: number): number {
     if (outputs.length === 0) return 0;
     const count = frameCount ?? outputs[0]?.length ?? 128;
     if (count <= 0) return 0;
 
+    if (this.wsolaInitialized) {
+      this.commitWsolaPositionAndReset();
+      this.armAntiClickFade();
+    }
+
+    const srRatio = this.sampleRate / this.outputSampleRate;
+    if (Math.abs(srRatio - 1.0) > 1e-4) {
+      return this.pullResampled(outputs, srRatio, count);
+    }
+
+    this.srPhase = 0;
     let outOffset = 0;
     if (this.leadSilenceFrames > 0) {
       const silenceCount = Math.min(count, this.leadSilenceFrames);
@@ -364,9 +462,12 @@ export class PcmRingBuffer {
         }
       }
 
-      this.readPos = (this.readPos + toRead) % this.capacityFrames;
-      this.availableFrames -= toRead;
-      this.framesConsumedSinceAnchor += toRead;
+      const lastSrcIdx = (this.readPos + toRead - 1) % this.capacityFrames;
+      for (let c = 0; c < this.channels; c += 1) {
+        this.srPrevSamples[c] = this.buffers[c]![lastSrcIdx]!;
+      }
+
+      this.advanceRingInternal(toRead);
       outOffset += toRead;
     }
 
@@ -382,16 +483,20 @@ export class PcmRingBuffer {
   }
 
   /**
-   * Pulls `frameCount` frames at a non-unity playback rate via linear interpolation,
-   * falling back to the zero-overhead `pull()` fast path when `playbackRate === 1`.
+   * Pulls `frameCount` frames at the requested `playbackRate`.
+   * - Unity rate (`|playbackRate - 1.0| <= 0.005`): delegates to `pull()` (zero-overhead
+   *   1:1 copy when `sampleRate === outputSampleRate`, or cubic Hermite resampling when
+   *   input/output sample rates differ).
+   * - Non-unity rate (`|playbackRate - 1.0| > 0.005`): uses pitch-preserving WSOLA
+   *   (Waveform Similarity Overlap-Add) time-stretching, composed cleanly with
+   *   sample-rate conversion when `sampleRate !== outputSampleRate`.
    */
   pullWithRate(
     outputs: readonly Float32Array[],
     playbackRate: number,
     frameCount?: number,
   ): number {
-    if (!Number.isFinite(playbackRate) || Math.abs(playbackRate - 1) <= 1e-4) {
-      this.ratePhase = 0;
+    if (!Number.isFinite(playbackRate) || Math.abs(playbackRate - 1.0) <= WSOLA_RATE_TOLERANCE) {
       return this.pull(outputs, frameCount);
     }
     if (outputs.length === 0) return 0;
@@ -399,58 +504,8 @@ export class PcmRingBuffer {
     if (count <= 0) return 0;
 
     const rate = Math.max(0.25, Math.min(4.0, playbackRate));
-    let outOffset = 0;
-
-    if (this.leadSilenceFrames > 0) {
-      const leadOutFrames = Math.min(count, Math.ceil(this.leadSilenceFrames / rate));
-      for (let c = 0; c < outputs.length; c += 1) {
-        outputs[c]!.fill(0, 0, leadOutFrames);
-      }
-      const consumedLead = Math.min(this.leadSilenceFrames, Math.round(leadOutFrames * rate));
-      this.leadSilenceFrames -= consumedLead;
-      outOffset += leadOutFrames;
-    }
-
-    let consumedInput = 0;
-    for (let i = outOffset; i < count; i += 1) {
-      const intIdx = Math.floor(this.ratePhase);
-      if (intIdx >= this.availableFrames) {
-        for (let c = 0; c < outputs.length; c += 1) {
-          outputs[c]!.fill(0, i, count);
-        }
-        break;
-      }
-      const frac = this.ratePhase - intIdx;
-      const idx0 = (this.readPos + intIdx) % this.capacityFrames;
-      const idx1 =
-        intIdx + 1 < this.availableFrames
-          ? (this.readPos + intIdx + 1) % this.capacityFrames
-          : idx0;
-      for (let c = 0; c < outputs.length; c += 1) {
-        const src = this.buffers[c] ?? (this.channels === 1 ? this.buffers[0] : undefined);
-        if (src) {
-          const s0 = src[idx0]!;
-          const s1 = src[idx1]!;
-          outputs[c]![i] = s0 + (s1 - s0) * frac;
-        } else {
-          outputs[c]![i] = 0;
-        }
-      }
-      this.ratePhase += rate;
-      const advance = Math.floor(this.ratePhase);
-      if (advance > 0) {
-        const step = Math.min(advance, this.availableFrames);
-        this.readPos = (this.readPos + step) % this.capacityFrames;
-        this.availableFrames -= step;
-        this.framesConsumedSinceAnchor += step;
-        consumedInput += step;
-        this.ratePhase -= advance;
-      }
-    }
-
-    this.applyAntiClickFade(outputs, count);
-    this.recordLastOutputSamples(outputs, count);
-    return consumedInput;
+    const srRatio = this.sampleRate / this.outputSampleRate;
+    return this.pullWsola(outputs, rate, srRatio, count);
   }
 
   /**
@@ -477,6 +532,376 @@ export class PcmRingBuffer {
       this.applyAntiClickFade(outputs, count);
     }
     this.recordLastOutputSamples(outputs, count);
+  }
+
+  private configureWsolaForSampleRate(sr: number): void {
+    const halfW = Math.max(16, Math.round((sr * WSOLA_WINDOW_SEC) / 2));
+    const windowLen = halfW * 2;
+    const deltaMax = Math.max(8, Math.round(sr * WSOLA_SEARCH_SEC));
+    if (halfW === this.wsolaHalfW && this.wsolaReady.length === this.channels) {
+      this.wsolaDeltaMax = deltaMax;
+      return;
+    }
+    this.wsolaHalfW = halfW;
+    this.wsolaWindowLen = windowLen;
+    this.wsolaDeltaMax = deltaMax;
+    this.wsolaHann = new Float32Array(windowLen);
+    for (let i = 0; i < windowLen; i += 1) {
+      this.wsolaHann[i] = 0.5 * (1.0 - Math.cos((2.0 * Math.PI * i) / windowLen));
+    }
+    this.wsolaReady = Array.from({ length: this.channels }, () => new Float32Array(halfW));
+    this.wsolaOverlap = Array.from({ length: this.channels }, () => new Float32Array(halfW));
+    this.wsolaRef = new Float32Array(halfW);
+    this.resetWsolaState();
+  }
+
+  private resetWsolaState(): void {
+    this.wsolaInitialized = false;
+    this.wsolaReadyPos = 0;
+    this.wsolaReadyLen = 0;
+    this.wsolaAnalysisPos = 0;
+    this.wsolaLastRate = 1.0;
+    this.wsolaSrPhase = 0;
+    this.wsolaSrPrev.fill(0);
+  }
+
+  private commitWsolaPositionAndReset(): void {
+    if (!this.wsolaInitialized) return;
+    const remainingReady = Math.max(
+      0,
+      this.wsolaReadyLen - (this.wsolaReadyPos + this.wsolaSrPhase),
+    );
+    const offset = Math.round(this.wsolaAnalysisPos - remainingReady * this.wsolaLastRate);
+    if (offset > 0 && this.availableFrames > 0) {
+      const step = Math.min(offset, this.availableFrames);
+      const lastIdx = (this.readPos + step - 1) % this.capacityFrames;
+      for (let c = 0; c < this.channels; c += 1) {
+        this.srPrevSamples[c] = this.buffers[c]![lastIdx]!;
+      }
+      this.advanceRingInternal(step);
+    }
+    this.resetWsolaState();
+  }
+
+  private advanceRingInternal(frames: number): void {
+    if (frames <= 0) return;
+    const step = Math.min(frames, this.availableFrames);
+    this.readPos = (this.readPos + step) % this.capacityFrames;
+    this.availableFrames -= step;
+    this.framesConsumedSinceAnchor += step;
+  }
+
+  private readRingMono(offsetFromReadPos: number): number {
+    const idx = (this.readPos + offsetFromReadPos) % this.capacityFrames;
+    if (this.channels === 1) {
+      return this.buffers[0]![idx]!;
+    }
+    if (this.channels === 2) {
+      return 0.5 * (this.buffers[0]![idx]! + this.buffers[1]![idx]!);
+    }
+    let sum = 0;
+    for (let c = 0; c < this.channels; c += 1) {
+      sum += this.buffers[c]![idx]!;
+    }
+    return sum / this.channels;
+  }
+
+  private pullResampled(
+    outputs: readonly Float32Array[],
+    srRatio: number,
+    count: number,
+  ): number {
+    let outOffset = 0;
+    if (this.leadSilenceFrames > 0) {
+      const leadOutFrames = Math.min(count, Math.ceil(this.leadSilenceFrames / srRatio));
+      for (let c = 0; c < outputs.length; c += 1) {
+        outputs[c]!.fill(0, 0, leadOutFrames);
+      }
+      const consumedLead = Math.min(this.leadSilenceFrames, Math.round(leadOutFrames * srRatio));
+      this.leadSilenceFrames -= consumedLead;
+      outOffset += leadOutFrames;
+      if (this.leadSilenceFrames === 0 && outOffset < count) {
+        this.fadeStartSamples.fill(0);
+        this.fadeRemaining = PCM_ANTI_CLICK_FADE_FRAMES;
+      }
+    }
+
+    let consumedInput = 0;
+    const cap = this.capacityFrames;
+    for (let i = outOffset; i < count; i += 1) {
+      const intIdx = Math.floor(this.srPhase);
+      if (intIdx >= this.availableFrames) {
+        for (let c = 0; c < outputs.length; c += 1) {
+          outputs[c]!.fill(0, i, count);
+        }
+        break;
+      }
+      const frac = this.srPhase - intIdx;
+      const idx1 = (this.readPos + intIdx) % cap;
+      const idx0 = intIdx > 0 ? (this.readPos + intIdx - 1) % cap : -1;
+      const idx2 = intIdx + 1 < this.availableFrames ? (this.readPos + intIdx + 1) % cap : idx1;
+      const idx3 = intIdx + 2 < this.availableFrames ? (this.readPos + intIdx + 2) % cap : idx2;
+
+      for (let c = 0; c < outputs.length; c += 1) {
+        const srcCh = c < this.channels ? c : this.channels === 1 ? 0 : -1;
+        if (srcCh >= 0) {
+          const src = this.buffers[srcCh]!;
+          const y0 = idx0 >= 0 ? src[idx0]! : this.srPrevSamples[srcCh]!;
+          const y1 = src[idx1]!;
+          const y2 = src[idx2]!;
+          const y3 = src[idx3]!;
+          outputs[c]![i] = cubicHermite4(y0, y1, y2, y3, frac);
+        } else {
+          outputs[c]![i] = 0;
+        }
+      }
+
+      this.srPhase += srRatio;
+      const advance = Math.floor(this.srPhase);
+      if (advance > 0) {
+        const step = Math.min(advance, this.availableFrames);
+        const prevIdx = (this.readPos + step - 1) % cap;
+        for (let c = 0; c < this.channels; c += 1) {
+          this.srPrevSamples[c] = this.buffers[c]![prevIdx]!;
+        }
+        this.advanceRingInternal(step);
+        consumedInput += step;
+        this.srPhase -= advance;
+      }
+    }
+
+    this.applyAntiClickFade(outputs, count);
+    this.recordLastOutputSamples(outputs, count);
+    return consumedInput;
+  }
+
+  private synthesizeWsolaGrain(rate: number): boolean {
+    const Hs = this.wsolaHalfW;
+    const W = this.wsolaWindowLen;
+    const deltaMax = this.wsolaDeltaMax;
+    const cap = this.capacityFrames;
+    const hann = this.wsolaHann;
+
+    if (!this.wsolaInitialized) {
+      if (this.availableFrames < W) {
+        return false;
+      }
+      for (let c = 0; c < this.channels; c += 1) {
+        const src = this.buffers[c]!;
+        const ready = this.wsolaReady[c]!;
+        const overlap = this.wsolaOverlap[c]!;
+        this.wsolaSrPrev[c] = this.srPrevSamples[c]!;
+        for (let j = 0; j < Hs; j += 1) {
+          ready[j] = src[(this.readPos + j) % cap]!;
+          overlap[j] = src[(this.readPos + Hs + j) % cap]! * hann[Hs + j]!;
+        }
+      }
+      for (let j = 0; j < Hs; j += 1) {
+        this.wsolaRef[j] = this.readRingMono(Hs + j);
+      }
+      this.wsolaInitialized = true;
+      this.wsolaReadyPos = 0;
+      this.wsolaReadyLen = Hs;
+      this.wsolaSrPhase = 0;
+      this.wsolaLastRate = rate;
+      this.wsolaAnalysisPos = rate * Hs;
+
+      const consume = Math.max(
+        0,
+        Math.min(this.availableFrames, Math.floor(this.wsolaAnalysisPos) - deltaMax),
+      );
+      if (consume > 0) {
+        this.advanceRingInternal(consume);
+        this.wsolaAnalysisPos -= consume;
+      }
+      return true;
+    }
+
+    const nominal = Math.round(this.wsolaAnalysisPos);
+    if (nominal + W > this.availableFrames) {
+      return false;
+    }
+    const searchMin = Math.max(0, nominal - deltaMax);
+    const searchMax = Math.min(nominal + deltaMax, this.availableFrames - W);
+
+    // Compute reference energy to skip search on pure silence.
+    const ref = this.wsolaRef;
+    let refEnergy = 0;
+    for (let j = 0; j < Hs; j += 2) {
+      const rv = ref[j]!;
+      refEnergy += rv * rv;
+    }
+
+    let bestStart = Math.max(searchMin, Math.min(searchMax, nominal));
+    if (refEnergy >= 1e-10 && searchMax > searchMin) {
+      let bestScore = -Infinity;
+      let bestCoarse = bestStart;
+
+      // Coarse normalized cross-correlation search (stride 4 on lag, stride 2 on samples).
+      const coarseStep = 4;
+      for (let s = searchMin; s <= searchMax; s += coarseStep) {
+        let dot = 0;
+        let candEnergy = 0;
+        for (let j = 0; j < Hs; j += 2) {
+          const cv = this.readRingMono(s + j);
+          dot += ref[j]! * cv;
+          candEnergy += cv * cv;
+        }
+        const score = dot / Math.sqrt(candEnergy + 1e-12);
+        if (score > bestScore) {
+          bestScore = score;
+          bestCoarse = s;
+        }
+      }
+
+      // Fine sample-accurate refinement around best coarse lag.
+      const fineMin = Math.max(searchMin, bestCoarse - coarseStep);
+      const fineMax = Math.min(searchMax, bestCoarse + coarseStep);
+      bestScore = -Infinity;
+      for (let s = fineMin; s <= fineMax; s += 1) {
+        let dot = 0;
+        let candEnergy = 0;
+        for (let j = 0; j < Hs; j += 2) {
+          const cv = this.readRingMono(s + j);
+          dot += ref[j]! * cv;
+          candEnergy += cv * cv;
+        }
+        const score = dot / Math.sqrt(candEnergy + 1e-12);
+        if (score > bestScore) {
+          bestScore = score;
+          bestStart = s;
+        }
+      }
+    }
+
+    // Overlap-add chosen grain with previous falling Hann tail.
+    for (let c = 0; c < this.channels; c += 1) {
+      const src = this.buffers[c]!;
+      const ready = this.wsolaReady[c]!;
+      const overlap = this.wsolaOverlap[c]!;
+      this.wsolaSrPrev[c] = ready[Hs - 1]!;
+      for (let j = 0; j < Hs; j += 1) {
+        const sFirst = src[(this.readPos + bestStart + j) % cap]!;
+        const sSecond = src[(this.readPos + bestStart + Hs + j) % cap]!;
+        ready[j] = overlap[j]! + sFirst * hann[j]!;
+        overlap[j] = sSecond * hann[Hs + j]!;
+      }
+    }
+    for (let j = 0; j < Hs; j += 1) {
+      this.wsolaRef[j] = this.readRingMono(bestStart + Hs + j);
+    }
+
+    this.wsolaReadyPos = 0;
+    this.wsolaReadyLen = Hs;
+    this.wsolaLastRate = rate;
+    this.wsolaAnalysisPos += rate * Hs;
+
+    const consume = Math.max(
+      0,
+      Math.min(this.availableFrames, Math.floor(this.wsolaAnalysisPos) - deltaMax),
+    );
+    if (consume > 0) {
+      this.advanceRingInternal(consume);
+      this.wsolaAnalysisPos -= consume;
+    }
+    return true;
+  }
+
+  private pullWsola(
+    outputs: readonly Float32Array[],
+    rate: number,
+    srRatio: number,
+    count: number,
+  ): number {
+    let outOffset = 0;
+    const effectiveRate = rate * srRatio;
+    if (this.leadSilenceFrames > 0) {
+      const leadOutFrames = Math.min(count, Math.ceil(this.leadSilenceFrames / effectiveRate));
+      for (let c = 0; c < outputs.length; c += 1) {
+        outputs[c]!.fill(0, 0, leadOutFrames);
+      }
+      const consumedLead = Math.min(
+        this.leadSilenceFrames,
+        Math.round(leadOutFrames * effectiveRate),
+      );
+      this.leadSilenceFrames -= consumedLead;
+      outOffset += leadOutFrames;
+      if (this.leadSilenceFrames === 0 && outOffset < count) {
+        this.fadeStartSamples.fill(0);
+        this.fadeRemaining = PCM_ANTI_CLICK_FADE_FRAMES;
+      }
+    }
+
+    const consumedBefore = this.framesConsumedSinceAnchor;
+
+    if (Math.abs(srRatio - 1.0) <= 1e-4) {
+      // Fast path: input sample rate matches worklet rate, copy WSOLA grains 1:1.
+      this.wsolaSrPhase = 0;
+      while (outOffset < count) {
+        if (this.wsolaReadyPos >= this.wsolaReadyLen) {
+          if (!this.synthesizeWsolaGrain(rate)) {
+            for (let c = 0; c < outputs.length; c += 1) {
+              outputs[c]!.fill(0, outOffset, count);
+            }
+            break;
+          }
+        }
+        const take = Math.min(count - outOffset, this.wsolaReadyLen - this.wsolaReadyPos);
+        for (let c = 0; c < outputs.length; c += 1) {
+          const out = outputs[c]!;
+          const src =
+            this.wsolaReady[c] ?? (this.channels === 1 ? this.wsolaReady[0] : undefined);
+          if (src) {
+            out.set(src.subarray(this.wsolaReadyPos, this.wsolaReadyPos + take), outOffset);
+          } else {
+            out.fill(0, outOffset, outOffset + take);
+          }
+        }
+        this.wsolaReadyPos += take;
+        outOffset += take;
+      }
+    } else {
+      // Combined WSOLA time-stretching + sample-rate conversion (e.g. 44.1 kHz @ 1.5x on 48 kHz).
+      for (let i = outOffset; i < count; i += 1) {
+        while (this.wsolaReadyPos >= this.wsolaReadyLen) {
+          const overflow = this.wsolaReadyLen > 0 ? this.wsolaReadyPos - this.wsolaReadyLen : 0;
+          if (!this.synthesizeWsolaGrain(rate)) {
+            for (let c = 0; c < outputs.length; c += 1) {
+              outputs[c]!.fill(0, i, count);
+            }
+            i = count;
+            break;
+          }
+          this.wsolaReadyPos = Math.min(overflow, this.wsolaReadyLen);
+        }
+        if (i >= count) break;
+
+        const idx = this.wsolaReadyPos;
+        const frac = this.wsolaSrPhase;
+        for (let c = 0; c < outputs.length; c += 1) {
+          const srcCh = c < this.channels ? c : this.channels === 1 ? 0 : -1;
+          if (srcCh >= 0) {
+            const ready = this.wsolaReady[srcCh]!;
+            const s0 = idx > 0 ? ready[idx - 1]! : this.wsolaSrPrev[srcCh]!;
+            const s1 = ready[idx]!;
+            outputs[c]![i] = s0 + (s1 - s0) * frac;
+          } else {
+            outputs[c]![i] = 0;
+          }
+        }
+
+        this.wsolaSrPhase += srRatio;
+        const adv = Math.floor(this.wsolaSrPhase);
+        if (adv > 0) {
+          this.wsolaReadyPos += adv;
+          this.wsolaSrPhase -= adv;
+        }
+      }
+    }
+
+    this.applyAntiClickFade(outputs, count);
+    this.recordLastOutputSamples(outputs, count);
+    return this.framesConsumedSinceAnchor - consumedBefore;
   }
 
   private writeSilenceInternal(padFrames: number): void {
@@ -578,7 +1003,7 @@ if (typeof AudioWorkletProcessor === 'function' && typeof registerProcessor === 
             : 48_000;
       const ch = opts?.channels && opts.channels > 0 ? opts.channels : 2;
       this.workletSampleRate = sr;
-      this.ring = new PcmRingBuffer(ch, opts?.capacityFrames, sr);
+      this.ring = new PcmRingBuffer(ch, opts?.capacityFrames, sr, sr);
 
       this.port.onmessage = (ev: MessageEvent<PcmWorkletCommand>) => {
         const msg = ev.data;

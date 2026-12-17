@@ -316,7 +316,7 @@ fn execute_stateless_job(
                 }
             };
             let jid = spec.job_id.clone();
-            let (r, val) = remux::run_build_index(&spec, input, cancel);
+            let (r, val) = remux::run_build_index(&spec, input, arena_file, cancel);
             (jid, r, val)
         }
         "remux_init" => {

@@ -17,14 +17,56 @@ import {
   type TrackPumpLoopState,
 } from './segmentPump.ts';
 
+/**
+ * Decodes an inlined base64 CMAF `init.mp4` payload into a `Uint8Array`.
+ * Returns `null` when absent, empty, or malformed so callers can fall back to HTTP fetch.
+ */
+export function decodeBase64InitMp4(b64: string | undefined): Uint8Array | null {
+  if (!b64) return null;
+  const trimmed = b64.trim();
+  if (!trimmed) return null;
+  try {
+    if (typeof atob === 'function') {
+      const bin = atob(trimmed);
+      if (bin.length === 0) return null;
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 async function ensureTrackInit(ctx: SegmentPumpContext): Promise<boolean> {
   if (ctx.isInitSent()) return true;
-  const initUrl = ctx.resolveUrl(ctx.track.init_url);
-  const cached = ctx.store.getCachedInit(initUrl);
-  if (cached) {
+  const hasInitUrl = Boolean(ctx.track.init_url);
+  const initUrl = hasInitUrl ? ctx.resolveUrl(ctx.track.init_url) : '';
+  if (initUrl) {
+    const cached = ctx.store.getCachedInit(initUrl);
+    if (cached) {
+      ctx.markInitSent();
+      ctx.enqueueAppend(cached, true);
+      return true;
+    }
+  }
+
+  const inlined = decodeBase64InitMp4(ctx.track.init_mp4_b64);
+  if (inlined) {
+    if (initUrl) {
+      ctx.store.setCachedInit(initUrl, inlined);
+    }
     ctx.markInitSent();
-    ctx.enqueueAppend(cached, true);
+    ctx.enqueueAppend(inlined, true);
     return true;
+  }
+
+  if (!initUrl) {
+    ctx.onFatalError('Missing CMAF init URL and init_mp4_b64', { deterministic: true });
+    return false;
   }
 
   const { controller: initAc, detach } = createLinkedAbortController(ctx.signal);

@@ -120,6 +120,7 @@ var (
 	_ SegmentOpener        = (*RingStore)(nil)
 	_ SegmentComputeOpener = (*RingStore)(nil)
 	_ ArenaPutter          = (*RingStore)(nil)
+	_ SharedArenaStore     = (*RingStore)(nil)
 )
 
 type ringEntry struct {
@@ -276,8 +277,9 @@ type RingStore struct {
 	maxSpillEntries    int
 	maxSpillQueueBytes int64
 
-	managedArena *managedArenaPool // non-nil on Linux when memfd_create is available
-	shards       [ringShardCount]ringShard
+	managedArena  *managedArenaPool      // non-nil on Linux when memfd_create is available
+	sharedWriters *sharedArenaWriterPool // rotating shared ArenaFiles for variable-size zero-copy producers
+	shards        [ringShardCount]ringShard
 
 	touchSeq atomic.Uint64
 	_        [cacheLinePad]byte
@@ -367,6 +369,7 @@ func NewRingStoreWithConfig(cfg Config) (*RingStore, error) {
 		maxSpillEntries:    maxSpillEntries,
 		maxSpillQueueBytes: maxSpillQueueBytes,
 		managedArena:       managed,
+		sharedWriters:      newSharedArenaWriterPool(maxBytes),
 		prefixDeletes:      newPrefixDeleteTracker(defaultPrefixDeleteEntries, defaultPrefixDeleteRetention),
 		spillLRU:           list.New(),
 		spillIdleCh:        idleCh,
@@ -529,6 +532,7 @@ func (s *RingStore) Close() error {
 
 		releaseArenaSlices(releaseSlices)
 		s.managedArena.close()
+		s.sharedWriters.close()
 		removeFiles(removePaths)
 	})
 	return nil
@@ -832,6 +836,52 @@ func (s *Stack) Close(_ context.Context) error {
 		return nil
 	}
 	return s.RingStore.Close()
+}
+
+// AcquireSharedArena checks out an exclusive write lease into RingStore's
+// rotating shared ArenaFile pool so variable-size zero-copy producers (such as
+// Tier-1 remux) share a handful of large memfd/temp ArenaFiles instead of
+// creating one FD per cached segment.
+func (s *RingStore) AcquireSharedArena() (*SharedArenaLease, error) {
+	if s == nil || s.closed.Load() || s.sharedWriters == nil {
+		return nil, os.ErrClosed
+	}
+	w, err := s.sharedWriters.acquire()
+	if err != nil {
+		return nil, err
+	}
+	return &SharedArenaLease{
+		store:       s,
+		pool:        s.sharedWriters,
+		writer:      w,
+		startOffset: w.offset,
+	}, nil
+}
+
+// putManagedArenaSlice inserts an already-populated page-aligned arenaSlice
+// into RingStore, acquiring a cache-owned reference on sl.arena. Returns true
+// iff the entry was stored in the cache.
+func (s *RingStore) putManagedArenaSlice(key SegmentKey, sl *arenaSlice) bool {
+	if s == nil || sl == nil || sl.arena == nil || sl.offset < 0 || sl.length <= 0 {
+		return false
+	}
+	if s.closed.Load() {
+		return false
+	}
+	gen := s.genSeq.Add(1)
+	if sl.length > s.maxBytes || sl.length > maxSegmentBytes {
+		s.removeExistingForOversized(key, gen)
+		return false
+	}
+	if !sl.arena.Acquire() {
+		return false
+	}
+	if err := s.putPayloadGen(key, nil, sl, sl.length, gen); err != nil {
+		return false
+	}
+	// If putPayloadGen dropped the slice (closed/prefix-deleted/stale gen),
+	// sl.evicted will already have been set to true via sl.releaseEntry(true).
+	return !sl.evicted.Load()
 }
 
 // PutArenaSegment registers a zero-copy byte range [offset, offset+length)

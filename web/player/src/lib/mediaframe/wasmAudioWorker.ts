@@ -61,7 +61,17 @@ export interface GobyAudioWasmModule {
     maxChannels: number,
     targetSampleRate: number,
   ): number;
+  _goby_audio_pcm_stream_reset?(
+    ctx: number,
+    codecId: number,
+    maxChannels: number,
+    targetSampleRate: number,
+    resetState: number,
+  ): number;
+  _goby_audio_feed_gbra_pcm_chunk?(ctx: number, chunkPtr: number, chunkLen: number): number;
+  _goby_audio_pcm_stream_flush?(ctx: number, flushEof: number): number;
   _goby_audio_pcm_ptr?(ctx: number): number;
+  _goby_audio_pcm_channel_ptr?(ctx: number, channel: number): number;
   _goby_audio_pcm_frames?(ctx: number): number;
   _goby_audio_pcm_channels?(ctx: number): number;
   _goby_audio_pcm_sample_rate?(ctx: number): number;
@@ -100,6 +110,29 @@ export type WasmAudioWorkerRequest =
       readonly reset?: boolean;
       readonly wasmModuleUrl?: string;
       readonly wasmBinaryUrl?: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'pcm-stream-begin';
+      readonly epoch?: number;
+      readonly codecId: number;
+      readonly maxChannels: number;
+      readonly targetSampleRate: number;
+      readonly reset?: boolean;
+      readonly wasmModuleUrl?: string;
+      readonly wasmBinaryUrl?: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'pcm-stream-feed';
+      readonly epoch?: number;
+      readonly chunk: ArrayBuffer;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'pcm-stream-flush';
+      readonly epoch?: number;
+      readonly flushEof: boolean;
     }
   | {
       readonly id: number;
@@ -150,6 +183,7 @@ export type WasmAudioWorkerResponse =
       readonly pcm?: WasmAudioPcmPayload;
       readonly supportsStreaming?: boolean;
       readonly directPcmSupported?: boolean;
+      readonly streamingPcmSupported?: boolean;
     }
   | {
       readonly id: number;
@@ -166,6 +200,15 @@ interface FallbackStreamState {
   totalBytes: number;
 }
 
+interface FallbackPcmStreamState {
+  readonly codecId: number;
+  readonly maxChannels: number;
+  readonly targetSampleRate: number;
+  readonly reset: boolean;
+  readonly chunks: Uint8Array[];
+  totalBytes: number;
+}
+
 const DEFAULT_STREAM_EMIT_FRAMES = 16; // ~384ms at 48kHz (1152 samples/frame)
 
 let modPromise: Promise<GobyAudioWasmModule> | null = null;
@@ -177,6 +220,8 @@ let latestEpoch = 0;
 let serialQueue: Promise<void> = Promise.resolve();
 let nativeStreamActive = false;
 let fallbackStream: FallbackStreamState | null = null;
+let nativePcmStreamActive = false;
+let fallbackPcmStream: FallbackPcmStreamState | null = null;
 
 function hasNativeStreaming(mod: GobyAudioWasmModule): boolean {
   return (
@@ -195,6 +240,57 @@ function hasDirectPcm(mod: GobyAudioWasmModule): boolean {
     typeof mod._goby_audio_pcm_sample_rate === 'function' &&
     typeof mod._goby_audio_pcm_first_pts_ms === 'function'
   );
+}
+
+function hasStreamingPcm(mod: GobyAudioWasmModule): boolean {
+  return (
+    hasDirectPcm(mod) &&
+    typeof mod._goby_audio_pcm_stream_reset === 'function' &&
+    typeof mod._goby_audio_feed_gbra_pcm_chunk === 'function' &&
+    typeof mod._goby_audio_pcm_stream_flush === 'function'
+  );
+}
+
+function extractPcmOutput(
+  mod: GobyAudioWasmModule,
+  id: number,
+  extra?: { readonly directPcmSupported?: boolean; readonly streamingPcmSupported?: boolean },
+): { resp: WasmAudioWorkerResponse; transfer: Transferable[] } {
+  const frames = mod._goby_audio_pcm_frames!(audioCtxPtr);
+  const numChannels = mod._goby_audio_pcm_channels!(audioCtxPtr);
+  const sampleRate = mod._goby_audio_pcm_sample_rate!(audioCtxPtr);
+  const firstPtsMs = mod._goby_audio_pcm_first_pts_ms!(audioCtxPtr);
+  const pcmPtr = mod._goby_audio_pcm_ptr!(audioCtxPtr);
+
+  const channels: Float32Array[] = [];
+  const transfer: Transferable[] = [];
+  if (frames > 0 && numChannels > 0 && pcmPtr) {
+    const heapF32 = mod.HEAPF32 ?? new Float32Array(mod.HEAPU8.buffer);
+    const hasChannelPtr = typeof mod._goby_audio_pcm_channel_ptr === 'function';
+    const baseFloatIdx = pcmPtr >>> 2;
+    for (let c = 0; c < numChannels; c += 1) {
+      const chPtr = hasChannelPtr ? mod._goby_audio_pcm_channel_ptr!(audioCtxPtr, c) : 0;
+      const start = chPtr ? chPtr >>> 2 : baseFloatIdx + c * frames;
+      const plane = heapF32.slice(start, start + frames);
+      channels.push(plane);
+      transfer.push(plane.buffer as ArrayBuffer);
+    }
+  }
+
+  return {
+    resp: {
+      id,
+      ok: true,
+      ...extra,
+      pcm: {
+        channels,
+        frames,
+        sampleRate,
+        firstPtsMs,
+      },
+    },
+    transfer,
+  };
 }
 
 function ensureScratchBuffer(mod: GobyAudioWasmModule, neededBytes: number): number {
@@ -295,6 +391,7 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
         ok: true,
         supportsStreaming: hasNativeStreaming(mod),
         directPcmSupported: hasDirectPcm(mod),
+        streamingPcmSupported: hasStreamingPcm(mod),
       },
       transfer: [],
     }));
@@ -302,6 +399,8 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
   if (req.kind === 'reset') {
     nativeStreamActive = false;
     fallbackStream = null;
+    nativePcmStreamActive = false;
+    fallbackPcmStream = null;
     if (modInstance && audioCtxPtr) {
       modInstance._goby_audio_reset(audioCtxPtr);
     }
@@ -310,6 +409,8 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
   if (req.kind === 'destroy') {
     nativeStreamActive = false;
     fallbackStream = null;
+    nativePcmStreamActive = false;
+    fallbackPcmStream = null;
     if (modInstance) {
       if (scratchPtr) {
         modInstance._free(scratchPtr);
@@ -360,39 +461,156 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
         throw new Error(`WASM audio direct PCM decode failed (code ${rc})`);
       }
 
-      const frames = mod._goby_audio_pcm_frames!(audioCtxPtr);
-      const numChannels = mod._goby_audio_pcm_channels!(audioCtxPtr);
-      const sampleRate = mod._goby_audio_pcm_sample_rate!(audioCtxPtr);
-      const firstPtsMs = mod._goby_audio_pcm_first_pts_ms!(audioCtxPtr);
-      const pcmPtr = mod._goby_audio_pcm_ptr!(audioCtxPtr);
+      return extractPcmOutput(mod, req.id, {
+        directPcmSupported: true,
+        streamingPcmSupported: hasStreamingPcm(mod),
+      });
+    })();
+  }
 
-      const channels: Float32Array[] = [];
-      const transfer: Transferable[] = [];
-      if (frames > 0 && numChannels > 0 && pcmPtr) {
-        const heapF32 = mod.HEAPF32 ?? new Float32Array(mod.HEAPU8.buffer);
-        const baseFloatIdx = pcmPtr >>> 2;
-        for (let c = 0; c < numChannels; c += 1) {
-          const start = baseFloatIdx + c * frames;
-          const plane = heapF32.slice(start, start + frames);
-          channels.push(plane);
-          transfer.push(plane.buffer as ArrayBuffer);
+  if (req.kind === 'pcm-stream-begin') {
+    return (async () => {
+      const mod = await ensureModule(
+        req.wasmModuleUrl ?? defaultWasmModuleUrl,
+        req.wasmBinaryUrl ?? (req.wasmModuleUrl ? undefined : defaultWasmBinaryUrl),
+      );
+      if (req.epoch !== undefined && req.epoch < latestEpoch) {
+        return { resp: { id: req.id, ok: true }, transfer: [] };
+      }
+      if (!hasDirectPcm(mod)) {
+        throw new Error('WASM audio module does not export direct PCM decode');
+      }
+      nativePcmStreamActive = false;
+      fallbackPcmStream = null;
+
+      if (hasStreamingPcm(mod)) {
+        const rc = mod._goby_audio_pcm_stream_reset!(
+          audioCtxPtr,
+          req.codecId,
+          req.maxChannels,
+          req.targetSampleRate,
+          req.reset ? 1 : 0,
+        );
+        if (rc < 0) {
+          throw new Error(`WASM audio PCM stream begin failed (code ${rc})`);
         }
+        nativePcmStreamActive = true;
+        return {
+          resp: {
+            id: req.id,
+            ok: true,
+            directPcmSupported: true,
+            streamingPcmSupported: true,
+          },
+          transfer: [],
+        };
       }
 
+      fallbackPcmStream = {
+        codecId: req.codecId,
+        maxChannels: req.maxChannels,
+        targetSampleRate: req.targetSampleRate,
+        reset: Boolean(req.reset),
+        chunks: [],
+        totalBytes: 0,
+      };
       return {
         resp: {
           id: req.id,
           ok: true,
           directPcmSupported: true,
-          pcm: {
-            channels,
-            frames,
-            sampleRate,
-            firstPtsMs,
-          },
+          streamingPcmSupported: false,
         },
-        transfer,
+        transfer: [],
       };
+    })();
+  }
+
+  if (req.kind === 'pcm-stream-feed') {
+    return (async () => {
+      const mod = modInstance;
+      if (!mod || !audioCtxPtr) {
+        throw new Error('WASM audio PCM stream fed before pcm-stream-begin');
+      }
+      const chunk = new Uint8Array(req.chunk);
+      if (nativePcmStreamActive && hasStreamingPcm(mod)) {
+        const inPtr = chunk.byteLength > 0 ? ensureScratchBuffer(mod, chunk.byteLength) : 0;
+        if (chunk.byteLength > 0) {
+          mod.HEAPU8.set(chunk, inPtr);
+        }
+        const outFrames = mod._goby_audio_feed_gbra_pcm_chunk!(
+          audioCtxPtr,
+          inPtr,
+          chunk.byteLength,
+        );
+        if (outFrames < 0) {
+          nativePcmStreamActive = false;
+          throw new Error(`WASM audio PCM stream feed failed (code ${outFrames})`);
+        }
+        if (outFrames === 0) {
+          return { resp: { id: req.id, ok: true }, transfer: [] };
+        }
+        return extractPcmOutput(mod, req.id);
+      }
+
+      if (!fallbackPcmStream) {
+        throw new Error('WASM audio PCM stream is not active');
+      }
+      if (chunk.byteLength > 0) {
+        fallbackPcmStream.chunks.push(chunk);
+        fallbackPcmStream.totalBytes += chunk.byteLength;
+      }
+      return { resp: { id: req.id, ok: true }, transfer: [] };
+    })();
+  }
+
+  if (req.kind === 'pcm-stream-flush') {
+    return (async () => {
+      const mod = modInstance;
+      if (!mod || !audioCtxPtr) {
+        return { resp: { id: req.id, ok: true }, transfer: [] };
+      }
+      if (nativePcmStreamActive && hasStreamingPcm(mod)) {
+        nativePcmStreamActive = false;
+        const outFrames = mod._goby_audio_pcm_stream_flush!(
+          audioCtxPtr,
+          req.flushEof ? 1 : 0,
+        );
+        if (outFrames < 0) {
+          throw new Error(`WASM audio PCM stream flush failed (code ${outFrames})`);
+        }
+        if (outFrames === 0) {
+          return { resp: { id: req.id, ok: true }, transfer: [] };
+        }
+        return extractPcmOutput(mod, req.id);
+      }
+
+      const fb = fallbackPcmStream;
+      fallbackPcmStream = null;
+      if (!fb || fb.totalBytes === 0) {
+        return { resp: { id: req.id, ok: true }, transfer: [] };
+      }
+      if (fb.reset) {
+        mod._goby_audio_reset(audioCtxPtr);
+      }
+      const inPtr = ensureScratchBuffer(mod, fb.totalBytes);
+      let off = 0;
+      for (const c of fb.chunks) {
+        mod.HEAPU8.set(c, inPtr + off);
+        off += c.byteLength;
+      }
+      const rc = mod._goby_audio_decode_gbra_pcm!(
+        audioCtxPtr,
+        inPtr,
+        fb.totalBytes,
+        fb.codecId,
+        fb.maxChannels,
+        fb.targetSampleRate,
+      );
+      if (rc < 0) {
+        throw new Error(`WASM audio direct PCM decode failed (code ${rc})`);
+      }
+      return extractPcmOutput(mod, req.id);
     })();
   }
 

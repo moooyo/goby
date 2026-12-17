@@ -4,6 +4,7 @@
 use std::ffi::{c_char, c_int, CStr};
 use std::fs::File;
 use std::io::{self, IoSlice, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::ptr;
 use std::sync::Arc;
 
@@ -47,6 +48,7 @@ use crate::sub_format::{
 
 const MAX_SUBTITLE_OUTPUT_BYTES: usize = 32 << 20;
 const PGS_WINDOW_LOOKBACK_MS: i64 = 5_000;
+const BUILD_INDEX_ARENA_THRESHOLD_BYTES: usize = 512 * 1024;
 
 /// Borrowed or locally opened seekable regular file for pure-Rust `pread` demuxing.
 /// Borrowing `&File` from `Option<JobInput>` preserves `in_source` untouched if we
@@ -588,9 +590,66 @@ unsafe fn find_stream_by_index(
 // Job 1: build_index
 // ---------------------------------------------------------------------------
 
+fn encode_build_index_output(
+    out: &BuildIndexResult,
+    arena_file: Option<File>,
+) -> (JobResult, Option<serde_json::Value>) {
+    encode_build_index_output_with_threshold(out, arena_file, BUILD_INDEX_ARENA_THRESHOLD_BYTES)
+}
+
+fn encode_build_index_output_with_threshold(
+    out: &BuildIndexResult,
+    arena_file: Option<File>,
+    threshold_bytes: usize,
+) -> (JobResult, Option<serde_json::Value>) {
+    if let Some(af) = arena_file {
+        let json_bytes = match serde_json::to_vec(out) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    JobResult::error(
+                        "serialize_failed",
+                        true,
+                        format!("failed to serialize build_index result: {}", e),
+                    ),
+                    None,
+                );
+            }
+        };
+        if json_bytes.len() > threshold_bytes {
+            if let Err(e) = af.write_all_at(&json_bytes, 0) {
+                return (
+                    JobResult::error(
+                        "io_error",
+                        false,
+                        format!("build_index write to arena_file failed: {}", e),
+                    ),
+                    None,
+                );
+            }
+            return (
+                JobResult::success(0),
+                Some(serde_json::json!({ "arena_bytes": json_bytes.len() })),
+            );
+        }
+    }
+    match serde_json::to_value(out) {
+        Ok(val) => (JobResult::success(0), Some(val)),
+        Err(e) => (
+            JobResult::error(
+                "serialize_failed",
+                true,
+                format!("failed to serialize build_index result: {}", e),
+            ),
+            None,
+        ),
+    }
+}
+
 pub fn run_build_index(
     spec: &BuildIndexSpec,
     in_source: Option<JobInput>,
+    arena_file: Option<File>,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
     if cancel.is_canceled_or_shutdown() {
@@ -604,26 +663,17 @@ pub fn run_build_index(
                 CachedContainer::Unsupported => None,
             };
             if let Some(out) = fast_out {
-                return match serde_json::to_value(&out) {
-                    Ok(val) => (JobResult::success(0), Some(val)),
-                    Err(e) => (
-                        JobResult::error(
-                            "serialize_failed",
-                            true,
-                            format!("failed to serialize build_index result: {}", e),
-                        ),
-                        None,
-                    ),
-                };
+                return encode_build_index_output(&out, arena_file);
             }
         }
     }
-    run_build_index_ffmpeg(spec, in_source, cancel)
+    run_build_index_ffmpeg(spec, in_source, arena_file, cancel)
 }
 
 fn run_build_index_ffmpeg(
     spec: &BuildIndexSpec,
     in_source: Option<JobInput>,
+    arena_file: Option<File>,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
     let mut input = match AvFormatInput::open(
@@ -1026,17 +1076,7 @@ fn run_build_index_ffmpeg(
         segments,
     };
 
-    match serde_json::to_value(&out) {
-        Ok(val) => (JobResult::success(0), Some(val)),
-        Err(e) => (
-            JobResult::error(
-                "serialize_failed",
-                true,
-                format!("failed to serialize build_index result: {}", e),
-            ),
-            None,
-        ),
-    }
+    encode_build_index_output(&out, arena_file)
 }
 
 // ---------------------------------------------------------------------------
@@ -2299,6 +2339,7 @@ mod tests {
                 ..Default::default()
             },
             None,
+            None,
             &cancel,
         );
         assert!(idx_res.ok, "build_index failed: {:?}", idx_res);
@@ -2553,8 +2594,8 @@ mod tests {
                 grid_ms: 2_000,
                 ..Default::default()
             };
-            let (pure_r, pure_v) = run_build_index(&idx_spec, None, &cancel);
-            let (ff_r, ff_v) = run_build_index_ffmpeg(&idx_spec, None, &cancel);
+            let (pure_r, pure_v) = run_build_index(&idx_spec, None, None, &cancel);
+            let (ff_r, ff_v) = run_build_index_ffmpeg(&idx_spec, None, None, &cancel);
             assert!(pure_r.ok && ff_r.ok, "build_index failed for {}", ext);
             let pure_idx: BuildIndexResult = serde_json::from_value(pure_v.unwrap()).unwrap();
             let ff_idx: BuildIndexResult = serde_json::from_value(ff_v.unwrap()).unwrap();
@@ -2709,5 +2750,72 @@ mod tests {
 
             let _ = std::fs::remove_file(&media_path);
         }
+    }
+
+    #[test]
+    fn build_index_output_spills_to_arena_when_exceeding_threshold() {
+        let mut out = BuildIndexResult {
+            container: "mkv".to_string(),
+            duration_ms: 14_400_000,
+            origin_ms: 0,
+            grid_ms: 4_000,
+            video_stream_index: 0,
+            video_track: None,
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            keyframes: Vec::new(),
+            segments: Vec::new(),
+        };
+        for i in 0..200i32 {
+            out.keyframes.push(IndexKeyframe {
+                sample_index: i * 96,
+                pts: (i as i64) * 360_000,
+                dts: (i as i64) * 360_000,
+                time_ms: (i as i64) * 4_000,
+                offset: (i as i64) * 1_048_576,
+            });
+        }
+
+        // 1. Small relative to default 512 KiB threshold -> stays inline even with arena_file.
+        let inline_path = temp_test_path("idx-inline-arena", "bin");
+        let inline_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&inline_path)
+            .unwrap();
+        let (res_inline, val_inline) = encode_build_index_output(&out, Some(inline_f));
+        assert!(res_inline.ok);
+        let inline_val = val_inline.expect("inline value");
+        assert!(inline_val.get("arena_bytes").is_none());
+        let decoded_inline: BuildIndexResult = serde_json::from_value(inline_val).unwrap();
+        assert_eq!(decoded_inline.keyframes.len(), 200);
+        let _ = std::fs::remove_file(&inline_path);
+
+        // 2. Exceeds threshold -> writes full JSON to arena_file at offset 0 and returns {"arena_bytes": N}.
+        let spill_path = temp_test_path("idx-spill-arena", "bin");
+        let spill_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&spill_path)
+            .unwrap();
+        let (res_spill, val_spill) =
+            encode_build_index_output_with_threshold(&out, Some(spill_f), 1024);
+        assert!(res_spill.ok);
+        let spill_val = val_spill.expect("arena descriptor value");
+        let arena_bytes = spill_val
+            .get("arena_bytes")
+            .and_then(|v| v.as_u64())
+            .expect("arena_bytes field") as usize;
+        assert!(arena_bytes > 1024);
+        let raw_arena = std::fs::read(&spill_path).unwrap();
+        assert_eq!(raw_arena.len(), arena_bytes);
+        let decoded_arena: BuildIndexResult = serde_json::from_slice(&raw_arena).unwrap();
+        assert_eq!(decoded_arena.container, "mkv");
+        assert_eq!(decoded_arena.keyframes.len(), 200);
+        let _ = std::fs::remove_file(&spill_path);
     }
 }

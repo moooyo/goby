@@ -77,10 +77,11 @@ export function usePlayerTransport({
   useEffect(() => {
     return () => {
       restoreDocPip();
+      controller.setNightMode(false);
       audioEnhancerRef.current?.destroy();
       audioEnhancerRef.current = null;
     };
-  }, [restoreDocPip]);
+  }, [restoreDocPip, controller]);
 
   // Synchronize fullscreen state across standard Fullscreen API and iOS Safari video fullscreen.
   useEffect(() => {
@@ -328,15 +329,17 @@ export function usePlayerTransport({
     }
     const ok = audioEnhancerRef.current.apply(videoRef.current, next);
     if (!ok && next === 'night') {
+      controller.setNightMode(false);
       nightAudioModeRef.current = 'off';
       setNightAudioMode('off');
       onNotify('Night Audio is unavailable in this browser.');
       return;
     }
+    controller.setNightMode(next === 'night');
     nightAudioModeRef.current = next;
     setNightAudioMode(next);
     flashHud(next === 'night' ? 'Night Audio: On' : 'Night Audio: Off', 'audio');
-  }, [videoRef, flashHud, onNotify]);
+  }, [videoRef, controller, flashHud, onNotify]);
 
   const cycleVideoFit = useCallback(() => {
     const next = nextVideoFitMode(videoFitRef.current);

@@ -5,7 +5,9 @@ use goby_helper_wire::{JobResult, JobStartPayload};
 use goby_libav::{av_err_string, av_nopts, ffi, AvBufferRef, AvFrame, SwsScaler};
 use goby_sub_render::AssOverlayRenderer;
 
-use crate::hw_device::{hw_pix_fmt_for_device_type, PersistentHwState};
+use crate::hw_device::{
+    hw_pix_fmt_for_device_type, parse_hw_backend_type, PersistentHwState,
+};
 use crate::session::{CachedCpuVideoState, HdrTonemapLuts};
 
 use super::bitmap_sub::BitmapCue;
@@ -235,18 +237,22 @@ impl CpuVideoPipeline {
         };
 
         // VideoToolbox accepts software NV12/P010LE frames directly without a
-        // pre-allocated AVHWFramesContext; VAAPI/CUDA/QSV HW encoders require one.
+        // pre-allocated AVHWFramesContext; VAAPI/CUDA/QSV/Vulkan HW encoders require one.
+        let enc_hw_type = parse_hw_backend_type(&job.encode_backend);
         let needs_hw_upload_pool =
-            use_hw_encode && hw.hw_device_type != ffi::AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+            use_hw_encode && enc_hw_type != ffi::AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
         let (enc_pix_fmt, hw_upload_frames) = if needs_hw_upload_pool {
-            let Some(ref dev_ctx) = hw.hw_device_ctx else {
+            let Some(dev_ctx) = hw.encode_device_ref_for_backend(&job.encode_backend) else {
                 return Err(JobResult::error(
                     "video_enc_init_failed",
                     true,
-                    "HW encode requested without active hw_device_ctx",
+                    format!(
+                        "HW encode '{}' requested without matching device context",
+                        job.encode_backend
+                    ),
                 ));
             };
-            let hw_fmt = hw_pix_fmt_for_device_type(hw.hw_device_type);
+            let hw_fmt = hw_pix_fmt_for_device_type(enc_hw_type);
             let pool = create_hw_frames_pool(dev_ctx.as_ptr(), hw_fmt, sw_out_fmt, out_w, out_h, 32)
                 .map_err(|err| JobResult::error("video_enc_init_failed", true, err))?;
             (hw_fmt, Some(pool))
@@ -329,7 +335,7 @@ impl CpuVideoPipeline {
     pub(super) fn matches_warm(
         cached: &CachedCpuVideoState,
         job: &JobStartPayload,
-        hw: &PersistentHwState,
+        _hw: &PersistentHwState,
         out_w: i32,
         out_h: i32,
         sw_out_fmt: ffi::AVPixelFormat,
@@ -339,10 +345,11 @@ impl CpuVideoPipeline {
     ) -> bool {
         let hdr_tonemap = is_hdr_source(&job.source_hdr) && !preserve_hdr;
         let is_hlg = is_hlg_source(&job.source_hdr);
+        let enc_hw_type = parse_hw_backend_type(&job.encode_backend);
         let needs_hw_upload_pool =
-            use_hw_encode && hw.hw_device_type != ffi::AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+            use_hw_encode && enc_hw_type != ffi::AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
         let expected_enc_pix_fmt = if needs_hw_upload_pool {
-            hw_pix_fmt_for_device_type(hw.hw_device_type)
+            hw_pix_fmt_for_device_type(enc_hw_type)
         } else {
             sw_out_fmt
         };
