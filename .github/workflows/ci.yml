@@ -100,6 +100,7 @@ jobs:
           CGO_ENABLED: "0"
           GOBY_PG17_TEST_URL: postgres://goby:goby-ci-password@postgres:5432/goby_test?sslmode=disable
           GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-video-worker
+          GOBY_CPU_WORKER_BIN: /usr/local/bin/goby-cpu-worker
           GOBY_RUN_GRID_COST: "1"
           GOBY_GRID_SIZE: "10000"
           GOBY_GRID_SHUFFLE: "1"
@@ -108,35 +109,60 @@ jobs:
           GOBY_RUN_DIRECT_SCALING: "1"
           GOBY_DIRECT_VIEWERS: "64"
         run: |
-          set -o pipefail
-          export GOBY_MIXED_MP4="$(mktemp --suffix=.mp4)"
-          export GOBY_DIRECT_MP4="$(mktemp --suffix=.mp4)"
-          trap 'rm -f -- "$GOBY_MIXED_MP4" "$GOBY_DIRECT_MP4"' EXIT
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          export GOBY_MIXED_MP4="$work/mixed.mp4"
+          export GOBY_DIRECT_MP4="$work/direct.mp4"
+
+          verify() {
+            local package="$1" test pattern tags=''
+            shift
+            if [[ "$package" == ./tests/e2e ]]; then
+              tags=e2e
+            fi
+            printf -v pattern '%s|' "$@"
+            go test -mod=readonly -tags "$tags" -v -count=1 -timeout 8m \
+              -run "^(${pattern%|})$" "$package" | tee "$work/suite.log"
+            if grep -Fq -- '--- SKIP:' "$work/suite.log"; then
+              printf 'Required test skipped in %s\n' "$package" >&2
+              return 1
+            fi
+            for test; do
+              if ! grep -Fq -- "--- PASS: $test (" "$work/suite.log"; then
+                printf 'Required test did not pass: %s %s\n' "$package" "$test" >&2
+                return 1
+              fi
+            done
+          }
+
+          verify_catalog_and_playstate() {
+            verify ./internal/core/catalog \
+              TestPG17CoreBoundaries TestPG17Population TestPG17ScopedHomeRefresh TestPG17DeliveryPointAndBatchParity
+            verify ./internal/core/playstate TestPG17PlaystateRetentionAndRestartResume
+          }
           ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=640x360:rate=24:duration=96 \
             -f lavfi -i sine=frequency=440:sample_rate=48000:duration=96 -c:v mpeg4 -b:v 1800k \
             -threads 2 -g 48 -c:a aac -movflags +faststart "$GOBY_MIXED_MP4"
           ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=480x270:rate=24:duration=5 \
             -f lavfi -i sine=frequency=440:sample_rate=48000:duration=5 -c:v mpeg4 -b:v 850k \
             -threads 2 -g 48 -c:a aac -movflags +faststart "$GOBY_DIRECT_MP4"
-          go test -mod=readonly -v -count=1 -timeout 8m \
-            -run '^(TestRustHDR10SubtitleBurnIn_EndToEnd|TestPG17DeliveryPointAndBatchParity|TestPG17SearchProjectionPageBoundaries|TestPG17TwoNodeE2EAndRealFFmpeg|TestPG17GridCost|TestPG17MixedDelivery|TestPG17DirectScaling|TestPG17CoreBoundaries|TestPG17Population|TestPG17PlaystateRetentionAndRestartResume|TestPG17ScopedHomeRefresh|TestPG17TantivySearchAndFacetParity|TestPG17SearchOutboxHardDeletesAndLibraryOps|TestPG17SingleInstanceCatalogWakeupSyncE2E|TestPG17TwoPhaseColdScanAndOnDemandRustProbe|TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles|TestRealRustHelperFontSubsetEndToEnd)$' \
-            ./cmd/goby | tee /tmp/pg17-helper-e2e.log
-          if grep -q -- '--- SKIP:' /tmp/pg17-helper-e2e.log; then
-            echo "Required PG17/helper E2E test skipped unexpectedly." >&2
-            exit 1
-          fi
-          test "$(grep -c '^--- PASS:' /tmp/pg17-helper-e2e.log)" -eq 17
-          grep -q 'Real FFmpeg Tier 2 Audio-Only CMAF verified:' /tmp/pg17-helper-e2e.log
-          grep -q 'Real FFmpeg Tier 3 4s-Grid CMAF verified:' /tmp/pg17-helper-e2e.log
-          go test -mod=readonly -v -count=1 -timeout 5m \
-            -run '^(TestPG17UnifiedBulkUpsertBatchAllShapes|TestPG17PartitionedIncrementalScanResumeAndDelta|TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration)$' \
-            ./internal/core/ingest | tee /tmp/pg17-ingest.log
-          test "$(grep -c '^--- PASS:' /tmp/pg17-ingest.log)" -eq 3
-          GOBY_PG17_TEST_URL="${GOBY_PG17_TEST_URL}&default_query_exec_mode=simple_protocol" \
-            go test -mod=readonly -v -count=1 -timeout 5m \
-            -run '^(TestPG17Wave0Hardening|TestPG17CoreBoundaries|TestPG17Population|TestPG17PlaystateRetentionAndRestartResume|TestPG17ScopedHomeRefresh|TestPG17DeliveryPointAndBatchParity)$' \
-            ./cmd/goby | tee /tmp/pg17-simple.log
-          test "$(grep -c '^--- PASS:' /tmp/pg17-simple.log)" -eq 6
+          verify ./cmd/goby TestPG17TwoNodeE2EAndRealFFmpeg TestPG17MixedDelivery \
+            TestPG17DirectScaling TestPG17TwoPhaseColdScanAndOnDemandRustProbe
+          grep -q 'Real FFmpeg Tier 2 Audio-Only CMAF verified:' "$work/suite.log"
+          grep -q 'Real FFmpeg Tier 3 4s-Grid CMAF verified:' "$work/suite.log"
+          verify ./tests/e2e TestRustHDR10SubtitleBurnIn_EndToEnd TestPG17SearchProjectionPageBoundaries \
+            TestPG17TantivySearchAndFacetParity TestPG17SearchOutboxHardDeletesAndLibraryOps \
+            TestPG17SingleInstanceCatalogWakeupSyncE2E TestWave1RealFFmpegMKVRustRemuxRawAudioAndSubtitles \
+            TestRealRustHelperFontSubsetEndToEnd
+          verify ./internal/compat/emby TestPG17GridCost
+          verify_catalog_and_playstate
+          verify ./internal/core/ingest TestPG17UnifiedBulkUpsertBatchAllShapes \
+            TestPG17PartitionedIncrementalScanResumeAndDelta TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration
+
+          export GOBY_PG17_TEST_URL="${GOBY_PG17_TEST_URL}&default_query_exec_mode=simple_protocol"
+          verify ./tests/e2e TestPG17Wave0Hardening
+          verify_catalog_and_playstate
 
   web-frontends:
     runs-on: ubuntu-latest

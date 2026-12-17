@@ -56,7 +56,7 @@ func TestWave1RealFFmpegMKVRustRemuxRawAudioAndSubtitles(t *testing.T) {
 		t.Skip("no supported CMAF video encoder (libx264/libsvtav1/libaom-av1) available in ffmpeg")
 	}
 
-	mkvPath := filepath.Join(dir, "sample_pcm_sub.mkv")
+	mkvPath := filepath.Join(dir, "sample_truehd_sub.mkv")
 	args := []string{
 		"-y", "-hide_banner", "-loglevel", "error",
 		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=8",
@@ -67,7 +67,7 @@ func TestWave1RealFFmpegMKVRustRemuxRawAudioAndSubtitles(t *testing.T) {
 	}
 	args = append(args, extraEncArgs...)
 	args = append(args,
-		"-c:a", "pcm_s16le",
+		"-c:a", "truehd", "-strict", "-2", "-ac", "2",
 		"-c:s", "srt",
 		"-metadata:s:s:0", "language=eng",
 		mkvPath,
@@ -88,7 +88,7 @@ func TestWave1RealFFmpegMKVRustRemuxRawAudioAndSubtitles(t *testing.T) {
 		t.Fatalf("BuildIndex: %v", err)
 	}
 	if len(idx.AudioTracks) != 1 || idx.AudioTracks[0].CMAFMuxable {
-		t.Fatalf("expected 1 non-CMAF PCM audio track, got %+v", idx.AudioTracks)
+		t.Fatalf("expected 1 non-CMAF TrueHD audio track, got %+v", idx.AudioTracks)
 	}
 	if len(idx.SubtitleTracks) != 1 {
 		t.Fatalf("expected 1 embedded subtitle track, got %+v", idx.SubtitleTracks)
@@ -113,8 +113,8 @@ func TestWave1RealFFmpegMKVRustRemuxRawAudioAndSubtitles(t *testing.T) {
 		t.Fatalf("arena.ReadRange: %v", err)
 	}
 	parsedGBRA, err := cmaf.UnmarshalRawAudioSegment(gbraBytes)
-	if err != nil || parsedGBRA.CodecID != cmaf.RawAudioCodecPCM || len(parsedGBRA.Packets) == 0 {
-		t.Fatalf("unexpected GBRA PCM output: err=%v parsed=%+v", err, parsedGBRA)
+	if err != nil || parsedGBRA.CodecID != cmaf.RawAudioCodecTrueHD || len(parsedGBRA.Packets) == 0 {
+		t.Fatalf("unexpected GBRA TrueHD output: err=%v parsed=%+v", err, parsedGBRA)
 	}
 
 	// Extract embedded SRT subtitles on the fly via RustRemuxEngine.

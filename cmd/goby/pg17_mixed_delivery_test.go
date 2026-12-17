@@ -20,13 +20,14 @@ import (
 	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/platform/search"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
-// Only run against an isolated cluster: the public schema is reset. Use a
-// locally generated MPEG-4/AAC fixture, never a production media directory.
+// Use an isolated test database and a locally generated MPEG-4/AAC fixture,
+// never a production media directory.
 func TestPG17MixedDelivery(t *testing.T) {
 	if os.Getenv("GOBY_RUN_MIXED_DELIVERY") != "1" {
-		t.Skip("requires disposable PG17, local MP4 and Tantivy")
+		t.Skip("requires disposable PG17 and a generated MP4")
 	}
 	size, err := strconv.Atoi(os.Getenv("GOBY_MIXED_ITEMS"))
 	if err != nil || size < 10000 || size > 1000000 {
@@ -44,9 +45,7 @@ func TestPG17MixedDelivery(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "movie.mp4"), media, 0600); err != nil {
 		t.Fatal(err)
 	}
-	dsn := requirePG17TestURL(t)
-	db := resetCleanRoomDB(t, ctx, dsn)
-	defer db.Close()
+	db, dsn := testutil.OpenCleanRoomDBURL(t)
 	exec := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := db.Exec(ctx, sql, args...); err != nil {

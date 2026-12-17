@@ -21,9 +21,10 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/testutil"
 )
 
-// TestPG17DirectScaling resets a disposable cluster. Each viewer reads a
+// TestPG17DirectScaling uses an isolated database. Each viewer reads a
 // distinct local MP4. A trailing ISO BMFF free box identifies the file so
 // the first range also verifies routing, not just the returned byte count.
 func TestPG17DirectScaling(t *testing.T) {
@@ -41,9 +42,7 @@ func TestPG17DirectScaling(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	dsn := requirePG17TestURL(t)
-	db := resetCleanRoomDB(t, ctx, dsn)
-	defer db.Close()
+	db, dsn := testutil.OpenCleanRoomDBURL(t)
 	exec := func(q string, args ...any) {
 		t.Helper()
 		if _, err := db.Exec(ctx, q, args...); err != nil {

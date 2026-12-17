@@ -42,6 +42,8 @@ The [part resolver](../../internal/core/playback/parts.go) checks ordering, asse
 
 A finite video batch or in-place seek stops at the actual end of its final scheduled slot, not the next nominal grid tick, and cannot emit another segment ID. Standalone audio uses explicit source-time windows for batches that include a folded tail. AAC retains encoder priming: at 48 kHz, the FFmpeg AAC encoder can extend the packaged timeline by 1,024 samples (about 21.3 ms). Do not cut the last encoded packet to remove a delay introduced at the beginning of encoding; it can contain valid source samples.
 
+A track edit list (`edts/elst`) can skip initial priming in a continuous AAC track, but a shared init segment cannot describe a new encoder delay at each independently encoded batch. A roll sample group (`sgpd/sbgp`) describes the earlier access units needed for decoding, not the PCM samples to discard. Do not change packaging on the strength of a duration discrepancy alone. Validate pulse-to-frame alignment at the start, end, and batch seams, including a cold seek and a cached replay, in both MSE and native HLS before changing the init or fragment timing.
+
 Native MediaFrame and HLS share the rendition ladder, codec declarations for encoded video, and canonical per-track audio transcode profiles. HLS reconstructs the negotiated primary audio policy from the signed grant without keeping a session registry. It emits CMAF audio renditions but not Native's client-decoded GBRA audio. Native additionally applies the receiver's track capabilities; HLS uses indexed muxability to verify source-audio copy routes.
 
 ## The byte path
