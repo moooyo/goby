@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::Arc;
 
 use goby_helper_wire::{
@@ -1232,6 +1232,16 @@ impl ParsedMkv {
                             reader.seek_to(child_end);
                             continue;
                         }
+                        // Peek the Block child's leading TrackNumber VINT before reading the
+                        // BlockGroup payload so non-target tracks (e.g. 4K video frames during
+                        // audio remux) are skipped at zero copy!
+                        let group_start = reader.pos();
+                        let tn = peek_block_group_track_number(&mut reader, group_start, child_end)
+                            .map_err(|_| FastRemuxError::Fallback)?;
+                        if tn != Some(track.track_number) {
+                            reader.seek_to(child_end);
+                            continue;
+                        }
                         reader
                             .read_exact_into(csz as usize, &mut group_buf)
                             .map_err(|_| FastRemuxError::Fallback)?;
@@ -2208,6 +2218,66 @@ struct ParsedBlockGroup<'a> {
     is_keyframe: bool,
 }
 
+/// Peeks the `TrackNumber` VINT inside a `BlockGroup`'s `Block` (`0xA1`) child
+/// without reading the block payload into memory. Always leaves `reader` positioned
+/// at `group_start` so matching groups can be read intact while non-matching groups
+/// can be skipped directly to `group_end`.
+fn peek_block_group_track_number(
+    reader: &mut BufferedPread<'_>,
+    group_start: u64,
+    group_end: u64,
+) -> io::Result<Option<u64>> {
+    // Fast path: in nearly all Matroska files `ID_BLOCK` (0xA1) is the first child.
+    let avail = (group_end.saturating_sub(group_start) as usize).min(24);
+    if avail >= 3 {
+        let head = reader.peek(avail)?;
+        if let Some((cid, id_len)) = read_element_id(head) {
+            if cid == ID_BLOCK {
+                if let Some((Some(_bsz), sz_len)) = read_vint_size(&head[id_len..]) {
+                    let tn_off = id_len + sz_len;
+                    if tn_off < head.len() {
+                        return Ok(read_vint_uint(&head[tn_off..]).map(|(tn, _)| tn));
+                    }
+                }
+            }
+        }
+    }
+
+    // General path: scan small sibling metadata element headers (e.g. BlockDuration
+    // or ReferenceBlock) until `ID_BLOCK` is found without reading any payload.
+    reader.seek_to(group_start);
+    let mut found = None;
+    while reader.pos() < group_end {
+        let rem = (group_end - reader.pos()) as usize;
+        let peek_len = rem.min(24);
+        let slice = reader.peek(peek_len)?;
+        let Some((cid, id_len)) = read_element_id(slice) else {
+            break;
+        };
+        let Some((Some(csz), sz_len)) = read_vint_size(&slice[id_len..]) else {
+            break;
+        };
+        let hdr_len = id_len + sz_len;
+        if cid == ID_BLOCK {
+            if hdr_len < slice.len() {
+                found = read_vint_uint(&slice[hdr_len..]).map(|(tn, _)| tn);
+            } else if csz > 0 {
+                reader.skip(hdr_len as u64);
+                let blk_head = reader.peek((csz as usize).min(12))?;
+                found = read_vint_uint(blk_head).map(|(tn, _)| tn);
+            }
+            break;
+        }
+        let step = (hdr_len as u64).saturating_add(csz);
+        if step == 0 {
+            break;
+        }
+        reader.skip(step);
+    }
+    reader.seek_to(group_start);
+    Ok(found)
+}
+
 fn parse_block_group(body: &[u8]) -> Option<ParsedBlockGroup<'_>> {
     let mut block: Option<&[u8]> = None;
     let mut duration: Option<u64> = None;
@@ -2743,5 +2813,162 @@ mod tests {
             ParsedMkv::parse(&file, bytes.len() as u64),
             Err(MkvError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn mkv_block_group_track_number_peek_skips_non_matching_tracks_and_reads_matching() {
+        // Build two BlockGroup bodies:
+        // 1. Track 1 (large 64 KiB video frame) with Block first.
+        // 2. Track 2 (small audio frame) with BlockDuration preceding Block.
+        let make_block_body = |track_num: u8, rel_tc: i16, flags: u8, payload: &[u8]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(4 + payload.len());
+            b.push(0x80 | track_num);
+            b.extend_from_slice(&rel_tc.to_be_bytes());
+            b.push(flags);
+            b.extend_from_slice(payload);
+            ebml_elem(ID_BLOCK, &b)
+        };
+
+        let big_video_payload = vec![0xABu8; 65_536];
+        let mut bg1_body = Vec::new();
+        bg1_body.extend_from_slice(&make_block_body(1, 0, 0x00, &big_video_payload));
+        bg1_body.extend_from_slice(&ebml_uint(ID_BLOCK_DURATION, 40));
+
+        let audio_payload = [0x11u8, 0x22, 0x33, 0x44];
+        let mut bg2_body = Vec::new();
+        bg2_body.extend_from_slice(&ebml_uint(ID_BLOCK_DURATION, 32));
+        bg2_body.extend_from_slice(&make_block_body(2, 0, 0x00, &audio_payload));
+
+        // Direct unit check on `peek_block_group_track_number` for both orderings.
+        let mut concat = Vec::new();
+        let bg1_start = 0u64;
+        concat.extend_from_slice(&bg1_body);
+        let bg1_end = concat.len() as u64;
+        let bg2_start = bg1_end;
+        concat.extend_from_slice(&bg2_body);
+        let bg2_end = concat.len() as u64;
+
+        let peek_file = write_tmp_file("bg-peek", &concat);
+        let mut reader = BufferedPread::new(&peek_file, concat.len() as u64, bg1_start, 4096);
+        assert_eq!(
+            peek_block_group_track_number(&mut reader, bg1_start, bg1_end).unwrap(),
+            Some(1),
+            "Block-first BlockGroup must peek TrackNumber=1"
+        );
+        assert_eq!(reader.pos(), bg1_start, "peek must leave cursor at group_start");
+
+        reader.seek_to(bg2_start);
+        assert_eq!(
+            peek_block_group_track_number(&mut reader, bg2_start, bg2_end).unwrap(),
+            Some(2),
+            "BlockDuration-before-Block BlockGroup must peek TrackNumber=2"
+        );
+        assert_eq!(reader.pos(), bg2_start, "peek must restore cursor to group_start");
+
+        // End-to-end Cluster scan with a Track 1 BlockGroup (non-matching) + Track 2 BlockGroup (matching).
+        let ebml_hdr = ebml_elem(ID_EBML, &ebml_elem(ID_DOC_TYPE, b"matroska"));
+        let mut info_b = Vec::new();
+        info_b.extend_from_slice(&ebml_uint(ID_TIMECODE_SCALE, 1_000_000));
+        info_b.extend_from_slice(&ebml_f64(ID_DURATION, 4000.0));
+        let info = ebml_elem(ID_INFO, &info_b);
+
+        let mut vid_e = Vec::new();
+        vid_e.extend_from_slice(&ebml_uint(ID_PIXEL_WIDTH, 1280));
+        vid_e.extend_from_slice(&ebml_uint(ID_PIXEL_HEIGHT, 720));
+        let mut t1_b = Vec::new();
+        t1_b.extend_from_slice(&ebml_uint(ID_TRACK_NUMBER, 1));
+        t1_b.extend_from_slice(&ebml_uint(ID_TRACK_TYPE, 1));
+        t1_b.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"V_MPEG4/ISO/AVC"));
+        t1_b.extend_from_slice(&ebml_elem(ID_CODEC_PRIVATE, &sample_avcc()));
+        t1_b.extend_from_slice(&ebml_elem(ID_VIDEO, &vid_e));
+        let t1 = ebml_elem(ID_TRACK_ENTRY, &t1_b);
+
+        let mut aud_e = Vec::new();
+        aud_e.extend_from_slice(&ebml_f64(ID_SAMPLING_FREQ, 48000.0));
+        aud_e.extend_from_slice(&ebml_uint(ID_CHANNELS, 2));
+        let mut t2_b = Vec::new();
+        t2_b.extend_from_slice(&ebml_uint(ID_TRACK_NUMBER, 2));
+        t2_b.extend_from_slice(&ebml_uint(ID_TRACK_TYPE, 2));
+        t2_b.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"A_AAC"));
+        t2_b.extend_from_slice(&ebml_elem(ID_CODEC_PRIVATE, &[0x11, 0x90]));
+        t2_b.extend_from_slice(&ebml_elem(ID_AUDIO, &aud_e));
+        let t2 = ebml_elem(ID_TRACK_ENTRY, &t2_b);
+
+        let mut tracks_b = Vec::new();
+        tracks_b.extend_from_slice(&t1);
+        tracks_b.extend_from_slice(&t2);
+        let tracks = ebml_elem(ID_TRACKS, &tracks_b);
+
+        let mut c0_b = Vec::new();
+        c0_b.extend_from_slice(&ebml_uint(ID_CLUSTER_TIMECODE, 0));
+        c0_b.extend_from_slice(&ebml_elem(ID_BLOCK_GROUP, &bg1_body));
+        c0_b.extend_from_slice(&ebml_elem(ID_BLOCK_GROUP, &bg2_body));
+        let c0 = ebml_elem(ID_CLUSTER, &c0_b);
+
+        let placeholder_sh_len = 64usize;
+        let info_rel = placeholder_sh_len as u64;
+        let tracks_rel = info_rel + info.len() as u64;
+        let c0_rel = tracks_rel + tracks.len() as u64;
+        let cues_rel = c0_rel + c0.len() as u64;
+
+        let mk_seek = |id: u32, pos: u64| -> Vec<u8> {
+            let mut sb = Vec::new();
+            sb.extend_from_slice(&ebml_elem(ID_SEEK_ID, &encode_id(id)));
+            sb.extend_from_slice(&ebml_uint(ID_SEEK_POSITION, pos));
+            ebml_elem(ID_SEEK, &sb)
+        };
+        let mut sh_b = Vec::new();
+        sh_b.extend_from_slice(&mk_seek(ID_INFO, info_rel));
+        sh_b.extend_from_slice(&mk_seek(ID_TRACKS, tracks_rel));
+        sh_b.extend_from_slice(&mk_seek(ID_CUES, cues_rel));
+        let mut sh = ebml_elem(ID_SEEK_HEAD, &sh_b);
+        assert!(sh.len() <= placeholder_sh_len);
+        let pad = placeholder_sh_len - sh.len();
+        if pad >= 2 {
+            let void_body = vec![0u8; pad - 2];
+            sh.extend_from_slice(&ebml_elem(0xEC, &void_body));
+        }
+        assert_eq!(sh.len(), placeholder_sh_len);
+
+        let mut cp0 = Vec::new();
+        cp0.extend_from_slice(&ebml_uint(ID_CUE_TRACK, 1));
+        cp0.extend_from_slice(&ebml_uint(ID_CUE_CLUSTER_POSITION, c0_rel));
+        let mut pt0 = Vec::new();
+        pt0.extend_from_slice(&ebml_uint(ID_CUE_TIME, 0));
+        pt0.extend_from_slice(&ebml_elem(ID_CUE_TRACK_POSITIONS, &cp0));
+        let cues = ebml_elem(ID_CUES, &ebml_elem(ID_CUE_POINT, &pt0));
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&sh);
+        seg_body.extend_from_slice(&info);
+        seg_body.extend_from_slice(&tracks);
+        seg_body.extend_from_slice(&c0);
+        seg_body.extend_from_slice(&cues);
+        let mut full = ebml_hdr;
+        full.extend_from_slice(&ebml_elem(ID_SEGMENT, &seg_body));
+
+        let mkv_file = write_tmp_file("bg-scan", &full);
+        let parsed = ParsedMkv::parse(&mkv_file, full.len() as u64).expect("parse bg mkv");
+        let cancel = Arc::new(CancelState::new());
+        let mut out = Vec::new();
+        let meta = parsed
+            .remux_segment(
+                &mkv_file,
+                &RemuxSegmentSpec {
+                    stream_index: 1, // audio track 2
+                    track_id: 1,
+                    start_ms: 0,
+                    end_ms: 4_000,
+                    sequence_number: 1,
+                    ..Default::default()
+                },
+                &mut out,
+                0,
+                &cancel,
+            )
+            .ok()
+            .expect("remux audio from BlockGroup");
+        assert_eq!(meta.sample_count, 1, "only matching Track 2 BlockGroup must be emitted");
+        assert!(out.windows(4).any(|w| w == audio_payload));
     }
 }

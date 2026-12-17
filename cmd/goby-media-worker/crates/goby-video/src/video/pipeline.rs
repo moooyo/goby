@@ -25,6 +25,69 @@ use super::color::{
 use super::encoder::{resolve_video_encoder_name, FrameProcessor, VideoEncPipe};
 use super::placebo_route::can_use_direct_placebo_pipeline;
 
+/// Half-millisecond boundary tolerance applied symmetrically at window start
+/// trim, window `duration_ms` stop, and grid IDR forcing so integer-millisecond
+/// natural-GOP boundaries (e.g. 23.976fps 4170.833ms rounded to 4171ms) neither
+/// clip the start keyframe nor leak the next segment's first frame.
+pub(super) const SUB_MS_BOUNDARY_TOL_US: i64 = 500;
+
+#[inline]
+pub(super) fn is_frame_before_window_start(frame_us: i64, target_start_us: i64) -> bool {
+    frame_us < target_start_us.saturating_sub(SUB_MS_BOUNDARY_TOL_US)
+}
+
+#[inline]
+pub(super) fn is_rel_us_past_duration(rel_us: i64, duration_ms: i64) -> bool {
+    duration_ms > 0 && rel_us.saturating_add(SUB_MS_BOUNDARY_TOL_US) >= duration_ms.saturating_mul(1000)
+}
+
+/// Validates whether `(decode_backend, encode_backend)` can be paired on the
+/// warm `PersistentHwState`, supporting hybrid hardware pairings (e.g. Vulkan
+/// Video decode -> VA-API/NVENC/QSV encode, VA-API decode -> QSV encode, or
+/// software decode -> HW encode) while rejecting genuinely unsupported pairs.
+pub(crate) fn validate_hw_backend_pair(
+    hw: &PersistentHwState,
+    decode_backend: &str,
+    encode_backend: &str,
+    burn_bitmap: bool,
+    direct_placebo_eligible: bool,
+) -> Result<(bool, bool, ffi::AVHWDeviceType), JobResult> {
+    let use_hw_encode = is_hw_backend_name(encode_backend);
+    let want_hw_decode =
+        (!burn_bitmap || direct_placebo_eligible) && is_hw_backend_name(decode_backend);
+    let effective_decode = if want_hw_decode {
+        decode_backend
+    } else {
+        "software"
+    };
+    if !hw.supports_backend_pair(effective_decode, encode_backend) {
+        if use_hw_encode && !hw.supports_hw_encode_backend(encode_backend) {
+            return Err(JobResult::error(
+                "unsupported",
+                true,
+                format!(
+                    "requested encode_backend '{}' unavailable on warm helper (active '{}')",
+                    encode_backend, hw.hw_backend
+                ),
+            ));
+        }
+        return Err(JobResult::error(
+            "unsupported",
+            true,
+            format!(
+                "requested decode_backend '{}' unavailable on warm helper (active '{}')",
+                decode_backend, hw.hw_backend
+            ),
+        ));
+    }
+    let dec_hw_type = if want_hw_decode {
+        parse_hw_backend_type(decode_backend)
+    } else {
+        ffi::AV_HWDEVICE_TYPE_NONE
+    };
+    Ok((use_hw_encode, want_hw_decode, dec_hw_type))
+}
+
 /// Bounded ring capacity between Stage 1 (Demux+Decode) and Stage 2 (Render).
 /// Preserves generous headroom inside the 32-surface hardware decode pool.
 const PIPELINE_Q1_CAPACITY: usize = 3;
@@ -193,7 +256,7 @@ impl<'a> VideoDemuxDecoder<'a> {
         let rel_us =
             self.timing
                 .compute_rel_us(frame_us, self.emitted_frames, step_us, av_nopts());
-        if duration_ms > 0 && rel_us >= duration_ms * 1000 {
+        if is_rel_us_past_duration(rel_us, duration_ms) {
             return None;
         }
         self.emitted_frames += 1;
@@ -375,7 +438,7 @@ impl<'a> VideoDemuxDecoder<'a> {
                 };
                 if self.timing.trim_enabled
                     && frame_us != nopts
-                    && frame_us < self.timing.target_start_us
+                    && is_frame_before_window_start(frame_us, self.timing.target_start_us)
                 {
                     self.vdec_frame.unref();
                     continue;
@@ -700,33 +763,16 @@ pub fn run_window_cmaf(
     } else {
         job.video_codec.as_str()
     };
-    let use_hw_encode = is_hw_backend_name(&job.encode_backend);
-    if use_hw_encode {
-        let want = parse_hw_backend_type(&job.encode_backend);
-        if hw.hw_device_ctx.is_none() || want != hw.hw_device_type {
-            return JobResult::error(
-                "unsupported",
-                true,
-                format!(
-                    "requested encode_backend '{}' unavailable on warm helper (active '{}')",
-                    job.encode_backend, hw.hw_backend
-                ),
-            );
-        }
-    }
-    let want_hw_decode =
-        (!burn_bitmap || direct_placebo_eligible) && is_hw_backend_name(&job.decode_backend);
-    let dec_hw_type = parse_hw_backend_type(&job.decode_backend);
-    if want_hw_decode && (hw.hw_device_ctx.is_none() || dec_hw_type != hw.hw_device_type) {
-        return JobResult::error(
-            "unsupported",
-            true,
-            format!(
-                "requested decode_backend '{}' unavailable on warm helper (active '{}')",
-                job.decode_backend, hw.hw_backend
-            ),
-        );
-    }
+    let (use_hw_encode, want_hw_decode, dec_hw_type) = match validate_hw_backend_pair(
+        hw,
+        &job.decode_backend,
+        &job.encode_backend,
+        burn_bitmap,
+        direct_placebo_eligible,
+    ) {
+        Ok(v) => v,
+        Err(res) => return res,
+    };
 
     let Some(enc_name) = resolve_video_encoder_name(vcodec, &job.encode_backend) else {
         return JobResult::error(
@@ -923,7 +969,7 @@ pub fn run_window_cmaf(
             }
 
             if want_hw_decode {
-                if let Some(hw_dev) = hw.decoder_hw_device_ref(&job.decode_backend) {
+                if let Some(hw_dev) = hw.decode_device_ref_for_backend(&job.decode_backend) {
                     unsafe {
                         let mut i = 0;
                         loop {
@@ -2735,6 +2781,218 @@ mod tests {
             e2_seg_dones,
             vec![4, 5],
             "expected TYPE_SEG_DONE for post-seek segments 4 and 5"
+        );
+    }
+
+    #[test]
+    fn validate_hw_backend_pair_accepts_valid_hybrid_pairs_and_rejects_invalid() {
+        let alloc_dummy = || {
+            goby_libav::AvBufferRef::from_raw(unsafe { ffi::av_buffer_alloc(16) })
+                .expect("av_buffer_alloc")
+        };
+
+        // 1. Software-only helper: only SW/SW allowed.
+        let mut hw = PersistentHwState::software_only();
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "software", "software", false, false).unwrap(),
+            (false, false, ffi::AV_HWDEVICE_TYPE_NONE)
+        );
+        let err = validate_hw_backend_pair(&hw, "vulkan", "vaapi", false, true).unwrap_err();
+        assert_eq!(err.code, "unsupported");
+
+        // 2. VA-API helper with shared Vulkan: accepts vulkan->vaapi, vaapi->vulkan,
+        //    software->vaapi, software->vulkan, vaapi->vaapi, vulkan->vulkan.
+        hw.hw_backend = "vaapi".to_string();
+        hw.hw_device_type = ffi::AV_HWDEVICE_TYPE_VAAPI;
+        hw.hw_device_ctx = Some(alloc_dummy());
+        hw.vulkan_ctx = Some(alloc_dummy());
+        hw.pl_vulkan_shared = true;
+
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "vulkan", "vaapi", false, true).unwrap(),
+            (true, true, ffi::AV_HWDEVICE_TYPE_VULKAN)
+        );
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "vaapi", "vulkan", false, true).unwrap(),
+            (true, true, ffi::AV_HWDEVICE_TYPE_VAAPI)
+        );
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "software", "vaapi", false, true).unwrap(),
+            (true, false, ffi::AV_HWDEVICE_TYPE_NONE)
+        );
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "", "vulkan", false, true).unwrap(),
+            (true, false, ffi::AV_HWDEVICE_TYPE_NONE)
+        );
+        // Bitmap burn without direct placebo falls back to SW decode -> still accepts HW encode.
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "vaapi", "vaapi", true, false).unwrap(),
+            (true, false, ffi::AV_HWDEVICE_TYPE_NONE)
+        );
+        // Invalid pairs still return "unsupported".
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "cuda", "vaapi", false, true)
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "vaapi", "nvenc", false, true)
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+
+        // Unshared Vulkan disables hybrid Vulkan decode/encode.
+        hw.pl_vulkan_shared = false;
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "vulkan", "vaapi", false, true)
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "vaapi", "vulkan", false, true)
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+
+        // 3. CUDA/NVENC helper with shared Vulkan: accepts vulkan->nvenc and sw->nvenc.
+        hw.hw_backend = "nvenc".to_string();
+        hw.hw_device_type = ffi::AV_HWDEVICE_TYPE_CUDA;
+        hw.pl_vulkan_shared = true;
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "vulkan", "nvenc", false, true).unwrap(),
+            (true, true, ffi::AV_HWDEVICE_TYPE_VULKAN)
+        );
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "software", "nvenc", false, true).unwrap(),
+            (true, false, ffi::AV_HWDEVICE_TYPE_NONE)
+        );
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "vaapi", "nvenc", false, true)
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+
+        // 4. QSV helper: vaapi->qsv requires vaapi_parent_ctx; vulkan->qsv works with shared Vulkan.
+        hw.hw_backend = "qsv".to_string();
+        hw.hw_device_type = ffi::AV_HWDEVICE_TYPE_QSV;
+        hw.vaapi_parent_ctx = None;
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "vaapi", "qsv", false, true)
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "vulkan", "qsv", false, true).unwrap(),
+            (true, true, ffi::AV_HWDEVICE_TYPE_VULKAN)
+        );
+        hw.vaapi_parent_ctx = Some(alloc_dummy());
+        assert_eq!(
+            validate_hw_backend_pair(&hw, "vaapi", "qsv", false, true).unwrap(),
+            (true, true, ffi::AV_HWDEVICE_TYPE_VAAPI)
+        );
+    }
+
+    #[test]
+    fn sub_ms_boundary_helpers_partition_natural_gop_windows_without_clip_or_leak() {
+        // 23.976fps (24000/1001) natural GOP of 100 frames = 4170.833ms,
+        // rounded to integer-ms window boundaries [0, 4171) and [4171, 8342).
+        let frame_99_us = 4_129_125i64;
+        let frame_100_us = 4_170_833i64;
+        let frame_199_us = 8_299_958i64;
+        let frame_200_us = 8_341_667i64;
+
+        // Window 0: start_ms=0, duration_ms=4171
+        assert!(!is_rel_us_past_duration(frame_99_us, 4171));
+        assert!(
+            is_rel_us_past_duration(frame_100_us, 4171),
+            "next GOP keyframe at 4170.833ms must not leak into [0, 4171) window"
+        );
+
+        // Window 1: start_ms=4171, duration_ms=4171
+        let target_start_us = 4_171_000i64;
+        assert!(is_frame_before_window_start(frame_99_us, target_start_us));
+        assert!(
+            !is_frame_before_window_start(frame_100_us, target_start_us),
+            "start GOP keyframe at 4170.833ms must not be clipped by 4171ms trim"
+        );
+        let mut timing = DemuxTimingState {
+            in_vstream_tb: rational(1, 90_000),
+            is_seekable: true,
+            trim_enabled: true,
+            first_ts_seen: true,
+            base_us: 0,
+            target_start_us,
+            rel_origin_set: true,
+            rel_origin_us: target_start_us,
+        };
+        let nopts = av_nopts();
+        let rel_100 = timing.compute_rel_us(frame_100_us, 0, 41_708, nopts);
+        assert_eq!(rel_100, 0);
+        assert!(!is_rel_us_past_duration(rel_100, 4171));
+
+        let rel_199 = timing.compute_rel_us(frame_199_us, 99, 41_708, nopts);
+        assert!(!is_rel_us_past_duration(rel_199, 4171));
+
+        let rel_200 = timing.compute_rel_us(frame_200_us, 100, 41_708, nopts);
+        assert!(
+            is_rel_us_past_duration(rel_200, 4171),
+            "next GOP keyframe at 8341.667ms must not leak into [4171, 8342) window"
+        );
+    }
+
+    #[test]
+    fn bounded_duration_ms_batch_stops_cleanly_with_zero_over_encoding_and_no_cancel() {
+        let in_path = unique_temp_path("batch-bound-in", "mp4");
+        let out_path = unique_temp_path("batch-bound-out", "mf");
+        let _in_guard = TempFileGuard(in_path.clone());
+        let _out_guard = TempFileGuard(out_path.clone());
+
+        // 10s @ 30fps (300 frames), request a 2-segment batch of 4000ms starting at seg 1 (2000ms).
+        if !write_synthetic_h264_mp4(&in_path, 160, 120, 30, 300) {
+            return;
+        }
+
+        let hw = PersistentHwState::software_only();
+        let cancel = Arc::new(CancelState::new());
+        let job = base_test_job(&in_path, 2000, 4000);
+        let out_file = File::create(&out_path).expect("create output file");
+
+        let res = run_window_cmaf(&job, &hw, None, out_file, None, &cancel);
+        assert!(res.ok, "bounded batch must succeed cleanly, got {:?}", res);
+        assert!(!res.canceled, "bounded batch must exit without OpCancel");
+        assert_eq!(
+            res.frames, 120,
+            "4000ms batch @ 30fps must encode exactly 120 frames with zero over-encoding"
+        );
+
+        let frames = parse_mediaframe_stream(&std::fs::read(&out_path).expect("read output"));
+        let seg_dones: Vec<u32> = frames
+            .iter()
+            .filter(|f| f.frame_type == TYPE_SEG_DONE)
+            .map(|f| f.seg_index)
+            .collect();
+        assert_eq!(
+            seg_dones,
+            vec![1, 2],
+            "bounded batch [2000ms, 6000ms) must emit SEG_DONE only for segs 1 and 2"
+        );
+        assert_eq!(
+            frames.last().unwrap().frame_type,
+            TYPE_EOS,
+            "bounded batch must terminate with TYPE_EOS"
+        );
+        assert!(
+            frames
+                .iter()
+                .filter(|f| f.frame_type == TYPE_PART)
+                .all(|f| f.seg_index == 1 || f.seg_index == 2),
+            "zero TYPE_PART frames may spill into seg 3"
         );
     }
 }
