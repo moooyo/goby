@@ -38,6 +38,35 @@ type RustRemuxInput struct {
 	Backend     storage.Backend
 	RelPath     string
 	InputFormat string
+	// StreamKey optionally identifies the logical asset revision (for example
+	// "asset:42:r1") so stateless CPU worker pool dispatch routes repeated
+	// indexing, remux, and subtitle jobs to the same warm DemuxCache worker.
+	StreamKey string
+}
+
+func remuxStreamKey(in RustRemuxInput) string {
+	if k := strings.TrimSpace(in.StreamKey); k != "" {
+		return k
+	}
+	if p := strings.TrimSpace(in.RelPath); p != "" {
+		return "path:" + p
+	}
+	if in.File != nil {
+		if name := strings.TrimSpace(in.File.Name()); name != "" {
+			return "fd:" + name
+		}
+	}
+	if u := strings.TrimSpace(in.RangeURL); u != "" {
+		return "url:" + u
+	}
+	return ""
+}
+
+func wrapRemuxSpec(spec any, in RustRemuxInput) any {
+	if sk := remuxStreamKey(in); sk != "" {
+		return gpupool.KeyedSpec{Spec: spec, StreamKey: sk}
+	}
+	return spec
 }
 
 // Wire types generated from internal/kernel/helperwire/schema.json.
@@ -308,13 +337,24 @@ func (e *RustRemuxEngine) BuildIndex(
 		AudioStreamIndices: append([]int(nil), audioIdxs...),
 	}
 
-	rawRes, err := e.pool.RunJobWithFDsInLane(
+	var (
+		arena       *segcache.ArenaFile
+		arenaOSFile *os.File
+	)
+	if a, aErr := segcache.NewArenaFile(); aErr == nil {
+		arena = a
+		arenaOSFile = a.File()
+		defer func() { _ = arena.Release() }()
+	}
+
+	rawRes, err := e.pool.RunJobWithFDsAndArenaInLane(
 		ctx,
 		helperwire.LaneInteractive,
 		helperwire.JobKindBuildIndex,
-		spec,
+		wrapRemuxSpec(spec, input),
 		inFile,
 		nil,
+		arenaOSFile,
 		false,
 		nil,
 	)
@@ -358,7 +398,7 @@ func (e *RustRemuxEngine) BuildInit(
 		ctx,
 		helperwire.LaneInteractive,
 		helperwire.JobKindRemuxInit,
-		spec,
+		wrapRemuxSpec(spec, input),
 		inFile,
 		nil,
 		true,
@@ -431,7 +471,7 @@ func (e *RustRemuxEngine) RemuxSegmentToArena(
 		ctx,
 		helperwire.LaneInteractive,
 		helperwire.JobKindRemuxSegment,
-		spec,
+		wrapRemuxSpec(spec, input),
 		inFile,
 		nil,
 		arena.File(),
@@ -471,7 +511,7 @@ func (e *RustRemuxEngine) RemuxSegment(
 		ctx,
 		helperwire.LaneInteractive,
 		helperwire.JobKindRemuxSegment,
-		spec,
+		wrapRemuxSpec(spec, input),
 		inFile,
 		nil,
 		true,
@@ -538,7 +578,7 @@ func (e *RustRemuxEngine) RemuxRawAudioToArena(
 		ctx,
 		helperwire.LaneInteractive,
 		helperwire.JobKindRemuxRawAudio,
-		spec,
+		wrapRemuxSpec(spec, input),
 		inFile,
 		nil,
 		arena.File(),
@@ -578,7 +618,7 @@ func (e *RustRemuxEngine) RemuxRawAudio(
 		ctx,
 		helperwire.LaneInteractive,
 		helperwire.JobKindRemuxRawAudio,
-		spec,
+		wrapRemuxSpec(spec, input),
 		inFile,
 		nil,
 		true,
@@ -640,7 +680,7 @@ func (e *RustRemuxEngine) ExtractTextSubtitles(
 		ctx,
 		helperwire.LaneInteractive,
 		helperwire.JobKindExtractTextSubs,
-		spec,
+		wrapRemuxSpec(spec, input),
 		inFile,
 		nil,
 		true,
@@ -705,7 +745,7 @@ func (e *RustRemuxEngine) ExtractPGSWindow(
 		ctx,
 		helperwire.LaneInteractive,
 		helperwire.JobKindExtractPGSWindow,
-		spec,
+		wrapRemuxSpec(spec, input),
 		inFile,
 		nil,
 		true,

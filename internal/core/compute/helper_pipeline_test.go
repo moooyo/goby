@@ -74,6 +74,30 @@ func TestBuildHelperPayloadDefaultsToMediaFrameV1(t *testing.T) {
 	if audSchedulePayload.StartSegment != 10 || audSchedulePayload.StartMS != 40_000 || len(audSchedulePayload.SegmentSchedule) != 2 || audSchedulePayload.SegmentSchedule[1].EndMS != 47_900 {
 		t.Fatalf("audio schedule fields = startSeg:%d startMS:%d schedule:%+v", audSchedulePayload.StartSegment, audSchedulePayload.StartMS, audSchedulePayload.SegmentSchedule)
 	}
+
+	// Tier-3 ModeWindowCMAF also forwards natural-GOP SegmentSchedule and exact keyframe StartMS.
+	winSchedulePayload, _, _, err := BuildHelperPayload(SegmentRequest{
+		Mode:            ModeWindowCMAF,
+		SegmentIndex:    10,
+		SegmentSchedule: fullSched,
+		WindowSpec: &hwspec.WindowTranscodeSpec{
+			Input:            "/tmp/movie.mkv",
+			VideoCodec:       "h264",
+			TargetWidth:      1920,
+			TargetHeight:     1080,
+			AudioStreamIndex: -1,
+		},
+	}, "j3", "local_file", "", hwspec.HardwareMatrix{Backend: hwspec.BackendVAAPI, Encode: []hwspec.CodecCap{{Codec: "h264", MaxBitDepth: 8}}})
+	if err != nil {
+		t.Fatalf("BuildHelperPayload(window schedule): %v", err)
+	}
+	if winSchedulePayload.StartSegment != 10 || winSchedulePayload.StartMS != 40_000 || len(winSchedulePayload.SegmentSchedule) != 2 || winSchedulePayload.SegmentSchedule[0].EndMS != 43_200 || winSchedulePayload.SegmentSchedule[1].EndMS != 47_900 {
+		t.Fatalf("window natural schedule fields = startSeg:%d startMS:%d schedule:%+v", winSchedulePayload.StartSegment, winSchedulePayload.StartMS, winSchedulePayload.SegmentSchedule)
+	}
+	boundVideoBatch(&winSchedulePayload, 2)
+	if winSchedulePayload.DurationMS != 7_900 { // 47_900 - 40_000
+		t.Fatalf("bounded window natural DurationMS = %d, want 7900", winSchedulePayload.DurationMS)
+	}
 }
 
 func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {

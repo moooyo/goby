@@ -2,6 +2,8 @@ package apiv1
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
 func TestBuildNativeStreamManifestVariantsAndAudioTracks(t *testing.T) {
@@ -467,5 +470,81 @@ func TestSignItemDetailPreservesSharedEntities(t *testing.T) {
 	}
 	if urls[0] == "" || urls[1] == "" || urls[0] == urls[1] {
 		t.Fatalf("expected distinct per-principal signed URLs, got u0=%q u1=%q", urls[0], urls[1])
+	}
+}
+
+func TestPopulateInlineInitSegmentsWarmAndCold(t *testing.T) {
+	ctx := context.Background()
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: bytes.Repeat([]byte("k"), 32)},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	segStore, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer segStore.Close()
+
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:         signer,
+		Segments:       segStore,
+		GridDurationMS: 4000,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+	defer mpSvc.Close()
+
+	asset := catalog.MediaAsset{
+		ID:            77,
+		MediaRevision: 2,
+		Container:     "mkv",
+		DurationMS:    120_000,
+		Streams: []catalog.MediaStream{
+			{Kind: "video", StreamIndex: 0, Codec: "h264", Width: 1920, Height: 1080},
+			{Kind: "audio", StreamIndex: 1, Codec: "aac", Channels: 2, Language: "eng"},
+		},
+	}
+	plan := playback.MediaPlan{
+		Tier:             playback.TierCMAFRemux,
+		ProfileHash:      "cmaf-remux",
+		GridDurationMS:   4000,
+		SelectedAudioIdx: 1,
+		TargetVideoCodec: "h264",
+		TargetAudioCodec: "aac",
+		TargetChannels:   2,
+	}
+	client := playback.ClientCapability{VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}}
+
+	// Cold cache: InitMP4B64 remains empty (omitted).
+	cold := buildNativeStreamManifest(asset, plan, client, "tok", 120_000)
+	populateInlineInitSegments(ctx, mpSvc, cold, asset, plan, false, 0, 0)
+	if cold.Video.InitMP4B64 != "" || cold.Audio.InitMP4B64 != "" || cold.VideoVariants[0].InitMP4B64 != "" || cold.AudioTracks[0].InitMP4B64 != "" {
+		t.Fatalf("expected empty InitMP4B64 on cold cache, got %+v", cold)
+	}
+
+	// Warm segcache with video and audio init.mp4 segments -> both are inlined as base64.
+	videoInit := []byte("\x00\x00\x00\x18ftypiso6\x00\x00\x00\x00moov-vid")
+	audioInit := []byte("\x00\x00\x00\x18ftypiso6\x00\x00\x00\x00moov-aud")
+	tl := segcache.Timeline{GridMS: 4000, Natural: true}
+	if err := segStore.Put(ctx, segcache.SegmentKey{Timeline: tl, AssetID: 77, MediaRevision: 2, ProfileHash: "cmaf-remux", Track: "video", Index: -1}, videoInit); err != nil {
+		t.Fatalf("Put(video init): %v", err)
+	}
+	if err := segStore.Put(ctx, segcache.SegmentKey{Timeline: tl, AssetID: 77, MediaRevision: 2, ProfileHash: "cmaf-remux", Track: "audio-1", Index: -1}, audioInit); err != nil {
+		t.Fatalf("Put(audio init): %v", err)
+	}
+
+	warm := buildNativeStreamManifest(asset, plan, client, "tok", 120_000)
+	populateInlineInitSegments(ctx, mpSvc, warm, asset, plan, false, 0, 0)
+	wantVidB64 := base64.StdEncoding.EncodeToString(videoInit)
+	wantAudB64 := base64.StdEncoding.EncodeToString(audioInit)
+	if warm.Video.InitMP4B64 != wantVidB64 || warm.VideoVariants[0].InitMP4B64 != wantVidB64 {
+		t.Fatalf("video InitMP4B64 mismatch: video=%q variant=%q want=%q", warm.Video.InitMP4B64, warm.VideoVariants[0].InitMP4B64, wantVidB64)
+	}
+	if warm.Audio.InitMP4B64 != wantAudB64 || warm.AudioTracks[0].InitMP4B64 != wantAudB64 {
+		t.Fatalf("audio InitMP4B64 mismatch: audio=%q track=%q want=%q", warm.Audio.InitMP4B64, warm.AudioTracks[0].InitMP4B64, wantAudB64)
 	}
 }

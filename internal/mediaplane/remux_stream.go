@@ -2,6 +2,7 @@ package mediaplane
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
@@ -10,6 +11,13 @@ import (
 )
 
 const contentTypeRawAudio = "application/vnd.goby.raw-audio"
+
+func remuxAssetStreamKey(asset AssetMeta) string {
+	if asset.AssetID <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("asset:%d:r%d", asset.AssetID, asset.MediaRevision)
+}
 
 type remuxFlightResult struct {
 	cached    bool
@@ -35,14 +43,14 @@ func (s *Service) openRemuxInput(
 			return RemuxInput{}, nil, mapStorageError(err)
 		}
 		if ok && f != nil {
-			return RemuxInput{File: f}, func() { _ = f.Close() }, nil
+			return RemuxInput{File: f, StreamKey: remuxAssetStreamKey(asset)}, func() { _ = f.Close() }, nil
 		}
 	}
 	rangeURL, cleanup, err := s.OpenRemoteRangeInput(ctx, asset, backend)
 	if err != nil {
 		return RemuxInput{}, nil, err
 	}
-	return RemuxInput{RangeURL: rangeURL}, cleanup, nil
+	return RemuxInput{RangeURL: rangeURL, StreamKey: remuxAssetStreamKey(asset)}, cleanup, nil
 }
 
 // openRemuxInputWithSize opens a RemuxInput and also returns the authoritative
@@ -65,7 +73,7 @@ func (s *Service) openRemuxInputWithSize(
 			if fi, serr := f.Stat(); serr == nil {
 				sz = fi.Size()
 			}
-			return RemuxInput{File: f}, sz, func() { _ = f.Close() }, nil
+			return RemuxInput{File: f, StreamKey: remuxAssetStreamKey(asset)}, sz, func() { _ = f.Close() }, nil
 		}
 	}
 	var actualSize int64
@@ -85,7 +93,7 @@ func (s *Service) openRemuxInputWithSize(
 	if err != nil {
 		return RemuxInput{}, 0, nil, err
 	}
-	return RemuxInput{RangeURL: rangeURL}, actualSize, cleanup, nil
+	return RemuxInput{RangeURL: rangeURL, StreamKey: remuxAssetStreamKey(asset)}, actualSize, cleanup, nil
 }
 
 func (s *Service) prefetchNextRemuxSegment(
@@ -157,12 +165,15 @@ func (s *Service) remuxSegmentToHandle(
 
 	seq := uint32(p.physicalIdx + 1)
 
-	// Zero-copy ArenaFile fast path (memfd on Linux, unlinked temp file fallback).
-	if arena, aErr := segcache.NewArenaFile(); aErr == nil {
-		defer func() { _ = arena.Release() }()
+	// Zero-copy shared ArenaFile fast path: reuses RingStore's rotating pool of
+	// large memfd/temp ArenaFiles (eliminating 1-FD-per-cached-segment exhaustion)
+	// with page-aligned FALLOC_FL_PUNCH_HOLE eviction reclamation and sendfile(2).
+	if lease, aErr := segcache.AcquireSharedArena(s.segments); aErr == nil {
+		defer lease.Release()
+		arena := lease.Arena()
+		writeOffset := lease.Offset()
 		var (
 			bytesWritten int64
-			arenaOffset  int64
 			remuxErr     error
 		)
 		if p.rawAudio {
@@ -171,8 +182,9 @@ func (s *Service) remuxSegmentToHandle(
 				StartMS:       p.segSpec.StartMS,
 				EndMS:         p.segSpec.EndMS,
 				IsLastSegment: p.isLastSegment,
+				ArenaOffset:   writeOffset,
 			}, arena)
-			bytesWritten, arenaOffset, remuxErr = res.BytesWritten, res.ArenaOffset, rerr
+			bytesWritten, remuxErr = res.BytesWritten, rerr
 		} else {
 			res, rerr := s.remuxEngine.RemuxSegmentToArena(ctx, input, RemuxSegmentRequest{
 				StreamIndex:    p.streamIdx,
@@ -181,8 +193,9 @@ func (s *Service) remuxSegmentToHandle(
 				EndMS:          p.segSpec.EndMS,
 				SequenceNumber: seq,
 				IsLastSegment:  p.isLastSegment,
+				ArenaOffset:    writeOffset,
 			}, arena)
-			bytesWritten, arenaOffset, remuxErr = res.BytesWritten, res.ArenaOffset, rerr
+			bytesWritten, remuxErr = res.BytesWritten, rerr
 		}
 		if remuxErr != nil {
 			return nil, false, backend, mapRemuxError(remuxErr)
@@ -192,16 +205,11 @@ func (s *Service) remuxSegmentToHandle(
 		}
 
 		canCache := s.segments != nil && p.admissionLimit > 0 && bytesWritten <= p.admissionLimit
-		if canCache {
-			if putErr := segcache.PutArenaSegment(context.WithoutCancel(ctx), s.segments, p.key, arena, arenaOffset, bytesWritten); putErr != nil {
-				canCache = false
-			}
-		}
-		h, hErr := segcache.NewArenaHandle(arena, arenaOffset, bytesWritten)
+		h, wasCached, hErr := lease.CommitAndOpen(context.WithoutCancel(ctx), p.key, bytesWritten, canCache)
 		if hErr != nil {
-			return nil, canCache, backend, hErr
+			return nil, wasCached, backend, hErr
 		}
-		return h, canCache, backend, nil
+		return h, wasCached, backend, nil
 	}
 
 	// Bytes fallback when ArenaFile allocation is unavailable.

@@ -285,16 +285,22 @@ func TestAdminOnlySSETelemetrySignals(t *testing.T) {
 	_ = adminR.next(t, 2*time.Second)
 	_ = userR.next(t, 2*time.Second)
 
-	// Emit telemetry signals: admin receives both, standard user receives NONE.
+	// Emit telemetry signals: admin receives all, standard user receives NONE.
 	env.handler.NotifyLiveSessionsChanged()
 	env.handler.NotifyJobsChanged()
+	env.handler.NotifyJobsChangedWithReason("failed")
 
-	got := []apiv1.RealtimeEventType{
-		adminR.next(t, 2*time.Second).Type,
-		adminR.next(t, 2*time.Second).Type,
+	ev0 := adminR.next(t, 2*time.Second)
+	ev1 := adminR.next(t, 2*time.Second)
+	ev2 := adminR.next(t, 2*time.Second)
+	if ev0.Type != apiv1.EventTypeLiveSessionsChanged || ev1.Type != apiv1.EventTypeJobsChanged || ev2.Type != apiv1.EventTypeJobsChanged {
+		t.Fatalf("admin telemetry events = %+v, %+v, %+v", ev0, ev1, ev2)
 	}
-	if got[0] != apiv1.EventTypeLiveSessionsChanged || got[1] != apiv1.EventTypeJobsChanged {
-		t.Fatalf("admin telemetry events = %v", got)
+	if ev1.Reason != "completed" {
+		t.Fatalf("default NotifyJobsChanged Reason = %q, want completed", ev1.Reason)
+	}
+	if ev2.Reason != "failed" {
+		t.Fatalf("NotifyJobsChangedWithReason(failed) Reason = %q, want failed", ev2.Reason)
 	}
 	userR.expectNone(t, 150*time.Millisecond)
 }

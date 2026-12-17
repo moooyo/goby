@@ -1,6 +1,8 @@
 package apiv1
 
 import (
+	"context"
+	"encoding/base64"
 	"fmt"
 	"net/url"
 
@@ -169,5 +171,94 @@ func nativeAudioTrackURLs(assetID int64, qTicket string, spec playback.AudioTrac
 		return buildCMAFTrackURLs(mediaplane.RemuxTrackBase(assetID, track), qTicket, true)
 	default:
 		return buildCMAFTrackURLs(mediaplane.HybridAudioBase(assetID, spec.ProfileHash, track), qTicket, true)
+	}
+}
+
+// populateInlineInitSegments attaches base64-encoded init.mp4 bytes directly on
+// the primary video and audio tracks when already warm in mediaplane's RAM
+// segcache, eliminating the cold-start GET init.mp4 RTT without ever blocking
+// on origin storage or transcode execution.
+func populateInlineInitSegments(
+	ctx context.Context,
+	mp *mediaplane.Service,
+	m *NativeStreamManifestDTO,
+	asset catalog.MediaAsset,
+	plan playback.MediaPlan,
+	hasSubWindow bool,
+	segStartMS, segEndMS int64,
+) {
+	if mp == nil || m == nil || asset.ID <= 0 {
+		return
+	}
+
+	windowTrack := func(base string) string {
+		if !hasSubWindow {
+			return base
+		}
+		end := segEndMS
+		if end <= 0 || (asset.DurationMS > 0 && end > asset.DurationMS) {
+			end = asset.DurationMS
+		}
+		if segStartMS > 0 || (asset.DurationMS > 0 && end > 0 && end < asset.DurationMS) {
+			return fmt.Sprintf("%s@%d-%d", base, max(int64(0), segStartMS), end)
+		}
+		return base
+	}
+
+	if m.Video != nil && m.Video.InitURL != "" {
+		var (
+			profile       = "cmaf-remux"
+			track         = "video"
+			preferNatural = true
+		)
+		if plan.Tier == playback.TierWindowTranscode {
+			profile = plan.ProfileHash
+			if plan.ForceTranscode || hasSubWindow {
+				preferNatural = false
+				track = windowTrack("video")
+			}
+		}
+		if raw, ok := mp.LookupCachedInitSegment(ctx, asset.ID, asset.MediaRevision, profile, track, preferNatural); ok {
+			b64 := base64.StdEncoding.EncodeToString(raw)
+			m.Video.InitMP4B64 = b64
+			if len(m.VideoVariants) > 0 && m.VideoVariants[0].InitURL == m.Video.InitURL {
+				m.VideoVariants[0].InitMP4B64 = b64
+			}
+		}
+	}
+
+	if m.Audio != nil && !m.Audio.WasmRaw && m.Audio.InitURL != "" && plan.SelectedAudioIdx >= 0 {
+		baseTrack := fmt.Sprintf("audio-%d", plan.SelectedAudioIdx)
+		var (
+			profile       = "cmaf-remux"
+			track         = baseTrack
+			preferNatural = true
+		)
+		switch {
+		case plan.Tier == playback.TierCMAFRemux,
+			plan.Tier == playback.TierWindowTranscode && plan.AudioAction == playback.TrackActionCopy:
+			profile = "cmaf-remux"
+		case plan.Tier == playback.TierDemuxedHybrid:
+			profile = plan.ProfileHash
+		default:
+			profile = plan.AudioProfileHash
+			if profile == "" {
+				profile = plan.ProfileHash
+			}
+			if plan.ForceTranscode || hasSubWindow {
+				preferNatural = false
+				track = windowTrack(baseTrack)
+			}
+		}
+		if raw, ok := mp.LookupCachedInitSegment(ctx, asset.ID, asset.MediaRevision, profile, track, preferNatural); ok {
+			b64 := base64.StdEncoding.EncodeToString(raw)
+			m.Audio.InitMP4B64 = b64
+			for i := range m.AudioTracks {
+				if m.AudioTracks[i].Index == plan.SelectedAudioIdx && m.AudioTracks[i].InitURL == m.Audio.InitURL {
+					m.AudioTracks[i].InitMP4B64 = b64
+					break
+				}
+			}
+		}
 	}
 }

@@ -389,12 +389,42 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 		t.Fatalf("unexpected /Items/Filters DTO: %+v", filtersDTO)
 	}
 
-	// 6. PlaybackInfo enforces MaxActiveSessions=1 via playstate admission.
+	// 6. PlaybackInfo enforces MaxActiveSessions=1 without over-admitting probes or same-device retries.
 	_ = sess1
-	if recFirst := doReq(http.MethodPost, "/emby/Items/"+movieHex+"/PlaybackInfo", tok1, map[string]any{}); recFirst.Code != http.StatusOK {
+	// 6a. Detail-page probe (IsPlayback=false) must NOT consume a concurrency slot.
+	if recProbe := doReq(http.MethodPost, "/emby/Items/"+movieHex+"/PlaybackInfo?IsPlayback=false", tok1, map[string]any{}); recProbe.Code != http.StatusOK {
+		t.Fatalf("detail-page probe PlaybackInfo status=%d, want 200 (body=%s)", recProbe.Code, recProbe.Body.String())
+	}
+	if got := psSvc.ActiveCountForUser(u.ID, nowFn()); got != 0 {
+		t.Fatalf("IsPlayback=false probe consumed %d concurrency slots, want 0", got)
+	}
+	// 6b. Repeated PlaybackInfo calls from the same auth session (tok1) replace superseded
+	// unpresented probes instead of tripping 429 concurrency_limit.
+	recFirst := doReq(http.MethodPost, "/emby/Items/"+movieHex+"/PlaybackInfo", tok1, map[string]any{})
+	if recFirst.Code != http.StatusOK {
 		t.Fatalf("first-session PlaybackInfo status=%d, want 200 (body=%s)", recFirst.Code, recFirst.Body.String())
 	}
-	// Second concurrent session is blocked with 429 + Retry-After.
+	recReprobe := doReq(http.MethodPost, "/emby/Items/"+movieHex+"/PlaybackInfo", tok1, map[string]any{})
+	if recReprobe.Code != http.StatusOK {
+		t.Fatalf("same-session re-probe PlaybackInfo status=%d, want 200 (body=%s)", recReprobe.Code, recReprobe.Body.String())
+	}
+	var pbReprobe playbackInfoResponse
+	if err := json.Unmarshal(recReprobe.Body.Bytes(), &pbReprobe); err != nil {
+		t.Fatalf("decode reprobe PlaybackInfo: %v", err)
+	}
+	// 6c. Once playing (Sessions/Playing), same-device PlaybackInfo renegotiates cleanly (200 OK).
+	if recPlay := doReq(http.MethodPost, "/emby/Sessions/Playing", tok1, map[string]any{
+		"ItemId":        movieHex,
+		"PlaySessionId": pbReprobe.PlaySessionID,
+		"PlayMethod":    "DirectPlay",
+	}); recPlay.Code != http.StatusNoContent {
+		t.Fatalf("Sessions/Playing status=%d, want 204 (body=%s)", recPlay.Code, recPlay.Body.String())
+	}
+	recReneg := doReq(http.MethodPost, "/emby/Items/"+movieHex+"/PlaybackInfo", tok1, map[string]any{})
+	if recReneg.Code != http.StatusOK {
+		t.Fatalf("same-session mid-playback renegotiation PlaybackInfo status=%d, want 200 (body=%s)", recReneg.Code, recReneg.Body.String())
+	}
+	// 6d. Second concurrent session (different device / tok2) is still blocked with 429 + Retry-After.
 	recLimit := doReq(http.MethodPost, "/emby/Items/"+movieHex+"/PlaybackInfo", tok2, map[string]any{})
 	if recLimit.Code != http.StatusTooManyRequests || recLimit.Header().Get("Retry-After") == "" {
 		t.Fatalf("second-session PlaybackInfo status=%d retry=%q, want 429", recLimit.Code, recLimit.Header().Get("Retry-After"))

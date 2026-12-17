@@ -162,7 +162,8 @@ func sendfileArenaRange(w io.Writer, f *os.File, offset, length int64) (written 
 		return written, true, sendErr
 	}
 
-	if rf, ok := w.(io.ReaderFrom); ok && w != io.Discard {
+	if canUseReaderFromSendfile(w) {
+		rf := w.(io.ReaderFrom)
 		var pathBuf [48]byte
 		procPath := append(pathBuf[:0], "/proc/self/fd/"...)
 		procPath = strconv.AppendUint(procPath, uint64(f.Fd()), 10)

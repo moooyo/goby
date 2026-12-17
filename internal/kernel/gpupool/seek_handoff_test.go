@@ -787,3 +787,135 @@ func TestPoolCheckoutReplacesRetiredAndDeadHelpersWithoutSpuriousErrPoolBusy(t *
 		}
 	})
 }
+
+func TestKeyedSpecExtractionAndMarshaling(t *testing.T) {
+	inner := helperwire.BuildIndexSpec{JobID: "remux-idx-42", InputMode: "fd", GridMS: 4000}
+	ks := KeyedSpec{Spec: inner, StreamKey: "asset:42:r3"}
+
+	jid, sk := extractJobMetaFromSpec(ks)
+	if jid != "remux-idx-42" || sk != "asset:42:r3" {
+		t.Fatalf("extractJobMetaFromSpec(KeyedSpec) = (%q, %q), want (remux-idx-42, asset:42:r3)", jid, sk)
+	}
+	raw, err := marshalJobSpec(ks)
+	if err != nil {
+		t.Fatalf("marshalJobSpec(KeyedSpec): %v", err)
+	}
+	wantRaw, _ := json.Marshal(inner)
+	if !bytes.Equal(raw, wantRaw) {
+		t.Fatalf("marshalJobSpec(KeyedSpec) = %s, want %s", raw, wantRaw)
+	}
+}
+
+func TestStatelessStreamKeyAffinityAndLeastLoadedFallback(t *testing.T) {
+	p := New(Config{PoolSize: 3, MaxConcurrentJobsPerHelper: 2, CacheDir: t.TempDir()})
+	h1 := &warmHelper{pid: 1001, maxSlots: 2}
+	h2 := &warmHelper{pid: 1002, maxSlots: 2}
+	h3 := &warmHelper{pid: 1003, maxSlots: 2}
+
+	p.idleMu.Lock()
+	for _, h := range []*warmHelper{h1, h2, h3} {
+		p.addLiveHelperLocked(h)
+		p.pushIdleLocked(h)
+	}
+
+	lease := slotLease{lane: helperwire.LaneInteractive, stateful: false}
+	const key = "asset:777:r1"
+
+	// First pick for key selects the consistent-hashed preferred worker.
+	first, ok := p.popIdleLocked(lease, key)
+	if !ok || first == nil {
+		p.idleMu.Unlock()
+		t.Fatal("expected first popIdleLocked to succeed")
+	}
+
+	// Second concurrent pick for the same key MUST still hit the same preferred
+	// worker even though the other two workers have statelessInFlight == 0,
+	// because preferred still has capacity (1 < 2).
+	second, ok := p.popIdleLocked(lease, key)
+	if !ok || second != first {
+		p.idleMu.Unlock()
+		t.Fatalf("second pick = %v (pid=%d), want same preferred worker pid=%d", second, second.pid, first.pid)
+	}
+
+	// Preferred worker is now saturated (2/2) and removed from idleList.
+	// Bump load on one of the remaining two workers so the other is strictly least-loaded.
+	var busyOther, idleOther *warmHelper
+	for _, h := range []*warmHelper{h1, h2, h3} {
+		if h == first {
+			continue
+		}
+		if busyOther == nil {
+			busyOther = h
+			h.stateMu.Lock()
+			h.claimSlotLocked(false)
+			h.stateMu.Unlock()
+		} else {
+			idleOther = h
+		}
+	}
+
+	third, ok := p.popIdleLocked(lease, key)
+	p.idleMu.Unlock()
+	if !ok || third != idleOther {
+		t.Fatalf("saturated fallback pick = %v, want least-loaded worker pid=%d (busyOther pid=%d)", third, idleOther.pid, busyOther.pid)
+	}
+}
+
+func TestResolveArenaResultInlineAndArenaBytes(t *testing.T) {
+	// 1. Inline JSON result passes through untouched without reading arenaFile.
+	inline := json.RawMessage(`{"container":"mkv","duration_ms":12000,"video_stream_index":0}`)
+	gotInline, err := resolveArenaResult(inline, nil)
+	if err != nil {
+		t.Fatalf("resolveArenaResult(inline): %v", err)
+	}
+	if !bytes.Equal(gotInline, inline) {
+		t.Fatalf("inline result mismatch: got %s, want %s", gotInline, inline)
+	}
+
+	// 2. Arena-backed > 1 MiB JSON result decoded via {"arena_bytes": N}.
+	arenaFile, err := os.CreateTemp(t.TempDir(), "build-index-arena-*")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	defer func() { _ = arenaFile.Close() }()
+
+	// Construct a > 1 MiB valid BuildIndexResult JSON payload.
+	bigIdx := helperwire.BuildIndexResult{
+		Container:        "mkv",
+		DurationMS:       7_200_000,
+		VideoStreamIndex: 0,
+		Keyframes:        make([]helperwire.IndexKeyframe, 20_000),
+	}
+	for i := range bigIdx.Keyframes {
+		bigIdx.Keyframes[i] = helperwire.IndexKeyframe{
+			SampleIndex: i * 24,
+			PTS:         int64(i) * 1000,
+			DTS:         int64(i) * 1000,
+			TimeMS:      int64(i) * 1000,
+			Offset:      int64(i) * 65536,
+		}
+	}
+	bigJSON, err := json.Marshal(bigIdx)
+	if err != nil {
+		t.Fatalf("json.Marshal(bigIdx): %v", err)
+	}
+	if len(bigJSON) <= 1<<20 {
+		t.Fatalf("expected test payload > 1 MiB, got %d bytes", len(bigJSON))
+	}
+	if _, err := arenaFile.WriteAt(bigJSON, 0); err != nil {
+		t.Fatalf("arenaFile.WriteAt: %v", err)
+	}
+
+	envelope := json.RawMessage(fmt.Sprintf(`{"arena_bytes":%d}`, len(bigJSON)))
+	gotArena, err := resolveArenaResult(envelope, arenaFile)
+	if err != nil {
+		t.Fatalf("resolveArenaResult(arena_bytes): %v", err)
+	}
+	var decoded helperwire.BuildIndexResult
+	if err := json.Unmarshal(gotArena, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(decoded): %v", err)
+	}
+	if decoded.Container != "mkv" || decoded.DurationMS != 7_200_000 || len(decoded.Keyframes) != 20_000 {
+		t.Fatalf("decoded arena BuildIndexResult mismatch: container=%q dur=%d kfs=%d", decoded.Container, decoded.DurationMS, len(decoded.Keyframes))
+	}
+}

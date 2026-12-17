@@ -283,10 +283,10 @@ type Service struct {
 	blockCacheClosed    bool
 	blockCache          *BlockReadAheadCache
 	blockCachePtr       atomic.Pointer[BlockReadAheadCache]
-	rangeProxyMu        sync.Mutex
-	rangeProxyClosed    bool
-	rangeProxy          *loopbackRangeProxy
-	rangeProxyPtr       atomic.Pointer[loopbackRangeProxy]
+	rangeProxyMu     sync.Mutex
+	rangeProxyClosed bool
+	rangeProxy       *media.LoopbackRangeProxy
+	rangeProxyPtr    atomic.Pointer[media.LoopbackRangeProxy]
 	imaging             *imageService
 	fonts               *fontService
 	pgs                 *pgsStreamService
@@ -707,6 +707,57 @@ func writeBytesResponse(w http.ResponseWriter, r *http.Request, contentType, cac
 // writeSegmentHandleResponse serves an immutable SegmentHandle with exact
 // Content-Length, triggering kernel sendfile(2) when backed by an ArenaFile
 // or NVMe spill file.
+const maxInlineInitSegmentBytes = 16 << 10 // 16 KiB cap for inline session init.mp4
+
+// LookupCachedInitSegment returns the raw CMAF init.mp4 bytes if already
+// resident in RAM inside segcache without triggering origin I/O, NVMe spill
+// reads, or transcoding. Returns (nil, false) when cold or larger than 16 KiB.
+func (s *Service) LookupCachedInitSegment(
+	ctx context.Context,
+	assetID int64,
+	mediaRev int32,
+	profileHash string,
+	track string,
+	preferNatural bool,
+) ([]byte, bool) {
+	if s == nil || s.segments == nil || assetID <= 0 || profileHash == "" || track == "" {
+		return nil, false
+	}
+	order := [2]bool{preferNatural, !preferNatural}
+	for i, natural := range order {
+		if i > 0 && profileHash == "cmaf-remux" {
+			break
+		}
+		key := segcache.SegmentKey{
+			Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: natural},
+			AssetID:       assetID,
+			MediaRevision: mediaRev,
+			ProfileHash:   profileHash,
+			Track:         track,
+			Index:         -1,
+		}
+		if !segcache.Resident(s.segments, key) {
+			continue
+		}
+		data, err := s.segments.Get(ctx, key)
+		if err == nil && len(data) > 0 && len(data) <= maxInlineInitSegmentBytes {
+			return data, true
+		}
+	}
+	return nil, false
+}
+
+type writerOnly struct {
+	io.Writer
+}
+
+func segmentTargetWriter(w http.ResponseWriter, r *http.Request) io.Writer {
+	if r != nil && (r.TLS != nil || r.ProtoMajor >= 2) {
+		return writerOnly{w}
+	}
+	return w
+}
+
 func writeSegmentHandleResponse(w http.ResponseWriter, r *http.Request, contentType, cacheControl string, handle *segcache.SegmentHandle) {
 	if contentType != "" {
 		w.Header().Set("Content-Type", contentType)
@@ -720,7 +771,7 @@ func writeSegmentHandleResponse(w http.ResponseWriter, r *http.Request, contentT
 		return
 	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = handle.WriteTo(w)
+	_, _ = handle.WriteTo(segmentTargetWriter(w, r))
 }
 
 func mapStorageError(err error) error {

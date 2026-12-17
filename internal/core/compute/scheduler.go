@@ -107,9 +107,9 @@ type SegmentRequest struct {
 	OpenRemoteRangeURL func(ctx context.Context) (url string, cleanup func(), err error)
 
 	// SegmentSchedule optionally provides exact natural-GOP [StartMS, EndMS)
-	// boundaries per segment index. When non-empty in ModeAudioCMAF, runners
-	// anchor to SegmentSchedule[startSeg].StartMS and align audio fragments to
-	// exact Tier 1 video segment boundaries.
+	// boundaries per segment index. When non-empty in ModeAudioCMAF or
+	// ModeWindowCMAF, runners anchor to SegmentSchedule[startSeg].StartMS and
+	// align fragments 1:1 with Tier 1 natural keyframe segment boundaries.
 	SegmentSchedule []cmaf.SegmentSpec
 
 	// MaxBatchSegments optionally clamps how many consecutive media segments a
@@ -1496,6 +1496,10 @@ func buildSeekSpec(req SegmentRequest, segmentCount int, seekEpoch uint64) helpe
 		gridMS = defaultGridDurationMS
 	}
 	startMS := int64(req.SegmentIndex) * gridMS
+	useSchedule := req.SegmentIndex >= 0 && len(req.SegmentSchedule) > req.SegmentIndex
+	if useSchedule {
+		startMS = req.SegmentSchedule[req.SegmentIndex].StartMS
+	}
 	spec := helperwire.SeekSpec{
 		StartMS:         startMS,
 		StartSeg:        req.SegmentIndex,
@@ -1506,13 +1510,25 @@ func buildSeekSpec(req SegmentRequest, segmentCount int, seekEpoch uint64) helpe
 		SegmentGridMS:   gridMS,
 	}
 	if req.WindowSpec != nil {
-		if req.WindowSpec.StartMS > 0 {
+		if !useSchedule && req.WindowSpec.StartMS > 0 {
 			spec.StartMS = req.WindowSpec.StartMS
 			spec.SeekAnchorMS = req.WindowSpec.StartMS
 		}
 		spec.PreRollMS = req.WindowSpec.PreRollMS
 		if req.WindowSpec.DurationMS > 0 {
 			spec.DurationMS = req.WindowSpec.DurationMS
+		}
+	}
+	if segmentCount > 0 {
+		var limitMS int64
+		if useSchedule {
+			endIdx := min(req.SegmentIndex+segmentCount, len(req.SegmentSchedule))
+			limitMS = req.SegmentSchedule[endIdx-1].EndMS - req.SegmentSchedule[req.SegmentIndex].StartMS
+		} else {
+			limitMS = int64(segmentCount) * gridMS
+		}
+		if limitMS > 0 && (spec.DurationMS <= 0 || spec.DurationMS > limitMS) {
+			spec.DurationMS = limitMS
 		}
 	}
 	return spec

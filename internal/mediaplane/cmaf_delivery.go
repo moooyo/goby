@@ -160,7 +160,7 @@ func (s *Service) serveTranscodedCMAFSegment(
 				w.WriteHeader(http.StatusOK)
 				headersWritten = true
 			}
-			if _, werr := part.WriteTo(w); werr != nil {
+			if _, werr := part.WriteTo(segmentTargetWriter(w, r)); werr != nil {
 				return werr
 			}
 			if flusher != nil {
@@ -351,15 +351,42 @@ func (s *Service) resolveAudioSchedule(ctx context.Context, asset AssetMeta, cla
 	if claims.FixedAudioGrid {
 		return nil, nil
 	}
+	if !isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+		return nil, nil
+	}
 	idx, err := s.getOrLoadIndex(ctx, asset)
 	if err != nil {
-		if !errors.Is(err, cmaf.ErrUnsupported) || s.transcoder == nil {
+		if (!errors.Is(err, cmaf.ErrUnsupported) && !errors.Is(err, cmaf.ErrInvalidIndex)) || s.transcoder == nil {
 			return nil, err
 		}
 		return nil, nil
 	}
 	if len(idx.segments) == 0 {
 		return nil, ErrInvalidSegment
+	}
+	return idx, nil
+}
+
+// resolveTranscodeSchedule resolves the natural-GOP segment schedule for Tier 3
+// video playlists and segments whenever the asset is CMAF-indexable and the
+// ticket does not force a fixed grid. Unindexable or corrupt containers fall
+// back cleanly to the deterministic fixed grid (nil, nil).
+func (s *Service) resolveTranscodeSchedule(ctx context.Context, asset AssetMeta, claims ticket.Claims) (*cachedMediaIndex, error) {
+	if claims.FixedAudioGrid || claims.SegmentStartMS > 0 || claims.SegmentEndMS > 0 {
+		return nil, nil
+	}
+	if !isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+		return nil, nil
+	}
+	idx, err := s.getOrLoadIndex(ctx, asset)
+	if err != nil {
+		if errors.Is(err, cmaf.ErrUnsupported) || errors.Is(err, cmaf.ErrInvalidIndex) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(idx.segments) == 0 {
+		return nil, nil
 	}
 	return idx, nil
 }
@@ -552,36 +579,82 @@ func (s *Service) ServeTranscodeSegment(
 	if err := validateTicketAssetRevision(claims, asset); err != nil {
 		return err
 	}
-	win := resolveMediaWindow(ctx, &claims, asset.DurationMS)
-	segCount := s.totalGridSegments(win.durationMS)
-	isSeekAlias := segIndex == seekByTimeSegmentIndex
-	if isSeekAlias {
-		fromMS, parseErr := parseSeekFromMS(r)
-		if parseErr != nil {
-			return parseErr
+	var (
+		schedule    []cmaf.SegmentSpec
+		startMS     int64
+		durMS       int64
+		segCount    int
+		relEndMS    int64
+		cacheIdx    = segIndex
+		trackKey    = "video"
+		reqSegIndex = segIndex
+		isSeekAlias = segIndex == seekByTimeSegmentIndex
+	)
+	idxCached, idxErr := s.resolveTranscodeSchedule(ctx, asset, claims)
+	if idxErr != nil {
+		return idxErr
+	}
+	if idxCached != nil {
+		schedule = idxCached.segments
+		win := resolveMediaWindow(ctx, &claims, max(idxCached.index.DurationMS, asset.DurationMS))
+		sliced, firstIdx := sliceWindowSegments(schedule, win)
+		segCount = len(sliced)
+		if isSeekAlias {
+			if segCount == 0 {
+				return ErrInvalidSegment
+			}
+			fromMS, parseErr := parseSeekFromMS(r)
+			if parseErr != nil {
+				return parseErr
+			}
+			segIndex = findSegmentIndexForMS(sliced, win.startMS+fromMS)
 		}
-		segIndex = s.resolveGridSeekSegmentIndex(win.durationMS, fromMS)
-	}
-	relStartMS, durMS, err := s.gridSlotBounds(win.durationMS, segIndex)
-	if err != nil {
-		return err
-	}
-	startMS := win.startMS + relStartMS
-	relEndMS := int64(0)
-	if segIndex == -1 {
-		startMS = win.startMS
+		if segIndex >= 0 {
+			if segIndex >= len(sliced) {
+				return ErrInvalidSegment
+			}
+			physicalIdx := firstIdx + segIndex
+			cacheIdx = physicalIdx
+			reqSegIndex = physicalIdx
+			startMS = schedule[physicalIdx].StartMS
+			durMS = schedule[physicalIdx].DurationMS()
+			relEndMS = max(min(sliced[segIndex].EndMS, win.endMS)-win.startMS, int64(0))
+		} else if win.active && firstIdx > 0 && firstIdx < len(schedule) {
+			startMS = schedule[firstIdx].StartMS
+		}
 	} else {
-		relEndMS = relStartMS + durMS
+		win := resolveMediaWindow(ctx, &claims, asset.DurationMS)
+		segCount = s.totalGridSegments(win.durationMS)
+		if isSeekAlias {
+			fromMS, parseErr := parseSeekFromMS(r)
+			if parseErr != nil {
+				return parseErr
+			}
+			segIndex = s.resolveGridSeekSegmentIndex(win.durationMS, fromMS)
+			cacheIdx = segIndex
+			reqSegIndex = segIndex
+		}
+		var relStartMS int64
+		relStartMS, durMS, err = s.gridSlotBounds(win.durationMS, segIndex)
+		if err != nil {
+			return err
+		}
+		startMS = win.startMS + relStartMS
+		if segIndex == -1 {
+			startMS = win.startMS
+		} else {
+			relEndMS = relStartMS + durMS
+		}
+		trackKey = windowScopedTrack("video", win)
 	}
-	trackKey := windowScopedTrack("video", win)
 
 	key := segcache.SegmentKey{
-		Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: false},
+		Timeline:      segcache.Timeline{GridMS: s.gridMS, Natural: len(schedule) > 0},
 		AssetID:       asset.AssetID,
 		MediaRevision: asset.MediaRevision,
 		ProfileHash:   profile,
 		Track:         trackKey,
-		Index:         segIndex,
+		Index:         cacheIdx,
 	}
 	ct := contentTypeISOSegment
 	if segIndex == -1 {
@@ -593,7 +666,7 @@ func (s *Service) ServeTranscodeSegment(
 	}
 
 	return s.serveTranscodedCMAFSegment(ctx, w, r, transcodedCMAFSegmentParams{
-		sessionID: claims.PlaybackSession(), intentRevision: claims.IntentRevision, mode: TranscodeModeWindowCMAF,
+		sessionID: claims.PlaybackSession(), intentRevision: claims.IntentRevision, mode: TranscodeModeWindowCMAF, schedule: schedule,
 		key:          key,
 		contentType:  ct,
 		cacheControl: cc,
@@ -605,7 +678,7 @@ func (s *Service) ServeTranscodeSegment(
 			if beErr != nil {
 				return TranscodeRequest{}, beErr
 			}
-			req := s.buildTranscodeVideoRequest(computeCtx, asset, backend, claims, profile, trackKey, segIndex, startMS, durMS)
+			req := s.buildTranscodeVideoRequest(computeCtx, asset, backend, claims, profile, trackKey, reqSegIndex, startMS, durMS, schedule)
 			req.SeekByTime = isSeekAlias
 			return req, nil
 		},
@@ -620,6 +693,7 @@ func (s *Service) buildTranscodeVideoRequest(
 	profile, trackKey string,
 	segIndex int,
 	startMS, durMS int64,
+	schedule []cmaf.SegmentSpec,
 ) TranscodeRequest {
 	var specPtr *TranscodeSpec
 	if spec, ok := s.LookupTranscodeSpec(profile); ok {
@@ -630,18 +704,19 @@ func (s *Service) buildTranscodeVideoRequest(
 		specPtr = &specCopy
 	}
 	req := TranscodeRequest{
-		Mode:          TranscodeModeWindowCMAF,
-		Asset:         asset,
-		Backend:       backend,
-		Claims:        claims,
-		ProfileHash:   profile,
-		Track:         trackKey,
-		AudioTrackIdx: -1,
-		SegmentIndex:  segIndex,
-		GridMS:        s.gridMS,
-		StartMS:       startMS,
-		DurationMS:    durMS,
-		Spec:          specPtr,
+		Mode:            TranscodeModeWindowCMAF,
+		Asset:           asset,
+		Backend:         backend,
+		Claims:          claims,
+		ProfileHash:     profile,
+		Track:           trackKey,
+		AudioTrackIdx:   -1,
+		SegmentIndex:    segIndex,
+		GridMS:          s.gridMS,
+		StartMS:         startMS,
+		DurationMS:      durMS,
+		Spec:            specPtr,
+		SegmentSchedule: schedule,
 	}
 	if backend != nil && !isLocalPOSIXBackend(backend) {
 		s.attachRemoteRangeInput(&req, asset, backend)

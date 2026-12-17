@@ -188,9 +188,10 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 	})
 }
 
-// ServeTranscodePlaylist implements Tier 3 Windowed Deterministic Transcode
-// 0ms fixed-grid video media playlist generation purely from the active window
-// duration (or AssetMeta.DurationMS when unwindowed).
+// ServeTranscodePlaylist implements Tier 3 Windowed Transcode video media
+// playlist generation. For CMAF-indexable containers it aligns 1:1 with the
+// natural-GOP keyframe schedule (matching Tier 1/2 audio); for unindexable
+// containers or FixedAudioGrid tickets it falls back to the fixed-grid playlist.
 func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, rawQuery string) error {
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
@@ -202,6 +203,14 @@ func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWri
 	startMS, tq, err := parsePlaylistQuery(rawQuery)
 	if err != nil {
 		return err
+	}
+	claims, _ := requestClaimsFromContext(ctx)
+	cached, err := s.resolveTranscodeSchedule(ctx, asset, claims)
+	if err != nil {
+		return err
+	}
+	if cached != nil {
+		return writeNaturalGOPPlaylist(ctx, w, r, cached, asset, startMS, tq)
 	}
 	return s.writeFixedGridPlaylist(ctx, w, r, asset, startMS, tq)
 }

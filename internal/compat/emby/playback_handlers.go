@@ -52,6 +52,9 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	if req.SubtitleStreamIndex == nil {
 		req.SubtitleStreamIndex = queryIntPtr(q, "SubtitleStreamIndex")
 	}
+	if req.IsPlayback == nil {
+		req.IsPlayback = queryBoolPtr(q, "IsPlayback")
+	}
 	if req.EnableDirectPlay == nil {
 		req.EnableDirectPlay = queryBoolPtr(q, "EnableDirectPlay")
 	}
@@ -82,14 +85,43 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	startMS := ticksToMS(req.StartTimeTicks)
 
-	playbackID, err := playstate.NewPlaybackID()
-	if err != nil || (a.playstate == nil && principal.User.MaxActiveSessions > 0) {
+	isProbeOnly := req.IsPlayback != nil && !*req.IsPlayback
+	var (
+		playbackID    int64
+		renegotiate   bool
+		staleProbeIDs []int64
+		err           error
+	)
+	if !isProbeOnly && a.playstate != nil && principal.User.MaxActiveSessions > 0 && principal.SessionID > 0 {
+		now := a.now().UTC()
+		var activeMatch playstate.ActiveStream
+		for _, st := range a.playstate.ActiveStreamsForUser(principal.User.ID, now) {
+			if st.SessionID != principal.SessionID || st.PlaybackID <= 0 {
+				continue
+			}
+			if st.State == playstate.PlaybackStatePlanned {
+				staleProbeIDs = append(staleProbeIDs, st.PlaybackID)
+				continue
+			}
+			if st.ItemID == itemID && (activeMatch.PlaybackID == 0 || st.UpdatedAt >= activeMatch.UpdatedAt) {
+				activeMatch = st
+			}
+		}
+		if activeMatch.PlaybackID > 0 {
+			playbackID = activeMatch.PlaybackID
+			renegotiate = true
+		}
+	}
+	if playbackID == 0 {
+		playbackID, err = playstate.NewPlaybackID()
+	}
+	if err != nil || (!isProbeOnly && a.playstate == nil && principal.User.MaxActiveSessions > 0) {
 		writeEmbyError(w, http.StatusServiceUnavailable, "cannot reserve playback")
 		return
 	}
 	planned, err := a.playbackFacade.PlanAllSources(r.Context(), playback.AllSourcesRequest{
 		PlaybackID:           playbackID,
-		SkipConcurrencyCheck: a.playstate != nil,
+		SkipConcurrencyCheck: isProbeOnly || a.playstate != nil,
 		Protocol:             "emby",
 		Principal:            principal,
 		Access:               access,
@@ -117,11 +149,20 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(planned.Sources) > 0 {
+	if !isProbeOnly && len(planned.Sources) > 0 {
+		// Release superseded unpresented PlaybackInfo probes for the same auth
+		// session before admitting the new reservation so detail-page browsing or
+		// track-dropdown re-probes never trigger spurious 429 concurrency errors.
+		if !renegotiate && a.playstate != nil {
+			for _, oldID := range staleProbeIDs {
+				a.playstate.ReleasePlayback(r.Context(), oldID)
+			}
+		}
 		src := planned.Sources[0]
 		_, err = a.playbackFacade.AdmitPlayback(r.Context(), playback.AdmitPlaybackRequest{
 			Principal:         principal,
 			PlaybackID:        playbackID,
+			Renegotiate:       renegotiate,
 			ItemID:            itemID,
 			AssetID:           src.Asset.ID,
 			Tier:              string(src.Plan.Tier),

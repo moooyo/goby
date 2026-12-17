@@ -16,6 +16,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -536,5 +537,149 @@ func TestEmbyTicketMediaAuthZeroGetUserAndCachedSubtitleDelivery(t *testing.T) {
 	}
 	if delta := idRepo.getUserCalls.Load() - getUserBeforeRevoke; delta != 0 {
 		t.Fatalf("revocation checks executed %d identity.GetUser calls, want 0", delta)
+	}
+}
+
+func TestEmbyPlaybackInfoProbeAndSameSessionConcurrency(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_730_000_000, 0).UTC()
+	clock := func() time.Time { return now }
+
+	const (
+		itemAID  int64 = 301
+		itemBID  int64 = 302
+		assetAID int64 = 6001
+		assetBID int64 = 6002
+	)
+	mkDetail := func(itemID, assetID int64, title string) *catalog.ItemDetail {
+		return &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 3, Kind: catalog.KindMovie, Title: title, SortTitle: title, DurationMS: 120_000},
+			Versions: []catalog.MediaVersion{{
+				ID: itemID * 10, ItemID: itemID, Label: "1080p", IsDefault: true,
+				Assets: []catalog.MediaAsset{{
+					ID: assetID, VersionID: itemID * 10, LibraryID: 3, RelPath: "Movies/" + title + ".mp4", FileSize: 4096,
+					Container: "mp4", DurationMS: 120_000, MediaRevision: 1, Status: "active",
+					Streams: []catalog.MediaStream{
+						{AssetID: assetID, Kind: "video", StreamIndex: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+						{AssetID: assetID, Kind: "audio", StreamIndex: 1, Codec: "aac", Channels: 2, Language: "eng", IsDefault: true},
+					},
+				}},
+			}},
+		}
+	}
+	catSvc := catalog.NewService(&deliveryDetailRepo{
+		details: map[int64]*catalog.ItemDetail{
+			itemAID: mkDetail(itemAID, assetAID, "MovieA"),
+			itemBID: mkDetail(itemBID, assetBID, "MovieB"),
+		},
+	})
+	_ = ctx
+
+	user := identity.User{
+		ID:                42,
+		Username:          "solo",
+		Role:              identity.RoleUser,
+		AllowedLibraries:  []int64{3},
+		MaxActiveSessions: 1,
+		AllowTranscode:    true,
+	}
+	dev1 := identity.Principal{User: user, SessionID: 1001, ClientName: "Infuse", DeviceID: "dev-1"}
+	dev2 := identity.Principal{User: user, SessionID: 1002, ClientName: "AppleTV", DeviceID: "dev-2"}
+
+	psSvc := playstate.NewService(nil, playstate.Config{NodeID: "emby-f9c"})
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: bytes.Repeat([]byte("e"), 32)},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{Signer: signer, Now: clock})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = mpSvc.Close() })
+
+	adapter := NewAdapter(Config{
+		Catalog:    catSvc,
+		Playstate:  psSvc,
+		MediaPlane: mpSvc,
+		Now:        clock,
+	})
+	t.Cleanup(func() { _ = adapter.Close() })
+
+	callPlaybackInfo := func(itemHex, rawQuery string, p identity.Principal, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		target := "/emby/Items/" + itemHex + "/PlaybackInfo"
+		if rawQuery != "" {
+			target += "?" + rawQuery
+		}
+		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.SetPathValue("itemId", itemHex)
+		req = req.WithContext(withPrincipal(req.Context(), p))
+		adapter.handlePlaybackInfo(rec, req)
+		return rec
+	}
+
+	callPlaying := func(p identity.Principal, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/emby/Sessions/Playing", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(withPrincipal(req.Context(), p))
+		adapter.handlePlaybackHeartbeat(rec, req)
+		return rec
+	}
+
+	itemAHex := EncodeHex32(itemAID)
+	itemBHex := EncodeHex32(itemBID)
+
+	// 1. Explicit IsPlayback=false detail-page probe consumes 0 concurrency slots.
+	if rec := callPlaybackInfo(itemAHex, "IsPlayback=false", dev1, `{}`); rec.Code != http.StatusOK {
+		t.Fatalf("IsPlayback=false probe status=%d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if got := psSvc.ActiveCountForUser(user.ID, now); got != 0 {
+		t.Fatalf("IsPlayback=false consumed %d slots, want 0", got)
+	}
+
+	// 2. Repeated PlaybackInfo calls from dev-1 across items & track re-probes
+	// release superseded unpresented probes instead of returning 429.
+	for _, target := range []string{itemAHex, itemBHex, itemAHex} {
+		if rec := callPlaybackInfo(target, "", dev1, `{}`); rec.Code != http.StatusOK {
+			t.Fatalf("same-session PlaybackInfo(%s) status=%d, want 200 (body=%s)", target, rec.Code, rec.Body.String())
+		}
+	}
+	if got := psSvc.ActiveCountForUser(user.ID, now); got != 1 {
+		t.Fatalf("active count after same-session re-probes = %d, want 1", got)
+	}
+
+	// 3. Start playing on dev-1, then re-probe same item -> renegotiates existing PlaySessionId (200 OK).
+	recPlayStart := callPlaybackInfo(itemAHex, "", dev1, `{}`)
+	if recPlayStart.Code != http.StatusOK {
+		t.Fatalf("PlaybackInfo before play status=%d, want 200", recPlayStart.Code)
+	}
+	var pbStart playbackInfoResponse
+	if err := json.Unmarshal(recPlayStart.Body.Bytes(), &pbStart); err != nil {
+		t.Fatalf("decode pbStart: %v", err)
+	}
+	if rec := callPlaying(dev1, fmt.Sprintf(`{"ItemId":%q,"PlaySessionId":%q,"PlayMethod":"DirectPlay"}`, itemAHex, pbStart.PlaySessionID)); rec.Code != http.StatusNoContent {
+		t.Fatalf("Sessions/Playing status=%d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+	recReneg := callPlaybackInfo(itemAHex, "", dev1, `{}`)
+	if recReneg.Code != http.StatusOK {
+		t.Fatalf("mid-playback renegotiation PlaybackInfo status=%d, want 200 (body=%s)", recReneg.Code, recReneg.Body.String())
+	}
+	var pbReneg playbackInfoResponse
+	if err := json.Unmarshal(recReneg.Body.Bytes(), &pbReneg); err != nil {
+		t.Fatalf("decode pbReneg: %v", err)
+	}
+	if pbReneg.PlaySessionID != pbStart.PlaySessionID {
+		t.Fatalf("renegotiated PlaySessionID = %q, want reused %q", pbReneg.PlaySessionID, pbStart.PlaySessionID)
+	}
+
+	// 4. Different device (dev-2) is still strictly blocked with 429 + Retry-After.
+	recOther := callPlaybackInfo(itemAHex, "", dev2, `{}`)
+	if recOther.Code != http.StatusTooManyRequests || recOther.Header().Get("Retry-After") == "" {
+		t.Fatalf("second-device PlaybackInfo status=%d retry=%q, want 429", recOther.Code, recOther.Header().Get("Retry-After"))
 	}
 }
