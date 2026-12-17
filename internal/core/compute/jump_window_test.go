@@ -44,9 +44,56 @@ func TestBoundVideoBatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := helperwire.JobStartPayload{Mode: tc.mode, AudioStreamIndex: tc.audio, EncodeBackend: tc.backend, GridDurationMS: 4000, DurationMS: tc.duration, StartMS: 32000}
-			boundVideoBatch(&p, tc.batch)
+			boundFixedGridBatch(&p, 0, tc.batch)
 			if p.DurationMS != tc.want || p.StartMS != 32000 {
 				t.Fatalf("start=%d duration=%d, want 32000/%d", p.StartMS, p.DurationMS, tc.want)
+			}
+		})
+	}
+}
+
+func TestFixedGridWorkerBatchEndsAtScheduledBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		start, batch  int
+		total, wantMS int64
+		count         int
+		folded        bool
+	}{
+		{"before_folded_tail", 0, 1, 8249, 4000, 1, false},
+		{"through_folded_tail", 0, 2, 8249, 8249, 2, true},
+		{"cold_folded_tail", 1, 4, 8249, 4249, 1, true},
+		{"before_separate_tail", 0, 2, 8250, 8000, 2, false},
+		{"cold_separate_tail", 2, 4, 8250, 250, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const grid, origin int64 = 4000, 5500
+			startMS := origin + int64(tc.start)*grid
+			remaining := tc.total - int64(tc.start)*grid
+			req := SegmentRequest{SegmentIndex: tc.start, GridDurationMS: grid, TotalDurationMS: tc.total,
+				WindowSpec: &hwspec.WindowTranscodeSpec{StartMS: startMS, DurationMS: remaining}}
+			batch := req.limitBatchToEOF(tc.batch)
+			if batch != tc.count {
+				t.Fatalf("batch has %d slots, want %d", batch, tc.count)
+			}
+			video := helperwire.JobStartPayload{Mode: ModeWindowCMAF, AudioStreamIndex: -1,
+				StartSegment: tc.start, StartMS: startMS, GridDurationMS: grid, DurationMS: remaining}
+			boundFixedGridBatch(&video, tc.total, batch)
+			seek := buildSeekSpec(req, batch, 2)
+			if video.EndSegment != tc.start+batch || video.DurationMS != tc.wantMS ||
+				seek.StartMS != startMS || seek.DurationMS != tc.wantMS || seek.SegmentCount != batch {
+				t.Fatalf("video cold job and OpSeek disagree with schedule: %+v %+v", video, seek)
+			}
+			audio := helperwire.JobStartPayload{Mode: ModeAudioCMAF, AudioStreamIndex: 1,
+				StartSegment: tc.start, StartMS: startMS, GridDurationMS: grid, DurationMS: remaining}
+			boundFixedGridBatch(&audio, tc.total, batch)
+			if tc.folded {
+				if len(audio.SegmentSchedule) != batch || audio.SegmentSchedule[0].StartMS != startMS ||
+					audio.SegmentSchedule[batch-1].EndMS != origin+tc.total || audio.DurationMS != tc.wantMS {
+					t.Fatalf("folded audio batch has wrong source window: %+v", audio)
+				}
+			} else if len(audio.SegmentSchedule) != 0 || audio.DurationMS != remaining {
+				t.Fatalf("ordinary audio packet cuts changed: %+v", audio)
 			}
 		})
 	}

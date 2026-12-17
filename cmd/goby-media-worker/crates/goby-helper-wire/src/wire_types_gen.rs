@@ -166,6 +166,8 @@ pub struct JobStartPayload {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub start_segment: i32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub end_segment: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub segment_schedule: Vec<SegmentWindow>,
 }
 

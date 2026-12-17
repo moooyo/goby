@@ -304,20 +304,9 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 		t.Fatalf("expected Node A to reject revoked ticket immediately with 401, got %d", r2.StatusCode)
 	}
 
-	// 4. Real Rust goby-media-worker execution test: Tier 2 Audio-Only CMAF + Tier 3 4s Grid AV1 CMAF via HelperPoolRunner!
-	if helperBin := compute.ResolveLocalHelperBin(""); hasRealFFmpeg && helperBin != "" {
-		helperPool := gpupool.New(gpupool.Config{
-			HelperBin:  helperBin,
-			HelperArgs: []string{"--profile", "gpu"},
-			PoolSize:   1,
-			CacheDir:   t.TempDir(),
-			Hardware:   hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
-		})
-		if err := helperPool.Start(ctx); err != nil {
-			t.Fatalf("start goby-media-worker pool: %v", err)
-		}
-		defer func() { _ = helperPool.Close(context.Background()) }()
-		runner := &compute.HelperPoolRunner{Pool: helperPool, Hardware: hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}}
+	// 4. Run both CMAF modes against the same split workers as the server.
+	if videoPool, audioPool := nodeA.helperRuntime.VideoPool, nodeA.helperRuntime.CPUPool; hasRealFFmpeg && videoPool != nil && audioPool != nil {
+		runner := &compute.HelperPoolRunner{Pool: videoPool, AudioPool: audioPool, Hardware: hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}}
 
 		// Tier 2: Audio-Only CMAF transcode (AAC -> Opus CMAF).
 		var audioInit []byte

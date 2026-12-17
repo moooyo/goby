@@ -122,6 +122,18 @@ type SegmentRequest struct {
 	SkipInitialCacheCheck bool
 }
 
+// limitBatchToEOF is shared by the scheduler's coverage and worker consumption.
+func (r SegmentRequest) limitBatchToEOF(batch int) int {
+	count := int64(len(r.SegmentSchedule))
+	if count == 0 {
+		count = cmaf.NewFixedGridSchedule(r.TotalDurationMS, r.GridDurationMS).Count()
+	}
+	if remaining := count - int64(max(0, r.SegmentIndex)); remaining > 0 {
+		return int(min(int64(batch), remaining))
+	}
+	return batch
+}
+
 func (r SegmentRequest) Timeline() segcache.Timeline {
 	grid := r.GridDurationMS
 	if grid <= 0 {
@@ -1509,6 +1521,6 @@ func buildSeekSpec(req SegmentRequest, segmentCount int, seekEpoch uint64) helpe
 		spec.DurationMS = req.WindowSpec.DurationMS
 	}
 	spec.StartMS, spec.SeekAnchorMS = startMS, startMS
-	spec.DurationMS = boundGridBatch(spec.DurationMS, gridMS, segmentCount)
+	spec.DurationMS = fixedGridBatchDuration(req.TotalDurationMS, gridMS, req.SegmentIndex, segmentCount, spec.DurationMS)
 	return spec
 }

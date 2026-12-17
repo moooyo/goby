@@ -139,6 +139,7 @@
     { "go": "OutputFraming", "json": "output_framing", "go_type": "string", "rust_type": "String", "omit_empty": true },
     { "go": "StreamEpoch", "json": "stream_epoch", "go_type": "uint32", "rust_type": "u32", "omit_empty": true },
     { "go": "StartSegment", "json": "start_segment", "go_type": "int", "rust_type": "i32", "omit_empty": true },
+    { "go": "EndSegment", "json": "end_segment", "go_type": "int", "rust_type": "i32", "omit_empty": true },
     { "go": "SegmentSchedule", "json": "segment_schedule", "go_type": "[]SegmentWindow", "rust_type": "Vec<SegmentWindow>", "omit_empty": true }
   ],
   "job_specs": [

@@ -149,6 +149,7 @@ type JobStartPayload struct {
 	OutputFraming           string          `json:"output_framing,omitempty"`
 	StreamEpoch             uint32          `json:"stream_epoch,omitempty"`
 	StartSegment            int             `json:"start_segment,omitempty"`
+	EndSegment              int             `json:"end_segment,omitempty"`
 	SegmentSchedule         []SegmentWindow `json:"segment_schedule,omitempty"`
 }
 

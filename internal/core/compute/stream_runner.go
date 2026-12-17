@@ -112,10 +112,10 @@ func (s *Scheduler) defaultBatchSize() int {
 
 func (s *Scheduler) effectiveBatchSize(req SegmentRequest) int {
 	b := s.defaultBatchSize()
-	if req.MaxBatchSegments > 0 && req.MaxBatchSegments < b {
-		return req.MaxBatchSegments
+	if req.MaxBatchSegments > 0 {
+		b = min(b, req.MaxBatchSegments)
 	}
-	return b
+	return req.limitBatchToEOF(b)
 }
 
 func (s *Scheduler) runActiveStream(st *activeStream, req SegmentRequest) {

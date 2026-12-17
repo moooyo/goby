@@ -2270,6 +2270,94 @@ mod tests {
     }
 
     #[test]
+    fn real_aac_keeps_folded_tail_in_last_scheduled_segment() {
+        let root = std::env::temp_dir();
+        let pid = std::process::id();
+        let wav_path = root.join(format!("goby-aac-fixed-grid-tail-{pid}.wav"));
+        let _wav_guard = TempFileGuard(wav_path.clone());
+        write_test_wav(&wav_path, 48_000, 2, 9);
+
+        let schedule = [
+            goby_helper_wire::SegmentWindow {
+                start_ms: 0,
+                end_ms: 4_000,
+            },
+            goby_helper_wire::SegmentWindow {
+                start_ms: 4_000,
+                end_ms: 8_249,
+            },
+        ];
+        for start_segment in 0..schedule.len() {
+            let out_path = root.join(format!(
+                "goby-aac-fixed-grid-tail-{pid}-{start_segment}.wire"
+            ));
+            let _out_guard = TempFileGuard(out_path.clone());
+            let start_ms = schedule[start_segment].start_ms;
+            let end_ms = schedule.last().unwrap().end_ms;
+            let job = JobStartPayload {
+                job_id: format!("tail-{start_segment}"),
+                mode: "audio_cmaf".into(),
+                input_mode: "local_file".into(),
+                input_url: wav_path.to_string_lossy().into_owned(),
+                start_ms,
+                duration_ms: end_ms - start_ms,
+                grid_duration_ms: 4_000,
+                start_segment: start_segment as i32,
+                segment_schedule: schedule[start_segment..].to_vec(),
+                audio_stream_index: Some(0),
+                audio_codec: "aac".into(),
+                audio_channels: 2,
+                audio_sample_rate: 48_000,
+                threads: 1,
+                ..Default::default()
+            };
+            let result = run_audio_cmaf(
+                &job,
+                &AudioSessionCache::new(),
+                None,
+                File::create(&out_path).unwrap(),
+                None,
+                &Arc::new(CancelState::new()),
+            );
+            assert!(result.ok && result.frames > 0, "{result:?}");
+            let wire = std::fs::read(&out_path).unwrap();
+            let mut off = 0;
+            let mut parts = Vec::new();
+            let mut segments = Vec::new();
+            while off < wire.len() {
+                let size = goby_mediaframe::HEADER_SIZE;
+                let hdr = &wire[off..off + size];
+                let kind = hdr[2] & 0x0f;
+                let index = u32::from_be_bytes(hdr[8..12].try_into().unwrap());
+                let payload_len = u32::from_be_bytes(hdr[28..32].try_into().unwrap()) as usize;
+                if kind == goby_mediaframe::TYPE_PART {
+                    let start_us = i64::from_be_bytes(hdr[16..24].try_into().unwrap());
+                    let duration_us = u32::from_be_bytes(hdr[24..28].try_into().unwrap());
+                    parts.push((index, start_us + i64::from(duration_us)));
+                } else if kind == goby_mediaframe::TYPE_SEG_DONE {
+                    segments.push(index);
+                }
+                off += size + payload_len;
+            }
+            let last_segment = schedule.len() as u32 - 1;
+            assert_eq!(
+                segments,
+                (start_segment as u32..=last_segment).collect::<Vec<_>>()
+            );
+            let &(last_index, last_end_us) = parts.last().expect("encoded audio parts");
+            assert_eq!(
+                last_index, last_segment,
+                "AAC tail must not spill into an unadvertised slot"
+            );
+            // The AAC encoder adds 1024 samples of decoder priming; Goby anchors
+            // nonnegative CMAF time at the batch start. Retain the final packet
+            // rather than discarding valid samples to hide the priming delay.
+            let expected_end_us = end_ms * 1_000 + 1_024 * 1_000_000 / 48_000;
+            assert!((last_end_us - expected_end_us).abs() <= 1, "{parts:?}");
+        }
+    }
+
+    #[test]
     fn warm_audio_session_reuses_swr_fifo_conv_buf_and_enc_frame_across_windows_and_seeks() {
         let wav_path = std::env::temp_dir().join(format!(
             "goby-audio-warm-reuse-{}.wav",

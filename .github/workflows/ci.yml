@@ -84,6 +84,16 @@ jobs:
             fi
           done
           goby-video-worker --probe-hw --backend software
+      - name: Real H.264 and AAC encoded tail regression
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOBY_PG17_TEST_URL: postgres://goby:goby-ci-password@postgres:5432/goby_test?sslmode=disable
+          GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-video-worker
+        run: |
+          go test -mod=readonly -v -count=1 -timeout 3m \
+            -run '^TestPG17RealEncodedSegmentTail$' ./cmd/goby | tee /tmp/goby-encoded-tail.log
+          grep -q '^--- PASS: TestPG17RealEncodedSegmentTail ' /tmp/goby-encoded-tail.log
       - name: PG17 + FFmpeg + Rust worker E2E verification
         shell: bash
         env:

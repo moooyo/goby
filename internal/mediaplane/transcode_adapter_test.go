@@ -45,6 +45,29 @@ func TestDefaultAudioBitrateBPS(t *testing.T) {
 	}
 }
 
+func TestTranscodeAdapterUsesTheDeliveredWindowForFixedGrid(t *testing.T) {
+	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{})
+	for _, mode := range []string{TranscodeModeWindowCMAF, TranscodeModeAudioCMAF} {
+		t.Run(mode, func(t *testing.T) {
+			req, err := adapter.BuildSegmentRequest(t.Context(), TranscodeRequest{
+				Mode: mode, GridMS: 4000, Asset: AssetMeta{DurationMS: 13_749},
+				Claims:       ticket.Claims{SegmentStartMS: 5500, SegmentEndMS: 14_000},
+				SegmentIndex: 1, StartMS: 9500, DurationMS: 4249,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req.TotalDurationMS != 8249 {
+				t.Fatalf("worker presentation duration = %d, want the clamped 8249 ms window", req.TotalDurationMS)
+			}
+			if mode == TranscodeModeWindowCMAF && req.WindowSpec.DurationMS != 4249 ||
+				mode == TranscodeModeAudioCMAF && req.AudioSpec.DurationMS != 4249 {
+				t.Fatal("worker duration must include the complete folded slot")
+			}
+		})
+	}
+}
+
 func TestTranscodeAdapterBuildSegmentRequestAudioBitrateScaling(t *testing.T) {
 	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{})
 	ctx := context.Background()

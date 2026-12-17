@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
@@ -301,15 +302,45 @@ func (r *HelperPoolRunner) BatchSize() int {
 	return DefaultRemoteBatchSegments
 }
 
-// End finite video-only batches at the encoder for both software and hardware.
-func boundVideoBatch(p *helperwire.JobStartPayload, batch int) {
-	if batch > 0 && p.Mode == ModeWindowCMAF && p.AudioStreamIndex < 0 {
-		p.DurationMS = boundGridBatch(p.DurationMS, p.GridDurationMS, batch)
+// boundFixedGridBatch keeps encoder work and emitted segment IDs within the
+// requested batch. A folded last slot can extend beyond its nominal grid end.
+func boundFixedGridBatch(p *helperwire.JobStartPayload, totalMS int64, batch int) {
+	if batch <= 0 || len(p.SegmentSchedule) > 0 || (p.Mode == ModeWindowCMAF && p.AudioStreamIndex >= 0) {
+		return
+	}
+	gridMS, start := p.GridDurationMS, int64(p.StartSegment)
+	schedule := cmaf.NewFixedGridSchedule(totalMS, gridMS)
+	if p.Mode == ModeAudioCMAF {
+		// Preserve normal audio packet cuts and continuous encoding unless this
+		// job contains a folded tail. Its existing explicit-window mux path
+		// then keeps the remaining packets in the last advertised slot.
+		last, ok := schedule.SegmentAt(schedule.Count() - 1)
+		if !ok || last.DurationMS() <= gridMS || schedule.Count()-start > int64(batch) {
+			return
+		}
+		originMS := p.StartMS - start*gridMS
+		for idx := start; idx < schedule.Count(); idx++ {
+			slot, _ := schedule.SegmentAt(idx)
+			p.SegmentSchedule = append(p.SegmentSchedule, helperwire.SegmentWindow{
+				StartMS: originMS + slot.StartMS, EndMS: originMS + slot.EndMS,
+			})
+		}
+		p.DurationMS = last.EndMS - start*gridMS
+		return
+	}
+	p.DurationMS = fixedGridBatchDuration(totalMS, gridMS, p.StartSegment, batch, p.DurationMS)
+	if schedule.Count() > 0 {
+		p.EndSegment = int(min(start+int64(batch), schedule.Count()))
 	}
 }
 
-func boundGridBatch(durationMS, gridMS int64, batch int) int64 {
+func fixedGridBatchDuration(totalMS, gridMS int64, start, batch int, durationMS int64) int64 {
 	limitMS := int64(batch) * gridMS
+	schedule := cmaf.NewFixedGridSchedule(totalMS, gridMS)
+	last, ok := schedule.SegmentAt(min(int64(start)+int64(batch), schedule.Count()) - 1)
+	if ok {
+		limitMS = last.EndMS - int64(start)*gridMS
+	}
 	if durationMS > 0 {
 		return min(durationMS, limitMS)
 	}
@@ -467,8 +498,9 @@ func (r *HelperPoolRunner) RunSeekableStreamWithHandle(
 	if req.MaxBatchSegments > 0 && req.MaxBatchSegments < maxSegs {
 		maxSegs = req.MaxBatchSegments
 	}
+	maxSegs = req.limitBatchToEOF(maxSegs)
 	setActiveBatchSize(ctx, maxSegs)
-	boundVideoBatch(&basePayload, maxSegs)
+	boundFixedGridBatch(&basePayload, req.TotalDurationMS, maxSegs)
 
 	consumeOpts := MediaFrameConsumeOptions{
 		Chunked:     chunked,

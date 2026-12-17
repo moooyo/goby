@@ -167,12 +167,7 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 			return f, err
 		}
 	}
-	totalDurMS := req.Asset.DurationMS
-	if req.Claims.SegmentEndMS > req.Claims.SegmentStartMS {
-		totalDurMS = req.Claims.SegmentEndMS - req.Claims.SegmentStartMS
-	} else if req.Claims.SegmentStartMS > 0 && req.Asset.DurationMS > req.Claims.SegmentStartMS {
-		totalDurMS = req.Asset.DurationMS - req.Claims.SegmentStartMS
-	}
+	totalDurMS := resolveMediaWindow(ctx, &req.Claims, req.Asset.DurationMS).durationMS
 	segReq := compute.SegmentRequest{
 		SeekByTime:            req.SeekByTime,
 		SessionID:             req.Claims.PlaybackSession(),

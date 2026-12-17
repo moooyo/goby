@@ -214,6 +214,7 @@ pub struct CmafWriter {
     neg_ts_locked: bool,
     rebase_decided: bool,
     next_seq: u32,
+    last_grid_segment: Option<u32>,
     current_seg: Option<u32>,
     current_seg_start_us: i64,
     current_seg_dur_us: u64,
@@ -246,6 +247,7 @@ impl CmafWriter {
             neg_ts_locked: false,
             rebase_decided: false,
             next_seq,
+            last_grid_segment: None,
             current_seg: None,
             current_seg_start_us: 0,
             current_seg_dur_us: 0,
@@ -755,6 +757,8 @@ impl CmafWriter {
         if self.cfg.track_flags & FLAG_VIDEO == 0 {
             return slot;
         }
+        let cap = self.last_grid_segment.unwrap_or(u32::MAX);
+        let slot = slot.min(cap);
         // The encoder forces a closed GOP at each grid boundary, but rebasing
         // the first DTS to the seek anchor can shift the next IDR slightly
         // before the boundary. Never split the GOP at a later non-IDR part.
@@ -771,7 +775,7 @@ impl CmafWriter {
         if slot == current {
             let next_grid_us = (i64::from(current - self.cfg.start_segment) + 1) * grid_us;
             if next_grid_us.saturating_sub(elapsed_us) <= 83_334 {
-                return current.saturating_add(1);
+                return current.saturating_add(1).min(cap);
             }
         }
         current.max(slot)
@@ -915,6 +919,13 @@ impl CmafFileOutput {
             cancel: Arc::clone(cancel),
             write_failed: false,
         }
+    }
+
+    /// Keep a bounded video batch's final IDR in its last scheduled slot,
+    /// even if the encoder starts a new GOP inside a folded tail. Zero is unbounded.
+    pub fn with_end_segment(mut self, end_segment: u32) -> Self {
+        self.writer.last_grid_segment = end_segment.checked_sub(1);
+        self
     }
 
     pub fn set_track(&mut self, cfg: TrackConfig) -> Result<(), String> {
@@ -1670,6 +1681,25 @@ mod tests {
         assert_eq!(writer.resolve_seg_index(100_479_733, false), 25);
         writer.cfg.track_flags = FLAG_AUDIO;
         assert_eq!(writer.resolve_seg_index(99_979_733, true), 24);
+    }
+
+    #[test]
+    fn bounded_video_grid_keeps_tail_idrs_in_the_final_slot() {
+        let mut writer = CmafWriter::new(MediaFrameConfig {
+            stream_epoch: 1,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 5000,
+            start_sequence: 0,
+            start_segment: 1,
+            schedule: Vec::new(),
+            track_flags: FLAG_VIDEO,
+        });
+        writer.last_grid_segment = Some(2);
+        writer.current_seg = Some(1);
+        assert_eq!(writer.resolve_seg_index(8_975_000, true), 2);
+        writer.current_seg = Some(2);
+        assert_eq!(writer.resolve_seg_index(12_975_000, true), 2);
+        assert_eq!(writer.resolve_seg_index(13_000_000, true), 2);
     }
 
     #[test]

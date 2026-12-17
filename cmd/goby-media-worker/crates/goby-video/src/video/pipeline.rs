@@ -147,10 +147,26 @@ fn preseed_frame_ring(ret_tx: &mpsc::SyncSender<SendAvFrame>, count: usize) {
 struct SeekBarrier {
     start_ms: i64,
     start_seg: u32,
+    end_seg: u32,
     seek_epoch: u64,
     seek_anchor_ms: i64,
     grid_ms: i64,
     arena_file: Option<File>,
+}
+
+impl SeekBarrier {
+    fn into_output(self, out: File, cancel: &Arc<CancelState>) -> CmafFileOutput {
+        let framing = MediaFrameConfig {
+            stream_epoch: self.seek_epoch as u32,
+            grid_duration_ms: self.grid_ms,
+            anchor_start_ms: self.seek_anchor_ms,
+            start_sequence: 0,
+            start_segment: self.start_seg,
+            schedule: Vec::new(),
+            track_flags: goby_mediaframe::FLAG_VIDEO,
+        };
+        CmafFileOutput::new(out, self.arena_file, framing, cancel).with_end_segment(self.end_seg)
+    }
 }
 
 struct DecodedFrameMsg {
@@ -370,6 +386,11 @@ impl<'a> VideoDemuxDecoder<'a> {
             SeekBarrier {
                 start_ms,
                 start_seg,
+                end_seg: if seek.spec.segment_count > 0 {
+                    start_seg.saturating_add(seek.spec.segment_count as u32)
+                } else {
+                    0
+                },
                 seek_epoch: seek.spec.seek_epoch,
                 seek_anchor_ms,
                 grid_ms,
@@ -825,7 +846,8 @@ pub fn run_window_cmaf(
     };
 
     let out_file_dup = out_file.try_clone().ok();
-    let mut cmaf = CmafFileOutput::new(out_file, arena_file, framing, cancel);
+    let mut cmaf = CmafFileOutput::new(out_file, arena_file, framing, cancel)
+        .with_end_segment(job.end_segment.max(0) as u32);
 
     let mut reused_session = false;
     let mut header_written = false;
@@ -1306,16 +1328,7 @@ fn run_window_cmaf_unified(
                             format!("clone output fd for cold-init seek failed: {}", e),
                         )
                     })?;
-                    let new_framing = MediaFrameConfig {
-                        stream_epoch: barrier.seek_epoch as u32,
-                        grid_duration_ms: barrier.grid_ms,
-                        anchor_start_ms: barrier.seek_anchor_ms,
-                        start_sequence: 0,
-                        start_segment: barrier.start_seg,
-                        schedule: Vec::new(),
-                        track_flags: goby_mediaframe::FLAG_VIDEO,
-                    };
-                    *cmaf = CmafFileOutput::new(new_out, barrier.arena_file, new_framing, cancel);
+                    *cmaf = barrier.into_output(new_out, cancel);
                 }
                 hw.flush_placebo_cache();
                 continue;
@@ -1544,17 +1557,7 @@ fn run_window_cmaf_unified(
                                 break;
                             }
                         };
-                        let new_framing = MediaFrameConfig {
-                            stream_epoch: barrier.seek_epoch as u32,
-                            grid_duration_ms: barrier.grid_ms,
-                            anchor_start_ms: barrier.seek_anchor_ms,
-                            start_sequence: 0,
-                            start_segment: barrier.start_seg,
-                            schedule: Vec::new(),
-                            track_flags: goby_mediaframe::FLAG_VIDEO,
-                        };
-                        *cmaf =
-                            CmafFileOutput::new(new_out, barrier.arena_file, new_framing, cancel);
+                        *cmaf = barrier.into_output(new_out, cancel);
                         if let Err(e) = cmaf.set_track(seek_track_cfg.clone()) {
                             stop_s3.store(true, Ordering::Release);
                             stage3_result = Err(JobResult::error("mux_init_failed", true, e));
@@ -2215,6 +2218,54 @@ mod tests {
     }
 
     #[test]
+    fn video_batch_keeps_folded_tail_frames_in_the_last_slot() {
+        let in_path = unique_temp_path("folded-tail-in", "mp4");
+        let _in_guard = TempFileGuard(in_path.clone());
+        if !write_synthetic_h264_mp4(&in_path, 160, 120, 24, 198) {
+            return;
+        }
+
+        for (start_ms, duration_ms, end_segment, expected_segments, expected_frames) in [
+            (0, 8249, 2, &[0, 1][..], 198),
+            (4000, 4249, 2, &[1][..], 102),
+            (8000, 250, 3, &[2][..], 6),
+        ] {
+            let out_path = unique_temp_path("folded-tail-out", "mf");
+            let _out_guard = TempFileGuard(out_path.clone());
+            let hw = PersistentHwState::software_only();
+            let cancel = Arc::new(CancelState::new());
+            let mut job = base_test_job(&in_path, start_ms, duration_ms);
+            job.grid_duration_ms = 4000;
+            job.start_segment = (start_ms / job.grid_duration_ms) as i32;
+            job.end_segment = end_segment;
+            let out_file = File::create(&out_path).expect("create output file");
+            let res = run_window_cmaf(&job, &hw, None, out_file, None, &cancel);
+            assert!(res.ok, "expected ok result, got {res:?}");
+            assert_eq!(res.frames, expected_frames);
+
+            let wire = std::fs::read(&out_path).expect("read mediaframe output");
+            let frames = parse_mediaframe_stream(&wire);
+            let completed: Vec<_> = frames
+                .iter()
+                .filter(|f| f.frame_type == TYPE_SEG_DONE)
+                .map(|f| f.seg_index)
+                .collect();
+            assert_eq!(completed, expected_segments);
+            for seg in expected_segments {
+                let part = frames
+                    .iter()
+                    .find(|f| f.frame_type == TYPE_PART && f.seg_index == *seg);
+                assert_ne!(part.expect("first part").flags & FLAG_IDR, 0);
+            }
+            assert!(frames.iter().any(|f| {
+                f.frame_type == TYPE_PART
+                    && f.seg_index == *expected_segments.last().unwrap()
+                    && f.start_us + i64::from(f.duration_us) >= 8_208_000
+            }));
+        }
+    }
+
+    #[test]
     fn async_3stage_pipeline_midstream_cancel_exits_cleanly_without_deadlock() {
         let in_path = unique_temp_path("cancel-in", "mp4");
         let _in_guard = TempFileGuard(in_path.clone());
@@ -2578,8 +2629,9 @@ mod tests {
                                 segment_count: 2,
                                 seek_epoch: 2,
                                 seek_anchor_ms: 8000,
-                                total_duration_ms: 20_000,
+                                total_duration_ms: 12_200,
                                 segment_grid_ms: 2000,
+                                duration_ms: 4200,
                                 ..Default::default()
                             },
                             None,
@@ -2782,6 +2834,9 @@ mod tests {
             vec![4, 5],
             "expected TYPE_SEG_DONE for post-seek segments 4 and 5"
         );
+        assert!(e2_parts.iter().any(|f| {
+            f.seg_index == 5 && f.start_us + i64::from(f.duration_us) >= 12_198_000
+        }));
     }
 
     #[test]
