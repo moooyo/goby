@@ -1,38 +1,78 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test as base, type Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { createServer } from 'node:http';
 import { mkdirSync, readFileSync } from 'node:fs';
-import { stripTypeScriptTypes } from 'node:module';
+import { createServer, type RequestListener, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createServer as createViteServer } from 'vite';
 
-// No live server or downloaded fixtures. Chromium produces AVC, Go packages it,
-// and the production player consumes the result over a window-relative HTTP API.
-test('non-keyframe window presents the first second and rejects an in-range missing fragment', async ({ page }, testInfo) => {
+const playerRoot = fileURLToPath(new URL('../', import.meta.url));
+const repoRoot = resolve(playerRoot, '../..');
+const mseModule = '/src/lib/mediaframe/msePlayer.ts';
+
+// Serve the actual module graph on a private loopback origin, without the
+// application dev proxy. Only the HTTP media responses are fixtures.
+const test = base.extend<{ serveFixture: (media: RequestListener) => Promise<string> }>({
+  serveFixture: async ({}, use, testInfo) => {
+    const vite = await createViteServer({
+      root: playerRoot,
+      configFile: false,
+      appType: 'custom',
+      cacheDir: testInfo.outputPath('vite-cache'),
+      server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    });
+    let server: Server | undefined;
+    try {
+      await use(async (media) => {
+        const http = createServer((req, res) => {
+          res.setHeader('Cache-Control', 'no-store');
+          if (req.url === '/') {
+            res.setHeader('Content-Type', 'text/html');
+            return res.end('<!doctype html><video muted playsinline></video>');
+          }
+          vite.middlewares(req, res, () => media(req, res));
+        });
+        server = http;
+        await new Promise<void>((ready, reject) => {
+          http.once('error', reject).listen(0, '127.0.0.1', ready);
+        });
+        return `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+      });
+    } finally {
+      if (server) {
+        const closed = new Promise<void>((done) => server!.close(() => done()));
+        server.closeAllConnections();
+        await closed;
+      }
+      await vite.close();
+    }
+  },
+});
+
+// Chromium synthesizes AVC, Go packages it, and the player consumes real fMP4
+// fragments over a window-relative HTTP API.
+test('non-keyframe window presents the first second and rejects an in-range missing fragment', async ({ page, serveFixture }, testInfo) => {
   const dir = testInfo.outputPath('media');
   mkdirSync(dir, { recursive: true });
   const requests: number[] = [];
   let missing = false;
-  await page.route('http://127.0.0.1/**', (route) => {
-    const url = new URL(route.request().url());
+  const origin = await serveFixture((req, res) => {
+    const url = new URL(req.url!, 'http://127.0.0.1');
     const file = url.pathname.slice(1);
-    if (!file) return route.fulfill({ contentType: 'text/html', body: '<video muted playsinline></video>' });
-    if (/^[a-zA-Z]+\.ts$/.test(file)) {
-      const source = readFileSync(resolve('src/lib/mediaframe', file), 'utf8');
-      return route.fulfill({ contentType: 'text/javascript', body: stripTypeScriptTypes(source) });
-    }
-    if (file === 'init.mp4') return route.fulfill({ path: resolve(dir, file), contentType: 'video/mp4' });
-    if (!/^(at|0|1)\.m4s$/.test(file)) return route.fulfill({ status: 404 });
+    if (file === 'init.mp4') return res.writeHead(200, { 'Content-Type': 'video/mp4' }).end(readFileSync(resolve(dir, file)));
+    if (!/^(at|0|1)\.m4s$/.test(file)) return res.writeHead(404).end();
     const idx = file === 'at.m4s' ? Number(Number(url.searchParams.get('from_ms')) >= 3000) : Number(file[0]);
     requests.push(idx);
-    if (missing && idx === 1) return route.fulfill({ status: 404 });
-    return route.fulfill({ path: resolve(dir, `${idx + 1}.m4s`), contentType: 'video/mp4', headers: {
-      'X-Goby-Seg-Index': String(idx), 'X-Goby-Seg-Count': '2', 'X-Goby-Seg-End-MS': idx ? '5500' : '3000',
-    } });
+    if (missing && idx === 1) return res.writeHead(404).end();
+    res.writeHead(200, {
+      'Content-Type': 'video/mp4',
+      'X-Goby-Seg-Index': idx, 'X-Goby-Seg-Count': 2, 'X-Goby-Seg-End-MS': idx ? 5500 : 3000,
+    }).end(readFileSync(resolve(dir, `${idx + 1}.m4s`)));
   });
-  await page.goto('http://127.0.0.1/');
+  await page.goto(origin);
   await packageVideo(page, dir);
-  const exercise = () => page.evaluate(async () => {
-    const modulePath = '/msePlayer.ts';
+  const exercise = () => page.evaluate(async (modulePath) => {
     const { NativeMediaFramePlayer, detectNativeMseEngine } = await import(modulePath);
     const video = document.querySelector('video')!;
     const manifest = { duration_ms: 5500, preroll_ms: 1000, grid_duration_ms: 4000, video: {
@@ -59,7 +99,7 @@ test('non-keyframe window presents the first second and rejects an in-range miss
     video.cancelVideoFrameCallback(frame);
     player!.destroy();
     return { first, green, result, end };
-  });
+  }, mseModule);
   const control = await exercise();
   expect(control.result).toBe('ended');
   expect(control.first).toBeGreaterThanOrEqual(0.99);
@@ -70,6 +110,110 @@ test('non-keyframe window presents the first second and rejects an in-range miss
   missing = true;
   await page.reload();
   expect((await exercise()).result).toContain('404');
+});
+
+test('forward quota recovery during rapid seeks preserves the last target', async ({ page, serveFixture }, testInfo) => {
+  const dir = testInfo.outputPath('quota-media');
+  mkdirSync(dir, { recursive: true });
+  const seeks: number[] = [];
+  const origin = await serveFixture((req, res) => {
+    const url = new URL(req.url!, 'http://127.0.0.1');
+    const file = url.pathname.slice(1);
+    if (file === 'init.mp4') return res.end(readFileSync(resolve(dir, file)));
+    if (!/^(at|0|1|2)\.m4s$/.test(file)) return res.writeHead(404).end();
+    const from = Number(url.searchParams.get('from_ms'));
+    const idx = file === 'at.m4s' ? Math.floor(from / 4000) : Number(file[0]);
+    if (![0, 1, 2].includes(idx)) return res.writeHead(404).end();
+    if (file === 'at.m4s') seeks.push(from);
+    res.writeHead(200, {
+      'Content-Type': 'video/mp4',
+      'X-Goby-Seg-Index': idx, 'X-Goby-Seg-Count': 3, 'X-Goby-Seg-End-MS': (idx + 1) * 4000,
+    }).end(readFileSync(resolve(dir, `${idx}.m4s`)));
+  });
+  // Hold the seek debounce clock, not the browser's media events or decoder.
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(now + 60_000);
+  await page.goto(origin);
+  await packageVideo(page, dir);
+
+  const eviction = await test.step('Drain queued media during the pending seek', () => page.evaluate(async ({ mseModule, queueModule }) => {
+    const { NativeMediaFramePlayer }: typeof import('../src/lib/mediaframe/msePlayer.ts') = await import(mseModule);
+    const { SourceBufferQueue }: typeof import('../src/lib/mediaframe/sourceBufferQueue.ts') = await import(queueModule);
+    const video = document.querySelector('video')!;
+    let buffer!: SourceBuffer;
+    const player = new NativeMediaFramePlayer({
+      video, startSec: 8, resolveUrl: (path) => path,
+      manifest: { duration_ms: 12000, grid_duration_ms: 4000, video: {
+        codec: 'avc1.42001e', init_url: '/init.mp4', segment_url_template: '/{index}.m4s',
+        seek_url_template: '/at.m4s?from_ms={ms}',
+      } },
+    }, { kind: 'standard', ctor: class extends MediaSource {
+      override addSourceBuffer(mime: string): SourceBuffer {
+        buffer = super.addSourceBuffer(mime);
+        return buffer;
+      }
+    } });
+    const once = (target: EventTarget, name: string) => new Promise<void>((done) => {
+      target.addEventListener(name, () => done(), { once: true });
+    });
+    const loaded = once(video, 'loadeddata');
+    player.attach();
+    await loaded;
+    while (buffer.buffered.end(0) < 11.95 || buffer.updating) await once(buffer, 'updateend');
+
+    const seek = (sec: number) => {
+      const seeking = once(video, 'seeking');
+      video.currentTime = sec;
+      return seeking;
+    };
+    // Leave the first seek's real fragment queued while the second seek cancels
+    // its pump. Do not try to deliver more network data after cancellation.
+    const drain = SourceBufferQueue.prototype.drain;
+    const queued = new Promise<InstanceType<typeof SourceBufferQueue>>((done) => {
+      SourceBufferQueue.prototype.drain = function () {
+        if (this.getPendingBytes() > 0) done(this);
+      };
+    });
+    await seek(4.5);
+    const queue = await queued;
+    await seek(1.5);
+    SourceBufferQueue.prototype.drain = drain;
+
+    let quotaHits = 0;
+    const append = buffer.appendBuffer;
+    buffer.appendBuffer = () => {
+      quotaHits++;
+      buffer.appendBuffer = append;
+      throw new DOMException('Injected SourceBuffer quota', 'QuotaExceededError');
+    };
+    const removed = new Promise<{ start: number; end: number }>((done) => {
+      const remove = buffer.remove;
+      buffer.remove = (start, end) => {
+        buffer.remove = remove;
+        remove.call(buffer, start, end);
+        void once(buffer, 'updateend').then(() => done({ start, end }));
+      };
+    });
+    queue.drain();
+    const { start, end } = await removed;
+    return { start, end, quotaHits, remainingRanges: buffer.buffered.length };
+  }, { mseModule, queueModule: '/src/lib/mediaframe/sourceBufferQueue.ts' }), { timeout: 8000 });
+  expect(eviction).toEqual({ start: 8, end: expect.closeTo(12, 1), quotaHits: 1, remainingRanges: 0 });
+  expect(seeks).toEqual([8000, 4500]);
+
+  await page.clock.runFor(1000);
+  await page.clock.resume();
+  await expect.poll(() => seeks, { timeout: 5000 }).toEqual([8000, 4500, 1500]);
+  const shown = await test.step('Present a decoded frame at the last target', () => page.evaluate(async () => {
+    const video = document.querySelector('video')!;
+    const frame = new Promise<number>((done) => {
+      video.requestVideoFrameCallback((_, meta) => done(meta.mediaTime));
+    });
+    await video.play();
+    return frame;
+  }), { timeout: 8000 });
+  expect(shown).toBeCloseTo(1.5, 1);
 });
 
 async function packageVideo(page: Page, dir: string) {
@@ -103,28 +247,22 @@ async function packageVideo(page: Page, dir: string) {
     encoder.close();
     return { config, samples };
   });
-  execFileSync('go', ['run', '../../scripts/browser-cmaf-fixture.go', dir], { input: JSON.stringify(input) });
+  execFileSync('go', ['run', './scripts/browser-cmaf-fixture.go', dir], {
+    cwd: repoRoot,
+    input: JSON.stringify(input),
+  });
   expect(readFileSync(resolve(dir, '1.m4s')).toString('latin1').split('moof').length).toBeGreaterThan(2);
 }
 
-test('bounded parallel remux downloads fill the same playable range faster under per-request pacing', async ({ page }, testInfo) => {
+test('bounded parallel remux downloads fill the same playable range under the server cap', async ({ page, serveFixture }, testInfo) => {
   const dir = testInfo.outputPath('paced-media');
   mkdirSync(dir, { recursive: true });
   let active = 0;
   let peak = 0;
   let limit = 4;
   const requests: number[] = [];
-  const server = createServer((req, res) => {
+  const origin = await serveFixture((req, res) => {
     const name = req.url!.slice(1);
-    res.setHeader('Cache-Control', 'no-store');
-    if (!name) {
-      res.setHeader('Content-Type', 'text/html');
-      return res.end('<video muted playsinline></video>');
-    }
-    if (/^[a-zA-Z]+\.ts$/.test(name)) {
-      res.setHeader('Content-Type', 'text/javascript');
-      return res.end(stripTypeScriptTypes(readFileSync(resolve('src/lib/mediaframe', name), 'utf8')));
-    }
     if (name === 'init.mp4') return res.end(readFileSync(resolve(dir, name)));
     const match = /^remux\/video\/seg\/([012])\.m4s$/.exec(name);
     if (!match) return res.writeHead(404).end();
@@ -146,163 +284,94 @@ test('bounded parallel remux downloads fill the same playable range faster under
     }, 60);
     res.once('close', () => { clearInterval(timer); active--; });
   });
-  await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
-  try {
-    const address = server.address();
-    if (!address || typeof address === 'string') throw new Error('no loopback listener');
-    await page.goto(`http://127.0.0.1:${address.port}/`);
-    await packageVideo(page, dir);
-    const expected = ['init.mp4', '0.m4s', '1.m4s', '2.m4s']
-      .reduce((n, file) => n + readFileSync(resolve(dir, file)).length, 0);
-    for (const [width, cap] of [[1, 4], [3, 4], [4, 3], [4, 2], [4, 1]] as const) {
-      limit = cap;
-      peak = 0;
-      requests.length = 0;
-      await page.reload();
-      const { elapsed, received } = await page.evaluate(async (parallelDownloads) => {
-        const modulePath = '/msePlayer.ts';
-        const { NativeMediaFramePlayer, detectNativeMseEngine } = await import(modulePath);
-        const video = document.querySelector('video')!;
-        const manifest = { duration_ms: 12000, grid_duration_ms: 4000, video: {
-          codec: 'avc1.42001e', init_url: '/init.mp4', segment_url_template: '/remux/video/seg/{index}.m4s',
-        } };
-        const start = performance.now();
-        let received = 0;
-        const player = new NativeMediaFramePlayer({ video, manifest, parallelDownloads,
-          onBytes: (n: number) => { received += n; },
-          resolveUrl: (url: string) => url, onReady: () => void video.play(),
-        }, detectNativeMseEngine(manifest));
-        player.attach();
-        try {
-          while (!video.buffered.length || video.buffered.end(0) < 11.95 || video.videoWidth !== 320) {
-            if (video.error || performance.now() - start > 10000) throw new Error('incomplete buffer');
-            await new Promise((done) => setTimeout(done, 20));
-          }
-          return { elapsed: performance.now() - start, received };
-        } finally { player.destroy(); }
-      }, width);
-      console.log(`width=${width} limit=${limit} peak=${peak} buffered 12s in ${Math.round(elapsed)}ms`);
-      expect(peak).toBe(Math.min(width, limit));
-      expect(received).toBe(expected);
-      expect([...requests].sort()).toEqual([0, 1, 2]);
-    }
-  } finally {
-    server.closeAllConnections();
-    server.close();
+  await page.goto(origin);
+  await packageVideo(page, dir);
+  const expected = ['init.mp4', '0.m4s', '1.m4s', '2.m4s']
+    .reduce((n, file) => n + readFileSync(resolve(dir, file)).length, 0);
+  for (const [width, cap] of [[1, 4], [3, 4], [4, 3], [4, 2], [4, 1]] as const) {
+    limit = cap;
+    peak = 0;
+    requests.length = 0;
+    await page.reload();
+    const { elapsed, received } = await page.evaluate(async ({ modulePath, parallelDownloads }) => {
+      const { NativeMediaFramePlayer, detectNativeMseEngine } = await import(modulePath);
+      const video = document.querySelector('video')!;
+      const manifest = { duration_ms: 12000, grid_duration_ms: 4000, video: {
+        codec: 'avc1.42001e', init_url: '/init.mp4', segment_url_template: '/remux/video/seg/{index}.m4s',
+      } };
+      const start = performance.now();
+      let received = 0;
+      const player = new NativeMediaFramePlayer({ video, manifest, parallelDownloads,
+        onBytes: (n: number) => { received += n; },
+        resolveUrl: (url: string) => url, onReady: () => void video.play(),
+      }, detectNativeMseEngine(manifest));
+      player.attach();
+      try {
+        while (!video.buffered.length || video.buffered.end(0) < 11.95 || video.videoWidth !== 320) {
+          if (video.error || performance.now() - start > 10000) throw new Error('incomplete buffer');
+          await new Promise((done) => setTimeout(done, 20));
+        }
+        return { elapsed: performance.now() - start, received };
+      } finally { player.destroy(); }
+    }, { modulePath: mseModule, parallelDownloads: width });
+    console.log(`width=${width} limit=${limit} peak=${peak} buffered 12s in ${Math.round(elapsed)}ms`);
+    expect(peak).toBe(Math.min(width, limit));
+    expect(received).toBe(expected);
+    expect([...requests].sort()).toEqual([0, 1, 2]);
   }
 });
 
-test('native video decodes and seeks across parallel file ranges under the server cap', async ({ page }, testInfo) => {
+test('native direct playback uses HTTP byte ranges and decodes after a seek', async ({ page, serveFixture }, testInfo) => {
   const dir = testInfo.outputPath('direct');
   mkdirSync(dir, { recursive: true });
+  const url = '/media/v1/assets/7/direct?ticket=fixture';
   let file: Buffer;
-  let active = 0;
-  let peak = 0;
-  let limit = 4;
-  let requested = 0;
-  const server = createServer((req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    if (req.url === '/') return res.writeHead(200, { 'Content-Type': 'text/html' }).end('<video muted playsinline></video>');
-    if (req.url === '/goby-range-sw.js') return res.writeHead(200, { 'Content-Type': 'application/javascript' }).end(readFileSync('public/goby-range-sw.js'));
-    if (req.url === '/directRange.ts') return res.writeHead(200, { 'Content-Type': 'application/javascript' }).end(stripTypeScriptTypes(readFileSync('src/lib/directRange.ts', 'utf8')));
-    if (req.url !== '/media/v1/assets/7/direct?ticket=fixture') return res.writeHead(404).end();
+  const ranges: number[] = [];
+  const origin = await serveFixture((req, res) => {
+    if (req.url !== url) return res.writeHead(404).end();
     const match = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
     if (!match) return res.writeHead(416).end();
     const start = Number(match[1]);
     const end = Math.min(Number(match[2] || file.length - 1), file.length - 1);
-    if (start > end) return res.writeHead(416).end();
-    requested++;
-    peak = Math.max(peak, ++active);
+    if (start > end) return res.writeHead(416, { 'Content-Range': `bytes */${file.length}` }).end();
+    ranges.push(start);
     res.writeHead(206, {
       'Content-Type': 'video/mp4', 'Content-Range': `bytes ${start}-${end}/${file.length}`,
-      'Content-Length': end - start + 1, 'Accept-Ranges': 'bytes', ETag: '"fixture"', 'X-Goby-Parallel-Limit': limit,
-    });
-    res.flushHeaders();
-    let offset = start;
-    const timer = setInterval(() => {
-      const next = Math.min(end + 1, offset + 128 * 1024);
-      res.write(file.subarray(offset, next));
-      offset = next;
-      if (offset > end) res.end();
-    }, 12);
-    res.once('close', () => { clearInterval(timer); active--; });
+      'Content-Length': end - start + 1, 'Accept-Ranges': 'bytes', ETag: '"fixture"',
+    }).end(file.subarray(start, end + 1));
   });
-  await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
-  try {
-    const address = server.address();
-    if (!address || typeof address === 'string') throw new Error('no loopback listener');
-    await page.goto(`http://127.0.0.1:${address.port}/`);
-    await packageVideo(page, dir);
-    // A legal MP4 free box makes the file span four ranges without a large fixture.
-    const free = Buffer.alloc(7 * 1024 * 1024);
-    free.writeUInt32BE(free.length);
-    free.write('free', 4);
-    file = Buffer.concat([readFileSync(resolve(dir, 'init.mp4')), free,
-      ...[0, 1, 2].map((i) => readFileSync(resolve(dir, `${i}.m4s`)))]);
-    for (limit of [4, 3, 2, 1]) {
-      peak = requested = 0;
-      // A browser skips free boxes, so verify exact byte accounting with an
-      // explicit full read, independently of the native demuxer's seek pattern.
-      const download = await page.evaluate(async () => {
-        const modulePath = '/directRange.ts';
-        const { prepareDirectRange } = await import(modulePath);
-        const ac = new AbortController();
-        let received = 0;
-        try {
-          const src = await prepareDirectRange('/media/v1/assets/7/direct?ticket=fixture', 4, ac.signal,
-            (n: number) => { received += n; });
-          const start = performance.now();
-          const resp = await fetch(src, { headers: { Range: 'bytes=0-' } });
-          const data = await resp.arrayBuffer();
-          const elapsed = Math.round(performance.now() - start);
-          while (received < data.byteLength && performance.now() - start < 4000) {
-            await new Promise((done) => setTimeout(done, 10));
-          }
-          return { size: data.byteLength, received, elapsed };
-        } finally { ac.abort(); }
-      });
-      await expect.poll(() => active).toBe(0);
-      console.log(`direct limit=${limit} peak=${peak} requests=${requested} bytes=${download.received} elapsed=${download.elapsed}ms`);
-      expect(peak).toBe(limit);
-      expect(requested).toBe(4);
-      expect(download.size).toBe(file.length);
-      expect(download.received).toBe(file.length);
-      peak = requested = 0;
-      const result = await page.evaluate(async () => {
-        const modulePath = '/directRange.ts';
-        const { prepareDirectRange } = await import(modulePath);
-        const video = document.querySelector('video')!;
-        const ac = new AbortController();
-        let bytes = 0;
-        try {
-          const url = '/media/v1/assets/7/direct?ticket=fixture';
-          video.src = await prepareDirectRange(url, 4, ac.signal, (n: number) => { bytes += n; });
-          if (!video.src.includes('__goby_range=')) throw new Error('range bridge inactive');
-          const start = performance.now();
-          await video.play();
-          const elapsed = Math.round(performance.now() - start);
-          video.currentTime = 8.5;
-          await new Promise<void>((done) => video.addEventListener('seeked', () => done(), { once: true }));
-          const time = await new Promise<number>((done) => video.requestVideoFrameCallback((_, frame) => done(frame.mediaTime)));
-          const canvas = new OffscreenCanvas(1, 1).getContext('2d')!;
-          canvas.drawImage(video, 0, 0);
-          const green = canvas.getImageData(0, 0, 1, 1).data[1];
-          return { bytes, green, time, elapsed };
-        } finally {
-          ac.abort();
-          video.removeAttribute('src');
-          video.load();
-        }
-      });
-      await expect.poll(() => active).toBe(0);
-      console.log(`direct limit=${limit} peak=${peak} requests=${requested} start=${result.elapsed}ms seek=${result.time}s`);
-      expect(result.bytes).toBeGreaterThan(0);
-      if (limit === 4) expect(peak).toBeGreaterThan(1);
-      expect(result.time).toBeCloseTo(8.5, 0);
-      expect(result.green).toBeGreaterThan(200);
-    }
-  } finally {
-    server.closeAllConnections();
-    server.close();
-  }
+  await page.goto(origin);
+  await packageVideo(page, dir);
+  file = Buffer.concat(['init.mp4', '0.m4s', '1.m4s', '2.m4s']
+    .map((name) => readFileSync(resolve(dir, name))));
+  await page.evaluate(async ({ source, adapterModule }) => {
+    const { DirectPlaybackAdapter } = await import(adapterModule);
+    const video = document.querySelector('video')!;
+    const adapter = new DirectPlaybackAdapter({
+      video, resolvedUrl: source, startSec: 0,
+      isStillCurrent: () => true,
+      getPlaybackPrefs: () => ({ volume: 0, muted: true, playbackRate: 1 }),
+      onLoadedMetadata: () => {},
+      onPresentationConfirmed: () => { video.dataset.presented = 'yes'; },
+    });
+    adapter.attach();
+  }, { source: url, adapterModule: '/src/pages/player/playbackAdapter.ts' });
+  const video = page.locator('video');
+  await expect.poll(() => video.evaluate((v) => ({
+    presented: v.dataset.presented, width: v.videoWidth, error: v.error?.message,
+  })), { timeout: 8000 }).toEqual({ presented: 'yes', width: 320, error: undefined });
+  await expect(video).toHaveAttribute('src', url);
+  expect(ranges).toContain(0);
+
+  await video.evaluate((v) => {
+    v.pause();
+    v.currentTime = 8.5;
+  });
+  await expect.poll(() => video.evaluate((v) => {
+    if (v.seeking || v.readyState < 2) return 0;
+    const canvas = new OffscreenCanvas(1, 1).getContext('2d')!;
+    canvas.drawImage(v, 0, 0);
+    return canvas.getImageData(0, 0, 1, 1).data[1];
+  }), { timeout: 8000 }).toBeGreaterThan(200);
+  expect(await video.evaluate((v) => v.currentTime)).toBeCloseTo(8.5, 1);
 });
