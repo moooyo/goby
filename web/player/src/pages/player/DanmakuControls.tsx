@@ -1,7 +1,7 @@
 import { useId, useRef } from 'react';
 import {
-  DANMAKU_AREAS, DANMAKU_DENSITIES, DANMAKU_FONT_SIZES, DANMAKU_OPACITIES, DANMAKU_SPEEDS,
-  DEFAULT_DANMAKU_APPEARANCE, type DanmakuAppearance,
+  cleanDanmakuKeywords, DANMAKU_AREAS, DANMAKU_DENSITIES, DANMAKU_FONT_SIZES, DANMAKU_KEYWORD_LIMIT,
+  DANMAKU_OPACITIES, DANMAKU_SPEEDS, DEFAULT_DANMAKU_APPEARANCE, type DanmakuAppearance,
 } from '../../lib/danmaku/appearance.ts';
 import type { DanmakuTarget } from '../../lib/danmaku/source.ts';
 import type { useDanmaku } from './useDanmaku.ts';
@@ -24,6 +24,7 @@ export function DanmakuControls({
 }) {
   const panelId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
+  const keywordInput = useRef<HTMLTextAreaElement>(null);
   const { enabled, setEnabled, status, candidates, selected, comments, select, search, retry } = danmaku;
   const message = !target ? (metadataError ? 'Could not load the series title.' : 'Loading media details…') : {
     idle: '',
@@ -93,9 +94,35 @@ export function DanmakuControls({
             </div>
             <div className="danmaku-appearance__filters">
               <label><input type="checkbox" checked={appearance.showScrolling} onChange={(event) => onAppearance({ ...appearance, showScrolling: event.target.checked })} /> Scrolling comments</label>
-              <label><input type="checkbox" checked={appearance.showFixed} onChange={(event) => onAppearance({ ...appearance, showFixed: event.target.checked })} /> Fixed comments</label>
+              <label><input type="checkbox" checked={appearance.showTop} onChange={(event) => onAppearance({ ...appearance, showTop: event.target.checked })} /> Top comments</label>
+              <label><input type="checkbox" checked={appearance.showBottom} onChange={(event) => onAppearance({ ...appearance, showBottom: event.target.checked })} /> Bottom comments</label>
             </div>
-            <button type="button" className="btn btn--ghost" onClick={() => onAppearance({ ...DEFAULT_DANMAKU_APPEARANCE })}>Reset appearance</button>
+            <form className="danmaku-appearance__keywords" onSubmit={(event) => {
+              event.preventDefault();
+              const field = keywordInput.current;
+              if (!field) return;
+              const blockedKeywords = cleanDanmakuKeywords(field.value);
+              field.value = blockedKeywords;
+              onAppearance({ ...appearance, blockedKeywords });
+            }}>
+              <label className="danmaku-panel__field">Blocked keywords
+                <textarea
+                  ref={keywordInput}
+                  rows={2}
+                  maxLength={DANMAKU_KEYWORD_LIMIT}
+                  defaultValue={appearance.blockedKeywords}
+                  aria-describedby={`${panelId}-keyword-hint`}
+                />
+              </label>
+              <p id={`${panelId}-keyword-hint`}>One keyword per line. Matches any part of a comment, ignoring case.</p>
+              <div className="danmaku-appearance__actions">
+                <button type="submit" className="btn btn--ghost">Apply</button>
+                <button type="button" className="btn btn--ghost" onClick={() => {
+                  if (keywordInput.current) keywordInput.current.value = '';
+                  onAppearance({ ...DEFAULT_DANMAKU_APPEARANCE });
+                }}>Reset appearance</button>
+              </div>
+            </form>
           </fieldset>
           {enabled && (
             <>

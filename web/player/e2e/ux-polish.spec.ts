@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 const PLAYER_URL = (process.env.GOBY_PLAYER_URL || 'http://127.0.0.1:18180').replace(/\/+$/, '');
 const LOCAL_PREFS_KEY = 'goby.player.local.prefs.v1';
@@ -1488,6 +1488,7 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
       if (calls.length === 2) return route.fulfill({ headers, status: 503, json: {} });
       return route.fulfill({ headers, json: { comments: [
         { p: '2,5,16777215,fixture', m: '<b>fixture</b>' },
+        { p: '7,4,16777215,fixture', m: 'bottom comment' },
         { p: '24,1,16777215,fixture', m: 'later' },
       ] } });
     }
@@ -1511,18 +1512,23 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
   const fontSize = panel.getByRole('combobox', { name: 'Font size' });
   const density = panel.getByRole('combobox', { name: 'Density' });
   const scrolling = panel.getByRole('checkbox', { name: 'Scrolling comments' });
-  const fixed = panel.getByRole('checkbox', { name: 'Fixed comments' });
+  const top = panel.getByRole('checkbox', { name: 'Top comments' });
+  const bottom = panel.getByRole('checkbox', { name: 'Bottom comments' });
+  const keywordForm = panel.locator('form');
+  const blockedKeywords = keywordForm.getByRole('textbox', { name: 'Blocked keywords' });
+  const applyKeywords = keywordForm.getByRole('button', { name: 'Apply', exact: true });
   const resetAppearance = panel.getByRole('button', { name: 'Reset appearance' });
   const expectAppearance = async (area: string, speed: string, alpha: string) => {
     await expect(displayArea).toHaveValue(area);
     await expect(scrollSpeed).toHaveValue(speed);
     await expect(opacity).toHaveValue(alpha);
   };
-  const expectCommentSettings = async (size: string, densityValue: string, checked: boolean) => {
+  const expectCommentSettings = async (size: string, densityValue: string, disabled: Locator[] = []) => {
     await expect(fontSize).toHaveValue(size);
     await expect(density).toHaveValue(densityValue);
-    await expect(scrolling).toBeChecked({ checked });
-    await expect(fixed).toBeChecked({ checked });
+    for (const control of [scrolling, top, bottom]) {
+      await expect(control).toBeChecked({ checked: !disabled.includes(control) });
+    }
   };
   await expect(toggle).not.toBeChecked();
   for (const control of [displayArea, scrollSpeed, opacity, resetAppearance]) {
@@ -1536,12 +1542,14 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
     expect(options.sort()).toEqual([...values].sort());
   }
   await expectAppearance('55', '1', '100');
-  await expectCommentSettings('1', 'normal', true);
+  await expectCommentSettings('1', 'normal');
+  await expect(blockedKeywords).toHaveValue('');
+  await expect(applyKeywords).toHaveJSProperty('type', 'submit');
   expect(calls).toEqual([]);
   await toggle.check();
   await expect(panel.getByRole('status')).toContainText('Could not reach');
   await panel.getByRole('button', { name: 'Retry' }).click();
-  await expect(panel.getByRole('status')).toHaveText('2 comments loaded.');
+  await expect(panel.getByRole('status')).toHaveText('3 comments loaded.');
   const expectedCalls = [
     'search/episodes?anime=Solar+Drift',
     'comment/123?withRelated=true&chConvert=1',
@@ -1567,23 +1575,39 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
   await expect.poll(canvasHeightRatio).toBeCloseTo(0.30);
   await expect(canvas).toHaveCSS('opacity', '0.6');
 
-  await video.evaluate((v: HTMLVideoElement) => { v.pause(); v.currentTime = 3; });
+  await video.evaluate((v: HTMLVideoElement) => v.pause());
+  const seek = (time: number) => video.evaluate((v: HTMLVideoElement, t) => { v.currentTime = t; }, time);
   const hasPixels = () => canvas.evaluate((el: HTMLCanvasElement) => {
     const data = el.getContext('2d')!.getImageData(0, 0, el.width, el.height).data;
     return data.some((value, i) => i % 4 === 3 && value > 0);
   });
+  await seek(3);
   await expect.poll(hasPixels).toBe(true);
-  await fixed.uncheck();
+  await top.uncheck();
   await expect.poll(hasPixels).toBe(false);
-  await fixed.check();
+  await seek(8);
   await expect.poll(hasPixels).toBe(true);
-  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 12; });
+  await bottom.uncheck();
   await expect.poll(hasPixels).toBe(false);
-  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 25; });
+  await top.check();
+  await seek(3);
+  await expect.poll(hasPixels).toBe(true);
+
+  const keywords = 'unmatched\nfixture';
+  await blockedKeywords.fill(keywords);
+  await expect.poll(hasPixels).toBe(true);
+  await applyKeywords.click();
+  await expect.poll(hasPixels).toBe(false);
+  await bottom.check();
+  await seek(8);
+  await expect.poll(hasPixels).toBe(true);
+  await seek(12);
+  await expect.poll(hasPixels).toBe(false);
+  await seek(25);
   await expect.poll(hasPixels).toBe(true);
   await scrolling.uncheck();
   await expect.poll(hasPixels).toBe(false);
-  await fixed.uncheck();
+  await bottom.uncheck();
   expect(calls).toEqual(expectedCalls);
 
   // Reload while still enabled to prove consent does not persist with appearance.
@@ -1594,10 +1618,12 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
   await expect(toggle).not.toBeChecked();
   await expect(canvas).toHaveCount(0);
   await expectAppearance('30', '1.5', '60');
-  await expectCommentSettings('1.25', 'low', false);
+  await expectCommentSettings('1.25', 'low', [scrolling, bottom]);
+  await expect(blockedKeywords).toHaveValue(keywords);
   await resetAppearance.click();
   await expectAppearance('55', '1', '100');
-  await expectCommentSettings('1', 'normal', true);
+  await expectCommentSettings('1', 'normal');
+  await expect(blockedKeywords).toHaveValue('');
   await expect(toggle).not.toBeChecked();
   expect(calls).toEqual(expectedCalls);
   expect(mock.state.prefsPatches).toEqual([]);

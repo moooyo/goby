@@ -52,14 +52,25 @@ test('density caps the number of simultaneous scrolling comments within the avai
   assert.equal(visible('high', 60), 1);
 });
 
-test('scrolling and fixed comments can be filtered independently on seek', () => {
+test('scrolling, top and bottom comments can be filtered independently on seek', () => {
   const comments = [comment(1), comment(1, 'top'), comment(1, 'bottom')];
-  const visible = (showScrolling: boolean, showFixed: boolean) => {
-    const layout = new DanmakuLayout(comments, 350, 100, 20, { showScrolling, showFixed });
+  const visible = (showScrolling: boolean, showTop: boolean, showBottom: boolean) => {
+    const layout = new DanmakuLayout(comments, 350, 100, 20, { showScrolling, showTop, showBottom });
     layout.seek(2);
     return layout.frame(2, widthOf).map((mark) => mark.comment.mode);
   };
-  assert.deepEqual(visible(true, false), ['scroll']);
-  assert.deepEqual(visible(false, true), ['top', 'bottom']);
-  assert.deepEqual(visible(false, false), []);
+  assert.deepEqual(visible(true, false, false), ['scroll']);
+  assert.deepEqual(visible(false, true, false), ['top']);
+  assert.deepEqual(visible(false, false, true), ['bottom']);
+  assert.deepEqual(visible(false, false, false), []);
+});
+
+test('blocked words match literal substrings without reserving display lanes', () => {
+  const comments = [
+    comment(1, 'top', 'ＳＰＯＩＬＥＲ alert'), comment(1, 'top', 'keep top'),
+    comment(1, 'bottom', 'keep bottom'), comment(1, 'scroll', 'no a.*b please'),
+    comment(1, 'scroll', 'keep ab'),
+  ];
+  const layout = new DanmakuLayout(comments, 350, 60, 20, { blockedKeywords: ' Spoiler \n\na.*b\nSPOILER' });
+  assert.deepEqual(layout.frame(2, widthOf).map((mark) => mark.comment.text), ['keep top', 'keep bottom', 'keep ab']);
 });

@@ -66,8 +66,20 @@
   gap: 4px;
 }
 
-.danmaku-appearance > .btn {
-  justify-self: start;
+.danmaku-appearance__keywords {
+  display: grid;
+  gap: 6px;
+}
+
+.danmaku-appearance__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.danmaku-appearance__keywords textarea {
+  resize: vertical;
+  box-sizing: border-box;
 }
 
 .danmaku-panel__row,
@@ -91,7 +103,8 @@
 }
 
 .danmaku-panel__field input,
-.danmaku-panel__field select {
+.danmaku-panel__field select,
+.danmaku-panel__field textarea {
   min-width: 0;
   width: 100%;
   padding: 7px;

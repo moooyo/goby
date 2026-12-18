@@ -5,6 +5,7 @@ export const DANMAKU_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 export const DANMAKU_OPACITIES = [40, 60, 80, 100] as const;
 export const DANMAKU_FONT_SIZES = [0.75, 1, 1.25] as const;
 export const DANMAKU_DENSITIES = ['low', 'normal', 'high'] as const;
+export const DANMAKU_KEYWORD_LIMIT = 1024;
 
 export interface DanmakuAppearance {
   area: (typeof DANMAKU_AREAS)[number];
@@ -13,12 +14,19 @@ export interface DanmakuAppearance {
   fontSize: (typeof DANMAKU_FONT_SIZES)[number];
   density: (typeof DANMAKU_DENSITIES)[number];
   showScrolling: boolean;
-  showFixed: boolean;
+  showTop: boolean;
+  showBottom: boolean;
+  blockedKeywords: string;
 }
 
 export const DEFAULT_DANMAKU_APPEARANCE: Readonly<DanmakuAppearance> = {
-  area: 55, speed: 1, opacity: 100, fontSize: 1, density: 'normal', showScrolling: true, showFixed: true,
+  area: 55, speed: 1, opacity: 100, fontSize: 1, density: 'normal',
+  showScrolling: true, showTop: true, showBottom: true, blockedKeywords: '',
 };
+
+export function cleanDanmakuKeywords(input: string): string {
+  return input.slice(0, DANMAKU_KEYWORD_LIMIT).split(/\r?\n/).map((word) => word.trim()).filter(Boolean).join('\n');
+}
 
 type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem'>;
 
@@ -37,7 +45,9 @@ export function loadDanmakuAppearance(storage?: Storage): DanmakuAppearance {
       fontSize: setting(DANMAKU_FONT_SIZES, raw?.fontSize, defaults.fontSize),
       density: setting(DANMAKU_DENSITIES, raw?.density, defaults.density),
       showScrolling: typeof raw?.showScrolling === 'boolean' ? raw.showScrolling : defaults.showScrolling,
-      showFixed: typeof raw?.showFixed === 'boolean' ? raw.showFixed : defaults.showFixed,
+      showTop: typeof raw?.showTop === 'boolean' ? raw.showTop : defaults.showTop,
+      showBottom: typeof raw?.showBottom === 'boolean' ? raw.showBottom : defaults.showBottom,
+      blockedKeywords: typeof raw?.blockedKeywords === 'string' ? cleanDanmakuKeywords(raw.blockedKeywords) : defaults.blockedKeywords,
     };
   } catch {
     return { ...defaults };
@@ -46,10 +56,10 @@ export function loadDanmakuAppearance(storage?: Storage): DanmakuAppearance {
 
 export function saveDanmakuAppearance(appearance: DanmakuAppearance, storage?: Storage): void {
   try {
-    // Only visual preferences persist. Consent to contact the provider is page-scoped.
-    const { area, speed, opacity, fontSize, density, showScrolling, showFixed } = appearance;
+    // Display and filter preferences are local. Provider consent is page-scoped.
+    const { area, speed, opacity, fontSize, density, showScrolling, showTop, showBottom, blockedKeywords } = appearance;
     (storage ?? globalThis.localStorage)?.setItem(STORAGE_KEY, JSON.stringify({
-      area, speed, opacity, fontSize, density, showScrolling, showFixed,
+      area, speed, opacity, fontSize, density, showScrolling, showTop, showBottom, blockedKeywords,
     }));
   } catch {
     // The current player still uses the setting when local storage is unavailable.

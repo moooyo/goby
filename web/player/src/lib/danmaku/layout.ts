@@ -9,7 +9,11 @@ const DENSITY = {
   high: { lanes: 12, gap: 10 },
 } satisfies Record<DanmakuAppearance['density'], { lanes: number; gap: number }>;
 
-type LayoutOptions = Pick<DanmakuAppearance, 'speed' | 'density' | 'showScrolling' | 'showFixed'>;
+type LayoutOptions = Pick<DanmakuAppearance, 'speed' | 'density' | 'showScrolling' | 'showTop' | 'showBottom' | 'blockedKeywords'>;
+
+function normalizeText(text: string): string {
+  return text.normalize('NFKC').toLowerCase();
+}
 
 interface PlacedComment {
   comment: DanmakuComment;
@@ -31,11 +35,12 @@ export class DanmakuLayout {
   private readonly height: number;
   private readonly lineHeight: number;
   private readonly laneGap: number;
-  private readonly showScrolling: boolean;
-  private readonly showFixed: boolean;
+  private readonly visibleModes: Record<DanmakuComment['mode'], boolean>;
+  private readonly fixedLanes: number;
+  private readonly blockedWords: readonly string[];
 
   constructor(comments: readonly DanmakuComment[], width: number, height: number, lineHeight: number, {
-    speed = 1, density = 'normal', showScrolling = true, showFixed = true,
+    speed = 1, density = 'normal', showScrolling = true, showTop = true, showBottom = true, blockedKeywords = '',
   }: Partial<LayoutOptions> = {}) {
     this.comments = comments;
     this.width = width;
@@ -44,9 +49,10 @@ export class DanmakuLayout {
     this.speed = width * speed / SCROLL_SECONDS;
     this.scrollWindow = 2 * SCROLL_SECONDS / speed;
     this.laneGap = DENSITY[density].gap;
-    this.showScrolling = showScrolling;
-    this.showFixed = showFixed;
-    const lanes = Math.max(0, Math.min(DENSITY[density].lanes, Math.floor(height / lineHeight) - (showFixed ? 2 : 0)));
+    this.visibleModes = { scroll: showScrolling, top: showTop, bottom: showBottom };
+    this.blockedWords = [...new Set(blockedKeywords.split('\n').map((word) => normalizeText(word).trim()).filter(Boolean))];
+    this.fixedLanes = Number(showTop) + Number(showBottom);
+    const lanes = Math.max(0, Math.min(DENSITY[density].lanes, Math.floor(height / lineHeight) - this.fixedLanes));
     this.scrollLanes = Array<number>(lanes).fill(0);
   }
 
@@ -72,19 +78,24 @@ export class DanmakuLayout {
       const comment = this.comments[this.cursor]!;
       if (comment.time > time) break;
       this.cursor++;
+      if (!this.visibleModes[comment.mode]) continue;
       const scrolling = comment.mode === 'scroll';
-      if (scrolling ? !this.showScrolling : !this.showFixed || this.height < this.lineHeight * 2) continue;
+      if (!scrolling && this.height < this.lineHeight * (this.fixedLanes)) continue;
       const lane = scrolling ? this.scrollLanes.findIndex((free) => free <= comment.time) : -1;
       if (scrolling && lane < 0) continue;
       if (!scrolling && (comment.mode === 'top' ? this.topLane : this.bottomLane) > comment.time) continue;
       if (comment.time + (scrolling ? this.scrollWindow : FIXED_SECONDS) <= time) continue;
+      if (this.blockedWords.length) {
+        const normalized = normalizeText(comment.text);
+        if (this.blockedWords.some((word) => normalized.includes(word))) continue;
+      }
       const width = Math.min(this.width - 8, measure(comment.text));
       const endsAt = comment.time + (scrolling ? (this.width + width) / this.speed : FIXED_SECONDS);
       if (endsAt <= time) continue;
       if (scrolling) this.scrollLanes[lane] = comment.time + (width + this.laneGap) / this.speed;
       else if (comment.mode === 'top') this.topLane = endsAt;
       else this.bottomLane = endsAt;
-      const y = scrolling ? (lane + (this.showFixed ? 1.5 : 0.5)) * this.lineHeight :
+      const y = scrolling ? (lane + (this.visibleModes.top ? 1.5 : 0.5)) * this.lineHeight :
         comment.mode === 'top' ? this.lineHeight / 2 : this.height - this.lineHeight / 2;
       this.active.push({ comment, y, width, endsAt });
     }

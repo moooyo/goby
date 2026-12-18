@@ -8,7 +8,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   comments,
   videoRef,
   offsetSec,
-  appearance: { area, speed, opacity, fontSize: fontScale, density, showScrolling, showFixed },
+  appearance: { area, speed, opacity, fontSize: fontScale, density, showScrolling, showTop, showBottom, blockedKeywords },
 }: {
   comments: readonly DanmakuComment[];
   videoRef: RefObject<HTMLVideoElement | null>;
@@ -80,7 +80,9 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       ctx.lineWidth = 3;
       ctx.lineJoin = 'round';
       ctx.strokeStyle = '#000';
-      layout = new DanmakuLayout(comments, width, height, fontSize + 6, { speed, density, showScrolling, showFixed });
+      layout = new DanmakuLayout(comments, width, height, fontSize + 6, {
+        speed, density, showScrolling, showTop, showBottom, blockedKeywords,
+      });
       reset();
     };
     const observer = new ResizeObserver(resize);
@@ -99,7 +101,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       cancelAnimationFrame(animation);
       ctx.clearRect(0, 0, width, height);
     };
-  }, [comments, controller, density, fontScale, offsetSec, showFixed, showScrolling, speed, videoRef]);
+  }, [blockedKeywords, comments, controller, density, fontScale, offsetSec, showBottom, showScrolling, showTop, speed, videoRef]);
 
   return (
     <canvas
