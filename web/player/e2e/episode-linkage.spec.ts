@@ -118,4 +118,33 @@ test.describe('touch episode previews', () => {
     await expect(page).toHaveURL(/#\/item\/21$/);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
   });
+
+  test('keeps information and episode controls above the navigation on a short landscape screen', async ({ page }) => {
+    await page.setViewportSize({ width: 667, height: 375 });
+    await install(page);
+    const mainNavigation = page.getByRole('navigation', { name: '主导航' });
+    const info = deck(page).locator('.detail-episode-info');
+    const synopsis = info.getByText(`Synopsis for ${resume.title}.`, { exact: true });
+    const episodes = deck(page).getByRole('group', { name: '剧集列表' });
+    const season = deck(page).getByRole('button', { name: spring.title, exact: true });
+    await expect(synopsis).toBeVisible();
+    const [navigationBounds, infoBounds, listBounds] = await Promise.all([
+      mainNavigation.boundingBox(), info.boundingBox(), episodes.boundingBox(),
+    ]);
+    expect(infoBounds!.x + infoBounds!.width).toBeLessThan(listBounds!.x);
+    expect(infoBounds!.y + infoBounds!.height).toBeLessThan(navigationBounds!.y);
+    expect(listBounds!.y + listBounds!.height).toBeLessThan(navigationBounds!.y);
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(667);
+
+    for (const control of [playCenter(page), season, preview(page, resume.title), playCard(page, resume.title)]) {
+      const hit = await control.evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        return element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      });
+      expect(hit).toBe(true);
+    }
+    await season.tap();
+    await expect(playCenter(page)).toHaveAccessibleName('播放 S02E01');
+    await expect(page).toHaveURL(/season=31$/);
+  });
 });

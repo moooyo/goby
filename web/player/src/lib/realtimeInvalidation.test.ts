@@ -18,7 +18,7 @@ test('resolvePlayerRealtimeInvalidationKeys scopes catalog_changed and playstate
       { type: 'catalog_changed', library_id: 7, item_ids: [101, 102] },
       'library',
     ),
-    ['home', ['library', 7], ['item', 101], ['item', 102]],
+    ['home', 'search-genres', ['library', 7], ['item', 101], ['item', 102]],
   );
 
   assert.deepEqual(
@@ -35,7 +35,7 @@ test('resolvePlayerRealtimeInvalidationKeys scopes catalog_changed and playstate
       { type: 'catalog_changed', library_id: 7, library_deleted: true },
       'home',
     ),
-    ['home', 'library', 'collections', 'item'],
+    ['home', 'library', 'collections', 'item', 'search-genres'],
   );
 
   // While actively in #/play, playstate_changed is suppressed and catalog_changed only marks home stale.

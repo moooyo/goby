@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_LIBRARY_QUERY,
+  parseGenreQuery,
   parseItemSeasonQuery,
   parseLibraryQuery,
   parseSearchQuery,
   ScrollPositionCache,
+  serializeGenreQuery,
   serializeItemSeasonQuery,
   serializeLibraryQuery,
   serializeSearchQuery,
@@ -55,6 +57,14 @@ test('parseSearchQuery and serializeSearchQuery handle query text and media kind
   assert.deepEqual(parseSearchQuery(trackEncoded), { q: 'Aerodynamic', kind: 'track' });
 
   assert.deepEqual(parseSearchQuery('q=Matrix&kind=invalid'), { q: 'Matrix', kind: undefined });
+});
+
+test('genre links retain exact names and a bounded positive page', () => {
+  const encoded = serializeGenreQuery('科幻 & 奇幻', 2);
+  assert.deepEqual(parseGenreQuery(encoded), { genre: '科幻 & 奇幻', page: 2 });
+  assert.deepEqual(parseGenreQuery('?genre=Science+Fiction&page=-1'), { genre: 'Science Fiction', page: 1 });
+  assert.deepEqual(parseGenreQuery('genre=Drama&page=999999'), { genre: 'Drama', page: 25001 });
+  assert.equal(parseGenreQuery('q=Drama&genre=+'), null);
 });
 
 test('parseItemSeasonQuery and serializeItemSeasonQuery round-trip positive season IDs and reject invalid values', () => {

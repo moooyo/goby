@@ -126,6 +126,10 @@ func (r *memRepo) GetItemDetails(ctx context.Context, itemIDs []int64) (map[int6
 	return out, nil
 }
 
+func (r *memRepo) QueryGenreCards(context.Context, UserAccess, []int64) ([]GenreCardSummary, error) {
+	return nil, nil
+}
+
 func (r *memRepo) SupportsLongTail() bool {
 	return true
 }

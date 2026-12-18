@@ -68,50 +68,54 @@ export function DetailEpisodesSection({
       </div>
       <div className="detail-episodes-content">
         {focusedEpisode && <EpisodeInformation title={title} episode={focusedEpisode} overview={episodeOverview} />}
-        <div className="detail-secondary-heading">
-          <h2>剧集</h2>
-          <span>{episodes.length} 集</span>
-        </div>
-        {seasons.length > 0 && (
-          <div className="season-tabs" role="group" aria-label="选择季">
-            {seasons.map((season) => (
-              <button key={season.id} type="button" className={`season-tab${selectedSeasonId === season.id ? ' is-active' : ''}`}
-                aria-pressed={selectedSeasonId === season.id} onClick={() => { cancelHover(); onSelectSeason(season.id); }}>
-                {season.title || `第 ${season.group_num ?? ''} 季`}
-              </button>
-            ))}
+        <div className="detail-episode-browser">
+          <div className="detail-episode-browser-header">
+            <div className="detail-secondary-heading">
+              <h2>剧集</h2>
+              <span>{episodes.length} 集</span>
+            </div>
+            {seasons.length > 0 && (
+              <div className="season-tabs" role="group" aria-label="选择季">
+                {seasons.map((season) => (
+                  <button key={season.id} type="button" className={`season-tab${selectedSeasonId === season.id ? ' is-active' : ''}`}
+                    aria-pressed={selectedSeasonId === season.id} onClick={() => { cancelHover(); onSelectSeason(season.id); }}>
+                    {season.title || `第 ${season.group_num ?? ''} 季`}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-        )}
-        <div key={selectedSeasonId} className="detail-episode-rail" role="group" aria-label="剧集列表" onKeyDown={handleRailKey}>
-          {episodes.map((episode, index) => {
-            const progress = progressPercent(episode);
-            const selected = episode.id === focusedEpisode?.id;
-            return (
-              <article key={episode.id} className={`detail-episode-card${selected ? ' is-current' : ''}`}
-                onPointerMove={(event) => {
-                  if (selected || event.pointerType === 'touch' || hoverTimer.current !== undefined) return;
-                  hoverTimer.current = window.setTimeout(() => focusEpisode(episode.id), EPISODE_HOVER_DELAY_MS);
-                }} onPointerLeave={cancelHover}
-                onFocus={(event) => { if (event.target.matches(':focus-visible')) focusEpisode(episode.id); }}>
-                <button type="button" className="detail-episode-picture" aria-label={`播放 ${episode.title}`}
-                  aria-current={selected ? 'true' : undefined} onClick={() => onPlayItem(episode.id, false)}>
-                  <EpisodeArtwork episode={episode} />
-                  <span className="detail-episode-number" aria-hidden="true">{String(episode.item_num ?? index + 1).padStart(2, '0')}</span>
-                  <span className="detail-episode-play" aria-hidden="true"><Icon name="play" size={18} /></span>
-                  {progress > 0 && progress < 100 && <span className="detail-card-progress" style={{ width: `${progress}%` }} />}
-                </button>
-                <button type="button" className="detail-episode-title" aria-label={`查看 ${episode.title}`} onClick={() => onOpenItem(episode)}>
-                  {episode.title}
-                </button>
-                <div className="detail-episode-status">
-                  {!!episode.duration_ms && <span>{formatDurationMs(episode.duration_ms)}</span>}
-                  {episode.user_state.watched ? <span>已看</span> : progress > 0 && <span>已看 {Math.round(progress)}%</span>}
-                  <button type="button" className="detail-episode-preview" aria-label={`预览 ${episode.title}`}
-                    aria-pressed={selected} onClick={() => focusEpisode(episode.id)}><Icon name="info" size={15} /> 预览</button>
-                </div>
-              </article>
-            );
-          })}
+          <div key={selectedSeasonId} className="detail-episode-rail" role="group" aria-label="剧集列表" onKeyDown={handleRailKey}>
+            {episodes.map((episode, index) => {
+              const progress = progressPercent(episode);
+              const selected = episode.id === focusedEpisode?.id;
+              return (
+                <article key={episode.id} className={`detail-episode-card${selected ? ' is-current' : ''}`}
+                  onPointerMove={(event) => {
+                    if (selected || event.pointerType === 'touch' || hoverTimer.current !== undefined) return;
+                    hoverTimer.current = window.setTimeout(() => focusEpisode(episode.id), EPISODE_HOVER_DELAY_MS);
+                  }} onPointerLeave={cancelHover}
+                  onFocus={(event) => { if (event.target.matches(':focus-visible')) focusEpisode(episode.id); }}>
+                  <button type="button" className="detail-episode-picture" aria-label={`播放 ${episode.title}`}
+                    aria-current={selected ? 'true' : undefined} onClick={() => onPlayItem(episode.id, false)}>
+                    <EpisodeArtwork episode={episode} />
+                    <span className="detail-episode-number" aria-hidden="true">{String(episode.item_num ?? index + 1).padStart(2, '0')}</span>
+                    <span className="detail-episode-play" aria-hidden="true"><Icon name="play" size={18} /></span>
+                    {progress > 0 && progress < 100 && <span className="detail-card-progress" style={{ width: `${progress}%` }} />}
+                  </button>
+                  <button type="button" className="detail-episode-title" aria-label={`查看 ${episode.title}`} onClick={() => onOpenItem(episode)}>
+                    {episode.title}
+                  </button>
+                  <div className="detail-episode-status">
+                    {!!episode.duration_ms && <span>{formatDurationMs(episode.duration_ms)}</span>}
+                    {episode.user_state.watched ? <span>已看</span> : progress > 0 && <span>已看 {Math.round(progress)}%</span>}
+                    <button type="button" className="detail-episode-preview" aria-label={`预览 ${episode.title}`}
+                      aria-pressed={selected} onClick={() => focusEpisode(episode.id)}><Icon name="info" size={15} /> 预览</button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
         </div>
       </div>
     </section>

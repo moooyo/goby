@@ -161,7 +161,7 @@ const renderPlayerErrorFallback = (reload: () => void) => (
   </section>
 );
 
-const PLAYER_INVALIDATION_KEYS = ['home', 'library', 'collections', 'item'] as const;
+const PLAYER_INVALIDATION_KEYS = ['home', 'library', 'collections', 'item', 'search-genres'] as const;
 
 export function App() {
   const [queryCache] = useState(() => new QueryCache({ defaultStaleTimeMs: 30_000 }));
@@ -661,6 +661,7 @@ function PlayerShell() {
               suggestedTitles={homeQuery.data?.latest.filter(({ kind }) => kind === 'movie' || kind === 'series' || kind === 'album').map(({ title }) => title) ?? []}
               routeQuery={route.query}
               onQueryChange={replaceSearchQuery}
+              onNavigateQuery={(query) => navigate({ page: 'search', query: query || undefined })}
               onOpenItem={openItem}
               onPlayItem={playSummary}
             />

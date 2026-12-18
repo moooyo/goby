@@ -497,6 +497,10 @@ func (r *testCatalogRepo) CountItemsByKind(ctx context.Context, access catalog.U
 	return r.pg.CountItemsByKind(ctx, access, libraryIDs)
 }
 
+func (r *testCatalogRepo) QueryGenreCards(ctx context.Context, access catalog.UserAccess, libraryIDs []int64) ([]catalog.GenreCardSummary, error) {
+	return r.pg.QueryGenreCards(ctx, access, libraryIDs)
+}
+
 func appendEmbyAccessConds(conds []string, args *[]any, access catalog.UserAccess) []string {
 	add := func(v any) string { *args = append(*args, v); return fmt.Sprintf("$%d", len(*args)) }
 	if access.MaxParentalRating != nil {

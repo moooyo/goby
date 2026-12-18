@@ -21,6 +21,7 @@ type Repository interface {
 	GetItemDetails(ctx context.Context, itemIDs []int64) (map[int64]ItemDetail, error)
 	LoadUserItemStates(ctx context.Context, userID int64, itemIDs []int64) (map[int64]UserItemSummary, error)
 	CountItemsByKind(ctx context.Context, access UserAccess, libraryIDs []int64) (map[ItemKind]int, error)
+	QueryGenreCards(ctx context.Context, access UserAccess, libraryIDs []int64) ([]GenreCardSummary, error)
 	SupportsLongTail() bool
 	QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error)
 	QueryLibrary(ctx context.Context, access UserAccess, libraryID int64, kind ItemKind, sortBy SortField, desc bool, offset, limit int) ([]ItemSummary, int, error)
@@ -63,6 +64,10 @@ func (UnimplementedRepository) LoadUserItemStates(context.Context, int64, []int6
 }
 
 func (UnimplementedRepository) CountItemsByKind(context.Context, UserAccess, []int64) (map[ItemKind]int, error) {
+	return nil, nil
+}
+
+func (UnimplementedRepository) QueryGenreCards(context.Context, UserAccess, []int64) ([]GenreCardSummary, error) {
 	return nil, nil
 }
 
@@ -126,8 +131,8 @@ type Service struct {
 	userPlaystateGen  [playstateGenBuckets]atomic.Uint64
 	playstateAllGen   atomic.Uint64
 
-	homeFlight        *singleflight.Group[homeFlightKey, HomeResult]
-	sectionFlight     *singleflight.Group[homeFlightKey, []ItemSummary]
+	homeFlight         *singleflight.Group[homeFlightKey, HomeResult]
+	sectionFlight      *singleflight.Group[homeFlightKey, []ItemSummary]
 	sharedLatestFlight *singleflight.Group[sharedLatestFlightKey, []ItemSummary]
 
 	libsMu           sync.RWMutex

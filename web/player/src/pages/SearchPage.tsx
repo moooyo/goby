@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, type ItemKind, type ItemSummary } from '../lib/api.ts';
-import { parseSearchQuery, serializeSearchQuery } from '../lib/routeQuery.ts';
+import { parseGenreQuery, parseSearchQuery, serializeGenreQuery, serializeSearchQuery } from '../lib/routeQuery.ts';
+import { SearchGenreCards, SearchGenreResults } from './SearchGenres';
 import { loadRecentSearches, rememberSearch, saveRecentSearches, SEARCH_INPUT_LIMIT, suggestSearchTitles } from '../lib/searchSuggestions.ts';
 import { MediaCard } from '../components/MediaCard';
 import { PosterPreviewProvider } from '../components/PosterPreview';
@@ -12,6 +13,7 @@ interface SearchPageProps {
   suggestedTitles: readonly string[];
   routeQuery?: string;
   onQueryChange?: (query: string) => void;
+  onNavigateQuery: (query: string) => void;
   onOpenItem: (item: ItemSummary) => void;
   onPlayItem: (item: ItemSummary, restart?: boolean) => void;
 }
@@ -29,14 +31,22 @@ const KIND_CHIPS: Array<{ label: string; kind?: ItemKind }> = [
 type SearchResult = { key: string; items: ItemSummary[] } | { key: string; error: true };
 
 export function SearchPage(props: SearchPageProps) {
+  const genreView = parseGenreQuery(props.routeQuery);
   return (
     <PosterPreviewProvider key={props.routeQuery ?? ''}>
-      <CatalogSearch {...props} />
+      {genreView ? (
+        <div className="page page--search catalog-handoff catalog-handoff--search">
+          <SearchGenreResults {...genreView}
+            onPageChange={(page) => props.onNavigateQuery(serializeGenreQuery(genreView.genre, page))}
+            onClear={() => props.onNavigateQuery('')}
+            onOpenItem={props.onOpenItem} onPlayItem={props.onPlayItem} />
+        </div>
+      ) : <CatalogSearch {...props} />}
     </PosterPreviewProvider>
   );
 }
 
-function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onOpenItem, onPlayItem }: SearchPageProps) {
+function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onNavigateQuery, onOpenItem, onPlayItem }: SearchPageProps) {
   const initial = parseSearchQuery(routeQuery);
   const [query, setQuery] = useState(initial.q);
   const [selectedKind, setSelectedKind] = useState(initial.kind);
@@ -120,7 +130,7 @@ function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onO
 
       <div className={`catalog-handoff__results${showSuggestions ? ' has-search-suggestions' : ''}`}>
         {!trimmed ? (
-          <section className="catalog-handoff__empty">
+          <section className="catalog-handoff__empty search-idle">
             <span className="catalog-handoff__empty-icon"><Icon name="search" size={26} /></span>
             <h1>搜索媒体库</h1>
             <p>输入名称，查找电影、剧集、单集或音乐。</p>
@@ -194,6 +204,9 @@ function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onO
               </section>
             )}
           </div>
+        )}
+        {(!trimmed || results?.length === 0) && (
+          <SearchGenreCards onChoose={(genre) => onNavigateQuery(serializeGenreQuery(genre))} />
         )}
       </div>
     </div>

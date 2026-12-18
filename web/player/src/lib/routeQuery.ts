@@ -125,6 +125,23 @@ export interface SearchQueryState {
 
 const VALID_SEARCH_KINDS = new Set<string>(['movie', 'series', 'episode', 'album', 'track']);
 
+export const GENRE_PAGE_SIZE = 40;
+export const GENRE_OFFSET_LIMIT = 1_000_000;
+
+export function parseGenreQuery(rawQuery?: string): { genre: string; page: number } | null {
+  const params = new URLSearchParams(rawQuery);
+  const genre = params.get('genre')?.trim();
+  if (!genre) return null;
+  const page = parsePositiveId(params.get('page')) ?? 1;
+  return { genre, page: Math.min(page, Math.floor(GENRE_OFFSET_LIMIT / GENRE_PAGE_SIZE) + 1) };
+}
+
+export function serializeGenreQuery(genre: string, page = 1): string {
+  const params = new URLSearchParams({ genre });
+  if (page > 1) params.set('page', String(page));
+  return params.toString();
+}
+
 export function parseSearchQuery(rawQuery?: string | null): SearchQueryState {
   if (!rawQuery) {
     return { q: '' };

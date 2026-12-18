@@ -346,6 +346,34 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Responses: []httpedge.ResponseSpec{{Status: http.StatusOK, Body: ItemListResponse{}}},
 	}, h.handleSearch)
 
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID: "listGenreCards",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/genres",
+		Summary:     "List the eight most common genres of visible movies and series with signed artwork",
+		Tags:        []string{"Catalog"},
+		Auth:        httpedge.AuthBearer,
+		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: GenreCardsResponse{}}},
+	}, h.handleGenreCards)
+
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID: "browseGenre",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/genres/items",
+		Summary:     "Browse visible movies and series by an exact case-insensitive genre",
+		Tags:        []string{"Catalog"},
+		Auth:        httpedge.AuthBearer,
+		QueryParams: []httpedge.ParamSpec{
+			{Name: "genre", Type: "string", Required: true},
+			{Name: "offset", Type: "integer"},
+			{Name: "limit", Type: "integer"},
+		},
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusOK, Body: ItemPageResponse{}},
+			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
+		},
+	}, h.handleBrowseGenre)
+
 	// Collections & Playlists
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listCollections",

@@ -292,6 +292,17 @@ export interface UploadExternalSubtitleRequest {
   content_base64: string;
 }
 
+export interface GenreCard {
+  name: string;
+  count: number;
+  backdrop_url?: string;
+  poster_url?: string;
+}
+
+export interface GenreCardsResponse {
+  genres: GenreCard[];
+}
+
 export interface Collection {
   id: number;
   kind: CollectionKind;
@@ -833,6 +844,28 @@ export interface V1Operations {
       200: ItemListResponse;
     };
   };
+  /** List the eight most common genres of visible movies and series with signed artwork */
+  listGenreCards: {
+    method: 'GET';
+    path: '/api/v1/genres';
+    responses: {
+      200: GenreCardsResponse;
+    };
+  };
+  /** Browse visible movies and series by an exact case-insensitive genre */
+  browseGenre: {
+    method: 'GET';
+    path: '/api/v1/genres/items';
+    queryParams: {
+      genre: string;
+      offset?: number;
+      limit?: number;
+    };
+    responses: {
+      200: ItemPageResponse;
+      400: ErrorEnvelope;
+    };
+  };
   /** List collections and playlists accessible to the authenticated user */
   listCollections: {
     method: 'GET';
@@ -1367,6 +1400,8 @@ export interface V1Routes {
   'DELETE /api/v1/items/{itemId}/markers/{kind}': V1Operations['deleteManualMarker'];
   'POST /api/v1/items/{itemId}/subtitles': V1Operations['uploadExternalSubtitle'];
   'GET /api/v1/search': V1Operations['searchCatalog'];
+  'GET /api/v1/genres': V1Operations['listGenreCards'];
+  'GET /api/v1/genres/items': V1Operations['browseGenre'];
   'GET /api/v1/collections': V1Operations['listCollections'];
   'POST /api/v1/collections': V1Operations['createCollection'];
   'GET /api/v1/collections/{collectionId}': V1Operations['getCollection'];
@@ -1432,6 +1467,8 @@ export const V1_OPERATION_SPECS = {
   deleteManualMarker: { method: 'DELETE', path: '/api/v1/items/{itemId}/markers/{kind}' },
   uploadExternalSubtitle: { method: 'POST', path: '/api/v1/items/{itemId}/subtitles' },
   searchCatalog: { method: 'GET', path: '/api/v1/search' },
+  listGenreCards: { method: 'GET', path: '/api/v1/genres' },
+  browseGenre: { method: 'GET', path: '/api/v1/genres/items' },
   listCollections: { method: 'GET', path: '/api/v1/collections' },
   createCollection: { method: 'POST', path: '/api/v1/collections' },
   getCollection: { method: 'GET', path: '/api/v1/collections/{collectionId}' },

@@ -970,6 +970,92 @@
         }
       }
     },
+    "/api/v1/genres": {
+      "get": {
+        "operationId": "listGenreCards",
+        "summary": "List the eight most common genres of visible movies and series with signed artwork",
+        "tags": [
+          "Catalog"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenreCardsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/genres/items": {
+      "get": {
+        "operationId": "browseGenre",
+        "summary": "Browse visible movies and series by an exact case-insensitive genre",
+        "tags": [
+          "Catalog"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "genre",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemPageResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/collections": {
       "get": {
         "operationId": "listCollections",
@@ -4162,6 +4248,41 @@
           },
           "content_base64": {
             "type": "string"
+          }
+        }
+      },
+      "GenreCard": {
+        "type": "object",
+        "required": [
+          "name",
+          "count"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer"
+          },
+          "backdrop_url": {
+            "type": "string"
+          },
+          "poster_url": {
+            "type": "string"
+          }
+        }
+      },
+      "GenreCardsResponse": {
+        "type": "object",
+        "required": [
+          "genres"
+        ],
+        "properties": {
+          "genres": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenreCard"
+            }
           }
         }
       },
