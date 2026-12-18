@@ -12,7 +12,7 @@
 }
 
 .player-settings .settings-back { margin-bottom: clamp(24px, 4vh, 42px); }
-.player-settings .settings-profile { display: flex; align-items: center; gap: clamp(18px, 2.4vw, 30px); }
+.player-settings .settings-profile { display: flex; align-items: center; flex-wrap: wrap; gap: clamp(18px, 2.4vw, 30px); }
 .player-settings .settings-avatar {
   flex: none;
   display: grid;
@@ -42,6 +42,30 @@
   color: var(--settings-accent);
   font-size: .75rem;
   font-weight: 700;
+}
+
+.settings-statistics {
+  flex: 1 1 23rem;
+  min-width: 0;
+  max-width: 29rem;
+  margin-inline-start: auto;
+}
+.settings-statistics dl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px clamp(14px, 2.4vw, 26px);
+  margin: 0;
+}
+.settings-statistics dl > div { display: flex; flex-direction: column-reverse; gap: 3px; }
+.settings-statistics dt { color: var(--settings-muted); font-size: .79rem; }
+.settings-statistics dd { margin: 0; font-size: .96rem; font-variant-numeric: tabular-nums; }
+.settings-statistics strong { font: 800 clamp(19px, 2.5vw, 30px)/1.15 var(--settings-serif); }
+.settings-statistics p { margin: 8px 0 0; color: var(--settings-muted); font-size: .77rem; line-height: 1.5; }
+.settings-statistics .settings-statistics__notice { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.settings-statistics .settings-statistics__notice button { min-height: 2rem; padding-inline: 8px; font-size: inherit; }
+@media (max-width: 700px) {
+  .settings-statistics { flex-basis: 100%; margin-inline-start: 0; }
 }
 
 .player-settings .settings-section { margin-top: clamp(31px, 5vh, 55px); }

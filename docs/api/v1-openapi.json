@@ -93,6 +93,52 @@
         }
       }
     },
+    "/api/v1/auth/me/viewing-statistics": {
+      "get": {
+        "operationId": "getViewingStatistics",
+        "summary": "Get the current viewer's watched movie and episode counts and estimated content covered in milliseconds",
+        "tags": [
+          "Auth"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ViewingStatisticsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/me/password": {
       "post": {
         "operationId": "changeOwnPassword",
@@ -672,6 +718,63 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ItemDetail"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/items/{itemId}/recommendations": {
+      "get": {
+        "operationId": "listItemRecommendations",
+        "summary": "List up to 16 visible films and series related by genre or credited people",
+        "tags": [
+          "Catalog"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -3406,6 +3509,28 @@
           },
           "user": {
             "$ref": "#/components/schemas/User"
+          }
+        }
+      },
+      "ViewingStatisticsResponse": {
+        "type": "object",
+        "required": [
+          "watched_movies",
+          "watched_episodes",
+          "estimated_content_ms"
+        ],
+        "properties": {
+          "watched_movies": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "watched_episodes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "estimated_content_ms": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },

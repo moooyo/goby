@@ -3,22 +3,22 @@ import test from 'node:test';
 import { resolvePlayerRealtimeInvalidationKeys } from './realtimeInvalidation.ts';
 
 test('resolvePlayerRealtimeInvalidationKeys scopes catalog_changed and playstate_changed to payload IDs', () => {
-  // Single-item playstate update invalidates only home + that item (not collections or all libraries).
+  // An individual playstate update refreshes the personal aggregate and the affected item.
   assert.deepEqual(
     resolvePlayerRealtimeInvalidationKeys(
       { type: 'playstate_changed', item_id: 42 },
       'home',
     ),
-    ['home', ['item', 42]],
+    ['home', 'viewing-statistics', ['item', 42]],
   );
 
-  // Library-scoped catalog_changed invalidates only home + that library + listed items.
+  // Catalog changes also refresh aggregate and cross-library discovery queries.
   assert.deepEqual(
     resolvePlayerRealtimeInvalidationKeys(
       { type: 'catalog_changed', library_id: 7, item_ids: [101, 102] },
       'library',
     ),
-    ['home', 'search-genres', ['library', 7], ['item', 101], ['item', 102]],
+    ['home', 'search-genres', 'item-recommendations', 'viewing-statistics', ['library', 7], ['item', 101], ['item', 102]],
   );
 
   assert.deepEqual(
@@ -26,7 +26,11 @@ test('resolvePlayerRealtimeInvalidationKeys scopes catalog_changed and playstate
       { type: 'playstate_changed', item_id: 42, library_id: 7 },
       'favorites',
     ),
-    ['home', ['library', 'favorites'], ['item', 42], ['library', 7]],
+    ['home', 'viewing-statistics', ['library', 'favorites'], ['item', 42], ['library', 7]],
+  );
+  assert.deepEqual(
+    resolvePlayerRealtimeInvalidationKeys({ type: 'playstate_changed', item_id: 42 }, 'item'),
+    ['home', 'viewing-statistics', 'item-recommendations', ['item', 42]],
   );
 
   // Library deletion falls back to full invalidation.
@@ -35,7 +39,7 @@ test('resolvePlayerRealtimeInvalidationKeys scopes catalog_changed and playstate
       { type: 'catalog_changed', library_id: 7, library_deleted: true },
       'home',
     ),
-    ['home', 'library', 'collections', 'item', 'search-genres'],
+    ['home', 'library', 'collections', 'item', 'search-genres', 'item-recommendations', 'viewing-statistics'],
   );
 
   // While actively in #/play, playstate_changed is suppressed and catalog_changed only marks home stale.

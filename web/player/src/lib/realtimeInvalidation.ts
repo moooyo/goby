@@ -1,7 +1,7 @@
 import type { QueryKey } from '@goby/shared/queryCache';
 import type { RealtimeEvent } from '@goby/shared/generated/v1Types';
 
-const FALLBACK_CATALOG_KEYS: readonly QueryKey[] = ['home', 'library', 'collections', 'item', 'search-genres'];
+const FALLBACK_CATALOG_KEYS: readonly QueryKey[] = ['home', 'library', 'collections', 'item', 'search-genres', 'item-recommendations', 'viewing-statistics'];
 
 /**
  * Computes the minimal set of QueryCache keys to invalidate for a native player
@@ -16,7 +16,8 @@ export function resolvePlayerRealtimeInvalidationKeys(
     if (currentPage === 'play') {
       return [];
     }
-    const keys: QueryKey[] = ['home'];
+    const keys: QueryKey[] = ['home', 'viewing-statistics'];
+    if (currentPage === 'item') keys.push('item-recommendations');
     if (currentPage === 'favorites') keys.push(['library', 'favorites']);
     if (currentPage === 'search') keys.push('search-genres');
     const ids = collectPositiveIds(event.item_id, event.item_ids);
@@ -48,7 +49,7 @@ export function resolvePlayerRealtimeInvalidationKeys(
     if (!hasLib && ids.length === 0) {
       return FALLBACK_CATALOG_KEYS;
     }
-    const keys: QueryKey[] = ['home', 'search-genres'];
+    const keys: QueryKey[] = ['home', 'search-genres', 'item-recommendations', 'viewing-statistics'];
     if (currentPage === 'favorites') keys.push(['library', 'favorites']);
     if (hasLib) {
       keys.push(['library', event.library_id!]);

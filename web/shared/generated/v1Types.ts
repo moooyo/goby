@@ -67,6 +67,12 @@ export interface MeResponse {
   user: User;
 }
 
+export interface ViewingStatisticsResponse {
+  watched_movies: number;
+  watched_episodes: number;
+  estimated_content_ms: number;
+}
+
 export interface ChangePasswordRequest {
   current_password: string;
   new_password: string;
@@ -639,6 +645,16 @@ export interface V1Operations {
       200: MeResponse;
     };
   };
+  /** Get the current viewer's watched movie and episode counts and estimated content covered in milliseconds */
+  getViewingStatistics: {
+    method: 'GET';
+    path: '/api/v1/auth/me/viewing-statistics';
+    responses: {
+      200: ViewingStatisticsResponse;
+      401: ErrorEnvelope;
+      503: ErrorEnvelope;
+    };
+  };
   /** Verify current password, rotate user password, revoke prior sessions, and issue a fresh replacement session */
   changeOwnPassword: {
     method: 'POST';
@@ -771,6 +787,19 @@ export interface V1Operations {
     };
     responses: {
       200: ItemDetail;
+    };
+  };
+  /** List up to 16 visible films and series related by genre or credited people */
+  listItemRecommendations: {
+    method: 'GET';
+    path: '/api/v1/items/{itemId}/recommendations';
+    pathParams: {
+      itemId: number;
+    };
+    responses: {
+      200: ItemListResponse;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
     };
   };
   /** Mint a short-lived signed attachment download URL for users with allow_download enabled */
@@ -1385,6 +1414,7 @@ export interface V1Routes {
   'POST /api/v1/auth/login': V1Operations['loginNative'];
   'POST /api/v1/auth/logout': V1Operations['logoutNative'];
   'GET /api/v1/auth/me': V1Operations['getCurrentUser'];
+  'GET /api/v1/auth/me/viewing-statistics': V1Operations['getViewingStatistics'];
   'POST /api/v1/auth/me/password': V1Operations['changeOwnPassword'];
   'PATCH /api/v1/auth/me/preferences': V1Operations['updateOwnPreferences'];
   'GET /api/v1/auth/me/sessions': V1Operations['listOwnSessions'];
@@ -1395,6 +1425,7 @@ export interface V1Routes {
   'GET /api/v1/series/{seriesId}/seasons': V1Operations['listSeriesSeasons'];
   'GET /api/v1/series/{seriesId}/episodes': V1Operations['listSeriesEpisodes'];
   'GET /api/v1/items/{itemId}': V1Operations['getItemDetail'];
+  'GET /api/v1/items/{itemId}/recommendations': V1Operations['listItemRecommendations'];
   'GET /api/v1/items/{itemId}/download': V1Operations['getItemDownloadUrl'];
   'PUT /api/v1/items/{itemId}/markers': V1Operations['upsertManualMarker'];
   'DELETE /api/v1/items/{itemId}/markers/{kind}': V1Operations['deleteManualMarker'];
@@ -1452,6 +1483,7 @@ export const V1_OPERATION_SPECS = {
   loginNative: { method: 'POST', path: '/api/v1/auth/login' },
   logoutNative: { method: 'POST', path: '/api/v1/auth/logout' },
   getCurrentUser: { method: 'GET', path: '/api/v1/auth/me' },
+  getViewingStatistics: { method: 'GET', path: '/api/v1/auth/me/viewing-statistics' },
   changeOwnPassword: { method: 'POST', path: '/api/v1/auth/me/password' },
   updateOwnPreferences: { method: 'PATCH', path: '/api/v1/auth/me/preferences' },
   listOwnSessions: { method: 'GET', path: '/api/v1/auth/me/sessions' },
@@ -1462,6 +1494,7 @@ export const V1_OPERATION_SPECS = {
   listSeriesSeasons: { method: 'GET', path: '/api/v1/series/{seriesId}/seasons' },
   listSeriesEpisodes: { method: 'GET', path: '/api/v1/series/{seriesId}/episodes' },
   getItemDetail: { method: 'GET', path: '/api/v1/items/{itemId}' },
+  listItemRecommendations: { method: 'GET', path: '/api/v1/items/{itemId}/recommendations' },
   getItemDownloadUrl: { method: 'GET', path: '/api/v1/items/{itemId}/download' },
   upsertManualMarker: { method: 'PUT', path: '/api/v1/items/{itemId}/markers' },
   deleteManualMarker: { method: 'DELETE', path: '/api/v1/items/{itemId}/markers/{kind}' },

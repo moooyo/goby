@@ -105,6 +105,8 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: MeResponse{}}},
 	}, h.handleMe)
 
+	h.registerViewingStatsRoutes(reg)
+
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID:        "changeOwnPassword",
 		Method:             http.MethodPost,
@@ -256,6 +258,8 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		PathParams:  []httpedge.ParamSpec{idParam("itemId")},
 		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: catalog.ItemDetail{}}},
 	}, h.handleGetItem)
+
+	h.registerRecommendationsRoutes(reg, idParam)
 
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getItemDownloadUrl",

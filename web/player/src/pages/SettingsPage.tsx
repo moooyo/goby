@@ -9,6 +9,7 @@ import {
 } from '../lib/preferences.ts';
 import { effectiveDownloads } from '../lib/downloadMeter.ts';
 import { Icon } from '../components/Icons';
+import { ViewingStatistics } from './ViewingStatistics';
 import './settings-profile.css';
 
 interface SettingsPageProps {
@@ -198,6 +199,7 @@ export function SettingsPage({ session, onBack, onNotify, onLogout }: SettingsPa
             {session.user.allow_download && <span>可下载原文件</span>}
           </div>
         </div>
+        <ViewingStatistics key={`${session.user.id}:${session.sessionId}`} userId={session.user.id} />
       </header>
 
       <form className="settings-preferences" onSubmit={handleSavePreferences}>

@@ -373,6 +373,35 @@
   padding: calc(var(--detail-nav-space) + 60px) max(var(--detail-gutter), 44px) var(--detail-bottom-space) var(--detail-gutter);
 }
 .detail-stage .detail-cast-rail { grid-auto-columns: clamp(96px, 11vw, 138px); }
+.detail-stage .detail-people-content { display: grid; align-content: start; gap: clamp(22px, 5vh, 52px); }
+.detail-recommendations { min-width: 0; }
+.detail-recommendations-controls { display: flex; gap: 5px; }
+.detail-recommendations-controls button {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid rgb(255 255 255 / 16%);
+  border-radius: 50%;
+  background: rgb(20 20 22 / 62%);
+}
+.detail-recommendations-controls button:hover { background: rgb(80 80 86 / 75%); }
+.detail-recommendations-rail {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: clamp(110px, 12vw, 188px);
+  gap: clamp(10px, 1.4vw, 20px);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  padding: 4px 4px 12px;
+}
+.detail-recommendations-rail > * { scroll-snap-align: start; }
+.detail-recommendations-rail .media-card__meta { max-width: 100%; }
+@media (pointer: coarse) {
+  .detail-recommendations-controls button { width: 44px; height: 44px; }
+}
 .detail-stage .detail-person { display: grid; gap: 4px; justify-items: center; text-align: center; scroll-snap-align: start; overflow-wrap: anywhere; }
 .detail-stage .detail-person-avatar {
   position: relative;

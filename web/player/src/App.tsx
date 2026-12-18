@@ -161,7 +161,7 @@ const renderPlayerErrorFallback = (reload: () => void) => (
   </section>
 );
 
-const PLAYER_INVALIDATION_KEYS = ['home', 'library', 'collections', 'item', 'search-genres'] as const;
+const PLAYER_INVALIDATION_KEYS = ['home', 'library', 'collections', 'item', 'search-genres', 'item-recommendations', 'viewing-statistics'] as const;
 
 export function App() {
   const [queryCache] = useState(() => new QueryCache({ defaultStaleTimeMs: 30_000 }));

@@ -194,7 +194,7 @@ export function DetailTracksShelf({
 
 export function DetailCreditsShelf({ people }: { people: EntityCredit[] }) {
   return (
-    <section className="detail-secondary-content">
+    <section aria-label="演职员">
       <div className="detail-secondary-heading"><h2>演职员</h2></div>
       <div className="detail-cast-rail">
         {people.map((person) => (

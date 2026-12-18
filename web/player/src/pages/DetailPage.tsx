@@ -4,6 +4,7 @@ import { api, type ItemDetail, type ItemSummary } from '../lib/api.ts';
 import { Icon } from '../components/Icons';
 import { DetailAdminToolsSection } from './detail/DetailAdminToolsSection.tsx';
 import { DetailHeroSection } from './detail/DetailHeroSection.tsx';
+import { DetailRecommendationsShelf } from './detail/DetailRecommendationsShelf.tsx';
 import { DetailCreditsShelf, DetailEpisodesSection, DetailMediaSection, DetailTracksShelf } from './detail/DetailShelvesSection.tsx';
 import { automaticPlaybackAsset, availableSeasons, defaultVersion, isPlayableDetailKind, playbackAsset } from './detail/detailHelpers.ts';
 import './detail/detail-stage.css';
@@ -52,6 +53,11 @@ function ItemDetailPage({
   const itemQuery = useQuery(itemQueryKey, (signal) => api.getItem(itemId, signal), { staleTimeMs: 30_000 });
   const detail = itemQuery.data;
   const kind = detail?.kind;
+  const recommendations = useQuery(
+    kind === 'movie' || kind === 'series' ? (['item-recommendations', itemId] as const) : null,
+    (signal) => api.v1('listItemRecommendations', { path: { itemId }, options: { signal } }),
+    { staleTimeMs: 120_000 },
+  ).data?.items;
   const seriesId = kind === 'series' ? itemId : kind === 'season' ? detail?.series_id : undefined;
   const childrenQuery = useQuery(
     kind === 'series' || kind === 'season' || kind === 'album' ? (['item', itemId, 'children'] as const) : null,
@@ -207,10 +213,11 @@ function ItemDetailPage({
   const panels: Panel[] = ['overview'];
   if (episodes.length) panels.push('episodes');
   if (tracks.length) panels.push('tracks');
-  if (people.length) panels.push('people');
+  if (people.length || recommendations?.length) panels.push('people');
   if (asset || nextEpisode) panels.push('media');
   if (showAdmin) panels.push('admin');
   const panel = panels.includes(activePanel) ? activePanel : 'overview';
+  const labelForPanel = (key: Panel) => key === 'people' && !people.length ? '相似推荐' : panelLabels[key];
   const wideArtwork = detail.artwork_urls?.backdrop || detail.backdrop_url;
   const posterArtwork = detail.artwork_urls?.poster || detail.poster_url;
   const artwork = [
@@ -233,13 +240,13 @@ function ItemDetailPage({
       <div className="detail-nav">{backButton}</div>
       <nav className="detail-page-rail page-rail" aria-label="页面分页">
         {panels.map((key) => (
-          <button key={key} type="button" aria-label={panelLabels[key]} aria-current={key === panel ? 'step' : undefined}
+          <button key={key} type="button" aria-label={labelForPanel(key)} aria-current={key === panel ? 'step' : undefined}
             onClick={() => { setActivePanel(key); setShowListPicker(false); }}>
-            <span aria-hidden="true" /><em aria-hidden="true">{panelLabels[key]}</em>
+            <span aria-hidden="true" /><em aria-hidden="true">{labelForPanel(key)}</em>
           </button>
         ))}
       </nav>
-      <div className="deck-panel" data-active="true" aria-label={panelLabels[panel]}>
+      <div className="deck-panel" data-active="true" aria-label={labelForPanel(panel)}>
         {panel === 'overview' && (
           <>
             <DetailHeroSection detail={detail} canPlayItem={isPlayable && Boolean(asset)} versions={isPlayable ? versions : []}
@@ -281,7 +288,14 @@ function ItemDetailPage({
           <DetailTracksShelf tracks={tracks} onOpenItem={onOpenItem} onPlayItem={onPlayItem}
             onPlayTracks={onPlayTracks} onEnqueueTrack={onEnqueueTrack} />
         )}
-        {panel === 'people' && <DetailCreditsShelf people={people} />}
+        {panel === 'people' && (
+          <div className="detail-secondary-content detail-people-content">
+            {people.length > 0 && <DetailCreditsShelf people={people} />}
+            {recommendations && recommendations.length > 0 && (
+              <DetailRecommendationsShelf items={recommendations} onOpenItem={onOpenItem} onPlayItem={onPlayItem} />
+            )}
+          </div>
+        )}
         {panel === 'media' && (
           <DetailMediaSection asset={nextEpisode
             ? (episodeMediaQuery.data ? automaticPlaybackAsset(episodeMediaQuery.data) : undefined)
