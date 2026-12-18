@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, type ItemKind, type ItemSummary } from '../lib/api.ts';
 import { parseSearchQuery, serializeSearchQuery } from '../lib/routeQuery.ts';
+import { loadRecentSearches, rememberSearch, saveRecentSearches, SEARCH_INPUT_LIMIT, suggestSearchTitles } from '../lib/searchSuggestions.ts';
 import { MediaCard } from '../components/MediaCard';
 import { PosterPreviewProvider } from '../components/PosterPreview';
 import { Icon } from '../components/Icons';
 import '../styles/catalog-handoff.css';
 
 interface SearchPageProps {
+  userId: number;
+  suggestedTitles: readonly string[];
   routeQuery?: string;
   onQueryChange?: (query: string) => void;
   onOpenItem: (item: ItemSummary) => void;
@@ -33,18 +36,35 @@ export function SearchPage(props: SearchPageProps) {
   );
 }
 
-function CatalogSearch({ routeQuery, onQueryChange, onOpenItem, onPlayItem }: SearchPageProps) {
+function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onOpenItem, onPlayItem }: SearchPageProps) {
   const initial = parseSearchQuery(routeQuery);
   const [query, setQuery] = useState(initial.q);
   const [selectedKind, setSelectedKind] = useState(initial.kind);
   const [result, setResult] = useState<SearchResult>();
   const [retryNonce, setRetryNonce] = useState(0);
+  const [recent, setRecent] = useState(() => loadRecentSearches(userId));
   const inputRef = useRef<HTMLInputElement>(null);
   const trimmed = query.trim();
   const requestKey = JSON.stringify([trimmed, selectedKind, retryNonce]);
   const current = result?.key === requestKey ? result : undefined;
   const results = current && 'items' in current ? current.items : undefined;
   const error = current && 'error' in current;
+  const recentSuggestions = recent.filter((term) => term.toLowerCase() !== trimmed.toLowerCase());
+  const titleSuggestions = suggestSearchTitles(suggestedTitles, trimmed, recent);
+  const showSuggestions = (!trimmed || results?.length === 0) && (recent.length > 0 || titleSuggestions.length > 0);
+
+  function remember(term: string) {
+    if (!term.trim() || term.trim().length > SEARCH_INPUT_LIMIT) return;
+    const next = rememberSearch(recent, term);
+    setRecent(next);
+    saveRecentSearches(userId, next);
+  }
+
+  function chooseSuggestion(term: string) {
+    updateSearch(term, undefined);
+    remember(term);
+    inputRef.current?.focus();
+  }
 
   function updateSearch(q: string, kind: ItemKind | undefined) {
     setQuery(q);
@@ -75,9 +95,12 @@ function CatalogSearch({ routeQuery, onQueryChange, onOpenItem, onPlayItem }: Se
   return (
     <div className="page page--search catalog-handoff catalog-handoff--search">
       <header className="catalog-handoff__search-header">
-        <form className="catalog-handoff__search-box" role="search" onSubmit={(event) => event.preventDefault()}>
+        <form className="catalog-handoff__search-box" role="search" onSubmit={(event) => {
+          event.preventDefault();
+          remember(trimmed);
+        }}>
           <Icon name="search" size={22} />
-          <input ref={inputRef} type="search" value={query} autoFocus
+          <input ref={inputRef} type="search" value={query} maxLength={SEARCH_INPUT_LIMIT} autoFocus
             placeholder="搜索电影、剧集、单集或音乐"
             aria-label="搜索媒体库" onChange={(event) => updateSearch(event.target.value, selectedKind)} />
           {query && (
@@ -95,7 +118,7 @@ function CatalogSearch({ routeQuery, onQueryChange, onOpenItem, onPlayItem }: Se
         </div>
       </header>
 
-      <div className="catalog-handoff__results">
+      <div className={`catalog-handoff__results${showSuggestions ? ' has-search-suggestions' : ''}`}>
         {!trimmed ? (
           <section className="catalog-handoff__empty">
             <span className="catalog-handoff__empty-icon"><Icon name="search" size={26} /></span>
@@ -126,11 +149,51 @@ function CatalogSearch({ routeQuery, onQueryChange, onOpenItem, onPlayItem }: Se
             </div>
             <div className="media-grid catalog-handoff__posters">
               {results.map((item) => (
-                <MediaCard key={item.id} item={item} language="zh-CN" onSelect={onOpenItem}
-                  onQuickPlay={(entry) => onPlayItem(entry, false)} />
+                <MediaCard key={item.id} item={item} language="zh-CN" onSelect={(entry) => {
+                  remember(trimmed);
+                  onOpenItem(entry);
+                }} onQuickPlay={(entry) => {
+                  remember(trimmed);
+                  onPlayItem(entry, false);
+                }} />
               ))}
             </div>
           </>
+        )}
+        {showSuggestions && (
+          <div className="search-suggestions">
+            {recent.length > 0 && (
+              <section aria-label="最近搜索">
+                <div className="search-suggestions__header">
+                  <h2>最近搜索</h2>
+                  <button type="button" className="catalog-handoff__text-button" aria-label="清除最近搜索" onClick={() => {
+                    setRecent([]);
+                    saveRecentSearches(userId, []);
+                    inputRef.current?.focus();
+                  }}>清除</button>
+                </div>
+                <div className="search-suggestions__chips" role="group" aria-label="最近搜索词">
+                  {recentSuggestions.map((term) => (
+                    <button key={term} type="button" onClick={() => chooseSuggestion(term)}>
+                      <Icon name="search" size={14} /><span>{term}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+            {titleSuggestions.length > 0 && (
+              <section aria-label="来自最近入库的搜索建议">
+                <div className="search-suggestions__header"><h2>试试搜这些</h2><span>来自最近入库</span></div>
+                <div className="search-suggestions__chips">
+                  {titleSuggestions.map((term) => (
+                    <button key={term} type="button" onClick={() => chooseSuggestion(term)}>
+                      <Icon name="search" size={14} /><span>{term}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+          </div>
         )}
       </div>
     </div>

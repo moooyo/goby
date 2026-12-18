@@ -656,6 +656,9 @@ function PlayerShell() {
 
           {route.page === 'search' && (
             <SearchPage
+              key={session.user.id}
+              userId={session.user.id}
+              suggestedTitles={homeQuery.data?.latest.filter(({ kind }) => kind === 'movie' || kind === 'series' || kind === 'album').map(({ title }) => title) ?? []}
               routeQuery={route.query}
               onQueryChange={replaceSearchQuery}
               onOpenItem={openItem}

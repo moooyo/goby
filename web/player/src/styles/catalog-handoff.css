@@ -389,6 +389,50 @@
 .catalog-handoff--search .catalog-handoff__search-box button:hover { background: #ffffff24; }
 .catalog-handoff--search .catalog-handoff__segments { width: fit-content; margin-top: 12px; }
 .catalog-handoff--search .catalog-handoff__results { max-width: 1280px; margin-inline: auto; }
+.catalog-handoff--search .has-search-suggestions .catalog-handoff__empty { min-height: clamp(150px, 26dvh, 260px); }
+.search-suggestions {
+  display: grid;
+  gap: 20px;
+  max-width: 880px;
+  margin: 0 auto;
+  padding: clamp(12px, 3vw, 24px) 0;
+}
+.search-suggestions__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-bottom: 8px;
+}
+.search-suggestions__header h2 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 15px;
+}
+.search-suggestions__header > span { color: var(--ink3); font-size: 12px; }
+.search-suggestions__chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.search-suggestions__chips:empty { display: none; }
+.search-suggestions__chips button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--s2);
+  color: var(--ink2);
+  font-size: 13px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.search-suggestions__chips button:hover { border-color: var(--line2); color: var(--ink); }
+.search-suggestions__chips button svg { flex: none; }
+@media (pointer: coarse) {
+  .search-suggestions__chips button { min-height: 44px; }
+}
 
 .catalog-handoff--collections .catalog-handoff__segments { width: fit-content; margin-bottom: 18px; }
 .catalog-handoff--collections .collection-card { display: flex; flex-direction: column; padding: 0; border: 0; background: transparent; }

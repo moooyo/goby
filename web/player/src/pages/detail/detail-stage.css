@@ -245,6 +245,35 @@
 }
 .detail-stage .detail-secondary-heading h2 { margin: 0; font: 900 clamp(26px, 3vw, 44px)/1.15 var(--detail-serif); }
 .detail-stage .detail-secondary-heading > span { color: var(--detail-muted); font-size: .875rem; }
+.detail-stage .detail-episodes-content > .detail-secondary-heading { gap: 8px; margin-bottom: 10px; }
+.detail-stage .detail-episodes-content > .detail-secondary-heading h2 { font: 700 1rem/1.3 var(--sans); }
+.detail-stage .detail-episode-info { max-width: 720px; margin-bottom: 15px; text-shadow: 0 1px 14px rgb(0 0 0 / 65%); }
+.detail-stage .detail-episode-info__heading { display: flex; align-items: flex-end; gap: clamp(10px, 1.4vw, 20px); }
+.detail-stage .detail-episode-info__heading > div { min-width: 0; }
+.detail-stage .detail-episode-info__number { flex: none; color: var(--detail-muted); font: 400 clamp(44px, 6vw, 86px)/.87 var(--disp); }
+.detail-stage .detail-episode-info__heading .detail-kicker { margin-bottom: 4px; overflow-wrap: anywhere; }
+.detail-stage .detail-episode-info__heading h3 {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font: 900 clamp(20px, 2.45vw, 34px)/1.15 var(--detail-serif);
+}
+.detail-stage .detail-episode-info__meta { margin: 4px 0 0; color: var(--detail-muted); font-size: .8rem; }
+.detail-stage .detail-episode-info__overview {
+  display: -webkit-box;
+  min-height: 2lh;
+  margin: 8px 0 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--detail-muted);
+  font-size: .875rem;
+  line-height: 1.55;
+}
 .detail-stage .season-tabs { gap: 6px; margin-bottom: 12px; }
 .detail-stage .season-tab { min-width: 0; max-width: 100%; border-radius: 999px; overflow-wrap: anywhere; }
 .detail-stage .season-tab.is-active { color: #161519; background: var(--detail-ink); border-color: transparent; }
@@ -317,7 +346,23 @@
   white-space: nowrap;
 }
 .detail-stage .detail-episode-title:hover { text-decoration: underline; }
-.detail-stage .detail-episode-status { display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: .8rem; color: var(--detail-muted); }
+.detail-stage .detail-episode-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: .8rem; color: var(--detail-muted); }
+.detail-stage .detail-episode-preview {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  margin-left: auto;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-size: inherit;
+}
+.detail-stage .detail-episode-preview:is(:hover, :focus-visible, [aria-pressed='true']) { color: var(--detail-ink); background: rgb(255 255 255 / 12%); }
+@media (pointer: coarse) {
+  .detail-stage .detail-episode-preview { min-height: 44px; padding-inline: 8px; }
+}
 
 .detail-stage .detail-secondary-content,
 .detail-stage .detail-track-shelf,

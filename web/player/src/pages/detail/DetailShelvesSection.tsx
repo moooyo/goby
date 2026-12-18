@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Icon } from '../../components/Icons';
 import { api, type EntityCredit, type ItemSummary, type MediaAsset, type MediaStream } from '../../lib/api.ts';
 import { formatBitrateBps, formatDurationMs, formatEpisodeCode, progressPercent } from '../../lib/format.ts';
 import { formatFileSize } from '../../lib/preferences.ts';
 import { DetailPlayDisc } from './DetailHeroSection.tsx';
+
+const EPISODE_HOVER_DELAY_MS = 160;
 
 interface DetailEpisodesSectionProps {
   title: string;
@@ -11,27 +13,61 @@ interface DetailEpisodesSectionProps {
   selectedSeasonId: number | null;
   onSelectSeason: (seasonId: number) => void;
   episodes: ItemSummary[];
-  nextEpisode: ItemSummary | undefined;
+  focusedEpisode: ItemSummary | undefined;
+  episodeOverview?: string;
+  onFocusEpisode: (episodeId: number) => void;
+  onResetEpisode: () => void;
   onOpenItem: (item: ItemSummary) => void;
   onPlayItem: (itemId: number, restart?: boolean) => void;
 }
 
 export function DetailEpisodesSection({
-  title, seasons, selectedSeasonId, onSelectSeason, episodes, nextEpisode, onOpenItem, onPlayItem,
+  title, seasons, selectedSeasonId, onSelectSeason, episodes, focusedEpisode, episodeOverview,
+  onFocusEpisode, onResetEpisode, onOpenItem, onPlayItem,
 }: DetailEpisodesSectionProps) {
+  const hoverTimer = useRef<number | undefined>(undefined);
+
+  function cancelHover() {
+    window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = undefined;
+  }
+
+  useEffect(() => () => window.clearTimeout(hoverTimer.current), [selectedSeasonId]);
+
+  function focusEpisode(episodeId: number) {
+    cancelHover();
+    onFocusEpisode(episodeId);
+  }
+
+  function handleRailKey(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape') {
+      cancelHover();
+      onResetEpisode();
+      return;
+    }
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('.detail-episode-picture'));
+    const card = (event.target as HTMLElement).closest('.detail-episode-card');
+    if (!card) return;
+    const index = buttons.findIndex((button) => card.contains(button));
+    if (index < 0) return;
+    event.preventDefault();
+    buttons[index + (event.key === 'ArrowRight' ? 1 : -1)]?.focus();
+  }
+
   return (
     <section className="detail-episodes-page">
       <div className="detail-play-slot">
-        {nextEpisode && (
+        {focusedEpisode && (
           <DetailPlayDisc
-            label={`${nextEpisode.user_state.position_ms > 0 ? '继续播放' : '播放'} ${formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num) || nextEpisode.title}`}
-            progress={nextEpisode.user_state.position_ms > 0 ? progressPercent(nextEpisode) : 0}
-            onPlay={() => onPlayItem(nextEpisode.id, false)}
+            label={`${focusedEpisode.user_state.position_ms > 0 ? '继续播放' : '播放'} ${formatEpisodeCode(focusedEpisode.group_num, focusedEpisode.item_num) || focusedEpisode.title}`}
+            progress={focusedEpisode.user_state.position_ms > 0 ? progressPercent(focusedEpisode) : 0}
+            onPlay={() => onPlayItem(focusedEpisode.id, false)}
           />
         )}
       </div>
       <div className="detail-episodes-content">
-        <p className="detail-kicker">{title}</p>
+        {focusedEpisode && <EpisodeInformation title={title} episode={focusedEpisode} overview={episodeOverview} />}
         <div className="detail-secondary-heading">
           <h2>剧集</h2>
           <span>{episodes.length} 集</span>
@@ -40,19 +76,25 @@ export function DetailEpisodesSection({
           <div className="season-tabs" role="group" aria-label="选择季">
             {seasons.map((season) => (
               <button key={season.id} type="button" className={`season-tab${selectedSeasonId === season.id ? ' is-active' : ''}`}
-                aria-pressed={selectedSeasonId === season.id} onClick={() => onSelectSeason(season.id)}>
+                aria-pressed={selectedSeasonId === season.id} onClick={() => { cancelHover(); onSelectSeason(season.id); }}>
                 {season.title || `第 ${season.group_num ?? ''} 季`}
               </button>
             ))}
           </div>
         )}
-        <div className="detail-episode-rail" aria-label="剧集列表">
+        <div key={selectedSeasonId} className="detail-episode-rail" role="group" aria-label="剧集列表" onKeyDown={handleRailKey}>
           {episodes.map((episode, index) => {
             const progress = progressPercent(episode);
+            const selected = episode.id === focusedEpisode?.id;
             return (
-              <article key={episode.id} className={`detail-episode-card${episode.id === nextEpisode?.id ? ' is-current' : ''}`}>
+              <article key={episode.id} className={`detail-episode-card${selected ? ' is-current' : ''}`}
+                onPointerMove={(event) => {
+                  if (selected || event.pointerType === 'touch' || hoverTimer.current !== undefined) return;
+                  hoverTimer.current = window.setTimeout(() => focusEpisode(episode.id), EPISODE_HOVER_DELAY_MS);
+                }} onPointerLeave={cancelHover}
+                onFocus={(event) => { if (event.target.matches(':focus-visible')) focusEpisode(episode.id); }}>
                 <button type="button" className="detail-episode-picture" aria-label={`播放 ${episode.title}`}
-                  onClick={() => onPlayItem(episode.id, false)}>
+                  aria-current={selected ? 'true' : undefined} onClick={() => onPlayItem(episode.id, false)}>
                   <EpisodeArtwork episode={episode} />
                   <span className="detail-episode-number" aria-hidden="true">{String(episode.item_num ?? index + 1).padStart(2, '0')}</span>
                   <span className="detail-episode-play" aria-hidden="true"><Icon name="play" size={18} /></span>
@@ -64,6 +106,8 @@ export function DetailEpisodesSection({
                 <div className="detail-episode-status">
                   {!!episode.duration_ms && <span>{formatDurationMs(episode.duration_ms)}</span>}
                   {episode.user_state.watched ? <span>已看</span> : progress > 0 && <span>已看 {Math.round(progress)}%</span>}
+                  <button type="button" className="detail-episode-preview" aria-label={`预览 ${episode.title}`}
+                    aria-pressed={selected} onClick={() => focusEpisode(episode.id)}><Icon name="info" size={15} /> 预览</button>
                 </div>
               </article>
             );
@@ -71,6 +115,32 @@ export function DetailEpisodesSection({
         </div>
       </div>
     </section>
+  );
+}
+
+function EpisodeInformation({ title, episode, overview }: { title: string; episode: ItemSummary; overview?: string }) {
+  const code = formatEpisodeCode(episode.group_num, episode.item_num);
+  const progress = progressPercent(episode);
+  const metadata = [
+    code,
+    episode.duration_ms ? formatDurationMs(episode.duration_ms) : '',
+    episode.user_state.watched ? '已看过' : progress > 0 ? `已看 ${Math.round(progress)}%` : '',
+  ].filter(Boolean).join(' · ');
+
+  return (
+    <div className="detail-episode-info">
+      <div className="detail-episode-info__heading">
+        {episode.item_num !== undefined && (
+          <span className="detail-episode-info__number" aria-hidden="true">{String(episode.item_num).padStart(2, '0')}</span>
+        )}
+        <div>
+          <p className="detail-kicker">{title}</p>
+          <h3>{episode.title}</h3>
+          {metadata && <p className="detail-episode-info__meta">{metadata}</p>}
+        </div>
+      </div>
+      <p className="detail-episode-info__overview">{overview}</p>
+    </div>
   );
 }
 

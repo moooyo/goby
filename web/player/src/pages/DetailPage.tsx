@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import { api, type ItemDetail, type ItemSummary } from '../lib/api.ts';
 import { Icon } from '../components/Icons';
@@ -23,6 +23,8 @@ interface DetailPageProps {
   onNotify: (message: string) => void;
 }
 
+const EPISODE_DETAILS_DELAY_MS = 260;
+
 const panelLabels = {
   overview: '概览', episodes: '剧集', tracks: '曲目', people: '演职员', media: '媒体信息', admin: '管理工具',
 } as const;
@@ -39,6 +41,8 @@ function ItemDetailPage({
   const queryCache = useQueryCache();
   const [selectedVersionId, setSelectedVersionId] = useState<number | null>(null);
   const [chosenSeasonId, setChosenSeasonId] = useState<number>();
+  const [focusedEpisodeId, setFocusedEpisodeId] = useState<number>();
+  const [settledEpisodeId, setSettledEpisodeId] = useState<number>();
   const [busyAction, setBusyAction] = useState(false);
   const [showListPicker, setShowListPicker] = useState(false);
   const [activePanel, setActivePanel] = useState<Panel>(initialSeasonId ? 'episodes' : 'overview');
@@ -81,7 +85,25 @@ function ItemDetailPage({
   const selectedSeasonId = seasons.find((season) => season.id === requestedSeasonId)?.id ?? seasons[0]?.id ?? null;
   const episodes = selectedSeasonId === null ? allEpisodes : allEpisodes.filter((ep) => ep.parent_id === selectedSeasonId);
   const nextEpisode = episodes.find((ep) => !ep.user_state.watched) ?? episodes[0];
+  const overviewEpisode = allEpisodes.find((episode) => !episode.user_state.watched && episode.user_state.position_ms > 0)
+    ?? allEpisodes.find((episode) => !episode.user_state.watched) ?? allEpisodes[0];
+  const focusedEpisode = episodes.find((episode) => episode.id === focusedEpisodeId) ?? nextEpisode;
+  const previewEpisodeId = activePanel === 'episodes' ? focusedEpisode?.id : undefined;
   const tracks = childrenQuery.data?.tracks ?? [];
+
+  useEffect(() => {
+    if (previewEpisodeId === undefined) return;
+    const timer = window.setTimeout(() => setSettledEpisodeId(previewEpisodeId), EPISODE_DETAILS_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [previewEpisodeId]);
+
+  // Show summary data immediately; only enrich a settled choice, reusing the normal item cache.
+  const { data: previewEpisodeDetail } = useQuery(
+    previewEpisodeId !== undefined && previewEpisodeId === settledEpisodeId ? (['item', previewEpisodeId] as const) : null,
+    (signal) => api.getItem(previewEpisodeId!, signal),
+    { staleTimeMs: 30_000 },
+  );
+  const episodeDetail = previewEpisodeDetail?.id === previewEpisodeId ? previewEpisodeDetail : undefined;
 
   const episodeMediaId = activePanel === 'media' ? nextEpisode?.id : undefined;
   const episodeMediaQuery = useQuery(
@@ -192,7 +214,10 @@ function ItemDetailPage({
   const wideArtwork = detail.artwork_urls?.backdrop || detail.backdrop_url;
   const posterArtwork = detail.artwork_urls?.poster || detail.poster_url;
   const artwork = [
-    { url: panel === 'episodes' ? nextEpisode?.backdrop_url : undefined, isPoster: false },
+    { url: panel === 'episodes' ? episodeDetail?.artwork_urls?.backdrop || episodeDetail?.backdrop_url : undefined, isPoster: false },
+    { url: panel === 'episodes' ? focusedEpisode?.backdrop_url : undefined, isPoster: false },
+    { url: panel === 'episodes' ? episodeDetail?.artwork_urls?.poster || episodeDetail?.poster_url : undefined, isPoster: true },
+    { url: panel === 'episodes' ? focusedEpisode?.poster_url : undefined, isPoster: true },
     { url: wideArtwork, isPoster: false },
     { url: posterArtwork, isPoster: true },
   ].find((candidate) => candidate.url && !failedArtwork.has(candidate.url));
@@ -219,7 +244,7 @@ function ItemDetailPage({
           <>
             <DetailHeroSection detail={detail} canPlayItem={isPlayable && Boolean(asset)} versions={isPlayable ? versions : []}
               selectedVersion={explicitVersion} onSelectVersionId={setSelectedVersionId} asset={asset} albumTracks={tracks}
-              seasonCount={seasons.length} nextEpisodeToPlay={nextEpisode} allowDownload={allowDownload}
+              seasonCount={seasons.length} nextEpisodeToPlay={overviewEpisode} allowDownload={allowDownload}
               episodesPending={childrenQuery.isLoading || Boolean(childrenQuery.error && !childrenQuery.data)}
               busyAction={busyAction} onBusyChange={setBusyAction} showListPicker={showListPicker}
               onToggleListPicker={() => setShowListPicker((show) => !show)} onCloseListPicker={() => setShowListPicker(false)}
@@ -242,10 +267,15 @@ function ItemDetailPage({
         {panel === 'episodes' && (
           <DetailEpisodesSection title={detail.title} seasons={seasons} selectedSeasonId={selectedSeasonId}
             onSelectSeason={(seasonId) => {
+              if (seasonId === selectedSeasonId) return;
+              setFocusedEpisodeId(undefined);
+              setSettledEpisodeId(undefined);
               setChosenSeasonId(seasonId);
               onSeasonChange?.(itemId, seasonId);
             }}
-            episodes={episodes} nextEpisode={nextEpisode} onOpenItem={onOpenItem} onPlayItem={onPlayItem} />
+            episodes={episodes} focusedEpisode={focusedEpisode} episodeOverview={episodeDetail?.overview}
+            onFocusEpisode={setFocusedEpisodeId} onResetEpisode={() => setFocusedEpisodeId(undefined)}
+            onOpenItem={onOpenItem} onPlayItem={onPlayItem} />
         )}
         {panel === 'tracks' && (
           <DetailTracksShelf tracks={tracks} onOpenItem={onOpenItem} onPlayItem={onPlayItem}
