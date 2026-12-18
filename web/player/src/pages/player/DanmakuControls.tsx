@@ -1,0 +1,109 @@
+import { useId, useRef } from 'react';
+import type { DanmakuTarget } from '../../lib/danmaku/source.ts';
+import type { useDanmaku } from './useDanmaku.ts';
+
+type Danmaku = ReturnType<typeof useDanmaku>;
+
+export function DanmakuControls({
+  danmaku, target, metadataError, open, onOpen, onRetryMetadata, offsetSec, onOffset,
+}: {
+  danmaku: Danmaku;
+  target: DanmakuTarget | null;
+  metadataError: boolean;
+  open: boolean;
+  onOpen: (open: boolean) => void;
+  onRetryMetadata: () => void;
+  offsetSec: number;
+  onOffset: (seconds: number) => void;
+}) {
+  const panelId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const { enabled, setEnabled, status, candidates, selected, comments, select, search, retry } = danmaku;
+  const message = !target ? (metadataError ? 'Could not load the series title.' : 'Loading media details…') : {
+    idle: '',
+    searching: 'Searching for danmaku…',
+    matching: 'Choose the matching title and episode.',
+    loading: 'Loading comments…',
+    ready: `${comments.length.toLocaleString()} comments loaded.`,
+    empty: selected ? 'No comments for this match.' : 'No matches. Try another title or episode number.',
+    error: 'Could not reach the danmaku source or load comments.',
+  }[status];
+  const close = () => {
+    onOpen(false);
+    trigger.current?.focus();
+  };
+  return (
+    <div className="danmaku-controls" onKeyDown={(event) => {
+      if (!open) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close();
+      }
+      event.stopPropagation();
+    }}>
+      <button
+        type="button"
+        ref={trigger}
+        className={`btn btn--ghost${enabled ? ' is-active' : ''}`}
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
+        onClick={() => onOpen(!open)}
+      >Danmaku</button>
+      {open && (
+        <section id={panelId} className="danmaku-panel" aria-label="Danmaku settings">
+          <div className="danmaku-panel__row">
+            <label><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /> Show danmaku</label>
+            <button type="button" className="btn btn--ghost" onClick={close}>Done</button>
+          </div>
+          <p>When on, the browser sends the title and available episode details to the external danmaku provider.</p>
+          {enabled && (
+            <>
+              <p role="status">{message}</p>
+              {(metadataError || status === 'error') && (
+                <button type="button" className="btn btn--ghost" onClick={metadataError ? onRetryMetadata : retry}>Retry</button>
+              )}
+              {candidates.length > 0 && (
+                <label className="danmaku-panel__field">Match
+                  <select value={selected?.episodeId ?? ''} onChange={(event) => select(Number(event.target.value))}>
+                    <option value="" disabled>Choose a match</option>
+                    {candidates.map((candidate) => (
+                      <option key={candidate.episodeId} value={candidate.episodeId}>
+                        {candidate.animeTitle} · {candidate.episodeTitle}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {target && (
+                <form key={target.key} className="danmaku-panel__search" onSubmit={(event) => {
+                  event.preventDefault();
+                  const fields = new FormData(event.currentTarget);
+                  const episode = fields.get('episode');
+                  search(String(fields.get('title') ?? ''), episode ? Number(episode) : undefined);
+                }}>
+                  <label className="danmaku-panel__field">Search title
+                    <input name="title" type="search" defaultValue={target.title} required maxLength={180} />
+                  </label>
+                  {target.kind === 'episode' && (
+                    <label className="danmaku-panel__field danmaku-panel__episode">Episode
+                      <input name="episode" type="number" min="1" step="1" defaultValue={target.kind === 'episode' ? target.episodeNumber : undefined} />
+                    </label>
+                  )}
+                  <button type="submit" className="btn btn--ghost">Search</button>
+                </form>
+              )}
+              {status === 'ready' && (
+                <div className="danmaku-panel__row" role="group" aria-label="Danmaku timing offset">
+                  <span>{offsetSec > 0 ? '+' : ''}{offsetSec}s offset</span>
+                  <button type="button" className="btn btn--ghost" disabled={offsetSec <= -120} onClick={() => onOffset(offsetSec - 0.5)}>−0.5s</button>
+                  <button type="button" className="btn btn--ghost" disabled={offsetSec >= 120} onClick={() => onOffset(offsetSec + 0.5)}>+0.5s</button>
+                  <button type="button" className="btn btn--ghost" disabled={offsetSec === 0} onClick={() => onOffset(0)}>Reset</button>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

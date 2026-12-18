@@ -1,4 +1,4 @@
-import { memo, useEffect, useState, type RefObject } from 'react';
+import { memo, useEffect, useState, type ReactNode, type RefObject } from 'react';
 import type { PlaybackMarker } from '../../lib/api.ts';
 import { formatSubtitleLabel, formatTimestampMs } from '../../lib/format.ts';
 import { formatPlaybackSpeedLabel, PLAYBACK_SPEED_OPTIONS } from '../../lib/upNext.ts';
@@ -304,7 +304,7 @@ const HudChapterPicker = memo(function HudChapterPicker({
   );
 });
 
-export const PlayerControlsBar = memo(function PlayerControlsBar() {
+export const PlayerControlsBar = memo(function PlayerControlsBar({ danmakuControl }: { danmakuControl?: ReactNode }) {
   const controller = usePlayerController();
   const {
     resetScrubRef,
@@ -734,6 +734,8 @@ export const PlayerControlsBar = memo(function PlayerControlsBar() {
           >
             <Icon name="settings" size={18} />
           </button>
+
+          {danmakuControl}
 
           {pipSupported && (
             <button

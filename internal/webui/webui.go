@@ -29,7 +29,12 @@ const (
 	cacheImmutable = "public, max-age=31536000, immutable"
 	cacheNoCache   = "no-cache"
 
-	contentSecurityPolicy = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; frame-ancestors 'none'"
+	cspPrefix  = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
+	connectSrc = "connect-src 'self' ws: wss:"
+	cspSuffix  = "; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; frame-ancestors 'none'"
+
+	contentSecurityPolicy       = cspPrefix + connectSrc + cspSuffix
+	playerContentSecurityPolicy = cspPrefix + connectSrc + " https://ddplay-api.7o7o.cc" + cspSuffix
 )
 
 // Config controls embedded/static Web UI serving for the Player (/) and Admin (/admin/) SPAs.
@@ -213,7 +218,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rel := strings.TrimPrefix(r.URL.Path, "/admin/")
-		serveSPA(w, r, h.admin, rel)
+		serveSPA(w, r, h.admin, rel, contentSecurityPolicy)
 		return
 	}
 
@@ -222,7 +227,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel := strings.TrimPrefix(r.URL.Path, "/")
-	serveSPA(w, r, h.player, rel)
+	serveSPA(w, r, h.player, rel, playerContentSecurityPolicy)
 }
 
 func setSecurityHeaders(hdr http.Header) {
@@ -273,28 +278,24 @@ func isReservedPath(p string) bool {
 	return false
 }
 
-func serveSPA(w http.ResponseWriter, r *http.Request, spa *spaAssets, rel string) {
-	if rel == "" || rel == "index.html" {
-		serveFile(w, r, spa, "index.html", cacheNoCache)
-		return
-	}
-
-	if strings.HasPrefix(rel, "assets/") {
-		if !fs.ValidPath(rel) || !serveFileIfExists(w, r, spa, rel, cacheImmutable) {
-			http.NotFound(w, r)
+func serveSPA(w http.ResponseWriter, r *http.Request, spa *spaAssets, rel, indexCSP string) {
+	if rel != "" && rel != "index.html" {
+		if strings.HasPrefix(rel, "assets/") {
+			if !fs.ValidPath(rel) || !serveFileIfExists(w, r, spa, rel, cacheImmutable) {
+				http.NotFound(w, r)
+			}
+			return
 		}
-		return
+
+		if fs.ValidPath(rel) && serveFileIfExists(w, r, spa, rel, cacheNoCache) {
+			return
+		}
 	}
 
-	if fs.ValidPath(rel) && serveFileIfExists(w, r, spa, rel, cacheNoCache) {
-		return
-	}
-
-	serveFile(w, r, spa, "index.html", cacheNoCache)
-}
-
-func serveFile(w http.ResponseWriter, r *http.Request, spa *spaAssets, name, cacheControl string) {
-	if !serveFileIfExists(w, r, spa, name, cacheControl) {
+	// The Player uses hash routing; all its views inherit the index document's CSP.
+	w.Header().Set("Content-Security-Policy", indexCSP)
+	if !serveFileIfExists(w, r, spa, "index.html", cacheNoCache) {
+		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
 		http.NotFound(w, r)
 	}
 }

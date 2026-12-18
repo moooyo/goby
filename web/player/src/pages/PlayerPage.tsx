@@ -40,7 +40,11 @@ import { useSecondarySubtitle } from './player/useSecondarySubtitle.ts';
 import { useSubtitlePrefs } from './player/useSubtitlePrefs.ts';
 import { useSubtitleRenderer } from './player/useSubtitleRenderer.ts';
 import { useUpNextAndMarkers } from './player/useUpNextAndMarkers.ts';
+import type { DanmakuTarget } from '../lib/danmaku/source.ts';
+import { DanmakuControls } from './player/DanmakuControls.tsx';
+import { DanmakuOverlay } from './player/DanmakuOverlay.tsx';
 import { PlayerControlsBar } from './player/PlayerControlsBar.tsx';
+import { useDanmaku } from './player/useDanmaku.ts';
 import { PlayerEpisodeDrawer } from './player/PlayerEpisodeDrawer.tsx';
 import { PlayerOverlays } from './player/PlayerOverlays.tsx';
 import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
@@ -202,6 +206,13 @@ function PlayerPageBody({
   const [showEpisodes, setShowEpisodes] = useState(false);
   const [showMobileSheet, setShowMobileSheet] = useState(false);
   const [showSubTune, setShowSubTune] = useState(false);
+  const [showDanmaku, setShowDanmaku] = useState(false);
+  const [danmakuOffsetSec, setDanmakuOffsetSec] = useState(0);
+  const [danmakuSeries, setDanmakuSeries] = useState<{
+    id: number;
+    title?: string;
+    tmdbId?: number;
+  } | null>(null);
 
   const flashHudRef = useRef<(label: string, icon?: IconName) => void>(() => undefined);
   const {
@@ -226,6 +237,7 @@ function PlayerPageBody({
     setLocalSubtitle(null);
     setShowMobileSheet(false);
     setShowSubTune(false);
+    setDanmakuOffsetSec(0);
     setIsScrubbing(false);
     resetScrubRef.current();
   }, [mediaKey, setLocalSubtitle, resetScrubRef]);
@@ -282,6 +294,39 @@ function PlayerPageBody({
   );
 
   const { playbackClock } = controller;
+  const currentItem = item?.id === itemId ? item : null;
+  const danmakuMovie = currentItem?.kind === 'movie' ? currentItem : null;
+  const danmakuEpisode = currentItem?.kind === 'episode' ? currentItem : null;
+  const seriesId = danmakuEpisode?.series_id;
+  const currentSeries = seriesId && danmakuSeries?.id === seriesId ? danmakuSeries : null;
+  const danmakuTarget: DanmakuTarget | null = danmakuMovie ? {
+    key: mediaKey,
+    kind: 'movie',
+    title: danmakuMovie.title,
+    tmdbId: Number(danmakuMovie.external_ids?.tmdb) || undefined,
+  } : danmakuEpisode && currentSeries?.title ? {
+    key: mediaKey,
+    kind: 'episode',
+    title: currentSeries.title,
+    tmdbId: currentSeries.tmdbId,
+    seasonNumber: danmakuEpisode.group_num,
+    episodeNumber: danmakuEpisode.item_num,
+  } : null;
+  const danmaku = useDanmaku(danmakuTarget);
+  useEffect(() => {
+    if (!danmaku.enabled || !seriesId || currentSeries) return;
+    const request = new AbortController();
+    void api.getItem(seriesId, request.signal).then((series) => {
+      if (!request.signal.aborted) setDanmakuSeries({
+        id: seriesId,
+        title: series.title,
+        tmdbId: Number(series.external_ids?.tmdb) || undefined,
+      });
+    }).catch(() => {
+      if (!request.signal.aborted) setDanmakuSeries({ id: seriesId });
+    });
+    return () => request.abort();
+  }, [danmaku.enabled, seriesId, currentSeries]);
 
   const { vttBlobUrl, primaryVttLines, setVideoFit: setSubtitleVideoFit } = useSubtitleRenderer({
     videoRef,
@@ -342,6 +387,7 @@ function PlayerPageBody({
     !loading &&
     !error &&
     !showSubTune &&
+    !showDanmaku &&
     !showShortcuts &&
     !showMobileSheet &&
     !showEpisodes &&
@@ -808,6 +854,9 @@ function PlayerPageBody({
           )}
         </video>
 
+        {danmaku.enabled && danmaku.comments.length > 0 && (
+          <DanmakuOverlay comments={danmaku.comments} videoRef={videoRef} offsetSec={danmakuOffsetSec} />
+        )}
         <div ref={assContainerRef} style={{ display: 'contents' }} aria-hidden="true" />
         <canvas
           ref={pgsCanvasRef}
@@ -888,7 +937,18 @@ function PlayerPageBody({
         onWakeChrome={wakeChrome}
       />
 
-      <PlayerControlsBar />
+      <PlayerControlsBar danmakuControl={session && (danmakuMovie || seriesId) ? (
+        <DanmakuControls
+          danmaku={danmaku}
+          target={danmakuTarget}
+          metadataError={Boolean(currentSeries && !currentSeries.title)}
+          open={showDanmaku}
+          onOpen={setShowDanmaku}
+          onRetryMetadata={() => setDanmakuSeries(null)}
+          offsetSec={danmakuOffsetSec}
+          onOffset={setDanmakuOffsetSec}
+        />
+      ) : undefined} />
     </div>
     </PlayerHudProvider>
     </PlayerUIProvider>

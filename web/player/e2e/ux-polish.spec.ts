@@ -581,6 +581,7 @@ function createMockBackend(opts: MockFixtureOptions = {}) {
   async function install(page: Page) {
     const pageErrors: string[] = [];
     const forbiddenRequests: string[] = [];
+    let signedIn = false;
 
     page.on('pageerror', (err) => {
       pageErrors.push(err.message);
@@ -658,6 +659,7 @@ function createMockBackend(opts: MockFixtureOptions = {}) {
         });
 
       if (method === 'POST' && path === '/api/v1/auth/login') {
+        signedIn = true;
         await json(200, {
           access_token: 'mock-access-token',
           session_id: 42,
@@ -667,11 +669,13 @@ function createMockBackend(opts: MockFixtureOptions = {}) {
       }
 
       if (method === 'POST' && path === '/api/v1/auth/logout') {
+        signedIn = false;
         await route.fulfill({ status: 204, body: '' });
         return;
       }
 
       if (method === 'GET' && path === '/api/v1/auth/me') {
+        if (!signedIn) return json(401, { message: 'Unauthorized' });
         await json(200, {
           session_id: 42,
           user: state.user,
@@ -1462,6 +1466,68 @@ test.describe('Player UX Polish E2E (Hermetic Chromium)', () => {
   });
 });
 
+
+test('browser danmaku is opt-in and follows the playback clock', async ({ page }) => {
+  const mock = createMockBackend();
+  const guard = await mock.install(page);
+  const calls: string[] = [];
+  await page.route('https://ddplay-api.7o7o.cc/**', async (route) => {
+    const request = route.request();
+    const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+    if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+    const suffix = request.url().split('/api/v2/')[1] ?? '';
+    calls.push(suffix);
+    expect(request.headers().cookie).toBeUndefined();
+    expect(request.headers().authorization).toBeUndefined();
+    if (suffix === 'search/episodes?anime=Solar+Drift') {
+      return route.fulfill({ headers, json: { success: true, animes: [{
+        animeTitle: 'Solar Drift', type: 'movie', episodes: [{ episodeId: 123, episodeTitle: 'Movie' }],
+      }] } });
+    }
+    if (suffix === 'comment/123?withRelated=true&chConvert=1') {
+      if (calls.length === 2) return route.fulfill({ headers, status: 503, json: {} });
+      return route.fulfill({ headers, json: { comments: [
+        { p: '2,5,16777215,fixture', m: '<b>fixture</b>' },
+        { p: '24,1,16777215,fixture', m: 'later' },
+      ] } });
+    }
+    return route.fulfill({ headers, status: 404, json: {} });
+  });
+  await signIn(page);
+  await page.goto(`${PLAYER_URL}/#/play/101`);
+  const video = page.locator('video');
+  await expect(page.locator('.player-title strong')).toHaveText('Solar Drift');
+  await expect.poll(() => video.evaluate((v) => v.readyState)).toBeGreaterThan(0);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.getByRole('button', { name: 'Danmaku', exact: true }).click();
+  const panel = page.getByRole('region', { name: 'Danmaku settings' });
+  await expect(panel).toBeVisible();
+  await assertNoHorizontalOverflow(page, 'Danmaku settings');
+  const toggle = panel.getByRole('checkbox', { name: 'Show danmaku' });
+  await expect(toggle).not.toBeChecked();
+  expect(calls).toEqual([]);
+  await toggle.check();
+  await expect(panel.getByRole('status')).toContainText('Could not reach');
+  await panel.getByRole('button', { name: 'Retry' }).click();
+  await expect(panel.getByRole('status')).toHaveText('2 comments loaded.');
+  await expect(page.locator('.player-danmaku-canvas')).toBeVisible();
+  await video.evaluate((v) => { v.pause(); v.currentTime = 3; });
+  const hasPixels = () => page.locator('canvas.player-danmaku-canvas').evaluate((canvas: HTMLCanvasElement) => {
+    const data = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
+    return data.some((value, i) => i % 4 === 3 && value > 0);
+  });
+  await expect.poll(hasPixels).toBe(true);
+  await video.evaluate((v) => { v.currentTime = 12; });
+  await expect.poll(hasPixels).toBe(false);
+  await toggle.uncheck();
+  await expect(page.locator('.player-danmaku-canvas')).toHaveCount(0);
+  expect(calls).toEqual([
+    'search/episodes?anime=Solar+Drift',
+    'comment/123?withRelated=true&chConvert=1',
+    'comment/123?withRelated=true&chConvert=1',
+  ]);
+  guard.assertClean();
+});
 
 test('parallel video buffering persists and is requested on the next playback', async ({ page }) => {
   const mock = createMockBackend();

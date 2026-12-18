@@ -43,7 +43,7 @@ func seedTestUIDir(t *testing.T) string {
 	return dir
 }
 
-func assertSecurityHeaders(t *testing.T, hdr http.Header) {
+func assertSecurityHeaders(t *testing.T, hdr http.Header, allowDanmaku bool) {
 	t.Helper()
 	if got := hdr.Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
@@ -54,20 +54,22 @@ func assertSecurityHeaders(t *testing.T, hdr http.Header) {
 	if got := hdr.Get("X-Frame-Options"); got != "DENY" {
 		t.Errorf("X-Frame-Options = %q, want DENY", got)
 	}
-	csp := hdr.Get("Content-Security-Policy")
-	for _, directive := range []string{
+	wantConnectSrc := "connect-src 'self' ws: wss:"
+	if allowDanmaku {
+		wantConnectSrc += " https://ddplay-api.7o7o.cc"
+	}
+	wantCSP := strings.Join([]string{
 		"default-src 'self'",
 		"img-src 'self' data: blob:",
 		"media-src 'self' blob:",
-		"connect-src 'self' ws: wss:",
+		wantConnectSrc,
 		"style-src 'self' 'unsafe-inline'",
 		"script-src 'self' 'wasm-unsafe-eval'",
 		"worker-src 'self' blob:",
 		"frame-ancestors 'none'",
-	} {
-		if !strings.Contains(csp, directive) {
-			t.Errorf("Content-Security-Policy %q missing directive %q", csp, directive)
-		}
+	}, "; ")
+	if got := hdr.Values("Content-Security-Policy"); len(got) != 1 || got[0] != wantCSP {
+		t.Errorf("Content-Security-Policy = %q, want exactly %q", got, wantCSP)
 	}
 }
 
@@ -103,8 +105,18 @@ func TestPlayerAndAdminSPARoutingAndHeaders(t *testing.T) {
 			if got := rec.Header().Get("Cache-Control"); got != cacheNoCache {
 				t.Fatalf("GET %s Cache-Control = %q, want %q", p, got, cacheNoCache)
 			}
-			assertSecurityHeaders(t, rec.Header())
+			assertSecurityHeaders(t, rec.Result().Header, true)
 		}
+	})
+
+	t.Run("player_index_head", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodHead, "/", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HEAD / status = %d, want 200", rec.Code)
+		}
+		assertSecurityHeaders(t, rec.Result().Header, true)
 	})
 
 	t.Run("player_assets_immutable_and_404_on_missing", func(t *testing.T) {
@@ -117,7 +129,7 @@ func TestPlayerAndAdminSPARoutingAndHeaders(t *testing.T) {
 		if got := rec.Header().Get("Cache-Control"); got != cacheImmutable {
 			t.Fatalf("Cache-Control = %q, want %q", got, cacheImmutable)
 		}
-		assertSecurityHeaders(t, rec.Header())
+		assertSecurityHeaders(t, rec.Result().Header, false)
 
 		reqWasm := httptest.NewRequest(http.MethodGet, "/assets/jassub.wasm", nil)
 		recWasm := httptest.NewRecorder()
@@ -132,6 +144,7 @@ func TestPlayerAndAdminSPARoutingAndHeaders(t *testing.T) {
 		if recMissing.Code != http.StatusNotFound {
 			t.Fatalf("GET missing asset status = %d, want 404 (must not SPA fallback)", recMissing.Code)
 		}
+		assertSecurityHeaders(t, recMissing.Result().Header, false)
 	})
 
 	t.Run("admin_redirect_assets_and_spa_fallback", func(t *testing.T) {
@@ -141,7 +154,7 @@ func TestPlayerAndAdminSPARoutingAndHeaders(t *testing.T) {
 		if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != "/admin/?tab=jobs" {
 			t.Fatalf("GET /admin status=%d Location=%q, want 301 /admin/?tab=jobs", rec.Code, rec.Header().Get("Location"))
 		}
-		assertSecurityHeaders(t, rec.Header())
+		assertSecurityHeaders(t, rec.Result().Header, false)
 
 		for _, p := range []string{"/admin/", "/admin/index.html", "/admin/libraries", "/admin/workers/1"} {
 			req := httptest.NewRequest(http.MethodGet, p, nil)
@@ -153,7 +166,7 @@ func TestPlayerAndAdminSPARoutingAndHeaders(t *testing.T) {
 			if got := rec.Header().Get("Cache-Control"); got != cacheNoCache {
 				t.Fatalf("GET %s Cache-Control = %q, want %q", p, got, cacheNoCache)
 			}
-			assertSecurityHeaders(t, rec.Header())
+			assertSecurityHeaders(t, rec.Result().Header, false)
 		}
 
 		reqAsset := httptest.NewRequest(http.MethodGet, "/admin/assets/admin-456.js", nil)
@@ -165,7 +178,7 @@ func TestPlayerAndAdminSPARoutingAndHeaders(t *testing.T) {
 		if got := recAsset.Header().Get("Cache-Control"); got != cacheImmutable {
 			t.Fatalf("Cache-Control = %q, want %q", got, cacheImmutable)
 		}
-		assertSecurityHeaders(t, recAsset.Header())
+		assertSecurityHeaders(t, recAsset.Result().Header, false)
 
 		reqMissing := httptest.NewRequest(http.MethodGet, "/admin/assets/missing.css", nil)
 		recMissing := httptest.NewRecorder()
@@ -196,6 +209,7 @@ func TestPlayerAndAdminSPARoutingAndHeaders(t *testing.T) {
 			if rec.Code != http.StatusNotFound {
 				t.Fatalf("GET reserved path %s status = %d, want 404 (must not shadow API)", p, rec.Code)
 			}
+			assertSecurityHeaders(t, rec.Result().Header, false)
 		}
 	})
 
@@ -222,7 +236,7 @@ func TestPlayerAndAdminSPARoutingAndHeaders(t *testing.T) {
 			if strings.Contains(rec.Body.String(), "top-secret") || strings.Contains(rec.Body.String(), "player-spa") {
 				t.Fatalf("GET traversal %q leaked unexpected body %q", p, rec.Body.String())
 			}
-			assertSecurityHeaders(t, rec.Header())
+			assertSecurityHeaders(t, rec.Result().Header, false)
 		}
 
 		// Encoded traversal in RawPath is also rejected.
@@ -245,6 +259,7 @@ func TestPlayerAndAdminSPARoutingAndHeaders(t *testing.T) {
 		if got := rec.Header().Get("Allow"); got != "GET, HEAD" {
 			t.Fatalf("Allow = %q, want GET, HEAD", got)
 		}
+		assertSecurityHeaders(t, rec.Result().Header, false)
 	})
 }
 
@@ -304,6 +319,7 @@ func TestGzipCompressionAndCaching(t *testing.T) {
 			if got := rec.Header().Get("Content-Type"); got != tc.wantType {
 				t.Fatalf("GET %s Content-Type = %q, want %q", tc.path, got, tc.wantType)
 			}
+			assertSecurityHeaders(t, rec.Result().Header, tc.path == "/")
 			body := gunzipBytes(t, rec.Body.Bytes())
 			if !strings.Contains(body, tc.wantBody) {
 				t.Fatalf("GET %s gunzipped body = %q, want substring %q", tc.path, body, tc.wantBody)
@@ -467,6 +483,7 @@ func TestImmutableEmbeddedETag304AndPrecompressedGzip(t *testing.T) {
 	if rec2.Body.Len() != 0 {
 		t.Fatalf("conditional GET / body len = %d, want 0", rec2.Body.Len())
 	}
+	assertSecurityHeaders(t, rec2.Result().Header, true)
 
 	// Precompressed WASM asset decodes identically.
 	reqWasm := httptest.NewRequest(http.MethodGet, "/assets/audio.wasm", nil)
@@ -553,7 +570,7 @@ func TestUnifiedMultiEntryLayoutAndPrecompressedGzSiblings(t *testing.T) {
 		if got := gunzipBytes(t, rec.Body.Bytes()); got != string(playerHTML) {
 			t.Fatalf("GET %s body=%q, want unified player", p, got)
 		}
-		assertSecurityHeaders(t, rec.Header())
+		assertSecurityHeaders(t, rec.Result().Header, true)
 	}
 
 	// Admin root & SPA fallback.
@@ -581,6 +598,7 @@ func TestUnifiedMultiEntryLayoutAndPrecompressedGzSiblings(t *testing.T) {
 	if recVendor.Header().Get("Cache-Control") != cacheImmutable {
 		t.Fatalf("shared vendor Cache-Control=%q, want %q", recVendor.Header().Get("Cache-Control"), cacheImmutable)
 	}
+	assertSecurityHeaders(t, recVendor.Result().Header, false)
 
 	// Requesting .gz sibling directly returns 404 (not exposed as standalone route).
 	reqGz := httptest.NewRequest(http.MethodGet, "/assets/react-vendor-1.js.gz", nil)

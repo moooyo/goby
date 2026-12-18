@@ -1,0 +1,116 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  fetchDanmakuComments,
+  searchDanmaku,
+  type DanmakuCandidate,
+  type DanmakuComment,
+  type DanmakuSearchQuery,
+  type DanmakuTarget,
+} from '../../lib/danmaku/source.ts';
+
+type Status = 'idle' | 'searching' | 'matching' | 'loading' | 'ready' | 'empty' | 'error';
+
+interface DanmakuState {
+  readonly status: Status;
+  readonly candidates: readonly DanmakuCandidate[];
+  readonly selected: DanmakuCandidate | null;
+  readonly comments: readonly DanmakuComment[];
+}
+
+interface DanmakuStateAndActions extends DanmakuState {
+  readonly enabled: boolean;
+  readonly setEnabled: (enabled: boolean) => void;
+  readonly search: (title: string, episodeNumber?: number) => void;
+  readonly retry: () => void;
+  readonly select: (episodeId: number) => void;
+}
+
+type Request =
+  | { readonly kind: 'search'; readonly manual?: DanmakuSearchQuery }
+  | { readonly kind: 'comments'; readonly selected: DanmakuCandidate; readonly candidates: readonly DanmakuCandidate[] };
+
+interface ScopedRequest {
+  readonly target: DanmakuTarget;
+  readonly request: Request;
+}
+
+const IDLE: DanmakuState = { status: 'idle', candidates: [], selected: null, comments: [] };
+const SEARCH: Request = { kind: 'search' };
+
+function pendingState(request: Request): DanmakuState {
+  return request.kind === 'search'
+    ? { ...IDLE, status: 'searching' }
+    : { ...IDLE, status: 'loading', candidates: request.candidates, selected: request.selected };
+}
+
+export function useDanmaku(target: DanmakuTarget | null): DanmakuStateAndActions {
+  // In-player opt-in only: a new player must never disclose its title automatically.
+  const [enabled, setEnabled] = useState(false);
+  const [command, setCommand] = useState<ScopedRequest | null>(null);
+  const [snapshot, setSnapshot] = useState<(ScopedRequest & { readonly state: DanmakuState }) | null>(null);
+  const kind = target?.kind;
+  const key = target?.key;
+  const title = target?.title;
+  const tmdbId = target?.tmdbId;
+  const seasonNumber = target?.kind === 'episode' ? target.seasonNumber : undefined;
+  const episodeNumber = target?.kind === 'episode' ? target.episodeNumber : undefined;
+  const active = useMemo<DanmakuTarget | null>(() => {
+    if (!enabled || !kind || key === undefined || !title?.trim()) return null;
+    return kind === 'episode'
+      ? { key, kind, title, tmdbId, seasonNumber, episodeNumber }
+      : { key, kind, title, tmdbId };
+  }, [enabled, kind, key, title, tmdbId, seasonNumber, episodeNumber]);
+  const request = command && command.target === active ? command.request : SEARCH;
+  // Immediately hide data from a previous target or intent, before effect cleanup runs.
+  const state = !active ? IDLE
+    : snapshot?.target === active && snapshot.request === request ? snapshot.state : pendingState(request);
+
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let next = pendingState(request);
+    function update(updateState: Partial<DanmakuState>) {
+      next = { ...next, ...updateState };
+      if (!signal.aborted && active) setSnapshot({ target: active, request, state: next });
+    }
+
+    void (async () => {
+      if (request.kind === 'search') {
+        const { candidates, automatic } = await searchDanmaku(active, signal, request.manual);
+        if (signal.aborted) return;
+        if (!automatic) {
+          update({ status: candidates.length ? 'matching' : 'empty', candidates });
+          return;
+        }
+        update({ status: 'loading', candidates, selected: automatic });
+      }
+      if (next.selected) {
+        const comments = await fetchDanmakuComments(next.selected.episodeId, signal);
+        update({ status: comments.length ? 'ready' : 'empty', comments });
+      }
+    })().catch(() => update({ status: 'error' }));
+    return () => controller.abort();
+  }, [active, request]);
+
+  function load(candidate: DanmakuCandidate) {
+    if (active) setCommand({ target: active, request: { kind: 'comments', selected: candidate, candidates: state.candidates } });
+  }
+
+  return {
+    ...state,
+    enabled,
+    setEnabled,
+    search(title, episodeNumber) {
+      if (active && title.trim()) setCommand({ target: active, request: { kind: 'search', manual: { title, episodeNumber } } });
+    },
+    retry() {
+      if (state.selected) load(state.selected);
+      else if (active) setCommand({ target: active, request: { ...request } });
+    },
+    select(episodeId) {
+      const candidate = state.candidates.find((entry) => entry.episodeId === episodeId);
+      if (candidate) load(candidate);
+    },
+  };
+}
