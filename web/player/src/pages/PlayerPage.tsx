@@ -40,6 +40,7 @@ import { useSecondarySubtitle } from './player/useSecondarySubtitle.ts';
 import { useSubtitlePrefs } from './player/useSubtitlePrefs.ts';
 import { useSubtitleRenderer } from './player/useSubtitleRenderer.ts';
 import { useUpNextAndMarkers } from './player/useUpNextAndMarkers.ts';
+import { loadDanmakuAppearance, saveDanmakuAppearance, type DanmakuAppearance } from '../lib/danmaku/appearance.ts';
 import type { DanmakuTarget } from '../lib/danmaku/source.ts';
 import { DanmakuControls } from './player/DanmakuControls.tsx';
 import { DanmakuOverlay } from './player/DanmakuOverlay.tsx';
@@ -208,6 +209,11 @@ function PlayerPageBody({
   const [showSubTune, setShowSubTune] = useState(false);
   const [showDanmaku, setShowDanmaku] = useState(false);
   const [danmakuOffsetSec, setDanmakuOffsetSec] = useState(0);
+  const [danmakuAppearance, setDanmakuAppearance] = useState(loadDanmakuAppearance);
+  const handleDanmakuAppearance = (appearance: DanmakuAppearance) => {
+    setDanmakuAppearance(appearance);
+    saveDanmakuAppearance(appearance);
+  };
   const [danmakuSeries, setDanmakuSeries] = useState<{
     id: number;
     title?: string;
@@ -855,7 +861,12 @@ function PlayerPageBody({
         </video>
 
         {danmaku.enabled && danmaku.comments.length > 0 && (
-          <DanmakuOverlay comments={danmaku.comments} videoRef={videoRef} offsetSec={danmakuOffsetSec} />
+          <DanmakuOverlay
+            comments={danmaku.comments}
+            videoRef={videoRef}
+            offsetSec={danmakuOffsetSec}
+            appearance={danmakuAppearance}
+          />
         )}
         <div ref={assContainerRef} style={{ display: 'contents' }} aria-hidden="true" />
         <canvas
@@ -947,6 +958,8 @@ function PlayerPageBody({
           onRetryMetadata={() => setDanmakuSeries(null)}
           offsetSec={danmakuOffsetSec}
           onOffset={setDanmakuOffsetSec}
+          appearance={danmakuAppearance}
+          onAppearance={handleDanmakuAppearance}
         />
       ) : undefined} />
     </div>

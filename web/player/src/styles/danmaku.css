@@ -2,7 +2,6 @@
   position: absolute;
   inset: 8% 0 auto;
   width: 100%;
-  height: 55%;
   pointer-events: none;
 }
 
@@ -31,6 +30,31 @@
 .danmaku-panel p {
   margin: 0;
   font-size: 0.86rem;
+}
+
+.danmaku-appearance {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid #444852;
+  border-radius: 6px;
+}
+
+.danmaku-appearance legend {
+  padding: 0 4px;
+  font-size: 0.86rem;
+}
+
+.danmaku-appearance__fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.danmaku-appearance > .btn {
+  justify-self: start;
 }
 
 .danmaku-panel__row,

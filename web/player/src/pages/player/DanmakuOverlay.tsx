@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, type RefObject } from 'react';
+import type { DanmakuAppearance } from '../../lib/danmaku/appearance.ts';
 import { DanmakuLayout } from '../../lib/danmaku/layout.ts';
 import type { DanmakuComment } from '../../lib/danmaku/source.ts';
 import { usePlayerController } from './playerContext.tsx';
@@ -7,10 +8,12 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   comments,
   videoRef,
   offsetSec,
+  appearance: { area, speed, opacity },
 }: {
   comments: readonly DanmakuComment[];
   videoRef: RefObject<HTMLVideoElement | null>;
   offsetSec: number;
+  appearance: DanmakuAppearance;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const controller = usePlayerController();
@@ -77,7 +80,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       ctx.lineWidth = 3;
       ctx.lineJoin = 'round';
       ctx.strokeStyle = '#000';
-      layout = new DanmakuLayout(comments, width, height, fontSize + 6);
+      layout = new DanmakuLayout(comments, width, height, fontSize + 6, speed);
       reset();
     };
     const observer = new ResizeObserver(resize);
@@ -96,7 +99,14 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       cancelAnimationFrame(animation);
       ctx.clearRect(0, 0, width, height);
     };
-  }, [comments, controller, offsetSec, videoRef]);
+  }, [comments, controller, offsetSec, speed, videoRef]);
 
-  return <canvas ref={canvasRef} className="player-danmaku-canvas" aria-hidden="true" />;
+  return (
+    <canvas
+      ref={canvasRef}
+      className="player-danmaku-canvas"
+      style={{ height: `${area}%`, opacity: opacity / 100 }}
+      aria-hidden="true"
+    />
+  );
 });

@@ -1467,7 +1467,7 @@ test.describe('Player UX Polish E2E (Hermetic Chromium)', () => {
 });
 
 
-test('browser danmaku is opt-in and follows the playback clock', async ({ page }) => {
+test('browser danmaku stays opt-in, follows playback, and remembers appearance', async ({ page }) => {
   const mock = createMockBackend();
   const guard = await mock.install(page);
   const calls: string[] = [];
@@ -1493,39 +1493,82 @@ test('browser danmaku is opt-in and follows the playback clock', async ({ page }
     }
     return route.fulfill({ headers, status: 404, json: {} });
   });
+  await page.setViewportSize({ width: 375, height: 812 });
   await signIn(page);
   await page.goto(`${PLAYER_URL}/#/play/101`);
   const video = page.locator('video');
   await expect(page.locator('.player-title strong')).toHaveText('Solar Drift');
-  await expect.poll(() => video.evaluate((v) => v.readyState)).toBeGreaterThan(0);
-  await page.setViewportSize({ width: 375, height: 812 });
-  await page.getByRole('button', { name: 'Danmaku', exact: true }).click();
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.readyState)).toBeGreaterThan(0);
+  const openDanmaku = page.getByRole('button', { name: 'Danmaku', exact: true });
+  await openDanmaku.click();
   const panel = page.getByRole('region', { name: 'Danmaku settings' });
   await expect(panel).toBeVisible();
   await assertNoHorizontalOverflow(page, 'Danmaku settings');
   const toggle = panel.getByRole('checkbox', { name: 'Show danmaku' });
+  const displayArea = panel.getByRole('combobox', { name: 'Display area' });
+  const scrollSpeed = panel.getByRole('combobox', { name: 'Scroll speed' });
+  const opacity = panel.getByRole('combobox', { name: 'Opacity' });
+  const resetAppearance = panel.getByRole('button', { name: 'Reset appearance' });
+  const expectAppearance = async (area: string, speed: string, alpha: string) => {
+    await expect(displayArea).toHaveValue(area);
+    await expect(scrollSpeed).toHaveValue(speed);
+    await expect(opacity).toHaveValue(alpha);
+  };
   await expect(toggle).not.toBeChecked();
+  for (const control of [displayArea, scrollSpeed, opacity, resetAppearance]) {
+    await expect(control).toBeVisible();
+  }
+  await expectAppearance('55', '1', '100');
   expect(calls).toEqual([]);
   await toggle.check();
   await expect(panel.getByRole('status')).toContainText('Could not reach');
   await panel.getByRole('button', { name: 'Retry' }).click();
   await expect(panel.getByRole('status')).toHaveText('2 comments loaded.');
-  await expect(page.locator('.player-danmaku-canvas')).toBeVisible();
-  await video.evaluate((v) => { v.pause(); v.currentTime = 3; });
-  const hasPixels = () => page.locator('canvas.player-danmaku-canvas').evaluate((canvas: HTMLCanvasElement) => {
-    const data = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
-    return data.some((value, i) => i % 4 === 3 && value > 0);
-  });
-  await expect.poll(hasPixels).toBe(true);
-  await video.evaluate((v) => { v.currentTime = 12; });
-  await expect.poll(hasPixels).toBe(false);
-  await toggle.uncheck();
-  await expect(page.locator('.player-danmaku-canvas')).toHaveCount(0);
-  expect(calls).toEqual([
+  const expectedCalls = [
     'search/episodes?anime=Solar+Drift',
     'comment/123?withRelated=true&chConvert=1',
     'comment/123?withRelated=true&chConvert=1',
-  ]);
+  ];
+  expect(calls).toEqual(expectedCalls);
+
+  const canvas = page.locator('canvas.player-danmaku-canvas');
+  await expect(canvas).toBeVisible();
+  const canvasHeightRatio = () => canvas.evaluate((el) => (
+    el.getBoundingClientRect().height / el.closest('.player-viewport')!.getBoundingClientRect().height
+  ));
+  await expect.poll(canvasHeightRatio).toBeCloseTo(0.55);
+  await expect(canvas).toHaveCSS('opacity', '1');
+
+  await displayArea.selectOption('30');
+  const playbackRate = await video.evaluate((v: HTMLVideoElement) => v.playbackRate);
+  await scrollSpeed.selectOption('1.5');
+  await expect(video).toHaveJSProperty('playbackRate', playbackRate);
+  await opacity.selectOption('60');
+  await expect.poll(canvasHeightRatio).toBeCloseTo(0.30);
+  await expect(canvas).toHaveCSS('opacity', '0.6');
+
+  await video.evaluate((v: HTMLVideoElement) => { v.pause(); v.currentTime = 3; });
+  const hasPixels = () => canvas.evaluate((el: HTMLCanvasElement) => {
+    const data = el.getContext('2d')!.getImageData(0, 0, el.width, el.height).data;
+    return data.some((value, i) => i % 4 === 3 && value > 0);
+  });
+  await expect.poll(hasPixels).toBe(true);
+  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 12; });
+  await expect.poll(hasPixels).toBe(false);
+  expect(calls).toEqual(expectedCalls);
+
+  // Reload while still enabled to prove consent does not persist with appearance.
+  await expect(toggle).toBeChecked();
+  await page.reload();
+  await expect(page.locator('.player-title strong')).toHaveText('Solar Drift');
+  await openDanmaku.click();
+  await expect(toggle).not.toBeChecked();
+  await expect(canvas).toHaveCount(0);
+  await expectAppearance('30', '1.5', '60');
+  await resetAppearance.click();
+  await expectAppearance('55', '1', '100');
+  await expect(toggle).not.toBeChecked();
+  expect(calls).toEqual(expectedCalls);
   guard.assertClean();
 });
 

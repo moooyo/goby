@@ -30,3 +30,15 @@ test('seeking rebuilds only visible-range comments and discards stale overlays',
   assert.deepEqual(layout.frame(0, widthOf), []);
   assert.equal(layout.frame(1, widthOf).length, 1);
 });
+
+test('scroll speed changes distance and restores slow comments after a seek', () => {
+  const comments = [comment(0, 'scroll', '×'.repeat(30)), comment(0, 'top')];
+  const slow = new DanmakuLayout(comments, 350, 100, 20, 0.5);
+  const fast = new DanmakuLayout(comments, 350, 100, 20, 2);
+  assert.deepEqual(slow.frame(2, widthOf).map((mark) => mark.x), [300, 145]);
+  assert.deepEqual(fast.frame(2, widthOf).map((mark) => mark.x), [150, 145]);
+  slow.seek(15);
+  assert.equal(slow.frame(15, widthOf)[0]?.x, -25);
+  fast.seek(15);
+  assert.deepEqual(fast.frame(15, widthOf), []);
+});

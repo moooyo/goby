@@ -1,11 +1,14 @@
 import { useId, useRef } from 'react';
+import {
+  DANMAKU_AREAS, DANMAKU_OPACITIES, DANMAKU_SPEEDS, DEFAULT_DANMAKU_APPEARANCE, type DanmakuAppearance,
+} from '../../lib/danmaku/appearance.ts';
 import type { DanmakuTarget } from '../../lib/danmaku/source.ts';
 import type { useDanmaku } from './useDanmaku.ts';
 
 type Danmaku = ReturnType<typeof useDanmaku>;
 
 export function DanmakuControls({
-  danmaku, target, metadataError, open, onOpen, onRetryMetadata, offsetSec, onOffset,
+  danmaku, target, metadataError, open, onOpen, onRetryMetadata, offsetSec, onOffset, appearance, onAppearance,
 }: {
   danmaku: Danmaku;
   target: DanmakuTarget | null;
@@ -15,6 +18,8 @@ export function DanmakuControls({
   onRetryMetadata: () => void;
   offsetSec: number;
   onOffset: (seconds: number) => void;
+  appearance: DanmakuAppearance;
+  onAppearance: (appearance: DanmakuAppearance) => void;
 }) {
   const panelId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -56,6 +61,27 @@ export function DanmakuControls({
             <button type="button" className="btn btn--ghost" onClick={close}>Done</button>
           </div>
           <p>When on, the browser sends the title and available episode details to the external danmaku provider.</p>
+          <fieldset className="danmaku-appearance">
+            <legend>Appearance</legend>
+            <div className="danmaku-appearance__fields">
+              <label className="danmaku-panel__field">Display area
+                <select value={appearance.area} onChange={(event) => onAppearance({ ...appearance, area: Number(event.target.value) as DanmakuAppearance['area'] })}>
+                  {DANMAKU_AREAS.map((area) => <option key={area} value={area}>{area}%</option>)}
+                </select>
+              </label>
+              <label className="danmaku-panel__field">Scroll speed
+                <select value={appearance.speed} onChange={(event) => onAppearance({ ...appearance, speed: Number(event.target.value) as DanmakuAppearance['speed'] })}>
+                  {DANMAKU_SPEEDS.map((speed) => <option key={speed} value={speed}>{speed}×</option>)}
+                </select>
+              </label>
+              <label className="danmaku-panel__field">Opacity
+                <select value={appearance.opacity} onChange={(event) => onAppearance({ ...appearance, opacity: Number(event.target.value) as DanmakuAppearance['opacity'] })}>
+                  {DANMAKU_OPACITIES.map((opacity) => <option key={opacity} value={opacity}>{opacity}%</option>)}
+                </select>
+              </label>
+            </div>
+            <button type="button" className="btn btn--ghost" onClick={() => onAppearance({ ...DEFAULT_DANMAKU_APPEARANCE })}>Reset appearance</button>
+          </fieldset>
           {enabled && (
             <>
               <p role="status">{message}</p>
