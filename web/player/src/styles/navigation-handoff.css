@@ -167,14 +167,11 @@
   .nav-tools {
     position: fixed;
     inset: max(7px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) auto auto;
-    padding: 2px;
-    border: 1px solid rgba(255, 255, 255, .09);
-    border-radius: 999px;
-    background: rgba(24, 24, 27, .78);
     pointer-events: auto;
   }
   .top-nav { backdrop-filter: none; }
   .nav-tools button { width: 44px; height: 44px; }
+  .nav-tools button:not(:has(.avatar)):not(.is-active) svg { filter: drop-shadow(0 1px 3px #000); }
   .app-main:not(.app-main--player) { padding-top: max(74px, calc(env(safe-area-inset-top) + 66px)); padding-bottom: max(100px, calc(92px + env(safe-area-inset-bottom))); }
   .topbar:has(~ .app-main--has-music-bar) { bottom: calc(96px + env(safe-area-inset-bottom)); }
   .app-main.app-main--has-music-bar { padding-bottom: calc(180px + env(safe-area-inset-bottom)); }

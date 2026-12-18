@@ -164,6 +164,30 @@
 .home-favorite-status { color: rgba(243, 242, 240, .78); font-size: 13px; }
 .home-favorite-status:empty { margin-inline-start: -12px; }
 
+.home-hero-dots { display: none; }
+@media (min-width: 1100px) and (min-height: 501px) {
+  .home-hero-dots { display: flex; gap: 2px; margin-top: 12px; }
+  .home-hero-dots button {
+    display: grid;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    place-items: center;
+    border: 0;
+    border-radius: 999px;
+    background: none;
+  }
+  .home-hero-dots button::after {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: rgb(243 242 240 / 52%);
+  }
+  .home-hero-dots button[aria-pressed='true']::after { width: 20px; background: var(--home-amber); }
+  .home-hero-dots button:hover::after { background: var(--home-ink); }
+}
+
 .home-hero-controls,
 .home-hero-thumbnails { display: flex; align-items: flex-end; gap: 10px; }
 

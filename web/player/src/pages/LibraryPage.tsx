@@ -16,6 +16,7 @@ import {
 } from '../lib/routeQuery.ts';
 import { Icon } from '../components/Icons';
 import { MediaCard } from '../components/MediaCard';
+import { PosterPreviewProvider } from '../components/PosterPreview';
 import '../styles/catalog-handoff.css';
 
 const PAGE_SIZE = 48;
@@ -149,7 +150,11 @@ function FilterField<T extends string>({ label, value, options, onChange }: {
 }
 
 export function LibraryPage(props: LibraryPageProps) {
-  return <LibraryCatalog key={`${props.libraryId}?${props.routeQuery ?? ''}`} {...props} />;
+  return (
+    <PosterPreviewProvider key={`${props.libraryId}?${props.routeQuery ?? ''}`}>
+      <LibraryCatalog {...props} />
+    </PosterPreviewProvider>
+  );
 }
 
 function LibraryCatalog({ libraryId, library, routeQuery, onQueryChange, onOpenItem, onPlayItem }: LibraryPageProps) {

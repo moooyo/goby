@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, type ItemKind, type ItemSummary } from '../lib/api.ts';
 import {
   formatDurationMs,
@@ -8,6 +8,7 @@ import {
   progressPercent,
 } from '../lib/format.ts';
 import { Icon } from './Icons';
+import { usePosterPreview } from './PosterPreview';
 
 export const chineseKindLabels: Record<ItemKind, string> = {
   movie: '电影', series: '剧集', season: '季', episode: '单集',
@@ -32,6 +33,30 @@ export function MediaCard({
   onQuickPlay,
 }: MediaCardProps) {
   const [failedSrc, setFailedSrc] = useState('');
+  const [favoriteUpdate, setFavoriteUpdate] = useState<{ source: ItemSummary; favorite: boolean }>();
+  const preview = usePosterPreview();
+  const anchor = useRef<HTMLElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const favorite = favoriteUpdate?.source === item ? favoriteUpdate.favorite : item.user_state?.favorite;
+  const canPlay = onQuickPlay && (item.kind === 'movie' || item.kind === 'episode' || item.kind === 'track');
+
+  useEffect(() => {
+    const element = anchor.current;
+    return () => { if (element) preview?.dismiss(element); };
+  }, [preview, item.id]);
+
+  function schedulePreview(input: 'pointer' | 'keyboard') {
+    if (!preview || !anchor.current || !trigger.current || variant !== 'poster') return;
+    preview.schedule({
+      anchor: anchor.current,
+      trigger: trigger.current,
+      item: favorite === item.user_state.favorite ? item : { ...item, user_state: { ...item.user_state, favorite: Boolean(favorite) } },
+      kindLabel: chineseKindLabels[item.kind],
+      openDetails: () => onSelect(item),
+      play: canPlay ? () => onQuickPlay(item) : undefined,
+      onFavorite: (next) => setFavoriteUpdate({ source: item, favorite: next }),
+    }, input);
+  }
   const signedUrl =
     variant === 'landscape'
       ? item.backdrop_url || item.poster_url
@@ -53,10 +78,15 @@ export function MediaCard({
       ].filter(Boolean);
 
   return (
-    <article className={`media-card media-card--${variant}`}>
+    <article ref={anchor} className={`media-card media-card--${variant}`}
+      onPointerEnter={(event) => { if (event.pointerType === 'mouse' || event.pointerType === 'pen') schedulePreview('pointer'); }}
+      onPointerLeave={(event) => preview?.leave(event.currentTarget)}
+      onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) preview?.leave(event.currentTarget, true); }}>
       <button
+        ref={trigger}
         type="button"
         className="media-card__hit"
+        onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) schedulePreview('keyboard'); }}
         onClick={() => onSelect(item)}
         aria-label={item.title}
       >
@@ -82,7 +112,7 @@ export function MediaCard({
                 <Icon name="check" size={12} />
               </span>
             )}
-            {item.user_state?.favorite && (
+            {favorite && (
               <span className="badge badge--favorite" title={chinese ? '已收藏' : 'Favorite'}>
                 <Icon name="heartFilled" size={12} />
               </span>
@@ -109,7 +139,7 @@ export function MediaCard({
         </div>
       </button>
 
-      {onQuickPlay && (item.kind === 'movie' || item.kind === 'episode' || item.kind === 'track') && (
+      {canPlay && (
         <button
           type="button"
           className="media-card__play"

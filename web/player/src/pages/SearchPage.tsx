@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, type ItemKind, type ItemSummary } from '../lib/api.ts';
 import { parseSearchQuery, serializeSearchQuery } from '../lib/routeQuery.ts';
 import { MediaCard } from '../components/MediaCard';
+import { PosterPreviewProvider } from '../components/PosterPreview';
 import { Icon } from '../components/Icons';
 import '../styles/catalog-handoff.css';
 
@@ -25,7 +26,11 @@ const KIND_CHIPS: Array<{ label: string; kind?: ItemKind }> = [
 type SearchResult = { key: string; items: ItemSummary[] } | { key: string; error: true };
 
 export function SearchPage(props: SearchPageProps) {
-  return <CatalogSearch key={props.routeQuery ?? ''} {...props} />;
+  return (
+    <PosterPreviewProvider key={props.routeQuery ?? ''}>
+      <CatalogSearch {...props} />
+    </PosterPreviewProvider>
+  );
 }
 
 function CatalogSearch({ routeQuery, onQueryChange, onOpenItem, onPlayItem }: SearchPageProps) {

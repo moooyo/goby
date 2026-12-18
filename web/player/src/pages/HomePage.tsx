@@ -202,6 +202,14 @@ function HomeFeatured({ items, selected, onSelect, onOpenItem, rotationEnabled, 
           </button>
           <span className="home-favorite-status" role="status">{favoriteMessage}</span>
         </div>
+        {items.length > 1 && (
+          <div className="home-hero-dots" role="group" aria-label="精选分页" onKeyDown={browseThumbnails}>
+            {items.map((item) => (
+              <button key={item.id} type="button" data-feature-choice aria-label={`切换到${item.title}`}
+                aria-pressed={item.id === selected.id} onClick={() => { onSelect(item.id); setFavoriteMessage(''); }} />
+            ))}
+          </div>
+        )}
       </div>
       {items.length > 1 && (
         <div className="home-hero-controls" onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>

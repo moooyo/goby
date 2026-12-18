@@ -44,3 +44,7 @@
   margin-bottom: 14px;
 }
 .favorite-shelf h2 { margin: 0; }
+.favorite-shelf .media-grid {
+  grid-template-columns: repeat(auto-fill, minmax(clamp(118px, 13vw, 184px), 1fr));
+  gap: clamp(20px, 2.2vw, 32px) clamp(12px, 1.4vw, 22px);
+}

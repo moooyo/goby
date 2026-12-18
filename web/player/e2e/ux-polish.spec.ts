@@ -1078,6 +1078,10 @@ test.describe('Player UX Polish E2E (Hermetic Chromium)', () => {
     await alternate.click();
     await expect(alternate).toHaveAttribute('aria-pressed', 'true');
     await expect(featured.getByRole('heading', { name: 'Glass Horizon' })).toBeVisible();
+    const featuredDots = featured.getByRole('group', { name: '精选分页' });
+    await expect(featuredDots.getByRole('button', { name: '切换到Glass Horizon' })).toHaveAttribute('aria-pressed', 'true');
+    await featuredDots.getByRole('button', { name: '切换到Solar Drift' }).click();
+    await expect(featured.getByRole('heading', { name: 'Solar Drift' })).toBeVisible();
 
     const rail = page.getByRole('navigation', { name: '页面分页' });
     await rail.getByRole('button', { name: '继续观看', exact: true }).click();
@@ -1567,11 +1571,12 @@ test('paused mobile playback keeps captions above the timeline and danmaku above
   expect(captionBox.y + captionBox.height).toBeLessThan((await timeline.boundingBox())!.y);
 
   await page.setViewportSize({ width: 667, height: 375 });
-  await page.getByRole('button', { name: 'Danmaku', exact: true }).click();
-  const panel = page.getByRole('region', { name: 'Danmaku settings' });
+  await page.getByRole('button', { name: '弹幕', exact: true }).click();
+  const panel = page.getByRole('region', { name: '弹幕设置' });
   await expect(panel).toBeVisible();
   const resumeBox = (await resume.boundingBox())!;
   const panelBox = (await panel.boundingBox())!;
+  expect(panelBox.y).toBeGreaterThanOrEqual(8);
   const x = (Math.max(resumeBox.x, panelBox.x) + Math.min(resumeBox.x + resumeBox.width, panelBox.x + panelBox.width)) / 2;
   const y = (Math.max(resumeBox.y, panelBox.y) + Math.min(resumeBox.y + resumeBox.height, panelBox.y + panelBox.height)) / 2;
   expect(x).toBeGreaterThan(Math.max(resumeBox.x, panelBox.x));
@@ -1613,24 +1618,25 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
   const video = page.locator('video');
   await expect(page.locator('.player-title strong')).toHaveText('Solar Drift');
   await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.readyState)).toBeGreaterThan(0);
-  const openDanmaku = page.getByRole('button', { name: 'Danmaku', exact: true });
+  const openDanmaku = page.getByRole('button', { name: '弹幕', exact: true });
   await openDanmaku.click();
-  const panel = page.getByRole('region', { name: 'Danmaku settings' });
+  const panel = page.getByRole('region', { name: '弹幕设置' });
   await expect(panel).toBeVisible();
-  await assertNoHorizontalOverflow(page, 'Danmaku settings');
-  const toggle = panel.getByRole('checkbox', { name: 'Show danmaku' });
-  const displayArea = panel.getByRole('combobox', { name: 'Display area' });
-  const scrollSpeed = panel.getByRole('combobox', { name: 'Scroll speed' });
-  const opacity = panel.getByRole('combobox', { name: 'Opacity' });
-  const fontSize = panel.getByRole('combobox', { name: 'Font size' });
-  const density = panel.getByRole('combobox', { name: 'Density' });
-  const scrolling = panel.getByRole('checkbox', { name: 'Scrolling comments' });
-  const top = panel.getByRole('checkbox', { name: 'Top comments' });
-  const bottom = panel.getByRole('checkbox', { name: 'Bottom comments' });
-  const keywordForm = panel.locator('form');
-  const blockedKeywords = keywordForm.getByRole('textbox', { name: 'Blocked keywords' });
-  const applyKeywords = keywordForm.getByRole('button', { name: 'Apply', exact: true });
-  const resetAppearance = panel.getByRole('button', { name: 'Reset appearance' });
+  await assertNoHorizontalOverflow(page, '弹幕设置');
+  const toggle = panel.getByRole('switch', { name: '显示弹幕' });
+  const displayArea = panel.getByRole('combobox', { name: '显示范围' });
+  const scrollSpeed = panel.getByRole('combobox', { name: '滚动速度' });
+  const opacity = panel.getByRole('combobox', { name: '不透明度' });
+  const fontSize = panel.getByRole('combobox', { name: '字号' });
+  const density = panel.getByRole('combobox', { name: '密度' });
+  const scrolling = panel.getByRole('checkbox', { name: '滚动' });
+  const top = panel.getByRole('checkbox', { name: '顶部' });
+  const bottom = panel.getByRole('checkbox', { name: '底部' });
+  const keywordSection = panel.locator('details').filter({ has: page.locator('summary', { hasText: '关键词屏蔽' }) });
+  const keywordToggle = keywordSection.locator('summary');
+  const blockedKeywords = keywordSection.getByRole('textbox', { name: '屏蔽关键词' });
+  const applyKeywords = keywordSection.getByRole('button', { name: '应用', exact: true });
+  const resetAppearance = panel.getByRole('button', { name: '恢复默认' });
   const expectAppearance = async (area: string, speed: string, alpha: string) => {
     await expect(displayArea).toHaveValue(area);
     await expect(scrollSpeed).toHaveValue(speed);
@@ -1656,13 +1662,23 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
   }
   await expectAppearance('55', '1', '100');
   await expectCommentSettings('1', 'normal');
+  await expect(keywordSection).not.toHaveAttribute('open', '');
+  await keywordToggle.click();
   await expect(blockedKeywords).toHaveValue('');
   await expect(applyKeywords).toHaveJSProperty('type', 'submit');
   expect(calls).toEqual([]);
   await toggle.check();
-  await expect(panel.getByRole('status')).toContainText('Could not reach');
-  await panel.getByRole('button', { name: 'Retry' }).click();
-  await expect(panel.getByRole('status')).toHaveText('3 comments loaded.');
+  await expect(panel.locator('[data-status]')).toContainText('暂时无法载入');
+  await panel.getByRole('button', { name: '重试' }).click();
+  await expect(panel.locator('[data-status]')).toHaveText('已载入 3 条弹幕');
+  const timing = panel.getByRole('group', { name: '弹幕时间偏移' });
+  await timing.getByRole('button', { name: '+0.5 秒', exact: true }).click();
+  await expect(timing.locator('output')).toHaveText('+0.5 秒');
+  await timing.getByRole('button', { name: '归零', exact: true }).click();
+  await expect(timing.locator('output')).toHaveText('0 秒');
+  await panel.getByText('手动搜索', { exact: true }).click();
+  await expect(panel.getByRole('searchbox', { name: '片名' })).toHaveValue('Solar Drift');
+  await panel.getByText('手动搜索', { exact: true }).click();
   const expectedCalls = [
     'search/episodes?anime=Solar+Drift',
     'comment/123?withRelated=true&chConvert=1',
@@ -1732,6 +1748,8 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
   await expect(canvas).toHaveCount(0);
   await expectAppearance('30', '1.5', '60');
   await expectCommentSettings('1.25', 'low', [scrolling, bottom]);
+  await expect(keywordToggle).toContainText('2 条');
+  await keywordToggle.click();
   await expect(blockedKeywords).toHaveValue(keywords);
   await resetAppearance.click();
   await expectAppearance('55', '1', '100');
@@ -1740,6 +1758,10 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
   await expect(toggle).not.toBeChecked();
   expect(calls).toEqual(expectedCalls);
   expect(mock.state.prefsPatches).toEqual([]);
+  await blockedKeywords.focus();
+  await page.keyboard.press('Escape');
+  await expect(panel).toHaveCount(0);
+  await expect(openDanmaku).toBeFocused();
   guard.assertClean();
 });
 

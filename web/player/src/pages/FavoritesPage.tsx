@@ -1,6 +1,7 @@
 import { useQuery } from '@goby/shared/queryCache';
 import { Icon } from '../components/Icons';
 import { MediaCard } from '../components/MediaCard';
+import { PosterPreviewProvider } from '../components/PosterPreview';
 import { api, type ItemSummary, type LibraryView } from '../lib/api.ts';
 import './favorites-handoff.css';
 
@@ -47,17 +48,21 @@ export function FavoritesPage({ libraries, librariesLoading, librariesError, onR
           <h2>还没有收藏</h2>
           <p>喜欢的影片，可以留在这里。</p>
         </div>
-      ) : sections.map(({ library, result }) => (
-        <section key={library.id} className="favorite-shelf">
-          <header>
-            <h2>{library.name}</h2>
-            {result.next_cursor && <button type="button" className="btn btn--ghost" onClick={() => onOpenLibrary(library)}>查看全部收藏</button>}
-          </header>
-          <div className="media-grid">
-            {result.items.map((item) => <MediaCard key={item.id} item={item} language="zh-CN" onSelect={onOpenItem} onQuickPlay={onPlayItem} />)}
-          </div>
-        </section>
-      ))}
+      ) : (
+        <PosterPreviewProvider>
+          {sections.map(({ library, result }) => (
+            <section key={library.id} className="favorite-shelf">
+              <header>
+                <h2>{library.name}</h2>
+                {result.next_cursor && <button type="button" className="btn btn--ghost" onClick={() => onOpenLibrary(library)}>查看全部收藏</button>}
+              </header>
+              <div className="media-grid">
+                {result.items.map((item) => <MediaCard key={item.id} item={item} language="zh-CN" onSelect={onOpenItem} onQuickPlay={onPlayItem} />)}
+              </div>
+            </section>
+          ))}
+        </PosterPreviewProvider>
+      )}
     </section>
   );
 }
