@@ -1508,17 +1508,35 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
   const displayArea = panel.getByRole('combobox', { name: 'Display area' });
   const scrollSpeed = panel.getByRole('combobox', { name: 'Scroll speed' });
   const opacity = panel.getByRole('combobox', { name: 'Opacity' });
+  const fontSize = panel.getByRole('combobox', { name: 'Font size' });
+  const density = panel.getByRole('combobox', { name: 'Density' });
+  const scrolling = panel.getByRole('checkbox', { name: 'Scrolling comments' });
+  const fixed = panel.getByRole('checkbox', { name: 'Fixed comments' });
   const resetAppearance = panel.getByRole('button', { name: 'Reset appearance' });
   const expectAppearance = async (area: string, speed: string, alpha: string) => {
     await expect(displayArea).toHaveValue(area);
     await expect(scrollSpeed).toHaveValue(speed);
     await expect(opacity).toHaveValue(alpha);
   };
+  const expectCommentSettings = async (size: string, densityValue: string, checked: boolean) => {
+    await expect(fontSize).toHaveValue(size);
+    await expect(density).toHaveValue(densityValue);
+    await expect(scrolling).toBeChecked({ checked });
+    await expect(fixed).toBeChecked({ checked });
+  };
   await expect(toggle).not.toBeChecked();
   for (const control of [displayArea, scrollSpeed, opacity, resetAppearance]) {
     await expect(control).toBeVisible();
   }
+  for (const [select, values] of [
+    [fontSize, ['0.75', '1', '1.25']],
+    [density, ['low', 'normal', 'high']],
+  ] as const) {
+    const options = await select.evaluate((el: HTMLSelectElement) => Array.from(el.options, ({ value }) => value));
+    expect(options.sort()).toEqual([...values].sort());
+  }
   await expectAppearance('55', '1', '100');
+  await expectCommentSettings('1', 'normal', true);
   expect(calls).toEqual([]);
   await toggle.check();
   await expect(panel.getByRole('status')).toContainText('Could not reach');
@@ -1544,6 +1562,8 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
   await scrollSpeed.selectOption('1.5');
   await expect(video).toHaveJSProperty('playbackRate', playbackRate);
   await opacity.selectOption('60');
+  await fontSize.selectOption('1.25');
+  await density.selectOption('low');
   await expect.poll(canvasHeightRatio).toBeCloseTo(0.30);
   await expect(canvas).toHaveCSS('opacity', '0.6');
 
@@ -1553,8 +1573,17 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
     return data.some((value, i) => i % 4 === 3 && value > 0);
   });
   await expect.poll(hasPixels).toBe(true);
+  await fixed.uncheck();
+  await expect.poll(hasPixels).toBe(false);
+  await fixed.check();
+  await expect.poll(hasPixels).toBe(true);
   await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 12; });
   await expect.poll(hasPixels).toBe(false);
+  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 25; });
+  await expect.poll(hasPixels).toBe(true);
+  await scrolling.uncheck();
+  await expect.poll(hasPixels).toBe(false);
+  await fixed.uncheck();
   expect(calls).toEqual(expectedCalls);
 
   // Reload while still enabled to prove consent does not persist with appearance.
@@ -1565,10 +1594,13 @@ test('browser danmaku stays opt-in, follows playback, and remembers appearance',
   await expect(toggle).not.toBeChecked();
   await expect(canvas).toHaveCount(0);
   await expectAppearance('30', '1.5', '60');
+  await expectCommentSettings('1.25', 'low', false);
   await resetAppearance.click();
   await expectAppearance('55', '1', '100');
+  await expectCommentSettings('1', 'normal', true);
   await expect(toggle).not.toBeChecked();
   expect(calls).toEqual(expectedCalls);
+  expect(mock.state.prefsPatches).toEqual([]);
   guard.assertClean();
 });
 

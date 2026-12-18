@@ -1,8 +1,15 @@
+import type { DanmakuAppearance } from './appearance.ts';
 import type { DanmakuComment } from './source.ts';
 
 const SCROLL_SECONDS = 7;
 const FIXED_SECONDS = 3.5;
-const LANE_GAP = 20;
+const DENSITY = {
+  low: { lanes: 3, gap: 64 },
+  normal: { lanes: 7, gap: 20 },
+  high: { lanes: 12, gap: 10 },
+} satisfies Record<DanmakuAppearance['density'], { lanes: number; gap: number }>;
+
+type LayoutOptions = Pick<DanmakuAppearance, 'speed' | 'density' | 'showScrolling' | 'showFixed'>;
 
 interface PlacedComment {
   comment: DanmakuComment;
@@ -23,15 +30,23 @@ export class DanmakuLayout {
   private readonly width: number;
   private readonly height: number;
   private readonly lineHeight: number;
+  private readonly laneGap: number;
+  private readonly showScrolling: boolean;
+  private readonly showFixed: boolean;
 
-  constructor(comments: readonly DanmakuComment[], width: number, height: number, lineHeight: number, speedMultiplier = 1) {
+  constructor(comments: readonly DanmakuComment[], width: number, height: number, lineHeight: number, {
+    speed = 1, density = 'normal', showScrolling = true, showFixed = true,
+  }: Partial<LayoutOptions> = {}) {
     this.comments = comments;
     this.width = width;
     this.height = height;
     this.lineHeight = lineHeight;
-    this.speed = width * speedMultiplier / SCROLL_SECONDS;
-    this.scrollWindow = 2 * SCROLL_SECONDS / speedMultiplier;
-    const lanes = Math.max(0, Math.min(7, Math.floor(height / lineHeight) - 2));
+    this.speed = width * speed / SCROLL_SECONDS;
+    this.scrollWindow = 2 * SCROLL_SECONDS / speed;
+    this.laneGap = DENSITY[density].gap;
+    this.showScrolling = showScrolling;
+    this.showFixed = showFixed;
+    const lanes = Math.max(0, Math.min(DENSITY[density].lanes, Math.floor(height / lineHeight) - (showFixed ? 2 : 0)));
     this.scrollLanes = Array<number>(lanes).fill(0);
   }
 
@@ -58,17 +73,18 @@ export class DanmakuLayout {
       if (comment.time > time) break;
       this.cursor++;
       const scrolling = comment.mode === 'scroll';
+      if (scrolling ? !this.showScrolling : !this.showFixed || this.height < this.lineHeight * 2) continue;
       const lane = scrolling ? this.scrollLanes.findIndex((free) => free <= comment.time) : -1;
-      if (this.height < this.lineHeight * 2 || (scrolling && lane < 0)) continue;
+      if (scrolling && lane < 0) continue;
       if (!scrolling && (comment.mode === 'top' ? this.topLane : this.bottomLane) > comment.time) continue;
       if (comment.time + (scrolling ? this.scrollWindow : FIXED_SECONDS) <= time) continue;
       const width = Math.min(this.width - 8, measure(comment.text));
       const endsAt = comment.time + (scrolling ? (this.width + width) / this.speed : FIXED_SECONDS);
       if (endsAt <= time) continue;
-      if (scrolling) this.scrollLanes[lane] = comment.time + (width + LANE_GAP) / this.speed;
+      if (scrolling) this.scrollLanes[lane] = comment.time + (width + this.laneGap) / this.speed;
       else if (comment.mode === 'top') this.topLane = endsAt;
       else this.bottomLane = endsAt;
-      const y = scrolling ? (lane + 1.5) * this.lineHeight :
+      const y = scrolling ? (lane + (this.showFixed ? 1.5 : 0.5)) * this.lineHeight :
         comment.mode === 'top' ? this.lineHeight / 2 : this.height - this.lineHeight / 2;
       this.active.push({ comment, y, width, endsAt });
     }

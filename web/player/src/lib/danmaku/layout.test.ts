@@ -33,12 +33,33 @@ test('seeking rebuilds only visible-range comments and discards stale overlays',
 
 test('scroll speed changes distance and restores slow comments after a seek', () => {
   const comments = [comment(0, 'scroll', '×'.repeat(30)), comment(0, 'top')];
-  const slow = new DanmakuLayout(comments, 350, 100, 20, 0.5);
-  const fast = new DanmakuLayout(comments, 350, 100, 20, 2);
+  const slow = new DanmakuLayout(comments, 350, 100, 20, { speed: 0.5 });
+  const fast = new DanmakuLayout(comments, 350, 100, 20, { speed: 2 });
   assert.deepEqual(slow.frame(2, widthOf).map((mark) => mark.x), [300, 145]);
   assert.deepEqual(fast.frame(2, widthOf).map((mark) => mark.x), [150, 145]);
   slow.seek(15);
   assert.equal(slow.frame(15, widthOf)[0]?.x, -25);
   fast.seek(15);
   assert.deepEqual(fast.frame(15, widthOf), []);
+});
+
+test('density caps the number of simultaneous scrolling comments within the available area', () => {
+  const comments = Array.from({ length: 20 }, () => comment(1));
+  const visible = (density: 'low' | 'normal' | 'high', height: number) => (
+    new DanmakuLayout(comments, 350, height, 20, { density }).frame(1, widthOf).length
+  );
+  assert.deepEqual([visible('low', 400), visible('normal', 400), visible('high', 400)], [3, 7, 12]);
+  assert.equal(visible('high', 60), 1);
+});
+
+test('scrolling and fixed comments can be filtered independently on seek', () => {
+  const comments = [comment(1), comment(1, 'top'), comment(1, 'bottom')];
+  const visible = (showScrolling: boolean, showFixed: boolean) => {
+    const layout = new DanmakuLayout(comments, 350, 100, 20, { showScrolling, showFixed });
+    layout.seek(2);
+    return layout.frame(2, widthOf).map((mark) => mark.comment.mode);
+  };
+  assert.deepEqual(visible(true, false), ['scroll']);
+  assert.deepEqual(visible(false, true), ['top', 'bottom']);
+  assert.deepEqual(visible(false, false), []);
 });

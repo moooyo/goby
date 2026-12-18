@@ -53,6 +53,19 @@
   gap: 8px;
 }
 
+.danmaku-appearance__filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 0.86rem;
+}
+
+.danmaku-appearance__filters label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .danmaku-appearance > .btn {
   justify-self: start;
 }

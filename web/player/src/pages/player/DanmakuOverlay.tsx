@@ -8,7 +8,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   comments,
   videoRef,
   offsetSec,
-  appearance: { area, speed, opacity },
+  appearance: { area, speed, opacity, fontSize: fontScale, density, showScrolling, showFixed },
 }: {
   comments: readonly DanmakuComment[];
   videoRef: RefObject<HTMLVideoElement | null>;
@@ -73,14 +73,14 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
-      const fontSize = Math.round(Math.max(16, Math.min(26, width / 48)));
+      const fontSize = Math.round(Math.max(16, Math.min(26, width / 48)) * fontScale);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.font = `600 ${fontSize}px system-ui, sans-serif`;
       ctx.textBaseline = 'middle';
       ctx.lineWidth = 3;
       ctx.lineJoin = 'round';
       ctx.strokeStyle = '#000';
-      layout = new DanmakuLayout(comments, width, height, fontSize + 6, speed);
+      layout = new DanmakuLayout(comments, width, height, fontSize + 6, { speed, density, showScrolling, showFixed });
       reset();
     };
     const observer = new ResizeObserver(resize);
@@ -99,7 +99,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       cancelAnimationFrame(animation);
       ctx.clearRect(0, 0, width, height);
     };
-  }, [comments, controller, offsetSec, speed, videoRef]);
+  }, [comments, controller, density, fontScale, offsetSec, showFixed, showScrolling, speed, videoRef]);
 
   return (
     <canvas

@@ -1,6 +1,7 @@
 import { useId, useRef } from 'react';
 import {
-  DANMAKU_AREAS, DANMAKU_OPACITIES, DANMAKU_SPEEDS, DEFAULT_DANMAKU_APPEARANCE, type DanmakuAppearance,
+  DANMAKU_AREAS, DANMAKU_DENSITIES, DANMAKU_FONT_SIZES, DANMAKU_OPACITIES, DANMAKU_SPEEDS,
+  DEFAULT_DANMAKU_APPEARANCE, type DanmakuAppearance,
 } from '../../lib/danmaku/appearance.ts';
 import type { DanmakuTarget } from '../../lib/danmaku/source.ts';
 import type { useDanmaku } from './useDanmaku.ts';
@@ -79,6 +80,20 @@ export function DanmakuControls({
                   {DANMAKU_OPACITIES.map((opacity) => <option key={opacity} value={opacity}>{opacity}%</option>)}
                 </select>
               </label>
+              <label className="danmaku-panel__field">Font size
+                <select value={appearance.fontSize} onChange={(event) => onAppearance({ ...appearance, fontSize: Number(event.target.value) as DanmakuAppearance['fontSize'] })}>
+                  {DANMAKU_FONT_SIZES.map((scale) => <option key={scale} value={scale}>{scale * 100}%</option>)}
+                </select>
+              </label>
+              <label className="danmaku-panel__field">Density
+                <select value={appearance.density} onChange={(event) => onAppearance({ ...appearance, density: event.target.value as DanmakuAppearance['density'] })}>
+                  {DANMAKU_DENSITIES.map((density) => <option key={density} value={density}>{density[0]!.toUpperCase() + density.slice(1)}</option>)}
+                </select>
+              </label>
+            </div>
+            <div className="danmaku-appearance__filters">
+              <label><input type="checkbox" checked={appearance.showScrolling} onChange={(event) => onAppearance({ ...appearance, showScrolling: event.target.checked })} /> Scrolling comments</label>
+              <label><input type="checkbox" checked={appearance.showFixed} onChange={(event) => onAppearance({ ...appearance, showFixed: event.target.checked })} /> Fixed comments</label>
             </div>
             <button type="button" className="btn btn--ghost" onClick={() => onAppearance({ ...DEFAULT_DANMAKU_APPEARANCE })}>Reset appearance</button>
           </fieldset>
