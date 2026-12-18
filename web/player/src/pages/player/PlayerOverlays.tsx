@@ -24,12 +24,15 @@ const HudFeedbackBanner = memo(function HudFeedbackBanner() {
 
 export const PlayerOverlays = memo(function PlayerOverlays() {
   const controller = usePlayerController();
-  const { onExit } = usePlayerUI();
-  const { loading, buffering, error } = usePlayerSelector(
+  const { onExit, onTogglePlayPause } = usePlayerUI();
+  const { phase, loading, buffering, error, paused, ended } = usePlayerSelector(
     (s) => ({
+      phase: s.phase,
       loading: s.loading,
       buffering: s.buffering,
       error: s.error,
+      paused: s.paused,
+      ended: s.ended,
     }),
     shallowEqual,
   );
@@ -52,10 +55,22 @@ export const PlayerOverlays = memo(function PlayerOverlays() {
       )}
 
       {loading && (
-        <div className="player-overlay" role="status" aria-live="polite">
+        <div className="player-overlay player-overlay--loading" role="status" aria-live="polite">
           <div className="spinner" aria-hidden="true" />
-          <p>Preparing stream…</p>
+          <p>正在准备播放…</p>
         </div>
+      )}
+
+      {phase === 'ready' && paused && !ended && !buffering && !error && (
+        <button
+          className="player-icon player-big-play"
+          type="button"
+          aria-label="Resume playback"
+          title="继续播放"
+          onClick={onTogglePlayPause}
+        >
+          <Icon name="play" size={40} />
+        </button>
       )}
 
       {error && (

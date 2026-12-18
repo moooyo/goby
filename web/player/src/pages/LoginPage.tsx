@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { api, NativeApiError, type PlayerAuthSession } from '../lib/api.ts';
 import { Icon } from '../components/Icons';
+import '../styles/login-handoff.css';
 
 interface LoginPageProps {
   onAuthenticated: (session: PlayerAuthSession) => void;
@@ -22,11 +23,11 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
       onAuthenticated(session);
     } catch (err) {
       if (err instanceof NativeApiError && err.status === 401) {
-        setError('Invalid username or password.');
+        setError('用户名或密码不正确。');
       } else if (err instanceof NativeApiError && err.status === 403) {
-        setError(err.message || 'Account is disabled or session limit reached.');
+        setError('账号已停用，或已达到登录设备上限。');
       } else {
-        setError('Unable to sign in. Check server availability and try again.');
+        setError('暂时无法登录，请检查服务器连接后重试。');
       }
     } finally {
       setPending(false);
@@ -36,37 +37,28 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
   return (
     <main className="login-page">
       <form className="login-card" onSubmit={handleSubmit}>
-        <div className="login-brand">
-          <span className="login-brand__icon">
-            <Icon name="play" size={24} />
-          </span>
-          <div>
-            <h1>Goby</h1>
-            <p className="login-brand__subtitle">Sign in to your media library</p>
-          </div>
-        </div>
+        <span className="login-symbol" aria-hidden="true"><Icon name="play" size={30} /></span>
+        <h1>回到你的光影世界</h1>
 
         <label className="field">
-          <span>Username</span>
+          <span>用户名</span>
           <input
             type="text"
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             autoComplete="username"
-            placeholder="Enter username"
             required
             autoFocus
           />
         </label>
 
         <label className="field">
-          <span>Password</span>
+          <span>密码</span>
           <input
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             autoComplete="current-password"
-            placeholder="Enter password"
           />
         </label>
 
@@ -77,7 +69,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
         )}
 
         <button className="btn btn--primary btn--block" type="submit" disabled={pending}>
-          {pending ? 'Signing in…' : 'Sign In'}
+          {pending ? '正在连接…' : '登录'}
         </button>
       </form>
     </main>

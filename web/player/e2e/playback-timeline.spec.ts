@@ -332,36 +332,38 @@ function attachForbiddenRequestGuard(page: Page): string[] {
 
 async function signInAndOpenItem(page: Page): Promise<LoginResponse> {
   await page.goto(PLAYER_URL);
-  await expect(page.getByRole('heading', { name: 'Goby' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '回到你的光影世界', exact: true })).toBeVisible();
 
-  await page.getByPlaceholder('Enter username').fill(USERNAME);
-  await page.getByPlaceholder('Enter password').fill(PASSWORD);
+  await page.getByLabel('用户名', { exact: true }).fill(USERNAME);
+  await page.getByLabel('密码', { exact: true }).fill(PASSWORD);
 
   const loginResponsePromise = page.waitForResponse(
     (res) => res.url().includes('/api/v1/auth/login') && res.request().method() === 'POST',
   );
-  await page.getByRole('button', { name: /Sign In/i }).click();
+  await page.getByRole('button', { name: '登录', exact: true }).click();
   const loginRes = await loginResponsePromise;
   expect(loginRes.status()).toBe(200);
   const loginJson = (await loginRes.json()) as LoginResponse;
   expect(loginJson.access_token).toBeTruthy();
 
-  await expect(page.locator('.user-pill')).toHaveText(USERNAME);
+  await openFixtureItem(page);
+  return loginJson;
+}
 
+async function openFixtureItem(page: Page) {
+  await expect(page.getByRole('button', { name: '个人中心', exact: true }))
+    .toHaveAttribute('data-tip', `${USERNAME} · 个人中心`);
+  await page.getByRole('navigation', { name: '主导航' })
+    .getByRole('button', { name: EXPECTED_LIBRARY, exact: true }).click();
+  await expect(page.getByRole('heading', { name: EXPECTED_LIBRARY, exact: true })).toBeVisible();
+
+  const itemCard = page.getByRole('button', { name: EXPECTED_ITEM, exact: true });
   await expect(async () => {
-    const moviesTile = page.locator('.library-tile', { hasText: EXPECTED_LIBRARY });
-    const itemCard = page.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first();
-    if ((await moviesTile.count()) === 0 || (await itemCard.count()) === 0) {
-      await page.reload({ waitUntil: 'networkidle' });
-    }
-    await expect(moviesTile).toBeVisible();
+    if ((await itemCard.count()) === 0) await page.reload();
     await expect(itemCard).toBeVisible();
   }).toPass({ timeout: 30_000, intervals: [1000, 2000, 3000] });
-
-  await page.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first().click();
-  await expect(page.getByRole('heading', { name: EXPECTED_ITEM })).toBeVisible();
-
-  return loginJson;
+  await itemCard.click();
+  await expect(page.getByRole('heading', { name: EXPECTED_ITEM, exact: true })).toBeVisible();
 }
 
 async function startPlaybackFromDetail(page: Page): Promise<PlaybackSessionResponse> {
@@ -369,11 +371,11 @@ async function startPlaybackFromDetail(page: Page): Promise<PlaybackSessionRespo
     (res) => res.url().includes('/api/v1/playback/sessions') && res.request().method() === 'POST',
   );
 
-  const startOverBtn = page.locator('.detail-actions button', { hasText: 'Start Over' });
-  if ((await startOverBtn.count()) > 0 && (await startOverBtn.first().isVisible())) {
-    await startOverBtn.first().click();
+  const startOverBtn = page.getByRole('button', { name: '从头播放', exact: true });
+  if (await startOverBtn.isVisible()) {
+    await startOverBtn.click();
   } else {
-    await page.locator('.detail-actions button.btn--primary').click();
+    await page.getByRole('button', { name: '播放', exact: true }).click();
   }
 
   const playbackSessionRes = await playbackSessionPromise;
@@ -825,7 +827,9 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
       });
     });
 
-    await signInAndOpenItem(page);
+    // The API login above already populated this page's HttpOnly session cookie.
+    await page.goto(PLAYER_URL);
+    await openFixtureItem(page);
     const browserSession = await startPlaybackFromDetail(page);
     expect(browserSession.tier).toBe('window_transcode');
     expect(browserSession.profile_hash).toBe(session.profile_hash);
@@ -939,59 +943,16 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
     };
     page.on('request', onSessionReq);
 
-    const readActiveCueTexts = () =>
-      page.evaluate(() => {
-        const video = document.querySelector('video');
-        if (!video) return { showingCount: 0, cues: [] as string[] };
-        let showingCount = 0;
-        const cues: string[] = [];
-        for (let i = 0; i < video.textTracks.length; i += 1) {
-          const tt = video.textTracks[i]!;
-          if (tt.mode === 'showing') {
-            showingCount += 1;
-            const active = tt.activeCues;
-            if (active) {
-              for (let j = 0; j < active.length; j += 1) {
-                const cue = active[j] as VTTCue;
-                if (typeof cue.text === 'string') {
-                  cues.push(cue.text.trim());
-                }
-              }
-            }
-          }
-        }
-        return { showingCount, cues };
-      });
-
+    const renderedSubtitle = page.getByTestId('player-primary-sub');
     await subtitleSelect.selectOption(enOption!.value);
-    await expect
-      .poll(async () => (await readActiveCueTexts()).cues.join(' '), {
-        timeout: 10_000,
-        intervals: [200, 400],
-        message: 'Expected English SRT subtitle cue to become active in <video>.textTracks',
-      })
-      .toContain('Hello from English SRT');
+    await expect(renderedSubtitle).toContainText('Hello from English SRT');
 
     await subtitleSelect.selectOption(zhOption!.value);
-    await expect
-      .poll(async () => (await readActiveCueTexts()).cues.join(' '), {
-        timeout: 10_000,
-        intervals: [200, 400],
-        message: 'Expected Chinese VTT subtitle cue to replace English cue',
-      })
-      .toContain('你好，中文字幕');
+    await expect(renderedSubtitle).toContainText('你好，中文字幕');
+    await expect(renderedSubtitle).not.toContainText('Hello from English SRT');
 
     await subtitleSelect.selectOption('-1');
-    await expect
-      .poll(async () => {
-        const res = await readActiveCueTexts();
-        return res.showingCount === 0 && res.cues.length === 0;
-      }, {
-        timeout: 10_000,
-        intervals: [200, 400],
-        message: 'Expected Subtitles Off to disable all textTracks and clear active cues',
-      })
-      .toBe(true);
+    await expect(renderedSubtitle).toHaveCount(0);
 
     // Switching external client subtitles must not renegotiate the video stream.
     expect(sessionPostCount).toBe(0);

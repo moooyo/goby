@@ -9,24 +9,44 @@ import {
 } from '../lib/preferences.ts';
 import { effectiveDownloads } from '../lib/downloadMeter.ts';
 import { Icon } from '../components/Icons';
+import './settings-profile.css';
 
 interface SettingsPageProps {
   session: PlayerAuthSession;
   onBack: () => void;
   onNotify: (message: string) => void;
+  onLogout: () => void | Promise<void>;
 }
+
+const playbackToggles = [
+  { key: 'auto_play_next', label: '片尾开始时自动播放下一集' },
+  { key: 'auto_skip_intro', label: '自动跳过片头' },
+  { key: 'auto_skip_credits', label: '自动跳过片尾' },
+] as const;
+
+const subtitleSliders = [
+  { key: 'subtitle_font_scale', label: '字号', min: 0.75, max: 1.75, step: 0.05, percentScale: 100 },
+  { key: 'subtitle_bg_opacity', label: '背景不透明度', min: 0, max: 1, step: 0.05, percentScale: 100 },
+  { key: 'subtitle_bottom_offset', label: '底部偏移', min: 0, max: 16, step: 1, percentScale: 1 },
+  { key: 'subtitle_brightness', label: 'HDR 字幕亮度', min: 0.5, max: 1, step: 0.05, percentScale: 100 },
+] as const;
+
+const languageLabels: Readonly<Record<string, string>> = {
+  eng: '英语', zho: '中文', jpn: '日语', kor: '韩语', spa: '西班牙语', fra: '法语', deu: '德语',
+};
 
 function formatSessionTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString();
+  return date.toLocaleString('zh-CN');
 }
 
-export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
+export function SettingsPage({ session, onBack, onNotify, onLogout }: SettingsPageProps) {
   const [prefs, setPrefs] = useState<UserPlaybackPrefs>(() =>
     parseUserPrefs(session.user.ui_prefs as Record<string, unknown> | undefined),
   );
   const [savingPrefs, setSavingPrefs] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const [parallelLimit, setParallelLimit] = useState<number | null>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -64,7 +84,7 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
       })
       .catch(() => {
         if (!controller.signal.aborted) {
-          onNotify('Unable to load active sessions.');
+          onNotify('无法载入已登录设备。');
         }
       })
       .finally(() => {
@@ -81,9 +101,9 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
     setSavingPrefs(true);
     try {
       await api.updatePreferences(toUiPrefsPatch(prefs));
-      onNotify('Preferences saved.');
+      onNotify('已保存偏好。');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to save preferences.');
+      onNotify(err instanceof Error ? err.message : '无法保存偏好。');
     } finally {
       setSavingPrefs(false);
     }
@@ -95,9 +115,9 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
     setSavingPrefs(true);
     try {
       await api.updatePreferences(toUiPrefsPatch(DEFAULT_USER_PREFS));
-      onNotify('Preferences reset to defaults.');
+      onNotify('已恢复默认偏好。');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to reset preferences.');
+      onNotify(err instanceof Error ? err.message : '无法恢复默认偏好。');
     } finally {
       setSavingPrefs(false);
     }
@@ -109,9 +129,9 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
     try {
       await api.revokeOwnSession(target.id);
       setSessions((prev) => prev.filter((s) => s.id !== target.id));
-      onNotify('Device signed out.');
+      onNotify('已让该设备退出登录。');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to sign out device.');
+      onNotify(err instanceof Error ? err.message : '无法让该设备退出登录。');
     } finally {
       setRevokingId(null);
     }
@@ -121,15 +141,15 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
     event.preventDefault();
     setPwError('');
     if (!currentPassword) {
-      setPwError('Current password is required.');
+      setPwError('请输入当前密码。');
       return;
     }
     if (newPassword.length < 8) {
-      setPwError('New password must be at least 8 characters.');
+      setPwError('新密码至少需要 8 个字符。');
       return;
     }
     if (newPassword !== confirmPassword) {
-      setPwError('New passwords do not match.');
+      setPwError('两次输入的新密码不一致。');
       return;
     }
     setPwSaving(true);
@@ -138,322 +158,195 @@ export function SettingsPage({ session, onBack, onNotify }: SettingsPageProps) {
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      onNotify('Password updated. Other devices have been signed out.');
+      onNotify('密码已更新，其他设备已退出登录。');
     } catch (err) {
-      setPwError(err instanceof Error ? err.message : 'Unable to change password.');
+      setPwError(err instanceof Error ? err.message : '无法修改密码。');
     } finally {
       setPwSaving(false);
     }
   }
 
+  async function handleSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await onLogout();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '无法退出登录。');
+    } finally {
+      setSigningOut(false);
+    }
+  }
+
+  const parallelStatus = parallelLimit === null ? '正在读取服务器策略…'
+    : parallelLimit === 1 ? '服务器仅允许单路缓冲；你的偏好仍会保留。'
+    : prefs.parallel_downloads > parallelLimit
+      ? `服务器最多允许 ${parallelLimit} 路；已保留你的 ${prefs.parallel_downloads} 路偏好。`
+      : null;
+
   return (
-    <div className="page page--settings">
-      <header className="page-header">
-        <div>
-          <button type="button" className="btn btn--ghost settings-back-btn" onClick={onBack}>
-            <Icon name="back" size={16} />
-            <span>Back</span>
-          </button>
-          <h1>Account &amp; Playback Settings</h1>
-          <p className="page-header__meta">
-            Signed in as <strong>{session.user.username}</strong> ({session.user.role})
-            {session.user.allow_download ? ' · Original downloads enabled' : ''}
-          </p>
+    <div className="player-settings">
+      <button type="button" className="btn btn--ghost settings-back" onClick={onBack}>
+        <Icon name="back" size={16} /> 返回
+      </button>
+      <header className="settings-profile" aria-label="个人中心">
+        <span className="settings-avatar" aria-hidden="true">{Array.from(session.user.username || '用')[0]}</span>
+        <div className="settings-identity">
+          <h1>{session.user.username}</h1>
+          <div className="settings-identity-meta">
+            <span className="settings-role">{session.user.role === 'admin' ? '管理员' : '用户'}</span>
+            {session.user.allow_download && <span>可下载原文件</span>}
+          </div>
         </div>
       </header>
 
-      <div className="settings-grid">
-        <section className="settings-card" aria-label="Playback and subtitle preferences">
-          <h2>Playback &amp; Subtitle Preferences</h2>
-          <form className="settings-form" onSubmit={handleSavePreferences}>
-            <div className="settings-row">
-              <label className="settings-field">
-                <span>Preferred Audio Language</span>
-                <select
-                  aria-label="Preferred Audio Language"
-                  value={prefs.preferred_audio_lang}
-                  onChange={(e) =>
-                    setPrefs((p) => ({ ...p, preferred_audio_lang: e.target.value }))
-                  }
-                >
-                  <option value="">Auto (track default)</option>
-                  {LANGUAGE_OPTIONS.map((opt) => (
-                    <option key={opt.code} value={opt.code}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="settings-field">
-                <span>Preferred Subtitle Language</span>
-                <select
-                  aria-label="Preferred Subtitle Language"
-                  value={prefs.preferred_sub_lang}
-                  onChange={(e) =>
-                    setPrefs((p) => ({ ...p, preferred_sub_lang: e.target.value }))
-                  }
-                >
-                  <option value="">Auto (track default)</option>
-                  <option value="off">Always Off</option>
-                  {LANGUAGE_OPTIONS.map((opt) => (
-                    <option key={opt.code} value={opt.code}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            <label className="settings-field">
-              <span>Parallel video buffering</span>
-              <select
-                aria-label="Parallel video buffering"
-                aria-describedby="parallel-buffering-help"
+      <form className="settings-preferences" onSubmit={handleSavePreferences}>
+        <section className="settings-section" aria-labelledby="settings-playback-title">
+          <h2 id="settings-playback-title">播放</h2>
+          <div className="settings-group">
+            <label className="settings-row">
+              <span className="settings-row-label">默认音轨</span>
+              <select value={prefs.preferred_audio_lang}
+                onChange={(e) => setPrefs((p) => ({ ...p, preferred_audio_lang: e.target.value }))}>
+                <option value="">自动选择</option>
+                {LANGUAGE_OPTIONS.map(({ code, label }) => <option key={code} value={code}>{languageLabels[code] ?? label}</option>)}
+              </select>
+            </label>
+            <label className="settings-row">
+              <span className="settings-row-label">默认字幕</span>
+              <select value={prefs.preferred_sub_lang}
+                onChange={(e) => setPrefs((p) => ({ ...p, preferred_sub_lang: e.target.value }))}>
+                <option value="">自动选择</option>
+                <option value="off">关闭</option>
+                {LANGUAGE_OPTIONS.map(({ code, label }) => <option key={code} value={code}>{languageLabels[code] ?? label}</option>)}
+              </select>
+            </label>
+            <div className="settings-row settings-buffer-row">
+              <label className="settings-row-label" htmlFor="settings-parallel">并行视频缓冲</label>
+              <select id="settings-parallel" aria-describedby={parallelStatus ? 'settings-parallel-help' : undefined}
                 disabled={parallelLimit === null || parallelLimit === 1}
                 value={effectiveDownloads(prefs.parallel_downloads, parallelLimit ?? 1)}
-                onChange={(e) => setPrefs((p) => ({ ...p, parallel_downloads: Number(e.target.value) }))}
-              >
-                <option value={1}>Off — 1 download</option>
-                {[2, 3, 4].filter((n) => n <= (parallelLimit ?? 1)).map((n) => (
-                  <option key={n} value={n}>{n} downloads</option>
-                ))}
+                onChange={(e) => setPrefs((p) => ({ ...p, parallel_downloads: Number(e.target.value) }))}>
+                <option value={1}>关闭 · 单路</option>
+                {[2, 3, 4].filter((n) => n <= (parallelLimit ?? 1)).map((n) => <option key={n} value={n}>{n} 路</option>)}
               </select>
-              <small id="parallel-buffering-help">
-                {parallelLimit === null ? 'Checking server policy…' : parallelLimit === 1
-                  ? 'Only one video download is available on this server. Your saved preference is unchanged.'
-                  : <>
-                      Server limit: {parallelLimit} downloads per playback.{' '}
-                      {prefs.parallel_downloads > parallelLimit && `Your preference of ${prefs.parallel_downloads} is retained. `}
-                      Compatible direct files over HTTPS and segmented video can use parallel downloads.
-                      Seeking may use extra data. Transcoded video stays sequential.
-                    </>}
-              </small>
-            </label>
-
-            <div className="settings-toggles">
-              <label className="settings-checkbox">
-                <input
-                  type="checkbox"
-                  checked={prefs.auto_play_next}
-                  onChange={(e) =>
-                    setPrefs((p) => ({ ...p, auto_play_next: e.target.checked }))
-                  }
-                />
-                <span>Auto-play next episode when credits start</span>
-              </label>
-
-              <label className="settings-checkbox">
-                <input
-                  type="checkbox"
-                  checked={prefs.auto_skip_intro}
-                  onChange={(e) =>
-                    setPrefs((p) => ({ ...p, auto_skip_intro: e.target.checked }))
-                  }
-                />
-                <span>Automatically skip Intro markers</span>
-              </label>
-
-              <label className="settings-checkbox">
-                <input
-                  type="checkbox"
-                  checked={prefs.auto_skip_credits}
-                  onChange={(e) =>
-                    setPrefs((p) => ({ ...p, auto_skip_credits: e.target.checked }))
-                  }
-                />
-                <span>Automatically skip Credits markers</span>
-              </label>
+              {parallelStatus && <small id="settings-parallel-help" role="status">{parallelStatus}</small>}
             </div>
-
-            <div className="settings-subtitle-style">
-              <h3>Text Subtitle Appearance (WebVTT / SRT)</h3>
-              <div className="settings-row">
-                <label className="settings-field">
-                  <span>Font Size ({Math.round(prefs.subtitle_font_scale * 100)}%)</span>
-                  <input
-                    type="range"
-                    aria-label="Subtitle font size"
-                    min={0.75}
-                    max={1.75}
-                    step={0.05}
-                    value={prefs.subtitle_font_scale}
-                    onChange={(e) =>
-                      setPrefs((p) => ({ ...p, subtitle_font_scale: Number(e.target.value) }))
-                    }
-                  />
-                </label>
-
-                <label className="settings-field">
-                  <span>Background Opacity ({Math.round(prefs.subtitle_bg_opacity * 100)}%)</span>
-                  <input
-                    type="range"
-                    aria-label="Subtitle background opacity"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={prefs.subtitle_bg_opacity}
-                    onChange={(e) =>
-                      setPrefs((p) => ({ ...p, subtitle_bg_opacity: Number(e.target.value) }))
-                    }
-                  />
-                </label>
-
-                <label className="settings-field">
-                  <span>Bottom Offset ({prefs.subtitle_bottom_offset}%)</span>
-                  <input
-                    type="range"
-                    aria-label="Subtitle bottom offset"
-                    min={0}
-                    max={16}
-                    step={1}
-                    value={prefs.subtitle_bottom_offset}
-                    onChange={(e) =>
-                      setPrefs((p) => ({ ...p, subtitle_bottom_offset: Number(e.target.value) }))
-                    }
-                  />
-                </label>
-
-                <label className="settings-field">
-                  <span>HDR Brightness ({Math.round(prefs.subtitle_brightness * 100)}%)</span>
-                  <input
-                    type="range"
-                    aria-label="Subtitle brightness"
-                    min={0.5}
-                    max={1}
-                    step={0.05}
-                    value={prefs.subtitle_brightness}
-                    onChange={(e) =>
-                      setPrefs((p) => ({ ...p, subtitle_brightness: Number(e.target.value) }))
-                    }
-                  />
-                </label>
-              </div>
-
-              <div
-                className="subtitle-preview"
-                style={{ paddingBottom: `${12 + prefs.subtitle_bottom_offset * 2}px` }}
-              >
-                <span
-                  className="subtitle-preview__sample"
-                  style={{
-                    fontSize: `${Math.round(16 * prefs.subtitle_font_scale)}px`,
-                    backgroundColor: `rgba(0, 0, 0, ${prefs.subtitle_bg_opacity})`,
-                    color: `hsl(0 0% ${Math.round(prefs.subtitle_brightness * 100)}%)`,
-                  }}
-                >
-                  Sample subtitle line · 示例字幕样式预览
+            {playbackToggles.map(({ key, label }) => (
+              <label key={key} className="settings-row settings-toggle-row">
+                <span className="settings-row-label">{label}</span>
+                <span className="settings-switch">
+                  <input type="checkbox" role="switch" checked={prefs[key]}
+                    onChange={(e) => setPrefs((p) => ({ ...p, [key]: e.target.checked }))} />
+                  <i aria-hidden="true" />
                 </span>
-              </div>
-            </div>
+              </label>
+            ))}
+          </div>
+        </section>
 
-            <div className="settings-actions">
-              <button type="submit" className="btn btn--primary" disabled={savingPrefs}>
-                {savingPrefs ? 'Saving…' : 'Save Preferences'}
-              </button>
-              <button
-                type="button"
-                className="btn btn--ghost"
-                disabled={savingPrefs}
-                onClick={handleResetPreferences}
-              >
-                Reset Defaults
+        <section className="settings-section" aria-labelledby="settings-subtitles-title">
+          <h2 id="settings-subtitles-title">字幕外观 <small>WebVTT / SRT</small></h2>
+          <div className="settings-group">
+            <div className="settings-subtitle-preview" style={{ paddingBottom: `${12 + prefs.subtitle_bottom_offset * 2}px` }}>
+              <span style={{
+                fontSize: `${Math.round(16 * prefs.subtitle_font_scale)}px`,
+                backgroundColor: `rgba(0, 0, 0, ${prefs.subtitle_bg_opacity})`,
+                color: `hsl(0 0% ${Math.round(prefs.subtitle_brightness * 100)}%)`,
+              }}>我们得在天亮之前离开这里。</span>
+            </div>
+            {subtitleSliders.map(({ key, label, min, max, step, percentScale }) => {
+              const percent = `${Math.round(prefs[key] * percentScale)}%`;
+              return (
+                <label key={key} className="settings-row">
+                  <span className="settings-row-label">{label}</span>
+                  <span className="settings-slider">
+                    <input type="range" aria-label={label} aria-valuetext={percent} min={min} max={max} step={step} value={prefs[key]}
+                      onChange={(e) => setPrefs((p) => ({ ...p, [key]: Number(e.target.value) }))} />
+                    <span aria-hidden="true">{percent}</span>
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </section>
+
+        <div className="settings-footer">
+          <button type="button" className="btn btn--ghost" disabled={savingPrefs} onClick={() => void handleResetPreferences()}>
+            恢复默认
+          </button>
+          <button type="submit" className="btn btn--primary" disabled={savingPrefs}>
+            {savingPrefs ? '正在保存…' : '保存偏好'}
+          </button>
+        </div>
+      </form>
+
+      <section className="settings-section" aria-labelledby="settings-devices-title">
+        <h2 id="settings-devices-title">已登录设备</h2>
+        <div className="settings-group">
+          {sessionsLoading ? <p className="settings-empty" role="status">正在载入设备…</p>
+            : sessions.length === 0 ? <p className="settings-empty">没有已登录的设备</p>
+            : <ul className="settings-device-list">
+                {sessions.map((device) => (
+                  <li key={device.id} className="settings-row">
+                    <div className="settings-device">
+                      <div><strong>{device.client_name || 'Goby 客户端'}</strong>
+                        {device.is_current && <span className="settings-device-badge">当前设备</span>}
+                      </div>
+                      <div className="settings-device-meta">
+                        <span>{device.protocol}</span>
+                        {device.device_id && <span>设备 {device.device_id.slice(0, 16)}</span>}
+                        <span>最近活跃：{formatSessionTime(device.last_seen_at)}</span>
+                      </div>
+                    </div>
+                    {!device.is_current && (
+                      <button type="button" className="btn btn--ghost" disabled={revokingId !== null}
+                        onClick={() => void handleRevokeSession(device)}>
+                        {revokingId === device.id ? '正在退出…' : '退出此设备'}
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>}
+        </div>
+      </section>
+
+      <section className="settings-section" aria-labelledby="settings-account-title">
+        <h2 id="settings-account-title">账户</h2>
+        <div className="settings-group">
+          <form onSubmit={handleChangePassword} aria-label="修改密码">
+            <label className="settings-row">
+              <span className="settings-row-label">当前密码</span>
+              <input type="password" autoComplete="current-password" value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)} required />
+            </label>
+            <label className="settings-row">
+              <span className="settings-row-label">新密码</span>
+              <input type="password" autoComplete="new-password" minLength={8} placeholder="至少 8 个字符"
+                value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required />
+            </label>
+            <label className="settings-row">
+              <span className="settings-row-label">确认新密码</span>
+              <input type="password" autoComplete="new-password" minLength={8} value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)} required />
+            </label>
+            {pwError && <p className="alert alert--error settings-password-error" role="alert">{pwError}</p>}
+            <div className="settings-row settings-password-actions">
+              <small>修改密码后，其他设备将退出登录。</small>
+              <button type="submit" className="btn btn--ghost" disabled={pwSaving}>
+                {pwSaving ? '正在修改…' : '修改密码'}
               </button>
             </div>
           </form>
-        </section>
-
-        <section className="settings-card" aria-label="Active devices and sessions">
-          <h2>Active Devices &amp; Sessions</h2>
-          <p className="muted">
-            Signing out a remote device disconnects it immediately via real-time session revocation.
-          </p>
-          {sessionsLoading ? (
-            <p className="muted">Loading sessions…</p>
-          ) : sessions.length === 0 ? (
-            <p className="muted">No active sessions found.</p>
-          ) : (
-            <ul className="session-list">
-              {sessions.map((s) => (
-                <li key={s.id} className="session-item">
-                  <div className="session-item__info">
-                    <div className="session-item__title">
-                      <strong>{s.client_name || 'Goby Client'}</strong>
-                      {s.is_current && <span className="session-badge">Current Device</span>}
-                    </div>
-                    <div className="session-item__meta">
-                      <span>{s.protocol}</span>
-                      {s.device_id ? <span>Device: {s.device_id.slice(0, 16)}</span> : null}
-                      <span>Last active: {formatSessionTime(s.last_seen_at)}</span>
-                    </div>
-                  </div>
-                  {!s.is_current && (
-                    <button
-                      type="button"
-                      className="btn btn--ghost"
-                      disabled={revokingId === s.id}
-                      onClick={() => handleRevokeSession(s)}
-                    >
-                      {revokingId === s.id ? 'Signing out…' : 'Sign Out Device'}
-                    </button>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-
-        <section className="settings-card" aria-label="Change password">
-          <h2>Change Password</h2>
-          <p className="muted">
-            Updating your password keeps this device signed in and signs out all other devices.
-          </p>
-          <form className="settings-form" onSubmit={handleChangePassword}>
-            <label className="settings-field">
-              <span>Current Password</span>
-              <input
-                type="password"
-                autoComplete="current-password"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                required
-              />
-            </label>
-            <label className="settings-field">
-              <span>New Password (min 8 characters)</span>
-              <input
-                type="password"
-                autoComplete="new-password"
-                minLength={8}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                required
-              />
-            </label>
-            <label className="settings-field">
-              <span>Confirm New Password</span>
-              <input
-                type="password"
-                autoComplete="new-password"
-                minLength={8}
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                required
-              />
-            </label>
-            {pwError && (
-              <p className="alert alert--error" role="alert">
-                {pwError}
-              </p>
-            )}
-            <div className="settings-actions">
-              <button type="submit" className="btn btn--primary" disabled={pwSaving}>
-                {pwSaving ? 'Updating…' : 'Update Password'}
-              </button>
-            </div>
-          </form>
-        </section>
-      </div>
+          <div className="settings-row settings-account-actions">
+            {session.user.role === 'admin' && <a className="btn btn--ghost" href="/admin/">管理后台</a>}
+            <button type="button" className="btn btn--ghost settings-logout" disabled={signingOut}
+              onClick={() => void handleSignOut()}>
+              <Icon name="logout" size={17} /> {signingOut ? '正在退出…' : '退出登录'}
+            </button>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

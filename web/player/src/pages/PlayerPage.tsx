@@ -945,23 +945,28 @@ function PlayerPageBody({
         onToggleWatched={handleToggleWatchedClick}
         onToggleFavorite={handleToggleFavoriteClick}
         onHoverChange={setHoveringControls}
+        onFocusChange={setControlsFocused}
         onWakeChrome={wakeChrome}
       />
 
-      <PlayerControlsBar danmakuControl={session && (danmakuMovie || seriesId) ? (
-        <DanmakuControls
-          danmaku={danmaku}
-          target={danmakuTarget}
-          metadataError={Boolean(currentSeries && !currentSeries.title)}
-          open={showDanmaku}
-          onOpen={setShowDanmaku}
-          onRetryMetadata={() => setDanmakuSeries(null)}
-          offsetSec={danmakuOffsetSec}
-          onOffset={setDanmakuOffsetSec}
-          appearance={danmakuAppearance}
-          onAppearance={handleDanmakuAppearance}
-        />
-      ) : undefined} />
+      <PlayerControlsBar
+        itemId={itemId}
+        onNextEpisode={nextEpisode && onPlayItem ? handlePlayNextEpisode : undefined}
+        danmakuControl={session && (danmakuMovie || seriesId) ? (
+          <DanmakuControls
+            danmaku={danmaku}
+            target={danmakuTarget}
+            metadataError={Boolean(currentSeries && !currentSeries.title)}
+            open={showDanmaku}
+            onOpen={setShowDanmaku}
+            onRetryMetadata={() => setDanmakuSeries(null)}
+            offsetSec={danmakuOffsetSec}
+            onOffset={setDanmakuOffsetSec}
+            appearance={danmakuAppearance}
+            onAppearance={handleDanmakuAppearance}
+          />
+        ) : undefined}
+      />
     </div>
     </PlayerHudProvider>
     </PlayerUIProvider>

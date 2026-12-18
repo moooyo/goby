@@ -15,11 +15,13 @@ test('ordered parts: natural handoff, backward and forward seek and one terminal
     if (new URL(request.url()).pathname === '/api/v1/playback/stop') stops.push(request.postDataJSON());
   });
   await page.goto(url!);
-  await page.getByPlaceholder('Enter username').fill(user!);
-  await page.getByPlaceholder('Enter password').fill(password!);
-  await page.getByRole('button', { name: /Sign In/i }).click();
-  await page.locator('.media-card__hit', { hasText: 'Ordered Demo' }).first().click();
-  const play = page.locator('.detail-actions button.btn--primary').first();
+  await page.getByLabel('用户名', { exact: true }).fill(user!);
+  await page.getByLabel('密码', { exact: true }).fill(password!);
+  await page.getByRole('button', { name: '登录', exact: true }).click();
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await page.getByRole('searchbox', { name: '搜索媒体库' }).fill('Ordered Demo');
+  await page.getByRole('button', { name: 'Ordered Demo', exact: true }).click();
+  const play = page.getByRole('button', { name: /^(继续)?播放$/ });
   await play.evaluate((button) => {
     button.addEventListener('click', () => performance.mark('play-click'), { capture: true, once: true });
     window.addEventListener('keydown', (event) => {

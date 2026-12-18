@@ -21,6 +21,14 @@ test('resolvePlayerRealtimeInvalidationKeys scopes catalog_changed and playstate
     ['home', ['library', 7], ['item', 101], ['item', 102]],
   );
 
+  assert.deepEqual(
+    resolvePlayerRealtimeInvalidationKeys(
+      { type: 'playstate_changed', item_id: 42, library_id: 7 },
+      'favorites',
+    ),
+    ['home', ['library', 'favorites'], ['item', 42], ['library', 7]],
+  );
+
   // Library deletion falls back to full invalidation.
   assert.deepEqual(
     resolvePlayerRealtimeInvalidationKeys(

@@ -33,7 +33,7 @@ export function DetailListPicker({
       })
       .catch((err) => {
         if (active) {
-          onNotify(err instanceof Error ? err.message : 'Unable to load collections.');
+          onNotify(err instanceof Error ? err.message : '无法载入片单。');
         }
       })
       .finally(() => {
@@ -52,9 +52,9 @@ export function DetailListPicker({
     try {
       await api.addCollectionItems(col.id, [itemId]);
       onClose();
-      onNotify(`Added to "${col.title}".`);
+      onNotify(`已加入「${col.title}」`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to add item to list.');
+      onNotify(err instanceof Error ? err.message : '无法加入片单。');
     } finally {
       onBusyChange(false);
     }
@@ -74,20 +74,20 @@ export function DetailListPicker({
       setQuickListTitle('');
       onClose();
       onNotify(
-        `Added to new ${quickListKind === 'boxset' ? 'collection' : 'playlist'} "${created.title}".`,
+        `已加入新片单「${created.title}」`,
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to create list.');
+      onNotify(err instanceof Error ? err.message : '无法创建片单。');
     } finally {
       onBusyChange(false);
     }
   }
 
   return (
-    <div className="list-picker-panel" role="region" aria-label="Add to collection or playlist">
-      <div className="list-picker-panel__title">Add to Collection or Playlist</div>
+    <div className="list-picker-panel" role="region" aria-label="加入合集或播放列表">
+      <div className="list-picker-panel__title">加入合集或播放列表</div>
       {listsLoading ? (
-        <p className="muted">Loading lists…</p>
+        <p className="muted">正在载入片单…</p>
       ) : editableLists.length > 0 ? (
         <div className="list-picker-panel__items">
           {editableLists.map((col) => (
@@ -99,34 +99,35 @@ export function DetailListPicker({
               onClick={() => void addToExistingList(col)}
             >
               <span>{col.title}</span>
-              <small>{col.kind === 'boxset' ? 'Collection' : 'Playlist'}</small>
+              <small>{col.kind === 'boxset' ? '合集' : '播放列表'}</small>
             </button>
           ))}
         </div>
       ) : (
-        <p className="muted">No editable lists yet.</p>
+        <p className="muted">暂无可编辑的片单。</p>
       )}
       <form className="list-picker-panel__create" onSubmit={handleQuickCreateList}>
         <input
           type="text"
-          placeholder="New list title…"
+          aria-label="新片单名称"
+          placeholder="新片单名称"
           value={quickListTitle}
           onChange={(e) => setQuickListTitle(e.target.value)}
         />
         <select
-          aria-label="New list kind"
+          aria-label="新片单类型"
           value={quickListKind}
           onChange={(e) => setQuickListKind(e.target.value as CollectionKind)}
         >
-          <option value="playlist">Playlist</option>
-          <option value="boxset">Collection</option>
+          <option value="playlist">播放列表</option>
+          <option value="boxset">合集</option>
         </select>
         <button
           type="submit"
           className="btn btn--primary"
           disabled={busyAction || !quickListTitle.trim()}
         >
-          Create &amp; Add
+          创建并加入
         </button>
       </form>
     </div>

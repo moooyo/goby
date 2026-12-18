@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, type ItemSummary } from '../lib/api.ts';
+import { api, type ItemKind, type ItemSummary } from '../lib/api.ts';
 import {
   formatDurationMs,
   formatEpisodeCode,
@@ -9,8 +9,14 @@ import {
 } from '../lib/format.ts';
 import { Icon } from './Icons';
 
+export const chineseKindLabels: Record<ItemKind, string> = {
+  movie: '电影', series: '剧集', season: '季', episode: '单集',
+  album: '专辑', track: '曲目', other: '其他',
+};
+
 interface MediaCardProps {
   item: ItemSummary;
+  language?: 'zh-CN';
   variant?: 'poster' | 'landscape';
   showResumeMeta?: boolean;
   onSelect: (item: ItemSummary) => void;
@@ -19,6 +25,7 @@ interface MediaCardProps {
 
 export function MediaCard({
   item,
+  language,
   variant = 'poster',
   showResumeMeta = false,
   onSelect,
@@ -31,6 +38,8 @@ export function MediaCard({
       : item.poster_url || item.backdrop_url;
   const rawImageSrc = signedUrl ? api.resolveMediaUrl(signedUrl) : '';
   const imageSrc = rawImageSrc && failedSrc !== rawImageSrc ? rawImageSrc : '';
+  const chinese = language === 'zh-CN';
+  const kindLabel = chinese ? chineseKindLabels[item.kind] : formatKindLabel(item.kind);
   const pct = progressPercent(item);
   const episodeCode = item.kind === 'episode' ? formatEpisodeCode(item.group_num, item.item_num) : '';
   const remaining = showResumeMeta ? formatRemainingMs(item.user_state?.position_ms, item.duration_ms) : '';
@@ -40,7 +49,7 @@ export function MediaCard({
         episodeCode,
         item.release_year ? String(item.release_year) : '',
         item.community_rating ? `★ ${item.community_rating.toFixed(1)}` : '',
-        !episodeCode && !item.release_year ? formatKindLabel(item.kind) : '',
+        !episodeCode && !item.release_year ? kindLabel : '',
       ].filter(Boolean);
 
   return (
@@ -62,19 +71,19 @@ export function MediaCard({
             />
           ) : (
             <div className="media-card__placeholder" aria-hidden="true">
-              <span className="media-card__kind-tag">{formatKindLabel(item.kind)}</span>
+              <span className="media-card__kind-tag">{kindLabel}</span>
               <span className="media-card__monogram">{item.title.slice(0, 2).toUpperCase()}</span>
             </div>
           )}
 
           <div className="media-card__badges">
             {item.user_state?.watched && (
-              <span className="badge badge--watched" title="Watched">
+              <span className="badge badge--watched" title={chinese ? '已看完' : 'Watched'}>
                 <Icon name="check" size={12} />
               </span>
             )}
             {item.user_state?.favorite && (
-              <span className="badge badge--favorite" title="Favorite">
+              <span className="badge badge--favorite" title={chinese ? '已收藏' : 'Favorite'}>
                 <Icon name="heartFilled" size={12} />
               </span>
             )}
@@ -84,7 +93,7 @@ export function MediaCard({
           </div>
 
           {pct > 0 && (
-            <div className="media-card__progress" aria-label={`${Math.round(pct)}% watched`}>
+            <div className="media-card__progress" aria-label={chinese ? `已观看 ${Math.round(pct)}%` : `${Math.round(pct)}% watched`}>
               <span style={{ width: `${pct}%` }} />
             </div>
           )}
@@ -104,7 +113,7 @@ export function MediaCard({
         <button
           type="button"
           className="media-card__play"
-          aria-label={`Play ${item.title}`}
+          aria-label={chinese ? `播放 ${item.title}` : `Play ${item.title}`}
           onClick={(e) => {
             e.stopPropagation();
             onQuickPlay(item);

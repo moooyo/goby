@@ -51,28 +51,28 @@ test.describe('Step 4 progressive CMAF playback and drag-release seek acceptance
     });
 
     await page.goto(PLAYER_URL);
-    await page.getByPlaceholder('Enter username').fill(USERNAME);
-    await page.getByPlaceholder('Enter password').fill(PASSWORD);
-    await page.getByRole('button', { name: /Sign In/i }).click();
-    await expect(page.locator('.user-pill')).toHaveText(USERNAME);
+    await page.getByLabel('用户名', { exact: true }).fill(USERNAME);
+    await page.getByLabel('密码', { exact: true }).fill(PASSWORD);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByRole('button', { name: '个人中心', exact: true }))
+      .toHaveAttribute('data-tip', `${USERNAME} · 个人中心`);
 
+    await page.getByRole('button', { name: '搜索', exact: true }).click();
+    await page.getByRole('searchbox', { name: '搜索媒体库' }).fill(EXPECTED_ITEM);
+    const card = page.getByRole('button', { name: EXPECTED_ITEM, exact: true });
     await expect(async () => {
-      const card = page.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first();
-      if ((await card.count()) === 0) {
-        await page.reload({ waitUntil: 'networkidle' });
-      }
+      if ((await card.count()) === 0) await page.reload();
       await expect(card).toBeVisible();
     }).toPass({ timeout: 30_000, intervals: [500, 1000] });
-
-    await page.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first().click();
-    await expect(page.getByRole('heading', { name: EXPECTED_ITEM })).toBeVisible();
+    await card.click();
+    await expect(page.getByRole('heading', { name: EXPECTED_ITEM, exact: true })).toBeVisible();
 
     const sessionRespPromise = page.waitForResponse(
       (res) =>
         res.url().includes('/api/v1/playback/sessions') && res.request().method() === 'POST',
     );
     const tPlayStart = Date.now();
-    await page.locator('.detail-actions button.btn--primary').click();
+    await page.getByRole('button', { name: /^(继续)?播放$/ }).click();
     const sessResp = await sessionRespPromise;
     expect(sessResp.status()).toBe(200);
     const sessJson = (await sessResp.json()) as { tier: string; stream_url: string };

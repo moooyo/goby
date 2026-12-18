@@ -208,7 +208,6 @@ import path from 'node:path';
 const listenPort = Number(process.env.PROXY_PORT);
 const upstreamPort = Number(process.env.UPSTREAM_PORT);
 const distDir = path.resolve(process.env.DIST_DIR);
-const upstreamHost = `127.0.0.1:${upstreamPort}`;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -261,14 +260,14 @@ function sendStaticFile(req, res, filePath, cacheControl) {
 }
 
 function proxyToGoby(req, res) {
-  const headers = { ...req.headers, host: upstreamHost };
   const proxyReq = http.request(
     {
       hostname: '127.0.0.1',
       port: upstreamPort,
       path: req.url,
       method: req.method,
-      headers,
+      // Preserve the browser-facing Host for the server's cookie origin check.
+      headers: req.headers,
     },
     (proxyRes) => {
       res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);

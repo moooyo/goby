@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, type ItemKind, type ItemSummary } from '../lib/api.ts';
 import { parseSearchQuery, serializeSearchQuery } from '../lib/routeQuery.ts';
 import { MediaCard } from '../components/MediaCard';
 import { Icon } from '../components/Icons';
+import '../styles/catalog-handoff.css';
 
 interface SearchPageProps {
   routeQuery?: string;
@@ -11,157 +12,122 @@ interface SearchPageProps {
   onPlayItem: (item: ItemSummary, restart?: boolean) => void;
 }
 
+const SEARCH_LIMIT = 40;
 const KIND_CHIPS: Array<{ label: string; kind?: ItemKind }> = [
-  { label: 'All' },
-  { label: 'Movies', kind: 'movie' },
-  { label: 'Series', kind: 'series' },
-  { label: 'Episodes', kind: 'episode' },
-  { label: 'Albums', kind: 'album' },
-  { label: 'Tracks', kind: 'track' },
+  { label: '全部' },
+  { label: '电影', kind: 'movie' },
+  { label: '剧集', kind: 'series' },
+  { label: '单集', kind: 'episode' },
+  { label: '专辑', kind: 'album' },
+  { label: '曲目', kind: 'track' },
 ];
 
-export function SearchPage({
-  routeQuery,
-  onQueryChange,
-  onOpenItem,
-  onPlayItem,
-}: SearchPageProps) {
+type SearchResult = { key: string; items: ItemSummary[] } | { key: string; error: true };
+
+export function SearchPage(props: SearchPageProps) {
+  return <CatalogSearch key={props.routeQuery ?? ''} {...props} />;
+}
+
+function CatalogSearch({ routeQuery, onQueryChange, onOpenItem, onPlayItem }: SearchPageProps) {
   const initial = parseSearchQuery(routeQuery);
   const [query, setQuery] = useState(initial.q);
-  const [selectedKind, setSelectedKind] = useState<ItemKind | undefined>(initial.kind);
-  const [results, setResults] = useState<ItemSummary[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [selectedKind, setSelectedKind] = useState(initial.kind);
+  const [result, setResult] = useState<SearchResult>();
   const [retryNonce, setRetryNonce] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const trimmed = query.trim();
+  const requestKey = JSON.stringify([trimmed, selectedKind, retryNonce]);
+  const current = result?.key === requestKey ? result : undefined;
+  const results = current && 'items' in current ? current.items : undefined;
+  const error = current && 'error' in current;
 
-  // Sync state when navigating via Back/Forward between different search hash queries.
+  function updateSearch(q: string, kind: ItemKind | undefined) {
+    setQuery(q);
+    setSelectedKind(kind);
+    onQueryChange?.(serializeSearchQuery({ q, kind }));
+  }
+
   useEffect(() => {
-    const parsed = parseSearchQuery(routeQuery);
-    setQuery(parsed.q);
-    setSelectedKind(parsed.kind);
-  }, [routeQuery]);
-
-  // Persist search query and kind filter in URL hash query params.
-  useEffect(() => {
-    onQueryChange?.(serializeSearchQuery({ q: query, kind: selectedKind }));
-  }, [query, selectedKind, onQueryChange]);
-
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (!trimmed) {
-      setResults([]);
-      setLoading(false);
-      setError('');
-      return;
-    }
-
+    if (!trimmed) return;
     const controller = new AbortController();
-    const timer = setTimeout(() => {
-      setLoading(true);
-      setError('');
-      api
-        .search(
-          trimmed,
-          {
-            kinds: selectedKind ? [selectedKind] : undefined,
-            limit: 40,
-          },
-          controller.signal,
-        )
-        .then((res) => setResults(res.items ?? []))
-        .catch((err) => {
-          if (!controller.signal.aborted) {
-            setError(err instanceof Error ? err.message : 'Search failed.');
-          }
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) {
-            setLoading(false);
-          }
-        });
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await api.search(trimmed, {
+          kinds: selectedKind ? [selectedKind] : undefined,
+          limit: SEARCH_LIMIT,
+        }, controller.signal);
+        if (!controller.signal.aborted) setResult({ key: requestKey, items: response.items ?? [] });
+      } catch {
+        if (!controller.signal.aborted) setResult({ key: requestKey, error: true });
+      }
     }, 180);
-
     return () => {
-      clearTimeout(timer);
+      window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query, selectedKind, retryNonce]);
+  }, [trimmed, selectedKind, requestKey]);
 
   return (
-    <div className="page page--search">
-      <header className="search-header">
-        <div className="search-input-wrap">
-          <Icon name="search" size={18} />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search movies, series, episodes, music…"
-            aria-label="Search catalog"
-            autoFocus
-          />
-        </div>
-
-        <div className="chip-row">
+    <div className="page page--search catalog-handoff catalog-handoff--search">
+      <header className="catalog-handoff__search-header">
+        <form className="catalog-handoff__search-box" role="search" onSubmit={(event) => event.preventDefault()}>
+          <Icon name="search" size={22} />
+          <input ref={inputRef} type="search" value={query} autoFocus
+            placeholder="搜索电影、剧集、单集或音乐"
+            aria-label="搜索媒体库" onChange={(event) => updateSearch(event.target.value, selectedKind)} />
+          {query && (
+            <button type="button" aria-label="清除搜索" onClick={() => {
+              updateSearch('', selectedKind);
+              inputRef.current?.focus();
+            }}><Icon name="close" size={16} /></button>
+          )}
+        </form>
+        <div className="catalog-handoff__segments" role="group" aria-label="搜索结果类型">
           {KIND_CHIPS.map((chip) => (
-            <button
-              key={chip.label}
-              type="button"
-              className={`chip chip--button ${selectedKind === chip.kind ? 'is-active' : ''}`}
-              onClick={() => setSelectedKind(chip.kind)}
-            >
-              {chip.label}
-            </button>
+            <button key={chip.label} type="button" aria-pressed={selectedKind === chip.kind}
+              onClick={() => updateSearch(query, chip.kind)}>{chip.label}</button>
           ))}
         </div>
       </header>
 
-      {error && (
-        <div className="inline-error-bar">
-          <p className="alert alert--error" role="alert">
-            {error}
-          </p>
-          <button
-            type="button"
-            className="btn btn--primary"
-            onClick={() => setRetryNonce((n) => n + 1)}
-          >
-            Retry
-          </button>
-        </div>
-      )}
-
-      {!query.trim() ? (
-        <section className="page-state">
-          <p>Type a title to search your libraries.</p>
-        </section>
-      ) : loading ? (
-        <div className="media-grid" aria-busy="true" aria-label="Searching">
-          {Array.from({ length: 12 }, (_, i) => (
-            <div key={i} className="media-card">
-              <div className="skeleton-block skeleton-art--poster" />
-              <div className="skeleton-block skeleton-line" />
-              <div className="skeleton-block skeleton-line skeleton-line--short" />
+      <div className="catalog-handoff__results">
+        {!trimmed ? (
+          <section className="catalog-handoff__empty">
+            <span className="catalog-handoff__empty-icon"><Icon name="search" size={26} /></span>
+            <h1>搜索媒体库</h1>
+            <p>输入名称，查找电影、剧集、单集或音乐。</p>
+          </section>
+        ) : error ? (
+          <div className="catalog-handoff__error" role="alert">
+            <span>搜索失败，请重试。</span>
+            <button type="button" className="catalog-handoff__text-button" onClick={() => setRetryNonce((n) => n + 1)}>重新搜索</button>
+          </div>
+        ) : !results ? (
+          <div className="media-grid catalog-handoff__posters" aria-busy="true" aria-label="正在搜索">
+            {Array.from({ length: 12 }, (_, i) => <div key={i}><div className="skeleton-block skeleton-art--poster" /><div className="skeleton-block skeleton-line" /></div>)}
+          </div>
+        ) : results.length === 0 ? (
+          <section className="catalog-handoff__empty">
+            <span className="catalog-handoff__empty-icon"><Icon name="search" size={26} /></span>
+            <h1>没有找到「{trimmed}」</h1>
+            {selectedKind ? (
+              <button type="button" className="catalog-handoff__tool" onClick={() => updateSearch(query, undefined)}>查看全部类型</button>
+            ) : <p>试试其他关键词。</p>}
+          </section>
+        ) : (
+          <>
+            <div className="catalog-handoff__results-bar" aria-live="polite">
+              {results.length === SEARCH_LIMIT ? `显示前 ${SEARCH_LIMIT} 条结果` : `显示 ${results.length} 条结果`}
             </div>
-          ))}
-        </div>
-      ) : error && results.length === 0 ? null : results.length === 0 ? (
-        <section className="page-state">
-          <p>No results found for “{query.trim()}”.</p>
-        </section>
-      ) : (
-        <div className="media-grid">
-          {results.map((item) => (
-            <MediaCard
-              key={item.id}
-              item={item}
-              variant="poster"
-              onSelect={onOpenItem}
-              onQuickPlay={(entry) => onPlayItem(entry, false)}
-            />
-          ))}
-        </div>
-      )}
+            <div className="media-grid catalog-handoff__posters">
+              {results.map((item) => (
+                <MediaCard key={item.id} item={item} language="zh-CN" onSelect={onOpenItem}
+                  onQuickPlay={(entry) => onPlayItem(entry, false)} />
+              ))}
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
 }

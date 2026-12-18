@@ -2,13 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   arrayBufferToBase64,
+  automaticPlaybackAsset,
+  availableSeasons,
   defaultVersion,
   deriveSubtitleDisplayTitle,
   extractSupportedSubtitleExtension,
   filterCalibratableMarkers,
   isPlayableDetailKind,
+  playbackAsset,
 } from './detailHelpers.ts';
-import type { ItemDetail } from '../../lib/api.ts';
+import type { ItemDetail, ItemSummary, MediaAsset, MediaVersion } from '../../lib/api.ts';
 
 test('defaultVersion prefers is_default version and falls back to first version', () => {
   const base = {
@@ -40,6 +43,26 @@ test('defaultVersion prefers is_default version and falls back to first version'
     })?.id,
     10,
   );
+});
+
+test('automatic playback skips missing assets and falls back from the default version', () => {
+  const missing = { id: 5, status: 'missing' } as MediaAsset;
+  const active = { id: 6, status: 'active' } as MediaAsset;
+  const primary = { id: 10, is_default: true, assets: [missing] } as MediaVersion;
+  const alternate = { id: 11, is_default: false, assets: [missing, active] } as MediaVersion;
+
+  assert.equal(playbackAsset(primary), undefined);
+  assert.equal(playbackAsset(alternate), active);
+  assert.equal(automaticPlaybackAsset({ versions: [primary, alternate] } as ItemDetail), active);
+});
+
+test('season picker only includes seasons containing listed episodes', () => {
+  const empty = { id: 10, kind: 'season' } as ItemSummary;
+  const available = { id: 11, kind: 'season' } as ItemSummary;
+  const episode = { id: 12, kind: 'episode', parent_id: 11 } as ItemSummary;
+
+  assert.deepEqual(availableSeasons([empty, available], [episode]), [available]);
+  assert.deepEqual(availableSeasons([empty, available], []), []);
 });
 
 test('isPlayableDetailKind classifies playable vs container kinds accurately', () => {

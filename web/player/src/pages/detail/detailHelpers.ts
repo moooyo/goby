@@ -1,4 +1,4 @@
-import type { ItemDetail, MediaVersion } from '../../lib/api.ts';
+import type { ItemDetail, ItemSummary, MediaVersion } from '../../lib/api.ts';
 
 export type DetailMarker = NonNullable<ItemDetail['markers']>[number];
 
@@ -7,6 +7,20 @@ export const UPLOAD_SUBTITLE_EXTENSIONS = new Set(['srt', 'vtt', 'ass', 'ssa', '
 export function defaultVersion(detail: ItemDetail): MediaVersion | undefined {
   const versions = detail.versions ?? [];
   return versions.find((v) => v.is_default) ?? versions[0];
+}
+
+export function playbackAsset(version: MediaVersion | undefined) {
+  return version?.assets?.find((asset) => asset.id > 0 && asset.status !== 'missing');
+}
+
+export function automaticPlaybackAsset(detail: ItemDetail) {
+  return playbackAsset(defaultVersion(detail))
+    ?? detail.versions?.map(playbackAsset).find((asset) => asset !== undefined);
+}
+
+export function availableSeasons(seasons: ItemSummary[], episodes: ItemSummary[]) {
+  const parentIds = new Set(episodes.map((episode) => episode.parent_id));
+  return seasons.filter((season) => parentIds.has(season.id));
 }
 
 export function isPlayableDetailKind(kind: string): boolean {

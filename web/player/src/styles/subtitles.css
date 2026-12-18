@@ -106,7 +106,7 @@
 /* Primary WebVTT / SRT DOM overlay (unified with secondary subtitle pipeline) */
 .player-primary-sub {
   position: absolute;
-  bottom: calc(6% + var(--goby-sub-bottom, 0%));
+  bottom: calc(max(6%, var(--player-caption-clearance, 0px)) + var(--goby-sub-bottom, 0%));
   left: 50%;
   transform: translateX(-50%);
   z-index: 16;

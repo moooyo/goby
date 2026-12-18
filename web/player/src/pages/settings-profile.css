@@ -1,0 +1,150 @@
+.player-settings {
+  --settings-ink: #f3f2f0;
+  --settings-muted: rgb(243 242 240 / 65%);
+  --settings-accent: #ecc381;
+  --settings-line: rgb(255 255 255 / 9%);
+  --settings-serif: 'Noto Serif SC', 'Songti SC', SimSun, Georgia, serif;
+  width: min(100%, 1040px);
+  margin: 0 auto;
+  padding: clamp(24px, 5vh, 60px) 0 64px;
+  color: var(--settings-ink);
+  color-scheme: dark;
+}
+
+.player-settings .settings-back { margin-bottom: clamp(24px, 4vh, 42px); }
+.player-settings .settings-profile { display: flex; align-items: center; gap: clamp(18px, 2.4vw, 30px); }
+.player-settings .settings-avatar {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: clamp(70px, 9vw, 110px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: radial-gradient(120% 120% at 30% 18%, #f8d78e, #ebaf5e 51%, #ab661f);
+  color: #1a140b;
+  font: 900 clamp(34px, 4vw, 52px)/1 var(--settings-serif);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 37%), 0 0 0 6px rgb(255 255 255 / 6%), 0 18px 48px rgb(0 0 0 / 31%);
+}
+.player-settings .settings-identity { min-width: 0; }
+.player-settings .settings-identity h1 {
+  margin: 0;
+  font: 900 clamp(32px, 4.5vw, 62px)/1.07 var(--settings-serif);
+  letter-spacing: -.025em;
+  overflow-wrap: anywhere;
+}
+.player-settings .settings-identity-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; margin-top: 10px; font-size: .85rem; color: var(--settings-muted); }
+.player-settings .settings-role,
+.player-settings .settings-device-badge {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgb(236 195 129 / 12%);
+  color: var(--settings-accent);
+  font-size: .75rem;
+  font-weight: 700;
+}
+
+.player-settings .settings-section { margin-top: clamp(31px, 5vh, 55px); }
+.player-settings .settings-section > h2 { margin: 0 0 12px; font: 900 clamp(20px, 2.1vw, 25px)/1.25 var(--settings-serif); }
+.player-settings .settings-section > h2 small { margin-left: 7px; color: var(--settings-muted); font: 400 .72rem/1.3 system-ui, sans-serif; letter-spacing: .04em; }
+.player-settings .settings-group {
+  overflow: hidden;
+  border: 1px solid var(--settings-line);
+  border-radius: 20px;
+  background: rgb(255 255 255 / 3.2%);
+}
+.player-settings .settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 24px;
+  flex-wrap: wrap;
+  min-width: 0;
+  min-height: 60px;
+  padding: 11px 20px;
+}
+.player-settings .settings-row + .settings-row,
+.player-settings .settings-account-actions { border-top: 1px solid var(--settings-line); }
+.player-settings .settings-row-label { flex: 1 1 130px; font-weight: 600; }
+.player-settings .settings-row :is(select, input[type='password']) {
+  width: min(100%, 222px);
+  min-height: 36px;
+  max-width: 100%;
+  padding: 6px 12px;
+  border: 1px solid rgb(255 255 255 / 11%);
+  border-radius: 10px;
+  background: #222126;
+  color: inherit;
+  font: inherit;
+  font-size: .875rem;
+}
+.player-settings .settings-row select:disabled { opacity: .6; }
+.player-settings .settings-row small { color: var(--settings-muted); font-size: .78rem; }
+.player-settings .settings-buffer-row > small { flex: 1 0 100%; }
+.player-settings .settings-toggle-row { cursor: pointer; flex-wrap: nowrap; }
+.player-settings .settings-toggle-row:hover { background: rgb(255 255 255 / 3%); }
+.player-settings .settings-switch { position: relative; flex: none; width: 44px; height: 26px; }
+.player-settings .settings-switch input {
+  appearance: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border: 1px solid rgb(255 255 255 / 9%);
+  border-radius: 999px;
+  background: #39383e;
+  cursor: pointer;
+  transition: background .2s ease;
+}
+.player-settings .settings-switch input:checked { background: #d6aa66; }
+.player-settings .settings-switch i {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #f3f2f0;
+  pointer-events: none;
+  transition: transform .2s ease;
+}
+.player-settings .settings-switch input:checked + i { transform: translateX(18px); }
+.player-settings .settings-slider { display: flex; align-items: center; gap: 10px; width: min(100%, 245px); }
+.player-settings .settings-slider input { flex: 1; min-width: 0; margin: 0; accent-color: var(--settings-accent); }
+.player-settings .settings-slider span { min-width: 4ch; text-align: right; color: var(--settings-muted); font-size: .8rem; font-variant-numeric: tabular-nums; }
+.player-settings .settings-subtitle-preview {
+  display: grid;
+  min-height: clamp(138px, 20vw, 205px);
+  padding: 15px;
+  align-items: end;
+  justify-items: center;
+  text-align: center;
+  background:
+    linear-gradient(0deg, rgb(9 9 13 / 51%), transparent),
+    radial-gradient(ellipse at 68% 32%, #434355 0%, #272635 44%, #17161e 88%);
+  border-bottom: 1px solid var(--settings-line);
+}
+.player-settings .settings-subtitle-preview span { padding: .18em .55em; border-radius: 3px; font-weight: 600; text-shadow: 0 1px 4px #000; }
+.player-settings .settings-footer { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+.player-settings .settings-empty { margin: 0; padding: 18px 20px; color: var(--settings-muted); }
+.player-settings .settings-device-list { margin: 0; padding: 0; list-style: none; }
+.player-settings .settings-device { min-width: 0; overflow-wrap: anywhere; }
+.player-settings .settings-device > div:first-child,
+.player-settings .settings-device-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.player-settings .settings-device-meta { margin-top: 3px; color: var(--settings-muted); font-size: .8rem; }
+.player-settings .settings-password-error { margin: 10px 20px; }
+.player-settings .settings-account-actions { justify-content: flex-end; }
+.player-settings .settings-logout { color: #f1a6a6; }
+
+@media (max-width: 580px) {
+  .player-settings .settings-group { border-radius: 15px; }
+  .player-settings .settings-row { gap: 6px 10px; padding-inline: 14px; }
+  .player-settings .settings-row-label { flex-basis: 110px; }
+  .player-settings .settings-row :is(select, input[type='password']),
+  .player-settings .settings-slider { flex: 1 1 130px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .player-settings .settings-switch :is(input, i) { transition: none; }
+}

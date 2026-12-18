@@ -1,23 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
-import {
-  api,
-  type ItemDetail,
-  type ItemSummary,
-  type MediaAsset,
-} from '../lib/api.ts';
+import { api, type ItemDetail, type ItemSummary } from '../lib/api.ts';
 import { Icon } from '../components/Icons';
 import { DetailAdminToolsSection } from './detail/DetailAdminToolsSection.tsx';
 import { DetailHeroSection } from './detail/DetailHeroSection.tsx';
-import { DetailCreditsShelf, DetailShelvesSection } from './detail/DetailShelvesSection.tsx';
-import { defaultVersion, isPlayableDetailKind } from './detail/detailHelpers.ts';
-
-interface DetailBundle {
-  readonly item: ItemDetail;
-  readonly seasons: ItemSummary[];
-  readonly fallbackEpisodes: ItemSummary[];
-  readonly albumTracks: ItemSummary[];
-}
+import { DetailCreditsShelf, DetailEpisodesSection, DetailMediaSection, DetailTracksShelf } from './detail/DetailShelvesSection.tsx';
+import { automaticPlaybackAsset, availableSeasons, defaultVersion, isPlayableDetailKind, playbackAsset } from './detail/detailHelpers.ts';
+import './detail/detail-stage.css';
 
 interface DetailPageProps {
   itemId: number;
@@ -34,121 +23,82 @@ interface DetailPageProps {
   onNotify: (message: string) => void;
 }
 
-export function DetailPage({
-  itemId,
-  initialSeasonId,
-  allowDownload = false,
-  isAdmin = false,
-  onBack,
-  onSeasonChange,
-  onOpenItem,
-  onPlayItem,
-  onPlayTracks,
-  onEnqueueTrack,
-  onStateChanged,
-  onNotify,
+const panelLabels = {
+  overview: '概览', episodes: '剧集', tracks: '曲目', people: '演职员', media: '媒体信息', admin: '管理工具',
+} as const;
+type Panel = keyof typeof panelLabels;
+
+export function DetailPage(props: DetailPageProps) {
+  return <ItemDetailPage key={props.itemId} {...props} />;
+}
+
+function ItemDetailPage({
+  itemId, initialSeasonId, allowDownload = false, isAdmin = false, onBack, onSeasonChange,
+  onOpenItem, onPlayItem, onPlayTracks, onEnqueueTrack, onStateChanged, onNotify,
 }: DetailPageProps) {
   const queryCache = useQueryCache();
   const [selectedVersionId, setSelectedVersionId] = useState<number | null>(null);
-  const [selectedSeasonId, setSelectedSeasonId] = useState<number | null>(null);
+  const [chosenSeasonId, setChosenSeasonId] = useState<number>();
   const [busyAction, setBusyAction] = useState(false);
-  const [failedPosterSrc, setFailedPosterSrc] = useState('');
   const [showListPicker, setShowListPicker] = useState(false);
-
-  const initialSeasonIdRef = useRef<number | undefined>(initialSeasonId);
-  initialSeasonIdRef.current = initialSeasonId;
-
-  useEffect(() => {
-    setFailedPosterSrc('');
-    setSelectedVersionId(null);
-    setSelectedSeasonId(null);
-    setShowListPicker(false);
-  }, [itemId]);
+  const [activePanel, setActivePanel] = useState<Panel>(initialSeasonId ? 'episodes' : 'overview');
+  const [failedArtwork, setFailedArtwork] = useState<ReadonlySet<string>>(() => new Set());
 
   const itemQueryKey = ['item', itemId] as const;
-  const itemQuery = useQuery<DetailBundle>(
-    itemQueryKey,
+  const itemQuery = useQuery(itemQueryKey, (signal) => api.getItem(itemId, signal), { staleTimeMs: 30_000 });
+  const detail = itemQuery.data;
+  const kind = detail?.kind;
+  const seriesId = kind === 'series' ? itemId : kind === 'season' ? detail?.series_id : undefined;
+  const childrenQuery = useQuery(
+    kind === 'series' || kind === 'season' || kind === 'album' ? (['item', itemId, 'children'] as const) : null,
     async (signal) => {
-      const item = await api.getItem(itemId, signal);
-      let seasons: ItemSummary[] = [];
-      let fallbackEpisodes: ItemSummary[] = [];
-      let albumTracks: ItemSummary[] = [];
-      if (item.kind === 'series') {
-        const seasonResp = await api.getSeriesSeasons(item.id, signal);
-        const seasonList = seasonResp.items ?? [];
-        const onlySeasons = seasonList.filter((entry) => entry.kind === 'season');
-        if (onlySeasons.length > 0) {
-          seasons = onlySeasons;
-        } else {
-          fallbackEpisodes = seasonList.filter((entry) => entry.kind === 'episode');
-        }
-      } else if (item.kind === 'season' && item.series_id) {
-        const epResp = await api.getSeriesEpisodes(item.series_id, item.id, signal);
-        fallbackEpisodes = epResp.items ?? [];
-      } else if (item.kind === 'album') {
-        const trackResp = await api.getSeriesSeasons(item.id, signal);
-        albumTracks = (trackResp.items ?? []).filter((entry) => entry.kind === 'track');
+      if (kind === 'series') {
+        const [seasonList, episodeList] = await Promise.all([
+          api.getSeriesSeasons(itemId, signal),
+          api.getSeriesEpisodes(itemId, undefined, signal),
+        ]);
+        return {
+          seasons: seasonList.items.filter((entry) => entry.kind === 'season'),
+          episodes: episodeList.items.filter((entry) => entry.kind === 'episode'),
+          tracks: [],
+        };
       }
-      return { item, seasons, fallbackEpisodes, albumTracks };
+      if (kind === 'season' && seriesId) {
+        const result = await api.getSeriesEpisodes(seriesId, itemId, signal);
+        return { seasons: [], episodes: result.items.filter((entry) => entry.kind === 'episode'), tracks: [] };
+      }
+      if (kind === 'album') {
+        const result = await api.getSeriesSeasons(itemId, signal);
+        return { seasons: [], episodes: [], tracks: result.items.filter((entry) => entry.kind === 'track') };
+      }
+      return { seasons: [], episodes: [], tracks: [] };
     },
     { staleTimeMs: 30_000 },
   );
+  const allEpisodes = childrenQuery.data?.episodes ?? [];
+  const seasons = availableSeasons(childrenQuery.data?.seasons ?? [], allEpisodes);
+  const requestedSeasonId = chosenSeasonId ?? initialSeasonId;
+  const selectedSeasonId = seasons.find((season) => season.id === requestedSeasonId)?.id ?? seasons[0]?.id ?? null;
+  const episodes = selectedSeasonId === null ? allEpisodes : allEpisodes.filter((ep) => ep.parent_id === selectedSeasonId);
+  const nextEpisode = episodes.find((ep) => !ep.user_state.watched) ?? episodes[0];
+  const tracks = childrenQuery.data?.tracks ?? [];
 
-  const detail = itemQuery.data?.item ?? null;
-  const seasons = itemQuery.data?.seasons ?? [];
-  const albumTracks = itemQuery.data?.albumTracks ?? [];
-
-  useEffect(() => {
-    if (!detail) return;
-    setSelectedVersionId((prev) =>
-      prev && (detail.versions ?? []).some((v) => v.id === prev) ? prev : null,
-    );
-    if (detail.kind === 'series' && seasons.length > 0) {
-      const desiredSeason = initialSeasonIdRef.current;
-      setSelectedSeasonId((prev) => {
-        if (prev && seasons.some((s) => s.id === prev)) return prev;
-        if (desiredSeason && seasons.some((s) => s.id === desiredSeason)) return desiredSeason;
-        return seasons[0]!.id;
-      });
-    } else if (detail.kind !== 'series') {
-      setSelectedSeasonId(null);
-    }
-  }, [detail, seasons]);
-
-  const detailId = detail?.id;
-  const detailKind = detail?.kind;
-
-  const episodesQuery = useQuery(
-    detailId && detailKind === 'series' && selectedSeasonId
-      ? (['item', detailId, 'episodes', selectedSeasonId] as const)
-      : null,
-    (signal) => api.getSeriesEpisodes(detailId!, selectedSeasonId!, signal),
-    {
-      staleTimeMs: 30_000,
-      onError: (err) => onNotify(err.message || 'Failed to load episodes.'),
-    },
+  const episodeMediaId = activePanel === 'media' ? nextEpisode?.id : undefined;
+  const episodeMediaQuery = useQuery(
+    episodeMediaId ? (['item', episodeMediaId] as const) : null,
+    (signal) => api.getItem(episodeMediaId!, signal),
+    { staleTimeMs: 30_000 },
   );
 
-  const episodes =
-    detailKind === 'series' && selectedSeasonId
-      ? (episodesQuery.data?.items ?? [])
-      : (itemQuery.data?.fallbackEpisodes ?? []);
-  const episodesLoading = episodesQuery.isLoading;
-  const loading = itemQuery.isLoading;
-  const error = itemQuery.error?.message ?? '';
-
   function patchCachedDetail(updater: (prev: ItemDetail) => ItemDetail) {
-    queryCache.setQueryData<DetailBundle | undefined>(itemQueryKey, (prev) =>
-      prev ? { ...prev, item: updater(prev.item) } : prev,
-    );
+    queryCache.setQueryData<ItemDetail | undefined>(itemQueryKey, (prev) => prev ? updater(prev) : prev);
   }
 
   async function toggleWatched() {
     if (!detail || busyAction) return;
     setBusyAction(true);
     try {
-      const next = !detail.user_state.watched;
-      const updated = await api.setWatched(detail.id, next);
+      const updated = await api.setWatched(detail.id, !detail.user_state.watched);
       patchCachedDetail((prev) => ({
         ...prev,
         user_state: {
@@ -162,9 +112,9 @@ export function DetailPage({
         },
       }));
       onStateChanged();
-      onNotify(updated.watched ? 'Marked as watched.' : 'Marked as unwatched.');
+      onNotify(updated.watched ? '已标记为看过' : '已取消看过标记');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to update watched status.');
+      onNotify(err instanceof Error ? err.message : '无法更新观看状态。');
     } finally {
       setBusyAction(false);
     }
@@ -174,19 +124,12 @@ export function DetailPage({
     if (!detail || busyAction) return;
     setBusyAction(true);
     try {
-      const next = !detail.user_state.favorite;
-      const updated = await api.setFavorite(detail.id, next);
-      patchCachedDetail((prev) => ({
-        ...prev,
-        user_state: {
-          ...prev.user_state,
-          favorite: updated.favorite,
-        },
-      }));
+      const updated = await api.setFavorite(detail.id, !detail.user_state.favorite);
+      patchCachedDetail((prev) => ({ ...prev, user_state: { ...prev.user_state, favorite: updated.favorite } }));
       onStateChanged();
-      onNotify(updated.favorite ? 'Added to favorites.' : 'Removed from favorites.');
+      onNotify(updated.favorite ? '已收藏' : '已取消收藏');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to update favorite status.');
+      onNotify(err instanceof Error ? err.message : '无法更新收藏状态。');
     } finally {
       setBusyAction(false);
     }
@@ -196,169 +139,133 @@ export function DetailPage({
     if (!detail || busyAction) return;
     setBusyAction(true);
     try {
-      const res = await api.getItemDownloadUrl(
-        detail.id,
-        targetAssetId ? { asset_id: targetAssetId } : undefined,
-      );
-      const url = api.resolveMediaUrl(res.download_url);
+      const res = await api.getItemDownloadUrl(detail.id, targetAssetId ? { asset_id: targetAssetId } : undefined);
       const link = document.createElement('a');
-      link.href = url;
+      link.href = api.resolveMediaUrl(res.download_url);
       link.download = res.filename || detail.title;
       link.rel = 'noopener';
       document.body.appendChild(link);
       link.click();
       link.remove();
-      onNotify(`Downloading "${res.filename}"…`);
+      onNotify(`正在下载「${res.filename}」…`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to start download.');
+      onNotify(err instanceof Error ? err.message : '无法开始下载。');
     } finally {
       setBusyAction(false);
     }
   }
 
-  if (loading && !detail) {
+  const backButton = (
+    <button type="button" className="detail-back" onClick={onBack}>
+      <Icon name="back" size={17} /> 返回
+    </button>
+  );
+
+  if (!detail) {
     return (
-      <div className="page page--detail" aria-busy="true" aria-label="Loading details">
-        <div className="detail-nav">
-          <button type="button" className="btn btn--ghost" onClick={onBack}>
-            <Icon name="back" size={16} />
-            <span>Back</span>
-          </button>
-        </div>
-        <section className="detail-hero">
-          <div className="skeleton-block skeleton-detail-poster" />
-          <div className="detail-copy skeleton-detail-copy">
-            <div className="skeleton-block skeleton-line skeleton-line--short" />
-            <div className="skeleton-block skeleton-title" />
-            <div className="skeleton-actions">
-              <div className="skeleton-block skeleton-btn" />
-              <div className="skeleton-block skeleton-btn" />
-              <div className="skeleton-block skeleton-btn" />
-            </div>
-            <div className="skeleton-block skeleton-line" />
-            <div className="skeleton-block skeleton-line" />
-            <div className="skeleton-block skeleton-line skeleton-line--short" />
-          </div>
+      <div className="detail-stage">
+        <div className="detail-nav">{backButton}</div>
+        <section className="detail-state" role="status" aria-busy={itemQuery.isLoading}>
+          {itemQuery.isLoading ? <p>正在载入详情…</p> : (
+            <><h1>无法载入详情</h1><p>{itemQuery.error?.message || '该媒体不可用。'}</p>
+              <button type="button" className="btn btn--ghost" onClick={() => void itemQuery.refetch()}>重试</button></>
+          )}
         </section>
       </div>
     );
   }
 
-  if (error || !detail) {
-    return (
-      <section className="page-state">
-        <p className="alert alert--error" role="alert">
-          {error || 'Item not found.'}
-        </p>
-        <div className="page-state__actions">
-          <button
-            type="button"
-            className="btn btn--primary"
-            onClick={() => void itemQuery.refetch()}
-          >
-            Retry
-          </button>
-          <button type="button" className="btn btn--ghost" onClick={onBack}>
-            Back
-          </button>
-        </div>
-      </section>
-    );
-  }
-
   const isPlayable = isPlayableDetailKind(detail.kind);
-  const nextEpisodeToPlay =
-    detail.kind === 'series'
-      ? episodes.find((ep) => !ep.user_state?.watched) ?? episodes[0]
-      : undefined;
-  const rawPosterUrl = detail.artwork_urls?.poster || detail.poster_url || '';
-  const rawPosterSrc = rawPosterUrl ? api.resolveMediaUrl(rawPosterUrl) : '';
-  const posterSrc = rawPosterSrc && failedPosterSrc !== rawPosterSrc ? rawPosterSrc : '';
-  const rawBackdropUrl = detail.artwork_urls?.backdrop || detail.backdrop_url || '';
-  const backdropSrc = rawBackdropUrl ? api.resolveMediaUrl(rawBackdropUrl) : '';
   const versions = detail.versions ?? [];
-  const selectedVersion =
-    versions.find((v) => v.id === selectedVersionId) ?? defaultVersion(detail);
-  const asset: MediaAsset | undefined = selectedVersion?.assets?.[0];
-  const selectedAssetId = selectedVersionId === selectedVersion?.id ? asset?.id : undefined;
-  const people = (detail.entities ?? []).filter((e) => e.kind === 'person').slice(0, 12);
+  const explicitVersion = versions.find((version) => version.id === selectedVersionId);
+  const asset = explicitVersion ? playbackAsset(explicitVersion) : automaticPlaybackAsset(detail);
+  const adminAsset = asset ?? (explicitVersion ?? defaultVersion(detail))?.assets?.[0];
+  const people = (detail.entities ?? []).filter((entry) => entry.kind === 'person').slice(0, 12);
+  const showAdmin = Boolean(isAdmin && isPlayable && adminAsset);
+  const panels: Panel[] = ['overview'];
+  if (episodes.length) panels.push('episodes');
+  if (tracks.length) panels.push('tracks');
+  if (people.length) panels.push('people');
+  if (asset || nextEpisode) panels.push('media');
+  if (showAdmin) panels.push('admin');
+  const panel = panels.includes(activePanel) ? activePanel : 'overview';
+  const wideArtwork = detail.artwork_urls?.backdrop || detail.backdrop_url;
+  const posterArtwork = detail.artwork_urls?.poster || detail.poster_url;
+  const artwork = [
+    { url: panel === 'episodes' ? nextEpisode?.backdrop_url : undefined, isPoster: false },
+    { url: wideArtwork, isPoster: false },
+    { url: posterArtwork, isPoster: true },
+  ].find((candidate) => candidate.url && !failedArtwork.has(candidate.url));
+  const artworkUrl = artwork?.url;
 
   return (
-    <div className="page page--detail">
-      {backdropSrc && (
-        <div
-          className="detail-backdrop"
-          style={{ backgroundImage: `url("${backdropSrc}")` }}
-          aria-hidden="true"
-        />
+    <div className="detail-stage" data-panel={panel}>
+      {artworkUrl && (
+        <img key={artworkUrl} className={`detail-stage-art${artwork?.isPoster ? ' is-poster' : ''}`}
+          src={api.resolveMediaUrl(artworkUrl)} alt=""
+          onError={() => setFailedArtwork((previous) => new Set(previous).add(artworkUrl))} />
       )}
-
-      <div className="detail-nav">
-        <button type="button" className="btn btn--ghost" onClick={onBack}>
-          <Icon name="back" size={16} />
-          <span>Back</span>
-        </button>
+      <div className="detail-nav">{backButton}</div>
+      <nav className="detail-page-rail page-rail" aria-label="页面分页">
+        {panels.map((key) => (
+          <button key={key} type="button" aria-label={panelLabels[key]} aria-current={key === panel ? 'step' : undefined}
+            onClick={() => { setActivePanel(key); setShowListPicker(false); }}>
+            <span aria-hidden="true" /><em aria-hidden="true">{panelLabels[key]}</em>
+          </button>
+        ))}
+      </nav>
+      <div className="deck-panel" data-active="true" aria-label={panelLabels[panel]}>
+        {panel === 'overview' && (
+          <>
+            <DetailHeroSection detail={detail} canPlayItem={isPlayable && Boolean(asset)} versions={isPlayable ? versions : []}
+              selectedVersion={explicitVersion} onSelectVersionId={setSelectedVersionId} asset={asset} albumTracks={tracks}
+              seasonCount={seasons.length} nextEpisodeToPlay={nextEpisode} allowDownload={allowDownload}
+              episodesPending={childrenQuery.isLoading || Boolean(childrenQuery.error && !childrenQuery.data)}
+              busyAction={busyAction} onBusyChange={setBusyAction} showListPicker={showListPicker}
+              onToggleListPicker={() => setShowListPicker((show) => !show)} onCloseListPicker={() => setShowListPicker(false)}
+              onPlayItem={(id, restart) => {
+                if (id === detail.id && explicitVersion) onPlayItem(id, restart, undefined, explicitVersion.id);
+                else onPlayItem(id, restart);
+              }}
+              onPlayTracks={onPlayTracks} onEnqueueTrack={onEnqueueTrack}
+              onToggleWatched={() => void toggleWatched()} onToggleFavorite={() => void toggleFavorite()}
+              onDownloadAsset={(id) => void handleDownloadAsset(id)} onNotify={onNotify} />
+            {childrenQuery.isLoading && <p className="detail-child-status" role="status">{kind === 'album' ? '正在载入曲目…' : '正在载入剧集…'}</p>}
+            {childrenQuery.error && !childrenQuery.data && (
+              <div className="detail-child-status" role="status">
+                {kind === 'album' ? '无法载入曲目。' : '无法载入剧集。'}
+                <button type="button" className="btn btn--ghost" onClick={() => void childrenQuery.refetch()}>重试</button>
+              </div>
+            )}
+          </>
+        )}
+        {panel === 'episodes' && (
+          <DetailEpisodesSection title={detail.title} seasons={seasons} selectedSeasonId={selectedSeasonId}
+            onSelectSeason={(seasonId) => {
+              setChosenSeasonId(seasonId);
+              onSeasonChange?.(itemId, seasonId);
+            }}
+            episodes={episodes} nextEpisode={nextEpisode} onOpenItem={onOpenItem} onPlayItem={onPlayItem} />
+        )}
+        {panel === 'tracks' && (
+          <DetailTracksShelf tracks={tracks} onOpenItem={onOpenItem} onPlayItem={onPlayItem}
+            onPlayTracks={onPlayTracks} onEnqueueTrack={onEnqueueTrack} />
+        )}
+        {panel === 'people' && <DetailCreditsShelf people={people} />}
+        {panel === 'media' && (
+          <DetailMediaSection asset={nextEpisode
+            ? (episodeMediaQuery.data ? automaticPlaybackAsset(episodeMediaQuery.data) : undefined)
+            : asset}
+            episode={nextEpisode} loading={episodeMediaQuery.isLoading}
+            error={Boolean(episodeMediaQuery.error && !episodeMediaQuery.data)} onRetry={() => void episodeMediaQuery.refetch()} />
+        )}
+        {panel === 'admin' && showAdmin && adminAsset && (
+          <div className="detail-admin-panel">
+            <DetailAdminToolsSection key={`admin-tools-${detail.id}-${adminAsset.id}`} detail={detail} asset={adminAsset}
+              onDetailRefreshed={(next) => patchCachedDetail(() => next)} onStateChanged={onStateChanged} onNotify={onNotify} />
+          </div>
+        )}
       </div>
-
-      <DetailHeroSection
-        detail={detail}
-        isPlayable={isPlayable}
-        posterSrc={posterSrc}
-        rawPosterSrc={rawPosterSrc}
-        onPosterError={setFailedPosterSrc}
-        versions={versions}
-        selectedVersion={selectedVersionId ? selectedVersion : undefined}
-        onSelectVersionId={setSelectedVersionId}
-        asset={asset}
-        selectedAssetId={selectedAssetId}
-        albumTracks={albumTracks}
-        nextEpisodeToPlay={nextEpisodeToPlay}
-        allowDownload={allowDownload}
-        busyAction={busyAction}
-        onBusyChange={setBusyAction}
-        showListPicker={showListPicker}
-        onToggleListPicker={() => setShowListPicker((v) => !v)}
-        onCloseListPicker={() => setShowListPicker(false)}
-        onPlayItem={(id, restart, pinnedAsset) => {
-          if (id === detail.id && selectedVersionId) onPlayItem(id, restart, undefined, selectedVersionId);
-          else onPlayItem(id, restart, pinnedAsset);
-        }}
-        onPlayTracks={onPlayTracks}
-        onEnqueueTrack={onEnqueueTrack}
-        onToggleWatched={() => void toggleWatched()}
-        onToggleFavorite={() => void toggleFavorite()}
-        onDownloadAsset={(id) => void handleDownloadAsset(id)}
-        onNotify={onNotify}
-      />
-
-      <DetailShelvesSection
-        seasons={seasons}
-        selectedSeasonId={selectedSeasonId}
-        onSelectSeason={(seasonId) => {
-          setSelectedSeasonId(seasonId);
-          onSeasonChange?.(itemId, seasonId);
-        }}
-        episodes={episodes}
-        episodesLoading={episodesLoading}
-        albumTracks={albumTracks}
-        onOpenItem={onOpenItem}
-        onPlayItem={onPlayItem}
-        onPlayTracks={onPlayTracks}
-        onEnqueueTrack={onEnqueueTrack}
-      />
-
-      {isAdmin && isPlayable && asset && (
-        <DetailAdminToolsSection
-          key={`admin-tools-${detail.id}-${asset.id}`}
-          detail={detail}
-          asset={asset}
-          onDetailRefreshed={(next) => patchCachedDetail(() => next)}
-          onStateChanged={onStateChanged}
-          onNotify={onNotify}
-        />
-      )}
-
-      <DetailCreditsShelf people={people} />
     </div>
   );
 }

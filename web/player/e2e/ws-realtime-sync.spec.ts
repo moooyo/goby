@@ -59,13 +59,14 @@ async function signIn(page: Page, username: string, password: string): Promise<n
   const loginRespPromise = page.waitForResponse(
     (res) => res.url().includes('/api/v1/auth/login') && res.request().method() === 'POST',
   );
-  await page.getByPlaceholder('Enter username').fill(username);
-  await page.getByPlaceholder('Enter password').fill(password);
-  await page.getByRole('button', { name: /Sign In/i }).click();
+  await page.getByLabel('用户名', { exact: true }).fill(username);
+  await page.getByLabel('密码', { exact: true }).fill(password);
+  await page.getByRole('button', { name: '登录', exact: true }).click();
   const loginResp = await loginRespPromise;
   expect(loginResp.status()).toBe(200);
   const loginJson = (await loginResp.json()) as { session_id: number };
-  await expect(page.locator('.user-pill')).toHaveText(username);
+  await expect(page.getByRole('button', { name: '个人中心', exact: true }))
+    .toHaveAttribute('data-tip', `${username} · 个人中心`);
   return loginJson.session_id;
 }
 
@@ -119,29 +120,34 @@ test.describe('Dual-tab native /api/v1/events WebSocket real-time state sync E2E
 
       // 2. Open the same item detail page on both Tab A and Tab B.
       for (const tab of [tabA, tabB]) {
-        const card = tab.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first();
+        await tab.getByRole('button', { name: '搜索', exact: true }).click();
+        await tab.getByRole('searchbox', { name: '搜索媒体库' }).fill(EXPECTED_ITEM);
+        const card = tab.getByRole('button', { name: EXPECTED_ITEM, exact: true });
         await expect(card).toBeVisible({ timeout: 15_000 });
         await card.click();
-        await expect(tab.getByRole('heading', { name: EXPECTED_ITEM })).toBeVisible();
+        await expect(tab.getByRole('heading', { name: EXPECTED_ITEM, exact: true })).toBeVisible();
       }
 
-      // Normalize initial state on Tab A if needed.
-      const tabBFavBtn = tabB.locator('.detail-actions button', { hasText: /Favorite/i }).first();
-      const tabBWatchBtn = tabB.locator('.detail-actions button', { hasText: /Watched/i }).first();
-      await expect(tabBFavBtn).toContainText(/^Favorite$/);
-      await expect(tabBWatchBtn).toContainText(/^Mark Watched$/);
+      // The fixture starts neither favorited nor watched.
+      const favoriteButton = (tab: Page) => tab.locator('.detail-actions')
+        .getByRole('button', { name: '收藏', exact: true });
+      const watchedButton = (tab: Page) => tab.locator('.detail-actions')
+        .getByRole('button', { name: '看过', exact: true });
+      const tabBFavBtn = favoriteButton(tabB);
+      const tabBWatchBtn = watchedButton(tabB);
+      await expect(tabBFavBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(tabBWatchBtn).toHaveAttribute('aria-pressed', 'false');
 
       // 3. Toggle Favorite & Watched on Tab A -> Tab B updates live via WebSocket WITHOUT reload.
-      const tabAFavBtn = tabA.locator('.detail-actions button', { hasText: /Favorite/i }).first();
-      const tabAWatchBtn = tabA.locator('.detail-actions button', { hasText: /Watched/i }).first();
+      const tabAFavBtn = favoriteButton(tabA);
+      const tabAWatchBtn = watchedButton(tabA);
       await tabAFavBtn.click();
-      await expect(tabAFavBtn).toContainText(/^Favorited$/);
-
-      await expect(tabBFavBtn).toContainText(/^Favorited$/, { timeout: 10_000 });
+      await expect(tabAFavBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(tabBFavBtn).toHaveAttribute('aria-pressed', 'true', { timeout: 10_000 });
 
       await tabAWatchBtn.click();
-      await expect(tabAWatchBtn).toContainText(/^Watched$/);
-      await expect(tabBWatchBtn).toContainText(/^Watched$/, { timeout: 10_000 });
+      await expect(tabAWatchBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(tabBWatchBtn).toHaveAttribute('aria-pressed', 'true', { timeout: 10_000 });
 
       expect(
         recB.frames.some(
@@ -151,9 +157,9 @@ test.describe('Dual-tab native /api/v1/events WebSocket real-time state sync E2E
 
       // Reverse direction: unmark on Tab B -> Tab A updates live without reload.
       await tabBFavBtn.click();
-      await expect(tabAFavBtn).toContainText(/^Favorite$/, { timeout: 10_000 });
+      await expect(tabAFavBtn).toHaveAttribute('aria-pressed', 'false', { timeout: 10_000 });
       await tabBWatchBtn.click();
-      await expect(tabAWatchBtn).toContainText(/^Mark Watched$/, { timeout: 10_000 });
+      await expect(tabAWatchBtn).toHaveAttribute('aria-pressed', 'false', { timeout: 10_000 });
 
       let catalogSyncVerified = false;
       let revocationVerified = false;
@@ -180,13 +186,11 @@ test.describe('Dual-tab native /api/v1/events WebSocket real-time state sync E2E
           expect(createRes.status).toBe(201);
           const createdLib = (await createRes.json()) as { id: number };
 
-          // Tab B is on DetailPage (not HomePage): catalog_changed must refresh topnav views live.
-          await expect(tabB.locator('.topnav__link', { hasText: liveLibName })).toBeVisible({
-            timeout: 10_000,
-          });
-          await expect(tabA.locator('.topnav__link', { hasText: liveLibName })).toBeVisible({
-            timeout: 10_000,
-          });
+          // The tabs stay on DetailPage: catalog_changed must refresh the main navigation live.
+          const liveLibrary = (tab: Page) => tab.getByRole('navigation', { name: '主导航' })
+            .getByRole('button', { name: liveLibName, exact: true });
+          await expect(liveLibrary(tabB)).toBeVisible({ timeout: 10_000 });
+          await expect(liveLibrary(tabA)).toBeVisible({ timeout: 10_000 });
 
           const delRes = await fetch(`${API_URL}/admin/v1/libraries/${createdLib.id}`, {
             method: 'DELETE',
@@ -194,12 +198,8 @@ test.describe('Dual-tab native /api/v1/events WebSocket real-time state sync E2E
           });
           expect(delRes.status).toBe(204);
 
-          await expect(tabB.locator('.topnav__link', { hasText: liveLibName })).toBeHidden({
-            timeout: 10_000,
-          });
-          await expect(tabA.locator('.topnav__link', { hasText: liveLibName })).toBeHidden({
-            timeout: 10_000,
-          });
+          await expect(liveLibrary(tabB)).toBeHidden({ timeout: 10_000 });
+          await expect(liveLibrary(tabA)).toBeHidden({ timeout: 10_000 });
           expect(
             recB.frames.some(
               (f) =>
@@ -220,7 +220,7 @@ test.describe('Dual-tab native /api/v1/events WebSocket real-time state sync E2E
         });
         expect(revRes.status).toBe(204);
 
-        await expect(tabB.getByRole('button', { name: /Sign In/i })).toBeVisible({
+        await expect(tabB.getByRole('button', { name: '登录', exact: true })).toBeVisible({
           timeout: 10_000,
         });
         await expect(tabB.locator('.toast')).toContainText(/signed out/i);
@@ -229,11 +229,12 @@ test.describe('Dual-tab native /api/v1/events WebSocket real-time state sync E2E
         ).toBe(true);
 
         // Verify Tab A is still signed in and responsive.
-        await expect(tabA.locator('.user-pill')).toHaveText(USERNAME);
+        await expect(tabA.getByRole('button', { name: '个人中心', exact: true }))
+          .toHaveAttribute('data-tip', `${USERNAME} · 个人中心`);
         await tabAFavBtn.click();
-        await expect(tabAFavBtn).toContainText(/^Favorited$/, { timeout: 10_000 });
+        await expect(tabAFavBtn).toHaveAttribute('aria-pressed', 'true', { timeout: 10_000 });
         await tabAFavBtn.click();
-        await expect(tabAFavBtn).toContainText(/^Favorite$/, { timeout: 10_000 });
+        await expect(tabAFavBtn).toHaveAttribute('aria-pressed', 'false', { timeout: 10_000 });
         revocationVerified = true;
       }
 

@@ -12,14 +12,24 @@ async function signIn(page: Page, username: string, password: string): Promise<s
   const loginRespPromise = page.waitForResponse(
     (res) => res.url().includes('/api/v1/auth/login') && res.request().method() === 'POST',
   );
-  await page.getByPlaceholder('Enter username').fill(username);
-  await page.getByPlaceholder('Enter password').fill(password);
-  await page.getByRole('button', { name: /Sign In/i }).click();
+  await page.getByLabel('用户名', { exact: true }).fill(username);
+  await page.getByLabel('密码', { exact: true }).fill(password);
+  await page.getByRole('button', { name: '登录', exact: true }).click();
   const resp = await loginRespPromise;
   expect(resp.status()).toBe(200);
   const body = (await resp.json()) as { access_token: string };
-  await expect(page.locator('.user-pill')).toHaveText(username);
+  await expect(page.getByRole('button', { name: '个人中心', exact: true }))
+    .toHaveAttribute('data-tip', `${username} · 个人中心`);
   return body.access_token;
+}
+
+async function openItem(page: Page) {
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await page.getByRole('searchbox', { name: '搜索媒体库' }).fill(EXPECTED_ITEM);
+  const card = page.getByRole('button', { name: EXPECTED_ITEM, exact: true });
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await card.click();
+  await expect(page.getByRole('heading', { name: EXPECTED_ITEM, exact: true })).toBeVisible();
 }
 
 test.describe('Settings, Subtitle Sync, Authorized Download & Admin-Only Curation E2E', () => {
@@ -51,44 +61,46 @@ test.describe('Settings, Subtitle Sync, Authorized Download & Admin-Only Curatio
       await secondPage.waitForTimeout(400);
 
       // 2. Open Settings page on Alice Tab 1, save preferences, reload, and confirm persistence.
-      await adminPage.locator('.user-pill').click();
-      await expect(adminPage.getByRole('heading', { name: /Account & Playback Settings/i })).toBeVisible();
+      await adminPage.getByRole('button', { name: '个人中心', exact: true }).click();
+      await expect(adminPage.getByRole('heading', { name: ADMIN_USER, level: 1, exact: true })).toBeVisible();
+      await expect(adminPage.getByRole('heading', { name: '播放', exact: true })).toBeVisible();
 
-      await adminPage.getByLabel('Parallel video buffering').selectOption('3');
-      await adminPage.getByLabel('Preferred Subtitle Language').selectOption('zho');
-      await adminPage.getByLabel('Automatically skip Intro markers').check();
-      await adminPage.getByRole('button', { name: /Save Preferences/i }).click();
-      await expect(adminPage.locator('.toast')).toContainText(/Preferences saved/i);
+      const parallelBuffering = adminPage.getByRole('combobox', { name: '并行视频缓冲', exact: true });
+      const defaultSubtitle = adminPage.getByRole('combobox', { name: '默认字幕', exact: true });
+      const autoSkipIntro = adminPage.getByRole('switch', { name: '自动跳过片头', exact: true });
+      const savePreferences = adminPage.getByRole('button', { name: '保存偏好', exact: true });
+      await parallelBuffering.selectOption('3');
+      await defaultSubtitle.selectOption('zho');
+      if (!(await autoSkipIntro.isChecked())) await autoSkipIntro.click();
+      await savePreferences.click();
+      await expect(adminPage.locator('.toast')).toHaveText('已保存偏好。');
 
-      await adminPage.reload({ waitUntil: 'networkidle' });
-      await expect(adminPage.getByLabel('Parallel video buffering')).toHaveValue('3');
-      await expect(adminPage.getByLabel('Preferred Subtitle Language')).toHaveValue('zho');
-      await expect(adminPage.getByLabel('Automatically skip Intro markers')).toBeChecked();
+      await adminPage.reload();
+      await expect(parallelBuffering).toHaveValue('3');
+      await expect(defaultSubtitle).toHaveValue('zho');
+      await expect(autoSkipIntro).toBeChecked();
 
-      // 3. Kick the second device from Active Devices & Sessions -> Tab 2 signs out immediately via WS!
-      const signOutDeviceBtn = adminPage
-        .locator('.session-item button', { hasText: /Sign Out Device/i })
-        .first();
+      // 3. Kick the second device from the active devices list and verify it signs out via WebSocket.
+      await expect(adminPage.getByRole('heading', { name: '已登录设备', exact: true })).toBeVisible();
+      const signOutDeviceBtn = adminPage.getByRole('button', { name: '退出此设备', exact: true }).first();
       await expect(signOutDeviceBtn).toBeVisible({ timeout: 10_000 });
       await signOutDeviceBtn.click();
-      await expect(adminPage.locator('.toast')).toContainText(/Device signed out/i);
+      await expect(adminPage.locator('.toast')).toHaveText('已让该设备退出登录。');
 
-      await expect(secondPage.getByRole('button', { name: /Sign In/i })).toBeVisible({
+      await expect(secondPage.getByRole('button', { name: '登录', exact: true })).toBeVisible({
         timeout: 10_000,
       });
 
       // Reset auto-skip intro off before playback test so we stay in full manual control.
-      await adminPage.getByLabel('Automatically skip Intro markers').uncheck();
-      await adminPage.getByRole('button', { name: /Save Preferences/i }).click();
-      await expect(adminPage.locator('.toast')).toContainText(/Preferences saved/i);
+      await autoSkipIntro.click();
+      await expect(autoSkipIntro).not.toBeChecked();
+      await savePreferences.click();
+      await expect(adminPage.locator('.toast')).toHaveText('已保存偏好。');
 
       // 4. Open CurateDemo detail page as Admin: test Admin-only manual marker + external .vtt upload + Download.
-      await adminPage.locator('.brand-btn').click();
-      const card = adminPage.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first();
-      await expect(card).toBeVisible({ timeout: 15_000 });
-      await card.click();
-      await expect(adminPage.getByRole('heading', { name: EXPECTED_ITEM })).toBeVisible();
-
+      await openItem(adminPage);
+      const adminDetailPanels = adminPage.getByRole('navigation', { name: '页面分页' });
+      await adminDetailPanels.getByRole('button', { name: '管理工具', exact: true }).click();
       const adminTools = adminPage.getByTestId('admin-media-tools');
       await expect(adminTools).toBeVisible();
 
@@ -119,10 +131,13 @@ test.describe('Settings, Subtitle Sync, Authorized Download & Admin-Only Curatio
       await adminTools.getByLabel('Set as default subtitle track').check();
       await adminTools.getByRole('button', { name: /Upload Subtitle/i }).click();
       await expect(adminPage.locator('.toast')).toContainText(/External subtitle uploaded/i);
-      await expect(adminPage.locator('.tech-specs')).toContainText(/ZHO VTT/i);
+      await adminDetailPanels.getByRole('button', { name: '媒体信息', exact: true }).click();
+      await expect(adminPage.getByRole('heading', { name: '媒体信息', exact: true })).toBeVisible();
+      await expect(adminPage.getByText('Chinese Uploaded · VTT', { exact: true })).toBeVisible();
+      await adminDetailPanels.getByRole('button', { name: '概览', exact: true }).click();
 
       // 5. Authorized original file download (allow_download=true for admin Alice).
-      const downloadBtn = adminPage.locator('.detail-actions button', { hasText: /^Download/i });
+      const downloadBtn = adminPage.getByRole('button', { name: /^下载原文件/ });
       await expect(downloadBtn).toBeVisible();
       const [download] = await Promise.all([
         adminPage.waitForEvent('download'),
@@ -141,13 +156,10 @@ test.describe('Settings, Subtitle Sync, Authorized Download & Admin-Only Curatio
       // 6. Standard user Bob (role=user, allow_download=false) sees NO Admin Tools and NO Download button,
       // and direct calls to admin curation / download APIs return 403 Forbidden!
       const bobToken = await signIn(bobPage, STANDARD_USER, STANDARD_PASS);
-      const bobCard = bobPage.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first();
-      await expect(bobCard).toBeVisible({ timeout: 15_000 });
-      await bobCard.click();
-      await expect(bobPage.getByRole('heading', { name: EXPECTED_ITEM })).toBeVisible();
-
+      await openItem(bobPage);
+      await expect(bobPage.getByRole('button', { name: '管理工具', exact: true })).toHaveCount(0);
       await expect(bobPage.getByTestId('admin-media-tools')).toHaveCount(0);
-      await expect(bobPage.locator('.detail-actions button', { hasText: /^Download/i })).toHaveCount(0);
+      await expect(bobPage.getByRole('button', { name: /^下载原文件/ })).toHaveCount(0);
 
       const itemIdMatch = bobPage.url().match(/#\/item\/(\d+)/);
       expect(itemIdMatch).toBeTruthy();
@@ -181,32 +193,32 @@ test.describe('Settings, Subtitle Sync, Authorized Download & Admin-Only Curatio
         }
       });
 
-      await adminPage.locator('.detail-actions button.btn--primary').click();
+      await adminPage.getByRole('button', { name: /^(继续)?播放$/ }).click();
       await adminPage.waitForFunction(
         () => {
           const v = document.querySelector('video');
           return Boolean(v && v.readyState >= 1 && !v.error);
         },
+        undefined,
         { timeout: 15_000 },
       );
 
-      const syncTrigger = adminPage.locator('button.subtitle-tune-trigger');
+      const syncTrigger = adminPage.getByRole('button', { name: 'Subtitle timing and style', exact: true });
       await expect(syncTrigger).toBeVisible({ timeout: 10_000 });
       await syncTrigger.click();
 
-      const popover = adminPage.locator('.subtitle-tune-popover');
+      const popover = adminPage.getByRole('dialog', { name: 'Subtitle timing and style controls', exact: true });
       await expect(popover).toBeVisible();
-      await popover.getByRole('button', { name: '+500ms' }).click();
+      await popover.getByRole('button', { name: '+500ms', exact: true }).click();
       await expect(syncTrigger).toHaveText('+500ms');
 
-      // Blur button so keyboard shortcut ']' nudges timing by +100ms -> +600ms.
-      await adminPage.locator('.player-viewport').click();
+      // The ']' hotkey nudges timing by +100ms without dismissing the popover.
       await adminPage.keyboard.press(']');
       await expect(syncTrigger).toHaveText('+600ms');
 
       // Reset to 0ms.
       await popover.getByRole('button', { name: '0ms', exact: true }).click();
-      await expect(syncTrigger).toHaveText('Sync');
+      await expect(syncTrigger).toHaveText('同步');
 
       expect(sessionPostCount).toBe(1);
       expect(pageErrors).toEqual([]);

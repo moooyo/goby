@@ -16,7 +16,7 @@ export function resolvePlayerRealtimeInvalidationKeys(
     if (currentPage === 'play') {
       return [];
     }
-    const keys: QueryKey[] = ['home'];
+    const keys: QueryKey[] = currentPage === 'favorites' ? ['home', ['library', 'favorites']] : ['home'];
     const ids = collectPositiveIds(event.item_id, event.item_ids);
     if (ids.length > 0 && ids.length <= 20) {
       for (const id of ids) {
@@ -46,7 +46,7 @@ export function resolvePlayerRealtimeInvalidationKeys(
     if (!hasLib && ids.length === 0) {
       return FALLBACK_CATALOG_KEYS;
     }
-    const keys: QueryKey[] = ['home'];
+    const keys: QueryKey[] = currentPage === 'favorites' ? ['home', ['library', 'favorites']] : ['home'];
     if (hasLib) {
       keys.push(['library', event.library_id!]);
     }

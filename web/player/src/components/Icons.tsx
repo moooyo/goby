@@ -6,6 +6,8 @@ export type IconName =
   | 'restart'
   | 'home'
   | 'library'
+  | 'movie'
+  | 'series'
   | 'search'
   | 'back'
   | 'heart'
@@ -85,6 +87,20 @@ export function Icon({ name, size = 18 }: IconProps) {
           <rect x="14" y="4" width="7" height="7" rx="1.5" />
           <rect x="3" y="14" width="7" height="7" rx="1.5" />
           <rect x="14" y="14" width="7" height="7" rx="1.5" />
+        </svg>
+      );
+    case 'movie':
+      return (
+        <svg {...common}>
+          <rect x="3" y="7" width="18" height="14" rx="2" />
+          <path d="M3 11h18M3 7l16.5-4M7 6l3 5m3-6.5 3 6.5" />
+        </svg>
+      );
+    case 'series':
+      return (
+        <svg {...common}>
+          <rect x="3" y="8" width="18" height="13" rx="2" />
+          <path d="m8 3 4 5 4-5" />
         </svg>
       );
     case 'search':

@@ -1,186 +1,186 @@
+import { useState } from 'react';
 import { Icon } from '../../components/Icons';
-import type { EntityCredit, ItemSummary } from '../../lib/api.ts';
-import {
-  formatDurationMs,
-  formatEpisodeCode,
-  formatRemainingMs,
-  progressPercent,
-} from '../../lib/format.ts';
+import { api, type EntityCredit, type ItemSummary, type MediaAsset, type MediaStream } from '../../lib/api.ts';
+import { formatBitrateBps, formatDurationMs, formatEpisodeCode, progressPercent } from '../../lib/format.ts';
+import { formatFileSize } from '../../lib/preferences.ts';
+import { DetailPlayDisc } from './DetailHeroSection.tsx';
 
-export interface DetailShelvesSectionProps {
+interface DetailEpisodesSectionProps {
+  title: string;
   seasons: ItemSummary[];
   selectedSeasonId: number | null;
   onSelectSeason: (seasonId: number) => void;
   episodes: ItemSummary[];
-  episodesLoading: boolean;
-  albumTracks: ItemSummary[];
+  nextEpisode: ItemSummary | undefined;
   onOpenItem: (item: ItemSummary) => void;
-  onPlayItem: (itemId: number, restart?: boolean, assetId?: number) => void;
-  onPlayTracks?: (tracks: readonly ItemSummary[], startIndex?: number) => void;
-  onEnqueueTrack?: (track: ItemSummary) => void;
+  onPlayItem: (itemId: number, restart?: boolean) => void;
 }
 
-export function DetailShelvesSection({
-  seasons,
-  selectedSeasonId,
-  onSelectSeason,
-  episodes,
-  episodesLoading,
-  albumTracks,
-  onOpenItem,
-  onPlayItem,
-  onPlayTracks,
-  onEnqueueTrack,
-}: DetailShelvesSectionProps) {
+export function DetailEpisodesSection({
+  title, seasons, selectedSeasonId, onSelectSeason, episodes, nextEpisode, onOpenItem, onPlayItem,
+}: DetailEpisodesSectionProps) {
   return (
-    <>
-      {seasons.length > 0 && (
-        <section className="shelf">
-          <div className="shelf__header">
-            <h2>Seasons</h2>
-          </div>
-          <div className="season-tabs" role="tablist">
+    <section className="detail-episodes-page">
+      <div className="detail-play-slot">
+        {nextEpisode && (
+          <DetailPlayDisc
+            label={`${nextEpisode.user_state.position_ms > 0 ? '继续播放' : '播放'} ${formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num) || nextEpisode.title}`}
+            progress={nextEpisode.user_state.position_ms > 0 ? progressPercent(nextEpisode) : 0}
+            onPlay={() => onPlayItem(nextEpisode.id, false)}
+          />
+        )}
+      </div>
+      <div className="detail-episodes-content">
+        <p className="detail-kicker">{title}</p>
+        <div className="detail-secondary-heading">
+          <h2>剧集</h2>
+          <span>{episodes.length} 集</span>
+        </div>
+        {seasons.length > 0 && (
+          <div className="season-tabs" role="group" aria-label="选择季">
             {seasons.map((season) => (
-              <button
-                key={season.id}
-                type="button"
-                role="tab"
-                aria-selected={selectedSeasonId === season.id}
-                className={`season-tab ${selectedSeasonId === season.id ? 'is-active' : ''}`}
-                onClick={() => onSelectSeason(season.id)}
-              >
-                <span>{season.title || `Season ${season.group_num ?? ''}`}</span>
-                {(season.user_state?.unplayed_count ?? 0) > 0 && (
-                  <small>{season.user_state.unplayed_count}</small>
-                )}
+              <button key={season.id} type="button" className={`season-tab${selectedSeasonId === season.id ? ' is-active' : ''}`}
+                aria-pressed={selectedSeasonId === season.id} onClick={() => onSelectSeason(season.id)}>
+                {season.title || `第 ${season.group_num ?? ''} 季`}
               </button>
             ))}
           </div>
-        </section>
-      )}
-
-      {(episodes.length > 0 || episodesLoading) && (
-        <section className="shelf">
-          <div className="shelf__header">
-            <h2>Episodes</h2>
-          </div>
-          {episodesLoading ? (
-            <p className="muted">Loading episodes…</p>
-          ) : (
-            <div className="episode-list">
-              {episodes.map((ep) => {
-                const epPct = progressPercent(ep);
-                const code = formatEpisodeCode(ep.group_num, ep.item_num);
-                return (
-                  <div key={ep.id} className="episode-row">
-                    <button
-                      type="button"
-                      className="episode-row__play"
-                      aria-label={`Play ${ep.title}`}
-                      onClick={() => onPlayItem(ep.id, false)}
-                    >
-                      <Icon name="play" size={16} />
-                    </button>
-                    <button
-                      type="button"
-                      className="episode-row__main"
-                      onClick={() => onOpenItem(ep)}
-                    >
-                      <div className="episode-row__top">
-                        {code && <span className="episode-row__code">{code}</span>}
-                        <strong>{ep.title}</strong>
-                        {ep.user_state?.watched && (
-                          <span className="badge badge--watched" title="Watched">
-                            <Icon name="check" size={12} />
-                          </span>
-                        )}
-                      </div>
-                      <div className="episode-row__bottom">
-                        {ep.duration_ms ? <span>{formatDurationMs(ep.duration_ms)}</span> : null}
-                        {epPct > 0 && epPct < 100 && (
-                          <span>{formatRemainingMs(ep.user_state.position_ms, ep.duration_ms)}</span>
-                        )}
-                      </div>
-                      {epPct > 0 && (
-                        <div className="episode-row__bar">
-                          <span style={{ width: `${epPct}%` }} />
-                        </div>
-                      )}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
-
-      {albumTracks.length > 0 && (
-        <section className="shelf">
-          <div className="shelf__header">
-            <h2>Tracks</h2>
-          </div>
-          <div className="episode-list">
-            {albumTracks.map((track, idx) => (
-              <div key={track.id} className="episode-row">
-                <button
-                  type="button"
-                  className="episode-row__play"
-                  aria-label={`Play ${track.title}`}
-                  onClick={() =>
-                    onPlayTracks ? onPlayTracks(albumTracks, idx) : onPlayItem(track.id, false)
-                  }
-                >
-                  <Icon name="play" size={16} />
+        )}
+        <div className="detail-episode-rail" aria-label="剧集列表">
+          {episodes.map((episode, index) => {
+            const progress = progressPercent(episode);
+            return (
+              <article key={episode.id} className={`detail-episode-card${episode.id === nextEpisode?.id ? ' is-current' : ''}`}>
+                <button type="button" className="detail-episode-picture" aria-label={`播放 ${episode.title}`}
+                  onClick={() => onPlayItem(episode.id, false)}>
+                  <EpisodeArtwork episode={episode} />
+                  <span className="detail-episode-number" aria-hidden="true">{String(episode.item_num ?? index + 1).padStart(2, '0')}</span>
+                  <span className="detail-episode-play" aria-hidden="true"><Icon name="play" size={18} /></span>
+                  {progress > 0 && progress < 100 && <span className="detail-card-progress" style={{ width: `${progress}%` }} />}
                 </button>
-                <button
-                  type="button"
-                  className="episode-row__main"
-                  onClick={() => onOpenItem(track)}
-                >
-                  <div className="episode-row__top">
-                    <span className="episode-row__code">
-                      {String(track.item_num ?? idx + 1).padStart(2, '0')}
-                    </span>
-                    <strong>{track.title}</strong>
-                  </div>
-                  <div className="episode-row__bottom">
-                    {track.duration_ms ? <span>{formatDurationMs(track.duration_ms)}</span> : null}
-                  </div>
+                <button type="button" className="detail-episode-title" aria-label={`查看 ${episode.title}`} onClick={() => onOpenItem(episode)}>
+                  {episode.title}
                 </button>
-                {onEnqueueTrack && (
-                  <button
-                    type="button"
-                    className="btn btn--ghost"
-                    onClick={() => onEnqueueTrack(track)}
-                  >
-                    + Queue
-                  </button>
-                )}
-              </div>
-            ))}
+                <div className="detail-episode-status">
+                  {!!episode.duration_ms && <span>{formatDurationMs(episode.duration_ms)}</span>}
+                  {episode.user_state.watched ? <span>已看</span> : progress > 0 && <span>已看 {Math.round(progress)}%</span>}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function EpisodeArtwork({ episode }: { episode: ItemSummary }) {
+  const [failedSrc, setFailedSrc] = useState('');
+  const url = episode.backdrop_url || episode.poster_url;
+  const src = url ? api.resolveMediaUrl(url) : '';
+  return src && src !== failedSrc ? (
+    <img src={src} alt="" loading="lazy" onError={() => setFailedSrc(src)} />
+  ) : null;
+}
+
+export function DetailTracksShelf({
+  tracks, onOpenItem, onPlayItem, onPlayTracks, onEnqueueTrack,
+}: {
+  tracks: ItemSummary[];
+  onOpenItem: (item: ItemSummary) => void;
+  onPlayItem: (itemId: number, restart?: boolean) => void;
+  onPlayTracks?: (tracks: readonly ItemSummary[], startIndex?: number) => void;
+  onEnqueueTrack?: (track: ItemSummary) => void;
+}) {
+  if (tracks.length === 0) return null;
+  return (
+    <section className="shelf detail-track-shelf">
+      <div className="shelf__header"><h2>曲目</h2></div>
+      <div className="episode-list">
+        {tracks.map((track, idx) => (
+          <div key={track.id} className="episode-row">
+            <button type="button" className="episode-row__play" aria-label={`播放 ${track.title}`}
+              onClick={() => onPlayTracks ? onPlayTracks(tracks, idx) : onPlayItem(track.id, false)}>
+              <Icon name="play" size={16} />
+            </button>
+            <button type="button" className="episode-row__main" onClick={() => onOpenItem(track)}>
+              <span className="episode-row__top">
+                <span className="episode-row__code">{String(track.item_num ?? idx + 1).padStart(2, '0')}</span>
+                <strong>{track.title}</strong>
+              </span>
+              {!!track.duration_ms && <span className="episode-row__bottom">{formatDurationMs(track.duration_ms)}</span>}
+            </button>
+            {onEnqueueTrack && <button type="button" className="btn btn--ghost" onClick={() => onEnqueueTrack(track)}>加入队列</button>}
           </div>
-        </section>
-      )}
-    </>
+        ))}
+      </div>
+    </section>
   );
 }
 
 export function DetailCreditsShelf({ people }: { people: EntityCredit[] }) {
-  if (people.length === 0) return null;
   return (
-    <section className="shelf">
-      <div className="shelf__header">
-        <h2>Cast &amp; Crew</h2>
-      </div>
-      <div className="credits-grid">
+    <section className="detail-secondary-content">
+      <div className="detail-secondary-heading"><h2>演职员</h2></div>
+      <div className="detail-cast-rail">
         {people.map((person) => (
-          <div key={`${person.entity_id}-${person.sort_order}`} className="credit-card">
+          <article key={`${person.entity_id}-${person.sort_order}`} className="detail-person">
+            <div className="detail-person-avatar" aria-hidden="true">
+              {Array.from(person.name)[0]}
+              {person.image_url && <img src={api.resolveMediaUrl(person.image_url)} alt="" loading="lazy" onError={(event) => { event.currentTarget.hidden = true; }} />}
+            </div>
             <strong>{person.name}</strong>
-            <span>{person.character_name || person.role || 'Contributor'}</span>
-          </div>
+            {(person.character_name || person.role) && <span>{person.character_name || person.role}</span>}
+          </article>
         ))}
       </div>
+    </section>
+  );
+}
+
+function describeVideo(stream: MediaStream) {
+  return [
+    stream.codec.toUpperCase(),
+    stream.width && stream.height ? `${stream.width}×${stream.height}` : '',
+    stream.bit_depth ? `${stream.bit_depth}-bit` : '',
+    stream.dv_profile ? `Dolby Vision P${stream.dv_profile}`
+      : stream.color_transfer === 'smpte2084' ? 'HDR (PQ)'
+      : stream.color_transfer === 'arib-std-b67' ? 'HDR (HLG)' : '',
+  ].filter(Boolean).join(' · ');
+}
+
+export function DetailMediaSection({ asset, episode, loading, error, onRetry }: {
+  asset: MediaAsset | undefined;
+  episode?: ItemSummary;
+  loading?: boolean;
+  error?: boolean;
+  onRetry: () => void;
+}) {
+  const video = asset?.streams?.find((stream) => stream.kind === 'video');
+  const audio = asset?.streams?.filter((stream) => stream.kind === 'audio') ?? [];
+  const subtitles = asset?.streams?.filter((stream) => stream.kind === 'subtitle') ?? [];
+  return (
+    <section className="detail-secondary-content">
+      <div className="detail-secondary-heading">
+        <h2>媒体信息</h2>
+        {episode && <span>{[formatEpisodeCode(episode.group_num, episode.item_num), episode.title].filter(Boolean).join(' · ')}</span>}
+      </div>
+      {loading ? <p className="muted" role="status">正在载入媒体信息…</p>
+        : error ? <div role="status">无法载入媒体信息。 <button type="button" className="btn btn--ghost" onClick={onRetry}>重试</button></div>
+        : !asset ? <p className="detail-unavailable">暂无可用的媒体信息</p> : (
+          <dl className="detail-media-specs">
+            {asset.container && <div><dt>封装格式</dt><dd>{asset.container.toUpperCase()}</dd></div>}
+            {video && <div><dt>视频</dt><dd>{describeVideo(video)}</dd></div>}
+            {asset.bitrate_bps > 0 && <div><dt>码率</dt><dd>{formatBitrateBps(asset.bitrate_bps)}</dd></div>}
+            {asset.file_size > 0 && <div><dt>大小</dt><dd>{formatFileSize(asset.file_size)}</dd></div>}
+            {audio.length > 0 && <div><dt>音轨</dt><dd>{audio.map((stream) => (
+              <span key={stream.stream_index}>{[stream.title || stream.language?.toUpperCase(), stream.codec.toUpperCase(), stream.channels ? `${stream.channels}ch` : ''].filter(Boolean).join(' · ')}</span>
+            ))}</dd></div>}
+            {subtitles.length > 0 && <div><dt>字幕</dt><dd>{subtitles.map((stream) => (
+              <span key={stream.stream_index}>{[stream.title || stream.language?.toUpperCase(), stream.codec.toUpperCase()].filter(Boolean).join(' · ')}</span>
+            ))}</dd></div>}
+          </dl>
+        )}
     </section>
   );
 }

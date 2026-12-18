@@ -51,11 +51,13 @@ export function DanmakuControls({
       <button
         type="button"
         ref={trigger}
-        className={`btn btn--ghost${enabled ? ' is-active' : ''}`}
+        className={`player-pill${enabled ? ' is-active' : ''}`}
+        aria-label="Danmaku"
+        title="弹幕"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         onClick={() => onOpen(!open)}
-      >Danmaku</button>
+      >弹幕</button>
       {open && (
         <section id={panelId} className="danmaku-panel" aria-label="Danmaku settings">
           <div className="danmaku-panel__row">

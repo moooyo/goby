@@ -7,7 +7,7 @@ const EXPECTED_LIBRARY = process.env.GOBY_E2E_LIBRARY || 'Movies';
 const EXPECTED_ITEM = process.env.GOBY_E2E_ITEM || 'Cosmos Demo';
 
 test.describe('Goby Player clean-room native SPA', () => {
-  test('authenticates via /api/v1, renders scanned library & item, plays /media/v1 CMAF stream, with zero /emby/ or /admin/v1 calls', async ({
+  test('authenticates via /api/v1, renders scanned library & item, plays native /media/v1 delivery, with zero /emby/ or /admin/v1 calls', async ({
     page,
   }) => {
     const forbiddenRequests: string[] = [];
@@ -30,7 +30,7 @@ test.describe('Goby Player clean-room native SPA', () => {
         ) {
           blobAuthFailures.push({ url: `${url.pathname}${url.search}`, status: res.status() });
         }
-        if (url.pathname.startsWith('/media/v1/') && res.status() === 200) {
+        if (/^\/media\/v1\/assets\/\d+\/(?:direct$|[^?]*\.(?:m3u8|m4s|mp4)$)/.test(url.pathname) && res.ok()) {
           mediaV1OkResponses.push({ url: url.pathname, status: res.status() });
         }
       } catch {
@@ -40,45 +40,46 @@ test.describe('Goby Player clean-room native SPA', () => {
 
     // 1. Navigate to standalone player and sign in via POST /api/v1/auth/login.
     await page.goto(PLAYER_URL);
-    await expect(page.getByRole('heading', { name: 'Goby' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '回到你的光影世界', exact: true })).toBeVisible();
 
-    await page.getByPlaceholder('Enter username').fill(USERNAME);
-    await page.getByPlaceholder('Enter password').fill(PASSWORD);
+    await page.getByLabel('用户名', { exact: true }).fill(USERNAME);
+    await page.getByLabel('密码', { exact: true }).fill(PASSWORD);
 
     const loginResponsePromise = page.waitForResponse(
       (res) => res.url().includes('/api/v1/auth/login') && res.request().method() === 'POST',
     );
-    await page.getByRole('button', { name: /Sign In/i }).click();
+    await page.getByRole('button', { name: '登录', exact: true }).click();
     const loginResponse = await loginResponsePromise;
     expect(loginResponse.status()).toBe(200);
     const loginBody = (await loginResponse.json()) as { access_token?: string; blob_ticket?: string };
     expect(loginBody.access_token).toBeTruthy();
     expect(loginBody.blob_ticket).toBeUndefined();
 
-    await expect(page.locator('.user-pill')).toHaveText(USERNAME);
+    await expect(page.getByRole('button', { name: '个人中心', exact: true }))
+      .toHaveAttribute('data-tip', `${USERNAME} · 个人中心`);
 
-    // 2. Verify Home page renders Movies view and scanned item Cosmos Demo
-    // (retry reload briefly in case the initial background scan job is still completing).
+    // 2. Open the scanned library from the Home page's library panel.
+    await page.getByRole('navigation', { name: '页面分页' })
+      .getByRole('button', { name: '媒体库', exact: true }).click();
+    await page.getByRole('region', { name: '媒体库', exact: true }).getByRole('button')
+      .filter({ has: page.getByText(EXPECTED_LIBRARY, { exact: true }) }).click();
+    await expect(page.getByRole('heading', { name: EXPECTED_LIBRARY, exact: true })).toBeVisible();
+
+    // 3. Open the scanned item, retrying if the initial background scan is still completing.
+    const itemCard = page.getByRole('button', { name: EXPECTED_ITEM, exact: true });
     await expect(async () => {
-      const moviesTile = page.locator('.library-tile', { hasText: EXPECTED_LIBRARY });
-      const itemCard = page.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first();
-      if ((await moviesTile.count()) === 0 || (await itemCard.count()) === 0) {
-        await page.reload({ waitUntil: 'networkidle' });
-      }
-      await expect(moviesTile).toBeVisible();
+      if ((await itemCard.count()) === 0) await page.reload();
       await expect(itemCard).toBeVisible();
     }).toPass({ timeout: 30_000, intervals: [1000, 2000, 3000] });
+    await itemCard.click();
+    await expect(page.getByRole('heading', { name: EXPECTED_ITEM, exact: true })).toBeVisible();
 
-    // 3. Navigate to item detail page.
-    await page.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first().click();
-    await expect(page.getByRole('heading', { name: EXPECTED_ITEM })).toBeVisible();
-
-    // 4. Click Play and verify <video> mounts and requests /media/v1/ CMAF stream with HTTP 200.
+    // 4. Click Play and verify <video> mounts and requests a native media stream successfully.
     const playbackSessionPromise = page.waitForResponse(
       (res) =>
         res.url().includes('/api/v1/playback/sessions') && res.request().method() === 'POST',
     );
-    await page.locator('.detail-actions button.btn--primary').click();
+    await page.getByRole('button', { name: /^(继续)?播放$/ }).click();
 
     const playbackSessionRes = await playbackSessionPromise;
     expect(playbackSessionRes.status()).toBe(200);
@@ -89,7 +90,7 @@ test.describe('Goby Player clean-room native SPA', () => {
     await expect
       .poll(() => mediaV1OkResponses.length, {
         timeout: 20_000,
-        message: 'Expected at least one HTTP 200 response from /media/v1/ CMAF stream',
+        message: 'Expected a successful native /media/v1/ stream or range response',
       })
       .toBeGreaterThan(0);
 

@@ -37,7 +37,7 @@ import {
   serializeItemSeasonQuery,
 } from './lib/routeQuery.ts';
 import { resolvePlayerRealtimeInvalidationKeys } from './lib/realtimeInvalidation.ts';
-import { Icon } from './components/Icons';
+import { PlayerNavigation } from './components/PlayerNavigation';
 
 const MusicPlayerBar = lazy(() =>
   import('./components/MusicPlayerBar').then((m) => ({ default: m.MusicPlayerBar })),
@@ -62,6 +62,9 @@ const PlayerPage = lazy(() =>
 );
 const CollectionsPage = lazy(() =>
   import('./pages/CollectionsPage').then((m) => ({ default: m.CollectionsPage })),
+);
+const FavoritesPage = lazy(() =>
+  import('./pages/FavoritesPage').then((m) => ({ default: m.FavoritesPage })),
 );
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
@@ -88,6 +91,7 @@ type Route =
   | { page: 'home' }
   | { page: 'library'; id: number; query?: string }
   | { page: 'collections'; id?: number }
+  | { page: 'favorites' }
   | { page: 'item'; id: number; seasonId?: number }
   | { page: 'search'; query?: string }
   | { page: 'settings' }
@@ -118,9 +122,7 @@ function readRoute(): Route {
   if (page === 'search') {
     return query ? { page: 'search', query } : { page: 'search' };
   }
-  if (page === 'settings') {
-    return { page: 'settings' };
-  }
+  if (page === 'settings' || page === 'favorites') return { page };
   return { page: 'home' };
 }
 
@@ -138,8 +140,9 @@ function routeToHash(route: Route): string {
     }
     case 'search':
       return route.query ? `#/search?${route.query}` : '#/search';
+    case 'favorites':
     case 'settings':
-      return '#/settings';
+      return `#/${route.page}`;
     case 'play': {
       const base = `#/play/${route.id}${route.restart ? '/restart' : ''}`;
       return route.assetId ? `${base}?asset=${route.assetId}` : route.versionId ? `${base}?version=${route.versionId}` : base;
@@ -551,7 +554,6 @@ function PlayerShell() {
               queryCache.clear();
               setCheckingCookieSession(false);
               setSession(next);
-              navigate({ page: 'home' });
             }}
           />
         </Suspense>
@@ -571,95 +573,17 @@ function PlayerShell() {
   return (
     <ErrorBoundary fallback={renderPlayerErrorFallback}>
       {route.page !== 'play' && (
-        <header className="topbar">
-          <div className="topbar__inner">
-            <button
-              type="button"
-              className="brand-btn"
-              onClick={() => navigate({ page: 'home' })}
-            >
-              <span className="brand-btn__mark">
-                <Icon name="play" size={16} />
-              </span>
-              <strong>Goby</strong>
-            </button>
-
-            <nav className="topnav" aria-label="Primary navigation">
-              <button
-                type="button"
-                className={`topnav__link ${route.page === 'home' ? 'is-active' : ''}`}
-                onClick={() => navigate({ page: 'home' })}
-              >
-                <Icon name="home" size={16} />
-                <span>Home</span>
-              </button>
-
-              {views.map((view) => (
-                <button
-                  key={view.id}
-                  type="button"
-                  className={`topnav__link ${
-                    route.page === 'library' && route.id === view.id ? 'is-active' : ''
-                  }`}
-                  onClick={() => openLibrary(view)}
-                >
-                  <span>{view.name}</span>
-                </button>
-              ))}
-
-              <button
-                type="button"
-                className={`topnav__link ${route.page === 'collections' ? 'is-active' : ''}`}
-                onClick={() => navigate({ page: 'collections' })}
-              >
-                <Icon name="collections" size={16} />
-                <span>Collections</span>
-              </button>
-            </nav>
-
-            <div className="topbar__tools">
-              <button
-                type="button"
-                className={`btn btn--ghost btn--icon ${route.page === 'search' ? 'is-active' : ''}`}
-                aria-label="Search"
-                title="Search (/)"
-                onClick={() => navigate({ page: 'search' })}
-              >
-                <Icon name="search" size={18} />
-              </button>
-
-              <button
-                type="button"
-                className={`user-pill ${route.page === 'settings' ? 'is-active' : ''}`}
-                title={`${session.user.username} — Account & Playback Settings`}
-                aria-label="Account and playback settings"
-                onClick={() => navigate({ page: 'settings' })}
-              >
-                {session.user.username}
-              </button>
-
-              <button
-                type="button"
-                className={`btn btn--ghost btn--icon ${route.page === 'settings' ? 'is-active' : ''}`}
-                aria-label="Settings"
-                title="Settings"
-                onClick={() => navigate({ page: 'settings' })}
-              >
-                <Icon name="settings" size={18} />
-              </button>
-
-              <button
-                type="button"
-                className="btn btn--ghost btn--icon"
-                aria-label="Sign out"
-                title="Sign out"
-                onClick={handleLogout}
-              >
-                <Icon name="logout" size={18} />
-              </button>
-            </div>
-          </div>
-        </header>
+        <PlayerNavigation
+          active={route.page === 'library' ? `library:${route.id}` : route.page}
+          libraries={views}
+          username={session.user.username}
+          onHome={() => navigate({ page: 'home' })}
+          onLibrary={openLibrary}
+          onFavorites={() => navigate({ page: 'favorites' })}
+          onCollections={() => navigate({ page: 'collections' })}
+          onSearch={() => navigate({ page: 'search' })}
+          onSettings={() => navigate({ page: 'settings' })}
+        />
       )}
 
       <main
@@ -670,6 +594,7 @@ function PlayerShell() {
         <Suspense fallback={<RouteLoadingFallback fullScreen={route.page === 'play'} />}>
           {route.page === 'home' && (
             <HomePage
+              homeQuery={homeQuery}
               onOpenLibrary={openLibrary}
               onOpenItem={openItem}
               onPlayItem={playSummary}
@@ -682,6 +607,18 @@ function PlayerShell() {
               library={activeLibrary}
               routeQuery={route.query}
               onQueryChange={replaceLibraryQuery}
+              onOpenItem={openItem}
+              onPlayItem={playSummary}
+            />
+          )}
+
+          {route.page === 'favorites' && (
+            <FavoritesPage
+              libraries={views}
+              librariesLoading={homeQuery.isLoading}
+              librariesError={homeQuery.error?.message}
+              onRetryLibraries={() => void homeQuery.refetch()}
+              onOpenLibrary={(library) => navigate({ page: 'library', id: library.id, query: 'fav=1' })}
               onOpenItem={openItem}
               onPlayItem={playSummary}
             />
@@ -727,7 +664,7 @@ function PlayerShell() {
           )}
 
           {route.page === 'settings' && (
-            <SettingsPage session={session} onBack={goBack} onNotify={notify} />
+            <SettingsPage session={session} onBack={goBack} onNotify={notify} onLogout={handleLogout} />
           )}
 
           {route.page === 'play' && (

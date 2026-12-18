@@ -98,24 +98,24 @@ test.describe('Unified Standard Chunked CMAF MSE player E2E (zero hls.js, ABR & 
 
     // 1. Sign in and open scanned dual-audio item.
     await page.goto(PLAYER_URL);
-    await page.getByPlaceholder('Enter username').fill(USERNAME);
-    await page.getByPlaceholder('Enter password').fill(PASSWORD);
-    await page.getByRole('button', { name: /Sign In/i }).click();
-    await expect(page.locator('.user-pill')).toHaveText(USERNAME);
+    await page.getByLabel('用户名', { exact: true }).fill(USERNAME);
+    await page.getByLabel('密码', { exact: true }).fill(PASSWORD);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByRole('button', { name: '个人中心', exact: true }))
+      .toHaveAttribute('data-tip', `${USERNAME} · 个人中心`);
 
+    await page.getByRole('button', { name: '搜索', exact: true }).click();
+    await page.getByRole('searchbox', { name: '搜索媒体库' }).fill(EXPECTED_ITEM);
+    const card = page.getByRole('button', { name: EXPECTED_ITEM, exact: true });
     await expect(async () => {
-      const card = page.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first();
-      if ((await card.count()) === 0) {
-        await page.reload({ waitUntil: 'networkidle' });
-      }
+      if ((await card.count()) === 0) await page.reload();
       await expect(card).toBeVisible();
     }).toPass({ timeout: 30_000, intervals: [500, 1000] });
-
-    await page.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first().click();
-    await expect(page.getByRole('heading', { name: EXPECTED_ITEM })).toBeVisible();
+    await card.click();
+    await expect(page.getByRole('heading', { name: EXPECTED_ITEM, exact: true })).toBeVisible();
 
     // 2. Start playback and confirm standard CMAF MSE decode (zero .m3u8, zero legacy /stream).
-    await page.locator('.detail-actions button.btn--primary').click();
+    await page.getByRole('button', { name: /^(继续)?播放$/ }).click();
 
     await page.waitForFunction(
       () => {

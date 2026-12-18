@@ -79,6 +79,17 @@
   padding: 24px;
 }
 
+.player-overlay--loading {
+  pointer-events: none;
+  background: transparent;
+  color: var(--ink2);
+}
+
+.player-overlay--loading p {
+  margin: 0;
+  font-size: 13px;
+}
+
 .player-overlay__actions {
   display: flex;
   gap: 10px;
