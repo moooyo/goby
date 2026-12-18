@@ -24,6 +24,7 @@ import {
   type PlayerAuthSession,
 } from './lib/api.ts';
 import { warmHardwareDecodeCapabilities } from './lib/capabilities.ts';
+import type { DetailPlaybackSelection } from './lib/detailPlaybackSelection.ts';
 import { parseUserPrefs, toUiPrefsPatch, type UserPlaybackPrefs } from './lib/preferences.ts';
 import {
   appendToQueue,
@@ -96,7 +97,7 @@ type Route =
   | { page: 'item'; id: number; seasonId?: number }
   | { page: 'search'; query?: string }
   | { page: 'settings' }
-  | { page: 'play'; id: number; restart?: boolean; assetId?: number; versionId?: number };
+  | { page: 'play'; id: number; restart?: boolean; assetId?: number; versionId?: number; initialPlayback?: DetailPlaybackSelection };
 
 function readRoute(): Route {
   const { segments, query, params } = parseHashLocation(location.hash);
@@ -535,8 +536,8 @@ function PlayerShell() {
   );
 
   const playById = useCallback(
-    (itemId: number, restart = false, assetId?: number, versionId?: number) => {
-      navigate({ page: 'play', id: itemId, restart, assetId, versionId });
+    (itemId: number, restart = false, assetId?: number, versionId?: number, initialPlayback?: DetailPlaybackSelection) => {
+      navigate({ page: 'play', id: itemId, restart, assetId, versionId: versionId ?? initialPlayback?.versionId, initialPlayback });
     },
     [navigate],
   );
@@ -643,6 +644,7 @@ function PlayerShell() {
               itemId={route.id}
               initialSeasonId={route.seasonId}
               allowDownload={Boolean(session.user.allow_download)}
+              allowTranscode={Boolean(session.user.allow_transcode)}
               isAdmin={session.user.role === 'admin'}
               onBack={goBack}
               onSeasonChange={replaceItemSeason}
@@ -683,6 +685,7 @@ function PlayerShell() {
               itemId={route.id}
               assetId={route.assetId}
               versionId={route.versionId}
+              initialPlayback={route.initialPlayback}
               restart={route.restart}
               prefs={userPrefs}
               onUpdatePrefs={updateUserPrefs}

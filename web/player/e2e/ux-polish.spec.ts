@@ -1508,6 +1508,100 @@ test.describe('Player UX Polish E2E (Hermetic Chromium)', () => {
 });
 
 
+test('playback episode selector restores the bottom artwork rail and only plays an activated card', async ({ page }) => {
+  const mock = createMockBackend();
+  const guard = await mock.install(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const wideArt = '/media/v1/images/episode-wide?ticket=episode-art';
+  const posterArt = '/media/v1/images/episode-poster?ticket=episode-art';
+  const episode = (id: number, number: number, title: string, season = 1, watched = false, position = 0) => ({
+    id, title, library_id: 10, series_id: 200, parent_id: season === 1 ? 201 : 202,
+    kind: 'episode', group_num: season, item_num: number, duration_ms: 120_000,
+    user_state: { watched, favorite: false, position_ms: position },
+  });
+  await page.route('**/api/v1/series/200/episodes', (route) => route.fulfill({ json: { items: [
+    { ...episode(211, 1, 'First Signal', 1, false, 30_000), backdrop_url: wideArt },
+    { ...episode(212, 2, 'Deep Echo', 1, true), backdrop_url: '/media/v1/images/episode-missing?ticket=episode-art', poster_url: posterArt },
+    ...Array.from({ length: 10 }, (_, index) => episode(500 + index, index + 3, `Signal ${index + 3}`)),
+    episode(221, 1, 'Return Orbit', 2), episode(222, 2, 'Final Beacon', 2),
+  ], total: 14 } }));
+  await page.route('**/media/v1/images/episode-*', (route) => new URL(route.request().url()).pathname.endsWith('-missing')
+    ? route.fulfill({ status: 404 }) : route.fulfill({ contentType: 'image/svg+xml', body:
+      '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="36"><rect width="64" height="36" fill="darkslateblue"/></svg>' }));
+  const sessions: number[] = [];
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && request.url().endsWith('/api/v1/playback/sessions')) {
+      sessions.push(request.postDataJSON().item_id);
+    }
+  });
+  await signIn(page);
+  await page.goto(`${PLAYER_URL}/#/play/211`);
+  const opener = page.getByTestId('toggle-episodes-btn');
+  await expect(opener).toBeVisible();
+  await opener.focus();
+  await opener.press('Enter');
+  const drawer = page.getByRole('dialog', { name: '选集', exact: true });
+  const current = drawer.getByRole('button', { name: /S01E01 · First Signal/ });
+  const played = drawer.getByRole('button', { name: 'S01E02 · Deep Echo · 已看完' });
+  await expect(current).toBeFocused();
+  await expect(current).toHaveAttribute('aria-current', 'true');
+  await expect(current.locator('img')).toHaveAttribute('src', wideArt);
+  await expect(current.locator('.player-episode-row__progress')).toHaveAttribute('style', 'width: 25%;');
+  await expect(played.locator('img')).toHaveAttribute('src', posterArt);
+  await current.press('ArrowRight');
+  await expect(played).toBeFocused();
+  await expect.poll(() => sessions.length).toBeGreaterThan(0);
+  const initialSessions = sessions.length;
+  await page.keyboard.press('n');
+  await expect(page).toHaveURL(/#\/play\/211$/);
+  expect(sessions).toHaveLength(initialSessions);
+
+  const firstSeason = drawer.getByRole('button', { name: '第 1 季', exact: true });
+  const secondSeason = drawer.getByRole('button', { name: '第 2 季', exact: true });
+  await firstSeason.press('ArrowRight');
+  await expect(secondSeason).toBeFocused();
+  await expect(secondSeason).toHaveAttribute('aria-pressed', 'true');
+  await expect(drawer.getByRole('button', { name: /Return Orbit/ })).toBeVisible();
+  await expect(page).toHaveURL(/#\/play\/211$/);
+  expect(sessions).toHaveLength(initialSessions);
+  await secondSeason.press('ArrowLeft');
+  await expect(firstSeason).toHaveAttribute('aria-pressed', 'true');
+  const list = drawer.getByRole('group', { name: '第 1 季剧集' });
+  const previous = drawer.getByRole('button', { name: '向前浏览剧集' });
+  const next = drawer.getByRole('button', { name: '向后浏览剧集' });
+  await expect(previous).toBeDisabled();
+  await next.click();
+  await expect.poll(() => list.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
+  await expect(previous).toBeEnabled();
+  await previous.click();
+  await expect(previous).toBeDisabled();
+  await next.focus();
+  await page.keyboard.press('Tab');
+  await expect(firstSeason).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(drawer).toHaveCount(0);
+  await expect(opener).toBeFocused();
+
+  await page.setViewportSize({ width: 667, height: 375 });
+  await page.keyboard.press('e');
+  await expect(drawer).toBeVisible();
+  const bounds = await drawer.boundingBox();
+  expect(bounds?.width).toBeCloseTo(667, 0);
+  expect((bounds?.y ?? 0) + (bounds?.height ?? 0)).toBeCloseTo(375, 0);
+  await expect(next).toBeVisible();
+  await page.setViewportSize({ width: 375, height: 812 });
+  await expect(next).toBeHidden();
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
+  await secondSeason.click();
+  await expect(page).toHaveURL(/#\/play\/211$/);
+  expect(sessions).toHaveLength(initialSessions);
+  await drawer.getByRole('button', { name: /Return Orbit/ }).click();
+  await expect(page).toHaveURL(/#\/play\/221$/);
+  await expect.poll(() => sessions.at(-1)).toBe(221);
+  await expect(drawer).toHaveCount(0);
+  guard.assertClean();
+});
+
 test('playback handoff chrome waits for source tracks and preserves keyboard controls', async ({ page }) => {
   const mock = createMockBackend();
   const guard = await mock.install(page);

@@ -28,6 +28,7 @@ type ItemPageResponse struct {
 	Offset     int                   `json:"offset"`
 	Limit      int                   `json:"limit"`
 	NextCursor string                `json:"next_cursor,omitempty"`
+	Letters    []string              `json:"letters,omitempty"`
 }
 
 // ItemListResponse wraps an unpaginated list of ItemSummary records.
@@ -209,6 +210,16 @@ func (h *Handler) handleLibraryItems(_ http.ResponseWriter, r *http.Request, pri
 		return ItemPageResponse{}, httpedge.BadRequest("invalid favorite parameter")
 	}
 	startsWith := strings.TrimSpace(r.URL.Query().Get("starts_with"))
+	pinyinParam, ok := parseOptionalBoolQuery(r, "pinyin")
+	if !ok {
+		return ItemPageResponse{}, httpedge.BadRequest("invalid pinyin parameter")
+	}
+	pinyin := pinyinParam != nil && *pinyinParam
+	startLetter := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("start_letter")))
+	if startLetter != "" && (!pinyin || sortBy != catalog.SortBySortTitle || startsWith != "" ||
+		len(startLetter) != 1 || (startLetter != "#" && (startLetter[0] < 'A' || startLetter[0] > 'Z'))) {
+		return ItemPageResponse{}, httpedge.BadRequest("invalid start_letter parameter")
+	}
 
 	skipTotalParam, ok := parseOptionalBoolQuery(r, "skip_total")
 	if !ok {
@@ -257,13 +268,15 @@ func (h *Handler) handleLibraryItems(_ http.ResponseWriter, r *http.Request, pri
 		maxHeight > 0 ||
 		watched != nil ||
 		favorite != nil ||
-		startsWith != ""
+		startsWith != "" ||
+		pinyin
 
 	useKeysetOrSkipTotal := afterID > 0 || skipTotal
 
 	access := userAccessFromPrincipal(principal)
 	var (
 		items   []catalog.ItemSummary
+		letters []string
 		total   int
 		hasMore bool
 		err     error
@@ -297,6 +310,8 @@ func (h *Handler) handleLibraryItems(_ http.ResponseWriter, r *http.Request, pri
 			Watched:        watched,
 			Favorite:       favorite,
 			NameStartsWith: startsWith,
+			Pinyin:         pinyin,
+			StartLetter:    startLetter,
 			SortBy:         sortBy,
 			Desc:           desc,
 			Offset:         offset,
@@ -306,6 +321,9 @@ func (h *Handler) handleLibraryItems(_ http.ResponseWriter, r *http.Request, pri
 			SkipTotal:      skipTotal,
 		}
 		items, total, err = h.catalog.QueryLongTail(r.Context(), access, lt)
+		if err == nil && pinyin && !useKeysetOrSkipTotal {
+			letters, err = h.catalog.CatalogLetters(r.Context(), access, lt)
+		}
 		if err == nil {
 			if useKeysetOrSkipTotal {
 				if len(items) > limit {
@@ -325,7 +343,12 @@ func (h *Handler) handleLibraryItems(_ http.ResponseWriter, r *http.Request, pri
 	}
 	var nextCursor string
 	if hasMore && len(items) > 0 {
-		nextCursor = catalog.EncodeBrowseCursor(sortBy, items[len(items)-1])
+		last := items[len(items)-1]
+		if pinyin && sortBy == catalog.SortBySortTitle {
+			nextCursor = catalog.EncodePinyinBrowseCursor(last)
+		} else {
+			nextCursor = catalog.EncodeBrowseCursor(sortBy, last)
+		}
 	}
 	h.signItemSummaries(principal, items)
 	return ItemPageResponse{
@@ -334,6 +357,7 @@ func (h *Handler) handleLibraryItems(_ http.ResponseWriter, r *http.Request, pri
 		Offset:     offset,
 		Limit:      limit,
 		NextCursor: nextCursor,
+		Letters:    letters,
 	}, nil
 }
 

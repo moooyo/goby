@@ -418,7 +418,7 @@ function HomeStage({ data, onOpenLibrary, onOpenItem, onPlayItem }: HomeActions 
               <span className="home-page-label" aria-hidden="true">{section.label}</span>
             </button>
           ))}
-          {nextSection && (
+          {activeIndex === 0 && nextSection && (
             <button type="button" className="home-page-next" aria-label={`下一页：${nextSection.label}`} onClick={(event) => {
               setSectionKey(nextSection.key);
               event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`button[data-section="${nextSection.key}"]`)?.focus();

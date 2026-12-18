@@ -582,6 +582,7 @@
   }
   .home-media-rail:is(:hover, :focus-within) { max-height: calc(var(--home-rail-width) * 9 / 16 + 114px); }
   .home-media-rail:is(:hover, :focus-within)::after { opacity: 0; }
+  .home-stage:has(.home-media-rail:hover) .home-page-rail:not(:focus-within) { opacity: 0; pointer-events: none; }
 }
 
 .home-stage[data-background-motion='false'] :is(.home-backdrop img, .home-page-slot) { animation: none; }

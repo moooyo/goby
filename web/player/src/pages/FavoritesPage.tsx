@@ -52,7 +52,7 @@ export function FavoritesPage({ routeQuery, onNavigateQuery, onOpenItem, onPlayI
       ) : data?.items.length ? (
         <PosterPreviewProvider key={routeQuery ?? ''}>
           <div className="media-grid favorite-grid">
-            {data.items.map((item) => <MediaCard key={item.id} item={item} language="zh-CN" onSelect={onOpenItem} onQuickPlay={onPlayItem} />)}
+            {data.items.map((item) => <MediaCard key={item.id} item={item} language="zh-CN" surface="favorites" onSelect={onOpenItem} onQuickPlay={onPlayItem} />)}
           </div>
         </PosterPreviewProvider>
       ) : (

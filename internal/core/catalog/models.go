@@ -158,22 +158,23 @@ type MediaAttachment struct {
 
 // MediaAsset describes a physical media file belonging to a MediaVersion.
 type MediaAsset struct {
-	ID            int64             `json:"id"`
-	VersionID     int64             `json:"version_id"`
-	PartIndex     int32             `json:"part_index"`
-	LibraryID     int64             `json:"library_id"`
-	RelPath       string            `json:"rel_path"`
-	FileSize      int64             `json:"file_size"`
-	MtimeNS       int64             `json:"mtime_ns"`
-	Fingerprint   string            `json:"fingerprint,omitempty"`
-	Container     string            `json:"container,omitempty"`
-	DurationMS    int64             `json:"duration_ms"`
-	BitrateBPS    int64             `json:"bitrate_bps"`
-	MediaRevision int32             `json:"media_revision"`
-	Status        string            `json:"status"`
-	ProbeSource   string            `json:"probe_source"`
-	Streams       []MediaStream     `json:"streams,omitempty"`
-	Attachments   []MediaAttachment `json:"attachments,omitempty"`
+	ID                      int64             `json:"id"`
+	VersionID               int64             `json:"version_id"`
+	PartIndex               int32             `json:"part_index"`
+	LibraryID               int64             `json:"library_id"`
+	RelPath                 string            `json:"rel_path"`
+	FileSize                int64             `json:"file_size"`
+	MtimeNS                 int64             `json:"mtime_ns"`
+	Fingerprint             string            `json:"fingerprint,omitempty"`
+	Container               string            `json:"container,omitempty"`
+	DurationMS              int64             `json:"duration_ms"`
+	BitrateBPS              int64             `json:"bitrate_bps"`
+	MediaRevision           int32             `json:"media_revision"`
+	Status                  string            `json:"status"`
+	ProbeSource             string            `json:"probe_source"`
+	Streams                 []MediaStream     `json:"streams,omitempty"`
+	Attachments             []MediaAttachment `json:"attachments,omitempty"`
+	TimelineAnalysisBlobKey string            `json:"-"`
 }
 
 // PlayableSegment maps a MediaVersion part to a physical MediaAsset and optional
@@ -356,9 +357,13 @@ type LongTailFilter struct {
 	YearMax        *int16
 	Years          []int16
 	NameStartsWith string
-	Codec          string
-	MinHeight      int32
-	MaxHeight      int32
+	// Pinyin orders by the display title's pinyin group for title sorting.
+	// StartLetter is an inclusive seek into this order, not a prefix filter.
+	Pinyin      bool
+	StartLetter string
+	Codec       string
+	MinHeight   int32
+	MaxHeight   int32
 	// AggregateSeriesHeight matches series with at least one visible episode whose height meets the selected minimum.
 	AggregateSeriesHeight bool
 	Watched               *bool
@@ -400,10 +405,24 @@ func BrowseSortKey(sortBy SortField, item ItemSummary) string {
 
 // EncodeBrowseCursor encodes (sortKey, item.ID) into an opaque URL-safe cursor token.
 func EncodeBrowseCursor(sortBy SortField, item ItemSummary) string {
-	if item.ID <= 0 {
+	return encodeBrowseCursor(item.ID, BrowseSortKey(sortBy, item))
+}
+
+// EncodePinyinBrowseCursor uses the exact display title used by PostgreSQL's pinyin index.
+func EncodePinyinBrowseCursor(item ItemSummary) string {
+	const titleSpace = " \t\n\r\f\v"
+	title := strings.Trim(item.Title, titleSpace)
+	if title == "" {
+		title = strings.Trim(item.SortTitle, titleSpace)
+	}
+	return encodeBrowseCursor(item.ID, title)
+}
+
+func encodeBrowseCursor(itemID int64, key string) string {
+	if itemID <= 0 {
 		return ""
 	}
-	raw := fmt.Sprintf("%d\x00%s", item.ID, BrowseSortKey(sortBy, item))
+	raw := fmt.Sprintf("%d\x00%s", itemID, key)
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 

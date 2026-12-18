@@ -1,3 +1,4 @@
+pub mod analyze_timeline;
 pub mod analyze_video;
 pub mod bif;
 pub mod demux_cache;

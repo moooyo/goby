@@ -12,6 +12,9 @@ import (
 // DefaultWalkPageSize is used by Backend.Walk when pageSize <= 0.
 const DefaultWalkPageSize = 1000
 
+// StagePreviewDir is reserved at the root of each library for curated preview sidecars.
+const StagePreviewDir = ".goby-previews"
+
 var (
 	// ErrNotFound is returned when the requested relative path does not exist.
 	ErrNotFound = errors.New("storage: not found")

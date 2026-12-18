@@ -186,6 +186,7 @@ export interface ItemPageResponse {
   offset: number;
   limit: number;
   next_cursor?: string;
+  letters?: string[];
 }
 
 export interface ItemListResponse {
@@ -324,7 +325,19 @@ export interface MediaTimelineResponse {
   resume_ms?: number;
   markers: MediaTimelineMarker[];
   trickplay_url?: string;
+  analysis_url?: string;
   subtitles: MediaTimelineSubtitle[];
+}
+
+export interface StagePreviewSource {
+  kind: string;
+  mime: string;
+  sound: boolean;
+  url: string;
+}
+
+export interface StagePreviewResponse {
+  sources: StagePreviewSource[];
 }
 
 export interface ItemDownloadResponse {
@@ -850,6 +863,8 @@ export interface V1Operations {
       watched?: boolean;
       favorite?: boolean;
       starts_with?: string;
+      pinyin?: boolean;
+      start_letter?: string;
     };
     responses: {
       200: ItemPageResponse;
@@ -921,6 +936,20 @@ export interface V1Operations {
     responses: {
       200: MediaTimelineResponse;
       400: ErrorEnvelope;
+      404: ErrorEnvelope;
+    };
+  };
+  /** Get the visible work's existing, signed local stage preview sources */
+  getItemStagePreviews: {
+    method: 'GET';
+    path: '/api/v1/items/{itemId}/stage-previews';
+    pathParams: {
+      itemId: number;
+    };
+    responses: {
+      200: StagePreviewResponse;
+      400: ErrorEnvelope;
+      403: ErrorEnvelope;
       404: ErrorEnvelope;
     };
   };
@@ -1191,6 +1220,22 @@ export interface V1Operations {
     requestBody?: FavoriteRequest;
     responses: {
       200: PlaystateResponse;
+    };
+  };
+  /** Serve a signed local stage preview with HTTP Range support */
+  serveStagePreview: {
+    method: 'GET';
+    path: '/media/v1/stage-previews/{itemId}/{source}/content';
+    pathParams: {
+      itemId: number;
+      source: string;
+    };
+    responses: {
+      200: unknown;
+      206: unknown;
+      401: unknown;
+      403: unknown;
+      404: unknown;
     };
   };
   /** Tier 0 Direct Play with HTTP Range / sendfile(2) and zero-DB ticket auth */
@@ -1552,6 +1597,7 @@ export interface V1Routes {
   'GET /api/v1/items/{itemId}': V1Operations['getItemDetail'];
   'GET /api/v1/items/{itemId}/recommendations': V1Operations['listItemRecommendations'];
   'GET /api/v1/items/{itemId}/media-timeline': V1Operations['getItemMediaTimeline'];
+  'GET /api/v1/items/{itemId}/stage-previews': V1Operations['getItemStagePreviews'];
   'GET /api/v1/items/{itemId}/download': V1Operations['getItemDownloadUrl'];
   'PUT /api/v1/items/{itemId}/markers': V1Operations['upsertManualMarker'];
   'DELETE /api/v1/items/{itemId}/markers/{kind}': V1Operations['deleteManualMarker'];
@@ -1575,6 +1621,7 @@ export interface V1Routes {
   'POST /api/v1/playback/stop': V1Operations['reportPlaybackStop'];
   'POST /api/v1/items/{itemId}/watched': V1Operations['setItemWatched'];
   'POST /api/v1/items/{itemId}/favorite': V1Operations['setItemFavorite'];
+  'GET /media/v1/stage-previews/{itemId}/{source}/content': V1Operations['serveStagePreview'];
   'GET /media/v1/assets/{assetId}/direct': V1Operations['serveDirectPlay'];
   'GET /media/v1/assets/{assetId}/download': V1Operations['serveAssetDownload'];
   'GET /media/v1/assets/{assetId}/remux/master.m3u8': V1Operations['serveRemuxMaster'];
@@ -1625,6 +1672,7 @@ export const V1_OPERATION_SPECS = {
   getItemDetail: { method: 'GET', path: '/api/v1/items/{itemId}' },
   listItemRecommendations: { method: 'GET', path: '/api/v1/items/{itemId}/recommendations' },
   getItemMediaTimeline: { method: 'GET', path: '/api/v1/items/{itemId}/media-timeline' },
+  getItemStagePreviews: { method: 'GET', path: '/api/v1/items/{itemId}/stage-previews' },
   getItemDownloadUrl: { method: 'GET', path: '/api/v1/items/{itemId}/download' },
   upsertManualMarker: { method: 'PUT', path: '/api/v1/items/{itemId}/markers' },
   deleteManualMarker: { method: 'DELETE', path: '/api/v1/items/{itemId}/markers/{kind}' },
@@ -1648,6 +1696,7 @@ export const V1_OPERATION_SPECS = {
   reportPlaybackStop: { method: 'POST', path: '/api/v1/playback/stop' },
   setItemWatched: { method: 'POST', path: '/api/v1/items/{itemId}/watched' },
   setItemFavorite: { method: 'POST', path: '/api/v1/items/{itemId}/favorite' },
+  serveStagePreview: { method: 'GET', path: '/media/v1/stage-previews/{itemId}/{source}/content' },
   serveDirectPlay: { method: 'GET', path: '/media/v1/assets/{assetId}/direct' },
   serveAssetDownload: { method: 'GET', path: '/media/v1/assets/{assetId}/download' },
   serveRemuxMaster: { method: 'GET', path: '/media/v1/assets/{assetId}/remux/master.m3u8' },

@@ -10,7 +10,7 @@ import {
 import { effectiveDownloads } from '../lib/downloadMeter.ts';
 import { availableExternalPlayers, readExternalPlayer, setExternalPlayer, type ExternalPlayerId } from '../lib/externalPlayback.ts';
 import { setBackgroundMotion, useBackgroundMotion } from '../lib/backgroundMotion.ts';
-import { backgroundSource, heroRotation } from '../lib/stagePreferences.ts';
+import { backgroundSource, heroRotation, stagePreviewLabels, stagePreviewPriority, type StagePreviewKind } from '../lib/stagePreferences.ts';
 import { Icon } from '../components/Icons';
 import { RecentViewing } from './RecentViewing';
 import { ViewingStatistics } from './ViewingStatistics';
@@ -29,7 +29,18 @@ function LocalPresentationSettings({ allowDownload }: { allowDownload: boolean }
   const enabled = useBackgroundMotion();
   const rotation = heroRotation.useValue();
   const source = backgroundSource.useValue();
+  const priority = stagePreviewPriority.useValue().split(',') as StagePreviewKind[];
+  const [priorityStatus, setPriorityStatus] = useState('');
   const [player, setPlayer] = useState(readExternalPlayer);
+
+  function moveSource(index: number, step: number) {
+    const next = index + step;
+    if (next < 0 || next >= priority.length) return;
+    const [kind] = priority.splice(index, 1);
+    priority.splice(next, 0, kind!);
+    stagePreviewPriority.setValue(priority.join(','));
+    setPriorityStatus(`${stagePreviewLabels[kind!]}移至第 ${next + 1} 位`);
+  }
   return (
     <section className="settings-section" aria-labelledby="settings-device-presentation-title">
       <h2 id="settings-device-presentation-title">此浏览器的显示与外部播放</h2>
@@ -41,12 +52,6 @@ function LocalPresentationSettings({ allowDownload }: { allowDownload: boolean }
             <i aria-hidden="true" />
           </span>
         </label>
-        <label className="settings-row">
-          <span className="settings-row-label">背景素材优先级</span>
-          <select value={source} onChange={(event) => backgroundSource.setValue(event.currentTarget.value === 'poster' ? 'poster' : 'backdrop')}>
-            <option value="backdrop">优先剧照</option><option value="poster">优先海报</option>
-          </select>
-        </label>
         <label className="settings-row settings-toggle-row">
           <span className="settings-row-label">动态背景</span>
           <span className="settings-switch">
@@ -54,6 +59,26 @@ function LocalPresentationSettings({ allowDownload }: { allowDownload: boolean }
             <i aria-hidden="true" />
           </span>
         </label>
+        <div className="settings-row settings-stage-priority">
+          <span className="settings-row-label" id="settings-stage-priority-title">背景素材优先级</span>
+          <ol aria-labelledby="settings-stage-priority-title">
+            {priority.map((kind, index) => <li key={kind}>
+              <span className="settings-stage-priority-index" aria-hidden="true">{index + 1}</span>
+              <span>{stagePreviewLabels[kind]}</span>
+              <span className="settings-stage-priority-actions">
+                <button type="button" className="btn btn--ghost btn--icon" aria-label={`提高${stagePreviewLabels[kind]}优先级`} disabled={index === 0} onClick={() => moveSource(index, -1)}><Icon name="arrowUp" size={15} /></button>
+                <button type="button" className="btn btn--ghost btn--icon" aria-label={`降低${stagePreviewLabels[kind]}优先级`} disabled={index === priority.length - 1} onClick={() => moveSource(index, 1)}><Icon name="arrowDown" size={15} /></button>
+              </span>
+            </li>)}
+            <li className="settings-stage-priority-fallback">
+              <span className="settings-stage-priority-index" aria-hidden="true">{priority.length + 1}</span>
+              <label>静态背景<select value={source} onChange={(event) => backgroundSource.setValue(event.currentTarget.value === 'poster' ? 'poster' : 'backdrop')}>
+                <option value="backdrop">优先剧照</option><option value="poster">优先海报</option>
+              </select></label>
+            </li>
+          </ol>
+          <span className="sr-only" role="status">{priorityStatus}</span>
+        </div>
         {allowDownload && (
           <label className="settings-row">
             <span className="settings-row-label">首选外部应用</span>

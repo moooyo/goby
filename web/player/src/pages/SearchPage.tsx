@@ -198,7 +198,7 @@ function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onN
             </div>
             <div className="media-grid catalog-handoff__posters">
               {results.map((item) => (
-                <MediaCard key={item.id} item={item} language="zh-CN" onSelect={(entry) => {
+                <MediaCard key={item.id} item={item} language="zh-CN" surface="search" onSelect={(entry) => {
                   remember(trimmed);
                   onOpenItem(entry);
                 }} onQuickPlay={(entry) => {

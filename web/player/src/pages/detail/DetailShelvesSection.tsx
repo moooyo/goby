@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { DetailRailControls, useDetailRail } from './DetailRailControls.tsx';
 import { Icon } from '../../components/Icons';
 import { api, type EntityCredit, type ItemSummary, type MediaVersion, type MediaStream } from '../../lib/api.ts';
 import { DetailMediaTimeline } from './DetailMediaTimeline.tsx';
@@ -194,11 +195,21 @@ export function DetailTracksShelf({
   );
 }
 
+const creditRoles: Record<string, string> = {
+  director: '导演', actor: '演员', writer: '编剧', producer: '制片人',
+  composer: '作曲', screenplay: '编剧', author: '原作者',
+};
+
 export function DetailCreditsShelf({ people }: { people: EntityCredit[] }) {
+  const railId = useId();
+  const { rail, edges, move, updateEdges } = useDetailRail(people.length);
   return (
     <section aria-label="演职员">
-      <div className="detail-secondary-heading"><h2>演职员</h2></div>
-      <div className="detail-cast-rail">
+      <div className="detail-secondary-heading">
+        <h2>演职员</h2>
+        <DetailRailControls id={railId} previousLabel="上一组演职员" nextLabel="下一组演职员" edges={edges} move={move} />
+      </div>
+      <div id={railId} ref={rail} className="detail-cast-rail" onScroll={updateEdges}>
         {people.map((person) => (
           <article key={`${person.entity_id}-${person.sort_order}`} className="detail-person">
             <div className="detail-person-avatar" aria-hidden="true">
@@ -206,7 +217,7 @@ export function DetailCreditsShelf({ people }: { people: EntityCredit[] }) {
               {person.image_url && <img src={api.resolveMediaUrl(person.image_url)} alt="" loading="lazy" onError={(event) => { event.currentTarget.hidden = true; }} />}
             </div>
             <strong>{person.name}</strong>
-            {(person.character_name || person.role) && <span>{person.character_name || person.role}</span>}
+            {(person.character_name || person.role) && <span>{person.character_name || creditRoles[person.role?.toLowerCase() ?? ''] || person.role}</span>}
           </article>
         ))}
       </div>

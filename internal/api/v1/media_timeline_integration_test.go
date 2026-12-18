@@ -1,6 +1,7 @@
 package apiv1_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,10 +9,25 @@ import (
 	"testing"
 
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
+	"github.com/moooyo/goby/internal/core/media"
 )
 
 func TestPG17NativeMediaTimelineSignsOnlySelectedAssetDerivatives(t *testing.T) {
 	env := setupTestEnv(t)
+	store := media.NewPGMediaStore(env.catRepo.pool)
+	ctx := context.Background()
+	if current, err := store.AssetAnalysisCurrent(ctx, 501, 2); err != nil || !current {
+		t.Fatalf("current revision not recognized: %t / %v", current, err)
+	}
+	if published, err := store.StoreTimelineAnalysis(ctx, 501, 1, env.posterBlobKey); err != nil || published {
+		t.Fatalf("stale revision accepted: %t / %v", published, err)
+	}
+	if published, err := store.StoreTimelineAnalysis(ctx, 501, 2, env.subBlobKey); err != nil || !published {
+		t.Fatalf("current timeline not published: %t / %v", published, err)
+	}
+	if _, err := env.catRepo.pool.Exec(ctx, `UPDATE media_assets SET timeline_analysis_revision=0, timeline_analysis_blob_key=$1 WHERE id=502`, env.posterBlobKey); err != nil {
+		t.Fatal(err)
+	}
 	loginRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
 		"username": "alice", "password": "secret123", "client_name": "Timeline integration",
 	})
@@ -46,7 +62,15 @@ func TestPG17NativeMediaTimelineSignsOnlySelectedAssetDerivatives(t *testing.T) 
 	if blob.Code != http.StatusOK || blob.Body.String() != string(env.subBytes) {
 		t.Fatalf("signed subtitle status=%d body=%q", blob.Code, blob.Body.String())
 	}
-	if alt := read(base + "?version_id=1002&asset_id=502"); len(alt.Subtitles) != 0 || len(alt.Markers) != 0 {
+	if !strings.HasPrefix(timeline.AnalysisURL, "/media/v1/blobs/"+env.subBlobKey+"?store=derived&ticket=") {
+		t.Fatal("timeline analysis link is not a scoped derived blob URL")
+	}
+	analysisBlob := httptest.NewRecorder()
+	env.mux.ServeHTTP(analysisBlob, httptest.NewRequest(http.MethodGet, timeline.AnalysisURL, nil))
+	if analysisBlob.Code != http.StatusOK || analysisBlob.Body.String() != string(env.subBytes) {
+		t.Fatalf("signed analysis status=%d body=%q", analysisBlob.Code, analysisBlob.Body.String())
+	}
+	if alt := read(base + "?version_id=1002&asset_id=502"); len(alt.Subtitles) != 0 || len(alt.Markers) != 0 || alt.AnalysisURL != "" {
 		t.Fatalf("alternate asset inherited another asset's metadata: %+v", alt)
 	}
 	for _, tc := range []struct {

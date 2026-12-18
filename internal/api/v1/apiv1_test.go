@@ -46,6 +46,13 @@ func (r *stubAssetResolver) ResolveAsset(_ context.Context, assetID int64) (medi
 	return meta, r.backend, nil
 }
 
+func (r *stubAssetResolver) BackendForLibrary(_ context.Context, libraryID int64) (storage.Backend, error) {
+	if libraryID != 1 && libraryID != 2 && libraryID != 3 {
+		return nil, mediaplane.ErrAssetNotFound
+	}
+	return r.backend, nil
+}
+
 type testEnv struct {
 	now              time.Time
 	idSvc            *identity.Service
@@ -93,8 +100,12 @@ func setupTestEnv(t *testing.T) *testEnv {
 
 	movieBytes := []byte("synthetic-mp4-direct-play-payload-0123456789")
 	memStorage, err := storage.NewMemoryBackendFromMap(map[string][]byte{
-		"movies/arrival.mp4": movieBytes,
-		"shows/s01e01.mkv":   []byte("synthetic-mkv-episode-1"),
+		"movies/arrival.mp4":                      movieBytes,
+		"shows/s01e01.mkv":                        []byte("synthetic-mkv-episode-1"),
+		storage.StagePreviewDir + "/101/theme.mp4":  []byte("theme picture fixture"),
+		storage.StagePreviewDir + "/101/theme.mp3":  []byte("theme song fixture"),
+		storage.StagePreviewDir + "/101/trailer.mp4": []byte("trailer picture fixture"),
+		storage.StagePreviewDir + "/301/theme.mp4":  []byte("hidden theme picture fixture"),
 	})
 	if err != nil {
 		t.Fatalf("storage backend: %v", err)

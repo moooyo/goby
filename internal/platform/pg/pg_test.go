@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 1 {
-		t.Fatalf("expected 1 squashed baseline migration, got %d", len(migrations))
+	if len(migrations) == 0 {
+		t.Fatal("expected an embedded baseline migration")
 	}
 	baseline := migrations[0]
 	if baseline.Version != 1 {

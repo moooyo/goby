@@ -38,8 +38,8 @@ type (
 	MediaDiagnosticsReport  = diagnostics.MediaDiagnosticsReport
 )
 
-// ReprobeAssetResponse is returned by POST /admin/v1/assets/{assetId}/reprobe (202 Accepted).
-type ReprobeAssetResponse struct {
+// AssetJobEnqueueResponse is returned by the asset reprobe and analysis endpoints.
+type AssetJobEnqueueResponse struct {
 	AssetID   int64  `json:"asset_id"`
 	LibraryID int64  `json:"library_id"`
 	RelPath   string `json:"rel_path"`
@@ -47,6 +47,9 @@ type ReprobeAssetResponse struct {
 	Kind      string `json:"kind"`
 	Enqueued  bool   `json:"enqueued"`
 }
+
+// ReprobeAssetResponse describes a queued asset probe.
+type ReprobeAssetResponse = AssetJobEnqueueResponse
 
 // ReprobeLibraryRequest is the optional JSON payload for POST /admin/v1/libraries/{libraryId}/reprobe.
 type ReprobeLibraryRequest struct {
@@ -85,6 +88,7 @@ type ReimportSidecarsResponse = ItemJobEnqueueResponse
 // coupling adminapi to SQL or concrete storage implementations.
 type MediaDiagnosticsAdmin interface {
 	QueryMediaDiagnostics(ctx context.Context, filter MediaDiagnosticsFilter) (MediaDiagnosticsReport, error)
+	AnalyzeAsset(ctx context.Context, assetID int64) (AssetJobEnqueueResponse, error)
 	ReprobeAsset(ctx context.Context, assetID int64) (ReprobeAssetResponse, error)
 	ReprobeLibrary(ctx context.Context, libraryID int64, scope string, limit int) (ReprobeLibraryResponse, error)
 	RescrapeItem(ctx context.Context, itemID int64) (RescrapeItemResponse, error)
@@ -173,6 +177,18 @@ func (h *Handler) handleMediaDiagnostics(_ http.ResponseWriter, r *http.Request,
 		}
 	}
 	return report, nil
+}
+
+func (h *Handler) handleAnalyzeAsset(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (AssetJobEnqueueResponse, error) {
+	if h.mediaDiagnostics == nil {
+		return AssetJobEnqueueResponse{}, httpedge.ServiceUnavailable("media analysis unavailable")
+	}
+	assetID, ok := httpedge.ParsePositiveID(r.PathValue("assetId"))
+	if !ok {
+		return AssetJobEnqueueResponse{}, httpedge.BadRequest("invalid assetId")
+	}
+	audit.SetTarget(fmt.Sprintf("asset:%d", assetID))
+	return h.mediaDiagnostics.AnalyzeAsset(r.Context(), assetID)
 }
 
 func (h *Handler) handleReprobeAsset(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (ReprobeAssetResponse, error) {

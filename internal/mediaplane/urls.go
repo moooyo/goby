@@ -107,6 +107,20 @@ var (
 // mediaRouteTable is the single source of truth driving both Service.Handler()
 // and RouteContracts() so live /media/v1/ routes and OpenAPI/TS contracts can never drift.
 var mediaRouteTable = []routeBinding{
+	{
+		contract: RouteContract{
+			OperationID: "serveStagePreview",
+			Method:      http.MethodGet,
+			Path:        "/media/v1/stage-previews/{itemId}/{source}/content",
+			Summary:     "Serve a signed local stage preview with HTTP Range support",
+			PathParams: []RouteParam{
+				{Name: "itemId", Type: "integer", Format: "int64", Required: true},
+				{Name: "source", Type: "string", Required: true},
+			},
+			Statuses: []int{200, 206, 401, 403, 404},
+		},
+		handler: func(s *Service) http.HandlerFunc { return s.handleStagePreview },
+	},
 	// Tier 0: Direct Play & Authorized Original File Download
 	{
 		contract: RouteContract{

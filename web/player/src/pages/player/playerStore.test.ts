@@ -1406,6 +1406,38 @@ test('PlayerController sends preferred and series-remembered language hints on t
 
 
 
+test('explicit detail tracks and quality apply to the first negotiation without overriding saved defaults', async () => {
+  const h = createHarness({
+    prefs: { ...DEFAULT_USER_PREFS, preferred_audio_lang: 'eng', preferred_sub_lang: 'eng' },
+    depsOverrides: {
+      buildCapability: (opts) => ({
+        containers: ['cmaf'], video_codecs: ['h264'], audio_codecs: ['aac'],
+        max_width: opts?.maxWidth, max_height: opts?.maxHeight, max_bitrate_bps: opts?.maxBitrateBps,
+      }),
+    },
+  });
+  h.setTrackMemory({ audio: { language: 'eng' }, subtitle: { off: false, language: 'eng' }, updatedAt: 1 });
+  h.controller.loadMedia({ itemId: 201, versionId: 5, restart: false, initialPlayback: {
+    audioIndex: 2, subtitleIndex: -1, qualityCap: { id: 'rung:720p-3m', width: 1280, height: 720, bitrateBps: 3_000_000 },
+  } });
+  await flushMicrotasks();
+  assert.equal(h.sessionCalls.length, 1);
+  assert.equal(h.sessionCalls[0]?.req.selection, 'version');
+  assert.equal(h.sessionCalls[0]?.req.version_id, 5);
+  assert.equal(h.sessionCalls[0]?.req.preferred_audio_idx, 2);
+  assert.equal(h.sessionCalls[0]?.req.preferred_sub_idx, -1);
+  assert.equal(h.sessionCalls[0]?.req.client?.max_height, 720);
+  assert.equal(h.sessionCalls[0]?.req.client?.max_bitrate_bps, 3_000_000);
+  assert.equal(h.controller.getSnapshot().selectedAudioIdx, 2);
+  assert.equal(h.controller.getSnapshot().selectedSubIdx, -1);
+  assert.equal(h.savedLocalPrefs.length, 0);
+  h.controller.loadMedia({ itemId: 202, restart: false });
+  await flushMicrotasks();
+  assert.equal(h.sessionCalls[1]?.req.preferred_audio_idx, undefined);
+  assert.equal(h.sessionCalls[1]?.req.client?.max_height, undefined);
+  h.controller.dispose();
+});
+
 test('early duration collapse is not completion and stop fences queued seek progress', async () => {
   const h = createHarness();
   const c = h.controller;

@@ -28,3 +28,16 @@ function browserPreference<T extends string | boolean>(suffix: string, initial: 
 
 export const heroRotation = browserPreference<boolean>('hero-rotation', true, (value) => value !== 'false');
 export const backgroundSource = browserPreference<'backdrop' | 'poster'>('background-source', 'backdrop', (value) => value === 'poster' ? 'poster' : 'backdrop');
+
+export const stagePreviewKinds = ['theme', 'background', 'trailer'] as const;
+export type StagePreviewKind = typeof stagePreviewKinds[number];
+export const stagePreviewLabels: Record<StagePreviewKind, string> = {
+  theme: '主题媒体', background: '背景预览', trailer: '本地预告',
+};
+
+export function parseStagePreviewPriority(raw: string | null): string {
+  const valid = raw?.split(',').filter((kind): kind is StagePreviewKind => stagePreviewKinds.some((value) => value === kind)) ?? [];
+  return [...new Set([...valid, ...stagePreviewKinds])].join(',');
+}
+
+export const stagePreviewPriority = browserPreference('stage-preview-priority', stagePreviewKinds.join(','), parseStagePreviewPriority);

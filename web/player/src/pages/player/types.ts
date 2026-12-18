@@ -1,6 +1,7 @@
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import type { PlaybackSessionResponse, RenditionInfo } from '../../lib/api.ts';
 import type { QualityCap } from '../../lib/quality.ts';
+import type { DetailPlaybackSelection } from '../../lib/detailPlaybackSelection.ts';
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
 import type { IconName } from '../../components/Icons';
 
@@ -16,6 +17,7 @@ export interface PlayerPageProps {
   itemId: number;
   assetId?: number;
   versionId?: number;
+  initialPlayback?: DetailPlaybackSelection;
   restart?: boolean;
   prefs?: UserPlaybackPrefs;
   onUpdatePrefs?: (patch: Partial<UserPlaybackPrefs>) => Promise<void>;

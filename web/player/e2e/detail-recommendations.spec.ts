@@ -7,12 +7,16 @@ const movie = (id: number, title: string) => ({
 });
 const source = movie(11, '起点');
 const related = { ...movie(12, '第二道极光'), poster_url: art, user_state: { ...userState, position_ms: 45_000, played_percent: 50 } };
-const people = [{ entity_id: 50, kind: 'person', name: '合成演员', role: 'actor', sort_order: 0 }];
+const people = [
+  { entity_id: 50, kind: 'person', name: '合成演员', role: 'actor', sort_order: 0 },
+  { entity_id: 51, kind: 'person', name: '合成导演', role: 'Director', sort_order: 9 },
+  ...Array.from({ length: 5 }, (_, i) => ({ entity_id: 52 + i, kind: 'person', name: `演员 ${i}`, role: 'actor', sort_order: i + 1 })),
+];
 
 async function install(page: Page, { credits = false, recommendations = [related], totalCards = 1 } = {}) {
   const requests: string[] = [];
   await page.route('**/media/v1/images/*', route => route.fulfill({ contentType: 'image/svg+xml', body:
-    '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="30"><rect width="20" height="30" fill="darkslategray"/></svg>' }));
+    '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="30"><rect width="20" height="30" fill="#25859d"/></svg>' }));
   await page.route('**/api/v1/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     requests.push(path);
@@ -44,6 +48,7 @@ test('restores a recommendations-only panel, signed art, hover, and detail navig
   const poster = shelf.getByRole('button', { name: related.title, exact: true });
   await expect(poster.locator('img')).toHaveAttribute('src', art);
   await expect(poster.getByLabel('已观看 50%')).toBeVisible();
+  await expect.poll(() => poster.evaluate((node) => getComputedStyle(node).getPropertyValue('--media-card-progress-accent'))).toMatch(/^hsl\(/);
   await poster.hover();
   const preview = page.getByRole('dialog', { name: related.title });
   await expect(preview.getByText('一段用于验证相似影片预览的简介。')).toBeVisible();
@@ -58,12 +63,35 @@ test('restores a recommendations-only panel, signed art, hover, and detail navig
   await expect(pages.getByRole('button', { name: '相似推荐' })).toHaveCount(0);
 });
 
+test('turns the detail deck with the wheel and page keys without playing', async ({ page }) => {
+  const requests = await install(page, { credits: true });
+  const pages = page.getByRole('navigation', { name: '页面分页' });
+  const detail = page.locator('.detail-stage');
+  await expect(pages.getByRole('button', { name: '演职员' })).toBeVisible();
+  await detail.focus();
+  await page.keyboard.press('PageDown');
+  await expect(pages.getByRole('button', { name: '演职员' })).toHaveAttribute('aria-current', 'step');
+  await page.keyboard.press('PageUp');
+  await expect(pages.getByRole('button', { name: '概览' })).toHaveAttribute('aria-current', 'step');
+  await page.mouse.move(400, 280);
+  await page.mouse.wheel(0, 100);
+  await expect(pages.getByRole('button', { name: '演职员' })).toHaveAttribute('aria-current', 'step');
+  expect(requests.some((path) => path.includes('/playback/'))).toBe(false);
+});
+
 test('shares the credits panel and advances a horizontal rail on a narrow phone', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await install(page, { credits: true, totalCards: 8 });
   const pages = page.getByRole('navigation', { name: '页面分页' });
   await pages.getByRole('button', { name: '演职员' }).click();
-  await expect(page.getByRole('region', { name: '演职员' }).getByText('合成演员')).toBeVisible();
+  const credits = page.getByRole('region', { name: '演职员' });
+  await expect(credits.locator('.detail-person').first()).toContainText('合成导演');
+  await expect(credits.locator('.detail-person').first().getByText('导演', { exact: true })).toBeVisible();
+  await expect(credits.getByText('合成演员')).toBeVisible();
+  const [creditsBounds, pagesBounds] = await Promise.all([credits.boundingBox(), pages.boundingBox()]);
+  expect(creditsBounds && pagesBounds && creditsBounds.x + creditsBounds.width < pagesBounds.x).toBe(true);
+  await credits.getByRole('button', { name: '下一组演职员' }).click();
+  await expect.poll(() => credits.locator('.detail-cast-rail').evaluate((node) => node.scrollLeft)).toBeGreaterThan(0);
   const shelf = page.getByRole('region', { name: '相似推荐' });
   const rail = shelf.locator('.detail-recommendations-rail');
   await shelf.getByRole('button', { name: '下一组相似影片' }).click();

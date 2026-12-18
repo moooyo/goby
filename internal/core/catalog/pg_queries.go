@@ -190,7 +190,14 @@ func buildUserWatchedItemIDsUnionSQL(userArg, baseWhere string) string {
 	)
 }
 
+const pinyinTitleSQL = `public.goby_catalog_title(ci.title, ci.sort_title)`
+const pinyinLetterSQL = `public.goby_catalog_pinyin_letter(` + pinyinTitleSQL + `) COLLATE "C"`
+
 func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any, bool) {
+	return buildLongTailSQL(access, filter, false)
+}
+
+func buildLongTailSQL(access UserAccess, filter LongTailFilter, lettersOnly bool) (string, []any, bool) {
 	if filter.Offset < 0 {
 		filter.Offset = 0
 	}
@@ -292,7 +299,8 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 	normTags := normalizeBlockedTagsLower(filter.Tags)
 	prefix := strings.TrimSpace(filter.NameStartsWith)
 	codec := strings.TrimSpace(filter.Codec)
-	hasStaticFacet := len(normIDs) > 0 ||
+	pinyinOrder := filter.Pinyin && (filter.SortBy == SortBySortTitle || filter.SortBy == "")
+	hasStaticFacet := lettersOnly || pinyinOrder || len(normIDs) > 0 ||
 		len(normGenres) > 0 ||
 		len(normTags) > 0 ||
 		filter.EntityID > 0 ||
@@ -306,12 +314,22 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 
 	// Optional keyset cursor predicate applied strictly to page_ids (never to counted).
 	cursorCond := ""
-	useKeyset := filter.AfterID > 0
+	useKeyset := !lettersOnly && filter.AfterID > 0
 	if useKeyset {
-		var valid bool
-		cursorCond, valid = buildKeysetCursorSQL(filter.SortBy, filter.Desc, filter.AfterSortKey, filter.AfterID, addArg)
-		if !valid {
-			return "", nil, false
+		if pinyinOrder {
+			op := ">"
+			if filter.Desc {
+				op = "<"
+			}
+			key, id := addArg(filter.AfterSortKey)+"::text", addArg(filter.AfterID)
+			cursorCond = fmt.Sprintf(`(%s, %s COLLATE public.goby_pinyin, ci.id) %s (public.goby_catalog_pinyin_letter(%s) COLLATE "C", %s COLLATE public.goby_pinyin, %s)`,
+				pinyinLetterSQL, pinyinTitleSQL, op, key, key, id)
+		} else {
+			var valid bool
+			cursorCond, valid = buildKeysetCursorSQL(filter.SortBy, filter.Desc, filter.AfterSortKey, filter.AfterID, addArg)
+			if !valid {
+				return "", nil, false
+			}
 		}
 	}
 
@@ -492,9 +510,32 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		}
 	}
 
+	if lettersOnly {
+		return fmt.Sprintf(`WITH viewer AS (SELECT %s::bigint)
+			SELECT letter FROM unnest(ARRAY['#','A','B','C','D','E','F','G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z']) AS az(letter)
+			JOIN LATERAL (SELECT 1 FROM catalog_items ci WHERE %s AND %s = az.letter LIMIT 1) AS hit ON TRUE
+			ORDER BY letter COLLATE "C"`, userArg, strings.Join(conds, " AND "), pinyinLetterSQL), args, true
+	}
+
 	whereSQL := strings.Join(conds, " AND ")
 	pageLimitSQL := buildPageLimitSQL()
 	orderSQL := buildOrderByClause(filter.SortBy, filter.Desc)
+	if pinyinOrder {
+		dir, seek := "ASC", ">="
+		if filter.Desc {
+			dir, seek = "DESC", "<="
+		}
+		orderSQL = fmt.Sprintf("%s %s, %s COLLATE public.goby_pinyin %s, ci.id %s", pinyinLetterSQL, dir, pinyinTitleSQL, dir, dir)
+		pageWhere := whereSQL
+		if filter.StartLetter != "" {
+			pageWhere += fmt.Sprintf(" AND %s %s %s", pinyinLetterSQL, seek, addArg(filter.StartLetter))
+		}
+		countedSQL := "SELECT -1::int AS total_count"
+		if !filter.SkipTotal {
+			countedSQL = fmt.Sprintf("SELECT COUNT(*)::int AS total_count FROM catalog_items ci WHERE %s", pageWhere)
+		}
+		return assembleLongTailPageSQL("", countedSQL, "catalog_items ci", appendCursorCond(pageWhere), orderSQL, pageLimitSQL, userArg, access.UserID > 0), args, true
+	}
 
 	// Fast Path 3: unfiltered library browse streams partial sort indexes directly
 	// without materializing a doubly-referenced matched CTE, stopping after LIMIT+OFFSET

@@ -118,6 +118,18 @@ pub struct AnalyzeVideoSpec {
     pub black_luma_threshold: f32,
 }
 
+/// AnalyzeTimelineSpec is the background request payload for measured audio and bitmap subtitle intervals.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AnalyzeTimelineSpec {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub job_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub input_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub duration_ms: i64,
+}
+
 fn default_resize_image_spec_quality() -> i32 {
     85
 }

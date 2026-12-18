@@ -49,12 +49,12 @@ export class TrackSelector {
     this.deps = deps;
   }
 
-  resetForMediaLoad(): void {
+  resetForMediaLoad(initial?: PlayerMediaTarget['initialPlayback']): void {
     this.prefTracksApplied = false;
     this.seriesMemoryApplied = false;
-    this.subPreferenceTouched = false;
-    this.userAudioTouched = false;
-    this.userSubTouched = false;
+    this.userAudioTouched = initial?.audioIndex !== undefined;
+    this.userSubTouched = initial?.subtitleIndex !== undefined;
+    this.subPreferenceTouched = this.userSubTouched;
     this.pendingInitialAudioTrackIdx = undefined;
   }
 
@@ -331,7 +331,7 @@ export class TrackSelector {
         this.seriesMemoryApplied = true;
       }
       const remembered = this.deps.loadTrackMemory(target.itemId, knownSeriesId);
-      const prefAudio =
+      const prefAudio = this.userAudioTouched ? undefined :
         matchRememberedAudioTrack(resp.audio_tracks, remembered?.audio) ??
         matchPreferredTrackIndex(resp.audio_tracks, prefs.preferred_audio_lang);
       if (prefAudio !== undefined && prefAudio !== resp.selected_audio_idx) {

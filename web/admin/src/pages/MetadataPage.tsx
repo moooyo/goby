@@ -17,6 +17,7 @@ import { MetadataIdentityGraphPanel } from './metadata/MetadataIdentityGraphPane
 import { MetadataLocatorPanel } from './metadata/MetadataLocatorPanel';
 import { MetadataOverviewPanel } from './metadata/MetadataOverviewPanel';
 import { MetadataReidentifyPanel } from './metadata/MetadataReidentifyPanel';
+import { TimelinePreviewPanel } from './metadata/TimelinePreviewPanel';
 import { METADATA_WORKSPACE_TABS, type MetadataWorkspaceTab } from './metadata/metadataHelpers';
 
 interface MetadataBundle {
@@ -614,6 +615,8 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
                     }}
                   />
                 )}
+
+                <TimelinePreviewPanel key={loadedDoc.item_id} client={client} versions={loadedVersions} />
 
                 <MetadataIdentityGraphPanel
                   client={client}

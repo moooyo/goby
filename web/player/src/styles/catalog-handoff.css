@@ -321,34 +321,6 @@
 }
 
 .catalog-handoff .catalog-handoff__empty .catalog-handoff__tool { margin-top: 5px; background: #ffffff0f; }
-.catalog-handoff .catalog-handoff__az {
-  position: fixed;
-  z-index: 3;
-  top: 50%;
-  right: clamp(3px, 1vw, 18px);
-  transform: translateY(-45%);
-  display: grid;
-  padding: 5px 2px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: #19191bdc;
-  backdrop-filter: blur(14px);
-}
-
-.catalog-handoff .catalog-handoff__az button {
-  width: 22px;
-  height: clamp(12px, calc((100dvh - 130px) / 27), 20px);
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--ink2);
-  font-size: 11px;
-  line-height: 1;
-}
-
-.catalog-handoff .catalog-handoff__az button:hover { background: #ffffff0f; color: var(--ink); }
-.catalog-handoff .catalog-handoff__az button[aria-pressed='true'] { background: #f3f2f0; color: #141416; font-weight: 700; }
 .catalog-handoff--search .catalog-handoff__search-header { max-width: 880px; margin: clamp(0px, 2.8vh, 32px) auto 0; }
 .catalog-handoff--search .catalog-handoff__search-box {
   display: flex;
@@ -462,15 +434,6 @@
   .catalog-handoff .catalog-handoff__kinds { order: 2; flex-basis: 100%; }
   .catalog-handoff .catalog-handoff__tools { margin-left: auto; padding-bottom: 0; }
   .catalog-handoff .catalog-handoff__panel { max-height: calc(100dvh - 210px); }
-  .catalog-handoff .catalog-handoff__az {
-    position: static;
-    transform: none;
-    display: flex;
-    gap: 3px;
-    margin-bottom: 12px;
-    overflow-x: auto;
-  }
-  .catalog-handoff .catalog-handoff__az button { flex: 0 0 30px; height: 28px; }
 }
 
 @media (max-width: 360px) {

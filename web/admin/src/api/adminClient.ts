@@ -123,6 +123,7 @@ export class AdminClient {
   readonly listMetadataProviders: OpNoArgs<AdminV1Operations, 'listMetadataProviders'>;
   readonly updateEdition: OpByIdBody<AdminV1Operations, 'updateEdition'>;
   readonly reprobeAsset: OpById<AdminV1Operations, 'reprobeMediaAsset'>;
+  readonly analyzeAsset: OpById<AdminV1Operations, 'analyzeMediaAsset'>;
   readonly rescrapeItem: OpById<AdminV1Operations, 'rescrapeCatalogItem'>;
   readonly reimportItemSidecars: OpById<AdminV1Operations, 'reimportCatalogItemSidecars'>;
 
@@ -156,6 +157,7 @@ export class AdminClient {
     this.listMetadataProviders = a.noArgs('listMetadataProviders');
     this.updateEdition = a.byIdBody('updateEdition', 'itemId', requirePositiveId);
     this.reprobeAsset = a.byId('reprobeMediaAsset', 'assetId', requirePositiveId);
+    this.analyzeAsset = a.byId('analyzeMediaAsset', 'assetId', requirePositiveId);
     this.rescrapeItem = a.byId('rescrapeCatalogItem', 'itemId', requirePositiveId);
     this.reimportItemSidecars = a.byId('reimportCatalogItemSidecars', 'itemId', requirePositiveId);
   }

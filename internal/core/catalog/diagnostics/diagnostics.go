@@ -1026,6 +1026,27 @@ func computeDiagnosticIssues(e MediaDiagnosticEntry) []string {
 	return issues
 }
 
+// GetAssetAnalysisTarget selects an active asset without modifying its probe state.
+func (s *DiagnosticsStore) GetAssetAnalysisTarget(ctx context.Context, assetID int64) (AssetReprobeTarget, error) {
+	if err := s.ensurePool(); err != nil {
+		return AssetReprobeTarget{}, err
+	}
+	var target AssetReprobeTarget
+	err := s.pool.QueryRow(ctx, `
+		SELECT ma.id, ma.library_id, ma.rel_path, ma.media_revision
+		FROM media_assets ma
+		JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
+		WHERE ma.id = $1 AND ma.status = 'active'
+	`, assetID).Scan(&target.AssetID, &target.LibraryID, &target.RelPath, &target.MediaRevision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AssetReprobeTarget{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return AssetReprobeTarget{}, fmt.Errorf("catalog: find asset %d for analysis: %w", assetID, err)
+	}
+	return target, nil
+}
+
 // ResetAssetProbePending resets an active media_assets row to probe_source = 'pending'
 // and returns its target coordinates, or ErrNotFound if the asset does not exist or is inactive.
 func (s *DiagnosticsStore) ResetAssetProbePending(ctx context.Context, assetID int64) (AssetReprobeTarget, error) {

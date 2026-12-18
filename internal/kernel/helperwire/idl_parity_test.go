@@ -94,6 +94,7 @@ func TestGeneratedHelperWireIDLInSync(t *testing.T) {
 		"BuildBIFSpec":         reflect.TypeOf(BuildBIFSpec{}),
 		"DetectMarkersSpec":    reflect.TypeOf(DetectMarkersSpec{}),
 		"AnalyzeVideoSpec":     reflect.TypeOf(AnalyzeVideoSpec{}),
+		"AnalyzeTimelineSpec":  reflect.TypeOf(AnalyzeTimelineSpec{}),
 		"ResizeImageSpec":      reflect.TypeOf(ResizeImageSpec{}),
 		"SubsetFontSpec":       reflect.TypeOf(SubsetFontSpec{}),
 		"ScanFontNamesSpec":    reflect.TypeOf(ScanFontNamesSpec{}),

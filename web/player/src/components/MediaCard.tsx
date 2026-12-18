@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { api, type ItemKind, type ItemSummary } from '../lib/api.ts';
+import { readArtworkAccent } from '../lib/artworkAccent.ts';
 import {
   formatDurationMs,
   formatEpisodeCode,
@@ -20,6 +21,8 @@ interface MediaCardProps {
   language?: 'zh-CN';
   variant?: 'poster' | 'landscape';
   showResumeMeta?: boolean;
+  surface?: 'catalog' | 'favorites' | 'search';
+  catalogLetter?: string;
   onSelect: (item: ItemSummary) => void;
   onQuickPlay?: (item: ItemSummary) => void;
 }
@@ -29,10 +32,13 @@ export function MediaCard({
   language,
   variant = 'poster',
   showResumeMeta = false,
+  surface = 'catalog',
+  catalogLetter,
   onSelect,
   onQuickPlay,
 }: MediaCardProps) {
   const [failedSrc, setFailedSrc] = useState('');
+  const [accent, setAccent] = useState<{ src: string; color: string }>();
   const [favoriteUpdate, setFavoriteUpdate] = useState<{ source: ItemSummary; favorite: boolean }>();
   const preview = usePosterPreview();
   const anchor = useRef<HTMLElement>(null);
@@ -65,7 +71,8 @@ export function MediaCard({
   const imageSrc = rawImageSrc && failedSrc !== rawImageSrc ? rawImageSrc : '';
   const chinese = language === 'zh-CN';
   const kindLabel = chinese ? chineseKindLabels[item.kind] : formatKindLabel(item.kind);
-  const pct = progressPercent(item);
+  const pct = surface !== 'search' && !item.user_state?.watched ? progressPercent(item) : 0;
+  const progressAccent = pct > 0 && imageSrc && accent?.src === imageSrc ? accent.color : undefined;
   const episodeCode = item.kind === 'episode' ? formatEpisodeCode(item.group_num, item.item_num) : '';
   const remaining = showResumeMeta ? formatRemainingMs(item.user_state?.position_ms, item.duration_ms) : '';
   const subtitleParts = showResumeMeta
@@ -73,12 +80,12 @@ export function MediaCard({
     : [
         episodeCode,
         item.release_year ? String(item.release_year) : '',
-        item.community_rating ? `★ ${item.community_rating.toFixed(1)}` : '',
-        !episodeCode && !item.release_year ? kindLabel : '',
+        !episodeCode && (surface !== 'catalog' || !item.release_year) ? kindLabel : '',
       ].filter(Boolean);
 
   return (
-    <article ref={anchor} className={`media-card media-card--${variant}`}
+    <article ref={anchor} className={`media-card media-card--${variant}`} data-catalog-letter={catalogLetter}
+      style={progressAccent ? { '--media-card-progress-accent': progressAccent } as CSSProperties : undefined}
       onPointerEnter={(event) => { if (event.pointerType === 'mouse' || event.pointerType === 'pen') schedulePreview('pointer'); }}
       onPointerLeave={(event) => preview?.leave(event.currentTarget)}
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) preview?.leave(event.currentTarget, true); }}>
@@ -97,6 +104,11 @@ export function MediaCard({
               alt=""
               loading="lazy"
               decoding="async"
+              onLoad={(event) => {
+                if (pct === 0) return;
+                const color = readArtworkAccent(event.currentTarget);
+                if (color) setAccent({ src: imageSrc, color });
+              }}
               onError={() => setFailedSrc(rawImageSrc)}
             />
           ) : (
@@ -107,17 +119,17 @@ export function MediaCard({
           )}
 
           <div className="media-card__badges">
-            {item.user_state?.watched && (
+            {surface === 'catalog' && item.user_state?.watched && (
               <span className="badge badge--watched" title={chinese ? '已看完' : 'Watched'}>
                 <Icon name="check" size={12} />
               </span>
             )}
-            {favorite && (
+            {surface === 'catalog' && favorite && (
               <span className="badge badge--favorite" title={chinese ? '已收藏' : 'Favorite'}>
                 <Icon name="heartFilled" size={12} />
               </span>
             )}
-            {item.kind === 'series' && (item.user_state?.unplayed_count ?? 0) > 0 && (
+            {surface === 'catalog' && item.kind === 'series' && (item.user_state?.unplayed_count ?? 0) > 0 && (
               <span className="badge badge--count">{item.user_state.unplayed_count}</span>
             )}
           </div>

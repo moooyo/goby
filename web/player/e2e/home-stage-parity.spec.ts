@@ -43,6 +43,8 @@ test('derives a signed artwork accent, retains it across shelves, and pages once
   await expect.poll(() => accent(page)).toMatch(/^hsl\(156 /);
   await expect(activeArt(page)).toHaveAttribute('src', featured.backdrop_url);
   await expect(activeArt(page)).toHaveCSS('animation-name', 'none');
+  const pageRail = page.getByRole('navigation', { name: '页面分页' });
+  await expect(pageRail.getByRole('button', { name: '下一页：继续观看' })).toBeVisible();
   await page.getByRole('button', { name: '切换到蓝湾' }).click();
   await expect.poll(() => accent(page)).toMatch(/^hsl\(232 /);
   const heroAccent = await accent(page);
@@ -50,18 +52,23 @@ test('derives a signed artwork accent, retains it across shelves, and pages once
   await page.mouse.move(260, 260);
   for (let index = 0; index < 3; index += 1) await page.mouse.wheel(0, 170);
   await expect(selected(page, '继续观看')).toHaveAttribute('aria-current', 'step');
+  await expect(pageRail.locator('.home-page-next')).toHaveCount(0);
   await expect(activeArt(page)).toHaveAttribute('src', resumed.backdrop_url);
   expect(await accent(page)).toBe(heroAccent);
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
 
   const strip = page.getByRole('group', { name: '继续观看影片' });
   const card = strip.getByRole('button', { name: /归途/ });
+  await expect(selected(page, '继续观看')).toBeFocused();
+  await selected(page, '继续观看').blur();
   await card.hover();
+  await expect(pageRail).toHaveCSS('opacity', '0');
   await page.mouse.wheel(410, 2);
   await expect.poll(() => strip.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
   await page.mouse.wheel(0, 190);
   await expect(selected(page, '继续观看')).toHaveAttribute('aria-current', 'step');
   await selected(page, '继续观看').focus();
+  await expect(pageRail).toHaveCSS('opacity', '1');
   await page.keyboard.press('PageDown');
   await expect(selected(page, '下一集')).toBeFocused();
   await expect(selected(page, '下一集')).toHaveAttribute('aria-current', 'step');

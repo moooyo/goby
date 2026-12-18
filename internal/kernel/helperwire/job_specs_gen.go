@@ -65,6 +65,13 @@ type AnalyzeVideoSpec struct {
 	BlackLumaThreshold float32 `json:"black_luma_threshold,omitempty"`
 }
 
+// AnalyzeTimelineSpec is the background request payload for measured audio and bitmap subtitle intervals.
+type AnalyzeTimelineSpec struct {
+	JobID      string `json:"job_id"`
+	InputURL   string `json:"input_url,omitempty"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
 // ResizeImageSpec is the request payload for op: "run", kind: "resize_image".
 type ResizeImageSpec struct {
 	JobID        string `json:"job_id"`

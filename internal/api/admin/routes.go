@@ -628,6 +628,24 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 	}, h.handleReprobeAsset)
 
 	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:   "analyzeMediaAsset",
+		Method:        http.MethodPost,
+		Path:          "/admin/v1/assets/{assetId}/analyze",
+		Summary:       "Queue background analysis of a media asset for detail timeline previews",
+		Tags:          []string{"Diagnostics"},
+		Auth:          httpedge.AuthAdmin,
+		AuditAction:   "asset.analyze",
+		PathParams:    []httpedge.ParamSpec{idParam("assetId")},
+		SuccessStatus: http.StatusAccepted,
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusAccepted, Body: AssetJobEnqueueResponse{}},
+			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusServiceUnavailable, Body: httpedge.ErrorEnvelope{}},
+		},
+	}, h.handleAnalyzeAsset)
+
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
 		OperationID:         "reprobeLibraryAssets",
 		Method:              http.MethodPost,
 		Path:                "/admin/v1/libraries/{libraryId}/reprobe",

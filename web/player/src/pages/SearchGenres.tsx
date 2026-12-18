@@ -91,7 +91,7 @@ export function SearchGenreResults({ genre, page, onPageChange, onClear, onOpenI
         </div>
       ) : data?.items.length ? (
         <div className="media-grid catalog-handoff__posters">
-          {data.items.map((item) => <MediaCard key={item.id} item={item} language="zh-CN" onSelect={onOpenItem} onQuickPlay={onPlayItem} />)}
+          {data.items.map((item) => <MediaCard key={item.id} item={item} language="zh-CN" surface="search" onSelect={onOpenItem} onQuickPlay={onPlayItem} />)}
         </div>
       ) : (
         <div className="catalog-handoff__empty"><p>{offset && data?.total ? '这一页没有作品。' : '这个类型暂时没有作品。'}</p></div>

@@ -456,7 +456,7 @@ export interface MediaDiagnosticsReport {
   duplicates: MediaDuplicateGroup[];
 }
 
-export interface ReprobeAssetResponse {
+export interface AssetJobEnqueueResponse {
   asset_id: number;
   library_id: number;
   rel_path: string;
@@ -904,7 +904,21 @@ export interface AdminV1Operations {
       assetId: number;
     };
     responses: {
-      202: ReprobeAssetResponse;
+      202: AssetJobEnqueueResponse;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
+      503: ErrorEnvelope;
+    };
+  };
+  /** Queue background analysis of a media asset for detail timeline previews */
+  analyzeMediaAsset: {
+    method: 'POST';
+    path: '/admin/v1/assets/{assetId}/analyze';
+    pathParams: {
+      assetId: number;
+    };
+    responses: {
+      202: AssetJobEnqueueResponse;
       400: ErrorEnvelope;
       404: ErrorEnvelope;
       503: ErrorEnvelope;
@@ -1003,6 +1017,7 @@ export interface AdminV1Routes {
   'POST /admin/v1/items/{itemId}/split': AdminV1Operations['splitCatalogItemVersion'];
   'GET /admin/v1/diagnostics/media': AdminV1Operations['getMediaDiagnostics'];
   'POST /admin/v1/assets/{assetId}/reprobe': AdminV1Operations['reprobeMediaAsset'];
+  'POST /admin/v1/assets/{assetId}/analyze': AdminV1Operations['analyzeMediaAsset'];
   'POST /admin/v1/libraries/{libraryId}/reprobe': AdminV1Operations['reprobeLibraryAssets'];
   'POST /admin/v1/items/{itemId}/rescrape': AdminV1Operations['rescrapeCatalogItem'];
   'POST /admin/v1/items/{itemId}/reimport-sidecars': AdminV1Operations['reimportCatalogItemSidecars'];
@@ -1048,6 +1063,7 @@ export const ADMIN_V1_OPERATION_SPECS = {
   splitCatalogItemVersion: { method: 'POST', path: '/admin/v1/items/{itemId}/split' },
   getMediaDiagnostics: { method: 'GET', path: '/admin/v1/diagnostics/media' },
   reprobeMediaAsset: { method: 'POST', path: '/admin/v1/assets/{assetId}/reprobe' },
+  analyzeMediaAsset: { method: 'POST', path: '/admin/v1/assets/{assetId}/analyze' },
   reprobeLibraryAssets: { method: 'POST', path: '/admin/v1/libraries/{libraryId}/reprobe' },
   rescrapeCatalogItem: { method: 'POST', path: '/admin/v1/items/{itemId}/rescrape' },
   reimportCatalogItemSidecars: { method: 'POST', path: '/admin/v1/items/{itemId}/reimport-sidecars' },

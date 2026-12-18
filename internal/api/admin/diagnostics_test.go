@@ -25,17 +25,18 @@ import (
 type stubMediaDiagnosticsAdmin struct {
 	mu sync.Mutex
 
-	lastFilter       adminapi.MediaDiagnosticsFilter
-	queryReport      adminapi.MediaDiagnosticsReport
-	queryErr         error
-	reprobeAssetID   int64
-	reprobeAssetResp adminapi.ReprobeAssetResponse
-	reprobeAssetErr  error
-	reprobeLibID     int64
-	reprobeLibScope  string
-	reprobeLibLimit  int
-	reprobeLibResp   adminapi.ReprobeLibraryResponse
-	reprobeLibErr    error
+	analyzeAssetID      int64
+	lastFilter          adminapi.MediaDiagnosticsFilter
+	queryReport         adminapi.MediaDiagnosticsReport
+	queryErr            error
+	reprobeAssetID      int64
+	reprobeAssetResp    adminapi.ReprobeAssetResponse
+	reprobeAssetErr     error
+	reprobeLibID        int64
+	reprobeLibScope     string
+	reprobeLibLimit     int
+	reprobeLibResp      adminapi.ReprobeLibraryResponse
+	reprobeLibErr       error
 	rescrapeItemID      int64
 	rescrapeItemResp    adminapi.RescrapeItemResponse
 	rescrapeItemErr     error
@@ -52,6 +53,13 @@ func (s *stubMediaDiagnosticsAdmin) QueryMediaDiagnostics(_ context.Context, fil
 		return adminapi.MediaDiagnosticsReport{}, s.queryErr
 	}
 	return s.queryReport, nil
+}
+
+func (s *stubMediaDiagnosticsAdmin) AnalyzeAsset(_ context.Context, assetID int64) (adminapi.AssetJobEnqueueResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.analyzeAssetID = assetID
+	return adminapi.AssetJobEnqueueResponse{AssetID: assetID, JobID: 8, Kind: jobs.KindMediaAnalysis, Enqueued: true}, nil
 }
 
 func (s *stubMediaDiagnosticsAdmin) ReprobeAsset(_ context.Context, assetID int64) (adminapi.ReprobeAssetResponse, error) {
@@ -382,6 +390,26 @@ func TestGetMediaDiagnosticsValidationAndErrors(t *testing.T) {
 	rec := doDiagReq(t, env.routes, http.MethodGet, "/admin/v1/diagnostics/media", env.adminToken, "")
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 on store error, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPostAnalyzeAsset(t *testing.T) {
+	stub := &stubMediaDiagnosticsAdmin{}
+	env := setupMediaDiagnosticsEnv(t, stub)
+	const path = "/admin/v1/assets/42/analyze"
+	if rec := doDiagReq(t, env.routes, http.MethodPost, path, env.userToken, ""); rec.Code != http.StatusForbidden || stub.analyzeAssetID != 0 {
+		t.Fatalf("non-admin analysis returned %d and reached asset %d", rec.Code, stub.analyzeAssetID)
+	}
+	if rec := doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/assets/0/analyze", env.adminToken, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid asset status = %d", rec.Code)
+	}
+	rec := doDiagReq(t, env.routes, http.MethodPost, path, env.adminToken, "")
+	var result adminapi.AssetJobEnqueueResponse
+	if rec.Code != http.StatusAccepted || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Kind != jobs.KindMediaAnalysis || result.AssetID != 42 || stub.analyzeAssetID != 42 {
+		t.Fatalf("analysis status=%d response=%s asset=%d", rec.Code, rec.Body.String(), stub.analyzeAssetID)
+	}
+	if !strings.Contains(env.auditBuf.String(), `"action":"asset.analyze"`) || !strings.Contains(env.auditBuf.String(), `"target":"asset:42"`) {
+		t.Fatalf("analysis audit missing: %s", env.auditBuf.String())
 	}
 }
 

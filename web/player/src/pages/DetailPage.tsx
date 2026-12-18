@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import type { DetailPlaybackSelection } from '../lib/detailPlaybackSelection.ts';
+import { stageDeckCanScroll, useStageDeckGestures, type DeckDirection } from '../lib/stageDeckGestures.ts';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import { api, type ItemDetail, type ItemSummary } from '../lib/api.ts';
 import { Icon } from '../components/Icons';
+import { StageMediaPreview } from '../components/StageMediaPreview';
 import { DetailAdminToolsSection } from './detail/DetailAdminToolsSection.tsx';
 import { DetailHeroSection } from './detail/DetailHeroSection.tsx';
 import { DetailRecommendationsShelf } from './detail/DetailRecommendationsShelf.tsx';
@@ -13,11 +16,12 @@ interface DetailPageProps {
   itemId: number;
   initialSeasonId?: number;
   allowDownload?: boolean;
+  allowTranscode?: boolean;
   isAdmin?: boolean;
   onBack: () => void;
   onSeasonChange?: (itemId: number, seasonId: number | null) => void;
   onOpenItem: (item: ItemSummary) => void;
-  onPlayItem: (itemId: number, restart?: boolean, assetId?: number, versionId?: number) => void;
+  onPlayItem: (itemId: number, restart?: boolean, assetId?: number, versionId?: number, initialPlayback?: DetailPlaybackSelection) => void;
   onPlayTracks?: (tracks: readonly ItemSummary[], startIndex?: number) => void;
   onEnqueueTrack?: (track: ItemSummary) => void;
   onStateChanged: () => void;
@@ -41,10 +45,11 @@ export function DetailPage(props: DetailPageProps) {
 }
 
 function ItemDetailPage({
-  itemId, initialSeasonId, allowDownload = false, isAdmin = false, onBack, onSeasonChange,
+  itemId, initialSeasonId, allowDownload = false, allowTranscode = false, isAdmin = false, onBack, onSeasonChange,
   onOpenItem, onPlayItem, onPlayTracks, onEnqueueTrack, onStateChanged, onNotify,
 }: DetailPageProps) {
   const queryCache = useQueryCache();
+  const deck = useRef<HTMLDivElement>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<number | null>(null);
   const [chosenSeasonId, setChosenSeasonId] = useState<number>();
   const [focusedEpisodeId, setFocusedEpisodeId] = useState<number>();
@@ -194,9 +199,49 @@ function ItemDetailPage({
     </button>
   );
 
+  const isPlayable = kind !== undefined && isPlayableDetailKind(kind);
+  const versions = detail?.versions ?? [];
+  const explicitVersion = versions.find((version) => version.id === selectedVersionId);
+  const asset = explicitVersion ? playbackAsset(explicitVersion) : detail && automaticPlaybackAsset(detail);
+  const adminAsset = asset ?? (explicitVersion ?? (detail && defaultVersion(detail)))?.assets?.[0];
+  const isDirector = (entry: { role?: string }) => entry.role?.toLowerCase() === 'director';
+  const people = (detail?.entities ?? []).filter((entry) => entry.kind === 'person')
+    .sort((a, b) => Number(isDirector(b)) - Number(isDirector(a)) || a.sort_order - b.sort_order).slice(0, 12);
+  const showAdmin = Boolean(isAdmin && isPlayable && adminAsset);
+  const panels: Panel[] = ['overview'];
+  if (episodes.length) panels.push('episodes');
+  if (tracks.length) panels.push('tracks');
+  if (people.length || recommendations?.length) panels.push('people');
+  if (asset || nextEpisode) panels.push('media');
+  if (showAdmin) panels.push('admin');
+  const panel = panels.includes(activePanel) ? activePanel : 'overview';
+  const panelIndex = panels.indexOf(panel);
+  function selectPanel(key: Panel) {
+    setActivePanel(key);
+    setShowListPicker(false);
+  }
+  function stepPanel(direction: DeckDirection) {
+    const next = panels[panelIndex + direction];
+    if (!next) return false;
+    selectPanel(next);
+    return true;
+  }
+  useStageDeckGestures(deck, stepPanel, (direction) => Boolean(panels[panelIndex + direction]));
+
+  function onDeckKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if ((event.key !== 'PageUp' && event.key !== 'PageDown') || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const target = event.target;
+    if (!(target instanceof Element) || target.closest('input,textarea,select,dialog,[role="menu"],[contenteditable]')) return;
+    const direction = event.key === 'PageDown' ? 1 : -1;
+    if (!stageDeckCanScroll(target, event.currentTarget, direction) && stepPanel(direction)) {
+      event.preventDefault();
+      event.currentTarget.focus({ preventScroll: true });
+    }
+  }
+
   if (!detail) {
     return (
-      <div className="detail-stage">
+      <div ref={deck} className="detail-stage">
         <div className="detail-nav">{backButton}</div>
         <section className="detail-state" role="status" aria-busy={itemQuery.isLoading}>
           {itemQuery.isLoading ? <p>正在载入详情…</p> : (
@@ -208,20 +253,6 @@ function ItemDetailPage({
     );
   }
 
-  const isPlayable = isPlayableDetailKind(detail.kind);
-  const versions = detail.versions ?? [];
-  const explicitVersion = versions.find((version) => version.id === selectedVersionId);
-  const asset = explicitVersion ? playbackAsset(explicitVersion) : automaticPlaybackAsset(detail);
-  const adminAsset = asset ?? (explicitVersion ?? defaultVersion(detail))?.assets?.[0];
-  const people = (detail.entities ?? []).filter((entry) => entry.kind === 'person').slice(0, 12);
-  const showAdmin = Boolean(isAdmin && isPlayable && adminAsset);
-  const panels: Panel[] = ['overview'];
-  if (episodes.length) panels.push('episodes');
-  if (tracks.length) panels.push('tracks');
-  if (people.length || recommendations?.length) panels.push('people');
-  if (asset || nextEpisode) panels.push('media');
-  if (showAdmin) panels.push('admin');
-  const panel = panels.includes(activePanel) ? activePanel : 'overview';
   const labelForPanel = (key: Panel) => key === 'people' && !people.length ? '相似推荐' : panelLabels[key];
   const wideArtwork = detail.artwork_urls?.backdrop || detail.backdrop_url;
   const posterArtwork = detail.artwork_urls?.poster || detail.poster_url;
@@ -236,17 +267,19 @@ function ItemDetailPage({
   const artworkUrl = artwork?.url;
 
   return (
-    <div className="detail-stage" data-panel={panel}>
+    <div ref={deck} className="detail-stage" data-panel={panel} tabIndex={-1} onKeyDown={onDeckKeyDown}>
       {artworkUrl && (
         <img key={artworkUrl} className={`detail-stage-art${artwork?.isPoster ? ' is-poster' : ''}`}
           src={api.resolveMediaUrl(artworkUrl)} alt=""
           onError={() => setFailedArtwork((previous) => new Set(previous).add(artworkUrl))} />
       )}
+      <StageMediaPreview className="detail-stage-preview" itemId={panel === 'episodes' ? focusedEpisode?.id : detail.id}
+        enabled={panel === 'episodes' || (panel === 'overview' && (kind === 'movie' || kind === 'series' || kind === 'episode'))} />
       <div className="detail-nav">{backButton}</div>
       <nav className="detail-page-rail page-rail" aria-label="页面分页">
         {panels.map((key) => (
           <button key={key} type="button" aria-label={labelForPanel(key)} aria-current={key === panel ? 'step' : undefined}
-            onClick={() => { setActivePanel(key); setShowListPicker(false); }}>
+            onClick={() => selectPanel(key)}>
             <span aria-hidden="true" /><em aria-hidden="true">{labelForPanel(key)}</em>
           </button>
         ))}
@@ -256,14 +289,13 @@ function ItemDetailPage({
           <>
             <DetailHeroSection detail={detail} canPlayItem={isPlayable && Boolean(asset)} versions={isPlayable ? versions : []}
               selectedVersion={explicitVersion} onSelectVersionId={setSelectedVersionId} asset={asset} albumTracks={tracks}
-              seasonCount={seasons.length} nextEpisodeToPlay={overviewEpisode} allowDownload={allowDownload}
+              seasonCount={seasons.length} nextEpisodeToPlay={overviewEpisode} allowDownload={allowDownload} allowTranscode={allowTranscode}
               episodesPending={childrenQuery.isLoading || Boolean(childrenQuery.error && !childrenQuery.data)}
               busyAction={busyAction} onBusyChange={setBusyAction} showListPicker={showListPicker}
               onToggleListPicker={() => setShowListPicker((show) => !show)} onCloseListPicker={() => setShowListPicker(false)}
-              onPlayItem={(id, restart) => {
-                if (id === detail.id && explicitVersion) onPlayItem(id, restart, undefined, explicitVersion.id);
-                else onPlayItem(id, restart);
-              }}
+              onPlayItem={(id, restart, initialPlayback) => onPlayItem(
+                id, restart, undefined, id === detail.id ? explicitVersion?.id : undefined, initialPlayback,
+              )}
               onPlayTracks={onPlayTracks} onEnqueueTrack={onEnqueueTrack}
               onToggleWatched={() => void toggleWatched()} onToggleFavorite={() => void toggleFavorite()}
               onDownloadAsset={(id) => void handleDownloadAsset(id)} onNotify={onNotify} />

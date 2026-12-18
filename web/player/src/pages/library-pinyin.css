@@ -1,0 +1,61 @@
+.pinyin-rail {
+  position: fixed;
+  z-index: 6;
+  top: calc(50% + 24px);
+  right: clamp(3px, 1.4vw, 20px);
+  transform: translateY(-50%);
+  display: grid;
+  padding: 8px 0;
+  border: 1px solid rgb(255 255 255 / 10%);
+  border-radius: 999px;
+  background: rgb(20 20 22 / 36%);
+  backdrop-filter: blur(14px);
+  touch-action: none;
+  user-select: none;
+}
+
+.pinyin-rail button {
+  width: 26px;
+  height: clamp(8px, calc((100dvh - 138px) / 27), 20px);
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: rgb(243 242 240 / 60%);
+  font: 600 11px/1 var(--sans);
+  cursor: pointer;
+}
+
+.pinyin-rail button:disabled { color: rgb(243 242 240 / 24%); cursor: default; }
+.pinyin-rail button:hover:not(:disabled) { color: #f3f2f0; }
+.pinyin-rail button[aria-pressed='true'] { background: #f3f2f0; color: #111; font-weight: 700; }
+
+.pinyin-rail__bubble {
+  position: absolute;
+  right: calc(100% + 14px);
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  border: 1px solid rgb(255 255 255 / 12%);
+  border-radius: 16px;
+  background: rgb(24 24 27 / 84%);
+  box-shadow: 0 12px 36px rgb(0 0 0 / 45%);
+  backdrop-filter: blur(18px);
+  color: #f3f2f0;
+  font: 900 28px/1 var(--serif);
+  pointer-events: none;
+}
+
+.catalog-handoff--library:has(.pinyin-rail) { padding-inline-end: max(var(--catalog-gutter), 30px); }
+
+@media (max-width: 719px) {
+  .pinyin-rail { top: 50%; padding: 5px 0; }
+  .pinyin-rail button { width: 20px; font-size: 10px; }
+}
+
+@media (max-height: 510px) {
+  .pinyin-rail { top: calc(50% - 6px); padding: 3px 0; }
+  .pinyin-rail button { font-size: clamp(7px, 2.2dvh, 10px); }
+}

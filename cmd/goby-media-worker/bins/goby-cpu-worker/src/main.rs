@@ -6,7 +6,9 @@ use std::time::Duration;
 use serde_json::value::RawValue;
 
 use goby_audio::{run_audio_cmaf, AudioSessionPool};
-use goby_cpu_jobs::{analyze_video, bif, detect_markers, extract_subs, imaging, probe, remux};
+use goby_cpu_jobs::{
+    analyze_timeline, analyze_video, bif, detect_markers, extract_subs, imaging, probe, remux,
+};
 use goby_font_subset::{
     parse_scan_font_names_spec, parse_subset_font_spec, run_scan_font_names, run_subset_font,
 };
@@ -178,7 +180,33 @@ fn execute_stateless_job(
                 );
             };
             let jid = spec.job_id.clone();
-            (jid, bif::run_build_bif(&spec, input, out_file, cancel), None)
+            (
+                jid,
+                bif::run_build_bif(&spec, input, out_file, cancel),
+                None,
+            )
+        }
+        goby_helper_wire::JOB_KIND_ANALYZE_TIMELINE => {
+            let spec: goby_helper_wire::AnalyzeTimelineSpec =
+                match goby_helper_wire::parse_raw_spec(spec, kind) {
+                    Ok(spec) => spec,
+                    Err(err) => {
+                        return (
+                            String::new(),
+                            JobResult::error("invalid_request", false, err.to_string()),
+                            None,
+                        )
+                    }
+                };
+            let Some(out_file) = output else {
+                return (
+                    spec.job_id,
+                    JobResult::error("invalid_request", false, "analyze_timeline requires output"),
+                    None,
+                );
+            };
+            let result = analyze_timeline::run(&spec, input, out_file, cancel);
+            (spec.job_id, result, None)
         }
         "analyze_video" => {
             let spec = match analyze_video::parse_analyze_video_spec(spec) {
@@ -502,6 +530,7 @@ fn main() -> ExitCode {
                     "extract_subs".to_string(),
                     "build_bif".to_string(),
                     "analyze_video".to_string(),
+                    goby_helper_wire::JOB_KIND_ANALYZE_TIMELINE.to_string(),
                     "detect_markers".to_string(),
                     "resize_image".to_string(),
                     "subset_font".to_string(),

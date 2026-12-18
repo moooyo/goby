@@ -39,6 +39,7 @@ type MediaTimelineResponse struct {
 	ResumeMS               *int64                  `json:"resume_ms,omitempty"`
 	Markers                []MediaTimelineMarker   `json:"markers"`
 	TrickplayURL           string                  `json:"trickplay_url,omitempty"`
+	AnalysisURL            string                  `json:"analysis_url,omitempty"`
 	Subtitles              []MediaTimelineSubtitle `json:"subtitles"`
 }
 
@@ -102,6 +103,9 @@ func (h *Handler) handleMediaTimeline(w http.ResponseWriter, r *http.Request, pr
 	}
 	claims := blobClaimsForPrincipal(principal)
 	ttl := h.blobTicketTTL()
+	if key := part.asset.TimelineAnalysisBlobKey; key != "" {
+		response.AnalysisURL, _ = h.mediaPlane.SignedDerivedBlobURL(key, claims, ttl)
+	}
 	for _, attachment := range part.asset.Attachments {
 		if strings.EqualFold(attachment.Filename, mediaplane.TrickplayBIFFilename) && attachment.BlobKey != "" {
 			response.TrickplayURL, _ = h.mediaPlane.SignedDerivedBlobURL(attachment.BlobKey, claims, ttl)

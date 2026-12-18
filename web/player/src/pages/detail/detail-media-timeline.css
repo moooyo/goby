@@ -55,7 +55,15 @@
 .detail-timeline-subtitle-track { position: relative; height: 20px; background: rgb(243 242 240 / 12%); border-radius: 4px; }
 .detail-timeline-subtitle-track svg { display: block; width: 100%; height: 100%; }
 .detail-timeline-subtitle-track svg path { fill: none; stroke: var(--detail-ink); stroke-width: 4px; stroke-linecap: round; }
-.detail-timeline-subtitle-track::after { content: ''; position: absolute; left: var(--timeline-position); top: 0; bottom: 0; border-inline-start: 2px solid var(--detail-accent); }
+.detail-timeline-waveform { position: relative; height: 46px; background: #18191c; border-radius: 5px; }
+.detail-timeline-waveform svg { width: 100%; height: 100%; }
+.detail-timeline-waveform path { fill: none; stroke-width: 1.5px; stroke-linecap: round; }
+.detail-timeline-waveform-peaks { stroke: #e3b46d; }
+.detail-timeline-waveform-gaps { stroke: currentColor; stroke-dasharray: 1 4; opacity: .35; }
+:is(.detail-timeline-subtitle-track, .detail-timeline-waveform)::after { content: ''; position: absolute; left: var(--timeline-position); top: 0; bottom: 0; border-inline-start: 2px solid var(--detail-accent); }
+@media (forced-colors: active) {
+  .detail-timeline-waveform-peaks { stroke: CanvasText; }
+}
 .detail-timeline-cue { min-height: 1.35em; color: var(--detail-ink); white-space: pre-line; }
 
 @media (pointer: coarse) {

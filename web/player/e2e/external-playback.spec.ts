@@ -26,14 +26,19 @@ test('requires authorization and explicit confirmation before handing off an ori
   });
   await page.goto('/#/item/1');
   await expect(page.getByRole('heading', { name: detail.title, exact: true })).toBeVisible();
-  const open = page.getByRole('button', { name: '外部播放', exact: true });
-  await expect(open).toHaveCount(0);
+  const playerPicker = page.getByRole('button', { name: /^播放器：/ });
+  await playerPicker.click();
+  await expect(page.getByRole('menuitemradio', { name: /内置播放器/ })).toHaveCount(1);
+  await expect(page.getByRole('menuitemradio', { name: /手动复制链接/ })).toHaveCount(0);
+  await page.keyboard.press('Escape');
   expect(requests).toBe(0);
 
   allowDownload = true;
   await page.reload();
-  await expect(open).toBeVisible();
+  await playerPicker.click();
+  await page.getByRole('menuitemradio', { name: /手动复制链接/ }).click();
   expect(requests).toBe(0);
+  const open = page.getByRole('button', { name: '手动复制链接 · 播放', exact: true });
   await open.click();
   const dialog = page.getByRole('dialog', { name: '外部播放' });
   const url = new URL(playbackURL, page.url()).href;

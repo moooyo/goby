@@ -3,7 +3,7 @@ import { useEffect, useRef, type RefObject } from 'react';
 export type DeckDirection = -1 | 1;
 
 // Keep scrollable content, rails, and interactive inputs in control of their gestures.
-const NATIVE_TARGETS = '.home-rail-cards,.home-page-rail,input,textarea,select,[contenteditable]';
+const NATIVE_TARGETS = '.home-rail-cards,.home-page-rail,.detail-page-rail,.detail-episode-rail,.detail-cast-rail,.detail-recommendations-rail,.detail-media-timeline,input,textarea,select,dialog,[role="menu"],[contenteditable]';
 const GESTURE_PAUSE_MS = 180;
 const WHEEL_TRAVEL = 42;
 const SWIPE_TRAVEL = 54;
@@ -13,7 +13,7 @@ function scrollRoom(element: Element, direction: DeckDirection) {
   return direction > 0 ? element.scrollHeight - element.clientHeight - element.scrollTop : element.scrollTop;
 }
 
-function canScroll(target: Element, deck: HTMLElement, direction: DeckDirection) {
+export function stageDeckCanScroll(target: Element, deck: HTMLElement, direction: DeckDirection) {
   for (let ancestor: Element | null = target; ancestor; ancestor = ancestor.parentElement) {
     if (/^(auto|scroll)$/.test(getComputedStyle(ancestor).overflowY) && scrollRoom(ancestor, direction) > 2) return true;
     if (ancestor === deck) break;
@@ -57,7 +57,7 @@ export function useStageDeckGestures(deckRef: RefObject<HTMLDivElement | null>, 
         turnedInWheelGesture = false;
       }
       lastWheel = now;
-      if (canScroll(target, deck, direction) || !state.current.canStep(direction)) {
+      if (stageDeckCanScroll(target, deck, direction) || !state.current.canStep(direction)) {
         wheelTravel = 0;
         return;
       }
@@ -74,7 +74,7 @@ export function useStageDeckGestures(deckRef: RefObject<HTMLDivElement | null>, 
       const target = event.target;
       const contact = event.touches[0];
       if (event.touches.length !== 1 || !(target instanceof Element) || target.closest(`${NATIVE_TARGETS},a,button`)) return;
-      swipe = { target, x: contact.clientX, y: contact.clientY, up: canScroll(target, deck, -1), down: canScroll(target, deck, 1) };
+      swipe = { target, x: contact.clientX, y: contact.clientY, up: stageDeckCanScroll(target, deck, -1), down: stageDeckCanScroll(target, deck, 1) };
     }
 
     function onTouchEnd(event: TouchEvent) {

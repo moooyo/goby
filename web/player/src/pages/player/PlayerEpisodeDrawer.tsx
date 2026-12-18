@@ -1,7 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { computeEpisodeProgressPct, groupEpisodesBySeason } from '../../lib/episodes.ts';
-import { formatEpisodeCode, formatTimestampMs } from '../../lib/format.ts';
+import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
 import { Icon } from '../../components/Icons';
+import { api, type ItemSummary } from '../../lib/api.ts';
+import { computeEpisodeProgressPct, groupEpisodesBySeason } from '../../lib/episodes.ts';
+import { formatEpisodeCode } from '../../lib/format.ts';
 import { shallowEqual, usePlayerSelector } from './playerContext.tsx';
 import { blurOnPointerClick } from './types.ts';
 
@@ -12,206 +14,146 @@ export interface PlayerEpisodeDrawerProps {
   readonly onClose: () => void;
 }
 
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+function episodeDuration(durationMs: number) {
+  return durationMs < 60_000 ? `${Math.max(1, Math.round(durationMs / 1000))} 秒` : `${Math.round(durationMs / 60_000)} 分钟`;
+}
 
-export const PlayerEpisodeDrawer = memo(function PlayerEpisodeDrawer({
-  open,
-  currentItemId,
-  onSelectEpisode,
-  onClose,
-}: PlayerEpisodeDrawerProps) {
-  const { episodes, currentSeasonNum } = usePlayerSelector(
-    (s) => ({ episodes: s.seriesEpisodes, currentSeasonNum: s.item?.group_num }),
+function seasonLabel(season: number) {
+  return season === 0 ? '特别篇' : `第 ${season} 季`;
+}
+
+function EpisodeArtwork({ episode }: { episode: ItemSummary }) {
+  const [failed, setFailed] = useState<string[]>([]);
+  const artwork = [episode.backdrop_url, episode.poster_url].find((url) => url && !failed.includes(url));
+  return artwork ? <img key={artwork} src={api.resolveMediaUrl(artwork)} alt="" decoding="async" loading="lazy"
+    onError={() => setFailed((previous) => [...previous, artwork])} />
+    : <span className="player-episode-row__placeholder"><Icon name="series" size={27} /></span>;
+}
+
+export const PlayerEpisodeDrawer = memo(function PlayerEpisodeDrawer(props: PlayerEpisodeDrawerProps) {
+  if (!props.open) return null;
+  return <EpisodeRail {...props} />;
+});
+
+function EpisodeRail({ currentItemId, onSelectEpisode, onClose }: Omit<PlayerEpisodeDrawerProps, 'open'>) {
+  const { episodes, currentSeasonNum, paused } = usePlayerSelector(
+    (s) => ({ episodes: s.seriesEpisodes, currentSeasonNum: s.item?.group_num, paused: s.paused }),
     shallowEqual,
   );
   const seasons = useMemo(() => groupEpisodesBySeason(episodes), [episodes]);
-  const [selectedSeason, setSelectedSeason] = useState<number>(
-    currentSeasonNum ?? seasons[0]?.seasonNumber ?? 1,
-  );
-  const drawerRef = useRef<HTMLElement>(null);
-  const activeRowRef = useRef<HTMLButtonElement | null>(null);
+  const initialSeason = seasons.find((s) => s.episodes.some(({ id }) => id === currentItemId))?.seasonNumber ?? currentSeasonNum;
+  const [selectedSeason, setSelectedSeason] = useState(initialSeason);
+  const activeGroup = seasons.find(({ seasonNumber }) => seasonNumber === selectedSeason) ?? seasons[0];
+  const [edges, setEdges] = useState({ previous: false, next: false });
+  const drawer = useRef<HTMLElement>(null);
+  const rail = useRef<HTMLDivElement>(null);
+  const activeRow = useRef<HTMLButtonElement>(null);
 
-  // Trap keyboard focus inside the modal drawer and restore prior focus on close.
+  useModalFocusTrap({ active: Boolean(activeGroup), containerRef: drawer, initialFocusRef: activeRow });
+
   useEffect(() => {
-    if (!open) return;
-    const container = drawerRef.current;
-    if (!container) return;
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    const getFocusable = () =>
-      Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-        (el) => el.offsetParent !== null,
-      );
-    const focusables = getFocusable();
-    (activeRowRef.current ?? focusables[0])?.focus();
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Tab') return;
-      const items = getFocusable();
-      if (items.length === 0) return;
-      const first = items[0]!;
-      const last = items[items.length - 1]!;
-      const current = document.activeElement as HTMLElement | null;
-      if (event.shiftKey) {
-        if (!current || current === first || !container.contains(current)) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (!current || current === last || !container.contains(current)) {
-        event.preventDefault();
-        first.focus();
-      }
+    const node = rail.current;
+    if (!node) return;
+    const updateEdges = () => {
+      const previous = node.scrollLeft > 2;
+      const next = node.scrollLeft + node.clientWidth < node.scrollWidth - 2;
+      setEdges((current) => current.previous === previous && current.next === next ? current : { previous, next });
     };
+    updateEdges();
+    const observer = new ResizeObserver(updateEdges);
+    observer.observe(node);
+    node.addEventListener('scroll', updateEdges, { passive: true });
+    return () => { observer.disconnect(); node.removeEventListener('scroll', updateEdges); };
+  }, [activeGroup?.seasonNumber, activeGroup?.episodes.length]);
 
-    container.addEventListener('keydown', onKeyDown);
-    return () => {
-      container.removeEventListener('keydown', onKeyDown);
-      if (previouslyFocused && document.contains(previouslyFocused)) {
-        previouslyFocused.focus();
-      }
-    };
-  }, [open]);
+  if (!activeGroup) return null;
 
-  useEffect(() => {
-    if (!open) return;
-    if (currentSeasonNum !== undefined && seasons.some((s) => s.seasonNumber === currentSeasonNum)) {
-      setSelectedSeason(currentSeasonNum);
-    } else if (seasons[0]) {
-      setSelectedSeason(seasons[0].seasonNumber);
-    }
-  }, [open, currentSeasonNum, seasons]);
-
-  useEffect(() => {
-    if (!open) return;
-    const raf = window.requestAnimationFrame(() => {
-      activeRowRef.current?.scrollIntoView({ block: 'nearest' });
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [open, selectedSeason]);
-
-  if (!open || seasons.length === 0) {
-    return null;
+  function move(direction: -1 | 1) {
+    const node = rail.current;
+    if (!node || (direction < 0 ? !edges.previous : !edges.next)) return;
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    node.scrollBy({ left: direction * node.clientWidth * 0.8, behavior: reduceMotion ? 'instant' : 'smooth' });
   }
 
-  const activeGroup =
-    seasons.find((s) => s.seasonNumber === selectedSeason) ?? seasons[0]!;
-
   return (
-    <div
-      className="player-drawer-backdrop"
-      role="presentation"
-      onClick={(e) => {
-        e.stopPropagation();
-        onClose();
-      }}
-      onPointerDown={(e) => e.stopPropagation()}
-    >
-      <aside
-        ref={drawerRef}
-        className="player-episode-drawer"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Episode selector"
-        data-testid="player-episode-drawer"
-        onClick={(e) => e.stopPropagation()}
-        onPointerDown={(e) => e.stopPropagation()}
-      >
+    <div className="player-drawer-backdrop" role="presentation"
+      onClick={(event) => { event.stopPropagation(); onClose(); }} onPointerDown={(event) => event.stopPropagation()}>
+      <aside ref={drawer} className="player-episode-drawer" role="dialog" aria-modal="true" aria-label="选集"
+        data-testid="player-episode-drawer" onClick={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
         <div className="player-episode-drawer__header">
-          <div>
-            <strong>Episodes</strong>
-            <span className="player-episode-drawer__count">
-              {activeGroup.episodes.length} in{' '}
-              {activeGroup.seasonNumber === 0 ? 'Specials' : `Season ${activeGroup.seasonNumber}`}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="btn btn--ghost btn--icon"
-            aria-label="Close episodes"
-            title="Close (E / Esc)"
-            onClick={(e) => {
-              blurOnPointerClick(e);
-              onClose();
-            }}
-          >
-            <Icon name="close" size={16} />
-          </button>
+          <h2>选集</h2>
+          {seasons.length > 1 && (
+            <div className="player-episode-drawer__seasons" role="group" aria-label="选择季度">
+              {seasons.map((season, index) => (
+                <button key={season.seasonNumber} type="button" className="player-season-pill"
+                  aria-pressed={season.seasonNumber === activeGroup.seasonNumber}
+                  onClick={() => setSelectedSeason(season.seasonNumber)}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+                    event.preventDefault();
+                    const direction = event.key === 'ArrowRight' ? 1 : -1;
+                    const next = (index + direction + seasons.length) % seasons.length;
+                    setSelectedSeason(seasons[next]!.seasonNumber);
+                    event.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus();
+                  }}>
+                  {seasonLabel(season.seasonNumber)}
+                </button>
+              ))}
+            </div>
+          )}
+          <span className="player-episode-drawer__count">{activeGroup.episodes.length} 集</span>
+          <button type="button" className="player-episode-drawer__close" aria-label="关闭选集" title="关闭选集（E / Esc）"
+            onClick={(event) => { blurOnPointerClick(event); onClose(); }}><Icon name="close" size={17} /></button>
         </div>
 
-        {seasons.length > 1 && (
-          <div className="player-episode-drawer__seasons" role="tablist" aria-label="Seasons">
-            {seasons.map((s, idx) => (
-              <button
-                key={s.seasonNumber}
-                type="button"
-                role="tab"
-                aria-selected={s.seasonNumber === activeGroup.seasonNumber}
-                className={`player-season-pill ${
-                  s.seasonNumber === activeGroup.seasonNumber ? 'is-active' : ''
-                }`}
-                onClick={(e) => {
-                  blurOnPointerClick(e);
-                  setSelectedSeason(s.seasonNumber);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-                    e.preventDefault();
-                    const dir = e.key === 'ArrowRight' ? 1 : -1;
-                    const nextIdx = (idx + dir + seasons.length) % seasons.length;
-                    setSelectedSeason(seasons[nextIdx]!.seasonNumber);
-                  }
-                }}
-              >
-                {s.seasonNumber === 0 ? 'Specials' : `S${s.seasonNumber}`}
-              </button>
-            ))}
-          </div>
-        )}
-
-        <div className="player-episode-drawer__list">
-          {activeGroup.episodes.map((ep) => {
-            const isCurrent = ep.id === currentItemId;
-            const code = formatEpisodeCode(ep.group_num, ep.item_num);
-            const pct = computeEpisodeProgressPct(ep);
-            return (
-              <button
-                key={ep.id}
-                ref={isCurrent ? activeRowRef : undefined}
-                type="button"
-                className={`player-episode-row ${isCurrent ? 'is-current' : ''}`}
-                aria-current={isCurrent ? 'true' : undefined}
-                onClick={(e) => {
-                  blurOnPointerClick(e);
-                  if (isCurrent) {
-                    onClose();
-                  } else {
-                    onSelectEpisode(ep.id);
-                  }
-                }}
-              >
-                <div className="player-episode-row__top">
-                  <span className="player-episode-row__code">
-                    {code || `#${ep.item_num ?? ep.id}`}
+        <div className="player-episode-drawer__strip">
+          <div key={activeGroup.seasonNumber} ref={rail} className="player-episode-drawer__list" role="group"
+            aria-label={`${seasonLabel(activeGroup.seasonNumber)}剧集`}>
+            {activeGroup.episodes.map((episode, index) => {
+              const isCurrent = episode.id === currentItemId;
+              const code = formatEpisodeCode(episode.group_num, episode.item_num);
+              const progress = computeEpisodeProgressPct(episode);
+              const status = isCurrent ? paused ? '当前剧集' : '正在播放' : episode.user_state.watched ? '已看完' : '';
+              const number = String(episode.item_num ?? index + 1).padStart(2, '0');
+              return (
+                <button key={episode.id} ref={isCurrent ? activeRow : undefined} type="button" className="player-episode-row"
+                  aria-label={[code, episode.title, status].filter(Boolean).join(' · ')} aria-current={isCurrent ? 'true' : undefined}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+                    event.preventDefault();
+                    const sibling = event.key === 'ArrowLeft' ? event.currentTarget.previousElementSibling : event.currentTarget.nextElementSibling;
+                    if (sibling instanceof HTMLButtonElement) sibling.focus();
+                  }}
+                  onClick={(event) => {
+                    blurOnPointerClick(event);
+                    if (isCurrent) onClose();
+                    else onSelectEpisode(episode.id);
+                  }}>
+                  <span className="player-episode-row__art">
+                    <EpisodeArtwork episode={episode} />
+                    <span className="player-episode-row__number" aria-hidden="true">{number}</span>
+                    {isCurrent ? <span className="player-episode-row__now"><Icon name="audio" size={13} />{status}</span>
+                      : episode.user_state.watched && <span className="player-episode-row__watched" aria-hidden="true"><Icon name="check" size={14} /></span>}
+                    {progress > 0 && !episode.user_state.watched && <span className="player-episode-row__progress" style={{ width: `${progress}%` }} />}
                   </span>
                   <span className="player-episode-row__meta">
-                    {isCurrent && <span className="player-episode-row__now">Playing</span>}
-                    {ep.user_state?.watched && !isCurrent && (
-                      <Icon name="check" size={13} />
-                    )}
-                    {ep.duration_ms ? formatTimestampMs(ep.duration_ms) : ''}
+                    <strong className="player-episode-row__title">{episode.title}</strong>
+                    {!!episode.duration_ms && <span>{episodeDuration(episode.duration_ms)}</span>}
                   </span>
-                </div>
-                <div className="player-episode-row__title">{ep.title}</div>
-                {pct > 0 && pct < 100 && (
-                  <div className="player-episode-row__progress">
-                    <div style={{ width: `${pct}%` }} />
-                  </div>
-                )}
-              </button>
-            );
-          })}
+                </button>
+              );
+            })}
+          </div>
+          {(edges.previous || edges.next) && (
+            <>
+              <button type="button" className="player-episode-drawer__arrow is-previous" aria-label="向前浏览剧集" aria-disabled={!edges.previous}
+                onClick={() => move(-1)}><Icon name="chevronRight" size={21} /></button>
+              <button type="button" className="player-episode-drawer__arrow is-next" aria-label="向后浏览剧集" aria-disabled={!edges.next}
+                onClick={() => move(1)}><Icon name="chevronRight" size={21} /></button>
+            </>
+          )}
         </div>
       </aside>
     </div>
   );
-});
+}

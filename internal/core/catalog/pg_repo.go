@@ -345,7 +345,8 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		SELECT
 			ma.id, ia.version_id, ia.part_index, ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
 			ma.fingerprint, ma.container, ma.duration_ms, ma.bitrate_bps, ma.media_revision, ma.status, ma.probe_source,
-			ma.streams, ma.attachments, ma.markers
+			ma.streams, ma.attachments, ma.markers,
+			CASE WHEN ma.timeline_analysis_revision = ma.media_revision THEN ma.timeline_analysis_blob_key ELSE '' END
 		FROM item_assets ia
 		JOIN media_assets ma ON ma.id = ia.asset_id
 		ORDER BY ia.version_id ASC, ia.part_index ASC, ma.id ASC
@@ -528,7 +529,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 			&ma.ID, &ma.VersionID, &ma.PartIndex, &ma.LibraryID, &ma.RelPath,
 			&ma.FileSize, &ma.MtimeNS, &ma.Fingerprint, &ma.Container,
 			&ma.DurationMS, &ma.BitrateBPS, &ma.MediaRevision, &ma.Status, &ma.ProbeSource,
-			&streamsRaw, &attachmentsRaw, &markersRaw,
+			&streamsRaw, &attachmentsRaw, &markersRaw, &ma.TimelineAnalysisBlobKey,
 		); err != nil {
 			aRows.Close()
 			return nil, fmt.Errorf("catalog: scan media_asset: %w", err)
@@ -774,7 +775,7 @@ func (r *PGRepository) LoadUserItemStates(ctx context.Context, userID int64, ite
 		JOIN libraries l ON l.id = ci.library_id
 		LEFT JOIN user_item_state uis
 			ON uis.user_id = $1 AND uis.item_id = ci.id
-		` + liveContainerCountJoinSQL + `
+		`+liveContainerCountJoinSQL+`
 		LEFT JOIN user_container_state ucs
 			ON ucs.user_id = $1 AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme
 		WHERE ci.id = ANY($2::bigint[])

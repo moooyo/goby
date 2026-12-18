@@ -31,6 +31,7 @@ const (
 	JobKindExtractSubs      = "extract_subs"
 	JobKindBuildBIF         = "build_bif"
 	JobKindAnalyzeVideo     = "analyze_video"
+	JobKindAnalyzeTimeline  = "analyze_timeline"
 	JobKindResizeImage      = "resize_image"
 	JobKindDetectMarkers    = "detect_markers"
 	JobKindSubsetFont       = "subset_font"

@@ -2903,6 +2903,8 @@ func TestScannerSingleFileErrorToleranceAndDiscFragmentSkip(t *testing.T) {
 	_ = mem.Put("Movies/Bluray/BDMV/STREAM/00001.m2ts", []byte("raw-stream"), t0, "")
 	_ = mem.Put("Movies/Bluray/BDMV/BACKUP/00002.m2ts", []byte("raw-backup"), t0, "")
 	_ = mem.Put("Movies/DVD/VIDEO_TS/VTS_01_1.ts", []byte("raw-dvd"), t0, "")
+	_ = mem.Put(storage.StagePreviewDir+"/10/theme.mp4", goodMP4, t0, "")
+	_ = mem.Put(storage.StagePreviewDir+"/10/theme.mp3", []byte("theme-only audio"), t0, "")
 
 	backend := &failingOpenBackend{
 		Backend: mem,

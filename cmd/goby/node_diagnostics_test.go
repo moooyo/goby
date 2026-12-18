@@ -13,6 +13,7 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -31,6 +32,13 @@ type fakeDiagnosticsStore struct {
 
 func (f *fakeDiagnosticsStore) QueryMediaDiagnostics(_ context.Context, _ diagnostics.MediaDiagnosticsFilter) (diagnostics.MediaDiagnosticsReport, error) {
 	return f.report, f.queryErr
+}
+
+func (f *fakeDiagnosticsStore) GetAssetAnalysisTarget(_ context.Context, assetID int64) (diagnostics.AssetReprobeTarget, error) {
+	if assetID != f.resetAsset.AssetID {
+		return diagnostics.AssetReprobeTarget{}, catalog.ErrNotFound
+	}
+	return f.resetAsset, nil
 }
 
 func (f *fakeDiagnosticsStore) ResetAssetProbePending(_ context.Context, _ int64) (diagnostics.AssetReprobeTarget, error) {
@@ -64,6 +72,37 @@ func TestNewNodeMediaDiagnosticsAdapterNilPools(t *testing.T) {
 	got := adminapi.NewMediaDiagnosticsAdmin(nil, nil, nil, nil)
 	if got != nil {
 		t.Fatalf("expected untyped nil interface when store is nil, got %#v", got)
+	}
+}
+
+func TestNodeAnalysisRequestIsRevisionScoped(t *testing.T) {
+	ctx := context.Background()
+	q := jobs.NewPGQueue(pgtest.Open(t))
+	runner := jobs.NewRunner(q, jobs.RunnerConfig{NodeID: "analysis-test-node"})
+	store := &fakeDiagnosticsStore{resetAsset: diagnostics.AssetReprobeTarget{AssetID: 55, LibraryID: 2, MediaRevision: 3}}
+	adapter := adminapi.NewMediaDiagnosticsAdmin(store, runner, nil, nil)
+	first, err := adapter.AnalyzeAsset(ctx, 55)
+	if err != nil || !first.Enqueued {
+		t.Fatalf("first analysis: %+v, %v", first, err)
+	}
+	second, err := adapter.AnalyzeAsset(ctx, 55)
+	if err != nil || second.Enqueued {
+		t.Fatalf("duplicate analysis: %+v, %v", second, err)
+	}
+	store.resetAsset.MediaRevision++
+	third, err := adapter.AnalyzeAsset(ctx, 55)
+	if err != nil || !third.Enqueued || third.JobID == first.JobID {
+		t.Fatalf("new revision analysis: %+v, %v", third, err)
+	}
+	queued, err := q.ListRecent(ctx, 20, jobs.StateQueued, jobs.KindMediaAnalysis)
+	if err != nil || len(queued) != 2 {
+		t.Fatalf("queued analyses = %d, %v", len(queued), err)
+	}
+	for _, j := range queued {
+		var p media.AnalysisPayload
+		if err := json.Unmarshal(j.Payload, &p); err != nil || p.AssetID != 55 || p.RelPath != "" || p.LibraryID != 0 || p.MediaRevision < 3 || p.MediaRevision > 4 {
+			t.Fatalf("invalid analysis payload: %+v, %v", p, err)
+		}
 	}
 }
 

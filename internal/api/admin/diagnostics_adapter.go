@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/media"
 )
 
 const (
@@ -22,6 +24,7 @@ const (
 // mutations. Satisfied by *diagnostics.DiagnosticsStore.
 type DiagnosticsStore interface {
 	QueryMediaDiagnostics(ctx context.Context, filter diagnostics.MediaDiagnosticsFilter) (diagnostics.MediaDiagnosticsReport, error)
+	GetAssetAnalysisTarget(ctx context.Context, assetID int64) (diagnostics.AssetReprobeTarget, error)
 	ResetAssetProbePending(ctx context.Context, assetID int64) (diagnostics.AssetReprobeTarget, error)
 	ResetLibraryProbesPending(ctx context.Context, libraryID int64, scope string, limit int) ([]diagnostics.AssetReprobeTarget, error)
 	GetItemRescrapeTarget(ctx context.Context, itemID int64) (diagnostics.ItemRescrapeTarget, error)
@@ -81,6 +84,28 @@ func (a *mediaDiagnosticsAdminAdapter) QueryMediaDiagnostics(
 		}
 	}
 	return rep, nil
+}
+
+func (a *mediaDiagnosticsAdminAdapter) AnalyzeAsset(ctx context.Context, assetID int64) (AssetJobEnqueueResponse, error) {
+	if a.jobsRunner == nil {
+		return AssetJobEnqueueResponse{}, httpedge.ServiceUnavailable("media analysis unavailable")
+	}
+	target, err := a.store.GetAssetAnalysisTarget(ctx, assetID)
+	if err != nil {
+		return AssetJobEnqueueResponse{}, mapDiagnosticsError(err)
+	}
+	jobID, inserted, err := a.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindMediaAnalysis,
+		ResourceKey: fmt.Sprintf("asset:%d:revision:%d", target.AssetID, target.MediaRevision),
+		Payload:     media.AnalysisPayload{AssetID: target.AssetID, MediaRevision: target.MediaRevision},
+	})
+	if err != nil {
+		return AssetJobEnqueueResponse{}, fmt.Errorf("diagnostics: enqueue analysis for asset %d: %w", assetID, err)
+	}
+	return AssetJobEnqueueResponse{
+		AssetID: target.AssetID, LibraryID: target.LibraryID, RelPath: target.RelPath,
+		JobID: jobID, Kind: jobs.KindMediaAnalysis, Enqueued: inserted,
+	}, nil
 }
 
 func (a *mediaDiagnosticsAdminAdapter) ReprobeAsset(

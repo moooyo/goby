@@ -1,12 +1,16 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { api } from '../lib/api.ts';
 import { availableExternalPlayers, externalPlaybackURL, readExternalPlayer, type ExternalPlayerId } from '../lib/externalPlayback.ts';
 import { Icon } from './Icons';
 import './external-playback.css';
 
-export function ExternalPlayback({ itemId, assetId, disabled }: { itemId: number; assetId: number; disabled: boolean }) {
+export interface ExternalPlaybackHandle {
+  open: (player: ExternalPlayerId, returnFocus: HTMLElement | null) => void;
+}
+
+export function ExternalPlayback({ itemId, assetId, ref }: { itemId: number; assetId: number; ref?: Ref<ExternalPlaybackHandle> }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
+  const trigger = useRef<HTMLElement | null>(null);
   const field = useRef<HTMLInputElement>(null);
   const request = useRef<AbortController | null>(null);
   const id = useId();
@@ -18,12 +22,15 @@ export function ExternalPlayback({ itemId, assetId, disabled }: { itemId: number
 
   useEffect(() => () => request.current?.abort(), []);
 
-  function open() {
-    setPlayer(readExternalPlayer());
-    setNotice('');
-    dialog.current?.showModal();
-    void issue();
-  }
+  useImperativeHandle(ref, () => ({
+    open(nextPlayer, returnFocus) {
+      trigger.current = returnFocus;
+      setPlayer(nextPlayer);
+      setNotice('');
+      dialog.current?.showModal();
+      void issue();
+    },
+  }));
 
   function reset() {
     request.current?.abort();
@@ -74,29 +81,24 @@ export function ExternalPlayback({ itemId, assetId, disabled }: { itemId: number
   }
 
   return (
-    <>
-      <button ref={trigger} type="button" className="detail-tool" disabled={disabled} onClick={open}>
-        <span>外部播放</span><Icon name="play" size={19} />
-      </button>
-      <dialog ref={dialog} className="external-playback" aria-labelledby={id} onClose={reset}>
-        <form method="dialog" className="external-playback__header">
-          <h2 id={id}>外部播放</h2>
-          <button type="submit" className="btn btn--ghost btn--icon" aria-label="关闭外部播放"><Icon name="close" /></button>
-        </form>
-        <p>使用短期有效的原文件链接。外部应用不会同步续播进度，请勿分享此链接。</p>
-        <label className="external-playback__field">打开方式
-          <select value={player} onChange={(event) => setPlayer(event.target.value as ExternalPlayerId)}>
-            {availableExternalPlayers().map(({ id: key, label }) => <option key={key} value={key}>{label}</option>)}
-          </select>
-        </label>
-        {link && <label className="external-playback__field">临时播放链接<input ref={field} readOnly value={link.url} /></label>}
-        <div className="external-playback__actions">
-          {launch && <a className="btn btn--primary" href={launch} rel="noreferrer" onClick={(event) => { if (expired()) event.preventDefault(); }}>在应用中打开</a>}
-          {link && <button type="button" className="btn btn--ghost" onClick={() => void copy()}>复制链接</button>}
-          <button type="button" className="btn btn--ghost" disabled={busy} onClick={() => void issue()}>{busy ? '正在生成…' : '重新生成链接'}</button>
-        </div>
-        {notice && <p role="status">{notice}</p>}
-      </dialog>
-    </>
+    <dialog ref={dialog} className="external-playback" aria-labelledby={id} onClose={reset}>
+      <form method="dialog" className="external-playback__header">
+        <h2 id={id}>外部播放</h2>
+        <button type="submit" className="btn btn--ghost btn--icon" aria-label="关闭外部播放"><Icon name="close" /></button>
+      </form>
+      <p>使用短期有效的原文件链接。外部应用不会同步续播进度，请勿分享此链接。</p>
+      <label className="external-playback__field">打开方式
+        <select value={player} onChange={(event) => setPlayer(event.target.value as ExternalPlayerId)}>
+          {availableExternalPlayers().map(({ id: key, label }) => <option key={key} value={key}>{label}</option>)}
+        </select>
+      </label>
+      {link && <label className="external-playback__field">临时播放链接<input ref={field} readOnly value={link.url} /></label>}
+      <div className="external-playback__actions">
+        {launch && <a className="btn btn--primary" href={launch} rel="noreferrer" onClick={(event) => { if (expired()) event.preventDefault(); }}>在应用中打开</a>}
+        {link && <button type="button" className="btn btn--ghost" onClick={() => void copy()}>复制链接</button>}
+        <button type="button" className="btn btn--ghost" disabled={busy} onClick={() => void issue()}>{busy ? '正在生成…' : '重新生成链接'}</button>
+      </div>
+      {notice && <p role="status">{notice}</p>}
+    </dialog>
   );
 }

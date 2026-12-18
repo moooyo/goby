@@ -160,6 +160,17 @@
 .player-settings .settings-password-error { margin: 10px 20px; }
 .player-settings .settings-account-actions { justify-content: flex-end; }
 .player-settings .settings-logout { color: #f1a6a6; }
+.player-settings .settings-stage-priority { align-items: flex-start; position: relative; }
+.settings-stage-priority > .settings-row-label { padding-block-start: 9px; }
+.settings-stage-priority ol { flex: 1 1 225px; max-width: 290px; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.settings-stage-priority li { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 7px; padding-block: 4px; }
+.settings-stage-priority li + li { border-top: 1px solid var(--settings-line); }
+.settings-stage-priority-index { color: var(--settings-muted); font: .8rem/1.2 monospace; }
+.settings-stage-priority-actions { display: flex; gap: 6px; }
+.settings-stage-priority-actions button { min-width: 36px; width: 36px; min-height: 36px; padding: 0; }
+.settings-stage-priority-fallback label { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 11px; }
+.player-settings .settings-stage-priority-fallback select { width: auto; }
+.settings-stage-priority .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
 @media (max-width: 580px) {
   .player-settings .settings-group { border-radius: 15px; }

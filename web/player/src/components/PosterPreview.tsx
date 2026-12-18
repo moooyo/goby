@@ -53,7 +53,7 @@ function positionFor(anchor: HTMLElement): CSSProperties {
   const poster = anchor.querySelector('.media-card__art')?.getBoundingClientRect() ?? rect;
   const viewportWidth = document.documentElement.clientWidth;
   const viewportHeight = window.innerHeight;
-  const rail = anchor.closest('.catalog-handoff')?.querySelector('.catalog-handoff__az');
+  const rail = anchor.closest('.catalog-handoff')?.querySelector('.pinyin-rail');
   const rightMargin = rail && getComputedStyle(rail).position === 'fixed' ? 52 : 12;
   const width = Math.min(clamp(Math.round(rect.width * 1.85), 340, 430), viewportWidth - 12 - rightMargin);
   const imageHeight = Math.min(Math.round(width * 9 / 16), Math.max(100, viewportHeight - 225));

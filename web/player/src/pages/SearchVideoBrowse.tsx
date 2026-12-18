@@ -75,7 +75,7 @@ export function SearchVideoBrowse({ state, onChange, onClear, onOpenItem, onPlay
       {state.minHeight && state.kind !== 'movie' && <p className="video-browse-quality-note">剧集按有符合画质的可见单集筛选。</p>}
       {query.error ? <div className="catalog-handoff__error" role="alert"><span>暂时无法载入作品。</span><button type="button" className="catalog-handoff__text-button" onClick={() => void query.refetch()}>重试</button></div>
         : query.isLoading ? <div className="media-grid catalog-handoff__posters" aria-busy="true" aria-label="正在载入作品">{Array.from({ length: 8 }, (_, index) => <div key={index} className="skeleton-block skeleton-art--poster" />)}</div>
-        : data?.items.length ? <div className="media-grid catalog-handoff__posters">{data.items.map((item) => <MediaCard key={item.id} item={item} language="zh-CN" onSelect={onOpenItem} onQuickPlay={onPlayItem} />)}</div>
+        : data?.items.length ? <div className="media-grid catalog-handoff__posters">{data.items.map((item) => <MediaCard key={item.id} item={item} language="zh-CN" surface="search" onSelect={onOpenItem} onQuickPlay={onPlayItem} />)}</div>
         : <div className="catalog-handoff__empty"><p>{data?.total ? '这一页没有作品。' : '没有符合条件的作品。'}</p></div>}
       {data && (state.page > 1 || hasNext) && (
         <nav className="search-genre-results__pages" aria-label="作品分页">

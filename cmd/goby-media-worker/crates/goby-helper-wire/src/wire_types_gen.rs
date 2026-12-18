@@ -25,6 +25,7 @@ pub const JOB_KIND_PROBE: &str = "probe";
 pub const JOB_KIND_EXTRACT_SUBS: &str = "extract_subs";
 pub const JOB_KIND_BUILD_BIF: &str = "build_bif";
 pub const JOB_KIND_ANALYZE_VIDEO: &str = "analyze_video";
+pub const JOB_KIND_ANALYZE_TIMELINE: &str = "analyze_timeline";
 pub const JOB_KIND_RESIZE_IMAGE: &str = "resize_image";
 pub const JOB_KIND_DETECT_MARKERS: &str = "detect_markers";
 pub const JOB_KIND_SUBSET_FONT: &str = "subset_font";

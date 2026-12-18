@@ -50,6 +50,7 @@ import {
 import { ProgressReporter } from './progressReporter.ts';
 import { SessionNegotiator } from './sessionNegotiator.ts';
 import { TrackSelector } from './trackSelector.ts';
+import { resolveStoredQualityCap } from './types.ts';
 
 export { initialPartPositionMs };
 export type {
@@ -293,7 +294,7 @@ export class PlayerController {
     this.metadata.abortMedia();
     this.progress.resetForMediaLoad();
     this.negotiator.resetForMediaLoad(target.restart);
-    this.tracks.resetForMediaLoad();
+    this.tracks.resetForMediaLoad(target.initialPlayback);
     this.scrubTracker.reset();
     this.playbackClock.reset(0);
 
@@ -302,7 +303,15 @@ export class PlayerController {
     this.latestDurMs = 0;
 
     const nextMediaEpoch = this.state.mediaEpoch + 1;
-    this.patchState(createMediaResetPatch(target, nextMediaEpoch));
+    const detailQuality = target.initialPlayback?.qualityCap;
+    const previousDetailQuality = this.state.target?.initialPlayback?.qualityCap;
+    const startingCap = detailQuality === undefined && previousDetailQuality !== undefined
+      ? resolveStoredQualityCap(this.deps.loadLocalPrefs().qualityCap, this.state.renditionLadder)
+      : detailQuality;
+    this.patchState({
+      ...createMediaResetPatch(target, nextMediaEpoch),
+      ...(startingCap !== undefined ? { qualityCap: startingCap, selectedQualityId: startingCap?.id ?? 'auto' } : {}),
+    });
 
     this.metadata.loadItem({
       itemId: target.itemId,

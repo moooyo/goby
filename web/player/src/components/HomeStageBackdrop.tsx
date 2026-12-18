@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { api, type ItemSummary } from '../lib/api.ts';
 import { readArtworkAccent } from '../lib/artworkAccent.ts';
 import { backgroundSource } from '../lib/stagePreferences.ts';
+import { StageMediaPreview } from './StageMediaPreview';
 
 type Layer = { src: string; poster: boolean };
 
@@ -43,7 +44,7 @@ export function HomeStageBackdrop({ item, onAccent }: { item?: ItemSummary; onAc
   ).values()];
 
   return (
-    <div className="home-backdrop" aria-hidden="true">
+    <StageMediaPreview className="home-backdrop" itemId={item?.kind === 'movie' || item?.kind === 'series' || item?.kind === 'episode' ? item?.id : undefined}>
       {layers.map(({ src, poster: isPoster }) => (
         <img key={src} ref={src === source ? targetImage : undefined} src={src} alt=""
           fetchPriority={src === source ? 'high' : undefined} decoding="async"
@@ -53,6 +54,6 @@ export function HomeStageBackdrop({ item, onAccent }: { item?: ItemSummary; onAc
           onAnimationEnd={src === art.current?.src ? () => setArt((current) => current.current?.src === src && current.previous ? { current: current.current } : current) : undefined}
         />
       ))}
-    </div>
+    </StageMediaPreview>
   );
 }

@@ -3,11 +3,13 @@ import { expect, test, type Page } from '@playwright/test';
 const filmArt = '/media/v1/blobs/bif?ticket=fixture';
 const english = '/media/v1/blobs/en?ticket=fixture';
 const japanese = '/media/v1/blobs/ja?ticket=fixture';
+const analysisURL = '/media/v1/blobs/analysis?ticket=fixture';
 const media = { id: 11, library_id: 1, title: 'Preview Movie', sort_title: 'preview movie', kind: 'movie', user_state: { position_ms: 30_000 } };
 const asset = (id: number) => ({
   id, version_id: 10, library_id: 1, part_index: id - 20, media_revision: 3, status: 'active', container: 'mp4', duration_ms: 60_000,
   streams: [{ kind: 'video', codec: 'h264', stream_index: 0 }, { kind: 'audio', codec: 'aac', stream_index: 1 },
-    { kind: 'subtitle', codec: 'vtt', stream_index: 2, language: 'eng' }, { kind: 'subtitle', codec: 'ass', stream_index: 3, language: 'jpn' }],
+    { kind: 'subtitle', codec: 'vtt', stream_index: 2, language: 'eng' }, { kind: 'subtitle', codec: 'ass', stream_index: 3, language: 'jpn' },
+    { kind: 'subtitle', codec: 'pgs', stream_index: 4, title: 'Bitmap test caption' }],
 });
 function fixtureBif() {
   const timestamps = [0, 10, 20, 40];
@@ -35,6 +37,11 @@ async function install(page: Page) {
     const path = new URL(route.request().url()).pathname;
     calls.push(path);
     if (path.endsWith('/bif')) return route.fulfill({ contentType: 'application/x-bif', body: fixtureBif() });
+    if (path.endsWith('/analysis')) return route.fulfill({ json: {
+      duration_ms: 60_000,
+      audio: [{ stream_index: 1, buckets: Array.from({ length: 1024 }, (_, index) => index < 250 ? null : index < 500 ? [32_767, 16_384] : [0, 0]) }],
+      bitmap: [{ stream_index: 4, intervals: [[5_000, 7_000], [18_000, 23_000], [40_000, 44_000]] }],
+    } });
     if (path.endsWith('/ja')) return route.fulfill({ body: '[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:20.00,0:00:22.00,Default,,0,0,0,,こんにちは, 世界\n' });
     return route.fulfill({ body: 'WEBVTT\n\n00:00:05.000 --> 00:00:09.000\nGenuinely outside the requested source\n\n00:00:19.000 --> 00:00:25.000\nVisible around this frame\n' });
   });
@@ -60,7 +67,7 @@ async function install(page: Page) {
       expect(url.searchParams.get('asset_id')).toBe('20');
       expect(url.searchParams.get('part_index')).toBe('0');
       return route.fulfill({ json: { asset_id: 20, duration_ms: 45_000, source_offset_ms: 10_000, presentation_offset_ms: 0, presentation_duration_ms: 105_000,
-        resume_ms: 25_000, trickplay_url: filmArt, markers: [{ kind: 'chapter', start_ms: 10_000, end_ms: 0, title: 'Opening chapter' }],
+        resume_ms: 25_000, trickplay_url: filmArt, analysis_url: analysisURL, markers: [{ kind: 'chapter', start_ms: 10_000, end_ms: 0, title: 'Opening chapter' }],
         subtitles: [{ stream_index: 2, codec: 'vtt', url: english }, { stream_index: 3, codec: 'ass', url: japanese }],
       } });
     }
@@ -99,4 +106,29 @@ test('loads real filmstrip, chapter, resume and text cues only on the media page
   await expect(timeline.getByRole('button', { name: /上次看到/ })).toHaveCount(0);
   expect(calls.some((call) => call.includes('/playback/'))).toBe(false);
   expect(page.url()).toMatch(/#\/item\/11$/);
+});
+
+test('measured waveform and embedded bitmap intervals use the selected part clock', async ({ page }) => {
+  const calls = await install(page);
+  await page.goto('/#/item/11');
+  await expect(page.getByRole('heading', { name: media.title, exact: true })).toBeVisible();
+  expect(calls).not.toContain('/media/v1/blobs/analysis');
+  await page.getByRole('button', { name: '媒体信息' }).click();
+  const timeline = page.getByRole('region', { name: '媒体时间轴' });
+  await expect(timeline.locator('.detail-timeline-waveform-peaks')).toHaveAttribute('d', /^M/);
+  await expect(timeline.locator('.detail-timeline-waveform-gaps')).toHaveAttribute('d', /^M/);
+  await expect(timeline.getByText('00:25 · 峰值 0% · 均方根 0%')).toBeVisible();
+  await timeline.getByLabel('字幕轨道').selectOption('4');
+  await timeline.getByRole('button', { name: '预览 00:10', exact: true }).click();
+  await expect(timeline.getByText('00:08 – 00:13 · 位图字幕')).toBeVisible();
+  await expect(timeline.getByText('00:10 · 峰值 50% · 均方根 25%')).toBeVisible();
+  await timeline.getByRole('button', { name: '预览 00:00', exact: true }).click();
+  await expect(timeline.getByText('00:00 · 此处无测量数据')).toBeVisible();
+  await expect(timeline.getByText('当前位置没有字幕')).toBeVisible();
+  await page.setViewportSize({ width: 375, height: 812 });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
+  const screenshotPath = process.env.GOBY_TIMELINE_SCREENSHOT;
+  if (screenshotPath) await timeline.screenshot({ path: screenshotPath });
+  expect(calls.filter((call) => call === '/media/v1/blobs/analysis')).toHaveLength(1);
+  expect(calls.some((call) => call.includes('/playback/'))).toBe(false);
 });

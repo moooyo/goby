@@ -748,6 +748,10 @@ var (
 // ReplaceContainerChapters atomically replaces container-sourced chapter/intro/credits
 // markers in media_assets.markers JSONB while never overwriting manually curated markers.
 func (s *PGMediaStore) ReplaceContainerChapters(ctx context.Context, assetID int64, chapters []probe.ChapterFacts) error {
+	return s.ReplaceAnalysisChapters(ctx, assetID, 0, chapters)
+}
+
+func (s *PGMediaStore) ReplaceAnalysisChapters(ctx context.Context, assetID int64, revision int32, chapters []probe.ChapterFacts) error {
 	if s == nil || s.pool == nil || assetID <= 0 || len(chapters) == 0 {
 		return nil
 	}
@@ -784,7 +788,10 @@ func (s *PGMediaStore) ReplaceContainerChapters(ctx context.Context, assetID int
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var raw []byte
-	if err := tx.QueryRow(ctx, `SELECT markers FROM media_assets WHERE id = $1 FOR UPDATE`, assetID).Scan(&raw); err != nil {
+	if err := lockAnalysisMarkers(ctx, tx, assetID, revision).Scan(&raw); err != nil {
+		if revision > 0 && errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
 		return fmt.Errorf("jobs: upsert container chapter markers: %w", err)
 	}
 	existing, err := pg.DecodeAssetMarkers(raw)
@@ -805,6 +812,10 @@ func (s *PGMediaStore) ReplaceContainerChapters(ctx context.Context, assetID int
 // UpsertAutoDetectedMarkers persists auto-detected intro/credits markers in
 // media_assets.markers JSONB while preserving any manual or container-sourced markers.
 func (s *PGMediaStore) UpsertAutoDetectedMarkers(ctx context.Context, assetID int64, markers []DetectedMarker) error {
+	return s.StoreAnalysisMarkers(ctx, assetID, 0, markers)
+}
+
+func (s *PGMediaStore) StoreAnalysisMarkers(ctx context.Context, assetID int64, revision int32, markers []DetectedMarker) error {
 	if s == nil || s.pool == nil || assetID <= 0 || len(markers) == 0 {
 		return nil
 	}
@@ -815,7 +826,10 @@ func (s *PGMediaStore) UpsertAutoDetectedMarkers(ctx context.Context, assetID in
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var raw []byte
-	if err := tx.QueryRow(ctx, `SELECT markers FROM media_assets WHERE id = $1 FOR UPDATE`, assetID).Scan(&raw); err != nil {
+	if err := lockAnalysisMarkers(ctx, tx, assetID, revision).Scan(&raw); err != nil {
+		if revision > 0 && errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
 		return err
 	}
 	cur, err := pg.DecodeAssetMarkers(raw)
@@ -929,6 +943,41 @@ func (s *PGMediaStore) UpsertMediaAttachments(ctx context.Context, assetID int64
 		return fmt.Errorf("jobs: upsert media_assets.attachments: %w", err)
 	}
 	return tx.Commit(ctx)
+}
+
+func lockAnalysisMarkers(ctx context.Context, tx pgx.Tx, assetID int64, revision int32) pgx.Row {
+	return tx.QueryRow(ctx, `SELECT markers FROM media_assets WHERE id = $1 AND ($2::integer = 0 OR (
+		media_revision = $2 AND status = 'active' AND EXISTS (SELECT 1 FROM libraries WHERE id = media_assets.library_id AND deleted_at IS NULL)
+	)) FOR UPDATE`, assetID, revision)
+}
+
+// AssetAnalysisCurrent checks the live row rather than the playback resolver cache.
+func (s *PGMediaStore) AssetAnalysisCurrent(ctx context.Context, assetID int64, revision int32) (bool, error) {
+	var current bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM media_assets ma
+		JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
+		WHERE ma.id = $1 AND ma.media_revision = $2 AND ma.status = 'active')`, assetID, revision).Scan(&current)
+	return current, err
+}
+
+// StoreTimelineAnalysis publishes an immutable derivative only for the source revision read by the job.
+func (s *PGMediaStore) StoreTimelineAnalysis(ctx context.Context, assetID int64, revision int32, key string) (bool, error) {
+	result, err := s.pool.Exec(ctx, `UPDATE media_assets ma
+		SET timeline_analysis_revision = $2, timeline_analysis_blob_key = $3
+		FROM libraries l WHERE ma.id = $1 AND ma.media_revision = $2 AND ma.status = 'active'
+		AND l.id = ma.library_id AND l.deleted_at IS NULL`, assetID, revision, key)
+	return result.RowsAffected() == 1, err
+}
+
+// StoreAnalysisBIF writes the generated BIF without altering unrelated attachments.
+func (s *PGMediaStore) StoreAnalysisBIF(ctx context.Context, assetID int64, revision int32, key string) (bool, error) {
+	result, err := s.pool.Exec(ctx, `UPDATE media_assets ma SET attachments = (
+		SELECT COALESCE(jsonb_agg(att), '[]'::jsonb) FROM jsonb_array_elements(ma.attachments) att
+		WHERE lower(att->>'filename') IS DISTINCT FROM $4
+	) || jsonb_build_array(jsonb_build_object('filename', $4::text, 'mime_type', $5::text, 'blob_key', $3::text))
+		FROM libraries l WHERE ma.id = $1 AND ma.media_revision = $2 AND ma.status = 'active'
+		AND l.id = ma.library_id AND l.deleted_at IS NULL`, assetID, revision, key, TrickplayBIFFilename, ContentTypeBIF)
+	return result.RowsAffected() == 1, err
 }
 
 // ResolveAssetItemID resolves a media_assets.id to its primary owning item_id.

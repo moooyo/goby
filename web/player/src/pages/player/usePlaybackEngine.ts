@@ -1,6 +1,7 @@
 import { useEffect, useRef, type RefObject } from 'react';
 import { useQueryCache } from '@goby/shared/queryCache';
 import type { ItemDetail } from '../../lib/api.ts';
+import type { DetailPlaybackSelection } from '../../lib/detailPlaybackSelection.ts';
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
 import { PlayerController } from './playerStore.ts';
 
@@ -32,6 +33,7 @@ export interface UsePlaybackEngineOptions {
   itemId: number;
   assetId?: number;
   versionId?: number;
+  initialPlayback?: DetailPlaybackSelection;
   restart: boolean;
   prefs: UserPlaybackPrefs;
   videoRef: RefObject<HTMLVideoElement | null>;
@@ -49,6 +51,7 @@ export function usePlaybackEngine({
   itemId,
   assetId,
   versionId,
+  initialPlayback,
   restart,
   prefs,
   videoRef,
@@ -102,10 +105,11 @@ export function usePlaybackEngine({
       itemId,
       assetId,
       versionId,
+      initialPlayback,
       seriesId: cachedItem?.series_id,
       restart,
     });
-  }, [controller, queryCache, itemId, assetId, versionId, restart]);
+  }, [controller, queryCache, itemId, assetId, versionId, initialPlayback, restart]);
 
   return { controller };
 }

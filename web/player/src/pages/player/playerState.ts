@@ -23,6 +23,7 @@ import {
   type QualityCap,
   type SubtitleSwitchDecision,
 } from '../../lib/quality.ts';
+import type { DetailPlaybackSelection } from '../../lib/detailPlaybackSelection.ts';
 import { detectSubtitleCapabilities } from '../../lib/subtitles/subtitleCapabilities.ts';
 import { loadRememberedTrackChoice, rememberTrackChoice } from '../../lib/trackMemory.ts';
 import {
@@ -43,6 +44,7 @@ export interface PlayerMediaTarget {
   readonly itemId: number;
   readonly assetId?: number;
   readonly versionId?: number;
+  readonly initialPlayback?: DetailPlaybackSelection;
   readonly seriesId?: number;
   readonly restart: boolean;
 }
@@ -273,8 +275,8 @@ export function createMediaResetPatch(
     activeHlsLevelIdx: -1,
     videoHeightPx: 0,
     selectedAudioIdx: undefined,
-    negotiatedAudioIdx: undefined,
-    selectedSubIdx: -1,
+    negotiatedAudioIdx: target.initialPlayback?.audioIndex,
+    selectedSubIdx: target.initialPlayback?.subtitleIndex ?? -1,
     secondarySubIdx: -1,
     subtitleOffsetMs: 0,
     paused: true,

@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/sidecar"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 type extMapping struct {
@@ -193,6 +194,9 @@ func isDiscFragmentClean(clean string) bool {
 // classifyCleanPath classifies an already-normalized relative path in a single
 // extension scan, avoiding redundant path.Ext and normalizeRelPath calls.
 func classifyCleanPath(clean string) scanFileClass {
+	if strings.HasPrefix(clean, storage.StagePreviewDir+"/") {
+		return scanFileNone
+	}
 	ext := cleanExt(clean)
 	if len(ext) < 3 || len(ext) > 5 {
 		return scanFileNone

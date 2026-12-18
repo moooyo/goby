@@ -213,14 +213,22 @@ func (a *Analyzer) RunMediaAnalysis(
 	if a == nil {
 		return nil
 	}
+	store, _ := a.attachmentStore.(timelineAnalysisStore)
+	if payload.MediaRevision > 0 && store != nil {
+		current, err := store.AssetAnalysisCurrent(ctx, payload.AssetID, payload.MediaRevision)
+		if err != nil || !current {
+			return err
+		}
+	}
 	var (
 		backend     storage.Backend
 		relPath     = strings.TrimSpace(payload.RelPath)
 		libraryID   = payload.LibraryID
 		durationMS  int64
 		probeSource string
+		asset       AssetMeta
 	)
-	if libraryID > 0 && relPath != "" && targetResolver != nil {
+	if payload.MediaRevision == 0 && libraryID > 0 && relPath != "" && targetResolver != nil {
 		target, err := targetResolver(ctx, libraryID)
 		if err != nil {
 			return err
@@ -242,13 +250,17 @@ func (a *Analyzer) RunMediaAnalysis(
 			}
 			return err
 		}
+		if payload.MediaRevision > 0 && meta.MediaRevision != payload.MediaRevision {
+			return nil
+		}
+		asset = meta
 		backend = b
 		durationMS = meta.DurationMS
 		probeSource = meta.ProbeSource
-		if relPath == "" {
+		if relPath == "" || payload.MediaRevision > 0 {
 			relPath = meta.RelPath
 		}
-		if libraryID <= 0 {
+		if libraryID <= 0 || payload.MediaRevision > 0 {
 			libraryID = meta.LibraryID
 		}
 	}
@@ -304,15 +316,28 @@ func (a *Analyzer) RunMediaAnalysis(
 			MimeType: ContentTypeBIF,
 			BlobKey:  blobKey,
 		}
-		if err := a.upsertMediaAttachments(ctx, payload.AssetID, []catalog.MediaAttachment{att}, subStore); err != nil {
-			return err
+		if payload.MediaRevision > 0 && store != nil {
+			updated, err = store.StoreAnalysisBIF(ctx, payload.AssetID, payload.MediaRevision, blobKey)
+			if err != nil || !updated {
+				return err
+			}
+		} else {
+			if err := a.upsertMediaAttachments(ctx, payload.AssetID, []catalog.MediaAttachment{att}, subStore); err != nil {
+				return err
+			}
+			updated = true
 		}
-		updated = true
 	}
 
 	if ranFused {
 		if len(analysisOut.Chapters) > 0 {
-			if err := a.replaceContainerChapters(ctx, payload.AssetID, analysisOut.Chapters, subStore); err != nil {
+			var err error
+			if payload.MediaRevision > 0 && store != nil {
+				err = store.ReplaceAnalysisChapters(ctx, payload.AssetID, payload.MediaRevision, analysisOut.Chapters)
+			} else {
+				err = a.replaceContainerChapters(ctx, payload.AssetID, analysisOut.Chapters, subStore)
+			}
+			if err != nil {
 				return err
 			}
 			updated = true
@@ -329,7 +354,13 @@ func (a *Analyzer) RunMediaAnalysis(
 				}
 			}
 			if len(filtered) > 0 {
-				if err := a.upsertAutoDetectedMarkers(ctx, payload.AssetID, filtered); err != nil {
+				var err error
+				if payload.MediaRevision > 0 && store != nil {
+					err = store.StoreAnalysisMarkers(ctx, payload.AssetID, payload.MediaRevision, filtered)
+				} else {
+					err = a.upsertAutoDetectedMarkers(ctx, payload.AssetID, filtered)
+				}
+				if err != nil {
 					return err
 				}
 				updated = true
@@ -345,6 +376,19 @@ func (a *Analyzer) RunMediaAnalysis(
 
 	if updated {
 		InvalidateAssetAndItems(ctx, a.assetResolver, a.catalog, a.notifier, payload.AssetID, libraryID, 0, "media_analysis")
+	}
+	if payload.MediaRevision > 0 && ranFused && store != nil && a.blobs != nil {
+		current, err := store.AssetAnalysisCurrent(ctx, asset.AssetID, asset.MediaRevision)
+		if err != nil || !current {
+			return err
+		}
+		published, err := a.runTimelineAnalysis(ctx, store, asset, backend)
+		if err != nil {
+			return fmt.Errorf("jobs: analyze timeline for asset %d: %w", asset.AssetID, err)
+		}
+		if published {
+			InvalidateAssetAndItems(ctx, a.assetResolver, a.catalog, a.notifier, asset.AssetID, libraryID, 0, "media_timeline")
+		}
 	}
 	return nil
 }

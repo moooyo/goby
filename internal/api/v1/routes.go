@@ -219,6 +219,8 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 			{Name: "watched", Type: "boolean"},
 			{Name: "favorite", Type: "boolean"},
 			{Name: "starts_with", Type: "string"},
+			{Name: "pinyin", Type: "boolean"},
+			{Name: "start_letter", Type: "string"},
 		},
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: ItemPageResponse{}},
@@ -263,6 +265,7 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 
 	h.registerRecommendationsRoutes(reg, idParam)
 	h.registerMediaTimelineRoutes(reg, idParam)
+	h.registerThemePreviewRoute(reg, idParam)
 
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getItemDownloadUrl",

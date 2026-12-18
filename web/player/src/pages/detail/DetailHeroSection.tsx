@@ -1,15 +1,39 @@
+import { useRef, useState } from 'react';
+import { useQuery } from '@goby/shared/queryCache';
 import { Icon } from '../../components/Icons';
-import { ExternalPlayback } from '../../components/ExternalPlayback';
-import type { ItemDetail, ItemSummary, MediaAsset, MediaVersion } from '../../lib/api.ts';
-import { formatDurationMs, formatEpisodeCode, progressPercent } from '../../lib/format.ts';
+import { ExternalPlayback, type ExternalPlaybackHandle } from '../../components/ExternalPlayback';
+import { api, type ItemDetail, type ItemSummary, type MediaAsset, type MediaStream, type MediaVersion } from '../../lib/api.ts';
+import { detailQualityCaps, detailTrackVersion, finishTimeEstimate, overviewPeople, type DetailPlaybackSelection } from '../../lib/detailPlaybackSelection.ts';
+import { availableExternalPlayers, readExternalPlayer, type ExternalPlayerId } from '../../lib/externalPlayback.ts';
+import { formatBitrateBps, formatDurationMs, formatEpisodeCode, progressPercent } from '../../lib/format.ts';
 import { formatFileSize } from '../../lib/preferences.ts';
+import { formatQualityLabel } from '../../lib/quality.ts';
 import { formatVersionOptionLabel } from '../../lib/upNext.ts';
+import { automaticPlaybackAsset } from './detailHelpers.ts';
 import { DetailListPicker } from './DetailListPicker.tsx';
+import { DetailPlaybackMenu, type DetailPlaybackOption } from './DetailPlaybackMenu.tsx';
 
 const kindNames: Record<ItemSummary['kind'], string> = {
   movie: '电影', series: '剧集', season: '季', episode: '单集',
   album: '专辑', track: '曲目', other: '媒体',
 };
+
+const autoTrack: DetailPlaybackOption = { value: 'auto', label: '自动选择', description: '使用播放器的语言和轨道偏好' };
+const supportedSubtitleCodecs = new Set(['srt', 'subrip', 'vtt', 'webvtt', 'ass', 'ssa', 'pgs', 'hdmv_pgs_subtitle', 'vobsub', 'dvdsub', 'dvd_subtitle']);
+
+function streamOption(stream: MediaStream): DetailPlaybackOption {
+  const label = stream.title || stream.language?.toUpperCase() || `轨道 ${stream.stream_index}`;
+  return {
+    value: String(stream.stream_index), label,
+    description: [stream.codec.toUpperCase(), stream.channels ? `${stream.channels} 声道` : '', stream.is_external ? '外挂' : '', stream.is_forced ? '强制' : '', stream.is_default ? '默认' : ''].filter(Boolean).join(' · '),
+  };
+}
+
+function videoDescription(asset: MediaAsset | undefined): string {
+  const video = asset?.streams?.find(({ kind }) => kind === 'video');
+  return [video?.height ? `${video.height}p` : '', video?.dv_profile ? 'Dolby Vision' :
+    video?.color_transfer === 'smpte2084' ? 'HDR' : video?.color_transfer === 'arib-std-b67' ? 'HLG' : '', formatBitrateBps(asset?.bitrate_bps)].filter(Boolean).join(' · ');
+}
 
 export interface DetailHeroSectionProps {
   detail: ItemDetail;
@@ -23,12 +47,13 @@ export interface DetailHeroSectionProps {
   nextEpisodeToPlay: ItemSummary | undefined;
   episodesPending: boolean;
   allowDownload: boolean;
+  allowTranscode: boolean;
   busyAction: boolean;
   onBusyChange: (busy: boolean) => void;
   showListPicker: boolean;
   onToggleListPicker: () => void;
   onCloseListPicker: () => void;
-  onPlayItem: (itemId: number, restart?: boolean) => void;
+  onPlayItem: (itemId: number, restart?: boolean, initialPlayback?: DetailPlaybackSelection) => void;
   onPlayTracks?: (tracks: readonly ItemSummary[], startIndex?: number) => void;
   onEnqueueTrack?: (track: ItemSummary) => void;
   onToggleWatched: () => void;
@@ -71,7 +96,7 @@ export function DetailPlayDisc({
 
 export function DetailHeroSection({
   detail, canPlayItem, versions, selectedVersion, onSelectVersionId, asset, albumTracks,
-  seasonCount, nextEpisodeToPlay, episodesPending, allowDownload, busyAction, onBusyChange, showListPicker,
+  seasonCount, nextEpisodeToPlay, episodesPending, allowDownload, allowTranscode, busyAction, onBusyChange, showListPicker,
   onToggleListPicker, onCloseListPicker, onPlayItem, onPlayTracks, onEnqueueTrack,
   onToggleWatched, onToggleFavorite, onDownloadAsset, onNotify,
 }: DetailHeroSectionProps) {
@@ -79,12 +104,45 @@ export function DetailHeroSection({
   const isTrack = detail.kind === 'track';
   const playAlbum = detail.kind === 'album' && albumTracks.length > 0 && onPlayTracks;
   const target = nextEpisodeToPlay ?? (canPlayItem ? detail : undefined);
-  const resumeMs = target?.user_state.position_ms ?? 0;
+  const overviewEpisode = useQuery(nextEpisodeToPlay ? (['item', nextEpisodeToPlay.id] as const) : null,
+    (signal) => api.getItem(nextEpisodeToPlay!.id, signal), { staleTimeMs: 30_000 });
+  const source = nextEpisodeToPlay ? overviewEpisode.data : detail;
+  const sourceAsset = nextEpisodeToPlay ? source && automaticPlaybackAsset(source) : asset;
+  const sourceVersionId = detailTrackVersion(selectedVersion ? [selectedVersion] : source?.versions, sourceAsset);
+  const resumeMs = target && !target.user_state.watched ? target.user_state.position_ms : 0;
   const progress = target && resumeMs > 0 ? progressPercent(target) : 0;
+  const finish = target && !isTrack ? finishTimeEstimate(source?.duration_ms || target.duration_ms || sourceAsset?.duration_ms || 0, resumeMs) : '';
+  const { directors, actors } = overviewPeople(detail);
+  const capabilities = useQuery(target && !isTrack && allowTranscode ? 'playback-capabilities' : null,
+    (signal) => api.getPlaybackCapabilities(signal), { staleTimeMs: 60_000 });
+  const qualityCaps = detailQualityCaps(sourceVersionId ? sourceAsset : undefined, capabilities.data);
+  const originalVideo = videoDescription(sourceAsset);
+  const [baseTracks, setBaseTracks] = useState<{ assetId?: number; itemId?: number; audio?: string; subtitle?: string; quality?: string }>({});
+  const selection = baseTracks.assetId === sourceAsset?.id && baseTracks.itemId === target?.id ? baseTracks : {};
+  const setSelection = (key: 'audio' | 'subtitle' | 'quality', value: string) =>
+    setBaseTracks({ ...selection, assetId: sourceAsset?.id, itemId: target?.id, [key]: value });
+  const externalPlayback = useRef<ExternalPlaybackHandle>(null);
+  const availableExternal = allowDownload && target && sourceAsset && !isTrack ? availableExternalPlayers() : [];
+  const [preferredPlayer, setPreferredPlayer] = useState<ExternalPlayerId | 'goby'>(() => {
+    const stored = readExternalPlayer();
+    return stored === 'manual' ? 'goby' : stored;
+  });
+  const selectedExternal = availableExternal.find(({ id }) => id === preferredPlayer);
+  const audioTracks = sourceVersionId ? (sourceAsset?.streams ?? []).filter(({ kind }) => kind === 'audio') : [];
+  const subtitleTracks = sourceVersionId ? (sourceAsset?.streams ?? []).filter(({ kind, codec }) => kind === 'subtitle' && supportedSubtitleCodecs.has(codec.toLowerCase())) : [];
+  const quality = qualityCaps.find(({ id }) => id === selection.quality);
+  const audio = audioTracks.find(({ stream_index }) => String(stream_index) === selection.audio)?.stream_index;
+  const subtitle = selection.subtitle === '-1' ? -1 : subtitleTracks.find(({ stream_index }) => String(stream_index) === selection.subtitle)?.stream_index;
+  const chosenPlayback: DetailPlaybackSelection = {
+    ...(audio !== undefined || (subtitle !== undefined && subtitle >= 0) || quality ? { versionId: sourceVersionId } : {}),
+    ...(audio !== undefined ? { audioIndex: audio } : {}),
+    ...(subtitle !== undefined ? { subtitleIndex: subtitle } : {}),
+    ...(selection.quality === 'auto' ? { qualityCap: null } : quality ? { qualityCap: quality } : {}),
+  };
   const episodeLabel = nextEpisodeToPlay
     ? formatEpisodeCode(nextEpisodeToPlay.group_num, nextEpisodeToPlay.item_num) || nextEpisodeToPlay.title
     : '';
-  const playLabel = playAlbum ? '播放专辑' : `${resumeMs > 0 ? '继续播放' : '播放'}${episodeLabel ? ` ${episodeLabel}` : isTrack ? '曲目' : ''}`;
+  const playLabel = playAlbum ? '播放专辑' : `${selectedExternal ? `${selectedExternal.label} · 播放` : resumeMs > 0 ? '继续播放' : '播放'}${episodeLabel ? ` ${episodeLabel}` : isTrack ? '曲目' : ''}`;
   const unavailable = isEpisodeContainer && !nextEpisodeToPlay && !episodesPending
     ? '暂无可播放剧集'
     : !target && (isTrack || detail.kind === 'movie' || detail.kind === 'episode' || detail.kind === 'other')
@@ -94,7 +152,8 @@ export function DetailHeroSection({
   function play() {
     if (playAlbum) playAlbum(albumTracks, 0);
     else if (isTrack && onPlayTracks) onPlayTracks([detail], 0);
-    else if (target) onPlayItem(target.id, false);
+    else if (target && selectedExternal) externalPlayback.current?.open(selectedExternal.id, document.activeElement as HTMLElement | null);
+    else if (target) onPlayItem(target.id, false, chosenPlayback);
   }
 
   return (
@@ -105,8 +164,8 @@ export function DetailHeroSection({
             label={playLabel}
             progress={progress}
             onPlay={play}
-            onRestart={target && target.id === detail.id && !isTrack && resumeMs > 0
-              ? () => onPlayItem(detail.id, true) : undefined}
+            onRestart={target && !isTrack && !selectedExternal && resumeMs > 0
+              ? () => onPlayItem(target.id, true, chosenPlayback) : undefined}
           />
         )}
       </div>
@@ -122,11 +181,29 @@ export function DetailHeroSection({
           {detail.kind === 'episode' && <span>{formatEpisodeCode(detail.group_num, detail.item_num)}</span>}
           {seasonCount > 0 && <span>{seasonCount} 季</span>}
           {!isEpisodeContainer && !!detail.duration_ms && <span>{formatDurationMs(detail.duration_ms)}</span>}
+          {finish && <span className="detail-finish">预计 {finish} 结束</span>}
         </div>
         {detail.tagline && <p className="detail-tagline">{detail.tagline}</p>}
         {detail.overview && <p className="detail-overview-description">{detail.overview}</p>}
+        {(directors || actors) && <p className="detail-credit-line">{[directors && `导演 ${directors}`, actors && `主演 ${actors}`].filter(Boolean).join('　·　')}</p>}
         <div className="detail-actions">
           {unavailable && <span className="detail-unavailable">{unavailable}</span>}
+          {target && !isTrack && <>
+            <DetailPlaybackMenu label="画质" value={selection.quality ?? 'auto'} onChange={(value) => setSelection('quality', value)}
+              options={[
+                { value: 'auto', label: originalVideo ? `原画优先 · ${originalVideo}` : '原画优先', description: '根据浏览器能力自动匹配，保留原始画质优先' },
+                ...qualityCaps.map((cap) => ({ value: cap.id, label: formatQualityLabel(cap.height, cap.bitrateBps), description: '限制播放画质，按需转码' })),
+              ]} />
+            <DetailPlaybackMenu label="音轨" value={selection.audio ?? 'auto'} onChange={(value) => setSelection('audio', value)}
+              options={[sourceVersionId ? autoTrack : { ...autoTrack, description: '轨道只能在播放时按当前片段选择' }, ...audioTracks.map(streamOption)]} />
+            <DetailPlaybackMenu label="字幕" value={selection.subtitle ?? 'auto'} onChange={(value) => setSelection('subtitle', value)}
+              options={[autoTrack, { value: '-1', label: '关闭', description: '本次播放不显示字幕' }, ...subtitleTracks.map(streamOption)]} />
+            <DetailPlaybackMenu label="播放器" value={selectedExternal?.id ?? 'goby'} onChange={(value) => setPreferredPlayer(value as ExternalPlayerId | 'goby')}
+              options={[
+                { value: 'goby', label: '内置播放器', description: '网页内播放，支持进度同步与字幕样式' },
+                ...availableExternal.map(({ id, label }) => ({ value: id, label, description: '原文件 · 另行确认 · 不同步观看进度' })),
+              ]} />
+          </>}
           {versions.length > 1 && (
             <label className="detail-tool version-picker">
               <span>片源版本</span>
@@ -166,8 +243,10 @@ export function DetailHeroSection({
                 <span>下载原文件{asset.file_size ? ` · ${formatFileSize(asset.file_size)}` : ''}</span>
                 <Icon name="download" size={20} />
               </button>
-              {!isTrack && <ExternalPlayback key={asset.id} itemId={detail.id} assetId={asset.id} disabled={busyAction} />}
             </>
+          )}
+          {availableExternal.length > 0 && target && sourceAsset && (
+            <ExternalPlayback ref={externalPlayback} key={sourceAsset.id} itemId={target.id} assetId={sourceAsset.id} />
           )}
         </div>
         {showListPicker && (

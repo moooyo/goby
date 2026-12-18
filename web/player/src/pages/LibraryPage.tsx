@@ -19,11 +19,13 @@ import { Icon } from '../components/Icons';
 import { MediaCard } from '../components/MediaCard';
 import { PosterPreviewProvider } from '../components/PosterPreview';
 import '../styles/catalog-handoff.css';
+import { PinyinRail } from './PinyinRail.tsx';
+import { pinyinLetter } from '../lib/pinyinLetter.ts';
+import './library-pinyin.css';
 
 const PAGE_SIZE = 48;
 const TEXT_FILTER_DEBOUNCE_MS = 250;
 const QUERY_OPTIONS = { staleTimeMs: 30_000 };
-const LETTERS = '#ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const KINDS = [
   ['', '全部'], ['movie', '电影'], ['series', '剧集'], ['episode', '单集'],
   ['album', '专辑'], ['track', '曲目'],
@@ -36,16 +38,17 @@ const RESOLUTIONS = [['', '不限'], ['2160', '4K (2160p) 及以上'], ['1080', 
 const CODECS = [['', '不限'], ['hevc', 'HEVC'], ['h264', 'H.264'], ['av1', 'AV1']] as const;
 const DECADES = [['', '不限'], ['2020s', '2020 年代'], ['2010s', '2010 年代'], ['2000s', '2000 年代'], ['1990s', '1990 年代'], ['classic', '1990 年以前']] as const;
 
-type CatalogRoute = LibraryQueryState & { startsWith: string };
+type CatalogRoute = LibraryQueryState & { startLetter: string };
 
 function decodeRoute(query?: string): CatalogRoute {
-  const startsWith = new URLSearchParams(query).get('starts_with')?.toUpperCase() ?? '';
-  return { ...parseLibraryQuery(query), startsWith: /^[A-Z#]$/.test(startsWith) ? startsWith : '' };
+  const state = parseLibraryQuery(query);
+  const startLetter = new URLSearchParams(query).get('start_letter')?.toUpperCase() ?? '';
+  return { ...state, startLetter: state.sortBy === 'sort_title' && /^[A-Z#]$/.test(startLetter) ? startLetter : '' };
 }
 
 function encodeRoute(state: CatalogRoute): string {
   const params = new URLSearchParams(serializeLibraryQuery(state));
-  if (state.startsWith) params.set('starts_with', state.startsWith);
+  if (state.startLetter) params.set('start_letter', state.startLetter);
   return params.toString();
 }
 
@@ -81,6 +84,7 @@ function PosterPage({ items, cursor, ...props }: PosterPageProps & { items: Item
     <>
       {items.map((item) => (
         <MediaCard key={item.id} item={item} language="zh-CN" onSelect={props.onOpenItem}
+          catalogLetter={props.browse.pinyin && props.browse.sort_by === 'sort_title' ? pinyinLetter(item.title, item.sort_title) : undefined}
           onQuickPlay={(entry) => props.onPlayItem(entry, false)} />
       ))}
       {cursor && <PosterContinuation key={cursor} {...props} cursor={cursor} />}
@@ -165,11 +169,18 @@ function LibraryCatalog({ libraryId, library, routeQuery, onQueryChange, onBrows
   const [tagInput, setTagInput] = useState(state.tag);
   const [panel, setPanel] = useState<'sort' | 'filter' | null>(null);
   const panelAnchor = useRef<HTMLDivElement>(null);
+  const resultsGrid = useRef<HTMLDivElement>(null);
   const sortButton = useRef<HTMLButtonElement>(null);
   const filterButton = useRef<HTMLButtonElement>(null);
 
   const change = useCallback((patch: Partial<CatalogRoute>) => {
     const next = { ...state, page: 1, ...patch };
+    if (next.sortBy !== 'sort_title') next.startLetter = '';
+    if (!('startLetter' in patch) && (
+      next.kind !== state.kind || next.status !== state.status || next.favoriteOnly !== state.favoriteOnly ||
+      next.minHeight !== state.minHeight || next.codec !== state.codec || next.decade !== state.decade ||
+      next.genre !== state.genre || next.tag !== state.tag
+    )) next.startLetter = '';
     const query = encodeRoute(next);
     if (query === encodeRoute(state)) return;
     setState(next);
@@ -207,6 +218,8 @@ function LibraryCatalog({ libraryId, library, routeQuery, onQueryChange, onBrows
   }, [panel]);
 
   const queryKey: LibraryKey = ['library', libraryId, encodeRoute(state)];
+  const [lastLetters, setLastLetters] = useState<{ scope: string; letters: string[] }>();
+  const letterScope = `${libraryId}/${encodeRoute({ ...state, startLetter: '', sortBy: 'sort_title', desc: false, page: 1 })}`;
   const offset = (state.page - 1) * PAGE_SIZE;
   const browse: BrowseLibraryOptions = {
     kind: state.kind || undefined,
@@ -220,7 +233,8 @@ function LibraryCatalog({ libraryId, library, routeQuery, onQueryChange, onBrows
     ...decadeRange(state.decade),
     genre: state.genre || undefined,
     tag: state.tag || undefined,
-    starts_with: state.startsWith || undefined,
+    pinyin: library?.kind !== 'music',
+    start_letter: library?.kind !== 'music' ? state.startLetter || undefined : undefined,
   };
   const libraryQuery = useQuery(
     queryKey,
@@ -231,6 +245,51 @@ function LibraryCatalog({ libraryId, library, routeQuery, onQueryChange, onBrows
   const items = result?.items ?? [];
   const backdrop = items.find((item) => item.backdrop_url)?.backdrop_url;
   const total = result?.total;
+  const letters = result ? result.letters : lastLetters?.scope === letterScope ? lastLetters.letters : undefined;
+  useEffect(() => {
+    if (result) setLastLetters({ scope: letterScope, letters: result.letters ?? [] });
+  }, [letterScope, result]);
+  const [visibleLetter, setVisibleLetter] = useState<{ route: string; letter: string }>();
+  const route = queryKey[2];
+  const activeLetter = state.sortBy === 'sort_title'
+    ? (visibleLetter?.route === route ? visibleLetter.letter : state.startLetter) : '';
+  useEffect(() => {
+    if (!result?.items.length || state.sortBy !== 'sort_title' || !browse.pinyin) return;
+    const grid = resultsGrid.current;
+    if (!grid) return;
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      const top = panelAnchor.current?.getBoundingClientRect().bottom ?? 0;
+      const cards = grid.querySelectorAll<HTMLElement>('[data-catalog-letter]');
+      let low = 0;
+      let high = cards.length;
+      // Grid rows have equal heights, so find the first visible card by row.
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (cards[middle]!.getBoundingClientRect().bottom > top) high = middle;
+        else low = middle + 1;
+      }
+      const viewport = document.scrollingElement;
+      const atEnd = viewport && viewport.scrollHeight > viewport.clientHeight && viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1;
+      const letter = cards[atEnd ? cards.length - 1 : Math.min(low, cards.length - 1)]?.dataset.catalogLetter;
+      if (letter) setVisibleLetter((previous) => previous?.route === route && previous.letter === letter ? previous : { route, letter });
+    };
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(update); };
+    schedule();
+    const resize = new ResizeObserver(schedule);
+    resize.observe(grid);
+    window.addEventListener('scroll', schedule, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      resize.disconnect();
+      window.removeEventListener('scroll', schedule);
+    };
+  }, [result, route, state.sortBy, browse.pinyin]);
+  const jumpToLetter = (startLetter: string) => {
+    if (state.sortBy !== 'sort_title' || state.startLetter !== startLetter) change({ sortBy: 'sort_title', startLetter });
+    else window.scrollTo({ top: 0 });
+  };
   const title = library?.name ?? `媒体库 #${libraryId}`;
   const facets = [
     { key: 'status', label: STATUSES.find(([key]) => key === state.status)?.[1], active: state.status, remove: () => change({ status: '' }) },
@@ -244,9 +303,9 @@ function LibraryCatalog({ libraryId, library, routeQuery, onQueryChange, onBrows
     setGenreInput('');
     setTagInput('');
     const { status, minHeight, codec, decade, genre, tag } = DEFAULT_LIBRARY_QUERY;
-    change({ status, minHeight, codec, decade, genre, tag, ...(includeKindAndPrefix ? { kind: '', startsWith: '' } : {}) });
+    change({ status, minHeight, codec, decade, genre, tag, ...(includeKindAndPrefix ? { kind: '', startLetter: '' } : {}) });
   };
-  const isConstrained = Boolean(facets.length || state.kind || state.startsWith);
+  const isConstrained = Boolean(facets.length || state.kind || state.startLetter);
   const emptyTitle = offset && total ? '这一页没有作品'
     : isConstrained ? (state.favoriteOnly ? '没有符合条件的收藏' : '没有符合条件的作品')
     : state.favoriteOnly ? '还没有收藏' : `「${title}」里还没有作品`;
@@ -338,9 +397,9 @@ function LibraryCatalog({ libraryId, library, routeQuery, onQueryChange, onBrows
           {state.page > 2 && <button type="button" className="catalog-handoff__text-button" onClick={() => change({ page: state.page - 1 })}>上一批</button>}
           {offset > 0 && <button type="button" className="catalog-handoff__text-button" onClick={() => change({ page: 1 })}>返回开头</button>}
           <div className="catalog-handoff__chips">
-            {state.startsWith && (
-              <button type="button" onClick={() => change({ startsWith: '' })} aria-label="清除首字母筛选">
-                {state.startsWith}<Icon name="close" size={13} />
+            {state.startLetter && (
+              <button type="button" onClick={() => change({ startLetter: '' })} aria-label="清除字母跳转">
+                {state.startLetter}<Icon name="close" size={13} />
               </button>
             )}
             {facets.map((facet) => (
@@ -350,22 +409,14 @@ function LibraryCatalog({ libraryId, library, routeQuery, onQueryChange, onBrows
             ))}
           </div>
         </div>
-        {(Boolean(total) || state.startsWith !== '') && state.sortBy === 'sort_title' && (
-          <nav className="catalog-handoff__az" aria-label="按排序名称的首字符筛选" title="按排序名称筛选，不转换拼音">
-            {[...LETTERS].map((letter) => (
-              <button type="button" key={letter} aria-pressed={state.startsWith === letter}
-                aria-label={letter === '#' ? '数字与符号开头' : `${letter} 开头`}
-                onClick={() => change({ startsWith: state.startsWith === letter ? '' : letter })}>{letter}</button>
-            ))}
-          </nav>
-        )}
+        {!!letters?.length && <PinyinRail letters={letters} active={activeLetter} onJump={jumpToLetter} />}
         {libraryQuery.error && <CatalogError retry={() => void libraryQuery.refetch()} />}
         {libraryQuery.isLoading ? (
           <div className="media-grid catalog-handoff__posters" aria-busy="true" aria-label="正在加载媒体库">
             {Array.from({ length: 18 }, (_, i) => <div key={i}><div className="skeleton-block skeleton-art--poster" /><div className="skeleton-block skeleton-line" /></div>)}
           </div>
         ) : items.length > 0 ? (
-          <div className="media-grid catalog-handoff__posters">
+          <div className="media-grid catalog-handoff__posters" ref={resultsGrid}>
             <PosterPage key={encodeRoute(state)} libraryId={libraryId} browse={browse} queryKey={queryKey}
               items={items} cursor={result?.next_cursor} onOpenItem={onOpenItem} onPlayItem={onPlayItem} />
           </div>

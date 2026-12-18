@@ -1740,7 +1740,74 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ReprobeAssetResponse"
+                  "$ref": "#/components/schemas/AssetJobEnqueueResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/assets/{assetId}/analyze": {
+      "post": {
+        "operationId": "analyzeMediaAsset",
+        "summary": "Queue background analysis of a media asset for detail timeline previews",
+        "tags": [
+          "Diagnostics"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "assetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetJobEnqueueResponse"
                 }
               }
             }
@@ -3753,7 +3820,7 @@
           }
         }
       },
-      "ReprobeAssetResponse": {
+      "AssetJobEnqueueResponse": {
         "type": "object",
         "required": [
           "asset_id",
