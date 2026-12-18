@@ -1,0 +1,51 @@
+import { expect, test } from '@playwright/test';
+
+const playbackURL = '/media/v1/assets/7/direct?ticket=synthetic-ticket';
+const detail = {
+  id: 1, title: 'Synthetic Movie', sort_title: 'synthetic movie', library_id: 1, kind: 'movie',
+  user_state: { watched: false, favorite: false, position_ms: 0 },
+  versions: [{ id: 5, is_default: true, primary_asset_id: 7, duration_ms: 100_000, assets: [{ id: 7, status: 'ready' }] }],
+};
+
+test('requires authorization and explicit confirmation before handing off an original-file link', async ({ page }) => {
+  let allowDownload = false;
+  let requests = 0;
+  await page.route('**/api/v1/**', async (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    switch (pathname) {
+      case '/api/v1/auth/me': return route.fulfill({ json: { session_id: 1, user: { id: 1, username: 'viewer', role: 'user', allow_download: allowDownload } } });
+      case '/api/v1/home': return route.fulfill({ json: { views: [], latest: [], resume: [], next_up: [] } });
+      case '/api/v1/items/1': return route.fulfill({ json: detail });
+      case '/api/v1/items/1/recommendations': return route.fulfill({ json: { items: [], total: 0 } });
+      case '/api/v1/items/1/download':
+        requests++;
+        expect(searchParams.get('asset_id')).toBe('7');
+        return route.fulfill({ json: { playback_url: playbackURL, expires_in_ms: 60_000 } });
+      default: return route.fulfill({ status: 404 });
+    }
+  });
+  await page.goto('/#/item/1');
+  await expect(page.getByRole('heading', { name: detail.title, exact: true })).toBeVisible();
+  const open = page.getByRole('button', { name: '外部播放', exact: true });
+  await expect(open).toHaveCount(0);
+  expect(requests).toBe(0);
+
+  allowDownload = true;
+  await page.reload();
+  await expect(open).toBeVisible();
+  expect(requests).toBe(0);
+  await open.click();
+  const dialog = page.getByRole('dialog', { name: '外部播放' });
+  const url = new URL(playbackURL, page.url()).href;
+  await expect(dialog.getByLabel('临时播放链接')).toHaveValue(url);
+  await expect(dialog.getByRole('link', { name: '在应用中打开' })).toHaveCount(0);
+  if ((await dialog.getByLabel('打开方式').locator('option[value="mpv"]').count()) > 0) {
+    await dialog.getByLabel('打开方式').selectOption('mpv');
+    await expect(dialog.getByRole('link', { name: '在应用中打开' })).toHaveAttribute('href', /^mpv:\/\//);
+  }
+  await expect(page).toHaveURL(/#\/item\/1$/);
+  expect(requests).toBe(1);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(open).toBeFocused();
+});

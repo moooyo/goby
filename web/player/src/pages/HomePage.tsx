@@ -1,8 +1,12 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { useQueryCache, type UseQueryResult } from '@goby/shared/queryCache';
 import { Icon } from '../components/Icons';
 import { api, type HomeResponse, type ItemSummary, type LibraryView } from '../lib/api.ts';
 import { progressPercent } from '../lib/format.ts';
+import { useStageDeckGestures, type DeckDirection } from '../lib/stageDeckGestures.ts';
+import { HomeStageBackdrop } from '../components/HomeStageBackdrop';
+import { useBackgroundMotion } from '../lib/backgroundMotion.ts';
+import { heroRotation } from '../lib/stagePreferences.ts';
 import './home.css';
 
 interface HomeActions {
@@ -62,7 +66,7 @@ function canPlay(item: ItemSummary) {
   return item.kind !== 'series' && item.kind !== 'season' && item.kind !== 'album';
 }
 
-function HomeArtwork({ item, backdrop = false }: { item: ItemSummary; backdrop?: boolean }) {
+function HomeArtwork({ item }: { item: ItemSummary }) {
   const [failedSrc, setFailedSrc] = useState('');
   const signedUrl = item.backdrop_url || item.poster_url;
   const src = signedUrl ? api.resolveMediaUrl(signedUrl) : '';
@@ -72,14 +76,13 @@ function HomeArtwork({ item, backdrop = false }: { item: ItemSummary; backdrop?:
         className={!item.backdrop_url ? 'home-art--poster' : undefined}
         src={src}
         alt=""
-        loading={backdrop ? 'eager' : 'lazy'}
-        fetchPriority={backdrop ? 'high' : undefined}
+        loading="lazy"
         decoding="async"
         onError={() => setFailedSrc(src)}
       />
     );
   }
-  return backdrop ? null : <span className="home-art-fallback" aria-hidden="true">{item.title.slice(0, 2)}</span>;
+  return <span className="home-art-fallback" aria-hidden="true">{item.title.slice(0, 2)}</span>;
 }
 
 function HomeMetadata({ item, status }: { item: ItemSummary; status?: string }) {
@@ -182,7 +185,6 @@ function HomeFeatured({ items, selected, onSelect, onOpenItem, rotationEnabled, 
       onFocus={() => setFocusWithin(true)}
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setFocusWithin(false); }}
     >
-      <div className="home-backdrop" aria-hidden="true"><HomeArtwork key={selected.id} item={selected} backdrop /></div>
       <div className="home-feature-info" onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>
         <div className="home-eyebrow"><span className="home-pill">最新入库</span>{kindLabels[selected.kind]}</div>
         <h1>{selected.title}</h1>
@@ -286,7 +288,6 @@ function HomeMediaRail({ section, selected, onSelect, onOpenItem, onPlayItem, li
 
   return (
     <section id={`home-${section.key}`} className="home-panel home-strip" aria-label={section.label}>
-      <div className="home-backdrop" aria-hidden="true"><HomeArtwork key={selected.id} item={selected} backdrop /></div>
       <div className="home-strip-info">
         <span className="home-strip-eyebrow">{section.label} · {kindLabels[selected.kind]}</span>
         <h1>{selected.title}</h1>
@@ -352,12 +353,28 @@ function HomeEmpty() {
 function HomeStage({ data, onOpenLibrary, onOpenItem, onPlayItem }: HomeActions & { data: HomeResponse }) {
   const [sectionKey, setSectionKey] = useState<SectionKey>('featured');
   const [heroId, setHeroId] = useState<number>();
-  const [rotationEnabled, setRotationEnabled] = useState(true);
+  const rotationEnabled = heroRotation.useValue();
   const [selectedIds, setSelectedIds] = useState<Partial<Record<SectionKey, number>>>({});
+  const [heroAccent, setHeroAccent] = useState<{ id: number; color?: string }>();
+  const deck = useRef<HTMLDivElement>(null);
+  const backgroundMotion = useBackgroundMotion();
   const sections = homeSections(data);
   const activeSection = sections.find(({ key }) => key === sectionKey) ?? sections[0];
   const activeIndex = sections.indexOf(activeSection);
   const nextSection = sections[activeIndex + 1];
+  const heroes = sections.find((section): section is MediaSection => section.key === 'featured')?.items ?? [];
+  const hero = heroes.find(({ id }) => id === heroId) ?? heroes[0];
+
+  function movePage(direction: DeckDirection) {
+    const next = sections[activeIndex + direction];
+    if (!next) return false;
+    if (deck.current?.querySelector('.home-page-slot')?.contains(document.activeElement)) {
+      deck.current.querySelector<HTMLButtonElement>(`button[data-section="${next.key}"]`)?.focus({ preventScroll: true });
+    }
+    setSectionKey(next.key);
+    return true;
+  }
+  useStageDeckGestures(deck, movePage, (direction) => Boolean(sections[activeIndex + direction]));
 
   function handlePageKey(event: KeyboardEvent<HTMLDivElement>) {
     if (sections.length < 2) return;
@@ -371,7 +388,7 @@ function HomeStage({ data, onOpenLibrary, onOpenItem, onPlayItem }: HomeActions 
     event.currentTarget.querySelector<HTMLButtonElement>(`button[data-section="${next.key}"]`)?.focus();
   }
 
-  if (!activeSection) return <div className="home-stage"><HomeEmpty /></div>;
+  if (!activeSection) return <div ref={deck} className="home-stage"><HomeEmpty /></div>;
 
   const selected = activeSection.key === 'libraries' ? undefined
     : activeSection.items.find(({ id }) => id === (activeSection.key === 'featured' ? heroId : selectedIds[activeSection.key])) ?? activeSection.items[0];
@@ -381,7 +398,11 @@ function HomeStage({ data, onOpenLibrary, onOpenItem, onPlayItem }: HomeActions 
     ? data.views.find(({ id, kind }) => id === selected.library_id && kind === libraryKind) : undefined;
 
   return (
-    <div className="home-stage" onKeyDown={handlePageKey}>
+    <div ref={deck} className="home-stage" data-background-motion={backgroundMotion} onKeyDown={handlePageKey}
+      style={heroAccent?.color ? { '--home-amber': heroAccent.color } as CSSProperties : undefined}>
+      <HomeStageBackdrop item={selected} onAccent={activeSection.key === 'featured' && hero
+        ? (color) => setHeroAccent((current) => current?.id === hero.id && current.color === color ? current : { id: hero.id, color })
+        : undefined} />
       {sections.length > 1 && (
         <nav className="home-page-rail" aria-label="页面分页">
           {sections.map((section) => (
@@ -408,6 +429,7 @@ function HomeStage({ data, onOpenLibrary, onOpenItem, onPlayItem }: HomeActions 
           )}
         </nav>
       )}
+      <div className="home-page-slot" key={activeSection.key}>
       {activeSection.key === 'libraries' ? (
         <section id="home-libraries" className="home-panel home-libraries" aria-label="媒体库">
           {sections.length === 1 && activeSection.views.every(({ item_count }) => item_count === 0) ? <HomeEmpty /> : <h1>媒体库</h1>}
@@ -428,7 +450,7 @@ function HomeStage({ data, onOpenLibrary, onOpenItem, onPlayItem }: HomeActions 
           onSelect={setHeroId}
           onOpenItem={onOpenItem}
           rotationEnabled={rotationEnabled}
-          onToggleRotation={() => setRotationEnabled((enabled) => !enabled)}
+          onToggleRotation={() => heroRotation.setValue(!rotationEnabled)}
         />
       ) : (
         <HomeMediaRail
@@ -442,6 +464,7 @@ function HomeStage({ data, onOpenLibrary, onOpenItem, onPlayItem }: HomeActions 
           onOpenLibrary={onOpenLibrary}
         />
       ))}
+      </div>
     </div>
   );
 }

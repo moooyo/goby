@@ -106,6 +106,7 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 	}, h.handleMe)
 
 	h.registerViewingStatsRoutes(reg)
+	h.registerRecentViewingRoutes(reg)
 
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID:        "changeOwnPassword",
@@ -177,6 +178,7 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 	}, h.handleEvents)
 
 	// Catalog & Search
+	h.registerCatalogBrowseRoute(reg)
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getHome",
 		Method:      http.MethodGet,
@@ -260,12 +262,13 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 	}, h.handleGetItem)
 
 	h.registerRecommendationsRoutes(reg, idParam)
+	h.registerMediaTimelineRoutes(reg, idParam)
 
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "getItemDownloadUrl",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/items/{itemId}/download",
-		Summary:     "Mint a short-lived signed attachment download URL for users with allow_download enabled",
+		Summary:     "Mint short-lived signed original file URLs for attachment download and external playback by users with allow_download enabled",
 		Tags:        []string{"Catalog"},
 		Auth:        httpedge.AuthBearer,
 		PathParams:  []httpedge.ParamSpec{idParam("itemId")},

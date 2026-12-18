@@ -9,7 +9,9 @@ import {
   type CSSProperties,
   type RefObject,
 } from 'react';
-import { api } from '../lib/api.ts';
+import { useQueryCache } from '@goby/shared/queryCache';
+import { api, type ItemDetail } from '../lib/api.ts';
+import { readArtworkAccent } from '../lib/artworkAccent.ts';
 import { formatSubtitleLabel } from '../lib/format.ts';
 import { DEFAULT_USER_PREFS, type UserPlaybackPrefs } from '../lib/preferences.ts';
 import { formatVideoFitLabel, formatVideoFitShortBadge } from '../lib/videoFit.ts';
@@ -305,6 +307,13 @@ function PlayerPageBody({
   const danmakuEpisode = currentItem?.kind === 'episode' ? currentItem : null;
   const seriesId = danmakuEpisode?.series_id;
   const currentSeries = seriesId && danmakuSeries?.id === seriesId ? danmakuSeries : null;
+  const queryCache = useQueryCache();
+  const parentArtwork = seriesId ? queryCache.getQueryData<ItemDetail>(['item', seriesId]) : undefined;
+  const signedArtwork = parentArtwork?.artwork_urls?.poster || parentArtwork?.poster_url
+    || currentItem?.artwork_urls?.poster || currentItem?.poster_url;
+  const artworkKey = parentArtwork?.id ?? seriesId ?? currentItem?.id;
+  const [artAccent, setArtAccent] = useState<{ key: number; color: string }>();
+  const activeAccent = artAccent?.key === artworkKey ? artAccent?.color : undefined;
   const danmakuTarget: DanmakuTarget | null = danmakuMovie ? {
     key: mediaKey,
     kind: 'movie',
@@ -804,7 +813,7 @@ function PlayerPageBody({
     <div
       className={`player-shell ${isChromeHidden ? 'player-shell--idle' : ''}`}
       ref={stageRef}
-      style={playerStageStyle}
+      style={activeAccent ? { ...playerStageStyle, '--player-art-accent': activeAccent } as CSSProperties : playerStageStyle}
       onPointerMove={(e) => {
         if (e.pointerType !== 'touch') {
           wakeChrome();
@@ -817,6 +826,13 @@ function PlayerPageBody({
       }}
       {...dragHandlers}
     >
+      {signedArtwork && artworkKey !== undefined && !activeAccent && (
+        <img key={signedArtwork} hidden alt="" decoding="async" fetchPriority="low" src={api.resolveMediaUrl(signedArtwork)}
+          onLoad={(event) => {
+            const color = readArtworkAccent(event.currentTarget);
+            if (color) setArtAccent({ key: artworkKey, color });
+          }} />
+      )}
       <input
         ref={localSubInputRef}
         type="file"

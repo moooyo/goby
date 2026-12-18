@@ -411,10 +411,13 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		conds = append(conds, tagsMatchSQL("ci.tags", p))
 	}
 	if filter.EntityID > 0 {
-		conds = append(conds, fmt.Sprintf(
-			"EXISTS (SELECT 1 FROM item_entities ie WHERE ie.item_id = ci.id AND ie.entity_id = %s)",
-			addArg(filter.EntityID),
-		))
+		entityArg := addArg(filter.EntityID)
+		if filter.EntityKind != "" {
+			conds = append(conds, fmt.Sprintf(`EXISTS (SELECT 1 FROM item_entities ie JOIN entities e ON e.id = ie.entity_id
+				WHERE ie.item_id = ci.id AND ie.entity_id = %s AND e.kind = %s)`, entityArg, addArg(filter.EntityKind)))
+		} else {
+			conds = append(conds, fmt.Sprintf("EXISTS (SELECT 1 FROM item_entities ie WHERE ie.item_id = ci.id AND ie.entity_id = %s)", entityArg))
+		}
 	}
 	if len(filter.Years) > 0 {
 		conds = append(conds, fmt.Sprintf("ci.release_year = ANY(%s::smallint[])", addArg(filter.Years)))
@@ -437,7 +440,24 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		conds = append(conds, fmt.Sprintf("ci.primary_video_codec = lower(%s)", addArg(codec)))
 	}
 	if filter.MinHeight > 0 {
-		conds = append(conds, fmt.Sprintf("ci.max_video_height >= %s", addArg(filter.MinHeight)))
+		minHeightArg := addArg(filter.MinHeight)
+		if filter.AggregateSeriesHeight {
+			episodeConds := []string{
+				"co.series_id = ci.id", "ep.library_id = ci.library_id", "ep.kind = 'episode'", "ep.deleted_at IS NULL",
+				fmt.Sprintf("ep.max_video_height >= %s", minHeightArg),
+			}
+			if access.MaxParentalRating != nil {
+				episodeConds = append(episodeConds, fmt.Sprintf("(ep.parental_rating IS NULL OR ep.parental_rating <= %s)", addArg(*access.MaxParentalRating)))
+			}
+			if len(blockedTags) > 0 {
+				episodeConds = append(episodeConds, blockedTagsNotMatchSQL("ep.tags", addArg(blockedTags)))
+			}
+			conds = append(conds, fmt.Sprintf(`((ci.kind <> 'series' AND ci.max_video_height >= %s) OR
+				(ci.kind = 'series' AND EXISTS (SELECT 1 FROM catalog_orderings co
+					JOIN catalog_items ep ON ep.id = co.item_id WHERE %s)))`, minHeightArg, strings.Join(episodeConds, " AND ")))
+		} else {
+			conds = append(conds, fmt.Sprintf("ci.max_video_height >= %s", minHeightArg))
+		}
 	}
 	if filter.MaxHeight > 0 {
 		conds = append(conds, fmt.Sprintf("ci.max_video_height > 0 AND ci.max_video_height <= %s", addArg(filter.MaxHeight)))

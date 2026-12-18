@@ -41,6 +41,8 @@
   margin: 0 0 clamp(16px, 3vh, 30px);
 }
 
+.catalog-handoff__view-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.video-browse-year-hint { margin-top: 6px; }
 .catalog-handoff .catalog-handoff__heading h1 {
   margin: 0;
   font-family: var(--disp);

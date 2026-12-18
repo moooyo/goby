@@ -53,6 +53,12 @@ test('browses server-counted genre cards with artwork, exact filtering and deep-
     return tile !== null && navigation !== null && tile.y + tile.height <= navigation.y;
   }).toBe(true);
   await sf.click({ trial: true });
+  const filters = page.getByRole('button', { name: '年份与画质' });
+  await expect(page.getByLabel('上映年份')).toBeHidden();
+  await filters.click();
+  await expect(page.getByLabel('上映年份')).toBeVisible();
+  await filters.click();
+  await expect(page.getByLabel('上映年份')).toBeHidden();
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByLabel('搜索媒体库').fill('没有命中');
   await expect(page.getByRole('heading', { name: '没有找到「没有命中」' })).toBeVisible();

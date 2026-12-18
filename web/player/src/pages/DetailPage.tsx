@@ -26,6 +26,11 @@ interface DetailPageProps {
 
 const EPISODE_DETAILS_DELAY_MS = 260;
 
+function timelineVersion(detail: ItemDetail) {
+  const preferred = defaultVersion(detail);
+  return playbackAsset(preferred) ? preferred : detail.versions?.find((version) => playbackAsset(version));
+}
+
 const panelLabels = {
   overview: '概览', episodes: '剧集', tracks: '曲目', people: '演职员', media: '媒体信息', admin: '管理工具',
 } as const;
@@ -111,7 +116,7 @@ function ItemDetailPage({
   );
   const episodeDetail = previewEpisodeDetail?.id === previewEpisodeId ? previewEpisodeDetail : undefined;
 
-  const episodeMediaId = activePanel === 'media' ? nextEpisode?.id : undefined;
+  const episodeMediaId = activePanel === 'media' ? focusedEpisode?.id : undefined;
   const episodeMediaQuery = useQuery(
     episodeMediaId ? (['item', episodeMediaId] as const) : null,
     (signal) => api.getItem(episodeMediaId!, signal),
@@ -297,10 +302,11 @@ function ItemDetailPage({
           </div>
         )}
         {panel === 'media' && (
-          <DetailMediaSection asset={nextEpisode
-            ? (episodeMediaQuery.data ? automaticPlaybackAsset(episodeMediaQuery.data) : undefined)
-            : asset}
-            episode={nextEpisode} loading={episodeMediaQuery.isLoading}
+          <DetailMediaSection key={`${episodeMediaId ?? detail.id}:${selectedVersionId ?? ''}`} itemId={episodeMediaId ?? detail.id}
+            version={episodeMediaId
+              ? (episodeMediaQuery.data ? timelineVersion(episodeMediaQuery.data) : undefined)
+              : explicitVersion ?? timelineVersion(detail)}
+            episode={episodeMediaId ? focusedEpisode : undefined} loading={episodeMediaQuery.isLoading}
             error={Boolean(episodeMediaQuery.error && !episodeMediaQuery.data)} onRetry={() => void episodeMediaQuery.refetch()} />
         )}
         {panel === 'admin' && showAdmin && adminAsset && (

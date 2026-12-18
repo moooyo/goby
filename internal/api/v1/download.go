@@ -11,8 +11,8 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 )
 
-// ItemDownloadResponse returns a short-lived signed attachment download URL
-// for an authorized original media asset.
+// ItemDownloadResponse returns short-lived signed original-file URLs for
+// an authorized attachment download or explicit external playback.
 type ItemDownloadResponse struct {
 	ItemID      int64  `json:"item_id"`
 	AssetID     int64  `json:"asset_id"`
@@ -20,10 +20,12 @@ type ItemDownloadResponse struct {
 	FileSize    int64  `json:"file_size"`
 	Container   string `json:"container,omitempty"`
 	DownloadURL string `json:"download_url"`
+	PlaybackURL string `json:"playback_url"`
 	ExpiresInMS int64  `json:"expires_in_ms"`
 }
 
-func (h *Handler) handleItemDownload(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (ItemDownloadResponse, error) {
+func (h *Handler) handleItemDownload(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (ItemDownloadResponse, error) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if h.catalog == nil || h.mediaPlane == nil {
 		return ItemDownloadResponse{}, httpedge.ServiceUnavailable("download service unavailable")
 	}
@@ -64,7 +66,7 @@ func (h *Handler) handleItemDownload(_ http.ResponseWriter, r *http.Request, pri
 
 	ttl := h.ticketTTL
 	claims := playback.BuildDownloadClaims(principal, detail.LibraryID, asset)
-	downloadURL, err := h.mediaPlane.SignedDownloadURL(asset.ID, claims, ttl)
+	downloadURL, playbackURL, err := h.mediaPlane.SignedOriginalURLs(asset.ID, claims, ttl)
 	if err != nil {
 		return ItemDownloadResponse{}, httpedge.InternalError("failed to sign download URL")
 	}
@@ -80,6 +82,7 @@ func (h *Handler) handleItemDownload(_ http.ResponseWriter, r *http.Request, pri
 		FileSize:    asset.FileSize,
 		Container:   asset.Container,
 		DownloadURL: downloadURL,
+		PlaybackURL: playbackURL,
 		ExpiresInMS: ttl.Milliseconds(),
 	}, nil
 }

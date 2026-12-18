@@ -1,0 +1,64 @@
+.detail-media-parts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  color: var(--detail-muted);
+}
+
+.detail-media-parts select, .detail-timeline-subtitles select {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 3px 8px;
+  border: 1px solid rgb(243 242 240 / 19%);
+  border-radius: 8px;
+  color: var(--detail-ink);
+  background: #222226;
+}
+
+.detail-media-timeline {
+  max-width: 900px;
+  margin-top: clamp(18px, 4vw, 36px);
+  padding: clamp(12px, 3vw, 24px);
+  border: 1px solid rgb(243 242 240 / 12%);
+  border-radius: 16px;
+  background: rgb(16 16 19 / 84%);
+  overflow-wrap: anywhere;
+}
+.detail-media-timeline h3 { margin: 0 0 12px; font-size: 1.15rem; }
+.detail-timeline-body, .detail-timeline-subtitles { display: grid; min-width: 0; gap: 8px; }
+.detail-timeline-guide { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font-variant-numeric: tabular-nums; }
+.detail-timeline-guide > span:not(:first-child), .detail-timeline-muted { color: var(--detail-muted); }
+.detail-timeline-muted, .detail-timeline-cue { margin: 0; font-size: .85rem; }
+.detail-timeline-link { padding: 3px 6px; border: 0; border-radius: 5px; background: rgb(243 242 240 / 9%); color: var(--detail-ink); }
+.detail-timeline-link:hover { background: rgb(243 242 240 / 18%); }
+.detail-timeline-preview { justify-self: center; width: min(100%, 300px); border-radius: 8px; overflow: hidden; }
+.detail-timeline-preview img, .detail-timeline-filmstrip img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #0c0c0d; }
+.detail-timeline-filmstrip { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(74px, 1fr); gap: 3px; overflow-x: auto; }
+.detail-timeline-filmstrip button { min-width: 0; border: 0; background: #222226; padding: 2px; color: var(--detail-ink); font-size: .7rem; font-variant-numeric: tabular-nums; }
+.detail-timeline-filmstrip button:hover, .detail-timeline-filmstrip button:focus-visible { background: #3a383d; }
+.detail-timeline-scale { position: relative; min-width: 0; }
+.detail-timeline-scale input[type='range'] { position: relative; z-index: 1; display: block; width: 100%; height: 36px; margin: 0; background: transparent; appearance: none; cursor: ew-resize; }
+.detail-timeline-scale input::-webkit-slider-thumb { width: 12px; height: 19px; border-radius: 4px; background: var(--detail-accent); border: 2px solid #111113; appearance: none; }
+.detail-timeline-scale input::-moz-range-thumb { width: 10px; height: 16px; border-radius: 4px; background: var(--detail-accent); border: 2px solid #111113; }
+.detail-timeline-track { position: absolute; inset: 14px 0 auto; height: 8px; background: rgb(243 242 240 / 15%); border-radius: 4px; }
+.detail-timeline-track > i { position: absolute; width: 2px; height: 100%; border-radius: 2px; background: rgb(243 242 240 / 70%); }
+.detail-timeline-track > .detail-timeline-resume { top: -4px; height: 16px; background: var(--detail-accent); }
+.detail-timeline-ticks { display: flex; justify-content: space-between; gap: 3px; color: var(--detail-muted); font: .72rem/1.2 var(--mono); }
+.detail-media-timeline table { width: 100%; text-align: left; border-collapse: collapse; }
+.detail-media-timeline :is(th, td) { padding: 3px 6px; border-bottom: 1px solid rgb(243 242 240 / 10%); }
+.detail-media-timeline td:last-child { font-variant-numeric: tabular-nums; }
+.detail-media-timeline summary { cursor: pointer; }
+.detail-timeline-subtitles label { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; color: var(--detail-muted); }
+.detail-timeline-subtitle-track { position: relative; height: 20px; background: rgb(243 242 240 / 12%); border-radius: 4px; }
+.detail-timeline-subtitle-track svg { display: block; width: 100%; height: 100%; }
+.detail-timeline-subtitle-track svg path { fill: none; stroke: var(--detail-ink); stroke-width: 4px; stroke-linecap: round; }
+.detail-timeline-subtitle-track::after { content: ''; position: absolute; left: var(--timeline-position); top: 0; bottom: 0; border-inline-start: 2px solid var(--detail-accent); }
+.detail-timeline-cue { min-height: 1.35em; color: var(--detail-ink); white-space: pre-line; }
+
+@media (pointer: coarse) {
+  .detail-timeline-scale input[type='range'], .detail-timeline-subtitles select, .detail-media-parts select { min-height: 44px; }
+  .detail-timeline-track { top: 18px; }
+}

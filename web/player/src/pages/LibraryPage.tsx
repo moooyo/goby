@@ -13,6 +13,7 @@ import {
   serializeLibraryQuery,
   type LibraryDecadeFilter,
   type LibraryQueryState,
+  type VideoBrowseKind,
 } from '../lib/routeQuery.ts';
 import { Icon } from '../components/Icons';
 import { MediaCard } from '../components/MediaCard';
@@ -60,6 +61,7 @@ interface LibraryPageProps {
   library?: LibraryView;
   routeQuery?: string;
   onQueryChange?: (libraryId: number, query: string) => void;
+  onBrowseVideos?: (kind?: VideoBrowseKind) => void;
   onOpenItem: (item: ItemSummary) => void;
   onPlayItem: (item: ItemSummary, restart?: boolean) => void;
 }
@@ -157,7 +159,7 @@ export function LibraryPage(props: LibraryPageProps) {
   );
 }
 
-function LibraryCatalog({ libraryId, library, routeQuery, onQueryChange, onOpenItem, onPlayItem }: LibraryPageProps) {
+function LibraryCatalog({ libraryId, library, routeQuery, onQueryChange, onBrowseVideos, onOpenItem, onPlayItem }: LibraryPageProps) {
   const [state, setState] = useState(() => decodeRoute(routeQuery));
   const [genreInput, setGenreInput] = useState(state.genre);
   const [tagInput, setTagInput] = useState(state.tag);
@@ -262,11 +264,18 @@ function LibraryCatalog({ libraryId, library, routeQuery, onQueryChange, onOpenI
           {state.favoriteOnly && <p className="catalog-handoff__eyebrow">{title}</p>}
           <h1>{state.favoriteOnly ? '收藏' : title}</h1>
         </div>
-        <div className="catalog-handoff__segments" role="group" aria-label="媒体库视图">
-          <button type="button" aria-pressed={!state.favoriteOnly} onClick={() => change({ favoriteOnly: false })}>媒体库</button>
-          <button type="button" aria-pressed={state.favoriteOnly} onClick={() => change({ favoriteOnly: true })}>
-            <Icon name={state.favoriteOnly ? 'heartFilled' : 'heart'} size={15} />收藏
-          </button>
+        <div className="catalog-handoff__view-actions">
+          <div className="catalog-handoff__segments" role="group" aria-label="媒体库视图">
+            <button type="button" aria-pressed={!state.favoriteOnly} onClick={() => change({ favoriteOnly: false })}>媒体库</button>
+            <button type="button" aria-pressed={state.favoriteOnly} onClick={() => change({ favoriteOnly: true })}>
+              <Icon name={state.favoriteOnly ? 'heartFilled' : 'heart'} size={15} />收藏
+            </button>
+          </div>
+          {!state.favoriteOnly && library?.kind !== 'music' && onBrowseVideos && (
+            <button type="button" className="catalog-handoff__tool" onClick={() => onBrowseVideos(
+              state.kind === 'movie' || state.kind === 'series' ? state.kind : library?.kind === 'movie' ? 'movie' : library?.kind === 'tv' ? 'series' : undefined,
+            )}>跨片库浏览<Icon name="chevronRight" size={14} /></button>
+          )}
         </div>
       </header>
 

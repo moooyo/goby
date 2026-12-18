@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, type ItemKind, type ItemSummary } from '../lib/api.ts';
-import { parseGenreQuery, parseSearchQuery, serializeGenreQuery, serializeSearchQuery } from '../lib/routeQuery.ts';
+import { api, type CatalogSuggestion, type ItemKind, type ItemSummary } from '../lib/api.ts';
+import { parseBrowseYear, parseGenreQuery, parseSearchQuery, parseVideoBrowseQuery, serializeGenreQuery, serializeSearchQuery, serializeVideoBrowseQuery } from '../lib/routeQuery.ts';
 import { SearchGenreCards, SearchGenreResults } from './SearchGenres';
+import { SearchVideoBrowse, VideoBrowseFilters } from './SearchVideoBrowse';
 import { loadRecentSearches, rememberSearch, saveRecentSearches, SEARCH_INPUT_LIMIT, suggestSearchTitles } from '../lib/searchSuggestions.ts';
 import { MediaCard } from '../components/MediaCard';
 import { PosterPreviewProvider } from '../components/PosterPreview';
@@ -31,10 +32,17 @@ const KIND_CHIPS: Array<{ label: string; kind?: ItemKind }> = [
 type SearchResult = { key: string; items: ItemSummary[] } | { key: string; error: true };
 
 export function SearchPage(props: SearchPageProps) {
+  const videoBrowse = parseVideoBrowseQuery(props.routeQuery);
   const genreView = parseGenreQuery(props.routeQuery);
   return (
     <PosterPreviewProvider key={props.routeQuery ?? ''}>
-      {genreView ? (
+      {videoBrowse ? (
+        <div className="page page--search catalog-handoff catalog-handoff--search">
+          <SearchVideoBrowse state={videoBrowse} onChange={(state) => props.onNavigateQuery(serializeVideoBrowseQuery(state))}
+            onClear={() => props.onNavigateQuery('')}
+            onOpenItem={props.onOpenItem} onPlayItem={props.onPlayItem} />
+        </div>
+      ) : genreView ? (
         <div className="page page--search catalog-handoff catalog-handoff--search">
           <SearchGenreResults {...genreView}
             onPageChange={(page) => props.onNavigateQuery(serializeGenreQuery(genreView.genre, page))}
@@ -50,7 +58,9 @@ function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onN
   const initial = parseSearchQuery(routeQuery);
   const [query, setQuery] = useState(initial.q);
   const [selectedKind, setSelectedKind] = useState(initial.kind);
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [result, setResult] = useState<SearchResult>();
+  const [suggestions, setSuggestions] = useState<{ key: string; entries: CatalogSuggestion[] }>();
   const [retryNonce, setRetryNonce] = useState(0);
   const [recent, setRecent] = useState(() => loadRecentSearches(userId));
   const inputRef = useRef<HTMLInputElement>(null);
@@ -62,6 +72,7 @@ function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onN
   const recentSuggestions = recent.filter((term) => term.toLowerCase() !== trimmed.toLowerCase());
   const titleSuggestions = suggestSearchTitles(suggestedTitles, trimmed, recent);
   const showSuggestions = (!trimmed || results?.length === 0) && (recent.length > 0 || titleSuggestions.length > 0);
+  const entitySuggestions = suggestions?.key === requestKey ? suggestions.entries : [];
 
   function remember(term: string) {
     if (!term.trim() || term.trim().length > SEARCH_INPUT_LIMIT) return;
@@ -86,6 +97,13 @@ function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onN
     if (!trimmed) return;
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
+      if (trimmed.length >= 2 && trimmed.length <= 80) {
+        void api.v1('searchCatalogSuggestions', { query: { q: trimmed }, options: { signal: controller.signal } }).then(({ suggestions: entries }) => {
+          if (!controller.signal.aborted) setSuggestions({ key: requestKey, entries });
+        }).catch(() => {
+          // Metadata suggestions are optional and must not hide normal search results.
+        });
+      }
       try {
         const response = await api.search(trimmed, {
           kinds: selectedKind ? [selectedKind] : undefined,
@@ -120,15 +138,36 @@ function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onN
             }}><Icon name="close" size={16} /></button>
           )}
         </form>
-        <div className="catalog-handoff__segments" role="group" aria-label="搜索结果类型">
-          {KIND_CHIPS.map((chip) => (
-            <button key={chip.label} type="button" aria-pressed={selectedKind === chip.kind}
-              onClick={() => updateSearch(query, chip.kind)}>{chip.label}</button>
-          ))}
+        <div className="catalog-search-controls">
+          <div className="catalog-handoff__segments" role="group" aria-label="搜索结果类型">
+            {KIND_CHIPS.map((chip) => (
+              <button key={chip.label} type="button" aria-pressed={selectedKind === chip.kind}
+                onClick={() => updateSearch(query, chip.kind)}>{chip.label}</button>
+            ))}
+          </div>
+          <button type="button" className="catalog-handoff__tool catalog-search-controls__toggle"
+            aria-controls="catalog-search-filters" aria-expanded={filtersExpanded} onClick={() => setFiltersExpanded(!filtersExpanded)}>年份与画质</button>
         </div>
+        <div id="catalog-search-filters" className="catalog-search-filters" data-expanded={filtersExpanded}>
+          <VideoBrowseFilters state={{ page: 1, kind: selectedKind === 'movie' || selectedKind === 'series' ? selectedKind : undefined }}
+            onChange={(patch) => onNavigateQuery(serializeVideoBrowseQuery({
+              page: 1, kind: selectedKind === 'movie' || selectedKind === 'series' ? selectedKind : undefined, ...patch,
+            }))} />
+        </div>
+        {parseBrowseYear(trimmed) && <button type="button" className="catalog-handoff__text-button video-browse-year-hint"
+          onClick={() => onNavigateQuery(serializeVideoBrowseQuery({ year: Number(trimmed), page: 1 }))}>浏览 {trimmed} 年作品</button>}
       </header>
 
       <div className={`catalog-handoff__results${showSuggestions ? ' has-search-suggestions' : ''}`}>
+        {entitySuggestions.length > 0 && <section className="video-browse-suggestions" aria-label="演职员和类型建议">
+          <div className="search-suggestions__chips">{entitySuggestions.map(({ kind, name, person_id: personId }) => (
+            <button type="button" key={`${kind}:${personId ?? name}`} onClick={() => {
+              remember(trimmed);
+              onNavigateQuery(serializeVideoBrowseQuery(kind === 'person' && personId
+                ? { personId, personName: name, page: 1 } : { genre: name, page: 1 }));
+            }}><Icon name={kind === 'person' ? 'info' : 'movie'} size={15} /><span>{name}<small>{kind === 'person' ? '演职员' : '类型'}</small></span></button>
+          ))}</div>
+        </section>}
         {!trimmed ? (
           <section className="catalog-handoff__empty search-idle">
             <span className="catalog-handoff__empty-icon"><Icon name="search" size={26} /></span>

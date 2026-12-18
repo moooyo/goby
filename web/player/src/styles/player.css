@@ -12,9 +12,9 @@
   --ink: #f3f2f0;
   --ink2: rgb(243 242 240 / 72%);
   --ink3: rgb(243 242 240 / 56%);
-  --acc: hsl(36 70% 64%);
+  --acc: var(--player-art-accent, hsl(36 70% 64%));
   --acc-ink: var(--acc);
-  --acc-soft: hsl(36 70% 64% / 16%);
+  --acc-soft: color-mix(in srgb, var(--acc) 16%, transparent);
   --s1: #111113;
   --s2: #17171a;
   --s3: #202024;

@@ -1,0 +1,42 @@
+.settings-recent__grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: clamp(10px, 1.4vw, 18px);
+}
+.settings-recent__card { position: relative; min-width: 0; }
+.settings-recent__open { display: block; width: 100%; padding: 0; border: 0; background: none; text-align: left; }
+.settings-recent__poster {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 2 / 3;
+  overflow: hidden;
+  border-radius: 12px;
+  color: var(--settings-muted);
+  background: #18181a;
+  box-shadow: 0 10px 24px #0005;
+}
+.settings-recent__poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.settings-recent__open:is(:hover, :focus-visible) .settings-recent__poster { outline: 1px solid var(--settings-accent); }
+.settings-recent__open :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-recent__open strong { margin-top: 6px; font-size: .9rem; }
+.settings-recent__open small { margin-top: 2px; color: var(--settings-muted); font-size: .75rem; }
+.settings-recent__play {
+  position: absolute;
+  inset: 6px 6px auto auto;
+  display: grid;
+  width: 40px;
+  height: 40px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid #fff4;
+  border-radius: 50%;
+  background: #121214cf;
+  color: var(--settings-ink);
+}
+.settings-recent__play:hover { color: #141215; background: var(--settings-ink); }
+.settings-recent__progress { position: absolute; inset: auto 7px 7px; height: 3px; border-radius: 99px; overflow: hidden; background: #ffffff60; }
+.settings-recent__progress i { display: block; height: 100%; border-radius: inherit; background: var(--settings-accent); }
+.settings-recent__notice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 8px; color: var(--settings-muted); }
+@media (max-width: 700px) { .settings-recent__grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (pointer: coarse) { .settings-recent__play { width: 44px; height: 44px; } }

@@ -190,18 +190,20 @@ func (s *Service) AuthorizeBlobRequestScoped(r *http.Request, blobKey, expectedS
 	return claims, nil
 }
 
-// SignedDownloadURL mints a capability ticket with AllowDownload=true bound to
-// assetID and returns a signed "/media/v1/assets/{assetId}/download?ticket=..." URL.
-func (s *Service) SignedDownloadURL(assetID int64, claims ticket.Claims, ttl time.Duration) (string, error) {
+// SignedOriginalURLs mints one original-file ticket and returns explicit
+// attachment and inline-playing URLs. Both require the caller's download grant.
+func (s *Service) SignedOriginalURLs(assetID int64, claims ticket.Claims, ttl time.Duration) (downloadURL, playbackURL string, err error) {
 	if assetID <= 0 {
-		return "", ErrInvalidRequest
+		return "", "", ErrInvalidRequest
 	}
 	claims.AssetID = assetID
 	claims.AllowDirect = true
 	claims.AllowDownload = true
 	tok, _, err := s.MintAssetTicket(claims, ttl)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return fmt.Sprintf("/media/v1/assets/%d/download?%s=%s", assetID, ticket.QueryParam, tok), nil
+	prefix := fmt.Sprintf("/media/v1/assets/%d/", assetID)
+	query := "?" + ticket.QueryParam + "=" + tok
+	return prefix + "download" + query, prefix + "direct" + query, nil
 }

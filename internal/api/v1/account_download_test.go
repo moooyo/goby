@@ -216,6 +216,17 @@ func TestAuthorizedOriginalFileDownload(t *testing.T) {
 		t.Fatalf("downloaded body len=%d, want %d exact bytes", recDL.Body.Len(), len(env.movieBytes))
 	}
 
+	if !strings.HasPrefix(dlMeta.PlaybackURL, "/media/v1/assets/501/direct?ticket=") || dlMetaRec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("expected a private, signed original playback link")
+	}
+	inline := httptest.NewRecorder()
+	inlineReq := httptest.NewRequest(http.MethodGet, dlMeta.PlaybackURL, nil)
+	inlineReq.Header.Set("Range", "bytes=0-15")
+	env.mux.ServeHTTP(inline, inlineReq)
+	if inline.Code != http.StatusPartialContent || inline.Header().Get("Content-Disposition") != "" || !bytes.Equal(inline.Body.Bytes(), env.movieBytes[:16]) {
+		t.Fatalf("inline playback did not return the original byte range: %d", inline.Code)
+	}
+
 	// 5. Supports resumable HTTP Range requests (206 Partial Content).
 	reqRange := httptest.NewRequest(http.MethodGet, dlMeta.DownloadURL, nil)
 	reqRange.Header.Set("Range", "bytes=0-15")
@@ -237,5 +248,10 @@ func TestAuthorizedOriginalFileDownload(t *testing.T) {
 	env.mux.ServeHTTP(recRevoked, reqRevoked)
 	if recRevoked.Code != http.StatusUnauthorized && recRevoked.Code != http.StatusForbidden {
 		t.Fatalf("revoked download URL status=%d, want 401/403", recRevoked.Code)
+	}
+	inlineRevoked := httptest.NewRecorder()
+	env.mux.ServeHTTP(inlineRevoked, httptest.NewRequest(http.MethodGet, dlMeta.PlaybackURL, nil))
+	if inlineRevoked.Code != http.StatusUnauthorized && inlineRevoked.Code != http.StatusForbidden {
+		t.Fatalf("revoked inline playback URL status=%d, want 401/403", inlineRevoked.Code)
 	}
 }

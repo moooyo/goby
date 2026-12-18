@@ -1,4 +1,5 @@
 import { Icon } from '../../components/Icons';
+import { ExternalPlayback } from '../../components/ExternalPlayback';
 import type { ItemDetail, ItemSummary, MediaAsset, MediaVersion } from '../../lib/api.ts';
 import { formatDurationMs, formatEpisodeCode, progressPercent } from '../../lib/format.ts';
 import { formatFileSize } from '../../lib/preferences.ts';
@@ -160,10 +161,13 @@ export function DetailHeroSection({
             </button>
           )}
           {allowDownload && canPlayItem && asset && (
-            <button type="button" className="detail-tool" disabled={busyAction} onClick={() => onDownloadAsset(asset.id)}>
-              <span>下载原文件{asset.file_size ? ` · ${formatFileSize(asset.file_size)}` : ''}</span>
-              <Icon name="download" size={20} />
-            </button>
+            <>
+              <button type="button" className="detail-tool" disabled={busyAction} onClick={() => onDownloadAsset(asset.id)}>
+                <span>下载原文件{asset.file_size ? ` · ${formatFileSize(asset.file_size)}` : ''}</span>
+                <Icon name="download" size={20} />
+              </button>
+              {!isTrack && <ExternalPlayback key={asset.id} itemId={detail.id} assetId={asset.id} disabled={busyAction} />}
+            </>
           )}
         </div>
         {showListPicker && (

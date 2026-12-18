@@ -727,6 +727,19 @@ function createMockBackend(opts: MockFixtureOptions = {}) {
         return;
       }
 
+      if (method === 'GET' && path === '/api/v1/browse') {
+        const kind = url.searchParams.get('kind');
+        const favorite = url.searchParams.get('favorite') === 'true';
+        const eligible = baseItems.filter((entry) => entry.kind === 'movie' || entry.kind === 'series')
+          .filter((entry) => !favorite || getUserState(Number(entry.id)).favorite);
+        const items = eligible.filter((entry) => !kind || entry.kind === kind).map(withState);
+        const offset = Number(url.searchParams.get('offset'));
+        const limit = Number(url.searchParams.get('limit')) || 40;
+        await json(200, { items: items.slice(offset, offset + limit), total: items.length, offset, limit,
+          kind_counts: favorite ? { movie: eligible.filter((entry) => entry.kind === 'movie').length, series: eligible.filter((entry) => entry.kind === 'series').length } : undefined });
+        return;
+      }
+
       const libMatch = path.match(/^\/api\/v1\/libraries\/(\d+)\/items$/);
       if (method === 'GET' && libMatch) {
         const libraryId = Number(libMatch[1]);

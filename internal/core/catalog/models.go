@@ -95,26 +95,26 @@ type UserItemSummary struct {
 // ItemSummary is the compact, protocol-neutral CQRS-resident item projection.
 // All timestamps and durations are in milliseconds.
 type ItemSummary struct {
-	ID              int64           `json:"id"`
-	LibraryID       int64           `json:"library_id"`
-	Kind            ItemKind        `json:"kind"`
-	Title           string          `json:"title"`
-	SortTitle       string          `json:"sort_title"`
-	OriginalTitle   string          `json:"original_title,omitempty"`
-	ReleaseYear     int16           `json:"release_year,omitempty"`
-	PremiereDate    string          `json:"premiere_date,omitempty"` // ISO-8601 date YYYY-MM-DD
-	ParentalRating  int16           `json:"parental_rating,omitempty"`
-	CommunityRating float32         `json:"community_rating,omitempty"`
-	AddedAtUnix     int64           `json:"added_at_unix"` // Unix timestamp in milliseconds
-	PosterBlobKey   string          `json:"poster_blob_key,omitempty"`
-	BackdropBlobKey string          `json:"backdrop_blob_key,omitempty"`
-	PosterURL       string          `json:"poster_url,omitempty"`
-	BackdropURL     string          `json:"backdrop_url,omitempty"`
-	DurationMS      int64           `json:"duration_ms,omitempty"`
-	SeriesID        int64           `json:"series_id,omitempty"`
-	ParentID        int64           `json:"parent_id,omitempty"`
-	GroupNum        int32           `json:"group_num,omitempty"`
-	ItemNum         int32           `json:"item_num,omitempty"`
+	ID                 int64           `json:"id"`
+	LibraryID          int64           `json:"library_id"`
+	Kind               ItemKind        `json:"kind"`
+	Title              string          `json:"title"`
+	SortTitle          string          `json:"sort_title"`
+	OriginalTitle      string          `json:"original_title,omitempty"`
+	ReleaseYear        int16           `json:"release_year,omitempty"`
+	PremiereDate       string          `json:"premiere_date,omitempty"` // ISO-8601 date YYYY-MM-DD
+	ParentalRating     int16           `json:"parental_rating,omitempty"`
+	CommunityRating    float32         `json:"community_rating,omitempty"`
+	AddedAtUnix        int64           `json:"added_at_unix"` // Unix timestamp in milliseconds
+	PosterBlobKey      string          `json:"poster_blob_key,omitempty"`
+	BackdropBlobKey    string          `json:"backdrop_blob_key,omitempty"`
+	PosterURL          string          `json:"poster_url,omitempty"`
+	BackdropURL        string          `json:"backdrop_url,omitempty"`
+	DurationMS         int64           `json:"duration_ms,omitempty"`
+	SeriesID           int64           `json:"series_id,omitempty"`
+	ParentID           int64           `json:"parent_id,omitempty"`
+	GroupNum           int32           `json:"group_num,omitempty"`
+	ItemNum            int32           `json:"item_num,omitempty"`
 	Tags               []string        `json:"tags,omitempty"`
 	UserState          UserItemSummary `json:"user_state"`
 	addedAtExact       time.Time
@@ -351,6 +351,7 @@ type LongTailFilter struct {
 	Genres         []string
 	Tags           []string
 	EntityID       int64
+	EntityKind     string
 	YearMin        *int16
 	YearMax        *int16
 	Years          []int16
@@ -358,12 +359,14 @@ type LongTailFilter struct {
 	Codec          string
 	MinHeight      int32
 	MaxHeight      int32
-	Watched        *bool
-	Favorite       *bool
-	SortBy         SortField
-	Desc           bool
-	Offset         int
-	Limit          int
+	// AggregateSeriesHeight matches series with at least one visible episode whose height meets the selected minimum.
+	AggregateSeriesHeight bool
+	Watched               *bool
+	Favorite              *bool
+	SortBy                SortField
+	Desc                  bool
+	Offset                int
+	Limit                 int
 	// Optional keyset cursor pagination fields (activated when AfterID > 0).
 	// When SkipTotal is true, COUNT(*) is skipped and total is returned as -1.
 	AfterSortKey string

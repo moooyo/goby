@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Icon } from '../../components/Icons';
-import { api, type EntityCredit, type ItemSummary, type MediaAsset, type MediaStream } from '../../lib/api.ts';
+import { api, type EntityCredit, type ItemSummary, type MediaVersion, type MediaStream } from '../../lib/api.ts';
+import { DetailMediaTimeline } from './DetailMediaTimeline.tsx';
+import { timelineSources } from './mediaTimelineData.ts';
 import { formatBitrateBps, formatDurationMs, formatEpisodeCode, progressPercent } from '../../lib/format.ts';
 import { formatFileSize } from '../../lib/preferences.ts';
 import { DetailPlayDisc } from './DetailHeroSection.tsx';
@@ -223,13 +225,18 @@ function describeVideo(stream: MediaStream) {
   ].filter(Boolean).join(' · ');
 }
 
-export function DetailMediaSection({ asset, episode, loading, error, onRetry }: {
-  asset: MediaAsset | undefined;
+export function DetailMediaSection({ itemId, version, episode, loading, error, onRetry }: {
+  itemId: number;
+  version: MediaVersion | undefined;
   episode?: ItemSummary;
   loading?: boolean;
   error?: boolean;
   onRetry: () => void;
 }) {
+  const [part, setPart] = useState(0);
+  const sources = timelineSources(version);
+  const source = sources[part] ?? sources[0];
+  const asset = source?.asset;
   const video = asset?.streams?.find((stream) => stream.kind === 'video');
   const audio = asset?.streams?.filter((stream) => stream.kind === 'audio') ?? [];
   const subtitles = asset?.streams?.filter((stream) => stream.kind === 'subtitle') ?? [];
@@ -241,7 +248,13 @@ export function DetailMediaSection({ asset, episode, loading, error, onRetry }: 
       </div>
       {loading ? <p className="muted" role="status">正在载入媒体信息…</p>
         : error ? <div role="status">无法载入媒体信息。 <button type="button" className="btn btn--ghost" onClick={onRetry}>重试</button></div>
-        : !asset ? <p className="detail-unavailable">暂无可用的媒体信息</p> : (
+        : !asset || !version || !source ? <p className="detail-unavailable">暂无可用的媒体信息</p> : (
+          <>
+          {sources.length > 1 && <label className="detail-media-parts">媒体片段
+            <select value={sources[part] ? part : 0} onChange={(event) => setPart(Number(event.currentTarget.value))}>
+              {sources.map((entry, index) => <option value={index} key={`${entry.asset.id}:${entry.partIndex ?? index}`}>第 {index + 1} 段</option>)}
+            </select>
+          </label>}
           <dl className="detail-media-specs">
             {asset.container && <div><dt>封装格式</dt><dd>{asset.container.toUpperCase()}</dd></div>}
             {video && <div><dt>视频</dt><dd>{describeVideo(video)}</dd></div>}
@@ -254,6 +267,9 @@ export function DetailMediaSection({ asset, episode, loading, error, onRetry }: 
               <span key={stream.stream_index}>{[stream.title || stream.language?.toUpperCase(), stream.codec.toUpperCase()].filter(Boolean).join(' · ')}</span>
             ))}</dd></div>}
           </dl>
+          <DetailMediaTimeline key={`${itemId}:${version.id}:${asset.id}:${source.partIndex ?? ''}`} itemId={itemId}
+            versionId={version.id} asset={asset} partIndex={source.partIndex} />
+          </>
         )}
     </section>
   );

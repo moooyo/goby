@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { api, type PlayerAuthSession, type UserSessionItem } from '../lib/api.ts';
+import { api, type ItemSummary, type PlayerAuthSession, type UserSessionItem } from '../lib/api.ts';
 import {
   DEFAULT_USER_PREFS,
   LANGUAGE_OPTIONS,
@@ -8,15 +8,67 @@ import {
   type UserPlaybackPrefs,
 } from '../lib/preferences.ts';
 import { effectiveDownloads } from '../lib/downloadMeter.ts';
+import { availableExternalPlayers, readExternalPlayer, setExternalPlayer, type ExternalPlayerId } from '../lib/externalPlayback.ts';
+import { setBackgroundMotion, useBackgroundMotion } from '../lib/backgroundMotion.ts';
+import { backgroundSource, heroRotation } from '../lib/stagePreferences.ts';
 import { Icon } from '../components/Icons';
+import { RecentViewing } from './RecentViewing';
 import { ViewingStatistics } from './ViewingStatistics';
 import './settings-profile.css';
 
 interface SettingsPageProps {
   session: PlayerAuthSession;
+  onOpenRecentItem: (item: ItemSummary, series?: ItemSummary) => void;
+  onPlayRecentItem: (item: ItemSummary) => void;
   onBack: () => void;
   onNotify: (message: string) => void;
   onLogout: () => void | Promise<void>;
+}
+
+function LocalPresentationSettings({ allowDownload }: { allowDownload: boolean }) {
+  const enabled = useBackgroundMotion();
+  const rotation = heroRotation.useValue();
+  const source = backgroundSource.useValue();
+  const [player, setPlayer] = useState(readExternalPlayer);
+  return (
+    <section className="settings-section" aria-labelledby="settings-device-presentation-title">
+      <h2 id="settings-device-presentation-title">此浏览器的显示与外部播放</h2>
+      <div className="settings-group">
+        <label className="settings-row settings-toggle-row">
+          <span className="settings-row-label">首页精选自动轮播</span>
+          <span className="settings-switch">
+            <input type="checkbox" role="switch" checked={rotation} onChange={(event) => heroRotation.setValue(event.currentTarget.checked)} />
+            <i aria-hidden="true" />
+          </span>
+        </label>
+        <label className="settings-row">
+          <span className="settings-row-label">背景素材优先级</span>
+          <select value={source} onChange={(event) => backgroundSource.setValue(event.currentTarget.value === 'poster' ? 'poster' : 'backdrop')}>
+            <option value="backdrop">优先剧照</option><option value="poster">优先海报</option>
+          </select>
+        </label>
+        <label className="settings-row settings-toggle-row">
+          <span className="settings-row-label">动态背景</span>
+          <span className="settings-switch">
+            <input type="checkbox" role="switch" checked={enabled} onChange={(event) => setBackgroundMotion(event.currentTarget.checked)} />
+            <i aria-hidden="true" />
+          </span>
+        </label>
+        {allowDownload && (
+          <label className="settings-row">
+            <span className="settings-row-label">首选外部应用</span>
+            <select value={player} onChange={(event) => {
+              const selected = event.currentTarget.value as ExternalPlayerId;
+              setPlayer(selected);
+              setExternalPlayer(selected);
+            }}>
+              {availableExternalPlayers().map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+            </select>
+          </label>
+        )}
+      </div>
+    </section>
+  );
 }
 
 const playbackToggles = [
@@ -42,7 +94,7 @@ function formatSessionTime(iso: string): string {
   return date.toLocaleString('zh-CN');
 }
 
-export function SettingsPage({ session, onBack, onNotify, onLogout }: SettingsPageProps) {
+export function SettingsPage({ session, onOpenRecentItem, onPlayRecentItem, onBack, onNotify, onLogout }: SettingsPageProps) {
   const [prefs, setPrefs] = useState<UserPlaybackPrefs>(() =>
     parseUserPrefs(session.user.ui_prefs as Record<string, unknown> | undefined),
   );
@@ -201,6 +253,8 @@ export function SettingsPage({ session, onBack, onNotify, onLogout }: SettingsPa
         </div>
         <ViewingStatistics key={`${session.user.id}:${session.sessionId}`} userId={session.user.id} />
       </header>
+      <RecentViewing key={`${session.user.id}:${session.sessionId}`} userId={session.user.id}
+        onOpenItem={onOpenRecentItem} onPlayItem={onPlayRecentItem} />
 
       <form className="settings-preferences" onSubmit={handleSavePreferences}>
         <section className="settings-section" aria-labelledby="settings-playback-title">
@@ -282,6 +336,8 @@ export function SettingsPage({ session, onBack, onNotify, onLogout }: SettingsPa
           </button>
         </div>
       </form>
+
+      <LocalPresentationSettings allowDownload={Boolean(session.user.allow_download)} />
 
       <section className="settings-section" aria-labelledby="settings-devices-title">
         <h2 id="settings-devices-title">已登录设备</h2>

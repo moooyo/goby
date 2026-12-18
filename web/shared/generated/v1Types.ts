@@ -73,39 +73,6 @@ export interface ViewingStatisticsResponse {
   estimated_content_ms: number;
 }
 
-export interface ChangePasswordRequest {
-  current_password: string;
-  new_password: string;
-}
-
-export interface UpdatePreferencesRequest {
-  ui_prefs: Record<string, unknown>;
-}
-
-export interface UserSessionItem {
-  id: number;
-  protocol: string;
-  client_name?: string;
-  device_id?: string;
-  created_at: string;
-  last_seen_at: string;
-  expires_at: string;
-  is_current: boolean;
-}
-
-export interface UserSessionsResponse {
-  current_session_id: number;
-  sessions: UserSessionItem[];
-}
-
-export interface LibraryView {
-  id: number;
-  name: string;
-  kind: LibraryKind;
-  item_count: number;
-  default_ordering?: OrderingScheme;
-}
-
 export interface UserItemSummary {
   watched: boolean;
   position_ms: number;
@@ -139,6 +106,71 @@ export interface ItemSummary {
   item_num?: number;
   tags?: string[];
   user_state: UserItemSummary;
+}
+
+export interface RecentViewingItem {
+  item: ItemSummary;
+  series?: ItemSummary;
+}
+
+export interface RecentViewingResponse {
+  items: RecentViewingItem[];
+}
+
+export interface ChangePasswordRequest {
+  current_password: string;
+  new_password: string;
+}
+
+export interface UpdatePreferencesRequest {
+  ui_prefs: Record<string, unknown>;
+}
+
+export interface UserSessionItem {
+  id: number;
+  protocol: string;
+  client_name?: string;
+  device_id?: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  is_current: boolean;
+}
+
+export interface UserSessionsResponse {
+  current_session_id: number;
+  sessions: UserSessionItem[];
+}
+
+export interface FavoriteVideoCounts {
+  movie: number;
+  series: number;
+}
+
+export interface CatalogBrowseResponse {
+  items: ItemSummary[];
+  total: number;
+  offset: number;
+  limit: number;
+  kind_counts?: FavoriteVideoCounts;
+}
+
+export interface CatalogSuggestion {
+  kind: string;
+  name: string;
+  person_id?: number;
+}
+
+export interface CatalogSuggestionsResponse {
+  suggestions: CatalogSuggestion[];
+}
+
+export interface LibraryView {
+  id: number;
+  name: string;
+  kind: LibraryKind;
+  item_count: number;
+  default_ordering?: OrderingScheme;
 }
 
 export interface HomeResponse {
@@ -270,6 +302,31 @@ export type ItemDetail = ItemSummary & {
   markers?: MediaMarker[];
 };
 
+export interface MediaTimelineMarker {
+  kind: string;
+  start_ms: number;
+  end_ms: number;
+  title?: string;
+}
+
+export interface MediaTimelineSubtitle {
+  stream_index: number;
+  codec: string;
+  url: string;
+}
+
+export interface MediaTimelineResponse {
+  asset_id: number;
+  duration_ms: number;
+  source_offset_ms: number;
+  presentation_offset_ms: number;
+  presentation_duration_ms: number;
+  resume_ms?: number;
+  markers: MediaTimelineMarker[];
+  trickplay_url?: string;
+  subtitles: MediaTimelineSubtitle[];
+}
+
 export interface ItemDownloadResponse {
   item_id: number;
   asset_id: number;
@@ -277,6 +334,7 @@ export interface ItemDownloadResponse {
   file_size: number;
   container?: string;
   download_url: string;
+  playback_url: string;
   expires_in_ms: number;
 }
 
@@ -655,6 +713,16 @@ export interface V1Operations {
       503: ErrorEnvelope;
     };
   };
+  /** List the viewer's six most recently played movies or series, with the last episode for each series */
+  getRecentViewing: {
+    method: 'GET';
+    path: '/api/v1/auth/me/recent-viewing';
+    responses: {
+      200: RecentViewingResponse;
+      401: ErrorEnvelope;
+      503: ErrorEnvelope;
+    };
+  };
   /** Verify current password, rotate user password, revoke prior sessions, and issue a fresh replacement session */
   changeOwnPassword: {
     method: 'POST';
@@ -705,6 +773,42 @@ export interface V1Operations {
       200: unknown;
       401: ErrorEnvelope;
       403: ErrorEnvelope;
+    };
+  };
+  /** Browse visible movies and series across libraries, with optional favorite, genre, year, and video quality filters */
+  browseCatalog: {
+    method: 'GET';
+    path: '/api/v1/browse';
+    queryParams: {
+      kind?: ItemKind;
+      library_id?: number;
+      favorite?: boolean;
+      genre?: string;
+      person_id?: number;
+      year?: number;
+      min_height?: number;
+      starts_with?: string;
+      sort_by?: SortField;
+      desc?: boolean;
+      offset?: number;
+      limit?: number;
+    };
+    responses: {
+      200: CatalogBrowseResponse;
+      400: ErrorEnvelope;
+      403: ErrorEnvelope;
+    };
+  };
+  /** Suggest visible credited people and film or series genres by prefix */
+  searchCatalogSuggestions: {
+    method: 'GET';
+    path: '/api/v1/search/suggestions';
+    queryParams: {
+      q: string;
+    };
+    responses: {
+      200: CatalogSuggestionsResponse;
+      400: ErrorEnvelope;
     };
   };
   /** Aggregated Home views (Views, Resume, NextUp, Latest) served from sharded CQRS index */
@@ -802,7 +906,25 @@ export interface V1Operations {
       404: ErrorEnvelope;
     };
   };
-  /** Mint a short-lived signed attachment download URL for users with allow_download enabled */
+  /** Get the selected media part's timeline, containing only existing signed preview derivatives */
+  getItemMediaTimeline: {
+    method: 'GET';
+    path: '/api/v1/items/{itemId}/media-timeline';
+    pathParams: {
+      itemId: number;
+    };
+    queryParams: {
+      asset_id: number;
+      version_id: number;
+      part_index?: number;
+    };
+    responses: {
+      200: MediaTimelineResponse;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
+    };
+  };
+  /** Mint short-lived signed original file URLs for attachment download and external playback by users with allow_download enabled */
   getItemDownloadUrl: {
     method: 'GET';
     path: '/api/v1/items/{itemId}/download';
@@ -1415,17 +1537,21 @@ export interface V1Routes {
   'POST /api/v1/auth/logout': V1Operations['logoutNative'];
   'GET /api/v1/auth/me': V1Operations['getCurrentUser'];
   'GET /api/v1/auth/me/viewing-statistics': V1Operations['getViewingStatistics'];
+  'GET /api/v1/auth/me/recent-viewing': V1Operations['getRecentViewing'];
   'POST /api/v1/auth/me/password': V1Operations['changeOwnPassword'];
   'PATCH /api/v1/auth/me/preferences': V1Operations['updateOwnPreferences'];
   'GET /api/v1/auth/me/sessions': V1Operations['listOwnSessions'];
   'DELETE /api/v1/auth/me/sessions/{sessionId}': V1Operations['revokeOwnSession'];
   'GET /api/v1/events': V1Operations['subscribeRealtimeEvents'];
+  'GET /api/v1/browse': V1Operations['browseCatalog'];
+  'GET /api/v1/search/suggestions': V1Operations['searchCatalogSuggestions'];
   'GET /api/v1/home': V1Operations['getHome'];
   'GET /api/v1/libraries/{libraryId}/items': V1Operations['browseLibrary'];
   'GET /api/v1/series/{seriesId}/seasons': V1Operations['listSeriesSeasons'];
   'GET /api/v1/series/{seriesId}/episodes': V1Operations['listSeriesEpisodes'];
   'GET /api/v1/items/{itemId}': V1Operations['getItemDetail'];
   'GET /api/v1/items/{itemId}/recommendations': V1Operations['listItemRecommendations'];
+  'GET /api/v1/items/{itemId}/media-timeline': V1Operations['getItemMediaTimeline'];
   'GET /api/v1/items/{itemId}/download': V1Operations['getItemDownloadUrl'];
   'PUT /api/v1/items/{itemId}/markers': V1Operations['upsertManualMarker'];
   'DELETE /api/v1/items/{itemId}/markers/{kind}': V1Operations['deleteManualMarker'];
@@ -1484,17 +1610,21 @@ export const V1_OPERATION_SPECS = {
   logoutNative: { method: 'POST', path: '/api/v1/auth/logout' },
   getCurrentUser: { method: 'GET', path: '/api/v1/auth/me' },
   getViewingStatistics: { method: 'GET', path: '/api/v1/auth/me/viewing-statistics' },
+  getRecentViewing: { method: 'GET', path: '/api/v1/auth/me/recent-viewing' },
   changeOwnPassword: { method: 'POST', path: '/api/v1/auth/me/password' },
   updateOwnPreferences: { method: 'PATCH', path: '/api/v1/auth/me/preferences' },
   listOwnSessions: { method: 'GET', path: '/api/v1/auth/me/sessions' },
   revokeOwnSession: { method: 'DELETE', path: '/api/v1/auth/me/sessions/{sessionId}' },
   subscribeRealtimeEvents: { method: 'GET', path: '/api/v1/events' },
+  browseCatalog: { method: 'GET', path: '/api/v1/browse' },
+  searchCatalogSuggestions: { method: 'GET', path: '/api/v1/search/suggestions' },
   getHome: { method: 'GET', path: '/api/v1/home' },
   browseLibrary: { method: 'GET', path: '/api/v1/libraries/{libraryId}/items' },
   listSeriesSeasons: { method: 'GET', path: '/api/v1/series/{seriesId}/seasons' },
   listSeriesEpisodes: { method: 'GET', path: '/api/v1/series/{seriesId}/episodes' },
   getItemDetail: { method: 'GET', path: '/api/v1/items/{itemId}' },
   listItemRecommendations: { method: 'GET', path: '/api/v1/items/{itemId}/recommendations' },
+  getItemMediaTimeline: { method: 'GET', path: '/api/v1/items/{itemId}/media-timeline' },
   getItemDownloadUrl: { method: 'GET', path: '/api/v1/items/{itemId}/download' },
   upsertManualMarker: { method: 'PUT', path: '/api/v1/items/{itemId}/markers' },
   deleteManualMarker: { method: 'DELETE', path: '/api/v1/items/{itemId}/markers/{kind}' },

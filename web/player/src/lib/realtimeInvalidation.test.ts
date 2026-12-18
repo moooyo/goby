@@ -9,7 +9,7 @@ test('resolvePlayerRealtimeInvalidationKeys scopes catalog_changed and playstate
       { type: 'playstate_changed', item_id: 42 },
       'home',
     ),
-    ['home', 'viewing-statistics', ['item', 42]],
+    ['home', 'viewing-statistics', 'recent-viewing', ['item', 42]],
   );
 
   // Catalog changes also refresh aggregate and cross-library discovery queries.
@@ -18,7 +18,7 @@ test('resolvePlayerRealtimeInvalidationKeys scopes catalog_changed and playstate
       { type: 'catalog_changed', library_id: 7, item_ids: [101, 102] },
       'library',
     ),
-    ['home', 'search-genres', 'item-recommendations', 'viewing-statistics', ['library', 7], ['item', 101], ['item', 102]],
+    ['home', 'search-genres', 'item-recommendations', 'viewing-statistics', 'recent-viewing', 'video-browse', ['library', 7], ['item', 101], ['item', 102]],
   );
 
   assert.deepEqual(
@@ -26,11 +26,11 @@ test('resolvePlayerRealtimeInvalidationKeys scopes catalog_changed and playstate
       { type: 'playstate_changed', item_id: 42, library_id: 7 },
       'favorites',
     ),
-    ['home', 'viewing-statistics', ['library', 'favorites'], ['item', 42], ['library', 7]],
+    ['home', 'viewing-statistics', 'recent-viewing', ['library', 'favorites'], ['item', 42], ['library', 7]],
   );
   assert.deepEqual(
     resolvePlayerRealtimeInvalidationKeys({ type: 'playstate_changed', item_id: 42 }, 'item'),
-    ['home', 'viewing-statistics', 'item-recommendations', ['item', 42]],
+    ['home', 'viewing-statistics', 'recent-viewing', 'item-recommendations', ['item', 42]],
   );
 
   // Library deletion falls back to full invalidation.
@@ -39,7 +39,7 @@ test('resolvePlayerRealtimeInvalidationKeys scopes catalog_changed and playstate
       { type: 'catalog_changed', library_id: 7, library_deleted: true },
       'home',
     ),
-    ['home', 'library', 'collections', 'item', 'search-genres', 'item-recommendations', 'viewing-statistics'],
+    ['home', 'library', 'collections', 'item', 'search-genres', 'item-recommendations', 'viewing-statistics', 'recent-viewing', 'video-browse'],
   );
 
   // While actively in #/play, playstate_changed is suppressed and catalog_changed only marks home stale.

@@ -35,6 +35,7 @@ import {
   parseItemSeasonQuery,
   ScrollPositionCache,
   serializeItemSeasonQuery,
+  serializeVideoBrowseQuery,
 } from './lib/routeQuery.ts';
 import { resolvePlayerRealtimeInvalidationKeys } from './lib/realtimeInvalidation.ts';
 import { PlayerNavigation } from './components/PlayerNavigation';
@@ -91,7 +92,7 @@ type Route =
   | { page: 'home' }
   | { page: 'library'; id: number; query?: string }
   | { page: 'collections'; id?: number }
-  | { page: 'favorites' }
+  | { page: 'favorites'; query?: string }
   | { page: 'item'; id: number; seasonId?: number }
   | { page: 'search'; query?: string }
   | { page: 'settings' }
@@ -122,7 +123,8 @@ function readRoute(): Route {
   if (page === 'search') {
     return query ? { page: 'search', query } : { page: 'search' };
   }
-  if (page === 'settings' || page === 'favorites') return { page };
+  if (page === 'favorites') return query ? { page, query } : { page };
+  if (page === 'settings') return { page };
   return { page: 'home' };
 }
 
@@ -141,8 +143,9 @@ function routeToHash(route: Route): string {
     case 'search':
       return route.query ? `#/search?${route.query}` : '#/search';
     case 'favorites':
+      return route.query ? `#/favorites?${route.query}` : '#/favorites';
     case 'settings':
-      return `#/${route.page}`;
+      return '#/settings';
     case 'play': {
       const base = `#/play/${route.id}${route.restart ? '/restart' : ''}`;
       return route.assetId ? `${base}?asset=${route.assetId}` : route.versionId ? `${base}?version=${route.versionId}` : base;
@@ -161,7 +164,7 @@ const renderPlayerErrorFallback = (reload: () => void) => (
   </section>
 );
 
-const PLAYER_INVALIDATION_KEYS = ['home', 'library', 'collections', 'item', 'search-genres', 'item-recommendations', 'viewing-statistics'] as const;
+const PLAYER_INVALIDATION_KEYS = ['home', 'library', 'collections', 'item', 'search-genres', 'item-recommendations', 'viewing-statistics', 'recent-viewing', 'video-browse'] as const;
 
 export function App() {
   const [queryCache] = useState(() => new QueryCache({ defaultStaleTimeMs: 30_000 }));
@@ -607,6 +610,7 @@ function PlayerShell() {
               library={activeLibrary}
               routeQuery={route.query}
               onQueryChange={replaceLibraryQuery}
+              onBrowseVideos={(kind) => navigate({ page: 'search', query: serializeVideoBrowseQuery({ kind, page: 1 }) })}
               onOpenItem={openItem}
               onPlayItem={playSummary}
             />
@@ -614,11 +618,8 @@ function PlayerShell() {
 
           {route.page === 'favorites' && (
             <FavoritesPage
-              libraries={views}
-              librariesLoading={homeQuery.isLoading}
-              librariesError={homeQuery.error?.message}
-              onRetryLibraries={() => void homeQuery.refetch()}
-              onOpenLibrary={(library) => navigate({ page: 'library', id: library.id, query: 'fav=1' })}
+              routeQuery={route.query}
+              onNavigateQuery={(query) => navigate({ page: 'favorites', query: query || undefined })}
               onOpenItem={openItem}
               onPlayItem={playSummary}
             />
@@ -668,7 +669,12 @@ function PlayerShell() {
           )}
 
           {route.page === 'settings' && (
-            <SettingsPage session={session} onBack={goBack} onNotify={notify} onLogout={handleLogout} />
+            <SettingsPage session={session} onBack={goBack} onNotify={notify} onLogout={handleLogout}
+              onOpenRecentItem={(item, series) => navigate({
+                page: 'item', id: series?.id ?? item.id,
+                seasonId: series && item.parent_id !== series.id ? item.parent_id : undefined,
+              })}
+              onPlayRecentItem={playSummary} />
           )}
 
           {route.page === 'play' && (

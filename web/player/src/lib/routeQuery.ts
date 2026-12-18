@@ -128,6 +128,69 @@ const VALID_SEARCH_KINDS = new Set<string>(['movie', 'series', 'episode', 'album
 export const GENRE_PAGE_SIZE = 40;
 export const GENRE_OFFSET_LIMIT = 1_000_000;
 
+export type VideoBrowseKind = 'movie' | 'series';
+
+export function parseBrowseYear(value: string): number | undefined {
+  const year = Number(value);
+  return /^\d{4}$/.test(value) && year >= 1800 && year <= 2200 ? year : undefined;
+}
+
+export interface VideoBrowseState {
+  kind?: VideoBrowseKind;
+  libraryId?: number;
+  genre?: string;
+  personId?: number;
+  personName?: string;
+  year?: number;
+  minHeight?: number;
+  startsWith?: string;
+  sortBy?: SortField;
+  desc?: boolean;
+  page: number;
+}
+
+export function parseVideoBrowseQuery(rawQuery?: string, requireBrowseMode = true): VideoBrowseState | null {
+  const params = new URLSearchParams(rawQuery);
+  if (requireBrowseMode && params.get('browse') !== '1') return null;
+  const kind = params.get('kind');
+  const libraryId = parsePositiveId(params.get('library_id')) ?? undefined;
+  const year = parseBrowseYear(params.get('year') ?? '');
+  const minHeight = parsePositiveId(params.get('min_height'));
+  const sortBy = params.get('sort_by');
+  const prefix = params.get('starts_with')?.toUpperCase();
+  return {
+    kind: kind === 'movie' || kind === 'series' ? kind : undefined,
+    libraryId,
+    genre: params.get('genre')?.trim() || undefined,
+    personId: parsePositiveId(params.get('person_id')) ?? undefined,
+    personName: params.get('person')?.trim().slice(0, 100) || undefined,
+    year,
+    minHeight: minHeight && VALID_RES.has(String(minHeight)) ? minHeight : undefined,
+    startsWith: prefix && /^[A-Z#]$/.test(prefix) ? prefix : undefined,
+    sortBy: sortBy && VALID_SORT_FIELDS.has(sortBy) ? sortBy as SortField : undefined,
+    desc: params.get('desc') === '1',
+    page: Math.min(parsePositiveId(params.get('page')) ?? 1, Math.floor(GENRE_OFFSET_LIMIT / GENRE_PAGE_SIZE) + 1),
+  };
+}
+
+export function serializeVideoBrowseQuery(state: VideoBrowseState, includeBrowseMode = true): string {
+  const params = new URLSearchParams(includeBrowseMode ? { browse: '1' } : undefined);
+  if (state.kind) params.set('kind', state.kind);
+  if (state.libraryId) params.set('library_id', String(state.libraryId));
+  if (state.genre) params.set('genre', state.genre);
+  if (state.personId) {
+    params.set('person_id', String(state.personId));
+    if (state.personName) params.set('person', state.personName);
+  }
+  if (state.year) params.set('year', String(state.year));
+  if (state.minHeight) params.set('min_height', String(state.minHeight));
+  if (state.startsWith) params.set('starts_with', state.startsWith);
+  if (state.sortBy) params.set('sort_by', state.sortBy);
+  if (state.desc) params.set('desc', '1');
+  if (state.page > 1) params.set('page', String(state.page));
+  return params.toString();
+}
+
 export function parseGenreQuery(rawQuery?: string): { genre: string; page: number } | null {
   const params = new URLSearchParams(rawQuery);
   const genre = params.get('genre')?.trim();

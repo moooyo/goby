@@ -139,6 +139,52 @@
         }
       }
     },
+    "/api/v1/auth/me/recent-viewing": {
+      "get": {
+        "operationId": "getRecentViewing",
+        "summary": "List the viewer's six most recently played movies or series, with the last episode for each series",
+        "tags": [
+          "Auth"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecentViewingResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/me/password": {
       "post": {
         "operationId": "changeOwnPassword",
@@ -332,6 +378,186 @@
           },
           "403": {
             "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/browse": {
+      "get": {
+        "operationId": "browseCatalog",
+        "summary": "Browse visible movies and series across libraries, with optional favorite, genre, year, and video quality filters",
+        "tags": [
+          "Catalog"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/ItemKind"
+            }
+          },
+          {
+            "name": "library_id",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "favorite",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "genre",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "person_id",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "year",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "min_height",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "starts_with",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/SortField"
+            }
+          },
+          {
+            "name": "desc",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogBrowseResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/search/suggestions": {
+      "get": {
+        "operationId": "searchCatalogSuggestions",
+        "summary": "Suggest visible credited people and film or series genres by prefix",
+        "tags": [
+          "Catalog"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogSuggestionsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
             "content": {
               "application/json": {
                 "schema": {
@@ -782,10 +1008,92 @@
         }
       }
     },
+    "/api/v1/items/{itemId}/media-timeline": {
+      "get": {
+        "operationId": "getItemMediaTimeline",
+        "summary": "Get the selected media part's timeline, containing only existing signed preview derivatives",
+        "tags": [
+          "Catalog"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "asset_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "version_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "part_index",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaTimelineResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/items/{itemId}/download": {
       "get": {
         "operationId": "getItemDownloadUrl",
-        "summary": "Mint a short-lived signed attachment download URL for users with allow_download enabled",
+        "summary": "Mint short-lived signed original file URLs for attachment download and external playback by users with allow_download enabled",
         "tags": [
           "Catalog"
         ],
@@ -3534,120 +3842,6 @@
           }
         }
       },
-      "ChangePasswordRequest": {
-        "type": "object",
-        "required": [
-          "current_password",
-          "new_password"
-        ],
-        "properties": {
-          "current_password": {
-            "type": "string"
-          },
-          "new_password": {
-            "type": "string"
-          }
-        }
-      },
-      "UpdatePreferencesRequest": {
-        "type": "object",
-        "required": [
-          "ui_prefs"
-        ],
-        "properties": {
-          "ui_prefs": {
-            "type": "object",
-            "additionalProperties": true
-          }
-        }
-      },
-      "UserSessionItem": {
-        "type": "object",
-        "required": [
-          "id",
-          "protocol",
-          "created_at",
-          "last_seen_at",
-          "expires_at",
-          "is_current"
-        ],
-        "properties": {
-          "id": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "protocol": {
-            "type": "string"
-          },
-          "client_name": {
-            "type": "string"
-          },
-          "device_id": {
-            "type": "string"
-          },
-          "created_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "last_seen_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "expires_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "is_current": {
-            "type": "boolean"
-          }
-        }
-      },
-      "UserSessionsResponse": {
-        "type": "object",
-        "required": [
-          "current_session_id",
-          "sessions"
-        ],
-        "properties": {
-          "current_session_id": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "sessions": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/UserSessionItem"
-            }
-          }
-        }
-      },
-      "LibraryView": {
-        "type": "object",
-        "required": [
-          "id",
-          "name",
-          "kind",
-          "item_count"
-        ],
-        "properties": {
-          "id": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "name": {
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/LibraryKind"
-          },
-          "item_count": {
-            "type": "integer"
-          },
-          "default_ordering": {
-            "$ref": "#/components/schemas/OrderingScheme"
-          }
-        }
-      },
       "UserItemSummary": {
         "type": "object",
         "required": [
@@ -3770,6 +3964,225 @@
           },
           "user_state": {
             "$ref": "#/components/schemas/UserItemSummary"
+          }
+        }
+      },
+      "RecentViewingItem": {
+        "type": "object",
+        "required": [
+          "item"
+        ],
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/ItemSummary"
+          },
+          "series": {
+            "$ref": "#/components/schemas/ItemSummary"
+          }
+        }
+      },
+      "RecentViewingResponse": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecentViewingItem"
+            }
+          }
+        }
+      },
+      "ChangePasswordRequest": {
+        "type": "object",
+        "required": [
+          "current_password",
+          "new_password"
+        ],
+        "properties": {
+          "current_password": {
+            "type": "string"
+          },
+          "new_password": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdatePreferencesRequest": {
+        "type": "object",
+        "required": [
+          "ui_prefs"
+        ],
+        "properties": {
+          "ui_prefs": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "UserSessionItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "protocol",
+          "created_at",
+          "last_seen_at",
+          "expires_at",
+          "is_current"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "client_name": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "is_current": {
+            "type": "boolean"
+          }
+        }
+      },
+      "UserSessionsResponse": {
+        "type": "object",
+        "required": [
+          "current_session_id",
+          "sessions"
+        ],
+        "properties": {
+          "current_session_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserSessionItem"
+            }
+          }
+        }
+      },
+      "FavoriteVideoCounts": {
+        "type": "object",
+        "required": [
+          "movie",
+          "series"
+        ],
+        "properties": {
+          "movie": {
+            "type": "integer"
+          },
+          "series": {
+            "type": "integer"
+          }
+        }
+      },
+      "CatalogBrowseResponse": {
+        "type": "object",
+        "required": [
+          "items",
+          "total",
+          "offset",
+          "limit"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ItemSummary"
+            }
+          },
+          "total": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "kind_counts": {
+            "$ref": "#/components/schemas/FavoriteVideoCounts"
+          }
+        }
+      },
+      "CatalogSuggestion": {
+        "type": "object",
+        "required": [
+          "kind",
+          "name"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "person_id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "CatalogSuggestionsResponse": {
+        "type": "object",
+        "required": [
+          "suggestions"
+        ],
+        "properties": {
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CatalogSuggestion"
+            }
+          }
+        }
+      },
+      "LibraryView": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "item_count"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LibraryKind"
+          },
+          "item_count": {
+            "type": "integer"
+          },
+          "default_ordering": {
+            "$ref": "#/components/schemas/OrderingScheme"
           }
         }
       },
@@ -4274,6 +4687,102 @@
           }
         ]
       },
+      "MediaTimelineMarker": {
+        "type": "object",
+        "required": [
+          "kind",
+          "start_ms",
+          "end_ms"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "start_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "end_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "MediaTimelineSubtitle": {
+        "type": "object",
+        "required": [
+          "stream_index",
+          "codec",
+          "url"
+        ],
+        "properties": {
+          "stream_index": {
+            "type": "integer"
+          },
+          "codec": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "MediaTimelineResponse": {
+        "type": "object",
+        "required": [
+          "asset_id",
+          "duration_ms",
+          "source_offset_ms",
+          "presentation_offset_ms",
+          "presentation_duration_ms",
+          "markers",
+          "subtitles"
+        ],
+        "properties": {
+          "asset_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "source_offset_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "presentation_offset_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "presentation_duration_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "resume_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "markers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaTimelineMarker"
+            }
+          },
+          "trickplay_url": {
+            "type": "string"
+          },
+          "subtitles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaTimelineSubtitle"
+            }
+          }
+        }
+      },
       "ItemDownloadResponse": {
         "type": "object",
         "required": [
@@ -4282,6 +4791,7 @@
           "filename",
           "file_size",
           "download_url",
+          "playback_url",
           "expires_in_ms"
         ],
         "properties": {
@@ -4304,6 +4814,9 @@
             "type": "string"
           },
           "download_url": {
+            "type": "string"
+          },
+          "playback_url": {
             "type": "string"
           },
           "expires_in_ms": {
