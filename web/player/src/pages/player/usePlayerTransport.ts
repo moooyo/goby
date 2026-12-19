@@ -3,8 +3,9 @@ import type { IconName } from '../../components/Icons';
 import { VideoAudioEnhancer, type AudioEnhanceMode } from '../../lib/audioEnhancer.ts';
 import { togglePlayerFullscreen, type FullscreenVideoLike } from '../../lib/fullscreen.ts';
 import { formatPlaybackSpeedLabel } from '../../lib/upNext.ts';
-import { formatVideoFitLabel, nextVideoFitMode, type VideoFitMode } from '../../lib/videoFit.ts';
+import { nextVideoFitMode, type VideoFitMode } from '../../lib/videoFit.ts';
 import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
+import { formatVideoFitLabelZh } from './playerLabels.ts';
 import type { PlayerController } from './playerStore.ts';
 
 interface DocumentPipApi {
@@ -27,7 +28,8 @@ export interface UsePlayerTransportOptions {
   vttBlobUrl: string;
   selectedSubIdx: number;
   localSubtitle: LocalSubtitleTrack | null;
-  flashHud: (label: string, icon?: IconName) => void;
+  onUserSeek?: () => void;
+  flashHud: (label: string, icon?: IconName, position?: 'center' | 'left' | 'right') => void;
   onNotify: (message: string) => void;
 }
 
@@ -40,6 +42,7 @@ export function usePlayerTransport({
   vttBlobUrl,
   selectedSubIdx,
   localSubtitle,
+  onUserSeek,
   flashHud,
   onNotify,
 }: UsePlayerTransportOptions) {
@@ -130,10 +133,10 @@ export function usePlayerTransport({
       const video = videoRef.current;
       if (!video) return;
       if (video.paused) {
-        if (showHud) flashHud('Play', 'play');
+        if (showHud) flashHud('播放', 'play');
         void video.play().catch(() => undefined);
       } else {
-        if (showHud) flashHud('Paused', 'pause');
+        if (showHud) flashHud('暂停', 'pause');
         video.pause();
       }
     },
@@ -144,13 +147,18 @@ export function usePlayerTransport({
     (deltaMs: number, showHud = false) => {
       const video = videoRef.current;
       if (!video) return;
+      onUserSeek?.();
       controller.seekPresentation(video, controller.toPresentationMs(video.currentTime) + deltaMs);
       if (showHud) {
         const sec = Math.round(deltaMs / 1000);
-        flashHud(sec > 0 ? `+${sec}s` : `${sec}s`, sec > 0 ? 'skipForward' : 'restart');
+        if (sec > 0) {
+          flashHud(`快进 ${sec} 秒 ›`, undefined, 'right');
+        } else {
+          flashHud(`‹ 后退 ${Math.abs(sec)} 秒`, undefined, 'left');
+        }
       }
     },
-    [videoRef, controller, flashHud],
+    [videoRef, controller, flashHud, onUserSeek],
   );
 
   const updateVolume = useCallback(
@@ -162,7 +170,7 @@ export function usePlayerTransport({
       }
       if (showHud) {
         flashHud(
-          nextMuted ? 'Muted' : `Volume ${Math.round(clamped * 100)}%`,
+          nextMuted ? '已静音' : `音量 ${Math.round(clamped * 100)}%`,
           nextMuted ? 'mute' : 'volume',
         );
       }
@@ -183,7 +191,7 @@ export function usePlayerTransport({
         video.volume = nextVolume;
       }
       if (showHud) {
-        flashHud(nextMuted ? 'Muted' : 'Unmuted', nextMuted ? 'mute' : 'volume');
+        flashHud(nextMuted ? '已静音' : '已取消静音', nextMuted ? 'mute' : 'volume');
       }
     },
     [videoRef, controller, flashHud],
@@ -196,7 +204,7 @@ export function usePlayerTransport({
         videoRef.current.playbackRate = nextRate;
       }
       if (showHud) {
-        flashHud(`Speed ${formatPlaybackSpeedLabel(nextRate)}`);
+        flashHud(`${formatPlaybackSpeedLabel(nextRate)} 倍速`);
       }
     },
     [videoRef, controller, flashHud],
@@ -209,9 +217,7 @@ export function usePlayerTransport({
       videoRef.current as (HTMLVideoElement & FullscreenVideoLike) | null,
     );
     if (outcome === 'entered_ios_video' && !vttBlobUrl && (selectedSubIdx >= 0 || localSubtitle)) {
-      onNotify(
-        'iOS native fullscreen hides custom ASS/bitmap overlays; use a VTT/SRT track if needed.',
-      );
+      onNotify('iOS 原生全屏无法显示 ASS 或图形字幕，如需全屏显示请切换至 VTT/SRT 字幕');
     }
   }, [stageRef, videoRef, vttBlobUrl, selectedSubIdx, localSubtitle, onNotify]);
 
@@ -302,7 +308,7 @@ export function usePlayerTransport({
       }
       if (typeof video.requestPictureInPicture === 'function') {
         if (hasCustomSubtitleOverlay) {
-          onNotify('Standard PiP hides custom ASS/bitmap/dual subtitles in this browser.');
+          onNotify('当前浏览器的标准画中画不支持显示 ASS、图形或双语字幕');
         }
         void video.requestPictureInPicture().catch(() => undefined);
         return;
@@ -332,20 +338,20 @@ export function usePlayerTransport({
       controller.setNightMode(false);
       nightAudioModeRef.current = 'off';
       setNightAudioMode('off');
-      onNotify('Night Audio is unavailable in this browser.');
+      onNotify('当前浏览器暂不支持夜间音效');
       return;
     }
     controller.setNightMode(next === 'night');
     nightAudioModeRef.current = next;
     setNightAudioMode(next);
-    flashHud(next === 'night' ? 'Night Audio: On' : 'Night Audio: Off', 'audio');
+    flashHud(next === 'night' ? '夜间音效：开' : '夜间音效：关', 'audio');
   }, [videoRef, controller, flashHud, onNotify]);
 
   const cycleVideoFit = useCallback(() => {
     const next = nextVideoFitMode(videoFitRef.current);
     videoFitRef.current = next;
     setVideoFit(next);
-    flashHud(`Zoom: ${formatVideoFitLabel(next)}`, 'fullscreen');
+    flashHud(`画面比例：${formatVideoFitLabelZh(next)}`, 'fullscreen');
   }, [flashHud]);
 
   const handleTemporarySpeedChange = useCallback(

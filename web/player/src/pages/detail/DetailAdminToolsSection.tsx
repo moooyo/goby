@@ -9,6 +9,18 @@ import {
   filterCalibratableMarkers,
 } from './detailHelpers.ts';
 
+const MARKER_KIND_LABELS: Record<'intro' | 'credits' | 'recap', string> = {
+  intro: '片头',
+  credits: '片尾',
+  recap: '前情提要',
+};
+
+const MARKER_SOURCE_LABELS: Record<string, string> = {
+  manual: '手动',
+  chapter: '章节',
+  auto: '自动检测',
+};
+
 export interface DetailAdminToolsSectionProps {
   detail: ItemDetail;
   asset: MediaAsset;
@@ -43,7 +55,7 @@ export function DetailAdminToolsSection({
     const startMs = parseMarkerTimeInputMs(markerStartInput);
     const endMs = parseMarkerTimeInputMs(markerEndInput);
     if (startMs === null || endMs === null || endMs <= startMs) {
-      onNotify('Enter valid start and end times (e.g. 00:32 and 01:34).');
+      onNotify('请输入有效的开始和结束时间（例如 00:32 与 01:34）。');
       return;
     }
     setAdminBusy(true);
@@ -61,9 +73,9 @@ export function DetailAdminToolsSection({
       const refreshed = await api.getItem(detail.id);
       onDetailRefreshed(refreshed);
       onStateChanged();
-      onNotify(`Saved manual ${markerKind} marker.`);
+      onNotify(`已保存${MARKER_KIND_LABELS[markerKind]}手动标记。`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to save manual marker.');
+      onNotify(err instanceof Error ? err.message : '无法保存手动标记。');
     } finally {
       setAdminBusy(false);
     }
@@ -80,9 +92,9 @@ export function DetailAdminToolsSection({
       const refreshed = await api.getItem(detail.id);
       onDetailRefreshed(refreshed);
       onStateChanged();
-      onNotify(`Removed ${kind} marker.`);
+      onNotify(`已移除${MARKER_KIND_LABELS[kind]}标记。`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to remove marker.');
+      onNotify(err instanceof Error ? err.message : '无法移除标记。');
     } finally {
       setAdminBusy(false);
     }
@@ -93,7 +105,7 @@ export function DetailAdminToolsSection({
     if (adminBusy || !subFile) return;
     const ext = extractSupportedSubtitleExtension(subFile.name);
     if (!ext) {
-      onNotify('Unsupported file extension. Choose .srt, .vtt, .ass, .ssa, or .sup.');
+      onNotify('不支持的文件格式，请选择 .srt、.vtt、.ass、.ssa 或 .sup 文件。');
       return;
     }
     setAdminBusy(true);
@@ -116,9 +128,9 @@ export function DetailAdminToolsSection({
       const refreshed = await api.getItem(detail.id);
       onDetailRefreshed(refreshed);
       onStateChanged();
-      onNotify('External subtitle uploaded.');
+      onNotify('外挂字幕已上传。');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to upload subtitle.');
+      onNotify(err instanceof Error ? err.message : '无法上传字幕。');
     } finally {
       setAdminBusy(false);
     }
@@ -126,167 +138,171 @@ export function DetailAdminToolsSection({
 
   return (
     <section
-      className="shelf admin-tools-card"
+      className="detail-secondary-content detail-admin-panel"
       data-testid="admin-media-tools"
-      aria-label="Administrator media tools"
+      aria-label="管理员媒体工具"
     >
-      <div className="shelf__header">
-        <h2>Admin Tools · Markers &amp; External Subtitles</h2>
+      <div className="detail-media-heading">
+        <h2>管理工具</h2>
+        <div className="detail-media-heading-meta">
+          <span>标记校准与外挂字幕</span>
+        </div>
       </div>
 
-      <div className="admin-tools-grid">
-        <div className="admin-tools-panel">
-          <h3>Manual Intro / Credits Calibration</h3>
-          <p className="muted">
-            Saved markers use source <code>manual</code> and are never overwritten by automatic
-            detection.
-          </p>
+      <div className="admin-tools-card">
+        <div className="admin-tools-grid">
+          <div className="admin-tools-panel">
+            <h3>手动校准片头 / 片尾</h3>
+            <p className="muted">
+              手动保存的标记来源为 <code>manual</code>，不会被自动检测覆盖。
+            </p>
 
-          {calibratableMarkers.length > 0 && (
-            <ul className="admin-marker-list">
-              {calibratableMarkers.map((m) => (
-                <li key={`${m.kind}-${m.start_ms}`} className="admin-marker-item">
-                  <span>
-                    <strong>{m.kind.toUpperCase()}</strong> {formatTimestampMs(m.start_ms)} –{' '}
-                    {formatTimestampMs(m.end_ms)}
-                    {m.source ? <small> ({m.source})</small> : null}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn--ghost"
-                    disabled={adminBusy}
-                    onClick={() =>
-                      void handleDeleteManualMarker(
-                        m.kind as 'intro' | 'credits' | 'recap',
-                        asset.id,
-                      )
-                    }
+            {calibratableMarkers.length > 0 && (
+              <ul className="admin-marker-list">
+                {calibratableMarkers.map((m) => (
+                  <li key={`${m.kind}-${m.start_ms}`} className="admin-marker-item">
+                    <span>
+                      <strong>{MARKER_KIND_LABELS[m.kind as 'intro' | 'credits' | 'recap'] ?? m.kind}</strong>{' '}
+                      {formatTimestampMs(m.start_ms)} – {formatTimestampMs(m.end_ms)}
+                      {m.source ? <small>（{MARKER_SOURCE_LABELS[m.source] ?? m.source}）</small> : null}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn--ghost"
+                      disabled={adminBusy}
+                      onClick={() =>
+                        void handleDeleteManualMarker(
+                          m.kind as 'intro' | 'credits' | 'recap',
+                          asset.id,
+                        )
+                      }
+                    >
+                      移除
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <form className="admin-tools-form" onSubmit={handleSaveManualMarker}>
+              <div className="settings-row">
+                <label className="settings-field">
+                  <span>标记类型</span>
+                  <select
+                    aria-label="标记类型"
+                    value={markerKind}
+                    onChange={(e) => setMarkerKind(e.target.value as 'intro' | 'credits' | 'recap')}
                   >
-                    Remove
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-
-          <form className="admin-tools-form" onSubmit={handleSaveManualMarker}>
-            <div className="settings-row">
+                    <option value="intro">片头</option>
+                    <option value="credits">片尾</option>
+                    <option value="recap">前情提要</option>
+                  </select>
+                </label>
+                <label className="settings-field">
+                  <span>开始时间（秒或 MM:SS）</span>
+                  <input
+                    type="text"
+                    aria-label="标记开始时间"
+                    placeholder="例如 00:32"
+                    value={markerStartInput}
+                    onChange={(e) => setMarkerStartInput(e.target.value)}
+                    required
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>结束时间（秒或 MM:SS）</span>
+                  <input
+                    type="text"
+                    aria-label="标记结束时间"
+                    placeholder="例如 01:34"
+                    value={markerEndInput}
+                    onChange={(e) => setMarkerEndInput(e.target.value)}
+                    required
+                  />
+                </label>
+              </div>
               <label className="settings-field">
-                <span>Marker Kind</span>
-                <select
-                  aria-label="Marker kind"
-                  value={markerKind}
-                  onChange={(e) => setMarkerKind(e.target.value as 'intro' | 'credits' | 'recap')}
-                >
-                  <option value="intro">Intro</option>
-                  <option value="credits">Credits</option>
-                  <option value="recap">Recap</option>
-                </select>
-              </label>
-              <label className="settings-field">
-                <span>Start (sec or MM:SS)</span>
+                <span>标签名称（可选）</span>
                 <input
                   type="text"
-                  aria-label="Marker start time"
-                  placeholder="e.g. 00:32"
-                  value={markerStartInput}
-                  onChange={(e) => setMarkerStartInput(e.target.value)}
+                  aria-label="标记标签名称"
+                  placeholder="例如 片头曲"
+                  value={markerTitleInput}
+                  onChange={(e) => setMarkerTitleInput(e.target.value)}
+                />
+              </label>
+              <div className="settings-actions">
+                <button type="submit" className="btn btn--primary" disabled={adminBusy}>
+                  {adminBusy ? '保存中…' : '保存手动标记'}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div className="admin-tools-panel">
+            <h3>上传外挂字幕</h3>
+            <p className="muted">
+              支持 <code>.srt</code>、<code>.vtt</code>、<code>.ass</code>、<code>.ssa</code>{' '}
+              以及蓝光 <code>.sup</code>（PGS）字幕文件。
+            </p>
+            <form className="admin-tools-form" onSubmit={handleUploadSubtitle}>
+              <label className="settings-field">
+                <span>字幕文件</span>
+                <input
+                  type="file"
+                  aria-label="字幕文件"
+                  accept=".srt,.vtt,.ass,.ssa,.sup"
+                  onChange={(e) => setSubFile(e.target.files?.[0] ?? null)}
                   required
                 />
               </label>
-              <label className="settings-field">
-                <span>End (sec or MM:SS)</span>
-                <input
-                  type="text"
-                  aria-label="Marker end time"
-                  placeholder="e.g. 01:34"
-                  value={markerEndInput}
-                  onChange={(e) => setMarkerEndInput(e.target.value)}
-                  required
-                />
-              </label>
-            </div>
-            <label className="settings-field">
-              <span>Label (optional)</span>
-              <input
-                type="text"
-                aria-label="Marker label"
-                placeholder="e.g. Opening"
-                value={markerTitleInput}
-                onChange={(e) => setMarkerTitleInput(e.target.value)}
-              />
-            </label>
-            <div className="settings-actions">
-              <button type="submit" className="btn btn--primary" disabled={adminBusy}>
-                {adminBusy ? 'Saving…' : 'Save Manual Marker'}
-              </button>
-            </div>
-          </form>
-        </div>
-
-        <div className="admin-tools-panel">
-          <h3>Upload External Subtitle</h3>
-          <p className="muted">
-            Supports <code>.srt</code>, <code>.vtt</code>, <code>.ass</code>, <code>.ssa</code>,
-            and Blu-ray <code>.sup</code> (PGS).
-          </p>
-          <form className="admin-tools-form" onSubmit={handleUploadSubtitle}>
-            <label className="settings-field">
-              <span>Subtitle File</span>
-              <input
-                type="file"
-                aria-label="Subtitle file"
-                accept=".srt,.vtt,.ass,.ssa,.sup"
-                onChange={(e) => setSubFile(e.target.files?.[0] ?? null)}
-                required
-              />
-            </label>
-            <div className="settings-row">
-              <label className="settings-field">
-                <span>Language Code</span>
-                <input
-                  type="text"
-                  aria-label="Subtitle language"
-                  placeholder="e.g. zho, eng"
-                  value={subLangInput}
-                  onChange={(e) => setSubLangInput(e.target.value)}
-                />
-              </label>
-              <label className="settings-field">
-                <span>Display Title</span>
-                <input
-                  type="text"
-                  aria-label="Subtitle title"
-                  placeholder="e.g. Chinese (Uploaded)"
-                  value={subTitleInput}
-                  onChange={(e) => setSubTitleInput(e.target.value)}
-                />
-              </label>
-            </div>
-            <div className="settings-toggles">
-              <label className="settings-checkbox">
-                <input
-                  type="checkbox"
-                  checked={subIsDefault}
-                  onChange={(e) => setSubIsDefault(e.target.checked)}
-                />
-                <span>Set as default subtitle track</span>
-              </label>
-              <label className="settings-checkbox">
-                <input
-                  type="checkbox"
-                  checked={subIsForced}
-                  onChange={(e) => setSubIsForced(e.target.checked)}
-                />
-                <span>Forced subtitle track</span>
-              </label>
-            </div>
-            <div className="settings-actions">
-              <button type="submit" className="btn btn--primary" disabled={adminBusy || !subFile}>
-                {adminBusy ? 'Uploading…' : 'Upload Subtitle'}
-              </button>
-            </div>
-          </form>
+              <div className="settings-row">
+                <label className="settings-field">
+                  <span>语言代码</span>
+                  <input
+                    type="text"
+                    aria-label="字幕语言代码"
+                    placeholder="例如 zho、eng"
+                    value={subLangInput}
+                    onChange={(e) => setSubLangInput(e.target.value)}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>显示名称</span>
+                  <input
+                    type="text"
+                    aria-label="字幕显示名称"
+                    placeholder="例如 简体中文（外挂）"
+                    value={subTitleInput}
+                    onChange={(e) => setSubTitleInput(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="settings-toggles">
+                <label className="settings-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={subIsDefault}
+                    onChange={(e) => setSubIsDefault(e.target.checked)}
+                  />
+                  <span>设为默认字幕轨</span>
+                </label>
+                <label className="settings-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={subIsForced}
+                    onChange={(e) => setSubIsForced(e.target.checked)}
+                  />
+                  <span>强制字幕轨</span>
+                </label>
+              </div>
+              <div className="settings-actions">
+                <button type="submit" className="btn btn--primary" disabled={adminBusy || !subFile}>
+                  {adminBusy ? '上传中…' : '上传字幕'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       </div>
     </section>

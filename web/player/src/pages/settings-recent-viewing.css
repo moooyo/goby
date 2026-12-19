@@ -1,10 +1,24 @@
 .settings-recent__grid {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: clamp(10px, 1.4vw, 18px);
+  gap: 18px;
 }
-.settings-recent__card { position: relative; min-width: 0; }
-.settings-recent__open { display: block; width: 100%; padding: 0; border: 0; background: none; text-align: left; }
+
+.settings-recent__card {
+  position: relative;
+  min-width: 0;
+}
+
+.settings-recent__open {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  color: inherit;
+}
+
 .settings-recent__poster {
   position: relative;
   display: grid;
@@ -12,31 +26,118 @@
   aspect-ratio: 2 / 3;
   overflow: hidden;
   border-radius: 12px;
-  color: var(--settings-muted);
+  color: rgba(243, 242, 240, 0.5);
   background: #18181a;
-  box-shadow: 0 10px 24px #0005;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+  transition: transform 0.3s ease;
 }
-.settings-recent__poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-.settings-recent__open:is(:hover, :focus-visible) .settings-recent__poster { outline: 1px solid var(--settings-accent); }
-.settings-recent__open :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.settings-recent__open strong { margin-top: 6px; font-size: .9rem; }
-.settings-recent__open small { margin-top: 2px; color: var(--settings-muted); font-size: .75rem; }
+
+.settings-recent__poster img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.settings-recent__card:hover .settings-recent__poster,
+.settings-recent__open:focus-visible .settings-recent__poster {
+  transform: translateY(-4px);
+}
+
+.settings-recent__open strong,
+.settings-recent__open small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-recent__open strong {
+  margin-top: 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.settings-recent__open small {
+  margin-top: 2px;
+  color: rgba(243, 242, 240, 0.55);
+  font-size: 12px;
+}
+
+.settings-recent__progress {
+  position: absolute;
+  inset: auto 0 0;
+  height: 3px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.settings-recent__progress i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
 .settings-recent__play {
   position: absolute;
-  inset: 6px 6px auto auto;
+  inset: 8px 8px auto auto;
   display: grid;
-  width: 40px;
-  height: 40px;
   place-items: center;
+  width: 34px;
+  height: 34px;
   padding: 0;
-  border: 1px solid #fff4;
+  border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: 50%;
-  background: #121214cf;
-  color: var(--settings-ink);
+  background: rgba(18, 18, 20, 0.78);
+  backdrop-filter: blur(10px);
+  color: var(--ink);
+  opacity: 0;
+  transition: opacity 0.2s ease, background 0.2s ease, color 0.2s ease;
 }
-.settings-recent__play:hover { color: #141215; background: var(--settings-ink); }
-.settings-recent__progress { position: absolute; inset: auto 7px 7px; height: 3px; border-radius: 99px; overflow: hidden; background: #ffffff60; }
-.settings-recent__progress i { display: block; height: 100%; border-radius: inherit; background: var(--settings-accent); }
-.settings-recent__notice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 8px; color: var(--settings-muted); }
-@media (max-width: 700px) { .settings-recent__grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (pointer: coarse) { .settings-recent__play { width: 44px; height: 44px; } }
+
+.settings-recent__card:hover .settings-recent__play,
+.settings-recent__card:focus-within .settings-recent__play {
+  opacity: 1;
+}
+
+.settings-recent__play:hover {
+  background: #f3f2f0;
+  border-color: transparent;
+  color: #111;
+}
+
+.settings-recent__notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 8px;
+  font-size: 14px;
+  color: rgba(243, 242, 240, 0.6);
+}
+
+@media (max-width: 719px) {
+  .settings-recent__grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .settings-recent__play {
+    display: none;
+  }
+}
+
+@media (hover: none) {
+  .settings-recent__play {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-recent__poster,
+  .settings-recent__play {
+    transition: none;
+  }
+}

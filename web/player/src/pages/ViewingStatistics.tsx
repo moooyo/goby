@@ -1,17 +1,19 @@
-import { useId } from 'react';
 import { useQuery } from '@goby/shared/queryCache';
 import { api, type ViewingStatisticsResponse } from '../lib/api.ts';
 
 const formatter = new Intl.NumberFormat('zh-CN');
+const ESTIMATION_NOTE = '按已看片长和未看完的进度估算，不是实际播放时间；重复观看和未知片长不计入。';
 
-function formatDuration(ms: number): string {
-  if (ms === 0) return '0 小时';
-  const minutes = Math.floor(ms / 60_000);
-  if (minutes === 0) return '不足 1 分钟';
-  const hours = Math.floor(minutes / 60);
-  if (hours === 0) return `${minutes} 分钟`;
-  const remainder = minutes % 60;
-  return `${formatter.format(hours)} 小时${remainder > 0 ? ` ${remainder} 分钟` : ''}`;
+function formatHours(ms: number): string {
+  if (ms <= 0) return '0';
+  const hours = ms / 3_600_000;
+  if (hours < 1) {
+    const roundedTenth = Math.round(hours * 10) / 10;
+    if (roundedTenth >= 1) return '1';
+    if (roundedTenth < 0.5) return '<1';
+    return String(roundedTenth);
+  }
+  return formatter.format(Math.round(hours));
 }
 
 function isViewingStatistics(stats: ViewingStatisticsResponse): boolean {
@@ -25,28 +27,64 @@ export function ViewingStatistics({ userId }: { userId: number }) {
     if (!isViewingStatistics(result)) throw new Error('Invalid viewing statistics response');
     return result;
   }, { staleTimeMs: 0 });
-  const note = useId();
 
   if (!stats && !error) return null;
-  if (!error && stats && !stats.watched_movies && !stats.watched_episodes && !stats.estimated_content_ms) return null;
+  if (!error && stats && !stats.watched_movies && !stats.watched_episodes && !stats.estimated_content_ms) {
+    return null;
+  }
+
+  if (error || !stats) {
+    return (
+      <div
+        className="settings-statistics settings-statistics--error"
+        aria-label="观看统计"
+        aria-description="暂时无法载入观看统计"
+        role="status"
+      >
+        <div>
+          <strong aria-hidden="true">—</strong>
+          <span>部电影</span>
+        </div>
+        <div>
+          <strong aria-hidden="true">—</strong>
+          <span>集剧集</span>
+        </div>
+        <div>
+          <strong aria-hidden="true">—</strong>
+          <span>小时</span>
+        </div>
+        <button
+          type="button"
+          className="settings-statistics__retry"
+          aria-label="重试观看统计"
+          disabled={isFetching}
+          onClick={() => void refetch()}
+        >
+          {isFetching ? '载入中…' : '重试'}
+        </button>
+      </div>
+    );
+  }
 
   return (
-    <section className="settings-statistics" aria-label="观看统计">
-      {error || !stats ? (
-        <p className="settings-statistics__notice" role="status">
-          暂时无法载入观看统计。
-          <button type="button" className="btn btn--ghost" aria-label="重试观看统计" disabled={isFetching} onClick={() => void refetch()}>重试</button>
-        </p>
-      ) : (
-        <>
-          <dl aria-describedby={note}>
-            <div><dt>看过的电影</dt><dd><strong>{formatter.format(stats.watched_movies)}</strong> 部</dd></div>
-            <div><dt>看过的剧集</dt><dd><strong>{formatter.format(stats.watched_episodes)}</strong> 集</dd></div>
-            <div><dt>已看内容时长（估算）</dt><dd><strong>{formatDuration(stats.estimated_content_ms)}</strong></dd></div>
-          </dl>
-          <p id={note}>按已看片长和未看完的进度估算，不是实际播放时间；重复观看和未知片长不计入。</p>
-        </>
-      )}
-    </section>
+    <div
+      className="settings-statistics"
+      aria-label="观看统计"
+      aria-description={ESTIMATION_NOTE}
+      title={ESTIMATION_NOTE}
+    >
+      <div>
+        <strong>{formatter.format(stats.watched_movies)}</strong>
+        <span>部电影</span>
+      </div>
+      <div>
+        <strong>{formatter.format(stats.watched_episodes)}</strong>
+        <span>集剧集</span>
+      </div>
+      <div>
+        <strong>{formatHours(stats.estimated_content_ms)}</strong>
+        <span>小时</span>
+      </div>
+    </div>
   );
 }

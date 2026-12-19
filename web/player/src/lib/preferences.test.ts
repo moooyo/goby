@@ -15,12 +15,15 @@ import { applyVttBottomOffset, shiftVttTimestamps } from './subtitles/vtt.ts';
 
 test('parseUserPrefs normalizes and clamps user ui_prefs safely', () => {
   assert.deepEqual(parseUserPrefs(undefined), DEFAULT_USER_PREFS);
+  assert.equal(DEFAULT_USER_PREFS.subtitle_style, 'shadow');
+  assert.equal(DEFAULT_USER_PREFS.subtitle_bg_opacity, 0);
   const parsed = parseUserPrefs({
     preferred_audio_lang: ' JPN ',
     preferred_sub_lang: 'ZHO',
     auto_play_next: false,
     auto_skip_intro: true,
     auto_skip_credits: true,
+    subtitle_style: 'outline',
     subtitle_font_scale: 9.5,
     subtitle_bg_opacity: -0.5,
     subtitle_bottom_offset: 99,
@@ -33,20 +36,25 @@ test('parseUserPrefs normalizes and clamps user ui_prefs safely', () => {
     auto_play_next: false,
     auto_skip_intro: true,
     auto_skip_credits: true,
+    subtitle_style: 'outline',
     subtitle_font_scale: 1.75,
     subtitle_bg_opacity: 0,
     subtitle_bottom_offset: 16,
     subtitle_brightness: 0.5,
   });
 
+  assert.equal(parseUserPrefs({ subtitle_style: 'invalid' }).subtitle_style, 'shadow');
+
   const patch = toUiPrefsPatch({
     preferred_audio_lang: 'ENG',
+    subtitle_style: 'background',
     subtitle_font_scale: 1.256,
     subtitle_bg_opacity: 0.5,
     subtitle_brightness: 0.754,
   });
   assert.deepEqual(patch, {
     preferred_audio_lang: 'eng',
+    subtitle_style: 'background',
     subtitle_font_scale: 1.26,
     subtitle_bg_opacity: 0.5,
     subtitle_brightness: 0.75,

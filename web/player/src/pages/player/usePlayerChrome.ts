@@ -16,17 +16,20 @@ export function usePlayerChrome(canAutoHide: boolean, allowManualHide = true) {
   allowManualHideRef.current = allowManualHide;
   const isChromeHiddenRef = useRef(false);
 
-  const flashHud = useCallback((label: string, icon?: IconName) => {
-    hudSeqRef.current += 1;
-    setHudFeedback({ id: hudSeqRef.current, label, icon });
-    if (hudTimerRef.current !== null) {
-      window.clearTimeout(hudTimerRef.current);
-    }
-    hudTimerRef.current = window.setTimeout(() => {
-      hudTimerRef.current = null;
-      setHudFeedback(null);
-    }, HUD_FEEDBACK_MS);
-  }, []);
+  const flashHud = useCallback(
+    (label: string, icon?: IconName, position: 'center' | 'left' | 'right' = 'center') => {
+      hudSeqRef.current += 1;
+      setHudFeedback({ id: hudSeqRef.current, label, icon, position });
+      if (hudTimerRef.current !== null) {
+        window.clearTimeout(hudTimerRef.current);
+      }
+      hudTimerRef.current = window.setTimeout(() => {
+        hudTimerRef.current = null;
+        setHudFeedback(null);
+      }, HUD_FEEDBACK_MS);
+    },
+    [],
+  );
 
   const wakeChrome = useCallback(() => {
     setChromeIdle(false);

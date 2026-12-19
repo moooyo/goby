@@ -39,7 +39,7 @@ test('continues the native cursor, retries in place, and jumps to a Chinese piny
     }
     return route.fulfill({ json: { items: firstPage, total: 49, offset: 0, limit: 48, letters, next_cursor: 'mock-cursor' } });
   });
-  await page.goto('/#/library/10');
+  await page.goto('/#/library/10?sort=sort_title');
   const catalog = page.locator('.catalog-handoff--library');
   await expect(catalog.getByRole('heading', { name: '电影库' })).toBeVisible();
   await expect(catalog.getByRole('button', { name: 'Alpha 1', exact: true })).toBeVisible();
@@ -59,7 +59,10 @@ test('continues the native cursor, retries in place, and jumps to a Chinese piny
   expect(cursorRequest.has('offset')).toBe(false);
 
   const rail = catalog.getByRole('navigation', { name: '按首字母跳转' });
-  await expect(rail.getByRole('button', { name: '跳转到 Q' })).toBeDisabled();
+  await expect(rail.getByRole('button', { name: 'Q，没有片子' })).toHaveClass(/is-off/);
+  // Reload page 1 so Z is not yet in the DOM, verifying the server-backed Chinese pinyin jump.
+  await page.reload();
+  await expect(catalog.getByRole('button', { name: 'Alpha 1', exact: true })).toBeVisible();
   await rail.getByRole('button', { name: '跳转到 Z' }).press('Enter');
   await expect(page).toHaveURL(/start_letter=Z$/);
   await expect(rail.getByRole('button', { name: '跳转到 Z' })).toHaveAttribute('aria-pressed', 'true');
@@ -92,7 +95,7 @@ test.describe('mobile pinyin rail', () => {
       requests.push(searchParams);
       return route.fulfill({ json: { items: [finalItem], total: 1, offset: 0, limit: 48, letters } });
     });
-    await page.goto('/#/library/10?sort=added_at');
+    await page.goto('/#/library/10');
     const rail = page.getByRole('navigation', { name: '按首字母跳转' });
     const a = rail.getByRole('button', { name: '跳转到 A' });
     const z = rail.getByRole('button', { name: '跳转到 Z' });
@@ -106,7 +109,7 @@ test.describe('mobile pinyin rail', () => {
     await expect(rail.locator('.pinyin-rail__bubble')).toHaveText('Z');
     expect(requests).toHaveLength(1);
     await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-    await expect(page).toHaveURL(/#\/library\/10\?start_letter=Z$/);
+    await expect(page).toHaveURL(/#\/library\/10\?sort=sort_title&start_letter=Z$/);
     await expect(z).toHaveAttribute('aria-pressed', 'true');
     await expect(rail.locator('.pinyin-rail__bubble')).toHaveCount(0);
     expect(requests.at(-1)?.get('sort_by')).toBe('sort_title');
@@ -114,7 +117,7 @@ test.describe('mobile pinyin rail', () => {
   });
 });
 
-test('keeps native search filters in the hash and identifies the bounded result list', async ({ page }) => {
+test('keeps native search query in the hash and paginates the bounded result list', async ({ page }) => {
   const requests: URLSearchParams[] = [];
   await page.route('**/api/v1/**', async (route) => {
     const { pathname, searchParams } = new URL(route.request().url());
@@ -122,24 +125,28 @@ test('keeps native search filters in the hash and identifies the bounded result 
     if (pathname === '/api/v1/home') {
       return route.fulfill({ json: { views: [library], resume: [], next_up: [], latest: [] } });
     }
+    if (pathname === '/api/v1/genres') return route.fulfill({ json: { genres: [] } });
+    if (pathname === '/api/v1/search/suggestions') return route.fulfill({ json: { suggestions: [] } });
     if (pathname !== '/api/v1/search') return route.fulfill({ status: 404 });
     requests.push(searchParams);
-    const items = searchParams.get('kinds') === 'album' ? [] : firstPage.slice(0, 40);
+    const limit = Number(searchParams.get('limit') ?? '40');
+    const items = searchParams.get('q') === 'Missing' ? [] : firstPage.slice(0, Math.min(limit, firstPage.length));
     return route.fulfill({ json: { items, total: items.length } });
   });
-  await page.goto('/#/search?q=Alpha&kind=album');
+  await page.goto('/#/search?q=Missing');
   const search = page.locator('.catalog-handoff--search');
-  await expect(search.getByLabel('搜索媒体库')).toHaveValue('Alpha');
-  await expect(search.getByRole('button', { name: '专辑' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(search.getByRole('heading', { name: '没有找到「Alpha」' })).toBeVisible();
-  expect(requests[0].get('kinds')).toBe('album');
-  await search.getByRole('button', { name: '查看全部类型' }).click();
+  await expect(search.getByLabel('搜索媒体库')).toHaveValue('Missing');
+  await expect(search.getByRole('heading', { name: '没有找到“Missing”' })).toBeVisible();
+  await search.getByLabel('搜索媒体库').fill('Alpha');
   await expect(page).toHaveURL(/#\/search\?q=Alpha$/);
-  await expect(search.getByText('显示前 40 条结果')).toBeVisible();
+  await expect(search.getByText('40 部影片')).toBeVisible();
+  await expect(search.getByText('已显示 40')).toBeVisible();
   await expect(search.getByRole('button', { name: 'Alpha 1', exact: true })).toBeVisible();
   expect(requests.at(-1)?.get('limit')).toBe('40');
+  await search.getByRole('button', { name: '加载更多' }).click();
+  await expect(search.getByText('48 部影片')).toBeVisible();
+  expect(requests.at(-1)?.get('limit')).toBe('80');
   await search.getByRole('button', { name: '清除搜索' }).click();
   await expect(page).toHaveURL(/#\/search$/);
   await expect(search.getByLabel('搜索媒体库')).toBeFocused();
-  await expect(search.getByRole('heading', { name: '搜索媒体库' })).toBeVisible();
 });

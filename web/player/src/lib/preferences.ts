@@ -1,5 +1,7 @@
 // Protocol-neutral user playback & subtitle preferences backed by users.ui_prefs.
 
+export type SubtitleStyle = 'shadow' | 'outline' | 'background';
+
 export interface UserPlaybackPrefs {
   preferred_audio_lang: string; // '' = auto, otherwise ISO 639-2 code e.g. 'eng', 'zho', 'jpn'
   preferred_sub_lang: string;   // '' = auto, 'off' = disable, otherwise ISO 639-2 code
@@ -7,6 +9,7 @@ export interface UserPlaybackPrefs {
   auto_play_next: boolean;
   auto_skip_intro: boolean;
   auto_skip_credits: boolean;
+  subtitle_style: SubtitleStyle;
   subtitle_font_scale: number;     // 0.75 .. 1.75
   subtitle_bg_opacity: number;     // 0 .. 1
   subtitle_bottom_offset: number;  // 0 .. 16 (percentage / vh lift)
@@ -20,8 +23,9 @@ export const DEFAULT_USER_PREFS: UserPlaybackPrefs = {
   auto_play_next: true,
   auto_skip_intro: false,
   auto_skip_credits: false,
+  subtitle_style: 'shadow',
   subtitle_font_scale: 1,
-  subtitle_bg_opacity: 0.72,
+  subtitle_bg_opacity: 0,
   subtitle_bottom_offset: 4,
   subtitle_brightness: 1,
 };
@@ -56,6 +60,11 @@ function clampNumber(val: unknown, fallback: number, min: number, max: number): 
   return Math.min(max, Math.max(min, val));
 }
 
+function parseSubtitleStyle(val: unknown): SubtitleStyle {
+  if (val === 'shadow' || val === 'outline' || val === 'background') return val;
+  return DEFAULT_USER_PREFS.subtitle_style;
+}
+
 export function parseUserPrefs(raw: Record<string, unknown> | undefined | null): UserPlaybackPrefs {
   if (!raw || typeof raw !== 'object') {
     return { ...DEFAULT_USER_PREFS };
@@ -74,6 +83,7 @@ export function parseUserPrefs(raw: Record<string, unknown> | undefined | null):
       typeof raw.auto_skip_credits === 'boolean'
         ? raw.auto_skip_credits
         : DEFAULT_USER_PREFS.auto_skip_credits,
+    subtitle_style: parseSubtitleStyle(raw.subtitle_style),
     subtitle_font_scale: clampNumber(
       raw.subtitle_font_scale,
       DEFAULT_USER_PREFS.subtitle_font_scale,
@@ -121,11 +131,14 @@ export function toUiPrefsPatch(prefs: Partial<UserPlaybackPrefs>): Record<string
   if (typeof prefs.auto_skip_credits === 'boolean') {
     out.auto_skip_credits = prefs.auto_skip_credits;
   }
+  if (prefs.subtitle_style === 'shadow' || prefs.subtitle_style === 'outline' || prefs.subtitle_style === 'background') {
+    out.subtitle_style = prefs.subtitle_style;
+  }
   if (typeof prefs.subtitle_font_scale === 'number' && Number.isFinite(prefs.subtitle_font_scale)) {
     out.subtitle_font_scale = Math.round(clampNumber(prefs.subtitle_font_scale, 1, 0.75, 1.75) * 100) / 100;
   }
   if (typeof prefs.subtitle_bg_opacity === 'number' && Number.isFinite(prefs.subtitle_bg_opacity)) {
-    out.subtitle_bg_opacity = Math.round(clampNumber(prefs.subtitle_bg_opacity, 0.72, 0, 1) * 100) / 100;
+    out.subtitle_bg_opacity = Math.round(clampNumber(prefs.subtitle_bg_opacity, DEFAULT_USER_PREFS.subtitle_bg_opacity, 0, 1) * 100) / 100;
   }
   if (typeof prefs.subtitle_bottom_offset === 'number' && Number.isFinite(prefs.subtitle_bottom_offset)) {
     out.subtitle_bottom_offset = Math.round(clampNumber(prefs.subtitle_bottom_offset, 4, 0, 16));

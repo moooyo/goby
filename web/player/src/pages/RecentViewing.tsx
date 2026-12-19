@@ -20,17 +20,33 @@ export function RecentViewing({ userId, onOpenItem, onPlayItem }: {
       <h2 id={titleId}>最近观看</h2>
       {items?.length ? (
         <div className="settings-recent__grid">
-          {items.map((entry) => <RecentViewingCard key={entry.series?.id ?? entry.item.id} entry={entry} onOpenItem={onOpenItem} onPlayItem={onPlayItem} />)}
+          {items.map((entry) => (
+            <RecentViewingCard
+              key={entry.series?.id ?? entry.item.id}
+              entry={entry}
+              onOpenItem={onOpenItem}
+              onPlayItem={onPlayItem}
+            />
+          ))}
         </div>
       ) : query.isLoading && (
         <div className="settings-recent__grid" aria-busy="true" aria-label="正在载入最近观看">
-          {Array.from({ length: 6 }, (_, index) => <div key={index} className="settings-recent__poster skeleton-block" />)}
+          {Array.from({ length: 6 }, (_, index) => (
+            <div key={index} className="settings-recent__poster skeleton-block" />
+          ))}
         </div>
       )}
       {query.error && (
         <div className="settings-recent__notice" role="status">
           <span>暂时无法载入最近观看。</span>
-          <button type="button" className="btn btn--ghost" aria-label="重试最近观看" onClick={() => void query.refetch()}>重试</button>
+          <button
+            type="button"
+            className="settings-pill-btn"
+            aria-label="重试最近观看"
+            onClick={() => void query.refetch()}
+          >
+            重试
+          </button>
         </div>
       )}
     </section>
@@ -56,16 +72,34 @@ function RecentViewingCard({ entry: { item, series }, onOpenItem, onPlayItem }: 
     <article className="settings-recent__card">
       <button type="button" className="settings-recent__open" onClick={() => onOpenItem(item, series)}>
         <span className="settings-recent__poster">
-          {artwork ? <img src={api.resolveMediaUrl(artwork)} alt="" decoding="async" loading="lazy"
-            onError={() => setFailedArtwork((previous) => [...previous, artwork])} />
-            : <Icon name={item.kind === 'episode' ? 'series' : 'movie'} size={25} />}
-          {progress > 0 && <span className="settings-recent__progress" aria-label={`已观看 ${Math.round(progress)}%`}><i style={{ width: `${progress}%` }} /></span>}
+          {artwork ? (
+            <img
+              src={api.resolveMediaUrl(artwork)}
+              alt=""
+              decoding="async"
+              loading="lazy"
+              onError={() => setFailedArtwork((previous) => [...previous, artwork])}
+            />
+          ) : (
+            <Icon name={item.kind === 'episode' ? 'series' : 'movie'} size={25} />
+          )}
+          {progress > 0 && (
+            <span className="settings-recent__progress" aria-label={`已观看 ${Math.round(progress)}%`}>
+              <i style={{ width: `${progress}%` }} />
+            </span>
+          )}
         </span>
         <strong>{title}</strong>
         {caption && <small>{caption}</small>}
       </button>
-      <button type="button" className="settings-recent__play" aria-label={`${playLabel} ${target}`} title={playLabel} onClick={() => onPlayItem(item)}>
-        <Icon name="play" size={17} />
+      <button
+        type="button"
+        className="settings-recent__play"
+        aria-label={`${playLabel} ${target}`}
+        title={playLabel}
+        onClick={() => onPlayItem(item)}
+      >
+        <Icon name="play" size={14} />
       </button>
     </article>
   );

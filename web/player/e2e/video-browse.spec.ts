@@ -12,7 +12,7 @@ async function install(page: Page) {
     if (pathname === '/api/v1/auth/me') {
       return route.fulfill({ json: { session_id: 1, user: { id: 1, username: 'viewer', role: 'user' } } });
     }
-    if (pathname === '/api/v1/home') return route.fulfill({ json: { views: [], latest: [], resume: [], next_up: [] } });
+    if (pathname === '/api/v1/home') return route.fulfill({ json: { views: [{ id: 1, name: '电影库', kind: 'movie', item_count: 41 }], latest: [], resume: [], next_up: [] } });
     if (pathname === '/api/v1/genres') return route.fulfill({ json: { genres: [] } });
     if (pathname === '/api/v1/search') return route.fulfill({ json: { items: [], total: 0 } });
     if (pathname === '/api/v1/search/suggestions') return route.fulfill({ json: {
@@ -40,11 +40,10 @@ test('shows cross-library favorites totals, independent type pagination, and a r
   await page.goto('/#/favorites');
   const tabs = page.getByRole('group', { name: '收藏类型' });
   await expect(tabs.getByRole('button', { name: '全部 41' })).toHaveAttribute('aria-pressed', 'true');
-  const pages = page.getByRole('navigation', { name: '收藏分页' });
-  await pages.getByRole('button', { name: '下一页' }).click();
-  await expect(page).toHaveURL(/#\/favorites\?page=2$/);
+  await expect(page.getByText('已显示 40 / 41')).toBeVisible();
+  await page.getByRole('button', { name: '加载更多' }).click();
   await expect(page.getByRole('button', { name: extraMovie.title, exact: true })).toBeVisible();
-  await expect(pages.getByRole('button', { name: '下一页' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '加载更多' })).toHaveCount(0);
   await tabs.getByRole('button', { name: '剧集 1' }).click();
   await expect(page).toHaveURL(/#\/favorites\?kind=series$/);
   await expect(page.getByRole('button', { name: series.title, exact: true })).toBeVisible();
@@ -62,15 +61,16 @@ test('shows cross-library favorites totals, independent type pagination, and a r
 test('supports independent year and quality browsing and real entity suggestions', async ({ page }) => {
   const fixture = await install(page);
   await page.goto('/#/search');
-  await page.getByLabel('上映年份').fill('2025');
-  await page.getByRole('button', { name: '按年份浏览' }).click();
+  await page.getByRole('button', { name: '年份', exact: true }).click();
+  await page.getByRole('textbox', { name: '上映年份', exact: true }).fill('2025');
+  await page.getByRole('button', { name: '应用', exact: true }).click();
   await expect(page).toHaveURL(/#\/search\?browse=1&year=2025$/);
-  await page.getByLabel('画质').selectOption('2160');
+  await page.getByRole('button', { name: '画质', exact: true }).click();
+  await page.getByRole('button', { name: '4K', exact: true }).click();
   await expect(page).toHaveURL(/browse=1&year=2025&min_height=2160$/);
   await expect(page.getByRole('button', { name: series.title, exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: movie.title, exact: true })).toHaveCount(0);
-  await expect(page.getByText('剧集按有符合画质的可见单集筛选。')).toBeVisible();
-  await page.getByRole('button', { name: '返回搜索' }).click();
+  await page.getByRole('button', { name: '清除筛选' }).click();
   await page.getByLabel('搜索媒体库').fill('极光');
   const suggestions = page.getByRole('region', { name: '演职员和类型建议' });
   await expect(suggestions.getByRole('button', { name: /极光冒险.*类型/ })).toBeVisible();

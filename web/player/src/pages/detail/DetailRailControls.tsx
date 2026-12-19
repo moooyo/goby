@@ -7,9 +7,9 @@ export function useDetailRail(itemCount: number) {
   const updateEdges = useCallback(() => {
     const node = rail.current;
     if (!node) return;
-    const previous = node.scrollLeft > 1;
-    const next = node.scrollLeft + node.clientWidth < node.scrollWidth - 1;
-    setEdges((current) => current.previous === previous && current.next === next ? current : { previous, next });
+    const previous = node.scrollLeft > 2;
+    const next = node.scrollLeft + node.clientWidth < node.scrollWidth - 2;
+    setEdges((current) => (current.previous === previous && current.next === next ? current : { previous, next }));
   }, []);
   useEffect(() => {
     if (!rail.current) return;
@@ -19,27 +19,39 @@ export function useDetailRail(itemCount: number) {
     return () => observer.disconnect();
   }, [itemCount, updateEdges]);
 
-  function move(direction: -1 | 1) {
+  const move = useCallback((direction: -1 | 1) => {
     const node = rail.current;
     if (!node) return;
     const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    node.scrollBy({ left: direction * node.clientWidth * 0.8, behavior: reduceMotion ? 'instant' : 'smooth' });
-  }
+    node.scrollBy({ left: direction * node.clientWidth * 0.75, behavior: reduceMotion ? 'instant' : 'smooth' });
+  }, []);
+
   return { rail, edges, move, updateEdges };
 }
 
-export function DetailRailControls({ id, previousLabel, nextLabel, edges, move }: {
+export function DetailRailControls({ id, previousLabel, nextLabel, edges, move, arrowClassName = 'detail-rail-arrow' }: {
   id: string;
   previousLabel: string;
   nextLabel: string;
   edges: { previous: boolean; next: boolean };
   move: (direction: -1 | 1) => void;
+  arrowClassName?: string;
 }) {
   if (!edges.previous && !edges.next) return null;
   return (
-    <div className="detail-recommendations-controls">
-      <button type="button" aria-label={previousLabel} aria-controls={id} disabled={!edges.previous} onClick={() => move(-1)}><Icon name="back" size={17} /></button>
-      <button type="button" aria-label={nextLabel} aria-controls={id} disabled={!edges.next} onClick={() => move(1)}><Icon name="chevronRight" size={17} /></button>
-    </div>
+    <>
+      {edges.previous && (
+        <button type="button" className={`${arrowClassName} is-left`} aria-label={previousLabel} aria-controls={id}
+          onClick={() => move(-1)}>
+          <Icon name="back" size={20} />
+        </button>
+      )}
+      {edges.next && (
+        <button type="button" className={`${arrowClassName} is-right`} aria-label={nextLabel} aria-controls={id}
+          onClick={() => move(1)}>
+          <Icon name="chevronRight" size={20} />
+        </button>
+      )}
+    </>
   );
 }

@@ -1,9 +1,12 @@
-import { memo } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { Icon } from '../../../components/Icons';
+import { usePlayerController } from '../playerContext.tsx';
+import { formatMarkerNounZh } from '../playerLabels.ts';
 import { usePlayerHud, usePlayerUI } from '../playerUIContext.tsx';
 import { blurOnPointerClick } from '../types.ts';
 
 export const MarkerSkipOverlay = memo(function MarkerSkipOverlay() {
+  const controller = usePlayerController();
   const { activeMarker } = usePlayerHud();
   const {
     upNextVisible,
@@ -11,43 +14,54 @@ export const MarkerSkipOverlay = memo(function MarkerSkipOverlay() {
     onSkipActiveMarker,
     onUndoAutoSkip,
   } = usePlayerUI();
+  const [fillPct, setFillPct] = useState(0);
+
+  const showActive = Boolean(activeMarker && !(upNextVisible && activeMarker.kind === 'credits'));
+
+  useEffect(() => {
+    if (!showActive || !activeMarker) {
+      setFillPct(0);
+      return undefined;
+    }
+    const span = Math.max(1, activeMarker.end_ms - activeMarker.start_ms);
+    const update = (posMs: number) => {
+      const pct = Math.max(0, Math.min(100, ((posMs - activeMarker.start_ms) / span) * 100));
+      setFillPct((prev) => (Math.abs(prev - pct) < 0.5 ? prev : pct));
+    };
+    update(controller.playbackClock.getPositionMs());
+    return controller.playbackClock.subscribe(update);
+  }, [showActive, activeMarker, controller.playbackClock]);
 
   return (
     <>
-      {activeMarker && !(upNextVisible && activeMarker.kind === 'credits') && (
+      {showActive && activeMarker && (
         <button
           type="button"
-          className="skip-marker-btn"
+          className="player-skip player-float"
+          data-testid="skip-marker-btn"
           onClick={(e) => {
             blurOnPointerClick(e);
             onSkipActiveMarker();
           }}
         >
-          <Icon name="skipForward" size={16} />
-          <span>
-            Skip{' '}
-            {activeMarker.title ||
-              (activeMarker.kind === 'credits'
-                ? 'Credits'
-                : activeMarker.kind === 'recap'
-                  ? 'Recap'
-                  : 'Intro')}
-          </span>
+          <span className="player-skip-fill" aria-hidden="true" style={{ width: `${fillPct}%` }} />
+          <span>跳过{formatMarkerNounZh(activeMarker)}</span>
+          <Icon name="skipForwardDouble" size={18} />
         </button>
       )}
 
       {undoAutoSkip && !activeMarker && !upNextVisible && (
         <button
           type="button"
-          className="skip-marker-btn skip-marker-btn--undo"
+          className="player-skip player-skip--undo player-float"
           data-testid="undo-autoskip-btn"
           onClick={(e) => {
             blurOnPointerClick(e);
             onUndoAutoSkip();
           }}
         >
-          <Icon name="restart" size={16} />
-          <span>Undo Skip {undoAutoSkip.label}</span>
+          <Icon name="replay" size={16} />
+          <span>撤销跳过</span>
         </button>
       )}
     </>

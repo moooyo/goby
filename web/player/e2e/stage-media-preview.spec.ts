@@ -60,11 +60,11 @@ test('honors material priority, falls back on a failed video, and only starts th
 
   await page.goto('/#/settings');
   const priority = page.getByRole('list', { name: '背景素材优先级' });
-  await priority.getByRole('button', { name: '提高本地预告优先级' }).click();
-  await priority.getByRole('button', { name: '提高本地预告优先级' }).click();
-  await expect(priority.getByRole('listitem').first()).toContainText('本地预告');
+  await priority.getByRole('button', { name: '提高本地预告片优先级' }).click();
+  await priority.getByRole('button', { name: '提高本地预告片优先级' }).click();
+  await expect(priority.getByRole('listitem').first()).toContainText('本地预告片');
   await page.reload();
-  await expect(priority.getByRole('listitem').first()).toContainText('本地预告');
+  await expect(priority.getByRole('listitem').first()).toContainText('本地预告片');
 
   await page.goto('/#/item/11');
   await expect(video(page)).toHaveAttribute('src', content(first.id, 'trailer'));
@@ -74,7 +74,7 @@ test('honors material priority, falls back on a failed video, and only starts th
   await expect.poll(() => video(page).evaluate((element: HTMLVideoElement) => element.muted)).toBe(false);
 
   await page.goto('/#/home');
-  await page.getByRole('button', { name: '切换到Sunrise Ridge' }).click();
+  await page.getByRole('group', { name: '精选影片' }).getByRole('button', { name: '精选：Sunrise Ridge' }).click();
   const playSong = page.getByRole('button', { name: '播放主题音乐' });
   await expect(playSong).toBeVisible();
   expect(calls.streams.some((path) => path.includes('/theme-audio/'))).toBe(false);

@@ -71,21 +71,21 @@ export function useLocalSubtitleDrop({ flashHudRef, onNotify }: UseLocalSubtitle
             objectUrl,
           };
           setLocalSubtitleSafe(parsed);
-          flashHudRef.current(`Local PGS: ${parsed.label}`, 'subtitles');
-          onNotify(`Loaded local PGS subtitle: ${parsed.filename}`);
+          flashHudRef.current(`本地字幕：${parsed.label}`, 'subtitles');
+          onNotify(`已载入本地 PGS 字幕：${parsed.filename}`);
           return;
         }
         const buf = await file.arrayBuffer();
         const parsed = parseLocalSubtitleBytes(file.name, new Uint8Array(buf));
         setLocalSubtitleSafe(parsed);
-        flashHudRef.current(`Local Sub: ${parsed.label}`, 'subtitles');
+        flashHudRef.current(`本地字幕：${parsed.label}`, 'subtitles');
         const encSuffix =
           parsed.encoding && parsed.encoding !== 'utf-8'
-            ? ` (${parsed.encoding.toUpperCase()})`
+            ? `（${parsed.encoding.toUpperCase()}）`
             : '';
-        onNotify(`Loaded local subtitle: ${parsed.filename}${encSuffix}`);
+        onNotify(`已载入本地字幕：${parsed.filename}${encSuffix}`);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : 'Unable to load subtitle file.');
+        onNotify(err instanceof Error ? err.message : '无法载入字幕文件');
       }
     },
     [flashHudRef, onNotify, setLocalSubtitleSafe],
@@ -93,7 +93,7 @@ export function useLocalSubtitleDrop({ flashHudRef, onNotify }: UseLocalSubtitle
 
   const clearLocalSubtitle = useCallback(() => {
     setLocalSubtitleSafe(null);
-    flashHudRef.current('Local subtitle cleared', 'subtitles');
+    flashHudRef.current('已清除本地字幕', 'subtitles');
   }, [flashHudRef, setLocalSubtitleSafe]);
 
   const pickLocalSubtitle = useCallback(() => {

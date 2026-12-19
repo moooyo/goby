@@ -8,10 +8,20 @@ import {
   deriveSubtitleDisplayTitle,
   extractSupportedSubtitleExtension,
   filterCalibratableMarkers,
+  formatAudioMark,
+  formatCharacterRole,
+  formatChineseEpisodeSuffix,
+  formatChineseMediaSubtitle,
+  formatDurationZh,
+  formatDynamicRangeMark,
+  formatParentalCertificate,
+  formatResolutionMark,
   isPlayableDetailKind,
   playbackAsset,
 } from './detailHelpers.ts';
-import type { ItemDetail, ItemSummary, MediaAsset, MediaVersion } from '../../lib/api.ts';
+import { sampleTimelineFrames } from './mediaTimelineData.ts';
+import type { BifArchive } from '../../lib/bif.ts';
+import type { ItemDetail, ItemSummary, MediaAsset, MediaStream, MediaVersion } from '../../lib/api.ts';
 
 test('defaultVersion prefers is_default version and falls back to first version', () => {
   const base = {
@@ -99,4 +109,71 @@ test('filterCalibratableMarkers filters by asset ID and intro/credits/recap kind
     filterCalibratableMarkers(markers, 5).map((m) => m.kind),
     ['intro', 'recap'],
   );
+});
+
+test('formatDurationZh formats durations in natural Simplified Chinese', () => {
+  assert.equal(formatDurationZh(undefined), '');
+  assert.equal(formatDurationZh(0), '');
+  assert.equal(formatDurationZh(29 * 60_000), '29 分钟');
+  assert.equal(formatDurationZh(120 * 60_000), '2 小时');
+  assert.equal(formatDurationZh(128 * 60_000), '2 小时 08 分');
+  assert.equal(formatDurationZh(10_000), '1 分钟');
+});
+
+test('formatParentalCertificate maps numeric parental ratings to certificate badges', () => {
+  assert.equal(formatParentalCertificate(undefined, 'movie'), '');
+  assert.equal(formatParentalCertificate(0, 'movie'), '');
+  assert.equal(formatParentalCertificate(14, 'series'), 'TV-14');
+  assert.equal(formatParentalCertificate(13, 'movie'), 'PG-13');
+  assert.equal(formatParentalCertificate(18, 'series'), 'TV-MA');
+  assert.equal(formatParentalCertificate(18, 'movie'), 'NC-17');
+  assert.equal(formatParentalCertificate(16, 'movie'), '16+');
+});
+
+test('formatCharacterRole prefixes character names with 饰 without doubling', () => {
+  assert.equal(formatCharacterRole('邮差 林昭', 'actor'), '饰 邮差 林昭');
+  assert.equal(formatCharacterRole('饰 守灯人', 'actor'), '饰 守灯人');
+  assert.equal(formatCharacterRole(undefined, 'director'), '导演');
+  assert.equal(formatCharacterRole('', 'writer'), '编剧');
+});
+
+test('Chinese episode suffix and media subtitle helpers avoid SxxExx codes', () => {
+  assert.equal(formatChineseEpisodeSuffix({ item_num: 3, title: '暗潮' }), ' 第 3 集');
+  assert.equal(formatChineseMediaSubtitle({ group_num: 2, item_num: 3, title: '暗潮' }), '第 2 季第 3 集 · 暗潮');
+  assert.equal(formatChineseMediaSubtitle(undefined, '潮汐之外'), '潮汐之外');
+});
+
+test('media format mark helpers derive resolution, dynamic range, and audio marks', () => {
+  const video = {
+    codec: 'hevc',
+    width: 3840,
+    height: 2160,
+    bit_depth: 10,
+    color_transfer: 'smpte2084',
+  } as MediaStream;
+  const audio = {
+    codec: 'eac3',
+    channels: 6,
+    sample_rate: 48000,
+  } as MediaStream;
+
+  assert.deepEqual(formatResolutionMark(video), { title: '4K UHD', spec: '3840 × 2160 · 16 : 9' });
+  assert.deepEqual(formatDynamicRangeMark(video), { title: 'HDR10', spec: 'BT.2020 · 10-bit' });
+  assert.deepEqual(formatAudioMark(audio), { title: 'Dolby Digital Plus', spec: 'EAC3 5.1 · 48 kHz' });
+});
+
+test('sampleTimelineFrames samples 12 frames by default', () => {
+  const archive: BifArchive = {
+    version: 0,
+    intervalMs: 1000,
+    frames: Array.from({ length: 30 }, (_, index) => ({
+      index,
+      timestamp: index,
+      timestampMs: index * 1000,
+      offset: index * 10,
+      length: 10,
+      data: new Uint8Array(10),
+    })),
+  };
+  assert.equal(sampleTimelineFrames(archive, 0, 30_000).length, 12);
 });

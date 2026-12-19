@@ -40,6 +40,7 @@ import {
 } from './lib/routeQuery.ts';
 import { resolvePlayerRealtimeInvalidationKeys } from './lib/realtimeInvalidation.ts';
 import { PlayerNavigation } from './components/PlayerNavigation';
+import { EmptyState } from './components/EmptyState';
 
 const MusicPlayerBar = lazy(() =>
   import('./components/MusicPlayerBar').then((m) => ({ default: m.MusicPlayerBar })),
@@ -75,7 +76,7 @@ const SettingsPage = lazy(() =>
 function RouteLoadingFallback({ fullScreen = false }: { fullScreen?: boolean }) {
   if (fullScreen) {
     return (
-      <section className="player-shell" aria-busy="true" aria-label="Loading player">
+      <section className="player-shell" aria-busy="true" aria-label="正在加载播放器">
         <div className="page-state">
           <span className="spinner" />
         </div>
@@ -83,7 +84,7 @@ function RouteLoadingFallback({ fullScreen = false }: { fullScreen?: boolean }) 
     );
   }
   return (
-    <section className="page-state" aria-busy="true" aria-label="Loading page">
+    <section className="page-state" aria-busy="true" aria-label="正在加载页面">
       <span className="spinner" />
     </section>
   );
@@ -91,6 +92,8 @@ function RouteLoadingFallback({ fullScreen = false }: { fullScreen?: boolean }) 
 
 type Route =
   | { page: 'home' }
+  | { page: 'movies'; query?: string }
+  | { page: 'series'; query?: string }
   | { page: 'library'; id: number; query?: string }
   | { page: 'collections'; id?: number }
   | { page: 'favorites'; query?: string }
@@ -102,6 +105,9 @@ type Route =
 function readRoute(): Route {
   const { segments, query, params } = parseHashLocation(location.hash);
   const [page, rawId, flag] = segments;
+  if (page === 'movies' || page === 'series') {
+    return query ? { page, query } : { page };
+  }
   if (page === 'library') {
     const id = parsePositiveId(rawId);
     if (id) return query ? { page: 'library', id, query } : { page: 'library', id };
@@ -133,6 +139,10 @@ function routeToHash(route: Route): string {
   switch (route.page) {
     case 'home':
       return '#/home';
+    case 'movies':
+      return route.query ? `#/movies?${route.query}` : '#/movies';
+    case 'series':
+      return route.query ? `#/series?${route.query}` : '#/series';
     case 'library':
       return route.query ? `#/library/${route.id}?${route.query}` : `#/library/${route.id}`;
     case 'collections':
@@ -157,10 +167,10 @@ function routeToHash(route: Route): string {
 const renderPlayerErrorFallback = (reload: () => void) => (
   <section className="page-state">
     <p className="alert alert--error" role="alert">
-      Something went wrong while rendering the player.
+      播放端渲染出错。
     </p>
     <button type="button" className="btn btn--primary" onClick={reload}>
-      Reload
+      重新加载
     </button>
   </section>
 );
@@ -308,6 +318,15 @@ function PlayerShell() {
     }
   }, []);
 
+  const replaceCategoryQuery = useCallback((category: 'movies' | 'series', query: string) => {
+    const nextHash = routeToHash({ page: category, query: query || undefined });
+    if (location.hash !== nextHash) {
+      history.replaceState(history.state ?? { goby: true }, '', nextHash);
+      currentHashRef.current = nextHash;
+      scrollCacheRef.current.save(nextHash, window.scrollY);
+    }
+  }, []);
+
   const replaceSearchQuery = useCallback((query: string) => {
     const nextHash = routeToHash({ page: 'search', query: query || undefined });
     if (location.hash !== nextHash) {
@@ -432,7 +451,7 @@ function PlayerShell() {
       onSessionRevoked: () => {
         api.clearSession();
         queryCache.clear();
-        notify('Your session was signed out.');
+        notify('当前会话已退出登录。');
       },
     });
     const unbind = bindRealtimeInvalidation(
@@ -515,7 +534,7 @@ function PlayerShell() {
   const enqueueTrack = useCallback(
     (track: ItemSummary) => {
       setAudioQueue((prev) => appendToQueue(prev, [track]));
-      notify(`Queued "${track.title}".`);
+      notify(`已将《${track.title}》加入播放队列`);
     },
     [notify],
   );
@@ -572,19 +591,36 @@ function PlayerShell() {
 
   const activeLibrary =
     route.page === 'library' ? views.find((v) => v.id === route.id) : undefined;
+  const movieLibraries = views.filter((v) => v.kind === 'movie');
+  const seriesLibraries = views.filter((v) => v.kind === 'tv');
+  const navActive =
+    route.page === 'movies'
+      ? 'movies'
+      : route.page === 'series'
+        ? 'series'
+        : route.page === 'library'
+          ? activeLibrary?.kind === 'movie'
+            ? 'movies'
+            : activeLibrary?.kind === 'tv'
+              ? 'series'
+              : 'library'
+          : route.page;
   const hasVisibleMusicBar = audioQueue.items.length > 0 && route.page !== 'play';
+  const isAdmin = session.user.role === 'admin';
+  const hasLibrary = homeQuery.data
+    ? views.some((v) => v.item_count > 0) || (homeQuery.data.latest?.length ?? 0) > 0
+    : true;
 
   return (
     <ErrorBoundary fallback={renderPlayerErrorFallback}>
       {route.page !== 'play' && (
         <PlayerNavigation
-          active={route.page === 'library' ? `library:${route.id}` : route.page}
-          libraries={views}
+          active={navActive}
           username={session.user.username}
           onHome={() => navigate({ page: 'home' })}
-          onLibrary={openLibrary}
+          onMovies={() => navigate({ page: 'movies' })}
+          onSeries={() => navigate({ page: 'series' })}
           onFavorites={() => navigate({ page: 'favorites' })}
-          onCollections={() => navigate({ page: 'collections' })}
           onSearch={() => navigate({ page: 'search' })}
           onSettings={() => navigate({ page: 'settings' })}
         />
@@ -599,16 +635,67 @@ function PlayerShell() {
           {route.page === 'home' && (
             <HomePage
               homeQuery={homeQuery}
+              isAdmin={isAdmin}
               onOpenLibrary={openLibrary}
+              onOpenMovies={() => navigate({ page: 'movies' })}
+              onOpenSeries={() => navigate({ page: 'series' })}
               onOpenItem={openItem}
               onPlayItem={playSummary}
+              onNotify={notify}
             />
           )}
+
+          {(route.page === 'movies' || route.page === 'series') && (() => {
+            const categoryLibs = route.page === 'movies' ? movieLibraries : seriesLibraries;
+            const categoryLib = categoryLibs[0];
+            if (!categoryLib) {
+              if (homeQuery.isLoading) {
+                return <RouteLoadingFallback />;
+              }
+              return (
+                <EmptyState
+                  icon={route.page === 'movies' ? 'film' : 'tv'}
+                  title={route.page === 'movies' ? '还没有电影' : '还没有剧集'}
+                  variant="catalog"
+                  actions={
+                    isAdmin
+                      ? [
+                          {
+                            label: '去管理后台添加媒体库',
+                            icon: 'externalLink',
+                            href: '/admin/',
+                            target: '_blank',
+                            title: '在新标签页打开管理端',
+                          },
+                        ]
+                      : undefined
+                  }
+                />
+              );
+            }
+            const categoryRoute = route.page;
+            return (
+              <LibraryPage
+                key={categoryRoute}
+                category={categoryRoute === 'movies' ? 'movie' : 'series'}
+                libraries={categoryLibs}
+                isAdmin={isAdmin}
+                libraryId={categoryLib.id}
+                library={categoryLib}
+                routeQuery={route.query}
+                onQueryChange={(_id, query) => replaceCategoryQuery(categoryRoute, query)}
+                onBrowseVideos={(kind) => navigate({ page: 'search', query: serializeVideoBrowseQuery({ kind, page: 1 }) })}
+                onOpenItem={openItem}
+                onPlayItem={playSummary}
+              />
+            );
+          })()}
 
           {route.page === 'library' && (
             <LibraryPage
               libraryId={route.id}
               library={activeLibrary}
+              isAdmin={isAdmin}
               routeQuery={route.query}
               onQueryChange={replaceLibraryQuery}
               onBrowseVideos={(kind) => navigate({ page: 'search', query: serializeVideoBrowseQuery({ kind, page: 1 }) })}
@@ -661,7 +748,7 @@ function PlayerShell() {
             <SearchPage
               key={session.user.id}
               userId={session.user.id}
-              suggestedTitles={homeQuery.data?.latest.filter(({ kind }) => kind === 'movie' || kind === 'series' || kind === 'album').map(({ title }) => title) ?? []}
+              hasLibrary={hasLibrary}
               routeQuery={route.query}
               onQueryChange={replaceSearchQuery}
               onNavigateQuery={(query) => navigate({ page: 'search', query: query || undefined })}
@@ -671,7 +758,7 @@ function PlayerShell() {
           )}
 
           {route.page === 'settings' && (
-            <SettingsPage session={session} onBack={goBack} onNotify={notify} onLogout={handleLogout}
+            <SettingsPage session={session} onBack={goBack} onNotify={notify} onLogout={handleLogout} onSwitchUser={handleLogout}
               onOpenRecentItem={(item, series) => navigate({
                 page: 'item', id: series?.id ?? item.id,
                 seasonId: series && item.parent_id !== series.id ? item.parent_id : undefined,

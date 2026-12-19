@@ -37,7 +37,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
   return (
     <main className="login-page">
       <form className="login-card" onSubmit={handleSubmit}>
-        <span className="login-symbol" aria-hidden="true"><Icon name="play" size={30} /></span>
+        <span className="login-symbol" aria-hidden="true"><Icon name="playOutline" size={30} /></span>
         <h1>回到你的光影世界</h1>
 
         <label className="field">
@@ -63,7 +63,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
         </label>
 
         {error && (
-          <p className="alert alert--error" role="alert">
+          <p className="form-error" role="alert">
             {error}
           </p>
         )}

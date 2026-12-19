@@ -2,27 +2,37 @@
 
 export type IconName =
   | 'play'
+  | 'playOutline'
   | 'pause'
   | 'restart'
+  | 'replay'
   | 'home'
   | 'library'
   | 'movie'
+  | 'film'
   | 'series'
+  | 'tv'
   | 'search'
   | 'back'
   | 'heart'
   | 'heartFilled'
   | 'check'
+  | 'checkCircle'
   | 'volume'
   | 'mute'
   | 'fullscreen'
+  | 'exitFullscreen'
   | 'pip'
   | 'subtitles'
+  | 'danmaku'
   | 'audio'
   | 'quality'
   | 'logout'
   | 'chevronRight'
+  | 'chevronDown'
+  | 'chevronUp'
   | 'skipForward'
+  | 'skipForwardDouble'
   | 'collections'
   | 'plus'
   | 'trash'
@@ -32,21 +42,29 @@ export type IconName =
   | 'download'
   | 'keyboard'
   | 'info'
-  | 'close';
+  | 'close'
+  | 'externalLink'
+  | 'clock'
+  | 'sliders'
+  | 'sortLines'
+  | 'switchUser'
+  | 'star'
+  | 'moreHorizontal';
 
 interface IconProps {
   name: IconName;
   size?: number;
+  strokeWidth?: number;
 }
 
-export function Icon({ name, size = 18 }: IconProps) {
+export function Icon({ name, size = 18, strokeWidth = 2 }: IconProps) {
   const common = {
     width: size,
     height: size,
     viewBox: '0 0 24 24',
     fill: 'none',
     stroke: 'currentColor',
-    strokeWidth: 1.9,
+    strokeWidth,
     strokeLinecap: 'round' as const,
     strokeLinejoin: 'round' as const,
     'aria-hidden': true as const,
@@ -57,6 +75,12 @@ export function Icon({ name, size = 18 }: IconProps) {
       return (
         <svg {...common} fill="currentColor" stroke="none">
           <path d="M7 5.2v13.6a1 1 0 0 0 1.53.85l10.6-6.8a1 1 0 0 0 0-1.7L8.53 4.35A1 1 0 0 0 7 5.2z" />
+        </svg>
+      );
+    case 'playOutline':
+      return (
+        <svg {...common}>
+          <path d="m8 4 13 8-13 8Z" />
         </svg>
       );
     case 'pause':
@@ -73,11 +97,17 @@ export function Icon({ name, size = 18 }: IconProps) {
           <path d="M3 3v5h5" />
         </svg>
       );
+    case 'replay':
+      return (
+        <svg {...common}>
+          <path d="M3 4v6h6" />
+          <path d="M3 10a9 9 0 1 1 2 8" />
+        </svg>
+      );
     case 'home':
       return (
         <svg {...common}>
-          <path d="M3 10.5L12 3l9 7.5" />
-          <path d="M5 9.5V20h14V9.5" />
+          <path d="M4 11l8-7 8 7v8.5a.5.5 0 0 1-.5.5H15v-6H9v6H4.5a.5.5 0 0 1-.5-.5z" />
         </svg>
       );
     case 'library':
@@ -92,15 +122,23 @@ export function Icon({ name, size = 18 }: IconProps) {
     case 'movie':
       return (
         <svg {...common}>
-          <rect x="3" y="7" width="18" height="14" rx="2" />
-          <path d="M3 11h18M3 7l16.5-4M7 6l3 5m3-6.5 3 6.5" />
+          <rect x="3" y="4" width="18" height="16" rx="2.5" />
+          <path d="M7.5 4v16M16.5 4v16M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21" />
+        </svg>
+      );
+    case 'film':
+      return (
+        <svg {...common}>
+          <rect x="3" y="3" width="18" height="18" rx="2" />
+          <path d="M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4" />
         </svg>
       );
     case 'series':
+    case 'tv':
       return (
         <svg {...common}>
-          <rect x="3" y="8" width="18" height="13" rx="2" />
-          <path d="m8 3 4 5 4-5" />
+          <rect x="3" y="6" width="18" height="13" rx="2.5" />
+          <path d="M8.5 2.5L12 6l3.5-3.5" />
         </svg>
       );
     case 'search':
@@ -134,6 +172,13 @@ export function Icon({ name, size = 18 }: IconProps) {
           <path d="M20 6L9 17l-5-5" />
         </svg>
       );
+    case 'checkCircle':
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="m8 12.2 2.8 2.8L16.2 9.4" />
+        </svg>
+      );
     case 'volume':
       return (
         <svg {...common}>
@@ -159,6 +204,12 @@ export function Icon({ name, size = 18 }: IconProps) {
           <path d="M20 15v5h-5" />
         </svg>
       );
+    case 'exitFullscreen':
+      return (
+        <svg {...common}>
+          <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />
+        </svg>
+      );
     case 'pip':
       return (
         <svg {...common}>
@@ -169,18 +220,21 @@ export function Icon({ name, size = 18 }: IconProps) {
     case 'subtitles':
       return (
         <svg {...common}>
-          <rect x="2.5" y="5" width="19" height="14" rx="2.5" />
-          <path d="M7 13h4" />
-          <path d="M13 13h4" />
-          <path d="M7 16h7" />
+          <rect x="3" y="5" width="18" height="14" rx="3" />
+          <path d="M10.4 10.3a2.2 2.2 0 1 0 0 3.4M16.6 10.3a2.2 2.2 0 1 0 0 3.4" />
+        </svg>
+      );
+    case 'danmaku':
+      return (
+        <svg {...common}>
+          <rect x="3" y="5" width="18" height="14" rx="3" />
+          <path d="M6.5 10h6.5M15.5 10h2M6.5 14h2.5M11.5 14h6" />
         </svg>
       );
     case 'audio':
       return (
         <svg {...common}>
-          <path d="M9 18V6l11-2v12" />
-          <circle cx="6.5" cy="18" r="2.5" />
-          <circle cx="17.5" cy="16" r="2.5" />
+          <path d="M4 10v4M8 7v10M12 4.5v15M16 8v8M20 10.5v3" />
         </svg>
       );
     case 'quality':
@@ -208,11 +262,29 @@ export function Icon({ name, size = 18 }: IconProps) {
           <path d="M9 18l6-6-6-6" />
         </svg>
       );
+    case 'chevronDown':
+      return (
+        <svg {...common}>
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      );
+    case 'chevronUp':
+      return (
+        <svg {...common}>
+          <path d="m18 15-6-6-6 6" />
+        </svg>
+      );
     case 'skipForward':
       return (
         <svg {...common}>
           <path d="M5 4l10 8-10 8V4z" />
           <path d="M19 5v14" />
+        </svg>
+      );
+    case 'skipForwardDouble':
+      return (
+        <svg {...common} fill="currentColor" stroke="none">
+          <path d="M5 6v12l7-6ZM12 6v12l7-6Z" />
         </svg>
       );
     case 'collections':
@@ -294,6 +366,56 @@ export function Icon({ name, size = 18 }: IconProps) {
         <svg {...common}>
           <path d="M18 6L6 18" />
           <path d="M6 6l12 12" />
+        </svg>
+      );
+    case 'externalLink':
+      return (
+        <svg {...common}>
+          <path d="M14 3h7v7m0-7L10 14" />
+          <path d="M10 3H3v18h18v-7" />
+        </svg>
+      );
+    case 'clock':
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7v5l3 2" />
+        </svg>
+      );
+    case 'sliders':
+      return (
+        <svg {...common}>
+          <path d="M4 7h9m4 0h3M4 17h3m4 0h9" />
+          <circle cx="15" cy="7" r="2" />
+          <circle cx="9" cy="17" r="2" />
+        </svg>
+      );
+    case 'sortLines':
+      return (
+        <svg {...common}>
+          <path d="M4 7h16M7 12h10M10 17h4" />
+        </svg>
+      );
+    case 'switchUser':
+      return (
+        <svg {...common}>
+          <circle cx="9" cy="8" r="3.5" />
+          <path d="M2.5 20a6.5 6.5 0 0 1 13 0" />
+          <path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14a6.5 6.5 0 0 1 3 6" />
+        </svg>
+      );
+    case 'star':
+      return (
+        <svg {...common} fill="currentColor">
+          <path d="m12 2 3 6.5 7 1-5 5 1.2 7L12 18l-6.2 3.5L7 14.5l-5-5 7-1Z" />
+        </svg>
+      );
+    case 'moreHorizontal':
+      return (
+        <svg {...common}>
+          <circle cx="5" cy="12" r="1" />
+          <circle cx="12" cy="12" r="1" />
+          <circle cx="19" cy="12" r="1" />
         </svg>
       );
   }

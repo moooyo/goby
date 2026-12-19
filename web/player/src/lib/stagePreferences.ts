@@ -32,7 +32,7 @@ export const backgroundSource = browserPreference<'backdrop' | 'poster'>('backgr
 export const stagePreviewKinds = ['theme', 'background', 'trailer'] as const;
 export type StagePreviewKind = typeof stagePreviewKinds[number];
 export const stagePreviewLabels: Record<StagePreviewKind, string> = {
-  theme: '主题媒体', background: '背景预览', trailer: '本地预告',
+  theme: '主题视频', background: '生成短片', trailer: '本地预告片',
 };
 
 export function parseStagePreviewPriority(raw: string | null): string {

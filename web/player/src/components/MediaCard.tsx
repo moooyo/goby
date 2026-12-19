@@ -21,7 +21,7 @@ interface MediaCardProps {
   language?: 'zh-CN';
   variant?: 'poster' | 'landscape';
   showResumeMeta?: boolean;
-  surface?: 'catalog' | 'favorites' | 'search';
+  surface?: 'catalog' | 'favorites' | 'search' | 'similar';
   catalogLetter?: string;
   onSelect: (item: ItemSummary) => void;
   onQuickPlay?: (item: ItemSummary) => void;
@@ -44,12 +44,20 @@ export function MediaCard({
   const anchor = useRef<HTMLElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const favorite = favoriteUpdate?.source === item ? favoriteUpdate.favorite : item.user_state?.favorite;
-  const canPlay = onQuickPlay && (item.kind === 'movie' || item.kind === 'episode' || item.kind === 'track');
+  const canPlay = Boolean(onQuickPlay && (item.kind === 'movie' || item.kind === 'episode' || item.kind === 'track'));
 
   useEffect(() => {
     const element = anchor.current;
     return () => { if (element) preview?.dismiss(element); };
   }, [preview, item.id]);
+
+  const signedUrl =
+    variant === 'landscape'
+      ? item.backdrop_url || item.poster_url
+      : item.poster_url || item.backdrop_url;
+  const rawImageSrc = signedUrl ? api.resolveMediaUrl(signedUrl) : '';
+  const imageSrc = rawImageSrc && failedSrc !== rawImageSrc ? rawImageSrc : '';
+  const cardAccent = imageSrc && accent?.src === imageSrc ? accent.color : undefined;
 
   function schedulePreview(input: 'pointer' | 'keyboard') {
     if (!preview || !anchor.current || !trigger.current || variant !== 'poster') return;
@@ -58,34 +66,30 @@ export function MediaCard({
       trigger: trigger.current,
       item: favorite === item.user_state.favorite ? item : { ...item, user_state: { ...item.user_state, favorite: Boolean(favorite) } },
       kindLabel: chineseKindLabels[item.kind],
+      accent: cardAccent,
       openDetails: () => onSelect(item),
-      play: canPlay ? () => onQuickPlay(item) : undefined,
+      play: canPlay && onQuickPlay ? () => onQuickPlay(item) : undefined,
       onFavorite: (next) => setFavoriteUpdate({ source: item, favorite: next }),
     }, input);
   }
-  const signedUrl =
-    variant === 'landscape'
-      ? item.backdrop_url || item.poster_url
-      : item.poster_url || item.backdrop_url;
-  const rawImageSrc = signedUrl ? api.resolveMediaUrl(signedUrl) : '';
-  const imageSrc = rawImageSrc && failedSrc !== rawImageSrc ? rawImageSrc : '';
+
   const chinese = language === 'zh-CN';
   const kindLabel = chinese ? chineseKindLabels[item.kind] : formatKindLabel(item.kind);
-  const pct = surface !== 'search' && !item.user_state?.watched ? progressPercent(item) : 0;
-  const progressAccent = pct > 0 && imageSrc && accent?.src === imageSrc ? accent.color : undefined;
+  const pct = !item.user_state?.watched ? progressPercent(item) : 0;
   const episodeCode = item.kind === 'episode' ? formatEpisodeCode(item.group_num, item.item_num) : '';
   const remaining = showResumeMeta ? formatRemainingMs(item.user_state?.position_ms, item.duration_ms) : '';
+  const year = item.release_year ? String(item.release_year) : '';
   const subtitleParts = showResumeMeta
     ? [episodeCode, remaining || formatDurationMs(item.duration_ms)].filter(Boolean)
-    : [
-        episodeCode,
-        item.release_year ? String(item.release_year) : '',
-        !episodeCode && (surface !== 'catalog' || !item.release_year) ? kindLabel : '',
-      ].filter(Boolean);
+    : episodeCode
+      ? [episodeCode, year].filter(Boolean)
+      : surface === 'favorites' || surface === 'search'
+        ? [kindLabel, year].filter(Boolean)
+        : [year, ...(item.tags?.slice(0, 1) ?? [])].filter(Boolean);
 
   return (
     <article ref={anchor} className={`media-card media-card--${variant}`} data-catalog-letter={catalogLetter}
-      style={progressAccent ? { '--media-card-progress-accent': progressAccent } as CSSProperties : undefined}
+      style={cardAccent ? { '--card-accent': cardAccent } as CSSProperties : undefined}
       onPointerEnter={(event) => { if (event.pointerType === 'mouse' || event.pointerType === 'pen') schedulePreview('pointer'); }}
       onPointerLeave={(event) => preview?.leave(event.currentTarget)}
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) preview?.leave(event.currentTarget, true); }}>
@@ -105,7 +109,7 @@ export function MediaCard({
               loading="lazy"
               decoding="async"
               onLoad={(event) => {
-                if (pct === 0) return;
+                if (variant !== 'poster' && pct === 0) return;
                 const color = readArtworkAccent(event.currentTarget);
                 if (color) setAccent({ src: imageSrc, color });
               }}
@@ -113,26 +117,15 @@ export function MediaCard({
             />
           ) : (
             <div className="media-card__placeholder" aria-hidden="true">
-              <span className="media-card__kind-tag">{kindLabel}</span>
-              <span className="media-card__monogram">{item.title.slice(0, 2).toUpperCase()}</span>
+              <span className="media-card__fallback-title">{item.title}</span>
             </div>
           )}
 
-          <div className="media-card__badges">
-            {surface === 'catalog' && item.user_state?.watched && (
-              <span className="badge badge--watched" title={chinese ? '已看完' : 'Watched'}>
-                <Icon name="check" size={12} />
-              </span>
-            )}
-            {surface === 'catalog' && favorite && (
-              <span className="badge badge--favorite" title={chinese ? '已收藏' : 'Favorite'}>
-                <Icon name="heartFilled" size={12} />
-              </span>
-            )}
-            {surface === 'catalog' && item.kind === 'series' && (item.user_state?.unplayed_count ?? 0) > 0 && (
-              <span className="badge badge--count">{item.user_state.unplayed_count}</span>
-            )}
-          </div>
+          {item.user_state?.watched && (
+            <span className="media-card__watched" title={chinese ? '已看完' : 'Watched'}>
+              <Icon name="check" size={14} />
+            </span>
+          )}
 
           {pct > 0 && (
             <div className="media-card__progress" aria-label={chinese ? `已观看 ${Math.round(pct)}%` : `${Math.round(pct)}% watched`}>
@@ -151,7 +144,7 @@ export function MediaCard({
         </div>
       </button>
 
-      {canPlay && (
+      {variant === 'landscape' && canPlay && onQuickPlay && (
         <button
           type="button"
           className="media-card__play"

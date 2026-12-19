@@ -1,23 +1,24 @@
-import { useCallback, useMemo, type Dispatch, type SetStateAction } from 'react';
+import { useCallback, useMemo } from 'react';
 import type { IconName } from '../../components/Icons';
 import type { PlaybackSubtitleTrack } from '../../lib/api.ts';
-import { formatSubtitleLabel } from '../../lib/format.ts';
 import { isWasmAudioActiveForSession } from '../../lib/playerStats.ts';
 import { buildQualityOptions, extractSourceVideoMeta } from '../../lib/quality.ts';
 import { listSecondarySubtitleCandidates } from '../../lib/subtitles/dualSubtitle.ts';
 import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
+import type { Dispatch, SetStateAction } from 'react';
 import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
+import { formatSubtitleOptionParts } from './playerLabels.ts';
 
 export interface UsePlayerTracksAndQualityOptions {
   setLocalSubtitle: Dispatch<SetStateAction<LocalSubtitleTrack | null>>;
-  setShowSubTune: Dispatch<SetStateAction<boolean>>;
-  flashHud: (label: string, icon?: IconName) => void;
+  onCloseSubtitleTune: () => void;
+  flashHud: (label: string, icon?: IconName, position?: 'center' | 'left' | 'right') => void;
   onNotify: (message: string) => void;
 }
 
 export function usePlayerTracksAndQuality({
   setLocalSubtitle,
-  setShowSubTune,
+  onCloseSubtitleTune,
   flashHud,
   onNotify,
 }: UsePlayerTracksAndQualityOptions) {
@@ -107,18 +108,18 @@ export function usePlayerTracksAndQuality({
     (nextIdx: number) => {
       setLocalSubtitle(null);
       if (nextIdx < 0) {
-        setShowSubTune(false);
+        onCloseSubtitleTune();
       }
       const result = controller.selectSubtitleTrack(nextIdx);
       if (result.mode === 'renegotiate') {
         if (result.reason === 'server_burn_in' || result.reason === 'missing_external_url') {
-          onNotify('Enabling server-rendered subtitles…');
+          onNotify('正在启用服务端渲染字幕…');
         } else {
-          onNotify('Updating subtitle stream…');
+          onNotify('正在更新字幕流…');
         }
       }
     },
-    [controller, setLocalSubtitle, setShowSubTune, onNotify],
+    [controller, setLocalSubtitle, onCloseSubtitleTune, onNotify],
   );
 
   const cycleSubtitles = useCallback(() => {
@@ -127,25 +128,25 @@ export function usePlayerTracksAndQuality({
     if (selectedSubIdx < 0) {
       const first = tracks[0]!;
       handleSubtitleChange(first.index);
-      flashHud(`Subtitles: ${formatSubtitleLabel(first)}`, 'subtitles');
+      flashHud(`字幕：${formatSubtitleOptionParts(first).title}`, 'subtitles');
       return;
     }
     const curPos = tracks.findIndex((t) => t.index === selectedSubIdx);
     if (curPos < 0 || curPos === tracks.length - 1) {
       handleSubtitleChange(-1);
-      flashHud('Subtitles Off', 'subtitles');
+      flashHud('已关闭字幕', 'subtitles');
       return;
     }
     const next = tracks[curPos + 1]!;
     handleSubtitleChange(next.index);
-    flashHud(`Subtitles: ${formatSubtitleLabel(next)}`, 'subtitles');
+    flashHud(`字幕：${formatSubtitleOptionParts(next).title}`, 'subtitles');
   }, [session, selectedSubIdx, handleSubtitleChange, flashHud]);
 
   const handleAudioChange = useCallback(
     (nextIdx: number) => {
       const result = controller.selectAudioTrack(nextIdx);
       if (result.mode === 'hot_switch') {
-        onNotify(`Audio: ${result.label}`);
+        onNotify(`已切换音轨：${result.label}`);
       }
     },
     [controller, onNotify],
@@ -158,14 +159,14 @@ export function usePlayerTracksAndQuality({
 
       const result = controller.selectQualityOption(opt);
       if (opt.id === 'auto') {
-        onNotify('Quality: Auto');
+        onNotify('画质：原画 / 自动');
         return;
       }
       if (result.mode === 'instant') {
-        onNotify(`Quality: ${result.label}`);
+        onNotify(`画质：${result.label}`);
         return;
       }
-      onNotify(`Switching quality to ${result.label}…`);
+      onNotify(`正在切换画质至 ${result.label}…`);
     },
     [controller, qualityOptions, onNotify],
   );

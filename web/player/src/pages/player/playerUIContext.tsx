@@ -1,38 +1,46 @@
 import { createContext, useContext, type ReactNode, type RefObject } from 'react';
 import type { PlaybackMarker, PlaybackSubtitleTrack } from '../../lib/api.ts';
+import type { SubtitleStyle } from '../../lib/preferences.ts';
 import type { QualityOption } from '../../lib/quality.ts';
-import type { HudFeedback } from './types.ts';
+import type { HudFeedback, PlayerPanelId } from './types.ts';
 import type { AutoSkipUndoState } from './useUpNextAndMarkers.ts';
 
 export interface PlayerUIContextValue {
   // Element / imperative refs
   readonly videoRef: RefObject<HTMLVideoElement | null>;
   readonly resetScrubRef: RefObject<() => void>;
-  readonly subTuneAnchorRef: RefObject<HTMLDivElement | null>;
 
   // Stable chrome & transport state
+  readonly itemId: number;
   readonly isFullscreen: boolean;
   readonly pipSupported: boolean;
   readonly effectiveDurationMs: number;
   readonly chapters: readonly PlaybackMarker[];
   readonly nightAudioActive: boolean;
   readonly videoFitLabel: string;
+  readonly hasEpisodes: boolean;
+  readonly showEpisodes: boolean;
+  readonly showStats: boolean;
+  readonly showShortcuts: boolean;
+  readonly canUseDanmaku: boolean;
+  readonly danmakuEnabled: boolean;
+  readonly showResumePill: boolean;
 
   // Track, quality & subtitle tuning state
   readonly qualityOptions: readonly QualityOption[];
   readonly activeQualityOptionId: string;
   readonly secondarySubCandidates: readonly PlaybackSubtitleTrack[];
   readonly hasLocalSubtitle: boolean;
+  readonly localSubtitleLabel?: string;
   readonly canUpdatePrefs: boolean;
+  readonly subStyle: SubtitleStyle;
   readonly subFontScale: number;
   readonly subBgOpacity: number;
   readonly subBottomOffset: number;
   readonly subBrightness: number;
 
-  // Popover, sheet, modal & overlay visibility state
-  readonly showSubTune: boolean;
-  readonly showMobileSheet: boolean;
-  readonly showShortcuts: boolean;
+  // Unified mutually-exclusive panel & overlay visibility state
+  readonly activePanel: PlayerPanelId;
   readonly undoAutoSkip: AutoSkipUndoState | null;
   readonly upNextVisible: boolean;
   readonly nextEpisodeThumbUrl: string;
@@ -43,8 +51,11 @@ export interface PlayerUIContextValue {
   readonly onFocusChange: (focused: boolean) => void;
   readonly onWakeChrome: () => void;
   readonly onScrubbingChange: (scrubbing: boolean) => void;
+  readonly onSetActivePanel: (panel: PlayerPanelId) => void;
+  readonly onTogglePanel: (panel: Exclude<PlayerPanelId, null>) => void;
   readonly onTogglePlayPause: () => void;
   readonly onSeekByMs: (deltaMs: number) => void;
+  readonly onRestartFromBeginning: () => void;
   readonly onToggleMute: () => void;
   readonly onVolumeChange: (nextVol: number) => void;
   readonly onSelectChapter: (startMs: number) => void;
@@ -52,16 +63,19 @@ export interface PlayerUIContextValue {
   readonly onAudioChange: (nextIdx: number) => void;
   readonly onSubtitleChange: (nextIdx: number) => void;
   readonly onPickLocalSubtitle: () => void;
-  readonly onToggleSubTune: () => void;
-  readonly onCloseSubTune: () => void;
+  readonly onClearLocalSubtitle: () => void;
+  readonly onSubStyleChange: (next: SubtitleStyle) => void;
   readonly onSubFontScaleChange: (next: number) => void;
   readonly onSubBgOpacityChange: (next: number) => void;
   readonly onSubBottomOffsetChange: (next: number) => void;
   readonly onSubBrightnessChange: (next: number) => void;
   readonly onPlaybackRateChange: (nextRate: number) => void;
-  readonly onToggleMobileSheet: () => void;
-  readonly onCloseMobileSheet: () => void;
+  readonly onToggleEpisodes: () => void;
+  readonly onToggleStats: () => void;
+  readonly onToggleShortcuts: () => void;
   readonly onCloseShortcuts: () => void;
+  readonly onToggleWatched: () => void;
+  readonly onToggleFavorite: () => void;
   readonly onToggleNightAudio: () => void;
   readonly onCycleVideoFit: () => void;
   readonly onTogglePip: () => void;

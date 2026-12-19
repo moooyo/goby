@@ -61,7 +61,7 @@ test('enables keyboard menus and sends the selected quality and exact tracks in 
   await page.keyboard.press('End');
   await expect(option(page, /日文配音/)).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(picker(page, '音轨')).toHaveAccessibleName('音轨：日文配音');
+  await expect(picker(page, '音轨')).toHaveAccessibleName('音轨：日文配音 · AAC 5.1');
   await picker(page, '字幕').click();
   await expect(option(page, /不支持的轨道/)).toHaveCount(0);
   await page.keyboard.press('Escape');

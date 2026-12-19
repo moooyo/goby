@@ -244,10 +244,9 @@ export function CollectionsPage({
         </header>
 
         {detail.entries.length === 0 ? (
-          <section className="catalog-handoff__empty">
-            <span className="catalog-handoff__empty-icon"><Icon name="collections" size={26} /></span>
+          <section className="es es-catalog" role="status">
+            <span className="es-icon"><Icon name="collections" size={30} /></span>
             <h2>{formatCollectionKind(detail.kind)}里还没有作品</h2>
-            <p>在作品详情页选择「添加到列表」。</p>
           </section>
         ) : (
           <div className="collection-entry-list">
@@ -449,10 +448,16 @@ export function CollectionsPage({
           </button>
         </section>
       ) : collections.length === 0 ? (
-        <section className="catalog-handoff__empty">
-          <span className="catalog-handoff__empty-icon"><Icon name="collections" size={26} /></span>
+        <section className="es es-catalog" role="status">
+          <span className="es-icon"><Icon name="collections" size={30} /></span>
           <h2>{kindFilter === 'all' ? '还没有合集或播放列表' : `还没有${formatCollectionKind(kindFilter)}`}</h2>
-          {!showCreateForm && <button type="button" className="catalog-handoff__tool" onClick={() => setShowCreateForm(true)}>新建列表</button>}
+          {!showCreateForm && (
+            <div className="es-actions">
+              <button type="button" className="es-primary" onClick={() => setShowCreateForm(true)}>
+                新建列表
+              </button>
+            </div>
+          )}
         </section>
       ) : (
         <div className="collections-grid">
@@ -470,10 +475,7 @@ export function CollectionsPage({
                     <img src={posterSrc} alt="" loading="lazy" decoding="async" />
                   ) : (
                     <div className="media-card__placeholder" aria-hidden="true">
-                      <span className="media-card__kind-tag">{formatCollectionKind(col.kind)}</span>
-                      <span className="media-card__monogram">
-                        {col.title.slice(0, 2).toUpperCase()}
-                      </span>
+                      <span className="media-card__fallback-title">{col.title}</span>
                     </div>
                   )}
                 </div>

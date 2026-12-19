@@ -2,7 +2,7 @@
 .app-main {
   max-width: 1440px;
   margin: 0 auto;
-  padding: max(94px, calc(env(safe-area-inset-top) + 82px)) clamp(16px, 3vw, 40px) 64px;
+  padding: max(94px, calc(env(safe-area-inset-top) + 82px)) var(--gutter) 64px;
 }
 
 .app-main--player {
@@ -67,8 +67,15 @@
   }
 }
 
+@keyframes skeletonBreathe {
+  50% {
+    opacity: 0.45;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .skeleton-block,
+  .skeleton-art--poster,
   .spinner,
   .player-hud-feedback {
     animation: none;
@@ -97,8 +104,10 @@
 .skeleton-art--poster {
   width: 100%;
   aspect-ratio: 2 / 3;
-  border-radius: 12px;
+  border-radius: 14px;
   margin-bottom: 8px;
+  background: rgba(255, 255, 255, 0.045);
+  animation: skeletonBreathe 1.6s ease-in-out infinite;
 }
 
 .skeleton-art--landscape {
@@ -188,7 +197,39 @@
   color: var(--ink);
 }
 
+/* Player floating pill toast */
+.toast {
+  position: fixed;
+  z-index: 100;
+  bottom: 28px;
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(540px, calc(100vw - 32px));
+  padding: 13px 22px;
+  background: rgba(26, 26, 29, .96);
+  border: 1px solid rgba(255, 255, 255, .13);
+  border-radius: 999px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .4);
+  backdrop-filter: blur(20px);
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: center;
+}
+
 /* Player toast offset when music bar is mounted */
 .toast--above-music-bar {
-  bottom: max(96px, calc(84px + env(safe-area-inset-bottom)));
+  bottom: max(108px, calc(96px + env(safe-area-inset-bottom)));
+}
+
+@media (max-width: 719px) {
+  .toast {
+    bottom: calc(88px + env(safe-area-inset-bottom));
+    border-radius: 18px;
+  }
+
+  .toast--above-music-bar {
+    bottom: calc(208px + env(safe-area-inset-bottom));
+  }
 }

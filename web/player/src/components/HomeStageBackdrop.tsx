@@ -6,7 +6,11 @@ import { StageMediaPreview } from './StageMediaPreview';
 
 type Layer = { src: string; poster: boolean };
 
-export function HomeStageBackdrop({ item, onAccent }: { item?: ItemSummary; onAccent?: (accent: string | undefined) => void }) {
+export function HomeStageBackdrop({ item, mode = 'featured', onAccent }: {
+  item?: ItemSummary;
+  mode?: 'featured' | 'strip';
+  onAccent?: (accent: string | undefined) => void;
+}) {
   const [unavailable, setUnavailable] = useState<{ item: number; urls: string[] }>();
   const [art, setArt] = useState<{ current?: Layer; previous?: Layer }>({});
   const targetImage = useRef<HTMLImageElement>(null);
@@ -43,17 +47,33 @@ export function HomeStageBackdrop({ item, onAccent }: { item?: ItemSummary; onAc
       .flatMap((layer) => layer ? [[layer.src, layer] as const] : []),
   ).values()];
 
+  const hasItem = Boolean(item);
+
   return (
     <StageMediaPreview className="home-backdrop" itemId={item?.kind === 'movie' || item?.kind === 'series' || item?.kind === 'episode' ? item?.id : undefined}>
       {layers.map(({ src, poster: isPoster }) => (
-        <img key={src} ref={src === source ? targetImage : undefined} src={src} alt=""
-          fetchPriority={src === source ? 'high' : undefined} decoding="async"
+        <img
+          key={src}
+          ref={src === source ? targetImage : undefined}
+          src={src}
+          alt=""
+          fetchPriority={src === source ? 'high' : undefined}
+          decoding="async"
           className={`${isPoster ? 'home-art--poster ' : ''}${art.current?.src === src ? 'home-art--active' : art.previous?.src === src ? 'home-art--prior' : ''}`}
           onLoad={src === source ? (event) => reveal(event.currentTarget) : undefined}
           onError={src === source && item && signedUrl ? () => setUnavailable({ item: item.id, urls: [...(failed ?? []), signedUrl] }) : undefined}
-          onAnimationEnd={src === art.current?.src ? () => setArt((current) => current.current?.src === src && current.previous ? { current: current.current } : current) : undefined}
+          onAnimationEnd={src === art.current?.src ? (event) => {
+            if (event.animationName === 'home-art-enter') {
+              setArt((current) => current.current?.src === src && current.previous ? { current: current.current } : current);
+            }
+          } : undefined}
         />
       ))}
+      <div className="background-scrim" />
+      <div className={`background-vignette${mode === 'featured' && hasItem ? ' is-visible' : ''}`} />
+      <div className={`background-glow${hasItem ? ' is-visible' : ''}`} />
+      <div className={`background-rail-gradient${mode === 'strip' && hasItem ? ' is-visible' : ''}`} />
+      <div className="background-rail-dim" />
     </StageMediaPreview>
   );
 }

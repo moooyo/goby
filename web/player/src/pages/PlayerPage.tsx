@@ -13,8 +13,11 @@ import { useQueryCache } from '@goby/shared/queryCache';
 import { api, type ItemDetail } from '../lib/api.ts';
 import { readArtworkAccent } from '../lib/artworkAccent.ts';
 import { formatSubtitleLabel } from '../lib/format.ts';
-import { DEFAULT_USER_PREFS, type UserPlaybackPrefs } from '../lib/preferences.ts';
-import { formatVideoFitLabel, formatVideoFitShortBadge } from '../lib/videoFit.ts';
+import {
+  DEFAULT_USER_PREFS,
+  type SubtitleStyle,
+  type UserPlaybackPrefs,
+} from '../lib/preferences.ts';
 import { Icon, type IconName } from '../components/Icons';
 import {
   PlayerControllerProvider,
@@ -22,6 +25,7 @@ import {
   usePlayerController,
   usePlayerSelector,
 } from './player/playerContext.tsx';
+import { formatMarkerNounZh, formatVideoFitLabelZh } from './player/playerLabels.ts';
 import {
   PlayerHudProvider,
   PlayerUIProvider,
@@ -29,7 +33,7 @@ import {
   type PlayerUIContextValue,
 } from './player/playerUIContext.tsx';
 import { computeSubtitleOffsetMs, computeTimelineOffsets } from './player/sessionNegotiator.ts';
-import type { PlayerPageProps } from './player/types.ts';
+import type { PlayerPageProps, PlayerPanelId } from './player/types.ts';
 import { useLocalSubtitleDrop } from './player/useLocalSubtitleDrop.ts';
 import { useMediaSession } from './player/useMediaSession.ts';
 import { usePlaybackEngine } from './player/usePlaybackEngine.ts';
@@ -42,9 +46,13 @@ import { useSecondarySubtitle } from './player/useSecondarySubtitle.ts';
 import { useSubtitlePrefs } from './player/useSubtitlePrefs.ts';
 import { useSubtitleRenderer } from './player/useSubtitleRenderer.ts';
 import { useUpNextAndMarkers } from './player/useUpNextAndMarkers.ts';
-import { loadDanmakuAppearance, saveDanmakuAppearance, type DanmakuAppearance } from '../lib/danmaku/appearance.ts';
+import {
+  loadDanmakuAppearance,
+  saveDanmakuAppearance,
+  type DanmakuAppearance,
+} from '../lib/danmaku/appearance.ts';
 import type { DanmakuTarget } from '../lib/danmaku/source.ts';
-import { DanmakuControls } from './player/DanmakuControls.tsx';
+import { DanmakuPanel, DanmakuTrigger } from './player/DanmakuControls.tsx';
 import { DanmakuOverlay } from './player/DanmakuOverlay.tsx';
 import { PlayerControlsBar } from './player/PlayerControlsBar.tsx';
 import { useDanmaku } from './player/useDanmaku.ts';
@@ -52,6 +60,7 @@ import { PlayerEpisodeDrawer } from './player/PlayerEpisodeDrawer.tsx';
 import { PlayerOverlays } from './player/PlayerOverlays.tsx';
 import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerTopBar } from './player/PlayerTopBar.tsx';
+import { MobileActionSheet } from './player/overlays/MobileActionSheet.tsx';
 
 const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay({
   videoRef,
@@ -160,11 +169,13 @@ interface PlayerPageBodyProps {
   resetScrubRef: RefObject<() => void>;
   pipSupported: boolean;
   subtitlePrefs: {
+    subStyle: SubtitleStyle;
     subFontScale: number;
     subBgOpacity: number;
     subBottomOffset: number;
     subBrightness: number;
     flushDebouncedPrefs: () => void;
+    handleInlineSubStyle: (next: SubtitleStyle) => void;
     handleInlineSubFontScale: (next: number) => void;
     handleInlineSubBgOpacity: (next: number) => void;
     handleInlineSubBottomOffset: (next: number) => void;
@@ -197,28 +208,28 @@ function PlayerPageBody({
   const viewportRef = useRef<HTMLDivElement>(null);
   const assContainerRef = useRef<HTMLDivElement>(null);
   const pgsCanvasRef = useRef<HTMLCanvasElement>(null);
-  const subTuneAnchorRef = useRef<HTMLDivElement>(null);
 
   const mediaKey = `${itemId}:${assetId ?? 0}:${versionId ?? 0}:${restart ? 'restart' : 'resume'}`;
   const prevMediaKeyRef = useRef(mediaKey);
 
-  // Pure UI / modal state local to the page shell (60fps scrub state lives inside PlayerScrubber).
+  // Pure UI / modal state local to the page shell.
   const [hoveringControls, setHoveringControls] = useState(false);
   const [controlsFocused, setControlsFocused] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showStats, setShowStats] = useState(false);
   const [showEpisodes, setShowEpisodes] = useState(false);
-  const [showMobileSheet, setShowMobileSheet] = useState(false);
-  const [showSubTune, setShowSubTune] = useState(false);
-  const [showDanmaku, setShowDanmaku] = useState(false);
+  const [activePanel, setActivePanel] = useState<PlayerPanelId>(null);
+  const [resumedFromMs, setResumedFromMs] = useState(0);
+  const [resumeDismissed, setResumeDismissed] = useState(false);
+  const [danmakuOptedIn, setDanmakuOptedIn] = useState(false);
   const [danmakuOffsetSec, setDanmakuOffsetSec] = useState(0);
   const [danmakuAppearance, setDanmakuAppearance] = useState(loadDanmakuAppearance);
-  const handleDanmakuAppearance = (appearance: DanmakuAppearance) => {
+  const handleDanmakuAppearance = useCallback((appearance: DanmakuAppearance) => {
     setDanmakuAppearance(appearance);
     saveDanmakuAppearance(appearance);
-  };
-  const [danmakuSeries, setDanmakuSeries] = useState<{
+  }, []);
+  const [fetchedSeries, setFetchedSeries] = useState<{
     id: number;
     title?: string;
     tmdbId?: number;
@@ -244,20 +255,23 @@ function PlayerPageBody({
     setControlsFocused(false);
     setShowShortcuts(false);
     setShowEpisodes(false);
+    setActivePanel(null);
+    setResumedFromMs(0);
+    setResumeDismissed(false);
     setLocalSubtitle(null);
-    setShowMobileSheet(false);
-    setShowSubTune(false);
     setDanmakuOffsetSec(0);
     setIsScrubbing(false);
     resetScrubRef.current();
   }, [mediaKey, setLocalSubtitle, resetScrubRef]);
 
   const {
+    subStyle,
     subFontScale,
     subBgOpacity,
     subBottomOffset,
     subBrightness,
     flushDebouncedPrefs,
+    handleInlineSubStyle,
     handleInlineSubFontScale,
     handleInlineSubBgOpacity,
     handleInlineSubBottomOffset,
@@ -265,12 +279,10 @@ function PlayerPageBody({
     playerStageStyle,
   } = subtitlePrefs;
 
-  // Fine-grained page-level slice: excludes high-frequency / leaf-only fields
-  // (volume, muted, buffering, isPip, seriesEpisodes) so leaf mutations never
-  // re-render the page shell or unrelated siblings.
   const {
     item,
     session,
+    phase,
     loading,
     error,
     previousEpisode,
@@ -287,6 +299,7 @@ function PlayerPageBody({
     (s) => ({
       item: s.item,
       session: s.session,
+      phase: s.phase,
       loading: s.loading,
       error: s.error,
       previousEpisode: s.previousEpisode,
@@ -303,47 +316,82 @@ function PlayerPageBody({
     shallowEqual,
   );
 
+  // Track initial resume position so the "[↻ 从头播放]" pill shows while paused until user seeks/restarts.
+  useEffect(() => {
+    if (session?.item_id !== itemId || restart) return;
+    if (session.position_ms > 0 && resumedFromMs === 0) {
+      setResumedFromMs(session.position_ms);
+    }
+  }, [session?.item_id, session?.position_ms, itemId, restart, resumedFromMs]);
+
   const { playbackClock } = controller;
   const currentItem = item?.id === itemId ? item : null;
   const danmakuMovie = currentItem?.kind === 'movie' ? currentItem : null;
   const danmakuEpisode = currentItem?.kind === 'episode' ? currentItem : null;
   const seriesId = danmakuEpisode?.series_id;
-  const currentSeries = seriesId && danmakuSeries?.id === seriesId ? danmakuSeries : null;
+
   const queryCache = useQueryCache();
-  const parentArtwork = seriesId ? queryCache.getQueryData<ItemDetail>(['item', seriesId]) : undefined;
-  const signedArtwork = parentArtwork?.artwork_urls?.poster || parentArtwork?.poster_url
-    || currentItem?.artwork_urls?.poster || currentItem?.poster_url;
-  const artworkKey = parentArtwork?.id ?? seriesId ?? currentItem?.id;
+  const cachedSeries = seriesId ? queryCache.getQueryData<ItemDetail>(['item', seriesId]) : undefined;
+  const resolvedSeries =
+    seriesId && fetchedSeries?.id === seriesId
+      ? fetchedSeries
+      : seriesId && cachedSeries
+        ? {
+            id: seriesId,
+            title: cachedSeries.title,
+            tmdbId: Number(cachedSeries.external_ids?.tmdb) || undefined,
+          }
+        : null;
+
+  // Always load parent series title for episodes (even when danmaku is disabled) so top bar H1 shows series title.
+  useEffect(() => {
+    if (!seriesId || resolvedSeries) return;
+    const request = new AbortController();
+    void api
+      .getItem(seriesId, request.signal)
+      .then((series) => {
+        if (!request.signal.aborted) {
+          setFetchedSeries({
+            id: seriesId,
+            title: series.title,
+            tmdbId: Number(series.external_ids?.tmdb) || undefined,
+          });
+        }
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setFetchedSeries({ id: seriesId });
+      });
+    return () => request.abort();
+  }, [seriesId, resolvedSeries]);
+
+  const signedArtwork =
+    cachedSeries?.artwork_urls?.poster ||
+    cachedSeries?.poster_url ||
+    currentItem?.artwork_urls?.poster ||
+    currentItem?.poster_url;
+  const artworkKey = cachedSeries?.id ?? seriesId ?? currentItem?.id;
   const [artAccent, setArtAccent] = useState<{ key: number; color: string }>();
   const activeAccent = artAccent?.key === artworkKey ? artAccent?.color : undefined;
-  const danmakuTarget: DanmakuTarget | null = danmakuMovie ? {
-    key: mediaKey,
-    kind: 'movie',
-    title: danmakuMovie.title,
-    tmdbId: Number(danmakuMovie.external_ids?.tmdb) || undefined,
-  } : danmakuEpisode && currentSeries?.title ? {
-    key: mediaKey,
-    kind: 'episode',
-    title: currentSeries.title,
-    tmdbId: currentSeries.tmdbId,
-    seasonNumber: danmakuEpisode.group_num,
-    episodeNumber: danmakuEpisode.item_num,
-  } : null;
+
+  const danmakuTarget: DanmakuTarget | null = danmakuMovie
+    ? {
+        key: mediaKey,
+        kind: 'movie',
+        title: danmakuMovie.title,
+        tmdbId: Number(danmakuMovie.external_ids?.tmdb) || undefined,
+      }
+    : danmakuEpisode && resolvedSeries?.title
+      ? {
+          key: mediaKey,
+          kind: 'episode',
+          title: resolvedSeries.title,
+          tmdbId: resolvedSeries.tmdbId,
+          seasonNumber: danmakuEpisode.group_num,
+          episodeNumber: danmakuEpisode.item_num,
+        }
+      : null;
   const danmaku = useDanmaku(danmakuTarget);
-  useEffect(() => {
-    if (!danmaku.enabled || !seriesId || currentSeries) return;
-    const request = new AbortController();
-    void api.getItem(seriesId, request.signal).then((series) => {
-      if (!request.signal.aborted) setDanmakuSeries({
-        id: seriesId,
-        title: series.title,
-        tmdbId: Number(series.external_ids?.tmdb) || undefined,
-      });
-    }).catch(() => {
-      if (!request.signal.aborted) setDanmakuSeries({ id: seriesId });
-    });
-    return () => request.abort();
-  }, [danmaku.enabled, seriesId, currentSeries]);
+  const canUseDanmaku = Boolean(session && (danmakuMovie || seriesId));
 
   const { vttBlobUrl, primaryVttLines, setVideoFit: setSubtitleVideoFit } = useSubtitleRenderer({
     videoRef,
@@ -360,14 +408,29 @@ function PlayerPageBody({
     onFallbackRenegotiate: controller.requestRenegotiate,
   });
 
+  const dismissResumePill = useCallback(() => {
+    setResumeDismissed(true);
+  }, []);
+
   const seekToMs = useCallback(
     (targetMs: number) => {
       const video = videoRef.current;
       if (!video) return;
+      setResumeDismissed(true);
       controller.seekPresentation(video, targetMs);
     },
-    [controller],
+    [controller, videoRef],
   );
+
+  const handleRestartFromBeginning = useCallback(() => {
+    const video = videoRef.current;
+    setResumeDismissed(true);
+    if (!video) return;
+    controller.seekPresentation(video, 0);
+    if (video.paused || video.ended) {
+      void video.play().catch(() => undefined);
+    }
+  }, [controller, videoRef]);
 
   const {
     upNextVisible,
@@ -403,10 +466,8 @@ function PlayerPageBody({
   const allowManualHide =
     !loading &&
     !error &&
-    !showSubTune &&
-    !showDanmaku &&
+    activePanel === null &&
     !showShortcuts &&
-    !showMobileSheet &&
     !showEpisodes &&
     !upNextVisible;
 
@@ -453,6 +514,7 @@ function PlayerPageBody({
     vttBlobUrl,
     selectedSubIdx,
     localSubtitle,
+    onUserSeek: dismissResumePill,
     flashHud,
     onNotify,
   });
@@ -461,20 +523,22 @@ function PlayerPageBody({
     setSubtitleVideoFit(videoFit);
   }, [videoFit, setSubtitleVideoFit]);
 
+  const handleCloseSubtitleTune = useCallback(() => {
+    setActivePanel((current) => (current === 'subtitle-tune' ? null : current));
+  }, []);
+
   const {
     qualityOptions,
     activeQualityOptionId,
     activeSubtitleTrack,
-    activeHeightBadge,
     secondarySubCandidates,
-    wasmAudioActive,
     handleSubtitleChange,
     cycleSubtitles,
     handleAudioChange,
     handleQualityChange,
   } = usePlayerTracksAndQuality({
     setLocalSubtitle,
-    setShowSubTune,
+    onCloseSubtitleTune: handleCloseSubtitleTune,
     flashHud,
     onNotify,
   });
@@ -492,14 +556,7 @@ function PlayerPageBody({
   const triggerSkipActiveMarker = useCallback(() => {
     if (!activeMarker) return;
     seekToMs(activeMarker.end_ms);
-    const label =
-      activeMarker.title ||
-      (activeMarker.kind === 'credits'
-        ? 'Credits'
-        : activeMarker.kind === 'recap'
-          ? 'Recap'
-          : 'Intro');
-    flashHud(`Skipped ${label}`, 'skipForward');
+    flashHud(`已跳过${formatMarkerNounZh(activeMarker)}`, 'skipForward');
   }, [activeMarker, seekToMs, flashHud]);
 
   const handlePlayPreviousEpisode = useCallback(() => {
@@ -522,6 +579,35 @@ function PlayerPageBody({
     [onPlayItem, flushDebouncedPrefs, controller],
   );
 
+  const handleSetActivePanel = useCallback((panel: PlayerPanelId) => {
+    setActivePanel(panel);
+    if (panel !== null) {
+      setShowEpisodes(false);
+      setShowShortcuts(false);
+    }
+  }, []);
+
+  const handleTogglePanel = useCallback((panel: Exclude<PlayerPanelId, null>) => {
+    setActivePanel((current) => {
+      const next = current === panel ? null : panel;
+      if (next !== null) {
+        setShowEpisodes(false);
+        setShowShortcuts(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleDanmakuShortcut = useCallback(() => {
+    if (!danmakuOptedIn && !danmaku.enabled) {
+      handleSetActivePanel('danmaku');
+      return;
+    }
+    const next = !danmaku.enabled;
+    danmaku.setEnabled(next);
+    flashHud(next ? '已开启弹幕' : '已关闭弹幕', 'danmaku');
+  }, [danmakuOptedIn, danmaku, handleSetActivePanel, flashHud]);
+
   const {
     handleVideoPointerDown,
     handleVideoPointerMove,
@@ -529,7 +615,6 @@ function PlayerPageBody({
     handleVideoClick,
   } = usePlayerInput({
     controller,
-    subTuneAnchorRef,
     showShortcuts,
     setShowShortcuts,
     showStats,
@@ -537,10 +622,10 @@ function PlayerPageBody({
     showEpisodes,
     setShowEpisodes,
     hasEpisodes,
-    showSubTune,
-    setShowSubTune,
-    showMobileSheet,
-    setShowMobileSheet,
+    activePanel,
+    setActivePanel,
+    canUseDanmaku,
+    onToggleDanmakuShortcut: handleToggleDanmakuShortcut,
     effectiveDurationMs,
     pipSupported,
     activeMarker,
@@ -616,10 +701,10 @@ function PlayerPageBody({
     try {
       const updated = await controller.toggleWatched();
       if (updated) {
-        onNotify(updated.watched ? 'Marked as watched.' : 'Marked as unwatched.');
+        onNotify(updated.watched ? '已标记为已看' : '已标记为未看');
       }
     } catch {
-      onNotify('Unable to update watched status.');
+      onNotify('无法更新观看状态');
     }
   }, [item, controller, onNotify]);
 
@@ -628,23 +713,42 @@ function PlayerPageBody({
     try {
       const updated = await controller.toggleFavorite();
       if (updated) {
-        onNotify(updated.favorite ? 'Added to favorites.' : 'Removed from favorites.');
+        onNotify(updated.favorite ? '已加入收藏' : '已取消收藏');
       }
     } catch {
-      onNotify('Unable to update favorite status.');
+      onNotify('无法更新收藏状态');
     }
   }, [item, controller, onNotify]);
 
   const handleCloseShortcuts = useCallback(() => setShowShortcuts(false), []);
-  const handleCloseMobileSheet = useCallback(() => setShowMobileSheet(false), []);
   const handleCloseEpisodes = useCallback(() => setShowEpisodes(false), []);
   const handleCloseStats = useCallback(() => setShowStats(false), []);
-  const handleToggleEpisodes = useCallback(() => setShowEpisodes((v) => !v), []);
+  const handleToggleEpisodes = useCallback(() => {
+    setShowEpisodes((v) => {
+      const next = !v;
+      if (next) {
+        setActivePanel(null);
+        setShowShortcuts(false);
+      }
+      return next;
+    });
+  }, []);
   const handleToggleStats = useCallback(() => setShowStats((v) => !v), []);
-  const handleToggleShortcuts = useCallback(() => setShowShortcuts((v) => !v), []);
-  const handleToggleSubTune = useCallback(() => setShowSubTune((v) => !v), []);
-  const handleCloseSubTune = useCallback(() => setShowSubTune(false), []);
-  const handleToggleMobileSheet = useCallback(() => setShowMobileSheet((v) => !v), []);
+  const handleToggleShortcuts = useCallback(() => {
+    setShowShortcuts((v) => {
+      const next = !v;
+      if (next) {
+        setActivePanel(null);
+        setShowEpisodes(false);
+      }
+      return next;
+    });
+  }, []);
+  const handleToggleMorePanel = useCallback(() => handleTogglePanel('more'), [handleTogglePanel]);
+  const handleToggleDanmakuPanel = useCallback(
+    () => handleTogglePanel('danmaku'),
+    [handleTogglePanel],
+  );
   const handleToggleWatchedClick = useCallback(() => {
     void handleToggleWatched();
   }, [handleToggleWatched]);
@@ -665,35 +769,56 @@ function PlayerPageBody({
     (nextVol: number) => updateVolume(nextVol, false),
     [updateVolume],
   );
+  const handleDanmakuOptIn = useCallback(() => setDanmakuOptedIn(true), []);
 
-  const videoFitLabel = formatVideoFitLabel(videoFit);
+  const videoFitLabel = formatVideoFitLabelZh(videoFit);
   const hasLocalSubtitle = localSubtitle !== null;
   const canUpdatePrefs = Boolean(onUpdatePrefs);
   const nightAudioActive = nightAudioMode === 'night';
+
+  const showResumePill =
+    resumedFromMs > 0 &&
+    !resumeDismissed &&
+    phase === 'ready' &&
+    paused &&
+    !ended &&
+    !loading &&
+    !error &&
+    activePanel === null &&
+    !showEpisodes &&
+    !showShortcuts &&
+    !upNextVisible;
 
   const uiContextValue = useMemo<PlayerUIContextValue>(
     () => ({
       videoRef,
       resetScrubRef,
-      subTuneAnchorRef,
+      itemId,
       isFullscreen,
       pipSupported,
       effectiveDurationMs,
       chapters,
       nightAudioActive,
       videoFitLabel,
+      hasEpisodes,
+      showEpisodes,
+      showStats,
+      showShortcuts,
+      canUseDanmaku,
+      danmakuEnabled: danmaku.enabled,
+      showResumePill,
       qualityOptions,
       activeQualityOptionId,
       secondarySubCandidates,
       hasLocalSubtitle,
+      localSubtitleLabel: localSubtitle?.label,
       canUpdatePrefs,
+      subStyle,
       subFontScale,
       subBgOpacity,
       subBottomOffset,
       subBrightness,
-      showSubTune,
-      showMobileSheet,
-      showShortcuts,
+      activePanel,
       undoAutoSkip,
       upNextVisible,
       nextEpisodeThumbUrl,
@@ -702,8 +827,11 @@ function PlayerPageBody({
       onFocusChange: setControlsFocused,
       onWakeChrome: wakeChrome,
       onScrubbingChange: setIsScrubbing,
+      onSetActivePanel: handleSetActivePanel,
+      onTogglePanel: handleTogglePanel,
       onTogglePlayPause: handleControlPlayPause,
       onSeekByMs: handleControlSeekByMs,
+      onRestartFromBeginning: handleRestartFromBeginning,
       onToggleMute: handleControlMute,
       onVolumeChange: handleControlVolume,
       onSelectChapter: seekToMs,
@@ -711,16 +839,19 @@ function PlayerPageBody({
       onAudioChange: handleAudioChange,
       onSubtitleChange: handleSubtitleChange,
       onPickLocalSubtitle: pickLocalSubtitle,
-      onToggleSubTune: handleToggleSubTune,
-      onCloseSubTune: handleCloseSubTune,
+      onClearLocalSubtitle: clearLocalSubtitle,
+      onSubStyleChange: handleInlineSubStyle,
       onSubFontScaleChange: handleInlineSubFontScale,
       onSubBgOpacityChange: handleInlineSubBgOpacity,
       onSubBottomOffsetChange: handleInlineSubBottomOffset,
       onSubBrightnessChange: handleInlineSubBrightness,
       onPlaybackRateChange: handlePlaybackRateSelect,
-      onToggleMobileSheet: handleToggleMobileSheet,
-      onCloseMobileSheet: handleCloseMobileSheet,
+      onToggleEpisodes: handleToggleEpisodes,
+      onToggleStats: handleToggleStats,
+      onToggleShortcuts: handleToggleShortcuts,
       onCloseShortcuts: handleCloseShortcuts,
+      onToggleWatched: handleToggleWatchedClick,
+      onToggleFavorite: handleToggleFavoriteClick,
       onToggleNightAudio: toggleNightAudio,
       onCycleVideoFit: cycleVideoFit,
       onTogglePip: togglePip,
@@ -735,31 +866,42 @@ function PlayerPageBody({
     [
       videoRef,
       resetScrubRef,
+      itemId,
       isFullscreen,
       pipSupported,
       effectiveDurationMs,
       chapters,
       nightAudioActive,
       videoFitLabel,
+      hasEpisodes,
+      showEpisodes,
+      showStats,
+      showShortcuts,
+      canUseDanmaku,
+      danmaku.enabled,
+      showResumePill,
       qualityOptions,
       activeQualityOptionId,
       secondarySubCandidates,
       hasLocalSubtitle,
+      localSubtitle?.label,
       canUpdatePrefs,
+      subStyle,
       subFontScale,
       subBgOpacity,
       subBottomOffset,
       subBrightness,
-      showSubTune,
-      showMobileSheet,
-      showShortcuts,
+      activePanel,
       undoAutoSkip,
       upNextVisible,
       nextEpisodeThumbUrl,
       autoPlayNext,
       wakeChrome,
+      handleSetActivePanel,
+      handleTogglePanel,
       handleControlPlayPause,
       handleControlSeekByMs,
+      handleRestartFromBeginning,
       handleControlMute,
       handleControlVolume,
       seekToMs,
@@ -767,16 +909,19 @@ function PlayerPageBody({
       handleAudioChange,
       handleSubtitleChange,
       pickLocalSubtitle,
-      handleToggleSubTune,
-      handleCloseSubTune,
+      clearLocalSubtitle,
+      handleInlineSubStyle,
       handleInlineSubFontScale,
       handleInlineSubBgOpacity,
       handleInlineSubBottomOffset,
       handleInlineSubBrightness,
       handlePlaybackRateSelect,
-      handleToggleMobileSheet,
-      handleCloseMobileSheet,
+      handleToggleEpisodes,
+      handleToggleStats,
+      handleToggleShortcuts,
       handleCloseShortcuts,
+      handleToggleWatchedClick,
+      handleToggleFavoriteClick,
       toggleNightAudio,
       cycleVideoFit,
       togglePip,
@@ -811,182 +956,202 @@ function PlayerPageBody({
 
   return (
     <PlayerUIProvider value={uiContextValue}>
-    <PlayerHudProvider value={hudContextValue}>
-    <div
-      className={`player-shell ${isChromeHidden ? 'player-shell--idle' : ''}`}
-      ref={stageRef}
-      style={activeAccent ? { ...playerStageStyle, '--player-art-accent': activeAccent } as CSSProperties : playerStageStyle}
-      onPointerMove={(e) => {
-        if (e.pointerType !== 'touch') {
-          wakeChrome();
-        }
-      }}
-      onPointerDown={(e) => {
-        if (e.pointerType !== 'touch') {
-          wakeChrome();
-        }
-      }}
-      {...dragHandlers}
-    >
-      {signedArtwork && artworkKey !== undefined && !activeAccent && (
-        <img key={signedArtwork} hidden alt="" decoding="async" fetchPriority="low" src={api.resolveMediaUrl(signedArtwork)}
-          onLoad={(event) => {
-            const color = readArtworkAccent(event.currentTarget);
-            if (color) setArtAccent({ key: artworkKey, color });
-          }} />
-      )}
-      <input
-        ref={localSubInputRef}
-        type="file"
-        accept=".srt,.vtt,.ass,.ssa,.sup"
-        style={{ display: 'none' }}
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          e.target.value = '';
-          if (f) {
-            void loadLocalSubtitleFile(f);
+      <PlayerHudProvider value={hudContextValue}>
+        <div
+          className={`player-shell ${isChromeHidden ? 'player-shell--idle' : ''}`}
+          data-sub-style={subStyle}
+          ref={stageRef}
+          style={
+            activeAccent
+              ? ({ ...playerStageStyle, '--player-art-accent': activeAccent } as CSSProperties)
+              : playerStageStyle
           }
-        }}
-      />
-      <div className="player-viewport" ref={viewportRef}>
-        <video
-          ref={videoRef}
-          className={`player-video ${videoFit !== 'contain' ? `player-video--${videoFit}` : ''}`}
-          playsInline
-          onPointerDown={handleVideoPointerDown}
-          onPointerMove={handleVideoPointerMove}
-          onPointerUp={handleVideoPointerUpOrCancel}
-          onPointerCancel={handleVideoPointerUpOrCancel}
-          onPointerLeave={handleVideoPointerUpOrCancel}
-          onClick={handleVideoClick}
+          onPointerMove={(e) => {
+            if (e.pointerType !== 'touch') {
+              wakeChrome();
+            }
+          }}
+          onPointerDown={(e) => {
+            if (e.pointerType !== 'touch') {
+              wakeChrome();
+            }
+          }}
+          {...dragHandlers}
         >
-          {vttBlobUrl && (
-            <track
-              key={vttBlobUrl}
-              kind="subtitles"
-              src={vttBlobUrl}
-              srcLang={activeSubtitleTrack?.language || 'und'}
-              label={activeSubtitleTrack ? formatSubtitleLabel(activeSubtitleTrack) : 'Subtitles'}
-              default
-              onLoad={(e) => {
-                const tt = e.currentTarget.track;
-                if (tt) {
-                  tt.mode = 'showing';
-                }
+          {signedArtwork && artworkKey !== undefined && !activeAccent && (
+            <img
+              key={signedArtwork}
+              hidden
+              alt=""
+              decoding="async"
+              fetchPriority="low"
+              src={api.resolveMediaUrl(signedArtwork)}
+              onLoad={(event) => {
+                const color = readArtworkAccent(event.currentTarget);
+                if (color) setArtAccent({ key: artworkKey, color });
               }}
             />
           )}
-        </video>
-
-        {danmaku.enabled && danmaku.comments.length > 0 && (
-          <DanmakuOverlay
-            comments={danmaku.comments}
-            videoRef={videoRef}
-            offsetSec={danmakuOffsetSec}
-            appearance={danmakuAppearance}
+          <input
+            ref={localSubInputRef}
+            type="file"
+            accept=".srt,.vtt,.ass,.ssa,.sup"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (f) {
+                void loadLocalSubtitleFile(f);
+              }
+            }}
           />
-        )}
-        <div ref={assContainerRef} style={{ display: 'contents' }} aria-hidden="true" />
-        <canvas
-          ref={pgsCanvasRef}
-          className="player-ass-canvas"
-          data-subtitle-layer="bitmap"
-          aria-hidden="true"
-        />
-        {primaryVttLines.length > 0 && (
-          <div className="player-primary-sub" data-testid="player-primary-sub" aria-live="off">
-            {primaryVttLines.map((line, i) => (
-              <div key={i} className="player-primary-sub__line" dir="auto">
-                {line}
+          <div className="player-viewport" ref={viewportRef}>
+            <video
+              ref={videoRef}
+              className={`player-video ${videoFit !== 'contain' ? `player-video--${videoFit}` : ''}`}
+              playsInline
+              onPointerDown={handleVideoPointerDown}
+              onPointerMove={handleVideoPointerMove}
+              onPointerUp={handleVideoPointerUpOrCancel}
+              onPointerCancel={handleVideoPointerUpOrCancel}
+              onPointerLeave={handleVideoPointerUpOrCancel}
+              onClick={handleVideoClick}
+            >
+              {vttBlobUrl && (
+                <track
+                  key={vttBlobUrl}
+                  kind="subtitles"
+                  src={vttBlobUrl}
+                  srcLang={activeSubtitleTrack?.language || 'und'}
+                  label={activeSubtitleTrack ? formatSubtitleLabel(activeSubtitleTrack) : '字幕'}
+                  default
+                  onLoad={(e) => {
+                    const tt = e.currentTarget.track;
+                    if (tt) {
+                      tt.mode = 'showing';
+                    }
+                  }}
+                />
+              )}
+            </video>
+
+            {danmaku.enabled && danmaku.comments.length > 0 && (
+              <DanmakuOverlay
+                comments={danmaku.comments}
+                videoRef={videoRef}
+                videoFit={videoFit}
+                offsetSec={danmakuOffsetSec}
+                appearance={danmakuAppearance}
+              />
+            )}
+            <div ref={assContainerRef} style={{ display: 'contents' }} aria-hidden="true" />
+            <canvas
+              ref={pgsCanvasRef}
+              className="player-ass-canvas"
+              data-subtitle-layer="bitmap"
+              aria-hidden="true"
+            />
+            {primaryVttLines.length > 0 && (
+              <div className="player-primary-sub" data-testid="player-primary-sub" aria-live="off">
+                {primaryVttLines.map((line, i) => (
+                  <div key={i} className="player-primary-sub__line" dir="auto">
+                    {line}
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
+            <SecondarySubtitleOverlay videoRef={videoRef} />
+
+            <PlayerOverlays />
+
+            {longPressBoostRate !== null && (
+              <div
+                className="player-speed-boost-pill"
+                data-testid="player-speed-boost-pill"
+                aria-live="polite"
+              >
+                <Icon name="skipForwardDouble" size={14} />
+                <span>{longPressBoostRate}× 倍速</span>
+              </div>
+            )}
+
+            {isDraggingSubtitle && (
+              <div className="player-drop-overlay" data-testid="player-subtitle-drop-overlay">
+                <div className="player-drop-overlay__card">
+                  <Icon name="subtitles" size={28} />
+                  <strong>拖放字幕文件即可载入</strong>
+                  <span>支持 .srt、.vtt、.ass、.ssa、.sup（仅本地载入）</span>
+                </div>
+              </div>
+            )}
+
+            <PlayerEpisodeDrawer
+              open={showEpisodes}
+              currentItemId={itemId}
+              onSelectEpisode={handleSelectEpisodeFromDrawer}
+              onClose={handleCloseEpisodes}
+            />
+
+            <PlayerStatsOverlay
+              open={showStats}
+              videoRef={videoRef}
+              onClose={handleCloseStats}
+            />
           </div>
-        )}
-        <SecondarySubtitleOverlay videoRef={videoRef} />
 
-        <PlayerOverlays />
-
-        {longPressBoostRate !== null && (
-          <div
-            className="player-speed-boost-pill"
-            data-testid="player-speed-boost-pill"
-            aria-live="polite"
-          >
-            <Icon name="skipForward" size={14} />
-            <span>{longPressBoostRate}× Speed</span>
-          </div>
-        )}
-
-        {isDraggingSubtitle && (
-          <div className="player-drop-overlay" data-testid="player-subtitle-drop-overlay">
-            <div className="player-drop-overlay__card">
-              <Icon name="subtitles" size={28} />
-              <strong>Drop subtitle to load</strong>
-              <span>Supports .srt, .vtt, .ass, .ssa, .sup (local only)</span>
-            </div>
-          </div>
-        )}
-
-        <PlayerEpisodeDrawer
-          open={showEpisodes}
-          currentItemId={itemId}
-          onSelectEpisode={handleSelectEpisodeFromDrawer}
-          onClose={handleCloseEpisodes}
-        />
-
-        <PlayerStatsOverlay
-          open={showStats}
-          videoRef={videoRef}
-          onClose={handleCloseStats}
-        />
-      </div>
-
-      <PlayerTopBar
-        itemId={itemId}
-        activeHeightBadge={activeHeightBadge}
-        wasmAudioActive={wasmAudioActive}
-        nightAudioActive={nightAudioMode === 'night'}
-        videoFitBadge={formatVideoFitShortBadge(videoFit)}
-        localSubtitleLabel={localSubtitle?.label}
-        hasEpisodes={hasEpisodes}
-        showEpisodes={showEpisodes}
-        showStats={showStats}
-        showShortcuts={showShortcuts}
-        onExit={handleExit}
-        onToggleNightAudio={toggleNightAudio}
-        onCycleVideoFit={cycleVideoFit}
-        onPickLocalSubtitle={pickLocalSubtitle}
-        onClearLocalSubtitle={clearLocalSubtitle}
-        onToggleEpisodes={handleToggleEpisodes}
-        onToggleStats={handleToggleStats}
-        onToggleShortcuts={handleToggleShortcuts}
-        onToggleWatched={handleToggleWatchedClick}
-        onToggleFavorite={handleToggleFavoriteClick}
-        onHoverChange={setHoveringControls}
-        onFocusChange={setControlsFocused}
-        onWakeChrome={wakeChrome}
-      />
-
-      <PlayerControlsBar
-        itemId={itemId}
-        onNextEpisode={nextEpisode && onPlayItem ? handlePlayNextEpisode : undefined}
-        danmakuControl={session && (danmakuMovie || seriesId) ? (
-          <DanmakuControls
-            danmaku={danmaku}
-            target={danmakuTarget}
-            metadataError={Boolean(currentSeries && !currentSeries.title)}
-            open={showDanmaku}
-            onOpen={setShowDanmaku}
-            onRetryMetadata={() => setDanmakuSeries(null)}
-            offsetSec={danmakuOffsetSec}
-            onOffset={setDanmakuOffsetSec}
-            appearance={danmakuAppearance}
-            onAppearance={handleDanmakuAppearance}
+          <PlayerTopBar
+            itemId={itemId}
+            seriesTitle={resolvedSeries?.title}
+            settingsOpen={activePanel === 'more'}
+            onExit={handleExit}
+            onToggleSettings={handleToggleMorePanel}
+            onHoverChange={setHoveringControls}
+            onFocusChange={setControlsFocused}
+            onWakeChrome={wakeChrome}
           />
-        ) : undefined}
-      />
-    </div>
-    </PlayerHudProvider>
+
+          <PlayerControlsBar
+            itemId={itemId}
+            onNextEpisode={nextEpisode && onPlayItem ? handlePlayNextEpisode : undefined}
+            danmakuControl={
+              canUseDanmaku ? (
+                <DanmakuTrigger
+                  enabled={danmaku.enabled}
+                  open={activePanel === 'danmaku'}
+                  onToggle={handleToggleDanmakuPanel}
+                />
+              ) : undefined
+            }
+          />
+
+          {activePanel !== null && (
+            <button
+              type="button"
+              className="player-panel-dismiss"
+              tabIndex={-1}
+              aria-label="关闭播放菜单"
+              onClick={() => setActivePanel(null)}
+            />
+          )}
+
+          <MobileActionSheet />
+
+          {activePanel === 'danmaku' && canUseDanmaku && (
+            <DanmakuPanel
+              danmaku={danmaku}
+              target={danmakuTarget}
+              metadataError={Boolean(resolvedSeries && !resolvedSeries.title)}
+              onClose={() => setActivePanel(null)}
+              onRetryMetadata={() => setFetchedSeries(null)}
+              onOptIn={handleDanmakuOptIn}
+              offsetSec={danmakuOffsetSec}
+              onOffset={setDanmakuOffsetSec}
+              appearance={danmakuAppearance}
+              onAppearance={handleDanmakuAppearance}
+            />
+          )}
+        </div>
+      </PlayerHudProvider>
     </PlayerUIProvider>
   );
 }

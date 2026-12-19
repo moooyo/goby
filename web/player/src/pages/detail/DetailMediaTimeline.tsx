@@ -1,36 +1,36 @@
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import { useQuery } from '@goby/shared/queryCache';
-import { BifThumbnailCache, findActiveChapter, findBifFrameAtMs, type BifArchive } from '../../lib/bif.ts';
-import { api, type MediaTimelineResponse, type MediaTimelineMarker, type MediaAsset } from '../../lib/api.ts';
-import { clipTimelineCues, fetchTimelineAnalysis, fetchTimelineCues, fetchTimelineFrames, sampleTimelineFrames, timelineTime, waveformPaths, type TimelineInterval } from './mediaTimelineData.ts';
+import { BifThumbnailCache, findBifFrameAtMs, type BifArchive } from '../../lib/bif.ts';
+import { api, type MediaAsset, type MediaStream, type MediaTimelineResponse, type MediaTimelineSubtitle } from '../../lib/api.ts';
+import { formatBitrateBps, formatTimestampMs } from '../../lib/format.ts';
+import { formatFileSize } from '../../lib/preferences.ts';
+import {
+  formatAudioChannels,
+  formatAudioMark,
+  formatDynamicRangeMark,
+  formatResolutionMark,
+  formatStreamPrimaryLabel,
+} from './detailHelpers.ts';
+import {
+  clipTimelineCues,
+  fetchTimelineAnalysis,
+  fetchTimelineCues,
+  fetchTimelineFrames,
+  sampleTimelineFrames,
+  timelineTime,
+  waveformPaths,
+  type TimelineInterval,
+} from './mediaTimelineData.ts';
 import './detail-media-timeline.css';
 
-const markLabels: Record<string, string> = { chapter: '章节', intro: '片头', credits: '片尾', recap: '前情提要' };
-const labelMarker = (mark: MediaTimelineMarker) => mark.title || markLabels[mark.kind] || mark.kind;
-const ratio = (pos: number, duration: number) => 100 * Math.max(0, Math.min(pos, duration)) / duration;
+const ratio = (pos: number, duration: number) => (duration > 0 ? (100 * Math.max(0, Math.min(pos, duration))) / duration : 0);
 
-export function DetailMediaTimeline({ itemId, versionId, asset, partIndex }: {
-  itemId: number;
-  versionId: number;
-  asset: MediaAsset;
-  partIndex?: number;
-}) {
-  const query = useQuery(['item', itemId, 'media-timeline', versionId, asset.id, partIndex, asset.media_revision], (signal) =>
-    api.v1('getItemMediaTimeline', { path: { itemId }, query: { asset_id: asset.id, version_id: versionId, part_index: partIndex }, options: { signal } }),
-  { staleTimeMs: 15_000 });
-
-  return (
-    <section className="detail-media-timeline" aria-label="媒体时间轴">
-      <h3>媒体时间轴</h3>
-      {query.error ? (
-        <p className="detail-timeline-muted" role="status">无法载入时间轴。 <button className="btn btn--ghost" type="button" onClick={() => void query.refetch()}>重试时间轴</button></p>
-      ) : !query.data ? (
-        <p className="detail-timeline-muted" role="status">正在载入时间轴…</p>
-      ) : query.data.duration_ms > 0 ? (
-        <PartTimeline timeline={query.data} asset={asset} />
-      ) : <p className="detail-timeline-muted">片长未知，暂时无法显示时间轴。</p>}
-    </section>
-  );
+function formatTimecodeHMS(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
 function useTimelineFrames(url: string | undefined) {
@@ -47,169 +47,408 @@ function useTimelineFrames(url: string | undefined) {
   return result?.url === url ? result : undefined;
 }
 
-function PartTimeline({ timeline, asset }: { timeline: MediaTimelineResponse; asset: MediaAsset }) {
-  const duration = timeline.duration_ms;
-  const format = (position: number) => timelineTime(position, duration);
-  const [cursor, setCursor] = useState<number>();
-  const [subtitleIndex, setSubtitleIndex] = useState<number>();
-  const position = Math.min(duration, cursor ?? timeline.resume_ms ?? 0);
-  const sourceOffset = timeline.source_offset_ms;
-  const analysisURL = timeline.analysis_url;
-  const analysis = useQuery(analysisURL ? ['detail-timeline-analysis', analysisURL, asset.duration_ms] : null,
-    (signal) => fetchTimelineAnalysis(analysisURL!, asset.duration_ms, signal), { staleTimeMs: 120_000 });
-  const [audioIndex, setAudioIndex] = useState<number>();
-  const streams = asset.streams ?? [];
-  const audio = streams.filter(({ kind }) => kind === 'audio');
-  const audioStream = audio.find(({ stream_index }) => stream_index === audioIndex)
-    ?? audio.find(({ stream_index }) => analysis.data?.audio.some((row) => row.stream_index === stream_index)) ?? audio[0];
-  const waveform = analysis.data?.audio.find(({ stream_index }) => stream_index === audioStream?.stream_index);
-  const bitmap = streams.filter(({ kind, codec }) => kind === 'subtitle' && /^(pgs|pgssub|hdmv_pgs_subtitle|sup|vobsub|dvdsub|dvd_subtitle)$/.test(codec));
-  const tracks = [...timeline.subtitles, ...bitmap.filter((stream) => !timeline.subtitles.some(({ stream_index }) => stream_index === stream.stream_index))];
-  const selection = tracks.find(({ stream_index }) => stream_index === subtitleIndex) ?? tracks[0];
-  const track = timeline.subtitles.find(({ stream_index }) => stream_index === selection?.stream_index);
-  const bitmapTrack = selection && !track ? analysis.data?.bitmap.find(({ stream_index }) => stream_index === selection.stream_index) : undefined;
-  const subtitleQuery = useQuery(track ? (['detail-timeline-subtitle', track.url] as const) : null, (signal) =>
-    fetchTimelineCues(track!.url, track!.codec, signal), { staleTimeMs: 120_000 });
-  const cues = useMemo(() => clipTimelineCues(subtitleQuery.data ?? [], timeline.source_offset_ms, duration), [subtitleQuery.data, timeline.source_offset_ms, duration]);
-  const near = cues.find(({ startMs, endMs }) => startMs <= position && position < endMs);
-  const frames = useTimelineFrames(timeline.trickplay_url);
-  const chapters = timeline.markers;
-  const currentChapter = findActiveChapter(chapters.filter(({ kind }) => kind === 'chapter'), position);
-  const ranges = useMemo<TimelineInterval[]>(() => {
-    if (!bitmapTrack) return cues.map(({ startMs, endMs }) => [startMs, endMs]);
-    return bitmapTrack.intervals.flatMap(([startMs, endMs]): TimelineInterval[] => {
-      const start = Math.max(0, startMs - sourceOffset);
-      const end = Math.min(duration, endMs - sourceOffset);
-      return end > start ? [[start, end]] : [];
-    });
-  }, [bitmapTrack, cues, duration, sourceOffset]);
-  const rangePath = useMemo(() => ranges.map(([start, end]) => `M${ratio(start, duration)},6H${ratio(end, duration)}`).join(''), [ranges, duration]);
-  const nearBitmap = bitmapTrack && ranges.find(([start, end]) => start <= position && position < end);
-  const paths = useMemo(() => waveform ? waveformPaths(waveform.buckets, asset.duration_ms, sourceOffset, duration) : undefined,
-    [waveform, asset.duration_ms, sourceOffset, duration]);
-  const bucketIndex = waveform && Math.min(waveform.buckets.length - 1, Math.floor((sourceOffset + position) / asset.duration_ms * waveform.buckets.length));
-  const bucket = bucketIndex === undefined ? undefined : waveform?.buckets[bucketIndex];
-  const multiPart = timeline.presentation_offset_ms > 0 || duration !== timeline.presentation_duration_ms;
-
-  return (
-    <div className="detail-timeline-body">
-      <div className="detail-timeline-guide">
-        <span>预览 {format(position)} / {format(duration)}</span>
-        {multiPart && <span>全片 {timelineTime(timeline.presentation_offset_ms + position, timeline.presentation_duration_ms)}</span>}
-        {timeline.resume_ms !== undefined && (
-          <button type="button" className="detail-timeline-link" onClick={() => setCursor(timeline.resume_ms)}>
-            上次看到 {format(timeline.resume_ms)}
-          </button>
-        )}
-      </div>
-      {frames?.archive && <Filmstrip archive={frames.archive} sourceOffset={timeline.source_offset_ms} duration={duration} cursor={position} onSelect={setCursor} />}
-      {(!frames?.archive || !sampleTimelineFrames(frames.archive, timeline.source_offset_ms, duration).length) && (
-        <p className="detail-timeline-muted">{timeline.trickplay_url && !frames ? '正在载入缩略图…' : '此片段没有可用的缩略图。'}</p>
-      )}
-      <div className="detail-timeline-scale" style={{ '--timeline-position': `${ratio(position, duration)}%` } as CSSProperties}>
-        <div className="detail-timeline-track" aria-hidden="true">
-          {chapters.map((mark, index) => <i key={index} style={{ left: `${ratio(mark.start_ms, duration)}%`, width: mark.end_ms > mark.start_ms ? `${ratio(mark.end_ms - mark.start_ms, duration)}%` : undefined }} />)}
-          {timeline.resume_ms !== undefined && <i className="detail-timeline-resume" style={{ left: `${ratio(timeline.resume_ms, duration)}%` }} />}
-        </div>
-        <input type="range" min={0} max={duration} step="any" value={position}
-          aria-label="浏览时间轴" aria-valuetext={`${format(position)}${currentChapter ? `，${labelMarker(currentChapter)}` : ''}`}
-          onChange={(event) => setCursor(Number(event.currentTarget.value))} />
-        <div className="detail-timeline-ticks" aria-hidden="true">
-          {[0, 0.25, 0.5, 0.75, 1].map((point) => <span key={point}>{format(duration * point)}</span>)}
-        </div>
-      </div>
-      {chapters.length > 0 && (
-        <details>
-          <summary>章节与标记（{chapters.length}）</summary>
-          <table><thead><tr><th>标记</th><th>时间</th></tr></thead><tbody>
-            {chapters.map((mark, index) => (
-              <tr key={index}><td><button type="button" className="detail-timeline-link" onClick={() => setCursor(mark.start_ms)}>{labelMarker(mark)}</button></td>
-                <td>{format(mark.start_ms)}{mark.end_ms > mark.start_ms ? ` – ${format(mark.end_ms)}` : ''}</td></tr>
-            ))}
-          </tbody></table>
-        </details>
-      )}
-      {audioStream && (
-        <div className="detail-timeline-subtitles">
-          <label>音轨波形 <select value={audioStream.stream_index} onChange={(event) => setAudioIndex(Number(event.currentTarget.value))}>
-            {audio.map(({ stream_index, title, language, codec }) => <option key={stream_index} value={stream_index}>
-              {title || language?.toUpperCase() || `轨道 ${stream_index}`} · {codec.toUpperCase()}
-            </option>)}
-          </select></label>
-          {paths ? (
-            <>
-              <div className="detail-timeline-waveform" style={{ '--timeline-position': `${ratio(position, duration)}%` } as CSSProperties} aria-hidden="true">
-                <svg viewBox="0 0 1000 46" preserveAspectRatio="none">
-                  <path className="detail-timeline-waveform-gaps" d={paths.gaps} vectorEffect="non-scaling-stroke" />
-                  <path className="detail-timeline-waveform-peaks" d={paths.peaks} vectorEffect="non-scaling-stroke" />
-                </svg>
-              </div>
-              <p className="detail-timeline-muted">{format(position)} · {bucket ? `峰值 ${Math.round(bucket[0] / 655.35)}% · 均方根 ${Math.round(bucket[1] / 655.35)}%` : '此处无测量数据'}</p>
-            </>
-          ) : analysis.error ? <p className="detail-timeline-muted">无法载入音频波形。 <button type="button" className="detail-timeline-link" onClick={() => void analysis.refetch()}>重试</button></p>
-            : <p className="detail-timeline-muted">{analysisURL && !analysis.data ? '正在载入音频波形…' : '此音轨没有可用的预生成波形。'}</p>}
-        </div>
-      )}
-      {selection ? (
-        <div className="detail-timeline-subtitles">
-          <label>字幕轨道 <select value={selection.stream_index} onChange={(event) => setSubtitleIndex(Number(event.currentTarget.value))}>
-            {tracks.map(({ stream_index, codec }) => {
-              const stream = streams.find((stream) => stream.stream_index === stream_index);
-              return <option key={stream_index} value={stream_index}>{stream?.title || stream?.language?.toUpperCase() || `轨道 ${stream_index}`} · {codec.toUpperCase()}</option>;
-            })}
-          </select></label>
-          {(track ? subtitleQuery.error : analysis.error) ? <p className="detail-timeline-muted">无法载入字幕区间。 <button type="button" className="detail-timeline-link" onClick={() => void (track ? subtitleQuery.refetch() : analysis.refetch())}>重试字幕</button></p>
-            : (track ? !subtitleQuery.data : analysisURL && !analysis.data) ? <p className="detail-timeline-muted">正在载入字幕区间…</p>
-            : !track && !bitmapTrack ? <p className="detail-timeline-muted">此轨道没有可用的预生成位图字幕区间。</p>
-            : !ranges.length ? <p className="detail-timeline-muted">此片段没有字幕区间。</p>
-            : (
-              <>
-                <div className="detail-timeline-subtitle-track" style={{ '--timeline-position': `${ratio(position, duration)}%` } as CSSProperties} aria-hidden="true">
-                  <svg viewBox="0 0 100 12" preserveAspectRatio="none"><path d={rangePath} vectorEffect="non-scaling-stroke" /></svg>
-                </div>
-                <p className="detail-timeline-cue">{near ? `${format(near.startMs)} – ${format(near.endMs)} · ${near.text}`
-                  : nearBitmap ? `${format(nearBitmap[0])} – ${format(nearBitmap[1])} · 位图字幕` : '当前位置没有字幕'}</p>
-              </>
-              )}
-        </div>
-      ) : streams.some(({ kind }) => kind === 'subtitle') && <p className="detail-timeline-muted">此片段没有可用的字幕区间。</p>}
-    </div>
-  );
-}
-
-function Filmstrip({ archive, sourceOffset, duration, cursor, onSelect }: {
-  archive: BifArchive;
-  sourceOffset: number;
-  duration: number;
-  cursor: number;
-  onSelect: (ms: number) => void;
-}) {
+function useBifThumbnails(archive: BifArchive | undefined) {
   const [cache, setCache] = useState<{ archive: BifArchive; thumbnails: BifThumbnailCache }>();
-  const frames = useMemo(() => sampleTimelineFrames(archive, sourceOffset, duration), [archive, sourceOffset, duration]);
   useEffect(() => {
+    if (!archive) return;
     const thumbnails = new BifThumbnailCache(archive, 24);
     setCache({ archive, thumbnails });
     return () => thumbnails.dispose();
   }, [archive]);
-  const thumbnails = cache?.archive === archive ? cache.thumbnails : undefined;
-  if (!frames.length || !thumbnails) return null;
-  const active = findBifFrameAtMs(archive, sourceOffset + Math.min(cursor, duration - 1));
-  const activeTimestamp = active && active.timestampMs >= sourceOffset ? active.timestampMs : frames[0]!.timestampMs;
-  const localFormat = (timestamp: number) => timelineTime(timestamp - sourceOffset, duration);
+  return archive && cache?.archive === archive ? cache.thumbnails : undefined;
+}
+
+export function DetailMediaTimeline({ itemId, versionId, asset, partIndex, fallbackArtworkUrl }: {
+  itemId: number;
+  versionId: number;
+  asset: MediaAsset;
+  partIndex?: number;
+  fallbackArtworkUrl?: string;
+}) {
+  const query = useQuery(
+    ['item', itemId, 'media-timeline', versionId, asset.id, partIndex, asset.media_revision],
+    (signal) =>
+      api.v1('getItemMediaTimeline', {
+        path: { itemId },
+        query: { asset_id: asset.id, version_id: versionId, part_index: partIndex },
+        options: { signal },
+      }),
+    { staleTimeMs: 15_000 },
+  );
+
+  const timeline = query.data;
+  const duration = timeline?.duration_ms || asset.duration_ms || 0;
+  const sourceOffset = timeline?.source_offset_ms ?? 0;
+
+  const [cursor, setCursor] = useState<number>();
+  const streams = asset.streams ?? [];
+  const video = streams.find((stream) => stream.kind === 'video');
+  const audioStreams = streams.filter((stream) => stream.kind === 'audio');
+  const subtitleStreams = streams.filter((stream) => stream.kind === 'subtitle');
+
+  const defaultAudioIndex = (audioStreams.find((s) => s.is_default) ?? audioStreams[0])?.stream_index;
+  const defaultSubtitleIndex = (subtitleStreams.find((s) => s.is_default) ?? subtitleStreams[0])?.stream_index;
+  const [selectedAudioIndex, setSelectedAudioIndex] = useState<number | undefined>(defaultAudioIndex);
+  const [selectedSubtitleIndex, setSelectedSubtitleIndex] = useState<number | undefined>(defaultSubtitleIndex);
+
+  const activeAudioIndex = audioStreams.some((s) => s.stream_index === selectedAudioIndex)
+    ? selectedAudioIndex
+    : defaultAudioIndex;
+  const activeSubtitleIndex = subtitleStreams.some((s) => s.stream_index === selectedSubtitleIndex)
+    ? selectedSubtitleIndex
+    : defaultSubtitleIndex;
+  const selectedAudioStream = audioStreams.find((s) => s.stream_index === activeAudioIndex) ?? audioStreams[0];
+
+  const resumeMs = timeline?.resume_ms;
+  const position = duration > 0 ? Math.max(0, Math.min(duration, cursor ?? resumeMs ?? 0)) : 0;
+  const isAtResume = cursor === undefined && resumeMs !== undefined && resumeMs > 0;
+
+  const framesResult = useTimelineFrames(timeline?.trickplay_url);
+  const archive = framesResult?.archive;
+  const thumbnails = useBifThumbnails(archive);
+  const sampledFrames = useMemo(
+    () => (archive && duration > 0 ? sampleTimelineFrames(archive, sourceOffset, duration, 12) : []),
+    [archive, sourceOffset, duration],
+  );
+  const loadingFrames = Boolean(timeline?.trickplay_url && !framesResult);
+
+  const activeBifUrl = useMemo(() => {
+    if (!archive || !thumbnails || duration <= 0) return undefined;
+    const frame = findBifFrameAtMs(archive, sourceOffset + Math.min(position, Math.max(0, duration - 1)));
+    const timestamp = frame && frame.timestampMs >= sourceOffset ? frame.timestampMs : sampledFrames[0]?.timestampMs;
+    return timestamp !== undefined ? thumbnails.getUrlAtMs(timestamp) ?? undefined : undefined;
+  }, [archive, thumbnails, duration, sourceOffset, position, sampledFrames]);
+
+  const analysisURL = timeline?.analysis_url;
+  const analysis = useQuery(
+    analysisURL && asset.duration_ms > 0 ? ['detail-timeline-analysis', analysisURL, asset.duration_ms] : null,
+    (signal) => fetchTimelineAnalysis(analysisURL!, asset.duration_ms, signal),
+    { staleTimeMs: 120_000 },
+  );
+
+  const resolutionMark = formatResolutionMark(video);
+  const dynamicRangeMark = formatDynamicRangeMark(video);
+  const audioMark = formatAudioMark(selectedAudioStream, asset);
+
+  const hudLeft = video
+    ? [video.codec.toUpperCase(), video.bit_depth ? `${video.bit_depth}-bit` : ''].filter(Boolean).join(' · ')
+    : '暂无编码信息';
+  const hudRight = [
+    asset.container?.toUpperCase(),
+    formatBitrateBps(asset.bitrate_bps),
+    !asset.bitrate_bps && asset.file_size ? formatFileSize(asset.file_size) : '',
+  ].filter(Boolean).join(' · ');
+  const v1Spec = [video?.codec.toUpperCase(), formatBitrateBps(asset.bitrate_bps)].filter(Boolean).join(' · ') || '剧照';
+
+  const lanesRef = useRef<HTMLDivElement>(null);
+  const draggingRef = useRef(false);
+
+  function scrubAtClientX(clientX: number) {
+    const lanes = lanesRef.current;
+    if (!lanes || duration <= 0) return;
+    const rect = lanes.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const fraction = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    setCursor(Math.round(fraction * duration));
+  }
+
+  function handlePointerDown(event: PointerEvent<HTMLDivElement>) {
+    if (duration <= 0 || event.button !== 0) return;
+    draggingRef.current = true;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    scrubAtClientX(event.clientX);
+  }
+
+  function handlePointerMove(event: PointerEvent<HTMLDivElement>) {
+    if (!draggingRef.current) return;
+    scrubAtClientX(event.clientX);
+  }
+
+  function handlePointerEnd(event: PointerEvent<HTMLDivElement>) {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  }
+
+  function handleLanesKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (duration <= 0) return;
+    const step = Math.max(1000, Math.round(duration * 0.02));
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      setCursor(Math.min(duration, position + step));
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      setCursor(Math.max(0, position - step));
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      setCursor(0);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      setCursor(duration);
+    }
+  }
+
+  const playheadPct = ratio(position, duration);
+  const playheadPillAlign = playheadPct < 14 ? 'is-start' : playheadPct > 86 ? 'is-end' : '';
+  const playheadLabel = isAtResume
+    ? `上次看到 ${formatTimestampMs(resumeMs)}`
+    : formatTimestampMs(position);
+
+  const rulerTicks = [
+    { fraction: 0, style: { left: '0%' } as CSSProperties },
+    { fraction: 0.25, style: { left: '25%', transform: 'translateX(-50%)' } as CSSProperties },
+    { fraction: 0.5, style: { left: '50%', transform: 'translateX(-50%)' } as CSSProperties },
+    { fraction: 0.75, style: { left: '75%', transform: 'translateX(-50%)' } as CSSProperties },
+    { fraction: 1, style: { right: '0%' } as CSSProperties },
+  ];
+
+  const viewfinderSrc = activeBifUrl || (fallbackArtworkUrl ? api.resolveMediaUrl(fallbackArtworkUrl) : '');
+  const chapters = timeline?.markers ?? [];
 
   return (
     <>
-      <div className="detail-timeline-preview">
-        <img src={thumbnails.getUrlAtMs(activeTimestamp) ?? undefined} alt={`画面预览 ${localFormat(activeTimestamp)}`} />
+      <div className="detail-media-top">
+        <div className="detail-viewfinder">
+          {viewfinderSrc && <img className="detail-viewfinder-art" src={viewfinderSrc} alt="" />}
+          <span className="detail-viewfinder-shade" aria-hidden="true" />
+          <i className="viewfinder-corner top-left" aria-hidden="true" />
+          <i className="viewfinder-corner top-right" aria-hidden="true" />
+          <i className="viewfinder-corner bottom-left" aria-hidden="true" />
+          <i className="viewfinder-corner bottom-right" aria-hidden="true" />
+          <span className="viewfinder-cross" aria-hidden="true" />
+          <div className="detail-hud top">
+            <span><i aria-hidden="true" />原画</span>
+            <span>TC {formatTimecodeHMS(position)}</span>
+          </div>
+          <div className="detail-hud bottom">
+            <span>{hudLeft}</span>
+            <span>{hudRight}</span>
+          </div>
+        </div>
+
+        <div className="detail-format-marks">
+          {video && (
+            <div>
+              <div className="detail-format-title">{resolutionMark.title}</div>
+              {resolutionMark.spec && <div className="detail-format-spec">{resolutionMark.spec}</div>}
+            </div>
+          )}
+          {video && (
+            <div>
+              <div className="detail-format-title">{dynamicRangeMark.title}</div>
+              {dynamicRangeMark.spec && <div className="detail-format-spec">{dynamicRangeMark.spec}</div>}
+            </div>
+          )}
+          {audioMark && (
+            <div>
+              <div className="detail-format-title">{audioMark.title}</div>
+              {audioMark.spec && <div className="detail-format-spec">{audioMark.spec}</div>}
+            </div>
+          )}
+          {!video && !audioMark && <p className="detail-empty-inline">暂无媒体规格</p>}
+        </div>
       </div>
-      <div className="detail-timeline-filmstrip" aria-label="缩略图预览">
-        {frames.map(({ index, timestampMs }) => (
-          <button type="button" key={index} aria-label={`预览 ${localFormat(timestampMs)}`} onClick={() => onSelect(timestampMs - sourceOffset)}>
-            <img src={thumbnails.getUrlAtMs(timestampMs) ?? undefined} alt="" />
-            <span>{localFormat(timestampMs)}</span>
-          </button>
-        ))}
-      </div>
+
+      {query.error ? (
+        <div className="detail-timeline detail-media-timeline detail-timeline-status" role="status">
+          <span>无法载入时间轴。</span>
+          <button className="btn btn--ghost" type="button" onClick={() => void query.refetch()}>重试</button>
+        </div>
+      ) : (
+        <div className="detail-timeline detail-media-timeline" aria-label="媒体时间轴">
+          <div className="detail-track-labels">
+            <div className="detail-track-ruler-spacer" aria-hidden="true" />
+            <div className="detail-track-label video">
+              <div><code>V1</code><strong>视频</strong></div>
+              <small>{v1Spec}</small>
+            </div>
+            {audioStreams.map((stream, index) => {
+              const selected = stream.stream_index === activeAudioIndex;
+              const ch = formatAudioChannels(stream.channels, stream.channel_layout);
+              return (
+                <button key={stream.stream_index} type="button"
+                  className={`detail-track-label audio${selected ? ' is-selected' : ''}`}
+                  aria-pressed={selected}
+                  onClick={() => setSelectedAudioIndex(stream.stream_index)}>
+                  <div><code>A{index + 1}</code><strong>{formatStreamPrimaryLabel(stream, 'audio')}</strong></div>
+                  <small>{[stream.codec.toUpperCase(), ch].filter(Boolean).join(' ')}</small>
+                </button>
+              );
+            })}
+            {subtitleStreams.map((stream, index) => {
+              const selected = stream.stream_index === activeSubtitleIndex;
+              return (
+                <button key={stream.stream_index} type="button"
+                  className={`detail-track-label subtitle${selected ? ' is-selected' : ''}`}
+                  aria-pressed={selected}
+                  onClick={() => setSelectedSubtitleIndex(stream.stream_index)}>
+                  <code>S{index + 1}</code>
+                  <strong>{formatStreamPrimaryLabel(stream, 'subtitle')}</strong>
+                  <small>{stream.codec.toUpperCase()}</small>
+                </button>
+              );
+            })}
+          </div>
+
+          <div
+            ref={lanesRef}
+            className={`detail-track-lanes${duration > 0 ? ' is-scrubbable' : ''}`}
+            role="slider"
+            tabIndex={duration > 0 ? 0 : -1}
+            aria-label="拖动浏览媒体时间轴"
+            aria-valuemin={0}
+            aria-valuemax={duration}
+            aria-valuenow={Math.round(position)}
+            aria-valuetext={formatTimecodeHMS(position)}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerEnd}
+            onPointerCancel={handlePointerEnd}
+            onKeyDown={handleLanesKeyDown}
+          >
+            <div className="detail-time-ruler" aria-hidden="true">
+              {rulerTicks.map(({ fraction, style }) => (
+                <span key={fraction} style={style}>
+                  {duration > 0 ? formatTimecodeHMS(duration * fraction) : '00:00:00'}
+                </span>
+              ))}
+            </div>
+
+            <div className="detail-filmstrip" title={sampledFrames.length > 0 ? '影片预览时间轴' : '暂无时间轴缩略图'}>
+              {sampledFrames.length > 0 && thumbnails ? (
+                sampledFrames.map(({ index, timestampMs }) => (
+                  <span key={index} className="detail-filmstrip-frame">
+                    <img src={thumbnails.getUrlAtMs(timestampMs) ?? undefined} alt="" draggable={false} />
+                  </span>
+                ))
+              ) : (
+                <>
+                  {fallbackArtworkUrl && (
+                    <img className="detail-filmstrip-fallback" src={api.resolveMediaUrl(fallbackArtworkUrl)} alt="" draggable={false} />
+                  )}
+                  <span className="detail-filmstrip-empty-note">
+                    {query.isLoading || loadingFrames ? '正在载入缩略图…' : '暂无时间轴缩略图'}
+                  </span>
+                </>
+              )}
+              {duration > 0 && chapters.map((mark, index) => (
+                <i key={index} className="detail-chapter-mark" style={{ left: `${ratio(mark.start_ms, duration)}%` }} />
+              ))}
+            </div>
+
+            {audioStreams.map((stream) => (
+              <AudioTrackLane
+                key={stream.stream_index}
+                stream={stream}
+                selected={stream.stream_index === activeAudioIndex}
+                buckets={analysis.data?.audio.find((row) => row.stream_index === stream.stream_index)?.buckets}
+                sourceDuration={asset.duration_ms}
+                sourceOffset={sourceOffset}
+                duration={duration}
+              />
+            ))}
+
+            {subtitleStreams.map((stream) => (
+              <SubtitleTrackLane
+                key={stream.stream_index}
+                stream={stream}
+                selected={stream.stream_index === activeSubtitleIndex}
+                textTrack={timeline?.subtitles.find((row) => row.stream_index === stream.stream_index)}
+                bitmapIntervals={analysis.data?.bitmap.find((row) => row.stream_index === stream.stream_index)?.intervals}
+                sourceOffset={sourceOffset}
+                duration={duration}
+              />
+            ))}
+
+            {duration > 0 && (
+              <div className="detail-playhead" style={{ left: `${playheadPct}%` }} aria-hidden="true">
+                <span className={playheadPillAlign}>{playheadLabel}</span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </>
   );
 }
+
+function AudioTrackLane({ stream, selected, buckets, sourceDuration, sourceOffset, duration }: {
+  stream: MediaStream;
+  selected: boolean;
+  buckets?: (readonly [number, number] | null)[];
+  sourceDuration: number;
+  sourceOffset: number;
+  duration: number;
+}) {
+  const paths = useMemo(
+    () => (buckets && sourceDuration > 0 && duration > 0 ? waveformPaths(buckets as ([number, number] | null)[], sourceDuration, sourceOffset, duration) : undefined),
+    [buckets, sourceDuration, sourceOffset, duration],
+  );
+  return (
+    <div className={`detail-audio-lane${selected ? ' is-selected' : ''}${paths ? ' has-waveform' : ''}`}
+      data-stream-index={stream.stream_index} aria-hidden="true">
+      {paths ? (
+        <svg className="detail-waveform-svg" viewBox="0 0 1000 46" preserveAspectRatio="none">
+          <path className="detail-waveform-gaps" d={paths.gaps} vectorEffect="non-scaling-stroke" />
+          <path className="detail-waveform-peaks" d={paths.peaks} vectorEffect="non-scaling-stroke" />
+        </svg>
+      ) : (
+        <span className="detail-lane-baseline" />
+      )}
+    </div>
+  );
+}
+
+function SubtitleTrackLane({ stream, selected, textTrack, bitmapIntervals, sourceOffset, duration }: {
+  stream: MediaStream;
+  selected: boolean;
+  textTrack?: MediaTimelineSubtitle;
+  bitmapIntervals?: TimelineInterval[];
+  sourceOffset: number;
+  duration: number;
+}) {
+  const subtitleQuery = useQuery(
+    textTrack ? (['detail-timeline-subtitle', textTrack.url] as const) : null,
+    (signal) => fetchTimelineCues(textTrack!.url, textTrack!.codec, signal),
+    { staleTimeMs: 120_000 },
+  );
+
+  const cuePath = useMemo(() => {
+    if (duration <= 0) return '';
+    let intervals: TimelineInterval[] = [];
+    if (textTrack && subtitleQuery.data) {
+      intervals = clipTimelineCues(subtitleQuery.data, sourceOffset, duration).map(({ startMs, endMs }) => [startMs, endMs]);
+    } else if (bitmapIntervals) {
+      intervals = bitmapIntervals.flatMap(([startMs, endMs]): TimelineInterval[] => {
+        const start = Math.max(0, startMs - sourceOffset);
+        const end = Math.min(duration, endMs - sourceOffset);
+        return end > start ? [[start, end]] : [];
+      });
+    }
+    return intervals
+      .map(([start, end]) => {
+        const x1 = (ratio(start, duration) * 10).toFixed(2);
+        const x2 = Math.max(Number(x1) + 1.2, ratio(end, duration) * 10).toFixed(2);
+        return `M${x1},12H${x2}`;
+      })
+      .join('');
+  }, [textTrack, subtitleQuery.data, bitmapIntervals, sourceOffset, duration]);
+
+  return (
+    <div className={`detail-subtitle-lane${selected ? ' is-selected' : ''}`}
+      data-stream-index={stream.stream_index} aria-hidden="true">
+      {cuePath ? (
+        <svg className="detail-cue-svg" viewBox="0 0 1000 24" preserveAspectRatio="none">
+          <path d={cuePath} />
+        </svg>
+      ) : (
+        <span className="detail-lane-baseline" />
+      )}
+    </div>
+  );
+}
+
+export type { MediaTimelineResponse };
+export { timelineTime };

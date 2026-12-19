@@ -100,17 +100,17 @@ export const PlayerStatsOverlay = memo(function PlayerStatsOverlay({
     <aside
       className="player-stats-card"
       data-testid="player-stats-overlay"
-      aria-label="Playback technical info"
+      aria-label="播放信息"
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <div className="player-stats-card__header">
-        <strong>Playback Info</strong>
+      <div className="player-panel-heading player-stats-card__header">
+        <span>播放信息</span>
         <button
           type="button"
-          className="btn btn--ghost btn--icon player-stats-card__close"
-          aria-label="Close playback info"
-          title="Close (I)"
+          className="player-icon"
+          aria-label="关闭播放信息"
+          title="关闭（I）"
           onClick={(e) => {
             blurOnPointerClick(e);
             onClose();
@@ -120,13 +120,13 @@ export const PlayerStatsOverlay = memo(function PlayerStatsOverlay({
         </button>
       </div>
       <dl className="player-stats-card__grid">
-        <dt>Delivery</dt>
+        <dt>传输</dt>
         <dd>{stats.tierLabel} · {stats.engineLabel}</dd>
-        <dt>Video</dt>
+        <dt>视频</dt>
         <dd>{stats.resolutionLabel} · {stats.videoCodecLabel}</dd>
         {hwReport && hwReport.status !== 'unknown' && (
           <>
-            <dt>Decode</dt>
+            <dt>解码</dt>
             <dd
               data-testid="stats-hw-decode"
               className={
@@ -141,19 +141,19 @@ export const PlayerStatsOverlay = memo(function PlayerStatsOverlay({
             </dd>
           </>
         )}
-        <dt>Audio</dt>
+        <dt>音频</dt>
         <dd className={stats.wasmAudioActive ? 'player-stats-card__accent' : undefined}>
           {stats.audioLabel}
         </dd>
-        <dt>Subtitles</dt>
+        <dt>字幕</dt>
         <dd>{stats.subtitleLabel}</dd>
-        <dt>Bitrate</dt>
+        <dt>码率</dt>
         <dd>{stats.bitrateLabel} · {stats.playbackRateLabel}</dd>
-        <dt>Download</dt>
+        <dt>下载</dt>
         <dd>{meter.label()}</dd>
-        <dt>Buffer</dt>
+        <dt>缓冲</dt>
         <dd>{stats.bufferAheadLabel}</dd>
-        <dt>Frames</dt>
+        <dt>帧率</dt>
         <dd>{stats.framesLabel}</dd>
       </dl>
     </aside>

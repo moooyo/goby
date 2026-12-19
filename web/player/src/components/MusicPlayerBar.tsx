@@ -122,7 +122,7 @@ export function MusicPlayerBar({
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
-          onNotify(err instanceof Error ? err.message : 'Unable to play audio track.');
+          onNotify(err instanceof Error ? err.message : '无法播放音频曲目。');
         }
       });
 
@@ -139,7 +139,7 @@ export function MusicPlayerBar({
     try {
       url = api.resolveMediaUrl(session.stream_url);
     } catch {
-      onNotify('Invalid audio stream URL.');
+      onNotify('无效的音频流地址。');
       return;
     }
     el.src = url;
@@ -235,7 +235,7 @@ export function MusicPlayerBar({
           latestPosMsRef.current = secondsToMs(event.currentTarget.currentTime);
           if (!session.duration_ms || latestPosMsRef.current + Math.min(500, session.duration_ms * 0.02) < session.duration_ms) {
             reportCurrentStop('error');
-            onNotify('Audio ended before the expected end of this track.');
+            onNotify('音频在预期结束前提前中断。');
             return;
           }
           reportCurrentStop('completed');
@@ -244,14 +244,24 @@ export function MusicPlayerBar({
       />
 
       {track && !suspended && (
-        <aside className="music-bar" aria-label="Music player">
+        <aside className="music-bar" aria-label="音乐播放器">
           {showDrawer && (
-        <div className="music-queue-drawer" role="region" aria-label="Playback queue">
+        <div className="music-queue-drawer" role="region" aria-label="播放队列">
           <div className="music-queue-drawer__header">
-            <strong>Queue ({queue.items.length})</strong>
-            <button type="button" className="btn btn--ghost" onClick={onClearQueue}>
-              Clear
-            </button>
+            <strong>播放队列（{queue.items.length}）</strong>
+            <div className="music-queue-drawer__actions">
+              <button type="button" className="btn btn--ghost" onClick={onClearQueue}>
+                清空
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost btn--icon"
+                aria-label="关闭队列"
+                onClick={() => setShowDrawer(false)}
+              >
+                <Icon name="close" size={14} />
+              </button>
+            </div>
           </div>
           <ul className="music-queue-drawer__list">
             {queue.items.map((item, idx) => (
@@ -275,7 +285,7 @@ export function MusicPlayerBar({
                 <button
                   type="button"
                   className="btn btn--ghost btn--icon"
-                  aria-label={`Remove ${item.title} from queue`}
+                  aria-label={`从队列移除 ${item.title}`}
                   onClick={() => onChangeQueue((q) => removeFromQueue(q, idx))}
                 >
                   <Icon name="trash" size={14} />
@@ -303,7 +313,7 @@ export function MusicPlayerBar({
           <span className="music-bar__meta">
             <strong>{track.title}</strong>
             <small>
-              Track {queue.currentIndex + 1} of {queue.items.length}
+              第 {queue.currentIndex + 1} / {queue.items.length} 首
             </small>
           </span>
         </button>
@@ -316,12 +326,12 @@ export function MusicPlayerBar({
               aria-pressed={queue.shuffle}
               onClick={() => onChangeQueue((q) => ({ ...q, shuffle: !q.shuffle }))}
             >
-              Shuffle
+              随机播放
             </button>
             <button
               type="button"
               className="btn btn--ghost btn--icon"
-              aria-label="Previous track"
+              aria-label="上一首"
               onClick={handlePrev}
             >
               <Icon name="back" size={16} />
@@ -329,7 +339,7 @@ export function MusicPlayerBar({
             <button
               type="button"
               className="btn btn--primary btn--icon"
-              aria-label={paused ? 'Play audio' : 'Pause audio'}
+              aria-label={paused ? '播放' : '暂停'}
               onClick={togglePlay}
             >
               <Icon name={paused ? 'play' : 'pause'} size={16} />
@@ -337,7 +347,7 @@ export function MusicPlayerBar({
             <button
               type="button"
               className="btn btn--ghost btn--icon"
-              aria-label="Next track"
+              aria-label="下一首"
               onClick={() => handleNext(true)}
             >
               <Icon name="skipForward" size={16} />
@@ -347,7 +357,7 @@ export function MusicPlayerBar({
               className={`btn btn--ghost music-bar__pill ${queue.repeat !== 'off' ? 'is-active' : ''}`}
               onClick={() => onChangeQueue((q) => ({ ...q, repeat: cycleRepeatMode(q.repeat) }))}
             >
-              {queue.repeat === 'one' ? 'Repeat 1' : queue.repeat === 'all' ? 'Repeat All' : 'Repeat Off'}
+              {queue.repeat === 'one' ? '单曲循环' : queue.repeat === 'all' ? '列表循环' : '不循环'}
             </button>
           </div>
 
@@ -355,7 +365,7 @@ export function MusicPlayerBar({
             <span>{formatTimestampMs(positionMs)}</span>
             <input
               type="range"
-              aria-label="Audio progress"
+              aria-label="播放进度"
               min={0}
               max={totalMs}
               step={500}
@@ -377,7 +387,7 @@ export function MusicPlayerBar({
           <button
             type="button"
             className="btn btn--ghost btn--icon"
-            aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+            aria-label={muted ? '取消静音' : '静音'}
             onClick={() => {
               const next = !muted;
               setMuted(next);
@@ -390,7 +400,7 @@ export function MusicPlayerBar({
           <input
             type="range"
             className="music-bar__volume"
-            aria-label="Audio volume"
+            aria-label="音量"
             min={0}
             max={1}
             step={0.05}
@@ -411,21 +421,22 @@ export function MusicPlayerBar({
             type="button"
             className={`btn btn--ghost music-bar__pill ${showDrawer ? 'is-active' : ''}`}
             aria-expanded={showDrawer}
+            aria-label={showDrawer ? '关闭队列' : `播放队列（${queue.items.length}）`}
             onClick={() => setShowDrawer((v) => !v)}
           >
-            Queue ({queue.items.length})
+            播放队列（{queue.items.length}）
           </button>
           <button
             type="button"
-            className="btn btn--ghost"
-            aria-label="Close music player"
+            className="btn btn--ghost btn--icon"
+            aria-label="关闭音乐播放器"
             onClick={() => {
               reportCurrentStop();
               setShowDrawer(false);
               onClearQueue();
             }}
           >
-            ×
+            <Icon name="close" size={16} />
           </button>
         </div>
       </div>

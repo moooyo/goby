@@ -126,7 +126,11 @@ test('keeps the previous favorite state on failure and updates it only after suc
   allowFavorite();
   await favorite.click();
   await expect(dialog.getByRole('button', { name: '取消收藏', exact: true })).toHaveAttribute('aria-pressed', 'true');
-  await expect(trigger(page).locator('.badge--favorite')).toHaveCount(1);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole('button', { name: other.title, exact: true }).hover();
+  await trigger(page).hover();
+  await expect(preview(page).getByRole('button', { name: '取消收藏', exact: true })).toHaveAttribute('aria-pressed', 'true');
 });
 
 test('does not open from touch or at a narrow viewport', async ({ page }) => {

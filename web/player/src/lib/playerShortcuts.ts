@@ -70,8 +70,13 @@ export function resolveModalShortcutAction(params: {
   readonly showShortcuts: boolean;
   readonly showMobileSheet: boolean;
   readonly showEpisodes?: boolean;
+  readonly hasOpenPanel?: boolean;
+  readonly isDanmakuPanel?: boolean;
 }): ModalShortcutAction {
-  if (!params.showShortcuts && !params.showMobileSheet && !params.showEpisodes) {
+  const hasModal = Boolean(
+    params.showShortcuts || params.showMobileSheet || params.showEpisodes || params.hasOpenPanel,
+  );
+  if (!hasModal) {
     return 'passthrough';
   }
   if (params.key === 'Escape') {
@@ -81,6 +86,9 @@ export function resolveModalShortcutAction(params: {
     return 'toggle_shortcuts';
   }
   if ((params.key === 'e' || params.key === 'E') && params.showEpisodes) {
+    return 'close_modal';
+  }
+  if ((params.key === 'd' || params.key === 'D') && params.isDanmakuPanel) {
     return 'close_modal';
   }
   return 'block';
@@ -107,24 +115,25 @@ export interface ShortcutLegendEntry {
 }
 
 export const PLAYER_SHORTCUT_LEGEND: readonly ShortcutLegendEntry[] = [
-  { keys: ['Space', 'K'], description: 'Play / Pause' },
-  { keys: ['←', 'J'], description: 'Rewind 10 seconds' },
-  { keys: ['→', 'L'], description: 'Forward 10 seconds' },
-  { keys: ['↑', '↓'], description: 'Volume ±5%' },
-  { keys: ['0–9'], description: 'Jump to 0%–90%' },
-  { keys: [',', '.'], description: 'Previous / Next frame (paused)' },
-  { keys: ['<', '>'], description: 'Playback speed down / up' },
-  { keys: ['M'], description: 'Mute / Unmute' },
-  { keys: ['A'], description: 'Toggle Night Audio (dialogue boost)' },
-  { keys: ['C'], description: 'Cycle subtitle track' },
-  { keys: ['[', ']'], description: 'Subtitle sync ±100ms' },
-  { keys: ['S'], description: 'Skip active Intro / Credits' },
-  { keys: ['N'], description: 'Play next episode' },
-  { keys: ['E'], description: 'Toggle episode drawer' },
-  { keys: ['P'], description: 'Picture-in-Picture' },
-  { keys: ['F'], description: 'Toggle fullscreen' },
-  { keys: ['Z'], description: 'Cycle video zoom (Fit / Fill / Stretch)' },
-  { keys: ['I'], description: 'Toggle playback technical info' },
-  { keys: ['?'], description: 'Toggle shortcuts help' },
-  { keys: ['Esc'], description: 'Close overlay or exit player' },
+  { keys: ['空格', 'K'], description: '播放 / 暂停' },
+  { keys: ['←', 'J'], description: '后退 10 秒' },
+  { keys: ['→', 'L'], description: '快进 10 秒' },
+  { keys: ['↑', '↓'], description: '音量 ±5%' },
+  { keys: ['0–9'], description: '跳至 0%–90%' },
+  { keys: [',', '.'], description: '上一帧 / 下一帧（暂停时）' },
+  { keys: ['<', '>'], description: '减速 / 加速播放' },
+  { keys: ['M'], description: '静音 / 取消静音' },
+  { keys: ['A'], description: '切换夜间音效（对白增强）' },
+  { keys: ['C'], description: '切换字幕轨' },
+  { keys: ['[', ']'], description: '字幕同步 ±100ms' },
+  { keys: ['D'], description: '开启 / 切换弹幕' },
+  { keys: ['S'], description: '跳过片头 / 片尾' },
+  { keys: ['N'], description: '播放下一集' },
+  { keys: ['E'], description: '打开 / 关闭选集' },
+  { keys: ['P'], description: '画中画' },
+  { keys: ['F'], description: '切换全屏' },
+  { keys: ['Z'], description: '切换画面比例（适应 / 铺满 / 拉伸）' },
+  { keys: ['I'], description: '显示 / 隐藏播放信息' },
+  { keys: ['?'], description: '显示 / 隐藏快捷键' },
+  { keys: ['Esc'], description: '关闭浮层或退出播放' },
 ];

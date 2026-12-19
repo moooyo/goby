@@ -131,4 +131,37 @@ test('resolveModalShortcutAction blocks all playback shortcuts while shortcuts o
       `Expected key "${key}" to be blocked while episode drawer is open`,
     );
   }
+
+  // Any glass player panel (subtitles, danmaku, audio, speed, quality, more): Escape closes, playback keys blocked.
+  assert.equal(
+    resolveModalShortcutAction({
+      key: 'Escape',
+      showShortcuts: false,
+      showMobileSheet: false,
+      hasOpenPanel: true,
+    }),
+    'close_modal',
+  );
+  assert.equal(
+    resolveModalShortcutAction({
+      key: 'd',
+      showShortcuts: false,
+      showMobileSheet: false,
+      hasOpenPanel: true,
+      isDanmakuPanel: true,
+    }),
+    'close_modal',
+  );
+  for (const key of [' ', 'k', 'j', 'l', 'n', 'f', 'm', 'c', 's', '0', 'ArrowLeft']) {
+    assert.equal(
+      resolveModalShortcutAction({
+        key,
+        showShortcuts: false,
+        showMobileSheet: false,
+        hasOpenPanel: true,
+      }),
+      'block',
+      `Expected key "${key}" to be blocked while a player panel is open`,
+    );
+  }
 });

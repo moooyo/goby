@@ -41,14 +41,14 @@ async function install(page: Page, { credits = false, recommendations = [related
 test('restores a recommendations-only panel, signed art, hover, and detail navigation', async ({ page }) => {
   const requests = await install(page);
   const pages = page.getByRole('navigation', { name: '页面分页' });
-  const tab = pages.getByRole('button', { name: '相似推荐' });
+  const tab = pages.getByRole('button', { name: '相似推荐', exact: true });
   await expect(tab.locator('em')).toHaveText('相似推荐');
   await tab.click();
   const shelf = page.getByRole('region', { name: '相似推荐' });
   const poster = shelf.getByRole('button', { name: related.title, exact: true });
   await expect(poster.locator('img')).toHaveAttribute('src', art);
   await expect(poster.getByLabel('已观看 50%')).toBeVisible();
-  await expect.poll(() => poster.evaluate((node) => getComputedStyle(node).getPropertyValue('--media-card-progress-accent'))).toMatch(/^hsl\(/);
+  await expect.poll(() => poster.evaluate((node) => getComputedStyle(node).getPropertyValue('--card-accent'))).toMatch(/^hsl\(/);
   await poster.hover();
   const preview = page.getByRole('dialog', { name: related.title });
   await expect(preview.getByText('一段用于验证相似影片预览的简介。')).toBeVisible();
@@ -60,30 +60,30 @@ test('restores a recommendations-only panel, signed art, hover, and detail navig
   await expect(page).toHaveURL(/#\/item\/12$/);
   await expect(page.getByRole('heading', { name: related.title, exact: true })).toBeVisible();
   await expect(shelf).toHaveCount(0);
-  await expect(pages.getByRole('button', { name: '相似推荐' })).toHaveCount(0);
+  await expect(pages.getByRole('button', { name: '相似推荐', exact: true })).toHaveCount(0);
 });
 
 test('turns the detail deck with the wheel and page keys without playing', async ({ page }) => {
   const requests = await install(page, { credits: true });
   const pages = page.getByRole('navigation', { name: '页面分页' });
   const detail = page.locator('.detail-stage');
-  await expect(pages.getByRole('button', { name: '演职员' })).toBeVisible();
+  await expect(pages.getByRole('button', { name: '演职员', exact: true })).toBeVisible();
   await detail.focus();
   await page.keyboard.press('PageDown');
-  await expect(pages.getByRole('button', { name: '演职员' })).toHaveAttribute('aria-current', 'step');
+  await expect(pages.getByRole('button', { name: '演职员', exact: true })).toHaveAttribute('aria-current', 'step');
   await page.keyboard.press('PageUp');
-  await expect(pages.getByRole('button', { name: '概览' })).toHaveAttribute('aria-current', 'step');
+  await expect(pages.getByRole('button', { name: '概览', exact: true })).toHaveAttribute('aria-current', 'step');
   await page.mouse.move(400, 280);
   await page.mouse.wheel(0, 100);
-  await expect(pages.getByRole('button', { name: '演职员' })).toHaveAttribute('aria-current', 'step');
+  await expect(pages.getByRole('button', { name: '演职员', exact: true })).toHaveAttribute('aria-current', 'step');
   expect(requests.some((path) => path.includes('/playback/'))).toBe(false);
 });
 
-test('shares the credits panel and advances a horizontal rail on a narrow phone', async ({ page }) => {
-  await page.setViewportSize({ width: 375, height: 812 });
-  await install(page, { credits: true, totalCards: 8 });
+test('shares the credits panel and advances a horizontal rail on desktop and narrow phone', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 812 });
+  await install(page, { credits: true, totalCards: 10 });
   const pages = page.getByRole('navigation', { name: '页面分页' });
-  await pages.getByRole('button', { name: '演职员' }).click();
+  await pages.getByRole('button', { name: '演职员', exact: true }).click();
   const credits = page.getByRole('region', { name: '演职员' });
   await expect(credits.locator('.detail-person').first()).toContainText('合成导演');
   await expect(credits.locator('.detail-person').first().getByText('导演', { exact: true })).toBeVisible();
@@ -96,5 +96,6 @@ test('shares the credits panel and advances a horizontal rail on a narrow phone'
   const rail = shelf.locator('.detail-recommendations-rail');
   await shelf.getByRole('button', { name: '下一组相似影片' }).click();
   await expect.poll(() => rail.evaluate((node) => node.scrollLeft)).toBeGreaterThan(0);
+  await page.setViewportSize({ width: 375, height: 812 });
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
 });

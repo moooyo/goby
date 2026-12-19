@@ -5,7 +5,6 @@ import {
   type Dispatch,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
-  type RefObject,
   type SetStateAction,
 } from 'react';
 import type { ItemSummary, PlaybackMarker } from '../../lib/api.ts';
@@ -24,11 +23,10 @@ import {
 } from '../../lib/videoFit.ts';
 import type { IconName } from '../../components/Icons';
 import type { PlayerController } from './playerStore.ts';
-import { DOUBLE_CLICK_DELAY_MS, DOUBLE_TAP_WINDOW_MS } from './types.ts';
+import { DOUBLE_CLICK_DELAY_MS, DOUBLE_TAP_WINDOW_MS, type PlayerPanelId } from './types.ts';
 
 export interface UsePlayerInputOptions {
   controller: PlayerController;
-  subTuneAnchorRef: RefObject<HTMLDivElement | null>;
   showShortcuts: boolean;
   setShowShortcuts: Dispatch<SetStateAction<boolean>>;
   showStats: boolean;
@@ -36,10 +34,10 @@ export interface UsePlayerInputOptions {
   showEpisodes: boolean;
   setShowEpisodes: Dispatch<SetStateAction<boolean>>;
   hasEpisodes: boolean;
-  showSubTune: boolean;
-  setShowSubTune: Dispatch<SetStateAction<boolean>>;
-  showMobileSheet: boolean;
-  setShowMobileSheet: Dispatch<SetStateAction<boolean>>;
+  activePanel: PlayerPanelId;
+  setActivePanel: Dispatch<SetStateAction<PlayerPanelId>>;
+  canUseDanmaku: boolean;
+  onToggleDanmakuShortcut: () => void;
   effectiveDurationMs: number;
   pipSupported: boolean;
   activeMarker: PlaybackMarker | undefined;
@@ -49,7 +47,7 @@ export interface UsePlayerInputOptions {
   handleExit: () => void;
   wakeChrome: () => void;
   toggleChromeIdleOnTap: () => void;
-  flashHud: (label: string, icon?: IconName) => void;
+  flashHud: (label: string, icon?: IconName, position?: 'center' | 'left' | 'right') => void;
   togglePlayPause: (showHud?: boolean) => void;
   seekByMs: (deltaMs: number, showHud?: boolean) => void;
   seekToMs: (targetMs: number) => void;
@@ -69,7 +67,6 @@ export interface UsePlayerInputOptions {
 
 export function usePlayerInput({
   controller,
-  subTuneAnchorRef,
   showShortcuts,
   setShowShortcuts,
   showStats,
@@ -77,10 +74,10 @@ export function usePlayerInput({
   showEpisodes,
   setShowEpisodes,
   hasEpisodes,
-  showSubTune,
-  setShowSubTune,
-  showMobileSheet,
-  setShowMobileSheet,
+  activePanel,
+  setActivePanel,
+  canUseDanmaku,
+  onToggleDanmakuShortcut,
   effectiveDurationMs,
   pipSupported,
   activeMarker,
@@ -164,15 +161,17 @@ export function usePlayerInput({
       const modalAction = resolveModalShortcutAction({
         key: event.key,
         showShortcuts,
-        showMobileSheet,
+        showMobileSheet: activePanel === 'more',
         showEpisodes,
+        hasOpenPanel: activePanel !== null,
+        isDanmakuPanel: activePanel === 'danmaku',
       });
       if (modalAction === 'close_modal') {
         event.preventDefault();
         if (showShortcuts) {
           setShowShortcuts(false);
-        } else if (showMobileSheet) {
-          setShowMobileSheet(false);
+        } else if (activePanel !== null) {
+          setActivePanel(null);
         } else if (showEpisodes) {
           setShowEpisodes(false);
         }
@@ -189,14 +188,6 @@ export function usePlayerInput({
 
       if (event.key === 'Escape') {
         event.preventDefault();
-        if (showSubTune) {
-          setShowSubTune(false);
-          return;
-        }
-        if (showEpisodes) {
-          setShowEpisodes(false);
-          return;
-        }
         if (showStats) {
           setShowStats(false);
           return;
@@ -225,13 +216,13 @@ export function usePlayerInput({
         case '[': {
           event.preventDefault();
           const next = controller.adjustSubtitleOffsetMs(-100);
-          flashHud(`Subtitles ${formatSubtitleOffsetMs(next)}`, 'subtitles');
+          flashHud(`字幕 ${formatSubtitleOffsetMs(next)}`, 'subtitles');
           break;
         }
         case ']': {
           event.preventDefault();
           const next = controller.adjustSubtitleOffsetMs(100);
-          flashHud(`Subtitles ${formatSubtitleOffsetMs(next)}`, 'subtitles');
+          flashHud(`字幕 ${formatSubtitleOffsetMs(next)}`, 'subtitles');
           break;
         }
         case 'ArrowLeft':
@@ -281,6 +272,13 @@ export function usePlayerInput({
           event.preventDefault();
           cycleSubtitles();
           break;
+        case 'd':
+        case 'D':
+          if (canUseDanmaku) {
+            event.preventDefault();
+            onToggleDanmakuShortcut();
+          }
+          break;
         case 'f':
         case 'F':
           event.preventDefault();
@@ -297,14 +295,14 @@ export function usePlayerInput({
           if (isVideoPaused()) {
             event.preventDefault();
             seekByMs(-42, false);
-            flashHud('Frame -1', 'restart');
+            flashHud('上一帧', 'restart');
           }
           break;
         case '.':
           if (isVideoPaused()) {
             event.preventDefault();
             seekByMs(42, false);
-            flashHud('Frame +1', 'skipForward');
+            flashHud('下一帧', 'skipForward');
           }
           break;
         case 's':
@@ -355,10 +353,10 @@ export function usePlayerInput({
     showEpisodes,
     setShowEpisodes,
     hasEpisodes,
-    showSubTune,
-    setShowSubTune,
-    showMobileSheet,
-    setShowMobileSheet,
+    activePanel,
+    setActivePanel,
+    canUseDanmaku,
+    onToggleDanmakuShortcut,
     handleExit,
     wakeChrome,
     effectiveDurationMs,
@@ -384,26 +382,10 @@ export function usePlayerInput({
     handlePlayNextEpisode,
   ]);
 
-  // Close the Subtitle Sync popover when clicking elsewhere in the topbar or control bar
-  // (while keeping it open when clicking the video viewport so users can pause/resume while syncing).
-  useEffect(() => {
-    if (!showSubTune) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (!target) return;
-      if (subTuneAnchorRef.current?.contains(target)) return;
-      if (target.closest('.player-topbar, .player-controls')) {
-        setShowSubTune(false);
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, [showSubTune, subTuneAnchorRef, setShowSubTune]);
-
   const handleVideoPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLVideoElement>) => {
       lastPointerTypeRef.current = event.pointerType || 'mouse';
-      if (event.button !== 0 || showShortcuts || showMobileSheet) return;
+      if (event.button !== 0 || showShortcuts || activePanel !== null) return;
       if (isVideoPaused()) return;
 
       endLongPressBoost();
@@ -416,7 +398,7 @@ export function usePlayerInput({
         onTemporarySpeedChange(resolveLongPressBoostRate(controller.getSnapshot().playbackRate));
       }, LONG_PRESS_SPEED_DELAY_MS);
     },
-    [showShortcuts, showMobileSheet, isVideoPaused, endLongPressBoost, onTemporarySpeedChange, controller],
+    [showShortcuts, activePanel, isVideoPaused, endLongPressBoost, onTemporarySpeedChange, controller],
   );
 
   const handleVideoPointerMove = useCallback(
@@ -465,8 +447,9 @@ export function usePlayerInput({
             seekByMs(deltaMs, false);
             const totalSec = nextStreak * 10;
             flashHud(
-              zone === 'left' ? `-${totalSec}s` : `+${totalSec}s`,
-              zone === 'left' ? 'restart' : 'skipForward',
+              zone === 'left' ? `‹ 后退 ${totalSec} 秒` : `快进 ${totalSec} 秒 ›`,
+              undefined,
+              zone === 'left' ? 'left' : 'right',
             );
             tapTimerRef.current = window.setTimeout(() => {
               tapTimerRef.current = null;

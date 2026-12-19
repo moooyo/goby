@@ -24,8 +24,8 @@ export interface LibraryQueryState {
 
 export const DEFAULT_LIBRARY_QUERY: LibraryQueryState = {
   kind: '',
-  sortBy: 'sort_title',
-  desc: false,
+  sortBy: 'added_at',
+  desc: true,
   status: '',
   favoriteOnly: false,
   minHeight: '',
@@ -35,6 +35,10 @@ export const DEFAULT_LIBRARY_QUERY: LibraryQueryState = {
   tag: '',
   page: 1,
 };
+
+function defaultSortDesc(sortBy: SortField): boolean {
+  return sortBy !== 'sort_title';
+}
 
 const VALID_LIBRARY_KINDS = new Set<string>(['movie', 'series', 'episode', 'album', 'track']);
 const VALID_SORT_FIELDS = new Set<string>([
@@ -59,10 +63,16 @@ export function parseLibraryQuery(rawQuery?: string | null): LibraryQueryState {
   const kind = VALID_LIBRARY_KINDS.has(rawKind) ? (rawKind as ItemKind) : '';
 
   const rawSort = (params.get('sort') ?? '').trim().toLowerCase();
-  const sortBy = VALID_SORT_FIELDS.has(rawSort) ? (rawSort as SortField) : 'sort_title';
+  const sortBy = VALID_SORT_FIELDS.has(rawSort) ? (rawSort as SortField) : DEFAULT_LIBRARY_QUERY.sortBy;
 
-  const rawDesc = (params.get('desc') ?? '').trim().toLowerCase();
-  const desc = rawDesc === '1' || rawDesc === 'true';
+  const rawDescParam = params.get('desc');
+  const rawDesc = rawDescParam !== null ? rawDescParam.trim().toLowerCase() : '';
+  const desc =
+    rawDesc === '1' || rawDesc === 'true'
+      ? true
+      : rawDesc === '0' || rawDesc === 'false'
+        ? false
+        : defaultSortDesc(sortBy);
 
   const rawStatus = (params.get('status') ?? '').trim().toLowerCase();
   const status = VALID_STATUS.has(rawStatus) ? (rawStatus as LibraryStatusFilter) : '';
@@ -103,8 +113,8 @@ export function parseLibraryQuery(rawQuery?: string | null): LibraryQueryState {
 export function serializeLibraryQuery(state: LibraryQueryState): string {
   const params = new URLSearchParams();
   if (state.kind) params.set('kind', state.kind);
-  if (state.sortBy !== 'sort_title') params.set('sort', state.sortBy);
-  if (state.desc) params.set('desc', '1');
+  if (state.sortBy !== DEFAULT_LIBRARY_QUERY.sortBy) params.set('sort', state.sortBy);
+  if (state.desc !== defaultSortDesc(state.sortBy)) params.set('desc', state.desc ? '1' : '0');
   if (state.status) params.set('status', state.status);
   if (state.favoriteOnly) params.set('fav', '1');
   if (state.minHeight) params.set('res', state.minHeight);

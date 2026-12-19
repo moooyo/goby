@@ -15,6 +15,8 @@ import {
 
 test('parseLibraryQuery and serializeLibraryQuery round-trip filters, sort, and page cleanly', () => {
   assert.deepEqual(parseLibraryQuery(undefined), DEFAULT_LIBRARY_QUERY);
+  assert.equal(DEFAULT_LIBRARY_QUERY.sortBy, 'added_at');
+  assert.equal(DEFAULT_LIBRARY_QUERY.desc, true);
   assert.equal(serializeLibraryQuery(DEFAULT_LIBRARY_QUERY), '');
 
   const state = {
@@ -34,10 +36,20 @@ test('parseLibraryQuery and serializeLibraryQuery round-trip filters, sort, and 
   const encoded = serializeLibraryQuery(state);
   assert.equal(
     encoded,
-    'kind=movie&sort=premiere_date&desc=1&status=unwatched&fav=1&res=2160&codec=hevc&decade=2010s&genre=Sci-Fi&tag=hdr&page=3',
+    'kind=movie&sort=premiere_date&status=unwatched&fav=1&res=2160&codec=hevc&decade=2010s&genre=Sci-Fi&tag=hdr&page=3',
   );
   assert.deepEqual(parseLibraryQuery(encoded), state);
   assert.deepEqual(parseLibraryQuery(`?${encoded}`), state);
+
+  // Title sort defaults to ascending and round-trips cleanly without an explicit desc param.
+  const titleState = { ...DEFAULT_LIBRARY_QUERY, sortBy: 'sort_title' as const, desc: false };
+  assert.equal(serializeLibraryQuery(titleState), 'sort=sort_title');
+  assert.deepEqual(parseLibraryQuery('sort=sort_title'), titleState);
+
+  // Non-default sort directions serialize explicitly.
+  const addedAsc = { ...DEFAULT_LIBRARY_QUERY, sortBy: 'added_at' as const, desc: false };
+  assert.equal(serializeLibraryQuery(addedAsc), 'desc=0');
+  assert.deepEqual(parseLibraryQuery('desc=0'), addedAsc);
 });
 
 test('parseLibraryQuery falls back safely on invalid parameter values', () => {

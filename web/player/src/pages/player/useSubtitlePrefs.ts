@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
+import type { SubtitleStyle, UserPlaybackPrefs } from '../../lib/preferences.ts';
 import { INLINE_PREFS_DEBOUNCE_MS } from './types.ts';
 
 export interface UseSubtitlePrefsOptions {
@@ -8,6 +8,7 @@ export interface UseSubtitlePrefsOptions {
 }
 
 export function useSubtitlePrefs({ prefs, onUpdatePrefs }: UseSubtitlePrefsOptions) {
+  const [subStyle, setSubStyle] = useState<SubtitleStyle>(prefs.subtitle_style);
   const [subFontScale, setSubFontScale] = useState<number>(prefs.subtitle_font_scale);
   const [subBgOpacity, setSubBgOpacity] = useState<number>(prefs.subtitle_bg_opacity);
   const [subBottomOffset, setSubBottomOffset] = useState<number>(prefs.subtitle_bottom_offset);
@@ -19,11 +20,13 @@ export function useSubtitlePrefs({ prefs, onUpdatePrefs }: UseSubtitlePrefsOptio
   onUpdatePrefsRef.current = onUpdatePrefs;
 
   useEffect(() => {
+    setSubStyle(prefs.subtitle_style);
     setSubFontScale(prefs.subtitle_font_scale);
     setSubBgOpacity(prefs.subtitle_bg_opacity);
     setSubBottomOffset(prefs.subtitle_bottom_offset);
     setSubBrightness(prefs.subtitle_brightness);
   }, [
+    prefs.subtitle_style,
     prefs.subtitle_font_scale,
     prefs.subtitle_bg_opacity,
     prefs.subtitle_bottom_offset,
@@ -54,6 +57,14 @@ export function useSubtitlePrefs({ prefs, onUpdatePrefs }: UseSubtitlePrefsOptio
       }, INLINE_PREFS_DEBOUNCE_MS);
     },
     [flushDebouncedPrefs],
+  );
+
+  const handleInlineSubStyle = useCallback(
+    (next: SubtitleStyle) => {
+      setSubStyle(next);
+      scheduleDebouncedPrefsPatch({ subtitle_style: next });
+    },
+    [scheduleDebouncedPrefsPatch],
   );
 
   const handleInlineSubFontScale = useCallback(
@@ -109,11 +120,13 @@ export function useSubtitlePrefs({ prefs, onUpdatePrefs }: UseSubtitlePrefsOptio
   );
 
   return {
+    subStyle,
     subFontScale,
     subBgOpacity,
     subBottomOffset,
     subBrightness,
     flushDebouncedPrefs,
+    handleInlineSubStyle,
     handleInlineSubFontScale,
     handleInlineSubBgOpacity,
     handleInlineSubBottomOffset,

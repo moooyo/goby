@@ -1,16 +1,43 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { api, type ItemSummary, type PlayerAuthSession, type UserSessionItem } from '../lib/api.ts';
 import {
+  DEFAULT_LOCAL_PLAYBACK_PREFS,
   DEFAULT_USER_PREFS,
-  LANGUAGE_OPTIONS,
+  loadLocalPlaybackPrefs,
   parseUserPrefs,
+  saveLocalPlaybackPrefs,
   toUiPrefsPatch,
+  type SubtitleStyle,
   type UserPlaybackPrefs,
 } from '../lib/preferences.ts';
+import {
+  cleanDanmakuKeywords,
+  DANMAKU_AREAS,
+  DANMAKU_DENSITIES,
+  DANMAKU_FONT_SIZES,
+  DANMAKU_KEYWORD_LIMIT,
+  DANMAKU_OPACITIES,
+  DANMAKU_SPEEDS,
+  loadDanmakuAppearance,
+  saveDanmakuAppearance,
+  type DanmakuAppearance,
+} from '../lib/danmaku/appearance.ts';
 import { effectiveDownloads } from '../lib/downloadMeter.ts';
-import { availableExternalPlayers, readExternalPlayer, setExternalPlayer, type ExternalPlayerId } from '../lib/externalPlayback.ts';
+import {
+  availableExternalPlayers,
+  externalPlaybackPlatform,
+  readExternalPlayer,
+  setExternalPlayer,
+  type ExternalPlayerId,
+} from '../lib/externalPlayback.ts';
 import { setBackgroundMotion, useBackgroundMotion } from '../lib/backgroundMotion.ts';
-import { backgroundSource, heroRotation, stagePreviewLabels, stagePreviewPriority, type StagePreviewKind } from '../lib/stagePreferences.ts';
+import {
+  backgroundSource,
+  heroRotation,
+  stagePreviewLabels,
+  stagePreviewPriority,
+  type StagePreviewKind,
+} from '../lib/stagePreferences.ts';
 import { Icon } from '../components/Icons';
 import { RecentViewing } from './RecentViewing';
 import { ViewingStatistics } from './ViewingStatistics';
@@ -20,98 +47,185 @@ interface SettingsPageProps {
   session: PlayerAuthSession;
   onOpenRecentItem: (item: ItemSummary, series?: ItemSummary) => void;
   onPlayRecentItem: (item: ItemSummary) => void;
-  onBack: () => void;
+  onBack?: () => void;
   onNotify: (message: string) => void;
   onLogout: () => void | Promise<void>;
+  onSwitchUser?: () => void | Promise<void>;
 }
 
-function LocalPresentationSettings({ allowDownload }: { allowDownload: boolean }) {
-  const enabled = useBackgroundMotion();
-  const rotation = heroRotation.useValue();
-  const source = backgroundSource.useValue();
-  const priority = stagePreviewPriority.useValue().split(',') as StagePreviewKind[];
-  const [priorityStatus, setPriorityStatus] = useState('');
-  const [player, setPlayer] = useState(readExternalPlayer);
+interface SegmentOption<T extends string | number> {
+  readonly value: T;
+  readonly label: string;
+  readonly disabled?: boolean;
+}
 
-  function moveSource(index: number, step: number) {
-    const next = index + step;
-    if (next < 0 || next >= priority.length) return;
-    const [kind] = priority.splice(index, 1);
-    priority.splice(next, 0, kind!);
-    stagePreviewPriority.setValue(priority.join(','));
-    setPriorityStatus(`${stagePreviewLabels[kind!]}移至第 ${next + 1} 位`);
-  }
+function SegmentedControl<T extends string | number>({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: readonly SegmentOption<T>[];
+  value: T;
+  onChange: (next: T) => void;
+}) {
   return (
-    <section className="settings-section" aria-labelledby="settings-device-presentation-title">
-      <h2 id="settings-device-presentation-title">此浏览器的显示与外部播放</h2>
-      <div className="settings-group">
-        <label className="settings-row settings-toggle-row">
-          <span className="settings-row-label">首页精选自动轮播</span>
-          <span className="settings-switch">
-            <input type="checkbox" role="switch" checked={rotation} onChange={(event) => heroRotation.setValue(event.currentTarget.checked)} />
-            <i aria-hidden="true" />
-          </span>
-        </label>
-        <label className="settings-row settings-toggle-row">
-          <span className="settings-row-label">动态背景</span>
-          <span className="settings-switch">
-            <input type="checkbox" role="switch" checked={enabled} onChange={(event) => setBackgroundMotion(event.currentTarget.checked)} />
-            <i aria-hidden="true" />
-          </span>
-        </label>
-        <div className="settings-row settings-stage-priority">
-          <span className="settings-row-label" id="settings-stage-priority-title">背景素材优先级</span>
-          <ol aria-labelledby="settings-stage-priority-title">
-            {priority.map((kind, index) => <li key={kind}>
-              <span className="settings-stage-priority-index" aria-hidden="true">{index + 1}</span>
-              <span>{stagePreviewLabels[kind]}</span>
-              <span className="settings-stage-priority-actions">
-                <button type="button" className="btn btn--ghost btn--icon" aria-label={`提高${stagePreviewLabels[kind]}优先级`} disabled={index === 0} onClick={() => moveSource(index, -1)}><Icon name="arrowUp" size={15} /></button>
-                <button type="button" className="btn btn--ghost btn--icon" aria-label={`降低${stagePreviewLabels[kind]}优先级`} disabled={index === priority.length - 1} onClick={() => moveSource(index, 1)}><Icon name="arrowDown" size={15} /></button>
-              </span>
-            </li>)}
-            <li className="settings-stage-priority-fallback">
-              <span className="settings-stage-priority-index" aria-hidden="true">{priority.length + 1}</span>
-              <label>静态背景<select value={source} onChange={(event) => backgroundSource.setValue(event.currentTarget.value === 'poster' ? 'poster' : 'backdrop')}>
-                <option value="backdrop">优先剧照</option><option value="poster">优先海报</option>
-              </select></label>
-            </li>
-          </ol>
-          <span className="sr-only" role="status">{priorityStatus}</span>
-        </div>
-        {allowDownload && (
-          <label className="settings-row">
-            <span className="settings-row-label">首选外部应用</span>
-            <select value={player} onChange={(event) => {
-              const selected = event.currentTarget.value as ExternalPlayerId;
-              setPlayer(selected);
-              setExternalPlayer(selected);
-            }}>
-              {availableExternalPlayers().map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
-            </select>
-          </label>
-        )}
-      </div>
-    </section>
+    <div className="settings-segments" role="group" aria-label={label}>
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={String(opt.value)}
+            type="button"
+            className={active ? 'is-active' : undefined}
+            aria-pressed={active}
+            disabled={opt.disabled}
+            onClick={() => {
+              if (!active) onChange(opt.value);
+            }}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 
-const playbackToggles = [
-  { key: 'auto_play_next', label: '片尾开始时自动播放下一集' },
+function SwitchRow({
+  label,
+  checked,
+  onToggle,
+}: {
+  label: string;
+  checked: boolean;
+  onToggle: (next: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="settings-row settings-toggle-row"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onToggle(!checked)}
+    >
+      <span className="settings-row-label">{label}</span>
+      <span className={`settings-switch${checked ? ' is-on' : ''}`} aria-hidden="true">
+        <i />
+      </span>
+    </button>
+  );
+}
+
+const PLATFORM_LABELS: Readonly<Record<ReturnType<typeof externalPlaybackPlatform>, string>> = {
+  mac: 'macOS',
+  windows: 'Windows',
+  linux: 'Linux',
+  ios: 'iOS',
+  android: 'Android',
+};
+
+const QUALITY_OPTIONS: readonly SegmentOption<string>[] = [
+  { value: 'auto', label: '原画' },
+  { value: 'rung:1080p-8m', label: '1080p' },
+  { value: 'rung:720p-3m', label: '720p' },
+  { value: 'rung:480p-1500k', label: '480p' },
+];
+
+const AUDIO_BASE_OPTIONS: readonly SegmentOption<string>[] = [
+  { value: '', label: '原声' },
+  { value: 'zho', label: '国语' },
+  { value: 'eng', label: '英文' },
+  { value: 'jpn', label: '日语' },
+];
+
+const SUBTITLE_BASE_OPTIONS: readonly SegmentOption<string>[] = [
+  { value: '', label: '自动' },
+  { value: 'off', label: '关闭' },
+  { value: 'zho', label: '简体' },
+  { value: 'zh-tw', label: '繁体' },
+  { value: 'eng', label: '英文' },
+  { value: 'jpn', label: '日语' },
+];
+
+const EXTRA_LANGUAGE_LABELS: Readonly<Record<string, string>> = {
+  eng: '英文',
+  zho: '中文',
+  'zh-tw': '繁体',
+  jpn: '日语',
+  kor: '韩语',
+  spa: '西班牙语',
+  fra: '法语',
+  deu: '德语',
+};
+
+const PLAYBACK_TOGGLES = [
+  { key: 'auto_play_next', label: '自动播放下一集' },
   { key: 'auto_skip_intro', label: '自动跳过片头' },
   { key: 'auto_skip_credits', label: '自动跳过片尾' },
 ] as const;
 
-const subtitleSliders = [
-  { key: 'subtitle_font_scale', label: '字号', min: 0.75, max: 1.75, step: 0.05, percentScale: 100 },
-  { key: 'subtitle_bg_opacity', label: '背景不透明度', min: 0, max: 1, step: 0.05, percentScale: 100 },
-  { key: 'subtitle_bottom_offset', label: '底部偏移', min: 0, max: 16, step: 1, percentScale: 1 },
-  { key: 'subtitle_brightness', label: 'HDR 字幕亮度', min: 0.5, max: 1, step: 0.05, percentScale: 100 },
-] as const;
+const SUBTITLE_SIZE_OPTIONS: readonly SegmentOption<number>[] = [
+  { value: 0.82, label: '小' },
+  { value: 1, label: '标准' },
+  { value: 1.2, label: '大' },
+  { value: 1.42, label: '特大' },
+];
 
-const languageLabels: Readonly<Record<string, string>> = {
-  eng: '英语', zho: '中文', jpn: '日语', kor: '韩语', spa: '西班牙语', fra: '法语', deu: '德语',
+const SUBTITLE_STYLE_OPTIONS: readonly SegmentOption<SubtitleStyle>[] = [
+  { value: 'shadow', label: '阴影' },
+  { value: 'outline', label: '描边' },
+  { value: 'background', label: '底框' },
+];
+
+const STILL_SOURCE_OPTIONS: readonly SegmentOption<'backdrop' | 'poster'>[] = [
+  { value: 'backdrop', label: '优先剧照' },
+  { value: 'poster', label: '优先海报' },
+];
+
+const DANMAKU_FONT_SIZE_LABELS: Readonly<Record<DanmakuAppearance['fontSize'], string>> = {
+  0.75: '小',
+  1: '标准',
+  1.25: '大',
 };
+
+const DANMAKU_DENSITY_LABELS: Readonly<Record<DanmakuAppearance['density'], string>> = {
+  low: '疏',
+  normal: '适中',
+  high: '密',
+};
+
+const PLAYER_BADGES: Readonly<Record<Exclude<ExternalPlayerId, 'manual'>, { bg: string; glyph: string }>> = {
+  vlc: { bg: '#e8730c', glyph: 'V' },
+  iina: { bg: '#5552d6', glyph: 'I' },
+  infuse: { bg: '#e0560f', glyph: 'In' },
+  potplayer: { bg: '#d49b1a', glyph: 'P' },
+  mpv: { bg: '#6b3fa0', glyph: 'm' },
+  mx: { bg: '#2674d8', glyph: 'MX' },
+  dandanplay: { bg: '#0a8aa8', glyph: '弹' },
+};
+
+function nearestSubtitleSize(scale: number): number {
+  let best = SUBTITLE_SIZE_OPTIONS[1]!.value;
+  let bestDiff = Math.abs(scale - best);
+  for (const opt of SUBTITLE_SIZE_OPTIONS) {
+    const diff = Math.abs(scale - opt.value);
+    if (diff < bestDiff) {
+      best = opt.value;
+      bestDiff = diff;
+    }
+  }
+  return best;
+}
+
+function withCustomLanguageOption(
+  base: readonly SegmentOption<string>[],
+  current: string,
+): readonly SegmentOption<string>[] {
+  if (!current || base.some((opt) => opt.value === current)) return base;
+  return [...base, { value: current, label: EXTRA_LANGUAGE_LABELS[current] ?? current }];
+}
 
 function formatSessionTime(iso: string): string {
   const date = new Date(iso);
@@ -119,22 +233,296 @@ function formatSessionTime(iso: string): string {
   return date.toLocaleString('zh-CN');
 }
 
-export function SettingsPage({ session, onOpenRecentItem, onPlayRecentItem, onBack, onNotify, onLogout }: SettingsPageProps) {
-  const [prefs, setPrefs] = useState<UserPlaybackPrefs>(() =>
-    parseUserPrefs(session.user.ui_prefs as Record<string, unknown> | undefined),
+function DanmakuAppearanceSection() {
+  const [appearance, setAppearance] = useState<DanmakuAppearance>(() => loadDanmakuAppearance());
+  const [keywordDraft, setKeywordDraft] = useState<string>(() => appearance.blockedKeywords);
+  const [keywordSaved, setKeywordSaved] = useState(false);
+  const savedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+    };
+  }, []);
+
+  function updateAppearance(patch: Partial<DanmakuAppearance>) {
+    setAppearance((prev) => {
+      const next = { ...prev, ...patch };
+      saveDanmakuAppearance(next);
+      return next;
+    });
+  }
+
+  function flashSaved() {
+    setKeywordSaved(true);
+    if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+    savedTimerRef.current = window.setTimeout(() => setKeywordSaved(false), 1600);
+  }
+
+  function handleKeywordsChange(raw: string) {
+    const bounded = raw.slice(0, DANMAKU_KEYWORD_LIMIT);
+    setKeywordDraft(bounded);
+    const cleaned = cleanDanmakuKeywords(bounded);
+    if (cleaned !== appearance.blockedKeywords) {
+      updateAppearance({ blockedKeywords: cleaned });
+      flashSaved();
+    }
+  }
+
+  function handleKeywordsBlur() {
+    const cleaned = cleanDanmakuKeywords(keywordDraft);
+    setKeywordDraft(cleaned);
+    if (cleaned !== appearance.blockedKeywords) {
+      updateAppearance({ blockedKeywords: cleaned });
+      flashSaved();
+    }
+  }
+
+  function handleClearKeywords() {
+    setKeywordDraft('');
+    updateAppearance({ blockedKeywords: '' });
+    flashSaved();
+  }
+
+  const areaOptions = useMemo<readonly SegmentOption<DanmakuAppearance['area']>[]>(
+    () => DANMAKU_AREAS.map((v) => ({ value: v, label: `${v}%` })),
+    [],
   );
-  const [savingPrefs, setSavingPrefs] = useState(false);
+  const speedOptions = useMemo<readonly SegmentOption<DanmakuAppearance['speed']>[]>(
+    () => DANMAKU_SPEEDS.map((v) => ({ value: v, label: `${v}×` })),
+    [],
+  );
+  const opacityOptions = useMemo<readonly SegmentOption<DanmakuAppearance['opacity']>[]>(
+    () => DANMAKU_OPACITIES.map((v) => ({ value: v, label: `${v}%` })),
+    [],
+  );
+  const fontSizeOptions = useMemo<readonly SegmentOption<DanmakuAppearance['fontSize']>[]>(
+    () => DANMAKU_FONT_SIZES.map((v) => ({ value: v, label: DANMAKU_FONT_SIZE_LABELS[v] })),
+    [],
+  );
+  const densityOptions = useMemo<readonly SegmentOption<DanmakuAppearance['density']>[]>(
+    () => DANMAKU_DENSITIES.map((v) => ({ value: v, label: DANMAKU_DENSITY_LABELS[v] })),
+    [],
+  );
+
+  return (
+    <section className="settings-section" aria-labelledby="settings-danmaku-title">
+      <h2 id="settings-danmaku-title">弹幕外观</h2>
+      <div className="settings-card">
+        <div className="settings-row">
+          <span className="settings-row-label">显示范围</span>
+          <SegmentedControl
+            label="显示范围"
+            options={areaOptions}
+            value={appearance.area}
+            onChange={(area) => updateAppearance({ area })}
+          />
+        </div>
+        <div className="settings-row">
+          <span className="settings-row-label">滚动速度</span>
+          <SegmentedControl
+            label="滚动速度"
+            options={speedOptions}
+            value={appearance.speed}
+            onChange={(speed) => updateAppearance({ speed })}
+          />
+        </div>
+        <div className="settings-row">
+          <span className="settings-row-label">不透明度</span>
+          <SegmentedControl
+            label="不透明度"
+            options={opacityOptions}
+            value={appearance.opacity}
+            onChange={(opacity) => updateAppearance({ opacity })}
+          />
+        </div>
+        <div className="settings-row">
+          <span className="settings-row-label">字号</span>
+          <SegmentedControl
+            label="弹幕字号"
+            options={fontSizeOptions}
+            value={appearance.fontSize}
+            onChange={(fontSize) => updateAppearance({ fontSize })}
+          />
+        </div>
+        <div className="settings-row">
+          <span className="settings-row-label">密度</span>
+          <SegmentedControl
+            label="弹幕密度"
+            options={densityOptions}
+            value={appearance.density}
+            onChange={(density) => updateAppearance({ density })}
+          />
+        </div>
+        <SwitchRow
+          label="滚动弹幕"
+          checked={appearance.showScrolling}
+          onToggle={(showScrolling) => updateAppearance({ showScrolling })}
+        />
+        <SwitchRow
+          label="顶部弹幕"
+          checked={appearance.showTop}
+          onToggle={(showTop) => updateAppearance({ showTop })}
+        />
+        <SwitchRow
+          label="底部弹幕"
+          checked={appearance.showBottom}
+          onToggle={(showBottom) => updateAppearance({ showBottom })}
+        />
+        <div className="settings-row settings-keywords-row">
+          <label className="settings-row-label" htmlFor="settings-danmaku-keywords">
+            <span>关键词屏蔽</span>
+            <span className="settings-row-description">每行一个屏蔽词，仅作用于本地显示</span>
+          </label>
+          <div className="settings-keywords-editor">
+            <textarea
+              id="settings-danmaku-keywords"
+              rows={3}
+              maxLength={DANMAKU_KEYWORD_LIMIT}
+              placeholder="每行输入一个屏蔽词"
+              value={keywordDraft}
+              onChange={(event) => handleKeywordsChange(event.currentTarget.value)}
+              onBlur={handleKeywordsBlur}
+            />
+            <div className="settings-keywords-meta">
+              <span className="settings-keywords-status" role="status">
+                {keywordSaved ? '已保存' : ''}
+              </span>
+              {keywordDraft.length > 0 && (
+                <button
+                  type="button"
+                  className="settings-text-btn"
+                  onClick={handleClearKeywords}
+                >
+                  清空
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function InterfaceSettingsSection() {
+  const motionEnabled = useBackgroundMotion();
+  const rotation = heroRotation.useValue();
+  const source = backgroundSource.useValue();
+  const priority = stagePreviewPriority.useValue().split(',') as StagePreviewKind[];
+  const [priorityStatus, setPriorityStatus] = useState('');
+
+  function moveSource(index: number, step: number) {
+    const next = index + step;
+    if (next < 0 || next >= priority.length) return;
+    const copy = [...priority];
+    const [kind] = copy.splice(index, 1);
+    copy.splice(next, 0, kind!);
+    stagePreviewPriority.setValue(copy.join(','));
+    setPriorityStatus(`${stagePreviewLabels[kind!]}移至第 ${next + 1} 位`);
+  }
+
+  return (
+    <section className="settings-section" aria-labelledby="settings-interface-title">
+      <h2 id="settings-interface-title">界面</h2>
+      <div className="settings-card">
+        <SwitchRow
+          label="首页精选自动轮播"
+          checked={rotation}
+          onToggle={(next) => heroRotation.setValue(next)}
+        />
+        <SwitchRow
+          label="动态背景"
+          checked={motionEnabled}
+          onToggle={(next) => setBackgroundMotion(next)}
+        />
+        <div className="settings-row settings-stage-priority">
+          <span className="settings-row-label" id="settings-stage-priority-title">
+            背景素材优先级
+          </span>
+          <ol className="settings-background-order" aria-labelledby="settings-stage-priority-title">
+            {priority.map((kind, index) => (
+              <li key={kind}>
+                <span className="settings-background-position" aria-hidden="true">
+                  {index + 1}
+                </span>
+                <span className="settings-background-name">{stagePreviewLabels[kind]}</span>
+                <span className="settings-background-actions">
+                  <button
+                    type="button"
+                    aria-label={`提高${stagePreviewLabels[kind]}优先级`}
+                    disabled={index === 0}
+                    onClick={() => moveSource(index, -1)}
+                  >
+                    <Icon name="chevronUp" size={17} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`降低${stagePreviewLabels[kind]}优先级`}
+                    disabled={index === priority.length - 1}
+                    onClick={() => moveSource(index, 1)}
+                  >
+                    <Icon name="chevronDown" size={17} />
+                  </button>
+                </span>
+              </li>
+            ))}
+            <li className="settings-background-fallback">
+              <span className="settings-background-position" aria-hidden="true">
+                {priority.length + 1}
+              </span>
+              <span className="settings-background-name">剧照</span>
+              <span>始终保留</span>
+            </li>
+          </ol>
+          <span className="sr-only" role="status">
+            {priorityStatus}
+          </span>
+        </div>
+        <div className="settings-row">
+          <span className="settings-row-label">静态背景</span>
+          <SegmentedControl
+            label="静态背景"
+            options={STILL_SOURCE_OPTIONS}
+            value={source}
+            onChange={(next) => backgroundSource.setValue(next)}
+          />
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export function SettingsPage({
+  session,
+  onOpenRecentItem,
+  onPlayRecentItem,
+  onNotify,
+  onLogout,
+  onSwitchUser,
+}: SettingsPageProps) {
+  const initialPrefs = useMemo(
+    () => parseUserPrefs(session.user.ui_prefs as Record<string, unknown> | undefined),
+    [session.user.ui_prefs],
+  );
+  const [prefs, setPrefs] = useState<UserPlaybackPrefs>(initialPrefs);
+  const prefsRef = useRef<UserPlaybackPrefs>(initialPrefs);
+  const lastSavedRef = useRef<UserPlaybackPrefs>(initialPrefs);
+  const pendingPatchRef = useRef<Partial<UserPlaybackPrefs>>({});
+  const debounceTimerRef = useRef<number | null>(null);
+  const saveSeqRef = useRef(0);
+
+  const [qualityCap, setQualityCap] = useState<string>(() => loadLocalPlaybackPrefs().qualityCap);
+  const platform = useMemo(() => externalPlaybackPlatform(), []);
+  const externalPlayers = useMemo(
+    () => availableExternalPlayers(platform).filter(({ id }) => id !== 'manual'),
+    [platform],
+  );
+  const [defaultPlayer, setDefaultPlayer] = useState<ExternalPlayerId>(() => readExternalPlayer(platform));
+
+  const [resetting, setResetting] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [parallelLimit, setParallelLimit] = useState<number | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    void api.getPlaybackCapabilities(controller.signal).then((caps) => {
-      if (!controller.signal.aborted) setParallelLimit(effectiveDownloads(4, caps.parallel_limit));
-    }).catch(() => {
-      if (!controller.signal.aborted) setParallelLimit(1);
-    });
-    return () => controller.abort();
-  }, [session.sessionId]);
 
   const [sessions, setSessions] = useState<UserSessionItem[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
@@ -147,8 +535,29 @@ export function SettingsPage({ session, onOpenRecentItem, onPlayRecentItem, onBa
   const [pwError, setPwError] = useState('');
 
   useEffect(() => {
-    setPrefs(parseUserPrefs(session.user.ui_prefs as Record<string, unknown> | undefined));
-  }, [session.user.ui_prefs]);
+    setPrefs(initialPrefs);
+    prefsRef.current = initialPrefs;
+    lastSavedRef.current = initialPrefs;
+  }, [initialPrefs]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api
+      .getPlaybackCapabilities(controller.signal)
+      .then((caps) => {
+        if (!controller.signal.aborted) setParallelLimit(effectiveDownloads(4, caps.parallel_limit));
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setParallelLimit(1);
+      });
+    return () => controller.abort();
+  }, [session.sessionId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -173,31 +582,93 @@ export function SettingsPage({ session, onOpenRecentItem, onPlayRecentItem, onBa
     return () => controller.abort();
   }, [session.sessionId, onNotify]);
 
-  async function handleSavePreferences(event: FormEvent) {
-    event.preventDefault();
-    if (savingPrefs) return;
-    setSavingPrefs(true);
-    try {
-      await api.updatePreferences(toUiPrefsPatch(prefs));
-      onNotify('已保存偏好。');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : '无法保存偏好。');
-    } finally {
-      setSavingPrefs(false);
+  function flushPrefsPatch() {
+    const patch = pendingPatchRef.current;
+    pendingPatchRef.current = {};
+    if (Object.keys(patch).length === 0) return;
+
+    const seq = ++saveSeqRef.current;
+    const optimisticSnapshot = prefsRef.current;
+    void api
+      .updatePreferences(toUiPrefsPatch(patch))
+      .then(() => {
+        if (seq === saveSeqRef.current) {
+          lastSavedRef.current = optimisticSnapshot;
+        }
+      })
+      .catch((err) => {
+        if (seq === saveSeqRef.current) {
+          prefsRef.current = lastSavedRef.current;
+          setPrefs(lastSavedRef.current);
+        }
+        onNotify(err instanceof Error ? err.message : '无法保存偏好。');
+      });
+  }
+
+  function updatePrefs(patch: Partial<UserPlaybackPrefs>, debounceMs = 0) {
+    const next = { ...prefsRef.current, ...patch };
+    prefsRef.current = next;
+    setPrefs(next);
+    pendingPatchRef.current = { ...pendingPatchRef.current, ...patch };
+
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+
+    if (debounceMs > 0) {
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        flushPrefsPatch();
+      }, debounceMs);
+    } else {
+      flushPrefsPatch();
     }
   }
 
+  function handleQualityChange(nextCap: string) {
+    const saved = saveLocalPlaybackPrefs({ qualityCap: nextCap });
+    setQualityCap(saved.qualityCap);
+  }
+
+  function handlePlayerSelect(id: ExternalPlayerId) {
+    setDefaultPlayer(id);
+    setExternalPlayer(id);
+  }
+
   async function handleResetPreferences() {
-    if (savingPrefs) return;
-    setPrefs({ ...DEFAULT_USER_PREFS });
-    setSavingPrefs(true);
+    if (resetting) return;
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    pendingPatchRef.current = {};
+
+    const previousPrefs = lastSavedRef.current;
+    const previousQuality = qualityCap;
+    const defaults = { ...DEFAULT_USER_PREFS };
+
+    prefsRef.current = defaults;
+    setPrefs(defaults);
+    setQualityCap(saveLocalPlaybackPrefs({ qualityCap: DEFAULT_LOCAL_PLAYBACK_PREFS.qualityCap }).qualityCap);
+
+    const seq = ++saveSeqRef.current;
+    setResetting(true);
     try {
-      await api.updatePreferences(toUiPrefsPatch(DEFAULT_USER_PREFS));
+      await api.updatePreferences(toUiPrefsPatch(defaults));
+      if (seq === saveSeqRef.current) {
+        lastSavedRef.current = defaults;
+      }
       onNotify('已恢复默认偏好。');
     } catch (err) {
+      if (seq === saveSeqRef.current) {
+        prefsRef.current = previousPrefs;
+        setPrefs(previousPrefs);
+        setQualityCap(saveLocalPlaybackPrefs({ qualityCap: previousQuality }).qualityCap);
+      }
       onNotify(err instanceof Error ? err.message : '无法恢复默认偏好。');
     } finally {
-      setSavingPrefs(false);
+      setResetting(false);
     }
   }
 
@@ -256,124 +727,313 @@ export function SettingsPage({ session, onOpenRecentItem, onPlayRecentItem, onBa
     }
   }
 
-  const parallelStatus = parallelLimit === null ? '正在读取服务器策略…'
-    : parallelLimit === 1 ? '服务器仅允许单路缓冲；你的偏好仍会保留。'
-    : prefs.parallel_downloads > parallelLimit
-      ? `服务器最多允许 ${parallelLimit} 路；已保留你的 ${prefs.parallel_downloads} 路偏好。`
-      : null;
+  async function handleSwitchUser() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await (onSwitchUser ?? onLogout)();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '无法切换用户。');
+    } finally {
+      setSigningOut(false);
+    }
+  }
+
+  const host = typeof window !== 'undefined' ? window.location.host : '';
+  const platformLabel = PLATFORM_LABELS[platform];
+  const serverMeta = host ? `${host} · ${platformLabel}` : platformLabel;
+
+  const audioOptions = useMemo(
+    () => withCustomLanguageOption(AUDIO_BASE_OPTIONS, prefs.preferred_audio_lang),
+    [prefs.preferred_audio_lang],
+  );
+  const subtitleOptions = useMemo(
+    () => withCustomLanguageOption(SUBTITLE_BASE_OPTIONS, prefs.preferred_sub_lang),
+    [prefs.preferred_sub_lang],
+  );
+
+  const parallelOptions = useMemo<readonly SegmentOption<number>[]>(() => {
+    const cap = parallelLimit ?? 1;
+    const locked = parallelLimit === null || parallelLimit === 1;
+    const values = [1, 2, 3, 4].filter((n) => n === 1 || n <= Math.max(cap, 3));
+    return values.map((n) => ({
+      value: n,
+      label: n === 1 ? '单段' : `${n} 路`,
+      disabled: locked ? n > 1 : n > cap,
+    }));
+  }, [parallelLimit]);
+
+  const effectiveParallel = effectiveDownloads(prefs.parallel_downloads, parallelLimit ?? 1);
+  const parallelStatus = parallelLimit === null
+    ? '正在读取服务器策略…'
+    : parallelLimit === 1
+      ? '服务器仅允许单路缓冲；你的偏好仍会保留。'
+      : prefs.parallel_downloads > parallelLimit
+        ? `服务器最多允许 ${parallelLimit} 路；已保留你的 ${prefs.parallel_downloads} 路偏好。`
+        : null;
+
+  const activeSubtitleSize = nearestSubtitleSize(prefs.subtitle_font_scale);
+  const previewLineStyle = {
+    '--preview-scale': String(prefs.subtitle_font_scale),
+    '--preview-offset': String(prefs.subtitle_bottom_offset),
+    '--preview-lightness': `${Math.round(prefs.subtitle_brightness * 100)}%`,
+  } as CSSProperties;
+
+  const allowDownload = Boolean(session.user.allow_download);
 
   return (
-    <div className="player-settings">
-      <button type="button" className="btn btn--ghost settings-back" onClick={onBack}>
-        <Icon name="back" size={16} /> 返回
-      </button>
-      <header className="settings-profile" aria-label="个人中心">
-        <span className="settings-avatar" aria-hidden="true">{Array.from(session.user.username || '用')[0]}</span>
-        <div className="settings-identity">
-          <h1>{session.user.username}</h1>
-          <div className="settings-identity-meta">
-            <span className="settings-role">{session.user.role === 'admin' ? '管理员' : '用户'}</span>
-            {session.user.allow_download && <span>可下载原文件</span>}
-          </div>
-        </div>
-        <ViewingStatistics key={`${session.user.id}:${session.sessionId}`} userId={session.user.id} />
-      </header>
-      <RecentViewing key={`${session.user.id}:${session.sessionId}`} userId={session.user.id}
-        onOpenItem={onOpenRecentItem} onPlayItem={onPlayRecentItem} />
-
-      <form className="settings-preferences" onSubmit={handleSavePreferences}>
-        <section className="settings-section" aria-labelledby="settings-playback-title">
-          <h2 id="settings-playback-title">播放</h2>
-          <div className="settings-group">
-            <label className="settings-row">
-              <span className="settings-row-label">默认音轨</span>
-              <select value={prefs.preferred_audio_lang}
-                onChange={(e) => setPrefs((p) => ({ ...p, preferred_audio_lang: e.target.value }))}>
-                <option value="">自动选择</option>
-                {LANGUAGE_OPTIONS.map(({ code, label }) => <option key={code} value={code}>{languageLabels[code] ?? label}</option>)}
-              </select>
-            </label>
-            <label className="settings-row">
-              <span className="settings-row-label">默认字幕</span>
-              <select value={prefs.preferred_sub_lang}
-                onChange={(e) => setPrefs((p) => ({ ...p, preferred_sub_lang: e.target.value }))}>
-                <option value="">自动选择</option>
-                <option value="off">关闭</option>
-                {LANGUAGE_OPTIONS.map(({ code, label }) => <option key={code} value={code}>{languageLabels[code] ?? label}</option>)}
-              </select>
-            </label>
-            <div className="settings-row settings-buffer-row">
-              <label className="settings-row-label" htmlFor="settings-parallel">并行视频缓冲</label>
-              <select id="settings-parallel" aria-describedby={parallelStatus ? 'settings-parallel-help' : undefined}
-                disabled={parallelLimit === null || parallelLimit === 1}
-                value={effectiveDownloads(prefs.parallel_downloads, parallelLimit ?? 1)}
-                onChange={(e) => setPrefs((p) => ({ ...p, parallel_downloads: Number(e.target.value) }))}>
-                <option value={1}>关闭 · 单路</option>
-                {[2, 3, 4].filter((n) => n <= (parallelLimit ?? 1)).map((n) => <option key={n} value={n}>{n} 路</option>)}
-              </select>
-              {parallelStatus && <small id="settings-parallel-help" role="status">{parallelStatus}</small>}
-            </div>
-            {playbackToggles.map(({ key, label }) => (
-              <label key={key} className="settings-row settings-toggle-row">
-                <span className="settings-row-label">{label}</span>
-                <span className="settings-switch">
-                  <input type="checkbox" role="switch" checked={prefs[key]}
-                    onChange={(e) => setPrefs((p) => ({ ...p, [key]: e.target.checked }))} />
-                  <i aria-hidden="true" />
+    <>
+      <div className="settings-bg" aria-hidden="true" />
+      <div className="settings-page">
+        <header className="settings-profile" aria-label="个人中心">
+          <div className="settings-identity">
+            <span className="settings-avatar" aria-hidden="true">
+              {(Array.from(session.user.username || '用')[0] || '用').toUpperCase()}
+            </span>
+            <div className="settings-user-copy">
+              <h1>{session.user.username}</h1>
+              <div className="settings-identity-meta">
+                <span className="settings-role">
+                  {session.user.role === 'admin' ? '管理员' : '用户'}
                 </span>
-              </label>
+                <span className="settings-server">
+                  <i className="is-online" aria-hidden="true" />
+                  {serverMeta}
+                </span>
+              </div>
+            </div>
+          </div>
+          <ViewingStatistics key={`${session.user.id}:${session.sessionId}`} userId={session.user.id} />
+        </header>
+
+        <RecentViewing
+          key={`${session.user.id}:${session.sessionId}`}
+          userId={session.user.id}
+          onOpenItem={onOpenRecentItem}
+          onPlayItem={onPlayRecentItem}
+        />
+
+        <section className="settings-section" aria-labelledby="settings-playback-title">
+          <div className="settings-section-head">
+            <h2 id="settings-playback-title">播放</h2>
+            <button
+              type="button"
+              className="settings-text-btn"
+              disabled={resetting}
+              onClick={() => void handleResetPreferences()}
+            >
+              {resetting ? '正在恢复…' : '恢复默认'}
+            </button>
+          </div>
+          <div className="settings-card">
+            <div className="settings-row">
+              <span className="settings-row-label">默认画质</span>
+              <SegmentedControl
+                label="默认画质"
+                options={QUALITY_OPTIONS}
+                value={qualityCap}
+                onChange={handleQualityChange}
+              />
+            </div>
+            <div className="settings-row">
+              <span className="settings-row-label">默认音轨</span>
+              <SegmentedControl
+                label="默认音轨"
+                options={audioOptions}
+                value={prefs.preferred_audio_lang}
+                onChange={(preferred_audio_lang) => updatePrefs({ preferred_audio_lang })}
+              />
+            </div>
+            <div className="settings-row">
+              <span className="settings-row-label">默认字幕</span>
+              <SegmentedControl
+                label="默认字幕"
+                options={subtitleOptions}
+                value={prefs.preferred_sub_lang}
+                onChange={(preferred_sub_lang) => updatePrefs({ preferred_sub_lang })}
+              />
+            </div>
+            <div className="settings-row">
+              <span className="settings-row-label">
+                <span>并行视频缓冲</span>
+                {parallelStatus && (
+                  <span className="settings-row-description" role="status">
+                    {parallelStatus}
+                  </span>
+                )}
+              </span>
+              <SegmentedControl
+                label="并行视频缓冲"
+                options={parallelOptions}
+                value={effectiveParallel}
+                onChange={(parallel_downloads) => updatePrefs({ parallel_downloads })}
+              />
+            </div>
+            {PLAYBACK_TOGGLES.map(({ key, label }) => (
+              <SwitchRow
+                key={key}
+                label={label}
+                checked={prefs[key]}
+                onToggle={(next) => updatePrefs({ [key]: next })}
+              />
             ))}
+            {allowDownload && (
+              <div className="settings-row">
+                <span className="settings-row-label">默认播放器</span>
+                <div className="settings-players" role="group" aria-label="默认播放器">
+                  <button
+                    type="button"
+                    className={defaultPlayer === 'manual' ? 'is-active' : undefined}
+                    aria-pressed={defaultPlayer === 'manual'}
+                    onClick={() => handlePlayerSelect('manual')}
+                  >
+                    <i className="is-builtin" style={{ background: 'var(--accent)' }} aria-hidden="true">
+                      G
+                    </i>
+                    内置播放器
+                  </button>
+                  {externalPlayers.map(({ id, label }) => {
+                    const badge = PLAYER_BADGES[id as Exclude<ExternalPlayerId, 'manual'>];
+                    const active = defaultPlayer === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className={active ? 'is-active' : undefined}
+                        aria-pressed={active}
+                        onClick={() => handlePlayerSelect(id)}
+                      >
+                        <i style={{ background: badge.bg }} aria-hidden="true">
+                          {badge.glyph}
+                        </i>
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         </section>
 
         <section className="settings-section" aria-labelledby="settings-subtitles-title">
-          <h2 id="settings-subtitles-title">字幕外观 <small>WebVTT / SRT</small></h2>
-          <div className="settings-group">
-            <div className="settings-subtitle-preview" style={{ paddingBottom: `${12 + prefs.subtitle_bottom_offset * 2}px` }}>
-              <span style={{
-                fontSize: `${Math.round(16 * prefs.subtitle_font_scale)}px`,
-                backgroundColor: `rgba(0, 0, 0, ${prefs.subtitle_bg_opacity})`,
-                color: `hsl(0 0% ${Math.round(prefs.subtitle_brightness * 100)}%)`,
-              }}>我们得在天亮之前离开这里。</span>
+          <h2 id="settings-subtitles-title">字幕外观</h2>
+          <div className="settings-card settings-card--subtitles">
+            <div className="settings-subtitle-preview">
+              <div
+                className={`settings-preview-line ${prefs.subtitle_style}`}
+                style={previewLineStyle}
+              >
+                <span>我们得在天亮之前离开这里。</span>
+              </div>
             </div>
-            {subtitleSliders.map(({ key, label, min, max, step, percentScale }) => {
-              const percent = `${Math.round(prefs[key] * percentScale)}%`;
-              return (
-                <label key={key} className="settings-row">
-                  <span className="settings-row-label">{label}</span>
-                  <span className="settings-slider">
-                    <input type="range" aria-label={label} aria-valuetext={percent} min={min} max={max} step={step} value={prefs[key]}
-                      onChange={(e) => setPrefs((p) => ({ ...p, [key]: Number(e.target.value) }))} />
-                    <span aria-hidden="true">{percent}</span>
-                  </span>
-                </label>
-              );
-            })}
+            <div className="settings-row">
+              <span className="settings-row-label">字号</span>
+              <SegmentedControl
+                label="字幕字号"
+                options={SUBTITLE_SIZE_OPTIONS}
+                value={activeSubtitleSize}
+                onChange={(subtitle_font_scale) => updatePrefs({ subtitle_font_scale })}
+              />
+            </div>
+            <div className="settings-row">
+              <span className="settings-row-label">样式</span>
+              <SegmentedControl
+                label="字幕样式"
+                options={SUBTITLE_STYLE_OPTIONS}
+                value={prefs.subtitle_style}
+                onChange={(subtitle_style) => updatePrefs({ subtitle_style })}
+              />
+            </div>
+            <label className="settings-row">
+              <span className="settings-row-label">底部偏移</span>
+              <span className="settings-slider">
+                <input
+                  type="range"
+                  aria-label="底部偏移"
+                  aria-valuetext={`${Math.round(prefs.subtitle_bottom_offset)}%`}
+                  min={0}
+                  max={16}
+                  step={1}
+                  value={prefs.subtitle_bottom_offset}
+                  onChange={(event) =>
+                    updatePrefs({ subtitle_bottom_offset: Number(event.currentTarget.value) }, 300)
+                  }
+                />
+                <span aria-hidden="true">{`${Math.round(prefs.subtitle_bottom_offset)}%`}</span>
+              </span>
+            </label>
+            <label className="settings-row">
+              <span className="settings-row-label">HDR 字幕亮度</span>
+              <span className="settings-slider">
+                <input
+                  type="range"
+                  aria-label="HDR 字幕亮度"
+                  aria-valuetext={`${Math.round(prefs.subtitle_brightness * 100)}%`}
+                  min={0.5}
+                  max={1}
+                  step={0.05}
+                  value={prefs.subtitle_brightness}
+                  onChange={(event) =>
+                    updatePrefs({ subtitle_brightness: Number(event.currentTarget.value) }, 300)
+                  }
+                />
+                <span aria-hidden="true">{`${Math.round(prefs.subtitle_brightness * 100)}%`}</span>
+              </span>
+            </label>
           </div>
         </section>
 
-        <div className="settings-footer">
-          <button type="button" className="btn btn--ghost" disabled={savingPrefs} onClick={() => void handleResetPreferences()}>
-            恢复默认
-          </button>
-          <button type="submit" className="btn btn--primary" disabled={savingPrefs}>
-            {savingPrefs ? '正在保存…' : '保存偏好'}
-          </button>
-        </div>
-      </form>
+        <DanmakuAppearanceSection />
 
-      <LocalPresentationSettings allowDownload={Boolean(session.user.allow_download)} />
+        <InterfaceSettingsSection />
 
-      <section className="settings-section" aria-labelledby="settings-devices-title">
-        <h2 id="settings-devices-title">已登录设备</h2>
-        <div className="settings-group">
-          {sessionsLoading ? <p className="settings-empty" role="status">正在载入设备…</p>
-            : sessions.length === 0 ? <p className="settings-empty">没有已登录的设备</p>
-            : <ul className="settings-device-list">
+        <section className="settings-section" aria-labelledby="settings-account-title">
+          <h2 id="settings-account-title">账户</h2>
+          <div className="settings-account-actions">
+            <button type="button" disabled={signingOut} onClick={() => void handleSwitchUser()}>
+              <Icon name="switchUser" size={18} />
+              切换用户
+            </button>
+            {session.user.role === 'admin' && (
+              <a
+                href="/admin/"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="在新标签页打开管理端"
+              >
+                <Icon name="externalLink" size={18} />
+                管理后台
+              </a>
+            )}
+            <button
+              type="button"
+              className="settings-logout"
+              disabled={signingOut}
+              onClick={() => void handleSignOut()}
+            >
+              <Icon name="logout" size={18} />
+              {signingOut ? '正在退出…' : '退出登录'}
+            </button>
+          </div>
+        </section>
+
+        <section className="settings-section" aria-labelledby="settings-devices-title">
+          <h2 id="settings-devices-title">已登录设备</h2>
+          <div className="settings-card">
+            {sessionsLoading ? (
+              <p className="settings-empty" role="status">
+                正在载入设备…
+              </p>
+            ) : sessions.length === 0 ? (
+              <p className="settings-empty">没有已登录的设备</p>
+            ) : (
+              <ul className="settings-device-list">
                 {sessions.map((device) => (
                   <li key={device.id} className="settings-row">
                     <div className="settings-device">
-                      <div><strong>{device.client_name || 'Goby 客户端'}</strong>
+                      <div>
+                        <strong>{device.client_name || 'Goby 客户端'}</strong>
                         {device.is_current && <span className="settings-device-badge">当前设备</span>}
                       </div>
                       <div className="settings-device-meta">
@@ -383,53 +1043,77 @@ export function SettingsPage({ session, onOpenRecentItem, onPlayRecentItem, onBa
                       </div>
                     </div>
                     {!device.is_current && (
-                      <button type="button" className="btn btn--ghost" disabled={revokingId !== null}
-                        onClick={() => void handleRevokeSession(device)}>
+                      <button
+                        type="button"
+                        className="settings-pill-btn"
+                        disabled={revokingId !== null}
+                        onClick={() => void handleRevokeSession(device)}
+                      >
                         {revokingId === device.id ? '正在退出…' : '退出此设备'}
                       </button>
                     )}
                   </li>
                 ))}
-              </ul>}
-        </div>
-      </section>
-
-      <section className="settings-section" aria-labelledby="settings-account-title">
-        <h2 id="settings-account-title">账户</h2>
-        <div className="settings-group">
-          <form onSubmit={handleChangePassword} aria-label="修改密码">
-            <label className="settings-row">
-              <span className="settings-row-label">当前密码</span>
-              <input type="password" autoComplete="current-password" value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)} required />
-            </label>
-            <label className="settings-row">
-              <span className="settings-row-label">新密码</span>
-              <input type="password" autoComplete="new-password" minLength={8} placeholder="至少 8 个字符"
-                value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required />
-            </label>
-            <label className="settings-row">
-              <span className="settings-row-label">确认新密码</span>
-              <input type="password" autoComplete="new-password" minLength={8} value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)} required />
-            </label>
-            {pwError && <p className="alert alert--error settings-password-error" role="alert">{pwError}</p>}
-            <div className="settings-row settings-password-actions">
-              <small>修改密码后，其他设备将退出登录。</small>
-              <button type="submit" className="btn btn--ghost" disabled={pwSaving}>
-                {pwSaving ? '正在修改…' : '修改密码'}
-              </button>
-            </div>
-          </form>
-          <div className="settings-row settings-account-actions">
-            {session.user.role === 'admin' && <a className="btn btn--ghost" href="/admin/">管理后台</a>}
-            <button type="button" className="btn btn--ghost settings-logout" disabled={signingOut}
-              onClick={() => void handleSignOut()}>
-              <Icon name="logout" size={17} /> {signingOut ? '正在退出…' : '退出登录'}
-            </button>
+              </ul>
+            )}
           </div>
-        </div>
-      </section>
-    </div>
+        </section>
+
+        <section className="settings-section" aria-labelledby="settings-password-title">
+          <h2 id="settings-password-title">修改密码</h2>
+          <div className="settings-card">
+            <form onSubmit={handleChangePassword} aria-label="修改密码">
+              <label className="settings-row">
+                <span className="settings-row-label">当前密码</span>
+                <input
+                  type="password"
+                  className="settings-input"
+                  autoComplete="current-password"
+                  value={currentPassword}
+                  onChange={(event) => setCurrentPassword(event.currentTarget.value)}
+                  required
+                />
+              </label>
+              <label className="settings-row">
+                <span className="settings-row-label">新密码</span>
+                <input
+                  type="password"
+                  className="settings-input"
+                  autoComplete="new-password"
+                  minLength={8}
+                  placeholder="至少 8 个字符"
+                  value={newPassword}
+                  onChange={(event) => setNewPassword(event.currentTarget.value)}
+                  required
+                />
+              </label>
+              <label className="settings-row">
+                <span className="settings-row-label">确认新密码</span>
+                <input
+                  type="password"
+                  className="settings-input"
+                  autoComplete="new-password"
+                  minLength={8}
+                  value={confirmPassword}
+                  onChange={(event) => setConfirmPassword(event.currentTarget.value)}
+                  required
+                />
+              </label>
+              {pwError && (
+                <p className="alert alert--error settings-password-error" role="alert">
+                  {pwError}
+                </p>
+              )}
+              <div className="settings-row settings-password-actions">
+                <span className="settings-row-description">修改密码后，其他设备将退出登录。</span>
+                <button type="submit" className="settings-pill-btn" disabled={pwSaving}>
+                  {pwSaving ? '正在修改…' : '修改密码'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </section>
+      </div>
+    </>
   );
 }

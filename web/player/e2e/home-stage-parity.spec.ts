@@ -45,14 +45,14 @@ test('derives a signed artwork accent, retains it across shelves, and pages once
   await expect(activeArt(page)).toHaveCSS('animation-name', 'none');
   const pageRail = page.getByRole('navigation', { name: '页面分页' });
   await expect(pageRail.getByRole('button', { name: '下一页：继续观看' })).toBeVisible();
-  await page.getByRole('button', { name: '切换到蓝湾' }).click();
+  await page.getByRole('group', { name: '精选影片' }).getByRole('button', { name: '精选：蓝湾' }).click();
   await expect.poll(() => accent(page)).toMatch(/^hsl\(232 /);
   const heroAccent = await accent(page);
 
   await page.mouse.move(260, 260);
   for (let index = 0; index < 3; index += 1) await page.mouse.wheel(0, 170);
   await expect(selected(page, '继续观看')).toHaveAttribute('aria-current', 'step');
-  await expect(pageRail.locator('.home-page-next')).toHaveCount(0);
+  await expect(pageRail.getByRole('button', { name: '下一页：最新电影' })).toBeVisible();
   await expect(activeArt(page)).toHaveAttribute('src', resumed.backdrop_url);
   expect(await accent(page)).toBe(heroAccent);
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
@@ -70,8 +70,9 @@ test('derives a signed artwork accent, retains it across shelves, and pages once
   await selected(page, '继续观看').focus();
   await expect(pageRail).toHaveCSS('opacity', '1');
   await page.keyboard.press('PageDown');
-  await expect(selected(page, '下一集')).toBeFocused();
-  await expect(selected(page, '下一集')).toHaveAttribute('aria-current', 'step');
+  await expect(selected(page, '最新电影')).toBeFocused();
+  await expect(selected(page, '最新电影')).toHaveAttribute('aria-current', 'step');
+  await expect(pageRail.locator('.home-page-next')).toHaveCount(0);
 });
 
 test('keeps the previous picture while the new frame loads and honors disabled motion', async ({ page }) => {

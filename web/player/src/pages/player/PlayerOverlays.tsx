@@ -3,15 +3,23 @@ import { Icon } from '../../components/Icons';
 import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
 import { usePlayerHud, usePlayerUI } from './playerUIContext.tsx';
 import { MarkerSkipOverlay } from './overlays/MarkerSkipOverlay.tsx';
-import { MobileActionSheet } from './overlays/MobileActionSheet.tsx';
 import { ShortcutsModal } from './overlays/ShortcutsModal.tsx';
 import { UpNextOverlay } from './overlays/UpNextOverlay.tsx';
+import { blurOnPointerClick } from './types.ts';
 
 const HudFeedbackBanner = memo(function HudFeedbackBanner() {
   const { hudFeedback } = usePlayerHud();
+  const pos = hudFeedback?.position ?? 'center';
+  const posClass =
+    pos === 'left'
+      ? 'player-hud-feedback--left'
+      : pos === 'right'
+        ? 'player-hud-feedback--right'
+        : '';
+
   return (
     <div
-      className={`player-hud-feedback ${hudFeedback ? '' : 'is-hidden'}`}
+      className={`player-hud-feedback ${posClass} ${hudFeedback ? '' : 'is-hidden'}`}
       role="status"
       aria-live="polite"
       aria-atomic="true"
@@ -24,7 +32,15 @@ const HudFeedbackBanner = memo(function HudFeedbackBanner() {
 
 export const PlayerOverlays = memo(function PlayerOverlays() {
   const controller = usePlayerController();
-  const { onExit, onTogglePlayPause } = usePlayerUI();
+  const {
+    showResumePill,
+    upNextVisible,
+    qualityOptions,
+    onExit,
+    onTogglePlayPause,
+    onRestartFromBeginning,
+    onSetActivePanel,
+  } = usePlayerUI();
   const { phase, loading, buffering, error, paused, ended } = usePlayerSelector(
     (s) => ({
       phase: s.phase,
@@ -48,15 +64,15 @@ export const PlayerOverlays = memo(function PlayerOverlays() {
           data-testid="player-buffering"
           role="status"
           aria-live="polite"
-          aria-label="Buffering"
+          aria-label="正在缓冲"
         >
-          <div className="spinner" />
+          <span aria-hidden="true" />
         </div>
       )}
 
       {loading && (
         <div className="player-overlay player-overlay--loading" role="status" aria-live="polite">
-          <div className="spinner" aria-hidden="true" />
+          <div className="player-loading-ring" aria-hidden="true" />
           <p>正在准备播放…</p>
         </div>
       )}
@@ -65,25 +81,96 @@ export const PlayerOverlays = memo(function PlayerOverlays() {
         <button
           className="player-icon player-big-play"
           type="button"
-          aria-label="Resume playback"
+          aria-label="继续播放"
           title="继续播放"
-          onClick={onTogglePlayPause}
+          onClick={(e) => {
+            blurOnPointerClick(e);
+            onTogglePlayPause();
+          }}
         >
           <Icon name="play" size={40} />
         </button>
       )}
 
-      {error && (
-        <div className="player-overlay">
-          <p className="alert alert--error" role="alert">
-            {error}
-          </p>
-          <div className="player-overlay__actions">
-            <button type="button" className="btn btn--primary" onClick={controller.retry}>
-              Retry
+      {showResumePill && (
+        <div className="player-resume player-float" data-testid="player-resume-pill">
+          <button
+            type="button"
+            onClick={(e) => {
+              blurOnPointerClick(e);
+              onRestartFromBeginning();
+            }}
+          >
+            <Icon name="replay" size={15} />
+            <span>从头播放</span>
+          </button>
+        </div>
+      )}
+
+      {phase === 'ready' && ended && !upNextVisible && !error && !loading && (
+        <div className="player-ended" data-testid="player-ended-overlay">
+          <h2>播放结束</h2>
+          <div className="player-ended__actions">
+            <button
+              type="button"
+              className="player-ended__primary"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onRestartFromBeginning();
+              }}
+            >
+              重新播放
             </button>
-            <button type="button" className="btn btn--ghost" onClick={onExit}>
-              Back
+            <button
+              type="button"
+              className="player-ended__secondary"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onExit();
+              }}
+            >
+              返回详情
+            </button>
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="player-error" role="alert" data-testid="player-error-overlay">
+          <h1>暂时无法播放</h1>
+          <p>{error}</p>
+          <div className="player-error__actions">
+            <button
+              type="button"
+              className="player-error__primary"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                controller.retry();
+              }}
+            >
+              重试
+            </button>
+            {qualityOptions.length > 1 && (
+              <button
+                type="button"
+                className="player-error__secondary"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  onSetActivePanel('quality');
+                }}
+              >
+                选择画质
+              </button>
+            )}
+            <button
+              type="button"
+              className="player-error__secondary"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onExit();
+              }}
+            >
+              返回详情
             </button>
           </div>
         </div>
@@ -92,7 +179,6 @@ export const PlayerOverlays = memo(function PlayerOverlays() {
       <MarkerSkipOverlay />
       <UpNextOverlay />
       <ShortcutsModal />
-      <MobileActionSheet />
     </>
   );
 });

@@ -13,18 +13,32 @@ export function DetailRecommendationsShelf({ items, onOpenItem, onPlayItem }: {
   const { rail, edges, move, updateEdges } = useDetailRail(items.length);
 
   return (
-    <section className="detail-recommendations" aria-label="相似推荐">
-      <div className="detail-secondary-heading">
-        <h2>相似推荐</h2>
-        <DetailRailControls id={railId} previousLabel="上一组相似影片" nextLabel="下一组相似影片" edges={edges} move={move} />
+    <section className="detail-similar-section detail-recommendations" aria-label="相似推荐">
+      <h2>相似推荐</h2>
+      <div className="detail-similar-rail-wrap">
+        <PosterPreviewProvider>
+          <div id={railId} ref={rail} className="detail-recommendations-rail" onScroll={updateEdges}>
+            {items.map((item) => (
+              <MediaCard
+                key={item.id}
+                item={item}
+                language="zh-CN"
+                surface="similar"
+                onSelect={onOpenItem}
+                onQuickPlay={(entry) => onPlayItem(entry.id)}
+              />
+            ))}
+          </div>
+        </PosterPreviewProvider>
+        <DetailRailControls
+          id={railId}
+          previousLabel="上一组相似影片"
+          nextLabel="下一组相似影片"
+          edges={edges}
+          move={move}
+          arrowClassName="detail-similar-arrow"
+        />
       </div>
-      <PosterPreviewProvider>
-        <div id={railId} ref={rail} className="detail-recommendations-rail" onScroll={updateEdges}>
-          {items.map((item) => (
-            <MediaCard key={item.id} item={item} language="zh-CN" onSelect={onOpenItem} onQuickPlay={(entry) => onPlayItem(entry.id)} />
-          ))}
-        </div>
-      </PosterPreviewProvider>
     </section>
   );
 }

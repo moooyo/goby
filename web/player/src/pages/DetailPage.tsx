@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import type { DetailPlaybackSelection } from '../lib/detailPlaybackSelection.ts';
+import { readArtworkAccent } from '../lib/artworkAccent.ts';
 import { stageDeckCanScroll, useStageDeckGestures, type DeckDirection } from '../lib/stageDeckGestures.ts';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import { api, type ItemDetail, type ItemSummary } from '../lib/api.ts';
@@ -28,11 +29,26 @@ interface DetailPageProps {
   onNotify: (message: string) => void;
 }
 
+interface ChildrenData {
+  seasons: ItemSummary[];
+  episodes: ItemSummary[];
+  tracks: ItemSummary[];
+}
+
 const EPISODE_DETAILS_DELAY_MS = 260;
+const PLAY_PROXIMITY_RADIUS = 110;
+const PLAY_PROPS = ['--play-opacity', '--play-scale', '--play-disc-opacity', '--play-label-opacity', '--play-label-shift'] as const;
 
 function timelineVersion(detail: ItemDetail) {
   const preferred = defaultVersion(detail);
   return playbackAsset(preferred) ? preferred : detail.versions?.find((version) => playbackAsset(version));
+}
+
+function resetPlayProximity(root: HTMLElement | null) {
+  const play = root?.querySelector<HTMLElement>('.central-play');
+  if (!play) return;
+  for (const prop of PLAY_PROPS) play.style.removeProperty(prop);
+  play.setAttribute('data-labels-interactive', 'false');
 }
 
 const panelLabels = {
@@ -58,8 +74,11 @@ function ItemDetailPage({
   const [showListPicker, setShowListPicker] = useState(false);
   const [activePanel, setActivePanel] = useState<Panel>(initialSeasonId ? 'episodes' : 'overview');
   const [failedArtwork, setFailedArtwork] = useState<ReadonlySet<string>>(() => new Set());
+  const [accent, setAccent] = useState<{ url: string; color: string }>();
+  const [episodeStripExpanded, setEpisodeStripExpanded] = useState(false);
 
   const itemQueryKey = ['item', itemId] as const;
+  const childrenQueryKey = ['item', itemId, 'children'] as const;
   const itemQuery = useQuery(itemQueryKey, (signal) => api.getItem(itemId, signal), { staleTimeMs: 30_000 });
   const detail = itemQuery.data;
   const kind = detail?.kind;
@@ -69,8 +88,8 @@ function ItemDetailPage({
     { staleTimeMs: 120_000 },
   ).data?.items;
   const seriesId = kind === 'series' ? itemId : kind === 'season' ? detail?.series_id : undefined;
-  const childrenQuery = useQuery(
-    kind === 'series' || kind === 'season' || kind === 'album' ? (['item', itemId, 'children'] as const) : null,
+  const childrenQuery = useQuery<ChildrenData>(
+    kind === 'series' || kind === 'season' || kind === 'album' ? childrenQueryKey : null,
     async (signal) => {
       if (kind === 'series') {
         const [seasonList, episodeList] = await Promise.all([
@@ -129,7 +148,7 @@ function ItemDetailPage({
   );
 
   function patchCachedDetail(updater: (prev: ItemDetail) => ItemDetail) {
-    queryCache.setQueryData<ItemDetail | undefined>(itemQueryKey, (prev) => prev ? updater(prev) : prev);
+    queryCache.setQueryData<ItemDetail | undefined>(itemQueryKey, (prev) => (prev ? updater(prev) : prev));
   }
 
   async function toggleWatched() {
@@ -150,11 +169,41 @@ function ItemDetailPage({
         },
       }));
       onStateChanged();
-      onNotify(updated.watched ? '已标记为看过' : '已取消看过标记');
+      onNotify(updated.watched ? '已标记为已看' : '已标记为未看');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '无法更新观看状态。');
     } finally {
       setBusyAction(false);
+    }
+  }
+
+  async function toggleEpisodeWatched(episode: ItemSummary) {
+    try {
+      const updated = await api.setWatched(episode.id, !episode.user_state.watched);
+      const nextUserState = {
+        ...episode.user_state,
+        watched: updated.watched,
+        position_ms: updated.position_ms,
+        play_count: updated.play_count,
+        favorite: updated.favorite,
+        last_played_unix: updated.last_played_unix,
+        played_percent: updated.watched ? 100 : 0,
+      };
+      queryCache.setQueryData<ChildrenData | undefined>(childrenQueryKey, (prev) =>
+        prev
+          ? {
+              ...prev,
+              episodes: prev.episodes.map((entry) => (entry.id === episode.id ? { ...entry, user_state: nextUserState } : entry)),
+            }
+          : prev,
+      );
+      queryCache.setQueryData<ItemDetail | undefined>(['item', episode.id] as const, (prev) =>
+        prev ? { ...prev, user_state: nextUserState } : prev,
+      );
+      onStateChanged();
+      onNotify(updated.watched ? '已标记为已看' : '已标记为未看');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '无法更新观看状态。');
     }
   }
 
@@ -165,7 +214,7 @@ function ItemDetailPage({
       const updated = await api.setFavorite(detail.id, !detail.user_state.favorite);
       patchCachedDetail((prev) => ({ ...prev, user_state: { ...prev.user_state, favorite: updated.favorite } }));
       onStateChanged();
-      onNotify(updated.favorite ? '已收藏' : '已取消收藏');
+      onNotify(updated.favorite ? '已加入收藏' : '已取消收藏');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '无法更新收藏状态。');
     } finally {
@@ -194,8 +243,8 @@ function ItemDetailPage({
   }
 
   const backButton = (
-    <button type="button" className="detail-back" onClick={onBack}>
-      <Icon name="back" size={17} /> 返回
+    <button type="button" className="detail-back" aria-label="返回" onClick={onBack}>
+      <Icon name="back" size={24} />
     </button>
   );
 
@@ -205,8 +254,10 @@ function ItemDetailPage({
   const asset = explicitVersion ? playbackAsset(explicitVersion) : detail && automaticPlaybackAsset(detail);
   const adminAsset = asset ?? (explicitVersion ?? (detail && defaultVersion(detail)))?.assets?.[0];
   const isDirector = (entry: { role?: string }) => entry.role?.toLowerCase() === 'director';
-  const people = (detail?.entities ?? []).filter((entry) => entry.kind === 'person')
-    .sort((a, b) => Number(isDirector(b)) - Number(isDirector(a)) || a.sort_order - b.sort_order).slice(0, 12);
+  const people = (detail?.entities ?? [])
+    .filter((entry) => entry.kind === 'person')
+    .sort((a, b) => Number(isDirector(b)) - Number(isDirector(a)) || a.sort_order - b.sort_order)
+    .slice(0, 12);
   const showAdmin = Boolean(isAdmin && isPlayable && adminAsset);
   const panels: Panel[] = ['overview'];
   if (episodes.length) panels.push('episodes');
@@ -216,10 +267,14 @@ function ItemDetailPage({
   if (showAdmin) panels.push('admin');
   const panel = panels.includes(activePanel) ? activePanel : 'overview';
   const panelIndex = panels.indexOf(panel);
-  function selectPanel(key: Panel) {
+  const nextPanel = panels[panelIndex + 1];
+
+  const selectPanel = useCallback((key: Panel) => {
     setActivePanel(key);
     setShowListPicker(false);
-  }
+    setEpisodeStripExpanded(false);
+  }, []);
+
   function stepPanel(direction: DeckDirection) {
     const next = panels[panelIndex + direction];
     if (!next) return false;
@@ -229,31 +284,89 @@ function ItemDetailPage({
   useStageDeckGestures(deck, stepPanel, (direction) => Boolean(panels[panelIndex + direction]));
 
   function onDeckKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if ((event.key !== 'PageUp' && event.key !== 'PageDown') || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
     const target = event.target;
     if (!(target instanceof Element) || target.closest('input,textarea,select,dialog,[role="menu"],[contenteditable]')) return;
-    const direction = event.key === 'PageDown' ? 1 : -1;
-    if (!stageDeckCanScroll(target, event.currentTarget, direction) && stepPanel(direction)) {
+    if (event.key === ' ' && target.closest('button,a')) return;
+
+    if (event.key === 'Home' || event.key === 'End') {
+      if (event.shiftKey) return;
+      const dest = event.key === 'Home' ? panels[0] : panels[panels.length - 1];
+      if (dest && dest !== panel) {
+        event.preventDefault();
+        selectPanel(dest);
+        event.currentTarget.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    let direction: DeckDirection | 0 = 0;
+    if ((event.key === 'ArrowDown' || event.key === 'PageDown') && !event.shiftKey) direction = 1;
+    else if ((event.key === 'ArrowUp' || event.key === 'PageUp') && !event.shiftKey) direction = -1;
+    else if (event.key === ' ') direction = event.shiftKey ? -1 : 1;
+
+    if (direction !== 0 && !stageDeckCanScroll(target, event.currentTarget, direction) && stepPanel(direction)) {
       event.preventDefault();
       event.currentTarget.focus({ preventScroll: true });
     }
   }
 
+  function onStagePointerMove(event: PointerEvent<HTMLDivElement>) {
+    if (event.pointerType === 'touch') return;
+    if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
+    const root = event.currentTarget;
+    const play = root.querySelector<HTMLElement>('.central-play');
+    if (!play) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('.detail-episode-strip,.detail-playback-menu,.detail-page-rail')) {
+      resetPlayProximity(root);
+      return;
+    }
+    const disc = play.querySelector<HTMLElement>('.play-disc');
+    if (!disc) return;
+    const discRect = disc.getBoundingClientRect();
+    const radius = discRect.width / 2;
+    const dx = event.clientX - (discRect.left + radius);
+    const dy = event.clientY - (discRect.top + discRect.height / 2);
+    const playRect = play.getBoundingClientRect();
+    const out = (v: number, a: number, c: number) => (v < a ? a - v : v > c ? v - c : 0);
+    const dBox = Math.hypot(out(event.clientX, playRect.left, playRect.right), out(event.clientY, playRect.top, playRect.bottom));
+    const shown = play.getAttribute('data-labels-interactive') === 'true';
+    const dist = Math.min(Math.max(0, Math.hypot(dx, dy) - radius), shown ? dBox : Infinity);
+    const prox = Math.max(0, 1 - dist / PLAY_PROXIMITY_RADIUS);
+    const smooth = prox * prox * (3 - 2 * prox);
+    const label = Math.min(1, Math.max(0, (prox - 0.55) / 0.4));
+    play.style.setProperty('--play-opacity', String(smooth));
+    play.style.setProperty('--play-scale', String(0.9 + 0.1 * smooth));
+    play.style.setProperty('--play-disc-opacity', String(0.06 + 0.16 * smooth));
+    play.style.setProperty('--play-label-opacity', String(label));
+    play.style.setProperty('--play-label-shift', `${(1 - label) * 6}px`);
+    play.setAttribute('data-labels-interactive', String(label > 0.6));
+  }
+
+  function onStagePointerLeave(event: PointerEvent<HTMLDivElement>) {
+    resetPlayProximity(event.currentTarget);
+  }
+
   if (!detail) {
     return (
       <div ref={deck} className="detail-stage">
-        <div className="detail-nav">{backButton}</div>
+        {backButton}
         <section className="detail-state" role="status" aria-busy={itemQuery.isLoading}>
           {itemQuery.isLoading ? <p>正在载入详情…</p> : (
-            <><h1>无法载入详情</h1><p>{itemQuery.error?.message || '该媒体不可用。'}</p>
-              <button type="button" className="btn btn--ghost" onClick={() => void itemQuery.refetch()}>重试</button></>
+            <>
+              <h1>无法载入详情</h1>
+              <p>{itemQuery.error?.message || '该媒体不可用。'}</p>
+              <button type="button" className="btn btn--ghost" onClick={() => void itemQuery.refetch()}>重试</button>
+            </>
           )}
         </section>
       </div>
     );
   }
 
-  const labelForPanel = (key: Panel) => key === 'people' && !people.length ? '相似推荐' : panelLabels[key];
+  const labelForPanel = (key: Panel) => (key === 'people' && !people.length ? '相似推荐' : panelLabels[key]);
+  const isSecondaryPanel = panel === 'people' || panel === 'media' || panel === 'admin' || panel === 'tracks';
   const wideArtwork = detail.artwork_urls?.backdrop || detail.backdrop_url;
   const posterArtwork = detail.artwork_urls?.poster || detail.poster_url;
   const artwork = [
@@ -265,41 +378,123 @@ function ItemDetailPage({
     { url: posterArtwork, isPoster: true },
   ].find((candidate) => candidate.url && !failedArtwork.has(candidate.url));
   const artworkUrl = artwork?.url;
+  const detailAccent = artworkUrl && accent?.url === artworkUrl ? accent.color : undefined;
+  const stageStyle: CSSProperties | undefined = detailAccent
+    ? ({
+        '--detail-accent': detailAccent,
+        '--accent': detailAccent,
+        '--detail-accent-soft': `color-mix(in srgb, ${detailAccent} 16%, transparent)`,
+        '--detail-accent-line': `color-mix(in srgb, ${detailAccent} 55%, transparent)`,
+        '--detail-accent-glow': `color-mix(in srgb, ${detailAccent} 42%, transparent)`,
+      } as CSSProperties)
+    : undefined;
+
+  const mediaFallbackArtwork = episodeMediaId
+    ? (episodeMediaQuery.data?.artwork_urls?.backdrop || episodeMediaQuery.data?.backdrop_url || focusedEpisode?.backdrop_url || wideArtwork || posterArtwork)
+    : (wideArtwork || posterArtwork);
 
   return (
-    <div ref={deck} className="detail-stage" data-panel={panel} tabIndex={-1} onKeyDown={onDeckKeyDown}>
-      {artworkUrl && (
-        <img key={artworkUrl} className={`detail-stage-art${artwork?.isPoster ? ' is-poster' : ''}`}
-          src={api.resolveMediaUrl(artworkUrl)} alt=""
-          onError={() => setFailedArtwork((previous) => new Set(previous).add(artworkUrl))} />
+    <div
+      ref={deck}
+      className="detail-stage"
+      data-panel={panel}
+      style={stageStyle}
+      tabIndex={-1}
+      onKeyDown={onDeckKeyDown}
+      onPointerMove={onStagePointerMove}
+      onPointerLeave={onStagePointerLeave}
+    >
+      <div className="detail-stage-backdrop-wrap" aria-hidden="true">
+        {artworkUrl && (
+          <img
+            key={artworkUrl}
+            className={`detail-stage-art${artwork?.isPoster ? ' is-poster' : ''}${isSecondaryPanel ? ' is-blurred' : ''}`}
+            src={api.resolveMediaUrl(artworkUrl)}
+            alt=""
+            onLoad={(event) => {
+              const color = readArtworkAccent(event.currentTarget);
+              if (color) setAccent({ url: artworkUrl, color });
+            }}
+            onError={() => setFailedArtwork((previous) => new Set(previous).add(artworkUrl))}
+          />
+        )}
+      </div>
+      <StageMediaPreview
+        className="detail-stage-preview"
+        itemId={panel === 'episodes' ? focusedEpisode?.id : detail.id}
+        enabled={panel === 'episodes' || (panel === 'overview' && (kind === 'movie' || kind === 'series' || kind === 'episode'))}
+      />
+      <div className="detail-stage-scrims" aria-hidden="true">
+        <div className="background-scrim" />
+        <div className={`background-ambient${isSecondaryPanel ? ' is-active' : ''}`} />
+        <div className={`background-rail-gradient${panel === 'episodes' ? ' is-active' : ''}`} />
+        <div className={`background-rail-dim${panel === 'episodes' && episodeStripExpanded ? ' is-active' : ''}`} />
+      </div>
+
+      {backButton}
+
+      {panels.length > 1 && (
+        <nav className="detail-page-rail page-rail" aria-label="页面分页">
+          {panels.map((key) => (
+            <button
+              key={key}
+              type="button"
+              aria-label={labelForPanel(key)}
+              aria-current={key === panel ? 'step' : undefined}
+              onClick={() => selectPanel(key)}
+            >
+              <span aria-hidden="true" />
+              <em aria-hidden="true">{labelForPanel(key)}</em>
+            </button>
+          ))}
+          {nextPanel && (
+            <button
+              type="button"
+              className="detail-page-next"
+              aria-label={`下一页：${labelForPanel(nextPanel)}`}
+              onClick={() => selectPanel(nextPanel)}
+            >
+              <Icon name="chevronDown" size={14} strokeWidth={2.2} />
+              <em aria-hidden="true">{labelForPanel(nextPanel)}</em>
+            </button>
+          )}
+        </nav>
       )}
-      <StageMediaPreview className="detail-stage-preview" itemId={panel === 'episodes' ? focusedEpisode?.id : detail.id}
-        enabled={panel === 'episodes' || (panel === 'overview' && (kind === 'movie' || kind === 'series' || kind === 'episode'))} />
-      <div className="detail-nav">{backButton}</div>
-      <nav className="detail-page-rail page-rail" aria-label="页面分页">
-        {panels.map((key) => (
-          <button key={key} type="button" aria-label={labelForPanel(key)} aria-current={key === panel ? 'step' : undefined}
-            onClick={() => selectPanel(key)}>
-            <span aria-hidden="true" /><em aria-hidden="true">{labelForPanel(key)}</em>
-          </button>
-        ))}
-      </nav>
-      <div className="deck-panel" data-active="true" aria-label={labelForPanel(panel)}>
+
+      <div key={panel} className="deck-panel" data-active="true" aria-label={labelForPanel(panel)}>
         {panel === 'overview' && (
           <>
-            <DetailHeroSection detail={detail} canPlayItem={isPlayable && Boolean(asset)} versions={isPlayable ? versions : []}
-              selectedVersion={explicitVersion} onSelectVersionId={setSelectedVersionId} asset={asset} albumTracks={tracks}
-              seasonCount={seasons.length} nextEpisodeToPlay={overviewEpisode} allowDownload={allowDownload} allowTranscode={allowTranscode}
+            <DetailHeroSection
+              detail={detail}
+              canPlayItem={isPlayable && Boolean(asset)}
+              versions={isPlayable ? versions : []}
+              selectedVersion={explicitVersion}
+              onSelectVersionId={setSelectedVersionId}
+              asset={asset}
+              albumTracks={tracks}
+              seasonCount={seasons.length}
+              nextEpisodeToPlay={overviewEpisode}
+              allowDownload={allowDownload}
+              allowTranscode={allowTranscode}
               episodesPending={childrenQuery.isLoading || Boolean(childrenQuery.error && !childrenQuery.data)}
-              busyAction={busyAction} onBusyChange={setBusyAction} showListPicker={showListPicker}
-              onToggleListPicker={() => setShowListPicker((show) => !show)} onCloseListPicker={() => setShowListPicker(false)}
-              onPlayItem={(id, restart, initialPlayback) => onPlayItem(
-                id, restart, undefined, id === detail.id ? explicitVersion?.id : undefined, initialPlayback,
-              )}
-              onPlayTracks={onPlayTracks} onEnqueueTrack={onEnqueueTrack}
-              onToggleWatched={() => void toggleWatched()} onToggleFavorite={() => void toggleFavorite()}
-              onDownloadAsset={(id) => void handleDownloadAsset(id)} onNotify={onNotify} />
-            {childrenQuery.isLoading && <p className="detail-child-status" role="status">{kind === 'album' ? '正在载入曲目…' : '正在载入剧集…'}</p>}
+              busyAction={busyAction}
+              onBusyChange={setBusyAction}
+              showListPicker={showListPicker}
+              onToggleListPicker={() => setShowListPicker((show) => !show)}
+              onCloseListPicker={() => setShowListPicker(false)}
+              onPlayItem={(id, restart, initialPlayback) =>
+                onPlayItem(id, restart, undefined, id === detail.id ? explicitVersion?.id : undefined, initialPlayback)
+              }
+              onPlayTracks={onPlayTracks}
+              onEnqueueTrack={onEnqueueTrack}
+              onToggleWatched={() => void toggleWatched()}
+              onToggleFavorite={() => void toggleFavorite()}
+              onDownloadAsset={(id) => void handleDownloadAsset(id)}
+              onNotify={onNotify}
+            />
+            {childrenQuery.isLoading && (
+              <p className="detail-child-status" role="status">{kind === 'album' ? '正在载入曲目…' : '正在载入剧集…'}</p>
+            )}
             {childrenQuery.error && !childrenQuery.data && (
               <div className="detail-child-status" role="status">
                 {kind === 'album' ? '无法载入曲目。' : '无法载入剧集。'}
@@ -309,7 +504,10 @@ function ItemDetailPage({
           </>
         )}
         {panel === 'episodes' && (
-          <DetailEpisodesSection title={detail.title} seasons={seasons} selectedSeasonId={selectedSeasonId}
+          <DetailEpisodesSection
+            title={detail.title}
+            seasons={seasons}
+            selectedSeasonId={selectedSeasonId}
             onSelectSeason={(seasonId) => {
               if (seasonId === selectedSeasonId) return;
               setFocusedEpisodeId(undefined);
@@ -317,13 +515,26 @@ function ItemDetailPage({
               setChosenSeasonId(seasonId);
               onSeasonChange?.(itemId, seasonId);
             }}
-            episodes={episodes} focusedEpisode={focusedEpisode} episodeOverview={episodeDetail?.overview}
-            onFocusEpisode={setFocusedEpisodeId} onResetEpisode={() => setFocusedEpisodeId(undefined)}
-            onOpenItem={onOpenItem} onPlayItem={onPlayItem} />
+            episodes={episodes}
+            focusedEpisode={focusedEpisode}
+            episodeOverview={episodeDetail?.overview}
+            episodeDurationMs={episodeDetail?.duration_ms}
+            onFocusEpisode={setFocusedEpisodeId}
+            onResetEpisode={() => setFocusedEpisodeId(undefined)}
+            onOpenItem={onOpenItem}
+            onPlayItem={onPlayItem}
+            onToggleEpisodeWatched={toggleEpisodeWatched}
+            onStripExpandChange={setEpisodeStripExpanded}
+          />
         )}
         {panel === 'tracks' && (
-          <DetailTracksShelf tracks={tracks} onOpenItem={onOpenItem} onPlayItem={onPlayItem}
-            onPlayTracks={onPlayTracks} onEnqueueTrack={onEnqueueTrack} />
+          <DetailTracksShelf
+            tracks={tracks}
+            onOpenItem={onOpenItem}
+            onPlayItem={onPlayItem}
+            onPlayTracks={onPlayTracks}
+            onEnqueueTrack={onEnqueueTrack}
+          />
         )}
         {panel === 'people' && (
           <div className="detail-secondary-content detail-people-content">
@@ -334,18 +545,31 @@ function ItemDetailPage({
           </div>
         )}
         {panel === 'media' && (
-          <DetailMediaSection key={`${episodeMediaId ?? detail.id}:${selectedVersionId ?? ''}`} itemId={episodeMediaId ?? detail.id}
-            version={episodeMediaId
-              ? (episodeMediaQuery.data ? timelineVersion(episodeMediaQuery.data) : undefined)
-              : explicitVersion ?? timelineVersion(detail)}
-            episode={episodeMediaId ? focusedEpisode : undefined} loading={episodeMediaQuery.isLoading}
-            error={Boolean(episodeMediaQuery.error && !episodeMediaQuery.data)} onRetry={() => void episodeMediaQuery.refetch()} />
+          <DetailMediaSection
+            key={`${episodeMediaId ?? detail.id}:${selectedVersionId ?? ''}`}
+            itemId={episodeMediaId ?? detail.id}
+            title={detail.title}
+            version={
+              episodeMediaId
+                ? (episodeMediaQuery.data ? timelineVersion(episodeMediaQuery.data) : undefined)
+                : explicitVersion ?? timelineVersion(detail)
+            }
+            episode={episodeMediaId ? focusedEpisode : undefined}
+            artworkUrl={mediaFallbackArtwork}
+            loading={episodeMediaQuery.isLoading}
+            error={Boolean(episodeMediaQuery.error && !episodeMediaQuery.data)}
+            onRetry={() => void episodeMediaQuery.refetch()}
+          />
         )}
         {panel === 'admin' && showAdmin && adminAsset && (
-          <div className="detail-admin-panel">
-            <DetailAdminToolsSection key={`admin-tools-${detail.id}-${adminAsset.id}`} detail={detail} asset={adminAsset}
-              onDetailRefreshed={(next) => patchCachedDetail(() => next)} onStateChanged={onStateChanged} onNotify={onNotify} />
-          </div>
+          <DetailAdminToolsSection
+            key={`admin-tools-${detail.id}-${adminAsset.id}`}
+            detail={detail}
+            asset={adminAsset}
+            onDetailRefreshed={(next) => patchCachedDetail(() => next)}
+            onStateChanged={onStateChanged}
+            onNotify={onNotify}
+          />
         )}
       </div>
     </div>

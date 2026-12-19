@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 const path = '**/api/v1/auth/me/viewing-statistics';
-const stats = (page: Page) => page.getByRole('region', { name: '观看统计', exact: true });
+const stats = (page: Page) => page.locator('.settings-statistics[aria-label="观看统计"]');
 
 async function install(page: Page) {
   let viewer = 1;
@@ -26,9 +26,9 @@ test('shows all three directly labelled viewing statistics and the estimate note
   await page.route(path, (route) => route.fulfill({ json: watched }));
   await page.goto('/#/settings');
   const summary = stats(page);
-  await expect(summary.locator('dt')).toHaveText(['看过的电影', '看过的剧集', '已看内容时长（估算）']);
-  await expect(summary.locator('dd')).toHaveText(['2 部', '1 集', '1 小时 30 分钟']);
-  await expect(summary).toContainText('不是实际播放时间');
+  await expect(summary.locator('strong')).toHaveText(['2', '1', '2']);
+  await expect(summary.locator('span')).toHaveText(['部电影', '集剧集', '小时']);
+  await expect(summary).toHaveAttribute('aria-description', /不是实际播放时间/);
   await page.setViewportSize({ width: 375, height: 812 });
   await expect(summary).toBeVisible();
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
@@ -47,11 +47,12 @@ test('hides an all-zero account, but distinguishes a failed request from measure
   await expect(stats(page)).toHaveCount(0);
   response = 'error';
   await page.reload();
-  await expect(stats(page)).toContainText('暂时无法载入观看统计。');
-  await expect(stats(page).locator('dd')).toHaveCount(0);
+  await expect(stats(page)).toHaveAttribute('role', 'status');
+  await expect(stats(page)).toHaveAttribute('aria-description', /暂时无法载入观看统计/);
+  await expect(stats(page).locator('strong')).toHaveText(['—', '—', '—']);
   response = 'watched';
   await stats(page).getByRole('button', { name: '重试观看统计' }).click();
-  await expect(stats(page).locator('dd')).toHaveText(['1 部', '0 集', '0 小时']);
+  await expect(stats(page).locator('strong')).toHaveText(['1', '0', '0']);
 });
 
 test('ignores a late response from an earlier account', async ({ page }) => {
@@ -71,7 +72,7 @@ test('ignores a late response from an earlier account', async ({ page }) => {
   fixture.setViewer(2);
   await page.reload({ waitUntil: 'domcontentloaded' });
   await expect(page.getByRole('heading', { name: 'viewer-2' })).toBeVisible();
-  await expect(stats(page).locator('dd').first()).toHaveText('3 部');
+  await expect(stats(page).locator('strong').first()).toHaveText('3');
   delayed.resolve();
-  await expect(stats(page).locator('dd').first()).toHaveText('3 部');
+  await expect(stats(page).locator('strong').first()).toHaveText('3');
 });

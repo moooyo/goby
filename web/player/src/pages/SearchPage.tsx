@@ -1,17 +1,34 @@
-import { useEffect, useRef, useState } from 'react';
-import { api, type CatalogSuggestion, type ItemKind, type ItemSummary } from '../lib/api.ts';
-import { parseBrowseYear, parseGenreQuery, parseSearchQuery, parseVideoBrowseQuery, serializeGenreQuery, serializeSearchQuery, serializeVideoBrowseQuery } from '../lib/routeQuery.ts';
-import { SearchGenreCards, SearchGenreResults } from './SearchGenres';
-import { SearchVideoBrowse, VideoBrowseFilters } from './SearchVideoBrowse';
-import { loadRecentSearches, rememberSearch, saveRecentSearches, SEARCH_INPUT_LIMIT, suggestSearchTitles } from '../lib/searchSuggestions.ts';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useQuery } from '@goby/shared/queryCache';
+import { api, type CatalogSuggestion, type ItemSummary } from '../lib/api.ts';
+import {
+  GENRE_OFFSET_LIMIT,
+  GENRE_PAGE_SIZE,
+  parseBrowseYear,
+  parseGenreQuery,
+  parseSearchQuery,
+  parseVideoBrowseQuery,
+  serializeSearchQuery,
+  serializeVideoBrowseQuery,
+  type VideoBrowseKind,
+} from '../lib/routeQuery.ts';
+import {
+  loadRecentSearches,
+  rememberSearch,
+  saveRecentSearches,
+  SEARCH_INPUT_LIMIT,
+} from '../lib/searchSuggestions.ts';
+import { EmptyState } from '../components/EmptyState';
+import { Icon } from '../components/Icons';
 import { MediaCard } from '../components/MediaCard';
 import { PosterPreviewProvider } from '../components/PosterPreview';
-import { Icon } from '../components/Icons';
+import { genreLabel, SearchGenreCards } from './SearchGenres';
 import '../styles/catalog-handoff.css';
 
 interface SearchPageProps {
   userId: number;
-  suggestedTitles: readonly string[];
+  suggestedTitles?: readonly string[];
+  hasLibrary?: boolean;
   routeQuery?: string;
   onQueryChange?: (query: string) => void;
   onNavigateQuery: (query: string) => void;
@@ -19,60 +36,159 @@ interface SearchPageProps {
   onPlayItem: (item: ItemSummary, restart?: boolean) => void;
 }
 
-const SEARCH_LIMIT = 40;
-const KIND_CHIPS: Array<{ label: string; kind?: ItemKind }> = [
-  { label: '全部' },
-  { label: '电影', kind: 'movie' },
-  { label: '剧集', kind: 'series' },
-  { label: '单集', kind: 'episode' },
-  { label: '专辑', kind: 'album' },
-  { label: '曲目', kind: 'track' },
+interface SearchFilters {
+  kind?: VideoBrowseKind;
+  libraryId?: number;
+  genre?: string;
+  personId?: number;
+  personName?: string;
+  year?: number;
+  minHeight?: number;
+}
+
+const SEARCH_PAGE_STEP = 40;
+const SEARCH_MAX_LIMIT = 100;
+
+const QUALITY_OPTIONS: readonly { height: number | undefined; label: string }[] = [
+  { height: undefined, label: '全部' },
+  { height: 2160, label: '4K' },
+  { height: 1080, label: '1080p' },
+  { height: 720, label: '720p' },
 ];
+
+function qualityLabel(height?: number): string {
+  return QUALITY_OPTIONS.find((entry) => entry.height === height)?.label ?? `${height}p`;
+}
+
+function decodeSearchRoute(routeQuery?: string): { q: string; filters: SearchFilters } {
+  const browse = parseVideoBrowseQuery(routeQuery, true);
+  if (browse) {
+    return {
+      q: '',
+      filters: {
+        kind: browse.kind,
+        libraryId: browse.libraryId,
+        genre: browse.genre,
+        personId: browse.personId,
+        personName: browse.personName,
+        year: browse.year,
+        minHeight: browse.minHeight,
+      },
+    };
+  }
+  const genreOnly = parseGenreQuery(routeQuery);
+  if (genreOnly) {
+    return { q: '', filters: { genre: genreOnly.genre } };
+  }
+  const search = parseSearchQuery(routeQuery);
+  return { q: search.q, filters: {} };
+}
+
+function hasAnyFilter(filters: SearchFilters): boolean {
+  return Boolean(
+    filters.year ||
+      filters.minHeight ||
+      filters.genre ||
+      filters.personId ||
+      filters.kind ||
+      filters.libraryId,
+  );
+}
 
 type SearchResult = { key: string; items: ItemSummary[] } | { key: string; error: true };
 
 export function SearchPage(props: SearchPageProps) {
-  const videoBrowse = parseVideoBrowseQuery(props.routeQuery);
-  const genreView = parseGenreQuery(props.routeQuery);
   return (
     <PosterPreviewProvider key={props.routeQuery ?? ''}>
-      {videoBrowse ? (
-        <div className="page page--search catalog-handoff catalog-handoff--search">
-          <SearchVideoBrowse state={videoBrowse} onChange={(state) => props.onNavigateQuery(serializeVideoBrowseQuery(state))}
-            onClear={() => props.onNavigateQuery('')}
-            onOpenItem={props.onOpenItem} onPlayItem={props.onPlayItem} />
-        </div>
-      ) : genreView ? (
-        <div className="page page--search catalog-handoff catalog-handoff--search">
-          <SearchGenreResults {...genreView}
-            onPageChange={(page) => props.onNavigateQuery(serializeGenreQuery(genreView.genre, page))}
-            onClear={() => props.onNavigateQuery('')}
-            onOpenItem={props.onOpenItem} onPlayItem={props.onPlayItem} />
-        </div>
-      ) : <CatalogSearch {...props} />}
+      <CatalogSearch {...props} />
     </PosterPreviewProvider>
   );
 }
 
-function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onNavigateQuery, onOpenItem, onPlayItem }: SearchPageProps) {
-  const initial = parseSearchQuery(routeQuery);
+function CatalogSearch({
+  userId,
+  hasLibrary = true,
+  routeQuery,
+  onQueryChange,
+  onNavigateQuery,
+  onOpenItem,
+  onPlayItem,
+}: SearchPageProps) {
+  const initial = decodeSearchRoute(routeQuery);
   const [query, setQuery] = useState(initial.q);
-  const [selectedKind, setSelectedKind] = useState(initial.kind);
-  const [filtersExpanded, setFiltersExpanded] = useState(false);
+  const [filters, setFilters] = useState<SearchFilters>(initial.filters);
+  const [menu, setMenu] = useState<'year' | 'quality' | null>(null);
+  const [yearInput, setYearInput] = useState(initial.filters.year?.toString() ?? '');
+  const [searchLimit, setSearchLimit] = useState(SEARCH_PAGE_STEP);
   const [result, setResult] = useState<SearchResult>();
   const [suggestions, setSuggestions] = useState<{ key: string; entries: CatalogSuggestion[] }>();
   const [retryNonce, setRetryNonce] = useState(0);
   const [recent, setRecent] = useState(() => loadRecentSearches(userId));
+  const [extraBrowse, setExtraBrowse] = useState<{
+    key: string;
+    items: ItemSummary[];
+    loading: boolean;
+    error: boolean;
+  }>({ key: '', items: [], loading: false, error: false });
+
   const inputRef = useRef<HTMLInputElement>(null);
+  const filterBarRef = useRef<HTMLDivElement>(null);
+  const yearButtonRef = useRef<HTMLButtonElement>(null);
+  const qualityButtonRef = useRef<HTMLButtonElement>(null);
+  const prevRouteQueryRef = useRef(routeQuery);
+
+  // Sync external route query changes (e.g. browser back/forward).
+  useEffect(() => {
+    if (prevRouteQueryRef.current !== routeQuery) {
+      prevRouteQueryRef.current = routeQuery;
+      const decoded = decodeSearchRoute(routeQuery);
+      setQuery(decoded.q);
+      setFilters(decoded.filters);
+      setYearInput(decoded.filters.year?.toString() ?? '');
+      setSearchLimit(SEARCH_PAGE_STEP);
+      setMenu(null);
+    }
+  }, [routeQuery]);
+
+  // Dismiss open filter popover on outside pointerdown or Escape.
+  useEffect(() => {
+    if (!menu) return;
+    const onOutside = (event: PointerEvent) => {
+      if (!filterBarRef.current?.contains(event.target as Node)) setMenu(null);
+    };
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setMenu(null);
+      (menu === 'year' ? yearButtonRef : qualityButtonRef).current?.focus();
+    };
+    document.addEventListener('pointerdown', onOutside);
+    document.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('pointerdown', onOutside);
+      document.removeEventListener('keydown', onEscape);
+    };
+  }, [menu]);
+
   const trimmed = query.trim();
-  const requestKey = JSON.stringify([trimmed, selectedKind, retryNonce]);
-  const current = result?.key === requestKey ? result : undefined;
-  const results = current && 'items' in current ? current.items : undefined;
-  const error = current && 'error' in current;
-  const recentSuggestions = recent.filter((term) => term.toLowerCase() !== trimmed.toLowerCase());
-  const titleSuggestions = suggestSearchTitles(suggestedTitles, trimmed, recent);
-  const showSuggestions = (!trimmed || results?.length === 0) && (recent.length > 0 || titleSuggestions.length > 0);
-  const entitySuggestions = suggestions?.key === requestKey ? suggestions.entries : [];
+  const isFilterMode = hasAnyFilter(filters);
+  const showResultsArea = Boolean(trimmed || isFilterMode);
+
+  const commitRoute = useCallback(
+    (nextQuery: string, nextFilters: SearchFilters, push = false) => {
+      const serialized = hasAnyFilter(nextFilters)
+        ? serializeVideoBrowseQuery({ ...nextFilters, page: 1 }, true)
+        : serializeSearchQuery({ q: nextQuery });
+      prevRouteQueryRef.current = serialized || undefined;
+      if (push) {
+        onNavigateQuery(serialized);
+      } else if (onQueryChange) {
+        onQueryChange(serialized);
+      } else {
+        onNavigateQuery(serialized);
+      }
+    },
+    [onNavigateQuery, onQueryChange],
+  );
 
   function remember(term: string) {
     if (!term.trim() || term.trim().length > SEARCH_INPUT_LIMIT) return;
@@ -81,35 +197,68 @@ function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onN
     saveRecentSearches(userId, next);
   }
 
-  function chooseSuggestion(term: string) {
-    updateSearch(term, undefined);
-    remember(term);
+  function updateKeyword(nextQuery: string) {
+    setQuery(nextQuery);
+    setSearchLimit(SEARCH_PAGE_STEP);
+    if (isFilterMode) {
+      setFilters({});
+      setYearInput('');
+    }
+    commitRoute(nextQuery, {}, false);
+  }
+
+  function applyFilters(patch: Partial<SearchFilters>, options?: { replace?: boolean }) {
+    const nextFilters: SearchFilters = options?.replace ? { ...patch } : { ...filters, ...patch };
+    setQuery('');
+    setFilters(nextFilters);
+    setYearInput(nextFilters.year?.toString() ?? '');
+    setMenu(null);
+    commitRoute('', nextFilters, false);
+  }
+
+  function clearAllFilters() {
+    setQuery('');
+    setFilters({});
+    setYearInput('');
+    setMenu(null);
+    commitRoute('', {}, false);
     inputRef.current?.focus();
   }
 
-  function updateSearch(q: string, kind: ItemKind | undefined) {
-    setQuery(q);
-    setSelectedKind(kind);
-    onQueryChange?.(serializeSearchQuery({ q, kind }));
+  function chooseRecentTerm(term: string) {
+    setQuery(term);
+    setFilters({});
+    setYearInput('');
+    setSearchLimit(SEARCH_PAGE_STEP);
+    remember(term);
+    commitRoute(term, {}, false);
+    inputRef.current?.focus();
   }
 
+  // Keyword search effect (/api/v1/search + /api/v1/search/suggestions).
+  const requestKey = JSON.stringify([trimmed, searchLimit, retryNonce]);
   useEffect(() => {
-    if (!trimmed) return;
+    if (!hasLibrary || !trimmed || isFilterMode) return;
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       if (trimmed.length >= 2 && trimmed.length <= 80) {
-        void api.v1('searchCatalogSuggestions', { query: { q: trimmed }, options: { signal: controller.signal } }).then(({ suggestions: entries }) => {
-          if (!controller.signal.aborted) setSuggestions({ key: requestKey, entries });
-        }).catch(() => {
-          // Metadata suggestions are optional and must not hide normal search results.
-        });
+        void api
+          .v1('searchCatalogSuggestions', {
+            query: { q: trimmed },
+            options: { signal: controller.signal },
+          })
+          .then(({ suggestions: entries }) => {
+            if (!controller.signal.aborted) setSuggestions({ key: requestKey, entries });
+          })
+          .catch(() => {
+            // Optional entity suggestions must not block search results.
+          });
       }
       try {
-        const response = await api.search(trimmed, {
-          kinds: selectedKind ? [selectedKind] : undefined,
-          limit: SEARCH_LIMIT,
-        }, controller.signal);
-        if (!controller.signal.aborted) setResult({ key: requestKey, items: response.items ?? [] });
+        const response = await api.search(trimmed, { limit: searchLimit }, controller.signal);
+        if (!controller.signal.aborted) {
+          setResult({ key: requestKey, items: response.items ?? [] });
+        }
       } catch {
         if (!controller.signal.aborted) setResult({ key: requestKey, error: true });
       }
@@ -118,136 +267,505 @@ function CatalogSearch({ userId, suggestedTitles, routeQuery, onQueryChange, onN
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [trimmed, selectedKind, requestKey]);
+  }, [hasLibrary, trimmed, isFilterMode, searchLimit, requestKey]);
+
+  // Browse filter query (/api/v1/browse) for year, quality, genre, person.
+  const browseKey = JSON.stringify([
+    filters.kind ?? '',
+    filters.libraryId ?? 0,
+    filters.genre ?? '',
+    filters.personId ?? 0,
+    filters.year ?? 0,
+    filters.minHeight ?? 0,
+  ]);
+  const browseQuery = useQuery(
+    hasLibrary && isFilterMode ? ['search-browse', browseKey] : null,
+    (signal) =>
+      api.v1('browseCatalog', {
+        query: {
+          kind: filters.kind,
+          library_id: filters.libraryId,
+          genre: filters.genre,
+          person_id: filters.personId,
+          year: filters.year,
+          min_height: filters.minHeight,
+          offset: 0,
+          limit: GENRE_PAGE_SIZE,
+        },
+        options: { signal },
+      }),
+    { staleTimeMs: 30_000 },
+  );
+
+  const extraItems = extraBrowse.key === browseKey ? extraBrowse.items : [];
+  const loadingMoreBrowse = extraBrowse.key === browseKey && extraBrowse.loading;
+  const loadMoreBrowseError = extraBrowse.key === browseKey && extraBrowse.error;
+
+  const browseFirstItems = browseQuery.data?.items ?? [];
+  const browseSeenIds = new Set(browseFirstItems.map((item) => item.id));
+  const browseItems = [
+    ...browseFirstItems,
+    ...extraItems.filter((item) => {
+      if (browseSeenIds.has(item.id)) return false;
+      browseSeenIds.add(item.id);
+      return true;
+    }),
+  ];
+  const browseTotal = browseQuery.data?.total ?? 0;
+  const browseHasMore = Boolean(
+    browseQuery.data &&
+      browseItems.length < browseTotal &&
+      browseItems.length < GENRE_OFFSET_LIMIT,
+  );
+
+  async function handleLoadMoreBrowse() {
+    if (loadingMoreBrowse || !browseHasMore) return;
+    const nextOffset = browseItems.length;
+    setExtraBrowse({ key: browseKey, items: extraItems, loading: true, error: false });
+    try {
+      const next = await api.v1('browseCatalog', {
+        query: {
+          kind: filters.kind,
+          library_id: filters.libraryId,
+          genre: filters.genre,
+          person_id: filters.personId,
+          year: filters.year,
+          min_height: filters.minHeight,
+          offset: nextOffset,
+          limit: GENRE_PAGE_SIZE,
+        },
+      });
+      setExtraBrowse((prev) => {
+        if (prev.key !== browseKey) return prev;
+        return {
+          key: browseKey,
+          items: [...prev.items, ...next.items],
+          loading: false,
+          error: false,
+        };
+      });
+    } catch {
+      setExtraBrowse((prev) =>
+        prev.key === browseKey ? { ...prev, loading: false, error: true } : prev,
+      );
+    }
+  }
+
+  const currentSearch = result?.key === requestKey ? result : undefined;
+  const keywordItems = currentSearch && 'items' in currentSearch ? currentSearch.items : undefined;
+  const keywordError = Boolean(currentSearch && 'error' in currentSearch);
+  const entitySuggestions = suggestions?.key === requestKey ? suggestions.entries : [];
+
+  const recentSuggestions = recent.filter((term) => term.toLowerCase() !== trimmed.toLowerCase());
+  const validYearInput = parseBrowseYear(yearInput);
+
+  const filterContextParts = [
+    filters.personName || (filters.personId ? '该演职员' : ''),
+    filters.genre ? genreLabel(filters.genre) : '',
+    filters.year ? `${filters.year} 年` : '',
+    filters.minHeight ? qualityLabel(filters.minHeight) : '',
+    filters.kind === 'movie' ? '电影' : filters.kind === 'series' ? '剧集' : '',
+  ].filter(Boolean);
+  const filterContext = filterContextParts.join(' · ') || '符合条件';
+
+  const countPrefix = filters.personName
+    ? `${filters.personName}的作品 · `
+    : filters.genre
+      ? `${genreLabel(filters.genre)} · `
+      : '';
+
+  const yearLabel = filters.year ? `年份 · ${filters.year}` : '年份';
+  const qualLabel = filters.minHeight ? `画质 · ${qualityLabel(filters.minHeight)}` : '画质';
+
+  function renderRecentSection(showClearButton: boolean) {
+    if (recentSuggestions.length === 0) return null;
+    return (
+      <section className="catalog-recent-searches" aria-label="最近搜索">
+        <div className="catalog-section-heading">
+          <h2>最近搜索</h2>
+          {showClearButton && (
+            <button
+              type="button"
+              aria-label="清除最近搜索"
+              onClick={() => {
+                setRecent([]);
+                saveRecentSearches(userId, []);
+                inputRef.current?.focus();
+              }}
+            >
+              清除
+            </button>
+          )}
+        </div>
+        <div className="catalog-search-chips" role="group" aria-label="最近搜索词">
+          {recentSuggestions.map((term) => (
+            <button key={term} type="button" onClick={() => chooseRecentTerm(term)}>
+              <Icon name="search" size={14} />
+              <span>{term}</span>
+            </button>
+          ))}
+        </div>
+      </section>
+    );
+  }
 
   return (
     <div className="page page--search catalog-handoff catalog-handoff--search">
+      <div className="cat-bg cat-bg--ambient" aria-hidden="true" />
+
       <header className="catalog-handoff__search-header">
-        <form className="catalog-handoff__search-box" role="search" onSubmit={(event) => {
-          event.preventDefault();
-          remember(trimmed);
-        }}>
+        <form
+          className="catalog-search-box"
+          role="search"
+          onSubmit={(event) => {
+            event.preventDefault();
+            remember(trimmed);
+          }}
+        >
           <Icon name="search" size={22} />
-          <input ref={inputRef} type="search" value={query} maxLength={SEARCH_INPUT_LIMIT} autoFocus
-            placeholder="搜索电影、剧集、单集或音乐"
-            aria-label="搜索媒体库" onChange={(event) => updateSearch(event.target.value, selectedKind)} />
+          <input
+            ref={inputRef}
+            type="search"
+            value={query}
+            maxLength={SEARCH_INPUT_LIMIT}
+            autoFocus
+            placeholder="搜索片名、演员、导演、类型或年份"
+            aria-label="搜索媒体库"
+            onChange={(event) => updateKeyword(event.target.value)}
+          />
           {query && (
-            <button type="button" aria-label="清除搜索" onClick={() => {
-              updateSearch('', selectedKind);
-              inputRef.current?.focus();
-            }}><Icon name="close" size={16} /></button>
+            <button
+              type="button"
+              aria-label="清除搜索"
+              onClick={() => {
+                updateKeyword('');
+                inputRef.current?.focus();
+              }}
+            >
+              <Icon name="close" size={16} />
+            </button>
           )}
         </form>
-        <div className="catalog-search-controls">
-          <div className="catalog-handoff__segments" role="group" aria-label="搜索结果类型">
-            {KIND_CHIPS.map((chip) => (
-              <button key={chip.label} type="button" aria-pressed={selectedKind === chip.kind}
-                onClick={() => updateSearch(query, chip.kind)}>{chip.label}</button>
-            ))}
+
+        {hasLibrary && (
+          <div className="catalog-search-filters" ref={filterBarRef}>
+            <div className="catalog-menu-anchor">
+              <button
+                type="button"
+                ref={yearButtonRef}
+                className={`catalog-tool${menu === 'year' ? ' is-open' : ''}${filters.year ? ' is-active' : ''}`}
+                aria-expanded={menu === 'year'}
+                aria-controls={menu === 'year' ? 'search-year-menu' : undefined}
+                onClick={() => {
+                  if (menu === 'year') {
+                    setMenu(null);
+                  } else {
+                    setYearInput(filters.year?.toString() ?? '');
+                    setMenu('year');
+                  }
+                }}
+              >
+                <span>{yearLabel}</span>
+                <Icon name="chevronDown" size={14} />
+              </button>
+              {menu === 'year' && (
+                <form
+                  id="search-year-menu"
+                  className="catalog-menu catalog-menu--year"
+                  role="dialog"
+                  aria-label="按上映年份筛选"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (validYearInput) {
+                      applyFilters({ year: validYearInput });
+                    }
+                  }}
+                >
+                  <div className="catalog-menu-label">上映年份</div>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={4}
+                    className="catalog-year-input"
+                    placeholder="例如 2024"
+                    aria-label="上映年份"
+                    autoFocus
+                    value={yearInput}
+                    onChange={(event) =>
+                      setYearInput(event.currentTarget.value.replace(/\D/g, '').slice(0, 4))
+                    }
+                  />
+                  {trimmed && (
+                    <p className="catalog-filter-note">
+                      应用后将退出名称搜索，按年份和画质浏览影片。
+                    </p>
+                  )}
+                  <div className="catalog-year-actions">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setYearInput('');
+                        if (filters.year) {
+                          applyFilters({ year: undefined });
+                        } else {
+                          setMenu(null);
+                        }
+                      }}
+                    >
+                      全部年份
+                    </button>
+                    <button type="submit" disabled={!validYearInput}>
+                      应用
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+
+            <div className="catalog-menu-anchor">
+              <button
+                type="button"
+                ref={qualityButtonRef}
+                className={`catalog-tool${menu === 'quality' ? ' is-open' : ''}${filters.minHeight ? ' is-active' : ''}`}
+                aria-expanded={menu === 'quality'}
+                aria-controls={menu === 'quality' ? 'search-quality-menu' : undefined}
+                onClick={() => setMenu(menu === 'quality' ? null : 'quality')}
+              >
+                <span>{qualLabel}</span>
+                <Icon name="chevronDown" size={14} />
+              </button>
+              {menu === 'quality' && (
+                <div
+                  id="search-quality-menu"
+                  className="catalog-menu catalog-menu--filter"
+                  role="dialog"
+                  aria-label="按画质筛选"
+                >
+                  <div className="catalog-menu-label">画质</div>
+                  <div className="catalog-resolution" role="group" aria-label="画质">
+                    {QUALITY_OPTIONS.map((option) => (
+                      <button
+                        key={option.label}
+                        type="button"
+                        className={filters.minHeight === option.height ? 'is-active' : undefined}
+                        aria-pressed={filters.minHeight === option.height}
+                        onClick={() => {
+                          if (option.height === undefined && !isFilterMode) {
+                            setMenu(null);
+                            return;
+                          }
+                          applyFilters({ minHeight: option.height });
+                        }}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                  {trimmed && (
+                    <p className="catalog-filter-note">
+                      应用后将退出名称搜索，按年份和画质浏览影片。
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
-          <button type="button" className="catalog-handoff__tool catalog-search-controls__toggle"
-            aria-controls="catalog-search-filters" aria-expanded={filtersExpanded} onClick={() => setFiltersExpanded(!filtersExpanded)}>年份与画质</button>
-        </div>
-        <div id="catalog-search-filters" className="catalog-search-filters" data-expanded={filtersExpanded}>
-          <VideoBrowseFilters state={{ page: 1, kind: selectedKind === 'movie' || selectedKind === 'series' ? selectedKind : undefined }}
-            onChange={(patch) => onNavigateQuery(serializeVideoBrowseQuery({
-              page: 1, kind: selectedKind === 'movie' || selectedKind === 'series' ? selectedKind : undefined, ...patch,
-            }))} />
-        </div>
-        {parseBrowseYear(trimmed) && <button type="button" className="catalog-handoff__text-button video-browse-year-hint"
-          onClick={() => onNavigateQuery(serializeVideoBrowseQuery({ year: Number(trimmed), page: 1 }))}>浏览 {trimmed} 年作品</button>}
+        )}
       </header>
 
-      <div className={`catalog-handoff__results${showSuggestions ? ' has-search-suggestions' : ''}`}>
-        {entitySuggestions.length > 0 && <section className="video-browse-suggestions" aria-label="演职员和类型建议">
-          <div className="search-suggestions__chips">{entitySuggestions.map(({ kind, name, person_id: personId }) => (
-            <button type="button" key={`${kind}:${personId ?? name}`} onClick={() => {
-              remember(trimmed);
-              onNavigateQuery(serializeVideoBrowseQuery(kind === 'person' && personId
-                ? { personId, personName: name, page: 1 } : { genre: name, page: 1 }));
-            }}><Icon name={kind === 'person' ? 'info' : 'movie'} size={15} /><span>{name}<small>{kind === 'person' ? '演职员' : '类型'}</small></span></button>
-          ))}</div>
-        </section>}
-        {!trimmed ? (
-          <section className="catalog-handoff__empty search-idle">
-            <span className="catalog-handoff__empty-icon"><Icon name="search" size={26} /></span>
-            <h1>搜索媒体库</h1>
-            <p>输入名称，查找电影、剧集、单集或音乐。</p>
-          </section>
-        ) : error ? (
-          <div className="catalog-handoff__error" role="alert">
-            <span>搜索失败，请重试。</span>
-            <button type="button" className="catalog-handoff__text-button" onClick={() => setRetryNonce((n) => n + 1)}>重新搜索</button>
-          </div>
-        ) : !results ? (
-          <div className="media-grid catalog-handoff__posters" aria-busy="true" aria-label="正在搜索">
-            {Array.from({ length: 12 }, (_, i) => <div key={i}><div className="skeleton-block skeleton-art--poster" /><div className="skeleton-block skeleton-line" /></div>)}
-          </div>
-        ) : results.length === 0 ? (
-          <section className="catalog-handoff__empty">
-            <span className="catalog-handoff__empty-icon"><Icon name="search" size={26} /></span>
-            <h1>没有找到「{trimmed}」</h1>
-            {selectedKind ? (
-              <button type="button" className="catalog-handoff__tool" onClick={() => updateSearch(query, undefined)}>查看全部类型</button>
-            ) : <p>试试其他关键词。</p>}
-          </section>
-        ) : (
-          <>
-            <div className="catalog-handoff__results-bar" aria-live="polite">
-              {results.length === SEARCH_LIMIT ? `显示前 ${SEARCH_LIMIT} 条结果` : `显示 ${results.length} 条结果`}
+      {!hasLibrary ? (
+        <EmptyState variant="search" icon="search" title="片库还空着" />
+      ) : !showResultsArea ? (
+        <>
+          {renderRecentSection(true)}
+          <SearchGenreCards onChoose={(genre) => applyFilters({ genre }, { replace: true })} />
+        </>
+      ) : isFilterMode ? (
+        <div className="catalog-results catalog-results--search">
+          {browseQuery.error ? (
+            <div className="catalog-error" role="alert">
+              <p>加载影片失败，请重试。</p>
+              <button type="button" onClick={() => void browseQuery.refetch()}>
+                重新加载
+              </button>
             </div>
-            <div className="media-grid catalog-handoff__posters">
-              {results.map((item) => (
-                <MediaCard key={item.id} item={item} language="zh-CN" surface="search" onSelect={(entry) => {
-                  remember(trimmed);
-                  onOpenItem(entry);
-                }} onQuickPlay={(entry) => {
-                  remember(trimmed);
-                  onPlayItem(entry, false);
-                }} />
+          ) : browseQuery.isLoading ? (
+            <div className="catalog-skeleton-grid" aria-busy="true" aria-label="正在筛选影片">
+              {Array.from({ length: 12 }, (_, index) => (
+                <div className="catalog-skeleton" key={index}>
+                  <div className="skeleton-art--poster" />
+                  <span />
+                  <span />
+                </div>
               ))}
             </div>
-          </>
-        )}
-        {showSuggestions && (
-          <div className="search-suggestions">
-            {recent.length > 0 && (
-              <section aria-label="最近搜索">
-                <div className="search-suggestions__header">
-                  <h2>最近搜索</h2>
-                  <button type="button" className="catalog-handoff__text-button" aria-label="清除最近搜索" onClick={() => {
-                    setRecent([]);
-                    saveRecentSearches(userId, []);
-                    inputRef.current?.focus();
-                  }}>清除</button>
+          ) : browseItems.length > 0 ? (
+            <>
+              <div className="catalog-search-count" aria-live="polite">
+                <span>
+                  {countPrefix}
+                  {browseTotal.toLocaleString('zh-CN')} 部影片
+                </span>
+                <button
+                  type="button"
+                  className="catalog-search-clear"
+                  onClick={clearAllFilters}
+                >
+                  <span>清除筛选</span>
+                  <Icon name="close" size={14} />
+                </button>
+              </div>
+              <div className="media-grid catalog-handoff__posters">
+                {browseItems.map((item) => (
+                  <MediaCard
+                    key={item.id}
+                    item={item}
+                    language="zh-CN"
+                    surface="search"
+                    onSelect={onOpenItem}
+                    onQuickPlay={(entry) => onPlayItem(entry, false)}
+                  />
+                ))}
+              </div>
+              {loadMoreBrowseError && (
+                <div className="catalog-error" role="alert">
+                  <p>加载更多影片失败。</p>
+                  <button type="button" onClick={() => void handleLoadMoreBrowse()}>
+                    重新加载
+                  </button>
                 </div>
-                <div className="search-suggestions__chips" role="group" aria-label="最近搜索词">
-                  {recentSuggestions.map((term) => (
-                    <button key={term} type="button" onClick={() => chooseSuggestion(term)}>
-                      <Icon name="search" size={14} /><span>{term}</span>
-                    </button>
-                  ))}
+              )}
+              {browseHasMore && !loadMoreBrowseError && (
+                <div className="catalog-more">
+                  <button
+                    type="button"
+                    disabled={loadingMoreBrowse}
+                    onClick={() => void handleLoadMoreBrowse()}
+                  >
+                    {loadingMoreBrowse ? '正在加载…' : '加载更多'}
+                  </button>
+                  <span>
+                    已显示 {browseItems.length.toLocaleString('zh-CN')} /{' '}
+                    {browseTotal.toLocaleString('zh-CN')}
+                  </span>
                 </div>
-              </section>
-            )}
-            {titleSuggestions.length > 0 && (
-              <section aria-label="来自最近入库的搜索建议">
-                <div className="search-suggestions__header"><h2>试试搜这些</h2><span>来自最近入库</span></div>
-                <div className="search-suggestions__chips">
-                  {titleSuggestions.map((term) => (
-                    <button key={term} type="button" onClick={() => chooseSuggestion(term)}>
-                      <Icon name="search" size={14} /><span>{term}</span>
-                    </button>
-                  ))}
+              )}
+            </>
+          ) : (
+            <EmptyState
+              variant="search"
+              icon="sliders"
+              title={`没有 ${filterContext}的影片`}
+              actions={[
+                {
+                  label: '清除筛选',
+                  variant: 'primary',
+                  onClick: clearAllFilters,
+                },
+              ]}
+            />
+          )}
+        </div>
+      ) : (
+        <div className="catalog-results catalog-results--search">
+          {entitySuggestions.length > 0 && (
+            <section className="catalog-people" aria-label="演职员和类型建议">
+              {entitySuggestions.map(({ kind, name, person_id: personId }) => {
+                const isPerson = kind === 'person';
+                const displayName = isPerson ? name : genreLabel(name);
+                const initialChar = Array.from(displayName)[0] ?? '?';
+                return (
+                  <button
+                    type="button"
+                    key={`${kind}:${personId ?? name}`}
+                    onClick={() => {
+                      remember(trimmed);
+                      if (isPerson && personId) {
+                        applyFilters({ personId, personName: name }, { replace: true });
+                      } else {
+                        applyFilters({ genre: name }, { replace: true });
+                      }
+                    }}
+                  >
+                    <span className="catalog-people__avatar" aria-hidden="true">
+                      {isPerson ? initialChar : <Icon name="film" size={14} />}
+                    </span>
+                    <strong>{displayName}</strong>
+                    <small>{isPerson ? '演职员' : '类型'}</small>
+                  </button>
+                );
+              })}
+            </section>
+          )}
+
+          {keywordError ? (
+            <div className="catalog-error" role="alert">
+              <p>搜索失败，请重试。</p>
+              <button type="button" onClick={() => setRetryNonce((n) => n + 1)}>
+                重新加载
+              </button>
+            </div>
+          ) : !keywordItems ? (
+            <div className="catalog-skeleton-grid" aria-busy="true" aria-label="正在搜索">
+              {Array.from({ length: 12 }, (_, index) => (
+                <div className="catalog-skeleton" key={index}>
+                  <div className="skeleton-art--poster" />
+                  <span />
+                  <span />
                 </div>
-              </section>
-            )}
-          </div>
-        )}
-        {(!trimmed || results?.length === 0) && (
-          <SearchGenreCards onChoose={(genre) => onNavigateQuery(serializeGenreQuery(genre))} />
-        )}
-      </div>
+              ))}
+            </div>
+          ) : keywordItems.length > 0 ? (
+            <>
+              <div className="catalog-search-count" aria-live="polite">
+                <span>{keywordItems.length.toLocaleString('zh-CN')} 部影片</span>
+              </div>
+              <div className="media-grid catalog-handoff__posters">
+                {keywordItems.map((item) => (
+                  <MediaCard
+                    key={item.id}
+                    item={item}
+                    language="zh-CN"
+                    surface="search"
+                    onSelect={(entry) => {
+                      remember(trimmed);
+                      onOpenItem(entry);
+                    }}
+                    onQuickPlay={(entry) => {
+                      remember(trimmed);
+                      onPlayItem(entry, false);
+                    }}
+                  />
+                ))}
+              </div>
+              {keywordItems.length >= searchLimit && searchLimit < SEARCH_MAX_LIMIT && (
+                <div className="catalog-more">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSearchLimit((prev) => Math.min(SEARCH_MAX_LIMIT, prev + SEARCH_PAGE_STEP))
+                    }
+                  >
+                    加载更多
+                  </button>
+                  <span>已显示 {keywordItems.length.toLocaleString('zh-CN')}</span>
+                </div>
+              )}
+            </>
+          ) : entitySuggestions.length === 0 ? (
+            <>
+              <EmptyState variant="search" icon="search" title={`没有找到“${trimmed}”`} />
+              <div className="es-suggest">
+                {renderRecentSection(false)}
+                <SearchGenreCards
+                  headingId="search-empty-genres-heading"
+                  onChoose={(genre) => applyFilters({ genre }, { replace: true })}
+                />
+              </div>
+            </>
+          ) : null}
+        </div>
+      )}
     </div>
   );
 }

@@ -1,8 +1,7 @@
 import { memo } from 'react';
-import { formatEpisodeCode } from '../../../lib/format.ts';
-import { Icon } from '../../../components/Icons';
 import { shallowEqual, usePlayerSelector } from '../playerContext.tsx';
 import { usePlayerHud, usePlayerUI } from '../playerUIContext.tsx';
+import { blurOnPointerClick } from '../types.ts';
 
 export const UpNextOverlay = memo(function UpNextOverlay() {
   const { upNextCountdown, upNextProgressPct } = usePlayerHud();
@@ -21,48 +20,63 @@ export const UpNextOverlay = memo(function UpNextOverlay() {
 
   if (!upNextVisible || !nextEpisode) return null;
 
-  const epCode = formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num);
+  const epTitle =
+    nextEpisode.item_num != null
+      ? `第 ${nextEpisode.item_num} 集 · ${nextEpisode.title}`
+      : nextEpisode.title;
+
+  const kicker = autoPlayNext
+    ? paused && !ended
+      ? `下一集 · 已暂停（${upNextCountdown} 秒）`
+      : `下一集 · ${upNextCountdown} 秒后自动播放`
+    : '下一集';
 
   return (
-    <aside className="up-next-card" aria-label="Up Next">
+    <aside className="player-next player-float" aria-label="下一集" data-testid="up-next-card">
       {nextEpisodeThumbUrl && (
-        <div className="up-next-card__thumb">
+        <div className="player-next-image">
           <img src={nextEpisodeThumbUrl} alt="" />
+          {autoPlayNext && (
+            <span
+              className="player-next-progress"
+              aria-hidden="true"
+              style={{ width: `${100 - upNextProgressPct}%` }}
+            />
+          )}
         </div>
       )}
-      <div className="up-next-card__body">
-        <div className="up-next-card__kicker">
-          {autoPlayNext
-            ? paused && !ended
-              ? `Up Next · Paused (${upNextCountdown}s)`
-              : `Up Next · Playing in ${upNextCountdown}s`
-            : 'Up Next'}
-        </div>
-        <div className="up-next-card__title">
-          {epCode ? <span className="up-next-card__code">{epCode}</span> : null}
-          <strong>{nextEpisode.title}</strong>
-        </div>
-        {autoPlayNext && (
-          <div className="up-next-card__bar" aria-hidden="true">
-            <span style={{ width: `${upNextProgressPct}%` }} />
-          </div>
-        )}
-        <div className="up-next-card__actions">
-          <button type="button" className="btn btn--primary" onClick={onPlayNextEpisode}>
-            <Icon name="play" size={16} />
-            <span>Play Next</span>
+      <div className="player-next-body">
+        <small>{kicker}</small>
+        <h2>{epTitle}</h2>
+        <div className="player-next-actions">
+          <button
+            type="button"
+            className="player-next-primary"
+            onClick={(e) => {
+              blurOnPointerClick(e);
+              onPlayNextEpisode();
+            }}
+          >
+            立即播放
           </button>
-          <button type="button" className="btn btn--ghost" onClick={onDismissUpNext}>
-            Cancel
+          <button
+            type="button"
+            className="player-next-cancel"
+            onClick={(e) => {
+              blurOnPointerClick(e);
+              onDismissUpNext();
+            }}
+          >
+            取消
           </button>
         </div>
-        <label className="up-next-card__toggle">
+        <label className="player-next-toggle">
           <input
             type="checkbox"
             checked={autoPlayNext}
             onChange={(e) => onToggleAutoPlayNext(e.target.checked)}
           />
-          <span>Auto-play next</span>
+          <span>自动播放下一集</span>
         </label>
       </div>
     </aside>

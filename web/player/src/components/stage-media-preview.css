@@ -14,7 +14,7 @@
 .detail-stage-preview { position: absolute; z-index: -2; inset: 0; pointer-events: none; }
 .stage-preview-sound {
   position: absolute;
-  z-index: 2;
+  z-index: 6;
   top: max(86px, calc(env(safe-area-inset-top) + 72px));
   right: max(22px, var(--home-gutter, var(--detail-gutter, 24px)));
   display: grid;

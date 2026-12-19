@@ -27,10 +27,22 @@ export interface PlayerPageProps {
   onNotify: (message: string) => void;
 }
 
+export type PlayerPanelId =
+  | null
+  | 'subtitles'
+  | 'danmaku'
+  | 'audio'
+  | 'speed'
+  | 'quality'
+  | 'more'
+  | 'subtitle-tune'
+  | 'chapters';
+
 export interface HudFeedback {
   id: number;
   label: string;
   icon?: IconName;
+  position?: 'center' | 'left' | 'right';
 }
 
 export interface ScrubPreviewState {

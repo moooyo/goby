@@ -7,6 +7,7 @@ import {
 } from '../../lib/upNext.ts';
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
 import type { PlaybackClock } from './playbackClock.ts';
+import { formatMarkerNounZh } from './playerLabels.ts';
 
 function isSameMarker(a: PlaybackMarker | undefined, b: PlaybackMarker | undefined): boolean {
   if (a === b) return true;
@@ -199,13 +200,7 @@ export function useUpNextAndMarkers({
     const key = `${activeMarker.kind}:${activeMarker.start_ms}:${activeMarker.end_ms}`;
     if (autoSkippedMarkersRef.current.has(key)) return;
     autoSkippedMarkersRef.current.add(key);
-    const label =
-      activeMarker.title ||
-      (activeMarker.kind === 'credits'
-        ? 'Credits'
-        : activeMarker.kind === 'recap'
-          ? 'Recap'
-          : 'Intro');
+    const label = formatMarkerNounZh(activeMarker);
     const fromMs = playbackClock.getPositionMs();
     seekToMs(activeMarker.end_ms);
     setUndoAutoSkip({ label, fromMs });
@@ -216,7 +211,7 @@ export function useUpNextAndMarkers({
       undoTimerRef.current = null;
       setUndoAutoSkip(null);
     }, 5_000);
-    onNotify(`Auto-skipped ${label}`);
+    onNotify(`已自动跳过${label}`);
   }, [
     activeMarker,
     loading,

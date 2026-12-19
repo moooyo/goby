@@ -45,6 +45,8 @@ test('shows the signed series poster, opens the last season, and plays the exact
   await card.click();
   await expect(page).toHaveURL(/#\/item\/21\?season=22$/);
   await page.goBack();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await card.hover();
   await shelf.getByRole('button', { name: '继续播放 追踪信号 S02E03', exact: true }).click();
   await expect(page).toHaveURL(/#\/play\/23$/);
 });

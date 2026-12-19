@@ -11,6 +11,7 @@ import './poster-preview.css';
 
 const OPEN_DELAY_MS = 620;
 const LEAVE_DELAY_MS = 120;
+const CLOSE_ANIMATION_MS = 300;
 const POINTER_QUERY = '(hover: hover) and (pointer: fine)';
 
 type Input = 'pointer' | 'keyboard';
@@ -20,15 +21,23 @@ interface Target {
   trigger: HTMLButtonElement;
   item: ItemSummary;
   kindLabel: string;
+  accent?: string;
   openDetails: () => void;
   play?: () => void;
   onFavorite: (favorite: boolean) => void;
 }
 
+interface PreviewGeometry {
+  box: CSSProperties;
+  clip: string;
+  imageHeight: number;
+  ghost: CSSProperties;
+}
+
 interface Preview {
   target: Target;
   input: Input;
-  position: CSSProperties;
+  geometry: PreviewGeometry;
   detail?: ItemDetail;
 }
 
@@ -48,13 +57,13 @@ function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
 }
 
-function positionFor(anchor: HTMLElement): CSSProperties {
+function positionFor(anchor: HTMLElement, accent?: string): PreviewGeometry {
   const rect = anchor.getBoundingClientRect();
   const poster = anchor.querySelector('.media-card__art')?.getBoundingClientRect() ?? rect;
   const viewportWidth = document.documentElement.clientWidth;
   const viewportHeight = window.innerHeight;
-  const rail = anchor.closest('.catalog-handoff')?.querySelector('.pinyin-rail');
-  const rightMargin = rail && getComputedStyle(rail).position === 'fixed' ? 52 : 12;
+  const rail = anchor.closest('.catalog-handoff')?.querySelector('.pinyin-rail, .az-rail');
+  const rightMargin = rail && getComputedStyle(rail).position === 'fixed' ? 60 : 12;
   const width = Math.min(clamp(Math.round(rect.width * 1.85), 340, 430), viewportWidth - 12 - rightMargin);
   const imageHeight = Math.min(Math.round(width * 9 / 16), Math.max(100, viewportHeight - 225));
   const height = Math.min(imageHeight + 188, viewportHeight - 24);
@@ -63,44 +72,88 @@ function positionFor(anchor: HTMLElement): CSSProperties {
   const top = Math.round(clamp(poster.top + (poster.height - height) / 2, minTop, viewportHeight - height - 12));
   const clip = [poster.top - top, left + width - poster.right, top + height - poster.bottom, poster.left - left];
   return {
-    left, top, width, maxHeight: height,
-    '--poster-preview-image-height': `${imageHeight}px`,
-    '--poster-preview-origin': `inset(${clip.map((value) => `${Math.max(0, Math.round(value))}px`).join(' ')} round 12px)`,
-  } as CSSProperties;
+    box: {
+      left,
+      top,
+      width,
+      height,
+      ...(accent ? { '--accent': accent } : {}),
+    } as CSSProperties,
+    clip: `inset(${clip.map((value) => `${Math.max(0, Math.round(value))}px`).join(' ')} round 14px)`,
+    imageHeight,
+    ghost: {
+      left: Math.round(poster.left - left),
+      top: Math.round(poster.top - top),
+      width: Math.round(poster.width),
+      height: Math.round(poster.height),
+    },
+  };
 }
 
 export function PosterPreviewProvider({ children }: { children: ReactNode }) {
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [isVisible, setIsVisible] = useState(false);
   const current = useRef<Preview | null>(null);
   const pending = useRef<{ target: Target; input: Input } | null>(null);
   const openTimer = useRef<number | undefined>(undefined);
   const closeTimer = useRef<number | undefined>(undefined);
+  const unmountTimer = useRef<number | undefined>(undefined);
+  const raf1 = useRef<number | undefined>(undefined);
+  const raf2 = useRef<number | undefined>(undefined);
   const detailRequest = useRef<AbortController | null>(null);
   const suppressed = useRef<HTMLElement | null>(null);
   const dialog = useRef<HTMLDivElement>(null);
 
+  const cancelFrames = useCallback(() => {
+    if (raf1.current !== undefined) window.cancelAnimationFrame(raf1.current);
+    if (raf2.current !== undefined) window.cancelAnimationFrame(raf2.current);
+    raf1.current = undefined;
+    raf2.current = undefined;
+  }, []);
+
   const clearTimers = useCallback(() => {
     window.clearTimeout(openTimer.current);
     window.clearTimeout(closeTimer.current);
+    window.clearTimeout(unmountTimer.current);
+    cancelFrames();
     pending.current = null;
     detailRequest.current?.abort();
     detailRequest.current = null;
-  }, []);
+  }, [cancelFrames]);
 
-  const close = useCallback((restoreFocus = false) => {
+  const close = useCallback((restoreFocus = false, immediate = false) => {
     const target = current.current?.target;
     const hadDialogFocus = dialog.current?.contains(document.activeElement);
-    clearTimers();
-    current.current = null;
-    setPreview(null);
+    window.clearTimeout(openTimer.current);
+    window.clearTimeout(closeTimer.current);
+    cancelFrames();
+    pending.current = null;
+    detailRequest.current?.abort();
+    detailRequest.current = null;
+
+    if (immediate || !current.current) {
+      window.clearTimeout(unmountTimer.current);
+      current.current = null;
+      setIsVisible(false);
+      setPreview(null);
+    } else {
+      setIsVisible(false);
+      window.clearTimeout(unmountTimer.current);
+      unmountTimer.current = window.setTimeout(() => {
+        unmountTimer.current = undefined;
+        current.current = null;
+        setPreview(null);
+      }, CLOSE_ANIMATION_MS);
+    }
+
     if (restoreFocus && hadDialogFocus && target?.trigger.isConnected) {
       suppressed.current = target.anchor;
       target.trigger.focus({ preventScroll: true });
     }
-  }, [clearTimers]);
+  }, [cancelFrames]);
 
   const dismiss = useCallback((anchor: HTMLElement) => {
-    if (current.current?.target.anchor === anchor || pending.current?.target.anchor === anchor) close();
+    if (current.current?.target.anchor === anchor || pending.current?.target.anchor === anchor) close(false, true);
     if (suppressed.current === anchor) suppressed.current = null;
   }, [close]);
 
@@ -110,29 +163,40 @@ export function PosterPreviewProvider({ children }: { children: ReactNode }) {
     if (input === 'keyboard' && suppressed.current === target.anchor) return;
     if (current.current?.target.anchor === target.anchor) {
       window.clearTimeout(closeTimer.current);
+      window.clearTimeout(unmountTimer.current);
+      setIsVisible(true);
       return;
     }
-    close();
+    close(false, true);
     const dwell = { target, input };
     pending.current = dwell;
     openTimer.current = window.setTimeout(() => {
       if (pending.current !== dwell || !target.anchor.isConnected || document.hidden) return;
       if (input === 'keyboard' && document.activeElement !== target.trigger) return;
       pending.current = null;
-      const next = { target, input, position: positionFor(target.anchor) };
+      const next: Preview = { target, input, geometry: positionFor(target.anchor, target.accent) };
       current.current = next;
+      setIsVisible(false);
       setPreview(next);
+      cancelFrames();
+      raf1.current = window.requestAnimationFrame(() => {
+        raf1.current = undefined;
+        raf2.current = window.requestAnimationFrame(() => {
+          raf2.current = undefined;
+          if (current.current?.target === target) setIsVisible(true);
+        });
+      });
       const request = new AbortController();
       detailRequest.current = request;
       void api.getItem(target.item.id, request.signal).then((detail) => {
-        if (request.signal.aborted || current.current !== next || detail.id !== target.item.id) return;
-        current.current = { ...next, detail };
+        if (request.signal.aborted || current.current?.target !== target || detail.id !== target.item.id) return;
+        current.current = { ...current.current, detail };
         setPreview(current.current);
       }).catch(() => {
         // The signed summary artwork and actions remain available without enrichment.
       });
     }, OPEN_DELAY_MS);
-  }, [close]);
+  }, [cancelFrames, close]);
 
   const leave = useCallback((anchor: HTMLElement, focusLeft = false) => {
     if (focusLeft && suppressed.current === anchor) suppressed.current = null;
@@ -156,7 +220,7 @@ export function PosterPreviewProvider({ children }: { children: ReactNode }) {
   }, [preview?.target, preview?.input]);
 
   useEffect(() => {
-    const reset = () => close(true);
+    const reset = () => close(true, true);
     const visibility = () => { if (document.hidden) reset(); };
     const outside = (event: Event) => {
       const target = event.target;
@@ -172,7 +236,7 @@ export function PosterPreviewProvider({ children }: { children: ReactNode }) {
       event.stopPropagation();
       const anchor = (current.current ?? pending.current)?.target.anchor;
       if (anchor?.contains(document.activeElement)) suppressed.current = anchor;
-      reset();
+      close(true, true);
     };
     window.addEventListener('blur', reset);
     window.addEventListener('resize', reset);
@@ -207,24 +271,34 @@ export function PosterPreviewProvider({ children }: { children: ReactNode }) {
     const focused = document.activeElement;
     if (focused === controls[event.shiftKey ? 0 : controls.length - 1]) {
       // Continue the browser's normal tab order from the original position, not the portal at the end of the document.
-      close(true);
+      close(true, true);
     }
   };
   return (
     <Context.Provider value={context}>
       {children}
       {preview && createPortal(
-        <div ref={dialog} role="dialog" aria-labelledby={labelId} className="poster-preview" style={preview.position}
-          onPointerEnter={() => window.clearTimeout(closeTimer.current)} onPointerLeave={() => leave(preview.target.anchor)} onKeyDown={onTab}>
-          <PreviewCard key={preview.target.item.id} preview={preview} labelId={labelId} close={close} />
-        </div>, document.body,
+        <div
+          ref={dialog}
+          className={`poster-preview${isVisible ? ' is-visible' : ''}`}
+          style={preview.geometry.box}
+          onPointerEnter={() => {
+            window.clearTimeout(closeTimer.current);
+            window.clearTimeout(unmountTimer.current);
+          }}
+          onPointerLeave={() => leave(preview.target.anchor)}
+          onKeyDown={onTab}
+        >
+          <PreviewCard key={preview.target.item.id} preview={preview} labelId={labelId} close={() => close(false, true)} />
+        </div>,
+        document.body,
       )}
     </Context.Provider>
   );
 }
 
 function PreviewCard({ preview, labelId, close }: { preview: Preview; labelId: string; close: () => void }) {
-  const { target, detail } = preview;
+  const { target, detail, geometry } = preview;
   const item = detail ?? target.item;
   const cache = useQueryCache();
   const [favoriteOverride, setFavorite] = useState<boolean>();
@@ -251,6 +325,12 @@ function PreviewCard({ preview, labelId, close }: { preview: Preview; labelId: s
   const video = version?.assets?.flatMap((asset) => asset.streams ?? []).find((stream) => stream.kind === 'video');
   const resolution = video?.height ? (video.height >= 2160 ? '4K' : `${video.height}p`) : null;
   const open = () => { close(); target.openDetails(); };
+  const footerCopy = notice
+    || (remaining
+      ? `继续播放 · 剩余 ${remaining}`
+      : duration
+        ? `播放 · ${duration}`
+        : target.kindLabel);
 
   async function toggleFavorite() {
     if (busy) return;
@@ -275,38 +355,59 @@ function PreviewCard({ preview, labelId, close }: { preview: Preview; labelId: s
   const markFailed = (url: string) => setFailed((values) => [...values, url]);
   return (
     <>
-      <div className="poster-preview-visual">
-        <button type="button" className={`poster-preview-image-link${!backdrop && poster ? ' is-poster' : ''}`}
-          tabIndex={-1} aria-label={`查看 ${item.title} 详情`} onClick={open}>
-          {cover ? <img key={cover} src={api.resolveMediaUrl(cover)} alt="" decoding="async" onError={() => markFailed(cover)} />
-            : <span aria-hidden="true"><Icon name={item.kind === 'series' ? 'series' : 'movie'} size={34} /></span>}
-        </button>
-        {video && <div className="poster-preview-badges">{[resolution, video.codec.toUpperCase()].filter(Boolean).map((tag) => <span key={tag}>{tag}</span>)}</div>}
-        {canResume && <div className="poster-preview-progress" aria-hidden="true"><span style={{ width: `${progress}%` }} /></div>}
-      </div>
-      <div className="poster-preview-info">
-        <div className="poster-preview-heading">
-          {poster && <img className="poster-preview-small-poster" src={api.resolveMediaUrl(poster)} alt="" decoding="async" onError={() => markFailed(poster)} />}
-          <div className="poster-preview-title">
-            <h2 id={labelId} title={item.title}>{item.title}</h2>
-            <div className="poster-preview-meta">
-              {!!item.community_rating && <strong>★ {item.community_rating.toFixed(1)}</strong>}
-              <span>{meta}</span>
+      <div className="poster-preview-shadow" aria-hidden="true" />
+      <div
+        className="poster-preview-surface"
+        role="dialog"
+        aria-modal="false"
+        aria-labelledby={labelId}
+        style={{ '--poster-preview-clip': geometry.clip } as CSSProperties}
+      >
+        <div className="poster-preview-visual" style={{ height: geometry.imageHeight }}>
+          <button type="button" className={`poster-preview-image-link${!backdrop && poster ? ' is-poster' : ''}`}
+            tabIndex={-1} aria-label={`查看 ${item.title} 详情`} onClick={open}>
+            {cover ? <img key={cover} src={api.resolveMediaUrl(cover)} alt="" decoding="async" onError={() => markFailed(cover)} />
+              : <span aria-hidden="true"><Icon name={item.kind === 'series' ? 'series' : 'movie'} size={34} /></span>}
+          </button>
+          {video && <div className="poster-preview-badges">{[resolution, video.codec.toUpperCase()].filter(Boolean).map((tag) => <span key={tag}>{tag}</span>)}</div>}
+          {canResume && <div className="poster-preview-progress" aria-hidden="true"><span style={{ width: `${progress}%` }} /></div>}
+        </div>
+        <div className="poster-preview-info">
+          <div className="poster-preview-heading">
+            {poster && <img className="poster-preview-small-poster" src={api.resolveMediaUrl(poster)} alt="" decoding="async" onError={() => markFailed(poster)} />}
+            <div className="poster-preview-title">
+              <h2 id={labelId} title={item.title}>{item.title}</h2>
+              <div className="poster-preview-meta">
+                {!!item.community_rating && (
+                  <span className="poster-preview-rating">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="m12 2 3 6.5 7 1-5 5 1.2 7L12 18l-6.2 3.5L7 14.5l-5-5 7-1Z" />
+                    </svg>
+                    {item.community_rating.toFixed(1)}
+                  </span>
+                )}
+                <span>{meta}</span>
+              </div>
+            </div>
+            {target.play && <button type="button" className="poster-preview-play" aria-label={`${playLabel} ${item.title}`}
+              onClick={() => { close(); target.play?.(); }}><Icon name="play" size={20} /></button>}
+          </div>
+          {detail?.overview && <p className="poster-preview-overview">{detail.overview}</p>}
+          <div className="poster-preview-footer">
+            <span role="status">{footerCopy}</span>
+            <div className="poster-preview-actions">
+              <button type="button" aria-label={favorite ? '取消收藏' : '收藏'} aria-pressed={favorite} disabled={busy}
+                onClick={() => void toggleFavorite()}><Icon name={favorite ? 'heartFilled' : 'heart'} size={16} /></button>
+              <button type="button" className="poster-preview-details" onClick={open}>详情</button>
             </div>
           </div>
-          {target.play && <button type="button" className="poster-preview-play" aria-label={`${playLabel} ${item.title}`}
-            onClick={() => { close(); target.play?.(); }}><Icon name="play" size={21} /></button>}
-        </div>
-        <p className="poster-preview-overview">{detail?.overview || '暂无简介'}</p>
-        <div className="poster-preview-footer">
-          <span role="status">{notice || (remaining ? `剩余 ${remaining}` : target.kindLabel)}</span>
-          <div className="poster-preview-actions">
-            <button type="button" aria-label={favorite ? '取消收藏' : '收藏'} aria-pressed={favorite} disabled={busy}
-              onClick={() => void toggleFavorite()}><Icon name={favorite ? 'heartFilled' : 'heart'} size={17} /></button>
-            <button type="button" className="poster-preview-details" onClick={open}>详情</button>
-          </div>
         </div>
       </div>
+      {poster && (
+        <div className="poster-preview-ghost" aria-hidden="true" style={geometry.ghost}>
+          <img src={api.resolveMediaUrl(poster)} alt="" decoding="async" />
+        </div>
+      )}
     </>
   );
 }

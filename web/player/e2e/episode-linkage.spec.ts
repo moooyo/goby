@@ -48,8 +48,7 @@ async function install(page: Page) {
 const deck = (page: Page) => page.locator('.detail-stage');
 const background = (page: Page) => deck(page).locator('.detail-stage-art');
 const playCenter = (page: Page) => deck(page).locator('.play-disc');
-const preview = (page: Page, title: string) => deck(page).getByRole('button', { name: `预览 ${title}`, exact: true });
-const playCard = (page: Page, title: string) => deck(page).getByRole('button', { name: `播放 ${title}`, exact: true });
+const playCard = (page: Page, title: string) => deck(page).getByRole('button', { name: new RegExp(`^播放第 \\d+ 集 ${title}$`) });
 
 // Synthetic native data; no screenshot artifacts or external media.
 test.use({ screenshot: 'off' });
@@ -62,16 +61,16 @@ test('dwell links episode information and artwork without changing the overview 
   await playCard(page, finale.title).hover();
   await expect(playCard(page, finale.title)).toHaveAttribute('aria-current', 'true');
   await expect(deck(page).getByRole('heading', { name: finale.title, exact: true })).toBeVisible();
-  await expect(deck(page).getByText('S01E03 · 45m', { exact: true })).toBeVisible();
+  await expect(deck(page).locator('.detail-episode-info').getByText('45 分钟', { exact: true })).toBeVisible();
   await expect(deck(page).getByText(`Synopsis for ${finale.title}.`)).toBeVisible();
   await expect(background(page)).toHaveAttribute('src', artwork('beacon-detail'));
-  await expect(playCenter(page)).toHaveAccessibleName('播放 S01E03');
+  await expect(playCenter(page)).toHaveAccessibleName('播放 第 3 集');
   await expect(page).toHaveURL(/#\/item\/21$/);
   expect(detailRequests).toEqual([resume.id, finale.id]);
 
   await deck(page).getByRole('button', { name: '概览', exact: true }).click();
   await expect(background(page)).toHaveAttribute('src', artwork('series'));
-  await expect(playCenter(page)).toHaveAccessibleName('继续播放 S01E02');
+  await expect(playCenter(page)).toHaveAccessibleName('继续播放 第 2 集');
   await deck(page).getByRole('button', { name: '剧集', exact: true }).click();
   await expect(playCard(page, finale.title)).toHaveAttribute('aria-current', 'true');
   await expect(deck(page).getByText(`Synopsis for ${finale.title}.`)).toBeVisible();
@@ -85,7 +84,7 @@ test('supports keyboard preview, cancels stale enrichment, and keeps explicit pl
   await playCard(page, resume.title).focus();
   await page.keyboard.press('ArrowRight');
   await expect(playCard(page, finale.title)).toBeFocused();
-  await expect(preview(page, finale.title)).toHaveAttribute('aria-pressed', 'true');
+  await expect(playCard(page, finale.title)).toHaveAttribute('aria-current', 'true');
   await expect(background(page)).toHaveAttribute('src', artwork('beacon-list'));
   await expect.poll(() => fixture.detailRequests.includes(finale.id)).toBe(true);
   await page.keyboard.press('Escape');
@@ -94,12 +93,12 @@ test('supports keyboard preview, cancels stale enrichment, and keeps explicit pl
   await expect(deck(page).getByText(`Synopsis for ${resume.title}.`)).toBeVisible();
   await expect(deck(page).getByText(`Synopsis for ${finale.title}.`)).toHaveCount(0);
 
-  await deck(page).getByRole('button', { name: spring.title, exact: true }).click();
+  await deck(page).getByRole('tab', { name: spring.title, exact: true }).click();
   await expect(deck(page).getByRole('heading', { name: springEpisode.title, exact: true })).toBeVisible();
   await expect(page).toHaveURL(/season=31$/);
   await expect(playCard(page, springEpisode.title)).toHaveAttribute('aria-current', 'true');
   await deck(page).getByRole('button', { name: '概览', exact: true }).click();
-  await expect(playCenter(page)).toHaveAccessibleName('继续播放 S01E02');
+  await expect(playCenter(page)).toHaveAccessibleName('继续播放 第 2 集');
   await deck(page).getByRole('button', { name: '剧集', exact: true }).click();
   await playCard(page, springEpisode.title).click();
   await expect(page).toHaveURL(/#\/play\/104$/);
@@ -108,15 +107,15 @@ test('supports keyboard preview, cancels stale enrichment, and keeps explicit pl
 test.describe('touch episode previews', () => {
   test.use({ viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true });
 
-  test('taps an explicit preview without playing or overflowing the viewport', async ({ page }) => {
+  test('ignores touch pointermove and keeps explicit episode navigation without overflowing the viewport', async ({ page }) => {
     await install(page);
     await playCard(page, finale.title).dispatchEvent('pointermove', { bubbles: true, pointerType: 'touch' });
     await expect(playCard(page, resume.title)).toHaveAttribute('aria-current', 'true');
-    await preview(page, finale.title).tap();
-    await expect(deck(page).getByRole('heading', { name: finale.title, exact: true })).toBeVisible();
-    await expect(playCenter(page)).toHaveAccessibleName('播放 S01E03');
+    await expect(playCenter(page)).toHaveAccessibleName('继续播放 第 2 集');
     await expect(page).toHaveURL(/#\/item\/21$/);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
+    await deck(page).getByRole('button', { name: `查看 ${finale.title}`, exact: true }).tap();
+    await expect(page).toHaveURL(/#\/item\/103$/);
   });
 
   test('keeps information and episode controls above the navigation on a short landscape screen', async ({ page }) => {
@@ -126,7 +125,7 @@ test.describe('touch episode previews', () => {
     const info = deck(page).locator('.detail-episode-info');
     const synopsis = info.getByText(`Synopsis for ${resume.title}.`, { exact: true });
     const episodes = deck(page).getByRole('group', { name: '剧集列表' });
-    const season = deck(page).getByRole('button', { name: spring.title, exact: true });
+    const season = deck(page).getByRole('tab', { name: spring.title, exact: true });
     await expect(synopsis).toBeVisible();
     const [navigationBounds, infoBounds, listBounds] = await Promise.all([
       mainNavigation.boundingBox(), info.boundingBox(), episodes.boundingBox(),
@@ -136,7 +135,7 @@ test.describe('touch episode previews', () => {
     expect(listBounds!.y + listBounds!.height).toBeLessThan(navigationBounds!.y);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(667);
 
-    for (const control of [playCenter(page), season, preview(page, resume.title), playCard(page, resume.title)]) {
+    for (const control of [playCenter(page), season, playCard(page, resume.title)]) {
       const hit = await control.evaluate((element) => {
         const rect = element.getBoundingClientRect();
         return element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
@@ -144,7 +143,7 @@ test.describe('touch episode previews', () => {
       expect(hit).toBe(true);
     }
     await season.tap();
-    await expect(playCenter(page)).toHaveAccessibleName('播放 S02E01');
+    await expect(playCenter(page)).toHaveAccessibleName('播放 第 1 集');
     await expect(page).toHaveURL(/season=31$/);
   });
 });

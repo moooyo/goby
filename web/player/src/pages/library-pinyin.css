@@ -1,61 +1,149 @@
 .pinyin-rail {
   position: fixed;
-  z-index: 6;
-  top: calc(50% + 24px);
-  right: clamp(3px, 1.4vw, 20px);
+  z-index: 31;
+  top: calc(50% + 36px);
+  right: 20px;
   transform: translateY(-50%);
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 26px;
   padding: 8px 0;
-  border: 1px solid rgb(255 255 255 / 10%);
+  border: 1px solid rgba(255, 255, 255, .1);
   border-radius: 999px;
-  background: rgb(20 20 22 / 36%);
+  background: rgba(20, 20, 22, .36);
   backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   touch-action: none;
   user-select: none;
-}
-
-.pinyin-rail button {
-  width: 26px;
-  height: clamp(8px, calc((100dvh - 138px) / 27), 20px);
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: rgb(243 242 240 / 60%);
-  font: 600 11px/1 var(--sans);
+  -webkit-user-select: none;
   cursor: pointer;
 }
 
-.pinyin-rail button:disabled { color: rgb(243 242 240 / 24%); cursor: default; }
-.pinyin-rail button:hover:not(:disabled) { color: #f3f2f0; }
-.pinyin-rail button[aria-pressed='true'] { background: #f3f2f0; color: #111; font-weight: 700; }
+.pinyin-rail button {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: clamp(10px, calc((100dvh - 148px) / 27), 20px);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: rgba(243, 242, 240, .6);
+  font: 600 11px/1 var(--sans);
+  text-align: center;
+  cursor: pointer;
+  transition: color .15s;
+}
 
-.pinyin-rail__bubble {
+.pinyin-rail button:hover {
+  color: #f3f2f0;
+}
+
+.pinyin-rail button.is-off {
+  color: rgba(243, 242, 240, .2);
+}
+
+.pinyin-rail button.is-off:hover {
+  color: rgba(243, 242, 240, .42);
+}
+
+.pinyin-rail button.is-cur,
+.pinyin-rail button[aria-pressed='true'] {
+  color: #111;
+  font-weight: 700;
+}
+
+.pinyin-rail button.is-cur::before,
+.pinyin-rail button[aria-pressed='true']::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 1px 3px;
+  border-radius: 999px;
+  background: #f3f2f0;
+}
+
+.pinyin-rail__bubble,
+.az-bubble {
   position: absolute;
   right: calc(100% + 14px);
-  transform: translateY(-50%);
   display: grid;
   place-items: center;
   width: 56px;
   height: 56px;
-  border: 1px solid rgb(255 255 255 / 12%);
+  margin-top: -28px;
+  border: 1px solid rgba(255, 255, 255, .12);
   border-radius: 16px;
-  background: rgb(24 24 27 / 84%);
-  box-shadow: 0 12px 36px rgb(0 0 0 / 45%);
+  background: rgba(24, 24, 27, .84);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, .45);
   backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   color: #f3f2f0;
   font: 900 28px/1 var(--serif);
   pointer-events: none;
+  animation: az-pop .16s cubic-bezier(.2, .8, .2, 1);
 }
 
-.catalog-handoff--library:has(.pinyin-rail) { padding-inline-end: max(var(--catalog-gutter), 30px); }
+@keyframes az-pop {
+  from {
+    opacity: 0;
+    transform: scale(.8);
+  }
+}
+
+.catalog-handoff--library:has(.pinyin-rail) {
+  padding-inline-end: max(var(--catalog-gutter, 0px), 24px);
+}
 
 @media (max-width: 719px) {
-  .pinyin-rail { top: 50%; padding: 5px 0; }
-  .pinyin-rail button { width: 20px; font-size: 10px; }
+  .pinyin-rail {
+    right: 3px;
+    top: calc(50% + 4px);
+    width: 20px;
+    padding: 6px 0;
+  }
+
+  .pinyin-rail button {
+    width: 20px;
+    height: clamp(10px, calc((100dvh - 150px) / 27), 19px);
+    font-size: 10px;
+  }
+
+  .pinyin-rail button.is-cur::before,
+  .pinyin-rail button[aria-pressed='true']::before {
+    inset: 1px 2px;
+  }
+
+  .pinyin-rail__bubble,
+  .az-bubble {
+    right: calc(100% + 18px);
+    width: 64px;
+    height: 64px;
+    margin-top: -32px;
+    font-size: 32px;
+  }
+
+  .catalog-handoff--library:has(.pinyin-rail) {
+    padding-inline-end: 14px;
+  }
 }
 
 @media (max-height: 510px) {
-  .pinyin-rail { top: calc(50% - 6px); padding: 3px 0; }
-  .pinyin-rail button { font-size: clamp(7px, 2.2dvh, 10px); }
+  .pinyin-rail {
+    top: calc(50% - 4px);
+    padding: 3px 0;
+  }
+
+  .pinyin-rail button {
+    font-size: clamp(7px, 2.2dvh, 10px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pinyin-rail__bubble,
+  .az-bubble {
+    animation: none;
+  }
 }

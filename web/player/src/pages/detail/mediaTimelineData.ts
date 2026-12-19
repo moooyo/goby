@@ -180,7 +180,7 @@ export function clipTimelineCues(cues: readonly ParsedVttCue[], sourceOffset: nu
 }
 
 // Each sampled filmstrip frame is a real instant within the requested source window.
-export function sampleTimelineFrames(archive: BifArchive, sourceOffset: number, duration: number, maxFrames = 8): BifFrame[] {
+export function sampleTimelineFrames(archive: BifArchive, sourceOffset: number, duration: number, maxFrames = 12): BifFrame[] {
   const frames = archive.frames.filter(({ timestampMs }) => timestampMs >= sourceOffset && timestampMs < sourceOffset + duration);
   if (frames.length <= maxFrames) return frames;
   return Array.from({ length: maxFrames }, (_, index) => frames[Math.floor(index * (frames.length - 1) / (maxFrames - 1))]!);

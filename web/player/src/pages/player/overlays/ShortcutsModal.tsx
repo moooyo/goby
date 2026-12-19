@@ -3,6 +3,7 @@ import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
 import { PLAYER_SHORTCUT_LEGEND } from '../../../lib/playerShortcuts.ts';
 import { Icon } from '../../../components/Icons';
 import { usePlayerUI } from '../playerUIContext.tsx';
+import { blurOnPointerClick } from '../types.ts';
 
 export const ShortcutsModal = memo(function ShortcutsModal() {
   const { showShortcuts, onCloseShortcuts } = usePlayerUI();
@@ -28,17 +29,21 @@ export const ShortcutsModal = memo(function ShortcutsModal() {
         className="shortcuts-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Keyboard shortcuts"
+        aria-label="键盘快捷键"
       >
-        <div className="shortcuts-modal__header">
-          <strong>Keyboard Shortcuts</strong>
+        <div className="player-panel-heading">
+          <span>键盘快捷键</span>
           <button
             type="button"
-            className="btn btn--ghost btn--icon"
-            aria-label="Close keyboard shortcuts"
-            onClick={onCloseShortcuts}
+            className="player-icon"
+            aria-label="关闭快捷键帮助"
+            title="关闭（Esc）"
+            onClick={(e) => {
+              blurOnPointerClick(e);
+              onCloseShortcuts();
+            }}
           >
-            <Icon name="close" size={16} />
+            <Icon name="close" size={14} />
           </button>
         </div>
         <ul className="shortcuts-modal__list">
