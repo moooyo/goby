@@ -286,7 +286,7 @@
   position: absolute;
   z-index: 3;
   left: 50%;
-  top: 50%;
+  top: 40%;
   display: flex;
   flex-direction: column;
   align-items: center;

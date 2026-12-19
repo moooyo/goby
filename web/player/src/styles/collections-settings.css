@@ -56,9 +56,19 @@
   padding: 0 12px;
   border-radius: 8px;
   border: 1px solid var(--line2);
-  background: var(--s2);
+  background-color: var(--s2);
   color: var(--ink);
   font-size: 14px;
+}
+
+.collection-field select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a6a39d' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-position: right 10px center;
+  background-size: 14px 14px;
+  background-repeat: no-repeat;
 }
 
 .collection-create-form__actions {
@@ -195,6 +205,33 @@
   flex: none;
 }
 
+.collection-entry-row .episode-row__bottom {
+  flex-wrap: wrap;
+}
+
+.collection-entry-row .episode-row__bottom span {
+  white-space: nowrap;
+}
+
+@media (max-width: 639px) {
+  .collection-entry-row {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .collection-entry-row .episode-row__main {
+    flex: 1 1 calc(100% - 94px);
+    min-width: 0;
+  }
+
+  .collection-entry-row__controls {
+    width: 100%;
+    justify-content: flex-end;
+    padding-top: 6px;
+    border-top: 1px solid var(--line);
+  }
+}
+
 .list-picker-panel {
   margin-top: 12px;
   padding: 14px;
@@ -242,9 +279,19 @@
   padding: 0 10px;
   border-radius: 8px;
   border: 1px solid var(--line2);
-  background: var(--s2);
+  background-color: var(--s2);
   color: var(--ink);
   font-size: 13px;
+}
+
+.list-picker-panel__create select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a6a39d' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-position: right 10px center;
+  background-size: 14px 14px;
+  background-repeat: no-repeat;
 }
 
 .list-picker-panel__create input {

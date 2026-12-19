@@ -57,9 +57,12 @@ const SUBTITLE_DELIVERY_LABELS: Readonly<Record<string, string>> = {
 
 const TRANSCODE_REASON_LABELS: Readonly<Record<string, string>> = {
   audio_codec_incompatible: '音频编码不兼容',
+  audio_transcode: '音频转码',
   video_incompatible_or_bitrate: '视频编码或码率超限',
   video_codec_unsupported: '视频编码不支持',
+  video_transcode: '视频转码',
   subtitle_burn_in: '字幕烧录',
+  container_incompatible: '容器格式不兼容',
   container_transcode: '容器格式转换',
   bitrate_cap: '码率限制',
   hdr_tonemap: 'HDR 色调映射',

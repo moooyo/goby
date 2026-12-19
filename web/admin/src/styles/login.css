@@ -5,10 +5,11 @@
   min-height: 100vh;
   min-height: 100dvh;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   padding: 72px 24px 48px;
   background: var(--bg);
-  overflow: hidden;
+  overflow-x: hidden;
 }
 
 .auth-glow {
@@ -54,7 +55,7 @@
 .auth-card,
 .login-card {
   position: relative;
-  width: 400px;
+  width: min(400px, 100%);
   max-width: 100%;
   padding: 36px 32px 30px;
   border-radius: 22px;
@@ -67,7 +68,7 @@
 
 .auth-card--wide,
 .setup-card {
-  width: 520px;
+  width: min(520px, 100%);
 }
 
 .auth-eyebrow {

@@ -746,15 +746,18 @@
   }
 
   .settings-segments {
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     max-width: 100%;
-    overflow-x: auto;
-    scrollbar-width: none;
-    border-radius: 999px;
+    overflow-x: visible;
+    border-radius: 16px;
   }
 
-  .settings-segments::-webkit-scrollbar {
-    display: none;
+  .settings-segments button {
+    min-height: 36px;
+  }
+
+  .settings-text-btn {
+    min-height: 36px;
   }
 
   .settings-background-order,

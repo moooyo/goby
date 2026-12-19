@@ -667,7 +667,7 @@ function DetailDesktopStage({
               onSelectVersionId={onSelectVersionId}
               asset={asset}
               albumTracks={tracks}
-              seasonCount={seasons.length}
+              seasonCount={seasons.filter((s) => (s.group_num ?? 0) > 0).length}
               nextEpisodeToPlay={overviewEpisode}
               allowDownload={allowDownload}
               allowTranscode={allowTranscode}

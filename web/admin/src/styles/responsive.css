@@ -49,6 +49,11 @@
   .admin-topbar {
     padding-left: 12px;
   }
+
+  .nav-search-btn .kbd,
+  .cmdk-kbd {
+    display: none;
+  }
 }
 
 @media (max-width: 639px) {
@@ -84,8 +89,25 @@
     width: 100%;
   }
 
-  .panel {
+  .panel:not(.collapsible-panel) {
     padding: 16px 14px;
+  }
+
+  .admin-subtabs {
+    border-radius: 14px;
+  }
+
+  .btn-sm,
+  .compact-select,
+  .users-page-size .compact-select,
+  .users-seg button {
+    min-height: 36px;
+  }
+
+  .topbar-avatar-btn,
+  .password-toggle-btn {
+    width: 36px;
+    height: 36px;
   }
 
   .search-input,

@@ -81,6 +81,13 @@ function EpisodeRail({
   useModalFocusTrap({ active: Boolean(activeGroup), containerRef: drawer, initialFocusRef: activeRow });
 
   useEffect(() => {
+    const row = activeRow.current;
+    if (row && typeof row.scrollIntoView === 'function') {
+      row.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'instant' });
+    }
+  }, [activeGroup?.seasonNumber, currentItemId]);
+
+  useEffect(() => {
     const node = rail.current;
     if (!node) return;
     const updateEdges = () => {

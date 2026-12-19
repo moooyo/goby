@@ -839,9 +839,16 @@ export function OverviewPage({
                   const bucket = normalizeOverviewJobState(job.state);
                   const isRunning = bucket === 'running';
                   const libId = extractOverviewJobLibraryId(job);
+                  const rawKey = job.resource_key?.trim() ?? '';
+                  const formattedKey = rawKey
+                    ? rawKey
+                        .replace(/^library:(\d+)(?::.*)?$/i, '媒体库 #$1')
+                        .replace(/^item:(\d+)(?::.*)?$/i, '条目 #$1')
+                        .replace(/^asset:(\d+)(?::.*)?$/i, '文件 #$1')
+                    : `任务 #${job.id}`;
                   const targetName =
                     (libId !== null ? libraryNameById.get(libId) : undefined) ??
-                    (job.resource_key || `任务 #${job.id}`);
+                    formattedKey;
 
                   return (
                     <div key={job.id} className="overview-running-row">

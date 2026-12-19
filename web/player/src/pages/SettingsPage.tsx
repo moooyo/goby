@@ -1037,7 +1037,13 @@ export function SettingsPage({
                         {device.is_current && <span className="settings-device-badge">当前设备</span>}
                       </div>
                       <div className="settings-device-meta">
-                        <span>{device.protocol}</span>
+                        <span>
+                          {device.protocol === 'native'
+                            ? '原生客户端'
+                            : device.protocol === 'emby'
+                              ? 'Emby 客户端'
+                              : device.protocol}
+                        </span>
                         {device.device_id && <span>设备 {device.device_id.slice(0, 16)}</span>}
                         <span>最近活跃：{formatSessionTime(device.last_seen_at)}</span>
                       </div>

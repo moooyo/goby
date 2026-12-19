@@ -203,7 +203,10 @@ export function LibrariesTablePanel({
                 const jobStatus = libraryJobStatuses[lib.id];
                 const latestJob = latestLibraryJobs[lib.id];
                 const activeCount = (jobStatus?.running ?? 0) + (jobStatus?.queued ?? 0);
-                const orderingLabel = formatOrderingScheme(lib.default_ordering_scheme);
+                const orderingLabel =
+                  lib.kind === 'tv' || lib.kind === 'mixed'
+                    ? formatOrderingScheme(lib.default_ordering_scheme)
+                    : '';
 
                 return (
                   <tr

@@ -266,7 +266,18 @@ function CatalogSearch({
             options: { signal: controller.signal },
           })
           .then(({ suggestions: entries }) => {
-            if (!controller.signal.aborted) setSuggestions({ key: requestKey, entries });
+            if (!controller.signal.aborted) {
+              const valid = Array.isArray(entries)
+                ? entries.filter(
+                    (entry) =>
+                      entry &&
+                      typeof entry.name === 'string' &&
+                      entry.name.trim().length > 0 &&
+                      (entry.kind === 'person' || entry.kind === 'genre'),
+                  )
+                : [];
+              setSuggestions({ key: requestKey, entries: valid });
+            }
           })
           .catch(() => {
             // Optional entity suggestions must not block search results.
@@ -792,7 +803,7 @@ function CatalogSearch({
                 </div>
               )}
             </>
-          ) : entitySuggestions.length === 0 ? (
+          ) : (
             <>
               <EmptyState variant="search" icon="search" title={`没有找到“${trimmed}”`} />
               <div className="es-suggest">
@@ -803,7 +814,7 @@ function CatalogSearch({
                 />
               </div>
             </>
-          ) : null}
+          )}
         </div>
       )}
     </div>

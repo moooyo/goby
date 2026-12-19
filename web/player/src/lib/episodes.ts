@@ -12,7 +12,12 @@ export function groupEpisodesBySeason(episodes: readonly ItemSummary[]): SeasonE
   const sorted = [...episodes].sort((a, b) => {
     const sa = a.group_num ?? 0;
     const sb = b.group_num ?? 0;
-    if (sa !== sb) return sa - sb;
+    if (sa !== sb) {
+      // Keep Specials (season 0) after regular numbered seasons, matching DetailPage.
+      if (sa === 0) return 1;
+      if (sb === 0) return -1;
+      return sa - sb;
+    }
     const ea = a.item_num ?? 0;
     const eb = b.item_num ?? 0;
     if (ea !== eb) return ea - eb;

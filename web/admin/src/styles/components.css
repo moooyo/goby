@@ -363,11 +363,31 @@ select.input,
   color: var(--ink2);
 }
 
-.checkbox-row input[type='checkbox'] {
+.checkbox-row input[type='checkbox'],
+input[type='radio'] {
   width: 15px;
   height: 15px;
   accent-color: var(--acc);
   cursor: pointer;
+}
+
+input[type='file']::file-selector-button {
+  margin-right: 10px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line2);
+  background: var(--s2);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+input[type='file']::file-selector-button:hover {
+  background: var(--s3);
+  border-color: var(--acc);
 }
 
 .form-actions,
@@ -564,16 +584,22 @@ select.input,
 /* Collapsible Advanced Panels (<details>) */
 .collapsible-panel {
   padding: 0;
+  gap: 0;
 }
 
 .collapsible-summary {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   padding: 14px 18px;
   cursor: pointer;
   list-style: none;
   user-select: none;
+}
+
+.collapsible-summary > strong {
+  flex-shrink: 0;
 }
 
 .collapsible-summary > :first-child {

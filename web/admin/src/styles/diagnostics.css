@@ -294,6 +294,10 @@
     justify-content: space-between;
   }
 
+  .diag-dup-item-body {
+    flex: 0 1 auto;
+  }
+
   .diag-path-cell {
     min-width: 0;
     max-width: none;

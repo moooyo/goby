@@ -11,7 +11,7 @@
   padding: 5px 30px 5px 9px;
   border-radius: 8px;
   border: 1px solid var(--line2);
-  background: var(--s2);
+  background-color: var(--s2);
   color: var(--ink);
   font-family: inherit;
   font-size: 12px;

@@ -168,9 +168,6 @@ export function SetupPage({
         ? `服务运行正常 · ${health.node_id}`
         : `服务状态异常 · ${health.node_id}`;
 
-  const step0Ready =
-    username.trim().length > 0 && password.length >= 8 && password === confirmPassword;
-
   return (
     <div className="auth-page">
       <div className="auth-glow" aria-hidden="true" />
@@ -219,7 +216,7 @@ export function SetupPage({
           </div>
         )}
 
-        <form className="auth-form" onSubmit={handleSubmit}>
+        <form className="auth-form" onSubmit={handleSubmit} noValidate>
           {step === 0 && (
             <>
               <div>
@@ -258,6 +255,7 @@ export function SetupPage({
                       autoComplete="new-password"
                       minLength={8}
                       value={password}
+                      aria-invalid={password.length > 0 && password.length < 8 ? 'true' : undefined}
                       onChange={(e) => {
                         setPassword(e.target.value);
                         if (error) setError(null);
@@ -276,6 +274,11 @@ export function SetupPage({
                       <AdminIcon name={showPassword ? 'eyeOff' : 'eye'} size={16} />
                     </button>
                   </div>
+                  {password.length > 0 && password.length < 8 && (
+                    <span className="field-hint" role="alert" style={{ color: 'var(--err)' }}>
+                      密码长度至少为 8 位字符（当前 {password.length} 位）。
+                    </span>
+                  )}
                 </div>
 
                 <div className="field">
@@ -288,6 +291,11 @@ export function SetupPage({
                       autoComplete="new-password"
                       minLength={8}
                       value={confirmPassword}
+                      aria-invalid={
+                        confirmPassword.length > 0 && password !== confirmPassword
+                          ? 'true'
+                          : undefined
+                      }
                       onChange={(e) => {
                         setConfirmPassword(e.target.value);
                         if (error) setError(null);
@@ -306,10 +314,15 @@ export function SetupPage({
                       <AdminIcon name={showConfirmPassword ? 'eyeOff' : 'eye'} size={16} />
                     </button>
                   </div>
+                  {confirmPassword.length > 0 && password !== confirmPassword && (
+                    <span className="field-hint" role="alert" style={{ color: 'var(--err)' }}>
+                      两次输入的密码不一致，请检查。
+                    </span>
+                  )}
                 </div>
               </div>
 
-              <button type="submit" className="auth-submit" disabled={!step0Ready || submitting}>
+              <button type="submit" className="auth-submit" disabled={submitting}>
                 下一步：添加媒体库
               </button>
             </>

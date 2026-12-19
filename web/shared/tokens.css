@@ -43,14 +43,14 @@
   --ink2: rgba(26, 25, 23, .74);
   --ink3: rgba(26, 25, 23, .62);
   --acc: #d69d48;
-  --acc-ink: #8f5f17;
+  --acc-ink: #7a4e0c;
   --acc-soft: rgba(214, 157, 72, .16);
-  --ok: #29754f;
-  --warn: #85680e;
-  --err: #b2493c;
-  --ok-soft: rgba(41, 117, 79, .09);
-  --warn-soft: rgba(133, 104, 14, .09);
-  --err-soft: rgba(178, 73, 60, .09);
+  --ok: #1d6340;
+  --warn: #735706;
+  --err: #9e3529;
+  --ok-soft: rgba(29, 99, 64, .1);
+  --warn-soft: rgba(115, 87, 6, .1);
+  --err-soft: rgba(158, 53, 41, .1);
   --scrim: rgba(16, 15, 13, 0.36);
   --shadow: 0 18px 48px rgba(16, 15, 13, 0.14);
 }

@@ -631,7 +631,8 @@ function PlayerShell() {
           hasVisibleMusicBar ? 'app-main--has-music-bar' : ''
         }`}
       >
-        <Suspense fallback={<RouteLoadingFallback fullScreen={route.page === 'play'} />}>
+        <ErrorBoundary key={routeToHash(route)} fallback={renderPlayerErrorFallback}>
+          <Suspense fallback={<RouteLoadingFallback fullScreen={route.page === 'play'} />}>
           {route.page === 'home' && (
             <HomePage
               homeQuery={homeQuery}
@@ -797,6 +798,7 @@ function PlayerShell() {
             />
           )}
         </Suspense>
+        </ErrorBoundary>
       </main>
 
       {audioQueue.items.length > 0 && (
@@ -815,7 +817,9 @@ function PlayerShell() {
 
       {toast && (
         <div
-          className={`toast ${hasVisibleMusicBar ? 'toast--above-music-bar' : ''}`}
+          className={`toast ${route.page === 'play' ? 'toast--player' : ''} ${
+            hasVisibleMusicBar ? 'toast--above-music-bar' : ''
+          }`}
           role="status"
         >
           {toast}

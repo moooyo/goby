@@ -25,7 +25,7 @@
   margin: 0 auto;
   padding: 10px max(20px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
   display: grid;
-  grid-template-columns: minmax(160px, 260px) minmax(240px, 1fr) minmax(180px, 260px);
+  grid-template-columns: minmax(160px, 260px) minmax(240px, 1fr) minmax(210px, 280px);
   align-items: center;
   gap: 16px;
 }
@@ -95,6 +95,8 @@
   padding: 0 12px;
   border-radius: 999px;
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .music-bar__pill.is-active {
@@ -182,6 +184,8 @@
 .music-queue-drawer__hit {
   flex: 1;
   min-width: 0;
+  min-height: 38px;
+  padding: 6px 4px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -254,6 +258,6 @@
   }
 
   .toast--above-music-bar {
-    bottom: calc(208px + env(safe-area-inset-bottom));
+    bottom: calc(228px + env(safe-area-inset-bottom));
   }
 }

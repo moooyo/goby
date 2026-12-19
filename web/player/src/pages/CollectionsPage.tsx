@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import {
   api,
@@ -6,7 +6,7 @@ import {
   type CollectionVisibility,
   type ItemSummary,
 } from '../lib/api.ts';
-import { formatDurationMs } from '../lib/format.ts';
+import { formatDurationZh } from './detail/detailHelpers.ts';
 import { Icon } from '../components/Icons';
 import { chineseKindLabels } from '../components/MediaCard';
 import '../styles/catalog-handoff.css';
@@ -59,6 +59,18 @@ export function CollectionsPage({
   const [newKind, setNewKind] = useState<CollectionKind>('playlist');
   const [newVisibility, setNewVisibility] = useState<CollectionVisibility>('private');
   const [newOverview, setNewOverview] = useState('');
+
+  useEffect(() => {
+    if (!showCreateForm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setShowCreateForm(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showCreateForm]);
 
   const listQuery = useQuery(
     collectionId ? null : (['collections', 'list', kindFilter] as const),
@@ -195,6 +207,7 @@ export function CollectionsPage({
     }
 
     const canManage = isAdmin || detail.owner_user_id === currentUserId;
+    const canEdit = detail.can_edit ?? canManage;
 
     return (
       <div className="page page--collections catalog-handoff catalog-handoff--collections">
@@ -219,7 +232,7 @@ export function CollectionsPage({
           </div>
 
           <div className="collection-header__actions">
-            {detail.items.length > 0 && (
+            {(detail.items?.length ?? 0) > 0 && (
               <button
                 type="button"
                 className="btn btn--primary"
@@ -243,14 +256,14 @@ export function CollectionsPage({
           </div>
         </header>
 
-        {detail.entries.length === 0 ? (
+        {(detail.entries?.length ?? 0) === 0 ? (
           <section className="es es-catalog" role="status">
             <span className="es-icon"><Icon name="collections" size={30} /></span>
             <h2>{formatCollectionKind(detail.kind)}里还没有作品</h2>
           </section>
         ) : (
           <div className="collection-entry-list">
-            {detail.entries.map((entry, idx) => {
+            {(detail.entries ?? []).map((entry, idx) => {
               const item = entry.item;
               const isPlayable =
                 item &&
@@ -289,11 +302,11 @@ export function CollectionsPage({
                     <span className="episode-row__bottom">
                       {item && <span>{chineseKindLabels[item.kind]}</span>}
                       {item?.release_year ? <span>{item.release_year}</span> : null}
-                      {item?.duration_ms ? <span>{formatDurationMs(item.duration_ms)}</span> : null}
+                      {item?.duration_ms ? <span>{formatDurationZh(item.duration_ms)}</span> : null}
                     </span>
                   </button>
 
-                  {detail.can_edit && (
+                  {canEdit && (
                     <div className="collection-entry-row__controls">
                       <button
                         type="button"
@@ -348,19 +361,29 @@ export function CollectionsPage({
           className="btn btn--primary"
           onClick={() => setShowCreateForm((v) => !v)}
         >
-          <Icon name="plus" size={16} />
+          <Icon name={showCreateForm ? 'close' : 'plus'} size={16} />
           <span>{showCreateForm ? '取消' : '新建列表'}</span>
         </button>
       </header>
 
       {showCreateForm && (
-        <form className="collection-create-form" onSubmit={handleCreateSubmit}>
+        <form
+          className="collection-create-form"
+          onSubmit={handleCreateSubmit}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              setShowCreateForm(false);
+            }
+          }}
+        >
           <div className="collection-create-form__row">
             <label className="collection-field">
               <span>名称</span>
               <input
                 type="text"
                 required
+                autoFocus
                 placeholder="例如：周末科幻片单"
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}

@@ -92,7 +92,7 @@ const JOB_KIND_LABELS: Readonly<Record<string, string>> = {
   library_scan: '媒体库扫描',
   probe: '媒体探针',
   probe_media: '媒体探针',
-  probe_asset: '媒体探针',
+  probe_asset: '单文件探针',
   asset_local_ingest: '本地资产入库',
   metadata: '元数据刮削',
   metadata_scrape: '元数据刮削',

@@ -33,7 +33,13 @@ export interface PlaybackPageProps {
 }
 
 function streamId(stream: ActiveStream): number {
-  return stream.playback_id ? Number(stream.playback_id) : stream.session_id;
+  if (stream.playback_id) {
+    const parsed = Number(stream.playback_id);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return stream.session_id;
 }
 
 function tierBadgeClass(tier: string): string {

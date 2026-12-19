@@ -285,10 +285,17 @@
     gap: 2px;
     z-index: 40;
   }
-  .mobile-tools button { width: 44px; height: 44px; }
+  .mobile-tools button {
+    width: 44px;
+    height: 44px;
+    border-radius: 999px;
+    background: rgba(18, 18, 21, 0.52);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+  }
   .app-main:not(.app-main--player) { padding-top: max(74px, calc(env(safe-area-inset-top) + 66px)); padding-bottom: max(100px, calc(92px + env(safe-area-inset-bottom))); }
-  .topbar:has(~ .app-main--has-music-bar) { bottom: calc(132px + env(safe-area-inset-bottom)); }
-  .app-main.app-main--has-music-bar { padding-bottom: calc(212px + env(safe-area-inset-bottom)); }
+  .topbar:has(~ .app-main--has-music-bar) { bottom: calc(152px + env(safe-area-inset-bottom)); }
+  .app-main.app-main--has-music-bar { padding-bottom: calc(232px + env(safe-area-inset-bottom)); }
 }
 
 @media (prefers-reduced-motion: reduce) {

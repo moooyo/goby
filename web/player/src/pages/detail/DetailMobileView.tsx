@@ -639,7 +639,9 @@ export function DetailMobileView({
             {detail.kind === 'episode' && (detail.group_num || detail.item_num) && (
               <span>{formatChineseMediaSubtitle({ group_num: detail.group_num, item_num: detail.item_num, title: '' })}</span>
             )}
-            {seasons.length > 0 && <span>{seasons.length} 季</span>}
+            {seasons.filter((s) => (s.group_num ?? 0) > 0).length > 0 && (
+              <span>{seasons.filter((s) => (s.group_num ?? 0) > 0).length} 季</span>
+            )}
             {!isEpisodeContainer && !!detail.duration_ms && <span>{formatDurationZh(detail.duration_ms)}</span>}
             {certificate && <span>{certificate}</span>}
           </div>

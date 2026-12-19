@@ -221,13 +221,20 @@
   bottom: max(108px, calc(96px + env(safe-area-inset-bottom)));
 }
 
+/* Video player toast sits below top chrome so it never collides with controls, skip pills, or drawers */
+.toast--player {
+  top: max(68px, calc(env(safe-area-inset-top) + 60px));
+  bottom: auto;
+  z-index: 28;
+}
+
 @media (max-width: 719px) {
-  .toast {
+  .toast:not(.toast--player) {
     bottom: calc(88px + env(safe-area-inset-bottom));
     border-radius: 18px;
   }
 
-  .toast--above-music-bar {
-    bottom: calc(208px + env(safe-area-inset-bottom));
+  .toast.toast--above-music-bar:not(.toast--player) {
+    bottom: calc(228px + env(safe-area-inset-bottom));
   }
 }

@@ -34,6 +34,7 @@ const KIND_LABELS: Readonly<Record<string, string>> = {
 
 const ISSUE_LABELS: Readonly<Record<string, string>> = {
   unmatched: '未识别',
+  unmatched_external_id: '缺少外部编号',
   missing_external_id: '缺少外部编号',
   missing_external_ids: '缺少外部编号',
   missing_poster: '缺少海报',
@@ -50,6 +51,7 @@ const ISSUE_LABELS: Readonly<Record<string, string>> = {
 
 const METADATA_COVERED_ISSUES = new Set([
   'unmatched',
+  'unmatched_external_id',
   'missing_external_id',
   'missing_external_ids',
   'missing_poster',
@@ -160,14 +162,18 @@ export function formatProbeStateLabel(state?: string): string {
   if (normalized === 'failed' || normalized === 'probe_failed') return '探针失败';
   if (normalized === 'pending' || normalized === 'probe_pending') return '等待探测';
   if (normalized === 'ok' || normalized === 'done' || normalized === 'ready') return '已探测';
+  if (normalized === 'rust') return '内置探针';
+  if (normalized === 'ffprobe' || normalized === 'ffmpeg') return 'FFprobe 探针';
   return state ?? '未知';
 }
 
 export function formatAssetStatusLabel(status?: string): string {
   const normalized = (status ?? '').trim().toLowerCase();
-  if (normalized === 'active') return '正常';
+  if (normalized === 'active' || normalized === 'ready') return '正常';
   if (normalized === 'missing') return '已缺失';
   if (normalized === 'deleted') return '已删除';
+  if (normalized === 'probe_failed' || normalized === 'failed') return '探针失败';
+  if (normalized === 'pending' || normalized === 'probe_pending') return '等待探测';
   return status ?? '未知';
 }
 

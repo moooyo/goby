@@ -25,14 +25,15 @@ function mkEp(id: number, season: number, epNum: number, watched = false, pos = 
   };
 }
 
-test('groupEpisodesBySeason sorts by season and episode number cleanly', () => {
+test('groupEpisodesBySeason sorts by season and episode number and places specials last', () => {
   const groups = groupEpisodesBySeason([
+    mkEp(5, 0, 1),
     mkEp(4, 2, 2),
     mkEp(2, 1, 2),
     mkEp(3, 2, 1),
     mkEp(1, 1, 1),
   ]);
-  assert.equal(groups.length, 2);
+  assert.equal(groups.length, 3);
   assert.equal(groups[0]!.seasonNumber, 1);
   assert.deepEqual(
     groups[0]!.episodes.map((e) => e.id),
@@ -42,6 +43,11 @@ test('groupEpisodesBySeason sorts by season and episode number cleanly', () => {
   assert.deepEqual(
     groups[1]!.episodes.map((e) => e.id),
     [3, 4],
+  );
+  assert.equal(groups[2]!.seasonNumber, 0);
+  assert.deepEqual(
+    groups[2]!.episodes.map((e) => e.id),
+    [5],
   );
 });
 
