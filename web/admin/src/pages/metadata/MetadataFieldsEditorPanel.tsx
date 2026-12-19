@@ -47,7 +47,7 @@ interface MetadataFormSnapshot {
 }
 
 function buildSnapshotFromDoc(doc: MetadataDocument): MetadataFormSnapshot {
-  const meta = doc.metadata;
+  const meta = doc.metadata ?? ({} as Partial<CanonicalMetadata>);
   return {
     kind: (meta.kind as CanonicalKind) || 'movie',
     title: meta.title ?? '',

@@ -227,10 +227,10 @@ export function PlaybackPage({
     );
   }
 
-  const tierEntries = Object.entries(diagnostics?.summary.by_tier ?? {}).sort(
+  const tierEntries = Object.entries(diagnostics?.summary?.by_tier ?? {}).sort(
     ([, a], [, b]) => b - a,
   );
-  const reasonEntries = Object.entries(diagnostics?.summary.by_reason ?? {}).sort(
+  const reasonEntries = Object.entries(diagnostics?.summary?.by_reason ?? {}).sort(
     ([, a], [, b]) => b - a,
   );
   const recentDecisions = diagnostics?.recent ?? [];
@@ -449,7 +449,7 @@ export function PlaybackPage({
         <div className="kpi-grid">
           <div className="kpi-card">
             <div className="kpi-label">累计决策次数</div>
-            <div className="kpi-value">{diagnostics?.summary.total_plans ?? 0}</div>
+            <div className="kpi-value">{diagnostics?.summary?.total_plans ?? 0}</div>
             <div className="kpi-detail">自本次服务启动以来统计</div>
           </div>
 

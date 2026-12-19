@@ -29,16 +29,18 @@ export function MetadataOverviewPanel({
 }: MetadataOverviewPanelProps) {
   const posterUrl = loadedItemDetail?.poster_url || loadedItemDetail?.artwork_urls?.poster;
   const backdropUrl = loadedItemDetail?.backdrop_url || loadedItemDetail?.artwork_urls?.backdrop;
+  const lockedFields = loadedDoc.locked_fields ?? [];
+  const meta = loadedDoc.metadata;
   const artworkLocked = Boolean(
-    loadedDoc.locked_fields.some((f) => {
+    lockedFields.some((f) => {
       const normalized = f.trim().toLowerCase();
       return normalized === 'artwork' || normalized === 'poster' || normalized === 'backdrop';
     }),
   );
   const displayTitle =
-    loadedDoc.metadata.title || loadedItemDetail?.title || `条目 #${loadedDoc.item_id}`;
-  const kindLabel = formatItemKind(loadedDoc.metadata.kind || loadedItemDetail?.kind);
-  const releaseYear = loadedDoc.metadata.release_year || loadedItemDetail?.release_year;
+    meta?.title || loadedItemDetail?.title || `条目 #${loadedDoc.item_id}`;
+  const kindLabel = formatItemKind(meta?.kind || loadedItemDetail?.kind);
+  const releaseYear = meta?.release_year || loadedItemDetail?.release_year;
 
   return (
     <div className="panel">
@@ -55,9 +57,9 @@ export function MetadataOverviewPanel({
             {loadedItemDetail?.duration_ms ? (
               <span className="muted-mono">{formatDurationMs(loadedItemDetail.duration_ms)}</span>
             ) : null}
-            {loadedDoc.locked_fields.length > 0 && (
+            {lockedFields.length > 0 && (
               <span className="badge badge-acc">
-                {loadedDoc.locked_fields.length} 项字段已锁定
+                {lockedFields.length} 项字段已锁定
               </span>
             )}
           </div>
@@ -73,7 +75,7 @@ export function MetadataOverviewPanel({
           itemTitle={displayTitle}
           posterUrl={posterUrl}
           backdropUrl={backdropUrl}
-          artworkMap={loadedDoc.metadata.artwork}
+          artworkMap={meta?.artwork}
           artworkLocked={artworkLocked}
           busySlot={artworkBusySlot}
           onUpload={onUploadArtwork}

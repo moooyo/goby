@@ -215,6 +215,10 @@ export function Layout({
         ? '连接实时同步…'
         : '定时刷新';
 
+  const nodeRealtimeSummary = [health?.node_id?.trim(), realtimeLabel]
+    .filter(Boolean)
+    .join(' · ');
+
   // Fixes #4: neutral gray dot before first server health check completes; preserve previous timestamp on error.
   let statusDotClass = 'is-idle';
   let statusPrimary = '正在检查服务器状态…';
@@ -230,15 +234,15 @@ export function Layout({
     statusPrimary = '刷新失败';
     statusSecondary = healthUpdatedAt
       ? `显示 ${formatClockHM(healthUpdatedAt)} 的上次结果`
-      : `${health.node_id} · ${realtimeLabel}`;
+      : nodeRealtimeSummary;
   } else if (health.status === 'ok') {
     statusDotClass = 'is-ok';
     statusPrimary = '服务运行正常';
-    statusSecondary = `${health.node_id} · ${realtimeLabel}`;
+    statusSecondary = nodeRealtimeSummary;
   } else {
     statusDotClass = 'is-warn';
     statusPrimary = '服务状态异常';
-    statusSecondary = `${health.node_id} · ${realtimeLabel}`;
+    statusSecondary = nodeRealtimeSummary;
   }
 
   function handleNavClick(next: AdminSection) {

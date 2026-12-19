@@ -670,52 +670,54 @@ function AdminShell() {
             onExecute={handleExecuteCommand}
             onLogout={handleLogout}
           />
-          <Suspense fallback={pageFallback}>
-            {section === 'overview' && (
-              <OverviewPage
-                client={client}
-                realtimeStatus={realtimeStatus}
-                onHealthUpdate={setHealth}
-                onOpenSection={handleSelectSection}
-                onOpenDiagnostics={handleNavigateToDiagnostics}
-              />
-            )}
-            {section === 'users' && (
-              <UsersPage client={client} currentUserId={user.id} />
-            )}
-            {section === 'libraries' && (
-              <LibrariesPage
-                client={client}
-                realtimeStatus={realtimeStatus}
-                initialTab={librariesInitialTab}
-                initialJobStateFilter={librariesInitialJobFilter}
-              />
-            )}
-            {section === 'metadata' && (
-              <MetadataPage
-                client={client}
-                initialItemId={route.itemId}
-                onItemLoaded={handleSyncMetadataHash}
-              />
-            )}
-            {section === 'diagnostics' && (
-              <DiagnosticsPage
-                client={client}
-                initialCategory={route.category}
-                onCategoryChange={handleSyncDiagnosticsHash}
-                onOpenLibraries={() => handleSelectSection('libraries')}
-                realtimeStatus={realtimeStatus}
-                onOpenMetadata={handleNavigateToMetadata}
-              />
-            )}
-            {section === 'playback' && (
-              <PlaybackPage
-                client={client}
-                realtimeStatus={realtimeStatus}
-                onInspectItem={handleNavigateToMetadata}
-              />
-            )}
-          </Suspense>
+          <ErrorBoundary key={section} fallback={renderAdminErrorFallback}>
+            <Suspense fallback={pageFallback}>
+              {section === 'overview' && (
+                <OverviewPage
+                  client={client}
+                  realtimeStatus={realtimeStatus}
+                  onHealthUpdate={setHealth}
+                  onOpenSection={handleSelectSection}
+                  onOpenDiagnostics={handleNavigateToDiagnostics}
+                />
+              )}
+              {section === 'users' && (
+                <UsersPage client={client} currentUserId={user.id} />
+              )}
+              {section === 'libraries' && (
+                <LibrariesPage
+                  client={client}
+                  realtimeStatus={realtimeStatus}
+                  initialTab={librariesInitialTab}
+                  initialJobStateFilter={librariesInitialJobFilter}
+                />
+              )}
+              {section === 'metadata' && (
+                <MetadataPage
+                  client={client}
+                  initialItemId={route.itemId}
+                  onItemLoaded={handleSyncMetadataHash}
+                />
+              )}
+              {section === 'diagnostics' && (
+                <DiagnosticsPage
+                  client={client}
+                  initialCategory={route.category}
+                  onCategoryChange={handleSyncDiagnosticsHash}
+                  onOpenLibraries={() => handleSelectSection('libraries')}
+                  realtimeStatus={realtimeStatus}
+                  onOpenMetadata={handleNavigateToMetadata}
+                />
+              )}
+              {section === 'playback' && (
+                <PlaybackPage
+                  client={client}
+                  realtimeStatus={realtimeStatus}
+                  onInspectItem={handleNavigateToMetadata}
+                />
+              )}
+            </Suspense>
+          </ErrorBoundary>
         </Layout>
       </ToastProvider>
     </ErrorBoundary>
