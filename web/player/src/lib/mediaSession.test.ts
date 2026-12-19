@@ -23,11 +23,11 @@ test('buildMediaSessionMetadata formats movie and episode metadata cleanly', () 
     '',
   );
   assert.equal(ep.title, 'S02E05 · Pilot');
-  assert.equal(ep.album, 'Season 2');
+  assert.equal(ep.album, '第 2 季');
   assert.deepEqual(ep.artwork, []);
 
   const fallback = buildMediaSessionMetadata(null, 99, '');
-  assert.equal(fallback.title, 'Item #99');
+  assert.equal(fallback.title, '影片 #99');
   assert.equal(fallback.artist, 'Goby');
 });
 

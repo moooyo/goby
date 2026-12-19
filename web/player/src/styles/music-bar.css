@@ -211,7 +211,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 719px) {
   .app-main--has-music-bar {
     padding-bottom: 152px;
   }
@@ -254,6 +254,6 @@
   }
 
   .toast--above-music-bar {
-    bottom: max(144px, calc(132px + env(safe-area-inset-bottom)));
+    bottom: calc(208px + env(safe-area-inset-bottom));
   }
 }

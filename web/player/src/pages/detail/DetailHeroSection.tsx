@@ -219,9 +219,11 @@ export function DetailHeroSection({
     : undefined;
   const unavailable = isEpisodeContainer && !nextEpisodeToPlay && !episodesPending
     ? '暂无可播放剧集'
-    : !target && (isTrack || detail.kind === 'movie' || detail.kind === 'episode' || detail.kind === 'other')
-      ? '暂无可播放片源'
-      : null;
+    : detail.kind === 'album' && !episodesPending && albumTracks.length === 0
+      ? '暂无可播放曲目'
+      : !target && (isTrack || detail.kind === 'movie' || detail.kind === 'episode' || detail.kind === 'other')
+        ? '暂无可播放片源'
+        : null;
 
   const certificate = formatParentalCertificate(detail.parental_rating, detail.kind);
   const defaultAudio = audioTracks.find((stream) => stream.is_default) ?? audioTracks[0];
@@ -413,6 +415,7 @@ export function DetailHeroSection({
             </span>
           </button>
           <button type="button" className="detail-setting" disabled={busyAction}
+            data-list-picker-toggle=""
             aria-label="加入片单" aria-expanded={showListPicker} onClick={onToggleListPicker}>
             <span className="detail-setting-label">片单</span>
             <span className={`detail-action-icon${showListPicker ? ' is-selected' : ''}`}>

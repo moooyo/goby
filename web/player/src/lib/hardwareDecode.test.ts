@@ -17,22 +17,25 @@ test('buildVideoContentType maps short codec names and RFC6381 strings cleanly',
 });
 
 test('classifyDecodingInfo distinguishes Hardware GPU, Software CPU, and Unsupported', () => {
-  assert.equal(
-    classifyDecodingInfo({ supported: true, smooth: true, powerEfficient: true }).status,
-    'hardware',
-  );
-  assert.equal(
-    classifyDecodingInfo({ supported: true, smooth: false, powerEfficient: true }).status,
-    'hardware_heavy',
-  );
-  assert.equal(
-    classifyDecodingInfo({ supported: true, smooth: true, powerEfficient: false }).status,
-    'software',
-  );
-  assert.equal(
-    classifyDecodingInfo({ supported: false, smooth: false, powerEfficient: false }).status,
-    'unknown',
-  );
+  const hwSmooth = classifyDecodingInfo({ supported: true, smooth: true, powerEfficient: true });
+  assert.equal(hwSmooth.status, 'hardware');
+  assert.equal(hwSmooth.label, '硬件解码（流畅）');
+
+  const hwHeavy = classifyDecodingInfo({ supported: true, smooth: false, powerEfficient: true });
+  assert.equal(hwHeavy.status, 'hardware_heavy');
+  assert.equal(hwHeavy.label, '硬件解码（高负载）');
+
+  const swSmooth = classifyDecodingInfo({ supported: true, smooth: true, powerEfficient: false });
+  assert.equal(swSmooth.status, 'software');
+  assert.equal(swSmooth.label, '软件解码');
+
+  const swHeavy = classifyDecodingInfo({ supported: true, smooth: false, powerEfficient: false });
+  assert.equal(swHeavy.status, 'software');
+  assert.equal(swHeavy.label, '软件解码（高负载）');
+
+  const unknown = classifyDecodingInfo({ supported: false, smooth: false, powerEfficient: false });
+  assert.equal(unknown.status, 'unknown');
+  assert.equal(unknown.label, '未知');
 });
 
 test('probeVideoHardwareDecode queries MediaCapabilities and handles missing/throwing API safely', async () => {
@@ -53,7 +56,7 @@ test('probeVideoHardwareDecode queries MediaCapabilities and handles missing/thr
     mediaCapabilities: mc,
   });
   assert.equal(res.status, 'hardware');
-  assert.equal(res.label, 'Hardware GPU (Smooth)');
+  assert.equal(res.label, '硬件解码（流畅）');
   assert.deepEqual(lastConfig, {
     type: 'media-source',
     video: {

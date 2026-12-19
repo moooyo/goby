@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
+import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
 import { useQuery } from '@goby/shared/queryCache';
 import { ExternalPlayback, type ExternalPlaybackHandle } from '../../components/ExternalPlayback';
 import { Icon } from '../../components/Icons';
@@ -260,7 +261,6 @@ export function DetailMobileView({
 
   const overviewRef = useRef<HTMLParagraphElement>(null);
   const sheetRef = useRef<HTMLDivElement>(null);
-  const sheetReturnFocus = useRef<HTMLButtonElement | null>(null);
   const externalPlayback = useRef<ExternalPlaybackHandle>(null);
 
   const isEpisodeContainer = detail.kind === 'series' || detail.kind === 'season';
@@ -332,9 +332,11 @@ export function DetailMobileView({
 
   const unavailable = isEpisodeContainer && !nextEpisodeToPlay && !episodesPending
     ? '暂无可播放剧集'
-    : !target && (isTrack || detail.kind === 'movie' || detail.kind === 'episode' || detail.kind === 'other')
-      ? '暂无可播放片源'
-      : null;
+    : detail.kind === 'album' && !episodesPending && tracks.length === 0
+      ? '暂无可播放曲目'
+      : !target && (isTrack || detail.kind === 'movie' || detail.kind === 'episode' || detail.kind === 'other')
+        ? '暂无可播放片源'
+        : null;
 
   const certificate = formatParentalCertificate(detail.parental_rating, detail.kind);
   const { directors, actors } = overviewPeople(detail);
@@ -553,11 +555,26 @@ export function DetailMobileView({
   }
 
   const activeSheet = settingRows.find((row) => row.key === openSheetKey) ?? null;
+  const isSheetOpen = Boolean(activeSheet);
 
-  function closeSheet() {
+  const closeSheet = useCallback(() => {
     setOpenSheetKey(null);
-    window.requestAnimationFrame(() => sheetReturnFocus.current?.focus());
-  }
+  }, []);
+
+  useModalFocusTrap({
+    active: isSheetOpen,
+    containerRef: sheetRef,
+    onEscape: closeSheet,
+  });
+
+  useEffect(() => {
+    if (!isSheetOpen) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [isSheetOpen]);
 
   useEffect(() => {
     if (!activeSheet) return;
@@ -568,12 +585,6 @@ export function DetailMobileView({
   }, [activeSheet?.key]);
 
   function onSheetKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'Escape') {
-      event.stopPropagation();
-      event.preventDefault();
-      closeSheet();
-      return;
-    }
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
     const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('.dm-sheet-option:not(:disabled), .dm-copy-link:not(:disabled)')];
     if (!items.length) return;
@@ -652,7 +663,11 @@ export function DetailMobileView({
             </div>
           ) : (
             <div className="dm-unavailable" role="status">
-              <strong>{detail.kind === 'album' ? '正在载入曲目…' : '正在载入剧集…'}</strong>
+              <strong>
+                {childrenError
+                  ? (detail.kind === 'album' ? '无法载入曲目' : '无法载入剧集')
+                  : (detail.kind === 'album' ? '正在载入曲目…' : '正在载入剧集…')}
+              </strong>
             </div>
           )}
 
@@ -723,7 +738,7 @@ export function DetailMobileView({
                 aria-haspopup="menu"
                 aria-expanded={openSheetKey === row.key}
                 onClick={(event) => {
-                  sheetReturnFocus.current = event.currentTarget;
+                  event.currentTarget.focus();
                   setOpenSheetKey(row.key);
                 }}
               >
@@ -742,6 +757,7 @@ export function DetailMobileView({
             type="button"
             className={`dm-sub-btn${showListPicker ? ' is-active' : ''}`}
             disabled={busyAction}
+            data-list-picker-toggle=""
             aria-expanded={showListPicker}
             onClick={onToggleListPicker}
           >
@@ -859,7 +875,7 @@ export function DetailMobileView({
                     <button
                       type="button"
                       className={`dm-ep-check${watched ? ' on' : ''}`}
-                      aria-label="标记已看"
+                      aria-label={watched ? '标记为未看' : '标记为已看'}
                       aria-pressed={watched}
                       disabled={togglingEpisodeId === ep.id}
                       onClick={() => void handleToggleEpisodeWatched(ep)}
@@ -991,7 +1007,9 @@ export function DetailMobileView({
             ref={sheetRef}
             className="dm-sheet"
             role="menu"
+            aria-modal="true"
             aria-label={activeSheet.label}
+            tabIndex={-1}
             onKeyDown={onSheetKeyDown}
           >
             <div className="dm-sheet-handle" aria-hidden="true" />

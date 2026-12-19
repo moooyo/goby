@@ -69,24 +69,24 @@ export abstract class BitmapSubtitleAdapterBase implements SubtitleAdapter {
       if (origin === 'local') {
         ctx.onNotify(
           err instanceof Error
-            ? `Local ${label} render error: ${err.message}`
-            : `Unable to render local ${label} subtitle.`,
+            ? `本地 ${label} 字幕渲染失败：${err.message}`
+            : `无法渲染本地 ${label} 字幕。`,
         );
         return;
       }
       if (isTransientSubtitleFetchError(err)) {
         ctx.onNotify(
           err instanceof Error
-            ? `${transientErrorPrefix} (${err.message}).`
-            : `${transientErrorPrefix}.`,
+            ? `${transientErrorPrefix}（${err.message}）。`
+            : `${transientErrorPrefix}。`,
         );
         return;
       }
       disableClient();
       ctx.onNotify(
         err instanceof Error
-          ? `Client ${label} subtitle fallback: ${err.message}`
-          : `Client ${label} subtitle failed; switching to server fallback.`,
+          ? `客户端 ${label} 字幕加载失败，已切换服务端回退：${err.message}`
+          : `客户端 ${label} 字幕加载失败，正在切换服务端回退。`,
       );
       ctx.onFallbackRenegotiate();
     });

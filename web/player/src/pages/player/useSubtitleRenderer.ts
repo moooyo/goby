@@ -125,8 +125,8 @@ export function useSubtitleRenderer({
         if (cancelled) return;
         onNotifyRef.current(
           err instanceof Error
-            ? `Failed to load subtitle renderer: ${err.message}`
-            : 'Failed to load subtitle renderer.',
+            ? `字幕渲染器加载失败：${err.message}`
+            : '字幕渲染器加载失败。',
         );
       });
 

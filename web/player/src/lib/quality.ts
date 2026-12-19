@@ -90,7 +90,7 @@ export function formatQualityLabel(height?: number, bitrateBps?: number): string
   if (br) {
     parts.push(br);
   }
-  return parts.join(' · ') || 'Auto';
+  return parts.join(' · ') || '自动';
 }
 
 function isRungAboveSource(rung: RenditionInfo, source: SourceVideoMeta | null): boolean {
@@ -149,23 +149,23 @@ export function buildQualityOptions(params: BuildQualityOptionsParams): QualityO
       ? params.hlsLevels.find((l) => l.index === params.activeHlsLevelIdx)
       : undefined;
 
-  let autoLabel = 'Auto';
+  let autoLabel = '自动';
   if (!params.hasManualCap) {
     if (params.session?.tier === 'window_transcode' && activeHls?.height) {
-      autoLabel = `Auto (${activeHls.height}p)`;
+      autoLabel = `自动（${activeHls.height}p）`;
     } else if (
       params.session &&
       params.session.tier !== 'window_transcode' &&
       params.source?.height
     ) {
-      autoLabel = `Auto (${params.source.height}p Original)`;
+      autoLabel = `自动（${params.source.height}p 原画）`;
     } else if (params.session && params.session.tier !== 'window_transcode') {
-      autoLabel = 'Auto (Original)';
+      autoLabel = '自动（原画）';
     }
   } else {
     autoLabel = params.source?.height
-      ? `Auto (${params.source.height}p Original)`
-      : 'Auto (Original)';
+      ? `自动（${params.source.height}p 原画）`
+      : '自动（原画）';
   }
 
   const options: QualityOption[] = [{ id: 'auto', label: autoLabel }];

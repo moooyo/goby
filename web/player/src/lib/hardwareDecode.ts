@@ -29,7 +29,7 @@ export interface MediaCapabilitiesLike {
 
 const UNKNOWN_REPORT: HardwareDecodeReport = {
   status: 'unknown',
-  label: 'Unknown',
+  label: '未知',
   smooth: false,
   powerEfficient: false,
 };
@@ -65,20 +65,20 @@ export function classifyDecodingInfo(info: {
     return info.smooth
       ? {
           status: 'hardware',
-          label: 'Hardware GPU (Smooth)',
+          label: '硬件解码（流畅）',
           smooth: true,
           powerEfficient: true,
         }
       : {
           status: 'hardware_heavy',
-          label: 'Hardware GPU (High Load)',
+          label: '硬件解码（高负载）',
           smooth: false,
           powerEfficient: true,
         };
   }
   return {
     status: 'software',
-    label: info.smooth ? 'Software CPU' : 'Software CPU (Heavy)',
+    label: info.smooth ? '软件解码' : '软件解码（高负载）',
     smooth: info.smooth,
     powerEfficient: false,
   };

@@ -535,7 +535,7 @@ test('AssSubtitleAdapter separates transient network errors from permanent circu
   assert.equal(disabledCount, 0);
   assert.equal(h1.fallbacks, 0);
   assert.equal(h1.notifications.length, 1);
-  assert.match(h1.notifications[0]!, /Temporary subtitle network error/);
+  assert.match(h1.notifications[0]!, /字幕网络暂时异常/);
   transientAdapter.destroy();
 
   const permanentAdapter = new AssSubtitleAdapter(
@@ -556,7 +556,7 @@ test('AssSubtitleAdapter separates transient network errors from permanent circu
 
   assert.equal(disabledCount, 1);
   assert.equal(h2.fallbacks, 1);
-  assert.match(h2.notifications[0]!, /Client ASS subtitle fallback: WASM instantiate failed/);
+  assert.match(h2.notifications[0]!, /客户端 ASS 字幕加载失败，已切换服务端回退：WASM instantiate failed/);
   permanentAdapter.destroy();
 });
 
@@ -914,7 +914,7 @@ test('PgsSubtitleAdapter drives PgsCanvasRenderer lifecycle, offset, videoFit, a
 
   assert.equal(pgsDisabled, 1);
   assert.equal(hFail.fallbacks, 1);
-  assert.match(hFail.notifications[0]!, /Client PGS subtitle fallback: Corrupt PGS segment/);
+  assert.match(hFail.notifications[0]!, /客户端 PGS 字幕加载失败，已切换服务端回退：Corrupt PGS segment/);
   failingAdapter.destroy();
 });
 
@@ -983,6 +983,6 @@ test('VobSubSubtitleAdapter drives VobSubCanvasRenderer lifecycle, offset, video
 
   assert.equal(vobsubDisabled, 1);
   assert.equal(hFail.fallbacks, 1);
-  assert.match(hFail.notifications[0]!, /Client VobSub subtitle fallback: Invalid GVOB magic/);
+  assert.match(hFail.notifications[0]!, /客户端 VobSub 字幕加载失败，已切换服务端回退：Invalid GVOB magic/);
   failingAdapter.destroy();
 });

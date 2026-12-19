@@ -691,7 +691,11 @@ function CatalogSearch({
             <EmptyState
               variant="search"
               icon="sliders"
-              title={`没有 ${filterContext}的影片`}
+              title={
+                /^[A-Za-z0-9]/.test(filterContext)
+                  ? `没有 ${filterContext} 的影片`
+                  : `没有${filterContext}的影片`
+              }
               actions={[
                 {
                   label: '清除筛选',

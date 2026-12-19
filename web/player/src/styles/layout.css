@@ -83,8 +83,6 @@
 
   .player-topbar,
   .player-controls,
-  .skip-marker-btn,
-  .up-next-card,
   .player-hud-feedback {
     transition: none;
   }

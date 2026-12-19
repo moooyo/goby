@@ -1822,7 +1822,7 @@ test('DirectPlaybackAdapter and SafariHlsPlaybackAdapter handle initial seek, rV
   const safariUnsupported = factory(hlsCtx);
   assert.equal(safariUnsupported instanceof SafariHlsPlaybackAdapter, true);
   safariUnsupported.attach();
-  assert.match(unsupportedMsg, /does not support/);
+  assert.match(unsupportedMsg, /不支持/);
   assert.equal(video.src, '');
   safariUnsupported.dispose();
   assert.equal(video.loadCount, 1); // never attached, so no spurious load()

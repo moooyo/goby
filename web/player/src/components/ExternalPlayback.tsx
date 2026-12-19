@@ -81,24 +81,37 @@ export function ExternalPlayback({ itemId, assetId, ref }: { itemId: number; ass
   }
 
   return (
-    <dialog ref={dialog} className="external-playback" aria-labelledby={id} onClose={reset}>
-      <form method="dialog" className="external-playback__header">
-        <h2 id={id}>外部播放</h2>
-        <button type="submit" className="btn btn--ghost btn--icon" aria-label="关闭外部播放"><Icon name="close" /></button>
-      </form>
-      <p>使用短期有效的原文件链接。外部应用不会同步续播进度，请勿分享此链接。</p>
-      <label className="external-playback__field">打开方式
-        <select value={player} onChange={(event) => setPlayer(event.target.value as ExternalPlayerId)}>
-          {availableExternalPlayers().map(({ id: key, label }) => <option key={key} value={key}>{label}</option>)}
-        </select>
-      </label>
-      {link && <label className="external-playback__field">临时播放链接<input ref={field} readOnly value={link.url} /></label>}
-      <div className="external-playback__actions">
-        {launch && <a className="btn btn--primary" href={launch} rel="noreferrer" onClick={(event) => { if (expired()) event.preventDefault(); }}>在应用中打开</a>}
-        {link && <button type="button" className="btn btn--ghost" onClick={() => void copy()}>复制链接</button>}
-        <button type="button" className="btn btn--ghost" disabled={busy} onClick={() => void issue()}>{busy ? '正在生成…' : '重新生成链接'}</button>
+    <dialog
+      ref={dialog}
+      className="external-playback"
+      aria-labelledby={id}
+      style={{ padding: 0 }}
+      onClose={reset}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          event.currentTarget.close();
+        }
+      }}
+    >
+      <div className="external-playback__body" style={{ padding: 'clamp(16px, 4vw, 24px)' }}>
+        <form method="dialog" className="external-playback__header">
+          <h2 id={id}>外部播放</h2>
+          <button type="submit" className="btn btn--ghost btn--icon" aria-label="关闭外部播放"><Icon name="close" /></button>
+        </form>
+        <p>使用短期有效的原文件链接。外部应用不会同步续播进度，请勿分享此链接。</p>
+        <label className="external-playback__field">打开方式
+          <select value={player} onChange={(event) => setPlayer(event.target.value as ExternalPlayerId)}>
+            {availableExternalPlayers().map(({ id: key, label }) => <option key={key} value={key}>{label}</option>)}
+          </select>
+        </label>
+        {link && <label className="external-playback__field">临时播放链接<input ref={field} readOnly value={link.url} /></label>}
+        <div className="external-playback__actions">
+          {launch && <a className="btn btn--primary" href={launch} rel="noreferrer" onClick={(event) => { if (expired()) event.preventDefault(); }}>在应用中打开</a>}
+          {link && <button type="button" className="btn btn--ghost" onClick={() => void copy()}>复制链接</button>}
+          <button type="button" className="btn btn--ghost" disabled={busy} onClick={() => void issue()}>{busy ? '正在生成…' : '重新生成链接'}</button>
+        </div>
+        {notice && <p role="status">{notice}</p>}
       </div>
-      {notice && <p role="status">{notice}</p>}
     </dialog>
   );
 }

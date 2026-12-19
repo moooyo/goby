@@ -103,12 +103,14 @@ test('collectPlaybackStats reports WASM Lossless FLAC audio, PGS client bitmap, 
     selectedSubIdx: 3,
   });
 
-  assert.equal(stats.engineLabel, 'Native MSE (CMAF)');
+  assert.equal(stats.tierLabel, '原画封装 (CMAF)');
+  assert.equal(stats.engineLabel, '原生 MSE (CMAF)');
   assert.equal(stats.resolutionLabel, '3840 × 2160');
   assert.equal(stats.videoCodecLabel, 'hvc1.2.4.L150.B0');
   assert.equal(stats.wasmAudioActive, true);
-  assert.equal(stats.audioLabel, 'TRUEHD 2.0 → WASM Lossless FLAC');
-  assert.equal(stats.subtitleLabel, 'PGS (Client Bitmap)');
+  assert.equal(stats.audioLabel, 'TRUEHD 2.0 → WASM 无损 FLAC');
+  assert.equal(stats.subtitleLabel, 'PGS（客户端位图）');
+  assert.equal(stats.bitrateLabel, '源画质');
   assert.equal(stats.bufferAheadLabel, '24.6 s');
   assert.equal(stats.framesLabel, '2 / 1000 (0.20%)');
   assert.equal(stats.playbackRateLabel, '1.25×');

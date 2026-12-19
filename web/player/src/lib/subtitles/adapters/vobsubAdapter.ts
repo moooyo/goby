@@ -22,7 +22,7 @@ export class VobSubSubtitleAdapter extends BitmapSubtitleAdapterBase {
   constructor(source: VobSubSubtitleSource, deps: VobSubSubtitleAdapterDeps = {}) {
     super({
       label: 'VobSub',
-      transientErrorPrefix: 'Temporary VobSub network error',
+      transientErrorPrefix: 'VobSub 字幕网络暂时异常',
       origin: source.origin,
       disableClient: deps.disableVobSub ?? disableClientVobSub,
     });

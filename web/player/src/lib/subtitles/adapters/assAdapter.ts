@@ -145,24 +145,24 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
         if (this.source.origin === 'local') {
           ctx.onNotify(
             err instanceof Error
-              ? `Local ASS render error: ${err.message}`
-              : 'Unable to render local ASS subtitle.',
+              ? `本地 ASS 字幕渲染失败：${err.message}`
+              : '无法渲染本地 ASS 字幕。',
           );
           return;
         }
         if (isTransientSubtitleFetchError(err)) {
           ctx.onNotify(
             err instanceof Error
-              ? `Temporary subtitle network error (${err.message}); please retry.`
-              : 'Temporary subtitle network error; please retry.',
+              ? `字幕网络暂时异常（${err.message}），请重试。`
+              : '字幕网络暂时异常，请重试。',
           );
           return;
         }
         this.disableAss();
         ctx.onNotify(
           err instanceof Error
-            ? `Client ASS subtitle fallback: ${err.message}`
-            : 'Client ASS subtitle failed; switching to server fallback.',
+            ? `客户端 ASS 字幕加载失败，已切换服务端回退：${err.message}`
+            : '客户端 ASS 字幕加载失败，正在切换服务端回退。',
         );
         ctx.onFallbackRenegotiate();
       }

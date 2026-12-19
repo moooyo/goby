@@ -1066,16 +1066,25 @@
     font-size: 14px;
   }
 
-  .catalog-toolbar .catalog-tool {
+  .catalog-toolbar .catalog-tool:not(.catalog-tool--chip) {
     width: 38px;
     height: 38px;
     padding: 0;
     justify-content: center;
   }
 
-  .catalog-toolbar .catalog-tool > span:not(.catalog-filter-icon),
-  .catalog-toolbar .catalog-tool > svg:last-child:not(:first-child) {
+  .catalog-toolbar .catalog-tool:not(.catalog-tool--chip) > span:not(.catalog-filter-icon),
+  .catalog-toolbar .catalog-tool:not(.catalog-tool--chip) > svg:last-child:not(:first-child) {
     display: none;
+  }
+
+  .catalog-toolbar .catalog-tool--chip {
+    height: 38px;
+    padding: 0 10px;
+    gap: 5px;
+    font-size: 13px;
+    background: rgba(255, 255, 255, .08);
+    color: #f3f2f0;
   }
 
   .catalog-results {

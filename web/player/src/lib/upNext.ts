@@ -28,7 +28,7 @@ export function formatVersionOptionLabel(version: MediaVersion): string {
     if (br) details.push(br);
   }
 
-  const label = version.label?.trim() || `Version #${version.id}`;
+  const label = version.label?.trim() || `版本 #${version.id}`;
   return details.length > 0 ? `${label} (${details.join(' · ')})` : label;
 }
 

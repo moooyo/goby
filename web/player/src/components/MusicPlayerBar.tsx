@@ -33,6 +33,8 @@ export function MusicPlayerBar({
   onNotify,
 }: MusicPlayerBarProps) {
   const audioRef = useRef<HTMLAudioElement>(null);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const queueButtonRef = useRef<HTMLButtonElement>(null);
   const activeSessionRef = useRef<PlaybackSessionResponse | null>(null);
   const sequence = useRef(0);
   const presented = useRef(false);
@@ -79,6 +81,30 @@ export function MusicPlayerBar({
       audioRef.current.pause();
     }
   }, [suspended]);
+
+  // Dismiss queue drawer on Escape or outside pointer interaction.
+  useEffect(() => {
+    if (!showDrawer || !track || suspended) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setShowDrawer(false);
+      queueButtonRef.current?.focus();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (drawerRef.current?.contains(target) || queueButtonRef.current?.contains(target)) {
+        return;
+      }
+      setShowDrawer(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerdown', onPointerDown);
+    };
+  }, [showDrawer, track, suspended]);
 
   // Start playback session whenever active queue track changes.
   useEffect(() => {
@@ -246,7 +272,7 @@ export function MusicPlayerBar({
       {track && !suspended && (
         <aside className="music-bar" aria-label="音乐播放器">
           {showDrawer && (
-        <div className="music-queue-drawer" role="region" aria-label="播放队列">
+        <div ref={drawerRef} className="music-queue-drawer" role="region" aria-label="播放队列">
           <div className="music-queue-drawer__header">
             <strong>播放队列（{queue.items.length}）</strong>
             <div className="music-queue-drawer__actions">
@@ -418,6 +444,7 @@ export function MusicPlayerBar({
             }}
           />
           <button
+            ref={queueButtonRef}
             type="button"
             className={`btn btn--ghost music-bar__pill ${showDrawer ? 'is-active' : ''}`}
             aria-expanded={showDrawer}

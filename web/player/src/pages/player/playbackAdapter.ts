@@ -212,7 +212,7 @@ export class SafariHlsPlaybackAdapter extends BaseVideoPlaybackAdapter {
     if (this.disposed || !this.ctx.isStillCurrent()) return;
     if (!this.ctx.video.canPlayType('application/vnd.apple.mpegurl')) {
       this.ctx.onUnsupported(
-        'This browser does not support native MSE/ManagedMediaSource or HLS playback.',
+        '当前浏览器不支持原生 MSE / ManagedMediaSource 或 HLS 播放。',
       );
       return;
     }
@@ -239,7 +239,7 @@ export class MsePlaybackAdapter extends BaseVideoPlaybackAdapter {
     if (this.disposed || !this.ctx.isStillCurrent()) return;
     const manifest = this.ctx.session.native_stream;
     if (!manifest) {
-      this.ctx.onUnsupported('Missing native_stream manifest for MSE playback.');
+      this.ctx.onUnsupported('缺少原生 MSE 流清单。');
       return;
     }
     this.bindElement();
@@ -288,7 +288,7 @@ export class MsePlaybackAdapter extends BaseVideoPlaybackAdapter {
       .catch((err) => {
         if (this.disposed || !this.ctx.isStillCurrent()) return;
         this.ctx.onError(
-          err instanceof Error ? `Failed to load MSE player: ${err.message}` : 'Failed to load MSE player.',
+          err instanceof Error ? `无法加载 MSE 播放器：${err.message}` : '无法加载 MSE 播放器。',
         );
       });
   }

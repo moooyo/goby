@@ -86,9 +86,9 @@ export function collectPlaybackStats(params: {
   const engineLabel = !session
     ? '—'
     : session.tier === 'direct_play'
-      ? 'Direct Stream'
+      ? '直连流'
       : session.native_stream
-        ? 'Native MSE (CMAF)'
+        ? '原生 MSE (CMAF)'
         : 'HLS';
 
   const primaryVariant = session?.native_stream?.video_variants?.[0];
@@ -118,27 +118,27 @@ export function collectPlaybackStats(params: {
       : activeAudioTrack?.channels ?? session?.native_stream?.audio?.channels,
   );
   const baseAudio = chTag ? `${srcAudioCodec.toUpperCase()} ${chTag}` : srcAudioCodec.toUpperCase();
-  const audioLabel = wasmAudioActive ? `${baseAudio} → WASM Lossless FLAC` : baseAudio;
+  const audioLabel = wasmAudioActive ? `${baseAudio} → WASM 无损 FLAC` : baseAudio;
 
-  let subtitleLabel = 'Off';
+  let subtitleLabel = '关闭';
   if (selectedSubIdx >= 0 && session) {
     const sub = session.subtitle_tracks?.find((t) => t.index === selectedSubIdx);
     const codec = (sub?.codec || '').toLowerCase();
     if (session.subtitle_delivery === 'burn_in') {
-      subtitleLabel = `${codec.toUpperCase() || 'SUB'} (Server Burn-in)`;
+      subtitleLabel = `${codec.toUpperCase() || 'SUB'}（服务端烧录）`;
     } else if (codec === 'ass' || codec === 'ssa') {
-      subtitleLabel = 'ASS (Client JASSUB)';
+      subtitleLabel = 'ASS（客户端渲染）';
     } else if (codec === 'pgs' || codec === 'hdmv_pgs_subtitle' || codec === 'sup') {
-      subtitleLabel = 'PGS (Client Bitmap)';
+      subtitleLabel = 'PGS（客户端位图）';
     } else if (codec === 'vobsub' || codec === 'dvdsub' || codec === 'dvd_subtitle') {
-      subtitleLabel = 'VobSub (Client Bitmap)';
+      subtitleLabel = 'VobSub（客户端位图）';
     } else {
-      subtitleLabel = `${(codec || 'VTT').toUpperCase()} (Client Text)`;
+      subtitleLabel = `${(codec || 'VTT').toUpperCase()}（客户端文本）`;
     }
   }
 
   const bps = activeBitrateBps || primaryVariant?.bitrate_bps || 0;
-  const bitrateLabel = bps > 0 ? formatBitrateBps(bps) : 'Source';
+  const bitrateLabel = bps > 0 ? formatBitrateBps(bps) : '源画质';
 
   const bufSec = video ? computeBufferAheadSec(video.buffered, video.currentTime) : 0;
   const bufferAheadLabel = `${bufSec.toFixed(1)} s`;
@@ -152,7 +152,7 @@ export function collectPlaybackStats(params: {
       const pct = ((dropped / total) * 100).toFixed(2);
       framesLabel = `${dropped} / ${total} (${pct}%)`;
     } else {
-      framesLabel = `${dropped} dropped`;
+      framesLabel = `${dropped} 丢帧`;
     }
   }
 

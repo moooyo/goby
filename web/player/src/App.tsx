@@ -652,6 +652,20 @@ function PlayerShell() {
               if (homeQuery.isLoading) {
                 return <RouteLoadingFallback />;
               }
+              if (homeQuery.error) {
+                return (
+                  <div className="catalog-error" role="alert">
+                    <p>影片列表加载失败，请检查网络后重试。</p>
+                    <button
+                      type="button"
+                      className="es-primary"
+                      onClick={() => void homeQuery.refetch()}
+                    >
+                      重新加载
+                    </button>
+                  </div>
+                );
+              }
               return (
                 <EmptyState
                   icon={route.page === 'movies' ? 'film' : 'tv'}

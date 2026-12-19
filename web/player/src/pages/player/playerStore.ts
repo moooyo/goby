@@ -792,7 +792,7 @@ export class PlayerController {
     try {
       resolvedUrl = this.deps.api.resolveMediaUrl(session.stream_url);
     } catch (err) {
-      this.setError(err instanceof Error ? err.message : 'Untrusted stream URL.');
+      this.setError(err instanceof Error ? err.message : '不受信任的播放地址。');
       return;
     }
 
@@ -934,7 +934,7 @@ export class PlayerController {
         this.patchState({
           phase: 'error',
           loading: false,
-          error: err instanceof Error ? err.message : 'Unable to start playback session.',
+          error: err instanceof Error ? err.message : '无法建立播放会话。',
         });
       },
     });

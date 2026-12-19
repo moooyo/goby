@@ -12,7 +12,6 @@ import {
 import { useQueryCache } from '@goby/shared/queryCache';
 import { api, type ItemDetail } from '../lib/api.ts';
 import { readArtworkAccent } from '../lib/artworkAccent.ts';
-import { formatSubtitleLabel } from '../lib/format.ts';
 import {
   DEFAULT_USER_PREFS,
   type SubtitleStyle,
@@ -25,7 +24,11 @@ import {
   usePlayerController,
   usePlayerSelector,
 } from './player/playerContext.tsx';
-import { formatMarkerNounZh, formatVideoFitLabelZh } from './player/playerLabels.ts';
+import {
+  formatMarkerNounZh,
+  formatSubtitleOptionParts,
+  formatVideoFitLabelZh,
+} from './player/playerLabels.ts';
 import {
   PlayerHudProvider,
   PlayerUIProvider,
@@ -773,6 +776,13 @@ function PlayerPageBody({
 
   const videoFitLabel = formatVideoFitLabelZh(videoFit);
   const hasLocalSubtitle = localSubtitle !== null;
+  const nativeTrackLabel = useMemo(() => {
+    if (activeSubtitleTrack) {
+      const { title, detail } = formatSubtitleOptionParts(activeSubtitleTrack);
+      return detail ? `${title} · ${detail}` : title;
+    }
+    return localSubtitle?.label || '字幕';
+  }, [activeSubtitleTrack, localSubtitle?.label]);
   const canUpdatePrefs = Boolean(onUpdatePrefs);
   const nightAudioActive = nightAudioMode === 'night';
 
@@ -1023,7 +1033,7 @@ function PlayerPageBody({
                   kind="subtitles"
                   src={vttBlobUrl}
                   srcLang={activeSubtitleTrack?.language || 'und'}
-                  label={activeSubtitleTrack ? formatSubtitleLabel(activeSubtitleTrack) : '字幕'}
+                  label={nativeTrackLabel}
                   default
                   onLoad={(e) => {
                     const tt = e.currentTarget.track;

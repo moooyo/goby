@@ -1,4 +1,5 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Icon } from '../../components/Icons';
 import { api, type CollectionKind, type Collection } from '../../lib/api.ts';
 
 export interface DetailListPickerProps {
@@ -16,10 +17,33 @@ export function DetailListPicker({
   onClose,
   onNotify,
 }: DetailListPickerProps) {
+  const panelRef = useRef<HTMLDivElement>(null);
   const [editableLists, setEditableLists] = useState<Collection[]>([]);
   const [listsLoading, setListsLoading] = useState(true);
   const [quickListTitle, setQuickListTitle] = useState('');
   const [quickListKind, setQuickListKind] = useState<CollectionKind>('playlist');
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (panelRef.current?.contains(target)) return;
+      if (target instanceof Element && target.closest('[data-list-picker-toggle]')) return;
+      onClose();
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
+    };
+  }, [onClose]);
 
   useEffect(() => {
     let active = true;
@@ -84,8 +108,22 @@ export function DetailListPicker({
   }
 
   return (
-    <div className="list-picker-panel" role="region" aria-label="加入合集或播放列表">
-      <div className="list-picker-panel__title">加入合集或播放列表</div>
+    <div ref={panelRef} className="list-picker-panel" role="region" aria-label="加入合集或播放列表">
+      <div
+        className="list-picker-panel__header"
+        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}
+      >
+        <div className="list-picker-panel__title">加入合集或播放列表</div>
+        <button
+          type="button"
+          className="btn btn--ghost btn--icon list-picker-panel__close"
+          aria-label="关闭"
+          onClick={onClose}
+          style={{ width: 28, height: 28, minHeight: 28, padding: 0, borderRadius: '50%', flex: 'none' }}
+        >
+          <Icon name="close" size={14} />
+        </button>
+      </div>
       {listsLoading ? (
         <p className="muted">正在载入片单…</p>
       ) : editableLists.length > 0 ? (

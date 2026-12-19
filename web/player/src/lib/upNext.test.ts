@@ -72,6 +72,7 @@ test('formatVersionOptionLabel includes label, resolution, codec, and bitrate', 
   };
 
   assert.equal(formatVersionOptionLabel(version), '4K HDR REMUX (3840×2160 · HEVC · 45.0 Mbps)');
+  assert.equal(formatVersionOptionLabel({ ...version, id: 7, label: '  ', assets: [] }), '版本 #7');
 });
 
 test('resolveNextEpisode advances within a season and across season boundaries', () => {

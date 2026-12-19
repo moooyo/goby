@@ -29,7 +29,7 @@ interface MediaCardProps {
 
 export function MediaCard({
   item,
-  language,
+  language = 'zh-CN',
   variant = 'poster',
   showResumeMeta = false,
   surface = 'catalog',

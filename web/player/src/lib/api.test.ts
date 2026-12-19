@@ -395,7 +395,7 @@ test('millisecond formatters convert and format positions, durations, and episod
   assert.equal(formatTimestampMs(65_000), '01:05');
   assert.equal(formatTimestampMs(3_661_000), '1:01:01');
 
-  assert.equal(formatRemainingMs(600_000, 3_600_000), '50m left');
+  assert.equal(formatRemainingMs(600_000, 3_600_000), '剩余 50m');
   assert.equal(formatRemainingMs(3_600_000, 3_600_000), '');
 
   assert.equal(
@@ -418,7 +418,7 @@ test('millisecond formatters convert and format positions, durations, and episod
   assert.equal(formatEpisodeCode(undefined, 12), 'E12');
   assert.equal(formatBitrateBps(8_500_000), '8.5 Mbps');
   assert.equal(formatBitrateBps(320_000), '320 kbps');
-  assert.equal(formatTierLabel('cmaf_remux'), 'CMAF Remux');
+  assert.equal(formatTierLabel('cmaf_remux'), '原画封装 (CMAF)');
 });
 
 test('buildClientCapability probes codecs, prefers CMAF HLS, and honors ASS circuit breaker', () => {

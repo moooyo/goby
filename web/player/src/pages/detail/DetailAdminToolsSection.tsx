@@ -154,7 +154,7 @@ export function DetailAdminToolsSection({
           <div className="admin-tools-panel">
             <h3>手动校准片头 / 片尾</h3>
             <p className="muted">
-              手动保存的标记来源为 <code>manual</code>，不会被自动检测覆盖。
+              手动保存的标记来源将记为「手动」，不会被自动检测覆盖。
             </p>
 
             {calibratableMarkers.length > 0 && (

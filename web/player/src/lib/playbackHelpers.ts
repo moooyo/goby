@@ -24,23 +24,23 @@ export function formatVideoMediaError(error: VideoMediaErrorLike | null | undefi
   let base: string;
   switch (error?.code) {
     case MEDIA_ERR_ABORTED:
-      base = 'Playback was aborted.';
+      base = '播放已中止';
       break;
     case MEDIA_ERR_NETWORK:
-      base = 'A network error interrupted video playback.';
+      base = '网络异常导致视频播放中断';
       break;
     case MEDIA_ERR_DECODE:
-      base = 'The browser could not decode this video stream.';
+      base = '浏览器无法解码该视频流';
       break;
     case MEDIA_ERR_SRC_NOT_SUPPORTED:
-      base = 'This media format or stream URL is not supported.';
+      base = '暂不支持此媒体格式或播放地址';
       break;
     default:
-      base = 'Video playback failed.';
+      base = '视频播放失败';
       break;
   }
   const detail = error?.message?.trim();
-  return detail ? `${base} (${detail})` : base;
+  return detail ? `${base}（${detail}）。` : `${base}。`;
 }
 
 export type NativeFallbackAction =
@@ -74,7 +74,7 @@ export function resolveNativeFallbackAction(params: {
   const trimmed = params.reason.trim();
   return {
     kind: 'error',
-    message: trimmed ? `Playback error (${trimmed}).` : 'Playback failed.',
+    message: trimmed ? `播放出错（${trimmed}）。` : '播放失败。',
   };
 }
 

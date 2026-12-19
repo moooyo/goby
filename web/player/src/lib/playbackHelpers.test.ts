@@ -36,20 +36,20 @@ function makeSession(overrides: Partial<PlaybackSessionResponse> = {}): Playback
 }
 
 test('formatVideoMediaError maps standard MediaError codes cleanly', () => {
-  assert.equal(formatVideoMediaError({ code: 1 }), 'Playback was aborted.');
+  assert.equal(formatVideoMediaError({ code: 1 }), '播放已中止。');
   assert.equal(
     formatVideoMediaError({ code: 2 }),
-    'A network error interrupted video playback.',
+    '网络异常导致视频播放中断。',
   );
   assert.equal(
     formatVideoMediaError({ code: 3, message: 'PIPELINE_ERROR_DECODE' }),
-    'The browser could not decode this video stream. (PIPELINE_ERROR_DECODE)',
+    '浏览器无法解码该视频流（PIPELINE_ERROR_DECODE）。',
   );
   assert.equal(
     formatVideoMediaError({ code: 4 }),
-    'This media format or stream URL is not supported.',
+    '暂不支持此媒体格式或播放地址。',
   );
-  assert.equal(formatVideoMediaError(null), 'Video playback failed.');
+  assert.equal(formatVideoMediaError(null), '视频播放失败。');
 });
 
 test('resolveNativeFallbackAction routes 422 remux to force_transcode, Safari to native HLS, and non-Safari to truthful error', () => {
@@ -84,7 +84,7 @@ test('resolveNativeFallbackAction routes 422 remux to force_transcode, Safari to
       forceTranscode: true,
       supportsNativeHls: false,
     }),
-    { kind: 'error', message: 'Playback error (CMAF init HTTP 422).' },
+    { kind: 'error', message: '播放出错（CMAF init HTTP 422）。' },
   );
 
   // Non-Safari pre-first-frame HTTP 500 surfaces real reason instead of fake browser unsupported error.
@@ -96,7 +96,7 @@ test('resolveNativeFallbackAction routes 422 remux to force_transcode, Safari to
       forceTranscode: false,
       supportsNativeHls: false,
     }),
-    { kind: 'error', message: 'Playback error (CMAF init HTTP 500).' },
+    { kind: 'error', message: '播放出错（CMAF init HTTP 500）。' },
   );
 
   // Safari with native HLS support falls back to Safari HLS.

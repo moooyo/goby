@@ -1,4 +1,5 @@
 import { useId, useRef, type ReactNode } from 'react';
+import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
 import { Icon } from '../../components/Icons';
 import {
   cleanDanmakuKeywords, DANMAKU_AREAS, DANMAKU_DENSITIES, DANMAKU_FONT_SIZES, DANMAKU_KEYWORD_LIMIT,
@@ -116,8 +117,11 @@ export function DanmakuPanel({
   onAppearance: (appearance: DanmakuAppearance) => void;
 }) {
   const panelId = useId();
+  const panelRef = useRef<HTMLElement>(null);
   const keywordInput = useRef<HTMLTextAreaElement>(null);
   const { enabled, setEnabled, status, candidates, selected, comments, select, search, retry } = danmaku;
+
+  useModalFocusTrap({ active: true, containerRef: panelRef });
 
   const message = !target
     ? (metadataError ? '无法读取剧集信息' : '正在读取媒体信息…')
@@ -139,6 +143,8 @@ export function DanmakuPanel({
 
   return (
     <section
+      ref={panelRef}
+      tabIndex={-1}
       id={panelId}
       className="player-panel danmaku-panel"
       role="dialog"

@@ -19,7 +19,7 @@ export function formatRemainingMs(positionMs: number | undefined, durationMs: nu
   const pos = typeof positionMs === 'number' && Number.isFinite(positionMs) && positionMs > 0 ? positionMs : 0;
   const remaining = Math.max(0, durationMs - pos);
   if (remaining <= 0) return '';
-  return `${formatDurationMs(remaining)} left`;
+  return `剩余 ${formatDurationMs(remaining)}`;
 }
 
 export function progressPercent(item: Pick<ItemSummary, 'duration_ms' | 'user_state'>): number {
@@ -77,13 +77,13 @@ export function formatKindLabel(kind: ItemKind | string): string {
 export function formatTierLabel(tier: DeliveryTier | string): string {
   switch (tier) {
     case 'direct_play':
-      return 'Direct Play';
+      return '直连播放';
     case 'cmaf_remux':
-      return 'CMAF Remux';
+      return '原画封装 (CMAF)';
     case 'demuxed_hybrid':
-      return 'Hybrid Audio';
+      return '音频转码';
     case 'window_transcode':
-      return 'Transcode';
+      return '转码播放';
     default:
       return tier;
   }
@@ -91,9 +91,9 @@ export function formatTierLabel(tier: DeliveryTier | string): string {
 
 export function formatSubtitleLabel(track: PlaybackSubtitleTrack): string {
   const parts = [
-    track.title || track.language?.toUpperCase() || `Track ${track.index}`,
+    track.title || track.language?.toUpperCase() || `字幕轨 ${track.index}`,
     track.codec ? track.codec.toUpperCase() : '',
-    track.is_forced ? 'Forced' : '',
+    track.is_forced ? '强制' : '',
   ].filter(Boolean);
   return parts.join(' · ');
 }

@@ -427,7 +427,7 @@ export class SessionNegotiator {
       return { outcome: 'renegotiating' };
     }
 
-    return { outcome: 'error', errorMessage: `Playback error (${params.message}).` };
+    return { outcome: 'error', errorMessage: `播放出错（${params.message}）。` };
   }
 
   tryFallbackDirectPlay(
@@ -467,7 +467,7 @@ export class SessionNegotiator {
       return {
         kind: 'premature_end',
         positionMs: last,
-        message: params.currentError || 'Playback ended before the expected end of this item.',
+        message: params.currentError || '影片未播放至结尾即提前结束。',
       };
     }
     if (end < duration) {

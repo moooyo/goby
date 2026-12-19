@@ -5,8 +5,10 @@ import {
   buildQualityOptions,
   DEFAULT_RENDITION_LADDER,
   extractSourceVideoMeta,
+  formatQualityLabel,
   resolveSubtitleSwitchAction,
 } from './quality.ts';
+import { formatQualityOptionParts } from '../pages/player/playerLabels.ts';
 
 function makeSession(overrides: Partial<PlaybackSessionResponse> = {}): PlaybackSessionResponse {
   return {
@@ -100,7 +102,7 @@ test('buildQualityOptions keeps widescreen 1920x800 on 1080p tier and avoids 4K 
   });
 
   assert.equal(opts[0]?.id, 'auto');
-  assert.equal(opts[0]?.label, 'Auto (800p Original)');
+  assert.equal(opts[0]?.label, '自动（800p 原画）');
   const ids = opts.slice(1).map((o) => o.id);
   assert.deepEqual(ids, [
     'rung:1080p-8m',
@@ -123,11 +125,31 @@ test('buildQualityOptions binds loaded HLS ABR levels for zero-renegotiation ins
     hasManualCap: false,
   });
 
-  assert.equal(opts[0]?.label, 'Auto (480p)');
+  assert.equal(opts[0]?.label, '自动（480p）');
   const rung720 = opts.find((o) => o.id === 'rung:720p-3m');
   const rung480 = opts.find((o) => o.id === 'rung:480p-1500k');
   assert.equal(rung720?.hlsLevelIndex, 0);
   assert.equal(rung480?.hlsLevelIndex, 1);
+});
+
+test('formatQualityOptionParts parses both Chinese and ASCII parenthesized labels without English leakage', () => {
+  assert.equal(formatQualityLabel(undefined, undefined), '自动');
+  assert.deepEqual(
+    formatQualityOptionParts({ id: 'auto', label: '自动（1080p 原画）' }, false),
+    { title: '原画', detail: '1080p 原画' },
+  );
+  assert.deepEqual(
+    formatQualityOptionParts({ id: 'auto', label: '自动（原画）' }, false),
+    { title: '原画', detail: '最高可用画质' },
+  );
+  assert.deepEqual(
+    formatQualityOptionParts({ id: 'auto', label: 'Auto (1080p Original)' }, false),
+    { title: '原画', detail: '1080p 原画' },
+  );
+  assert.deepEqual(
+    formatQualityOptionParts({ id: 'auto', label: '自动（720p）' }, true),
+    { title: '自动', detail: '720p' },
+  );
 });
 
 test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in to renegotiation', () => {

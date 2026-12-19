@@ -106,10 +106,12 @@ export function formatQualityOptionParts(
 ): { title: string; detail: string } {
   if (opt.id === 'auto') {
     const title = isTranscodeAuto ? '自动' : '原画';
-    const match = opt.label.match(/\(([^)]+)\)/);
+    const match = opt.label.match(/[（(]([^）)]+)[）)]/);
+    const rawDetail = match?.[1]?.trim() ?? '';
+    const detail = rawDetail ? rawDetail.replace(/\bOriginal\b/gi, '原画') : '';
     return {
       title,
-      detail: match?.[1] ? match[1] : isTranscodeAuto ? '自适应网络' : '最高可用画质',
+      detail: detail && detail !== title ? detail : isTranscodeAuto ? '自适应网络' : '最高可用画质',
     };
   }
   const parts = opt.label.split(' · ').map((s) => s.trim()).filter(Boolean);

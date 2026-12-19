@@ -517,6 +517,7 @@ function LibraryCatalog({
       if ('libId' in patch && patch.libId !== state.libId) {
         heroSeedRef.current = Math.random();
         bgPickRef.current = '';
+        setBgSlots({ a: '', b: '', top: 'a' });
       }
       const query = encodeRoute(next);
       if (query === encodeRoute(state)) return;
@@ -1061,7 +1062,7 @@ function LibraryCatalog({
   return (
     <div className="page page--library catalog-handoff catalog-handoff--library">
       <div className="cat-bg" ref={bgRef} aria-hidden="true">
-        {(bgSlots.a || bgSlots.b) && (
+        {!esLib && !esTab && (bgSlots.a || bgSlots.b) && (
           <div className="cat-art">
             {bgSlots.a && (
               <img
@@ -1176,7 +1177,7 @@ function LibraryCatalog({
           {offset > 0 && (
             <button
               type="button"
-              className="catalog-tool"
+              className="catalog-tool catalog-tool--chip"
               onClick={() => change({ page: 1 })}
             >
               <span>返回开头</span>
@@ -1185,7 +1186,7 @@ function LibraryCatalog({
           {state.startLetter && (
             <button
               type="button"
-              className="catalog-tool"
+              className="catalog-tool catalog-tool--chip"
               aria-label="清除字母跳转"
               onClick={() => change({ startLetter: '' })}
             >

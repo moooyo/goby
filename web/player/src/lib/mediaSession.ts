@@ -53,7 +53,7 @@ export function buildMediaSessionMetadata(
   const artwork: MediaSessionArtworkLike[] = artworkUrl ? [{ src: artworkUrl }] : [];
   if (!item) {
     return {
-      title: `Item #${fallbackItemId}`,
+      title: `影片 #${fallbackItemId}`,
       artist: 'Goby',
       album: '',
       artwork,
@@ -68,7 +68,7 @@ export function buildMediaSessionMetadata(
   const artist = item.release_year ? `Goby · ${item.release_year}` : 'Goby';
   const album =
     item.kind === 'episode' && item.group_num
-      ? `Season ${item.group_num}`
+      ? `第 ${item.group_num} 季`
       : '';
 
   return { title, artist, album, artwork };

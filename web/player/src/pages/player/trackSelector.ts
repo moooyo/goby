@@ -133,7 +133,7 @@ export class TrackSelector {
     const { nextIdx, state, activeNative } = params;
     this.userAudioTouched = true;
     const track = state.session?.audio_tracks.find((t) => t.index === nextIdx);
-    const label = track?.title || track?.language?.toUpperCase() || `Track ${nextIdx}`;
+    const label = track?.title || track?.language?.toUpperCase() || `音轨 ${nextIdx}`;
 
     if (track && state.target) {
       this.deps.saveTrackMemory({
@@ -260,7 +260,7 @@ export class TrackSelector {
       this.deps.saveLocalPrefs({ qualityCap: 'auto' });
       if (state.qualityCap !== null) {
         return {
-          result: { mode: 'renegotiate', label: 'Auto' },
+          result: { mode: 'renegotiate', label: '自动' },
           patch: {
             selectedQualityId: 'auto',
             qualityCap: null,
@@ -270,7 +270,7 @@ export class TrackSelector {
       }
       activeNative?.selectVideoVariant('auto');
       return {
-        result: { mode: 'instant', label: 'Auto' },
+        result: { mode: 'instant', label: '自动' },
         patch: { selectedQualityId: 'auto' },
         needsRenegotiate: false,
       };

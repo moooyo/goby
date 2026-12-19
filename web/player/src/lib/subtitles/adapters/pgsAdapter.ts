@@ -35,7 +35,7 @@ export class PgsSubtitleAdapter extends BitmapSubtitleAdapterBase {
   constructor(source: PgsSubtitleSource, deps: PgsSubtitleAdapterDeps = {}) {
     super({
       label: 'PGS',
-      transientErrorPrefix: 'Temporary PGS subtitle network error',
+      transientErrorPrefix: 'PGS 字幕网络暂时异常',
       origin: source.origin,
       disableClient: deps.disablePgs ?? disableClientPGS,
     });

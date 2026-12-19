@@ -309,11 +309,14 @@ export function DetailMediaTimeline({ itemId, versionId, asset, partIndex, fallb
             onKeyDown={handleLanesKeyDown}
           >
             <div className="detail-time-ruler" aria-hidden="true">
-              {rulerTicks.map(({ fraction, style }) => (
-                <span key={fraction} style={style}>
-                  {duration > 0 ? formatTimecodeHMS(duration * fraction) : '00:00:00'}
-                </span>
-              ))}
+              {rulerTicks.map(({ fraction, style }) => {
+                const obscured = duration > 0 && Math.abs(fraction * 100 - playheadPct) < (isAtResume ? 11 : 7);
+                return (
+                  <span key={fraction} style={obscured ? { ...style, opacity: 0 } : style}>
+                    {duration > 0 ? formatTimecodeHMS(duration * fraction) : '00:00:00'}
+                  </span>
+                );
+              })}
             </div>
 
             <div className="detail-filmstrip" title={sampledFrames.length > 0 ? '影片预览时间轴' : '暂无时间轴缩略图'}>
