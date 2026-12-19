@@ -347,12 +347,18 @@ export function usePlayerTransport({
     flashHud(next === 'night' ? '夜间音效：开' : '夜间音效：关', 'audio');
   }, [videoRef, controller, flashHud, onNotify]);
 
+  const setVideoFitMode = useCallback(
+    (next: VideoFitMode) => {
+      videoFitRef.current = next;
+      setVideoFit(next);
+      flashHud(`画面比例：${formatVideoFitLabelZh(next)}`, 'fullscreen');
+    },
+    [flashHud],
+  );
+
   const cycleVideoFit = useCallback(() => {
-    const next = nextVideoFitMode(videoFitRef.current);
-    videoFitRef.current = next;
-    setVideoFit(next);
-    flashHud(`画面比例：${formatVideoFitLabelZh(next)}`, 'fullscreen');
-  }, [flashHud]);
+    setVideoFitMode(nextVideoFitMode(videoFitRef.current));
+  }, [setVideoFitMode]);
 
   const handleTemporarySpeedChange = useCallback(
     (boostRate: number | null) => {
@@ -382,6 +388,7 @@ export function usePlayerTransport({
     toggleFullscreen,
     togglePip,
     toggleNightAudio,
+    setVideoFitMode,
     cycleVideoFit,
     handleTemporarySpeedChange,
     isVideoPaused,

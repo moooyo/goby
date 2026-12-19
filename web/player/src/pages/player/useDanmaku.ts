@@ -17,7 +17,15 @@ interface DanmakuState {
   readonly comments: readonly DanmakuComment[];
 }
 
+export interface DanmakuCounts {
+  readonly total: number;
+  readonly scroll: number;
+  readonly top: number;
+  readonly bottom: number;
+}
+
 interface DanmakuStateAndActions extends DanmakuState {
+  readonly counts: DanmakuCounts;
   readonly enabled: boolean;
   readonly setEnabled: (enabled: boolean) => void;
   readonly search: (title: string, episodeNumber?: number) => void;
@@ -97,8 +105,21 @@ export function useDanmaku(target: DanmakuTarget | null): DanmakuStateAndActions
     if (active) setCommand({ target: active, request: { kind: 'comments', selected: candidate, candidates: state.candidates } });
   }
 
+  const counts = useMemo<DanmakuCounts>(() => {
+    let scroll = 0;
+    let top = 0;
+    let bottom = 0;
+    for (const comment of state.comments) {
+      if (comment.mode === 'scroll') scroll += 1;
+      else if (comment.mode === 'top') top += 1;
+      else if (comment.mode === 'bottom') bottom += 1;
+    }
+    return { total: state.comments.length, scroll, top, bottom };
+  }, [state.comments]);
+
   return {
     ...state,
+    counts,
     enabled,
     setEnabled,
     search(title, episodeNumber) {

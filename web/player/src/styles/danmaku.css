@@ -7,463 +7,92 @@
   z-index: 2;
 }
 
-/* Native Charcoal Glass Danmaku Panel (inherits .player-panel positioning & surface) */
+/* Danmaku popover helpers (inherits pure-white frosted glass from .player-panel) */
 .danmaku-panel {
-  width: min(332px, calc(100vw - 24px));
-  max-height: min(520px, calc(100dvh - 156px));
-  font-size: 13px;
-  line-height: 1.4;
   white-space: normal;
 }
 
-.danmaku-panel__body {
+.danmaku-src-indent {
+  padding-left: 8px;
+}
+
+.danmaku-matched-row {
+  font-size: 12.5px;
+  color: rgb(255 255 255 / 86%);
+  cursor: default;
+}
+
+.danmaku-matched-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.danmaku-ep-grid {
   display: grid;
-  gap: 12px;
-  min-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: none;
-  padding: 2px 10px 8px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px;
+  padding: 4px 0 8px;
 }
 
-.danmaku-panel p {
-  margin: 0;
-}
-
-.danmaku-hint {
-  color: rgb(243 242 240 / 50%);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.danmaku-panel :is(button, summary, input, textarea):focus-visible {
-  outline: 2px solid var(--player-accent);
-  outline-offset: 2px;
-}
-
-/* Consent row & Goby 46x28 borderless toggle switch */
-.danmaku-consent,
-.danmaku-source {
-  display: grid;
-  gap: 8px;
-}
-
-.danmaku-switch {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 36px;
-  cursor: pointer;
-  font-size: 15px;
-  font-weight: 600;
-  color: #f3f2f0;
-}
-
-.danmaku-switch input,
-.danmaku-mode input {
-  position: absolute;
-  z-index: 1;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  opacity: 0;
-  cursor: pointer;
-}
-
-.danmaku-switch__track {
-  position: relative;
-  flex: none;
-  width: 46px;
-  height: 28px;
+.danmaku-ep-tile {
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
   border: 0;
-  border-radius: 999px;
+  background: rgb(255 255 255 / 8%);
+  color: rgb(255 255 255 / 86%);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background .14s ease, color .14s ease;
+}
+
+.danmaku-ep-tile:hover {
   background: rgb(255 255 255 / 16%);
-  transition: background .16s ease;
+  color: #fff;
 }
 
-.danmaku-switch__track::after {
-  content: '';
-  position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 4px rgb(0 0 0 / 35%);
-  transition: transform .16s ease;
+.danmaku-ep-tile.on {
+  background: rgb(255 255 255 / 24%);
+  color: #fff;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 22%);
 }
 
-.danmaku-switch input:checked + .danmaku-switch__track {
-  background: var(--player-accent);
+.danmaku-other-btn {
+  margin-top: 4px;
 }
 
-.danmaku-switch input:checked + .danmaku-switch__track::after {
-  transform: translateX(18px);
-}
-
-.danmaku-switch input:focus-visible + .danmaku-switch__track,
-.danmaku-mode input:focus-visible + span {
-  outline: 2px solid var(--player-accent);
-  outline-offset: 2px;
-}
-
-/* Status, candidate list & offset */
-.danmaku-source__status,
-.danmaku-settings__heading {
+.danmaku-keyword-form,
+.danmaku-search-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
-.danmaku-source__status {
-  color: rgb(243 242 240 / 62%);
-  font-size: 12px;
+.danmaku-search-row {
+  margin-bottom: 8px;
 }
 
-.danmaku-source__status [data-status='ready'] {
-  color: var(--player-accent);
-  font-weight: 600;
+.danmaku-search-ep {
+  flex: 0 0 52px;
+  width: 52px;
+  text-align: center;
 }
 
-.danmaku-candidates {
+.danmaku-candidate-list,
+.danmaku-quick-candidates {
   display: flex;
   flex-direction: column;
-  max-height: 156px;
-  overflow: auto;
+  max-height: 210px;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
   scrollbar-width: none;
-  margin: 0 -6px;
 }
 
-.danmaku-candidate {
-  padding: 9px 10px;
-  font-size: 13.5px;
-}
-
-.danmaku-offset {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.danmaku-offset output {
-  margin-left: 4px;
-  color: var(--player-accent);
-  font-variant-numeric: tabular-nums;
-  font-weight: 600;
-}
-
-.danmaku-offset__actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.danmaku-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 28px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 999px;
-  background: rgb(255 255 255 / 8%);
-  color: #f3f2f0;
-  font-size: 12px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-}
-
-.danmaku-pill-btn:hover:not(:disabled) {
-  background: rgb(255 255 255 / 16%);
-}
-
-.danmaku-primary-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 32px;
-  padding: 0 14px;
-  border: 0;
-  border-radius: 999px;
-  background: #f3f2f0;
-  color: #111;
-  font-size: 13px;
-  font-weight: 700;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.danmaku-primary-btn:hover {
-  background: #fff;
-}
-
-.danmaku-reset {
-  padding: 4px 8px;
-  margin-right: -8px;
-  border: 0;
-  border-radius: 999px;
-  background: none;
-  color: rgb(243 242 240 / 55%);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.danmaku-reset:hover {
-  color: #f3f2f0;
-  background: rgb(255 255 255 / 8%);
-}
-
-/* Appearance rows: Goby segmented pills & stepper */
-.danmaku-settings {
-  display: grid;
-  min-width: 0;
-  gap: 10px;
-  padding-top: 10px;
-  border-top: 1px solid rgb(255 255 255 / 8%);
-}
-
-.danmaku-settings h3 {
-  margin: 0;
-  color: rgb(243 242 240 / 55%);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: .12em;
-}
-
-.danmaku-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.danmaku-row__label {
-  flex: none;
-  font-size: 13px;
-  color: rgb(243 242 240 / 72%);
-}
-
-.danmaku-segmented {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px;
-  border-radius: 999px;
-  background: rgb(255 255 255 / 7%);
-  border: 1px solid rgb(255 255 255 / 8%);
-}
-
-.danmaku-segmented__btn {
-  min-width: 40px;
-  height: 26px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: rgb(243 242 240 / 72%);
-  font-size: 12px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background .15s ease, color .15s ease;
-}
-
-.danmaku-segmented__btn:hover:not(.is-active) {
-  color: #f3f2f0;
-}
-
-.danmaku-segmented__btn.is-active {
-  background: #f3f2f0;
-  color: #111;
-  font-weight: 700;
-}
-
-.danmaku-stepper {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 999px;
-  background: rgb(255 255 255 / 7%);
-  border: 1px solid rgb(255 255 255 / 8%);
-}
-
-.danmaku-stepper__btn {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 26px;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: #f3f2f0;
-  font-size: 15px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.danmaku-stepper__btn:hover:not(:disabled) {
-  background: rgb(255 255 255 / 12%);
-}
-
-.danmaku-stepper__value {
-  min-width: 46px;
-  text-align: center;
-  font-size: 12px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: #f3f2f0;
-}
-
-/* Mode toggle pills — dynamic accent, zero hardcoded gold */
-.danmaku-modes {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-  margin-top: 2px;
-}
-
-.danmaku-mode {
-  position: relative;
-  cursor: pointer;
-}
-
-.danmaku-mode span {
-  display: grid;
-  min-height: 32px;
-  place-items: center;
-  border: 1px solid rgb(255 255 255 / 10%);
-  border-radius: 999px;
-  background: rgb(255 255 255 / 5%);
-  font-size: 12px;
-  font-weight: 600;
-  color: rgb(243 242 240 / 65%);
-  transition: background .15s ease, border-color .15s ease, color .15s ease;
-}
-
-.danmaku-mode input:checked + span {
-  border-color: color-mix(in srgb, var(--player-accent) 42%, transparent);
-  background: color-mix(in srgb, var(--player-accent) 16%, transparent);
-  color: var(--player-accent);
-}
-
-/* Disclosures, search & keyword filter */
-.danmaku-disclosure {
-  min-width: 0;
-  border-top: 1px solid rgb(255 255 255 / 8%);
-}
-
-.danmaku-disclosure summary {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 38px;
-  color: rgb(243 242 240 / 72%);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  list-style: none;
-}
-
-.danmaku-disclosure summary::-webkit-details-marker {
-  display: none;
-}
-
-.danmaku-disclosure summary > span:first-child {
-  margin-right: auto;
-}
-
-.danmaku-disclosure summary:hover,
-.danmaku-disclosure[open] summary {
-  color: #f3f2f0;
-}
-
-.danmaku-disclosure[open] summary svg {
-  transform: rotate(90deg);
-}
-
-.danmaku-disclosure__value {
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  color: var(--player-accent);
-}
-
-.danmaku-disclosure__content {
-  padding-bottom: 4px;
-}
-
-.danmaku-input {
-  display: grid;
-  min-width: 0;
-  gap: 4px;
-  color: rgb(243 242 240 / 60%);
-  font-size: 12px;
-}
-
-.danmaku-panel :is(input:not([type='checkbox']), textarea) {
-  width: 100%;
-  min-width: 0;
-  min-height: 32px;
-  padding: 6px 10px;
-  border: 1px solid rgb(255 255 255 / 12%);
-  border-radius: 10px;
-  background: rgb(255 255 255 / 6%);
-  color: #f3f2f0;
-  font: inherit;
-  font-size: 13px;
-}
-
-.danmaku-search {
-  display: flex;
-  align-items: flex-end;
-  gap: 6px;
-}
-
-.danmaku-search .danmaku-input {
-  flex: 1;
-}
-
-.danmaku-search .danmaku-search__episode {
-  flex: 0 1 4.5em;
-}
-
-.danmaku-keywords {
-  display: grid;
-  min-width: 0;
-  gap: 8px;
-}
-
-.danmaku-keywords textarea {
-  resize: vertical;
-  max-height: 110px;
-}
-
-.danmaku-keywords__footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-@media (max-height: 540px) {
-  .danmaku-panel {
-    max-height: calc(100dvh - 156px);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .danmaku-switch__track,
-  .danmaku-switch__track::after,
-  .danmaku-segmented__btn,
-  .danmaku-mode span {
-    transition: none;
-  }
+.danmaku-quick-candidates {
+  margin: 2px 0 6px;
 }

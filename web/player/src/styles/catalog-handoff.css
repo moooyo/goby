@@ -84,8 +84,8 @@
   position: absolute;
   inset: 0;
   background: rgba(10, 10, 11, .4);
-  backdrop-filter: blur(18px) saturate(1.25);
   -webkit-backdrop-filter: blur(18px) saturate(1.25);
+  backdrop-filter: blur(18px) saturate(1.25);
   -webkit-mask-image: linear-gradient(180deg, transparent 0, transparent 17%, #000 32%);
   mask-image: linear-gradient(180deg, transparent 0, transparent 17%, #000 32%);
   -webkit-mask-size: 100% 200%;
@@ -182,8 +182,8 @@
   bottom: -22px;
   pointer-events: none;
   background: rgba(12, 12, 14, .8);
-  backdrop-filter: blur(30px) saturate(1.2);
   -webkit-backdrop-filter: blur(30px) saturate(1.2);
+  backdrop-filter: blur(30px) saturate(1.2);
   -webkit-mask-image: linear-gradient(180deg, #000 calc(100% - 22px), transparent);
   mask-image: linear-gradient(180deg, #000 calc(100% - 22px), transparent);
   opacity: 0;
@@ -312,8 +312,8 @@
   border-radius: 999px;
   background: rgba(24, 24, 27, .82);
   color: #f3f2f0;
-  backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
   cursor: pointer;
 }
 
@@ -411,8 +411,8 @@
   background: rgba(26, 26, 29, .97);
   border: 1px solid rgba(255, 255, 255, .1);
   box-shadow: 0 24px 60px rgba(0, 0, 0, .55);
-  backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
 }
 
 .catalog-menu-label {

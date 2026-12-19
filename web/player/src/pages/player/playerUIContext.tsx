@@ -2,7 +2,8 @@ import { createContext, useContext, type ReactNode, type RefObject } from 'react
 import type { PlaybackMarker, PlaybackSubtitleTrack } from '../../lib/api.ts';
 import type { SubtitleStyle } from '../../lib/preferences.ts';
 import type { QualityOption } from '../../lib/quality.ts';
-import type { HudFeedback, PlayerPanelId } from './types.ts';
+import type { VideoFitMode } from '../../lib/videoFit.ts';
+import type { HudFeedback, PanelAnchor, PlayerPanelId } from './types.ts';
 import type { AutoSkipUndoState } from './useUpNextAndMarkers.ts';
 
 export interface PlayerUIContextValue {
@@ -17,6 +18,7 @@ export interface PlayerUIContextValue {
   readonly effectiveDurationMs: number;
   readonly chapters: readonly PlaybackMarker[];
   readonly nightAudioActive: boolean;
+  readonly videoFit: VideoFitMode;
   readonly videoFitLabel: string;
   readonly hasEpisodes: boolean;
   readonly showEpisodes: boolean;
@@ -41,6 +43,8 @@ export interface PlayerUIContextValue {
 
   // Unified mutually-exclusive panel & overlay visibility state
   readonly activePanel: PlayerPanelId;
+  readonly panelAnchor: PanelAnchor | null;
+  readonly subtitleTuneReturnPanel: 'subtitles' | 'more';
   readonly undoAutoSkip: AutoSkipUndoState | null;
   readonly upNextVisible: boolean;
   readonly nextEpisodeThumbUrl: string;
@@ -77,6 +81,7 @@ export interface PlayerUIContextValue {
   readonly onToggleWatched: () => void;
   readonly onToggleFavorite: () => void;
   readonly onToggleNightAudio: () => void;
+  readonly onSetVideoFit: (mode: VideoFitMode) => void;
   readonly onCycleVideoFit: () => void;
   readonly onTogglePip: () => void;
   readonly onToggleFullscreen: () => void;

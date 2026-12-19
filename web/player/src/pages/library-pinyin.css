@@ -12,8 +12,8 @@
   border: 1px solid rgba(255, 255, 255, .1);
   border-radius: 999px;
   background: rgba(20, 20, 22, .36);
-  backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
@@ -78,8 +78,8 @@
   border-radius: 16px;
   background: rgba(24, 24, 27, .84);
   box-shadow: 0 12px 36px rgba(0, 0, 0, .45);
-  backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
   color: #f3f2f0;
   font: 900 28px/1 var(--serif);
   pointer-events: none;

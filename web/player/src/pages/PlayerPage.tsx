@@ -36,7 +36,12 @@ import {
   type PlayerUIContextValue,
 } from './player/playerUIContext.tsx';
 import { computeSubtitleOffsetMs, computeTimelineOffsets } from './player/sessionNegotiator.ts';
-import type { PlayerPageProps, PlayerPanelId } from './player/types.ts';
+import type {
+  PanelAnchor,
+  PanelTriggerKey,
+  PlayerPageProps,
+  PlayerPanelId,
+} from './player/types.ts';
 import { useLocalSubtitleDrop } from './player/useLocalSubtitleDrop.ts';
 import { useMediaSession } from './player/useMediaSession.ts';
 import { usePlaybackEngine } from './player/usePlaybackEngine.ts';
@@ -64,6 +69,96 @@ import { PlayerOverlays } from './player/PlayerOverlays.tsx';
 import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerTopBar } from './player/PlayerTopBar.tsx';
 import { MobileActionSheet } from './player/overlays/MobileActionSheet.tsx';
+
+const TOP_PANEL_TRIGGERS = new Set<PanelTriggerKey>(['subtitles', 'danmaku', 'audio', 'more']);
+
+function isDirectPanelTrigger(panel: Exclude<PlayerPanelId, null>): panel is PanelTriggerKey {
+  return (
+    panel === 'subtitles' ||
+    panel === 'danmaku' ||
+    panel === 'audio' ||
+    panel === 'more' ||
+    panel === 'quality' ||
+    panel === 'volume' ||
+    panel === 'speed'
+  );
+}
+
+function defaultTriggerForPanel(panel: Exclude<PlayerPanelId, null>): PanelTriggerKey {
+  if (panel === 'subtitle-tune') return 'subtitles';
+  if (panel === 'chapters') return 'more';
+  return panel;
+}
+
+function computePanelAnchor(
+  shellEl: HTMLElement | null,
+  triggerKey: PanelTriggerKey,
+  activePanel: Exclude<PlayerPanelId, null>,
+): PanelAnchor | null {
+  if (!shellEl) return null;
+  const shellRect = shellEl.getBoundingClientRect();
+  if (shellRect.width <= 0 || shellRect.height <= 0) return null;
+
+  const baseWidth = activePanel === 'volume' ? 220 : 286;
+  const width = Math.round(Math.min(baseWidth, Math.max(180, shellRect.width - 24)));
+  const edge: 'top' | 'bottom' = TOP_PANEL_TRIGGERS.has(triggerKey) ? 'top' : 'bottom';
+  const triggerEl = shellEl.querySelector<HTMLElement>(`[data-panel-trigger="${triggerKey}"]`);
+
+  if (triggerEl) {
+    const btnRect = triggerEl.getBoundingClientRect();
+    if (btnRect.width > 0 && btnRect.height > 0) {
+      const centerX = btnRect.left - shellRect.left + btnRect.width / 2;
+      const left = Math.round(
+        Math.max(12, Math.min(shellRect.width - width - 12, centerX - width / 2)),
+      );
+      if (edge === 'top') {
+        const top = Math.round(btnRect.bottom - shellRect.top + 8);
+        const controlsTop = shellEl.querySelector<HTMLElement>('.player-controls')?.getBoundingClientRect().top;
+        const bottomReserve = controlsTop ? Math.max(88, Math.round(shellRect.bottom - controlsTop + 12)) : 88;
+        const maxHeight = Math.max(180, Math.round(shellRect.height - top - bottomReserve));
+        return { edge, left, top, maxHeight, width };
+      }
+      const controlsTop = shellEl.querySelector<HTMLElement>('.player-controls')?.getBoundingClientRect().top ?? btnRect.top;
+      const anchorTop = Math.min(btnRect.top, controlsTop);
+      const bottom = Math.round(shellRect.bottom - anchorTop + 10);
+      const maxHeight = Math.max(180, Math.round(shellRect.height - bottom - 68));
+      return { edge, left, bottom, maxHeight, width };
+    }
+  }
+
+  const fallbackLeft = Math.round(Math.max(12, shellRect.width - width - 12));
+  if (edge === 'top') {
+    const top = 62;
+    return {
+      edge,
+      left: fallbackLeft,
+      top,
+      maxHeight: Math.max(180, Math.round(shellRect.height - top - 88)),
+      width,
+    };
+  }
+  const bottom = 86;
+  return {
+    edge,
+    left: fallbackLeft,
+    bottom,
+    maxHeight: Math.max(180, Math.round(shellRect.height - bottom - 64)),
+    width,
+  };
+}
+
+function panelAnchorsEqual(a: PanelAnchor | null, b: PanelAnchor | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.edge === b.edge &&
+    a.left === b.left &&
+    a.top === b.top &&
+    a.bottom === b.bottom &&
+    a.maxHeight === b.maxHeight &&
+    a.width === b.width
+  );
+}
 
 const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay({
   videoRef,
@@ -223,6 +318,9 @@ function PlayerPageBody({
   const [showStats, setShowStats] = useState(false);
   const [showEpisodes, setShowEpisodes] = useState(false);
   const [activePanel, setActivePanel] = useState<PlayerPanelId>(null);
+  const [panelTriggerKey, setPanelTriggerKey] = useState<PanelTriggerKey | null>(null);
+  const [subtitleTuneReturnPanel, setSubtitleTuneReturnPanel] = useState<'subtitles' | 'more'>('subtitles');
+  const [panelAnchor, setPanelAnchor] = useState<PanelAnchor | null>(null);
   const [resumedFromMs, setResumedFromMs] = useState(0);
   const [resumeDismissed, setResumeDismissed] = useState(false);
   const [danmakuOptedIn, setDanmakuOptedIn] = useState(false);
@@ -259,6 +357,8 @@ function PlayerPageBody({
     setShowShortcuts(false);
     setShowEpisodes(false);
     setActivePanel(null);
+    setPanelTriggerKey(null);
+    setPanelAnchor(null);
     setResumedFromMs(0);
     setResumeDismissed(false);
     setLocalSubtitle(null);
@@ -505,6 +605,7 @@ function PlayerPageBody({
     toggleFullscreen,
     togglePip,
     toggleNightAudio,
+    setVideoFitMode,
     cycleVideoFit,
     handleTemporarySpeedChange,
     isVideoPaused,
@@ -583,23 +684,70 @@ function PlayerPageBody({
   );
 
   const handleSetActivePanel = useCallback((panel: PlayerPanelId) => {
-    setActivePanel(panel);
-    if (panel !== null) {
+    setActivePanel((current) => {
+      if (panel === null) {
+        setPanelTriggerKey(null);
+        return null;
+      }
+      if (panel === 'subtitle-tune') {
+        setSubtitleTuneReturnPanel(current === 'more' ? 'more' : 'subtitles');
+      }
+      if (isDirectPanelTrigger(panel)) {
+        setPanelTriggerKey(panel);
+      } else {
+        setPanelTriggerKey((prev) => prev ?? defaultTriggerForPanel(panel));
+      }
       setShowEpisodes(false);
       setShowShortcuts(false);
-    }
+      return panel;
+    });
   }, []);
 
   const handleTogglePanel = useCallback((panel: Exclude<PlayerPanelId, null>) => {
     setActivePanel((current) => {
-      const next = current === panel ? null : panel;
-      if (next !== null) {
-        setShowEpisodes(false);
-        setShowShortcuts(false);
+      const matchesGroup =
+        current === panel ||
+        (panel === 'subtitles' && current === 'subtitle-tune') ||
+        (panel === 'more' && current === 'chapters');
+      const next = matchesGroup ? null : panel;
+      if (next === null) {
+        setPanelTriggerKey(null);
+        return null;
       }
+      if (isDirectPanelTrigger(next)) {
+        setPanelTriggerKey(next);
+      } else {
+        setPanelTriggerKey((prev) => prev ?? defaultTriggerForPanel(next));
+      }
+      setShowEpisodes(false);
+      setShowShortcuts(false);
       return next;
     });
   }, []);
+
+  useLayoutEffect(() => {
+    if (activePanel === null) {
+      setPanelTriggerKey(null);
+      setPanelAnchor(null);
+      return undefined;
+    }
+    const trigger = panelTriggerKey ?? defaultTriggerForPanel(activePanel);
+    const recompute = () => {
+      const next = computePanelAnchor(stageRef.current, trigger, activePanel);
+      setPanelAnchor((prev) => (panelAnchorsEqual(prev, next) ? prev : next));
+    };
+    recompute();
+    window.addEventListener('resize', recompute);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && stageRef.current) {
+      observer = new ResizeObserver(recompute);
+      observer.observe(stageRef.current);
+    }
+    return () => {
+      window.removeEventListener('resize', recompute);
+      observer?.disconnect();
+    };
+  }, [activePanel, panelTriggerKey, isFullscreen]);
 
   const handleToggleDanmakuShortcut = useCallback(() => {
     if (!danmakuOptedIn && !danmaku.enabled) {
@@ -809,6 +957,7 @@ function PlayerPageBody({
       effectiveDurationMs,
       chapters,
       nightAudioActive,
+      videoFit,
       videoFitLabel,
       hasEpisodes,
       showEpisodes,
@@ -829,6 +978,8 @@ function PlayerPageBody({
       subBottomOffset,
       subBrightness,
       activePanel,
+      panelAnchor,
+      subtitleTuneReturnPanel,
       undoAutoSkip,
       upNextVisible,
       nextEpisodeThumbUrl,
@@ -863,6 +1014,7 @@ function PlayerPageBody({
       onToggleWatched: handleToggleWatchedClick,
       onToggleFavorite: handleToggleFavoriteClick,
       onToggleNightAudio: toggleNightAudio,
+      onSetVideoFit: setVideoFitMode,
       onCycleVideoFit: cycleVideoFit,
       onTogglePip: togglePip,
       onToggleFullscreen: toggleFullscreen,
@@ -882,6 +1034,7 @@ function PlayerPageBody({
       effectiveDurationMs,
       chapters,
       nightAudioActive,
+      videoFit,
       videoFitLabel,
       hasEpisodes,
       showEpisodes,
@@ -902,6 +1055,8 @@ function PlayerPageBody({
       subBottomOffset,
       subBrightness,
       activePanel,
+      panelAnchor,
+      subtitleTuneReturnPanel,
       undoAutoSkip,
       upNextVisible,
       nextEpisodeThumbUrl,
@@ -933,6 +1088,7 @@ function PlayerPageBody({
       handleToggleWatchedClick,
       handleToggleFavoriteClick,
       toggleNightAudio,
+      setVideoFitMode,
       cycleVideoFit,
       togglePip,
       toggleFullscreen,
@@ -1112,17 +1268,12 @@ function PlayerPageBody({
           <PlayerTopBar
             itemId={itemId}
             seriesTitle={resolvedSeries?.title}
-            settingsOpen={activePanel === 'more'}
+            settingsOpen={activePanel === 'more' || activePanel === 'chapters'}
             onExit={handleExit}
             onToggleSettings={handleToggleMorePanel}
             onHoverChange={setHoveringControls}
             onFocusChange={setControlsFocused}
             onWakeChrome={wakeChrome}
-          />
-
-          <PlayerControlsBar
-            itemId={itemId}
-            onNextEpisode={nextEpisode && onPlayItem ? handlePlayNextEpisode : undefined}
             danmakuControl={
               canUseDanmaku ? (
                 <DanmakuTrigger
@@ -1134,13 +1285,15 @@ function PlayerPageBody({
             }
           />
 
+          <PlayerControlsBar itemId={itemId} />
+
           {activePanel !== null && (
             <button
               type="button"
               className="player-panel-dismiss"
               tabIndex={-1}
               aria-label="关闭播放菜单"
-              onClick={() => setActivePanel(null)}
+              onClick={() => handleSetActivePanel(null)}
             />
           )}
 
@@ -1151,7 +1304,8 @@ function PlayerPageBody({
               danmaku={danmaku}
               target={danmakuTarget}
               metadataError={Boolean(resolvedSeries && !resolvedSeries.title)}
-              onClose={() => setActivePanel(null)}
+              anchor={panelAnchor}
+              onClose={() => handleSetActivePanel(null)}
               onRetryMetadata={() => setFetchedSeries(null)}
               onOptIn={handleDanmakuOptIn}
               offsetSec={danmakuOffsetSec}

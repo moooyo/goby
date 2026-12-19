@@ -1,68 +1,45 @@
-import { useId, useRef, type ReactNode } from 'react';
+import { useId, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
 import { Icon } from '../../components/Icons';
 import {
-  cleanDanmakuKeywords, DANMAKU_AREAS, DANMAKU_DENSITIES, DANMAKU_FONT_SIZES, DANMAKU_KEYWORD_LIMIT,
-  DANMAKU_OPACITIES, DANMAKU_SPEEDS, DEFAULT_DANMAKU_APPEARANCE, type DanmakuAppearance,
+  cleanDanmakuKeywords,
+  DANMAKU_AREAS,
+  DANMAKU_DENSITIES,
+  DANMAKU_FONT_SIZES,
+  DANMAKU_KEYWORD_LIMIT,
+  DANMAKU_OPACITIES,
+  DANMAKU_SPEEDS,
+  DEFAULT_DANMAKU_APPEARANCE,
+  type DanmakuAppearance,
 } from '../../lib/danmaku/appearance.ts';
-import type { DanmakuTarget } from '../../lib/danmaku/source.ts';
-import { blurOnPointerClick } from './types.ts';
+import type { DanmakuCandidate, DanmakuTarget } from '../../lib/danmaku/source.ts';
+import { blurOnPointerClick, type PanelAnchor } from './types.ts';
 import type { useDanmaku } from './useDanmaku.ts';
 
 type Danmaku = ReturnType<typeof useDanmaku>;
-const DENSITY_LABELS = { low: '疏', normal: '适中', high: '密' } as const;
-const DANMAKU_PRIVACY_NOTICE = '开启后，浏览器会向外部弹幕服务发送片名及可用的剧集信息';
+type DanmakuPage = 'source' | 'settings' | 'other';
 
-function SegmentedRow<T extends string | number>({
-  label,
-  value,
-  options,
-  format,
-  onChange,
-}: {
-  label: string;
-  value: T;
-  options: readonly T[];
-  format: (choice: T) => string;
-  onChange: (choice: T) => void;
-}) {
-  return (
-    <div className="danmaku-row" role="group" aria-label={label}>
-      <span className="danmaku-row__label">{label}</span>
-      <div className="danmaku-segmented">
-        {options.map((choice) => {
-          const active = choice === value;
-          return (
-            <button
-              key={String(choice)}
-              type="button"
-              className={`danmaku-segmented__btn ${active ? 'is-active' : ''}`}
-              aria-pressed={active}
-              onClick={(e) => {
-                blurOnPointerClick(e);
-                onChange(choice);
-              }}
-            >
-              {format(choice)}
-            </button>
-          );
-        })}
-      </div>
-    </div>
+const DENSITY_LABELS = { low: '疏', normal: '适中', high: '密' } as const;
+const DANMAKU_PRIVACY_NOTICE = '开启后将向外部弹幕源发送片名以匹配';
+
+function extractEpisodeBadge(candidate: DanmakuCandidate, index: number): string {
+  const m = /(?:第\s*(\d+)\s*[集话話回]|(?:^|\s)(?:ep?|s\d+e)\s*0*(\d+)|^0*(\d+)(?=$|[\s:\-–—.]))/iu.exec(
+    candidate.episodeTitle.trim(),
   );
+  const num = m?.[1] ?? m?.[2] ?? m?.[3];
+  return num ? String(Number(num)) : String(index + 1);
 }
 
-function DanmakuDisclosure({ title, summary, children }: { title: string; summary?: string; children: ReactNode }) {
-  return (
-    <details className="danmaku-disclosure">
-      <summary aria-label={title}>
-        <span>{title}</span>
-        {summary && <span className="danmaku-disclosure__value" aria-hidden="true">{summary}</span>}
-        <Icon name="chevronRight" size={14} />
-      </summary>
-      <div className="danmaku-disclosure__content">{children}</div>
-    </details>
-  );
+function buildAnchorStyle(anchor: PanelAnchor | null | undefined): CSSProperties | undefined {
+  if (!anchor) return undefined;
+  return {
+    left: `${anchor.left}px`,
+    right: 'auto',
+    top: anchor.edge === 'top' ? `${anchor.top}px` : 'auto',
+    bottom: anchor.edge === 'bottom' ? `${anchor.bottom}px` : 'auto',
+    width: `${anchor.width}px`,
+    maxHeight: `${anchor.maxHeight}px`,
+  };
 }
 
 export function DanmakuTrigger({
@@ -77,7 +54,8 @@ export function DanmakuTrigger({
   return (
     <button
       type="button"
-      className={`player-pill player-desktop ${enabled ? 'is-selected' : ''} ${open ? 'is-open' : ''}`}
+      className={`player-bar-btn ${enabled ? 'is-active' : ''} ${open ? 'is-open' : ''}`}
+      data-panel-trigger="danmaku"
       data-testid="danmaku-trigger-btn"
       title="弹幕（D）"
       aria-label="弹幕"
@@ -87,8 +65,7 @@ export function DanmakuTrigger({
         onToggle();
       }}
     >
-      <Icon name="danmaku" size={22} />
-      <span className="player-control-label">弹幕</span>
+      <Icon name="danmaku" size={18} />
     </button>
   );
 }
@@ -97,7 +74,8 @@ export function DanmakuPanel({
   danmaku,
   target,
   metadataError,
-  onClose,
+  anchor,
+  onClose: _onClose,
   onRetryMetadata,
   onOptIn,
   offsetSec,
@@ -108,6 +86,7 @@ export function DanmakuPanel({
   danmaku: Danmaku;
   target: DanmakuTarget | null;
   metadataError: boolean;
+  anchor?: PanelAnchor | null;
   onClose: () => void;
   onRetryMetadata: () => void;
   onOptIn: () => void;
@@ -118,307 +97,616 @@ export function DanmakuPanel({
 }) {
   const panelId = useId();
   const panelRef = useRef<HTMLElement>(null);
-  const keywordInput = useRef<HTMLTextAreaElement>(null);
-  const { enabled, setEnabled, status, candidates, selected, comments, select, search, retry } = danmaku;
+  const keywordInput = useRef<HTMLInputElement>(null);
+  const [page, setPage] = useState<DanmakuPage>('source');
+  const [sourceOpen, setSourceOpen] = useState(true);
+  const { enabled, setEnabled, status, candidates, selected, counts, select, search, retry } =
+    danmaku;
 
   useModalFocusTrap({ active: true, containerRef: panelRef });
 
-  const message = !target
-    ? (metadataError ? '无法读取剧集信息' : '正在读取媒体信息…')
+  const statusMessage = !target
+    ? metadataError
+      ? '无法读取剧集信息'
+      : '正在读取媒体信息…'
     : {
         idle: '',
         searching: '正在查找弹幕…',
         matching: '请选择匹配的片源',
         loading: '正在载入弹幕…',
-        ready: `已载入 ${comments.length.toLocaleString('zh-CN')} 条`,
+        ready: `已载入 ${counts.total.toLocaleString('zh-CN')} 条`,
         empty: selected ? '暂无弹幕' : '未找到匹配，可手动搜索',
         error: '无法载入弹幕',
       }[status];
 
-  const keywordCount = appearance.blockedKeywords ? appearance.blockedKeywords.split('\n').length : 0;
-  const speedIdx = Math.max(0, DANMAKU_SPEEDS.indexOf(appearance.speed));
+  const sameAnimeEpisodes = useMemo(() => {
+    if (!selected) return [] as readonly DanmakuCandidate[];
+    return candidates.filter((c) => c.animeTitle === selected.animeTitle);
+  }, [candidates, selected]);
+
+  const keywordList = appearance.blockedKeywords ? appearance.blockedKeywords.split('\n') : [];
+  const keywordCount = keywordList.length;
+  const keywordDefaultValue = keywordList.join('，');
 
   const update = <K extends keyof DanmakuAppearance>(key: K, value: DanmakuAppearance[K]) =>
     onAppearance({ ...appearance, [key]: value });
+
+  const handleToggleEnabled = () => {
+    const next = !enabled;
+    if (next) onOptIn();
+    setEnabled(next);
+  };
+
+  const edgeClass =
+    anchor?.edge === 'bottom' ? 'player-panel--from-bottom' : 'player-panel--from-top';
 
   return (
     <section
       ref={panelRef}
       tabIndex={-1}
       id={panelId}
-      className="player-panel danmaku-panel"
+      className={`player-panel danmaku-panel ${edgeClass}`}
+      style={buildAnchorStyle(anchor)}
       role="dialog"
       aria-modal="true"
-      aria-labelledby={`${panelId}-title`}
+      aria-label={page === 'settings' ? '弹幕设置' : page === 'other' ? '其他弹幕来源' : '弹幕来源'}
       data-testid="danmaku-panel"
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <div className="player-panel-heading">
-        <span id={`${panelId}-title`}>弹幕</span>
-        <button
-          type="button"
-          className="player-icon"
-          aria-label="关闭弹幕设置"
-          title="关闭"
-          onClick={(e) => {
-            blurOnPointerClick(e);
-            onClose();
-          }}
-        >
-          <Icon name="close" size={14} />
-        </button>
-      </div>
-
-      <div className="danmaku-panel__body">
-        <div className="danmaku-consent">
-          <label className="danmaku-switch">
-            <span>显示弹幕</span>
-            <input
-              type="checkbox"
-              role="switch"
-              checked={enabled}
-              onChange={(event) => {
-                const next = event.currentTarget.checked;
-                if (next) onOptIn();
-                setEnabled(next);
-              }}
-              aria-describedby={!enabled ? `${panelId}-privacy` : undefined}
-            />
-            <span className="danmaku-switch__track" aria-hidden="true" />
-          </label>
-          {!enabled && (
-            <p id={`${panelId}-privacy`} className="danmaku-hint">
-              {DANMAKU_PRIVACY_NOTICE}
-            </p>
-          )}
-        </div>
-
-        {enabled && (
-          <div className="danmaku-source">
-            <div className="danmaku-source__status">
-              <p role="status" data-status={status}>{message}</p>
-              {(metadataError || status === 'error') && (
-                <button
-                  type="button"
-                  className="danmaku-pill-btn"
-                  onClick={metadataError ? onRetryMetadata : retry}
-                >
-                  重试
-                </button>
-              )}
+      {page === 'source' && (
+        <>
+          <div className="player-pop-sec">
+            <div className="player-pop-kicker">
+              <span>弹幕来源</span>
             </div>
 
-            {candidates.length > 0 && (
-              <div className="danmaku-candidates" role="listbox" aria-label="匹配片源">
-                {candidates.map((candidate) => {
-                  const isSelected = selected?.episodeId === candidate.episodeId;
-                  return (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={enabled}
+              aria-describedby={!enabled ? `${panelId}-privacy` : undefined}
+              className="player-pop-row"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                handleToggleEnabled();
+              }}
+            >
+              <span>显示弹幕</span>
+              <span className={`player-mini-sw ${enabled ? 'on' : ''}`} aria-hidden="true">
+                <i />
+              </span>
+            </button>
+
+            <div className="player-pop-row is-muted">
+              {!enabled ? (
+                <span id={`${panelId}-privacy`}>{DANMAKU_PRIVACY_NOTICE}</span>
+              ) : status === 'ready' ? (
+                <>
+                  <span>当前来源弹幕数量</span>
+                  <span className="player-pop-val">{counts.total.toLocaleString('zh-CN')}</span>
+                </>
+              ) : (
+                <>
+                  <span role="status" data-status={status}>
+                    {statusMessage}
+                  </span>
+                  {(metadataError || status === 'error') && (
                     <button
-                      key={candidate.episodeId}
                       type="button"
-                      className="player-option danmaku-candidate"
-                      role="option"
-                      aria-selected={isSelected}
+                      className="player-glass-action"
                       onClick={(e) => {
                         blurOnPointerClick(e);
-                        select(candidate.episodeId);
+                        if (metadataError) onRetryMetadata();
+                        else retry();
                       }}
                     >
-                      <span>
-                        {candidate.animeTitle}
-                        {candidate.episodeTitle && <small>{candidate.episodeTitle}</small>}
-                      </span>
-                      {isSelected && <Icon name="check" size={18} />}
+                      重试
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+
+          {enabled && (
+            <>
+              <div className="player-pop-sec">
+                <button
+                  type="button"
+                  className="player-pop-row is-btn"
+                  aria-expanded={sourceOpen}
+                  onClick={(e) => {
+                    blurOnPointerClick(e);
+                    setSourceOpen((v) => !v);
+                  }}
+                >
+                  <span>DandanPlay</span>
+                  <span className="player-pop-val">
+                    {selected ? 1 : candidates.length} {sourceOpen ? '⌄' : '›'}
+                  </span>
+                </button>
+
+                {sourceOpen && (
+                  <div className="danmaku-src-indent">
+                    {selected && (
+                      <div className="player-pop-row danmaku-matched-row">
+                        <span className="danmaku-matched-title">
+                          {selected.animeTitle}
+                          {sameAnimeEpisodes.length <= 1 && selected.episodeTitle && (
+                            <span className="player-pop-row-sub">{selected.episodeTitle}</span>
+                          )}
+                        </span>
+                        {sameAnimeEpisodes.length > 1 && (
+                          <span className="player-pop-val">{sameAnimeEpisodes.length} 集</span>
+                        )}
+                      </div>
+                    )}
+
+                    {sameAnimeEpisodes.length > 1 && (
+                      <div className="danmaku-ep-grid" role="group" aria-label="匹配集数">
+                        {sameAnimeEpisodes.slice(0, 24).map((ep, idx) => {
+                          const isCurrent = ep.episodeId === selected?.episodeId;
+                          return (
+                            <button
+                              key={ep.episodeId}
+                              type="button"
+                              className={`danmaku-ep-tile ${isCurrent ? 'on' : ''}`}
+                              aria-pressed={isCurrent}
+                              title={ep.episodeTitle}
+                              onClick={(e) => {
+                                blurOnPointerClick(e);
+                                select(ep.episodeId);
+                              }}
+                            >
+                              {extractEpisodeBadge(ep, idx)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {!selected && candidates.length > 0 && (
+                      <div className="danmaku-quick-candidates" role="listbox" aria-label="匹配片源">
+                        {candidates.slice(0, 3).map((candidate) => (
+                          <button
+                            key={candidate.episodeId}
+                            type="button"
+                            className="player-pop-row is-btn"
+                            role="option"
+                            aria-selected={false}
+                            onClick={(e) => {
+                              blurOnPointerClick(e);
+                              select(candidate.episodeId);
+                            }}
+                          >
+                            <span>
+                              {candidate.animeTitle}
+                              {candidate.episodeTitle && (
+                                <span className="player-pop-row-sub">{candidate.episodeTitle}</span>
+                              )}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {(
+                      [
+                        ['showScrolling', '滚动', counts.scroll],
+                        ['showTop', '顶部', counts.top],
+                        ['showBottom', '底部', counts.bottom],
+                      ] as const
+                    ).map(([key, label, count]) => {
+                      const on = appearance[key];
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          role="switch"
+                          aria-checked={on}
+                          className="player-pop-row"
+                          onClick={(e) => {
+                            blurOnPointerClick(e);
+                            update(key, !on);
+                          }}
+                        >
+                          <span>
+                            {label} · {count.toLocaleString('zh-CN')}
+                          </span>
+                          <span className={`player-mini-sw ${on ? 'on' : ''}`} aria-hidden="true">
+                            <i />
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  className="player-pop-row is-btn danmaku-other-btn"
+                  onClick={(e) => {
+                    blurOnPointerClick(e);
+                    setPage('other');
+                  }}
+                >
+                  <span>其他来源</span>
+                  <span className="player-pop-val">
+                    {candidates.length > 0 ? candidates.length : '搜索'} ›
+                  </span>
+                </button>
+              </div>
+
+              <div className="player-pop-sec player-pop-sec--compact">
+                <button
+                  type="button"
+                  className="player-pop-row is-btn"
+                  data-testid="danmaku-open-settings-btn"
+                  onClick={(e) => {
+                    blurOnPointerClick(e);
+                    setPage('settings');
+                  }}
+                >
+                  <span className="player-pop-row-lead">
+                    <Icon name="sliders" size={14} />
+                    <span>弹幕设置</span>
+                  </span>
+                  <span className="player-pop-val">›</span>
+                </button>
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      {page === 'settings' && (
+        <>
+          <div className="player-pop-sec">
+            <div className="player-pop-kicker">
+              <button
+                type="button"
+                className="player-pop-back"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  setPage('source');
+                }}
+              >
+                ‹ 弹幕设置
+              </button>
+              <button
+                type="button"
+                className="player-pop-action-link"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  if (keywordInput.current) keywordInput.current.value = '';
+                  onAppearance({ ...DEFAULT_DANMAKU_APPEARANCE });
+                }}
+              >
+                恢复默认
+              </button>
+            </div>
+
+            <div className="player-slider-item" role="group" aria-label="不透明度">
+              <div className="player-slider-head">
+                <span>不透明度</span>
+                <em>{appearance.opacity}%</em>
+              </div>
+              <div className="player-micro-grid">
+                {DANMAKU_OPACITIES.map((v) => {
+                  const active = appearance.opacity === v;
+                  return (
+                    <button
+                      key={v}
+                      type="button"
+                      className={active ? 'on' : ''}
+                      aria-pressed={active}
+                      onClick={(e) => {
+                        blurOnPointerClick(e);
+                        update('opacity', v);
+                      }}
+                    >
+                      {v}%
                     </button>
                   );
                 })}
               </div>
-            )}
+            </div>
+
+            <div className="player-slider-item" role="group" aria-label="显示范围">
+              <div className="player-slider-head">
+                <span>显示范围</span>
+                <em>{appearance.area}%</em>
+              </div>
+              <div className="player-micro-grid">
+                {DANMAKU_AREAS.map((v) => {
+                  const active = appearance.area === v;
+                  return (
+                    <button
+                      key={v}
+                      type="button"
+                      className={active ? 'on' : ''}
+                      aria-pressed={active}
+                      onClick={(e) => {
+                        blurOnPointerClick(e);
+                        update('area', v);
+                      }}
+                    >
+                      {v}%
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="player-slider-item" role="group" aria-label="字号">
+              <div className="player-slider-head">
+                <span>字号</span>
+                <em>{Math.round(appearance.fontSize * 100)}%</em>
+              </div>
+              <div className="player-micro-grid">
+                {DANMAKU_FONT_SIZES.map((v) => {
+                  const active = appearance.fontSize === v;
+                  return (
+                    <button
+                      key={v}
+                      type="button"
+                      className={active ? 'on' : ''}
+                      aria-pressed={active}
+                      onClick={(e) => {
+                        blurOnPointerClick(e);
+                        update('fontSize', v);
+                      }}
+                    >
+                      {Math.round(v * 100)}%
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="player-slider-item" role="group" aria-label="密度">
+              <div className="player-slider-head">
+                <span>密度</span>
+                <em>{DENSITY_LABELS[appearance.density]}</em>
+              </div>
+              <div className="player-micro-grid">
+                {DANMAKU_DENSITIES.map((v) => {
+                  const active = appearance.density === v;
+                  return (
+                    <button
+                      key={v}
+                      type="button"
+                      className={active ? 'on' : ''}
+                      aria-pressed={active}
+                      onClick={(e) => {
+                        blurOnPointerClick(e);
+                        update('density', v);
+                      }}
+                    >
+                      {DENSITY_LABELS[v]}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="player-slider-item" role="group" aria-label="滚动速度">
+              <div className="player-slider-head">
+                <span>滚动速度</span>
+                <em>{appearance.speed}×</em>
+              </div>
+              <div className="player-micro-grid player-micro-grid--3x2">
+                {DANMAKU_SPEEDS.map((v) => {
+                  const active = appearance.speed === v;
+                  return (
+                    <button
+                      key={v}
+                      type="button"
+                      className={active ? 'on' : ''}
+                      aria-pressed={active}
+                      onClick={(e) => {
+                        blurOnPointerClick(e);
+                        update('speed', v);
+                      }}
+                    >
+                      {v}×
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             {status === 'ready' && (
-              <div className="danmaku-offset" role="group" aria-label="弹幕时间偏移">
-                <span className="danmaku-row__label">
-                  时间偏移 <output>{offsetSec > 0 ? '+' : ''}{offsetSec} 秒</output>
-                </span>
-                <div className="danmaku-offset__actions">
+              <div className="player-slider-item" role="group" aria-label="弹幕时间偏移">
+                <div className="player-slider-head">
+                  <span>时间偏移</span>
+                  <em>
+                    {offsetSec > 0 ? '+' : ''}
+                    {offsetSec} 秒
+                  </em>
+                </div>
+                <div className="player-micro-grid">
                   <button
                     type="button"
-                    className="danmaku-pill-btn"
                     disabled={offsetSec <= -120}
-                    onClick={() => onOffset(offsetSec - 0.5)}
+                    onClick={(e) => {
+                      blurOnPointerClick(e);
+                      onOffset(offsetSec - 0.5);
+                    }}
                   >
                     −0.5
                   </button>
                   <button
                     type="button"
-                    className="danmaku-pill-btn"
                     disabled={offsetSec === 0}
-                    onClick={() => onOffset(0)}
+                    onClick={(e) => {
+                      blurOnPointerClick(e);
+                      onOffset(0);
+                    }}
                   >
                     归零
                   </button>
                   <button
                     type="button"
-                    className="danmaku-pill-btn"
                     disabled={offsetSec >= 120}
-                    onClick={() => onOffset(offsetSec + 0.5)}
+                    onClick={(e) => {
+                      blurOnPointerClick(e);
+                      onOffset(offsetSec + 0.5);
+                    }}
                   >
                     +0.5
                   </button>
                 </div>
               </div>
             )}
-
-            {target && (
-              <DanmakuDisclosure title="手动搜索">
-                <form
-                  key={target.key}
-                  className="danmaku-search"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    const fields = new FormData(event.currentTarget);
-                    const episode = fields.get('episode');
-                    search(String(fields.get('title') ?? ''), episode ? Number(episode) : undefined);
-                  }}
-                >
-                  <label className="danmaku-input">
-                    片名
-                    <input name="title" type="search" defaultValue={target.title} required maxLength={180} />
-                  </label>
-                  {target.kind === 'episode' && (
-                    <label className="danmaku-input danmaku-search__episode">
-                      集数
-                      <input name="episode" type="number" min="1" step="1" defaultValue={target.episodeNumber} />
-                    </label>
-                  )}
-                  <button type="submit" className="danmaku-primary-btn">搜索</button>
-                </form>
-              </DanmakuDisclosure>
-            )}
           </div>
-        )}
 
-        <div className="danmaku-settings" role="group" aria-label="弹幕外观">
-          <div className="danmaku-settings__heading">
-            <h3>外观</h3>
-            <button
-              type="button"
-              className="danmaku-reset"
-              onClick={() => {
-                if (keywordInput.current) keywordInput.current.value = '';
-                onAppearance({ ...DEFAULT_DANMAKU_APPEARANCE });
+          <div className="player-pop-sec">
+            <div className="player-pop-kicker">
+              <span>关键词屏蔽</span>
+              {keywordCount > 0 && <span>{keywordCount} 条</span>}
+            </div>
+            <form
+              className="danmaku-keyword-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const field = keywordInput.current;
+                if (!field) return;
+                const normalized = field.value.replace(/[,，]+/g, '\n');
+                const blockedKeywords = cleanDanmakuKeywords(normalized);
+                field.value = blockedKeywords ? blockedKeywords.split('\n').join('，') : '';
+                update('blockedKeywords', blockedKeywords);
               }}
             >
-              恢复默认
+              <input
+                ref={keywordInput}
+                type="text"
+                className="player-glass-input"
+                maxLength={DANMAKU_KEYWORD_LIMIT}
+                defaultValue={keywordDefaultValue}
+                placeholder="输入屏蔽词，逗号分隔"
+                aria-label="屏蔽关键词"
+              />
+              <button type="submit" className="player-glass-action">
+                应用
+              </button>
+            </form>
+          </div>
+        </>
+      )}
+
+      {page === 'other' && (
+        <div className="player-pop-sec">
+          <div className="player-pop-kicker">
+            <button
+              type="button"
+              className="player-pop-back"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                setPage('source');
+              }}
+            >
+              ‹ 其他来源
             </button>
+            {candidates.length > 0 && <span>{candidates.length} 项</span>}
           </div>
 
-          <SegmentedRow
-            label="显示范围"
-            value={appearance.area}
-            options={DANMAKU_AREAS}
-            format={(v) => `${v}%`}
-            onChange={(v) => update('area', v)}
-          />
-          <SegmentedRow
-            label="密度"
-            value={appearance.density}
-            options={DANMAKU_DENSITIES}
-            format={(v) => DENSITY_LABELS[v]}
-            onChange={(v) => update('density', v)}
-          />
-          <SegmentedRow
-            label="字号"
-            value={appearance.fontSize}
-            options={DANMAKU_FONT_SIZES}
-            format={(v) => `${Math.round(v * 100)}%`}
-            onChange={(v) => update('fontSize', v)}
-          />
-          <SegmentedRow
-            label="不透明度"
-            value={appearance.opacity}
-            options={DANMAKU_OPACITIES}
-            format={(v) => `${v}%`}
-            onChange={(v) => update('opacity', v)}
-          />
-
-          <div className="danmaku-row" role="group" aria-label="滚动速度">
-            <span className="danmaku-row__label">滚动速度</span>
-            <div className="danmaku-stepper">
-              <button
-                type="button"
-                className="danmaku-stepper__btn"
-                aria-label="减慢弹幕速度"
-                disabled={speedIdx <= 0}
-                onClick={(e) => {
-                  blurOnPointerClick(e);
-                  if (speedIdx > 0) update('speed', DANMAKU_SPEEDS[speedIdx - 1]!);
-                }}
-              >
-                −
-              </button>
-              <span className="danmaku-stepper__value">{appearance.speed}×</span>
-              <button
-                type="button"
-                className="danmaku-stepper__btn"
-                aria-label="加快弹幕速度"
-                disabled={speedIdx >= DANMAKU_SPEEDS.length - 1}
-                onClick={(e) => {
-                  blurOnPointerClick(e);
-                  if (speedIdx < DANMAKU_SPEEDS.length - 1) update('speed', DANMAKU_SPEEDS[speedIdx + 1]!);
-                }}
-              >
-                +
-              </button>
-            </div>
-          </div>
-
-          <div className="danmaku-modes" role="group" aria-label="弹幕类型">
-            {([
-              ['showScrolling', '滚动'],
-              ['showTop', '顶部'],
-              ['showBottom', '底部'],
-            ] as const).map(([key, label]) => (
-              <label key={key} className="danmaku-mode">
+          {target && (
+            <form
+              key={target.key}
+              className="danmaku-search-row"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const fields = new FormData(event.currentTarget);
+                const episode = fields.get('episode');
+                search(String(fields.get('title') ?? ''), episode ? Number(episode) : undefined);
+              }}
+            >
+              <input
+                name="title"
+                type="search"
+                className="player-glass-input"
+                defaultValue={target.title}
+                placeholder="搜索片名"
+                aria-label="片名"
+                required
+                maxLength={180}
+              />
+              {target.kind === 'episode' && (
                 <input
-                  type="checkbox"
-                  checked={appearance[key]}
-                  onChange={(event) => update(key, event.currentTarget.checked)}
+                  name="episode"
+                  type="number"
+                  min="1"
+                  step="1"
+                  className="player-glass-input danmaku-search-ep"
+                  defaultValue={target.episodeNumber}
+                  placeholder="集"
+                  aria-label="集数"
                 />
-                <span>{label}</span>
-              </label>
-            ))}
-          </div>
-        </div>
+              )}
+              <button type="submit" className="player-glass-action">
+                搜索
+              </button>
+            </form>
+          )}
 
-        <DanmakuDisclosure title="关键词屏蔽" summary={keywordCount ? `${keywordCount} 条` : undefined}>
-          <form
-            className="danmaku-keywords"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const field = keywordInput.current;
-              if (!field) return;
-              const blockedKeywords = cleanDanmakuKeywords(field.value);
-              field.value = blockedKeywords;
-              update('blockedKeywords', blockedKeywords);
-            }}
-          >
-            <textarea
-              ref={keywordInput}
-              rows={2}
-              maxLength={DANMAKU_KEYWORD_LIMIT}
-              defaultValue={appearance.blockedKeywords}
-              aria-label="屏蔽关键词"
-              aria-describedby={`${panelId}-keyword-hint`}
-            />
-            <div className="danmaku-keywords__footer">
-              <p id={`${panelId}-keyword-hint`} className="danmaku-hint">每行一个词，不区分大小写</p>
-              <button type="submit" className="danmaku-primary-btn">应用</button>
+          {status !== 'ready' && statusMessage && (
+            <div className="player-pop-row is-muted">
+              <span role="status" data-status={status}>
+                {statusMessage}
+              </span>
+              {(metadataError || status === 'error') && (
+                <button
+                  type="button"
+                  className="player-glass-action"
+                  onClick={(e) => {
+                    blurOnPointerClick(e);
+                    if (metadataError) onRetryMetadata();
+                    else retry();
+                  }}
+                >
+                  重试
+                </button>
+              )}
             </div>
-          </form>
-        </DanmakuDisclosure>
-      </div>
+          )}
+
+          {candidates.length > 0 && (
+            <div className="danmaku-candidate-list" role="listbox" aria-label="匹配片源">
+              {candidates.map((candidate) => {
+                const isSelected = selected?.episodeId === candidate.episodeId;
+                return (
+                  <button
+                    key={candidate.episodeId}
+                    type="button"
+                    className={`player-pop-row is-btn ${isSelected ? 'is-selected' : ''}`}
+                    role="option"
+                    aria-selected={isSelected}
+                    onClick={(e) => {
+                      blurOnPointerClick(e);
+                      select(candidate.episodeId);
+                      setPage('source');
+                    }}
+                  >
+                    <span>
+                      {candidate.animeTitle}
+                      {candidate.episodeTitle && (
+                        <span className="player-pop-row-sub">{candidate.episodeTitle}</span>
+                      )}
+                    </span>
+                    {isSelected && (
+                      <span className="player-pop-check" aria-hidden="true">
+                        ✓
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }

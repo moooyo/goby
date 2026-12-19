@@ -34,9 +34,28 @@ export type PlayerPanelId =
   | 'audio'
   | 'speed'
   | 'quality'
+  | 'volume'
   | 'more'
   | 'subtitle-tune'
   | 'chapters';
+
+export type PanelTriggerKey =
+  | 'subtitles'
+  | 'danmaku'
+  | 'audio'
+  | 'more'
+  | 'quality'
+  | 'volume'
+  | 'speed';
+
+export interface PanelAnchor {
+  readonly edge: 'top' | 'bottom';
+  readonly left: number;
+  readonly top?: number;
+  readonly bottom?: number;
+  readonly maxHeight: number;
+  readonly width: number;
+}
 
 export interface HudFeedback {
   id: number;

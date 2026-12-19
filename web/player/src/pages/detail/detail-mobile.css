@@ -121,8 +121,8 @@
   display: grid;
   place-items: center;
   background: rgba(24, 24, 27, .58);
-  backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
   border: 1px solid rgba(255, 255, 255, .09);
   color: #f3f2f0;
 }
@@ -140,8 +140,8 @@
   display: grid;
   place-items: center;
   background: rgba(255, 255, 255, .1);
-  backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
   border: 1px solid rgba(255, 255, 255, .3);
   color: #f3f2f0;
 }
@@ -850,8 +850,8 @@
   align-items: flex-end;
   justify-content: center;
   background: rgba(0, 0, 0, .58);
-  backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
 }
 
 .dm-sheet {

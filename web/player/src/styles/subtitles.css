@@ -120,104 +120,14 @@
   text-shadow: 0 0 3px rgb(0 0 0 / 95%), 0 2px 10px rgb(0 0 0 / 70%);
 }
 
-/* Subtitle Sync & Style content inside charcoal glass .player-panel */
-.subtitle-tune-body {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 4px 10px 8px;
-}
-
-.subtitle-tune-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.subtitle-tune-section + .subtitle-tune-section {
-  padding-top: 12px;
-  border-top: 1px solid rgb(255 255 255 / 8%);
-}
-
-.subtitle-tune-row-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 13px;
-  color: rgb(243 242 240 / 72%);
-}
-
-.subtitle-tune-value {
-  color: var(--player-accent);
-  font-variant-numeric: tabular-nums;
-  font-weight: 700;
-}
-
-.subtitle-tune-offsets {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 4px;
-}
-
-.subtitle-tune-offsets button {
-  height: 32px;
-  padding: 0 4px;
-  border: 0;
-  border-radius: 999px;
-  background: rgb(255 255 255 / 8%);
-  color: #f3f2f0;
-  font-size: 11px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-}
-
-.subtitle-tune-offsets button:hover {
-  background: rgb(255 255 255 / 16%);
-}
-
-.subtitle-tune-style-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 13px;
-  color: rgb(243 242 240 / 72%);
-}
-
-.subtitle-tune-slider {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 13px;
-  color: rgb(243 242 240 / 72%);
-}
-
-.subtitle-tune-slider span {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.subtitle-tune-slider em {
-  font-style: normal;
-  font-variant-numeric: tabular-nums;
-  color: rgb(243 242 240 / 90%);
-  font-weight: 600;
-}
-
-.subtitle-tune-slider input[type='range'] {
-  width: 100%;
-  accent-color: var(--player-accent);
-}
-
+/* Dual secondary subtitle list inside frosted glass .player-panel */
 .subtitle-tune-dual-list {
   display: flex;
   flex-direction: column;
   max-height: 150px;
-  overflow: auto;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
   scrollbar-width: none;
-  margin: 0 -6px;
 }
 
 @media (prefers-reduced-motion: reduce) {
