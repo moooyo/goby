@@ -7,14 +7,19 @@ import type {
   MediaDuplicateItem,
 } from './api/adminClient.ts';
 import {
+  buildMetadataSignalBadges,
   collectSelectableItemIds,
   computePagination,
+  diagnosticTabId,
+  diagnosticTabPanelId,
   duplicateGroupKey,
   extractAssetIdFromJob,
   formatBatchRescrapeSummary,
   formatIssueLabel,
+  formatKindLabel,
   formatLastSeen,
   indexFailedProbeJobsByAsset,
+  KIND_OPTIONS,
   PAGE_LIMIT,
   parsePositiveIntFilter,
   pickDefaultDuplicateTarget,
@@ -104,14 +109,26 @@ test('resolveDuplicateTargetId honors valid selection and falls back to default 
   assert.equal(resolveDuplicateTargetId(group, { [key]: 999 }), 22);
 });
 
-test('formatLastSeen, formatIssueLabel, and probeStateBadgeClass handle edge cases', () => {
+test('formatLastSeen, formatIssueLabel, formatKindLabel, and probeStateBadgeClass handle edge cases', () => {
   assert.equal(formatLastSeen(''), '—');
   assert.equal(formatLastSeen('not-a-timestamp'), 'not-a-timestamp');
   assert.notEqual(formatLastSeen('2026-01-15T12:30:00Z'), '—');
   assert.notEqual(formatLastSeen('2026-01-15T12:30:00Z'), '2026-01-15T12:30:00Z');
 
-  assert.equal(formatIssueLabel('missing_poster_artwork'), 'missing poster artwork');
-  assert.equal(formatIssueLabel('unmatched'), 'unmatched');
+  assert.equal(formatIssueLabel('missing_poster_artwork'), '缺少海报');
+  assert.equal(formatIssueLabel('missing_backdrop'), '缺少背景图');
+  assert.equal(formatIssueLabel('missing_overview'), '缺少简介');
+  assert.equal(formatIssueLabel('unmatched'), '未识别');
+  assert.equal(formatIssueLabel('custom_unknown_code'), 'custom unknown code');
+
+  assert.equal(formatKindLabel('movie'), '电影');
+  assert.equal(formatKindLabel('series'), '剧集');
+  assert.equal(formatKindLabel('episode'), '单集');
+  assert.equal(KIND_OPTIONS[0]?.label, '全部类型');
+  assert.equal(KIND_OPTIONS.find((o) => o.value === 'movie')?.label, '电影');
+
+  assert.equal(diagnosticTabId('probe_failed'), 'diag-tab-probe_failed');
+  assert.equal(diagnosticTabPanelId('probe_failed'), 'diag-panel-probe_failed');
 
   assert.equal(probeStateBadgeClass('probe_failed'), 'badge-err');
   assert.equal(probeStateBadgeClass('ERROR'), 'badge-err');
@@ -206,6 +223,42 @@ function makeJob(overrides: Partial<JobSummary> = {}): JobSummary {
   };
 }
 
+test('buildMetadataSignalBadges deduplicates missing poster/overview/unmatched badges', () => {
+  const entry = makeDiagEntry({
+    external_id_count: 0,
+    has_poster: false,
+    has_overview: false,
+    issues: ['unmatched', 'missing_poster', 'missing_overview', 'missing_backdrop'],
+  });
+  const badges = buildMetadataSignalBadges(entry);
+  assert.deepEqual(
+    badges.map((b) => b.label),
+    ['未识别', '缺少海报', '缺少背景图', '缺少简介'],
+  );
+
+  const matchedEntry = makeDiagEntry({
+    external_id_count: 2,
+    has_poster: true,
+    has_overview: true,
+    issues: [],
+  });
+  assert.deepEqual(
+    buildMetadataSignalBadges(matchedEntry).map((b) => b.label),
+    ['2 个外部编号', '已有海报', '已有简介'],
+  );
+
+  const missingExtOnly = makeDiagEntry({
+    external_id_count: 0,
+    has_poster: true,
+    has_overview: true,
+    issues: [],
+  });
+  assert.deepEqual(
+    buildMetadataSignalBadges(missingExtOnly).map((b) => b.label),
+    ['缺少外部编号', '已有海报', '已有简介'],
+  );
+});
+
 test('collectSelectableItemIds extracts unique positive item IDs in order', () => {
   const items = [
     makeDiagEntry({ item_id: 12 }),
@@ -217,18 +270,22 @@ test('collectSelectableItemIds extracts unique positive item IDs in order', () =
   assert.deepEqual(collectSelectableItemIds(items), [12, 34]);
 });
 
-test('formatBatchRescrapeSummary selects tone and summary copy for ok, partial, and total failure', () => {
+test('formatBatchRescrapeSummary selects tone and summary copy for ok, partial, failure, and cancelled', () => {
   assert.deepEqual(formatBatchRescrapeSummary(5, 0), {
     tone: 'ok',
-    message: 'Queued 5 rescrape job(s).',
+    message: '已入队 5 项元数据刮削任务。',
   });
   assert.deepEqual(formatBatchRescrapeSummary(3, 2), {
     tone: 'warn',
-    message: 'Queued 3 rescrape job(s) (2 failed).',
+    message: '已入队 3 项元数据刮削任务（2 项失败）。',
   });
   assert.deepEqual(formatBatchRescrapeSummary(0, 4), {
     tone: 'err',
-    message: 'Queued 0 rescrape job(s) (4 failed).',
+    message: '批量刮削未能入队（4 项失败）。',
+  });
+  assert.deepEqual(formatBatchRescrapeSummary(2, 0, 3), {
+    tone: 'warn',
+    message: '已停止批量刮削：已入队 2 项，跳过 3 项。',
   });
 });
 
@@ -290,10 +347,10 @@ test('truncateErrorPreview and resolveProbeFailureDetail handle both job errors 
   });
   assert.equal(withJob.hasJobError, true);
   assert.ok(withJob.fullText.includes('full trace'));
-  assert.ok(withJob.headerMeta.includes('Job #88'));
+  assert.ok(withJob.headerMeta.includes('任务 #88'));
 
   const withoutJob = resolveProbeFailureDetail(entry, undefined);
   assert.equal(withoutJob.hasJobError, false);
   assert.ok(withoutJob.fullText.includes('Movies/Corrupt.mkv'));
-  assert.ok(withoutJob.fullText.includes('Asset ID: 500'));
+  assert.ok(withoutJob.fullText.includes('资源编号：500'));
 });

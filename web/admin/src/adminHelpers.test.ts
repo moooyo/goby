@@ -1,13 +1,25 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AdminApiError, AdminClient } from './api/adminClient.ts';
-import type { FetchFn, MediaDiagnosticsSummary } from './api/adminClient.ts';
+import type {
+  FetchFn,
+  JobSummary,
+  LibrarySummary,
+  MediaDiagnosticsSummary,
+} from './api/adminClient.ts';
 import {
+  buildOverviewPendingItems,
   buildUserPolicyUpdateRequest,
   classifyWebhookIngestError,
+  deriveRecentLibraryScans,
+  formatJobKindLabel,
+  formatJobStateLabel,
+  formatLibraryKindLabel,
+  formatScanAllSummaryZh,
   parseExternalIdsStrict,
   pickPrimaryDiagnosticsCategory,
 } from './lib/adminHelpers.ts';
+import { formatCountZh, formatRelativeTimeZh } from './lib/format.ts';
 
 test('parseExternalIdsStrict accepts valid key=value lines and rejects malformed lines inline', () => {
   const empty = parseExternalIdsStrict('   \n\n  ');
@@ -24,9 +36,9 @@ test('parseExternalIdsStrict accepts valid key=value lines and rejects malformed
 
   const malformed = parseExternalIdsStrict('tmdb=603\ntt0133093\n=missingkey\nemptyval=\n');
   assert.equal(malformed.errors.length, 3);
-  assert.match(malformed.errors[0], /Line 2: missing "="/);
-  assert.match(malformed.errors[1], /Line 3:.*before "="/);
-  assert.match(malformed.errors[2], /Line 4:.*after "="/);
+  assert.match(malformed.errors[0], /第 2 行.*=/);
+  assert.match(malformed.errors[1], /第 3 行.*左侧/);
+  assert.match(malformed.errors[2], /第 4 行.*右侧/);
 });
 
 test('buildUserPolicyUpdateRequest automatically sets clear_max_parental and guards restricted library mode', () => {
@@ -89,7 +101,7 @@ test('buildUserPolicyUpdateRequest automatically sets clear_max_parental and gua
   });
   assert.equal(emptyRestricted.ok, false);
   if (!emptyRestricted.ok) {
-    assert.match(emptyRestricted.error, /Select at least one library/i);
+    assert.match(emptyRestricted.error, /至少选择一个媒体库/);
   }
 });
 
@@ -120,7 +132,7 @@ test('classifyWebhookIngestError preserves admin session when custom X-Webhook-T
 
   const customClassification = classifyWebhookIngestError(thrownCustom, 'bad-hook-token');
   assert.equal(customClassification.shouldLogout, false);
-  assert.equal(customClassification.message, 'Webhook token rejected (401)');
+  assert.match(customClassification.message, /401/);
 
   // 2. No custom webhook token (admin Bearer session used) + 401 => SHOULD trigger logout.
   let thrownBearer: unknown;
@@ -206,4 +218,145 @@ test('pickPrimaryDiagnosticsCategory prioritizes probe_failed -> missing_files -
     }),
     'duplicates',
   );
+});
+
+test('buildOverviewPendingItems prioritizes error findings before warnings and handles clean state', () => {
+  const zeroDiag: MediaDiagnosticsSummary = {
+    unmatched_items: 0,
+    missing_artwork_items: 0,
+    probe_failed_assets: 0,
+    probe_pending_assets: 0,
+    missing_assets: 0,
+    orphan_assets: 0,
+    duplicate_groups: 0,
+  };
+
+  assert.deepEqual(
+    buildOverviewPendingItems({
+      health: { status: 'ok', node_id: 'node-1' },
+      diagnostics: zeroDiag,
+      failedJobs: [],
+    }),
+    [],
+  );
+
+  const failedJob: JobSummary = {
+    id: 91,
+    kind: 'library_scan',
+    resource_key: 'library:2',
+    priority: 50,
+    state: 'failed',
+    attempts: 3,
+    max_attempts: 3,
+    last_error: 'permission denied',
+    created_at: '2026-12-20T08:00:00Z',
+    updated_at: '2026-12-20T08:05:00Z',
+  };
+
+  const pending = buildOverviewPendingItems({
+    health: { status: 'ok', node_id: 'node-1' },
+    diagnostics: {
+      ...zeroDiag,
+      missing_assets: 3,
+      probe_failed_assets: 2,
+      unmatched_items: 7,
+      duplicate_groups: 1,
+    },
+    failedJobs: [failedJob],
+  });
+
+  assert.deepEqual(
+    pending.map((p) => p.id),
+    [
+      'pending:missing_files',
+      'pending:probe_failed',
+      'pending:failed_jobs',
+      'pending:unmatched',
+      'pending:duplicates',
+    ],
+  );
+  assert.equal(pending[0].severity, 'err');
+  assert.equal(pending[1].severity, 'err');
+  assert.equal(pending[2].severity, 'warn');
+  assert.match(pending[2].description, /permission denied/);
+});
+
+test('deriveRecentLibraryScans picks latest library_scan job per library and caps at limit', () => {
+  const libraries: LibrarySummary[] = [
+    { id: 1, name: '电影', kind: 'movie', storage_uri: '/media/movies', item_count: 120 },
+    { id: 2, name: '剧集', kind: 'tv', storage_uri: '/media/tv', item_count: 45 },
+    { id: 3, name: '音乐', kind: 'music', storage_uri: '/media/music', item_count: 300 },
+  ];
+
+  const jobs: JobSummary[] = [
+    {
+      id: 10,
+      kind: 'library_scan',
+      resource_key: 'library:1',
+      priority: 50,
+      state: 'done',
+      attempts: 1,
+      max_attempts: 3,
+      created_at: '2026-12-20T08:00:00Z',
+      updated_at: '2026-12-20T08:02:00Z',
+    },
+    {
+      id: 11,
+      kind: 'library_scan',
+      resource_key: 'library:2',
+      priority: 50,
+      state: 'failed',
+      attempts: 3,
+      max_attempts: 3,
+      last_error: '目录不可读',
+      created_at: '2026-12-20T09:00:00Z',
+      updated_at: '2026-12-20T09:01:00Z',
+    },
+    {
+      id: 12,
+      kind: 'metadata_scrape',
+      resource_key: 'library:3',
+      priority: 50,
+      state: 'done',
+      attempts: 1,
+      max_attempts: 3,
+      created_at: '2026-12-20T10:00:00Z',
+      updated_at: '2026-12-20T10:01:00Z',
+    },
+  ];
+
+  const scans = deriveRecentLibraryScans(libraries, jobs, 6);
+  assert.equal(scans.length, 3);
+  assert.equal(scans[0].library.id, 2);
+  assert.equal(scans[0].stateBucket, 'failed');
+  assert.equal(scans[0].statusLabel, '失败');
+  assert.equal(scans[0].detail, '目录不可读');
+
+  assert.equal(scans[1].library.id, 1);
+  assert.equal(scans[1].stateBucket, 'done');
+  assert.equal(scans[1].statusLabel, '已完成');
+
+  assert.equal(scans[2].library.id, 3);
+  assert.equal(scans[2].stateBucket, 'never');
+  assert.equal(scans[2].statusLabel, '尚未扫描');
+});
+
+test('Chinese display formatters format kinds, states, scan summaries, and relative timestamps', () => {
+  assert.equal(formatLibraryKindLabel('movie'), '电影');
+  assert.equal(formatLibraryKindLabel('tv'), '剧集');
+  assert.equal(formatJobKindLabel('library_scan'), '媒体库扫描');
+  assert.equal(formatJobStateLabel('running'), '进行中');
+  assert.equal(formatJobStateLabel('done'), '已完成');
+  assert.equal(formatCountZh(12345), '12,345');
+
+  const now = new Date(2026, 11, 20, 14, 30, 0).getTime();
+  assert.equal(formatRelativeTimeZh(now - 20_000, now), '刚刚');
+  assert.equal(formatRelativeTimeZh(now - 5 * 60_000, now), '5 分钟前');
+  assert.equal(formatRelativeTimeZh(new Date(2026, 11, 20, 10, 5, 0).getTime(), now), '今天 10:05');
+  assert.equal(formatRelativeTimeZh(new Date(2026, 11, 19, 21, 15, 0).getTime(), now), '昨天 21:15');
+  assert.equal(formatRelativeTimeZh('', now), '—');
+
+  assert.equal(formatScanAllSummaryZh(3, 0, 0).tone, 'ok');
+  assert.equal(formatScanAllSummaryZh(2, 0, 1).tone, 'warn');
+  assert.equal(formatScanAllSummaryZh(0, 0, 2).tone, 'err');
 });

@@ -1,97 +1,119 @@
-@media (max-width: 900px) {
+/* Design 3 Two-Tier Responsive Breakpoints: <=1239px (Drawer) & <=639px (Compact Mobile) */
+@media (max-width: 1239px) {
   .admin-shell {
-    display: flex;
-    flex-direction: column;
-    min-height: 100vh;
-  }
-
-  .mobile-topbar {
-    position: sticky;
-    top: 0;
-    z-index: 700;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px 14px;
-    background: var(--s1);
-    border-bottom: 1px solid var(--line);
-  }
-
-  .mobile-topbar-brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-
-  .mobile-topbar-titles {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-
-  .mobile-topbar-title {
-    font-family: var(--disp);
-    font-size: 19px;
-    letter-spacing: 0.06em;
-    line-height: 1;
-    color: var(--ink);
-  }
-
-  .mobile-topbar-section {
-    font-size: 11px;
-    color: var(--ink3);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .mobile-topbar-actions {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-shrink: 0;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .mobile-drawer-backdrop {
     display: block;
     position: fixed;
     inset: 0;
-    z-index: 800;
-    background: rgba(0, 0, 0, 0.55);
+    z-index: 590;
+    background: var(--scrim);
+    -webkit-backdrop-filter: blur(2px);
+    backdrop-filter: blur(2px);
   }
 
   .admin-sidebar {
     position: fixed;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    z-index: 850;
-    width: min(290px, 84vw);
+    inset: 0 auto 0 0;
+    z-index: 600;
+    width: min(264px, 84vw);
+    height: 100vh;
+    height: 100dvh;
     overflow-y: auto;
     visibility: hidden;
-    transform: translateX(-105%);
-    transition: transform 180ms ease;
+    transform: translateX(-100%);
+    transition: transform 200ms ease, visibility 0s 200ms;
     border-right: 1px solid var(--line2);
-    border-bottom: none;
   }
 
   .admin-sidebar.is-open {
     visibility: visible;
-    transform: translateX(0);
+    transform: none;
+    transition: transform 200ms ease;
+    box-shadow: var(--shadow);
+  }
+
+  .topbar-icon-btn.topbar-menu-btn,
+  .topbar-icon-btn.sidebar-close-btn {
+    display: inline-grid;
+  }
+
+  .topbar-menu-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+  }
+
+  .admin-topbar {
+    padding-left: 12px;
+  }
+}
+
+@media (max-width: 639px) {
+  .admin-topbar {
+    padding: 0 10px 0 8px;
+    gap: 4px;
+  }
+
+  .topbar-updated,
+  .topbar-theme-btn {
+    display: none;
   }
 
   .admin-main {
-    padding: 18px 14px;
+    padding: 16px 16px 28px;
+  }
+
+  .page-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
+  .page-header > * {
+    flex: 0 0 auto;
+  }
+
+  .page-title {
+    font-size: 24px;
+  }
+
+  .page-actions {
+    width: 100%;
   }
 
   .panel {
     padding: 16px 14px;
   }
 
-  .search-input {
+  .search-input,
+  .input,
+  .select,
+  .textarea {
     width: 100%;
+  }
+
+  .topbar-popover {
+    right: 8px;
+  }
+
+  .topbar-popover--attn {
+    right: 8px;
+    width: calc(100vw - 16px);
+  }
+
+  .sheet {
+    width: 100vw;
+  }
+
+  .sheet-head,
+  .sheet-body,
+  .sheet-footer,
+  .sheet-tabs {
+    padding-left: 16px;
+    padding-right: 16px;
   }
 
   .candidate-row {
@@ -112,11 +134,7 @@
   }
 
   .toast-stack {
-    left: 50%;
-    right: auto;
-    bottom: 14px;
-    transform: translateX(-50%);
-    width: calc(100vw - 24px);
-    max-width: 420px;
+    bottom: 16px;
+    max-width: calc(100vw - 24px);
   }
 }

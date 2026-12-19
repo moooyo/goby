@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ConfirmDialog, type ConfirmDialogSpec } from '@goby/shared/ConfirmDialog';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
@@ -10,23 +10,36 @@ import type {
   UserSessionSummary,
   UserStatusFilter,
 } from '../api/adminClient';
+import { AdminIcon } from '../components/AdminIcons';
 import { useToast } from '../components/ToastStack';
 import { buildUserPolicyUpdateRequest } from '../lib/adminHelpers';
+import {
+  BatchDisableProgressModal,
+  type BatchDisableState,
+} from './users/BatchDisableProgressModal';
 import { UserCreatePanel } from './users/UserCreatePanel';
-import { UserEditPolicyPanel } from './users/UserEditPolicyPanel';
-import { UserManualRevokePanel } from './users/UserManualRevokePanel';
-import { UserResetPasswordPanel } from './users/UserResetPasswordPanel';
+import {
+  UserDetailDrawer,
+  type DrawerBanner,
+  type UserDetailTab,
+} from './users/UserDetailDrawer';
 import { UsersTablePanel } from './users/UsersTablePanel';
 import {
   advanceUsersPage,
   currentUsersCursor,
   DEFAULT_USERS_PAGE_SIZE,
+  filtersToSegment,
+  getRoleChangeBannerText,
   hasActiveUserFilters,
   initialUsersPaginationState,
+  isUserSelectableForBatchDisable,
+  orderSessionsForRevokeAll,
   retreatUsersPage,
+  segmentToFilters,
   userToPolicyDraft,
+  validatePolicyDraftZh,
 } from './users/usersHelpers';
-import type { PolicyDraft, UsersPaginationState } from './users/usersHelpers';
+import type { PolicyDraft, UsersPaginationState, UsersSegment } from './users/usersHelpers';
 
 export interface UsersPageProps {
   client: AdminClient;
@@ -37,11 +50,10 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   const queryCache = useQueryCache();
   const { pushToast } = useToast();
 
-  // Collapsible create user panel toggled by header "+ New User" button
-  const [createPanelOpen, setCreatePanelOpen] = useState(false);
-  const [createFocusNonce, setCreateFocusNonce] = useState(0);
+  // Centered create-user modal
+  const [createModalOpen, setCreateModalOpen] = useState(false);
 
-  // Server-side search, filters, and cursor pagination state
+  // Server-side search, segmented filters, and cursor pagination
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<UserRole | ''>('');
@@ -49,27 +61,32 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   const [pageSize, setPageSize] = useState<number>(DEFAULT_USERS_PAGE_SIZE);
   const [pagination, setPagination] = useState<UsersPaginationState>(initialUsersPaginationState);
 
-  // Selected user policy editor
+  // Batch selection & interruptible batch disable modal
+  const [selectedUserIds, setSelectedUserIds] = useState<number[]>([]);
+  const [batchDisableState, setBatchDisableState] = useState<BatchDisableState | null>(null);
+  const batchStopRef = useRef(false);
+
+  // Right-side 4-tab user detail drawer
   const [editingUser, setEditingUser] = useState<User | null>(null);
+  const [drawerTab, setDrawerTab] = useState<UserDetailTab>('permissions');
+  const [drawerBanner, setDrawerBanner] = useState<DrawerBanner | null>(null);
   const [policyDraft, setPolicyDraft] = useState<PolicyDraft | null>(null);
   const [policyFormError, setPolicyFormError] = useState<string | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
-  const [editPanelFocusNonce, setEditPanelFocusNonce] = useState(0);
 
-  // Reset password inline panel
-  const [resetPasswordUser, setResetPasswordUser] = useState<User | null>(null);
+  // Password reset state inside Tab 4
   const [resettingPassword, setResettingPassword] = useState(false);
-  const [resetPanelFocusNonce, setResetPanelFocusNonce] = useState(0);
+  const [passwordResetNonce, setPasswordResetNonce] = useState(0);
 
-  // Per-user active sessions expandable panel
-  const [expandedSessionsUserId, setExpandedSessionsUserId] = useState<number | null>(null);
+  // Per-user sessions state inside Tab 3
   const [sessionsByUser, setSessionsByUser] = useState<Record<number, UserSessionSummary[]>>({});
   const [loadingSessionsUserId, setLoadingSessionsUserId] = useState<number | null>(null);
   const [revokingSessionId, setRevokingSessionId] = useState<number | null>(null);
+  const [revokingAllSessions, setRevokingAllSessions] = useState(false);
 
   // Status toggle & manual revoke busy indicators
   const [togglingUserId, setTogglingUserId] = useState<number | null>(null);
-  const [revokingSession, setRevokingSession] = useState(false);
+  const [revokingManualSession, setRevokingManualSession] = useState(false);
   const [manualRevokeResetNonce, setManualRevokeResetNonce] = useState(0);
 
   // Unified destructive confirmation dialog
@@ -84,7 +101,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
           return prev;
         }
         setPagination(initialUsersPaginationState());
-        setExpandedSessionsUserId(null);
+        setSelectedUserIds([]);
         return next;
       });
     }, 250);
@@ -92,6 +109,11 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   }, [searchInput]);
 
   const activeCursor = currentUsersCursor(pagination);
+
+  const meQuery = useQuery(['auth', 'me'] as const, (signal) => client.getMe(signal), {
+    staleTimeMs: 60_000,
+  });
+  const currentSessionId = meQuery.data?.session_id ?? null;
 
   const librariesQuery = useQuery('libraries', (signal) => client.listLibraries(signal), {
     staleTimeMs: 30_000,
@@ -134,6 +156,22 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   const loading = usersQuery.isLoading || usersQuery.isRefreshing;
   const loadError = usersQuery.error?.message ?? null;
 
+  // Prune selection when visible users change (e.g., disabled or navigated).
+  useEffect(() => {
+    setSelectedUserIds((prev) => {
+      if (prev.length === 0) {
+        return prev;
+      }
+      const eligible = new Set(
+        users
+          .filter((u) => isUserSelectableForBatchDisable(u, currentUserId))
+          .map((u) => u.id),
+      );
+      const next = prev.filter((id) => eligible.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [users, currentUserId]);
+
   const patchCachedUsers = useCallback(
     (updater: (prev: User[]) => User[]) => {
       queryCache.setQueryData(usersQueryKey, (prev: typeof usersQuery.data) =>
@@ -147,46 +185,13 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     await Promise.all([usersQuery.refetch(), librariesQuery.refetch()]);
   }, [usersQuery.refetch, librariesQuery.refetch]);
 
-  function handleRoleFilterChange(next: UserRole | '') {
-    setRoleFilter(next);
-    setPagination(initialUsersPaginationState());
-    setExpandedSessionsUserId(null);
-  }
-
-  function handleStatusFilterChange(next: UserStatusFilter | '') {
-    setStatusFilter(next);
-    setPagination(initialUsersPaginationState());
-    setExpandedSessionsUserId(null);
-  }
-
-  function handlePageSizeChange(nextSize: number) {
-    setPageSize(nextSize);
-    setPagination(initialUsersPaginationState());
-    setExpandedSessionsUserId(null);
-  }
-
-  function handleClearFilters() {
-    setSearchInput('');
-    setDebouncedQuery('');
-    setRoleFilter('');
-    setStatusFilter('');
-    setPagination(initialUsersPaginationState());
-    setExpandedSessionsUserId(null);
-  }
-
-  function handleToggleCreatePanel() {
-    setCreatePanelOpen((open) => {
-      const next = !open;
-      if (next) {
-        setEditingUser(null);
-        setPolicyDraft(null);
-        setPolicyFormError(null);
-        setResetPasswordUser(null);
-        setCreateFocusNonce((n) => n + 1);
-      }
-      return next;
-    });
-  }
+  const redirectToLoginCleanly = useCallback(() => {
+    client.clearSession();
+    queryCache.clear();
+    window.setTimeout(() => {
+      window.location.reload();
+    }, 650);
+  }, [client, queryCache]);
 
   const loadUserSessions = useCallback(
     async (userId: number) => {
@@ -195,7 +200,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
         const res = await client.listUserSessions(userId);
         setSessionsByUser((prev) => ({ ...prev, [userId]: res.sessions ?? [] }));
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Failed to load user sessions.';
+        const msg = err instanceof Error ? err.message : '加载登录设备失败。';
         pushToast('err', msg);
       } finally {
         setLoadingSessionsUserId(null);
@@ -204,111 +209,202 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     [client, pushToast],
   );
 
-  function toggleSessionsPanel(userId: number) {
-    if (expandedSessionsUserId === userId) {
-      setExpandedSessionsUserId(null);
-      return;
-    }
-    setExpandedSessionsUserId(userId);
-    void loadUserSessions(userId);
+  function handleSegmentChange(segment: UsersSegment) {
+    const next = segmentToFilters(segment);
+    setRoleFilter(next.role);
+    setStatusFilter(next.status);
+    setPagination(initialUsersPaginationState());
+    setSelectedUserIds([]);
   }
 
-  async function executeRevokeUserSession(userId: number, sessionId: number) {
-    setRevokingSessionId(sessionId);
-    try {
-      await client.revokeSession(sessionId);
-      setSessionsByUser((prev) => ({
-        ...prev,
-        [userId]: (prev[userId] ?? []).filter((s) => s.id !== sessionId),
-      }));
-      setPendingConfirm(null);
-      pushToast('ok', `Revoked session #${sessionId} and invalidated active playback tickets.`);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to revoke session.';
-      pushToast('err', msg);
-      setPendingConfirm(null);
-    } finally {
-      setRevokingSessionId(null);
-    }
+  function handlePageSizeChange(nextSize: number) {
+    setPageSize(nextSize);
+    setPagination(initialUsersPaginationState());
+    setSelectedUserIds([]);
   }
 
-  function startEditPolicy(user: User) {
-    setCreatePanelOpen(false);
+  function handleClearFilters() {
+    setSearchInput('');
+    setDebouncedQuery('');
+    setRoleFilter('');
+    setStatusFilter('');
+    setPagination(initialUsersPaginationState());
+    setSelectedUserIds([]);
+  }
+
+  function handleOpenUserDetail(user: User) {
     setEditingUser(user);
+    setDrawerTab('permissions');
+    setDrawerBanner(null);
     setPolicyDraft(userToPolicyDraft(user));
     setPolicyFormError(null);
-    setResetPasswordUser(null);
-    setEditPanelFocusNonce((n) => n + 1);
   }
 
-  function startResetPassword(user: User) {
-    setCreatePanelOpen(false);
-    setResetPasswordUser(user);
-    setEditingUser(null);
-    setPolicyDraft(null);
-    setPolicyFormError(null);
-    setResetPanelFocusNonce((n) => n + 1);
-  }
-
-  async function executeResetPassword(targetUser: User, password: string) {
-    setResettingPassword(true);
-    try {
-      await client.resetUserPassword(targetUser.id, password);
-      setSessionsByUser((prev) =>
-        targetUser.id in prev ? { ...prev, [targetUser.id]: [] } : prev,
-      );
-      setPendingConfirm(null);
-      setResetPasswordUser(null);
-      pushToast(
-        'ok',
-        `Reset password for "${targetUser.username}" (#${targetUser.id}) and revoked all active sessions.`,
-      );
-      queryCache.invalidate('users');
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to reset user password.';
-      pushToast('err', msg);
-      setPendingConfirm(null);
-    } finally {
-      setResettingPassword(false);
-    }
-  }
-
-  function handleSubmitResetPassword(targetUser: User, password: string) {
-    if (targetUser.id === currentUserId) {
-      setPendingConfirm({
-        title: 'Reset Your Own Administrator Password?',
-        description: (
-          <>
-            Resetting your own password (<strong>{targetUser.username}</strong>) immediately
-            revokes all of your active sessions, including this administration session. You will
-            need to sign in again with the new password.
-          </>
-        ),
-        confirmLabel: 'Reset Own Password',
-        variant: 'danger',
-        onConfirm: () => void executeResetPassword(targetUser, password),
-      });
+  const handleCloseDrawer = useCallback(() => {
+    if (pendingConfirm !== null) {
       return;
     }
-    void executeResetPassword(targetUser, password);
+    setEditingUser(null);
+    setDrawerBanner(null);
+    setPolicyDraft(null);
+    setPolicyFormError(null);
+  }, [pendingConfirm]);
+
+  function handleDrawerTabChange(nextTab: UserDetailTab) {
+    setDrawerTab(nextTab);
+    if (nextTab === 'sessions' && editingUser && !(editingUser.id in sessionsByUser)) {
+      void loadUserSessions(editingUser.id);
+    }
   }
 
-  async function executeSavePolicy(targetUser: User, req: UpdatePolicyRequest) {
+  function handleToggleSelectUser(userId: number) {
+    setSelectedUserIds((prev) =>
+      prev.includes(userId) ? prev.filter((id) => id !== userId) : [...prev, userId],
+    );
+  }
+
+  function handleToggleSelectAllVisible(eligibleIds: number[], allSelected: boolean) {
+    if (allSelected) {
+      setSelectedUserIds([]);
+    } else {
+      setSelectedUserIds(eligibleIds);
+    }
+  }
+
+  async function runBatchDisable(targets: User[]) {
+    setPendingConfirm(null);
+    batchStopRef.current = false;
+    setBatchDisableState({
+      total: targets.length,
+      completed: 0,
+      succeeded: 0,
+      skipped: 0,
+      currentUsername: targets[0]?.username ?? '',
+      running: true,
+      stopped: false,
+    });
+
+    let completed = 0;
+    let succeeded = 0;
+    let skipped = 0;
+    let stopped = false;
+
+    for (const target of targets) {
+      if (batchStopRef.current) {
+        stopped = true;
+        break;
+      }
+
+      setBatchDisableState({
+        total: targets.length,
+        completed,
+        succeeded,
+        skipped,
+        currentUsername: target.username,
+        running: true,
+        stopped: false,
+      });
+
+      try {
+        await client.disableUser(target.id);
+        succeeded += 1;
+        patchCachedUsers((prev) =>
+          prev.map((u) => (u.id === target.id ? { ...u, disabled: true } : u)),
+        );
+        setEditingUser((prev) => (prev?.id === target.id ? { ...prev, disabled: true } : prev));
+        setSelectedUserIds((prev) => prev.filter((id) => id !== target.id));
+      } catch {
+        skipped += 1;
+      }
+
+      completed += 1;
+      setBatchDisableState({
+        total: targets.length,
+        completed,
+        succeeded,
+        skipped,
+        currentUsername: target.username,
+        running: !batchStopRef.current && completed < targets.length,
+        stopped: batchStopRef.current && completed < targets.length,
+      });
+    }
+
+    if (batchStopRef.current && completed < targets.length) {
+      stopped = true;
+    }
+
+    setBatchDisableState({
+      total: targets.length,
+      completed,
+      succeeded,
+      skipped,
+      currentUsername: '',
+      running: false,
+      stopped,
+    });
+
+    if (succeeded > 0) {
+      queryCache.invalidate('users');
+    }
+  }
+
+  function handleRequestBatchDisable() {
+    const selectedSet = new Set(selectedUserIds);
+    const targets = users.filter(
+      (u) => selectedSet.has(u.id) && isUserSelectableForBatchDisable(u, currentUserId),
+    );
+    if (targets.length === 0) {
+      return;
+    }
+    setPendingConfirm({
+      title: `停用已选的 ${targets.length} 位用户？`,
+      description: (
+        <>
+          停用会立即结束这些账户的全部登录并禁止再次登录。账户信息、权限配置和观看记录均会保留，后续可随时重新启用。
+        </>
+      ),
+      confirmLabel: `确认停用 (${targets.length})`,
+      cancelLabel: '取消',
+      variant: 'danger',
+      onConfirm: () => void runBatchDisable(targets),
+    });
+  }
+
+  async function executeSavePolicy(
+    targetUser: User,
+    req: UpdatePolicyRequest,
+    roleChanged: boolean,
+  ) {
     setSavingPolicy(true);
     setPolicyFormError(null);
     try {
       const updated = await client.updateUserPolicy(targetUser.id, req);
+      setPendingConfirm(null);
+
+      // Self-demotion invalidates admin console privileges cleanly.
+      if (
+        targetUser.id === currentUserId &&
+        targetUser.role === 'admin' &&
+        updated.role !== 'admin'
+      ) {
+        pushToast('warn', `已将「${updated.username}」改为普通用户，正在退出管理端…`);
+        redirectToLoginCleanly();
+        return;
+      }
+
       patchCachedUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
       setEditingUser(updated);
       setPolicyDraft(userToPolicyDraft(updated));
-      setPendingConfirm(null);
-      pushToast(
-        'ok',
-        `Updated RBAC policy for "${updated.username}" (policy_version=${updated.policy_version}).`,
-      );
+
+      const message = roleChanged
+        ? getRoleChangeBannerText(updated.username, updated.role)
+        : `已保存「${updated.username}」的权限设置。`;
+      setDrawerBanner({ tone: 'ok', text: message });
+      pushToast('ok', message);
       queryCache.invalidate('users');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to update user policy.';
+      const msg = err instanceof Error ? err.message : '保存用户权限失败。';
+      setPolicyFormError(msg);
       pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
@@ -316,43 +412,86 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     }
   }
 
-  async function handleSavePolicy(event: FormEvent<HTMLFormElement>) {
+  function handleSavePolicy(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!editingUser || !policyDraft) {
       return;
     }
     setPolicyFormError(null);
 
+    const validationError = validatePolicyDraftZh(policyDraft);
+    if (validationError) {
+      setPolicyFormError(validationError);
+      return;
+    }
+
     const built = buildUserPolicyUpdateRequest(editingUser.max_parental_rating, policyDraft);
     if (!built.ok) {
       setPolicyFormError(built.error);
       return;
     }
-    const req = built.request;
 
-    if (
-      editingUser.id === currentUserId &&
-      editingUser.role === 'admin' &&
-      policyDraft.role !== 'admin'
-    ) {
-      const targetUser = editingUser;
+    const req = built.request;
+    const targetUser = editingUser;
+    const roleChanged = policyDraft.role !== targetUser.role;
+
+    if (roleChanged) {
+      if (policyDraft.role === 'admin') {
+        setPendingConfirm({
+          title: `将「${targetUser.username}」设为管理员？`,
+          description: (
+            <>
+              <strong translate="no">{targetUser.username}</strong>{' '}
+              将可以登录管理端，管理服务器、所有用户和全部设置，并可访问全部媒体库。
+            </>
+          ),
+          confirmLabel: '设为管理员',
+          cancelLabel: '取消',
+          variant: 'primary',
+          onConfirm: () => void executeSavePolicy(targetUser, req, true),
+        });
+        return;
+      }
+
+      if (targetUser.id === currentUserId) {
+        setPendingConfirm({
+          title: '将当前账户改为普通用户？',
+          description: (
+            <>
+              <p style={{ margin: '0 0 10px' }}>
+                <strong translate="no">{targetUser.username}</strong>{' '}
+                的管理端权限会立即失效；客户端登录保留，之后按普通用户的权限访问媒体库。
+              </p>
+              <div className="alert alert-warn">
+                你正在修改自己的账户。保存后会立即退出管理端，之后需要由其他管理员管理服务器。
+              </div>
+            </>
+          ),
+          confirmLabel: '改为普通用户并退出',
+          cancelLabel: '取消',
+          variant: 'danger',
+          onConfirm: () => void executeSavePolicy(targetUser, req, true),
+        });
+        return;
+      }
+
       setPendingConfirm({
-        title: 'Demote Your Own Administrator Account?',
+        title: `将「${targetUser.username}」改为普通用户？`,
         description: (
           <>
-            Changing your own account (<strong>{targetUser.username}</strong>) from{' '}
-            <code>admin</code> to <code>user</code> will immediately remove your administrator
-            privileges for subsequent <code>/admin/v1</code> requests.
+            <strong translate="no">{targetUser.username}</strong>{' '}
+            的管理端登录会立即失效；客户端登录保留，之后按普通用户的权限访问媒体库。
           </>
         ),
-        confirmLabel: 'Demote Self',
+        confirmLabel: '改为普通用户',
+        cancelLabel: '取消',
         variant: 'danger',
-        onConfirm: () => void executeSavePolicy(targetUser, req),
+        onConfirm: () => void executeSavePolicy(targetUser, req, true),
       });
       return;
     }
 
-    await executeSavePolicy(editingUser, req);
+    void executeSavePolicy(targetUser, req, false);
   }
 
   async function executeDisableUser(user: User) {
@@ -362,12 +501,17 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       patchCachedUsers((prev) => prev.map((u) => (u.id === user.id ? { ...u, disabled: true } : u)));
       if (editingUser?.id === user.id) {
         setEditingUser((prev) => (prev ? { ...prev, disabled: true } : prev));
+        setDrawerBanner({
+          tone: 'ok',
+          text: `已停用「${user.username}」，其全部有效登录已结束。`,
+        });
       }
+      setSessionsByUser((prev) => (user.id in prev ? { ...prev, [user.id]: [] } : prev));
       setPendingConfirm(null);
-      pushToast('ok', `Disabled user "${user.username}" (#${user.id}) and revoked active sessions.`);
+      pushToast('ok', `已停用用户「${user.username}」并结束其全部有效登录。`);
       queryCache.invalidate('users');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to disable user.';
+      const msg = err instanceof Error ? err.message : '停用用户失败。';
       pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
@@ -382,22 +526,105 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       patchCachedUsers((prev) => prev.map((u) => (u.id === user.id ? { ...u, disabled: false } : u)));
       if (editingUser?.id === user.id) {
         setEditingUser((prev) => (prev ? { ...prev, disabled: false } : prev));
+        setDrawerBanner({
+          tone: 'ok',
+          text: `已重新启用「${user.username}」。`,
+        });
       }
-      pushToast('ok', `Re-enabled user "${user.username}" (#${user.id}).`);
+      setPendingConfirm(null);
+      pushToast('ok', `已重新启用用户「${user.username}」。`);
       queryCache.invalidate('users');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to re-enable user.';
+      const msg = err instanceof Error ? err.message : '重新启用用户失败。';
       pushToast('err', msg);
+      setPendingConfirm(null);
     } finally {
       setTogglingUserId(null);
     }
   }
 
+  async function executeRevokeUserSession(user: User, session: UserSessionSummary) {
+    setRevokingSessionId(session.id);
+    try {
+      await client.revokeSession(session.id);
+      setPendingConfirm(null);
+      if (currentSessionId !== null && session.id === currentSessionId) {
+        pushToast('warn', '已退出当前管理端会话，正在返回登录页…');
+        redirectToLoginCleanly();
+        return;
+      }
+      setSessionsByUser((prev) => ({
+        ...prev,
+        [user.id]: (prev[user.id] ?? []).filter((s) => s.id !== session.id),
+      }));
+      const msg = `已退出「${user.username}」的设备登录（#${session.id}）。`;
+      setDrawerBanner({ tone: 'ok', text: msg });
+      pushToast('ok', msg);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '退出登录失败。';
+      pushToast('err', msg);
+      setPendingConfirm(null);
+    } finally {
+      setRevokingSessionId(null);
+    }
+  }
+
+  async function executeRevokeAllSessions(user: User, sessions: UserSessionSummary[]) {
+    setPendingConfirm(null);
+    setRevokingAllSessions(true);
+    const ordered = orderSessionsForRevokeAll(sessions, currentSessionId);
+    let revokedCount = 0;
+    let failedCount = 0;
+    let revokedCurrent = false;
+
+    try {
+      for (const session of ordered) {
+        try {
+          await client.revokeSession(session.id);
+          revokedCount += 1;
+          setSessionsByUser((prev) => ({
+            ...prev,
+            [user.id]: (prev[user.id] ?? []).filter((s) => s.id !== session.id),
+          }));
+          if (currentSessionId !== null && session.id === currentSessionId) {
+            revokedCurrent = true;
+          }
+        } catch {
+          failedCount += 1;
+        }
+      }
+
+      if (revokedCurrent) {
+        pushToast('warn', '已退出全部登录设备，正在返回登录页…');
+        redirectToLoginCleanly();
+        return;
+      }
+
+      if (failedCount > 0) {
+        const msg = `已退出 ${revokedCount} 个登录设备，另有 ${failedCount} 个未能注销。`;
+        setDrawerBanner({ tone: 'warn', text: msg });
+        pushToast('warn', msg);
+      } else {
+        const msg = `已退出「${user.username}」的全部 ${revokedCount} 个登录设备。`;
+        setDrawerBanner({ tone: 'ok', text: msg });
+        pushToast('ok', msg);
+      }
+    } finally {
+      setRevokingAllSessions(false);
+    }
+  }
+
   async function executeManualRevokeSession(sessionId: number) {
-    setRevokingSession(true);
+    setRevokingManualSession(true);
     try {
       await client.revokeSession(sessionId);
       setManualRevokeResetNonce((n) => n + 1);
+      setPendingConfirm(null);
+      if (currentSessionId !== null && sessionId === currentSessionId) {
+        pushToast('warn', '已注销当前管理端会话，正在返回登录页…');
+        redirectToLoginCleanly();
+        return;
+      }
       setSessionsByUser((prev) => {
         const next: Record<number, UserSessionSummary[]> = {};
         for (const [uid, list] of Object.entries(prev)) {
@@ -405,44 +632,105 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
         }
         return next;
       });
-      setPendingConfirm(null);
-      pushToast('ok', `Revoked session #${sessionId} and invalidated active playback tickets.`);
+      const msg = `已注销会话 #${sessionId} 并使其播放凭据立即失效。`;
+      setDrawerBanner({ tone: 'ok', text: msg });
+      pushToast('ok', msg);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to revoke session.';
+      const msg = err instanceof Error ? err.message : '注销会话失败。';
       pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
-      setRevokingSession(false);
+      setRevokingManualSession(false);
     }
+  }
+
+  async function executeResetPassword(targetUser: User, password: string) {
+    setResettingPassword(true);
+    try {
+      await client.resetUserPassword(targetUser.id, password);
+      setPendingConfirm(null);
+      if (targetUser.id === currentUserId) {
+        pushToast('warn', '已重置当前管理员密码，所有登录已失效，请使用新密码重新登录。');
+        redirectToLoginCleanly();
+        return;
+      }
+      setSessionsByUser((prev) =>
+        targetUser.id in prev ? { ...prev, [targetUser.id]: [] } : prev,
+      );
+      setPasswordResetNonce((n) => n + 1);
+      const msg = `已重置「${targetUser.username}」的密码，其全部已登录设备已强制退出。`;
+      setDrawerBanner({ tone: 'ok', text: msg });
+      pushToast('ok', msg);
+      queryCache.invalidate('users');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '重置密码失败。';
+      pushToast('err', msg);
+      setPendingConfirm(null);
+    } finally {
+      setResettingPassword(false);
+    }
+  }
+
+  function handleSubmitResetPassword(targetUser: User, password: string) {
+    if (targetUser.id === currentUserId) {
+      setPendingConfirm({
+        title: '重置当前管理员密码？',
+        description: (
+          <>
+            重置当前账户 <strong translate="no">{targetUser.username}</strong>{' '}
+            的密码会立即结束你的全部登录设备（包括当前浏览器管理端会话），之后需要使用新密码重新登录。
+          </>
+        ),
+        confirmLabel: '确认重置并退出',
+        cancelLabel: '取消',
+        variant: 'danger',
+        onConfirm: () => void executeResetPassword(targetUser, password),
+      });
+      return;
+    }
+
+    setPendingConfirm({
+      title: `重置「${targetUser.username}」的密码？`,
+      description: (
+        <>
+          重置后，<strong translate="no">{targetUser.username}</strong>{' '}
+          的所有已登录设备将被强制退出，需要使用新密码重新登录。
+        </>
+      ),
+      confirmLabel: '确认重置密码',
+      cancelLabel: '取消',
+      variant: 'danger',
+      onConfirm: () => void executeResetPassword(targetUser, password),
+    });
   }
 
   const confirmBusy =
     togglingUserId !== null ||
     revokingSessionId !== null ||
-    revokingSession ||
+    revokingManualSession ||
     savingPolicy ||
     resettingPassword;
 
   const filtersActive = hasActiveUserFilters(searchInput, roleFilter, statusFilter);
+  const activeSegment = filtersToSegment(roleFilter, statusFilter);
+  const editingSessions = editingUser ? (sessionsByUser[editingUser.id] ?? []) : [];
+  const editingSessionsLoaded = Boolean(editingUser && editingUser.id in sessionsByUser);
 
   return (
     <section className="page">
       <header className="page-header">
         <div>
-          <h1 className="page-title">Users, RBAC Policies &amp; Sessions</h1>
-          <p className="page-subtitle">
-            Manage user accounts, RBAC playback policies, password resets, and active session
-            revocations.
-          </p>
+          <h1 className="page-title">用户</h1>
+          <p className="page-subtitle">管理账户、访问权限与登录设备。</p>
         </div>
         <div className="page-actions">
           <button
             type="button"
             className="btn btn-primary"
-            aria-expanded={createPanelOpen}
-            onClick={handleToggleCreatePanel}
+            onClick={() => setCreateModalOpen(true)}
           >
-            {createPanelOpen ? 'Close Form' : '+ New User'}
+            <AdminIcon name="plus" size={15} />
+            添加用户
           </button>
           <button
             type="button"
@@ -450,7 +738,8 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
             onClick={() => void handleRefreshAll()}
             disabled={loading}
           >
-            {loading ? 'Refreshing...' : 'Refresh'}
+            <AdminIcon name="refresh" size={15} />
+            {loading ? '刷新中…' : '刷新'}
           </button>
         </div>
       </header>
@@ -461,143 +750,193 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
         </div>
       )}
 
-      {createPanelOpen && (
-        <UserCreatePanel
-          client={client}
-          libraries={libraries}
-          librariesError={librariesError}
-          focusNonce={createFocusNonce}
-          onUserCreated={(created) => {
-            setCreatePanelOpen(false);
-            pushToast('ok', `Created user "${created.username}" (ID #${created.id}).`);
-            queryCache.invalidate('users');
-          }}
-          onError={(msg) => pushToast('err', msg)}
-          onClose={() => setCreatePanelOpen(false)}
-        />
-      )}
-
       <UsersTablePanel
         users={users}
         libraries={libraries}
         currentUserId={currentUserId}
         loading={loading}
         searchInput={searchInput}
-        roleFilter={roleFilter}
-        statusFilter={statusFilter}
+        activeSegment={activeSegment}
         pageSize={pageSize}
         pageIndex={pagination.pageIndex}
         hasMore={hasMore}
         hasFilters={filtersActive}
         editingUserId={editingUser?.id ?? null}
-        resetPasswordUserId={resetPasswordUser?.id ?? null}
-        expandedSessionsUserId={expandedSessionsUserId}
-        sessionsByUser={sessionsByUser}
-        loadingSessionsUserId={loadingSessionsUserId}
-        revokingSessionId={revokingSessionId}
-        togglingUserId={togglingUserId}
+        selectedUserIds={selectedUserIds}
+        batchBusy={Boolean(batchDisableState?.running)}
         onSearchInputChange={setSearchInput}
-        onRoleFilterChange={handleRoleFilterChange}
-        onStatusFilterChange={handleStatusFilterChange}
+        onSegmentChange={handleSegmentChange}
         onPageSizeChange={handlePageSizeChange}
         onClearFilters={handleClearFilters}
         onFirstPage={() => {
           setPagination(initialUsersPaginationState());
-          setExpandedSessionsUserId(null);
+          setSelectedUserIds([]);
         }}
         onPrevPage={() => {
           setPagination((prev) => retreatUsersPage(prev));
-          setExpandedSessionsUserId(null);
+          setSelectedUserIds([]);
         }}
         onNextPage={() => {
           if (!hasMore || !nextCursor) {
             return;
           }
           setPagination((prev) => advanceUsersPage(prev, nextCursor));
-          setExpandedSessionsUserId(null);
+          setSelectedUserIds([]);
         }}
-        onStartEditPolicy={startEditPolicy}
-        onStartResetPassword={startResetPassword}
-        onToggleSessionsPanel={toggleSessionsPanel}
-        onRefreshUserSessions={(uid) => void loadUserSessions(uid)}
-        onRequestRevokeUserSession={(userId, username, sessionId) =>
-          setPendingConfirm({
-            title: `Revoke Session #${sessionId}?`,
-            description: (
-              <>
-                Revoking session <code>#{sessionId}</code> for <strong>{username}</strong> signs out
-                that client and invalidates its active playback tickets immediately.
-              </>
-            ),
-            confirmLabel: 'Revoke Session',
-            variant: 'danger',
-            onConfirm: () => void executeRevokeUserSession(userId, sessionId),
-          })
-        }
-        onEnableUser={(user) => void handleEnableUser(user)}
+        onToggleSelectUser={handleToggleSelectUser}
+        onToggleSelectAllVisible={handleToggleSelectAllVisible}
+        onClearSelection={() => setSelectedUserIds([])}
+        onRequestBatchDisable={handleRequestBatchDisable}
+        onOpenUserDetail={handleOpenUserDetail}
+      />
+
+      <p className="users-footnote">
+        点击任意用户行可打开右侧详情抽屉，调整角色、媒体库访问权限、查看登录设备或重置密码。客户端登录 30 天后、管理端登录 24 小时后自动失效。
+      </p>
+
+      <UserCreatePanel
+        open={createModalOpen}
+        client={client}
+        libraries={libraries}
+        librariesError={librariesError}
+        onUserCreated={(created) => {
+          setCreateModalOpen(false);
+          pushToast(
+            'ok',
+            created.role === 'admin'
+              ? `已添加管理员「${created.username}」。`
+              : `已添加用户「${created.username}」。`,
+          );
+          queryCache.invalidate('users');
+        }}
+        onError={(msg) => pushToast('err', msg)}
+        onClose={() => setCreateModalOpen(false)}
+      />
+
+      <UserDetailDrawer
+        user={editingUser}
+        currentUserId={currentUserId}
+        currentSessionId={currentSessionId}
+        activeTab={drawerTab}
+        onTabChange={handleDrawerTabChange}
+        onClose={handleCloseDrawer}
+        banner={drawerBanner}
+        onDismissBanner={() => setDrawerBanner(null)}
+        draft={policyDraft}
+        setDraft={setPolicyDraft}
+        libraries={libraries}
+        librariesError={librariesError}
+        policyFormError={policyFormError}
+        savingPolicy={savingPolicy}
+        onSubmitPolicy={handleSavePolicy}
+        onDiscardPolicy={() => {
+          if (editingUser) {
+            setPolicyDraft(userToPolicyDraft(editingUser));
+            setPolicyFormError(null);
+          }
+        }}
+        togglingStatus={Boolean(editingUser && togglingUserId === editingUser.id)}
         onRequestDisableUser={(user) =>
           setPendingConfirm({
-            title: `Disable User "${user.username}"?`,
+            title: `停用账户「${user.username}」？`,
             description: (
               <>
-                Disabling <strong>{user.username}</strong> (<code>#{user.id}</code>) immediately
-                invalidates all active sessions and revokes all active playback tickets.
+                停用 <strong translate="no">{user.username}</strong>{' '}
+                将立即结束其全部有效登录并禁止再次登录。账户信息与观看记录会保留，后续可随时重新启用。
               </>
             ),
-            confirmLabel: 'Disable User',
+            confirmLabel: '确认停用',
+            cancelLabel: '取消',
             variant: 'danger',
             onConfirm: () => void executeDisableUser(user),
           })
         }
-      />
-
-      {resetPasswordUser && (
-        <UserResetPasswordPanel
-          user={resetPasswordUser}
-          isCurrentUser={resetPasswordUser.id === currentUserId}
-          resetting={resettingPassword}
-          focusNonce={resetPanelFocusNonce}
-          onSubmitPassword={handleSubmitResetPassword}
-          onClose={() => setResetPasswordUser(null)}
-        />
-      )}
-
-      {editingUser && policyDraft && (
-        <UserEditPolicyPanel
-          user={editingUser}
-          draft={policyDraft}
-          setDraft={setPolicyDraft}
-          libraries={libraries}
-          librariesError={librariesError}
-          formError={policyFormError}
-          saving={savingPolicy}
-          focusNonce={editPanelFocusNonce}
-          onSubmit={handleSavePolicy}
-          onClose={() => {
-            setEditingUser(null);
-            setPolicyDraft(null);
-            setPolicyFormError(null);
-          }}
-        />
-      )}
-
-      <UserManualRevokePanel
-        revoking={revokingSession}
-        resetNonce={manualRevokeResetNonce}
-        onRequestRevoke={(sessionId) =>
+        onRequestEnableUser={(user) =>
           setPendingConfirm({
-            title: `Revoke Session #${sessionId}?`,
+            title: `重新启用账户「${user.username}」？`,
             description: (
               <>
-                Revoking session <code>#{sessionId}</code> signs out the associated client and
-                invalidates its active playback tickets.
+                重新启用后，<strong translate="no">{user.username}</strong>{' '}
+                将恢复正常登录与媒体访问权限。
               </>
             ),
-            confirmLabel: 'Revoke Session',
+            confirmLabel: '确认启用',
+            cancelLabel: '取消',
+            variant: 'primary',
+            onConfirm: () => void handleEnableUser(user),
+          })
+        }
+        sessions={editingSessions}
+        sessionsLoaded={editingSessionsLoaded}
+        loadingSessions={Boolean(editingUser && loadingSessionsUserId === editingUser.id)}
+        revokingSessionId={revokingSessionId}
+        revokingAllSessions={revokingAllSessions}
+        manualRevokeBusy={revokingManualSession}
+        manualRevokeResetNonce={manualRevokeResetNonce}
+        onRefreshSessions={(uid) => void loadUserSessions(uid)}
+        onRequestRevokeSession={(user, session) => {
+          const isCurrent = currentSessionId !== null && session.id === currentSessionId;
+          setPendingConfirm({
+            title: isCurrent ? '退出当前登录设备？' : `退出会话 #${session.id}？`,
+            description: (
+              <>
+                退出 <strong translate="no">{user.username}</strong> 在{' '}
+                <strong>{session.client_name || '该设备'}</strong>{' '}
+                的登录后，该设备需重新输入密码，正在进行的播放会随之中断。
+                {isCurrent && ' 这是你当前正在使用的管理端登录，退出后需要重新登录。'}
+              </>
+            ),
+            confirmLabel: isCurrent ? '退出并返回登录' : '确认退出',
+            cancelLabel: '取消',
+            variant: 'danger',
+            onConfirm: () => void executeRevokeUserSession(user, session),
+          });
+        }}
+        onRequestRevokeAllSessions={(user, userSessions) => {
+          const includesCurrent =
+            currentSessionId !== null && userSessions.some((s) => s.id === currentSessionId);
+          setPendingConfirm({
+            title: `退出「${user.username}」的全部登录？`,
+            description: (
+              <>
+                将依次注销 <strong translate="no">{user.username}</strong> 的全部{' '}
+                <strong>{userSessions.length}</strong> 个有效登录设备，正在进行的播放会随之中断。
+                {includesCurrent &&
+                  ' 其中包含你当前正在使用的管理端登录，完成后需要重新登录。'}
+              </>
+            ),
+            confirmLabel: '退出全部登录',
+            cancelLabel: '取消',
+            variant: 'danger',
+            onConfirm: () => void executeRevokeAllSessions(user, userSessions),
+          });
+        }}
+        onRequestManualRevoke={(sessionId) =>
+          setPendingConfirm({
+            title: `注销会话 #${sessionId}？`,
+            description: (
+              <>
+                注销会话 <code className="mono">#{sessionId}</code>{' '}
+                将使对应客户端立即退出，并终止其正在进行的播放凭据。
+              </>
+            ),
+            confirmLabel: '确认注销',
+            cancelLabel: '取消',
             variant: 'danger',
             onConfirm: () => void executeManualRevokeSession(sessionId),
           })
         }
+        resettingPassword={resettingPassword}
+        passwordResetNonce={passwordResetNonce}
+        onSubmitResetPassword={handleSubmitResetPassword}
+      />
+
+      <BatchDisableProgressModal
+        state={batchDisableState}
+        onStop={() => {
+          batchStopRef.current = true;
+        }}
+        onClose={() => setBatchDisableState(null)}
       />
 
       <ConfirmDialog
@@ -605,6 +944,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
         title={pendingConfirm?.title ?? ''}
         description={pendingConfirm?.description ?? null}
         confirmLabel={pendingConfirm?.confirmLabel}
+        cancelLabel={pendingConfirm?.cancelLabel ?? '取消'}
         variant={pendingConfirm?.variant ?? 'danger'}
         busy={confirmBusy}
         onConfirm={() => pendingConfirm?.onConfirm()}

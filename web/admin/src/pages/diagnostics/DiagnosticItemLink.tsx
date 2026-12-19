@@ -17,9 +17,9 @@ export function DiagnosticItemLink({ itemId, title, onOpenMetadata }: Diagnostic
           onOpenMetadata(itemId);
         }}
       >
-        {title || `Item #${itemId}`}
+        {title || `条目 #${itemId}`}
       </a>
     );
   }
-  return <span className="muted-mono">{title || 'Unlinked asset'}</span>;
+  return <span className="muted-mono">{title || '未关联条目的文件'}</span>;
 }

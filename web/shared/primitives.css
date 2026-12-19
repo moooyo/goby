@@ -25,7 +25,7 @@
 
 .btn:hover:not(:disabled) {
   background: var(--s3);
-  border-color: rgba(243, 242, 240, 0.24);
+  border-color: var(--line2);
 }
 
 .btn:disabled {
@@ -42,8 +42,9 @@
 
 .btn-primary:hover:not(:disabled),
 .btn--primary:hover:not(:disabled) {
-  background: #ecc37e;
+  background: var(--acc);
   border-color: transparent;
+  filter: brightness(1.07);
 }
 
 .btn-ghost,
@@ -177,7 +178,7 @@
   position: fixed;
   inset: 0;
   z-index: 1000;
-  background: rgba(0, 0, 0, 0.62);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -194,7 +195,7 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
+  box-shadow: var(--shadow);
 }
 
 .modal-card.is-danger {
@@ -233,7 +234,7 @@
   border-radius: 10px;
   background: var(--s2);
   border: 1px solid var(--line2);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow);
   font-size: 13px;
 }
 
@@ -261,7 +262,7 @@
   background: var(--s1);
   color: var(--ink);
   font-size: 13px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow);
 }
 
 .toast-ok {

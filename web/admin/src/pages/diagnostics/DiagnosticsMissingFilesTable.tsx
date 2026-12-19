@@ -17,14 +17,14 @@ export function DiagnosticsMissingFilesTable({
   onRequestRescan,
 }: DiagnosticsMissingFilesTableProps) {
   return (
-    <table className="data-table">
+    <table className="data-table table--cards-mobile diag-table">
       <thead>
         <tr>
-          <th>Item</th>
-          <th>Library</th>
-          <th>Missing Path</th>
-          <th>Last Seen</th>
-          <th>Actions</th>
+          <th>条目</th>
+          <th>媒体库</th>
+          <th>缺失路径</th>
+          <th>最后发现</th>
+          <th>操作</th>
         </tr>
       </thead>
       <tbody>
@@ -34,7 +34,7 @@ export function DiagnosticsMissingFilesTable({
           const isRootLevel = parentDirPrefix(entry.rel_path ?? '') === '';
           return (
             <tr key={rowKey}>
-              <td>
+              <td data-label="条目">
                 <div className="diag-title-cell">
                   <DiagnosticItemLink
                     itemId={entry.item_id}
@@ -42,16 +42,20 @@ export function DiagnosticsMissingFilesTable({
                     onOpenMetadata={onOpenMetadata}
                   />
                   {entry.asset_id ? (
-                    <span className="muted-mono">asset #{entry.asset_id}</span>
+                    <span className="muted-mono">资源 #{entry.asset_id}</span>
                   ) : null}
                 </div>
               </td>
-              <td>
+              <td data-label="媒体库">
                 <span className="badge badge-acc">{entry.library_name}</span>
               </td>
-              <td className="mono diag-path-cell">{entry.rel_path || '—'}</td>
-              <td className="muted-mono">{formatLastSeen(entry.updated_at)}</td>
-              <td>
+              <td className="mono diag-path-cell" data-label="缺失路径">
+                <span className="diag-path-text">{entry.rel_path || '—'}</span>
+              </td>
+              <td className="muted-mono" data-label="最后发现">
+                {formatLastSeen(entry.updated_at)}
+              </td>
+              <td data-label="操作">
                 <div className="action-row">
                   <button
                     type="button"
@@ -59,11 +63,7 @@ export function DiagnosticsMissingFilesTable({
                     disabled={rescanBusy}
                     onClick={() => onRequestRescan(entry)}
                   >
-                    {rescanBusy
-                      ? 'Scanning...'
-                      : isRootLevel
-                        ? 'Rescan Library'
-                        : 'Rescan Folder'}
+                    {rescanBusy ? '扫描中…' : isRootLevel ? '重扫媒体库' : '重扫目录'}
                   </button>
                   {entry.item_id && entry.item_id > 0 ? (
                     <button
@@ -71,7 +71,7 @@ export function DiagnosticsMissingFilesTable({
                       className="btn btn-ghost btn-sm"
                       onClick={() => onOpenMetadata(entry.item_id!)}
                     >
-                      Metadata
+                      查看元数据
                     </button>
                   ) : null}
                 </div>

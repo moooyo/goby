@@ -1,4 +1,18 @@
 /* Media Health & Diagnostics Page */
+.diag-header-copy {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.diag-header-actions {
+  flex-shrink: 0;
+  align-self: center;
+}
+
+.diag-header-actions .badge {
+  gap: 5px;
+}
+
 .diag-filters-bar {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
@@ -28,9 +42,9 @@
   align-items: flex-start;
   gap: 6px;
   padding: 12px 14px;
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid var(--line2);
-  background: var(--s2);
+  background: var(--s1);
   color: var(--ink);
   text-align: left;
   cursor: pointer;
@@ -59,10 +73,8 @@
 }
 
 .diag-tab-label {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
   color: var(--ink2);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -72,6 +84,7 @@
 
 .diag-tab-count {
   font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
   font-size: 22px;
   font-weight: 700;
   line-height: 1.1;
@@ -97,7 +110,7 @@
 .diag-batch-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -109,14 +122,37 @@
 }
 
 .diag-title-main {
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .diag-path-cell {
-  max-width: 340px;
-  word-break: break-word;
+  min-width: 220px;
+  max-width: 380px;
   overflow-wrap: anywhere;
+  word-break: normal;
   font-size: 12px;
+}
+
+.diag-path-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.diag-path-text {
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.diag-error-preview-btn {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  overflow-wrap: anywhere;
 }
 
 /* Clickable Diagnostic Filter Chips */
@@ -134,11 +170,6 @@
 .chip-filter.is-active {
   border-color: var(--acc);
   box-shadow: 0 0 0 2px var(--acc-soft);
-}
-
-.diag-path-text {
-  word-break: break-word;
-  overflow-wrap: anywhere;
 }
 
 .diag-empty-healthy {
@@ -167,8 +198,8 @@
   flex-direction: column;
   gap: 12px;
   padding: 14px;
-  border-radius: 10px;
-  background: var(--s2);
+  border-radius: 12px;
+  background: var(--s1);
   border: 1px solid var(--line2);
   min-width: 0;
 }
@@ -184,7 +215,6 @@
 .diag-match-key {
   font-size: 12px;
   color: var(--ink);
-  word-break: break-word;
   overflow-wrap: anywhere;
 }
 
@@ -200,8 +230,8 @@
   justify-content: space-between;
   gap: 12px;
   padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--s1);
+  border-radius: 10px;
+  background: var(--s2);
   border: 1px solid var(--line);
   min-width: 0;
 }
@@ -256,4 +286,53 @@
   flex-wrap: wrap;
   padding-top: 8px;
   border-top: 1px solid var(--line);
+}
+
+@media (max-width: 639px) {
+  .diag-header-actions {
+    align-self: stretch;
+    justify-content: space-between;
+  }
+
+  .diag-path-cell {
+    min-width: 0;
+    max-width: none;
+  }
+
+  .diag-table td {
+    align-items: flex-start;
+  }
+
+  .diag-table .diag-title-cell,
+  .diag-table .diag-path-wrap {
+    align-items: flex-end;
+    text-align: right;
+  }
+
+  .diag-table .diag-path-text {
+    text-align: right;
+  }
+
+  .diag-table .tag-row,
+  .diag-table .action-row {
+    justify-content: flex-end;
+  }
+
+  .diag-table .diag-error-preview-btn {
+    text-align: right;
+  }
+
+  .diag-table tr.diag-subpanel-row {
+    padding: 8px;
+  }
+
+  .diag-table td.diag-subpanel-cell {
+    display: block;
+    padding: 0;
+    text-align: left;
+  }
+
+  .diag-table td.diag-subpanel-cell::before {
+    content: none;
+  }
 }

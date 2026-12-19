@@ -8,7 +8,7 @@
 }
 
 .compact-select {
-  padding: 5px 9px;
+  padding: 5px 30px 5px 9px;
   border-radius: 8px;
   border: 1px solid var(--line2);
   background: var(--s2);
@@ -23,12 +23,284 @@
   border-color: var(--acc);
 }
 
+/* Libraries Table Identity & Cells */
+.lib-ident {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.lib-kind-tile {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--s1);
+  color: var(--ink2);
+}
+
+.lib-ident-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lib-ident-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lib-name {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lib-ident-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.lib-ident-meta .badge {
+  margin-left: 0;
+}
+
+.lib-path-code {
+  display: inline-block;
+  max-width: 300px;
+  font-size: 12px;
+  color: var(--ink2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.lib-cell-count {
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.lib-status-stack {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.lib-status-stack .badge {
+  margin-left: 0;
+}
+
+.lib-row-actions {
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+.lib-table th:last-child,
+.lib-table td.lib-cell-actions {
+  text-align: right;
+}
+
+.lib-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.lib-empty-state p {
+  margin: 0;
+}
+
+.lib-panel-note {
+  margin: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--ink3);
+  line-height: 1.6;
+}
+
+/* Sheet Drawer Forms & Info Cards */
+.lib-sheet-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.lib-sheet-form {
+  gap: 16px;
+}
+
+.lib-sheet-subtitle {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lib-sheet-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--s2);
+}
+
+.lib-sheet-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.lib-check-block {
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.lib-check-block input[type='checkbox'] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.lib-check-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lib-check-copy strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.lib-check-copy small {
+  font-size: 12px;
+  color: var(--ink3);
+  line-height: 1.5;
+}
+
+.lib-meta-dl {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lib-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+}
+
+.lib-meta-row dt {
+  color: var(--ink3);
+  flex-shrink: 0;
+}
+
+.lib-meta-row dd {
+  margin: 0;
+  color: var(--ink);
+  text-align: right;
+  min-width: 0;
+}
+
+.lib-meta-path {
+  word-break: break-all;
+  font-size: 12px;
+}
+
+/* Delete Confirm Copy */
+.lib-delete-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lib-delete-confirm p {
+  margin: 0;
+  line-height: 1.6;
+}
+
+/* Webhooks & Scan History Stack */
+.lib-webhooks-grid,
+.lib-webhook-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.lib-webhook-guide-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lib-webhook-guide-actions {
+  justify-content: space-between;
+}
+
+/* Background Jobs Table */
+.jobs-kind-label {
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.jobs-context-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.jobs-resource-key {
+  font-size: 12px;
+  color: var(--ink2);
+  word-break: break-all;
+}
+
+.jobs-payload-tags {
+  gap: 4px;
+}
+
+.jobs-payload-tags .badge {
+  margin-left: 0;
+}
+
+.jobs-diag-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
 .job-error-preview {
-  margin-top: 4px;
   font-size: 11px;
   font-family: var(--mono);
   color: var(--err);
   word-break: break-word;
+  line-height: 1.45;
 }
 
 .job-error-box {
@@ -48,4 +320,76 @@
   gap: 10px;
   color: var(--err);
   font-size: 12px;
+}
+
+/* Mobile Stacked Cards (<= 639px) */
+@media (max-width: 639px) {
+  .lib-table .lib-cell-ident {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    text-align: left;
+  }
+
+  .lib-table .lib-cell-ident::before {
+    display: none;
+  }
+
+  .lib-path-code {
+    max-width: none;
+    white-space: normal;
+    word-break: break-all;
+    text-align: right;
+  }
+
+  .lib-table .lib-cell-actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    text-align: left;
+    padding-top: 10px;
+  }
+
+  .lib-table .lib-cell-actions::before {
+    display: none;
+  }
+
+  .lib-row-actions {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
+  .lib-status-stack {
+    justify-content: flex-end;
+  }
+
+  .jobs-table .jobs-cell-context,
+  .jobs-table .jobs-cell-diag {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    text-align: left;
+  }
+
+  .jobs-diag-body {
+    align-items: flex-start;
+  }
+
+  .jobs-table tr.jobs-error-row {
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  .jobs-table tr.jobs-error-row td {
+    display: block;
+    padding: 0;
+    text-align: left;
+    border-bottom: 0;
+  }
+
+  .jobs-table tr.jobs-error-row td::before {
+    display: none;
+  }
 }

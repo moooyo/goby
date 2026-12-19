@@ -19,6 +19,8 @@
   --ok-soft: rgba(142, 211, 176, .1);
   --warn-soft: rgba(232, 207, 118, .1);
   --err-soft: rgba(227, 142, 130, .1);
+  --scrim: rgba(0, 0, 0, 0.56);
+  --shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
   --sans: system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI', sans-serif;
   --serif: 'Songti SC', 'Noto Serif CJK SC', 'Source Han Serif SC', 'STSong', Georgia, serif;
   --mono: 'IBM Plex Mono', 'Cascadia Code', Consolas, monospace;
@@ -49,4 +51,6 @@
   --ok-soft: rgba(41, 117, 79, .09);
   --warn-soft: rgba(133, 104, 14, .09);
   --err-soft: rgba(178, 73, 60, .09);
+  --scrim: rgba(16, 15, 13, 0.36);
+  --shadow: 0 18px 48px rgba(16, 15, 13, 0.14);
 }

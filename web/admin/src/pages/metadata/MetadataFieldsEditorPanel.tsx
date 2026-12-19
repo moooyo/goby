@@ -7,8 +7,17 @@ import type {
   CanonicalMetadata,
   MetadataDocument,
 } from '../../api/adminClient';
+import { AdminIcon } from '../../components/AdminIcons';
 import { parseExternalIdsStrict } from '../../lib/adminHelpers';
-import { csvToList, formatExternalIds, ITEM_KINDS, listToCsv } from './metadataHelpers';
+import {
+  csvToList,
+  formatExternalIds,
+  formatExternalIdsError,
+  formatItemKind,
+  formatMetadataFieldLabel,
+  ITEM_KINDS,
+  listToCsv,
+} from './metadataHelpers';
 
 export interface MetadataFieldsEditorPanelProps {
   client: AdminClient;
@@ -19,6 +28,56 @@ export interface MetadataFieldsEditorPanelProps {
   onError: (message: string | null, toast?: boolean) => void;
 }
 
+interface MetadataFormSnapshot {
+  kind: CanonicalKind;
+  title: string;
+  sortTitle: string;
+  originalTitle: string;
+  tagline: string;
+  overview: string;
+  releaseYear: string;
+  premiereDate: string;
+  parentalRating: string;
+  communityRating: string;
+  genresCsv: string;
+  tagsCsv: string;
+  studiosCsv: string;
+  externalIdsText: string;
+  lockedFields: string[];
+}
+
+function buildSnapshotFromDoc(doc: MetadataDocument): MetadataFormSnapshot {
+  const meta = doc.metadata;
+  return {
+    kind: (meta.kind as CanonicalKind) || 'movie',
+    title: meta.title ?? '',
+    sortTitle: meta.sort_title ?? '',
+    originalTitle: meta.original_title ?? '',
+    tagline: meta.tagline ?? '',
+    overview: meta.overview ?? '',
+    releaseYear: meta.release_year ? String(meta.release_year) : '',
+    premiereDate: meta.premiere_date ?? '',
+    parentalRating: meta.parental_rating ?? '',
+    communityRating:
+      meta.community_rating !== undefined && meta.community_rating !== 0
+        ? String(meta.community_rating)
+        : '',
+    genresCsv: listToCsv(meta.genres),
+    tagsCsv: listToCsv(meta.tags),
+    studiosCsv: listToCsv(meta.studios),
+    externalIdsText: formatExternalIds(meta.external_ids),
+    lockedFields: [...(doc.locked_fields ?? [])],
+  };
+}
+
+function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  const setB = new Set(b);
+  return a.every((item) => setB.has(item));
+}
+
 export function MetadataFieldsEditorPanel({
   client,
   loadedDoc,
@@ -27,54 +86,117 @@ export function MetadataFieldsEditorPanel({
   onUnlockFields,
   onError,
 }: MetadataFieldsEditorPanelProps) {
-  const [kind, setKind] = useState<CanonicalKind>('movie');
-  const [title, setTitle] = useState('');
-  const [sortTitle, setSortTitle] = useState('');
-  const [originalTitle, setOriginalTitle] = useState('');
-  const [tagline, setTagline] = useState('');
-  const [overview, setOverview] = useState('');
-  const [releaseYear, setReleaseYear] = useState('');
-  const [premiereDate, setPremiereDate] = useState('');
-  const [parentalRating, setParentalRating] = useState('');
-  const [communityRating, setCommunityRating] = useState('');
-  const [genresCsv, setGenresCsv] = useState('');
-  const [tagsCsv, setTagsCsv] = useState('');
-  const [studiosCsv, setStudiosCsv] = useState('');
-  const [externalIdsText, setExternalIdsText] = useState('');
-  const [lockedFields, setLockedFields] = useState<string[]>([]);
+  const initialSnapshot = useMemo(() => buildSnapshotFromDoc(loadedDoc), [loadedDoc]);
+
+  const [kind, setKind] = useState<CanonicalKind>(initialSnapshot.kind);
+  const [title, setTitle] = useState(initialSnapshot.title);
+  const [sortTitle, setSortTitle] = useState(initialSnapshot.sortTitle);
+  const [originalTitle, setOriginalTitle] = useState(initialSnapshot.originalTitle);
+  const [tagline, setTagline] = useState(initialSnapshot.tagline);
+  const [overview, setOverview] = useState(initialSnapshot.overview);
+  const [releaseYear, setReleaseYear] = useState(initialSnapshot.releaseYear);
+  const [premiereDate, setPremiereDate] = useState(initialSnapshot.premiereDate);
+  const [parentalRating, setParentalRating] = useState(initialSnapshot.parentalRating);
+  const [communityRating, setCommunityRating] = useState(initialSnapshot.communityRating);
+  const [genresCsv, setGenresCsv] = useState(initialSnapshot.genresCsv);
+  const [tagsCsv, setTagsCsv] = useState(initialSnapshot.tagsCsv);
+  const [studiosCsv, setStudiosCsv] = useState(initialSnapshot.studiosCsv);
+  const [externalIdsText, setExternalIdsText] = useState(initialSnapshot.externalIdsText);
+  const [lockedFields, setLockedFields] = useState<string[]>(initialSnapshot.lockedFields);
   const [saving, setSaving] = useState(false);
 
+  function applySnapshot(snapshot: MetadataFormSnapshot) {
+    setKind(snapshot.kind);
+    setTitle(snapshot.title);
+    setSortTitle(snapshot.sortTitle);
+    setOriginalTitle(snapshot.originalTitle);
+    setTagline(snapshot.tagline);
+    setOverview(snapshot.overview);
+    setReleaseYear(snapshot.releaseYear);
+    setPremiereDate(snapshot.premiereDate);
+    setParentalRating(snapshot.parentalRating);
+    setCommunityRating(snapshot.communityRating);
+    setGenresCsv(snapshot.genresCsv);
+    setTagsCsv(snapshot.tagsCsv);
+    setStudiosCsv(snapshot.studiosCsv);
+    setExternalIdsText(snapshot.externalIdsText);
+    setLockedFields([...snapshot.lockedFields]);
+  }
+
   useEffect(() => {
-    const meta = loadedDoc.metadata;
-    setKind((meta.kind as CanonicalKind) || 'movie');
-    setTitle(meta.title ?? '');
-    setSortTitle(meta.sort_title ?? '');
-    setOriginalTitle(meta.original_title ?? '');
-    setTagline(meta.tagline ?? '');
-    setOverview(meta.overview ?? '');
-    setReleaseYear(meta.release_year ? String(meta.release_year) : '');
-    setPremiereDate(meta.premiere_date ?? '');
-    setParentalRating(meta.parental_rating ?? '');
-    setCommunityRating(
-      meta.community_rating !== undefined && meta.community_rating !== 0
-        ? String(meta.community_rating)
-        : '',
-    );
-    setGenresCsv(listToCsv(meta.genres));
-    setTagsCsv(listToCsv(meta.tags));
-    setStudiosCsv(listToCsv(meta.studios));
-    setExternalIdsText(formatExternalIds(meta.external_ids));
-    setLockedFields(loadedDoc.locked_fields ?? []);
-  }, [loadedDoc]);
+    applySnapshot(initialSnapshot);
+  }, [initialSnapshot]);
 
   const externalIdsValidation = useMemo(
     () => parseExternalIdsStrict(externalIdsText),
     [externalIdsText],
   );
 
+  const isDirty = useMemo(
+    () =>
+      kind !== initialSnapshot.kind ||
+      title !== initialSnapshot.title ||
+      sortTitle !== initialSnapshot.sortTitle ||
+      originalTitle !== initialSnapshot.originalTitle ||
+      tagline !== initialSnapshot.tagline ||
+      overview !== initialSnapshot.overview ||
+      releaseYear !== initialSnapshot.releaseYear ||
+      premiereDate !== initialSnapshot.premiereDate ||
+      parentalRating !== initialSnapshot.parentalRating ||
+      communityRating !== initialSnapshot.communityRating ||
+      genresCsv !== initialSnapshot.genresCsv ||
+      tagsCsv !== initialSnapshot.tagsCsv ||
+      studiosCsv !== initialSnapshot.studiosCsv ||
+      externalIdsText !== initialSnapshot.externalIdsText ||
+      !sameStringSet(lockedFields, initialSnapshot.lockedFields),
+    [
+      kind,
+      title,
+      sortTitle,
+      originalTitle,
+      tagline,
+      overview,
+      releaseYear,
+      premiereDate,
+      parentalRating,
+      communityRating,
+      genresCsv,
+      tagsCsv,
+      studiosCsv,
+      externalIdsText,
+      lockedFields,
+      initialSnapshot,
+    ],
+  );
+
   function toggleLock(field: string) {
     setLockedFields((prev) =>
       prev.includes(field) ? prev.filter((f) => f !== field) : [...prev, field],
+    );
+  }
+
+  function handleDiscard() {
+    applySnapshot(initialSnapshot);
+    onError(null);
+  }
+
+  function renderFieldHeader(htmlFor: string, label: string, lockKey?: string) {
+    const isLocked = lockKey ? lockedFields.includes(lockKey) : false;
+    return (
+      <div className="field-label-row">
+        <label htmlFor={htmlFor}>{label}</label>
+        {lockKey && (
+          <button
+            type="button"
+            className={`field-lock-pill${isLocked ? ' is-locked' : ''}`}
+            aria-pressed={isLocked}
+            title={isLocked ? '已锁定（刮削时保持不变）' : '点击锁定此字段'}
+            onClick={() => toggleLock(lockKey)}
+          >
+            {isLocked ? '已锁定' : '自动'}
+          </button>
+        )}
+      </div>
     );
   }
 
@@ -84,18 +206,18 @@ export function MetadataFieldsEditorPanel({
 
     const parsedYear = releaseYear.trim() ? Number.parseInt(releaseYear.trim(), 10) : undefined;
     if (parsedYear !== undefined && (!Number.isFinite(parsedYear) || parsedYear < 0)) {
-      onError('Release year must be a valid non-negative integer.');
+      onError('年份必须为有效的非负整数。');
       return;
     }
     const parsedRating = communityRating.trim()
       ? Number.parseFloat(communityRating.trim())
       : undefined;
     if (parsedRating !== undefined && !Number.isFinite(parsedRating)) {
-      onError('Community rating must be a valid number.');
+      onError('社区评分必须为有效数字。');
       return;
     }
     if (externalIdsValidation.errors.length > 0) {
-      onError(`Invalid External IDs: ${externalIdsValidation.errors[0]}`);
+      onError(`外部编号格式无效：${formatExternalIdsError(externalIdsValidation.errors[0])}`);
       return;
     }
 
@@ -129,10 +251,10 @@ export function MetadataFieldsEditorPanel({
       });
       onMetadataUpdated(
         updated,
-        `Saved goby.meta.v1 metadata for item #${updated.item_id} (${updated.locked_fields.length} locked fields).`,
+        `已保存条目 #${updated.item_id} 的元数据（${updated.locked_fields.length} 项字段已锁定）。`,
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to save item metadata.';
+      const msg = err instanceof Error ? err.message : '保存元数据失败。';
       onError(msg, true);
     } finally {
       setSaving(false);
@@ -143,33 +265,35 @@ export function MetadataFieldsEditorPanel({
     <div className="panel">
       <div className="panel-header">
         <div>
-          <h2 className="panel-title">Canonical Fields &amp; Lock Controls</h2>
+          <h2 className="panel-title">元数据字段与锁定设置</h2>
           <p className="panel-subtitle">
-            Editing item <code>#{loadedDoc.item_id}</code>. Locked fields are preserved verbatim whenever sidecars or external codecs are imported.
+            正在编辑条目 <code>#{loadedDoc.item_id}</code>。已锁定的字段在后续刮削或导入 NFO 时将保持不变。
           </p>
         </div>
       </div>
 
       <form className="form-grid" onSubmit={handleSaveMetadata}>
         <div className="field">
-          <label htmlFor="meta-kind">Kind</label>
+          <label htmlFor="meta-kind">条目类型</label>
           <select
             id="meta-kind"
+            className="select"
             value={kind}
             onChange={(e) => setKind(e.target.value as CanonicalKind)}
           >
             {ITEM_KINDS.map((k) => (
               <option key={k} value={k}>
-                {k}
+                {formatItemKind(k)}
               </option>
             ))}
           </select>
         </div>
 
         <div className="field">
-          <label htmlFor="meta-title">Title</label>
+          {renderFieldHeader('meta-title', '片名', 'title')}
           <input
             id="meta-title"
+            className="input"
             type="text"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
@@ -177,9 +301,10 @@ export function MetadataFieldsEditorPanel({
         </div>
 
         <div className="field">
-          <label htmlFor="meta-sort-title">Sort Title</label>
+          {renderFieldHeader('meta-sort-title', '排序名', 'sort_title')}
           <input
             id="meta-sort-title"
+            className="input"
             type="text"
             value={sortTitle}
             onChange={(e) => setSortTitle(e.target.value)}
@@ -187,9 +312,10 @@ export function MetadataFieldsEditorPanel({
         </div>
 
         <div className="field">
-          <label htmlFor="meta-original-title">Original Title</label>
+          {renderFieldHeader('meta-original-title', '原名', 'original_title')}
           <input
             id="meta-original-title"
+            className="input"
             type="text"
             value={originalTitle}
             onChange={(e) => setOriginalTitle(e.target.value)}
@@ -197,9 +323,10 @@ export function MetadataFieldsEditorPanel({
         </div>
 
         <div className="field">
-          <label htmlFor="meta-release-year">Release Year</label>
+          {renderFieldHeader('meta-release-year', '年份', 'release_year')}
           <input
             id="meta-release-year"
+            className="input mono"
             type="number"
             min={0}
             step={1}
@@ -209,31 +336,34 @@ export function MetadataFieldsEditorPanel({
         </div>
 
         <div className="field">
-          <label htmlFor="meta-premiere-date">Premiere Date (YYYY-MM-DD)</label>
+          {renderFieldHeader('meta-premiere-date', '上映日期（YYYY-MM-DD）', 'premiere_date')}
           <input
             id="meta-premiere-date"
+            className="input mono"
             type="text"
-            placeholder="2024-05-10"
+            placeholder="例如 2024-05-10"
             value={premiereDate}
             onChange={(e) => setPremiereDate(e.target.value)}
           />
         </div>
 
         <div className="field">
-          <label htmlFor="meta-parental">Parental Rating</label>
+          {renderFieldHeader('meta-parental', '内容分级', 'parental_rating')}
           <input
             id="meta-parental"
+            className="input"
             type="text"
-            placeholder="PG-13"
+            placeholder="例如 PG-13"
             value={parentalRating}
             onChange={(e) => setParentalRating(e.target.value)}
           />
         </div>
 
         <div className="field">
-          <label htmlFor="meta-community-rating">Community Rating</label>
+          {renderFieldHeader('meta-community-rating', '社区评分', 'community_rating')}
           <input
             id="meta-community-rating"
+            className="input mono"
             type="number"
             step="0.1"
             min={0}
@@ -244,9 +374,10 @@ export function MetadataFieldsEditorPanel({
         </div>
 
         <div className="field field-wide">
-          <label htmlFor="meta-tagline">Tagline</label>
+          {renderFieldHeader('meta-tagline', '宣传语', 'tagline')}
           <input
             id="meta-tagline"
+            className="input"
             type="text"
             value={tagline}
             onChange={(e) => setTagline(e.target.value)}
@@ -254,9 +385,10 @@ export function MetadataFieldsEditorPanel({
         </div>
 
         <div className="field field-wide">
-          <label htmlFor="meta-overview">Overview</label>
+          {renderFieldHeader('meta-overview', '简介', 'overview')}
           <textarea
             id="meta-overview"
+            className="textarea"
             rows={4}
             value={overview}
             onChange={(e) => setOverview(e.target.value)}
@@ -264,29 +396,34 @@ export function MetadataFieldsEditorPanel({
         </div>
 
         <div className="field">
-          <label htmlFor="meta-genres">Genres (comma-separated)</label>
+          {renderFieldHeader('meta-genres', '类型（逗号分隔）', 'genres')}
           <input
             id="meta-genres"
+            className="input"
             type="text"
+            placeholder="例如 科幻, 冒险"
             value={genresCsv}
             onChange={(e) => setGenresCsv(e.target.value)}
           />
         </div>
 
         <div className="field">
-          <label htmlFor="meta-tags">Tags (comma-separated)</label>
+          {renderFieldHeader('meta-tags', '标签（逗号分隔）', 'tags')}
           <input
             id="meta-tags"
+            className="input"
             type="text"
+            placeholder="例如 院线, 经典"
             value={tagsCsv}
             onChange={(e) => setTagsCsv(e.target.value)}
           />
         </div>
 
         <div className="field">
-          <label htmlFor="meta-studios">Studios (comma-separated)</label>
+          {renderFieldHeader('meta-studios', '出品方（逗号分隔）', 'studios')}
           <input
             id="meta-studios"
+            className="input"
             type="text"
             value={studiosCsv}
             onChange={(e) => setStudiosCsv(e.target.value)}
@@ -294,9 +431,10 @@ export function MetadataFieldsEditorPanel({
         </div>
 
         <div className="field">
-          <label htmlFor="meta-external-ids">External IDs (one key=value per line)</label>
+          {renderFieldHeader('meta-external-ids', '外部编号（每行一项：提供方=编号）', 'external_ids')}
           <textarea
             id="meta-external-ids"
+            className="textarea mono"
             rows={3}
             placeholder={'tmdb=12345\nimdb=tt0133093'}
             value={externalIdsText}
@@ -305,9 +443,9 @@ export function MetadataFieldsEditorPanel({
           />
           {externalIdsValidation.errors.length > 0 && (
             <div className="field-error" role="alert">
-              {externalIdsValidation.errors[0]}
+              {formatExternalIdsError(externalIdsValidation.errors[0])}
               {externalIdsValidation.errors.length > 1
-                ? ` (+${externalIdsValidation.errors.length - 1} more)`
+                ? `（另有 ${externalIdsValidation.errors.length - 1} 处格式问题）`
                 : ''}
             </div>
           )}
@@ -315,7 +453,12 @@ export function MetadataFieldsEditorPanel({
 
         <div className="field field-wide">
           <div className="picker-header">
-            <span className="field-group-label">Locked Fields ({lockedFields.length})</span>
+            <div>
+              <span className="field-group-label">字段锁定（{lockedFields.length} 项）</span>
+              <span className="field-help lock-section-hint">
+                已锁定（刮削时保持不变）
+              </span>
+            </div>
             {loadedDoc.locked_fields.length > 0 && (() => {
               const deselected = loadedDoc.locked_fields.filter(
                 (f) => !lockedFields.includes(f),
@@ -329,7 +472,7 @@ export function MetadataFieldsEditorPanel({
                       disabled={unlocking}
                       onClick={() => onUnlockFields(deselected, false)}
                     >
-                      {unlocking ? 'Unlocking...' : `Unlock Selected (${deselected.length})`}
+                      {unlocking ? '正在解锁…' : `立即解锁已取消项 (${deselected.length})`}
                     </button>
                   )}
                   <button
@@ -338,7 +481,7 @@ export function MetadataFieldsEditorPanel({
                     disabled={unlocking}
                     onClick={() => onUnlockFields([], true)}
                   >
-                    {unlocking ? 'Unlocking...' : 'Unlock All Fields'}
+                    {unlocking ? '正在解锁…' : '全部解锁'}
                   </button>
                 </div>
               );
@@ -347,30 +490,55 @@ export function MetadataFieldsEditorPanel({
           <div className="lock-grid">
             {LOCKABLE_METADATA_FIELDS.map((fieldName) => {
               const isLocked = lockedFields.includes(fieldName);
+              const label = formatMetadataFieldLabel(fieldName);
               return (
                 <button
                   key={fieldName}
                   type="button"
                   className={`lock-chip${isLocked ? ' is-locked' : ''}`}
                   aria-pressed={isLocked}
+                  title={isLocked ? `${label}：已锁定（刮削时保持不变）` : `${label}：未锁定（允许自动更新）`}
                   onClick={() => toggleLock(fieldName)}
                 >
-                  <span>{isLocked ? 'Locked' : 'Open'}</span>
-                  <code>{fieldName}</code>
+                  <span className="lock-chip__name">{label}</span>
+                  <span className="lock-chip__state">{isLocked ? '已锁定' : '自动'}</span>
                 </button>
               );
             })}
           </div>
         </div>
 
-        <div className="form-actions field-wide">
-          <button
-            type="submit"
-            className="btn btn-primary"
-            disabled={saving || externalIdsValidation.errors.length > 0}
-          >
-            {saving ? 'Saving...' : 'Save Canonical Metadata'}
-          </button>
+        <div className="metadata-save-bar field-wide">
+          <div className={`metadata-dirty-status${isDirty ? ' is-dirty' : ''}`} role="status">
+            {isDirty ? (
+              <>
+                <span className="status-dot is-warn" />
+                <span>有未保存的更改</span>
+              </>
+            ) : (
+              <>
+                <AdminIcon name="check" size={15} />
+                <span>所有更改已保存</span>
+              </>
+            )}
+          </div>
+          <div className="action-row">
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={saving || !isDirty}
+              onClick={handleDiscard}
+            >
+              放弃更改
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={saving || !isDirty || externalIdsValidation.errors.length > 0}
+            >
+              {saving ? '正在保存…' : '保存元数据'}
+            </button>
+          </div>
         </div>
       </form>
     </div>

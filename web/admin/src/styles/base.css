@@ -1,3 +1,12 @@
+:root {
+  --btn-radius: 999px;
+  --btn-pad: 6px 15px;
+  --btn-min-h: 34px;
+  --btn-font-size: 13px;
+  --sans: 'Noto Sans SC', system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --serif: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', Georgia, serif;
+}
+
 *,
 *::before,
 *::after {
@@ -13,9 +22,18 @@ body,
   background: var(--bg);
   color: var(--ink);
   font-family: var(--sans);
-  font-size: 14px;
+  font-size: 13.5px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 3px;
+}
+
+svg {
+  flex-shrink: 0;
 }
 
 code,
@@ -23,6 +41,7 @@ pre,
 .mono,
 .muted-mono {
   font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .muted-mono {

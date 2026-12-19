@@ -1,13 +1,16 @@
 import { Fragment, useMemo, useState } from 'react';
-import type { JobSummary, JobState } from '../../api/adminClient';
+import type { JobSummary } from '../../api/adminClient';
+import { AdminIcon } from '../../components/AdminIcons';
 import {
   collectAvailableJobKinds,
+  formatJobKind,
+  formatJobState,
   formatJobTimestamp,
   JOB_STATE_PILLS,
   jobStateBadgeClass,
   summarizeJobPayload,
 } from './librariesHelpers';
-import type { JobStateCounts } from './librariesHelpers';
+import type { JobStateCounts, JobStateFilter } from './librariesHelpers';
 
 export interface BackgroundJobsPanelProps {
   jobs: JobSummary[];
@@ -19,8 +22,8 @@ export interface BackgroundJobsPanelProps {
   jobsLastUpdated: string | null;
   jobsAutoPoll: boolean;
   onJobsAutoPollChange: (next: boolean) => void;
-  jobStateFilter: '' | JobState;
-  onJobStateFilterChange: (next: '' | JobState) => void;
+  jobStateFilter: JobStateFilter;
+  onJobStateFilterChange: (next: JobStateFilter) => void;
   jobKindFilter: string;
   onJobKindFilterChange: (next: string) => void;
   onClearFilters: () => void;
@@ -54,16 +57,16 @@ export function BackgroundJobsPanel({
   );
   const hasFilters = jobStateFilter !== '' || jobKindFilter !== '';
 
-  function countForPill(value: '' | JobState): number {
+  function countForPill(value: JobStateFilter): number {
     switch (value) {
-      case 'running':
-        return stateCounts.running;
-      case 'queued':
-        return stateCounts.queued;
-      case 'failed':
-        return stateCounts.failed;
+      case 'active':
+        return stateCounts.active;
       case 'done':
         return stateCounts.done;
+      case 'failed':
+        return stateCounts.failed;
+      case 'cancelled':
+        return stateCounts.cancelled;
       default:
         return stateCounts.all;
     }
@@ -73,25 +76,25 @@ export function BackgroundJobsPanel({
     <div className="panel">
       <div className="panel-header">
         <div>
-          <h2 className="panel-title">Background Jobs ({jobs.length})</h2>
+          <h2 className="panel-title">后台任务（{jobs.length}）</h2>
           <p className="panel-subtitle">
-            Live queue snapshot from <code>GET /admin/v1/jobs</code>
-            {jobsLastUpdated ? ` · updated at ${jobsLastUpdated}` : ''}
+            查看媒体库扫描、探针与元数据刮削任务队列
+            {jobsLastUpdated ? ` · 更新于 ${jobsLastUpdated}` : ''}
           </p>
         </div>
         <div className="page-actions">
           <label className="inline-select-label" htmlFor="jobs-kind-filter">
-            <span>Kind</span>
+            <span>任务类型</span>
             <select
               id="jobs-kind-filter"
               className="compact-select"
               value={jobKindFilter}
               onChange={(e) => onJobKindFilterChange(e.target.value)}
             >
-              <option value="">All kinds</option>
+              <option value="">全部类型</option>
               {availableJobKinds.map((kind) => (
                 <option key={kind} value={kind}>
-                  {kind}
+                  {formatJobKind(kind)}
                 </option>
               ))}
             </select>
@@ -103,7 +106,7 @@ export function BackgroundJobsPanel({
               checked={jobsAutoPoll}
               onChange={(e) => onJobsAutoPollChange(e.target.checked)}
             />
-            <span>Auto-poll (5s)</span>
+            <span>自动刷新（5 秒）</span>
           </label>
           <button
             type="button"
@@ -111,12 +114,13 @@ export function BackgroundJobsPanel({
             onClick={onRefreshJobs}
             disabled={refreshBusy}
           >
-            {refreshBusy ? 'Refreshing...' : 'Refresh Jobs'}
+            <AdminIcon name="refresh" size={14} />
+            <span>{refreshBusy ? '刷新中…' : '刷新任务'}</span>
           </button>
         </div>
       </div>
 
-      <div className="action-row" role="group" aria-label="Filter background jobs by state">
+      <div className="action-row" role="group" aria-label="按状态筛选后台任务">
         {JOB_STATE_PILLS.map((pill) => {
           const active = jobStateFilter === pill.value;
           const count = countForPill(pill.value);
@@ -128,7 +132,7 @@ export function BackgroundJobsPanel({
               aria-pressed={active}
               onClick={() => onJobStateFilterChange(pill.value)}
             >
-              {pill.label} ({count})
+              {pill.label}（{count}）
             </button>
           );
         })}
@@ -138,7 +142,7 @@ export function BackgroundJobsPanel({
             className="btn btn-ghost btn-sm"
             onClick={onClearFilters}
           >
-            Clear filters
+            清除筛选
           </button>
         )}
       </div>
@@ -154,42 +158,42 @@ export function BackgroundJobsPanel({
           className="table-wrap"
           role="status"
           aria-busy="true"
-          aria-label="Loading background jobs"
+          aria-label="正在加载后台任务"
         >
-          <table className="data-table">
+          <table className="data-table table--cards-mobile jobs-table">
             <thead>
               <tr>
-                <th>Job ID</th>
-                <th>Kind</th>
-                <th>Resource &amp; Context</th>
-                <th>State</th>
-                <th>Attempts</th>
-                <th>Updated</th>
-                <th>Diagnostics / Output</th>
+                <th>任务编号</th>
+                <th>类型</th>
+                <th>目标与参数</th>
+                <th>状态</th>
+                <th>重试</th>
+                <th>更新时间</th>
+                <th>诊断信息</th>
               </tr>
             </thead>
             <tbody>
               {JOB_SKELETON_ROWS.map((idx) => (
                 <tr key={idx} className="skeleton-row">
-                  <td>
+                  <td data-label="任务编号">
                     <span className="skeleton-bar" style={{ width: '44px' }} />
                   </td>
-                  <td>
+                  <td data-label="类型">
                     <span className="skeleton-bar" style={{ width: '96px' }} />
                   </td>
-                  <td>
+                  <td data-label="目标与参数">
                     <span className="skeleton-bar" style={{ width: '170px' }} />
                   </td>
-                  <td>
+                  <td data-label="状态">
                     <span className="skeleton-bar" style={{ width: '64px' }} />
                   </td>
-                  <td>
+                  <td data-label="重试">
                     <span className="skeleton-bar" style={{ width: '36px' }} />
                   </td>
-                  <td>
+                  <td data-label="更新时间">
                     <span className="skeleton-bar" style={{ width: '74px' }} />
                   </td>
-                  <td>
+                  <td data-label="诊断信息">
                     <span className="skeleton-bar" style={{ width: '110px' }} />
                   </td>
                 </tr>
@@ -200,21 +204,21 @@ export function BackgroundJobsPanel({
       ) : jobs.length === 0 ? (
         <div className="empty-state">
           {hasFilters
-            ? 'No background jobs match the active filters.'
-            : 'No recent background jobs found.'}
+            ? '没有符合当前筛选条件的后台任务。'
+            : '近期没有后台任务记录。'}
         </div>
       ) : (
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table table--cards-mobile jobs-table">
             <thead>
               <tr>
-                <th>Job ID</th>
-                <th>Kind</th>
-                <th>Resource &amp; Context</th>
-                <th>State</th>
-                <th>Attempts</th>
-                <th>Updated</th>
-                <th>Diagnostics / Output</th>
+                <th>任务编号</th>
+                <th>类型</th>
+                <th>目标与参数</th>
+                <th>状态</th>
+                <th>重试</th>
+                <th>更新时间</th>
+                <th>诊断信息</th>
               </tr>
             </thead>
             <tbody>
@@ -226,63 +230,76 @@ export function BackgroundJobsPanel({
                 return (
                   <Fragment key={job.id}>
                     <tr>
-                      <td className="mono">#{job.id}</td>
-                      <td className="mono">{job.kind}</td>
-                      <td>
-                        <div className="mono">{job.resource_key}</div>
-                        {payloadParts.length > 0 && (
-                          <div className="tag-row" style={{ marginTop: 4 }}>
-                            {payloadParts.map((part) => (
-                              <span key={part} className="badge badge-neutral">
-                                {part}
-                              </span>
-                            ))}
-                          </div>
-                        )}
+                      <td data-label="任务编号" className="mono">
+                        #{job.id}
                       </td>
-                      <td>
+                      <td data-label="类型">
+                        <span className="jobs-kind-label">{formatJobKind(job.kind)}</span>
+                      </td>
+                      <td data-label="目标与参数" className="jobs-cell-context">
+                        <div className="jobs-context-body">
+                          <div className="mono jobs-resource-key" translate="no">
+                            {job.resource_key}
+                          </div>
+                          {payloadParts.length > 0 && (
+                            <div className="tag-row jobs-payload-tags">
+                              {payloadParts.map((part) => (
+                                <span key={part} className="badge badge-neutral">
+                                  {part}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                      <td data-label="状态">
                         <span className={`badge ${jobStateBadgeClass(job.state)}`}>
-                          {job.state}
+                          {formatJobState(job.state)}
                         </span>
                       </td>
-                      <td className="mono">
+                      <td data-label="重试" className="mono">
                         {job.attempts}/{job.max_attempts}
                       </td>
-                      <td className="mono">{formatJobTimestamp(job.updated_at)}</td>
-                      <td>
-                        <div className="action-row">
-                          {hasError && (
-                            <button
-                              type="button"
-                              className="btn btn-danger btn-sm"
-                              aria-expanded={errorExpanded}
-                              onClick={() =>
-                                setExpandedErrorJobId((prev) => (prev === job.id ? null : job.id))
-                              }
-                            >
-                              {errorExpanded ? 'Hide Error' : 'Inspect Error'}
-                            </button>
+                      <td data-label="更新时间" className="mono">
+                        {formatJobTimestamp(job.updated_at)}
+                      </td>
+                      <td data-label="诊断信息" className="jobs-cell-diag">
+                        <div className="jobs-diag-body">
+                          {hasError ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                aria-expanded={errorExpanded}
+                                onClick={() =>
+                                  setExpandedErrorJobId((prev) => (prev === job.id ? null : job.id))
+                                }
+                              >
+                                {errorExpanded ? '收起错误' : '查看错误'}
+                              </button>
+                              {!errorExpanded && (
+                                <div className="job-error-preview" title={job.last_error}>
+                                  {job.last_error && job.last_error.length > 72
+                                    ? `${job.last_error.slice(0, 72)}…`
+                                    : job.last_error}
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <span className="muted-mono">—</span>
                           )}
-                          {!hasError && <span className="muted-mono">—</span>}
                         </div>
-                        {hasError && !errorExpanded && (
-                          <div className="job-error-preview" title={job.last_error}>
-                            {job.last_error && job.last_error.length > 72
-                              ? `${job.last_error.slice(0, 72)}…`
-                              : job.last_error}
-                          </div>
-                        )}
                       </td>
                     </tr>
 
                     {hasError && errorExpanded && (
-                      <tr className="subpanel-row">
+                      <tr className="subpanel-row jobs-error-row">
                         <td colSpan={7}>
                           <div className="job-error-box" role="alert">
                             <div className="job-error-box-header">
-                              <strong>Last Error — Job #{job.id}</strong>
+                              <strong>错误详情 · 任务 #{job.id}</strong>
                               <span className="muted-mono">
-                                attempt {job.attempts}/{job.max_attempts}
+                                第 {job.attempts}/{job.max_attempts} 次尝试
                               </span>
                             </div>
                             <pre className="code-viewer code-viewer-sm">{job.last_error}</pre>

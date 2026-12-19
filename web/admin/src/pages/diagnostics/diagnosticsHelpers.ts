@@ -10,14 +10,55 @@ import type {
 export const PAGE_LIMIT = 50;
 
 export const KIND_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: '', label: 'All Kinds' },
-  { value: 'movie', label: 'movie' },
-  { value: 'series', label: 'series' },
-  { value: 'episode', label: 'episode' },
-  { value: 'album', label: 'album' },
-  { value: 'track', label: 'track' },
-  { value: 'other', label: 'other' },
+  { value: '', label: '全部类型' },
+  { value: 'movie', label: '电影' },
+  { value: 'series', label: '剧集' },
+  { value: 'episode', label: '单集' },
+  { value: 'album', label: '专辑' },
+  { value: 'track', label: '曲目' },
+  { value: 'other', label: '其他' },
 ];
+
+const KIND_LABELS: Readonly<Record<string, string>> = {
+  movie: '电影',
+  tv: '剧集',
+  series: '剧集',
+  season: '季',
+  episode: '单集',
+  music: '音乐',
+  album: '专辑',
+  track: '曲目',
+  mixed: '混合',
+  other: '其他',
+};
+
+const ISSUE_LABELS: Readonly<Record<string, string>> = {
+  unmatched: '未识别',
+  missing_external_id: '缺少外部编号',
+  missing_external_ids: '缺少外部编号',
+  missing_poster: '缺少海报',
+  missing_poster_artwork: '缺少海报',
+  missing_artwork: '缺少海报',
+  missing_backdrop: '缺少背景图',
+  missing_backdrop_artwork: '缺少背景图',
+  missing_overview: '缺少简介',
+  probe_failed: '探针失败',
+  probe_pending: '等待探测',
+  missing_file: '缺失文件',
+  orphan_asset: '孤立文件',
+};
+
+const METADATA_COVERED_ISSUES = new Set([
+  'unmatched',
+  'missing_external_id',
+  'missing_external_ids',
+  'missing_poster',
+  'missing_poster_artwork',
+  'missing_artwork',
+  'missing_backdrop',
+  'missing_backdrop_artwork',
+  'missing_overview',
+]);
 
 export interface CategoryMeta {
   id: MediaDiagnosticsCategory;
@@ -30,45 +71,45 @@ export interface CategoryMeta {
 export const CATEGORY_TABS: ReadonlyArray<CategoryMeta> = [
   {
     id: 'unmatched',
-    label: 'Unmatched',
+    label: '待补全元数据',
     summaryKey: 'unmatched_items',
     toneWhenNonZero: 'warn',
-    emptyMessage: 'No unmatched items found — everything in this view looks healthy!',
+    emptyMessage: '当前筛选下没有待补全元数据的条目，识别状态良好。',
   },
   {
     id: 'missing_artwork',
-    label: 'Missing Poster',
+    label: '缺少海报',
     summaryKey: 'missing_artwork_items',
     toneWhenNonZero: 'warn',
-    emptyMessage: 'No items missing posters — artwork looks healthy in this view!',
+    emptyMessage: '当前筛选下没有缺少海报的条目，封面完整度良好。',
   },
   {
     id: 'probe_failed',
-    label: 'Probe Failed',
+    label: '探针失败',
     summaryKey: 'probe_failed_assets',
     toneWhenNonZero: 'err',
-    emptyMessage: 'No failed probes found — all scanned media probed cleanly!',
+    emptyMessage: '当前筛选下没有探测失败的文件，所有媒体均已正常分析。',
   },
   {
     id: 'probe_pending',
-    label: 'Probe Pending',
+    label: '等待探测',
     summaryKey: 'probe_pending_assets',
     toneWhenNonZero: 'warn',
-    emptyMessage: 'No pending probes in this view — the probe queue is caught up!',
+    emptyMessage: '当前筛选下没有等待探测的文件，分析队列已全部完成。',
   },
   {
     id: 'missing_files',
-    label: 'Missing Files',
+    label: '缺失文件',
     summaryKey: 'missing_assets',
     toneWhenNonZero: 'err',
-    emptyMessage: 'No missing files detected — all indexed media paths are reachable!',
+    emptyMessage: '当前筛选下未检测到缺失文件，所有索引媒体路径均可正常访问。',
   },
   {
     id: 'duplicates',
-    label: 'Duplicates',
+    label: '重复条目',
     summaryKey: 'duplicate_groups',
     toneWhenNonZero: 'warn',
-    emptyMessage: 'No duplicate groups detected — catalog items are cleanly deduplicated!',
+    emptyMessage: '当前筛选下未检测到重复条目，媒体目录结构整洁。',
   },
 ];
 
@@ -89,6 +130,117 @@ export interface DiagnosticsPagination {
   showPagination: boolean;
   hasPrevPage: boolean;
   hasNextPage: boolean;
+}
+
+export interface MetadataSignalBadge {
+  key: string;
+  label: string;
+  tone: 'ok' | 'warn' | 'err' | 'neutral';
+}
+
+export function diagnosticTabId(category: MediaDiagnosticsCategory): string {
+  return `diag-tab-${category}`;
+}
+
+export function diagnosticTabPanelId(category: MediaDiagnosticsCategory): string {
+  return `diag-panel-${category}`;
+}
+
+export function formatKindLabel(kind?: string): string {
+  const normalized = (kind ?? '').trim().toLowerCase();
+  if (!normalized) {
+    return '其他';
+  }
+  return KIND_LABELS[normalized] ?? kind ?? '其他';
+}
+
+export function formatProbeStateLabel(state?: string): string {
+  const normalized = (state ?? '').trim().toLowerCase();
+  if (!normalized) return '未知';
+  if (normalized === 'failed' || normalized === 'probe_failed') return '探针失败';
+  if (normalized === 'pending' || normalized === 'probe_pending') return '等待探测';
+  if (normalized === 'ok' || normalized === 'done' || normalized === 'ready') return '已探测';
+  return state ?? '未知';
+}
+
+export function formatAssetStatusLabel(status?: string): string {
+  const normalized = (status ?? '').trim().toLowerCase();
+  if (normalized === 'active') return '正常';
+  if (normalized === 'missing') return '已缺失';
+  if (normalized === 'deleted') return '已删除';
+  return status ?? '未知';
+}
+
+/**
+ * Deduplicates boolean metadata flags and backend issue codes into a single
+ * clean Chinese badge per metadata signal (never emitting duplicate missing pills).
+ */
+export function buildMetadataSignalBadges(entry: MediaDiagnosticEntry): MetadataSignalBadge[] {
+  const badges: MetadataSignalBadge[] = [];
+  const rawIssues = entry.issues ?? [];
+  const issueSet = new Set(rawIssues.map((issue) => issue.trim().toLowerCase()));
+
+  if (entry.external_id_count > 0) {
+    badges.push({
+      key: 'external_ids',
+      label: `${entry.external_id_count} 个外部编号`,
+      tone: 'ok',
+    });
+  } else if (issueSet.has('unmatched')) {
+    badges.push({
+      key: 'unmatched',
+      label: '未识别',
+      tone: 'warn',
+    });
+  } else {
+    badges.push({
+      key: 'missing_external_id',
+      label: '缺少外部编号',
+      tone: 'warn',
+    });
+  }
+
+  const missingPoster =
+    !entry.has_poster ||
+    issueSet.has('missing_poster') ||
+    issueSet.has('missing_poster_artwork') ||
+    issueSet.has('missing_artwork');
+  badges.push(
+    missingPoster
+      ? { key: 'missing_poster', label: '缺少海报', tone: 'warn' }
+      : { key: 'has_poster', label: '已有海报', tone: 'ok' },
+  );
+
+  if (issueSet.has('missing_backdrop') || issueSet.has('missing_backdrop_artwork')) {
+    badges.push({
+      key: 'missing_backdrop',
+      label: '缺少背景图',
+      tone: 'warn',
+    });
+  }
+
+  const missingOverview = !entry.has_overview || issueSet.has('missing_overview');
+  badges.push(
+    missingOverview
+      ? { key: 'missing_overview', label: '缺少简介', tone: 'neutral' }
+      : { key: 'has_overview', label: '已有简介', tone: 'ok' },
+  );
+
+  const seenExtra = new Set<string>();
+  for (const issue of rawIssues) {
+    const normalized = issue.trim().toLowerCase();
+    if (!normalized || METADATA_COVERED_ISSUES.has(normalized) || seenExtra.has(normalized)) {
+      continue;
+    }
+    seenExtra.add(normalized);
+    badges.push({
+      key: `issue:${normalized}`,
+      label: formatIssueLabel(issue),
+      tone: 'err',
+    });
+  }
+
+  return badges;
 }
 
 export function duplicateGroupKey(group: MediaDuplicateGroup): string {
@@ -145,6 +297,10 @@ export function formatLastSeen(iso: string): string {
 }
 
 export function formatIssueLabel(issue: string): string {
+  const normalized = issue.trim().toLowerCase();
+  if (ISSUE_LABELS[normalized]) {
+    return ISSUE_LABELS[normalized];
+  }
   return issue.replace(/_/g, ' ');
 }
 
@@ -210,14 +366,22 @@ export function collectSelectableItemIds(items: readonly MediaDiagnosticEntry[])
 export function formatBatchRescrapeSummary(
   queued: number,
   failed: number,
+  skipped = 0,
 ): { tone: 'ok' | 'warn' | 'err'; message: string } {
+  if (skipped > 0) {
+    const failPart = failed > 0 ? `，失败 ${failed} 项` : '';
+    return {
+      tone: 'warn',
+      message: `已停止批量刮削：已入队 ${queued} 项，跳过 ${skipped} 项${failPart}。`,
+    };
+  }
   if (failed <= 0) {
-    return { tone: 'ok', message: `Queued ${queued} rescrape job(s).` };
+    return { tone: 'ok', message: `已入队 ${queued} 项元数据刮削任务。` };
   }
   if (queued > 0) {
-    return { tone: 'warn', message: `Queued ${queued} rescrape job(s) (${failed} failed).` };
+    return { tone: 'warn', message: `已入队 ${queued} 项元数据刮削任务（${failed} 项失败）。` };
   }
-  return { tone: 'err', message: `Queued 0 rescrape job(s) (${failed} failed).` };
+  return { tone: 'err', message: `批量刮削未能入队（${failed} 项失败）。` };
 }
 
 export interface FailedProbeJobInfo {
@@ -345,28 +509,28 @@ export function resolveProbeFailureDetail(
       fullText: errorText,
       hasJobError: true,
       headerMeta: failedJob
-        ? `Job #${failedJob.jobId} (${failedJob.kind}) · attempt ${failedJob.attempts}/${failedJob.maxAttempts}`
-        : `asset #${entry.asset_id ?? '—'}`,
+        ? `任务 #${failedJob.jobId} (${failedJob.kind}) · 重试 ${failedJob.attempts}/${failedJob.maxAttempts}`
+        : `资源 #${entry.asset_id ?? '—'}`,
     };
   }
 
   const lines = [
-    `Asset ID: ${entry.asset_id ?? '—'}`,
-    `Item ID: ${entry.item_id ?? '—'}`,
-    `Library: ${entry.library_name} (#${entry.library_id})`,
-    `Path: ${entry.rel_path || '—'}`,
-    `Status: ${entry.status || 'unknown'}`,
-    `Probe Source: ${entry.probe_source || 'failed'}`,
-    `Issues: ${entry.issues.length > 0 ? entry.issues.join(', ') : 'probe_failed'}`,
-    `Last Updated: ${entry.updated_at || '—'}`,
+    `资源编号：${entry.asset_id ?? '—'}`,
+    `条目编号：${entry.item_id ?? '—'}`,
+    `所属媒体库：${entry.library_name} (#${entry.library_id})`,
+    `文件路径：${entry.rel_path || '—'}`,
+    `文件状态：${formatAssetStatusLabel(entry.status)}`,
+    `探测状态：${formatProbeStateLabel(entry.probe_source || 'failed')}`,
+    `诊断标记：${entry.issues.length > 0 ? entry.issues.map(formatIssueLabel).join('、') : '探针失败'}`,
+    `更新时间：${entry.updated_at ? formatLastSeen(entry.updated_at) : '—'}`,
     '',
-    'No recent failed probe job stderr is retained in the background jobs queue.',
-    'Trigger Re-probe to capture fresh FFmpeg/Rust probe output, or inspect Background Jobs in Libraries.',
+    '后台任务队列中未保留最近一次探针失败的错误日志。',
+    '可点击“重新探测”以重新采集探测输出，或前往媒体库查看后台任务详情。',
   ];
   return {
-    preview: 'Probe failed — click Details to inspect diagnostics or check Background Jobs.',
+    preview: '探测失败，点击“查看详情”排查原因或前往后台任务查看。',
     fullText: lines.join('\n'),
     hasJobError: false,
-    headerMeta: `asset #${entry.asset_id ?? '—'}`,
+    headerMeta: `资源 #${entry.asset_id ?? '—'}`,
   };
 }

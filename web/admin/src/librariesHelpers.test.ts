@@ -5,15 +5,60 @@ import {
   collectAvailableJobKinds,
   countJobsByState,
   extractJobLibraryId,
+  formatJobKind,
+  formatJobState,
   formatJobTimestamp,
+  formatLibraryKind,
+  formatLibraryScanToast,
+  formatOrderingScheme,
   formatScanAllSummary,
   JOB_STATE_PILLS,
   jobStateBadgeClass,
+  LIBRARY_KINDS,
+  matchesJobStateFilter,
+  normalizeJobStateFilter,
   parseWebhookPaths,
   STANDARD_JOB_KINDS,
   summarizeJobPayload,
+  summarizeLatestLibraryJobs,
   summarizeLibraryJobStatuses,
 } from './pages/libraries/librariesHelpers.ts';
+
+test('formatLibraryKind and LIBRARY_KINDS map library kinds to Simplified Chinese', () => {
+  assert.equal(formatLibraryKind('movie'), '电影');
+  assert.equal(formatLibraryKind('tv'), '剧集');
+  assert.equal(formatLibraryKind('music'), '音乐');
+  assert.equal(formatLibraryKind('mixed'), '混合');
+  assert.equal(formatLibraryKind('custom_kind'), 'custom_kind');
+  assert.deepEqual(
+    LIBRARY_KINDS.map((k) => k.label),
+    ['电影', '剧集', '音乐', '混合'],
+  );
+  assert.equal(formatOrderingScheme('aired'), '播出顺序');
+  assert.equal(formatOrderingScheme('dvd'), 'DVD 顺序');
+  assert.equal(formatOrderingScheme('absolute'), '绝对集数');
+  assert.equal(formatOrderingScheme('custom'), '自定义顺序');
+  assert.equal(formatOrderingScheme(undefined), '');
+});
+
+test('formatJobKind and formatJobState map raw job enums to Simplified Chinese', () => {
+  assert.equal(formatJobKind('scan'), '媒体库扫描');
+  assert.equal(formatJobKind('library_scan'), '媒体库扫描');
+  assert.equal(formatJobKind('probe'), '媒体探针');
+  assert.equal(formatJobKind('probe_media'), '媒体探针');
+  assert.equal(formatJobKind('metadata'), '元数据刮削');
+  assert.equal(formatJobKind('metadata_scrape'), '元数据刮削');
+  assert.equal(formatJobKind('trickplay'), '缩略图生成');
+  assert.equal(formatJobKind('custom_worker'), 'custom_worker');
+
+  assert.equal(formatJobState('running'), '进行中');
+  assert.equal(formatJobState('queued'), '排队中');
+  assert.equal(formatJobState('done'), '已完成');
+  assert.equal(formatJobState('succeeded'), '已完成');
+  assert.equal(formatJobState('failed'), '失败');
+  assert.equal(formatJobState('cancelled'), '已取消');
+  assert.equal(formatJobState('canceled'), '已取消');
+});
 
 test('jobStateBadgeClass maps job lifecycle states to badge classes', () => {
   assert.equal(jobStateBadgeClass('done'), 'badge-ok');
@@ -25,8 +70,28 @@ test('jobStateBadgeClass maps job lifecycle states to badge classes', () => {
   assert.equal(jobStateBadgeClass('failed'), 'badge-err');
   assert.equal(jobStateBadgeClass('dead'), 'badge-err');
   assert.equal(jobStateBadgeClass('error'), 'badge-err');
+  assert.equal(jobStateBadgeClass('cancelled'), 'badge-neutral');
+  assert.equal(jobStateBadgeClass('canceled'), 'badge-neutral');
   assert.equal(jobStateBadgeClass('queued'), 'badge-warn');
   assert.equal(jobStateBadgeClass('pending'), 'badge-warn');
+});
+
+test('normalizeJobStateFilter and matchesJobStateFilter merge running and queued into active', () => {
+  assert.equal(normalizeJobStateFilter(undefined), '');
+  assert.equal(normalizeJobStateFilter(''), '');
+  assert.equal(normalizeJobStateFilter('running'), 'active');
+  assert.equal(normalizeJobStateFilter('queued'), 'active');
+  assert.equal(normalizeJobStateFilter('active'), 'active');
+  assert.equal(normalizeJobStateFilter('done'), 'done');
+  assert.equal(normalizeJobStateFilter('failed'), 'failed');
+  assert.equal(normalizeJobStateFilter('cancelled'), 'cancelled');
+
+  assert.equal(matchesJobStateFilter('running', 'active'), true);
+  assert.equal(matchesJobStateFilter('queued', 'active'), true);
+  assert.equal(matchesJobStateFilter('done', 'active'), false);
+  assert.equal(matchesJobStateFilter('failed', 'failed'), true);
+  assert.equal(matchesJobStateFilter('canceled', 'cancelled'), true);
+  assert.equal(matchesJobStateFilter('done', ''), true);
 });
 
 test('formatJobTimestamp handles empty, invalid, and valid ISO strings', () => {
@@ -47,7 +112,7 @@ test('summarizeJobPayload formats library, prefix, force, codec, size, and trunc
       size_bytes: 2048,
       blob_key: 'abcdefghijklmnop',
     }),
-    ['lib:#7', 'prefix:Action/2025', 'force', 'codec:emby_nfo', '2.0 KiB', 'blob:abcdefghijkl…'],
+    ['媒体库 #7', '子路径：Action/2025', '强制刷新', '格式：emby_nfo', '2.0 KiB', '对象：abcdefghijkl…'],
   );
   assert.deepEqual(
     summarizeJobPayload({
@@ -116,7 +181,7 @@ test('extractJobLibraryId resolves library IDs from payload and resource_key for
   assert.equal(extractJobLibraryId({ resource_key: '', payload: undefined }), null);
 });
 
-test('summarizeLibraryJobStatuses aggregates running, queued, and failed counts per library', () => {
+test('summarizeLibraryJobStatuses and summarizeLatestLibraryJobs aggregate per-library jobs', () => {
   const statuses = summarizeLibraryJobStatuses([
     { state: 'running', resource_key: 'library:1', payload: { library_id: 1 } },
     { state: 'queued', resource_key: 'library:1:prefix:Action', payload: undefined },
@@ -132,6 +197,27 @@ test('summarizeLibraryJobStatuses aggregates running, queued, and failed counts 
     1: { running: 1, queued: 1, failed: 1 },
     2: { running: 0, queued: 1, failed: 0 },
   });
+
+  const latest = summarizeLatestLibraryJobs([
+    {
+      id: 10,
+      kind: 'library_scan',
+      state: 'failed',
+      updated_at: '2026-05-01T10:00:00Z',
+      resource_key: 'library:1',
+      payload: { library_id: 1 },
+    },
+    {
+      id: 12,
+      kind: 'library_scan',
+      state: 'done',
+      updated_at: '2026-05-01T11:00:00Z',
+      resource_key: 'library:1',
+      payload: { library_id: 1 },
+    },
+  ]);
+  assert.equal(latest[1]?.id, 12);
+  assert.equal(latest[1]?.state, 'done');
 });
 
 test('countJobsByState tallies job counts globally and with optional kind filter', () => {
@@ -146,53 +232,78 @@ test('countJobsByState tallies job counts globally and with optional kind filter
 
   assert.deepEqual(countJobsByState(sampleJobs), {
     all: 6,
+    active: 2,
     running: 1,
     queued: 1,
-    failed: 2,
     done: 2,
+    failed: 2,
+    cancelled: 0,
   });
 
   assert.deepEqual(countJobsByState(sampleJobs, 'library_scan'), {
     all: 4,
+    active: 2,
     running: 1,
     queued: 1,
-    failed: 1,
     done: 1,
+    failed: 1,
+    cancelled: 0,
   });
 
   assert.deepEqual(countJobsByState(sampleJobs, 'metadata_scrape'), {
     all: 2,
+    active: 0,
     running: 0,
     queued: 0,
-    failed: 1,
     done: 1,
+    failed: 1,
+    cancelled: 0,
   });
 
   assert.deepEqual(
     JOB_STATE_PILLS.map((p) => p.label),
-    ['All', 'Running', 'Queued', 'Failed', 'Done'],
+    ['全部', '进行中', '已完成', '失败', '已取消'],
   );
 });
 
-test('formatScanAllSummary produces a single concise toast message per outcome', () => {
+test('formatLibraryScanToast includes library name and scan scope in Simplified Chinese', () => {
+  assert.equal(
+    formatLibraryScanToast('电影', 15, true),
+    '已受理扫描「电影」的请求（任务 #15）。',
+  );
+  assert.equal(
+    formatLibraryScanToast('电影', 15, false),
+    '「电影」已有扫描任务排队中（任务 #15）。',
+  );
+  assert.equal(
+    formatLibraryScanToast('剧集', 22, true, 'Sci-Fi/2026'),
+    '已受理扫描「剧集」子路径「Sci-Fi/2026」的请求（任务 #22）。',
+  );
+  assert.equal(
+    formatLibraryScanToast('剧集', 22, false, 'Sci-Fi/2026'),
+    '「剧集」子路径「Sci-Fi/2026」已有扫描任务排队中（任务 #22）。',
+  );
+});
+
+test('formatScanAllSummary produces a single concise Simplified Chinese toast message per outcome', () => {
   assert.deepEqual(formatScanAllSummary(3, 0, 0), {
     tone: 'ok',
-    message: 'Scan All triggered: 3 enqueued.',
+    message: '已发起全部媒体库扫描：已入队 3 个。',
   });
   assert.deepEqual(formatScanAllSummary(2, 1, 0), {
     tone: 'ok',
-    message: 'Scan All triggered: 2 enqueued, 1 already queued.',
+    message: '已发起全部媒体库扫描：已入队 2 个，已在队列 1 个。',
   });
   assert.deepEqual(formatScanAllSummary(1, 1, 1), {
     tone: 'warn',
-    message: 'Scan All finished with errors: 1 enqueued, 1 already queued, 1 failed.',
+    message: '全部媒体库扫描已提交，部分出错：已入队 1 个，已在队列 1 个，失败 1 个。',
   });
   assert.deepEqual(formatScanAllSummary(0, 0, 2), {
     tone: 'err',
-    message: 'Scan All failed for all 2 libraries.',
+    message: '全部 2 个媒体库的扫描请求均失败。',
   });
   assert.deepEqual(formatScanAllSummary(0, 0, 1), {
     tone: 'err',
-    message: 'Scan All failed for all 1 library.',
+    message: '全部 1 个媒体库的扫描请求均失败。',
   });
 });

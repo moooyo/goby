@@ -1,14 +1,13 @@
-import { Fragment } from 'react';
-import { formatBitrate } from '../../lib/format';
-import { formatParentalRatingLabel } from '../../lib/presets';
-import type {
-  User,
-  LibrarySummary,
-  UserRole,
-  UserSessionSummary,
-  UserStatusFilter,
-} from '../../api/adminClient';
-import { formatTimestamp, USERS_PAGE_SIZE_OPTIONS } from './usersHelpers';
+import type { LibrarySummary, User } from '../../api/adminClient';
+import { AdminIcon } from '../../components/AdminIcons';
+import {
+  formatAccessScope,
+  formatUserRoleLabel,
+  getUserInitial,
+  isUserSelectableForBatchDisable,
+  USERS_PAGE_SIZE_OPTIONS,
+} from './usersHelpers';
+import type { UsersSegment } from './usersHelpers';
 
 export interface UsersTablePanelProps {
   users: User[];
@@ -16,52 +15,33 @@ export interface UsersTablePanelProps {
   currentUserId: number;
   loading: boolean;
   searchInput: string;
-  roleFilter: UserRole | '';
-  statusFilter: UserStatusFilter | '';
+  activeSegment: UsersSegment;
   pageSize: number;
   pageIndex: number;
   hasMore: boolean;
   hasFilters: boolean;
   editingUserId: number | null;
-  resetPasswordUserId: number | null;
-  expandedSessionsUserId: number | null;
-  sessionsByUser: Record<number, UserSessionSummary[]>;
-  loadingSessionsUserId: number | null;
-  revokingSessionId: number | null;
-  togglingUserId: number | null;
+  selectedUserIds: number[];
+  batchBusy: boolean;
   onSearchInputChange: (nextValue: string) => void;
-  onRoleFilterChange: (nextValue: UserRole | '') => void;
-  onStatusFilterChange: (nextValue: UserStatusFilter | '') => void;
+  onSegmentChange: (segment: UsersSegment) => void;
   onPageSizeChange: (nextSize: number) => void;
   onClearFilters: () => void;
   onFirstPage: () => void;
   onPrevPage: () => void;
   onNextPage: () => void;
-  onStartEditPolicy: (user: User) => void;
-  onStartResetPassword: (user: User) => void;
-  onToggleSessionsPanel: (userId: number) => void;
-  onRefreshUserSessions: (userId: number) => void;
-  onRequestRevokeUserSession: (userId: number, username: string, sessionId: number) => void;
-  onEnableUser: (user: User) => void;
-  onRequestDisableUser: (user: User) => void;
+  onToggleSelectUser: (userId: number) => void;
+  onToggleSelectAllVisible: (eligibleIds: number[], allSelected: boolean) => void;
+  onClearSelection: () => void;
+  onRequestBatchDisable: () => void;
+  onOpenUserDetail: (user: User) => void;
 }
 
-function renderUserLibrariesCell(user: User, libraries: LibrarySummary[]) {
-  const allowed = user.allowed_libraries ?? [];
-  if (allowed.length === 0) {
-    return <span className="badge badge-ok">All</span>;
-  }
-  const resolvedNames = allowed.map((id) => {
-    const lib = libraries.find((entry) => entry.id === id);
-    return lib ? lib.name : `#${id}`;
-  });
-  const label = allowed.length === 1 ? resolvedNames[0] : `${allowed.length} libraries`;
-  return (
-    <span className="badge badge-acc" title={resolvedNames.join(', ')}>
-      {label}
-    </span>
-  );
-}
+const SEGMENTS: ReadonlyArray<{ id: UsersSegment; label: string }> = [
+  { id: 'all', label: '全部' },
+  { id: 'admin', label: '管理员' },
+  { id: 'disabled', label: '已停用' },
+];
 
 export function UsersTablePanel({
   users,
@@ -69,50 +49,49 @@ export function UsersTablePanel({
   currentUserId,
   loading,
   searchInput,
-  roleFilter,
-  statusFilter,
+  activeSegment,
   pageSize,
   pageIndex,
   hasMore,
   hasFilters,
   editingUserId,
-  resetPasswordUserId,
-  expandedSessionsUserId,
-  sessionsByUser,
-  loadingSessionsUserId,
-  revokingSessionId,
-  togglingUserId,
+  selectedUserIds,
+  batchBusy,
   onSearchInputChange,
-  onRoleFilterChange,
-  onStatusFilterChange,
+  onSegmentChange,
   onPageSizeChange,
   onClearFilters,
   onFirstPage,
   onPrevPage,
   onNextPage,
-  onStartEditPolicy,
-  onStartResetPassword,
-  onToggleSessionsPanel,
-  onRefreshUserSessions,
-  onRequestRevokeUserSession,
-  onEnableUser,
-  onRequestDisableUser,
+  onToggleSelectUser,
+  onToggleSelectAllVisible,
+  onClearSelection,
+  onRequestBatchDisable,
+  onOpenUserDetail,
 }: UsersTablePanelProps) {
   const pageNumber = pageIndex + 1;
   const showPagination = pageIndex > 0 || hasMore || users.length > 0;
-  const titleSuffix =
+  const eligibleIds = users
+    .filter((u) => isUserSelectableForBatchDisable(u, currentUserId))
+    .map((u) => u.id);
+  const selectedSet = new Set(selectedUserIds);
+  const allEligibleSelected =
+    eligibleIds.length > 0 && eligibleIds.every((id) => selectedSet.has(id));
+  const someEligibleSelected =
+    !allEligibleSelected && eligibleIds.some((id) => selectedSet.has(id));
+
+  const countLabel =
     pageIndex === 0 && !hasMore
-      ? `(${users.length})`
-      : `(Page ${pageNumber} · ${users.length} shown${hasMore ? '+' : ''})`;
+      ? `共 ${users.length} 位`
+      : `第 ${pageNumber} 页 · 当前 ${users.length} 位${hasMore ? '+' : ''}`;
 
   return (
-    <div className="panel">
-      <div className="panel-header">
-        <div>
-          <h2 className="panel-title">Managed Users {titleSuffix}</h2>
-          <p className="panel-subtitle">
-            Server-paginated RBAC directory. Filter by username prefix, role, or account status.
-          </p>
+    <div className="panel users-panel">
+      <div className="users-panel-head">
+        <div className="users-panel-title-row">
+          <h2 className="panel-title">账户列表</h2>
+          <span className="muted-mono">{countLabel}</span>
         </div>
         {hasFilters && (
           <button
@@ -121,54 +100,45 @@ export function UsersTablePanel({
             onClick={onClearFilters}
             disabled={loading}
           >
-            Clear Filters
+            清除筛选
           </button>
         )}
       </div>
 
-      <div className="diag-filters-bar">
-        <div className="field diag-filter-search">
-          <label htmlFor="users-search-input">Search Username</label>
+      <div className="users-toolbar">
+        <div className="users-seg" role="group" aria-label="按账户分组筛选">
+          {SEGMENTS.map((seg) => (
+            <button
+              key={seg.id}
+              type="button"
+              aria-pressed={activeSegment === seg.id}
+              onClick={() => onSegmentChange(seg.id)}
+            >
+              {seg.label}
+            </button>
+          ))}
+        </div>
+
+        <label className="users-searchbox">
+          <AdminIcon name="search" size={15} />
           <input
             id="users-search-input"
             type="search"
-            className="search-input diag-search-box"
-            placeholder="Filter by username prefix..."
+            placeholder="按用户名搜索…"
+            aria-label="按用户名搜索"
             value={searchInput}
             onChange={(e) => onSearchInputChange(e.target.value)}
           />
-        </div>
+        </label>
 
-        <div className="field diag-filter-field">
-          <label htmlFor="users-role-filter">Role</label>
-          <select
-            id="users-role-filter"
-            value={roleFilter}
-            onChange={(e) => onRoleFilterChange(e.target.value as UserRole | '')}
-          >
-            <option value="">All Roles</option>
-            <option value="admin">Admin</option>
-            <option value="user">User</option>
-          </select>
-        </div>
-
-        <div className="field diag-filter-field">
-          <label htmlFor="users-status-filter">Status</label>
-          <select
-            id="users-status-filter"
-            value={statusFilter}
-            onChange={(e) => onStatusFilterChange(e.target.value as UserStatusFilter | '')}
-          >
-            <option value="">All Statuses</option>
-            <option value="active">Active</option>
-            <option value="disabled">Disabled</option>
-          </select>
-        </div>
-
-        <div className="field diag-filter-field">
-          <label htmlFor="users-limit-select">Page Size</label>
+        <div className="users-page-size">
+          <label htmlFor="users-limit-select" className="users-page-size-label">
+            每页
+          </label>
           <select
             id="users-limit-select"
+            className="compact-select"
+            aria-label="每页显示用户数"
             value={String(pageSize)}
             onChange={(e) => {
               const parsed = Number.parseInt(e.target.value, 10);
@@ -179,66 +149,70 @@ export function UsersTablePanel({
           >
             {USERS_PAGE_SIZE_OPTIONS.map((size) => (
               <option key={size} value={String(size)}>
-                {size} per page
+                {size} 条
               </option>
             ))}
           </select>
         </div>
       </div>
 
+      {selectedUserIds.length > 0 && (
+        <div className="users-batch-bar" role="region" aria-label="批量操作">
+          <strong className="users-batch-count">已选 {selectedUserIds.length} 位用户</strong>
+          <div className="action-row">
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              disabled={batchBusy}
+              onClick={onRequestBatchDisable}
+            >
+              批量停用
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={batchBusy}
+              onClick={onClearSelection}
+            >
+              取消选择
+            </button>
+          </div>
+        </div>
+      )}
+
       {loading && users.length === 0 ? (
-        <div className="table-wrap" role="status" aria-busy="true" aria-label="Loading users">
-          <table className="data-table">
+        <div className="table-wrap" role="status" aria-busy="true" aria-label="正在加载用户列表">
+          <table className="data-table users-table">
             <thead>
               <tr>
-                <th>ID</th>
-                <th>Username</th>
-                <th>Role</th>
-                <th>Status</th>
-                <th>Max Bitrate</th>
-                <th>Max Sessions</th>
-                <th>Capabilities</th>
-                <th>Libraries</th>
-                <th>Parental / Tags</th>
-                <th>Policy Ver</th>
-                <th>Actions</th>
+                <th className="users-col-check" />
+                <th>用户</th>
+                <th>角色</th>
+                <th>访问范围</th>
+                <th>状态</th>
+                <th className="users-col-chevron" />
               </tr>
             </thead>
             <tbody>
-              {[0, 1, 2, 3].map((idx) => (
+              {[0, 1, 2, 3, 4].map((idx) => (
                 <tr key={idx} className="skeleton-row">
                   <td>
-                    <span className="skeleton-bar" style={{ width: '28px' }} />
+                    <span className="skeleton-bar" style={{ width: '16px', display: 'block' }} />
                   </td>
                   <td>
-                    <span className="skeleton-bar" style={{ width: '110px' }} />
+                    <span className="skeleton-bar" style={{ width: '140px', display: 'block' }} />
                   </td>
                   <td>
-                    <span className="skeleton-bar" style={{ width: '54px' }} />
+                    <span className="skeleton-bar" style={{ width: '64px', display: 'block' }} />
                   </td>
                   <td>
-                    <span className="skeleton-bar" style={{ width: '54px' }} />
+                    <span className="skeleton-bar" style={{ width: '180px', display: 'block' }} />
                   </td>
                   <td>
-                    <span className="skeleton-bar" style={{ width: '68px' }} />
+                    <span className="skeleton-bar" style={{ width: '52px', display: 'block' }} />
                   </td>
                   <td>
-                    <span className="skeleton-bar" style={{ width: '64px' }} />
-                  </td>
-                  <td>
-                    <span className="skeleton-bar" style={{ width: '128px' }} />
-                  </td>
-                  <td>
-                    <span className="skeleton-bar" style={{ width: '68px' }} />
-                  </td>
-                  <td>
-                    <span className="skeleton-bar" style={{ width: '76px' }} />
-                  </td>
-                  <td>
-                    <span className="skeleton-bar" style={{ width: '32px' }} />
-                  </td>
-                  <td>
-                    <span className="skeleton-bar" style={{ width: '210px' }} />
+                    <span className="skeleton-bar" style={{ width: '14px', display: 'block' }} />
                   </td>
                 </tr>
               ))}
@@ -246,221 +220,129 @@ export function UsersTablePanel({
           </table>
         </div>
       ) : users.length === 0 ? (
-        <div className="empty-state">
-          {hasFilters ? 'No users match the current search or filter.' : 'No users returned.'}
+        <div className="empty-state users-empty-state">
+          <p>{hasFilters ? '没有符合当前筛选条件的用户。' : '暂无用户账户。'}</p>
+          {hasFilters && (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onClearFilters}>
+              清除筛选
+            </button>
+          )}
         </div>
       ) : (
-        <div className="table-wrap">
-          <table className="data-table">
+        <div className="table-wrap users-table-wrap">
+          <table className="data-table table--cards-mobile users-table">
             <thead>
               <tr>
-                <th>ID</th>
-                <th>Username</th>
-                <th>Role</th>
-                <th>Status</th>
-                <th>Max Bitrate</th>
-                <th>Max Sessions</th>
-                <th>Capabilities</th>
-                <th>Libraries</th>
-                <th>Parental / Tags</th>
-                <th>Policy Ver</th>
-                <th>Actions</th>
+                <th className="users-col-check">
+                  <input
+                    type="checkbox"
+                    aria-label="选择当前页可停用的全部用户"
+                    checked={allEligibleSelected}
+                    ref={(el) => {
+                      if (el) {
+                        el.indeterminate = someEligibleSelected;
+                      }
+                    }}
+                    disabled={eligibleIds.length === 0 || batchBusy}
+                    onChange={() => onToggleSelectAllVisible(eligibleIds, allEligibleSelected)}
+                  />
+                </th>
+                <th>用户</th>
+                <th>角色</th>
+                <th>访问范围</th>
+                <th>状态</th>
+                <th className="users-col-chevron">
+                  <span className="users-sr-only">详情</span>
+                </th>
               </tr>
             </thead>
             <tbody>
               {users.map((user) => {
-                const sessionsExpanded = expandedSessionsUserId === user.id;
-                const userSessions = sessionsByUser[user.id] ?? [];
-                const sessionsLoading = loadingSessionsUserId === user.id;
-                const statusBusy = togglingUserId === user.id;
+                const isSelf = user.id === currentUserId;
+                const selectable = isUserSelectableForBatchDisable(user, currentUserId);
+                const checked = selectedSet.has(user.id);
+                const isEditing = editingUserId === user.id;
+                const scope = formatAccessScope(user, libraries);
 
                 return (
-                  <Fragment key={user.id}>
-                    <tr
-                      className={
-                        editingUserId === user.id || resetPasswordUserId === user.id
-                          ? 'is-selected'
-                          : undefined
+                  <tr
+                    key={user.id}
+                    className={`is-clickable${isEditing || checked ? ' is-selected' : ''}`}
+                    tabIndex={0}
+                    onClick={() => onOpenUserDetail(user)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onOpenUserDetail(user);
                       }
+                    }}
+                  >
+                    <td
+                      className="users-col-check"
+                      data-label="选择"
+                      onClick={(e) => e.stopPropagation()}
                     >
-                      <td className="mono">{user.id}</td>
-                      <td>
-                        <strong>{user.username}</strong>
-                        {user.id === currentUserId && <span className="badge badge-acc">you</span>}
-                      </td>
-                      <td>
+                      <input
+                        type="checkbox"
+                        aria-label={`选择用户 ${user.username}`}
+                        checked={checked}
+                        disabled={!selectable || batchBusy}
+                        title={
+                          isSelf
+                            ? '不能停用当前登录的管理员账户'
+                            : user.disabled
+                              ? '该账户已停用'
+                              : undefined
+                        }
+                        onChange={() => onToggleSelectUser(user.id)}
+                      />
+                    </td>
+
+                    <td className="users-col-identity" data-label="用户">
+                      <div className="users-identity">
                         <span
-                          className={`badge ${user.role === 'admin' ? 'badge-acc' : 'badge-neutral'}`}
+                          className={`users-avatar${user.role === 'admin' ? ' is-admin' : ''}`}
+                          aria-hidden="true"
                         >
-                          {user.role}
+                          {getUserInitial(user.username)}
                         </span>
-                      </td>
-                      <td>
-                        <span className={`badge ${user.disabled ? 'badge-err' : 'badge-ok'}`}>
-                          {user.disabled ? 'disabled' : 'active'}
+                        <span className="users-identity-name" translate="no">
+                          {user.username}
                         </span>
-                      </td>
-                      <td className="mono">{formatBitrate(user.max_bitrate_bps)}</td>
-                      <td className="mono">
-                        {user.max_active_sessions > 0 ? user.max_active_sessions : 'Unlimited'}
-                      </td>
-                      <td>
-                        <div className="tag-row">
-                          <span
-                            className={`badge ${user.allow_transcode ? 'badge-ok' : 'badge-neutral'}`}
-                          >
-                            {user.allow_transcode ? 'transcode' : 'no-transcode'}
-                          </span>
-                          <span
-                            className={`badge ${user.allow_download ? 'badge-ok' : 'badge-neutral'}`}
-                          >
-                            {user.allow_download ? 'download' : 'no-download'}
-                          </span>
-                        </div>
-                      </td>
-                      <td>{renderUserLibrariesCell(user, libraries)}</td>
-                      <td className="mono">
-                        {formatParentalRatingLabel(user.max_parental_rating)}
-                        {user.blocked_tags && user.blocked_tags.length > 0
-                          ? ` · -${user.blocked_tags.length} tags`
-                          : ''}
-                      </td>
-                      <td className="mono">v{user.policy_version}</td>
-                      <td>
-                        <div className="action-row">
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-sm"
-                            onClick={() => onStartEditPolicy(user)}
-                          >
-                            Edit Policy
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-sm"
-                            aria-expanded={sessionsExpanded}
-                            onClick={() => onToggleSessionsPanel(user.id)}
-                          >
-                            {sessionsExpanded ? 'Hide Sessions' : 'Sessions'}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-sm"
-                            onClick={() => onStartResetPassword(user)}
-                          >
-                            Reset Password
-                          </button>
-                          {user.disabled ? (
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              disabled={statusBusy}
-                              onClick={() => onEnableUser(user)}
-                            >
-                              {statusBusy ? 'Enabling...' : 'Re-enable'}
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn btn-danger btn-sm"
-                              disabled={statusBusy || user.id === currentUserId}
-                              onClick={() => onRequestDisableUser(user)}
-                            >
-                              {statusBusy ? 'Disabling...' : 'Disable'}
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
+                        {isSelf && <span className="badge badge-acc">当前账户</span>}
+                      </div>
+                    </td>
 
-                    {sessionsExpanded && (
-                      <tr className="subpanel-row">
-                        <td colSpan={11}>
-                          <div className="subpanel">
-                            <div className="panel-header">
-                              <div>
-                                <h3 className="subpanel-title">
-                                  Active Sessions: {user.username} ({userSessions.length})
-                                </h3>
-                                <p className="panel-subtitle">
-                                  <code>GET /admin/v1/users/{user.id}/sessions</code>
-                                </p>
-                              </div>
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                disabled={sessionsLoading}
-                                onClick={() => onRefreshUserSessions(user.id)}
-                              >
-                                {sessionsLoading ? 'Refreshing...' : 'Refresh Sessions'}
-                              </button>
-                            </div>
+                    <td data-label="角色">
+                      <span
+                        className={`badge ${user.role === 'admin' ? 'badge-acc' : 'badge-neutral'}`}
+                      >
+                        {formatUserRoleLabel(user.role)}
+                      </span>
+                    </td>
 
-                            {sessionsLoading && userSessions.length === 0 ? (
-                              <div className="empty-state">Loading active sessions...</div>
-                            ) : userSessions.length === 0 ? (
-                              <div className="empty-state">No active sessions for this user.</div>
-                            ) : (
-                              <div className="table-wrap">
-                                <table className="data-table">
-                                  <thead>
-                                    <tr>
-                                      <th>Session ID</th>
-                                      <th>Client</th>
-                                      <th>Device ID</th>
-                                      <th>Protocol</th>
-                                      <th>Last Seen</th>
-                                      <th>Expires</th>
-                                      <th>Actions</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {userSessions.map((sess) => {
-                                      const revoking = revokingSessionId === sess.id;
-                                      return (
-                                        <tr key={sess.id}>
-                                          <td className="mono">{sess.id}</td>
-                                          <td>{sess.client_name || '—'}</td>
-                                          <td className="mono">{sess.device_id || '—'}</td>
-                                          <td>
-                                            <span className="badge badge-acc">
-                                              {sess.protocol || 'native'}
-                                            </span>
-                                          </td>
-                                          <td className="mono">
-                                            {formatTimestamp(sess.last_seen_at)}
-                                          </td>
-                                          <td className="mono">
-                                            {formatTimestamp(sess.expires_at)}
-                                          </td>
-                                          <td>
-                                            <button
-                                              type="button"
-                                              className="btn btn-danger btn-sm"
-                                              disabled={revoking}
-                                              onClick={() =>
-                                                onRequestRevokeUserSession(
-                                                  user.id,
-                                                  user.username,
-                                                  sess.id,
-                                                )
-                                              }
-                                            >
-                                              {revoking ? 'Revoking...' : 'Revoke'}
-                                            </button>
-                                          </td>
-                                        </tr>
-                                      );
-                                    })}
-                                  </tbody>
-                                </table>
-                              </div>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    )}
-                  </Fragment>
+                    <td data-label="访问范围">
+                      <div className="users-scope">
+                        <span className="users-scope-primary" title={scope.tooltip}>
+                          {scope.primary}
+                        </span>
+                        <span className="users-scope-caps">{scope.capabilities}</span>
+                      </div>
+                    </td>
+
+                    <td data-label="状态">
+                      <span className={`badge ${user.disabled ? 'badge-neutral' : 'badge-ok'}`}>
+                        {user.disabled ? '已停用' : '正常'}
+                      </span>
+                    </td>
+
+                    <td className="users-col-chevron" data-label="操作">
+                      <span className="users-row-chevron" aria-hidden="true">
+                        <span className="users-row-chevron-mobile-label">管理</span>
+                        <AdminIcon name="chevronRight" size={16} />
+                      </span>
+                    </td>
+                  </tr>
                 );
               })}
             </tbody>
@@ -469,10 +351,10 @@ export function UsersTablePanel({
       )}
 
       {showPagination && (
-        <div className="diag-pagination" role="navigation" aria-label="Users pagination">
+        <div className="users-pagination" role="navigation" aria-label="用户分页">
           <span className="muted-mono">
-            Page {pageNumber} · Showing {users.length} user(s)
-            {hasMore ? ' · More available' : ' · End of results'}
+            第 {pageNumber} 页 · 当前显示 {users.length} 位用户
+            {hasMore ? ' · 还有更多' : ' · 已到末尾'}
           </span>
           <div className="action-row">
             {pageIndex > 1 && (
@@ -482,7 +364,7 @@ export function UsersTablePanel({
                 disabled={loading}
                 onClick={onFirstPage}
               >
-                First
+                首页
               </button>
             )}
             <button
@@ -491,7 +373,7 @@ export function UsersTablePanel({
               disabled={pageIndex === 0 || loading}
               onClick={onPrevPage}
             >
-              Previous
+              上一页
             </button>
             <button
               type="button"
@@ -499,7 +381,7 @@ export function UsersTablePanel({
               disabled={!hasMore || loading}
               onClick={onNextPage}
             >
-              Next
+              下一页
             </button>
           </div>
         </div>

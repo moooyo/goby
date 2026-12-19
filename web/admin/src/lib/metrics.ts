@@ -73,10 +73,10 @@ export function evaluateHealthAlerts(
   if (health && health.status !== 'ok') {
     alerts.push({
       id: 'node_health',
-      label: 'Node Readiness',
+      label: '节点就绪状态',
       severity: 'err',
       value: health.status,
-      detail: `Node ${health.node_id} reported non-ok health status`,
+      detail: `节点 ${health.node_id} 返回异常状态`,
     });
   }
 
@@ -90,10 +90,10 @@ export function evaluateHealthAlerts(
     const running = byName.get('goby_jobs_running') ?? 0;
     alerts.push({
       id: 'jobs',
-      label: 'Background Jobs',
+      label: '后台任务队列',
       severity: failed > 0 ? 'err' : 'ok',
-      value: failed > 0 ? `${failed} failed` : 'Healthy',
-      detail: `${running} running · ${queued} queued · ${failed} failed`,
+      value: failed > 0 ? `${failed} 个失败` : '运行正常',
+      detail: `${running} 进行中 · ${queued} 排队中 · ${failed} 失败`,
     });
   }
 
@@ -103,13 +103,13 @@ export function evaluateHealthAlerts(
     const severity: HealthAlertSeverity = !ready ? 'err' : restarts > 0 ? 'warn' : 'ok';
     alerts.push({
       id: 'search',
-      label: 'Search Index',
+      label: '搜索索引 (Tantivy)',
       severity,
-      value: ready ? 'Ready' : 'Not Ready',
+      value: ready ? '已就绪' : '未就绪',
       detail:
         restarts > 0
-          ? `Tantivy subprocess restarted ${restarts} time(s)`
-          : 'Tantivy index caught up',
+          ? `Tantivy 索引进程已重启 ${restarts} 次`
+          : 'Tantivy 索引已同步',
     });
   }
 
@@ -117,12 +117,12 @@ export function evaluateHealthAlerts(
     const stale = (byName.get('goby_identity_revocation_stale') ?? 0) >= 1;
     alerts.push({
       id: 'revocation',
-      label: 'Revocation Cache',
+      label: '吊销状态缓存',
       severity: stale ? 'err' : 'ok',
-      value: stale ? 'Stale' : 'Fresh',
+      value: stale ? '已过期' : '已同步',
       detail: stale
-        ? 'Freshness fuse tripped — ticket validation is failing closed'
-        : 'Cross-node revocation bus synchronized',
+        ? '新鲜度熔断已触发，令牌校验将按安全策略拒绝'
+        : '跨节点吊销总线状态正常',
     });
   }
 
@@ -131,13 +131,13 @@ export function evaluateHealthAlerts(
     const used = byName.get('goby_scheduler_used_slots');
     const max = byName.get('goby_scheduler_max_slots');
     const slotDetail =
-      used !== undefined && max !== undefined ? `${used}/${max} slots busy · ` : '';
+      used !== undefined && max !== undefined ? `已用 ${used}/${max} 路 · ` : '';
     alerts.push({
       id: 'scheduler',
-      label: 'Transcode Pool',
+      label: '转码调度池',
       severity: rejects > 0 ? 'warn' : 'ok',
-      value: rejects > 0 ? `${rejects} rejects` : 'Nominal',
-      detail: `${slotDetail}${rejects} pool-busy rejection(s)`,
+      value: rejects > 0 ? `${rejects} 次繁忙拒绝` : '运行正常',
+      detail: `${slotDetail}累计 ${rejects} 次槽位繁忙拒绝`,
     });
   }
 
@@ -148,10 +148,10 @@ export function evaluateHealthAlerts(
     const goroutineWarn = goroutines >= 2000;
     alerts.push({
       id: 'go_runtime',
-      label: 'Go Runtime',
+      label: 'Go 运行时',
       severity: heapWarn || goroutineWarn ? 'warn' : 'ok',
       value: formatBytes(heapBytes),
-      detail: `${goroutines.toLocaleString()} goroutines · heap ${formatBytes(heapBytes)}`,
+      detail: `${goroutines.toLocaleString('zh-CN')} 个协程 · 堆内存 ${formatBytes(heapBytes)}`,
     });
   }
 

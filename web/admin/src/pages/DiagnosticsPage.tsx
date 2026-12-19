@@ -10,6 +10,7 @@ import type {
   MediaDuplicateGroup,
   ReprobeLibraryScope,
 } from '../api/adminClient';
+import { AdminIcon } from '../components/AdminIcons';
 import { useToast } from '../components/ToastStack';
 import { DiagnosticsDuplicatesList } from './diagnostics/DiagnosticsDuplicatesList';
 import { DiagnosticsFiltersPanel } from './diagnostics/DiagnosticsFiltersPanel';
@@ -20,6 +21,8 @@ import {
   CATEGORY_TABS,
   collectSelectableItemIds,
   computePagination,
+  diagnosticTabId,
+  diagnosticTabPanelId,
   duplicateGroupKey,
   EMPTY_SUMMARY,
   formatBatchRescrapeSummary,
@@ -65,6 +68,7 @@ export function DiagnosticsPage({
   const [busyActionKeys, setBusyActionKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedItemIds, setSelectedItemIds] = useState<ReadonlySet<number>>(() => new Set());
   const [batchRescraping, setBatchRescraping] = useState(false);
+  const [batchStopping, setBatchStopping] = useState(false);
   const [batchRescrapeProgress, setBatchRescrapeProgress] = useState<{
     done: number;
     total: number;
@@ -75,11 +79,13 @@ export function DiagnosticsPage({
   const [batchReprobing, setBatchReprobing] = useState(false);
   const [merging, setMerging] = useState(false);
   const mountedRef = useRef(true);
+  const cancelBatchRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      cancelBatchRef.current = true;
     };
   }, []);
 
@@ -261,11 +267,18 @@ export function DiagnosticsPage({
     }
   }
 
+  function handleStopBatchRescrape() {
+    cancelBatchRef.current = true;
+    setBatchStopping(true);
+  }
+
   async function handleBatchRescrape() {
     const ids = [...selectedOnPageIds];
     if (ids.length === 0 || batchRescraping) {
       return;
     }
+    cancelBatchRef.current = false;
+    setBatchStopping(false);
     setBatchRescraping(true);
     setBatchRescrapeProgress({ done: 0, total: ids.length });
 
@@ -273,14 +286,16 @@ export function DiagnosticsPage({
     let failed = 0;
     let done = 0;
     let nextIdx = 0;
+    const processedIds = new Set<number>();
     const concurrency = Math.min(4, ids.length);
 
     const runWorker = async () => {
-      while (nextIdx < ids.length && mountedRef.current) {
+      while (nextIdx < ids.length && mountedRef.current && !cancelBatchRef.current) {
         const id = ids[nextIdx++];
         try {
           await client.rescrapeItem(id);
           queued += 1;
+          processedIds.add(id);
         } catch {
           failed += 1;
         } finally {
@@ -297,13 +312,31 @@ export function DiagnosticsPage({
       if (!mountedRef.current) {
         return;
       }
-      const outcome = formatBatchRescrapeSummary(queued, failed);
+      const wasCancelled = cancelBatchRef.current;
+      const skipped = wasCancelled ? Math.max(0, ids.length - done) : 0;
+      const outcome = formatBatchRescrapeSummary(queued, failed, skipped);
       pushToast(outcome.tone, outcome.message);
-      setSelectedItemIds(new Set());
-      queryCache.invalidateMany(['diagnostics', 'jobs']);
+      if (wasCancelled) {
+        setSelectedItemIds((prev) => {
+          const remaining = new Set<number>();
+          for (const id of prev) {
+            if (!processedIds.has(id)) {
+              remaining.add(id);
+            }
+          }
+          return remaining;
+        });
+      } else {
+        setSelectedItemIds(new Set());
+      }
+      if (queued > 0) {
+        queryCache.invalidateMany(['diagnostics', 'jobs']);
+      }
     } finally {
+      cancelBatchRef.current = false;
       if (mountedRef.current) {
         setBatchRescraping(false);
+        setBatchStopping(false);
         setBatchRescrapeProgress(null);
       }
     }
@@ -343,11 +376,11 @@ export function DiagnosticsPage({
     markBusy(key);
     try {
       const res = await client.rescrapeItem(entry.item_id);
-      const label = entry.title ? `"${entry.title}"` : `item #${entry.item_id}`;
-      pushToast('ok', `Queued metadata scrape job #${res.job_id} for ${label}.`);
+      const label = entry.title ? `「${entry.title}」` : `条目 #${entry.item_id}`;
+      pushToast('ok', `已为 ${label} 创建元数据刮削任务 #${res.job_id}。`);
       queryCache.invalidateMany(['diagnostics', 'jobs']);
     } catch (err: unknown) {
-      pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue metadata scrape.');
+      pushToast('err', err instanceof Error ? err.message : '加入元数据刮削任务失败。');
     } finally {
       clearBusy(key);
     }
@@ -361,11 +394,11 @@ export function DiagnosticsPage({
     markBusy(key);
     try {
       const res = await client.reimportItemSidecars(entry.item_id);
-      const label = entry.title ? `"${entry.title}"` : `item #${entry.item_id}`;
-      pushToast('ok', `Queued local sidecar import job #${res.job_id} for ${label}.`);
+      const label = entry.title ? `「${entry.title}」` : `条目 #${entry.item_id}`;
+      pushToast('ok', `已为 ${label} 创建本地附属文件导入任务 #${res.job_id}。`);
       queryCache.invalidateMany(['diagnostics', 'jobs']);
     } catch (err: unknown) {
-      pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue local sidecar import.');
+      pushToast('err', err instanceof Error ? err.message : '加入本地附属文件导入任务失败。');
     } finally {
       clearBusy(key);
     }
@@ -379,10 +412,10 @@ export function DiagnosticsPage({
     markBusy(key);
     try {
       const res = await client.reprobeAsset(entry.asset_id);
-      pushToast('ok', `Queued re-probe job #${res.job_id} for asset #${res.asset_id}.`);
+      pushToast('ok', `已为资源 #${res.asset_id} 创建重新探测任务 #${res.job_id}。`);
       queryCache.invalidateMany(['diagnostics', 'jobs']);
     } catch (err: unknown) {
-      pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue asset re-probe.');
+      pushToast('err', err instanceof Error ? err.message : '加入重新探测任务失败。');
     } finally {
       clearBusy(key);
     }
@@ -400,13 +433,13 @@ export function DiagnosticsPage({
       pushToast(
         'ok',
         prefix
-          ? `Queued folder rescan job #${res.job_id} for "${prefix}".`
-          : `Queued full library rescan job #${res.job_id} for "${entry.library_name}".`,
+          ? `已为目录「${prefix}」创建重扫任务 #${res.job_id}。`
+          : `已为媒体库「${entry.library_name}」创建全量重扫任务 #${res.job_id}。`,
       );
       setPendingConfirm(null);
       queryCache.invalidateMany(['diagnostics', 'jobs']);
     } catch (err: unknown) {
-      pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue folder rescan.');
+      pushToast('err', err instanceof Error ? err.message : '加入目录重扫任务失败。');
       setPendingConfirm(null);
     } finally {
       clearBusy(key);
@@ -417,15 +450,16 @@ export function DiagnosticsPage({
     const prefix = parentDirPrefix(entry.rel_path ?? '');
     if (!prefix) {
       setPendingConfirm({
-        title: `Force Full Rescan of Library "${entry.library_name}"?`,
+        title: `确认全量重扫媒体库「${entry.library_name}」？`,
         description: (
           <p style={{ margin: 0 }}>
-            <code>{entry.rel_path || '(library root)'}</code> sits at the root of{' '}
-            <strong>{entry.library_name}</strong> (no parent subfolder prefix). Confirming will
-            enqueue a <strong>forced full-library scan</strong> across the entire library.
+            <code>{entry.rel_path || '（媒体库根目录）'}</code> 位于媒体库{' '}
+            <strong>{entry.library_name}</strong> 根目录（无子目录前缀）。确认后将对整个媒体库执行
+            <strong>强制全量扫描</strong>。
           </p>
         ),
-        confirmLabel: 'Rescan Full Library',
+        confirmLabel: '全量重扫',
+        cancelLabel: '取消',
         variant: 'danger',
         onConfirm: () => void executeRescanEntry(entry),
       });
@@ -434,18 +468,23 @@ export function DiagnosticsPage({
     void executeRescanEntry(entry);
   }
 
-  async function executeBatchReprobe(libraryId: number, libraryName: string, scope: ReprobeLibraryScope) {
+  async function executeBatchReprobe(
+    libraryId: number,
+    libraryName: string,
+    scope: ReprobeLibraryScope,
+  ) {
     setBatchReprobing(true);
     try {
       const res = await client.reprobeLibrary(libraryId, { scope });
+      const scopeLabel = res.scope === 'failed' ? '失败' : res.scope === 'pending' ? '待探测' : '全部';
       pushToast(
         'ok',
-        `Queued ${res.jobs_enqueued} re-probe job(s) across ${res.matched_assets} ${res.scope} asset(s) in "${libraryName}".`,
+        `已在媒体库「${libraryName}」中为 ${res.matched_assets} 个${scopeLabel}资源入队 ${res.jobs_enqueued} 个重新探测任务。`,
       );
       setPendingConfirm(null);
       queryCache.invalidateMany(['diagnostics', 'jobs']);
     } catch (err: unknown) {
-      pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue batch re-probe.');
+      pushToast('err', err instanceof Error ? err.message : '批量重新探测入队失败。');
       setPendingConfirm(null);
     } finally {
       setBatchReprobing(false);
@@ -461,16 +500,17 @@ export function DiagnosticsPage({
     setPendingConfirm({
       title:
         scope === 'failed'
-          ? `Re-probe All Failed Assets in "${libraryName}"`
-          : `Re-probe All Pending Assets in "${libraryName}"`,
+          ? `重新探测「${libraryName}」中全部失败资源？`
+          : `重新探测「${libraryName}」中全部等待探测资源？`,
       description: (
         <p style={{ margin: 0 }}>
-          Reset matching <strong>{scope}</strong> active assets in library{' '}
-          <strong>{libraryName}</strong> (#{libraryId}) and enqueue background Rust probe and index
-          build jobs?
+          将重置媒体库 <strong>{libraryName}</strong>（#{libraryId}）下所有
+          <strong>{scope === 'failed' ? '探测失败' : '等待探测'}</strong>
+          的活跃资源，并在后台重新排队执行媒体探针与索引构建任务。
         </p>
       ),
-      confirmLabel: scope === 'failed' ? 'Confirm Re-probe Failed' : 'Confirm Re-probe Pending',
+      confirmLabel: scope === 'failed' ? '确认重探失败项' : '确认重探待处理项',
+      cancelLabel: '取消',
       variant: 'primary',
       onConfirm: () => void executeBatchReprobe(libraryId, libraryName, scope),
     });
@@ -485,12 +525,12 @@ export function DiagnosticsPage({
       });
       pushToast(
         'ok',
-        `Merged ${res.merged_source_ids.length} item(s) into #${res.target_item_id} (${res.moved_versions} version(s) moved, ${res.merged_playstates} playstate(s) merged).`,
+        `已将 ${res.merged_source_ids.length} 个重复条目合并至 #${res.target_item_id}（迁移 ${res.moved_versions} 个版本，合并 ${res.merged_playstates} 条播放记录）。`,
       );
       setPendingConfirm(null);
       queryCache.invalidate('diagnostics');
     } catch (err: unknown) {
-      pushToast('err', err instanceof Error ? err.message : 'Failed to merge duplicate items.');
+      pushToast('err', err instanceof Error ? err.message : '合并重复条目失败。');
       setPendingConfirm(null);
     } finally {
       setMerging(false);
@@ -509,21 +549,21 @@ export function DiagnosticsPage({
       return;
     }
     setPendingConfirm({
-      title: `Merge Duplicate Group into #${targetItem.item_id}`,
+      title: `确认将重复组条目合并至 #${targetItem.item_id}？`,
       description: (
         <>
           <p style={{ margin: '0 0 8px' }}>
-            Keep <strong>{targetItem.title}</strong> (<code>#{targetItem.item_id}</code>) and
-            losslessly merge <strong>{sourceItems.length}</strong> duplicate item(s):{' '}
-            {sourceItems.map((s) => `#${s.item_id} (${s.title})`).join(', ')}.
+            将保留 <strong>{targetItem.title}</strong>（<code>#{targetItem.item_id}</code>），并无损合并其余{' '}
+            <strong>{sourceItems.length}</strong> 个重复条目：
+            {sourceItems.map((s) => `#${s.item_id}（${s.title}）`).join('、')}。
           </p>
           <p style={{ margin: 0 }}>
-            All media versions, playstates, collections, and external IDs from the merged items will
-            be moved into the target item.
+            被合并条目的媒体版本、播放进度、合集归属与外部编号将一并迁移至保留条目。
           </p>
         </>
       ),
-      confirmLabel: 'Confirm Merge',
+      confirmLabel: '确认合并',
+      cancelLabel: '取消',
       variant: 'danger',
       onConfirm: () =>
         void executeMergeGroup(
@@ -544,32 +584,34 @@ export function DiagnosticsPage({
 
   return (
     <section className="page">
-      <header className="page-header">
-        <div>
-          <h1 className="page-title">Media Health &amp; Diagnostics</h1>
+      <header className="page-header diag-page-header">
+        <div className="diag-header-copy">
+          <h1 className="page-title">媒体健康</h1>
           <p className="page-subtitle">
-            Inspect unmatched catalog items, missing posters, failed or pending probes, missing files, and duplicate entries.
+            集中排查待补全元数据、缺少海报、探针失败、缺失文件与重复条目，并快速触发修复任务。
           </p>
         </div>
-        <div className="page-actions">
+        <div className="page-actions diag-header-actions">
           {summary.orphan_assets > 0 && (
             <button
               type="button"
               className="badge badge-warn badge-interactive"
-              title="Active assets not attached to any media version — click for remediation guidance"
+              title="存在未关联到媒体版本的活跃文件，点击查看处理建议"
               onClick={() => setOrphanNoticeDismissed(false)}
             >
-              Orphan Assets: {summary.orphan_assets}
+              <AdminIcon name="alert" size={13} />
+              <span>孤立文件：{summary.orphan_assets}</span>
             </button>
           )}
-          {refreshedAt && <span className="muted-mono">Updated {refreshedAt}</span>}
+          {refreshedAt && <span className="muted-mono">更新于 {refreshedAt}</span>}
           <button
             type="button"
             className="btn btn-primary"
             onClick={() => void handleRefresh()}
             disabled={refreshBusy}
           >
-            {refreshBusy ? 'Refreshing...' : 'Refresh'}
+            <AdminIcon name="refresh" size={15} />
+            <span>{refreshBusy ? '刷新中…' : '刷新'}</span>
           </button>
         </div>
       </header>
@@ -590,9 +632,8 @@ export function DiagnosticsPage({
       {summary.orphan_assets > 0 && !orphanNoticeDismissed && (
         <div className="alert alert-warn diag-error-banner" role="status">
           <span>
-            <strong>{summary.orphan_assets} orphan asset(s):</strong> active media files not
-            attached to any catalog version (usually from an interrupted scan or moved files).
-            Re-scan the affected library or verify missing files to reconcile them.
+            <strong>发现 {summary.orphan_assets} 个孤立文件：</strong>
+            这些活跃媒体文件尚未挂载到任何条目版本（通常由扫描中断或移动文件引起）。建议重新扫描对应媒体库，或核对缺失文件以完成对账。
           </span>
           <div className="action-row">
             <button
@@ -600,7 +641,7 @@ export function DiagnosticsPage({
               className="btn btn-ghost btn-sm"
               onClick={handleOpenLibraries}
             >
-              Re-scan in Libraries
+              前往媒体库重扫
             </button>
             {summary.missing_assets > 0 && category !== 'missing_files' && (
               <button
@@ -608,16 +649,16 @@ export function DiagnosticsPage({
                 className="btn btn-ghost btn-sm"
                 onClick={() => handleSelectCategory('missing_files')}
               >
-                Verify Missing Files
+                核对缺失文件
               </button>
             )}
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              aria-label="Dismiss orphan assets notice"
+              aria-label="关闭孤立文件提示"
               onClick={() => setOrphanNoticeDismissed(true)}
             >
-              Dismiss
+              忽略
             </button>
           </div>
         </div>
@@ -631,19 +672,24 @@ export function DiagnosticsPage({
             className="btn btn-ghost btn-sm"
             onClick={() => void handleRefresh()}
           >
-            Retry
+            重试
           </button>
         </div>
       )}
 
-      <div className="panel" role="tabpanel" aria-label={activeTabMeta.label}>
+      <div
+        id={diagnosticTabPanelId(category)}
+        className="panel"
+        role="tabpanel"
+        aria-labelledby={diagnosticTabId(category)}
+      >
         <div className="panel-header">
           <div>
             <h2 className="panel-title">{activeTabMeta.label}</h2>
             <p className="panel-subtitle">
               {totalCount > 0
-                ? `${totalCount} matching record(s) in current filter`
-                : 'No matching issues in current filter'}
+                ? `当前筛选下共 ${totalCount} 条记录`
+                : '当前筛选下暂无异常记录'}
             </p>
           </div>
 
@@ -656,16 +702,27 @@ export function DiagnosticsPage({
                 onClick={() => void handleBatchRescrape()}
               >
                 {batchRescraping && batchRescrapeProgress
-                  ? `Rescraping ${batchRescrapeProgress.done}/${batchRescrapeProgress.total}...`
-                  : `Batch Rescrape Selected (${selectedOnPageIds.length})`}
+                  ? `批量刮削中 ${batchRescrapeProgress.done}/${batchRescrapeProgress.total}…`
+                  : `批量刮削所选 (${selectedOnPageIds.length})`}
               </button>
+              {batchRescraping && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={batchStopping}
+                  onClick={handleStopBatchRescrape}
+                >
+                  <AdminIcon name="stop" size={14} />
+                  <span>{batchStopping ? '正在停止…' : '停止'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
                 disabled={allPageSelected || batchRescraping}
                 onClick={handleSelectAllOnPage}
               >
-                Select all on page
+                全选当前页
               </button>
               <button
                 type="button"
@@ -673,7 +730,7 @@ export function DiagnosticsPage({
                 disabled={selectedOnPageIds.length === 0 || batchRescraping}
                 onClick={handleClearSelection}
               >
-                Clear selection
+                取消选择
               </button>
             </div>
           )}
@@ -682,7 +739,7 @@ export function DiagnosticsPage({
             <div className="diag-batch-bar">
               {parsedLibraryId === undefined && (
                 <label className="inline-select-label" htmlFor="diag-batch-library">
-                  <span>Target library</span>
+                  <span>目标媒体库</span>
                   <select
                     id="diag-batch-library"
                     className="compact-select"
@@ -703,7 +760,7 @@ export function DiagnosticsPage({
                 disabled={!effectiveBatchLibrary || batchReprobing}
                 onClick={handleRequestBatchReprobe}
               >
-                {category === 'probe_failed' ? 'Re-probe All Failed' : 'Re-probe All Pending'}
+                {category === 'probe_failed' ? '重探全部失败项' : '重探全部待处理项'}
               </button>
               {category === 'probe_failed' && (
                 <button
@@ -711,7 +768,7 @@ export function DiagnosticsPage({
                   className="btn btn-ghost btn-sm"
                   onClick={handleOpenLibraries}
                 >
-                  Background Jobs
+                  查看后台任务
                 </button>
               )}
             </div>
@@ -719,7 +776,40 @@ export function DiagnosticsPage({
         </div>
 
         {initialLoading && !report ? (
-          <div className="empty-state">Loading media health diagnostics...</div>
+          <div className="table-wrap" aria-busy="true" aria-label="正在加载媒体健康诊断数据">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>条目</th>
+                  <th>媒体库</th>
+                  <th>文件路径</th>
+                  <th>状态</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[0, 1, 2, 3].map((row) => (
+                  <tr key={row} className="skeleton-row">
+                    <td>
+                      <div className="skeleton-bar skeleton-bar--md" />
+                    </td>
+                    <td>
+                      <div className="skeleton-bar skeleton-bar--sm" />
+                    </td>
+                    <td>
+                      <div className="skeleton-bar" />
+                    </td>
+                    <td>
+                      <div className="skeleton-bar skeleton-bar--sm" />
+                    </td>
+                    <td>
+                      <div className="skeleton-bar skeleton-bar--md" />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : category === 'duplicates' ? (
           report && report.duplicates.length > 0 ? (
             <DiagnosticsDuplicatesList
@@ -779,7 +869,7 @@ export function DiagnosticsPage({
         {showPagination && (
           <div className="diag-pagination">
             <span className="muted-mono">
-              Showing {rangeStart}–{rangeEnd} of {totalCount}
+              显示第 {rangeStart}–{rangeEnd} 条，共 {totalCount} 条
             </span>
             <div className="action-row">
               <button
@@ -788,7 +878,7 @@ export function DiagnosticsPage({
                 disabled={!hasPrevPage || refreshBusy}
                 onClick={() => setOffset((prev) => Math.max(0, prev - pageLimit))}
               >
-                Previous
+                上一页
               </button>
               <button
                 type="button"
@@ -796,7 +886,7 @@ export function DiagnosticsPage({
                 disabled={!hasNextPage || refreshBusy}
                 onClick={() => setOffset((prev) => prev + pageLimit)}
               >
-                Next
+                下一页
               </button>
             </div>
           </div>
@@ -808,6 +898,7 @@ export function DiagnosticsPage({
         title={pendingConfirm?.title ?? ''}
         description={pendingConfirm?.description ?? null}
         confirmLabel={pendingConfirm?.confirmLabel}
+        cancelLabel={pendingConfirm?.cancelLabel ?? '取消'}
         variant={pendingConfirm?.variant ?? 'danger'}
         busy={confirmBusy}
         onConfirm={() => pendingConfirm?.onConfirm()}

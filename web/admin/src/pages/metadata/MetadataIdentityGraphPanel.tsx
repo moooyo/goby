@@ -7,7 +7,8 @@ import type {
   MetadataDocument,
   SplitVersionResult,
 } from '../../api/adminClient';
-import { describeMediaVersion, parsePositiveIdList } from './metadataHelpers';
+import { AdminIcon } from '../../components/AdminIcons';
+import { describeMediaVersion, formatItemKind, parsePositiveIdList } from './metadataHelpers';
 
 export interface MetadataIdentityGraphPanelProps {
   client: AdminClient;
@@ -108,7 +109,7 @@ export function MetadataIdentityGraphPanel({
       setMergeSearchResults(res.items ?? []);
       setMergeHasSearched(true);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to search items to merge.';
+      const msg = err instanceof Error ? err.message : '搜索待合并条目失败。';
       onError(msg, true);
     } finally {
       setMergeSearching(false);
@@ -136,17 +137,17 @@ export function MetadataIdentityGraphPanel({
       mergeTargetId.trim() || (loadedDoc ? String(loadedDoc.item_id) : itemIdInput.trim());
     const targetId = /^\d+$/.test(rawTarget) ? Number.parseInt(rawTarget, 10) : NaN;
     if (!Number.isSafeInteger(targetId) || targetId <= 0) {
-      onError('Enter a valid positive integer target item ID for merge.');
+      onError('请输入有效的正整数目标条目编号。');
       return;
     }
 
     const sourceIds = parsePositiveIdList(mergeSourceIdsInput);
     if (!sourceIds || sourceIds.length === 0) {
-      onError('Select or enter one or more positive integer source item IDs to merge.');
+      onError('请选择或输入至少一个正整数来源条目编号。');
       return;
     }
     if (sourceIds.includes(targetId)) {
-      onError(`Target item #${targetId} cannot also appear in source item IDs.`);
+      onError(`目标条目 #${targetId} 不能同时出现在来源条目列表中。`);
       return;
     }
 
@@ -158,13 +159,13 @@ export function MetadataIdentityGraphPanel({
     onError(null);
 
     if (!loadedDoc) {
-      onError('Load a catalog item first before splitting a media version.');
+      onError('请先加载媒体条目后再拆分版本。');
       return;
     }
     const rawVersion = effectiveSplitVersionRaw.trim();
     const versionId = /^\d+$/.test(rawVersion) ? Number.parseInt(rawVersion, 10) : NaN;
     if (!Number.isSafeInteger(versionId) || versionId <= 0) {
-      onError('Select a media version or enter a valid positive integer version ID to split.');
+      onError('请选择已关联版本或输入有效的正整数版本编号。');
       return;
     }
 
@@ -175,9 +176,9 @@ export function MetadataIdentityGraphPanel({
     <div className={embedded ? 'form-stack' : 'panel'}>
       <div className="panel-header">
         <div>
-          <h2 className="panel-title">Identity Graph — Merge &amp; Split</h2>
+          <h2 className="panel-title">条目合并与版本拆分</h2>
           <p className="panel-subtitle">
-            Transactionally merge duplicate items via <code>POST /admin/v1/items/merge</code> or split a multi-version asset via <code>POST /admin/v1/items/&#123;itemId&#125;/split</code> without losing user playstates.
+            在事务内无损合并重复条目，或将多版本条目中的单个版本拆分为独立条目，用户的观看进度会自动合并或保留。
           </p>
         </div>
       </div>
@@ -185,19 +186,20 @@ export function MetadataIdentityGraphPanel({
       <div className="split-grid">
         <div className="subpanel">
           <div>
-            <h3 className="subpanel-title">Merge Duplicate Items</h3>
+            <h3 className="subpanel-title">合并重复条目</h3>
             <p className="panel-subtitle">
-              Moves versions, playstates, collections, and external IDs from source items into one target item of the same library and kind.
+              将来源条目的媒体版本、观看进度、合集归属和外部编号迁移到同一媒体库及同类型的目标条目中。
             </p>
           </div>
 
           <form className="inline-form" onSubmit={handleMergeSearch}>
             <div className="field field-grow">
-              <label htmlFor="merge-search-query">Find Source Items to Add</label>
+              <label htmlFor="merge-search-query">查找待合并来源条目</label>
               <input
                 id="merge-search-query"
+                className="input"
                 type="text"
-                placeholder="Search duplicate title to add as chip..."
+                placeholder="搜索重复条目片名以加入列表…"
                 value={mergeSearchQuery}
                 onChange={(e) => setMergeSearchQuery(e.target.value)}
                 disabled={merging}
@@ -208,14 +210,15 @@ export function MetadataIdentityGraphPanel({
               className="btn btn-ghost btn-sm"
               disabled={mergeSearching || !mergeSearchQuery.trim()}
             >
-              {mergeSearching ? 'Searching...' : 'Find'}
+              <AdminIcon name="search" size={14} />
+              {mergeSearching ? '查找中…' : '查找'}
             </button>
           </form>
 
           {mergeHasSearched && (
             mergeSearchResults.length === 0 ? (
               <div className="muted-mono">
-                No catalog items matched &ldquo;{mergeSearchQuery.trim()}&rdquo;.
+                未找到与「{mergeSearchQuery.trim()}」匹配的媒体条目。
               </div>
             ) : (
               <div className="search-results-list" role="list">
@@ -223,7 +226,7 @@ export function MetadataIdentityGraphPanel({
                   const alreadyAdded = parsedMergeSourceIds.includes(item.id);
                   const isTarget = String(item.id) === mergeTargetId.trim();
                   return (
-                    <div key={item.id} className="search-result-item" role="listitem">
+                    <div key={item.id} className="search-result-item merge-result-row" role="listitem">
                       <span className="search-result-title">
                         {item.title}{' '}
                         <span className="muted-mono">
@@ -231,14 +234,14 @@ export function MetadataIdentityGraphPanel({
                         </span>
                       </span>
                       <span className="search-result-meta">
-                        <span className="badge badge-acc">{item.kind}</span>
+                        <span className="badge badge-acc">{formatItemKind(item.kind)}</span>
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
                           disabled={alreadyAdded || isTarget}
                           onClick={() => handleAddMergeSourceItem(item)}
                         >
-                          {isTarget ? 'Target' : alreadyAdded ? 'Added' : '+ Add Source'}
+                          {isTarget ? '目标条目' : alreadyAdded ? '已添加' : '添加来源'}
                         </button>
                       </span>
                     </div>
@@ -250,13 +253,14 @@ export function MetadataIdentityGraphPanel({
 
           <form className="form-stack" onSubmit={handleRequestMerge}>
             <div className="field">
-              <label htmlFor="merge-target-id">Target Item ID (kept)</label>
+              <label htmlFor="merge-target-id">目标条目编号（保留）</label>
               <input
                 id="merge-target-id"
+                className="input mono"
                 type="number"
                 min={1}
                 step={1}
-                placeholder={loadedDoc ? String(loadedDoc.item_id) : 'e.g. 10'}
+                placeholder={loadedDoc ? String(loadedDoc.item_id) : '例如 10'}
                 value={mergeTargetId}
                 onChange={(e) => setMergeTargetId(e.target.value)}
                 disabled={merging}
@@ -265,17 +269,17 @@ export function MetadataIdentityGraphPanel({
             </div>
 
             {parsedMergeSourceIds.length > 0 && (
-              <div className="chip-list" aria-label="Selected source items to merge">
+              <div className="chip-list" aria-label="已选待合并来源条目">
                 {parsedMergeSourceIds.map((id) => (
                   <span key={id} className="item-chip">
                     <span>
-                      {mergeSourceTitles[id] ? `${mergeSourceTitles[id]} ` : 'Item '}
+                      {mergeSourceTitles[id] ? `${mergeSourceTitles[id]} ` : '条目 '}
                       <code>#{id}</code>
                     </span>
                     <button
                       type="button"
                       className="item-chip-remove"
-                      aria-label={`Remove item #${id}`}
+                      aria-label={`移除条目 #${id}`}
                       onClick={() => handleRemoveMergeSourceId(id)}
                     >
                       &times;
@@ -286,12 +290,12 @@ export function MetadataIdentityGraphPanel({
             )}
 
             <div className="field">
-              <label htmlFor="merge-source-ids">Source Item IDs to Merge (comma-separated)</label>
+              <label htmlFor="merge-source-ids">待合并来源条目编号（逗号分隔）</label>
               <input
                 id="merge-source-ids"
                 type="text"
-                className="mono"
-                placeholder="e.g. 11, 12"
+                className="input mono"
+                placeholder="例如 11, 12"
                 value={mergeSourceIdsInput}
                 onChange={(e) => setMergeSourceIdsInput(e.target.value)}
                 disabled={merging}
@@ -305,7 +309,7 @@ export function MetadataIdentityGraphPanel({
                 className="btn btn-primary"
                 disabled={merging || !mergeSourceIdsInput.trim()}
               >
-                Review Merge
+                预览并确认合并
               </button>
             </div>
           </form>
@@ -313,31 +317,31 @@ export function MetadataIdentityGraphPanel({
 
         <div className="subpanel">
           <div>
-            <h3 className="subpanel-title">Split Version Off Selected Item</h3>
+            <h3 className="subpanel-title">拆分媒体版本</h3>
             <p className="panel-subtitle">
               {loadedDoc ? (
                 <>
-                  Detaches one <code>version_id</code> from item{' '}
-                  <code>#{loadedDoc.item_id}</code> into a new catalog item and copies playstates.
+                  从条目 <code>#{loadedDoc.item_id}</code> 中拆出单个媒体版本并创建独立条目，同时无损复制用户观看进度。
                 </>
               ) : (
-                'Load a catalog item above to inspect and split an attached media version.'
+                '请先在上方加载媒体条目，再查看并拆分其关联的媒体版本。'
               )}
             </p>
           </div>
 
           {!loadedDoc ? (
             <div className="empty-state">
-              Load a catalog item above to enable version splitting.
+              加载媒体条目后即可在此拆分多版本文件。
             </div>
           ) : (
             <>
               <form className="form-stack" onSubmit={handleRequestSplitVersion}>
                 {loadedVersions.length > 0 && (
                   <div className="field">
-                    <label htmlFor="split-version-select">Select Attached Version</label>
+                    <label htmlFor="split-version-select">选择已关联版本</label>
                     <select
                       id="split-version-select"
+                      className="select"
                       value={splitVersionSelect}
                       onChange={(e) => setSplitVersionSelect(e.target.value)}
                       disabled={splitting}
@@ -346,24 +350,25 @@ export function MetadataIdentityGraphPanel({
                         const info = describeMediaVersion(ver);
                         return (
                           <option key={ver.id} value={String(ver.id)}>
-                            #{ver.id} · {ver.label || 'Default'} ({info.summary}) — {info.filePath}
+                            #{ver.id} · {ver.label || '默认版本'}（{info.summary}）— {info.filePath}
                           </option>
                         );
                       })}
-                      <option value="__manual__">Enter custom version ID manually...</option>
+                      <option value="__manual__">手动输入版本编号…</option>
                     </select>
                   </div>
                 )}
 
                 {(loadedVersions.length === 0 || splitVersionSelect === '__manual__') && (
                   <div className="field">
-                    <label htmlFor="split-version-id">Version ID to Split</label>
+                    <label htmlFor="split-version-id">待拆分版本编号</label>
                     <input
                       id="split-version-id"
+                      className="input mono"
                       type="number"
                       min={1}
                       step={1}
-                      placeholder="e.g. 305"
+                      placeholder="例如 305"
                       value={splitVersionManual}
                       onChange={(e) => setSplitVersionManual(e.target.value)}
                       disabled={splitting}
@@ -373,11 +378,12 @@ export function MetadataIdentityGraphPanel({
                 )}
 
                 <div className="field">
-                  <label htmlFor="split-title">New Item Title (optional)</label>
+                  <label htmlFor="split-title">新条目片名（可选）</label>
                   <input
                     id="split-title"
+                    className="input"
                     type="text"
-                    placeholder="Leave blank to inherit source title"
+                    placeholder="留空则沿用原条目片名"
                     value={splitTitleInput}
                     onChange={(e) => setSplitTitleInput(e.target.value)}
                     disabled={splitting}
@@ -390,18 +396,18 @@ export function MetadataIdentityGraphPanel({
                     className="btn btn-primary"
                     disabled={splitting || !effectiveSplitVersionRaw.trim()}
                   >
-                    {splitting ? 'Splitting...' : 'Split Version'}
+                    {splitting ? '正在拆分…' : '拆分版本'}
                   </button>
                 </div>
               </form>
 
               {splitResult && (
-                <div className="alert" role="status">
+                <div className="alert alert-ok" role="status">
                   <div>
-                    Created new item <code>#{splitResult.new_item_id}</code> from item{' '}
-                    <code>#{splitResult.source_item_id}</code> (moved version{' '}
-                    <code>#{splitResult.moved_version_id}</code> · copied{' '}
-                    <strong>{splitResult.copied_playstates}</strong> playstate(s)).
+                    已从条目 <code>#{splitResult.source_item_id}</code> 拆出版本{' '}
+                    <code>#{splitResult.moved_version_id}</code>，创建新条目{' '}
+                    <code>#{splitResult.new_item_id}</code>（已复制{' '}
+                    <strong>{splitResult.copied_playstates}</strong> 条观看进度）。
                   </div>
                   <div className="action-row" style={{ marginTop: 8 }}>
                     <button
@@ -409,7 +415,7 @@ export function MetadataIdentityGraphPanel({
                       className="btn btn-ghost btn-sm"
                       onClick={() => onLoadItemById(splitResult.new_item_id)}
                     >
-                      Load Item #{splitResult.new_item_id}
+                      加载新条目 #{splitResult.new_item_id}
                     </button>
                   </div>
                 </div>

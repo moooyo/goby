@@ -1,6 +1,10 @@
 import type { MediaDuplicateGroup } from '../../api/adminClient';
 import { formatAdminHash } from '../../router';
-import { duplicateGroupKey, resolveDuplicateTargetId } from './diagnosticsHelpers';
+import {
+  duplicateGroupKey,
+  formatKindLabel,
+  resolveDuplicateTargetId,
+} from './diagnosticsHelpers';
 
 export interface DiagnosticsDuplicatesListProps {
   duplicates: MediaDuplicateGroup[];
@@ -36,13 +40,13 @@ export function DiagnosticsDuplicatesList({
                     group.match_type === 'external_id' ? 'badge-acc' : 'badge-warn'
                   }`}
                 >
-                  {group.match_type === 'external_id' ? 'External ID' : 'Title + Year'}
+                  {group.match_type === 'external_id' ? '外部编号相同' : '标题与年份相同'}
                 </span>
                 <code className="diag-match-key">{group.match_key}</code>
               </div>
               <div className="tag-row">
                 <span className="badge badge-neutral">{group.library_name}</span>
-                <span className="badge badge-neutral">{group.kind}</span>
+                <span className="badge badge-neutral">{formatKindLabel(group.kind)}</span>
               </div>
             </div>
 
@@ -62,7 +66,7 @@ export function DiagnosticsDuplicatesList({
                         onChange={() => onSelectTarget(groupKey, item.item_id)}
                       />
                       <span className="diag-dup-radio-label">
-                        {isTarget ? 'Keep (Target)' : 'Merge'}
+                        {isTarget ? '保留为主条目' : '并入主条目'}
                       </span>
                     </label>
 
@@ -74,12 +78,12 @@ export function DiagnosticsDuplicatesList({
                           <span className="muted-mono">({item.release_year})</span>
                         ) : null}
                         <span className="badge badge-neutral">
-                          {item.version_count} ver · {item.asset_count} asset
+                          {item.version_count} 个版本 · {item.asset_count} 个文件
                         </span>
                         <span
                           className={`badge ${item.has_poster ? 'badge-ok' : 'badge-warn'}`}
                         >
-                          {item.has_poster ? 'Poster' : 'No poster'}
+                          {item.has_poster ? '已有海报' : '缺少海报'}
                         </span>
                       </div>
                       {item.rel_path && (
@@ -95,7 +99,7 @@ export function DiagnosticsDuplicatesList({
                         onOpenMetadata(item.item_id);
                       }}
                     >
-                      Metadata
+                      查看元数据
                     </a>
                   </div>
                 );
@@ -104,8 +108,8 @@ export function DiagnosticsDuplicatesList({
 
             <div className="diag-dup-footer">
               <span className="muted-mono">
-                Target: #{targetId} · Sources:{' '}
-                {sourceIds.map((id) => `#${id}`).join(', ') || 'none'}
+                保留目标：#{targetId} · 待合并条目：
+                {sourceIds.map((id) => `#${id}`).join('、') || '无'}
               </span>
               <button
                 type="button"
@@ -113,7 +117,7 @@ export function DiagnosticsDuplicatesList({
                 disabled={sourceIds.length === 0 || merging}
                 onClick={() => onRequestMergeGroup(group)}
               >
-                Merge into Target
+                合并到主条目
               </button>
             </div>
           </article>

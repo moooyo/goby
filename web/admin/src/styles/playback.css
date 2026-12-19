@@ -1,11 +1,24 @@
+/* Playback Diagnostics Page */
+.playback-header-copy {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.playback-header-actions {
+  flex-shrink: 0;
+  align-self: center;
+}
+
 /* Playback stream filter bar */
 .playback-filter-controls {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .playback-search-input {
+  width: min(100%, 280px);
   min-width: 240px;
 }
 
@@ -13,5 +26,60 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 12px;
+}
+
+.playback-cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.playback-inline-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.playback-proto-badge {
+  width: fit-content;
+  margin-left: 0;
+}
+
+.playback-table th:first-child,
+.playback-table td:first-child,
+.playback-table th:last-child,
+.playback-table td:last-child {
+  white-space: nowrap;
+}
+
+.playback-table td:first-child .playback-cell-stack {
+  overflow-wrap: normal;
+}
+
+@media (max-width: 639px) {
+  .playback-header-actions {
+    align-self: stretch;
+    justify-content: space-between;
+  }
+
+  .playback-filter-controls {
+    width: 100%;
+  }
+
+  .playback-search-input {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .playback-table td {
+    align-items: flex-start;
+  }
+
+  .playback-table .playback-cell-stack {
+    align-items: flex-end;
+    text-align: right;
+  }
 }

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { AdminIcon } from './AdminIcons';
 
 export type ToastTone = 'ok' | 'err' | 'warn';
 
@@ -90,14 +91,17 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
           className={`toast-item toast-${toast.tone}`}
           role={toast.tone === 'err' ? 'alert' : 'status'}
         >
+          <span className="toast-icon" aria-hidden="true">
+            <AdminIcon name={toast.tone === 'ok' ? 'check' : 'alert'} size={15} />
+          </span>
           <span className="toast-message">{toast.message}</span>
           <button
             type="button"
             className="toast-close"
-            aria-label="Dismiss notification"
+            aria-label="关闭提示"
             onClick={() => onDismiss(toast.id)}
           >
-            &times;
+            <AdminIcon name="close" size={14} />
           </button>
         </div>
       ))}

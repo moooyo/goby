@@ -27,7 +27,7 @@ import type {
 } from './api/adminClient';
 import gobyIcon from './assets/goby.svg';
 import { CommandPalette } from './components/CommandPalette';
-import { Layout } from './components/Layout';
+import { Layout, type PendingAttentionItem } from './components/Layout';
 import type { CommandAction } from './commandPalette';
 import { ToastProvider } from './components/ToastStack';
 import type { AdminRoute, AdminSection, DiagnosticsRouteCategory } from './router';
@@ -57,14 +57,15 @@ const UsersPage = lazy(() =>
 );
 
 const renderAdminErrorFallback = (reload: () => void) => (
-  <div className="login-page">
-    <div className="login-card">
+  <div className="auth-page">
+    <div className="auth-glow" aria-hidden="true" />
+    <div className="auth-card">
       <div className="alert alert-err" role="alert">
-        Something went wrong while rendering the admin console.
+        管理控制台渲染时出现异常，请重新加载页面。
       </div>
       <div className="action-row">
         <button type="button" className="btn btn-primary" onClick={reload}>
-          Reload
+          重新加载
         </button>
       </div>
     </div>
@@ -72,15 +73,19 @@ const renderAdminErrorFallback = (reload: () => void) => (
 );
 
 const pageFallback = (
-  <div className="login-meta-row" role="status" style={{ padding: '2rem' }}>
-    <span className="status-dot is-warn" />
-    <span>Loading view...</span>
+  <div className="login-meta-row" role="status" style={{ padding: '16px 20px' }}>
+    <span className="status-dot is-idle" />
+    <span>正在加载页面…</span>
   </div>
 );
 
 type SetupState = 'checking' | 'setup' | 'ready';
 
 const THEME_PREF_KEY = 'goby_admin_theme';
+const THEME_META_COLOR: Readonly<Record<'dark' | 'light', string>> = {
+  dark: '#0c0c0d',
+  light: '#f3f2ee',
+};
 const ADMIN_RECONNECT_INVALIDATION_KEYS = [
   'health',
   'libraries',
@@ -152,6 +157,10 @@ function AdminShell() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (meta) {
+      meta.content = THEME_META_COLOR[theme];
+    }
   }, [theme]);
 
   useEffect(() => {
@@ -171,6 +180,13 @@ function AdminShell() {
     }
     setRoute({ section: next });
     setLocationHash(formatAdminHash(next), 'push');
+  }, []);
+
+  const handleOpenFailedJobs = useCallback(() => {
+    setLibrariesInitialTab('jobs');
+    setLibrariesInitialJobFilter('failed');
+    setRoute({ section: 'libraries' });
+    setLocationHash(formatAdminHash('libraries'), 'push');
   }, []);
 
   const handleNavigateToMetadata = useCallback((itemId: number) => {
@@ -206,7 +222,7 @@ function AdminShell() {
     setLocationHash(targetHash, 'replace');
   }, []);
 
-  useQuery('health', (signal) => client.getHealth(signal), {
+  const healthQuery = useQuery('health', (signal) => client.getHealth(signal), {
     staleTimeMs: 15_000,
     onSuccess: setHealth,
   });
@@ -241,7 +257,7 @@ function AdminShell() {
       .catch((err: unknown) => {
         if (!controller.signal.aborted) {
           setSetupCheckError(
-            err instanceof Error ? err.message : 'Unable to query server setup status.',
+            err instanceof Error ? err.message : '无法读取服务器初始化状态。',
           );
         }
       });
@@ -273,7 +289,7 @@ function AdminShell() {
 
   const handleAlreadyInitialized = useCallback(() => {
     setSetupState('ready');
-    setAuthNotice('Server is already initialized. Please sign in with an administrator account.');
+    setAuthNotice('服务器已完成初始化，请使用管理员账户登录。');
   }, []);
 
   const handleUnauthorized = useCallback(() => {
@@ -281,7 +297,7 @@ function AdminShell() {
     queryCache.clear();
     setUser(null);
     setSetupState('ready');
-    setAuthNotice('Your administrator session expired or was revoked. Please sign in again.');
+    setAuthNotice('会话已失效，请重新登录。');
   }, [client, queryCache]);
 
   unauthorizedRef.current = handleUnauthorized;
@@ -294,7 +310,7 @@ function AdminShell() {
         queryCache.clear();
         setUser(null);
         setSetupState('ready');
-        setAuthNotice('Signed out. In-memory credentials cleared.');
+        setAuthNotice('已安全退出登录。');
       });
   }, [client, queryCache]);
 
@@ -369,7 +385,7 @@ function AdminShell() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [authenticated]);
 
-  // Shared cached queries power both sidebar status badges and page views with zero duplicate fetches.
+  // Shared cached queries power sidebar status badges, topbar attention items, and page views.
   const activePlaybackQuery = useQuery(
     authenticated ? (['playback', 'active'] as const) : null,
     (signal) => client.listActivePlayback(signal),
@@ -399,13 +415,102 @@ function AdminShell() {
       (diagSummary.probe_failed_assets ?? 0)
     : 0;
   const paletteLibraries = librariesQuery.data?.libraries ?? [];
+  const allJobs = jobsSummaryQuery.data?.jobs ?? [];
   const activeJobCount = useMemo(
-    () =>
-      (jobsSummaryQuery.data?.jobs ?? []).filter(
-        (j) => j.state === 'running' || j.state === 'queued',
-      ).length,
-    [jobsSummaryQuery.data],
+    () => allJobs.filter((j) => j.state === 'running' || j.state === 'queued').length,
+    [allJobs],
   );
+  const failedJobs = useMemo(
+    () => allJobs.filter((j) => j.state === 'failed'),
+    [allJobs],
+  );
+
+  const dataUpdatedAt = useMemo(() => {
+    const timestamps = [
+      healthQuery.updatedAt,
+      diagSummaryQuery.updatedAt,
+      librariesQuery.updatedAt,
+      jobsSummaryQuery.updatedAt,
+      activePlaybackQuery.updatedAt,
+    ].filter((t) => t > 0);
+    return timestamps.length > 0 ? Math.max(...timestamps) : null;
+  }, [
+    healthQuery.updatedAt,
+    diagSummaryQuery.updatedAt,
+    librariesQuery.updatedAt,
+    jobsSummaryQuery.updatedAt,
+    activePlaybackQuery.updatedAt,
+  ]);
+
+  const pendingItems = useMemo<PendingAttentionItem[]>(() => {
+    const items: PendingAttentionItem[] = [];
+    if (healthQuery.error || (health && health.status !== 'ok')) {
+      items.push({
+        id: 'attn:health',
+        severity: 'err',
+        title: '服务器状态异常',
+        detail: healthQuery.error
+          ? '最近一次状态检查失败，请确认服务是否正常运行。'
+          : `节点 ${health?.node_id ?? ''} 返回异常状态，建议立即排查。`,
+        onAction: () => handleSelectSection('overview'),
+      });
+    }
+    const missingAssets = diagSummary?.missing_assets ?? 0;
+    if (missingAssets > 0) {
+      items.push({
+        id: 'attn:missing_files',
+        severity: 'err',
+        title: `${missingAssets} 个媒体文件缺失`,
+        detail: '部分条目的存储路径已无法读取或被移除。',
+        onAction: () => handleNavigateToDiagnostics('missing_files'),
+      });
+    }
+    if (failedJobs.length > 0) {
+      const latest = failedJobs[0];
+      items.push({
+        id: 'attn:failed_jobs',
+        severity: 'warn',
+        title: `${failedJobs.length} 个后台任务运行失败`,
+        detail: latest?.last_error
+          ? `最近错误：${latest.last_error}`
+          : '查看任务队列了解失败原因并按需重试。',
+        onAction: handleOpenFailedJobs,
+      });
+    }
+    const probeFailed = diagSummary?.probe_failed_assets ?? 0;
+    if (probeFailed > 0) {
+      items.push({
+        id: 'attn:probe_failed',
+        severity: 'warn',
+        title: `${probeFailed} 个媒体文件探测失败`,
+        detail: '未能读取视频或音频流信息，可在媒体健康中重新探测。',
+        onAction: () => handleNavigateToDiagnostics('probe_failed'),
+      });
+    }
+    const unmatchedItems = diagSummary?.unmatched_items ?? 0;
+    if (unmatchedItems > 0) {
+      items.push({
+        id: 'attn:unmatched',
+        severity: 'warn',
+        title: `${unmatchedItems} 个条目尚未匹配元数据`,
+        detail: '缺少外部元数据标识，可前往媒体健康批量识别。',
+        onAction: () => handleNavigateToDiagnostics('unmatched'),
+      });
+    }
+    return items;
+  }, [
+    health,
+    healthQuery.error,
+    diagSummary,
+    failedJobs,
+    handleSelectSection,
+    handleNavigateToDiagnostics,
+    handleOpenFailedJobs,
+  ]);
+
+  const handleRefreshPending = useCallback(() => {
+    queryCache.invalidateMany(['health', 'diagnostics', 'jobs']);
+  }, [queryCache]);
 
   const handleExecuteCommand = useCallback(
     (action: CommandAction) => {
@@ -416,10 +521,7 @@ function AdminShell() {
       } else if (action.kind === 'metadata_item') {
         handleNavigateToMetadata(action.itemId);
       } else if (action.kind === 'open_failed_jobs') {
-        setLibrariesInitialTab('jobs');
-        setLibrariesInitialJobFilter('failed');
-        setRoute({ section: 'libraries' });
-        setLocationHash(formatAdminHash('libraries'), 'push');
+        handleOpenFailedJobs();
       } else if (action.kind === 'scan_library') {
         handleSelectSection('libraries');
         void client
@@ -430,33 +532,43 @@ function AdminShell() {
           .catch(() => undefined);
       } else if (action.kind === 'toggle_theme') {
         handleToggleTheme();
+      } else if (action.kind === 'logout') {
+        handleLogout();
       }
     },
     [
       client,
       queryCache,
       handleSelectSection,
+      handleOpenFailedJobs,
       handleNavigateToDiagnostics,
       handleNavigateToMetadata,
       handleToggleTheme,
+      handleLogout,
     ],
   );
 
   if (!authenticated || !user) {
     if (setupState === 'checking') {
       return (
-        <div className="login-page">
-          <div className="login-card">
-            <div className="login-header">
-              <img src={gobyIcon} alt="" className="brand-icon" width={42} height={42} />
-              <div>
-                <h1 className="login-title">GOBY ADMINISTRATION</h1>
-                <p className="login-sub">
-                  {setupCheckError
-                    ? 'Unable to verify server setup status'
-                    : 'Checking server initialization status...'}
-                </p>
-              </div>
+        <div className="auth-page">
+          <div className="auth-glow" aria-hidden="true" />
+          <div className="auth-brand">
+            <img src={gobyIcon} alt="" className="brand-icon" width={28} height={28} />
+            <div>
+              <strong>Goby</strong>
+              <small>服务器管理</small>
+            </div>
+          </div>
+
+          <section className="auth-card" aria-labelledby="checking-title">
+            <div>
+              <h1 id="checking-title" className="auth-title">
+                Goby 服务器管理
+              </h1>
+              <p className="auth-sub">
+                {setupCheckError ? '无法验证服务器初始化状态' : '正在检查服务器初始化状态…'}
+              </p>
             </div>
 
             {setupCheckError ? (
@@ -470,24 +582,24 @@ function AdminShell() {
                     className="btn btn-primary"
                     onClick={() => setSetupCheckNonce((n) => n + 1)}
                   >
-                    Retry check
+                    重试检查
                   </button>
                   <button
                     type="button"
                     className="btn btn-ghost"
                     onClick={() => setSetupState('ready')}
                   >
-                    Continue to sign in
+                    前往登录
                   </button>
                 </div>
               </>
             ) : (
               <div className="login-meta-row" role="status">
-                <span className="status-dot is-warn" />
-                <span>Querying GET /admin/v1/setup/status...</span>
+                <span className="status-dot is-idle" />
+                <span>正在连接服务器…</span>
               </div>
             )}
-          </div>
+          </section>
         </div>
       );
     }
@@ -499,6 +611,8 @@ function AdminShell() {
             <SetupPage
               client={client}
               health={health}
+              theme={theme}
+              onToggleTheme={handleToggleTheme}
               onInitialized={handleAuthenticated}
               onAlreadyInitialized={handleAlreadyInitialized}
             />
@@ -513,6 +627,8 @@ function AdminShell() {
           client={client}
           health={health}
           notice={authNotice}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
           onAuthenticated={handleAuthenticated}
         />
       </ErrorBoundary>
@@ -533,6 +649,11 @@ function AdminShell() {
             healthIssues: healthIssueCount,
             activeJobs: activeJobCount,
           }}
+          pendingItems={pendingItems}
+          onRefreshPending={handleRefreshPending}
+          dataUpdatedAt={dataUpdatedAt}
+          healthError={Boolean(healthQuery.error)}
+          healthUpdatedAt={healthQuery.updatedAt || null}
           user={user}
           health={health}
           realtimeStatus={realtimeStatus}
@@ -547,6 +668,7 @@ function AdminShell() {
             libraries={paletteLibraries}
             onClose={() => setCommandPaletteOpen(false)}
             onExecute={handleExecuteCommand}
+            onLogout={handleLogout}
           />
           <Suspense fallback={pageFallback}>
             {section === 'overview' && (

@@ -6,7 +6,8 @@ import type {
   MetadataCandidate,
   MetadataDocument,
 } from '../../api/adminClient';
-import { formatConfidencePercent, ITEM_KINDS } from './metadataHelpers';
+import { AdminIcon } from '../../components/AdminIcons';
+import { formatConfidencePercent, formatItemKind, ITEM_KINDS } from './metadataHelpers';
 
 export interface MetadataReidentifyPanelProps {
   client: AdminClient;
@@ -51,14 +52,14 @@ export function MetadataReidentifyPanel({
     event.preventDefault();
     const trimmed = reidQuery.trim();
     if (!trimmed) {
-      onError('Enter a title or query to search metadata providers.');
+      onError('请输入要搜索的片名或关键词。');
       return;
     }
     let parsedYear: number | undefined;
     if (reidYear.trim()) {
       const y = Number.parseInt(reidYear.trim(), 10);
       if (!Number.isFinite(y) || y <= 0) {
-        onError('Provider search year must be a positive integer.');
+        onError('搜索年份必须为有效的正整数。');
         return;
       }
       parsedYear = y;
@@ -76,7 +77,7 @@ export function MetadataReidentifyPanel({
       setReidCandidates(res.candidates ?? []);
       setReidHasSearched(true);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to search metadata providers.';
+      const msg = err instanceof Error ? err.message : '搜索在线元数据提供方失败。';
       onError(msg, true);
     } finally {
       setReidSearching(false);
@@ -87,36 +88,35 @@ export function MetadataReidentifyPanel({
     <div className="panel">
       <div className="panel-header">
         <div>
-          <h2 className="panel-title">Search &amp; Re-Identify</h2>
+          <h2 className="panel-title">在线识别与刮削</h2>
           <p className="panel-subtitle">
-            Query registered built-in or HTTP metadata providers via{' '}
-            <code>GET /admin/v1/metadata/search</code> and apply a match to item{' '}
-            <code>#{loadedDoc.item_id}</code> via{' '}
-            <code>POST /admin/v1/items/&#123;itemId&#125;/metadata/scrape</code>.
+            从已配置的在线提供方检索候选条目，并将匹配结果应用到条目 <code>#{loadedDoc.item_id}</code>。应用后，已锁定的字段默认保持不变。
           </p>
         </div>
       </div>
 
       <form className="inline-form" onSubmit={handleSearchProviders}>
         <div className="field field-grow">
-          <label htmlFor="reid-query">Provider Search Query</label>
+          <label htmlFor="reid-query">搜索片名</label>
           <input
             id="reid-query"
+            className="input"
             type="text"
-            placeholder="Title to search across metadata providers..."
+            placeholder="输入电影、剧集或单集名称…"
             value={reidQuery}
             onChange={(e) => setReidQuery(e.target.value)}
           />
         </div>
 
         <div className="field">
-          <label htmlFor="reid-provider">Provider</label>
+          <label htmlFor="reid-provider">数据提供方</label>
           <select
             id="reid-provider"
+            className="select"
             value={reidProvider}
             onChange={(e) => setReidProvider(e.target.value)}
           >
-            <option value="">All providers ({providers.length})</option>
+            <option value="">全部提供方（{providers.length}）</option>
             {providers.map((name) => (
               <option key={name} value={name}>
                 {name}
@@ -126,25 +126,27 @@ export function MetadataReidentifyPanel({
         </div>
 
         <div className="field">
-          <label htmlFor="reid-kind">Kind</label>
+          <label htmlFor="reid-kind">条目类型</label>
           <select
             id="reid-kind"
+            className="select"
             value={reidKind}
             onChange={(e) => setReidKind(e.target.value as CanonicalKind | '')}
           >
-            <option value="">Any kind</option>
+            <option value="">全部类型</option>
             {ITEM_KINDS.map((k) => (
               <option key={k} value={k}>
-                {k}
+                {formatItemKind(k)}
               </option>
             ))}
           </select>
         </div>
 
         <div className="field">
-          <label htmlFor="reid-year">Year</label>
+          <label htmlFor="reid-year">年份</label>
           <input
             id="reid-year"
+            className="input mono"
             type="number"
             min={1888}
             step={1}
@@ -155,11 +157,12 @@ export function MetadataReidentifyPanel({
         </div>
 
         <div className="field">
-          <label htmlFor="reid-language">Language</label>
+          <label htmlFor="reid-language">语言</label>
           <input
             id="reid-language"
+            className="input"
             type="text"
-            placeholder="en-US, zh-CN"
+            placeholder="zh-CN、en-US"
             value={reidLanguage}
             onChange={(e) => setReidLanguage(e.target.value)}
           />
@@ -170,7 +173,8 @@ export function MetadataReidentifyPanel({
           className="btn btn-primary"
           disabled={reidSearching || !reidQuery.trim()}
         >
-          {reidSearching ? 'Searching...' : 'Search'}
+          <AdminIcon name="search" size={15} />
+          {reidSearching ? '搜索中…' : '搜索候选'}
         </button>
       </form>
 
@@ -181,14 +185,14 @@ export function MetadataReidentifyPanel({
             checked={reidUnlockAll}
             onChange={(e) => setReidUnlockAll(e.target.checked)}
           />
-          <span>Unlock all locked fields before applying match</span>
+          <span>应用前解锁全部已锁定字段（使用在线结果覆盖手动修改）</span>
         </label>
       </div>
 
       {reidHasSearched && (
         reidCandidates.length === 0 ? (
           <div className="muted-mono">
-            No provider candidates matched &ldquo;{reidQuery.trim()}&rdquo;.
+            未在提供方中找到与「{reidQuery.trim()}」匹配的候选结果。
           </div>
         ) : (
           <div className="search-results-list candidate-results-list" role="list">
@@ -218,20 +222,22 @@ export function MetadataReidentifyPanel({
                     <div className="search-result-title">
                       {cand.title}
                       {cand.original_title && cand.original_title !== cand.title ? (
-                        <span className="muted-mono"> ({cand.original_title})</span>
+                        <span className="muted-mono">（{cand.original_title}）</span>
                       ) : null}
                     </div>
                     {cand.overview && (
                       <div className="muted-mono candidate-overview">
                         {cand.overview.length > 180
-                          ? `${cand.overview.slice(0, 180)}...`
+                          ? `${cand.overview.slice(0, 180)}…`
                           : cand.overview}
                       </div>
                     )}
                   </div>
                   <div className="search-result-meta candidate-actions">
                     <span className="badge badge-acc">{cand.provider}</span>
-                    {cand.kind ? <span className="badge badge-neutral">{cand.kind}</span> : null}
+                    {cand.kind ? (
+                      <span className="badge badge-neutral">{formatItemKind(cand.kind)}</span>
+                    ) : null}
                     {cand.year ? <span className="muted-mono">{cand.year}</span> : null}
                     {confidence && (
                       <span className={`badge ${confidence.badgeClass}`}>{confidence.label}</span>
@@ -243,7 +249,7 @@ export function MetadataReidentifyPanel({
                       disabled={applyingKey !== null}
                       onClick={() => onRequestApplyCandidate(cand, reidUnlockAll)}
                     >
-                      {applying ? 'Applying...' : 'Apply Match'}
+                      {applying ? '应用中…' : '应用匹配'}
                     </button>
                   </div>
                 </div>

@@ -6,7 +6,7 @@ import type {
   MetadataDocument,
 } from '../../api/adminClient';
 import { ItemArtworkManager } from '../../components/ItemArtworkManager';
-import { describeMediaVersion } from './metadataHelpers';
+import { describeMediaVersion, formatItemKind } from './metadataHelpers';
 
 export interface MetadataOverviewPanelProps {
   loadedDoc: MetadataDocument;
@@ -30,20 +30,39 @@ export function MetadataOverviewPanel({
   const posterUrl = loadedItemDetail?.poster_url || loadedItemDetail?.artwork_urls?.poster;
   const backdropUrl = loadedItemDetail?.backdrop_url || loadedItemDetail?.artwork_urls?.backdrop;
   const artworkLocked = Boolean(
-    loadedDoc.locked_fields.some((f) => f.trim().toLowerCase() === 'artwork'),
+    loadedDoc.locked_fields.some((f) => {
+      const normalized = f.trim().toLowerCase();
+      return normalized === 'artwork' || normalized === 'poster' || normalized === 'backdrop';
+    }),
   );
   const displayTitle =
-    loadedDoc.metadata.title || loadedItemDetail?.title || `Item #${loadedDoc.item_id}`;
+    loadedDoc.metadata.title || loadedItemDetail?.title || `条目 #${loadedDoc.item_id}`;
+  const kindLabel = formatItemKind(loadedDoc.metadata.kind || loadedItemDetail?.kind);
+  const releaseYear = loadedDoc.metadata.release_year || loadedItemDetail?.release_year;
 
   return (
     <div className="panel">
       <div className="panel-header">
         <div>
-          <h2 className="panel-title">
-            Item Artwork &amp; Attached Media Versions ({loadedVersions.length})
-          </h2>
+          <div className="item-preview-heading">
+            <h2 className="panel-title">{displayTitle}</h2>
+            <span className="badge badge-acc">{kindLabel}</span>
+            {releaseYear ? <span className="muted-mono">{releaseYear}</span> : null}
+            <span className="badge badge-neutral">#{loadedDoc.item_id}</span>
+            {loadedItemDetail?.library_id ? (
+              <span className="badge badge-neutral">媒体库 #{loadedItemDetail.library_id}</span>
+            ) : null}
+            {loadedItemDetail?.duration_ms ? (
+              <span className="muted-mono">{formatDurationMs(loadedItemDetail.duration_ms)}</span>
+            ) : null}
+            {loadedDoc.locked_fields.length > 0 && (
+              <span className="badge badge-acc">
+                {loadedDoc.locked_fields.length} 项字段已锁定
+              </span>
+            )}
+          </div>
           <p className="panel-subtitle">
-            Live catalog snapshot from <code>GET /api/v1/items/{loadedDoc.item_id}</code>
+            管理当前条目的海报与背景图，并查看已关联的 {loadedVersions.length} 个媒体版本。
           </p>
         </div>
       </div>
@@ -63,40 +82,26 @@ export function MetadataOverviewPanel({
         />
 
         <div className="item-preview-meta">
-          <div className="item-preview-heading">
-            <strong>{displayTitle}</strong>
-            <span className="badge badge-acc">
-              {loadedDoc.metadata.kind || loadedItemDetail?.kind || 'other'}
-            </span>
-            {(loadedDoc.metadata.release_year || loadedItemDetail?.release_year) && (
-              <span className="muted-mono">
-                {loadedDoc.metadata.release_year || loadedItemDetail?.release_year}
-              </span>
-            )}
-            {loadedItemDetail?.library_id ? (
-              <span className="badge badge-neutral">Library #{loadedItemDetail.library_id}</span>
-            ) : null}
-            {loadedItemDetail?.duration_ms ? (
-              <span className="muted-mono">{formatDurationMs(loadedItemDetail.duration_ms)}</span>
-            ) : null}
+          <div className="item-versions-header">
+            <h3 className="subpanel-title">已关联媒体版本（{loadedVersions.length}）</h3>
           </div>
 
           {loadedVersions.length === 0 ? (
             <div className="muted-mono">
               {loadedItemDetail
-                ? 'No media versions attached to this item (container/series or unlinked entry).'
-                : 'Catalog item detail unavailable for this ID.'}
+                ? '此条目当前未关联具体媒体文件（可能为剧集、季等合集容器或尚未绑定文件）。'
+                : '暂无法获取此条目的版本详情。'}
             </div>
           ) : (
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table table--cards-mobile">
                 <thead>
                   <tr>
-                    <th>Version ID</th>
-                    <th>Label</th>
-                    <th>Streams &amp; Container</th>
-                    <th>File Path</th>
-                    <th>Size</th>
+                    <th>版本编号</th>
+                    <th>版本名称</th>
+                    <th>音视频与封装</th>
+                    <th>文件路径</th>
+                    <th>大小</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -104,14 +109,22 @@ export function MetadataOverviewPanel({
                     const info = describeMediaVersion(ver);
                     return (
                       <tr key={ver.id}>
-                        <td className="mono">#{ver.id}</td>
-                        <td>
-                          <strong>{ver.label || 'Default'}</strong>
-                          {ver.is_default && <span className="badge badge-ok">default</span>}
+                        <td className="mono" style={{ whiteSpace: 'nowrap' }} data-label="版本编号">
+                          #{ver.id}
                         </td>
-                        <td className="mono">{info.summary}</td>
-                        <td className="mono">{info.filePath}</td>
-                        <td className="mono">{info.sizeLabel}</td>
+                        <td data-label="版本名称">
+                          <strong>{ver.label || '默认版本'}</strong>
+                          {ver.is_default && <span className="badge badge-ok">默认</span>}
+                        </td>
+                        <td className="mono metadata-cell-wrap" data-label="音视频与封装">
+                          {info.summary}
+                        </td>
+                        <td className="mono metadata-cell-path" data-label="文件路径">
+                          {info.filePath}
+                        </td>
+                        <td className="mono" style={{ whiteSpace: 'nowrap' }} data-label="大小">
+                          {info.sizeLabel}
+                        </td>
                       </tr>
                     );
                   })}

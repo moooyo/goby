@@ -3,108 +3,179 @@ import type { FormEvent } from 'react';
 import gobyIcon from '../assets/goby.svg';
 import { AdminApiError } from '../api/adminClient';
 import type { AdminClient, HealthResponse, LoginResponse } from '../api/adminClient';
+import { AdminIcon } from '../components/AdminIcons';
 
 export interface LoginPageProps {
   client: AdminClient;
   health: HealthResponse | null;
   notice?: string | null;
+  theme?: 'dark' | 'light';
+  onToggleTheme?: () => void;
   onAuthenticated: (session: LoginResponse) => void;
 }
 
-export function LoginPage({ client, health, notice, onAuthenticated }: LoginPageProps) {
+export function LoginPage({
+  client,
+  health,
+  notice,
+  theme = 'dark',
+  onToggleTheme,
+  onAuthenticated,
+}: LoginPageProps) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const canSubmit = !submitting && username.trim().length > 0 && password.length > 0;
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!username.trim() || !password) {
-      setError('Username and password are required.');
+      setError('请输入用户名和密码。');
       return;
     }
     setSubmitting(true);
     setError(null);
     try {
-      const result = await client.login(username, password);
+      const result = await client.login(username.trim(), password);
       if (result.user.role !== 'admin') {
         await client.logout().catch(() => {});
-        setError('This account does not have administrator privileges.');
+        setError('此账户没有服务器管理员权限。');
         return;
       }
       onAuthenticated(result);
     } catch (err: unknown) {
       if (err instanceof AdminApiError) {
-        setError(`${err.message} (${err.code})`);
+        setError(err.status === 401 ? '用户名或密码不正确，请重试。' : err.message);
       } else if (err instanceof Error) {
         setError(err.message);
       } else {
-        setError('Authentication failed.');
+        setError('登录失败，请稍后重试。');
       }
     } finally {
       setSubmitting(false);
     }
   }
 
+  const healthDotClass =
+    health === null ? 'is-idle' : health.status === 'ok' ? 'is-ok' : 'is-warn';
+  const healthLabel =
+    health === null
+      ? '正在检查服务器状态…'
+      : health.status === 'ok'
+        ? `服务运行正常 · ${health.node_id}`
+        : `服务状态异常 · ${health.node_id}`;
+
   return (
-    <div className="login-page">
-      <div className="login-card">
-        <div className="login-header">
-          <img src={gobyIcon} alt="" className="brand-icon" width={42} height={42} />
-          <div>
-            <h1 className="login-title">GOBY ADMINISTRATION</h1>
-            <p className="login-sub">Sign in via /api/v1/auth/login with an admin account</p>
+    <div className="auth-page">
+      <div className="auth-glow" aria-hidden="true" />
+
+      <div className="auth-brand">
+        <img src={gobyIcon} alt="" className="brand-icon" width={28} height={28} />
+        <div>
+          <strong>Goby</strong>
+          <small>服务器管理</small>
+        </div>
+      </div>
+
+      {onToggleTheme && (
+        <div className="auth-prefs">
+          <button
+            type="button"
+            className="topbar-icon-btn"
+            aria-label={theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+            title={theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+            onClick={onToggleTheme}
+          >
+            <AdminIcon name={theme === 'dark' ? 'sun' : 'moon'} size={17} />
+          </button>
+        </div>
+      )}
+
+      <section className="auth-card" aria-labelledby="auth-title">
+        <div>
+          <h1 id="auth-title" className="auth-title">
+            登录服务器管理
+          </h1>
+          <p className="auth-sub">请使用管理员账户登录 Goby 控制台</p>
+        </div>
+
+        <div className="login-meta-row" role="status">
+          <span className={`status-dot ${healthDotClass}`} />
+          <span>{healthLabel}</span>
+        </div>
+
+        {notice && (
+          <div className="alert alert-warn" role="status">
+            {notice}
           </div>
-        </div>
+        )}
+        {error && (
+          <div className="alert alert-err" role="alert">
+            {error}
+          </div>
+        )}
 
-        <div className="login-meta-row">
-          <span className={`status-dot ${health?.status === 'ok' ? 'is-ok' : 'is-warn'}`} />
-          <span>
-            {health
-              ? `Node ${health.node_id} ready (/healthz)`
-              : 'Waiting for node /healthz response'}
-          </span>
-        </div>
-
-        {notice && <div className="alert alert-warn" role="status">{notice}</div>}
-        {error && <div className="alert alert-err" role="alert">{error}</div>}
-
-        <form className="form-stack" onSubmit={handleSubmit}>
+        <form className="auth-form" onSubmit={handleSubmit}>
           <div className="field">
-            <label htmlFor="admin-username">Username</label>
+            <label htmlFor="admin-username">用户名</label>
             <input
               id="admin-username"
+              className="input"
               type="text"
               autoComplete="username"
+              spellCheck={false}
               value={username}
-              onChange={(e) => setUsername(e.target.value)}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                if (error) setError(null);
+              }}
               disabled={submitting}
               required
             />
           </div>
 
           <div className="field">
-            <label htmlFor="admin-password">Password</label>
-            <input
-              id="admin-password"
-              type="password"
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              disabled={submitting}
-              required
-            />
+            <label htmlFor="admin-password">密码</label>
+            <div className="password-field-wrap">
+              <input
+                id="admin-password"
+                className="input"
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  if (error) setError(null);
+                }}
+                disabled={submitting}
+                required
+              />
+              <button
+                type="button"
+                className="password-toggle-btn"
+                aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                aria-pressed={showPassword}
+                onClick={() => setShowPassword((prev) => !prev)}
+                disabled={submitting}
+              >
+                <AdminIcon name={showPassword ? 'eyeOff' : 'eye'} size={16} />
+              </button>
+            </div>
           </div>
 
-          <button type="submit" className="btn btn-primary btn-block" disabled={submitting}>
-            {submitting ? 'Signing in...' : 'Sign in'}
+          <button type="submit" className="auth-submit" disabled={!canSubmit}>
+            {submitting ? '正在登录…' : '登录'}
           </button>
         </form>
 
-        <p className="login-footnote">
-          Bearer credentials are retained strictly in volatile memory for this tab and cleared on reload or sign-out.
-        </p>
-      </div>
+        <div className="auth-foot">
+          <span>仅管理员可登录</span>
+          <span className="mono">Goby</span>
+        </div>
+      </section>
     </div>
   );
 }

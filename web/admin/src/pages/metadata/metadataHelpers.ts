@@ -1,5 +1,6 @@
 import { formatBitrate, formatBytes } from '../../lib/format.ts';
 import type {
+  ArtworkSlot,
   CanonicalKind,
   MediaVersion,
   MetadataFormat,
@@ -15,8 +16,84 @@ export const ITEM_KINDS: ReadonlyArray<CanonicalKind> = [
   'other',
 ];
 
+export const ITEM_KIND_LABELS: Readonly<Record<CanonicalKind, string>> = {
+  movie: '电影',
+  series: '剧集',
+  season: '季',
+  episode: '单集',
+  album: '专辑',
+  track: '曲目',
+  other: '其他',
+};
+
+export function formatItemKind(kind?: string): string {
+  if (!kind) {
+    return ITEM_KIND_LABELS.other;
+  }
+  const normalized = kind.trim().toLowerCase() as CanonicalKind;
+  return ITEM_KIND_LABELS[normalized] ?? ITEM_KIND_LABELS.other;
+}
+
+export const METADATA_FIELD_LABELS: Readonly<Record<string, string>> = {
+  title: '片名',
+  sort_title: '排序名',
+  original_title: '原名',
+  overview: '简介',
+  tagline: '宣传语',
+  release_year: '年份',
+  premiere_date: '上映日期',
+  parental_rating: '内容分级',
+  community_rating: '社区评分',
+  genres: '类型',
+  tags: '标签',
+  studios: '出品方',
+  credits: '演职员',
+  entities: '演职员',
+  external_ids: '外部编号',
+  ratings: '评分来源',
+  orderings: '剧集排序',
+  artwork: '海报与背景图',
+  poster: '海报',
+  backdrop: '背景图',
+  logo: '标志图',
+};
+
+export function formatMetadataFieldLabel(field: string): string {
+  const normalized = field.trim().toLowerCase();
+  return METADATA_FIELD_LABELS[normalized] ?? '自定义字段';
+}
+
+export const ARTWORK_SLOT_LABELS: Readonly<Record<ArtworkSlot, string>> = {
+  poster: '海报',
+  backdrop: '背景图',
+  logo: '标志图',
+  thumb: '缩略图',
+  banner: '横幅图',
+  clearart: '艺术图',
+};
+
+export function formatArtworkSlot(slot: ArtworkSlot): string {
+  return ARTWORK_SLOT_LABELS[slot] ?? '图片';
+}
+
+export function formatExternalIdsError(rawError: string): string {
+  const lineMatch = /^Line (\d+):\s*(.*)$/i.exec(rawError);
+  const linePrefix = lineMatch ? `第 ${lineMatch[1]} 行：` : '';
+  const body = lineMatch ? lineMatch[2] : rawError;
+  if (body.includes('missing "="')) {
+    return `${linePrefix}缺少「=」分隔符，请使用「提供方=编号」格式（例如 tmdb=12345）。`;
+  }
+  if (body.includes('before "="')) {
+    return `${linePrefix}「=」左侧的提供方名称不能为空。`;
+  }
+  if (body.includes('after "="')) {
+    return `${linePrefix}「=」右侧的外部编号不能为空。`;
+  }
+  return `${linePrefix}格式有误，每行应为「提供方=编号」。`;
+}
+
 export const CODEC_FORMATS: ReadonlyArray<{ id: MetadataFormat; label: string; ext: string }> = [
-  { id: 'emby_nfo', label: 'NFO XML Codec (emby_nfo)', ext: '.nfo' },
+  { id: 'emby_nfo', label: '标准 NFO 元数据文件 (.nfo)', ext: '.nfo' },
 ];
 
 export type MetadataWorkspaceTab = 'details' | 'match' | 'versions' | 'codec';
@@ -25,10 +102,10 @@ export const METADATA_WORKSPACE_TABS: ReadonlyArray<{
   readonly id: MetadataWorkspaceTab;
   readonly label: string;
 }> = [
-  { id: 'details', label: 'Details' },
-  { id: 'match', label: 'Match & Scrape' },
-  { id: 'versions', label: 'Versions & Graph' },
-  { id: 'codec', label: 'Import' },
+  { id: 'details', label: '基本元数据' },
+  { id: 'match', label: '在线识别与刮削' },
+  { id: 'versions', label: '版本与合并拆分' },
+  { id: 'codec', label: 'NFO 导入' },
 ];
 
 export const INSTANT_SEARCH_MIN_CHARS = 2;
@@ -65,7 +142,7 @@ export function listToCsv(values?: string[]): string {
 
 export function csvToList(raw: string): string[] {
   return raw
-    .split(',')
+    .split(/[,，]/)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
 }
@@ -82,7 +159,7 @@ export function formatExternalIds(ids?: Record<string, string>): string {
 
 export function parsePositiveIdList(raw: string): number[] | null {
   const parts = raw
-    .split(/[\s,]+/)
+    .split(/[\s,，]+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
   if (parts.length === 0) {
@@ -116,7 +193,7 @@ export function formatConfidencePercent(
   const clamped = Math.max(0, Math.min(100, pct));
   const badgeClass =
     clamped >= 80 ? 'badge-ok' : clamped >= 50 ? 'badge-warn' : 'badge-neutral';
-  return { label: `${clamped}% match`, badgeClass };
+  return { label: `${clamped}% 匹配`, badgeClass };
 }
 
 export function describeMediaVersion(version: MediaVersion): {
@@ -126,7 +203,7 @@ export function describeMediaVersion(version: MediaVersion): {
 } {
   const firstAsset = version.assets?.[0];
   if (!firstAsset) {
-    return { summary: 'No probed media asset', filePath: '—', sizeLabel: '—' };
+    return { summary: '尚未探测到媒体文件', filePath: '—', sizeLabel: '—' };
   }
   const video = firstAsset.streams?.find((s) => s.kind === 'video');
   const audio = firstAsset.streams?.find((s) => s.kind === 'audio');
@@ -159,9 +236,11 @@ export function describeMediaVersion(version: MediaVersion): {
     parts.push(formatBitrate(firstAsset.bitrate_bps));
   }
   const assetCountSuffix =
-    version.assets && version.assets.length > 1 ? ` (+${version.assets.length - 1} part)` : '';
+    version.assets && version.assets.length > 1
+      ? `（+${version.assets.length - 1} 段）`
+      : '';
   return {
-    summary: (parts.join(' · ') || 'Media asset') + assetCountSuffix,
+    summary: (parts.join(' · ') || '媒体文件') + assetCountSuffix,
     filePath: firstAsset.rel_path || '—',
     sizeLabel: firstAsset.file_size > 0 ? formatBytes(firstAsset.file_size) : '—',
   };

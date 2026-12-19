@@ -18,7 +18,11 @@ import { MetadataLocatorPanel } from './metadata/MetadataLocatorPanel';
 import { MetadataOverviewPanel } from './metadata/MetadataOverviewPanel';
 import { MetadataReidentifyPanel } from './metadata/MetadataReidentifyPanel';
 import { TimelinePreviewPanel } from './metadata/TimelinePreviewPanel';
-import { METADATA_WORKSPACE_TABS, type MetadataWorkspaceTab } from './metadata/metadataHelpers';
+import {
+  formatArtworkSlot,
+  METADATA_WORKSPACE_TABS,
+  type MetadataWorkspaceTab,
+} from './metadata/metadataHelpers';
 
 interface MetadataBundle {
   readonly doc: MetadataDocument;
@@ -98,7 +102,7 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
         onItemLoaded?.(bundle.doc.item_id);
       },
       onError: (err) => {
-        reportError(err.message || 'Failed to load item metadata.', true);
+        reportError(err.message || '加载条目元数据失败。', true);
       },
     },
   );
@@ -177,11 +181,11 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
       }));
       setPendingConfirm(null);
       const msg = unlockAll
-        ? `Unlocked all metadata fields for item #${updated.item_id}.`
-        : `Unlocked ${fields.length} field(s) for item #${updated.item_id} (${updated.locked_fields.length} still locked).`;
+        ? `已解锁条目 #${updated.item_id} 的全部元数据字段。`
+        : `已解锁条目 #${updated.item_id} 的 ${fields.length} 项字段（当前剩余 ${updated.locked_fields.length} 项锁定）。`;
       pushToast('ok', msg);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to unlock metadata fields.';
+      const msg = err instanceof Error ? err.message : '解锁元数据字段失败。';
       reportError(msg, true);
       setPendingConfirm(null);
     } finally {
@@ -191,22 +195,22 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
 
   function handleUnlockFields(fields: string[], unlockAll: boolean) {
     if (!loadedDoc) {
-      reportError('Load a catalog item first before unlocking metadata fields.');
+      reportError('请先加载媒体条目后再执行解锁操作。');
       return;
     }
     if (unlockAll) {
       const targetId = loadedDoc.item_id;
       const lockedCount = loadedDoc.locked_fields.length;
       setPendingConfirm({
-        title: `Unlock All Metadata Fields for Item #${targetId}?`,
+        title: `确认解锁条目 #${targetId} 的全部字段？`,
         description: (
           <>
-            Unlocking all <strong>{lockedCount}</strong> locked field(s) allows future sidecar
-            imports and provider scrapes to overwrite your manual edits on item{' '}
-            <code>#{targetId}</code>.
+            解锁全部 <strong>{lockedCount}</strong> 项已锁定字段后，后续本地 NFO 导入或在线刮削可能会覆盖您在条目{' '}
+            <code>#{targetId}</code> 上的手动修改。
           </>
         ),
-        confirmLabel: 'Unlock All Fields',
+        confirmLabel: '确认全部解锁',
+        cancelLabel: '取消',
         variant: 'danger',
         onConfirm: () => void executeUnlockFields(targetId, [], true),
       });
@@ -242,10 +246,10 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
           );
         })
         .catch(() => {});
-      const msg = `Applied match "${cand.title}" (${cand.provider}:${cand.external_id}) to item #${updated.item_id} (${updated.locked_fields.length} locked fields).`;
+      const msg = `已将「${cand.title}」（${cand.provider} · ${cand.external_id}）应用到条目 #${updated.item_id}（保留 ${updated.locked_fields.length} 项锁定字段）。`;
       pushToast('ok', msg);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to apply metadata match.';
+      const msg = err instanceof Error ? err.message : '应用在线匹配结果失败。';
       reportError(msg, true);
       setPendingConfirm(null);
     } finally {
@@ -257,36 +261,35 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
 
   function handleRequestApplyCandidate(cand: MetadataCandidate, unlockAll: boolean) {
     if (!loadedDoc) {
-      reportError('Load a catalog item first before applying a provider match.');
+      reportError('请先加载媒体条目后再应用在线匹配。');
       return;
     }
     const targetId = loadedDoc.item_id;
     const lockedCount = loadedDoc.locked_fields.length;
     if (unlockAll || lockedCount > 0) {
       setPendingConfirm({
-        title: `Apply Provider Match to Item #${targetId}?`,
+        title: `确认将在线匹配结果应用到条目 #${targetId}？`,
         description: (
           <>
-            Applying match <strong>{cand.title}</strong> (
+            即将把「<strong>{cand.title}</strong>」（
             <code>
-              {cand.provider}:{cand.external_id}
+              {cand.provider} · {cand.external_id}
             </code>
-            ) to item <code>#{targetId}</code>.{' '}
+            ）的在线元数据应用到条目 <code>#{targetId}</code>。
             {unlockAll ? (
               <>
-                <strong>Unlock all locked fields</strong> is checked — all{' '}
-                {lockedCount > 0 ? <strong>{lockedCount}</strong> : 'existing'} locked field(s) will
-                be unlocked and overwritten by provider metadata.
+                已勾选「全部解锁」——当前{' '}
+                {lockedCount > 0 ? <strong>{lockedCount}</strong> : '所有'} 项已锁定字段将被解锁并由在线结果覆盖。
               </>
             ) : (
               <>
-                This item currently has <strong>{lockedCount}</strong> locked field(s) that will be
-                preserved while unlocked fields are overwritten by provider metadata.
+                该条目当前有 <strong>{lockedCount}</strong> 项已锁定字段，应用时会予以保留，仅更新未锁定字段。
               </>
             )}
           </>
         ),
-        confirmLabel: unlockAll ? 'Unlock & Apply Match' : 'Apply Match',
+        confirmLabel: unlockAll ? '全部解锁并应用' : '确认应用',
+        cancelLabel: '取消',
         variant: unlockAll ? 'danger' : 'primary',
         onConfirm: () => void executeApplyCandidate(targetId, cand, unlockAll),
       });
@@ -305,11 +308,11 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
       });
       setPendingConfirm(null);
       setMergeResetNonce((n) => n + 1);
-      const msg = `Merged ${res.merged_source_ids.length} source item(s) into #${res.target_item_id}: moved ${res.moved_versions} version(s), merged ${res.merged_playstates} playstate(s).`;
+      const msg = `已将 ${res.merged_source_ids.length} 个来源条目合并到 #${res.target_item_id}：迁移 ${res.moved_versions} 个版本、合并 ${res.merged_playstates} 条观看进度。`;
       pushToast('ok', msg);
       queryCache.invalidateMany([['metadata', 'item', res.target_item_id], 'diagnostics']);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to merge catalog items.';
+      const msg = err instanceof Error ? err.message : '合并媒体条目失败。';
       reportError(msg, true);
       setPendingConfirm(null);
     } finally {
@@ -328,7 +331,7 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
       setSplitResult(res);
       setPendingConfirm(null);
       setSplitResetNonce((n) => n + 1);
-      const msg = `Split version #${res.moved_version_id} off item #${res.source_item_id} into new item #${res.new_item_id} (${res.copied_playstates} playstate(s) copied).`;
+      const msg = `已将版本 #${res.moved_version_id} 从条目 #${res.source_item_id} 拆分为新条目 #${res.new_item_id}（已复制 ${res.copied_playstates} 条观看进度）。`;
       pushToast('ok', msg);
       void client
         .getCatalogItem(sourceItemId)
@@ -339,7 +342,7 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
         })
         .catch(() => {});
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to split media version.';
+      const msg = err instanceof Error ? err.message : '拆分媒体版本失败。';
       reportError(msg, true);
       setPendingConfirm(null);
     } finally {
@@ -348,6 +351,7 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
   }
 
   async function executeUploadArtwork(itemId: number, slot: ArtworkSlot, file: File) {
+    const slotLabel = formatArtworkSlot(slot);
     setArtworkBusySlot(slot);
     setActionError(null);
     try {
@@ -364,10 +368,10 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
       }
       pushToast(
         'ok',
-        `Uploaded custom ${slot} artwork for item #${updated.item_id} (artwork field locked).`,
+        `已上传条目 #${updated.item_id} 的自定义${slotLabel}（图片字段已自动锁定）。`,
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : `Failed to upload ${slot} artwork.`;
+      const msg = err instanceof Error ? err.message : `上传${slotLabel}失败。`;
       reportError(msg, true);
     } finally {
       if (activeItemIdRef.current === itemId) {
@@ -377,6 +381,7 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
   }
 
   async function executeDeleteArtwork(itemId: number, slot: ArtworkSlot) {
+    const slotLabel = formatArtworkSlot(slot);
     setArtworkBusySlot(slot);
     setActionError(null);
     try {
@@ -392,9 +397,9 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
       } catch {
         // Ignore transient detail refresh errors.
       }
-      pushToast('ok', `Removed ${slot} artwork from item #${updated.item_id}.`);
+      pushToast('ok', `已移除条目 #${updated.item_id} 的${slotLabel}。`);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : `Failed to remove ${slot} artwork.`;
+      const msg = err instanceof Error ? err.message : `移除${slotLabel}失败。`;
       reportError(msg, true);
       setPendingConfirm(null);
     } finally {
@@ -406,15 +411,15 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
 
   function requestMergeConfirm(targetId: number, sourceIds: number[]) {
     setPendingConfirm({
-      title: `Confirm Lossless Merge into Item #${targetId}?`,
+      title: `确认将所选条目无损合并到条目 #${targetId}？`,
       description: (
         <>
-          Source item(s) <code>{sourceIds.map((id) => `#${id}`).join(', ')}</code> will be merged
-          into target item <code>#{targetId}</code>. All versions, playstates, collections, and
-          external IDs transfer transactionally, and source items will be removed.
+          来源条目 <code>{sourceIds.map((id) => `#${id}`).join('、')}</code> 将合并到目标条目{' '}
+          <code>#{targetId}</code>。所有媒体版本、观看进度、合集归属和外部编号都会在事务内迁移，随后移除来源条目。
         </>
       ),
-      confirmLabel: 'Confirm Merge',
+      confirmLabel: '确认合并',
+      cancelLabel: '取消',
       variant: 'danger',
       onConfirm: () => void executeMerge(targetId, sourceIds),
     });
@@ -422,21 +427,20 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
 
   function requestSplitConfirm(sourceItemId: number, versionId: number, title?: string) {
     setPendingConfirm({
-      title: `Split Version #${versionId} Off Item #${sourceItemId}?`,
+      title: `确认将版本 #${versionId} 从条目 #${sourceItemId} 拆出？`,
       description: (
         <>
-          Version <code>#{versionId}</code> will be detached from item <code>#{sourceItemId}</code>{' '}
-          into a new standalone catalog item
+          版本 <code>#{versionId}</code> 将从条目 <code>#{sourceItemId}</code> 拆分为独立的新条目
           {title ? (
             <>
-              {' '}
-              titled <strong>{title}</strong>
+              ，片名为 <strong>「{title}」</strong>
             </>
           ) : null}
-          . User playstates will be copied losslessly.
+          ，用户观看进度将无损复制。
         </>
       ),
-      confirmLabel: 'Confirm Split',
+      confirmLabel: '确认拆分',
+      cancelLabel: '取消',
       variant: 'danger',
       onConfirm: () => void executeSplitVersion(sourceItemId, versionId, title),
     });
@@ -450,10 +454,9 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
     <section className="page">
       <header className="page-header">
         <div>
-          <h1 className="page-title">Canonical Metadata (goby.meta.v1)</h1>
+          <h1 className="page-title">元数据与版本</h1>
           <p className="page-subtitle">
-            Inspect, edit, field-lock, re-identify, and import item metadata using the{' '}
-            <code>emby_nfo</code> codec.
+            查看和编辑条目元数据、设置字段锁定、重新匹配在线信息、管理海报背景图以及处理多版本合并与拆分。
           </p>
         </div>
       </header>
@@ -478,29 +481,33 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
         <>
           <div className="panel" role="status">
             <div className="empty-state">
-              Search by title or enter a Catalog Item ID above to edit canonical fields, re-identify
-              against providers, manage versions, or import codecs.
+              请在上方按片名搜索或输入条目编号，即可编辑元数据、管理图片、重新识别在线信息、处理版本分组或导入 NFO。
             </div>
           </div>
 
           <details className="panel collapsible-panel">
-            <summary>Merge items by numeric ID</summary>
-            <MetadataIdentityGraphPanel
-              embedded
-              client={client}
-              loadedDoc={null}
-              loadedVersions={loadedVersions}
-              itemIdInput={itemIdInput}
-              merging={merging}
-              mergeResetNonce={mergeResetNonce}
-              splitting={splitting}
-              splitResult={splitResult}
-              splitResetNonce={splitResetNonce}
-              onRequestMerge={requestMergeConfirm}
-              onRequestSplit={requestSplitConfirm}
-              onLoadItemById={navigateAndLoadItem}
-              onError={reportError}
-            />
+            <summary className="collapsible-summary">
+              <strong>按数字编号合并条目</strong>
+              <span className="muted">无需先加载条目，直接按编号无损合并</span>
+            </summary>
+            <div className="collapsible-body">
+              <MetadataIdentityGraphPanel
+                embedded
+                client={client}
+                loadedDoc={null}
+                loadedVersions={loadedVersions}
+                itemIdInput={itemIdInput}
+                merging={merging}
+                mergeResetNonce={mergeResetNonce}
+                splitting={splitting}
+                splitResult={splitResult}
+                splitResetNonce={splitResetNonce}
+                onRequestMerge={requestMergeConfirm}
+                onRequestSplit={requestSplitConfirm}
+                onLoadItemById={navigateAndLoadItem}
+                onError={reportError}
+              />
+            </div>
           </details>
         </>
       )}
@@ -515,16 +522,16 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
             onUploadArtwork={(slot, file) => void executeUploadArtwork(loadedDoc.item_id, slot, file)}
             onRequestDeleteArtwork={(slot) => {
               const targetId = loadedDoc.item_id;
+              const slotLabel = formatArtworkSlot(slot);
               setPendingConfirm({
-                title: `Remove ${slot} Artwork from Item #${targetId}?`,
+                title: `确认移除条目 #${targetId} 的${slotLabel}？`,
                 description: (
                   <>
-                    The <code>{slot}</code> artwork binding will be cleared from item{' '}
-                    <code>#{targetId}</code>. The <code>artwork</code> field remains locked so
-                    background scrapes do not overwrite your choice until you unlock it.
+                    将清除条目 <code>#{targetId}</code> 的{slotLabel}绑定。图片字段仍保持锁定，在您手动解锁之前，后台刮削不会覆盖此设置。
                   </>
                 ),
-                confirmLabel: 'Remove Artwork',
+                confirmLabel: '确认移除',
+                cancelLabel: '取消',
                 variant: 'danger',
                 onConfirm: () => void executeDeleteArtwork(targetId, slot),
               });
@@ -532,7 +539,7 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
             onArtworkValidationError={(msg) => reportError(msg, true)}
           />
 
-          <div className="admin-subtabs" role="tablist" aria-label="Metadata workspace sections">
+          <div className="admin-subtabs" role="tablist" aria-label="元数据工作区">
             {METADATA_WORKSPACE_TABS.map((tab) => {
               const isActive = activeTab === tab.id;
               return (
@@ -609,8 +616,8 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
                       pushToast(
                         'ok',
                         saved.edition_key
-                          ? `Updated version #${id} edition group to "${saved.edition_key}".`
-                          : `Reset version #${id} to automatic edition matching.`,
+                          ? `已将版本 #${id} 的分组更新为「${saved.edition_key}」。`
+                          : `已将版本 #${id} 恢复为自动版本匹配。`,
                       );
                     }}
                   />
@@ -654,6 +661,7 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
         title={pendingConfirm?.title ?? ''}
         description={pendingConfirm?.description ?? null}
         confirmLabel={pendingConfirm?.confirmLabel}
+        cancelLabel={pendingConfirm?.cancelLabel ?? '取消'}
         variant={pendingConfirm?.variant ?? 'danger'}
         busy={confirmBusy}
         onConfirm={() => pendingConfirm?.onConfirm()}

@@ -2,9 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ActiveStream, PlaybackDecisionTrace } from './api/adminClient.ts';
 import {
+  buildTracePipelineLines,
   countStreamsByTier,
   filterActiveStreams,
   filterDecisionTraces,
+  formatPlaybackStateLabel,
+  formatPlaybackTierLabel,
+  formatTraceSessionMeta,
+  formatTranscodeReasonLabel,
   formatUserDisplay,
   normalizeStreamTierFilter,
 } from './playbackFilters.ts';
@@ -107,6 +112,7 @@ test('filterActiveStreams filters by tier, search query, and resolved usernames'
   assert.equal(filterActiveStreams(SAMPLE_STREAMS, 'cmaf_remux', '').length, 1);
   assert.equal(filterActiveStreams(SAMPLE_STREAMS, 'all', 'node-a').length, 2);
   assert.equal(filterActiveStreams(SAMPLE_STREAMS, 'all', 'paused')[0]?.session_id, 202);
+  assert.equal(filterActiveStreams(SAMPLE_STREAMS, 'all', '已暂停')[0]?.session_id, 202);
   assert.equal(filterActiveStreams(SAMPLE_STREAMS, 'window_transcode', 'node-a')[0]?.session_id, 303);
   assert.equal(filterActiveStreams(SAMPLE_STREAMS, 'direct_play', 'node-b').length, 0);
   assert.equal(filterActiveStreams(SAMPLE_STREAMS, 'all', 'ALICE', userNames)[0]?.session_id, 101);
@@ -131,4 +137,37 @@ test('filterDecisionTraces filters by tier, transcode reason, or both', () => {
     202,
   );
   assert.equal(filterDecisionTraces(SAMPLE_TRACES, 'direct_play', 'bitrate_cap').length, 0);
+});
+
+test('playback Chinese formatters omit empty observed/intent lines cleanly', () => {
+  assert.equal(formatPlaybackTierLabel('direct_play'), '直通播放');
+  assert.equal(formatPlaybackTierLabel('window_transcode'), '实时转码');
+  assert.equal(formatPlaybackStateLabel(undefined, true), '已暂停');
+  assert.equal(formatTranscodeReasonLabel('audio_codec_incompatible'), '音频编码不兼容');
+
+  // When playback_id is set but observed routes & intent_revision are missing, never render empty dashes.
+  const sparseTrace: PlaybackDecisionTrace = {
+    ...SAMPLE_TRACES[0],
+    playback_id: 901,
+  };
+  assert.equal(formatTraceSessionMeta(sparseTrace), '播放 #901');
+  assert.deepEqual(buildTracePipelineLines(sparseTrace), []);
+
+  // When present, format present fields cleanly in Chinese.
+  const richTrace: PlaybackDecisionTrace = {
+    ...SAMPLE_TRACES[1],
+    playback_id: 902,
+    intent_revision: 3,
+    video_action: 'transcode',
+    audio_action: 'copy',
+    grid_duration_ms: 4000,
+    observed_video_route: 'hls',
+    presented: true,
+  };
+  assert.equal(formatTraceSessionMeta(richTrace), '播放 #902 · 意向 v3');
+  assert.deepEqual(buildTracePipelineLines(richTrace), [
+    '视频 转码 · 音频 直接复用 · 4000 ms 分片',
+    '实际视频 hls · 已上报首帧',
+    '字幕 外挂字幕',
+  ]);
 });

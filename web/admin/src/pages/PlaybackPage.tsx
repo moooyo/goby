@@ -8,11 +8,18 @@ import type {
   AdminClient,
   PlaybackDecisionTrace,
 } from '../api/adminClient';
+import { AdminIcon } from '../components/AdminIcons';
 import { useToast } from '../components/ToastStack';
 import {
+  buildTracePipelineLines,
   countStreamsByTier,
   filterActiveStreams,
   filterDecisionTraces,
+  formatPlaybackStateLabel,
+  formatPlaybackTierLabel,
+  formatProtocolLabel,
+  formatTraceSessionMeta,
+  formatTranscodeReasonLabel,
   formatUserDisplay,
   PLAYBACK_TIER_FILTERS,
   type PlaybackTierFilter,
@@ -38,6 +45,7 @@ function tierBadgeClass(tier: string): string {
     case 'demuxed_hybrid':
       return 'badge-warn';
     case 'window_transcode':
+    case 'transcode':
       return 'badge-err';
     default:
       return 'badge-neutral';
@@ -73,7 +81,7 @@ function formatPlanDuration(us: number): string {
   return `${us} µs`;
 }
 
-function formatTraceMediaSummary(trace: PlaybackDecisionTrace): string {
+function formatTraceQualitySummary(trace: PlaybackDecisionTrace): string {
   const srcParts: string[] = [];
   if (trace.source_video_codec) {
     srcParts.push(trace.source_video_codec.toUpperCase());
@@ -96,7 +104,7 @@ function formatTraceMediaSummary(trace: PlaybackDecisionTrace): string {
     dstParts.push(formatBitrate(trace.target_bitrate_bps));
   }
   if (trace.tone_map_sdr) {
-    dstParts.push('SDR tonemap');
+    dstParts.push('SDR 色调映射');
   }
 
   const src = srcParts.join(' ');
@@ -185,12 +193,11 @@ export function PlaybackPage({
             }
           : prev,
       );
-      const msg = `Stopped active stream for session #${targetId} (item #${stream.item_id}).`;
-      pushToast('ok', msg);
+      pushToast('ok', `已停止会话 #${targetId}（条目 #${stream.item_id}）的播放流。`);
       setPendingStopStream(null);
       queryCache.invalidate('playback');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to stop active stream.';
+      const msg = err instanceof Error ? err.message : '停止活跃播放流失败。';
       setActionError(msg);
       pushToast('err', msg);
       setPendingStopStream(null);
@@ -207,7 +214,7 @@ export function PlaybackPage({
       <a
         href={formatAdminHash('metadata', itemId)}
         className="item-link mono"
-        title={`Inspect metadata for item #${itemId}`}
+        title={`查看条目 #${itemId} 元数据`}
         onClick={(e) => {
           if (onInspectItem) {
             e.preventDefault();
@@ -236,14 +243,14 @@ export function PlaybackPage({
 
   return (
     <section className="page">
-      <header className="page-header">
-        <div>
-          <h1 className="page-title">Active Playback &amp; Diagnostics</h1>
+      <header className="page-header playback-page-header">
+        <div className="playback-header-copy">
+          <h1 className="page-title">播放诊断</h1>
           <p className="page-subtitle">
-            Observe active live streams from <code>GET /admin/v1/playback/active</code>, stop active sessions, and inspect planning decisions from <code>GET /admin/v1/playback/diagnostics</code>.
+            实时查看活跃播放会话、按需终止异常流，并排查传输模式分布与转码回退决策。
           </p>
         </div>
-        <div className="page-actions">
+        <div className="page-actions playback-header-actions">
           <label className="checkbox-row" htmlFor="playback-auto-refresh">
             <input
               id="playback-auto-refresh"
@@ -251,7 +258,7 @@ export function PlaybackPage({
               checked={autoRefresh}
               onChange={(e) => setAutoRefresh(e.target.checked)}
             />
-            <span>Auto-refresh ({realtimeStatus === 'connected' ? '15s' : '5s'})</span>
+            <span>自动刷新 ({realtimeStatus === 'connected' ? '15秒' : '5秒'})</span>
           </label>
           <button
             type="button"
@@ -259,22 +266,27 @@ export function PlaybackPage({
             onClick={() => void handleRefresh()}
             disabled={refreshBusy}
           >
-            {refreshBusy ? 'Refreshing...' : 'Refresh'}
+            <AdminIcon name="refresh" size={15} />
+            <span>{refreshBusy ? '刷新中…' : '刷新'}</span>
           </button>
         </div>
       </header>
 
-      {error && <div className="alert alert-err" role="alert">{error}</div>}
+      {error && (
+        <div className="alert alert-err" role="alert">
+          {error}
+        </div>
+      )}
 
       <div className="panel">
         <div className="panel-header">
           <div>
             <h2 className="panel-title">
-              Live Streams ({filteredStreams.length}
+              活跃播放会话 ({filteredStreams.length}
               {filteredStreams.length !== streams.length ? ` / ${streams.length}` : ''})
             </h2>
             <p className="panel-subtitle">
-              {lastUpdated ? `Last observed at ${lastUpdated}` : 'Waiting for initial fetch'}
+              {lastUpdated ? `最近更新于 ${lastUpdated}` : '正在等待首次同步'}
             </p>
           </div>
           {streams.length > 0 && (
@@ -282,8 +294,8 @@ export function PlaybackPage({
               <input
                 type="search"
                 className="input playback-search-input"
-                placeholder="Filter session, user, item, tier..."
-                aria-label="Filter active streams"
+                placeholder="筛选会话、用户、条目或传输模式…"
+                aria-label="筛选活跃播放会话"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
@@ -292,7 +304,7 @@ export function PlaybackPage({
         </div>
 
         {streams.length > 0 && (
-          <div className="playback-tier-pills" role="group" aria-label="Filter streams by delivery tier">
+          <div className="playback-tier-pills" role="group" aria-label="按传输模式筛选活跃会话">
             {PLAYBACK_TIER_FILTERS.map((opt) => (
               <button
                 key={opt.id}
@@ -307,18 +319,18 @@ export function PlaybackPage({
         )}
 
         {initialLoading && streams.length === 0 ? (
-          <div className="table-wrap" aria-busy="true" aria-label="Loading active playback streams">
+          <div className="table-wrap" aria-busy="true" aria-label="正在加载活跃播放会话">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Playback / Login</th>
-                  <th>User</th>
-                  <th>Item / Asset</th>
-                  <th>Delivery Tier</th>
-                  <th>State</th>
-                  <th>Position</th>
-                  <th>Updated</th>
-                  <th>Actions</th>
+                  <th>播放 / 登录</th>
+                  <th>用户</th>
+                  <th>条目 / 资源</th>
+                  <th>传输模式</th>
+                  <th>状态</th>
+                  <th>播放进度</th>
+                  <th>更新时间</th>
+                  <th>操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -335,26 +347,22 @@ export function PlaybackPage({
             </table>
           </div>
         ) : streams.length === 0 ? (
-          <div className="empty-state">
-            No playback streams currently active on this server.
-          </div>
+          <div className="empty-state">当前没有正在播放的会话。</div>
         ) : filteredStreams.length === 0 ? (
-          <div className="empty-state">
-            No live streams match the active filter.
-          </div>
+          <div className="empty-state">没有符合当前筛选条件的活跃会话。</div>
         ) : (
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table table--cards-mobile playback-table">
               <thead>
                 <tr>
-                  <th>Playback / Login</th>
-                  <th>User</th>
-                  <th>Item / Asset</th>
-                  <th>Delivery Tier</th>
-                  <th>State</th>
-                  <th>Position</th>
-                  <th>Updated</th>
-                  <th>Actions</th>
+                  <th>播放 / 登录</th>
+                  <th>用户</th>
+                  <th>条目 / 资源</th>
+                  <th>传输模式</th>
+                  <th>状态</th>
+                  <th>播放进度</th>
+                  <th>更新时间</th>
+                  <th>操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -362,37 +370,55 @@ export function PlaybackPage({
                   const stopping = stoppingSessionId === streamId(stream);
                   return (
                     <tr key={streamId(stream)}>
-                      <td className="mono">
-                        {streamId(stream)}
-                        {stream.playback_id && <div className="muted-mono">Login #{stream.session_id} · Plan {stream.plan_revision}</div>}
+                      <td className="mono" data-label="播放 / 登录">
+                        <div className="playback-cell-stack">
+                          <span>#{streamId(stream)}</span>
+                          {stream.playback_id && (
+                            <span className="muted-mono">
+                              登录 #{stream.session_id}
+                              {stream.plan_revision !== undefined ? ` · 方案 v${stream.plan_revision}` : ''}
+                            </span>
+                          )}
+                        </div>
                       </td>
-                      <td className="mono">{formatUserDisplay(stream.user_id, userNames)}</td>
-                      <td>
-                        {renderItemLink(stream.item_id)}{' '}
-                        <span className="muted-mono">#{stream.asset_id}</span>
+                      <td className="mono" data-label="用户">
+                        {formatUserDisplay(stream.user_id, userNames)}
                       </td>
-                      <td>
-                        <span className={`badge ${tierBadgeClass(stream.tier)}`}>
-                          {stream.tier || 'unknown'}
+                      <td data-label="条目 / 资源">
+                        <span className="playback-inline-group">
+                          {renderItemLink(stream.item_id)}{' '}
+                          <span className="muted-mono">#{stream.asset_id}</span>
                         </span>
                       </td>
-                      <td>
+                      <td data-label="传输模式">
+                        <span className={`badge ${tierBadgeClass(stream.tier)}`} title={stream.tier}>
+                          {formatPlaybackTierLabel(stream.tier)}
+                        </span>
+                      </td>
+                      <td data-label="状态">
                         <span className={`badge ${stream.paused ? 'badge-warn' : 'badge-ok'}`}>
-                          {stream.state ?? (stream.paused ? 'paused' : 'playing')}
+                          {formatPlaybackStateLabel(stream.state, stream.paused)}
                         </span>
                       </td>
-                      <td className="mono" title={`${stream.position_ms.toLocaleString()} ms`}>
+                      <td
+                        className="mono"
+                        data-label="播放进度"
+                        title={`${stream.position_ms.toLocaleString()} ms`}
+                      >
                         {formatDurationMs(stream.position_ms)}
                       </td>
-                      <td className="mono">{formatUnixSeconds(stream.updated_at)}</td>
-                      <td>
+                      <td className="mono" data-label="更新时间">
+                        {formatUnixSeconds(stream.updated_at)}
+                      </td>
+                      <td data-label="操作">
                         <button
                           type="button"
                           className="btn btn-danger btn-sm"
                           disabled={stopping}
                           onClick={() => setPendingStopStream(stream)}
                         >
-                          {stopping ? 'Stopping...' : 'Stop Stream'}
+                          <AdminIcon name="stop" size={14} />
+                          <span>{stopping ? '停止中…' : '停止播放'}</span>
                         </button>
                       </td>
                     </tr>
@@ -407,31 +433,31 @@ export function PlaybackPage({
       <div className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Playback Diagnostics</h2>
+            <h2 className="panel-title">播放决策与转码分析</h2>
             <p className="panel-subtitle">
-              Cumulative tier distribution, fallback/transcode reasons, and recent planning decisions from <code>GET /admin/v1/playback/diagnostics</code>. Click any tier or reason chip to filter recent decisions.
+              汇总各传输模式占比、转码回退原因及近期播放决策记录；点击下方标签可快速筛选。
             </p>
           </div>
         </div>
 
         {diagError && (
           <div className="alert alert-warn" role="alert">
-            Unable to refresh playback diagnostics: {diagError}
+            无法刷新播放诊断数据：{diagError}
           </div>
         )}
 
         <div className="kpi-grid">
           <div className="kpi-card">
-            <div className="kpi-label">Total Plans</div>
+            <div className="kpi-label">累计决策次数</div>
             <div className="kpi-value">{diagnostics?.summary.total_plans ?? 0}</div>
-            <div className="kpi-detail">Recorded on this server since startup</div>
+            <div className="kpi-detail">自本次服务启动以来统计</div>
           </div>
 
           <div className="kpi-card">
-            <div className="kpi-label">Delivery Tier Counts</div>
-            <div className="tag-row diag-chip-list" role="group" aria-label="Filter recent decisions by tier">
+            <div className="kpi-label">传输模式分布</div>
+            <div className="tag-row diag-chip-list" role="group" aria-label="按传输模式筛选近期决策">
               {tierEntries.length === 0 ? (
-                <span className="muted-mono">No plans recorded yet</span>
+                <span className="muted-mono">暂无决策记录</span>
               ) : (
                 tierEntries.map(([tier, count]) => {
                   const active = diagTierFilter === tier;
@@ -441,9 +467,10 @@ export function PlaybackPage({
                       type="button"
                       className={`badge ${tierBadgeClass(tier)} badge-interactive chip-filter${active ? ' is-active' : ''}`}
                       aria-pressed={active}
+                      title={tier}
                       onClick={() => setDiagTierFilter((prev) => (prev === tier ? null : tier))}
                     >
-                      {tier}: {count}
+                      {formatPlaybackTierLabel(tier)} · {count}
                     </button>
                   );
                 })
@@ -452,10 +479,10 @@ export function PlaybackPage({
           </div>
 
           <div className="kpi-card">
-            <div className="kpi-label">Fallback / Transcode Reasons</div>
-            <div className="tag-row diag-chip-list" role="group" aria-label="Filter recent decisions by fallback reason">
+            <div className="kpi-label">转码 / 回退原因</div>
+            <div className="tag-row diag-chip-list" role="group" aria-label="按原因筛选近期决策">
               {reasonEntries.length === 0 ? (
-                <span className="muted-mono">Zero transcode fallbacks recorded</span>
+                <span className="muted-mono">暂无转码回退记录</span>
               ) : (
                 reasonEntries.map(([reason, count]) => {
                   const active = diagReasonFilter === reason;
@@ -465,11 +492,12 @@ export function PlaybackPage({
                       type="button"
                       className={`badge badge-warn badge-interactive chip-filter${active ? ' is-active' : ''}`}
                       aria-pressed={active}
+                      title={reason}
                       onClick={() =>
                         setDiagReasonFilter((prev) => (prev === reason ? null : reason))
                       }
                     >
-                      {reason}: {count}
+                      {formatTranscodeReasonLabel(reason)} · {count}
                     </button>
                   );
                 })
@@ -481,9 +509,9 @@ export function PlaybackPage({
         {hasDiagFilter && (
           <div className="action-row" role="status">
             <span className="muted-mono">
-              Showing {filteredDecisions.length} of {recentDecisions.length} recent decision(s)
-              {diagTierFilter ? ` · tier: ${diagTierFilter}` : ''}
-              {diagReasonFilter ? ` · reason: ${diagReasonFilter}` : ''}
+              显示 {filteredDecisions.length} / {recentDecisions.length} 条决策记录
+              {diagTierFilter ? ` · 传输模式：${formatPlaybackTierLabel(diagTierFilter)}` : ''}
+              {diagReasonFilter ? ` · 原因：${formatTranscodeReasonLabel(diagReasonFilter)}` : ''}
             </span>
             <button
               type="button"
@@ -493,31 +521,30 @@ export function PlaybackPage({
                 setDiagReasonFilter(null);
               }}
             >
-              Clear filter
+              清除筛选
             </button>
           </div>
         )}
 
         {initialLoading && !diagnostics ? (
-          <div className="table-wrap" aria-busy="true" aria-label="Loading recent planning decisions">
+          <div className="table-wrap" aria-busy="true" aria-label="正在加载近期播放决策记录">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Time</th>
-                  <th>Protocol</th>
-                  <th>Item / Asset</th>
-                  <th>User / Session</th>
-                  <th>Tier</th>
-                  <th>Pipeline</th>
-                  <th>Subtitles</th>
-                  <th>Fallback Reason</th>
-                  <th>Plan Time</th>
+                  <th>时间</th>
+                  <th>条目 / 资源</th>
+                  <th>用户 / 会话</th>
+                  <th>传输模式</th>
+                  <th>画质</th>
+                  <th>视频 / 音频</th>
+                  <th>原因</th>
+                  <th>决策耗时</th>
                 </tr>
               </thead>
               <tbody>
                 {[0, 1, 2].map((row) => (
                   <tr key={row} className="skeleton-row">
-                    {Array.from({ length: 9 }).map((_, col) => (
+                    {Array.from({ length: 8 }).map((_, col) => (
                       <td key={col}>
                         <span className="skeleton-bar" />
                       </td>
@@ -528,72 +555,98 @@ export function PlaybackPage({
             </table>
           </div>
         ) : recentDecisions.length === 0 ? (
-          <div className="empty-state">
-            No recent playback planning decisions recorded yet.
-          </div>
+          <div className="empty-state">暂无近期播放决策记录。</div>
         ) : filteredDecisions.length === 0 ? (
-          <div className="empty-state">
-            No recent playback planning decisions match the active filter.
-          </div>
+          <div className="empty-state">没有符合当前筛选条件的决策记录。</div>
         ) : (
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table table--cards-mobile playback-table">
               <thead>
                 <tr>
-                  <th>Time</th>
-                  <th>Protocol</th>
-                  <th>Item / Asset</th>
-                  <th>User / Session</th>
-                  <th>Tier</th>
-                  <th>Pipeline</th>
-                  <th>Subtitles</th>
-                  <th>Fallback Reason</th>
-                  <th>Plan Time</th>
+                  <th>时间</th>
+                  <th>条目 / 资源</th>
+                  <th>用户 / 会话</th>
+                  <th>传输模式</th>
+                  <th>画质</th>
+                  <th>视频 / 音频</th>
+                  <th>原因</th>
+                  <th>决策耗时</th>
                 </tr>
               </thead>
               <tbody>
-                {filteredDecisions.map((trace, idx) => (
-                  <tr key={`${trace.timestamp}-${trace.session_id}-${trace.item_id}-${idx}`}>
-                    <td className="mono">{formatTraceTime(trace.timestamp)}</td>
-                    <td>
-                      <span className="badge badge-neutral">{trace.protocol || 'native'}</span>
-                    </td>
-                    <td className="mono">
-                      {renderItemLink(trace.item_id)} / #{trace.asset_id}
-                      {trace.shadow_tier && <div className="muted-mono">Candidate: #{trace.shadow_asset_id ?? trace.asset_id} · {trace.shadow_tier}</div>}
-                    </td>
-                    <td className="mono">
-                      {formatUserDisplay(trace.user_id, userNames)} / #{trace.session_id}
-                      {trace.playback_id && <div className="muted-mono">Viewing {trace.playback_id} · Intent {trace.intent_revision ?? '—'}</div>}
-                    </td>
-                    <td>
-                      <span className={`badge ${tierBadgeClass(trace.tier)}`}>
-                        {trace.tier}
-                      </span>
-                    </td>
-                    <td className="mono">
-                      {formatTraceMediaSummary(trace)}
-                      {trace.playback_id && <div className="muted-mono">
-                        Observed here: video {trace.observed_video_route ?? '—'} · audio {trace.observed_audio_route ?? '—'}
-                        {trace.presented ? ' · Presentation reported' : ''}
-                      </div>}
-                      {trace.video_action && <div className="muted-mono">
-                        Video: {trace.video_action} · Audio: {trace.audio_action ?? 'none'}
-                        {trace.has_sub_window ? ' · Window' : ''}
-                        {trace.tier !== 'direct_play' && trace.grid_duration_ms ? ` · ${trace.grid_duration_ms} ms` : ''}
-                      </div>}
-                    </td>
-                    <td className="mono">{trace.subtitle_delivery || 'none'}</td>
-                    <td>
-                      {trace.transcode_reason ? (
-                        <span className="badge badge-warn">{trace.transcode_reason}</span>
-                      ) : (
-                        <span className="muted-mono">—</span>
-                      )}
-                    </td>
-                    <td className="mono">{formatPlanDuration(trace.plan_duration_us)}</td>
-                  </tr>
-                ))}
+                {filteredDecisions.map((trace, idx) => {
+                  const sessionMeta = formatTraceSessionMeta(trace);
+                  const pipelineLines = buildTracePipelineLines(trace);
+                  return (
+                    <tr key={`${trace.timestamp}-${trace.session_id}-${trace.item_id}-${idx}`}>
+                      <td className="mono" data-label="时间">
+                        <div className="playback-cell-stack">
+                          <span>{formatTraceTime(trace.timestamp)}</span>
+                          <span className="badge badge-neutral playback-proto-badge">
+                            {formatProtocolLabel(trace.protocol)}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="mono" data-label="条目 / 资源">
+                        <div className="playback-cell-stack">
+                          <span>
+                            {renderItemLink(trace.item_id)} / #{trace.asset_id}
+                          </span>
+                          {trace.shadow_tier && (
+                            <span className="muted-mono">
+                              候选 #{trace.shadow_asset_id ?? trace.asset_id} ·{' '}
+                              {formatPlaybackTierLabel(trace.shadow_tier)}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="mono" data-label="用户 / 会话">
+                        <div className="playback-cell-stack">
+                          <span>
+                            {formatUserDisplay(trace.user_id, userNames)} · #{trace.session_id}
+                          </span>
+                          {sessionMeta && <span className="muted-mono">{sessionMeta}</span>}
+                        </div>
+                      </td>
+                      <td data-label="传输模式">
+                        <span className={`badge ${tierBadgeClass(trace.tier)}`} title={trace.tier}>
+                          {formatPlaybackTierLabel(trace.tier)}
+                        </span>
+                      </td>
+                      <td className="mono" data-label="画质">
+                        <div className="playback-cell-stack">{formatTraceQualitySummary(trace)}</div>
+                      </td>
+                      <td className="mono" data-label="视频 / 音频">
+                        {pipelineLines.length > 0 ? (
+                          <div className="playback-cell-stack">
+                            {pipelineLines.map((line, lineIdx) => (
+                              <span
+                                key={lineIdx}
+                                className={lineIdx === 0 ? undefined : 'muted-mono'}
+                              >
+                                {line}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="muted-mono">—</span>
+                        )}
+                      </td>
+                      <td data-label="原因">
+                        {trace.transcode_reason ? (
+                          <span className="badge badge-warn" title={trace.transcode_reason}>
+                            {formatTranscodeReasonLabel(trace.transcode_reason)}
+                          </span>
+                        ) : (
+                          <span className="muted-mono">—</span>
+                        )}
+                      </td>
+                      <td className="mono" data-label="决策耗时">
+                        {formatPlanDuration(trace.plan_duration_us)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -602,18 +655,19 @@ export function PlaybackPage({
 
       <ConfirmDialog
         open={pendingStopStream !== null}
-        title={`Stop Active Stream (Session #${pendingStopStream ? streamId(pendingStopStream) : ''})?`}
+        title={`确认停止活跃播放流（会话 #${pendingStopStream ? streamId(pendingStopStream) : ''}）？`}
         description={
           pendingStopStream && (
             <>
-              This will cancel any active transcode scheduler work and clear live playback for
-              session <code>#{streamId(pendingStopStream)}</code> (user{' '}
-              <code>{formatUserDisplay(pendingStopStream.user_id, userNames)}</code>, item{' '}
-              <code>#{pendingStopStream.item_id}</code>).
+              此操作将取消该会话关联的转码任务并中断当前播放：会话{' '}
+              <code>#{streamId(pendingStopStream)}</code>（用户{' '}
+              <code>{formatUserDisplay(pendingStopStream.user_id, userNames)}</code>，条目{' '}
+              <code>#{pendingStopStream.item_id}</code>）。
             </>
           )
         }
-        confirmLabel="Stop Stream"
+        confirmLabel="停止播放"
+        cancelLabel="取消"
         variant="danger"
         busy={stoppingSessionId !== null}
         onConfirm={() => {
