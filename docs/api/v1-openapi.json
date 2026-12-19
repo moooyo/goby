@@ -454,6 +454,13 @@
             }
           },
           {
+            "name": "video_range",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/VideoRange"
+            }
+          },
+          {
             "name": "starts_with",
             "in": "query",
             "schema": {
@@ -774,6 +781,13 @@
             "in": "query",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "name": "video_range",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/VideoRange"
             }
           },
           {
@@ -3800,6 +3814,14 @@
           "added_at",
           "premiere_date",
           "community_rating"
+        ]
+      },
+      "VideoRange": {
+        "type": "string",
+        "enum": [
+          "hdr",
+          "hlg",
+          "dv"
         ]
       },
       "DeliveryTier": {

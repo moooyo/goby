@@ -61,9 +61,15 @@ const (
 					COALESCE((ms_t.ms->>'height')::integer, 0) AS height,
 					(
 						COALESCE((ms_t.ms->>'dv_profile')::smallint, 0) > 0
-						OR lower(COALESCE(ms_t.ms->>'color_transfer', '')) IN ('smpte2084', 'arib-std-b67', 'pq', 'hlg')
+						OR lower(COALESCE(ms_t.ms->>'color_transfer', '')) IN ('smpte2084', 'arib-std-b67', 'pq', 'hlg', 'hdr10', 'hdr10+')
 						OR lower(COALESCE(ms_t.ms->>'color_space', '')) LIKE '%2020%'
-					) AS is_hdr
+					) AS is_hdr,
+					(
+						lower(COALESCE(ms_t.ms->>'color_transfer', '')) IN ('arib-std-b67', 'hlg')
+					) AS is_hlg,
+					(
+						COALESCE((ms_t.ms->>'dv_profile')::smallint, 0) > 0
+					) AS is_dv
 				FROM target t
 				JOIN media_versions mv ON mv.item_id = t.item_id
 				JOIN playable_segments ps ON ps.version_id = mv.id
@@ -83,7 +89,9 @@ const (
 					t.item_id,
 					COALESCE(pc.primary_video_codec, '') AS primary_video_codec,
 					COALESCE(MAX(vs.height), 0)::integer AS max_video_height,
-					COALESCE(BOOL_OR(vs.is_hdr), FALSE) AS has_hdr
+					COALESCE(BOOL_OR(vs.is_hdr), FALSE) AS has_hdr,
+					COALESCE(BOOL_OR(vs.is_hlg), FALSE) AS has_hlg,
+					COALESCE(BOOL_OR(vs.is_dv), FALSE) AS has_dolby_vision
 				FROM target t
 				LEFT JOIN primary_codec pc ON pc.item_id = t.item_id
 				LEFT JOIN video_streams vs ON vs.item_id = t.item_id
@@ -92,13 +100,17 @@ const (
 			UPDATE catalog_items ci
 			SET primary_video_codec = agg.primary_video_codec,
 			    max_video_height    = agg.max_video_height,
-			    has_hdr             = agg.has_hdr
+			    has_hdr             = agg.has_hdr,
+			    has_hlg             = agg.has_hlg,
+			    has_dolby_vision    = agg.has_dolby_vision
 			FROM agg
 			WHERE ci.id = agg.item_id
 			  AND (
 				ci.primary_video_codec IS DISTINCT FROM agg.primary_video_codec
 				OR ci.max_video_height IS DISTINCT FROM agg.max_video_height
 				OR ci.has_hdr IS DISTINCT FROM agg.has_hdr
+				OR ci.has_hlg IS DISTINCT FROM agg.has_hlg
+				OR ci.has_dolby_vision IS DISTINCT FROM agg.has_dolby_vision
 			  )`
 
 	refreshItemVideoSummariesSQL = `
@@ -343,7 +355,7 @@ func RefreshVersionSummariesByAssetIDsTx(ctx context.Context, tx pgx.Tx, assetID
 }
 
 // RefreshItemVideoSummariesTx recomputes materialized catalog_items.(primary_video_codec,
-// max_video_height, has_hdr) for itemIDs inside tx.
+// max_video_height, has_hdr, has_hlg, has_dolby_vision) for itemIDs inside tx.
 func RefreshItemVideoSummariesTx(ctx context.Context, tx pgx.Tx, itemIDs []int64) error {
 	if tx == nil {
 		return errors.New("pg: nil tx in RefreshItemVideoSummariesTx")

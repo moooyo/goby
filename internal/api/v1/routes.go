@@ -48,6 +48,7 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 	reg.RegisterEnum(catalog.LibraryKind(""), "LibraryKind", "movie", "tv", "music", "mixed")
 	reg.RegisterEnum(catalog.OrderingScheme(""), "OrderingScheme", "aired", "dvd", "absolute", "custom")
 	reg.RegisterEnum(catalog.SortField(""), "SortField", "sort_title", "added_at", "premiere_date", "community_rating")
+	reg.RegisterEnum(catalog.VideoRange(""), "VideoRange", "hdr", "hlg", "dv")
 	reg.RegisterEnum(playback.DeliveryTier(""), "DeliveryTier", "direct_play", "cmaf_remux", "demuxed_hybrid", "window_transcode")
 	reg.RegisterEnum(playback.SubtitleDelivery(""), "SubtitleDelivery", "none", "external", "burn_in")
 	reg.RegisterEnum(collections.Kind(""), "CollectionKind", "boxset", "playlist")
@@ -216,6 +217,7 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 			{Name: "codec", Type: "string"},
 			{Name: "min_height", Type: "integer"},
 			{Name: "max_height", Type: "integer"},
+			{Name: "video_range", EnumTypeName: "VideoRange"},
 			{Name: "watched", Type: "boolean"},
 			{Name: "favorite", Type: "boolean"},
 			{Name: "starts_with", Type: "string"},

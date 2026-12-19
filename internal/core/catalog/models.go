@@ -80,6 +80,15 @@ const (
 	SortByCommunityRating SortField = "community_rating"
 )
 
+// VideoRange identifies a high-dynamic-range video transfer or mastering format.
+type VideoRange string
+
+const (
+	VideoRangeHDR VideoRange = "hdr"
+	VideoRangeHLG VideoRange = "hlg"
+	VideoRangeDV  VideoRange = "dv"
+)
+
 // UserItemSummary holds per-user playstate and computed container progress.
 // All timestamps and durations are in milliseconds.
 type UserItemSummary struct {
@@ -364,7 +373,8 @@ type LongTailFilter struct {
 	Codec       string
 	MinHeight   int32
 	MaxHeight   int32
-	// AggregateSeriesHeight matches series with at least one visible episode whose height meets the selected minimum.
+	VideoRange  VideoRange
+	// AggregateSeriesHeight matches series with at least one visible episode whose height or video range meets the selected filter.
 	AggregateSeriesHeight bool
 	Watched               *bool
 	Favorite              *bool

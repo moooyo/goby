@@ -25,15 +25,15 @@ func TestPG17CrossLibraryVideoBrowse(t *testing.T) {
 			t.Fatalf("seed browse: %v", err)
 		}
 	}
-	seed(`INSERT INTO catalog_items (id, library_id, kind, title, sort_title, release_year, max_video_height, genres, parental_rating, tags) VALUES
-		(501, 1, 'movie', 'First', 'Alice First', 2025, 2160, '{alice genre,drama}', 8, '{}'),
-		(502, 2, 'series', 'Second', 'Alice Second', 2025, 0, '{drama}', 8, '{}'),
-		(503, 2, 'episode', 'Episode', 'Episode', 2024, 2160, '{}', 8, '{}'),
-		(504, 2, 'series', 'Child is Hidden', 'Child is Hidden', 2025, 0, '{drama}', 8, '{}'),
-		(505, 2, 'episode', 'Hidden Episode', 'Hidden Episode', 2025, 2160, '{}', 18, '{blocked}'),
-		(506, 3, 'movie', 'Private', 'Private', 2025, 2160, '{alice private}', 8, '{}'),
-		(507, 1, 'movie', 'Hidden Age', 'Hidden Age', 2025, 2160, '{alice age}', 18, '{}'),
-		(508, 1, 'movie', 'Different Year', 'Different Year', 2026, 2160, '{drama}', 8, '{}')`)
+	seed(`INSERT INTO catalog_items (id, library_id, kind, title, sort_title, release_year, max_video_height, has_hdr, has_hlg, has_dolby_vision, genres, parental_rating, tags) VALUES
+		(501, 1, 'movie', 'First', 'Alice First', 2025, 2160, TRUE, FALSE, TRUE, '{alice genre,drama}', 8, '{}'),
+		(502, 2, 'series', 'Second', 'Alice Second', 2025, 0, FALSE, FALSE, FALSE, '{drama}', 8, '{}'),
+		(503, 2, 'episode', 'Episode', 'Episode', 2024, 2160, TRUE, TRUE, FALSE, '{}', 8, '{}'),
+		(504, 2, 'series', 'Child is Hidden', 'Child is Hidden', 2025, 0, FALSE, FALSE, FALSE, '{drama}', 8, '{}'),
+		(505, 2, 'episode', 'Hidden Episode', 'Hidden Episode', 2025, 2160, TRUE, TRUE, TRUE, '{}', 18, '{blocked}'),
+		(506, 3, 'movie', 'Private', 'Private', 2025, 2160, TRUE, TRUE, TRUE, '{alice private}', 8, '{}'),
+		(507, 1, 'movie', 'Hidden Age', 'Hidden Age', 2025, 2160, TRUE, TRUE, TRUE, '{alice age}', 18, '{}'),
+		(508, 1, 'movie', 'Different Year', 'Different Year', 2026, 2160, FALSE, FALSE, FALSE, '{drama}', 8, '{}')`)
 	seed(`INSERT INTO catalog_orderings (item_id, scheme, series_id, parent_id, group_num, item_num) VALUES (503, 'aired', 502, 502, 1, 1), (505, 'aired', 504, 504, 1, 1)`)
 	seed(`INSERT INTO entities (id, kind, name, norm_name) VALUES (9001, 'person', 'Alice Visible', 'alice visible'), (9002, 'person', 'Alice Private', 'alice private'), (9003, 'studio', 'Alice Studio', 'alice studio')`)
 	seed(`INSERT INTO item_entities (item_id, entity_id, role) VALUES (501, 9001, 'actor'), (502, 9001, 'actor'), (506, 9002, 'actor'), (501, 9003, '')`)
@@ -77,6 +77,15 @@ func TestPG17CrossLibraryVideoBrowse(t *testing.T) {
 	if p, ids := read("year=2025&kind=series&min_height=2160"); p.Total != 1 || !slices.Equal(ids, []int64{502}) {
 		t.Fatalf("series quality page=%+v ids=%v", p, ids)
 	}
+	if p, ids := read("video_range=hdr"); p.Total != 2 || !slices.Equal(ids, []int64{501, 502}) {
+		t.Fatalf("hdr video_range page=%+v ids=%v", p, ids)
+	}
+	if p, ids := read("video_range=hlg"); p.Total != 1 || !slices.Equal(ids, []int64{502}) {
+		t.Fatalf("hlg video_range page=%+v ids=%v", p, ids)
+	}
+	if p, ids := read("video_range=DV"); p.Total != 1 || !slices.Equal(ids, []int64{501}) {
+		t.Fatalf("dv video_range page=%+v ids=%v", p, ids)
+	}
 	if p, ids := read("person_id=" + strconv.Itoa(9001)); p.Total != 2 || !slices.Equal(ids, []int64{501, 502}) {
 		t.Fatalf("person works page=%+v ids=%v", p, ids)
 	}
@@ -90,7 +99,7 @@ func TestPG17CrossLibraryVideoBrowse(t *testing.T) {
 	}) {
 		t.Fatalf("metadata hints status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	for _, route := range []string{"/api/v1/browse?library_id=3", "/api/v1/browse?kind=episode", "/api/v1/browse?min_height=-1"} {
+	for _, route := range []string{"/api/v1/browse?library_id=3", "/api/v1/browse?kind=episode", "/api/v1/browse?min_height=-1", "/api/v1/browse?video_range=foo"} {
 		if rec := doJSON(t, env.mux, http.MethodGet, route, token, nil); rec.Code != http.StatusForbidden && rec.Code != http.StatusBadRequest {
 			t.Fatalf("invalid or forbidden %s status=%d", route, rec.Code)
 		}

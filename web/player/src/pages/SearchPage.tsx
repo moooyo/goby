@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery } from '@goby/shared/queryCache';
-import { api, type CatalogSuggestion, type ItemSummary } from '../lib/api.ts';
+import { api, type CatalogSuggestion, type ItemSummary, type VideoRange } from '../lib/api.ts';
 import {
   GENRE_OFFSET_LIMIT,
   GENRE_PAGE_SIZE,
@@ -44,20 +44,36 @@ interface SearchFilters {
   personName?: string;
   year?: number;
   minHeight?: number;
+  videoRange?: VideoRange;
 }
 
 const SEARCH_PAGE_STEP = 40;
 const SEARCH_MAX_LIMIT = 100;
 
-const QUALITY_OPTIONS: readonly { height: number | undefined; label: string }[] = [
-  { height: undefined, label: '全部' },
-  { height: 2160, label: '4K' },
-  { height: 1080, label: '1080p' },
-  { height: 720, label: '720p' },
+const QUALITY_OPTIONS: readonly {
+  key: string;
+  height: number | undefined;
+  videoRange: VideoRange | undefined;
+  label: string;
+}[] = [
+  { key: 'all', height: undefined, videoRange: undefined, label: '全部' },
+  { key: '4k', height: 2160, videoRange: undefined, label: '4K' },
+  { key: 'hdr', height: undefined, videoRange: 'hdr', label: 'HDR' },
+  { key: 'hlg', height: undefined, videoRange: 'hlg', label: 'HLG' },
+  { key: 'dv', height: undefined, videoRange: 'dv', label: '杜比视界' },
 ];
 
-function qualityLabel(height?: number): string {
-  return QUALITY_OPTIONS.find((entry) => entry.height === height)?.label ?? `${height}p`;
+const VIDEO_RANGE_LABELS: Record<VideoRange, string> = {
+  hdr: 'HDR',
+  hlg: 'HLG',
+  dv: '杜比视界',
+};
+
+function qualityLabel(height?: number, videoRange?: VideoRange): string {
+  const parts: string[] = [];
+  if (height) parts.push(height === 2160 ? '4K' : `${height}p`);
+  if (videoRange) parts.push(VIDEO_RANGE_LABELS[videoRange]);
+  return parts.join(' · ') || '全部';
 }
 
 function decodeSearchRoute(routeQuery?: string): { q: string; filters: SearchFilters } {
@@ -73,6 +89,7 @@ function decodeSearchRoute(routeQuery?: string): { q: string; filters: SearchFil
         personName: browse.personName,
         year: browse.year,
         minHeight: browse.minHeight,
+        videoRange: browse.videoRange,
       },
     };
   }
@@ -88,6 +105,7 @@ function hasAnyFilter(filters: SearchFilters): boolean {
   return Boolean(
     filters.year ||
       filters.minHeight ||
+      filters.videoRange ||
       filters.genre ||
       filters.personId ||
       filters.kind ||
@@ -277,6 +295,7 @@ function CatalogSearch({
     filters.personId ?? 0,
     filters.year ?? 0,
     filters.minHeight ?? 0,
+    filters.videoRange ?? '',
   ]);
   const browseQuery = useQuery(
     hasLibrary && isFilterMode ? ['search-browse', browseKey] : null,
@@ -289,6 +308,7 @@ function CatalogSearch({
           person_id: filters.personId,
           year: filters.year,
           min_height: filters.minHeight,
+          video_range: filters.videoRange,
           offset: 0,
           limit: GENRE_PAGE_SIZE,
         },
@@ -331,6 +351,7 @@ function CatalogSearch({
           person_id: filters.personId,
           year: filters.year,
           min_height: filters.minHeight,
+          video_range: filters.videoRange,
           offset: nextOffset,
           limit: GENRE_PAGE_SIZE,
         },
@@ -359,11 +380,12 @@ function CatalogSearch({
   const recentSuggestions = recent.filter((term) => term.toLowerCase() !== trimmed.toLowerCase());
   const validYearInput = parseBrowseYear(yearInput);
 
+  const hasQualityFilter = Boolean(filters.minHeight || filters.videoRange);
   const filterContextParts = [
     filters.personName || (filters.personId ? '该演职员' : ''),
     filters.genre ? genreLabel(filters.genre) : '',
     filters.year ? `${filters.year} 年` : '',
-    filters.minHeight ? qualityLabel(filters.minHeight) : '',
+    hasQualityFilter ? qualityLabel(filters.minHeight, filters.videoRange) : '',
     filters.kind === 'movie' ? '电影' : filters.kind === 'series' ? '剧集' : '',
   ].filter(Boolean);
   const filterContext = filterContextParts.join(' · ') || '符合条件';
@@ -375,7 +397,9 @@ function CatalogSearch({
       : '';
 
   const yearLabel = filters.year ? `年份 · ${filters.year}` : '年份';
-  const qualLabel = filters.minHeight ? `画质 · ${qualityLabel(filters.minHeight)}` : '画质';
+  const qualLabel = hasQualityFilter
+    ? `画质 · ${qualityLabel(filters.minHeight, filters.videoRange)}`
+    : '画质';
 
   function renderRecentSection(showClearButton: boolean) {
     if (recentSuggestions.length === 0) return null;
@@ -526,7 +550,7 @@ function CatalogSearch({
               <button
                 type="button"
                 ref={qualityButtonRef}
-                className={`catalog-tool${menu === 'quality' ? ' is-open' : ''}${filters.minHeight ? ' is-active' : ''}`}
+                className={`catalog-tool${menu === 'quality' ? ' is-open' : ''}${hasQualityFilter ? ' is-active' : ''}`}
                 aria-expanded={menu === 'quality'}
                 aria-controls={menu === 'quality' ? 'search-quality-menu' : undefined}
                 onClick={() => setMenu(menu === 'quality' ? null : 'quality')}
@@ -543,23 +567,35 @@ function CatalogSearch({
                 >
                   <div className="catalog-menu-label">画质</div>
                   <div className="catalog-resolution" role="group" aria-label="画质">
-                    {QUALITY_OPTIONS.map((option) => (
-                      <button
-                        key={option.label}
-                        type="button"
-                        className={filters.minHeight === option.height ? 'is-active' : undefined}
-                        aria-pressed={filters.minHeight === option.height}
-                        onClick={() => {
-                          if (option.height === undefined && !isFilterMode) {
-                            setMenu(null);
-                            return;
-                          }
-                          applyFilters({ minHeight: option.height });
-                        }}
-                      >
-                        {option.label}
-                      </button>
-                    ))}
+                    {QUALITY_OPTIONS.map((option) => {
+                      const isActive =
+                        filters.minHeight === option.height &&
+                        filters.videoRange === option.videoRange;
+                      return (
+                        <button
+                          key={option.key}
+                          type="button"
+                          className={isActive ? 'is-active' : undefined}
+                          aria-pressed={isActive}
+                          onClick={() => {
+                            if (
+                              option.height === undefined &&
+                              option.videoRange === undefined &&
+                              !isFilterMode
+                            ) {
+                              setMenu(null);
+                              return;
+                            }
+                            applyFilters({
+                              minHeight: option.height,
+                              videoRange: option.videoRange,
+                            });
+                          }}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
                   </div>
                   {trimmed && (
                     <p className="catalog-filter-note">

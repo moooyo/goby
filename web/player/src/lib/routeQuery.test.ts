@@ -6,11 +6,13 @@ import {
   parseItemSeasonQuery,
   parseLibraryQuery,
   parseSearchQuery,
+  parseVideoBrowseQuery,
   ScrollPositionCache,
   serializeGenreQuery,
   serializeItemSeasonQuery,
   serializeLibraryQuery,
   serializeSearchQuery,
+  serializeVideoBrowseQuery,
 } from './routeQuery.ts';
 
 test('parseLibraryQuery and serializeLibraryQuery round-trip filters, sort, and page cleanly', () => {
@@ -26,6 +28,7 @@ test('parseLibraryQuery and serializeLibraryQuery round-trip filters, sort, and 
     status: 'unwatched' as const,
     favoriteOnly: true,
     minHeight: '2160' as const,
+    videoRange: 'dv' as const,
     codec: 'hevc' as const,
     decade: '2010s' as const,
     genre: 'Sci-Fi',
@@ -36,7 +39,7 @@ test('parseLibraryQuery and serializeLibraryQuery round-trip filters, sort, and 
   const encoded = serializeLibraryQuery(state);
   assert.equal(
     encoded,
-    'kind=movie&sort=premiere_date&status=unwatched&fav=1&res=2160&codec=hevc&decade=2010s&genre=Sci-Fi&tag=hdr&page=3',
+    'kind=movie&sort=premiere_date&status=unwatched&fav=1&res=2160&range=dv&codec=hevc&decade=2010s&genre=Sci-Fi&tag=hdr&page=3',
   );
   assert.deepEqual(parseLibraryQuery(encoded), state);
   assert.deepEqual(parseLibraryQuery(`?${encoded}`), state);
@@ -53,8 +56,22 @@ test('parseLibraryQuery and serializeLibraryQuery round-trip filters, sort, and 
 });
 
 test('parseLibraryQuery falls back safely on invalid parameter values', () => {
-  const parsed = parseLibraryQuery('kind=unknown&sort=bogus&status=maybe&res=999&codec=divx&decade=1800s&page=-4');
+  const parsed = parseLibraryQuery('kind=unknown&sort=bogus&status=maybe&res=999&range=sdr&codec=divx&decade=1800s&page=-4');
   assert.deepEqual(parsed, DEFAULT_LIBRARY_QUERY);
+});
+
+test('parseVideoBrowseQuery and serializeVideoBrowseQuery round-trip videoRange and minHeight', () => {
+  const encoded = serializeVideoBrowseQuery({ year: 2025, videoRange: 'hlg', page: 2 });
+  assert.equal(encoded, 'browse=1&year=2025&range=hlg&page=2');
+  const parsed = parseVideoBrowseQuery(encoded);
+  assert.equal(parsed?.year, 2025);
+  assert.equal(parsed?.videoRange, 'hlg');
+  assert.equal(parsed?.minHeight, undefined);
+  assert.equal(parsed?.page, 2);
+
+  const parsedInvalid = parseVideoBrowseQuery('browse=1&range=unknown&min_height=2160');
+  assert.equal(parsedInvalid?.videoRange, undefined);
+  assert.equal(parsedInvalid?.minHeight, 2160);
 });
 
 test('parseSearchQuery and serializeSearchQuery handle query text and media kinds including album/track', () => {

@@ -1,10 +1,11 @@
 // URL hash query-string serialization and parsing for LibraryPage and SearchPage.
 
 import { parsePositiveId } from '@goby/shared/hashRouter';
-import type { ItemKind, SortField } from './api.ts';
+import type { ItemKind, SortField, VideoRange } from './api.ts';
 
 export type LibraryStatusFilter = '' | 'unwatched' | 'watched';
 export type LibraryResolutionFilter = '' | '2160' | '1080' | '720';
+export type LibraryVideoRangeFilter = '' | VideoRange;
 export type LibraryCodecFilter = '' | 'hevc' | 'h264' | 'av1';
 export type LibraryDecadeFilter = '' | '2020s' | '2010s' | '2000s' | '1990s' | 'classic';
 
@@ -15,6 +16,7 @@ export interface LibraryQueryState {
   status: LibraryStatusFilter;
   favoriteOnly: boolean;
   minHeight: LibraryResolutionFilter;
+  videoRange: LibraryVideoRangeFilter;
   codec: LibraryCodecFilter;
   decade: LibraryDecadeFilter;
   genre: string;
@@ -29,6 +31,7 @@ export const DEFAULT_LIBRARY_QUERY: LibraryQueryState = {
   status: '',
   favoriteOnly: false,
   minHeight: '',
+  videoRange: '',
   codec: '',
   decade: '',
   genre: '',
@@ -49,6 +52,7 @@ const VALID_SORT_FIELDS = new Set<string>([
 ]);
 const VALID_STATUS = new Set<string>(['unwatched', 'watched']);
 const VALID_RES = new Set<string>(['2160', '1080', '720']);
+const VALID_VIDEO_RANGE = new Set<string>(['hdr', 'hlg', 'dv']);
 const VALID_CODEC = new Set<string>(['hevc', 'h264', 'av1']);
 const VALID_DECADE = new Set<string>(['2020s', '2010s', '2000s', '1990s', 'classic']);
 
@@ -83,6 +87,9 @@ export function parseLibraryQuery(rawQuery?: string | null): LibraryQueryState {
   const rawRes = (params.get('res') ?? '').trim();
   const minHeight = VALID_RES.has(rawRes) ? (rawRes as LibraryResolutionFilter) : '';
 
+  const rawRange = (params.get('range') ?? '').trim().toLowerCase();
+  const videoRange = VALID_VIDEO_RANGE.has(rawRange) ? (rawRange as LibraryVideoRangeFilter) : '';
+
   const rawCodec = (params.get('codec') ?? '').trim().toLowerCase();
   const codec = VALID_CODEC.has(rawCodec) ? (rawCodec as LibraryCodecFilter) : '';
 
@@ -102,6 +109,7 @@ export function parseLibraryQuery(rawQuery?: string | null): LibraryQueryState {
     status,
     favoriteOnly,
     minHeight,
+    videoRange,
     codec,
     decade,
     genre,
@@ -118,6 +126,7 @@ export function serializeLibraryQuery(state: LibraryQueryState): string {
   if (state.status) params.set('status', state.status);
   if (state.favoriteOnly) params.set('fav', '1');
   if (state.minHeight) params.set('res', state.minHeight);
+  if (state.videoRange) params.set('range', state.videoRange);
   if (state.codec) params.set('codec', state.codec);
   if (state.decade) params.set('decade', state.decade);
   const genre = state.genre.trim();
@@ -153,6 +162,7 @@ export interface VideoBrowseState {
   personName?: string;
   year?: number;
   minHeight?: number;
+  videoRange?: VideoRange;
   startsWith?: string;
   sortBy?: SortField;
   desc?: boolean;
@@ -166,6 +176,7 @@ export function parseVideoBrowseQuery(rawQuery?: string, requireBrowseMode = tru
   const libraryId = parsePositiveId(params.get('library_id')) ?? undefined;
   const year = parseBrowseYear(params.get('year') ?? '');
   const minHeight = parsePositiveId(params.get('min_height'));
+  const rawRange = (params.get('range') ?? '').trim().toLowerCase();
   const sortBy = params.get('sort_by');
   const prefix = params.get('starts_with')?.toUpperCase();
   return {
@@ -176,6 +187,7 @@ export function parseVideoBrowseQuery(rawQuery?: string, requireBrowseMode = tru
     personName: params.get('person')?.trim().slice(0, 100) || undefined,
     year,
     minHeight: minHeight && VALID_RES.has(String(minHeight)) ? minHeight : undefined,
+    videoRange: VALID_VIDEO_RANGE.has(rawRange) ? (rawRange as VideoRange) : undefined,
     startsWith: prefix && /^[A-Z#]$/.test(prefix) ? prefix : undefined,
     sortBy: sortBy && VALID_SORT_FIELDS.has(sortBy) ? sortBy as SortField : undefined,
     desc: params.get('desc') === '1',
@@ -194,6 +206,7 @@ export function serializeVideoBrowseQuery(state: VideoBrowseState, includeBrowse
   }
   if (state.year) params.set('year', String(state.year));
   if (state.minHeight) params.set('min_height', String(state.minHeight));
+  if (state.videoRange) params.set('range', state.videoRange);
   if (state.startsWith) params.set('starts_with', state.startsWith);
   if (state.sortBy) params.set('sort_by', state.sortBy);
   if (state.desc) params.set('desc', '1');

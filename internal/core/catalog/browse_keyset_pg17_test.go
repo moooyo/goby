@@ -176,15 +176,16 @@ func TestPG17KeysetPaginationVideoSummaryAndPrefixScan(t *testing.T) {
 	}
 
 	type seedRow struct {
-		title    string
-		sort     string
-		year     *int16
-		premiere *string
-		rating   *float32
-		addedOff time.Duration
-		codec    string
-		height   int32
-		transfer string
+		title     string
+		sort      string
+		year      *int16
+		premiere  *string
+		rating    *float32
+		addedOff  time.Duration
+		codec     string
+		height    int32
+		transfer  string
+		dvProfile int16
 	}
 	y := func(v int16) *int16 { return &v }
 	s := func(v string) *string { return &v }
@@ -197,7 +198,7 @@ func TestPG17KeysetPaginationVideoSummaryAndPrefixScan(t *testing.T) {
 		{title: "Bravo", sort: "bravo", year: y(2021), premiere: nil, rating: r(7.2), addedOff: 250 * time.Microsecond, codec: "av1", height: 2160, transfer: "arib-std-b67"},
 		{title: "Charlie", sort: "charlie", year: nil, premiere: nil, rating: nil, addedOff: 2 * time.Millisecond, codec: "h264", height: 720, transfer: "bt709"},
 		{title: "Delta", sort: "delta", year: y(2019), premiere: s("2019-01-10"), rating: nil, addedOff: 3 * time.Millisecond, codec: "hevc", height: 1080, transfer: "bt709"},
-		{title: "Echo", sort: "echo", year: y(2024), premiere: s("2024-06-15"), rating: r(9.1), addedOff: 4 * time.Millisecond, codec: "hevc", height: 2160, transfer: "smpte2084"},
+		{title: "Echo", sort: "echo", year: y(2024), premiere: s("2024-06-15"), rating: r(9.1), addedOff: 4 * time.Millisecond, codec: "hevc", height: 2160, transfer: "smpte2084", dvProfile: 8},
 		{title: "2001 Space", sort: "2001 space", year: y(1968), premiere: s("1968-04-02"), rating: r(8.3), addedOff: 5 * time.Millisecond, codec: "h264", height: 1080, transfer: "bt709"},
 	}
 
@@ -236,10 +237,10 @@ func TestPG17KeysetPaginationVideoSummaryAndPrefixScan(t *testing.T) {
 			UPDATE media_assets
 			SET streams = jsonb_build_array(jsonb_build_object(
 				'stream_index', 0, 'kind', 'video', 'codec', $2::text,
-				'width', 1920, 'height', $3::integer, 'color_transfer', $4::text
+				'width', 1920, 'height', $3::integer, 'color_transfer', $4::text, 'dv_profile', $5::smallint
 			))
 			WHERE id = $1`,
-			assetID, row.codec, row.height, row.transfer,
+			assetID, row.codec, row.height, row.transfer, row.dvProfile,
 		); err != nil {
 			t.Fatalf("seed stream %d: %v", i, err)
 		}
@@ -250,16 +251,45 @@ func TestPG17KeysetPaginationVideoSummaryAndPrefixScan(t *testing.T) {
 	}
 
 	// 1. Verify materialized video summary columns on catalog_items.
-	var hdrCount int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM catalog_items WHERE library_id = $1 AND has_hdr`, libID).Scan(&hdrCount); err != nil {
-		t.Fatalf("count has_hdr: %v", err)
+	var hdrCount, hlgCount, dvCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT
+			COUNT(*) FILTER (WHERE has_hdr),
+			COUNT(*) FILTER (WHERE has_hlg),
+			COUNT(*) FILTER (WHERE has_dolby_vision)
+		FROM catalog_items WHERE library_id = $1`, libID,
+	).Scan(&hdrCount, &hlgCount, &dvCount); err != nil {
+		t.Fatalf("count video ranges: %v", err)
 	}
-	if hdrCount != 3 {
-		t.Fatalf("has_hdr count = %d, want 3", hdrCount)
+	if hdrCount != 3 || hlgCount != 1 || dvCount != 1 {
+		t.Fatalf("video range counts = (hdr=%d, hlg=%d, dv=%d), want (3, 1, 1)", hdrCount, hlgCount, dvCount)
 	}
 
 	repo := NewPGRepository(pool)
 	acc := UserAccess{UserID: 0, AllLibraries: true}
+
+	// Verify VideoRange filters directly on catalog_items.
+	if hdrItems, hdrTotal, err := repo.QueryLongTail(ctx, acc, LongTailFilter{
+		LibraryIDs: []int64{libID},
+		VideoRange: VideoRangeHDR,
+		Limit:      20,
+	}); err != nil || hdrTotal != 3 || len(hdrItems) != 3 {
+		t.Fatalf("QueryLongTail(VideoRangeHDR) = (len=%d total=%d err=%v), want 3", len(hdrItems), hdrTotal, err)
+	}
+	if hlgItems, hlgTotal, err := repo.QueryLongTail(ctx, acc, LongTailFilter{
+		LibraryIDs: []int64{libID},
+		VideoRange: VideoRangeHLG,
+		Limit:      20,
+	}); err != nil || hlgTotal != 1 || len(hlgItems) != 1 || hlgItems[0].Title != "Bravo" {
+		t.Fatalf("QueryLongTail(VideoRangeHLG) = (%+v, total=%d, err=%v), want [Bravo]", hlgItems, hlgTotal, err)
+	}
+	if dvItems, dvTotal, err := repo.QueryLongTail(ctx, acc, LongTailFilter{
+		LibraryIDs: []int64{libID},
+		VideoRange: VideoRangeDV,
+		Limit:      20,
+	}); err != nil || dvTotal != 1 || len(dvItems) != 1 || dvItems[0].Title != "Echo" {
+		t.Fatalf("QueryLongTail(VideoRangeDV) = (%+v, total=%d, err=%v), want [Echo]", dvItems, dvTotal, err)
+	}
 
 	// 2. Verify codec / MinHeight / MaxHeight filters directly on catalog_items.
 	hevc4k, hevcTotal, err := repo.QueryLongTail(ctx, acc, LongTailFilter{

@@ -29,7 +29,13 @@ async function install(page: Page) {
       const matches = !favorites ? [] : kind === 'series' ? [series] : kind === 'movie' ? movies : [series, ...movies];
       return route.fulfill({ json: { items: matches.slice(offset, offset + 40), total, kind_counts, offset, limit: 40 } });
     }
-    const items = searchParams.get('year') === '2025' && searchParams.get('min_height') === '2160' || searchParams.get('person_id') === '42' ? [series] : [movie, series];
+    const items =
+      (searchParams.get('year') === '2025' && searchParams.get('min_height') === '2160') ||
+      searchParams.get('video_range') === 'dv' ||
+      searchParams.get('video_range') === 'hdr' ||
+      searchParams.get('person_id') === '42'
+        ? [series]
+        : [movie, series];
     return route.fulfill({ json: { items, total: items.length, offset, limit: 40 } });
   });
   return { requests, clearFavorites: () => { favorites = false; } };
@@ -70,6 +76,16 @@ test('supports independent year and quality browsing and real entity suggestions
   await expect(page).toHaveURL(/browse=1&year=2025&min_height=2160$/);
   await expect(page.getByRole('button', { name: series.title, exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: movie.title, exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: '画质 · 4K', exact: true }).click();
+  await page.getByRole('button', { name: '杜比视界', exact: true }).click();
+  await expect(page).toHaveURL(/browse=1&year=2025&range=dv$/);
+  await expect(page.getByRole('button', { name: '画质 · 杜比视界', exact: true })).toBeVisible();
+  expect(fixture.requests.some((q) => q.get('video_range') === 'dv' && !q.has('min_height'))).toBe(true);
+  await page.getByRole('button', { name: '画质 · 杜比视界', exact: true }).click();
+  await page.getByRole('button', { name: 'HDR', exact: true }).click();
+  await expect(page).toHaveURL(/browse=1&year=2025&range=hdr$/);
+  await expect(page.getByRole('button', { name: '画质 · HDR', exact: true })).toBeVisible();
+  expect(fixture.requests.some((q) => q.get('video_range') === 'hdr')).toBe(true);
   await page.getByRole('button', { name: '清除筛选' }).click();
   await page.getByLabel('搜索媒体库').fill('极光');
   const suggestions = page.getByRole('region', { name: '演职员和类型建议' });

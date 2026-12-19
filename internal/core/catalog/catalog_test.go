@@ -1838,6 +1838,7 @@ func TestBuildLongTailQueryAndRankedHydrationSQL(t *testing.T) {
 		Codec:          "hevc",
 		MinHeight:      1080,
 		MaxHeight:      2160,
+		VideoRange:     VideoRangeDV,
 		Watched:        &watched,
 		Favorite:       &fav,
 		SortBy:         SortByCommunityRating,
@@ -1859,6 +1860,7 @@ func TestBuildLongTailQueryAndRankedHydrationSQL(t *testing.T) {
 		"ci.primary_video_codec = lower(",
 		"ci.max_video_height >=",
 		"ci.max_video_height > 0 AND ci.max_video_height <=",
+		"ci.has_dolby_vision = TRUE",
 		"uis.watched",
 		"uis.favorite",
 		"ci.community_rating DESC NULLS LAST",
@@ -1866,6 +1868,27 @@ func TestBuildLongTailQueryAndRankedHydrationSQL(t *testing.T) {
 		if !strings.Contains(sqlText, want) {
 			t.Errorf("buildLongTailQuery missing clause %q:\n%s", want, sqlText)
 		}
+	}
+
+	aggSQL, _, ok := buildLongTailQuery(acc, LongTailFilter{
+		VideoRange:            VideoRangeHLG,
+		AggregateSeriesHeight: true,
+		Limit:                 10,
+	})
+	if !ok {
+		t.Fatal("expected valid series-aggregated HLG query")
+	}
+	for _, want := range []string{
+		"ci.kind <> 'series' AND ci.has_hlg = TRUE",
+		"ep.has_hlg = TRUE",
+		"ep.parental_rating <=",
+	} {
+		if !strings.Contains(aggSQL, want) {
+			t.Errorf("series-aggregated VideoRange SQL missing %q:\n%s", want, aggSQL)
+		}
+	}
+	if _, _, ok := buildLongTailQuery(acc, LongTailFilter{VideoRange: VideoRange("sdr"), Limit: 10}); ok {
+		t.Fatal("expected invalid VideoRange to fail buildLongTailQuery")
 	}
 
 	hashSQL, _, ok := buildLongTailQuery(acc, LongTailFilter{NameStartsWith: "#", Limit: 10})

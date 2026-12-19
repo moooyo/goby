@@ -15,7 +15,7 @@ const finale = { ...episode(103, 'The Distant Beacon', winter.id, 1, 3), backdro
 const springEpisode = { ...episode(104, 'New Transmission', spring.id, 2, 1), backdrop_url: artwork('spring') };
 const episodes = [opening, resume, finale, springEpisode];
 
-async function install(page: Page) {
+async function install(page: Page, { openEpisodesPanel = true } = {}) {
   const detailRequests: number[] = [];
   const deferredFinale = Promise.withResolvers<void>();
   let delayFinale = false;
@@ -40,8 +40,12 @@ async function install(page: Page) {
     return route.fulfill({ status: 404 });
   });
   await page.goto('/#/item/21');
-  await page.getByRole('navigation', { name: '页面分页' }).getByRole('button', { name: '剧集', exact: true }).click();
-  await expect(page.getByRole('heading', { name: resume.title, exact: true })).toBeVisible();
+  if (openEpisodesPanel) {
+    await page.getByRole('navigation', { name: '页面分页' }).getByRole('button', { name: '剧集', exact: true }).click();
+    await expect(page.getByRole('heading', { name: resume.title, exact: true })).toBeVisible();
+  } else {
+    await expect(page.getByRole('heading', { name: series.title, exact: true })).toBeVisible();
+  }
   return { detailRequests, delayFinale: () => { delayFinale = true; }, releaseFinale: deferredFinale.resolve };
 }
 
@@ -104,46 +108,48 @@ test('supports keyboard preview, cancels stale enrichment, and keeps explicit pl
   await expect(page).toHaveURL(/#\/play\/104$/);
 });
 
-test.describe('touch episode previews', () => {
+test.describe('mobile single-page detail episodes', () => {
   test.use({ viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true });
 
-  test('ignores touch pointermove and keeps explicit episode navigation without overflowing the viewport', async ({ page }) => {
-    await install(page);
-    await playCard(page, finale.title).dispatchEvent('pointermove', { bubbles: true, pointerType: 'touch' });
-    await expect(playCard(page, resume.title)).toHaveAttribute('aria-current', 'true');
-    await expect(playCenter(page)).toHaveAccessibleName('继续播放 第 2 集');
-    await expect(page).toHaveURL(/#\/item\/21$/);
+  test('renders vertical scroll episodes without navigation chrome and plays tapped episodes directly', async ({ page }) => {
+    await install(page, { openEpisodesPanel: false });
+    const mobile = page.locator('.detail-mobile');
+    await expect(mobile).toBeVisible();
+    await expect(page.locator('.detail-stage')).toHaveCount(0);
+    await expect(page.locator('.topbar')).toBeHidden();
+    await expect(page.getByRole('navigation', { name: '页面分页' })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: '媒体信息' })).toHaveCount(0);
+
+    await expect(mobile.locator('.dm-play')).toContainText('继续播放 第 2 集');
+    await expect(mobile.locator('.dm-play')).toContainText('20%');
+    await expect(mobile.getByRole('button', { name: `播放第 1 集 ${opening.title}` })).toBeVisible();
+    await expect(mobile.getByRole('button', { name: `播放第 2 集 ${resume.title}` })).toBeVisible();
+    await expect(mobile.getByRole('button', { name: `播放第 3 集 ${finale.title}` })).toBeVisible();
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
-    await deck(page).getByRole('button', { name: `查看 ${finale.title}`, exact: true }).tap();
-    await expect(page).toHaveURL(/#\/item\/103$/);
+
+    const springTab = mobile.getByRole('tab', { name: spring.title, exact: true });
+    await springTab.tap();
+    await expect(page).toHaveURL(/season=31$/);
+    const springRow = mobile.getByRole('button', { name: `播放第 1 集 ${springEpisode.title}` });
+    await expect(springRow).toBeVisible();
+    await springRow.tap();
+    await expect(page).toHaveURL(/#\/play\/104$/);
   });
 
-  test('keeps information and episode controls above the navigation on a short landscape screen', async ({ page }) => {
+  test('keeps vertical episodes and season tabs cleanly accessible on a short landscape phone', async ({ page }) => {
     await page.setViewportSize({ width: 667, height: 375 });
-    await install(page);
-    const mainNavigation = page.getByRole('navigation', { name: '主导航' });
-    const info = deck(page).locator('.detail-episode-info');
-    const synopsis = info.getByText(`Synopsis for ${resume.title}.`, { exact: true });
-    const episodes = deck(page).getByRole('group', { name: '剧集列表' });
-    const season = deck(page).getByRole('tab', { name: spring.title, exact: true });
-    await expect(synopsis).toBeVisible();
-    const [navigationBounds, infoBounds, listBounds] = await Promise.all([
-      mainNavigation.boundingBox(), info.boundingBox(), episodes.boundingBox(),
-    ]);
-    expect(infoBounds!.x + infoBounds!.width).toBeLessThan(listBounds!.x);
-    expect(infoBounds!.y + infoBounds!.height).toBeLessThan(navigationBounds!.y);
-    expect(listBounds!.y + listBounds!.height).toBeLessThan(navigationBounds!.y);
+    await install(page, { openEpisodesPanel: false });
+    const mobile = page.locator('.detail-mobile');
+    await expect(mobile).toBeVisible();
+    await expect(page.locator('.topbar')).toBeHidden();
+    await expect(page.getByRole('navigation', { name: '页面分页' })).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(667);
 
-    for (const control of [playCenter(page), season, playCard(page, resume.title)]) {
-      const hit = await control.evaluate((element) => {
-        const rect = element.getBoundingClientRect();
-        return element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
-      });
-      expect(hit).toBe(true);
-    }
+    const season = mobile.getByRole('tab', { name: spring.title, exact: true });
+    await season.scrollIntoViewIfNeeded();
+    await expect(season).toBeVisible();
     await season.tap();
-    await expect(playCenter(page)).toHaveAccessibleName('播放 第 1 集');
     await expect(page).toHaveURL(/season=31$/);
+    await expect(mobile.getByRole('button', { name: `播放第 1 集 ${springEpisode.title}` })).toBeVisible();
   });
 });

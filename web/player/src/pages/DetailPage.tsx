@@ -3,15 +3,35 @@ import type { DetailPlaybackSelection } from '../lib/detailPlaybackSelection.ts'
 import { readArtworkAccent } from '../lib/artworkAccent.ts';
 import { stageDeckCanScroll, useStageDeckGestures, type DeckDirection } from '../lib/stageDeckGestures.ts';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
-import { api, type ItemDetail, type ItemSummary } from '../lib/api.ts';
+import { api, type EntityCredit, type ItemDetail, type ItemSummary, type MediaAsset, type MediaVersion } from '../lib/api.ts';
 import { Icon } from '../components/Icons';
 import { StageMediaPreview } from '../components/StageMediaPreview';
 import { DetailAdminToolsSection } from './detail/DetailAdminToolsSection.tsx';
 import { DetailHeroSection } from './detail/DetailHeroSection.tsx';
+import { DetailMobileView } from './detail/DetailMobileView.tsx';
 import { DetailRecommendationsShelf } from './detail/DetailRecommendationsShelf.tsx';
 import { DetailCreditsShelf, DetailEpisodesSection, DetailMediaSection, DetailTracksShelf } from './detail/DetailShelvesSection.tsx';
 import { automaticPlaybackAsset, availableSeasons, defaultVersion, isPlayableDetailKind, playbackAsset } from './detail/detailHelpers.ts';
 import './detail/detail-stage.css';
+
+const MOBILE_DETAIL_MEDIA = '(max-width: 719px)';
+
+function useIsMobileDetail(): boolean {
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia(MOBILE_DETAIL_MEDIA).matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia(MOBILE_DETAIL_MEDIA);
+    const onChange = (event: MediaQueryListEvent) => setIsMobile(event.matches);
+    setIsMobile(mql.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
+  return isMobile;
+}
 
 interface DetailPageProps {
   itemId: number;
@@ -65,17 +85,11 @@ function ItemDetailPage({
   onOpenItem, onPlayItem, onPlayTracks, onEnqueueTrack, onStateChanged, onNotify,
 }: DetailPageProps) {
   const queryCache = useQueryCache();
-  const deck = useRef<HTMLDivElement>(null);
+  const isMobile = useIsMobileDetail();
   const [selectedVersionId, setSelectedVersionId] = useState<number | null>(null);
   const [chosenSeasonId, setChosenSeasonId] = useState<number>();
-  const [focusedEpisodeId, setFocusedEpisodeId] = useState<number>();
-  const [settledEpisodeId, setSettledEpisodeId] = useState<number>();
   const [busyAction, setBusyAction] = useState(false);
   const [showListPicker, setShowListPicker] = useState(false);
-  const [activePanel, setActivePanel] = useState<Panel>(initialSeasonId ? 'episodes' : 'overview');
-  const [failedArtwork, setFailedArtwork] = useState<ReadonlySet<string>>(() => new Set());
-  const [accent, setAccent] = useState<{ url: string; color: string }>();
-  const [episodeStripExpanded, setEpisodeStripExpanded] = useState(false);
 
   const itemQueryKey = ['item', itemId] as const;
   const childrenQueryKey = ['item', itemId, 'children'] as const;
@@ -122,30 +136,7 @@ function ItemDetailPage({
   const nextEpisode = episodes.find((ep) => !ep.user_state.watched) ?? episodes[0];
   const overviewEpisode = allEpisodes.find((episode) => !episode.user_state.watched && episode.user_state.position_ms > 0)
     ?? allEpisodes.find((episode) => !episode.user_state.watched) ?? allEpisodes[0];
-  const focusedEpisode = episodes.find((episode) => episode.id === focusedEpisodeId) ?? nextEpisode;
-  const previewEpisodeId = activePanel === 'episodes' ? focusedEpisode?.id : undefined;
   const tracks = childrenQuery.data?.tracks ?? [];
-
-  useEffect(() => {
-    if (previewEpisodeId === undefined) return;
-    const timer = window.setTimeout(() => setSettledEpisodeId(previewEpisodeId), EPISODE_DETAILS_DELAY_MS);
-    return () => window.clearTimeout(timer);
-  }, [previewEpisodeId]);
-
-  // Show summary data immediately; only enrich a settled choice, reusing the normal item cache.
-  const { data: previewEpisodeDetail } = useQuery(
-    previewEpisodeId !== undefined && previewEpisodeId === settledEpisodeId ? (['item', previewEpisodeId] as const) : null,
-    (signal) => api.getItem(previewEpisodeId!, signal),
-    { staleTimeMs: 30_000 },
-  );
-  const episodeDetail = previewEpisodeDetail?.id === previewEpisodeId ? previewEpisodeDetail : undefined;
-
-  const episodeMediaId = activePanel === 'media' ? focusedEpisode?.id : undefined;
-  const episodeMediaQuery = useQuery(
-    episodeMediaId ? (['item', episodeMediaId] as const) : null,
-    (signal) => api.getItem(episodeMediaId!, signal),
-    { staleTimeMs: 30_000 },
-  );
 
   function patchCachedDetail(updater: (prev: ItemDetail) => ItemDetail) {
     queryCache.setQueryData<ItemDetail | undefined>(itemQueryKey, (prev) => (prev ? updater(prev) : prev));
@@ -242,22 +233,241 @@ function ItemDetailPage({
     }
   }
 
-  const backButton = (
-    <button type="button" className="detail-back" aria-label="返回" onClick={onBack}>
-      <Icon name="back" size={24} />
-    </button>
-  );
+  function handleSelectSeason(seasonId: number) {
+    if (seasonId === selectedSeasonId) return;
+    setChosenSeasonId(seasonId);
+    onSeasonChange?.(itemId, seasonId);
+  }
 
-  const isPlayable = kind !== undefined && isPlayableDetailKind(kind);
-  const versions = detail?.versions ?? [];
+  if (!detail) {
+    if (isMobile) {
+      return (
+        <div className="detail-mobile">
+          <button type="button" className="dm-back" aria-label="返回" onClick={onBack}>
+            <Icon name="back" size={24} />
+          </button>
+          <section className="dm-state" role="status" aria-busy={itemQuery.isLoading}>
+            {itemQuery.isLoading ? <p>正在载入详情…</p> : (
+              <>
+                <h1>无法载入详情</h1>
+                <p>{itemQuery.error?.message || '该媒体不可用。'}</p>
+                <button type="button" className="btn btn--ghost" onClick={() => void itemQuery.refetch()}>重试</button>
+              </>
+            )}
+          </section>
+        </div>
+      );
+    }
+    return (
+      <div className="detail-stage">
+        <button type="button" className="detail-back" aria-label="返回" onClick={onBack}>
+          <Icon name="back" size={24} />
+        </button>
+        <section className="detail-state" role="status" aria-busy={itemQuery.isLoading}>
+          {itemQuery.isLoading ? <p>正在载入详情…</p> : (
+            <>
+              <h1>无法载入详情</h1>
+              <p>{itemQuery.error?.message || '该媒体不可用。'}</p>
+              <button type="button" className="btn btn--ghost" onClick={() => void itemQuery.refetch()}>重试</button>
+            </>
+          )}
+        </section>
+      </div>
+    );
+  }
+
+  const isPlayable = isPlayableDetailKind(detail.kind);
+  const versions = detail.versions ?? [];
   const explicitVersion = versions.find((version) => version.id === selectedVersionId);
-  const asset = explicitVersion ? playbackAsset(explicitVersion) : detail && automaticPlaybackAsset(detail);
-  const adminAsset = asset ?? (explicitVersion ?? (detail && defaultVersion(detail)))?.assets?.[0];
+  const asset = explicitVersion ? playbackAsset(explicitVersion) : automaticPlaybackAsset(detail);
+  const adminAsset = asset ?? (explicitVersion ?? defaultVersion(detail))?.assets?.[0];
   const isDirector = (entry: { role?: string }) => entry.role?.toLowerCase() === 'director';
-  const people = (detail?.entities ?? [])
+  const people = (detail.entities ?? [])
     .filter((entry) => entry.kind === 'person')
     .sort((a, b) => Number(isDirector(b)) - Number(isDirector(a)) || a.sort_order - b.sort_order)
     .slice(0, 12);
+
+  if (isMobile) {
+    return (
+      <DetailMobileView
+        detail={detail}
+        canPlayItem={isPlayable && Boolean(asset)}
+        versions={isPlayable ? versions : []}
+        selectedVersion={explicitVersion}
+        onSelectVersionId={setSelectedVersionId}
+        asset={asset}
+        adminAsset={adminAsset}
+        seasons={seasons}
+        selectedSeasonId={selectedSeasonId}
+        onSelectSeason={handleSelectSeason}
+        episodes={episodes}
+        nextEpisodeToPlay={overviewEpisode}
+        tracks={tracks}
+        people={people}
+        recommendations={recommendations}
+        childrenLoading={childrenQuery.isLoading}
+        childrenError={Boolean(childrenQuery.error && !childrenQuery.data)}
+        onRetryChildren={() => void childrenQuery.refetch()}
+        allowDownload={allowDownload}
+        allowTranscode={allowTranscode}
+        isAdmin={isAdmin}
+        busyAction={busyAction}
+        onBusyChange={setBusyAction}
+        showListPicker={showListPicker}
+        onToggleListPicker={() => setShowListPicker((show) => !show)}
+        onCloseListPicker={() => setShowListPicker(false)}
+        onBack={onBack}
+        onOpenItem={onOpenItem}
+        onPlayItem={(id, restart, initialPlayback) =>
+          onPlayItem(id, restart, undefined, id === detail.id ? explicitVersion?.id : undefined, initialPlayback)
+        }
+        onPlayEpisode={(episode) => onPlayItem(episode.id, false)}
+        onPlayTracks={onPlayTracks}
+        onEnqueueTrack={onEnqueueTrack}
+        onToggleWatched={() => void toggleWatched()}
+        onToggleFavorite={() => void toggleFavorite()}
+        onToggleEpisodeWatched={toggleEpisodeWatched}
+        onDownloadAsset={(id) => void handleDownloadAsset(id)}
+        onDetailRefreshed={(next) => patchCachedDetail(() => next)}
+        onStateChanged={onStateChanged}
+        onNotify={onNotify}
+      />
+    );
+  }
+
+  return (
+    <DetailDesktopStage
+      detail={detail}
+      initialSeasonId={initialSeasonId}
+      isPlayable={isPlayable}
+      versions={versions}
+      explicitVersion={explicitVersion}
+      selectedVersionId={selectedVersionId}
+      onSelectVersionId={setSelectedVersionId}
+      asset={asset}
+      adminAsset={adminAsset}
+      seasons={seasons}
+      selectedSeasonId={selectedSeasonId}
+      onSelectSeason={handleSelectSeason}
+      episodes={episodes}
+      nextEpisode={nextEpisode}
+      overviewEpisode={overviewEpisode}
+      tracks={tracks}
+      people={people}
+      recommendations={recommendations}
+      childrenLoading={childrenQuery.isLoading}
+      childrenError={Boolean(childrenQuery.error && !childrenQuery.data)}
+      onRetryChildren={() => void childrenQuery.refetch()}
+      allowDownload={allowDownload}
+      allowTranscode={allowTranscode}
+      isAdmin={isAdmin}
+      busyAction={busyAction}
+      onBusyChange={setBusyAction}
+      showListPicker={showListPicker}
+      onToggleListPicker={() => setShowListPicker((show) => !show)}
+      onCloseListPicker={() => setShowListPicker(false)}
+      onBack={onBack}
+      onOpenItem={onOpenItem}
+      onPlayItem={onPlayItem}
+      onPlayTracks={onPlayTracks}
+      onEnqueueTrack={onEnqueueTrack}
+      onToggleWatched={() => void toggleWatched()}
+      onToggleFavorite={() => void toggleFavorite()}
+      onToggleEpisodeWatched={toggleEpisodeWatched}
+      onDownloadAsset={(id) => void handleDownloadAsset(id)}
+      onDetailRefreshed={(next) => patchCachedDetail(() => next)}
+      onStateChanged={onStateChanged}
+      onNotify={onNotify}
+    />
+  );
+}
+
+interface DetailDesktopStageProps {
+  detail: ItemDetail;
+  initialSeasonId?: number;
+  isPlayable: boolean;
+  versions: MediaVersion[];
+  explicitVersion: MediaVersion | undefined;
+  selectedVersionId: number | null;
+  onSelectVersionId: (versionId: number | null) => void;
+  asset: MediaAsset | undefined;
+  adminAsset: MediaAsset | undefined;
+  seasons: ItemSummary[];
+  selectedSeasonId: number | null;
+  onSelectSeason: (seasonId: number) => void;
+  episodes: ItemSummary[];
+  nextEpisode: ItemSummary | undefined;
+  overviewEpisode: ItemSummary | undefined;
+  tracks: ItemSummary[];
+  people: EntityCredit[];
+  recommendations: ItemSummary[] | undefined;
+  childrenLoading: boolean;
+  childrenError: boolean;
+  onRetryChildren: () => void;
+  allowDownload: boolean;
+  allowTranscode: boolean;
+  isAdmin: boolean;
+  busyAction: boolean;
+  onBusyChange: (busy: boolean) => void;
+  showListPicker: boolean;
+  onToggleListPicker: () => void;
+  onCloseListPicker: () => void;
+  onBack: () => void;
+  onOpenItem: (item: ItemSummary) => void;
+  onPlayItem: (itemId: number, restart?: boolean, assetId?: number, versionId?: number, initialPlayback?: DetailPlaybackSelection) => void;
+  onPlayTracks?: (tracks: readonly ItemSummary[], startIndex?: number) => void;
+  onEnqueueTrack?: (track: ItemSummary) => void;
+  onToggleWatched: () => void;
+  onToggleFavorite: () => void;
+  onToggleEpisodeWatched: (episode: ItemSummary) => Promise<void> | void;
+  onDownloadAsset: (assetId?: number) => void;
+  onDetailRefreshed: (next: ItemDetail) => void;
+  onStateChanged: () => void;
+  onNotify: (message: string) => void;
+}
+
+function DetailDesktopStage({
+  detail, initialSeasonId, isPlayable, versions, explicitVersion, selectedVersionId, onSelectVersionId,
+  asset, adminAsset, seasons, selectedSeasonId, onSelectSeason, episodes, nextEpisode, overviewEpisode,
+  tracks, people, recommendations, childrenLoading, childrenError, onRetryChildren,
+  allowDownload, allowTranscode, isAdmin, busyAction, onBusyChange, showListPicker,
+  onToggleListPicker, onCloseListPicker, onBack, onOpenItem, onPlayItem, onPlayTracks,
+  onEnqueueTrack, onToggleWatched, onToggleFavorite, onToggleEpisodeWatched, onDownloadAsset,
+  onDetailRefreshed, onStateChanged, onNotify,
+}: DetailDesktopStageProps) {
+  const deck = useRef<HTMLDivElement>(null);
+  const [focusedEpisodeId, setFocusedEpisodeId] = useState<number>();
+  const [settledEpisodeId, setSettledEpisodeId] = useState<number>();
+  const [activePanel, setActivePanel] = useState<Panel>(initialSeasonId ? 'episodes' : 'overview');
+  const [failedArtwork, setFailedArtwork] = useState<ReadonlySet<string>>(() => new Set());
+  const [accent, setAccent] = useState<{ url: string; color: string }>();
+  const [episodeStripExpanded, setEpisodeStripExpanded] = useState(false);
+
+  const kind = detail.kind;
+  const focusedEpisode = episodes.find((episode) => episode.id === focusedEpisodeId) ?? nextEpisode;
+  const previewEpisodeId = activePanel === 'episodes' ? focusedEpisode?.id : undefined;
+
+  useEffect(() => {
+    if (previewEpisodeId === undefined) return;
+    const timer = window.setTimeout(() => setSettledEpisodeId(previewEpisodeId), EPISODE_DETAILS_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [previewEpisodeId]);
+
+  // Show summary data immediately; only enrich a settled choice, reusing the normal item cache.
+  const { data: previewEpisodeDetail } = useQuery(
+    previewEpisodeId !== undefined && previewEpisodeId === settledEpisodeId ? (['item', previewEpisodeId] as const) : null,
+    (signal) => api.getItem(previewEpisodeId!, signal),
+    { staleTimeMs: 30_000 },
+  );
+  const episodeDetail = previewEpisodeDetail?.id === previewEpisodeId ? previewEpisodeDetail : undefined;
+
+  const episodeMediaId = activePanel === 'media' ? focusedEpisode?.id : undefined;
+  const episodeMediaQuery = useQuery(
+    episodeMediaId ? (['item', episodeMediaId] as const) : null,
+    (signal) => api.getItem(episodeMediaId!, signal),
+    { staleTimeMs: 30_000 },
+  );
+
   const showAdmin = Boolean(isAdmin && isPlayable && adminAsset);
   const panels: Panel[] = ['overview'];
   if (episodes.length) panels.push('episodes');
@@ -271,9 +481,9 @@ function ItemDetailPage({
 
   const selectPanel = useCallback((key: Panel) => {
     setActivePanel(key);
-    setShowListPicker(false);
+    onCloseListPicker();
     setEpisodeStripExpanded(false);
-  }, []);
+  }, [onCloseListPicker]);
 
   function stepPanel(direction: DeckDirection) {
     const next = panels[panelIndex + direction];
@@ -348,23 +558,6 @@ function ItemDetailPage({
     resetPlayProximity(event.currentTarget);
   }
 
-  if (!detail) {
-    return (
-      <div ref={deck} className="detail-stage">
-        {backButton}
-        <section className="detail-state" role="status" aria-busy={itemQuery.isLoading}>
-          {itemQuery.isLoading ? <p>正在载入详情…</p> : (
-            <>
-              <h1>无法载入详情</h1>
-              <p>{itemQuery.error?.message || '该媒体不可用。'}</p>
-              <button type="button" className="btn btn--ghost" onClick={() => void itemQuery.refetch()}>重试</button>
-            </>
-          )}
-        </section>
-      </div>
-    );
-  }
-
   const labelForPanel = (key: Panel) => (key === 'people' && !people.length ? '相似推荐' : panelLabels[key]);
   const isSecondaryPanel = panel === 'people' || panel === 'media' || panel === 'admin' || panel === 'tracks';
   const wideArtwork = detail.artwork_urls?.backdrop || detail.backdrop_url;
@@ -431,7 +624,9 @@ function ItemDetailPage({
         <div className={`background-rail-dim${panel === 'episodes' && episodeStripExpanded ? ' is-active' : ''}`} />
       </div>
 
-      {backButton}
+      <button type="button" className="detail-back" aria-label="返回" onClick={onBack}>
+        <Icon name="back" size={24} />
+      </button>
 
       {panels.length > 1 && (
         <nav className="detail-page-rail page-rail" aria-label="页面分页">
@@ -469,36 +664,36 @@ function ItemDetailPage({
               canPlayItem={isPlayable && Boolean(asset)}
               versions={isPlayable ? versions : []}
               selectedVersion={explicitVersion}
-              onSelectVersionId={setSelectedVersionId}
+              onSelectVersionId={onSelectVersionId}
               asset={asset}
               albumTracks={tracks}
               seasonCount={seasons.length}
               nextEpisodeToPlay={overviewEpisode}
               allowDownload={allowDownload}
               allowTranscode={allowTranscode}
-              episodesPending={childrenQuery.isLoading || Boolean(childrenQuery.error && !childrenQuery.data)}
+              episodesPending={childrenLoading || childrenError}
               busyAction={busyAction}
-              onBusyChange={setBusyAction}
+              onBusyChange={onBusyChange}
               showListPicker={showListPicker}
-              onToggleListPicker={() => setShowListPicker((show) => !show)}
-              onCloseListPicker={() => setShowListPicker(false)}
+              onToggleListPicker={onToggleListPicker}
+              onCloseListPicker={onCloseListPicker}
               onPlayItem={(id, restart, initialPlayback) =>
                 onPlayItem(id, restart, undefined, id === detail.id ? explicitVersion?.id : undefined, initialPlayback)
               }
               onPlayTracks={onPlayTracks}
               onEnqueueTrack={onEnqueueTrack}
-              onToggleWatched={() => void toggleWatched()}
-              onToggleFavorite={() => void toggleFavorite()}
-              onDownloadAsset={(id) => void handleDownloadAsset(id)}
+              onToggleWatched={onToggleWatched}
+              onToggleFavorite={onToggleFavorite}
+              onDownloadAsset={onDownloadAsset}
               onNotify={onNotify}
             />
-            {childrenQuery.isLoading && (
+            {childrenLoading && (
               <p className="detail-child-status" role="status">{kind === 'album' ? '正在载入曲目…' : '正在载入剧集…'}</p>
             )}
-            {childrenQuery.error && !childrenQuery.data && (
+            {childrenError && (
               <div className="detail-child-status" role="status">
                 {kind === 'album' ? '无法载入曲目。' : '无法载入剧集。'}
-                <button type="button" className="btn btn--ghost" onClick={() => void childrenQuery.refetch()}>重试</button>
+                <button type="button" className="btn btn--ghost" onClick={onRetryChildren}>重试</button>
               </div>
             )}
           </>
@@ -512,8 +707,7 @@ function ItemDetailPage({
               if (seasonId === selectedSeasonId) return;
               setFocusedEpisodeId(undefined);
               setSettledEpisodeId(undefined);
-              setChosenSeasonId(seasonId);
-              onSeasonChange?.(itemId, seasonId);
+              onSelectSeason(seasonId);
             }}
             episodes={episodes}
             focusedEpisode={focusedEpisode}
@@ -523,7 +717,7 @@ function ItemDetailPage({
             onResetEpisode={() => setFocusedEpisodeId(undefined)}
             onOpenItem={onOpenItem}
             onPlayItem={onPlayItem}
-            onToggleEpisodeWatched={toggleEpisodeWatched}
+            onToggleEpisodeWatched={onToggleEpisodeWatched}
             onStripExpandChange={setEpisodeStripExpanded}
           />
         )}
@@ -566,7 +760,7 @@ function ItemDetailPage({
             key={`admin-tools-${detail.id}-${adminAsset.id}`}
             detail={detail}
             asset={adminAsset}
-            onDetailRefreshed={(next) => patchCachedDetail(() => next)}
+            onDetailRefreshed={onDetailRefreshed}
             onStateChanged={onStateChanged}
             onNotify={onNotify}
           />

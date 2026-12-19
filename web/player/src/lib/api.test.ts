@@ -717,6 +717,7 @@ test('PlayerApiClient.browseLibrary encodes multi-facet filter query parameters 
       codec: 'HEVC',
       min_height: 2160,
       max_height: 4320,
+      video_range: 'dv',
       watched: false,
       favorite: true,
       starts_with: 'A',
@@ -748,6 +749,7 @@ test('PlayerApiClient.browseLibrary encodes multi-facet filter query parameters 
   assert.equal(full.searchParams.get('codec'), 'hevc');
   assert.equal(full.searchParams.get('min_height'), '2160');
   assert.equal(full.searchParams.get('max_height'), '4320');
+  assert.equal(full.searchParams.get('video_range'), 'dv');
   assert.equal(full.searchParams.get('watched'), 'false');
   assert.equal(full.searchParams.get('favorite'), 'true');
   assert.equal(full.searchParams.get('starts_with'), 'A');

@@ -1528,7 +1528,7 @@ func TestLibraryItemsMultiFacetFilteringAndValidation(t *testing.T) {
 		"&tag=4k,hdr&tag=remux" +
 		"&year=2016,2017&year=2018" +
 		"&year_min=2010&year_max=2019" +
-		"&codec=HEVC&min_height=2160&max_height=4320" +
+		"&codec=HEVC&min_height=2160&max_height=4320&video_range=DV" +
 		"&watched=false&favorite=true&starts_with=A"
 
 	rec := doJSON(t, env.mux, http.MethodGet, facetURL, tok, nil)
@@ -1578,6 +1578,12 @@ func TestLibraryItemsMultiFacetFilteringAndValidation(t *testing.T) {
 	if got.MinHeight != 2160 || got.MaxHeight != 4320 {
 		t.Fatalf("Height bounds = [%d, %d], want [2160, 4320]", got.MinHeight, got.MaxHeight)
 	}
+	if got.VideoRange != catalog.VideoRangeDV {
+		t.Fatalf("VideoRange = %q, want %q", got.VideoRange, catalog.VideoRangeDV)
+	}
+	if !got.AggregateSeriesHeight {
+		t.Fatal("expected AggregateSeriesHeight=true when min_height or video_range is set")
+	}
 	if got.Watched == nil || *got.Watched != false {
 		t.Fatalf("Watched = %v, want false", got.Watched)
 	}
@@ -1614,6 +1620,7 @@ func TestLibraryItemsMultiFacetFilteringAndValidation(t *testing.T) {
 		"min_height=-1080",
 		"max_height=bad",
 		"min_height=2160&max_height=1080",
+		"video_range=foo",
 		"watched=maybe",
 		"favorite=yes",
 	}

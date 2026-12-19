@@ -462,7 +462,7 @@
 
 .catalog-resolution {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 2px;
   margin-top: 10px;
   padding: 3px;
@@ -471,8 +471,9 @@
 }
 
 .catalog-resolution button {
+  grid-column: span 2;
   min-height: 36px;
-  padding: 4px 4px;
+  padding: 4px 6px;
   border: 0;
   border-radius: 9px;
   background: transparent;
@@ -480,6 +481,10 @@
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
+}
+
+.catalog-resolution button:last-child {
+  grid-column: span 4;
 }
 
 .catalog-resolution button:hover {

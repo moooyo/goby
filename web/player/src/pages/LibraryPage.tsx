@@ -6,6 +6,7 @@ import {
   type ItemSummary,
   type LibraryView,
   type SortField,
+  type VideoRange,
 } from '../lib/api.ts';
 import {
   DEFAULT_LIBRARY_QUERY,
@@ -14,6 +15,7 @@ import {
   type LibraryDecadeFilter,
   type LibraryQueryState,
   type LibraryResolutionFilter,
+  type LibraryVideoRangeFilter,
   type VideoBrowseKind,
 } from '../lib/routeQuery.ts';
 import { EmptyState, type EmptyStateChip } from '../components/EmptyState';
@@ -38,12 +40,24 @@ const SORT_OPTIONS: readonly { field: SortField; desc: boolean; label: string }[
   { field: 'sort_title', desc: false, label: '名称' },
 ];
 
-const RESOLUTIONS: readonly { value: LibraryResolutionFilter; label: string }[] = [
-  { value: '', label: '全部' },
-  { value: '2160', label: '4K' },
-  { value: '1080', label: '1080p' },
-  { value: '720', label: '720p' },
+const QUALITY_OPTIONS: readonly {
+  key: string;
+  minHeight: LibraryResolutionFilter;
+  videoRange: LibraryVideoRangeFilter;
+  label: string;
+}[] = [
+  { key: 'all', minHeight: '', videoRange: '', label: '全部' },
+  { key: '4k', minHeight: '2160', videoRange: '', label: '4K' },
+  { key: 'hdr', minHeight: '', videoRange: 'hdr', label: 'HDR' },
+  { key: 'hlg', minHeight: '', videoRange: 'hlg', label: 'HLG' },
+  { key: 'dv', minHeight: '', videoRange: 'dv', label: '杜比视界' },
 ];
+
+const VIDEO_RANGE_LABELS: Record<VideoRange, string> = {
+  hdr: 'HDR',
+  hlg: 'HLG',
+  dv: '杜比视界',
+};
 
 const CODEC_LABELS: Record<string, string> = {
   hevc: 'HEVC',
@@ -92,7 +106,8 @@ function decadeRange(decade: LibraryDecadeFilter): { year_min?: number; year_max
 }
 
 function resolutionLabel(minHeight: LibraryResolutionFilter): string {
-  return RESOLUTIONS.find((entry) => entry.value === minHeight)?.label ?? `${minHeight}p`;
+  if (minHeight === '2160') return '4K';
+  return minHeight ? `${minHeight}p` : '全部';
 }
 
 function itemArtworkUrl(item: ItemSummary): string {
@@ -310,6 +325,7 @@ function PosterOffsetContinuation({
           sort_by: props.browse.sort_by,
           desc: props.browse.desc,
           min_height: props.browse.min_height,
+          video_range: props.browse.video_range,
           starts_with: props.browse.start_letter,
           offset,
           limit: PAGE_SIZE,
@@ -490,6 +506,7 @@ function LibraryCatalog({
           next.status !== state.status ||
           next.favoriteOnly !== state.favoriteOnly ||
           next.minHeight !== state.minHeight ||
+          next.videoRange !== state.videoRange ||
           next.codec !== state.codec ||
           next.decade !== state.decade ||
           next.genre !== state.genre ||
@@ -601,6 +618,7 @@ function LibraryCatalog({
   const isUnwatchedOnly = state.status === 'unwatched';
   const hasFilters = Boolean(
     state.minHeight ||
+      state.videoRange ||
       state.status ||
       state.codec ||
       state.decade ||
@@ -612,6 +630,7 @@ function LibraryCatalog({
   const onlyUnwatchedActive =
     state.status === 'unwatched' &&
     !state.minHeight &&
+    !state.videoRange &&
     !state.codec &&
     !state.decade &&
     !state.genre &&
@@ -633,6 +652,7 @@ function LibraryCatalog({
     watched: state.status ? state.status === 'watched' : undefined,
     favorite: state.favoriteOnly || undefined,
     min_height: state.minHeight ? Number(state.minHeight) : undefined,
+    video_range: state.videoRange || undefined,
     codec: state.codec || undefined,
     ...decadeRange(state.decade),
     genre: state.genre || undefined,
@@ -664,6 +684,7 @@ function LibraryCatalog({
           sort_by: state.sortBy,
           desc: state.desc,
           min_height: state.minHeight ? Number(state.minHeight) : undefined,
+          video_range: state.videoRange || undefined,
           starts_with: state.startLetter || undefined,
           offset,
           limit: PAGE_SIZE,
@@ -686,6 +707,7 @@ function LibraryCatalog({
   const filterCountKey = JSON.stringify([
     matchingLibraries.map((entry) => entry.id),
     state.minHeight,
+    state.videoRange,
     state.status,
     state.codec,
     state.decade,
@@ -707,6 +729,7 @@ function LibraryCatalog({
               watched: state.status ? state.status === 'watched' : undefined,
               favorite: state.favoriteOnly || undefined,
               min_height: state.minHeight ? Number(state.minHeight) : undefined,
+              video_range: state.videoRange || undefined,
               codec: state.codec || undefined,
               ...decadeRange(state.decade),
               genre: state.genre || undefined,
@@ -935,6 +958,13 @@ function LibraryCatalog({
       onRemove: () => change({ minHeight: '' }),
     });
   }
+  if (state.videoRange) {
+    activeChips.push({
+      key: 'range',
+      label: VIDEO_RANGE_LABELS[state.videoRange],
+      onRemove: () => change({ videoRange: '' }),
+    });
+  }
   if (state.status === 'unwatched') {
     activeChips.push({
       key: 'unwatched',
@@ -985,8 +1015,8 @@ function LibraryCatalog({
   }
 
   const clearFilters = () => {
-    const { kind, status, favoriteOnly, minHeight, codec, decade, genre, tag } = DEFAULT_LIBRARY_QUERY;
-    change({ kind, status, favoriteOnly, minHeight, codec, decade, genre, tag, startLetter: '' });
+    const { kind, status, favoriteOnly, minHeight, videoRange, codec, decade, genre, tag } = DEFAULT_LIBRARY_QUERY;
+    change({ kind, status, favoriteOnly, minHeight, videoRange, codec, decade, genre, tag, startLetter: '' });
   };
 
   const sortOption =
@@ -1233,17 +1263,23 @@ function LibraryCatalog({
               >
                 <div className="catalog-menu-label">画质</div>
                 <div className="catalog-resolution" role="group" aria-label="画质">
-                  {RESOLUTIONS.map((option) => (
-                    <button
-                      key={option.value || 'all'}
-                      type="button"
-                      className={state.minHeight === option.value ? 'is-active' : undefined}
-                      aria-pressed={state.minHeight === option.value}
-                      onClick={() => change({ minHeight: option.value })}
-                    >
-                      {option.label}
-                    </button>
-                  ))}
+                  {QUALITY_OPTIONS.map((option) => {
+                    const isActive =
+                      state.minHeight === option.minHeight && state.videoRange === option.videoRange;
+                    return (
+                      <button
+                        key={option.key}
+                        type="button"
+                        className={isActive ? 'is-active' : undefined}
+                        aria-pressed={isActive}
+                        onClick={() =>
+                          change({ minHeight: option.minHeight, videoRange: option.videoRange })
+                        }
+                      >
+                        {option.label}
+                      </button>
+                    );
+                  })}
                 </div>
                 <button
                   type="button"

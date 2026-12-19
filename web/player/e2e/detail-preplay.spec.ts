@@ -80,6 +80,8 @@ test('enables keyboard menus and sends the selected quality and exact tracks in 
 test('fits menus on a small phone and does not apply foreign part indexes to an ordered source', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   const requests = await install(page, { multiPart: true, allowTranscode: false });
+  await expect(page.locator('.detail-mobile')).toBeVisible();
+  await expect(page.locator('.topbar')).toBeHidden();
   await picker(page, '画质').click();
   await expect(option(page, /720p/)).toHaveCount(0);
   await page.keyboard.press('Escape');
@@ -94,7 +96,7 @@ test('fits menus on a small phone and does not apply foreign part indexes to an 
   expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(375);
   await option(page, /^关闭/).click();
   expect(requests).toHaveLength(0);
-  await page.getByRole('button', { name: '继续播放', exact: true }).click();
+  await page.getByRole('button', { name: /^继续播放/ }).click();
   await expect.poll(() => requests.length).toBe(1);
   expect(requests[0]).toMatchObject({ item_id: 1, selection: 'auto', preferred_sub_idx: -1 });
   expect(requests[0]?.preferred_audio_idx).toBeUndefined();

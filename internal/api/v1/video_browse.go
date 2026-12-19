@@ -36,6 +36,7 @@ func (h *Handler) registerCatalogBrowseRoute(reg *httpedge.Registry) {
 			{Name: "person_id", Type: "integer", Format: "int64"},
 			{Name: "year", Type: "integer"},
 			{Name: "min_height", Type: "integer"},
+			{Name: "video_range", EnumTypeName: "VideoRange"},
 			{Name: "starts_with", Type: "string"},
 			{Name: "sort_by", EnumTypeName: "SortField"},
 			{Name: "desc", Type: "boolean"},
@@ -145,6 +146,9 @@ func (h *Handler) handleBrowseCatalog(w http.ResponseWriter, r *http.Request, pr
 	}
 	if filter.MinHeight, ok = parseOptionalHeightQuery(r, "min_height"); !ok {
 		return CatalogBrowseResponse{}, httpedge.BadRequest("invalid min_height parameter")
+	}
+	if filter.VideoRange, ok = parseOptionalVideoRangeQuery(r, "video_range"); !ok {
+		return CatalogBrowseResponse{}, httpedge.BadRequest("invalid video_range parameter")
 	}
 	if filter.Favorite, ok = parseOptionalBoolQuery(r, "favorite"); !ok {
 		return CatalogBrowseResponse{}, httpedge.BadRequest("invalid favorite parameter")

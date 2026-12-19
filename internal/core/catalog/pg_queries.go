@@ -86,6 +86,19 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 	return items, total, nil
 }
 
+func videoRangeColumn(vr VideoRange) (string, bool) {
+	switch VideoRange(strings.ToLower(strings.TrimSpace(string(vr)))) {
+	case VideoRangeHDR:
+		return "has_hdr", true
+	case VideoRangeHLG:
+		return "has_hlg", true
+	case VideoRangeDV:
+		return "has_dolby_vision", true
+	default:
+		return "", false
+	}
+}
+
 func isDynamicLongTailQuery(access UserAccess, filter LongTailFilter) bool {
 	return len(filter.IDs) > 0 ||
 		len(filter.Genres) > 0 ||
@@ -98,6 +111,7 @@ func isDynamicLongTailQuery(access UserAccess, filter LongTailFilter) bool {
 		strings.TrimSpace(filter.Codec) != "" ||
 		filter.MinHeight > 0 ||
 		filter.MaxHeight > 0 ||
+		strings.TrimSpace(string(filter.VideoRange)) != "" ||
 		filter.Watched != nil ||
 		filter.Favorite != nil ||
 		access.MaxParentalRating != nil ||
@@ -299,6 +313,11 @@ func buildLongTailSQL(access UserAccess, filter LongTailFilter, lettersOnly bool
 	normTags := normalizeBlockedTagsLower(filter.Tags)
 	prefix := strings.TrimSpace(filter.NameStartsWith)
 	codec := strings.TrimSpace(filter.Codec)
+	videoRangeRaw := strings.TrimSpace(string(filter.VideoRange))
+	videoRangeCol, hasVideoRange := videoRangeColumn(filter.VideoRange)
+	if videoRangeRaw != "" && !hasVideoRange {
+		return "", nil, false
+	}
 	pinyinOrder := filter.Pinyin && (filter.SortBy == SortBySortTitle || filter.SortBy == "")
 	hasStaticFacet := lettersOnly || pinyinOrder || len(normIDs) > 0 ||
 		len(normGenres) > 0 ||
@@ -310,7 +329,8 @@ func buildLongTailSQL(access UserAccess, filter LongTailFilter, lettersOnly bool
 		prefix != "" ||
 		codec != "" ||
 		filter.MinHeight > 0 ||
-		filter.MaxHeight > 0
+		filter.MaxHeight > 0 ||
+		hasVideoRange
 
 	// Optional keyset cursor predicate applied strictly to page_ids (never to counted).
 	cursorCond := ""
@@ -479,6 +499,25 @@ func buildLongTailSQL(access UserAccess, filter LongTailFilter, lettersOnly bool
 	}
 	if filter.MaxHeight > 0 {
 		conds = append(conds, fmt.Sprintf("ci.max_video_height > 0 AND ci.max_video_height <= %s", addArg(filter.MaxHeight)))
+	}
+	if hasVideoRange {
+		if filter.AggregateSeriesHeight {
+			episodeConds := []string{
+				"co.series_id = ci.id", "ep.library_id = ci.library_id", "ep.kind = 'episode'", "ep.deleted_at IS NULL",
+				fmt.Sprintf("ep.%s = TRUE", videoRangeCol),
+			}
+			if access.MaxParentalRating != nil {
+				episodeConds = append(episodeConds, fmt.Sprintf("(ep.parental_rating IS NULL OR ep.parental_rating <= %s)", addArg(*access.MaxParentalRating)))
+			}
+			if len(blockedTags) > 0 {
+				episodeConds = append(episodeConds, blockedTagsNotMatchSQL("ep.tags", addArg(blockedTags)))
+			}
+			conds = append(conds, fmt.Sprintf(`((ci.kind <> 'series' AND ci.%s = TRUE) OR
+				(ci.kind = 'series' AND EXISTS (SELECT 1 FROM catalog_orderings co
+					JOIN catalog_items ep ON ep.id = co.item_id WHERE %s)))`, videoRangeCol, strings.Join(episodeConds, " AND ")))
+		} else {
+			conds = append(conds, fmt.Sprintf("ci.%s = TRUE", videoRangeCol))
+		}
 	}
 
 	if filter.Watched != nil {

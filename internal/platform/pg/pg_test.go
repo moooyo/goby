@@ -157,6 +157,26 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if nonIdempotentIdx.MatchString(sql) {
 		t.Errorf("baseline schema contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
+
+	var videoRangesSQL string
+	for _, m := range migrations {
+		if m.Name == "0004_catalog_video_ranges.sql" {
+			videoRangesSQL = m.SQL
+			break
+		}
+	}
+	if videoRangesSQL == "" {
+		t.Fatal("missing embedded migration 0004_catalog_video_ranges.sql")
+	}
+	for _, clause := range []string{
+		"ADD COLUMN IF NOT EXISTS has_hlg BOOLEAN NOT NULL DEFAULT FALSE",
+		"ADD COLUMN IF NOT EXISTS has_dolby_vision BOOLEAN NOT NULL DEFAULT FALSE",
+		"UPDATE catalog_items ci",
+	} {
+		if !strings.Contains(videoRangesSQL, clause) {
+			t.Errorf("0004_catalog_video_ranges.sql missing required clause %q", clause)
+		}
+	}
 }
 
 func TestDefaultConfigAndPoolConfigBuilder(t *testing.T) {

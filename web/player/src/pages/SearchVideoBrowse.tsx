@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQuery } from '@goby/shared/queryCache';
 import { Icon } from '../components/Icons';
 import { MediaCard } from '../components/MediaCard';
-import { api, type ItemSummary } from '../lib/api.ts';
+import { api, type ItemSummary, type VideoRange } from '../lib/api.ts';
 import {
   GENRE_OFFSET_LIMIT,
   GENRE_PAGE_SIZE,
@@ -11,12 +11,18 @@ import {
 } from '../lib/routeQuery.ts';
 import './search-video-browse.css';
 
-const heights = [
-  { height: undefined, label: '全部' },
-  { height: 2160, label: '4K' },
-  { height: 1080, label: '1080p' },
-  { height: 720, label: '720p' },
-] as const;
+const qualityOptions: readonly {
+  key: string;
+  height?: number;
+  videoRange?: VideoRange;
+  label: string;
+}[] = [
+  { key: '', label: '全部' },
+  { key: '2160', height: 2160, label: '4K' },
+  { key: 'hdr', videoRange: 'hdr', label: 'HDR' },
+  { key: 'hlg', videoRange: 'hlg', label: 'HLG' },
+  { key: 'dv', videoRange: 'dv', label: '杜比视界' },
+];
 
 export function VideoBrowseFilters({
   state,
@@ -57,14 +63,17 @@ export function VideoBrowseFilters({
       <label className="video-browse-quality">
         画质
         <select
-          value={state.minHeight ?? ''}
+          value={state.videoRange ?? (state.minHeight ? String(state.minHeight) : '')}
           onChange={(event) => {
-            const value = event.currentTarget.value;
-            if (value || browsing) onChange({ minHeight: value ? Number(value) : undefined });
+            const selected = qualityOptions.find((o) => o.key === event.currentTarget.value);
+            if (!selected) return;
+            if (selected.key || browsing) {
+              onChange({ minHeight: selected.height, videoRange: selected.videoRange });
+            }
           }}
         >
-          {heights.map(({ height, label }) => (
-            <option key={label} value={height ?? ''}>
+          {qualityOptions.map(({ key, label }) => (
+            <option key={label} value={key}>
               {label}
             </option>
           ))}
@@ -97,6 +106,7 @@ export function SearchVideoBrowse({
       state.personId,
       state.year,
       state.minHeight,
+      state.videoRange,
       state.startsWith,
       state.sortBy,
       state.desc,
@@ -111,6 +121,7 @@ export function SearchVideoBrowse({
           person_id: state.personId,
           year: state.year,
           min_height: state.minHeight,
+          video_range: state.videoRange,
           starts_with: state.startsWith,
           sort_by: state.sortBy,
           desc: state.desc,

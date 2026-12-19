@@ -201,6 +201,10 @@ func (h *Handler) handleLibraryItems(_ http.ResponseWriter, r *http.Request, pri
 	if minHeight > 0 && maxHeight > 0 && minHeight > maxHeight {
 		return ItemPageResponse{}, httpedge.BadRequest("min_height must not exceed max_height")
 	}
+	videoRange, ok := parseOptionalVideoRangeQuery(r, "video_range")
+	if !ok {
+		return ItemPageResponse{}, httpedge.BadRequest("invalid video_range parameter")
+	}
 	watched, ok := parseOptionalBoolQuery(r, "watched")
 	if !ok {
 		return ItemPageResponse{}, httpedge.BadRequest("invalid watched parameter")
@@ -266,6 +270,7 @@ func (h *Handler) handleLibraryItems(_ http.ResponseWriter, r *http.Request, pri
 		codec != "" ||
 		minHeight > 0 ||
 		maxHeight > 0 ||
+		videoRange != "" ||
 		watched != nil ||
 		favorite != nil ||
 		startsWith != "" ||
@@ -304,10 +309,12 @@ func (h *Handler) handleLibraryItems(_ http.ResponseWriter, r *http.Request, pri
 			Years:          years,
 			YearMin:        yearMin,
 			YearMax:        yearMax,
-			Codec:          codec,
-			MinHeight:      minHeight,
-			MaxHeight:      maxHeight,
-			Watched:        watched,
+			Codec:                 codec,
+			MinHeight:             minHeight,
+			MaxHeight:             maxHeight,
+			VideoRange:            videoRange,
+			AggregateSeriesHeight: minHeight > 0 || videoRange != "",
+			Watched:               watched,
 			Favorite:       favorite,
 			NameStartsWith: startsWith,
 			Pinyin:         pinyin,
@@ -560,6 +567,18 @@ func parseOptionalHeightQuery(r *http.Request, name string) (int32, bool) {
 		return 0, false
 	}
 	return int32(v), true
+}
+
+func parseOptionalVideoRangeQuery(r *http.Request, name string) (catalog.VideoRange, bool) {
+	raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get(name)))
+	switch catalog.VideoRange(raw) {
+	case "":
+		return "", true
+	case catalog.VideoRangeHDR, catalog.VideoRangeHLG, catalog.VideoRangeDV:
+		return catalog.VideoRange(raw), true
+	default:
+		return "", false
+	}
 }
 
 func parseOptionalBoolQuery(r *http.Request, name string) (*bool, bool) {

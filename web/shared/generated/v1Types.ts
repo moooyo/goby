@@ -18,6 +18,8 @@ export type OrderingScheme = 'aired' | 'dvd' | 'absolute' | 'custom';
 
 export type SortField = 'sort_title' | 'added_at' | 'premiere_date' | 'community_rating';
 
+export type VideoRange = 'hdr' | 'hlg' | 'dv';
+
 export type DeliveryTier = 'direct_play' | 'cmaf_remux' | 'demuxed_hybrid' | 'window_transcode';
 
 export type SubtitleDelivery = 'none' | 'external' | 'burn_in';
@@ -800,6 +802,7 @@ export interface V1Operations {
       person_id?: number;
       year?: number;
       min_height?: number;
+      video_range?: VideoRange;
       starts_with?: string;
       sort_by?: SortField;
       desc?: boolean;
@@ -860,6 +863,7 @@ export interface V1Operations {
       codec?: string;
       min_height?: number;
       max_height?: number;
+      video_range?: VideoRange;
       watched?: boolean;
       favorite?: boolean;
       starts_with?: string;
