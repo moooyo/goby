@@ -488,34 +488,103 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Danmaku keywords */
+/* Danmaku preview & keywords */
+.settings-card--danmaku {
+  overflow: hidden;
+}
+
+.settings-dm-preview {
+  position: relative;
+  aspect-ratio: 2.39 / 1;
+  width: 100%;
+  max-height: 320px;
+  overflow: hidden;
+  background: radial-gradient(75% 85% at 50% 30%, #1d252b 0%, #0b0d10 72%, #050506 100%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.settings-dm-area {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.28);
+  pointer-events: none;
+  transition: height 0.25s ease;
+}
+
+.settings-dm-area em {
+  position: absolute;
+  right: 12px;
+  bottom: 6px;
+  font-style: normal;
+  font-size: 11.5px;
+  color: rgba(243, 242, 240, 0.55);
+}
+
+.settings-dm-layer {
+  position: absolute;
+  inset: 0;
+  opacity: var(--dm-op, 1);
+  transition: opacity 0.2s ease;
+}
+
+@keyframes settings-dm-scroll {
+  from {
+    transform: translateX(1040px);
+  }
+  to {
+    transform: translateX(-100%);
+  }
+}
+
+.settings-dm-item {
+  position: absolute;
+  left: 0;
+  top: 0;
+  white-space: nowrap;
+  font: 600 var(--dm-size, 18px) / 1.25 var(--sans);
+  letter-spacing: 0.01em;
+  text-shadow:
+    0 0 1px rgba(0, 0, 0, 0.95),
+    0 0 2px rgba(0, 0, 0, 0.72),
+    0 1px 3px rgba(0, 0, 0, 0.5);
+  will-change: transform;
+  animation: settings-dm-scroll var(--d, 9s) linear var(--dl, 0s) infinite;
+}
+
+.settings-dm-item.is-fixed {
+  left: 50%;
+  transform: translateX(-50%);
+  animation: none;
+}
+
+@media (max-width: 719px) {
+  .settings-dm-preview {
+    aspect-ratio: 16 / 9;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-dm-item {
+    animation-play-state: paused;
+  }
+  .settings-dm-area,
+  .settings-dm-layer {
+    transition: none;
+  }
+}
+
 .settings-keywords-row {
   align-items: flex-start;
 }
 
 .settings-keywords-editor {
-  flex: 0 1 420px;
+  flex: 0 1 460px;
   min-width: min(100%, 260px);
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-.settings-keywords-editor textarea {
-  width: 100%;
-  min-height: 84px;
-  padding: 10px 14px;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--ink);
-  font-size: 13.5px;
-  line-height: 1.55;
-  resize: vertical;
-}
-
-.settings-keywords-editor textarea::placeholder {
-  color: rgba(243, 242, 240, 0.4);
 }
 
 .settings-keywords-meta {

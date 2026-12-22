@@ -12,7 +12,7 @@ export function RecentViewing({ userId, onOpenItem, onPlayItem }: {
 }) {
   const query = useQuery(['recent-viewing', userId], (signal) => api.v1('getRecentViewing', { options: { signal } }), { staleTimeMs: 0 });
   const titleId = useId();
-  const items = query.data?.items;
+  const items = query.data?.items?.slice(0, 6);
   if (!query.error && !query.isLoading && !items?.length) return null;
 
   return (

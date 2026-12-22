@@ -11,17 +11,19 @@ import {
   type UserPlaybackPrefs,
 } from '../lib/preferences.ts';
 import {
-  cleanDanmakuKeywords,
   DANMAKU_AREAS,
   DANMAKU_DENSITIES,
   DANMAKU_FONT_SIZES,
-  DANMAKU_KEYWORD_LIMIT,
   DANMAKU_OPACITIES,
   DANMAKU_SPEEDS,
   loadDanmakuAppearance,
+  loadDanmakuAutoEnable,
   saveDanmakuAppearance,
+  saveDanmakuAutoEnable,
   type DanmakuAppearance,
 } from '../lib/danmaku/appearance.ts';
+import { loadAmbientLightEnabled, saveAmbientLightEnabled } from '../lib/ambientLight.ts';
+import { DanmakuKeywordTags, parseDanmakuKeywordList } from '../components/DanmakuKeywordTags.tsx';
 import { effectiveDownloads } from '../lib/downloadMeter.ts';
 import {
   availableExternalPlayers,
@@ -95,10 +97,12 @@ function SegmentedControl<T extends string | number>({
 
 function SwitchRow({
   label,
+  description,
   checked,
   onToggle,
 }: {
   label: string;
+  description?: string;
   checked: boolean;
   onToggle: (next: boolean) => void;
 }) {
@@ -110,7 +114,10 @@ function SwitchRow({
       aria-checked={checked}
       onClick={() => onToggle(!checked)}
     >
-      <span className="settings-row-label">{label}</span>
+      <span className="settings-row-label">
+        <span>{label}</span>
+        {description && <span className="settings-row-description">{description}</span>}
+      </span>
       <span className={`settings-switch${checked ? ' is-on' : ''}`} aria-hidden="true">
         <i />
       </span>
@@ -219,31 +226,73 @@ function nearestSubtitleSize(scale: number): number {
   return best;
 }
 
+function normalizeDisplayLanguageCode(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return '';
+  // Normalize simplified/generic Chinese aliases to 'zho' while preserving 'zh-tw' (Traditional).
+  if (
+    trimmed === 'chi' ||
+    trimmed === 'cmn' ||
+    trimmed === 'zh' ||
+    trimmed === 'zh-cn' ||
+    trimmed === 'zh-hans' ||
+    trimmed === 'chs'
+  ) {
+    return 'zho';
+  }
+  if (trimmed === 'zh-hant' || trimmed === 'zh-hk' || trimmed === 'cht') {
+    return 'zh-tw';
+  }
+  if (trimmed === 'en') return 'eng';
+  if (trimmed === 'ja' || trimmed === 'jp') return 'jpn';
+  return trimmed;
+}
+
 function withCustomLanguageOption(
   base: readonly SegmentOption<string>[],
   current: string,
 ): readonly SegmentOption<string>[] {
-  if (!current || base.some((opt) => opt.value === current)) return base;
-  return [...base, { value: current, label: EXTRA_LANGUAGE_LABELS[current] ?? current }];
+  const normalized = normalizeDisplayLanguageCode(current);
+  if (!normalized || base.some((opt) => opt.value === normalized)) return base;
+  return [...base, { value: normalized, label: EXTRA_LANGUAGE_LABELS[normalized] ?? normalized }];
 }
 
-function formatSessionTime(iso: string): string {
+function formatRelativeSessionTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString('zh-CN');
+  const now = new Date();
+  const diffMs = now.getTime() - date.getTime();
+  if (diffMs < 2 * 60_000) return '刚刚';
+  if (diffMs < 60 * 60_000) return `${Math.floor(diffMs / 60_000)} 分钟前`;
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDate = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const dayDiff = Math.round((startOfToday - startOfDate) / 86_400_000);
+  if (dayDiff === 0) return `今天 ${hh}:${mm}`;
+  if (dayDiff === 1) return `昨天 ${hh}:${mm}`;
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${month} 月 ${day} 日`;
+  }
+  return `${date.getFullYear()} 年 ${month} 月 ${day} 日`;
 }
+
+const PREVIEW_SCROLL_SAMPLES: readonly { text: string; color: string; lane: number; offsetPct: number }[] = [
+  { text: '这个镜头好美', color: '#ffffff', lane: 0, offsetPct: 12 },
+  { text: '第二季终于来了！', color: '#8ee6ff', lane: 0, offsetPct: 62 },
+  { text: '配乐绝了', color: '#ffffff', lane: 1, offsetPct: 36 },
+  { text: '细思极恐', color: '#fde24f', lane: 2, offsetPct: 18 },
+  { text: '前方高能', color: '#ff9a8b', lane: 2, offsetPct: 70 },
+  { text: '二刷发现好多细节', color: '#ffffff', lane: 3, offsetPct: 48 },
+  { text: '空镜好治愈', color: '#b9f27c', lane: 4, offsetPct: 24 },
+  { text: '原来是这样', color: '#ffffff', lane: 5, offsetPct: 54 },
+];
 
 function DanmakuAppearanceSection() {
   const [appearance, setAppearance] = useState<DanmakuAppearance>(() => loadDanmakuAppearance());
-  const [keywordDraft, setKeywordDraft] = useState<string>(() => appearance.blockedKeywords);
-  const [keywordSaved, setKeywordSaved] = useState(false);
-  const savedTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
-    };
-  }, []);
+  const [autoEnable, setAutoEnable] = useState<boolean>(() => loadDanmakuAutoEnable());
 
   function updateAppearance(patch: Partial<DanmakuAppearance>) {
     setAppearance((prev) => {
@@ -253,35 +302,9 @@ function DanmakuAppearanceSection() {
     });
   }
 
-  function flashSaved() {
-    setKeywordSaved(true);
-    if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
-    savedTimerRef.current = window.setTimeout(() => setKeywordSaved(false), 1600);
-  }
-
-  function handleKeywordsChange(raw: string) {
-    const bounded = raw.slice(0, DANMAKU_KEYWORD_LIMIT);
-    setKeywordDraft(bounded);
-    const cleaned = cleanDanmakuKeywords(bounded);
-    if (cleaned !== appearance.blockedKeywords) {
-      updateAppearance({ blockedKeywords: cleaned });
-      flashSaved();
-    }
-  }
-
-  function handleKeywordsBlur() {
-    const cleaned = cleanDanmakuKeywords(keywordDraft);
-    setKeywordDraft(cleaned);
-    if (cleaned !== appearance.blockedKeywords) {
-      updateAppearance({ blockedKeywords: cleaned });
-      flashSaved();
-    }
-  }
-
-  function handleClearKeywords() {
-    setKeywordDraft('');
-    updateAppearance({ blockedKeywords: '' });
-    flashSaved();
+  function handleToggleAutoEnable(next: boolean) {
+    setAutoEnable(next);
+    saveDanmakuAutoEnable(next);
   }
 
   const areaOptions = useMemo<readonly SegmentOption<DanmakuAppearance['area']>[]>(
@@ -305,10 +328,103 @@ function DanmakuAppearanceSection() {
     [],
   );
 
+  const blockedList = useMemo(
+    () => parseDanmakuKeywordList(appearance.blockedKeywords).map((w) => w.toLowerCase()),
+    [appearance.blockedKeywords],
+  );
+  const isBlocked = (text: string) => {
+    if (!blockedList.length) return false;
+    const lower = text.toLowerCase();
+    return blockedList.some((word) => lower.includes(word));
+  };
+
+  const previewFontPx = Math.round(18 * appearance.fontSize);
+  const previewLineHeightPx = Math.round(previewFontPx * 1.45);
+  const maxLanesByDensity = appearance.density === 'low' ? 2 : appearance.density === 'high' ? 6 : 4;
+  const maxAreaPx = Math.round((260 * appearance.area) / 100);
+  const maxVisibleLanes = Math.max(
+    1,
+    Math.min(
+      maxLanesByDensity,
+      Math.floor((maxAreaPx - (appearance.showTop ? previewLineHeightPx : 0)) / previewLineHeightPx),
+    ),
+  );
+  const scrollDurationSec = Math.max(3, 9 / appearance.speed);
+
+  const previewScrollItems = useMemo(() => {
+    if (!appearance.showScrolling) return [];
+    return PREVIEW_SCROLL_SAMPLES.filter(
+      (item) => item.lane < maxVisibleLanes && !isBlocked(item.text),
+    );
+  }, [appearance.showScrolling, maxVisibleLanes, blockedList]);
+
+  const showPreviewTop = appearance.showTop && !isBlocked('打卡 12.21 · 第二季首播');
+  const showPreviewBottom = appearance.showBottom && !isBlocked('这句台词好戳');
+
   return (
     <section className="settings-section" aria-labelledby="settings-danmaku-title">
-      <h2 id="settings-danmaku-title">弹幕外观</h2>
-      <div className="settings-card">
+      <h2 id="settings-danmaku-title">弹幕</h2>
+      <div className="settings-card settings-card--danmaku">
+        <div
+          className="settings-dm-preview"
+          style={
+            {
+              '--dm-op': String(appearance.opacity / 100),
+              '--dm-size': `${previewFontPx}px`,
+            } as CSSProperties
+          }
+          aria-hidden="true"
+        >
+          <div className="settings-dm-area" style={{ height: `${appearance.area}%` }}>
+            <em>显示范围 {appearance.area}%</em>
+          </div>
+          <div className="settings-dm-layer">
+            {showPreviewTop && (
+              <span
+                className="settings-dm-item is-fixed"
+                style={{ top: 8, color: '#fde24f' }}
+              >
+                打卡 12.21 · 第二季首播
+              </span>
+            )}
+            {previewScrollItems.map((item) => {
+              const top = (appearance.showTop ? previewLineHeightPx : 0) + item.lane * previewLineHeightPx + 8;
+              const delay = -((item.offsetPct / 100) * scrollDurationSec);
+              return (
+                <span
+                  key={`${item.lane}-${item.text}`}
+                  className="settings-dm-item"
+                  style={
+                    {
+                      top,
+                      color: item.color,
+                      '--d': `${scrollDurationSec.toFixed(2)}s`,
+                      '--dl': `${delay.toFixed(2)}s`,
+                    } as CSSProperties
+                  }
+                >
+                  {item.text}
+                </span>
+              );
+            })}
+            {showPreviewBottom && (
+              <span
+                className="settings-dm-item is-fixed"
+                style={{ bottom: 14, top: 'auto', color: '#8ee6ff' }}
+              >
+                这句台词好戳
+              </span>
+            )}
+          </div>
+        </div>
+
+        <SwitchRow
+          label="进入播放时自动开启弹幕"
+          description="开启即同意把片名和集数发送到弹弹play 匹配弹幕；只在本机生效"
+          checked={autoEnable}
+          onToggle={handleToggleAutoEnable}
+        />
+
         <div className="settings-row">
           <span className="settings-row-label">显示范围</span>
           <SegmentedControl
@@ -316,15 +432,6 @@ function DanmakuAppearanceSection() {
             options={areaOptions}
             value={appearance.area}
             onChange={(area) => updateAppearance({ area })}
-          />
-        </div>
-        <div className="settings-row">
-          <span className="settings-row-label">滚动速度</span>
-          <SegmentedControl
-            label="滚动速度"
-            options={speedOptions}
-            value={appearance.speed}
-            onChange={(speed) => updateAppearance({ speed })}
           />
         </div>
         <div className="settings-row">
@@ -354,50 +461,55 @@ function DanmakuAppearanceSection() {
             onChange={(density) => updateAppearance({ density })}
           />
         </div>
-        <SwitchRow
-          label="滚动弹幕"
-          checked={appearance.showScrolling}
-          onToggle={(showScrolling) => updateAppearance({ showScrolling })}
-        />
-        <SwitchRow
-          label="顶部弹幕"
-          checked={appearance.showTop}
-          onToggle={(showTop) => updateAppearance({ showTop })}
-        />
-        <SwitchRow
-          label="底部弹幕"
-          checked={appearance.showBottom}
-          onToggle={(showBottom) => updateAppearance({ showBottom })}
-        />
+        <div className="settings-row">
+          <span className="settings-row-label">滚动速度</span>
+          <SegmentedControl
+            label="滚动速度"
+            options={speedOptions}
+            value={appearance.speed}
+            onChange={(speed) => updateAppearance({ speed })}
+          />
+        </div>
+        <div className="settings-row">
+          <span className="settings-row-label">弹幕类型</span>
+          <div className="settings-segments" role="group" aria-label="弹幕类型">
+            <button
+              type="button"
+              className={appearance.showScrolling ? 'is-active' : undefined}
+              aria-pressed={appearance.showScrolling}
+              onClick={() => updateAppearance({ showScrolling: !appearance.showScrolling })}
+            >
+              滚动
+            </button>
+            <button
+              type="button"
+              className={appearance.showTop ? 'is-active' : undefined}
+              aria-pressed={appearance.showTop}
+              onClick={() => updateAppearance({ showTop: !appearance.showTop })}
+            >
+              顶部
+            </button>
+            <button
+              type="button"
+              className={appearance.showBottom ? 'is-active' : undefined}
+              aria-pressed={appearance.showBottom}
+              onClick={() => updateAppearance({ showBottom: !appearance.showBottom })}
+            >
+              底部
+            </button>
+          </div>
+        </div>
         <div className="settings-row settings-keywords-row">
           <label className="settings-row-label" htmlFor="settings-danmaku-keywords">
-            <span>关键词屏蔽</span>
-            <span className="settings-row-description">每行一个屏蔽词，仅作用于本地显示</span>
+            <span>屏蔽词</span>
+            <span className="settings-row-description">只影响本机显示；回车添加</span>
           </label>
           <div className="settings-keywords-editor">
-            <textarea
-              id="settings-danmaku-keywords"
-              rows={3}
-              maxLength={DANMAKU_KEYWORD_LIMIT}
-              placeholder="每行输入一个屏蔽词"
-              value={keywordDraft}
-              onChange={(event) => handleKeywordsChange(event.currentTarget.value)}
-              onBlur={handleKeywordsBlur}
+            <DanmakuKeywordTags
+              inputId="settings-danmaku-keywords"
+              value={appearance.blockedKeywords}
+              onChange={(blockedKeywords) => updateAppearance({ blockedKeywords })}
             />
-            <div className="settings-keywords-meta">
-              <span className="settings-keywords-status" role="status">
-                {keywordSaved ? '已保存' : ''}
-              </span>
-              {keywordDraft.length > 0 && (
-                <button
-                  type="button"
-                  className="settings-text-btn"
-                  onClick={handleClearKeywords}
-                >
-                  清空
-                </button>
-              )}
-            </div>
           </div>
         </div>
       </div>
@@ -411,6 +523,12 @@ function InterfaceSettingsSection() {
   const source = backgroundSource.useValue();
   const priority = stagePreviewPriority.useValue().split(',') as StagePreviewKind[];
   const [priorityStatus, setPriorityStatus] = useState('');
+  const [ambientEnabled, setAmbientEnabled] = useState<boolean>(() => loadAmbientLightEnabled());
+
+  function handleToggleAmbient(next: boolean) {
+    setAmbientEnabled(next);
+    saveAmbientLightEnabled(next);
+  }
 
   function moveSource(index: number, step: number) {
     const next = index + step;
@@ -435,6 +553,12 @@ function InterfaceSettingsSection() {
           label="动态背景"
           checked={motionEnabled}
           onToggle={(next) => setBackgroundMotion(next)}
+        />
+        <SwitchRow
+          label="播放器环境光"
+          description="用画面的颜色填充黑边，画面以外不再是纯黑"
+          checked={ambientEnabled}
+          onToggle={handleToggleAmbient}
         />
         <div className="settings-row settings-stage-priority">
           <span className="settings-row-label" id="settings-stage-priority-title">
@@ -743,13 +867,16 @@ export function SettingsPage({
   const platformLabel = PLATFORM_LABELS[platform];
   const serverMeta = host ? `${host} · ${platformLabel}` : platformLabel;
 
+  const displayAudioLang = normalizeDisplayLanguageCode(prefs.preferred_audio_lang);
+  const displaySubLang = normalizeDisplayLanguageCode(prefs.preferred_sub_lang);
+
   const audioOptions = useMemo(
-    () => withCustomLanguageOption(AUDIO_BASE_OPTIONS, prefs.preferred_audio_lang),
-    [prefs.preferred_audio_lang],
+    () => withCustomLanguageOption(AUDIO_BASE_OPTIONS, displayAudioLang),
+    [displayAudioLang],
   );
   const subtitleOptions = useMemo(
-    () => withCustomLanguageOption(SUBTITLE_BASE_OPTIONS, prefs.preferred_sub_lang),
-    [prefs.preferred_sub_lang],
+    () => withCustomLanguageOption(SUBTITLE_BASE_OPTIONS, displaySubLang),
+    [displaySubLang],
   );
 
   const parallelOptions = useMemo<readonly SegmentOption<number>[]>(() => {
@@ -840,7 +967,7 @@ export function SettingsPage({
               <SegmentedControl
                 label="默认音轨"
                 options={audioOptions}
-                value={prefs.preferred_audio_lang}
+                value={displayAudioLang}
                 onChange={(preferred_audio_lang) => updatePrefs({ preferred_audio_lang })}
               />
             </div>
@@ -849,7 +976,7 @@ export function SettingsPage({
               <SegmentedControl
                 label="默认字幕"
                 options={subtitleOptions}
-                value={prefs.preferred_sub_lang}
+                value={displaySubLang}
                 onChange={(preferred_sub_lang) => updatePrefs({ preferred_sub_lang })}
               />
             </div>
@@ -1044,8 +1171,7 @@ export function SettingsPage({
                               ? 'Emby 客户端'
                               : device.protocol}
                         </span>
-                        {device.device_id && <span>设备 {device.device_id.slice(0, 16)}</span>}
-                        <span>最近活跃：{formatSessionTime(device.last_seen_at)}</span>
+                        <span>最近活跃 {formatRelativeSessionTime(device.last_seen_at)}</span>
                       </div>
                     </div>
                     {!device.is_current && (
