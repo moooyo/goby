@@ -4,6 +4,7 @@ import { DanmakuLayout } from '../../lib/danmaku/layout.ts';
 import type { DanmakuComment } from '../../lib/danmaku/source.ts';
 import type { VideoFitMode } from '../../lib/videoFit.ts';
 import { usePlayerController } from './playerContext.tsx';
+import type { PlayerLayoutMode } from './types.ts';
 
 interface RenderedVideoRect {
   left: number;
@@ -13,7 +14,10 @@ interface RenderedVideoRect {
   hasVideoDims: boolean;
 }
 
-function computeRenderedVideoRect(video: HTMLVideoElement, fit: VideoFitMode): RenderedVideoRect | null {
+function computeRenderedVideoRect(
+  video: HTMLVideoElement,
+  fit: VideoFitMode,
+): RenderedVideoRect | null {
   const boxW = video.clientWidth;
   const boxH = video.clientHeight;
   if (boxW < 16 || boxH < 16) return null;
@@ -49,21 +53,102 @@ function computeRenderedVideoRect(video: HTMLVideoElement, fit: VideoFitMode): R
   };
 }
 
+function computeBottomBaseline(
+  canvas: HTMLCanvasElement,
+  canvasHeight: number,
+  lineHeight: number,
+  layoutMode: PlayerLayoutMode,
+  isChromeHidden: boolean,
+  subBottomOffset: number,
+  subFontScale: number,
+): number {
+  if (layoutMode === 'portrait') {
+    // In portrait mode, subtitles live below the video frame; keep bottom danmaku inside the picture.
+    return Math.max(lineHeight, canvasHeight - 4);
+  }
+  const viewport = canvas.closest('.player-viewport');
+  const canvasRect = canvas.getBoundingClientRect();
+  if (viewport && canvasRect.height > 0) {
+    const subEl = viewport.querySelector<HTMLElement>('.player-primary-sub');
+    if (subEl) {
+      const subRect = subEl.getBoundingClientRect();
+      if (subRect.height > 0) {
+        return Math.max(lineHeight, Math.min(canvasHeight - 4, Math.round(subRect.top - canvasRect.top - 10)));
+      }
+    }
+    const viewportRect = viewport.getBoundingClientRect();
+    const baseSubBottom =
+      layoutMode === 'landscape'
+        ? (isChromeHidden ? 30 : 128)
+        : (isChromeHidden ? 66 : 196);
+    const userDeltaPx = ((subBottomOffset - 4) / 100) * viewportRect.height;
+    const subFontPx = Math.max(18, Math.min(36, viewportRect.width * 0.024)) * subFontScale;
+    const estSubTopInViewport = viewportRect.bottom - (baseSubBottom + userDeltaPx) - subFontPx * 1.8 - 10;
+    return Math.max(
+      lineHeight,
+      Math.min(canvasHeight - 4, Math.round(estSubTopInViewport - canvasRect.top)),
+    );
+  }
+  return Math.max(lineHeight, canvasHeight - 4);
+}
+
 export const DanmakuOverlay = memo(function DanmakuOverlay({
   comments,
   videoRef,
   videoFit = 'contain',
+  layoutMode = 'desktop',
+  isChromeHidden = false,
+  subBottomOffset = 4,
+  subFontScale = 1,
   offsetSec,
-  appearance: { area, speed, opacity, fontSize: fontScale, density, showScrolling, showTop, showBottom, blockedKeywords },
+  appearance: {
+    area,
+    speed,
+    opacity,
+    fontSize: fontScale,
+    density,
+    showScrolling,
+    showTop,
+    showBottom,
+    blockedKeywords,
+  },
 }: {
   comments: readonly DanmakuComment[];
   videoRef: RefObject<HTMLVideoElement | null>;
   videoFit?: VideoFitMode;
+  layoutMode?: PlayerLayoutMode;
+  isChromeHidden?: boolean;
+  subBottomOffset?: number;
+  subFontScale?: number;
   offsetSec: number;
   appearance: DanmakuAppearance;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const layoutRef = useRef<DanmakuLayout | undefined>(undefined);
+  const metricsRef = useRef<{ height: number; lineHeight: number }>({ height: 0, lineHeight: 24 });
+  const baselineParamsRef = useRef({ layoutMode, isChromeHidden, subBottomOffset, subFontScale });
+  baselineParamsRef.current = { layoutMode, isChromeHidden, subBottomOffset, subFontScale };
+  const redrawRef = useRef<() => void>(() => undefined);
   const controller = usePlayerController();
+
+  // Update bottom fixed baseline in place whenever subtitle position changes, avoiding layout rebuild flicker.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const layout = layoutRef.current;
+    if (!canvas || !layout || metricsRef.current.height <= 0) return;
+    const nextBaseline = computeBottomBaseline(
+      canvas,
+      metricsRef.current.height,
+      metricsRef.current.lineHeight,
+      layoutMode,
+      isChromeHidden,
+      subBottomOffset,
+      subFontScale,
+    );
+    layout.setBottomBaseline(nextBaseline);
+    redrawRef.current();
+  }, [layoutMode, isChromeHidden, subBottomOffset, subFontScale]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     const element = videoRef.current;
@@ -77,22 +162,14 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     let width = 0;
     let height = 0;
     let wasDrawn = false;
-    let layout: DanmakuLayout | undefined;
     const measure = (text: string) => ctx.measureText(text).width;
     const currentTime = () => controller.toPresentationMs(video.currentTime) / 1000 - offsetSec;
     const schedule = () => {
       if (!animation) animation = requestAnimationFrame(draw);
     };
-    function draw() {
-      animation = 0;
-      if (!layout || video.seeking || video.readyState === 0) return;
-      const time = currentTime();
-      if (lastTime === undefined || time < lastTime || time - lastTime > 1) layout.seek(time);
-      if (time === lastTime) {
-        if (wasDrawn && !video.paused && !video.ended) schedule();
-        return;
-      }
-      lastTime = time;
+    const renderAt = (time: number) => {
+      const layout = layoutRef.current;
+      if (!layout) return;
       const frame = layout.frame(time, measure);
       if (wasDrawn) ctx.clearRect(0, 0, width, height);
       wasDrawn = frame.length > 0;
@@ -101,6 +178,24 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         ctx.strokeText(comment.text, x, y, textWidth);
         ctx.fillText(comment.text, x, y, textWidth);
       }
+    };
+    redrawRef.current = () => {
+      if (lastTime !== undefined && layoutRef.current && video.readyState > 0) {
+        renderAt(lastTime);
+      }
+    };
+    function draw() {
+      animation = 0;
+      const layout = layoutRef.current;
+      if (!layout || video.seeking || video.readyState === 0) return;
+      const time = currentTime();
+      if (lastTime === undefined || time < lastTime || time - lastTime > 1) layout.seek(time);
+      if (time === lastTime) {
+        if (wasDrawn && !video.paused && !video.ended) schedule();
+        return;
+      }
+      lastTime = time;
+      renderAt(time);
       if (wasDrawn && !video.paused && !video.ended) schedule();
     }
     function reset() {
@@ -115,39 +210,59 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         canvas.style.left = `${rect.left}px`;
         canvas.style.top = `${rect.top}px`;
         canvas.style.width = `${rect.width}px`;
-        canvas.style.height = `${Math.max(16, Math.round((rect.height * area) / 100))}px`;
+        canvas.style.height = `${rect.height}px`;
       } else {
         canvas.style.left = '';
         canvas.style.top = '';
         canvas.style.width = '';
-        canvas.style.height = `${area}%`;
+        canvas.style.height = '100%';
       }
 
       width = canvas.clientWidth;
       height = canvas.clientHeight;
       if (width < 16 || height < 16) {
-        layout = undefined;
+        layoutRef.current = undefined;
+        metricsRef.current = { height: 0, lineHeight: 24 };
         reset();
         return;
       }
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
-      const fontSize = Math.round(Math.max(16, Math.min(26, width / 48)) * fontScale);
+      const fontSize = Math.round(Math.max(15, Math.min(28, height * 0.032)) * fontScale);
+      const lineHeight = Math.round(fontSize * 1.45);
       const sansVar = getComputedStyle(canvas).getPropertyValue('--sans').trim();
       const fontFamily = sansVar || "'Noto Sans SC', system-ui, sans-serif";
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.font = `600 ${fontSize}px ${fontFamily}`;
       ctx.textBaseline = 'middle';
-      ctx.lineWidth = Math.max(2, Math.round(fontSize * 0.12));
+      ctx.lineWidth = 1.25;
       ctx.lineJoin = 'round';
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.78)';
-      ctx.shadowBlur = 4;
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.92)';
+      ctx.shadowBlur = 3;
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = 1;
-      layout = new DanmakuLayout(comments, width, height, fontSize + 6, {
-        speed, density, showScrolling, showTop, showBottom, blockedKeywords,
+      const bp = baselineParamsRef.current;
+      const bottomBaseline = computeBottomBaseline(
+        canvas,
+        height,
+        lineHeight,
+        bp.layoutMode,
+        bp.isChromeHidden,
+        bp.subBottomOffset,
+        bp.subFontScale,
+      );
+      metricsRef.current = { height, lineHeight };
+      layoutRef.current = new DanmakuLayout(comments, width, height, lineHeight, {
+        speed,
+        density,
+        showScrolling,
+        showTop,
+        showBottom,
+        blockedKeywords,
+        scrollAreaHeight: Math.round((height * area) / 100),
+        bottomBaseline,
       });
       reset();
     };
@@ -169,15 +284,30 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       for (const event of metaEvents) video.removeEventListener(event, resize);
       for (const event of ticks) video.removeEventListener(event, schedule);
       cancelAnimationFrame(animation);
+      layoutRef.current = undefined;
       ctx.clearRect(0, 0, width, height);
     };
-  }, [area, blockedKeywords, comments, controller, density, fontScale, offsetSec, showBottom, showScrolling, showTop, speed, videoFit, videoRef]);
+  }, [
+    area,
+    blockedKeywords,
+    comments,
+    controller,
+    density,
+    fontScale,
+    offsetSec,
+    showBottom,
+    showScrolling,
+    showTop,
+    speed,
+    videoFit,
+    videoRef,
+  ]);
 
   return (
     <canvas
       ref={canvasRef}
       className="player-danmaku-canvas"
-      style={{ height: `${area}%`, opacity: opacity / 100 }}
+      style={{ opacity: opacity / 100 }}
       aria-hidden="true"
     />
   );

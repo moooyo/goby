@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DEFAULT_DANMAKU_APPEARANCE, loadDanmakuAppearance, saveDanmakuAppearance } from './appearance.ts';
+import {
+  DEFAULT_DANMAKU_APPEARANCE,
+  loadDanmakuAppearance,
+  loadDanmakuAutoEnable,
+  saveDanmakuAppearance,
+  saveDanmakuAutoEnable,
+} from './appearance.ts';
 
 test('remembers only appearance settings and ignores invalid stored options', () => {
   let value: string | null = null;
@@ -22,4 +28,20 @@ test('remembers only appearance settings and ignores invalid stored options', ()
   assert.deepEqual(loadDanmakuAppearance(storage), { ...DEFAULT_DANMAKU_APPEARANCE, area: 30, speed: 1.5, opacity: 60 });
   value = '{invalid';
   assert.deepEqual(loadDanmakuAppearance(storage), DEFAULT_DANMAKU_APPEARANCE);
+});
+
+test('danmaku auto-enable defaults to false and is stored under its own key', () => {
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, next: string) => { map.set(key, next); },
+  };
+  assert.equal(loadDanmakuAutoEnable(storage), false);
+  saveDanmakuAppearance(DEFAULT_DANMAKU_APPEARANCE, storage);
+  assert.equal(loadDanmakuAutoEnable(storage), false);
+  saveDanmakuAutoEnable(true, storage);
+  assert.equal(loadDanmakuAutoEnable(storage), true);
+  assert.equal(map.size, 2);
+  saveDanmakuAutoEnable(false, storage);
+  assert.equal(loadDanmakuAutoEnable(storage), false);
 });

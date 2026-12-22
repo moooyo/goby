@@ -57,6 +57,7 @@ import { useSubtitleRenderer } from './player/useSubtitleRenderer.ts';
 import { useUpNextAndMarkers } from './player/useUpNextAndMarkers.ts';
 import {
   loadDanmakuAppearance,
+  loadDanmakuAutoEnable,
   saveDanmakuAppearance,
   type DanmakuAppearance,
 } from '../lib/danmaku/appearance.ts';
@@ -345,7 +346,8 @@ function PlayerPageBody({
   const [panelAnchor, setPanelAnchor] = useState<PanelAnchor | null>(null);
   const [resumedFromMs, setResumedFromMs] = useState(0);
   const [resumeDismissed, setResumeDismissed] = useState(false);
-  const [danmakuOptedIn, setDanmakuOptedIn] = useState(false);
+  const [danmakuAutoEnable] = useState(loadDanmakuAutoEnable);
+  const [danmakuOptedIn, setDanmakuOptedIn] = useState(danmakuAutoEnable);
   const [danmakuOffsetSec, setDanmakuOffsetSec] = useState(0);
   const [danmakuAppearance, setDanmakuAppearance] = useState(loadDanmakuAppearance);
   const handleDanmakuAppearance = useCallback((appearance: DanmakuAppearance) => {
@@ -517,7 +519,7 @@ function PlayerPageBody({
           episodeNumber: danmakuEpisode.item_num,
         }
       : null;
-  const danmaku = useDanmaku(danmakuTarget);
+  const danmaku = useDanmaku(danmakuTarget, danmakuAutoEnable);
   const canUseDanmaku = Boolean(session && (danmakuMovie || seriesId));
 
   const { vttBlobUrl, primaryVttLines, setVideoFit: setSubtitleVideoFit } = useSubtitleRenderer({
@@ -1235,6 +1237,10 @@ function PlayerPageBody({
                   comments={danmaku.comments}
                   videoRef={videoRef}
                   videoFit={videoFit}
+                  layoutMode={layoutMode}
+                  isChromeHidden={isChromeHidden}
+                  subBottomOffset={subBottomOffset}
+                  subFontScale={subFontScale}
                   offsetSec={danmakuOffsetSec}
                   appearance={danmakuAppearance}
                 />
@@ -1315,6 +1321,18 @@ function PlayerPageBody({
                 <DanmakuTrigger
                   enabled={danmaku.enabled}
                   open={activePanel === 'danmaku'}
+                  busy={
+                    danmaku.enabled &&
+                    ((!danmakuTarget && !(resolvedSeries && !resolvedSeries.title)) ||
+                      danmaku.status === 'searching' ||
+                      danmaku.status === 'loading')
+                  }
+                  needsAttention={
+                    danmaku.enabled &&
+                    (Boolean(resolvedSeries && !resolvedSeries.title) ||
+                      danmaku.status === 'matching' ||
+                      danmaku.status === 'error')
+                  }
                   onToggle={handleToggleDanmakuPanel}
                 />
               ) : undefined

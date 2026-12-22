@@ -74,3 +74,27 @@ test('blocked words match literal substrings without reserving display lanes', (
   const layout = new DanmakuLayout(comments, 350, 60, 20, { blockedKeywords: ' Spoiler \n\na.*b\nSPOILER' });
   assert.deepEqual(layout.frame(2, widthOf).map((mark) => mark.comment.text), ['keep top', 'keep bottom', 'keep ab']);
 });
+
+test('bottom fixed comments stay on the subtitle baseline even when scroll area is 30%', () => {
+  const comments = [
+    comment(1, 'top', 'top line'),
+    comment(1, 'scroll', 'scroll line'),
+    comment(1, 'bottom', 'bottom line'),
+  ];
+  const layout = new DanmakuLayout(comments, 1440, 810, 38, {
+    scrollAreaHeight: Math.round(810 * 0.3),
+    bottomBaseline: 640,
+  });
+  const firstFrame = layout.frame(1.5, widthOf);
+  const byMode = new Map(firstFrame.map((entry) => [entry.comment.mode, entry]));
+  assert.equal(byMode.get('top')?.y, 19);
+  assert.ok((byMode.get('scroll')?.y ?? 0) < 810 * 0.3);
+  assert.equal(byMode.get('bottom')?.y, 640 - 19);
+
+  // Updating baseline shifts bottom fixed comment in place without clearing active scrolling comments.
+  layout.setBottomBaseline(720);
+  const shiftedFrame = layout.frame(1.6, widthOf);
+  const shiftedByMode = new Map(shiftedFrame.map((entry) => [entry.comment.mode, entry]));
+  assert.equal(shiftedByMode.get('scroll')?.comment.text, 'scroll line');
+  assert.equal(shiftedByMode.get('bottom')?.y, 720 - 19);
+});

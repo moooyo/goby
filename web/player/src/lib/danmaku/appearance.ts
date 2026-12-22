@@ -1,4 +1,5 @@
 const STORAGE_KEY = 'goby.player.danmaku.appearance.v1';
+const AUTO_ENABLE_STORAGE_KEY = 'goby.player.danmaku.autoEnable.v1';
 
 export const DANMAKU_AREAS = [30, 55, 80] as const;
 export const DANMAKU_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
@@ -56,12 +57,32 @@ export function loadDanmakuAppearance(storage?: Storage): DanmakuAppearance {
 
 export function saveDanmakuAppearance(appearance: DanmakuAppearance, storage?: Storage): void {
   try {
-    // Display and filter preferences are local. Provider consent is page-scoped.
+    // Display and filter preferences are local. Auto-enable consent is stored separately.
     const { area, speed, opacity, fontSize, density, showScrolling, showTop, showBottom, blockedKeywords } = appearance;
     (storage ?? globalThis.localStorage)?.setItem(STORAGE_KEY, JSON.stringify({
       area, speed, opacity, fontSize, density, showScrolling, showTop, showBottom, blockedKeywords,
     }));
   } catch {
     // The current player still uses the setting when local storage is unavailable.
+  }
+}
+
+/**
+ * Local-only opt-in for automatically enabling danmaku on entering playback.
+ * Defaults to false so titles are never disclosed without explicit local consent.
+ */
+export function loadDanmakuAutoEnable(storage?: Storage): boolean {
+  try {
+    return (storage ?? globalThis.localStorage)?.getItem(AUTO_ENABLE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveDanmakuAutoEnable(enabled: boolean, storage?: Storage): void {
+  try {
+    (storage ?? globalThis.localStorage)?.setItem(AUTO_ENABLE_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage write errors in restricted browsing contexts.
   }
 }

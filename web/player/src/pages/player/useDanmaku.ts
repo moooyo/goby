@@ -51,9 +51,12 @@ function pendingState(request: Request): DanmakuState {
     : { ...IDLE, status: 'loading', candidates: request.candidates, selected: request.selected };
 }
 
-export function useDanmaku(target: DanmakuTarget | null): DanmakuStateAndActions {
-  // In-player opt-in only: a new player must never disclose its title automatically.
-  const [enabled, setEnabled] = useState(false);
+export function useDanmaku(
+  target: DanmakuTarget | null,
+  autoEnable = false,
+): DanmakuStateAndActions {
+  // Default off unless the user explicitly enabled local auto-enable consent in Settings.
+  const [enabled, setEnabled] = useState(autoEnable);
   const [command, setCommand] = useState<ScopedRequest | null>(null);
   const [snapshot, setSnapshot] = useState<(ScopedRequest & { readonly state: DanmakuState }) | null>(null);
   const kind = target?.kind;
