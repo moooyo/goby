@@ -687,6 +687,29 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
             <button
               type="button"
               role="switch"
+              aria-checked={ui.ambientLightEnabled}
+              className="player-pop-row"
+              data-testid="more-ambient-light-switch"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                ui.onToggleAmbientLight();
+              }}
+            >
+              <span>
+                环境光
+                <span className="player-pop-row-sub">用画面颜色填充黑边</span>
+              </span>
+              <span
+                className={`player-mini-sw ${ui.ambientLightEnabled ? 'on' : ''}`}
+                aria-hidden="true"
+              >
+                <i />
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="switch"
               aria-checked={ui.nightAudioActive}
               className="player-pop-row"
               onClick={(e) => {

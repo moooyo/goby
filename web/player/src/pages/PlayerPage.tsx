@@ -56,14 +56,20 @@ import { useSubtitlePrefs } from './player/useSubtitlePrefs.ts';
 import { useSubtitleRenderer } from './player/useSubtitleRenderer.ts';
 import { useUpNextAndMarkers } from './player/useUpNextAndMarkers.ts';
 import {
+  loadAmbientLightEnabled,
+  saveAmbientLightEnabled,
+} from '../lib/ambientLight.ts';
+import {
   loadDanmakuAppearance,
   loadDanmakuAutoEnable,
   saveDanmakuAppearance,
   type DanmakuAppearance,
 } from '../lib/danmaku/appearance.ts';
 import type { DanmakuTarget } from '../lib/danmaku/source.ts';
+import { AmbientLight } from './player/AmbientLight.tsx';
 import { DanmakuPanel, DanmakuTrigger } from './player/DanmakuControls.tsx';
 import { DanmakuOverlay } from './player/DanmakuOverlay.tsx';
+import { PauseInfo } from './player/PauseInfo.tsx';
 import { PlayerControlsBar } from './player/PlayerControlsBar.tsx';
 import { useDanmaku } from './player/useDanmaku.ts';
 import { PlayerEpisodeDrawer } from './player/PlayerEpisodeDrawer.tsx';
@@ -350,6 +356,16 @@ function PlayerPageBody({
   const [danmakuOptedIn, setDanmakuOptedIn] = useState(danmakuAutoEnable);
   const [danmakuOffsetSec, setDanmakuOffsetSec] = useState(0);
   const [danmakuAppearance, setDanmakuAppearance] = useState(loadDanmakuAppearance);
+  const [ambientLightEnabled, setAmbientLightEnabled] = useState(loadAmbientLightEnabled);
+  const [pauseInfoVisible, setPauseInfoVisible] = useState(false);
+  const [pauseInfoPosMs, setPauseInfoPosMs] = useState(0);
+  const handleToggleAmbientLight = useCallback(() => {
+    setAmbientLightEnabled((prev) => {
+      const next = !prev;
+      saveAmbientLightEnabled(next);
+      return next;
+    });
+  }, []);
   const handleDanmakuAppearance = useCallback((appearance: DanmakuAppearance) => {
     setDanmakuAppearance(appearance);
     saveDanmakuAppearance(appearance);
@@ -411,6 +427,7 @@ function PlayerPageBody({
     session,
     phase,
     loading,
+    buffering,
     error,
     previousEpisode,
     nextEpisode,
@@ -429,6 +446,7 @@ function PlayerPageBody({
       session: s.session,
       phase: s.phase,
       loading: s.loading,
+      buffering: s.buffering,
       error: s.error,
       previousEpisode: s.previousEpisode,
       nextEpisode: s.nextEpisode,
@@ -611,6 +629,52 @@ function PlayerPageBody({
   const { hudFeedback, flashHud, isChromeHidden, wakeChrome, toggleChromeIdleOnTap } =
     usePlayerChrome(canAutoHide, allowManualHide);
   flashHudRef.current = flashHud;
+
+  // Separate 4-second pause-info inactivity timer (leaves 3s playback auto-hide untouched).
+  const canShowPauseInfo =
+    phase === 'ready' &&
+    paused &&
+    !loading &&
+    !buffering &&
+    !error &&
+    !ended &&
+    !autoplayBlocked &&
+    activePanel === null &&
+    !showEpisodes &&
+    !showShortcuts &&
+    !upNextVisible &&
+    !isScrubbing;
+
+  useEffect(() => {
+    if (!canShowPauseInfo) {
+      setPauseInfoVisible(false);
+      return undefined;
+    }
+    let timer = 0;
+    const arm = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        setPauseInfoPosMs(playbackClock.getPositionMs());
+        setPauseInfoVisible(true);
+      }, 4_000);
+    };
+    const onActivity = () => {
+      setPauseInfoVisible(false);
+      arm();
+    };
+    arm();
+    window.addEventListener('pointermove', onActivity, { passive: true });
+    window.addEventListener('pointerdown', onActivity, { passive: true });
+    window.addEventListener('keydown', onActivity);
+    window.addEventListener('touchstart', onActivity, { passive: true });
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('pointermove', onActivity);
+      window.removeEventListener('pointerdown', onActivity);
+      window.removeEventListener('keydown', onActivity);
+      window.removeEventListener('touchstart', onActivity);
+    };
+  }, [canShowPauseInfo, playbackClock]);
 
   const hasCustomSubtitleOverlay = Boolean(
     secondarySubIdx >= 0 ||
@@ -984,6 +1048,7 @@ function PlayerPageBody({
       effectiveDurationMs,
       chapters,
       nightAudioActive,
+      ambientLightEnabled,
       videoFit,
       videoFitLabel,
       hasEpisodes,
@@ -1041,6 +1106,7 @@ function PlayerPageBody({
       onToggleWatched: handleToggleWatchedClick,
       onToggleFavorite: handleToggleFavoriteClick,
       onToggleNightAudio: toggleNightAudio,
+      onToggleAmbientLight: handleToggleAmbientLight,
       onSetVideoFit: setVideoFitMode,
       onCycleVideoFit: cycleVideoFit,
       onTogglePip: togglePip,
@@ -1062,6 +1128,7 @@ function PlayerPageBody({
       effectiveDurationMs,
       chapters,
       nightAudioActive,
+      ambientLightEnabled,
       videoFit,
       videoFitLabel,
       hasEpisodes,
@@ -1116,6 +1183,7 @@ function PlayerPageBody({
       handleToggleWatchedClick,
       handleToggleFavoriteClick,
       toggleNightAudio,
+      handleToggleAmbientLight,
       setVideoFitMode,
       cycleVideoFit,
       togglePip,
@@ -1154,7 +1222,7 @@ function PlayerPageBody({
     <PlayerUIProvider value={uiContextValue}>
       <PlayerHudProvider value={hudContextValue}>
         <div
-          className={`player-shell player-shell--${layoutMode} ${isChromeHidden ? 'player-shell--idle' : ''} ${paused ? 'player-shell--paused' : ''} ${hideMediaOverlays ? 'player-shell--hide-media-overlays' : ''}`}
+          className={`player-shell player-shell--${layoutMode} ${isChromeHidden ? 'player-shell--idle' : ''} ${paused ? 'player-shell--paused' : ''} ${pauseInfoVisible ? 'player-shell--pause-info' : ''} ${hideMediaOverlays ? 'player-shell--hide-media-overlays' : ''}`}
           data-sub-style={subStyle}
           ref={stageRef}
           style={
@@ -1202,6 +1270,14 @@ function PlayerPageBody({
             }}
           />
           <div className="player-viewport" ref={viewportRef}>
+            <AmbientLight
+              enabled={ambientLightEnabled}
+              videoRef={videoRef}
+              viewportRef={viewportRef}
+              videoFit={videoFit}
+              layoutMode={layoutMode}
+              paused={paused}
+            />
             <div className="player-media-frame">
               <video
                 ref={videoRef}
@@ -1264,6 +1340,16 @@ function PlayerPageBody({
               </div>
             )}
             {!hideMediaOverlays && <SecondarySubtitleOverlay videoRef={videoRef} />}
+
+            <PauseInfo
+              visible={pauseInfoVisible}
+              item={currentItem}
+              seriesTitle={resolvedSeries?.title}
+              positionMs={pauseInfoPosMs}
+              durationMs={durationMs || session?.duration_ms || 0}
+              playbackRate={playbackRate}
+              layoutMode={layoutMode}
+            />
 
             <PlayerOverlays />
 

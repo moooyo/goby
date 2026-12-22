@@ -19,6 +19,7 @@ export interface PlayerUIContextValue {
   readonly effectiveDurationMs: number;
   readonly chapters: readonly PlaybackMarker[];
   readonly nightAudioActive: boolean;
+  readonly ambientLightEnabled: boolean;
   readonly videoFit: VideoFitMode;
   readonly videoFitLabel: string;
   readonly hasEpisodes: boolean;
@@ -82,6 +83,7 @@ export interface PlayerUIContextValue {
   readonly onToggleWatched: () => void;
   readonly onToggleFavorite: () => void;
   readonly onToggleNightAudio: () => void;
+  readonly onToggleAmbientLight: () => void;
   readonly onSetVideoFit: (mode: VideoFitMode) => void;
   readonly onCycleVideoFit: () => void;
   readonly onTogglePip: () => void;

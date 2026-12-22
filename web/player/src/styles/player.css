@@ -80,9 +80,240 @@
 .player-shell--idle .player-viewport::before,
 .player-shell--idle .player-viewport::after,
 .player-shell--idle .player-topbar,
-.player-shell--idle .player-controls {
+.player-shell--idle .player-controls,
+.player-shell--pause-info .player-viewport::before,
+.player-shell--pause-info .player-viewport::after,
+.player-shell--pause-info .player-topbar,
+.player-shell--pause-info .player-controls,
+.player-shell--pause-info .player-big-play,
+.player-shell--pause-info .player-primary-sub,
+.player-shell--pause-info .player-secondary-sub {
   opacity: 0;
   pointer-events: none;
+}
+
+.player-shell--pause-info .player-video {
+  filter: brightness(.8) saturate(.92);
+}
+
+/* Ambient Light (fills letterbox/pillarbox bars behind video) */
+.player-ambient {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity .6s ease;
+}
+
+.player-ambient.is-visible {
+  opacity: 1;
+}
+
+.player-ambient__canvas {
+  position: absolute;
+  inset: -90px;
+  width: calc(100% + 180px);
+  height: calc(100% + 180px);
+  filter: blur(64px) saturate(1.55) brightness(.6);
+  transform: scale(1.12);
+  opacity: 0;
+  transition: opacity .6s ease;
+}
+
+.player-ambient__canvas.is-active {
+  opacity: 1;
+}
+
+.player-ambient__veil {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(120% 90% at 50% 50%, rgb(0 0 0 / 0%) 40%, rgb(0 0 0 / 50%) 100%);
+}
+
+/* Pause Info Overlay (appears after 4s of inactivity while paused) */
+.player-pause-dim {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity .7s ease;
+  background:
+    linear-gradient(
+      90deg,
+      rgb(6 6 7 / 90%) 0%,
+      rgb(6 6 7 / 66%) 32%,
+      rgb(6 6 7 / 20%) 60%,
+      rgb(6 6 7 / 0%) 78%
+    ),
+    linear-gradient(0deg, rgb(6 6 7 / 55%), rgb(6 6 7 / 0%) 42%);
+}
+
+.player-shell--pause-info .player-pause-dim {
+  opacity: 1;
+}
+
+.player-pause-info {
+  position: absolute;
+  z-index: 18;
+  left: clamp(32px, 6.6vw, 96px);
+  top: 50%;
+  width: min(640px, calc(100% - 120px));
+  transform: translateY(calc(-58% + 10px));
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .7s .12s ease, transform .7s .12s ease;
+}
+
+.player-pause-info.is-visible {
+  opacity: 1;
+  transform: translateY(-58%);
+}
+
+.player-pause-info__kicker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: .16em;
+  color: rgb(243 242 240 / 56%);
+}
+
+.player-pause-info__kicker i {
+  display: block;
+  width: 22px;
+  height: 1px;
+  background: rgb(243 242 240 / 40%);
+}
+
+.player-pause-info__show {
+  margin-top: 22px;
+  font-size: 17px;
+  font-weight: 600;
+  color: rgb(243 242 240 / 82%);
+}
+
+.player-pause-info__title {
+  margin: 8px 0 0;
+  font: 900 clamp(34px, 4.4vw, 64px) / 1.06 var(--serif);
+  letter-spacing: .01em;
+  color: #f3f2f0;
+  text-wrap: balance;
+}
+
+.player-pause-info__meta {
+  margin-top: 18px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 15px;
+  color: rgb(243 242 240 / 74%);
+  font-variant-numeric: tabular-nums;
+}
+
+.player-pause-info__meta b {
+  font-weight: 600;
+  color: rgb(243 242 240 / 92%);
+}
+
+.player-pause-info__overview {
+  margin: 18px 0 0;
+  max-width: 560px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  font-size: 16px;
+  line-height: 1.85;
+  color: rgb(243 242 240 / 80%);
+}
+
+.player-pause-info__hint {
+  margin-top: 30px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: rgb(243 242 240 / 48%);
+}
+
+.player-pause-info__hint kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 44px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgb(255 255 255 / 22%);
+  font: 600 11px / 1 var(--sans);
+  color: rgb(243 242 240 / 75%);
+}
+
+.player-pause-info--landscape {
+  left: max(56px, env(safe-area-inset-left));
+  width: min(440px, calc(100% - 96px));
+}
+
+.player-pause-info--landscape .player-pause-info__show {
+  margin-top: 12px;
+  font-size: 14px;
+}
+
+.player-pause-info--landscape .player-pause-info__title {
+  font-size: 36px;
+}
+
+.player-pause-info--landscape .player-pause-info__meta {
+  margin-top: 10px;
+  font-size: 12.5px;
+}
+
+.player-pause-info--landscape .player-pause-info__overview {
+  margin-top: 12px;
+  max-width: 420px;
+  font-size: 13px;
+  line-height: 1.7;
+  -webkit-line-clamp: 2;
+}
+
+.player-shell--portrait .player-pause-dim {
+  background: linear-gradient(0deg, rgb(6 6 7 / 82%), rgb(6 6 7 / 35%) 55%, rgb(6 6 7 / 20%));
+}
+
+.player-pause-info--portrait {
+  left: 22px;
+  right: 22px;
+  top: calc(28.8% + min(56.25vw, 45dvh) + 28px);
+  width: auto;
+  transform: translateY(10px);
+}
+
+.player-pause-info--portrait.is-visible {
+  transform: none;
+}
+
+.player-pause-info--portrait .player-pause-info__show {
+  margin-top: 12px;
+  font-size: 14px;
+}
+
+.player-pause-info--portrait .player-pause-info__title {
+  font-size: 34px;
+}
+
+.player-pause-info--portrait .player-pause-info__meta {
+  margin-top: 10px;
+  font-size: 12.5px;
+}
+
+.player-pause-info--portrait .player-pause-info__overview {
+  margin-top: 12px;
+  font-size: 13.5px;
+  line-height: 1.75;
+  -webkit-line-clamp: 3;
 }
 
 .player-topbar,
@@ -180,6 +411,7 @@
   height: 100%;
   object-fit: contain;
   background: transparent;
+  transition: filter .6s ease;
 }
 
 .player-video--cover {
@@ -933,7 +1165,12 @@
   .player-scrubber__rail,
   .player-progress-thumb,
   .player-volume-slider,
-  .player-big-play {
+  .player-big-play,
+  .player-ambient,
+  .player-ambient__canvas,
+  .player-video,
+  .player-pause-dim,
+  .player-pause-info {
     transition: none;
   }
 }
