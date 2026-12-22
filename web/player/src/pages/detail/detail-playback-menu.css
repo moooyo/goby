@@ -205,9 +205,14 @@
 }
 
 .detail-menu-footer {
-  margin-top: 6px;
-  padding-top: 6px;
+  position: sticky;
+  bottom: -6px;
+  z-index: 2;
+  margin: 6px -6px -6px;
+  padding: 6px;
   border-top: 1px solid rgba(255, 255, 255, .08);
+  background: rgba(26, 26, 29, .98);
+  border-radius: 0 0 17px 17px;
 }
 
 .detail-copy-link {

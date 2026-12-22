@@ -297,14 +297,15 @@
   color: var(--home-amber);
 }
 
-.home-original-title {
+.home-original-title,
+.home-feature-overview {
   margin: 18px 0 0;
   max-width: 620px;
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
-  font-size: 16.5px;
+  font-size: clamp(15px, 1.15vw, 17px);
   line-height: 1.75;
   color: rgba(243, 242, 240, .84);
   overflow-wrap: anywhere;
@@ -880,9 +881,10 @@
     gap: 8px 12px;
   }
 
-  .home-feature-info .home-original-title {
+  .home-feature-info .home-original-title,
+  .home-feature-info .home-feature-overview {
     font-size: 15px;
-    margin-top: 18px;
+    margin-top: 14px;
   }
 
   .home-feature-info .home-actions {
@@ -974,7 +976,8 @@
     padding-block: 3px;
   }
 
-  .home-original-title {
+  .home-original-title,
+  .home-feature-overview {
     display: none;
   }
 

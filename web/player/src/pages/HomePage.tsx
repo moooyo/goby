@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
-import { useQueryCache, type UseQueryResult } from '@goby/shared/queryCache';
+import { useQuery, useQueryCache, type UseQueryResult } from '@goby/shared/queryCache';
 import { EmptyState } from '../components/EmptyState';
 import { Icon } from '../components/Icons';
 import { api, type HomeResponse, type ItemSummary, type LibraryView } from '../lib/api.ts';
@@ -226,6 +226,12 @@ function HomeFeatured({
   const nextId = items[(selectedIndex + 1) % items.length].id;
   const rotating = rotationEnabled && motionAllowed && !hovering && !focusWithin && items.length > 1;
   const favorite = Boolean(selected.user_state?.favorite);
+  const featuredDetail = useQuery(
+    ['item', selected.id] as const,
+    (signal) => api.getItem(selected.id, signal),
+    { staleTimeMs: 30_000 },
+  );
+  const featuredOverview = featuredDetail.data?.overview?.trim() || '';
 
   useEffect(() => {
     if (!rotating) return;
@@ -294,7 +300,10 @@ function HomeFeatured({
         <div className="home-eyebrow"><span className="home-pill">最新入库</span><span>{kindLabels[selected.kind]}</span></div>
         <h1>{selected.title}</h1>
         <HomeMetadata item={selected} mode="featured" />
-        {selected.original_title && selected.original_title !== selected.title && (
+        {featuredOverview && (
+          <p className="home-feature-overview">{featuredOverview}</p>
+        )}
+        {!featuredOverview && selected.original_title && selected.original_title !== selected.title && (
           <p className="home-original-title">{selected.original_title}</p>
         )}
         <div className="home-actions">

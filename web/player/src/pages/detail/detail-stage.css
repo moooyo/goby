@@ -440,6 +440,10 @@
   opacity: 1;
 }
 
+.detail-stage .detail-overview-info:has(.detail-setting.is-open, .list-picker-panel) {
+  z-index: 4;
+}
+
 .app-main--has-music-bar .detail-stage .detail-overview-info {
   bottom: calc(var(--detail-gutter) + 74px);
 }
@@ -1052,6 +1056,7 @@
   padding: 4px var(--detail-gutter) 6px;
   overflow-x: auto;
   scrollbar-width: none;
+  scroll-padding-inline: var(--detail-gutter);
   scroll-snap-type: x proximity;
   overscroll-behavior-x: contain;
 }
@@ -1118,6 +1123,7 @@
   overflow-x: auto;
   scrollbar-width: none;
   overscroll-behavior-x: contain;
+  scroll-padding-inline: var(--detail-gutter);
   scroll-snap-type: x proximity;
 }
 

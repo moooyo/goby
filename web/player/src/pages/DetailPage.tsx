@@ -130,12 +130,15 @@ function ItemDetailPage({
   );
   const allEpisodes = childrenQuery.data?.episodes ?? [];
   const seasons = availableSeasons(childrenQuery.data?.seasons ?? [], allEpisodes);
-  const requestedSeasonId = chosenSeasonId ?? initialSeasonId;
-  const selectedSeasonId = seasons.find((season) => season.id === requestedSeasonId)?.id ?? seasons[0]?.id ?? null;
-  const episodes = selectedSeasonId === null ? allEpisodes : allEpisodes.filter((ep) => ep.parent_id === selectedSeasonId);
-  const nextEpisode = episodes.find((ep) => !ep.user_state.watched) ?? episodes[0];
   const overviewEpisode = allEpisodes.find((episode) => !episode.user_state.watched && episode.user_state.position_ms > 0)
     ?? allEpisodes.find((episode) => !episode.user_state.watched) ?? allEpisodes[0];
+  const requestedSeasonId = chosenSeasonId ?? initialSeasonId ?? overviewEpisode?.parent_id ?? null;
+  const selectedSeasonId = seasons.find((season) => season.id === requestedSeasonId)?.id ?? seasons[0]?.id ?? null;
+  const episodes = selectedSeasonId === null ? allEpisodes : allEpisodes.filter((ep) => ep.parent_id === selectedSeasonId);
+  const nextEpisode = (overviewEpisode && episodes.some((ep) => ep.id === overviewEpisode.id) ? overviewEpisode : undefined)
+    ?? episodes.find((ep) => !ep.user_state.watched && ep.user_state.position_ms > 0)
+    ?? episodes.find((ep) => !ep.user_state.watched)
+    ?? episodes[0];
   const tracks = childrenQuery.data?.tracks ?? [];
 
   function patchCachedDetail(updater: (prev: ItemDetail) => ItemDetail) {
@@ -528,7 +531,7 @@ function DetailDesktopStage({
     const play = root.querySelector<HTMLElement>('.central-play');
     if (!play) return;
     const target = event.target instanceof Element ? event.target : null;
-    if (target?.closest('.detail-episode-strip,.detail-playback-menu,.detail-page-rail')) {
+    if (target?.closest('.detail-episode-strip,.detail-playback-menu,.detail-page-rail,.detail-setting.is-open,.list-picker-panel') || root.querySelector('.detail-setting.is-open, .list-picker-panel')) {
       resetPlayProximity(root);
       return;
     }
