@@ -288,6 +288,29 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
               </button>
             )}
 
+            {ui.secondarySubCandidates.length > 0 && (
+              <button
+                type="button"
+                className="player-pop-row is-btn"
+                data-testid="open-dual-subtitle-btn"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  ui.onSetActivePanel('subtitle-tune');
+                }}
+              >
+                <span>双语副字幕</span>
+                <span className="player-pop-val">
+                  {secondarySubIdx >= 0
+                    ? formatSubtitleOptionParts(
+                        ui.secondarySubCandidates.find((t) => t.index === secondarySubIdx) ??
+                          ui.secondarySubCandidates[0]!,
+                      ).title
+                    : '关闭'}{' '}
+                  ›
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               className="player-pop-row is-btn"

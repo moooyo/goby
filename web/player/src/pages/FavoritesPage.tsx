@@ -102,6 +102,49 @@ export function FavoritesPage({
   const collections = collectionsQuery.data?.collections ?? [];
   const collectionsCount = collectionsQuery.data ? collections.length : undefined;
 
+  // Lazily hydrate up to 4 poster URLs per multi-item collection (capped at 4 concurrent requests).
+  const [collectionCovers, setCollectionCovers] = useState<Record<number, string[]>>({});
+  const multiItemIdsKey = isLists
+    ? collections
+        .filter((col) => col.item_count >= 2)
+        .map((col) => `${col.id}:${col.item_count}`)
+        .join(',')
+    : '';
+
+  useEffect(() => {
+    if (!isLists || !multiItemIdsKey) return;
+    const targets = collections.filter((col) => col.item_count >= 2);
+    if (!targets.length) return;
+    const controller = new AbortController();
+    let cursor = 0;
+
+    async function worker() {
+      while (!controller.signal.aborted) {
+        const idx = cursor++;
+        if (idx >= targets.length) break;
+        const col = targets[idx]!;
+        try {
+          const detail = await api.getCollection(col.id, controller.signal);
+          if (controller.signal.aborted) return;
+          const urls = (detail.entries ?? [])
+            .map((entry) => entry.item?.poster_url || entry.item?.backdrop_url || '')
+            .filter(Boolean)
+            .slice(0, 4)
+            .map((raw) => api.resolveMediaUrl(raw));
+          if (urls.length > 0) {
+            setCollectionCovers((prev) => ({ ...prev, [col.id]: urls }));
+          }
+        } catch {
+          // Ignore individual cover fetch failures; single poster_url fallback stays visible.
+        }
+      }
+    }
+
+    const concurrency = Math.min(4, targets.length);
+    void Promise.all(Array.from({ length: concurrency }, () => worker()));
+    return () => controller.abort();
+  }, [isLists, multiItemIdsKey]);
+
   const data = query.data;
   const movieCount = data?.kind_counts
     ? data.kind_counts.movie
@@ -369,7 +412,23 @@ export function FavoritesPage({
           ) : (
             <div className="favorite-list-grid" aria-label="片单">
               {collections.map((col) => {
-                const posterSrc = col.poster_url ? api.resolveMediaUrl(col.poster_url) : '';
+                const fallbackPoster = col.poster_url ? api.resolveMediaUrl(col.poster_url) : '';
+                const posters =
+                  collectionCovers[col.id] && collectionCovers[col.id]!.length > 0
+                    ? collectionCovers[col.id]!
+                    : fallbackPoster
+                      ? [fallbackPoster]
+                      : [];
+                const coverClass =
+                  posters.length === 0
+                    ? 'is-empty'
+                    : posters.length === 1
+                      ? 'is-single'
+                      : posters.length === 2
+                        ? 'is-collage is-two'
+                        : posters.length === 3
+                          ? 'is-collage is-three'
+                          : 'is-collage';
                 return (
                   <button
                     key={col.id}
@@ -377,9 +436,11 @@ export function FavoritesPage({
                     className="favorite-list-card"
                     onClick={() => onOpenCollection?.(col.id)}
                   >
-                    <span className={`favorite-list-art ${posterSrc ? 'is-single' : 'is-empty'}`}>
-                      {posterSrc ? (
-                        <img src={posterSrc} alt="" loading="lazy" decoding="async" />
+                    <span className={`favorite-list-art ${coverClass}`}>
+                      {posters.length > 0 ? (
+                        posters.map((src, i) => (
+                          <img key={i} src={src} alt="" loading="lazy" decoding="async" />
+                        ))
                       ) : (
                         <span className="favorite-list-fallback" aria-hidden="true">
                           <Icon name="collections" size={28} strokeWidth={1.6} />

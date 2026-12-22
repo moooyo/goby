@@ -55,11 +55,10 @@ function EpisodeRail({
   onSelectEpisode,
   onClose,
 }: Omit<PlayerEpisodeDrawerProps, 'open'>) {
-  const { episodes, currentSeasonNum, paused } = usePlayerSelector(
+  const { episodes, currentSeasonNum } = usePlayerSelector(
     (s) => ({
       episodes: s.seriesEpisodes,
       currentSeasonNum: s.item?.group_num,
-      paused: s.paused,
     }),
     shallowEqual,
   );
@@ -78,7 +77,7 @@ function EpisodeRail({
   const rail = useRef<HTMLDivElement>(null);
   const activeRow = useRef<HTMLButtonElement>(null);
 
-  useModalFocusTrap({ active: Boolean(activeGroup), containerRef: drawer, initialFocusRef: activeRow });
+  useModalFocusTrap({ active: Boolean(activeGroup), containerRef: drawer, initialFocusRef: drawer });
 
   useEffect(() => {
     const row = activeRow.current;
@@ -131,6 +130,7 @@ function EpisodeRail({
     >
       <aside
         ref={drawer}
+        tabIndex={-1}
         className="player-episode-drawer"
         role="dialog"
         aria-modal="true"
@@ -196,9 +196,7 @@ function EpisodeRail({
               const code = formatEpisodeCode(episode.group_num, episode.item_num);
               const progress = computeEpisodeProgressPct(episode);
               const status = isCurrent
-                ? paused
-                  ? '当前剧集'
-                  : '正在播放'
+                ? '当前'
                 : episode.user_state.watched
                   ? '已看完'
                   : '';

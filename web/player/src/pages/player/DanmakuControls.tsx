@@ -423,7 +423,7 @@ export function DanmakuPanel({
             </div>
           )}
 
-          {enabled && (
+          {enabled && !isBusy && status === 'ready' && (
             <div className="player-pop-sec player-pop-sec--compact">
               <button
                 type="button"

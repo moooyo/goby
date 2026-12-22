@@ -79,29 +79,13 @@ export const PlayerOverlays = memo(function PlayerOverlays() {
         </div>
       )}
 
-      {phase === 'ready' && paused && !ended && !buffering && !error && (
-        autoplayBlocked ? (
-          <div className="player-autoplay-overlay" data-testid="player-autoplay-overlay">
-            <button
-              className="player-icon player-big-play"
-              type="button"
-              aria-label="播放"
-              title="播放"
-              onClick={(e) => {
-                blurOnPointerClick(e);
-                onTogglePlayPause();
-              }}
-            >
-              <Icon name="play" size={40} />
-            </button>
-            <p className="player-autoplay-overlay__hint">点按播放继续</p>
-          </div>
-        ) : (
+      {phase === 'ready' && paused && autoplayBlocked && !ended && !buffering && !error && (
+        <div className="player-autoplay-overlay" data-testid="player-autoplay-overlay">
           <button
             className="player-icon player-big-play"
             type="button"
-            aria-label="继续播放"
-            title="继续播放"
+            aria-label="播放"
+            title="播放"
             onClick={(e) => {
               blurOnPointerClick(e);
               onTogglePlayPause();
@@ -109,7 +93,8 @@ export const PlayerOverlays = memo(function PlayerOverlays() {
           >
             <Icon name="play" size={40} />
           </button>
-        )
+          <p className="player-autoplay-overlay__hint">点按播放继续</p>
+        </div>
       )}
 
       {showResumePill && layoutMode === 'portrait' && (

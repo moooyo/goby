@@ -106,6 +106,21 @@
   transition: transform .3s ease;
 }
 
+.favorite-list-art.is-collage {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 0;
+}
+
+.favorite-list-art.is-two {
+  grid-template-rows: 1fr;
+}
+
+.favorite-list-art.is-three img:first-child {
+  grid-row: 1 / -1;
+}
+
 .favorite-list-card:hover .favorite-list-art {
   transform: translateY(-4px);
 }

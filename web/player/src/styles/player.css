@@ -1124,6 +1124,11 @@
     box-shadow: 0 0 0 1px rgb(0 0 0 / 40%), 0 30px 120px rgb(0 0 0 / 45%);
   }
 
+  .player-primary-sub {
+    top: calc(28.8dvh + min(56.25vw, 45dvh) + 20px);
+    bottom: auto;
+  }
+
   .player-topbar {
     top: max(18px, calc(env(safe-area-inset-top) + 12px));
     left: max(16px, env(safe-area-inset-left));

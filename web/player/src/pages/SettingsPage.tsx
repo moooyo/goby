@@ -1169,7 +1169,7 @@ export function SettingsPage({
                   <li key={device.id} className="settings-row">
                     <div className="settings-device">
                       <span className="settings-device-icon" aria-hidden="true">
-                        <Icon name="tv" size={20} strokeWidth={1.8} />
+                        <Icon name="monitor" size={19} strokeWidth={1.8} />
                       </span>
                       <div className="settings-device-main">
                         <div className="settings-device-name">

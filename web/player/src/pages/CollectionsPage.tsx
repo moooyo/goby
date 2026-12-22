@@ -296,7 +296,7 @@ export function CollectionsPage({
 
           <header className="collection-hero">
             <div
-              className={`collection-hero__cover ${coverPosters.length === 1 ? 'is-single' : ''} ${coverPosters.length === 0 ? 'is-empty' : ''}`}
+              className={`collection-hero__cover ${coverPosters.length === 1 ? 'is-single' : ''} ${coverPosters.length === 2 ? 'is-two' : ''} ${coverPosters.length === 3 ? 'is-three' : ''} ${coverPosters.length === 0 ? 'is-empty' : ''}`}
               aria-hidden="true"
             >
               {coverPosters.length > 0 ? (
@@ -337,7 +337,7 @@ export function CollectionsPage({
                     disabled={busy}
                     onClick={() => (showEditForm ? setShowEditForm(false) : openEditForm())}
                   >
-                    <Icon name="edit" size={16} />
+                    <Icon name={showEditForm ? 'close' : 'edit'} size={16} />
                     <span>{showEditForm ? '取消编辑' : '编辑'}</span>
                   </button>
                 )}

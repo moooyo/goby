@@ -636,7 +636,13 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
             </button>
           )}
 
-          {!isPortrait && <span className="player-control-sep" aria-hidden="true" />}
+          {!isPortrait &&
+            (Boolean(danmakuControl) ||
+              hasSubtitleMenu ||
+              (noSubtitles && !hasLocalSubtitle) ||
+              Boolean(session && session.audio_tracks.length > 0)) && (
+              <span className="player-control-sep" aria-hidden="true" />
+            )}
 
           {hasEpisodes && (
             <button

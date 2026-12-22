@@ -1143,9 +1143,13 @@ input.player-glass-range::-moz-range-thumb {
   white-space: nowrap;
 }
 
+.player-episode-drawer:focus {
+  outline: none;
+}
+
 .player-episode-drawer__seasons {
   display: flex;
-  gap: clamp(14px, 1.8vw, 26px);
+  gap: 8px;
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
@@ -1155,39 +1159,28 @@ input.player-glass-range::-moz-range-thumb {
 .player-season-pill {
   position: relative;
   flex: none;
-  padding: 4px 0 7px;
+  padding: 5px 14px;
   border: 0;
-  background: none;
-  color: rgb(243 242 240 / 55%);
-  font-size: 16px;
-  font-weight: 500;
+  border-radius: 999px;
+  background: transparent;
+  color: rgb(243 242 240 / 62%);
+  font-size: 14px;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: color .2s ease;
+  transition: background .18s ease, color .18s ease;
 }
 
-.player-season-pill::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--player-accent);
-  transform: scaleX(0);
-  transition: transform .35s cubic-bezier(.2, .8, .2, 1);
+.player-season-pill:hover {
+  background: rgb(255 255 255 / 12%);
+  color: #fff;
 }
 
 .player-season-pill.is-active,
 .player-season-pill[aria-pressed='true'] {
-  color: #f3f2f0;
+  background: #f3f2f0;
+  color: #111;
   font-weight: 700;
-}
-
-.player-season-pill.is-active::after,
-.player-season-pill[aria-pressed='true']::after {
-  transform: scaleX(1);
 }
 
 .player-episode-drawer__close {
@@ -1254,7 +1247,7 @@ input.player-glass-range::-moz-range-thumb {
 }
 
 .player-episode-row[aria-current] .player-episode-row__art {
-  box-shadow: 0 0 0 2px var(--player-accent), 0 18px 44px rgb(0 0 0 / 55%);
+  box-shadow: 0 0 0 2px #f3f2f0, 0 18px 44px rgb(0 0 0 / 55%);
 }
 
 .player-episode-row__art img {
@@ -1293,8 +1286,8 @@ input.player-glass-range::-moz-range-thumb {
   align-items: center;
   padding: 4px 10px 4px 8px;
   border-radius: 999px;
-  background: var(--player-accent);
-  color: #16130e;
+  background: #f3f2f0;
+  color: #111;
   font-size: 12px;
   font-weight: 700;
 }
@@ -1312,7 +1305,7 @@ input.player-glass-range::-moz-range-thumb {
 .player-episode-row__progress {
   inset: auto auto 0 0;
   height: 3px;
-  background: var(--player-accent);
+  background: #f3f2f0;
 }
 
 .player-episode-row__meta {

@@ -12,6 +12,7 @@ export type IconName =
   | 'film'
   | 'series'
   | 'tv'
+  | 'monitor'
   | 'search'
   | 'back'
   | 'heart'
@@ -147,6 +148,13 @@ export function Icon({ name, size = 18, strokeWidth = 2 }: IconProps) {
         <svg {...common}>
           <rect x="3" y="6" width="18" height="13" rx="2.5" />
           <path d="M8.5 2.5L12 6l3.5-3.5" />
+        </svg>
+      );
+    case 'monitor':
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="12" rx="2" />
+          <path d="M8 20h8M12 16v4" />
         </svg>
       );
     case 'search':
