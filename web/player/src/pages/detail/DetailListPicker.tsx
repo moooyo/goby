@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useQueryCache } from '@goby/shared/queryCache';
 import { Icon } from '../../components/Icons';
-import { api, type CollectionKind, type Collection } from '../../lib/api.ts';
+import { api, type Collection } from '../../lib/api.ts';
+
+const MEMBERSHIP_CONCURRENCY = 4;
 
 export interface DetailListPickerProps {
   itemId: number;
@@ -17,11 +20,12 @@ export function DetailListPicker({
   onClose,
   onNotify,
 }: DetailListPickerProps) {
+  const queryCache = useQueryCache();
   const panelRef = useRef<HTMLDivElement>(null);
   const [editableLists, setEditableLists] = useState<Collection[]>([]);
+  const [memberIds, setMemberIds] = useState<Set<number>>(() => new Set());
   const [listsLoading, setListsLoading] = useState(true);
   const [quickListTitle, setQuickListTitle] = useState('');
-  const [quickListKind, setQuickListKind] = useState<CollectionKind>('playlist');
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -46,39 +50,97 @@ export function DetailListPicker({
   }, [onClose]);
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     setListsLoading(true);
+    setMemberIds(new Set());
+
     api
-      .listCollections({ limit: 100 })
+      .listCollections({ limit: 100 }, signal)
       .then((res) => {
-        if (active) {
-          setEditableLists((res.collections ?? []).filter((c) => c.can_edit));
-        }
+        if (signal.aborted) return;
+        const lists = (res.collections ?? []).filter((c) => c.can_edit);
+        setEditableLists(lists);
+        setListsLoading(false);
+
+        // Fetch membership lazily with bounded concurrency (max 4 in-flight).
+        let cursor = 0;
+        const worker = async () => {
+          while (!signal.aborted && cursor < lists.length) {
+            const col = lists[cursor++]!;
+            try {
+              const detail = await api.getCollection(col.id, signal);
+              if (signal.aborted) return;
+              const contains = Boolean(
+                detail.entries?.some((entry) => entry.item_id === itemId) ||
+                  detail.items?.some((entry) => entry.id === itemId),
+              );
+              if (contains) {
+                setMemberIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(col.id);
+                  return next;
+                });
+              }
+            } catch {
+              // Ignore individual membership probe errors so remaining lists still resolve.
+            }
+          }
+        };
+        const workers = Array.from(
+          { length: Math.min(MEMBERSHIP_CONCURRENCY, lists.length) },
+          () => void worker(),
+        );
+        void Promise.all(workers);
       })
       .catch((err) => {
-        if (active) {
+        if (!signal.aborted) {
+          setListsLoading(false);
           onNotify(err instanceof Error ? err.message : '无法载入片单。');
         }
-      })
-      .finally(() => {
-        if (active) {
-          setListsLoading(false);
-        }
       });
-    return () => {
-      active = false;
-    };
+
+    return () => controller.abort();
   }, [itemId, onNotify]);
 
-  async function addToExistingList(col: Collection) {
+  async function toggleMembership(col: Collection) {
     if (busyAction) return;
+    const isIn = memberIds.has(col.id);
     onBusyChange(true);
     try {
-      await api.addCollectionItems(col.id, [itemId]);
-      onClose();
-      onNotify(`已加入「${col.title}」`);
+      if (isIn) {
+        await api.removeCollectionItem(col.id, itemId);
+        setMemberIds((prev) => {
+          const next = new Set(prev);
+          next.delete(col.id);
+          return next;
+        });
+        setEditableLists((prev) =>
+          prev.map((entry) =>
+            entry.id === col.id
+              ? { ...entry, item_count: Math.max(0, entry.item_count - 1) }
+              : entry,
+          ),
+        );
+        queryCache.invalidate('collections');
+        onNotify(`已从「${col.title}」移除`);
+      } else {
+        await api.addCollectionItems(col.id, [itemId]);
+        setMemberIds((prev) => {
+          const next = new Set(prev);
+          next.add(col.id);
+          return next;
+        });
+        setEditableLists((prev) =>
+          prev.map((entry) =>
+            entry.id === col.id ? { ...entry, item_count: entry.item_count + 1 } : entry,
+          ),
+        );
+        queryCache.invalidate('collections');
+        onNotify(`已加入「${col.title}」`);
+      }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '无法加入片单。');
+      onNotify(err instanceof Error ? err.message : isIn ? '无法移除片单条目。' : '无法加入片单。');
     } finally {
       onBusyChange(false);
     }
@@ -91,15 +153,19 @@ export function DetailListPicker({
     onBusyChange(true);
     try {
       const created = await api.createCollection({
-        kind: quickListKind,
+        kind: 'playlist',
         title,
         item_ids: [itemId],
       });
       setQuickListTitle('');
-      onClose();
-      onNotify(
-        `已加入新片单「${created.title}」`,
-      );
+      setEditableLists((prev) => [created, ...prev]);
+      setMemberIds((prev) => {
+        const next = new Set(prev);
+        next.add(created.id);
+        return next;
+      });
+      queryCache.invalidate('collections');
+      onNotify(`已加入新片单「${created.title}」`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '无法创建片单。');
     } finally {
@@ -108,42 +174,50 @@ export function DetailListPicker({
   }
 
   return (
-    <div ref={panelRef} className="list-picker-panel" role="region" aria-label="加入合集或播放列表">
-      <div
-        className="list-picker-panel__header"
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}
-      >
-        <div className="list-picker-panel__title">加入合集或播放列表</div>
-        <button
-          type="button"
-          className="btn btn--ghost btn--icon list-picker-panel__close"
-          aria-label="关闭"
+    <div ref={panelRef} className="list-picker-panel" role="dialog" aria-label="加入片单">
+      <div className="list-picker-panel__header">
+        <span className="list-picker-panel__title">加入片单</span>
+        <a
+          href="#/favorites?tab=lists"
+          className="list-picker-panel__manage"
           onClick={onClose}
-          style={{ width: 28, height: 28, minHeight: 28, padding: 0, borderRadius: '50%', flex: 'none' }}
         >
-          <Icon name="close" size={14} />
-        </button>
+          管理片单
+        </a>
       </div>
+
       {listsLoading ? (
-        <p className="muted">正在载入片单…</p>
+        <p className="list-picker-panel__empty">正在载入片单…</p>
       ) : editableLists.length > 0 ? (
         <div className="list-picker-panel__items">
-          {editableLists.map((col) => (
-            <button
-              key={col.id}
-              type="button"
-              className="btn btn--ghost list-picker-panel__item"
-              disabled={busyAction}
-              onClick={() => void addToExistingList(col)}
-            >
-              <span>{col.title}</span>
-              <small>{col.kind === 'boxset' ? '合集' : '播放列表'}</small>
-            </button>
-          ))}
+          {editableLists.map((col) => {
+            const isIn = memberIds.has(col.id);
+            return (
+              <button
+                key={col.id}
+                type="button"
+                className={`list-picker-panel__row ${isIn ? 'is-in' : ''}`}
+                aria-pressed={isIn}
+                disabled={busyAction}
+                onClick={() => void toggleMembership(col)}
+              >
+                <span className="list-picker-panel__check" aria-hidden="true">
+                  {isIn && <Icon name="check" size={13} strokeWidth={2.6} />}
+                </span>
+                <span className="list-picker-panel__name">
+                  <strong>{col.title}</strong>
+                  <small>
+                    {col.kind === 'boxset' ? '合集' : '片单'} · {col.item_count} 项
+                  </small>
+                </span>
+              </button>
+            );
+          })}
         </div>
       ) : (
-        <p className="muted">暂无可编辑的片单。</p>
+        <p className="list-picker-panel__empty">暂无可编辑的片单</p>
       )}
+
       <form className="list-picker-panel__create" onSubmit={handleQuickCreateList}>
         <input
           type="text"
@@ -152,20 +226,12 @@ export function DetailListPicker({
           value={quickListTitle}
           onChange={(e) => setQuickListTitle(e.target.value)}
         />
-        <select
-          aria-label="新片单类型"
-          value={quickListKind}
-          onChange={(e) => setQuickListKind(e.target.value as CollectionKind)}
-        >
-          <option value="playlist">播放列表</option>
-          <option value="boxset">合集</option>
-        </select>
         <button
           type="submit"
-          className="btn btn--primary"
+          className="list-picker-panel__submit"
           disabled={busyAction || !quickListTitle.trim()}
         >
-          创建并加入
+          新建并加入
         </button>
       </form>
     </div>

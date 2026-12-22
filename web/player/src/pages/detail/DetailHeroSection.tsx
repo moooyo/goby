@@ -414,14 +414,20 @@ export function DetailHeroSection({
               <Icon name="check" size={20} />
             </span>
           </button>
-          <button type="button" className="detail-setting" disabled={busyAction}
-            data-list-picker-toggle=""
-            aria-label="加入片单" aria-expanded={showListPicker} onClick={onToggleListPicker}>
-            <span className="detail-setting-label">片单</span>
-            <span className={`detail-action-icon${showListPicker ? ' is-selected' : ''}`}>
-              <Icon name="plus" size={20} />
-            </span>
-          </button>
+          <div className="detail-list-anchor">
+            <button type="button" className="detail-setting" disabled={busyAction}
+              data-list-picker-toggle=""
+              aria-label="加入片单" aria-expanded={showListPicker} onClick={onToggleListPicker}>
+              <span className="detail-setting-label">片单</span>
+              <span className={`detail-action-icon${showListPicker ? ' is-selected' : ''}`}>
+                <Icon name="plus" size={20} />
+              </span>
+            </button>
+            {showListPicker && (
+              <DetailListPicker itemId={detail.id} busyAction={busyAction} onBusyChange={onBusyChange}
+                onClose={onCloseListPicker} onNotify={onNotify} />
+            )}
+          </div>
           {isTrack && onEnqueueTrack && (
             <button type="button" className="detail-setting" aria-label="加入队列" onClick={() => onEnqueueTrack(detail)}>
               <span className="detail-setting-label">队列</span>
@@ -441,10 +447,6 @@ export function DetailHeroSection({
             <ExternalPlayback ref={externalPlayback} key={sourceAsset.id} itemId={target.id} assetId={sourceAsset.id} />
           )}
         </div>
-        {showListPicker && (
-          <DetailListPicker itemId={detail.id} busyAction={busyAction} onBusyChange={onBusyChange}
-            onClose={onCloseListPicker} onNotify={onNotify} />
-        )}
       </div>
     </section>
   );

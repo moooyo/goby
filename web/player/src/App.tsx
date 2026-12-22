@@ -598,13 +598,15 @@ function PlayerShell() {
       ? 'movies'
       : route.page === 'series'
         ? 'series'
-        : route.page === 'library'
-          ? activeLibrary?.kind === 'movie'
-            ? 'movies'
-            : activeLibrary?.kind === 'tv'
-              ? 'series'
-              : 'library'
-          : route.page;
+        : route.page === 'collections'
+          ? 'favorites'
+          : route.page === 'library'
+            ? activeLibrary?.kind === 'movie'
+              ? 'movies'
+              : activeLibrary?.kind === 'tv'
+                ? 'series'
+                : 'library'
+            : route.page;
   const hasVisibleMusicBar = audioQueue.items.length > 0 && route.page !== 'play';
   const isAdmin = session.user.role === 'admin';
   const hasLibrary = homeQuery.data
@@ -723,8 +725,10 @@ function PlayerShell() {
             <FavoritesPage
               routeQuery={route.query}
               onNavigateQuery={(query) => navigate({ page: 'favorites', query: query || undefined })}
+              onOpenCollection={(id) => navigate({ page: 'collections', id })}
               onOpenItem={openItem}
               onPlayItem={playSummary}
+              onNotify={notify}
             />
           )}
 
@@ -734,7 +738,7 @@ function PlayerShell() {
               currentUserId={session.user.id}
               isAdmin={session.user.role === 'admin'}
               onOpenCollection={(id) => navigate({ page: 'collections', id })}
-              onBackToList={() => navigate({ page: 'collections' })}
+              onBackToList={() => navigate({ page: 'favorites', query: 'tab=lists' })}
               onOpenItem={openItem}
               onPlayItem={playSummary}
               onNotify={notify}

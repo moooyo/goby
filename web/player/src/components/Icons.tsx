@@ -54,7 +54,10 @@ export type IconName =
   | 'sortLines'
   | 'switchUser'
   | 'star'
-  | 'moreHorizontal';
+  | 'moreHorizontal'
+  | 'edit'
+  | 'grip'
+  | 'upload';
 
 interface IconProps {
   name: IconName;
@@ -475,9 +478,35 @@ export function Icon({ name, size = 18, strokeWidth = 2 }: IconProps) {
     case 'moreHorizontal':
       return (
         <svg {...common}>
-          <circle cx="5" cy="12" r="1" />
-          <circle cx="12" cy="12" r="1" />
-          <circle cx="19" cy="12" r="1" />
+          <circle cx="5.5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="18.5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case 'edit':
+      return (
+        <svg {...common}>
+          <path d="M4 20h4L19 9l-4-4L4 16Z" />
+          <path d="m13.5 6.5 4 4" />
+        </svg>
+      );
+    case 'grip':
+      return (
+        <svg {...common}>
+          <circle cx="9" cy="6" r="1.2" fill="currentColor" stroke="none" />
+          <circle cx="15" cy="6" r="1.2" fill="currentColor" stroke="none" />
+          <circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none" />
+          <circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none" />
+          <circle cx="9" cy="18" r="1.2" fill="currentColor" stroke="none" />
+          <circle cx="15" cy="18" r="1.2" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case 'upload':
+      return (
+        <svg {...common}>
+          <path d="M12 15V4" />
+          <path d="m7 9 5-5 5 5" />
+          <path d="M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3" />
         </svg>
       );
   }
