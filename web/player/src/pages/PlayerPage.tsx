@@ -27,7 +27,6 @@ import {
 import {
   formatMarkerNounZh,
   formatSubtitleOptionParts,
-  formatVideoFitLabelZh,
 } from './player/playerLabels.ts';
 import {
   PlayerHudProvider,
@@ -78,30 +77,36 @@ import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerTopBar } from './player/PlayerTopBar.tsx';
 import { MobileActionSheet } from './player/overlays/MobileActionSheet.tsx';
 
-const TOP_PANEL_TRIGGERS = new Set<PanelTriggerKey>();
+const PORTRAIT_MEDIA_QUERY = '(max-width: 719px) and (orientation: portrait)';
+const LANDSCAPE_MEDIA_QUERY = '(max-height: 539px)';
+
+function resolvePlayerLayoutMode(portrait: boolean, landscape: boolean): PlayerLayoutMode {
+  if (portrait) return 'portrait';
+  if (landscape) return 'landscape';
+  return 'desktop';
+}
 
 function readPlayerLayoutMode(): PlayerLayoutMode {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return 'desktop';
-  if (window.matchMedia('(max-width: 719px) and (orientation: portrait)').matches) return 'portrait';
-  if (window.matchMedia('(max-height: 539px)').matches) return 'landscape';
-  return 'desktop';
+  return resolvePlayerLayoutMode(
+    window.matchMedia(PORTRAIT_MEDIA_QUERY).matches,
+    window.matchMedia(LANDSCAPE_MEDIA_QUERY).matches,
+  );
 }
 
 function usePlayerLayoutMode(): PlayerLayoutMode {
   const [mode, setMode] = useState<PlayerLayoutMode>(readPlayerLayoutMode);
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
-    const portraitMql = window.matchMedia('(max-width: 719px) and (orientation: portrait)');
-    const landscapeMql = window.matchMedia('(max-height: 539px)');
-    const sync = () => setMode(readPlayerLayoutMode());
+    const portraitMql = window.matchMedia(PORTRAIT_MEDIA_QUERY);
+    const landscapeMql = window.matchMedia(LANDSCAPE_MEDIA_QUERY);
+    const sync = () => setMode(resolvePlayerLayoutMode(portraitMql.matches, landscapeMql.matches));
     sync();
     portraitMql.addEventListener('change', sync);
     landscapeMql.addEventListener('change', sync);
-    window.addEventListener('resize', sync);
     return () => {
       portraitMql.removeEventListener('change', sync);
       landscapeMql.removeEventListener('change', sync);
-      window.removeEventListener('resize', sync);
     };
   }, []);
   return mode;
@@ -135,7 +140,6 @@ function computePanelAnchor(
 
   const baseWidth = activePanel === 'quality' || activePanel === 'speed' ? 286 : 320;
   const width = Math.round(Math.min(baseWidth, Math.max(180, shellRect.width - 24)));
-  const edge: 'top' | 'bottom' = TOP_PANEL_TRIGGERS.has(triggerKey) ? 'top' : 'bottom';
   const triggers = shellEl.querySelectorAll<HTMLElement>(`[data-panel-trigger="${triggerKey}"]`);
   let triggerEl: HTMLElement | null = null;
   for (const el of triggers) {
@@ -152,22 +156,14 @@ function computePanelAnchor(
     const left = Math.round(
       Math.max(12, Math.min(shellRect.width - width - 12, centerX - width / 2)),
     );
-    if (edge === 'top') {
-      const top = Math.round(btnRect.bottom - shellRect.top + 8);
-      const controlsTop = shellEl.querySelector<HTMLElement>('.player-controls')?.getBoundingClientRect().top;
-      const bottomReserve = controlsTop ? Math.max(88, Math.round(shellRect.bottom - controlsTop + 12)) : 88;
-      const maxHeight = Math.max(180, Math.round(shellRect.height - top - bottomReserve));
-      return { edge, left, top, maxHeight, width };
-    }
     const bottom = Math.round(shellRect.bottom - btnRect.top + 12);
     const maxHeight = Math.max(180, Math.round(shellRect.height - bottom - 28));
-    return { edge, left, bottom, maxHeight, width };
+    return { left, bottom, maxHeight, width };
   }
 
   const fallbackLeft = Math.round(Math.max(12, shellRect.width - width - 12));
   const bottom = 86;
   return {
-    edge,
     left: fallbackLeft,
     bottom,
     maxHeight: Math.max(180, Math.round(shellRect.height - bottom - 28)),
@@ -179,14 +175,39 @@ function panelAnchorsEqual(a: PanelAnchor | null, b: PanelAnchor | null): boolea
   if (a === b) return true;
   if (!a || !b) return false;
   return (
-    a.edge === b.edge &&
     a.left === b.left &&
-    a.top === b.top &&
     a.bottom === b.bottom &&
     a.maxHeight === b.maxHeight &&
     a.width === b.width
   );
 }
+
+const PrimarySubtitleOverlay = memo(function PrimarySubtitleOverlay({
+  lines,
+}: {
+  lines: readonly string[];
+}) {
+  if (lines.length === 0) return null;
+  const splitLines = lines.flatMap((line) => line.split(/\r?\n/)).filter((line) => line.length > 0);
+  if (splitLines.length === 0) return null;
+  const firstIsHan = /\p{Script=Han}/u.test(splitLines[0] ?? '');
+  return (
+    <div className="player-primary-sub" data-testid="player-primary-sub" aria-live="off">
+      {splitLines.map((line, i) => {
+        const isSecond = i > 0 && firstIsHan && !/\p{Script=Han}/u.test(line);
+        return (
+          <div
+            key={i}
+            className={`player-primary-sub__line${isSecond ? ' is-second' : ''}`}
+            dir="auto"
+          >
+            {line}
+          </div>
+        );
+      })}
+    </div>
+  );
+});
 
 const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay({
   videoRef,
@@ -1012,7 +1033,6 @@ function PlayerPageBody({
   );
   const handleDanmakuOptIn = useCallback(() => setDanmakuOptedIn(true), []);
 
-  const videoFitLabel = formatVideoFitLabelZh(videoFit);
   const hasLocalSubtitle = localSubtitle !== null;
   const nativeTrackLabel = useMemo(() => {
     if (activeSubtitleTrack) {
@@ -1050,13 +1070,10 @@ function PlayerPageBody({
       nightAudioActive,
       ambientLightEnabled,
       videoFit,
-      videoFitLabel,
       hasEpisodes,
       showEpisodes,
       showStats,
       showShortcuts,
-      canUseDanmaku,
-      danmakuEnabled: danmaku.enabled,
       showResumePill,
       qualityOptions,
       activeQualityOptionId,
@@ -1108,7 +1125,6 @@ function PlayerPageBody({
       onToggleNightAudio: toggleNightAudio,
       onToggleAmbientLight: handleToggleAmbientLight,
       onSetVideoFit: setVideoFitMode,
-      onCycleVideoFit: cycleVideoFit,
       onTogglePip: togglePip,
       onToggleFullscreen: toggleFullscreen,
       onExit: handleExit,
@@ -1130,13 +1146,10 @@ function PlayerPageBody({
       nightAudioActive,
       ambientLightEnabled,
       videoFit,
-      videoFitLabel,
       hasEpisodes,
       showEpisodes,
       showStats,
       showShortcuts,
-      canUseDanmaku,
-      danmaku.enabled,
       showResumePill,
       qualityOptions,
       activeQualityOptionId,
@@ -1185,7 +1198,6 @@ function PlayerPageBody({
       toggleNightAudio,
       handleToggleAmbientLight,
       setVideoFitMode,
-      cycleVideoFit,
       togglePip,
       toggleFullscreen,
       handleExit,
@@ -1216,13 +1228,45 @@ function PlayerPageBody({
     ],
   );
 
+  const danmakuBusy =
+    danmaku.enabled &&
+    ((!danmakuTarget && !(resolvedSeries && !resolvedSeries.title)) ||
+      danmaku.status === 'searching' ||
+      danmaku.status === 'loading');
+  const danmakuNeedsAttention =
+    danmaku.enabled &&
+    (Boolean(resolvedSeries && !resolvedSeries.title) ||
+      danmaku.status === 'matching' ||
+      danmaku.status === 'error');
+  const danmakuOpen = activePanel === 'danmaku';
+  const danmakuControl = useMemo(
+    () =>
+      canUseDanmaku ? (
+        <DanmakuTrigger
+          enabled={danmaku.enabled}
+          open={danmakuOpen}
+          busy={danmakuBusy}
+          needsAttention={danmakuNeedsAttention}
+          onToggle={handleToggleDanmakuPanel}
+        />
+      ) : undefined,
+    [
+      canUseDanmaku,
+      danmaku.enabled,
+      danmakuOpen,
+      danmakuBusy,
+      danmakuNeedsAttention,
+      handleToggleDanmakuPanel,
+    ],
+  );
+
   const hideMediaOverlays = Boolean(error || ended || (autoplayBlocked && paused));
 
   return (
     <PlayerUIProvider value={uiContextValue}>
       <PlayerHudProvider value={hudContextValue}>
         <div
-          className={`player-shell player-shell--${layoutMode} ${isChromeHidden ? 'player-shell--idle' : ''} ${paused ? 'player-shell--paused' : ''} ${pauseInfoVisible ? 'player-shell--pause-info' : ''} ${hideMediaOverlays ? 'player-shell--hide-media-overlays' : ''}`}
+          className={`player-shell player-shell--${layoutMode} ${isChromeHidden ? 'player-shell--idle' : ''} ${pauseInfoVisible ? 'player-shell--pause-info' : ''} ${hideMediaOverlays ? 'player-shell--hide-media-overlays' : ''}`}
           data-sub-style={subStyle}
           ref={stageRef}
           style={
@@ -1330,28 +1374,7 @@ function PlayerPageBody({
               />
             </div>
 
-            {!hideMediaOverlays && primaryVttLines.length > 0 && (() => {
-              const splitLines = primaryVttLines
-                .flatMap((line) => line.split(/\r?\n/))
-                .filter((line) => line.length > 0);
-              const isBilingualSecond = (idx: number) =>
-                idx > 0 &&
-                /\p{Script=Han}/u.test(splitLines[0] ?? '') &&
-                !/\p{Script=Han}/u.test(splitLines[idx] ?? '');
-              return (
-                <div className="player-primary-sub" data-testid="player-primary-sub" aria-live="off">
-                  {splitLines.map((line, i) => (
-                    <div
-                      key={i}
-                      className={`player-primary-sub__line${isBilingualSecond(i) ? ' is-second' : ''}`}
-                      dir="auto"
-                    >
-                      {line}
-                    </div>
-                  ))}
-                </div>
-              );
-            })()}
+            {!hideMediaOverlays && <PrimarySubtitleOverlay lines={primaryVttLines} />}
             {!hideMediaOverlays && <SecondarySubtitleOverlay videoRef={videoRef} />}
 
             <PauseInfo
@@ -1415,27 +1438,7 @@ function PlayerPageBody({
           <PlayerControlsBar
             itemId={itemId}
             seriesTitle={resolvedSeries?.title}
-            danmakuControl={
-              canUseDanmaku ? (
-                <DanmakuTrigger
-                  enabled={danmaku.enabled}
-                  open={activePanel === 'danmaku'}
-                  busy={
-                    danmaku.enabled &&
-                    ((!danmakuTarget && !(resolvedSeries && !resolvedSeries.title)) ||
-                      danmaku.status === 'searching' ||
-                      danmaku.status === 'loading')
-                  }
-                  needsAttention={
-                    danmaku.enabled &&
-                    (Boolean(resolvedSeries && !resolvedSeries.title) ||
-                      danmaku.status === 'matching' ||
-                      danmaku.status === 'error')
-                  }
-                  onToggle={handleToggleDanmakuPanel}
-                />
-              ) : undefined
-            }
+            danmakuControl={danmakuControl}
           />
 
           {activePanel !== null && (
@@ -1457,7 +1460,6 @@ function PlayerPageBody({
               metadataError={Boolean(resolvedSeries && !resolvedSeries.title)}
               anchor={panelAnchor}
               layoutMode={layoutMode}
-              onClose={() => handleSetActivePanel(null)}
               onRetryMetadata={() => setFetchedSeries(null)}
               onOptIn={handleDanmakuOptIn}
               offsetSec={danmakuOffsetSec}

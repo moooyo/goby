@@ -1,9 +1,20 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
 import { useQueryCache } from '@goby/shared/queryCache';
 import { Icon } from '../../components/Icons';
-import { api, type Collection } from '../../lib/api.ts';
+import { api, type Collection, type CollectionDetail } from '../../lib/api.ts';
+import { formatCollectionKind, runWithConcurrency } from '../../lib/collections.ts';
 
 const MEMBERSHIP_CONCURRENCY = 4;
+const COLLECTION_STALE_MS = 30_000;
+
+function detailContainsItem(detail: CollectionDetail | undefined, itemId: number): boolean {
+  if (!detail) return false;
+  return Boolean(
+    detail.entries?.some((entry) => entry.item_id === itemId) ||
+      detail.items?.some((entry) => entry.id === itemId),
+  );
+}
 
 export interface DetailListPickerProps {
   itemId: number;
@@ -27,14 +38,14 @@ export function DetailListPicker({
   const [listsLoading, setListsLoading] = useState(true);
   const [quickListTitle, setQuickListTitle] = useState('');
 
+  useModalFocusTrap({
+    active: true,
+    containerRef: panelRef,
+    initialFocusRef: panelRef,
+    onEscape: onClose,
+  });
+
   useEffect(() => {
-    panelRef.current?.focus({ preventScroll: true });
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
-      }
-    };
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
@@ -42,12 +53,8 @@ export function DetailListPicker({
       if (target instanceof Element && target.closest('[data-list-picker-toggle]')) return;
       onClose();
     };
-    document.addEventListener('keydown', handleKeyDown);
     document.addEventListener('pointerdown', handlePointerDown);
-    return () => {
-      document.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('pointerdown', handlePointerDown);
-    };
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
   }, [onClose]);
 
   useEffect(() => {
@@ -56,43 +63,54 @@ export function DetailListPicker({
     setListsLoading(true);
     setMemberIds(new Set());
 
-    api
-      .listCollections({ limit: 100 }, signal)
+    queryCache
+      .fetch(
+        ['collections', 'list', 'all'] as const,
+        (sig) => api.listCollections({ limit: 100 }, sig),
+        { staleTimeMs: COLLECTION_STALE_MS },
+      )
       .then((res) => {
         if (signal.aborted) return;
         const lists = (res.collections ?? []).filter((c) => c.can_edit);
         setEditableLists(lists);
         setListsLoading(false);
 
-        // Fetch membership lazily with bounded concurrency (max 4 in-flight).
-        let cursor = 0;
-        const worker = async () => {
-          while (!signal.aborted && cursor < lists.length) {
-            const col = lists[cursor++]!;
-            try {
-              const detail = await api.getCollection(col.id, signal);
-              if (signal.aborted) return;
-              const contains = Boolean(
-                detail.entries?.some((entry) => entry.item_id === itemId) ||
-                  detail.items?.some((entry) => entry.id === itemId),
-              );
-              if (contains) {
-                setMemberIds((prev) => {
-                  const next = new Set(prev);
-                  next.add(col.id);
-                  return next;
-                });
-              }
-            } catch {
-              // Ignore individual membership probe errors so remaining lists still resolve.
-            }
+        const nonEmpty = lists.filter((col) => col.item_count > 0);
+        if (nonEmpty.length === 0) return;
+
+        // Seed from already-cached details synchronously so checkmarks don't flash.
+        const initialHits = new Set<number>();
+        for (const col of nonEmpty) {
+          const cached = queryCache.getQueryData<CollectionDetail>(['collections', 'detail', col.id]);
+          if (detailContainsItem(cached, itemId)) {
+            initialHits.add(col.id);
           }
-        };
-        const workers = Array.from(
-          { length: Math.min(MEMBERSHIP_CONCURRENCY, lists.length) },
-          () => void worker(),
-        );
-        void Promise.all(workers);
+        }
+        if (initialHits.size > 0) {
+          setMemberIds(initialHits);
+        }
+
+        // Probe membership lazily via QueryCache with bounded concurrency (max 4 in-flight).
+        void runWithConcurrency(nonEmpty, MEMBERSHIP_CONCURRENCY, signal, async (col, sig) => {
+          try {
+            const detail = await queryCache.fetch(
+              ['collections', 'detail', col.id] as const,
+              (fetchSignal) => api.getCollection(col.id, fetchSignal),
+              { staleTimeMs: COLLECTION_STALE_MS },
+            );
+            if (sig.aborted) return;
+            const contains = detailContainsItem(detail, itemId);
+            setMemberIds((prev) => {
+              if (prev.has(col.id) === contains) return prev;
+              const next = new Set(prev);
+              if (contains) next.add(col.id);
+              else next.delete(col.id);
+              return next;
+            });
+          } catch {
+            // Ignore individual membership probe errors so remaining lists still resolve.
+          }
+        });
       })
       .catch((err) => {
         if (!signal.aborted) {
@@ -102,7 +120,7 @@ export function DetailListPicker({
       });
 
     return () => controller.abort();
-  }, [itemId, onNotify]);
+  }, [itemId, onNotify, queryCache]);
 
   async function toggleMembership(col: Collection) {
     if (busyAction) return;
@@ -110,7 +128,8 @@ export function DetailListPicker({
     onBusyChange(true);
     try {
       if (isIn) {
-        await api.removeCollectionItem(col.id, itemId);
+        const updated = await api.removeCollectionItem(col.id, itemId);
+        queryCache.setQueryData(['collections', 'detail', col.id], updated);
         setMemberIds((prev) => {
           const next = new Set(prev);
           next.delete(col.id);
@@ -123,10 +142,11 @@ export function DetailListPicker({
               : entry,
           ),
         );
-        queryCache.invalidate('collections');
+        queryCache.invalidate(['collections', 'list']);
         onNotify(`已从「${col.title}」移除`);
       } else {
-        await api.addCollectionItems(col.id, [itemId]);
+        const updated = await api.addCollectionItems(col.id, [itemId]);
+        queryCache.setQueryData(['collections', 'detail', col.id], updated);
         setMemberIds((prev) => {
           const next = new Set(prev);
           next.add(col.id);
@@ -137,7 +157,7 @@ export function DetailListPicker({
             entry.id === col.id ? { ...entry, item_count: entry.item_count + 1 } : entry,
           ),
         );
-        queryCache.invalidate('collections');
+        queryCache.invalidate(['collections', 'list']);
         onNotify(`已加入「${col.title}」`);
       }
     } catch (err) {
@@ -165,7 +185,7 @@ export function DetailListPicker({
         next.add(created.id);
         return next;
       });
-      queryCache.invalidate('collections');
+      queryCache.invalidate(['collections', 'list']);
       onNotify(`已加入新片单「${created.title}」`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '无法创建片单。');
@@ -208,7 +228,7 @@ export function DetailListPicker({
                 <span className="list-picker-panel__name">
                   <strong>{col.title}</strong>
                   <small>
-                    {col.kind === 'boxset' ? '合集' : '片单'} · {col.item_count} 项
+                    {formatCollectionKind(col.kind)} · {col.item_count} 项
                   </small>
                 </span>
               </button>

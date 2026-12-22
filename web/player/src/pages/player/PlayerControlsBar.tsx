@@ -9,11 +9,14 @@ import {
   formatAudioShortLabel,
   formatEndClockTime,
   formatPlayerTitleParts,
+  formatQualityShortLabel,
   formatSubtitleOptionParts,
 } from './playerLabels.ts';
 import { usePlayerHud, usePlayerUI } from './playerUIContext.tsx';
 import { blurOnPointerClick } from './types.ts';
 import { useScrubPreview } from './useScrubPreview.ts';
+
+const EMPTY_MARKERS: readonly PlaybackMarker[] = [];
 
 interface PlayerScrubberRowProps {
   resetScrubRef: RefObject<() => void>;
@@ -379,14 +382,7 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
 
   const { headingTitle, subtitleText } = formatPlayerTitleParts(item, seriesTitle);
 
-  const quality = qualityOptions.find((option) => option.id === activeQualityOptionId);
-  const qualityLabel = quality?.height
-    ? quality.height >= 2160
-      ? '4K'
-      : `${quality.height}P`
-    : session?.tier === 'window_transcode'
-      ? '自动'
-      : '原画';
+  const qualityLabel = formatQualityShortLabel(qualityOptions, activeQualityOptionId, session?.tier);
 
   const speedLabel = Math.abs(playbackRate - 1) < 0.01 ? '倍速' : `${playbackRate}×`;
 
@@ -479,7 +475,7 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
         prerollMs={(session?.native_stream?.preroll_ms ?? 0) - (session?.part_offset_ms ?? 0)}
         effectiveDurationMs={effectiveDurationMs}
         chapters={chapters}
-        markers={session?.markers ?? []}
+        markers={session?.markers ?? EMPTY_MARKERS}
         seekToMs={onSelectChapter}
         onScrubbingChange={onScrubbingChange}
       />

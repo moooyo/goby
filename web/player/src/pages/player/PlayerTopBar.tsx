@@ -34,7 +34,7 @@ export const PlayerTopBar = memo(function PlayerTopBar({
 
   return (
     <header
-      className={`player-topbar ${isPortrait ? 'player-topbar--portrait' : 'player-topbar--minimal'}`}
+      className={`player-topbar${isPortrait ? '' : ' player-topbar--minimal'}`}
       onPointerEnter={() => onHoverChange(true)}
       onPointerLeave={() => onHoverChange(false)}
       onFocus={() => {

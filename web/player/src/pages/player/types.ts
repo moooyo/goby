@@ -1,4 +1,4 @@
-import type { MouseEvent as ReactMouseEvent } from 'react';
+import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react';
 import type { PlaybackSessionResponse, RenditionInfo } from '../../lib/api.ts';
 import type { QualityCap } from '../../lib/quality.ts';
 import type { DetailPlaybackSelection } from '../../lib/detailPlaybackSelection.ts';
@@ -49,12 +49,31 @@ export type PanelTriggerKey =
   | 'speed';
 
 export interface PanelAnchor {
-  readonly edge: 'top' | 'bottom';
   readonly left: number;
-  readonly top?: number;
-  readonly bottom?: number;
+  readonly bottom: number;
   readonly maxHeight: number;
   readonly width: number;
+}
+
+export function buildPanelAnchorStyle(
+  layoutMode: PlayerLayoutMode,
+  anchor: PanelAnchor | null | undefined,
+): CSSProperties | undefined {
+  if (layoutMode !== 'desktop' || !anchor) return undefined;
+  return {
+    left: `${anchor.left}px`,
+    right: 'auto',
+    top: 'auto',
+    bottom: `${anchor.bottom}px`,
+    width: `${anchor.width}px`,
+    maxHeight: `${anchor.maxHeight}px`,
+  };
+}
+
+export function getPanelLayoutClass(layoutMode: PlayerLayoutMode): string {
+  if (layoutMode === 'portrait') return 'player-panel--sheet';
+  if (layoutMode === 'landscape') return 'player-panel--drawer';
+  return 'player-panel--from-bottom';
 }
 
 export interface HudFeedback {

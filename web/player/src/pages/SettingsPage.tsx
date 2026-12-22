@@ -4,6 +4,7 @@ import {
   DEFAULT_LOCAL_PLAYBACK_PREFS,
   DEFAULT_USER_PREFS,
   loadLocalPlaybackPrefs,
+  normalizeDisplayLanguageCode,
   parseUserPrefs,
   saveLocalPlaybackPrefs,
   toUiPrefsPatch,
@@ -13,17 +14,20 @@ import {
 import {
   DANMAKU_AREAS,
   DANMAKU_DENSITIES,
+  DANMAKU_DENSITY_LABELS,
+  DANMAKU_FONT_SIZE_LABELS,
   DANMAKU_FONT_SIZES,
   DANMAKU_OPACITIES,
   DANMAKU_SPEEDS,
   loadDanmakuAppearance,
   loadDanmakuAutoEnable,
+  parseDanmakuKeywordList,
   saveDanmakuAppearance,
   saveDanmakuAutoEnable,
   type DanmakuAppearance,
 } from '../lib/danmaku/appearance.ts';
 import { loadAmbientLightEnabled, saveAmbientLightEnabled } from '../lib/ambientLight.ts';
-import { DanmakuKeywordTags, parseDanmakuKeywordList } from '../components/DanmakuKeywordTags.tsx';
+import { DanmakuKeywordTags } from '../components/DanmakuKeywordTags.tsx';
 import { effectiveDownloads } from '../lib/downloadMeter.ts';
 import {
   availableExternalPlayers,
@@ -191,18 +195,6 @@ const STILL_SOURCE_OPTIONS: readonly SegmentOption<'backdrop' | 'poster'>[] = [
   { value: 'poster', label: '优先海报' },
 ];
 
-const DANMAKU_FONT_SIZE_LABELS: Readonly<Record<DanmakuAppearance['fontSize'], string>> = {
-  0.75: '小',
-  1: '标准',
-  1.25: '大',
-};
-
-const DANMAKU_DENSITY_LABELS: Readonly<Record<DanmakuAppearance['density'], string>> = {
-  low: '疏',
-  normal: '适中',
-  high: '密',
-};
-
 const PLAYER_BADGES: Readonly<Record<Exclude<ExternalPlayerId, 'manual'>, { bg: string; glyph: string }>> = {
   vlc: { bg: '#e8730c', glyph: 'V' },
   iina: { bg: '#5552d6', glyph: 'I' },
@@ -224,28 +216,6 @@ function nearestSubtitleSize(scale: number): number {
     }
   }
   return best;
-}
-
-function normalizeDisplayLanguageCode(raw: string): string {
-  const trimmed = raw.trim().toLowerCase();
-  if (!trimmed) return '';
-  // Normalize simplified/generic Chinese aliases to 'zho' while preserving 'zh-tw' (Traditional).
-  if (
-    trimmed === 'chi' ||
-    trimmed === 'cmn' ||
-    trimmed === 'zh' ||
-    trimmed === 'zh-cn' ||
-    trimmed === 'zh-hans' ||
-    trimmed === 'chs'
-  ) {
-    return 'zho';
-  }
-  if (trimmed === 'zh-hant' || trimmed === 'zh-hk' || trimmed === 'cht') {
-    return 'zh-tw';
-  }
-  if (trimmed === 'en') return 'eng';
-  if (trimmed === 'ja' || trimmed === 'jp') return 'jpn';
-  return trimmed;
 }
 
 function withCustomLanguageOption(

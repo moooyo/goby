@@ -4,17 +4,17 @@ import type { ItemDetail, PlaybackAudioTrack, PlaybackMarker, PlaybackSubtitleTr
 import type { QualityOption } from '../../lib/quality.ts';
 import type { VideoFitMode } from '../../lib/videoFit.ts';
 
-const SUB_SHORT_LANG_MAP: readonly (readonly [RegExp, string, string])[] = [
-  [/zh[-_]?hans|zh[-_]?cn|chs|简|简体|\bsc\b/i, '简中', '简体中文'],
-  [/zh[-_]?hant|zh[-_]?tw|zh[-_]?hk|cht|繁|繁体|\btc\b/i, '繁中', '繁体中文'],
-  [/^zh\b|^zho\b|^chi\b|^cmn\b|中文|中字|国语/i, '中文', '中文'],
-  [/^yue\b|粤/i, '粤语', '粤语'],
-  [/^en\b|^eng\b|english|英/i, '英', '英语'],
-  [/^ja\b|^jpn\b|^jp\b|japanese|日/i, '日', '日语'],
-  [/^ko\b|^kor\b|^kr\b|korean|韩/i, '韩', '韩语'],
-  [/^fr\b|^fra\b|^fre\b|french|法/i, '法', '法语'],
-  [/^de\b|^deu\b|^ger\b|german|德/i, '德', '德语'],
-  [/^es\b|^spa\b|spanish|西/i, '西', '西班牙语'],
+const SUB_LANG_MAP: readonly (readonly [RegExp, string])[] = [
+  [/zh[-_]?hans|zh[-_]?cn|chs|简|简体|\bsc\b/i, '简体中文'],
+  [/zh[-_]?hant|zh[-_]?tw|zh[-_]?hk|cht|繁|繁体|\btc\b/i, '繁体中文'],
+  [/^zh\b|^zho\b|^chi\b|^cmn\b|中文|中字|国语/i, '中文'],
+  [/^yue\b|粤/i, '粤语'],
+  [/^en\b|^eng\b|english|英/i, '英语'],
+  [/^ja\b|^jpn\b|^jp\b|japanese|日/i, '日语'],
+  [/^ko\b|^kor\b|^kr\b|korean|韩/i, '韩语'],
+  [/^fr\b|^fra\b|^fre\b|french|法/i, '法语'],
+  [/^de\b|^deu\b|^ger\b|german|德/i, '德语'],
+  [/^es\b|^spa\b|spanish|西/i, '西班牙语'],
 ];
 
 const AUDIO_LANG_MAP: readonly (readonly [RegExp, string])[] = [
@@ -28,22 +28,10 @@ const AUDIO_LANG_MAP: readonly (readonly [RegExp, string])[] = [
   [/^es\b|^spa\b|spanish|西/i, '西语'],
 ];
 
-export function formatSubtitleShortLabel(track: PlaybackSubtitleTrack | undefined, hasLocal: boolean): string {
-  if (hasLocal) return '本地';
-  if (!track) return '关';
-  const probe = `${track.title ?? ''} ${track.language ?? ''}`.trim();
-  for (const [pattern, shortLabel] of SUB_SHORT_LANG_MAP) {
-    if (pattern.test(probe)) return shortLabel;
-  }
-  if (track.language) return track.language.toUpperCase();
-  if (track.title) return track.title.slice(0, 4);
-  return '字幕';
-}
-
 export function formatSubtitleOptionParts(track: PlaybackSubtitleTrack): { title: string; detail: string } {
   const probe = `${track.title ?? ''} ${track.language ?? ''}`.trim();
   let langFull = '';
-  for (const [pattern, , fullLabel] of SUB_SHORT_LANG_MAP) {
+  for (const [pattern, fullLabel] of SUB_LANG_MAP) {
     if (pattern.test(probe)) {
       langFull = fullLabel;
       break;
@@ -98,6 +86,18 @@ export function formatAudioOptionParts(track: PlaybackAudioTrack): { title: stri
     .filter(Boolean)
     .join(' · ');
   return { title, detail };
+}
+
+export function formatQualityShortLabel(
+  options: readonly QualityOption[],
+  activeOptionId: string,
+  tier?: string,
+): string {
+  const active = options.find((opt) => opt.id === activeOptionId);
+  if (active?.height) {
+    return active.height >= 2160 ? '4K' : `${active.height}p`;
+  }
+  return tier === 'window_transcode' ? '自动' : '原画';
 }
 
 export function formatQualityOptionParts(

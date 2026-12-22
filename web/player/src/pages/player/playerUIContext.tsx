@@ -21,13 +21,10 @@ export interface PlayerUIContextValue {
   readonly nightAudioActive: boolean;
   readonly ambientLightEnabled: boolean;
   readonly videoFit: VideoFitMode;
-  readonly videoFitLabel: string;
   readonly hasEpisodes: boolean;
   readonly showEpisodes: boolean;
   readonly showStats: boolean;
   readonly showShortcuts: boolean;
-  readonly canUseDanmaku: boolean;
-  readonly danmakuEnabled: boolean;
   readonly showResumePill: boolean;
 
   // Track, quality & subtitle tuning state
@@ -85,7 +82,6 @@ export interface PlayerUIContextValue {
   readonly onToggleNightAudio: () => void;
   readonly onToggleAmbientLight: () => void;
   readonly onSetVideoFit: (mode: VideoFitMode) => void;
-  readonly onCycleVideoFit: () => void;
   readonly onTogglePip: () => void;
   readonly onToggleFullscreen: () => void;
   readonly onExit: () => void;

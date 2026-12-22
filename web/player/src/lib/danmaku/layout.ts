@@ -92,10 +92,13 @@ export class DanmakuLayout {
 
   /**
    * Updates the bottom fixed danmaku baseline in place (e.g. when subtitles shift)
-   * without rebuilding active scrolling lanes.
+   * without rebuilding active scrolling lanes. Returns true if the baseline changed.
    */
-  setBottomBaseline(nextBaseline: number): void {
-    this.bottomBaseline = Math.max(this.lineHeight, Math.min(this.height, nextBaseline));
+  setBottomBaseline(nextBaseline: number): boolean {
+    const clamped = Math.max(this.lineHeight, Math.min(this.height, nextBaseline));
+    if (Math.abs(clamped - this.bottomBaseline) < 0.5) return false;
+    this.bottomBaseline = clamped;
+    return true;
   }
 
   seek(time: number): void {

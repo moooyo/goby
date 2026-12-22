@@ -12,8 +12,7 @@
   margin: 0 0 4px;
 }
 
-.page--collections .btn,
-.list-picker-panel .btn {
+.page--collections .btn {
   border-radius: 999px;
 }
 

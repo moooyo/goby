@@ -1,15 +1,18 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
+import { CollectionCreateForm } from '../components/CollectionCreateForm';
 import { EmptyState } from '../components/EmptyState';
 import { Icon } from '../components/Icons';
 import { MediaCard } from '../components/MediaCard';
 import { PosterPreviewProvider } from '../components/PosterPreview';
+import { api, type CollectionDetail, type ItemSummary } from '../lib/api.ts';
 import {
-  api,
-  type CollectionKind,
-  type CollectionVisibility,
-  type ItemSummary,
-} from '../lib/api.ts';
+  extractCollectionCoverPosters,
+  formatCollectionKind,
+  formatCollectionVisibility,
+  getCollectionCoverClass,
+  runWithConcurrency,
+} from '../lib/collections.ts';
 import {
   GENRE_OFFSET_LIMIT,
   GENRE_PAGE_SIZE,
@@ -30,21 +33,6 @@ function isListsSegment(routeQuery?: string): boolean {
   if (!routeQuery) return false;
   const raw = routeQuery.startsWith('?') ? routeQuery.slice(1) : routeQuery;
   return new URLSearchParams(raw).get('tab') === 'lists';
-}
-
-function formatCollectionKind(kind: CollectionKind): string {
-  return kind === 'boxset' ? '合集' : '片单';
-}
-
-function formatVisibility(visibility: CollectionVisibility): string {
-  switch (visibility) {
-    case 'public':
-      return '公开';
-    case 'shared':
-      return '共享';
-    default:
-      return '私有';
-  }
 }
 
 interface FavoritesPageProps {
@@ -74,13 +62,7 @@ export function FavoritesPage({
     error: boolean;
   }>({ kindKey: kind ?? 'all', items: [], loading: false, error: false });
 
-  // Create collection form state (reuses CollectionsPage creation flow).
   const [showCreateForm, setShowCreateForm] = useState(false);
-  const [newTitle, setNewTitle] = useState('');
-  const [newKind, setNewKind] = useState<CollectionKind>('playlist');
-  const [newVisibility, setNewVisibility] = useState<CollectionVisibility>('private');
-  const [newOverview, setNewOverview] = useState('');
-  const [creating, setCreating] = useState(false);
 
   const kindKey = kind ?? 'all';
   const query = useQuery(
@@ -102,7 +84,7 @@ export function FavoritesPage({
   const collections = collectionsQuery.data?.collections ?? [];
   const collectionsCount = collectionsQuery.data ? collections.length : undefined;
 
-  // Lazily hydrate up to 4 poster URLs per multi-item collection (capped at 4 concurrent requests).
+  // Lazily hydrate up to 4 poster URLs per multi-item collection via QueryCache (max 4 concurrent).
   const [collectionCovers, setCollectionCovers] = useState<Record<number, string[]>>({});
   const multiItemIdsKey = isLists
     ? collections
@@ -116,34 +98,42 @@ export function FavoritesPage({
     const targets = collections.filter((col) => col.item_count >= 2);
     if (!targets.length) return;
     const controller = new AbortController();
-    let cursor = 0;
 
-    async function worker() {
-      while (!controller.signal.aborted) {
-        const idx = cursor++;
-        if (idx >= targets.length) break;
-        const col = targets[idx]!;
-        try {
-          const detail = await api.getCollection(col.id, controller.signal);
-          if (controller.signal.aborted) return;
-          const urls = (detail.entries ?? [])
-            .map((entry) => entry.item?.poster_url || entry.item?.backdrop_url || '')
-            .filter(Boolean)
-            .slice(0, 4)
-            .map((raw) => api.resolveMediaUrl(raw));
-          if (urls.length > 0) {
-            setCollectionCovers((prev) => ({ ...prev, [col.id]: urls }));
-          }
-        } catch {
-          // Ignore individual cover fetch failures; single poster_url fallback stays visible.
-        }
+    // Synchronously seed from QueryCache so returning to this tab doesn't re-flash.
+    const cachedBatch: Record<number, string[]> = {};
+    for (const col of targets) {
+      const cached = queryCache.getQueryData<CollectionDetail>(['collections', 'detail', col.id]);
+      if (cached) {
+        const urls = extractCollectionCoverPosters(cached);
+        if (urls.length > 0) cachedBatch[col.id] = urls;
       }
     }
+    if (Object.keys(cachedBatch).length > 0) {
+      setCollectionCovers((prev) => ({ ...prev, ...cachedBatch }));
+    }
 
-    const concurrency = Math.min(4, targets.length);
-    void Promise.all(Array.from({ length: concurrency }, () => worker()));
+    const fetchedBatch: Record<number, string[]> = {};
+    void runWithConcurrency(targets, 4, controller.signal, async (col, sig) => {
+      try {
+        const detail = await queryCache.fetch(
+          ['collections', 'detail', col.id] as const,
+          (fetchSignal) => api.getCollection(col.id, fetchSignal),
+          { staleTimeMs: 30_000 },
+        );
+        if (sig.aborted) return;
+        const urls = extractCollectionCoverPosters(detail);
+        if (urls.length > 0) fetchedBatch[col.id] = urls;
+      } catch {
+        // Ignore individual cover fetch failures; single poster_url fallback stays visible.
+      }
+    }).then(() => {
+      if (!controller.signal.aborted && Object.keys(fetchedBatch).length > 0) {
+        setCollectionCovers((prev) => ({ ...prev, ...fetchedBatch }));
+      }
+    });
+
     return () => controller.abort();
-  }, [isLists, multiItemIdsKey]);
+  }, [isLists, multiItemIdsKey, queryCache]);
 
   const data = query.data;
   const movieCount = data?.kind_counts
@@ -170,18 +160,6 @@ export function FavoritesPage({
       onNavigateQuery(serializeVideoBrowseQuery({ kind: undefined, page: 1 }, false));
     }
   }, [isLists, kind, allCount, movieCount, seriesCount, onNavigateQuery]);
-
-  useEffect(() => {
-    if (!showCreateForm) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        setShowCreateForm(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showCreateForm]);
 
   const extraItems = extraState.kindKey === kindKey ? extraState.items : [];
   const loadingMore = extraState.kindKey === kindKey && extraState.loading;
@@ -222,31 +200,6 @@ export function FavoritesPage({
       setExtraState((prev) =>
         prev.kindKey === kindKey ? { ...prev, loading: false, error: true } : prev,
       );
-    }
-  }
-
-  async function handleCreateList(event: FormEvent) {
-    event.preventDefault();
-    const title = newTitle.trim();
-    if (!title || creating) return;
-    setCreating(true);
-    try {
-      const created = await api.createCollection({
-        kind: newKind,
-        title,
-        visibility: newVisibility,
-        overview: newOverview.trim() || undefined,
-      });
-      setNewTitle('');
-      setNewOverview('');
-      setShowCreateForm(false);
-      queryCache.invalidate('collections');
-      onNotify?.(`已创建${formatCollectionKind(created.kind)}「${created.title}」`);
-      onOpenCollection?.(created.id);
-    } catch (err) {
-      onNotify?.(err instanceof Error ? err.message : '无法创建片单。');
-    } finally {
-      setCreating(false);
     }
   }
 
@@ -320,76 +273,14 @@ export function FavoritesPage({
       {isLists ? (
         <>
           {showCreateForm && (
-            <form
-              className="collection-create-form"
-              onSubmit={handleCreateList}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') {
-                  e.stopPropagation();
-                  setShowCreateForm(false);
-                }
+            <CollectionCreateForm
+              onCancel={() => setShowCreateForm(false)}
+              onNotify={onNotify}
+              onCreated={(created) => {
+                setShowCreateForm(false);
+                onOpenCollection?.(created.id);
               }}
-            >
-              <div className="collection-create-form__row">
-                <label className="collection-field">
-                  <span>名称</span>
-                  <input
-                    type="text"
-                    required
-                    autoFocus
-                    placeholder="例如：周末科幻片单"
-                    value={newTitle}
-                    onChange={(e) => setNewTitle(e.target.value)}
-                  />
-                </label>
-
-                <label className="collection-field">
-                  <span>类型</span>
-                  <select
-                    value={newKind}
-                    onChange={(e) => setNewKind(e.target.value as CollectionKind)}
-                  >
-                    <option value="playlist">片单</option>
-                    <option value="boxset">合集</option>
-                  </select>
-                </label>
-
-                <label className="collection-field">
-                  <span>可见范围</span>
-                  <select
-                    value={newVisibility}
-                    onChange={(e) => setNewVisibility(e.target.value as CollectionVisibility)}
-                  >
-                    <option value="private">私有</option>
-                    <option value="shared">共享</option>
-                    <option value="public">公开</option>
-                  </select>
-                </label>
-              </div>
-
-              <label className="collection-field">
-                <span>简介（选填）</span>
-                <input
-                  type="text"
-                  placeholder="为片单写一段简介"
-                  value={newOverview}
-                  onChange={(e) => setNewOverview(e.target.value)}
-                />
-              </label>
-
-              <div className="collection-create-form__actions">
-                <button
-                  type="button"
-                  className="btn btn--ghost"
-                  onClick={() => setShowCreateForm(false)}
-                >
-                  取消
-                </button>
-                <button type="submit" className="btn btn--primary" disabled={creating || !newTitle.trim()}>
-                  {creating ? '创建中…' : '创建'}
-                </button>
-              </div>
-            </form>
+            />
           )}
 
           {collectionsQuery.error ? (
@@ -419,16 +310,7 @@ export function FavoritesPage({
                     : fallbackPoster
                       ? [fallbackPoster]
                       : [];
-                const coverClass =
-                  posters.length === 0
-                    ? 'is-empty'
-                    : posters.length === 1
-                      ? 'is-single'
-                      : posters.length === 2
-                        ? 'is-collage is-two'
-                        : posters.length === 3
-                          ? 'is-collage is-three'
-                          : 'is-collage';
+                const coverClass = getCollectionCoverClass(posters.length);
                 return (
                   <button
                     key={col.id}
@@ -450,7 +332,7 @@ export function FavoritesPage({
                     </span>
                     <strong>{col.title}</strong>
                     <small>
-                      {formatCollectionKind(col.kind)} · {formatVisibility(col.visibility)}
+                      {formatCollectionKind(col.kind)} · {formatCollectionVisibility(col.visibility)}
                     </small>
                   </button>
                 );

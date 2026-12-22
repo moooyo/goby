@@ -1,24 +1,32 @@
 import { useId, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
-import { DanmakuKeywordTags, parseDanmakuKeywordList } from '../../components/DanmakuKeywordTags.tsx';
+import { DanmakuKeywordTags } from '../../components/DanmakuKeywordTags.tsx';
 import { Icon } from '../../components/Icons';
 import {
   DANMAKU_AREAS,
   DANMAKU_DENSITIES,
+  DANMAKU_DENSITY_LABELS,
+  DANMAKU_FONT_SIZE_LABELS,
   DANMAKU_FONT_SIZES,
   DANMAKU_OPACITIES,
   DANMAKU_SPEEDS,
   DEFAULT_DANMAKU_APPEARANCE,
+  parseDanmakuKeywordList,
   type DanmakuAppearance,
 } from '../../lib/danmaku/appearance.ts';
 import type { DanmakuCandidate, DanmakuTarget } from '../../lib/danmaku/source.ts';
-import { blurOnPointerClick, type PanelAnchor, type PlayerLayoutMode } from './types.ts';
+import {
+  blurOnPointerClick,
+  buildPanelAnchorStyle,
+  getPanelLayoutClass,
+  type PanelAnchor,
+  type PlayerLayoutMode,
+} from './types.ts';
 import type { useDanmaku } from './useDanmaku.ts';
 
 type Danmaku = ReturnType<typeof useDanmaku>;
 type DanmakuPage = 'source' | 'style' | 'match';
 
-const DENSITY_LABELS = { low: '疏', normal: '适中', high: '密' } as const;
 const DENSITY_COUNTS = { low: '同屏约 10 条', normal: '同屏约 20 条', high: '同屏约 40 条' } as const;
 const AREA_DESCRIPTIONS: Record<(typeof DANMAKU_AREAS)[number], string> = {
   30: '上方 1/3',
@@ -32,18 +40,6 @@ function extractEpisodeBadge(candidate: DanmakuCandidate, index: number): string
   );
   const num = m?.[1] ?? m?.[2] ?? m?.[3];
   return num ? String(Number(num)) : String(index + 1);
-}
-
-function buildAnchorStyle(anchor: PanelAnchor | null | undefined): CSSProperties | undefined {
-  if (!anchor) return undefined;
-  return {
-    left: `${anchor.left}px`,
-    right: 'auto',
-    top: anchor.edge === 'top' ? `${anchor.top}px` : 'auto',
-    bottom: anchor.edge === 'bottom' ? `${anchor.bottom}px` : 'auto',
-    width: `${anchor.width}px`,
-    maxHeight: `${anchor.maxHeight}px`,
-  };
 }
 
 function formatOffsetLabel(offsetSec: number): string {
@@ -92,7 +88,6 @@ export function DanmakuPanel({
   metadataError,
   anchor,
   layoutMode = 'desktop',
-  onClose: _onClose,
   onRetryMetadata,
   onOptIn,
   offsetSec,
@@ -105,7 +100,6 @@ export function DanmakuPanel({
   metadataError: boolean;
   anchor?: PanelAnchor | null;
   layoutMode?: PlayerLayoutMode;
-  onClose: () => void;
   onRetryMetadata: () => void;
   onOptIn: () => void;
   offsetSec: number;
@@ -184,14 +178,7 @@ export function DanmakuPanel({
         error: '无法连接弹幕源',
       }[status];
 
-  const edgeClass =
-    layoutMode === 'desktop'
-      ? anchor?.edge === 'bottom'
-        ? 'player-panel--from-bottom'
-        : 'player-panel--from-top'
-      : layoutMode === 'landscape'
-        ? 'player-panel--drawer'
-        : 'player-panel--sheet';
+  const edgeClass = getPanelLayoutClass(layoutMode);
 
   return (
     <section
@@ -199,7 +186,7 @@ export function DanmakuPanel({
       tabIndex={-1}
       id={panelId}
       className={`player-panel danmaku-panel ${edgeClass}`}
-      style={layoutMode === 'desktop' ? buildAnchorStyle(anchor) : undefined}
+      style={buildPanelAnchorStyle(layoutMode, anchor)}
       role="dialog"
       aria-modal="true"
       aria-label={page === 'style' ? '弹幕外观' : page === 'match' ? '手动匹配' : '弹幕'}
@@ -539,7 +526,7 @@ export function DanmakuPanel({
                       update('fontSize', value);
                     }}
                   >
-                    {value < 1 ? '小' : value > 1 ? '大' : '标准'}
+                    {DANMAKU_FONT_SIZE_LABELS[value]}
                   </button>
                 ))}
               </div>
@@ -562,7 +549,7 @@ export function DanmakuPanel({
                       update('density', value);
                     }}
                   >
-                    {DENSITY_LABELS[value]}
+                    {DANMAKU_DENSITY_LABELS[value]}
                   </button>
                 ))}
               </div>

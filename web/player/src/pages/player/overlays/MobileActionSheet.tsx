@@ -1,4 +1,4 @@
-import { memo, useRef, type CSSProperties } from 'react';
+import { memo, useRef } from 'react';
 import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
 import { formatTimestampMs } from '../../../lib/format.ts';
 import { formatSubtitleOffsetMs, type SubtitleStyle } from '../../../lib/preferences.ts';
@@ -8,11 +8,16 @@ import {
   formatAudioOptionParts,
   formatAudioShortLabel,
   formatQualityOptionParts,
+  formatQualityShortLabel,
   formatSubtitleOptionParts,
   formatVideoFitLabelZh,
 } from '../playerLabels.ts';
 import { usePlayerHud, usePlayerUI } from '../playerUIContext.tsx';
-import { blurOnPointerClick, type PanelAnchor } from '../types.ts';
+import {
+  blurOnPointerClick,
+  buildPanelAnchorStyle,
+  getPanelLayoutClass,
+} from '../types.ts';
 
 const SPEED_GRID_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 
@@ -24,18 +29,6 @@ const SUBTITLE_STYLE_OPTIONS: readonly { value: SubtitleStyle; label: string }[]
 
 function formatSubtitleStyleLabel(style: SubtitleStyle): string {
   return SUBTITLE_STYLE_OPTIONS.find((opt) => opt.value === style)?.label ?? '阴影';
-}
-
-function buildAnchorStyle(anchor: PanelAnchor | null): CSSProperties | undefined {
-  if (!anchor) return undefined;
-  return {
-    left: `${anchor.left}px`,
-    right: 'auto',
-    top: anchor.edge === 'top' ? `${anchor.top}px` : 'auto',
-    bottom: anchor.edge === 'bottom' ? `${anchor.bottom}px` : 'auto',
-    width: `${anchor.width}px`,
-    maxHeight: `${anchor.maxHeight}px`,
-  };
 }
 
 const ChaptersPanelBody = memo(function ChaptersPanelBody() {
@@ -128,25 +121,17 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
   const currentAudioIdx = selectedAudioIdx ?? session?.selected_audio_idx;
   const activeAudioTrack = session?.audio_tracks.find((track) => track.index === currentAudioIdx);
   const audioSummary = formatAudioShortLabel(activeAudioTrack);
-  const activeQuality = ui.qualityOptions.find((option) => option.id === ui.activeQualityOptionId);
-  const qualitySummary = activeQuality?.height
-    ? activeQuality.height >= 2160
-      ? '4K'
-      : `${activeQuality.height}p`
-    : session?.tier === 'window_transcode'
-      ? '自动'
-      : '原画';
+  const qualitySummary = formatQualityShortLabel(
+    ui.qualityOptions,
+    ui.activeQualityOptionId,
+    session?.tier,
+  );
   const canTuneSubtitle =
     session !== null &&
     (selectedSubIdx >= 0 || ui.hasLocalSubtitle) &&
     session.subtitle_delivery !== 'burn_in';
   const isTranscodeAuto = session?.tier === 'window_transcode';
-  const deliveryLabel =
-    session?.tier === 'direct_play'
-      ? '原画直连'
-      : session?.tier === 'window_transcode'
-        ? '转码播放'
-        : '原画直连';
+  const deliveryLabel = isTranscodeAuto ? '转码播放' : '原画直连';
 
   const subtitleCount = (session?.subtitle_tracks.length ?? 0) + (ui.hasLocalSubtitle ? 1 : 0);
 
@@ -159,21 +144,14 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
   else if (ui.activePanel === 'chapters') panelTitle = '章节';
 
   const isNarrow = ui.activePanel === 'quality' || ui.activePanel === 'speed';
-  const edgeClass =
-    ui.layoutMode === 'desktop'
-      ? ui.panelAnchor?.edge === 'bottom'
-        ? 'player-panel--from-bottom'
-        : 'player-panel--from-top'
-      : ui.layoutMode === 'landscape'
-        ? 'player-panel--drawer'
-        : 'player-panel--sheet';
+  const edgeClass = getPanelLayoutClass(ui.layoutMode);
 
   return (
     <div
       ref={panelRef}
       tabIndex={-1}
       className={`player-panel ${edgeClass} ${isNarrow ? 'player-panel--narrow' : ''}`}
-      style={ui.layoutMode === 'desktop' ? buildAnchorStyle(ui.panelAnchor) : undefined}
+      style={buildPanelAnchorStyle(ui.layoutMode, ui.panelAnchor)}
       role="dialog"
       aria-modal="true"
       aria-label={panelTitle}

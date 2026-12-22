@@ -1,18 +1,8 @@
 import { memo } from 'react';
 import type { ItemDetail } from '../../lib/api.ts';
-import { formatEndClockTime } from './playerLabels.ts';
+import { formatDurationZh } from '../detail/detailHelpers.ts';
+import { formatEndClockTime, formatPlayerTitleParts } from './playerLabels.ts';
 import type { PlayerLayoutMode } from './types.ts';
-
-function formatHumanMinutes(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return '';
-  const totalMin = Math.max(1, Math.round(ms / 60_000));
-  const hours = Math.floor(totalMin / 60);
-  const mins = totalMin % 60;
-  if (hours > 0) {
-    return mins > 0 ? `${hours} 小时 ${mins} 分钟` : `${hours} 小时`;
-  }
-  return `${totalMin} 分钟`;
-}
 
 export interface PauseInfoProps {
   visible: boolean;
@@ -38,17 +28,10 @@ export const PauseInfo = memo(function PauseInfo({
   const isEpisode = item.kind === 'episode';
   const showName = isEpisode && seriesTitle ? seriesTitle : '';
   const mainTitle = item.title;
-  const seasonEp = isEpisode
-    ? [
-        item.group_num != null ? `第 ${item.group_num} 季` : '',
-        item.item_num != null ? `第 ${item.item_num} 集` : '',
-      ]
-        .filter(Boolean)
-        .join(' · ')
-    : '';
-  const totalText = formatHumanMinutes(durationMs);
+  const seasonEp = isEpisode ? formatPlayerTitleParts(item, seriesTitle).seasonEpisode : '';
+  const totalText = durationMs > 0 ? formatDurationZh(durationMs) : '';
   const remainingMs = Math.max(0, durationMs - positionMs);
-  const remainText = remainingMs > 0 ? formatHumanMinutes(remainingMs) : '';
+  const remainText = remainingMs > 0 ? formatDurationZh(remainingMs) : '';
   const endText = remainingMs > 0 ? formatEndClockTime(remainingMs, playbackRate) : '';
   const overview = item.overview?.trim() || '';
 

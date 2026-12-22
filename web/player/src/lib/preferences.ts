@@ -55,6 +55,23 @@ const LANG_ALIASES: Record<string, readonly string[]> = {
   deu: ['de', 'deu', 'ger', 'german'],
 };
 
+const TRADITIONAL_CHINESE_ALIASES = new Set(['zh-tw', 'zh-hk', 'zh-hant', 'cht']);
+
+/**
+ * Display-only canonicalization for settings selectors: maps legacy aliases
+ * like `chi`/`cmn`/`zh` to `zho` while preserving Traditional Chinese (`zh-tw`)
+ * as a distinct subtitle option. Never writes back to stored preferences.
+ */
+export function normalizeDisplayLanguageCode(raw: string): string {
+  const code = raw.trim().toLowerCase().replace(/_/g, '-');
+  if (!code || code === 'off') return code;
+  if (TRADITIONAL_CHINESE_ALIASES.has(code)) return 'zh-tw';
+  for (const [canonical, aliases] of Object.entries(LANG_ALIASES)) {
+    if (aliases.includes(code)) return canonical;
+  }
+  return code;
+}
+
 function clampNumber(val: unknown, fallback: number, min: number, max: number): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
   return Math.min(max, Math.max(min, val));

@@ -1,11 +1,18 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
+import { CollectionCreateForm } from '../components/CollectionCreateForm';
 import {
   api,
   type CollectionKind,
   type CollectionVisibility,
   type ItemSummary,
 } from '../lib/api.ts';
+import {
+  extractCollectionCoverPosters,
+  formatCollectionKind,
+  formatCollectionVisibility,
+  getCollectionCoverClass,
+} from '../lib/collections.ts';
 import { formatDurationZh } from './detail/detailHelpers.ts';
 import { Icon } from '../components/Icons';
 import { chineseKindLabels } from '../components/MediaCard';
@@ -24,21 +31,6 @@ interface CollectionsPageProps {
 
 type KindFilter = 'all' | CollectionKind;
 
-function formatCollectionKind(kind: CollectionKind): string {
-  return kind === 'boxset' ? '合集' : '片单';
-}
-
-function formatVisibility(visibility: CollectionVisibility): string {
-  switch (visibility) {
-    case 'public':
-      return '公开';
-    case 'shared':
-      return '共享';
-    default:
-      return '私有';
-  }
-}
-
 export function CollectionsPage({
   collectionId,
   currentUserId,
@@ -53,12 +45,7 @@ export function CollectionsPage({
   const [kindFilter, setKindFilter] = useState<KindFilter>('all');
   const [busy, setBusy] = useState(false);
 
-  // Create form state.
   const [showCreateForm, setShowCreateForm] = useState(false);
-  const [newTitle, setNewTitle] = useState('');
-  const [newKind, setNewKind] = useState<CollectionKind>('playlist');
-  const [newVisibility, setNewVisibility] = useState<CollectionVisibility>('private');
-  const [newOverview, setNewOverview] = useState('');
 
   // Edit form state (collection detail).
   const [showEditForm, setShowEditForm] = useState(false);
@@ -71,17 +58,16 @@ export function CollectionsPage({
   const [dropIndex, setDropIndex] = useState<number | null>(null);
 
   useEffect(() => {
-    if (!showCreateForm && !showEditForm) return;
+    if (!showEditForm) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        setShowCreateForm(false);
         setShowEditForm(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showCreateForm, showEditForm]);
+  }, [showEditForm]);
 
   const listQuery = useQuery(
     collectionId ? null : (['collections', 'list', kindFilter] as const),
@@ -111,31 +97,6 @@ export function CollectionsPage({
     setEditOverview(detail.overview ?? '');
     setEditVisibility(detail.visibility);
     setShowEditForm(true);
-  }
-
-  async function handleCreateSubmit(event: FormEvent) {
-    event.preventDefault();
-    const title = newTitle.trim();
-    if (!title || busy) return;
-    setBusy(true);
-    try {
-      const created = await api.createCollection({
-        kind: newKind,
-        title,
-        visibility: newVisibility,
-        overview: newOverview.trim() || undefined,
-      });
-      setNewTitle('');
-      setNewOverview('');
-      setShowCreateForm(false);
-      queryCache.invalidate('collections');
-      onNotify(`已创建${formatCollectionKind(created.kind)}「${created.title}」`);
-      onOpenCollection(created.id);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : '无法创建片单。');
-    } finally {
-      setBusy(false);
-    }
   }
 
   async function handleEditSubmit(event: FormEvent) {
@@ -266,13 +227,8 @@ export function CollectionsPage({
     const canManage = isAdmin || detail.owner_user_id === currentUserId;
     const canEdit = Boolean(detail.can_edit ?? canManage);
     const entries = detail.entries ?? [];
-    const coverPosters = entries
-      .map((entry) => entry.item?.poster_url || entry.item?.backdrop_url || '')
-      .filter(Boolean)
-      .slice(0, 4)
-      .map((raw) => api.resolveMediaUrl(raw));
-    const backdropSrc =
-      coverPosters[0] || (detail.poster_url ? api.resolveMediaUrl(detail.poster_url) : '');
+    const coverPosters = extractCollectionCoverPosters(detail);
+    const backdropSrc = coverPosters[0] || '';
 
     return (
       <div className="page page--collections catalog-handoff catalog-handoff--collections collection-detail">
@@ -296,7 +252,7 @@ export function CollectionsPage({
 
           <header className="collection-hero">
             <div
-              className={`collection-hero__cover ${coverPosters.length === 1 ? 'is-single' : ''} ${coverPosters.length === 2 ? 'is-two' : ''} ${coverPosters.length === 3 ? 'is-three' : ''} ${coverPosters.length === 0 ? 'is-empty' : ''}`}
+              className={`collection-hero__cover ${getCollectionCoverClass(coverPosters.length)}`}
               aria-hidden="true"
             >
               {coverPosters.length > 0 ? (
@@ -313,7 +269,7 @@ export function CollectionsPage({
             <div className="collection-hero__copy">
               <div className="collection-hero__kicker">
                 <span>{formatCollectionKind(detail.kind)}</span>
-                <span>{formatVisibility(detail.visibility)}</span>
+                <span>{formatCollectionVisibility(detail.visibility)}</span>
                 <span>{detail.item_count} 项作品</span>
               </div>
               <h1>{detail.title}</h1>
@@ -588,69 +544,14 @@ export function CollectionsPage({
       </header>
 
       {showCreateForm && (
-        <form
-          className="collection-create-form"
-          onSubmit={handleCreateSubmit}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.stopPropagation();
-              setShowCreateForm(false);
-            }
+        <CollectionCreateForm
+          onCancel={() => setShowCreateForm(false)}
+          onNotify={onNotify}
+          onCreated={(created) => {
+            setShowCreateForm(false);
+            onOpenCollection(created.id);
           }}
-        >
-          <div className="collection-create-form__row">
-            <label className="collection-field">
-              <span>名称</span>
-              <input
-                type="text"
-                required
-                autoFocus
-                placeholder="例如：周末科幻片单"
-                value={newTitle}
-                onChange={(e) => setNewTitle(e.target.value)}
-              />
-            </label>
-
-            <label className="collection-field">
-              <span>类型</span>
-              <select
-                value={newKind}
-                onChange={(e) => setNewKind(e.target.value as CollectionKind)}
-              >
-                <option value="playlist">片单</option>
-                <option value="boxset">合集</option>
-              </select>
-            </label>
-
-            <label className="collection-field">
-              <span>可见范围</span>
-              <select
-                value={newVisibility}
-                onChange={(e) => setNewVisibility(e.target.value as CollectionVisibility)}
-              >
-                <option value="private">私有</option>
-                <option value="shared">共享</option>
-                <option value="public">公开</option>
-              </select>
-            </label>
-          </div>
-
-          <label className="collection-field">
-            <span>简介（选填）</span>
-            <input
-              type="text"
-              placeholder="为片单写一段简介"
-              value={newOverview}
-              onChange={(e) => setNewOverview(e.target.value)}
-            />
-          </label>
-
-          <div className="collection-create-form__actions">
-            <button type="submit" className="btn btn--primary" disabled={busy || !newTitle.trim()}>
-              创建
-            </button>
-          </div>
-        </form>
+        />
       )}
 
       <div className="catalog-handoff__segments" role="group" aria-label="片单类型">
@@ -731,7 +632,7 @@ export function CollectionsPage({
                   <strong>{col.title}</strong>
                   <div className="collection-card__sub">
                     <span>{formatCollectionKind(col.kind)}</span>
-                    <span>{formatVisibility(col.visibility)}</span>
+                    <span>{formatCollectionVisibility(col.visibility)}</span>
                     <span>{col.item_count} 项作品</span>
                   </div>
                   {col.overview && <p className="collection-card__overview">{col.overview}</p>}

@@ -9,6 +9,7 @@ import {
   deriveSubtitleDisplayTitle,
   extractSupportedSubtitleExtension,
   filterCalibratableMarkers,
+  formatChineseMediaSubtitle,
 } from './detailHelpers.ts';
 
 const MARKER_KINDS: readonly { value: 'intro' | 'credits' | 'recap'; label: string }[] = [
@@ -61,13 +62,7 @@ export function DetailAdminToolsSection({
   const totalDurationMs = Math.max(asset.duration_ms ?? 0, detail.duration_ms ?? 0, 1);
   const targetLabel =
     detail.kind === 'episode'
-      ? [
-          detail.group_num != null ? `第 ${detail.group_num} 季` : '',
-          detail.item_num != null ? `第 ${detail.item_num} 集` : '',
-          detail.title,
-        ]
-          .filter(Boolean)
-          .join(' · ')
+      ? formatChineseMediaSubtitle(detail, detail.title)
       : detail.title;
 
   function pickSubtitleFile(file: File | null) {
@@ -414,7 +409,7 @@ export function DetailAdminToolsSection({
             </span>
             <button
               type="submit"
-              className={`admin-primary ${!subFile || adminBusy ? 'is-disabled' : ''}`}
+              className="admin-primary"
               disabled={adminBusy || !subFile}
             >
               {adminBusy ? '上传中…' : '上传字幕'}

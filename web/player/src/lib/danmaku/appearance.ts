@@ -8,6 +8,18 @@ export const DANMAKU_FONT_SIZES = [0.75, 1, 1.25] as const;
 export const DANMAKU_DENSITIES = ['low', 'normal', 'high'] as const;
 export const DANMAKU_KEYWORD_LIMIT = 1024;
 
+export const DANMAKU_DENSITY_LABELS: Record<(typeof DANMAKU_DENSITIES)[number], string> = {
+  low: '疏',
+  normal: '适中',
+  high: '密',
+};
+
+export const DANMAKU_FONT_SIZE_LABELS: Record<(typeof DANMAKU_FONT_SIZES)[number], string> = {
+  0.75: '小',
+  1: '标准',
+  1.25: '大',
+};
+
 export interface DanmakuAppearance {
   area: (typeof DANMAKU_AREAS)[number];
   speed: (typeof DANMAKU_SPEEDS)[number];
@@ -27,6 +39,11 @@ export const DEFAULT_DANMAKU_APPEARANCE: Readonly<DanmakuAppearance> = {
 
 export function cleanDanmakuKeywords(input: string): string {
   return input.slice(0, DANMAKU_KEYWORD_LIMIT).split(/\r?\n/).map((word) => word.trim()).filter(Boolean).join('\n');
+}
+
+export function parseDanmakuKeywordList(value: string): string[] {
+  if (!value) return [];
+  return cleanDanmakuKeywords(value).split('\n').filter(Boolean);
 }
 
 type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem'>;

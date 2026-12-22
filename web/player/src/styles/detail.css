@@ -3,21 +3,6 @@
   margin-bottom: 20px;
 }
 
-.page--collections .detail-kicker {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  font-size: 13px;
-  color: var(--ink3);
-  margin-bottom: 8px;
-}
-
-.detail-overview {
-  color: var(--ink2);
-  line-height: 1.65;
-  max-width: 72ch;
-}
-
 .episode-list {
   display: flex;
   flex-direction: column;
@@ -401,7 +386,6 @@
   background: #fff;
 }
 
-.admin-primary.is-disabled,
 .admin-primary:disabled {
   background: rgba(255, 255, 255, .1);
   color: rgba(243, 242, 240, .38);

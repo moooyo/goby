@@ -229,7 +229,7 @@ function HomeFeatured({
   const featuredDetail = useQuery(
     ['item', selected.id] as const,
     (signal) => api.getItem(selected.id, signal),
-    { staleTimeMs: 30_000 },
+    { staleTimeMs: 5 * 60_000 },
   );
   const featuredOverview = featuredDetail.data?.overview?.trim() || '';
 

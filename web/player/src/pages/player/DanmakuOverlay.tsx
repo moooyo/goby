@@ -133,6 +133,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
 
   // Update bottom fixed baseline in place whenever subtitle position changes, avoiding layout rebuild flicker.
   useEffect(() => {
+    if (!showBottom) return;
     const canvas = canvasRef.current;
     const layout = layoutRef.current;
     if (!canvas || !layout || metricsRef.current.height <= 0) return;
@@ -145,9 +146,10 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       subBottomOffset,
       subFontScale,
     );
-    layout.setBottomBaseline(nextBaseline);
-    redrawRef.current();
-  }, [layoutMode, isChromeHidden, subBottomOffset, subFontScale]);
+    if (layout.setBottomBaseline(nextBaseline)) {
+      redrawRef.current();
+    }
+  }, [showBottom, layoutMode, isChromeHidden, subBottomOffset, subFontScale]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -244,15 +246,17 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = 1;
       const bp = baselineParamsRef.current;
-      const bottomBaseline = computeBottomBaseline(
-        canvas,
-        height,
-        lineHeight,
-        bp.layoutMode,
-        bp.isChromeHidden,
-        bp.subBottomOffset,
-        bp.subFontScale,
-      );
+      const bottomBaseline = showBottom
+        ? computeBottomBaseline(
+            canvas,
+            height,
+            lineHeight,
+            bp.layoutMode,
+            bp.isChromeHidden,
+            bp.subBottomOffset,
+            bp.subFontScale,
+          )
+        : height;
       metricsRef.current = { height, lineHeight };
       layoutRef.current = new DanmakuLayout(comments, width, height, lineHeight, {
         speed,

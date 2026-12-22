@@ -8,16 +8,13 @@ const SAMPLE_INTERVAL_MS = 800;
 
 function hasBlackBars(
   video: HTMLVideoElement,
-  viewport: HTMLElement | null,
-  videoFit: VideoFitMode,
+  boxW: number,
+  boxH: number,
   layoutMode: PlayerLayoutMode,
 ): boolean {
-  if (videoFit === 'cover' || videoFit === 'fill') return false;
   if (layoutMode === 'portrait') return true;
   const vw = video.videoWidth;
   const vh = video.videoHeight;
-  const boxW = viewport?.clientWidth ?? video.clientWidth;
-  const boxH = viewport?.clientHeight ?? video.clientHeight;
   if (!vw || !vh || boxW < 16 || boxH < 16) return false;
   const boxRatio = boxW / boxH;
   const videoRatio = vw / vh;
@@ -39,26 +36,26 @@ export const AmbientLight = memo(function AmbientLight({
   viewportRef,
   videoFit,
   layoutMode,
-  paused,
 }: AmbientLightProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
   const canvasARef = useRef<HTMLCanvasElement>(null);
   const canvasBRef = useRef<HTMLCanvasElement>(null);
   const activeSlotRef = useRef<0 | 1>(0);
-  const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
-  const [hasSample, setHasSample] = useState(false);
   const [failed, setFailed] = useState(false);
 
+  const canFillBars = enabled && videoFit !== 'cover' && videoFit !== 'fill';
+
   useEffect(() => {
-    if (!enabled) {
-      setHasSample(false);
+    if (!canFillBars) {
       setFailed(false);
       return undefined;
     }
 
     const video = videoRef.current;
+    const container = containerRef.current;
     const canvasA = canvasARef.current;
     const canvasB = canvasBRef.current;
-    if (!video || !canvasA || !canvasB) return undefined;
+    if (!video || !container || !canvasA || !canvasB) return undefined;
 
     const ctxA = canvasA.getContext('2d', { alpha: false });
     const ctxB = canvasB.getContext('2d', { alpha: false });
@@ -72,12 +69,19 @@ export const AmbientLight = memo(function AmbientLight({
     let timer: number | undefined;
     let disposed = false;
     let staticSampled = false;
+    const viewport = viewportRef.current;
+    let boxW = viewport?.clientWidth ?? video.clientWidth;
+    let boxH = viewport?.clientHeight ?? video.clientHeight;
+
+    const syncVisibility = (visible: boolean) => {
+      container.classList.toggle('is-visible', visible);
+    };
 
     const drawFrame = (): boolean => {
       if (disposed || document.hidden) return false;
       if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return false;
-      if (!hasBlackBars(video, viewportRef.current, videoFit, layoutMode)) {
-        setHasSample(false);
+      if (!hasBlackBars(video, boxW, boxH, layoutMode)) {
+        syncVisibility(false);
         return false;
       }
       const nextSlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
@@ -87,13 +91,13 @@ export const AmbientLight = memo(function AmbientLight({
         targetCtx.drawImage(video, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
       } catch {
         setFailed(true);
-        setHasSample(false);
+        syncVisibility(false);
         return false;
       }
       activeSlotRef.current = nextSlot;
-      setActiveSlot(nextSlot);
-      setHasSample(true);
-      setFailed(false);
+      canvasA.classList.toggle('is-active', nextSlot === 0);
+      canvasB.classList.toggle('is-active', nextSlot === 1);
+      syncVisibility(true);
       return true;
     };
 
@@ -114,7 +118,7 @@ export const AmbientLight = memo(function AmbientLight({
         return;
       }
       drawFrame();
-      if (paused || video.paused || video.ended) return;
+      if (video.paused || video.ended) return;
       timer = window.setInterval(() => {
         if (document.hidden || video.paused || video.ended) {
           stopPolling();
@@ -137,6 +141,22 @@ export const AmbientLight = memo(function AmbientLight({
       }
     };
 
+    let resizeObserver: ResizeObserver | undefined;
+    if (viewport && typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver((entries) => {
+        const rect = entries[0]?.contentRect;
+        if (!rect) return;
+        boxW = rect.width;
+        boxH = rect.height;
+        if (!hasBlackBars(video, boxW, boxH, layoutMode)) {
+          syncVisibility(false);
+        } else if (!reducedMotion || !staticSampled) {
+          drawFrame();
+        }
+      });
+      resizeObserver.observe(viewport);
+    }
+
     video.addEventListener('loadeddata', handleReadyFrame);
     video.addEventListener('seeked', handleReadyFrame);
     video.addEventListener('play', startPolling);
@@ -149,6 +169,7 @@ export const AmbientLight = memo(function AmbientLight({
     return () => {
       disposed = true;
       stopPolling();
+      resizeObserver?.disconnect();
       video.removeEventListener('loadeddata', handleReadyFrame);
       video.removeEventListener('seeked', handleReadyFrame);
       video.removeEventListener('play', startPolling);
@@ -156,13 +177,14 @@ export const AmbientLight = memo(function AmbientLight({
       video.removeEventListener('ended', stopPolling);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [enabled, videoRef, viewportRef, videoFit, layoutMode, paused]);
+  }, [canFillBars, videoRef, viewportRef, layoutMode]);
 
-  if (!enabled || failed) return null;
+  if (!canFillBars || failed) return null;
 
   return (
     <div
-      className={`player-ambient ${hasSample ? 'is-visible' : ''}`}
+      ref={containerRef}
+      className="player-ambient"
       data-testid="player-ambient-light"
       aria-hidden="true"
     >
@@ -170,13 +192,13 @@ export const AmbientLight = memo(function AmbientLight({
         ref={canvasARef}
         width={SAMPLE_WIDTH}
         height={SAMPLE_HEIGHT}
-        className={`player-ambient__canvas ${activeSlot === 0 ? 'is-active' : ''}`}
+        className="player-ambient__canvas is-active"
       />
       <canvas
         ref={canvasBRef}
         width={SAMPLE_WIDTH}
         height={SAMPLE_HEIGHT}
-        className={`player-ambient__canvas ${activeSlot === 1 ? 'is-active' : ''}`}
+        className="player-ambient__canvas"
       />
       <div className="player-ambient__veil" />
     </div>

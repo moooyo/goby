@@ -1,6 +1,12 @@
 import { useState, type KeyboardEvent } from 'react';
 import { Icon } from './Icons';
-import { cleanDanmakuKeywords, DANMAKU_KEYWORD_LIMIT } from '../lib/danmaku/appearance.ts';
+import {
+  cleanDanmakuKeywords,
+  DANMAKU_KEYWORD_LIMIT,
+  parseDanmakuKeywordList,
+} from '../lib/danmaku/appearance.ts';
+
+export { parseDanmakuKeywordList };
 
 export interface DanmakuKeywordTagsProps {
   value: string;
@@ -9,13 +15,6 @@ export interface DanmakuKeywordTagsProps {
   placeholder?: string;
   ariaLabel?: string;
   inputId?: string;
-}
-
-export function parseDanmakuKeywordList(value: string): string[] {
-  if (!value) return [];
-  return cleanDanmakuKeywords(value)
-    .split('\n')
-    .filter(Boolean);
 }
 
 export function DanmakuKeywordTags({
