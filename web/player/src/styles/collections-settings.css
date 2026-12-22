@@ -541,6 +541,10 @@
   gap: 4px;
 }
 
+.list-picker-panel:focus {
+  outline: none;
+}
+
 .list-picker-panel__header {
   display: flex;
   align-items: center;

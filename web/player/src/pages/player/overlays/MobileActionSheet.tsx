@@ -97,12 +97,11 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
 
   const isHandledPanel = ui.activePanel !== null && ui.activePanel !== 'danmaku';
 
-  useModalFocusTrap({ active: isHandledPanel, containerRef: panelRef });
+  useModalFocusTrap({ active: isHandledPanel, containerRef: panelRef, initialFocusRef: panelRef });
 
   const {
     item,
     session,
-    nextEpisode,
     selectedAudioIdx,
     selectedSubIdx,
     secondarySubIdx,
@@ -113,7 +112,6 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
     (s) => ({
       item: s.item?.id === ui.itemId ? s.item : null,
       session: s.session?.item_id === ui.itemId ? s.session : null,
-      nextEpisode: s.nextEpisode,
       selectedAudioIdx: s.selectedAudioIdx,
       selectedSubIdx: s.selectedSubIdx,
       secondarySubIdx: s.secondarySubIdx,
@@ -300,7 +298,7 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
               }}
             >
               <span>载入本地字幕</span>
-              <span className="player-pop-val">›</span>
+              <span className="player-pop-val">.srt .ass .vtt ›</span>
             </button>
 
             {ui.hasLocalSubtitle && (
@@ -697,7 +695,7 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
             >
               <span>
                 环境光
-                <span className="player-pop-row-sub">用画面颜色填充黑边</span>
+                <span className="player-pop-row-inline-sub">用画面颜色填充黑边</span>
               </span>
               <span
                 className={`player-mini-sw ${ui.ambientLightEnabled ? 'on' : ''}`}
@@ -727,10 +725,9 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
             </button>
           </div>
 
-          {((ui.layoutMode === 'landscape' && ui.qualityOptions.length > 0) ||
-            ui.layoutMode === 'portrait') && (
+          {ui.layoutMode !== 'desktop' && (
             <div className="player-pop-sec player-pop-sec--compact">
-              {ui.layoutMode === 'portrait' && session && session.audio_tracks.length > 0 && (
+              {session && session.audio_tracks.length > 0 && (
                 <button
                   type="button"
                   className="player-pop-row is-btn"
@@ -760,20 +757,18 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
                 </button>
               )}
 
-              {ui.layoutMode === 'portrait' && (
-                <button
-                  type="button"
-                  className="player-pop-row is-btn"
-                  data-testid="more-speed-btn"
-                  onClick={(e) => {
-                    blurOnPointerClick(e);
-                    ui.onSetActivePanel('speed');
-                  }}
-                >
-                  <span>播放速度</span>
-                  <span className="player-pop-val">{playbackRate}× ›</span>
-                </button>
-              )}
+              <button
+                type="button"
+                className="player-pop-row is-btn"
+                data-testid="more-speed-btn"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  ui.onSetActivePanel('speed');
+                }}
+              >
+                <span>播放速度</span>
+                <span className="player-pop-val">{playbackRate}× ›</span>
+              </button>
             </div>
           )}
 
@@ -789,22 +784,9 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
                 }}
               >
                 <span>{isPip ? '退出画中画' : '画中画'}</span>
-                <span className="player-pop-val">{isPip ? '✓' : 'P ›'}</span>
-              </button>
-            )}
-
-            {nextEpisode && ui.hasEpisodes && ui.layoutMode === 'portrait' && (
-              <button
-                type="button"
-                className="player-pop-row is-btn"
-                onClick={(e) => {
-                  blurOnPointerClick(e);
-                  closePanel();
-                  ui.onPlayNextEpisode();
-                }}
-              >
-                <span>下一集</span>
-                <span className="player-pop-val">N ›</span>
+                <span className="player-pop-val">
+                  {isPip ? '✓' : <kbd className="player-pop-key">P</kbd>}
+                </span>
               </button>
             )}
 
@@ -818,7 +800,9 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
               }}
             >
               <span>播放信息</span>
-              <span className="player-pop-val">{ui.showStats ? 'I ✓' : 'I ›'}</span>
+              <span className="player-pop-val">
+                {ui.showStats ? '✓' : <kbd className="player-pop-key">I</kbd>}
+              </span>
             </button>
 
             {ui.layoutMode !== 'portrait' && (
@@ -832,7 +816,9 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
                 }}
               >
                 <span>键盘快捷键</span>
-                <span className="player-pop-val">? ›</span>
+                <span className="player-pop-val">
+                  <kbd className="player-pop-key">?</kbd>
+                </span>
               </button>
             )}
           </div>

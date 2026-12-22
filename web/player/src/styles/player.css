@@ -60,7 +60,7 @@
   left: 0;
   width: min(520px, 50vw);
   height: 300px;
-  background: radial-gradient(closest-side at 0 0, rgb(6 6 7 / 58%), rgb(6 6 7 / 0%));
+  background: radial-gradient(ellipse 100% 100% at 0 0, rgb(6 6 7 / 58%) 0%, rgb(6 6 7 / 0%) 72%);
 }
 
 .player-viewport::after {
@@ -401,14 +401,17 @@
   position: absolute;
   inset: 0;
   z-index: 1;
-  display: grid;
-  place-items: center;
+  display: block;
   overflow: hidden;
 }
 
 .player-video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
+  min-width: 0;
+  min-height: 0;
   object-fit: contain;
   background: transparent;
   transition: filter .6s ease;
@@ -1065,6 +1068,13 @@
     height: 40px;
     border-radius: 11px;
     font-size: 12.5px;
+  }
+
+  .player-bar-btn.player-back {
+    width: 38px;
+    min-width: 38px;
+    height: 38px;
+    border-radius: 50%;
   }
 
   .player-toggle {

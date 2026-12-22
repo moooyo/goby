@@ -1330,15 +1330,28 @@ function PlayerPageBody({
               />
             </div>
 
-            {!hideMediaOverlays && primaryVttLines.length > 0 && (
-              <div className="player-primary-sub" data-testid="player-primary-sub" aria-live="off">
-                {primaryVttLines.map((line, i) => (
-                  <div key={i} className="player-primary-sub__line" dir="auto">
-                    {line}
-                  </div>
-                ))}
-              </div>
-            )}
+            {!hideMediaOverlays && primaryVttLines.length > 0 && (() => {
+              const splitLines = primaryVttLines
+                .flatMap((line) => line.split(/\r?\n/))
+                .filter((line) => line.length > 0);
+              const isBilingualSecond = (idx: number) =>
+                idx > 0 &&
+                /\p{Script=Han}/u.test(splitLines[0] ?? '') &&
+                !/\p{Script=Han}/u.test(splitLines[idx] ?? '');
+              return (
+                <div className="player-primary-sub" data-testid="player-primary-sub" aria-live="off">
+                  {splitLines.map((line, i) => (
+                    <div
+                      key={i}
+                      className={`player-primary-sub__line${isBilingualSecond(i) ? ' is-second' : ''}`}
+                      dir="auto"
+                    >
+                      {line}
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
             {!hideMediaOverlays && <SecondarySubtitleOverlay videoRef={videoRef} />}
 
             <PauseInfo

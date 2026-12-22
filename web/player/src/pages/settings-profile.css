@@ -575,6 +575,50 @@
   }
 }
 
+.settings-chips {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.settings-chips button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 14px 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(243, 242, 240, 0.6);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+}
+
+.settings-chips button i {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  border: 1.5px solid currentColor;
+  font-style: normal;
+}
+
+.settings-chips button.is-active {
+  border-color: rgba(255, 255, 255, 0.3);
+  background: rgba(255, 255, 255, 0.1);
+  color: #f3f2f0;
+}
+
+.settings-chips button.is-active i {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #16130e;
+}
+
 .settings-keywords-row {
   align-items: flex-start;
 }
@@ -740,16 +784,34 @@
 }
 
 .settings-device {
+  display: flex;
+  align-items: center;
+  gap: 14px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.settings-device > div:first-child,
+.settings-device-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(243, 242, 240, 0.8);
+}
+
+.settings-device-main {
+  min-width: 0;
+}
+
+.settings-device-name,
 .settings-device-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 10px;
+  gap: 4px 8px;
 }
 
 .settings-device-meta {

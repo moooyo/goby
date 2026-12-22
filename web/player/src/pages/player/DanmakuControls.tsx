@@ -123,7 +123,7 @@ export function DanmakuPanel({
   const { enabled, setEnabled, status, candidates, selected, counts, select, search, retry } =
     danmaku;
 
-  useModalFocusTrap({ active: true, containerRef: panelRef });
+  useModalFocusTrap({ active: true, containerRef: panelRef, initialFocusRef: panelRef });
 
   const sameAnimeEpisodes = useMemo(() => {
     if (!selected) return [] as readonly DanmakuCandidate[];

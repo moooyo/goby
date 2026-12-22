@@ -471,15 +471,18 @@ function DanmakuAppearanceSection() {
           />
         </div>
         <div className="settings-row">
-          <span className="settings-row-label">弹幕类型</span>
-          <div className="settings-segments" role="group" aria-label="弹幕类型">
+          <span className="settings-row-label">显示的弹幕</span>
+          <div className="settings-chips" role="group" aria-label="显示的弹幕">
             <button
               type="button"
               className={appearance.showScrolling ? 'is-active' : undefined}
               aria-pressed={appearance.showScrolling}
               onClick={() => updateAppearance({ showScrolling: !appearance.showScrolling })}
             >
-              滚动
+              <i aria-hidden="true">
+                {appearance.showScrolling && <Icon name="check" size={11} strokeWidth={3} />}
+              </i>
+              <span>滚动</span>
             </button>
             <button
               type="button"
@@ -487,7 +490,10 @@ function DanmakuAppearanceSection() {
               aria-pressed={appearance.showTop}
               onClick={() => updateAppearance({ showTop: !appearance.showTop })}
             >
-              顶部
+              <i aria-hidden="true">
+                {appearance.showTop && <Icon name="check" size={11} strokeWidth={3} />}
+              </i>
+              <span>顶部</span>
             </button>
             <button
               type="button"
@@ -495,7 +501,10 @@ function DanmakuAppearanceSection() {
               aria-pressed={appearance.showBottom}
               onClick={() => updateAppearance({ showBottom: !appearance.showBottom })}
             >
-              底部
+              <i aria-hidden="true">
+                {appearance.showBottom && <Icon name="check" size={11} strokeWidth={3} />}
+              </i>
+              <span>底部</span>
             </button>
           </div>
         </div>
@@ -554,12 +563,6 @@ function InterfaceSettingsSection() {
           checked={motionEnabled}
           onToggle={(next) => setBackgroundMotion(next)}
         />
-        <SwitchRow
-          label="播放器环境光"
-          description="用画面的颜色填充黑边，画面以外不再是纯黑"
-          checked={ambientEnabled}
-          onToggle={handleToggleAmbient}
-        />
         <div className="settings-row settings-stage-priority">
           <span className="settings-row-label" id="settings-stage-priority-title">
             背景素材优先级
@@ -612,6 +615,12 @@ function InterfaceSettingsSection() {
             onChange={(next) => backgroundSource.setValue(next)}
           />
         </div>
+        <SwitchRow
+          label="播放器环境光"
+          description="用画面的颜色填充黑边，画面以外不再是纯黑"
+          checked={ambientEnabled}
+          onToggle={handleToggleAmbient}
+        />
       </div>
     </section>
   );
@@ -1159,19 +1168,25 @@ export function SettingsPage({
                 {sessions.map((device) => (
                   <li key={device.id} className="settings-row">
                     <div className="settings-device">
-                      <div>
-                        <strong>{device.client_name || 'Goby 客户端'}</strong>
-                        {device.is_current && <span className="settings-device-badge">当前设备</span>}
-                      </div>
-                      <div className="settings-device-meta">
-                        <span>
-                          {device.protocol === 'native'
-                            ? '原生客户端'
-                            : device.protocol === 'emby'
-                              ? 'Emby 客户端'
-                              : device.protocol}
-                        </span>
-                        <span>最近活跃 {formatRelativeSessionTime(device.last_seen_at)}</span>
+                      <span className="settings-device-icon" aria-hidden="true">
+                        <Icon name="tv" size={20} strokeWidth={1.8} />
+                      </span>
+                      <div className="settings-device-main">
+                        <div className="settings-device-name">
+                          <strong>{device.client_name || 'Goby 客户端'}</strong>
+                          {device.is_current && <span className="settings-device-badge">当前设备</span>}
+                        </div>
+                        <div className="settings-device-meta">
+                          <span>
+                            {device.protocol === 'native'
+                              ? '原生客户端'
+                              : device.protocol === 'emby'
+                                ? 'Emby 客户端'
+                                : device.protocol}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>最近活跃 {formatRelativeSessionTime(device.last_seen_at)}</span>
+                        </div>
                       </div>
                     </div>
                     {!device.is_current && (

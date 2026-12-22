@@ -72,13 +72,14 @@ export function SearchGenreCards({
     (signal) => api.v1('listGenreCards', { options: { signal } }),
     genreQueryOptions,
   );
-  if (!query.isLoading && !query.error && !query.data?.genres.length) return null;
+  const genres = Array.isArray(query.data?.genres) ? query.data.genres : [];
+  if (!query.isLoading && !query.error && !genres.length) return null;
   return (
     <section className="search-genres" aria-labelledby={headingId}>
       <h2 id={headingId}>按类型浏览</h2>
-      {query.data?.genres.length ? (
+      {genres.length ? (
         <div className="search-genres__tiles">
-          {query.data.genres.map((genre) => (
+          {genres.map((genre) => (
             <GenreTile key={genre.name} genre={genre} onOpen={() => onChoose(genre.name)} />
           ))}
         </div>

@@ -28,6 +28,7 @@ export function DetailListPicker({
   const [quickListTitle, setQuickListTitle] = useState('');
 
   useEffect(() => {
+    panelRef.current?.focus({ preventScroll: true });
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -174,7 +175,7 @@ export function DetailListPicker({
   }
 
   return (
-    <div ref={panelRef} className="list-picker-panel" role="dialog" aria-label="加入片单">
+    <div ref={panelRef} tabIndex={-1} className="list-picker-panel" role="dialog" aria-label="加入片单">
       <div className="list-picker-panel__header">
         <span className="list-picker-panel__title">加入片单</span>
         <a

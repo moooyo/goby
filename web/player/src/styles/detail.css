@@ -102,7 +102,7 @@
   display: grid;
   grid-template-columns: 1.12fr 1fr;
   gap: 20px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .admin-card {
@@ -266,6 +266,7 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+  margin-top: auto;
   padding-top: 14px;
   border-top: 1px solid rgba(255, 255, 255, .07);
 }
@@ -363,6 +364,10 @@
 .admin-input:focus {
   border-color: rgba(243, 242, 240, .42);
   background: rgba(255, 255, 255, .08);
+}
+
+.admin-card > .admin-actions {
+  margin-top: auto;
 }
 
 .admin-actions {

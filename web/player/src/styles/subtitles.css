@@ -69,6 +69,12 @@
   text-shadow: 0 0 3px rgb(0 0 0 / 95%), 0 2px 12px rgb(0 0 0 / 70%);
 }
 
+.player-primary-sub__line.is-second {
+  font-size: calc(clamp(14px, 1.8vw, 26px) * var(--goby-sub-scale, 1));
+  font-weight: 400;
+  color: hsl(0 0% calc(var(--goby-sub-brightness, 1) * 100%) / 82%);
+}
+
 [data-sub-style='outline'] .player-primary-sub__line,
 [data-sub-style='outline'] .player-secondary-sub__line {
   text-shadow:
