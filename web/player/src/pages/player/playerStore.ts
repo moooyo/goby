@@ -580,7 +580,7 @@ export class PlayerController {
       this.startNegotiation(true);
       return;
     }
-    const patch: MutableStatePatch = { paused: false, ended: false };
+    const patch: MutableStatePatch = { paused: false, ended: false, autoplayBlocked: false };
     if (this.state.phase === 'attaching') {
       patch.phase = 'ready';
       patch.loading = false;
@@ -827,6 +827,11 @@ export class PlayerController {
         onLoadedMetadata: (durationSec, videoHeight) =>
           this.handleNativeVideoLoadedMetadata(epoch, durationSec, videoHeight),
         onReady: (variants) => this.handleAttachReady(epoch, variants),
+        onAutoplayBlocked: () => {
+          if (this.state.sessionEpoch === epoch) {
+            this.patchState({ autoplayBlocked: true, paused: true });
+          }
+        },
         onVideoVariantChanged: (variant, index) =>
           this.handleVideoVariantChanged(epoch, variant, index),
         onFallback: (reason, detail, supportsNativeHls) =>

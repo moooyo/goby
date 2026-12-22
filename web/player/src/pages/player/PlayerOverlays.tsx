@@ -33,6 +33,7 @@ const HudFeedbackBanner = memo(function HudFeedbackBanner() {
 export const PlayerOverlays = memo(function PlayerOverlays() {
   const controller = usePlayerController();
   const {
+    layoutMode,
     showResumePill,
     upNextVisible,
     qualityOptions,
@@ -41,13 +42,14 @@ export const PlayerOverlays = memo(function PlayerOverlays() {
     onRestartFromBeginning,
     onSetActivePanel,
   } = usePlayerUI();
-  const { phase, loading, buffering, error, paused, ended } = usePlayerSelector(
+  const { phase, loading, buffering, error, paused, autoplayBlocked, ended } = usePlayerSelector(
     (s) => ({
       phase: s.phase,
       loading: s.loading,
       buffering: s.buffering,
       error: s.error,
       paused: s.paused,
+      autoplayBlocked: s.autoplayBlocked,
       ended: s.ended,
     }),
     shallowEqual,
@@ -78,21 +80,39 @@ export const PlayerOverlays = memo(function PlayerOverlays() {
       )}
 
       {phase === 'ready' && paused && !ended && !buffering && !error && (
-        <button
-          className="player-icon player-big-play"
-          type="button"
-          aria-label="继续播放"
-          title="继续播放"
-          onClick={(e) => {
-            blurOnPointerClick(e);
-            onTogglePlayPause();
-          }}
-        >
-          <Icon name="play" size={40} />
-        </button>
+        autoplayBlocked ? (
+          <div className="player-autoplay-overlay" data-testid="player-autoplay-overlay">
+            <button
+              className="player-icon player-big-play"
+              type="button"
+              aria-label="播放"
+              title="播放"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onTogglePlayPause();
+              }}
+            >
+              <Icon name="play" size={40} />
+            </button>
+            <p className="player-autoplay-overlay__hint">点按播放继续</p>
+          </div>
+        ) : (
+          <button
+            className="player-icon player-big-play"
+            type="button"
+            aria-label="继续播放"
+            title="继续播放"
+            onClick={(e) => {
+              blurOnPointerClick(e);
+              onTogglePlayPause();
+            }}
+          >
+            <Icon name="play" size={40} />
+          </button>
+        )
       )}
 
-      {showResumePill && (
+      {showResumePill && layoutMode === 'portrait' && (
         <div className="player-resume player-float" data-testid="player-resume-pill">
           <button
             type="button"

@@ -54,6 +54,7 @@ export interface PlaybackAdapterContext {
   readonly onReady: (
     variants?: readonly { width: number; height: number; bitrate_bps: number }[],
   ) => void;
+  readonly onAutoplayBlocked?: () => void;
   readonly onVideoVariantChanged: (variant: { readonly height: number }, index: number) => void;
   readonly onFallback: (
     reason: string,
@@ -194,7 +195,11 @@ export class DirectPlaybackAdapter extends BaseVideoPlaybackAdapter {
     if (this.disposed || !this.ctx.isStillCurrent()) return;
     this.bindElement();
     this.ctx.video.src = this.ctx.resolvedUrl;
-    void this.ctx.video.play().catch(() => undefined);
+    void this.ctx.video.play().catch((err: unknown) => {
+      if (!this.disposed && err instanceof Error && err.name === 'NotAllowedError') {
+        this.ctx.onAutoplayBlocked?.();
+      }
+    });
   }
 }
 
@@ -218,7 +223,11 @@ export class SafariHlsPlaybackAdapter extends BaseVideoPlaybackAdapter {
     }
     this.bindElement();
     this.ctx.video.src = this.ctx.resolvedUrl;
-    void this.ctx.video.play().catch(() => undefined);
+    void this.ctx.video.play().catch((err: unknown) => {
+      if (!this.disposed && err instanceof Error && err.name === 'NotAllowedError') {
+        this.ctx.onAutoplayBlocked?.();
+      }
+    });
   }
 }
 
@@ -259,7 +268,11 @@ export class MsePlaybackAdapter extends BaseVideoPlaybackAdapter {
             onReady: () => {
               if (this.disposed) return;
               this.ctx.onReady(this.nativePlayer?.getVideoVariants());
-              void this.ctx.video.play().catch(() => undefined);
+              void this.ctx.video.play().catch((err: unknown) => {
+      if (!this.disposed && err instanceof Error && err.name === 'NotAllowedError') {
+        this.ctx.onAutoplayBlocked?.();
+      }
+    });
             },
             onVideoVariantChanged: (variant, index) => {
               if (this.disposed) return;

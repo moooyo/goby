@@ -24,7 +24,12 @@ export type IconName =
   | 'exitFullscreen'
   | 'pip'
   | 'subtitles'
+  | 'subtitlesFilled'
   | 'danmaku'
+  | 'danmakuFilled'
+  | 'seekBack10'
+  | 'seekFwd10'
+  | 'rotateLandscape'
   | 'audio'
   | 'quality'
   | 'logout'
@@ -220,15 +225,72 @@ export function Icon({ name, size = 18, strokeWidth = 2 }: IconProps) {
     case 'subtitles':
       return (
         <svg {...common}>
-          <rect x="3" y="5" width="18" height="14" rx="3" />
+          <rect x="3" y="5" width="18" height="14" rx="3.2" />
           <path d="M10.4 10.3a2.2 2.2 0 1 0 0 3.4M16.6 10.3a2.2 2.2 0 1 0 0 3.4" />
+        </svg>
+      );
+    case 'subtitlesFilled':
+      return (
+        <svg {...common}>
+          <rect x="3" y="5" width="18" height="14" rx="3.2" fill="currentColor" />
+          <path d="M10.4 10.3a2.2 2.2 0 1 0 0 3.4M16.6 10.3a2.2 2.2 0 1 0 0 3.4" stroke="#141416" strokeWidth={2} />
         </svg>
       );
     case 'danmaku':
       return (
         <svg {...common}>
-          <rect x="3" y="5" width="18" height="14" rx="3" />
-          <path d="M6.5 10h6.5M15.5 10h2M6.5 14h2.5M11.5 14h6" />
+          <rect x="3" y="5" width="18" height="14" rx="3.2" />
+          <path d="M7 10h4.6M14.4 10H17M9.4 14H17" />
+        </svg>
+      );
+    case 'danmakuFilled':
+      return (
+        <svg {...common}>
+          <rect x="3" y="5" width="18" height="14" rx="3.2" fill="currentColor" />
+          <path d="M7 10h4.6M14.4 10H17M9.4 14H17" stroke="#141416" strokeWidth={2} />
+        </svg>
+      );
+    case 'seekBack10':
+      return (
+        <svg {...common}>
+          <path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4.5v3.6h3.6" />
+          <text
+            x="12.3"
+            y="15.4"
+            fill="currentColor"
+            stroke="none"
+            textAnchor="middle"
+            fontSize="7.5"
+            fontWeight="700"
+            fontFamily="system-ui"
+          >
+            10
+          </text>
+        </svg>
+      );
+    case 'seekFwd10':
+      return (
+        <svg {...common}>
+          <path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4.5v3.6h-3.6" />
+          <text
+            x="11.7"
+            y="15.4"
+            fill="currentColor"
+            stroke="none"
+            textAnchor="middle"
+            fontSize="7.5"
+            fontWeight="700"
+            fontFamily="system-ui"
+          >
+            10
+          </text>
+        </svg>
+      );
+    case 'rotateLandscape':
+      return (
+        <svg {...common}>
+          <rect x="3.5" y="7" width="17" height="10" rx="2.2" />
+          <path d="M17 3.5a6 6 0 0 1 3.5 3.5M7 20.5A6 6 0 0 1 3.5 17" />
         </svg>
       );
     case 'audio':

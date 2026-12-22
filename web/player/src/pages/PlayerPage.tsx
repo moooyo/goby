@@ -39,6 +39,7 @@ import { computeSubtitleOffsetMs, computeTimelineOffsets } from './player/sessio
 import type {
   PanelAnchor,
   PanelTriggerKey,
+  PlayerLayoutMode,
   PlayerPageProps,
   PlayerPanelId,
 } from './player/types.ts';
@@ -70,7 +71,34 @@ import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerTopBar } from './player/PlayerTopBar.tsx';
 import { MobileActionSheet } from './player/overlays/MobileActionSheet.tsx';
 
-const TOP_PANEL_TRIGGERS = new Set<PanelTriggerKey>(['subtitles', 'danmaku', 'audio', 'more']);
+const TOP_PANEL_TRIGGERS = new Set<PanelTriggerKey>();
+
+function readPlayerLayoutMode(): PlayerLayoutMode {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return 'desktop';
+  if (window.matchMedia('(max-width: 719px) and (orientation: portrait)').matches) return 'portrait';
+  if (window.matchMedia('(max-height: 539px)').matches) return 'landscape';
+  return 'desktop';
+}
+
+function usePlayerLayoutMode(): PlayerLayoutMode {
+  const [mode, setMode] = useState<PlayerLayoutMode>(readPlayerLayoutMode);
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const portraitMql = window.matchMedia('(max-width: 719px) and (orientation: portrait)');
+    const landscapeMql = window.matchMedia('(max-height: 539px)');
+    const sync = () => setMode(readPlayerLayoutMode());
+    sync();
+    portraitMql.addEventListener('change', sync);
+    landscapeMql.addEventListener('change', sync);
+    window.addEventListener('resize', sync);
+    return () => {
+      portraitMql.removeEventListener('change', sync);
+      landscapeMql.removeEventListener('change', sync);
+      window.removeEventListener('resize', sync);
+    };
+  }, []);
+  return mode;
+}
 
 function isDirectPanelTrigger(panel: Exclude<PlayerPanelId, null>): panel is PanelTriggerKey {
   return (
@@ -79,7 +107,6 @@ function isDirectPanelTrigger(panel: Exclude<PlayerPanelId, null>): panel is Pan
     panel === 'audio' ||
     panel === 'more' ||
     panel === 'quality' ||
-    panel === 'volume' ||
     panel === 'speed'
   );
 }
@@ -99,50 +126,44 @@ function computePanelAnchor(
   const shellRect = shellEl.getBoundingClientRect();
   if (shellRect.width <= 0 || shellRect.height <= 0) return null;
 
-  const baseWidth = activePanel === 'volume' ? 220 : 286;
+  const baseWidth = activePanel === 'quality' || activePanel === 'speed' ? 286 : 320;
   const width = Math.round(Math.min(baseWidth, Math.max(180, shellRect.width - 24)));
   const edge: 'top' | 'bottom' = TOP_PANEL_TRIGGERS.has(triggerKey) ? 'top' : 'bottom';
-  const triggerEl = shellEl.querySelector<HTMLElement>(`[data-panel-trigger="${triggerKey}"]`);
-
-  if (triggerEl) {
-    const btnRect = triggerEl.getBoundingClientRect();
-    if (btnRect.width > 0 && btnRect.height > 0) {
-      const centerX = btnRect.left - shellRect.left + btnRect.width / 2;
-      const left = Math.round(
-        Math.max(12, Math.min(shellRect.width - width - 12, centerX - width / 2)),
-      );
-      if (edge === 'top') {
-        const top = Math.round(btnRect.bottom - shellRect.top + 8);
-        const controlsTop = shellEl.querySelector<HTMLElement>('.player-controls')?.getBoundingClientRect().top;
-        const bottomReserve = controlsTop ? Math.max(88, Math.round(shellRect.bottom - controlsTop + 12)) : 88;
-        const maxHeight = Math.max(180, Math.round(shellRect.height - top - bottomReserve));
-        return { edge, left, top, maxHeight, width };
-      }
-      const controlsTop = shellEl.querySelector<HTMLElement>('.player-controls')?.getBoundingClientRect().top ?? btnRect.top;
-      const anchorTop = Math.min(btnRect.top, controlsTop);
-      const bottom = Math.round(shellRect.bottom - anchorTop + 10);
-      const maxHeight = Math.max(180, Math.round(shellRect.height - bottom - 68));
-      return { edge, left, bottom, maxHeight, width };
+  const triggers = shellEl.querySelectorAll<HTMLElement>(`[data-panel-trigger="${triggerKey}"]`);
+  let triggerEl: HTMLElement | null = null;
+  for (const el of triggers) {
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      triggerEl = el;
+      break;
     }
   }
 
-  const fallbackLeft = Math.round(Math.max(12, shellRect.width - width - 12));
-  if (edge === 'top') {
-    const top = 62;
-    return {
-      edge,
-      left: fallbackLeft,
-      top,
-      maxHeight: Math.max(180, Math.round(shellRect.height - top - 88)),
-      width,
-    };
+  if (triggerEl) {
+    const btnRect = triggerEl.getBoundingClientRect();
+    const centerX = btnRect.left - shellRect.left + btnRect.width / 2;
+    const left = Math.round(
+      Math.max(12, Math.min(shellRect.width - width - 12, centerX - width / 2)),
+    );
+    if (edge === 'top') {
+      const top = Math.round(btnRect.bottom - shellRect.top + 8);
+      const controlsTop = shellEl.querySelector<HTMLElement>('.player-controls')?.getBoundingClientRect().top;
+      const bottomReserve = controlsTop ? Math.max(88, Math.round(shellRect.bottom - controlsTop + 12)) : 88;
+      const maxHeight = Math.max(180, Math.round(shellRect.height - top - bottomReserve));
+      return { edge, left, top, maxHeight, width };
+    }
+    const bottom = Math.round(shellRect.bottom - btnRect.top + 12);
+    const maxHeight = Math.max(180, Math.round(shellRect.height - bottom - 28));
+    return { edge, left, bottom, maxHeight, width };
   }
+
+  const fallbackLeft = Math.round(Math.max(12, shellRect.width - width - 12));
   const bottom = 86;
   return {
     edge,
     left: fallbackLeft,
     bottom,
-    maxHeight: Math.max(180, Math.round(shellRect.height - bottom - 64)),
+    maxHeight: Math.max(180, Math.round(shellRect.height - bottom - 28)),
     width,
   };
 }
@@ -302,6 +323,7 @@ function PlayerPageBody({
   onNotify,
 }: PlayerPageBodyProps) {
   const controller = usePlayerController();
+  const layoutMode = usePlayerLayoutMode();
   const stageRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const assContainerRef = useRef<HTMLDivElement>(null);
@@ -395,6 +417,7 @@ function PlayerPageBody({
     secondarySubIdx,
     subtitleOffsetMs,
     paused,
+    autoplayBlocked,
     ended,
     durationMs,
     playbackRate,
@@ -412,6 +435,7 @@ function PlayerPageBody({
       secondarySubIdx: s.secondarySubIdx,
       subtitleOffsetMs: s.subtitleOffsetMs,
       paused: s.paused,
+      autoplayBlocked: s.autoplayBlocked,
       ended: s.ended,
       durationMs: s.durationMs,
       playbackRate: s.playbackRate,
@@ -726,8 +750,8 @@ function PlayerPageBody({
   }, []);
 
   useLayoutEffect(() => {
-    if (activePanel === null) {
-      setPanelTriggerKey(null);
+    if (activePanel === null || layoutMode !== 'desktop') {
+      if (activePanel === null) setPanelTriggerKey(null);
       setPanelAnchor(null);
       return undefined;
     }
@@ -747,7 +771,7 @@ function PlayerPageBody({
       window.removeEventListener('resize', recompute);
       observer?.disconnect();
     };
-  }, [activePanel, panelTriggerKey, isFullscreen]);
+  }, [activePanel, panelTriggerKey, isFullscreen, layoutMode]);
 
   const handleToggleDanmakuShortcut = useCallback(() => {
     if (!danmakuOptedIn && !danmaku.enabled) {
@@ -952,6 +976,7 @@ function PlayerPageBody({
       videoRef,
       resetScrubRef,
       itemId,
+      layoutMode,
       isFullscreen,
       pipSupported,
       effectiveDurationMs,
@@ -1029,6 +1054,7 @@ function PlayerPageBody({
       videoRef,
       resetScrubRef,
       itemId,
+      layoutMode,
       isFullscreen,
       pipSupported,
       effectiveDurationMs,
@@ -1120,11 +1146,13 @@ function PlayerPageBody({
     ],
   );
 
+  const hideMediaOverlays = Boolean(error || ended || (autoplayBlocked && paused));
+
   return (
     <PlayerUIProvider value={uiContextValue}>
       <PlayerHudProvider value={hudContextValue}>
         <div
-          className={`player-shell ${isChromeHidden ? 'player-shell--idle' : ''}`}
+          className={`player-shell player-shell--${layoutMode} ${isChromeHidden ? 'player-shell--idle' : ''} ${paused ? 'player-shell--paused' : ''} ${hideMediaOverlays ? 'player-shell--hide-media-overlays' : ''}`}
           data-sub-style={subStyle}
           ref={stageRef}
           style={
@@ -1172,52 +1200,55 @@ function PlayerPageBody({
             }}
           />
           <div className="player-viewport" ref={viewportRef}>
-            <video
-              ref={videoRef}
-              className={`player-video ${videoFit !== 'contain' ? `player-video--${videoFit}` : ''}`}
-              playsInline
-              onPointerDown={handleVideoPointerDown}
-              onPointerMove={handleVideoPointerMove}
-              onPointerUp={handleVideoPointerUpOrCancel}
-              onPointerCancel={handleVideoPointerUpOrCancel}
-              onPointerLeave={handleVideoPointerUpOrCancel}
-              onClick={handleVideoClick}
-            >
-              {vttBlobUrl && (
-                <track
-                  key={vttBlobUrl}
-                  kind="subtitles"
-                  src={vttBlobUrl}
-                  srcLang={activeSubtitleTrack?.language || 'und'}
-                  label={nativeTrackLabel}
-                  default
-                  onLoad={(e) => {
-                    const tt = e.currentTarget.track;
-                    if (tt) {
-                      tt.mode = 'showing';
-                    }
-                  }}
+            <div className="player-media-frame">
+              <video
+                ref={videoRef}
+                className={`player-video ${videoFit !== 'contain' ? `player-video--${videoFit}` : ''}`}
+                playsInline
+                onPointerDown={handleVideoPointerDown}
+                onPointerMove={handleVideoPointerMove}
+                onPointerUp={handleVideoPointerUpOrCancel}
+                onPointerCancel={handleVideoPointerUpOrCancel}
+                onPointerLeave={handleVideoPointerUpOrCancel}
+                onClick={handleVideoClick}
+              >
+                {vttBlobUrl && (
+                  <track
+                    key={vttBlobUrl}
+                    kind="subtitles"
+                    src={vttBlobUrl}
+                    srcLang={activeSubtitleTrack?.language || 'und'}
+                    label={nativeTrackLabel}
+                    default
+                    onLoad={(e) => {
+                      const tt = e.currentTarget.track;
+                      if (tt) {
+                        tt.mode = 'showing';
+                      }
+                    }}
+                  />
+                )}
+              </video>
+
+              {!hideMediaOverlays && danmaku.enabled && danmaku.comments.length > 0 && (
+                <DanmakuOverlay
+                  comments={danmaku.comments}
+                  videoRef={videoRef}
+                  videoFit={videoFit}
+                  offsetSec={danmakuOffsetSec}
+                  appearance={danmakuAppearance}
                 />
               )}
-            </video>
-
-            {danmaku.enabled && danmaku.comments.length > 0 && (
-              <DanmakuOverlay
-                comments={danmaku.comments}
-                videoRef={videoRef}
-                videoFit={videoFit}
-                offsetSec={danmakuOffsetSec}
-                appearance={danmakuAppearance}
+              <div ref={assContainerRef} style={{ display: 'contents' }} aria-hidden="true" />
+              <canvas
+                ref={pgsCanvasRef}
+                className="player-ass-canvas"
+                data-subtitle-layer="bitmap"
+                aria-hidden="true"
               />
-            )}
-            <div ref={assContainerRef} style={{ display: 'contents' }} aria-hidden="true" />
-            <canvas
-              ref={pgsCanvasRef}
-              className="player-ass-canvas"
-              data-subtitle-layer="bitmap"
-              aria-hidden="true"
-            />
-            {primaryVttLines.length > 0 && (
+            </div>
+
+            {!hideMediaOverlays && primaryVttLines.length > 0 && (
               <div className="player-primary-sub" data-testid="player-primary-sub" aria-live="off">
                 {primaryVttLines.map((line, i) => (
                   <div key={i} className="player-primary-sub__line" dir="auto">
@@ -1226,7 +1257,7 @@ function PlayerPageBody({
                 ))}
               </div>
             )}
-            <SecondarySubtitleOverlay videoRef={videoRef} />
+            {!hideMediaOverlays && <SecondarySubtitleOverlay videoRef={videoRef} />}
 
             <PlayerOverlays />
 
@@ -1274,6 +1305,11 @@ function PlayerPageBody({
             onHoverChange={setHoveringControls}
             onFocusChange={setControlsFocused}
             onWakeChrome={wakeChrome}
+          />
+
+          <PlayerControlsBar
+            itemId={itemId}
+            seriesTitle={resolvedSeries?.title}
             danmakuControl={
               canUseDanmaku ? (
                 <DanmakuTrigger
@@ -1284,8 +1320,6 @@ function PlayerPageBody({
               ) : undefined
             }
           />
-
-          <PlayerControlsBar itemId={itemId} />
 
           {activePanel !== null && (
             <button
@@ -1305,6 +1339,7 @@ function PlayerPageBody({
               target={danmakuTarget}
               metadataError={Boolean(resolvedSeries && !resolvedSeries.title)}
               anchor={panelAnchor}
+              layoutMode={layoutMode}
               onClose={() => handleSetActivePanel(null)}
               onRetryMetadata={() => setFetchedSeries(null)}
               onOptIn={handleDanmakuOptIn}

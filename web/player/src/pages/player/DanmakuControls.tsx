@@ -13,7 +13,7 @@ import {
   type DanmakuAppearance,
 } from '../../lib/danmaku/appearance.ts';
 import type { DanmakuCandidate, DanmakuTarget } from '../../lib/danmaku/source.ts';
-import { blurOnPointerClick, type PanelAnchor } from './types.ts';
+import { blurOnPointerClick, type PanelAnchor, type PlayerLayoutMode } from './types.ts';
 import type { useDanmaku } from './useDanmaku.ts';
 
 type Danmaku = ReturnType<typeof useDanmaku>;
@@ -75,6 +75,7 @@ export function DanmakuPanel({
   target,
   metadataError,
   anchor,
+  layoutMode = 'desktop',
   onClose: _onClose,
   onRetryMetadata,
   onOptIn,
@@ -87,6 +88,7 @@ export function DanmakuPanel({
   target: DanmakuTarget | null;
   metadataError: boolean;
   anchor?: PanelAnchor | null;
+  layoutMode?: PlayerLayoutMode;
   onClose: () => void;
   onRetryMetadata: () => void;
   onOptIn: () => void;
@@ -138,7 +140,13 @@ export function DanmakuPanel({
   };
 
   const edgeClass =
-    anchor?.edge === 'bottom' ? 'player-panel--from-bottom' : 'player-panel--from-top';
+    layoutMode === 'desktop'
+      ? anchor?.edge === 'bottom'
+        ? 'player-panel--from-bottom'
+        : 'player-panel--from-top'
+      : layoutMode === 'landscape'
+        ? 'player-panel--drawer'
+        : 'player-panel--sheet';
 
   return (
     <section
@@ -146,7 +154,7 @@ export function DanmakuPanel({
       tabIndex={-1}
       id={panelId}
       className={`player-panel danmaku-panel ${edgeClass}`}
-      style={buildAnchorStyle(anchor)}
+      style={layoutMode === 'desktop' ? buildAnchorStyle(anchor) : undefined}
       role="dialog"
       aria-modal="true"
       aria-label={page === 'settings' ? '弹幕设置' : page === 'other' ? '其他弹幕来源' : '弹幕来源'}
@@ -154,6 +162,7 @@ export function DanmakuPanel({
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
+      {layoutMode === 'portrait' && <div className="player-panel-grab" aria-hidden="true" />}
       {page === 'source' && (
         <>
           <div className="player-pop-sec">

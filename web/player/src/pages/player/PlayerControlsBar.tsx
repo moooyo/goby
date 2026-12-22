@@ -1,10 +1,16 @@
-import { memo, useEffect, useState, type RefObject } from 'react';
+import { memo, useEffect, useState, type ReactNode, type RefObject } from 'react';
 import type { PlaybackMarker } from '../../lib/api.ts';
 import { formatTimestampMs } from '../../lib/format.ts';
 import { Icon } from '../../components/Icons';
 import { computeBufferAheadSec } from '../../lib/playerStats.ts';
 import type { PlaybackClock } from './playbackClock.ts';
 import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
+import {
+  formatAudioShortLabel,
+  formatEndClockTime,
+  formatPlayerTitleParts,
+  formatSubtitleOptionParts,
+} from './playerLabels.ts';
 import { usePlayerHud, usePlayerUI } from './playerUIContext.tsx';
 import { blurOnPointerClick } from './types.ts';
 import { useScrubPreview } from './useScrubPreview.ts';
@@ -256,15 +262,58 @@ const HudScrubberRow = memo(function HudScrubberRow(
   return <PlayerScrubberRow {...props} isChromeHidden={isChromeHidden} />;
 });
 
+const DockEndTime = memo(function DockEndTime({
+  playbackClock,
+  totalMs,
+  playbackRate,
+  ended,
+}: {
+  playbackClock: PlaybackClock;
+  totalMs: number;
+  playbackRate: number;
+  ended: boolean;
+}) {
+  const { isChromeHidden } = usePlayerHud();
+  const [endLabel, setEndLabel] = useState(() =>
+    totalMs > 0 && !ended
+      ? formatEndClockTime(Math.max(0, totalMs - playbackClock.getPositionMs()), playbackRate)
+      : '',
+  );
+
+  useEffect(() => {
+    if (isChromeHidden || totalMs <= 0 || ended) {
+      if (totalMs <= 0 || ended) setEndLabel('');
+      return undefined;
+    }
+    const update = () => {
+      const rem = Math.max(0, totalMs - playbackClock.getPositionMs());
+      setEndLabel(rem > 0 ? formatEndClockTime(rem, playbackRate) : '');
+    };
+    update();
+    const timer = window.setInterval(update, 30_000);
+    return () => window.clearInterval(timer);
+  }, [playbackClock, isChromeHidden, totalMs, playbackRate, ended]);
+
+  if (!endLabel) return null;
+  return <span className="player-dock-end">{endLabel} 结束</span>;
+});
+
+export interface PlayerControlsBarProps {
+  itemId: number;
+  seriesTitle?: string;
+  danmakuControl?: ReactNode;
+}
+
 export const PlayerControlsBar = memo(function PlayerControlsBar({
   itemId,
-}: {
-  itemId: number;
-}) {
+  seriesTitle,
+  danmakuControl,
+}: PlayerControlsBarProps) {
   const controller = usePlayerController();
   const {
     resetScrubRef,
     videoRef,
+    layoutMode,
     isFullscreen,
     effectiveDurationMs,
     chapters,
@@ -272,6 +321,9 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
     activeQualityOptionId,
     hasEpisodes,
     showEpisodes,
+    showResumePill,
+    hasLocalSubtitle,
+    localSubtitleLabel,
     activePanel,
     onHoverChange,
     onFocusChange,
@@ -280,29 +332,52 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
     onTogglePanel,
     onToggleEpisodes,
     onTogglePlayPause,
+    onSeekByMs,
+    onRestartFromBeginning,
+    onToggleMute,
+    onVolumeChange,
+    onPlayNextEpisode,
     onSelectChapter,
     onToggleFullscreen,
   } = usePlayerUI();
   const playbackClock = controller.playbackClock;
 
   const {
+    item,
+    phase,
     durationMs,
     paused,
+    ended,
     muted,
     volume,
     session,
+    nextEpisode,
+    selectedAudioIdx,
+    selectedSubIdx,
     playbackRate,
   } = usePlayerSelector(
     (s) => ({
+      item: s.item?.id === itemId ? s.item : null,
+      phase: s.phase,
       durationMs: s.durationMs,
       paused: s.paused,
+      ended: s.ended,
       muted: s.muted,
       volume: s.volume,
       session: s.session?.item_id === itemId ? s.session : null,
+      nextEpisode: s.nextEpisode,
+      selectedAudioIdx: s.selectedAudioIdx,
+      selectedSubIdx: s.selectedSubIdx,
       playbackRate: s.playbackRate,
     }),
     shallowEqual,
   );
+
+  const isDesktop = layoutMode === 'desktop';
+  const isLandscape = layoutMode === 'landscape';
+  const isPortrait = layoutMode === 'portrait';
+
+  const { headingTitle, subtitleText } = formatPlayerTitleParts(item, seriesTitle);
 
   const quality = qualityOptions.find((option) => option.id === activeQualityOptionId);
   const qualityLabel = quality?.height
@@ -315,9 +390,45 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
 
   const speedLabel = Math.abs(playbackRate - 1) < 0.01 ? '倍速' : `${playbackRate}×`;
 
+  const noSubtitles =
+    (phase === 'attaching' || phase === 'ready') &&
+    session !== null &&
+    session.subtitle_tracks.length === 0;
+  const hasSubtitleMenu =
+    session !== null && (session.subtitle_tracks.length > 0 || hasLocalSubtitle);
+  const subtitleTrack = session?.subtitle_tracks.find((track) => track.index === selectedSubIdx);
+  const subTitleDetail = hasLocalSubtitle
+    ? (localSubtitleLabel ?? '本地字幕')
+    : subtitleTrack
+      ? formatSubtitleOptionParts(subtitleTrack).title
+      : '关闭';
+  const subActive = Boolean(subtitleTrack || hasLocalSubtitle);
+  const subPanelOpen = activePanel === 'subtitles' || activePanel === 'subtitle-tune';
+
+  const activeAudioTrack = session?.audio_tracks.find(
+    (track) => track.index === (selectedAudioIdx ?? session.selected_audio_idx),
+  );
+  const audioShortLabel = formatAudioShortLabel(activeAudioTrack);
+  const moreOpen = activePanel === 'more' || activePanel === 'chapters';
+
+  const totalMs = durationMs || session?.duration_ms || 0;
+  const volumePct = muted ? 0 : Math.round(volume * 100);
+
+  function handleLandscapeButtonClick() {
+    onToggleFullscreen();
+    try {
+      const orientation = screen.orientation as ScreenOrientation & {
+        lock?: (mode: string) => Promise<void>;
+      };
+      void orientation?.lock?.('landscape')?.catch(() => undefined);
+    } catch {
+      // Orientation lock is optional and browser-dependent.
+    }
+  }
+
   return (
     <footer
-      className="player-controls"
+      className={`player-controls ${paused ? 'is-paused' : ''}`}
       onPointerEnter={() => onHoverChange(true)}
       onPointerLeave={() => onHoverChange(false)}
       onFocus={() => {
@@ -328,6 +439,37 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
         if (!e.currentTarget.contains(e.relatedTarget)) onFocusChange(false);
       }}
     >
+      {!isPortrait && (
+        <div className="player-dock-head">
+          <div className="player-title">
+            <h1>{headingTitle}</h1>
+            {subtitleText && <p>{subtitleText}</p>}
+          </div>
+          <div className="player-dock-aside">
+            {showResumePill && (
+              <button
+                type="button"
+                className="player-dock-restart"
+                data-testid="player-resume-pill"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  onRestartFromBeginning();
+                }}
+              >
+                <Icon name="replay" size={14} />
+                <span>从头播放</span>
+              </button>
+            )}
+            <DockEndTime
+              playbackClock={playbackClock}
+              totalMs={totalMs}
+              playbackRate={playbackRate}
+              ended={ended}
+            />
+          </div>
+        </div>
+      )}
+
       <HudScrubberRow
         resetScrubRef={resetScrubRef}
         videoRef={videoRef}
@@ -343,26 +485,199 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
       />
 
       <div className="player-control-row">
-        <button
-          type="button"
-          className="player-bar-btn player-toggle"
-          aria-label={paused ? '播放' : '暂停'}
-          title="播放 / 暂停（空格）"
-          onClick={(e) => {
-            blurOnPointerClick(e);
-            onTogglePlayPause();
-          }}
-        >
-          <Icon name={paused ? 'play' : 'pause'} size={22} />
-        </button>
+        <div className="player-control-left">
+          <button
+            type="button"
+            className="player-bar-btn player-toggle"
+            aria-label={paused ? '播放' : '暂停'}
+            title="播放 / 暂停（空格）"
+            onClick={(e) => {
+              blurOnPointerClick(e);
+              onTogglePlayPause();
+            }}
+          >
+            <Icon name={paused ? 'play' : 'pause'} size={isPortrait ? 28 : 26} />
+          </button>
+
+          {!isLandscape && (
+            <>
+              <button
+                type="button"
+                className="player-bar-btn"
+                aria-label="后退 10 秒"
+                title="后退 10 秒（←）"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  onSeekByMs(-10_000);
+                }}
+              >
+                <Icon name="seekBack10" size={22} />
+              </button>
+              <button
+                type="button"
+                className="player-bar-btn"
+                aria-label="快进 10 秒"
+                title="快进 10 秒（→）"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  onSeekByMs(10_000);
+                }}
+              >
+                <Icon name="seekFwd10" size={22} />
+              </button>
+            </>
+          )}
+
+          {!isPortrait && hasEpisodes && nextEpisode && (
+            <button
+              type="button"
+              className="player-bar-btn"
+              aria-label="下一集"
+              title={`下一集 · ${nextEpisode.title}（N）`}
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onPlayNextEpisode();
+              }}
+            >
+              <Icon name="skipForward" size={20} />
+            </button>
+          )}
+
+          {isDesktop && (
+            <div className="player-volume-inline player-desktop-only">
+              <button
+                type="button"
+                className="player-bar-btn"
+                data-testid="volume-mute-btn"
+                aria-label={muted || volume === 0 ? '取消静音（M）' : '静音（M）'}
+                title={muted || volume === 0 ? '取消静音（M）' : `静音 · ${volumePct}%（M）`}
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  onToggleMute();
+                }}
+              >
+                <Icon name={muted || volume === 0 ? 'mute' : 'volume'} size={21} />
+              </button>
+              <div className="player-volume-slider">
+                <span
+                  className="player-volume-slider__fill"
+                  style={{ width: `${volumePct}%` }}
+                  aria-hidden="true"
+                />
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={muted ? 0 : volume}
+                  aria-label="音量"
+                  aria-valuetext={muted || volume === 0 ? '已静音' : `${volumePct}%`}
+                  onChange={(e) => onVolumeChange(Number(e.target.value))}
+                />
+              </div>
+            </div>
+          )}
+        </div>
 
         <div className="player-control-spacer" />
 
         <div className="player-control-right">
-          {session && qualityOptions.length > 0 && (
+          {danmakuControl}
+
+          {hasSubtitleMenu ? (
             <button
               type="button"
-              className={`player-bar-btn player-bar-btn--quality ${activePanel === 'quality' ? 'is-open' : ''}`}
+              className={`player-bar-btn ${subActive ? 'is-active' : 'is-off'} ${subPanelOpen ? 'is-open' : ''}`}
+              data-panel-trigger="subtitles"
+              data-testid="subtitles-panel-btn"
+              title={`字幕（C） · ${subTitleDetail}`}
+              aria-label="字幕"
+              aria-expanded={subPanelOpen}
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onTogglePanel('subtitles');
+              }}
+            >
+              <Icon name={subActive ? 'subtitlesFilled' : 'subtitles'} size={21} />
+            </button>
+          ) : noSubtitles && !hasLocalSubtitle ? (
+            <button
+              type="button"
+              className="player-bar-btn is-unavailable"
+              data-panel-trigger="subtitles"
+              data-testid="subtitles-unavailable-btn"
+              aria-disabled="true"
+              title="此片源没有字幕"
+              aria-label="字幕：此片源没有字幕"
+              onClick={(e) => {
+                e.preventDefault();
+                blurOnPointerClick(e);
+              }}
+            >
+              <Icon name="subtitles" size={21} />
+            </button>
+          ) : null}
+
+          {!isPortrait && session && session.audio_tracks.length > 0 && (
+            <button
+              type="button"
+              className={`player-bar-btn ${activePanel === 'audio' ? 'is-open' : ''}`}
+              data-panel-trigger="audio"
+              data-testid="audio-panel-btn"
+              title={`音轨 · ${audioShortLabel}`}
+              aria-label="音轨"
+              aria-expanded={activePanel === 'audio'}
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onTogglePanel('audio');
+              }}
+            >
+              <Icon name="audio" size={21} />
+            </button>
+          )}
+
+          {!isPortrait && <span className="player-control-sep" aria-hidden="true" />}
+
+          {hasEpisodes && (
+            <button
+              type="button"
+              className={`player-bar-btn ${isPortrait ? '' : 'player-bar-btn--label'} ${showEpisodes ? 'is-open' : ''}`}
+              data-testid="toggle-episodes-btn"
+              title="选集（E）"
+              aria-label="选集"
+              aria-expanded={showEpisodes}
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onToggleEpisodes();
+              }}
+            >
+              <Icon name="collections" size={20} />
+              {!isPortrait && <span>选集</span>}
+            </button>
+          )}
+
+          {!isPortrait && (
+            <button
+              type="button"
+              className={`player-bar-btn player-bar-btn--text player-rate ${activePanel === 'speed' ? 'is-open' : ''}`}
+              data-panel-trigger="speed"
+              data-testid="speed-panel-btn"
+              title="播放速度"
+              aria-label="播放速度"
+              aria-expanded={activePanel === 'speed'}
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onTogglePanel('speed');
+              }}
+            >
+              {speedLabel}
+            </button>
+          )}
+
+          {isDesktop && session && qualityOptions.length > 0 && (
+            <button
+              type="button"
+              className={`player-bar-btn player-bar-btn--text player-bar-btn--quality ${activePanel === 'quality' ? 'is-open' : ''}`}
               data-panel-trigger="quality"
               data-testid="quality-panel-btn"
               title="画质"
@@ -377,68 +692,52 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
             </button>
           )}
 
-          <button
-            type="button"
-            className={`player-bar-btn player-desktop-only ${activePanel === 'volume' ? 'is-open' : ''}`}
-            data-panel-trigger="volume"
-            data-testid="volume-panel-btn"
-            aria-label={muted || volume === 0 ? '音量（已静音）' : `音量 ${Math.round(volume * 100)}%`}
-            aria-expanded={activePanel === 'volume'}
-            title="音量（M 静音）"
-            onClick={(e) => {
-              blurOnPointerClick(e);
-              onTogglePanel('volume');
-            }}
-          >
-            <Icon name={muted || volume === 0 ? 'mute' : 'volume'} size={18} />
-          </button>
-
-          {hasEpisodes && (
+          {!isPortrait && (
             <button
               type="button"
-              className={`player-bar-btn ${showEpisodes ? 'is-open' : ''}`}
-              data-testid="toggle-episodes-btn"
-              title="选集（E）"
-              aria-label="选集"
-              aria-expanded={showEpisodes}
+              className={`player-bar-btn ${moreOpen ? 'is-open' : ''}`}
+              data-panel-trigger="more"
+              data-testid="player-more-settings-btn"
+              aria-label="更多设置"
+              aria-expanded={moreOpen}
+              title="更多设置"
               onClick={(e) => {
                 blurOnPointerClick(e);
-                onToggleEpisodes();
+                onTogglePanel('more');
               }}
             >
-              选集
+              <Icon name="moreHorizontal" size={21} />
             </button>
           )}
 
-          <button
-            type="button"
-            className={`player-bar-btn player-rate ${activePanel === 'speed' ? 'is-open' : ''}`}
-            data-panel-trigger="speed"
-            data-testid="speed-panel-btn"
-            title="播放速度"
-            aria-label="播放速度"
-            aria-expanded={activePanel === 'speed'}
-            onClick={(e) => {
-              blurOnPointerClick(e);
-              onTogglePanel('speed');
-            }}
-          >
-            {speedLabel}
-          </button>
-
-          <button
-            type="button"
-            className={`player-bar-btn ${isFullscreen ? 'is-active' : ''}`}
-            aria-label={isFullscreen ? '退出全屏' : '全屏'}
-            aria-pressed={isFullscreen}
-            title={isFullscreen ? '退出全屏（F）' : '全屏（F）'}
-            onClick={(e) => {
-              blurOnPointerClick(e);
-              onToggleFullscreen();
-            }}
-          >
-            <Icon name={isFullscreen ? 'exitFullscreen' : 'fullscreen'} size={18} />
-          </button>
+          {isPortrait ? (
+            <button
+              type="button"
+              className="player-bar-btn"
+              aria-label="横屏播放"
+              title="横屏播放"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                handleLandscapeButtonClick();
+              }}
+            >
+              <Icon name="rotateLandscape" size={21} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={`player-bar-btn ${isFullscreen ? 'is-active' : ''}`}
+              aria-label={isFullscreen ? '退出全屏' : '全屏'}
+              aria-pressed={isFullscreen}
+              title={isFullscreen ? '退出全屏（F）' : '全屏（F）'}
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onToggleFullscreen();
+              }}
+            >
+              <Icon name={isFullscreen ? 'exitFullscreen' : 'fullscreen'} size={21} />
+            </button>
+          )}
         </div>
       </div>
     </footer>

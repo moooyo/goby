@@ -27,6 +27,8 @@ export interface PlayerPageProps {
   onNotify: (message: string) => void;
 }
 
+export type PlayerLayoutMode = 'desktop' | 'landscape' | 'portrait';
+
 export type PlayerPanelId =
   | null
   | 'subtitles'
@@ -34,7 +36,6 @@ export type PlayerPanelId =
   | 'audio'
   | 'speed'
   | 'quality'
-  | 'volume'
   | 'more'
   | 'subtitle-tune'
   | 'chapters';
@@ -45,7 +46,6 @@ export type PanelTriggerKey =
   | 'audio'
   | 'more'
   | 'quality'
-  | 'volume'
   | 'speed';
 
 export interface PanelAnchor {

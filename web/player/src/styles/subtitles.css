@@ -42,7 +42,7 @@
   position: absolute;
   left: 6%;
   right: 6%;
-  bottom: calc(var(--player-sub-bottom, 148px) + (var(--goby-sub-bottom, 4%) - 4%));
+  bottom: calc(var(--player-sub-bottom, 196px) + (var(--goby-sub-bottom, 4%) - 4%));
   z-index: 16;
   display: flex;
   flex-direction: column;
@@ -51,7 +51,7 @@
   text-align: center;
   pointer-events: none;
   filter: brightness(var(--goby-sub-brightness, 1));
-  transition: bottom .35s ease;
+  transition: bottom .35s cubic-bezier(.2, .8, .2, 1), opacity .35s ease;
 }
 
 .player-primary-sub__line {

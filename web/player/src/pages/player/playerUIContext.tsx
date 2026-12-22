@@ -3,7 +3,7 @@ import type { PlaybackMarker, PlaybackSubtitleTrack } from '../../lib/api.ts';
 import type { SubtitleStyle } from '../../lib/preferences.ts';
 import type { QualityOption } from '../../lib/quality.ts';
 import type { VideoFitMode } from '../../lib/videoFit.ts';
-import type { HudFeedback, PanelAnchor, PlayerPanelId } from './types.ts';
+import type { HudFeedback, PanelAnchor, PlayerLayoutMode, PlayerPanelId } from './types.ts';
 import type { AutoSkipUndoState } from './useUpNextAndMarkers.ts';
 
 export interface PlayerUIContextValue {
@@ -13,6 +13,7 @@ export interface PlayerUIContextValue {
 
   // Stable chrome & transport state
   readonly itemId: number;
+  readonly layoutMode: PlayerLayoutMode;
   readonly isFullscreen: boolean;
   readonly pipSupported: boolean;
   readonly effectiveDurationMs: number;

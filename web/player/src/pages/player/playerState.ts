@@ -79,6 +79,7 @@ export interface PlayerState {
   readonly subtitleOffsetMs: number;
 
   readonly paused: boolean;
+  readonly autoplayBlocked: boolean;
   readonly buffering: boolean;
   readonly ended: boolean;
   readonly isPip: boolean;
@@ -232,6 +233,7 @@ export function createInitialState(localPrefs: LocalPlaybackPrefs): PlayerState 
     subtitleOffsetMs: 0,
 
     paused: true,
+    autoplayBlocked: false,
     buffering: false,
     ended: false,
     isPip: false,
@@ -280,6 +282,7 @@ export function createMediaResetPatch(
     secondarySubIdx: -1,
     subtitleOffsetMs: 0,
     paused: true,
+    autoplayBlocked: false,
     buffering: false,
     ended: false,
     durationMs: 0,

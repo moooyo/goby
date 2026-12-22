@@ -3,10 +3,10 @@ import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
 import { formatTimestampMs } from '../../../lib/format.ts';
 import { formatSubtitleOffsetMs, type SubtitleStyle } from '../../../lib/preferences.ts';
 import { VIDEO_FIT_MODES } from '../../../lib/videoFit.ts';
-import { Icon } from '../../../components/Icons';
 import { shallowEqual, usePlayerController, usePlayerSelector } from '../playerContext.tsx';
 import {
   formatAudioOptionParts,
+  formatAudioShortLabel,
   formatQualityOptionParts,
   formatSubtitleOptionParts,
   formatVideoFitLabelZh,
@@ -108,8 +108,6 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
     secondarySubIdx,
     subtitleOffsetMs,
     playbackRate,
-    volume,
-    muted,
     isPip,
   } = usePlayerSelector(
     (s) => ({
@@ -121,8 +119,6 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
       secondarySubIdx: s.secondarySubIdx,
       subtitleOffsetMs: s.subtitleOffsetMs,
       playbackRate: s.playbackRate,
-      volume: s.volume,
-      muted: s.muted,
       isPip: s.isPip,
     }),
     shallowEqual,
@@ -132,6 +128,16 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
 
   const closePanel = () => ui.onSetActivePanel(null);
   const currentAudioIdx = selectedAudioIdx ?? session?.selected_audio_idx;
+  const activeAudioTrack = session?.audio_tracks.find((track) => track.index === currentAudioIdx);
+  const audioSummary = formatAudioShortLabel(activeAudioTrack);
+  const activeQuality = ui.qualityOptions.find((option) => option.id === ui.activeQualityOptionId);
+  const qualitySummary = activeQuality?.height
+    ? activeQuality.height >= 2160
+      ? '4K'
+      : `${activeQuality.height}p`
+    : session?.tier === 'window_transcode'
+      ? '自动'
+      : '原画';
   const canTuneSubtitle =
     session !== null &&
     (selectedSubIdx >= 0 || ui.hasLocalSubtitle) &&
@@ -145,7 +151,6 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
         : '原画直连';
 
   const subtitleCount = (session?.subtitle_tracks.length ?? 0) + (ui.hasLocalSubtitle ? 1 : 0);
-  const volumePct = muted ? 0 : Math.round(volume * 100);
 
   let panelTitle = '更多设置';
   if (ui.activePanel === 'subtitles') panelTitle = '字幕';
@@ -153,18 +158,24 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
   else if (ui.activePanel === 'audio') panelTitle = '音轨';
   else if (ui.activePanel === 'speed') panelTitle = '播放速度';
   else if (ui.activePanel === 'quality') panelTitle = '画质';
-  else if (ui.activePanel === 'volume') panelTitle = '音量';
   else if (ui.activePanel === 'chapters') panelTitle = '章节';
 
+  const isNarrow = ui.activePanel === 'quality' || ui.activePanel === 'speed';
   const edgeClass =
-    ui.panelAnchor?.edge === 'bottom' ? 'player-panel--from-bottom' : 'player-panel--from-top';
+    ui.layoutMode === 'desktop'
+      ? ui.panelAnchor?.edge === 'bottom'
+        ? 'player-panel--from-bottom'
+        : 'player-panel--from-top'
+      : ui.layoutMode === 'landscape'
+        ? 'player-panel--drawer'
+        : 'player-panel--sheet';
 
   return (
     <div
       ref={panelRef}
       tabIndex={-1}
-      className={`player-panel ${edgeClass} ${ui.activePanel === 'volume' ? 'player-panel--volume' : ''}`}
-      style={buildAnchorStyle(ui.panelAnchor)}
+      className={`player-panel ${edgeClass} ${isNarrow ? 'player-panel--narrow' : ''}`}
+      style={ui.layoutMode === 'desktop' ? buildAnchorStyle(ui.panelAnchor) : undefined}
       role="dialog"
       aria-modal="true"
       aria-label={panelTitle}
@@ -172,6 +183,7 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
+      {ui.layoutMode === 'portrait' && <div className="player-panel-grab" aria-hidden="true" />}
       {ui.activePanel === 'subtitles' && (
         <>
           <div className="player-pop-sec">
@@ -638,40 +650,6 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
         </div>
       )}
 
-      {ui.activePanel === 'volume' && (
-        <div className="player-pop-sec">
-          <div className="player-pop-kicker">
-            <span>音量</span>
-            <span>{muted || volume === 0 ? '已静音' : `${volumePct}%`}</span>
-          </div>
-          <div className="player-volume-pop-row">
-            <button
-              type="button"
-              className="player-volume-mute-btn"
-              aria-label={muted ? '取消静音（M）' : '静音（M）'}
-              title={muted ? '取消静音（M）' : '静音（M）'}
-              onClick={(e) => {
-                blurOnPointerClick(e);
-                ui.onToggleMute();
-              }}
-            >
-              <Icon name={muted || volume === 0 ? 'mute' : 'volume'} size={17} />
-            </button>
-            <input
-              type="range"
-              className="player-glass-range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={muted ? 0 : volume}
-              aria-label="音量"
-              aria-valuetext={muted ? '已静音' : `${volumePct}%`}
-              onChange={(e) => ui.onVolumeChange(Number(e.target.value))}
-            />
-          </div>
-        </div>
-      )}
-
       {ui.activePanel === 'chapters' && <ChaptersPanelBody />}
 
       {ui.activePanel === 'more' && (
@@ -724,37 +702,59 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
                 <i />
               </span>
             </button>
+          </div>
 
-            <div className="player-more-volume">
-              <div className="player-slider-head">
-                <span>音量</span>
-                <em>{muted || volume === 0 ? '已静音' : `${volumePct}%`}</em>
-              </div>
-              <div className="player-volume-pop-row">
+          {((ui.layoutMode === 'landscape' && ui.qualityOptions.length > 0) ||
+            ui.layoutMode === 'portrait') && (
+            <div className="player-pop-sec player-pop-sec--compact">
+              {ui.layoutMode === 'portrait' && session && session.audio_tracks.length > 0 && (
                 <button
                   type="button"
-                  className="player-volume-mute-btn"
-                  aria-label={muted ? '取消静音' : '静音'}
+                  className="player-pop-row is-btn"
+                  data-testid="more-audio-btn"
                   onClick={(e) => {
                     blurOnPointerClick(e);
-                    ui.onToggleMute();
+                    ui.onSetActivePanel('audio');
                   }}
                 >
-                  <Icon name={muted || volume === 0 ? 'mute' : 'volume'} size={16} />
+                  <span>音轨</span>
+                  <span className="player-pop-val">{audioSummary} ›</span>
                 </button>
-                <input
-                  type="range"
-                  className="player-glass-range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={muted ? 0 : volume}
-                  aria-label="音量"
-                  onChange={(e) => ui.onVolumeChange(Number(e.target.value))}
-                />
-              </div>
-            </div>
+              )}
 
+              {ui.qualityOptions.length > 0 && (
+                <button
+                  type="button"
+                  className="player-pop-row is-btn"
+                  data-testid="more-quality-btn"
+                  onClick={(e) => {
+                    blurOnPointerClick(e);
+                    ui.onSetActivePanel('quality');
+                  }}
+                >
+                  <span>画质</span>
+                  <span className="player-pop-val">{qualitySummary} ›</span>
+                </button>
+              )}
+
+              {ui.layoutMode === 'portrait' && (
+                <button
+                  type="button"
+                  className="player-pop-row is-btn"
+                  data-testid="more-speed-btn"
+                  onClick={(e) => {
+                    blurOnPointerClick(e);
+                    ui.onSetActivePanel('speed');
+                  }}
+                >
+                  <span>播放速度</span>
+                  <span className="player-pop-val">{playbackRate}× ›</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="player-pop-sec player-pop-sec--compact">
             {ui.pipSupported && (
               <button
                 type="button"
@@ -770,7 +770,7 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
               </button>
             )}
 
-            {nextEpisode && ui.hasEpisodes && (
+            {nextEpisode && ui.hasEpisodes && ui.layoutMode === 'portrait' && (
               <button
                 type="button"
                 className="player-pop-row is-btn"
@@ -784,9 +784,7 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
                 <span className="player-pop-val">N ›</span>
               </button>
             )}
-          </div>
 
-          <div className="player-pop-sec player-pop-sec--compact">
             <button
               type="button"
               className="player-pop-row is-btn"
@@ -800,19 +798,23 @@ export const MobileActionSheet = memo(function MobileActionSheet() {
               <span className="player-pop-val">{ui.showStats ? 'I ✓' : 'I ›'}</span>
             </button>
 
-            <button
-              type="button"
-              className="player-pop-row is-btn"
-              onClick={(e) => {
-                blurOnPointerClick(e);
-                closePanel();
-                ui.onToggleShortcuts();
-              }}
-            >
-              <span>键盘快捷键</span>
-              <span className="player-pop-val">? ›</span>
-            </button>
+            {ui.layoutMode !== 'portrait' && (
+              <button
+                type="button"
+                className="player-pop-row is-btn"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  closePanel();
+                  ui.onToggleShortcuts();
+                }}
+              >
+                <span>键盘快捷键</span>
+                <span className="player-pop-val">? ›</span>
+              </button>
+            )}
+          </div>
 
+          <div className="player-pop-sec player-pop-sec--compact">
             {item && (
               <>
                 <button

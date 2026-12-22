@@ -1,6 +1,6 @@
 // Shared Simplified Chinese display helpers for player tracks, markers, quality, and fit modes.
 
-import type { PlaybackAudioTrack, PlaybackMarker, PlaybackSubtitleTrack } from '../../lib/api.ts';
+import type { ItemDetail, PlaybackAudioTrack, PlaybackMarker, PlaybackSubtitleTrack } from '../../lib/api.ts';
 import type { QualityOption } from '../../lib/quality.ts';
 import type { VideoFitMode } from '../../lib/videoFit.ts';
 
@@ -144,4 +144,35 @@ export function formatVideoFitLabelZh(mode: VideoFitMode): string {
     default:
       return '适应';
   }
+}
+
+export function formatPlayerTitleParts(
+  item: ItemDetail | null,
+  seriesTitle?: string,
+): { headingTitle: string; subtitleText: string; seasonEpisode: string } {
+  const isEpisode = item?.kind === 'episode';
+  const seasonEpisode = isEpisode
+    ? [
+        item.group_num != null ? `第 ${item.group_num} 季` : '',
+        item.item_num != null ? `第 ${item.item_num} 集` : '',
+      ]
+        .filter(Boolean)
+        .join(' ')
+    : '';
+  const headingTitle = isEpisode
+    ? seriesTitle || item.title
+    : (item?.title ?? '正在载入');
+  const subtitleText = isEpisode
+    ? [seasonEpisode, seriesTitle ? item.title : ''].filter(Boolean).join(' · ')
+    : [item?.release_year, item?.genres?.slice(0, 3).join(' / ')].filter(Boolean).join(' · ');
+  return { headingTitle, subtitleText, seasonEpisode };
+}
+
+export function formatEndClockTime(remainingMs: number, playbackRate: number): string {
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return '';
+  const safeRate = playbackRate > 0 ? playbackRate : 1;
+  const endDate = new Date(Date.now() + remainingMs / safeRate);
+  const hh = String(endDate.getHours()).padStart(2, '0');
+  const mm = String(endDate.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
 }
