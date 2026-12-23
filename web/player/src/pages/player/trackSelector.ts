@@ -13,6 +13,7 @@ import {
   matchRememberedAudioTrack,
   matchRememberedSubtitleTrack,
 } from '../../lib/trackMemory.ts';
+import { formatAudioOptionParts } from './playerLabels.ts';
 import type {
   AudioTrackSwitchResult,
   MutableStatePatch,
@@ -133,7 +134,7 @@ export class TrackSelector {
     const { nextIdx, state, activeNative } = params;
     this.userAudioTouched = true;
     const track = state.session?.audio_tracks.find((t) => t.index === nextIdx);
-    const label = track?.title || track?.language?.toUpperCase() || `音轨 ${nextIdx}`;
+    const label = track ? formatAudioOptionParts(track).title : `音轨 ${nextIdx}`;
 
     if (track && state.target) {
       this.deps.saveTrackMemory({

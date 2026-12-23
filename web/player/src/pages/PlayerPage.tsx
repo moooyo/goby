@@ -156,7 +156,17 @@ function computePanelAnchor(
     const left = Math.round(
       Math.max(12, Math.min(shellRect.width - width - 12, centerX - width / 2)),
     );
-    const bottom = Math.round(shellRect.bottom - btnRect.top + 12);
+    let anchorTop = btnRect.top;
+    const controlsEl = triggerEl.closest('.player-controls');
+    if (controlsEl) {
+      for (const selector of ['.player-scrubber', '.player-dock-aside']) {
+        const rect = controlsEl.querySelector<HTMLElement>(selector)?.getBoundingClientRect();
+        if (rect && rect.height > 0) {
+          anchorTop = Math.min(anchorTop, rect.top);
+        }
+      }
+    }
+    const bottom = Math.round(shellRect.bottom - anchorTop + 12);
     const maxHeight = Math.max(180, Math.round(shellRect.height - bottom - 28));
     return { left, bottom, maxHeight, width };
   }

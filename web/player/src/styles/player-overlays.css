@@ -100,14 +100,28 @@
 }
 
 /* Ended & Error overlays */
-.player-error,
-.player-ended {
+.player-error {
   position: absolute;
   z-index: 24;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
   width: min(540px, calc(100% - 40px));
+  text-align: center;
+}
+
+.player-ended {
+  position: absolute;
+  inset: 0;
+  z-index: 19;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 0 20px;
+  background: rgb(8 8 10 / 68%);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
   text-align: center;
 }
 
@@ -1339,9 +1353,12 @@ input.player-glass-range::-moz-range-thumb {
     width: min(338px, calc(100% - 28px));
   }
 
-  .player-error,
-  .player-ended {
+  .player-error {
     width: min(353px, calc(100% - 32px));
+  }
+
+  .player-ended {
+    padding: 0 16px;
   }
 
   .player-error h1,
