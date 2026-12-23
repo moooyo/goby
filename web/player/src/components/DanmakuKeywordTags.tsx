@@ -57,6 +57,9 @@ export function DanmakuKeywordTags({
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'Escape') {
+      return;
+    }
     event.stopPropagation();
     if (event.key === 'Enter') {
       event.preventDefault();

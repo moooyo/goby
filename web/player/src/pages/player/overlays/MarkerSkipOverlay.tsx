@@ -9,6 +9,7 @@ export const MarkerSkipOverlay = memo(function MarkerSkipOverlay() {
   const controller = usePlayerController();
   const { activeMarker } = usePlayerHud();
   const {
+    activePanel,
     upNextVisible,
     undoAutoSkip,
     onSkipActiveMarker,
@@ -16,7 +17,9 @@ export const MarkerSkipOverlay = memo(function MarkerSkipOverlay() {
   } = usePlayerUI();
   const [fillPct, setFillPct] = useState(0);
 
-  const showActive = Boolean(activeMarker && !(upNextVisible && activeMarker.kind === 'credits'));
+  const showActive = Boolean(
+    activePanel === null && activeMarker && !(upNextVisible && activeMarker.kind === 'credits'),
+  );
 
   useEffect(() => {
     if (!showActive || !activeMarker) {
@@ -50,7 +53,7 @@ export const MarkerSkipOverlay = memo(function MarkerSkipOverlay() {
         </button>
       )}
 
-      {undoAutoSkip && !activeMarker && !upNextVisible && (
+      {activePanel === null && undoAutoSkip && !activeMarker && !upNextVisible && (
         <button
           type="button"
           className="player-skip player-skip--undo player-float"
