@@ -28,9 +28,7 @@ func TestPG17StateCost(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
-	url := testutil.RequirePG17TestURL(t)
-	db := testutil.ResetCleanRoomDB(t, ctx, url)
-	defer db.Close()
+	db, dsn := testutil.OpenCleanRoomDBURL(t)
 	exec := func(q string, args ...any) {
 		t.Helper()
 		if _, err := db.Exec(ctx, q, args...); err != nil {
@@ -41,7 +39,7 @@ func TestPG17StateCost(t *testing.T) {
 	exec(`INSERT INTO catalog_items(id,library_id,kind,title,sort_title) SELECT i,1,'movie','title-'||i,'title-'||i FROM generate_series(1,$1::int)i`, max(20000, n))
 	exec(`INSERT INTO users(id,username,password_hash,role) SELECT i,'viewer-'||i,'unused','user' FROM generate_series(1,$1::int)i`, n)
 	exec(`ANALYZE catalog_items, users`)
-	pools, err := pg.Open(ctx, pg.DefaultConfig(url))
+	pools, err := pg.Open(ctx, pg.DefaultConfig(dsn))
 	if err != nil {
 		t.Fatal(err)
 	}
