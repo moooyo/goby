@@ -168,7 +168,7 @@ export interface UserSessionsResponse {
 }
 
 export interface ActiveStream {
-  playback_id?: number;
+  playback_id?: string;
   session_id: number;
   user_id: number;
   item_id: number;
@@ -199,7 +199,7 @@ export interface PlaybackDecisionSummary {
 }
 
 export interface PlaybackDecisionTrace {
-  playback_id?: number;
+  playback_id?: string;
   intent_revision?: number;
   observed_video_route?: string;
   observed_audio_route?: string;

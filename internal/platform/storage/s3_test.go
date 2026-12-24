@@ -508,4 +508,25 @@ func TestS3BackendPresignGetURLNetguardPolicy(t *testing.T) {
 		}
 		verifySigV4PresignedGetURL(t, raw, ak, sk, region, "")
 	})
+
+	t.Run("default transport disables env proxy to preserve netguard SSRF", func(t *testing.T) {
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+		b, err := NewS3Backend(S3Config{
+			Bucket:          "proxy-bucket",
+			Endpoint:        "http://10.0.0.5:9000",
+			Region:          region,
+			AccessKeyID:     ak,
+			SecretAccessKey: sk,
+			UsePathStyle:    true,
+		})
+		if err != nil {
+			t.Fatalf("NewS3Backend: %v", err)
+		}
+		defer func() { _ = b.Close() }()
+
+		tr, ok := b.httpClient.Transport.(*http.Transport)
+		if !ok || tr.Proxy != nil {
+			t.Fatalf("S3 default transport Proxy must be nil, got %T (Proxy!=nil)", b.httpClient.Transport)
+		}
+	})
 }

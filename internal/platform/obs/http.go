@@ -85,7 +85,7 @@ func isAllZeroHex(s string) bool {
 }
 
 // RedactQuery masks credential-bearing query parameters so access logs never
-// leak signed tickets, API keys, or Plex tokens.
+// leak signed tickets, API keys, or Emby/Plex tokens.
 func RedactQuery(raw string) string {
 	if raw == "" {
 		return ""
@@ -102,7 +102,7 @@ func RedactQuery(raw string) string {
 			key = keyRaw
 		}
 		switch strings.ToLower(strings.TrimSpace(key)) {
-		case "ticket", "api_key", "apikey", "x-plex-token", "token", "access_token", "password":
+		case "ticket", "api_key", "apikey", "x-plex-token", "x-emby-token", "x-mediabrowser-token", "token", "access_token", "password":
 			parts[i] = keyRaw + "=[REDACTED]"
 			changed = true
 		}

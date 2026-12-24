@@ -586,15 +586,20 @@ func (s *Service) ServeSubtitleFont(
 	}
 
 	passthrough := func() error {
-		w.Header().Set("X-Goby-Font-Subset", "passthrough")
 		if !isShared {
-			return s.ServeDerivedBlob(ctx, w, r, fontBlobKey)
+			w.Header().Set("X-Goby-Font-Subset", "passthrough")
+			if err := s.ServeDerivedBlob(ctx, w, r, fontBlobKey); err != nil {
+				w.Header().Del("X-Goby-Font-Subset")
+				return err
+			}
+			return nil
 		}
 		raw, rErr := readOriginalFont(ctx)
 		if rErr != nil {
 			return rErr
 		}
 		etag := `"` + fontBlobKey + `"`
+		w.Header().Set("X-Goby-Font-Subset", "passthrough")
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", cacheControlImmutable)
 		w.Header().Set("Content-Type", detectBlobContentType(raw))
@@ -608,8 +613,8 @@ func (s *Service) ServeSubtitleFont(
 			return nil
 		}
 		w.WriteHeader(http.StatusOK)
-		_, wErr := w.Write(raw)
-		return wErr
+		_, _ = w.Write(raw)
+		return nil
 	}
 
 	var foundSub *SubtitleMeta
@@ -801,6 +806,6 @@ func writeSubsetFontResponse(w http.ResponseWriter, r *http.Request, entry cache
 		return nil
 	}
 	w.WriteHeader(http.StatusOK)
-	_, err := w.Write(entry.data)
-	return err
+	_, _ = w.Write(entry.data)
+	return nil
 }

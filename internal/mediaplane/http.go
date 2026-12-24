@@ -3,6 +3,7 @@ package mediaplane
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,12 +12,73 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 )
 
+// responseCommitTracker tracks whether response headers or body bytes have
+// already been committed so post-200 client disconnects never invoke http.Error
+// while preserving io.ReaderFrom (sendfile), http.Flusher, and Unwrap.
+type responseCommitTracker struct {
+	http.ResponseWriter
+	committed bool
+}
+
+func (t *responseCommitTracker) WriteHeader(code int) {
+	t.committed = true
+	t.ResponseWriter.WriteHeader(code)
+}
+
+func (t *responseCommitTracker) Write(p []byte) (int, error) {
+	t.committed = true
+	return t.ResponseWriter.Write(p)
+}
+
+func (t *responseCommitTracker) ReadFrom(src io.Reader) (int64, error) {
+	t.committed = true
+	if rf, ok := t.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(src)
+	}
+	return io.Copy(writerOnly{t.ResponseWriter}, src)
+}
+
+func (t *responseCommitTracker) Flush() {
+	if f, ok := t.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (t *responseCommitTracker) Unwrap() http.ResponseWriter {
+	return t.ResponseWriter
+}
+
+func isResponseCommitted(w http.ResponseWriter) bool {
+	cur := w
+	for range 8 {
+		if cur == nil {
+			return false
+		}
+		if tr, ok := cur.(*responseCommitTracker); ok {
+			return tr.committed
+		}
+		u, ok := cur.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		next := u.Unwrap()
+		if next == cur {
+			return false
+		}
+		cur = next
+	}
+	return false
+}
+
 // Handler returns a stdlib net/http ServeMux exposing all /media/v1/ delivery
 // routes behind stateless HMAC capability ticket verification.
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	for _, r := range mediaRouteTable {
-		mux.HandleFunc(r.contract.Method+" "+r.contract.Path, r.handler(s))
+		fn := r.handler(s)
+		mux.HandleFunc(r.contract.Method+" "+r.contract.Path, func(w http.ResponseWriter, req *http.Request) {
+			fn(&responseCommitTracker{ResponseWriter: w}, req)
+		})
 	}
 	return mux
 }
@@ -484,9 +546,16 @@ func parseSuffixedSegmentIndex(segment, suffix string) (int, error) {
 }
 
 func writeError(w http.ResponseWriter, err error) {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, context.Canceled) || isResponseCommitted(w) {
 		return
 	}
+	hdr := w.Header()
+	hdr.Del("Cache-Control")
+	hdr.Del("ETag")
+	hdr.Del("Last-Modified")
+	hdr.Del("X-Goby-Font-Subset")
+	hdr.Del("X-Goby-PGS-Window")
+	hdr.Del("X-Goby-PGS-Source")
 	var raErr retryAfterError
 	var peErr poolExhaustedError
 	var preemptErr requestPreemptedError

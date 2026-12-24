@@ -12,7 +12,7 @@ const (
 	homeCacheShards        = 64
 	defaultHomeCacheCap    = 16384
 	defaultSharedLatestCap = 512
-	defaultHomeCacheTTL    = 0 // push-invalidated via catGen/psGen; callers may still set a positive TTL
+	defaultHomeCacheTTL    = 60 * time.Second // push-invalidated via catGen/psGen; bounded safety TTL prevents stale resume on abandoned playback
 	playstateGenBuckets    = 4096
 	libraryGenBuckets      = 256
 )

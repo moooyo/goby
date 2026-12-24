@@ -248,12 +248,12 @@ func (s *Service) serveBlobFrom(ctx context.Context, w http.ResponseWriter, r *h
 	}
 
 	etag := `"` + blobKey + `"`
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", cacheControlImmutable)
-	if !info.ModTime.IsZero() {
-		w.Header().Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
-	}
 	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControlImmutable)
+		if !info.ModTime.IsZero() {
+			w.Header().Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
+		}
 		w.WriteHeader(http.StatusNotModified)
 		return nil
 	}
@@ -270,6 +270,11 @@ func (s *Service) serveBlobFrom(ctx context.Context, w http.ResponseWriter, r *h
 		return readErr
 	}
 	prefix := sniffBuf[:n]
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControlImmutable)
+	if !info.ModTime.IsZero() {
+		w.Header().Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
+	}
 	w.Header().Set("Content-Type", detectBlobContentType(prefix))
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	if r.Method == http.MethodHead {
@@ -279,13 +284,11 @@ func (s *Service) serveBlobFrom(ctx context.Context, w http.ResponseWriter, r *h
 	w.WriteHeader(http.StatusOK)
 	if len(prefix) > 0 {
 		if _, err := w.Write(prefix); err != nil {
-			return err
+			return nil
 		}
 	}
 	if int64(len(prefix)) < size {
-		if _, err := io.Copy(w, rc); err != nil {
-			return err
-		}
+		_, _ = io.Copy(w, rc)
 	}
 	return nil
 }
@@ -345,12 +348,12 @@ func (s *Service) ServeTrickplayBIF(ctx context.Context, w http.ResponseWriter, 
 	}
 
 	etag := `"` + blobKey + `"`
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", cacheControlImmutable)
-	if !info.ModTime.IsZero() {
-		w.Header().Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
-	}
 	if r != nil && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControlImmutable)
+		if !info.ModTime.IsZero() {
+			w.Header().Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
+		}
 		w.WriteHeader(http.StatusNotModified)
 		return nil
 	}
@@ -361,6 +364,11 @@ func (s *Service) ServeTrickplayBIF(ctx context.Context, w http.ResponseWriter, 
 	}
 	defer func() { _ = rc.Close() }()
 
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControlImmutable)
+	if !info.ModTime.IsZero() {
+		w.Header().Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
+	}
 	w.Header().Set("Content-Type", ContentTypeBIF)
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	if r != nil && r.Method == http.MethodHead {
@@ -368,6 +376,6 @@ func (s *Service) ServeTrickplayBIF(ctx context.Context, w http.ResponseWriter, 
 		return nil
 	}
 	w.WriteHeader(http.StatusOK)
-	_, err = io.Copy(w, rc)
-	return err
+	_, _ = io.Copy(w, rc)
+	return nil
 }

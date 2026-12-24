@@ -14,7 +14,7 @@ use goby_font_subset::{
 };
 use goby_helper_wire::{
     ignore_sigpipe, parse_transcode_spec, resolve_idle_vram_ttl, run_worker_main, CancelState,
-    DispatchPolicy, HelperHandler, JobInput, JobOutput, JobResult, ReadyInfo,
+    DispatchPolicy, JobInput, JobOutput, JobResult, ReadyInfo,
 };
 use goby_libav::{libav_version_string, set_log_level_warning};
 
@@ -476,49 +476,13 @@ fn execute_stateless_job(
     }
 }
 
-struct CpuHandler {
-    audio_cache: Arc<AudioSessionPool>,
-}
-
-impl HelperHandler for CpuHandler {
-    fn execute(
-        &mut self,
-        kind: &str,
-        spec: Option<&RawValue>,
-        input: Option<JobInput>,
-        output: Option<&mut JobOutput>,
-        arena_file: Option<File>,
-        cancel: &Arc<CancelState>,
-    ) -> (String, JobResult, Option<serde_json::Value>) {
-        if kind == "transcode" {
-            return execute_transcode_job(
-                &self.audio_cache,
-                spec,
-                input,
-                output,
-                arena_file,
-                cancel,
-            );
-        }
-        execute_stateless_job(kind, spec, input, output, arena_file, cancel)
-    }
-
-    fn on_idle(&mut self) {
-        self.audio_cache.invalidate();
-    }
-
-    fn after_job(&mut self, idle_ttl: Duration) {
-        self.audio_cache.evict_expired(idle_ttl);
-    }
-}
-
 fn main() -> ExitCode {
     ignore_sigpipe();
     set_log_level_warning();
 
     run_worker_main(
         "goby-cpu-worker",
-        DispatchPolicy::MultiplexedCpu {
+        DispatchPolicy::<()>::MultiplexedCpu {
             build_ready: Box::new(|hello, slab_bytes| ReadyInfo {
                 hw_backend: "software".to_string(),
                 hw_device: String::new(),
@@ -545,8 +509,8 @@ fn main() -> ExitCode {
                 max_concurrent_jobs: hello.max_concurrent_jobs.clamp(1, 16),
                 slab_bytes,
             }),
-            init_stateful: Box::new(|_hello| CpuHandler {
-                audio_cache: Arc::clone(shared_audio_session_pool()),
+            on_idle: Box::new(|idle_ttl: Duration| {
+                shared_audio_session_pool().evict_expired(idle_ttl);
             }),
             run_stateless: execute_stateless_job,
         },

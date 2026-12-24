@@ -2,7 +2,6 @@ package apiv1
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -12,6 +11,8 @@ import (
 	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/identity"
 )
+
+const maxCollectionItemIDs = 1000
 
 // CollectionListResponse wraps a paginated list of accessible collections.
 type CollectionListResponse struct {
@@ -66,7 +67,7 @@ func (h *Handler) hydrateCollectionDetail(
 	ctx context.Context,
 	principal identity.Principal,
 	detail collections.CollectionDetail,
-) CollectionDetailResponse {
+) (CollectionDetailResponse, error) {
 	h.signCollection(principal, &detail.Collection)
 
 	entries := make([]CollectionEntryResponse, 0, len(detail.Entries))
@@ -89,7 +90,10 @@ func (h *Handler) hydrateCollectionDetail(
 		}
 		// Single batched PostgreSQL round-trip enforcing catalog RBAC strictly so
 		// restricted media never leaks through shared or public collections.
-		summaries, _ := h.catalog.GetItemSummaries(ctx, userAccessFromPrincipal(principal), ids)
+		summaries, err := h.catalog.GetItemSummaries(ctx, userAccessFromPrincipal(principal), ids)
+		if err != nil {
+			return CollectionDetailResponse{}, err
+		}
 		for _, e := range detail.Entries {
 			sum, ok := summaries[e.ItemID]
 			if !ok {
@@ -114,25 +118,50 @@ func (h *Handler) hydrateCollectionDetail(
 		Entries:    entries,
 		Items:      items,
 		Shares:     detail.Shares,
-	}
+	}, nil
 }
 
-func (h *Handler) verifyCatalogItemAccess(ctx context.Context, principal identity.Principal, itemIDs []int64) error {
-	if h.catalog == nil || len(itemIDs) == 0 {
-		return nil
+func (h *Handler) verifyCatalogItemAccess(ctx context.Context, principal identity.Principal, itemIDs []int64) (map[int64]catalog.ItemSummary, error) {
+	if len(itemIDs) > maxCollectionItemIDs {
+		return nil, httpedge.BadRequest("too many item_ids (maximum 1000)")
 	}
-	access := userAccessFromPrincipal(principal)
+	if h.catalog == nil || len(itemIDs) == 0 {
+		return nil, nil
+	}
+	positiveIDs := make([]int64, 0, len(itemIDs))
+	seen := make(map[int64]struct{}, len(itemIDs))
 	for _, id := range itemIDs {
 		if id <= 0 {
 			continue
 		}
-		if _, err := h.catalog.GetItemSummary(ctx, access, id); err != nil {
-			if errors.Is(err, catalog.ErrForbidden) {
-				return collections.ErrForbidden
-			}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		positiveIDs = append(positiveIDs, id)
+	}
+	if len(positiveIDs) == 0 {
+		return nil, nil
+	}
+	summaries, err := h.catalog.GetItemSummaries(ctx, userAccessFromPrincipal(principal), positiveIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range positiveIDs {
+		if _, ok := summaries[id]; !ok {
+			return nil, collections.ErrForbidden
 		}
 	}
-	return nil
+	return summaries, nil
+}
+
+func summariesContainArtworkBlob(summaries map[int64]catalog.ItemSummary, blobKey string) bool {
+	for _, sum := range summaries {
+		if sum.PosterBlobKey == blobKey || sum.BackdropBlobKey == blobKey {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Handler) requireCollectionsService() error {
@@ -179,8 +208,14 @@ func (h *Handler) handleCreateCollection(_ http.ResponseWriter, r *http.Request,
 	if err := h.requireCollectionsService(); err != nil {
 		return CollectionDetailResponse{}, err
 	}
-	if err := h.verifyCatalogItemAccess(r.Context(), principal, req.ItemIDs); err != nil {
+	summaries, err := h.verifyCatalogItemAccess(r.Context(), principal, req.ItemIDs)
+	if err != nil {
 		return CollectionDetailResponse{}, err
+	}
+	if posterKey := strings.TrimSpace(req.PosterBlobKey); posterKey != "" && !principal.User.IsAdmin() {
+		if !summariesContainArtworkBlob(summaries, posterKey) {
+			return CollectionDetailResponse{}, httpedge.Forbidden("poster_blob_key must match artwork of an accessible item in the collection")
+		}
 	}
 	actor := collectionActorFromPrincipal(principal)
 	created, err := h.collections.Create(r.Context(), actor, req)
@@ -191,7 +226,7 @@ func (h *Handler) handleCreateCollection(_ http.ResponseWriter, r *http.Request,
 	if err != nil {
 		return CollectionDetailResponse{}, err
 	}
-	return h.hydrateCollectionDetail(r.Context(), principal, detail), nil
+	return h.hydrateCollectionDetail(r.Context(), principal, detail)
 }
 
 func (h *Handler) handleGetCollection(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (CollectionDetailResponse, error) {
@@ -206,7 +241,7 @@ func (h *Handler) handleGetCollection(_ http.ResponseWriter, r *http.Request, pr
 	if err != nil {
 		return CollectionDetailResponse{}, err
 	}
-	return h.hydrateCollectionDetail(r.Context(), principal, detail), nil
+	return h.hydrateCollectionDetail(r.Context(), principal, detail)
 }
 
 func (h *Handler) handleUpdateCollection(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req collections.UpdateInput) (collections.Collection, error) {
@@ -217,7 +252,38 @@ func (h *Handler) handleUpdateCollection(_ http.ResponseWriter, r *http.Request,
 	if !ok {
 		return collections.Collection{}, httpedge.BadRequest("invalid collectionId")
 	}
-	updated, err := h.collections.Update(r.Context(), collectionActorFromPrincipal(principal), collectionID, req)
+	actor := collectionActorFromPrincipal(principal)
+	if req.PosterBlobKey != nil {
+		posterKey := strings.TrimSpace(*req.PosterBlobKey)
+		if posterKey != "" && !principal.User.IsAdmin() {
+			detail, err := h.collections.Get(r.Context(), actor, collectionID)
+			if err != nil {
+				return collections.Collection{}, err
+			}
+			if !detail.CanEdit {
+				return collections.Collection{}, collections.ErrForbidden
+			}
+			if posterKey != detail.PosterBlobKey {
+				if h.catalog == nil {
+					return collections.Collection{}, httpedge.Forbidden("poster_blob_key must match artwork of an accessible item in the collection")
+				}
+				ids := make([]int64, 0, len(detail.Entries))
+				for _, e := range detail.Entries {
+					if e.ItemID > 0 {
+						ids = append(ids, e.ItemID)
+					}
+				}
+				summaries, err := h.catalog.GetItemSummaries(r.Context(), userAccessFromPrincipal(principal), ids)
+				if err != nil {
+					return collections.Collection{}, err
+				}
+				if !summariesContainArtworkBlob(summaries, posterKey) {
+					return collections.Collection{}, httpedge.Forbidden("poster_blob_key must match artwork of an accessible item in the collection")
+				}
+			}
+		}
+	}
+	updated, err := h.collections.Update(r.Context(), actor, collectionID, req)
 	if err != nil {
 		return collections.Collection{}, err
 	}
@@ -244,14 +310,14 @@ func (h *Handler) handleAddCollectionItems(_ http.ResponseWriter, r *http.Reques
 	if !ok {
 		return CollectionDetailResponse{}, httpedge.BadRequest("invalid collectionId")
 	}
-	if err := h.verifyCatalogItemAccess(r.Context(), principal, req.ItemIDs); err != nil {
+	if _, err := h.verifyCatalogItemAccess(r.Context(), principal, req.ItemIDs); err != nil {
 		return CollectionDetailResponse{}, err
 	}
 	detail, err := h.collections.AddItems(r.Context(), collectionActorFromPrincipal(principal), collectionID, req.ItemIDs)
 	if err != nil {
 		return CollectionDetailResponse{}, err
 	}
-	return h.hydrateCollectionDetail(r.Context(), principal, detail), nil
+	return h.hydrateCollectionDetail(r.Context(), principal, detail)
 }
 
 func (h *Handler) handleRemoveCollectionItem(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (CollectionDetailResponse, error) {
@@ -270,7 +336,7 @@ func (h *Handler) handleRemoveCollectionItem(_ http.ResponseWriter, r *http.Requ
 	if err != nil {
 		return CollectionDetailResponse{}, err
 	}
-	return h.hydrateCollectionDetail(r.Context(), principal, detail), nil
+	return h.hydrateCollectionDetail(r.Context(), principal, detail)
 }
 
 func (h *Handler) handleReorderCollectionItems(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req collectionItemsRequest) (CollectionDetailResponse, error) {
@@ -281,11 +347,14 @@ func (h *Handler) handleReorderCollectionItems(_ http.ResponseWriter, r *http.Re
 	if !ok {
 		return CollectionDetailResponse{}, httpedge.BadRequest("invalid collectionId")
 	}
+	if len(req.ItemIDs) > maxCollectionItemIDs {
+		return CollectionDetailResponse{}, httpedge.BadRequest("too many item_ids (maximum 1000)")
+	}
 	detail, err := h.collections.ReorderItems(r.Context(), collectionActorFromPrincipal(principal), collectionID, req.ItemIDs)
 	if err != nil {
 		return CollectionDetailResponse{}, err
 	}
-	return h.hydrateCollectionDetail(r.Context(), principal, detail), nil
+	return h.hydrateCollectionDetail(r.Context(), principal, detail)
 }
 
 func (h *Handler) handleSetCollectionShare(_ http.ResponseWriter, r *http.Request, principal identity.Principal, req collectionShareRequest) (collections.Share, error) {

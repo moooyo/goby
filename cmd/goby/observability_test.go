@@ -734,14 +734,29 @@ func TestPprofAuthenticationAndNodeMount(t *testing.T) {
 		}
 	}
 
-	// 4. Static GOBY_METRICS_TOKEN -> 200 OK.
+	// 4. Static GOBY_METRICS_TOKEN -> 401 Unauthorized (Decision D4-A: pprof is admin Bearer-only).
 	rec := doPprof("/admin/v1/debug/pprof/", "pprof-metrics-token-123")
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "goroutine") {
-		t.Fatalf("GET /admin/v1/debug/pprof/ with metrics token status=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /admin/v1/debug/pprof/ with metrics token status=%d want 401 body=%s", rec.Code, rec.Body.String())
 	}
 	recHeap := doPprof("/admin/v1/debug/pprof/heap", "pprof-metrics-token-123")
-	if recHeap.Code != http.StatusOK || recHeap.Body.Len() == 0 {
-		t.Fatalf("GET /admin/v1/debug/pprof/heap with metrics token status=%d len=%d", recHeap.Code, recHeap.Body.Len())
+	if recHeap.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /admin/v1/debug/pprof/heap with metrics token status=%d want 401", recHeap.Code)
+	}
+
+	// 5. Cookie-only admin auth -> 403 Forbidden (blocks cross-site top-level GET DoS).
+	cookieReq := httptest.NewRequest(http.MethodGet, "/admin/v1/debug/pprof/heap", nil)
+	cookieReq.AddCookie(&http.Cookie{Name: "goby_session", Value: adminTok})
+	cookieRec := httptest.NewRecorder()
+	node.Handler().ServeHTTP(cookieRec, cookieReq)
+	if cookieRec.Code != http.StatusForbidden {
+		t.Fatalf("GET /admin/v1/debug/pprof/heap with cookie auth status=%d want 403 body=%s", cookieRec.Code, cookieRec.Body.String())
+	}
+
+	// 6. Excessive seconds (>60) -> 400 Bad Request.
+	secRec := doPprof("/admin/v1/debug/pprof/profile?seconds=61", adminTok)
+	if secRec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /admin/v1/debug/pprof/profile?seconds=61 status=%d want 400 body=%s", secRec.Code, secRec.Body.String())
 	}
 }
 

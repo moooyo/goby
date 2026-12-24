@@ -45,3 +45,41 @@ func TestPlaybackWorkersReachUIWithCompatibilityAdapterEnabled(t *testing.T) {
 		t.Fatal("stale /wasm/goby_audio.* paths must not be listed in isExplicitWebUIPath")
 	}
 }
+
+func TestBuildPrimaryHandlerCleansPathBeforePrefixMatching(t *testing.T) {
+	hit := ""
+	mk := func(name string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hit = name
+			w.WriteHeader(http.StatusOK)
+		})
+	}
+	h := BuildPrimaryHandler(PrimaryRoutes{
+		Admin: mk("admin"),
+		APIV1: mk("apiv1"),
+		Media: mk("media"),
+		Emby:  mk("emby"),
+		UI:    mk("ui"),
+	})
+
+	cases := []struct {
+		path string
+		want string
+	}{
+		{"//api/v1/auth/me", "apiv1"},
+		{"/./api/v1/home", "apiv1"},
+		{"//admin/v1/users", "admin"},
+		{"//healthz", "admin"},
+		{"//media/v1/assets/1/direct", "media"},
+		{"//admin/", "ui"},
+		{"//assets/player.js", "ui"},
+	}
+	for _, tc := range cases {
+		hit = ""
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if hit != tc.want {
+			t.Errorf("GET %q routed to %q, want %q", tc.path, hit, tc.want)
+		}
+	}
+}

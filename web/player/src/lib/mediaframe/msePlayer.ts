@@ -136,6 +136,8 @@ export class NativeMediaFramePlayer {
   private readonly queueHost: SourceBufferQueueHost;
 
   private fsm: MseFsmState;
+  private readonly eventQueue: MseFsmEvent[] = [];
+  private isDispatching = false;
   private mediaSource: ManagedMediaSourceInstance | MediaSource | null = null;
   private objectUrl: string | null = null;
   private tracks: TrackPipeline[] = [];
@@ -374,14 +376,32 @@ export class NativeMediaFramePlayer {
   }
 
   private dispatch(event: MseFsmEvent): void {
-    const { state, effects } = transitionMseFsm(this.fsm, event);
-    this.fsm = state;
-    for (const effect of effects) {
-      this.runEffect(effect);
+    this.eventQueue.push(event);
+    if (this.isDispatching) {
+      return;
+    }
+    this.isDispatching = true;
+    try {
+      while (this.eventQueue.length > 0) {
+        const nextEvent = this.eventQueue.shift()!;
+        const { state, effects } = transitionMseFsm(this.fsm, nextEvent);
+        this.fsm = state;
+        const startingTracks = new Set<TrackKind>();
+        for (const effect of effects) {
+          if (effect.type === 'START_TRACK_PUMP') {
+            startingTracks.add(effect.track);
+          }
+        }
+        for (const effect of effects) {
+          this.runEffect(effect, startingTracks);
+        }
+      }
+    } finally {
+      this.isDispatching = false;
     }
   }
 
-  private runEffect(effect: MseFsmEffect): void {
+  private runEffect(effect: MseFsmEffect, startingTracks?: ReadonlySet<TrackKind>): void {
     switch (effect.type) {
       case 'ATTACH_MEDIA_SOURCE': {
         this.attachMediaSource();
@@ -438,7 +458,7 @@ export class NativeMediaFramePlayer {
 
       case 'VERIFY_BUFFERED_SUPPLY': {
         if (this.isTerminal()) return;
-        this.ensureBufferedSupply(effect.targetSec);
+        this.ensureBufferedSupply(effect.targetSec, startingTracks);
         return;
       }
 
@@ -1102,9 +1122,13 @@ export class NativeMediaFramePlayer {
    * disjoint lanes at their own contiguous buffer end without re-fetching
    * already-buffered segments or disturbing healthy sibling tracks.
    */
-  private ensureBufferedSupply(targetSec: number): void {
+  private ensureBufferedSupply(
+    targetSec: number,
+    skipTracks?: ReadonlySet<TrackKind>,
+  ): void {
     if (this.isTerminal() || this.tracks.length === 0) return;
     for (const tp of this.tracks) {
+      if (skipTracks?.has(tp.kind)) continue;
       const trackState = this.fsm.tracks[tp.kind];
       const pumpActive = trackState.phase === 'pumping';
       const eosReceived = trackState.phase === 'eos';
@@ -1217,7 +1241,14 @@ export class NativeMediaFramePlayer {
 
     if (tp.pcmEngine) {
       const targetSec = fromMs / 1000 + this.leadSec;
-      tp.pcmEngine.flush(targetSec);
+      const requestedCh = nextTrack.channels ?? 2;
+      const reconfigured =
+        requestedCh > tp.pcmEngine.getChannels() &&
+        tp.pcmEngine.getMaxChannels() > tp.pcmEngine.getChannels() &&
+        tp.pcmEngine.reconfigureChannels(requestedCh, targetSec);
+      if (!reconfigured) {
+        tp.pcmEngine.flush(targetSec);
+      }
       if (trackChanged) {
         this.wasmAudio?.reset();
       }
@@ -1368,7 +1399,7 @@ export class NativeMediaFramePlayer {
         ...baseCtx,
         directPcmSink: {
           sampleRate: pcmEngine.getSampleRate(),
-          maxChannels: pcmEngine.getMaxChannels(),
+          maxChannels: pcmEngine.getChannels(),
           timestampOffsetSec: this.trackTimestampOffsetSec(tp.track),
           appendPcmSegment: (seg) => {
             if (!isActive()) return;

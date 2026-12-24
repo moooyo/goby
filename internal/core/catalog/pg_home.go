@@ -388,29 +388,19 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 	userArg := addArg(access.UserID)
 	libsArg := addArg(libraryIDs)
 
-	var epAccessConds []string
-	var seriesAccessConds []string
+	var ratingArg, blockedTagsArg string
 	if access.MaxParentalRating != nil {
-		p := addArg(*access.MaxParentalRating)
-		epAccessConds = append(epAccessConds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
-		seriesAccessConds = append(seriesAccessConds, fmt.Sprintf("(s.parental_rating IS NULL OR s.parental_rating <= %s)", p))
+		ratingArg = addArg(*access.MaxParentalRating)
 	}
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
-		p := addArg(blockedTags)
-		epAccessConds = append(epAccessConds, blockedTagsNotMatchSQL("ci.tags", p))
-		seriesAccessConds = append(seriesAccessConds, blockedTagsNotMatchSQL("s.tags", p))
+		blockedTagsArg = addArg(blockedTags)
 	}
 	limitArg := addArg(limit)
 	candidateCapArg := addArg(max(limit*8, 64))
 
-	epFilterSQL := ""
-	if len(epAccessConds) > 0 {
-		epFilterSQL = " AND " + strings.Join(epAccessConds, " AND ")
-	}
-	seriesFilterSQL := ""
-	if len(seriesAccessConds) > 0 {
-		seriesFilterSQL = " AND " + strings.Join(seriesAccessConds, " AND ")
-	}
+	seriesVisibleSQL := itemVisiblePredicatesSQL("s", ratingArg, blockedTagsArg)
+	epVisibleSQL := itemVisiblePredicatesSQL("ci", ratingArg, blockedTagsArg)
+	seasonVisibleSQL := seasonParentVisibleSQL("sp", ratingArg, blockedTagsArg)
 
 	// Stream directly from user_container_state_nextup_idx in exact
 	// (last_watched_at DESC NULLS LAST, container_id ASC) order. Filter
@@ -437,9 +427,9 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 					ON ccc.container_id = s.id
 				   AND ccc.scheme = ucs.scheme
 				WHERE s.id = ucs.container_id
-				  AND s.deleted_at IS NULL
+				  AND %s
 				  AND s.kind = 'series'
-				  AND s.library_id = ANY(%s)%s
+				  AND s.library_id = ANY(%s)
 				  AND ccc.leaf_count > ucs.watched_count
 				  AND EXISTS (
 					SELECT 1
@@ -473,15 +463,18 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 					SELECT ci.id
 					FROM catalog_items ci
 					WHERE ci.id = co.item_id
-					  AND ci.deleted_at IS NULL
-					  AND ci.kind = 'episode'%s
+					  AND %s
+					  AND ci.kind = 'episode'
 					LIMIT 1
 				) ci
+				LEFT JOIN catalog_items sp
+					ON sp.id = co.parent_id AND sp.kind = 'season'
 				LEFT JOIN user_item_state uis
 					ON uis.user_id = %s AND uis.item_id = ci.id
 				WHERE co.scheme = lw.scheme
 				  AND co.series_id = lw.series_id
 				  AND (co.group_num, co.item_num, co.item_id) > (lw.last_group_num, lw.last_item_num, lw.last_ep_id)
+				  AND %s
 				  AND NOT COALESCE(uis.watched, FALSE)
 				ORDER BY co.group_num ASC, co.item_num ASC, co.item_id ASC
 				LIMIT 1
@@ -518,7 +511,7 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC
-	`, libsArg, seriesFilterSQL, userArg, candidateCapArg,
-		epFilterSQL, userArg, limitArg, pageDurationsCTE, userArg)
+	`, seriesVisibleSQL, libsArg, userArg, candidateCapArg,
+		epVisibleSQL, userArg, seasonVisibleSQL, limitArg, pageDurationsCTE, userArg)
 	return selectSQL, args
 }

@@ -9,6 +9,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::ptr;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -40,6 +41,15 @@ mod posix {
     pub const EINVAL: c_int = 22;
     pub const EPIPE: c_int = 32;
     pub const EMSGSIZE: c_int = 90;
+    pub const POLLIN: i16 = 0x0001;
+    pub type NfdsT = std::ffi::c_ulong;
+
+    #[repr(C)]
+    pub struct PollFd {
+        pub fd: c_int,
+        pub events: i16,
+        pub revents: i16,
+    }
 
     pub const fn cmsg_align(len: usize) -> usize {
         (len + size_of::<usize>() - 1) & !(size_of::<usize>() - 1)
@@ -83,6 +93,15 @@ mod posix {
     pub const EINVAL: c_int = 22;
     pub const EPIPE: c_int = 32;
     pub const EMSGSIZE: c_int = 40;
+    pub const POLLIN: i16 = 0x0001;
+    pub type NfdsT = std::ffi::c_uint;
+
+    #[repr(C)]
+    pub struct PollFd {
+        pub fd: c_int,
+        pub events: i16,
+        pub revents: i16,
+    }
 
     pub const fn cmsg_align(len: usize) -> usize {
         (len + size_of::<u32>() - 1) & !(size_of::<u32>() - 1)
@@ -120,6 +139,7 @@ extern "C" {
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn close(fd: c_int) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    fn poll(fds: *mut posix::PollFd, nfds: posix::NfdsT, timeout: c_int) -> c_int;
 }
 
 /// Installs `SIG_IGN` for `SIGPIPE` so closed host pipes/sockets surface as `EPIPE`.
@@ -516,6 +536,29 @@ impl CtrlReader {
             stream,
             seqpacket,
             buf: vec![0u8; initial_cap],
+        }
+    }
+
+    /// Waits up to `timeout` for the control socket to become readable (or reach
+    /// hangup/error). Returns `Ok(true)` when `read_message` can proceed without
+    /// blocking indefinitely, or `Ok(false)` on idle timeout at a frame boundary.
+    pub fn poll_readable(&self, timeout: Duration) -> io::Result<bool> {
+        let timeout_ms = timeout.as_millis().min(c_int::MAX as u128) as c_int;
+        let mut pfd = posix::PollFd {
+            fd: self.stream.as_raw_fd(),
+            events: posix::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(posix::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(rc > 0);
         }
     }
 

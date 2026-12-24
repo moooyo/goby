@@ -255,7 +255,15 @@ function HomeFeatured({
           : item;
         return { ...data, latest: data.latest.map(update), resume: data.resume.map(update), next_up: data.next_up.map(update) };
       });
-      cache.invalidateMany([['item', id], ['library', libraryId], ['library', 'favorites']]);
+      cache.invalidateMany([
+        ['item', id],
+        ['library', `lib-${libraryId}`],
+        ['library', 'cat-movie'],
+        ['library', 'cat-series'],
+        ['library', 'favorites'],
+        'library-tab-counts',
+        'search-browse',
+      ]);
       onNotify?.(updated.favorite ? '已加入收藏' : '已取消收藏');
     } catch {
       onNotify?.('收藏更新失败，请重试');

@@ -181,7 +181,7 @@ func NewWebDAVBackend(cfg WebDAVConfig) (*WebDAVBackend, error) {
 			ngOpts = *cfg.NetguardOpts
 		}
 		baseTransport := &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 nil,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          100,
 			MaxIdleConnsPerHost:   32,
@@ -446,7 +446,7 @@ func (b *WebDAVBackend) Stat(ctx context.Context, relPath string) (FileEntry, er
 	switch resp.StatusCode {
 	case http.StatusOK:
 		// Some WebDAV servers return 200 on HEAD for collections with Content-Length <= 0.
-		if resp.ContentLength >= 0 {
+		if resp.ContentLength > 0 {
 			return FileEntry{
 				RelPath: clean,
 				Size:    resp.ContentLength,

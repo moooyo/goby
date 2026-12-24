@@ -164,7 +164,7 @@ pub unsafe fn render_frame_with_overlays_ex(
     // All VA-API source frames (including Dolby Vision, whose AVDOVIMetadata is
     // mapped directly onto pl_frame inside goby_pl_frame_from_vaapi) now hit
     // PlTexPool without per-frame DRM_PRIME export/import.
-    let (src_vaapi_planes, src_vaapi_num_planes) = if src_is_vaapi {
+    let (src_vaapi_planes, src_vaapi_num_planes, src_vaapi_swap_mask) = if src_is_vaapi {
         match pool.acquire_vaapi_tex(gpu, eff_src_c, false) {
             Ok(v) => v,
             Err(rc) => {
@@ -176,10 +176,10 @@ pub unsafe fn render_frame_with_overlays_ex(
             }
         }
     } else {
-        ([ptr::null(); 4], 0)
+        ([ptr::null(); 4], 0, 0)
     };
 
-    let (dst_vaapi_planes, dst_vaapi_num_planes) = if dst_is_vaapi {
+    let (dst_vaapi_planes, dst_vaapi_num_planes, dst_vaapi_swap_mask) = if dst_is_vaapi {
         match pool.acquire_vaapi_tex(gpu, eff_dst_c, true) {
             Ok(v) => v,
             Err(rc) => {
@@ -191,7 +191,7 @@ pub unsafe fn render_frame_with_overlays_ex(
             }
         }
     } else {
-        ([ptr::null(); 4], 0)
+        ([ptr::null(); 4], 0, 0)
     };
 
     let cuda_src_failed = i32::from(pool.cuda_src_vk_failed());
@@ -215,8 +215,10 @@ pub unsafe fn render_frame_with_overlays_ex(
     let mut io = ffi::goby_pl_render_io {
         src_vaapi_planes,
         src_vaapi_num_planes: src_vaapi_num_planes as c_int,
+        src_vaapi_swap_mask,
         dst_vaapi_planes,
         dst_vaapi_num_planes: dst_vaapi_num_planes as c_int,
+        dst_vaapi_swap_mask,
         sw_src_tex,
         sw_dst_tex,
         scratch_src_frame,

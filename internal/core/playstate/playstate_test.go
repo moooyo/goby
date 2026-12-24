@@ -1227,6 +1227,179 @@ func TestPG17UpsertProgressBatchUsesBackgroundPool(t *testing.T) {
 	}
 }
 
+type blockingFlushStore struct {
+	mu      sync.Mutex
+	states  map[userItemKey]ItemState
+	entered chan struct{}
+	release chan struct{}
+	failErr error
+}
+
+func (s *blockingFlushStore) UpsertBatch(_ context.Context, states []ItemState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, st := range states {
+		s.states[userItemKey{userID: st.UserID, itemID: st.ItemID}] = st
+	}
+	return nil
+}
+
+func (s *blockingFlushStore) Get(_ context.Context, userID, itemID int64) (ItemState, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.states[userItemKey{userID: userID, itemID: itemID}]
+	return st, ok, nil
+}
+
+func (s *blockingFlushStore) UpsertProgressBatch(_ context.Context, deltas []ProgressDelta) error {
+	if s.entered != nil {
+		select {
+		case s.entered <- struct{}{}:
+		default:
+		}
+	}
+	if s.release != nil {
+		<-s.release
+	}
+	if s.failErr != nil {
+		return s.failErr
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range deltas {
+		k := userItemKey{userID: d.UserID, itemID: d.ItemID}
+		cur := s.states[k]
+		cur.UserID = d.UserID
+		cur.ItemID = d.ItemID
+		cur.PositionMS = d.PositionMS
+		cur.LastPlayedUnix = d.LastPlayedUnix
+		cur.ActivePlaybackID = d.PlaybackID
+		s.states[k] = cur
+	}
+	return nil
+}
+
+func (s *blockingFlushStore) SetFavoriteState(_ context.Context, userID, itemID int64, favorite bool, _ time.Time) (ItemState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := userItemKey{userID: userID, itemID: itemID}
+	cur := s.states[k]
+	cur.UserID = userID
+	cur.ItemID = itemID
+	cur.Favorite = favorite
+	s.states[k] = cur
+	return cur, nil
+}
+
+func (s *blockingFlushStore) SetWatchedState(_ context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := userItemKey{userID: userID, itemID: itemID}
+	cur := s.states[k]
+	cur.UserID = userID
+	cur.ItemID = itemID
+	cur.Watched = watched
+	if watched {
+		cur.PositionMS = 0
+		cur.LastPlayedUnix = updatedAt.UTC().UnixMilli()
+	}
+	s.states[k] = cur
+	return cur, nil
+}
+
+func TestFlushInvokesOnProgressFlushedAndSetFavoritePreservesInFlightProgress(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	store := &blockingFlushStore{
+		states:  make(map[userItemKey]ItemState),
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	svc := NewService(store, Config{
+		NodeID:        "node-flush-race",
+		FlushInterval: time.Hour,
+		Now:           func() time.Time { return now },
+	})
+
+	var flushedMu sync.Mutex
+	var flushedBatches [][]int64
+	svc.OnProgressFlushed(func(userIDs []int64) {
+		flushedMu.Lock()
+		flushedBatches = append(flushedBatches, append([]int64(nil), userIDs...))
+		flushedMu.Unlock()
+	})
+
+	// Empty flush must not fire OnProgressFlushed.
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("empty Flush: %v", err)
+	}
+	if len(flushedBatches) != 0 {
+		t.Fatalf("empty Flush fired OnProgressFlushed: %v", flushedBatches)
+	}
+
+	adm1, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 1, UserID: 7, ItemID: 101, Now: now})
+	if err != nil {
+		t.Fatalf("AdmitPlayback u7/i101: %v", err)
+	}
+	adm2, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 2, UserID: 7, ItemID: 102, Now: now})
+	if err != nil {
+		t.Fatalf("AdmitPlayback u7/i102: %v", err)
+	}
+	adm3, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 3, UserID: 8, ItemID: 103, Now: now})
+	if err != nil {
+		t.Fatalf("AdmitPlayback u8/i103: %v", err)
+	}
+
+	for _, rep := range []PlaybackProgressReport{
+		{PlaybackID: adm1.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 101, EventSeq: 1, PositionMS: 45_000, Presented: true, Now: now.Add(time.Second)},
+		{PlaybackID: adm2.PlaybackID, AuthSessionID: 2, UserID: 7, ItemID: 102, EventSeq: 1, PositionMS: 20_000, Presented: true, Now: now.Add(time.Second)},
+		{PlaybackID: adm3.PlaybackID, AuthSessionID: 3, UserID: 8, ItemID: 103, EventSeq: 1, PositionMS: 30_000, Presented: true, Now: now.Add(time.Second)},
+	} {
+		if res := svc.ReportPlaybackProgress(ctx, rep); !res.Accepted {
+			t.Fatalf("ReportPlaybackProgress: %+v", res)
+		}
+	}
+
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- svc.Flush(ctx)
+	}()
+
+	// Wait until Flush detached pendingProgress and is blocked inside UpsertProgressBatch.
+	<-store.entered
+
+	// Concurrent SetFavorite reads pre-flush PositionMS=0 from store; in-flight guard MUST preserve PositionMS=45000!
+	favSt, err := svc.SetFavorite(ctx, 7, 101, true)
+	if err != nil {
+		t.Fatalf("SetFavorite during in-flight Flush: %v", err)
+	}
+	if !favSt.Favorite || favSt.PositionMS != 45_000 {
+		t.Fatalf("SetFavorite during in-flight Flush clobbered position: %+v", favSt)
+	}
+	if ov, ok := svc.LookupOverlay(7, 101); !ok || !ov.State.Favorite || ov.State.PositionMS != 45_000 {
+		t.Fatalf("overlay clobbered by concurrent SetFavorite during Flush: %+v ok=%v", ov, ok)
+	}
+
+	close(store.release)
+	if err := <-flushDone; err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	flushedMu.Lock()
+	defer flushedMu.Unlock()
+	if len(flushedBatches) != 1 || len(flushedBatches[0]) != 2 {
+		t.Fatalf("OnProgressFlushed batches = %v, want 1 batch with 2 deduplicated user IDs", flushedBatches)
+	}
+	gotUsers := map[int64]bool{}
+	for _, uid := range flushedBatches[0] {
+		gotUsers[uid] = true
+	}
+	if !gotUsers[7] || !gotUsers[8] {
+		t.Fatalf("OnProgressFlushed users = %v, want {7, 8}", flushedBatches[0])
+	}
+}
+
 func TestAdmitPlaybackConcurrentPreMintedIDCollisionAndSameShardExpiry(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)

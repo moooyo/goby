@@ -55,22 +55,37 @@ func TestResolveTranscodeMasterMetaLegacyAndToken(t *testing.T) {
 }
 
 func TestResolveMasterRelativeURIAndForwardedPrefix(t *testing.T) {
+	trustedSvc := &Service{trustedProxies: parseTrustedProxyPrefixes([]string{"192.0.2.0/24"})}
+	untrustedSvc := &Service{}
+
 	req := httptest.NewRequest(http.MethodGet, "/custom/mount/hybrid/prof1/master.m3u8", nil)
 	req.Header.Set("X-Forwarded-Prefix", "/edge, /ignored")
-	got := resolveMasterRelativeURI(req, 42, "/hybrid/prof1/master.m3u8", "/hybrid/", false, "/remux/video/main.m3u8", "remux/video/main.m3u8")
+	got := trustedSvc.resolveMasterRelativeURI(req, 42, "/hybrid/prof1/master.m3u8", "/hybrid/", false, "/remux/video/main.m3u8", "remux/video/main.m3u8")
 	if got != "/edge/custom/mount/remux/video/main.m3u8" {
-		t.Fatalf("got %q, want /edge/custom/mount/remux/video/main.m3u8", got)
+		t.Fatalf("trusted got %q, want /edge/custom/mount/remux/video/main.m3u8", got)
+	}
+	// Untrusted peer (no TrustedProxies configured) MUST ignore spoofed X-Forwarded-Prefix.
+	gotUntrusted := untrustedSvc.resolveMasterRelativeURI(req, 42, "/hybrid/prof1/master.m3u8", "/hybrid/", false, "/remux/video/main.m3u8", "remux/video/main.m3u8")
+	if gotUntrusted != "/custom/mount/remux/video/main.m3u8" {
+		t.Fatalf("untrusted got %q, want /custom/mount/remux/video/main.m3u8", gotUntrusted)
+	}
+	// RemoteAddr outside TrustedProxies MUST also ignore X-Forwarded-Prefix.
+	reqOtherPeer := httptest.NewRequest(http.MethodGet, "/custom/mount/hybrid/prof1/master.m3u8", nil)
+	reqOtherPeer.RemoteAddr = "198.51.100.9:5555"
+	reqOtherPeer.Header.Set("X-Forwarded-Prefix", "/spoof")
+	if gotOther := trustedSvc.resolveMasterRelativeURI(reqOtherPeer, 42, "/hybrid/prof1/master.m3u8", "/hybrid/", false, "/remux/video/main.m3u8", "remux/video/main.m3u8"); gotOther != "/custom/mount/remux/video/main.m3u8" {
+		t.Fatalf("non-matching peer got %q, want /custom/mount/remux/video/main.m3u8", gotOther)
 	}
 
 	// Fallback marker when profile in path differs from exactSuffix.
 	reqFallback := httptest.NewRequest(http.MethodGet, "/proxy/assets/42/transcode/other/master.m3u8", nil)
-	gotSibling := resolveMasterRelativeURI(reqFallback, 42, "/prof1/master.m3u8", "/transcode/", true, "/rung2/video/main.m3u8", "transcode/rung2/video/main.m3u8")
+	gotSibling := trustedSvc.resolveMasterRelativeURI(reqFallback, 42, "/prof1/master.m3u8", "/transcode/", true, "/rung2/video/main.m3u8", "transcode/rung2/video/main.m3u8")
 	if gotSibling != "/proxy/assets/42/transcode/rung2/video/main.m3u8" {
 		t.Fatalf("got %q, want /proxy/assets/42/transcode/rung2/video/main.m3u8", gotSibling)
 	}
 
 	// Nil request falls back cleanly.
-	if fb := resolveMasterRelativeURI(nil, 42, "/hybrid/p/master.m3u8", "/hybrid/", false, "/remux/video/main.m3u8", "remux/video/main.m3u8"); fb != "/media/v1/assets/42/remux/video/main.m3u8" {
+	if fb := trustedSvc.resolveMasterRelativeURI(nil, 42, "/hybrid/p/master.m3u8", "/hybrid/", false, "/remux/video/main.m3u8", "remux/video/main.m3u8"); fb != "/media/v1/assets/42/remux/video/main.m3u8" {
 		t.Fatalf("nil fallback = %q", fb)
 	}
 

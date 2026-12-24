@@ -302,13 +302,25 @@ func (s *Service) FlushPendingTouches(ctx context.Context) int {
 		return 0
 	}
 
+	fallbackCap := 0
 	if batcher, ok := s.repo.(SessionTouchBatcher); ok {
 		if err := batcher.TouchSessionsBatch(ctx, batch); err == nil {
 			return len(batch)
 		}
+		if ctx.Err() != nil {
+			return 0
+		}
+		// Bound per-row fallback after a batch failure so transient background DB
+		// hiccups never fan out into thousands of sequential writes.
+		fallbackCap = 64
 	}
 	flushed := 0
+	attempts := 0
 	for sid, seenAt := range batch {
+		if ctx.Err() != nil || (fallbackCap > 0 && attempts >= fallbackCap) {
+			break
+		}
+		attempts++
 		if err := s.repo.TouchSession(ctx, sid, seenAt); err == nil {
 			flushed++
 		}
@@ -870,6 +882,7 @@ func (s *Service) Authenticate(
 		Protocol:   sess.Protocol,
 		DeviceID:   sess.DeviceID,
 		ClientName: sess.ClientName,
+		ExpiresAt:  sess.ExpiresAt,
 	}, nil
 }
 
@@ -969,6 +982,7 @@ func (s *Service) resolveTokenFromRepo(ctx context.Context, sum [32]byte, now ti
 		Protocol:   sess.Protocol,
 		DeviceID:   sess.DeviceID,
 		ClientName: sess.ClientName,
+		ExpiresAt:  sess.ExpiresAt,
 	}
 	if s.tokens != nil && s.tokenCacheTTL > 0 {
 		cachedUntil := now.Add(s.tokenCacheTTL)
@@ -983,6 +997,7 @@ func (s *Service) resolveTokenFromRepo(ctx context.Context, sum [32]byte, now ti
 			Protocol:   sess.Protocol,
 			DeviceID:   sess.DeviceID,
 			ClientName: sess.ClientName,
+			ExpiresAt:  sess.ExpiresAt,
 		}
 		s.tokens.put(sum, newCachedSession(cachedPrincipal, sess.ExpiresAt, cachedUntil, sess.LastSeenAt))
 	}

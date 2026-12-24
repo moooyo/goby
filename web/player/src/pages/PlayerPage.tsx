@@ -58,6 +58,7 @@ import {
   loadAmbientLightEnabled,
   saveAmbientLightEnabled,
 } from '../lib/ambientLight.ts';
+import type { VideoFitMode } from '../lib/videoFit.ts';
 import {
   loadDanmakuAppearance,
   loadDanmakuAutoEnable,
@@ -388,6 +389,7 @@ function PlayerPageBody({
   const [danmakuOffsetSec, setDanmakuOffsetSec] = useState(0);
   const [danmakuAppearance, setDanmakuAppearance] = useState(loadDanmakuAppearance);
   const [ambientLightEnabled, setAmbientLightEnabled] = useState(loadAmbientLightEnabled);
+  const [videoFit, setVideoFit] = useState<VideoFitMode>('contain');
   const [pauseInfoVisible, setPauseInfoVisible] = useState(false);
   const [pauseInfoPosMs, setPauseInfoPosMs] = useState(0);
   const handleToggleAmbientLight = useCallback(() => {
@@ -571,7 +573,7 @@ function PlayerPageBody({
   const danmaku = useDanmaku(danmakuTarget, danmakuAutoEnable);
   const canUseDanmaku = Boolean(session && (danmakuMovie || seriesId));
 
-  const { vttBlobUrl, primaryVttLines, setVideoFit: setSubtitleVideoFit } = useSubtitleRenderer({
+  const { vttBlobUrl, primaryVttLines } = useSubtitleRenderer({
     videoRef,
     assContainerRef,
     pgsCanvasRef,
@@ -582,6 +584,7 @@ function PlayerPageBody({
       isLocal: Boolean(localSubtitle),
     }),
     subBottomOffset,
+    videoFit,
     onNotify,
     onFallbackRenegotiate: controller.requestRenegotiate,
   });
@@ -714,7 +717,6 @@ function PlayerPageBody({
   );
 
   const {
-    videoFit,
     nightAudioMode,
     longPressBoostRate,
     isFullscreen,
@@ -735,6 +737,8 @@ function PlayerPageBody({
     stageRef,
     viewportRef,
     videoRef,
+    videoFit,
+    onVideoFitChange: setVideoFit,
     hasCustomSubtitleOverlay,
     vttBlobUrl,
     selectedSubIdx,
@@ -743,10 +747,6 @@ function PlayerPageBody({
     flashHud,
     onNotify,
   });
-
-  useEffect(() => {
-    setSubtitleVideoFit(videoFit);
-  }, [videoFit, setSubtitleVideoFit]);
 
   const handleCloseSubtitleTune = useCallback(() => {
     setActivePanel((current) => (current === 'subtitle-tune' ? null : current));
@@ -1331,6 +1331,7 @@ function PlayerPageBody({
               videoFit={videoFit}
               layoutMode={layoutMode}
               paused={paused}
+              sourceKey={`${mediaKey}:${session?.playback_id ?? ''}`}
             />
             <div className="player-media-frame">
               <video

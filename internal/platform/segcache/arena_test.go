@@ -962,6 +962,165 @@ func TestSharedArenaLeaseReusesFDAndConcurrentRaceFree(t *testing.T) {
 	wg.Wait()
 }
 
+func TestArenaFileDeferredPunchFlushesOnUnpinAndClearsOnClose(t *testing.T) {
+	ctx := context.Background()
+	arena, err := NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile: %v", err)
+	}
+
+	const sliceLen = 64 << 10
+	seg0 := bytes.Repeat([]byte("A"), sliceLen)
+	seg1 := bytes.Repeat([]byte("B"), sliceLen)
+	if _, err := arena.File().Write(seg0); err != nil {
+		t.Fatalf("write seg0: %v", err)
+	}
+	if _, err := arena.File().Write(seg1); err != nil {
+		t.Fatalf("write seg1: %v", err)
+	}
+
+	var (
+		punchMu sync.Mutex
+		punched []arenaPunchRange
+	)
+	arena.punchFn = func(f *os.File, off, length int64) error {
+		punchMu.Lock()
+		punched = append(punched, arenaPunchRange{offset: off, length: length})
+		punchMu.Unlock()
+		return punchArenaHole(f, off, length)
+	}
+
+	// Evict seg0 while producer holds nested PinPunch pins.
+	store, err := NewRingStore(sliceLen, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer store.Close()
+
+	arena.PinPunch()
+	arena.PinPunch()
+
+	k0 := SegmentKey{AssetID: 44, MediaRevision: 1, ProfileHash: "p1", Track: "video", Index: 0}
+	k1 := SegmentKey{AssetID: 44, MediaRevision: 1, ProfileHash: "p1", Track: "video", Index: 1}
+	if err := store.PutArenaSegment(ctx, k0, arena, 0, sliceLen); err != nil {
+		t.Fatalf("PutArenaSegment(k0): %v", err)
+	}
+	// Inserting k1 evicts k0 while punchPins == 2; k0's arenaSlice sets punched=true and queues the range.
+	if err := store.PutArenaSegment(ctx, k1, arena, sliceLen, sliceLen); err != nil {
+		t.Fatalf("PutArenaSegment(k1): %v", err)
+	}
+
+	punchMu.Lock()
+	gotBeforeUnpin := len(punched)
+	punchMu.Unlock()
+	if gotBeforeUnpin != 0 {
+		t.Fatalf("expected 0 punches while pinned, got %d", gotBeforeUnpin)
+	}
+
+	// First UnpinPunch leaves punchPins == 1 -> still deferred.
+	arena.UnpinPunch()
+	punchMu.Lock()
+	gotAfterOne := len(punched)
+	punchMu.Unlock()
+	if gotAfterOne != 0 {
+		t.Fatalf("expected 0 punches with 1 pin remaining, got %d", gotAfterOne)
+	}
+
+	// Final UnpinPunch drops punchPins == 0 while refs > 0 -> flushes queued k0 range!
+	arena.UnpinPunch()
+	punchMu.Lock()
+	gotRanges := append([]arenaPunchRange(nil), punched...)
+	punchMu.Unlock()
+	if len(gotRanges) != 1 || gotRanges[0].offset != 0 || gotRanges[0].length != sliceLen {
+		t.Fatalf("flushed punch ranges = %+v, want [{offset:0 length:%d}]", gotRanges, sliceLen)
+	}
+
+	// Adjacent k1 must remain intact.
+	got1, err := store.Get(ctx, k1)
+	if err != nil || !bytes.Equal(got1, seg1) {
+		t.Fatalf("k1 after deferred k0 punch: err=%v len=%d", err, len(got1))
+	}
+
+	// Queue another punch while pinned, then drop all refs -> pendingPunches cleared on close without panic.
+	arena.PinPunch()
+	if err := store.DeletePrefix(ctx, 44, 1); err != nil {
+		t.Fatalf("DeletePrefix: %v", err)
+	}
+	if err := arena.Release(); err != nil {
+		t.Fatalf("final Release: %v", err)
+	}
+	arena.punchMu.Lock()
+	remPending := len(arena.pendingPunches)
+	arena.punchMu.Unlock()
+	if remPending != 0 {
+		t.Fatalf("pendingPunches not cleared on close: %d", remPending)
+	}
+}
+
+func TestSharedArenaLeaseReleaseReclaimsPartialWrite(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer store.Close()
+
+	// Commit segment 1 into the shared ArenaFile.
+	lease1, err := AcquireSharedArena(store)
+	if err != nil {
+		t.Fatalf("AcquireSharedArena(1): %v", err)
+	}
+	arena := lease1.Arena()
+	seg1 := bytes.Repeat([]byte("S1"), 32<<10) // 64 KiB
+	if _, err := arena.File().WriteAt(seg1, lease1.Offset()); err != nil {
+		lease1.Release()
+		t.Fatalf("WriteAt(seg1): %v", err)
+	}
+	k1 := SegmentKey{AssetID: 950, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: 0}
+	h1, cached, err := lease1.CommitAndOpen(ctx, k1, int64(len(seg1)), true)
+	if err != nil || !cached {
+		t.Fatalf("CommitAndOpen(1): cached=%v err=%v", cached, err)
+	}
+	defer h1.Close()
+
+	// Acquire lease 2 reusing the same shared ArenaFile, write 128 KiB partial data, then abort.
+	lease2, err := AcquireSharedArena(store)
+	if err != nil {
+		t.Fatalf("AcquireSharedArena(2): %v", err)
+	}
+	if lease2.Arena() != arena {
+		lease2.Release()
+		t.Fatal("expected lease2 to reuse lease1's shared ArenaFile")
+	}
+	startOff := lease2.Offset()
+	partial := bytes.Repeat([]byte("P"), 128<<10)
+	if _, err := arena.File().WriteAt(partial, startOff); err != nil {
+		lease2.Release()
+		t.Fatalf("WriteAt(partial): %v", err)
+	}
+	fiBefore, err := arena.File().Stat()
+	if err != nil || fiBefore.Size() != startOff+int64(len(partial)) {
+		lease2.Release()
+		t.Fatalf("size before abort = %d (err=%v), want %d", fiBefore.Size(), err, startOff+int64(len(partial)))
+	}
+
+	lease2.Release()
+
+	fiAfter, err := arena.File().Stat()
+	if err != nil {
+		t.Fatalf("Stat after abort: %v", err)
+	}
+	if fiAfter.Size() != startOff {
+		t.Fatalf("size after aborted lease.Release() = %d, want %d (partial write leaked)", fiAfter.Size(), startOff)
+	}
+
+	// Committed segment 1 must still read back byte-for-byte intact.
+	got1, err := h1.Bytes()
+	if err != nil || !bytes.Equal(got1, seg1) {
+		t.Fatalf("seg1 corrupted after lease2 abort: err=%v len=%d", err, len(got1))
+	}
+}
+
 func BenchmarkRingStorePutAndOpenManagedArena_2MiB(b *testing.B) {
 	ctx := context.Background()
 	const segSize = 2 << 20

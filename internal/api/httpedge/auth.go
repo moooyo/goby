@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -41,9 +42,104 @@ type AuthedHandler func(w http.ResponseWriter, r *http.Request, principal identi
 // Authenticator provides unified Bearer, Admin, and static-token HTTP auth middlewares
 // shared by /api/v1, /admin/v1, and /admin/v1/debug/pprof.
 type Authenticator struct {
-	Identity     *identity.Service
-	MetricsToken string
-	WebhookToken string
+	Identity       *identity.Service
+	MetricsToken   string
+	WebhookToken   string
+	TrustedProxies []string
+}
+
+// TrustedProxyMatcher matches direct peer addresses (r.RemoteAddr) against
+// configured reverse-proxy IPs or CIDR prefixes so forwarding headers like
+// X-Forwarded-Proto are trusted strictly from verified proxy hops.
+type TrustedProxyMatcher struct {
+	prefixes []netip.Prefix
+}
+
+// NewTrustedProxyMatcher parses IP addresses and CIDR prefixes into a reusable matcher.
+func NewTrustedProxyMatcher(entries []string) TrustedProxyMatcher {
+	if len(entries) == 0 {
+		return TrustedProxyMatcher{}
+	}
+	prefixes := make([]netip.Prefix, 0, len(entries))
+	for _, raw := range entries {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if p, err := netip.ParsePrefix(entry); err == nil {
+				prefixes = append(prefixes, p.Masked())
+			}
+			continue
+		}
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			addr = addr.Unmap().WithZone("")
+			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return TrustedProxyMatcher{prefixes: prefixes}
+}
+
+// ContainsRequest reports whether r.RemoteAddr belongs to a configured trusted proxy.
+func (m TrustedProxyMatcher) ContainsRequest(r *http.Request) bool {
+	if r == nil || len(m.prefixes) == 0 {
+		return false
+	}
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap().WithZone("")
+	for _, p := range m.prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSecureRequest reports whether r arrived over direct TLS or via a trusted
+// reverse proxy whose rightmost X-Forwarded-Proto value is "https".
+func (m TrustedProxyMatcher) IsSecureRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if !m.ContainsRequest(r) {
+		return false
+	}
+	return strings.EqualFold(rightmostForwardedProto(r), "https")
+}
+
+// SetSessionCookie writes the HttpOnly, SameSite=Lax goby_session cookie on w,
+// computing Secure from direct TLS or trusted reverse-proxy X-Forwarded-Proto.
+func (m TrustedProxyMatcher) SetSessionCookie(w http.ResponseWriter, r *http.Request, token string, ttl time.Duration) {
+	writeSessionCookie(w, token, ttl, m.IsSecureRequest(r))
+}
+
+// ClearSessionCookie expires the goby_session cookie on w, computing Secure
+// from direct TLS or trusted reverse-proxy X-Forwarded-Proto.
+func (m TrustedProxyMatcher) ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	clearSessionCookie(w, m.IsSecureRequest(r))
+}
+
+func rightmostForwardedProto(r *http.Request) string {
+	vals := r.Header.Values("X-Forwarded-Proto")
+	for i := len(vals) - 1; i >= 0; i-- {
+		parts := strings.Split(vals[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			if p := strings.TrimSpace(parts[j]); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
 }
 
 // Wrap enforces mode automatically for next so declared OpMeta.Auth and runtime
@@ -88,26 +184,19 @@ func ExtractSessionCookie(r *http.Request) (string, bool) {
 	return tok, true
 }
 
-// IsSecureRequest reports whether r arrived over HTTPS directly or via a reverse
-// proxy advertising X-Forwarded-Proto: https.
+// IsSecureRequest reports whether r arrived over direct HTTPS (TLS).
+// Callers behind reverse proxies should use TrustedProxyMatcher.IsSecureRequest
+// so untrusted clients cannot spoof X-Forwarded-Proto.
 func IsSecureRequest(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	if r.TLS != nil {
-		return true
-	}
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
-		first, _, _ := strings.Cut(proto, ",")
-		if strings.EqualFold(strings.TrimSpace(first), "https") {
-			return true
-		}
-	}
-	return false
+	return r != nil && r.TLS != nil
 }
 
 // SetSessionCookie writes the HttpOnly, SameSite=Lax goby_session cookie on w.
 func SetSessionCookie(w http.ResponseWriter, r *http.Request, token string, ttl time.Duration) {
+	writeSessionCookie(w, token, ttl, IsSecureRequest(r))
+}
+
+func writeSessionCookie(w http.ResponseWriter, token string, ttl time.Duration, secure bool) {
 	if w == nil {
 		return
 	}
@@ -125,13 +214,17 @@ func SetSessionCookie(w http.ResponseWriter, r *http.Request, token string, ttl 
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   IsSecureRequest(r),
+		Secure:   secure,
 		MaxAge:   maxAge,
 	})
 }
 
 // ClearSessionCookie expires the goby_session cookie on w.
 func ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	clearSessionCookie(w, IsSecureRequest(r))
+}
+
+func clearSessionCookie(w http.ResponseWriter, secure bool) {
 	if w == nil {
 		return
 	}
@@ -141,7 +234,7 @@ func ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   IsSecureRequest(r),
+		Secure:   secure,
 		MaxAge:   -1,
 		Expires:  time.Unix(0, 0).UTC(),
 	})
@@ -173,7 +266,7 @@ func isSafeHTTPMethod(method string) bool {
 
 // validateCookieSameOrigin enforces strict same-origin CSRF protection for
 // cookie-authenticated unsafe HTTP requests.
-func validateCookieSameOrigin(r *http.Request) bool {
+func validateCookieSameOrigin(r *http.Request, trusted TrustedProxyMatcher) bool {
 	if r == nil {
 		return false
 	}
@@ -188,26 +281,26 @@ func validateCookieSameOrigin(r *http.Request) bool {
 			return false
 		}
 		if origin != "" {
-			return matchesRequestOrigin(origin, r, true)
+			return matchesRequestOrigin(origin, r, true, trusted)
 		}
 		return true
 	}
 
 	if origin != "" {
-		return matchesRequestOrigin(origin, r, true)
+		return matchesRequestOrigin(origin, r, true, trusted)
 	}
 
 	// Both Sec-Fetch-Site and Origin are absent: require either an exact
 	// same-origin Referer or the non-safelisted X-Goby-CSRF: 1 header.
 	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
-		return matchesRequestOrigin(referer, r, false)
+		return matchesRequestOrigin(referer, r, false, trusted)
 	}
 	return strings.TrimSpace(r.Header.Get(CSRFHeaderName)) == "1"
 }
 
-func matchesRequestOrigin(rawURL string, r *http.Request, strictOrigin bool) bool {
+func matchesRequestOrigin(rawURL string, r *http.Request, strictOrigin bool, trusted TrustedProxyMatcher) bool {
 	reqScheme := "http"
-	if IsSecureRequest(r) {
+	if trusted.IsSecureRequest(r) {
 		reqScheme = "https"
 	}
 	reqHost := strings.TrimSpace(r.Host)
@@ -305,6 +398,7 @@ func (a Authenticator) RequireAuthWithQueryParam(queryParam string, next AuthedH
 }
 
 func (a Authenticator) requireAuthWithExtractor(extract func(*http.Request) (string, bool), next AuthedHandler) http.HandlerFunc {
+	trusted := NewTrustedProxyMatcher(a.TrustedProxies)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if a.Identity == nil {
 			WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "identity service unavailable")
@@ -315,7 +409,7 @@ func (a Authenticator) requireAuthWithExtractor(extract func(*http.Request) (str
 			WriteError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
 			return
 		}
-		if fromCookie && !isSafeHTTPMethod(r.Method) && !validateCookieSameOrigin(r) {
+		if fromCookie && !isSafeHTTPMethod(r.Method) && !validateCookieSameOrigin(r, trusted) {
 			WriteError(w, http.StatusForbidden, "csrf_rejected", "cross-origin cookie request rejected")
 			return
 		}

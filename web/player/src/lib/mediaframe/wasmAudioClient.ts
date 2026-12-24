@@ -133,6 +133,7 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     {
       resolve: (res: WasmAudioTranscodeResult) => void;
       reject: (err: Error) => void;
+      cleanup?: () => void;
     }
   >();
   private pendingPcm = new Map<
@@ -295,6 +296,7 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
         const entry = this.pending.get(msg.id);
         if (!entry) return;
         this.pending.delete(msg.id);
+        entry.cleanup?.();
         if (!msg.ok) {
           entry.reject(new Error(msg.error));
           return;
@@ -309,6 +311,7 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
         this.settlePrewarm();
         const err = new Error(ev.message || 'WASM audio worker error');
         for (const [, p] of this.pending) {
+          p.cleanup?.();
           p.reject(err);
         }
         this.pending.clear();
@@ -326,10 +329,30 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
   private postRequest(
     req: WasmAudioWorkerRequest,
     transfer: Transferable[] = [],
+    signal?: AbortSignal,
   ): Promise<WasmAudioTranscodeResult> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
     const worker = this.ensureWorker();
     return new Promise<WasmAudioTranscodeResult>((resolve, reject) => {
-      this.pending.set(req.id, { resolve, reject });
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+      };
+      if (signal) {
+        onAbort = () => {
+          if (this.pending.delete(req.id)) {
+            cleanup();
+            reject(new DOMException('Aborted', 'AbortError'));
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      this.pending.set(req.id, { resolve, reject, cleanup });
       worker.postMessage(req, transfer);
     });
   }
@@ -532,17 +555,21 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     }
 
     const capturedEpoch = this.epoch;
-    await this.postRequest({
-      id: this.nextId++,
-      kind: 'stream-begin',
-      epoch: capturedEpoch,
-      sequenceNumber: opts.sequenceNumber,
-      targetChannels: opts.targetChannels,
-      reset: opts.reset,
-      needInit: opts.needInit,
-      ...(this.wasmModuleUrl ? { wasmModuleUrl: this.wasmModuleUrl } : {}),
-      ...(this.wasmBinaryUrl ? { wasmBinaryUrl: this.wasmBinaryUrl } : {}),
-    });
+    await this.postRequest(
+      {
+        id: this.nextId++,
+        kind: 'stream-begin',
+        epoch: capturedEpoch,
+        sequenceNumber: opts.sequenceNumber,
+        targetChannels: opts.targetChannels,
+        reset: opts.reset,
+        needInit: opts.needInit,
+        ...(this.wasmModuleUrl ? { wasmModuleUrl: this.wasmModuleUrl } : {}),
+        ...(this.wasmBinaryUrl ? { wasmBinaryUrl: this.wasmBinaryUrl } : {}),
+      },
+      [],
+      signal,
+    );
 
     const reader = body.getReader();
     const onAbort = () => {
@@ -574,6 +601,7 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
             emitThresholdFrames: opts.emitThresholdFrames,
           },
           [owned],
+          signal,
         );
         if (signal.aborted) break;
         if (res.initSegment?.byteLength || res.mediaSegment?.byteLength) {
@@ -597,12 +625,16 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       throw new DOMException('Aborted', 'AbortError');
     }
 
-    const tail = await this.postRequest({
-      id: this.nextId++,
-      kind: 'stream-finish',
-      epoch: capturedEpoch,
-      flushEof: opts.flushEof,
-    });
+    const tail = await this.postRequest(
+      {
+        id: this.nextId++,
+        kind: 'stream-finish',
+        epoch: capturedEpoch,
+        flushEof: opts.flushEof,
+      },
+      [],
+      signal,
+    );
     if (signal.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
@@ -621,6 +653,7 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       const entries = [...this.pending.values()];
       this.pending.clear();
       for (const p of entries) {
+        p.cleanup?.();
         p.reject(err);
       }
       const pcmEntries = [...this.pendingPcm.values()];
@@ -640,6 +673,7 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     this.destroyed = true;
     this.settlePrewarm();
     for (const [, p] of this.pending) {
+      p.cleanup?.();
       p.reject(new Error('WASM audio client destroyed'));
     }
     this.pending.clear();

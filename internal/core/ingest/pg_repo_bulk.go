@@ -738,28 +738,44 @@ func queueBulkCatalogOrderings(pgBatch *pgx.Batch, orderings []bulkCatalogOrderi
 }
 
 type bulkVersionInput struct {
-	itemID      int64
-	label       string
-	isFirst     bool
-	preExisting bool
+	itemID  int64
+	label   string
+	isFirst bool
 }
+
+// bulkLockMediaVersionDefaultsSQL serializes default-version promotion per
+// item_id in ascending item_id order before bulkUpsertMediaVersionsSQL runs,
+// so concurrent bulk ingests never race on media_versions_item_default_uidx
+// (SQLSTATE 23505) while warm scans with existing defaults acquire zero locks.
+const bulkLockMediaVersionDefaultsSQL = `
+	WITH need_lock AS MATERIALIZED (
+		SELECT DISTINCT u.iid
+		FROM unnest($1::bigint[]) AS u(iid)
+		WHERE NOT EXISTS (
+			SELECT 1 FROM media_versions mv
+			WHERE mv.item_id = u.iid AND mv.is_default
+		)
+		ORDER BY u.iid ASC
+	)
+	SELECT pg_advisory_xact_lock(hashtextextended('goby_mv_def:' || iid::text, 0))
+	FROM need_lock`
 
 const bulkUpsertMediaVersionsSQL = `
 	WITH input AS MATERIALIZED (
-		SELECT iid, lbl, is_first, is_preexisting
-		FROM unnest($1::bigint[], $2::text[], $3::boolean[], $4::boolean[]) AS u(iid, lbl, is_first, is_preexisting)
+		SELECT iid, lbl, is_first
+		FROM unnest($1::bigint[], $2::text[], $3::boolean[]) AS u(iid, lbl, is_first)
 	),
 	existing_ver AS MATERIALIZED (
-		SELECT mv.item_id, mv.label, mv.id
+		SELECT mv.item_id, mv.label, mv.id, mv.is_default
 		FROM media_versions mv
-		WHERE mv.item_id = ANY(ARRAY(SELECT DISTINCT iid FROM input WHERE is_preexisting))
+		WHERE mv.item_id = ANY(ARRAY(SELECT DISTINCT iid FROM input))
 	),
 	inserted AS (
 		INSERT INTO media_versions (item_id, label, is_default)
 		SELECT
 			i.iid,
 			i.lbl,
-			(i.is_first AND NOT EXISTS (SELECT 1 FROM existing_ver e WHERE e.item_id = i.iid))
+			(i.is_first AND NOT EXISTS (SELECT 1 FROM existing_ver e WHERE e.item_id = i.iid AND e.is_default))
 		FROM input i
 		WHERE NOT EXISTS (
 			SELECT 1 FROM existing_ver e WHERE e.item_id = i.iid AND e.label = i.lbl
@@ -772,7 +788,10 @@ const bulkUpsertMediaVersionsSQL = `
 	UNION ALL
 	SELECT e.item_id, e.label, e.id
 	FROM input i
-	JOIN existing_ver e ON e.item_id = i.iid AND e.label = i.lbl`
+	JOIN existing_ver e ON e.item_id = i.iid AND e.label = i.lbl
+	WHERE NOT EXISTS (
+		SELECT 1 FROM inserted ins WHERE ins.item_id = i.iid AND ins.label = i.lbl
+	)`
 
 // pipelinePostItemWritesTx pipelines Stage-1 external IDs, catalog_orderings,
 // and set-based media_versions resolution/insertion into a single pgx.Batch
@@ -784,7 +803,7 @@ func (r *PGRepository) pipelinePostItemWritesTx(
 	orderings []bulkCatalogOrdering,
 	entries []bulkLogicalEntry,
 	itemIDByKey map[string]int64,
-	insertedByKey map[string]bool,
+	_ map[string]bool,
 ) (map[versionCacheKey]int64, error) {
 	pgBatch := &pgx.Batch{}
 	queueBulkItemExternalIDs(pgBatch, extByItem)
@@ -810,18 +829,24 @@ func (r *PGRepository) pipelinePostItemWritesTx(
 		}
 		seenVer[key] = struct{}{}
 		uniqueVers = append(uniqueVers, bulkVersionInput{
-			itemID:      iid,
-			label:       e.VersionLabel,
-			preExisting: !insertedByKey[e.ItemKey],
+			itemID: iid,
+			label:  e.VersionLabel,
 		})
 	}
 	slices.SortFunc(uniqueVers, func(a, b bulkVersionInput) int {
 		return cmp.Or(cmp.Compare(a.itemID, b.itemID), strings.Compare(a.label, b.label))
 	})
+	distinctItemIDs := make([]int64, 0, len(uniqueVers))
 	for i := range uniqueVers {
 		if i == 0 || uniqueVers[i].itemID != uniqueVers[i-1].itemID {
 			uniqueVers[i].isFirst = true
+			distinctItemIDs = append(distinctItemIDs, uniqueVers[i].itemID)
 		}
+	}
+
+	for start := 0; start < len(distinctItemIDs); start += maxBulkUnnestRows {
+		end := min(start+maxBulkUnnestRows, len(distinctItemIDs))
+		pgBatch.Queue(bulkLockMediaVersionDefaultsSQL, distinctItemIDs[start:end])
 	}
 
 	versionIDByKey := make(map[versionCacheKey]int64, len(uniqueVers))
@@ -843,14 +868,12 @@ func (r *PGRepository) pipelinePostItemWritesTx(
 		itemIDs := make([]int64, n)
 		labels := make([]string, n)
 		isFirsts := make([]bool, n)
-		preExist := make([]bool, n)
 		for i, v := range chunk {
 			itemIDs[i] = v.itemID
 			labels[i] = v.label
 			isFirsts[i] = v.isFirst
-			preExist[i] = v.preExisting
 		}
-		pgBatch.Queue(bulkUpsertMediaVersionsSQL, itemIDs, labels, isFirsts, preExist).Query(readVersions)
+		pgBatch.Queue(bulkUpsertMediaVersionsSQL, itemIDs, labels, isFirsts).Query(readVersions)
 	}
 
 	if err := tx.SendBatch(ctx, pgBatch).Close(); err != nil {

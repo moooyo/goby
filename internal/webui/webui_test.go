@@ -637,3 +637,28 @@ func TestUnifiedMultiEntryLayoutAndPrecompressedGzSiblings(t *testing.T) {
 		t.Fatalf("disk GET .gz sibling status=%d, want 404", recDiskGz.Code)
 	}
 }
+
+func TestUncleanReservedPathsCannotBypassWebUIGuard(t *testing.T) {
+	dir := seedTestUIDir(t)
+	h, ok := NewHandler(Config{Enabled: true, Dir: dir})
+	if !ok || h == nil {
+		t.Fatal("expected NewHandler to load disk UI assets")
+	}
+	for _, p := range []string{
+		"//api/v1/auth/me",
+		"/./api/v1/home",
+		"//admin/v1/users",
+		"/admin//v1/metrics",
+		"//media/v1/assets/1/direct",
+		"//emby/System/Info",
+		"//healthz",
+		"//embywebsocket",
+		"//socket",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %q status = %d, want 404 (body=%q)", p, rec.Code, rec.Body.String())
+		}
+	}
+}

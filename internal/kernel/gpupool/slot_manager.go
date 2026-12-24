@@ -1013,6 +1013,7 @@ func (p *Pool) releaseHelper(h *warmHelper, lease slotLease, streamKey string, c
 		h.respawned = true
 	}
 	claim := h.inFlight == 0 && !h.disposed
+	forceKill := h.drainKillStarted
 	if claim {
 		h.disposed = true
 	}
@@ -1031,12 +1032,117 @@ func (p *Pool) releaseHelper(h *warmHelper, lease slotLease, streamKey string, c
 	if !claim {
 		return
 	}
-	if !p.startBg(func() {
+	disposeFn := func() {
 		defer p.unregisterHelper(h)
+		if forceKill {
+			h.kill()
+			return
+		}
 		h.shutdown(p.cfg.CancelTimeout)
-	}) {
-		defer p.unregisterHelper(h)
-		h.shutdown(p.cfg.CancelTimeout)
+	}
+	if !p.startBg(disposeFn) {
+		disposeFn()
+	}
+}
+
+// retireHelperOnCancelTimeout retires a multiplexed helper after a single job's
+// OpCancel timed out. Unlike single-job helpers (which SIGKILL immediately), if
+// other healthy concurrent jobs are still running on h, h is removed from idle
+// dispatch / liveHelpers and a replacement is spawned while healthy siblings
+// drain up to MultiplexDrainTimeout before falling back to h.kill().
+func (p *Pool) retireHelperOnCancelTimeout(h *warmHelper, lease slotLease) {
+	p.busy.Add(-1)
+	closed := p.isClosed()
+	isBg := p.isBackgroundLane(lease.lane)
+
+	p.idleMu.Lock()
+	p.removeHelperFromIdleLocked(h)
+	p.removeLiveHelperLocked(h)
+	if isBg && p.bgBusy > 0 {
+		p.bgBusy--
+		p.bgBusyAtomic.Store(int64(p.bgBusy))
+	}
+	h.stateMu.Lock()
+	h.releaseSlotLocked(lease.stateful)
+	h.retired = true
+	siblingsActive := h.inFlight > 0
+	needRespawn := !closed && !h.respawned
+	if needRespawn {
+		h.respawned = true
+	}
+	claimNow := !siblingsActive && !h.disposed
+	if claimNow {
+		h.disposed = true
+	}
+	startWatchdog := siblingsActive && !h.disposed && !h.drainKillStarted
+	if startWatchdog {
+		h.drainKillStarted = true
+	}
+	h.stateMu.Unlock()
+	if isBg {
+		p.drainBgWaitersFromIdleLocked()
+	}
+	p.idleMu.Unlock()
+
+	if needRespawn {
+		p.mu.Lock()
+		p.startRespawnLocked(true)
+		p.mu.Unlock()
+	}
+
+	if !siblingsActive {
+		if !claimNow {
+			h.kill()
+			return
+		}
+		killFn := func() {
+			h.kill()
+			p.unregisterHelper(h)
+		}
+		if !p.startBg(killFn) {
+			killFn()
+		}
+		return
+	}
+
+	if !startWatchdog {
+		return
+	}
+	drainCeiling := p.cfg.MultiplexDrainTimeout
+	if drainCeiling <= 0 {
+		drainCeiling = defaultMultiplexDrainTimeout
+	}
+	watchdogFn := func() {
+		timer := time.NewTimer(drainCeiling)
+		defer timer.Stop()
+		select {
+		case <-h.waitDone:
+			return
+		case <-p.poolCtx.Done():
+		case <-timer.C:
+		}
+		h.stateMu.Lock()
+		claim := !h.disposed
+		if claim {
+			h.disposed = true
+		}
+		h.stateMu.Unlock()
+		h.kill()
+		if claim {
+			p.unregisterHelper(h)
+		}
+	}
+	if !p.startBg(watchdogFn) {
+		h.stateMu.Lock()
+		claim := !h.disposed
+		if claim {
+			h.disposed = true
+		}
+		h.stateMu.Unlock()
+		h.kill()
+		if claim {
+			p.unregisterHelper(h)
+		}
 	}
 }
 
@@ -1047,6 +1153,7 @@ func (p *Pool) retireHelperAndRespawn(h *warmHelper, lease slotLease, _ string) 
 
 	p.idleMu.Lock()
 	p.removeHelperFromIdleLocked(h)
+	p.removeLiveHelperLocked(h)
 	if isBg && p.bgBusy > 0 {
 		p.bgBusy--
 		p.bgBusyAtomic.Store(int64(p.bgBusy))

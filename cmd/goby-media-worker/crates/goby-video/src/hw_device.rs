@@ -2,7 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{c_int, c_void};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use goby_helper_wire::HelloPayload;
 use goby_libav::{
@@ -37,7 +38,10 @@ pub struct CachedDecHwFrames {
 pub struct PersistentHwState {
     pub cached_stream: RefCell<Option<CachedStreamSession>>,
     pub pl_output_pool: RefCell<Option<goby_placebo::OutputSurfacePool>>,
-    pub cached_dec_hw_frames: RefCell<Option<CachedDecHwFrames>>,
+    /// Protected by `Mutex` because libavcodec's `hw_get_format` callback may
+    /// read it from the Stage 1 scoped decode thread while the owning thread
+    /// runs Stage 2.
+    pub cached_dec_hw_frames: Mutex<Option<CachedDecHwFrames>>,
     pub pl_ctx: Option<goby_placebo::PlGpuContext>,
     /// True only when `pl_ctx` was imported directly from `self.vulkan_ctx`
     /// (shared `VkDevice`), allowing zero-copy `AV_PIX_FMT_VULKAN` wrapping.
@@ -50,11 +54,11 @@ pub struct PersistentHwState {
     pub hw_backend: String,
     pub hw_device: String,
     pub qsv_low_power: bool,
-    pub dec_frames_epoch: Cell<u64>,
+    pub dec_frames_epoch: AtomicU64,
     pub pl_output_pool_epoch: Cell<u64>,
     /// True while Stage 1 of the 3-stage async pipeline is running on a scoped
     /// worker thread, preventing `hw_get_format` from mutating `!Sync` GPU
-    /// state (`pl_ctx`, `cached_dec_hw_frames`) on a mid-stream resolution change.
+    /// state (`pl_ctx`) on a mid-stream resolution change.
     pub async_stage1_active: AtomicBool,
     /// Latched by Stage 1 if a mid-stream resolution change occurred during
     /// `hw_get_format`; drained on the owning thread once the scope joins.
@@ -72,9 +76,7 @@ impl Drop for AsyncStage1Guard<'_> {
         self.hw.async_stage1_active.store(false, Ordering::Release);
         if self.hw.async_dec_frames_dirty.swap(false, Ordering::AcqRel) {
             self.hw.invalidate_dec_hw_frames();
-            self.hw
-                .dec_frames_epoch
-                .set(self.hw.dec_frames_epoch.get().wrapping_add(1));
+            self.hw.dec_frames_epoch.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
@@ -90,7 +92,7 @@ impl PersistentHwState {
         Self {
             cached_stream: RefCell::new(None),
             pl_output_pool: RefCell::new(None),
-            cached_dec_hw_frames: RefCell::new(None),
+            cached_dec_hw_frames: Mutex::new(None),
             pl_ctx: None,
             pl_vulkan_shared: false,
             vulkan_ctx: None,
@@ -101,7 +103,7 @@ impl PersistentHwState {
             hw_backend: "software".to_string(),
             hw_device: String::new(),
             qsv_low_power: false,
-            dec_frames_epoch: Cell::new(0),
+            dec_frames_epoch: AtomicU64::new(0),
             pl_output_pool_epoch: Cell::new(0),
             async_stage1_active: AtomicBool::new(false),
             async_dec_frames_dirty: AtomicBool::new(false),
@@ -120,7 +122,13 @@ impl PersistentHwState {
     }
 
     pub fn invalidate_stream_session(&self) {
-        self.cached_stream.borrow_mut().take();
+        let old = self.cached_stream.borrow_mut().take();
+        if old.is_some() {
+            // Destroy cached imported GPU textures before releasing the old
+            // decoder's AVHWFramesContext.
+            self.clear_placebo_tex_pool();
+            drop(old);
+        }
     }
 
     pub fn take_cached_stream(&self, key: &StreamSessionKey) -> Option<CachedStreamSession> {
@@ -131,8 +139,15 @@ impl PersistentHwState {
             }
         }
         // Drop any mismatched stream immediately so its open file descriptor and
-        // codec buffers are reclaimed before opening a different stream.
-        slot.take();
+        // codec buffers are reclaimed before opening a different stream. Clear
+        // libplacebo's texture pool first so imported VA-API/CUDA/QSV handles
+        // are destroyed before the old decoder's AVHWFramesContext drops.
+        let mismatched = slot.take();
+        drop(slot);
+        if mismatched.is_some() {
+            self.clear_placebo_tex_pool();
+            drop(mismatched);
+        }
         None
     }
 
@@ -450,7 +465,10 @@ impl PersistentHwState {
     pub fn invalidate_dec_hw_frames(&self) {
         self.invalidate_stream_session();
         self.clear_placebo_tex_pool();
-        self.cached_dec_hw_frames.borrow_mut().take();
+        self.cached_dec_hw_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 
     pub fn release_persistent_caches(&self) {
@@ -466,7 +484,11 @@ impl PersistentHwState {
     pub fn has_persistent_caches(&self) -> bool {
         self.cached_stream.borrow().is_some()
             || self.pl_output_pool.borrow().is_some()
-            || self.cached_dec_hw_frames.borrow().is_some()
+            || self
+                .cached_dec_hw_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
     }
 
     fn init_placebo_context(&mut self, hello_cache_dir: &str) {
@@ -911,7 +933,10 @@ impl PersistentHwState {
         }
 
         {
-            let cached = self.cached_dec_hw_frames.borrow();
+            let cached = self
+                .cached_dec_hw_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(ref c) = *cached {
                 if c.hw_type == ffi::AV_HWDEVICE_TYPE_VAAPI
                     && c.sw_format == sw_fmt
@@ -927,9 +952,9 @@ impl PersistentHwState {
 
         if self.async_stage1_active.load(Ordering::Acquire) {
             // Mid-stream resolution/format change on Stage 1 thread: never
-            // mutate `!Sync` `pl_ctx` or `cached_dec_hw_frames` off the owning
-            // thread. Let libavcodec allocate a fresh internal pool and bump
-            // `dec_frames_epoch` once the scope joins.
+            // mutate `!Sync` `pl_ctx` off the owning thread. Let libavcodec
+            // allocate a fresh internal pool and bump `dec_frames_epoch` once
+            // the scope joins.
             self.async_dec_frames_dirty.store(true, Ordering::Release);
             return;
         }
@@ -957,12 +982,14 @@ impl PersistentHwState {
         };
 
         self.clear_placebo_tex_pool();
-        self.dec_frames_epoch
-            .set(self.dec_frames_epoch.get().wrapping_add(1));
+        self.dec_frames_epoch.fetch_add(1, Ordering::AcqRel);
         ffi::av_buffer_unref(&mut (*ctx).hw_frames_ctx);
         (*ctx).hw_frames_ctx = ffi::av_buffer_ref(owned_ref.as_ptr());
 
-        *self.cached_dec_hw_frames.borrow_mut() = Some(CachedDecHwFrames {
+        *self
+            .cached_dec_hw_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(CachedDecHwFrames {
             frames_ctx: owned_ref,
             hw_type: ffi::AV_HWDEVICE_TYPE_VAAPI,
             sw_format: sw_fmt,
@@ -972,7 +999,7 @@ impl PersistentHwState {
     }
 
     pub fn dec_frames_epoch(&self) -> u64 {
-        self.dec_frames_epoch.get()
+        self.dec_frames_epoch.load(Ordering::Acquire)
     }
 }
 

@@ -50,7 +50,8 @@ type DiskReadThroughCache struct {
 	totalBytes   atomic.Int64
 	shards       [256]cacheShard
 	fillMu       [256]sync.Mutex
-	evictPending atomic.Bool
+	evictMu      sync.Mutex
+	evictPending bool
 	evictRunning atomic.Bool
 	closed       atomic.Bool
 	evictCtx     context.Context
@@ -115,11 +116,13 @@ func (c *DiskReadThroughCache) Close() error {
 	if c == nil {
 		return nil
 	}
+	c.evictMu.Lock()
 	if c.closed.CompareAndSwap(false, true) {
 		if c.evictCancel != nil {
 			c.evictCancel()
 		}
 	}
+	c.evictMu.Unlock()
 	c.evictWG.Wait()
 	return nil
 }
@@ -505,30 +508,41 @@ func (c *DiskReadThroughCache) invalidateLocal(ctx context.Context, key string) 
 }
 
 func (c *DiskReadThroughCache) triggerEvict() {
+	c.evictMu.Lock()
 	if c.closed.Load() {
+		c.evictMu.Unlock()
 		return
 	}
-	c.evictPending.Store(true)
-	if !c.evictRunning.CompareAndSwap(false, true) {
+	c.evictPending = true
+	if c.evictRunning.Load() {
+		c.evictMu.Unlock()
 		return
 	}
+	c.evictRunning.Store(true)
 	c.evictWG.Add(1)
+	c.evictMu.Unlock()
+
 	go func() {
 		defer c.evictWG.Done()
 		for {
-			c.evictPending.Store(false)
+			c.evictMu.Lock()
+			c.evictPending = false
 			if c.closed.Load() {
 				c.evictRunning.Store(false)
+				c.evictMu.Unlock()
 				return
 			}
+			c.evictMu.Unlock()
+
 			c.runEvict()
-			c.evictRunning.Store(false)
-			if !c.evictPending.Load() || c.closed.Load() || c.totalBytes.Load() <= c.maxCacheBytes {
+
+			c.evictMu.Lock()
+			if !c.evictPending || c.closed.Load() || c.totalBytes.Load() <= c.maxCacheBytes {
+				c.evictRunning.Store(false)
+				c.evictMu.Unlock()
 				return
 			}
-			if !c.evictRunning.CompareAndSwap(false, true) {
-				return
-			}
+			c.evictMu.Unlock()
 		}
 	}()
 }
@@ -583,10 +597,22 @@ func (c *DiskReadThroughCache) runEvict() {
 	var touched []evictCandidate
 
 	evictOne := func(cand evictCandidate) {
+		shard := shardIndex(cand.key)
+		mu := &c.fillMu[shard]
+		mu.Lock()
+		defer mu.Unlock()
+
+		sh := &c.shards[shard]
+		sh.mu.RLock()
+		cur, ok := sh.entries[cand.key]
+		sh.mu.RUnlock()
+		if !ok || cur != cand.ptr {
+			return
+		}
+
 		if err := c.cache.Delete(c.evictCtx, cand.key); err != nil && !errors.Is(err, ErrNotFound) {
 			return
 		}
-		sh := &c.shards[shardIndex(cand.key)]
 		sh.mu.Lock()
 		removed := false
 		if cur, ok := sh.entries[cand.key]; ok && cur == cand.ptr {

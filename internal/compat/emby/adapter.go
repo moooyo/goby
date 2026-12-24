@@ -32,6 +32,10 @@ const (
 	TicksPerMillisecond int64 = 10_000
 
 	maxEmbyJSONBodyBytes = httputil.MaxJSONBodyBytes
+
+	maxEmbyPageLimit  = 500
+	maxEmbyStartIndex = 1_000_000
+	maxEmbyIDsFilter  = 500
 )
 
 // Config configures the first-class Emby playback & consumption protocol adapter.
@@ -81,6 +85,8 @@ type Adapter struct {
 
 	accessMu    sync.RWMutex
 	accessCache map[int64]cachedUserAccess
+
+	wsHub *embyWSHub
 
 	handler http.Handler
 }
@@ -139,7 +145,11 @@ func NewAdapter(cfg Config) *Adapter {
 		releaseSession: cfg.ReleaseSession,
 		now:            nowFn,
 		accessCache:    make(map[int64]cachedUserAccess),
+		wsHub:          newEmbyWSHub(),
 		playbackFacade: facade,
+	}
+	if a.identity != nil {
+		a.identity.OnRevocation(a.NotifyRevocation)
 	}
 	a.handler = a.buildHandler()
 	return a
@@ -165,8 +175,13 @@ func (a *Adapter) Handler() http.Handler { return a.handler }
 // Start is a no-op for the stateless single-instance Emby adapter.
 func (a *Adapter) Start(_ context.Context) error { return nil }
 
-// Close is a no-op for the stateless single-instance Emby adapter.
-func (a *Adapter) Close() error { return nil }
+// Close closes active Emby WebSocket connections owned by the adapter.
+func (a *Adapter) Close() error {
+	if a != nil && a.wsHub != nil {
+		a.wsHub.closeAll()
+	}
+	return nil
+}
 
 // --- Edge Conversions & Shared HTTP Helpers ---
 
@@ -230,10 +245,18 @@ func parseOptionalQueryID(w http.ResponseWriter, q url.Values, name string) (int
 }
 
 func parsePageParams(q url.Values, defaultLimit int) (startIndex, limit int) {
-	startIndex = max(queryInt(q, "StartIndex", 0), 0)
+	startIndex = queryInt(q, "StartIndex", 0)
+	if startIndex < 0 {
+		startIndex = 0
+	} else if startIndex > maxEmbyStartIndex {
+		startIndex = maxEmbyStartIndex
+	}
 	limit = queryInt(q, "Limit", defaultLimit)
 	if limit <= 0 {
 		limit = defaultLimit
+	}
+	if limit > maxEmbyPageLimit {
+		limit = maxEmbyPageLimit
 	}
 	return startIndex, limit
 }

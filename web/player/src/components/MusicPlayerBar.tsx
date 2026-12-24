@@ -36,6 +36,7 @@ export function MusicPlayerBar({
   const drawerRef = useRef<HTMLDivElement>(null);
   const queueButtonRef = useRef<HTMLButtonElement>(null);
   const activeSessionRef = useRef<PlaybackSessionResponse | null>(null);
+  const startingSessionRef = useRef(false);
   const sequence = useRef(0);
   const presented = useRef(false);
   const [replay, setReplay] = useState(0);
@@ -129,6 +130,7 @@ export function MusicPlayerBar({
       supportsNativeHls: Boolean(audioRef.current?.canPlayType('application/vnd.apple.mpegurl')),
     });
 
+    startingSessionRef.current = true;
     api
       .startPlaybackSession(
         {
@@ -140,6 +142,7 @@ export function MusicPlayerBar({
       )
       .then((resp) => {
         if (controller.signal.aborted) return;
+        startingSessionRef.current = false;
         sequence.current = 0;
         presented.current = false;
         activeSessionRef.current = resp;
@@ -148,11 +151,13 @@ export function MusicPlayerBar({
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
+          startingSessionRef.current = false;
           onNotify(err instanceof Error ? err.message : '无法播放音频曲目。');
         }
       });
 
     return () => {
+      startingSessionRef.current = false;
       controller.abort();
     };
   }, [track?.id, queue.currentIndex, replay]);
@@ -208,6 +213,11 @@ export function MusicPlayerBar({
     const el = audioRef.current;
     if (!el) return;
     if (el.paused) {
+      if (!activeSessionRef.current && !startingSessionRef.current && track) {
+        // Re-establish a tracked server playback session when restarting after queue end.
+        setReplay((n) => n + 1);
+        return;
+      }
       void el.play().catch(() => undefined);
     } else {
       el.pause();
@@ -298,7 +308,13 @@ export function MusicPlayerBar({
                 <button
                   type="button"
                   className="music-queue-drawer__hit"
-                  onClick={() => onChangeQueue((q) => ({ ...q, currentIndex: idx }))}
+                  onClick={() => {
+                    if (idx === queue.currentIndex && !activeSessionRef.current && !startingSessionRef.current) {
+                      setReplay((n) => n + 1);
+                      return;
+                    }
+                    onChangeQueue((q) => ({ ...q, currentIndex: idx }));
+                  }}
                 >
                   <span className="music-queue-drawer__idx">{idx + 1}</span>
                   <span className="music-queue-drawer__title">{item.title}</span>

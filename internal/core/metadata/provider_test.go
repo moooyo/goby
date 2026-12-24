@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -728,10 +730,23 @@ func TestReidentifyItemPreservesTMDBArtworkAndRespectsArtworkLock(t *testing.T) 
 	}
 }
 
+type rewriteHostRoundTripper struct {
+	targetHost string
+	base       http.RoundTripper
+}
+
+func (rt rewriteHostRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	cp := req.Clone(req.Context())
+	cp.URL.Scheme = "http"
+	cp.URL.Host = rt.targetHost
+	return rt.base.RoundTrip(cp)
+}
+
 func TestReidentifyItemHTTPProviderArtworkSafetyAndPersistence(t *testing.T) {
 	validPNG := append(append([]byte(nil), pngMagic...), []byte("http-provider-poster")...)
 
 	var srvURL string
+	const publicArtBase = "https://artwork.example"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/metadata":
@@ -743,9 +758,10 @@ func TestReidentifyItemHTTPProviderArtworkSafetyAndPersistence(t *testing.T) {
 				"title":        "Spirited Away",
 				"release_year": 2001,
 				"artwork": map[string]string{
-					"poster":   srvURL + "/assets/poster.png",
-					"backdrop": srvURL + "/assets/redirect.png",
-					"logo":     srvURL + "/assets/not-an-image.html",
+					"poster":   publicArtBase + "/assets/poster.png",
+					"backdrop": publicArtBase + "/assets/redirect.png",
+					"logo":     publicArtBase + "/assets/not-an-image.html",
+					"loopback": srvURL + "/assets/poster.png",
 					"banner":   "file:///etc/passwd",
 					"thumb":    "injected-internal-blob-key",
 				},
@@ -754,7 +770,7 @@ func TestReidentifyItemHTTPProviderArtworkSafetyAndPersistence(t *testing.T) {
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(validPNG)
 		case "/assets/redirect.png":
-			http.Redirect(w, r, srvURL+"/assets/poster.png", http.StatusFound)
+			http.Redirect(w, r, publicArtBase+"/assets/poster.png", http.StatusFound)
 		case "/assets/not-an-image.html":
 			w.Header().Set("Content-Type", "text/html")
 			_, _ = w.Write([]byte("<html>not an image</html>"))
@@ -765,9 +781,19 @@ func TestReidentifyItemHTTPProviderArtworkSafetyAndPersistence(t *testing.T) {
 	defer srv.Close()
 	srvURL = srv.URL
 
+	parsedSrv, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse srv URL: %v", err)
+	}
 	hp, err := NewHTTPProvider(HTTPProviderConfig{
 		Name:    "extart",
 		BaseURL: srv.URL,
+		HTTPClient: &http.Client{
+			Transport: rewriteHostRoundTripper{
+				targetHost: parsedSrv.Host,
+				base:       srv.Client().Transport,
+			},
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewHTTPProvider: %v", err)
@@ -794,7 +820,7 @@ func TestReidentifyItemHTTPProviderArtworkSafetyAndPersistence(t *testing.T) {
 		t.Fatalf("ReidentifyItem: %v", err)
 	}
 	if len(doc.Artwork) != 1 || doc.Artwork["poster"] == "" {
-		t.Fatalf("expected only valid poster artwork to be persisted, got %+v", doc.Artwork)
+		t.Fatalf("expected only valid external poster artwork to be persisted, got %+v", doc.Artwork)
 	}
 	rc, _, err := blobStore.Get(ctx, doc.Artwork["poster"])
 	if err != nil {
@@ -840,9 +866,10 @@ func TestMetadataProviderAndTMDBSSRFGuards(t *testing.T) {
 		}
 	}
 
-	// 3. HTTPProvider.FetchWithArtwork refuses IMDS and private artwork URLs even
-	// when the provider BaseURL itself is a local loopback test server.
-	validPNG := append(append([]byte(nil), pngMagic...), []byte("safe-poster")...)
+	// 3. HTTPProvider.FetchWithArtwork refuses loopback, IMDS, and private artwork
+	// URLs even when the provider BaseURL itself is a local loopback server.
+	validPNG := append(append([]byte(nil), pngMagic...), []byte("loopback-secret")...)
+	var loopbackArtHits atomic.Int32
 	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -855,14 +882,24 @@ func TestMetadataProviderAndTMDBSSRFGuards(t *testing.T) {
 				"title":        "SSRF Guard Test",
 				"release_year": 2025,
 				"artwork_urls": map[string]string{
-					"poster":   srvURL + "/ok.png",
-					"imds":     "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
-					"imds_v6":  "http://[::ffff:169.254.169.254]/latest/meta-data/",
-					"lan_priv": "http://10.0.0.1/internal.png",
-					"cgnat":    "http://100.64.0.1/internal.png",
+					"loopback":      srvURL + "/ok.png",
+					"localhost":     "http://localhost/ok.png",
+					"loopback_v6":   "http://[::1]/ok.png",
+					"imds":          "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+					"imds_v6":       "http://[::ffff:169.254.169.254]/latest/meta-data/",
+					"lan_priv":      "http://10.0.0.1/internal.png",
+					"cgnat":         "http://100.64.0.1/internal.png",
+				},
+			})
+		case "/v1/search":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []ProviderCandidate{
+					{ExternalID: "1", Title: "Loopback Poster", PosterURL: srvURL + "/ok.png"},
 				},
 			})
 		case "/ok.png":
+			loopbackArtHits.Add(1)
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(validPNG)
 		default:
@@ -880,7 +917,17 @@ func TestMetadataProviderAndTMDBSSRFGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchWithArtwork: %v", err)
 	}
-	if len(art) != 1 || !bytes.Equal(art["poster"], validPNG) {
-		t.Fatalf("expected only safe poster artwork, got keys=%v", art)
+	if len(art) != 0 {
+		t.Fatalf("expected all loopback/IMDS/private artwork URLs to be rejected, got keys=%v", art)
+	}
+	if hits := loopbackArtHits.Load(); hits != 0 {
+		t.Fatalf("loopback artwork endpoint was dialed %d times, want 0", hits)
+	}
+	cands, err := hp.Search(context.Background(), ProviderSearchRequest{Query: "test"})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(cands) != 1 || cands[0].PosterURL != "" {
+		t.Fatalf("expected loopback PosterURL stripped, got %+v", cands)
 	}
 }

@@ -118,8 +118,11 @@ func (s *Scheduler) effectiveBatchSize(req SegmentRequest) int {
 	return req.limitBatchToEOF(b)
 }
 
-func (s *Scheduler) runActiveStream(st *activeStream, req SegmentRequest) {
+func (s *Scheduler) runActiveStream(st *activeStream, req SegmentRequest, releaseBurn func()) {
 	defer s.wg.Done()
+	if releaseBurn != nil {
+		defer releaseBurn()
+	}
 
 	runErr := s.runStreamCore(st, req)
 	s.finishStream(st, runErr)
@@ -140,7 +143,8 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			return ErrPreempted
 		}
 		curEpoch := st.activeSeekEpoch()
-		if curEpoch > 0 && part.Header.StreamEpoch < uint32(curEpoch) {
+		partEpoch := uint64(part.Header.StreamEpoch)
+		if curEpoch > 0 && partEpoch < curEpoch {
 			// Discard stale pre-seek fragments still draining from the output
 			// pipe before the worker's in-place SeekReset barrier arrives.
 			return nil
@@ -151,13 +155,13 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			return errBatchComplete
 		}
 
-		seg, alreadyEmitted := st.getOrCreateInFlight(segIdx)
-		if alreadyEmitted {
+		seg, alreadyEmitted, staleEpoch := st.getOrCreateInFlightForEpoch(segIdx, partEpoch)
+		if staleEpoch || alreadyEmitted {
 			return nil
 		}
 
-		if part.Arena != nil {
-			st.retainArena(part.Arena)
+		if part.Arena != nil && !st.retainArena(part.Arena, partEpoch) {
+			return nil
 		}
 
 		hdr := part.Header
@@ -280,11 +284,17 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 				return errBatchComplete
 			}
 		}
-		if recordedEpoch != curEpoch && req.SessionID > 0 && !req.SeekByTime && !st.burstClamped.Load() {
+		if recordedEpoch != curEpoch && req.SessionID > 0 && !st.seekByTime.Load() && !st.burstClamped.Load() {
 			recordedEpoch = curEpoch
 			s.mu.Lock()
 			if st.isAttachedOwner() {
-				s.recordBatchWindowLocked(req.SessionID, st.streamKey, startSeg, curBatch, req.IntentRevision)
+				activeRev := st.intentRev.Load()
+				if bt := s.sessionBatches[sessionStreamKey{sessionID: req.SessionID, streamKey: st.streamKey}]; bt != nil && bt.intentRev > activeRev {
+					activeRev = bt.intentRev
+				}
+				if activeRev == 0 || !s.isStaleLocalIntentLocked(req.SessionID, sessionLaneForTrack(req.Track), activeRev) {
+					s.recordBatchWindowLocked(req.SessionID, st.streamKey, startSeg, curBatch, activeRev)
+				}
 			}
 			s.mu.Unlock()
 		}
@@ -379,15 +389,13 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	}
 	releaseArenas := st.releaseArenasIfIdleLocked()
 	st.mu.Unlock()
-	for _, a := range releaseArenas {
-		a.UnpinPunch()
-		_ = a.Release()
-	}
+	releaseRetainedArenas(releaseArenas)
 	st.cancel()
 
 	retainedHandle := st.pinnedHandle
 	st.pinnedHandle = nil
 	var handlesToRelease []*gpupool.Handle
+	audioSlotsToRelease := 0
 
 	// Detach stream and release capacity exactly once AFTER executor exit and
 	// BEFORE closing st.done so waiters observe updated slot ownership.
@@ -407,14 +415,18 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	}
 	if st.holdsAudioSlot {
 		st.holdsAudioSlot = false
-		if owner != nil && retainSlot && !s.closed && owner.pendingCount > 0 && retainedHandle != nil && retainedHandle.Alive() {
-			if owner.pinnedHandle != nil {
-				handlesToRelease = append(handlesToRelease, owner.pinnedHandle)
+		if owner != nil && retainSlot && !s.closed && owner.pendingCount > 0 && !owner.holdsAudioSlot {
+			owner.holdsAudioSlot = true
+			if retainedHandle != nil && retainedHandle.Alive() {
+				if owner.pinnedHandle != nil {
+					handlesToRelease = append(handlesToRelease, owner.pinnedHandle)
+				}
+				owner.pinnedHandle = retainedHandle
+				retainedHandle = nil
 			}
-			owner.pinnedHandle = retainedHandle
-			retainedHandle = nil
+		} else {
+			audioSlotsToRelease++
 		}
-		s.releaseAudioSlot()
 	}
 	if st.holdsSlot {
 		st.holdsSlot = false
@@ -434,8 +446,12 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 		}
 	}
 	if owner != nil {
-		if h := s.maybeReleaseSlotLocked(owner); h != nil {
-			handlesToRelease = append(handlesToRelease, h)
+		oc := s.maybeReleaseSlotLocked(owner)
+		if oc.handle != nil {
+			handlesToRelease = append(handlesToRelease, oc.handle)
+		}
+		if oc.audioSlot {
+			audioSlotsToRelease++
 		}
 	}
 	s.mu.Unlock()
@@ -445,6 +461,9 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	}
 	for _, h := range handlesToRelease {
 		h.Release()
+	}
+	for range audioSlotsToRelease {
+		s.releaseAudioSlot()
 	}
 
 	close(st.done)
@@ -775,6 +794,19 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		if pfCacheLimit > 1 {
 			pfCacheLimit = s.probeCacheBoundary(pfCtx, prefetchReq, nextStart, pfCacheLimit)
 		}
+		var releaseBurn func()
+		if prefetchReq.PinBurnAssets != nil {
+			rb, pinErr := prefetchReq.PinBurnAssets(pfCtx)
+			if pinErr != nil {
+				return
+			}
+			releaseBurn = rb
+			defer func() {
+				if releaseBurn != nil {
+					releaseBurn()
+				}
+			}()
+		}
 
 		s.mu.Lock()
 		hasPeer := s.findCoveringProducerLocked(sKey, nextStart, nil, nil) != nil
@@ -796,6 +828,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		st := newActiveStream(s.baseCtx, req.SessionID, sKey, nextStart)
 		st.startedAsPrefetch = true
 		st.isPrefetch = true
+		st.intentRev.Store(req.IntentRevision)
 		st.holdsSlot = true
 		st.holdsBgSlot = true
 		slotReleased = true
@@ -1032,16 +1065,20 @@ func (s *Scheduler) clampBatchAgainstPeersLocked(sKey streamIdentity, startSeg i
 // remains, removes the session entry once any draining teardownStream and
 // active subscriptions have also exited, and returns any pinned helper handle
 // that the caller must Release() after unlocking s.mu. Caller must hold s.mu.
-func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) *gpupool.Handle {
-	var releasedHandle *gpupool.Handle
+func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) slotCleanup {
+	var cleanup slotCleanup
 	if sess.stream == nil && sess.pendingCount == 0 {
 		if sess.pinnedHandle != nil {
-			releasedHandle = sess.pinnedHandle
+			cleanup.handle = sess.pinnedHandle
 			sess.pinnedHandle = nil
 		}
 		if sess.holdsSlot {
 			sess.holdsSlot = false
 			s.releaseSlotLocked(false)
+		}
+		if sess.holdsAudioSlot {
+			sess.holdsAudioSlot = false
+			cleanup.audioSlot = true
 		}
 		if sess.teardownStream == nil && len(sess.subs) == 0 && s.sessions[sess.laneKey] == sess {
 			delete(s.sessions, sess.laneKey)
@@ -1050,5 +1087,5 @@ func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) *gpupool.Handle {
 			}
 		}
 	}
-	return releasedHandle
+	return cleanup
 }

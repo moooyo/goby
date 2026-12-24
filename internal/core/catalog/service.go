@@ -111,6 +111,11 @@ func (UnimplementedRepository) QueryItemSummary(context.Context, UserAccess, int
 	return ItemSummary{}, ErrNotFound
 }
 
+type detailFlightKey struct {
+	itemID int64
+	epoch  uint64
+}
+
 // Service serves protocol-neutral catalog queries directly against the backing
 // Repository (PostgreSQL 17 in production) while owning DetailCache for hot
 // ItemDetail reads, HomeCache as the single generation-fenced Home shelf cache,
@@ -140,7 +145,7 @@ type Service struct {
 	cachedLibsLoaded bool
 	libsEpoch        uint64
 
-	detailFlight      *singleflight.Group[int64, *ItemDetail]
+	detailFlight      *singleflight.Group[detailFlightKey, *ItemDetail]
 	batchDetailFlight *singleflight.Group[string, map[int64]*ItemDetail]
 }
 
@@ -153,7 +158,7 @@ func NewService(repo Repository) *Service {
 		homeFlight:         singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
 		sectionFlight:      singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
 		sharedLatestFlight: singleflight.New[sharedLatestFlightKey, []ItemSummary](singleflightLoadTimeout),
-		detailFlight:       singleflight.New[int64, *ItemDetail](singleflightLoadTimeout),
+		detailFlight:       singleflight.New[detailFlightKey, *ItemDetail](singleflightLoadTimeout),
 		batchDetailFlight:  singleflight.New[string, map[int64]*ItemDetail](singleflightLoadTimeout),
 	}
 }

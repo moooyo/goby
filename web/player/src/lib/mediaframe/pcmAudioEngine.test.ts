@@ -1593,4 +1593,344 @@ test('NativeMediaFramePlayer uses streaming PCM + inlined init_mp4_b64 (zero GET
   }
 });
 
+// ---------------------------------------------------------------------------
+// 8. Surround reconfigure, mid-seek rAF stop, and WSOLA/resampler edge cases
+// ---------------------------------------------------------------------------
+
+test('PcmAudioEngine stops rAF on seeking and waits for readyState >= 2 before syncing playback', async () => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const rafQueue = new Map<number, () => void>();
+  let nextRafId = 1;
+  const cancelledIds: number[] = [];
+
+  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = nextRafId++;
+    rafQueue.set(id, () => cb(performance.now()));
+    return id;
+  }) as typeof requestAnimationFrame;
+  globalThis.cancelAnimationFrame = ((id: number) => {
+    cancelledIds.push(id);
+    rafQueue.delete(id);
+  }) as typeof cancelAnimationFrame;
+
+  try {
+    const video = new SimpleMockVideo() as SimpleMockVideo & { seeking: boolean };
+    video.seeking = false;
+    video.readyState = 1; // HAVE_METADATA (< HAVE_CURRENT_DATA)
+    const { engine, commands } = createMockPcmEngineHarness();
+
+    await engine.init(video as unknown as HTMLVideoElement, 48_000, 2);
+    commands.length = 0;
+
+    // 'play' before HAVE_CURRENT_DATA must NOT start AudioWorklet playback yet.
+    video.paused = false;
+    video.dispatch('play');
+    assert.equal(commands.filter((c) => c.kind === 'sync' && c.playing).length, 0);
+    assert.equal(rafQueue.size, 0);
+
+    // Once readyState >= 2 and 'canplay' fires, audio sync & rAF start cleanly.
+    video.readyState = 3;
+    video.dispatch('canplay');
+    assert.equal(commands.filter((c) => c.kind === 'sync' && c.playing).length, 1);
+    assert.equal(rafQueue.size, 1);
+
+    // Firing 'seeking' MUST set playing=false, cancel rAF, and post playing:false.
+    video.seeking = true;
+    video.dispatch('seeking');
+    assert.equal(rafQueue.size, 0);
+    assert.equal(cancelledIds.length, 1);
+    const lastAfterSeek = commands[commands.length - 1];
+    assert.equal(lastAfterSeek?.kind, 'sync');
+    assert.equal(lastAfterSeek.kind === 'sync' && lastAfterSeek.playing, false);
+
+    // While seeking, 'canplay'/'play' must not prematurely resume audio.
+    video.dispatch('canplay');
+    assert.equal(rafQueue.size, 0);
+
+    // Once seek completes (seeking=false) and 'playing' fires, audio resumes cleanly.
+    video.seeking = false;
+    video.dispatch('playing');
+    const lastAfterResume = commands[commands.length - 1];
+    assert.equal(lastAfterResume?.kind, 'sync');
+    assert.equal(lastAfterResume.kind === 'sync' && lastAfterResume.playing, true);
+    assert.equal(rafQueue.size, 1);
+
+    engine.dispose();
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+});
+
+test('Direct-PCM stereo -> 5.1 hot-switch upgrades PcmAudioEngine ring channels to preserve surround and never exceeds ring channels', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  URL.createObjectURL = () => 'blob:mock-pcm-surround';
+  URL.revokeObjectURL = () => undefined;
+
+  const createdNodes: Array<{ channels: number; connectedTo: string[]; disconnected: boolean }> = [];
+  const decodeChannelRequests: number[] = [];
+
+  class SimpleMockSB extends EventTarget {
+    mode: AppendMode = 'segments';
+    updating = false;
+    buffered = { length: 0, start: () => 0, end: () => 0 } as unknown as TimeRanges;
+    appendBuffer(): void {
+      this.updating = true;
+      queueMicrotask(() => {
+        this.updating = false;
+        this.dispatchEvent(new Event('updateend'));
+      });
+    }
+    remove(): void {
+      this.updating = true;
+      queueMicrotask(() => {
+        this.updating = false;
+        this.dispatchEvent(new Event('updateend'));
+      });
+    }
+    abort(): void {}
+  }
+
+  let activeMs: (EventTarget & {
+    readyState: ReadyState;
+    duration: number;
+    ended: boolean;
+    triggerSourceOpen(): void;
+  }) | null = null;
+
+  const engine: DetectedMseEngine = {
+    kind: 'standard',
+    ctor: class extends EventTarget {
+      static isTypeSupported(): boolean {
+        return true;
+      }
+      readyState: ReadyState = 'closed';
+      duration = Number.NaN;
+      ended = false;
+      constructor() {
+        super();
+        activeMs = this;
+      }
+      addSourceBuffer(): SourceBuffer {
+        return new SimpleMockSB() as unknown as SourceBuffer;
+      }
+      endOfStream(): void {
+        this.ended = true;
+        this.readyState = 'ended';
+      }
+      triggerSourceOpen(): void {
+        this.readyState = 'open';
+        this.dispatchEvent(new Event('sourceopen'));
+      }
+    } as unknown as typeof MediaSource,
+  };
+
+  const makeBox = (tag: string): Uint8Array => {
+    const b = new Uint8Array(16);
+    new DataView(b.buffer).setUint32(0, 16, false);
+    for (let i = 0; i < 4; i += 1) b[4 + i] = tag.charCodeAt(i);
+    return b;
+  };
+  const fakeInit = new Uint8Array(32);
+  fakeInit.set(makeBox('ftyp'), 0);
+  fakeInit.set(makeBox('moov'), 16);
+  const fakeMedia = new Uint8Array(32);
+  fakeMedia.set(makeBox('moof'), 0);
+  fakeMedia.set(makeBox('mdat'), 16);
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('/init.mp4')) return new Response(fakeInit, { status: 200 });
+    return new Response(
+      url.includes('.gbra') ? new Uint8Array([0x47, 0x42, 0x52, 0x41]) : fakeMedia,
+      {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '1' },
+      },
+    );
+  }) as typeof fetch;
+
+  let pcmEngine!: PcmAudioEngine;
+  try {
+    const video = new SimpleMockVideo();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 4000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/10/video/init.mp4',
+        segment_url_template: '/media/v1/assets/10/video/seg/{index}.m4s',
+      },
+      audio: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/assets/10/audio-stereo/seg/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+      audio_tracks: [
+        {
+          index: 1,
+          codec: 'fLaC',
+          channels: 2,
+          is_default: true,
+          init_url: '',
+          segment_url_template: '/media/v1/assets/10/audio-stereo/seg/{index}.gbra',
+          wasm_raw: true,
+        },
+        {
+          index: 2,
+          codec: 'fLaC',
+          channels: 6,
+          is_default: false,
+          init_url: '',
+          segment_url_template: '/media/v1/assets/10/audio-51/seg/{index}.gbra',
+          wasm_raw: true,
+        },
+      ],
+    };
+
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        pcmAudioEngineFactory: () => {
+          const gainNode: PcmGainNodeLike & { readonly tag: string } = {
+            tag: 'masterGain',
+            gain: { value: 1 },
+            connect() {},
+            disconnect() {},
+          };
+          const mockCtx: PcmAudioContextLike = {
+            sampleRate: 48_000,
+            state: 'running',
+            destination: { maxChannelCount: 6 },
+            audioWorklet: { async addModule() {} },
+            createGain: () => gainNode,
+            async resume() {},
+            async close() {},
+          };
+          pcmEngine = new PcmAudioEngine({
+            createAudioContext: () => mockCtx,
+            createWorkletNode: (_ctx, _name, opts) => {
+              const record = {
+                channels: opts.processorOptions.channels,
+                connectedTo: [] as string[],
+                disconnected: false,
+              };
+              createdNodes.push(record);
+              return {
+                port: { postMessage() {} },
+                connect(dest) {
+                  record.connectedTo.push((dest as { tag?: string }).tag ?? 'dest');
+                },
+                disconnect() {
+                  record.disconnected = true;
+                },
+              };
+            },
+            resolveWorkletModuleUrl: async () => '/assets/audioWorkletProcessor.js',
+          });
+          return pcmEngine;
+        },
+        wasmAudioDecoder: {
+          directPcmSupported: true,
+          async transcode() {
+            throw new Error('unused');
+          },
+          async decodePcm(_gbra, _codec, maxCh, sr) {
+            decodeChannelRequests.push(maxCh);
+            return {
+              channels: Array.from({ length: maxCh }, () => new Float32Array(480)),
+              frames: 480,
+              sampleRate: sr,
+              firstPtsMs: 0,
+            };
+          },
+          reset() {},
+          destroy() {},
+        },
+      },
+      engine,
+    );
+
+    player.attach();
+    activeMs!.triggerSourceOpen();
+    await waitFor(() => decodeChannelRequests.length >= 1, 2000);
+    assert.equal(pcmEngine.getChannels(), 2);
+    assert.equal(decodeChannelRequests[0], 2);
+    assert.equal(createdNodes.length, 1);
+    assert.equal(createdNodes[0]!.channels, 2);
+
+    // Hot-switch from stereo (2ch) to 5.1 (6ch) on 6ch-capable hardware:
+    // ring must reconfigure to 6ch and WASM must decode all 6 discrete channels!
+    assert.equal(player.selectAudioTrack(2), true);
+    await waitFor(() => decodeChannelRequests.length >= 2, 2000);
+    assert.equal(pcmEngine.getChannels(), 6);
+    assert.equal(decodeChannelRequests[1], 6);
+    assert.equal(createdNodes.length, 2);
+    assert.equal(createdNodes[0]!.disconnected, true);
+    assert.equal(createdNodes[1]!.channels, 6);
+    assert.deepEqual(createdNodes[1]!.connectedTo, ['masterGain']);
+
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('PcmRingBuffer fixes writeSilenceInternal overflow WSOLA reset, pullWsola resampled sample-0 alignment, and pullResampled underrun phase', () => {
+  // 1. pullResampled underrun (srRatio = 2.0, 96kHz -> 48kHz, 1 frame remaining) subtracts step (1), not advance (2).
+  const resampledRing = new PcmRingBuffer(1, 1024, 96_000, 48_000);
+  resampledRing.push([new Float32Array([0.5])], 10.0, 96_000);
+  const outUnderrun = [new Float32Array(4)];
+  const consumed = resampledRing.pull(outUnderrun, 4);
+  assert.equal(consumed, 1);
+  approx(outUnderrun[0]![0]!, 0.5, 1e-4);
+  assert.equal(outUnderrun[0]![1], 0);
+  // Exact timeline PTS must advance by srRatio=2 input samples (10.0 + 2/96000), NOT 10.0 + 1/96000!
+  approx(resampledRing.getReadPtsSec(), 10.0 + 2 / 96_000, 1e-8);
+
+  // Pushing the next contiguous chunk at 10.0 + 1/96000 must start sampling at index 1 (skipping already-passed sample 0).
+  resampledRing.push([new Float32Array([0.1, 0.9, 0.2, 0.8])], 10.0 + 1 / 96_000, 96_000);
+  const outNext = [new Float32Array(2)];
+  resampledRing.pull(outNext, 2);
+  approx(outNext[0]![0]!, 0.9, 1e-4, 'resampler must stay phase-locked across underrun boundary');
+
+  // 2. pullWsola resampled branch (44.1kHz @ 1.5x -> 48kHz) must output ready[0] at sample 0 (no 0/off-by-one lag).
+  const wsolaRing = new PcmRingBuffer(1, 44_100 * 2, 44_100, 48_000);
+  const dc = new Float32Array(44_100).fill(0.75);
+  wsolaRing.push([dc], 0, 44_100);
+  const outWsola = [new Float32Array(128)];
+  wsolaRing.pullWithRate(outWsola, 1.5, 128);
+  approx(outWsola[0]![0]!, 0.75, 1e-5, 'sample 0 at frac=0 must equal ready[0], not wsolaSrPrev=0');
+  for (let i = 0; i < 128; i += 1) {
+    approx(outWsola[0]![i]!, 0.75, 1e-4);
+  }
+
+  // 3. writeSilenceInternal overflow must reset active WSOLA state + srPhase and arm anti-click fade.
+  const sr = 1000;
+  const smallRing = new PcmRingBuffer(1, 200, sr, sr);
+  // Fill 180 frames at [0.000, 0.180) and enter WSOLA mode at 1.5x.
+  smallRing.push([new Float32Array(180).fill(0.6)], 0, sr);
+  const q = [new Float32Array(10)];
+  smallRing.pullWithRate(q, 1.5, 10);
+  // Now push a segment with a 150ms forward PTS gap (within 0.5s tolerance) so writeSilenceInternal
+  // pads 150 frames and overflows the 200-frame ring!
+  smallRing.push([new Float32Array(20).fill(0.3)], smallRing.getWritePtsSec() + 0.15, sr);
+  assert.equal(smallRing.getPendingFadeFrames(), PCM_ANTI_CLICK_FADE_FRAMES);
+  // PTS must stay exact and monotonic: writePts - availableFrames/sr === readPts.
+  approx(
+    smallRing.getWritePtsSec() - smallRing.getAvailableFrames() / sr,
+    smallRing.getReadPtsSec(),
+    1e-6,
+  );
+});
+
 

@@ -496,6 +496,8 @@ func (tx *fakeWatchedTx) QueryRow(_ context.Context, sql string, args ...any) pg
 		if sql == pgRecordStoppedCompletedSQL {
 			*(dest[10].(*bool)) = tx.duplicate
 			*(dest[11].(*bool)) = prevWatched
+		} else if sql == pgRecordStoppedProgressSQL {
+			*(dest[10].(*bool)) = tx.duplicate
 		} else {
 			*(dest[10].(*bool)) = prevWatched
 		}
@@ -652,5 +654,106 @@ func TestPGStoreWatchedMutationsSerializeWithAdvisoryLock(t *testing.T) {
 	wg.Wait()
 	if got := totalDelta.Load(); got != 1 {
 		t.Fatalf("incremental watched updates = %d, want 1", got)
+	}
+
+	// Non-completed terminal stop must also serialize with pgLockUserItemStateSQL
+	// before pgRecordStoppedProgressSQL so concurrent idempotent retries never hit ErrNoRows.
+	for _, dupCase := range []bool{false, true} {
+		tx := &fakeWatchedTx{db: &fakeSerializedWatchedDB{}, duplicate: dupCase}
+		st, dup, err := execRecordStoppedProgressTx(ctx, tx, 7, 42, 30_000, &now, 101, "normal")
+		if err != nil || dup != dupCase || st.UserID != 7 || st.ItemID != 42 {
+			t.Fatalf("execRecordStoppedProgressTx(dup=%v) = (%+v, %v, %v)", dupCase, st, dup, err)
+		}
+		want := []string{pgLockUserItemStateSQL, pgRecordStoppedProgressSQL}
+		if !tx.committed || !slices.Equal(tx.executedSQLs, want) {
+			t.Fatalf("execRecordStoppedProgressTx(dup=%v): committed=%v sqls=%d want 2", dupCase, tx.committed, len(tx.executedSQLs))
+		}
+	}
+}
+
+func TestPGProgressCanSwitchActiveRequiresNewerTimestamp(t *testing.T) {
+	if strings.Contains(pgProgressCanSwitchActiveSQL, "user_item_state.active_playback_id = 0") {
+		t.Fatalf("pgProgressCanSwitchActiveSQL must not bypass timestamp check when active_playback_id = 0: %s", pgProgressCanSwitchActiveSQL)
+	}
+	want := "COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now())"
+	if !strings.Contains(pgProgressCanSwitchActiveSQL, want) {
+		t.Fatalf("pgProgressCanSwitchActiveSQL missing timestamp guard %q: %s", want, pgProgressCanSwitchActiveSQL)
+	}
+}
+
+func TestPG17DelayedHeartbeatFenceAndConcurrentNonCompletedStop(t *testing.T) {
+	pool := pgtest.Open(t)
+	ctx := t.Context()
+	pgtest.SeedUser(t, pool, 7, "", "")
+	pgtest.SeedItem(t, pool, 42, 1, "movie", "Movie 42")
+	pgtest.SeedItem(t, pool, 43, 1, "movie", "Movie 43")
+	store := NewPGStore(pool)
+
+	t0 := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(5 * time.Second)
+
+	// 1. SetWatched(true) at t1 sets active_playback_id=0, position_ms=0, watched=true.
+	if _, err := store.SetWatchedState(ctx, 7, 42, true, t1); err != nil {
+		t.Fatalf("SetWatchedState: %v", err)
+	}
+	// Delayed heartbeat from t0 (older than t1) MUST NOT overwrite position_ms or reclaim active_playback_id.
+	if err := store.UpsertProgressBatch(ctx, []ProgressDelta{{
+		UserID:         7,
+		ItemID:         42,
+		PlaybackID:     501,
+		PositionMS:     60_000,
+		LastPlayedUnix: t0.UnixMilli(),
+	}}); err != nil {
+		t.Fatalf("UpsertProgressBatch delayed: %v", err)
+	}
+	st, ok, err := store.Get(ctx, 7, 42)
+	if err != nil || !ok {
+		t.Fatalf("Get(7,42): ok=%v err=%v", ok, err)
+	}
+	if !st.Watched || st.PositionMS != 0 || st.ActivePlaybackID != 0 {
+		t.Fatalf("delayed heartbeat clobbered SetWatched(true): %+v", st)
+	}
+
+	// 2. Concurrent idempotent CommitPlaybackStop(completed=false) on a fresh item must never hit ErrNoRows.
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	var nonDup atomic.Int32
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			got, dup, serr := store.CommitPlaybackStop(ctx, StopPlaybackRequest{
+				PlaybackID:        777,
+				UserID:            7,
+				ItemID:            43,
+				PositionMS:        25_000,
+				LogicalDurationMS: 300_000,
+				Reason:            StopReasonNormal,
+				Now:               t1,
+			}, true, false)
+			if serr != nil {
+				errs <- serr
+				return
+			}
+			if got.PositionMS != 25_000 || got.LastPlaybackID != 777 {
+				errs <- errors.New("unexpected stop state")
+				return
+			}
+			if !dup {
+				nonDup.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for serr := range errs {
+		t.Fatalf("concurrent CommitPlaybackStop(completed=false): %v", serr)
+	}
+	if got := nonDup.Load(); got != 1 {
+		t.Fatalf("non-duplicate stop count = %d, want 1", got)
 	}
 }

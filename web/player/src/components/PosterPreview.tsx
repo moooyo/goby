@@ -344,7 +344,15 @@ function PreviewCard({ preview, labelId, close }: { preview: Preview; labelId: s
       target.onFavorite(updated.favorite);
       cache.setQueryData<ItemDetail>(['item', item.id], (previous) => previous
         ? { ...previous, user_state: { ...previous.user_state, favorite: updated.favorite } } : undefined);
-      cache.invalidateMany(['home', ['library', item.library_id], ['library', 'favorites']]);
+      cache.invalidateMany([
+        'home',
+        ['library', `lib-${item.library_id}`],
+        ['library', 'cat-movie'],
+        ['library', 'cat-series'],
+        ['library', 'favorites'],
+        'library-tab-counts',
+        'search-browse',
+      ]);
     } catch {
       if (api.getSession()?.sessionId === sessionId) setNotice('收藏状态保存失败，请重试。');
     } finally {

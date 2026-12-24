@@ -37,7 +37,7 @@ export function useSubtitleRenderer({
   localSubtitle,
   subtitleOffsetMs,
   subBottomOffset,
-  videoFit = 'contain',
+  videoFit,
   onNotify,
   onFallbackRenegotiate,
 }: UseSubtitleRendererOptions): {
@@ -52,8 +52,10 @@ export function useSubtitleRenderer({
   subtitleOffsetMsRef.current = subtitleOffsetMs;
   const subBottomOffsetRef = useRef<number>(subBottomOffset);
   subBottomOffsetRef.current = subBottomOffset;
-  const videoFitRef = useRef<SubtitleVideoFitMode>(videoFit);
-  videoFitRef.current = videoFit;
+  const videoFitRef = useRef<SubtitleVideoFitMode>(videoFit ?? 'contain');
+  if (videoFit !== undefined) {
+    videoFitRef.current = videoFit;
+  }
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
   const onFallbackRenegotiateRef = useRef(onFallbackRenegotiate);
@@ -151,7 +153,9 @@ export function useSubtitleRenderer({
 
   // Keep overlay geometry aligned when cycling Contain / Cover / Fill zoom modes.
   useEffect(() => {
-    adapterRef.current?.update({ videoFit });
+    if (videoFit !== undefined) {
+      adapterRef.current?.update({ videoFit });
+    }
   }, [videoFit]);
 
   // Apply live subtitle timing offset and vertical bottom offset without network re-fetch.

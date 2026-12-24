@@ -56,11 +56,12 @@ impl CancelState {
         self.is_canceled() || self.is_shutdown()
     }
 
-    /// Lock-free hot-path check (1 relaxed atomic load) reporting whether an
-    /// in-band `OpSeek` request is waiting in the mailbox.
+    /// Lock-free hot-path check reporting whether an in-band `OpSeek` request is
+    /// waiting in the mailbox. Uses `SeqCst` so pipeline Stage 1/2/3 Dekker
+    /// handoffs establish a total order against `stage1_done`.
     #[inline]
     pub fn has_seek(&self) -> bool {
-        self.has_seek.load(Ordering::Relaxed)
+        self.has_seek.load(Ordering::SeqCst)
     }
 
     /// Posts (or coalesces/replaces) an in-band seek request for the active job
@@ -68,17 +69,17 @@ impl CancelState {
     pub fn request_seek(&self, spec: SeekSpec, arena_file: Option<File>) {
         let mut g = self.pending_seek.lock().unwrap_or_else(|e| e.into_inner());
         *g = Some(SeekRequest { spec, arena_file });
-        self.has_seek.store(true, Ordering::Release);
+        self.has_seek.store(true, Ordering::SeqCst);
     }
 
     /// Takes the pending in-band seek request, if any, and resets `has_seek`.
     pub fn take_seek(&self) -> Option<SeekRequest> {
-        if !self.has_seek.load(Ordering::Relaxed) {
+        if !self.has_seek.load(Ordering::SeqCst) {
             return None;
         }
         let mut g = self.pending_seek.lock().unwrap_or_else(|e| e.into_inner());
         let req = g.take();
-        self.has_seek.store(false, Ordering::Release);
+        self.has_seek.store(false, Ordering::SeqCst);
         req
     }
 
@@ -86,6 +87,6 @@ impl CancelState {
     pub fn clear_seek(&self) {
         let mut g = self.pending_seek.lock().unwrap_or_else(|e| e.into_inner());
         *g = None;
-        self.has_seek.store(false, Ordering::Release);
+        self.has_seek.store(false, Ordering::SeqCst);
     }
 }

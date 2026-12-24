@@ -956,3 +956,69 @@ func TestPlanPreferredLanguageTrackNegotiationAndFacadeLifecycle(t *testing.T) {
 		t.Fatalf("releasedSessions (fallback) = %v, want [44]", releasedSessions)
 	}
 }
+
+func TestFacadeInvalidatesStalePendingCacheWhenOnDemandProberReturnsFalse(t *testing.T) {
+	ctx := context.Background()
+	audio := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true}}
+	pendingAsset := mkTestAsset(801, 1, "mp4", "h264", 1920, 1080, 8, 120_000, audio, nil)
+	pendingAsset.ProbeSource = "pending"
+
+	repo := &stubCatalogRepo{
+		details: map[int64]*catalog.ItemDetail{
+			88: {
+				ItemSummary: catalog.ItemSummary{ID: 88, LibraryID: 1, Kind: catalog.KindMovie, Title: "Failed Asset"},
+				Versions:    []catalog.MediaVersion{{ID: 1, ItemID: 88, IsDefault: true, Assets: []catalog.MediaAsset{pendingAsset}}},
+			},
+		},
+	}
+	catSvc := catalog.NewService(repo)
+	access := catalog.UserAccess{UserID: 7, AllLibraries: true}
+
+	// 1. Warm detailCache with stale ProbeSource="pending".
+	warm, err := catSvc.GetDetailStatic(ctx, access, 88)
+	if err != nil || warm.Versions[0].Assets[0].ProbeSource != "pending" {
+		t.Fatalf("warm GetDetailStatic = (%+v, %v)", warm, err)
+	}
+
+	// 2. Flip backing repo to ProbeSource="failed" (simulating PG already failed while detailCache stayed stale).
+	failedAsset := pendingAsset
+	failedAsset.ProbeSource = "failed"
+	repo.details[88] = &catalog.ItemDetail{
+		ItemSummary: catalog.ItemSummary{ID: 88, LibraryID: 1, Kind: catalog.KindMovie, Title: "Failed Asset"},
+		Versions:    []catalog.MediaVersion{{ID: 1, ItemID: 88, IsDefault: true, Assets: []catalog.MediaAsset{failedAsset}}},
+	}
+
+	probeCalls := 0
+	fac := NewSessionFacade(FacadeConfig{
+		Catalog: catSvc,
+		Tickets: &stubTicketMinter{},
+		OnDemandProber: func(context.Context, *catalog.ItemDetail) bool {
+			probeCalls++
+			// Simulates MarkAssetProbeFailed returning 0 rows updated because PG is already 'failed'.
+			return false
+		},
+	})
+	req := SingleSessionRequest{
+		Protocol:  "native",
+		Principal: identity.Principal{SessionID: 1, User: identity.User{ID: 7, AllowTranscode: true}},
+		Access:    access,
+		ItemID:    88,
+		Client:    ClientCapability{Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+	}
+
+	// First PlanSingle triggers on-demand prober once and MUST invalidate+reload 'failed' into detailCache.
+	if res, err := fac.PlanSingle(ctx, req); err != nil || res.Asset.ProbeSource != "failed" {
+		t.Fatalf("first PlanSingle = (%+v, %v), want reloaded ProbeSource=failed", res, err)
+	}
+	if probeCalls != 1 {
+		t.Fatalf("probeCalls after first PlanSingle = %d, want 1", probeCalls)
+	}
+
+	// Second PlanSingle MUST observe cached 'failed' and NEVER invoke OnDemandProber again.
+	if _, err := fac.PlanSingle(ctx, req); err != nil {
+		t.Fatalf("second PlanSingle: %v", err)
+	}
+	if probeCalls != 1 {
+		t.Fatalf("stale pending re-probe loop detected: probeCalls = %d, want 1", probeCalls)
+	}
+}

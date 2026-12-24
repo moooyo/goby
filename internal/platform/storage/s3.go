@@ -210,7 +210,7 @@ func NewS3Backend(cfg S3Config) (*S3Backend, error) {
 			headerTimeout = defaultS3ResponseHeaderTimeout
 		}
 		baseTransport := &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 nil,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          100,
 			MaxIdleConnsPerHost:   32,

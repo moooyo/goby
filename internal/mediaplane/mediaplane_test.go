@@ -1015,8 +1015,9 @@ func TestServeHybridMasterSubpathAndPrefixResolution(t *testing.T) {
 	defer func() { _ = memStore.Close() }()
 
 	svc, err := NewService(Config{
-		Signer:      newTestSigner(t),
-		RemuxEngine: newTestRemuxEngine(),
+		Signer:         newTestSigner(t),
+		RemuxEngine:    newTestRemuxEngine(),
+		TrustedProxies: []string{"192.0.2.1/32"},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				202: {
@@ -2186,7 +2187,8 @@ func TestServeTranscodeMasterABRForwardedPrefixAndSubpath(t *testing.T) {
 	defer func() { _ = memStore.Close() }()
 
 	svc, err := NewService(Config{
-		Signer: newTestSigner(t),
+		Signer:         newTestSigner(t),
+		TrustedProxies: []string{"192.0.2.1/32"},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				703: {

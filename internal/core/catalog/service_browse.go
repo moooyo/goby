@@ -473,12 +473,15 @@ func (s *Service) withViewerState(ctx context.Context, access UserAccess, detail
 }
 
 func (s *Service) loadDetailSnapshot(ctx context.Context, itemID int64) (*ItemDetail, error) {
+	var startEpoch uint64
 	if s.detailCache != nil {
-		if cached, ok := s.detailCache.snapshot(itemID); ok {
+		var cached *ItemDetail
+		var ok bool
+		if cached, startEpoch, ok = s.detailCache.snapshotWithEpoch(itemID); ok {
 			return cached, nil
 		}
 	}
-	return s.detailFlight.Do(ctx, itemID, func(loadCtx context.Context) (*ItemDetail, error) {
+	return s.detailFlight.Do(ctx, detailFlightKey{itemID: itemID, epoch: startEpoch}, func(loadCtx context.Context) (*ItemDetail, error) {
 		if s.detailCache != nil {
 			if cached, ok := s.detailCache.snapshot(itemID); ok {
 				return cached, nil
@@ -495,7 +498,7 @@ func (s *Service) loadDetailSnapshot(ctx context.Context, itemID int64) (*ItemDe
 		normalizeDetailTags(&canonical)
 		canonical.UserState = UserItemSummary{}
 		if s.detailCache != nil {
-			s.detailCache.SetImmutable(&canonical)
+			s.detailCache.SetImmutableFenced(&canonical, startEpoch)
 		}
 		return &canonical, nil
 	})
@@ -518,12 +521,22 @@ func (s *Service) fetchBatchDetailsToCache(
 	}
 	sorted := slices.Clone(misses)
 	slices.Sort(sorted)
+	var startEpochs map[int64]uint64
+	if s.detailCache != nil {
+		startEpochs = make(map[int64]uint64, len(sorted))
+	}
 	var kb strings.Builder
 	for i, id := range sorted {
 		if i > 0 {
 			kb.WriteByte(',')
 		}
 		kb.WriteString(strconv.FormatInt(id, 10))
+		if s.detailCache != nil {
+			ep := s.detailCache.ShardEpoch(id)
+			startEpochs[id] = ep
+			kb.WriteByte('@')
+			kb.WriteString(strconv.FormatUint(ep, 10))
+		}
 	}
 	return s.batchDetailFlight.Do(ctx, kb.String(), func(loadCtx context.Context) (map[int64]*ItemDetail, error) {
 		fetched, err := s.repo.GetItemDetails(loadCtx, sorted)
@@ -536,7 +549,7 @@ func (s *Service) fetchBatchDetailsToCache(
 			normalizeDetailTags(&canonical)
 			canonical.UserState = UserItemSummary{}
 			if s.detailCache != nil {
-				s.detailCache.SetImmutable(&canonical)
+				s.detailCache.SetImmutableFenced(&canonical, startEpochs[id])
 			}
 			res[id] = &canonical
 		}

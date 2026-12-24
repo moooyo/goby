@@ -1,7 +1,22 @@
 import type { QueryKey } from '@goby/shared/queryCache';
 import type { RealtimeEvent } from '@goby/shared/generated/v1Types';
 
-const FALLBACK_CATALOG_KEYS: readonly QueryKey[] = ['home', 'library', 'collections', 'item', 'search-genres', 'item-recommendations', 'viewing-statistics', 'recent-viewing', 'video-browse'];
+export const PLAYER_INVALIDATION_KEYS: readonly QueryKey[] = [
+  'home',
+  'library',
+  'library-tab-counts',
+  'collections',
+  'item',
+  'search-genres',
+  'item-recommendations',
+  'viewing-statistics',
+  'recent-viewing',
+  'search-browse',
+];
+
+export function libraryScopeQueryKey(libraryId: number): readonly ['library', string] {
+  return ['library', `lib-${libraryId}`] as const;
+}
 
 /**
  * Computes the minimal set of QueryCache keys to invalidate for a native player
@@ -12,6 +27,8 @@ export function resolvePlayerRealtimeInvalidationKeys(
   event: Pick<RealtimeEvent, 'type' | 'item_id' | 'item_ids' | 'library_id' | 'library_deleted'>,
   currentPage: string,
 ): readonly QueryKey[] {
+  const isCategoryView = currentPage === 'movies' || currentPage === 'series';
+
   if (event.type === 'playstate_changed') {
     if (currentPage === 'play') {
       return [];
@@ -19,7 +36,7 @@ export function resolvePlayerRealtimeInvalidationKeys(
     const keys: QueryKey[] = ['home', 'viewing-statistics', 'recent-viewing'];
     if (currentPage === 'item') keys.push('item-recommendations');
     if (currentPage === 'favorites') keys.push(['library', 'favorites']);
-    if (currentPage === 'search') keys.push('search-genres', 'video-browse');
+    if (currentPage === 'search') keys.push('search-genres', 'search-browse');
     const ids = collectPositiveIds(event.item_id, event.item_ids);
     if (ids.length > 0 && ids.length <= 20) {
       for (const id of ids) {
@@ -28,8 +45,15 @@ export function resolvePlayerRealtimeInvalidationKeys(
     } else if (ids.length > 20 || !event.library_id) {
       keys.push('item');
     }
-    if (event.library_id && event.library_id > 0) {
-      keys.push(['library', event.library_id]);
+    if (isCategoryView) {
+      keys.push('library', 'library-tab-counts');
+    } else if (event.library_id && event.library_id > 0) {
+      keys.push(
+        libraryScopeQueryKey(event.library_id),
+        ['library', 'cat-movie'],
+        ['library', 'cat-series'],
+        'library-tab-counts',
+      );
     }
     return keys;
   }
@@ -42,17 +66,33 @@ export function resolvePlayerRealtimeInvalidationKeys(
       return ['home'];
     }
     if (event.library_deleted) {
-      return FALLBACK_CATALOG_KEYS;
+      return PLAYER_INVALIDATION_KEYS;
     }
     const ids = collectPositiveIds(event.item_id, event.item_ids);
     const hasLib = Boolean(event.library_id && event.library_id > 0);
     if (!hasLib && ids.length === 0) {
-      return FALLBACK_CATALOG_KEYS;
+      return PLAYER_INVALIDATION_KEYS;
     }
-    const keys: QueryKey[] = ['home', 'search-genres', 'item-recommendations', 'viewing-statistics', 'recent-viewing', 'video-browse'];
-    if (currentPage === 'favorites') keys.push(['library', 'favorites']);
-    if (hasLib) {
-      keys.push(['library', event.library_id!]);
+    const keys: QueryKey[] = [
+      'home',
+      'search-genres',
+      'item-recommendations',
+      'viewing-statistics',
+      'recent-viewing',
+      'search-browse',
+    ];
+    if (isCategoryView) {
+      keys.push('library', 'library-tab-counts');
+    } else {
+      if (currentPage === 'favorites') keys.push(['library', 'favorites']);
+      if (hasLib) {
+        keys.push(
+          libraryScopeQueryKey(event.library_id!),
+          ['library', 'cat-movie'],
+          ['library', 'cat-series'],
+          'library-tab-counts',
+        );
+      }
     }
     if (ids.length > 0 && ids.length <= 20) {
       for (const id of ids) {

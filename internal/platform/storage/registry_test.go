@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/platform/netguard"
 )
 
 type mockS3Object struct {
@@ -844,4 +846,62 @@ func TestBackendsReadDir(t *testing.T) {
 			t.Fatalf("WebDAV ReadDir(Show) files = %v, want %v (all=%+v)", files, want, gotShow)
 		}
 	})
+}
+
+func TestWebDAVStatZeroContentLengthDirectoryAndProxyDisabled(t *testing.T) {
+	ctx := context.Background()
+	var propfindHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			// Simulate WebDAV servers returning 200 OK with Content-Length: 0 for directories and 0-byte files.
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusOK)
+		case "PROPFIND":
+			propfindHits++
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusMultiStatus)
+			if strings.HasSuffix(r.URL.Path, "/movies") {
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/movies/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`))
+				return
+			}
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/empty.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>0</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`))
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Default transport must set Proxy == nil so HTTP_PROXY env vars cannot bypass netguard.
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	defaultBackend, err := NewWebDAVBackend(WebDAVConfig{
+		BaseURL:      srv.URL + "/dav",
+		NetguardOpts: &netguard.Options{AllowLoopback: true, AllowPrivate: true},
+	})
+	if err != nil {
+		t.Fatalf("NewWebDAVBackend: %v", err)
+	}
+	defer defaultBackend.Close()
+	if tr, ok := defaultBackend.httpClient.Transport.(*http.Transport); !ok || tr.Proxy != nil {
+		t.Fatalf("WebDAV default transport Proxy must be nil, got %T (Proxy!=nil)", defaultBackend.httpClient.Transport)
+	}
+
+	// 2. HEAD 200 with Content-Length: 0 must fall through to PROPFIND Depth: 0.
+	dirEntry, err := defaultBackend.Stat(ctx, "movies")
+	if err != nil {
+		t.Fatalf("Stat(movies): %v", err)
+	}
+	if !dirEntry.IsDir {
+		t.Fatalf("Stat(movies) IsDir = false, want true (entry=%+v)", dirEntry)
+	}
+	emptyEntry, err := defaultBackend.Stat(ctx, "empty.txt")
+	if err != nil {
+		t.Fatalf("Stat(empty.txt): %v", err)
+	}
+	if emptyEntry.IsDir || emptyEntry.Size != 0 {
+		t.Fatalf("Stat(empty.txt) = %+v, want non-dir Size=0", emptyEntry)
+	}
+	if propfindHits != 2 {
+		t.Fatalf("PROPFIND Depth: 0 hits = %d, want 2", propfindHits)
+	}
 }

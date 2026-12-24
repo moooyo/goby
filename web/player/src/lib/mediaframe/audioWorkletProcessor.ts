@@ -87,7 +87,6 @@ export class PcmRingBuffer {
   private wsolaReady: Float32Array[] = [];
   private wsolaOverlap: Float32Array[] = [];
   private wsolaRef: Float32Array = new Float32Array(0);
-  private wsolaSrPrev: Float32Array;
   private wsolaInitialized = false;
   private wsolaReadyPos = 0;
   private wsolaReadyLen = 0;
@@ -117,7 +116,6 @@ export class PcmRingBuffer {
     this.fadeStartSamples = new Float32Array(this.channels);
     this.lastOutputSamples = new Float32Array(this.channels);
     this.srPrevSamples = new Float32Array(this.channels);
-    this.wsolaSrPrev = new Float32Array(this.channels);
     this.configureWsolaForSampleRate(this.sampleRate);
   }
 
@@ -562,7 +560,6 @@ export class PcmRingBuffer {
     this.wsolaAnalysisPos = 0;
     this.wsolaLastRate = 1.0;
     this.wsolaSrPhase = 0;
-    this.wsolaSrPrev.fill(0);
   }
 
   private commitWsolaPositionAndReset(): void {
@@ -666,7 +663,7 @@ export class PcmRingBuffer {
         }
         this.advanceRingInternal(step);
         consumedInput += step;
-        this.srPhase -= advance;
+        this.srPhase -= step;
       }
     }
 
@@ -690,7 +687,6 @@ export class PcmRingBuffer {
         const src = this.buffers[c]!;
         const ready = this.wsolaReady[c]!;
         const overlap = this.wsolaOverlap[c]!;
-        this.wsolaSrPrev[c] = this.srPrevSamples[c]!;
         for (let j = 0; j < Hs; j += 1) {
           ready[j] = src[(this.readPos + j) % cap]!;
           overlap[j] = src[(this.readPos + Hs + j) % cap]! * hann[Hs + j]!;
@@ -779,7 +775,6 @@ export class PcmRingBuffer {
       const src = this.buffers[c]!;
       const ready = this.wsolaReady[c]!;
       const overlap = this.wsolaOverlap[c]!;
-      this.wsolaSrPrev[c] = ready[Hs - 1]!;
       for (let j = 0; j < Hs; j += 1) {
         const sFirst = src[(this.readPos + bestStart + j) % cap]!;
         const sSecond = src[(this.readPos + bestStart + Hs + j) % cap]!;
@@ -882,8 +877,12 @@ export class PcmRingBuffer {
           const srcCh = c < this.channels ? c : this.channels === 1 ? 0 : -1;
           if (srcCh >= 0) {
             const ready = this.wsolaReady[srcCh]!;
-            const s0 = idx > 0 ? ready[idx - 1]! : this.wsolaSrPrev[srcCh]!;
-            const s1 = ready[idx]!;
+            const s0 = ready[idx]!;
+            // hann[0] === 0 so next grain's ready[0] is guaranteed to equal overlap[0].
+            const s1 =
+              idx + 1 < this.wsolaReadyLen
+                ? ready[idx + 1]!
+                : this.wsolaOverlap[srcCh]![0]!;
             outputs[c]![i] = s0 + (s1 - s0) * frac;
           } else {
             outputs[c]![i] = 0;
@@ -911,6 +910,9 @@ export class PcmRingBuffer {
       this.readPos = (this.readPos + overflow) % this.capacityFrames;
       this.availableFrames -= overflow;
       this.framesConsumedSinceAnchor += overflow;
+      this.srPhase = 0;
+      this.resetWsolaState();
+      this.armAntiClickFade();
     }
     const firstPart = Math.min(framesToPad, this.capacityFrames - this.writePos);
     const secondPart = framesToPad - firstPart;

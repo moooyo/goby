@@ -1,6 +1,15 @@
+use std::collections::VecDeque;
 use std::ffi::c_int;
 use std::ptr;
 use std::sync::Arc;
+
+/// Maximum queued PTS-ordered subtitle cue/clear events retained ahead of the
+/// video presentation clock.
+const MAX_QUEUED_CUES: usize = 64;
+
+/// Maximum decoded bitmap subtitle rectangle pixel count (8K UHD) to prevent
+/// allocation bombs or arithmetic overflow from malformed packets.
+const MAX_BITMAP_SUB_PIXELS: usize = 8192 * 4320;
 
 use goby_helper_wire::JobResult;
 use goby_libav::{av_err_string, av_nopts, ffi, rational, AvCodecCtx};
@@ -96,6 +105,72 @@ impl BitmapCue {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubtitleCueEvent {
+    Show(Arc<BitmapCue>),
+    Clear { start_us: i64 },
+}
+
+impl SubtitleCueEvent {
+    fn start_us(&self) -> i64 {
+        match self {
+            Self::Show(c) => c.start_us,
+            Self::Clear { start_us } => *start_us,
+        }
+    }
+}
+
+/// Bounded PTS-ordered queue of decoded bitmap subtitle events so interleaved
+/// subtitle/clear packets arriving ahead of video B-frame decode never
+/// prematurely overwrite or clear an earlier cue.
+#[derive(Default)]
+struct BitmapSubtitleQueue {
+    events: VecDeque<SubtitleCueEvent>,
+    current: Option<Arc<BitmapCue>>,
+}
+
+impl BitmapSubtitleQueue {
+    fn push(&mut self, ev: SubtitleCueEvent) {
+        let ts = ev.start_us();
+        if self.events.back().map_or(true, |last| last.start_us() <= ts) {
+            self.events.push_back(ev);
+        } else {
+            let pos = self.events.partition_point(|e| e.start_us() <= ts);
+            self.events.insert(pos, ev);
+        }
+        while self.events.len() > MAX_QUEUED_CUES {
+            self.events.pop_front();
+        }
+    }
+
+    fn flush(&mut self) {
+        self.events.clear();
+        self.current = None;
+    }
+
+    fn active_cue_snapshot(&mut self, frame_us: i64) -> Option<Arc<BitmapCue>> {
+        while let Some(front) = self.events.front() {
+            if front.start_us() > frame_us {
+                break;
+            }
+            match self.events.pop_front() {
+                Some(SubtitleCueEvent::Show(cue)) => self.current = Some(cue),
+                Some(SubtitleCueEvent::Clear { .. }) => self.current = None,
+                None => break,
+            }
+        }
+        if let Some(ref cue) = self.current {
+            if cue.is_active_at(frame_us) && !cue.rects.is_empty() {
+                return Some(Arc::clone(cue));
+            }
+            if cue.end_us.is_some_and(|e| frame_us >= e) {
+                self.current = None;
+            }
+        }
+        None
+    }
+}
+
 /// Decodes PGS / VobSub / DVB bitmap subtitle packets via libavcodec and
 /// exposes immutable `Arc<BitmapCue>` snapshots for Stage 2 GPU `libplacebo`
 /// or CPU YUV compositing.
@@ -106,7 +181,7 @@ pub struct BitmapSubtitleBurner {
     video_w: i32,
     video_h: i32,
     next_cue_id: u64,
-    active_cue: Option<Arc<BitmapCue>>,
+    cues: BitmapSubtitleQueue,
 }
 
 impl BitmapSubtitleBurner {
@@ -229,7 +304,7 @@ impl BitmapSubtitleBurner {
             video_w,
             video_h,
             next_cue_id: 1,
-            active_cue: None,
+            cues: BitmapSubtitleQueue::default(),
         })
     }
 
@@ -245,11 +320,13 @@ impl BitmapSubtitleBurner {
         unsafe {
             ffi::avcodec_flush_buffers(self.dec_ctx.as_mut_ptr());
         }
-        self.active_cue = None;
+        self.cues.flush();
     }
 
-    /// Decodes one demuxed subtitle packet and updates the active bitmap cue.
-    /// Empty cues (`num_rects == 0`) clear the active screen (standard PGS clear packet).
+    /// Decodes one demuxed subtitle packet and enqueues its PTS-ordered cue or
+    /// clear event. Empty cues (`num_rects == 0`) enqueue a `Clear` event at
+    /// `start_us` (standard PGS clear packet) instead of immediately wiping an
+    /// earlier cue that has not yet been rendered onto video frames.
     pub fn decode_packet(&mut self, pkt: *const ffi::AVPacket, stream_tb: ffi::AVRational) {
         if pkt.is_null() {
             return;
@@ -297,7 +374,7 @@ impl BitmapSubtitleBurner {
         };
 
         if guard.sub.num_rects == 0 || guard.sub.rects.is_null() {
-            self.active_cue = None;
+            self.cues.push(SubtitleCueEvent::Clear { start_us });
             return;
         }
 
@@ -321,6 +398,12 @@ impl BitmapSubtitleBurner {
             let w = rect.w as usize;
             let h = rect.h as usize;
             let stride = linesize as usize;
+            let Some(pixels) = w.checked_mul(h) else {
+                continue;
+            };
+            if pixels == 0 || pixels > MAX_BITMAP_SUB_PIXELS || pixels.checked_mul(4).is_none() {
+                continue;
+            }
             let Some(idx_len) = stride.checked_mul(h) else {
                 continue;
             };
@@ -331,7 +414,10 @@ impl BitmapSubtitleBurner {
             };
             let indices = unsafe { std::slice::from_raw_parts(idx_ptr, idx_len) };
             let palette_bytes = unsafe { std::slice::from_raw_parts(pal_ptr, nb_colors * 4) };
-            let rgba = decode_palette_bitmap(indices, stride, palette_bytes, nb_colors, w, h);
+            let Some(rgba) = decode_palette_bitmap(indices, stride, palette_bytes, nb_colors, w, h)
+            else {
+                continue;
+            };
 
             rects.push(DecodedBitmapRect {
                 x: rect.x,
@@ -343,7 +429,7 @@ impl BitmapSubtitleBurner {
         }
 
         if rects.is_empty() {
-            self.active_cue = None;
+            self.cues.push(SubtitleCueEvent::Clear { start_us });
             return;
         }
 
@@ -357,24 +443,20 @@ impl BitmapSubtitleBurner {
         let cue_id = self.next_cue_id;
         self.next_cue_id = self.next_cue_id.wrapping_add(1).max(1);
 
-        self.active_cue = Some(Arc::new(BitmapCue {
+        self.cues.push(SubtitleCueEvent::Show(Arc::new(BitmapCue {
             cue_id,
             start_us,
             end_us,
             canvas_w,
             canvas_h,
             rects,
-        }));
+        })));
     }
 
-    /// Returns an O(1) `Arc::clone` snapshot of the active cue at `frame_us`
-    /// for transfer across `Q1` into Stage 2.
-    pub(crate) fn active_cue_snapshot(&self, frame_us: i64) -> Option<Arc<BitmapCue>> {
-        let cue = self.active_cue.as_ref()?;
-        if !cue.is_active_at(frame_us) || cue.rects.is_empty() {
-            return None;
-        }
-        Some(Arc::clone(cue))
+    /// Resolves queued subtitle events up to `frame_us` and returns an O(1)
+    /// `Arc::clone` snapshot of the active cue for transfer across `Q1`.
+    pub(crate) fn active_cue_snapshot(&mut self, frame_us: i64) -> Option<Arc<BitmapCue>> {
+        self.cues.active_cue_snapshot(frame_us)
     }
 }
 
@@ -387,9 +469,21 @@ fn decode_palette_bitmap(
     nb_colors: usize,
     w: usize,
     h: usize,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
+    let pixels = w.checked_mul(h)?;
+    if pixels == 0 || pixels > MAX_BITMAP_SUB_PIXELS {
+        return None;
+    }
+    let out_bytes = pixels.checked_mul(4)?;
+    if linesize < w {
+        return None;
+    }
+    let req_indices = linesize.checked_mul(h)?;
+    if indices.len() < req_indices {
+        return None;
+    }
     let max_colors = nb_colors.min(palette_bytes.len() / 4).min(256);
-    let mut out = vec![0u8; w * h * 4];
+    let mut out = vec![0u8; out_bytes];
     for y in 0..h {
         let row_off = y * linesize;
         for x in 0..w {
@@ -414,7 +508,7 @@ fn decode_palette_bitmap(
             }
         }
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -484,7 +578,7 @@ mod tests {
             0u8, 1, 99, 99, // row 0
             2, 5, 99, 99, // row 1 (index 5 out of nb_colors=3 -> transparent)
         ];
-        let rgba = decode_palette_bitmap(&indices, 4, &palette, 3, 2, 2);
+        let rgba = decode_palette_bitmap(&indices, 4, &palette, 3, 2, 2).expect("valid bitmap");
         assert_eq!(
             rgba,
             vec![
@@ -494,6 +588,52 @@ mod tests {
                 0, 0, 0, 0, // (1, 1) out-of-range palette index
             ]
         );
+
+        // Oversized or overflowing dimensions must return None without panicking.
+        assert!(decode_palette_bitmap(&indices, 4, &palette, 3, usize::MAX, 2).is_none());
+        assert!(decode_palette_bitmap(&indices, 10000, &palette, 3, 10000, 5000).is_none());
+    }
+
+    #[test]
+    fn subtitle_queue_preserves_early_cues_when_clear_arrives_ahead_of_video() {
+        let mk_cue = |id: u64, start_us: i64, end_us: Option<i64>| {
+            Arc::new(BitmapCue {
+                cue_id: id,
+                start_us,
+                end_us,
+                canvas_w: 1920,
+                canvas_h: 1080,
+                rects: vec![DecodedBitmapRect {
+                    x: 0,
+                    y: 0,
+                    w: 1,
+                    h: 1,
+                    rgba: vec![255, 255, 255, 255],
+                }],
+            })
+        };
+
+        let mut q = BitmapSubtitleQueue::default();
+        // Both Show(@10s) and Clear(@12s) arrive before video reaches 10s.
+        q.push(SubtitleCueEvent::Show(mk_cue(1, 10_000_000, None)));
+        q.push(SubtitleCueEvent::Clear {
+            start_us: 12_000_000,
+        });
+
+        assert!(q.active_cue_snapshot(9_000_000).is_none());
+        assert_eq!(q.active_cue_snapshot(10_000_000).unwrap().cue_id, 1);
+        assert_eq!(q.active_cue_snapshot(11_500_000).unwrap().cue_id, 1);
+        assert!(q.active_cue_snapshot(12_000_000).is_none());
+
+        // Queue length stays bounded at MAX_QUEUED_CUES.
+        for i in 0..(MAX_QUEUED_CUES + 10) {
+            q.push(SubtitleCueEvent::Show(mk_cue(
+                i as u64 + 10,
+                (i as i64 + 20) * 1_000_000,
+                None,
+            )));
+        }
+        assert_eq!(q.events.len(), MAX_QUEUED_CUES);
     }
 
     #[test]

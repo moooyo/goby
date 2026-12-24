@@ -9,6 +9,8 @@ import (
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
+var _ media.ContextReaderAt = (*BlockCachedReaderAt)(nil)
+
 // RangeProxy is the node's shared listener for playback and background jobs.
 // Service.Close owns its lifetime.
 func (s *Service) RangeProxy() *media.LoopbackRangeProxy { return &s.rangeProxy }

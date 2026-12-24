@@ -1242,3 +1242,42 @@ func TestSharedHomeLatestCrossUserAndPerLibraryInvalidation(t *testing.T) {
 	}
 }
 
+func TestHomeCacheDefaultSafetyTTLExpiresAbandonedResume(t *testing.T) {
+	if defaultHomeCacheTTL <= 0 || defaultHomeCacheTTL > 2*time.Minute {
+		t.Fatalf("defaultHomeCacheTTL = %v, want bounded positive safety TTL <= 2m", defaultHomeCacheTTL)
+	}
+
+	ctx := context.Background()
+	repo := newHomeCacheTestRepo()
+	svc := NewService(repo)
+	var nowMu sync.Mutex
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	svc.homeCache = newUserHomeCacheWithOptions(defaultHomeCacheCap, defaultHomeCacheTTL, func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	})
+
+	acc := UserAccess{UserID: 1, AllLibraries: true}
+	h1, err := svc.Home(ctx, acc, 10)
+	if err != nil || len(h1.Resume) != 1 || h1.Resume[0].UserState.PositionMS != 12_000 {
+		t.Fatalf("initial Home = (%+v, %v), want PositionMS=12000", h1.Resume, err)
+	}
+
+	// Simulate abandoned playback flushed to PG without a Stop transition:
+	// backing repo now has PositionMS=95_000 while cache still holds 12_000.
+	repo.mu.Lock()
+	repo.resumeByUser[1][0].UserState.PositionMS = 95_000
+	repo.mu.Unlock()
+
+	// Advancing past defaultHomeCacheTTL guarantees stale resume never persists permanently.
+	nowMu.Lock()
+	now = now.Add(defaultHomeCacheTTL + time.Second)
+	nowMu.Unlock()
+
+	h2, err := svc.Home(ctx, acc, 10)
+	if err != nil || len(h2.Resume) != 1 || h2.Resume[0].UserState.PositionMS != 95_000 {
+		t.Fatalf("Home after safety TTL = (%+v, %v), want flushed PositionMS=95000", h2.Resume, err)
+	}
+}
+

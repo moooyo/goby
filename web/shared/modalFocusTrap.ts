@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -20,6 +20,9 @@ export function useModalFocusTrap({
   initialFocusRef,
   onEscape,
 }: ModalFocusTrapOptions): void {
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
+
   useEffect(() => {
     if (!active) return undefined;
     const container = containerRef.current;
@@ -48,9 +51,9 @@ export function useModalFocusTrap({
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && onEscape) {
+      if (event.key === 'Escape' && onEscapeRef.current) {
         event.preventDefault();
-        onEscape();
+        onEscapeRef.current();
         return;
       }
       if (event.key !== 'Tab') return;
@@ -85,5 +88,5 @@ export function useModalFocusTrap({
         previouslyFocused.focus();
       }
     };
-  }, [active, containerRef, initialFocusRef, onEscape]);
+  }, [active, containerRef, initialFocusRef]);
 }

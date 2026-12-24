@@ -133,7 +133,9 @@ type HTTPProvider struct {
 	baseURL        string
 	token          string
 	client         *http.Client
+	artworkClient  *http.Client
 	netOpts        netguard.Options
+	artworkNetOpts netguard.Options
 	breaker        *circuitBreaker
 	maxRetries     int
 	retryBaseDelay time.Duration
@@ -172,13 +174,26 @@ func NewHTTPProvider(cfg HTTPProviderConfig) (*HTTPProvider, error) {
 	if timeout <= 0 {
 		timeout = defaultHTTPProviderTimeout
 	}
+	// Artwork and external URLs returned by a metadata provider must never
+	// inherit AllowLoopback from a loopback BaseURL.
+	artworkNetOpts := netguard.Options{
+		AllowLoopback: false,
+		AllowPrivate:  false,
+	}
 	client := cfg.HTTPClient
+	var artworkClient *http.Client
 	if client == nil {
 		client = netguard.NewSafeHTTPClient(timeout, netOpts)
-	} else if client.CheckRedirect == nil {
-		cp := *client
-		cp.CheckRedirect = netguard.DisableRedirects
-		client = &cp
+		artworkClient = netguard.NewSafeHTTPClient(timeout, artworkNetOpts)
+	} else {
+		if client.CheckRedirect == nil {
+			cp := *client
+			cp.CheckRedirect = netguard.DisableRedirects
+			client = &cp
+		}
+		artCP := *client
+		artCP.CheckRedirect = netguard.DisableRedirects
+		artworkClient = &artCP
 	}
 
 	maxRetries := cfg.MaxRetries
@@ -197,7 +212,9 @@ func NewHTTPProvider(cfg HTTPProviderConfig) (*HTTPProvider, error) {
 		baseURL:        baseURL,
 		token:          token,
 		client:         client,
+		artworkClient:  artworkClient,
 		netOpts:        netOpts,
+		artworkNetOpts: artworkNetOpts,
 		breaker:        newCircuitBreaker(cfg.BreakerFailureThreshold, cfg.BreakerCooldown, nil),
 		maxRetries:     maxRetries,
 		retryBaseDelay: retryBaseDelay,
@@ -239,7 +256,7 @@ func (p *HTTPProvider) Search(ctx context.Context, req ProviderSearchRequest) ([
 		if strings.TrimSpace(c.Provider) == "" {
 			c.Provider = p.name
 		}
-		c.PosterURL = sanitizeExternalHTTPURL(c.PosterURL, p.netOpts)
+		c.PosterURL = sanitizeExternalHTTPURL(c.PosterURL, p.artworkNetOpts)
 		out[i] = c
 	}
 	return out, nil
@@ -319,7 +336,8 @@ func (p *HTTPProvider) fetchMetadataResponse(ctx context.Context, req ProviderMe
 }
 
 func (p *HTTPProvider) downloadArtwork(ctx context.Context, rawURL string) ([]byte, bool) {
-	cleanURL := sanitizeExternalHTTPURL(rawURL, p.netOpts)
+	artworkOpts := netguard.Options{AllowLoopback: false, AllowPrivate: false}
+	cleanURL := sanitizeExternalHTTPURL(rawURL, artworkOpts)
 	if cleanURL == "" {
 		return nil, false
 	}
@@ -327,9 +345,9 @@ func (p *HTTPProvider) downloadArtwork(ctx context.Context, rawURL string) ([]by
 	if err != nil {
 		return nil, false
 	}
-	client := p.client
+	client := p.artworkClient
 	if client == nil {
-		client = netguard.NewSafeHTTPClient(defaultHTTPProviderTimeout, p.netOpts)
+		client = netguard.NewSafeHTTPClient(defaultHTTPProviderTimeout, artworkOpts)
 	}
 	noRedirectClient := *client
 	noRedirectClient.CheckRedirect = netguard.DisableRedirects
@@ -370,7 +388,7 @@ func (p *HTTPProvider) SearchSubtitles(ctx context.Context, req ProviderSubtitle
 		if strings.TrimSpace(r.Provider) == "" {
 			r.Provider = p.name
 		}
-		r.DownloadURL = sanitizeExternalHTTPURL(r.DownloadURL, p.netOpts)
+		r.DownloadURL = sanitizeExternalHTTPURL(r.DownloadURL, p.artworkNetOpts)
 		out[i] = r
 	}
 	return out, nil

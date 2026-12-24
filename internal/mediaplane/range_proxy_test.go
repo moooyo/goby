@@ -3,6 +3,7 @@ package mediaplane
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -325,6 +326,161 @@ func TestLoopbackRangeProxy_ZeroSizeStatFallback(t *testing.T) {
 	if resp.StatusCode != http.StatusPartialContent || string(got) != "456789" {
 		t.Fatalf("got status=%d body=%q, want 206 %q", resp.StatusCode, string(got), "456789")
 	}
+}
+
+type failingRangeBackend struct {
+	storage.Backend
+	err        error
+	blockCh    chan struct{}
+	enteredCh  chan struct{}
+	canceledCh chan struct{}
+}
+
+func (b *failingRangeBackend) OpenRange(ctx context.Context, _ string, _, _ int64) (io.ReadCloser, error) {
+	if b.enteredCh != nil {
+		select {
+		case <-b.enteredCh:
+		default:
+			close(b.enteredCh)
+		}
+	}
+	if b.blockCh != nil {
+		select {
+		case <-b.blockCh:
+		case <-ctx.Done():
+			if b.canceledCh != nil {
+				select {
+				case <-b.canceledCh:
+				default:
+					close(b.canceledCh)
+				}
+			}
+			return nil, ctx.Err()
+		}
+	}
+	return nil, b.err
+}
+
+func (b *failingRangeBackend) OpenReaderAt(ctx context.Context, relPath string) (storage.ReaderAtCloser, int64, error) {
+	if _, err := b.OpenRange(ctx, relPath, 0, 1); err != nil {
+		return nil, 0, err
+	}
+	return nil, 0, b.err
+}
+
+func TestLoopbackRangeProxy_BlockCachePerRequestCancelAndUpstreamError(t *testing.T) {
+	svc, err := NewService(Config{Signer: newTestSigner(t)})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	t.Run("upstream_not_found_returns_404_not_206", func(t *testing.T) {
+		be := &failingRangeBackend{err: storage.ErrNotFound}
+		rawURL, cleanup, err := svc.OpenRemoteRangeInput(context.Background(), AssetMeta{
+			AssetID:       779,
+			MediaRevision: 1,
+			RelPath:       "movies/missing.mkv",
+			FileSize:      4096,
+			Container:     "mkv",
+		}, be)
+		if err != nil {
+			t.Fatalf("OpenRemoteRangeInput: %v", err)
+		}
+		defer cleanup()
+
+		req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+		req.Header.Set("Range", "bytes=0-127")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET range: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404 (not truncated 206)", resp.StatusCode)
+		}
+	})
+
+	t.Run("upstream_error_returns_502_not_206", func(t *testing.T) {
+		be := &failingRangeBackend{err: errors.New("s3 timeout")}
+		rawURL, cleanup, err := svc.OpenRemoteRangeInput(context.Background(), AssetMeta{
+			AssetID:       780,
+			MediaRevision: 1,
+			RelPath:       "movies/err.mkv",
+			FileSize:      4096,
+			Container:     "mkv",
+		}, be)
+		if err != nil {
+			t.Fatalf("OpenRemoteRangeInput: %v", err)
+		}
+		defer cleanup()
+
+		req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+		req.Header.Set("Range", "bytes=0-127")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET range: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 (not truncated 206)", resp.StatusCode)
+		}
+	})
+
+	t.Run("per_request_cancel_unblocks_BlockCachedReaderAt", func(t *testing.T) {
+		be := &failingRangeBackend{
+			err:        errors.New("unreached"),
+			blockCh:    make(chan struct{}),
+			enteredCh:  make(chan struct{}),
+			canceledCh: make(chan struct{}),
+		}
+		rawURL, cleanup, err := svc.OpenRemoteRangeInput(context.Background(), AssetMeta{
+			AssetID:       781,
+			MediaRevision: 1,
+			RelPath:       "movies/slow.mkv",
+			FileSize:      4096,
+			Container:     "mkv",
+		}, be)
+		if err != nil {
+			t.Fatalf("OpenRemoteRangeInput: %v", err)
+		}
+		defer cleanup()
+
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+		req.Header.Set("Range", "bytes=0-127")
+		done := make(chan error, 1)
+		go func() {
+			resp, rerr := http.DefaultClient.Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			done <- rerr
+		}()
+
+		select {
+		case <-be.enteredCh:
+		case err := <-done:
+			t.Fatalf("request exited early: %v", err)
+		}
+		reqCancel()
+		if err := <-done; err == nil {
+			t.Fatal("expected canceled client error")
+		}
+		// Unblocking ReadAtContext drops the sole waiter on the BlockReadAheadCache
+		// extent flight, canceling the upstream backend read promptly!
+		select {
+		case <-be.canceledCh:
+		case <-time.After(2 * time.Second):
+			close(be.blockCh)
+			t.Fatal("per-request cancel did not cancel blocked BlockCachedReaderAt read")
+		}
+		if svc.RangeProxy().ActiveLeases() != 1 {
+			t.Fatalf("ActiveLeases = %d, want 1", svc.RangeProxy().ActiveLeases())
+		}
+	})
 }
 
 // TestLoopbackRangeProxy_LiveRustRemuxEndToEnd exercises Service.OpenRemoteRangeInput

@@ -80,7 +80,7 @@ const (
 			updated_at = now()`
 
 	pgProgressFenceNotTerminatedSQL = `NOT (EXCLUDED.active_playback_id > 0 AND user_item_state.last_playback_id = EXCLUDED.active_playback_id)`
-	pgProgressCanSwitchActiveSQL    = `(user_item_state.active_playback_id = 0 OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now()))`
+	pgProgressCanSwitchActiveSQL    = `(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz) <= COALESCE(EXCLUDED.position_updated_at, now()))`
 	pgProgressCanClaimActiveSQL     = `(user_item_state.active_playback_id = EXCLUDED.active_playback_id OR ` + pgProgressCanSwitchActiveSQL + `)`
 	pgProgressUnfencedNewerSQL      = `(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL OR EXCLUDED.position_updated_at IS NULL OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at)`
 	pgProgressCanUpdatePosSQL       = `((EXCLUDED.active_playback_id > 0 AND ` + pgProgressCanClaimActiveSQL + `) OR (EXCLUDED.active_playback_id = 0 AND ` + pgProgressUnfencedNewerSQL + `))`
@@ -1705,6 +1705,33 @@ func execRecordStoppedCompletedTx(
 	return st, duplicate, nil
 }
 
+// execRecordStoppedProgressTx serializes non-completed terminal stops per
+// (user_id, item_id) with pg_advisory_xact_lock before running
+// pgRecordStoppedProgressSQL so concurrent idempotent retries observe the
+// committed row in a fresh MVCC snapshot instead of hitting pgx.ErrNoRows.
+func execRecordStoppedProgressTx(
+	ctx context.Context,
+	tx pgWatchedTx,
+	userID, itemID, pos int64,
+	tsArg *time.Time,
+	playbackID int64,
+	reason string,
+) (ItemState, bool, error) {
+	if _, err := tx.Exec(ctx, pgLockUserItemStateSQL, userID, itemID); err != nil {
+		return ItemState{}, false, err
+	}
+	st, duplicate, err := scanStopItemState(
+		tx.QueryRow(ctx, pgRecordStoppedProgressSQL, userID, itemID, pos, tsArg, playbackID, reason),
+	)
+	if err != nil {
+		return ItemState{}, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ItemState{}, false, err
+	}
+	return st, duplicate, nil
+}
+
 func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
 	eventKind := "unwatched"
 	if watched {
@@ -1771,20 +1798,19 @@ func (p *PGStore) CommitPlaybackStop(ctx context.Context, req StopPlaybackReques
 		duplicate bool
 		err       error
 	)
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return ItemState{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	if completed {
-		tx, err := p.pool.Begin(ctx)
-		if err != nil {
-			return ItemState{}, false, err
-		}
-		defer func() { _ = tx.Rollback(ctx) }()
 		st, duplicate, err = execRecordStoppedCompletedTx(
 			ctx, tx, req.UserID, req.ItemID, tsArg, req.PlaybackID, string(req.Reason),
 		)
-		if err != nil {
-			return ItemState{}, false, err
-		}
 	} else {
-		st, duplicate, err = scanStopItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, req.UserID, req.ItemID, pos, tsArg, req.PlaybackID, string(req.Reason)))
+		st, duplicate, err = execRecordStoppedProgressTx(
+			ctx, tx, req.UserID, req.ItemID, pos, tsArg, req.PlaybackID, string(req.Reason),
+		)
 	}
 	if err != nil {
 		return ItemState{}, false, err

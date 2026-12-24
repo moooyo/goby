@@ -7,10 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -223,4 +226,235 @@ func TestServeTranscodedCMAFSegmentArenaAndSpillZeroCopy(t *testing.T) {
 	if !bytes.Equal(rec3.Body.Bytes(), wantBody) {
 		t.Fatal("warm spill hit body mismatch")
 	}
+}
+
+type blockingArenaRemuxEngine struct {
+	RemuxEngine
+	started    chan struct{}
+	release    chan struct{}
+	payload    []byte
+	mu         sync.Mutex
+	seenArenas []*segcache.ArenaFile
+	calls      atomic.Int32
+}
+
+func (e *blockingArenaRemuxEngine) RemuxSegmentToArena(
+	ctx context.Context,
+	_ RemuxInput,
+	req RemuxSegmentRequest,
+	arena *segcache.ArenaFile,
+) (RemuxSegmentResult, error) {
+	e.calls.Add(1)
+	e.mu.Lock()
+	e.seenArenas = append(e.seenArenas, arena)
+	e.mu.Unlock()
+	if e.started != nil {
+		select {
+		case <-e.started:
+		default:
+			close(e.started)
+		}
+	}
+	if e.release != nil {
+		select {
+		case <-e.release:
+		case <-ctx.Done():
+			return RemuxSegmentResult{}, ctx.Err()
+		}
+	}
+	if _, err := arena.File().WriteAt(e.payload, req.ArenaOffset); err != nil {
+		return RemuxSegmentResult{}, err
+	}
+	return RemuxSegmentResult{BytesWritten: int64(len(e.payload))}, nil
+}
+
+func TestServeRemuxSingleflightInitiatorCancelNoRaceOrArenaLeak(t *testing.T) {
+	mp4Bytes := buildMultiGOPSyntheticAVMP4(2, 4, 2048, 512)
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/sf.mp4": mp4Bytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer mem.Close()
+
+	asset := AssetMeta{
+		AssetID:       902,
+		LibraryID:     1,
+		RelPath:       "movies/sf.mp4",
+		FileSize:      int64(len(mp4Bytes)),
+		Container:     "mp4",
+		DurationMS:    8000,
+		MediaRevision: 1,
+		Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720},
+		AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+	}
+
+	t.Run("multi_user_initiator_cancel_with_concurrent_waiter", func(t *testing.T) {
+		cache, err := segcache.NewRingStore(8<<20, "")
+		if err != nil {
+			t.Fatalf("NewRingStore: %v", err)
+		}
+		defer cache.Close()
+
+		payload := bytes.Repeat([]byte("REMUX-SEG0-DATA!"), 4096) // 64 KiB
+		eng := &blockingArenaRemuxEngine{
+			RemuxEngine: newTestRemuxEngine(),
+			started:     make(chan struct{}),
+			release:     make(chan struct{}),
+			payload:     payload,
+		}
+		svc, err := NewService(Config{
+			Signer:      newTestSigner(t),
+			Assets:      &mapAssetResolver{assets: map[int64]AssetMeta{asset.AssetID: asset}, backend: mem},
+			Segments:    cache,
+			RemuxEngine: eng,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Close()
+
+		// Warm index outside the flight so both callers contend cleanly on remuxFlights.
+		if _, err := svc.getOrLoadIndex(context.Background(), asset); err != nil {
+			t.Fatalf("getOrLoadIndex: %v", err)
+		}
+
+		initCtx, initCancel := context.WithCancel(context.Background())
+		initDone := make(chan error, 1)
+		go func() {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(initCtx, http.MethodGet, "/media/v1/assets/902/remux/video/seg/0.m4s", nil)
+			initDone <- svc.ServeRemuxSegment(initCtx, rec, req, 902, "video", 0)
+		}()
+
+		<-eng.started
+
+		// Waiter joins the exact same singleflight key while initiator is blocked inside RemuxSegmentToArena.
+		waiterDone := make(chan error, 1)
+		waiterRec := httptest.NewRecorder()
+		go func() {
+			req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/902/remux/video/seg/0.m4s", nil)
+			waiterDone <- svc.ServeRemuxSegment(context.Background(), waiterRec, req, 902, "video", 0)
+		}()
+
+		// Give waiter time to join remuxFlights.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && svc.remuxFlights.Coalesced() == 0 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		if svc.remuxFlights.Coalesced() == 0 {
+			close(eng.release)
+			t.Fatal("waiter did not coalesce onto initiator flight")
+		}
+
+		// Cancel initiator while waiter keeps flightCtx alive, then release the remux worker!
+		initCancel()
+		if err := <-initDone; !errors.Is(err, context.Canceled) {
+			close(eng.release)
+			t.Fatalf("initiator err = %v, want context.Canceled", err)
+		}
+		close(eng.release)
+
+		if err := <-waiterDone; err != nil {
+			t.Fatalf("waiter failed after initiator cancel: %v", err)
+		}
+		if waiterRec.Code != http.StatusOK || !bytes.Equal(waiterRec.Body.Bytes(), payload) {
+			t.Fatalf("waiter response status=%d len=%d, want 200 len=%d", waiterRec.Code, waiterRec.Body.Len(), len(payload))
+		}
+		if got := eng.calls.Load(); got != 1 {
+			t.Fatalf("RemuxSegmentToArena calls = %d, want 1", got)
+		}
+
+		// Delete cached segment + close cache: the shared ArenaFile MUST drop to 0 refs
+		// (proving initiator's winnerHandle was closed exactly once with zero leak!).
+		if err := cache.DeletePrefix(context.Background(), asset.AssetID, asset.MediaRevision); err != nil {
+			t.Fatalf("DeletePrefix: %v", err)
+		}
+		_ = cache.Close()
+
+		eng.mu.Lock()
+		arenas := append([]*segcache.ArenaFile(nil), eng.seenArenas...)
+		eng.mu.Unlock()
+		for i, a := range arenas {
+			if refs := a.Refs(); refs != 0 {
+				t.Fatalf("arena[%d] leaked %d refs after initiator cancel + cache close", i, refs)
+			}
+		}
+	})
+
+	t.Run("single_user_cancel_racing_commit_and_open", func(t *testing.T) {
+		cache, err := segcache.NewRingStore(8<<20, "")
+		if err != nil {
+			t.Fatalf("NewRingStore: %v", err)
+		}
+
+		payload := bytes.Repeat([]byte("RACE"), 8192) // 32 KiB
+		eng := &blockingArenaRemuxEngine{
+			RemuxEngine: newTestRemuxEngine(),
+			payload:     payload,
+		}
+		svc, err := NewService(Config{
+			Signer:      newTestSigner(t),
+			Assets:      &mapAssetResolver{assets: map[int64]AssetMeta{asset.AssetID: asset}, backend: mem},
+			Segments:    cache,
+			RemuxEngine: eng,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Close()
+
+		cached, err := svc.getOrLoadIndex(context.Background(), asset)
+		if err != nil {
+			t.Fatalf("getOrLoadIndex: %v", err)
+		}
+		_ = cmaf.SegmentSpec{} // ensure cmaf import used if needed
+		for i := range 20 {
+			ctx, cancel := context.WithCancel(context.Background())
+			p := remuxStreamParams{
+				asset:          asset,
+				cached:         cached,
+				key:            segcache.SegmentKey{AssetID: asset.AssetID, MediaRevision: asset.MediaRevision, ProfileHash: "cmaf-remux", Track: "video", Index: i},
+				streamIdx:      cached.index.VideoTrackIdx,
+				segSpec:        cached.segments[0],
+				physicalIdx:    0,
+				segIndex:       0,
+				segCount:       len(cached.segments),
+				contentType:    contentTypeISOSegment,
+				cacheControl:   cacheControlImmutable,
+				admissionLimit: 1 << 20,
+			}
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cancel()
+			}()
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/media/v1/assets/902/remux/video/seg/0.m4s", nil)
+			_ = svc.serveRemuxSegmentWithEngine(ctx, rec, req, p)
+			wg.Wait()
+		}
+
+		_ = cache.Close()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			eng.mu.Lock()
+			arenas := append([]*segcache.ArenaFile(nil), eng.seenArenas...)
+			eng.mu.Unlock()
+			leaked := -1
+			for i, a := range arenas {
+				if a.Refs() != 0 {
+					leaked = i
+					break
+				}
+			}
+			if leaked < 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("arena[%d] leaked %d refs after single-user cancel race", leaked, arenas[leaked].Refs())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
 }

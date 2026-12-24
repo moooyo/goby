@@ -110,6 +110,10 @@ type DeltaHook func(state ItemState)
 // updates without touching watched/favorite/play_count fields.
 type ProgressDeltaHook func(delta ProgressDelta)
 
+// ProgressFlushedHook is invoked after Flush commits coalesced progress deltas
+// to PostgreSQL with the deduplicated list of affected user IDs.
+type ProgressFlushedHook func(userIDs []int64)
+
 // Store persists user playstate in batches or synchronously on critical transitions.
 type Store interface {
 	UpsertBatch(ctx context.Context, states []ItemState) error
@@ -206,15 +210,16 @@ const (
 )
 
 type activeShard struct {
-	mu              sync.RWMutex
-	active          map[int64]ActiveStream
-	userActive      map[int64]map[int64]struct{}
-	createOps       map[userOpKey]int64   // (userID, createOpID) -> playbackID
-	activeOwners    map[userItemKey]int64 // (userID, itemID) -> latest presenting playbackID
-	pendingProgress map[userItemKey]ProgressDelta
-	lastCritical    map[userItemKey]int64
-	criticalRing    ringBuf[userItemKey]
-	terminalOps     map[userOpKey]int64 // (userID, terminalOpID) -> playbackID
+	mu               sync.RWMutex
+	active           map[int64]ActiveStream
+	userActive       map[int64]map[int64]struct{}
+	createOps        map[userOpKey]int64   // (userID, createOpID) -> playbackID
+	activeOwners     map[userItemKey]int64 // (userID, itemID) -> latest presenting playbackID
+	pendingProgress  map[userItemKey]ProgressDelta
+	flushingProgress map[userItemKey]ProgressDelta
+	lastCritical     map[userItemKey]int64
+	criticalRing     ringBuf[userItemKey]
+	terminalOps      map[userOpKey]int64 // (userID, terminalOpID) -> playbackID
 }
 
 func (sh *activeShard) setActiveOwnerLocked(key userItemKey, playbackID int64) {
@@ -250,8 +255,9 @@ type Service struct {
 	cfg     Config
 	overlay *liveOverlay
 
-	// Lock ordering: activeShards[i].mu -> pidShards[j].mu (never reverse;
+	// Lock ordering: flushMu -> activeShards[i].mu -> pidShards[j].mu (never reverse;
 	// never hold two activeShard locks simultaneously).
+	flushMu      sync.Mutex
 	activeShards [activeShardCount]activeShard
 	pidShards    [activeShardCount]pidShard
 	ownerSeq     atomic.Int64
@@ -259,6 +265,7 @@ type Service struct {
 	hooksMu          sync.Mutex
 	hooks            atomic.Pointer[[]DeltaHook]
 	progressHooks    atomic.Pointer[[]ProgressDeltaHook]
+	flushedHooks     atomic.Pointer[[]ProgressFlushedHook]
 	liveSessionHooks atomic.Pointer[[]func()]
 
 	cancel context.CancelFunc
@@ -353,6 +360,25 @@ func (s *Service) OnProgressDelta(hook ProgressDeltaHook) {
 	copy(next, cur)
 	next[len(cur)] = hook
 	s.progressHooks.Store(&next)
+	s.hooksMu.Unlock()
+}
+
+// OnProgressFlushed registers a callback invoked after Flush persists dirty
+// progress rows to storage, enabling downstream caches (such as HomeCache) to
+// refresh abandoned playback positions promptly.
+func (s *Service) OnProgressFlushed(hook ProgressFlushedHook) {
+	if s == nil || hook == nil {
+		return
+	}
+	s.hooksMu.Lock()
+	var cur []ProgressFlushedHook
+	if p := s.flushedHooks.Load(); p != nil {
+		cur = *p
+	}
+	next := make([]ProgressFlushedHook, len(cur)+1)
+	copy(next, cur)
+	next[len(cur)] = hook
+	s.flushedHooks.Store(&next)
 	s.hooksMu.Unlock()
 }
 
@@ -1062,6 +1088,9 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 	if cur, ok := sh.pendingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || effectivePresented) {
 		delete(sh.pendingProgress, uiKey)
 	}
+	if cur, ok := sh.flushingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || effectivePresented) {
+		delete(sh.flushingProgress, uiKey)
+	}
 	if effectivePresented {
 		sh.recordCriticalLocked(uiKey, now.UTC().UnixMilli())
 	}
@@ -1308,6 +1337,7 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 		sh := s.activeShardForUser(userID)
 		sh.mu.Lock()
 		delete(sh.pendingProgress, uiKey)
+		delete(sh.flushingProgress, uiKey)
 		sh.recordCriticalLocked(uiKey, now.UTC().UnixMilli())
 		sh.mu.Unlock()
 	}
@@ -1347,11 +1377,29 @@ func (s *Service) SetFavorite(ctx context.Context, userID, itemID int64, favorit
 	uiKey := userItemKey{userID: userID, itemID: itemID}
 	sh := s.activeShardForUser(userID)
 	sh.mu.RLock()
-	if pending, ok := sh.pendingProgress[uiKey]; ok && pending.LastPlayedUnix >= st.LastPlayedUnix {
-		st.PositionMS = pending.PositionMS
-		st.LastPlayedUnix = pending.LastPlayedUnix
+	critTS := sh.lastCritical[uiKey]
+	var liveDelta ProgressDelta
+	var hasLiveDelta bool
+	if pending, ok := sh.pendingProgress[uiKey]; ok && pending.LastPlayedUnix > critTS {
+		liveDelta = pending
+		hasLiveDelta = true
+	}
+	if flushing, ok := sh.flushingProgress[uiKey]; ok && flushing.LastPlayedUnix > critTS &&
+		(!hasLiveDelta || flushing.LastPlayedUnix > liveDelta.LastPlayedUnix) {
+		liveDelta = flushing
+		hasLiveDelta = true
 	}
 	sh.mu.RUnlock()
+
+	if hasLiveDelta && liveDelta.LastPlayedUnix >= st.LastPlayedUnix {
+		st.PositionMS = liveDelta.PositionMS
+		st.LastPlayedUnix = liveDelta.LastPlayedUnix
+	} else if ov, ok := s.overlay.lookup(userID, itemID); ok && ov.State.LastPlayedUnix > st.LastPlayedUnix && ov.State.LastPlayedUnix > critTS {
+		if !(ov.ProgressOnly && st.Watched) {
+			st.PositionMS = ov.State.PositionMS
+			st.LastPlayedUnix = ov.State.LastPlayedUnix
+		}
+	}
 
 	s.overlay.applyState(st.UserID, st.ItemID, overlayStateFromItemState(st))
 	s.emitLocalHooks(st)
@@ -1408,8 +1456,10 @@ func (s *Service) Flush(ctx context.Context) error {
 	if s.store == nil {
 		return nil
 	}
+	s.flushMu.Lock()
 	deltas := s.detachPendingProgress()
 	if len(deltas) == 0 {
+		s.flushMu.Unlock()
 		return nil
 	}
 
@@ -1435,11 +1485,18 @@ func (s *Service) Flush(ctx context.Context) error {
 	}
 	if err != nil {
 		s.requeueProgress(deltas)
+		s.clearFlushingProgress(deltas)
+		s.flushMu.Unlock()
 		return err
 	}
+	s.clearFlushingProgress(deltas)
+	s.flushMu.Unlock()
+
 	// Keep flushed progress entries in the bounded TTL/LRU overlay so concurrent
 	// catalog reads whose PG MVCC snapshot predated this flush still observe
-	// Read-Your-Writes without a snapshot-vs-eviction race.
+	// Read-Your-Writes without a snapshot-vs-eviction race, and notify listeners
+	// so Home caches refresh abandoned playback positions.
+	s.emitProgressFlushed(uniqueDeltaUserIDs(deltas))
 	return nil
 }
 
@@ -1463,14 +1520,30 @@ func (s *Service) detachPendingProgress() []ProgressDelta {
 		sh := &s.activeShards[i]
 		sh.mu.Lock()
 		if len(sh.pendingProgress) > 0 {
-			for _, d := range sh.pendingProgress {
+			if sh.flushingProgress == nil {
+				sh.flushingProgress = make(map[userItemKey]ProgressDelta, len(sh.pendingProgress))
+			}
+			for k, d := range sh.pendingProgress {
 				out = append(out, d)
+				sh.flushingProgress[k] = d
 			}
 			clear(sh.pendingProgress)
 		}
 		sh.mu.Unlock()
 	}
 	return out
+}
+
+func (s *Service) clearFlushingProgress(deltas []ProgressDelta) {
+	for _, d := range deltas {
+		k := userItemKey{userID: d.UserID, itemID: d.ItemID}
+		sh := s.activeShardForUser(d.UserID)
+		sh.mu.Lock()
+		if cur, ok := sh.flushingProgress[k]; ok && cur.PlaybackID == d.PlaybackID && cur.LastPlayedUnix == d.LastPlayedUnix && cur.EventSeq == d.EventSeq {
+			delete(sh.flushingProgress, k)
+		}
+		sh.mu.Unlock()
+	}
 }
 
 func (s *Service) requeueProgress(deltas []ProgressDelta) {
@@ -1806,6 +1879,44 @@ func (s *Service) emitProgressHooks(delta ProgressDelta) {
 			fn(partial)
 		}
 	}
+}
+
+func (s *Service) emitProgressFlushed(userIDs []int64) {
+	if len(userIDs) == 0 {
+		return
+	}
+	p := s.flushedHooks.Load()
+	if p == nil || len(*p) == 0 {
+		return
+	}
+	for _, fn := range *p {
+		fn(userIDs)
+	}
+}
+
+func uniqueDeltaUserIDs(deltas []ProgressDelta) []int64 {
+	if len(deltas) == 0 {
+		return nil
+	}
+	if len(deltas) == 1 {
+		if deltas[0].UserID > 0 {
+			return []int64{deltas[0].UserID}
+		}
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(deltas))
+	out := make([]int64, 0, len(deltas))
+	for _, d := range deltas {
+		if d.UserID <= 0 {
+			continue
+		}
+		if _, dup := seen[d.UserID]; dup {
+			continue
+		}
+		seen[d.UserID] = struct{}{}
+		out = append(out, d.UserID)
+	}
+	return out
 }
 
 func firstNonEmpty(a, b string) string {

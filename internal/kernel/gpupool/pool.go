@@ -24,19 +24,20 @@ const (
 	// DefaultPoolSize aligns default warm helper capacity with concurrent
 	// interactive transcoding workloads while elastic reaping (MinWarmProcs=1)
 	// keeps idle memory bounded to a single warm process.
-	DefaultPoolSize           = 4
-	DefaultMaxJobsPerHelper   = 4096
-	defaultStartupTimeout     = 10 * time.Second
-	defaultCancelTimeout      = 250 * time.Millisecond
-	defaultInputPumpDrainWait = 50 * time.Millisecond
-	defaultAcquireWait        = 250 * time.Millisecond
-	defaultRespawnBaseBackoff = 25 * time.Millisecond
-	defaultRespawnMaxBackoff  = 30 * time.Second
-	defaultSpawnFailCooldown  = 250 * time.Millisecond
-	maxIdleReapInterval       = 15 * time.Second
-	minIdleReapInterval       = 20 * time.Millisecond
-	inputChunkBytes           = 64 << 10
-	maxStderrCaptureBytes     = 16 << 10
+	DefaultPoolSize              = 4
+	DefaultMaxJobsPerHelper      = 4096
+	defaultStartupTimeout        = 10 * time.Second
+	defaultCancelTimeout         = 250 * time.Millisecond
+	defaultMultiplexDrainTimeout = 5 * time.Second
+	defaultInputPumpDrainWait    = 50 * time.Millisecond
+	defaultAcquireWait           = 250 * time.Millisecond
+	defaultRespawnBaseBackoff    = 25 * time.Millisecond
+	defaultRespawnMaxBackoff     = 30 * time.Second
+	defaultSpawnFailCooldown     = 250 * time.Millisecond
+	maxIdleReapInterval          = 15 * time.Second
+	minIdleReapInterval          = 20 * time.Millisecond
+	inputChunkBytes              = 64 << 10
+	maxStderrCaptureBytes        = 16 << 10
 )
 
 // ErrHelperUnavailable indicates that the warm media helper pool is disabled,
@@ -90,15 +91,16 @@ type Config struct {
 	// EnableSlabIPC negotiates a resident shared memory slab (`memfd` on Linux)
 	// during the Hello/Ready handshake for zero-pipe small stateless jobs.
 	// Enabled automatically when MaxConcurrentJobsPerHelper > 1.
-	EnableSlabIPC      bool
-	StartupTimeout     time.Duration
-	CancelTimeout      time.Duration
-	AcquireWait        time.Duration
-	RespawnBaseBackoff time.Duration
-	RespawnMaxBackoff  time.Duration
-	CacheDir           string
-	Hardware           hwspec.HardwareMatrix
-	Logger             *slog.Logger
+	EnableSlabIPC         bool
+	StartupTimeout        time.Duration
+	CancelTimeout         time.Duration
+	MultiplexDrainTimeout time.Duration // hard ceiling for healthy siblings to drain on a retiring multiplexed helper (default 5s)
+	AcquireWait           time.Duration
+	RespawnBaseBackoff    time.Duration
+	RespawnMaxBackoff     time.Duration
+	CacheDir              string
+	Hardware              hwspec.HardwareMatrix
+	Logger                *slog.Logger
 }
 
 // Stats exposes live operational metrics for a persistent helper Pool.
@@ -219,6 +221,7 @@ type warmHelper struct {
 	retired           bool
 	disposed          bool
 	respawned         bool
+	drainKillStarted  bool
 
 	stopOnce  sync.Once
 	killOnce  sync.Once
@@ -282,6 +285,9 @@ func New(cfg Config) *Pool {
 	}
 	if cfg.CancelTimeout <= 0 {
 		cfg.CancelTimeout = defaultCancelTimeout
+	}
+	if cfg.MultiplexDrainTimeout <= 0 {
+		cfg.MultiplexDrainTimeout = defaultMultiplexDrainTimeout
 	}
 	if cfg.AcquireWait <= 0 {
 		cfg.AcquireWait = defaultAcquireWait

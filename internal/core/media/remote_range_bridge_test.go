@@ -455,3 +455,132 @@ func TestRustMediaProber_RemoteObjectBlockedByNetguard(t *testing.T) {
 		t.Fatalf("Probe(IMDS S3) err = %v, want netguard.ErrBlockedAddress", err)
 	}
 }
+
+type failingContextReaderAt struct {
+	err        error
+	blockCh    chan struct{}
+	enteredCh  chan struct{}
+	canceledCh chan struct{}
+	ctxCalled  atomic.Bool
+}
+
+func (f *failingContextReaderAt) ReadAt(_ []byte, _ int64) (int, error) {
+	return 0, f.err
+}
+
+func (f *failingContextReaderAt) ReadAtContext(ctx context.Context, _ []byte, _ int64) (int, error) {
+	f.ctxCalled.Store(true)
+	if f.enteredCh != nil {
+		select {
+		case <-f.enteredCh:
+		default:
+			close(f.enteredCh)
+		}
+	}
+	if f.blockCh != nil {
+		select {
+		case <-f.blockCh:
+		case <-ctx.Done():
+			if f.canceledCh != nil {
+				select {
+				case <-f.canceledCh:
+				default:
+					close(f.canceledCh)
+				}
+			}
+			return 0, ctx.Err()
+		}
+	}
+	return 0, f.err
+}
+
+func TestLoopbackRangeProxy_ReaderAtPreHeaderValidationAndContextCancel(t *testing.T) {
+	bridge := new(LoopbackRangeProxy)
+	t.Cleanup(func() { _ = bridge.Close() })
+
+	t.Run("not_found_returns_404_not_truncated_206", func(t *testing.T) {
+		ra := &failingContextReaderAt{err: storage.ErrNotFound}
+		rawURL, cleanup, err := bridge.RegisterReaderAt(ra, 1024, "video/mp4", nil, nil)
+		if err != nil {
+			t.Fatalf("RegisterReaderAt: %v", err)
+		}
+		defer cleanup()
+
+		req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+		req.Header.Set("Range", "bytes=0-63")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET range: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404 (must not commit 206 before first chunk)", resp.StatusCode)
+		}
+		if !ra.ctxCalled.Load() {
+			t.Fatal("expected ReadAtContext to be called")
+		}
+	})
+
+	t.Run("upstream_io_error_returns_502_not_truncated_206", func(t *testing.T) {
+		ra := &failingContextReaderAt{err: errors.New("upstream reset")}
+		rawURL, cleanup, err := bridge.RegisterReaderAt(ra, 1024, "video/mp4", nil, nil)
+		if err != nil {
+			t.Fatalf("RegisterReaderAt: %v", err)
+		}
+		defer cleanup()
+
+		req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+		req.Header.Set("Range", "bytes=0-63")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET range: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 (must not commit 206 before first chunk)", resp.StatusCode)
+		}
+	})
+
+	t.Run("per_request_cancel_unblocks_ReadAtContext_without_revoking_lease", func(t *testing.T) {
+		ra := &failingContextReaderAt{
+			err:        errors.New("unreached"),
+			blockCh:    make(chan struct{}),
+			enteredCh:  make(chan struct{}),
+			canceledCh: make(chan struct{}),
+		}
+		rawURL, cleanup, err := bridge.RegisterReaderAt(ra, 1024, "video/mp4", nil, nil)
+		if err != nil {
+			t.Fatalf("RegisterReaderAt: %v", err)
+		}
+		defer cleanup()
+
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+		req.Header.Set("Range", "bytes=0-63")
+
+		done := make(chan error, 1)
+		go func() {
+			resp, rerr := http.DefaultClient.Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			done <- rerr
+		}()
+
+		select {
+		case <-ra.enteredCh:
+		case err := <-done:
+			t.Fatalf("request exited early: %v", err)
+		}
+		reqCancel()
+		if err := <-done; err == nil {
+			t.Fatal("expected canceled client request error")
+		}
+		<-ra.canceledCh
+		if bridge.ActiveLeases() != 1 {
+			t.Fatalf("ActiveLeases = %d, want 1 (per-request cancel must not revoke lease)", bridge.ActiveLeases())
+		}
+	})
+}

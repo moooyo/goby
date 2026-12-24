@@ -685,7 +685,7 @@ func (s *RingStore) openEntryValue(key SegmentKey, residentOnly bool) (SegmentHa
 				}
 				return SegmentHandle{}, ErrNotFound
 			}
-			sh.hits.Store(sh.hits.Load() + 1)
+			sh.hits.Add(1)
 			sh.mu.Unlock()
 			return SegmentHandle{arena: sl.arena, slice: sl, offset: sl.offset, length: sl.length}, nil
 		}
@@ -697,7 +697,7 @@ func (s *RingStore) openEntryValue(key SegmentKey, residentOnly bool) (SegmentHa
 			return SegmentHandle{}, ErrNotFound
 		}
 		out := entry.data
-		sh.hits.Store(sh.hits.Load() + 1)
+		sh.hits.Add(1)
 		sh.mu.Unlock()
 		return SegmentHandle{data: out, length: int64(len(out))}, nil
 	case stateSpilled:

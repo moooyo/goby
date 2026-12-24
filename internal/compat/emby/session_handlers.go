@@ -323,7 +323,7 @@ func (a *Adapter) handleGetSessions(w http.ResponseWriter, r *http.Request) {
 					PlayMethod:    mapTierToPlayMethod(st.Tier),
 				},
 			}
-			if st.UserID == principal.User.ID {
+			if st.SessionID > 0 && st.SessionID == principal.SessionID {
 				dto.UserName = principal.User.Username
 				dto.Client = principal.ClientName
 				dto.DeviceID = principal.DeviceID

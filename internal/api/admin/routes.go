@@ -1,8 +1,11 @@
 package adminapi
 
 import (
+	"math"
 	"net/http"
 	"net/http/pprof"
+	"strconv"
+	"strings"
 
 	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/catalog"
@@ -725,24 +728,78 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 	return reg
 }
 
+const maxPprofSeconds = 60
+
+func validatePprofSeconds(w http.ResponseWriter, r *http.Request) bool {
+	vals := r.URL.Query()["seconds"]
+	if len(vals) == 0 {
+		return true
+	}
+	if len(vals) > 1 {
+		httpedge.WriteError(w, http.StatusBadRequest, "invalid_request", "duplicate seconds parameter")
+		return false
+	}
+	raw := strings.TrimSpace(vals[0])
+	if raw == "" {
+		return true
+	}
+	secs, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(secs) || math.IsInf(secs, 0) || secs < 0 || secs > maxPprofSeconds {
+		httpedge.WriteError(w, http.StatusBadRequest, "invalid_request", "seconds must be between 0 and 60")
+		return false
+	}
+	return true
+}
+
 func (h *Handler) newPprofHandler() http.Handler {
+	getOnlyCapped := func(fn http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Allow", "GET, HEAD")
+				httpedge.WriteError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			if !validatePprofSeconds(w, r) {
+				return
+			}
+			fn(w, r)
+		}
+	}
+
 	pprofMux := http.NewServeMux()
 	pprofMux.HandleFunc("/debug/pprof/", pprof.Index)
 	pprofMux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	pprofMux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	pprofMux.HandleFunc("/debug/pprof/profile", getOnlyCapped(pprof.Profile))
 	pprofMux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	pprofMux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	pprofMux.HandleFunc("/debug/pprof/trace", getOnlyCapped(pprof.Trace))
 	for _, name := range []string{"heap", "goroutine", "allocs", "block", "mutex", "threadcreate"} {
 		pprofMux.Handle("/debug/pprof/"+name, pprof.Handler(name))
 	}
 	stripped := http.StripPrefix("/admin/v1", pprofMux)
 
-	return h.authenticator().Wrap(httpedge.AuthAdminOrMetricsToken, "", func(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
-		w.Header().Set("Cache-Control", "no-store")
+	adminAuth := h.authenticator().Wrap(httpedge.AuthAdmin, "", func(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		if !validatePprofSeconds(w, r) {
+			return
+		}
 		if r.URL.Path == "/admin/v1/debug/pprof" {
 			pprof.Index(w, r)
 			return
 		}
 		stripped.ServeHTTP(w, r)
+	})
+
+	// Require Authorization: Bearer (disallow cookie auth and static MetricsToken)
+	// so cross-site top-level GET navigations with SameSite=Lax cookies cannot invoke pprof.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := httpedge.ExtractBearerToken(r.Header.Get("Authorization")); !ok {
+			if _, hasCookie := httpedge.ExtractSessionCookie(r); hasCookie {
+				httpedge.WriteError(w, http.StatusForbidden, "bearer_required", "pprof requires Authorization: Bearer authentication")
+				return
+			}
+			httpedge.WriteError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+			return
+		}
+		adminAuth(w, r)
 	})
 }

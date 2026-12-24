@@ -28,7 +28,7 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 	return writeMasterPlaylist(w, r, hls.MasterPlaylistSpec{
 		Video:     video,
 		Audio:     buildRemuxAudioRenditions(asset, cached),
-		Subtitles: buildMasterSubtitleRenditions(r, asset, -1),
+		Subtitles: s.buildMasterSubtitleRenditions(r, asset, -1),
 		Query:     query,
 	})
 }
@@ -126,7 +126,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	if err != nil {
 		return err
 	}
-	video.URI = resolveMasterRelativeURI(
+	video.URI = s.resolveMasterRelativeURI(
 		r, assetID,
 		"/hybrid/"+profile+"/master.m3u8", "/hybrid/", false,
 		"/remux/video/main.m3u8", "remux/video/main.m3u8",
@@ -134,7 +134,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	return writeMasterPlaylist(w, r, hls.MasterPlaylistSpec{
 		Video:     video,
 		Audio:     buildHybridAudioRenditions(asset, profile),
-		Subtitles: buildMasterSubtitleRenditions(r, asset, -1),
+		Subtitles: s.buildMasterSubtitleRenditions(r, asset, -1),
 		Query:     query,
 	})
 }
@@ -195,7 +195,7 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 
 	if audio, ok := playback.DecodeProfileToken(profile); ok && audio.IsAudioOnly() {
 		track := playback.AudioTrackSpec{Index: audio.SelectedAudioIdx, Tier: playback.TierWindowTranscode, ProfileHash: profile}
-		uri := resolveAssetSubpathURI(r, assetID, audioTrackSubpath(track)+"/main.m3u8")
+		uri := s.resolveAssetSubpathURI(r, assetID, audioTrackSubpath(track)+"/main.m3u8")
 		return writeMasterPlaylist(w, r, hls.MasterPlaylistSpec{
 			Video: hls.VideoRendition{
 				BandwidthBPS: DefaultAudioBitrateBPS(audio.AudioCodec, audio.AudioChannels),
@@ -208,9 +208,9 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 
 	meta := resolveTranscodeMasterMeta(s, profile, asset)
 	return writeMasterPlaylist(w, r, hls.MasterPlaylistSpec{
-		Variants:  buildTranscodeABRVariants(r, asset, profile, meta),
+		Variants:  s.buildTranscodeABRVariants(r, asset, profile, meta),
 		Audio:     s.buildTranscodeAudioRenditions(ctx, r, asset, !win.active, meta, rawQuery),
-		Subtitles: buildMasterSubtitleRenditions(r, asset, meta.burnSubtitleIdx),
+		Subtitles: s.buildMasterSubtitleRenditions(r, asset, meta.burnSubtitleIdx),
 		Query:     query,
 	})
 }
@@ -418,7 +418,7 @@ type transcodeMasterMeta struct {
 	burnSubtitleIdx  int
 }
 
-func buildTranscodeABRVariants(r *http.Request, asset AssetMeta, profile string, meta transcodeMasterMeta) []hls.VideoRendition {
+func (s *Service) buildTranscodeABRVariants(r *http.Request, asset AssetMeta, profile string, meta transcodeMasterMeta) []hls.VideoRendition {
 	source := playback.VideoStream{Width: meta.width, Height: meta.height}
 	if asset.Video != nil && asset.Video.Width > 0 && asset.Video.Height > 0 {
 		source.Width, source.Height = asset.Video.Width, asset.Video.Height
@@ -436,7 +436,7 @@ func buildTranscodeABRVariants(r *http.Request, asset AssetMeta, profile string,
 	for i, spec := range specs {
 		uri := "video/main.m3u8"
 		if i > 0 {
-			uri = resolveMasterRelativeURI(r, asset.AssetID, "/"+profile+"/master.m3u8", "/transcode/", true,
+			uri = s.resolveMasterRelativeURI(r, asset.AssetID, "/"+profile+"/master.m3u8", "/transcode/", true,
 				"/"+spec.ProfileHash+"/video/main.m3u8", "transcode/"+spec.ProfileHash+"/video/main.m3u8")
 		}
 		variants = append(variants, hls.VideoRendition{
@@ -510,7 +510,7 @@ func (s *Service) buildTranscodeAudioRenditions(
 	renditions := make([]hls.AudioRendition, 0, len(tracks))
 	for i, tr := range tracks {
 		renditions = append(renditions, makeAudioRendition(tr.Title, tr.Language, tr.Channels, tr.Codec, tr.IsDefault,
-			resolveAssetSubpathURI(r, asset.AssetID, audioTrackSubpath(tr)+"/main.m3u8"), i+1))
+			s.resolveAssetSubpathURI(r, asset.AssetID, audioTrackSubpath(tr)+"/main.m3u8"), i+1))
 	}
 	return renditions
 }
@@ -621,9 +621,13 @@ func resolveTranscodeMasterMeta(s *Service, profile string, asset AssetMeta) tra
 
 // resolveMasterRelativeURI rewrites the current master.m3u8 request path by
 // replacing exactSuffix (or everything after fallbackMarker when the path ends
-// in /master.m3u8) with targetRel, preserving any X-Forwarded-Prefix and
-// falling back to resolveAssetSubpathURI.
-func resolveMasterRelativeURI(r *http.Request, assetID int64, exactSuffix, fallbackMarker string, keepMarker bool, targetRel, fallbackSubpath string) string {
+// in /master.m3u8) with targetRel, preserving any trusted X-Forwarded-Prefix
+// and falling back to resolveAssetSubpathURI.
+func (s *Service) resolveMasterRelativeURI(r *http.Request, assetID int64, exactSuffix, fallbackMarker string, keepMarker bool, targetRel, fallbackSubpath string) string {
+	return resolveMasterRelativeURIWithPrefix(r, s.forwardedPrefix(r), assetID, exactSuffix, fallbackMarker, keepMarker, targetRel, fallbackSubpath)
+}
+
+func resolveMasterRelativeURIWithPrefix(r *http.Request, fwdPrefix string, assetID int64, exactSuffix, fallbackMarker string, keepMarker bool, targetRel, fallbackSubpath string) string {
 	if r != nil && r.URL != nil && r.URL.Path != "" {
 		p := path.Clean(r.URL.Path)
 		var (
@@ -641,9 +645,8 @@ func resolveMasterRelativeURI(r *http.Request, assetID int64, exactSuffix, fallb
 			matched = true
 		}
 		if matched {
-			if fwd := sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix")); fwd != "" &&
-				base != fwd && !strings.HasPrefix(base, fwd+"/") {
-				base = fwd + base
+			if fwdPrefix != "" && base != fwdPrefix && !strings.HasPrefix(base, fwdPrefix+"/") {
+				base = fwdPrefix + base
 			}
 			candidate := path.Clean(base + targetRel)
 			if hls.ValidManifestURI(candidate) {
@@ -651,7 +654,7 @@ func resolveMasterRelativeURI(r *http.Request, assetID int64, exactSuffix, fallb
 			}
 		}
 	}
-	return resolveAssetSubpathURI(r, assetID, fallbackSubpath)
+	return resolveAssetSubpathURIWithPrefix(r, fwdPrefix, assetID, fallbackSubpath)
 }
 
 func sanitizeForwardedPrefix(raw string) string {

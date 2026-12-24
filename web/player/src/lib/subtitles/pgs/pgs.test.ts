@@ -1346,3 +1346,212 @@ test('PgsTrackSource refreshes windowed PGS tickets on updateSource without tear
   }
 });
 
+test('PgsTrackSource tombstones 404 windows, applies exponential backoff on 500 windows, and suppresses corrupt cue decode retries', async () => {
+  const pts0 = 2 * PGS_CLOCK_HZ;
+  const supBytes = concatBytes(
+    buildSegment(
+      PGS_SEG_PCS,
+      pts0,
+      buildPcsPayload({
+        videoWidth: 1920,
+        videoHeight: 1080,
+        compositionState: 0x80,
+        paletteId: 0,
+        objects: [{ objectId: 1, windowId: 0, x: 100, y: 900 }],
+      }),
+    ),
+    buildSegment(PGS_SEG_PDS, pts0, buildPdsPayload(0, 0, [[1, 235, 128, 128, 255]])),
+    buildSegment(
+      PGS_SEG_ODS,
+      pts0,
+      buildOdsFirstPayload({
+        objectId: 1,
+        seqFlag: 0xc0,
+        totalRleLen: 3,
+        width: 1,
+        height: 1,
+        rleChunk: new Uint8Array([1, 0, 0]),
+      }),
+    ),
+    buildSegment(PGS_SEG_END, pts0, new Uint8Array(0)),
+  );
+
+  // Part 1: Failed PGS windows (404 permanent tombstone + 500 exponential backoff + ticket reset).
+  const origFetch = globalThis.fetch;
+  let nowMs = 10_000;
+  let win0Fetches = 0;
+  let win1Fetches = 0;
+  let win1Status = 500;
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('manifest.json')) {
+      return new Response(
+        JSON.stringify({
+          version: 1,
+          window_ms: 60_000,
+          duration_ms: 180_000,
+          total_bytes: supBytes.byteLength * 2,
+          windows: [
+            { index: 0, start_ms: 0, end_ms: 60_000, byte_offset: 0, byte_length: supBytes.byteLength, cue_count: 1 },
+            { index: 1, start_ms: 60_000, end_ms: 120_000, byte_offset: 0, byte_length: supBytes.byteLength, cue_count: 1 },
+          ],
+          window_url_template: '/media/v1/assets/1/sub/2/pgs/{window}.sup?ticket=t1',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('/pgs/0.sup')) {
+      win0Fetches += 1;
+      if (url.includes('ticket=t2')) {
+        return new Response(supBytes.slice(), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    }
+    if (url.includes('/pgs/1.sup')) {
+      win1Fetches += 1;
+      if (win1Status === 200) {
+        return new Response(supBytes.slice(), { status: 200 });
+      }
+      return new Response('server error', { status: win1Status });
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  const client = new BitmapDecodeWorkerClient();
+  const source = new PgsTrackSource({
+    url: '/media/v1/blobs/full.sup?ticket=t1',
+    manifestUrl: '/media/v1/assets/1/sub/2/pgs/manifest.json?ticket=t1',
+    resolveWindowUrl: (raw) => `https://goby.local${raw}`,
+    workerClient: client,
+    now: () => nowMs,
+  });
+
+  try {
+    const ac = new AbortController();
+    await source.load({
+      signal: ac.signal,
+      getInitialTimeSec: () => 2,
+      requestRepaint: () => {},
+      evictTexture: () => {},
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(win0Fetches, 1);
+    assert.equal(win1Fetches, 1);
+
+    // Simulating 60Hz video frames during the backoff window must trigger ZERO retries!
+    for (let f = 0; f < 30; f += 1) {
+      nowMs += 16;
+      source.resolveCue(2 + f * 0.016, 1920, 1080);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(win0Fetches, 1, '404 window must be permanently tombstoned');
+    assert.equal(win1Fetches, 1, '500 window must wait for exponential backoff (1000ms)');
+
+    // Advance past 1s first backoff -> win1 retries once (still 500 -> backoff now 2000ms), win0 stays tombstoned!
+    nowMs += 1000;
+    source.resolveCue(2.5, 1920, 1080);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(win0Fetches, 1, '404 window must never retry even after backoff');
+    assert.equal(win1Fetches, 2, '500 window should retry once after 1000ms backoff');
+
+    // Advancing 1500ms (< 2000ms second backoff) must NOT retry win1.
+    nowMs += 1500;
+    source.resolveCue(2.6, 1920, 1080);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(win1Fetches, 2, '500 window must respect doubled 2000ms backoff');
+
+    // Advancing another 600ms (>= 2000ms) with server now returning 200 loads win1 cleanly!
+    win1Status = 200;
+    nowMs += 600;
+    source.resolveCue(2.7, 1920, 1080);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(win1Fetches, 3);
+
+    // Ticket refresh clears failed window tombstones so win0 can now load with ticket=t2.
+    source.updateWindowTemplate('/media/v1/assets/1/sub/2/pgs/{window}.sup?ticket=t2');
+    source.resolveCue(2.8, 1920, 1080);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(win0Fetches, 2);
+    assert.equal(source.resolveCue(2.8, 1920, 1080).key, 'w0:0');
+  } finally {
+    source.dispose();
+    client.dispose();
+    globalThis.fetch = origFetch;
+  }
+
+  // Part 2: Corrupt PGS bitmap cue rejection in Worker must NOT loop at 60Hz.
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  const prevWorker = (globalThis as Record<string, unknown>).Worker;
+  let decodeCalls = 0;
+
+  class FailingCueWorker {
+    onmessage: ((ev: MessageEvent<BitmapWorkerDecodeResponse>) => void) | null = null;
+    onerror: ((ev: ErrorEvent) => void) | null = null;
+    private readonly handler = createBitmapWorkerMessageHandler((resp) => {
+      queueMicrotask(() => this.onmessage?.({ data: resp } as MessageEvent<BitmapWorkerDecodeResponse>));
+    });
+    postMessage(req: BitmapWorkerDecodeRequest): void {
+      if (req.type === 'pgs-decode-cue') {
+        decodeCalls += 1;
+        queueMicrotask(() =>
+          this.onmessage?.({
+            data: { id: req.id, type: 'pgs-decode-cue', error: 'corrupt RLE stream' },
+          } as MessageEvent<BitmapWorkerDecodeResponse>),
+        );
+        return;
+      }
+      this.handler({ data: req } as MessageEvent<BitmapWorkerDecodeRequest>);
+    }
+    terminate(): void {}
+  }
+
+  (globalThis as Record<string, unknown>).window = {};
+  (globalThis as Record<string, unknown>).Worker = FailingCueWorker;
+  globalThis.fetch = (async () => new Response(supBytes.slice(), { status: 200 })) as typeof fetch;
+
+  const failingClient = new BitmapDecodeWorkerClient();
+  const failingSource = new PgsTrackSource({
+    url: 'http://localhost/corrupt.sup',
+    workerClient: failingClient,
+  });
+
+  try {
+    await failingSource.load({
+      signal: new AbortController().signal,
+      getInitialTimeSec: () => 2,
+      requestRepaint: () => {},
+      evictTexture: () => {},
+    });
+
+    const first = failingSource.resolveCue(2.5, 1920, 1080);
+    assert.equal(first.pending, true);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(decodeCalls, 1);
+
+    // Repeated 60Hz frames on the corrupt cue must NOT re-post Worker decode requests.
+    for (let i = 0; i < 20; i += 1) {
+      const next = failingSource.resolveCue(2.5 + i * 0.016, 1920, 1080);
+      assert.equal(next.pending, undefined);
+      assert.equal(next.items.length, 0);
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(decodeCalls, 1, 'corrupt PGS cue must never trigger repeated Worker decode retries');
+  } finally {
+    failingSource.dispose();
+    failingClient.dispose();
+    globalThis.fetch = origFetch;
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+    if (prevWorker === undefined) {
+      delete (globalThis as Record<string, unknown>).Worker;
+    } else {
+      (globalThis as Record<string, unknown>).Worker = prevWorker;
+    }
+  }
+});
+

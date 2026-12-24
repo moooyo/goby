@@ -70,7 +70,11 @@ func (a *Adapter) loadCollectionPage(w http.ResponseWriter, r *http.Request, use
 	startIndex, limit := parsePageParams(q, 50)
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
-	summaries := a.hydrateEmbyCollectionEntries(r.Context(), access, detail.Entries)
+	summaries, err := a.hydrateEmbyCollectionEntries(r.Context(), access, detail.Entries)
+	if err != nil {
+		writeCatalogError(w, err)
+		return nil, 0, 0, false
+	}
 	paged := slicePage(summaries, startIndex, limit)
 	return a.projectItems(r.Context(), access, paged, fields), len(summaries), startIndex, true
 }
@@ -155,9 +159,9 @@ func (a *Adapter) hydrateEmbyCollectionEntries(
 	ctx context.Context,
 	access catalog.UserAccess,
 	entries []collections.Entry,
-) []catalog.ItemSummary {
+) ([]catalog.ItemSummary, error) {
 	if a.catalog == nil || len(entries) == 0 {
-		return nil
+		return nil, nil
 	}
 	ids := make([]int64, 0, len(entries))
 	for _, e := range entries {
@@ -167,7 +171,7 @@ func (a *Adapter) hydrateEmbyCollectionEntries(
 	}
 	summaries, err := a.catalog.GetItemSummaries(ctx, access, ids)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	out := make([]catalog.ItemSummary, 0, len(summaries))
 	for _, e := range entries {
@@ -175,7 +179,7 @@ func (a *Adapter) hydrateEmbyCollectionEntries(
 			out = append(out, sum)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (a *Adapter) toEmbyCollectionDto(col collections.Collection, includeOverview bool) baseItemDto {

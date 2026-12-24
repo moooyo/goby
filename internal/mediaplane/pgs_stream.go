@@ -246,35 +246,30 @@ func (s *Service) ServePGSManifest(
 		manifest subtitle.PGSWindowManifest
 	)
 	if sub.BlobKey != "" {
-		etag = `"pgsm-v1-` + sub.BlobKey + `"`
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", cacheControlImmutable)
-		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
-			w.WriteHeader(http.StatusNotModified)
-			return nil
-		}
 		manifest, err = s.loadPGSManifest(ctx, sub.BlobKey)
 		if err != nil {
 			return err
 		}
+		etag = `"pgsm-v1-` + sub.BlobKey + `"`
 	} else {
-		etag = fmt.Sprintf(`"pgsm-live-v1-%d-%d-%d"`, asset.AssetID, asset.MediaRevision, sub.Index)
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", cacheControlImmutable)
-		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
-			w.WriteHeader(http.StatusNotModified)
-			return nil
-		}
 		cached, _, rErr := s.resolveMKVPGSTrack(ctx, asset, *sub)
 		if rErr != nil {
 			return rErr
 		}
 		durMS := max(asset.DurationMS, cached.index.DurationMS)
 		manifest = buildSyntheticLivePGSManifest(durMS, subtitle.DefaultPGSWindowMS)
+		etag = fmt.Sprintf(`"pgsm-live-v1-%d-%d-%d"`, asset.AssetID, asset.MediaRevision, sub.Index)
+	}
+
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControlImmutable)
+		w.WriteHeader(http.StatusNotModified)
+		return nil
 	}
 
 	rawTicket := r.URL.Query().Get(ticket.QueryParam)
-	tmpl := fmt.Sprintf("/media/v1/assets/%d/sub/%d/pgs/{window}.sup", assetID, sub.Index)
+	tmpl := s.resolveAssetSubpathURI(r, assetID, fmt.Sprintf("sub/%d/pgs", sub.Index)) + "/{window}.sup"
 	if rawTicket != "" {
 		tmpl += "?" + ticket.QueryParam + "=" + url.QueryEscape(rawTicket)
 	}
@@ -286,6 +281,8 @@ func (s *Service) ServePGSManifest(
 	if err != nil {
 		return err
 	}
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControlImmutable)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	if r.Method == http.MethodHead {
@@ -293,8 +290,8 @@ func (s *Service) ServePGSManifest(
 		return nil
 	}
 	w.WriteHeader(http.StatusOK)
-	_, err = w.Write(body)
-	return err
+	_, _ = w.Write(body)
+	return nil
 }
 
 // ServePGSWindow serves one Epoch-self-contained .sup byte window for a PGS
@@ -327,7 +324,11 @@ func (s *Service) ServePGSWindow(
 		return err
 	}
 
-	var slice []byte
+	var (
+		slice     []byte
+		etag      string
+		pgsSource string
+	)
 	if sub.BlobKey != "" {
 		manifest, mErr := s.loadPGSManifest(ctx, sub.BlobKey)
 		if mErr != nil {
@@ -338,11 +339,11 @@ func (s *Service) ServePGSWindow(
 			return ErrBlobNotFound
 		}
 
-		etag := fmt.Sprintf(`"pgsw-v1-%s-%d"`, sub.BlobKey, winIdx)
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", cacheControlImmutable)
-		w.Header().Set("X-Goby-PGS-Window", strconv.Itoa(winIdx))
+		etag = fmt.Sprintf(`"pgsw-v1-%s-%d"`, sub.BlobKey, winIdx)
 		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", cacheControlImmutable)
+			w.Header().Set("X-Goby-PGS-Window", strconv.Itoa(winIdx))
 			w.WriteHeader(http.StatusNotModified)
 			return nil
 		}
@@ -386,12 +387,13 @@ func (s *Service) ServePGSWindow(
 			return ErrBlobNotFound
 		}
 
-		etag := fmt.Sprintf(`"pgsw-live-v1-%d-%d-%d-%d"`, asset.AssetID, asset.MediaRevision, sub.Index, winIdx)
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", cacheControlImmutable)
-		w.Header().Set("X-Goby-PGS-Window", strconv.Itoa(winIdx))
-		w.Header().Set("X-Goby-PGS-Source", "live-mkv")
+		etag = fmt.Sprintf(`"pgsw-live-v1-%d-%d-%d-%d"`, asset.AssetID, asset.MediaRevision, sub.Index, winIdx)
+		pgsSource = "live-mkv"
 		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", cacheControlImmutable)
+			w.Header().Set("X-Goby-PGS-Window", strconv.Itoa(winIdx))
+			w.Header().Set("X-Goby-PGS-Source", pgsSource)
 			w.WriteHeader(http.StatusNotModified)
 			return nil
 		}
@@ -455,6 +457,12 @@ func (s *Service) ServePGSWindow(
 		}
 	}
 
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControlImmutable)
+	w.Header().Set("X-Goby-PGS-Window", strconv.Itoa(winIdx))
+	if pgsSource != "" {
+		w.Header().Set("X-Goby-PGS-Source", pgsSource)
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
 	if r.Method == http.MethodHead {
@@ -462,6 +470,6 @@ func (s *Service) ServePGSWindow(
 		return nil
 	}
 	w.WriteHeader(http.StatusOK)
-	_, err = w.Write(slice)
-	return err
+	_, _ = w.Write(slice)
+	return nil
 }

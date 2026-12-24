@@ -38,6 +38,7 @@ type Config struct {
 	GridDurationMS            int64
 	TicketTTL                 time.Duration
 	SessionTTL                time.Duration
+	TrustedProxies            []string
 	Now                       func() time.Time
 }
 
@@ -62,6 +63,8 @@ type Handler struct {
 	gridDurationMS            int64
 	ticketTTL                 time.Duration
 	sessionTTL                time.Duration
+	trustedProxiesRaw         []string
+	trustedProxies            httpedge.TrustedProxyMatcher
 	now                       func() time.Time
 }
 
@@ -132,6 +135,8 @@ func NewHandler(cfg Config) *Handler {
 		gridDurationMS:            cfg.GridDurationMS,
 		ticketTTL:                 ticketTTL,
 		sessionTTL:                sessionTTL,
+		trustedProxiesRaw:         append([]string(nil), cfg.TrustedProxies...),
+		trustedProxies:            httpedge.NewTrustedProxyMatcher(cfg.TrustedProxies),
 		now:                       nowFn,
 	}
 }

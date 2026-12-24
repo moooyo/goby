@@ -507,7 +507,7 @@ func (r *PGRepository) ListByLibrary(ctx context.Context, libraryID int64) ([]St
 		return nil, err
 	}
 
-	rows, err := r.pool.Query(ctx, storedMetadataSelectSQL+` WHERE ci.library_id = $1 ORDER BY ci.id ASC`, libraryID)
+	rows, err := r.pool.Query(ctx, storedMetadataSelectSQL+` WHERE ci.library_id = $1 AND ci.deleted_at IS NULL ORDER BY ci.id ASC`, libraryID)
 	if err != nil {
 		return nil, fmt.Errorf("metadata: list library %d: %w", libraryID, err)
 	}
@@ -557,6 +557,7 @@ func (r *PGRepository) ListByLibraryPage(
 
 	rows, err := r.pool.Query(ctx, storedMetadataSelectSQL+`
 		WHERE ci.library_id = $1
+		  AND ci.deleted_at IS NULL
 		  AND ci.id > $2
 		ORDER BY ci.id ASC
 		LIMIT $3`, libraryID, afterItemID, limit)

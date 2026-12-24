@@ -11,11 +11,13 @@
 #include <libavutil/error.h>
 #include <libavutil/version.h>
 
-int goby_averror_eagain(void)  { return AVERROR(EAGAIN); }
-int goby_averror_enomem(void)  { return AVERROR(ENOMEM); }
-int goby_averror_eof(void)     { return AVERROR_EOF; }
-int goby_averror_exit(void)    { return AVERROR_EXIT; }
-int goby_averror_unknown(void) { return AVERROR_UNKNOWN; }
+int goby_averror_eagain(void)      { return AVERROR(EAGAIN); }
+int goby_averror_enomem(void)      { return AVERROR(ENOMEM); }
+int goby_averror_eio(void)         { return AVERROR(EIO); }
+int goby_averror_invaliddata(void) { return AVERROR_INVALIDDATA; }
+int goby_averror_eof(void)         { return AVERROR_EOF; }
+int goby_averror_exit(void)        { return AVERROR_EXIT; }
+int goby_averror_unknown(void)     { return AVERROR_UNKNOWN; }
 int64_t goby_av_nopts_value(void) { return AV_NOPTS_VALUE; }
 
 enum AVSampleFormat goby_pick_audio_sample_fmt(const AVCodecContext *ctx, const AVCodec *enc) {

@@ -848,3 +848,73 @@ test('PlayerApiClient.restoreCookieSession restores HttpOnly session without wri
   assert.equal(captured[1]!.credentials, 'same-origin');
 });
 
+test('PlayerApiClient never writes access_token to localStorage and tolerates throwing storage', async () => {
+  const writes: Array<{ key: string; value: string }> = [];
+  const spyStorage = {
+    getItem: () => null,
+    setItem: (key: string, value: string) => {
+      writes.push({ key, value });
+    },
+    removeItem: () => undefined,
+  };
+
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const urlStr = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
+    if (urlStr.endsWith('/api/v1/auth/login') || urlStr.endsWith('/api/v1/auth/password')) {
+      return new Response(
+        JSON.stringify({
+          access_token: 'secret-token-never-persisted',
+          token_type: 'Bearer',
+          session_id: 77,
+          user: SAMPLE_USER,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        session_id: 77,
+        protocol: 'native',
+        client_name: 'goby-web-player',
+        user: SAMPLE_USER,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  await withMockFetch(mockFetch, async () => {
+    const client = new PlayerApiClient('https://goby.example', spyStorage);
+    await client.login('alice', 'secret');
+    await client.getMe();
+    await client.changePassword('secret', 'new-secret-123');
+    await client.updatePreferences({ subtitle_font_scale: 1.1 });
+
+    // Only the non-secret device ID may be written to localStorage; no token or session JSON!
+    for (const w of writes) {
+      assert.equal(w.key, 'goby.player.device.v1');
+      assert.equal(w.value.includes('secret-token-never-persisted'), false);
+    }
+
+    // Reloading a new client with the same storage starts signed out until restoreCookieSession runs.
+    const reloaded = new PlayerApiClient('https://goby.example', spyStorage);
+    assert.equal(reloaded.getSession(), null);
+
+    // Safari Private Mode / QuotaExceededError throwing on every storage call must never break login.
+    const throwingStorage = {
+      getItem: () => {
+        throw new DOMException('Blocked', 'SecurityError');
+      },
+      setItem: () => {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      },
+      removeItem: () => {
+        throw new DOMException('Blocked', 'SecurityError');
+      },
+    };
+    const restrictedClient = new PlayerApiClient('https://goby.example', throwingStorage);
+    const session = await restrictedClient.login('alice', 'secret');
+    assert.equal(session.sessionId, 77);
+    assert.equal(restrictedClient.getSession()?.user.username, 'alice');
+  });
+});
+

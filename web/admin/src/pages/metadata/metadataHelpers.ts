@@ -245,3 +245,29 @@ export function describeMediaVersion(version: MediaVersion): {
     sizeLabel: firstAsset.file_size > 0 ? formatBytes(firstAsset.file_size) : '—',
   };
 }
+
+export function artworkBrokenSlotKey(
+  itemId: number,
+  slot: ArtworkSlot,
+  previewUrl?: string,
+): string {
+  return `${itemId}:${slot}:${previewUrl ?? ''}`;
+}
+
+export function clearBrokenArtworkSlot(
+  prev: Record<string, boolean>,
+  itemId: number,
+  slot: ArtworkSlot,
+): Record<string, boolean> {
+  const prefix = `${itemId}:${slot}:`;
+  let changed = false;
+  const next: Record<string, boolean> = {};
+  for (const [key, value] of Object.entries(prev)) {
+    if (key.startsWith(prefix)) {
+      if (value) changed = true;
+      continue;
+    }
+    next[key] = value;
+  }
+  return changed ? next : prev;
+}

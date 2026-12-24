@@ -1255,7 +1255,7 @@ func isVideoCompatibleWith(
 			if resolvedBitDepth(v.BitDepth) > vc.MaxBitDepth {
 				return false
 			}
-		} else if v.BitDepth >= 10 && !c.Supports10Bit {
+		} else if v.BitDepth >= 10 && !clientSupportsVideo10Bit(c, v.Codec) {
 			return false
 		}
 		if v.DolbyVision && !vc.SupportsDV && !(vc.SupportsHDR && hasHDR10CompatibleBaseLayer(*v)) {
@@ -1279,7 +1279,7 @@ func isVideoCompatibleWith(
 			return false
 		}
 	} else {
-		if v.BitDepth >= 10 && !c.Supports10Bit {
+		if v.BitDepth >= 10 && !clientSupportsVideo10Bit(c, v.Codec) {
 			return false
 		}
 		if v.DolbyVision && !c.SupportsDV && !(c.SupportsHDR && hasHDR10CompatibleBaseLayer(*v)) {

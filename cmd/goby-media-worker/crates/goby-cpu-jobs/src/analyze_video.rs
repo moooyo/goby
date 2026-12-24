@@ -185,9 +185,17 @@ impl KeyframeVideoDecoder {
 
     fn frame_ts_ms(&self) -> Option<i64> {
         let nopts = av_nopts();
-        let raw_pts = unsafe { (*self.frame.as_ptr()).best_effort_timestamp };
+        let raw_pts = unsafe {
+            let f = self.frame.as_ptr();
+            if (*f).best_effort_timestamp != nopts {
+                (*f).best_effort_timestamp
+            } else {
+                (*f).pts
+            }
+        };
         if raw_pts != nopts && self.vtb.den > 0 {
-            Some(unsafe { ffi::av_rescale_q(raw_pts, self.vtb, rational(1, 1000)) }.max(0))
+            let frame_us = unsafe { ffi::av_rescale_q(raw_pts, self.vtb, rational(1, 1_000_000)) };
+            Some((frame_us.saturating_sub(self.start_us) / 1000).max(0))
         } else {
             None
         }
@@ -299,15 +307,17 @@ impl KeyframeVideoDecoder {
     {
         let fmt_ptr = self.ifmt.as_mut_ptr();
         let nopts = av_nopts();
-        let ms_tb = rational(1, 1000);
+        let us_tb = rational(1, 1_000_000);
 
         if win_start_ms > 0 && self.ifmt.is_seekable() {
             unsafe {
-                let seek_ts = ffi::av_rescale_q(win_start_ms, ms_tb, self.vtb);
+                let seek_us = self
+                    .start_us
+                    .saturating_add(win_start_ms.saturating_mul(1000));
                 let _ = ffi::av_seek_frame(
                     fmt_ptr,
-                    self.vidx,
-                    seek_ts,
+                    -1,
+                    seek_us,
                     ffi::AVSEEK_FLAG_BACKWARD as c_int,
                 );
                 ffi::avcodec_flush_buffers(self.vdec_ctx.as_mut_ptr());
@@ -354,7 +364,8 @@ impl KeyframeVideoDecoder {
                 continue;
             }
             if win_end_ms < i64::MAX && raw_ts != nopts && self.vtb.den > 0 {
-                let pkt_ms = unsafe { ffi::av_rescale_q(raw_ts, self.vtb, ms_tb) };
+                let pkt_us = unsafe { ffi::av_rescale_q(raw_ts, self.vtb, us_tb) };
+                let pkt_ms = pkt_us.saturating_sub(self.start_us) / 1000;
                 if pkt_ms > win_end_ms.saturating_add(2_000) {
                     break;
                 }

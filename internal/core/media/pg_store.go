@@ -568,7 +568,7 @@ func ResolveLibraryTarget(
 	err := pool.QueryRow(ctx, `
 		SELECT kind, storage_uri
 		FROM libraries
-		WHERE id = $1
+		WHERE id = $1 AND deleted_at IS NULL
 	`, libraryID).Scan(&kind, &storageURI)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

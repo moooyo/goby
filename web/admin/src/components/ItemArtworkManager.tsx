@@ -1,6 +1,10 @@
 import { useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
 import type { ArtworkSlot } from '../api/adminClient';
+import {
+  artworkBrokenSlotKey,
+  clearBrokenArtworkSlot,
+} from '../pages/metadata/metadataHelpers';
 import { AdminIcon } from './AdminIcons';
 
 export const MAX_ARTWORK_UPLOAD_BYTES = 32 * 1024 * 1024;
@@ -81,7 +85,7 @@ export function ItemArtworkManager({
       onValidationError(err);
       return;
     }
-    setBrokenSlots((prev) => ({ ...prev, [`${itemId}:${slot}`]: false }));
+    setBrokenSlots((prev) => clearBrokenArtworkSlot(prev, itemId, slot));
     onUpload(slot, file);
   }
 
@@ -114,7 +118,7 @@ export function ItemArtworkManager({
           const previewUrl = spec.slot === 'poster' ? posterUrl : backdropUrl;
           const blobKey = artworkMap?.[spec.slot];
           const hasArtwork = Boolean(blobKey || previewUrl);
-          const brokenKey = `${itemId}:${spec.slot}:${previewUrl ?? ''}`;
+          const brokenKey = artworkBrokenSlotKey(itemId, spec.slot, previewUrl);
           const isBroken = Boolean(brokenSlots[brokenKey]);
           const isBusy = busySlot === spec.slot;
           const isDragOver = dragOverSlot === spec.slot;

@@ -1,9 +1,13 @@
 package apiv1
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/identity"
 )
 
 func TestMediaTimelineAlignsSourceAndPresentationClocks(t *testing.T) {
@@ -54,5 +58,43 @@ func TestMediaTimelineAlignsSourceAndPresentationClocks(t *testing.T) {
 	first, ok := selectTimelinePart(detail, access, 1, 21, 0)
 	if !ok || buildMediaTimeline(detail, first).ResumeMS != nil {
 		t.Error("resume outside the part must not be shown locally")
+	}
+}
+
+func TestHandleEventsExpiresAtDeadlineTeardown(t *testing.T) {
+	h := NewHandler(Config{})
+	defer func() { _ = h.Close() }()
+
+	// Already-expired principal is rejected immediately with 401.
+	expiredRec := httptest.NewRecorder()
+	expiredReq := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil)
+	h.handleEvents(expiredRec, expiredReq, identity.Principal{
+		User:      identity.User{ID: 7, Username: "alice", Role: identity.RoleUser},
+		SessionID: 11,
+		ExpiresAt: time.Now().UTC().Add(-time.Second),
+	})
+	if expiredRec.Code != http.StatusUnauthorized {
+		t.Fatalf("already-expired SSE status = %d, want 401", expiredRec.Code)
+	}
+
+	// Short-lived principal starts streaming 200 OK and terminates automatically on ExpiresAt.
+	done := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil)
+		h.handleEvents(rec, req, identity.Principal{
+			User:      identity.User{ID: 7, Username: "alice", Role: identity.RoleUser},
+			SessionID: 12,
+			ExpiresAt: time.Now().UTC().Add(40 * time.Millisecond),
+		})
+		done <- rec.Code
+	}()
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			t.Fatalf("expiring SSE status = %d, want 200", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected SSE stream to terminate automatically upon Principal.ExpiresAt")
 	}
 }

@@ -14,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
@@ -430,5 +433,275 @@ func TestResetPasswordEnforcesMinLengthAndCreateLibraryErrorMapping(t *testing.T
 	}
 	if strings.Contains(string(opsSrc), "ReadMemStats") {
 		t.Fatal("ops.go must use runtime/metrics instead of STW runtime.ReadMemStats")
+	}
+}
+
+type memAdminIdentityRepo struct {
+	identity.Repository
+	mu         sync.Mutex
+	nextUserID int64
+	nextSessID int64
+	users      map[int64]identity.User
+	sessions   map[string]identity.Session
+	createErr  error
+	policyErr  error
+}
+
+func newMemAdminIdentityRepo() *memAdminIdentityRepo {
+	return &memAdminIdentityRepo{
+		users:    make(map[int64]identity.User),
+		sessions: make(map[string]identity.Session),
+	}
+}
+
+func (r *memAdminIdentityRepo) ListUsers(_ context.Context) ([]identity.User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]identity.User, 0, len(r.users))
+	for _, u := range r.users {
+		out = append(out, u.Clone())
+	}
+	return out, nil
+}
+
+func (r *memAdminIdentityRepo) CreateUser(_ context.Context, u identity.User) (identity.User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.createErr != nil {
+		return identity.User{}, r.createErr
+	}
+	r.nextUserID++
+	u.ID = r.nextUserID
+	r.users[u.ID] = u.Clone()
+	return u.Clone(), nil
+}
+
+func (r *memAdminIdentityRepo) GetUser(_ context.Context, id int64) (identity.User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u, ok := r.users[id]
+	if !ok {
+		return identity.User{}, identity.ErrNotFound
+	}
+	return u.Clone(), nil
+}
+
+func (r *memAdminIdentityRepo) GetUserByUsername(_ context.Context, username string) (identity.User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, u := range r.users {
+		if u.Username == username {
+			return u.Clone(), nil
+		}
+	}
+	return identity.User{}, identity.ErrNotFound
+}
+
+func (r *memAdminIdentityRepo) UpdateUserPolicy(_ context.Context, userID int64, _ identity.PolicyUpdate, _ time.Time) (identity.User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.policyErr != nil {
+		return identity.User{}, r.policyErr
+	}
+	u, ok := r.users[userID]
+	if !ok {
+		return identity.User{}, identity.ErrNotFound
+	}
+	return u.Clone(), nil
+}
+
+func (r *memAdminIdentityRepo) CreateSession(_ context.Context, s identity.Session, tokenHash []byte) (identity.Session, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.nextSessID++
+	s.ID = r.nextSessID
+	r.sessions[string(tokenHash)] = s
+	return s, nil
+}
+
+func (r *memAdminIdentityRepo) GetSessionByTokenHash(_ context.Context, tokenHash []byte) (identity.Session, identity.User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s, ok := r.sessions[string(tokenHash)]
+	if !ok {
+		return identity.Session{}, identity.User{}, identity.ErrNotFound
+	}
+	u, ok := r.users[s.UserID]
+	if !ok {
+		return identity.Session{}, identity.User{}, identity.ErrNotFound
+	}
+	return s, u.Clone(), nil
+}
+
+func (r *memAdminIdentityRepo) TouchSession(_ context.Context, _ int64, _ time.Time) error { return nil }
+
+func TestPprofStrictAdminBearerAuthSecondsCapMetricsCacheControlAndUserErrorSanitization(t *testing.T) {
+	ctx := context.Background()
+	repo := newMemAdminIdentityRepo()
+	idSvc := identity.NewService(repo, identity.WithBcryptCost(bcrypt.MinCost))
+	defer idSvc.Close()
+
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{Username: "admin", Password: "password123", Role: identity.RoleAdmin}); err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	viewer, err := idSvc.CreateUser(ctx, identity.CreateUserInput{Username: "viewer", Password: "password123", Role: identity.RoleUser})
+	if err != nil {
+		t.Fatalf("create viewer: %v", err)
+	}
+	adminTok, _, err := idSvc.Authenticate(ctx, "admin", "password123", "test", "a", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth admin: %v", err)
+	}
+	viewerTok, _, err := idSvc.Authenticate(ctx, "viewer", "password123", "test", "v", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth viewer: %v", err)
+	}
+
+	routes := NewHandler(Config{
+		NodeID:       "pprof-node",
+		MetricsToken: "scrape-metrics-secret",
+		Identity:     idSvc,
+	}).Routes()
+
+	// 1. Metrics endpoint sets Cache-Control: private, no-store and still accepts MetricsToken.
+	mReq := httptest.NewRequest(http.MethodGet, "/admin/v1/metrics", nil)
+	mReq.Header.Set("Authorization", "Bearer scrape-metrics-secret")
+	mRec := httptest.NewRecorder()
+	routes.ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusOK || mRec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("metrics status=%d cc=%q, want 200 private, no-store", mRec.Code, mRec.Header().Get("Cache-Control"))
+	}
+
+	// 2. pprof rejects unauthenticated (401), MetricsToken (401), non-admin Bearer (403), and cookie-only admin (403).
+	recUnauth := httptest.NewRecorder()
+	routes.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, "/admin/v1/debug/pprof/", nil))
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("pprof unauth status = %d, want 401", recUnauth.Code)
+	}
+
+	reqMetrics := httptest.NewRequest(http.MethodGet, "/admin/v1/debug/pprof/", nil)
+	reqMetrics.Header.Set("Authorization", "Bearer scrape-metrics-secret")
+	recMetrics := httptest.NewRecorder()
+	routes.ServeHTTP(recMetrics, reqMetrics)
+	if recMetrics.Code != http.StatusUnauthorized {
+		t.Fatalf("pprof with MetricsToken status = %d, want 401", recMetrics.Code)
+	}
+
+	reqViewer := httptest.NewRequest(http.MethodGet, "/admin/v1/debug/pprof/", nil)
+	reqViewer.Header.Set("Authorization", "Bearer "+viewerTok)
+	recViewer := httptest.NewRecorder()
+	routes.ServeHTTP(recViewer, reqViewer)
+	if recViewer.Code != http.StatusForbidden {
+		t.Fatalf("pprof with non-admin Bearer status = %d, want 403", recViewer.Code)
+	}
+
+	reqCookie := httptest.NewRequest(http.MethodGet, "/admin/v1/debug/pprof/", nil)
+	reqCookie.AddCookie(&http.Cookie{Name: httpedge.SessionCookieName, Value: adminTok})
+	recCookie := httptest.NewRecorder()
+	routes.ServeHTTP(recCookie, reqCookie)
+	if recCookie.Code != http.StatusForbidden {
+		t.Fatalf("pprof with admin cookie status = %d, want 403", recCookie.Code)
+	}
+
+	// 3. Admin Bearer succeeds on pprof and enforces seconds <= 60 cap.
+	reqAdmin := httptest.NewRequest(http.MethodGet, "/admin/v1/debug/pprof/", nil)
+	reqAdmin.Header.Set("Authorization", "Bearer "+adminTok)
+	recAdmin := httptest.NewRecorder()
+	routes.ServeHTTP(recAdmin, reqAdmin)
+	if recAdmin.Code != http.StatusOK || recAdmin.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("pprof admin Bearer status=%d cc=%q, want 200 private, no-store", recAdmin.Code, recAdmin.Header().Get("Cache-Control"))
+	}
+
+	for _, badPath := range []string{
+		"/admin/v1/debug/pprof/profile?seconds=61",
+		"/admin/v1/debug/pprof/profile?seconds=-1",
+		"/admin/v1/debug/pprof/profile?seconds=notanumber",
+		"/admin/v1/debug/pprof/trace?seconds=60.5",
+		"/admin/v1/debug/pprof/trace?seconds=NaN",
+		"/admin/v1/debug/pprof/heap?seconds=120",
+	} {
+		req := httptest.NewRequest(http.MethodGet, badPath, nil)
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("GET %s status = %d, want 400 (body=%s)", badPath, rec.Code, rec.Body.String())
+		}
+	}
+
+	reqPostProfile := httptest.NewRequest(http.MethodPost, "/admin/v1/debug/pprof/profile", strings.NewReader("seconds=999"))
+	reqPostProfile.Header.Set("Authorization", "Bearer "+adminTok)
+	reqPostProfile.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recPostProfile := httptest.NewRecorder()
+	routes.ServeHTTP(recPostProfile, reqPostProfile)
+	if recPostProfile.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /debug/pprof/profile status = %d, want 405", recPostProfile.Code)
+	}
+
+	// 4. CreateUser and UpdateUserPolicy return 400 for validation errors and sanitized 500 for DB errors.
+	doAdmin := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := doAdmin(http.MethodPost, "/admin/v1/users", `{"username":"bad","password":"password123","role":"superuser"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid role create status = %d, want 400", rec.Code)
+	}
+	repo.createErr = errors.New("pq: internal replica failure at 10.0.0.9")
+	recCreateDB := doAdmin(http.MethodPost, "/admin/v1/users", `{"username":"charlie","password":"password123"}`)
+	if recCreateDB.Code != http.StatusInternalServerError || strings.Contains(recCreateDB.Body.String(), "10.0.0.9") {
+		t.Fatalf("create user DB error status=%d body=%s, want sanitized 500", recCreateDB.Code, recCreateDB.Body.String())
+	}
+	repo.createErr = nil
+
+	policyPath := "/admin/v1/users/" + strings.TrimSpace("2") + "/policy"
+	_ = viewer
+	if rec := doAdmin(http.MethodPatch, policyPath, `{"max_active_sessions":-3}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("negative max_active_sessions policy status = %d, want 400", rec.Code)
+	}
+	repo.policyErr = errors.New("pq: constraint secret_col error")
+	recPolicyDB := doAdmin(http.MethodPatch, policyPath, `{"max_active_sessions":2}`)
+	if recPolicyDB.Code != http.StatusInternalServerError || strings.Contains(recPolicyDB.Body.String(), "secret_col") {
+		t.Fatalf("update policy DB error status=%d body=%s, want sanitized 500", recPolicyDB.Code, recPolicyDB.Body.String())
+	}
+}
+
+func TestSetupInitializeRollsBackLibraryOnCreateUserFailure(t *testing.T) {
+	repo := newMemAdminIdentityRepo()
+	repo.createErr = errors.New("simulated create user DB failure")
+	idSvc := identity.NewService(repo, identity.WithBcryptCost(bcrypt.MinCost))
+	defer idSvc.Close()
+
+	libAdmin := &memLibraryAdmin{}
+	routes := NewHandler(Config{
+		NodeID:    "setup-rollback-node",
+		Identity:  idSvc,
+		Libraries: libAdmin,
+	}).Routes()
+
+	payload, _ := json.Marshal(InitializeSetupRequest{
+		Username:    "admin",
+		Password:    "super-secret-pass",
+		LibraryName: "Movies",
+		LibraryKind: "movie",
+		LibraryPath: "/media/movies",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/admin/v1/setup/initialize", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("setup initialize status = %d, want 500 (body=%s)", rec.Code, rec.Body.String())
+	}
+	libs, err := libAdmin.ListLibraries(context.Background())
+	if err != nil {
+		t.Fatalf("ListLibraries: %v", err)
+	}
+	if len(libs) != 0 {
+		t.Fatalf("expected failed setup to roll back library, found %+v", libs)
 	}
 }

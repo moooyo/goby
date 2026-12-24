@@ -28,6 +28,7 @@ export interface AmbientLightProps {
   videoFit: VideoFitMode;
   layoutMode: PlayerLayoutMode;
   paused: boolean;
+  sourceKey?: string | number;
 }
 
 export const AmbientLight = memo(function AmbientLight({
@@ -36,6 +37,7 @@ export const AmbientLight = memo(function AmbientLight({
   viewportRef,
   videoFit,
   layoutMode,
+  sourceKey,
 }: AmbientLightProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasARef = useRef<HTMLCanvasElement>(null);
@@ -45,9 +47,29 @@ export const AmbientLight = memo(function AmbientLight({
 
   const canFillBars = enabled && videoFit !== 'cover' && videoFit !== 'fill';
 
+  // Reset draw failure whenever the episode/session changes or the <video> loads a new source.
+  useEffect(() => {
+    setFailed(false);
+  }, [sourceKey]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return undefined;
+    const resetFailed = () => setFailed(false);
+    video.addEventListener('loadstart', resetFailed);
+    video.addEventListener('emptied', resetFailed);
+    return () => {
+      video.removeEventListener('loadstart', resetFailed);
+      video.removeEventListener('emptied', resetFailed);
+    };
+  }, [videoRef]);
+
   useEffect(() => {
     if (!canFillBars) {
       setFailed(false);
+      return undefined;
+    }
+    if (failed) {
       return undefined;
     }
 
@@ -177,7 +199,7 @@ export const AmbientLight = memo(function AmbientLight({
       video.removeEventListener('ended', stopPolling);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [canFillBars, videoRef, viewportRef, layoutMode]);
+  }, [canFillBars, failed, sourceKey, videoRef, viewportRef, layoutMode]);
 
   if (!canFillBars || failed) return null;
 

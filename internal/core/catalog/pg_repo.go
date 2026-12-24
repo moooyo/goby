@@ -863,6 +863,26 @@ func blockedTagsNotMatchSQL(tagsExpr, paramPlaceholder string) string {
 	return fmt.Sprintf("(%s IS NULL OR NOT (%s && %s::text[]))", tagsExpr, tagsExpr, paramPlaceholder)
 }
 
+// itemVisiblePredicatesSQL builds the shared soft-delete, parental-rating, and
+// blocked-tags visibility predicate for a catalog_items table alias.
+func itemVisiblePredicatesSQL(alias, ratingArg, blockedTagsArg string) string {
+	conds := []string{alias + ".deleted_at IS NULL"}
+	if ratingArg != "" {
+		conds = append(conds, fmt.Sprintf("(%[1]s.parental_rating IS NULL OR %[1]s.parental_rating <= %[2]s)", alias, ratingArg))
+	}
+	if blockedTagsArg != "" {
+		conds = append(conds, blockedTagsNotMatchSQL(alias+".tags", blockedTagsArg))
+	}
+	return strings.Join(conds, " AND ")
+}
+
+// seasonParentVisibleSQL builds the shared Season visibility predicate for an
+// optional LEFT JOIN'd parent season row (joined via
+// `LEFT JOIN catalog_items <seasonAlias> ON <seasonAlias>.id = co.parent_id AND <seasonAlias>.kind = 'season'`).
+func seasonParentVisibleSQL(seasonAlias, ratingArg, blockedTagsArg string) string {
+	return fmt.Sprintf("(%s.id IS NULL OR (%s))", seasonAlias, itemVisiblePredicatesSQL(seasonAlias, ratingArg, blockedTagsArg))
+}
+
 func buildOrderByClause(sortBy SortField, desc bool) string {
 	switch sortBy {
 	case SortByAddedAt:

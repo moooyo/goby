@@ -363,9 +363,7 @@ func writeRenderedImageHandle(w http.ResponseWriter, r *http.Request, handle *se
 	w.Header().Set("Content-Length", strconv.FormatInt(handle.Len(), 10))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		if _, err := handle.WriteTo(w); err != nil {
-			return err
-		}
+		_, _ = handle.WriteTo(w)
 	}
 	return nil
 }

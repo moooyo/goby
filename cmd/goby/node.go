@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -223,31 +224,22 @@ func (d dualAssetInvalidator) ContainsAssetResolver(target media.AssetResolver) 
 	return target != nil && (target == d.AssetResolver || target == d.secondary)
 }
 
+func (d dualAssetInvalidator) each(fn func(media.AssetCacheInvalidator)) {
+	for _, r := range [2]media.AssetResolver{d.AssetResolver, d.secondary} {
+		if inv, ok := r.(media.AssetCacheInvalidator); ok {
+			fn(inv)
+		}
+	}
+}
+
 func (d dualAssetInvalidator) InvalidateAsset(assetID int64) {
-	if inv, ok := d.AssetResolver.(media.AssetCacheInvalidator); ok {
-		inv.InvalidateAsset(assetID)
-	}
-	if inv, ok := d.secondary.(media.AssetCacheInvalidator); ok {
-		inv.InvalidateAsset(assetID)
-	}
+	d.each(func(inv media.AssetCacheInvalidator) { inv.InvalidateAsset(assetID) })
 }
-
 func (d dualAssetInvalidator) InvalidateLibrary(libraryID int64) {
-	if inv, ok := d.AssetResolver.(media.AssetCacheInvalidator); ok {
-		inv.InvalidateLibrary(libraryID)
-	}
-	if inv, ok := d.secondary.(media.AssetCacheInvalidator); ok {
-		inv.InvalidateLibrary(libraryID)
-	}
+	d.each(func(inv media.AssetCacheInvalidator) { inv.InvalidateLibrary(libraryID) })
 }
-
 func (d dualAssetInvalidator) InvalidateAll() {
-	if inv, ok := d.AssetResolver.(media.AssetCacheInvalidator); ok {
-		inv.InvalidateAll()
-	}
-	if inv, ok := d.secondary.(media.AssetCacheInvalidator); ok {
-		inv.InvalidateAll()
-	}
+	d.each(func(inv media.AssetCacheInvalidator) { inv.InvalidateAll() })
 }
 
 type nodeBuilder struct {
@@ -289,6 +281,7 @@ type nodeBuilder struct {
 
 	// Stage 4: edge handlers
 	apiV1          *apiv1.Handler
+	embyAdapter    *emby.Adapter
 	primaryHandler http.Handler
 }
 
@@ -359,6 +352,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		lifecycle:      b.lc,
 	}
 	b.lc.Add("http_listener", n.startPrimaryListener, n.stopPrimaryListener)
+	// Registered after http_listener so LIFO Close tears down SSE/WS before Shutdown drains.
+	b.lc.AddCloser("edge_streams", b.closeEdgeStreams)
 
 	ok = true
 	return n, nil
@@ -475,6 +470,11 @@ func (b *nodeBuilder) buildStorageAndCatalog() error {
 			b.catalog.BumpUserPlaystateGen(delta.UserID)
 		}
 	})
+	b.playstate.OnProgressFlushed(func(userIDs []int64) {
+		for _, uid := range userIDs {
+			b.catalog.BumpUserPlaystateGen(uid)
+		}
+	})
 	b.playstate.OnLiveSessionChanged(func() {
 		if h := b.apiSink.Load(); h != nil {
 			h.NotifyLiveSessionsChanged()
@@ -505,6 +505,8 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 	b.helperRT = compute.BuildHelperPoolsAndRunner(compute.HelperRuntimeConfig{
 		NodeID:           b.cfg.NodeID,
 		HelperBin:        b.cfg.HelperBin,
+		VideoWorkerBin:   b.cfg.VideoWorkerBin,
+		CPUWorkerBin:     b.cfg.CPUWorkerBin,
 		HelperArgs:       b.cfg.HelperArgs,
 		HWBackend:        b.cfg.HWBackend,
 		HWDevice:         b.cfg.HWDevice,
@@ -576,6 +578,7 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 		SharedFonts:                     sharedFonts,
 		Transcoder:                      transcodeAdapter,
 		GridDurationMS:                  b.cfg.TranscodeGridMS,
+		TrustedProxies:                  b.cfg.TrustedProxies,
 		Now:                             b.nowFn,
 	})
 	if err != nil {
@@ -618,8 +621,27 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 	return nil
 }
 
+func (b *nodeBuilder) bgCPUPool() *gpupool.Pool {
+	if b.helperRT.BGCPUPool != nil {
+		return b.helperRT.BGCPUPool
+	}
+	return b.helperRT.CPUPool
+}
+
+func (b *nodeBuilder) closeEdgeStreams(context.Context) error {
+	var err1, err2 error
+	if b.apiV1 != nil {
+		err1 = b.apiV1.Close()
+	}
+	if b.embyAdapter != nil {
+		err2 = b.embyAdapter.Close()
+	}
+	return errors.Join(err1, err2)
+}
+
 func (b *nodeBuilder) buildSharedFonts() (*mediaplane.SharedFontLibrary, error) {
-	if b.helperRT.CPUPool == nil {
+	bgCPUPool := b.bgCPUPool()
+	if bgCPUPool == nil {
 		sf, err := mediaplane.OpenSharedFontLibrary(b.cfg.FontDir)
 		if err != nil {
 			return nil, fmt.Errorf("goby: open shared font library: %w", err)
@@ -637,16 +659,15 @@ func (b *nodeBuilder) buildSharedFonts() (*mediaplane.SharedFontLibrary, error) 
 	if sf == nil {
 		return nil, nil
 	}
-	cpuPool := b.helperRT.CPUPool
 	bgFontScanner := func(sctx context.Context, inFile *os.File, data []byte) ([]subtitle.FontFaceNames, bool, error) {
 		var (
 			out  media.RustScanFontNamesOutput
 			serr error
 		)
 		if inFile != nil {
-			out, serr = media.ScanFontNamesFileInLane(sctx, cpuPool, helperwire.LaneBackground, inFile)
+			out, serr = media.ScanFontNamesFileInLane(sctx, bgCPUPool, helperwire.LaneBackground, inFile)
 		} else {
-			out, serr = media.ScanFontNamesInLane(sctx, cpuPool, helperwire.LaneBackground, data)
+			out, serr = media.ScanFontNamesInLane(sctx, bgCPUPool, helperwire.LaneBackground, data)
 		}
 		if serr != nil {
 			return nil, false, serr
@@ -667,9 +688,10 @@ func (b *nodeBuilder) buildSharedFonts() (*mediaplane.SharedFontLibrary, error) 
 }
 
 func (b *nodeBuilder) buildBackgroundWorkers() {
+	bgCPUPool := b.bgCPUPool()
 	mediaProber := b.deps.Prober
-	if b.helperRT.CPUPool != nil {
-		mediaProber = media.NewRustMediaProber(b.helperRT.CPUPool, b.mediaPlane.RangeProxy(), mediaProber)
+	if bgCPUPool != nil {
+		mediaProber = media.NewRustMediaProber(bgCPUPool, b.mediaPlane.RangeProxy(), mediaProber)
 	}
 	probeRepo, _ := b.deps.IngestRepo.(ingest.AssetProbeRepository)
 
@@ -732,7 +754,7 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 	pCfg := media.PipelinesConfig{
 		Logger:         b.logger,
 		Blobs:          b.derivedBlobs,
-		BGPool:         b.helperRT.CPUPool,
+		BGPool:         bgCPUPool,
 		RangeProxy:     b.mediaPlane.RangeProxy(),
 		Prober:         mediaProber,
 		ProbeRepo:      probeRepo,
@@ -835,37 +857,22 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 		sharedFacade.SetOnDemandProber(b.onDemandProbe)
 	}
 
-	b.apiV1 = apiv1.NewHandler(apiv1.Config{
-		NodeID:           b.cfg.NodeID,
-		Identity:         b.identity,
-		LoginRateLimiter: loginLimiter,
-		Catalog:          b.catalog,
-		Collections:      b.collections,
-		Playstate:        b.playstate,
-		MediaPlane:       b.mediaPlane,
-		PlaybackFacade:   sharedFacade,
-		Curator:          mediaCurator,
-		GridDurationMS:   b.cfg.TranscodeGridMS,
-		Now:              b.nowFn,
-	})
-	b.lc.AddCloser("api_v1", func(context.Context) error { return b.apiV1.Close() })
-	b.apiSink.Store(b.apiV1)
-
 	httpStats := obs.NewHTTPMetrics()
 	pgPoolStats, healthChecker, mediaDiag := buildPGAdminProviders(b.deps, b.jobsRunner, b.projector)
 
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
-		NodeID:        b.cfg.NodeID,
-		Logger:        b.logger,
-		MetricsToken:  b.cfg.MetricsToken,
-		WebhookToken:  b.cfg.WebhookToken,
-		Identity:      b.identity,
-		Playstate:     b.playstate,
-		Jobs:          b.jobsRunner,
-		JobsQueue:     b.deps.JobQueue,
-		Metadata:      b.metadata,
-		IdentityGraph: b.catalog,
-		Libraries:     b.deps.LibraryAdmin,
+		NodeID:         b.cfg.NodeID,
+		Logger:         b.logger,
+		MetricsToken:   b.cfg.MetricsToken,
+		WebhookToken:   b.cfg.WebhookToken,
+		TrustedProxies: b.cfg.TrustedProxies,
+		Identity:       b.identity,
+		Playstate:      b.playstate,
+		Jobs:           b.jobsRunner,
+		JobsQueue:      b.deps.JobQueue,
+		Metadata:       b.metadata,
+		IdentityGraph:  b.catalog,
+		Libraries:      b.deps.LibraryAdmin,
 		OnLibraryDeleted: func(libraryID int64) {
 			b.catalog.RemoveLibrary(libraryID)
 		},
@@ -884,6 +891,25 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 		HealthChecker:    healthChecker,
 		Now:              b.nowFn,
 	})
+
+	b.apiV1 = apiv1.NewHandler(apiv1.Config{
+		NodeID:           b.cfg.NodeID,
+		Identity:         b.identity,
+		LoginRateLimiter: loginLimiter,
+		Catalog:          b.catalog,
+		Collections:      b.collections,
+		Playstate:        b.playstate,
+		MediaPlane:       b.mediaPlane,
+		PlaybackFacade:   sharedFacade,
+		Curator:          mediaCurator,
+		Auditor:          adminAPIHandler.Audit,
+		Diagnostics:      b.diagnostics,
+		GridDurationMS:   b.cfg.TranscodeGridMS,
+		TrustedProxies:   b.cfg.TrustedProxies,
+		Now:              b.nowFn,
+	})
+	b.lc.AddCloser("api_v1", func(context.Context) error { return b.apiV1.Close() })
+	b.apiSink.Store(b.apiV1)
 
 	var jobCacheTTL time.Duration
 	if b.deps.Pools != nil && b.deps.Pools.Background != nil {
@@ -915,6 +941,7 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 			ReleaseSession:   b.scheduler.ReleaseSession,
 			Now:              b.nowFn,
 		})
+		b.embyAdapter = embyAdapter
 		embyHandler = embyAdapter.Handler()
 		b.lc.Add("emby", embyAdapter.Start, func(context.Context) error { return embyAdapter.Close() })
 	}
@@ -933,40 +960,28 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 	})
 }
 
-func (b *nodeBuilder) registerWorkerLifecycle() {
-	// Register late-starting / early-stopping lifecycle hooks in exact FIFO start / LIFO close order:
-	// On Close: HTTP drains first -> playstate flushes dirty rows -> sweeper & jobsRunner stop -> adapters/pools close.
-	if b.sweeper != nil {
-		b.lc.Add("local_ingest_sweeper",
-			func(ctx context.Context) error { b.sweeper.Start(ctx); return nil },
-			func(context.Context) error {
-				if b.lc.isStarted() {
-					b.sweeper.Stop()
-				}
-				return nil
-			},
-		)
-	}
-	if b.metaSweeper != nil {
-		b.lc.Add("metadata_scrape_sweeper",
-			func(ctx context.Context) error { b.metaSweeper.Start(ctx); return nil },
-			func(context.Context) error {
-				if b.lc.isStarted() {
-					b.metaSweeper.Stop()
-				}
-				return nil
-			},
-		)
-	}
-	b.lc.Add("jobs",
-		func(ctx context.Context) error { b.jobsRunner.Start(ctx); return nil },
+func (b *nodeBuilder) addWorkerHook(name string, start func(context.Context), stop func()) {
+	b.lc.Add(name,
+		func(ctx context.Context) error { start(ctx); return nil },
 		func(context.Context) error {
 			if b.lc.isStarted() {
-				b.jobsRunner.Stop()
+				stop()
 			}
 			return nil
 		},
 	)
+}
+
+func (b *nodeBuilder) registerWorkerLifecycle() {
+	// Register late-starting / early-stopping lifecycle hooks in exact FIFO start / LIFO close order:
+	// On Close: edge streams close -> HTTP drains -> playstate flushes -> sweepers & jobs stop -> pools close.
+	if b.sweeper != nil {
+		b.addWorkerHook("local_ingest_sweeper", b.sweeper.Start, b.sweeper.Stop)
+	}
+	if b.metaSweeper != nil {
+		b.addWorkerHook("metadata_scrape_sweeper", b.metaSweeper.Start, b.metaSweeper.Stop)
+	}
+	b.addWorkerHook("jobs", b.jobsRunner.Start, b.jobsRunner.Stop)
 	b.lc.Add("playstate",
 		func(ctx context.Context) error { b.playstate.Start(ctx); return nil },
 		func(ctx context.Context) error {

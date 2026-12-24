@@ -283,8 +283,12 @@ func (h *Handler) handlePlaybackCapabilities(_ http.ResponseWriter, _ *http.Requ
 			BitrateBPS: r.BitrateBPS,
 		}
 	}
+	parallelLimit := mediaplane.DefaultMaxDownloadsPerUser
+	if h.mediaPlane != nil {
+		parallelLimit = h.mediaPlane.ParallelLimit()
+	}
 	return CapabilitiesResponse{
-		ParallelLimit:    h.mediaPlane.ParallelLimit(),
+		ParallelLimit:    parallelLimit,
 		APIVersion:       "v1",
 		MediaBasePath:    "/media/v1",
 		TicketQueryParam: ticket.QueryParam,

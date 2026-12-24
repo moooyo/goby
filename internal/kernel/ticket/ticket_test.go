@@ -533,3 +533,50 @@ func TestSignerStrictAuthGenEnforcement(t *testing.T) {
 		t.Fatalf("VerifyPath(strictClaims) = (%+v, %v), want AuthGen=3", got, err)
 	}
 }
+
+func TestSignerCacheEpochSkipsStaleStoreAfterRotateOrPolicyChange(t *testing.T) {
+	k1 := bytes.Repeat([]byte("a"), 32)
+	k2 := bytes.Repeat([]byte("b"), 32)
+	signer, err := NewSigner(KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: k1}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	claims := Claims{
+		UserID:        1,
+		SessionID:     2,
+		AssetID:       3,
+		AllowedPrefix: "/media/v1/assets/3/",
+	}
+	tok, signedClaims, err := signer.Sign(claims, now, time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	// Simulate an in-flight VerifyPath capturing epoch before Rotate drops epoch 1.
+	staleEpoch := signer.cacheEpoch.Load()
+	if err := signer.Rotate(KeyRing{ActiveEpoch: 2, Keys: map[uint32][]byte{2: k2}}); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	signer.storeCache(tok, signedClaims, staleEpoch)
+	if _, ok := signer.lookupCache(tok); ok {
+		t.Fatal("stale storeCache after Rotate must be ignored")
+	}
+	if _, err := signer.VerifyPath(tok, "/media/v1/assets/3/direct", now.Add(time.Minute)); !errors.Is(err, ErrUnknownEpoch) {
+		t.Fatalf("VerifyPath after Rotate = %v, want ErrUnknownEpoch", err)
+	}
+
+	// Simulate an in-flight VerifyPath capturing epoch before SetRequireAuthGen(true).
+	if err := signer.Rotate(KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: k1}}); err != nil {
+		t.Fatalf("Rotate back: %v", err)
+	}
+	staleEpoch = signer.cacheEpoch.Load()
+	signer.SetRequireAuthGen(true)
+	signer.storeCache(tok, signedClaims, staleEpoch)
+	if _, ok := signer.lookupCache(tok); ok {
+		t.Fatal("stale storeCache after SetRequireAuthGen must be ignored")
+	}
+	if _, err := signer.VerifyPath(tok, "/media/v1/assets/3/direct", now.Add(time.Minute)); !errors.Is(err, ErrMissingAuthGen) {
+		t.Fatalf("VerifyPath after SetRequireAuthGen = %v, want ErrMissingAuthGen", err)
+	}
+}

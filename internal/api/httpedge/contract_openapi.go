@@ -308,9 +308,13 @@ func (r *Registry) openAPIStructSchema(t reflect.Type) orderedObj {
 	props := make(orderedObj, 0, len(fields))
 	var required []string
 	for _, f := range fields {
+		val := r.openAPITypeRef(f.fieldType, f.override)
+		if f.jsonAsString && isJSONStringEncodable(f.fieldType) {
+			val = openAPIStringEncodedRef(f.override)
+		}
 		props = append(props, orderedKV{
 			Key: f.jsonName,
-			Val: r.openAPITypeRef(f.fieldType, f.override),
+			Val: val,
 		})
 		if !f.optional {
 			required = append(required, f.jsonName)
@@ -334,6 +338,22 @@ func (r *Registry) openAPIStructSchema(t reflect.Type) orderedObj {
 		parts = append(parts, ownObj)
 	}
 	return orderedObj{{Key: "allOf", Val: parts}}
+}
+
+func openAPIStringEncodedRef(ov FieldOverride) orderedObj {
+	var obj orderedObj
+	if ov.Nullable {
+		obj = orderedObj{{Key: "type", Val: []string{"string", "null"}}}
+	} else {
+		obj = orderedObj{{Key: "type", Val: "string"}}
+	}
+	if len(ov.Enum) > 0 {
+		obj = append(obj, orderedKV{Key: "enum", Val: ov.Enum})
+	}
+	if ov.Description != "" {
+		obj = append(obj, orderedKV{Key: "description", Val: ov.Description})
+	}
+	return obj
 }
 
 func (r *Registry) openAPITypeRef(t reflect.Type, ov FieldOverride) any {

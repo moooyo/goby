@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 )
 
 var ErrRecentViewingUnavailable = errors.New("catalog: recent viewing unavailable")
@@ -47,22 +46,15 @@ func (r *PGRepository) QueryRecentViewing(ctx context.Context, access UserAccess
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	var ratingArg, blockedArg string
 	if access.MaxParentalRating != nil {
-		addArg(*access.MaxParentalRating)
+		ratingArg = addArg(*access.MaxParentalRating)
 	}
-	var blockedArg string
 	if blocked := normalizeBlockedTagsLower(access.BlockedTags); len(blocked) > 0 {
 		blockedArg = addArg(blocked)
 	}
 	visible := func(itemAlias string) string {
-		conds := []string{itemAlias + ".deleted_at IS NULL"}
-		if access.MaxParentalRating != nil {
-			conds = append(conds, fmt.Sprintf("(%[1]s.parental_rating IS NULL OR %[1]s.parental_rating <= $3)", itemAlias))
-		}
-		if blockedArg != "" {
-			conds = append(conds, blockedTagsNotMatchSQL(itemAlias+".tags", blockedArg))
-		}
-		return strings.Join(conds, " AND ")
+		return itemVisiblePredicatesSQL(itemAlias, ratingArg, blockedArg)
 	}
 
 	query := fmt.Sprintf(`

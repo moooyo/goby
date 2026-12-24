@@ -367,3 +367,108 @@ test('WasmAudioWorkerClient.reset() rejects and clears pending transcode promise
   }
 });
 
+test('WasmAudioWorkerClient.transcodeStream aborts pending stream-begin, stream-feed, and stream-finish on AbortSignal', async () => {
+  const prevWorker = (globalThis as { Worker?: unknown }).Worker;
+  const posted: Array<{ readonly id: number; readonly kind: string }> = [];
+  let activeWorker: { onmessage: ((ev: MessageEvent) => void) | null } | null = null;
+
+  class HangingMockWorker {
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: ((ev: ErrorEvent) => void) | null = null;
+    constructor() {
+      activeWorker = this;
+    }
+    postMessage(msg: { readonly id: number; readonly kind: string }): void {
+      posted.push(msg);
+    }
+    terminate(): void {}
+  }
+
+  (globalThis as { Worker?: unknown }).Worker = HangingMockWorker;
+  const client = new WasmAudioWorkerClient('/assets/goby_audio.mjs', '/assets/goby_audio.wasm');
+  try {
+    // 1. Abort during stream-begin.
+    const ac1 = new AbortController();
+    const body1 = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array([1, 2, 3, 4]));
+        c.close();
+      },
+    });
+    const p1 = client.transcodeStream(body1, {
+      sequenceNumber: 1,
+      targetChannels: 2,
+      reset: true,
+      flushEof: false,
+      needInit: true,
+      signal: ac1.signal,
+      onFragment: () => undefined,
+    });
+    assert.equal(posted[0]?.kind, 'stream-begin');
+    ac1.abort();
+    await assert.rejects(p1, (err: unknown) => err instanceof Error && err.name === 'AbortError');
+
+    // 2. Abort during stream-feed.
+    const ac2 = new AbortController();
+    const body2 = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array([5, 6, 7, 8]));
+        c.close();
+      },
+    });
+    const p2 = client.transcodeStream(body2, {
+      sequenceNumber: 2,
+      targetChannels: 2,
+      reset: false,
+      flushEof: true,
+      needInit: false,
+      signal: ac2.signal,
+      onFragment: () => undefined,
+    });
+    const beginReq2 = posted[posted.length - 1]!;
+    assert.equal(beginReq2.kind, 'stream-begin');
+    activeWorker!.onmessage!({ data: { id: beginReq2.id, ok: true } } as MessageEvent);
+    await new Promise((r) => setTimeout(r, 5));
+    const feedReq2 = posted[posted.length - 1]!;
+    assert.equal(feedReq2.kind, 'stream-feed');
+    ac2.abort();
+    await assert.rejects(p2, (err: unknown) => err instanceof Error && err.name === 'AbortError');
+
+    // 3. Abort during stream-finish.
+    const ac3 = new AbortController();
+    const body3 = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array([9, 10]));
+        c.close();
+      },
+    });
+    const p3 = client.transcodeStream(body3, {
+      sequenceNumber: 3,
+      targetChannels: 2,
+      reset: false,
+      flushEof: true,
+      needInit: false,
+      signal: ac3.signal,
+      onFragment: () => undefined,
+    });
+    const beginReq3 = posted[posted.length - 1]!;
+    activeWorker!.onmessage!({ data: { id: beginReq3.id, ok: true } } as MessageEvent);
+    await new Promise((r) => setTimeout(r, 5));
+    const feedReq3 = posted[posted.length - 1]!;
+    assert.equal(feedReq3.kind, 'stream-feed');
+    activeWorker!.onmessage!({ data: { id: feedReq3.id, ok: true } } as MessageEvent);
+    await new Promise((r) => setTimeout(r, 5));
+    const finishReq3 = posted[posted.length - 1]!;
+    assert.equal(finishReq3.kind, 'stream-finish');
+    ac3.abort();
+    await assert.rejects(p3, (err: unknown) => err instanceof Error && err.name === 'AbortError');
+  } finally {
+    client.destroy();
+    if (prevWorker === undefined) {
+      delete (globalThis as { Worker?: unknown }).Worker;
+    } else {
+      (globalThis as { Worker?: unknown }).Worker = prevWorker;
+    }
+  }
+});
+

@@ -39,16 +39,19 @@ type downloadLane struct {
 	changed chan struct{}
 }
 
-// downloadLimiter enforces per-user/playback concurrent media downloads in memory.
+// downloadLimiter enforces per-(user, playback) and outer per-user concurrent
+// media downloads in memory. Sharding strictly by user keeps both maps under
+// the same shard mutex with zero lock-ordering overhead.
 type downloadLimiter struct{ shards [32]downloadShard }
 
 type downloadShard struct {
 	mu    sync.Mutex
 	lanes map[downloadKey]downloadLane
+	users map[int64]downloadLane
 }
 
-func (d *downloadLimiter) shard(key downloadKey) *downloadShard {
-	h := uint64(key.user)*0x9e3779b97f4a7c15 ^ uint64(key.playback)*0xbf58476d1ce4e5b9
+func (d *downloadLimiter) shard(user int64) *downloadShard {
+	h := uint64(user) * 0x9e3779b97f4a7c15
 	return &d.shards[h>>59]
 }
 
@@ -83,39 +86,81 @@ func (s *Service) admitDownload(w http.ResponseWriter, r *http.Request, claims t
 }
 
 func (d *downloadLimiter) acquire(ctx context.Context, key downloadKey, limit func() int) error {
-	sh := d.shard(key)
+	sh := d.shard(key.user)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	if sh.lanes == nil {
 		sh.lanes = make(map[downloadKey]downloadLane)
 	}
-	lane := sh.lanes[key]
+	if key.user > 0 && sh.users == nil {
+		sh.users = make(map[int64]downloadLane)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
-			sh.store(key, lane)
 			return err
 		}
-		if lane.active < limit() {
+		capSession := limit()
+		capUser := max(capSession, capSession*2)
+		lane := sh.lanes[key]
+		var uLane downloadLane
+		if key.user > 0 {
+			uLane = sh.users[key.user]
+		}
+		sessionOK := lane.active < capSession
+		userOK := key.user <= 0 || uLane.active < capUser
+		if sessionOK && userOK {
 			lane.active++
 			sh.lanes[key] = lane
+			if key.user > 0 {
+				uLane.active++
+				sh.users[key.user] = uLane
+			}
 			return nil
 		}
-		if lane.waiting >= 4 {
+		if !sessionOK && lane.waiting >= 4 {
 			return ErrPoolExhausted
 		}
-		if lane.changed == nil {
-			lane.changed = make(chan struct{})
+		if !userOK && uLane.waiting >= 4 {
+			return ErrPoolExhausted
 		}
-		lane.waiting++
-		sh.lanes[key] = lane
+		var (
+			waitCh        chan struct{}
+			waitedSession bool
+			waitedUser    bool
+		)
+		if !sessionOK {
+			if lane.changed == nil {
+				lane.changed = make(chan struct{})
+			}
+			lane.waiting++
+			sh.lanes[key] = lane
+			waitCh = lane.changed
+			waitedSession = true
+		} else {
+			if uLane.changed == nil {
+				uLane.changed = make(chan struct{})
+			}
+			uLane.waiting++
+			sh.users[key.user] = uLane
+			waitCh = uLane.changed
+			waitedUser = true
+		}
 		sh.mu.Unlock()
 		select {
 		case <-ctx.Done():
-		case <-lane.changed:
+		case <-waitCh:
 		}
 		sh.mu.Lock()
-		lane = sh.lanes[key]
-		lane.waiting--
+		if waitedSession {
+			lane = sh.lanes[key]
+			lane.waiting--
+			sh.store(key, lane)
+		}
+		if waitedUser {
+			uLane = sh.users[key.user]
+			uLane.waiting--
+			sh.storeUser(key.user, uLane)
+		}
 	}
 }
 
@@ -127,8 +172,16 @@ func (sh *downloadShard) store(key downloadKey, lane downloadLane) {
 	}
 }
 
+func (sh *downloadShard) storeUser(user int64, lane downloadLane) {
+	if lane.active == 0 && lane.waiting == 0 {
+		delete(sh.users, user)
+	} else {
+		sh.users[user] = lane
+	}
+}
+
 func (d *downloadLimiter) release(key downloadKey) {
-	sh := d.shard(key)
+	sh := d.shard(key.user)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	lane := sh.lanes[key]
@@ -138,6 +191,15 @@ func (d *downloadLimiter) release(key downloadKey) {
 		lane.changed = nil
 	}
 	sh.store(key, lane)
+	if key.user > 0 {
+		uLane := sh.users[key.user]
+		uLane.active--
+		if uLane.changed != nil {
+			close(uLane.changed)
+			uLane.changed = nil
+		}
+		sh.storeUser(key.user, uLane)
+	}
 }
 
 // bandwidthLimiter holds bounded per-user token buckets when
@@ -287,16 +349,12 @@ func (tb *userTokenBucket) wait(ctx context.Context, n int) error {
 			tb.last = now
 		}
 		take := min(rem, tb.burst)
-		if tb.tokens >= take {
-			tb.tokens -= take
-			rem -= take
-			tb.mu.Unlock()
-			continue
-		}
-		need := take - tb.tokens
-		tb.tokens = 0
+		tb.tokens -= take
 		rem -= take
-		waitDur := time.Duration(need / tb.rate * float64(time.Second))
+		var waitDur time.Duration
+		if tb.tokens < 0 {
+			waitDur = time.Duration((-tb.tokens) / tb.rate * float64(time.Second))
+		}
 		tb.mu.Unlock()
 
 		if waitDur > 0 {
@@ -304,6 +362,7 @@ func (tb *userTokenBucket) wait(ctx context.Context, n int) error {
 			select {
 			case <-ctx.Done():
 				timer.Stop()
+				tb.refund(int(take))
 				return ctx.Err()
 			case <-timer.C:
 			}

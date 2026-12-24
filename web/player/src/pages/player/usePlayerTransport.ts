@@ -24,6 +24,8 @@ export interface UsePlayerTransportOptions {
   stageRef: RefObject<HTMLDivElement | null>;
   viewportRef?: RefObject<HTMLDivElement | null>;
   videoRef: RefObject<HTMLVideoElement | null>;
+  videoFit: VideoFitMode;
+  onVideoFitChange: (next: VideoFitMode) => void;
   hasCustomSubtitleOverlay?: boolean;
   vttBlobUrl: string;
   selectedSubIdx: number;
@@ -38,6 +40,8 @@ export function usePlayerTransport({
   stageRef,
   viewportRef,
   videoRef,
+  videoFit,
+  onVideoFitChange,
   hasCustomSubtitleOverlay = false,
   vttBlobUrl,
   selectedSubIdx,
@@ -46,7 +50,6 @@ export function usePlayerTransport({
   flashHud,
   onNotify,
 }: UsePlayerTransportOptions) {
-  const [videoFit, setVideoFit] = useState<VideoFitMode>('contain');
   const [longPressBoostRate, setLongPressBoostRate] = useState<number | null>(null);
   const [nightAudioMode, setNightAudioMode] = useState<AudioEnhanceMode>('off');
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -350,10 +353,10 @@ export function usePlayerTransport({
   const setVideoFitMode = useCallback(
     (next: VideoFitMode) => {
       videoFitRef.current = next;
-      setVideoFit(next);
+      onVideoFitChange(next);
       flashHud(`画面比例：${formatVideoFitLabelZh(next)}`, 'fullscreen');
     },
-    [flashHud],
+    [onVideoFitChange, flashHud],
   );
 
   const cycleVideoFit = useCallback(() => {

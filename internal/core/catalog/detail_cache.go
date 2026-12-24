@@ -95,20 +95,45 @@ func (c *detailCache) Get(itemID int64) (*ItemDetail, bool) {
 	return shallowCopyItemDetail(detail), true
 }
 
+// GetWithEpoch returns a shallow top-level copy of the cached ItemDetail along
+// with the shard's current fencing epoch so callers can fence concurrent loads
+// against synchronous invalidations.
+func (c *detailCache) GetWithEpoch(itemID int64) (*ItemDetail, uint64, bool) {
+	detail, epoch, ok := c.snapshotWithEpoch(itemID)
+	if !ok {
+		return nil, epoch, false
+	}
+	return shallowCopyItemDetail(detail), epoch, true
+}
+
+// ShardEpoch returns the current fencing epoch for itemID's cache shard.
+func (c *detailCache) ShardEpoch(itemID int64) uint64 {
+	if c == nil || c.inner == nil || itemID <= 0 {
+		return 0
+	}
+	_, epoch, _ := c.inner.GetWithEpoch(itemID, 0)
+	return epoch
+}
+
 // snapshot returns the shared immutable ItemDetail pointer (callers must never mutate it).
 func (c *detailCache) snapshot(itemID int64) (*ItemDetail, bool) {
+	detail, _, ok := c.snapshotWithEpoch(itemID)
+	return detail, ok
+}
+
+func (c *detailCache) snapshotWithEpoch(itemID int64) (*ItemDetail, uint64, bool) {
 	if c == nil || c.inner == nil || itemID <= 0 {
-		return nil, false
+		return nil, 0, false
 	}
 	var nowNano int64
 	if c.ttl > 0 {
 		nowNano = c.now().UnixNano()
 	}
-	ent, ok := c.inner.Get(itemID, nowNano)
+	ent, epoch, ok := c.inner.GetWithEpoch(itemID, nowNano)
 	if !ok || ent == nil {
-		return nil, false
+		return nil, epoch, false
 	}
-	return ent.detail, true
+	return ent.detail, epoch, true
 }
 
 // Set stores detail as a structurally immutable cached snapshot with UserState
@@ -123,8 +148,19 @@ func (c *detailCache) Set(detail *ItemDetail) {
 }
 
 func (c *detailCache) SetImmutable(detail *ItemDetail) {
+	c.setImmutable(detail, false, 0)
+}
+
+// SetImmutableFenced stores detail only if its shard's fencing epoch still
+// matches startEpoch, preventing stale in-flight database reads from
+// resurrecting evicted or invalidated entries.
+func (c *detailCache) SetImmutableFenced(detail *ItemDetail, startEpoch uint64) bool {
+	return c.setImmutable(detail, true, startEpoch)
+}
+
+func (c *detailCache) setImmutable(detail *ItemDetail, checkEpoch bool, expectEpoch uint64) bool {
 	if c == nil || c.inner == nil || detail == nil || detail.ID <= 0 {
-		return
+		return false
 	}
 	est := estimateItemDetailBytes(detail)
 	var exp int64
@@ -137,7 +173,7 @@ func (c *detailCache) SetImmutable(detail *ItemDetail) {
 		detail:    detail,
 		estBytes:  est,
 	}
-	stored := c.inner.PutConditional(detail.ID, false, 0, func(_ *detailCacheEntry, _ bool) (*detailCacheEntry, int64, bool) {
+	stored := c.inner.PutConditional(detail.ID, checkEpoch, expectEpoch, func(_ *detailCacheEntry, _ bool) (*detailCacheEntry, int64, bool) {
 		return ent, exp, true
 	}, func(old *detailCacheEntry) {
 		if old != nil {
@@ -147,6 +183,7 @@ func (c *detailCache) SetImmutable(detail *ItemDetail) {
 	if stored {
 		c.estBytes.Add(est)
 	}
+	return stored
 }
 
 // InvalidateItem removes itemID from the cache and returns its cached libraryID

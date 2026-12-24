@@ -862,11 +862,20 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		"AND ccc.leaf_count > ucs.watched_count",
 		"AND ci.kind = 'episode'",
 		"AND s.kind = 'series'",
+		"LEFT JOIN catalog_items sp",
+		"ON sp.id = co.parent_id AND sp.kind = 'season'",
+		"(sp.id IS NULL OR (sp.deleted_at IS NULL",
+		"(sp.parental_rating IS NULL OR sp.parental_rating <= ",
+		"(sp.tags IS NULL OR NOT (sp.tags && ",
 		"AND (co.group_num, co.item_num, co.item_id) > (lw.last_group_num, lw.last_item_num, lw.last_ep_id)",
 	} {
 		if !strings.Contains(nextUpSQL, must) {
-			t.Errorf("queryHomeNextUp SQL missing sparse rollup clause %q:\n%s", must, nextUpSQL)
+			t.Errorf("queryHomeNextUp SQL missing sparse rollup / season RBAC clause %q:\n%s", must, nextUpSQL)
 		}
+	}
+	unfilteredNextUpSQL, _ := buildHomeNextUpQuery(UserAccess{UserID: 7, AllLibraries: true}, []int64{1}, 10)
+	if !strings.Contains(unfilteredNextUpSQL, "(sp.id IS NULL OR (sp.deleted_at IS NULL))") {
+		t.Errorf("unfiltered queryHomeNextUp SQL must still enforce season deleted_at IS NULL:\n%s", unfilteredNextUpSQL)
 	}
 	if strings.Contains(nextUpSQL, "container_item_counts") {
 		t.Errorf("queryHomeNextUp SQL must not reference retired container_item_counts table:\n%s", nextUpSQL)

@@ -10,6 +10,7 @@ import {
   type SegmentPumpSample,
   type SegmentPumpContext,
 } from './segmentPump.ts';
+import { pumpWasmAudioTrack } from './wasmAudioSegmentPump.ts';
 
 function makeBox(fourcc: string, body: Uint8Array): Uint8Array {
   const out = new Uint8Array(8 + body.byteLength);
@@ -1559,6 +1560,124 @@ test('pumpTrackSegments consumes inlined init_mp4_b64 directly without issuing G
     assert.deepEqual(appended[0]!.bytes, initBytes);
     assert.equal(appended[1]!.isInit, false);
     assert.deepEqual(appended[1]!.bytes, frag0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('pumpWasmAudioTrack enforces waitForBufferBudget even on claimed lookahead segments to prevent PcmRingBuffer overflow', async () => {
+  const origFetch = globalThis.fetch;
+  const decodedSegs: number[] = [];
+  const pushedPtsSec: number[] = [];
+
+  // Simulate a 7s backpressure ceiling (12s ring): after 2x4s segments (8s buffered),
+  // segment 2 MUST block in waitForBufferBudget even though lookahead already fetched it!
+  let bufferedAheadSec = 0;
+  let resumeBudget: (() => void) | null = null;
+  let budgetBlockedCount = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    const match = /\/seg\/(\d+)\.gbra/.exec(url);
+    const idx = Number(match![1]);
+    return new Response(new Uint8Array([0x47, 0x42, 0x52, 0x41, idx]), {
+      status: 200,
+      headers: {
+        'X-Goby-Seg-Index': String(idx),
+        'X-Goby-Seg-Count': '3',
+        'X-Goby-Seg-End-MS': String((idx + 1) * 4000),
+      },
+    });
+  }) as typeof fetch;
+
+  try {
+    let initSent = false;
+    let eosCount = 0;
+    const ac = new AbortController();
+
+    const pumpPromise = pumpWasmAudioTrack({
+      manifest: { duration_ms: 12_000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'ac-3',
+        init_url: '',
+        segment_url_template: '/media/v1/raw-audio/seg/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+      fromMs: 0,
+      signal: ac.signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => !ac.signal.aborted,
+      isInitSent: () => initSent,
+      markInitSent: () => {
+        initSent = true;
+      },
+      waitForBufferBudget: async (sig) => {
+        if (bufferedAheadSec < 7.0) return;
+        budgetBlockedCount += 1;
+        await new Promise<void>((resolve) => {
+          const onAbort = () => resolve();
+          sig.addEventListener('abort', onAbort, { once: true });
+          resumeBudget = () => {
+            sig.removeEventListener('abort', onAbort);
+            resolve();
+          };
+        });
+      },
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => ({
+        directPcmSupported: true,
+        async transcode() {
+          throw new Error('unused');
+        },
+        async decodePcm(gbra) {
+          const idx = gbra[4]!;
+          // Yield briefly so scheduleLookahead(idx + 1) prefetches the next segment while decoding.
+          await new Promise((r) => setTimeout(r, 5));
+          decodedSegs.push(idx);
+          return {
+            channels: [new Float32Array(48_000 * 4), new Float32Array(48_000 * 4)],
+            frames: 48_000 * 4,
+            sampleRate: 48_000,
+            firstPtsMs: idx * 4000,
+          };
+        },
+        reset() {},
+        destroy() {},
+      }),
+      directPcmSink: {
+        sampleRate: 48_000,
+        maxChannels: 2,
+        appendPcmSegment: (seg) => {
+          pushedPtsSec.push(seg.ptsSec);
+          bufferedAheadSec += seg.frames / seg.sampleRate;
+        },
+      },
+      onEndOfStream: () => {
+        eosCount += 1;
+      },
+      onFatalError: (r) => assert.fail(`unexpected fatal error: ${r}`),
+    });
+
+    // Wait until seg 0 and seg 1 have been pushed (8s buffered) and seg 2 blocks on budget!
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && budgetBlockedCount === 0) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+
+    assert.equal(budgetBlockedCount, 1, 'claimed lookahead seg 2 must block on waitForBufferBudget');
+    assert.deepEqual(decodedSegs, [0, 1], 'seg 2 must NOT decode/push while over ring budget');
+    assert.deepEqual(pushedPtsSec, [0, 4]);
+
+    // Playback drains buffer below threshold -> unblock budget -> seg 2 decodes and hits EOS.
+    bufferedAheadSec = 3.0;
+    resumeBudget!();
+    await pumpPromise;
+
+    assert.deepEqual(decodedSegs, [0, 1, 2]);
+    assert.deepEqual(pushedPtsSec, [0, 4, 8]);
+    assert.equal(eosCount, 1);
   } finally {
     globalThis.fetch = origFetch;
   }

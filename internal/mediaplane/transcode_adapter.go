@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
@@ -108,10 +109,11 @@ func (a *TranscodeAdapter) EnsureSegment(ctx context.Context, req TranscodeReque
 	if a.scheduler == nil {
 		return nil, ErrNoTranscoder
 	}
-	segReq, err := a.BuildSegmentRequest(ctx, req)
+	segReq, releaseBuild, err := a.buildSegmentRequestWithLease(ctx, req)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseBuild()
 	data, err := a.scheduler.FetchSegment(ctx, segReq)
 	if err != nil {
 		return nil, mapComputeError(err)
@@ -130,10 +132,11 @@ func (a *TranscodeAdapter) StreamSegmentHandles(
 	if a.scheduler == nil {
 		return false, ErrNoTranscoder
 	}
-	segReq, err := a.BuildSegmentRequest(ctx, req)
+	segReq, releaseBuild, err := a.buildSegmentRequestWithLease(ctx, req)
 	if err != nil {
 		return false, err
 	}
+	defer releaseBuild()
 	fromCache, _, err := a.scheduler.StreamSegmentHandles(ctx, segReq, writePart)
 	if err != nil {
 		return fromCache, mapComputeError(err)
@@ -156,10 +159,19 @@ func mapComputeError(err error) error {
 // with confined POSIX FD opening, remote loopback range proxy attachment, and
 // materialized burn-in subtitles/fonts.
 func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req TranscodeRequest) (compute.SegmentRequest, error) {
+	segReq, releaseBuild, err := a.buildSegmentRequestWithLease(ctx, req)
+	if releaseBuild != nil {
+		releaseBuild()
+	}
+	return segReq, err
+}
+
+func (a *TranscodeAdapter) buildSegmentRequestWithLease(ctx context.Context, req TranscodeRequest) (compute.SegmentRequest, func(), error) {
+	noop := func() {}
 	var openLocalFile func(context.Context) (*os.File, error)
 	if posix, ok := req.Backend.(*storage.POSIXBackend); ok && posix != nil {
 		if _, err := posix.Stat(ctx, req.Asset.RelPath); err != nil {
-			return compute.SegmentRequest{}, err
+			return compute.SegmentRequest{}, noop, err
 		}
 		relPath := req.Asset.RelPath
 		openLocalFile = func(openCtx context.Context) (*os.File, error) {
@@ -190,6 +202,7 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 	}
 
 	resolvedSpec := resolveTranscodeSpec(req.Spec, req.ProfileHash)
+	releaseBuild := noop
 
 	switch req.Mode {
 	case TranscodeModeAudioCMAF:
@@ -260,7 +273,35 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 				wSpec.AudioStreamIndex = resolvedSpec.SelectedAudioIdx
 			}
 			if resolvedSpec.BurnSubtitleIdx >= 0 {
-				a.attachBurnSubtitle(ctx, req.Asset, resolvedSpec.BurnSubtitleIdx, wSpec)
+				rel, bErr := a.attachBurnSubtitle(ctx, req.Asset, resolvedSpec.BurnSubtitleIdx, wSpec)
+				if bErr != nil {
+					return compute.SegmentRequest{}, noop, bErr
+				}
+				if rel != nil {
+					releaseBuild = rel
+					burnSubPath := wSpec.BurnSubtitlePath
+					burnFontsDir := wSpec.BurnSubtitleFontsDir
+					assetCopy := req.Asset
+					subIdx := resolvedSpec.BurnSubtitleIdx
+					segReq.PinBurnAssets = func(pinCtx context.Context) (func(), error) {
+						if a.burnCache == nil {
+							return func() {}, nil
+						}
+						if r, ok := a.burnCache.PinIfPresent(burnSubPath, burnFontsDir); ok {
+							return r, nil
+						}
+						// Re-materialize if an unpinned path was evicted before a delayed prefetch.
+						var tmpSpec hwspec.WindowTranscodeSpec
+						r, rErr := a.attachBurnSubtitle(pinCtx, assetCopy, subIdx, &tmpSpec)
+						if rErr != nil {
+							return nil, rErr
+						}
+						if r == nil {
+							return func() {}, nil
+						}
+						return r, nil
+					}
+				}
 			}
 		}
 
@@ -289,28 +330,38 @@ func (a *TranscodeAdapter) BuildSegmentRequest(ctx context.Context, req Transcod
 		}
 		segReq.WindowSpec = wSpec
 	default:
-		return compute.SegmentRequest{}, ErrInvalidRequest
+		releaseBuild()
+		return compute.SegmentRequest{}, noop, ErrInvalidRequest
 	}
 
-	return segReq, nil
+	return segReq, releaseBuild, nil
 }
 
-func (a *TranscodeAdapter) attachBurnSubtitle(ctx context.Context, asset AssetMeta, subIdx int, wSpec *hwspec.WindowTranscodeSpec) {
+func (a *TranscodeAdapter) attachBurnSubtitle(ctx context.Context, asset AssetMeta, subIdx int, wSpec *hwspec.WindowTranscodeSpec) (func(), error) {
 	if sub, ok := findSubtitleMeta(asset.Subtitles, subIdx); ok {
 		if bc := subtitle.CanonicalBitmapSubtitleCodec(sub.Codec); bc != "" {
 			wSpec.BurnSubtitleStreamIndex = sub.Index
 			wSpec.BurnSubtitleCodec = bc
-			return
+			return nil, nil
 		}
 	}
-	p, bErr := a.MaterializeBurnSubtitle(ctx, asset.Subtitles, subIdx)
-	if bErr != nil || p == "" {
-		return
+	if a.burnCache == nil {
+		return nil, fmt.Errorf("%w: burn subtitle cache unavailable for track %d", ErrTrackNotFound, subIdx)
+	}
+	p, releaseSub, bErr := a.burnCache.AcquireSubtitle(ctx, asset.Subtitles, subIdx)
+	if bErr != nil {
+		return nil, fmt.Errorf("mediaplane: materialize burn subtitle %d: %w", subIdx, bErr)
+	}
+	if p == "" {
+		releaseSub()
+		return nil, fmt.Errorf("%w: burn subtitle track %d unavailable", ErrTrackNotFound, subIdx)
 	}
 	wSpec.BurnSubtitlePath = p
+	var releaseFonts func()
 	if len(asset.Attachments) > 0 || a.burnCache.HasSharedFonts() {
-		if fdir, fErr := a.burnCache.MaterializeFonts(ctx, asset.AssetID, asset.MediaRevision, asset.Attachments, p); fErr == nil && fdir != "" {
+		if fdir, relF, fErr := a.burnCache.AcquireFonts(ctx, asset.AssetID, asset.MediaRevision, asset.Attachments, p); fErr == nil && fdir != "" {
 			wSpec.BurnSubtitleFontsDir = fdir
+			releaseFonts = relF
 		} else if fErr != nil && a.logger != nil {
 			a.logger.Warn("failed to materialize burn subtitle fonts",
 				"asset_id", asset.AssetID,
@@ -318,6 +369,15 @@ func (a *TranscodeAdapter) attachBurnSubtitle(ctx context.Context, asset AssetMe
 			)
 		}
 	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if releaseFonts != nil {
+				releaseFonts()
+			}
+			releaseSub()
+		})
+	}, nil
 }
 
 func resolveTranscodeSpec(spec *TranscodeSpec, profileHash string) *TranscodeSpec {

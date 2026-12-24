@@ -945,27 +945,20 @@ func (r *PGRepository) QuerySeriesEpisodes(
 	libArg := addArg(series.LibraryID)
 	seriesArg := addArg(seriesID)
 
-	conds := []string{
-		fmt.Sprintf("ci.library_id = %s", libArg),
-		"ci.deleted_at IS NULL",
-		"ci.kind = 'episode'",
-		fmt.Sprintf("(co.series_id = %s OR co.parent_id = %s)", seriesArg, seriesArg),
-	}
+	var ratingArg, blockedTagsArg string
 	if access.MaxParentalRating != nil {
-		p := addArg(*access.MaxParentalRating)
-		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
-		conds = append(conds, fmt.Sprintf(
-			"NOT EXISTS (SELECT 1 FROM catalog_items sp WHERE sp.id = co.parent_id AND sp.kind = 'season' AND (sp.deleted_at IS NOT NULL OR (sp.parental_rating IS NOT NULL AND sp.parental_rating > %s)))",
-			p,
-		))
+		ratingArg = addArg(*access.MaxParentalRating)
 	}
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
-		p := addArg(blockedTags)
-		conds = append(conds, blockedTagsNotMatchSQL("ci.tags", p))
-		conds = append(conds, fmt.Sprintf(
-			"NOT EXISTS (SELECT 1 FROM catalog_items sp WHERE sp.id = co.parent_id AND sp.kind = 'season' AND (sp.deleted_at IS NOT NULL OR NOT %s))",
-			blockedTagsNotMatchSQL("sp.tags", p),
-		))
+		blockedTagsArg = addArg(blockedTags)
+	}
+
+	conds := []string{
+		fmt.Sprintf("ci.library_id = %s", libArg),
+		itemVisiblePredicatesSQL("ci", ratingArg, blockedTagsArg),
+		"ci.kind = 'episode'",
+		fmt.Sprintf("(co.series_id = %s OR co.parent_id = %s)", seriesArg, seriesArg),
+		seasonParentVisibleSQL("sp", ratingArg, blockedTagsArg),
 	}
 
 	selectSQL := fmt.Sprintf(`
@@ -974,6 +967,7 @@ func (r *PGRepository) QuerySeriesEpisodes(
 			FROM catalog_items ci
 			JOIN libraries l ON l.id = ci.library_id
 			JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+			LEFT JOIN catalog_items sp ON sp.id = co.parent_id AND sp.kind = 'season'
 			WHERE %s
 		),
 		%s

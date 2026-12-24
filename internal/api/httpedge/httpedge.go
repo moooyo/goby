@@ -190,6 +190,6 @@ func writeMappedError(w http.ResponseWriter, mapper ErrorMapper, err error) int 
 			return status
 		}
 	}
-	WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+	WriteError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 	return http.StatusInternalServerError
 }

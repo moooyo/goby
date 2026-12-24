@@ -28,7 +28,7 @@ pub use overlay::{
 pub use pool::OutputSurfacePool;
 pub use probe::warmup_passes;
 pub use tex_pool::{
-    PlTexPool, VaapiTexKey, CUDA_VK_FRAMES_CACHE_CAP, VAAPI_TEX_CACHE_CAP,
+    FramesPoolKey, PlTexPool, VaapiTexKey, CUDA_VK_FRAMES_CACHE_CAP, VAAPI_TEX_CACHE_CAP,
 };
 
 #[cfg(test)]

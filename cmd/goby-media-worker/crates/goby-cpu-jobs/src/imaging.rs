@@ -277,8 +277,14 @@ fn try_direct_decode_bytes(
             "failed to alloc image decoder context",
         ));
     };
+    let pixel_limit = if max_pixels <= 0 {
+        DEFAULT_MAX_PIXELS
+    } else {
+        max_pixels
+    };
     unsafe {
         (*vdec_ctx.as_mut_ptr()).thread_count = 1;
+        (*vdec_ctx.as_mut_ptr()).max_pixels = pixel_limit;
     }
     if unsafe { ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) } < 0 {
         return Ok(None);
@@ -494,8 +500,14 @@ fn decode_via_avformat(
             format!("parameters_to_context failed: {}", av_err_string(par_err)),
         ));
     }
+    let pixel_limit = if max_pixels <= 0 {
+        DEFAULT_MAX_PIXELS
+    } else {
+        max_pixels
+    };
     unsafe {
         (*vdec_ctx.as_mut_ptr()).thread_count = 1;
+        (*vdec_ctx.as_mut_ptr()).max_pixels = pixel_limit;
     }
 
     let dec_open_err = unsafe { ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) };

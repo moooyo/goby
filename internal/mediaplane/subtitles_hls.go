@@ -69,7 +69,7 @@ func canServeHLSTextSubtitle(asset AssetMeta, sub SubtitleMeta) bool {
 	return !sub.IsExternal && isMKVContainer(asset.Container, asset.RelPath)
 }
 
-func buildMasterSubtitleRenditions(r *http.Request, asset AssetMeta, burnSubtitleIdx int) []hls.SubtitleRendition {
+func (s *Service) buildMasterSubtitleRenditions(r *http.Request, asset AssetMeta, burnSubtitleIdx int) []hls.SubtitleRendition {
 	if burnSubtitleIdx >= 0 || len(asset.Subtitles) == 0 {
 		return nil
 	}
@@ -97,7 +97,7 @@ func buildMasterSubtitleRenditions(r *http.Request, asset AssetMeta, burnSubtitl
 			Default:    sub.IsDefault,
 			AutoSelect: sub.IsDefault || sub.IsForced,
 			Forced:     sub.IsForced,
-			URI:        resolveAssetSubpathURI(r, asset.AssetID, fmt.Sprintf("sub/%d/main.m3u8", sub.Index)),
+			URI:        s.resolveAssetSubpathURI(r, asset.AssetID, fmt.Sprintf("sub/%d/main.m3u8", sub.Index)),
 		})
 	}
 	return out
@@ -105,18 +105,21 @@ func buildMasterSubtitleRenditions(r *http.Request, asset AssetMeta, burnSubtitl
 
 // resolveAssetSubpathURI constructs a clean absolute path under
 // /media/v1/assets/{assetID}/{subpath}, preserving any reverse-proxy subpath or
-// X-Forwarded-Prefix from r so sibling/shared renditions stay within the
-// signed ticket's AllowedPrefix.
-func resolveAssetSubpathURI(r *http.Request, assetID int64, subpath string) string {
+// trusted X-Forwarded-Prefix from r so sibling/shared renditions stay within
+// the signed ticket's AllowedPrefix.
+func (s *Service) resolveAssetSubpathURI(r *http.Request, assetID int64, subpath string) string {
+	return resolveAssetSubpathURIWithPrefix(r, s.forwardedPrefix(r), assetID, subpath)
+}
+
+func resolveAssetSubpathURIWithPrefix(r *http.Request, fwdPrefix string, assetID int64, subpath string) string {
 	subpath = strings.TrimPrefix(subpath, "/")
 	assetNeedle := fmt.Sprintf("/assets/%d/", assetID)
 	if r != nil && r.URL != nil && r.URL.Path != "" {
 		p := path.Clean(r.URL.Path)
 		if idx := strings.LastIndex(p, assetNeedle); idx >= 0 {
 			base := p[:idx+len(assetNeedle)]
-			if fwd := sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix")); fwd != "" &&
-				base != fwd && !strings.HasPrefix(base, fwd+"/") {
-				base = fwd + base
+			if fwdPrefix != "" && base != fwdPrefix && !strings.HasPrefix(base, fwdPrefix+"/") {
+				base = fwdPrefix + base
 			}
 			candidate := path.Clean(base + subpath)
 			if hls.ValidManifestURI(candidate) {
@@ -125,12 +128,10 @@ func resolveAssetSubpathURI(r *http.Request, assetID int64, subpath string) stri
 		}
 	}
 	fallback := fmt.Sprintf("/media/v1/assets/%d/%s", assetID, subpath)
-	if r != nil {
-		if fwd := sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix")); fwd != "" {
-			candidate := path.Clean(fwd + fallback)
-			if hls.ValidManifestURI(candidate) {
-				return candidate
-			}
+	if fwdPrefix != "" {
+		candidate := path.Clean(fwdPrefix + fallback)
+		if hls.ValidManifestURI(candidate) {
+			return candidate
 		}
 	}
 	return fallback

@@ -413,3 +413,105 @@ test('QueryCache enforces bounded LRU eviction on unsubscribed entries while pre
   unsubK1();
   assert.ok(cache.size <= 3);
 });
+
+test('QueryCache.clear resets subscribed entries in place without orphaning mounted subscribers and deletes unsubscribed entries', async () => {
+  const cache = new QueryCache({ defaultStaleTimeMs: 60_000 });
+  cache.setQueryData('mounted-key', { count: 1 });
+  cache.setQueryData('unmounted-key', { count: 2 });
+
+  const inflight = deferred<{ count: number }>();
+  let aborted = false;
+  const pending = cache.fetch(
+    'mounted-key',
+    (sig) => {
+      sig.addEventListener('abort', () => {
+        aborted = true;
+      });
+      return inflight.promise;
+    },
+    { force: true },
+  );
+
+  const notifications: Array<{ hasData: boolean; data: unknown; isFetching: boolean }> = [];
+  const unsub = cache.subscribe('mounted-key', () => {
+    const snap = cache.getSnapshot('mounted-key');
+    notifications.push({ hasData: snap.hasData, data: snap.data, isFetching: snap.isFetching });
+  });
+
+  cache.clear();
+
+  // Unsubscribed entry was deleted, subscribed entry stayed in place with reset state.
+  assert.equal(cache.size, 1);
+  assert.equal(cache.getQueryData('unmounted-key'), undefined);
+  assert.equal(cache.getQueryData('mounted-key'), undefined);
+  assert.equal(aborted, true);
+
+  const clearedSnap = cache.getSnapshot('mounted-key');
+  assert.equal(clearedSnap.hasData, false);
+  assert.equal(clearedSnap.data, undefined);
+  assert.equal(clearedSnap.error, null);
+  assert.equal(clearedSnap.updatedAt, 0);
+  assert.equal(clearedSnap.isFetching, false);
+  assert.equal(notifications.length, 1);
+  assert.deepEqual(notifications[0], { hasData: false, data: undefined, isFetching: false });
+
+  // Late settlement of pre-clear in-flight fetch must be ignored.
+  inflight.resolve({ count: 999 });
+  await pending;
+  assert.equal(cache.getQueryData('mounted-key'), undefined);
+
+  // Subsequent setQueryData and fetch MUST still notify the originally mounted subscriber!
+  cache.setQueryData('mounted-key', { count: 3 });
+  assert.equal(notifications.length, 2);
+  assert.deepEqual(notifications[1], { hasData: true, data: { count: 3 }, isFetching: false });
+
+  const refetched = await cache.fetch(
+    'mounted-key',
+    () => Promise.resolve({ count: 4 }),
+    { force: true },
+  );
+  assert.deepEqual(refetched, { count: 4 });
+  assert.deepEqual(notifications[notifications.length - 1], {
+    hasData: true,
+    data: { count: 4 },
+    isFetching: false,
+  });
+
+  unsub();
+});
+
+test('QueryCache.setQueryData aborts in-flight fetch and prevents stale resolution or rejection from clobbering optimistic data', async () => {
+  const cache = new QueryCache({ defaultStaleTimeMs: 60_000 });
+  const staleGet = deferred<{ favorite: boolean }>();
+  let getAborted = false;
+
+  const pGet = cache.fetch(['item', 42], (sig) => {
+    sig.addEventListener('abort', () => {
+      getAborted = true;
+    });
+    return staleGet.promise;
+  });
+
+  assert.equal(cache.getSnapshot(['item', 42]).isFetching, true);
+
+  // Optimistic mutation writes newer data while GET is still in flight.
+  cache.setQueryData(['item', 42], { favorite: true });
+  assert.equal(getAborted, true);
+  assert.equal(cache.getSnapshot(['item', 42]).isFetching, false);
+  assert.deepEqual(cache.getQueryData(['item', 42]), { favorite: true });
+
+  // Late resolution of the pre-mutation GET must NOT clobber the optimistic update.
+  staleGet.resolve({ favorite: false });
+  await pGet;
+  assert.deepEqual(cache.getQueryData(['item', 42]), { favorite: true });
+  assert.equal(cache.getSnapshot(['item', 42]).error, null);
+
+  // Also verify late rejection of an aborted in-flight GET does not pollute error state.
+  const failingGet = deferred<{ favorite: boolean }>();
+  const pFail = cache.fetch(['item', 43], () => failingGet.promise);
+  cache.setQueryData(['item', 43], { favorite: true });
+  failingGet.reject(new Error('network reset'));
+  await assert.rejects(pFail, /network reset/);
+  assert.deepEqual(cache.getQueryData(['item', 43]), { favorite: true });
+  assert.equal(cache.getSnapshot(['item', 43]).error, null);
+});

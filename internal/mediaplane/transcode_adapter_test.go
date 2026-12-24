@@ -11,6 +11,7 @@ import (
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -576,5 +577,83 @@ func TestTranscodeAdapterBuildSegmentRequestPOSIXPrefersLocalFDOverRemoteRangeUR
 				t.Fatalf("non-POSIX AudioSpec.Input = %q, want empty", segReq.AudioSpec.Input)
 			}
 		})
+	}
+}
+
+func TestTranscodeAdapterBurnSubtitleFailureDoesNotPoisonSegcache(t *testing.T) {
+	ctx := context.Background()
+	cache, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer cache.Close()
+
+	runnerCalls := 0
+	runner := &recordingAdapterBatchRunner{
+		batchSize: 1,
+		onRun: func(_ compute.SegmentRequest) {
+			runnerCalls++
+		},
+	}
+	sched, err := compute.NewScheduler(runner, cache, compute.SchedulerConfig{
+		MaxPoolSlots:  1,
+		BatchSegments: 1,
+		IdleTimeout:   -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{
+		Scheduler:    sched,
+		DerivedBlobs: blob.NewMemoryStore(), // empty store: subtitle blob is missing!
+		BurnSubDir:   t.TempDir(),
+	})
+
+	missingBlobKey := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	req := TranscodeRequest{
+		Mode:        TranscodeModeWindowCMAF,
+		Track:       "video",
+		ProfileHash: "1080p-burn-s2",
+		GridMS:      4000,
+		Asset: AssetMeta{
+			AssetID:       777,
+			MediaRevision: 1,
+			DurationMS:    60_000,
+			Subtitles: []SubtitleMeta{
+				{Index: 2, Codec: "ass", BlobKey: missingBlobKey},
+			},
+		},
+		Claims: ticket.Claims{PlaybackID: 1, IntentRevision: 1},
+		Spec: &TranscodeSpec{
+			VideoCodec:       "h264",
+			TargetWidth:      1920,
+			TargetHeight:     1080,
+			VideoBitrateBPS:  4_000_000,
+			SelectedAudioIdx: -1,
+			BurnSubtitleIdx:  2,
+		},
+	}
+
+	if _, err := adapter.BuildSegmentRequest(ctx, req); err == nil {
+		t.Fatal("BuildSegmentRequest succeeded despite missing burn subtitle blob; would poison segcache with clean video")
+	}
+	if _, err := adapter.EnsureSegment(ctx, req); err == nil {
+		t.Fatal("EnsureSegment succeeded despite missing burn subtitle blob")
+	}
+	if runnerCalls != 0 {
+		t.Fatalf("transcode runner invoked %d times on burn-subtitle failure, want 0", runnerCalls)
+	}
+	segKey := segcache.SegmentKey{
+		Timeline:      segcache.Timeline{GridMS: 4000},
+		AssetID:       777,
+		MediaRevision: 1,
+		ProfileHash:   "1080p-burn-s2",
+		Track:         "video",
+		Index:         0,
+	}
+	if cache.Resident(segKey) {
+		t.Fatal("segcache was poisoned with clean video under burn-in ProfileHash")
 	}
 }

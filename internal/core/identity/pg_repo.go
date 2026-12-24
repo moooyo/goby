@@ -579,10 +579,17 @@ func (r *PGRepository) CountActiveSessions(ctx context.Context, userID int64, no
 }
 
 func (r *PGRepository) TouchSession(ctx context.Context, sessionID int64, seenAt time.Time) error {
-	if r == nil || r.pool == nil {
+	if r == nil {
 		return errors.New("identity: nil pg pool")
 	}
-	tag, err := r.pool.Exec(ctx, `
+	pool := r.maintenance
+	if pool == nil {
+		pool = r.pool
+	}
+	if pool == nil {
+		return errors.New("identity: nil pg pool")
+	}
+	tag, err := pool.Exec(ctx, `
 		UPDATE auth_sessions
 		SET last_seen_at = GREATEST(last_seen_at, $2)
 		WHERE id = $1`,

@@ -203,6 +203,13 @@ export class QueryCache {
     if (existing) {
       this.touchEntry(serialized, entry as InternalEntry);
     }
+    // Invalidate any pre-mutation in-flight fetch so it cannot clobber optimistic data.
+    entry.inFlightSeq += 1;
+    if (entry.inFlightController) {
+      entry.inFlightController.abort();
+      entry.inFlightController = null;
+    }
+    entry.inFlight = null;
     entry.data = next as T;
     entry.hasData = true;
     entry.error = null;
@@ -356,13 +363,24 @@ export class QueryCache {
   }
 
   clear(): void {
-    const previousEntries = Array.from(this.entries.values());
-    this.entries.clear();
-    for (const entry of previousEntries) {
+    const entriesToNotify: InternalEntry[] = [];
+    for (const [key, entry] of this.entries) {
       entry.inFlightSeq += 1;
       entry.inFlightController?.abort();
       entry.inFlight = null;
       entry.inFlightController = null;
+      entry.data = undefined;
+      entry.hasData = false;
+      entry.error = null;
+      entry.updatedAt = 0;
+      if (entry.listeners.size > 0) {
+        entry.invalidationVersion += 1;
+        entriesToNotify.push(entry);
+      } else {
+        this.entries.delete(key);
+      }
+    }
+    for (const entry of entriesToNotify) {
       this.commitAndNotify(entry);
     }
   }

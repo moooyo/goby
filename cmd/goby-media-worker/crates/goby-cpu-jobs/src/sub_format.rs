@@ -75,35 +75,46 @@ pub fn format_ass_timestamp(ms: i64) -> String {
     format!("{}:{:02}:{:02}.{:02}", hours, mins, secs, cs)
 }
 
-/// Formats one ASS/SSA packet into a complete `Dialogue:` line ending with `\n`.
-/// If the packet already begins with `Dialogue:` or `Comment:`, it is passed through.
-/// Otherwise Matroska-style `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`
-/// packets are converted into standard ASS `Dialogue: Layer,Start,End,Style,...`.
-pub fn format_ass_dialogue_line(packet_text: &str, start_ms: i64, end_ms: i64) -> String {
+/// Formats one subtitle packet into a complete ASS `Dialogue:` line ending with `\n`.
+/// When `src_is_ass` is `true`, packets already beginning with `Dialogue:` or `Comment:`
+/// are passed through, and Matroska-style `ReadOrder,Layer,Style,...` packets are
+/// converted into standard ASS `Dialogue: Layer,Start,End,Style,...`.
+/// When `src_is_ass` is `false` (SRT/WebVTT/MOV_TEXT/plain text), commas and leading
+/// prefixes are treated literally as dialogue text.
+pub fn format_ass_dialogue_line(
+    packet_text: &str,
+    start_ms: i64,
+    end_ms: i64,
+    src_is_ass: bool,
+) -> String {
     let trimmed = packet_text.trim_matches(|c| c == '\r' || c == '\n');
-    let lower_prefix = trimmed.get(..9).unwrap_or("");
-    if lower_prefix.eq_ignore_ascii_case("dialogue:")
-        || trimmed
-            .get(..8)
-            .map(|p| p.eq_ignore_ascii_case("comment:"))
-            .unwrap_or(false)
-    {
-        return format!("{}\n", trimmed);
+    if src_is_ass {
+        let lower_prefix = trimmed.get(..9).unwrap_or("");
+        if lower_prefix.eq_ignore_ascii_case("dialogue:")
+            || trimmed
+                .get(..8)
+                .map(|p| p.eq_ignore_ascii_case("comment:"))
+                .unwrap_or(false)
+        {
+            return format!("{}\n", trimmed);
+        }
     }
 
     let start = format_ass_timestamp(start_ms);
     let end = format_ass_timestamp(end_ms);
 
     // Matroska ASS packet layout: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
-    if let Some((_read_order, after_order)) = trimmed.split_once(',') {
-        if let Some((layer, rest)) = after_order.split_once(',') {
-            return format!(
-                "Dialogue: {},{},{},{}\n",
-                layer.trim(),
-                start,
-                end,
-                rest
-            );
+    if src_is_ass {
+        if let Some((_read_order, after_order)) = trimmed.split_once(',') {
+            if let Some((layer, rest)) = after_order.split_once(',') {
+                return format!(
+                    "Dialogue: {},{},{},{}\n",
+                    layer.trim(),
+                    start,
+                    end,
+                    rest
+                );
+            }
         }
     }
 
@@ -250,8 +261,17 @@ mod tests {
     #[test]
     fn ass_dialogue_fallback_escapes_multiline_text() {
         assert_eq!(
-            format_ass_dialogue_line("Line A\r\nLine B", 1000, 2500),
+            format_ass_dialogue_line("Line A\r\nLine B", 1000, 2500, false),
             "Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,Line A\\NLine B\n"
+        );
+        // Non-ASS (SRT/VTT) text containing commas must NEVER be split as Matroska ReadOrder,Layer,...
+        assert_eq!(
+            format_ass_dialogue_line("Well, hello, world!", 1000, 2000, false),
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Well, hello, world!\n"
+        );
+        assert_eq!(
+            format_ass_dialogue_line("Dialogue: quoted text", 1000, 2000, false),
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Dialogue: quoted text\n"
         );
     }
 }

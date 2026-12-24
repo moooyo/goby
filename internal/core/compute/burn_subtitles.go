@@ -20,13 +20,67 @@ import (
 )
 
 const (
-	defaultBurnSubMaxBytes     int64 = 16 << 20 // 16 MiB cap so 64 MiB OCI tmpfs cannot be exhausted
+	defaultBurnSubMaxBytes     int64 = 16 << 20 // 16 MiB cap per subtitle file
 	defaultBurnSubMaxFiles           = 64
-	defaultBurnSubFontMaxBytes int64 = 32 << 20
+	defaultBurnSubFontMaxBytes int64 = 128 << 20 // 128 MiB cap so CJK TTC font packs do not thrash
 	staleBurnSubTmpAge               = 5 * time.Minute
 )
 
-var globalBurnSubMu sync.Mutex
+var (
+	globalBurnSubMu   sync.Mutex
+	globalBurnSubPins = make(map[string]int)
+)
+
+func pinBurnSubPathLocked(p string) {
+	if p == "" {
+		return
+	}
+	globalBurnSubPins[filepath.Clean(p)]++
+}
+
+func unpinBurnSubPath(p string) {
+	if p == "" {
+		return
+	}
+	clean := filepath.Clean(p)
+	globalBurnSubMu.Lock()
+	if n := globalBurnSubPins[clean] - 1; n <= 0 {
+		delete(globalBurnSubPins, clean)
+	} else {
+		globalBurnSubPins[clean] = n
+	}
+	globalBurnSubMu.Unlock()
+}
+
+func isBurnSubPathPinnedLocked(p string) bool {
+	return globalBurnSubPins[filepath.Clean(p)] > 0
+}
+
+func makeBurnPathReleaser(paths ...string) func() {
+	var clean []string
+	for _, p := range paths {
+		if p != "" {
+			clean = append(clean, filepath.Clean(p))
+		}
+	}
+	if len(clean) == 0 {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			globalBurnSubMu.Lock()
+			for _, p := range clean {
+				if n := globalBurnSubPins[p] - 1; n <= 0 {
+					delete(globalBurnSubPins, p)
+				} else {
+					globalBurnSubPins[p] = n
+				}
+			}
+			globalBurnSubMu.Unlock()
+		})
+	}
+}
 
 // FontMaterializer supplies shared server-side font files (e.g. GOBY_FONT_DIR)
 // matched against ASS subtitle font references during burn-in materialization.
@@ -121,10 +175,80 @@ func (c *BurnSubtitleCache) HasSharedFonts() bool {
 	return c != nil && c.sharedFonts != nil && c.sharedFonts.Count() > 0
 }
 
+// Pin increments the active-worker refcount for each non-empty path (subtitle
+// file or font directory) so concurrent cache evictions never delete files in
+// use by a running transcode worker. Returns a once-guarded release callback.
+func (c *BurnSubtitleCache) Pin(paths ...string) func() {
+	var clean []string
+	for _, p := range paths {
+		if p != "" {
+			clean = append(clean, filepath.Clean(p))
+		}
+	}
+	if len(clean) == 0 {
+		return func() {}
+	}
+	globalBurnSubMu.Lock()
+	for _, p := range clean {
+		globalBurnSubPins[p]++
+	}
+	globalBurnSubMu.Unlock()
+	return makeBurnPathReleaser(clean...)
+}
+
+// PinIfPresent atomically checks that every non-empty path in paths still exists
+// on disk and pins them all under globalBurnSubMu, returning (release, true).
+// If any path was already evicted, it pins nothing and returns (nil, false).
+func (c *BurnSubtitleCache) PinIfPresent(paths ...string) (func(), bool) {
+	var clean []string
+	for _, p := range paths {
+		if p != "" {
+			clean = append(clean, filepath.Clean(p))
+		}
+	}
+	if len(clean) == 0 {
+		return func() {}, true
+	}
+	globalBurnSubMu.Lock()
+	for _, p := range clean {
+		if _, err := os.Stat(p); err != nil {
+			globalBurnSubMu.Unlock()
+			return nil, false
+		}
+	}
+	for _, p := range clean {
+		globalBurnSubPins[p]++
+	}
+	globalBurnSubMu.Unlock()
+	return makeBurnPathReleaser(clean...), true
+}
+
+func (c *BurnSubtitleCache) evictionBudgetBytes() int64 {
+	if c != nil && c.maxBytes > 0 {
+		return c.maxBytes
+	}
+	return defaultBurnSubFontMaxBytes
+}
+
+// AcquireSubtitle materializes a content-addressed text subtitle blob and
+// atomically pins the resulting file against eviction until the returned
+// release callback is invoked.
+func (c *BurnSubtitleCache) AcquireSubtitle(ctx context.Context, subs []BurnSubtitleInput, subIdx int) (string, func(), error) {
+	p, err := c.materializeSubtitle(ctx, subs, subIdx, true)
+	if err != nil || p == "" {
+		return "", func() {}, err
+	}
+	return p, makeBurnPathReleaser(p), nil
+}
+
 // MaterializeSubtitle writes a content-addressed text subtitle blob into a
 // deterministic temp cache path under os.TempDir() (writable tmpfs even on
 // read-only OCI containers).
 func (c *BurnSubtitleCache) MaterializeSubtitle(ctx context.Context, subs []BurnSubtitleInput, subIdx int) (string, error) {
+	return c.materializeSubtitle(ctx, subs, subIdx, false)
+}
+
+func (c *BurnSubtitleCache) materializeSubtitle(ctx context.Context, subs []BurnSubtitleInput, subIdx int, pin bool) (string, error) {
 	if c == nil || (c.derivedBlobs == nil && c.customBlobs == nil) || subIdx < 0 {
 		return "", nil
 	}
@@ -165,6 +289,7 @@ func (c *BurnSubtitleCache) MaterializeSubtitle(ctx context.Context, subs []Burn
 	if maxFiles <= 0 {
 		maxFiles = defaultBurnSubMaxFiles
 	}
+	evictBytes := c.evictionBudgetBytes()
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -178,6 +303,9 @@ func (c *BurnSubtitleCache) MaterializeSubtitle(ctx context.Context, subs []Burn
 			touchNow = c.now()
 		}
 		_ = os.Chtimes(dst, touchNow, touchNow)
+		if pin {
+			pinBurnSubPathLocked(dst)
+		}
 		globalBurnSubMu.Unlock()
 		return dst, nil
 	}
@@ -246,6 +374,9 @@ func (c *BurnSubtitleCache) MaterializeSubtitle(ctx context.Context, subs []Burn
 	if err := os.Rename(tmpName, dst); err != nil {
 		_ = os.Remove(tmpName)
 		if _, statErr := os.Stat(dst); statErr == nil {
+			if pin {
+				pinBurnSubPathLocked(dst)
+			}
 			return dst, nil
 		}
 		return "", err
@@ -255,8 +386,28 @@ func (c *BurnSubtitleCache) MaterializeSubtitle(ctx context.Context, subs []Burn
 		touchNow = c.now()
 	}
 	_ = os.Chtimes(dst, touchNow, touchNow)
-	evictBurnSubCacheLocked(dir, dst, "", maxBytes, maxFiles, touchNow)
+	if pin {
+		pinBurnSubPathLocked(dst)
+	}
+	evictBurnSubCacheLocked(dir, dst, "", evictBytes, maxFiles, touchNow)
 	return dst, nil
+}
+
+// AcquireFonts materializes embedded and matched shared fonts and atomically
+// pins the resulting per-asset font directory against eviction until the
+// returned release callback is invoked.
+func (c *BurnSubtitleCache) AcquireFonts(
+	ctx context.Context,
+	assetID int64,
+	mediaRev int32,
+	attachments []BurnAttachmentInput,
+	burnSubPath string,
+) (string, func(), error) {
+	dir, err := c.materializeFonts(ctx, assetID, mediaRev, attachments, burnSubPath, true)
+	if err != nil || dir == "" {
+		return "", func() {}, err
+	}
+	return dir, makeBurnPathReleaser(dir), nil
 }
 
 // MaterializeFonts writes embedded font attachments (e.g. MKV ASS fonts) and
@@ -271,6 +422,17 @@ func (c *BurnSubtitleCache) MaterializeFonts(
 	mediaRev int32,
 	attachments []BurnAttachmentInput,
 	burnSubPath string,
+) (string, error) {
+	return c.materializeFonts(ctx, assetID, mediaRev, attachments, burnSubPath, false)
+}
+
+func (c *BurnSubtitleCache) materializeFonts(
+	ctx context.Context,
+	assetID int64,
+	mediaRev int32,
+	attachments []BurnAttachmentInput,
+	burnSubPath string,
+	pin bool,
 ) (string, error) {
 	if c == nil {
 		return "", nil
@@ -310,14 +472,11 @@ func (c *BurnSubtitleCache) MaterializeFonts(
 	if err := os.MkdirAll(baseDir, 0o700); err != nil {
 		return "", err
 	}
-	maxBytes := c.maxBytes
-	if maxBytes <= 0 {
-		maxBytes = defaultBurnSubMaxBytes
-	}
 	maxFiles := c.maxFiles
 	if maxFiles <= 0 {
 		maxFiles = defaultBurnSubMaxFiles
 	}
+	evictBytes := c.evictionBudgetBytes()
 	maxFontBytes := defaultBurnSubFontMaxBytes
 	if c.maxBytes > maxFontBytes {
 		maxFontBytes = c.maxBytes
@@ -347,6 +506,9 @@ func (c *BurnSubtitleCache) MaterializeFonts(
 	if len(missingFonts) == 0 && len(sharedRefFonts) == 0 && existingCount > 0 {
 		touchNow := nowFn()
 		_ = os.Chtimes(fontsDir, touchNow, touchNow)
+		if pin {
+			pinBurnSubPathLocked(fontsDir)
+		}
 		globalBurnSubMu.Unlock()
 		return fontsDir, nil
 	}
@@ -456,7 +618,10 @@ func (c *BurnSubtitleCache) MaterializeFonts(
 	}
 	touchNow := nowFn()
 	_ = os.Chtimes(fontsDir, touchNow, touchNow)
-	evictBurnSubCacheLocked(baseDir, fontsDir, burnSubPath, maxBytes, maxFiles, touchNow)
+	if pin {
+		pinBurnSubPathLocked(fontsDir)
+	}
+	evictBurnSubCacheLocked(baseDir, fontsDir, burnSubPath, evictBytes, maxFiles, touchNow)
 	return fontsDir, nil
 }
 
@@ -619,7 +784,7 @@ func evictBurnSubCacheLocked(dir, keepPath, keepPath2 string, maxBytes int64, ma
 		if totalBytes <= maxBytes && remaining <= maxFiles {
 			break
 		}
-		if item.path == keepPath || (keepPath2 != "" && item.path == keepPath2) {
+		if item.path == keepPath || (keepPath2 != "" && item.path == keepPath2) || isBurnSubPathPinnedLocked(item.path) {
 			continue
 		}
 		var rmErr error

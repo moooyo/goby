@@ -29,6 +29,7 @@ const (
 	maxRustSubtitleStreamBytes = 32 << 20  // 32 MiB per extracted subtitle stream (supports full Blu-ray PGS)
 	maxRustManifestBytes       = 4 << 20   // 4 MiB cap per precomputed subtitle manifest JSON
 	maxRustSubExtractTotal     = 128 << 20 // 128 MiB total across all records in one job
+	maxRustBufferedOutputBytes = 64 << 20  // 64 MiB cap for buffered resize_image / subset_font outputs
 
 	DefaultRustBIFIntervalMS int64 = 10_000
 	DefaultRustBIFWidth            = 320
@@ -568,6 +569,17 @@ func ResizeImageFile(
 	return resizeImageWithInput(ctx, pool, inFile, nil, width, height, quality, format)
 }
 
+func readBoundedWorkerOutput(dst *bytes.Buffer, r io.Reader, limit int64, kind string) error {
+	n, err := io.Copy(dst, io.LimitReader(r, limit+1))
+	if err != nil {
+		return err
+	}
+	if n > limit {
+		return fmt.Errorf("rust_media_jobs: %s output exceeds %d bytes", kind, limit)
+	}
+	return nil
+}
+
 func resizeImageWithInput(
 	ctx context.Context,
 	pool *gpupool.Pool,
@@ -587,8 +599,7 @@ func resizeImageWithInput(
 		Quality:      quality,
 		OutputFormat: format,
 	}, inFile, input, true, func(r io.Reader) (bool, error) {
-		_, cerr := io.Copy(&out, r)
-		return false, cerr
+		return false, readBoundedWorkerOutput(&out, r, maxRustBufferedOutputBytes, "resize_image")
 	})
 	if err != nil {
 		return nil, "", err
@@ -651,8 +662,7 @@ func subsetFontWithInput(
 		Codepoints:   codepoints,
 		OutputFormat: outputFormat,
 	}, inFile, input, true, func(r io.Reader) (bool, error) {
-		_, cerr := io.Copy(&out, r)
-		return false, cerr
+		return false, readBoundedWorkerOutput(&out, r, maxRustBufferedOutputBytes, "subset_font")
 	})
 	if err != nil {
 		return nil, "", err

@@ -121,6 +121,7 @@ pub fn looks_like_ebml(head: &[u8]) -> bool {
 
 #[derive(Debug)]
 pub enum MkvError {
+    Eof,
     Unsupported(&'static str),
     Invalid(&'static str),
     Io(std::io::Error),
@@ -228,12 +229,24 @@ impl MkvTrack {
                 return dur as u32;
             }
         }
-        match self.cmaf_codec {
-            Some(Codec::Aac) => 1024,
-            Some(Codec::Opus) => 960,
-            Some(Codec::Ac3) | Some(Codec::Eac3) => 1536,
-            _ => 0,
+        if self.cmaf_codec == Some(Codec::Opus) {
+            return rescale_audio_samples_to_ts(960, 48_000, ts as u64);
         }
+        let samples: u32 = match self.cmaf_codec {
+            Some(Codec::Aac) => 1024,
+            Some(Codec::Ac3) | Some(Codec::Eac3) => 1536,
+            Some(Codec::Flac) => flac_streaminfo_blocksize(&self.raw_audio_config).unwrap_or(4096),
+            _ => match self.raw_audio_codec_id {
+                GBRA_CODEC_TRUEHD | GBRA_CODEC_MLP => truehd_samples_for_rate(self.sample_rate),
+                GBRA_CODEC_DTS => 512,
+                GBRA_CODEC_FLAC => {
+                    flac_streaminfo_blocksize(&self.raw_audio_config).unwrap_or(4096)
+                }
+                GBRA_CODEC_AC3 | GBRA_CODEC_EAC3 => 1536,
+                _ => 0,
+            },
+        };
+        rescale_audio_samples_to_ts(samples, self.sample_rate, ts as u64)
     }
 
     pub fn to_track_config(
@@ -867,6 +880,7 @@ impl ParsedMkv {
         match scan_res {
             Ok(()) => {}
             Err(FastRemuxError::Canceled) => return Err(FastRemuxError::Canceled),
+            Err(FastRemuxError::Job(j)) => return Err(FastRemuxError::Job(j)),
             Err(_) => return Err(FastRemuxError::Fallback),
         }
 
@@ -1137,6 +1151,18 @@ impl ParsedMkv {
             0
         };
 
+        let map_io_err = |e: io::Error| -> FastRemuxError {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                FastRemuxError::Fallback
+            } else {
+                FastRemuxError::Job(JobResult::error(
+                    "read_failed",
+                    false,
+                    format!("MKV read error: {}", e),
+                ))
+            }
+        };
+
         let mut iter_count = 0usize;
         while reader.pos() < self.segment_end {
             iter_count += 1;
@@ -1146,7 +1172,9 @@ impl ParsedMkv {
 
             let (id, size_opt) = match read_elem_hdr(&mut reader) {
                 Ok(v) => v,
-                Err(_) => break,
+                Err(MkvError::Eof) => break,
+                Err(MkvError::Io(e)) => return Err(map_io_err(e)),
+                Err(_) => return Err(FastRemuxError::Fallback),
             };
 
             if id != ID_CLUSTER {
@@ -1170,7 +1198,9 @@ impl ParsedMkv {
                 let child_start = reader.pos();
                 let (cid, csize_opt) = match read_elem_hdr(&mut reader) {
                     Ok(v) => v,
-                    Err(_) => return Ok(()),
+                    Err(MkvError::Eof) => return Ok(()),
+                    Err(MkvError::Io(e)) => return Err(map_io_err(e)),
+                    Err(_) => return Err(FastRemuxError::Fallback),
                 };
 
                 // Unknown-size Cluster terminates upon encountering the next top-level element.
@@ -1188,7 +1218,7 @@ impl ParsedMkv {
                     ID_CLUSTER_TIMECODE if csz <= 8 => {
                         reader
                             .read_exact_into(csz as usize, &mut block_buf)
-                            .map_err(|_| FastRemuxError::Fallback)?;
+                            .map_err(map_io_err)?;
                         cluster_tc = parse_ebml_uint(&block_buf).min(i64::MAX as u64) as i64;
                     }
                     ID_SIMPLE_BLOCK => {
@@ -1198,7 +1228,7 @@ impl ParsedMkv {
                         }
                         // Peek TrackNumber VINT before reading the full payload so non-target
                         // tracks (e.g. 4K video blocks during audio remux) are skipped at zero copy!
-                        let peek = reader.peek(12).map_err(|_| FastRemuxError::Fallback)?;
+                        let peek = reader.peek(12).map_err(map_io_err)?;
                         let Some((tn, _)) = read_vint_uint(peek) else {
                             reader.seek_to(child_end);
                             continue;
@@ -1209,8 +1239,9 @@ impl ParsedMkv {
                         }
                         reader
                             .read_exact_into(csz as usize, &mut block_buf)
-                            .map_err(|_| FastRemuxError::Fallback)?;
+                            .map_err(map_io_err)?;
                         let ctrl = self.emit_block(
+                            track,
                             &block_buf,
                             true,
                             None,
@@ -1237,18 +1268,19 @@ impl ParsedMkv {
                         // audio remux) are skipped at zero copy!
                         let group_start = reader.pos();
                         let tn = peek_block_group_track_number(&mut reader, group_start, child_end)
-                            .map_err(|_| FastRemuxError::Fallback)?;
+                            .map_err(map_io_err)?;
                         if tn != Some(track.track_number) {
                             reader.seek_to(child_end);
                             continue;
                         }
                         reader
                             .read_exact_into(csz as usize, &mut group_buf)
-                            .map_err(|_| FastRemuxError::Fallback)?;
+                            .map_err(map_io_err)?;
                         if let Some(bg) = parse_block_group(&group_buf) {
                             if let Some((tn, _)) = read_vint_uint(bg.block) {
                                 if tn == track.track_number {
                                     let ctrl = self.emit_block(
+                                        track,
                                         bg.block,
                                         false,
                                         Some((bg.is_keyframe, bg.duration)),
@@ -1280,6 +1312,7 @@ impl ParsedMkv {
     #[allow(clippy::too_many_arguments)]
     fn emit_block<F>(
         &self,
+        track: &MkvTrack,
         block: &[u8],
         is_simple_block: bool,
         group_info: Option<(bool, Option<u64>)>,
@@ -1332,7 +1365,7 @@ impl ParsedMkv {
             target_ts,
         );
 
-        let per_frame_dur: u32 = if let Some(bd) = block_dur_mkv {
+        let explicit_per_frame_dur: Option<u32> = if let Some(bd) = block_dur_mkv {
             let scaled = rescale_ticks(
                 bd.min(i64::MAX as u64) as i64,
                 self.timecode_scale_ns,
@@ -1340,14 +1373,15 @@ impl ParsedMkv {
                 1,
                 target_ts,
             );
-            ((scaled.max(0) as u64) / (frame_count as u64)).min(u32::MAX as u64) as u32
+            Some(((scaled.max(0) as u64) / (frame_count as u64)).min(u32::MAX as u64) as u32)
+        } else if track.default_duration_ns > 0 && default_frame_dur > 0 {
+            Some(default_frame_dur)
         } else {
-            default_frame_dur
+            None
         };
 
+        let mut cur_pts_scaled = base_scaled;
         for (i, &(start, end)) in frame_ranges.iter().enumerate() {
-            let pts_scaled = base_scaled.saturating_add((i as i64).saturating_mul(per_frame_dur as i64));
-            let pts_ms = rescale_ticks(pts_scaled, 1, target_ts, 1, 1000);
             let raw_slice = &payload[start..end];
             let data: &[u8] = if strip_prefix.is_empty() {
                 raw_slice
@@ -1359,10 +1393,27 @@ impl ParsedMkv {
                 strip_scratch.as_slice()
             };
 
+            let frame_dur = match explicit_per_frame_dur {
+                Some(d) => d,
+                None if track.kind == MkvTrackKind::Audio => {
+                    let inferred = infer_audio_frame_duration(track, data, target_ts);
+                    if inferred > 0 {
+                        inferred
+                    } else {
+                        default_frame_dur
+                    }
+                }
+                None => default_frame_dur,
+            };
+
+            let pts_scaled = cur_pts_scaled;
+            let pts_ms = rescale_ticks(pts_scaled, 1, target_ts, 1, 1000);
+            cur_pts_scaled = cur_pts_scaled.saturating_add(frame_dur as i64);
+
             let ctrl = on_frame(MkvDecodedFrame {
                 pts_scaled,
                 pts_ms,
-                duration_scaled: per_frame_dur,
+                duration_scaled: frame_dur,
                 is_keyframe: is_keyframe && i == 0,
                 data,
             })?;
@@ -1372,6 +1423,127 @@ impl ParsedMkv {
         }
         Ok(ScanControl::Continue)
     }
+}
+
+fn truehd_samples_for_rate(sample_rate: u32) -> u32 {
+    if sample_rate >= 176_400 {
+        160
+    } else if sample_rate >= 88_200 {
+        80
+    } else {
+        40
+    }
+}
+
+fn flac_streaminfo_blocksize(streaminfo: &[u8]) -> Option<u32> {
+    if streaminfo.len() < 4 {
+        return None;
+    }
+    let min_bs = u16::from_be_bytes([streaminfo[0], streaminfo[1]]) as u32;
+    let max_bs = u16::from_be_bytes([streaminfo[2], streaminfo[3]]) as u32;
+    if min_bs > 0 && min_bs == max_bs {
+        Some(min_bs)
+    } else if max_bs > 0 {
+        Some(max_bs)
+    } else {
+        None
+    }
+}
+
+fn rescale_audio_samples_to_ts(samples: u32, sample_rate: u32, target_ts: u64) -> u32 {
+    if samples == 0 {
+        return 0;
+    }
+    let sr = sample_rate as u64;
+    if sr == 0 || target_ts == 0 || sr == target_ts {
+        return samples;
+    }
+    rescale_ticks(samples as i64, 1, sr, 1, target_ts).clamp(1, u32::MAX as i64) as u32
+}
+
+/// Infers an individual audio frame's duration in `target_ts` ticks from its
+/// bitstream header when Matroska `DefaultDuration` and `BlockDuration` are
+/// absent (common on laced TrueHD / DTS / FLAC / E-AC-3 Blu-ray remux tracks).
+fn infer_audio_frame_duration(track: &MkvTrack, data: &[u8], target_ts: u64) -> u32 {
+    if track.cmaf_codec == Some(Codec::Opus) {
+        return rescale_audio_samples_to_ts(960, 48_000, target_ts);
+    }
+    let samples: u32 = match track.raw_audio_codec_id {
+        GBRA_CODEC_TRUEHD | GBRA_CODEC_MLP => {
+            // Major sync frame: 0xF8726FBA (TrueHD) or 0xF8726FBB (MLP) at offset 4.
+            if data.len() >= 9
+                && data[4] == 0xF8
+                && data[5] == 0x72
+                && data[6] == 0x6F
+                && (data[7] == 0xBA || data[7] == 0xBB)
+            {
+                let ratebits = data[8] >> 4;
+                match ratebits & 0x07 {
+                    0 => 40,
+                    1 => 80,
+                    2 => 160,
+                    _ => truehd_samples_for_rate(track.sample_rate),
+                }
+            } else {
+                truehd_samples_for_rate(track.sample_rate)
+            }
+        }
+        GBRA_CODEC_DTS => {
+            // DTS core syncword: big-endian 7FFE8001 or 16-bit LE FE7F0180.
+            let nblks = if data.len() >= 6 && &data[0..4] == &[0x7F, 0xFE, 0x80, 0x01] {
+                Some((((data[4] & 0x01) as u32) << 6) | ((data[5] >> 2) as u32))
+            } else if data.len() >= 6 && &data[0..4] == &[0xFE, 0x7F, 0x01, 0x80] {
+                Some((((data[5] & 0x01) as u32) << 6) | ((data[4] >> 2) as u32))
+            } else {
+                None
+            };
+            match nblks {
+                Some(n) if n >= 5 => (n + 1) * 32,
+                _ => 512,
+            }
+        }
+        GBRA_CODEC_FLAC => {
+            let from_hdr = if data.len() >= 4 && data[0] == 0xFF && (data[1] & 0xFC) == 0xF8 {
+                let bs_code = data[2] >> 4;
+                match bs_code {
+                    1 => Some(192),
+                    2..=5 => Some(576u32 << (bs_code - 2)),
+                    8..=15 => Some(256u32 << (bs_code - 8)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            from_hdr
+                .or_else(|| flac_streaminfo_blocksize(&track.raw_audio_config))
+                .unwrap_or(4096)
+        }
+        GBRA_CODEC_EAC3 => {
+            if data.len() >= 6 && data[0] == 0x0B && data[1] == 0x77 && (data[5] >> 3) > 10 {
+                let fscod = data[4] >> 6;
+                if fscod == 3 {
+                    1536
+                } else {
+                    match (data[4] >> 4) & 0x03 {
+                        0 => 256,
+                        1 => 512,
+                        2 => 768,
+                        _ => 1536,
+                    }
+                }
+            } else {
+                1536
+            }
+        }
+        GBRA_CODEC_AC3 => 1536,
+        _ => match track.cmaf_codec {
+            Some(Codec::Aac) => 1024,
+            Some(Codec::Ac3) | Some(Codec::Eac3) => 1536,
+            Some(Codec::Flac) => flac_streaminfo_blocksize(&track.raw_audio_config).unwrap_or(4096),
+            _ => 0,
+        },
+    };
+    rescale_audio_samples_to_ts(samples, track.sample_rate, target_ts)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1388,9 +1560,11 @@ struct MkvDecodedFrame<'a> {
     data: &'a [u8],
 }
 
-/// Synthesizes strictly monotonic DTS from Matroska presentation-order PTS
-/// values (preserving `pts[i]` exactly via `cto[i] = pts[i] - dts[i] >= 0`).
-/// Returns `(dts_vec, reorder_shift_ticks)`.
+/// Synthesizes strictly monotonic non-negative DTS from Matroska presentation-order
+/// PTS values without introducing a per-segment negative reorder shift.
+/// `StandaloneSegmentWriter` emits ISO-BMFF `trun` v1 signed `cts_offset`
+/// (`pts[i] - dts[i]`), so Segment 0 and Segment 1+ share a single continuous
+/// `tfdt` timeline with exact PTS preservation.
 pub fn synthesize_mkv_video_dts(pts: &[i64]) -> (Vec<i64>, i64) {
     if pts.is_empty() {
         return (Vec::new(), 0);
@@ -1401,18 +1575,7 @@ pub fn synthesize_mkv_video_dts(pts: &[i64]) -> (Vec<i64>, i64) {
     }
     let mut sorted = pts.to_vec();
     sorted.sort_unstable();
-    let mut max_shift = 0i64;
-    for (&s, &p) in sorted.iter().zip(pts.iter()) {
-        let diff = s.saturating_sub(p);
-        if diff > max_shift {
-            max_shift = diff;
-        }
-    }
-    let dts = sorted
-        .into_iter()
-        .map(|s| s.saturating_sub(max_shift))
-        .collect();
-    (dts, max_shift)
+    (sorted, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1494,7 +1657,7 @@ pub fn read_vint_sint(data: &[u8]) -> Option<(i64, usize)> {
 fn read_elem_hdr(reader: &mut BufferedPread<'_>) -> Result<(u32, Option<u64>), MkvError> {
     let peek = reader.peek(12)?;
     if peek.is_empty() {
-        return Err(MkvError::Invalid("unexpected EOF reading EBML element"));
+        return Err(MkvError::Eof);
     }
     let (id, id_len) = read_element_id(peek).ok_or(MkvError::Invalid("invalid EBML ID"))?;
     let (size, sz_len) =
@@ -2690,13 +2853,79 @@ mod tests {
 
     #[test]
     fn synthesize_mkv_video_dts_handles_bframes_and_preserves_pts() {
-        let pts = [0i64, 120, 40, 80];
-        let (dts, shift) = synthesize_mkv_video_dts(&pts);
-        assert_eq!(shift, 40);
-        assert_eq!(dts, vec![-40, 0, 40, 80]);
-        for (d, p) in dts.iter().zip(pts.iter()) {
-            assert!(*d <= *p, "dts must never exceed pts");
-        }
+        let seg0_pts = [0i64, 120, 40, 80];
+        let (dts0, shift0) = synthesize_mkv_video_dts(&seg0_pts);
+        assert_eq!(shift0, 0);
+        assert_eq!(dts0, vec![0, 40, 80, 120]);
+
+        // Segment 1+ uses the exact same zero-shift rule so tfdt stays continuous across segments.
+        let seg1_pts = [4000i64, 4120, 4040, 4080];
+        let (dts1, shift1) = synthesize_mkv_video_dts(&seg1_pts);
+        assert_eq!(shift1, 0);
+        assert_eq!(dts1, vec![4000, 4040, 4080, 4120]);
+    }
+
+    #[test]
+    fn infer_audio_frame_duration_parses_truehd_dts_flac_and_eac3_headers() {
+        let mk_track = |cid: u8, sr: u32, cfg: Vec<u8>| MkvTrack {
+            stream_index: 1,
+            track_number: 2,
+            kind: MkvTrackKind::Audio,
+            codec_id: String::new(),
+            codec_name: String::new(),
+            cmaf_codec: None,
+            raw_audio_codec_id: cid,
+            is_text_subtitle: false,
+            default_duration_ns: 0,
+            codec_delay_ns: 0,
+            seek_pre_roll_ns: 0,
+            language: String::new(),
+            title: String::new(),
+            is_default: false,
+            is_forced: false,
+            width: 0,
+            height: 0,
+            bit_depth: 0,
+            pixel_aspect: None,
+            color_info: None,
+            mastering_display: None,
+            content_light_level: None,
+            sample_entry_type: None,
+            dv_profile: 0,
+            dv_bl_compat_id: 0,
+            dv_el_present: false,
+            dv_config_box_type: None,
+            dv_config: None,
+            sample_rate: sr,
+            channels: 6,
+            sample_size: 16,
+            codec_config: Vec::new(),
+            raw_audio_config: cfg,
+            content_encoding: MkvContentEncoding::None,
+        };
+
+        // TrueHD 48 kHz major sync (ratebits=0 -> 40 samples) & 96 kHz (ratebits=1 -> 80 samples)
+        let thd48 = mk_track(GBRA_CODEC_TRUEHD, 48_000, Vec::new());
+        let thd_major_48 = [0, 0, 0, 0, 0xF8, 0x72, 0x6F, 0xBA, 0x00];
+        assert_eq!(infer_audio_frame_duration(&thd48, &thd_major_48, 48_000), 40);
+        let thd96 = mk_track(GBRA_CODEC_TRUEHD, 96_000, Vec::new());
+        let thd_major_96 = [0, 0, 0, 0, 0xF8, 0x72, 0x6F, 0xBA, 0x10];
+        assert_eq!(infer_audio_frame_duration(&thd96, &thd_major_96, 96_000), 80);
+
+        // DTS core sync: nblks = 15 (0b0001111 -> data[4] bit0=0, data[5]=15<<2=0x3C) -> 512 samples
+        let dts = mk_track(GBRA_CODEC_DTS, 48_000, Vec::new());
+        let dts_hdr = [0x7F, 0xFE, 0x80, 0x01, 0xFC, 0x3C];
+        assert_eq!(infer_audio_frame_duration(&dts, &dts_hdr, 48_000), 512);
+
+        // FLAC frame header: bs_code=0x0C (12 -> 256 << 4 = 4096 samples)
+        let flac = mk_track(GBRA_CODEC_FLAC, 48_000, Vec::new());
+        let flac_hdr = [0xFF, 0xF8, 0xC9, 0x18];
+        assert_eq!(infer_audio_frame_duration(&flac, &flac_hdr, 48_000), 4096);
+
+        // E-AC-3: fscod=0 (48kHz), numblkscod=1 (2 blocks = 512 samples), bsid=16 (0x80)
+        let eac3 = mk_track(GBRA_CODEC_EAC3, 48_000, Vec::new());
+        let eac3_hdr = [0x0B, 0x77, 0x00, 0x00, 0x10, 0x80];
+        assert_eq!(infer_audio_frame_duration(&eac3, &eac3_hdr, 48_000), 512);
     }
 
     #[test]
@@ -2774,9 +3003,37 @@ mod tests {
             .ok()
             .expect("remux_segment video");
         assert_eq!(seg_meta.sample_count, 4);
+        assert_eq!(seg_meta.base_decode_time, 0);
+        assert_eq!(seg_meta.duration_ticks, 4_000);
         assert!(find_box(&seg_out, b"styp").is_some());
         assert!(find_box(&seg_out, b"moof").is_some());
         assert!(find_box(&seg_out, b"mdat").is_some());
+
+        // 3b. remux_segment (video seg 1: 4000..8000ms must stay continuous with seg 0)
+        let mut seg1_out = Vec::new();
+        let seg1_meta = mkv
+            .remux_segment(
+                &file,
+                &RemuxSegmentSpec {
+                    stream_index: 0,
+                    track_id: 1,
+                    start_ms: 4_000,
+                    end_ms: 8_000,
+                    is_last_segment: true,
+                    sequence_number: 2,
+                    ..Default::default()
+                },
+                &mut seg1_out,
+                0,
+                &cancel,
+            )
+            .ok()
+            .expect("remux_segment video seg 1");
+        assert_eq!(seg1_meta.sample_count, 4);
+        assert_eq!(
+            seg_meta.base_decode_time + seg_meta.duration_ticks,
+            seg1_meta.base_decode_time
+        );
 
         // 4. remux_raw_audio (AC-3 with fixed lacing + Header Stripping `[0x0B, 0x77]`!)
         let mut gbra_out = Vec::new();

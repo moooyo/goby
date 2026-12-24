@@ -687,3 +687,91 @@ func TestProbeMediaHandlerRoutesThroughAssetLocalIngest(t *testing.T) {
 	}
 	t.Fatalf("probe_media job %d did not reach state %q in time", jobID, jobs.StateDone)
 }
+
+type failingLocalIngestProber struct{ err error }
+
+func (p failingLocalIngestProber) Probe(context.Context, storage.Backend, string) (probe.AssetFacts, error) {
+	return probe.AssetFacts{}, p.err
+}
+
+type mutableDetailCatalogRepo struct {
+	catalog.UnimplementedRepository
+	mu          sync.RWMutex
+	probeSource string
+}
+
+func (r *mutableDetailCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
+	r.mu.RLock()
+	ps := r.probeSource
+	r.mu.RUnlock()
+	return &catalog.ItemDetail{
+		ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 3, Kind: catalog.KindMovie, Title: "Broken"},
+		Versions: []catalog.MediaVersion{{
+			ID: 1, ItemID: itemID, Label: "default", IsDefault: true,
+			Assets: []catalog.MediaAsset{{
+				ID: 77, LibraryID: 3, RelPath: "broken.mkv", Container: "mkv",
+				MediaRevision: 1, Status: "active", ProbeSource: ps,
+			}},
+		}},
+	}, nil
+}
+
+func TestRunAssetLocalIngestTerminalProbeFailureInvalidatesCatalogDetail(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	catRepo := &mutableDetailCatalogRepo{probeSource: probe.SourcePending}
+	catSvc := catalog.NewService(catRepo)
+	access := catalog.UserAccess{UserID: 0, AllLibraries: true}
+
+	warm, err := catSvc.GetDetailStatic(ctx, access, 501)
+	if err != nil || warm.Versions[0].Assets[0].ProbeSource != probe.SourcePending {
+		t.Fatalf("warm GetDetailStatic = (%+v, %v)", warm, err)
+	}
+
+	resolver := &countingAssetResolver{
+		meta: media.AssetMeta{
+			AssetID:       77,
+			LibraryID:     3,
+			ItemID:        501,
+			RelPath:       "broken.mkv",
+			MediaRevision: 1,
+			ProbeSource:   probe.SourcePending,
+		},
+		backend: mem,
+	}
+	probeRepo := &stubLocalIngestProbeRepo{itemIDs: []int64{501}}
+	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Prober:        failingLocalIngestProber{err: errors.New("corrupt header")},
+		ProbeRepo:     probeRepo,
+		AssetResolver: resolver,
+		Catalog:       catSvc,
+	})
+
+	// Simulate PG transitioning to 'failed' when MarkAssetProbeFailed runs.
+	catRepo.mu.Lock()
+	catRepo.probeSource = probe.SourceFailed
+	catRepo.mu.Unlock()
+
+	err = RunAssetLocalIngest(ctx, Deps{
+		Catalog:       catSvc,
+		AssetResolver: resolver,
+		Analyzer:      analyzer,
+	}, ingest.AssetLocalIngestPayload{
+		LibraryID:     3,
+		AssetID:       77,
+		ItemID:        501,
+		RelPath:       "broken.mkv",
+		MediaRevision: 1,
+		NeedsProbe:    true,
+	})
+	if err != nil {
+		t.Fatalf("RunAssetLocalIngest terminal probe failure returned err=%v, want nil", err)
+	}
+
+	reloaded, err := catSvc.GetDetailStatic(ctx, access, 501)
+	if err != nil || reloaded.Versions[0].Assets[0].ProbeSource != probe.SourceFailed {
+		t.Fatalf("detailCache still served stale pending after terminal probe failure: %+v err=%v", reloaded, err)
+	}
+}

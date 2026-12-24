@@ -1,5 +1,8 @@
 // Consumer Player Native API v1 client wrapper around @goby/shared/nativeSdk.
 // 100% protocol-neutral: uses ONLY /api/v1/* and /media/v1/* with millisecond timestamps.
+// Auth sessions rely on the same-origin HttpOnly goby_session cookie across reloads;
+// optional Bearer tokens stay in volatile process/React memory only and are never
+// written to browser storage.
 
 import {
   GobyNativeClient,
@@ -9,7 +12,6 @@ import {
 
 export * from '@goby/shared/nativeSdk';
 
-const SESSION_STORAGE_KEY = 'goby.player.native.session.v1';
 const DEVICE_STORAGE_KEY = 'goby.player.device.v1';
 const CLIENT_NAME = 'goby-web-player';
 
@@ -37,6 +39,24 @@ function getLocalStorage(): StorageLike | null {
   return null;
 }
 
+function safeStorageGet(storage: StorageLike | null, key: string): string | null {
+  if (!storage) return null;
+  try {
+    return storage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(storage: StorageLike | null, key: string, value: string): void {
+  if (!storage) return;
+  try {
+    storage.setItem(key, value);
+  } catch {
+    // Ignore restricted storage environments (e.g. Safari Private Browsing, QuotaExceededError).
+  }
+}
+
 function emitSessionChanged(): void {
   const win = (globalThis as { window?: { dispatchEvent?: (ev: Event) => boolean } }).window;
   if (win && typeof win.dispatchEvent === 'function' && typeof Event === 'function') {
@@ -45,7 +65,7 @@ function emitSessionChanged(): void {
 }
 
 function getOrCreateDeviceId(storage: StorageLike | null): string {
-  const existing = storage?.getItem(DEVICE_STORAGE_KEY);
+  const existing = safeStorageGet(storage, DEVICE_STORAGE_KEY);
   if (existing && existing.trim().length > 0) {
     return existing;
   }
@@ -53,48 +73,18 @@ function getOrCreateDeviceId(storage: StorageLike | null): string {
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
       : `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  storage?.setItem(DEVICE_STORAGE_KEY, randomPart);
+  safeStorageSet(storage, DEVICE_STORAGE_KEY, randomPart);
   return randomPart;
-}
-
-function loadStoredSession(storage: StorageLike | null): PlayerAuthSession | null {
-  const raw = storage?.getItem(SESSION_STORAGE_KEY);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as Partial<PlayerAuthSession>;
-    if (
-      typeof parsed.token === 'string' &&
-      parsed.token.length > 0 &&
-      typeof parsed.sessionId === 'number' &&
-      parsed.user &&
-      typeof parsed.user.id === 'number' &&
-      typeof parsed.user.username === 'string'
-    ) {
-      return {
-        token: parsed.token,
-        sessionId: parsed.sessionId,
-        user: parsed.user,
-      };
-    }
-  } catch {
-    // Discard malformed local session data.
-  }
-  storage?.removeItem(SESSION_STORAGE_KEY);
-  return null;
 }
 
 export class PlayerApiClient extends GobyNativeClient {
   private readonly storage: StorageLike | null;
-  private session: PlayerAuthSession | null;
+  private session: PlayerAuthSession | null = null;
 
   constructor(baseUrl = '', storage: StorageLike | null = getLocalStorage()) {
     super(baseUrl);
     this.http.setCredentials('same-origin');
     this.storage = storage;
-    this.session = loadStoredSession(storage);
-    if (this.session) {
-      this.setToken(this.session.token);
-    }
     this.setUnauthorizedHandler(() => {
       this.clearSession();
     });
@@ -108,11 +98,6 @@ export class PlayerApiClient extends GobyNativeClient {
     this.session = next;
     this.setToken(next?.token || null);
     this.http.setCookieAuth(next !== null);
-    if (next && next.token.length > 0) {
-      this.storage?.setItem(SESSION_STORAGE_KEY, JSON.stringify(next));
-    } else {
-      this.storage?.removeItem(SESSION_STORAGE_KEY);
-    }
     emitSessionChanged();
   }
 
@@ -165,15 +150,11 @@ export class PlayerApiClient extends GobyNativeClient {
   override async getMe(signal?: AbortSignal): Promise<MeResponse> {
     const me = await super.getMe(signal);
     if (this.session) {
-      const updated: PlayerAuthSession = {
+      this.session = {
         ...this.session,
         sessionId: me.session_id,
         user: me.user,
       };
-      this.session = updated;
-      if (updated.token.length > 0) {
-        this.storage?.setItem(SESSION_STORAGE_KEY, JSON.stringify(updated));
-      }
     } else {
       this.setSession({
         token: '',

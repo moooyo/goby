@@ -480,3 +480,99 @@ func TestPG17MergeItemsCrossSeasonClearsSourceUserContainerState(t *testing.T) {
 		t.Fatalf("Season B summary UserState = %+v (err=%v), want watched=false unplayed=0 pct=0", sumB.UserState, err)
 	}
 }
+
+func TestPG17HomeNextUpAndSeriesEpisodesEnforceSeasonRBAC(t *testing.T) {
+	dbURL := testutil.RequirePG17TestURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	pool := testutil.ResetCleanRoomDB(t, ctx, dbURL)
+	defer pool.Close()
+
+	var libID, userID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('TV', 'tv', 'file:///tmp/tv') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO users (username, password_hash, role) VALUES ('season_rbac_user', 'hash', 'user') RETURNING id`).Scan(&userID); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	insertItem := func(kind, key, title string, rating *int16, tags []string) int64 {
+		t.Helper()
+		if tags == nil {
+			tags = []string{}
+		}
+		var id int64
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, parental_rating, tags)
+			VALUES ($1, $2, $3, $4, lower($4), $5, $6) RETURNING id
+		`, libID, kind, key, title, rating, tags).Scan(&id); err != nil {
+			t.Fatalf("insert %s %s: %v", kind, key, err)
+		}
+		return id
+	}
+
+	r18 := int16(18)
+	seriesID := insertItem("series", "series:rbac", "RBAC Show", nil, nil)
+	s1 := insertItem("season", "season:rbac:1", "Season 1", nil, nil)
+	s2 := insertItem("season", "season:rbac:2", "Season 2 Mature", &r18, []string{"nsfw"})
+	s3 := insertItem("season", "season:rbac:3", "Season 3 Clean", nil, nil)
+	ep1 := insertItem("episode", "ep:rbac:1:1", "S1E1", nil, nil)
+	ep2 := insertItem("episode", "ep:rbac:2:1", "S2E1", nil, nil) // episode itself has no rating/tags; parent season is restricted!
+	ep3 := insertItem("episode", "ep:rbac:3:1", "S3E1", nil, nil)
+
+	for _, ord := range []struct{ itemID, parentID, seriesID int64; g, n int }{
+		{s1, seriesID, seriesID, 1, 0},
+		{s2, seriesID, seriesID, 2, 0},
+		{s3, seriesID, seriesID, 3, 0},
+		{ep1, s1, seriesID, 1, 1},
+		{ep2, s2, seriesID, 2, 1},
+		{ep3, s3, seriesID, 3, 1},
+	} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+			VALUES ($1, 'aired', $2, $3, $4, $5)
+		`, ord.itemID, ord.parentID, ord.seriesID, ord.g, ord.n); err != nil {
+			t.Fatalf("insert ordering: %v", err)
+		}
+	}
+	if err := pg.RefreshAllMaterializedSummaries(ctx, pool); err != nil {
+		t.Fatalf("refresh summaries: %v", err)
+	}
+
+	psStore := playstate.NewPGStore(pool)
+	catSvc := catalog.NewService(catalog.NewPGRepository(pool))
+	if _, err := psStore.SetWatchedState(ctx, userID, ep1, true, time.Now().UTC()); err != nil {
+		t.Fatalf("SetWatchedState(ep1): %v", err)
+	}
+	catSvc.InvalidateUser(userID)
+
+	// 1. Restricted parental rating skips Season 2's ep2 and recommends Season 3's ep3.
+	max13 := int16(13)
+	kidAccess := catalog.UserAccess{UserID: userID, AllLibraries: true, MaxParentalRating: &max13}
+	nextUpKid, err := catSvc.HomeNextUp(ctx, kidAccess, 10)
+	if err != nil || len(nextUpKid) != 1 || nextUpKid[0].ID != ep3 {
+		t.Fatalf("kid HomeNextUp = %+v (err=%v), want ep3 (%d)", nextUpKid, err, ep3)
+	}
+
+	// 2. Blocked tag on Season 2 skips ep2 and recommends ep3.
+	tagAccess := catalog.UserAccess{UserID: userID, AllLibraries: true, BlockedTags: []string{"nsfw"}}
+	nextUpTag, err := catSvc.HomeNextUp(ctx, tagAccess, 10)
+	if err != nil || len(nextUpTag) != 1 || nextUpTag[0].ID != ep3 {
+		t.Fatalf("blocked-tag HomeNextUp = %+v (err=%v), want ep3 (%d)", nextUpTag, err, ep3)
+	}
+
+	// 3. Soft-deleted Season 2 skips ep2 even for unfiltered admin access (in both NextUp and SeriesEpisodes).
+	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = now() WHERE id = $1`, s2); err != nil {
+		t.Fatalf("soft-delete s2: %v", err)
+	}
+	catSvc.InvalidateLibraryDetails(libID)
+	unfiltered := catalog.UserAccess{UserID: userID, AllLibraries: true}
+	nextUpAdmin, err := catSvc.HomeNextUp(ctx, unfiltered, 10)
+	if err != nil || len(nextUpAdmin) != 1 || nextUpAdmin[0].ID != ep3 {
+		t.Fatalf("admin HomeNextUp after season soft-delete = %+v (err=%v), want ep3 (%d)", nextUpAdmin, err, ep3)
+	}
+	eps, err := catSvc.SeriesEpisodes(ctx, unfiltered, seriesID, 0)
+	if err != nil || len(eps) != 2 || eps[0].ID != ep1 || eps[1].ID != ep3 {
+		t.Fatalf("admin SeriesEpisodes after season soft-delete = %+v (err=%v), want [ep1, ep3]", eps, err)
+	}
+}

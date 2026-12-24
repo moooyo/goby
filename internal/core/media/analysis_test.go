@@ -3,10 +3,12 @@ package media
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -344,5 +346,124 @@ func TestEnsureAssetProbedAndAnalyzeChaptersEliminatesRedundantRewritesAndInvali
 	}
 	if got := stores.replaceCalls.Load(); got != 1 {
 		t.Fatalf("standalone ReplaceContainerChapters calls = %d, want 1", got)
+	}
+}
+
+type failingProbeTestRepo struct {
+	catalog.UnimplementedRepository
+	mu          sync.RWMutex
+	probeSource string
+	markOK      bool
+	detailReads atomic.Int64
+}
+
+func (r *failingProbeTestRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
+	r.detailReads.Add(1)
+	r.mu.RLock()
+	ps := r.probeSource
+	r.mu.RUnlock()
+	return &catalog.ItemDetail{
+		ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Corrupt"},
+		Versions: []catalog.MediaVersion{{
+			ID: 10, ItemID: itemID, Label: "default", IsDefault: true,
+			Assets: []catalog.MediaAsset{{
+				ID: 42, LibraryID: 1, RelPath: "corrupt.mkv", Container: "mkv",
+				MediaRevision: 1, Status: "active", ProbeSource: ps,
+			}},
+		}},
+	}, nil
+}
+
+func (r *failingProbeTestRepo) UpdateAssetProbeFacts(context.Context, int64, int32, probe.AssetFacts) (bool, []int64, error) {
+	return false, nil, nil
+}
+
+func (r *failingProbeTestRepo) MarkAssetProbeFailed(context.Context, int64, int32) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.probeSource = probe.SourceFailed
+	return r.markOK, nil
+}
+
+type itemResolvingAssetResolver struct {
+	countingInvalidatorResolver
+	itemIDs []int64
+}
+
+func (r *itemResolvingAssetResolver) ResolveAssetItemIDs(context.Context, int64) ([]int64, error) {
+	return r.itemIDs, nil
+}
+
+type errProber struct{ err error }
+
+func (p errProber) Probe(context.Context, storage.Backend, string) (probe.AssetFacts, error) {
+	return probe.AssetFacts{}, p.err
+}
+
+func TestMarkAssetProbeFailedInvalidatesCatalogDetailCache(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	// 1. Background EnsureAssetProbedEx marking failed MUST invalidate catalog detailCache.
+	repo := &failingProbeTestRepo{probeSource: probe.SourcePending, markOK: true}
+	catSvc := catalog.NewService(repo)
+	access := catalog.UserAccess{UserID: 0, AllLibraries: true}
+
+	warm, err := catSvc.GetDetailStatic(ctx, access, 101)
+	if err != nil || warm.Versions[0].Assets[0].ProbeSource != probe.SourcePending {
+		t.Fatalf("warm GetDetailStatic = (%+v, %v), want pending", warm, err)
+	}
+
+	resolver := &itemResolvingAssetResolver{
+		countingInvalidatorResolver: countingInvalidatorResolver{
+			meta:    AssetMeta{AssetID: 42, LibraryID: 1, ItemID: 101, RelPath: "corrupt.mkv", MediaRevision: 1},
+			backend: mem,
+		},
+		itemIDs: []int64{101},
+	}
+	an := NewAnalyzer(AnalyzerConfig{
+		Prober:        errProber{err: errors.New("invalid data found")},
+		ProbeRepo:     repo,
+		AssetResolver: resolver,
+		Catalog:       catSvc,
+	})
+
+	res, perr := an.EnsureAssetProbedEx(ctx, 42, 1, "corrupt.mkv", 1, mem, time.Second, false)
+	if perr == nil || !res.Updated {
+		t.Fatalf("EnsureAssetProbedEx = (%+v, %v), want Updated=true with error", res, perr)
+	}
+	reloaded, err := catSvc.GetDetailStatic(ctx, access, 101)
+	if err != nil || reloaded.Versions[0].Assets[0].ProbeSource != probe.SourceFailed {
+		t.Fatalf("detailCache was not invalidated after MarkAssetProbeFailed: got %+v err=%v", reloaded, err)
+	}
+
+	// 2. OnDemandProbeItem when PG is ALREADY 'failed' (MarkAssetProbeFailed returns 0 rows)
+	//    while detailCache still holds stale 'pending' MUST invalidate detailCache and return true.
+	repo2 := &failingProbeTestRepo{probeSource: probe.SourcePending, markOK: false}
+	catSvc2 := catalog.NewService(repo2)
+	staleDetail, err := catSvc2.GetDetailStatic(ctx, access, 101)
+	if err != nil || staleDetail.Versions[0].Assets[0].ProbeSource != probe.SourcePending {
+		t.Fatalf("warm stale GetDetailStatic = (%+v, %v)", staleDetail, err)
+	}
+	// Simulate PG already marked failed out-of-band before on-demand probe runs.
+	repo2.mu.Lock()
+	repo2.probeSource = probe.SourceFailed
+	repo2.mu.Unlock()
+
+	an2 := NewAnalyzer(AnalyzerConfig{
+		Prober:    errProber{err: errors.New("invalid data found")},
+		ProbeRepo: repo2,
+		Catalog:   catSvc2,
+		TargetResolver: func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {
+			return ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: mem}, nil
+		},
+	})
+	if !an2.OnDemandProbeItem(ctx, staleDetail) {
+		t.Fatal("OnDemandProbeItem should report true when PG is already non-pending/failed so caller reloads")
+	}
+	fresh, err := catSvc2.GetDetailStatic(ctx, access, 101)
+	if err != nil || fresh.Versions[0].Assets[0].ProbeSource != probe.SourceFailed {
+		t.Fatalf("detailCache still stale after 0-row MarkAssetProbeFailed: %+v err=%v", fresh, err)
 	}
 }

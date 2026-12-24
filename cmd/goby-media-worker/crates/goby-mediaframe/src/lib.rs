@@ -773,7 +773,8 @@ impl CmafWriter {
             return current;
         }
         if slot == current {
-            let next_grid_us = (i64::from(current - self.cfg.start_segment) + 1) * grid_us;
+            let next_grid_us = (i64::from(current.saturating_sub(self.cfg.start_segment)) + 1)
+                .saturating_mul(grid_us);
             if next_grid_us.saturating_sub(elapsed_us) <= 83_334 {
                 return current.saturating_add(1).min(cap);
             }
@@ -2283,6 +2284,40 @@ mod tests {
         let vtfdt = parse_tfdt_v1(vtraf);
         assert_eq!(vtfdt, 24 * 90_000 - 7500);
         assert_eq!(vtfdt + 7500, 24 * 90_000);
+    }
+
+    #[test]
+    fn resolve_seg_index_does_not_underflow_when_cap_precedes_start_segment() {
+        let mut writer = CmafWriter::new(MediaFrameConfig {
+            stream_epoch: 1,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 20_000,
+            start_sequence: 0,
+            start_segment: 5,
+            schedule: Vec::new(),
+            track_flags: FLAG_VIDEO,
+        });
+        writer.last_grid_segment = Some(3);
+        writer.set_track(make_h264_track()).unwrap();
+        let mut wire = Vec::new();
+        for (dts, key) in [(0i64, true), (360_000, true)] {
+            writer
+                .push_sample(SampleInput {
+                    dts,
+                    pts: dts,
+                    duration: 3750,
+                    is_keyframe: key,
+                    data: &[0, 0, 0, 2, 0x65, 0xAA],
+                })
+                .unwrap();
+            writer.flush_fragment(&mut wire, None).unwrap();
+        }
+        writer.finish(&mut wire).unwrap();
+        let frames = parse_wire_frames(&wire);
+        assert!(frames
+            .iter()
+            .filter(|(h, _)| h.frame_type == TYPE_PART)
+            .all(|(h, _)| h.seg_index == 3));
     }
 
     #[test]

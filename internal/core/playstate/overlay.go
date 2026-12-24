@@ -288,7 +288,9 @@ func (o *liveOverlay) applyProgress(userID, itemID, positionMS, lastPlayedUnix i
 	expiresAt := now.Add(o.entryTTL())
 	transition := false
 	if existing, ok := u.deltas[itemID]; ok {
-		if lastPlayedUnix > 0 && existing.entry.State.LastPlayedUnix > lastPlayedUnix {
+		if lastPlayedUnix > 0 &&
+			(existing.entry.State.LastPlayedUnix > lastPlayedUnix ||
+				(existing.entry.State.LastPlayedUnix == lastPlayedUnix && !existing.entry.ProgressOnly && existing.entry.State.PositionMS == 0)) {
 			sh.mu.Unlock()
 			if overflow {
 				o.evictGlobalOverflow(shardIdx)

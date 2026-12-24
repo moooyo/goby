@@ -112,6 +112,9 @@ func (s *Signer) SignBlob(claims BlobClaims, now time.Time, ttl time.Duration) (
 	if claims.UserID <= 0 || claims.SessionID < 0 || claims.PolicyVersion < 0 || claims.AuthGen < 0 {
 		return "", 0, ErrInvalidTicket
 	}
+	if s.requireAuthGen.Load() && claims.AuthGen <= 0 {
+		return "", 0, ErrMissingAuthGen
+	}
 	if !isValidBlobKey(claims.BlobKey) {
 		return "", 0, ErrInvalidTicket
 	}
@@ -178,6 +181,9 @@ func (s *Signer) VerifyBlobScoped(token string, expectedBlobKey string, expected
 	parsed, blobPrefix, sigBytes, err := parseBlobTokenParts(token)
 	if err != nil {
 		return BlobClaims{}, err
+	}
+	if s.requireAuthGen.Load() && parsed.AuthGen <= 0 {
+		return BlobClaims{}, ErrMissingAuthGen
 	}
 
 	s.mu.RLock()

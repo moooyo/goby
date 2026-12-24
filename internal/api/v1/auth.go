@@ -5,7 +5,10 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -71,7 +74,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request, req LoginR
 		}
 	}
 
-	httpedge.SetSessionCookie(w, r, rawToken, h.sessionTTL)
+	h.trustedProxies.SetSessionCookie(w, r, rawToken, h.sessionTTL)
 	return LoginResponse{
 		AccessToken: rawToken,
 		TokenType:   "Bearer",
@@ -86,7 +89,7 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request, principal
 	}
 	h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, principal.SessionID)
 	h.events.revokeSession(principal.SessionID, "logout")
-	httpedge.ClearSessionCookie(w, r)
+	h.trustedProxies.ClearSessionCookie(w, r)
 	return httpedge.NoBody{}, nil
 }
 
@@ -133,15 +136,44 @@ func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request
 	if req.CurrentPassword == "" || len(req.NewPassword) < 8 {
 		return LoginResponse{}, httpedge.BadRequest("current_password is required and new_password must be at least 8 characters")
 	}
+	if len(req.NewPassword) > 72 {
+		return LoginResponse{}, httpedge.BadRequest("new_password must be at most 72 bytes")
+	}
+	var clientIP string
+	if h.loginLimiter != nil {
+		clientIP = h.loginLimiter.ClientIP(r)
+		if ok, retryAfter := h.loginLimiter.Allow(clientIP, principal.User.Username); !ok {
+			secs := max(int(math.Ceil(retryAfter.Seconds())), 1)
+			return LoginResponse{}, httpedge.NewError(
+				http.StatusTooManyRequests,
+				"rate_limited",
+				"too many failed password attempts; please try again later",
+			).WithHeader("Retry-After", strconv.Itoa(secs))
+		}
+	}
 	if err := h.identity.ChangeOwnPassword(r.Context(), principal.User.ID, req.CurrentPassword, req.NewPassword); err != nil {
+		if h.loginLimiter != nil {
+			if errors.Is(err, identity.ErrUnauthorized) || errors.Is(err, identity.ErrDisabled) {
+				h.loginLimiter.RecordFailure(clientIP, principal.User.Username)
+			} else {
+				h.loginLimiter.EndAttempt(clientIP, principal.User.Username)
+			}
+		}
 		switch {
 		case errors.Is(err, identity.ErrUnauthorized):
 			return LoginResponse{}, httpedge.NewError(http.StatusUnauthorized, "invalid_password", "current password is incorrect")
 		case errors.Is(err, identity.ErrDisabled):
 			return LoginResponse{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
+		case errors.Is(err, identity.ErrNotFound):
+			return LoginResponse{}, httpedge.NotFound("user not found")
+		case errors.Is(err, bcrypt.ErrPasswordTooLong):
+			return LoginResponse{}, httpedge.BadRequest("new_password must be at most 72 bytes")
 		default:
-			return LoginResponse{}, httpedge.BadRequest(err.Error())
+			return LoginResponse{}, httpedge.InternalError("internal server error")
 		}
+	}
+	if h.loginLimiter != nil {
+		h.loginLimiter.RecordSuccess(clientIP, principal.User.Username)
 	}
 	// Mint a fresh replacement session for this device while all prior sessions stay revoked.
 	rawToken, nextPrincipal, err := h.identity.Authenticate(
@@ -156,7 +188,7 @@ func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return LoginResponse{}, httpedge.InternalError("password updated, but failed to issue replacement session")
 	}
-	httpedge.SetSessionCookie(w, r, rawToken, h.sessionTTL)
+	h.trustedProxies.SetSessionCookie(w, r, rawToken, h.sessionTTL)
 	return LoginResponse{
 		AccessToken: rawToken,
 		TokenType:   "Bearer",
@@ -176,8 +208,10 @@ func (h *Handler) handleUpdateOwnPreferences(_ http.ResponseWriter, r *http.Requ
 			return MeResponse{}, httpedge.NewError(http.StatusForbidden, "user_disabled", "user account is disabled")
 		case errors.Is(err, identity.ErrNotFound):
 			return MeResponse{}, httpedge.NotFound("user not found")
-		default:
+		case isUIPrefsValidationError(err):
 			return MeResponse{}, httpedge.BadRequest(err.Error())
+		default:
+			return MeResponse{}, httpedge.InternalError("internal server error")
 		}
 	}
 	return MeResponse{
@@ -187,6 +221,14 @@ func (h *Handler) handleUpdateOwnPreferences(_ http.ResponseWriter, r *http.Requ
 		DeviceID:   principal.DeviceID,
 		User:       updated,
 	}, nil
+}
+
+func isUIPrefsValidationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.HasPrefix(msg, "identity: ui_prefs ") || strings.HasPrefix(msg, "identity: marshal ui_prefs:")
 }
 
 func (h *Handler) handleListOwnSessions(_ http.ResponseWriter, r *http.Request, principal identity.Principal, _ httpedge.NoBody) (UserSessionsResponse, error) {
@@ -227,7 +269,7 @@ func (h *Handler) handleRevokeOwnSession(w http.ResponseWriter, r *http.Request,
 	h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, sessionID)
 	h.events.revokeSession(sessionID, "session_revoked")
 	if sessionID == principal.SessionID {
-		httpedge.ClearSessionCookie(w, r)
+		h.trustedProxies.ClearSessionCookie(w, r)
 	}
 	return httpedge.NoBody{}, nil
 }

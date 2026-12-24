@@ -22,12 +22,19 @@ var (
 )
 
 var (
-	// Always-blocked non-routable, metadata, and reserved prefixes regardless of Options.
-	prefixIPv4Unspecified = netip.MustParsePrefix("0.0.0.0/8")
-	prefixIPv4LinkLocal   = netip.MustParsePrefix("169.254.0.0/16") // includes cloud IMDS 169.254.169.254
-	prefixIPv4Reserved    = netip.MustParsePrefix("240.0.0.0/4")    // Class E + 255.255.255.255 broadcast
-	prefixIPv6LinkLocal   = netip.MustParsePrefix("fe80::/10")
-	prefixIPv6Discard     = netip.MustParsePrefix("100::/64")
+	// Always-blocked non-routable, metadata, transition, and reserved prefixes regardless of Options.
+	prefixIPv4Unspecified  = netip.MustParsePrefix("0.0.0.0/8")
+	prefixIPv4LinkLocal    = netip.MustParsePrefix("169.254.0.0/16") // includes cloud IMDS 169.254.169.254
+	prefixIPv4Reserved     = netip.MustParsePrefix("240.0.0.0/4")    // Class E + 255.255.255.255 broadcast
+	prefixIPv6LinkLocal    = netip.MustParsePrefix("fe80::/10")
+	prefixIPv6Discard      = netip.MustParsePrefix("100::/64")
+	prefixIPv6AWSIMDS      = netip.MustParsePrefix("fd00:ec2::254/128") // AWS EC2 IPv6 IMDS (must stay blocked even when AllowPrivate=true)
+	prefixIPv6NAT64WellKwn = netip.MustParsePrefix("64:ff9b::/96")      // RFC 6052 NAT64 well-known prefix
+	prefixIPv6NAT64Local   = netip.MustParsePrefix("64:ff9b:1::/48")    // RFC 8215 NAT64 local-use prefix
+	prefixIPv66to4         = netip.MustParsePrefix("2002::/16")         // RFC 3056 6to4
+	prefixIPv6Teredo       = netip.MustParsePrefix("2001::/32")         // RFC 4380 Teredo
+	prefixIPv6IPv4Trans    = netip.MustParsePrefix("::ffff:0:0:0/96")   // RFC 2765 IPv4-translated
+	prefixIPv6IPv4Compat   = netip.MustParsePrefix("::/96")             // RFC 4291 deprecated IPv4-compatible (excluding ::1 loopback)
 
 	// CGNAT (RFC 6598) is treated as private alongside RFC1918 / IPv6 ULA.
 	prefixIPv4CGNAT = netip.MustParsePrefix("100.64.0.0/10")
@@ -57,14 +64,16 @@ func DisableRedirects(*http.Request, []*http.Request) error {
 }
 
 // ValidateAddr enforces the SSRF address policy on addr (unmapping IPv4-in-IPv6
-// addresses such as ::ffff:169.254.169.254 before evaluation).
+// addresses such as ::ffff:169.254.169.254 and stripping IPv6 zone IDs before
+// evaluation).
 func ValidateAddr(addr netip.Addr, opts Options) error {
 	if !addr.IsValid() {
 		return fmt.Errorf("%w: invalid ip", ErrBlockedAddress)
 	}
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 
-	// Always block unspecified, link-local (including cloud IMDS), multicast, and reserved ranges.
+	// Always block unspecified, link-local (including cloud IMDS), multicast,
+	// transition/translation prefixes, and reserved ranges.
 	if addr.IsUnspecified() ||
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||
@@ -74,7 +83,14 @@ func ValidateAddr(addr netip.Addr, opts Options) error {
 		prefixIPv4LinkLocal.Contains(addr) ||
 		prefixIPv4Reserved.Contains(addr) ||
 		prefixIPv6LinkLocal.Contains(addr) ||
-		prefixIPv6Discard.Contains(addr) {
+		prefixIPv6Discard.Contains(addr) ||
+		prefixIPv6AWSIMDS.Contains(addr) ||
+		prefixIPv6NAT64WellKwn.Contains(addr) ||
+		prefixIPv6NAT64Local.Contains(addr) ||
+		prefixIPv66to4.Contains(addr) ||
+		prefixIPv6Teredo.Contains(addr) ||
+		prefixIPv6IPv4Trans.Contains(addr) ||
+		(!addr.IsLoopback() && prefixIPv6IPv4Compat.Contains(addr)) {
 		return fmt.Errorf("%w: %s", ErrBlockedAddress, addr.String())
 	}
 
@@ -145,7 +161,7 @@ func IsLoopbackURL(raw string) bool {
 		return false
 	}
 	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
-		return addr.Unmap().IsLoopback()
+		return addr.Unmap().WithZone("").IsLoopback()
 	}
 	lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
 	return lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost")
@@ -177,7 +193,7 @@ func NewSafeDialContext(base *net.Dialer, opts Options) func(ctx context.Context
 			if err := ValidateAddr(ip, opts); err != nil {
 				return nil, err
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().WithZone("").String(), port))
 		}
 
 		ipAddrs, err := resolver.LookupIPAddr(ctx, host)
@@ -215,8 +231,9 @@ func NewSafeDialContext(base *net.Dialer, opts Options) func(ctx context.Context
 	}
 }
 
-// NewSafeTransport clones base (or http.DefaultTransport) and installs
-// NewSafeDialContext with opts.
+// NewSafeTransport clones base (or http.DefaultTransport), disables HTTP proxy
+// routing so HTTP_PROXY/HTTPS_PROXY cannot bypass destination IP validation,
+// and installs NewSafeDialContext with opts.
 func NewSafeTransport(base *http.Transport, opts Options) *http.Transport {
 	var tr *http.Transport
 	if base != nil {
@@ -226,6 +243,7 @@ func NewSafeTransport(base *http.Transport, opts Options) *http.Transport {
 	} else {
 		tr = &http.Transport{}
 	}
+	tr.Proxy = nil
 	tr.DialContext = NewSafeDialContext(&net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,

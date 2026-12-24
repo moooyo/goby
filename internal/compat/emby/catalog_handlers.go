@@ -58,7 +58,7 @@ func (a *Adapter) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) 
 	} else {
 		fetchLimit := limit
 		if len(kinds) > 0 {
-			fetchLimit = limit * 4
+			fetchLimit = max(limit, min(limit*4, 100))
 		}
 		latest, err := a.catalog.HomeLatest(r.Context(), access, fetchLimit)
 		if err != nil {
@@ -91,7 +91,7 @@ func (a *Adapter) handleUserItemsResume(w http.ResponseWriter, r *http.Request) 
 	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
-	fetchLimit := startIndex + limit + 1
+	fetchLimit := min(startIndex+limit+1, maxEmbyPageLimit)
 	if parentID > 0 || len(kinds) > 0 {
 		fetchLimit = max(fetchLimit, 100)
 	}
@@ -122,7 +122,7 @@ func (a *Adapter) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 	}
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
-	nextUpItems, err := a.catalog.HomeNextUp(r.Context(), access, max(startIndex+limit, 100))
+	nextUpItems, err := a.catalog.HomeNextUp(r.Context(), access, min(max(startIndex+limit, 100), maxEmbyPageLimit))
 	if err != nil {
 		writeCatalogError(w, err)
 		return
@@ -203,6 +203,9 @@ func parseItemListFilter(r *http.Request) (itemListFilter, error) {
 				return itemListFilter{}, errors.New("invalid Ids")
 			}
 			if _, dup := seen[id]; !dup {
+				if len(f.ids) >= maxEmbyIDsFilter {
+					return itemListFilter{}, errors.New("too many Ids")
+				}
 				seen[id] = struct{}{}
 				f.ids = append(f.ids, id)
 			}
@@ -299,12 +302,12 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 
 	// Search path when SearchTerm is provided.
 	if searchTerm != "" {
-		fetchLimit := startIndex + limit + 1
+		fetchLimit := min(startIndex+limit+1, maxEmbyPageLimit)
 		if parentID > 0 {
 			fetchLimit = max(fetchLimit, 100)
 		}
 		if listFilter.hasPostFilters() {
-			fetchLimit = max(fetchLimit, 500)
+			fetchLimit = max(fetchLimit, maxEmbyPageLimit)
 		}
 		hits, err := a.catalog.Search(r.Context(), access, searchTerm, kinds, fetchLimit)
 		if err != nil {

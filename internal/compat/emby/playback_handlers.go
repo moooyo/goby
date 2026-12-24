@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -184,13 +185,20 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	if req.DeviceProfile != nil {
 		subProfiles = req.DeviceProfile.SubtitleProfiles
 	}
-	signSub := func(itemID, assetID int64, streamIndex int32) string {
-		return a.mintSubtitleTicket(principal, itemID, assetID, streamIndex)
+	var signSub func(itemID, assetID int64, streamIndex int32) string
+	if !isProbeOnly {
+		signSub = func(itemID, assetID int64, streamIndex int32) string {
+			return a.mintSubtitleTicket(principal, itemID, assetID, streamIndex)
+		}
 	}
 
 	mediaSources := make([]mediaSourceDto, 0, len(planned.Sources))
 	for _, src := range planned.Sources {
-		mediaSources = append(mediaSources, buildPlannedMediaSource(planned.Detail.ID, src.VersionLabel, src.Asset, src.Plan, subProfiles, src.Ticket, signSub, startMS))
+		assetToken := src.Ticket
+		if isProbeOnly {
+			assetToken = ""
+		}
+		mediaSources = append(mediaSources, buildPlannedMediaSource(planned.Detail.ID, src.VersionLabel, src.Asset, src.Plan, subProfiles, assetToken, signSub, startMS))
 	}
 
 	writeJSON(w, http.StatusOK, playbackInfoResponse{
@@ -230,7 +238,10 @@ func buildPlannedMediaSource(
 		ms.DefaultSubStreamIdx = &idx
 	}
 
-	streamURL := mediaplane.BuildStreamURL(asset.ID, plan, assetToken, startMS)
+	streamURL := ""
+	if assetToken != "" {
+		streamURL = mediaplane.BuildStreamURL(asset.ID, plan, assetToken, startMS)
+	}
 	if plan.Tier == playback.TierDirectPlay {
 		ms.SupportsDirectPlay = true
 		ms.SupportsDirectStream = true
@@ -374,6 +385,56 @@ func (a *Adapter) serveDirectStream(w http.ResponseWriter, r *http.Request, isAu
 		return
 	}
 
+	if principal.User.MaxActiveSessions > 0 {
+		if a.playstate == nil {
+			writeEmbyError(w, http.StatusServiceUnavailable, "cannot reserve playback")
+			return
+		}
+		var playSessionID int64
+		if rawPSID := strings.TrimSpace(queryParam(q, "PlaySessionId")); rawPSID != "" {
+			if parsed, parseErr := ParseFlexibleID(rawPSID); parseErr == nil && parsed > 0 {
+				playSessionID = parsed
+			}
+		}
+		now := a.now().UTC()
+		hasSlot := false
+		for _, st := range a.playstate.ActiveStreamsForUser(principal.User.ID, now) {
+			if principal.SessionID > 0 {
+				if st.SessionID == principal.SessionID {
+					hasSlot = true
+					break
+				}
+			} else if playSessionID > 0 && st.PlaybackID == playSessionID {
+				hasSlot = true
+				break
+			}
+		}
+		if !hasSlot {
+			ephemeralID, idErr := playstate.NewPlaybackID()
+			if idErr != nil {
+				writeEmbyError(w, http.StatusServiceUnavailable, "cannot reserve playback")
+				return
+			}
+			_, admitErr := a.playbackFacade.AdmitPlayback(r.Context(), playback.AdmitPlaybackRequest{
+				Principal:  principal,
+				PlaybackID: ephemeralID,
+				ItemID:     itemID,
+				AssetID:    asset.ID,
+				Tier:       string(playback.TierDirectPlay),
+			})
+			if errors.Is(admitErr, playstate.ErrConcurrencyLimit) {
+				w.Header().Set("Retry-After", "5")
+				writeEmbyError(w, http.StatusTooManyRequests, "maximum concurrent playback sessions reached")
+				return
+			}
+			if admitErr != nil {
+				writeEmbyError(w, http.StatusServiceUnavailable, "cannot reserve playback")
+				return
+			}
+			defer a.playstate.ReleasePlayback(context.WithoutCancel(r.Context()), ephemeralID)
+		}
+	}
+
 	a.admitAndServeDirect(w, r, principal, asset.ID, "")
 }
 
@@ -458,7 +519,52 @@ func (a *Adapter) resolveImageTarget(ctx context.Context, access catalog.UserAcc
 
 // GET/HEAD /emby/Items/{itemId}/Images/{imageType}
 func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
-	if a.catalog == nil || a.mediaPlane == nil {
+	if a.mediaPlane == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
+		return
+	}
+	rawItemID := strings.TrimSpace(r.PathValue("itemId"))
+	imageType := strings.ToLower(strings.TrimSpace(r.PathValue("imageType")))
+	if colID, isCol := decodeEmbyCollectionID(rawItemID); isCol {
+		if a.collections == nil {
+			writeEmbyError(w, http.StatusNotFound, "collection not found")
+			return
+		}
+		authRes, ok := a.authorizeEmbyMediaRequest(w, r, embyMediaAuthOptions{
+			AllowBlobTicket: true,
+			ExpectedAssetID: colID,
+		})
+		if !ok {
+			return
+		}
+		if imageType != "primary" && imageType != "thumb" {
+			writeEmbyError(w, http.StatusNotFound, "unsupported image type")
+			return
+		}
+		detail, err := a.collections.Get(r.Context(), collections.Actor{
+			UserID:  authRes.Access.UserID,
+			IsAdmin: authRes.Access.AllLibraries,
+		}, colID)
+		if err != nil {
+			writeEmbyCollectionsError(w, err)
+			return
+		}
+		blobKey := detail.Collection.PosterBlobKey
+		if blobKey == "" {
+			writeEmbyError(w, http.StatusNotFound, "image not found")
+			return
+		}
+		if authRes.SuppliedBlobKey != "" && blobKey != authRes.SuppliedBlobKey {
+			writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
+			return
+		}
+		if err := a.mediaPlane.ServeImage(r.Context(), w, r, parseImageRequest(r, blobKey)); err != nil {
+			writeMediaPlaneError(w, err)
+		}
+		return
+	}
+
+	if a.catalog == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
 		return
 	}
@@ -466,7 +572,6 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	imageType := strings.ToLower(strings.TrimSpace(r.PathValue("imageType")))
 
 	authRes, ok := a.authorizeEmbyMediaRequest(w, r, embyMediaAuthOptions{
 		AllowBlobTicket: true,

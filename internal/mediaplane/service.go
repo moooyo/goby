@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"path"
 	"reflect"
 	"sort"
@@ -251,6 +253,7 @@ type Config struct {
 	BlockCacheMaxInFlightBytes      int64 // max concurrent in-flight origin read bytes (default 32 MiB)
 	BlockCacheMaxForegroundRequests int   // max concurrent foreground origin storage requests (default 16)
 	GridDurationMS                  int64
+	TrustedProxies                  []string // proxy IPs/CIDRs permitted to supply X-Forwarded-Prefix
 	Now                             func() time.Time
 }
 
@@ -278,6 +281,7 @@ type Service struct {
 	remuxEngine         RemuxEngine
 	remuxFlights        *singleflight.Group[segcache.SegmentKey, remuxFlightResult]
 	gridMS              int64
+	trustedProxies      []netip.Prefix
 	now                 func() time.Time
 	indexCache          *mediaIndexCache
 	blockCacheOpts      BlockCacheOptions
@@ -354,6 +358,7 @@ func NewService(cfg Config) (*Service, error) {
 		remuxEngine:         cfg.RemuxEngine,
 		remuxFlights:        singleflight.New[segcache.SegmentKey, remuxFlightResult](defaultIndexLoadTimeout),
 		gridMS:              gridMS,
+		trustedProxies:      parseTrustedProxyPrefixes(cfg.TrustedProxies),
 		now:                 nowFn,
 		indexCache:          newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
 		blockCacheOpts: BlockCacheOptions{
@@ -830,4 +835,57 @@ func (s *Service) openSubtitleBlob(ctx context.Context, blobKey string, isExtern
 		return rc, size, nil
 	}
 	return nil, 0, ErrBlobNotFound
+}
+
+func parseTrustedProxyPrefixes(entries []string) []netip.Prefix {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]netip.Prefix, 0, len(entries))
+	for _, raw := range entries {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if strings.Contains(raw, "/") {
+			if p, err := netip.ParsePrefix(raw); err == nil {
+				out = append(out, p.Masked())
+			}
+			continue
+		}
+		if addr, err := netip.ParseAddr(raw); err == nil {
+			addr = addr.Unmap()
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return out
+}
+
+func (s *Service) isTrustedProxyRequest(r *http.Request) bool {
+	if s == nil || r == nil || len(s.trustedProxies) == 0 {
+		return false
+	}
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range s.trustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) forwardedPrefix(r *http.Request) string {
+	if !s.isTrustedProxyRequest(r) {
+		return ""
+	}
+	return sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix"))
 }

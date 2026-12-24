@@ -33,6 +33,8 @@ func ExtractBearerToken(authHeader string) (string, bool) {
 }
 
 // WriteJSON marshals payload as UTF-8 JSON and writes status and body to w.
+// When the caller has not explicitly set Cache-Control, it defaults to
+// "private, no-store" so sensitive JSON responses are never shared-cached.
 func WriteJSON(w http.ResponseWriter, status int, payload any) {
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -40,6 +42,9 @@ func WriteJSON(w http.ResponseWriter, status int, payload any) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	w.WriteHeader(status)
 	_, _ = w.Write(data)
 }

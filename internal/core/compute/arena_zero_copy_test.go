@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -461,4 +461,339 @@ func TestArenaRefCountReleasedOnCancelWhileSubscriberReading(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("arena Refs = %d after cancel and subscriber exit, want 0", arena.Refs())
+}
+
+func TestActiveStreamPrunesSupersededOpSeekArenasBeforeFinish(t *testing.T) {
+	a0, err := segcache.NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile(0): %v", err)
+	}
+	defer a0.Release()
+	a1, err := segcache.NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile(1): %v", err)
+	}
+	defer a1.Release()
+
+	st := newActiveStream(context.Background(), 1, streamIdentity{assetID: 1, profileHash: "p1", track: "video"}, 0)
+	defer st.cancel()
+
+	// Epoch 0: retain a0 and enter reader0.
+	r0 := st.enterReader()
+	if r0 != 0 {
+		t.Fatalf("r0 epoch = %d, want 0", r0)
+	}
+	if !st.retainArena(a0, 0) {
+		t.Fatal("retainArena(a0, 0) returned false")
+	}
+	if got := a0.Refs(); got != 2 {
+		t.Fatalf("a0 Refs after retain = %d, want 2", got)
+	}
+
+	// OpSeek to epoch 1 while reader0 is still reading epoch 0 -> a0 must stay retained until r0 leaves!
+	ep1, pruned := st.prepareInPlaceSeek(10, 4, true, false, false, 2)
+	releaseRetainedArenas(pruned)
+	if ep1 != 1 || len(pruned) != 0 || a0.Refs() != 2 {
+		t.Fatalf("while r0 active: ep1=%d pruned=%d a0.Refs=%d, want (1, 0, 2)", ep1, len(pruned), a0.Refs())
+	}
+
+	// New reader1 enters epoch 1 and a1 is retained on epoch 1.
+	r1 := st.enterReader()
+	if r1 != 1 {
+		t.Fatalf("r1 epoch = %d, want 1", r1)
+	}
+	if !st.retainArena(a1, 1) {
+		t.Fatal("retainArena(a1, 1) returned false")
+	}
+	// Stale pre-seek arena retain for epoch 0 must be rejected.
+	if st.retainArena(a0, 0) {
+		t.Fatal("stale retainArena(a0, 0) succeeded after seek to epoch 1")
+	}
+
+	// Once reader0 drains (even though reader1 is STILL active and st.finished == false!),
+	// a0 MUST be pruned, unpinned, and released immediately!
+	st.leaveReader(r0)
+	if got := a0.Refs(); got != 1 {
+		t.Fatalf("a0 Refs after r0 drained = %d, want 1 (released by activeStream before finish)", got)
+	}
+	if got := a1.Refs(); got != 2 {
+		t.Fatalf("a1 Refs while r1 active = %d, want 2", got)
+	}
+
+	// Reader1 drains, then OpSeek to epoch 2 -> a1 has zero readers and is returned immediately by prepareInPlaceSeek!
+	st.leaveReader(r1)
+	ep2, pruned2 := st.prepareInPlaceSeek(20, 4, true, false, true, 3)
+	releaseRetainedArenas(pruned2)
+	if ep2 != 2 || len(pruned2) != 1 || a1.Refs() != 1 {
+		t.Fatalf("epoch 2 prune: ep2=%d pruned=%d a1.Refs=%d, want (2, 1, 1)", ep2, len(pruned2), a1.Refs())
+	}
+	if !st.seekByTime.Load() || st.intentRev.Load() != 3 {
+		t.Fatalf("seek state = (seekByTime=%v, intentRev=%d), want (true, 3)", st.seekByTime.Load(), st.intentRev.Load())
+	}
+}
+
+type mockSeekableBatchRunner struct {
+	mu      sync.Mutex
+	seekCh  chan helperwire.SeekSpec
+	started chan struct{}
+}
+
+func (r *mockSeekableBatchRunner) BatchSize() int { return 4 }
+
+func (r *mockSeekableBatchRunner) RunStreamFrames(_ context.Context, _ SegmentRequest, _ func(int, mediaframe.Header, []byte, bool) error) error {
+	return errors.New("expected RunSeekableStreamWithHandle")
+}
+
+func (r *mockSeekableBatchRunner) SendSeek(spec helperwire.SeekSpec) error {
+	r.seekCh <- spec
+	return nil
+}
+
+func (r *mockSeekableBatchRunner) RunSeekableStreamWithHandle(
+	ctx context.Context,
+	req SegmentRequest,
+	handle *gpupool.Handle,
+	onLiveSeek func(LiveSeekController),
+	emit func(int, StreamPart, bool) error,
+) (*gpupool.Handle, error) {
+	if onLiveSeek != nil {
+		onLiveSeek(r)
+		defer onLiveSeek(nil)
+	}
+	emitSeg := func(epoch uint32, segIdx int) error {
+		return emit(segIdx, StreamPart{
+			Header: mediaframe.Header{
+				Type:        mediaframe.TypePart,
+				Flags:       mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
+				StreamEpoch: epoch,
+				SegIndex:    uint32(segIdx),
+			},
+			Data: []byte("SEG-PAYLOAD"),
+		}, true)
+	}
+	if err := emitSeg(0, req.SegmentIndex); err != nil {
+		return handle, err
+	}
+	select {
+	case <-r.started:
+	default:
+		close(r.started)
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return handle, ctx.Err()
+		case spec := <-r.seekCh:
+			if err := emitSeg(uint32(spec.SeekEpoch), spec.StartSeg); err != nil {
+				return handle, err
+			}
+		}
+	}
+}
+
+func TestInPlaceOpSeekUpdatesBatchWindowIntentRevAndSeekByTime(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer cache.Close()
+
+	runner := &mockSeekableBatchRunner{
+		seekCh:  make(chan helperwire.SeekSpec, 8),
+		started: make(chan struct{}),
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:    2,
+		BatchSegments:   4,
+		SeekBurstWindow: -1,
+		IdleTimeout:     -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	makeReq := func(seg int, seekByTime bool, rev int64) SegmentRequest {
+		return SegmentRequest{
+			SessionID:       77,
+			IntentRevision:  rev,
+			SeekByTime:      seekByTime,
+			AssetID:         301,
+			MediaRevision:   1,
+			ProfileHash:     "1080p",
+			Track:           "video",
+			SegmentIndex:    seg,
+			GridDurationMS:  4000,
+			TotalDurationMS: 400_000,
+			Mode:            ModeWindowCMAF,
+		}
+	}
+
+	// 1. Initial start at seg=0, rev=1, SeekByTime=false -> batch window (start=0, len=4, rev=1).
+	if _, err := sched.FetchSegment(ctx, makeReq(0, false, 1)); err != nil {
+		t.Fatalf("FetchSegment(0, rev=1): %v", err)
+	}
+	<-runner.started
+	k := sessionStreamKey{sessionID: 77, streamKey: streamIdentityFor(makeReq(0, false, 1))}
+
+	// Advance bt.intentRev to 5 (simulating a newer intent seen before OpSeek emit).
+	// 2. In-place OpSeek to seg=20, rev=5, SeekByTime=false -> MUST update batchStart=20, intentRev=5!
+	if _, err := sched.FetchSegment(ctx, makeReq(20, false, 5)); err != nil {
+		t.Fatalf("FetchSegment(20, rev=5): %v", err)
+	}
+	sched.mu.RLock()
+	bt := sched.sessionBatches[k]
+	gotStart, gotLen, gotRev := bt.batchStart, bt.batchLen, bt.intentRev
+	sched.mu.RUnlock()
+	if gotStart != 20 || gotLen != 4 || gotRev != 5 {
+		t.Fatalf("after OpSeek(20, rev=5): batch=(%d, %d, rev=%d), want (20, 4, rev=5)", gotStart, gotLen, gotRev)
+	}
+	if st := sched.Stats(); st.InPlaceSeeks < 1 {
+		t.Fatalf("expected InPlaceSeeks >= 1, got %d", st.InPlaceSeeks)
+	}
+
+	// 3. Prime first jump (seg=30, SeekByTime=true, rev=6), then repeated SeekByTime jump (seg=40, SeekByTime=true, rev=7).
+	//    Repeated SeekByTime clamps MaxBatchSegments=1 and keeps SeekByTime=true, so it MUST NOT overwrite batchLen with 1!
+	if _, err := sched.FetchSegment(ctx, makeReq(30, true, 6)); err != nil {
+		t.Fatalf("FetchSegment(30, SeekByTime=true, rev=6): %v", err)
+	}
+	if _, err := sched.FetchSegment(ctx, makeReq(40, true, 7)); err != nil {
+		t.Fatalf("FetchSegment(40, SeekByTime=true, rev=7): %v", err)
+	}
+	sched.mu.RLock()
+	bt = sched.sessionBatches[k]
+	if bt != nil && bt.batchLen == 1 {
+		sched.mu.RUnlock()
+		t.Fatalf("repeated SeekByTime OpSeek wrongly recorded 1-segment batch window: %+v", bt)
+	}
+	sched.mu.RUnlock()
+
+	// 4. Subsequent normal numbered OpSeek to seg=50, rev=8 -> MUST record batchStart=50, batchLen=4, rev=8!
+	if _, err := sched.FetchSegment(ctx, makeReq(50, false, 8)); err != nil {
+		t.Fatalf("FetchSegment(50, rev=8): %v", err)
+	}
+	sched.mu.RLock()
+	bt = sched.sessionBatches[k]
+	gotStart, gotLen, gotRev = bt.batchStart, bt.batchLen, bt.intentRev
+	sched.mu.RUnlock()
+	if gotStart != 50 || gotLen != 4 || gotRev != 8 {
+		t.Fatalf("after OpSeek(50, rev=8): batch=(%d, %d, rev=%d), want (50, 4, rev=8)", gotStart, gotLen, gotRev)
+	}
+}
+
+func TestDedicatedAudioPoolSeekContentionNoSpuriousPoolBusy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Real 1-slot gpupool.Pool as AudioPool so any audioSem / pinnedHandle desync
+	// immediately triggers a deadlock or spurious gpupool.ErrPoolBusy!
+	audioPool := gpupool.New(gpupool.Config{
+		HelperBin:      os.Args[0],
+		HelperArgs:     []string{"-test.run=^TestComputeArenaMockHelperSubprocess$"},
+		PoolSize:       1,
+		MinWarmProcs:   1,
+		AcquireWait:    300 * time.Millisecond,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  250 * time.Millisecond,
+		Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	})
+	t.Setenv(envArenaMockHelper, "1")
+	if err := audioPool.Start(ctx); err != nil {
+		t.Fatalf("audioPool.Start: %v", err)
+	}
+	defer func() { _ = audioPool.Close(context.Background()) }()
+
+	cache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer cache.Close()
+
+	runner := &HelperPoolRunner{
+		Pool:          audioPool,
+		AudioPool:     audioPool,
+		Hardware:      hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+		BatchSegments: 2,
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots: 2,
+		QueueTimeout: 4 * time.Second,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	makeAudioReq := func(sessionID int64, assetID int64, seg int, rev int64) SegmentRequest {
+		return SegmentRequest{
+			SessionID:       sessionID,
+			IntentRevision:  rev,
+			AssetID:         assetID,
+			MediaRevision:   1,
+			ProfileHash:     "audio-aac-2ch",
+			Track:           "audio-0",
+			SegmentIndex:    seg,
+			GridDurationMS:  4000,
+			TotalDurationMS: 400_000,
+			Mode:            ModeAudioCMAF,
+			AudioSpec: &hwspec.AudioTranscodeSpec{
+				Input:             "/tmp/fake-audio.mkv",
+				AudioStreamIndex:  0,
+				AudioCodec:        "aac",
+				Channels:          2,
+				StartMS:           int64(seg) * 4000,
+				SegmentDurationMS: 4000,
+			},
+		}
+	}
+
+	// Session 1 fires overlapping rapid seeks (so finishStream hits the exact
+	// retainSlot + pinnedHandle handoff branch!) while Session 2 concurrently
+	// competes for the 1-slot dedicated AudioPool.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var seekWG sync.WaitGroup
+		for i := range 8 {
+			seekWG.Add(1)
+			go func(step int) {
+				defer seekWG.Done()
+				req := makeAudioReq(101, 601, step*10, int64(step+1))
+				_, ferr := sched.FetchSegment(ctx, req)
+				if ferr != nil && !errors.Is(ferr, ErrPreempted) {
+					errCh <- ferr
+				}
+			}(i)
+			time.Sleep(15 * time.Millisecond)
+		}
+		seekWG.Wait()
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 4 {
+			req := makeAudioReq(202, 602, i*10, int64(i+1))
+			if _, ferr := sched.FetchSegment(ctx, req); ferr != nil {
+				errCh <- ferr
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for ferr := range errCh {
+		t.Fatalf("unexpected audio seek contention error (possible audioSem/pinnedHandle desync): %v", ferr)
+	}
+	if st := sched.Stats(); st.PoolBusyRejects != 0 {
+		t.Fatalf("PoolBusyRejects = %d, want 0", st.PoolBusyRejects)
+	}
 }

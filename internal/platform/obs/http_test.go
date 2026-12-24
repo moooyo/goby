@@ -16,7 +16,7 @@ func TestWrapObservabilityAndHelpers(t *testing.T) {
 	if got := ParseTraceparentID("00-00000000000000000000000000000000-00f067aa0ba902b7-01"); got != "" {
 		t.Fatalf("expected empty for all-zero trace id, got %q", got)
 	}
-	if got := RedactQuery("ticket=abc&limit=10&token=xyz"); got != "ticket=[REDACTED]&limit=10&token=[REDACTED]" {
+	if got := RedactQuery("ticket=abc&limit=10&token=xyz&X-Emby-Token=sec1&X-MediaBrowser-Token=sec2"); got != "ticket=[REDACTED]&limit=10&token=[REDACTED]&X-Emby-Token=[REDACTED]&X-MediaBrowser-Token=[REDACTED]" {
 		t.Fatalf("RedactQuery = %q", got)
 	}
 	if got := ClassifyRouteGroup("/api/v1/items", "/other"); got != "/api/v1" {

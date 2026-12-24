@@ -496,8 +496,10 @@ static int goby_pl_drm_format_info(
     int *out_depth,
     uint32_t *out_pixel_bytes,
     uint32_t *out_sub_w,
-    uint32_t *out_sub_h
+    uint32_t *out_sub_h,
+    int *out_swap_rg
 ) {
+    *out_swap_rg = 0;
     switch (drm_format) {
     case DRM_FORMAT_R8:
         *out_comps = 1;
@@ -507,12 +509,21 @@ static int goby_pl_drm_format_info(
         *out_sub_h = (layer_idx > 0) ? 2u : 1u;
         return 0;
     case DRM_FORMAT_GR88:
-    case DRM_FORMAT_RG88:
+        /* Little-endian [byte0=R, byte1=G] matches Vulkan R8G8 directly. */
         *out_comps = 2;
         *out_depth = 8;
         *out_pixel_bytes = 2;
         *out_sub_w = 2u;
         *out_sub_h = 2u;
+        return 0;
+    case DRM_FORMAT_RG88:
+        /* Little-endian [byte0=G, byte1=R] is swapped relative to Vulkan R8G8. */
+        *out_comps = 2;
+        *out_depth = 8;
+        *out_pixel_bytes = 2;
+        *out_sub_w = 2u;
+        *out_sub_h = 2u;
+        *out_swap_rg = 1;
         return 0;
 #ifdef DRM_FORMAT_R16
     case DRM_FORMAT_R16:
@@ -525,14 +536,21 @@ static int goby_pl_drm_format_info(
 #endif
 #ifdef DRM_FORMAT_GR1616
     case DRM_FORMAT_GR1616:
-#ifdef DRM_FORMAT_RG1616
-    case DRM_FORMAT_RG1616:
-#endif
         *out_comps = 2;
         *out_depth = 16;
         *out_pixel_bytes = 4;
         *out_sub_w = 2u;
         *out_sub_h = 2u;
+        return 0;
+#endif
+#ifdef DRM_FORMAT_RG1616
+    case DRM_FORMAT_RG1616:
+        *out_comps = 2;
+        *out_depth = 16;
+        *out_pixel_bytes = 4;
+        *out_sub_w = 2u;
+        *out_sub_h = 2u;
+        *out_swap_rg = 1;
         return 0;
 #endif
     default:
@@ -545,7 +563,8 @@ static int goby_pl_frame_from_vaapi(
     struct pl_dovi_metadata *dovi_buf,
     const struct AVFrame *va_frame,
     pl_tex planes[4],
-    int num_planes
+    int num_planes,
+    uint32_t swap_mask
 ) {
     if (!out || !va_frame || !va_frame->hw_frames_ctx || !va_frame->hw_frames_ctx->data) {
         return -1;
@@ -564,6 +583,11 @@ static int goby_pl_frame_from_vaapi(
     }
     for (int i = 0; i < num_planes; i++) {
         out->planes[i].texture = planes[i];
+        if ((swap_mask & (1u << i)) != 0u && out->planes[i].components >= 2) {
+            int tmp = out->planes[i].component_mapping[0];
+            out->planes[i].component_mapping[0] = out->planes[i].component_mapping[1];
+            out->planes[i].component_mapping[1] = tmp;
+        }
     }
 
 #ifdef PL_HAVE_LAV_DOLBY_VISION
@@ -588,7 +612,8 @@ int goby_pl_vaapi_export_import_tex(
     const struct AVFrame *va_frame,
     int writable,
     pl_tex out_planes[4],
-    int *out_num_planes
+    int *out_num_planes,
+    uint32_t *out_swap_mask
 ) {
 #if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
     if (!gpu || !va_frame || !out_planes || !out_num_planes) {
@@ -598,6 +623,9 @@ int goby_pl_vaapi_export_import_tex(
         out_planes[i] = NULL;
     }
     *out_num_planes = 0;
+    if (out_swap_mask) {
+        *out_swap_mask = 0;
+    }
 
     if (va_frame->format != AV_PIX_FMT_VAAPI ||
         !va_frame->hw_frames_ctx ||
@@ -659,6 +687,7 @@ int goby_pl_vaapi_export_import_tex(
     }
 
     enum pl_fmt_caps req_caps = writable ? PL_FMT_CAP_RENDERABLE : PL_FMT_CAP_SAMPLEABLE;
+    uint32_t swap_mask = 0;
 
     for (uint32_t l = 0; l < desc.num_layers; l++) {
         int num_comps = 0;
@@ -666,6 +695,7 @@ int goby_pl_vaapi_export_import_tex(
         uint32_t pixel_bytes = 0;
         uint32_t sub_w = 1;
         uint32_t sub_h = 1;
+        int swap_rg = 0;
         if (goby_pl_drm_format_info(
                 desc.layers[l].drm_format,
                 l,
@@ -673,9 +703,13 @@ int goby_pl_vaapi_export_import_tex(
                 &depth,
                 &pixel_bytes,
                 &sub_w,
-                &sub_h) != 0) {
+                &sub_h,
+                &swap_rg) != 0) {
             rc = -5;
             goto cleanup;
+        }
+        if (swap_rg) {
+            swap_mask |= (1u << l);
         }
         if (desc.layers[l].num_planes < 1) {
             rc = -6;
@@ -732,6 +766,9 @@ int goby_pl_vaapi_export_import_tex(
     }
 
     *out_num_planes = (int)desc.num_layers;
+    if (out_swap_mask) {
+        *out_swap_mask = swap_mask;
+    }
 
 cleanup:
     if (rc != 0) {
@@ -741,6 +778,9 @@ cleanup:
             }
         }
         *out_num_planes = 0;
+        if (out_swap_mask) {
+            *out_swap_mask = 0;
+        }
     }
     for (uint32_t i = 0; i < desc.num_objects && i < 4u; i++) {
         if (desc.objects[i].fd >= 0) {
@@ -760,6 +800,9 @@ cleanup:
     }
     if (out_num_planes) {
         *out_num_planes = 0;
+    }
+    if (out_swap_mask) {
+        *out_swap_mask = 0;
     }
     return -1;
 #endif
@@ -931,6 +974,9 @@ void goby_pl_copy_color_props(
     }
     if (strip_hdr) {
         goby_pl_strip_hdr_side_data(dst);
+    } else {
+        av_frame_remove_side_data(dst, AV_FRAME_DATA_DOVI_RPU_BUFFER);
+        av_frame_remove_side_data(dst, AV_FRAME_DATA_DOVI_METADATA);
     }
     dst->color_primaries = src->color_primaries;
     dst->color_trc = src->color_trc;
@@ -1222,6 +1268,10 @@ int goby_pl_render_frame(
     AVFrame *drm_src = NULL;
     AVFrame *cuda_mapped_src = NULL;
     AVFrame *cuda_mapped_dst = NULL;
+    /* When preserving HDR10 output (e.g. DV Profile 7 / 8.1 compatible base
+     * layer), skip Dolby Vision reshaping so libplacebo treats the frame as
+     * native BT.2020 PQ HDR10 instead of PL_COLOR_SYSTEM_DOLBYVISION. */
+    bool map_dovi = (preserve_hdr == 0);
     int rc = 0;
 
     if (src->format == AV_PIX_FMT_VAAPI) {
@@ -1244,7 +1294,7 @@ int goby_pl_render_frame(
                     struct pl_avframe_params map_src = {
                         .frame = drm_src,
                         .tex = src_tex,
-                        .map_dovi = true,
+                        .map_dovi = map_dovi,
                     };
                     if (pl_map_avframe_ex(gpu, &src_frame, &map_src)) {
                         src_mapped = true;
@@ -1260,13 +1310,19 @@ int goby_pl_render_frame(
             }
         }
         if (!src_mapped) {
+            struct pl_dovi_metadata *dovi_dst = map_dovi ? &src_dovi : NULL;
             if (io && io->src_vaapi_num_planes > 0) {
                 for (int i = 0; i < 4; i++) {
                     src_tex[i] = io->src_vaapi_planes[i];
                 }
                 src_borrowed = true;
                 if (goby_pl_frame_from_vaapi(
-                        &src_frame, &src_dovi, src, src_tex, io->src_vaapi_num_planes) != 0) {
+                        &src_frame,
+                        dovi_dst,
+                        src,
+                        src_tex,
+                        io->src_vaapi_num_planes,
+                        io->src_vaapi_swap_mask) != 0) {
                     rc = -2;
                     goto cleanup;
                 }
@@ -1275,9 +1331,16 @@ int goby_pl_render_frame(
                 goto cleanup;
             } else {
                 int src_num_planes = 0;
-                if (goby_pl_vaapi_export_import_tex(gpu, src, 0, src_tex, &src_num_planes) != 0 ||
+                uint32_t src_swap_mask = 0;
+                if (goby_pl_vaapi_export_import_tex(
+                        gpu, src, 0, src_tex, &src_num_planes, &src_swap_mask) != 0 ||
                     goby_pl_frame_from_vaapi(
-                        &src_frame, &src_dovi, src, src_tex, src_num_planes) != 0) {
+                        &src_frame,
+                        dovi_dst,
+                        src,
+                        src_tex,
+                        src_num_planes,
+                        src_swap_mask) != 0) {
                     rc = -2;
                     goto cleanup;
                 }
@@ -1311,7 +1374,7 @@ int goby_pl_render_frame(
                 struct pl_avframe_params map_src = {
                     .frame = cuda_mapped_src,
                     .tex = src_tex,
-                    .map_dovi = true,
+                    .map_dovi = map_dovi,
                 };
                 if (pl_map_avframe_ex(gpu, &src_frame, &map_src)) {
                     src_mapped = true;
@@ -1341,7 +1404,7 @@ int goby_pl_render_frame(
             struct pl_avframe_params map_src = {
                 .frame = cuda_mapped_src,
                 .tex = sw_tex,
-                .map_dovi = true,
+                .map_dovi = map_dovi,
             };
             if (!pl_map_avframe_ex(gpu, &src_frame, &map_src)) {
                 rc = -2;
@@ -1359,7 +1422,7 @@ int goby_pl_render_frame(
         struct pl_avframe_params map_src = {
             .frame = (AVFrame *)src,
             .tex = use_src_tex,
-            .map_dovi = true,
+            .map_dovi = map_dovi,
         };
         if (!pl_map_avframe_ex(gpu, &src_frame, &map_src)) {
             rc = -2;
@@ -1389,15 +1452,27 @@ int goby_pl_render_frame(
             }
             dst_borrowed = true;
             if (goby_pl_frame_from_vaapi(
-                    &dst_frame, NULL, dst, dst_tex, io->dst_vaapi_num_planes) != 0) {
+                    &dst_frame,
+                    NULL,
+                    dst,
+                    dst_tex,
+                    io->dst_vaapi_num_planes,
+                    io->dst_vaapi_swap_mask) != 0) {
                 rc = -3;
                 goto cleanup;
             }
         } else {
             int dst_num_planes = 0;
-            if (goby_pl_vaapi_export_import_tex(gpu, dst, 1, dst_tex, &dst_num_planes) != 0 ||
+            uint32_t dst_swap_mask = 0;
+            if (goby_pl_vaapi_export_import_tex(
+                    gpu, dst, 1, dst_tex, &dst_num_planes, &dst_swap_mask) != 0 ||
                 goby_pl_frame_from_vaapi(
-                    &dst_frame, NULL, dst, dst_tex, dst_num_planes) != 0) {
+                    &dst_frame,
+                    NULL,
+                    dst,
+                    dst_tex,
+                    dst_num_planes,
+                    dst_swap_mask) != 0) {
                 rc = -3;
                 goto cleanup;
             }
@@ -1502,7 +1577,9 @@ int goby_pl_render_frame(
         dst_frame.repr.levels = PL_COLOR_LEVELS_LIMITED;
     } else {
         dst_frame.color = src_frame.color;
-        dst_frame.repr.sys = src_frame.repr.sys;
+        dst_frame.repr.sys = (src_frame.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION)
+            ? PL_COLOR_SYSTEM_BT_2020_NC
+            : src_frame.repr.sys;
         dst_frame.repr.levels = src_frame.repr.levels;
         dst_frame.repr.dovi = NULL;
     }
@@ -1598,6 +1675,10 @@ int goby_pl_render_frame(
             pl_avframe_set_color(dst, dst_frame.color);
             pl_avframe_set_repr(dst, dst_frame.repr);
         } else if (src_is_hdr) {
+            /* HDR10 preservation drops DV RPU/metadata so downstream encoders
+             * emit clean HDR10 (BT.2020 PQ + MDCV/CLL) without stale DV RPU. */
+            av_frame_remove_side_data(dst, AV_FRAME_DATA_DOVI_RPU_BUFFER);
+            av_frame_remove_side_data(dst, AV_FRAME_DATA_DOVI_METADATA);
             pl_avframe_set_color(dst, dst_frame.color);
             pl_avframe_set_repr(dst, dst_frame.repr);
         } else {

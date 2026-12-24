@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -336,4 +337,190 @@ func TestBandwidthLimiterIdleEvictionAndMaxCap(t *testing.T) {
 			t.Fatalf("bucket count %d exceeded maxBuckets %d at uid=%d", n, bl.maxBuckets, uid)
 		}
 	}
+}
+
+func TestUserTokenBucketSustainedRateSingleAndConcurrentStreams(t *testing.T) {
+	const rateBps = 2 << 20 // 2 MiB/s
+	const chunk = 256 << 10 // 256 KiB
+
+	t.Run("single_stream_exact_1x_sustained_rate", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var bl bandwidthLimiter
+			tb := bl.bucketFor(1, rateBps)
+
+			// Drain the initial 1-second burst (2 MiB).
+			if err := tb.wait(context.Background(), rateBps); err != nil {
+				t.Fatalf("drain burst: %v", err)
+			}
+
+			// Transfer 20 MiB at 2 MiB/s -> must take ~10.0s (NOT 5.0s / 2x!).
+			start := time.Now()
+			const totalBytes = 20 << 20
+			for sent := 0; sent < totalBytes; sent += chunk {
+				if err := tb.wait(context.Background(), chunk); err != nil {
+					t.Fatalf("wait: %v", err)
+				}
+			}
+			elapsed := time.Since(start)
+			if elapsed < 9800*time.Millisecond || elapsed > 10200*time.Millisecond {
+				t.Fatalf("single stream 20 MiB @ 2 MiB/s took %s, want ~10s (effective %.2fx)",
+					elapsed, 10.0/elapsed.Seconds())
+			}
+		})
+	})
+
+	t.Run("four_concurrent_streams_exact_1x_aggregate_rate", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var bl bandwidthLimiter
+			tb := bl.bucketFor(2, rateBps)
+
+			// Drain the initial 1-second burst (2 MiB).
+			if err := tb.wait(context.Background(), rateBps); err != nil {
+				t.Fatalf("drain burst: %v", err)
+			}
+
+			// 4 concurrent streams x 5 MiB = 20 MiB total @ 2 MiB/s -> must take ~10.0s (NOT 2.0s / 5x!).
+			start := time.Now()
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					const perStream = 5 << 20
+					for sent := 0; sent < perStream; sent += chunk {
+						if err := tb.wait(context.Background(), chunk); err != nil {
+							t.Errorf("concurrent wait: %v", err)
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			elapsed := time.Since(start)
+			if elapsed < 9800*time.Millisecond || elapsed > 10200*time.Millisecond {
+				t.Fatalf("4 concurrent streams 20 MiB @ 2 MiB/s took %s, want ~10s (effective %.2fx)",
+					elapsed, 10.0/elapsed.Seconds())
+			}
+		})
+	})
+
+	t.Run("canceled_waiter_refunds_reserved_tokens", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var bl bandwidthLimiter
+			tb := bl.bucketFor(3, rateBps)
+			if err := tb.wait(context.Background(), rateBps); err != nil {
+				t.Fatalf("drain burst: %v", err)
+			}
+			cctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- tb.wait(cctx, rateBps)
+			}()
+			synctest.Wait()
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled wait err = %v, want context.Canceled", err)
+			}
+			// After refund, requesting 2 MiB must wait only 1s, not 2s.
+			start := time.Now()
+			if err := tb.wait(context.Background(), rateBps); err != nil {
+				t.Fatalf("follow-up wait: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed < 950*time.Millisecond || elapsed > 1050*time.Millisecond {
+				t.Fatalf("follow-up wait after cancel refund took %s, want ~1s", elapsed)
+			}
+		})
+	})
+}
+
+func TestDownloadLimitOuterPerUserCapAcrossManyPlaybackIDs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"a.mp4": []byte("0123456789")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewService(Config{MaxDownloadsPerUser: 2, Signer: newTestSigner(t), Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{7: {AssetID: 7, LibraryID: 1, RelPath: "a.mp4", FileSize: 10, Container: "mp4", MediaRevision: 1}}, backend: backend,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mintURL := func(userID, playbackID int64) string {
+			tok, _, err := s.MintAssetTicket(ticket.Claims{UserID: userID, SessionID: 1, PlaybackID: playbackID, AssetID: 7, MediaRevision: 1, AllowDirect: true}, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return "/media/v1/assets/7/direct?ticket=" + tok
+		}
+		h := s.Handler()
+		begin := func(ctx context.Context, path string) *heldRange {
+			r := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+			r.Header.Set("Range", "bytes=0-3")
+			w := &heldRange{httptest.NewRecorder(), make(chan struct{}), make(chan struct{}), make(chan struct{})}
+			go func() { defer close(w.done); h.ServeHTTP(w, r) }()
+			synctest.Wait()
+			return w
+		}
+
+		// User 1 opens 4 distinct PlaybackIDs -> all 4 admitted (outer per-user cap = 2*2 = 4).
+		var active []*heldRange
+		for pb := int64(10); pb < 14; pb++ {
+			w := begin(t.Context(), mintURL(1, pb))
+			select {
+			case <-w.started:
+			default:
+				t.Fatalf("expected user 1 playback %d to be admitted within outer cap 4", pb)
+			}
+			active = append(active, w)
+		}
+
+		// 4 more distinct PlaybackIDs queue on the outer per-user cap (waiting = 4).
+		var queued []*heldRange
+		for pb := int64(20); pb < 24; pb++ {
+			w := begin(t.Context(), mintURL(1, pb))
+			select {
+			case <-w.started:
+				t.Fatalf("user 1 playback %d bypassed outer per-user cap!", pb)
+			case <-w.done:
+				t.Fatalf("user 1 playback %d returned early: status=%d", pb, w.Code)
+			default:
+			}
+			queued = append(queued, w)
+		}
+
+		// 9th distinct PlaybackID MUST be rejected immediately with 503 Service Unavailable!
+		overflow := httptest.NewRecorder()
+		overflowReq := httptest.NewRequest(http.MethodGet, mintURL(1, 99), nil)
+		overflowReq.Header.Set("Range", "bytes=0-3")
+		h.ServeHTTP(overflow, overflowReq)
+		if overflow.Code != http.StatusServiceUnavailable {
+			t.Fatalf("overflow playback status = %d, want 503", overflow.Code)
+		}
+
+		// User 2 is completely isolated and admitted immediately.
+		u2 := begin(t.Context(), mintURL(2, 1))
+		select {
+		case <-u2.started:
+		default:
+			t.Fatal("user 2 blocked by user 1 outer cap")
+		}
+		close(u2.resume)
+		<-u2.done
+
+		// Release all active + queued downloads and verify zero map leaks.
+		for _, w := range active {
+			close(w.resume)
+			<-w.done
+		}
+		for _, w := range queued {
+			synctest.Wait()
+			close(w.resume)
+			<-w.done
+		}
+		for i := range s.downloads.shards {
+			if len(s.downloads.shards[i].lanes) != 0 || len(s.downloads.shards[i].users) != 0 {
+				t.Fatalf("download shard %d leaked lanes=%d users=%d", i, len(s.downloads.shards[i].lanes), len(s.downloads.shards[i].users))
+			}
+		}
+	})
 }

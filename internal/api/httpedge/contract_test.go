@@ -218,3 +218,60 @@ func TestOpMetaMaxBodyBytesAndBinaryRequestBody(t *testing.T) {
 	}
 }
 
+func TestJSONStringTagEmitsStringSchemaAndTypeScript(t *testing.T) {
+	type stringEncodedDTO struct {
+		PlaybackID int64  `json:"playback_id,string,omitempty"`
+		Count      int    `json:"count,string"`
+		PlainID    int64  `json:"plain_id"`
+		Flag       *bool  `json:"flag,string,omitempty"`
+	}
+	reg := NewRegistry(APIInfo{Title: "String Tag Test", Version: "1.0.0"})
+	reg.RenameType(stringEncodedDTO{}, "StringEncodedDTO")
+	reg.RegisterFieldOverride(stringEncodedDTO{}, "flag", FieldOverride{Nullable: true})
+	reg.RegisterSchema(stringEncodedDTO{})
+
+	oaBytes, err := reg.EmitOpenAPIJSON()
+	if err != nil {
+		t.Fatalf("EmitOpenAPIJSON: %v", err)
+	}
+	var doc struct {
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]map[string]any `json:"properties"`
+			} `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(oaBytes, &doc); err != nil {
+		t.Fatalf("unmarshal OpenAPI: %v", err)
+	}
+	props := doc.Components.Schemas["StringEncodedDTO"].Properties
+	if got := props["playback_id"]["type"]; got != "string" {
+		t.Fatalf("playback_id OpenAPI type = %v, want string", got)
+	}
+	if _, hasFormat := props["playback_id"]["format"]; hasFormat {
+		t.Fatalf("playback_id should not have int64 format when ,string encoded: %v", props["playback_id"])
+	}
+	if got := props["count"]["type"]; got != "string" {
+		t.Fatalf("count OpenAPI type = %v, want string", got)
+	}
+	if got := props["plain_id"]["type"]; got != "integer" {
+		t.Fatalf("plain_id OpenAPI type = %v, want integer", got)
+	}
+
+	tsBytes, err := reg.EmitTypeScriptSDK("StrTag", "test")
+	if err != nil {
+		t.Fatalf("EmitTypeScriptSDK: %v", err)
+	}
+	tsStr := string(tsBytes)
+	for _, want := range []string{
+		"playback_id?: string;",
+		"count: string;",
+		"plain_id: number;",
+		"flag?: string | null;",
+	} {
+		if !strings.Contains(tsStr, want) {
+			t.Errorf("TypeScript output missing %q:\n%s", want, tsStr)
+		}
+	}
+}
+

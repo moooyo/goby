@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { LOCKABLE_METADATA_FIELDS } from './lib/presets.ts';
 import {
+  artworkBrokenSlotKey,
+  clearBrokenArtworkSlot,
   CODEC_FORMATS,
   csvToList,
   describeMediaVersion,
@@ -205,4 +207,23 @@ test('CODEC_FORMATS exposes only read-only NFO import without internal jargon', 
   assert.deepEqual(CODEC_FORMATS, [
     { id: 'emby_nfo', label: '标准 NFO 元数据文件 (.nfo)', ext: '.nfo' },
   ]);
+});
+
+test('clearBrokenArtworkSlot clears broken flag matching artworkBrokenSlotKey without affecting sibling slots', () => {
+  const posterKey = artworkBrokenSlotKey(42, 'poster', '/media/v1/images/p1?ticket=a');
+  const backdropKey = artworkBrokenSlotKey(42, 'backdrop', '/media/v1/images/b1?ticket=a');
+  const otherItemKey = artworkBrokenSlotKey(99, 'poster', '/media/v1/images/p2?ticket=b');
+  const broken: Record<string, boolean> = {
+    [posterKey]: true,
+    [backdropKey]: true,
+    [otherItemKey]: true,
+  };
+
+  const cleared = clearBrokenArtworkSlot(broken, 42, 'poster');
+  assert.equal(Boolean(cleared[posterKey]), false);
+  assert.equal(cleared[backdropKey], true);
+  assert.equal(cleared[otherItemKey], true);
+
+  // Calling again when nothing is broken returns the same reference (no redundant re-render).
+  assert.equal(clearBrokenArtworkSlot(cleared, 42, 'poster'), cleared);
 });

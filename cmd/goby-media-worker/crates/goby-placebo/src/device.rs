@@ -340,6 +340,9 @@ impl PlGpuContext {
         }
         let renderer = unsafe { ffi::pl_renderer_create(log.as_raw(), gpu) };
         if renderer.is_null() {
+            unsafe {
+                ffi::pl_gpu_set_cache(gpu, ptr::null_mut());
+            }
             return Err("pl_renderer_create returned null".to_string());
         }
         Ok(Self {

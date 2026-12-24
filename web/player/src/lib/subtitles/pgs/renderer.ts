@@ -26,6 +26,14 @@ import type { GpuCompositorBackend, SubtitleBitmapItem } from '../gpuCompositor.
 export { computeVideoContentRect, type SubtitleVideoFitMode, type VideoContentRect };
 
 export const DEFAULT_PGS_DECODED_CUE_CACHE_SIZE = 12;
+const PGS_WINDOW_BACKOFF_BASE_MS = 1000;
+const PGS_WINDOW_BACKOFF_MAX_MS = 30_000;
+
+interface FailedPgsWindowState {
+  readonly permanent: boolean;
+  readonly attempts: number;
+  readonly nextRetryAtMs: number;
+}
 
 export interface PgsWindowManifestEntry {
   readonly index: number;
@@ -77,6 +85,7 @@ export interface PgsTrackSourceOptions {
   readonly resolveWindowUrl?: (rawUrl: string) => string;
   readonly maxCachedCues?: number;
   readonly workerClient?: BitmapDecodeWorkerClient;
+  readonly now?: () => number;
 }
 
 interface CachedPgsCueEntry {
@@ -134,6 +143,7 @@ export class PgsTrackSource implements BitmapTrackSource {
   private readonly workerClient: BitmapDecodeWorkerClient;
   private readonly usesSharedWorker: boolean;
   private readonly decodedCueCache: DecodedCueLru<string, CachedPgsCueEntry>;
+  private readonly now: () => number;
 
   private ctx: BitmapTrackSourceContext | null = null;
   private fullTrack: ParsedPgsTrack | null = null;
@@ -141,12 +151,15 @@ export class PgsTrackSource implements BitmapTrackSource {
   private manifestWindowSet = new Set<number>();
   private readonly loadedWindows = new Map<number, ParsedPgsTrack>();
   private readonly inflightWindows = new Map<number, AbortController>();
+  private readonly failedWindows = new Map<number, FailedPgsWindowState>();
+  private readonly failedCueKeys = new Set<string>();
   private disposed = false;
 
   constructor(options: PgsTrackSourceOptions) {
     this.url = options.url;
     this.manifestUrl = options.manifestUrl?.trim() ? options.manifestUrl.trim() : null;
     this.resolveWindowUrl = options.resolveWindowUrl ?? ((raw) => raw);
+    this.now = options.now ?? Date.now;
     this.usesSharedWorker = !options.workerClient;
     this.workerClient = options.workerClient ?? acquireSharedBitmapDecodeWorker();
     const configured = options.maxCachedCues ?? DEFAULT_PGS_DECODED_CUE_CACHE_SIZE;
@@ -182,6 +195,7 @@ export class PgsTrackSource implements BitmapTrackSource {
       ...this.manifest,
       window_url_template: trimmed,
     };
+    this.failedWindows.clear();
     this.ctx?.requestRepaint(true);
   }
 
@@ -213,6 +227,7 @@ export class PgsTrackSource implements BitmapTrackSource {
         ...this.manifest,
         window_url_template: refreshed,
       };
+      this.failedWindows.clear();
       this.ctx?.requestRepaint(true);
     }
   }
@@ -331,6 +346,9 @@ export class PgsTrackSource implements BitmapTrackSource {
     }
 
     const cacheKey = pgsCueCacheKey(activeTrack.trackId, found.index);
+    if (this.failedCueKeys.has(cacheKey)) {
+      return { key, items: [] };
+    }
     let decoded = this.decodedCueCache.touch(cacheKey)?.decoded ?? null;
     if (!decoded) {
       if (!this.workerClient.hasWorker) {
@@ -338,6 +356,8 @@ export class PgsTrackSource implements BitmapTrackSource {
         decoded = this.workerClient.decodePgsCueSync(activeTrack.trackId, found.index);
         if (decoded) {
           this.decodedCueCache.put(cacheKey, { trackId: activeTrack.trackId, decoded });
+        } else {
+          this.failedCueKeys.add(cacheKey);
         }
       } else {
         this.scheduleCueDecode(activeTrack.trackId, found.index, true);
@@ -389,6 +409,8 @@ export class PgsTrackSource implements BitmapTrackSource {
       ac.abort();
     }
     this.inflightWindows.clear();
+    this.failedWindows.clear();
+    this.failedCueKeys.clear();
     this.decodedCueCache.clear();
 
     if (this.fullTrack) {
@@ -418,6 +440,12 @@ export class PgsTrackSource implements BitmapTrackSource {
 
   private evictCuesForTrack(trackId: number): void {
     this.decodedCueCache.evictWhere((entry) => entry.trackId === trackId);
+    const prefix = `${trackId}:`;
+    for (const key of this.failedCueKeys) {
+      if (key.startsWith(prefix)) {
+        this.failedCueKeys.delete(key);
+      }
+    }
   }
 
   private isTrackLoaded(trackId: number): boolean {
@@ -450,7 +478,11 @@ export class PgsTrackSource implements BitmapTrackSource {
 
   private scheduleCueDecode(trackId: number, cueIndex: number, foreground: boolean): void {
     const cacheKey = pgsCueCacheKey(trackId, cueIndex);
-    if (this.disposed || !this.decodedCueCache.tryStartInflight(cacheKey, foreground)) {
+    if (
+      this.disposed ||
+      this.failedCueKeys.has(cacheKey) ||
+      !this.decodedCueCache.tryStartInflight(cacheKey, foreground)
+    ) {
       return;
     }
     void this.workerClient
@@ -467,8 +499,36 @@ export class PgsTrackSource implements BitmapTrackSource {
         }
       })
       .catch(() => {
-        this.decodedCueCache.finishInflight(cacheKey);
+        const shouldRepaint = this.decodedCueCache.finishInflight(cacheKey);
+        if (!this.disposed && this.isTrackLoaded(trackId)) {
+          this.failedCueKeys.add(cacheKey);
+          if (shouldRepaint) {
+            this.ctx?.requestRepaint(true);
+          }
+        }
       });
+  }
+
+  private recordFailedWindow(winIdx: number, permanent: boolean): void {
+    const prev = this.failedWindows.get(winIdx);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    if (permanent) {
+      this.failedWindows.set(winIdx, {
+        permanent: true,
+        attempts,
+        nextRetryAtMs: Number.POSITIVE_INFINITY,
+      });
+      return;
+    }
+    const delayMs = Math.min(
+      PGS_WINDOW_BACKOFF_MAX_MS,
+      PGS_WINDOW_BACKOFF_BASE_MS * 2 ** (attempts - 1),
+    );
+    this.failedWindows.set(winIdx, {
+      permanent: false,
+      attempts,
+      nextRetryAtMs: this.now() + delayMs,
+    });
   }
 
   private windowIndexForSec(timeSec: number): number {
@@ -497,12 +557,21 @@ export class PgsTrackSource implements BitmapTrackSource {
         this.inflightWindows.delete(winIdx);
       }
     }
+    // Clear transient retry backoffs outside the active window span; keep permanent tombstones.
+    for (const [winIdx, failed] of this.failedWindows) {
+      if (!failed.permanent && (winIdx < keepMin || winIdx > keepMax)) {
+        this.failedWindows.delete(winIdx);
+      }
+    }
 
+    const nowMs = this.now();
     const targets = [curWin, curWin + 1];
     let curPromise: Promise<void> | null = null;
     for (const winIdx of targets) {
       if (!this.manifestWindowSet.has(winIdx)) continue;
       if (this.loadedWindows.has(winIdx) || this.inflightWindows.has(winIdx)) continue;
+      const failed = this.failedWindows.get(winIdx);
+      if (failed && (failed.permanent || nowMs < failed.nextRetryAtMs)) continue;
       const p = this.fetchAndLoadWindow(winIdx);
       if (winIdx === curWin) {
         curPromise = p;
@@ -531,6 +600,10 @@ export class PgsTrackSource implements BitmapTrackSource {
         credentials: 'omit',
       });
       if (!resp.ok) {
+        if (!this.disposed && !ac.signal.aborted && !ctx.signal.aborted) {
+          const isPermanent = resp.status === 401 || resp.status === 403 || resp.status === 404;
+          this.recordFailedWindow(winIdx, isPermanent);
+        }
         return;
       }
       const buffer = await resp.arrayBuffer();
@@ -547,10 +620,13 @@ export class PgsTrackSource implements BitmapTrackSource {
         this.evictCuesForTrack(prev.trackId);
         this.workerClient.releasePgs(prev.trackId);
       }
+      this.failedWindows.delete(winIdx);
       this.loadedWindows.set(winIdx, parsed);
       ctx.requestRepaint(true);
     } catch {
-      // Aborted seek or transient window fetch failure: ignore cleanly.
+      if (!this.disposed && !ac.signal.aborted && !ctx.signal.aborted) {
+        this.recordFailedWindow(winIdx, false);
+      }
     } finally {
       ctx.signal.removeEventListener('abort', onMasterAbort);
       if (this.inflightWindows.get(winIdx) === ac) {

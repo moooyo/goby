@@ -290,3 +290,28 @@ func TestPG17ReplaceContainerChaptersUnnestPromotesAndPreservesManual(t *testing
 		t.Fatalf("chapter marker count = (%d, %v), want (3, nil)", chapCount, err)
 	}
 }
+
+type noopBackendOpener struct{}
+
+func (noopBackendOpener) BackendForURI(string) (storage.Backend, error) {
+	return storage.NewMemoryBackend(), nil
+}
+
+func TestPG17ResolveLibraryTargetExcludesSoftDeletedLibraries(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+	var activeID, deletedID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Active', 'movie', '/active') RETURNING id`).Scan(&activeID); err != nil {
+		t.Fatalf("insert active lib: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri, deleted_at) VALUES ('Deleted', 'movie', '/deleted', now()) RETURNING id`).Scan(&deletedID); err != nil {
+		t.Fatalf("insert deleted lib: %v", err)
+	}
+
+	if _, err := ResolveLibraryTarget(ctx, pool, noopBackendOpener{}, activeID); err != nil {
+		t.Fatalf("ResolveLibraryTarget(active): %v", err)
+	}
+	if _, err := ResolveLibraryTarget(ctx, pool, noopBackendOpener{}, deletedID); err == nil {
+		t.Fatal("ResolveLibraryTarget(deleted) succeeded, want not-found error")
+	}
+}

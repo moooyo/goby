@@ -452,6 +452,7 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, _ *http.Request, _ identi
 	}
 
 	w.Header().Set("Content-Type", obs.OpenMetricsContentType)
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(obs.FormatNodeOpenMetrics(snap)))
 }

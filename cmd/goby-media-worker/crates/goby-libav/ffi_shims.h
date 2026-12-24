@@ -12,6 +12,8 @@
 
 int goby_averror_eagain(void);
 int goby_averror_enomem(void);
+int goby_averror_eio(void);
+int goby_averror_invaliddata(void);
 int goby_averror_eof(void);
 int goby_averror_exit(void);
 int goby_averror_unknown(void);

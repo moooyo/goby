@@ -75,8 +75,28 @@ test('PlayerApiClient.getEventsUrl omits access_token on same-origin cookie auth
     'https://media.example.com/api/v1/events?access_token=tok%2B1%2F2%3D3',
   );
 
-  // Same-origin client relies on HttpOnly goby_session cookie with zero ?access_token= leakage.
+  // Same-origin client relies on HttpOnly goby_session cookie with zero ?access_token= leakage,
+  // and never persists raw access tokens into localStorage.
   const localClient = new PlayerApiClient('', storage);
+  assert.equal(localClient.getEventsUrl('http://127.0.0.1:18080'), null);
+  localClient.setSession({
+    token: '',
+    sessionId: 8,
+    user: {
+      id: 1,
+      username: 'alice',
+      role: 'user',
+      disabled: false,
+      allow_transcode: true,
+      allow_download: false,
+      max_bitrate_bps: 0,
+      max_active_sessions: 0,
+      policy_version: 1,
+      auth_gen: 1,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    },
+  });
   assert.equal(
     localClient.getEventsUrl('http://127.0.0.1:18080'),
     'http://127.0.0.1:18080/api/v1/events',

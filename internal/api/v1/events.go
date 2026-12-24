@@ -1,7 +1,9 @@
 package apiv1
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -17,6 +19,13 @@ import (
 const (
 	defaultEventsPingInterval = 30 * time.Second
 	eventsOutboundQueueCap    = 64
+	maxSSEClientsPerUser      = 16
+	maxSSEClientsGlobal       = 4096
+)
+
+var (
+	errEventHubClosed        = errors.New("event hub closed")
+	errEventHubLimitExceeded = errors.New("event hub connection limit exceeded")
 )
 
 // RealtimeEventType enumerates native /api/v1/events SSE event discriminators.
@@ -80,6 +89,7 @@ type eventHub struct {
 	mu      sync.RWMutex
 	closed  bool
 	clients map[*sseClient]struct{}
+	perUser map[int64]int
 }
 
 func newEventHub(nowFn func() time.Time, pingInterval time.Duration) *eventHub {
@@ -93,6 +103,7 @@ func newEventHub(nowFn func() time.Time, pingInterval time.Duration) *eventHub {
 		now:          nowFn,
 		pingInterval: pingInterval,
 		clients:      make(map[*sseClient]struct{}),
+		perUser:      make(map[int64]int),
 	}
 }
 
@@ -176,19 +187,35 @@ func (h *Handler) NotifyJobsChangedWithReason(reason string) {
 	h.events.pushAdminSignal(EventTypeJobsChanged, reason)
 }
 
-func (hub *eventHub) register(c *sseClient) bool {
+func (hub *eventHub) register(c *sseClient) error {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	if hub.closed {
-		return false
+		return errEventHubClosed
+	}
+	if len(hub.clients) >= maxSSEClientsGlobal || hub.perUser[c.userID] >= maxSSEClientsPerUser {
+		return errEventHubLimitExceeded
 	}
 	hub.clients[c] = struct{}{}
-	return true
+	hub.perUser[c.userID]++
+	return nil
+}
+
+func (hub *eventHub) removeClientLocked(c *sseClient) {
+	if _, existed := hub.clients[c]; !existed {
+		return
+	}
+	delete(hub.clients, c)
+	if n := hub.perUser[c.userID] - 1; n <= 0 {
+		delete(hub.perUser, c.userID)
+	} else {
+		hub.perUser[c.userID] = n
+	}
 }
 
 func (hub *eventHub) unregister(c *sseClient) {
 	hub.mu.Lock()
-	delete(hub.clients, c)
+	hub.removeClientLocked(c)
 	hub.mu.Unlock()
 }
 
@@ -210,7 +237,7 @@ func (hub *eventHub) removeMatching(pred func(*sseClient) bool) []*sseClient {
 	var out []*sseClient
 	for c := range hub.clients {
 		if pred(c) {
-			delete(hub.clients, c)
+			hub.removeClientLocked(c)
 			out = append(out, c)
 		}
 	}
@@ -226,7 +253,7 @@ func (hub *eventHub) Close() error {
 	clients := make([]*sseClient, 0, len(hub.clients))
 	for c := range hub.clients {
 		clients = append(clients, c)
-		delete(hub.clients, c)
+		hub.removeClientLocked(c)
 	}
 	hub.mu.Unlock()
 	for _, c := range clients {
@@ -384,6 +411,18 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request, principal
 		return
 	}
 
+	ctx := r.Context()
+	if !principal.ExpiresAt.IsZero() {
+		remaining := principal.ExpiresAt.Sub(h.now().UTC())
+		if remaining <= 0 {
+			httpedge.WriteError(w, http.StatusUnauthorized, "unauthorized", "session expired")
+			return
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, remaining)
+		defer cancel()
+	}
+
 	client := &sseClient{
 		sessionID: principal.SessionID,
 		userID:    principal.User.ID,
@@ -392,7 +431,11 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request, principal
 		ch:        make(chan []byte, eventsOutboundQueueCap),
 		done:      make(chan struct{}),
 	}
-	if !h.events.register(client) {
+	if err := h.events.register(client); err != nil {
+		if errors.Is(err, errEventHubLimitExceeded) {
+			httpedge.WriteError(w, http.StatusTooManyRequests, "too_many_connections", "too many concurrent event stream connections")
+			return
+		}
 		httpedge.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "server shutting down")
 		return
 	}
@@ -417,7 +460,6 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request, principal
 	pingTicker := time.NewTicker(h.events.pingInterval)
 	defer pingTicker.Stop()
 
-	ctx := r.Context()
 	for {
 		select {
 		case <-ctx.Done():

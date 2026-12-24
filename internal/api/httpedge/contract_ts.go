@@ -124,7 +124,18 @@ func (r *Registry) writeTSFields(buf *bytes.Buffer, fields []structFieldInfo) {
 		if f.optional {
 			opt = "?"
 		}
-		fmt.Fprintf(buf, "  %s%s: %s;\n", tsPropKey(f.jsonName), opt, r.tsTypeExpr(f.fieldType, f.override))
+		typeExpr := r.tsTypeExpr(f.fieldType, f.override)
+		if f.jsonAsString && isJSONStringEncodable(f.fieldType) {
+			if len(f.override.Enum) > 0 {
+				typeExpr = tsEnumUnion(f.override.Enum)
+			} else {
+				typeExpr = "string"
+			}
+			if f.override.Nullable {
+				typeExpr += " | null"
+			}
+		}
+		fmt.Fprintf(buf, "  %s%s: %s;\n", tsPropKey(f.jsonName), opt, typeExpr)
 	}
 }
 

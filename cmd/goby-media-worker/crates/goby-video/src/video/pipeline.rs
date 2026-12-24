@@ -348,7 +348,7 @@ impl<'a> VideoDemuxDecoder<'a> {
             in_vstream_tb: self.timing.in_vstream_tb,
             is_seekable: true,
             trim_enabled,
-            first_ts_seen: start_time != nopts,
+            first_ts_seen: start_time != nopts || start_ms > 0,
             base_us,
             target_start_us,
             rel_origin_set: trim_enabled,
@@ -467,7 +467,7 @@ impl<'a> VideoDemuxDecoder<'a> {
 
                 let bitmap_cue = if frame_us != nopts {
                     self.sub_burner
-                        .as_deref()
+                        .as_deref_mut()
                         .and_then(|b| b.active_cue_snapshot(frame_us))
                 } else {
                     None
@@ -632,7 +632,9 @@ struct DemuxTimingState {
 
 impl DemuxTimingState {
     unsafe fn observe_packet_ts(&mut self, pkt: *const ffi::AVPacket, pre_roll_ms: i64, nopts: i64) {
-        if self.first_ts_seen {
+        // Never overwrite an explicit seek target/origin with the backward-seeked
+        // pre-roll keyframe PTS when container `start_time == AV_NOPTS_VALUE`.
+        if self.first_ts_seen || (self.is_seekable && self.trim_enabled) {
             return;
         }
         let pkt_ts = if (*pkt).pts != nopts {
@@ -1052,6 +1054,7 @@ pub fn run_window_cmaf(
         cancel,
     );
 
+    let mut cached_session = false;
     if (res.ok || res.canceled) && !cancel.is_shutdown() {
         if let Some(key) = session_key {
             if ifmt.is_seekable() {
@@ -1080,9 +1083,15 @@ pub fn run_window_cmaf(
                         ifmt,
                         _vdec_opaque: hw_dec_op,
                     });
+                    cached_session = true;
                 }
             }
         }
+    }
+    if !cached_session {
+        // Destroy cached libplacebo textures before local `vdec_ctx` and its
+        // AVHWFramesContext drop at function exit.
+        hw.clear_placebo_tex_pool();
     }
 
     res
@@ -1189,7 +1198,7 @@ fn run_window_cmaf_body(
         in_vstream_tb,
         is_seekable,
         trim_enabled,
-        first_ts_seen: start_time != nopts,
+        first_ts_seen: start_time != nopts || (is_seekable && job.start_ms > 0),
         base_us,
         target_start_us,
         rel_origin_set: trim_enabled,
@@ -1404,6 +1413,7 @@ fn run_window_cmaf_unified(
     } = vp;
 
     let stop = AtomicBool::new(false);
+    let stage1_done = AtomicBool::new(false);
     let (q1_tx, q1_rx) = mpsc::sync_channel::<Stage1Event>(PIPELINE_Q1_CAPACITY);
     let (q2_tx, q2_rx) = mpsc::sync_channel::<Stage2Event>(PIPELINE_Q2_CAPACITY);
     let (ret_q1_tx, ret_q1_rx) = mpsc::sync_channel::<SendAvFrame>(Q1_FRAME_RING_SIZE);
@@ -1419,33 +1429,84 @@ fn run_window_cmaf_unified(
         // Stage 1 (Thread 1): Demux + Video Decode + Interleaved Bitmap Sub
         // -------------------------------------------------------------------
         let stop_s1 = &stop;
+        let stage1_done_s1 = &stage1_done;
         let cancel_s1 = cancel.as_ref();
         let mut stage1_duration_ms = active_duration_ms;
         let s1_handle = scope.spawn(move || -> Result<(), JobResult> {
             let should_stop =
                 || stop_s1.load(Ordering::Acquire) || cancel_s1.is_canceled_or_shutdown();
             let mut stage1_result: Result<(), JobResult> = Ok(());
+            let mut q1_closed = false;
 
             if let Some(first_msg) = initial_frame {
                 if cancel_s1.has_seek() {
                     drop(first_msg);
                 } else if should_stop() || q1_tx.send(Stage1Event::Frame(first_msg)).is_err() {
+                    stage1_done_s1.store(true, Ordering::SeqCst);
                     drop(q1_tx);
                     drop(ret_q1_rx);
                     return Ok(());
                 }
             }
 
-            while !should_stop() {
-                if let Some(seek_req) = cancel_s1.take_seek() {
-                    match demux_dec.apply_seek(seek_req, default_grid_ms, initial_duration_ms) {
-                        Ok((barrier, new_dur_ms)) => {
-                            stage1_duration_ms = new_dur_ms;
-                            if q1_tx.send(Stage1Event::SeekReset(barrier)).is_err() {
+            loop {
+                while !should_stop() {
+                    if let Some(seek_req) = cancel_s1.take_seek() {
+                        match demux_dec.apply_seek(seek_req, default_grid_ms, initial_duration_ms) {
+                            Ok((barrier, new_dur_ms)) => {
+                                stage1_duration_ms = new_dur_ms;
+                                if q1_tx.send(Stage1Event::SeekReset(barrier)).is_err() {
+                                    q1_closed = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(err) => {
+                                stop_s1.store(true, Ordering::Release);
+                                stage1_result = Err(err);
                                 break;
                             }
-                            continue;
                         }
+                    }
+
+                    match demux_dec.next_frame(&should_stop, cancel_s1, Some(&ret_q1_rx)) {
+                        Ok(DemuxDecodeEvent::SeekPending) => continue,
+                        Ok(DemuxDecodeEvent::Frame {
+                            frame,
+                            frame_us,
+                            bitmap_cue,
+                        }) => {
+                            let Some(rel_us) = demux_dec.compute_rel_us_and_advance(
+                                frame_us,
+                                step_us,
+                                stage1_duration_ms,
+                            ) else {
+                                drop(frame);
+                                if cancel_s1.has_seek() {
+                                    continue;
+                                }
+                                break;
+                            };
+                            if q1_tx
+                                .send(Stage1Event::Frame(DecodedFrameMsg {
+                                    frame: SendAvFrame(frame),
+                                    frame_us,
+                                    rel_us,
+                                    bitmap_cue,
+                                }))
+                                .is_err()
+                            {
+                                q1_closed = true;
+                                break;
+                            }
+                        }
+                        Ok(DemuxDecodeEvent::Eof) => {
+                            if cancel_s1.has_seek() {
+                                continue;
+                            }
+                            break;
+                        }
+                        Ok(DemuxDecodeEvent::Stopped) => break,
                         Err(err) => {
                             stop_s1.store(true, Ordering::Release);
                             stage1_result = Err(err);
@@ -1454,49 +1515,20 @@ fn run_window_cmaf_unified(
                     }
                 }
 
-                match demux_dec.next_frame(&should_stop, cancel_s1, Some(&ret_q1_rx)) {
-                    Ok(DemuxDecodeEvent::SeekPending) => continue,
-                    Ok(DemuxDecodeEvent::Frame {
-                        frame,
-                        frame_us,
-                        bitmap_cue,
-                    }) => {
-                        let Some(rel_us) = demux_dec.compute_rel_us_and_advance(
-                            frame_us,
-                            step_us,
-                            stage1_duration_ms,
-                        ) else {
-                            drop(frame);
-                            if cancel_s1.has_seek() {
-                                continue;
-                            }
-                            break;
-                        };
-                        if q1_tx
-                            .send(Stage1Event::Frame(DecodedFrameMsg {
-                                frame: SendAvFrame(frame),
-                                frame_us,
-                                rel_us,
-                                bitmap_cue,
-                            }))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(DemuxDecodeEvent::Eof) => {
-                        if cancel_s1.has_seek() {
-                            continue;
-                        }
-                        break;
-                    }
-                    Ok(DemuxDecodeEvent::Stopped) => break,
-                    Err(err) => {
-                        stop_s1.store(true, Ordering::Release);
-                        stage1_result = Err(err);
-                        break;
-                    }
+                // Dekker SeqCst handoff: publish stage1_done BEFORE re-checking
+                // has_seek(). Either Stage 1 sees a late OpSeek and resumes to
+                // service it, or Stage 2/3 observes stage1_done == true and
+                // finishes encoding the remaining tail frames without dropping them.
+                stage1_done_s1.store(true, Ordering::SeqCst);
+                if stage1_result.is_ok()
+                    && !q1_closed
+                    && !should_stop()
+                    && cancel_s1.has_seek()
+                {
+                    stage1_done_s1.store(false, Ordering::SeqCst);
+                    continue;
                 }
+                break;
             }
 
             drop(q1_tx);
@@ -1508,6 +1540,7 @@ fn run_window_cmaf_unified(
         // Stage 3 (Thread 3): Encode + CMAF Arena write
         // -------------------------------------------------------------------
         let stop_s3 = &stop;
+        let stage1_done_s3 = &stage1_done;
         let cancel_s3 = cancel.as_ref();
         let mut stage3_start_ms = active_start_ms;
         let s3_handle = scope.spawn(move || -> Result<(), JobResult> {
@@ -1582,7 +1615,7 @@ fn run_window_cmaf_unified(
                             frame: SendAvFrame(mut dst_frame),
                             rel_us,
                         } = msg;
-                        if cancel_s3.has_seek() {
+                        if cancel_s3.has_seek() && !stage1_done_s3.load(Ordering::SeqCst) {
                             // Discard pre-seek frame immediately so Q2 drains and Stage 1
                             // processes the pending OpSeek without delay.
                             recycle_av_frame(dst_frame, &ret_q2_tx);
@@ -1698,7 +1731,7 @@ fn run_window_cmaf_unified(
                         bitmap_cue,
                     } = msg;
 
-                    if cancel.has_seek() {
+                    if cancel.has_seek() && !stage1_done.load(Ordering::SeqCst) {
                         // Fast-drain pre-seek frames so Stage 1 unblocks and seeks immediately.
                         recycle_av_frame(src_frame, &ret_q1_tx);
                         continue;

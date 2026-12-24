@@ -441,6 +441,17 @@ func (r *HelperPoolRunner) RunSeekableStreamWithHandle(
 			ErrUnsupportedInput, req.AssetID, req.MediaRevision)
 	}
 
+	var releaseBurn func()
+	if req.PinBurnAssets != nil {
+		rb, pinErr := req.PinBurnAssets(ctx)
+		if pinErr != nil {
+			releaseHandle()
+			return nil, pinErr
+		}
+		releaseBurn = rb
+		defer releaseBurn()
+	}
+
 	var ephemeralSubTmp string
 	defer func() {
 		if ephemeralSubTmp != "" {

@@ -2514,3 +2514,175 @@ test('E9 sibling isolation: buffered seek resumes only orphaned video lane witho
     URL.revokeObjectURL = origRevokeObjectURL;
   }
 });
+
+test('FIFO dispatch queue prevents re-entrant VERIFY_BUFFERED_SUPPLY from corrupting pending track switch epoch', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock-fifo-dispatch';
+  URL.revokeObjectURL = () => undefined;
+
+  const requestedUrls: string[] = [];
+  let releaseUnbufferedVideo: (() => void) | null = null;
+  let releaseUnbufferedAudio: (() => void) | null = null;
+  const variantEvents: string[] = [];
+  const audioEvents: number[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(urlStr.includes('/720p/') ? 2 : 1));
+    }
+    // Hold the unbuffered seek at 100s (seg 25) so FSM remains in phase='seeking'.
+    if (urlStr.includes('/seg/25.m4s') || urlStr.includes('from_ms=100000')) {
+      await new Promise<void>((resolve, reject) => {
+        if (urlStr.includes('/video/')) releaseUnbufferedVideo = resolve;
+        else releaseUnbufferedAudio = resolve;
+        init?.signal?.addEventListener('abort', () =>
+          reject(new DOMException('Aborted', 'AbortError')),
+        );
+      });
+    }
+    const segMatch = /\/seg\/(\d+)\.m4s/.exec(urlStr);
+    const fromMatch = /from_ms=(\d+)/.exec(urlStr);
+    const idx = segMatch ? Number(segMatch[1]) : fromMatch ? Math.floor(Number(fromMatch[1]) / 4000) : 0;
+    return makeStreamResponse(makeCmafFragment(idx), {
+      'X-Goby-Seg-Index': String(idx),
+      'X-Goby-Seg-Count': '3',
+      'X-Goby-Seg-End-MS': String((idx + 1) * 4000),
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 120_000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/9/video/1080p/init.mp4',
+        segment_url_template: '/media/v1/assets/9/video/1080p/seg/{index}.m4s',
+        seek_url_template: '/media/v1/assets/9/video/1080p/seg/at.m4s?from_ms={ms}',
+      },
+      video_variants: [
+        {
+          id: '1080p',
+          label: '1080p',
+          width: 1920,
+          height: 1080,
+          bitrate_bps: 8_000_000,
+          codec: 'avc1.640028',
+          init_url: '/media/v1/assets/9/video/1080p/init.mp4',
+          segment_url_template: '/media/v1/assets/9/video/1080p/seg/{index}.m4s',
+          seek_url_template: '/media/v1/assets/9/video/1080p/seg/at.m4s?from_ms={ms}',
+        },
+        {
+          id: '720p',
+          label: '720p',
+          width: 1280,
+          height: 720,
+          bitrate_bps: 4_000_000,
+          codec: 'avc1.640028',
+          init_url: '/media/v1/assets/9/video/720p/init.mp4',
+          segment_url_template: '/media/v1/assets/9/video/720p/seg/{index}.m4s',
+          seek_url_template: '/media/v1/assets/9/video/720p/seg/at.m4s?from_ms={ms}',
+        },
+      ],
+      audio: {
+        codec: 'mp4a.40.2',
+        init_url: '/media/v1/assets/9/audio-1/init.mp4',
+        segment_url_template: '/media/v1/assets/9/audio-1/seg/{index}.m4s',
+        seek_url_template: '/media/v1/assets/9/audio-1/seg/at.m4s?from_ms={ms}',
+      },
+      audio_tracks: [
+        {
+          index: 1,
+          codec: 'mp4a.40.2',
+          channels: 2,
+          is_default: true,
+          init_url: '/media/v1/assets/9/audio-1/init.mp4',
+          segment_url_template: '/media/v1/assets/9/audio-1/seg/{index}.m4s',
+          seek_url_template: '/media/v1/assets/9/audio-1/seg/at.m4s?from_ms={ms}',
+        },
+        {
+          index: 2,
+          codec: 'mp4a.40.2',
+          channels: 2,
+          is_default: false,
+          init_url: '/media/v1/assets/9/audio-2/init.mp4',
+          segment_url_template: '/media/v1/assets/9/audio-2/seg/{index}.m4s',
+          seek_url_template: '/media/v1/assets/9/audio-2/seg/at.m4s?from_ms={ms}',
+        },
+      ],
+    };
+
+    let player!: NativeMediaFramePlayer;
+    player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        rapidSeekDebounceMs: 25,
+        onVideoVariantChanged: (variant) => {
+          variantEvents.push(variant.id);
+          // Re-entrant dispatch from inside effect callback must queue cleanly via FIFO.
+          if (variant.id === '720p') {
+            player.selectAudioTrack(2);
+          }
+        },
+        onAudioTrackChanged: (track) => {
+          audioEvents.push(track.index);
+        },
+      },
+      engine,
+    );
+
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+
+    // Wait for initial 3 segments (0..12s) to finish pumping and mark [0, 4] buffered.
+    await waitFor(() => ms.ended, 2000);
+    const videoSb = ms.sourceBuffers[0]!;
+    const audioSb = ms.sourceBuffers[1]!;
+    videoSb.ranges = [[0, 4]];
+    audioSb.ranges = [[0, 4]];
+
+    // 1. Trigger unbuffered seek to 100s -> enters phase='seeking' and starts seg 25 pumps.
+    video.currentTime = 100;
+    video.dispatchEvent(new Event('seeking'));
+    await waitFor(() => Boolean(releaseUnbufferedVideo && releaseUnbufferedAudio), 2000);
+
+    // 2. While still seeking, request a video variant switch to 720p -> queued as pendingVideoVariantIdx=1.
+    assert.equal(player.selectVideoVariant('720p'), true);
+
+    // 3. Seek back into buffered range [0, 4]: emits VERIFY_BUFFERED_SUPPLY + ABORT_ACTIVE_PUMPS
+    //    + START_TRACK_PUMP('video', mode='switch', variantIdx=1) + NOTIFY_VIDEO_VARIANT_CHANGED.
+    //    Before FIFO dispatch queue, VERIFY_BUFFERED_SUPPLY re-entrantly bumped epoch mid-loop
+    //    and caused START_TRACK_PUMP for 720p to be silently dropped!
+    video.currentTime = 1.5;
+    video.dispatchEvent(new Event('seeking'));
+
+    // Both the 720p video switch AND the re-entrantly queued audio-2 track switch must execute and finish!
+    await waitFor(
+      () =>
+        requestedUrls.some((u) => u.includes('/video/720p/init.mp4')) &&
+        requestedUrls.some((u) => u.includes('/audio-2/init.mp4')),
+      2000,
+    );
+    assert.ok(variantEvents.includes('720p'));
+    assert.ok(audioEvents.includes(2));
+    assert.equal(player.getActiveVideoVariantIndex(), 1);
+    assert.equal(player.getActiveAudioTrackIndex(), 2);
+
+    await waitFor(() => ms.ended, 2000);
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});

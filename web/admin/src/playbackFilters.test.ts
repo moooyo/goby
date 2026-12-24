@@ -148,7 +148,7 @@ test('playback Chinese formatters omit empty observed/intent lines cleanly', () 
   // When playback_id is set but observed routes & intent_revision are missing, never render empty dashes.
   const sparseTrace: PlaybackDecisionTrace = {
     ...SAMPLE_TRACES[0],
-    playback_id: 901,
+    playback_id: '901',
   };
   assert.equal(formatTraceSessionMeta(sparseTrace), '播放 #901');
   assert.deepEqual(buildTracePipelineLines(sparseTrace), []);
@@ -156,7 +156,7 @@ test('playback Chinese formatters omit empty observed/intent lines cleanly', () 
   // When present, format present fields cleanly in Chinese.
   const richTrace: PlaybackDecisionTrace = {
     ...SAMPLE_TRACES[1],
-    playback_id: 902,
+    playback_id: '902',
     intent_revision: 3,
     video_action: 'transcode',
     audio_action: 'copy',

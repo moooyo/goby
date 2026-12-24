@@ -553,6 +553,8 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 	var (
 		probedChapters   []probe.ChapterFacts
 		alreadyProbed    bool
+		probeFailed      bool
+		probeInvalidated bool
 		inlineSubIndices []int
 		inlineSubItemID  int64
 	)
@@ -569,11 +571,13 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			false,
 		)
 		if probeErr != nil {
-			if !probeRes.Updated {
+			if !probeRes.Updated && !probeRes.ObservedNonPending {
 				return probeErr
 			}
-			// The analyzer recorded a terminal probe failure. Local sidecars still apply.
+			// The analyzer recorded or observed a terminal probe failure. Local sidecars still apply.
 			asset.ProbeSource = probe.SourceFailed
+			probeFailed = true
+			probeInvalidated = len(probeRes.ItemIDs) > 0
 			if deps.Logger != nil {
 				deps.Logger.Warn("background rust media probe failed",
 					"asset_id", asset.AssetID, "rel_path", asset.RelPath, "err", probeErr)
@@ -686,7 +690,8 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 	}
 
 	// 5. Single consolidated CatalogDelta invalidation for probe/subtitles/markers.
-	if (subChanged || markersChanged) && libraryID > 0 && assetID > 0 {
+	needFailInvalidation := probeFailed && !probeInvalidated
+	if (subChanged || markersChanged || needFailInvalidation) && libraryID > 0 && assetID > 0 {
 		itemID := firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID)
 		if itemID <= 0 {
 			itemID = resolveAssetItemID(ctx, assetID, deps.ExternalSubtitleStore, deps.AssetItemIDResolver)
@@ -695,10 +700,12 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 		if reason == "" {
 			reason = "asset_local_ingest"
 		}
-		if subChanged && !markersChanged && (!alreadyProbed || reason == "probe_media") {
+		if needFailInvalidation && !subChanged && !markersChanged {
+			reason = "rust_probe_failed"
+		} else if subChanged && !markersChanged && (!alreadyProbed || reason == "probe_media") {
 			reason = "subtitle_extract"
 		}
-		if deps.AssetResolver != nil {
+		if deps.AssetResolver != nil || deps.Catalog != nil {
 			InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, assetID, libraryID, itemID, reason)
 		} else if deps.Notifier != nil {
 			var itemIDs []int64

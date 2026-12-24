@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -22,6 +23,46 @@ func remuxAssetStreamKey(asset AssetMeta) string {
 type remuxFlightResult struct {
 	cached    bool
 	fromCache bool
+}
+
+// remuxHandleBox synchronizes handoff of a singleflight initiator's owning
+// SegmentHandle between the background singleflight goroutine and the caller.
+// Once take or discard marks the box closed, any late delivery closes the
+// handle immediately so h.Close() runs exactly once under all cancellation races.
+type remuxHandleBox struct {
+	mu      sync.Mutex
+	closed  bool
+	handle  *segcache.SegmentHandle
+	backend storage.Backend
+}
+
+func (b *remuxHandleBox) deliver(h *segcache.SegmentHandle, be storage.Backend) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		if h != nil {
+			_ = h.Close()
+		}
+		return
+	}
+	b.handle = h
+	b.backend = be
+	b.mu.Unlock()
+}
+
+func (b *remuxHandleBox) take() (*segcache.SegmentHandle, storage.Backend) {
+	b.mu.Lock()
+	b.closed = true
+	h, be := b.handle, b.backend
+	b.handle, b.backend = nil, nil
+	b.mu.Unlock()
+	return h, be
+}
+
+func (b *remuxHandleBox) discard() {
+	if h, _ := b.take(); h != nil {
+		_ = h.Close()
+	}
 }
 
 // openRemuxInput resolves an asset into a RemuxInput for s.remuxEngine:
@@ -255,10 +296,9 @@ func (s *Service) serveRemuxSegmentWithEngine(
 	r *http.Request,
 	p remuxStreamParams,
 ) error {
-	var (
-		winnerHandle  *segcache.SegmentHandle
-		winnerBackend storage.Backend
-	)
+	box := &remuxHandleBox{}
+	defer box.discard()
+
 	flightRes, err := s.remuxFlights.Do(ctx, p.key, func(flightCtx context.Context) (remuxFlightResult, error) {
 		if s.segments != nil {
 			if existing, hitErr := segcache.OpenSegment(flightCtx, s.segments, p.key); hitErr == nil {
@@ -270,18 +310,14 @@ func (s *Service) serveRemuxSegmentWithEngine(
 		if rerr != nil {
 			return remuxFlightResult{}, rerr
 		}
-		winnerHandle = h
-		winnerBackend = be
+		box.deliver(h, be)
 		return remuxFlightResult{cached: wasCached, fromCache: false}, nil
 	})
 	if err != nil {
-		if winnerHandle != nil {
-			_ = winnerHandle.Close()
-		}
 		return err
 	}
 
-	if winnerHandle != nil {
+	if winnerHandle, winnerBackend := box.take(); winnerHandle != nil {
 		defer func() { _ = winnerHandle.Close() }()
 		s.prefetchNextRemuxSegment(ctx, r, winnerBackend, p.asset, p)
 		setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.relEndMS)

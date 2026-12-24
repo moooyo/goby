@@ -63,6 +63,7 @@ export function CommandPalette({
   // Debounced live catalog search when the user types 2+ characters.
   useEffect(() => {
     if (!open || !client) {
+      searchSeqRef.current++;
       return undefined;
     }
     const trimmed = query.trim();
@@ -73,27 +74,32 @@ export function CommandPalette({
       return undefined;
     }
     const seq = ++searchSeqRef.current;
+    const controller = new AbortController();
     setSearchingCatalog(true);
     const timer = window.setTimeout(() => {
       client
-        .searchCatalog(trimmed, { limit: 6 })
+        .searchCatalog(trimmed, { limit: 6 }, controller.signal)
         .then((res) => {
-          if (seq === searchSeqRef.current) {
+          if (!controller.signal.aborted && seq === searchSeqRef.current) {
             setCatalogHits(res.items ?? []);
           }
         })
         .catch(() => {
-          if (seq === searchSeqRef.current) {
+          if (!controller.signal.aborted && seq === searchSeqRef.current) {
             setCatalogHits([]);
           }
         })
         .finally(() => {
-          if (seq === searchSeqRef.current) {
+          if (!controller.signal.aborted && seq === searchSeqRef.current) {
             setSearchingCatalog(false);
           }
         });
     }, 200);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+      searchSeqRef.current++;
+    };
   }, [open, client, query]);
 
   useEffect(() => {

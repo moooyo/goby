@@ -2,12 +2,15 @@ package adminapi
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
@@ -181,5 +184,45 @@ func TestWebhookIngestKeepsDistinctQueuedDeltas(t *testing.T) {
 	}
 	if !seen["Show/Season/A.mkv"] || !seen["Show/Season/B.mkv"] || !seen[oldPath] {
 		t.Fatalf("missing deletion payloads: %v", seen)
+	}
+}
+
+func TestResolveWebhookTargetPrefixCapAndZeroLibraries404(t *testing.T) {
+	// 1. requestedLibraryID > 0 with zero configured libraries (non-nil empty slice) returns 404.
+	_, err := resolveWebhookTarget(1, []string{"Movies/A.mkv"}, nil, []LibrarySummary{})
+	var apiErr *httpedge.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		t.Fatalf("zero libraries with requestedLibraryID=1 err = %v, want 404 APIError", err)
+	}
+
+	// Same check via HTTP handler when h.libraries is configured and returns zero libraries.
+	h := NewHandler(Config{
+		Jobs:         jobs.NewRunner(nil, jobs.RunnerConfig{}),
+		Libraries:    &memLibraryAdmin{},
+		WebhookToken: "hook-tok",
+	}).Routes()
+	req := httptest.NewRequest(http.MethodPost, "/admin/v1/webhooks/ingest", strings.NewReader(`{"library_id":1,"paths":["Movies/A.mkv"]}`))
+	req.Header.Set("X-Webhook-Token", "hook-tok")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("HTTP webhook with 0 libraries status = %d, want 404 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Prefix fan-out cap: 256 unique prefixes allowed, 257 rejected with 400.
+	libs := []LibrarySummary{{ID: 1, Name: "Movies", Kind: "movie", StorageURI: "/media/movies"}}
+	paths256 := make([]string, maxWebhookPrefixes)
+	for i := range paths256 {
+		paths256[i] = fmt.Sprintf("dir-%03d/film.mkv", i)
+	}
+	if _, err := resolveWebhookTarget(1, paths256, nil, libs); err != nil {
+		t.Fatalf("256 unique prefixes should succeed, got %v", err)
+	}
+
+	paths257 := append(append([]string(nil), paths256...), "dir-999/film.mkv")
+	_, err = resolveWebhookTarget(1, paths257, nil, libs)
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest {
+		t.Fatalf("257 unique prefixes err = %v, want 400 APIError", err)
 	}
 }

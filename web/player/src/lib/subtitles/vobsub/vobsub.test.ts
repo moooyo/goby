@@ -1257,3 +1257,107 @@ test('VobSubTrackSource loads descriptors lazily without upfront ImageBitmap dec
   }
 });
 
+test('VobSubTrackSource marks failed cue decodes so corrupt cues do not trigger 60Hz Worker retry loops', async () => {
+  const palette = makeTestPalette();
+  const row = encodeNibbles([0, 0, 0, 1]);
+  const spu = buildSpuPacket({
+    evenRle: row,
+    oddRle: row,
+    autoDspxa: true,
+    dcsqs: [
+      {
+        stm: 0,
+        commands: [
+          SPU_CMD_STA_DSP,
+          ...encodeSetColor(3, 2, 1, 0),
+          ...encodeSetContr(15, 15, 15, 0),
+          ...encodeDarea(10, 13, 20, 21),
+          SPU_CMD_END,
+        ],
+      },
+    ],
+  });
+  const gvobBytes = buildGvob({
+    canvasWidth: 720,
+    canvasHeight: 480,
+    paletteRgb: palette,
+    cues: [{ ptsMs: 1000, durationMs: 4000, spuData: spu }],
+  });
+
+  const prevFetch = globalThis.fetch;
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  const prevWorker = (globalThis as Record<string, unknown>).Worker;
+  let decodeCalls = 0;
+
+  class FailingVobSubWorker {
+    onmessage: ((ev: MessageEvent<BitmapWorkerDecodeResponse>) => void) | null = null;
+    onerror: ((ev: ErrorEvent) => void) | null = null;
+    private readonly handler = createBitmapWorkerMessageHandler((resp) => {
+      queueMicrotask(() =>
+        this.onmessage?.({ data: resp } as MessageEvent<BitmapWorkerDecodeResponse>),
+      );
+    });
+    postMessage(req: BitmapWorkerDecodeRequest): void {
+      if (req.type === 'vobsub-decode-cue') {
+        decodeCalls += 1;
+        queueMicrotask(() =>
+          this.onmessage?.({
+            data: { id: req.id, type: 'vobsub-decode-cue', error: 'corrupt VobSub SPU' },
+          } as MessageEvent<BitmapWorkerDecodeResponse>),
+        );
+        return;
+      }
+      this.handler({ data: req } as MessageEvent<BitmapWorkerDecodeRequest>);
+    }
+    terminate(): void {}
+  }
+
+  (globalThis as Record<string, unknown>).window = {};
+  (globalThis as Record<string, unknown>).Worker = FailingVobSubWorker;
+  globalThis.fetch = (async () =>
+    ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () =>
+        gvobBytes.buffer.slice(gvobBytes.byteOffset, gvobBytes.byteOffset + gvobBytes.byteLength),
+    }) as unknown as Response) as typeof fetch;
+
+  const client = new BitmapDecodeWorkerClient();
+  const source = new VobSubTrackSource('http://localhost/corrupt.gvob', { workerClient: client });
+  try {
+    await source.load({
+      signal: new AbortController().signal,
+      getInitialTimeSec: () => 1.5,
+      requestRepaint: () => {},
+      evictTexture: () => {},
+    });
+
+    const first = source.resolveCue(1.5, 720, 480);
+    assert.equal(first.pending, true);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(decodeCalls, 1);
+
+    for (let i = 0; i < 20; i += 1) {
+      const next = source.resolveCue(1.5 + i * 0.016, 720, 480);
+      assert.equal(next.pending, undefined);
+      assert.equal(next.items.length, 0);
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(decodeCalls, 1, 'corrupt VobSub cue must never trigger repeated Worker retries');
+  } finally {
+    source.dispose();
+    client.dispose();
+    globalThis.fetch = prevFetch;
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+    if (prevWorker === undefined) {
+      delete (globalThis as Record<string, unknown>).Worker;
+    } else {
+      (globalThis as Record<string, unknown>).Worker = prevWorker;
+    }
+  }
+});
+

@@ -243,6 +243,9 @@ struct AVBufferRef *goby_pl_vulkan_create_output_frames(
  * Exports a VA-API AVFrame via `vaExportSurfaceHandle` (DRM_PRIME_2, separate
  * layers) and imports each plane into a `pl_tex` (`PL_HANDLE_DMA_BUF`).
  * Closes all exported DMA-BUF FDs on both success and error paths.
+ * Sets bit `(1u << plane_idx)` in `*out_swap_mask` when that plane's DRM fourcc
+ * (`DRM_FORMAT_RG88`/`DRM_FORMAT_RG1616`) has R/G byte order reversed relative
+ * to Vulkan `R8G8`/`R16G16`.
  * Returns 0 on success or a negative status code on failure.
  */
 int goby_pl_vaapi_export_import_tex(
@@ -250,7 +253,8 @@ int goby_pl_vaapi_export_import_tex(
     const struct AVFrame *va_frame,
     int writable,
     pl_tex out_planes[4],
-    int *out_num_planes
+    int *out_num_planes,
+    uint32_t *out_swap_mask
 );
 
 /*
@@ -260,8 +264,10 @@ int goby_pl_vaapi_export_import_tex(
 struct goby_pl_render_io {
     pl_tex src_vaapi_planes[4];
     int src_vaapi_num_planes;
+    uint32_t src_vaapi_swap_mask;
     pl_tex dst_vaapi_planes[4];
     int dst_vaapi_num_planes;
+    uint32_t dst_vaapi_swap_mask;
     pl_tex *sw_src_tex;
     pl_tex *sw_dst_tex;
     struct AVFrame *scratch_src_frame;

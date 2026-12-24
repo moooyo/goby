@@ -228,4 +228,37 @@ func TestBlobTicketAuthGenAndScopeBinding(t *testing.T) {
 	if _, err := signer.VerifyBlobScoped(tok, key, ticket.ImageBlobScope(1920, 0, 95, ""), now.Add(time.Minute)); !errors.Is(err, ticket.ErrInvalidTicket) {
 		t.Fatalf("VerifyBlobScoped(tampered dims) err = %v, want ErrInvalidTicket", err)
 	}
+
+	// Mint a legacy zero-AuthGen b1 ticket before enabling strict AuthGen mode.
+	legacyTok, _, err := signer.SignBlob(ticket.BlobClaims{
+		UserID:        9,
+		SessionID:     19,
+		PolicyVersion: 2,
+		AuthGen:       0,
+		BlobKey:       key,
+		Scope:         imgScope,
+	}, now, time.Hour)
+	if err != nil {
+		t.Fatalf("SignBlob(legacy): %v", err)
+	}
+	if _, err := signer.VerifyBlobScoped(legacyTok, key, imgScope, now.Add(time.Minute)); err != nil {
+		t.Fatalf("VerifyBlobScoped(legacy before strict): %v", err)
+	}
+
+	// Strict AuthGen mode rejects zero AuthGen on both SignBlob and VerifyBlobScoped.
+	signer.SetRequireAuthGen(true)
+	if _, _, err := signer.SignBlob(ticket.BlobClaims{
+		UserID:  9,
+		AuthGen: 0,
+		BlobKey: key,
+		Scope:   imgScope,
+	}, now, time.Hour); !errors.Is(err, ticket.ErrMissingAuthGen) {
+		t.Fatalf("SignBlob(zero auth_gen under strict) = %v, want ErrMissingAuthGen", err)
+	}
+	if _, err := signer.VerifyBlobScoped(legacyTok, key, imgScope, now.Add(time.Minute)); !errors.Is(err, ticket.ErrMissingAuthGen) {
+		t.Fatalf("VerifyBlobScoped(legacy under strict) = %v, want ErrMissingAuthGen", err)
+	}
+	if _, err := signer.VerifyBlobScoped(tok, key, imgScope, now.Add(time.Minute)); err != nil {
+		t.Fatalf("VerifyBlobScoped(non-zero auth_gen under strict) = %v, want nil", err)
+	}
 }

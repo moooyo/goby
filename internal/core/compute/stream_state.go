@@ -101,6 +101,34 @@ type streamEntry struct {
 	watchers  int
 }
 
+type retainedArena struct {
+	arena *segcache.ArenaFile
+	epoch uint64
+}
+
+func releaseRetainedArenas(arenas []*segcache.ArenaFile) {
+	for _, a := range arenas {
+		if a != nil {
+			a.UnpinPunch()
+			_ = a.Release()
+		}
+	}
+}
+
+type slotCleanup struct {
+	handle    *gpupool.Handle
+	audioSlot bool
+}
+
+func (c slotCleanup) release(s *Scheduler) {
+	if c.handle != nil {
+		c.handle.Release()
+	}
+	if c.audioSlot {
+		s.releaseAudioSlot()
+	}
+}
+
 type activeStream struct {
 	sessionID         int64
 	streamKey         streamIdentity
@@ -108,9 +136,11 @@ type activeStream struct {
 	pinnedHandle      *gpupool.Handle // optional checked-out warm helper owned by Scheduler across same-session seek
 	startSeg          int             // guarded by st.mu (mirrored to startSegAtom for lock-free reads)
 	startSegAtom      atomic.Int32
-	jumpStart         atomic.Bool // only yield speculative work
-	burstClamped      atomic.Bool // rapid back-to-back seek clamped to 1 segment
-	startedAsPrefetch bool        // immutable after registration; gates speculative prefetch yield check without locking
+	jumpStart         atomic.Bool  // only yield speculative work
+	burstClamped      atomic.Bool  // rapid back-to-back seek clamped to 1 segment
+	seekByTime        atomic.Bool  // current epoch's resolved SeekByTime flag (updated on OpSeek)
+	intentRev         atomic.Int64 // current epoch's active intent revision (updated on OpSeek)
+	startedAsPrefetch bool         // immutable after registration; gates speculative prefetch yield check without locking
 	seekEpoch         atomic.Uint64
 
 	ctx    context.Context
@@ -132,7 +162,8 @@ type activeStream struct {
 	batchSize     atomic.Int32
 	emitted       map[int]struct{}
 	inFlight      map[int]*inFlightSegment
-	arenas        []*segcache.ArenaFile // retained while producer or activeReaders reference in-flight Arena parts
+	arenas        []retainedArena // retained per seekEpoch while producer or activeReaders reference in-flight Arena parts
+	readerEpochs  map[uint64]int
 	activeReaders int
 	ownerAttached bool
 	isPrefetch    bool
@@ -219,8 +250,17 @@ func (st *activeStream) liveSeekForSoleOwner(sessionID int64) (LiveSeekControlle
 }
 
 // prepareInPlaceSeek atomically resets stream coverage, in-flight segment map,
-// and seek epoch for an in-place OpSeek. Caller must hold Scheduler.mu.
-func (st *activeStream) prepareInPlaceSeek(targetSeg int, targetBatch int, jumpStart bool, burstClamped bool) uint64 {
+// active intent/seekByTime state, and seek epoch for an in-place OpSeek, and
+// returns any superseded arenas that already have zero active readers so the
+// caller can UnpinPunch+Release them outside Scheduler.mu. Caller must hold Scheduler.mu.
+func (st *activeStream) prepareInPlaceSeek(
+	targetSeg int,
+	targetBatch int,
+	jumpStart bool,
+	burstClamped bool,
+	seekByTime bool,
+	intentRev int64,
+) (uint64, []*segcache.ArenaFile) {
 	st.mu.Lock()
 	nextEpoch := st.seekEpoch.Add(1)
 	st.startSeg = targetSeg
@@ -230,6 +270,10 @@ func (st *activeStream) prepareInPlaceSeek(targetSeg int, targetBatch int, jumpS
 	}
 	st.jumpStart.Store(jumpStart)
 	st.burstClamped.Store(burstClamped)
+	st.seekByTime.Store(seekByTime)
+	if intentRev > st.intentRev.Load() {
+		st.intentRev.Store(intentRev)
+	}
 	st.maxEmitted = -2
 	st.hasMedia = false
 	clear(st.emitted)
@@ -243,57 +287,110 @@ func (st *activeStream) prepareInPlaceSeek(targetSeg int, targetBatch int, jumpS
 		seg.mu.Unlock()
 		delete(st.inFlight, idx)
 	}
+	pruned := st.pruneSupersededArenasLocked()
 	st.mu.Unlock()
 	if st.producer != nil {
 		st.producer.startSeg = targetSeg
 	}
-	return nextEpoch
+	return nextEpoch, pruned
 }
 
-func (st *activeStream) retainArena(a *segcache.ArenaFile) {
+func (st *activeStream) retainArena(a *segcache.ArenaFile, epoch uint64) bool {
 	if a == nil {
-		return
+		return true
 	}
 	st.mu.Lock()
-	for _, existing := range st.arenas {
-		if existing == a {
-			st.mu.Unlock()
-			return
+	defer st.mu.Unlock()
+	if epoch < st.seekEpoch.Load() {
+		return false
+	}
+	for i := range st.arenas {
+		if st.arenas[i].arena == a {
+			if epoch > st.arenas[i].epoch {
+				st.arenas[i].epoch = epoch
+			}
+			return true
 		}
 	}
 	if a.Acquire() {
 		a.PinPunch()
-		st.arenas = append(st.arenas, a)
+		st.arenas = append(st.arenas, retainedArena{arena: a, epoch: epoch})
 	}
-	st.mu.Unlock()
+	return true
 }
 
-func (st *activeStream) enterReader() {
+func (st *activeStream) enterReader() uint64 {
 	st.mu.Lock()
+	ep := st.seekEpoch.Load()
 	st.activeReaders++
+	if st.readerEpochs == nil {
+		st.readerEpochs = make(map[uint64]int, 2)
+	}
+	st.readerEpochs[ep]++
 	st.mu.Unlock()
+	return ep
 }
 
-func (st *activeStream) leaveReader() {
+func (st *activeStream) leaveReader(epoch uint64) {
 	st.mu.Lock()
 	if st.activeReaders > 0 {
 		st.activeReaders--
 	}
+	if st.readerEpochs != nil {
+		if n := st.readerEpochs[epoch] - 1; n <= 0 {
+			delete(st.readerEpochs, epoch)
+		} else {
+			st.readerEpochs[epoch] = n
+		}
+	}
 	toRelease := st.releaseArenasIfIdleLocked()
 	st.mu.Unlock()
-	for _, a := range toRelease {
-		a.UnpinPunch()
-		_ = a.Release()
+	releaseRetainedArenas(toRelease)
+}
+
+func (st *activeStream) pruneSupersededArenasLocked() []*segcache.ArenaFile {
+	curEpoch := st.seekEpoch.Load()
+	if curEpoch == 0 || len(st.arenas) == 0 {
+		return nil
 	}
+	safeBefore := curEpoch
+	for rEp, cnt := range st.readerEpochs {
+		if cnt > 0 && rEp < safeBefore {
+			safeBefore = rEp
+		}
+	}
+	var (
+		pruned []*segcache.ArenaFile
+		kept   int
+	)
+	for _, ra := range st.arenas {
+		if ra.epoch < safeBefore {
+			pruned = append(pruned, ra.arena)
+		} else {
+			st.arenas[kept] = ra
+			kept++
+		}
+	}
+	for i := kept; i < len(st.arenas); i++ {
+		st.arenas[i] = retainedArena{}
+	}
+	st.arenas = st.arenas[:kept]
+	return pruned
 }
 
 func (st *activeStream) releaseArenasIfIdleLocked() []*segcache.ArenaFile {
-	if !st.finished || st.activeReaders > 0 || len(st.arenas) == 0 {
+	if len(st.arenas) == 0 {
 		return nil
 	}
-	out := st.arenas
-	st.arenas = nil
-	return out
+	if st.finished && st.activeReaders == 0 {
+		out := make([]*segcache.ArenaFile, len(st.arenas))
+		for i, ra := range st.arenas {
+			out[i] = ra.arena
+		}
+		st.arenas = nil
+		return out
+	}
+	return st.pruneSupersededArenasLocked()
 }
 
 func (st *activeStream) addSubscriber(sessionID int64, lane string, segIdx int, intentRev int64, cancelCh chan struct{}) uint64 {
@@ -396,6 +493,18 @@ func (st *activeStream) getOrCreateInFlight(segIdx int) (*inFlightSegment, bool)
 		return nil, true
 	}
 	return st.getOrCreateInFlightLocked(segIdx), false
+}
+
+func (st *activeStream) getOrCreateInFlightForEpoch(segIdx int, partEpoch uint64) (*inFlightSegment, bool, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if partEpoch < st.seekEpoch.Load() {
+		return nil, false, true
+	}
+	if _, alreadyEmitted := st.emitted[segIdx]; alreadyEmitted {
+		return nil, true, false
+	}
+	return st.getOrCreateInFlightLocked(segIdx), false, false
 }
 
 func (st *activeStream) isPreempted() bool {
@@ -542,6 +651,7 @@ type sessionState struct {
 	laneKey        sessionLaneKey
 	intentRev      int64
 	holdsSlot      bool
+	holdsAudioSlot bool
 	pinnedHandle   *gpupool.Handle // checked-out warm helper retained across same-session seek; release outside s.mu
 	gen            uint64
 	genCh          chan struct{}
@@ -655,7 +765,7 @@ func (s *Scheduler) unsubscribeFromStream(sess *sessionState, ref *sessionSubRef
 	if ref == nil {
 		return
 	}
-	var releasedHandle *gpupool.Handle
+	var cleanup slotCleanup
 	s.mu.Lock()
 	if sess != nil && sess.subs != nil {
 		delete(sess.subs, ref)
@@ -666,10 +776,10 @@ func (s *Scheduler) unsubscribeFromStream(sess *sessionState, ref *sessionSubRef
 		shouldCancel = false
 	}
 	if sess != nil {
-		releasedHandle = s.maybeReleaseSlotLocked(sess)
+		cleanup = s.maybeReleaseSlotLocked(sess)
 	}
 	s.mu.Unlock()
-	releasedHandle.Release()
+	cleanup.release(s)
 	if shouldCancel {
 		ref.st.cancel()
 	}
@@ -795,8 +905,8 @@ func (s *Scheduler) streamFromActive(
 	key segcache.SegmentKey,
 	writeHandle SegmentHandlePartSink,
 ) (wroteBytes int, ok bool, err error) {
-	st.enterReader()
-	defer st.leaveReader()
+	readerEpoch := st.enterReader()
+	defer st.leaveReader(readerEpoch)
 
 	var writeFailed bool
 	defer func() {
@@ -934,7 +1044,7 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 
 	sess := s.sessions[sessionLaneKey{sessionID: req.SessionID, lane: lane}]
 	retired := false
-	var releasedHandle *gpupool.Handle
+	var cleanup slotCleanup
 
 	if sess != nil {
 		if req.IntentRevision > sess.intentRev {
@@ -965,13 +1075,13 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 			retired = true
 		}
 		if retired {
-			releasedHandle = s.maybeReleaseSlotLocked(sess)
+			cleanup = s.maybeReleaseSlotLocked(sess)
 		}
 	}
 
 	s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision)
 	s.mu.Unlock()
-	releasedHandle.Release()
+	cleanup.release(s)
 }
 
 func (s *Scheduler) getOrCreateStreamEntryLocked(sKey streamIdentity) *streamEntry {
@@ -1103,12 +1213,12 @@ func (s *Scheduler) retireObsoleteSessionLocked(
 	targetKey streamIdentity,
 	targetSeg int,
 	intentRev int64,
-) *gpupool.Handle {
+) slotCleanup {
 	normSeg := targetSeg
 	if normSeg < 0 {
 		normSeg = 0
 	}
-	var releasedHandle *gpupool.Handle
+	var cleanup slotCleanup
 	if sess != nil {
 		if intentRev > sess.intentRev {
 			sess.intentRev = intentRev
@@ -1127,11 +1237,11 @@ func (s *Scheduler) retireObsoleteSessionLocked(
 		if sess.id > 0 {
 			s.cancelObsoleteSessionPrefetchesLocked(sess.id, sess.laneKey.lane, targetKey, normSeg, intentRev)
 		}
-		releasedHandle = s.maybeReleaseSlotLocked(sess)
+		cleanup = s.maybeReleaseSlotLocked(sess)
 	} else if sessionID > 0 {
 		s.cancelObsoleteSessionPrefetchesLocked(sessionID, lane, targetKey, normSeg, intentRev)
 	}
-	return releasedHandle
+	return cleanup
 }
 
 func (s *Scheduler) enterStreamWatch(sKey streamIdentity) {

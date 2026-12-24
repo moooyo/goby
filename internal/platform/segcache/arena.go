@@ -35,14 +35,22 @@ func createUnlinkedTempArena() (*os.File, error) {
 	return f, nil
 }
 
+type arenaPunchRange struct {
+	offset int64
+	length int64
+}
+
 // ArenaFile is a reference-counted, append-only shared file descriptor
 // (memfd_create on Linux, unlinked temp file fallback elsewhere) backing one
 // transcode job's zero-copy media output. Once all references are released,
 // the underlying *os.File is closed and its kernel pages are reclaimed.
 type ArenaFile struct {
-	file      *os.File
-	refs      atomic.Int32
-	punchPins atomic.Int32
+	file           *os.File
+	refs           atomic.Int32
+	punchPins      atomic.Int32
+	punchMu        sync.Mutex
+	pendingPunches []arenaPunchRange
+	punchFn        func(*os.File, int64, int64) error // test hook; defaults to punchArenaHole
 }
 
 // NewArenaFile allocates a fresh shared ArenaFile with an initial reference
@@ -102,8 +110,15 @@ func (a *ArenaFile) Release() error {
 			return nil
 		}
 		if a.refs.CompareAndSwap(cur, cur-1) {
-			if cur == 1 && a.file != nil {
-				return a.file.Close()
+			if cur == 1 {
+				a.punchMu.Lock()
+				a.pendingPunches = nil
+				var err error
+				if a.file != nil {
+					err = a.file.Close()
+				}
+				a.punchMu.Unlock()
+				return err
 			}
 			return nil
 		}
@@ -136,33 +151,79 @@ func (a *ArenaFile) ReadRange(offset, length int64) ([]byte, error) {
 	return buf, nil
 }
 
-// PinPunch increments the active-producer pin count, preventing hole punching
-// while live borrowed in-flight readers still access ranges of this ArenaFile.
-func (a *ArenaFile) PinPunch() {
-	if a != nil {
-		a.punchPins.Add(1)
+func (a *ArenaFile) doPunchLocked(offset, length int64) error {
+	if a.file == nil {
+		return nil
 	}
+	if a.punchFn != nil {
+		return a.punchFn(a.file, offset, length)
+	}
+	return punchArenaHole(a.file, offset, length)
 }
 
-// UnpinPunch decrements the active-producer pin count previously acquired via PinPunch.
-func (a *ArenaFile) UnpinPunch() {
-	if a != nil {
-		a.punchPins.Add(-1)
+// PinPunch increments the active-producer pin count, deferring hole punching
+// while live borrowed in-flight readers still access ranges of this ArenaFile.
+func (a *ArenaFile) PinPunch() {
+	if a == nil {
+		return
 	}
+	a.punchMu.Lock()
+	a.punchPins.Add(1)
+	a.punchMu.Unlock()
+}
+
+// UnpinPunch decrements the active-producer pin count previously acquired via
+// PinPunch and flushes any deferred hole-punch ranges once the pin count drops
+// to zero while the ArenaFile is still live.
+func (a *ArenaFile) UnpinPunch() {
+	if a == nil {
+		return
+	}
+	a.punchMu.Lock()
+	pins := a.punchPins.Add(-1)
+	if pins < 0 {
+		a.punchPins.Store(0)
+		pins = 0
+	}
+	if a.refs.Load() <= 0 {
+		a.pendingPunches = nil
+		a.punchMu.Unlock()
+		return
+	}
+	if pins > 0 || len(a.pendingPunches) == 0 {
+		a.punchMu.Unlock()
+		return
+	}
+	pending := a.pendingPunches
+	a.pendingPunches = nil
+	for _, r := range pending {
+		_ = a.doPunchLocked(r.offset, r.length)
+	}
+	a.punchMu.Unlock()
 }
 
 // PunchHole releases whole OS page-aligned interior ranges within
 // [offset, offset+length) back to the kernel via FALLOC_FL_PUNCH_HOLE |
 // FALLOC_FL_KEEP_SIZE on Linux. Partial boundary pages are preserved so
-// adjacent segments sharing a page are never affected.
+// adjacent segments sharing a page are never affected. If punchPins > 0, the
+// range is queued and flushed automatically when UnpinPunch drops pins to 0.
 func (a *ArenaFile) PunchHole(offset, length int64) error {
 	if a == nil || a.file == nil || offset < 0 || length <= 0 {
 		return nil
 	}
-	if a.punchPins.Load() > 0 || a.refs.Load() <= 0 {
+	if a.refs.Load() <= 0 {
 		return nil
 	}
-	return punchArenaHole(a.file, offset, length)
+	a.punchMu.Lock()
+	defer a.punchMu.Unlock()
+	if a.refs.Load() <= 0 {
+		return nil
+	}
+	if a.punchPins.Load() > 0 {
+		a.pendingPunches = append(a.pendingPunches, arenaPunchRange{offset: offset, length: length})
+		return nil
+	}
+	return a.doPunchLocked(offset, length)
 }
 
 // WriteRangeTo streams [offset, offset+length) into w. On Linux, when w
@@ -563,6 +624,7 @@ func (l *SharedArenaLease) CommitAndOpen(ctx context.Context, key SegmentKey, by
 	l.writer = nil
 
 	if bytesWritten <= 0 {
+		reclaimAbortedWrite(w.arena, l.startOffset)
 		if l.pool != nil {
 			l.pool.releaseWriter(w, 0)
 		} else {
@@ -583,6 +645,7 @@ func (l *SharedArenaLease) CommitAndOpen(ctx context.Context, key SegmentKey, by
 			punchLen: alignedLen,
 		}
 		if !sl.acquireReader() {
+			reclaimAbortedWrite(w.arena, l.startOffset)
 			l.pool.releaseWriter(w, -1)
 			return nil, false, os.ErrClosed
 		}
@@ -616,8 +679,10 @@ func (l *SharedArenaLease) CommitAndOpen(ctx context.Context, key SegmentKey, by
 	return h, cached, hErr
 }
 
-// Release aborts an uncommitted lease, retiring the underlying writer so partial
-// failed writes never corrupt subsequent segments. Safe to call after CommitAndOpen.
+// Release aborts an uncommitted lease, reclaiming any uncommitted partial bytes
+// written past startOffset and retiring the underlying writer so partial failed
+// writes never leak kernel pages or corrupt subsequent segments. Safe to call
+// after CommitAndOpen.
 func (l *SharedArenaLease) Release() {
 	if l == nil || l.done || l.writer == nil {
 		return
@@ -625,12 +690,30 @@ func (l *SharedArenaLease) Release() {
 	l.done = true
 	w := l.writer
 	l.writer = nil
+	reclaimAbortedWrite(w.arena, l.startOffset)
 	if l.pool != nil {
 		l.pool.releaseWriter(w, -1)
 		return
 	}
 	if w.arena != nil {
 		_ = w.arena.Release()
+	}
+}
+
+func reclaimAbortedWrite(arena *ArenaFile, startOffset int64) {
+	if arena == nil || startOffset < 0 {
+		return
+	}
+	f := arena.File()
+	if f == nil {
+		return
+	}
+	fi, err := f.Stat()
+	if err != nil || fi.Size() <= startOffset {
+		return
+	}
+	if terr := f.Truncate(startOffset); terr != nil {
+		_ = arena.PunchHole(startOffset, fi.Size()-startOffset)
 	}
 }
 

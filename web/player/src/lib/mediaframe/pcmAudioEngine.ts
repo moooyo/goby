@@ -204,6 +204,74 @@ export class PcmAudioEngine {
     return this.maxChannels;
   }
 
+  /**
+   * Synchronously swaps the AudioWorkletNode onto a wider ring buffer when
+   * hot-switching from a lower-channel track (e.g. stereo) to a surround track
+   * (e.g. 5.1) up to `maxChannels`, preserving Night Mode wiring and clock state.
+   */
+  reconfigureChannels(requestedChannels: number, targetTimeSec?: number): boolean {
+    if (this.disposed || !this.initialized || !this.audioCtx || !this.gainNode) {
+      return false;
+    }
+    const targetCh = Math.max(
+      1,
+      Math.min(this.maxChannels, Math.floor(requestedChannels || 2)),
+    );
+    if (targetCh <= this.channels) {
+      return false;
+    }
+    const capacityFrames = Math.max(
+      128,
+      Math.round(this.sampleRate * PCM_RING_DEFAULT_CAPACITY_SEC),
+    );
+    let nextNode: PcmWorkletNodeLike;
+    try {
+      nextNode = this.createWorkletNode(this.audioCtx, PCM_WORKLET_PROCESSOR_NAME, {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [targetCh],
+        processorOptions: {
+          channels: targetCh,
+          sampleRate: this.sampleRate,
+          capacityFrames,
+        },
+      });
+    } catch {
+      return false;
+    }
+
+    const prevNode = this.workletNode;
+    if (prevNode) {
+      try {
+        prevNode.port.postMessage({ kind: 'flush', targetTimeSec: 0 });
+        prevNode.disconnect?.();
+      } catch {
+        // Ignore teardown errors on the superseded node.
+      }
+    }
+
+    this.workletNode = nextNode;
+    this.channels = targetCh;
+    if (this.nightChainWired && this.nightVoiceEq) {
+      nextNode.connect(this.nightVoiceEq);
+    } else {
+      nextNode.connect(this.gainNode);
+      if (this.nightModeEnabled) {
+        this.applyNightModeGraph(true);
+      }
+    }
+
+    const flushTarget =
+      targetTimeSec !== undefined && Number.isFinite(targetTimeSec)
+        ? Math.max(0, targetTimeSec)
+        : this.externalClockMode
+          ? this.externalClockSec
+          : Math.max(0, this.video?.currentTime ?? 0);
+    this.flush(flushTarget);
+    this.postSync(this.playing);
+    return true;
+  }
+
   getAudioContext(): PcmAudioContextLike | null {
     return this.audioCtx;
   }
@@ -818,12 +886,31 @@ export class PcmAudioEngine {
     }
   }
 
-  private readonly handlePlay = (): void => {
-    if (this.disposed) return;
+  private syncActivePlayback(): void {
+    if (this.disposed || !this.video) return;
+    if (
+      this.video.paused ||
+      this.video.ended ||
+      this.video.seeking ||
+      this.video.readyState < 2
+    ) {
+      return;
+    }
     this.playing = true;
-    this.resumeContextIfNeeded();
     this.postSync(true);
     this.startRafSync();
+  }
+
+  private readonly handlePlay = (): void => {
+    if (this.disposed || !this.video) return;
+    this.resumeContextIfNeeded();
+    this.syncActivePlayback();
+  };
+
+  private readonly handleCanPlay = (): void => {
+    if (this.disposed || !this.video || this.video.paused) return;
+    this.resumeContextIfNeeded();
+    this.syncActivePlayback();
   };
 
   private readonly handlePauseOrStall = (): void => {
@@ -835,6 +922,8 @@ export class PcmAudioEngine {
 
   private readonly handleSeeking = (): void => {
     if (this.disposed || !this.video) return;
+    this.playing = false;
+    this.stopRafSync();
     this.postSync(false);
   };
 
@@ -858,6 +947,7 @@ export class PcmAudioEngine {
   private bindVideoEvents(video: HTMLVideoElement): void {
     video.addEventListener('play', this.handlePlay);
     video.addEventListener('playing', this.handlePlay);
+    video.addEventListener('canplay', this.handleCanPlay);
     video.addEventListener('pause', this.handlePauseOrStall);
     video.addEventListener('waiting', this.handlePauseOrStall);
     video.addEventListener('stalled', this.handlePauseOrStall);
@@ -871,6 +961,7 @@ export class PcmAudioEngine {
   private unbindVideoEvents(video: HTMLVideoElement): void {
     video.removeEventListener('play', this.handlePlay);
     video.removeEventListener('playing', this.handlePlay);
+    video.removeEventListener('canplay', this.handleCanPlay);
     video.removeEventListener('pause', this.handlePauseOrStall);
     video.removeEventListener('waiting', this.handlePauseOrStall);
     video.removeEventListener('stalled', this.handlePauseOrStall);

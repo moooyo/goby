@@ -1596,3 +1596,122 @@ func TestResolveTokenSingleflightCoalescesConcurrentColdMisses(t *testing.T) {
 		t.Fatalf("expected warm hit after singleflight (1 total DB call), got %d", got)
 	}
 }
+
+type stubExpiresRepo struct {
+	Repository
+	user      User
+	sess      Session
+	tokenHash []byte
+	lookups   atomic.Int64
+}
+
+func (r *stubExpiresRepo) GetUserByUsername(context.Context, string) (User, error) {
+	return r.user.Clone(), nil
+}
+
+func (r *stubExpiresRepo) CreateSession(_ context.Context, s Session, tokenHash []byte) (Session, error) {
+	s.ID = 77
+	r.sess = s.Clone()
+	r.tokenHash = append([]byte(nil), tokenHash...)
+	return r.sess.Clone(), nil
+}
+
+func (r *stubExpiresRepo) GetSessionByTokenHash(_ context.Context, tokenHash []byte) (Session, User, error) {
+	r.lookups.Add(1)
+	if !slices.Equal(tokenHash, r.tokenHash) {
+		return Session{}, User{}, ErrNotFound
+	}
+	return r.sess.Clone(), r.user.Clone(), nil
+}
+
+func (r *stubExpiresRepo) TouchSession(context.Context, int64, time.Time) error { return nil }
+
+func TestPrincipalExpiresAtPopulatedInAuthenticateAndResolveToken(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	hash, err := bcrypt.GenerateFromPassword([]byte("secret123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+	repo := &stubExpiresRepo{
+		user: User{ID: 11, Username: "alice", PasswordHash: string(hash), Role: RoleUser, AuthGen: 1, PolicyVersion: 1},
+	}
+	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(func() time.Time { return now }))
+	defer svc.Close()
+
+	ttl := 2 * time.Hour
+	wantExp := now.Add(ttl)
+
+	rawTok, authP, err := svc.Authenticate(ctx, "alice", "secret123", "web", "dev-1", DefaultProtocol, ttl)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	if !authP.ExpiresAt.Equal(wantExp) {
+		t.Fatalf("Authenticate Principal.ExpiresAt = %v, want %v", authP.ExpiresAt, wantExp)
+	}
+
+	// Cold ResolveToken (repo hit) must populate ExpiresAt.
+	coldP, err := svc.ResolveToken(ctx, rawTok)
+	if err != nil {
+		t.Fatalf("cold ResolveToken: %v", err)
+	}
+	if !coldP.ExpiresAt.Equal(wantExp) || repo.lookups.Load() != 1 {
+		t.Fatalf("cold ResolveToken ExpiresAt = %v (lookups=%d), want %v (1)", coldP.ExpiresAt, repo.lookups.Load(), wantExp)
+	}
+
+	// Warm ResolveToken (tokenCache hit) must preserve ExpiresAt.
+	warmP, err := svc.ResolveToken(ctx, rawTok)
+	if err != nil {
+		t.Fatalf("warm ResolveToken: %v", err)
+	}
+	if !warmP.ExpiresAt.Equal(wantExp) || repo.lookups.Load() != 1 {
+		t.Fatalf("warm ResolveToken ExpiresAt = %v (lookups=%d), want %v (1)", warmP.ExpiresAt, repo.lookups.Load(), wantExp)
+	}
+}
+
+type failingBatchTouchRepo struct {
+	Repository
+	batchCalls  atomic.Int64
+	singleCalls atomic.Int64
+	batchErr    error
+}
+
+func (r *failingBatchTouchRepo) TouchSessionsBatch(context.Context, map[int64]time.Time) error {
+	r.batchCalls.Add(1)
+	return r.batchErr
+}
+
+func (r *failingBatchTouchRepo) TouchSession(context.Context, int64, time.Time) error {
+	r.singleCalls.Add(1)
+	return nil
+}
+
+func TestFlushPendingTouchesBoundsFallbackAndRespectsContext(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	// 1. Canceled context after batch failure must perform 0 per-row fallback calls.
+	repo1 := &failingBatchTouchRepo{batchErr: context.DeadlineExceeded}
+	svc1 := NewService(repo1, WithClock(func() time.Time { return now }))
+	for sid := int64(1); sid <= 100; sid++ {
+		svc1.recordTouch(sid, now)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := svc1.FlushPendingTouches(canceledCtx); got != 0 {
+		t.Fatalf("FlushPendingTouches(canceled) = %d, want 0", got)
+	}
+	if got := repo1.singleCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 fallback TouchSession calls on canceled ctx, got %d", got)
+	}
+
+	// 2. Transient batch failure with active ctx must cap fallback writes (<= 64).
+	repo2 := &failingBatchTouchRepo{batchErr: errors.New("maintenance pool timeout")}
+	svc2 := NewService(repo2, WithClock(func() time.Time { return now }))
+	for sid := int64(1); sid <= 200; sid++ {
+		svc2.recordTouch(sid, now)
+	}
+	flushed := svc2.FlushPendingTouches(context.Background())
+	if flushed <= 0 || flushed > 64 || repo2.singleCalls.Load() > 64 {
+		t.Fatalf("fallback TouchSession not bounded: flushed=%d calls=%d (want 1..64)", flushed, repo2.singleCalls.Load())
+	}
+}

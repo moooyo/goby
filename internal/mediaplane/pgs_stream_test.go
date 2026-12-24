@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -98,9 +99,9 @@ func TestServePGSManifestAndChunkedWindows(t *testing.T) {
 		},
 	}
 	svc, err := NewService(Config{
-		Signer: signer,
+		Signer:       signer,
 		DerivedBlobs: store,
-		Assets: &mapAssetResolver{assets: map[int64]AssetMeta{77: asset}, backend: memBackend},
+		Assets:       &mapAssetResolver{assets: map[int64]AssetMeta{77: asset}, backend: memBackend},
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -435,4 +436,220 @@ func TestServeLiveMKVPGSManifestAndWindowsWithoutBlob(t *testing.T) {
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("out-of-range window 3 status=%d, want 404", rec404.Code)
 	}
+}
+
+type failingGetBlobStore struct {
+	blob.Store
+	getErr error
+}
+
+func (s *failingGetBlobStore) Get(_ context.Context, _ string) (io.ReadCloser, int64, error) {
+	return nil, 0, s.getErr
+}
+
+type epipeAfterHeaderWriter struct {
+	*httptest.ResponseRecorder
+	statusCalls int
+}
+
+func (w *epipeAfterHeaderWriter) WriteHeader(code int) {
+	w.statusCalls++
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func (w *epipeAfterHeaderWriter) Write(_ []byte) (int, error) {
+	return 0, syscall.EPIPE
+}
+
+type nilLibraryBackendResolver struct {
+	mapAssetResolver
+}
+
+func (*nilLibraryBackendResolver) BackendForLibrary(_ context.Context, _ int64) (storage.Backend, error) {
+	return nil, nil
+}
+
+func TestMediaPlaneCachingHeadersClientDisconnectAndStagePreviewGuards(t *testing.T) {
+	ctx := context.Background()
+	signer := newTestSigner(t)
+
+	t.Run("PGS_manifest_uses_trusted_X_Forwarded_Prefix_and_ignores_untrusted", func(t *testing.T) {
+		store := blob.NewMemoryStore()
+		supBytes := buildPGSTestDS(2_000, 0x80, 1)
+		pgsKey, _, err := store.Put(ctx, bytes.NewReader(supBytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		precomputed, err := mediafmt.BuildPGSWindowManifest(supBytes, subtitle.DefaultPGSWindowMS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawSidecar, _ := json.Marshal(precomputed)
+		if err := blob.PutSidecar(ctx, store, pgsKey, blob.SidecarPGSManifest, rawSidecar); err != nil {
+			t.Fatal(err)
+		}
+		memBackend, _ := storage.NewMemoryBackendFromMap(map[string][]byte{"bd/m.mkv": []byte("mkv")})
+		asset := AssetMeta{
+			AssetID: 88, RelPath: "bd/m.mkv", MediaRevision: 1,
+			Subtitles: []SubtitleMeta{{Index: 2, Codec: "pgs", BlobKey: pgsKey}},
+		}
+		tok, _, err := signer.Sign(ticket.Claims{
+			UserID: 1, SessionID: 1, AssetID: 88, MediaRevision: 1, AllowedPrefix: "/media/v1/assets/88/",
+		}, time.Now(), time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifestURL := "/media/v1/assets/88/sub/2/pgs/manifest.json?ticket=" + tok
+
+		trustedSvc, err := NewService(Config{
+			Signer:         signer,
+			DerivedBlobs:   store,
+			TrustedProxies: []string{"192.0.2.1/32"},
+			Assets:         &mapAssetResolver{assets: map[int64]AssetMeta{88: asset}, backend: memBackend},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, manifestURL, nil)
+		req.Header.Set("X-Forwarded-Prefix", "/edge")
+		rec := httptest.NewRecorder()
+		trustedSvc.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("trusted PGS manifest status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var m PGSManifestResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(m.WindowURLTemplate, "/edge/media/v1/assets/88/sub/2/pgs/{window}.sup?") {
+			t.Fatalf("trusted WindowURLTemplate = %q, want /edge prefix", m.WindowURLTemplate)
+		}
+
+		// Untrusted service (empty TrustedProxies) MUST ignore spoofed X-Forwarded-Prefix.
+		untrustedSvc, err := NewService(Config{
+			Signer:       signer,
+			DerivedBlobs: store,
+			Assets:       &mapAssetResolver{assets: map[int64]AssetMeta{88: asset}, backend: memBackend},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec2 := httptest.NewRecorder()
+		untrustedSvc.Handler().ServeHTTP(rec2, req)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("untrusted PGS manifest status=%d", rec2.Code)
+		}
+		var m2 PGSManifestResponse
+		if err := json.Unmarshal(rec2.Body.Bytes(), &m2); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(m2.WindowURLTemplate, "/edge/") {
+			t.Fatalf("untrusted WindowURLTemplate honored spoofed prefix: %q", m2.WindowURLTemplate)
+		}
+	})
+
+	t.Run("errors_never_carry_immutable_Cache_Control_or_ETag", func(t *testing.T) {
+		baseStore := blob.NewMemoryStore()
+		blobKey, _, err := baseStore.Put(ctx, bytes.NewReader([]byte("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhi\n")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		failStore := &failingGetBlobStore{Store: baseStore, getErr: errors.New("disk read failure")}
+		memBackend, _ := storage.NewMemoryBackendFromMap(map[string][]byte{"bd/m.mkv": []byte("mkv")})
+		asset := AssetMeta{
+			AssetID: 89, RelPath: "bd/m.mkv", MediaRevision: 1,
+			Subtitles:   []SubtitleMeta{{Index: 1, Codec: "pgs", BlobKey: blobKey}}, // missing .pgs-manifest.json sidecar -> 404
+			Attachments: []AttachmentMeta{{Filename: TrickplayBIFFilename, BlobKey: blobKey}},
+		}
+		svc, err := NewService(Config{
+			Signer:       signer,
+			CustomBlobs:  failStore,
+			DerivedBlobs: failStore,
+			Assets:       &mapAssetResolver{assets: map[int64]AssetMeta{89: asset}, backend: memBackend},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := svc.Handler()
+
+		assetTok, _, err := signer.Sign(ticket.Claims{
+			UserID: 1, SessionID: 1, AssetID: 89, MediaRevision: 1, AllowedPrefix: "/media/v1/assets/89/",
+		}, time.Now(), time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobURL, err := svc.SignedBlobURL(blobKey, ticket.BlobClaims{UserID: 1}, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name   string
+			url    string
+			status int
+		}{
+			{"pgs_manifest_404", "/media/v1/assets/89/sub/1/pgs/manifest.json?ticket=" + assetTok, http.StatusNotFound},
+			{"blob_get_500", blobURL, http.StatusInternalServerError},
+			{"bif_get_500", "/media/v1/assets/89/trickplay.bif?ticket=" + assetTok, http.StatusInternalServerError},
+		} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.url, nil))
+			if rec.Code != tc.status {
+				t.Fatalf("%s status = %d, want %d", tc.name, rec.Code, tc.status)
+			}
+			if cc := rec.Header().Get("Cache-Control"); strings.Contains(cc, "immutable") || cc != "" {
+				t.Fatalf("%s leaked Cache-Control %q on error status %d", tc.name, cc, rec.Code)
+			}
+			if etag := rec.Header().Get("ETag"); etag != "" {
+				t.Fatalf("%s leaked ETag %q on error status %d", tc.name, etag, rec.Code)
+			}
+		}
+	})
+
+	t.Run("client_EPIPE_after_200_never_writes_500", func(t *testing.T) {
+		store := blob.NewMemoryStore()
+		blobKey, _, err := store.Put(ctx, bytes.NewReader([]byte("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhello\n")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc, err := NewService(Config{Signer: signer, CustomBlobs: store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobURL, err := svc.SignedBlobURL(blobKey, ticket.BlobClaims{UserID: 1}, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ew := &epipeAfterHeaderWriter{ResponseRecorder: httptest.NewRecorder()}
+		svc.Handler().ServeHTTP(ew, httptest.NewRequest(http.MethodGet, blobURL, nil))
+		if ew.Code != http.StatusOK || ew.statusCalls != 1 {
+			t.Fatalf("EPIPE after 200 produced code=%d WriteHeader calls=%d, want 200 / 1", ew.Code, ew.statusCalls)
+		}
+		if strings.Contains(ew.Body.String(), "internal server error") {
+			t.Fatalf("http.Error wrote body after 200 OK: %q", ew.Body.String())
+		}
+	})
+
+	t.Run("stage_preview_nil_backend_returns_404_not_panic", func(t *testing.T) {
+		svc, err := NewService(Config{
+			Signer: signer,
+			Assets: &nilLibraryBackendResolver{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix := "/media/v1/stage-previews/55/trailer/"
+		tok, _, err := svc.MintAssetTicket(ticket.Claims{
+			UserID: 1, SessionID: 1, AssetID: 55, LibraryID: 9, AllowedPrefix: prefix, FileSize: 100,
+		}, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, prefix+"content?ticket="+tok, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("stage preview nil backend status = %d, want 404", rec.Code)
+		}
+	})
 }

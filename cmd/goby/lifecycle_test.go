@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -67,5 +68,38 @@ func TestPressureRegistry(t *testing.T) {
 	busy = true
 	if !pr.active() {
 		t.Fatal("expected active when predicate returns true")
+	}
+}
+
+func TestNodeClosesEdgeStreamsBeforeHTTPListener(t *testing.T) {
+	node, err := NewNode(Config{
+		NodeID:       "lifecycle-order-test",
+		ListenAddr:   "127.0.0.1:0",
+		TicketSecret: strings.Repeat("s", 32),
+	}, Dependencies{})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer func() { _ = node.Close(context.Background()) }()
+
+	httpIdx, streamsIdx := -1, -1
+	node.lifecycle.mu.Lock()
+	for i, h := range node.lifecycle.hooks {
+		switch h.name {
+		case "http_listener":
+			httpIdx = i
+		case "edge_streams":
+			streamsIdx = i
+		}
+	}
+	node.lifecycle.mu.Unlock()
+
+	if httpIdx < 0 || streamsIdx < 0 {
+		t.Fatalf("missing hooks: http_listener=%d edge_streams=%d", httpIdx, streamsIdx)
+	}
+	// LIFO Close runs higher indices first: edge_streams must close SSE/WS before
+	// http_listener calls http.Server.Shutdown.
+	if streamsIdx <= httpIdx {
+		t.Fatalf("edge_streams (idx=%d) must be registered after http_listener (idx=%d) for LIFO shutdown", streamsIdx, httpIdx)
 	}
 }

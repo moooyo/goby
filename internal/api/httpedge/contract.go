@@ -496,7 +496,7 @@ func (r *Registry) collectSchemas() ([]collectedSchema, error) {
 				if !f.IsExported() && !f.Anonymous {
 					continue
 				}
-				_, skip, _ := parseJSONTag(f)
+				_, skip, _, _ := parseJSONTag(f)
 				if skip {
 					continue
 				}
@@ -544,11 +544,12 @@ func (r *Registry) collectSchemas() ([]collectedSchema, error) {
 }
 
 type structFieldInfo struct {
-	jsonName    string
-	fieldType   reflect.Type
-	optional    bool
-	override    FieldOverride
-	hasOverride bool
+	jsonName     string
+	fieldType    reflect.Type
+	optional     bool
+	jsonAsString bool
+	override     FieldOverride
+	hasOverride  bool
 }
 
 func (r *Registry) inspectStruct(t reflect.Type) (embedded []reflect.Type, fields []structFieldInfo) {
@@ -557,7 +558,7 @@ func (r *Registry) inspectStruct(t reflect.Type) (embedded []reflect.Type, field
 		if !f.IsExported() && !f.Anonymous {
 			continue
 		}
-		jsonName, skip, omitempty := parseJSONTag(f)
+		jsonName, skip, omitempty, asString := parseJSONTag(f)
 		if skip {
 			continue
 		}
@@ -584,31 +585,50 @@ func (r *Registry) inspectStruct(t reflect.Type) (embedded []reflect.Type, field
 			}
 		}
 		fields = append(fields, structFieldInfo{
-			jsonName:    jsonName,
-			fieldType:   ft,
-			optional:    opt,
-			override:    ov,
-			hasOverride: hasOv,
+			jsonName:     jsonName,
+			fieldType:    ft,
+			optional:     opt,
+			jsonAsString: asString,
+			override:     ov,
+			hasOverride:  hasOv,
 		})
 	}
 	return embedded, fields
 }
 
-func parseJSONTag(f reflect.StructField) (name string, skip bool, omitempty bool) {
+func parseJSONTag(f reflect.StructField) (name string, skip bool, omitempty bool, asString bool) {
 	tag, ok := f.Tag.Lookup("json")
 	if !ok {
-		return "", false, false
+		return "", false, false, false
 	}
 	if tag == "-" {
-		return "", true, false
+		return "", true, false, false
 	}
 	head, rest, _ := strings.Cut(tag, ",")
 	for rest != "" {
 		var opt string
 		opt, rest, _ = strings.Cut(rest, ",")
-		if opt == "omitempty" {
+		switch opt {
+		case "omitempty":
 			omitempty = true
+		case "string":
+			asString = true
 		}
 	}
-	return head, false, omitempty
+	return head, false, omitempty, asString
+}
+
+func isJSONStringEncodable(t reflect.Type) bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	default:
+		return false
+	}
 }

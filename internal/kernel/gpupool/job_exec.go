@@ -486,7 +486,7 @@ func (p *Pool) execOnHelper(
 						pipeInput = fallbackR
 					}
 				}
-				if trySlabOut {
+				if trySlabOut && (input == nil || useSlabIn) {
 					useSlabOut = true
 					pipeWantOutput = false
 				}
@@ -775,6 +775,7 @@ handleCancel:
 		}
 
 		cancelOK := true
+		cancelTimedOut := false
 		for cancelOK && (!cancelSendDone || !ctrlDone) {
 			var (
 				ctrlCh <-chan helperReadResult
@@ -815,12 +816,20 @@ handleCancel:
 				inputPumpFinished = true
 			case <-cancelTimer.C:
 				cancelOK = false
+				cancelTimedOut = true
 			}
 		}
 
 		drainInputPump()
 
 		if !cancelOK {
+			if cancelTimedOut && cancelSendDone && h.slotLimit() > 1 {
+				p.retireHelperOnCancelTimeout(h, lease)
+				if hasSlabSlot {
+					slabSlot.release()
+				}
+				return nil, true, true, cancelReturnError(consumeRes.earlyStop, consumeRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
+			}
 			h.kill()
 			if cancelSent != nil {
 				<-cancelSent
@@ -904,6 +913,7 @@ func (p *Pool) awaitNoPipeJob(
 			cancelSendDone := false
 			ctrlDone := false
 			cancelOK := true
+			cancelTimedOut := false
 			for cancelOK && (!cancelSendDone || !ctrlDone) {
 				var ctrlCh <-chan helperReadResult
 				if !ctrlDone {
@@ -932,9 +942,17 @@ func (p *Pool) awaitNoPipeJob(
 					}
 				case <-cancelTimer.C:
 					cancelOK = false
+					cancelTimedOut = true
 				}
 			}
 			if !cancelOK {
+				if cancelTimedOut && cancelSendDone && h.slotLimit() > 1 {
+					p.retireHelperOnCancelTimeout(h, lease)
+					if hasSlabSlot {
+						slabSlot.release()
+					}
+					return nil, true, true, ctx.Err()
+				}
 				h.kill()
 				if cancelSent != nil {
 					<-cancelSent

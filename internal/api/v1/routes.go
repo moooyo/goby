@@ -24,7 +24,10 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Version:     "1.0.0",
 		Description: "Protocol-neutral native HTTP/JSON API (/api/v1) and stateless signed MediaPlane delivery (/media/v1).",
 	})
-	reg.SetAuthenticator(httpedge.Authenticator{Identity: h.identity})
+	reg.SetAuthenticator(httpedge.Authenticator{
+		Identity:       h.identity,
+		TrustedProxies: h.trustedProxiesRaw,
+	})
 	reg.SetErrorMapper(mapV1Error)
 	reg.SetAuditor(h.auditor)
 

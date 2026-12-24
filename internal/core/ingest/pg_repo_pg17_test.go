@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -753,5 +755,100 @@ func TestPG17PartitionedIncrementalScanResumeAndDelta(t *testing.T) {
 	_ = direct.QueryRow(ctx, `SELECT count(*) FROM media_assets WHERE library_id = $1 AND rel_path LIKE 'Movies/MultiPart (2021)/%' AND status = 'missing'`, libID).Scan(&mpMissing)
 	if mpMissing != 2 {
 		t.Fatalf("deleted multi-part directory missing count = %d, want 2", mpMissing)
+	}
+}
+
+func TestBulkMediaVersionsSQLContract(t *testing.T) {
+	for _, must := range []string{
+		"pg_advisory_xact_lock(",
+		"'goby_mv_def:'",
+		"WHERE mv.item_id = u.iid AND mv.is_default",
+		"ORDER BY u.iid ASC",
+	} {
+		if !strings.Contains(bulkLockMediaVersionDefaultsSQL, must) {
+			t.Fatalf("bulkLockMediaVersionDefaultsSQL missing %q:\n%s", must, bulkLockMediaVersionDefaultsSQL)
+		}
+	}
+	if strings.Contains(bulkUpsertMediaVersionsSQL, "is_preexisting") {
+		t.Fatalf("bulkUpsertMediaVersionsSQL must query existing versions for all items regardless of is_preexisting:\n%s", bulkUpsertMediaVersionsSQL)
+	}
+	for _, must := range []string{
+		"mv.is_default",
+		"AND e.is_default",
+		"ON CONFLICT (item_id, label) DO NOTHING",
+		"UNION ALL",
+	} {
+		if !strings.Contains(bulkUpsertMediaVersionsSQL, must) {
+			t.Fatalf("bulkUpsertMediaVersionsSQL missing %q:\n%s", must, bulkUpsertMediaVersionsSQL)
+		}
+	}
+}
+
+func TestPG17ConcurrentBulkUpsertMediaVersionsNo23505(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+	var libID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('ConcurrentMovies', 'movie', '/movies') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+
+	repo := NewPGRepository(pool)
+	labels := []string{"1080p", "4K", "720p", "Remux"}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, len(labels)*2)
+
+	// Concurrently upsert distinct and duplicate versions for the exact same brand-new movie item.
+	for i := 0; i < len(labels)*2; i++ {
+		lbl := labels[i%len(labels)]
+		relPath := fmt.Sprintf("Movies/Dune (2021)/Dune (2021) - %s-%d.mkv", lbl, i)
+		wg.Add(1)
+		go func(versionLabel, path string) {
+			defer wg.Done()
+			<-start
+			recs, err := repo.UpsertBatch(ctx, libID, IngestBatch{
+				Assets: []ScannedAsset{{
+					RelPath:     path,
+					FileSize:    1024,
+					MtimeNS:     1000,
+					Fingerprint: "fp-" + path,
+					Parsed: ParsedMedia{
+						Kind:         ItemKindMovie,
+						Title:        "Dune",
+						SortTitle:    "dune",
+						ReleaseYear:  2021,
+						CanonicalKey: "movie:dune:2021",
+						VersionLabel: versionLabel,
+					},
+					Facts: probe.AssetFacts{Container: "mkv", DurationMS: 600_000},
+				}},
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(recs) != 1 || recs[0].VersionID <= 0 || recs[0].ItemID <= 0 {
+				errs <- fmt.Errorf("missing version/item ID in BulkUpsert result: %+v", recs)
+			}
+		}(lbl, relPath)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent BulkUpsert failed: %v", err)
+	}
+
+	var totalVers, defaultVers int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*), COUNT(*) FILTER (WHERE is_default)
+		FROM media_versions mv
+		JOIN catalog_items ci ON ci.id = mv.item_id
+		WHERE ci.library_id = $1 AND ci.canonical_key = 'movie:dune:2021'
+	`, libID).Scan(&totalVers, &defaultVers); err != nil {
+		t.Fatalf("query media_versions: %v", err)
+	}
+	if totalVers != len(labels) || defaultVers != 1 {
+		t.Fatalf("media_versions counts: total=%d want=%d, default=%d want=1", totalVers, len(labels), defaultVers)
 	}
 }

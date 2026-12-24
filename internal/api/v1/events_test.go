@@ -212,3 +212,80 @@ func TestEventsSSERBACPlaystateAndRevocation(t *testing.T) {
 	aliceR2.expectNone(t, 120*time.Millisecond)
 	_ = playstate.ItemState{}
 }
+
+func TestEventsSSEPerUserConnectionLimit(t *testing.T) {
+	ctx := context.Background()
+	nowFn := func() time.Time { return time.Now().UTC() }
+
+	repo := newMemAuthRepo()
+	idSvc := identity.NewService(repo, identity.WithClock(nowFn))
+	defer idSvc.Close()
+
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "alice",
+		Password: "secret123",
+		Role:     identity.RoleUser,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	aliceTok, _, err := idSvc.Authenticate(ctx, "alice", "secret123", "web", "d1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	h := apiv1.NewHandler(apiv1.Config{
+		Identity: idSvc,
+		Now:      nowFn,
+	})
+	t.Cleanup(func() { _ = h.Close() })
+	srv := httptest.NewServer(h.Routes())
+	t.Cleanup(srv.Close)
+
+	// Open 16 concurrent SSE connections for Alice (the per-user cap).
+	conns := make([]*sseReader, 0, 16)
+	for i := 0; i < 16; i++ {
+		r := dialSSE(t, srv.URL+"/api/v1/events", aliceTok)
+		ev := r.next(t, 2*time.Second)
+		if ev.Type != apiv1.EventTypeConnected {
+			t.Fatalf("conn %d first event = %q, want connected", i, ev.Type)
+		}
+		conns = append(conns, r)
+	}
+
+	// 17th concurrent SSE connection for Alice must be rejected with 429.
+	req17, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/events", nil)
+	req17.Header.Set("Authorization", "Bearer "+aliceTok)
+	resp17, err := http.DefaultClient.Do(req17)
+	if err != nil {
+		t.Fatalf("17th SSE dial: %v", err)
+	}
+	_ = resp17.Body.Close()
+	if resp17.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("17th SSE status = %d, want 429", resp17.StatusCode)
+	}
+
+	// Closing one connection frees a slot so a new connection succeeds.
+	conns[0].cancel()
+	conns[0].expectClosed(t, 2*time.Second)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		reqRetry, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/events", nil)
+		reqRetry.Header.Set("Authorization", "Bearer "+aliceTok)
+		ctxRetry, cancelRetry := context.WithCancel(context.Background())
+		reqRetry = reqRetry.WithContext(ctxRetry)
+		respRetry, err := http.DefaultClient.Do(reqRetry)
+		if err == nil && respRetry.StatusCode == http.StatusOK {
+			cancelRetry()
+			_ = respRetry.Body.Close()
+			break
+		}
+		cancelRetry()
+		if respRetry != nil {
+			_ = respRetry.Body.Close()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected freed SSE slot to accept new connection")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

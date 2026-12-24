@@ -158,11 +158,12 @@ func (s Session) Clone() Session {
 
 // Principal is the unified authenticated identity returned by all protocol adapters.
 type Principal struct {
-	User       User   `json:"user"`
-	SessionID  int64  `json:"session_id"`
-	Protocol   string `json:"protocol"`
-	DeviceID   string `json:"device_id"`
-	ClientName string `json:"client_name"`
+	User       User      `json:"user"`
+	SessionID  int64     `json:"session_id"`
+	Protocol   string    `json:"protocol"`
+	DeviceID   string    `json:"device_id"`
+	ClientName string    `json:"client_name"`
+	ExpiresAt  time.Time `json:"-"`
 }
 
 // RevocationScope identifies what class of credentials a revocation entry invalidates.

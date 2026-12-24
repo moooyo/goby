@@ -162,6 +162,10 @@ func (a *Adapter) verifyTicketClaimsStateless(w http.ResponseWriter, r *http.Req
 }
 
 func (a *Adapter) authorizeBlobTicketStateless(w http.ResponseWriter, r *http.Request, blobKey string, allowZeroPolicy bool) (catalog.UserAccess, bool) {
+	if a.mediaPlane == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
+		return catalog.UserAccess{}, false
+	}
 	claims, err := a.mediaPlane.AuthorizeBlobRequest(r, blobKey)
 	if err != nil {
 		if errors.Is(err, mediaplane.ErrForbidden) {
@@ -206,6 +210,10 @@ func (a *Adapter) authorizeEmbyMediaRequest(w http.ResponseWriter, r *http.Reque
 	}
 	if a.identity == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+		return embyMediaAuthResult{}, false
+	}
+	if a.mediaPlane == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
 		return embyMediaAuthResult{}, false
 	}
 
@@ -372,14 +380,17 @@ func (a *Adapter) resolveUserAccess(ctx context.Context, principal identity.Prin
 	if !principal.User.IsAdmin() {
 		return 0, catalog.UserAccess{}, http.StatusForbidden, "cannot access another user's resources"
 	}
-	if a.identity != nil {
-		if targetUser, err := a.identity.GetUser(ctx, targetID); err == nil {
-			return targetID, targetUser.CatalogAccess(), 0, ""
-		}
+	if a.identity == nil {
+		return 0, catalog.UserAccess{}, http.StatusServiceUnavailable, "identity service unavailable"
 	}
-	acc := principal.User.CatalogAccess()
-	acc.UserID = targetID
-	return targetID, acc, 0, ""
+	targetUser, err := a.identity.GetUser(ctx, targetID)
+	if err != nil {
+		if errors.Is(err, identity.ErrNotFound) {
+			return 0, catalog.UserAccess{}, http.StatusNotFound, "user not found"
+		}
+		return 0, catalog.UserAccess{}, http.StatusInternalServerError, "failed to load target user"
+	}
+	return targetID, targetUser.CatalogAccess(), 0, ""
 }
 
 func pathOrQueryUserID(r *http.Request) string {

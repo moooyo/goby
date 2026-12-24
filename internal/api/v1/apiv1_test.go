@@ -342,7 +342,8 @@ func setupTestEnv(t *testing.T) *testEnv {
 		ReleaseSession: func(sessionID int64) {
 			env.releasedSessions = append(env.releasedSessions, sessionID)
 		},
-		Now: nowFn,
+		TrustedProxies: []string{"192.0.2.1/32"},
+		Now:            nowFn,
 	})
 	t.Cleanup(func() { _ = h.Close() })
 	idSvc.OnRevocation(h.NotifyRevocation)

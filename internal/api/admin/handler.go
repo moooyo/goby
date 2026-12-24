@@ -117,6 +117,7 @@ type Config struct {
 	Logger              *slog.Logger
 	MetricsToken        string
 	WebhookToken        string
+	TrustedProxies      []string
 	Identity            *identity.Service
 	Playstate           *playstate.Service
 	Jobs                *jobs.Runner
@@ -144,6 +145,7 @@ type Handler struct {
 	logger              *slog.Logger
 	metricsToken        string
 	webhookToken        string
+	trustedProxies      []string
 	identity            *identity.Service
 	playstate           *playstate.Service
 	jobs                *jobs.Runner
@@ -185,6 +187,7 @@ func NewHandler(cfg Config) *Handler {
 		logger:              logger,
 		metricsToken:        strings.TrimSpace(cfg.MetricsToken),
 		webhookToken:        strings.TrimSpace(cfg.WebhookToken),
+		trustedProxies:      append([]string(nil), cfg.TrustedProxies...),
 		identity:            cfg.Identity,
 		playstate:           cfg.Playstate,
 		jobs:                cfg.Jobs,
@@ -238,10 +241,16 @@ func (h *Handler) handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) authenticator() httpedge.Authenticator {
 	return httpedge.Authenticator{
-		Identity:     h.identity,
-		MetricsToken: h.metricsToken,
-		WebhookToken: h.webhookToken,
+		Identity:       h.identity,
+		MetricsToken:   h.metricsToken,
+		WebhookToken:   h.webhookToken,
+		TrustedProxies: h.trustedProxies,
 	}
+}
+
+// Audit emits a structured admin_audit log entry compatible with httpedge.Auditor.
+func (h *Handler) Audit(w http.ResponseWriter, r *http.Request, principal identity.Principal, action, target string, status int) {
+	h.audit(w, r, principal, action, target, status)
 }
 
 func (h *Handler) audit(w http.ResponseWriter, r *http.Request, principal identity.Principal, action, target string, status int) {

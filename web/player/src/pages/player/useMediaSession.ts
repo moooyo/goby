@@ -37,6 +37,19 @@ function getNavigatorMediaSession(): MediaSessionLike | null {
  * Integrates Goby's player with OS media controls (macOS Control Center,
  * iOS/Android lock screens, Bluetooth headsets, and keyboard media keys).
  */
+function setSafeMediaSessionAction(
+  ms: MediaSessionLike,
+  action: string,
+  handler: ((details?: { seekOffset?: number; seekTime?: number }) => void) | null,
+): void {
+  if (typeof ms.setActionHandler !== 'function') return;
+  try {
+    ms.setActionHandler(action, handler);
+  } catch {
+    // Ignore unsupported MediaSessionAction names on older browsers.
+  }
+}
+
 export function useMediaSession({
   itemId,
   item,
@@ -134,55 +147,55 @@ export function useMediaSession({
     };
   }, [videoRef, getLatestPositionMs, durationMs, prerollMs, playbackRate]);
 
-  // Register action handlers & clean up on unmount.
-  const canPrev = Boolean(previousEpisode && hasOnPlayItem && onPreviousEpisode);
-  const canNext = Boolean(nextEpisode && hasOnPlayItem);
+  // Register core action handlers once and clear MediaSession state only on unmount.
   useEffect(() => {
     const ms = getNavigatorMediaSession();
-    if (!ms || typeof ms.setActionHandler !== 'function') return;
+    if (!ms) return;
 
-    const setSafe = (
-      action: string,
-      handler: ((details?: { seekOffset?: number; seekTime?: number }) => void) | null,
-    ) => {
-      try {
-        ms.setActionHandler!(action, handler);
-      } catch {
-        // Ignore unsupported MediaSessionAction names on older browsers.
-      }
-    };
-
-    setSafe('play', () => callbacksRef.current.onPlay());
-    setSafe('pause', () => callbacksRef.current.onPause());
-    setSafe('seekbackward', (details) => {
+    setSafeMediaSessionAction(ms, 'play', () => callbacksRef.current.onPlay());
+    setSafeMediaSessionAction(ms, 'pause', () => callbacksRef.current.onPause());
+    setSafeMediaSessionAction(ms, 'seekbackward', (details) => {
       const sec = details?.seekOffset && details.seekOffset > 0 ? details.seekOffset : 10;
       callbacksRef.current.onSeekByMs(-Math.round(sec * 1000));
     });
-    setSafe('seekforward', (details) => {
+    setSafeMediaSessionAction(ms, 'seekforward', (details) => {
       const sec = details?.seekOffset && details.seekOffset > 0 ? details.seekOffset : 10;
       callbacksRef.current.onSeekByMs(Math.round(sec * 1000));
     });
-    setSafe('seekto', (details) => {
+    setSafeMediaSessionAction(ms, 'seekto', (details) => {
       if (details && typeof details.seekTime === 'number' && Number.isFinite(details.seekTime)) {
         callbacksRef.current.onSeekToMs(Math.max(0, Math.round(details.seekTime * 1000)));
       }
     });
-    setSafe(
-      'previoustrack',
-      canPrev ? () => callbacksRef.current.onPreviousEpisode?.() : null,
-    );
-    setSafe('nexttrack', canNext ? () => callbacksRef.current.onNextEpisode() : null);
 
     return () => {
-      setSafe('play', null);
-      setSafe('pause', null);
-      setSafe('seekbackward', null);
-      setSafe('seekforward', null);
-      setSafe('seekto', null);
-      setSafe('previoustrack', null);
-      setSafe('nexttrack', null);
+      setSafeMediaSessionAction(ms, 'play', null);
+      setSafeMediaSessionAction(ms, 'pause', null);
+      setSafeMediaSessionAction(ms, 'seekbackward', null);
+      setSafeMediaSessionAction(ms, 'seekforward', null);
+      setSafeMediaSessionAction(ms, 'seekto', null);
+      setSafeMediaSessionAction(ms, 'previoustrack', null);
+      setSafeMediaSessionAction(ms, 'nexttrack', null);
       ms.playbackState = 'none';
       ms.metadata = null;
     };
+  }, []);
+
+  // Update previous/next episode action handlers without wiping OS metadata or playbackState.
+  const canPrev = Boolean(previousEpisode && hasOnPlayItem && onPreviousEpisode);
+  const canNext = Boolean(nextEpisode && hasOnPlayItem);
+  useEffect(() => {
+    const ms = getNavigatorMediaSession();
+    if (!ms) return;
+    setSafeMediaSessionAction(
+      ms,
+      'previoustrack',
+      canPrev ? () => callbacksRef.current.onPreviousEpisode?.() : null,
+    );
+    setSafeMediaSessionAction(
+      ms,
+      'nexttrack',
+      canNext ? () => callbacksRef.current.onNextEpisode() : null,
+    );
   }, [canPrev, canNext]);
 }

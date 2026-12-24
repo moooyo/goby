@@ -1901,7 +1901,9 @@ pub fn run_extract_text_subs(
             let cleaned = text_cow.trim_matches(|c| c == '\r' || c == '\n');
             if !cleaned.is_empty() {
                 let rendered = match out_fmt {
-                    "ass" | "ssa" => format_ass_dialogue_line(cleaned, start_ms, end_ms),
+                    "ass" | "ssa" => {
+                        format_ass_dialogue_line(cleaned, start_ms, end_ms, src_is_ass)
+                    }
                     "vtt" => {
                         let body = if src_is_ass {
                             ass_packet_to_plain_text(cleaned)

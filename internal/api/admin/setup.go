@@ -108,8 +108,8 @@ func (h *Handler) handleSetupInitialize(w http.ResponseWriter, r *http.Request, 
 		return InitializeSetupResponse{}, httpedge.ServiceUnavailable("identity service unavailable")
 	}
 	username := strings.TrimSpace(req.Username)
-	if username == "" || len(req.Password) < 8 {
-		return InitializeSetupResponse{}, httpedge.BadRequest("username is required and password must be at least 8 characters")
+	if username == "" || len(req.Password) < 8 || len(req.Password) > 72 {
+		return InitializeSetupResponse{}, httpedge.BadRequest("username is required and password must be between 8 and 72 bytes")
 	}
 
 	var resp InitializeSetupResponse
@@ -165,6 +165,9 @@ func (h *Handler) handleSetupInitialize(w http.ResponseWriter, r *http.Request, 
 			AllowedLibraries: allowedLibs,
 		})
 		if err != nil {
+			if createdLib != nil && h.libraries != nil {
+				_ = h.libraries.DeleteLibrary(context.WithoutCancel(lockCtx), createdLib.ID)
+			}
 			return err
 		}
 

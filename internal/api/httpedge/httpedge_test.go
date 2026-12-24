@@ -249,12 +249,31 @@ func TestSessionCookieHelpersAndPrecedence(t *testing.T) {
 		t.Fatalf("unexpected HTTP session cookie: %+v", c)
 	}
 
+	// Untrusted peer spoofing X-Forwarded-Proto: https must NOT produce Secure=true.
+	recUntrusted := httptest.NewRecorder()
+	untrustedReq := httptest.NewRequest(http.MethodPost, "http://goby.local/api/v1/auth/login", nil)
+	untrustedReq.Header.Set("X-Forwarded-Proto", "https")
+	SetSessionCookie(recUntrusted, untrustedReq, "sess-456", time.Hour)
+	if recUntrusted.Result().Cookies()[0].Secure {
+		t.Fatal("expected Secure=false when X-Forwarded-Proto comes from untrusted peer")
+	}
+
+	// Trusted proxy honors rightmost X-Forwarded-Proto value only.
+	trusted := NewTrustedProxyMatcher([]string{"192.0.2.1/32"})
+	recSpoofedLeft := httptest.NewRecorder()
+	spoofedLeftReq := httptest.NewRequest(http.MethodPost, "http://goby.local/api/v1/auth/login", nil)
+	spoofedLeftReq.Header.Set("X-Forwarded-Proto", "https, http")
+	trusted.SetSessionCookie(recSpoofedLeft, spoofedLeftReq, "sess-456", time.Hour)
+	if recSpoofedLeft.Result().Cookies()[0].Secure {
+		t.Fatal("expected Secure=false when rightmost X-Forwarded-Proto is http")
+	}
+
 	recHTTPS := httptest.NewRecorder()
 	httpsReq := httptest.NewRequest(http.MethodPost, "http://goby.local/api/v1/auth/login", nil)
-	httpsReq.Header.Set("X-Forwarded-Proto", "https, http")
-	SetSessionCookie(recHTTPS, httpsReq, "sess-456", time.Hour)
+	httpsReq.Header.Set("X-Forwarded-Proto", "http, https")
+	trusted.SetSessionCookie(recHTTPS, httpsReq, "sess-456", time.Hour)
 	if !recHTTPS.Result().Cookies()[0].Secure {
-		t.Fatal("expected Secure=true when X-Forwarded-Proto=https")
+		t.Fatal("expected Secure=true when trusted proxy rightmost X-Forwarded-Proto=https")
 	}
 
 	tlsReq := httptest.NewRequest(http.MethodPost, "https://goby.local/api/v1/auth/login", nil)
@@ -264,7 +283,7 @@ func TestSessionCookieHelpersAndPrecedence(t *testing.T) {
 	}
 
 	recClear := httptest.NewRecorder()
-	ClearSessionCookie(recClear, httpsReq)
+	trusted.ClearSessionCookie(recClear, httpsReq)
 	cleared := recClear.Result().Cookies()
 	if len(cleared) != 1 || cleared[0].Name != SessionCookieName || cleared[0].MaxAge >= 0 || !cleared[0].HttpOnly || cleared[0].SameSite != http.SameSiteLaxMode || !cleared[0].Secure {
 		t.Fatalf("unexpected cleared cookie: %+v", cleared)
@@ -308,9 +327,10 @@ func newTestAuthenticator(t *testing.T, rawToken string) Authenticator {
 		},
 	}
 	return Authenticator{
-		Identity:     identity.NewService(repo),
-		MetricsToken: "static-metrics",
-		WebhookToken: "static-webhook",
+		Identity:       identity.NewService(repo),
+		MetricsToken:   "static-metrics",
+		WebhookToken:   "static-webhook",
+		TrustedProxies: []string{"192.0.2.1/32"},
 	}
 }
 
@@ -630,5 +650,59 @@ func TestCookieCSRFProtectionAndJSONContentType(t *testing.T) {
 	req.Header.Set("Content-Type", "text/plain")
 	if err := DecodeJSONBody(rec, req, &dst, false); !errors.Is(err, httputil.ErrUnsupportedMediaType) {
 		t.Fatalf("DecodeJSONBody(text/plain) err=%v, want ErrUnsupportedMediaType", err)
+	}
+}
+
+func TestWriteMappedErrorSanitizesUnmappedInternalError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	status := writeMappedError(rec, nil, errors.New("pq: relation \"secret_table\" does not exist at 10.0.0.5"))
+	if status != http.StatusInternalServerError || rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = (%d, %d), want 500", status, rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "secret_table") || strings.Contains(rec.Body.String(), "10.0.0.5") {
+		t.Fatalf("unmapped 500 leaked raw internal error: %s", rec.Body.String())
+	}
+	var env ErrorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if env.Error.Code != "internal_error" || env.Error.Message != "internal server error" {
+		t.Fatalf("unexpected error envelope: %+v", env)
+	}
+}
+
+func TestUntrustedProxyCannotSpoofForwardedProtoForCSRF(t *testing.T) {
+	const rawTok = "test-session-token-untrusted"
+	auth := newTestAuthenticator(t, rawTok)
+	auth.TrustedProxies = nil // No trusted proxies configured.
+
+	reg := NewRegistry(APIInfo{Title: "CSRF Untrusted Proxy", Version: "1.0.0"})
+	reg.SetAuthenticator(auth)
+
+	type mutReq struct {
+		Name string `json:"name"`
+	}
+	type mutResp struct {
+		OK bool `json:"ok"`
+	}
+	HandleAuthed(reg, OpMeta{
+		OperationID: "createItem",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/items",
+		Auth:        AuthBearer,
+	}, func(_ http.ResponseWriter, _ *http.Request, _ identity.Principal, _ mutReq) (mutResp, error) {
+		return mutResp{OK: true}, nil
+	})
+
+	// Plain HTTP request with spoofed X-Forwarded-Proto: https and Origin: https://... must be rejected!
+	req := httptest.NewRequest(http.MethodPost, "http://goby.example.com/api/v1/items", strings.NewReader(`{"name":"x"}`))
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: rawTok})
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("Origin", "https://goby.example.com")
+	rec := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("untrusted X-Forwarded-Proto status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/identity"
 )
@@ -135,6 +137,25 @@ func (h *Handler) handleListUsers(_ http.ResponseWriter, r *http.Request, _ iden
 
 func (h *Handler) handleCreateUser(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req CreateUserRequest, audit *httpedge.AuditScope) (identity.User, error) {
 	audit.SetTarget("username:" + req.Username)
+	if strings.TrimSpace(req.Username) == "" {
+		return identity.User{}, httpedge.BadRequest("username must not be empty")
+	}
+	if req.Password == "" {
+		return identity.User{}, httpedge.BadRequest("password must not be empty")
+	}
+	if len(req.Password) > 72 {
+		return identity.User{}, httpedge.BadRequest("password must be at most 72 bytes")
+	}
+	if req.Role != "" && !req.Role.Valid() {
+		return identity.User{}, httpedge.BadRequest("role must be admin or user")
+	}
+	if req.MaxBitrateBPS < 0 {
+		return identity.User{}, httpedge.BadRequest("max_bitrate_bps must be >= 0")
+	}
+	if req.MaxActiveSessions < 0 {
+		return identity.User{}, httpedge.BadRequest("max_active_sessions must be >= 0")
+	}
+
 	user, err := h.identity.CreateUser(r.Context(), identity.CreateUserInput{
 		Username:          req.Username,
 		Password:          req.Password,
@@ -150,10 +171,14 @@ func (h *Handler) handleCreateUser(_ http.ResponseWriter, r *http.Request, _ ide
 		AllowedLibraries:  req.AllowedLibraries,
 	})
 	if err != nil {
-		if errors.Is(err, identity.ErrConflict) {
+		switch {
+		case errors.Is(err, identity.ErrConflict):
 			return identity.User{}, httpedge.Conflict("user_exists", "username already exists")
+		case errors.Is(err, bcrypt.ErrPasswordTooLong):
+			return identity.User{}, httpedge.BadRequest("password must be at most 72 bytes")
+		default:
+			return identity.User{}, httpedge.InternalError("internal server error")
 		}
-		return identity.User{}, httpedge.BadRequest(err.Error())
 	}
 	audit.SetTarget(fmt.Sprintf("user:%d", user.ID))
 	return user, nil
@@ -165,6 +190,16 @@ func (h *Handler) handleUpdateUserPolicy(_ http.ResponseWriter, r *http.Request,
 		return identity.User{}, httpedge.BadRequest("invalid userId")
 	}
 	audit.SetTarget(fmt.Sprintf("user:%d", userID))
+	if req.Role != nil && !req.Role.Valid() {
+		return identity.User{}, httpedge.BadRequest("role must be admin or user")
+	}
+	if req.MaxBitrateBPS != nil && *req.MaxBitrateBPS < 0 {
+		return identity.User{}, httpedge.BadRequest("max_bitrate_bps must be >= 0")
+	}
+	if req.MaxActiveSessions != nil && *req.MaxActiveSessions < 0 {
+		return identity.User{}, httpedge.BadRequest("max_active_sessions must be >= 0")
+	}
+
 	updated, err := h.identity.UpdateUserPolicy(r.Context(), userID, identity.PolicyUpdate{
 		Role:              req.Role,
 		MaxParentalRating: req.MaxParentalRating,
@@ -181,7 +216,7 @@ func (h *Handler) handleUpdateUserPolicy(_ http.ResponseWriter, r *http.Request,
 		if errors.Is(err, identity.ErrNotFound) {
 			return identity.User{}, httpedge.NotFound("user not found")
 		}
-		return identity.User{}, httpedge.BadRequest(err.Error())
+		return identity.User{}, httpedge.InternalError("internal server error")
 	}
 	return updated, nil
 }

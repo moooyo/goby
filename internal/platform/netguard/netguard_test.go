@@ -17,18 +17,28 @@ func TestValidateAddrMatrix(t *testing.T) {
 	loopOnly := Options{AllowLoopback: true}
 
 	alwaysBlocked := []string{
-		"169.254.169.254",        // AWS/GCP/Azure IMDS
-		"169.254.0.1",            // IPv4 link-local
-		"::ffff:169.254.169.254", // IPv4-mapped IPv6 IMDS bypass attempt
-		"fe80::1",                // IPv6 link-local
-		"0.0.0.0",                // IPv4 unspecified
-		"0.1.2.3",                // 0.0.0.0/8
-		"::",                     // IPv6 unspecified
-		"224.0.0.1",              // IPv4 multicast
-		"ff02::1",                // IPv6 multicast
-		"240.0.0.1",              // IPv4 reserved
-		"255.255.255.255",        // IPv4 broadcast
-		"100::1",                 // IPv6 discard
+		"169.254.169.254",          // AWS/GCP/Azure IMDS
+		"169.254.0.1",              // IPv4 link-local
+		"::ffff:169.254.169.254",   // IPv4-mapped IPv6 IMDS bypass attempt
+		"fe80::1",                  // IPv6 link-local
+		"fe80::1%eth0",             // IPv6 link-local with zone ID
+		"fd00:ec2::254",            // AWS EC2 IPv6 IMDS (must stay blocked even when AllowPrivate=true)
+		"fd00:ec2::254%eth0",       // AWS EC2 IPv6 IMDS with zone ID
+		"64:ff9b::169.254.169.254", // RFC 6052 NAT64 well-known prefix
+		"64:ff9b:1::10.0.0.1",      // RFC 8215 NAT64 local-use prefix
+		"2002:a9fe:a9fe::1",        // RFC 3056 6to4
+		"2001::1",                  // RFC 4380 Teredo
+		"::ffff:0:169.254.169.254", // RFC 2765 IPv4-translated
+		"::169.254.169.254",        // RFC 4291 deprecated IPv4-compatible
+		"::127.0.0.1",              // RFC 4291 deprecated IPv4-compatible loopback
+		"0.0.0.0",                  // IPv4 unspecified
+		"0.1.2.3",                  // 0.0.0.0/8
+		"::",                       // IPv6 unspecified
+		"224.0.0.1",                // IPv4 multicast
+		"ff02::1",                  // IPv6 multicast
+		"240.0.0.1",                // IPv4 reserved
+		"255.255.255.255",          // IPv4 broadcast
+		"100::1",                   // IPv6 discard
 	}
 	for _, raw := range alwaysBlocked {
 		addr := netip.MustParseAddr(raw)
@@ -68,6 +78,7 @@ func TestValidateAddrMatrix(t *testing.T) {
 		"127.0.0.1",
 		"127.0.0.42",
 		"::1",
+		"::1%lo0",
 		"::ffff:127.0.0.1",
 	}
 	for _, raw := range loopbackAddrs {
@@ -87,6 +98,7 @@ func TestValidateAddrMatrix(t *testing.T) {
 		"1.1.1.1",
 		"8.8.8.8",
 		"2606:4700:4700::1111",
+		"2001:4860:4860::8888",
 	}
 	for _, raw := range publicAddrs {
 		addr := netip.MustParseAddr(raw)
@@ -176,5 +188,17 @@ func TestSafeDialContextAndDisableRedirects(t *testing.T) {
 	dialFn := NewSafeDialContext(&net.Dialer{Timeout: time.Second}, Options{AllowLoopback: true, AllowPrivate: true})
 	if _, err := dialFn(context.Background(), "tcp", "169.254.169.254:80"); !errors.Is(err, ErrBlockedAddress) {
 		t.Fatalf("dial IMDS err = %v, want ErrBlockedAddress", err)
+	}
+	if _, err := dialFn(context.Background(), "tcp", "[fd00:ec2::254]:80"); !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("dial AWS IPv6 IMDS err = %v, want ErrBlockedAddress", err)
+	}
+
+	// NewSafeTransport must clear Proxy so HTTP_PROXY/HTTPS_PROXY cannot bypass safe dialing.
+	if tr := NewSafeTransport(nil, Options{}); tr.Proxy != nil {
+		t.Fatal("NewSafeTransport(nil) must set Proxy = nil")
+	}
+	baseWithProxy := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if tr := NewSafeTransport(baseWithProxy, Options{}); tr.Proxy != nil {
+		t.Fatal("NewSafeTransport(baseWithProxy) must clear Proxy = nil")
 	}
 }

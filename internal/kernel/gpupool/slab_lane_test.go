@@ -146,6 +146,7 @@ func runSlabMockHelper() int {
 					JobID         string `json:"job_id"`
 					SleepMS       int    `json:"sleep_ms"`
 					Block         bool   `json:"block"`
+					IgnoreCancel  bool   `json:"ignore_cancel"`
 					ForceOverflow bool   `json:"force_overflow"`
 				}
 				_ = json.Unmarshal(m.Spec, &spec)
@@ -170,16 +171,20 @@ func runSlabMockHelper() int {
 					return
 				}
 				if spec.SleepMS > 0 {
-					select {
-					case <-time.After(time.Duration(spec.SleepMS) * time.Millisecond):
-					case <-cancelCh:
-						_ = conn.Send(helperwire.Message{
-							Op:       helperwire.OpDone,
-							ID:       m.ID,
-							JobID:    spec.JobID,
-							Canceled: true,
-						})
-						return
+					if spec.IgnoreCancel {
+						time.Sleep(time.Duration(spec.SleepMS) * time.Millisecond)
+					} else {
+						select {
+						case <-time.After(time.Duration(spec.SleepMS) * time.Millisecond):
+						case <-cancelCh:
+							_ = conn.Send(helperwire.Message{
+								Op:       helperwire.OpDone,
+								ID:       m.ID,
+								JobID:    spec.JobID,
+								Canceled: true,
+							})
+							return
+						}
 					}
 				}
 
@@ -326,6 +331,35 @@ func TestResidentSlabIPC_ZeroPipeRoundTripAndOverflowFallback(t *testing.T) {
 	if !strings.Contains(overflowOut.String(), "job=font-big payload=ttf-font-data") {
 		t.Fatalf("overflow retry output = %q, want preserved input payload", overflowOut.String())
 	}
+
+	// 3. Large (>1 MiB) non-replayable piped input with >1 MiB output must bypass
+	//    useSlabOut upfront so it streams cleanly over os.Pipe without hitting an
+	//    un-retryable slab_overflow error.
+	bigInput := bytes.Repeat([]byte("X"), defaultSlabInCap+4096)
+	var bigOut bytes.Buffer
+	rawRes, err = p.RunJobWithFDsInLane(
+		ctx,
+		helperwire.LaneInteractive,
+		helperwire.JobKindResizeImage,
+		map[string]any{"job_id": "img-large-pipe"},
+		nil,
+		io.NopCloser(bytes.NewReader(bigInput)), // non-replayable io.Reader (>1 MiB)
+		true,
+		func(r io.Reader) (bool, error) {
+			_, cerr := io.Copy(&bigOut, r)
+			return false, cerr
+		},
+	)
+	if err != nil {
+		t.Fatalf("large piped input/output failed: %v", err)
+	}
+	if !strings.Contains(string(rawRes), `"mode":"pipe"`) {
+		t.Fatalf("large piped job result = %s, want mode=pipe", string(rawRes))
+	}
+	if !strings.HasPrefix(bigOut.String(), "slab_in=false fds=2 job=img-large-pipe payload=") ||
+		!strings.HasSuffix(bigOut.String(), string(bigInput[:64])) {
+		t.Fatalf("large piped job output mismatch (len=%d)", bigOut.Len())
+	}
 }
 
 func TestMultiplexedCPUPool_BackgroundBurstNeverStarvesInteractiveOrAudio(t *testing.T) {
@@ -426,4 +460,181 @@ func TestMultiplexedCPUPool_BackgroundBurstNeverStarvesInteractiveOrAudio(t *tes
 	if st := p.Stats(); st.BackgroundBusy != 0 {
 		t.Fatalf("BackgroundBusy = %d after cancel, want 0", st.BackgroundBusy)
 	}
+}
+
+func TestMultiplexedCancelTimeoutDrainsHealthySiblingsAndHardKillsOnCeiling(t *testing.T) {
+	wrapper := writeSlabMockWrapper(t)
+
+	t.Run("drains_healthy_siblings_and_replaces_helper", func(t *testing.T) {
+		p := New(Config{
+			HelperBin:                  wrapper,
+			PoolSize:                   1,
+			MinWarmProcs:               1,
+			MaxConcurrentJobsPerHelper: 4,
+			EnableSlabIPC:              true,
+			CancelTimeout:              80 * time.Millisecond,
+			MultiplexDrainTimeout:      2 * time.Second,
+			AcquireWait:                2 * time.Second,
+			Hardware:                   hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := p.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = p.Close(context.Background()) }()
+
+		pidsBefore := p.ActiveHelperPIDs()
+		if len(pidsBefore) != 1 {
+			t.Fatalf("ActiveHelperPIDs = %v, want 1", pidsBefore)
+		}
+		origPID := pidsBefore[0]
+
+		// Start a stuck job (ignores OpCancel) and a healthy sibling (250ms) concurrently on origPID.
+		stuckCtx, stuckCancel := context.WithCancel(ctx)
+		stuckDone := make(chan error, 1)
+		go func() {
+			_, err := p.RunJobWithFDsInLane(
+				stuckCtx,
+				helperwire.LaneInteractive,
+				helperwire.JobKindResizeImage,
+				map[string]any{"job_id": "stuck", "sleep_ms": 5000, "ignore_cancel": true},
+				nil,
+				bytes.NewReader([]byte("stuck-in")),
+				true,
+				func(r io.Reader) (bool, error) { _, cerr := io.Copy(io.Discard, r); return false, cerr },
+			)
+			stuckDone <- err
+		}()
+
+		siblingDone := make(chan error, 1)
+		var siblingOut bytes.Buffer
+		go func() {
+			_, err := p.RunJobWithFDsInLane(
+				ctx,
+				helperwire.LaneInteractive,
+				helperwire.JobKindResizeImage,
+				map[string]any{"job_id": "healthy-sibling", "sleep_ms": 280},
+				nil,
+				bytes.NewReader([]byte("ok-in")),
+				true,
+				func(r io.Reader) (bool, error) { _, cerr := io.Copy(&siblingOut, r); return false, cerr },
+			)
+			siblingDone <- err
+		}()
+
+		// Wait until both jobs are in flight on origPID.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && p.Stats().Busy < 2 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if p.Stats().Busy < 2 {
+			stuckCancel()
+			t.Fatalf("expected 2 busy jobs, got %+v", p.Stats())
+		}
+
+		// Cancel stuck job -> OpCancel times out after 80ms, retiring origPID without killing sibling.
+		stuckCancel()
+		if err := <-stuckDone; err == nil {
+			t.Fatal("expected canceled error from stuck job")
+		}
+
+		// New job submitted right after cancel timeout MUST dispatch to a fresh replacement PID.
+		var freshOut bytes.Buffer
+		if _, err := p.RunJobWithFDsInLane(
+			ctx,
+			helperwire.LaneInteractive,
+			helperwire.JobKindResizeImage,
+			map[string]any{"job_id": "fresh-job"},
+			nil,
+			bytes.NewReader([]byte("fresh-in")),
+			true,
+			func(r io.Reader) (bool, error) { _, cerr := io.Copy(&freshOut, r); return false, cerr },
+		); err != nil {
+			t.Fatalf("fresh job on replacement helper failed: %v", err)
+		}
+		if gotPID := p.LastHelperPID(); gotPID == origPID {
+			t.Fatalf("fresh job unexpectedly routed to retiring PID %d", origPID)
+		}
+
+		// Healthy sibling MUST drain cleanly to completion without getting SIGKILLed!
+		if err := <-siblingDone; err != nil {
+			t.Fatalf("healthy sibling killed during multiplexed cancel timeout: %v", err)
+		}
+		if !strings.Contains(siblingOut.String(), "job=healthy-sibling payload=ok-in") {
+			t.Fatalf("healthy sibling output mismatch: %q", siblingOut.String())
+		}
+	})
+
+	t.Run("hard_ceiling_kills_unresponsive_draining_helper", func(t *testing.T) {
+		p := New(Config{
+			HelperBin:                  wrapper,
+			PoolSize:                   1,
+			MinWarmProcs:               1,
+			MaxConcurrentJobsPerHelper: 4,
+			EnableSlabIPC:              true,
+			CancelTimeout:              60 * time.Millisecond,
+			MultiplexDrainTimeout:      150 * time.Millisecond,
+			AcquireWait:                2 * time.Second,
+			Hardware:                   hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := p.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = p.Close(context.Background()) }()
+
+		stuckCtx, stuckCancel := context.WithCancel(ctx)
+		stuckDone := make(chan error, 1)
+		go func() {
+			_, err := p.RunJobWithFDsInLane(
+				stuckCtx,
+				helperwire.LaneInteractive,
+				helperwire.JobKindResizeImage,
+				map[string]any{"job_id": "stuck-1", "sleep_ms": 5000, "ignore_cancel": true},
+				nil,
+				bytes.NewReader([]byte("a")),
+				true,
+				func(r io.Reader) (bool, error) { _, cerr := io.Copy(io.Discard, r); return false, cerr },
+			)
+			stuckDone <- err
+		}()
+
+		slowDone := make(chan error, 1)
+		go func() {
+			_, err := p.RunJobWithFDsInLane(
+				ctx,
+				helperwire.LaneInteractive,
+				helperwire.JobKindResizeImage,
+				map[string]any{"job_id": "slow-sibling", "sleep_ms": 5000},
+				nil,
+				bytes.NewReader([]byte("b")),
+				true,
+				func(r io.Reader) (bool, error) { _, cerr := io.Copy(io.Discard, r); return false, cerr },
+			)
+			slowDone <- err
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && p.Stats().Busy < 2 {
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		start := time.Now()
+		stuckCancel()
+		<-stuckDone
+
+		select {
+		case err := <-slowDone:
+			if err == nil {
+				t.Fatal("expected slow sibling to fail after drain ceiling SIGKILL")
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("drain ceiling kill took too long: %s", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("drain ceiling watchdog did not kill retiring helper in time")
+		}
+	})
 }

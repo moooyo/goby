@@ -23,6 +23,9 @@ type cachedSession struct {
 }
 
 func newCachedSession(principal Principal, expiresAt, cachedUntil, lastSeenAt time.Time) cachedSession {
+	if principal.ExpiresAt.IsZero() && !expiresAt.IsZero() {
+		principal.ExpiresAt = expiresAt
+	}
 	ts := &atomic.Int64{}
 	ts.Store(lastSeenAt.UnixNano())
 	return cachedSession{

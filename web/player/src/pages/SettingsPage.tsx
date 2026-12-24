@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { api, type ItemSummary, type PlayerAuthSession, type UserSessionItem } from '../lib/api.ts';
 import {
   DEFAULT_LOCAL_PLAYBACK_PREFS,
@@ -614,6 +614,9 @@ export function SettingsPage({
   const pendingPatchRef = useRef<Partial<UserPlaybackPrefs>>({});
   const debounceTimerRef = useRef<number | null>(null);
   const saveSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
 
   const [qualityCap, setQualityCap] = useState<string>(() => loadLocalPlaybackPrefs().qualityCap);
   const platform = useMemo(() => externalPlaybackPlatform(), []);
@@ -643,11 +646,40 @@ export function SettingsPage({
     lastSavedRef.current = initialPrefs;
   }, [initialPrefs]);
 
-  useEffect(() => {
-    return () => {
-      if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current);
-    };
+  const flushPrefsPatch = useCallback(() => {
+    const patch = pendingPatchRef.current;
+    pendingPatchRef.current = {};
+    if (Object.keys(patch).length === 0 || !api.getSession()) return;
+
+    const seq = ++saveSeqRef.current;
+    const optimisticSnapshot = prefsRef.current;
+    void api
+      .updatePreferences(toUiPrefsPatch(patch))
+      .then(() => {
+        if (seq === saveSeqRef.current) {
+          lastSavedRef.current = optimisticSnapshot;
+        }
+      })
+      .catch((err) => {
+        if (mountedRef.current && seq === saveSeqRef.current) {
+          prefsRef.current = lastSavedRef.current;
+          setPrefs(lastSavedRef.current);
+        }
+        onNotifyRef.current(err instanceof Error ? err.message : '无法保存偏好。');
+      });
   }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      flushPrefsPatch();
+    };
+  }, [flushPrefsPatch]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -684,29 +716,6 @@ export function SettingsPage({
       });
     return () => controller.abort();
   }, [session.sessionId, onNotify]);
-
-  function flushPrefsPatch() {
-    const patch = pendingPatchRef.current;
-    pendingPatchRef.current = {};
-    if (Object.keys(patch).length === 0) return;
-
-    const seq = ++saveSeqRef.current;
-    const optimisticSnapshot = prefsRef.current;
-    void api
-      .updatePreferences(toUiPrefsPatch(patch))
-      .then(() => {
-        if (seq === saveSeqRef.current) {
-          lastSavedRef.current = optimisticSnapshot;
-        }
-      })
-      .catch((err) => {
-        if (seq === saveSeqRef.current) {
-          prefsRef.current = lastSavedRef.current;
-          setPrefs(lastSavedRef.current);
-        }
-        onNotify(err instanceof Error ? err.message : '无法保存偏好。');
-      });
-  }
 
   function updatePrefs(patch: Partial<UserPlaybackPrefs>, debounceMs = 0) {
     const next = { ...prefsRef.current, ...patch };

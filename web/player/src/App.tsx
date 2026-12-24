@@ -38,7 +38,10 @@ import {
   serializeItemSeasonQuery,
   serializeVideoBrowseQuery,
 } from './lib/routeQuery.ts';
-import { resolvePlayerRealtimeInvalidationKeys } from './lib/realtimeInvalidation.ts';
+import {
+  PLAYER_INVALIDATION_KEYS,
+  resolvePlayerRealtimeInvalidationKeys,
+} from './lib/realtimeInvalidation.ts';
 import { PlayerNavigation } from './components/PlayerNavigation';
 import { EmptyState } from './components/EmptyState';
 
@@ -174,8 +177,6 @@ const renderPlayerErrorFallback = (reload: () => void) => (
     </button>
   </section>
 );
-
-const PLAYER_INVALIDATION_KEYS = ['home', 'library', 'collections', 'item', 'search-genres', 'item-recommendations', 'viewing-statistics', 'recent-viewing', 'video-browse'] as const;
 
 export function App() {
   const [queryCache] = useState(() => new QueryCache({ defaultStaleTimeMs: 30_000 }));
@@ -398,7 +399,7 @@ function PlayerShell() {
     return () => window.removeEventListener('goby:session', syncSession);
   }, []);
 
-  // Probe HttpOnly goby_session cookie on startup when localStorage has no stored bearer token.
+  // Probe HttpOnly goby_session cookie on startup.
   useEffect(() => {
     if (!checkingCookieSession) return;
     const controller = new AbortController();
@@ -633,7 +634,10 @@ function PlayerShell() {
           hasVisibleMusicBar ? 'app-main--has-music-bar' : ''
         }`}
       >
-        <ErrorBoundary key={routeToHash(route)} fallback={renderPlayerErrorFallback}>
+        <ErrorBoundary
+          key={route.page === 'play' ? 'play' : routeToHash(route)}
+          fallback={renderPlayerErrorFallback}
+        >
           <Suspense fallback={<RouteLoadingFallback fullScreen={route.page === 'play'} />}>
           {route.page === 'home' && (
             <HomePage

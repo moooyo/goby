@@ -405,3 +405,47 @@ func TestDiskReadThroughCacheStreamingOverflowFallback(t *testing.T) {
 		t.Fatalf("oversized blob should not be cached locally, got err=%v", err)
 	}
 }
+
+func TestDiskReadThroughCacheConcurrentFillEvictAndCloseNoRace(t *testing.T) {
+	ctx := context.Background()
+	for iter := 0; iter < 10; iter++ {
+		origin := NewMemoryStore()
+		// Tight 512B budget -> maxEntryBytes 128B, so 100B blobs constantly trigger async eviction.
+		store, err := NewDiskReadThroughCache(origin, t.TempDir(), 512)
+		if err != nil {
+			t.Fatalf("NewDiskReadThroughCache: %v", err)
+		}
+
+		keys := make([]string, 16)
+		for i := range keys {
+			payload := bytes.Repeat([]byte{byte('a' + i)}, 100)
+			k, _, err := origin.Put(ctx, bytes.NewReader(payload))
+			if err != nil {
+				t.Fatalf("origin.Put: %v", err)
+			}
+			keys[i] = k
+		}
+
+		var wg sync.WaitGroup
+		for w := 0; w < 8; w++ {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				for step := 0; step < 24; step++ {
+					k := keys[(worker+step)%len(keys)]
+					rc, _, gerr := store.Get(ctx, k)
+					if gerr == nil && rc != nil {
+						_, _ = io.Copy(io.Discard, rc)
+						_ = rc.Close()
+					}
+				}
+			}(w)
+		}
+		// Race Close() directly against concurrent fillAndGet + triggerEvict.
+		time.Sleep(time.Millisecond)
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		wg.Wait()
+	}
+}

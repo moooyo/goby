@@ -188,7 +188,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if isReservedPath(r.URL.Path) {
+	cleanPath := cleanWebUIPath(r.URL.Path)
+	if isReservedPath(cleanPath) {
 		http.NotFound(w, r)
 		return
 	}
@@ -199,25 +200,29 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.URL.Path == "/admin" {
+	if cleanPath == "/admin" {
 		if h.admin == nil {
 			http.NotFound(w, r)
 			return
 		}
-		target := "/admin/"
-		if r.URL.RawQuery != "" {
-			target += "?" + r.URL.RawQuery
+		if !strings.HasSuffix(r.URL.Path, "/") {
+			target := "/admin/"
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, target, http.StatusMovedPermanently)
+			return
 		}
-		http.Redirect(w, r, target, http.StatusMovedPermanently)
+		serveSPA(w, r, h.admin, "", contentSecurityPolicy)
 		return
 	}
 
-	if strings.HasPrefix(r.URL.Path, "/admin/") {
+	if strings.HasPrefix(cleanPath, "/admin/") {
 		if h.admin == nil {
 			http.NotFound(w, r)
 			return
 		}
-		rel := strings.TrimPrefix(r.URL.Path, "/admin/")
+		rel := strings.TrimPrefix(cleanPath, "/admin/")
 		serveSPA(w, r, h.admin, rel, contentSecurityPolicy)
 		return
 	}
@@ -226,7 +231,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	rel := strings.TrimPrefix(r.URL.Path, "/")
+	rel := strings.TrimPrefix(cleanPath, "/")
 	serveSPA(w, r, h.player, rel, playerContentSecurityPolicy)
 }
 
@@ -260,7 +265,18 @@ func hasPathTraversal(urlPath, rawPath string) bool {
 	return false
 }
 
+func cleanWebUIPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return path.Clean(p)
+}
+
 func isReservedPath(p string) bool {
+	p = cleanWebUIPath(p)
 	for _, prefix := range []string{
 		"/api",
 		"/admin/v1",

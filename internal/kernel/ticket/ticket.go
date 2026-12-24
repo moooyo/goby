@@ -161,6 +161,7 @@ func ParseKeyRing(rawKeys string, fallbackSecret string) (KeyRing, error) {
 
 type cacheShard struct {
 	mu      sync.RWMutex
+	epoch   uint64
 	entries map[string]Claims
 	ring    [shardCap]string
 	head    int
@@ -200,29 +201,32 @@ type Signer struct {
 	activeEpoch    uint32
 	keys           map[uint32][]byte
 	requireAuthGen atomic.Bool
+	cacheEpoch     atomic.Uint64
 	shards         [cacheShards]cacheShard
 }
 
-// SetRequireAuthGen toggles strict non-zero AuthGen enforcement on Sign and
-// VerifyPath for user-scoped capability tickets. Changing the policy clears
-// the verification cache so cached legacy tickets are re-evaluated.
+// SetRequireAuthGen toggles strict non-zero AuthGen enforcement on Sign,
+// SignBlob, VerifyPath, and VerifyBlobScoped for user-scoped capability
+// tickets. Changing the policy bumps the cache epoch and clears the
+// verification cache so cached legacy tickets are re-evaluated.
 func (s *Signer) SetRequireAuthGen(require bool) {
 	if s == nil {
 		return
 	}
 	if s.requireAuthGen.Swap(require) != require {
-		s.clearCache()
+		epoch := s.cacheEpoch.Add(1)
+		s.clearCache(epoch)
 	}
 }
 
 // NewSigner creates a Signer initialized with the given key ring.
 func NewSigner(ring KeyRing) (*Signer, error) {
 	s := &Signer{}
-	if err := s.Rotate(ring); err != nil {
-		return nil, err
-	}
 	for i := range s.shards {
 		s.shards[i].entries = make(map[string]Claims)
+	}
+	if err := s.Rotate(ring); err != nil {
+		return nil, err
 	}
 	return s, nil
 }
@@ -248,8 +252,9 @@ func (s *Signer) Rotate(ring KeyRing) error {
 	s.mu.Lock()
 	s.activeEpoch = ring.ActiveEpoch
 	s.keys = copied
+	epoch := s.cacheEpoch.Add(1)
 	s.mu.Unlock()
-	s.clearCache()
+	s.clearCache(epoch)
 	return nil
 }
 
@@ -324,6 +329,8 @@ func (s *Signer) VerifyPath(token, requestPath string, now time.Time) (Claims, e
 		return cached, nil
 	}
 
+	epoch := s.cacheEpoch.Load()
+
 	dot := strings.IndexByte(token, '.')
 	if dot <= 0 || dot >= len(token)-1 || strings.IndexByte(token[dot+1:], '.') >= 0 {
 		return Claims{}, ErrInvalidTicket
@@ -368,7 +375,7 @@ func (s *Signer) VerifyPath(token, requestPath string, now time.Time) (Claims, e
 	if now.UTC().Unix() >= claims.ExpiresUnix {
 		return Claims{}, ErrExpiredTicket
 	}
-	s.storeCache(token, claims)
+	s.storeCache(token, claims, epoch)
 	if !strings.HasPrefix(requestPath, claims.AllowedPrefix) {
 		return Claims{}, ErrScopeMismatch
 	}
@@ -478,17 +485,31 @@ func shardIndex(token string) int {
 }
 
 func (s *Signer) lookupCache(token string) (Claims, bool) {
+	curEpoch := s.cacheEpoch.Load()
 	sh := &s.shards[shardIndex(token)]
 	sh.mu.RLock()
+	if sh.epoch != curEpoch {
+		sh.mu.RUnlock()
+		return Claims{}, false
+	}
 	c, ok := sh.entries[token]
 	sh.mu.RUnlock()
 	return c, ok
 }
 
-func (s *Signer) storeCache(token string, claims Claims) {
+func (s *Signer) storeCache(token string, claims Claims, epoch uint64) {
 	sh := &s.shards[shardIndex(token)]
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+	if s.cacheEpoch.Load() != epoch {
+		return
+	}
+	if sh.epoch != epoch {
+		clear(sh.entries)
+		clear(sh.ring[:])
+		sh.head = 0
+		sh.epoch = epoch
+	}
 	if _, exists := sh.entries[token]; exists {
 		return
 	}
@@ -507,13 +528,16 @@ func (s *Signer) evictCache(token string) {
 	sh.mu.Unlock()
 }
 
-func (s *Signer) clearCache() {
+func (s *Signer) clearCache(epoch uint64) {
 	for i := range s.shards {
 		sh := &s.shards[i]
 		sh.mu.Lock()
 		clear(sh.entries)
 		clear(sh.ring[:])
 		sh.head = 0
+		if sh.epoch < epoch {
+			sh.epoch = epoch
+		}
 		sh.mu.Unlock()
 	}
 }

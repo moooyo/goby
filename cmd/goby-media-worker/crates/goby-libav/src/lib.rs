@@ -117,6 +117,14 @@ pub fn av_err_enomem() -> c_int {
     unsafe { ffi::goby_averror_enomem() }
 }
 
+pub fn av_err_eio() -> c_int {
+    unsafe { ffi::goby_averror_eio() }
+}
+
+pub fn av_err_invaliddata() -> c_int {
+    unsafe { ffi::goby_averror_invaliddata() }
+}
+
 pub fn av_err_eof() -> c_int {
     unsafe { ffi::goby_averror_eof() }
 }
@@ -532,6 +540,10 @@ impl SwsScaler {
                 ptr::null(),
             );
             if ctx.is_null() {
+                // sws_getCachedContext frees self.ptr internally when parameter
+                // reallocation fails; clear it so Drop / subsequent calls never double-free.
+                self.ptr = ptr::null_mut();
+                self.last_cs = None;
                 return Err(format!(
                     "sws_getCachedContext failed ({}x{} {} -> {}x{} {})",
                     s.width,
@@ -757,6 +769,13 @@ struct PipeInputAvioOpaque {
     cancel: Arc<CancelState>,
 }
 
+fn av_err_from_io(err: &io::Error) -> c_int {
+    match err.raw_os_error() {
+        Some(errno) if errno > 0 => -errno,
+        _ => av_err_eio(),
+    }
+}
+
 unsafe extern "C" fn pipe_avio_read(opaque: *mut c_void, dst: *mut u8, buf_size: c_int) -> c_int {
     if buf_size <= 0 || opaque.is_null() || dst.is_null() {
         return 0;
@@ -777,7 +796,12 @@ unsafe extern "C" fn pipe_avio_read(opaque: *mut c_void, dst: *mut u8, buf_size:
                 }
                 continue;
             }
-            Err(_) => return av_err_eof(),
+            Err(e) => {
+                if st.cancel.is_canceled_or_shutdown() {
+                    return av_err_exit();
+                }
+                return av_err_from_io(&e);
+            }
         }
     }
 }
@@ -816,7 +840,12 @@ unsafe extern "C" fn file_seekable_avio_read(
                 }
                 continue;
             }
-            Err(_) => return av_err_eof(),
+            Err(e) => {
+                if st.cancel.is_canceled_or_shutdown() {
+                    return av_err_exit();
+                }
+                return av_err_from_io(&e);
+            }
         }
     }
 }

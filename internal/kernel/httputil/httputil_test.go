@@ -87,3 +87,19 @@ func TestDecodeJSONBodyContentType(t *testing.T) {
 		}
 	})
 }
+
+func TestWriteJSONDefaultCacheControl(t *testing.T) {
+	rec := httptest.NewRecorder()
+	WriteJSON(rec, http.StatusOK, map[string]bool{"ok": true})
+	if got := rec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("default Cache-Control = %q, want %q", got, "private, no-store")
+	}
+
+	// Explicit caller-supplied Cache-Control is preserved.
+	recCustom := httptest.NewRecorder()
+	recCustom.Header().Set("Cache-Control", "public, max-age=60")
+	WriteJSON(recCustom, http.StatusOK, map[string]bool{"ok": true})
+	if got := recCustom.Header().Get("Cache-Control"); got != "public, max-age=60" {
+		t.Fatalf("custom Cache-Control = %q, want %q", got, "public, max-age=60")
+	}
+}

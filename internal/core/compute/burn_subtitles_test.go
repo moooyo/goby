@@ -203,3 +203,85 @@ func TestBurnSubtitleCacheMaterializeFontsStagesOutsideGlobalLock(t *testing.T) 
 		t.Fatalf("expected SharedFont.ttf in %s: %v", fontDir, err)
 	}
 }
+
+func TestBurnSubtitleCacheActiveLeaseProtectsInUseFilesFromEviction(t *testing.T) {
+	if defaultBurnSubFontMaxBytes < 128<<20 {
+		t.Fatalf("defaultBurnSubFontMaxBytes = %d, want >= %d (128 MiB)", defaultBurnSubFontMaxBytes, 128<<20)
+	}
+
+	ctx := context.Background()
+	store := blob.NewMemoryStore()
+	putBlob := func(raw []byte) string {
+		t.Helper()
+		key, _, err := store.Put(ctx, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("blob.Put: %v", err)
+		}
+		return key
+	}
+
+	sub1Key := putBlob(bytes.Repeat([]byte("A"), 2000))
+	sub2Key := putBlob(bytes.Repeat([]byte("B"), 2000))
+	font1Key := putBlob(bytes.Repeat([]byte("1"), 4000))
+	font2Key := putBlob(bytes.Repeat([]byte("2"), 4000))
+	font3Key := putBlob(bytes.Repeat([]byte("3"), 4000))
+
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	cache := NewBurnSubtitleCache(BurnSubtitleCacheConfig{
+		DerivedBlobs: store,
+		Dir:          t.TempDir(),
+		MaxBytes:     5000, // tighter than 2 font dirs + 2 subtitles combined
+		MaxFiles:     2,
+		Now:          func() time.Time { return now },
+	})
+
+	// Worker 1 acquires active leases on sub1 + fonts for asset 1.
+	sub1Path, relSub1, err := cache.AcquireSubtitle(ctx, []BurnSubtitleInput{{Index: 1, Codec: "ass", BlobKey: sub1Key}}, 1)
+	if err != nil || sub1Path == "" {
+		t.Fatalf("AcquireSubtitle(1): path=%q err=%v", sub1Path, err)
+	}
+	now = now.Add(time.Second)
+	dir1, relDir1, err := cache.AcquireFonts(ctx, 1, 1, []BurnAttachmentInput{{Filename: "F1.ttf", MimeType: "font/ttf", BlobKey: font1Key}}, sub1Path)
+	if err != nil || dir1 == "" {
+		relSub1()
+		t.Fatalf("AcquireFonts(1): dir=%q err=%v", dir1, err)
+	}
+
+	// Worker 2 materializes sub2 + fonts for asset 2 (exceeding both MaxBytes and MaxFiles).
+	now = now.Add(time.Second)
+	sub2Path, err := cache.MaterializeSubtitle(ctx, []BurnSubtitleInput{{Index: 2, Codec: "ass", BlobKey: sub2Key}}, 2)
+	if err != nil || sub2Path == "" {
+		relDir1()
+		relSub1()
+		t.Fatalf("MaterializeSubtitle(2): %v", err)
+	}
+	now = now.Add(time.Second)
+	dir2, err := cache.MaterializeFonts(ctx, 2, 1, []BurnAttachmentInput{{Filename: "F2.ttf", MimeType: "font/ttf", BlobKey: font2Key}}, sub2Path)
+	if err != nil || dir2 == "" {
+		relDir1()
+		relSub1()
+		t.Fatalf("MaterializeFonts(2): %v", err)
+	}
+
+	// Active worker 1 files MUST NOT have been evicted!
+	if _, err := os.Stat(sub1Path); err != nil {
+		t.Fatalf("pinned active subtitle %s was evicted while worker still running: %v", sub1Path, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir1, "F1.ttf")); err != nil {
+		t.Fatalf("pinned active font dir %s was evicted while worker still running: %v", dir1, err)
+	}
+
+	// Release worker 1 leases, then materialize asset 3 -> oldest unpinned asset 1 files are now evicted cleanly.
+	relDir1()
+	relSub1()
+	now = now.Add(time.Second)
+	if _, err := cache.MaterializeFonts(ctx, 3, 1, []BurnAttachmentInput{{Filename: "F3.ttf", MimeType: "font/ttf", BlobKey: font3Key}}, sub2Path); err != nil {
+		t.Fatalf("MaterializeFonts(3): %v", err)
+	}
+	if _, err := os.Stat(dir1); !os.IsNotExist(err) {
+		t.Fatalf("expected released font dir %s to be evicted, stat err=%v", dir1, err)
+	}
+	if _, err := os.Stat(sub1Path); !os.IsNotExist(err) {
+		t.Fatalf("expected released subtitle %s to be evicted, stat err=%v", sub1Path, err)
+	}
+}

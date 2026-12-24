@@ -141,6 +141,7 @@ struct AudioPipe {
     frame_size: i32,
     start_ms: i64,
     pts_anchored: bool,
+    pending_skip_out_samples: i64,
     next_pts: i64,
     total_samples: i64,
     max_samples: i64,
@@ -528,6 +529,7 @@ impl AudioPipe {
             frame_size,
             start_ms: effective_start_ms,
             pts_anchored: false,
+            pending_skip_out_samples: 0,
             next_pts,
             total_samples: 0,
             max_samples,
@@ -1042,16 +1044,16 @@ impl AudioPipe {
             return err;
         }
 
-        let mut skip_out_samples: i64 = 0;
         if !self.pts_anchored {
             self.pts_anchored = true;
             if frame_us != nopts {
                 let mut rel_us = frame_us - target_start_us;
                 let enc_tb = unsafe { (*enc_ptr).time_base };
                 if trim_enabled && rel_us < 0 {
-                    skip_out_samples = unsafe {
+                    self.pending_skip_out_samples = unsafe {
                         ffi::av_rescale_q(-rel_us, rational(1, 1_000_000), enc_tb)
-                    };
+                    }
+                    .max(0);
                     rel_us = 0;
                 }
                 let anchored_us = (self.start_ms * 1000 + rel_us).max(0);
@@ -1104,15 +1106,12 @@ impl AudioPipe {
             {
                 return av_err_unknown();
             }
-            if skip_out_samples > 0 {
+            if self.pending_skip_out_samples > 0 {
                 let avail = unsafe { ffi::av_audio_fifo_size(fifo_ptr) };
-                let drain = if skip_out_samples > avail as i64 {
-                    avail
-                } else {
-                    skip_out_samples as c_int
-                };
+                let drain = self.pending_skip_out_samples.min(avail as i64) as c_int;
                 if drain > 0 {
                     unsafe { ffi::av_audio_fifo_drain(fifo_ptr, drain) };
+                    self.pending_skip_out_samples -= drain as i64;
                 }
             }
         }
@@ -1232,6 +1231,14 @@ impl AudioPipe {
                     if ffi::av_audio_fifo_realloc(fifo_ptr, want) >= 0 {
                         let _ =
                             ffi::av_audio_fifo_write(fifo_ptr, conv_data as *mut *mut c_void, got);
+                    }
+                }
+                if self.pending_skip_out_samples > 0 {
+                    let avail = unsafe { ffi::av_audio_fifo_size(fifo_ptr) };
+                    let drain = self.pending_skip_out_samples.min(avail as i64) as c_int;
+                    if drain > 0 {
+                        unsafe { ffi::av_audio_fifo_drain(fifo_ptr, drain) };
+                        self.pending_skip_out_samples -= drain as i64;
                     }
                 }
                 let err = self.encode_fifo(cmaf, false, cancel);
@@ -1403,6 +1410,7 @@ pub fn run_audio_cmaf(
         return JobResult::error("mux_init_failed", true, e);
     }
 
+    let effective_start_ms = effective_audio_start_ms(job);
     let nopts = av_nopts();
     let is_seekable = ifmt.is_seekable();
     let start_time = unsafe { (*ifmt.as_mut_ptr()).start_time };
@@ -1410,8 +1418,8 @@ pub fn run_audio_cmaf(
     let mut trim_enabled = false;
     let mut target_start_us = base_us;
 
-    if is_seekable && (job.start_ms > 0 || reused_session) {
-        let mut seek_ms = job.start_ms.max(0);
+    if is_seekable && (effective_start_ms > 0 || reused_session) {
+        let mut seek_ms = effective_start_ms.max(0);
         if job.pre_roll_ms > 0 {
             seek_ms = if job.pre_roll_ms < seek_ms {
                 seek_ms - job.pre_roll_ms
@@ -1436,8 +1444,8 @@ pub fn run_audio_cmaf(
                 );
             }
         }
-        trim_enabled = job.start_ms > 0;
-        target_start_us = base_us + job.start_ms.max(0) * 1000;
+        trim_enabled = effective_start_ms > 0;
+        target_start_us = base_us + effective_start_ms.max(0) * 1000;
     } else if !is_seekable && job.pre_roll_ms > 0 {
         trim_enabled = true;
         target_start_us = base_us + job.pre_roll_ms * 1000;
@@ -1470,7 +1478,7 @@ pub fn run_audio_cmaf(
     };
 
     let eof = av_err_eof();
-    let mut first_ts_seen = start_time != nopts;
+    let mut first_ts_seen = start_time != nopts || (is_seekable && effective_start_ms > 0);
     let mut early_res: Option<JobResult> = None;
 
     while !ap.reached_end {
@@ -2053,6 +2061,7 @@ mod tests {
             frag_duration_ms: 0,
             next_frag_boundary_ticks: av_nopts(),
             has_unflushed_audio: false,
+            pending_skip_out_samples: 0,
         };
 
         let get_opt = |swr: *mut ffi::SwrContext, name: &str| -> f64 {

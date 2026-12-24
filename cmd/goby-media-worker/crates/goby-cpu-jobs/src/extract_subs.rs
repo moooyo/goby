@@ -787,7 +787,9 @@ impl SubTrackCollector {
         self.cue_index = self.cue_index.saturating_add(1);
         match self.format {
             SubFormat::Ass | SubFormat::Ssa => {
-                let line = format_ass_dialogue_line(cleaned, start_ms, end_ms);
+                let src_is_ass =
+                    matches!(self.codec_id, ffi::AV_CODEC_ID_ASS | ffi::AV_CODEC_ID_SSA);
+                let line = format_ass_dialogue_line(cleaned, start_ms, end_ms, src_is_ass);
                 self.append_bytes(line.as_bytes());
             }
             SubFormat::Srt => {
@@ -1430,13 +1432,13 @@ mod tests {
     fn ass_dialogue_line_handles_mkv_and_passthrough() {
         let mkv = "12,0,Default,Speaker,0,0,0,,Hello, world!";
         assert_eq!(
-            format_ass_dialogue_line(mkv, 1_500, 4_250),
+            format_ass_dialogue_line(mkv, 1_500, 4_250, true),
             "Dialogue: 0,0:00:01.50,0:00:04.25,Default,Speaker,0,0,0,,Hello, world!\n"
         );
 
         let passthrough = "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Already formatted";
         assert_eq!(
-            format_ass_dialogue_line(passthrough, 0, 0),
+            format_ass_dialogue_line(passthrough, 0, 0, true),
             "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Already formatted\n"
         );
     }

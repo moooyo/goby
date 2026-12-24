@@ -26,9 +26,9 @@ const (
 	// DefaultBlockCacheMaxForegroundRequests bounds concurrent foreground origin storage requests.
 	DefaultBlockCacheMaxForegroundRequests = 16
 
-	blockCacheShards              = 64
-	blockSeqShards                = 16
-	maxSeqFilesTotal              = blockSeqShards * 16
+	blockCacheShards                    = 64
+	blockSeqShards                      = 16
+	maxSeqFilesTotal                    = blockSeqShards * 16
 	defaultBlockCachePageSize     int64 = 64 << 10
 	defaultBlockLoadTimeout             = 30 * time.Second
 	defaultBlockPrefetchWorkers         = 4
@@ -1281,9 +1281,14 @@ func (r *BlockCachedReaderAt) loadLazyOrRangeExtent(loadCtx context.Context, sta
 	return pages, nil
 }
 
-func (r *BlockCachedReaderAt) loadExtentAt(pageIdx, demandEndPage, consumedEndPage int64) (*blockCacheEntry, []*blockCacheEntry, error) {
-	if err := r.ctx.Err(); err != nil {
+func (r *BlockCachedReaderAt) loadExtentAt(ctx context.Context, pageIdx, demandEndPage, consumedEndPage int64) (*blockCacheEntry, []*blockCacheEntry, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, nil, err
+	}
+	if r.ctx != nil && r.ctx != ctx {
+		if err := r.ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 	}
 	key := r.file.page(pageIdx)
 	if hint := r.lastBlock.Load(); hint != nil {
@@ -1292,6 +1297,22 @@ func (r *BlockCachedReaderAt) loadExtentAt(pageIdx, demandEndPage, consumedEndPa
 			return last, nil, nil
 		}
 	}
+	if ent, ok := r.cache.getEntryWithPromotion(key, !r.noPromote); ok {
+		if !r.closedAtom.Load() && ent.hint != nil {
+			r.lastBlock.Store(ent.hint)
+		}
+		return ent, nil, nil
+	}
+	callCtx := ctx
+	if r.ctx != nil && r.ctx != ctx {
+		combined, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(r.ctx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+		callCtx = combined
+	}
 	loadFn := r.loadLazyOrRangeExtent
 	if !r.useLazyOpenReaderAt {
 		loadFn = func(loadCtx context.Context, startOff, byteLen, pageCount int64) ([][]byte, error) {
@@ -1299,7 +1320,7 @@ func (r *BlockCachedReaderAt) loadExtentAt(pageIdx, demandEndPage, consumedEndPa
 		}
 	}
 	first, extra, err := r.cache.getOrLoadExtent(
-		r.ctx, r.file,
+		callCtx, r.file,
 		pageIdx, demandEndPage, consumedEndPage, r.fileSize(),
 		r.forceSequential, !r.noPromote, loadFn,
 	)
@@ -1312,9 +1333,14 @@ func (r *BlockCachedReaderAt) loadExtentAt(pageIdx, demandEndPage, consumedEndPa
 	return first, extra, nil
 }
 
-func (r *BlockCachedReaderAt) validateRange(off, length int64, op string) (want, demandEndPage, consumedEndPage int64, err error) {
-	if err = r.ctx.Err(); err != nil {
+func (r *BlockCachedReaderAt) validateRange(ctx context.Context, off, length int64, op string) (want, demandEndPage, consumedEndPage int64, err error) {
+	if err = ctx.Err(); err != nil {
 		return 0, 0, 0, err
+	}
+	if r.ctx != nil && r.ctx != ctx {
+		if err = r.ctx.Err(); err != nil {
+			return 0, 0, 0, err
+		}
 	}
 	if off < 0 {
 		return 0, 0, 0, errors.New("mediaplane: negative " + op + " offset")
@@ -1376,13 +1402,13 @@ func (r *BlockCachedReaderAt) copyExtentInto(dst []byte, off, copied, want int64
 	return copied, n == 0
 }
 
-func (r *BlockCachedReaderAt) readPagesLoop(dst []byte, off, copied, want, demandEndPage, consumedEndPage int64) (int64, error) {
+func (r *BlockCachedReaderAt) readPagesLoop(ctx context.Context, dst []byte, off, copied, want, demandEndPage, consumedEndPage int64) (int64, error) {
 	ps := r.cache.pageSize
 	for copied < want {
-		if err := r.ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return copied, err
 		}
-		first, extra, err := r.loadExtentAt((off+copied)/ps, demandEndPage, consumedEndPage)
+		first, extra, err := r.loadExtentAt(ctx, (off+copied)/ps, demandEndPage, consumedEndPage)
 		if err != nil {
 			return copied, err
 		}
@@ -1400,14 +1426,27 @@ func (r *BlockCachedReaderAt) readPagesLoop(dst []byte, off, copied, want, deman
 
 // ReadAt reads len(p) bytes starting at off from aligned cached pages.
 func (r *BlockCachedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	return r.ReadAtContext(r.ctx, p, off)
+}
+
+// ReadAtContext reads len(p) bytes starting at off from aligned cached pages,
+// canceling promptly if either ctx (e.g. per-request HTTP context) or the
+// reader's lease context is canceled.
+func (r *BlockCachedReaderAt) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	want, demandEndPage, consumedEndPage, err := r.validateRange(off, int64(len(p)), "ReadAt")
+	if ctx == nil {
+		ctx = r.ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	want, demandEndPage, consumedEndPage, err := r.validateRange(ctx, off, int64(len(p)), "ReadAt")
 	if err != nil {
 		return 0, err
 	}
-	copied, err := r.readPagesLoop(p, off, 0, want, demandEndPage, consumedEndPage)
+	copied, err := r.readPagesLoop(ctx, p, off, 0, want, demandEndPage, consumedEndPage)
 	if err != nil {
 		return int(copied), err
 	}
@@ -1423,14 +1462,14 @@ func (r *BlockCachedReaderAt) ReadSpan(off, length int64) ([]byte, error) {
 	if length <= 0 {
 		return nil, nil
 	}
-	want, demandEndPage, consumedEndPage, err := r.validateRange(off, length, "ReadSpan")
+	want, demandEndPage, consumedEndPage, err := r.validateRange(r.ctx, off, length, "ReadSpan")
 	if err != nil {
 		return nil, err
 	}
 	ps := r.cache.pageSize
 	firstPage, lastPage := off/ps, (off+want-1)/ps
 
-	first, extra, err := r.loadExtentAt(firstPage, demandEndPage, consumedEndPage)
+	first, extra, err := r.loadExtentAt(r.ctx, firstPage, demandEndPage, consumedEndPage)
 	if err != nil {
 		return nil, err
 	}
@@ -1455,7 +1494,7 @@ func (r *BlockCachedReaderAt) ReadSpan(off, length int64) ([]byte, error) {
 	buf := make([]byte, want)
 	copied, eof := r.copyExtentInto(buf, off, 0, want, first, extra)
 	if !eof && copied < want {
-		copied, err = r.readPagesLoop(buf, off, copied, want, demandEndPage, consumedEndPage)
+		copied, err = r.readPagesLoop(r.ctx, buf, off, copied, want, demandEndPage, consumedEndPage)
 		if err != nil {
 			return nil, err
 		}

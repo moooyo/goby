@@ -424,6 +424,45 @@ func TestOverlayServiceMutationsAndFlushEviction(t *testing.T) {
 	}
 }
 
+func TestOverlaySameMillisecondHeartbeatDoesNotOverwriteStoppedZeroPosition(t *testing.T) {
+	now := time.Unix(100, 0)
+	svc := NewService(nil, Config{
+		NodeID:     "node-same-ms",
+		OverlayTTL: DefaultOverlayTTL,
+		Now:        func() time.Time { return now },
+	})
+
+	// Completed state (Watched=true, PositionMS=0) at t=5000ms.
+	svc.ApplyOverlayState(1, 101, OverlayState{
+		Watched:        true,
+		PositionMS:     0,
+		PlayCount:      1,
+		LastPlayedUnix: 5000,
+	})
+	// Same-millisecond heartbeat MUST NOT overwrite PositionMS=0.
+	svc.ApplyOverlayProgress(1, 101, 45_000, 5000)
+	if got, ok := svc.LookupOverlay(1, 101); !ok || got.State.PositionMS != 0 || !got.State.Watched {
+		t.Fatalf("same-ms heartbeat overwrote completed state: %+v ok=%v", got, ok)
+	}
+
+	// Stopped state (Watched=false, PositionMS=0) at t=6000ms.
+	svc.ApplyOverlayState(1, 102, OverlayState{
+		Watched:        false,
+		PositionMS:     0,
+		LastPlayedUnix: 6000,
+	})
+	svc.ApplyOverlayProgress(1, 102, 12_000, 6000)
+	if got, ok := svc.LookupOverlay(1, 102); !ok || got.State.PositionMS != 0 {
+		t.Fatalf("same-ms heartbeat overwrote stopped zero-position state: %+v ok=%v", got, ok)
+	}
+
+	// A strictly newer millisecond heartbeat (t=6001ms) IS allowed to advance PositionMS.
+	svc.ApplyOverlayProgress(1, 102, 15_000, 6001)
+	if got, ok := svc.LookupOverlay(1, 102); !ok || got.State.PositionMS != 15_000 || got.State.LastPlayedUnix != 6001 {
+		t.Fatalf("strictly newer heartbeat failed to update position: %+v ok=%v", got, ok)
+	}
+}
+
 func BenchmarkGridPlaybackOverlay(b *testing.B) {
 	for _, size := range []int{0, 8, 1024, 8192} {
 		now := time.Unix(100, 0)

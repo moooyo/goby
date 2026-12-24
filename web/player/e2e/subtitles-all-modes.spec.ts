@@ -462,7 +462,7 @@ test.describe('Client-side Subtitles Browser E2E (ASS WOFF2 Subset + Chunked PGS
         return count;
       }, layer);
 
-    // Pre-seed authenticated session and navigate straight to player hash route.
+    // Session restores via the mocked HttpOnly /api/v1/auth/me route; navigate straight to player hash route.
     await page.addInitScript(() => {
       // Chrome discards WebGL pixels after compositing. Keep only this test's
       // bitmap framebuffer readable for asynchronous alpha assertions.
@@ -473,14 +473,6 @@ test.describe('Client-side Subtitles Browser E2E (ASS WOFF2 Subset + Chunked PGS
         }
         return Reflect.apply(getContext, this, [kind, options]);
       } as typeof getContext;
-      window.localStorage.setItem(
-        'goby.player.native.session.v1',
-        JSON.stringify({
-          token: 'e2e-test-token',
-          sessionId: 901,
-          user: { id: 1, username: 'alice', role: 'admin', allow_download: true, ui_prefs: {} },
-        }),
-      );
     });
     await page.goto(`${PLAYER_URL}/#/play/101`);
 

@@ -2753,8 +2753,7 @@
         ],
         "properties": {
           "playback_id": {
-            "type": "integer",
-            "format": "int64"
+            "type": "string"
           },
           "session_id": {
             "type": "integer",
@@ -2894,8 +2893,7 @@
         ],
         "properties": {
           "playback_id": {
-            "type": "integer",
-            "format": "int64"
+            "type": "string"
           },
           "intent_revision": {
             "type": "integer",

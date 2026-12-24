@@ -96,8 +96,33 @@ impl HdrTonemapLuts {
         src_yuv420p10: *const ffi::AVFrame,
         dst_8bit: *mut ffi::AVFrame,
     ) -> Result<(), String> {
-        let w = (*src_yuv420p10).width as usize;
-        let h = (*src_yuv420p10).height as usize;
+        if src_yuv420p10.is_null() || dst_8bit.is_null() {
+            return Err("CPU HDR tonemap received null AVFrame".to_string());
+        }
+        let raw_w = (*src_yuv420p10).width;
+        let raw_h = (*src_yuv420p10).height;
+        if raw_w <= 0 || raw_h <= 0 {
+            return Err(format!(
+                "invalid CPU HDR tonemap source dimensions {}x{}",
+                raw_w, raw_h
+            ));
+        }
+        if (*dst_8bit).width != raw_w || (*dst_8bit).height != raw_h {
+            return Err(format!(
+                "CPU HDR tonemap dimension mismatch: src {}x{}, dst {}x{}",
+                raw_w,
+                raw_h,
+                (*dst_8bit).width,
+                (*dst_8bit).height
+            ));
+        }
+        let src_fmt = (*src_yuv420p10).format as ffi::AVPixelFormat;
+        if src_fmt != ffi::AV_PIX_FMT_YUV420P10LE {
+            return Err(format!(
+                "unsupported CPU HDR tonemap input pixel format {}",
+                src_fmt as i32
+            ));
+        }
         let dst_fmt = (*dst_8bit).format as ffi::AVPixelFormat;
         if dst_fmt != ffi::AV_PIX_FMT_YUV420P && dst_fmt != ffi::AV_PIX_FMT_NV12 {
             return Err(format!(
@@ -106,12 +131,45 @@ impl HdrTonemapLuts {
             ));
         }
 
-        let sy_ls = (*src_yuv420p10).linesize[0] as usize;
-        let su_ls = (*src_yuv420p10).linesize[1] as usize;
-        let sv_ls = (*src_yuv420p10).linesize[2] as usize;
-        let dy_ls = (*dst_8bit).linesize[0] as usize;
-        let du_ls = (*dst_8bit).linesize[1] as usize;
-        let dv_ls = (*dst_8bit).linesize[2] as usize;
+        let w = raw_w as usize;
+        let h = raw_h as usize;
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let min_sy = w
+            .checked_mul(2)
+            .ok_or_else(|| "CPU HDR tonemap luma width overflow".to_string())?;
+        let min_sc = cw
+            .checked_mul(2)
+            .ok_or_else(|| "CPU HDR tonemap chroma width overflow".to_string())?;
+
+        let check_plane = |ptr: *const u8, ls: c_int, min_bytes: usize, label: &str| -> Result<usize, String> {
+            if ptr.is_null() {
+                return Err(format!("CPU HDR tonemap {} plane pointer is null", label));
+            }
+            if ls <= 0 || (ls as usize) < min_bytes {
+                return Err(format!(
+                    "CPU HDR tonemap invalid {} linesize {} (min {})",
+                    label, ls, min_bytes
+                ));
+            }
+            Ok(ls as usize)
+        };
+
+        let sy_ls = check_plane((*src_yuv420p10).data[0], (*src_yuv420p10).linesize[0], min_sy, "src Y")?;
+        let su_ls = check_plane((*src_yuv420p10).data[1], (*src_yuv420p10).linesize[1], min_sc, "src U")?;
+        let sv_ls = check_plane((*src_yuv420p10).data[2], (*src_yuv420p10).linesize[2], min_sc, "src V")?;
+        let dy_ls = check_plane((*dst_8bit).data[0], (*dst_8bit).linesize[0], w, "dst Y")?;
+        let (du_ls, dv_ls) = if dst_fmt == ffi::AV_PIX_FMT_YUV420P {
+            (
+                check_plane((*dst_8bit).data[1], (*dst_8bit).linesize[1], cw, "dst U")?,
+                check_plane((*dst_8bit).data[2], (*dst_8bit).linesize[2], cw, "dst V")?,
+            )
+        } else {
+            (
+                check_plane((*dst_8bit).data[1], (*dst_8bit).linesize[1], min_sc, "dst UV")?,
+                0usize,
+            )
+        };
 
         for r in 0..h {
             let srow = std::slice::from_raw_parts(
@@ -125,11 +183,10 @@ impl HdrTonemapLuts {
             }
         }
 
-        let cw = w / 2;
-        let ch = h / 2;
         for r in 0..ch {
+            let yr = (r * 2).min(h - 1);
             let yrow = std::slice::from_raw_parts(
-                (*src_yuv420p10).data[0].add((r * 2) * sy_ls) as *const u16,
+                (*src_yuv420p10).data[0].add(yr * sy_ls) as *const u16,
                 w,
             );
             let urow = std::slice::from_raw_parts(
@@ -144,7 +201,7 @@ impl HdrTonemapLuts {
                 let du = std::slice::from_raw_parts_mut((*dst_8bit).data[1].add(r * du_ls), cw);
                 let dv = std::slice::from_raw_parts_mut((*dst_8bit).data[2].add(r * dv_ls), cw);
                 for c in 0..cw {
-                    let y10 = (yrow[c * 2] as usize).min(1023);
+                    let y10 = (yrow[(c * 2).min(w - 1)] as usize).min(1023);
                     let scale = self.chroma_scale[y10] as i32;
                     let u_delta = (urow[c] as i32) - 512;
                     let v_delta = (vrow[c] as i32) - 512;
@@ -155,7 +212,7 @@ impl HdrTonemapLuts {
                 let duv =
                     std::slice::from_raw_parts_mut((*dst_8bit).data[1].add(r * du_ls), cw * 2);
                 for c in 0..cw {
-                    let y10 = (yrow[c * 2] as usize).min(1023);
+                    let y10 = (yrow[(c * 2).min(w - 1)] as usize).min(1023);
                     let scale = self.chroma_scale[y10] as i32;
                     let u_delta = (urow[c] as i32) - 512;
                     let v_delta = (vrow[c] as i32) - 512;
@@ -731,18 +788,22 @@ fn create_hw_frames_pool(
     }
 }
 
-unsafe fn blend_deinterlace_plane_u8(plane: *mut u8, linesize: usize, row_bytes: usize, h: usize) {
-    if plane.is_null() || h < 3 || row_bytes == 0 {
+unsafe fn blend_deinterlace_plane_u8(plane: *mut u8, linesize: c_int, row_bytes: usize, h: usize) {
+    if plane.is_null() || h < 3 || row_bytes == 0 || linesize <= 0 {
+        return;
+    }
+    let ls = linesize as usize;
+    if ls < row_bytes {
         return;
     }
     let mut prev = vec![0u8; row_bytes];
     let mut cur = vec![0u8; row_bytes];
     ptr::copy_nonoverlapping(plane, prev.as_mut_ptr(), row_bytes);
-    ptr::copy_nonoverlapping(plane.add(linesize), cur.as_mut_ptr(), row_bytes);
+    ptr::copy_nonoverlapping(plane.add(ls), cur.as_mut_ptr(), row_bytes);
 
     for r in 1..(h - 1) {
-        let next = std::slice::from_raw_parts(plane.add((r + 1) * linesize), row_bytes);
-        let dst = std::slice::from_raw_parts_mut(plane.add(r * linesize), row_bytes);
+        let next = std::slice::from_raw_parts(plane.add((r + 1) * ls), row_bytes);
+        let dst = std::slice::from_raw_parts_mut(plane.add(r * ls), row_bytes);
         for i in 0..row_bytes {
             dst[i] = (((prev[i] as u16) + ((cur[i] as u16) << 1) + (next[i] as u16) + 2) >> 2)
                 as u8;
@@ -754,25 +815,32 @@ unsafe fn blend_deinterlace_plane_u8(plane: *mut u8, linesize: usize, row_bytes:
 
 unsafe fn blend_deinterlace_plane_u16(
     plane: *mut u8,
-    linesize: usize,
+    linesize: c_int,
     row_elems: usize,
     h: usize,
 ) {
-    if plane.is_null() || h < 3 || row_elems == 0 {
+    if plane.is_null() || h < 3 || row_elems == 0 || linesize <= 0 {
+        return;
+    }
+    let ls = linesize as usize;
+    let Some(row_bytes) = row_elems.checked_mul(2) else {
+        return;
+    };
+    if ls < row_bytes {
         return;
     }
     let mut prev = vec![0u16; row_elems];
     let mut cur = vec![0u16; row_elems];
     ptr::copy_nonoverlapping(plane as *const u16, prev.as_mut_ptr(), row_elems);
     ptr::copy_nonoverlapping(
-        plane.add(linesize) as *const u16,
+        plane.add(ls) as *const u16,
         cur.as_mut_ptr(),
         row_elems,
     );
 
     for r in 1..(h - 1) {
-        let next = std::slice::from_raw_parts(plane.add((r + 1) * linesize) as *const u16, row_elems);
-        let dst = std::slice::from_raw_parts_mut(plane.add(r * linesize) as *mut u16, row_elems);
+        let next = std::slice::from_raw_parts(plane.add((r + 1) * ls) as *const u16, row_elems);
+        let dst = std::slice::from_raw_parts_mut(plane.add(r * ls) as *mut u16, row_elems);
         for i in 0..row_elems {
             dst[i] = (((prev[i] as u32) + ((cur[i] as u32) << 1) + (next[i] as u32) + 2) >> 2)
                 as u16;
@@ -783,23 +851,28 @@ unsafe fn blend_deinterlace_plane_u16(
 }
 
 unsafe fn blend_deinterlace_frame(frame: *mut ffi::AVFrame) {
+    if frame.is_null() || (*frame).width <= 0 || (*frame).height <= 0 {
+        return;
+    }
     let w = (*frame).width as usize;
     let h = (*frame).height as usize;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
     let fmt = (*frame).format as ffi::AVPixelFormat;
     if fmt == ffi::AV_PIX_FMT_YUV420P {
-        blend_deinterlace_plane_u8((*frame).data[0], (*frame).linesize[0] as usize, w, h);
-        blend_deinterlace_plane_u8((*frame).data[1], (*frame).linesize[1] as usize, w / 2, h / 2);
-        blend_deinterlace_plane_u8((*frame).data[2], (*frame).linesize[2] as usize, w / 2, h / 2);
+        blend_deinterlace_plane_u8((*frame).data[0], (*frame).linesize[0], w, h);
+        blend_deinterlace_plane_u8((*frame).data[1], (*frame).linesize[1], cw, ch);
+        blend_deinterlace_plane_u8((*frame).data[2], (*frame).linesize[2], cw, ch);
     } else if fmt == ffi::AV_PIX_FMT_NV12 {
-        blend_deinterlace_plane_u8((*frame).data[0], (*frame).linesize[0] as usize, w, h);
-        blend_deinterlace_plane_u8((*frame).data[1], (*frame).linesize[1] as usize, w, h / 2);
+        blend_deinterlace_plane_u8((*frame).data[0], (*frame).linesize[0], w, h);
+        blend_deinterlace_plane_u8((*frame).data[1], (*frame).linesize[1], cw * 2, ch);
     } else if fmt == ffi::AV_PIX_FMT_YUV420P10LE {
-        blend_deinterlace_plane_u16((*frame).data[0], (*frame).linesize[0] as usize, w, h);
-        blend_deinterlace_plane_u16((*frame).data[1], (*frame).linesize[1] as usize, w / 2, h / 2);
-        blend_deinterlace_plane_u16((*frame).data[2], (*frame).linesize[2] as usize, w / 2, h / 2);
+        blend_deinterlace_plane_u16((*frame).data[0], (*frame).linesize[0], w, h);
+        blend_deinterlace_plane_u16((*frame).data[1], (*frame).linesize[1], cw, ch);
+        blend_deinterlace_plane_u16((*frame).data[2], (*frame).linesize[2], cw, ch);
     } else if fmt == ffi::AV_PIX_FMT_P010LE {
-        blend_deinterlace_plane_u16((*frame).data[0], (*frame).linesize[0] as usize, w, h);
-        blend_deinterlace_plane_u16((*frame).data[1], (*frame).linesize[1] as usize, w, h / 2);
+        blend_deinterlace_plane_u16((*frame).data[0], (*frame).linesize[0], w, h);
+        blend_deinterlace_plane_u16((*frame).data[1], (*frame).linesize[1], cw * 2, ch);
     }
 }
 
@@ -846,6 +919,47 @@ mod tests {
                 let row = std::slice::from_raw_parts((*fp).data[0].add(r * ls), 16);
                 assert_eq!(row[0], 120, "row {} should blend alternating fields to 120", r);
             }
+
+            // Negative or undersized linesize must be ignored without UB.
+            let saved_ls = (*fp).linesize[0];
+            (*fp).linesize[0] = -16;
+            blend_deinterlace_frame(fp);
+            (*fp).linesize[0] = 4;
+            blend_deinterlace_frame(fp);
+            (*fp).linesize[0] = saved_ls;
+        }
+    }
+
+    #[test]
+    fn hdr_tonemap_rejects_invalid_linesize_and_null_planes() {
+        let luts = HdrTonemapLuts::build(false);
+        unsafe {
+            let mut src = AvFrame::alloc().expect("alloc src");
+            let mut dst = AvFrame::alloc().expect("alloc dst");
+            let sp = src.as_mut_ptr();
+            let dp = dst.as_mut_ptr();
+            (*sp).width = 16;
+            (*sp).height = 16;
+            (*sp).format = ffi::AV_PIX_FMT_YUV420P10LE as c_int;
+            (*dp).width = 16;
+            (*dp).height = 16;
+            (*dp).format = ffi::AV_PIX_FMT_NV12 as c_int;
+            assert!(ffi::av_frame_get_buffer(sp, 32) >= 0);
+            assert!(ffi::av_frame_get_buffer(dp, 32) >= 0);
+
+            assert!(luts.apply_10bit_to_8bit(sp, dp).is_ok());
+
+            let orig_ls = (*sp).linesize[0];
+            (*sp).linesize[0] = -32;
+            assert!(luts.apply_10bit_to_8bit(sp, dp).is_err());
+            (*sp).linesize[0] = 16; // < 16 * 2 bytes for 10-bit
+            assert!(luts.apply_10bit_to_8bit(sp, dp).is_err());
+            (*sp).linesize[0] = orig_ls;
+
+            let orig_u = (*dp).data[1];
+            (*dp).data[1] = ptr::null_mut();
+            assert!(luts.apply_10bit_to_8bit(sp, dp).is_err());
+            (*dp).data[1] = orig_u;
         }
     }
 

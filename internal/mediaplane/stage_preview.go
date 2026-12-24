@@ -60,6 +60,9 @@ func (s *Service) SignedStagePreviews(ctx context.Context, itemID int64, claims 
 	if err != nil {
 		return nil, err
 	}
+	if backend == nil {
+		return sources, nil
+	}
 	for _, source := range stagePreviewFiles {
 		entry, err := backend.Stat(ctx, stagePreviewFilePath(itemID, source))
 		if errors.Is(err, storage.ErrNotFound) {
@@ -121,6 +124,9 @@ func (s *Service) serveStagePreview(w http.ResponseWriter, r *http.Request, clai
 	backend, err := resolver.BackendForLibrary(r.Context(), claims.LibraryID)
 	if err != nil {
 		return mapStorageError(err)
+	}
+	if backend == nil {
+		return ErrAssetNotFound
 	}
 	w, release, err := s.admitDownload(w, r, claims)
 	if err != nil {

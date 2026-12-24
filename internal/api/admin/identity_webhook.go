@@ -137,6 +137,8 @@ func (h *Handler) handleSplitVersion(_ http.ResponseWriter, r *http.Request, _ i
 	return res, nil
 }
 
+const maxWebhookPrefixes = 256
+
 func (h *Handler) handleWebhookIngest(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req WebhookIngestRequest, audit *httpedge.AuditScope) (WebhookIngestResponse, error) {
 	if h.jobs == nil {
 		return WebhookIngestResponse{}, httpedge.ServiceUnavailable("job runner unavailable")
@@ -163,6 +165,9 @@ func (h *Handler) handleWebhookIngest(_ http.ResponseWriter, r *http.Request, _ 
 		libs, err = h.libraries.ListLibraries(r.Context())
 		if err != nil {
 			return WebhookIngestResponse{}, httpedge.InternalError("failed to list libraries")
+		}
+		if libs == nil {
+			libs = []LibrarySummary{}
 		}
 	}
 
@@ -441,7 +446,7 @@ func resolveWebhookTarget(
 ) (webhookTarget, error) {
 	target := webhookTarget{libraryID: requestedLibraryID}
 	var selectedLib *LibrarySummary
-	if requestedLibraryID > 0 && len(libs) > 0 {
+	if requestedLibraryID > 0 && libs != nil {
 		for i := range libs {
 			if libs[i].ID == requestedLibraryID {
 				selectedLib = &libs[i]
@@ -512,6 +517,9 @@ func resolveWebhookTarget(
 	for _, paths := range []*[]string{&target.prefixes, &target.scanPrefixes, &target.changedPaths, &target.deletedPaths} {
 		slices.Sort(*paths)
 		*paths = slices.Compact(*paths)
+	}
+	if len(target.prefixes) > maxWebhookPrefixes {
+		return webhookTarget{}, httpedge.BadRequest(fmt.Sprintf("too many unique prefixes in webhook payload (maximum %d)", maxWebhookPrefixes))
 	}
 	return target, nil
 }

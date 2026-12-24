@@ -51,6 +51,7 @@ export class VobSubTrackSource implements BitmapTrackSource {
   private readonly workerClient: BitmapDecodeWorkerClient;
   private readonly usesSharedWorker: boolean;
   private readonly decodedCueCache: DecodedCueLru<number, DecodedVobSubCueBitmap>;
+  private readonly failedCues = new Set<number>();
   private ctx: BitmapTrackSourceContext | null = null;
   private track: ParsedVobSubTrack | null = null;
   private disposed = false;
@@ -136,6 +137,9 @@ export class VobSubTrackSource implements BitmapTrackSource {
     }
 
     const cue = track.cues[cueIdx]!;
+    if (this.failedCues.has(cueIdx)) {
+      return { key: `vobsub:empty:${cueIdx}`, items: [] };
+    }
     let decoded = this.decodedCueCache.touch(cueIdx);
     if (!decoded) {
       if (!this.workerClient.hasWorker) {
@@ -143,6 +147,8 @@ export class VobSubTrackSource implements BitmapTrackSource {
         decoded = this.workerClient.decodeVobSubCueSync(track.trackId, cueIdx);
         if (decoded) {
           this.decodedCueCache.put(cueIdx, decoded);
+        } else {
+          this.failedCues.add(cueIdx);
         }
       } else {
         this.scheduleCueDecode(track.trackId, cueIdx, true);
@@ -188,6 +194,7 @@ export class VobSubTrackSource implements BitmapTrackSource {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.failedCues.clear();
     this.decodedCueCache.clear();
     if (this.track) {
       this.workerClient.releaseVobSub(this.track.trackId);
@@ -211,7 +218,11 @@ export class VobSubTrackSource implements BitmapTrackSource {
   }
 
   private scheduleCueDecode(trackId: number, cueIdx: number, foreground: boolean): void {
-    if (this.disposed || !this.decodedCueCache.tryStartInflight(cueIdx, foreground)) {
+    if (
+      this.disposed ||
+      this.failedCues.has(cueIdx) ||
+      !this.decodedCueCache.tryStartInflight(cueIdx, foreground)
+    ) {
       return;
     }
     void this.workerClient
@@ -228,7 +239,13 @@ export class VobSubTrackSource implements BitmapTrackSource {
         }
       })
       .catch(() => {
-        this.decodedCueCache.finishInflight(cueIdx);
+        const shouldRepaint = this.decodedCueCache.finishInflight(cueIdx);
+        if (!this.disposed && this.track && this.track.trackId === trackId) {
+          this.failedCues.add(cueIdx);
+          if (shouldRepaint) {
+            this.ctx?.requestRepaint(true);
+          }
+        }
       });
   }
 }

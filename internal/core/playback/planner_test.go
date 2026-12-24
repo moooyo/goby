@@ -1702,3 +1702,66 @@ func TestRFCv6RequireAudioSelectionSubWindowAndRequiredSubtitles(t *testing.T) {
 		}
 	})
 }
+
+func TestPlanHi10PH264WithoutExplicitConstraintForcesTranscode(t *testing.T) {
+	hi10pVideo := &VideoStream{Index: 0, Codec: "h264", Profile: "High 10", Width: 1920, Height: 1080, BitDepth: 10, BitrateBPS: 6_000_000}
+	aacAudio := []AudioStream{{Index: 1, Codec: "aac", Channels: 2, Language: "jpn", IsDefault: true}}
+
+	// Client supports 10-bit globally (e.g. HEVC/AV1 10-bit) but has NO explicit VideoConstraints["h264"].
+	global10BitClient := ClientCapability{
+		Containers:    []string{"mp4", "mkv", "cmaf"},
+		VideoCodecs:   []string{"h264", "hevc"},
+		AudioCodecs:   []string{"aac"},
+		Supports10Bit: true,
+		MaxWidth:      3840,
+		MaxHeight:     2160,
+	}
+
+	// 1. MP4 Hi10P must NOT Direct Play; must force Tier 3 transcode.
+	pMP4, err := Plan(PlanRequest{
+		Asset:          AssetDescriptor{AssetID: 1, Container: "mp4", DurationMS: 120_000, Video: hi10pVideo, AudioStreams: aacAudio},
+		Client:         global10BitClient,
+		AllowTranscode: true,
+	})
+	if err != nil || pMP4.Tier != TierWindowTranscode || pMP4.VideoAction != TrackActionTranscode {
+		t.Fatalf("MP4 Hi10P without h264 VideoConstraint must transcode: got (%+v, %v)", pMP4, err)
+	}
+
+	// 2. MKV Hi10P must NOT Tier-1 CMAF remux; must force Tier 3 transcode.
+	pMKV, err := Plan(PlanRequest{
+		Asset:          AssetDescriptor{AssetID: 2, Container: "mkv", DurationMS: 120_000, Video: hi10pVideo, AudioStreams: aacAudio},
+		Client:         global10BitClient,
+		AllowTranscode: true,
+	})
+	if err != nil || pMKV.Tier != TierWindowTranscode || pMKV.VideoAction != TrackActionTranscode {
+		t.Fatalf("MKV Hi10P without h264 VideoConstraint must transcode: got (%+v, %v)", pMKV, err)
+	}
+
+	// 3. VideoConstraints["h264"] with MaxBitDepth == 0 (only dims set) must STILL force transcode.
+	dimsOnlyClient := global10BitClient
+	dimsOnlyClient.VideoConstraints = map[string]CodecConstraint{
+		"h264": {MaxWidth: 3840, MaxHeight: 2160},
+	}
+	pDimsOnly, err := Plan(PlanRequest{
+		Asset:          AssetDescriptor{AssetID: 3, Container: "mp4", DurationMS: 120_000, Video: hi10pVideo, AudioStreams: aacAudio},
+		Client:         dimsOnlyClient,
+		AllowTranscode: true,
+	})
+	if err != nil || pDimsOnly.Tier != TierWindowTranscode {
+		t.Fatalf("MP4 Hi10P with MaxBitDepth=0 h264 constraint must transcode: got (%+v, %v)", pDimsOnly, err)
+	}
+
+	// 4. Explicit VideoConstraints["h264"].MaxBitDepth >= 10 permits Direct Play / CMAF Remux.
+	explicitHi10PClient := global10BitClient
+	explicitHi10PClient.VideoConstraints = map[string]CodecConstraint{
+		"h264": {MaxWidth: 3840, MaxHeight: 2160, MaxBitDepth: 10},
+	}
+	pAllowed, err := Plan(PlanRequest{
+		Asset:          AssetDescriptor{AssetID: 4, Container: "mp4", DurationMS: 120_000, Video: hi10pVideo, AudioStreams: aacAudio},
+		Client:         explicitHi10PClient,
+		AllowTranscode: true,
+	})
+	if err != nil || pAllowed.Tier != TierDirectPlay {
+		t.Fatalf("MP4 Hi10P with explicit MaxBitDepth=10 should Direct Play: got (%+v, %v)", pAllowed, err)
+	}
+}

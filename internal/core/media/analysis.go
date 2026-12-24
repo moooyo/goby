@@ -41,6 +41,7 @@ type AnalysisPayload struct {
 type ProbeFlightResult struct {
 	Facts              probe.AssetFacts
 	Updated            bool
+	ObservedNonPending bool
 	EmbeddedSubIndices []int
 	PrimaryItemID      int64
 	ItemIDs            []int64
@@ -429,7 +430,7 @@ func (a *Analyzer) OnDemandProbeItem(ctx context.Context, detail *catalog.ItemDe
 				continue
 			}
 
-			_, updated, err := a.EnsureAssetProbed(ctx, asset.ID, detail.LibraryID, asset.RelPath, asset.MediaRevision, backend, DefaultOnDemandProbeTimeout)
+			res, err := a.EnsureAssetProbedEx(ctx, asset.ID, detail.LibraryID, asset.RelPath, asset.MediaRevision, backend, DefaultOnDemandProbeTimeout, true)
 			if err != nil && a.logger != nil {
 				a.logger.Debug("on-demand rust probe skipped",
 					"item_id", detail.ID,
@@ -438,7 +439,14 @@ func (a *Analyzer) OnDemandProbeItem(ctx context.Context, detail *catalog.ItemDe
 					"err", err,
 				)
 			}
-			if updated {
+			if res.Updated || res.ObservedNonPending {
+				if a.catalog != nil && detail.ID > 0 {
+					if detail.LibraryID > 0 {
+						_ = a.catalog.RefreshItems(ctx, detail.LibraryID, []int64{detail.ID})
+					} else {
+						a.catalog.InvalidateDetail(detail.ID)
+					}
+				}
 				probedAny = true
 			}
 		}
@@ -503,11 +511,20 @@ func (a *Analyzer) EnsureAssetProbedEx(
 		facts, err := a.mediaProber.Probe(flightCtx, backend, relPath)
 		if err != nil {
 			if !isTransientProbeError(err) {
-				if ok, merr := a.probeRepo.MarkAssetProbeFailed(flightCtx, assetID, mediaRevision); merr == nil && ok {
-					if inv, ok := a.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
-						inv.InvalidateAsset(assetID)
+				if ok, merr := a.probeRepo.MarkAssetProbeFailed(flightCtx, assetID, mediaRevision); merr == nil {
+					var itemIDs []int64
+					if r, okResolver := a.assetResolver.(interface {
+						ResolveAssetItemIDs(context.Context, int64) ([]int64, error)
+					}); okResolver && assetID > 0 {
+						if resolved, rerr := r.ResolveAssetItemIDs(flightCtx, assetID); rerr == nil && len(resolved) > 0 {
+							itemIDs = resolved
+						}
 					}
-					return ProbeFlightResult{Updated: true}, err
+					invalidateAssetWithKnownItems(flightCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, itemIDs, "rust_probe_failed")
+					if ok {
+						return ProbeFlightResult{Updated: true, ItemIDs: itemIDs}, err
+					}
+					return ProbeFlightResult{ObservedNonPending: true, ItemIDs: itemIDs}, err
 				}
 			}
 			return ProbeFlightResult{}, err
@@ -518,6 +535,10 @@ func (a *Analyzer) EnsureAssetProbedEx(
 		updated, itemIDs, uerr := a.probeRepo.UpdateAssetProbeFacts(flightCtx, assetID, mediaRevision, facts)
 		if uerr != nil {
 			return ProbeFlightResult{}, uerr
+		}
+		if !updated {
+			InvalidateAssetAndItems(flightCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, 0, "rust_probe")
+			return ProbeFlightResult{Facts: facts, ObservedNonPending: true}, nil
 		}
 		var (
 			embeddedSubIndices []int

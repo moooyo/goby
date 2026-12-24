@@ -890,3 +890,30 @@ func TestPGRepositorySkipsNoOpExternalIDAndEntityRewrites(t *testing.T) {
 		t.Fatalf("expected updated entity character to persist, got %+v", reloaded.Canonical.Entities)
 	}
 }
+
+func TestPG17ListByLibraryExcludesSoftDeletedItems(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 901, 1, "movie", "Active Movie")
+	pgtest.SeedItem(t, pool, 902, 1, "movie", "Deleted Movie")
+	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = now() WHERE id = 902`); err != nil {
+		t.Fatalf("soft-delete item 902: %v", err)
+	}
+
+	repo := NewPGRepository(pool)
+	all, err := repo.ListByLibrary(ctx, 1)
+	if err != nil {
+		t.Fatalf("ListByLibrary: %v", err)
+	}
+	if len(all) != 1 || all[0].ItemID != 901 {
+		t.Fatalf("ListByLibrary returned soft-deleted item: %+v", all)
+	}
+
+	page, err := repo.ListByLibraryPage(ctx, 1, 0, 10)
+	if err != nil {
+		t.Fatalf("ListByLibraryPage: %v", err)
+	}
+	if len(page) != 1 || page[0].ItemID != 901 {
+		t.Fatalf("ListByLibraryPage returned soft-deleted item: %+v", page)
+	}
+}

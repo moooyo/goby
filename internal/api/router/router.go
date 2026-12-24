@@ -3,6 +3,7 @@ package router
 import (
 	"log/slog"
 	"net/http"
+	"path"
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/identity"
@@ -85,13 +86,23 @@ func isExplicitWebUIPath(p string) bool {
 	return false
 }
 
+func cleanRoutePath(raw string) string {
+	if raw == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(raw, "/") {
+		raw = "/" + raw
+	}
+	return path.Clean(raw)
+}
+
 // BuildPrimaryHandler mounts native /healthz, /admin/v1/*, /api/v1/*, /media/v1/*,
 // optional embedded/static Web UI (/ and /admin/), and the Emby compatibility
 // adapter with strict prefix isolation so neither the Web UI nor Emby can ever
 // shadow core API routes.
 func BuildPrimaryHandler(r PrimaryRoutes) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		p := req.URL.Path
+		p := cleanRoutePath(req.URL.Path)
 		switch {
 		case p == "/healthz" || p == "/admin/v1" || strings.HasPrefix(p, "/admin/v1/"):
 			r.Admin.ServeHTTP(w, req)

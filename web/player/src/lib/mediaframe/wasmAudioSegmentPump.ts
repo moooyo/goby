@@ -141,19 +141,23 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
 
   await runTrackPumpHarness(ctx, {
     step: async (state: TrackPumpLoopState): Promise<SegmentStepOutcome> => {
-      let claimedLookahead: WasmLookaheadSlot | null = null;
-      if (state.pendingSeekMs === null && wasmLookahead) {
-        if (wasmLookahead.segIdx === state.segIdx) {
-          claimedLookahead = wasmLookahead;
-          wasmLookahead = null;
-        } else {
-          cancelLookahead();
-        }
+      if (
+        wasmLookahead &&
+        (state.pendingSeekMs !== null || wasmLookahead.segIdx !== state.segIdx)
+      ) {
+        cancelLookahead();
       }
 
-      if (!claimedLookahead) {
-        await ctx.waitForBufferBudget(ctx.signal);
-        if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
+      // Always enforce buffer budget before decoding/pushing — including when a
+      // lookahead fetch is already ready — so unread frames in the 12s PCM ring
+      // buffer are never overwritten ahead of the playhead.
+      await ctx.waitForBufferBudget(ctx.signal);
+      if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
+
+      let claimedLookahead: WasmLookaheadSlot | null = null;
+      if (state.pendingSeekMs === null && wasmLookahead) {
+        claimedLookahead = wasmLookahead;
+        wasmLookahead = null;
       }
 
       const { controller: segAc, detach: detachSegAbort } = claimedLookahead

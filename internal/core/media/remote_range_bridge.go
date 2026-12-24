@@ -118,6 +118,14 @@ func (p *LoopbackRangeProxy) startLocked() error {
 	return nil
 }
 
+// ContextReaderAt is optionally implemented by io.ReaderAt values (such as
+// mediaplane.BlockCachedReaderAt) so LoopbackRangeProxy can cancel individual
+// range reads promptly when an HTTP client disconnects or seeks without
+// revoking the underlying lease.
+type ContextReaderAt interface {
+	ReadAtContext(ctx context.Context, p []byte, off int64) (int, error)
+}
+
 // RegisterReaderAt registers an io.ReaderAt (for example backed by
 // BlockReadAheadCache) under a fresh 256-bit single-use job nonce.
 // Callers must invoke cleanup once the job finishes or cancels.
@@ -153,12 +161,21 @@ func (p *LoopbackRangeProxy) RegisterReaderAt(
 	}
 	nonce := hex.EncodeToString(nonceRaw[:])
 
+	leaseCtx, internalCancel := context.WithCancel(context.Background())
+	combinedCancel := func() {
+		internalCancel()
+		if cancel != nil {
+			cancel()
+		}
+	}
+
 	lease := &rangeProxyLease{
 		nonce:       nonce,
 		size:        size,
 		contentType: contentType,
 		ra:          ra,
-		cancel:      cancel,
+		ctx:         leaseCtx,
+		cancel:      combinedCancel,
 		closeReader: closeReader,
 	}
 	return p.insertLease(lease)
@@ -335,9 +352,9 @@ func (p *LoopbackRangeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if lease.ra != nil {
-			w.Header().Set("Content-Length", strconv.FormatInt(lease.size, 10))
-			w.WriteHeader(http.StatusOK)
-			streamReaderAtRange(r.Context(), w, lease.ra, 0, lease.size)
+			reqCtx, reqCancel := leaseRequestContext(r.Context(), lease.ctx)
+			defer reqCancel()
+			serveReaderAtRange(reqCtx, w, lease.ra, http.StatusOK, "", 0, lease.size)
 			return
 		}
 		reqCtx, reqCancel := leaseRequestContext(r.Context(), lease.ctx)
@@ -362,18 +379,18 @@ func (p *LoopbackRangeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	length := end - start + 1
+	contentRange := fmt.Sprintf("bytes %d-%d/%d", start, end, lease.size)
 	if r.Method == http.MethodHead {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, lease.size))
+		w.Header().Set("Content-Range", contentRange)
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 		w.WriteHeader(http.StatusPartialContent)
 		return
 	}
 
 	if lease.ra != nil {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, lease.size))
-		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-		w.WriteHeader(http.StatusPartialContent)
-		streamReaderAtRange(r.Context(), w, lease.ra, start, length)
+		reqCtx, reqCancel := leaseRequestContext(r.Context(), lease.ctx)
+		defer reqCancel()
+		serveReaderAtRange(reqCtx, w, lease.ra, http.StatusPartialContent, contentRange, start, length)
 		return
 	}
 
@@ -386,7 +403,7 @@ func (p *LoopbackRangeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = rc.Close() }()
 
-	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, lease.size))
+	w.Header().Set("Content-Range", contentRange)
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	w.WriteHeader(http.StatusPartialContent)
 	copyBridgeStream(w, io.LimitReader(rc, length))
@@ -405,7 +422,7 @@ func leaseRequestContext(parent, leaseCtx context.Context) (context.Context, con
 }
 
 func writeBridgeUpstreamError(w http.ResponseWriter, err error) {
-	if errors.Is(err, storage.ErrNotFound) {
+	if errors.Is(err, storage.ErrNotFound) || errors.Is(err, ErrAssetNotFound) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -419,13 +436,22 @@ func copyBridgeStream(w io.Writer, r io.Reader) {
 	_, _ = io.CopyBuffer(w, r, buf)
 }
 
-func streamReaderAtRange(ctx context.Context, w http.ResponseWriter, ra io.ReaderAt, offset, length int64) {
+func serveReaderAtRange(
+	ctx context.Context,
+	w http.ResponseWriter,
+	ra io.ReaderAt,
+	statusCode int,
+	contentRange string,
+	offset, length int64,
+) {
 	bufPtr := remoteRangeBridgeBufPool.Get().(*[]byte)
 	buf := *bufPtr
 	defer remoteRangeBridgeBufPool.Put(bufPtr)
 
+	cra, hasCtxRead := ra.(ContextReaderAt)
 	cur := offset
 	rem := length
+	headersWritten := false
 	for rem > 0 {
 		if ctx != nil && ctx.Err() != nil {
 			return
@@ -434,7 +460,37 @@ func streamReaderAtRange(ctx context.Context, w http.ResponseWriter, ra io.Reade
 		if want > rem {
 			want = rem
 		}
-		n, rerr := ra.ReadAt(buf[:want], cur)
+		var (
+			n    int
+			rerr error
+		)
+		if hasCtxRead {
+			n, rerr = cra.ReadAtContext(ctx, buf[:want], cur)
+		} else {
+			n, rerr = ra.ReadAt(buf[:want], cur)
+		}
+		if !headersWritten {
+			// Read and validate the first chunk before committing 200/206 +
+			// Content-Length so upstream 404/502 failures return proper HTTP
+			// errors instead of truncated success responses.
+			if rerr != nil && (!errors.Is(rerr, io.EOF) || int64(n) < rem) {
+				if ctx != nil && ctx.Err() != nil {
+					return
+				}
+				writeBridgeUpstreamError(w, rerr)
+				return
+			}
+			if n == 0 {
+				writeBridgeUpstreamError(w, io.ErrUnexpectedEOF)
+				return
+			}
+			if contentRange != "" {
+				w.Header().Set("Content-Range", contentRange)
+			}
+			w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+			w.WriteHeader(statusCode)
+			headersWritten = true
+		}
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return

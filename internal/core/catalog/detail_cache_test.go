@@ -2,8 +2,10 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -301,4 +303,175 @@ func BenchmarkServiceGetDetailHit(b *testing.B) {
 			}
 		}
 	})
+}
+
+type fencedDetailRaceRepo struct {
+	UnimplementedRepository
+	mu        sync.RWMutex
+	details   map[int64]*ItemDetail
+	onGetOne  func(itemID int64)
+	onGetMany func(itemIDs []int64)
+}
+
+func (r *fencedDetailRaceRepo) GetItemDetail(_ context.Context, itemID int64) (*ItemDetail, error) {
+	r.mu.RLock()
+	src, ok := r.details[itemID]
+	var cp ItemDetail
+	if ok {
+		cp = *src
+	}
+	r.mu.RUnlock()
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if r.onGetOne != nil {
+		r.onGetOne(itemID)
+	}
+	return &cp, nil
+}
+
+func (r *fencedDetailRaceRepo) GetItemDetails(_ context.Context, itemIDs []int64) (map[int64]ItemDetail, error) {
+	r.mu.RLock()
+	out := make(map[int64]ItemDetail, len(itemIDs))
+	for _, id := range itemIDs {
+		if d, ok := r.details[id]; ok {
+			out[id] = *d
+		}
+	}
+	r.mu.RUnlock()
+	if r.onGetMany != nil {
+		r.onGetMany(itemIDs)
+	}
+	return out, nil
+}
+
+func TestDetailCacheEpochFencingPreventsStaleResurrection(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Direct detailCache GetWithEpoch / SetImmutableFenced contract.
+	dc := newDetailCache(64)
+	_, ep0, ok := dc.GetWithEpoch(101)
+	if ok {
+		t.Fatal("expected cold cache miss")
+	}
+	dc.InvalidateItem(101)
+	stale := &ItemDetail{ItemSummary: ItemSummary{ID: 101, LibraryID: 1, Title: "Stale"}}
+	if dc.SetImmutableFenced(stale, ep0) {
+		t.Fatal("expected SetImmutableFenced to reject stale epoch")
+	}
+	if _, hit := dc.Get(101); hit || dc.Len() != 0 || dc.EstimatedBytes() != 0 {
+		t.Fatalf("stale write polluted detailCache: len=%d bytes=%d", dc.Len(), dc.EstimatedBytes())
+	}
+	ep1 := dc.ShardEpoch(101)
+	fresh := &ItemDetail{ItemSummary: ItemSummary{ID: 101, LibraryID: 1, Title: "Fresh"}}
+	if !dc.SetImmutableFenced(fresh, ep1) {
+		t.Fatal("expected SetImmutableFenced to store at current epoch")
+	}
+	if got, _, hit := dc.GetWithEpoch(101); !hit || got.Title != "Fresh" {
+		t.Fatalf("GetWithEpoch(101) = (%+v, %v), want Fresh", got, hit)
+	}
+
+	// 2. Concurrent single-item read + InvalidateDetail + stale writeback race.
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var firstCall atomic.Bool
+	repo := &fencedDetailRaceRepo{
+		details: map[int64]*ItemDetail{
+			101: {ItemSummary: ItemSummary{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Old Unrated", ParentalRating: 0}},
+		},
+		onGetOne: func(itemID int64) {
+			if itemID == 101 && firstCall.CompareAndSwap(false, true) {
+				entered <- struct{}{}
+				<-release
+			}
+		},
+	}
+	svc := NewService(repo)
+	admin := UserAccess{UserID: 0, AllLibraries: true}
+	maxRating13 := int16(13)
+	kid := UserAccess{UserID: 0, AllLibraries: true, MaxParentalRating: &maxRating13}
+
+	readerDone := make(chan error, 1)
+	go func() {
+		_, err := svc.GetDetailStatic(ctx, admin, 101)
+		readerDone <- err
+	}()
+
+	<-entered
+	// Mutate DB to restricted policy and invalidate while reader 1 is mid-flight.
+	repo.mu.Lock()
+	repo.details[101] = &ItemDetail{
+		ItemSummary: ItemSummary{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Restricted", ParentalRating: 18, Tags: []string{"mature"}},
+		Tags:        []string{"mature"},
+	}
+	repo.mu.Unlock()
+	svc.InvalidateDetail(101)
+
+	// Unblock stale reader 1; its writeback MUST be dropped by epoch fencing.
+	close(release)
+	if err := <-readerDone; err != nil {
+		t.Fatalf("raced GetDetailStatic: %v", err)
+	}
+	if _, cached := svc.detailCache.Get(101); cached {
+		t.Fatal("stale in-flight read resurrected invalidated item into detailCache")
+	}
+
+	// Next read must load the fresh restricted metadata and enforce policy.
+	if _, err := svc.GetDetailStatic(ctx, kid, 101); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("kid GetDetailStatic after policy update = %v, want ErrForbidden", err)
+	}
+	gotAdmin, err := svc.GetDetailStatic(ctx, admin, 101)
+	if err != nil || gotAdmin.Title != "Restricted" || gotAdmin.ParentalRating != 18 {
+		t.Fatalf("admin GetDetailStatic = (%+v, %v), want Restricted/18", gotAdmin, err)
+	}
+
+	// 3. Concurrent batch GetDetails + InvalidateDetail + stale writeback race.
+	// Pick a second ID guaranteed to map to a distinct cache shard from 101.
+	otherID := int64(200)
+	for detailShardIndex(otherID) == detailShardIndex(101) {
+		otherID++
+	}
+	batchEntered := make(chan struct{}, 1)
+	batchRelease := make(chan struct{})
+	var firstBatch atomic.Bool
+	batchRepo := &fencedDetailRaceRepo{
+		details: map[int64]*ItemDetail{
+			101:     {ItemSummary: ItemSummary{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Stale 101"}},
+			otherID: {ItemSummary: ItemSummary{ID: otherID, LibraryID: 1, Kind: KindMovie, Title: "Stable Other"}},
+		},
+		onGetMany: func([]int64) {
+			if firstBatch.CompareAndSwap(false, true) {
+				batchEntered <- struct{}{}
+				<-batchRelease
+			}
+		},
+	}
+	batchSvc := NewService(batchRepo)
+
+	batchDone := make(chan error, 1)
+	go func() {
+		_, err := batchSvc.GetDetails(ctx, admin, []int64{101, otherID})
+		batchDone <- err
+	}()
+
+	<-batchEntered
+	batchRepo.mu.Lock()
+	batchRepo.details[101] = &ItemDetail{ItemSummary: ItemSummary{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Fresh 101"}}
+	batchRepo.mu.Unlock()
+	batchSvc.InvalidateDetail(101)
+	close(batchRelease)
+	if err := <-batchDone; err != nil {
+		t.Fatalf("raced GetDetails: %v", err)
+	}
+
+	if _, cached := batchSvc.detailCache.Get(101); cached {
+		t.Fatal("stale batch read resurrected invalidated item 101 into detailCache")
+	}
+	if gotOther, cached := batchSvc.detailCache.Get(otherID); !cached || gotOther.Title != "Stable Other" {
+		t.Fatalf("unaffected shard item %d should remain cached, got (%+v, %v)", otherID, gotOther, cached)
+	}
+	fresh101, err := batchSvc.GetDetailStatic(ctx, admin, 101)
+	if err != nil || fresh101.Title != "Fresh 101" {
+		t.Fatalf("reload item 101 after fenced batch = (%+v, %v), want Fresh 101", fresh101, err)
+	}
 }

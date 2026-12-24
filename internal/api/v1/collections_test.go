@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/color"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -329,5 +331,237 @@ func TestCollectionsEndpointsLifecycleAndACL(t *testing.T) {
 	// Alice deletes her playlist -> 204.
 	if rec := env.doJSON(t, http.MethodDelete, colPath, env.aliceToken, nil); rec.Code != http.StatusNoContent {
 		t.Fatalf("alice delete own playlist: want 204, got %d", rec.Code)
+	}
+}
+
+type memColRepo struct {
+	mu      sync.Mutex
+	nextID  int64
+	details map[int64]collections.CollectionDetail
+}
+
+func newMemColRepo() *memColRepo {
+	return &memColRepo{details: make(map[int64]collections.CollectionDetail)}
+}
+
+func (r *memColRepo) Create(_ context.Context, col collections.Collection, itemIDs []int64) (collections.Collection, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.nextID++
+	col.ID = r.nextID
+	entries := make([]collections.Entry, len(itemIDs))
+	for i, id := range itemIDs {
+		entries[i] = collections.Entry{CollectionID: col.ID, ItemID: id, Position: i, AddedAt: col.CreatedAt}
+	}
+	r.details[col.ID] = collections.CollectionDetail{Collection: col, Entries: entries}
+	return col, nil
+}
+
+func (r *memColRepo) GetDetail(_ context.Context, id int64) (collections.CollectionDetail, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.details[id]
+	if !ok {
+		return collections.CollectionDetail{}, collections.ErrNotFound
+	}
+	return d, nil
+}
+
+func (r *memColRepo) ListAccessible(_ context.Context, _ collections.Actor, _ collections.ListFilter) ([]collections.Collection, int, error) {
+	return nil, 0, nil
+}
+
+func (r *memColRepo) Update(_ context.Context, col collections.Collection) (collections.Collection, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.details[col.ID]
+	if !ok {
+		return collections.Collection{}, collections.ErrNotFound
+	}
+	d.Collection = col
+	r.details[col.ID] = d
+	return col, nil
+}
+
+func (r *memColRepo) Delete(_ context.Context, id int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.details, id)
+	return nil
+}
+
+func (r *memColRepo) AddItems(_ context.Context, id int64, itemIDs []int64, now time.Time) (collections.CollectionDetail, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.details[id]
+	if !ok {
+		return collections.CollectionDetail{}, collections.ErrNotFound
+	}
+	for _, iid := range itemIDs {
+		d.Entries = append(d.Entries, collections.Entry{CollectionID: id, ItemID: iid, Position: len(d.Entries), AddedAt: now})
+	}
+	r.details[id] = d
+	return d, nil
+}
+
+func (r *memColRepo) RemoveItems(_ context.Context, id int64, _ []int64, _ time.Time) (collections.CollectionDetail, error) {
+	return r.GetDetail(context.Background(), id)
+}
+
+func (r *memColRepo) ReorderItems(_ context.Context, id int64, _ []int64, _ time.Time) (collections.CollectionDetail, error) {
+	return r.GetDetail(context.Background(), id)
+}
+
+func (r *memColRepo) SetShare(_ context.Context, _, _ int64, _ bool, _ time.Time) error { return nil }
+func (r *memColRepo) RemoveShare(_ context.Context, _, _ int64, _ time.Time) error      { return nil }
+
+type memBatchCatalogRepo struct {
+	catalog.Repository
+	items      map[int64]catalog.ItemSummary
+	batchCalls int
+	batchErr   error
+}
+
+func (m *memBatchCatalogRepo) QueryItemSummaries(_ context.Context, _ catalog.UserAccess, itemIDs []int64) (map[int64]catalog.ItemSummary, error) {
+	m.batchCalls++
+	if m.batchErr != nil {
+		return nil, m.batchErr
+	}
+	out := make(map[int64]catalog.ItemSummary, len(itemIDs))
+	for _, id := range itemIDs {
+		if it, ok := m.items[id]; ok {
+			out[id] = it
+		}
+	}
+	return out, nil
+}
+
+func TestCollectionsPosterBlobKeyRBACItemCapAndErrorPropagation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	authRepo := newMemAuthRepo()
+	idSvc := identity.NewService(authRepo, identity.WithBcryptCost(bcrypt.MinCost), identity.WithClock(nowFn))
+	defer idSvc.Close()
+
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{Username: "admin", Password: "password123", Role: identity.RoleAdmin}); err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{Username: "alice", Password: "password123", Role: identity.RoleUser, AllowedLibraries: []int64{1}}); err != nil {
+		t.Fatalf("create alice: %v", err)
+	}
+	adminTok, _, _ := idSvc.Authenticate(ctx, "admin", "password123", "test", "a", identity.DefaultProtocol, time.Hour)
+	aliceTok, _, _ := idSvc.Authenticate(ctx, "alice", "password123", "test", "u", identity.DefaultProtocol, time.Hour)
+
+	catRepo := &memBatchCatalogRepo{
+		items: map[int64]catalog.ItemSummary{
+			101: {ID: 101, LibraryID: 1, Kind: catalog.KindMovie, Title: "Allowed", PosterBlobKey: "allowed-poster-blob", BackdropBlobKey: "allowed-backdrop-blob"},
+			201: {ID: 201, LibraryID: 2, Kind: catalog.KindMovie, Title: "Secret", PosterBlobKey: "secret-restricted-blob"},
+		},
+	}
+	catSvc := catalog.NewService(catRepo)
+	colSvc := collections.NewService(newMemColRepo())
+	colSvc.SetClock(nowFn)
+
+	mux := apiv1.NewHandler(apiv1.Config{
+		Identity:    idSvc,
+		Catalog:     catSvc,
+		Collections: colSvc,
+		Now:         nowFn,
+	}).Routes()
+
+	doReq := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Non-admin cannot forge an arbitrary/restricted poster_blob_key on POST /api/v1/collections.
+	rec := doReq(http.MethodPost, "/api/v1/collections", aliceTok, map[string]any{
+		"kind":            "playlist",
+		"title":           "Oracle Attempt",
+		"poster_blob_key": "secret-restricted-blob",
+		"item_ids":        []int64{101},
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("forged poster_blob_key on create status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Non-admin CAN use poster/backdrop blob key from an accessible item in the collection,
+	//    and verification executes in a single batched GetItemSummaries query.
+	catRepo.batchCalls = 0
+	rec = doReq(http.MethodPost, "/api/v1/collections", aliceTok, map[string]any{
+		"kind":            "playlist",
+		"title":           "Legit Playlist",
+		"poster_blob_key": "allowed-poster-blob",
+		"item_ids":        []int64{101},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("legit create status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	// 1 batch call for verifyCatalogItemAccess + 1 batch call for hydrateCollectionDetail = 2.
+	if catRepo.batchCalls != 2 {
+		t.Fatalf("expected 2 batched QueryItemSummaries calls, got %d", catRepo.batchCalls)
+	}
+	var created apiv1.CollectionDetailResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created: %v", err)
+	}
+
+	// 3. Non-admin cannot PATCH poster_blob_key to an unauthorized blob key.
+	colPath := fmt.Sprintf("/api/v1/collections/%d", created.ID)
+	rec = doReq(http.MethodPatch, colPath, aliceTok, map[string]any{
+		"poster_blob_key": "secret-restricted-blob",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("forged poster_blob_key on PATCH status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Non-admin CAN PATCH poster_blob_key to another artwork blob of an accessible item in the collection.
+	rec = doReq(http.MethodPatch, colPath, aliceTok, map[string]any{
+		"poster_blob_key": "allowed-backdrop-blob",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legit PATCH poster_blob_key status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Admin CAN set any poster_blob_key.
+	rec = doReq(http.MethodPost, "/api/v1/collections", adminTok, map[string]any{
+		"kind":            "boxset",
+		"title":           "Admin Custom",
+		"poster_blob_key": "custom-admin-uploaded-blob",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("admin custom poster_blob_key status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 4. ItemIDs > 1000 is rejected with 400 on create, add, and reorder.
+	tooMany := make([]int64, 1001)
+	for i := range tooMany {
+		tooMany[i] = int64(i + 1)
+	}
+	if rec := doReq(http.MethodPost, "/api/v1/collections", aliceTok, map[string]any{"kind": "playlist", "title": "Huge", "item_ids": tooMany}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("create with 1001 items status = %d, want 400", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, colPath+"/items", aliceTok, map[string]any{"item_ids": tooMany}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("add 1001 items status = %d, want 400", rec.Code)
+	}
+	if rec := doReq(http.MethodPut, colPath+"/items/order", aliceTok, map[string]any{"item_ids": tooMany}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("reorder 1001 items status = %d, want 400", rec.Code)
+	}
+
+	// 5. GetItemSummaries DB error during GET /api/v1/collections/{id} propagates 500 instead of 200 with empty items.
+	catRepo.batchErr = errors.New("pg: connection reset by peer")
+	rec = doReq(http.MethodGet, colPath, aliceTok, nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET collection on GetItemSummaries DB error status = %d, want 500 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "connection reset") {
+		t.Fatalf("GET collection leaked raw DB error: %s", rec.Body.String())
 	}
 }

@@ -6,8 +6,8 @@ use serde::Serialize;
 
 use goby_helper_wire::{AnalyzeTimelineSpec, CancelState, JobInput, JobOutput, JobResult};
 use goby_libav::{
-    av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, rational, AvCodecCtx, AvFormatInput,
-    AvFrame, AvPacket, OpenInput,
+    av_err_eagain, av_err_eof, av_err_invaliddata, av_err_string, av_nopts, ffi, rational,
+    AvCodecCtx, AvFormatInput, AvFrame, AvPacket, OpenInput,
 };
 
 const BUCKETS: usize = 1024;
@@ -113,26 +113,47 @@ impl Audio {
         if self.invalid {
             return;
         }
-        let sent = unsafe { ffi::avcodec_send_packet(self.decoder.as_mut_ptr(), pkt) };
-        if sent < 0 {
-            self.invalid = true;
-            return;
-        }
+        let eagain = av_err_eagain();
+        let eof = av_err_eof();
+        let invaliddata = av_err_invaliddata();
         loop {
-            let rc = unsafe {
-                ffi::avcodec_receive_frame(self.decoder.as_mut_ptr(), frame.as_mut_ptr())
-            };
-            if rc == av_err_eagain() || rc == av_err_eof() {
+            let sent = unsafe { ffi::avcodec_send_packet(self.decoder.as_mut_ptr(), pkt) };
+            let resend = sent == eagain;
+            if sent == invaliddata {
                 return;
             }
-            if rc < 0 {
+            if sent == eof && pkt.is_null() {
+                return;
+            }
+            if sent < 0 && !resend {
                 self.invalid = true;
                 return;
             }
-            // SAFETY: libav owns aligned, per-format PCM buffers for this decoded frame.
-            self.measure(unsafe { &*frame.as_ptr() }, origin, duration);
-            frame.unref();
-            if self.invalid {
+            let mut got_frame = false;
+            loop {
+                let rc = unsafe {
+                    ffi::avcodec_receive_frame(self.decoder.as_mut_ptr(), frame.as_mut_ptr())
+                };
+                if rc == eagain || rc == eof {
+                    break;
+                }
+                if rc == invaliddata {
+                    frame.unref();
+                    continue;
+                }
+                if rc < 0 {
+                    self.invalid = true;
+                    return;
+                }
+                got_frame = true;
+                // SAFETY: libav owns aligned, per-format PCM buffers for this decoded frame.
+                self.measure(unsafe { &*frame.as_ptr() }, origin, duration);
+                frame.unref();
+                if self.invalid {
+                    return;
+                }
+            }
+            if !resend || !got_frame {
                 return;
             }
         }
@@ -239,10 +260,14 @@ impl Bitmap {
                 packet,
             )
         };
+        if rc == av_err_invaliddata() || rc == av_err_eagain() {
+            return;
+        }
         if rc < 0 {
             self.invalid = true;
+            return;
         }
-        if rc < 0 || got == 0 {
+        if got == 0 {
             return;
         }
         let sub = &decoded.0;
