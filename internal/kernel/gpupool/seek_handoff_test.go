@@ -919,3 +919,115 @@ func TestResolveArenaResultInlineAndArenaBytes(t *testing.T) {
 		t.Fatalf("decoded arena BuildIndexResult mismatch: container=%q dur=%d kfs=%d", decoded.Container, decoded.DurationMS, len(decoded.Keyframes))
 	}
 }
+
+func TestStatelessBoundedLoadAffinitySpreadsHotAssetAndRetireRemovesLiveHelpers(t *testing.T) {
+	t.Run("bounded_load_spreads_hot_asset_across_siblings", func(t *testing.T) {
+		p := New(Config{PoolSize: 3, MaxConcurrentJobsPerHelper: 8, CacheDir: t.TempDir()})
+		h1 := &warmHelper{pid: 2001, maxSlots: 8}
+		h2 := &warmHelper{pid: 2002, maxSlots: 8}
+		h3 := &warmHelper{pid: 2003, maxSlots: 8}
+
+		p.idleMu.Lock()
+		for _, h := range []*warmHelper{h1, h2, h3} {
+			p.addLiveHelperLocked(h)
+			p.pushIdleLocked(h)
+		}
+
+		lease := slotLease{lane: helperwire.LaneInteractive, stateful: false}
+		const hotKey = "asset:999:r1"
+
+		picks := make([]*warmHelper, 0, 9)
+		for range 9 {
+			h, ok := p.popIdleLocked(lease, hotKey)
+			if !ok || h == nil {
+				p.idleMu.Unlock()
+				t.Fatalf("popIdleLocked failed after %d picks", len(picks))
+			}
+			picks = append(picks, h)
+		}
+		p.idleMu.Unlock()
+
+		// First two picks keep affinity on the preferred worker (0 <= 0+1, 1 <= 0+1),
+		// and the 3rd spills to a sibling rather than piling 8/8 onto one worker.
+		if picks[0] != picks[1] {
+			t.Fatalf("expected first two picks to share preferred worker, got pids %d and %d", picks[0].pid, picks[1].pid)
+		}
+		if picks[2] == picks[0] {
+			t.Fatalf("expected 3rd hot-asset pick to spill to sibling worker, stayed on pid %d", picks[0].pid)
+		}
+		counts := map[int]int{}
+		for _, h := range picks {
+			counts[h.pid]++
+		}
+		for _, h := range []*warmHelper{h1, h2, h3} {
+			if counts[h.pid] < 2 || counts[h.pid] > 4 {
+				t.Fatalf("uneven bounded-load distribution across 9 hot-asset picks: %v", counts)
+			}
+		}
+	})
+
+	t.Run("retire_dead_and_reap_idle_remove_from_liveHelpers_under_idleMu", func(t *testing.T) {
+		p := New(Config{
+			PoolSize:        2,
+			MinWarmProcs:    0,
+			IdleReapTimeout: 50 * time.Millisecond,
+			CacheDir:        t.TempDir(),
+		})
+		deadCh := make(chan struct{})
+		close(deadCh)
+		hDead := &warmHelper{
+			pid:      3001,
+			maxSlots: 4,
+			stopRead: make(chan struct{}),
+			waitDone: deadCh,
+			procCancel: func() {},
+		}
+		hDead.claimSlotLocked(false)
+		hDead.killOnce.Do(func() {}) // no OS process to kill in unit test
+
+		reapDone := make(chan struct{})
+		close(reapDone)
+		hIdle := &warmHelper{
+			pid:        3002,
+			maxSlots:   4,
+			lastUsedAt: time.Now().Add(-time.Minute),
+			stopRead:   make(chan struct{}),
+			waitDone:   reapDone,
+			procCancel: func() {},
+		}
+		hIdle.stopOnce.Do(func() {})
+		hIdle.killOnce.Do(func() {})
+
+		p.mu.Lock()
+		p.allHelpers[hDead] = struct{}{}
+		p.allHelpers[hIdle] = struct{}{}
+		p.mu.Unlock()
+		p.busy.Add(1)
+
+		p.idleMu.Lock()
+		p.addLiveHelperLocked(hDead)
+		p.addLiveHelperLocked(hIdle)
+		p.pushIdleLocked(hIdle)
+		p.idleMu.Unlock()
+
+		// retireDeadHelperForReplacement must remove hDead from liveHelpers immediately.
+		p.retireDeadHelperForReplacement(hDead, slotLease{lane: helperwire.LaneInteractive, stateful: false})
+		p.idleMu.Lock()
+		for _, lh := range p.liveHelpers {
+			if lh == hDead {
+				p.idleMu.Unlock()
+				t.Fatal("hDead still present in liveHelpers after retireDeadHelperForReplacement")
+			}
+		}
+		p.idleMu.Unlock()
+
+		// reapIdleHelpersOnce must remove hIdle from liveHelpers under idleMu.
+		p.reapIdleHelpersOnce(time.Now())
+		p.idleMu.Lock()
+		remaining := len(p.liveHelpers)
+		p.idleMu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("liveHelpers len = %d after reapIdleHelpersOnce, want 0", remaining)
+		}
+	})
+}

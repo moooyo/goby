@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 )
 
@@ -54,5 +55,159 @@ func TestWrapObservabilityAndHelpers(t *testing.T) {
 	}
 	if entry["remote_addr"] != "203.0.113.9" || entry["query"] != "token=[REDACTED]&limit=5" {
 		t.Fatalf("unexpected log entry: %+v", entry)
+	}
+}
+
+func TestExtractOrGenerateRequestIDConcurrencyAndFormat(t *testing.T) {
+	const workers = 8
+	const perWorker = 128
+
+	results := make([][]string, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/home", nil)
+			ids := make([]string, perWorker)
+			for i := range perWorker {
+				id := ExtractOrGenerateRequestID(req)
+				if len(id) != 32 || !IsHexString(id) || isAllZeroHex(id) {
+					t.Errorf("invalid generated request ID %q", id)
+				}
+				ids[i] = id
+			}
+			results[idx] = ids
+		}(w)
+	}
+	wg.Wait()
+
+	seen := make(map[string]struct{}, workers*perWorker)
+	for _, ids := range results {
+		for _, id := range ids {
+			if _, dup := seen[id]; dup {
+				t.Fatalf("duplicate generated request ID %q", id)
+			}
+			seen[id] = struct{}{}
+		}
+	}
+}
+
+func TestRedactQueryEdgeCasesAndZeroAllocClean(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"", ""},
+		{"&", "&"},
+		{"limit=10&offset=20&sort=title", "limit=10&offset=20&sort=title"},
+		{"ticket=t1.secret_payload_1234567890", "ticket=[REDACTED]"},
+		{"TICKET=abc&limit=5", "TICKET=[REDACTED]&limit=5"},
+		{"api_key=k1&ApiKey=k2&x-plex-token=k3&X-Emby-Token=k4&X-MediaBrowser-Token=k5&token=k6&access_token=k7&password=k8",
+			"api_key=[REDACTED]&ApiKey=[REDACTED]&x-plex-token=[REDACTED]&X-Emby-Token=[REDACTED]&X-MediaBrowser-Token=[REDACTED]&token=[REDACTED]&access_token=[REDACTED]&password=[REDACTED]"},
+		{"&&ticket=abc&&limit=5&", "&&ticket=[REDACTED]&&limit=5&"},
+		{"ticket&limit=10", "ticket=[REDACTED]&limit=10"},
+		{"ticket=&limit=10", "ticket=[REDACTED]&limit=10"},
+		{"%20ticket%20=abc&ok=1", "%20ticket%20=[REDACTED]&ok=1"},
+		{"x%2Demby%2Dtoken=sec&ok=1", "x%2Demby%2Dtoken=[REDACTED]&ok=1"},
+		{"+token+=sec&foo=bar", "+token+=[REDACTED]&foo=bar"},
+		{"%ZZbad=1&limit=2", "%ZZbad=1&limit=2"},
+		{"foo&bar=baz", "foo&bar=baz"},
+	}
+	for _, tc := range cases {
+		if got := RedactQuery(tc.raw); got != tc.want {
+			t.Errorf("RedactQuery(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := RedactQuery("limit=50&offset=100&sort_by=added_at"); got != "limit=50&offset=100&sort_by=added_at" {
+			t.Fatalf("unexpected %q", got)
+		}
+	}); allocs != 0 {
+		t.Fatalf("RedactQuery(clean) allocs = %.1f, want 0", allocs)
+	}
+}
+
+func TestIsStreamingOrWebSocketPathCasesAndZeroAlloc(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"", false},
+		{"/", false},
+		{"///", false},
+		{"/api/v1/home", false},
+		{"/api/v1/events", true},
+		{"/API/V1/EVENTS/", true},
+		{"/embywebsocket", true},
+		{"/EmbyWebSocket/", true},
+		{"/emby/embywebsocket", true},
+		{"/socket", true},
+		{"/EMBY/SOCKET///", true},
+		{"/media/v1/assets/42/direct", true},
+		{"/media/v1/assets/42/DIRECT/", true},
+		{"/media/v1/assets/42/direct/file.mkv", true},
+		{"/media/v1/assets/42/stream", true},
+		{"/media/v1/assets/42/stream/master.m3u8", true},
+		{"/media/v1/assets/42/download", true},
+		{"/media/v1/assets/42/download/movie.mp4", true},
+		{"/media/v1/assets/42/directx", false},
+		{"/media/v1/assets/42/seg/0.m4s", false},
+		{"/media/v1/assets/42/init.mp4", false},
+		{"/emby/Videos/123/stream.mp4", true},
+		{"/EMBY/VIDEOS/123/STREAM", true},
+		{"/videos/123/stream.mkv", true},
+		{"/emby/Audio/123/stream.flac", true},
+		{"/audio/123/stream", true},
+		{"/emby/Videos/123/original.mp4", false},
+		{"/emby/Items/123/PlaybackInfo", false},
+	}
+	for _, tc := range cases {
+		if got := IsStreamingOrWebSocketPath(tc.path); got != tc.want {
+			t.Errorf("IsStreamingOrWebSocketPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = IsStreamingOrWebSocketPath("/media/v1/assets/42/seg/123.m4s")
+		_ = IsStreamingOrWebSocketPath("/EMBY/Videos/0000000000000001/Stream.mp4/")
+	}); allocs != 0 {
+		t.Fatalf("IsStreamingOrWebSocketPath allocs = %.1f, want 0", allocs)
+	}
+}
+
+func BenchmarkExtractOrGenerateRequestID(b *testing.B) {
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/1/seg/0.m4s", nil)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = ExtractOrGenerateRequestID(req)
+	}
+}
+
+func BenchmarkIsStreamingOrWebSocketPath(b *testing.B) {
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = IsStreamingOrWebSocketPath("/media/v1/assets/42/seg/120.m4s")
+	}
+}
+
+func BenchmarkRedactQueryTicket(b *testing.B) {
+	raw := "ticket=t1.eyJ1IjoxLCJhIjo0Mn0.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&limit=50"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = RedactQuery(raw)
+	}
+}
+
+func BenchmarkRedactQueryClean(b *testing.B) {
+	raw := "limit=50&offset=100&sort_by=added_at"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = RedactQuery(raw)
 	}
 }

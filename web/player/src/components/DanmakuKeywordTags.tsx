@@ -5,6 +5,7 @@ import {
   DANMAKU_KEYWORD_LIMIT,
   parseDanmakuKeywordList,
 } from '../lib/danmaku/appearance.ts';
+import './danmaku-keyword-tags.css';
 
 export { parseDanmakuKeywordList };
 

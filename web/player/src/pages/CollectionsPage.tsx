@@ -3,6 +3,7 @@ import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import { CollectionCreateForm } from '../components/CollectionCreateForm';
 import {
   api,
+  safeResolveMediaUrl,
   type CollectionKind,
   type CollectionVisibility,
   type ItemSummary,
@@ -16,6 +17,7 @@ import {
 import { formatDurationZh } from './detail/detailHelpers.ts';
 import { Icon } from '../components/Icons';
 import { chineseKindLabels } from '../components/MediaCard';
+import '../styles/collections-settings.css';
 import '../styles/catalog-handoff.css';
 
 interface CollectionsPageProps {
@@ -394,9 +396,9 @@ export function CollectionsPage({
                     item.kind === 'episode' ||
                     item.kind === 'track' ||
                     item.kind === 'other');
-                const artwork = item?.poster_url || item?.backdrop_url;
-                const thumbnail = artwork ? (
-                  <img src={api.resolveMediaUrl(artwork)} alt="" loading="lazy" decoding="async" />
+                const artworkSrc = safeResolveMediaUrl(api, item?.poster_url || item?.backdrop_url);
+                const thumbnail = artworkSrc ? (
+                  <img src={artworkSrc} alt="" loading="lazy" decoding="async" />
                 ) : (
                   <span aria-hidden="true">{(item?.title ?? '#').slice(0, 2).toUpperCase()}</span>
                 );
@@ -611,7 +613,7 @@ export function CollectionsPage({
       ) : (
         <div className="collections-grid">
           {collections.map((col) => {
-            const posterSrc = col.poster_url ? api.resolveMediaUrl(col.poster_url) : '';
+            const posterSrc = safeResolveMediaUrl(api, col.poster_url) ?? '';
             return (
               <button
                 key={col.id}

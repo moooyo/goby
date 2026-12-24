@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/compat"
@@ -83,8 +82,7 @@ type Adapter struct {
 	playbackFacade *playback.SessionFacade
 	now            func() time.Time
 
-	accessMu    sync.RWMutex
-	accessCache map[int64]cachedUserAccess
+	accessCache userAccessCache
 
 	wsHub *embyWSHub
 
@@ -107,6 +105,7 @@ func NewAdapter(cfg Config) *Adapter {
 	if loginLimiter == nil {
 		rlCfg := identity.DefaultLoginRateLimiterConfig()
 		rlCfg.Now = nowFn
+		rlCfg.TrustedProxies = cfg.TrustedProxies
 		loginLimiter = identity.NewLoginRateLimiter(rlCfg)
 	}
 
@@ -144,10 +143,10 @@ func NewAdapter(cfg Config) *Adapter {
 		diagnostics:    cfg.Diagnostics,
 		releaseSession: cfg.ReleaseSession,
 		now:            nowFn,
-		accessCache:    make(map[int64]cachedUserAccess),
 		wsHub:          newEmbyWSHub(),
 		playbackFacade: facade,
 	}
+	a.accessCache.init()
 	if a.identity != nil {
 		a.identity.OnRevocation(a.NotifyRevocation)
 	}

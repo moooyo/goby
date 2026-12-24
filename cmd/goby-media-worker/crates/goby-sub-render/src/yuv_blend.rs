@@ -269,11 +269,17 @@ fn lookup_sqrt_oetf(lut: &[f32; OETF_LUT_LEN + 1], linear: f32) -> f32 {
     lut[idx] + (lut[idx + 1] - lut[idx]) * frac
 }
 
+/// Converts 8-bit full-range RGB to BT.709 limited-range 8-bit luma (`[16, 235]`).
+#[inline]
+fn rgb_to_y_bt709(r: i32, g: i32, b: i32) -> u8 {
+    (16 + ((47 * r + 157 * g + 16 * b + 128) >> 8)).clamp(16, 235) as u8
+}
+
 /// Converts 8-bit full-range RGB to BT.709 limited-range 8-bit YUV
 /// (`Y` in `[16, 235]`, `U`/`V` in `[16, 240]`).
 #[inline]
 pub fn rgb_to_yuv_bt709(r: i32, g: i32, b: i32) -> (u8, u8, u8) {
-    let y = (16 + ((47 * r + 157 * g + 16 * b + 128) >> 8)).clamp(16, 235) as u8;
+    let y = rgb_to_y_bt709(r, g, b);
     let u = (128 + ((-26 * r - 86 * g + 112 * b + 128) >> 8)).clamp(16, 240) as u8;
     let v = (128 + ((112 * r - 102 * g - 10 * b + 128) >> 8)).clamp(16, 240) as u8;
     (y, u, v)
@@ -331,6 +337,51 @@ pub fn rgb_to_yuv10_hdr(r: u8, g: u8, b: u8, color_space: TargetColorSpace) -> (
     let u10 = (512.0 + 896.0 * cb).round().clamp(64.0, 960.0) as u16;
     let v10 = (512.0 + 896.0 * cr).round().clamp(64.0, 960.0) as u16;
     (y10, u10, v10)
+}
+
+/// Converts 8-bit sRGB into native target-precision luma only (`0..=255` for
+/// 8-bit formats, `64..=940` for 10-bit SDR / HDR PQ / HLG formats), avoiding
+/// wasted chroma work during per-pixel luma blending.
+#[inline]
+fn rgb_to_y_target(
+    r: u8,
+    g: u8,
+    b: u8,
+    format: YuvFormat,
+    color_space: TargetColorSpace,
+) -> u32 {
+    match format {
+        YuvFormat::Yuv420p | YuvFormat::Nv12 => rgb_to_y_bt709(r as i32, g as i32, b as i32) as u32,
+        YuvFormat::Yuv420p10Le | YuvFormat::P010Le => {
+            if color_space == TargetColorSpace::SdrBt709 {
+                return (rgb_to_y_bt709(r as i32, g as i32, b as i32) as u32) << 2;
+            }
+            let luts = hdr_subtitle_luts();
+            if r == g && g == b {
+                return match color_space {
+                    TargetColorSpace::HdrPqBt2020 => luts.pq_gray_y10[r as usize] as u32,
+                    TargetColorSpace::HdrHlgBt2020 => luts.hlg_gray_y10[r as usize] as u32,
+                    TargetColorSpace::SdrBt709 => unreachable!(),
+                };
+            }
+            let lr = luts.srgb_to_lin[r as usize];
+            let lg = luts.srgb_to_lin[g as usize];
+            let lb = luts.srgb_to_lin[b as usize];
+            let r2020 = 0.627_403_9 * lr + 0.329_283_0 * lg + 0.043_313_1 * lb;
+            let g2020 = 0.069_097_3 * lr + 0.919_540_4 * lg + 0.011_362_3 * lb;
+            let b2020 = 0.016_391_4 * lr + 0.088_013_3 * lg + 0.895_595_3 * lb;
+            let oetf_lut = match color_space {
+                TargetColorSpace::HdrPqBt2020 => &luts.pq_oetf_sqrt,
+                TargetColorSpace::HdrHlgBt2020 => &luts.hlg_oetf_sqrt,
+                TargetColorSpace::SdrBt709 => unreachable!(),
+            };
+            let rp = lookup_sqrt_oetf(oetf_lut, r2020);
+            let gp = lookup_sqrt_oetf(oetf_lut, g2020);
+            let bp = lookup_sqrt_oetf(oetf_lut, b2020);
+            let yp = 0.2627 * rp + 0.6780 * gp + 0.0593 * bp;
+            (64.0 + 876.0 * yp).round().clamp(64.0, 940.0) as u32
+        }
+    }
 }
 
 /// Converts 8-bit sRGB into native target-precision YUV samples (8-bit for
@@ -543,16 +594,79 @@ pub fn blend_mono_rects(planes: &mut YuvFramePlanes<'_>, rects: &[AssGlyphRect<'
     }
 }
 
+/// Exact Q30 ceiling reciprocal table `ceil(2^30 / a_sum)` for 2x2 chroma alpha
+/// sums (`1..=1020`). Since `256 * 1020 * 1019 < 2^30`, multiplying
+/// `(sum + (a_sum >> 1))` by `RECIP_1020_Q30[a_sum]` and shifting right by 30
+/// is bit-identical to `(sum + (a_sum / 2)) / a_sum` across the entire domain
+/// with zero integer division.
+const RECIP_1020_Q30: [u32; 1021] = {
+    let mut tbl = [0u32; 1021];
+    let mut i = 1usize;
+    while i <= 1020 {
+        tbl[i] = ((1u32 << 30) + (i as u32) - 1) / (i as u32);
+        i += 1;
+    }
+    tbl
+};
+
+/// 256-entry Q15 reciprocal LUT for normalized Q31 divisors `D in [1.0, 2.0)`,
+/// refined with a single fixed-point Newton-Raphson step to ~18-bit precision
+/// (~0.001 LSB on 8-bit channels) with zero 64-bit or 32-bit integer division.
+const RECIP_NORM_Q15: [u16; 256] = {
+    let mut tbl = [0u16; 256];
+    let mut idx = 0usize;
+    while idx < 256 {
+        tbl[idx] = (((1u32 << 24) + (256 + idx as u32)) / (513 + 2 * idx as u32)) as u16;
+        idx += 1;
+    }
+    tbl
+};
+
+#[inline]
+fn approx_recip_q23(a_num: u32) -> (u32, u64) {
+    let lz = a_num.leading_zeros();
+    let d = a_num << lz;
+    let idx = ((d >> 23) & 0xFF) as usize;
+    let x0 = RECIP_NORM_Q15[idx] as u64;
+    let dx0_q30 = ((d as u64) * x0) >> 16;
+    let two_minus_q30 = (2u64 << 30).saturating_sub(dx0_q30);
+    let x1_q23 = (x0 * two_minus_q30) >> 22;
+    (lz, x1_q23)
+}
+
+#[inline]
+fn apply_recip_q23_u8(num: u32, lz: u32, x1_q23: u64) -> u8 {
+    ((((num as u64) << lz) * x1_q23 + (1u64 << 53)) >> 54).min(255) as u8
+}
+
 struct ScaledRect {
     dst_x0_raw: i64,
     dst_y0_raw: i64,
-    dst_w: i64,
-    dst_h: i64,
+    u_origin_fp24: i64,
+    u_step_fp24: i64,
+    v_origin_fp24: i64,
+    v_step_fp24: i64,
+    max_u_fp: i64,
+    max_v_fp: i64,
     is_unscaled: bool,
     x0: usize,
     y0: usize,
     x1: usize,
     y1: usize,
+}
+
+impl ScaledRect {
+    #[inline]
+    fn u_fp_at(&self, dx: usize) -> i64 {
+        ((self.u_origin_fp24 + (dx as i64 - self.dst_x0_raw) * self.u_step_fp24) >> 16)
+            .clamp(0, self.max_u_fp)
+    }
+
+    #[inline]
+    fn v_fp_at(&self, dy: usize) -> i64 {
+        ((self.v_origin_fp24 + (dy as i64 - self.dst_y0_raw) * self.v_step_fp24) >> 16)
+            .clamp(0, self.max_v_fp)
+    }
 }
 
 fn compute_scaled_rect(
@@ -604,11 +718,28 @@ fn compute_scaled_rect(
         return None;
     }
 
+    // Precompute 24-bit fixed-point source-coordinate stepping once per rect so
+    // inner pixel sampling performs zero 64-bit divisions.
+    let dst_w_128 = dst_w as i128;
+    let dst_h_128 = dst_h as i128;
+    let u_step_fp24 = ((((rect.w as i128) << 24) + (dst_w_128 >> 1)) / dst_w_128) as i64;
+    let u_origin_fp24 =
+        ((((rect.w as i128) << 23) + (dst_w_128 >> 1)) / dst_w_128 - (1i128 << 23)) as i64;
+    let v_step_fp24 = ((((rect.h as i128) << 24) + (dst_h_128 >> 1)) / dst_h_128) as i64;
+    let v_origin_fp24 =
+        ((((rect.h as i128) << 23) + (dst_h_128 >> 1)) / dst_h_128 - (1i128 << 23)) as i64;
+    let max_u_fp = ((rect.w as i64 - 1) << 8).max(0);
+    let max_v_fp = ((rect.h as i64 - 1) << 8).max(0);
+
     Some(ScaledRect {
         dst_x0_raw,
         dst_y0_raw,
-        dst_w,
-        dst_h,
+        u_origin_fp24,
+        u_step_fp24,
+        v_origin_fp24,
+        v_step_fp24,
+        max_u_fp,
+        max_v_fp,
         is_unscaled: dst_w == rect.w as i64 && dst_h == rect.h as i64,
         x0,
         y0,
@@ -617,35 +748,30 @@ fn compute_scaled_rect(
     })
 }
 
-/// Samples a PGS/VobSub RGBA bitmap rectangle at destination pixel `(dx, dy)`.
-/// Uses a direct 1:1 lookup when unscaled and fixed-point alpha-weighted
-/// bilinear interpolation when scaled (avoiding dark halos along transparent edges).
 #[inline]
-fn sample_rect_rgba(rect: &RgbaBitmapRect<'_>, sr: &ScaledRect, dx: usize, dy: usize) -> [u8; 4] {
+fn sample_rect_rgba_unscaled(
+    rect: &RgbaBitmapRect<'_>,
+    sr: &ScaledRect,
+    dx: usize,
+    dy: usize,
+) -> [u8; 4] {
     let src_w = rect.w as usize;
     let src_h = rect.h as usize;
+    let sx = (dx as i64 - sr.dst_x0_raw).clamp(0, src_w as i64 - 1) as usize;
+    let sy = (dy as i64 - sr.dst_y0_raw).clamp(0, src_h as i64 - 1) as usize;
+    let off = (sy * src_w + sx) * 4;
+    [
+        rect.rgba[off],
+        rect.rgba[off + 1],
+        rect.rgba[off + 2],
+        rect.rgba[off + 3],
+    ]
+}
 
-    if sr.is_unscaled {
-        let sx = (dx as i64 - sr.dst_x0_raw).clamp(0, src_w as i64 - 1) as usize;
-        let sy = (dy as i64 - sr.dst_y0_raw).clamp(0, src_h as i64 - 1) as usize;
-        let off = (sy * src_w + sx) * 4;
-        return [
-            rect.rgba[off],
-            rect.rgba[off + 1],
-            rect.rgba[off + 2],
-            rect.rgba[off + 3],
-        ];
-    }
-
-    // 8-bit fixed-point (256 = 1.0) pixel-center coordinate mapping.
-    let max_u = ((src_w - 1) as i64) << 8;
-    let max_v = ((src_h - 1) as i64) << 8;
-    let u_fp = ((((2 * (dx as i64 - sr.dst_x0_raw) + 1) * (src_w as i64) * 256) / (2 * sr.dst_w))
-        - 128)
-        .clamp(0, max_u);
-    let v_fp = ((((2 * (dy as i64 - sr.dst_y0_raw) + 1) * (src_h as i64) * 256) / (2 * sr.dst_h))
-        - 128)
-        .clamp(0, max_v);
+#[inline]
+fn sample_rect_rgba_scaled_uv(rect: &RgbaBitmapRect<'_>, u_fp: i64, v_fp: i64) -> [u8; 4] {
+    let src_w = rect.w as usize;
+    let src_h = rect.h as usize;
 
     let x0 = (u_fp >> 8) as usize;
     let y0 = (v_fp >> 8) as usize;
@@ -661,95 +787,93 @@ fn sample_rect_rgba(rect: &RgbaBitmapRect<'_>, sr: &ScaledRect, dx: usize, dy: u
     let o01 = (y1 * src_w + x0) * 4;
     let o11 = (y1 * src_w + x1) * 4;
 
-    let wa00 = (inv_fx * inv_fy) * (rect.rgba[o00 + 3] as u32);
-    let wa10 = (fx * inv_fy) * (rect.rgba[o10 + 3] as u32);
-    let wa01 = (inv_fx * fy) * (rect.rgba[o01 + 3] as u32);
-    let wa11 = (fx * fy) * (rect.rgba[o11 + 3] as u32);
-
-    let a_num = wa00 + wa10 + wa01 + wa11;
-    let out_a = ((a_num + 32_768) >> 16).min(255) as u8;
-    if out_a == 0 || a_num == 0 {
+    let a00 = rect.rgba[o00 + 3] as u32;
+    let a10 = rect.rgba[o10 + 3] as u32;
+    let a01 = rect.rgba[o01 + 3] as u32;
+    let a11 = rect.rgba[o11 + 3] as u32;
+    if (a00 | a10 | a01 | a11) == 0 {
         return [0, 0, 0, 0];
     }
 
-    let a_num64 = a_num as u64;
-    let half = a_num64 >> 1;
-    let r_num = (wa00 as u64) * (rect.rgba[o00] as u64)
-        + (wa10 as u64) * (rect.rgba[o10] as u64)
-        + (wa01 as u64) * (rect.rgba[o01] as u64)
-        + (wa11 as u64) * (rect.rgba[o11] as u64);
-    let g_num = (wa00 as u64) * (rect.rgba[o00 + 1] as u64)
-        + (wa10 as u64) * (rect.rgba[o10 + 1] as u64)
-        + (wa01 as u64) * (rect.rgba[o01 + 1] as u64)
-        + (wa11 as u64) * (rect.rgba[o11 + 1] as u64);
-    let b_num = (wa00 as u64) * (rect.rgba[o00 + 2] as u64)
-        + (wa10 as u64) * (rect.rgba[o10 + 2] as u64)
-        + (wa01 as u64) * (rect.rgba[o01 + 2] as u64)
-        + (wa11 as u64) * (rect.rgba[o11 + 2] as u64);
+    let w00 = inv_fx * inv_fy;
+    let w10 = fx * inv_fy;
+    let w01 = inv_fx * fy;
+    let w11 = fx * fy;
 
+    // Fast path for uniform-alpha blocks (opaque glyph interiors/backgrounds):
+    // alpha cancels out so bilinear interpolation reduces to a pure >> 16 shift.
+    if a00 == a10 && a10 == a01 && a01 == a11 {
+        let r = ((w00 * (rect.rgba[o00] as u32)
+            + w10 * (rect.rgba[o10] as u32)
+            + w01 * (rect.rgba[o01] as u32)
+            + w11 * (rect.rgba[o11] as u32)
+            + 32_768)
+            >> 16) as u8;
+        let g = ((w00 * (rect.rgba[o00 + 1] as u32)
+            + w10 * (rect.rgba[o10 + 1] as u32)
+            + w01 * (rect.rgba[o01 + 1] as u32)
+            + w11 * (rect.rgba[o11 + 1] as u32)
+            + 32_768)
+            >> 16) as u8;
+        let b = ((w00 * (rect.rgba[o00 + 2] as u32)
+            + w10 * (rect.rgba[o10 + 2] as u32)
+            + w01 * (rect.rgba[o01 + 2] as u32)
+            + w11 * (rect.rgba[o11 + 2] as u32)
+            + 32_768)
+            >> 16) as u8;
+        return [r, g, b, a00 as u8];
+    }
+
+    let wa00 = w00 * a00;
+    let wa10 = w10 * a10;
+    let wa01 = w01 * a01;
+    let wa11 = w11 * a11;
+
+    let a_num = wa00 + wa10 + wa01 + wa11;
+    let out_a = ((a_num + 32_768) >> 16).min(255) as u8;
+    if out_a == 0 {
+        return [0, 0, 0, 0];
+    }
+
+    // Channel numerators fit strictly in u32 (max 255 * 255 * 65536 = 4.26e9).
+    let r_num = wa00 * (rect.rgba[o00] as u32)
+        + wa10 * (rect.rgba[o10] as u32)
+        + wa01 * (rect.rgba[o01] as u32)
+        + wa11 * (rect.rgba[o11] as u32);
+    let g_num = wa00 * (rect.rgba[o00 + 1] as u32)
+        + wa10 * (rect.rgba[o10 + 1] as u32)
+        + wa01 * (rect.rgba[o01 + 1] as u32)
+        + wa11 * (rect.rgba[o11 + 1] as u32);
+    let b_num = wa00 * (rect.rgba[o00 + 2] as u32)
+        + wa10 * (rect.rgba[o10 + 2] as u32)
+        + wa01 * (rect.rgba[o01 + 2] as u32)
+        + wa11 * (rect.rgba[o11 + 2] as u32);
+
+    let (lz, x1_q23) = approx_recip_q23(a_num);
     [
-        ((r_num + half) / a_num64).min(255) as u8,
-        ((g_num + half) / a_num64).min(255) as u8,
-        ((b_num + half) / a_num64).min(255) as u8,
+        apply_recip_q23_u8(r_num, lz, x1_q23),
+        apply_recip_q23_u8(g_num, lz, x1_q23),
+        apply_recip_q23_u8(b_num, lz, x1_q23),
         out_a,
     ]
 }
 
+/// Samples a PGS/VobSub RGBA bitmap rectangle at destination pixel `(dx, dy)`.
+/// Uses a direct 1:1 lookup when unscaled and fixed-point alpha-weighted
+/// bilinear interpolation when scaled (avoiding dark halos along transparent edges).
+#[cfg(test)]
 #[inline]
-fn sample_chroma_uv_alpha(
-    rect: &RgbaBitmapRect<'_>,
-    sr: &ScaledRect,
-    cx: usize,
-    cy: usize,
-    format: YuvFormat,
-    color_space: TargetColorSpace,
-) -> Option<(u32, u32, u8)> {
-    let base_x = cx * 2;
-    let base_y = cy * 2;
-    let mut r_sum: u32 = 0;
-    let mut g_sum: u32 = 0;
-    let mut b_sum: u32 = 0;
-    let mut a_sum: u32 = 0;
-
-    for oy in 0..2 {
-        let dy = base_y + oy;
-        if dy < sr.y0 || dy >= sr.y1 {
-            continue;
-        }
-        for ox in 0..2 {
-            let dx = base_x + ox;
-            if dx < sr.x0 || dx >= sr.x1 {
-                continue;
-            }
-            let px = sample_rect_rgba(rect, sr, dx, dy);
-            let a = px[3] as u32;
-            if a == 0 {
-                continue;
-            }
-            r_sum += px[0] as u32 * a;
-            g_sum += px[1] as u32 * a;
-            b_sum += px[2] as u32 * a;
-            a_sum += a;
-        }
+fn sample_rect_rgba(rect: &RgbaBitmapRect<'_>, sr: &ScaledRect, dx: usize, dy: usize) -> [u8; 4] {
+    if sr.is_unscaled {
+        sample_rect_rgba_unscaled(rect, sr, dx, dy)
+    } else {
+        sample_rect_rgba_scaled_uv(rect, sr.u_fp_at(dx), sr.v_fp_at(dy))
     }
-
-    if a_sum == 0 {
-        return None;
-    }
-    let avg_a = ((a_sum + 2) / 4).min(255) as u8;
-    if avg_a == 0 {
-        return None;
-    }
-    let half = a_sum / 2;
-    let avg_r = ((r_sum + half) / a_sum).min(255) as u8;
-    let avg_g = ((g_sum + half) / a_sum).min(255) as u8;
-    let avg_b = ((b_sum + half) / a_sum).min(255) as u8;
-    let (_, u, v) = rgb_to_yuv_target(avg_r, avg_g, avg_b, format, color_space);
-    Some((u, v, avg_a))
 }
 
 /// Scales and alpha-blends RGBA bitmap subtitle rectangles (from a subtitle
-/// canvas of `canvas_w x canvas_h`) onto `planes`.
+/// canvas of `canvas_w x canvas_h`) onto `planes` in a single 2x2 block pass,
+/// sampling each RGBA pixel once for both luma blending and 4:2:0 chroma accumulation.
 pub fn blend_rgba_rects(
     planes: &mut YuvFramePlanes<'_>,
     canvas_w: i32,
@@ -766,35 +890,119 @@ pub fn blend_rgba_rects(
     let bpc = format.bytes_per_sample();
     let cw_frame = (frame_w as usize).div_ceil(2);
     let ch_frame = (frame_h as usize).div_ceil(2);
+    let y_ls = planes.y_ls;
+    let y_plane = &mut *planes.y;
+    let chroma = &mut planes.chroma;
 
     for rect in rects {
         let Some(sr) = compute_scaled_rect(rect, canvas_w, canvas_h, frame_w, frame_h) else {
             continue;
         };
-        for dy in sr.y0..sr.y1 {
-            let row = dy * planes.y_ls;
-            for dx in sr.x0..sr.x1 {
-                let px = sample_rect_rgba(rect, &sr, dx, dy);
-                let a = px[3];
-                if a == 0 {
-                    continue;
-                }
-                let (sy, _, _) = rgb_to_yuv_target(px[0], px[1], px[2], format, color_space);
-                blend_plane_sample_val(planes.y, row + dx * bpc, sy, a, format);
-            }
-        }
         let cy0 = sr.y0 / 2;
         let cy1 = sr.y1.div_ceil(2).min(ch_frame);
         let cx0 = sr.x0 / 2;
         let cx1 = sr.x1.div_ceil(2).min(cw_frame);
+
         for cy in cy0..cy1 {
+            let base_y = cy * 2;
+            let has_y0 = base_y >= sr.y0 && base_y < sr.y1;
+            let has_y1 = (base_y + 1) >= sr.y0 && (base_y + 1) < sr.y1;
+            let row0_off = base_y * y_ls;
+            let row1_off = (base_y + 1) * y_ls;
+            let v_fp0 = if !sr.is_unscaled && has_y0 {
+                sr.v_fp_at(base_y)
+            } else {
+                0
+            };
+            let v_fp1 = if !sr.is_unscaled && has_y1 {
+                sr.v_fp_at(base_y + 1)
+            } else {
+                0
+            };
+
             for cx in cx0..cx1 {
-                let Some((su, sv, a)) =
-                    sample_chroma_uv_alpha(rect, &sr, cx, cy, format, color_space)
-                else {
-                    continue;
+                let base_x = cx * 2;
+                let has_x0 = base_x >= sr.x0 && base_x < sr.x1;
+                let has_x1 = (base_x + 1) >= sr.x0 && (base_x + 1) < sr.x1;
+                let mut r_sum: u32 = 0;
+                let mut g_sum: u32 = 0;
+                let mut b_sum: u32 = 0;
+                let mut a_sum: u32 = 0;
+
+                let mut blend_luma_and_accum = |px: [u8; 4], y_off: usize| {
+                    let a = px[3];
+                    if a == 0 {
+                        return;
+                    }
+                    let sy = rgb_to_y_target(px[0], px[1], px[2], format, color_space);
+                    blend_plane_sample_val(y_plane, y_off, sy, a, format);
+                    let a32 = a as u32;
+                    r_sum += (px[0] as u32) * a32;
+                    g_sum += (px[1] as u32) * a32;
+                    b_sum += (px[2] as u32) * a32;
+                    a_sum += a32;
                 };
-                blend_chroma_cell(&mut planes.chroma, cx, cy, su, sv, a, format);
+
+                if sr.is_unscaled {
+                    if has_y0 {
+                        if has_x0 {
+                            let px = sample_rect_rgba_unscaled(rect, &sr, base_x, base_y);
+                            blend_luma_and_accum(px, row0_off + base_x * bpc);
+                        }
+                        if has_x1 {
+                            let px = sample_rect_rgba_unscaled(rect, &sr, base_x + 1, base_y);
+                            blend_luma_and_accum(px, row0_off + (base_x + 1) * bpc);
+                        }
+                    }
+                    if has_y1 {
+                        if has_x0 {
+                            let px = sample_rect_rgba_unscaled(rect, &sr, base_x, base_y + 1);
+                            blend_luma_and_accum(px, row1_off + base_x * bpc);
+                        }
+                        if has_x1 {
+                            let px = sample_rect_rgba_unscaled(rect, &sr, base_x + 1, base_y + 1);
+                            blend_luma_and_accum(px, row1_off + (base_x + 1) * bpc);
+                        }
+                    }
+                } else {
+                    let u_fp0 = if has_x0 { sr.u_fp_at(base_x) } else { 0 };
+                    let u_fp1 = if has_x1 { sr.u_fp_at(base_x + 1) } else { 0 };
+                    if has_y0 {
+                        if has_x0 {
+                            let px = sample_rect_rgba_scaled_uv(rect, u_fp0, v_fp0);
+                            blend_luma_and_accum(px, row0_off + base_x * bpc);
+                        }
+                        if has_x1 {
+                            let px = sample_rect_rgba_scaled_uv(rect, u_fp1, v_fp0);
+                            blend_luma_and_accum(px, row0_off + (base_x + 1) * bpc);
+                        }
+                    }
+                    if has_y1 {
+                        if has_x0 {
+                            let px = sample_rect_rgba_scaled_uv(rect, u_fp0, v_fp1);
+                            blend_luma_and_accum(px, row1_off + base_x * bpc);
+                        }
+                        if has_x1 {
+                            let px = sample_rect_rgba_scaled_uv(rect, u_fp1, v_fp1);
+                            blend_luma_and_accum(px, row1_off + (base_x + 1) * bpc);
+                        }
+                    }
+                }
+
+                if a_sum == 0 {
+                    continue;
+                }
+                let avg_a = ((a_sum + 2) >> 2).min(255) as u8;
+                if avg_a == 0 {
+                    continue;
+                }
+                let half = a_sum >> 1;
+                let recip = RECIP_1020_Q30[a_sum as usize] as u64;
+                let avg_r = ((((r_sum + half) as u64) * recip) >> 30).min(255) as u8;
+                let avg_g = ((((g_sum + half) as u64) * recip) >> 30).min(255) as u8;
+                let avg_b = ((((b_sum + half) as u64) * recip) >> 30).min(255) as u8;
+                let (_, su, sv) = rgb_to_yuv_target(avg_r, avg_g, avg_b, format, color_space);
+                blend_chroma_cell(chroma, cx, cy, su, sv, avg_a, format);
             }
         }
     }
@@ -1151,5 +1359,133 @@ mod tests {
         // Unrelated chroma cells stay untouched.
         assert_eq!(u[0], 128);
         assert_eq!(v[0], 128);
+    }
+
+    #[test]
+    fn fixed_point_reciprocals_match_exact_division_and_single_pass_rgba_blends_all_formats() {
+        // Exhaustively verify RECIP_1020_Q30 on key boundary and interior sums for all a_sum in 1..=1020.
+        for a_sum in 1u32..=1020 {
+            let half = a_sum >> 1;
+            let recip = RECIP_1020_Q30[a_sum as usize] as u64;
+            for c in [0u32, 1, 63, 127, 128, 191, 254, 255] {
+                for delta in [-1i32, 0, 1] {
+                    let sum_i = (c as i32) * (a_sum as i32) + delta * (half as i32);
+                    if sum_i < 0 || sum_i > (255 * a_sum) as i32 {
+                        continue;
+                    }
+                    let sum = sum_i as u32;
+                    let got = ((((sum + half) as u64) * recip) >> 30).min(255) as u8;
+                    let want = ((sum + half) / a_sum).min(255) as u8;
+                    assert_eq!(
+                        got, want,
+                        "RECIP_1020_Q30 mismatch for a_sum={}, sum={}",
+                        a_sum, sum
+                    );
+                }
+            }
+        }
+
+        // Verify approx_recip_q23 across the full valid range [32_768..=16_711_680].
+        for &a_num in &[
+            32_768u32,
+            32_769,
+            65_535,
+            65_536,
+            131_071,
+            262_144,
+            1_048_575,
+            4_194_304,
+            8_388_607,
+            16_711_680,
+        ] {
+            let (lz, x1_q23) = approx_recip_q23(a_num);
+            for c in 0u32..=255 {
+                let exact_num = c * a_num;
+                assert_eq!(
+                    apply_recip_q23_u8(exact_num, lz, x1_q23),
+                    c as u8,
+                    "uniform channel mismatch at a_num={}, c={}",
+                    a_num,
+                    c
+                );
+            }
+            for step in 0u32..=32 {
+                let num = (((255u64 * a_num as u64) * step as u64) / 32) as u32;
+                let got = apply_recip_q23_u8(num, lz, x1_q23);
+                let want = (((num as u64) + (a_num as u64 >> 1)) / (a_num as u64)).min(255) as u8;
+                assert!(
+                    got.abs_diff(want) <= 1,
+                    "approx_recip_q23 drift > 1 at a_num={}, num={}: got={}, want={}",
+                    a_num,
+                    num,
+                    got,
+                    want
+                );
+            }
+        }
+
+        // Odd-aligned 1x2 red RGBA bitmap onto NV12: luma and 2x2 chroma blend in a single pass.
+        let red_rgba = [255u8, 0, 0, 255, 255, 0, 0, 255];
+        let odd_rect = RgbaBitmapRect {
+            x: 3,
+            y: 2,
+            w: 1,
+            h: 2,
+            rgba: &red_rgba,
+        };
+        let (ry, ru, rv) = rgb_to_yuv_bt709(255, 0, 0);
+        let mut y_nv12 = vec![16u8; 8 * 8];
+        let mut uv_nv12 = vec![128u8; 4 * 8];
+        let mut nv12 = YuvFramePlanes {
+            width: 8,
+            height: 8,
+            format: YuvFormat::Nv12,
+            color_space: TargetColorSpace::SdrBt709,
+            y: &mut y_nv12,
+            y_ls: 8,
+            chroma: ChromaPlanes::SemiPlanar {
+                uv: &mut uv_nv12,
+                uv_ls: 8,
+            },
+        };
+        blend_rgba_rects(&mut nv12, 8, 8, &[odd_rect]);
+        assert_eq!(y_nv12[2 * 8 + 3], ry);
+        assert_eq!(y_nv12[3 * 8 + 3], ry);
+        assert_eq!(y_nv12[2 * 8 + 2], 16);
+        assert_eq!(uv_nv12[1 * 8 + 1 * 2], blend_sample(128, ru as u32, 128) as u8);
+        assert_eq!(uv_nv12[1 * 8 + 1 * 2 + 1], blend_sample(128, rv as u32, 128) as u8);
+
+        // Scaled HLG 10-bit YUV420P10LE blend preserves HLG reference white calibration.
+        let (hlg_y, hlg_u, hlg_v) =
+            rgb_to_yuv10_hdr(255, 255, 255, TargetColorSpace::HdrHlgBt2020);
+        let mut y10 = vec![0u8; 8 * 8 * 2];
+        let mut u10 = vec![0u8; 4 * 4 * 2];
+        let mut v10 = vec![0u8; 4 * 4 * 2];
+        let mut hlg_planes = YuvFramePlanes {
+            width: 8,
+            height: 8,
+            format: YuvFormat::Yuv420p10Le,
+            color_space: TargetColorSpace::HdrHlgBt2020,
+            y: &mut y10,
+            y_ls: 16,
+            chroma: ChromaPlanes::Planar {
+                u: &mut u10,
+                u_ls: 8,
+                v: &mut v10,
+                v_ls: 8,
+            },
+        };
+        let white_2x2 = [255u8, 255, 255, 255].repeat(4);
+        let scaled_rect = RgbaBitmapRect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+            rgba: &white_2x2,
+        };
+        blend_rgba_rects(&mut hlg_planes, 4, 4, &[scaled_rect]);
+        assert_eq!(u16::from_le_bytes([y10[0], y10[1]]), hlg_y);
+        assert_eq!(u16::from_le_bytes([u10[0], u10[1]]), hlg_u);
+        assert_eq!(u16::from_le_bytes([v10[0], v10[1]]), hlg_v);
     }
 }

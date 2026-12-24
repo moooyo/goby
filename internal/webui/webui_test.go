@@ -54,7 +54,7 @@ func assertSecurityHeaders(t *testing.T, hdr http.Header, allowDanmaku bool) {
 	if got := hdr.Get("X-Frame-Options"); got != "DENY" {
 		t.Errorf("X-Frame-Options = %q, want DENY", got)
 	}
-	wantConnectSrc := "connect-src 'self' ws: wss:"
+	wantConnectSrc := "connect-src 'self'"
 	if allowDanmaku {
 		wantConnectSrc += " https://ddplay-api.7o7o.cc"
 	}
@@ -522,13 +522,14 @@ func TestUnifiedMultiEntryLayoutAndPrecompressedGzSiblings(t *testing.T) {
 	// Use a distinct marker gzip payload for sharedVendorJS.gz so we can prove
 	// buildSPAAssets served the build-time .gz bytes verbatim without re-compressing.
 	precompressedVendorGZ := gzipFixtureBytes(t, []byte("precompressed-vendor-marker"))
+	precompressedAdminGZ := gzipFixtureBytes(t, adminHTML)
 	precompressedWasmGZ := gzipFixtureBytes(t, wasmPayload)
 
 	mfs := fstest.MapFS{
 		"index.html":                  &fstest.MapFile{Data: playerHTML},
 		"index.html.gz":               &fstest.MapFile{Data: gzipFixtureBytes(t, playerHTML)},
 		"admin/index.html":            &fstest.MapFile{Data: adminHTML},
-		"admin/index.html.gz":         &fstest.MapFile{Data: gzipFixtureBytes(t, adminHTML)},
+		"admin/index.html.gz":         &fstest.MapFile{Data: precompressedAdminGZ},
 		"assets/react-vendor-1.js":    &fstest.MapFile{Data: sharedVendorJS},
 		"assets/react-vendor-1.js.gz": &fstest.MapFile{Data: precompressedVendorGZ},
 		"assets/jassub.wasm":          &fstest.MapFile{Data: wasmPayload},
@@ -542,11 +543,11 @@ func TestUnifiedMultiEntryLayoutAndPrecompressedGzSiblings(t *testing.T) {
 	}
 
 	// Verify buildSPAAssets loaded .gz siblings directly and skipped .gz as standalone routes.
-	if !h.player.cached["assets/react-vendor-1.js"].precompressed {
-		t.Fatal("expected assets/react-vendor-1.js to use precompressed .gz sibling")
+	if !bytes.Equal(h.player.cached["assets/react-vendor-1.js"].gz, precompressedVendorGZ) {
+		t.Fatal("expected assets/react-vendor-1.js to use precompressed .gz sibling verbatim")
 	}
-	if h.player.cached["assets/fallback.css"].precompressed {
-		t.Fatal("expected assets/fallback.css without .gz sibling to fall back to runtime gzip")
+	if got := gunzipBytes(t, h.player.cached["assets/fallback.css"].gz); got != "body{margin:0}" {
+		t.Fatalf("expected assets/fallback.css without .gz sibling to fall back to runtime gzip, decoded %q", got)
 	}
 	if _, leaked := h.player.cached["assets/react-vendor-1.js.gz"]; leaked {
 		t.Fatal("expected .gz sibling not to be registered as standalone asset")
@@ -554,8 +555,8 @@ func TestUnifiedMultiEntryLayoutAndPrecompressedGzSiblings(t *testing.T) {
 	if _, leaked := h.player.cached["admin/index.html"]; leaked {
 		t.Fatal("expected player SPA cache to skip admin/ subtree in unified layout")
 	}
-	if !h.admin.cached["index.html"].precompressed {
-		t.Fatal("expected admin/index.html to use precompressed .gz sibling")
+	if !bytes.Equal(h.admin.cached["index.html"].gz, precompressedAdminGZ) {
+		t.Fatal("expected admin/index.html to use precompressed .gz sibling verbatim")
 	}
 
 	// Player root & SPA fallback.

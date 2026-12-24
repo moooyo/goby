@@ -360,9 +360,9 @@ func (a *Adapter) serveDirectStream(w http.ResponseWriter, r *http.Request, isAu
 	if !ok {
 		return
 	}
-	principal, _ := principalFromContext(r.Context())
+	principal, access, _ := a.principalAndAccess(r.Context())
 	q := r.URL.Query()
-	asset, err := a.deliveryAsset(r.Context(), userAccessFromUser(principal.User), itemID, queryParam(q, "MediaSourceId"), 0)
+	asset, err := a.deliveryAsset(r.Context(), access, itemID, queryParam(q, "MediaSourceId"), 0)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
@@ -471,7 +471,7 @@ func (a *Adapter) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Req
 	}
 
 	targetSessionID := principal.SessionID
-	if rawPlaySessionID := strings.TrimSpace(queryParam(r.URL.Query(), "PlaySessionId")); rawPlaySessionID != "" {
+	if rawPlaySessionID := strings.TrimSpace(rawQueryParamCI(r.URL.RawQuery, "PlaySessionId")); rawPlaySessionID != "" {
 		if parsedID, err := ParseFlexibleID(rawPlaySessionID); err == nil && parsedID > 0 {
 			allowed := principal.User.IsAdmin() || parsedID == principal.SessionID
 			if !allowed && a.playstate != nil {
@@ -622,7 +622,7 @@ func (a *Adapter) handleItemDownload(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
 		return
 	}
-	principal, _ := principalFromContext(r.Context())
+	principal, access, _ := a.principalAndAccess(r.Context())
 	if !principal.User.AllowDownload {
 		writeEmbyError(w, http.StatusForbidden, "content downloading is disabled for this user")
 		return
@@ -632,7 +632,7 @@ func (a *Adapter) handleItemDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	asset, err := a.deliveryAsset(r.Context(), userAccessFromUser(principal.User), itemID, queryParam(r.URL.Query(), "MediaSourceId"), 0)
+	asset, err := a.deliveryAsset(r.Context(), access, itemID, rawQueryParamCI(r.URL.RawQuery, "MediaSourceId"), 0)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
@@ -681,7 +681,7 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 	access := authRes.Access
 	requiredID := authRes.TicketAssetID
 
-	asset, err := a.deliveryAsset(r.Context(), access, itemID, queryParam(r.URL.Query(), "MediaSourceId"), requiredID)
+	asset, err := a.deliveryAsset(r.Context(), access, itemID, rawQueryParamCI(r.URL.RawQuery, "MediaSourceId"), requiredID)
 	if err != nil {
 		writeCatalogError(w, err)
 		return

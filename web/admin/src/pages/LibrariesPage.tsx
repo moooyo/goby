@@ -9,6 +9,7 @@ import type {
 } from '../api/adminClient';
 import { AdminIcon } from '../components/AdminIcons';
 import { useToast } from '../components/ToastStack';
+import '../styles/libraries.css';
 import { BackgroundJobsPanel } from './libraries/BackgroundJobsPanel';
 import { LibrariesTablePanel } from './libraries/LibrariesTablePanel';
 import { LibraryCreatePanel } from './libraries/LibraryCreatePanel';

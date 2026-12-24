@@ -79,7 +79,12 @@ const SettingsPage = lazy(() =>
 function RouteLoadingFallback({ fullScreen = false }: { fullScreen?: boolean }) {
   if (fullScreen) {
     return (
-      <section className="player-shell" aria-busy="true" aria-label="正在加载播放器">
+      <section
+        className="player-shell"
+        style={{ background: '#000', minHeight: '100dvh' }}
+        aria-busy="true"
+        aria-label="正在加载播放器"
+      >
         <div className="page-state">
           <span className="spinner" />
         </div>

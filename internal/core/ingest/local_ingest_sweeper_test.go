@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -405,5 +406,17 @@ func TestDeferMetadataScrapeToSweeperSkipsMetadataScrapeJobs(t *testing.T) {
 	}
 	if sidecarImportJobs != 1 {
 		t.Fatalf("KindSidecarImport jobs = %d, want 1 (for tvshow.nfo)", sidecarImportJobs)
+	}
+}
+
+func TestClaimPendingLocalIngestAssetsUsesLiteralPartialIndexPredicate(t *testing.T) {
+	if maxLocalIngestAttempts != 5 {
+		t.Fatalf("maxLocalIngestAttempts = %d, want 5 to match partial index", maxLocalIngestAttempts)
+	}
+	if !strings.Contains(claimPendingLocalIngestAssetsSQL, "ma.local_ingest_attempts < 5") {
+		t.Fatalf("expected literal partial-index predicate in SQL:\n%s", claimPendingLocalIngestAssetsSQL)
+	}
+	if strings.Contains(claimPendingLocalIngestAssetsSQL, "$3") {
+		t.Fatalf("claimPendingLocalIngestAssetsSQL must not parameterize attempts threshold:\n%s", claimPendingLocalIngestAssetsSQL)
 	}
 }

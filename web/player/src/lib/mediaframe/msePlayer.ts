@@ -359,12 +359,20 @@ export class NativeMediaFramePlayer {
     this.dispatch({ type: 'START' });
   }
 
-  setNightMode(enabled: boolean): void {
+  isDirectPcmActive(): boolean {
+    return this.tracks.some((tp) => tp.pcmEngine !== null);
+  }
+
+  setNightMode(enabled: boolean): boolean {
     this.nightMode = Boolean(enabled);
-    if (this.isTerminal()) return;
+    if (this.isTerminal()) return true;
+    let ok = true;
     for (const tp of this.tracks) {
-      tp.pcmEngine?.setNightMode(this.nightMode);
+      if (tp.pcmEngine && !tp.pcmEngine.setNightMode(this.nightMode)) {
+        ok = false;
+      }
     }
+    return ok;
   }
 
   destroy(): void {
@@ -1209,11 +1217,8 @@ export class NativeMediaFramePlayer {
     if (this.isTerminal()) return;
     const nowSec = this.video.currentTime;
     for (const tp of this.tracks) {
-      if (tp.pcmEngine) {
-        tp.pcmEngine.onTimeUpdate(nowSec);
-      } else {
-        tp.queue?.onTimeUpdate(nowSec);
-      }
+      // PcmAudioEngine binds its own timeupdate listener; only notify MSE queues here.
+      tp.queue?.onTimeUpdate(nowSec);
     }
   };
 

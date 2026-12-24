@@ -45,9 +45,9 @@ services:
     command:
       - postgres
       - -c
-      - shared_buffers=${GOBY_POSTGRES_SHARED_BUFFERS:-64MB}
+      - shared_buffers=${GOBY_POSTGRES_SHARED_BUFFERS:-256MB}
       - -c
-      - work_mem=${GOBY_POSTGRES_WORK_MEM:-2MB}
+      - work_mem=${GOBY_POSTGRES_WORK_MEM:-8MB}
       - -c
       - maintenance_work_mem=${GOBY_POSTGRES_MAINTENANCE_WORK_MEM:-32MB}
       - -c
@@ -86,7 +86,7 @@ services:
     cpus: ${GOBY_CPU_LIMIT:-4.0}
     mem_limit: ${GOBY_MEMORY_LIMIT:-4g}
     memswap_limit: ${GOBY_MEMORY_LIMIT:-4g}
-    pids_limit: ${GOBY_PID_LIMIT:-256}
+    pids_limit: ${GOBY_PID_LIMIT:-512}
     depends_on:
       postgres:
         condition: service_healthy

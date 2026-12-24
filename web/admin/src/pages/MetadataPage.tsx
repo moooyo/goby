@@ -10,6 +10,7 @@ import type {
   SplitVersionResult,
 } from '../api/adminClient';
 import { useToast } from '../components/ToastStack';
+import '../styles/metadata.css';
 import { EditionPanel } from './metadata/EditionPanel';
 import { MetadataCodecPanel } from './metadata/MetadataCodecPanel';
 import { MetadataFieldsEditorPanel } from './metadata/MetadataFieldsEditorPanel';

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import {
   api,
+  safeResolveMediaUrl,
   type BrowseLibraryOptions,
   type ItemSummary,
   type LibraryView,
@@ -111,13 +112,7 @@ function resolutionLabel(minHeight: LibraryResolutionFilter): string {
 }
 
 function itemArtworkUrl(item: ItemSummary): string {
-  const raw = item.backdrop_url || item.poster_url;
-  if (!raw) return '';
-  try {
-    return api.resolveMediaUrl(raw);
-  } catch {
-    return '';
-  }
+  return safeResolveMediaUrl(api, item.backdrop_url || item.poster_url) ?? '';
 }
 
 function pulseCardArtwork(card: HTMLElement | null) {

@@ -288,7 +288,22 @@ func ConsumeMediaFrameArenaParts(
 	opts MediaFrameConsumeOptions,
 	emit func(segIndex int, part StreamPart, isFinal bool) error,
 ) (windowReached bool, err error) {
+	return consumeMediaFrameArenaParts(r, arena, nil, opts, emit)
+}
+
+// consumeMediaFrameArenaParts is the unified mediaframe.v1 consumer for both
+// static single-arena streams (ctrl == nil) and live in-place OpSeek streams
+// (ctrl != nil), discarding stale pre-seek epochs and resolving each epoch's
+// ArenaFile without duplicating framing or coalescing state machines.
+func consumeMediaFrameArenaParts(
+	r io.Reader,
+	staticArena *segcache.ArenaFile,
+	ctrl *helperLiveSeekController,
+	opts MediaFrameConsumeOptions,
+	emit func(segIndex int, part StreamPart, isFinal bool) error,
+) (windowReached bool, err error) {
 	fr := mediaframe.NewReader(r)
+	curEpoch := uint32(0)
 	completed := 0
 	openSeg := -1
 	lastFinalizedSeg := -1
@@ -336,9 +351,19 @@ func ConsumeMediaFrameArenaParts(
 		accHdr.Flags |= part.Header.Flags & (mediaframe.FlagVideo | mediaframe.FlagAudio | mediaframe.FlagDiscont)
 		return nil
 	}
+	windowDone := func() bool {
+		if ctrl != nil {
+			targetEpoch, maxSegs := ctrl.state()
+			if targetEpoch > curEpoch {
+				return false
+			}
+			return maxSegs > 0 && completed >= maxSegs
+		}
+		return opts.MaxSegments > 0 && completed >= opts.MaxSegments
+	}
 
 	for {
-		if opts.MaxSegments > 0 && completed >= opts.MaxSegments {
+		if windowDone() {
 			return true, nil
 		}
 		f, rerr := fr.ReadFrameMeta()
@@ -354,6 +379,24 @@ func ConsumeMediaFrameArenaParts(
 
 		hdr := f.Header
 		hdr.Flags &^= mediaframe.FlagArenaOffset
+
+		arena := staticArena
+		if ctrl != nil {
+			targetEpoch, _ := ctrl.state()
+			if hdr.StreamEpoch < targetEpoch {
+				// Stale pre-seek frame still draining from pipe before SeekReset.
+				continue
+			}
+			if hdr.StreamEpoch > curEpoch {
+				curEpoch = hdr.StreamEpoch
+				completed = 0
+				openSeg = -1
+				lastFinalizedSeg = -1
+				resetAccum()
+				ctrl.evictArenasBefore(curEpoch)
+			}
+			arena = ctrl.arenaForEpoch(hdr.StreamEpoch)
+		}
 
 		makePart := func() (StreamPart, error) {
 			if f.HasArena {
@@ -416,13 +459,13 @@ func ConsumeMediaFrameArenaParts(
 			}
 			if opts.Chunked {
 				if openSeg >= 0 && openSeg != segIdx && openSeg != lastFinalizedSeg {
-					if err := emit(openSeg, StreamPart{Header: mediaframe.Header{Type: mediaframe.TypeSegDone, SegIndex: uint32(openSeg)}}, true); err != nil {
+					if err := emit(openSeg, StreamPart{Header: mediaframe.Header{Type: mediaframe.TypeSegDone, StreamEpoch: hdr.StreamEpoch, SegIndex: uint32(openSeg)}}, true); err != nil {
 						return false, err
 					}
 					lastFinalizedSeg = openSeg
 					openSeg = -1
 					completed++
-					if opts.MaxSegments > 0 && completed >= opts.MaxSegments {
+					if windowDone() {
 						return true, nil
 					}
 				}
@@ -444,7 +487,7 @@ func ConsumeMediaFrameArenaParts(
 					}
 					lastFinalizedSeg = prevSeg
 					completed++
-					if opts.MaxSegments > 0 && completed >= opts.MaxSegments {
+					if windowDone() {
 						return true, nil
 					}
 				}
@@ -471,7 +514,7 @@ func ConsumeMediaFrameArenaParts(
 		case mediaframe.TypeEOS:
 			if opts.Chunked {
 				if openSeg >= 0 && openSeg != lastFinalizedSeg {
-					if err := emit(openSeg, StreamPart{Header: mediaframe.Header{Type: mediaframe.TypeSegDone, SegIndex: uint32(openSeg)}}, true); err != nil {
+					if err := emit(openSeg, StreamPart{Header: mediaframe.Header{Type: mediaframe.TypeSegDone, StreamEpoch: hdr.StreamEpoch, SegIndex: uint32(openSeg)}}, true); err != nil {
 						return false, err
 					}
 					lastFinalizedSeg = openSeg

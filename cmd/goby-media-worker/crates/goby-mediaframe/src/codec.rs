@@ -647,7 +647,9 @@ fn has_annexb_start_code(b: &[u8]) -> bool {
         || (b.len() >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1)
 }
 
-fn find_annexb_start_code(b: &[u8], start: usize) -> Option<(usize, usize)> {
+/// Finds the next Annex-B 3-byte (`0x000001`) or 4-byte (`0x00000001`) start
+/// code in `b` at or after `start`, returning `Some((offset, code_len))`.
+pub fn find_annexb_start_code(b: &[u8], start: usize) -> Option<(usize, usize)> {
     let n = b.len();
     let mut i = start;
     while i + 2 < n {
@@ -868,21 +870,23 @@ fn normalize_aac_sample_into(sample: &[u8], out: &mut Vec<u8>) {
 // Bitstream reader & emulation prevention removal
 // ---------------------------------------------------------------------------
 
-struct BitReader<'a> {
+/// MSB-first bitstream reader supporting H.264/HEVC Exp-Golomb (`ue`/`se`) and
+/// AV1 `uvlc` syntax elements over RBSP / OBU payloads.
+pub struct BitReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub fn new(data: &'a [u8]) -> Self {
         Self { data, bit_pos: 0 }
     }
 
-    fn read_bits(&mut self, n: usize) -> Option<u64> {
+    pub fn read_bits(&mut self, n: usize) -> Option<u64> {
         if n == 0 {
             return Some(0);
         }
-        if n > 64 || self.bit_pos + n > self.data.len() * 8 {
+        if n > 64 || self.bit_pos.checked_add(n)? > self.data.len().saturating_mul(8) {
             return None;
         }
         let mut out = 0u64;
@@ -895,16 +899,21 @@ impl<'a> BitReader<'a> {
         Some(out)
     }
 
-    fn skip_bits(&mut self, n: usize) -> Option<()> {
-        if self.bit_pos + n > self.data.len() * 8 {
+    pub fn skip_bits(&mut self, n: usize) -> Option<()> {
+        let next = self.bit_pos.checked_add(n)?;
+        if next > self.data.len().saturating_mul(8) {
             return None;
         }
-        self.bit_pos += n;
+        self.bit_pos = next;
         Some(())
     }
 
+    pub fn read_flag(&mut self) -> Option<bool> {
+        self.read_bits(1).map(|v| v != 0)
+    }
+
     /// Reads an unsigned Exp-Golomb coded value `ue(v)` (H.264 / H.265).
-    fn read_ue(&mut self) -> Option<u32> {
+    pub fn read_ue(&mut self) -> Option<u32> {
         let mut leading_zeros = 0usize;
         while self.read_bits(1)? == 0 {
             leading_zeros += 1;
@@ -916,11 +925,24 @@ impl<'a> BitReader<'a> {
             return Some(0);
         }
         let suffix = self.read_bits(leading_zeros)?;
-        Some(((1u64 << leading_zeros) - 1 + suffix) as u32)
+        let val = ((1u64 << leading_zeros) - 1).checked_add(suffix)?;
+        u32::try_from(val).ok()
+    }
+
+    /// Reads a signed Exp-Golomb coded value `se(v)` (H.264 / H.265).
+    pub fn read_se(&mut self) -> Option<i32> {
+        let ue = self.read_ue()?;
+        if (ue & 1) == 1 {
+            let mag = (u64::from(ue) + 1) >> 1;
+            i32::try_from(mag).ok()
+        } else {
+            let mag = u64::from(ue >> 1);
+            i32::try_from(mag).ok().and_then(i32::checked_neg)
+        }
     }
 
     /// Reads an AV1 unsigned variable-length code `uvlc()`.
-    fn read_uvlc(&mut self) -> Option<u32> {
+    pub fn read_uvlc(&mut self) -> Option<u32> {
         let mut leading_zeros = 0usize;
         loop {
             if self.read_bits(1)? != 0 {
@@ -936,7 +958,9 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn strip_emulation_prevention(data: &[u8]) -> Vec<u8> {
+/// Removes H.264 / HEVC `0x00 0x00 0x03` emulation prevention bytes from a NAL
+/// unit payload to recover the raw RBSP byte sequence.
+pub fn strip_emulation_prevention(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut i = 0usize;
     while i < data.len() {

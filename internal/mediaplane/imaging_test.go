@@ -685,6 +685,58 @@ func TestExternalImageResizerErrorFallsBackToPureGo(t *testing.T) {
 	}
 }
 
+func TestServeImageShortCircuits304BeforeDecodingOnCacheMiss(t *testing.T) {
+	blobStore := blob.NewMemoryStore()
+	posterBytes := makeTestPNG(t, 1200, 900, color.RGBA{R: 50, G: 120, B: 200, A: 255})
+	posterKey, _, err := blobStore.Put(context.Background(), bytes.NewReader(posterBytes))
+	if err != nil {
+		t.Fatalf("blobStore.Put: %v", err)
+	}
+
+	svc, err := NewService(Config{
+		Signer:      newTestSigner(t),
+		CustomBlobs: blobStore,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	var extCalls atomic.Int32
+	svc.SetExternalResizer(func(_ context.Context, _ []byte, _, _, _ int, _ string) ([]byte, string, error) {
+		extCalls.Add(1)
+		return nil, "", errors.New("should not run on 304")
+	})
+
+	qReq := QuantizeImageRequest(ImageRequest{BlobKey: posterKey, MaxWidth: 480, Quality: 85, Format: "webp"})
+	etag := `"img-` + deriveImageCacheHex(imgCacheKey{
+		blobKey:        qReq.BlobKey,
+		maxW:           qReq.MaxWidth,
+		maxH:           qReq.MaxHeight,
+		quality:        qReq.Quality,
+		outFormat:      "webp",
+		explicitFormat: true,
+	})[:24] + `"`
+
+	// Cold cache miss with matching If-None-Match must return 304 with ZERO decodes or external calls!
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/images/"+posterKey+"?w=480&q=85&fmt=webp", nil)
+	req.Header.Set("If-None-Match", etag)
+	rec := httptest.NewRecorder()
+	if err := svc.ServeImage(context.Background(), rec, req, ImageRequest{
+		BlobKey: posterKey, MaxWidth: 480, Quality: 85, Format: "webp",
+	}); err != nil {
+		t.Fatalf("ServeImage(304): %v", err)
+	}
+	if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+		t.Fatalf("status=%d bodyLen=%d, want 304 / 0", rec.Code, rec.Body.Len())
+	}
+	if rec.Header().Get("ETag") != etag {
+		t.Fatalf("ETag = %q, want %q", rec.Header().Get("ETag"), etag)
+	}
+	if extCalls.Load() != 0 || svc.imaging.decodeCount.Load() != 0 {
+		t.Fatalf("304 triggered decode/resize: extCalls=%d decodeCount=%d, want 0/0", extCalls.Load(), svc.imaging.decodeCount.Load())
+	}
+}
+
 func TestTextSubtitlesCachedInImageL2IsolatedFromVideoSegments(t *testing.T) {
 	ctx := context.Background()
 	blobStore := blob.NewMemoryStore()

@@ -118,17 +118,6 @@ pub(crate) fn read_driver_version_hint(vendor_id: &str, backend: &str) -> String
     String::new()
 }
 
-/// Returns true for AMD PCI device IDs with known Mesa radeonsi / RADV quirks.
-pub fn is_known_bad_amd_vaapi_quirk(vendor_id: &str, device_id: &str) -> bool {
-    if !vendor_id.eq_ignore_ascii_case("0x1002") {
-        return false;
-    }
-    matches!(
-        device_id.trim().to_ascii_lowercase().as_str(),
-        "0x150e" | "0x1586"
-    )
-}
-
 /// Computes a deterministic, filesystem-safe quirk-cache fingerprint using 64-bit FNV-1a.
 pub fn hw_probe_fingerprint(
     backend: &str,
@@ -801,17 +790,6 @@ pub fn warmup_gpu_caches(requested_backend: &str, requested_device: &str, cache_
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn amd_vaapi_quirk_guard_flags_known_gfx1150_and_allows_intel_and_other_amd() {
-        assert!(is_known_bad_amd_vaapi_quirk("0x1002", "0x150e"));
-        assert!(is_known_bad_amd_vaapi_quirk("0x1002", "0x1586"));
-        assert!(is_known_bad_amd_vaapi_quirk("0X1002", "0X150E"));
-        assert!(!is_known_bad_amd_vaapi_quirk("0x1002", "0x744c"));
-        assert!(!is_known_bad_amd_vaapi_quirk("0x8086", "0x56a0"));
-        assert!(!is_known_bad_amd_vaapi_quirk("0x8086", "0x150e"));
-        assert!(!is_known_bad_amd_vaapi_quirk("", ""));
-    }
 
     #[test]
     fn hw_probe_fingerprint_and_disk_cache_round_trip() {

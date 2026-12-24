@@ -106,8 +106,25 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 	if p == nil || p.blobs == nil || len(payload.EmbeddedStreamIndices) == 0 || payload.RelPath == "" || backend == nil {
 		return false, nil
 	}
-	embStore, ok := subStore.(EmbeddedSubtitleStore)
-	if !ok {
+	var persistEmbedded func(ctx context.Context, streamIndex int, blobKey, codec string) error
+	switch s := subStore.(type) {
+	case EmbeddedSubtitleStore:
+		persistEmbedded = func(ctx context.Context, streamIndex int, blobKey, codec string) error {
+			return s.SetEmbeddedSubtitleBlobAndCodec(ctx, payload.AssetID, payload.MediaRevision, streamIndex, blobKey, codec)
+		}
+	case interface {
+		SetEmbeddedSubtitleBlobAndCodec(context.Context, int64, int, string, string) error
+	}:
+		persistEmbedded = func(ctx context.Context, streamIndex int, blobKey, codec string) error {
+			return s.SetEmbeddedSubtitleBlobAndCodec(ctx, payload.AssetID, streamIndex, blobKey, codec)
+		}
+	case interface {
+		SetEmbeddedSubtitleBlob(context.Context, int64, int, string) error
+	}:
+		persistEmbedded = func(ctx context.Context, streamIndex int, blobKey, _ string) error {
+			return s.SetEmbeddedSubtitleBlob(ctx, payload.AssetID, streamIndex, blobKey)
+		}
+	default:
 		return false, nil
 	}
 
@@ -132,7 +149,6 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 		return false, nil
 	}
 	updated := false
-	codecUpdater, hasCodecUpdater := subStore.(EmbeddedSubtitleCodecUpdater)
 	for _, sub := range rustSubs {
 		if len(sub.Data) == 0 {
 			continue
@@ -153,11 +169,7 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 			return false, fmt.Errorf("jobs: store rust-extracted subtitle %s#%d: %w", payload.RelPath, sub.StreamIndex, putErr)
 		}
 		persistSubtitleSidecarManifest(ctx, p.blobs, key, storedCodec, sub.PGSManifestJSON, sub.ASSFontsJSON)
-		if hasCodecUpdater {
-			if err := codecUpdater.SetEmbeddedSubtitleBlobAndCodec(ctx, payload.AssetID, sub.StreamIndex, key, storedCodec); err != nil {
-				return false, err
-			}
-		} else if err := embStore.SetEmbeddedSubtitleBlob(ctx, payload.AssetID, sub.StreamIndex, key); err != nil {
+		if err := persistEmbedded(ctx, sub.StreamIndex, key, storedCodec); err != nil {
 			return false, err
 		}
 		updated = true

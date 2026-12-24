@@ -3,7 +3,16 @@ import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
 import { useQuery } from '@goby/shared/queryCache';
 import { ExternalPlayback, type ExternalPlaybackHandle } from '../../components/ExternalPlayback';
 import { Icon } from '../../components/Icons';
-import { api, type EntityCredit, type ItemDetail, type ItemSummary, type MediaAsset, type MediaStream, type MediaVersion } from '../../lib/api.ts';
+import {
+  api,
+  safeResolveMediaUrl,
+  type EntityCredit,
+  type ItemDetail,
+  type ItemSummary,
+  type MediaAsset,
+  type MediaStream,
+  type MediaVersion,
+} from '../../lib/api.ts';
 import { readArtworkAccent } from '../../lib/artworkAccent.ts';
 import { detailQualityCaps, detailTrackVersion, overviewPeople, type DetailPlaybackSelection } from '../../lib/detailPlaybackSelection.ts';
 import { availableExternalPlayers, readExternalPlayer, type ExternalPlayerId } from '../../lib/externalPlayback.ts';
@@ -166,8 +175,7 @@ function videoDescription(asset: MediaAsset | undefined): string {
 
 function EpisodeThumb({ episode }: { episode: ItemSummary }) {
   const [failedSrc, setFailedSrc] = useState('');
-  const url = episode.backdrop_url || episode.poster_url;
-  const src = url ? api.resolveMediaUrl(url) : '';
+  const src = safeResolveMediaUrl(api, episode.backdrop_url || episode.poster_url) ?? '';
   return src && src !== failedSrc ? (
     <img src={src} alt="" loading="lazy" onError={() => setFailedSrc(src)} />
   ) : null;
@@ -175,8 +183,7 @@ function EpisodeThumb({ episode }: { episode: ItemSummary }) {
 
 function SimilarPoster({ item }: { item: ItemSummary }) {
   const [failedSrc, setFailedSrc] = useState('');
-  const url = item.poster_url || item.backdrop_url;
-  const src = url ? api.resolveMediaUrl(url) : '';
+  const src = safeResolveMediaUrl(api, item.poster_url || item.backdrop_url) ?? '';
   const watched = item.user_state.watched;
   const pct = !watched && item.user_state.position_ms > 0 ? progressPercent(item) : 0;
   return (
@@ -596,15 +603,16 @@ export function DetailMobileView({
   }
 
   const showAdminTools = Boolean(isAdmin && canPlayItem && adminAsset);
+  const heroArtSrc = safeResolveMediaUrl(api, artworkUrl);
 
   return (
     <div className="detail-mobile" style={rootStyle}>
       <div className="dm-hero">
-        {artworkUrl && (
+        {artworkUrl && heroArtSrc && (
           <img
             key={artworkUrl}
             className={`dm-hero-art${artwork?.isPoster ? ' is-poster' : ''}`}
-            src={api.resolveMediaUrl(artworkUrl)}
+            src={heroArtSrc}
             alt=""
             onLoad={(event) => {
               const color = readArtworkAccent(event.currentTarget);
@@ -934,13 +942,14 @@ export function DetailMobileView({
             <div className="dm-scroll">
               {people.map((person) => {
                 const roleText = formatCharacterRole(person.character_name, person.role);
+                const personImgSrc = safeResolveMediaUrl(api, person.image_url);
                 return (
                   <article key={`${person.entity_id}-${person.sort_order}`} className="dm-person">
                     <div className="dm-person-avatar" aria-hidden="true">
                       <span>{Array.from(person.name)[0]}</span>
-                      {person.image_url && (
+                      {personImgSrc && (
                         <img
-                          src={api.resolveMediaUrl(person.image_url)}
+                          src={personImgSrc}
                           alt=""
                           loading="lazy"
                           onError={(event) => { event.currentTarget.hidden = true; }}

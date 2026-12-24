@@ -30,17 +30,11 @@ export interface WasmAudioPumpContext extends SegmentPumpContext {
   readonly directPcmSink?: WasmPcmAudioSink;
 }
 
-interface WasmLookaheadResult {
-  readonly resp: Response;
-  readonly rawBuf: Uint8Array | null;
-  readonly released: boolean;
-}
-
 interface WasmLookaheadSlot {
   readonly segIdx: number;
   readonly ac: AbortController;
   readonly detach: () => void;
-  readonly promise: Promise<WasmLookaheadResult>;
+  readonly promise: Promise<Response>;
 }
 
 export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<void> {
@@ -54,12 +48,9 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
     slot.ac.abort();
     slot.detach();
     void slot.promise
-      .then((res) => {
-        if (!res.released) {
-          ctx.store.abortResponse(res.resp);
-          return res.resp.body?.cancel().catch(() => undefined);
-        }
-        return undefined;
+      .then((resp) => {
+        ctx.store.abortResponse(resp);
+        return resp.body?.cancel().catch(() => undefined);
       })
       .catch(() => undefined);
   };
@@ -78,6 +69,9 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
     }
   };
 
+  // Keep 1-slot lookahead as an in-flight Response (pre-fetching HTTP headers/TTFB
+  // without draining the body) so segments 1..N and the final segment keep the
+  // incremental streaming decode/flush path active.
   const scheduleLookahead = (
     nextIdx: number,
     isFailed: () => boolean,
@@ -92,43 +86,19 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
       ctx.signal,
     );
     const fetchUrl = nextUrl;
-    const lookaheadPromise: Promise<WasmLookaheadResult> = (async () => {
+    const lookaheadPromise: Promise<Response> = (async () => {
       await ctx.waitForBufferBudget(lookaheadAc.signal);
       if (isFailed() || !ctx.isActive() || lookaheadAc.signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
-      let nextResp: Response | null = null;
-      let nextReleased = false;
-      try {
-        nextResp = await ctx.store.fetchSegment(fetchUrl, lookaheadAc.signal);
-        if (isFailed() || !ctx.isActive() || lookaheadAc.signal.aborted) {
-          lookaheadAc.abort();
-          ctx.store.abortResponse(nextResp);
-          nextReleased = true;
-          void nextResp.body?.cancel().catch(() => undefined);
-          throw new DOMException('Aborted', 'AbortError');
-        }
-        if (!nextResp.ok) {
-          const r = nextResp;
-          nextResp = null;
-          return { resp: r, rawBuf: null, released: false };
-        }
-        const nextLocal = ctx.store.fromBrowserCache(nextResp);
-        const nextBuf = await readResponseBytesAbortable(
-          nextResp,
-          lookaheadAc.signal,
-          nextLocal ? undefined : ctx.onBytes,
-        );
-        ctx.store.releaseResponse(nextResp);
-        nextReleased = true;
-        return { resp: nextResp, rawBuf: nextBuf, released: true };
-      } finally {
-        if (nextResp && !nextReleased) {
-          lookaheadAc.abort();
-          ctx.store.abortResponse(nextResp);
-          void nextResp.body?.cancel().catch(() => undefined);
-        }
+      const nextResp = await ctx.store.fetchSegment(fetchUrl, lookaheadAc.signal);
+      if (isFailed() || !ctx.isActive() || lookaheadAc.signal.aborted) {
+        lookaheadAc.abort();
+        ctx.store.abortResponse(nextResp);
+        void nextResp.body?.cancel().catch(() => undefined);
+        throw new DOMException('Aborted', 'AbortError');
       }
+      return nextResp;
     })();
     lookaheadPromise.catch(() => undefined);
     wasmLookahead = {
@@ -168,14 +138,10 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
 
       try {
         let resp: Response;
-        let preReadRawBuf: Uint8Array | null = null;
 
         if (claimedLookahead) {
-          const lookaheadRes = await claimedLookahead.promise;
-          resp = lookaheadRes.resp;
+          resp = await claimedLookahead.promise;
           activeResp = resp;
-          respReleased = lookaheadRes.released;
-          preReadRawBuf = lookaheadRes.rawBuf;
         } else {
           let url: string;
           try {
@@ -229,9 +195,7 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
           !wasmLookahead;
 
         const pcmSink = ctx.directPcmSink;
-        const useStreaming = Boolean(
-          !pcmSink && !preReadRawBuf && resp.body && ctx.streamWasmAudio?.(),
-        );
+        const useStreaming = Boolean(!pcmSink && resp.body && ctx.streamWasmAudio?.());
 
         if (pcmSink) {
           const decoder = ctx.getWasmAudioDecoder();
@@ -240,40 +204,49 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
             Math.min(ctx.track.channels ?? 2, pcmSink.maxChannels),
           );
           const useStreamingPcm = Boolean(
-            !preReadRawBuf &&
-              resp.body &&
+            resp.body &&
               decoder.streamingPcmSupported &&
               typeof decoder.decodePcmStream === 'function',
           );
 
           if (useStreamingPcm) {
+            let streamFailed = false;
+            const streamPromise = decoder.decodePcmStream!(resp.body!, {
+              codec: ctx.track.codec,
+              maxChannels: targetChannels,
+              targetSampleRate: pcmSink.sampleRate,
+              reset: wasmFirstInEpoch,
+              flushEof: isLastSeg,
+              signal: segAc.signal,
+              onBytes: countBytes,
+              onPcmChunk: (chunk) => {
+                if (!ctx.isActive() || ctx.signal.aborted) return;
+                if (!ctx.isInitSent()) {
+                  ctx.markInitSent();
+                }
+                if (chunk.frames > 0 && chunk.channels.length > 0) {
+                  const ptsSec = chunk.firstPtsMs / 1000 + (pcmSink.timestampOffsetSec ?? 0);
+                  pcmSink.appendPcmSegment({
+                    channels: chunk.channels,
+                    frames: chunk.frames,
+                    sampleRate: chunk.sampleRate || pcmSink.sampleRate,
+                    ptsSec,
+                  });
+                  state.hasReceivedAnySegment = true;
+                }
+              },
+            });
+            streamPromise.catch(() => {
+              streamFailed = true;
+            });
+
+            if (canLookahead) {
+              scheduleLookahead(nextIdx, () => streamFailed);
+            }
+
             let streamResult: { readonly totalBytes: number; readonly emittedChunks: number };
             try {
-              streamResult = await decoder.decodePcmStream!(resp.body!, {
-                codec: ctx.track.codec,
-                maxChannels: targetChannels,
-                targetSampleRate: pcmSink.sampleRate,
-                reset: wasmFirstInEpoch,
-                flushEof: isLastSeg,
-                signal: segAc.signal,
-                onBytes: countBytes,
-                onPcmChunk: (chunk) => {
-                  if (!ctx.isActive() || ctx.signal.aborted) return;
-                  if (!ctx.isInitSent()) {
-                    ctx.markInitSent();
-                  }
-                  if (chunk.frames > 0 && chunk.channels.length > 0) {
-                    const ptsSec = chunk.firstPtsMs / 1000 + (pcmSink.timestampOffsetSec ?? 0);
-                    pcmSink.appendPcmSegment({
-                      channels: chunk.channels,
-                      frames: chunk.frames,
-                      sampleRate: chunk.sampleRate || pcmSink.sampleRate,
-                      ptsSec,
-                    });
-                    state.hasReceivedAnySegment = true;
-                  }
-                },
-              });
+              streamResult = await streamPromise;
             } catch (werr) {
               cancelLookahead();
               if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
@@ -301,13 +274,8 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
               });
               return 'stop';
             }
-            if (canLookahead) {
-              scheduleLookahead(nextIdx, () => false);
-            }
           } else {
-            const rawBuf =
-              preReadRawBuf ??
-              (await readResponseBytesAbortable(resp, segAc.signal, countBytes));
+            const rawBuf = await readResponseBytesAbortable(resp, segAc.signal, countBytes);
             if (!respReleased) {
               ctx.store.releaseResponse(resp);
               respReleased = true;
@@ -383,21 +351,31 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
           if (typeof decoder.transcodeStream !== 'function') {
             throw new Error('WASM audio decoder does not implement transcodeStream');
           }
+          let streamFailed = false;
+          const streamPromise = decoder.transcodeStream(resp.body!, {
+            sequenceNumber: resolvedIdx + 1,
+            targetChannels: ctx.track.channels ?? 2,
+            reset: wasmFirstInEpoch,
+            flushEof: isLastSeg,
+            needInit: !ctx.isInitSent(),
+            signal: segAc.signal,
+            onBytes: countBytes,
+            onFragment: (frag) => {
+              if (!ctx.isActive() || ctx.signal.aborted) return;
+              appendFragment(state, frag);
+            },
+          });
+          streamPromise.catch(() => {
+            streamFailed = true;
+          });
+
+          if (canLookahead) {
+            scheduleLookahead(nextIdx, () => streamFailed);
+          }
+
           let streamResult: { readonly totalBytes: number; readonly emittedFragments: number };
           try {
-            streamResult = await decoder.transcodeStream(resp.body!, {
-              sequenceNumber: resolvedIdx + 1,
-              targetChannels: ctx.track.channels ?? 2,
-              reset: wasmFirstInEpoch,
-              flushEof: isLastSeg,
-              needInit: !ctx.isInitSent(),
-              signal: segAc.signal,
-              onBytes: countBytes,
-              onFragment: (frag) => {
-                if (!ctx.isActive() || ctx.signal.aborted) return;
-                appendFragment(state, frag);
-              },
-            });
+            streamResult = await streamPromise;
           } catch (werr) {
             cancelLookahead();
             if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
@@ -422,13 +400,8 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
             });
             return 'stop';
           }
-          if (canLookahead) {
-            scheduleLookahead(nextIdx, () => false);
-          }
         } else {
-          const rawBuf =
-            preReadRawBuf ??
-            (await readResponseBytesAbortable(resp, segAc.signal, countBytes));
+          const rawBuf = await readResponseBytesAbortable(resp, segAc.signal, countBytes);
           if (!respReleased) {
             ctx.store.releaseResponse(resp);
             respReleased = true;
@@ -494,6 +467,7 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
         if (!respReleased) segAc.abort();
         if (activeResp && !respReleased) {
           ctx.store.abortResponse(activeResp);
+          void activeResp.body?.cancel().catch(() => undefined);
         }
       }
     },

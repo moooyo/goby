@@ -145,6 +145,10 @@ type Service struct {
 	cachedLibsLoaded bool
 	libsEpoch        uint64
 
+	genresMu    sync.RWMutex
+	libGenres   map[int64][]string
+	genresEpoch uint64
+
 	detailFlight      *singleflight.Group[detailFlightKey, *ItemDetail]
 	batchDetailFlight *singleflight.Group[string, map[int64]*ItemDetail]
 }
@@ -299,9 +303,11 @@ func (s *Service) InvalidateDetail(itemID int64) {
 		libID, _ = s.detailCache.InvalidateItem(itemID)
 	}
 	if libID > 0 {
+		s.invalidateLibraryGenres(libID)
 		s.bumpLibraryCatalogGen(libID)
 		return
 	}
+	s.invalidateAllGenres()
 	s.bumpGlobalCatalogGen()
 }
 
@@ -313,6 +319,7 @@ func (s *Service) InvalidateLibraryDetails(libraryID int64) {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
+	s.invalidateLibraryGenres(libraryID)
 	s.bumpLibraryCatalogGen(libraryID)
 }
 
@@ -422,8 +429,33 @@ func (s *Service) invalidateNavigation() {
 	s.libsMu.Unlock()
 }
 
+func (s *Service) invalidateAllGenres() {
+	if s == nil {
+		return
+	}
+	s.genresMu.Lock()
+	s.genresEpoch++
+	clear(s.libGenres)
+	s.genresMu.Unlock()
+}
+
+func (s *Service) invalidateLibraryGenres(libraryID int64) {
+	if s == nil {
+		return
+	}
+	if libraryID <= 0 {
+		s.invalidateAllGenres()
+		return
+	}
+	s.genresMu.Lock()
+	s.genresEpoch++
+	delete(s.libGenres, libraryID)
+	s.genresMu.Unlock()
+}
+
 func (s *Service) RefreshAll(ctx context.Context) error {
 	s.invalidateNavigation()
+	s.invalidateAllGenres()
 	if s.detailCache != nil {
 		s.detailCache.InvalidateAll()
 	}
@@ -460,6 +492,7 @@ func (s *Service) RemoveLibrary(libraryID int64) {
 		s.cachedLibs = filtered
 	}
 	s.libsMu.Unlock()
+	s.invalidateLibraryGenres(libraryID)
 	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
@@ -474,6 +507,7 @@ func (s *Service) RefreshItems(ctx context.Context, libraryID int64, groups ...[
 			s.detailCache.invalidateItems(ids)
 		}
 	}
+	s.invalidateLibraryGenres(libraryID)
 	s.bumpLibraryCatalogGen(libraryID)
 	return nil
 }

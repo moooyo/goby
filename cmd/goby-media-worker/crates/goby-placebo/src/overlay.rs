@@ -112,6 +112,13 @@ impl GpuBitmapOverlayCache {
         self.canvas_dsts.clear();
     }
 
+    /// Clears active cue metadata and destroys the backing GPU `pl_tex` atlas.
+    /// Must be invoked before `pl_vulkan_destroy` on GPU context teardown.
+    pub fn destroy_gpu_resources(&mut self) {
+        self.clear();
+        self.atlas.destroy();
+    }
+
     pub fn upload_count(&self) -> u64 {
         self.upload_count
     }
@@ -336,6 +343,13 @@ impl GpuMonoOverlayCache {
     pub fn clear(&mut self) {
         self.active = false;
         self.parts.clear();
+    }
+
+    /// Clears active glyph metadata and destroys the backing GPU `pl_tex` atlas.
+    /// Must be invoked before `pl_vulkan_destroy` on GPU context teardown.
+    pub fn destroy_gpu_resources(&mut self) {
+        self.clear();
+        self.atlas.destroy();
     }
 
     /// Uploads a fresh set of R8 monochrome rectangles into the GPU atlas.

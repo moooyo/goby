@@ -3,13 +3,15 @@ import type { PlaybackMarker, PlaybackSubtitleTrack } from '../../lib/api.ts';
 import type { SubtitleStyle } from '../../lib/preferences.ts';
 import type { QualityOption } from '../../lib/quality.ts';
 import type { VideoFitMode } from '../../lib/videoFit.ts';
-import type { HudFeedback, PanelAnchor, PlayerLayoutMode, PlayerPanelId } from './types.ts';
+import type { PanelAnchor, PlayerLayoutMode, PlayerPanelId } from './types.ts';
+import type { HudFeedbackStore } from './usePlayerChrome.ts';
 import type { AutoSkipUndoState } from './useUpNextAndMarkers.ts';
 
 export interface PlayerUIContextValue {
   // Element / imperative refs
   readonly videoRef: RefObject<HTMLVideoElement | null>;
   readonly resetScrubRef: RefObject<() => void>;
+  readonly hudFeedbackStore: HudFeedbackStore;
 
   // Stable chrome & transport state
   readonly itemId: number;
@@ -93,17 +95,15 @@ export interface PlayerUIContextValue {
 }
 
 /**
- * High-churn transient HUD state isolated from PlayerUIContext so 1-second Up Next
- * ticks, HUD flashes, chapter transitions, and idle chrome hides do not re-render
- * stable control bar and modal consumers.
+ * Transient HUD state isolated from PlayerUIContext so chapter transitions,
+ * marker windows, and idle chrome hides do not re-render stable control bar
+ * and modal consumers. 1Hz Up Next countdown ticks and HUD flashes live in
+ * their own isolated leaf components/stores so PlayerPageBody never re-renders.
  */
 export interface PlayerHudContextValue {
   readonly isChromeHidden: boolean;
   readonly activeChapter: PlaybackMarker | null;
-  readonly hudFeedback: HudFeedback | null;
   readonly activeMarker: PlaybackMarker | undefined;
-  readonly upNextCountdown: number;
-  readonly upNextProgressPct: number;
 }
 
 const PlayerUIContext = createContext<PlayerUIContextValue | null>(null);

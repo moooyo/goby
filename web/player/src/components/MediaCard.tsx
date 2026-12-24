@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { api, type ItemKind, type ItemSummary } from '../lib/api.ts';
+import { api, safeResolveMediaUrl, type ItemKind, type ItemSummary } from '../lib/api.ts';
 import { readArtworkAccent } from '../lib/artworkAccent.ts';
 import {
   formatDurationMs,
@@ -55,7 +55,7 @@ export function MediaCard({
     variant === 'landscape'
       ? item.backdrop_url || item.poster_url
       : item.poster_url || item.backdrop_url;
-  const rawImageSrc = signedUrl ? api.resolveMediaUrl(signedUrl) : '';
+  const rawImageSrc = safeResolveMediaUrl(api, signedUrl) ?? '';
   const imageSrc = rawImageSrc && failedSrc !== rawImageSrc ? rawImageSrc : '';
   const cardAccent = imageSrc && accent?.src === imageSrc ? accent.color : undefined;
 

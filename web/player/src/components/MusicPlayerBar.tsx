@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type ItemSummary, type PlaybackSessionResponse } from '../lib/api.ts';
+import { memo, useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import {
+  api,
+  safeResolveMediaUrl,
+  type ItemSummary,
+  type PlaybackSessionResponse,
+} from '../lib/api.ts';
 import { buildClientCapability } from '../lib/capabilities.ts';
 import { formatTimestampMs, msToSeconds, secondsToMs } from '../lib/format.ts';
 import {
@@ -12,6 +17,57 @@ import {
 } from '../lib/audioQueue.ts';
 import { Icon } from './Icons';
 import { loadLocalPlaybackPrefs, saveLocalPlaybackPrefs } from '../lib/preferences.ts';
+import '../styles/music-bar.css';
+
+interface MusicProgressScrubberProps {
+  audioRef: RefObject<HTMLAudioElement | null>;
+  totalMs: number;
+  resetKey: string;
+  onSeekMs: (nextMs: number) => void;
+  registerPositionUpdater: (fn: ((ms: number) => void) | null) => void;
+}
+
+const MusicProgressScrubber = memo(function MusicProgressScrubber({
+  audioRef,
+  totalMs,
+  resetKey,
+  onSeekMs,
+  registerPositionUpdater,
+}: MusicProgressScrubberProps) {
+  const [positionMs, setPositionMs] = useState(0);
+
+  useEffect(() => {
+    setPositionMs(0);
+  }, [resetKey]);
+
+  useEffect(() => {
+    registerPositionUpdater(setPositionMs);
+    return () => registerPositionUpdater(null);
+  }, [registerPositionUpdater]);
+
+  return (
+    <div className="music-bar__scrubber">
+      <span>{formatTimestampMs(positionMs)}</span>
+      <input
+        type="range"
+        aria-label="播放进度"
+        min={0}
+        max={totalMs}
+        step={500}
+        value={Math.min(positionMs, totalMs)}
+        onChange={(e) => {
+          const nextMs = Number(e.target.value);
+          setPositionMs(nextMs);
+          onSeekMs(nextMs);
+          if (audioRef.current) {
+            audioRef.current.currentTime = msToSeconds(nextMs);
+          }
+        }}
+      />
+      <span>{formatTimestampMs(totalMs)}</span>
+    </div>
+  );
+});
 
 interface MusicPlayerBarProps {
   queue: AudioQueueState;
@@ -43,10 +99,16 @@ export function MusicPlayerBar({
   const onChange = useRef(onStateChanged);
   onChange.current = onStateChanged;
   const latestPosMsRef = useRef<number>(0);
+  const updateScrubberPosRef = useRef<((ms: number) => void) | null>(null);
+  const registerPositionUpdater = useCallback((fn: ((ms: number) => void) | null) => {
+    updateScrubberPosRef.current = fn;
+  }, []);
+  const handleScrubSeek = useCallback((nextMs: number) => {
+    latestPosMsRef.current = nextMs;
+  }, []);
 
   const [session, setSession] = useState<PlaybackSessionResponse | null>(null);
   const [paused, setPaused] = useState(true);
-  const [positionMs, setPositionMs] = useState(0);
   const [durationMs, setDurationMs] = useState(0);
   const [volume, setVolume] = useState(() => loadLocalPlaybackPrefs().volume);
   const [muted, setMuted] = useState(() => loadLocalPlaybackPrefs().muted);
@@ -112,7 +174,7 @@ export function MusicPlayerBar({
     if (!track) {
       reportCurrentStop();
       setSession(null);
-      setPositionMs(0);
+      updateScrubberPosRef.current?.(0);
       setDurationMs(0);
       setPaused(true);
       return;
@@ -121,7 +183,7 @@ export function MusicPlayerBar({
     const controller = new AbortController();
     reportCurrentStop();
     setSession(null);
-    setPositionMs(0);
+    updateScrubberPosRef.current?.(0);
     setDurationMs(track.duration_ms ?? 0);
     latestPosMsRef.current = 0;
 
@@ -206,8 +268,9 @@ export function MusicPlayerBar({
   // Stop reporting cleanly on unmount.
   useEffect(() => () => reportCurrentStop(), [reportCurrentStop]);
 
-  const posterUrl = track?.poster_url ? api.resolveMediaUrl(track.poster_url) : '';
+  const posterUrl = safeResolveMediaUrl(api, track?.poster_url) ?? '';
   const totalMs = Math.max(durationMs, session?.duration_ms ?? 0, 1);
+  const scrubberResetKey = `${track?.id ?? 0}:${queue.currentIndex}:${replay}`;
 
   const togglePlay = () => {
     const el = audioRef.current;
@@ -228,8 +291,8 @@ export function MusicPlayerBar({
     const el = audioRef.current;
     if (el && el.currentTime > 3) {
       el.currentTime = 0;
-      setPositionMs(0);
       latestPosMsRef.current = 0;
+      updateScrubberPosRef.current?.(0);
       return;
     }
     onChangeQueue((q) => previousQueue(q));
@@ -259,7 +322,7 @@ export function MusicPlayerBar({
         onTimeUpdate={(e) => {
           const ms = secondsToMs(e.currentTarget.currentTime);
           latestPosMsRef.current = ms;
-          setPositionMs(ms);
+          updateScrubberPosRef.current?.(ms);
         }}
         onLoadedMetadata={(e) => {
           const d = secondsToMs(e.currentTarget.duration);
@@ -403,26 +466,13 @@ export function MusicPlayerBar({
             </button>
           </div>
 
-          <div className="music-bar__scrubber">
-            <span>{formatTimestampMs(positionMs)}</span>
-            <input
-              type="range"
-              aria-label="播放进度"
-              min={0}
-              max={totalMs}
-              step={500}
-              value={Math.min(positionMs, totalMs)}
-              onChange={(e) => {
-                const nextMs = Number(e.target.value);
-                setPositionMs(nextMs);
-                latestPosMsRef.current = nextMs;
-                if (audioRef.current) {
-                  audioRef.current.currentTime = msToSeconds(nextMs);
-                }
-              }}
-            />
-            <span>{formatTimestampMs(totalMs)}</span>
-          </div>
+          <MusicProgressScrubber
+            audioRef={audioRef}
+            totalMs={totalMs}
+            resetKey={scrubberResetKey}
+            onSeekMs={handleScrubSeek}
+            registerPositionUpdater={registerPositionUpdater}
+          />
         </div>
 
         <div className="music-bar__right">

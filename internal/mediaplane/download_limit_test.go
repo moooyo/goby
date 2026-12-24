@@ -315,13 +315,11 @@ func TestBandwidthLimiterIdleEvictionAndMaxCap(t *testing.T) {
 	now = now.Add(2 * time.Minute)
 	_ = bl.bucketFor(4, 10<<20)
 
-	bl.mu.Lock()
-	_, has1 := bl.buckets[1]
-	_, has2 := bl.buckets[2]
-	_, has3 := bl.buckets[3]
-	_, has4 := bl.buckets[4]
-	count := len(bl.buckets)
-	bl.mu.Unlock()
+	_, has1 := bl.buckets.Peek(1, 0)
+	_, has2 := bl.buckets.Peek(2, 0)
+	_, has3 := bl.buckets.Peek(3, 0)
+	_, has4 := bl.buckets.Peek(4, 0)
+	count := bl.buckets.Len()
 	if !has1 || has2 || has3 || !has4 || count != 2 {
 		t.Fatalf("after idle eviction: has1=%v has2=%v has3=%v has4=%v count=%d, want (true,false,false,true,2)", has1, has2, has3, has4, count)
 	}
@@ -330,12 +328,30 @@ func TestBandwidthLimiterIdleEvictionAndMaxCap(t *testing.T) {
 	for uid := int64(100); uid < 120; uid++ {
 		now = now.Add(time.Second)
 		_ = bl.bucketFor(uid, 10<<20)
-		bl.mu.Lock()
-		n := len(bl.buckets)
-		bl.mu.Unlock()
-		if n > bl.maxBuckets {
+		if n := bl.buckets.Len(); n > bl.maxBuckets {
 			t.Fatalf("bucket count %d exceeded maxBuckets %d at uid=%d", n, bl.maxBuckets, uid)
 		}
+	}
+
+	// Verify sharded default bandwidthLimiter stays race-free and bounded under high concurrent user fan-out.
+	var sharded bandwidthLimiter
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(base int64) {
+			defer wg.Done()
+			for i := range int64(200) {
+				b := sharded.bucketFor(base*1000+i, 10<<20)
+				if b == nil {
+					t.Errorf("bucketFor returned nil")
+					return
+				}
+			}
+		}(int64(g + 1))
+	}
+	wg.Wait()
+	if sharded.buckets.Cap() != defaultMaxBandwidthBuckets {
+		t.Fatalf("default sharded bandwidthLimiter cap = %d, want %d", sharded.buckets.Cap(), defaultMaxBandwidthBuckets)
 	}
 }
 

@@ -226,17 +226,7 @@ func (s *Service) ListUsersPage(ctx context.Context, filter ListUsersFilter) (Us
 	return paginateUsersSlice(all, norm, lowerQuery, cur, hasCur), nil
 }
 
-// ListUsersPage queries one bounded page of users and loads library grants only
-// for the returned page's user IDs.
-func (r *PGRepository) ListUsersPage(ctx context.Context, filter ListUsersFilter) (UserPage, error) {
-	if r == nil || r.pool == nil {
-		return UserPage{}, errors.New("identity: nil pg pool")
-	}
-	norm, lowerQuery, cur, hasCur, err := normalizeListUsersFilter(filter)
-	if err != nil {
-		return UserPage{}, err
-	}
-
+func buildListUsersPageQuery(norm ListUsersFilter, lowerQuery string, cur userPageCursor, hasCur bool) (string, []any) {
 	var (
 		conds []string
 		args  []any
@@ -264,12 +254,24 @@ func (r *PGRepository) ListUsersPage(ctx context.Context, filter ListUsersFilter
 	}
 
 	if norm.Role != "" {
-		rolePlaceholder := addArg(string(norm.Role))
-		conds = append(conds, fmt.Sprintf(`role = %s`, rolePlaceholder))
+		switch norm.Role {
+		case RoleAdmin:
+			// Literal predicate allows PostgreSQL generic plans to use users_admin_id_idx.
+			conds = append(conds, `role = 'admin'`)
+		case RoleUser:
+			conds = append(conds, `role = 'user'`)
+		default:
+			rolePlaceholder := addArg(string(norm.Role))
+			conds = append(conds, fmt.Sprintf(`role = %s`, rolePlaceholder))
+		}
 	}
 	if norm.Disabled != nil {
-		disabledPlaceholder := addArg(*norm.Disabled)
-		conds = append(conds, fmt.Sprintf(`disabled = %s`, disabledPlaceholder))
+		if *norm.Disabled {
+			// Literal predicate allows PostgreSQL generic plans to use users_disabled_id_idx.
+			conds = append(conds, `disabled = TRUE`)
+		} else {
+			conds = append(conds, `disabled = FALSE`)
+		}
 	}
 
 	limitPlaceholder := addArg(norm.Limit + 1)
@@ -292,8 +294,22 @@ func (r *PGRepository) ListUsersPage(ctx context.Context, filter ListUsersFilter
 	}
 	sb.WriteString("\nLIMIT ")
 	sb.WriteString(limitPlaceholder)
+	return sb.String(), args
+}
 
-	rows, err := r.pool.Query(ctx, sb.String(), args...)
+// ListUsersPage queries one bounded page of users and loads library grants only
+// for the returned page's user IDs.
+func (r *PGRepository) ListUsersPage(ctx context.Context, filter ListUsersFilter) (UserPage, error) {
+	if r == nil || r.pool == nil {
+		return UserPage{}, errors.New("identity: nil pg pool")
+	}
+	norm, lowerQuery, cur, hasCur, err := normalizeListUsersFilter(filter)
+	if err != nil {
+		return UserPage{}, err
+	}
+
+	query, args := buildListUsersPageQuery(norm, lowerQuery, cur, hasCur)
+	rows, err := r.pool.Query(ctx, query, args...)
 	if err != nil {
 		return UserPage{}, mapPGError(err)
 	}

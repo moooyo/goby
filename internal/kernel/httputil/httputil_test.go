@@ -1,6 +1,7 @@
 package httputil
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
@@ -101,5 +102,49 @@ func TestWriteJSONDefaultCacheControl(t *testing.T) {
 	WriteJSON(recCustom, http.StatusOK, map[string]bool{"ok": true})
 	if got := recCustom.Header().Get("Cache-Control"); got != "public, max-age=60" {
 		t.Fatalf("custom Cache-Control = %q, want %q", got, "public, max-age=60")
+	}
+}
+
+func TestDecodeJSONBodyLargePayloadAndWhitespace(t *testing.T) {
+	type subPayload struct {
+		Content string `json:"content"`
+	}
+	// Verify whitespace-only UTF-8 body is recognized without string copy.
+	var dst subPayload
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(" \t\r\n  "))
+	req.Header.Set("Content-Type", "application/json")
+	if err := DecodeJSONBody(rec, req, &dst, MaxJSONBodyBytes, true); err != nil {
+		t.Fatalf("whitespace allowEmpty=true err=%v", err)
+	}
+
+	// Verify multi-MiB body decodes cleanly under custom maxBytes.
+	large := strings.Repeat("subtitle line\n", 16000)
+	body := []byte(`{"content":"` + strings.ReplaceAll(large, "\n", `\n`) + `"}`)
+	reqLarge := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+	reqLarge.Header.Set("Content-Type", "application/json")
+	recLarge := httptest.NewRecorder()
+	if err := DecodeJSONBody(recLarge, reqLarge, &dst, 16<<20, false); err != nil {
+		t.Fatalf("large DecodeJSONBody err=%v", err)
+	}
+	if dst.Content != large {
+		t.Fatalf("decoded length=%d, want %d", len(dst.Content), len(large))
+	}
+}
+
+func BenchmarkDecodeJSONBodyLarge(b *testing.B) {
+	type subPayload struct {
+		Content string `json:"content"`
+	}
+	body := []byte(`{"content":"` + strings.Repeat("a", 256<<10) + `"}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		var dst subPayload
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if err := DecodeJSONBody(httptest.NewRecorder(), req, &dst, 1<<20, false); err != nil {
+			b.Fatalf("DecodeJSONBody: %v", err)
+		}
 	}
 }

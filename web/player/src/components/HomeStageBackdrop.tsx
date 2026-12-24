@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import { api, type ItemSummary } from '../lib/api.ts';
+import { api, safeResolveMediaUrl, type ItemSummary } from '../lib/api.ts';
 import { readArtworkAccent } from '../lib/artworkAccent.ts';
 import { backgroundSource } from '../lib/stagePreferences.ts';
 import { StageMediaPreview } from './StageMediaPreview';
@@ -20,7 +20,7 @@ export function HomeStageBackdrop({ item, mode = 'featured', onAccent }: {
   const preferPoster = backgroundSource.useValue() === 'poster';
   const signedUrl = preferPoster ? poster ?? backdrop : backdrop ?? poster;
   const usingPoster = Boolean(poster && signedUrl === poster);
-  const source = signedUrl ? api.resolveMediaUrl(signedUrl) : '';
+  const source = safeResolveMediaUrl(api, signedUrl) ?? '';
   const accentCallback = useRef(onAccent);
   accentCallback.current = onAccent;
 

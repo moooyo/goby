@@ -757,6 +757,9 @@ handleCancel:
 			consumeRes = <-consumeDone
 			consumeResReceived = true
 		}
+		if lease.stateful {
+			h.activeJobSeq.Store(0)
+		}
 
 		cancelTimer := time.NewTimer(p.cfg.CancelTimeout)
 		defer cancelTimer.Stop()
@@ -862,6 +865,9 @@ handleCancel:
 	}
 
 handleIPCError:
+	if lease.stateful {
+		h.activeJobSeq.Store(0)
+	}
 	stopIO()
 	if !consumeResReceived {
 		consumeRes = <-consumeDone

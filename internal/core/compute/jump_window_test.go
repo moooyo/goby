@@ -609,7 +609,7 @@ func TestConsumeSeekableMediaFrameParts_MultiEpochArenaSwapAndStaleDrop(t *testi
 	writeInlineFrame(mediaframe.Header{Type: mediaframe.TypeEOS, StreamEpoch: 1, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
 
 	var got []string
-	_, err = consumeSeekableMediaFrameParts(&wire, ctrl, MediaFrameConsumeOptions{Chunked: true, MaxSegments: 2}, func(segIdx int, part StreamPart, isFinal bool) error {
+	_, err = consumeMediaFrameArenaParts(&wire, nil, ctrl, MediaFrameConsumeOptions{Chunked: true, MaxSegments: 2}, func(segIdx int, part StreamPart, isFinal bool) error {
 		b, berr := part.Bytes()
 		if berr != nil {
 			return berr
@@ -699,7 +699,7 @@ func TestHelperLiveSeekControllerEvictsSupersededArenasOnEpochAdvance(t *testing
 	writeArenaFrame(mediaframe.Header{Type: mediaframe.TypePart, StreamEpoch: 3, SegIndex: 3, Flags: mediaframe.FlagFinalPart, PayloadLen: 7}, 0)
 	writeEOS(3)
 
-	_, err := consumeSeekableMediaFrameParts(&wire, ctrl, MediaFrameConsumeOptions{Chunked: true, MaxSegments: 2}, func(segIdx int, part StreamPart, isFinal bool) error {
+	_, err := consumeMediaFrameArenaParts(&wire, nil, ctrl, MediaFrameConsumeOptions{Chunked: true, MaxSegments: 2}, func(segIdx int, part StreamPart, isFinal bool) error {
 		b, berr := part.Bytes()
 		if berr != nil {
 			return berr

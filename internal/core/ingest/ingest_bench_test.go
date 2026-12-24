@@ -645,17 +645,17 @@ func BenchmarkBuildIngestBatchGraphAndColumns(b *testing.B) {
 		_ = resolveBulkCatalogOrderings(graph.orderingSpecs, itemIDs)
 		verIDs := make(map[versionCacheKey]int64, len(graph.entries))
 		assetIDs := make(map[string]int64, len(graph.physicalAssets))
-		revByPath := make(map[string]int32, len(graph.physicalAssets))
 		for idx, e := range graph.entries {
 			verIDs[versionCacheKey{itemID: itemIDs[e.ItemKey], label: e.VersionLabel}] = int64(idx + 1)
 		}
 		for idx, pa := range graph.physicalAssets {
 			assetIDs[pa.Asset.RelPath] = int64(idx + 1)
-			revByPath[pa.Asset.RelPath] = 1
 		}
 		_ = buildBulkPlayableSegments(graph.entries, itemIDs, verIDs, assetIDs)
-		_, _, _ = buildBulkMediaStreamRows(assets, assetIDs, revByPath)
-		_ = buildBulkChapterRows(assets, assetIDs)
+		for idx := range graph.physicalAssets {
+			_, _ = encodeScannedAssetStreams(&graph.physicalAssets[idx].Asset)
+			_, _ = encodeScannedAssetChapters(&graph.physicalAssets[idx].Asset)
+		}
 	}
 }
 

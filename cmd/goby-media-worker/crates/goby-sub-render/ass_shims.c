@@ -245,11 +245,13 @@ struct goby_ass_warm_slot {
     ASS_Library *lib;
     ASS_Renderer *renderer;
     char *fonts_dir;
+    uint64_t lru_seq;
 };
 
 static pthread_mutex_t goby_ass_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct goby_ass_warm_slot goby_ass_warm_slots[GOBY_ASS_WARM_SLOTS];
 static uint64_t goby_ass_warm_hits = 0;
+static uint64_t goby_ass_warm_lru_clock = 0;
 
 static char *goby_ass_strdup(const char *s) {
     if (!s) {
@@ -270,32 +272,42 @@ static int goby_ass_checkout_warm(
     ASS_Renderer **out_renderer
 ) {
     pthread_mutex_lock(&goby_ass_cache_mu);
+    int best = -1;
     for (int i = 0; i < GOBY_ASS_WARM_SLOTS; i++) {
         struct goby_ass_warm_slot *slot = &goby_ass_warm_slots[i];
         if (slot->lib && slot->renderer && slot->fonts_dir &&
             strcmp(slot->fonts_dir, norm_dir) == 0) {
-            *out_lib = slot->lib;
-            *out_renderer = slot->renderer;
-            free(slot->fonts_dir);
-            slot->lib = NULL;
-            slot->renderer = NULL;
-            slot->fonts_dir = NULL;
-            goby_ass_warm_hits++;
-            pthread_mutex_unlock(&goby_ass_cache_mu);
-            return 1;
+            if (best < 0 || slot->lru_seq > goby_ass_warm_slots[best].lru_seq) {
+                best = i;
+            }
         }
+    }
+    if (best >= 0) {
+        struct goby_ass_warm_slot *slot = &goby_ass_warm_slots[best];
+        *out_lib = slot->lib;
+        *out_renderer = slot->renderer;
+        free(slot->fonts_dir);
+        slot->lib = NULL;
+        slot->renderer = NULL;
+        slot->fonts_dir = NULL;
+        slot->lru_seq = 0;
+        goby_ass_warm_hits++;
+        pthread_mutex_unlock(&goby_ass_cache_mu);
+        return 1;
     }
     pthread_mutex_unlock(&goby_ass_cache_mu);
     return 0;
 }
 
 /*
- * Returns ownership of a poolable (lib, renderer, fonts_dir) tuple to a free
- * warm cache slot. Pooled libraries are strictly created with
+ * Returns ownership of a poolable (lib, renderer, fonts_dir) tuple to the
+ * 2-slot LRU warm cache. Pooled libraries are strictly created with
  * ass_set_extract_fonts(lib, 0), so lib->fontdata remains permanently empty
  * and ass_clear_fonts() is never called while renderer is alive.
- * Returns 1 if cached (caller must NOT free them), or 0 if all slots are
- * occupied (caller must destroy renderer then lib and free fonts_dir).
+ * When all slots are occupied, evicts the least-recently-used slot and tears
+ * it down outside the mutex in strict renderer -> library -> fonts_dir order.
+ * Returns 1 if cached (caller must NOT free the incoming tuple), or 0 on
+ * invalid NULL arguments.
  */
 static int goby_ass_return_warm(
     ASS_Library *lib,
@@ -306,19 +318,43 @@ static int goby_ass_return_warm(
         return 0;
     }
 
+    ASS_Library *evict_lib = NULL;
+    ASS_Renderer *evict_renderer = NULL;
+    char *evict_dir = NULL;
+
     pthread_mutex_lock(&goby_ass_cache_mu);
+    int target = -1;
     for (int i = 0; i < GOBY_ASS_WARM_SLOTS; i++) {
-        struct goby_ass_warm_slot *slot = &goby_ass_warm_slots[i];
-        if (!slot->lib) {
-            slot->lib = lib;
-            slot->renderer = renderer;
-            slot->fonts_dir = fonts_dir;
-            pthread_mutex_unlock(&goby_ass_cache_mu);
-            return 1;
+        if (!goby_ass_warm_slots[i].lib) {
+            target = i;
+            break;
         }
     }
+    if (target < 0) {
+        target = 0;
+        for (int i = 1; i < GOBY_ASS_WARM_SLOTS; i++) {
+            if (goby_ass_warm_slots[i].lru_seq < goby_ass_warm_slots[target].lru_seq) {
+                target = i;
+            }
+        }
+        evict_lib = goby_ass_warm_slots[target].lib;
+        evict_renderer = goby_ass_warm_slots[target].renderer;
+        evict_dir = goby_ass_warm_slots[target].fonts_dir;
+    }
+    goby_ass_warm_slots[target].lib = lib;
+    goby_ass_warm_slots[target].renderer = renderer;
+    goby_ass_warm_slots[target].fonts_dir = fonts_dir;
+    goby_ass_warm_slots[target].lru_seq = ++goby_ass_warm_lru_clock;
     pthread_mutex_unlock(&goby_ass_cache_mu);
-    return 0;
+
+    if (evict_renderer) {
+        ass_renderer_done(evict_renderer);
+    }
+    if (evict_lib) {
+        ass_library_done(evict_lib);
+    }
+    free(evict_dir);
+    return 1;
 }
 
 struct goby_ass_ctx {

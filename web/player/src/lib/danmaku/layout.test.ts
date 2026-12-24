@@ -98,3 +98,16 @@ test('bottom fixed comments stay on the subtitle baseline even when scroll area 
   assert.equal(shiftedByMode.get('scroll')?.comment.text, 'scroll line');
   assert.equal(shiftedByMode.get('bottom')?.y, 720 - 19);
 });
+
+test('frame reuses output array and pooled entry objects across steady-state ticks', () => {
+  const layout = new DanmakuLayout([comment(1, 'scroll', 'hello')], 350, 100, 20);
+  const frameA = layout.frame(1.1, widthOf);
+  const slotA = frameA[0];
+  assert.ok(slotA);
+  const xA = slotA.x;
+
+  const frameB = layout.frame(1.2, widthOf);
+  assert.equal(frameB, frameA, 'frame() should reuse the pre-allocated output array');
+  assert.equal(frameB[0], slotA, 'frame() should reuse pooled entry objects');
+  assert.ok(frameB[0]!.x < xA);
+});

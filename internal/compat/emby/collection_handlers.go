@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
@@ -25,18 +26,18 @@ type embyPlaylistItemsResultDto struct {
 // listings when IncludeItemTypes requests them and collection children when
 // ParentId matches a collection ID, delegating all other requests to handleUserItems.
 func (a *Adapter) handleUserItemsOrCollections(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	if a.collections != nil {
-		q := r.URL.Query()
 		if colID, ok := decodeEmbyCollectionID(queryParam(q, "ParentId")); ok {
-			a.handleEmbyCollectionChildren(w, r, colID)
+			a.handleEmbyCollectionChildren(w, r, q, colID)
 			return
 		}
 		if kind, matched := parseEmbyCollectionIncludeTypes(queryParam(q, "IncludeItemTypes")); matched {
-			a.handleEmbyListCollections(w, r, kind)
+			a.handleEmbyListCollections(w, r, q, kind)
 			return
 		}
 	}
-	a.handleUserItems(w, r)
+	a.handleUserItemsWithQuery(w, r, q)
 }
 
 // handleUserItemDetailOrCollection wraps handleUserItemDetail so fetching a
@@ -60,13 +61,12 @@ func (a *Adapter) handleUserItemDetailOrCollection(w http.ResponseWriter, r *htt
 	a.handleUserItemDetail(w, r)
 }
 
-func (a *Adapter) loadCollectionPage(w http.ResponseWriter, r *http.Request, userID int64, access catalog.UserAccess, colID int64) ([]baseItemDto, int, int, bool) {
+func (a *Adapter) loadCollectionPage(w http.ResponseWriter, r *http.Request, q url.Values, userID int64, access catalog.UserAccess, colID int64) ([]baseItemDto, int, int, bool) {
 	detail, err := a.collections.Get(r.Context(), collections.Actor{UserID: userID, IsAdmin: access.AllLibraries}, colID)
 	if err != nil {
 		writeEmbyCollectionsError(w, err)
 		return nil, 0, 0, false
 	}
-	q := r.URL.Query()
 	startIndex, limit := parsePageParams(q, 50)
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
@@ -85,7 +85,8 @@ func (a *Adapter) handleGetPlaylistItems(w http.ResponseWriter, r *http.Request)
 		writeEmbyError(w, http.StatusServiceUnavailable, "collections service unavailable")
 		return
 	}
-	userID, access, ok := a.resolveAccess(w, r, queryParam(r.URL.Query(), "UserId"))
+	q := r.URL.Query()
+	userID, access, ok := a.resolveAccess(w, r, queryParam(q, "UserId"))
 	if !ok {
 		return
 	}
@@ -94,7 +95,7 @@ func (a *Adapter) handleGetPlaylistItems(w http.ResponseWriter, r *http.Request)
 		writeEmbyError(w, http.StatusBadRequest, "invalid playlist id")
 		return
 	}
-	projected, total, startIndex, ok := a.loadCollectionPage(w, r, userID, access, colID)
+	projected, total, startIndex, ok := a.loadCollectionPage(w, r, q, userID, access, colID)
 	if !ok {
 		return
 	}
@@ -109,12 +110,11 @@ func (a *Adapter) handleGetPlaylistItems(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-func (a *Adapter) handleEmbyListCollections(w http.ResponseWriter, r *http.Request, kind collections.Kind) {
-	userID, access, ok := a.resolveAccess(w, r, pathOrQueryUserID(r))
+func (a *Adapter) handleEmbyListCollections(w http.ResponseWriter, r *http.Request, q url.Values, kind collections.Kind) {
+	userID, access, ok := a.resolveAccess(w, r, pathOrQueryUserIDFrom(r, q))
 	if !ok {
 		return
 	}
-	q := r.URL.Query()
 	startIndex, limit := parsePageParams(q, 50)
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
@@ -139,12 +139,12 @@ func (a *Adapter) handleEmbyListCollections(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-func (a *Adapter) handleEmbyCollectionChildren(w http.ResponseWriter, r *http.Request, colID int64) {
-	userID, access, ok := a.resolveAccess(w, r, pathOrQueryUserID(r))
+func (a *Adapter) handleEmbyCollectionChildren(w http.ResponseWriter, r *http.Request, q url.Values, colID int64) {
+	userID, access, ok := a.resolveAccess(w, r, pathOrQueryUserIDFrom(r, q))
 	if !ok {
 		return
 	}
-	projected, total, startIndex, ok := a.loadCollectionPage(w, r, userID, access, colID)
+	projected, total, startIndex, ok := a.loadCollectionPage(w, r, q, userID, access, colID)
 	if !ok {
 		return
 	}

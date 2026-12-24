@@ -503,7 +503,14 @@ impl PlaceboProcessor {
     }
 
     pub(super) fn from_cached(cached: CachedPlaceboVideoState) -> Self {
-        Self::new(cached.req, cached.output_key, cached.dst_sar, cached.ass)
+        Self {
+            req: cached.req,
+            output_key: cached.output_key,
+            dst_sar: cached.dst_sar,
+            bmp_cache: cached.bmp_cache,
+            mono_cache: cached.mono_cache,
+            ass: cached.ass,
+        }
     }
 
     pub(super) fn into_cached(
@@ -511,13 +518,13 @@ impl PlaceboProcessor {
         hdr_mdcv: Option<[u8; 24]>,
         hdr_clli: Option<[u8; 4]>,
     ) -> CachedPlaceboVideoState {
-        self.bmp_cache.clear();
-        self.mono_cache.clear();
         CachedPlaceboVideoState {
             req: self.req,
             output_key: self.output_key,
             dst_sar: self.dst_sar,
             ass: self.ass.take(),
+            bmp_cache: std::mem::take(&mut self.bmp_cache),
+            mono_cache: std::mem::take(&mut self.mono_cache),
             hdr_mdcv,
             hdr_clli,
         }
@@ -643,8 +650,8 @@ impl PlaceboProcessor {
 impl Drop for PlaceboProcessor {
     fn drop(&mut self) {
         self.ass = None;
-        self.bmp_cache.clear();
-        self.mono_cache.clear();
+        self.bmp_cache.destroy_gpu_resources();
+        self.mono_cache.destroy_gpu_resources();
     }
 }
 
@@ -1208,5 +1215,37 @@ mod tests {
             true,
             &vk_job
         ));
+    }
+
+    #[test]
+    fn placebo_processor_retains_overlay_caches_across_windows_and_clears_on_teardown() {
+        let sw_key = OutputPoolKey::software(ffi::AV_PIX_FMT_YUV420P, 128, 72);
+        let mut proc = PlaceboProcessor::new(
+            RenderRequest::default(),
+            sw_key,
+            goby_libav::rational(1, 1),
+            None,
+        );
+        proc.bmp_cache.mark_uploaded(42);
+        assert!(!proc.bmp_cache.needs_upload(42));
+        assert_eq!(proc.bmp_cache.upload_count(), 1);
+
+        let cached = proc.into_cached(None, None);
+        assert!(
+            !cached.bmp_cache.needs_upload(42),
+            "into_cached must retain bmp_cache across window boundaries"
+        );
+        assert_eq!(cached.bmp_cache.upload_count(), 1);
+
+        let restored = PlaceboProcessor::from_cached(cached);
+        assert!(!restored.bmp_cache.needs_upload(42));
+        assert_eq!(restored.bmp_cache.upload_count(), 1);
+
+        let mut cached2 = restored.into_cached(None, None);
+        cached2.clear_gpu_overlays();
+        assert!(
+            cached2.bmp_cache.needs_upload(42),
+            "clear_gpu_overlays must clear cached overlay state before GPU teardown"
+        );
     }
 }

@@ -3,7 +3,8 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::value::RawValue;
 
@@ -42,6 +43,102 @@ pub(crate) const MAX_PACKETS_PER_SEEK: usize = 2048;
 /// generation across parallel worker threads.
 pub(crate) const PARALLEL_BIF_MIN_FRAMES: usize = 16;
 const PARALLEL_BIF_MAX_WORKERS: usize = 4;
+
+/// Process-wide atomic thread-slot budget bounding concurrent parallel BIF
+/// worker threads across all active `build_bif` and `analyze_video` jobs so
+/// multiple concurrent CPU jobs cannot multiply `4 * N` FFmpeg decoder threads.
+pub(crate) struct ThreadSlotBudget {
+    in_use: AtomicUsize,
+    limit: usize,
+}
+
+/// RAII permit returning reserved thread slots to its [`ThreadSlotBudget`] on
+/// normal drop or panic unwind.
+pub(crate) struct ThreadSlotPermit<'a> {
+    budget: &'a ThreadSlotBudget,
+    acquired: usize,
+}
+
+impl ThreadSlotBudget {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            in_use: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_use(&self) -> usize {
+        self.in_use.load(Ordering::Acquire)
+    }
+
+    /// Atomically acquires between `0` and `requested` permits without blocking,
+    /// clamping to the remaining budget (`limit - in_use`).
+    pub(crate) fn acquire_up_to(&self, requested: usize) -> ThreadSlotPermit<'_> {
+        if requested == 0 || self.limit == 0 {
+            return ThreadSlotPermit {
+                budget: self,
+                acquired: 0,
+            };
+        }
+        let mut cur = self.in_use.load(Ordering::Acquire);
+        loop {
+            let avail = self.limit.saturating_sub(cur);
+            let take = requested.min(avail);
+            if take == 0 {
+                return ThreadSlotPermit {
+                    budget: self,
+                    acquired: 0,
+                };
+            }
+            match self.in_use.compare_exchange_weak(
+                cur,
+                cur + take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return ThreadSlotPermit {
+                        budget: self,
+                        acquired: take,
+                    };
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl ThreadSlotPermit<'_> {
+    pub(crate) fn count(&self) -> usize {
+        self.acquired
+    }
+}
+
+impl Drop for ThreadSlotPermit<'_> {
+    fn drop(&mut self) {
+        if self.acquired > 0 {
+            self.budget
+                .in_use
+                .fetch_sub(self.acquired, Ordering::AcqRel);
+        }
+    }
+}
+
+fn parallel_bif_thread_budget() -> &'static ThreadSlotBudget {
+    static BUDGET: OnceLock<ThreadSlotBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| {
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        ThreadSlotBudget::new(avail.max(2))
+    })
+}
 
 /// Matches FFmpeg's `#define FF_QP2LAMBDA 118` (not included in bindgen allowlist).
 const QP2LAMBDA: c_int = 118;
@@ -704,13 +801,20 @@ pub(crate) fn collect_bif_targets(
     let avail = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let workers = if dec.is_seekable() && reopen.is_some() {
+    let desired_workers = if dec.is_seekable() && reopen.is_some() {
         parallel_bif_worker_count(targets_ms.len(), avail)
     } else {
         1
     };
 
+    if desired_workers <= 1 {
+        return collect_bif_targets_on_decoder(dec, targets_ms, first_needs_seek, bif, cancel);
+    }
+
+    let extra_permit = parallel_bif_thread_budget().acquire_up_to(desired_workers - 1);
+    let workers = 1 + extra_permit.count();
     if workers <= 1 {
+        drop(extra_permit);
         return collect_bif_targets_on_decoder(dec, targets_ms, first_needs_seek, bif, cancel);
     }
 
@@ -721,6 +825,7 @@ pub(crate) fn collect_bif_targets(
             Ok(inp) => extra_inputs.push(inp),
             Err(_) => {
                 // Fall back cleanly to single-threaded mode if handle reopen fails.
+                drop(extra_permit);
                 return collect_bif_targets_on_decoder(
                     dec,
                     targets_ms,
@@ -778,6 +883,7 @@ pub(crate) fn collect_bif_targets(
         }
         (p0, others)
     });
+    drop(extra_permit);
 
     if cancel.is_canceled_or_shutdown() {
         return Err(JobResult::canceled(bif.len() as i64));
@@ -828,17 +934,6 @@ pub(crate) fn collect_bif_from_decoder_with_reopen(
         )?;
     }
     Ok(())
-}
-
-#[allow(dead_code)]
-pub(crate) fn collect_bif_from_decoder(
-    dec: &mut KeyframeVideoDecoder,
-    interval_ms: i64,
-    max_frames: i32,
-    bif: &mut BifCollector,
-    cancel: &Arc<CancelState>,
-) -> Result<(), JobResult> {
-    collect_bif_from_decoder_with_reopen(dec, None, interval_ms, max_frames, bif, cancel)
 }
 
 /// Generates a complete Roku BIF v0 trickplay archive using the shared
@@ -1142,5 +1237,73 @@ mod tests {
         assert!(clone_reopenable_input("http://example.com/a.mkv", "", None).is_none());
         assert!(clone_reopenable_input("https://example.com/a.mkv", "", None).is_none());
         assert!(clone_reopenable_input("/tmp/local-video.mkv", "matroska", None).is_some());
+    }
+
+    #[test]
+    fn parallel_bif_thread_budget_clamps_under_contention_and_releases_on_drop_and_panic() {
+        assert!(parallel_bif_thread_budget().limit() >= 2);
+
+        let budget = ThreadSlotBudget::new(4);
+        assert_eq!(budget.in_use(), 0);
+
+        // Acquire, clamp partial availability, and clamp to zero when saturated.
+        let p0 = budget.acquire_up_to(0);
+        assert_eq!(p0.count(), 0);
+        assert_eq!(budget.in_use(), 0);
+        drop(p0);
+
+        let p1 = budget.acquire_up_to(3);
+        assert_eq!(p1.count(), 3);
+        assert_eq!(budget.in_use(), 3);
+
+        let p2 = budget.acquire_up_to(3);
+        assert_eq!(p2.count(), 1, "must clamp to remaining 1 slot");
+        assert_eq!(budget.in_use(), 4);
+
+        let p3 = budget.acquire_up_to(3);
+        assert_eq!(p3.count(), 0, "saturated budget must return 0 permits");
+        assert_eq!(budget.in_use(), 4);
+
+        // RAII drop releases exact permit count.
+        drop(p1);
+        assert_eq!(budget.in_use(), 1);
+        let p4 = budget.acquire_up_to(2);
+        assert_eq!(p4.count(), 2);
+        assert_eq!(budget.in_use(), 3);
+        drop(p2);
+        drop(p3);
+        drop(p4);
+        assert_eq!(budget.in_use(), 0);
+
+        // RAII drop releases permits cleanly across panic unwind.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = budget.acquire_up_to(3);
+            assert_eq!(budget.in_use(), 3);
+            panic!("simulated BIF worker panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(budget.in_use(), 0, "permit must be released on panic unwind");
+
+        // Multi-threaded contention stress: active count must never exceed limit.
+        let max_observed = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    for _ in 0..200 {
+                        let permit = budget.acquire_up_to(3);
+                        let cur = budget.in_use();
+                        assert!(cur <= budget.limit(), "budget exceeded: {} > {}", cur, budget.limit());
+                        let _ = max_observed.fetch_max(cur, Ordering::Relaxed);
+                        if permit.count() > 0 {
+                            std::thread::yield_now();
+                        }
+                        drop(permit);
+                    }
+                });
+            }
+        });
+        assert_eq!(budget.in_use(), 0);
+        assert!(max_observed.load(Ordering::Relaxed) <= budget.limit());
+        assert!(max_observed.load(Ordering::Relaxed) > 0);
     }
 }

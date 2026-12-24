@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import { useQuery } from '@goby/shared/queryCache';
 import { BifThumbnailCache, findBifFrameAtMs, type BifArchive } from '../../lib/bif.ts';
-import { api, type MediaAsset, type MediaStream, type MediaTimelineResponse, type MediaTimelineSubtitle } from '../../lib/api.ts';
+import { api, safeResolveMediaUrl, type MediaAsset, type MediaStream, type MediaTimelineResponse, type MediaTimelineSubtitle } from '../../lib/api.ts';
 import { formatBitrateBps, formatTimestampMs } from '../../lib/format.ts';
 import { formatFileSize } from '../../lib/preferences.ts';
 import {
@@ -204,7 +204,8 @@ export function DetailMediaTimeline({ itemId, versionId, asset, partIndex, fallb
     { fraction: 1, style: { right: '0%' } as CSSProperties },
   ];
 
-  const viewfinderSrc = activeBifUrl || (fallbackArtworkUrl ? api.resolveMediaUrl(fallbackArtworkUrl) : '');
+  const fallbackArtworkSrc = safeResolveMediaUrl(api, fallbackArtworkUrl);
+  const viewfinderSrc = activeBifUrl || fallbackArtworkSrc || '';
   const chapters = timeline?.markers ?? [];
 
   return (
@@ -328,8 +329,8 @@ export function DetailMediaTimeline({ itemId, versionId, asset, partIndex, fallb
                 ))
               ) : (
                 <>
-                  {fallbackArtworkUrl && (
-                    <img className="detail-filmstrip-fallback" src={api.resolveMediaUrl(fallbackArtworkUrl)} alt="" draggable={false} />
+                  {fallbackArtworkSrc && (
+                    <img className="detail-filmstrip-fallback" src={fallbackArtworkSrc} alt="" draggable={false} />
                   )}
                   <span className="detail-filmstrip-empty-note">
                     {query.isLoading || loadingFrames ? '正在载入缩略图…' : '暂无时间轴缩略图'}

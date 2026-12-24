@@ -1,7 +1,6 @@
 package segcache
 
 import (
-	"bytes"
 	"container/list"
 	"context"
 	"crypto/sha256"
@@ -9,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
-	"io"
 	"math/bits"
 	"os"
 	"path/filepath"
@@ -290,9 +288,11 @@ type RingStore struct {
 	usedBytes atomic.Int64
 	_         [cacheLinePad]byte
 
-	entries atomic.Int64
-	misses  atomic.Int64
-	closed  atomic.Bool
+	entries  atomic.Int64
+	misses   atomic.Int64
+	l2Hits   atomic.Int64
+	l2Writes atomic.Int64
+	closed   atomic.Bool
 
 	latestDeleteGen atomic.Uint64
 	delMu           sync.Mutex
@@ -313,7 +313,7 @@ type RingStore struct {
 	spillWorkerWG      sync.WaitGroup
 	closeOnce          sync.Once
 
-	flights *singleflight.Group[flightKey, []byte]
+	flights *singleflight.Group[flightKey, flightResult]
 }
 
 // NewRingStore creates a bounded LRU segment store with default spill limits.
@@ -375,7 +375,7 @@ func NewRingStoreWithConfig(cfg Config) (*RingStore, error) {
 		spillIdleCh:        idleCh,
 		spillPrefixPending: make(map[prefixKey]int),
 		spillPrefixWaiters: make(map[prefixKey]chan struct{}),
-		flights:            singleflight.New[flightKey, []byte](defaultFlightTimeout),
+		flights:            singleflight.New[flightKey, flightResult](defaultFlightTimeout),
 	}
 	for i := range s.shards {
 		s.shards[i].items = make(map[SegmentKey]*ringEntry)
@@ -588,9 +588,6 @@ func sweepOrphanSpillFiles(dir string) error {
 	return nil
 }
 
-// LocalStore returns the underlying local Store (identity in single-node mode).
-func LocalStore(store Store) Store { return store }
-
 // Resident reports whether key is currently resident in local RAM/memfd.
 func Resident(store Store, key SegmentKey) bool {
 	if s, ok := store.(interface{ Resident(SegmentKey) bool }); ok {
@@ -738,6 +735,7 @@ func (s *RingStore) openEntryValue(key SegmentKey, residentOnly bool) (SegmentHa
 		}
 		s.spillMu.Unlock()
 		sh.hits.Add(1)
+		s.l2Hits.Add(1)
 		return SegmentHandle{file: f, offset: 0, length: size}, nil
 	default:
 		sh.mu.Unlock()
@@ -757,40 +755,6 @@ func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 		return nil
 	}
 	return s.putSliceGen(key, data, false, s.genSeq.Add(1))
-}
-
-// PutFromWriter streams a segment of declared size directly into a managed
-// memfd ArenaFile (when >= 32 KiB on Linux) without allocating a whole-segment
-// Go heap slice, falling back to an exact-sized byte buffer otherwise.
-func (s *RingStore) PutFromWriter(_ context.Context, key SegmentKey, size int64, writeFn func(io.Writer) error) error {
-	if size <= 0 || writeFn == nil {
-		return errors.New("segcache: invalid PutFromWriter parameters")
-	}
-	if s.closed.Load() {
-		return nil
-	}
-	gen := s.genSeq.Add(1)
-	if size > s.maxBytes || size > maxSegmentBytes {
-		s.removeExistingForOversized(key, gen)
-		return nil
-	}
-	if s.managedArena != nil && size >= managedArenaThreshold {
-		sl, err := s.managedArena.writeFrom(size, writeFn)
-		if err != nil {
-			return err
-		}
-		return s.putPayloadGen(key, nil, sl, sl.length, gen)
-	}
-	var buf bytes.Buffer
-	buf.Grow(int(size))
-	if err := writeFn(&buf); err != nil {
-		return err
-	}
-	raw := buf.Bytes()
-	if len(raw) == 0 {
-		return errors.New("segcache: empty segment")
-	}
-	return s.putSliceGen(key, raw, true, gen)
 }
 
 // PutOwned transfers a freshly assembled, immutable segment. The caller must
@@ -1033,27 +997,66 @@ func (s *RingStore) GetOrCompute(ctx context.Context, key SegmentKey, compute fu
 	return s.getOrCompute(ctx, key, false, compute)
 }
 
-func (s *RingStore) getOrCompute(ctx context.Context, key SegmentKey, computeReturnsOwned bool, compute func(context.Context) ([]byte, error)) ([]byte, error) {
-	if data, err := s.Get(ctx, key); err == nil {
-		return data, nil
+func (s *RingStore) hasValidEntry(key SegmentKey) bool {
+	sh := &s.shards[ringShardIndex(key)]
+	sh.mu.Lock()
+	entry, ok := sh.items[key]
+	if !ok {
+		sh.mu.Unlock()
+		return false
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	switch entry.state {
+	case stateInRAM, stateSpilling:
+		valid := entry.hasRAMPayload()
+		if valid && entry.arenaSlice != nil && entry.arenaSlice.arena.Refs() <= 0 {
+			valid = false
+		}
+		sh.mu.Unlock()
+		return valid
+	case stateSpilled:
+		spillPath := entry.spillPath
+		sh.mu.Unlock()
+		info, err := os.Stat(spillPath)
+		return err == nil && info.Size() > 0
+	default:
+		sh.mu.Unlock()
+		return false
 	}
+}
 
-	pk := prefixKey{assetID: key.AssetID, mediaRevision: key.MediaRevision}
-	delGen := s.prefixDeleteGen(pk)
-	return s.flights.Do(ctx, flightKey{key: key, delGen: delGen}, func(computeCtx context.Context) ([]byte, error) {
-		if data, err := s.Get(computeCtx, key); err == nil {
+func (s *RingStore) getOrCompute(ctx context.Context, key SegmentKey, computeReturnsOwned bool, compute func(context.Context) ([]byte, error)) ([]byte, error) {
+	for {
+		if data, err := s.Get(ctx, key); err == nil {
 			return data, nil
 		}
-		flightGen := s.genSeq.Add(1)
-		data, err := compute(computeCtx)
-		if err == nil && len(data) > 0 {
-			_ = s.putSliceGen(key, data, computeReturnsOwned, flightGen)
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		return data, err
-	})
+
+		pk := prefixKey{assetID: key.AssetID, mediaRevision: key.MediaRevision}
+		delGen := s.prefixDeleteGen(pk)
+		res, err := s.flights.Do(ctx, flightKey{key: key, delGen: delGen}, func(computeCtx context.Context) (flightResult, error) {
+			if data, gerr := s.Get(computeCtx, key); gerr == nil {
+				return flightResult{data: data}, nil
+			}
+			flightGen := s.genSeq.Add(1)
+			data, cerr := compute(computeCtx)
+			if cerr == nil && len(data) > 0 {
+				_ = s.putSliceGen(key, data, computeReturnsOwned, flightGen)
+			}
+			return flightResult{data: data}, cerr
+		})
+		if err != nil {
+			return nil, err
+		}
+		if res.fromCache {
+			if data, gerr := s.Get(ctx, key); gerr == nil {
+				return data, nil
+			}
+			continue
+		}
+		return res.data, nil
+	}
 }
 
 // OpenOrCompute serves warm hits via zero-copy OpenSegment (memfd / spill
@@ -1061,37 +1064,40 @@ func (s *RingStore) getOrCompute(ctx context.Context, key SegmentKey, computeRet
 // segments directly into the managed memfd ArenaFile so Go heap retains zero
 // cached segment bytes.
 func (s *RingStore) OpenOrCompute(ctx context.Context, key SegmentKey, compute func(context.Context) ([]byte, error)) (*SegmentHandle, bool, error) {
-	if h, err := s.OpenSegment(ctx, key); err == nil {
-		return h, true, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-
-	pk := prefixKey{assetID: key.AssetID, mediaRevision: key.MediaRevision}
-	delGen := s.prefixDeleteGen(pk)
-	computed := false
-	data, err := s.flights.Do(ctx, flightKey{key: key, delGen: delGen}, func(computeCtx context.Context) ([]byte, error) {
-		if data, gerr := s.Get(computeCtx, key); gerr == nil {
-			return data, nil
-		}
-		computed = true
-		flightGen := s.genSeq.Add(1)
-		raw, cerr := compute(computeCtx)
-		if cerr == nil && len(raw) > 0 {
-			_ = s.putSliceGen(key, raw, true, flightGen)
-		}
-		return raw, cerr
-	})
-	if err != nil {
-		return nil, false, err
-	}
-	if !computed {
-		if h, oerr := s.OpenSegment(ctx, key); oerr == nil {
+	for {
+		if h, err := s.OpenSegment(ctx, key); err == nil {
 			return h, true, nil
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+
+		pk := prefixKey{assetID: key.AssetID, mediaRevision: key.MediaRevision}
+		delGen := s.prefixDeleteGen(pk)
+		var computed atomic.Bool
+		res, err := s.flights.Do(ctx, flightKey{key: key, delGen: delGen}, func(computeCtx context.Context) (flightResult, error) {
+			if s.hasValidEntry(key) {
+				return flightResult{fromCache: true}, nil
+			}
+			computed.Store(true)
+			flightGen := s.genSeq.Add(1)
+			raw, cerr := compute(computeCtx)
+			if cerr == nil && len(raw) > 0 {
+				_ = s.putSliceGen(key, raw, true, flightGen)
+			}
+			return flightResult{data: raw}, cerr
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		if res.fromCache {
+			if h, oerr := s.OpenSegment(ctx, key); oerr == nil {
+				return h, true, nil
+			}
+			continue
+		}
+		return NewBytesHandle(res.data), !computed.Load(), nil
 	}
-	return NewBytesHandle(data), !computed, nil
 }
 
 // DeletePrefix removes all segments for (assetID, mediaRevision) across all 64
@@ -1143,6 +1149,8 @@ func (s *RingStore) Stats() Stats {
 		MaxBytes:   s.maxBytes,
 		SpillFiles: spilled,
 		SpillBytes: spillBytes,
+		L2Hits:     s.l2Hits.Load(),
+		L2Writes:   s.l2Writes.Load(),
 	}
 }
 
@@ -1457,6 +1465,7 @@ func (s *RingStore) processSpillTask(task spillTask) {
 		task.entry.spillEl = el
 		s.spilled++
 		s.spillBytes += task.entry.size
+		s.l2Writes.Add(1)
 
 		for s.spillBytes > s.maxSpillBytes || s.spilled > int64(s.maxSpillEntries) {
 			back := s.spillLRU.Back()
@@ -1552,6 +1561,11 @@ type prefixKey struct {
 type flightKey struct {
 	key    SegmentKey
 	delGen uint64
+}
+
+type flightResult struct {
+	data      []byte
+	fromCache bool
 }
 
 type deletedPrefixRecord struct {

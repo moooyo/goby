@@ -561,28 +561,29 @@ func (r *HelperPoolRunner) RunSeekableStreamWithHandle(
 		}
 
 		emittedAny := false
-		var runErr error
+		var ctrl *helperLiveSeekController
 		if onLiveSeek != nil && req.Mode == ModeWindowCMAF {
-			ctrl := newHelperLiveSeekController(handle, arena, maxSegs)
-			onLiveSeek(ctrl)
-			runErr = handle.RunTranscode(ctx, payload, inputReader, arenaOSFile, func(outR io.Reader) (bool, error) {
-				return consumeSeekableMediaFrameParts(outR, ctrl, consumeOpts, func(segIndex int, part StreamPart, isFinal bool) error {
-					emittedAny = true
-					return emitPart(segIndex, part, isFinal)
-				})
-			})
-			onLiveSeek(nil)
-			ctrl.close()
-		} else {
-			runErr = handle.RunTranscode(ctx, payload, inputReader, arenaOSFile, func(outR io.Reader) (bool, error) {
-				return ConsumeMediaFrameArenaParts(outR, arena, consumeOpts, func(segIndex int, part StreamPart, isFinal bool) error {
-					emittedAny = true
-					return emitPart(segIndex, part, isFinal)
-				})
-			})
-			if arena != nil {
-				_ = arena.Release()
+			ctrl = newHelperLiveSeekController(handle, arena, maxSegs)
+		}
+		runErr := handle.RunTranscode(ctx, payload, inputReader, arenaOSFile, func(outR io.Reader) (bool, error) {
+			if ctrl != nil {
+				// Publish LiveSeekController only after OpRun has been sent and
+				// activeJobSeq is stored so startup seeks never race against activeJobSeq == 0.
+				onLiveSeek(ctrl)
+				defer func() {
+					onLiveSeek(nil)
+					ctrl.close()
+				}()
 			}
+			return consumeMediaFrameArenaParts(outR, arena, ctrl, consumeOpts, func(segIndex int, part StreamPart, isFinal bool) error {
+				emittedAny = true
+				return emitPart(segIndex, part, isFinal)
+			})
+		})
+		if ctrl != nil {
+			ctrl.close()
+		} else if arena != nil {
+			_ = arena.Release()
 		}
 		if cleanupIn != nil {
 			cleanupIn()
@@ -779,247 +780,5 @@ func (c *helperLiveSeekController) close() {
 	c.mu.Unlock()
 	for _, a := range toRelease {
 		_ = a.Release()
-	}
-}
-
-// consumeSeekableMediaFrameParts consumes a mediaframe.v1 stream across zero or
-// more in-place OpSeek epoch transitions, discarding stale pre-seek frames and
-// resolving each epoch's shared ArenaFile without reallocating pipes.
-func consumeSeekableMediaFrameParts(
-	r io.Reader,
-	ctrl *helperLiveSeekController,
-	opts MediaFrameConsumeOptions,
-	emit func(segIndex int, part StreamPart, isFinal bool) error,
-) (windowReached bool, err error) {
-	fr := mediaframe.NewReader(r)
-	curEpoch := uint32(0)
-	completed := 0
-	openSeg := -1
-	lastFinalizedSeg := -1
-	var (
-		accSeg   int = -1
-		accHdr   mediaframe.Header
-		accDurUS uint64
-		acc      arenaRangeCoalescer
-	)
-	hasAccum := func() bool {
-		return !acc.empty()
-	}
-	resetAccum := func() {
-		acc.reset()
-		accSeg = -1
-		accDurUS = 0
-	}
-	flushAccum := func() error {
-		if !hasAccum() || accSeg < 0 {
-			resetAccum()
-			return nil
-		}
-		accHdr.Flags |= mediaframe.FlagFinalPart
-		if accDurUS > uint64(0xFFFFFFFF) {
-			accHdr.DurationUS = 0xFFFFFFFF
-		} else {
-			accHdr.DurationUS = uint32(accDurUS)
-		}
-		seg := accSeg
-		outPart := acc.streamPart(accHdr)
-		resetAccum()
-		return emit(seg, outPart, true)
-	}
-	appendAccum := func(part StreamPart) error {
-		if !hasAccum() {
-			accSeg = int(part.Header.SegIndex)
-			accHdr = part.Header
-			accHdr.PartIndex = 0
-			accDurUS = 0
-		}
-		if err := acc.add(part.Arena, part.Offset, part.Length, part.Data, 0); err != nil {
-			return err
-		}
-		accDurUS += uint64(part.Header.DurationUS)
-		accHdr.Flags |= part.Header.Flags & (mediaframe.FlagVideo | mediaframe.FlagAudio | mediaframe.FlagDiscont)
-		return nil
-	}
-
-	windowDone := func() bool {
-		targetEpoch, maxSegs := ctrl.state()
-		if targetEpoch > curEpoch {
-			return false
-		}
-		return maxSegs > 0 && completed >= maxSegs
-	}
-
-	for {
-		if windowDone() {
-			return true, nil
-		}
-		f, rerr := fr.ReadFrameMeta()
-		if errors.Is(rerr, io.EOF) {
-			if opts.RequireEOS {
-				return false, io.ErrUnexpectedEOF
-			}
-			return false, nil
-		}
-		if rerr != nil {
-			return false, fmt.Errorf("read mediaframe: %w", rerr)
-		}
-
-		hdr := f.Header
-		hdr.Flags &^= mediaframe.FlagArenaOffset
-
-		targetEpoch, _ := ctrl.state()
-		if hdr.StreamEpoch < targetEpoch {
-			// Stale pre-seek frame still draining from pipe before SeekReset.
-			continue
-		}
-		if hdr.StreamEpoch > curEpoch {
-			curEpoch = hdr.StreamEpoch
-			completed = 0
-			openSeg = -1
-			lastFinalizedSeg = -1
-			resetAccum()
-			ctrl.evictArenasBefore(curEpoch)
-		}
-
-		arena := ctrl.arenaForEpoch(hdr.StreamEpoch)
-		makePart := func() (StreamPart, error) {
-			if f.HasArena {
-				if arena == nil {
-					return StreamPart{}, errors.New("read mediaframe: received FlagArenaOffset without shared arena")
-				}
-				return StreamPart{
-					Header: hdr,
-					Arena:  arena,
-					Offset: int64(f.ArenaOffset),
-					Length: int64(hdr.PayloadLen),
-				}, nil
-			}
-			return StreamPart{
-				Header: hdr,
-				Data:   f.Payload,
-			}, nil
-		}
-
-		switch hdr.Type {
-		case mediaframe.TypeHeartbeat:
-			continue
-		case mediaframe.TypeSegDone:
-			if hdr.SegIndex == mediaframe.NoSegment {
-				continue
-			}
-			segIdx := int(hdr.SegIndex)
-			if opts.Chunked {
-				if segIdx != lastFinalizedSeg && (openSeg == segIdx || segIdx >= 0) {
-					if err := emit(segIdx, StreamPart{Header: hdr}, true); err != nil {
-						return false, err
-					}
-					lastFinalizedSeg = segIdx
-					openSeg = -1
-					completed++
-				}
-			} else {
-				if accSeg == segIdx && hasAccum() && segIdx != lastFinalizedSeg {
-					if err := flushAccum(); err != nil {
-						return false, err
-					}
-					lastFinalizedSeg = segIdx
-					completed++
-				}
-			}
-		case mediaframe.TypeInit:
-			part, perr := makePart()
-			if perr != nil {
-				return false, perr
-			}
-			if err := emit(-1, part, true); err != nil {
-				return false, err
-			}
-		case mediaframe.TypePart:
-			segIdx := int(hdr.SegIndex)
-			isFinal := hdr.IsFinalPart()
-			part, perr := makePart()
-			if perr != nil {
-				return false, perr
-			}
-			if opts.Chunked {
-				if openSeg >= 0 && openSeg != segIdx && openSeg != lastFinalizedSeg {
-					if err := emit(openSeg, StreamPart{Header: mediaframe.Header{Type: mediaframe.TypeSegDone, StreamEpoch: hdr.StreamEpoch, SegIndex: uint32(openSeg)}}, true); err != nil {
-						return false, err
-					}
-					lastFinalizedSeg = openSeg
-					openSeg = -1
-					completed++
-					if windowDone() {
-						return true, nil
-					}
-				}
-				if err := emit(segIdx, part, isFinal); err != nil {
-					return false, err
-				}
-				if isFinal {
-					lastFinalizedSeg = segIdx
-					openSeg = -1
-					completed++
-				} else {
-					openSeg = segIdx
-				}
-			} else {
-				if accSeg != segIdx && hasAccum() {
-					prevSeg := accSeg
-					if err := flushAccum(); err != nil {
-						return false, err
-					}
-					lastFinalizedSeg = prevSeg
-					completed++
-					if windowDone() {
-						return true, nil
-					}
-				}
-				if isFinal && !hasAccum() {
-					if err := emit(segIdx, part, true); err != nil {
-						return false, err
-					}
-					lastFinalizedSeg = segIdx
-					completed++
-					resetAccum()
-				} else {
-					if err := appendAccum(part); err != nil {
-						return false, err
-					}
-					if isFinal {
-						if err := flushAccum(); err != nil {
-							return false, err
-						}
-						lastFinalizedSeg = segIdx
-						completed++
-					}
-				}
-			}
-		case mediaframe.TypeEOS:
-			if opts.Chunked {
-				if openSeg >= 0 && openSeg != lastFinalizedSeg {
-					if err := emit(openSeg, StreamPart{Header: mediaframe.Header{Type: mediaframe.TypeSegDone, StreamEpoch: hdr.StreamEpoch, SegIndex: uint32(openSeg)}}, true); err != nil {
-						return false, err
-					}
-					lastFinalizedSeg = openSeg
-					openSeg = -1
-					completed++
-				}
-			} else if hasAccum() && accSeg >= 0 {
-				prevSeg := accSeg
-				if err := flushAccum(); err != nil {
-					return false, err
-				}
-				lastFinalizedSeg = prevSeg
-				completed++
-			}
-			return false, nil
-		case mediaframe.TypeError:
-			ep, derr := mediaframe.DecodeErrorPayload(f.Payload)
-			if derr != nil {
-				return false, fmt.Errorf("mediaframe remote error: %s", string(f.Payload))
-			}
-			return false, fmt.Errorf("mediaframe remote error (%s): %s", ep.Code, ep.Message)
-		}
 	}
 }

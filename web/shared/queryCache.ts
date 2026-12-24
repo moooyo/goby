@@ -492,6 +492,48 @@ export interface UseQueryResult<T> {
   readonly refetch: (opts?: { silent?: boolean }) => Promise<T | undefined>;
 }
 
+export interface QueryEffectTracker {
+  lastKey: string | null;
+  lastInvalidationVersion: number;
+  lastEnabled: boolean;
+}
+
+export function resolveQueryEffectAction(
+  cache: QueryCache,
+  tracker: QueryEffectTracker,
+  params: {
+    readonly enabled: boolean;
+    readonly serializedKey: string | null;
+    readonly staleTimeMs: number | undefined;
+    readonly invalidationVersion: number;
+  },
+): { readonly kind: 'none' } | { readonly kind: 'fetch'; readonly silent: boolean } {
+  const { enabled, serializedKey, staleTimeMs, invalidationVersion } = params;
+  if (!enabled || serializedKey === null) {
+    tracker.lastKey = serializedKey;
+    tracker.lastInvalidationVersion = invalidationVersion;
+    tracker.lastEnabled = false;
+    return { kind: 'none' };
+  }
+
+  const keyChanged = tracker.lastKey !== serializedKey;
+  const enabledJustTurnedOn = !tracker.lastEnabled;
+  const invalidated =
+    !keyChanged && !enabledJustTurnedOn && invalidationVersion !== tracker.lastInvalidationVersion;
+
+  tracker.lastKey = serializedKey;
+  tracker.lastInvalidationVersion = invalidationVersion;
+  tracker.lastEnabled = true;
+
+  if (invalidated) {
+    return { kind: 'fetch', silent: true };
+  }
+  if (!cache.isFresh(serializedKey, staleTimeMs)) {
+    return { kind: 'fetch', silent: cache.getSnapshot(serializedKey).hasData };
+  }
+  return { kind: 'none' };
+}
+
 export function useQuery<T>(
   key: QueryKey | null,
   fetcher: (signal: AbortSignal) => Promise<T>,
@@ -509,10 +551,12 @@ export function useQuery<T>(
   onErrorRef.current = opts.onError;
   const mountedRef = useRef(true);
   const previousDataRef = useRef<T | undefined>(undefined);
-  const lastInvalidationKeyRef = useRef<string | null>(serializedKey);
-  const lastInvalidationRef = useRef<number>(
-    serializedKey !== null ? cache.getSnapshot<T>(serializedKey).invalidationVersion : 0,
-  );
+  const effectTrackerRef = useRef<QueryEffectTracker>({
+    lastKey: serializedKey,
+    lastInvalidationVersion:
+      serializedKey !== null ? cache.getSnapshot<T>(serializedKey).invalidationVersion : 0,
+    lastEnabled: false,
+  });
 
   const subscribeToKey = useCallback(
     (onStoreChange: () => void) => {
@@ -578,28 +622,21 @@ export function useQuery<T>(
     [cache, enabled, serializedKey, opts.staleTimeMs],
   );
 
-  // Trigger initial fetch when stale, and refetch on SSE / manual invalidationVersion bumps.
+  // Trigger initial fetch when stale, and refetch on key changes, enabled flips,
+  // or SSE/manual invalidationVersion bumps. Intentionally excludes `snapshot.hasData`
+  // so completing a `staleTimeMs: 0` fetch never fires a duplicate second request.
   useEffect(() => {
-    if (!enabled || serializedKey === null) {
-      lastInvalidationKeyRef.current = serializedKey;
-      lastInvalidationRef.current = snapshot.invalidationVersion;
-      return;
-    }
-
-    const keyChanged = lastInvalidationKeyRef.current !== serializedKey;
-    const invalidated =
-      !keyChanged && snapshot.invalidationVersion !== lastInvalidationRef.current;
-
-    lastInvalidationKeyRef.current = serializedKey;
-    lastInvalidationRef.current = snapshot.invalidationVersion;
-
-    if (invalidated) {
+    const action = resolveQueryEffectAction(cache, effectTrackerRef.current, {
+      enabled,
+      serializedKey,
+      staleTimeMs: opts.staleTimeMs,
+      invalidationVersion: snapshot.invalidationVersion,
+    });
+    if (action.kind === 'fetch') {
       // invalidateEntry() already cleared updatedAt and aborted any pre-invalidation
       // in-flight request, so force:false starts exactly one fresh request and lets
       // sibling subscribers on the same key deduplicate onto it.
-      void runFetch({ force: false, silent: true });
-    } else if (!cache.isFresh(serializedKey, opts.staleTimeMs)) {
-      void runFetch({ force: false, silent: snapshot.hasData });
+      void runFetch({ force: false, silent: action.silent });
     }
   }, [
     cache,
@@ -607,7 +644,6 @@ export function useQuery<T>(
     serializedKey,
     opts.staleTimeMs,
     snapshot.invalidationVersion,
-    snapshot.hasData,
     runFetch,
   ]);
 

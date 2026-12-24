@@ -797,6 +797,11 @@ func TestPG17TwoPhaseColdScanAndOnDemandRustProbe(t *testing.T) {
 	if err := node.helperRuntime.CPUPool.Start(ctx); err != nil {
 		t.Fatalf("cpuPool.Start: %v", err)
 	}
+	if node.helperRuntime.BGCPUPool != nil {
+		if err := node.helperRuntime.BGCPUPool.Start(ctx); err != nil {
+			t.Fatalf("bgCPUPool.Start: %v", err)
+		}
+	}
 
 	var libID int64
 	if err := adminPool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Movies', 'movie', $1) RETURNING id`, mediaRoot).Scan(&libID); err != nil {

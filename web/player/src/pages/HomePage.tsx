@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { useQuery, useQueryCache, type UseQueryResult } from '@goby/shared/queryCache';
 import { EmptyState } from '../components/EmptyState';
 import { Icon } from '../components/Icons';
-import { api, type HomeResponse, type ItemSummary, type LibraryView } from '../lib/api.ts';
+import { api, safeResolveMediaUrl, type HomeResponse, type ItemSummary, type LibraryView } from '../lib/api.ts';
 import { progressPercent } from '../lib/format.ts';
 import { useStageDeckGestures, type DeckDirection } from '../lib/stageDeckGestures.ts';
 import { HomeStageBackdrop } from '../components/HomeStageBackdrop';
@@ -97,7 +97,7 @@ function canPlay(item: ItemSummary): boolean {
 function HomeArtwork({ item }: { item: ItemSummary }) {
   const [failedSrc, setFailedSrc] = useState('');
   const signedUrl = item.backdrop_url || item.poster_url;
-  const src = signedUrl ? api.resolveMediaUrl(signedUrl) : '';
+  const src = safeResolveMediaUrl(api, signedUrl) ?? '';
   if (src && src !== failedSrc) {
     return (
       <img

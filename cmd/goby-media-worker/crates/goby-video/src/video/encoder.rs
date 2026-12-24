@@ -1304,6 +1304,7 @@ pub(crate) fn build_vulkan_encoder_opts(
 mod tests {
     use super::*;
     use crate::session::CachedPlaceboVideoState;
+    use goby_placebo::{GpuBitmapOverlayCache, GpuMonoOverlayCache};
     use std::ffi::CStr;
 
     fn dict_get(dict: &mut AvDict, key: &str) -> Option<String> {
@@ -1545,6 +1546,8 @@ mod tests {
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
+                    bmp_cache: GpuBitmapOverlayCache::new(),
+                    mono_cache: GpuMonoOverlayCache::new(),
                     hdr_mdcv: None,
                     hdr_clli: None,
                 }),
@@ -1567,6 +1570,8 @@ mod tests {
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
+                    bmp_cache: GpuBitmapOverlayCache::new(),
+                    mono_cache: GpuMonoOverlayCache::new(),
                     hdr_mdcv: None,
                     hdr_clli: None,
                 }),
@@ -1589,6 +1594,8 @@ mod tests {
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
+                    bmp_cache: GpuBitmapOverlayCache::new(),
+                    mono_cache: GpuMonoOverlayCache::new(),
                     hdr_mdcv: None,
                     hdr_clli: None,
                 }),
@@ -1615,6 +1622,8 @@ mod tests {
                     output_key: sw_key,
                     dst_sar: rational(1, 1),
                     ass: None,
+                    bmp_cache: GpuBitmapOverlayCache::new(),
+                    mono_cache: GpuMonoOverlayCache::new(),
                     hdr_mdcv: None,
                     hdr_clli: None,
                 }),
@@ -1680,6 +1689,8 @@ mod tests {
                 output_key: sw_key,
                 dst_sar: rational(1, 1),
                 ass: None,
+                bmp_cache: GpuBitmapOverlayCache::new(),
+                mono_cache: GpuMonoOverlayCache::new(),
                 hdr_mdcv: Some([7u8; 24]),
                 hdr_clli: Some([3u8; 4]),
             }),

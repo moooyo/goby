@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -217,34 +218,42 @@ type NaturalGOPPlaylistSpec struct {
 	StartMS           int64
 	Segments          []cmaf.SegmentSpec
 	SegmentURI        func(index int, seg cmaf.SegmentSpec) string
+	SegmentURIPrefix  string // optional zero-alloc URI template prefix (e.g. "seg/"); used when SegmentURI == nil
+	SegmentURISuffix  string // optional zero-alloc URI template suffix (e.g. ".m4s?ticket=..."); validated once
 	TargetDurationSec int
 }
 
 // BuildNaturalGOPPlaylist generates an HLS v7 CMAF VOD media playlist over
 // natural keyframe-aligned segments (Tier 1 Remux / Tier 2 Hybrid video track).
 func BuildNaturalGOPPlaylist(spec NaturalGOPPlaylistSpec) ([]byte, error) {
-	if !ValidManifestURI(spec.InitURI) || spec.SegmentURI == nil || len(spec.Segments) == 0 || spec.StartMS < 0 {
+	useTemplate := spec.SegmentURI == nil
+	if !ValidManifestURI(spec.InitURI) || len(spec.Segments) == 0 || spec.StartMS < 0 {
 		return nil, ErrInvalidManifest
 	}
 	if len(spec.Segments) > MaxManifestSegments {
 		return nil, ErrManifestLimit
 	}
+	if useTemplate && !validSegmentURITemplate(spec.SegmentURIPrefix, spec.SegmentURISuffix, len(spec.Segments)) {
+		return nil, ErrInvalidManifest
+	}
 
-	segments := append([]cmaf.SegmentSpec(nil), spec.Segments...)
-	var totalMS int64
-	for _, seg := range segments {
+	var totalMS, maxDurMS int64
+	for _, seg := range spec.Segments {
 		durMS := seg.DurationMS()
 		if durMS <= 0 {
 			return nil, ErrInvalidManifest
 		}
 		totalMS += durMS
+		if durMS > maxDurMS {
+			maxDurMS = durMS
+		}
 	}
 	if spec.StartMS >= totalMS {
 		return nil, ErrInvalidManifest
 	}
 
 	targetSec := spec.TargetDurationSec
-	computedTarget := TargetDurationSeconds(segments)
+	computedTarget := int(max(int64(1), (maxDurMS+cmaf.MillisecondsPerSecond/2)/cmaf.MillisecondsPerSecond))
 	if targetSec <= 0 {
 		targetSec = computedTarget
 	} else if targetSec < computedTarget {
@@ -255,8 +264,10 @@ func BuildNaturalGOPPlaylist(spec NaturalGOPPlaylistSpec) ([]byte, error) {
 		targetDurationSec: targetSec,
 		startMS:           spec.StartMS,
 		initURI:           spec.InitURI,
-		segments:          segments,
+		segments:          spec.Segments,
 		segmentURI:        spec.SegmentURI,
+		segURIPrefix:      spec.SegmentURIPrefix,
+		segURISuffix:      spec.SegmentURISuffix,
 	})
 }
 
@@ -269,6 +280,8 @@ type FixedGridPlaylistSpec struct {
 	InitURI           string
 	PerSegmentInitURI func(index int) string
 	SegmentURI        func(index int, startMS, durMS int64) string
+	SegmentURIPrefix  string // optional zero-alloc URI template prefix (e.g. "seg/"); used when SegmentURI == nil
+	SegmentURISuffix  string // optional zero-alloc URI template suffix (e.g. ".m4s?ticket=..."); validated once
 	Discontinuity     bool
 }
 
@@ -276,7 +289,8 @@ type FixedGridPlaylistSpec struct {
 // deterministically from spec.DurationMS on a fixed grid (default 4,000 ms) in
 // 0ms without probing keyframes or spawning FFmpeg.
 func BuildFixedGridPlaylist(spec FixedGridPlaylistSpec) ([]byte, error) {
-	if spec.DurationMS <= 0 || spec.StartMS < 0 || spec.StartMS >= spec.DurationMS || spec.SegmentURI == nil {
+	useTemplate := spec.SegmentURI == nil
+	if spec.DurationMS <= 0 || spec.StartMS < 0 || spec.StartMS >= spec.DurationMS {
 		return nil, ErrInvalidManifest
 	}
 	if spec.PerSegmentInitURI == nil && !ValidManifestURI(spec.InitURI) {
@@ -284,24 +298,44 @@ func BuildFixedGridPlaylist(spec FixedGridPlaylistSpec) ([]byte, error) {
 	}
 
 	schedule := cmaf.NewFixedGridSchedule(spec.DurationMS, spec.GridMS)
-	if schedule.Count() > MaxManifestSegments {
+	count := int(schedule.Count())
+	if count > MaxManifestSegments {
 		return nil, ErrManifestLimit
 	}
-	segments := make([]cmaf.SegmentSpec, schedule.Count())
-	for i := range segments {
-		segments[i], _ = schedule.SegmentAt(int64(i))
+	if count <= 0 {
+		return nil, ErrInvalidManifest
+	}
+	if useTemplate && !validSegmentURITemplate(spec.SegmentURIPrefix, spec.SegmentURISuffix, count) {
+		return nil, ErrInvalidManifest
 	}
 
+	firstSeg, _ := schedule.SegmentAt(0)
+	maxDurMS := firstSeg.DurationMS()
+	if count > 1 {
+		lastSeg, _ := schedule.SegmentAt(int64(count - 1))
+		if d := lastSeg.DurationMS(); d > maxDurMS {
+			maxDurMS = d
+		}
+	}
+	targetSec := int(max(int64(1), (maxDurMS+cmaf.MillisecondsPerSecond/2)/cmaf.MillisecondsPerSecond))
+
+	var segURIFn func(index int, seg cmaf.SegmentSpec) string
+	if spec.SegmentURI != nil {
+		segURIFn = func(index int, seg cmaf.SegmentSpec) string {
+			return spec.SegmentURI(index, seg.StartMS, seg.DurationMS())
+		}
+	}
 	return writeVODMediaPlaylist(vodMediaPlaylistConfig{
-		targetDurationSec: TargetDurationSeconds(segments),
+		targetDurationSec: targetSec,
 		startMS:           spec.StartMS,
 		initURI:           spec.InitURI,
 		perSegmentInitURI: spec.PerSegmentInitURI,
 		discontinuity:     spec.Discontinuity,
-		segments:          segments,
-		segmentURI: func(index int, seg cmaf.SegmentSpec) string {
-			return spec.SegmentURI(index, seg.StartMS, seg.DurationMS())
-		},
+		fixedSchedule:     schedule,
+		fixedCount:        count,
+		segmentURI:        segURIFn,
+		segURIPrefix:      spec.SegmentURIPrefix,
+		segURISuffix:      spec.SegmentURISuffix,
 	})
 }
 
@@ -312,49 +346,112 @@ type vodMediaPlaylistConfig struct {
 	perSegmentInitURI func(index int) string
 	discontinuity     bool
 	segments          []cmaf.SegmentSpec
+	fixedSchedule     cmaf.FixedGridSchedule
+	fixedCount        int
 	segmentURI        func(index int, seg cmaf.SegmentSpec) string
+	segURIPrefix      string
+	segURISuffix      string
+}
+
+func validSegmentURITemplate(prefix, suffix string, count int) bool {
+	if prefix == "" && suffix == "" {
+		return false
+	}
+	// Keep digit interpolation out of query/percent escapes so validating index 0
+	// guarantees every index 0..count-1 produces a valid manifest URI.
+	if strings.ContainsAny(prefix, "?%") {
+		return false
+	}
+	if !ValidManifestURI(prefix + "0" + suffix) {
+		return false
+	}
+	maxDigits := 1
+	for n := max(0, count-1); n >= 10; n /= 10 {
+		maxDigits++
+	}
+	return len(prefix)+maxDigits+len(suffix) <= MaxURLBytes
 }
 
 func writeVODMediaPlaylist(cfg vodMediaPlaylistConfig) ([]byte, error) {
-	var b strings.Builder
-	b.Grow(256 + len(cfg.segments)*56)
-	fmt.Fprintf(&b,
-		"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n",
-		cfg.targetDurationSec,
+	const (
+		headerPrefix = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:"
+		headerSuffix = "\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+		endList      = "#EXT-X-ENDLIST\n"
 	)
-	if cfg.perSegmentInitURI == nil {
-		fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", cfg.initURI)
-	}
-	if cfg.startMS > 0 {
-		fmt.Fprintf(&b, "#EXT-X-START:TIME-OFFSET=%s,PRECISE=YES\n", FormatDurationMS(cfg.startMS))
+
+	count := len(cfg.segments)
+	useFixed := count == 0 && cfg.fixedCount > 0
+	if useFixed {
+		count = cfg.fixedCount
 	}
 
-	const endList = "#EXT-X-ENDLIST\n"
-	var entry strings.Builder
-	for i, seg := range cfg.segments {
-		segURI := cfg.segmentURI(i, seg)
-		if !ValidManifestURI(segURI) {
-			return nil, ErrInvalidManifest
+	perSegEst := 56
+	if cfg.segmentURI == nil {
+		perSegEst = 24 + len(cfg.segURIPrefix) + len(cfg.segURISuffix)
+	}
+	if cfg.discontinuity {
+		perSegEst += 22
+	}
+	if cfg.perSegmentInitURI != nil {
+		perSegEst += 40
+	}
+	estCap := min(256+len(cfg.initURI)+count*perSegEst, MaxManifestBytes+1)
+	buf := make([]byte, 0, estCap)
+
+	buf = append(buf, headerPrefix...)
+	buf = strconv.AppendInt(buf, int64(cfg.targetDurationSec), 10)
+	buf = append(buf, headerSuffix...)
+	if cfg.perSegmentInitURI == nil {
+		buf = append(buf, "#EXT-X-MAP:URI="...)
+		buf = strconv.AppendQuote(buf, cfg.initURI)
+		buf = append(buf, '\n')
+	}
+	if cfg.startMS > 0 {
+		buf = append(buf, "#EXT-X-START:TIME-OFFSET="...)
+		buf = appendDurationMS(buf, cfg.startMS)
+		buf = append(buf, ",PRECISE=YES\n"...)
+	}
+
+	for i := range count {
+		var seg cmaf.SegmentSpec
+		if useFixed {
+			seg, _ = cfg.fixedSchedule.SegmentAt(int64(i))
+		} else {
+			seg = cfg.segments[i]
 		}
-		entry.Reset()
 		if cfg.discontinuity && i > 0 {
-			entry.WriteString("#EXT-X-DISCONTINUITY\n")
+			buf = append(buf, "#EXT-X-DISCONTINUITY\n"...)
 		}
 		if cfg.perSegmentInitURI != nil {
 			initURI := cfg.perSegmentInitURI(i)
 			if !ValidManifestURI(initURI) {
 				return nil, ErrInvalidManifest
 			}
-			fmt.Fprintf(&entry, "#EXT-X-MAP:URI=%q\n", initURI)
+			buf = append(buf, "#EXT-X-MAP:URI="...)
+			buf = strconv.AppendQuote(buf, initURI)
+			buf = append(buf, '\n')
 		}
-		fmt.Fprintf(&entry, "#EXTINF:%s,\n%s\n", FormatDurationMS(seg.DurationMS()), segURI)
-		if entry.Len()+len(endList) > MaxManifestBytes-b.Len() {
+		buf = append(buf, "#EXTINF:"...)
+		buf = appendDurationMS(buf, seg.DurationMS())
+		buf = append(buf, ",\n"...)
+		if cfg.segmentURI != nil {
+			segURI := cfg.segmentURI(i, seg)
+			if !ValidManifestURI(segURI) {
+				return nil, ErrInvalidManifest
+			}
+			buf = append(buf, segURI...)
+		} else {
+			buf = append(buf, cfg.segURIPrefix...)
+			buf = strconv.AppendInt(buf, int64(i), 10)
+			buf = append(buf, cfg.segURISuffix...)
+		}
+		buf = append(buf, '\n')
+		if len(buf)+len(endList) > MaxManifestBytes {
 			return nil, ErrManifestLimit
 		}
-		b.WriteString(entry.String())
 	}
-	b.WriteString(endList)
-	return []byte(b.String()), nil
+	buf = append(buf, endList...)
+	return buf, nil
 }
 
 // TargetDurationSeconds computes the minimum valid RFC 8216 EXT-X-TARGETDURATION
@@ -374,13 +471,21 @@ func TargetDurationSeconds(segments []cmaf.SegmentSpec) int {
 	return int(maxSec)
 }
 
-// FormatDurationMS formats a non-negative duration in milliseconds as
-// fixed 3-decimal-place seconds (e.g. 4000 -> "4.000") for EXTINF / EXT-X-START.
-func FormatDurationMS(ms int64) string {
+func appendDurationMS(dst []byte, ms int64) []byte {
 	if ms < 0 {
 		ms = 0
 	}
-	return fmt.Sprintf("%d.%03d", ms/cmaf.MillisecondsPerSecond, ms%cmaf.MillisecondsPerSecond)
+	sec := ms / cmaf.MillisecondsPerSecond
+	rem := ms % cmaf.MillisecondsPerSecond
+	dst = strconv.AppendInt(dst, sec, 10)
+	return append(dst, '.', byte('0'+rem/100), byte('0'+(rem/10)%10), byte('0'+rem%10))
+}
+
+// FormatDurationMS formats a non-negative duration in milliseconds as
+// fixed 3-decimal-place seconds (e.g. 4000 -> "4.000") for EXTINF / EXT-X-START.
+func FormatDurationMS(ms int64) string {
+	var tmp [24]byte
+	return string(appendDurationMS(tmp[:0], ms))
 }
 
 // ValidManifestURI validates a path-relative or single-slash root-relative ASCII

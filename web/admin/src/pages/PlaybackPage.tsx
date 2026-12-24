@@ -10,6 +10,7 @@ import type {
 } from '../api/adminClient';
 import { AdminIcon } from '../components/AdminIcons';
 import { useToast } from '../components/ToastStack';
+import '../styles/playback.css';
 import {
   buildTracePipelineLines,
   countStreamsByTier,

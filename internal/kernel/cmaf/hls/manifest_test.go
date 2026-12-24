@@ -337,3 +337,143 @@ func TestBuildNaturalGOPPlaylistTargetDurationAndByteLimit(t *testing.T) {
 		t.Fatalf("expected ErrManifestLimit for oversized playlist body, got %v", err)
 	}
 }
+
+func TestBuildVODPlaylistZeroAllocTemplateMatchesCallbackAndValidatesOnce(t *testing.T) {
+	segs := []cmaf.SegmentSpec{
+		{StartMS: 0, EndMS: 4004},
+		{StartMS: 4004, EndMS: 8510},
+		{StartMS: 8510, EndMS: 10260},
+	}
+	tq := "ticket=v1.abc123_XYZ"
+
+	cbNat, err := BuildNaturalGOPPlaylist(NaturalGOPPlaylistSpec{
+		InitURI:  "init.mp4?" + tq,
+		StartMS:  2500,
+		Segments: segs,
+		SegmentURI: func(i int, _ cmaf.SegmentSpec) string {
+			return fmt.Sprintf("seg/%d.m4s?%s", i, tq)
+		},
+	})
+	if err != nil {
+		t.Fatalf("callback BuildNaturalGOPPlaylist: %v", err)
+	}
+	tmplNat, err := BuildNaturalGOPPlaylist(NaturalGOPPlaylistSpec{
+		InitURI:          "init.mp4?" + tq,
+		StartMS:          2500,
+		Segments:         segs,
+		SegmentURIPrefix: "seg/",
+		SegmentURISuffix: ".m4s?" + tq,
+	})
+	if err != nil {
+		t.Fatalf("template BuildNaturalGOPPlaylist: %v", err)
+	}
+	if string(tmplNat) != string(cbNat) {
+		t.Fatalf("template natural playlist mismatch:\ngot:\n%s\nwant:\n%s", tmplNat, cbNat)
+	}
+
+	cbFixed, err := BuildFixedGridPlaylist(FixedGridPlaylistSpec{
+		DurationMS: 10_500,
+		GridMS:     4_000,
+		StartMS:    4_000,
+		InitURI:    "init.mp4?" + tq,
+		SegmentURI: func(i int, _, _ int64) string {
+			return fmt.Sprintf("seg/%d.m4s?%s", i, tq)
+		},
+	})
+	if err != nil {
+		t.Fatalf("callback BuildFixedGridPlaylist: %v", err)
+	}
+	tmplFixed, err := BuildFixedGridPlaylist(FixedGridPlaylistSpec{
+		DurationMS:       10_500,
+		GridMS:           4_000,
+		StartMS:          4_000,
+		InitURI:          "init.mp4?" + tq,
+		SegmentURIPrefix: "seg/",
+		SegmentURISuffix: ".m4s?" + tq,
+	})
+	if err != nil {
+		t.Fatalf("template BuildFixedGridPlaylist: %v", err)
+	}
+	if string(tmplFixed) != string(cbFixed) {
+		t.Fatalf("template fixed playlist mismatch:\ngot:\n%s\nwant:\n%s", tmplFixed, cbFixed)
+	}
+
+	// Unsafe template prefix/suffix must be rejected.
+	for _, tc := range []struct{ prefix, suffix string }{
+		{"../seg/", ".m4s"},
+		{"seg/", ".m4s?ticket=bad\r\n#EXT-X-KEY"},
+		{"seg?x=", ".m4s"},
+		{"", ""},
+	} {
+		if _, err := BuildFixedGridPlaylist(FixedGridPlaylistSpec{
+			DurationMS:       8_000,
+			InitURI:          "init.mp4",
+			SegmentURIPrefix: tc.prefix,
+			SegmentURISuffix: tc.suffix,
+		}); !errors.Is(err, ErrInvalidManifest) {
+			t.Fatalf("expected ErrInvalidManifest for template (%q, %q), got %v", tc.prefix, tc.suffix, err)
+		}
+	}
+
+	// Verify 1800-segment VOD playlist allocates <= 16 objects total (vs ~18,000+ previously).
+	longSegs := make([]cmaf.SegmentSpec, 1800)
+	for i := range longSegs {
+		longSegs[i] = cmaf.SegmentSpec{StartMS: int64(i) * 4000, EndMS: int64(i+1) * 4000}
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		out, berr := BuildNaturalGOPPlaylist(NaturalGOPPlaylistSpec{
+			InitURI:          "init.mp4?" + tq,
+			Segments:         longSegs,
+			SegmentURIPrefix: "seg/",
+			SegmentURISuffix: ".m4s?" + tq,
+		})
+		if berr != nil || len(out) == 0 {
+			t.Fatalf("BuildNaturalGOPPlaylist(1800): err=%v len=%d", berr, len(out))
+		}
+	})
+	if allocs > 16 {
+		t.Fatalf("BuildNaturalGOPPlaylist(1800 segments) allocated %.1f allocs/op, want <= 16", allocs)
+	}
+}
+
+func BenchmarkBuildVODPlaylist_1800Segments(b *testing.B) {
+	const numSegs = 1800
+	segs := make([]cmaf.SegmentSpec, numSegs)
+	for i := range segs {
+		segs[i] = cmaf.SegmentSpec{StartMS: int64(i) * 4000, EndMS: int64(i+1) * 4000}
+	}
+	const tq = "ticket=v1.eyJhIjoxLCJzIjoyfQ.deadbeef0123456789abcdef"
+
+	b.Run("NaturalGOP_Template", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			out, err := BuildNaturalGOPPlaylist(NaturalGOPPlaylistSpec{
+				InitURI:          "init.mp4?" + tq,
+				Segments:         segs,
+				SegmentURIPrefix: "seg/",
+				SegmentURISuffix: ".m4s?" + tq,
+			})
+			if err != nil || len(out) == 0 {
+				b.Fatalf("BuildNaturalGOPPlaylist: err=%v", err)
+			}
+		}
+	})
+
+	b.Run("FixedGrid_Template", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			out, err := BuildFixedGridPlaylist(FixedGridPlaylistSpec{
+				DurationMS:       numSegs * 4000,
+				GridMS:           4000,
+				InitURI:          "init.mp4?" + tq,
+				SegmentURIPrefix: "seg/",
+				SegmentURISuffix: ".m4s?" + tq,
+			})
+			if err != nil || len(out) == 0 {
+				b.Fatalf("BuildFixedGridPlaylist: err=%v", err)
+			}
+		}
+	})
+}

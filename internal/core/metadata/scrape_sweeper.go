@@ -15,8 +15,44 @@ const (
 	defaultMetadataScrapeConcurrency   = 2
 	defaultMetadataScrapeFallbackDelay = 30 * time.Second
 	defaultMetadataScrapePressureDelay = 250 * time.Millisecond
-	maxMetadataScrapeAttempts          = 5
+	// maxMetadataScrapeAttempts must match the literal `< 5` predicate in
+	// catalog_items_metadata_scrape_pending_idx (0001_baseline.sql) and
+	// claimPendingMetadataScrapeItemsSQL so PostgreSQL generic plans use the partial index.
+	maxMetadataScrapeAttempts = 5
 )
+
+// Compile-time check that maxMetadataScrapeAttempts stays locked to the partial index literal 5.
+const _ = uint(5-maxMetadataScrapeAttempts) + uint(maxMetadataScrapeAttempts-5)
+
+const claimPendingMetadataScrapeItemsSQL = `
+	SELECT
+		ci.id,
+		ci.library_id,
+		ci.kind,
+		ci.title,
+		COALESCE(ps.title, ''),
+		COALESCE(ci.release_year, 0),
+		COALESCE(co.group_num, 0),
+		COALESCE(co.item_num, 0),
+		ci.metadata_scrape_attempts
+	FROM catalog_items ci
+	LEFT JOIN LATERAL (
+		SELECT series_id, group_num, item_num
+		FROM catalog_orderings
+		WHERE item_id = ci.id
+		ORDER BY (scheme = 'aired') DESC, scheme ASC
+		LIMIT 1
+	) co ON ci.kind IN ('season', 'episode')
+	LEFT JOIN catalog_items ps
+	  ON ps.id = co.series_id
+	 AND ps.deleted_at IS NULL
+	WHERE ci.deleted_at IS NULL
+	  AND ci.metadata_scrape_pending
+	  AND ci.metadata_scrape_attempts < 5
+	  AND (ci.metadata_scrape_next_retry_at IS NULL OR ci.metadata_scrape_next_retry_at <= now())
+	  AND ci.id > $1
+	ORDER BY ci.id ASC
+	LIMIT $2`
 
 var metadataScrapeRetryBackoffs = [...]time.Duration{
 	1 * time.Minute,
@@ -97,37 +133,7 @@ func (r *PGRepository) ClaimPendingMetadataScrapeItems(ctx context.Context, afte
 	if limit <= 0 {
 		limit = defaultMetadataScrapeBatchSize
 	}
-	rows, err := r.pool.Query(ctx, `
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			ci.title,
-			COALESCE(ps.title, ''),
-			COALESCE(ci.release_year, 0),
-			COALESCE(co.group_num, 0),
-			COALESCE(co.item_num, 0),
-			ci.metadata_scrape_attempts
-		FROM catalog_items ci
-		LEFT JOIN LATERAL (
-			SELECT series_id, group_num, item_num
-			FROM catalog_orderings
-			WHERE item_id = ci.id
-			ORDER BY (scheme = 'aired') DESC, scheme ASC
-			LIMIT 1
-		) co ON ci.kind IN ('season', 'episode')
-		LEFT JOIN catalog_items ps
-		  ON ps.id = co.series_id
-		 AND ps.deleted_at IS NULL
-		WHERE ci.deleted_at IS NULL
-		  AND ci.metadata_scrape_pending
-		  AND ci.metadata_scrape_attempts < $3
-		  AND (ci.metadata_scrape_next_retry_at IS NULL OR ci.metadata_scrape_next_retry_at <= now())
-		  AND ci.id > $1
-		ORDER BY ci.id ASC
-		LIMIT $2`,
-		afterID, limit, maxMetadataScrapeAttempts,
-	)
+	rows, err := r.pool.Query(ctx, claimPendingMetadataScrapeItemsSQL, afterID, limit)
 	if err != nil {
 		return nil, err
 	}

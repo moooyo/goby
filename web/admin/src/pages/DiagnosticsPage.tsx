@@ -32,6 +32,7 @@ import {
   rescanActionKey,
   resolveDuplicateTargetId,
 } from './diagnostics/diagnosticsHelpers';
+import '../styles/diagnostics.css';
 
 export interface DiagnosticsPageProps {
   client: AdminClient;
@@ -108,29 +109,29 @@ export function DiagnosticsPage({
     });
   }, []);
 
+  const categoryRef = useRef(category);
+  categoryRef.current = category;
+  const debouncedQueryRef = useRef(debouncedQuery);
+  debouncedQueryRef.current = debouncedQuery;
+
   // Sync active category tab when navigated via #/diagnostics?category=<tab>.
   useEffect(() => {
-    if (initialCategory) {
-      setCategory((prev) => {
-        if (prev !== initialCategory) {
-          setOffset(0);
-          return initialCategory;
-        }
-        return prev;
-      });
+    if (initialCategory && categoryRef.current !== initialCategory) {
+      categoryRef.current = initialCategory;
+      setCategory(initialCategory);
+      setOffset(0);
     }
   }, [initialCategory]);
 
   // Debounce text search input
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setDebouncedQuery((prev) => {
-        const next = searchInput.trim();
-        if (prev !== next) {
-          setOffset(0);
-        }
-        return next;
-      });
+      const next = searchInput.trim();
+      if (debouncedQueryRef.current !== next) {
+        debouncedQueryRef.current = next;
+        setDebouncedQuery(next);
+        setOffset(0);
+      }
     }, 250);
     return () => window.clearTimeout(timer);
   }, [searchInput]);

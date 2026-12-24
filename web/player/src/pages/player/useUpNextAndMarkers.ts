@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, type ItemSummary, type PlaybackMarker, type PlaybackSessionResponse } from '../../lib/api.ts';
+import { useQueryCache } from '@goby/shared/queryCache';
 import {
-  DEFAULT_UP_NEXT_COUNTDOWN_SEC,
-  shouldShowUpNext,
-  shouldTickUpNextCountdown,
-} from '../../lib/upNext.ts';
+  api,
+  safeResolveMediaUrl,
+  type ItemSummary,
+  type PlaybackMarker,
+  type PlaybackSessionResponse,
+} from '../../lib/api.ts';
+import { shouldShowUpNext } from '../../lib/upNext.ts';
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
 import type { PlaybackClock } from './playbackClock.ts';
 import { formatMarkerNounZh } from './playerLabels.ts';
@@ -23,7 +26,6 @@ export interface UseUpNextAndMarkersOptions {
   error: string;
   playbackClock: PlaybackClock;
   durationMs: number;
-  paused: boolean;
   ended: boolean;
   prefs: UserPlaybackPrefs;
   onUpdatePrefs?: (patch: Partial<UserPlaybackPrefs>) => Promise<void>;
@@ -47,7 +49,6 @@ export function useUpNextAndMarkers({
   error,
   playbackClock,
   durationMs,
-  paused,
   ended,
   prefs,
   onUpdatePrefs,
@@ -57,8 +58,8 @@ export function useUpNextAndMarkers({
   seekToMs,
   onNotify,
 }: UseUpNextAndMarkersOptions) {
+  const queryCache = useQueryCache();
   const [upNextDismissed, setUpNextDismissed] = useState(false);
-  const [upNextCountdown, setUpNextCountdown] = useState<number>(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
   const [autoPlayNext, setAutoPlayNext] = useState<boolean>(prefs.auto_play_next);
   const [upNextVisible, setUpNextVisible] = useState(false);
   const [activeMarker, setActiveMarker] = useState<PlaybackMarker | undefined>(undefined);
@@ -73,7 +74,6 @@ export function useUpNextAndMarkers({
 
   useEffect(() => {
     setUpNextDismissed(false);
-    setUpNextCountdown(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
     setUpNextVisible(false);
     setActiveMarker(undefined);
     setUndoAutoSkip(null);
@@ -132,7 +132,8 @@ export function useUpNextAndMarkers({
       );
       setActiveMarker((prev) => (isSameMarker(prev, nextMarker) ? prev : nextMarker));
 
-      // Silently pre-warm next episode metadata in the final 60s so transitions feel instant.
+      // Silently pre-warm next episode metadata in QueryCache in the final 60s
+      // so switching to the next episode gets an immediate cache hit.
       if (
         nextEpisode &&
         prefetchedNextIdRef.current !== nextEpisode.id &&
@@ -140,7 +141,11 @@ export function useUpNextAndMarkers({
         effectiveDurMs - posMs <= 60_000
       ) {
         prefetchedNextIdRef.current = nextEpisode.id;
-        void api.getItem(nextEpisode.id).catch(() => undefined);
+        void queryCache
+          .fetch(['item', nextEpisode.id], (signal) => api.getItem(nextEpisode.id, signal), {
+            staleTimeMs: 60_000,
+          })
+          .catch(() => undefined);
       }
     };
 
@@ -148,6 +153,7 @@ export function useUpNextAndMarkers({
     return playbackClock.subscribe(evaluate);
   }, [
     playbackClock,
+    queryCache,
     nextEpisode,
     onPlayItem,
     upNextDismissed,
@@ -159,35 +165,6 @@ export function useUpNextAndMarkers({
     ended,
     creditsMarker,
   ]);
-
-  // Reset Up Next countdown only when card hides or auto-play is disabled.
-  useEffect(() => {
-    if (!upNextVisible || !autoPlayNext) {
-      setUpNextCountdown(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
-    }
-  }, [upNextVisible, autoPlayNext]);
-
-  // Tick Up Next countdown only while playing (or after video ended); pause cleanly when user pauses!
-  const upNextShouldTick = shouldTickUpNextCountdown({
-    visible: upNextVisible,
-    autoPlayNext,
-    paused,
-    ended,
-  });
-
-  useEffect(() => {
-    if (!upNextShouldTick) return undefined;
-    const timer = window.setInterval(() => {
-      setUpNextCountdown((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [upNextShouldTick]);
-
-  useEffect(() => {
-    if (upNextShouldTick && upNextCountdown === 0) {
-      handlePlayNextEpisode();
-    }
-  }, [upNextShouldTick, upNextCountdown, handlePlayNextEpisode]);
 
   // Honor user auto-skip Intro / Recap / Credits preferences at most once per marker interval.
   useEffect(() => {
@@ -244,25 +221,13 @@ export function useUpNextAndMarkers({
     [onUpdatePrefs],
   );
 
-  const nextEpisodeThumbUrl = useMemo(() => {
-    const raw = nextEpisode?.backdrop_url || nextEpisode?.poster_url || '';
-    if (!raw) return '';
-    try {
-      return api.resolveMediaUrl(raw);
-    } catch {
-      return '';
-    }
-  }, [nextEpisode?.backdrop_url, nextEpisode?.poster_url]);
-
-  const upNextProgressPct = Math.max(
-    0,
-    Math.min(100, (upNextCountdown / DEFAULT_UP_NEXT_COUNTDOWN_SEC) * 100),
+  const nextEpisodeThumbUrl = useMemo(
+    () => safeResolveMediaUrl(api, nextEpisode?.backdrop_url || nextEpisode?.poster_url) ?? '',
+    [nextEpisode?.backdrop_url, nextEpisode?.poster_url],
   );
 
   return {
     upNextVisible,
-    upNextCountdown,
-    upNextProgressPct,
     autoPlayNext,
     nextEpisodeThumbUrl,
     activeMarker,

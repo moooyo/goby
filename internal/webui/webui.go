@@ -30,7 +30,7 @@ const (
 	cacheNoCache   = "no-cache"
 
 	cspPrefix  = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
-	connectSrc = "connect-src 'self' ws: wss:"
+	connectSrc = "connect-src 'self'"
 	cspSuffix  = "; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; frame-ancestors 'none'"
 
 	contentSecurityPolicy       = cspPrefix + connectSrc + cspSuffix
@@ -44,12 +44,11 @@ type Config struct {
 }
 
 type cachedAsset struct {
-	name          string
-	raw           []byte
-	gz            []byte
-	precompressed bool
-	etag          string
-	contentType   string
+	name        string
+	raw         []byte
+	gz          []byte
+	etag        string
+	contentType string
 }
 
 type spaAssets struct {
@@ -162,7 +161,6 @@ func buildSPAAssets(fsys fs.FS, immutable, skipAdminDir bool) *spaAssets {
 		if isCompressible(p) && len(raw) > 0 {
 			if gzRaw, gzErr := fs.ReadFile(fsys, p+".gz"); gzErr == nil && len(gzRaw) > 0 {
 				entry.gz = gzRaw
-				entry.precompressed = true
 			} else {
 				var buf bytes.Buffer
 				gw, gzErr := gzip.NewWriterLevel(&buf, gzip.BestCompression)

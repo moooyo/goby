@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -258,19 +257,13 @@ func (h *Handler) handleListJobs(_ http.ResponseWriter, r *http.Request, _ ident
 	if h.jobsQueue == nil && h.jobs == nil {
 		return JobsResponse{}, httpedge.ServiceUnavailable("job queue unavailable")
 	}
-	limit := defaultJobsLimit
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed <= 0 {
-			return JobsResponse{}, httpedge.BadRequest("limit must be a positive integer")
-		}
-		limit = parsed
-	}
-	if limit > maxJobsLimit {
-		limit = maxJobsLimit
+	limit, ok := httpedge.ParseIntQuery(r, "limit", defaultJobsLimit, 0, maxJobsLimit)
+	if !ok || limit <= 0 {
+		return JobsResponse{}, httpedge.BadRequest("limit must be a positive integer")
 	}
 
-	stateStr := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("state")))
+	q := r.URL.Query()
+	stateStr := strings.ToLower(strings.TrimSpace(q.Get("state")))
 	var state jobs.JobState
 	switch stateStr {
 	case "":
@@ -279,7 +272,7 @@ func (h *Handler) handleListJobs(_ http.ResponseWriter, r *http.Request, _ ident
 	default:
 		return JobsResponse{}, httpedge.BadRequest("state must be one of queued|running|done|failed")
 	}
-	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	kind := strings.TrimSpace(q.Get("kind"))
 
 	var (
 		list []jobs.Job
@@ -365,16 +358,9 @@ const (
 )
 
 func (h *Handler) handlePlaybackDiagnostics(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (PlaybackDiagnosticsResponse, error) {
-	limit := defaultDiagnosticsLimit
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed <= 0 {
-			return PlaybackDiagnosticsResponse{}, httpedge.BadRequest("limit must be a positive integer")
-		}
-		limit = parsed
-	}
-	if limit > maxDiagnosticsLimit {
-		limit = maxDiagnosticsLimit
+	limit, ok := httpedge.ParseIntQuery(r, "limit", defaultDiagnosticsLimit, 0, maxDiagnosticsLimit)
+	if !ok || limit <= 0 {
+		return PlaybackDiagnosticsResponse{}, httpedge.BadRequest("limit must be a positive integer")
 	}
 	return PlaybackDiagnosticsResponse{
 		Summary: h.diagnostics.Summary(),

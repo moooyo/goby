@@ -427,9 +427,14 @@ export class PlayerController {
     this.patchState({ playbackRate: nextRate });
   }
 
-  setNightMode(enabled: boolean): void {
+  setNightMode(enabled: boolean): boolean {
     this.nightMode = Boolean(enabled);
-    this.getActiveAdapter()?.setNightMode?.(this.nightMode);
+    const result = this.getActiveAdapter()?.setNightMode?.(this.nightMode);
+    return result !== false;
+  }
+
+  isDirectPcmActive(): boolean {
+    return this.getActiveAdapter()?.isDirectPcmActive?.() ?? false;
   }
 
   getNightMode(): boolean {

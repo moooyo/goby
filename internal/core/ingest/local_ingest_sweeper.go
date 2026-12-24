@@ -14,8 +14,40 @@ const (
 	defaultLocalIngestSweepConcurrency   = 2
 	defaultLocalIngestSweepFallbackDelay = 30 * time.Second
 	defaultLocalIngestPressureBackoff    = 250 * time.Millisecond
-	maxLocalIngestAttempts               = 5
+	// maxLocalIngestAttempts must match the literal `< 5` predicate in
+	// media_assets_local_ingest_pending_idx (0001_baseline.sql) and
+	// claimPendingLocalIngestAssetsSQL so PostgreSQL generic plans use the partial index.
+	maxLocalIngestAttempts = 5
 )
+
+// Compile-time check that maxLocalIngestAttempts stays locked to the partial index literal 5.
+const _ = uint(5-maxLocalIngestAttempts) + uint(maxLocalIngestAttempts-5)
+
+const claimPendingLocalIngestAssetsSQL = `
+	SELECT
+		ma.id,
+		ma.library_id,
+		COALESCE(v.item_id, 0),
+		ma.rel_path,
+		ma.media_revision,
+		ma.probe_source,
+		ma.local_ingest_attempts
+	FROM media_assets ma
+	LEFT JOIN LATERAL (
+		SELECT mv.item_id
+		FROM playable_segments ps
+		JOIN media_versions mv ON mv.id = ps.version_id
+		WHERE ps.asset_id = ma.id
+		ORDER BY mv.is_default DESC, ps.part_index ASC, mv.id ASC
+		LIMIT 1
+	) v ON TRUE
+	WHERE ma.status = 'active'
+	  AND ma.local_ingest_revision < ma.media_revision
+	  AND ma.local_ingest_attempts < 5
+	  AND (ma.local_ingest_next_retry_at IS NULL OR ma.local_ingest_next_retry_at <= now())
+	  AND ma.id > $1
+	ORDER BY ma.id ASC
+	LIMIT $2`
 
 var localIngestRetryBackoffs = [...]time.Duration{
 	1 * time.Minute,
@@ -69,33 +101,7 @@ func (r *PGRepository) ClaimPendingLocalIngestAssets(ctx context.Context, afterI
 	if limit <= 0 {
 		limit = defaultLocalIngestSweepBatchSize
 	}
-	rows, err := r.pool.Query(ctx, `
-		SELECT
-			ma.id,
-			ma.library_id,
-			COALESCE(v.item_id, 0),
-			ma.rel_path,
-			ma.media_revision,
-			ma.probe_source,
-			ma.local_ingest_attempts
-		FROM media_assets ma
-		LEFT JOIN LATERAL (
-			SELECT mv.item_id
-			FROM playable_segments ps
-			JOIN media_versions mv ON mv.id = ps.version_id
-			WHERE ps.asset_id = ma.id
-			ORDER BY mv.is_default DESC, ps.part_index ASC, mv.id ASC
-			LIMIT 1
-		) v ON TRUE
-		WHERE ma.status = 'active'
-		  AND ma.local_ingest_revision < ma.media_revision
-		  AND ma.local_ingest_attempts < $3
-		  AND (ma.local_ingest_next_retry_at IS NULL OR ma.local_ingest_next_retry_at <= now())
-		  AND ma.id > $1
-		ORDER BY ma.id ASC
-		LIMIT $2`,
-		afterID, limit, maxLocalIngestAttempts,
-	)
+	rows, err := r.pool.Query(ctx, claimPendingLocalIngestAssetsSQL, afterID, limit)
 	if err != nil {
 		return nil, err
 	}

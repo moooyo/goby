@@ -241,10 +241,6 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       ctx.lineWidth = 1.25;
       ctx.lineJoin = 'round';
       ctx.strokeStyle = 'rgba(0, 0, 0, 0.92)';
-      ctx.shadowBlur = 3;
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 1;
       const bp = baselineParamsRef.current;
       const bottomBaseline = showBottom
         ? computeBottomBaseline(
@@ -272,7 +268,6 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     };
     const observer = new ResizeObserver(resize);
     observer.observe(video);
-    observer.observe(canvas);
     const unsubscribe = controller.playbackClock.subscribe(schedule);
     const resets = ['seeking', 'seeked', 'emptied'];
     const metaEvents = ['loadedmetadata', 'resize'];

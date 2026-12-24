@@ -11,14 +11,22 @@ const (
 	bm25K1 = 1.2
 	bm25B  = 0.75
 
-	boostTitlePrefix     = 5.0
-	boostTitle           = 3.0
-	boostTitleCJK        = 3.0
-	boostMultiWordTitle  = 2.5
-	boostOriginalTitle   = 2.0
-	boostMultiWordOrig   = 1.8
-	boostExtraCJK        = 1.5
-	boostSearchExtra     = 1.0
+	boostTitlePrefix    = 5.0
+	boostTitle          = 3.0
+	boostTitleCJK       = 3.0
+	boostMultiWordTitle = 2.5
+	boostOriginalTitle  = 2.0
+	boostMultiWordOrig  = 1.8
+	boostExtraCJK       = 1.5
+	boostSearchExtra    = 1.0
+
+	// Tombstone compaction thresholds balance O(1) incremental deletes/upserts
+	// against bounded memory and exact posting-list lengths.
+	compactMinTombstones      = 256
+	compactMaxTombstones      = 2048
+	compactBatchTombstones    = 64
+	compactDirtyAllTombstones = 1024
+	compactShrinkMinCap       = 64
 )
 
 type freqPosting struct {
@@ -75,6 +83,19 @@ type memIndex struct {
 	freeSlots []uint32
 	itemToDoc map[int64]uint32
 	docCount  int
+
+	// Tombstoned doc slots are skipped during search (!rec.alive) and held out
+	// of freeSlots until compact() filters them out of dirty posting lists in a
+	// single linear pass.
+	tombstoneBits   []uint64
+	tombstonedSlots []uint32
+	dirtyAll        bool
+	dirtyTitle      map[string]struct{}
+	dirtyOrig       map[string]struct{}
+	dirtyExtra      map[string]struct{}
+	dirtyPrefix     map[string]struct{}
+	dirtyTitleCJK   map[string]struct{}
+	dirtyExtraCJK   map[string]struct{}
 
 	titlePostings       map[string][]freqPosting
 	origTitlePostings   map[string][]freqPosting
@@ -227,25 +248,6 @@ func insertFreqPosting(m map[string][]freqPosting, term string, docID uint32, tf
 	m[term] = list
 }
 
-func removeFreqPosting(m map[string][]freqPosting, term string, docID uint32) {
-	list := m[term]
-	if len(list) == 0 {
-		return
-	}
-	idx, found := slices.BinarySearchFunc(list, docID, func(p freqPosting, target uint32) int {
-		return cmp.Compare(p.docID, target)
-	})
-	if !found {
-		return
-	}
-	if len(list) == 1 {
-		delete(m, term)
-		return
-	}
-	copy(list[idx:], list[idx+1:])
-	m[term] = list[:len(list)-1]
-}
-
 func insertBasicPosting(m map[string][]uint32, term string, docID uint32) {
 	list := m[term]
 	n := len(list)
@@ -263,21 +265,56 @@ func insertBasicPosting(m map[string][]uint32, term string, docID uint32) {
 	m[term] = list
 }
 
-func removeBasicPosting(m map[string][]uint32, term string, docID uint32) {
-	list := m[term]
-	if len(list) == 0 {
-		return
+func (idx *memIndex) setTombstone(docID uint32) {
+	word := int(docID >> 6)
+	if word >= len(idx.tombstoneBits) {
+		grown := make([]uint64, word+1)
+		copy(grown, idx.tombstoneBits)
+		idx.tombstoneBits = grown
 	}
-	idx, found := slices.BinarySearch(list, docID)
-	if !found {
-		return
-	}
-	if len(list) == 1 {
-		delete(m, term)
-		return
-	}
-	copy(list[idx:], list[idx+1:])
-	m[term] = list[:len(list)-1]
+	idx.tombstoneBits[word] |= uint64(1) << (docID & 63)
+}
+
+func (idx *memIndex) isTombstoned(docID uint32) bool {
+	word := int(docID >> 6)
+	return word < len(idx.tombstoneBits) && (idx.tombstoneBits[word]&(uint64(1)<<(docID&63))) != 0
+}
+
+func (idx *memIndex) clearDirtySets() {
+	clear(idx.dirtyTitle)
+	clear(idx.dirtyOrig)
+	clear(idx.dirtyExtra)
+	clear(idx.dirtyPrefix)
+	clear(idx.dirtyTitleCJK)
+	clear(idx.dirtyExtraCJK)
+}
+
+func (idx *memIndex) resetEmpty() {
+	idx.docs = nil
+	idx.freeSlots = nil
+	clear(idx.itemToDoc)
+	idx.docCount = 0
+	idx.tombstoneBits = nil
+	idx.tombstonedSlots = nil
+	idx.dirtyAll = false
+	idx.dirtyTitle = nil
+	idx.dirtyOrig = nil
+	idx.dirtyExtra = nil
+	idx.dirtyPrefix = nil
+	idx.dirtyTitleCJK = nil
+	idx.dirtyExtraCJK = nil
+	idx.titlePostings = make(map[string][]freqPosting)
+	idx.origTitlePostings = make(map[string][]freqPosting)
+	idx.extraPostings = make(map[string][]freqPosting)
+	idx.titlePrefixPostings = make(map[string][]uint32)
+	idx.titleCJKPostings = make(map[string][]uint32)
+	idx.extraCJKPostings = make(map[string][]uint32)
+	idx.titleTokenTotal = 0
+	idx.titleDocCount = 0
+	idx.origTokenTotal = 0
+	idx.origDocCount = 0
+	idx.extraTokenTotal = 0
+	idx.extraDocCount = 0
 }
 
 func (idx *memIndex) allocSlot() uint32 {
@@ -299,115 +336,229 @@ func (idx *memIndex) deleteItemID(itemID int64) {
 	if !ok {
 		return
 	}
-	idx.removeDocSlot(docID)
+	idx.markTombstone(docID, true)
 }
 
-func (idx *memIndex) deleteLibrary(libraryID int64) {
+func (idx *memIndex) deleteLibrary(libraryID int64) int {
 	if libraryID <= 0 || idx.docCount == 0 {
-		return
+		return 0
 	}
+	var matched []uint32
 	for i := range idx.docs {
 		if idx.docs[i].alive && idx.docs[i].libraryID == libraryID {
-			idx.removeDocSlot(uint32(i))
+			matched = append(matched, uint32(i))
 		}
+	}
+	if len(matched) == 0 {
+		return 0
+	}
+	if len(matched) == idx.docCount {
+		idx.resetEmpty()
+		return len(matched)
+	}
+	trackDirty := !idx.dirtyAll && len(matched) <= compactMinTombstones && len(matched)*8 < len(idx.docs)
+	if !trackDirty {
+		idx.dirtyAll = true
+		idx.clearDirtySets()
+	}
+	for _, docID := range matched {
+		idx.markTombstone(docID, trackDirty)
+	}
+	return len(matched)
+}
+
+func addDirtyTerms(dst *map[string]struct{}, terms []string) {
+	if len(terms) == 0 {
+		return
+	}
+	m := *dst
+	if m == nil {
+		m = make(map[string]struct{}, len(terms)*2)
+		*dst = m
+	}
+	for _, t := range terms {
+		m[t] = struct{}{}
 	}
 }
 
-func (idx *memIndex) removeDocSlot(docID uint32) {
+func (idx *memIndex) markTombstone(docID uint32, trackDirty bool) {
 	rec := &idx.docs[docID]
 	if !rec.alive {
 		return
 	}
 	delete(idx.itemToDoc, rec.itemID)
 	idx.docCount--
-
 	if rec.titleLen > 0 {
 		idx.titleTokenTotal -= uint64(rec.titleLen)
 		idx.titleDocCount--
-		for _, tok := range uniqueTokens(extractFoldTokensFolded(rec.titleFolded)) {
-			removeFreqPosting(idx.titlePostings, tok, docID)
-		}
 	}
 	if rec.origLen > 0 {
 		idx.origTokenTotal -= uint64(rec.origLen)
 		idx.origDocCount--
-		for _, tok := range uniqueTokens(extractFoldTokensFolded(rec.origFolded)) {
-			removeFreqPosting(idx.origTitlePostings, tok, docID)
-		}
 	}
 	if rec.extraLen > 0 {
 		idx.extraTokenTotal -= uint64(rec.extraLen)
 		idx.extraDocCount--
-		for _, tok := range uniqueTokens(extractFoldTokensFolded(rec.extraFolded)) {
-			removeFreqPosting(idx.extraPostings, tok, docID)
-		}
 	}
 
-	seen := make(map[string]struct{}, 24)
-	for _, p := range extractEdgePrefixesFolded(rec.titleFolded) {
-		seen[p] = struct{}{}
-		removeBasicPosting(idx.titlePrefixPostings, p, docID)
-	}
-	if rec.origFolded != "" && rec.origFolded != rec.titleFolded {
-		for _, p := range extractEdgePrefixesFolded(rec.origFolded) {
-			if _, ok := seen[p]; !ok {
-				removeBasicPosting(idx.titlePrefixPostings, p, docID)
+	idx.setTombstone(docID)
+	idx.tombstonedSlots = append(idx.tombstonedSlots, docID)
+
+	if !idx.dirtyAll {
+		if !trackDirty || len(idx.tombstonedSlots) >= compactDirtyAllTombstones || (len(idx.docs) > 0 && len(idx.tombstonedSlots)*4 >= len(idx.docs)) {
+			idx.dirtyAll = true
+			idx.clearDirtySets()
+		} else {
+			if rec.titleLen > 0 {
+				addDirtyTerms(&idx.dirtyTitle, extractFoldTokensFolded(rec.titleFolded))
 			}
-		}
-	}
-
-	clear(seen)
-	for _, bg := range extractCJKBigramsFolded(rec.titleFolded) {
-		if _, ok := seen[bg]; !ok {
-			seen[bg] = struct{}{}
-			removeBasicPosting(idx.titleCJKPostings, bg, docID)
-		}
-	}
-	for _, bg := range extractCJKBigramsFolded(rec.origFolded) {
-		if _, ok := seen[bg]; !ok {
-			seen[bg] = struct{}{}
-			removeBasicPosting(idx.titleCJKPostings, bg, docID)
-		}
-	}
-
-	clear(seen)
-	for _, bg := range extractCJKBigramsFolded(rec.extraFolded) {
-		if _, ok := seen[bg]; !ok {
-			seen[bg] = struct{}{}
-			removeBasicPosting(idx.extraCJKPostings, bg, docID)
+			if rec.origLen > 0 {
+				addDirtyTerms(&idx.dirtyOrig, extractFoldTokensFolded(rec.origFolded))
+			}
+			if rec.extraLen > 0 {
+				addDirtyTerms(&idx.dirtyExtra, extractFoldTokensFolded(rec.extraFolded))
+			}
+			addDirtyTerms(&idx.dirtyPrefix, extractEdgePrefixesFolded(rec.titleFolded))
+			if rec.origFolded != "" && rec.origFolded != rec.titleFolded {
+				addDirtyTerms(&idx.dirtyPrefix, extractEdgePrefixesFolded(rec.origFolded))
+			}
+			addDirtyTerms(&idx.dirtyTitleCJK, extractCJKBigramsFolded(rec.titleFolded))
+			addDirtyTerms(&idx.dirtyTitleCJK, extractCJKBigramsFolded(rec.origFolded))
+			addDirtyTerms(&idx.dirtyExtraCJK, extractCJKBigramsFolded(rec.extraFolded))
 		}
 	}
 
 	*rec = docRecord{}
-	idx.freeSlots = append(idx.freeSlots, docID)
 }
 
-func uniqueTokens(tokens []string) []string {
-	if len(tokens) <= 1 {
-		return tokens
+func (idx *memIndex) compactFreqList(m map[string][]freqPosting, term string) {
+	list := m[term]
+	if len(list) == 0 {
+		return
 	}
-	seen := make(map[string]struct{}, len(tokens))
-	out := make([]string, 0, len(tokens))
-	for _, t := range tokens {
-		if _, ok := seen[t]; !ok {
-			seen[t] = struct{}{}
-			out = append(out, t)
+	w := 0
+	for _, p := range list {
+		if !idx.isTombstoned(p.docID) {
+			list[w] = p
+			w++
 		}
 	}
-	return out
+	if w == 0 {
+		delete(m, term)
+		return
+	}
+	if w < len(list) {
+		if cap(list) > compactShrinkMinCap && w*4 <= cap(list) {
+			m[term] = slices.Clone(list[:w])
+			return
+		}
+		clear(list[w:])
+		m[term] = list[:w]
+	}
 }
 
-func (idx *memIndex) insertTokenized(td *tokenizedDoc, replaceExisting bool) {
+func (idx *memIndex) compactBasicList(m map[string][]uint32, term string) {
+	list := m[term]
+	if len(list) == 0 {
+		return
+	}
+	w := 0
+	for _, docID := range list {
+		if !idx.isTombstoned(docID) {
+			list[w] = docID
+			w++
+		}
+	}
+	if w == 0 {
+		delete(m, term)
+		return
+	}
+	if w < len(list) {
+		if cap(list) > compactShrinkMinCap && w*4 <= cap(list) {
+			m[term] = slices.Clone(list[:w])
+			return
+		}
+		m[term] = list[:w]
+	}
+}
+
+func (idx *memIndex) compact() {
+	if len(idx.tombstonedSlots) == 0 {
+		return
+	}
+	if idx.docCount == 0 {
+		idx.resetEmpty()
+		return
+	}
+	if idx.dirtyAll {
+		for term := range idx.titlePostings {
+			idx.compactFreqList(idx.titlePostings, term)
+		}
+		for term := range idx.origTitlePostings {
+			idx.compactFreqList(idx.origTitlePostings, term)
+		}
+		for term := range idx.extraPostings {
+			idx.compactFreqList(idx.extraPostings, term)
+		}
+		for term := range idx.titlePrefixPostings {
+			idx.compactBasicList(idx.titlePrefixPostings, term)
+		}
+		for term := range idx.titleCJKPostings {
+			idx.compactBasicList(idx.titleCJKPostings, term)
+		}
+		for term := range idx.extraCJKPostings {
+			idx.compactBasicList(idx.extraCJKPostings, term)
+		}
+		idx.dirtyAll = false
+	} else {
+		for term := range idx.dirtyTitle {
+			idx.compactFreqList(idx.titlePostings, term)
+		}
+		for term := range idx.dirtyOrig {
+			idx.compactFreqList(idx.origTitlePostings, term)
+		}
+		for term := range idx.dirtyExtra {
+			idx.compactFreqList(idx.extraPostings, term)
+		}
+		for term := range idx.dirtyPrefix {
+			idx.compactBasicList(idx.titlePrefixPostings, term)
+		}
+		for term := range idx.dirtyTitleCJK {
+			idx.compactBasicList(idx.titleCJKPostings, term)
+		}
+		for term := range idx.dirtyExtraCJK {
+			idx.compactBasicList(idx.extraCJKPostings, term)
+		}
+	}
+	idx.clearDirtySets()
+
+	for _, docID := range idx.tombstonedSlots {
+		word := int(docID >> 6)
+		if word < len(idx.tombstoneBits) {
+			idx.tombstoneBits[word] &^= uint64(1) << (docID & 63)
+		}
+	}
+	idx.freeSlots = append(idx.freeSlots, idx.tombstonedSlots...)
+	idx.tombstonedSlots = idx.tombstonedSlots[:0]
+}
+
+func (idx *memIndex) maybeCompact(force bool) {
+	n := len(idx.tombstonedSlots)
+	if n == 0 {
+		return
+	}
+	if idx.docCount == 0 || force || idx.dirtyAll || n >= compactMaxTombstones || (n >= compactMinTombstones && n*8 >= len(idx.docs)) {
+		idx.compact()
+	}
+}
+
+func (idx *memIndex) insertTokenized(td *tokenizedDoc, _ bool) {
 	if td.itemID <= 0 {
 		return
 	}
-	if replaceExisting {
-		if oldID, ok := idx.itemToDoc[td.itemID]; ok {
-			idx.removeDocSlot(oldID)
-		}
-	} else if oldID, ok := idx.itemToDoc[td.itemID]; ok {
-		// Defensive dedupe even on InsertBatch so item_id stays unique.
-		idx.removeDocSlot(oldID)
+	// Dedupe by item_id on both UpsertBatch and InsertBatch so item_id stays unique.
+	if oldID, ok := idx.itemToDoc[td.itemID]; ok {
+		idx.markTombstone(oldID, true)
 	}
 
 	docID := idx.allocSlot()
@@ -572,6 +723,9 @@ func (f *compiledFilter) matches(rec *docRecord) bool {
 }
 
 func bm25IDF(totalDocs, df int) float64 {
+	if df > totalDocs {
+		df = totalDocs
+	}
 	n := float64(totalDocs)
 	d := float64(df)
 	return math.Log(1.0 + (n-d+0.5)/(d+0.5))

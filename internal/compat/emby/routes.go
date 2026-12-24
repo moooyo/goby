@@ -69,16 +69,11 @@ func (a *Adapter) buildHandler() http.Handler {
 	mux.HandleFunc("GET /emby/videos/{itemId}/trickplay/{width}/{bifFile}", a.handleTrickplayBIF)
 	auth("GET /emby/videos/{itemId}/{streamFile}", a.handleVideoStream)
 	auth("GET /emby/audio/{itemId}/{streamFile}", a.handleAudioStream)
-	auth("HEAD /emby/audio/{itemId}/{streamFile}", a.handleAudioStream)
 	auth("DELETE /emby/videos/activeencodings", a.handleDeleteActiveEncodings)
 	mux.HandleFunc("GET /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{streamFile}", a.handleVideoSubtitle)
-	mux.HandleFunc("HEAD /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{streamFile}", a.handleVideoSubtitle)
 	mux.HandleFunc("GET /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{startPosTicks}/{streamFile}", a.handleVideoSubtitle)
-	mux.HandleFunc("HEAD /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{startPosTicks}/{streamFile}", a.handleVideoSubtitle)
 	mux.HandleFunc("GET /emby/items/{itemId}/images/{imageType}", a.handleItemImage)
-	mux.HandleFunc("HEAD /emby/items/{itemId}/images/{imageType}", a.handleItemImage)
 	mux.HandleFunc("GET /emby/items/{itemId}/images/{imageType}/{imageIndex}", a.handleItemImage)
-	mux.HandleFunc("HEAD /emby/items/{itemId}/images/{imageType}/{imageIndex}", a.handleItemImage)
 
 	// Playstate write-through & active sessions.
 	auth("POST /emby/sessions/logout", a.handleSessionLogout)
@@ -103,6 +98,10 @@ func (a *Adapter) buildHandler() http.Handler {
 func canonicalizeEmbyPath(embyMux http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origPath := r.URL.Path
+		if isCanonicalEmbyPath(origPath) {
+			embyMux.ServeHTTP(w, r)
+			return
+		}
 		canon := normalizeEmbyPath(origPath)
 		if canon == origPath {
 			embyMux.ServeHTTP(w, r)
@@ -110,19 +109,91 @@ func canonicalizeEmbyPath(embyMux http.Handler) http.Handler {
 		}
 		// Routing only rewrites the URL. Share the read-only headers and
 		// body instead of cloning the whole request on every media range.
-		r2 := r.WithContext(r.Context())
+		r2 := *r
 		u := *r.URL
 		u.Path = canon
 		u.RawPath = ""
 		r2.URL = &u
-		embyMux.ServeHTTP(w, r2)
+		embyMux.ServeHTTP(w, &r2)
 	})
+}
+
+func isCanonicalEmbyPath(p string) bool {
+	if len(p) < len("/emby/") || p[:len("/emby/")] != "/emby/" {
+		return false
+	}
+	if len(p) == len("/emby/") {
+		return true
+	}
+	if p[len(p)-1] == '/' {
+		return false
+	}
+	prevSlash := true
+	for i := len("/emby/"); i < len(p); i++ {
+		c := p[i]
+		if c == '/' {
+			if prevSlash {
+				return false
+			}
+			prevSlash = true
+			continue
+		}
+		prevSlash = false
+		if (c >= 'A' && c <= 'Z') || c >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeEmbyPath(p string) string {
 	if p == "" {
 		return "/emby/"
 	}
+	for i := 0; i < len(p); i++ {
+		if p[i] >= 0x80 {
+			return normalizeEmbyPathUnicode(p)
+		}
+	}
+
+	// Single-pass ASCII normalization into a stack buffer with 5 leading bytes
+	// reserved for prepending "/emby" when p does not already start with "/emby/".
+	var stackBuf [256]byte
+	buf := stackBuf[:]
+	if need := len(p) + 6; need > len(buf) {
+		buf = make([]byte, need)
+	}
+	n := 5
+	if p[0] != '/' {
+		buf[n] = '/'
+		n++
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c == '/' && n > 5 && buf[n-1] == '/' {
+			continue
+		}
+		buf[n] = c
+		n++
+	}
+	if n > 6 && buf[n-1] == '/' {
+		n--
+	}
+	norm := buf[5:n]
+	if len(norm) == 5 && string(norm) == "/emby" {
+		return "/emby/"
+	}
+	if len(norm) >= 6 && string(norm[:6]) == "/emby/" {
+		return string(norm)
+	}
+	copy(buf[:5], "/emby")
+	return string(buf[:n])
+}
+
+func normalizeEmbyPathUnicode(p string) string {
 	lower := strings.ToLower(p)
 	for strings.Contains(lower, "//") {
 		lower = strings.ReplaceAll(lower, "//", "/")

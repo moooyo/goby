@@ -684,7 +684,7 @@ func (h *Handler) handleSetWatched(_ http.ResponseWriter, r *http.Request, princ
 		return PlaystateResponse{}, httpedge.BadRequest("invalid itemId")
 	}
 	if h.catalog != nil {
-		if _, err := h.catalog.GetItemSummary(r.Context(), userAccessFromPrincipal(principal), itemID); err != nil {
+		if err := h.catalog.CheckItemAccess(r.Context(), userAccessFromPrincipal(principal), itemID); err != nil {
 			return PlaystateResponse{}, err
 		}
 	}
@@ -709,7 +709,7 @@ func (h *Handler) handleSetFavorite(_ http.ResponseWriter, r *http.Request, prin
 		return PlaystateResponse{}, httpedge.BadRequest("invalid itemId")
 	}
 	if h.catalog != nil {
-		if _, err := h.catalog.GetItemSummary(r.Context(), userAccessFromPrincipal(principal), itemID); err != nil {
+		if err := h.catalog.CheckItemAccess(r.Context(), userAccessFromPrincipal(principal), itemID); err != nil {
 			return PlaystateResponse{}, err
 		}
 	}

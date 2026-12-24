@@ -367,3 +367,29 @@ func TestDecisionLogLockFreeObserveConcurrentRaceAndZeroAlloc(t *testing.T) {
 		t.Fatalf("unexpected merged observed state: %+v", recent)
 	}
 }
+
+func BenchmarkDecisionLogRecordSteadyState(b *testing.B) {
+	log := NewDecisionLog(DefaultDecisionLogCapacity)
+	// Warm up ring and all 64 shard maps.
+	for i := int64(1); i <= 512; i++ {
+		log.Record(DecisionTrace{
+			PlaybackID:      i,
+			IntentRevision:  1,
+			AssetID:         i,
+			Tier:            TierWindowTranscode,
+			TranscodeReason: "video_incompatible_or_bitrate",
+		})
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		pb := int64(i%512) + 1
+		log.Record(DecisionTrace{
+			PlaybackID:      pb,
+			IntentRevision:  int64(i/512) + 2,
+			AssetID:         pb,
+			Tier:            TierWindowTranscode,
+			TranscodeReason: "video_incompatible_or_bitrate",
+		})
+	}
+}

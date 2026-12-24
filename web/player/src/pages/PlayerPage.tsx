@@ -10,7 +10,11 @@ import {
   type RefObject,
 } from 'react';
 import { useQueryCache } from '@goby/shared/queryCache';
-import { api, type ItemDetail } from '../lib/api.ts';
+import { api, safeResolveMediaUrl, type ItemDetail } from '../lib/api.ts';
+import '../styles/player.css';
+import '../styles/player-overlays.css';
+import '../styles/subtitles.css';
+import '../styles/danmaku.css';
 import { readArtworkAccent } from '../lib/artworkAccent.ts';
 import {
   DEFAULT_USER_PREFS,
@@ -392,12 +396,19 @@ function PlayerPageBody({
   const [videoFit, setVideoFit] = useState<VideoFitMode>('contain');
   const [pauseInfoVisible, setPauseInfoVisible] = useState(false);
   const [pauseInfoPosMs, setPauseInfoPosMs] = useState(0);
+  const ambientLightEnabledRef = useRef(ambientLightEnabled);
+  ambientLightEnabledRef.current = ambientLightEnabled;
+  const activePanelRef = useRef(activePanel);
+  activePanelRef.current = activePanel;
+  const showEpisodesRef = useRef(showEpisodes);
+  showEpisodesRef.current = showEpisodes;
+  const showShortcutsRef = useRef(showShortcuts);
+  showShortcutsRef.current = showShortcuts;
   const handleToggleAmbientLight = useCallback(() => {
-    setAmbientLightEnabled((prev) => {
-      const next = !prev;
-      saveAmbientLightEnabled(next);
-      return next;
-    });
+    const next = !ambientLightEnabledRef.current;
+    ambientLightEnabledRef.current = next;
+    saveAmbientLightEnabled(next);
+    setAmbientLightEnabled(next);
   }, []);
   const handleDanmakuAppearance = useCallback((appearance: DanmakuAppearance) => {
     setDanmakuAppearance(appearance);
@@ -615,8 +626,6 @@ function PlayerPageBody({
 
   const {
     upNextVisible,
-    upNextCountdown,
-    upNextProgressPct,
     autoPlayNext,
     nextEpisodeThumbUrl,
     activeMarker,
@@ -633,7 +642,6 @@ function PlayerPageBody({
     error,
     playbackClock,
     durationMs,
-    paused,
     ended,
     prefs,
     onUpdatePrefs,
@@ -660,7 +668,7 @@ function PlayerPageBody({
     !hoveringControls &&
     !controlsFocused;
 
-  const { hudFeedback, flashHud, isChromeHidden, wakeChrome, toggleChromeIdleOnTap } =
+  const { hudFeedbackStore, flashHud, isChromeHidden, wakeChrome, toggleChromeIdleOnTap } =
     usePlayerChrome(canAutoHide, allowManualHide);
   flashHudRef.current = flashHud;
 
@@ -805,45 +813,45 @@ function PlayerPageBody({
   );
 
   const handleSetActivePanel = useCallback((panel: PlayerPanelId) => {
-    setActivePanel((current) => {
-      if (panel === null) {
-        setPanelTriggerKey(null);
-        return null;
-      }
-      if (panel === 'subtitle-tune') {
-        setSubtitleTuneReturnPanel(current === 'more' ? 'more' : 'subtitles');
-      }
-      if (isDirectPanelTrigger(panel)) {
-        setPanelTriggerKey(panel);
-      } else {
-        setPanelTriggerKey((prev) => prev ?? defaultTriggerForPanel(panel));
-      }
-      setShowEpisodes(false);
-      setShowShortcuts(false);
-      return panel;
-    });
+    const current = activePanelRef.current;
+    activePanelRef.current = panel;
+    setActivePanel(panel);
+    if (panel === null) {
+      setPanelTriggerKey(null);
+      return;
+    }
+    if (panel === 'subtitle-tune') {
+      setSubtitleTuneReturnPanel(current === 'more' ? 'more' : 'subtitles');
+    }
+    if (isDirectPanelTrigger(panel)) {
+      setPanelTriggerKey(panel);
+    } else {
+      setPanelTriggerKey((prev) => prev ?? defaultTriggerForPanel(panel));
+    }
+    setShowEpisodes(false);
+    setShowShortcuts(false);
   }, []);
 
   const handleTogglePanel = useCallback((panel: Exclude<PlayerPanelId, null>) => {
-    setActivePanel((current) => {
-      const matchesGroup =
-        current === panel ||
-        (panel === 'subtitles' && current === 'subtitle-tune') ||
-        (panel === 'more' && current === 'chapters');
-      const next = matchesGroup ? null : panel;
-      if (next === null) {
-        setPanelTriggerKey(null);
-        return null;
-      }
-      if (isDirectPanelTrigger(next)) {
-        setPanelTriggerKey(next);
-      } else {
-        setPanelTriggerKey((prev) => prev ?? defaultTriggerForPanel(next));
-      }
-      setShowEpisodes(false);
-      setShowShortcuts(false);
-      return next;
-    });
+    const current = activePanelRef.current;
+    const matchesGroup =
+      current === panel ||
+      (panel === 'subtitles' && current === 'subtitle-tune') ||
+      (panel === 'more' && current === 'chapters');
+    const next = matchesGroup ? null : panel;
+    activePanelRef.current = next;
+    setActivePanel(next);
+    if (next === null) {
+      setPanelTriggerKey(null);
+      return;
+    }
+    if (isDirectPanelTrigger(next)) {
+      setPanelTriggerKey(next);
+    } else {
+      setPanelTriggerKey((prev) => prev ?? defaultTriggerForPanel(next));
+    }
+    setShowEpisodes(false);
+    setShowShortcuts(false);
   }, []);
 
   useLayoutEffect(() => {
@@ -925,15 +933,14 @@ function PlayerPageBody({
     handlePlayNextEpisode,
   });
 
-  const mediaArtworkUrl = useMemo(() => {
-    const raw = item?.backdrop_url || item?.poster_url || '';
-    if (!raw) return '';
-    try {
-      return api.resolveMediaUrl(raw);
-    } catch {
-      return '';
-    }
-  }, [item?.backdrop_url, item?.poster_url]);
+  const mediaArtworkUrl = useMemo(
+    () => safeResolveMediaUrl(api, item?.backdrop_url || item?.poster_url) ?? '',
+    [item?.backdrop_url, item?.poster_url],
+  );
+  const signedArtworkSrc = useMemo(
+    () => safeResolveMediaUrl(api, signedArtwork),
+    [signedArtwork],
+  );
 
   const timelineOffsets = computeTimelineOffsets(session);
 
@@ -996,25 +1003,27 @@ function PlayerPageBody({
   const handleCloseEpisodes = useCallback(() => setShowEpisodes(false), []);
   const handleCloseStats = useCallback(() => setShowStats(false), []);
   const handleToggleEpisodes = useCallback(() => {
-    setShowEpisodes((v) => {
-      const next = !v;
-      if (next) {
-        setActivePanel(null);
-        setShowShortcuts(false);
-      }
-      return next;
-    });
+    const next = !showEpisodesRef.current;
+    showEpisodesRef.current = next;
+    setShowEpisodes(next);
+    if (next) {
+      activePanelRef.current = null;
+      setActivePanel(null);
+      showShortcutsRef.current = false;
+      setShowShortcuts(false);
+    }
   }, []);
   const handleToggleStats = useCallback(() => setShowStats((v) => !v), []);
   const handleToggleShortcuts = useCallback(() => {
-    setShowShortcuts((v) => {
-      const next = !v;
-      if (next) {
-        setActivePanel(null);
-        setShowEpisodes(false);
-      }
-      return next;
-    });
+    const next = !showShortcutsRef.current;
+    showShortcutsRef.current = next;
+    setShowShortcuts(next);
+    if (next) {
+      activePanelRef.current = null;
+      setActivePanel(null);
+      showEpisodesRef.current = false;
+      setShowEpisodes(false);
+    }
   }, []);
   const handleToggleMorePanel = useCallback(() => handleTogglePanel('more'), [handleTogglePanel]);
   const handleToggleDanmakuPanel = useCallback(
@@ -1071,6 +1080,7 @@ function PlayerPageBody({
     () => ({
       videoRef,
       resetScrubRef,
+      hudFeedbackStore,
       itemId,
       layoutMode,
       isFullscreen,
@@ -1147,6 +1157,7 @@ function PlayerPageBody({
     [
       videoRef,
       resetScrubRef,
+      hudFeedbackStore,
       itemId,
       layoutMode,
       isFullscreen,
@@ -1223,19 +1234,9 @@ function PlayerPageBody({
     () => ({
       isChromeHidden,
       activeChapter,
-      hudFeedback,
       activeMarker,
-      upNextCountdown,
-      upNextProgressPct,
     }),
-    [
-      isChromeHidden,
-      activeChapter,
-      hudFeedback,
-      activeMarker,
-      upNextCountdown,
-      upNextProgressPct,
-    ],
+    [isChromeHidden, activeChapter, activeMarker],
   );
 
   const danmakuBusy =
@@ -1296,14 +1297,14 @@ function PlayerPageBody({
           }}
           {...dragHandlers}
         >
-          {signedArtwork && artworkKey !== undefined && !activeAccent && (
+          {signedArtworkSrc && artworkKey !== undefined && !activeAccent && (
             <img
-              key={signedArtwork}
+              key={signedArtworkSrc}
               hidden
               alt=""
               decoding="async"
               fetchPriority="low"
-              src={api.resolveMediaUrl(signedArtwork)}
+              src={signedArtworkSrc}
               onLoad={(event) => {
                 const color = readArtworkAccent(event.currentTarget);
                 if (color) setArtAccent({ key: artworkKey, color });
@@ -1330,7 +1331,6 @@ function PlayerPageBody({
               viewportRef={viewportRef}
               videoFit={videoFit}
               layoutMode={layoutMode}
-              paused={paused}
               sourceKey={`${mediaKey}:${session?.playback_id ?? ''}`}
             />
             <div className="player-media-frame">

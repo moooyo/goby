@@ -9,6 +9,7 @@ import {
   type PcmWorkletCommand,
 } from './audioWorkletProcessor.ts';
 import {
+  PCM_RAF_SYNC_INTERVAL_MS,
   PcmAudioEngine,
   type PcmAudioContextLike,
   type PcmAudioSegment,
@@ -1931,6 +1932,91 @@ test('PcmRingBuffer fixes writeSilenceInternal overflow WSOLA reset, pullWsola r
     smallRing.getReadPtsSec(),
     1e-6,
   );
+});
+
+test('PcmAudioEngine throttles steady-state rAF sync messages to ~15Hz while keeping state transitions immediate', async () => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  let nextRafId = 1;
+  const rafQueue = new Map<number, FrameRequestCallback>();
+  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  }) as typeof requestAnimationFrame;
+  globalThis.cancelAnimationFrame = ((id: number) => {
+    rafQueue.delete(id);
+  }) as typeof cancelAnimationFrame;
+
+  let nowMs = 1000;
+  const commands: PcmWorkletCommand[] = [];
+  const engine = new PcmAudioEngine({
+    nowMs: () => nowMs,
+    createAudioContext: () => ({
+      sampleRate: 48_000,
+      state: 'running',
+      destination: { maxChannelCount: 2 },
+      audioWorklet: { async addModule() {} },
+      createGain: () => ({ gain: { value: 1 }, connect() {}, disconnect() {} }),
+      async resume() {},
+      async close() {},
+    }),
+    createWorkletNode: () => ({
+      port: {
+        postMessage(msg) {
+          commands.push(msg);
+        },
+      },
+      connect() {},
+      disconnect() {},
+    }),
+    resolveWorkletModuleUrl: async () => '/assets/audioWorkletProcessor.js',
+  });
+
+  const video = new SimpleMockVideo();
+  video.readyState = 4;
+  video.paused = false;
+
+  try {
+    await engine.init(video as unknown as HTMLVideoElement, 48_000, 2);
+    const syncCount = () => commands.filter((c) => c.kind === 'sync').length;
+    assert.equal(syncCount(), 1, 'initial play sync is sent immediately');
+
+    // Run 60Hz ticks at +16ms, +32ms, +48ms, +64ms (< 66ms) -> zero extra sync messages.
+    for (const dt of [16, 16, 16, 16]) {
+      nowMs += dt;
+      video.currentTime += dt / 1000;
+      const [[id, cb]] = [...rafQueue.entries()];
+      rafQueue.delete(id);
+      cb(nowMs);
+    }
+    assert.equal(syncCount(), 1, 'sub-66ms rAF ticks must not spam AudioWorklet sync IPC');
+
+    // Advancing past 66ms fires exactly one throttled sync.
+    nowMs += PCM_RAF_SYNC_INTERVAL_MS - 64;
+    video.currentTime += 0.01;
+    {
+      const [[id, cb]] = [...rafQueue.entries()];
+      rafQueue.delete(id);
+      cb(nowMs);
+    }
+    assert.equal(syncCount(), 2, 'rAF sync fires once >=66ms elapsed');
+
+    // Immediate transitions (ratechange, pause) bypass rAF throttle even 5ms later.
+    nowMs += 5;
+    video.playbackRate = 1.5;
+    video.dispatch('ratechange');
+    assert.equal(syncCount(), 3, 'ratechange posts immediate sync');
+
+    nowMs += 5;
+    video.paused = true;
+    video.dispatch('pause');
+    assert.equal(syncCount(), 4, 'pause posts immediate sync');
+  } finally {
+    engine.dispose();
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
 });
 
 

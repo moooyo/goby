@@ -366,13 +366,25 @@ func (s *Service) ServePGSWindow(
 			}
 		}
 		if slice == nil {
-			var readErr error
-			slice, readErr = readBlobByteRange(ctx, s.derivedBlobs, sub.BlobKey, entry.ByteOffset, entry.ByteLength)
-			if readErr != nil {
-				return readErr
-			}
-			if s.imageL2 != nil {
-				_ = s.imageL2.Put(ctx, l2Key, slice)
+			flightKey := fmt.Sprintf("pgsblob:%s:%d", sub.BlobKey, winIdx)
+			var fErr error
+			slice, fErr = s.pgs.winFlights.Do(ctx, flightKey, func(fctx context.Context) ([]byte, error) {
+				if s.imageL2 != nil {
+					if cached, gErr := s.imageL2.Get(fctx, l2Key); gErr == nil && len(cached) > 0 {
+						return cached, nil
+					}
+				}
+				raw, readErr := readBlobByteRange(fctx, s.derivedBlobs, sub.BlobKey, entry.ByteOffset, entry.ByteLength)
+				if readErr != nil {
+					return nil, readErr
+				}
+				if s.imageL2 != nil {
+					_ = s.imageL2.Put(fctx, l2Key, raw)
+				}
+				return raw, nil
+			})
+			if fErr != nil {
+				return fErr
 			}
 		}
 	} else {

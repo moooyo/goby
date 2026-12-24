@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { AdminIcon } from './AdminIcons';
 
@@ -66,8 +66,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const contextValue = useMemo<ToastApi>(
+    () => ({ pushToast, dismissToast }),
+    [pushToast, dismissToast],
+  );
+
   return (
-    <ToastContext.Provider value={{ pushToast, dismissToast }}>
+    <ToastContext.Provider value={contextValue}>
       {children}
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </ToastContext.Provider>

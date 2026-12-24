@@ -130,10 +130,13 @@ func (a *Adapter) NotifyRevocation(entry identity.RevocationEntry) {
 		a.wsHub.revokeMatching(func(c *embyWSClient) bool { return c.sessionID == entry.TargetID })
 	case entry.AuthState != nil && entry.AuthState.Disabled && entry.AuthState.UserID > 0:
 		uid := entry.AuthState.UserID
+		a.accessCache.delete(uid)
 		a.wsHub.revokeMatching(func(c *embyWSClient) bool { return c.userID == uid })
 	case entry.Scope == identity.RevocationPolicy && entry.TargetID > 0:
+		a.accessCache.delete(entry.TargetID)
 		a.wsHub.revokeMatching(func(c *embyWSClient) bool { return c.userID == entry.TargetID })
 	case entry.Scope == identity.RevocationUser && entry.AuthState == nil && entry.TargetID > 0:
+		a.accessCache.delete(entry.TargetID)
 		a.wsHub.revokeMatching(func(c *embyWSClient) bool { return c.userID == entry.TargetID })
 	}
 }

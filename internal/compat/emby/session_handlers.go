@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -83,13 +84,13 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 		writeEmbyError(w, http.StatusServiceUnavailable, "playstate service unavailable")
 		return
 	}
-	principal, _ := principalFromContext(r.Context())
+	principal, access, _ := a.principalAndAccess(r.Context())
 	req, itemID, assetID, ok := parsePlaybackProgressBody(w, r, "invalid progress body")
 	if !ok {
 		return
 	}
 	if a.catalog != nil {
-		if err := a.catalog.CheckItemAccess(r.Context(), userAccessFromUser(principal.User), itemID); err != nil {
+		if err := a.catalog.CheckItemAccess(r.Context(), access, itemID); err != nil {
 			writeCatalogError(w, err)
 			return
 		}
@@ -142,7 +143,7 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 		writeEmbyError(w, http.StatusServiceUnavailable, "playstate service unavailable")
 		return
 	}
-	principal, _ := principalFromContext(r.Context())
+	principal, access, _ := a.principalAndAccess(r.Context())
 	req, itemID, assetID, ok := parsePlaybackProgressBody(w, r, "invalid stopped body")
 	if !ok {
 		return
@@ -154,7 +155,6 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 	}
 	now := a.now().UTC()
 	posMS := ticksToMS(req.PositionTicks)
-	access := userAccessFromUser(principal.User)
 
 	stopReq := playstate.StopPlaybackRequest{
 		AuthSessionID: principal.SessionID,
@@ -244,7 +244,7 @@ func (a *Adapter) handleMutateItemState(errMsg string, mutate func(ctx context.C
 			return
 		}
 		if a.catalog != nil {
-			if _, err := a.catalog.GetItemSummary(r.Context(), access, itemID); err != nil {
+			if err := a.catalog.CheckItemAccess(r.Context(), access, itemID); err != nil {
 				writeCatalogError(w, err)
 				return
 			}
@@ -301,17 +301,34 @@ type capabilitiesRequest struct {
 
 // GET /emby/Sessions
 func (a *Adapter) handleGetSessions(w http.ResponseWriter, r *http.Request) {
-	principal, _ := principalFromContext(r.Context())
+	principal, access, _ := a.principalAndAccess(r.Context())
 	now := a.now().UTC()
-	access := userAccessFromUser(principal.User)
 	out := make([]sessionInfoDto, 0)
 
 	if a.playstate != nil {
-		for _, st := range a.playstate.ActiveStreams(now) {
+		rawStreams := a.playstate.ActiveStreams(now)
+		visible := make([]playstate.ActiveStream, 0, len(rawStreams))
+		var itemIDs []int64
+		for _, st := range rawStreams {
 			// PlaybackInfo reserves capacity; it is not evidence the client is playing.
 			if st.State == playstate.PlaybackStatePlanned || (!principal.User.IsAdmin() && st.UserID != principal.User.ID) {
 				continue
 			}
+			visible = append(visible, st)
+			if a.catalog != nil && st.ItemID > 0 {
+				itemIDs = append(itemIDs, st.ItemID)
+			}
+		}
+
+		var summaries map[int64]catalog.ItemSummary
+		if a.catalog != nil && len(itemIDs) > 0 {
+			if loaded, err := a.catalog.GetItemSummaries(r.Context(), access, itemIDs); err == nil {
+				summaries = loaded
+			}
+		}
+
+		out = make([]sessionInfoDto, 0, len(visible))
+		for _, st := range visible {
 			dto := sessionInfoDto{
 				ID:               EncodeHex32(st.SessionID),
 				UserID:           EncodeHex32(st.UserID),
@@ -328,8 +345,8 @@ func (a *Adapter) handleGetSessions(w http.ResponseWriter, r *http.Request) {
 				dto.Client = principal.ClientName
 				dto.DeviceID = principal.DeviceID
 			}
-			if a.catalog != nil && st.ItemID > 0 {
-				if summary, err := a.catalog.GetItemSummary(r.Context(), access, st.ItemID); err == nil {
+			if st.ItemID > 0 {
+				if summary, found := summaries[st.ItemID]; found {
 					itemDto := a.toBaseItemDtoFromSummary(&summary, requestedFields{})
 					dto.NowPlayingItem = &itemDto
 				}

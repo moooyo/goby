@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::CStr;
 use std::io::{self, Write};
-use std::ptr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -10,8 +9,7 @@ use serde_json::value::RawValue;
 use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobOutput, JobResult, WireError};
 pub use goby_helper_wire::ExtractSubsSpec;
 use goby_libav::{
-    av_err_eof, av_err_string, av_nopts, ffi, rational, to_cstring, AvFormatInput, AvPacket,
-    OpenInput,
+    av_err_eof, av_err_string, av_nopts, ffi, rational, AvFormatInput, AvPacket, OpenInput,
 };
 
 pub use crate::sub_format::{
@@ -1022,22 +1020,7 @@ pub fn write_manifest_record<W: Write>(
 }
 
 fn read_dict_string(dict: *const ffi::AVDictionary, key: &str) -> Option<String> {
-    if dict.is_null() {
-        return None;
-    }
-    let key_cstr = to_cstring(key)?;
-    let entry = unsafe { ffi::av_dict_get(dict, key_cstr.as_ptr(), ptr::null(), 0) };
-    if entry.is_null() {
-        return None;
-    }
-    let val_ptr = unsafe { (*entry).value };
-    if val_ptr.is_null() {
-        return None;
-    }
-    let val = unsafe { CStr::from_ptr(val_ptr) }
-        .to_string_lossy()
-        .trim()
-        .to_string();
+    let val = unsafe { crate::dict_get_string(dict, key) };
     if val.is_empty() {
         None
     } else {

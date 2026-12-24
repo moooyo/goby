@@ -1999,3 +1999,45 @@ test('PlayerController awaits ensureCapabilitiesWarmed before buildCapability on
   harness.controller.dispose();
 });
 
+test('PlayerController exposes isDirectPcmActive and returns adapter setNightMode status', async () => {
+  const nightCalls: boolean[] = [];
+  let pcmActive = true;
+  let nightReturn = true;
+
+  const harness = createHarness({
+    depsOverrides: {
+      createAdapter: (ctx) => ({
+        kind: 'mse',
+        attach() {
+          ctx.onReady();
+        },
+        selectAudioTrack: () => false,
+        selectVideoVariant: () => false,
+        isDirectPcmActive: () => pcmActive,
+        setNightMode: (enabled) => {
+          nightCalls.push(enabled);
+          return nightReturn;
+        },
+        dispose() {},
+      }),
+    },
+  });
+
+  const video = createFakeVideo({ canPlayHls: false });
+  harness.controller.mountVideo(video.asHtmlVideoElement());
+  harness.controller.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+
+  assert.equal(harness.controller.isDirectPcmActive(), true);
+  assert.equal(harness.controller.setNightMode(true), true);
+  assert.deepEqual(nightCalls, [true]);
+
+  nightReturn = false;
+  assert.equal(harness.controller.setNightMode(true), false);
+
+  pcmActive = false;
+  assert.equal(harness.controller.isDirectPcmActive(), false);
+  harness.controller.dispose();
+  assert.equal(harness.controller.isDirectPcmActive(), false);
+});
+

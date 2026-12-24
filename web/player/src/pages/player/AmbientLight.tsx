@@ -27,7 +27,6 @@ export interface AmbientLightProps {
   viewportRef: RefObject<HTMLDivElement | null>;
   videoFit: VideoFitMode;
   layoutMode: PlayerLayoutMode;
-  paused: boolean;
   sourceKey?: string | number;
 }
 

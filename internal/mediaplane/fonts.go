@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -35,9 +34,12 @@ const (
 	maxFontSubsetFaceIndex   = 64
 	defaultFontFlightTimeout = 30 * time.Second
 
-	defaultASSAnalysisEntries = 256
-	defaultSFNTNameEntries    = 512
+	defaultASSAnalysisEntries     = 256
+	defaultSFNTNameEntries        = 512
+	defaultFontPassthroughEntries = 512
 )
+
+var errFontPassthrough = errors.New("mediaplane: serve original font blob")
 
 // ExternalFontSubsetter offloads cold-path OpenType/TrueType/TTC subsetting and
 // WOFF2 compression to the isolated Rust CPU helper pool on L1+L2 cache misses.
@@ -97,6 +99,9 @@ type fontService struct {
 	assCache *cache.ShardedSIEVE[string, subtitle.ASSFontAnalysis]
 	// Bounded SIEVE cache for immutable SFNT/TTC name-table metadata (keyed by font blobKey).
 	sfntCache *cache.ShardedSIEVE[string, sfntNameEntry]
+	// Bounded SIEVE negative/passthrough cache for fonts already in WOFF/WOFF2 or
+	// where subset >= original, avoiding repeated Rust subsetter IPC on hot requests.
+	passthrough *cache.ShardedSIEVE[string, struct{}]
 }
 
 func newFontService() *fontService {
@@ -106,6 +111,7 @@ func newFontService() *fontService {
 		sfntGroup:   singleflight.New[string, sfntNameEntry](defaultFontFlightTimeout),
 		assCache:    cache.NewShardedSIEVE[string, subtitle.ASSFontAnalysis](8, defaultASSAnalysisEntries, nil),
 		sfntCache:   cache.NewShardedSIEVE[string, sfntNameEntry](8, defaultSFNTNameEntries, nil),
+		passthrough: cache.NewShardedSIEVE[string, struct{}](8, defaultFontPassthroughEntries, nil),
 	}
 }
 
@@ -214,29 +220,6 @@ func fontSubsetCacheKey(fontBlobKey string, faceIndex uint32, codepointsHash str
 	key = "fontsubset:" + fontSubsetCacheVersion + ":" + fontBlobKey + ":f" + strconv.FormatUint(uint64(faceIndex), 10) + ":" + digest
 	etag = `"fsub-` + digest + `"`
 	return key, digest, etag
-}
-
-func encodeFontL2(contentType string, data []byte) []byte {
-	ct := []byte(contentType)
-	if len(ct) > 255 {
-		ct = ct[:255]
-	}
-	buf := make([]byte, 2+len(ct)+len(data))
-	binary.BigEndian.PutUint16(buf[0:2], uint16(len(ct)))
-	copy(buf[2:2+len(ct)], ct)
-	copy(buf[2+len(ct):], data)
-	return buf
-}
-
-func decodeFontL2(raw []byte) (contentType string, data []byte, ok bool) {
-	if len(raw) < 3 {
-		return "", nil, false
-	}
-	ctLen := int(binary.BigEndian.Uint16(raw[0:2]))
-	if ctLen <= 0 || 2+ctLen >= len(raw) {
-		return "", nil, false
-	}
-	return string(raw[2 : 2+ctLen]), raw[2+ctLen:], true
 }
 
 func (s *Service) getSubtitleSidecar(ctx context.Context, blobKey string, isExternal bool, suffix string) ([]byte, error) {
@@ -664,34 +647,14 @@ func (s *Service) ServeSubtitleFont(
 		return nil
 	}
 
-	getCachedSubset := func(gctx context.Context) (cachedFontSubset, bool) {
-		if s.imageL2 == nil {
-			return cachedFontSubset{}, false
-		}
-		if raw, gErr := s.imageL2.Get(gctx, l2Key); gErr == nil {
-			if ct, data, decOK := decodeFontL2(raw); decOK {
-				return cachedFontSubset{
-					key:         cacheKey,
-					data:        data,
-					contentType: ct,
-					etag:        etag,
-				}, true
-			}
-		}
-		return cachedFontSubset{}, false
+	if _, ok := s.fonts.passthrough.Get(cacheKey, 0); ok {
+		return passthrough()
 	}
 
-	// Unified cache check (single in-process store, no redundant L1+L2 RAM copy).
-	if entry, ok := getCachedSubset(ctx); ok {
-		return writeSubsetFontResponse(w, r, entry, "hit")
-	}
-
-	// Cold miss: coalesce concurrent subsetting requests per (font, face, codepoints).
-	entry, err := s.fonts.subsetGroup.Do(ctx, cacheKey, func(fctx context.Context) (cachedFontSubset, error) {
-		if e, ok := getCachedSubset(fctx); ok {
-			return e, nil
+	computeSubset := func(fctx context.Context) ([]byte, string, error) {
+		if _, ok := s.fonts.passthrough.Get(cacheKey, 0); ok {
+			return nil, "", errFontPassthrough
 		}
-
 		subCtx, cancel := context.WithTimeout(fctx, defaultFontFlightTimeout)
 		defer cancel()
 
@@ -728,17 +691,17 @@ func (s *Service) ServeSubtitleFont(
 			if fontFile != nil {
 				defer func() { _ = fontFile.Close() }()
 				if fileSize <= 0 || fileSize > maxFontSubsetInputBytes {
-					return cachedFontSubset{}, errors.New("font exceeds subsetting size cap")
+					return nil, "", errors.New("font exceeds subsetting size cap")
 				}
 				var magic [4]byte
 				if n, _ := fontFile.ReadAt(magic[:], 0); n == 4 &&
 					(bytes.Equal(magic[:], []byte("wOFF")) || bytes.Equal(magic[:], []byte("wOF2"))) {
-					return cachedFontSubset{}, errors.New("already compressed webfont")
+					return nil, "", errFontPassthrough
 				}
 				var sErr error
 				subsetBytes, contentType, sErr = fileSubsetter(subCtx, fontFile, faceIndex, analysis.Codepoints, "woff2")
 				if sErr != nil || len(subsetBytes) == 0 {
-					return cachedFontSubset{}, fmt.Errorf("file subsetter failed: %w", sErr)
+					return nil, "", fmt.Errorf("file subsetter failed: %w", sErr)
 				}
 				origSize = fileSize
 				usedFile = true
@@ -747,57 +710,98 @@ func (s *Service) ServeSubtitleFont(
 
 		if !usedFile {
 			if subsetter == nil {
-				return cachedFontSubset{}, errors.New("no in-memory subsetter configured")
+				return nil, "", errors.New("no in-memory subsetter configured")
 			}
 			rawFont, rErr := readOriginalFont(subCtx)
 			if rErr != nil {
-				return cachedFontSubset{}, rErr
+				return nil, "", rErr
 			}
 
 			// Skip already-compressed WOFF/WOFF2 inputs; serve original directly.
 			if len(rawFont) >= 4 && (bytes.Equal(rawFont[:4], []byte("wOFF")) || bytes.Equal(rawFont[:4], []byte("wOF2"))) {
-				return cachedFontSubset{}, errors.New("already compressed webfont")
+				return nil, "", errFontPassthrough
 			}
 
 			var sErr error
 			subsetBytes, contentType, sErr = subsetter(subCtx, rawFont, faceIndex, analysis.Codepoints, "woff2")
 			if sErr != nil || len(subsetBytes) == 0 {
-				return cachedFontSubset{}, fmt.Errorf("subsetter failed: %w", sErr)
+				return nil, "", fmt.Errorf("subsetter failed: %w", sErr)
 			}
 			origSize = int64(len(rawFont))
 		}
 		if int64(len(subsetBytes)) >= origSize {
-			return cachedFontSubset{}, errors.New("subset not smaller than original")
+			return nil, "", errFontPassthrough
 		}
 		if strings.TrimSpace(contentType) == "" {
 			contentType = detectBlobContentType(subsetBytes)
 		}
-
-		e := cachedFontSubset{
-			key:         cacheKey,
-			data:        subsetBytes,
-			contentType: contentType,
-			etag:        etag,
-		}
-		if s.imageL2 != nil {
-			_ = s.imageL2.Put(subCtx, l2Key, encodeFontL2(contentType, subsetBytes))
-		}
-		return e, nil
-	})
-	if err != nil {
-		return passthrough()
+		return subsetBytes, contentType, nil
 	}
 
-	return writeSubsetFontResponse(w, r, entry, "miss")
+	var (
+		handle      *segcache.SegmentHandle
+		contentType string
+		cacheHit    bool
+	)
+	if s.imageL2 != nil {
+		var computeCT string
+		handle, cacheHit, err = segcache.OpenOrCompute(ctx, s.imageL2, l2Key, func(fctx context.Context) ([]byte, error) {
+			data, ct, cErr := computeSubset(fctx)
+			if cErr != nil {
+				return nil, cErr
+			}
+			computeCT = ct
+			return data, nil
+		})
+		if err == nil {
+			contentType = computeCT
+			if contentType == "" {
+				var magic [16]byte
+				mn, _ := handle.ReadAt(magic[:], 0)
+				contentType = detectBlobContentType(magic[:mn])
+			}
+		}
+	} else {
+		var entry cachedFontSubset
+		entry, err = s.fonts.subsetGroup.Do(ctx, cacheKey, func(fctx context.Context) (cachedFontSubset, error) {
+			data, ct, cErr := computeSubset(fctx)
+			if cErr != nil {
+				return cachedFontSubset{}, cErr
+			}
+			return cachedFontSubset{
+				key:         cacheKey,
+				data:        data,
+				contentType: ct,
+				etag:        etag,
+			}, nil
+		})
+		if err == nil {
+			handle = segcache.NewBytesHandle(entry.data)
+			contentType = entry.contentType
+		}
+	}
+	if err != nil {
+		if errors.Is(err, errFontPassthrough) {
+			s.fonts.passthrough.Put(cacheKey, struct{}{}, 0)
+		}
+		return passthrough()
+	}
+	defer func() { _ = handle.Close() }()
+
+	cacheStatus := "miss"
+	if cacheHit {
+		cacheStatus = "hit"
+	}
+	return writeSubsetFontHandleResponse(w, r, handle, contentType, etag, cacheStatus)
 }
 
-func writeSubsetFontResponse(w http.ResponseWriter, r *http.Request, entry cachedFontSubset, cacheStatus string) error {
-	w.Header().Set("ETag", entry.etag)
+func writeSubsetFontHandleResponse(w http.ResponseWriter, r *http.Request, handle *segcache.SegmentHandle, contentType, etag, cacheStatus string) error {
+	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", cacheControlImmutable)
-	w.Header().Set("Content-Type", entry.contentType)
-	w.Header().Set("Content-Length", strconv.Itoa(len(entry.data)))
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.FormatInt(handle.Len(), 10))
 	w.Header().Set("X-Goby-Font-Subset", cacheStatus)
-	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), entry.etag) {
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return nil
 	}
@@ -806,6 +810,6 @@ func writeSubsetFontResponse(w http.ResponseWriter, r *http.Request, entry cache
 		return nil
 	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(entry.data)
+	_, _ = handle.WriteTo(segmentTargetWriter(w, r))
 	return nil
 }

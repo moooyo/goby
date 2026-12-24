@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -652,4 +653,124 @@ func TestMediaPlaneCachingHeadersClientDisconnectAndStagePreviewGuards(t *testin
 			t.Fatalf("stage preview nil backend status = %d, want 404", rec.Code)
 		}
 	})
+}
+
+type blockingRangeBlobStore struct {
+	*blob.MemoryStore
+	targetKey string
+	started   chan struct{}
+	release   chan struct{}
+	reads     atomic.Int32
+}
+
+func (s *blockingRangeBlobStore) OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if key == s.targetKey {
+		if s.reads.Add(1) == 1 {
+			close(s.started)
+		}
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.MemoryStore.OpenRange(ctx, key, offset, length)
+}
+
+func TestServePGSWindowPreExtractedBlobCoalescesConcurrentReads(t *testing.T) {
+	ctx := context.Background()
+	signer := newTestSigner(t)
+	baseStore := blob.NewMemoryStore()
+
+	supBytes := append([]byte("PG"), bytes.Repeat([]byte{0x5A}, 2048)...)
+	supKey, _, err := baseStore.Put(ctx, bytes.NewReader(supBytes))
+	if err != nil {
+		t.Fatalf("put sup: %v", err)
+	}
+	manifest := subtitle.PGSWindowManifest{
+		Version:    1,
+		WindowMS:   60_000,
+		DurationMS: 60_000,
+		Windows: []subtitle.PGSWindowEntry{
+			{Index: 0, StartMS: 0, EndMS: 60_000, ByteOffset: 0, ByteLength: int64(len(supBytes))},
+		},
+	}
+	rawManifest, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	if err := blob.PutSidecar(ctx, baseStore, supKey, blob.SidecarPGSManifest, rawManifest); err != nil {
+		t.Fatalf("PutSidecar: %v", err)
+	}
+
+	bStore := &blockingRangeBlobStore{
+		MemoryStore: baseStore,
+		targetKey:   supKey,
+		started:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	memBackend, _ := storage.NewMemoryBackendFromMap(map[string][]byte{"bd/coalesce.mkv": []byte("mkv")})
+	asset := AssetMeta{
+		AssetID:       91,
+		RelPath:       "bd/coalesce.mkv",
+		MediaRevision: 1,
+		Subtitles:     []SubtitleMeta{{Index: 1, Codec: "pgs", BlobKey: supKey}},
+	}
+	svc, err := NewService(Config{
+		Signer:       signer,
+		DerivedBlobs: bStore,
+		Assets:       &mapAssetResolver{assets: map[int64]AssetMeta{91: asset}, backend: memBackend},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	tok, _, err := signer.Sign(ticket.Claims{
+		UserID: 1, SessionID: 1, AssetID: 91, MediaRevision: 1, AllowedPrefix: "/media/v1/assets/91/",
+	}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	h := svc.Handler()
+	winURL := "/media/v1/assets/91/sub/1/pgs/0.sup?ticket=" + tok
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, winURL, nil))
+			if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), supBytes) {
+				errs <- errors.New("unexpected PGS window response")
+			}
+		}()
+	}
+	allDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(allDone)
+	}()
+	select {
+	case <-bStore.started:
+	case <-allDone:
+		close(errs)
+		for e := range errs {
+			t.Fatal(e)
+		}
+		t.Fatal("all requests completed without invoking OpenRange")
+	case <-time.After(5 * time.Second):
+		close(bStore.release)
+		t.Fatal("timed out waiting for OpenRange")
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(bStore.release)
+	<-allDone
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	if got := bStore.reads.Load(); got != 1 {
+		t.Fatalf("pre-extracted BlobStore OpenRange reads = %d across 6 concurrent viewers, want 1", got)
+	}
 }

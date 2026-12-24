@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { DetailRailControls, useDetailRail } from './DetailRailControls.tsx';
 import { Icon } from '../../components/Icons';
-import { api, type EntityCredit, type ItemSummary, type MediaVersion } from '../../lib/api.ts';
+import { api, safeResolveMediaUrl, type EntityCredit, type ItemSummary, type MediaVersion } from '../../lib/api.ts';
 import { DetailMediaTimeline } from './DetailMediaTimeline.tsx';
 import { timelineSources } from './mediaTimelineData.ts';
 import { progressPercent } from '../../lib/format.ts';
@@ -289,8 +289,7 @@ function EpisodeInformation({ title, seasonNum, episode, durationMs, overview }:
 
 function EpisodeArtwork({ episode }: { episode: ItemSummary }) {
   const [failedSrc, setFailedSrc] = useState('');
-  const url = episode.backdrop_url || episode.poster_url;
-  const src = url ? api.resolveMediaUrl(url) : '';
+  const src = safeResolveMediaUrl(api, episode.backdrop_url || episode.poster_url) ?? '';
   return src && src !== failedSrc ? (
     <img className="detail-episode-art" src={src} alt="" loading="lazy" onError={() => setFailedSrc(src)} />
   ) : null;
@@ -344,13 +343,14 @@ export function DetailCreditsShelf({ people }: { people: EntityCredit[] }) {
         <div id={railId} ref={rail} className="detail-cast-rail" onScroll={updateEdges}>
           {people.map((person) => {
             const roleText = formatCharacterRole(person.character_name, person.role);
+            const personImgSrc = safeResolveMediaUrl(api, person.image_url);
             return (
               <article key={`${person.entity_id}-${person.sort_order}`} className="detail-person">
                 <div className="detail-person-avatar" aria-hidden="true">
                   <span>{Array.from(person.name)[0]}</span>
-                  {person.image_url && (
+                  {personImgSrc && (
                     <img
-                      src={api.resolveMediaUrl(person.image_url)}
+                      src={personImgSrc}
                       alt=""
                       loading="lazy"
                       onError={(event) => { event.currentTarget.hidden = true; }}

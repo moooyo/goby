@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::ffi::{c_int, c_void};
+use std::ffi::c_int;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -174,6 +174,15 @@ impl PersistentHwState {
     }
 
     pub fn clear_placebo_tex_pool(&self) {
+        if let Ok(mut slot) = self.cached_stream.try_borrow_mut() {
+            if let Some(ref mut sess) = *slot {
+                if let Some(crate::session::CachedVideoProcessor::Placebo(ref mut p)) =
+                    sess.processor
+                {
+                    p.clear_gpu_overlays();
+                }
+            }
+        }
         if let Some(ref ctx) = self.pl_ctx {
             ctx.clear_tex_pool();
         }
@@ -478,17 +487,6 @@ impl PersistentHwState {
         if let Some(ref ctx) = self.pl_ctx {
             let _ = ctx.save_cache_if_dirty();
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn has_persistent_caches(&self) -> bool {
-        self.cached_stream.borrow().is_some()
-            || self.pl_output_pool.borrow().is_some()
-            || self
-                .cached_dec_hw_frames
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
     }
 
     fn init_placebo_context(&mut self, hello_cache_dir: &str) {
@@ -1088,9 +1086,6 @@ pub unsafe extern "C" fn hw_get_format(
         *pix_fmts
     }
 }
-
-#[allow(dead_code)]
-fn _assert_c_void_compatible(_p: *const c_void) {}
 
 #[cfg(test)]
 mod tests {

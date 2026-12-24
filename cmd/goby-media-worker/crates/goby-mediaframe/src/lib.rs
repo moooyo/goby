@@ -26,15 +26,14 @@ use goby_helper_wire::CancelState;
 
 use crate::box_writer::BoxWriter;
 pub use crate::codec::{
-    build_init_segment, build_init_segment_with_fallback, Codec, TrackConfig, VideoColorInfo,
+    build_init_segment, build_init_segment_with_fallback, find_annexb_start_code,
+    strip_emulation_prevention, BitReader, Codec, TrackConfig, VideoColorInfo,
 };
 use crate::codec::{normalize_sample_into, write_init_segment, PreparedCodecBox};
 
 pub const HEADER_SIZE: usize = 32;
 pub const VERSION_1: u8 = 1;
 pub const MAGIC: [u8; 2] = *b"GF";
-#[allow(dead_code)]
-pub const FRAMING_MEDIAFRAME_V1: &str = "mediaframe.v1";
 
 /// Sentinel indicating an unset timestamp (matches FFmpeg `AV_NOPTS_VALUE`).
 pub const NOPTS: i64 = i64::MIN;
@@ -54,16 +53,8 @@ pub const TYPE_INIT: u8 = 0x1;
 pub const TYPE_PART: u8 = 0x2;
 pub const TYPE_SEG_DONE: u8 = 0x3;
 pub const TYPE_EOS: u8 = 0x4;
-#[allow(dead_code)]
-pub const TYPE_ERROR: u8 = 0x5;
-#[allow(dead_code)]
-pub const TYPE_HEARTBEAT: u8 = 0x6;
 
 pub const FLAG_IDR: u8 = 0x01;
-#[allow(dead_code)]
-pub const FLAG_DISCONT: u8 = 0x02;
-#[allow(dead_code)]
-pub const FLAG_CACHED: u8 = 0x04;
 pub const FLAG_FINAL_PART: u8 = 0x08;
 pub const FLAG_AUDIO: u8 = 0x10;
 pub const FLAG_VIDEO: u8 = 0x20;
@@ -151,12 +142,17 @@ struct BufferedSample {
     is_sync: bool,
 }
 
+/// Shared per-track CMAF fragment accumulator handling sample payload
+/// normalization, monotonic DTS enforcement, one-time negative-DTS shifting,
+/// duration back-patching, and ISO-BMFF `moof` serialization for both
+/// `CmafWriter` and `StandaloneSegmentWriter`.
 struct TrackState {
     cfg: TrackConfig,
     prepared: Option<PreparedCodecBox>,
     samples: Vec<BufferedSample>,
     mdat_buf: Vec<u8>,
     neg_ts_shift: i64,
+    neg_ts_locked: bool,
     last_dts: Option<i64>,
     last_duration: u32,
     rebase_delta_ticks: i128,
@@ -177,6 +173,7 @@ impl TrackState {
             samples: Vec::with_capacity(64),
             mdat_buf: Vec::with_capacity(mdat_cap),
             neg_ts_shift: 0,
+            neg_ts_locked: false,
             last_dts: None,
             last_duration: default_dur,
             rebase_delta_ticks: 0,
@@ -191,6 +188,286 @@ impl TrackState {
         } else {
             1
         }
+    }
+
+    /// Lazily extracts codec configuration from the first non-empty packet if
+    /// the encoder/demuxer left extradata empty at open time.
+    fn ensure_prepared(&mut self, sample_data: &[u8]) {
+        if self.prepared.is_none() && !sample_data.is_empty() {
+            if let Some(prep) = PreparedCodecBox::from_raw(&self.cfg, sample_data) {
+                self.prepared = Some(prep);
+            }
+        }
+    }
+
+    /// Normalizes and appends one encoded sample into the reusable fragment
+    /// buffer, enforcing monotonic DTS and back-patching the previous sample's
+    /// duration.
+    fn push_sample(
+        &mut self,
+        sample: SampleInput<'_>,
+        max_box_bytes: Option<usize>,
+    ) -> Result<(), String> {
+        self.ensure_prepared(sample.data);
+
+        let src_nal_len = self
+            .prepared
+            .as_ref()
+            .map(|p| p.src_nal_len_size)
+            .unwrap_or(0);
+        let mdat_start = self.mdat_buf.len();
+        let written = normalize_sample_into(
+            self.cfg.codec,
+            src_nal_len,
+            sample.data,
+            &mut self.mdat_buf,
+        );
+        // Skip packets whose normalized payload is empty (e.g. standalone HEVC
+        // VPS/SPS/PPS or AV1 temporal-delimiter packets stripped in-band) so
+        // trun never emits 0-byte samples.
+        if written == 0 {
+            return Ok(());
+        }
+        if let Some(cap) = max_box_bytes {
+            if 8usize.saturating_add(written) > cap {
+                self.mdat_buf.truncate(mdat_start);
+                return Err(format!(
+                    "CMAF sample ({} bytes) exceeds max box cap ({})",
+                    written, cap
+                ));
+            }
+        }
+        let size = u32::try_from(written).map_err(|_| "CMAF sample size exceeds u32".to_string())?;
+
+        let (mut dts, mut pts) = match (sample.dts != NOPTS, sample.pts != NOPTS) {
+            (true, true) => (sample.dts, sample.pts),
+            (true, false) => (sample.dts, sample.dts),
+            (false, true) => (sample.pts, sample.pts),
+            (false, false) => {
+                let synth = match self.last_dts {
+                    Some(prev) => prev.saturating_add(self.effective_default_duration() as i64),
+                    None => 0,
+                };
+                (synth, synth)
+            }
+        };
+
+        if self.neg_ts_locked {
+            if self.neg_ts_shift > 0 {
+                dts = dts.saturating_add(self.neg_ts_shift);
+                pts = pts.saturating_add(self.neg_ts_shift);
+            }
+            if dts < 0 {
+                let bump = -dts;
+                dts = 0;
+                pts = pts.saturating_add(bump);
+            }
+        }
+
+        // Guarantee strictly monotonic DTS within the track.
+        if let Some(prev_dts) = self.last_dts {
+            if dts <= prev_dts {
+                dts = prev_dts.saturating_add(1);
+            }
+        }
+        self.last_dts = Some(dts);
+
+        // Back-patch the preceding buffered sample's duration so consecutive
+        // samples sum to the exact DTS delta with zero rounding gap.
+        if let Some(prev) = self.samples.last_mut() {
+            let delta = dts.saturating_sub(prev.dts);
+            if delta > 0 && delta <= u32::MAX as i64 {
+                prev.duration = delta as u32;
+                self.last_duration = delta as u32;
+            }
+        }
+
+        let cts_offset = pts
+            .saturating_sub(dts)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        if sample.duration > 0 {
+            self.last_duration = sample.duration;
+        }
+        let is_sync = if self.cfg.codec.is_video() {
+            sample.is_keyframe
+        } else {
+            true
+        };
+
+        self.samples.push(BufferedSample {
+            dts,
+            duration: sample.duration,
+            size,
+            cts_offset,
+            is_sync,
+        });
+        Ok(())
+    }
+
+    /// Locks one-time negative-DTS shift (if B-frame reordering or audio
+    /// priming emitted `dts < 0`) and finalizes the last buffered sample's
+    /// duration from `next_dts` or the effective default duration.
+    fn finalize_buffered_timing(&mut self, next_dts: Option<i64>) {
+        if !self.neg_ts_locked {
+            self.neg_ts_locked = true;
+            if let Some(min_dts) = self.samples.iter().map(|s| s.dts).min() {
+                if min_dts < 0 {
+                    let shift = min_dts.saturating_neg();
+                    self.neg_ts_shift = shift;
+                    for s in &mut self.samples {
+                        s.dts = s.dts.saturating_add(shift);
+                    }
+                    if let Some(ref mut ld) = self.last_dts {
+                        *ld = ld.saturating_add(shift);
+                    }
+                }
+            }
+        }
+
+        let fallback_dur = self.effective_default_duration();
+        let shifted_next = next_dts.map(|nd| nd.saturating_add(self.neg_ts_shift));
+        if let Some(last) = self.samples.last_mut() {
+            if let Some(nd) = shifted_next {
+                let delta = nd.saturating_sub(last.dts);
+                if delta > 0 && delta <= u32::MAX as i64 {
+                    last.duration = delta as u32;
+                }
+            }
+            if last.duration == 0 {
+                last.duration = fallback_dur;
+            }
+            self.last_duration = last.duration;
+        }
+    }
+
+    fn base_decode_time(&self) -> u64 {
+        let raw_base = self.samples[0].dts.max(0) as i128;
+        (raw_base + self.rebase_delta_ticks).clamp(0, u64::MAX as i128) as u64
+    }
+
+    fn buffered_duration_ticks(&self) -> u64 {
+        self.samples
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.duration as u64))
+    }
+
+    fn mdat_box_size(&self, max_box_bytes: Option<usize>) -> io::Result<u32> {
+        let mdat_box_size =
+            u32::try_from(8usize.checked_add(self.mdat_buf.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat box size overflow")
+            })?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat exceeds 4 GiB"))?;
+        if let Some(cap) = max_box_bytes {
+            if (mdat_box_size as usize) > cap {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "CMAF mdat box ({} bytes) exceeds max box cap ({})",
+                        mdat_box_size, cap
+                    ),
+                ));
+            }
+        }
+        Ok(mdat_box_size)
+    }
+
+    /// Serializes `moof` (`mfhd` + `traf` -> `tfhd` + `tfdt` v1 + `trun`) into
+    /// `w` with exact `base_dts` and back-patched `trun.data_offset`.
+    fn write_moof_into(&self, w: &mut BoxWriter<'_>, seq: u32, base_dts: u64) -> io::Result<()> {
+        let moof_start = w.begin_box(b"moof");
+
+        let mfhd = w.begin_full_box(b"mfhd", 0, 0);
+        w.u32(seq);
+        w.end_box(mfhd);
+
+        let is_video = self.cfg.codec.is_video();
+        let samples = &self.samples;
+        let first_is_sync = samples[0].is_sync;
+        let has_later_sync = samples[1..].iter().any(|s| s.is_sync);
+        let has_cto = samples.iter().any(|s| s.cts_offset != 0);
+        let has_neg_cto = samples.iter().any(|s| s.cts_offset < 0);
+
+        let traf = w.begin_box(b"traf");
+
+        // tfhd: default-base-is-moof | default-sample-flags-present
+        let tfhd = w.begin_full_box(
+            b"tfhd",
+            0,
+            TFHD_FLAG_DEFAULT_BASE_IS_MOOF | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS_PRESENT,
+        );
+        w.u32(self.cfg.track_id);
+        w.u32(if is_video {
+            SAMPLE_FLAG_NON_SYNC
+        } else {
+            SAMPLE_FLAG_SYNC
+        });
+        w.end_box(tfhd);
+
+        // tfdt v1 (64-bit baseMediaDecodeTime)
+        let tfdt = w.begin_full_box(b"tfdt", 1, 0);
+        w.u64(base_dts);
+        w.end_box(tfdt);
+
+        let mut trun_flags = TRUN_FLAG_DATA_OFFSET_PRESENT
+            | TRUN_FLAG_SAMPLE_DURATION_PRESENT
+            | TRUN_FLAG_SAMPLE_SIZE_PRESENT;
+        let mut use_first_flags = false;
+        let mut use_per_sample_flags = false;
+        if is_video {
+            if has_later_sync {
+                trun_flags |= TRUN_FLAG_SAMPLE_FLAGS_PRESENT;
+                use_per_sample_flags = true;
+            } else if first_is_sync {
+                trun_flags |= TRUN_FLAG_FIRST_SAMPLE_FLAGS_PRESENT;
+                use_first_flags = true;
+            }
+        }
+        if has_cto {
+            trun_flags |= TRUN_FLAG_SAMPLE_CTO_PRESENT;
+        }
+        let trun_version = if has_neg_cto { 1u8 } else { 0u8 };
+
+        let trun = w.begin_full_box(b"trun", trun_version, trun_flags);
+        w.u32(samples.len() as u32);
+        let doff_pos = w.len();
+        w.i32(0); // patched once moof_size is finalized
+        if use_first_flags {
+            w.u32(SAMPLE_FLAG_SYNC);
+        }
+        for s in samples {
+            w.u32(s.duration);
+            w.u32(s.size);
+            if use_per_sample_flags {
+                w.u32(if s.is_sync {
+                    SAMPLE_FLAG_SYNC
+                } else {
+                    SAMPLE_FLAG_NON_SYNC
+                });
+            }
+            if has_cto {
+                if trun_version == 1 {
+                    w.i32(s.cts_offset);
+                } else {
+                    w.u32(s.cts_offset as u32);
+                }
+            }
+        }
+        w.end_box(trun);
+        w.end_box(traf);
+        w.end_box(moof_start);
+
+        let moof_size = w.len() - moof_start;
+        let data_off = i32::try_from(moof_size + 8).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "trun data_offset exceeds i32")
+        })?;
+        w.patch_i32_at(doff_pos, data_off);
+        Ok(())
+    }
+
+    /// Clears buffered samples and payload bytes while retaining heap capacity.
+    fn clear_fragment(&mut self) {
+        self.samples.clear();
+        self.mdat_buf.clear();
     }
 }
 
@@ -211,7 +488,6 @@ pub struct CmafWriter {
     /// Reusable serialization buffer for `ftyp`+`moov` and `moof` headers.
     box_buf: Vec<u8>,
     anchor_us: i64,
-    neg_ts_locked: bool,
     rebase_decided: bool,
     next_seq: u32,
     last_grid_segment: Option<u32>,
@@ -244,7 +520,6 @@ impl CmafWriter {
             init_emitted: false,
             box_buf: Vec::with_capacity(8 * 1024),
             anchor_us: anchor_ms.saturating_mul(1000),
-            neg_ts_locked: false,
             rebase_decided: false,
             next_seq,
             last_grid_segment: None,
@@ -356,96 +631,7 @@ impl CmafWriter {
         let Some(ref mut track) = self.track else {
             return Err("CMAF track not registered".to_string());
         };
-
-        // Lazy codec config extraction if encoder left extradata empty at open time.
-        if track.prepared.is_none() && !sample.data.is_empty() {
-            if let Some(prep) = PreparedCodecBox::from_raw(&track.cfg, sample.data) {
-                track.prepared = Some(prep);
-            }
-        }
-
-        let src_nal_len = track
-            .prepared
-            .as_ref()
-            .map(|p| p.src_nal_len_size)
-            .unwrap_or(0);
-        let written = normalize_sample_into(
-            track.cfg.codec,
-            src_nal_len,
-            sample.data,
-            &mut track.mdat_buf,
-        );
-        // Skip packets whose normalized payload is empty (e.g. standalone HEVC
-        // VPS/SPS/PPS or AV1 temporal-delimiter packets stripped in-band) so
-        // trun never emits 0-byte samples.
-        if written == 0 {
-            return Ok(());
-        }
-        let size = u32::try_from(written).map_err(|_| "CMAF sample size exceeds u32".to_string())?;
-
-        let (mut dts, mut pts) = match (sample.dts != NOPTS, sample.pts != NOPTS) {
-            (true, true) => (sample.dts, sample.pts),
-            (true, false) => (sample.dts, sample.dts),
-            (false, true) => (sample.pts, sample.pts),
-            (false, false) => {
-                let synth = match track.last_dts {
-                    Some(prev) => prev.saturating_add(track.effective_default_duration() as i64),
-                    None => 0,
-                };
-                (synth, synth)
-            }
-        };
-
-        if self.neg_ts_locked {
-            if track.neg_ts_shift > 0 {
-                dts = dts.saturating_add(track.neg_ts_shift);
-                pts = pts.saturating_add(track.neg_ts_shift);
-            }
-            if dts < 0 {
-                let bump = -dts;
-                dts = 0;
-                pts = pts.saturating_add(bump);
-            }
-        }
-
-        // Guarantee strictly monotonic DTS within the track.
-        if let Some(prev_dts) = track.last_dts {
-            if dts <= prev_dts {
-                dts = prev_dts.saturating_add(1);
-            }
-        }
-        track.last_dts = Some(dts);
-
-        // Back-patch the preceding buffered sample's duration so consecutive
-        // samples sum to the exact DTS delta with zero rounding gap.
-        if let Some(prev) = track.samples.last_mut() {
-            let delta = dts.saturating_sub(prev.dts);
-            if delta > 0 && delta <= u32::MAX as i64 {
-                prev.duration = delta as u32;
-                track.last_duration = delta as u32;
-            }
-        }
-
-        let cts_offset = pts
-            .saturating_sub(dts)
-            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        if sample.duration > 0 {
-            track.last_duration = sample.duration;
-        }
-        let is_sync = if track.cfg.codec.is_video() {
-            sample.is_keyframe
-        } else {
-            true
-        };
-
-        track.samples.push(BufferedSample {
-            dts,
-            duration: sample.duration,
-            size,
-            cts_offset,
-            is_sync,
-        });
-        Ok(())
+        track.push_sample(sample, None)
     }
 
     /// Serializes all currently buffered samples into one atomic `moof`+`mdat`
@@ -468,39 +654,7 @@ impl CmafWriter {
         }
 
         let track = self.track.as_mut().expect("has_buffered_samples checked");
-
-        // Lock one-time negative-DTS shift if B-frame reordering or audio priming emits dts < 0.
-        if !self.neg_ts_locked {
-            self.neg_ts_locked = true;
-            if let Some(min_dts) = track.samples.iter().map(|s| s.dts).min() {
-                if min_dts < 0 {
-                    let shift = min_dts.saturating_neg();
-                    track.neg_ts_shift = shift;
-                    for s in &mut track.samples {
-                        s.dts = s.dts.saturating_add(shift);
-                    }
-                    if let Some(ref mut ld) = track.last_dts {
-                        *ld = ld.saturating_add(shift);
-                    }
-                }
-            }
-        }
-
-        // Finalize last sample duration.
-        let fallback_dur = track.effective_default_duration();
-        let shifted_next = next_dts.map(|nd| nd.saturating_add(track.neg_ts_shift));
-        if let Some(last) = track.samples.last_mut() {
-            if let Some(nd) = shifted_next {
-                let delta = nd.saturating_sub(last.dts);
-                if delta > 0 && delta <= u32::MAX as i64 {
-                    last.duration = delta as u32;
-                }
-            }
-            if last.duration == 0 {
-                last.duration = fallback_dur;
-            }
-            track.last_duration = last.duration;
-        }
+        track.finalize_buffered_timing(next_dts);
 
         // Decide one-time seek-anchor tfdt rebase from the earliest presentation
         // timestamp (min(dts + cts_offset)) so reordering encoders (B-frames / AV1)
@@ -537,10 +691,7 @@ impl CmafWriter {
                 .unwrap_or(0);
             let eff_pts =
                 (raw_min_pts + track.rebase_delta_ticks).clamp(0, u64::MAX as i128) as u64;
-            let dur_ticks: u64 = track
-                .samples
-                .iter()
-                .fold(0u64, |acc, s| acc.saturating_add(s.duration as u64));
+            let dur_ticks = track.buffered_duration_ticks();
             let s_us = ((eff_pts as u128) * 1_000_000u128 / ts_u128) as i64;
             let d_us = (((dur_ticks as u128) * 1_000_000u128 / ts_u128).min(u32::MAX as u128))
                 as u32;
@@ -575,107 +726,13 @@ impl CmafWriter {
         // Serialize `moof` directly into reusable `self.box_buf` with exact rebased
         // `tfdt` and canonical `mfhd.sequence_number` (zero post-hoc patching).
         let track = self.track.as_ref().expect("track registered");
-        let mdat_box_size =
-            u32::try_from(8usize.checked_add(track.mdat_buf.len()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat box size overflow")
-            })?)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat exceeds 4 GiB"))?;
+        let mdat_box_size = track.mdat_box_size(None)?;
+        let base_dts = track.base_decode_time();
 
         self.box_buf.clear();
         {
             let mut w = BoxWriter::new(&mut self.box_buf);
-            let moof_start = w.begin_box(b"moof");
-
-            // mfhd
-            let mfhd = w.begin_full_box(b"mfhd", 0, 0);
-            w.u32(seq);
-            w.end_box(mfhd);
-
-            let is_video = track.cfg.codec.is_video();
-            let samples = &track.samples;
-            let raw_base = samples[0].dts.max(0) as i128;
-            let base_dts =
-                (raw_base + track.rebase_delta_ticks).clamp(0, u64::MAX as i128) as u64;
-
-            let first_is_sync = samples[0].is_sync;
-            let has_later_sync = samples[1..].iter().any(|s| s.is_sync);
-            let has_cto = samples.iter().any(|s| s.cts_offset != 0);
-            let has_neg_cto = samples.iter().any(|s| s.cts_offset < 0);
-
-            let traf = w.begin_box(b"traf");
-
-            // tfhd: default-base-is-moof | default-sample-flags-present
-            let tfhd = w.begin_full_box(
-                b"tfhd",
-                0,
-                TFHD_FLAG_DEFAULT_BASE_IS_MOOF | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS_PRESENT,
-            );
-            w.u32(track.cfg.track_id);
-            w.u32(if is_video {
-                SAMPLE_FLAG_NON_SYNC
-            } else {
-                SAMPLE_FLAG_SYNC
-            });
-            w.end_box(tfhd);
-
-            // tfdt v1 (64-bit baseMediaDecodeTime)
-            let tfdt = w.begin_full_box(b"tfdt", 1, 0);
-            w.u64(base_dts);
-            w.end_box(tfdt);
-
-            let mut trun_flags = TRUN_FLAG_DATA_OFFSET_PRESENT
-                | TRUN_FLAG_SAMPLE_DURATION_PRESENT
-                | TRUN_FLAG_SAMPLE_SIZE_PRESENT;
-            let mut use_first_flags = false;
-            let mut use_per_sample_flags = false;
-            if is_video {
-                if has_later_sync {
-                    trun_flags |= TRUN_FLAG_SAMPLE_FLAGS_PRESENT;
-                    use_per_sample_flags = true;
-                } else if first_is_sync {
-                    trun_flags |= TRUN_FLAG_FIRST_SAMPLE_FLAGS_PRESENT;
-                    use_first_flags = true;
-                }
-            }
-            if has_cto {
-                trun_flags |= TRUN_FLAG_SAMPLE_CTO_PRESENT;
-            }
-            let trun_version = if has_neg_cto { 1u8 } else { 0u8 };
-
-            let trun = w.begin_full_box(b"trun", trun_version, trun_flags);
-            w.u32(samples.len() as u32);
-            let doff_pos = w.len();
-            w.i32(0); // patched once moof_size is finalized
-            if use_first_flags {
-                w.u32(SAMPLE_FLAG_SYNC);
-            }
-            for s in samples {
-                w.u32(s.duration);
-                w.u32(s.size);
-                if use_per_sample_flags {
-                    w.u32(if s.is_sync {
-                        SAMPLE_FLAG_SYNC
-                    } else {
-                        SAMPLE_FLAG_NON_SYNC
-                    });
-                }
-                if has_cto {
-                    if trun_version == 1 {
-                        w.i32(s.cts_offset);
-                    } else {
-                        w.u32(s.cts_offset as u32);
-                    }
-                }
-            }
-            w.end_box(trun);
-            w.end_box(traf);
-            w.end_box(moof_start);
-
-            let moof_size = w.len();
-            let data_off = i32::try_from(moof_size + 8).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "trun data_offset exceeds i32")
-            })?;
-            w.patch_i32_at(doff_pos, data_off);
+            track.write_moof_into(&mut w, seq, base_dts)?;
         }
 
         let mut mdat_hdr = [0u8; 8];
@@ -707,10 +764,10 @@ impl CmafWriter {
             &chunks,
         )?;
 
-        // Clear fragment buffers while preserving allocated heap capacity.
-        let track = self.track.as_mut().expect("track registered");
-        track.samples.clear();
-        track.mdat_buf.clear();
+        self.track
+            .as_mut()
+            .expect("track registered")
+            .clear_fragment();
         Ok(())
     }
 
@@ -1003,7 +1060,6 @@ pub struct StandaloneSegmentWriter {
     styp_written: bool,
     target_fragment_bytes: usize,
     max_box_bytes: usize,
-    neg_ts_locked: bool,
     first_base_dts: Option<u64>,
     stats: StandaloneSegmentStats,
 }
@@ -1025,7 +1081,6 @@ impl StandaloneSegmentWriter {
             styp_written: false,
             target_fragment_bytes: DEFAULT_STANDALONE_FRAGMENT_TARGET_BYTES,
             max_box_bytes: MAX_STANDALONE_BOX_BYTES,
-            neg_ts_locked: false,
             first_base_dts: None,
             stats: StandaloneSegmentStats {
                 next_sequence_number: seq,
@@ -1055,11 +1110,7 @@ impl StandaloneSegmentWriter {
         sample: SampleInput<'_>,
         out: &mut W,
     ) -> io::Result<()> {
-        if self.track.prepared.is_none() && !sample.data.is_empty() {
-            if let Some(prep) = PreparedCodecBox::from_raw(&self.track.cfg, sample.data) {
-                self.track.prepared = Some(prep);
-            }
-        }
+        self.track.ensure_prepared(sample.data);
 
         // Flush existing buffered samples before appending if adding this sample
         // would push mdat beyond the fragment byte budget.
@@ -1077,96 +1128,9 @@ impl StandaloneSegmentWriter {
             self.flush_buffered(out, next_dts)?;
         }
 
-        let src_nal_len = self
-            .track
-            .prepared
-            .as_ref()
-            .map(|p| p.src_nal_len_size)
-            .unwrap_or(0);
-        let written = normalize_sample_into(
-            self.track.cfg.codec,
-            src_nal_len,
-            sample.data,
-            &mut self.track.mdat_buf,
-        );
-        if written == 0 {
-            return Ok(());
-        }
-        if 8usize.saturating_add(written) > self.max_box_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "CMAF sample ({} bytes) exceeds max box cap ({})",
-                    written, self.max_box_bytes
-                ),
-            ));
-        }
-        let size = u32::try_from(written).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "CMAF sample size exceeds u32")
-        })?;
-
-        let (mut dts, mut pts) = match (sample.dts != NOPTS, sample.pts != NOPTS) {
-            (true, true) => (sample.dts, sample.pts),
-            (true, false) => (sample.dts, sample.dts),
-            (false, true) => (sample.pts, sample.pts),
-            (false, false) => {
-                let synth = match self.track.last_dts {
-                    Some(prev) => {
-                        prev.saturating_add(self.track.effective_default_duration() as i64)
-                    }
-                    None => 0,
-                };
-                (synth, synth)
-            }
-        };
-
-        if self.neg_ts_locked {
-            if self.track.neg_ts_shift > 0 {
-                dts = dts.saturating_add(self.track.neg_ts_shift);
-                pts = pts.saturating_add(self.track.neg_ts_shift);
-            }
-            if dts < 0 {
-                let bump = -dts;
-                dts = 0;
-                pts = pts.saturating_add(bump);
-            }
-        }
-
-        if let Some(prev_dts) = self.track.last_dts {
-            if dts <= prev_dts {
-                dts = prev_dts.saturating_add(1);
-            }
-        }
-        self.track.last_dts = Some(dts);
-
-        if let Some(prev) = self.track.samples.last_mut() {
-            let delta = dts.saturating_sub(prev.dts);
-            if delta > 0 && delta <= u32::MAX as i64 {
-                prev.duration = delta as u32;
-                self.track.last_duration = delta as u32;
-            }
-        }
-
-        let cts_offset = pts
-            .saturating_sub(dts)
-            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        if sample.duration > 0 {
-            self.track.last_duration = sample.duration;
-        }
-        let is_sync = if self.track.cfg.codec.is_video() {
-            sample.is_keyframe
-        } else {
-            true
-        };
-
-        self.track.samples.push(BufferedSample {
-            dts,
-            duration: sample.duration,
-            size,
-            cts_offset,
-            is_sync,
-        });
-        Ok(())
+        self.track
+            .push_sample(sample, Some(self.max_box_bytes))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     fn flush_buffered<W: Write>(&mut self, out: &mut W, next_dts: Option<i64>) -> io::Result<()> {
@@ -1174,65 +1138,18 @@ impl StandaloneSegmentWriter {
             return Ok(());
         }
 
-        if !self.neg_ts_locked {
-            self.neg_ts_locked = true;
-            if let Some(min_dts) = self.track.samples.iter().map(|s| s.dts).min() {
-                if min_dts < 0 {
-                    let shift = min_dts.saturating_neg();
-                    self.track.neg_ts_shift = shift;
-                    for s in &mut self.track.samples {
-                        s.dts = s.dts.saturating_add(shift);
-                    }
-                    if let Some(ref mut ld) = self.track.last_dts {
-                        *ld = ld.saturating_add(shift);
-                    }
-                }
-            }
-        }
-
-        let fallback_dur = self.track.effective_default_duration();
-        let shifted_next = next_dts.map(|nd| nd.saturating_add(self.track.neg_ts_shift));
-        if let Some(last) = self.track.samples.last_mut() {
-            if let Some(nd) = shifted_next {
-                let delta = nd.saturating_sub(last.dts);
-                if delta > 0 && delta <= u32::MAX as i64 {
-                    last.duration = delta as u32;
-                }
-            }
-            if last.duration == 0 {
-                last.duration = fallback_dur;
-            }
-            self.track.last_duration = last.duration;
-        }
+        self.track.finalize_buffered_timing(next_dts);
 
         let seq = self.next_seq.max(1);
         self.next_seq = seq.saturating_add(1);
 
-        let mdat_box_size =
-            u32::try_from(8usize.checked_add(self.track.mdat_buf.len()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat box size overflow")
-            })?)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CMAF mdat exceeds 4 GiB"))?;
-        if (mdat_box_size as usize) > self.max_box_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "CMAF mdat box ({} bytes) exceeds max box cap ({})",
-                    mdat_box_size, self.max_box_bytes
-                ),
-            ));
-        }
-
-        let is_video = self.track.cfg.codec.is_video();
-        let samples = &self.track.samples;
-        let base_dts = samples[0].dts.max(0) as u64;
+        let mdat_box_size = self.track.mdat_box_size(Some(self.max_box_bytes))?;
+        let base_dts = self.track.base_decode_time();
         if self.first_base_dts.is_none() {
             self.first_base_dts = Some(base_dts);
             self.stats.base_decode_time = base_dts;
         }
-        let frag_dur_ticks: u64 = samples
-            .iter()
-            .fold(0u64, |acc, s| acc.saturating_add(s.duration as u64));
+        let frag_dur_ticks = self.track.buffered_duration_ticks();
 
         self.box_buf.clear();
         {
@@ -1247,90 +1164,7 @@ impl StandaloneSegmentWriter {
                 w.end_box(styp);
                 self.styp_written = true;
             }
-
-            let moof_start = w.begin_box(b"moof");
-
-            let mfhd = w.begin_full_box(b"mfhd", 0, 0);
-            w.u32(seq);
-            w.end_box(mfhd);
-
-            let first_is_sync = samples[0].is_sync;
-            let has_later_sync = samples[1..].iter().any(|s| s.is_sync);
-            let has_cto = samples.iter().any(|s| s.cts_offset != 0);
-            let has_neg_cto = samples.iter().any(|s| s.cts_offset < 0);
-
-            let traf = w.begin_box(b"traf");
-
-            let tfhd = w.begin_full_box(
-                b"tfhd",
-                0,
-                TFHD_FLAG_DEFAULT_BASE_IS_MOOF | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS_PRESENT,
-            );
-            w.u32(self.track.cfg.track_id);
-            w.u32(if is_video {
-                SAMPLE_FLAG_NON_SYNC
-            } else {
-                SAMPLE_FLAG_SYNC
-            });
-            w.end_box(tfhd);
-
-            let tfdt = w.begin_full_box(b"tfdt", 1, 0);
-            w.u64(base_dts);
-            w.end_box(tfdt);
-
-            let mut trun_flags = TRUN_FLAG_DATA_OFFSET_PRESENT
-                | TRUN_FLAG_SAMPLE_DURATION_PRESENT
-                | TRUN_FLAG_SAMPLE_SIZE_PRESENT;
-            let mut use_first_flags = false;
-            let mut use_per_sample_flags = false;
-            if is_video {
-                if has_later_sync {
-                    trun_flags |= TRUN_FLAG_SAMPLE_FLAGS_PRESENT;
-                    use_per_sample_flags = true;
-                } else if first_is_sync {
-                    trun_flags |= TRUN_FLAG_FIRST_SAMPLE_FLAGS_PRESENT;
-                    use_first_flags = true;
-                }
-            }
-            if has_cto {
-                trun_flags |= TRUN_FLAG_SAMPLE_CTO_PRESENT;
-            }
-            let trun_version = if has_neg_cto { 1u8 } else { 0u8 };
-
-            let trun = w.begin_full_box(b"trun", trun_version, trun_flags);
-            w.u32(samples.len() as u32);
-            let doff_pos = w.len();
-            w.i32(0);
-            if use_first_flags {
-                w.u32(SAMPLE_FLAG_SYNC);
-            }
-            for s in samples {
-                w.u32(s.duration);
-                w.u32(s.size);
-                if use_per_sample_flags {
-                    w.u32(if s.is_sync {
-                        SAMPLE_FLAG_SYNC
-                    } else {
-                        SAMPLE_FLAG_NON_SYNC
-                    });
-                }
-                if has_cto {
-                    if trun_version == 1 {
-                        w.i32(s.cts_offset);
-                    } else {
-                        w.u32(s.cts_offset as u32);
-                    }
-                }
-            }
-            w.end_box(trun);
-            w.end_box(traf);
-            w.end_box(moof_start);
-
-            let moof_size = w.len() - moof_start;
-            let data_off = i32::try_from(moof_size + 8).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "trun data_offset exceeds i32")
-            })?;
-            w.patch_i32_at(doff_pos, data_off);
+            self.track.write_moof_into(&mut w, seq, base_dts)?;
         }
 
         let mut mdat_hdr = [0u8; 8];
@@ -1350,8 +1184,7 @@ impl StandaloneSegmentWriter {
         self.stats.duration_ticks = self.stats.duration_ticks.saturating_add(frag_dur_ticks);
         self.stats.next_sequence_number = self.next_seq;
 
-        self.track.samples.clear();
-        self.track.mdat_buf.clear();
+        self.track.clear_fragment();
         Ok(())
     }
 
@@ -2525,5 +2358,36 @@ mod tests {
             .map(|(h, _)| h.seg_index)
             .collect();
         assert_eq!(part_segs, vec![0, 0], "non-IDR tail part must not start seg 1");
+    }
+
+    #[test]
+    fn shared_bitstream_and_annexb_helpers_handle_exp_golomb_epb_and_start_codes() {
+        // Exp-Golomb: ue(0)=1, ue(1)=010, ue(2)=011, se(1)=ue(1)=010, se(-1)=ue(2)=011, flag=1
+        // Bits: 1_010_011_0 | 10_011_1_00 = 0xA6, 0x9C
+        let mut br = BitReader::new(&[0xA6, 0x9C]);
+        assert_eq!(br.read_ue(), Some(0));
+        assert_eq!(br.read_ue(), Some(1));
+        assert_eq!(br.read_ue(), Some(2));
+        assert_eq!(br.read_se(), Some(1));
+        assert_eq!(br.read_se(), Some(-1));
+        assert_eq!(br.read_flag(), Some(true));
+        assert_eq!(br.skip_bits(2), Some(()));
+        assert_eq!(br.read_bits(1), None);
+
+        // Overflowing 32+ leading zeros must safely return None.
+        let mut zero_br = BitReader::new(&[0u8; 8]);
+        assert_eq!(zero_br.read_ue(), None);
+
+        // Emulation prevention byte stripping.
+        assert_eq!(
+            strip_emulation_prevention(&[0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x03, 0x00, 0xAA]),
+            vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xAA]
+        );
+
+        // 3-byte and 4-byte Annex-B start code scanning.
+        let stream = [0x99, 0x00, 0x00, 0x01, 0x67, 0x00, 0x00, 0x00, 0x01, 0x68];
+        assert_eq!(find_annexb_start_code(&stream, 0), Some((1, 3)));
+        assert_eq!(find_annexb_start_code(&stream, 4), Some((5, 4)));
+        assert_eq!(find_annexb_start_code(&stream, 9), None);
     }
 }

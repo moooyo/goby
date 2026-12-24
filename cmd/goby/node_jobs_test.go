@@ -734,6 +734,12 @@ func TestMediaAnalysisJobGeneratesBIFAndChapterMarkers(t *testing.T) {
 		t.Fatalf("node.helperRuntime.CPUPool.Start: %v", err)
 	}
 	defer func() { _ = node.helperRuntime.CPUPool.Close(context.Background()) }()
+	if node.helperRuntime.BGCPUPool != nil {
+		if err := node.helperRuntime.BGCPUPool.Start(ctx); err != nil {
+			t.Fatalf("node.helperRuntime.BGCPUPool.Start: %v", err)
+		}
+		defer func() { _ = node.helperRuntime.BGCPUPool.Close(context.Background()) }()
+	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	node.jobsRunner.Start(runCtx)

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -313,5 +314,55 @@ func TestPG17ResolveLibraryTargetExcludesSoftDeletedLibraries(t *testing.T) {
 	}
 	if _, err := ResolveLibraryTarget(ctx, pool, noopBackendOpener{}, deletedID); err == nil {
 		t.Fatal("ResolveLibraryTarget(deleted) succeeded, want not-found error")
+	}
+}
+
+func TestPG17SetEmbeddedSubtitleBlobAndCodecRevisionFence(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+
+	var libID, assetID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('SubLib', 'movie', '/media/sub') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO media_assets (library_id, rel_path, file_size, mtime_ns, container, duration_ms, media_revision, status, probe_source, streams)
+		VALUES ($1, 'sub.mkv', 1024, 1, 'mkv', 60000, 2, 'active', 'rust',
+		        '[{"stream_index":0,"kind":"video","codec":"h264"},{"stream_index":2,"kind":"subtitle","codec":"subrip"}]'::jsonb)
+		RETURNING id`, libID).Scan(&assetID); err != nil {
+		t.Fatalf("insert asset: %v", err)
+	}
+
+	store := NewPGExternalSubtitleStore(pool)
+
+	// Stale revision (1 != 2) must be fenced and leave streams unchanged.
+	if err := store.SetEmbeddedSubtitleBlobAndCodec(ctx, assetID, 1, 2, "stale-blob-key", "webvtt"); err != nil {
+		t.Fatalf("stale SetEmbeddedSubtitleBlobAndCodec: %v", err)
+	}
+	var raw []byte
+	if err := pool.QueryRow(ctx, `SELECT streams FROM media_assets WHERE id = $1`, assetID).Scan(&raw); err != nil {
+		t.Fatalf("select streams after stale write: %v", err)
+	}
+	streams, err := pg.DecodeAssetStreams(raw)
+	if err != nil {
+		t.Fatalf("DecodeAssetStreams: %v", err)
+	}
+	if streams[1].BlobKey != "" || streams[1].Codec != "subrip" {
+		t.Fatalf("stale revision bypassed fence: %+v", streams[1])
+	}
+
+	// Matching revision (2) updates both blob_key and converted codec atomically.
+	if err := store.SetEmbeddedSubtitleBlobAndCodec(ctx, assetID, 2, 2, "fresh-blob-key", "webvtt"); err != nil {
+		t.Fatalf("matching SetEmbeddedSubtitleBlobAndCodec: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT streams FROM media_assets WHERE id = $1`, assetID).Scan(&raw); err != nil {
+		t.Fatalf("select streams after matching write: %v", err)
+	}
+	streams, err = pg.DecodeAssetStreams(raw)
+	if err != nil {
+		t.Fatalf("DecodeAssetStreams: %v", err)
+	}
+	if streams[1].BlobKey != "fresh-blob-key" || streams[1].Codec != "webvtt" {
+		t.Fatalf("matching revision did not update blob_key+codec: %+v", streams[1])
 	}
 }

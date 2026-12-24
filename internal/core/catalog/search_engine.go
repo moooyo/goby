@@ -979,14 +979,11 @@ func (sy *SearchSyncer) fullRebuildLocked(ctx context.Context, eng SearchEngine)
 	if err := eng.Reset(ctx); err != nil {
 		return failRebuild(err)
 	}
-	libIDs, err := sy.store.ListActiveSearchLibraryIDs(ctx)
-	if err != nil {
+	// Stream all active libraries in a single indexed keyset pass over
+	// catalog_items_pkey (searchDocsPageAllSQL) instead of looping per library
+	// over unindexed (library_id, id).
+	if err := sy.streamLibraryLocked(ctx, eng, 0); err != nil {
 		return failRebuild(err)
-	}
-	for _, libID := range libIDs {
-		if err := sy.streamLibraryLocked(ctx, eng, libID); err != nil {
-			return failRebuild(err)
-		}
 	}
 	if err := persistWatermarkToEngine(ctx, eng, rebuildStart, true, true); err != nil {
 		return failRebuild(err)

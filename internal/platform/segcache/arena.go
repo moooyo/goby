@@ -318,7 +318,7 @@ func slicesOverlap(sl *arenaSlice, arena *ArenaFile, offset, length int64) bool 
 }
 
 // managedArenaPool allocates OS-page-aligned ranges inside shared memfd
-// ArenaFiles so large Put / PutOwned / PutFromWriter segments (such as Tier-1
+// ArenaFiles so large Put / PutOwned segments (such as Tier-1
 // remux .m4s segments) bypass the Go heap, serve via sendfile(2), and reclaim
 // 100% of their pages via FALLOC_FL_PUNCH_HOLE on eviction without exhausting fds.
 type managedArenaPool struct {
@@ -413,48 +413,6 @@ func (p *managedArenaPool) writeBytes(data []byte) (*arenaSlice, error) {
 		arena:    arena,
 		offset:   off,
 		length:   int64(len(data)),
-		punchLen: alignedLen,
-	}, nil
-}
-
-type boundedOffsetWriter struct {
-	f       *os.File
-	baseOff int64
-	written int64
-	limit   int64
-}
-
-func (w *boundedOffsetWriter) Write(p []byte) (int, error) {
-	if int64(len(p)) > w.limit-w.written {
-		return 0, errors.New("segcache: PutFromWriter exceeded declared size")
-	}
-	if err := writeAllAt(w.f, p, w.baseOff+w.written); err != nil {
-		return 0, err
-	}
-	w.written += int64(len(p))
-	return len(p), nil
-}
-
-func (p *managedArenaPool) writeFrom(size int64, writeFn func(io.Writer) error) (*arenaSlice, error) {
-	arena, off, alignedLen, err := p.reserve(size)
-	if err != nil {
-		return nil, err
-	}
-	bw := &boundedOffsetWriter{f: arena.File(), baseOff: off, limit: size}
-	if err := writeFn(bw); err != nil {
-		_ = arena.PunchHole(off, alignedLen)
-		_ = arena.Release()
-		return nil, err
-	}
-	if bw.written == 0 {
-		_ = arena.PunchHole(off, alignedLen)
-		_ = arena.Release()
-		return nil, errors.New("segcache: empty segment")
-	}
-	return &arenaSlice{
-		arena:    arena,
-		offset:   off,
-		length:   bw.written,
 		punchLen: alignedLen,
 	}, nil
 }

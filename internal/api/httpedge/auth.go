@@ -39,6 +39,8 @@ const (
 // AuthedHandler handles an authenticated HTTP request with a resolved identity principal.
 type AuthedHandler func(w http.ResponseWriter, r *http.Request, principal identity.Principal)
 
+type authedHandlerWithMeta func(w http.ResponseWriter, r *http.Request, principal identity.Principal, fromCookie bool)
+
 // Authenticator provides unified Bearer, Admin, and static-token HTTP auth middlewares
 // shared by /api/v1, /admin/v1, and /admin/v1/debug/pprof.
 type Authenticator struct {
@@ -147,22 +149,28 @@ func rightmostForwardedProto(r *http.Request) string {
 // routes (e.g. SSE EventSource), it falls back to that query parameter if no
 // Authorization: Bearer header is present.
 func (a Authenticator) Wrap(mode AuthMode, queryParam string, next AuthedHandler) http.HandlerFunc {
+	return a.wrapWithMeta(mode, queryParam, func(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ bool) {
+		next(w, r, principal)
+	})
+}
+
+func (a Authenticator) wrapWithMeta(mode AuthMode, queryParam string, next authedHandlerWithMeta) http.HandlerFunc {
 	switch mode {
 	case "", AuthPublic, AuthMediaTicket:
 		return func(w http.ResponseWriter, r *http.Request) {
-			next(w, r, identity.Principal{})
+			next(w, r, identity.Principal{}, false)
 		}
 	case AuthBearer:
-		if strings.TrimSpace(queryParam) != "" {
-			return a.RequireAuthWithQueryParam(queryParam, next)
-		}
-		return a.RequireAuth(next)
+		param := strings.TrimSpace(queryParam)
+		return a.requireAuthWithExtractor(func(r *http.Request) (string, bool) {
+			return resolveSessionToken(r, param)
+		}, next)
 	case AuthAdmin:
-		return a.RequireAdmin(next)
+		return a.requireAdminWithMeta(next)
 	case AuthAdminOrMetricsToken:
-		return a.RequireAdminOrStaticToken(a.MetricsToken, nil, next)
+		return a.requireAdminOrStaticTokenWithMeta(a.MetricsToken, nil, next)
 	case AuthAdminOrWebhookToken:
-		return a.RequireAdminOrStaticToken(a.WebhookToken, ExtractWebhookToken, next)
+		return a.requireAdminOrStaticTokenWithMeta(a.WebhookToken, ExtractWebhookToken, next)
 	default:
 		panic(fmt.Sprintf("httpedge: unsupported AuthMode %q", mode))
 	}
@@ -384,7 +392,9 @@ func normalizeHostPort(scheme, hostport string) (host, port string, ok bool) {
 func (a Authenticator) RequireAuth(next AuthedHandler) http.HandlerFunc {
 	return a.requireAuthWithExtractor(func(r *http.Request) (string, bool) {
 		return resolveSessionToken(r, "")
-	}, next)
+	}, func(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ bool) {
+		next(w, r, principal)
+	})
 }
 
 // RequireAuthWithQueryParam validates an Authorization: Bearer token, falling back
@@ -394,10 +404,12 @@ func (a Authenticator) RequireAuthWithQueryParam(queryParam string, next AuthedH
 	param := strings.TrimSpace(queryParam)
 	return a.requireAuthWithExtractor(func(r *http.Request) (string, bool) {
 		return resolveSessionToken(r, param)
-	}, next)
+	}, func(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ bool) {
+		next(w, r, principal)
+	})
 }
 
-func (a Authenticator) requireAuthWithExtractor(extract func(*http.Request) (string, bool), next AuthedHandler) http.HandlerFunc {
+func (a Authenticator) requireAuthWithExtractor(extract func(*http.Request) (string, bool), next authedHandlerWithMeta) http.HandlerFunc {
 	trusted := NewTrustedProxyMatcher(a.TrustedProxies)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if a.Identity == nil {
@@ -425,18 +437,26 @@ func (a Authenticator) requireAuthWithExtractor(extract func(*http.Request) (str
 			}
 			return
 		}
-		next(w, r, principal)
+		next(w, r, principal, fromCookie)
 	}
 }
 
 // RequireAdmin validates a Bearer token and requires administrator privileges.
 func (a Authenticator) RequireAdmin(next AuthedHandler) http.HandlerFunc {
-	return a.RequireAuth(func(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	return a.requireAdminWithMeta(func(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ bool) {
+		next(w, r, principal)
+	})
+}
+
+func (a Authenticator) requireAdminWithMeta(next authedHandlerWithMeta) http.HandlerFunc {
+	return a.requireAuthWithExtractor(func(r *http.Request) (string, bool) {
+		return resolveSessionToken(r, "")
+	}, func(w http.ResponseWriter, r *http.Request, principal identity.Principal, fromCookie bool) {
 		if !principal.User.IsAdmin() {
 			WriteError(w, http.StatusForbidden, "admin_required", "administrator privileges are required")
 			return
 		}
-		next(w, r, principal)
+		next(w, r, principal, fromCookie)
 	})
 }
 
@@ -448,17 +468,27 @@ func (a Authenticator) RequireAdminOrStaticToken(
 	extract func(*http.Request) (string, bool),
 	next AuthedHandler,
 ) http.HandlerFunc {
+	return a.requireAdminOrStaticTokenWithMeta(staticToken, extract, func(w http.ResponseWriter, r *http.Request, principal identity.Principal, _ bool) {
+		next(w, r, principal)
+	})
+}
+
+func (a Authenticator) requireAdminOrStaticTokenWithMeta(
+	staticToken string,
+	extract func(*http.Request) (string, bool),
+	next authedHandlerWithMeta,
+) http.HandlerFunc {
 	trimmed := strings.TrimSpace(staticToken)
 	if extract == nil {
 		extract = func(r *http.Request) (string, bool) {
 			return ExtractBearerToken(r.Header.Get("Authorization"))
 		}
 	}
-	adminChecked := a.RequireAdmin(next)
+	adminChecked := a.requireAdminWithMeta(next)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if trimmed != "" {
 			if tok, ok := extract(r); ok && subtle.ConstantTimeCompare([]byte(tok), []byte(trimmed)) == 1 {
-				next(w, r, identity.Principal{})
+				next(w, r, identity.Principal{}, false)
 				return
 			}
 		}

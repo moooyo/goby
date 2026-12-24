@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useQuery } from '@goby/shared/queryCache';
-import { api } from '../lib/api.ts';
+import { api, safeResolveMediaUrl } from '../lib/api.ts';
 import { useBackgroundMotion } from '../lib/backgroundMotion.ts';
 import { stagePreviewPriority } from '../lib/stagePreferences.ts';
 import { Icon } from './Icons';
@@ -83,8 +83,8 @@ export function StageMediaPreview({ itemId, enabled = true, className, children 
       setSound(undefined);
       while (candidateIndex < candidates.length) {
         const candidate = candidates[candidateIndex++]!;
-        let resolved: string;
-        try { resolved = api.resolveMediaUrl(candidate.url); } catch { continue; }
+        const resolved = safeResolveMediaUrl(api, candidate.url);
+        if (!resolved) continue;
         if (candidate.mime.startsWith('audio/')) {
           if (!songMedia.canPlayType(candidate.mime)) continue;
           setSound({ kind: 'audio', url: resolved });

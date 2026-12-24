@@ -1683,3 +1683,160 @@ test('pumpWasmAudioTrack enforces waitForBufferBudget even on claimed lookahead 
   }
 });
 
+test('pumpWasmAudioTrack preserves decodePcmStream and transcodeStream across segments 1..N with 1-slot Response lookahead and flushEof on final segment', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    const makeStreamFetch = () =>
+      (async (input: string | URL | Request) => {
+        const url = String(input);
+        const match = /\/seg\/(\d+)\.gbra/.exec(url);
+        const idx = Number(match![1]);
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([0x47, 0x42, 0x52, 0x41, idx]));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            'X-Goby-Seg-Index': String(idx),
+            'X-Goby-Seg-Count': '3',
+            'X-Goby-Seg-End-MS': String((idx + 1) * 4000),
+          },
+        });
+      }) as typeof fetch;
+
+    // 1. Direct-PCM streaming path stays on decodePcmStream for segs 0, 1, 2 (flushEof on seg 2).
+    globalThis.fetch = makeStreamFetch();
+    const pcmStreamCalls: Array<{ idx: number; reset: boolean; flushEof: boolean }> = [];
+    let pcmInit = false;
+    let pcmEos = 0;
+
+    await pumpWasmAudioTrack({
+      manifest: { duration_ms: 12_000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'ac-3',
+        init_url: '',
+        segment_url_template: '/media/v1/raw-audio/seg/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => pcmInit,
+      markInitSent: () => {
+        pcmInit = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => ({
+        directPcmSupported: true,
+        streamingPcmSupported: true,
+        async transcode() {
+          throw new Error('should not call whole-segment transcode');
+        },
+        async decodePcm() {
+          throw new Error('should not fall back to whole-segment decodePcm on lookahead segments');
+        },
+        async decodePcmStream(body, opts) {
+          const reader = body.getReader();
+          const { value } = await reader.read();
+          await reader.read();
+          const idx = value![4]!;
+          pcmStreamCalls.push({ idx, reset: Boolean(opts.reset), flushEof: Boolean(opts.flushEof) });
+          opts.onPcmChunk({
+            channels: [new Float32Array(128), new Float32Array(128)],
+            frames: 128,
+            sampleRate: opts.targetSampleRate,
+            firstPtsMs: idx * 4000,
+          });
+          return { totalBytes: value!.byteLength, emittedChunks: 1 };
+        },
+        reset() {},
+        destroy() {},
+      }),
+      directPcmSink: {
+        sampleRate: 48_000,
+        maxChannels: 2,
+        appendPcmSegment: () => {},
+      },
+      onEndOfStream: () => {
+        pcmEos += 1;
+      },
+      onFatalError: (r) => assert.fail(`unexpected fatal error: ${r}`),
+    });
+
+    assert.equal(pcmEos, 1);
+    assert.deepEqual(pcmStreamCalls, [
+      { idx: 0, reset: true, flushEof: false },
+      { idx: 1, reset: false, flushEof: false },
+      { idx: 2, reset: false, flushEof: true },
+    ]);
+
+    // 2. FLAC-in-MSE streaming path stays on transcodeStream for segs 0, 1, 2 (flushEof on seg 2).
+    globalThis.fetch = makeStreamFetch();
+    const flacStreamCalls: Array<{ idx: number; reset: boolean; flushEof: boolean }> = [];
+    let flacInit = false;
+    let flacEos = 0;
+
+    await pumpWasmAudioTrack({
+      manifest: { duration_ms: 12_000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/raw-audio/seg/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => flacInit,
+      markInitSent: () => {
+        flacInit = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: () => {},
+      streamWasmAudio: () => true,
+      getWasmAudioDecoder: () => ({
+        async transcode() {
+          throw new Error('should not fall back to whole-segment transcode on lookahead segments');
+        },
+        async transcodeStream(body, opts) {
+          const reader = body.getReader();
+          const { value } = await reader.read();
+          await reader.read();
+          const idx = value![4]!;
+          flacStreamCalls.push({ idx, reset: opts.reset, flushEof: opts.flushEof });
+          opts.onFragment({
+            initSegment: opts.needInit ? makeInit(1) : undefined,
+            mediaSegment: makeFrag(idx),
+          });
+          return { totalBytes: value!.byteLength, emittedFragments: 1 };
+        },
+        reset() {},
+        destroy() {},
+      }),
+      onEndOfStream: () => {
+        flacEos += 1;
+      },
+      onFatalError: (r) => assert.fail(`unexpected fatal error: ${r}`),
+    });
+
+    assert.equal(flacEos, 1);
+    assert.deepEqual(flacStreamCalls, [
+      { idx: 0, reset: true, flushEof: false },
+      { idx: 1, reset: false, flushEof: false },
+      { idx: 2, reset: false, flushEof: true },
+    ]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

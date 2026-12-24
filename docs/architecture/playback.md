@@ -66,7 +66,6 @@ The [delivery handlers](../../internal/mediaplane/cmaf_delivery.go) and [remux s
 | --- | --- | --- |
 | In-flight origin bytes | `GOBY_ORIGIN_INFLIGHT_MB`, 32 MiB | Bound read-ahead extent, wait cancellably and recheck shared work |
 | Foreground origin calls | `GOBY_ORIGIN_REQUESTS`, 16 | Speculative reads yield to foreground demand |
-| Remux assembly and cache fills | `GOBY_REMUX_INFLIGHT_MB`, 64 MiB | Abandon optional cache fill and continue streaming |
 | Viewer video downloads | Server-side Go middleware (`GOBY_MAX_DOWNLOADS_PER_USER`, optional bandwidth token bucket) | Enforce concurrent download and bitrate caps across both `/media/v1/*` and Emby routes |
 | Compute slots | Configured `goby-media-worker` pool capacity | Queue by 2-tier EDF deadline and return overload when exhausted |
 

@@ -1,11 +1,15 @@
-import { memo } from 'react';
+import { memo, useEffect, useState } from 'react';
+import {
+  DEFAULT_UP_NEXT_COUNTDOWN_SEC,
+  shouldTickUpNextCountdown,
+} from '../../../lib/upNext.ts';
 import { shallowEqual, usePlayerSelector } from '../playerContext.tsx';
-import { usePlayerHud, usePlayerUI } from '../playerUIContext.tsx';
+import { usePlayerUI } from '../playerUIContext.tsx';
 import { blurOnPointerClick } from '../types.ts';
 
 export const UpNextOverlay = memo(function UpNextOverlay() {
-  const { upNextCountdown, upNextProgressPct } = usePlayerHud();
   const {
+    itemId,
     upNextVisible,
     nextEpisodeThumbUrl,
     autoPlayNext,
@@ -18,7 +22,47 @@ export const UpNextOverlay = memo(function UpNextOverlay() {
     shallowEqual,
   );
 
+  // Isolate the 1Hz Up Next countdown inside this leaf component so PlayerPageBody
+  // and sibling overlays do not re-render every second.
+  const [countdown, setCountdown] = useState<number>(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
+
+  useEffect(() => {
+    setCountdown(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
+  }, [itemId]);
+
+  useEffect(() => {
+    if (!upNextVisible || !autoPlayNext) {
+      setCountdown(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
+    }
+  }, [upNextVisible, autoPlayNext]);
+
+  const shouldTick = shouldTickUpNextCountdown({
+    visible: upNextVisible,
+    autoPlayNext,
+    paused,
+    ended,
+  });
+
+  useEffect(() => {
+    if (!shouldTick) return undefined;
+    const timer = window.setInterval(() => {
+      setCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [shouldTick]);
+
+  useEffect(() => {
+    if (shouldTick && countdown === 0) {
+      onPlayNextEpisode();
+    }
+  }, [shouldTick, countdown, onPlayNextEpisode]);
+
   if (!upNextVisible || !nextEpisode) return null;
+
+  const progressPct = Math.max(
+    0,
+    Math.min(100, (countdown / DEFAULT_UP_NEXT_COUNTDOWN_SEC) * 100),
+  );
 
   const epTitle =
     nextEpisode.item_num != null
@@ -27,8 +71,8 @@ export const UpNextOverlay = memo(function UpNextOverlay() {
 
   const kicker = autoPlayNext
     ? paused && !ended
-      ? `下一集 · 已暂停（${upNextCountdown} 秒）`
-      : `下一集 · ${upNextCountdown} 秒后自动播放`
+      ? `下一集 · 已暂停（${countdown} 秒）`
+      : `下一集 · ${countdown} 秒后自动播放`
     : '下一集';
 
   return (
@@ -40,7 +84,7 @@ export const UpNextOverlay = memo(function UpNextOverlay() {
             <span
               className="player-next-progress"
               aria-hidden="true"
-              style={{ width: `${100 - upNextProgressPct}%` }}
+              style={{ width: `${100 - progressPct}%` }}
             />
           )}
         </div>

@@ -285,3 +285,66 @@ func TestBurnSubtitleCacheActiveLeaseProtectsInUseFilesFromEviction(t *testing.T
 		t.Fatalf("expected released subtitle %s to be evicted, stat err=%v", sub1Path, err)
 	}
 }
+
+func TestBurnSubtitleCacheIncrementalMemoryByteAccounting(t *testing.T) {
+	ctx := context.Background()
+	store := blob.NewMemoryStore()
+	putBlob := func(raw []byte) string {
+		t.Helper()
+		key, _, err := store.Put(ctx, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("blob.Put: %v", err)
+		}
+		return key
+	}
+
+	subRaw := bytes.Repeat([]byte("S"), 1000)
+	f1Raw := bytes.Repeat([]byte("1"), 3000)
+	f2Raw := bytes.Repeat([]byte("2"), 3500)
+	subKey := putBlob(subRaw)
+	f1Key := putBlob(f1Raw)
+	f2Key := putBlob(f2Raw)
+
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	cacheDir := t.TempDir()
+	cache := NewBurnSubtitleCache(BurnSubtitleCacheConfig{
+		DerivedBlobs: store,
+		Dir:          cacheDir,
+		MaxBytes:     5000,
+		MaxFiles:     8,
+		Now:          func() time.Time { return now },
+	})
+
+	subPath, err := cache.MaterializeSubtitle(ctx, []BurnSubtitleInput{{Index: 1, Codec: "ass", BlobKey: subKey}}, 1)
+	if err != nil || subPath == "" {
+		t.Fatalf("MaterializeSubtitle: %v", err)
+	}
+	now = now.Add(time.Second)
+	dir1, err := cache.MaterializeFonts(ctx, 1, 1, []BurnAttachmentInput{{Filename: "F1.ttf", MimeType: "font/ttf", BlobKey: f1Key}}, subPath)
+	if err != nil || dir1 == "" {
+		t.Fatalf("MaterializeFonts(1): %v", err)
+	}
+
+	globalBurnSubMu.Lock()
+	st := globalBurnSubDirs[filepath.Clean(cacheDir)]
+	gotBytes := st.totalBytes
+	gotEntries := len(st.entries)
+	globalBurnSubMu.Unlock()
+	if gotBytes != 4000 || gotEntries != 2 {
+		t.Fatalf("tracked state before eviction = (%d bytes, %d entries), want (4000, 2)", gotBytes, gotEntries)
+	}
+
+	// Adding dir2 (3500 bytes) brings total to 7500 > 5000 -> evicts dir1 (3000) -> remaining = 4500 bytes, 2 entries.
+	now = now.Add(time.Second)
+	if _, err := cache.MaterializeFonts(ctx, 2, 1, []BurnAttachmentInput{{Filename: "F2.ttf", MimeType: "font/ttf", BlobKey: f2Key}}, subPath); err != nil {
+		t.Fatalf("MaterializeFonts(2): %v", err)
+	}
+
+	globalBurnSubMu.Lock()
+	gotBytes = st.totalBytes
+	gotEntries = len(st.entries)
+	globalBurnSubMu.Unlock()
+	if gotBytes != 4500 || gotEntries != 2 {
+		t.Fatalf("tracked state after eviction = (%d bytes, %d entries), want (4500, 2)", gotBytes, gotEntries)
+	}
+}

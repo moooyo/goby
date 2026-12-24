@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/moooyo/goby/internal/api/httpedge"
@@ -121,25 +120,14 @@ func (h *Handler) handleMediaDiagnostics(_ http.ResponseWriter, r *http.Request,
 		return MediaDiagnosticsReport{}, httpedge.BadRequest("kind must be one of movie|series|season|episode|album|track|other")
 	}
 
-	limit := defaultMediaDiagnosticsLimit
-	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed <= 0 {
-			return MediaDiagnosticsReport{}, httpedge.BadRequest("limit must be a positive integer")
-		}
-		limit = parsed
-	}
-	if limit > maxMediaDiagnosticsLimit {
-		limit = maxMediaDiagnosticsLimit
+	limit, ok := httpedge.ParseIntQuery(r, "limit", defaultMediaDiagnosticsLimit, 0, maxMediaDiagnosticsLimit)
+	if !ok || limit <= 0 {
+		return MediaDiagnosticsReport{}, httpedge.BadRequest("limit must be a positive integer")
 	}
 
-	offset := 0
-	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
-		parsed, err := strconv.Atoi(rawOffset)
-		if err != nil || parsed < 0 {
-			return MediaDiagnosticsReport{}, httpedge.BadRequest("offset must be a non-negative integer")
-		}
-		offset = parsed
+	offset, ok := httpedge.ParseIntQuery(r, "offset", 0, -1, 0)
+	if !ok || offset < 0 {
+		return MediaDiagnosticsReport{}, httpedge.BadRequest("offset must be a non-negative integer")
 	}
 
 	report, err := h.mediaDiagnostics.QueryMediaDiagnostics(r.Context(), MediaDiagnosticsFilter{
@@ -227,17 +215,12 @@ func (h *Handler) handleReprobeLibrary(_ http.ResponseWriter, r *http.Request, _
 		return ReprobeLibraryResponse{}, httpedge.BadRequest("limit must be a positive integer")
 	}
 	if limit == 0 {
-		if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
-			parsed, err := strconv.Atoi(rawLimit)
-			if err != nil || parsed <= 0 {
-				return ReprobeLibraryResponse{}, httpedge.BadRequest("limit must be a positive integer")
-			}
-			limit = parsed
-		} else {
-			limit = defaultReprobeLibraryLimit
+		var ok bool
+		limit, ok = httpedge.ParseIntQuery(r, "limit", defaultReprobeLibraryLimit, 0, maxReprobeLibraryLimit)
+		if !ok || limit <= 0 {
+			return ReprobeLibraryResponse{}, httpedge.BadRequest("limit must be a positive integer")
 		}
-	}
-	if limit > maxReprobeLibraryLimit {
+	} else if limit > maxReprobeLibraryLimit {
 		limit = maxReprobeLibraryLimit
 	}
 

@@ -1,7 +1,13 @@
 use std::collections::VecDeque;
 use std::ffi::c_int;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+/// Process-wide monotonic cue ID generator so freshly opened
+/// `BitmapSubtitleBurner` instances across consecutive video windows never
+/// alias a cached `cue_id` inside a retained `GpuBitmapOverlayCache`.
+static NEXT_BITMAP_CUE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum queued PTS-ordered subtitle cue/clear events retained ahead of the
 /// video presentation clock.
@@ -180,7 +186,6 @@ pub struct BitmapSubtitleBurner {
     dec_ctx: AvCodecCtx,
     video_w: i32,
     video_h: i32,
-    next_cue_id: u64,
     cues: BitmapSubtitleQueue,
 }
 
@@ -303,7 +308,6 @@ impl BitmapSubtitleBurner {
             dec_ctx,
             video_w,
             video_h,
-            next_cue_id: 1,
             cues: BitmapSubtitleQueue::default(),
         })
     }
@@ -440,8 +444,7 @@ impl BitmapSubtitleBurner {
         let canvas_w = if ctx_w > 0 { ctx_w } else { self.video_w };
         let canvas_h = if ctx_h > 0 { ctx_h } else { self.video_h };
 
-        let cue_id = self.next_cue_id;
-        self.next_cue_id = self.next_cue_id.wrapping_add(1).max(1);
+        let cue_id = NEXT_BITMAP_CUE_ID.fetch_add(1, Ordering::Relaxed);
 
         self.cues.push(SubtitleCueEvent::Show(Arc::new(BitmapCue {
             cue_id,

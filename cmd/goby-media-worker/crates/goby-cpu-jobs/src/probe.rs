@@ -1,4 +1,4 @@
-use std::ffi::{c_char, c_int, CStr};
+use std::ffi::{c_char, c_int};
 use std::ptr;
 use std::sync::Arc;
 
@@ -7,9 +7,13 @@ use serde_json::value::RawValue;
 use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobResult, WireError};
 pub use goby_helper_wire::{ProbeChapterFact, ProbeResult, ProbeSpec, ProbeStreamFact};
 use goby_libav::{
-    av_err_eagain, av_err_eof, av_nopts, ffi, pix_fmt_name, rational, to_cstring, AvCodecCtx,
-    AvFormatInput, AvFrame, AvPacket, OpenInput,
+    av_err_eagain, av_err_eof, av_nopts, ffi, pix_fmt_name, rational, AvCodecCtx, AvFormatInput,
+    AvFrame, AvPacket, OpenInput,
 };
+use goby_mediaframe::{find_annexb_start_code, strip_emulation_prevention, BitReader};
+
+use crate::demux_cache::normalize_lang;
+use crate::{cstr_to_string, dict_get_string};
 
 /// Maximum number of video packets inspected when computing exact B-frame reorder depth.
 const MAX_REORDER_SCAN_PACKETS: usize = 128;
@@ -30,27 +34,6 @@ const MAX_HEVC_SEI_SCAN_VIDEO_PACKETS: usize = 8;
 /// country_code=0xB5 (USA), provider_code=0x003C (Samsung),
 /// provider_oriented_code=0x0001, application_identifier=0x04.
 const HDR10_PLUS_T35_PREFIX: [u8; 6] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-
-unsafe fn cstr_to_string(ptr: *const c_char) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    CStr::from_ptr(ptr).to_string_lossy().into_owned()
-}
-
-unsafe fn dict_get_string(dict: *const ffi::AVDictionary, key: &str) -> String {
-    if dict.is_null() {
-        return String::new();
-    }
-    let Some(ckey) = to_cstring(key) else {
-        return String::new();
-    };
-    let entry = ffi::av_dict_get(dict, ckey.as_ptr(), ptr::null(), 0);
-    if entry.is_null() || (*entry).value.is_null() {
-        return String::new();
-    }
-    cstr_to_string((*entry).value).trim().to_string()
-}
 
 /// Normalizes libavformat `iformat->name` (e.g. `"matroska,webm"`, `"mov,mp4,m4a,3gp,3g2,mj2"`)
 /// into Goby's canonical container identifier.
@@ -113,15 +96,6 @@ pub fn normalize_codec_name(raw: &str) -> String {
         "dvd_subtitle" | "dvdsub" | "vobsub" => "vobsub".to_string(),
         s if s == "pcm" || s.starts_with("pcm_") => "pcm".to_string(),
         _ => lower,
-    }
-}
-
-fn normalize_language(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower == "und" {
-        String::new()
-    } else {
-        lower
     }
 }
 
@@ -364,104 +338,12 @@ pub fn is_attached_pic_disposition(disposition: c_int) -> bool {
     (disposition & mask) != 0
 }
 
-fn remove_emulation_prevention(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut zeros = 0usize;
-    for &b in raw {
-        if zeros == 2 && b == 0x03 {
-            zeros = 0;
-            continue;
-        }
-        out.push(b);
-        if b == 0x00 {
-            zeros = zeros.saturating_add(1);
-        } else {
-            zeros = 0;
-        }
-    }
-    out
-}
-
-struct BitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn total_bits(&self) -> usize {
-        self.data.len().saturating_mul(8)
-    }
-
-    fn read_bits(&mut self, n: usize) -> Option<u32> {
-        if n > 32 || self.pos.checked_add(n)? > self.total_bits() {
-            return None;
-        }
-        let mut v = 0u32;
-        for _ in 0..n {
-            let byte_idx = self.pos >> 3;
-            let bit_idx = 7 - (self.pos & 7);
-            v = (v << 1) | u32::from((self.data[byte_idx] >> bit_idx) & 1);
-            self.pos += 1;
-        }
-        Some(v)
-    }
-
-    fn skip_bits(&mut self, n: usize) -> bool {
-        match self.pos.checked_add(n) {
-            Some(next) if next <= self.total_bits() => {
-                self.pos = next;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn read_flag(&mut self) -> Option<bool> {
-        self.read_bits(1).map(|v| v == 1)
-    }
-
-    fn read_ue(&mut self) -> Option<u32> {
-        let mut zeros = 0usize;
-        loop {
-            let bit = self.read_bits(1)?;
-            if bit == 1 {
-                break;
-            }
-            zeros += 1;
-            if zeros > 31 {
-                return None;
-            }
-        }
-        if zeros == 0 {
-            return Some(0);
-        }
-        let rest = self.read_bits(zeros)?;
-        let base = (1u64 << zeros) - 1;
-        u32::try_from(base + u64::from(rest)).ok()
-    }
-
-    fn read_se(&mut self) -> Option<i32> {
-        let ue = self.read_ue()?;
-        if (ue & 1) == 1 {
-            let mag = (u64::from(ue) + 1) >> 1;
-            i32::try_from(mag).ok()
-        } else {
-            let mag = u64::from(ue >> 1);
-            i32::try_from(mag).ok().and_then(i32::checked_neg)
-        }
-    }
-}
-
 /// Parses an H.264 SPS NAL payload (excluding the 1-byte NAL header) up to
 /// `frame_mbs_only_flag`. Returns `Some(true)` when `frame_mbs_only_flag == 0`
 /// (interlaced/MBAFF/PAFF), `Some(false)` when `frame_mbs_only_flag == 1`
 /// (progressive), or `None` when the payload is truncated or malformed.
 fn h264_sps_is_interlaced(raw_sps_payload: &[u8]) -> Option<bool> {
-    let rbsp = remove_emulation_prevention(raw_sps_payload);
+    let rbsp = strip_emulation_prevention(raw_sps_payload);
     if rbsp.len() < 3 {
         return None;
     }
@@ -521,9 +403,7 @@ fn h264_sps_is_interlaced(raw_sps_payload: &[u8]) -> Option<bool> {
             let _log2_max_poc_lsb_minus4 = br.read_ue()?;
         }
         1 => {
-            if !br.skip_bits(1) {
-                return None;
-            }
+            br.skip_bits(1)?;
             let _offset_for_non_ref_pic = br.read_se()?;
             let _offset_for_top_to_bottom_field = br.read_se()?;
             let num_ref = br.read_ue()?;
@@ -544,23 +424,6 @@ fn h264_sps_is_interlaced(raw_sps_payload: &[u8]) -> Option<bool> {
     let _pic_height_in_map_units_minus1 = br.read_ue()?;
     let frame_mbs_only_flag = br.read_flag()?;
     Some(!frame_mbs_only_flag)
-}
-
-fn find_annexb_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
-    let limit = data.len().saturating_sub(2);
-    let mut i = from;
-    while i < limit {
-        if data[i] == 0x00 && data[i + 1] == 0x00 {
-            if data[i + 2] == 0x01 {
-                return Some((i, i + 3));
-            }
-            if data[i + 2] == 0x00 && i + 3 < data.len() && data[i + 3] == 0x01 {
-                return Some((i, i + 4));
-            }
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Inspects H.264 codec extradata (AVCC `avcC` configuration record or Annex-B
@@ -603,7 +466,8 @@ pub fn h264_extradata_interlaced_state(extradata: &[u8]) -> Option<bool> {
     // Annex-B byte stream with 3-byte (0x000001) or 4-byte (0x00000001) start codes.
     let mut pos = 0usize;
     let mut saw_valid_sps = false;
-    while let Some((_, nal_start)) = find_annexb_start_code(extradata, pos) {
+    while let Some((sc_pos, sc_len)) = find_annexb_start_code(extradata, pos) {
+        let nal_start = sc_pos + sc_len;
         let nal_end = match find_annexb_start_code(extradata, nal_start) {
             Some((next_sc, _)) => next_sc,
             None => extradata.len(),
@@ -652,7 +516,7 @@ pub fn hevc_hvcc_nal_length_size(extradata: &[u8]) -> Option<usize> {
 /// - `Some(true)` when `interlaced && !progressive` (unambiguously interlaced),
 /// - `None` when flags are ambiguous (`both true` / `both false`) or malformed.
 fn hevc_sps_interlaced_state(raw_sps_payload: &[u8]) -> Option<bool> {
-    let rbsp = remove_emulation_prevention(raw_sps_payload);
+    let rbsp = strip_emulation_prevention(raw_sps_payload);
     // Minimum size: 1 byte (vps_id + max_sub_layers_minus1 + temporal_id_nesting)
     // + 12 bytes (general_* fields in profile_tier_level).
     if rbsp.len() < 13 {
@@ -669,15 +533,11 @@ fn hevc_sps_interlaced_state(raw_sps_payload: &[u8]) -> Option<bool> {
     // profile_tier_level(1, sps_max_sub_layers_minus1):
     // general_profile_space (2) + general_tier_flag (1) + general_profile_idc (5)
     // + general_profile_compatibility_flag[32] (32) = 40 bits.
-    if !br.skip_bits(40) {
-        return None;
-    }
+    br.skip_bits(40)?;
     let progressive = br.read_flag()?;
     let interlaced = br.read_flag()?;
     // Verify remaining 46 general_constraint_indicator bits + 8-bit general_level_idc exist.
-    if !br.skip_bits(54) {
-        return None;
-    }
+    br.skip_bits(54)?;
 
     match (progressive, interlaced) {
         (true, false) => Some(false),
@@ -761,7 +621,8 @@ pub fn hevc_extradata_interlaced_state(extradata: &[u8]) -> Option<bool> {
     let mut pos = 0usize;
     let mut saw_progressive = false;
     let mut saw_ambiguous = false;
-    while let Some((_, nal_start)) = find_annexb_start_code(extradata, pos) {
+    while let Some((sc_pos, sc_len)) = find_annexb_start_code(extradata, pos) {
+        let nal_start = sc_pos + sc_len;
         let nal_end = match find_annexb_start_code(extradata, nal_start) {
             Some((next_sc, _)) => next_sc,
             None => extradata.len(),
@@ -783,7 +644,7 @@ pub fn hevc_extradata_interlaced_state(extradata: &[u8]) -> Option<bool> {
 /// Scans an HEVC SEI NAL unit payload (excluding the 2-byte NAL header) for an
 /// ITU-T T.35 (`payloadType == 4`) SMPTE ST 2094-40 HDR10+ message.
 pub fn hevc_sei_nal_has_hdr10_plus(raw_sei_payload: &[u8]) -> bool {
-    let rbsp = remove_emulation_prevention(raw_sei_payload);
+    let rbsp = strip_emulation_prevention(raw_sei_payload);
     let mut pos = 0usize;
     while pos < rbsp.len() {
         // Byte-aligned rbsp_trailing_bits (0x80) terminates the SEI NAL unit.
@@ -863,7 +724,8 @@ pub fn hevc_packet_has_hdr10_plus_sei(packet_data: &[u8], nal_length_size: Optio
     }
 
     let mut pos = 0usize;
-    while let Some((_, nal_start)) = find_annexb_start_code(packet_data, pos) {
+    while let Some((sc_pos, sc_len)) = find_annexb_start_code(packet_data, pos) {
+        let nal_start = sc_pos + sc_len;
         let nal_end = match find_annexb_start_code(packet_data, nal_start) {
             Some((next_sc, _)) => next_sc,
             None => packet_data.len(),
@@ -1361,7 +1223,7 @@ pub fn run_probe(
                         (0, String::new(), 0)
                     };
 
-                    let language = normalize_language(&dict_get_string((*st).metadata, "language"));
+                    let language = normalize_lang(&dict_get_string((*st).metadata, "language"));
                     let title = dict_get_string((*st).metadata, "title");
                     let is_default =
                         ((*st).disposition & (ffi::AV_DISPOSITION_DEFAULT as c_int)) != 0;

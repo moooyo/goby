@@ -293,6 +293,20 @@ function extractPcmOutput(
   };
 }
 
+const MIN_SCRATCH_BYTES = 64 * 1024;
+
+function nextPowerOfTwoCapacity(neededBytes: number): number {
+  const target = Math.max(neededBytes, MIN_SCRATCH_BYTES);
+  if (target <= 0x4000_0000) {
+    let cap = MIN_SCRATCH_BYTES;
+    while (cap < target) {
+      cap <<= 1;
+    }
+    return cap;
+  }
+  return 2 ** Math.ceil(Math.log2(target));
+}
+
 function ensureScratchBuffer(mod: GobyAudioWasmModule, neededBytes: number): number {
   if (scratchPtr && scratchCap >= neededBytes) {
     return scratchPtr;
@@ -302,7 +316,7 @@ function ensureScratchBuffer(mod: GobyAudioWasmModule, neededBytes: number): num
     scratchPtr = 0;
     scratchCap = 0;
   }
-  const allocSize = Math.max(neededBytes, 64 * 1024);
+  const allocSize = nextPowerOfTwoCapacity(neededBytes);
   const ptr = mod._malloc(allocSize);
   if (!ptr) {
     throw new Error('WASM malloc failed for GBRA segment');

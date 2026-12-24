@@ -1,6 +1,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -583,4 +584,95 @@ func TestLoopbackRangeProxy_ReaderAtPreHeaderValidationAndContextCancel(t *testi
 			t.Fatalf("ActiveLeases = %d, want 1 (per-request cancel must not revoke lease)", bridge.ActiveLeases())
 		}
 	})
+}
+
+type spySpanReaderAt struct {
+	data         []byte
+	spanCalls    atomic.Int32
+	readAtCalls  atomic.Int32
+	err          error
+	maxSpanSeen  atomic.Int64
+	pageBoundary int64
+}
+
+func (s *spySpanReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	s.readAtCalls.Add(1)
+	if s.err != nil {
+		return 0, s.err
+	}
+	if off >= int64(len(s.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, s.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (s *spySpanReaderAt) ReadSpanContext(ctx context.Context, off, length int64) ([]byte, error) {
+	s.spanCalls.Add(1)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.err != nil {
+		return nil, s.err
+	}
+	if s.pageBoundary > 0 && off/s.pageBoundary != (off+length-1)/s.pageBoundary {
+		return nil, fmt.Errorf("span crossed %d-byte page boundary: off=%d len=%d", s.pageBoundary, off, length)
+	}
+	if length > s.maxSpanSeen.Load() {
+		s.maxSpanSeen.Store(length)
+	}
+	if off >= int64(len(s.data)) {
+		return nil, io.EOF
+	}
+	end := min(int64(len(s.data)), off+length)
+	if end-off < length {
+		return s.data[off:end], io.EOF
+	}
+	return s.data[off:end], nil
+}
+
+func TestLoopbackRangeProxy_SpanReaderZeroCopyAndPageAlignment(t *testing.T) {
+	var bridge LoopbackRangeProxy
+	defer func() { _ = bridge.Close() }()
+
+	payload := make([]byte, (192<<10)+1234) // > 3x 64 KiB pages
+	for i := range payload {
+		payload[i] = byte(i*31 + 7)
+	}
+	ra := &spySpanReaderAt{data: payload, pageBoundary: remoteRangeBridgeCopyBufBytes}
+	rawURL, cleanup, err := bridge.RegisterReaderAt(ra, int64(len(payload)), "video/mp4", nil, nil)
+	if err != nil {
+		t.Fatalf("RegisterReaderAt: %v", err)
+	}
+	defer cleanup()
+
+	// Unaligned range spanning multiple 64 KiB pages must align every ReadSpanContext
+	// call inside a single 64 KiB page and never fall back to ReadAt.
+	req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+	req.Header.Set("Range", fmt.Sprintf("bytes=1000-%d", len(payload)-500))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET unaligned range: %v", err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", resp.StatusCode)
+	}
+	want := payload[1000 : len(payload)-500+1]
+	if !bytes.Equal(got, want) {
+		t.Fatalf("SpanReader payload mismatch: got %d bytes, want %d", len(got), len(want))
+	}
+	if ra.readAtCalls.Load() != 0 {
+		t.Fatalf("ReadAt called %d times on SpanReader, want 0", ra.readAtCalls.Load())
+	}
+	if ra.spanCalls.Load() < 3 {
+		t.Fatalf("expected >= 3 page-aligned ReadSpanContext calls, got %d", ra.spanCalls.Load())
+	}
 }

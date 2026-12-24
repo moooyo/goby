@@ -110,3 +110,51 @@ func TestCodecStringAndErrors(t *testing.T) {
 		t.Fatal("ErrOversizedSample must match ErrSampleTooLarge and ErrUnsupported")
 	}
 }
+
+func TestMultiAudioIndexSegmentByteRangeBinarySearch(t *testing.T) {
+	const count = 2000
+	specs := make([]cmaf.SegmentSpec, count)
+	kfs := make([]cmaf.Keyframe, count)
+	for i := range count {
+		startMS := int64(i) * 4000
+		off := int64(4096) + int64(i)*1_000_000
+		specs[i] = cmaf.SegmentSpec{StartMS: startMS, EndMS: startMS + 4000, ByteOffset: off}
+		kfs[i] = cmaf.Keyframe{SampleIndex: i * 96, TimeMS: startMS, Offset: off}
+	}
+	fileSize := int64(4096) + int64(count)*1_000_000 + 500_000
+
+	// 1. SegmentSpecs binary search (first, middle, last, missing).
+	idxSpecs := &cmaf.MultiAudioIndex{FileSize: fileSize, SegmentSpecs: specs}
+	for _, i := range []int{0, 1, 999, count - 1} {
+		off, length, ok := idxSpecs.SegmentByteRange(specs[i])
+		wantOff := specs[i].ByteOffset
+		wantLen := int64(1_000_000)
+		if i == count-1 {
+			wantLen = fileSize - wantOff
+		}
+		if !ok || off != wantOff || length != wantLen {
+			t.Fatalf("SegmentSpecs[%d] = (%d, %d, %v), want (%d, %d, true)", i, off, length, ok, wantOff, wantLen)
+		}
+	}
+	if _, _, ok := idxSpecs.SegmentByteRange(cmaf.SegmentSpec{StartMS: 1234, EndMS: 5234}); ok {
+		t.Fatal("expected missing SegmentSpec lookup to return false")
+	}
+
+	// 2. Keyframes binary search fallback (first, middle, last, out-of-range).
+	idxKF := &cmaf.MultiAudioIndex{FileSize: fileSize, Keyframes: kfs}
+	for _, i := range []int{0, 500, count - 1} {
+		seg := cmaf.SegmentSpec{StartMS: int64(i) * 4000, EndMS: int64(i+1) * 4000}
+		off, length, ok := idxKF.SegmentByteRange(seg)
+		wantOff := kfs[i].Offset
+		wantLen := int64(1_000_000)
+		if i == count-1 {
+			wantLen = fileSize - wantOff
+		}
+		if !ok || off != wantOff || length != wantLen {
+			t.Fatalf("Keyframes[%d] = (%d, %d, %v), want (%d, %d, true)", i, off, length, ok, wantOff, wantLen)
+		}
+	}
+	if _, _, ok := idxKF.SegmentByteRange(cmaf.SegmentSpec{StartMS: int64(count+5) * 4000, EndMS: int64(count+6) * 4000}); ok {
+		t.Fatal("expected out-of-range Keyframes lookup to return false")
+	}
+}

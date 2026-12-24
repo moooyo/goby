@@ -15,7 +15,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/moooyo/goby/internal/platform/obs"
 )
@@ -605,7 +607,7 @@ func BenchmarkRingStoreSpillOpenWriteTo_2MiB(b *testing.B) {
 	})
 }
 
-func TestManagedArenaPoolRotationAndPutFromWriter(t *testing.T) {
+func TestManagedArenaPoolRotation(t *testing.T) {
 	pool := newManagedArenaPool(128 << 10)
 	pool.rotateBytes = 96 << 10 // force rotation after 2 x 48 KiB allocations
 
@@ -623,16 +625,9 @@ func TestManagedArenaPoolRotationAndPutFromWriter(t *testing.T) {
 	if sl0.offset%pool.pageSize != 0 || sl0.punchLen%pool.pageSize != 0 || sl0.punchLen < sl0.length {
 		t.Fatalf("sl0 alignment invalid: off=%d len=%d punchLen=%d page=%d", sl0.offset, sl0.length, sl0.punchLen, pool.pageSize)
 	}
-	sl1, err := pool.writeFrom(int64(len(p1)), func(w io.Writer) error {
-		_, werr := w.Write(p1[:1024])
-		if werr != nil {
-			return werr
-		}
-		_, werr = w.Write(p1[1024:])
-		return werr
-	})
+	sl1, err := pool.writeBytes(p1)
 	if err != nil {
-		t.Fatalf("writeFrom(p1): %v", err)
+		t.Fatalf("writeBytes(p1): %v", err)
 	}
 	if sl1.arena == sl0.arena {
 		t.Fatal("expected rotation to fresh ArenaFile once offset+alignedLen > rotateBytes")
@@ -690,45 +685,61 @@ func TestRingStorePutLargeSegmentManagedArenaAndOpenOrCompute(t *testing.T) {
 		t.Fatalf("hPut WriteTo mismatch: err=%v len=%d", err, outPut.Len())
 	}
 
-	// PutFromWriter streaming into managed ArenaFile.
-	kStream := SegmentKey{AssetID: 501, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: 1}
-	if err := store.PutFromWriter(ctx, kStream, int64(len(payload)), func(w io.Writer) error {
-		_, werr := w.Write(payload)
-		return werr
-	}); err != nil {
-		t.Fatalf("PutFromWriter: %v", err)
-	}
-	hStream, err := store.OpenSegment(ctx, kStream)
-	if err != nil {
-		t.Fatalf("OpenSegment(kStream): %v", err)
-	}
-	defer hStream.Close()
-	if arenaSupportsManagedZeroCopy() && !hStream.IsArenaBacked() {
-		t.Fatal("expected >= 32 KiB PutFromWriter segment on Linux to be Arena-backed")
-	}
-	gotStream, err := hStream.Bytes()
-	if err != nil || !bytes.Equal(gotStream, payload) {
-		t.Fatalf("PutFromWriter bytes mismatch: err=%v", err)
-	}
-
-	// OpenOrCompute: cold miss computes once, subsequent warm hit serves zero-copy handle.
+	// OpenOrCompute: cold miss computes once, coalesced followers do not double-count hits,
+	// and subsequent warm hit serves zero-copy handle with exactly 1 hit increment.
 	kComp := SegmentKey{AssetID: 501, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: 2}
-	calls := 0
-	hMiss, hit, err := OpenOrCompute(ctx, store, kComp, func(context.Context) ([]byte, error) {
-		calls++
-		return payload, nil
-	})
-	if err != nil || hit || calls != 1 {
-		t.Fatalf("cold OpenOrCompute: hit=%v calls=%d err=%v", hit, calls, err)
+	hitsBefore := store.Stats().Hits
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	var calls atomic.Int32
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, _, oerr := OpenOrCompute(ctx, store, kComp, func(context.Context) ([]byte, error) {
+				if calls.Add(1) == 1 {
+					close(started)
+				}
+				<-gate
+				return payload, nil
+			})
+			if oerr != nil {
+				errs <- oerr
+				return
+			}
+			defer h.Close()
+			got, berr := h.Bytes()
+			if berr != nil || !bytes.Equal(got, payload) {
+				errs <- io.ErrUnexpectedEOF
+			}
+		}()
 	}
-	_ = hMiss.Close()
+	<-started
+	time.Sleep(10 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent OpenOrCompute: %v", e)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("cold OpenOrCompute calls = %d, want 1", calls.Load())
+	}
+	if gotHits := store.Stats().Hits - hitsBefore; gotHits != 0 {
+		t.Fatalf("coalesced cold OpenOrCompute recorded %d spurious hits, want 0", gotHits)
+	}
 
 	hHit, hit, err := OpenOrCompute(ctx, store, kComp, func(context.Context) ([]byte, error) {
-		calls++
+		calls.Add(1)
 		return nil, io.ErrUnexpectedEOF
 	})
-	if err != nil || !hit || calls != 1 {
-		t.Fatalf("warm OpenOrCompute: hit=%v calls=%d err=%v", hit, calls, err)
+	if err != nil || !hit || calls.Load() != 1 {
+		t.Fatalf("warm OpenOrCompute: hit=%v calls=%d err=%v", hit, calls.Load(), err)
+	}
+	if gotHits := store.Stats().Hits - hitsBefore; gotHits != 1 {
+		t.Fatalf("warm OpenOrCompute recorded %d hits, want 1", gotHits)
 	}
 	if arenaSupportsManagedZeroCopy() && !hHit.IsArenaBacked() {
 		t.Fatal("expected warm OpenOrCompute hit on Linux to be Arena-backed")
@@ -739,6 +750,51 @@ func TestRingStorePutLargeSegmentManagedArenaAndOpenOrCompute(t *testing.T) {
 	}
 	if err := hHit.Close(); err != nil {
 		t.Fatalf("hHit.Close: %v", err)
+	}
+}
+
+func TestRingStoreStatsPopulateL2SpillMetrics(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewRingStore(128<<10, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer store.Close()
+
+	seg0 := bytes.Repeat([]byte("A"), 80<<10)
+	seg1 := bytes.Repeat([]byte("B"), 80<<10)
+	k0 := SegmentKey{AssetID: 601, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	k1 := SegmentKey{AssetID: 601, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 1}
+
+	if err := store.Put(ctx, k0, seg0); err != nil {
+		t.Fatalf("Put(k0): %v", err)
+	}
+	if err := store.Put(ctx, k1, seg1); err != nil {
+		t.Fatalf("Put(k1): %v", err)
+	}
+	if err := store.WaitSpills(ctx); err != nil {
+		t.Fatalf("WaitSpills: %v", err)
+	}
+
+	st := store.Stats()
+	if st.L2Writes != 1 || st.SpillFiles != 1 {
+		t.Fatalf("after spill: L2Writes=%d SpillFiles=%d, want (1, 1)", st.L2Writes, st.SpillFiles)
+	}
+	if st.L2Hits != 0 {
+		t.Fatalf("before spill read: L2Hits=%d, want 0", st.L2Hits)
+	}
+
+	h, err := store.OpenSegment(ctx, k0)
+	if err != nil {
+		t.Fatalf("OpenSegment(spilled k0): %v", err)
+	}
+	got, err := h.Bytes()
+	_ = h.Close()
+	if err != nil || !bytes.Equal(got, seg0) {
+		t.Fatalf("spilled k0 mismatch: err=%v len=%d", err, len(got))
+	}
+	if st := store.Stats(); st.L2Hits != 1 {
+		t.Fatalf("after spill read: L2Hits=%d, want 1", st.L2Hits)
 	}
 }
 

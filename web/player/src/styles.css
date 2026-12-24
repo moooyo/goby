@@ -4,11 +4,4 @@
 @import './styles/layout.css';
 @import './styles/cards.css';
 @import './styles/detail.css';
-@import './styles/collections-settings.css';
-@import './styles/music-bar.css';
-@import './styles/player.css';
-@import './styles/player-overlays.css';
-@import './styles/subtitles.css';
-@import './styles/danmaku.css';
-@import './styles/responsive.css';
 @import './styles/navigation-handoff.css';

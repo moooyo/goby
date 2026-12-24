@@ -202,6 +202,15 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	derivedHex := deriveImageCacheHex(cacheKey)
 	etag := `"img-` + derivedHex[:24] + `"`
 
+	// Short-circuit conditional 304 before touching BlobStore or decoding/resizing
+	// when the client already holds this deterministic immutable ETag.
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("Cache-Control", cacheControlImmutable)
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusNotModified)
+		return nil
+	}
+
 	if _, ok := s.imaging.passthrough.Get(cacheKey, 0); ok {
 		return s.serveBlobFrom(ctx, w, r, s.imageBlobs, qReq.BlobKey)
 	}
@@ -363,7 +372,7 @@ func writeRenderedImageHandle(w http.ResponseWriter, r *http.Request, handle *se
 	w.Header().Set("Content-Length", strconv.FormatInt(handle.Len(), 10))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = handle.WriteTo(w)
+		_, _ = handle.WriteTo(segmentTargetWriter(w, r))
 	}
 	return nil
 }

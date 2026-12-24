@@ -104,21 +104,13 @@ export function usePlayerTransport({
     };
   }, []);
 
-  // Keep active native WebVTT track visible when iOS Safari enters native video fullscreen.
+  // Synchronize fullscreen state when iOS Safari enters/exits native video fullscreen.
+  // Native WebVTT <track> visibility is managed by VttSubtitleAdapter.
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
     const onWebkitBeginFullscreen = () => {
       setIsFullscreen(true);
-      if (video.textTracks && video.textTracks.length > 0 && vttBlobUrl) {
-        const lastIdx = video.textTracks.length - 1;
-        for (let i = 0; i < video.textTracks.length; i += 1) {
-          const tt = video.textTracks[i];
-          if (tt) {
-            tt.mode = i === lastIdx ? 'showing' : 'disabled';
-          }
-        }
-      }
     };
     const onWebkitEndFullscreen = () => {
       setIsFullscreen(false);
@@ -129,7 +121,7 @@ export function usePlayerTransport({
       video.removeEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
       video.removeEventListener('webkitendfullscreen', onWebkitEndFullscreen);
     };
-  }, [videoRef, vttBlobUrl]);
+  }, [videoRef]);
 
   const togglePlayPause = useCallback(
     (showHud = false) => {
@@ -333,10 +325,21 @@ export function usePlayerTransport({
 
   const toggleNightAudio = useCallback(() => {
     const next: AudioEnhanceMode = nightAudioModeRef.current === 'night' ? 'off' : 'night';
-    if (!audioEnhancerRef.current) {
-      audioEnhancerRef.current = new VideoAudioEnhancer();
+    let ok: boolean;
+    if (controller.isDirectPcmActive()) {
+      // Direct-PCM (PcmAudioEngine) owns audio output; avoid constructing an idle
+      // AudioContext + createMediaElementSource on the video-only <video> element.
+      if (audioEnhancerRef.current) {
+        audioEnhancerRef.current.apply(videoRef.current, 'off');
+      }
+      ok = controller.setNightMode(next === 'night');
+    } else {
+      if (!audioEnhancerRef.current) {
+        audioEnhancerRef.current = new VideoAudioEnhancer();
+      }
+      ok = audioEnhancerRef.current.apply(videoRef.current, next);
+      controller.setNightMode(ok && next === 'night');
     }
-    const ok = audioEnhancerRef.current.apply(videoRef.current, next);
     if (!ok && next === 'night') {
       controller.setNightMode(false);
       nightAudioModeRef.current = 'off';
@@ -344,7 +347,6 @@ export function usePlayerTransport({
       onNotify('当前浏览器暂不支持夜间音效');
       return;
     }
-    controller.setNightMode(next === 'night');
     nightAudioModeRef.current = next;
     setNightAudioMode(next);
     flashHud(next === 'night' ? '夜间音效：开' : '夜间音效：关', 'audio');

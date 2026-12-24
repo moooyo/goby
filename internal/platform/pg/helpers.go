@@ -271,7 +271,7 @@ func TouchSearchUpdatedAtTx(ctx context.Context, tx pgx.Tx, itemIDs []int64) err
 }
 
 // TouchLibrarySearchUpdatedAtTx stamps catalog_items.search_updated_at = now()
-// for all items in libraryID inside tx.
+// for all active items in libraryID inside tx.
 func TouchLibrarySearchUpdatedAtTx(ctx context.Context, tx pgx.Tx, libraryID int64) error {
 	if tx == nil {
 		return errors.New("pg: nil tx in TouchLibrarySearchUpdatedAtTx")
@@ -282,7 +282,7 @@ func TouchLibrarySearchUpdatedAtTx(ctx context.Context, tx pgx.Tx, libraryID int
 	if _, err := tx.Exec(ctx, `
 		UPDATE catalog_items
 		SET search_updated_at = now()
-		WHERE library_id = $1`, libraryID); err != nil {
+		WHERE library_id = $1 AND deleted_at IS NULL`, libraryID); err != nil {
 		return fmt.Errorf("pg: touch library %d search_updated_at: %w", libraryID, err)
 	}
 	return nil

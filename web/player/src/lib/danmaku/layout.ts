@@ -28,9 +28,18 @@ interface PlacedComment {
   endsAt: number;
 }
 
+export interface DanmakuFrameItem {
+  comment: DanmakuComment;
+  x: number;
+  y: number;
+  width: number;
+}
+
 export class DanmakuLayout {
   private cursor = 0;
   private active: PlacedComment[] = [];
+  private readonly frameBuffer: DanmakuFrameItem[] = [];
+  private readonly framePool: DanmakuFrameItem[] = [];
   private scrollLanes: number[];
   private topLane = 0;
   private bottomLane = 0;
@@ -102,7 +111,7 @@ export class DanmakuLayout {
   }
 
   seek(time: number): void {
-    this.active = [];
+    this.active.length = 0;
     this.scrollLanes.fill(0);
     this.topLane = this.bottomLane = 0;
     // Rebuild only the active window after seeking, not all preceding comments.
@@ -117,8 +126,21 @@ export class DanmakuLayout {
     this.cursor = low;
   }
 
-  frame(time: number, measure: (text: string) => number) {
-    this.active = this.active.filter(({ endsAt }) => endsAt > time);
+  /**
+   * Advances active comments to `time` and returns a reused frame buffer slice.
+   * Callers must consume the returned array and entries before the next `frame()` call.
+   */
+  frame(time: number, measure: (text: string) => number): readonly DanmakuFrameItem[] {
+    let writeIdx = 0;
+    for (let i = 0; i < this.active.length; i += 1) {
+      const placed = this.active[i]!;
+      if (placed.endsAt > time) {
+        this.active[writeIdx] = placed;
+        writeIdx += 1;
+      }
+    }
+    this.active.length = writeIdx;
+
     while (this.cursor < this.comments.length) {
       const comment = this.comments[this.cursor]!;
       if (comment.time > time) break;
@@ -150,17 +172,30 @@ export class DanmakuLayout {
           : Math.max(this.lineHeight / 2, this.bottomBaseline - this.lineHeight / 2);
       this.active.push({ comment, y, width, endsAt });
     }
-    return this.active.map(({ comment, y, width }) => ({
-      comment,
-      y:
-        comment.mode === 'bottom'
-          ? Math.max(this.lineHeight / 2, this.bottomBaseline - this.lineHeight / 2)
-          : y,
-      width,
-      x:
+
+    const count = this.active.length;
+    const bottomY = Math.max(this.lineHeight / 2, this.bottomBaseline - this.lineHeight / 2);
+    this.frameBuffer.length = count;
+    for (let i = 0; i < count; i += 1) {
+      const placed = this.active[i]!;
+      const { comment, width } = placed;
+      const y = comment.mode === 'bottom' ? bottomY : placed.y;
+      const x =
         comment.mode === 'scroll'
           ? this.width - (time - comment.time) * this.speed
-          : (this.width - width) / 2,
-    }));
+          : (this.width - width) / 2;
+      let slot = this.framePool[i];
+      if (!slot) {
+        slot = { comment, x, y, width };
+        this.framePool[i] = slot;
+      } else {
+        slot.comment = comment;
+        slot.x = x;
+        slot.y = y;
+        slot.width = width;
+      }
+      this.frameBuffer[i] = slot;
+    }
+    return this.frameBuffer;
   }
 }

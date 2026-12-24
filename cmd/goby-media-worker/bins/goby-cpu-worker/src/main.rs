@@ -13,8 +13,8 @@ use goby_font_subset::{
     parse_scan_font_names_spec, parse_subset_font_spec, run_scan_font_names, run_subset_font,
 };
 use goby_helper_wire::{
-    ignore_sigpipe, parse_transcode_spec, resolve_idle_vram_ttl, run_worker_main, CancelState,
-    DispatchPolicy, JobInput, JobOutput, JobResult, ReadyInfo,
+    ignore_sigpipe, parse_transcode_spec, run_worker_main, CancelState, DispatchPolicy, JobInput,
+    JobOutput, JobResult, ReadyInfo,
 };
 use goby_libav::{libav_version_string, set_log_level_warning};
 
@@ -97,9 +97,7 @@ fn execute_stateless_job(
     match kind {
         "transcode" => {
             let pool = shared_audio_session_pool();
-            let out = execute_transcode_job(pool, spec, input, output, arena_file, cancel);
-            pool.evict_expired(resolve_idle_vram_ttl());
-            out
+            execute_transcode_job(pool, spec, input, output, arena_file, cancel)
         }
         "probe" => {
             let spec = match probe::parse_probe_spec(spec) {

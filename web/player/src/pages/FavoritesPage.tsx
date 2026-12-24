@@ -5,7 +5,7 @@ import { EmptyState } from '../components/EmptyState';
 import { Icon } from '../components/Icons';
 import { MediaCard } from '../components/MediaCard';
 import { PosterPreviewProvider } from '../components/PosterPreview';
-import { api, type CollectionDetail, type ItemSummary } from '../lib/api.ts';
+import { api, safeResolveMediaUrl, type CollectionDetail, type ItemSummary } from '../lib/api.ts';
 import {
   extractCollectionCoverPosters,
   formatCollectionKind,
@@ -303,7 +303,7 @@ export function FavoritesPage({
           ) : (
             <div className="favorite-list-grid" aria-label="片单">
               {collections.map((col) => {
-                const fallbackPoster = col.poster_url ? api.resolveMediaUrl(col.poster_url) : '';
+                const fallbackPoster = safeResolveMediaUrl(api, col.poster_url) ?? '';
                 const posters =
                   collectionCovers[col.id] && collectionCovers[col.id]!.length > 0
                     ? collectionCovers[col.id]!

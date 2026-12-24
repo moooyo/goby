@@ -4,7 +4,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useQueryCache } from '@goby/shared/queryCache';
-import { api, type ItemDetail, type ItemSummary } from '../lib/api.ts';
+import { api, safeResolveMediaUrl, type ItemDetail, type ItemSummary } from '../lib/api.ts';
 import { formatDurationMs, formatEpisodeCode, progressPercent } from '../lib/format.ts';
 import { Icon } from './Icons';
 import './poster-preview.css';
@@ -361,6 +361,8 @@ function PreviewCard({ preview, labelId, close }: { preview: Preview; labelId: s
   }
 
   const markFailed = (url: string) => setFailed((values) => [...values, url]);
+  const coverSrc = safeResolveMediaUrl(api, cover);
+  const posterSrc = safeResolveMediaUrl(api, poster);
   return (
     <>
       <div className="poster-preview-shadow" aria-hidden="true" />
@@ -374,7 +376,7 @@ function PreviewCard({ preview, labelId, close }: { preview: Preview; labelId: s
         <div className="poster-preview-visual" style={{ height: geometry.imageHeight }}>
           <button type="button" className={`poster-preview-image-link${!backdrop && poster ? ' is-poster' : ''}`}
             tabIndex={-1} aria-label={`查看 ${item.title} 详情`} onClick={open}>
-            {cover ? <img key={cover} src={api.resolveMediaUrl(cover)} alt="" decoding="async" onError={() => markFailed(cover)} />
+            {cover && coverSrc ? <img key={cover} src={coverSrc} alt="" decoding="async" onError={() => markFailed(cover)} />
               : <span aria-hidden="true"><Icon name={item.kind === 'series' ? 'series' : 'movie'} size={34} /></span>}
           </button>
           {video && <div className="poster-preview-badges">{[resolution, video.codec.toUpperCase()].filter(Boolean).map((tag) => <span key={tag}>{tag}</span>)}</div>}
@@ -382,7 +384,7 @@ function PreviewCard({ preview, labelId, close }: { preview: Preview; labelId: s
         </div>
         <div className="poster-preview-info">
           <div className="poster-preview-heading">
-            {poster && <img className="poster-preview-small-poster" src={api.resolveMediaUrl(poster)} alt="" decoding="async" onError={() => markFailed(poster)} />}
+            {poster && posterSrc && <img className="poster-preview-small-poster" src={posterSrc} alt="" decoding="async" onError={() => markFailed(poster)} />}
             <div className="poster-preview-title">
               <h2 id={labelId} title={item.title}>{item.title}</h2>
               <div className="poster-preview-meta">
@@ -411,9 +413,9 @@ function PreviewCard({ preview, labelId, close }: { preview: Preview; labelId: s
           </div>
         </div>
       </div>
-      {poster && (
+      {posterSrc && (
         <div className="poster-preview-ghost" aria-hidden="true" style={geometry.ghost}>
-          <img src={api.resolveMediaUrl(poster)} alt="" decoding="async" />
+          <img src={posterSrc} alt="" decoding="async" />
         </div>
       )}
     </>

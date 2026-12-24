@@ -1,14 +1,19 @@
-import { memo } from 'react';
+import { memo, useSyncExternalStore } from 'react';
 import { Icon } from '../../components/Icons';
 import { shallowEqual, usePlayerController, usePlayerSelector } from './playerContext.tsx';
-import { usePlayerHud, usePlayerUI } from './playerUIContext.tsx';
+import { usePlayerUI } from './playerUIContext.tsx';
 import { MarkerSkipOverlay } from './overlays/MarkerSkipOverlay.tsx';
 import { ShortcutsModal } from './overlays/ShortcutsModal.tsx';
 import { UpNextOverlay } from './overlays/UpNextOverlay.tsx';
 import { blurOnPointerClick } from './types.ts';
 
 const HudFeedbackBanner = memo(function HudFeedbackBanner() {
-  const { hudFeedback } = usePlayerHud();
+  const { hudFeedbackStore } = usePlayerUI();
+  const hudFeedback = useSyncExternalStore(
+    hudFeedbackStore.subscribe,
+    hudFeedbackStore.getSnapshot,
+    hudFeedbackStore.getSnapshot,
+  );
   const pos = hudFeedback?.position ?? 'center';
   const posClass =
     pos === 'left'

@@ -243,6 +243,10 @@ pub(super) struct CpuVideoPipeline {
     deint_buf: Option<AvFrame>,
     hdr_10bit_buf: Option<AvFrame>,
     sw_out_buf: Option<AvFrame>,
+    prev_row_u8: Vec<u8>,
+    cur_row_u8: Vec<u8>,
+    prev_row_u16: Vec<u16>,
+    cur_row_u16: Vec<u16>,
     tonemap_luts: Option<HdrTonemapLuts>,
     ass: Option<AssOverlayRenderer>,
 }
@@ -332,6 +336,10 @@ impl CpuVideoPipeline {
             deint_buf: None,
             hdr_10bit_buf: None,
             sw_out_buf: None,
+            prev_row_u8: Vec::new(),
+            cur_row_u8: Vec::new(),
+            prev_row_u16: Vec::new(),
+            cur_row_u16: Vec::new(),
             tonemap_luts,
             ass,
         })
@@ -353,6 +361,10 @@ impl CpuVideoPipeline {
             deint_buf: None,
             hdr_10bit_buf: None,
             sw_out_buf: None,
+            prev_row_u8: Vec::new(),
+            cur_row_u8: Vec::new(),
+            prev_row_u16: Vec::new(),
+            cur_row_u16: Vec::new(),
             tonemap_luts: cached.tonemap_luts,
             ass: cached.ass,
         }
@@ -505,7 +517,13 @@ impl CpuVideoPipeline {
                 return Err(format!("av_frame_copy for deinterlace failed: {}", av_err_string(rc)));
             }
             let _ = ffi::av_frame_copy_props(deint, sw_in);
-            blend_deinterlace_frame(deint);
+            blend_deinterlace_frame(
+                deint,
+                &mut self.prev_row_u8,
+                &mut self.cur_row_u8,
+                &mut self.prev_row_u16,
+                &mut self.cur_row_u16,
+            );
             deint as *const ffi::AVFrame
         } else {
             sw_in
@@ -788,7 +806,14 @@ fn create_hw_frames_pool(
     }
 }
 
-unsafe fn blend_deinterlace_plane_u8(plane: *mut u8, linesize: c_int, row_bytes: usize, h: usize) {
+unsafe fn blend_deinterlace_plane_u8(
+    plane: *mut u8,
+    linesize: c_int,
+    row_bytes: usize,
+    h: usize,
+    prev: &mut Vec<u8>,
+    cur: &mut Vec<u8>,
+) {
     if plane.is_null() || h < 3 || row_bytes == 0 || linesize <= 0 {
         return;
     }
@@ -796,20 +821,26 @@ unsafe fn blend_deinterlace_plane_u8(plane: *mut u8, linesize: c_int, row_bytes:
     if ls < row_bytes {
         return;
     }
-    let mut prev = vec![0u8; row_bytes];
-    let mut cur = vec![0u8; row_bytes];
-    ptr::copy_nonoverlapping(plane, prev.as_mut_ptr(), row_bytes);
-    ptr::copy_nonoverlapping(plane.add(ls), cur.as_mut_ptr(), row_bytes);
+    if prev.len() < row_bytes {
+        prev.resize(row_bytes, 0);
+    }
+    if cur.len() < row_bytes {
+        cur.resize(row_bytes, 0);
+    }
+    let mut prev_s = &mut prev[..row_bytes];
+    let mut cur_s = &mut cur[..row_bytes];
+    ptr::copy_nonoverlapping(plane, prev_s.as_mut_ptr(), row_bytes);
+    ptr::copy_nonoverlapping(plane.add(ls), cur_s.as_mut_ptr(), row_bytes);
 
     for r in 1..(h - 1) {
         let next = std::slice::from_raw_parts(plane.add((r + 1) * ls), row_bytes);
         let dst = std::slice::from_raw_parts_mut(plane.add(r * ls), row_bytes);
         for i in 0..row_bytes {
-            dst[i] = (((prev[i] as u16) + ((cur[i] as u16) << 1) + (next[i] as u16) + 2) >> 2)
+            dst[i] = (((prev_s[i] as u16) + ((cur_s[i] as u16) << 1) + (next[i] as u16) + 2) >> 2)
                 as u8;
         }
-        prev.copy_from_slice(&cur);
-        cur.copy_from_slice(next);
+        std::mem::swap(&mut prev_s, &mut cur_s);
+        cur_s.copy_from_slice(next);
     }
 }
 
@@ -818,6 +849,8 @@ unsafe fn blend_deinterlace_plane_u16(
     linesize: c_int,
     row_elems: usize,
     h: usize,
+    prev: &mut Vec<u16>,
+    cur: &mut Vec<u16>,
 ) {
     if plane.is_null() || h < 3 || row_elems == 0 || linesize <= 0 {
         return;
@@ -829,12 +862,18 @@ unsafe fn blend_deinterlace_plane_u16(
     if ls < row_bytes {
         return;
     }
-    let mut prev = vec![0u16; row_elems];
-    let mut cur = vec![0u16; row_elems];
-    ptr::copy_nonoverlapping(plane as *const u16, prev.as_mut_ptr(), row_elems);
+    if prev.len() < row_elems {
+        prev.resize(row_elems, 0);
+    }
+    if cur.len() < row_elems {
+        cur.resize(row_elems, 0);
+    }
+    let mut prev_s = &mut prev[..row_elems];
+    let mut cur_s = &mut cur[..row_elems];
+    ptr::copy_nonoverlapping(plane as *const u16, prev_s.as_mut_ptr(), row_elems);
     ptr::copy_nonoverlapping(
         plane.add(ls) as *const u16,
-        cur.as_mut_ptr(),
+        cur_s.as_mut_ptr(),
         row_elems,
     );
 
@@ -842,15 +881,21 @@ unsafe fn blend_deinterlace_plane_u16(
         let next = std::slice::from_raw_parts(plane.add((r + 1) * ls) as *const u16, row_elems);
         let dst = std::slice::from_raw_parts_mut(plane.add(r * ls) as *mut u16, row_elems);
         for i in 0..row_elems {
-            dst[i] = (((prev[i] as u32) + ((cur[i] as u32) << 1) + (next[i] as u32) + 2) >> 2)
+            dst[i] = (((prev_s[i] as u32) + ((cur_s[i] as u32) << 1) + (next[i] as u32) + 2) >> 2)
                 as u16;
         }
-        prev.copy_from_slice(&cur);
-        cur.copy_from_slice(next);
+        std::mem::swap(&mut prev_s, &mut cur_s);
+        cur_s.copy_from_slice(next);
     }
 }
 
-unsafe fn blend_deinterlace_frame(frame: *mut ffi::AVFrame) {
+unsafe fn blend_deinterlace_frame(
+    frame: *mut ffi::AVFrame,
+    prev_u8: &mut Vec<u8>,
+    cur_u8: &mut Vec<u8>,
+    prev_u16: &mut Vec<u16>,
+    cur_u16: &mut Vec<u16>,
+) {
     if frame.is_null() || (*frame).width <= 0 || (*frame).height <= 0 {
         return;
     }
@@ -860,19 +905,61 @@ unsafe fn blend_deinterlace_frame(frame: *mut ffi::AVFrame) {
     let ch = h.div_ceil(2);
     let fmt = (*frame).format as ffi::AVPixelFormat;
     if fmt == ffi::AV_PIX_FMT_YUV420P {
-        blend_deinterlace_plane_u8((*frame).data[0], (*frame).linesize[0], w, h);
-        blend_deinterlace_plane_u8((*frame).data[1], (*frame).linesize[1], cw, ch);
-        blend_deinterlace_plane_u8((*frame).data[2], (*frame).linesize[2], cw, ch);
+        blend_deinterlace_plane_u8((*frame).data[0], (*frame).linesize[0], w, h, prev_u8, cur_u8);
+        blend_deinterlace_plane_u8((*frame).data[1], (*frame).linesize[1], cw, ch, prev_u8, cur_u8);
+        blend_deinterlace_plane_u8((*frame).data[2], (*frame).linesize[2], cw, ch, prev_u8, cur_u8);
     } else if fmt == ffi::AV_PIX_FMT_NV12 {
-        blend_deinterlace_plane_u8((*frame).data[0], (*frame).linesize[0], w, h);
-        blend_deinterlace_plane_u8((*frame).data[1], (*frame).linesize[1], cw * 2, ch);
+        blend_deinterlace_plane_u8((*frame).data[0], (*frame).linesize[0], w, h, prev_u8, cur_u8);
+        blend_deinterlace_plane_u8(
+            (*frame).data[1],
+            (*frame).linesize[1],
+            cw * 2,
+            ch,
+            prev_u8,
+            cur_u8,
+        );
     } else if fmt == ffi::AV_PIX_FMT_YUV420P10LE {
-        blend_deinterlace_plane_u16((*frame).data[0], (*frame).linesize[0], w, h);
-        blend_deinterlace_plane_u16((*frame).data[1], (*frame).linesize[1], cw, ch);
-        blend_deinterlace_plane_u16((*frame).data[2], (*frame).linesize[2], cw, ch);
+        blend_deinterlace_plane_u16(
+            (*frame).data[0],
+            (*frame).linesize[0],
+            w,
+            h,
+            prev_u16,
+            cur_u16,
+        );
+        blend_deinterlace_plane_u16(
+            (*frame).data[1],
+            (*frame).linesize[1],
+            cw,
+            ch,
+            prev_u16,
+            cur_u16,
+        );
+        blend_deinterlace_plane_u16(
+            (*frame).data[2],
+            (*frame).linesize[2],
+            cw,
+            ch,
+            prev_u16,
+            cur_u16,
+        );
     } else if fmt == ffi::AV_PIX_FMT_P010LE {
-        blend_deinterlace_plane_u16((*frame).data[0], (*frame).linesize[0], w, h);
-        blend_deinterlace_plane_u16((*frame).data[1], (*frame).linesize[1], cw * 2, ch);
+        blend_deinterlace_plane_u16(
+            (*frame).data[0],
+            (*frame).linesize[0],
+            w,
+            h,
+            prev_u16,
+            cur_u16,
+        );
+        blend_deinterlace_plane_u16(
+            (*frame).data[1],
+            (*frame).linesize[1],
+            cw * 2,
+            ch,
+            prev_u16,
+            cur_u16,
+        );
     }
 }
 
@@ -909,23 +996,40 @@ mod tests {
             (*fp).format = ffi::AV_PIX_FMT_YUV420P as c_int;
             assert!(ffi::av_frame_get_buffer(fp, 32) >= 0);
 
+            let mut prev_u8 = Vec::new();
+            let mut cur_u8 = Vec::new();
+            let mut prev_u16 = Vec::new();
+            let mut cur_u16 = Vec::new();
+
             let ls = (*fp).linesize[0] as usize;
             for r in 0..16usize {
                 let val = if r % 2 == 0 { 40u8 } else { 200u8 };
                 std::slice::from_raw_parts_mut((*fp).data[0].add(r * ls), 16).fill(val);
             }
-            blend_deinterlace_frame(fp);
+            blend_deinterlace_frame(fp, &mut prev_u8, &mut cur_u8, &mut prev_u16, &mut cur_u16);
             for r in 1..15usize {
                 let row = std::slice::from_raw_parts((*fp).data[0].add(r * ls), 16);
                 assert_eq!(row[0], 120, "row {} should blend alternating fields to 120", r);
             }
+            let prev_ptr = prev_u8.as_ptr();
+            let cur_ptr = cur_u8.as_ptr();
+            assert!(prev_u8.capacity() >= 16 && cur_u8.capacity() >= 16);
+
+            // Second frame reuses scratch row buffers without reallocating.
+            for r in 0..16usize {
+                let val = if r % 2 == 0 { 40u8 } else { 200u8 };
+                std::slice::from_raw_parts_mut((*fp).data[0].add(r * ls), 16).fill(val);
+            }
+            blend_deinterlace_frame(fp, &mut prev_u8, &mut cur_u8, &mut prev_u16, &mut cur_u16);
+            assert_eq!(prev_u8.as_ptr(), prev_ptr);
+            assert_eq!(cur_u8.as_ptr(), cur_ptr);
 
             // Negative or undersized linesize must be ignored without UB.
             let saved_ls = (*fp).linesize[0];
             (*fp).linesize[0] = -16;
-            blend_deinterlace_frame(fp);
+            blend_deinterlace_frame(fp, &mut prev_u8, &mut cur_u8, &mut prev_u16, &mut cur_u16);
             (*fp).linesize[0] = 4;
-            blend_deinterlace_frame(fp);
+            blend_deinterlace_frame(fp, &mut prev_u8, &mut cur_u8, &mut prev_u16, &mut cur_u16);
             (*fp).linesize[0] = saved_ls;
         }
     }

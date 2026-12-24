@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"sort"
 	"strings"
 )
 
@@ -23,38 +24,9 @@ const (
 
 	// MaxBrowserBoxBytes matches the 32 MiB per-box cap enforced by the Web CMAF
 	// framer (web/player/src/lib/mediaframe/cmafFramer.ts).
-	MaxBrowserBoxBytes              int64 = 32 << 20
-	DefaultFragmentTargetBytes      int64 = 8 << 20
-	DefaultFragmentTargetDurationMS int64 = 8_000
-
-	// Coalesced ReaderAt read batching thresholds.
-	CoalesceMaxGapBytes         int64 = 64 << 10
-	CoalesceMaxChunkBytes       int64 = 256 << 10
-	RemoteCoalesceMaxGapBytes   int64 = 1 << 20
-	RemoteCoalesceMaxChunkBytes int64 = 4 << 20
+	MaxBrowserBoxBytes         int64 = 32 << 20
+	DefaultFragmentTargetBytes int64 = 8 << 20
 )
-
-// CoalescePolicy tunes ReaderAt read batching thresholds.
-type CoalescePolicy struct {
-	MaxGapBytes   int64
-	MaxChunkBytes int64
-}
-
-// DefaultCoalescePolicy returns the baseline coalescing thresholds (64 KiB gap, 256 KiB chunk).
-func DefaultCoalescePolicy() CoalescePolicy {
-	return CoalescePolicy{
-		MaxGapBytes:   CoalesceMaxGapBytes,
-		MaxChunkBytes: CoalesceMaxChunkBytes,
-	}
-}
-
-// RemoteCoalescePolicy returns wider coalescing thresholds (1 MiB gap, 4 MiB chunk).
-func RemoteCoalescePolicy() CoalescePolicy {
-	return CoalescePolicy{
-		MaxGapBytes:   RemoteCoalesceMaxGapBytes,
-		MaxChunkBytes: RemoteCoalesceMaxChunkBytes,
-	}
-}
 
 // FragmentBudget bounds the size and duration of each emitted moof+mdat
 // fragment inside a single CMAF media segment.
@@ -64,22 +36,10 @@ type FragmentBudget struct {
 	TargetDurationMS int64
 }
 
-// DefaultFragmentBudget returns the production remux fragment budget:
-// 32 MiB hard per-box cap, 8 MiB target per fragment, and 8s target duration.
-func DefaultFragmentBudget() FragmentBudget {
-	return FragmentBudget{
-		MaxBoxBytes:      MaxBrowserBoxBytes,
-		TargetBytes:      DefaultFragmentTargetBytes,
-		TargetDurationMS: DefaultFragmentTargetDurationMS,
-	}
-}
-
 // Sentinel errors returned by CMAF operations.
 var (
 	// ErrUnsupported is the sentinel error matched by every ErrFallback via errors.Is.
 	ErrUnsupported = errors.New("cmaf: unsupported")
-	// ErrStreamMalformed is returned when a fragmented MP4 stream violates ISO BMFF structure.
-	ErrStreamMalformed = errors.New("cmaf: malformed fragmented mp4 stream")
 	// ErrSampleTooLarge is matched via errors.Is when a single encoded sample exceeds MaxBoxBytes.
 	ErrSampleTooLarge = errors.New("cmaf: sample exceeds max box bytes")
 	// ErrInvalidIndex is returned when an indexed container fails bounds or file-size verification.
@@ -168,10 +128,6 @@ const (
 	CodecTrueHD Codec = "truehd"
 	CodecDTS    Codec = "dts"
 	CodecPCM    Codec = "pcm"
-	CodecVorbis Codec = "vorbis"
-	CodecMP3    Codec = "mp3"
-	CodecMP2    Codec = "mp2"
-	CodecOther  Codec = "other"
 )
 
 // IsVideo reports whether c is a supported CMAF video codec.
@@ -182,25 +138,6 @@ func (c Codec) IsVideo() bool {
 // IsAudio reports whether c is a supported CMAF-muxable audio codec.
 func (c Codec) IsAudio() bool {
 	return c == CodecAAC || c == CodecOpus || c == CodecAC3 || c == CodecEAC3 || c == CodecFLAC
-}
-
-// IsAnyAudio reports whether c is either a CMAF-muxable audio codec or a known
-// non-CMAF audio codec.
-func (c Codec) IsAnyAudio() bool {
-	if c.IsAudio() {
-		return true
-	}
-	switch c {
-	case CodecTrueHD, CodecDTS, CodecPCM, CodecVorbis, CodecMP3, CodecMP2, CodecOther:
-		return true
-	default:
-		return false
-	}
-}
-
-// Valid reports whether c is one of the supported CMAF-muxable video or audio codecs.
-func (c Codec) Valid() bool {
-	return c.IsVideo() || c.IsAudio()
 }
 
 // SubtitleTrack describes one embedded subtitle track indexed from a container.
@@ -248,13 +185,6 @@ func (s SubtitleTrack) NormalizedCodec() string {
 	default:
 		return strings.ToLower(strings.TrimSpace(s.CodecID))
 	}
-}
-
-// SubtitleCue represents one decoded text subtitle cue.
-type SubtitleCue struct {
-	StartMS int64
-	EndMS   int64
-	Text    string
 }
 
 // ColorInfo holds ISO/IEC 23091-4 / CICP color parameters for an nclx colr box.
@@ -421,43 +351,49 @@ func (idx *MultiAudioIndex) SegmentByteRange(seg SegmentSpec) (offset, length in
 	if idx == nil {
 		return 0, 0, false
 	}
-	if len(idx.SegmentSpecs) > 0 {
-		for i, s := range idx.SegmentSpecs {
-			if s.StartMS == seg.StartMS && s.EndMS == seg.EndMS {
-				if s.ByteOffset < 0 {
-					return 0, 0, false
-				}
-				var endOff int64
-				if i+1 < len(idx.SegmentSpecs) && idx.SegmentSpecs[i+1].ByteOffset > s.ByteOffset {
-					endOff = idx.SegmentSpecs[i+1].ByteOffset
-				} else if idx.FileSize > s.ByteOffset {
-					endOff = idx.FileSize
-				}
-				if endOff > s.ByteOffset {
-					return s.ByteOffset, endOff - s.ByteOffset, true
-				}
+	if n := len(idx.SegmentSpecs); n > 0 {
+		i := sort.Search(n, func(i int) bool {
+			return idx.SegmentSpecs[i].StartMS >= seg.StartMS
+		})
+		for ; i < n && idx.SegmentSpecs[i].StartMS == seg.StartMS; i++ {
+			s := idx.SegmentSpecs[i]
+			if s.EndMS != seg.EndMS {
+				continue
+			}
+			if s.ByteOffset < 0 {
 				return 0, 0, false
 			}
+			var endOff int64
+			if i+1 < n && idx.SegmentSpecs[i+1].ByteOffset > s.ByteOffset {
+				endOff = idx.SegmentSpecs[i+1].ByteOffset
+			} else if idx.FileSize > s.ByteOffset {
+				endOff = idx.FileSize
+			}
+			if endOff > s.ByteOffset {
+				return s.ByteOffset, endOff - s.ByteOffset, true
+			}
+			return 0, 0, false
 		}
 	}
-	if len(idx.Keyframes) == 0 {
+	nk := len(idx.Keyframes)
+	if nk == 0 {
 		return 0, 0, false
 	}
-	startIdx := -1
-	for i, kf := range idx.Keyframes {
-		if kf.TimeMS >= seg.StartMS {
-			startIdx = i
-			break
-		}
-	}
-	if startIdx < 0 || idx.Keyframes[startIdx].Offset < 0 {
+	startIdx := sort.Search(nk, func(i int) bool {
+		return idx.Keyframes[i].TimeMS >= seg.StartMS
+	})
+	if startIdx >= nk || idx.Keyframes[startIdx].Offset < 0 {
 		return 0, 0, false
 	}
 	startOff := idx.Keyframes[startIdx].Offset
 	var endOff int64
-	for j := startIdx + 1; j < len(idx.Keyframes); j++ {
-		if idx.Keyframes[j].TimeMS >= seg.EndMS && idx.Keyframes[j].Offset > startOff {
-			endOff = idx.Keyframes[j].Offset
+	rest := idx.Keyframes[startIdx+1:]
+	j := sort.Search(len(rest), func(k int) bool {
+		return rest[k].TimeMS >= seg.EndMS
+	})
+	for ; j < len(rest); j++ {
+		if rest[j].Offset > startOff {
+			endOff = rest[j].Offset
 			break
 		}
 	}
@@ -508,12 +444,6 @@ func (idx *MultiAudioIndex) UnmarshalBinary(data []byte) error {
 	}
 	*idx = decoded
 	return nil
-}
-
-// PrebuiltInits holds optional cached single-track CMAF init.mp4 byte slices.
-type PrebuiltInits struct {
-	Video  []byte
-	Audios [][]byte
 }
 
 func partitionSegments(keyframes []Keyframe, originMS, durationMS int64, totalVideoSamples int, targetDurationMS int64) []SegmentSpec {

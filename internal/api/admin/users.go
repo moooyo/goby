@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -83,16 +82,11 @@ func (h *Handler) handleListUsers(_ http.ResponseWriter, r *http.Request, _ iden
 		Limit:  identity.DefaultListUsersLimit,
 	}
 
-	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed <= 0 {
-			return UsersResponse{}, httpedge.BadRequest("limit must be a positive integer")
-		}
-		if parsed > identity.MaxListUsersLimit {
-			parsed = identity.MaxListUsersLimit
-		}
-		filter.Limit = parsed
+	limit, ok := httpedge.ParseIntQuery(r, "limit", identity.DefaultListUsersLimit, 0, identity.MaxListUsersLimit)
+	if !ok || limit <= 0 {
+		return UsersResponse{}, httpedge.BadRequest("limit must be a positive integer")
 	}
+	filter.Limit = limit
 
 	if rawRole := strings.TrimSpace(q.Get("role")); rawRole != "" {
 		role := identity.Role(strings.ToLower(rawRole))

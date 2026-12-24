@@ -294,6 +294,19 @@
     justify-content: space-between;
   }
 
+  .diag-tab-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .diag-dup-item {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .diag-batch-bar {
+    width: 100%;
+  }
+
   .diag-dup-item-body {
     flex: 0 1 auto;
   }

@@ -2,7 +2,7 @@ use std::fs::File;
 
 use goby_helper_wire::JobStartPayload;
 use goby_libav::{ffi, AvBufferRef, AvCodecCtx, AvFormatInput, FileIdentity, SwsScaler};
-use goby_placebo::{OutputPoolKey, RenderRequest};
+use goby_placebo::{GpuBitmapOverlayCache, GpuMonoOverlayCache, OutputPoolKey, RenderRequest};
 use goby_sub_render::AssOverlayRenderer;
 
 use crate::hw_device::{is_hw_backend_name, HwDecodeOpaque, PersistentHwState};
@@ -22,14 +22,27 @@ pub struct HdrTonemapLuts {
 }
 
 /// Warm direct `libplacebo` video rendering state preserved inside
-/// `CachedStreamSession` across consecutive seeks.
+/// `CachedStreamSession` across consecutive windows and seeks, retaining both
+/// `libass` and resident GPU subtitle overlay atlas textures (`bmp_cache` /
+/// `mono_cache`) to avoid per-window Vulkan texture churn.
 pub struct CachedPlaceboVideoState {
     pub req: RenderRequest,
     pub output_key: OutputPoolKey,
     pub dst_sar: ffi::AVRational,
     pub ass: Option<AssOverlayRenderer>,
+    pub bmp_cache: GpuBitmapOverlayCache,
+    pub mono_cache: GpuMonoOverlayCache,
     pub hdr_mdcv: Option<[u8; 24]>,
     pub hdr_clli: Option<[u8; 4]>,
+}
+
+impl CachedPlaceboVideoState {
+    /// Destroys resident GPU subtitle overlay atlas textures before GPU pool or
+    /// Vulkan device teardown (`clear_placebo_tex_pool` / `pl_vulkan_destroy`).
+    pub fn clear_gpu_overlays(&mut self) {
+        self.bmp_cache.destroy_gpu_resources();
+        self.mono_cache.destroy_gpu_resources();
+    }
 }
 
 /// Warm CPU video processing state (`SwsScaler`, `HdrTonemapLuts`,

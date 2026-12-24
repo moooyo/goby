@@ -1,7 +1,7 @@
 import { useId, useState } from 'react';
 import { useQuery } from '@goby/shared/queryCache';
 import { Icon } from '../components/Icons';
-import { api, type ItemSummary, type RecentViewingItem } from '../lib/api.ts';
+import { api, safeResolveMediaUrl, type ItemSummary, type RecentViewingItem } from '../lib/api.ts';
 import { formatEpisodeCode, progressPercent } from '../lib/format.ts';
 import './settings-recent-viewing.css';
 
@@ -61,6 +61,7 @@ function RecentViewingCard({ entry: { item, series }, onOpenItem, onPlayItem }: 
   const [failedArtwork, setFailedArtwork] = useState<string[]>([]);
   const artwork = [series?.poster_url, item.poster_url, series?.backdrop_url, item.backdrop_url]
     .find((url) => url && !failedArtwork.includes(url));
+  const artworkSrc = safeResolveMediaUrl(api, artwork);
   const title = series?.title ?? item.title;
   const episode = item.kind === 'episode' ? formatEpisodeCode(item.group_num, item.item_num) : '';
   const caption = series ? [episode, item.title].filter(Boolean).join(' · ') : episode;
@@ -72,9 +73,9 @@ function RecentViewingCard({ entry: { item, series }, onOpenItem, onPlayItem }: 
     <article className="settings-recent__card">
       <button type="button" className="settings-recent__open" onClick={() => onOpenItem(item, series)}>
         <span className="settings-recent__poster">
-          {artwork ? (
+          {artwork && artworkSrc ? (
             <img
-              src={api.resolveMediaUrl(artwork)}
+              src={artworkSrc}
               alt=""
               decoding="async"
               loading="lazy"

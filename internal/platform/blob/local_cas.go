@@ -326,20 +326,18 @@ func (c *LocalCAS) Delete(ctx context.Context, key string) error {
 	mu := &c.shardMu[shardIndex(key)]
 	mu.Lock()
 	defer mu.Unlock()
-	if err := os.Remove(c.blobPath(key)); err != nil {
+	blobPath := c.blobPath(key)
+	if err := os.Remove(blobPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ErrNotFound
 		}
 		return err
 	}
-	// Best-effort cleanup of any precomputed sidecar manifests for this blob key.
-	shardDir := filepath.Dir(c.blobPath(key))
-	if entries, rErr := os.ReadDir(shardDir); rErr == nil {
-		prefix := key + "."
-		for _, ent := range entries {
-			if !ent.IsDir() && strings.HasPrefix(ent.Name(), prefix) {
-				_ = os.Remove(filepath.Join(shardDir, ent.Name()))
-			}
+	// Best-effort cleanup of the two known precomputed sidecar manifests without
+	// scanning shardDir on every deletion/eviction.
+	for _, suffix := range [...]string{SidecarPGSManifest, SidecarASSFonts} {
+		if err := os.Remove(blobPath + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			continue
 		}
 	}
 	return nil

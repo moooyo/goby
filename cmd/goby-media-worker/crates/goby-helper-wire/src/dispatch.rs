@@ -4,7 +4,7 @@ use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,13 +26,14 @@ pub const CONTROL_FD: RawFd = 3;
 pub const DEFAULT_IDLE_VRAM_TTL_SECS: u64 = 60;
 
 pub fn resolve_idle_vram_ttl() -> Duration {
-    match std::env::var("GOBY_HELPER_IDLE_VRAM_TTL_SECS") {
+    static CACHED_TTL: OnceLock<Duration> = OnceLock::new();
+    *CACHED_TTL.get_or_init(|| match std::env::var("GOBY_HELPER_IDLE_VRAM_TTL_SECS") {
         Ok(raw) => match raw.trim().parse::<u64>() {
             Ok(secs) => Duration::from_secs(secs),
             Err(_) => Duration::from_secs(DEFAULT_IDLE_VRAM_TTL_SECS),
         },
         Err(_) => Duration::from_secs(DEFAULT_IDLE_VRAM_TTL_SECS),
-    }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

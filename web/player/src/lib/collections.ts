@@ -1,5 +1,6 @@
 import {
   api,
+  safeResolveMediaUrl,
   type CollectionDetail,
   type CollectionKind,
   type CollectionVisibility,
@@ -25,12 +26,12 @@ export function extractCollectionCoverPosters(
   limit = 4,
 ): string[] {
   const fromEntries = (detail.entries ?? [])
-    .map((entry) => entry.item?.poster_url || entry.item?.backdrop_url || '')
-    .filter(Boolean)
-    .slice(0, limit)
-    .map((raw) => api.resolveMediaUrl(raw));
+    .map((entry) => safeResolveMediaUrl(api, entry.item?.poster_url || entry.item?.backdrop_url))
+    .filter((url): url is string => url !== null)
+    .slice(0, limit);
   if (fromEntries.length > 0) return fromEntries;
-  return detail.poster_url ? [api.resolveMediaUrl(detail.poster_url)] : [];
+  const fallback = safeResolveMediaUrl(api, detail.poster_url);
+  return fallback ? [fallback] : [];
 }
 
 export function getCollectionCoverClass(posterCount: number): string {

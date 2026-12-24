@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQuery } from '@goby/shared/queryCache';
 import { Icon } from '../components/Icons';
 import { MediaCard } from '../components/MediaCard';
-import { api, type GenreCard, type ItemSummary } from '../lib/api.ts';
+import { api, safeResolveMediaUrl, type GenreCard, type ItemSummary } from '../lib/api.ts';
 import { GENRE_OFFSET_LIMIT, GENRE_PAGE_SIZE } from '../lib/routeQuery.ts';
 import './search-genres.css';
 
@@ -38,12 +38,13 @@ const genreQueryOptions = { staleTimeMs: 120_000 };
 function GenreTile({ genre, onOpen }: { genre: GenreCard; onOpen: () => void }) {
   const [failedArtwork, setFailedArtwork] = useState<string>();
   const signedArtwork = genre.backdrop_url || genre.poster_url;
+  const artworkSrc = safeResolveMediaUrl(api, signedArtwork);
   const title = genreLabel(genre.name);
   return (
     <button className="search-genre-tile" type="button" onClick={onOpen}>
-      {signedArtwork && signedArtwork !== failedArtwork ? (
+      {signedArtwork && artworkSrc && signedArtwork !== failedArtwork ? (
         <img
-          src={api.resolveMediaUrl(signedArtwork)}
+          src={artworkSrc}
           alt=""
           decoding="async"
           loading="lazy"

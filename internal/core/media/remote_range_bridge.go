@@ -126,6 +126,13 @@ type ContextReaderAt interface {
 	ReadAtContext(ctx context.Context, p []byte, off int64) (int, error)
 }
 
+// SpanReader is optionally implemented by io.ReaderAt values (such as
+// mediaplane.BlockCachedReaderAt) to serve zero-copy cached page slices
+// directly without copying through an intermediate ReadAt buffer.
+type SpanReader interface {
+	ReadSpanContext(ctx context.Context, off, length int64) ([]byte, error)
+}
+
 // RegisterReaderAt registers an io.ReaderAt (for example backed by
 // BlockReadAheadCache) under a fresh 256-bit single-use job nonce.
 // Callers must invoke cleanup once the job finishes or cancels.
@@ -444,11 +451,19 @@ func serveReaderAtRange(
 	contentRange string,
 	offset, length int64,
 ) {
-	bufPtr := remoteRangeBridgeBufPool.Get().(*[]byte)
-	buf := *bufPtr
-	defer remoteRangeBridgeBufPool.Put(bufPtr)
+	sr, hasSpan := ra.(SpanReader)
+	var (
+		buf        []byte
+		cra        ContextReaderAt
+		hasCtxRead bool
+	)
+	if !hasSpan {
+		bufPtr := remoteRangeBridgeBufPool.Get().(*[]byte)
+		buf = *bufPtr
+		defer remoteRangeBridgeBufPool.Put(bufPtr)
+		cra, hasCtxRead = ra.(ContextReaderAt)
+	}
 
-	cra, hasCtxRead := ra.(ContextReaderAt)
 	cur := offset
 	rem := length
 	headersWritten := false
@@ -456,19 +471,35 @@ func serveReaderAtRange(
 		if ctx != nil && ctx.Err() != nil {
 			return
 		}
-		want := int64(len(buf))
-		if want > rem {
-			want = rem
-		}
 		var (
-			n    int
-			rerr error
+			chunk []byte
+			rerr  error
 		)
-		if hasCtxRead {
-			n, rerr = cra.ReadAtContext(ctx, buf[:want], cur)
+		if hasSpan {
+			// Clamp each span to the current 64 KiB page boundary so cached
+			// page-aligned readers return direct zero-copy slices without assembly.
+			want := int64(remoteRangeBridgeCopyBufBytes)
+			if remInPage := want - (cur % want); remInPage < want {
+				want = remInPage
+			}
+			if want > rem {
+				want = rem
+			}
+			chunk, rerr = sr.ReadSpanContext(ctx, cur, want)
 		} else {
-			n, rerr = ra.ReadAt(buf[:want], cur)
+			want := int64(len(buf))
+			if want > rem {
+				want = rem
+			}
+			var n int
+			if hasCtxRead {
+				n, rerr = cra.ReadAtContext(ctx, buf[:want], cur)
+			} else {
+				n, rerr = ra.ReadAt(buf[:want], cur)
+			}
+			chunk = buf[:n]
 		}
+		n := len(chunk)
 		if !headersWritten {
 			// Read and validate the first chunk before committing 200/206 +
 			// Content-Length so upstream 404/502 failures return proper HTTP
@@ -492,7 +523,7 @@ func serveReaderAtRange(
 			headersWritten = true
 		}
 		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
+			if _, werr := w.Write(chunk); werr != nil {
 				return
 			}
 			cur += int64(n)

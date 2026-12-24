@@ -1,0 +1,58 @@
+/* Shared keyword tags component (DanmakuControls + SettingsPage) */
+.danmaku-keyword-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.danmaku-keyword-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 28px;
+  padding: 0 4px 0 11px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 10%);
+  color: #f3f2f0;
+  font-size: 12px;
+}
+
+.danmaku-keyword-tag button {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgb(255 255 255 / 62%);
+  cursor: pointer;
+}
+
+.danmaku-keyword-tag button:hover {
+  background: rgb(255 255 255 / 14%);
+  color: #fff;
+}
+
+.danmaku-keyword-add {
+  flex: 1 1 140px;
+  min-width: 120px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px dashed rgb(255 255 255 / 26%);
+  background: transparent;
+  color: #f3f2f0;
+  font-size: 12px;
+  outline: none;
+}
+
+.danmaku-keyword-add::placeholder {
+  color: rgb(255 255 255 / 44%);
+}
+
+.danmaku-keyword-add:focus {
+  border-style: solid;
+  border-color: rgb(255 255 255 / 50%);
+}

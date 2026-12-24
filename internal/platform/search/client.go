@@ -49,6 +49,7 @@ type Client struct {
 	closed    atomic.Bool
 
 	writeMu sync.Mutex
+	staging *memIndex
 	pending []pendingOp
 
 	indexMu sync.RWMutex
@@ -108,6 +109,7 @@ func (c *Client) Close(_ context.Context) error {
 	c.lifeMu.Unlock()
 
 	c.writeMu.Lock()
+	c.staging = nil
 	c.pending = nil
 	c.indexMu.Lock()
 	c.idx = newMemIndex(0)
@@ -189,6 +191,7 @@ func (c *Client) Reset(ctx context.Context) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
+	c.staging = nil
 	c.pending = nil
 	c.indexMu.Lock()
 	c.idx = newMemIndex(0)
@@ -211,7 +214,29 @@ func preTokenizeDocs(docs []Document) []tokenizedDoc {
 	return out
 }
 
-// InsertBatch buffers documents for bulk cold rebuilds without touching reader locks.
+// ensureStagingLocked streams cold-rebuild writes directly into an off-lock
+// staging memIndex when the live index is empty, avoiding buffering all
+// tokenizedDoc batches in c.pending and allocating a second full copy on Commit.
+func (c *Client) ensureStagingLocked(docHint int) bool {
+	if c.staging != nil {
+		return true
+	}
+	if len(c.pending) > 0 {
+		return false
+	}
+	c.indexMu.RLock()
+	emptyLive := c.idx.docCount == 0
+	c.indexMu.RUnlock()
+	if !emptyLive {
+		return false
+	}
+	c.staging = newMemIndex(docHint)
+	return true
+}
+
+// InsertBatch streams documents directly into a staging index during bulk cold
+// rebuilds (without holding reader locks or buffering all tokenized batches),
+// or queues them for incremental commit when the live index is non-empty.
 func (c *Client) InsertBatch(ctx context.Context, docs []Document, commit bool) error {
 	if err := c.checkOpen(ctx); err != nil {
 		return err
@@ -223,7 +248,13 @@ func (c *Client) InsertBatch(ctx context.Context, docs []Document, commit bool) 
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if len(toks) > 0 {
-		c.pending = append(c.pending, pendingOp{kind: pendingInsert, docs: toks})
+		if c.ensureStagingLocked(len(toks)) {
+			for i := range toks {
+				c.staging.insertTokenized(&toks[i], false)
+			}
+		} else {
+			c.pending = append(c.pending, pendingOp{kind: pendingInsert, docs: toks})
+		}
 	}
 	if commit {
 		c.commitLocked()
@@ -243,7 +274,13 @@ func (c *Client) UpsertBatch(ctx context.Context, docs []Document, commit bool) 
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if len(toks) > 0 {
-		c.pending = append(c.pending, pendingOp{kind: pendingUpsert, docs: toks})
+		if c.ensureStagingLocked(len(toks)) {
+			for i := range toks {
+				c.staging.insertTokenized(&toks[i], true)
+			}
+		} else {
+			c.pending = append(c.pending, pendingOp{kind: pendingUpsert, docs: toks})
+		}
 	}
 	if commit {
 		c.commitLocked()
@@ -259,10 +296,15 @@ func (c *Client) DeleteItems(ctx context.Context, itemIDs []int64, commit bool) 
 	if len(itemIDs) == 0 {
 		return nil
 	}
-	ids := slices.Clone(itemIDs)
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	c.pending = append(c.pending, pendingOp{kind: pendingDelIDs, itemIDs: ids})
+	if c.staging != nil {
+		for _, id := range itemIDs {
+			c.staging.deleteItemID(id)
+		}
+	} else {
+		c.pending = append(c.pending, pendingOp{kind: pendingDelIDs, itemIDs: slices.Clone(itemIDs)})
+	}
 	if commit {
 		c.commitLocked()
 	}
@@ -284,7 +326,11 @@ func (c *Client) DeleteLibrary(ctx context.Context, libraryID int64, commit bool
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	c.pending = append(c.pending, pendingOp{kind: pendingDelLib, libraryID: libraryID})
+	if c.staging != nil {
+		c.staging.deleteLibrary(libraryID)
+	} else {
+		c.pending = append(c.pending, pendingOp{kind: pendingDelLib, libraryID: libraryID})
+	}
 	if commit {
 		c.commitLocked()
 	}
@@ -322,6 +368,17 @@ func (c *Client) SetWatermark(ctx context.Context, lastIndexedAtMS int64, ready 
 }
 
 func (c *Client) commitLocked() {
+	if c.staging != nil {
+		fresh := c.staging
+		c.staging = nil
+		c.pending = nil
+		fresh.maybeCompact(true)
+		c.indexMu.Lock()
+		c.idx = fresh
+		c.indexMu.Unlock()
+		c.revision.Add(1)
+		return
+	}
 	if len(c.pending) == 0 {
 		c.revision.Add(1)
 		return
@@ -329,41 +386,9 @@ func (c *Client) commitLocked() {
 	ops := c.pending
 	c.pending = nil
 
-	// Fast off-lock bulk build path: when the live index is currently empty (e.g.
-	// immediately after Reset during FullRebuild) and all pending ops are pure
-	// inserts, construct the entire memIndex without blocking concurrent readers
-	// and publish via a single pointer swap.
-	c.indexMu.RLock()
-	emptyLive := c.idx.docCount == 0
-	c.indexMu.RUnlock()
-
-	if emptyLive {
-		pureInserts := true
-		totalDocs := 0
-		for i := range ops {
-			if ops[i].kind != pendingInsert && ops[i].kind != pendingUpsert {
-				pureInserts = false
-				break
-			}
-			totalDocs += len(ops[i].docs)
-		}
-		if pureInserts {
-			fresh := newMemIndex(totalDocs)
-			for i := range ops {
-				replace := ops[i].kind == pendingUpsert
-				for j := range ops[i].docs {
-					fresh.insertTokenized(&ops[i].docs[j], replace)
-				}
-			}
-			c.indexMu.Lock()
-			c.idx = fresh
-			c.indexMu.Unlock()
-			c.revision.Add(1)
-			return
-		}
-	}
-
 	c.indexMu.Lock()
+	beforeTombstones := len(c.idx.tombstonedSlots)
+	hadLibDelete := false
 	for i := range ops {
 		op := &ops[i]
 		switch op.kind {
@@ -380,9 +405,13 @@ func (c *Client) commitLocked() {
 				c.idx.deleteItemID(id)
 			}
 		case pendingDelLib:
-			c.idx.deleteLibrary(op.libraryID)
+			if c.idx.deleteLibrary(op.libraryID) > 0 {
+				hadLibDelete = true
+			}
 		}
 	}
+	batchTombstones := len(c.idx.tombstonedSlots) - beforeTombstones
+	c.idx.maybeCompact(hadLibDelete || batchTombstones >= compactBatchTombstones)
 	c.indexMu.Unlock()
 	c.revision.Add(1)
 }

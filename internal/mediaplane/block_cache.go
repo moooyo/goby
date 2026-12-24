@@ -192,9 +192,10 @@ type BlockReadAheadCache struct {
 	fgActiveReqs    atomic.Int64
 	fgWaiters       atomic.Int64
 
-	flights     *extentFlightMetrics
-	prefetchSem chan struct{}
-	cancelBufs  chan []byte
+	flights       *extentFlightMetrics
+	prefetchSem   chan struct{}
+	cancelBufs    chan []byte
+	extentBufPool sync.Pool
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -331,6 +332,25 @@ func (c *BlockReadAheadCache) drainCancelBufs() {
 			return
 		}
 	}
+}
+
+func (c *BlockReadAheadCache) acquireExtentBuf(length int64) (*[]byte, []byte) {
+	if length <= c.blockSize {
+		if ptr, ok := c.extentBufPool.Get().(*[]byte); ok && ptr != nil && int64(cap(*ptr)) >= length {
+			return ptr, (*ptr)[:length]
+		}
+		b := make([]byte, c.blockSize)
+		return &b, b[:length]
+	}
+	b := make([]byte, length)
+	return nil, b
+}
+
+func (c *BlockReadAheadCache) releaseExtentBuf(ptr *[]byte) {
+	if ptr == nil || int64(cap(*ptr)) != c.blockSize || c.closed.Load() {
+		return
+	}
+	c.extentBufPool.Put(ptr)
 }
 
 // BlockSize returns the maximum aligned read-ahead extent size in bytes.
@@ -1239,7 +1259,10 @@ func (r *BlockCachedReaderAt) loadLazyOrRangeExtent(loadCtx context.Context, sta
 	}
 	defer release()
 
-	var buf, pooled []byte
+	var (
+		buf, pooled []byte
+		extPtr      *[]byte
+	)
 	if pageCount <= 1 {
 		buf = r.cache.acquirePageBuf(byteLen)
 		pooled = buf
@@ -1249,7 +1272,8 @@ func (r *BlockCachedReaderAt) loadLazyOrRangeExtent(loadCtx context.Context, sta
 			}
 		}()
 	} else {
-		buf = make([]byte, byteLen)
+		extPtr, buf = r.cache.acquireExtentBuf(byteLen)
+		defer r.cache.releaseExtentBuf(extPtr)
 	}
 	n, readErr := ra.ReadAt(buf, startOff)
 	if cerr := loadCtx.Err(); cerr != nil {
@@ -1459,17 +1483,30 @@ func (r *BlockCachedReaderAt) ReadAtContext(ctx context.Context, p []byte, off i
 // ReadSpan returns a zero-copy sub-slice when [off, off+length) lies inside a
 // single aligned page and assembles across cached pages otherwise.
 func (r *BlockCachedReaderAt) ReadSpan(off, length int64) ([]byte, error) {
+	return r.ReadSpanContext(r.ctx, off, length)
+}
+
+// ReadSpanContext returns a zero-copy sub-slice when [off, off+length) lies
+// inside a single aligned page and assembles across cached pages otherwise,
+// canceling promptly if either ctx or the reader's lease context is canceled.
+func (r *BlockCachedReaderAt) ReadSpanContext(ctx context.Context, off, length int64) ([]byte, error) {
 	if length <= 0 {
 		return nil, nil
 	}
-	want, demandEndPage, consumedEndPage, err := r.validateRange(r.ctx, off, length, "ReadSpan")
+	if ctx == nil {
+		ctx = r.ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	want, demandEndPage, consumedEndPage, err := r.validateRange(ctx, off, length, "ReadSpan")
 	if err != nil {
 		return nil, err
 	}
 	ps := r.cache.pageSize
 	firstPage, lastPage := off/ps, (off+want-1)/ps
 
-	first, extra, err := r.loadExtentAt(r.ctx, firstPage, demandEndPage, consumedEndPage)
+	first, extra, err := r.loadExtentAt(ctx, firstPage, demandEndPage, consumedEndPage)
 	if err != nil {
 		return nil, err
 	}
@@ -1494,7 +1531,7 @@ func (r *BlockCachedReaderAt) ReadSpan(off, length int64) ([]byte, error) {
 	buf := make([]byte, want)
 	copied, eof := r.copyExtentInto(buf, off, 0, want, first, extra)
 	if !eof && copied < want {
-		copied, err = r.readPagesLoop(r.ctx, buf, off, copied, want, demandEndPage, consumedEndPage)
+		copied, err = r.readPagesLoop(ctx, buf, off, copied, want, demandEndPage, consumedEndPage)
 		if err != nil {
 			return nil, err
 		}

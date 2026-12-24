@@ -55,7 +55,7 @@ func (a *Adapter) handleItemCounts(w http.ResponseWriter, r *http.Request) {
 
 // GET /emby/Items/{itemId}/Ancestors
 func (a *Adapter) handleItemAncestors(w http.ResponseWriter, r *http.Request) {
-	_, access, ok := a.requireCatalogAccess(w, r, queryParam(r.URL.Query(), "UserId"))
+	_, access, ok := a.requireCatalogAccess(w, r, rawQueryParamCI(r.URL.RawQuery, "UserId"))
 	if !ok {
 		return
 	}
@@ -170,7 +170,7 @@ func (a *Adapter) handleMediaSegments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	allowTypes := splitListLower(queryParam(r.URL.Query(), "includeSegmentTypes"))
+	allowTypes := splitListLower(rawQueryParamCI(r.URL.RawQuery, "includeSegmentTypes"))
 	itemHex := EncodeHex32(detail.ID)
 	segments := make([]mediaSegmentDto, 0, len(detail.Markers))
 	for i, m := range detail.Markers {
@@ -536,6 +536,6 @@ func (a *Adapter) handleGetDisplayPreferences(w http.ResponseWriter, r *http.Req
 		ScrollDirection:    "Horizontal",
 		ShowBackdrop:       true,
 		SortOrder:          "Ascending",
-		Client:             strings.TrimSpace(queryParam(r.URL.Query(), "client")),
+		Client:             strings.TrimSpace(rawQueryParamCI(r.URL.RawQuery, "client")),
 	})
 }

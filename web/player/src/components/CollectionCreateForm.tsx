@@ -7,6 +7,7 @@ import {
   type CollectionVisibility,
 } from '../lib/api.ts';
 import { formatCollectionKind } from '../lib/collections.ts';
+import '../styles/collections-settings.css';
 
 export interface CollectionCreateFormProps {
   onCreated: (created: Collection) => void;

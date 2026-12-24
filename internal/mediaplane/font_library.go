@@ -127,8 +127,8 @@ func OpenSharedFontLibrary(dir string) (*SharedFontLibrary, error) {
 
 // OpenSharedFontLibraryWithScanner opens dir and indexes fonts preferring
 // scanner (typically HarfBuzz `scan_font_names` in goby-cpu-worker over
-// zero-copy SCM_RIGHTS + mmap), falling back cleanly to pure-Go SFNT parsing
-// when scanner is nil or unavailable.
+// zero-copy SCM_RIGHTS + mmap), falling back to filename-stem indexing when
+// scanner is nil or unavailable.
 func OpenSharedFontLibraryWithScanner(ctx context.Context, dir string, scanner ExternalFontNameScanner) (*SharedFontLibrary, error) {
 	lib, err := OpenSharedFontLibraryDeferred(dir)
 	if err != nil || lib == nil {

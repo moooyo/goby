@@ -742,4 +742,55 @@ Dialogue: 0,0:00:00.20,0:00:02.50,Alt,,0,0,0,,WARM CACHE TEST
             );
         }
     }
+
+    #[test]
+    fn warm_ass_library_lru_evicts_least_recently_used_fonts_dir() {
+        let _lock = LIBASS_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
+        if !has_libass() {
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "goby_ass_lru_test_{}",
+            std::process::id()
+        ));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let dir_c = base.join("c");
+        std::fs::create_dir_all(&dir_a).expect("create dir_a");
+        std::fs::create_dir_all(&dir_b).expect("create dir_b");
+        std::fs::create_dir_all(&dir_c).expect("create dir_c");
+        let sa = dir_a.to_str().unwrap();
+        let sb = dir_b.to_str().unwrap();
+        let sc = dir_c.to_str().unwrap();
+
+        // Populate both warm slots: [A (older), B (newer)].
+        drop(AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), sa, 320, 180).expect("A1"));
+        drop(AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), sb, 320, 180).expect("B1"));
+
+        // Touch A so B becomes the least-recently-used slot: [B (older), A (newer)].
+        let h0 = warm_cache_hits();
+        drop(AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), sa, 320, 180).expect("A2"));
+        assert_eq!(warm_cache_hits(), h0 + 1, "A should hit warm cache");
+
+        // Introduce 3rd fonts_dir C -> misses, then evicts LRU (B), leaving [A, C].
+        let h1 = warm_cache_hits();
+        drop(AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), sc, 320, 180).expect("C1"));
+        assert_eq!(warm_cache_hits(), h1, "first C open must miss");
+
+        // C and A must both hit; B must have been evicted.
+        let h2 = warm_cache_hits();
+        drop(AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), sc, 320, 180).expect("C2"));
+        assert_eq!(warm_cache_hits(), h2 + 1, "C must be cached after evicting LRU");
+
+        let h3 = warm_cache_hits();
+        drop(AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), sa, 320, 180).expect("A3"));
+        assert_eq!(warm_cache_hits(), h3 + 1, "MRU slot A must remain cached");
+
+        let h4 = warm_cache_hits();
+        drop(AssOverlayRenderer::from_memory(SAMPLE_ASS.as_bytes(), sb, 320, 180).expect("B2"));
+        assert_eq!(warm_cache_hits(), h4, "evicted LRU slot B must miss");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

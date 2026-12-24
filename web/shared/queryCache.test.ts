@@ -3,7 +3,9 @@ import test from 'node:test';
 import {
   QueryCache,
   bindRealtimeInvalidation,
+  resolveQueryEffectAction,
   serializeQueryKey,
+  type QueryEffectTracker,
 } from './queryCache.ts';
 import {
   SharedRealtimeClient,
@@ -514,4 +516,94 @@ test('QueryCache.setQueryData aborts in-flight fetch and prevents stale resoluti
   await assert.rejects(pFail, /network reset/);
   assert.deepEqual(cache.getQueryData(['item', 43]), { favorite: true });
   assert.equal(cache.getSnapshot(['item', 43]).error, null);
+});
+
+test('useQuery with staleTimeMs: 0 fetches once on mount and refetches only on invalidation, key change, or enabled flip', async () => {
+  const cache = new QueryCache({ defaultStaleTimeMs: 0 });
+  let fetchCalls = 0;
+  let enabled = true;
+  let currentKey = 'item:1';
+  const staleTimeMs = 0;
+
+  const tracker: QueryEffectTracker = {
+    lastKey: currentKey,
+    lastInvalidationVersion: cache.getSnapshot(currentKey).invalidationVersion,
+    lastEnabled: false,
+  };
+
+  let lastDeps: readonly [boolean, string | null, number, number] | null = null;
+  let activePromise: Promise<string> | null = null;
+
+  const runUseQueryEffect = () => {
+    const snap = cache.getSnapshot<string>(currentKey);
+    const deps: readonly [boolean, string | null, number, number] = [
+      enabled,
+      currentKey,
+      staleTimeMs,
+      snap.invalidationVersion,
+    ];
+    if (
+      lastDeps &&
+      lastDeps[0] === deps[0] &&
+      lastDeps[1] === deps[1] &&
+      lastDeps[2] === deps[2] &&
+      lastDeps[3] === deps[3]
+    ) {
+      return;
+    }
+    lastDeps = deps;
+    const action = resolveQueryEffectAction(cache, tracker, {
+      enabled,
+      serializedKey: currentKey,
+      staleTimeMs,
+      invalidationVersion: snap.invalidationVersion,
+    });
+    if (action.kind === 'fetch') {
+      const k = currentKey;
+      activePromise = cache.fetch(
+        k,
+        async () => {
+          fetchCalls += 1;
+          return `${k}#${fetchCalls}`;
+        },
+        { staleTimeMs, force: false },
+      );
+    }
+  };
+
+  let unsub = cache.subscribe(currentKey, runUseQueryEffect);
+
+  // Initial mount with staleTimeMs: 0 -> triggers exactly 1 fetch, NOT 2 when hasData flips true.
+  runUseQueryEffect();
+  await activePromise;
+  assert.equal(fetchCalls, 1, 'completing initial staleTimeMs:0 fetch must not trigger a 2nd fetch');
+  assert.equal(cache.getSnapshot<string>('item:1').hasData, true);
+  assert.equal(cache.getQueryData<string>('item:1'), 'item:1#1');
+
+  // Explicit invalidation bumps invalidationVersion -> refetches once.
+  cache.invalidate('item:1');
+  await activePromise;
+  assert.equal(fetchCalls, 2);
+  assert.equal(cache.getQueryData<string>('item:1'), 'item:1#2');
+
+  // Disabling then re-enabling triggers a single fresh fetch.
+  enabled = false;
+  runUseQueryEffect();
+  assert.equal(fetchCalls, 2);
+  enabled = true;
+  runUseQueryEffect();
+  await activePromise;
+  assert.equal(fetchCalls, 3);
+  assert.equal(cache.getQueryData<string>('item:1'), 'item:1#3');
+
+  // Switching key triggers a single fetch for the new key.
+  unsub();
+  currentKey = 'item:2';
+  unsub = cache.subscribe(currentKey, runUseQueryEffect);
+  runUseQueryEffect();
+  await activePromise;
+  assert.equal(fetchCalls, 4);
+  assert.equal(cache.getQueryData<string>('item:2'), 'item:2#4');
+
+  unsub();
 });

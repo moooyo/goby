@@ -9,7 +9,10 @@ import (
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-var _ media.ContextReaderAt = (*BlockCachedReaderAt)(nil)
+var (
+	_ media.ContextReaderAt = (*BlockCachedReaderAt)(nil)
+	_ media.SpanReader      = (*BlockCachedReaderAt)(nil)
+)
 
 // RangeProxy is the node's shared listener for playback and background jobs.
 // Service.Close owns its lifetime.

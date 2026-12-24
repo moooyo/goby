@@ -10,6 +10,7 @@ import type {
   LibraryKind,
 } from '../api/adminClient';
 import { AdminIcon } from '../components/AdminIcons';
+import '../styles/setup.css';
 
 export interface SetupPageProps {
   client: AdminClient;

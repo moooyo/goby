@@ -137,7 +137,7 @@ func ApplyCatalogProjection(ctx context.Context, cfg CatalogSyncConfig, batch ca
 			continue
 		}
 
-		if assetInv != nil && len(lib.AssetIDs) == 0 {
+		if assetInv != nil && len(lib.AssetIDs) == 0 && !isMetadataOnlyItemDelta(batch.Reason, lib) {
 			if lib.LibraryID > 0 {
 				assetInv.InvalidateLibrary(lib.LibraryID)
 			} else if !lib.AssetOnly {
@@ -176,6 +176,34 @@ func ApplyCatalogProjection(ctx context.Context, cfg CatalogSyncConfig, batch ca
 
 	if !batch.CacheOnly && !batch.InitialCatchUp && cfg.OnProjected != nil {
 		cfg.OnProjected(batch)
+	}
+}
+
+// isMetadataOnlyItemDelta reports whether lib describes a single-item or
+// item-scoped metadata/curation mutation that never modifies fields cached by
+// PGAssetResolver (media_assets paths, streams, attachments, or storage_uri).
+// Scans, relocations, missing-asset sweeps, library-wide updates, merges/splits,
+// and subtitle uploads return false so PGAssetResolver still invalidates.
+func isMetadataOnlyItemDelta(reason string, lib catalog.LibraryProjectionDelta) bool {
+	if lib.Deleted || lib.Reindexed || lib.LibraryOnly || lib.MarkedMissing > 0 {
+		return false
+	}
+	if len(lib.DeletedItemIDs) > 0 {
+		return false
+	}
+	if lib.AssetOnly {
+		// Marker calibrations only touch media_assets.markers, which PGAssetResolver does not cache.
+		return reason == "manual_marker" || reason == "delete_marker"
+	}
+	if len(lib.UpsertedItemIDs) == 0 {
+		return false
+	}
+	switch reason {
+	case "scrape", "metadata_scrape", "metadata_edit", "reidentify", "import",
+		"sidecar", "manual_update", "unlock", "artwork_upload", "artwork_delete", "edition":
+		return true
+	default:
+		return false
 	}
 }
 

@@ -372,6 +372,9 @@ type Scheduler struct {
 	wg sync.WaitGroup
 
 	ephemeralSeq        atomic.Uint64
+	streamWatchers      atomic.Int32
+	activeSessionCount  atomic.Int64
+	activeBatchCount    atomic.Int64
 	activeStreamsCount  atomic.Int64
 	fgUsedSlots         atomic.Int64
 	fgWaiters           atomic.Int64
@@ -535,11 +538,25 @@ func (s *Scheduler) ObserveCachedSegment(rawReq SegmentRequest) {
 }
 
 func (s *Scheduler) openCachedHandle(ctx context.Context, key segcache.SegmentKey) (*segcache.SegmentHandle, bool) {
-	h, err := segcache.OpenSegment(ctx, segcache.LocalStore(s.cache), key)
+	h, err := segcache.OpenSegment(ctx, s.cache, key)
 	if err != nil {
 		return nil, false
 	}
 	return h, true
+}
+
+func (s *Scheduler) putSessionLocked(lKey sessionLaneKey, sess *sessionState) {
+	if _, existed := s.sessions[lKey]; !existed {
+		s.activeSessionCount.Add(1)
+	}
+	s.sessions[lKey] = sess
+}
+
+func (s *Scheduler) deleteSessionLocked(lKey sessionLaneKey) {
+	if _, existed := s.sessions[lKey]; existed {
+		delete(s.sessions, lKey)
+		s.activeSessionCount.Add(-1)
+	}
 }
 
 func (s *Scheduler) streamSegment(
@@ -567,7 +584,7 @@ func (s *Scheduler) streamSegment(
 		if onAbort != nil {
 			onAbort()
 		}
-		if observe {
+		if observe && req.SessionID > 0 {
 			s.observeCachedDemand(req, sKey)
 			s.maybePrefetchNextBatch(req, sKey)
 		}
@@ -697,11 +714,11 @@ func (s *Scheduler) streamSegment(
 						intentRev: req.IntentRevision,
 						genCh:     make(chan struct{}),
 					}
-					s.sessions[lKey] = sess
+					s.putSessionLocked(lKey, sess)
 				}
 				// Re-attach sess if retireObsoleteSessionLocked removed an empty entry.
 				if sess != nil && req.SessionID > 0 && s.sessions[sess.laneKey] != sess {
-					s.sessions[sess.laneKey] = sess
+					s.putSessionLocked(sess.laneKey, sess)
 				}
 				if sess != nil && req.IntentRevision > sess.intentRev {
 					sess.intentRev = req.IntentRevision
@@ -942,7 +959,7 @@ func (s *Scheduler) streamSegment(
 				intentRev: req.IntentRevision,
 				genCh:     make(chan struct{}),
 			}
-			s.sessions[lKey] = sess
+			s.putSessionLocked(lKey, sess)
 		}
 		if req.IntentRevision > sess.intentRev {
 			sess.intentRev = req.IntentRevision
@@ -1512,6 +1529,7 @@ func (s *Scheduler) Close() error {
 		}
 		delete(s.sessionBatches, k)
 	}
+	s.activeBatchCount.Store(0)
 	clear(s.batchLanes)
 	s.warmKeys = nil
 	s.mu.Unlock()

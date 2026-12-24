@@ -125,17 +125,12 @@ type ExternalSubtitleStore interface {
 	ReplaceSidecarSubtitles(ctx context.Context, assetID int64, mediaRevision int32, subtitleDigest string, subs []ExternalSubtitleRecord) (bool, error)
 }
 
-// EmbeddedSubtitleStore optionally updates extracted blob keys on embedded
-// text subtitle streams so players can serve them without burn-in.
+// EmbeddedSubtitleStore optionally updates extracted blob keys and converted
+// codecs (for example mov_text or subrip -> webvtt) on embedded subtitle streams
+// so players can serve them without burn-in. Implementations fence writes on
+// mediaRevision when mediaRevision > 0.
 type EmbeddedSubtitleStore interface {
-	SetEmbeddedSubtitleBlob(ctx context.Context, assetID int64, streamIndex int, blobKey string) error
-}
-
-// EmbeddedSubtitleCodecUpdater optionally persists both the extracted blob key
-// and updated codec on an embedded subtitle stream when conversion occurs
-// (for example mov_text or subrip -> webvtt).
-type EmbeddedSubtitleCodecUpdater interface {
-	SetEmbeddedSubtitleBlobAndCodec(ctx context.Context, assetID int64, streamIndex int, blobKey, codec string) error
+	SetEmbeddedSubtitleBlobAndCodec(ctx context.Context, assetID int64, mediaRevision int32, streamIndex int, blobKey, codec string) error
 }
 
 // MediaAttachmentStore optionally persists extracted embedded asset attachments

@@ -1,20 +1,47 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { IconName } from '../../components/Icons';
 import { CHROME_AUTO_HIDE_MS, HUD_FEEDBACK_MS, type HudFeedback } from './types.ts';
+
+export interface HudFeedbackStore {
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getSnapshot: () => HudFeedback | null;
+}
 
 export function usePlayerChrome(canAutoHide: boolean, allowManualHide = true) {
   const [chromeIdle, setChromeIdle] = useState(false);
   const [manualHidden, setManualHidden] = useState(false);
-  const [hudFeedback, setHudFeedback] = useState<HudFeedback | null>(null);
 
   const idleTimerRef = useRef<number | null>(null);
   const hudTimerRef = useRef<number | null>(null);
   const hudSeqRef = useRef<number>(0);
+  const hudFeedbackRef = useRef<HudFeedback | null>(null);
+  const hudListenersRef = useRef<Set<() => void>>(new Set());
   const canAutoHideRef = useRef(canAutoHide);
   canAutoHideRef.current = canAutoHide;
   const allowManualHideRef = useRef(allowManualHide);
   allowManualHideRef.current = allowManualHide;
   const isChromeHiddenRef = useRef(false);
+
+  const setHudFeedback = useCallback((next: HudFeedback | null) => {
+    if (hudFeedbackRef.current === next) return;
+    hudFeedbackRef.current = next;
+    for (const listener of hudListenersRef.current) {
+      listener();
+    }
+  }, []);
+
+  const hudFeedbackStore = useMemo<HudFeedbackStore>(
+    () => ({
+      subscribe: (listener) => {
+        hudListenersRef.current.add(listener);
+        return () => {
+          hudListenersRef.current.delete(listener);
+        };
+      },
+      getSnapshot: () => hudFeedbackRef.current,
+    }),
+    [],
+  );
 
   const flashHud = useCallback(
     (label: string, icon?: IconName, position: 'center' | 'left' | 'right' = 'center') => {
@@ -28,7 +55,7 @@ export function usePlayerChrome(canAutoHide: boolean, allowManualHide = true) {
         setHudFeedback(null);
       }, HUD_FEEDBACK_MS);
     },
-    [],
+    [setHudFeedback],
   );
 
   const wakeChrome = useCallback(() => {
@@ -125,7 +152,7 @@ export function usePlayerChrome(canAutoHide: boolean, allowManualHide = true) {
   isChromeHiddenRef.current = isChromeHidden;
 
   return {
-    hudFeedback,
+    hudFeedbackStore,
     flashHud,
     isChromeHidden,
     wakeChrome,

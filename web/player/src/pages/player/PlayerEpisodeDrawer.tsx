@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
 import { Icon } from '../../components/Icons';
-import { api, type ItemSummary } from '../../lib/api.ts';
+import { api, safeResolveMediaUrl, type ItemSummary } from '../../lib/api.ts';
 import { computeEpisodeProgressPct, groupEpisodesBySeason } from '../../lib/episodes.ts';
 import { formatEpisodeCode } from '../../lib/format.ts';
 import { shallowEqual, usePlayerSelector } from './playerContext.tsx';
@@ -29,10 +29,11 @@ function EpisodeArtwork({ episode }: { episode: ItemSummary }) {
   const artwork = [episode.backdrop_url, episode.poster_url].find(
     (url) => url && !failed.includes(url),
   );
-  return artwork ? (
+  const src = safeResolveMediaUrl(api, artwork);
+  return artwork && src ? (
     <img
       key={artwork}
-      src={api.resolveMediaUrl(artwork)}
+      src={src}
       alt=""
       decoding="async"
       loading="lazy"

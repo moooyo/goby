@@ -1023,11 +1023,84 @@ func (s *Scheduler) streamFromActive(
 	}
 }
 
+func (s *Scheduler) hasObsoleteSubLocked(sess *sessionState, targetKey streamIdentity, targetSeg int, targetIntentRev int64) bool {
+	if sess == nil || len(sess.subs) == 0 {
+		return false
+	}
+	for ref := range sess.subs {
+		if targetIntentRev > 0 && ref.intentRev > targetIntentRev {
+			continue
+		}
+		olderIntent := targetIntentRev > 0 && ref.intentRev < targetIntentRev
+		if !olderIntent && s.isSubCompatible(ref, targetKey, targetSeg) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (s *Scheduler) hasObsoleteSessionPrefetchLocked(sessionID int64, lane string, sKey streamIdentity, targetSeg int, intentRev int64) bool {
+	if sessionID <= 0 {
+		return false
+	}
+	for stream := range s.batchLanes[sessionLaneKey{sessionID: sessionID, lane: lane}] {
+		k := sessionStreamKey{sessionID: sessionID, streamKey: stream}
+		bt := s.sessionBatches[k]
+		if bt == nil {
+			return true
+		}
+		if intentRev > 0 && bt.intentRev > intentRev {
+			continue
+		}
+		olderIntent := intentRev > 0 && bt.intentRev < intentRev
+		if !olderIntent && k.streamKey == sKey && targetSeg >= bt.batchStart && targetSeg < bt.batchStart+2*bt.batchLen {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity) {
 	if req.SessionID <= 0 || req.SegmentIndex < 0 {
 		return
 	}
+	if req.IntentRevision == 0 && s.activeSessionCount.Load() == 0 && s.activeBatchCount.Load() == 0 {
+		return
+	}
 	lane := sessionLaneForTrack(req.Track)
+	lKey := sessionLaneKey{sessionID: req.SessionID, lane: lane}
+
+	// Read-only fast path avoids acquiring exclusive s.mu.Lock() on warm cache
+	// hits when no session state, intent revision, or prefetch requires mutation.
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return
+	}
+	if req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision) {
+		s.mu.RUnlock()
+		return
+	}
+	needWrite := req.IntentRevision > 0 && req.IntentRevision > s.intentStates[lKey].intentRev
+	if !needWrite {
+		if sess := s.sessions[lKey]; sess != nil {
+			if req.IntentRevision > sess.intentRev ||
+				(sess.stream != nil && (sess.stream.streamKey != sKey || !sess.stream.inBatchWindow(req.SegmentIndex))) ||
+				(sess.pendingProducer != nil && !pendingStartCovers(sess.pendingProducer.key, sess.pendingProducer.startSeg, sKey, req.SegmentIndex, s.cfg.MaxForwardSkipSegments)) ||
+				s.hasObsoleteSubLocked(sess, sKey, req.SegmentIndex, req.IntentRevision) {
+				needWrite = true
+			}
+		}
+	}
+	if !needWrite && s.hasObsoleteSessionPrefetchLocked(req.SessionID, lane, sKey, req.SegmentIndex, req.IntentRevision) {
+		needWrite = true
+	}
+	s.mu.RUnlock()
+	if !needWrite {
+		return
+	}
 
 	s.mu.Lock()
 	if s.closed {
@@ -1042,7 +1115,7 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 		s.recordLocalIntentLocked(req.SessionID, lane, req.IntentRevision)
 	}
 
-	sess := s.sessions[sessionLaneKey{sessionID: req.SessionID, lane: lane}]
+	sess := s.sessions[lKey]
 	retired := false
 	var cleanup slotCleanup
 
@@ -1248,6 +1321,7 @@ func (s *Scheduler) enterStreamWatch(sKey streamIdentity) {
 	s.mu.Lock()
 	e := s.getOrCreateStreamEntryLocked(sKey)
 	e.watchers++
+	s.streamWatchers.Add(1)
 	if e.notifyCh == nil {
 		e.notifyCh = make(chan struct{})
 	}
@@ -1259,6 +1333,7 @@ func (s *Scheduler) leaveStreamWatch(sKey streamIdentity) {
 	if e := s.streams[sKey]; e != nil {
 		if e.watchers > 0 {
 			e.watchers--
+			s.streamWatchers.Add(-1)
 		}
 		if e.watchers == 0 {
 			e.notifyCh = nil
@@ -1268,7 +1343,19 @@ func (s *Scheduler) leaveStreamWatch(sKey streamIdentity) {
 	s.mu.Unlock()
 }
 
+func (s *Scheduler) notifyStream(sKey streamIdentity) {
+	if s.streamWatchers.Load() == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.notifyStreamLocked(sKey)
+	s.mu.Unlock()
+}
+
 func (s *Scheduler) notifyStreamLocked(sKey streamIdentity) {
+	if s.streamWatchers.Load() == 0 {
+		return
+	}
 	e := s.streams[sKey]
 	if e == nil || e.notifyCh == nil {
 		return

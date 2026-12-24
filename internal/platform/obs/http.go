@@ -3,6 +3,7 @@ package obs
 import (
 	"bufio"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"io"
 	"log/slog"
@@ -18,14 +19,40 @@ import (
 	"github.com/moooyo/goby/internal/kernel/reqid"
 )
 
+const hexDigits = "0123456789abcdef"
+
+var (
+	reqIDPrefixHex [16]byte
+	reqIDCounter   atomic.Uint64
+)
+
+func init() {
+	var seed [8]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		binary.BigEndian.PutUint64(seed[:], uint64(time.Now().UTC().UnixNano()))
+	}
+	hex.Encode(reqIDPrefixHex[:], seed[:])
+}
+
+func generateRequestID() string {
+	seq := reqIDCounter.Add(1)
+	var buf [32]byte
+	copy(buf[:16], reqIDPrefixHex[:])
+	for i := 31; i >= 16; i-- {
+		buf[i] = hexDigits[seq&0x0f]
+		seq >>= 4
+	}
+	return string(buf[:])
+}
+
 // ExtractOrGenerateRequestID extracts a sanitized X-Request-Id or W3C traceparent
-// trace-id from r, generating a random 32-hex correlation ID if absent or invalid.
+// trace-id from r, generating a fast 32-hex correlation ID if absent or invalid.
 func ExtractOrGenerateRequestID(r *http.Request) string {
 	if r != nil {
 		if id := reqid.Sanitize(r.Header.Get(reqid.Header)); id != "" {
 			return id
 		}
-		if tp := strings.TrimSpace(r.Header.Get("traceparent")); tp != "" {
+		if tp := strings.TrimSpace(r.Header.Get("Traceparent")); tp != "" {
 			if traceID := ParseTraceparentID(tp); traceID != "" {
 				return traceID
 			}
@@ -34,11 +61,7 @@ func ExtractOrGenerateRequestID(r *http.Request) string {
 			}
 		}
 	}
-	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err == nil {
-		return hex.EncodeToString(buf[:])
-	}
-	return strconv.FormatInt(time.Now().UTC().UnixNano(), 16)
+	return generateRequestID()
 }
 
 // ParseTraceparentID extracts the 32-hex trace-id from a valid W3C traceparent
@@ -84,33 +107,95 @@ func isAllZeroHex(s string) bool {
 	return true
 }
 
+func equalASCIILower(s, lowerTarget string) bool {
+	if len(s) != len(lowerTarget) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerTarget[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func cutPrefixASCIILower(s, lowerPrefix string) (string, bool) {
+	if len(s) < len(lowerPrefix) || !equalASCIILower(s[:len(lowerPrefix)], lowerPrefix) {
+		return s, false
+	}
+	return s[len(lowerPrefix):], true
+}
+
+func hasPrefixASCIILower(s, lowerPrefix string) bool {
+	return len(s) >= len(lowerPrefix) && equalASCIILower(s[:len(lowerPrefix)], lowerPrefix)
+}
+
+func isSensitiveQueryKey(keyRaw string) bool {
+	key := keyRaw
+	if strings.IndexByte(keyRaw, '%') >= 0 || strings.IndexByte(keyRaw, '+') >= 0 {
+		if unescaped, err := url.QueryUnescape(keyRaw); err == nil {
+			key = unescaped
+		}
+	}
+	key = strings.TrimSpace(key)
+	switch len(key) {
+	case 5:
+		return equalASCIILower(key, "token")
+	case 6:
+		return equalASCIILower(key, "ticket") || equalASCIILower(key, "apikey")
+	case 7:
+		return equalASCIILower(key, "api_key")
+	case 8:
+		return equalASCIILower(key, "password")
+	case 12:
+		return equalASCIILower(key, "x-emby-token") || equalASCIILower(key, "x-plex-token") || equalASCIILower(key, "access_token")
+	case 20:
+		return equalASCIILower(key, "x-mediabrowser-token")
+	default:
+		return false
+	}
+}
+
 // RedactQuery masks credential-bearing query parameters so access logs never
 // leak signed tickets, API keys, or Emby/Plex tokens.
 func RedactQuery(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	parts := strings.Split(raw, "&")
-	changed := false
-	for i, part := range parts {
-		if part == "" {
+	var b strings.Builder
+	copied := 0
+	start := 0
+	for i := 0; i <= len(raw); i++ {
+		if i < len(raw) && raw[i] != '&' {
 			continue
 		}
-		keyRaw, _, _ := strings.Cut(part, "=")
-		key, err := url.QueryUnescape(keyRaw)
-		if err != nil {
-			key = keyRaw
+		part := raw[start:i]
+		if part != "" {
+			keyRaw := part
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				keyRaw = part[:eq]
+			}
+			if isSensitiveQueryKey(keyRaw) {
+				if b.Cap() == 0 {
+					b.Grow(len(raw) + 16)
+				}
+				b.WriteString(raw[copied:start])
+				b.WriteString(keyRaw)
+				b.WriteString("=[REDACTED]")
+				copied = i
+			}
 		}
-		switch strings.ToLower(strings.TrimSpace(key)) {
-		case "ticket", "api_key", "apikey", "x-plex-token", "x-emby-token", "x-mediabrowser-token", "token", "access_token", "password":
-			parts[i] = keyRaw + "=[REDACTED]"
-			changed = true
-		}
+		start = i + 1
 	}
-	if !changed {
+	if b.Len() == 0 {
 		return raw
 	}
-	return strings.Join(parts, "&")
+	b.WriteString(raw[copied:])
+	return b.String()
 }
 
 // MetricCount represents a single low-cardinality HTTP request counter sample.
@@ -293,37 +378,43 @@ func normalizeMetricStatus(status int) string {
 // that should be excluded from the API latency histogram
 // (goby_http_request_duration_seconds).
 func IsStreamingOrWebSocketPath(path string) bool {
-	lower := strings.ToLower(strings.TrimRight(path, "/"))
-	if lower == "" {
+	end := len(path)
+	for end > 0 && path[end-1] == '/' {
+		end--
+	}
+	p := path[:end]
+	if p == "" {
 		return false
 	}
-	switch lower {
-	case "/api/v1/events", "/embywebsocket", "/emby/embywebsocket", "/socket", "/emby/socket":
+	if equalASCIILower(p, "/api/v1/events") ||
+		equalASCIILower(p, "/embywebsocket") ||
+		equalASCIILower(p, "/emby/embywebsocket") ||
+		equalASCIILower(p, "/socket") ||
+		equalASCIILower(p, "/emby/socket") {
 		return true
 	}
 	// /media/v1/assets/{assetId}/{direct,stream,download}
-	if rest, ok := strings.CutPrefix(lower, "/media/v1/assets/"); ok {
+	if rest, ok := cutPrefixASCIILower(p, "/media/v1/assets/"); ok {
 		if _, after, found := strings.Cut(rest, "/"); found {
-			switch {
-			case after == "direct", strings.HasPrefix(after, "direct/"),
-				after == "stream", strings.HasPrefix(after, "stream/"),
-				after == "download", strings.HasPrefix(after, "download/"):
+			if equalASCIILower(after, "direct") || hasPrefixASCIILower(after, "direct/") ||
+				equalASCIILower(after, "stream") || hasPrefixASCIILower(after, "stream/") ||
+				equalASCIILower(after, "download") || hasPrefixASCIILower(after, "download/") {
 				return true
 			}
 		}
 	}
 	// /emby/videos/{id}/stream*, /videos/{id}/stream*, /emby/audio/{id}/stream*, /audio/{id}/stream*
-	embyPath := lower
-	if trimmed, ok := strings.CutPrefix(embyPath, "/emby"); ok {
+	embyPath := p
+	if trimmed, ok := cutPrefixASCIILower(embyPath, "/emby"); ok {
 		embyPath = trimmed
 	}
-	for _, prefix := range []string{"/videos/", "/audio/"} {
-		if rest, ok := strings.CutPrefix(embyPath, prefix); ok {
-			if _, after, found := strings.Cut(rest, "/"); found {
-				if strings.HasPrefix(after, "stream") {
-					return true
-				}
-			}
+	if rest, ok := cutPrefixASCIILower(embyPath, "/videos/"); ok {
+		if _, after, found := strings.Cut(rest, "/"); found && hasPrefixASCIILower(after, "stream") {
+			return true
+		}
+	} else if rest, ok := cutPrefixASCIILower(embyPath, "/audio/"); ok {
+		if _, after, found := strings.Cut(rest, "/"); found && hasPrefixASCIILower(after, "stream") {
+			return true
 		}
 	}
 	return false

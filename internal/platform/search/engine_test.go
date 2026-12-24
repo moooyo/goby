@@ -402,3 +402,241 @@ func TestClientConcurrentSearchAndMutationRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestTombstoneUpsertDeleteAndLibraryDeleteCompaction(t *testing.T) {
+	ctx := t.Context()
+	c := startTestClient(t)
+
+	const perLib = 400
+	docs := make([]Document, 0, perLib*2)
+	for i := range perLib {
+		d1 := makeTestDoc(int64(i+1), fmt.Sprintf("The Shared Alpha Film %d", i+1))
+		d1.LibraryID = 1
+		d1.OriginalTitle = fmt.Sprintf("Original Shared %d 进击的巨人", i+1)
+		d1.EntityNames = []string{"Shared Actor 宫崎骏"}
+		docs = append(docs, d1)
+
+		d2 := makeTestDoc(int64(perLib+i+1), fmt.Sprintf("The Shared Beta Show %d", i+1))
+		d2.LibraryID = 2
+		docs = append(docs, d2)
+	}
+	if err := c.InsertBatch(ctx, docs, true); err != nil {
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+
+	// 1. Small incremental upserts leave tombstones deferred without leaking old titles.
+	for i := int64(1); i <= 5; i++ {
+		upd := makeTestDoc(i, fmt.Sprintf("Replaced%d Unique Title", i))
+		upd.LibraryID = 1
+		if err := c.UpsertBatch(ctx, []Document{upd}, true); err != nil {
+			t.Fatalf("UpsertBatch(%d): %v", i, err)
+		}
+	}
+	st, _ := c.Stats(ctx)
+	if st.DocCount != uint64(perLib*2) {
+		t.Fatalf("DocCount after 5 replacements = %d, want %d", st.DocCount, perLib*2)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Replaced3")); !slices.Equal(ids, []int64{3}) {
+		t.Fatalf("Search new title = %v, want [3]", ids)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Alpha Film 3")); slices.Contains(ids, int64(3)) {
+		t.Fatalf("tombstoned title leaked into search results: %v", ids)
+	}
+
+	// 2. Bulk UpsertBatch (>= compactBatchTombstones) triggers single-pass compaction and recycles slots.
+	bulkUpd := make([]Document, 100)
+	for i := range bulkUpd {
+		d := makeTestDoc(int64(i+1), fmt.Sprintf("Gamma%d Compacted", i+1))
+		d.LibraryID = 1
+		bulkUpd[i] = d
+	}
+	if err := c.UpsertBatch(ctx, bulkUpd, true); err != nil {
+		t.Fatalf("bulk UpsertBatch: %v", err)
+	}
+	c.indexMu.RLock()
+	remainingTombstones := len(c.idx.tombstonedSlots)
+	c.indexMu.RUnlock()
+	if remainingTombstones != 0 {
+		t.Fatalf("expected 0 tombstones after bulk UpsertBatch compaction, got %d", remainingTombstones)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Gamma50")); !slices.Equal(ids, []int64{50}) {
+		t.Fatalf("Search after bulk compaction = %v, want [50]", ids)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Replaced3")); len(ids) != 0 {
+		t.Fatalf("prior replaced title survived compaction: %v", ids)
+	}
+
+	// 3. DeleteLibrary(1) compacts all library 1 docs out while preserving library 2.
+	if err := c.DeleteLibrary(ctx, 1, true); err != nil {
+		t.Fatalf("DeleteLibrary(1): %v", err)
+	}
+	st, _ = c.Stats(ctx)
+	if st.DocCount != uint64(perLib) {
+		t.Fatalf("DocCount after DeleteLibrary(1) = %d, want %d", st.DocCount, perLib)
+	}
+	c.indexMu.RLock()
+	remainingTombstones = len(c.idx.tombstonedSlots)
+	c.indexMu.RUnlock()
+	if remainingTombstones != 0 {
+		t.Fatalf("expected 0 tombstones after DeleteLibrary(1), got %d", remainingTombstones)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Alpha")); len(ids) != 0 {
+		t.Fatalf("deleted library 1 docs still matched: %v", ids)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("巨人")); len(ids) != 0 {
+		t.Fatalf("deleted library 1 CJK docs still matched: %v", ids)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Beta Show 1")); len(ids) == 0 || ids[0] != perLib+1 {
+		t.Fatalf("library 2 search after DeleteLibrary(1) = %v, want top hit %d", ids, perLib+1)
+	}
+
+	// 4. Deleting the last library resets posting maps completely in O(1).
+	if err := c.DeleteLibrary(ctx, 2, true); err != nil {
+		t.Fatalf("DeleteLibrary(2): %v", err)
+	}
+	st, _ = c.Stats(ctx)
+	if st.DocCount != 0 {
+		t.Fatalf("DocCount after deleting all libraries = %d, want 0", st.DocCount)
+	}
+	c.indexMu.RLock()
+	postingsLeft := len(c.idx.titlePostings) + len(c.idx.titlePrefixPostings) + len(c.idx.titleCJKPostings)
+	c.indexMu.RUnlock()
+	if postingsLeft != 0 {
+		t.Fatalf("expected 0 postings after deleting last library, got %d", postingsLeft)
+	}
+}
+
+func TestInsertBatchStreamsDirectlyIntoStagingIndex(t *testing.T) {
+	ctx := t.Context()
+	c := startTestClient(t)
+
+	// Stream multiple uncommitted InsertBatch pages into staging.
+	for page := range 4 {
+		batch := make([]Document, 25)
+		for i := range batch {
+			id := int64(page*25 + i + 1)
+			d := makeTestDoc(id, fmt.Sprintf("Staged%03d Movie", id))
+			if id > 75 {
+				d.LibraryID = 2
+			}
+			batch[i] = d
+		}
+		if err := c.InsertBatch(ctx, batch, false); err != nil {
+			t.Fatalf("InsertBatch page %d: %v", page, err)
+		}
+	}
+
+	// Documents must be streamed straight into c.staging with zero buffered c.pending slices.
+	c.writeMu.Lock()
+	pendingLen := len(c.pending)
+	hasStaging := c.staging != nil
+	stagedCount := 0
+	if c.staging != nil {
+		stagedCount = c.staging.docCount
+	}
+	c.writeMu.Unlock()
+	if pendingLen != 0 || !hasStaging || stagedCount != 100 {
+		t.Fatalf("staging state: pending=%d hasStaging=%v stagedCount=%d, want (0, true, 100)", pendingLen, hasStaging, stagedCount)
+	}
+	if st, _ := c.Stats(ctx); st.DocCount != 0 {
+		t.Fatalf("live DocCount before Commit = %d, want 0", st.DocCount)
+	}
+
+	// Interleave UpsertBatch, DeleteItems, and DeleteLibrary before Commit.
+	if err := c.UpsertBatch(ctx, []Document{makeTestDoc(1, "Overridden Staged Title")}, false); err != nil {
+		t.Fatalf("staged UpsertBatch: %v", err)
+	}
+	if err := c.DeleteItems(ctx, []int64{2}, false); err != nil {
+		t.Fatalf("staged DeleteItems: %v", err)
+	}
+	if err := c.DeleteLibrary(ctx, 2, false); err != nil {
+		t.Fatalf("staged DeleteLibrary: %v", err)
+	}
+	if err := c.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	c.writeMu.Lock()
+	hasStagingAfter := c.staging != nil
+	c.writeMu.Unlock()
+	if hasStagingAfter {
+		t.Fatal("expected c.staging to be cleared after Commit")
+	}
+
+	st, _ := c.Stats(ctx)
+	if st.DocCount != 74 {
+		t.Fatalf("DocCount after staged Commit = %d, want 74", st.DocCount)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Overridden Staged")); !slices.Equal(ids, []int64{1}) {
+		t.Fatalf("Search overridden staged doc = %v, want [1]", ids)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Staged002")); len(ids) != 0 {
+		t.Fatalf("deleted staged doc 2 still matched: %v", ids)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Staged080")); len(ids) != 0 {
+		t.Fatalf("deleted staged library 2 doc 80 still matched: %v", ids)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Staged050")); !slices.Equal(ids, []int64{50}) {
+		t.Fatalf("surviving staged doc 50 = %v, want [50]", ids)
+	}
+}
+
+func BenchmarkDeleteLibraryAndCompaction(b *testing.B) {
+	ctx := b.Context()
+	const docsPerLib = 2500
+	seed := make([]Document, 0, docsPerLib*2)
+	for i := range docsPerLib {
+		d1 := makeTestDoc(int64(i+1), fmt.Sprintf("The Shared Chronicle Episode %d", i+1))
+		d1.LibraryID = 1
+		seed = append(seed, d1)
+		d2 := makeTestDoc(int64(docsPerLib+i+1), fmt.Sprintf("The Shared Anthology Chapter %d", i+1))
+		d2.LibraryID = 2
+		seed = append(seed, d2)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		c := NewClient(Config{})
+		_ = c.Start(ctx)
+		_ = c.InsertBatch(ctx, seed, true)
+		b.StartTimer()
+		if err := c.DeleteLibrary(ctx, 1, true); err != nil {
+			b.Fatalf("DeleteLibrary: %v", err)
+		}
+		b.StopTimer()
+		_ = c.Close(ctx)
+	}
+}
+
+func BenchmarkStreamingColdRebuild(b *testing.B) {
+	ctx := b.Context()
+	const (
+		pages    = 5
+		pageSize = 1000
+	)
+	batches := make([][]Document, pages)
+	for p := range pages {
+		batches[p] = make([]Document, pageSize)
+		for i := range pageSize {
+			id := int64(p*pageSize + i + 1)
+			batches[p][i] = makeTestDoc(id, fmt.Sprintf("The Galactic Odyssey Episode %d 星际穿越", id))
+		}
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		c := NewClient(Config{})
+		_ = c.Start(ctx)
+		for _, batch := range batches {
+			if err := c.InsertBatch(ctx, batch, false); err != nil {
+				b.Fatalf("InsertBatch: %v", err)
+			}
+		}
+		if err := c.Commit(ctx); err != nil {
+			b.Fatalf("Commit: %v", err)
+		}
+		_ = c.Close(ctx)
+	}
+}

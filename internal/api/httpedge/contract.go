@@ -183,12 +183,22 @@ func (r *Registry) Handle(meta OpMeta, h http.HandlerFunc) {
 // HandleAuthed registers an authenticated HTTP operation and mounts h wrapped
 // automatically with the middleware dictated by meta.Auth.
 func (r *Registry) HandleAuthed(meta OpMeta, h AuthedHandler) {
+	if h == nil {
+		r.handleAuthedWithMeta(meta, nil)
+		return
+	}
+	r.handleAuthedWithMeta(meta, func(w http.ResponseWriter, req *http.Request, principal identity.Principal, _ bool) {
+		h(w, req, principal)
+	})
+}
+
+func (r *Registry) handleAuthedWithMeta(meta OpMeta, h authedHandlerWithMeta) {
 	meta.Method = strings.ToUpper(strings.TrimSpace(meta.Method))
 	if meta.SuccessStatus == 0 {
 		meta.SuccessStatus = http.StatusOK
 	}
 	if h != nil {
-		r.mux.HandleFunc(meta.Method+" "+meta.Path, r.auth.Wrap(meta.Auth, meta.AuthQueryParam, h))
+		r.mux.HandleFunc(meta.Method+" "+meta.Path, r.auth.wrapWithMeta(meta.Auth, meta.AuthQueryParam, h))
 	}
 	r.ops = append(r.ops, meta)
 }
@@ -220,15 +230,11 @@ func prepareTypedMeta[Req, Resp any](meta OpMeta) (OpMeta, reflect.Type) {
 	return meta, reqType
 }
 
-func decodeOpJSONBody(w http.ResponseWriter, r *http.Request, dst any, meta OpMeta) error {
-	if _, fromCookie := resolveSessionToken(r, meta.AuthQueryParam); fromCookie && !meta.RequestBodyOptional && strings.TrimSpace(r.Header.Get("Content-Type")) == "" {
+func decodeOpJSONBody(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64, optional, fromCookie bool) error {
+	if fromCookie && !optional && strings.TrimSpace(r.Header.Get("Content-Type")) == "" {
 		return httputil.ErrUnsupportedMediaType
 	}
-	maxBytes := meta.MaxBodyBytes
-	if maxBytes <= 0 {
-		maxBytes = MaxJSONBodyBytes
-	}
-	return httputil.DecodeJSONBody(w, r, dst, maxBytes, meta.RequestBodyOptional)
+	return httputil.DecodeJSONBody(w, r, dst, maxBytes, optional)
 }
 
 func handleTyped[Req, Resp any](
@@ -238,22 +244,30 @@ func handleTyped[Req, Resp any](
 	fn func(w http.ResponseWriter, r *http.Request, principal identity.Principal, req Req, audit *AuditScope) (Resp, error),
 ) {
 	meta, reqType := prepareTypedMeta[Req, Resp](meta)
+	hasReqBody := reqType.Kind() == reflect.Struct && reqType.NumField() > 0
+	maxBytes := meta.MaxBodyBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxJSONBodyBytes
+	}
+	optionalBody := meta.RequestBodyOptional
+	decodeErrMsg := meta.DecodeErrorMessage
+	successStatus := meta.SuccessStatus
 	action := meta.AuditAction
-	reg.HandleAuthed(meta, func(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	reg.handleAuthedWithMeta(meta, func(w http.ResponseWriter, r *http.Request, principal identity.Principal, fromCookie bool) {
 		emitAudit := func(target string, status int) {
 			if audited && reg.auditor != nil && action != "" && status > 0 {
 				reg.auditor(w, r, principal, action, target, status)
 			}
 		}
 		var req Req
-		if reqType.Kind() == reflect.Struct && reqType.NumField() > 0 {
-			if err := decodeOpJSONBody(w, r, &req, meta); err != nil {
+		if hasReqBody {
+			if err := decodeOpJSONBody(w, r, &req, maxBytes, optionalBody, fromCookie); err != nil {
 				var status int
 				if errors.Is(err, httputil.ErrUnsupportedMediaType) {
 					WriteError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
 					status = http.StatusUnsupportedMediaType
 				} else {
-					status = writeDecodedError(w, err, meta.DecodeErrorMessage)
+					status = writeDecodedError(w, err, decodeErrMsg)
 				}
 				emitAudit("", status)
 				return
@@ -266,12 +280,12 @@ func handleTyped[Req, Resp any](
 			emitAudit(scope.Target, status)
 			return
 		}
-		if meta.SuccessStatus == http.StatusNoContent {
+		if successStatus == http.StatusNoContent {
 			w.WriteHeader(http.StatusNoContent)
 		} else {
-			WriteJSON(w, meta.SuccessStatus, resp)
+			WriteJSON(w, successStatus, resp)
 		}
-		emitAudit(scope.Target, meta.SuccessStatus)
+		emitAudit(scope.Target, successStatus)
 	})
 }
 

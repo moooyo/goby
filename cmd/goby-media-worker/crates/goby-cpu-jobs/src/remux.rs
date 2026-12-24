@@ -1,11 +1,10 @@
 //! Canonical Rust Tier-1 CMAF remux, GBRA raw-audio, container index builder,
 //! and embedded subtitle/PGS window extraction jobs for `goby-cpu-worker`.
 
-use std::ffi::{c_char, c_int, CStr};
+use std::ffi::c_int;
 use std::fs::File;
 use std::io::{self, IoSlice, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
-use std::ptr;
 use std::sync::Arc;
 
 use serde_json::value::RawValue;
@@ -19,7 +18,7 @@ pub use goby_helper_wire::{
 };
 use goby_libav::{
     av_err_eof, av_err_string, av_nopts, ffi, pack_content_light_level_box,
-    pack_mastering_display_box, rational, to_cstring, AvFormatInput, AvPacket, OpenInput,
+    pack_mastering_display_box, rational, AvFormatInput, AvPacket, OpenInput,
 };
 use goby_mediaframe::{
     build_init_segment_with_fallback, Codec, SampleInput, StandaloneSegmentWriter, TrackConfig,
@@ -39,6 +38,7 @@ use crate::probe::{
     is_attached_pic_disposition, normalize_codec_name, normalize_container,
     parse_av_dovi_conf_record,
 };
+use crate::{cstr_to_string, dict_get_string};
 pub use crate::sub_format::append_pgs_sup_segments;
 use crate::sub_format::{
     ass_packet_to_plain_text, format_ass_dialogue_line, format_srt_timestamp, format_vtt_timestamp,
@@ -229,27 +229,6 @@ fn map_write_err(sink: &OutputSink<'_>, err: io::Error, op: &str) -> JobResult {
 // ---------------------------------------------------------------------------
 // Shared libav / metadata helpers
 // ---------------------------------------------------------------------------
-
-unsafe fn cstr_to_string(ptr: *const c_char) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    CStr::from_ptr(ptr).to_string_lossy().into_owned()
-}
-
-unsafe fn dict_get_string(dict: *const ffi::AVDictionary, key: &str) -> String {
-    if dict.is_null() {
-        return String::new();
-    }
-    let Some(ckey) = to_cstring(key) else {
-        return String::new();
-    };
-    let entry = ffi::av_dict_get(dict, ckey.as_ptr(), ptr::null(), 0);
-    if entry.is_null() || (*entry).value.is_null() {
-        return String::new();
-    }
-    cstr_to_string((*entry).value).trim().to_string()
-}
 
 unsafe fn extradata_slice(par: *const ffi::AVCodecParameters) -> &'static [u8] {
     if par.is_null() || (*par).extradata.is_null() || (*par).extradata_size <= 0 {

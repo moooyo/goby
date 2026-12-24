@@ -436,6 +436,7 @@ func TestLoadConfigMediaWorkerBin(t *testing.T) {
 	}
 
 	// Explicit helper path must not be clobbered by ambient worker env vars.
+	t.Setenv("GOBY_MEDIA_WORKER_BIN", "")
 	t.Setenv("GOBY_VIDEO_WORKER_BIN", "/env/goby-video-worker")
 	t.Setenv("GOBY_CPU_WORKER_BIN", "/env/goby-cpu-worker")
 	customBin := filepath.Join(t.TempDir(), "mock-helper")

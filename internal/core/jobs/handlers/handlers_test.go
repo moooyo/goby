@@ -775,3 +775,51 @@ func TestRunAssetLocalIngestTerminalProbeFailureInvalidatesCatalogDetail(t *test
 		t.Fatalf("detailCache still served stale pending after terminal probe failure: %+v err=%v", reloaded, err)
 	}
 }
+
+type countingRefreshCatalogRepo struct {
+	catalog.UnimplementedRepository
+	listLibCalls atomic.Int32
+}
+
+func (r *countingRefreshCatalogRepo) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
+	r.listLibCalls.Add(1)
+	return []catalog.LibraryView{{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie}}, nil
+}
+
+func TestApplyLibraryScanCatalogRefreshAvoidsDuplicateRefreshWithNotifier(t *testing.T) {
+	ctx := context.Background()
+	noopNotifier := catalog.CatalogNotifierFunc(func(context.Context, catalog.CatalogDelta) {})
+
+	// 1. With Notifier wired, large scans and missing-asset sweeps are already
+	//    refreshed by CatalogProjector, so KindLibraryScan must not call RefreshLibrary again.
+	repoWithNotifier := &countingRefreshCatalogRepo{}
+	svcWithNotifier := catalog.NewService(repoWithNotifier)
+	depsWithNotifier := Deps{Catalog: svcWithNotifier, Notifier: noopNotifier}
+
+	applyLibraryScanCatalogRefresh(ctx, depsWithNotifier, 1, false, ingest.ScanStats{Upserted: 50})
+	applyLibraryScanCatalogRefresh(ctx, depsWithNotifier, 1, false, ingest.ScanStats{MarkedMissing: 3})
+	applyLibraryScanCatalogRefresh(ctx, depsWithNotifier, 1, true, ingest.ScanStats{Upserted: 50})
+	applyLibraryScanCatalogRefresh(ctx, depsWithNotifier, 1, false, ingest.ScanStats{Upserted: 2, ItemIDs: []int64{10, 11}})
+	if got := repoWithNotifier.listLibCalls.Load(); got != 0 {
+		t.Fatalf("with Notifier: unexpected duplicate RefreshLibrary calls = %d, want 0", got)
+	}
+
+	// Explicit Force scan with no scanner delta or only an item-scoped delta still refreshes once.
+	applyLibraryScanCatalogRefresh(ctx, depsWithNotifier, 1, true, ingest.ScanStats{})
+	applyLibraryScanCatalogRefresh(ctx, depsWithNotifier, 1, true, ingest.ScanStats{Upserted: 1, ItemIDs: []int64{10}})
+	if got := repoWithNotifier.listLibCalls.Load(); got != 2 {
+		t.Fatalf("with Notifier + Force fallback: RefreshLibrary calls = %d, want 2", got)
+	}
+
+	// 2. Without Notifier, KindLibraryScan handles RefreshLibrary / RefreshItems itself.
+	repoNoNotifier := &countingRefreshCatalogRepo{}
+	svcNoNotifier := catalog.NewService(repoNoNotifier)
+	depsNoNotifier := Deps{Catalog: svcNoNotifier}
+
+	applyLibraryScanCatalogRefresh(ctx, depsNoNotifier, 1, false, ingest.ScanStats{Upserted: 50})
+	applyLibraryScanCatalogRefresh(ctx, depsNoNotifier, 1, false, ingest.ScanStats{MarkedMissing: 1})
+	applyLibraryScanCatalogRefresh(ctx, depsNoNotifier, 1, false, ingest.ScanStats{Upserted: 2, ItemIDs: []int64{10, 11}})
+	if got := repoNoNotifier.listLibCalls.Load(); got != 2 {
+		t.Fatalf("without Notifier: RefreshLibrary calls = %d, want 2 (large + missing, not small delta)", got)
+	}
+}

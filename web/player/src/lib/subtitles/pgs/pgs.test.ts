@@ -1555,3 +1555,109 @@ test('PgsTrackSource tombstones 404 windows, applies exponential backoff on 500 
   }
 });
 
+test('PgsTrackSource guards ensureWindowsForTime with lastCheckedWinIdx for zero-alloc steady-state frames', async () => {
+  const origFetch = globalThis.fetch;
+  const pts0 = 1 * PGS_CLOCK_HZ;
+  const win0Buf = concatBytes(
+    buildSegment(
+      PGS_SEG_PCS,
+      pts0,
+      buildPcsPayload({
+        videoWidth: 1920,
+        videoHeight: 1080,
+        compositionState: 0x80,
+        paletteId: 0,
+        objects: [{ objectId: 1, windowId: 0, x: 100, y: 900 }],
+      }),
+    ),
+    buildSegment(PGS_SEG_PDS, pts0, buildPdsPayload(0, 0, [[1, 235, 128, 128, 255]])),
+    buildSegment(
+      PGS_SEG_ODS,
+      pts0,
+      buildOdsFirstPayload({
+        objectId: 1,
+        seqFlag: 0xc0,
+        totalRleLen: 3,
+        width: 1,
+        height: 1,
+        rleChunk: new Uint8Array([1, 0, 0]),
+      }),
+    ),
+    buildSegment(PGS_SEG_END, pts0, new Uint8Array(0)),
+  );
+
+  let nowCalls = 0;
+  let fetchCount = 0;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    fetchCount += 1;
+    if (url.includes('manifest.json')) {
+      return new Response(
+        JSON.stringify({
+          version: 1,
+          window_ms: 60_000,
+          duration_ms: 180_000,
+          total_bytes: win0Buf.byteLength,
+          windows: [
+            { index: 0, start_ms: 0, end_ms: 60_000, byte_offset: 0, byte_length: win0Buf.byteLength, cue_count: 1 },
+            { index: 1, start_ms: 60_000, end_ms: 120_000, byte_offset: 0, byte_length: win0Buf.byteLength, cue_count: 1 },
+            { index: 2, start_ms: 120_000, end_ms: 180_000, byte_offset: 0, byte_length: win0Buf.byteLength, cue_count: 1 },
+          ],
+          window_url_template: '/media/v1/pgs/{window}.sup?ticket=t1',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(win0Buf.slice(), { status: 200 });
+  }) as typeof fetch;
+
+  const client = new BitmapDecodeWorkerClient();
+  const source = new PgsTrackSource({
+    url: '/media/v1/pgs/full.sup',
+    manifestUrl: '/media/v1/pgs/manifest.json',
+    workerClient: client,
+    now: () => {
+      nowCalls += 1;
+      return 1000;
+    },
+  });
+
+  try {
+    const ac = new AbortController();
+    await source.load({
+      signal: ac.signal,
+      getInitialTimeSec: () => 2,
+      requestRepaint: () => {},
+      evictTexture: () => {},
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const nowCallsAfterLoad = nowCalls;
+    const fetchesAfterLoad = fetchCount;
+
+    // 120 steady-state frames inside window 0 must bypass ensureWindowsForTime completely.
+    for (let i = 0; i < 120; i += 1) {
+      const res = source.resolveCue(2 + i * 0.016, 1920, 1080);
+      assert.equal(res.key, 'w0:0');
+    }
+    assert.equal(nowCalls, nowCallsAfterLoad, 'steady-state frames must not re-run ensureWindowsForTime');
+    assert.equal(fetchCount, fetchesAfterLoad);
+
+    // Crossing into window 1 triggers window check and prefetches window 2.
+    source.resolveCue(62, 1920, 1080);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(nowCalls > nowCallsAfterLoad, 'window transition must invoke ensureWindowsForTime');
+    assert.equal(fetchCount, fetchesAfterLoad + 1, 'crossing into window 1 prefetches window 2');
+
+    // Explicit resetWindowCheck forces a check on the next frame even in the same window.
+    const nowBeforeReset = nowCalls;
+    source.resetWindowCheck();
+    source.resolveCue(63, 1920, 1080);
+    assert.ok(nowCalls > nowBeforeReset);
+  } finally {
+    source.dispose();
+    client.dispose();
+    globalThis.fetch = origFetch;
+  }
+});
+

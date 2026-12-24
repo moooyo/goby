@@ -65,7 +65,6 @@ type Config struct {
 	SegCacheSpillDir    string
 	OriginInFlightMB    int32
 	OriginRequests      int
-	RemuxInFlightMB     int32
 	MaxDownloadsPerUser int
 	MaxBandwidthMBps    int
 	RetentionDays       int
@@ -251,7 +250,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SegCacheSpillDir:    p.str("GOBY_SEGCACHE_SPILL_DIR", ""),
 		OriginInFlightMB:    p.posInt32("GOBY_ORIGIN_INFLIGHT_MB", 0),
 		OriginRequests:      p.posInt("GOBY_ORIGIN_REQUESTS", 0),
-		RemuxInFlightMB:     p.posInt32("GOBY_REMUX_INFLIGHT_MB", 0),
 		MaxDownloadsPerUser: p.intRange("GOBY_MAX_DOWNLOADS_PER_USER", 4, 1, 32),
 		MaxBandwidthMBps:    p.intRange("GOBY_MAX_BANDWIDTH_MBPS_PER_USER", 0, 0, 10000),
 		RetentionDays:       p.intRange("GOBY_RETENTION_DAYS", 90, 1, 3650),

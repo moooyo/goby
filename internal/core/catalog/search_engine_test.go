@@ -128,6 +128,7 @@ type syncTestStore struct {
 	updatedAt  map[int64]time.Time
 	deletedAt  map[int64]time.Time
 	activeLibs []int64
+	pageLibIDs []int64
 	sweepSince []time.Time
 	sweepErr   error
 }
@@ -190,11 +191,20 @@ func (s *syncTestStore) FetchSearchDocsByItemIDs(_ context.Context, itemIDs []in
 func (s *syncTestStore) FetchSearchDocsPage(_ context.Context, libraryID int64, afterItemID int64, limit int) ([]search.Document, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pageLibIDs = append(s.pageLibIDs, libraryID)
 	var ids []int64
 	for id, doc := range s.docsByID {
-		if doc.LibraryID == libraryID && id > afterItemID {
-			ids = append(ids, id)
+		if id <= afterItemID {
+			continue
 		}
+		if libraryID <= 0 {
+			if len(s.activeLibs) > 0 && !slices.Contains(s.activeLibs, doc.LibraryID) {
+				continue
+			}
+		} else if doc.LibraryID != libraryID {
+			continue
+		}
+		ids = append(ids, id)
 	}
 	slices.Sort(ids)
 	if len(ids) > limit {
@@ -868,5 +878,40 @@ func TestSearchDocsQueriesUseBatchedEntitiesCTEWithoutLateral(t *testing.T) {
 		if !strings.Contains(upper, "ENTS AS (") || !strings.Contains(upper, "WHERE IE.ITEM_ID IN (SELECT ID FROM PAGE)") || !strings.Contains(upper, "GROUP BY IE.ITEM_ID") {
 			t.Fatalf("%s query missing batched page-scoped ents CTE:\n%s", name, sqlText)
 		}
+	}
+}
+
+func TestSearchSyncerFullRebuildStreamsAllLibrariesViaPrimaryKeyIndex(t *testing.T) {
+	ctx := context.Background()
+	store := &syncTestStore{
+		pgNow:      time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC),
+		activeLibs: []int64{1, 2},
+		docsByID: map[int64]search.Document{
+			10: {ItemID: 10, LibraryID: 1, Kind: "movie", Title: "Lib1 Alpha"},
+			20: {ItemID: 20, LibraryID: 2, Kind: "movie", Title: "Lib2 Beta"},
+			30: {ItemID: 30, LibraryID: 3, Kind: "movie", Title: "Deleted Lib3"},
+			40: {ItemID: 40, LibraryID: 1, Kind: "series", Title: "Lib1 Gamma"},
+		},
+	}
+	eng := &syncTestEngine{}
+	sy := NewSearchSyncer(store, eng, SearchSyncerConfig{BatchSize: 2})
+	if err := sy.FullRebuild(ctx); err != nil {
+		t.Fatalf("FullRebuild: %v", err)
+	}
+	// Every FetchSearchDocsPage call must use libraryID=0 (searchDocsPageAllSQL over catalog_items_pkey).
+	store.mu.Lock()
+	pageLibs := slices.Clone(store.pageLibIDs)
+	store.mu.Unlock()
+	if len(pageLibs) == 0 {
+		t.Fatal("expected at least one FetchSearchDocsPage call")
+	}
+	for _, libID := range pageLibs {
+		if libID != 0 {
+			t.Fatalf("FullRebuild called FetchSearchDocsPage with libraryID=%d, want 0 (indexed all-libraries scan): %v", libID, pageLibs)
+		}
+	}
+	slices.Sort(eng.upsertedIDs)
+	if !slices.Equal(eng.upsertedIDs, []int64{10, 20, 40}) {
+		t.Fatalf("FullRebuild indexed IDs = %v, want [10 20 40]", eng.upsertedIDs)
 	}
 }

@@ -12,6 +12,7 @@ import type {
 } from '../api/adminClient';
 import { AdminIcon } from '../components/AdminIcons';
 import { useToast } from '../components/ToastStack';
+import '../styles/users.css';
 import { buildUserPolicyUpdateRequest } from '../lib/adminHelpers';
 import {
   BatchDisableProgressModal,

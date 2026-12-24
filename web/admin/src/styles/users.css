@@ -934,6 +934,11 @@
     margin-left: 0;
   }
 
+  .users-page-size .compact-select,
+  .users-seg button {
+    min-height: 36px;
+  }
+
   .users-table-wrap {
     padding: 10px 12px;
     overflow-x: visible;

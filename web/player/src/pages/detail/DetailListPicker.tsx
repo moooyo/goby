@@ -4,6 +4,7 @@ import { useQueryCache } from '@goby/shared/queryCache';
 import { Icon } from '../../components/Icons';
 import { api, type Collection, type CollectionDetail } from '../../lib/api.ts';
 import { formatCollectionKind, runWithConcurrency } from '../../lib/collections.ts';
+import './list-picker-panel.css';
 
 const MEMBERSHIP_CONCURRENCY = 4;
 const COLLECTION_STALE_MS = 30_000;

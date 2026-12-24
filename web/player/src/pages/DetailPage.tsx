@@ -3,7 +3,15 @@ import type { DetailPlaybackSelection } from '../lib/detailPlaybackSelection.ts'
 import { readArtworkAccent } from '../lib/artworkAccent.ts';
 import { stageDeckCanScroll, useStageDeckGestures, type DeckDirection } from '../lib/stageDeckGestures.ts';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
-import { api, type EntityCredit, type ItemDetail, type ItemSummary, type MediaAsset, type MediaVersion } from '../lib/api.ts';
+import {
+  api,
+  safeResolveMediaUrl,
+  type EntityCredit,
+  type ItemDetail,
+  type ItemSummary,
+  type MediaAsset,
+  type MediaVersion,
+} from '../lib/api.ts';
 import { Icon } from '../components/Icons';
 import { StageMediaPreview } from '../components/StageMediaPreview';
 import { DetailAdminToolsSection } from './detail/DetailAdminToolsSection.tsx';
@@ -524,40 +532,81 @@ function DetailDesktopStage({
     }
   }
 
+  const proximityRafRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<{
+    root: HTMLDivElement;
+    clientX: number;
+    clientY: number;
+    target: Element | null;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (proximityRafRef.current !== null) {
+        cancelAnimationFrame(proximityRafRef.current);
+        proximityRafRef.current = null;
+      }
+      pendingPointerRef.current = null;
+    };
+  }, []);
+
   function onStagePointerMove(event: PointerEvent<HTMLDivElement>) {
     if (event.pointerType === 'touch') return;
     if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
-    const root = event.currentTarget;
-    const play = root.querySelector<HTMLElement>('.central-play');
-    if (!play) return;
-    const target = event.target instanceof Element ? event.target : null;
-    if (target?.closest('.detail-episode-strip,.detail-playback-menu,.detail-page-rail,.detail-setting.is-open,.list-picker-panel') || root.querySelector('.detail-setting.is-open, .list-picker-panel')) {
-      resetPlayProximity(root);
-      return;
-    }
-    const disc = play.querySelector<HTMLElement>('.play-disc');
-    if (!disc) return;
-    const discRect = disc.getBoundingClientRect();
-    const radius = discRect.width / 2;
-    const dx = event.clientX - (discRect.left + radius);
-    const dy = event.clientY - (discRect.top + discRect.height / 2);
-    const playRect = play.getBoundingClientRect();
-    const out = (v: number, a: number, c: number) => (v < a ? a - v : v > c ? v - c : 0);
-    const dBox = Math.hypot(out(event.clientX, playRect.left, playRect.right), out(event.clientY, playRect.top, playRect.bottom));
-    const shown = play.getAttribute('data-labels-interactive') === 'true';
-    const dist = Math.min(Math.max(0, Math.hypot(dx, dy) - radius), shown ? dBox : Infinity);
-    const prox = Math.max(0, 1 - dist / PLAY_PROXIMITY_RADIUS);
-    const smooth = prox * prox * (3 - 2 * prox);
-    const label = Math.min(1, Math.max(0, (prox - 0.55) / 0.4));
-    play.style.setProperty('--play-opacity', String(smooth));
-    play.style.setProperty('--play-scale', String(0.9 + 0.1 * smooth));
-    play.style.setProperty('--play-disc-opacity', String(0.06 + 0.16 * smooth));
-    play.style.setProperty('--play-label-opacity', String(label));
-    play.style.setProperty('--play-label-shift', `${(1 - label) * 6}px`);
-    play.setAttribute('data-labels-interactive', String(label > 0.6));
+    pendingPointerRef.current = {
+      root: event.currentTarget,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      target: event.target instanceof Element ? event.target : null,
+    };
+    if (proximityRafRef.current !== null) return;
+    proximityRafRef.current = requestAnimationFrame(() => {
+      proximityRafRef.current = null;
+      const sample = pendingPointerRef.current;
+      pendingPointerRef.current = null;
+      if (!sample) return;
+      const { root, clientX, clientY, target } = sample;
+      const play = root.querySelector<HTMLElement>('.central-play');
+      if (!play) return;
+      if (
+        target?.closest('.detail-episode-strip,.detail-playback-menu,.detail-page-rail,.detail-setting.is-open,.list-picker-panel') ||
+        root.querySelector('.detail-setting.is-open, .list-picker-panel')
+      ) {
+        resetPlayProximity(root);
+        return;
+      }
+      const disc = play.querySelector<HTMLElement>('.play-disc');
+      if (!disc) return;
+      const discRect = disc.getBoundingClientRect();
+      const playRect = play.getBoundingClientRect();
+      const radius = discRect.width / 2;
+      const dx = clientX - (discRect.left + radius);
+      const dy = clientY - (discRect.top + discRect.height / 2);
+      const out = (v: number, a: number, c: number) => (v < a ? a - v : v > c ? v - c : 0);
+      const dBox = Math.hypot(
+        out(clientX, playRect.left, playRect.right),
+        out(clientY, playRect.top, playRect.bottom),
+      );
+      const shown = play.getAttribute('data-labels-interactive') === 'true';
+      const dist = Math.min(Math.max(0, Math.hypot(dx, dy) - radius), shown ? dBox : Infinity);
+      const prox = Math.max(0, 1 - dist / PLAY_PROXIMITY_RADIUS);
+      const smooth = prox * prox * (3 - 2 * prox);
+      const label = Math.min(1, Math.max(0, (prox - 0.55) / 0.4));
+      play.style.setProperty('--play-opacity', String(smooth));
+      play.style.setProperty('--play-scale', String(0.9 + 0.1 * smooth));
+      play.style.setProperty('--play-disc-opacity', String(0.06 + 0.16 * smooth));
+      play.style.setProperty('--play-label-opacity', String(label));
+      play.style.setProperty('--play-label-shift', `${(1 - label) * 6}px`);
+      play.setAttribute('data-labels-interactive', String(label > 0.6));
+    });
   }
 
   function onStagePointerLeave(event: PointerEvent<HTMLDivElement>) {
+    if (proximityRafRef.current !== null) {
+      cancelAnimationFrame(proximityRafRef.current);
+      proximityRafRef.current = null;
+    }
+    pendingPointerRef.current = null;
     resetPlayProximity(event.currentTarget);
   }
 
@@ -574,6 +623,7 @@ function DetailDesktopStage({
     { url: posterArtwork, isPoster: true },
   ].find((candidate) => candidate.url && !failedArtwork.has(candidate.url));
   const artworkUrl = artwork?.url;
+  const resolvedArtworkSrc = safeResolveMediaUrl(api, artworkUrl);
   const detailAccent = artworkUrl && accent?.url === artworkUrl ? accent.color : undefined;
   const stageStyle: CSSProperties | undefined = detailAccent
     ? ({
@@ -601,11 +651,11 @@ function DetailDesktopStage({
       onPointerLeave={onStagePointerLeave}
     >
       <div className="detail-stage-backdrop-wrap" aria-hidden="true">
-        {artworkUrl && (
+        {artworkUrl && resolvedArtworkSrc && (
           <img
             key={artworkUrl}
             className={`detail-stage-art${artwork?.isPoster ? ' is-poster' : ''}${isSecondaryPanel ? ' is-blurred' : ''}`}
-            src={api.resolveMediaUrl(artworkUrl)}
+            src={resolvedArtworkSrc}
             alt=""
             onLoad={(event) => {
               const color = readArtworkAccent(event.currentTarget);

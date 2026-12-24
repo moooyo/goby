@@ -578,7 +578,9 @@ func (p *Pool) pushIdleLocked(h *warmHelper) {
 
 // popIdleLocked selects an available helper under p.idleMu for (lease, streamKey):
 //   - Stateful jobs prefer exact streamKey affinity, then cold helper, then LRU.
-//   - Stateless jobs prefer the helper with lowest statelessInFlight to spread CPU load.
+//   - Stateless jobs apply bounded-load consistent hashing (preferring the
+//     streamKey-hashed worker only while its load stays within minLoad+1) so
+//     concurrent bursts on a hot asset spread smoothly across sibling workers.
 func (p *Pool) popIdleLocked(lease slotLease, streamKey string) (*warmHelper, bool) {
 	if len(p.idleList) == 0 {
 		return nil, false
@@ -632,12 +634,10 @@ func (p *Pool) popIdleLocked(lease slotLease, streamKey string) (*warmHelper, bo
 			}
 		}
 	} else {
+		var preferred *warmHelper
 		if streamKey != "" && len(p.liveHelpers) > 0 {
 			keyHash := fnv32aString(streamKey)
-			var (
-				preferred *warmHelper
-				bestScore uint32
-			)
+			var bestScore uint32
 			for _, lh := range p.liveHelpers {
 				score := statelessAffinityScore(keyHash, lh.pid)
 				if preferred == nil || score > bestScore || (score == bestScore && lh.pid < preferred.pid) {
@@ -645,37 +645,30 @@ func (p *Pool) popIdleLocked(lease slotLease, streamKey string) (*warmHelper, bo
 					bestScore = score
 				}
 			}
-			if preferred != nil && preferred.inIdleList {
-				for i, h := range p.idleList {
-					if h != preferred {
-						continue
-					}
-					h.stateMu.Lock()
-					ok := h.canAcceptLocked(false)
-					h.stateMu.Unlock()
-					if ok {
-						pickIdx = i
-						exactHit = true
-					}
-					break
-				}
+		}
+		bestLoad := int(^uint(0) >> 1)
+		prefIdx := -1
+		prefLoad := 0
+		for i, h := range p.idleList {
+			h.stateMu.Lock()
+			ok := h.canAcceptLocked(false)
+			load := h.statelessInFlight
+			h.stateMu.Unlock()
+			if !ok {
+				continue
+			}
+			if h == preferred {
+				prefIdx = i
+				prefLoad = load
+			}
+			if load < bestLoad {
+				bestLoad = load
+				pickIdx = i
 			}
 		}
-		if pickIdx < 0 {
-			bestLoad := int(^uint(0) >> 1)
-			for i, h := range p.idleList {
-				h.stateMu.Lock()
-				ok := h.canAcceptLocked(false)
-				load := h.statelessInFlight
-				h.stateMu.Unlock()
-				if ok && load < bestLoad {
-					bestLoad = load
-					pickIdx = i
-					if load == 0 {
-						break
-					}
-				}
-			}
+		if prefIdx >= 0 && prefLoad <= bestLoad+1 {
+			pickIdx = prefIdx
+			exactHit = true
 		}
 	}
 	if pickIdx < 0 {
@@ -823,6 +816,7 @@ func (p *Pool) retireDeadHelperForReplacement(h *warmHelper, lease slotLease) {
 
 	p.idleMu.Lock()
 	p.removeHelperFromIdleLocked(h)
+	p.removeLiveHelperLocked(h)
 	if isBg && p.bgBusy > 0 {
 		p.bgBusy--
 		p.bgBusyAtomic.Store(int64(p.bgBusy))
@@ -1375,6 +1369,7 @@ func (p *Pool) reapIdleHelpersOnce(now time.Time) {
 		if canReap {
 			excess--
 			h.inIdleList = false
+			p.removeLiveHelperLocked(h)
 			toReap = append(toReap, h)
 		} else {
 			p.idleList[kept] = h

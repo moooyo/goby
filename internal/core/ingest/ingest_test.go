@@ -27,6 +27,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -2616,11 +2617,9 @@ func TestUnifiedBulkGraphAllMediaShapesAndColumns(t *testing.T) {
 	}
 
 	assetIDByPath := make(map[string]int64, len(graph.physicalAssets))
-	revByPath := make(map[string]int32, len(graph.physicalAssets))
 	physAssets := make([]ScannedAsset, len(graph.physicalAssets))
 	for i, pa := range graph.physicalAssets {
 		assetIDByPath[pa.Asset.RelPath] = int64(3000 + i)
-		revByPath[pa.Asset.RelPath] = 1
 		physAssets[i] = pa.Asset
 	}
 
@@ -2664,12 +2663,48 @@ func TestUnifiedBulkGraphAllMediaShapesAndColumns(t *testing.T) {
 	}
 
 	// Verify streams (2 embedded + 1 external sidecar on Arrival) and chapters (2 deduped on Arrival + 2 on tvMulti = 4).
-	streamRows, _, _ := buildBulkMediaStreamRows(physAssets, assetIDByPath, revByPath)
-	if len(streamRows) != 3 {
-		t.Fatalf("streamRows len = %d, want 3", len(streamRows))
+	var totalStreams, totalChapters int
+	var arrivalExtStream pg.AssetStreamJSON
+	foundArrivalRevised := false
+	for i := range physAssets {
+		rawStreams, err := encodeScannedAssetStreams(&physAssets[i])
+		if err != nil {
+			t.Fatalf("encodeScannedAssetStreams(%s): %v", physAssets[i].RelPath, err)
+		}
+		decodedStreams, err := pg.DecodeAssetStreams([]byte(rawStreams))
+		if err != nil {
+			t.Fatalf("DecodeAssetStreams(%s): %v", physAssets[i].RelPath, err)
+		}
+		totalStreams += len(decodedStreams)
+		if physAssets[i].RelPath == movieFlat.RelPath && len(decodedStreams) == 3 {
+			arrivalExtStream = decodedStreams[2]
+		}
+
+		rawChaps, err := encodeScannedAssetChapters(&physAssets[i])
+		if err != nil {
+			t.Fatalf("encodeScannedAssetChapters(%s): %v", physAssets[i].RelPath, err)
+		}
+		decodedChaps, err := pg.DecodeAssetMarkers([]byte(rawChaps))
+		if err != nil {
+			t.Fatalf("DecodeAssetMarkers(%s): %v", physAssets[i].RelPath, err)
+		}
+		totalChapters += len(decodedChaps)
+		if physAssets[i].RelPath == movieFlat.RelPath {
+			for _, ch := range decodedChaps {
+				if ch.StartMS == 600_000 {
+					if ch.EndMS != 1_250_000 || ch.Title != "First Contact (Revised)" {
+						t.Fatalf("duplicate chapter start_ms not overwritten: end=%d title=%q", ch.EndMS, ch.Title)
+					}
+					foundArrivalRevised = true
+				}
+			}
+		}
 	}
-	if !streamRows[2].IsExternal || streamRows[2].StreamIndex != 2 || streamRows[2].Language != "en" {
-		t.Fatalf("unexpected external sidecar stream row: idx=%d ext=%v lang=%q", streamRows[2].StreamIndex, streamRows[2].IsExternal, streamRows[2].Language)
+	if totalStreams != 3 {
+		t.Fatalf("total decoded streams = %d, want 3", totalStreams)
+	}
+	if !arrivalExtStream.IsExternal || arrivalExtStream.StreamIndex != 2 || arrivalExtStream.Language != "en" {
+		t.Fatalf("unexpected external sidecar stream: idx=%d ext=%v lang=%q", arrivalExtStream.StreamIndex, arrivalExtStream.IsExternal, arrivalExtStream.Language)
 	}
 
 	// Verify buildProbedMediaStreamRows preserves external blob_key and re-indexes past embedded streams.
@@ -2682,21 +2717,10 @@ func TestUnifiedBulkGraphAllMediaShapesAndColumns(t *testing.T) {
 		t.Fatalf("unexpected probedRows external stream: %+v", probedRows)
 	}
 
-	chapRows := buildBulkChapterRows(physAssets, assetIDByPath)
-	if len(chapRows) != 4 {
-		t.Fatalf("chapRows len = %d, want 4", len(chapRows))
+	if totalChapters != 4 {
+		t.Fatalf("total decoded chapters = %d, want 4", totalChapters)
 	}
-	arrivalAssetID := assetIDByPath[movieFlat.RelPath]
-	foundRevised := false
-	for _, ch := range chapRows {
-		if ch.AssetID == arrivalAssetID && ch.StartMS == 600_000 {
-			if ch.EndMS != 1_250_000 || ch.Title != "First Contact (Revised)" {
-				t.Fatalf("duplicate chapter start_ms not overwritten: end=%d title=%q", ch.EndMS, ch.Title)
-			}
-			foundRevised = true
-		}
-	}
-	if !foundRevised {
+	if !foundArrivalRevised {
 		t.Fatal("missing Arrival revised chapter at 600_000ms")
 	}
 
@@ -2729,30 +2753,33 @@ func TestBulkMediaStreamColumnsPreservesInterlaced(t *testing.T) {
 			},
 		},
 	}
-	assetIDByPath := map[string]int64{
-		"Interlaced (2004).mkv":  101,
-		"Progressive (2024).mp4": 102,
+	raw0, err := encodeScannedAssetStreams(&assets[0])
+	if err != nil {
+		t.Fatalf("encodeScannedAssetStreams(0): %v", err)
 	}
-	revByPath := map[string]int32{
-		"Interlaced (2004).mkv":  1,
-		"Progressive (2024).mp4": 2,
+	s0, err := pg.DecodeAssetStreams([]byte(raw0))
+	if err != nil {
+		t.Fatalf("DecodeAssetStreams(0): %v", err)
 	}
-
-	rows, allIDs, anyUpdated := buildBulkMediaStreamRows(assets, assetIDByPath, revByPath)
-	if !anyUpdated || len(allIDs) != 2 {
-		t.Fatalf("unexpected metadata: anyUpdated=%v allIDs=%v", anyUpdated, allIDs)
+	raw1, err := encodeScannedAssetStreams(&assets[1])
+	if err != nil {
+		t.Fatalf("encodeScannedAssetStreams(1): %v", err)
 	}
-	if len(rows) != 3 {
-		t.Fatalf("expected 3 stream rows, got %d", len(rows))
+	s1, err := pg.DecodeAssetStreams([]byte(raw1))
+	if err != nil {
+		t.Fatalf("DecodeAssetStreams(1): %v", err)
 	}
-	if rows[0].Codec != "hevc" || !rows[0].IsInterlaced {
-		t.Fatalf("row 0 expected codec=hevc interlaced=true, got codec=%q interlaced=%v", rows[0].Codec, rows[0].IsInterlaced)
+	if len(s0) != 2 || len(s1) != 1 {
+		t.Fatalf("expected (2, 1) streams, got (%d, %d)", len(s0), len(s1))
 	}
-	if rows[1].Codec != "aac" || rows[1].IsInterlaced {
-		t.Fatalf("row 1 expected codec=aac interlaced=false, got codec=%q interlaced=%v", rows[1].Codec, rows[1].IsInterlaced)
+	if s0[0].Codec != "hevc" || !s0[0].IsInterlaced {
+		t.Fatalf("s0[0] expected codec=hevc interlaced=true, got codec=%q interlaced=%v", s0[0].Codec, s0[0].IsInterlaced)
 	}
-	if rows[2].Codec != "h264" || rows[2].IsInterlaced {
-		t.Fatalf("row 2 expected codec=h264 interlaced=false, got codec=%q interlaced=%v", rows[2].Codec, rows[2].IsInterlaced)
+	if s0[1].Codec != "aac" || s0[1].IsInterlaced {
+		t.Fatalf("s0[1] expected codec=aac interlaced=false, got codec=%q interlaced=%v", s0[1].Codec, s0[1].IsInterlaced)
+	}
+	if s1[0].Codec != "h264" || s1[0].IsInterlaced {
+		t.Fatalf("s1[0] expected codec=h264 interlaced=false, got codec=%q interlaced=%v", s1[0].Codec, s1[0].IsInterlaced)
 	}
 }
 
@@ -4504,14 +4531,7 @@ func TestBulkMediaStreamColumnsOutOfOrderAndDuplicateIndices(t *testing.T) {
 			SidecarSubtitles: []string{"a.en.srt"},
 		},
 	}
-	rows, allIDs, anyUpdated := buildBulkMediaStreamRows(
-		assets,
-		map[string]int64{"a.mkv": 42},
-		map[string]int32{"a.mkv": 2},
-	)
-	if !anyUpdated || len(allIDs) != 1 || allIDs[0] != 42 {
-		t.Fatalf("unexpected metadata: allIDs=%v anyUpdated=%v", allIDs, anyUpdated)
-	}
+	rows := appendAssetStreamRows(nil, 42, &assets[0])
 	if len(rows) != 4 {
 		t.Fatalf("len(rows) = %d, want 4 (3 deduplicated embedded + 1 external)", len(rows))
 	}
@@ -5692,58 +5712,6 @@ func TestSidecarIndexBinarySearchSeparatorEdgeCases(t *testing.T) {
 	combined := formatCombinedSidecarDigest("", digest)
 	if !idx.combinedDigestMatches(dir+"/foo.mkv", combined, sc) {
 		t.Fatalf("combinedDigestMatches returned false for %q", combined)
-	}
-}
-
-func TestBulkChapterColumnsFastAndSlowPathEquivalence(t *testing.T) {
-	idByPath := map[string]int64{"a.mkv": 10, "b.mkv": 20}
-	// Fast path: ascending assetID and strictly ascending startMS.
-	fastAssets := []ScannedAsset{
-		{
-			RelPath: "a.mkv",
-			Facts: probe.AssetFacts{
-				Chapters: []probe.ChapterFacts{
-					{StartMS: 0, EndMS: 1000, Title: "A1"},
-					{StartMS: 1000, EndMS: 2000, Title: "A2"},
-				},
-			},
-		},
-		{
-			RelPath: "b.mkv",
-			Facts: probe.AssetFacts{
-				Chapters: []probe.ChapterFacts{
-					{StartMS: 0, EndMS: 500, Title: "B1"},
-				},
-			},
-		},
-	}
-	gotFast := buildBulkChapterRows(fastAssets, idByPath)
-	wantFast := []bulkChapterRow{
-		{AssetID: 10, StartMS: 0, EndMS: 1000, Title: "A1"},
-		{AssetID: 10, StartMS: 1000, EndMS: 2000, Title: "A2"},
-		{AssetID: 20, StartMS: 0, EndMS: 500, Title: "B1"},
-	}
-	if !reflect.DeepEqual(gotFast, wantFast) {
-		t.Fatalf("fast path mismatch: %+v", gotFast)
-	}
-
-	// Slow path: out-of-order assets + duplicate startMS (last-write-wins).
-	slowAssets := []ScannedAsset{
-		fastAssets[1],
-		{
-			RelPath: "a.mkv",
-			Facts: probe.AssetFacts{
-				Chapters: []probe.ChapterFacts{
-					{StartMS: 1000, EndMS: 1500, Title: "OldA2"},
-					{StartMS: 0, EndMS: 1000, Title: "A1"},
-					{StartMS: 1000, EndMS: 2000, Title: "A2"},
-				},
-			},
-		},
-	}
-	gotSlow := buildBulkChapterRows(slowAssets, idByPath)
-	if !reflect.DeepEqual(gotSlow, gotFast) {
-		t.Fatalf("slow path %+v != fast path %+v", gotSlow, gotFast)
 	}
 }
 

@@ -3,6 +3,7 @@ package emby
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -152,7 +153,10 @@ func (f itemListFilter) hasPostFilters() bool {
 }
 
 func parseItemListFilter(r *http.Request) (itemListFilter, error) {
-	q := r.URL.Query()
+	return parseItemListFilterFromQuery(r.URL.Query())
+}
+
+func parseItemListFilterFromQuery(q url.Values) (itemListFilter, error) {
 	var f itemListFilter
 
 	for _, part := range strings.Split(queryParam(q, "Filters"), ",") {
@@ -266,20 +270,24 @@ func buildLongTailFilter(
 
 // GET /emby/Users/{userId}/Items (and GET /emby/Items)
 func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
-	_, access, ok := a.requireCatalogAccess(w, r, pathOrQueryUserID(r))
+	a.handleUserItemsWithQuery(w, r, r.URL.Query())
+}
+
+func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Request, q url.Values) {
+	_, access, ok := a.requireCatalogAccess(w, r, pathOrQueryUserIDFrom(r, q))
 	if !ok {
 		return
 	}
 
-	q := r.URL.Query()
 	startIndex, limit := parsePageParams(q, 50)
 	sortBy := parseSortField(queryParam(q, "SortBy"))
 	desc := strings.EqualFold(strings.TrimSpace(queryParam(q, "SortOrder")), "Descending")
-	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
+	rawIncludeTypes := queryParam(q, "IncludeItemTypes")
+	kinds := parseIncludeItemTypes(rawIncludeTypes)
 	searchTerm := strings.TrimSpace(queryParam(q, "SearchTerm"))
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
-	listFilter, err := parseItemListFilter(r)
+	listFilter, err := parseItemListFilterFromQuery(q)
 	if err != nil {
 		writeEmbyError(w, http.StatusBadRequest, err.Error())
 		return
@@ -341,7 +349,7 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		// hierarchical child types (Season/Episode).
 		recursive := strings.EqualFold(strings.TrimSpace(queryParam(q, "Recursive")), "true")
 		isLib := a.isAccessibleLibrary(r.Context(), access, parentID)
-		tryContainerDrillDown := !isLib || (!recursive && requestsOnlyContainerChildren(queryParam(q, "IncludeItemTypes"), kinds))
+		tryContainerDrillDown := !isLib || (!recursive && requestsOnlyContainerChildren(rawIncludeTypes, kinds))
 
 		if tryContainerDrillDown {
 			if parentSummary, err := a.catalog.GetItemSummary(r.Context(), access, parentID); err == nil {

@@ -235,9 +235,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			if err := segcache.PutArenaSegment(putCtx, s.cache, key, coalesced.arena, coalesced.offset, coalesced.length); err != nil {
 				return err
 			}
-			s.mu.Lock()
-			s.notifyStreamLocked(st.streamKey)
-			s.mu.Unlock()
+			s.notifyStream(st.streamKey)
 		} else if len(coalesced.buf) > 0 {
 			putCtx := context.WithoutCancel(st.ctx)
 			var err error
@@ -250,9 +248,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			if err != nil {
 				return err
 			}
-			s.mu.Lock()
-			s.notifyStreamLocked(st.streamKey)
-			s.mu.Unlock()
+			s.notifyStream(st.streamKey)
 		}
 
 		seg.mu.Lock()
@@ -488,12 +484,18 @@ func (s *Scheduler) addBatchLocked(k sessionStreamKey, bt *batchTracker) bool {
 		s.batchLanes[lane] = make(map[streamIdentity]struct{})
 	}
 	s.batchLanes[lane][k.streamKey] = struct{}{}
+	if _, existed := s.sessionBatches[k]; !existed {
+		s.activeBatchCount.Add(1)
+	}
 	s.sessionBatches[k] = bt
 	return true
 }
 
 func (s *Scheduler) removeBatchLocked(k sessionStreamKey) {
-	delete(s.sessionBatches, k)
+	if _, existed := s.sessionBatches[k]; existed {
+		delete(s.sessionBatches, k)
+		s.activeBatchCount.Add(-1)
+	}
 	lane := sessionLaneKey{sessionID: k.sessionID, lane: sessionLaneForTrack(k.streamKey.track)}
 	delete(s.batchLanes[lane], k.streamKey)
 	if len(s.batchLanes[lane]) == 0 {
@@ -1081,7 +1083,7 @@ func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) slotCleanup {
 			cleanup.audioSlot = true
 		}
 		if sess.teardownStream == nil && len(sess.subs) == 0 && s.sessions[sess.laneKey] == sess {
-			delete(s.sessions, sess.laneKey)
+			s.deleteSessionLocked(sess.laneKey)
 			if st, ok := s.intentStates[sess.laneKey]; ok {
 				s.setIntentStateLocked(sess.laneKey, st)
 			}

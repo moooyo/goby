@@ -319,3 +319,20 @@ export class GobyNativeClient {
     return this.v1('removeCollectionShare', { path: { collectionId, userId }, options: { signal } });
   }
 }
+
+/**
+ * Resolves a media URL via `client.resolveMediaUrl`, returning `null` for empty,
+ * malformed, or untrusted URLs instead of throwing during React render.
+ */
+export function safeResolveMediaUrl(
+  client: Pick<GobyNativeClient, 'resolveMediaUrl'>,
+  rawUrl: string | null | undefined,
+): string | null {
+  if (!rawUrl) return null;
+  try {
+    const resolved = client.resolveMediaUrl(rawUrl);
+    return resolved || null;
+  } catch {
+    return null;
+  }
+}

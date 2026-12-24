@@ -15,6 +15,7 @@ import {
 
 export const PCM_BUFFER_AHEAD_SEC = 7.0;
 export const PCM_RESUME_BUFFER_AHEAD_SEC = 3.5;
+export const PCM_RAF_SYNC_INTERVAL_MS = 66; // ~15Hz steady-state worklet sync cadence
 
 export interface PcmAudioSegment {
   readonly channels: Float32Array[];
@@ -90,6 +91,7 @@ export interface PcmAudioEngineDeps {
   readonly resolveWorkletModuleUrl?: () => Promise<string>;
   readonly bufferAheadSec?: number;
   readonly resumeBufferAheadSec?: number;
+  readonly nowMs?: () => number;
 }
 
 function createSyntheticTimeRanges(startSec: number, endSec: number): TimeRanges {
@@ -159,6 +161,7 @@ export class PcmAudioEngine {
   private disposed = false;
   private playing = false;
   private rafId: number | null = null;
+  private lastSyncAtMs = Number.NEGATIVE_INFINITY;
 
   private bufferedStartSec = 0;
   private bufferedEndSecVal = 0;
@@ -484,6 +487,7 @@ export class PcmAudioEngine {
     this.bufferedEndSecVal = clampedTarget;
     this.hasBufferedData = false;
     this.pausedForForwardBuffer = false;
+    this.lastSyncAtMs = Number.NEGATIVE_INFINITY;
     if (!this.disposed && this.workletNode) {
       this.workletNode.port.postMessage({
         kind: 'flush',
@@ -839,8 +843,14 @@ export class PcmAudioEngine {
     this.applyGain(this.video.volume, this.video.muted);
   }
 
+  private getNowMs(): number {
+    if (this.deps.nowMs) return this.deps.nowMs();
+    return typeof performance !== 'undefined' ? performance.now() : Date.now();
+  }
+
   private postSync(isPlaying: boolean): void {
     if (this.disposed || !this.workletNode) return;
+    this.lastSyncAtMs = this.getNowMs();
     if (this.externalClockMode) {
       this.workletNode.port.postMessage({
         kind: 'sync',
@@ -869,9 +879,11 @@ export class PcmAudioEngine {
     const tick = () => {
       this.rafId = null;
       if (this.disposed || !this.playing || !this.video) return;
-      const nowSec = Math.max(0, this.video.currentTime || 0);
-      this.postSync(true);
-      this.onTimeUpdate(nowSec);
+      if (this.getNowMs() - this.lastSyncAtMs >= PCM_RAF_SYNC_INTERVAL_MS) {
+        const nowSec = Math.max(0, this.video.currentTime || 0);
+        this.postSync(true);
+        this.onTimeUpdate(nowSec);
+      }
       this.rafId = requestAnimationFrame(tick);
     };
     this.rafId = requestAnimationFrame(tick);

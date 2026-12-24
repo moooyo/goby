@@ -153,6 +153,8 @@ export class PgsTrackSource implements BitmapTrackSource {
   private readonly inflightWindows = new Map<number, AbortController>();
   private readonly failedWindows = new Map<number, FailedPgsWindowState>();
   private readonly failedCueKeys = new Set<string>();
+  private lastCheckedWinIdx = -1;
+  private nextRetryCheckAtMs = Number.POSITIVE_INFINITY;
   private disposed = false;
 
   constructor(options: PgsTrackSourceOptions) {
@@ -182,6 +184,15 @@ export class PgsTrackSource implements BitmapTrackSource {
   }
 
   /**
+   * Forces the next `resolveCue` call to re-evaluate the sliding window range
+   * (e.g. after a seek/flush or signed media ticket rotation).
+   */
+  resetWindowCheck(): void {
+    this.lastCheckedWinIdx = -1;
+    this.nextRetryCheckAtMs = Number.POSITIVE_INFINITY;
+  }
+
+  /**
    * Replaces the active manifest `window_url_template` (e.g. after a signed
    * media ticket refresh) without discarding already-loaded windows or LRU cues.
    */
@@ -196,6 +207,7 @@ export class PgsTrackSource implements BitmapTrackSource {
       window_url_template: trimmed,
     };
     this.failedWindows.clear();
+    this.resetWindowCheck();
     this.ctx?.requestRepaint(true);
   }
 
@@ -228,6 +240,7 @@ export class PgsTrackSource implements BitmapTrackSource {
         window_url_template: refreshed,
       };
       this.failedWindows.clear();
+      this.resetWindowCheck();
       this.ctx?.requestRepaint(true);
     }
   }
@@ -279,7 +292,9 @@ export class PgsTrackSource implements BitmapTrackSource {
     }
 
     if (chunkedReady && this.manifest) {
-      await this.ensureWindowsForTime(ctx.getInitialTimeSec(), true);
+      const initialSec = ctx.getInitialTimeSec();
+      this.lastCheckedWinIdx = this.windowIndexForSec(initialSec);
+      await this.ensureWindowsForTime(initialSec, true);
       return;
     }
 
@@ -323,8 +338,15 @@ export class PgsTrackSource implements BitmapTrackSource {
     let activeTrack: ParsedPgsTrack | null;
 
     if (this.manifest) {
-      void this.ensureWindowsForTime(effectiveSec, false);
       const curWin = this.windowIndexForSec(effectiveSec);
+      if (
+        curWin !== this.lastCheckedWinIdx ||
+        (this.nextRetryCheckAtMs !== Number.POSITIVE_INFINITY &&
+          this.now() >= this.nextRetryCheckAtMs)
+      ) {
+        this.lastCheckedWinIdx = curWin;
+        void this.ensureWindowsForTime(effectiveSec, false);
+      }
       const winTrack = this.loadedWindows.get(curWin);
       if (!winTrack) {
         return { key: `w${curWin}:none`, items: [] };
@@ -412,6 +434,7 @@ export class PgsTrackSource implements BitmapTrackSource {
     this.failedWindows.clear();
     this.failedCueKeys.clear();
     this.decodedCueCache.clear();
+    this.resetWindowCheck();
 
     if (this.fullTrack) {
       this.workerClient.releasePgs(this.fullTrack.trackId);
@@ -509,6 +532,20 @@ export class PgsTrackSource implements BitmapTrackSource {
       });
   }
 
+  private recomputeNextRetryCheckAtMs(): void {
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const [winIdx, failed] of this.failedWindows) {
+      if (
+        !failed.permanent &&
+        !this.inflightWindows.has(winIdx) &&
+        failed.nextRetryAtMs < earliest
+      ) {
+        earliest = failed.nextRetryAtMs;
+      }
+    }
+    this.nextRetryCheckAtMs = earliest;
+  }
+
   private recordFailedWindow(winIdx: number, permanent: boolean): void {
     const prev = this.failedWindows.get(winIdx);
     const attempts = (prev?.attempts ?? 0) + 1;
@@ -518,17 +555,22 @@ export class PgsTrackSource implements BitmapTrackSource {
         attempts,
         nextRetryAtMs: Number.POSITIVE_INFINITY,
       });
+      this.recomputeNextRetryCheckAtMs();
       return;
     }
     const delayMs = Math.min(
       PGS_WINDOW_BACKOFF_MAX_MS,
       PGS_WINDOW_BACKOFF_BASE_MS * 2 ** (attempts - 1),
     );
+    const nextRetryAtMs = this.now() + delayMs;
     this.failedWindows.set(winIdx, {
       permanent: false,
       attempts,
-      nextRetryAtMs: this.now() + delayMs,
+      nextRetryAtMs,
     });
+    if (nextRetryAtMs < this.nextRetryCheckAtMs) {
+      this.nextRetryCheckAtMs = nextRetryAtMs;
+    }
   }
 
   private windowIndexForSec(timeSec: number): number {
@@ -581,6 +623,7 @@ export class PgsTrackSource implements BitmapTrackSource {
     if (awaitCurrent && curPromise) {
       await curPromise;
     }
+    this.recomputeNextRetryCheckAtMs();
   }
 
   private async fetchAndLoadWindow(winIdx: number): Promise<void> {
@@ -621,6 +664,7 @@ export class PgsTrackSource implements BitmapTrackSource {
         this.workerClient.releasePgs(prev.trackId);
       }
       this.failedWindows.delete(winIdx);
+      this.recomputeNextRetryCheckAtMs();
       this.loadedWindows.set(winIdx, parsed);
       ctx.requestRepaint(true);
     } catch {
@@ -632,6 +676,7 @@ export class PgsTrackSource implements BitmapTrackSource {
       if (this.inflightWindows.get(winIdx) === ac) {
         this.inflightWindows.delete(winIdx);
       }
+      this.recomputeNextRetryCheckAtMs();
     }
   }
 }

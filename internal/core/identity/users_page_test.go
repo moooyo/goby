@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/bcrypt"
@@ -176,5 +177,34 @@ func TestListUsersPageCursorPaginationSearchAndFilters(t *testing.T) {
 	}
 	if len(fbPage.Users) != 2 || !fbPage.HasMore || fbPage.NextCursor == "" {
 		t.Fatalf("unexpected fallback page: %+v", fbPage)
+	}
+}
+
+func TestBuildListUsersPageQueryEmitsLiteralPartialIndexPredicates(t *testing.T) {
+	disabledTrue := true
+	disabledFalse := false
+
+	sqlAdmin, argsAdmin := buildListUsersPageQuery(ListUsersFilter{Role: RoleAdmin, Limit: 20}, "", userPageCursor{}, false)
+	if !strings.Contains(sqlAdmin, "role = 'admin'") {
+		t.Fatalf("expected literal role = 'admin' in SQL:\n%s", sqlAdmin)
+	}
+	if len(argsAdmin) != 1 || argsAdmin[0] != 21 {
+		t.Fatalf("argsAdmin = %v, want [21]", argsAdmin)
+	}
+
+	sqlDisabled, argsDisabled := buildListUsersPageQuery(ListUsersFilter{Disabled: &disabledTrue, Limit: 10}, "", userPageCursor{}, false)
+	if !strings.Contains(sqlDisabled, "disabled = TRUE") {
+		t.Fatalf("expected literal disabled = TRUE in SQL:\n%s", sqlDisabled)
+	}
+	if len(argsDisabled) != 1 || argsDisabled[0] != 11 {
+		t.Fatalf("argsDisabled = %v, want [11]", argsDisabled)
+	}
+
+	sqlActiveUser, argsActiveUser := buildListUsersPageQuery(ListUsersFilter{Role: RoleUser, Disabled: &disabledFalse, Limit: 5}, "", userPageCursor{}, false)
+	if !strings.Contains(sqlActiveUser, "role = 'user'") || !strings.Contains(sqlActiveUser, "disabled = FALSE") {
+		t.Fatalf("expected literal role/disabled predicates in SQL:\n%s", sqlActiveUser)
+	}
+	if len(argsActiveUser) != 1 || argsActiveUser[0] != 6 {
+		t.Fatalf("argsActiveUser = %v, want [6]", argsActiveUser)
 	}
 }

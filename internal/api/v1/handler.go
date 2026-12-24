@@ -93,6 +93,7 @@ func NewHandler(cfg Config) *Handler {
 	if loginLimiter == nil {
 		rlCfg := identity.DefaultLoginRateLimiterConfig()
 		rlCfg.Now = nowFn
+		rlCfg.TrustedProxies = cfg.TrustedProxies
 		loginLimiter = identity.NewLoginRateLimiter(rlCfg)
 	}
 	facade := cfg.PlaybackFacade

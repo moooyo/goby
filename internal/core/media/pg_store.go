@@ -680,7 +680,16 @@ func (s *PGExternalSubtitleStore) ReplaceSidecarSubtitles(ctx context.Context, a
 	return true, nil
 }
 
-func (s *PGExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, assetID int64, streamIndex int, blobKey string) error {
+// SetEmbeddedSubtitleBlobAndCodec updates the extracted blob key (and converted
+// codec, when non-empty) for an embedded subtitle stream in media_assets.streams
+// JSONB, fenced on media_revision and status = 'active' when mediaRevision > 0.
+func (s *PGExternalSubtitleStore) SetEmbeddedSubtitleBlobAndCodec(
+	ctx context.Context,
+	assetID int64,
+	mediaRevision int32,
+	streamIndex int,
+	blobKey, codec string,
+) error {
 	if s == nil || s.pool == nil || assetID <= 0 || strings.TrimSpace(blobKey) == "" {
 		return nil
 	}
@@ -691,7 +700,11 @@ func (s *PGExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, a
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var raw []byte
-	if err := tx.QueryRow(ctx, `SELECT streams FROM media_assets WHERE id = $1 FOR UPDATE`, assetID).Scan(&raw); err != nil {
+	if err := tx.QueryRow(ctx, `
+		SELECT streams FROM media_assets
+		WHERE id = $1
+		  AND ($2::integer <= 0 OR (media_revision = $2 AND status = 'active'))
+		FOR UPDATE`, assetID, mediaRevision).Scan(&raw); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -701,11 +714,16 @@ func (s *PGExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, a
 	if err != nil {
 		return err
 	}
+	normCodec := strings.ToLower(strings.TrimSpace(codec))
 	changed := false
 	for i := range streams {
 		if streams[i].StreamIndex == int32(streamIndex) && streams[i].Kind == "subtitle" && !streams[i].IsExternal {
 			if streams[i].BlobKey != blobKey {
 				streams[i].BlobKey = blobKey
+				changed = true
+			}
+			if normCodec != "" && streams[i].Codec != normCodec {
+				streams[i].Codec = normCodec
 				changed = true
 			}
 			break
@@ -722,6 +740,11 @@ func (s *PGExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, a
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// SetEmbeddedSubtitleBlob updates only the extracted blob key without revision fencing.
+func (s *PGExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, assetID int64, streamIndex int, blobKey string) error {
+	return s.SetEmbeddedSubtitleBlobAndCodec(ctx, assetID, 0, streamIndex, blobKey, "")
 }
 
 // PGMediaStore persists container chapters, auto-detected intro/credits markers,

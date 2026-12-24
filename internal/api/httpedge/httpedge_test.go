@@ -706,3 +706,86 @@ func TestUntrustedProxyCannotSpoofForwardedProtoForCSRF(t *testing.T) {
 		t.Fatalf("untrusted X-Forwarded-Proto status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHandleTypedFromCookiePropagation(t *testing.T) {
+	const rawTok = "test-session-token-fromcookie"
+	const webhookTok = "static-webhook-secret"
+	auth := newTestAuthenticator(t, rawTok)
+	auth.WebhookToken = webhookTok
+
+	reg := NewRegistry(APIInfo{Title: "FromCookie Propagation", Version: "1.0.0"})
+	reg.SetAuthenticator(auth)
+
+	type payload struct {
+		Name string `json:"name"`
+	}
+	type resp struct {
+		OK bool `json:"ok"`
+	}
+
+	HandleAuthed(reg, OpMeta{
+		OperationID: "webhookOrAdmin",
+		Method:      http.MethodPost,
+		Path:        "/admin/v1/webhooks/test",
+		Auth:        AuthAdminOrWebhookToken,
+	}, func(_ http.ResponseWriter, _ *http.Request, _ identity.Principal, _ payload) (resp, error) {
+		return resp{OK: true}, nil
+	})
+	HandleAuthed(reg, OpMeta{
+		OperationID:         "optionalCookieBody",
+		Method:              http.MethodPost,
+		Path:                "/api/v1/optional",
+		Auth:                AuthBearer,
+		RequestBodyOptional: true,
+	}, func(_ http.ResponseWriter, _ *http.Request, _ identity.Principal, _ payload) (resp, error) {
+		return resp{OK: true}, nil
+	})
+	HandleJSON(reg, OpMeta{
+		OperationID: "publicEndpoint",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/public-test",
+		Auth:        AuthPublic,
+	}, func(_ http.ResponseWriter, _ *http.Request, _ payload) (resp, error) {
+		return resp{OK: true}, nil
+	})
+
+	// 1. Static webhook token with no Content-Type -> fromCookie=false -> 200 OK.
+	reqStatic := httptest.NewRequest(http.MethodPost, "/admin/v1/webhooks/test", strings.NewReader(`{"name":"hook"}`))
+	reqStatic.Header.Set("X-Webhook-Token", webhookTok)
+	recStatic := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(recStatic, reqStatic)
+	if recStatic.Code != http.StatusOK {
+		t.Fatalf("static webhook without Content-Type status=%d, want 200 (body=%s)", recStatic.Code, recStatic.Body.String())
+	}
+
+	// 2. Cookie-authenticated fallback on AuthAdminOrWebhookToken without Content-Type -> 415.
+	reqCookie := httptest.NewRequest(http.MethodPost, "http://goby.example.com/admin/v1/webhooks/test", strings.NewReader(`{"name":"admin"}`))
+	reqCookie.AddCookie(&http.Cookie{Name: SessionCookieName, Value: rawTok})
+	reqCookie.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqCookie.Header.Set("Origin", "http://goby.example.com")
+	recCookie := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(recCookie, reqCookie)
+	if recCookie.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("cookie fallback without Content-Type status=%d, want 415 (body=%s)", recCookie.Code, recCookie.Body.String())
+	}
+
+	// 3. Optional request body via cookie without Content-Type -> 200 OK.
+	reqOpt := httptest.NewRequest(http.MethodPost, "http://goby.example.com/api/v1/optional", nil)
+	reqOpt.AddCookie(&http.Cookie{Name: SessionCookieName, Value: rawTok})
+	reqOpt.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqOpt.Header.Set("Origin", "http://goby.example.com")
+	recOpt := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(recOpt, reqOpt)
+	if recOpt.Code != http.StatusOK {
+		t.Fatalf("optional body cookie without Content-Type status=%d, want 200 (body=%s)", recOpt.Code, recOpt.Body.String())
+	}
+
+	// 4. Public endpoint with stale cookie and no Content-Type -> 200 OK (not cookie-authenticated).
+	reqPub := httptest.NewRequest(http.MethodPost, "http://goby.example.com/api/v1/public-test", strings.NewReader(`{"name":"pub"}`))
+	reqPub.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "stale-cookie"})
+	recPub := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(recPub, reqPub)
+	if recPub.Code != http.StatusOK {
+		t.Fatalf("public endpoint with stale cookie status=%d, want 200 (body=%s)", recPub.Code, recPub.Body.String())
+	}
+}

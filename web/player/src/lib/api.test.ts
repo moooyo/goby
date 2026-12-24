@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { NativeApiError, PlayerApiClient } from './api.ts';
+import { NativeApiError, PlayerApiClient, safeResolveMediaUrl } from './api.ts';
 import type {
   HomeResponse,
   ItemDetail,
@@ -362,6 +362,17 @@ test('media URL helpers enforce /media/v1/ origin boundaries and clear session o
     () => client.resolveMediaUrl('/api/v1/home'),
     (err: unknown) => err instanceof NativeApiError && err.code === 'untrusted_media_url',
   );
+
+  assert.equal(
+    safeResolveMediaUrl(client, '/media/v1/images/sha256-abc?ticket=b1.t1'),
+    'https://goby.example/media/v1/images/sha256-abc?ticket=b1.t1',
+  );
+  assert.equal(safeResolveMediaUrl(client, ''), null);
+  assert.equal(safeResolveMediaUrl(client, null), null);
+  assert.equal(safeResolveMediaUrl(client, undefined), null);
+  assert.equal(safeResolveMediaUrl(client, 'https://evil.example/media/v1/assets/1/direct'), null);
+  assert.equal(safeResolveMediaUrl(client, '/api/v1/home'), null);
+  assert.equal(safeResolveMediaUrl(client, 'http://[::1'), null);
 
   client.setSession({ token: 'expired', sessionId: 1, user: SAMPLE_USER });
   const unauthFetch = (async () =>

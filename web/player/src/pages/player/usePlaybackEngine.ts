@@ -5,30 +5,6 @@ import type { DetailPlaybackSelection } from '../../lib/detailPlaybackSelection.
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
 import { PlayerController } from './playerStore.ts';
 
-export interface CachedItemDetailContainer {
-  readonly item: ItemDetail;
-}
-
-/**
- * Extracts an `ItemDetail` from the `['item', itemId]` QueryCache entry, which
- * `DetailPage` stores as a `DetailBundle` (`{ item, seasons, ... }`) while
- * other callers may store a raw `ItemDetail`.
- */
-export function extractCachedItemDetail(
-  cached: ItemDetail | CachedItemDetailContainer | null | undefined,
-): ItemDetail | null {
-  if (!cached || typeof cached !== 'object') {
-    return null;
-  }
-  if ('item' in cached && cached.item && typeof cached.item === 'object') {
-    return cached.item;
-  }
-  if ('id' in cached && typeof cached.id === 'number') {
-    return cached;
-  }
-  return null;
-}
-
 export interface UsePlaybackEngineOptions {
   itemId: number;
   assetId?: number;
@@ -98,9 +74,7 @@ export function usePlaybackEngine({
 
   // Bootstrap item metadata and 1-RTT playback session whenever target changes.
   useEffect(() => {
-    const cachedItem = extractCachedItemDetail(
-      queryCache.getQueryData<ItemDetail | CachedItemDetailContainer>(['item', itemId]),
-    );
+    const cachedItem = queryCache.getQueryData<ItemDetail>(['item', itemId]);
     controller.loadMedia({
       itemId,
       assetId,

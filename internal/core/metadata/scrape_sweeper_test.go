@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -263,5 +264,17 @@ func TestMetadataScrapeSweeperPlaybackPressureCursorSafety(t *testing.T) {
 	want := []int64{10, 20, 30, 40, 50, 60}
 	if !slices.Equal(got, want) {
 		t.Fatalf("scraped IDs = %v, want %v", got, want)
+	}
+}
+
+func TestClaimPendingMetadataScrapeItemsUsesLiteralPartialIndexPredicate(t *testing.T) {
+	if maxMetadataScrapeAttempts != 5 {
+		t.Fatalf("maxMetadataScrapeAttempts = %d, want 5 to match partial index", maxMetadataScrapeAttempts)
+	}
+	if !strings.Contains(claimPendingMetadataScrapeItemsSQL, "ci.metadata_scrape_attempts < 5") {
+		t.Fatalf("expected literal partial-index predicate in SQL:\n%s", claimPendingMetadataScrapeItemsSQL)
+	}
+	if strings.Contains(claimPendingMetadataScrapeItemsSQL, "$3") {
+		t.Fatalf("claimPendingMetadataScrapeItemsSQL must not parameterize attempts threshold:\n%s", claimPendingMetadataScrapeItemsSQL)
 	}
 }

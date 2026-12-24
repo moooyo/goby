@@ -145,7 +145,8 @@ func TestCatalogProjectorAppliesDeltasAndSearchHook(t *testing.T) {
 		t.Fatalf("asset-only delta must not trigger OnSearchDelta, got %+v", searchDeltas)
 	}
 
-	// Non-asset-only delta forwards to OnSearchDelta.
+	// Non-asset-only metadata scrape delta forwards to OnSearchDelta without
+	// wiping the entire library's PGAssetResolver cache.
 	projector.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
 		LibraryID: 1,
 		ItemIDs:   []int64{101},
@@ -154,5 +155,60 @@ func TestCatalogProjectorAppliesDeltasAndSearchHook(t *testing.T) {
 	})
 	if len(searchDeltas) != 1 || !slices.Equal(searchDeltas[0].ItemIDs, []int64{101}) {
 		t.Fatalf("expected 1 search delta for item 101, got %+v", searchDeltas)
+	}
+	if len(assetSpy.libs) != 0 || assetSpy.allCount != 0 {
+		t.Fatalf("metadata_scrape delta must not wipe library asset cache: libs=%v all=%d", assetSpy.libs, assetSpy.allCount)
+	}
+}
+
+func TestApplyCatalogProjectionPreservesAssetCacheOnPureMetadataEdits(t *testing.T) {
+	ctx := context.Background()
+	repo := &spyCatalogRepo{}
+	catSvc := catalog.NewService(repo)
+	assetSpy := &spyAssetInvalidator{}
+	projector := NewCatalogProjector(CatalogSyncConfig{
+		NodeID:        "node-meta-test",
+		Catalog:       catSvc,
+		AssetResolver: assetSpy,
+	})
+
+	// Pure metadata/curation item deltas must NOT wipe the library from PGAssetResolver.
+	noWipeDeltas := []catalog.CatalogDelta{
+		{LibraryID: 1, ItemIDs: []int64{10}, Reason: "scrape"},
+		{LibraryID: 1, ItemIDs: []int64{11}, Reason: "manual_update"},
+		{LibraryID: 1, ItemIDs: []int64{12}, Reason: "sidecar"},
+		{LibraryID: 1, ItemIDs: []int64{13}, Reason: "artwork_upload"},
+		{LibraryID: 1, ItemIDs: []int64{14}, Reason: "reidentify"},
+		{LibraryID: 1, ItemIDs: []int64{15}, Reason: "edition"},
+		{LibraryID: 1, ItemIDs: []int64{16}, AssetOnly: true, Reason: "manual_marker"},
+	}
+	for _, d := range noWipeDeltas {
+		projector.NotifyCatalogChanged(ctx, d)
+	}
+	if len(assetSpy.libs) != 0 || assetSpy.allCount != 0 {
+		t.Fatalf("pure metadata/curation deltas unexpectedly wiped asset cache: libs=%v all=%d", assetSpy.libs, assetSpy.allCount)
+	}
+
+	// Structural, scan, relocation, missing-asset, library deletion, and subtitle upload
+	// deltas MUST still invalidate the library in PGAssetResolver.
+	wipeCases := []struct {
+		name  string
+		delta catalog.CatalogDelta
+	}{
+		{name: "library_wide_scan", delta: catalog.CatalogDelta{LibraryID: 2, Upserted: 50}},
+		{name: "small_scan_relocation", delta: catalog.CatalogDelta{LibraryID: 3, ItemIDs: []int64{20}}},
+		{name: "missing_sweep", delta: catalog.CatalogDelta{LibraryID: 4, ItemIDs: []int64{21}, MarkedMissing: 1, Reason: "scrape"}},
+		{name: "library_deleted", delta: catalog.CatalogDelta{LibraryID: 5, Deleted: true}},
+		{name: "library_reindexed", delta: catalog.CatalogDelta{LibraryID: 6, ItemIDs: []int64{22}, Reindexed: true, Reason: "scrape"}},
+		{name: "subtitle_upload", delta: catalog.CatalogDelta{LibraryID: 7, ItemIDs: []int64{23}, AssetOnly: true, Reason: "upload_subtitle"}},
+		{name: "item_merge", delta: catalog.CatalogDelta{LibraryID: 8, ItemIDs: []int64{24}, DeletedItemIDs: []int64{25}}},
+	}
+	wantLibs := make([]int64, 0, len(wipeCases))
+	for _, tc := range wipeCases {
+		projector.NotifyCatalogChanged(ctx, tc.delta)
+		wantLibs = append(wantLibs, tc.delta.LibraryID)
+	}
+	if !slices.Equal(assetSpy.libs, wantLibs) {
+		t.Fatalf("invalidated libraries = %v, want %v", assetSpy.libs, wantLibs)
 	}
 }

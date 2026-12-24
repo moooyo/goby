@@ -280,13 +280,16 @@ func writeNaturalGOPPlaylist(ctx context.Context, w http.ResponseWriter, r *http
 	if len(segments) == 0 {
 		return ErrInvalidSegment
 	}
+	segSuffix := ".m4s"
+	if tq != "" {
+		segSuffix = ".m4s?" + tq
+	}
 	body, err := hls.BuildNaturalGOPPlaylist(hls.NaturalGOPPlaylistSpec{
-		InitURI:  appendQuery("init.mp4", tq),
-		StartMS:  startMS,
-		Segments: segments,
-		SegmentURI: func(index int, _ cmaf.SegmentSpec) string {
-			return appendQuery(fmt.Sprintf("seg/%d.m4s", index), tq)
-		},
+		InitURI:          appendQuery("init.mp4", tq),
+		StartMS:          startMS,
+		Segments:         segments,
+		SegmentURIPrefix: "seg/",
+		SegmentURISuffix: segSuffix,
 	})
 	return writeHLSPlaylist(w, r, body, err)
 }
@@ -296,14 +299,17 @@ func (s *Service) writeFixedGridPlaylist(ctx context.Context, w http.ResponseWri
 	if win.durationMS <= 0 {
 		return ErrInvalidRequest
 	}
+	segSuffix := ".m4s"
+	if tq != "" {
+		segSuffix = ".m4s?" + tq
+	}
 	body, err := hls.BuildFixedGridPlaylist(hls.FixedGridPlaylistSpec{
-		DurationMS: win.durationMS,
-		GridMS:     s.gridMS,
-		StartMS:    startMS,
-		InitURI:    appendQuery("init.mp4", tq),
-		SegmentURI: func(index int, _, _ int64) string {
-			return appendQuery(fmt.Sprintf("seg/%d.m4s", index), tq)
-		},
+		DurationMS:       win.durationMS,
+		GridMS:           s.gridMS,
+		StartMS:          startMS,
+		InitURI:          appendQuery("init.mp4", tq),
+		SegmentURIPrefix: "seg/",
+		SegmentURISuffix: segSuffix,
 	})
 	return writeHLSPlaylist(w, r, body, err)
 }

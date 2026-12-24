@@ -357,6 +357,11 @@ CREATE TABLE IF NOT EXISTS entities (
     UNIQUE (kind, norm_name)
 );
 
+-- Byte-order prefix index enables bounded B-tree range scans for autocomplete
+-- person prefix queries under generic prepared statement plans.
+CREATE INDEX IF NOT EXISTS entities_kind_norm_name_c_idx
+    ON entities (kind, norm_name COLLATE "C");
+
 CREATE TABLE IF NOT EXISTS item_entities (
     item_id        BIGINT NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
     entity_id      BIGINT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,

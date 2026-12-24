@@ -145,14 +145,7 @@ func RegisterAll(deps Deps) {
 				return err
 			}
 		}
-		if deps.Catalog != nil {
-			smallDelta := !payload.Force && stats.MarkedMissing == 0 && len(stats.ItemIDs) > 0 && len(stats.ItemIDs) <= 32
-			if payload.Force || stats.MarkedMissing > 0 || (stats.Upserted > 0 && !smallDelta) {
-				_ = deps.Catalog.RefreshLibrary(ctx, payload.LibraryID)
-			} else if smallDelta && deps.Notifier == nil {
-				_ = deps.Catalog.RefreshItems(ctx, payload.LibraryID, stats.ItemIDs)
-			}
-		}
+		applyLibraryScanCatalogRefresh(ctx, deps, payload.LibraryID, payload.Force, stats)
 		return nil
 	})
 
@@ -298,6 +291,29 @@ func RegisterAll(deps Deps) {
 		return deps.Analyzer.RunMediaAnalysis(ctx, payload, deps.TargetResolver, deps.ExternalSubtitleStore)
 	})
 
+}
+
+// applyLibraryScanCatalogRefresh refreshes local catalog caches after a library
+// scan completes. When deps.Notifier is wired, CatalogProjector already applies
+// RefreshLibrary / RefreshItems from Scanner's OnCatalogDelta callback, so this
+// avoids double-refreshing the library while still honoring explicit Force scans
+// whose delta was absent or item-scoped.
+func applyLibraryScanCatalogRefresh(ctx context.Context, deps Deps, libraryID int64, force bool, stats ingest.ScanStats) {
+	if deps.Catalog == nil {
+		return
+	}
+	if deps.Notifier != nil {
+		if force && stats.MarkedMissing == 0 && (len(stats.ItemIDs) > 0 || (stats.Upserted == 0 && stats.Relocated == 0)) {
+			_ = deps.Catalog.RefreshLibrary(ctx, libraryID)
+		}
+		return
+	}
+	smallDelta := !force && stats.MarkedMissing == 0 && len(stats.ItemIDs) > 0 && len(stats.ItemIDs) <= 32
+	if force || stats.MarkedMissing > 0 || ((stats.Upserted > 0 || stats.Relocated > 0) && !smallDelta) {
+		_ = deps.Catalog.RefreshLibrary(ctx, libraryID)
+	} else if smallDelta {
+		_ = deps.Catalog.RefreshItems(ctx, libraryID, stats.ItemIDs)
+	}
 }
 
 // BuildTMDBScrapeRequest builds a metadata.ScrapeRequest by combining explicit

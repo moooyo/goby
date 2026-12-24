@@ -514,6 +514,10 @@ func (p *Pool) Close(ctx context.Context) error {
 		p.idleList[i] = nil
 	}
 	p.idleList = p.idleList[:0]
+	for i := range p.liveHelpers {
+		p.liveHelpers[i] = nil
+	}
+	p.liveHelpers = p.liveHelpers[:0]
 	p.idleMu.Unlock()
 
 	for _, h := range p.snapshotHelpers() {

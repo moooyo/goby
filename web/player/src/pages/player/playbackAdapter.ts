@@ -27,7 +27,8 @@ export interface PlaybackAdapter {
   attach(): void;
   selectAudioTrack(trackIndex: number): boolean;
   selectVideoVariant(target: 'auto' | number): boolean;
-  setNightMode?(enabled: boolean): void;
+  setNightMode?(enabled: boolean): boolean | void;
+  isDirectPcmActive?(): boolean;
   dispose(): void;
 }
 
@@ -310,8 +311,12 @@ export class MsePlaybackAdapter extends BaseVideoPlaybackAdapter {
     return this.nativePlayer?.selectVideoVariant(target) ?? false;
   }
 
-  setNightMode(enabled: boolean): void {
-    this.nativePlayer?.setNightMode(enabled);
+  setNightMode(enabled: boolean): boolean {
+    return this.nativePlayer?.setNightMode(enabled) ?? true;
+  }
+
+  isDirectPcmActive(): boolean {
+    return this.nativePlayer?.isDirectPcmActive() ?? false;
   }
 
   protected override teardownEngine(): void {

@@ -517,3 +517,96 @@ func TestASSPrecomputedSidecarAndZeroCopyFileHooks(t *testing.T) {
 		t.Fatalf("expected 0 full .ass reads even after ServeSubtitleFont, got %d", store.assGets.Load())
 	}
 }
+
+func TestServeSubtitleFontCachesDeterministicPassthroughs(t *testing.T) {
+	ctx := context.Background()
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	store := blob.NewMemoryStore()
+
+	assScript := "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello\n"
+	assKey, _, err := store.Put(ctx, strings.NewReader(assScript))
+	if err != nil {
+		t.Fatalf("put ass: %v", err)
+	}
+
+	woff2Orig := append([]byte("wOF2"), bytes.Repeat([]byte{0x11}, 512)...)
+	woff2Key, _, err := store.Put(ctx, bytes.NewReader(woff2Orig))
+	if err != nil {
+		t.Fatalf("put woff2: %v", err)
+	}
+
+	smallTTF := makeTestSFNT([]fontTestNameRec{
+		{platformID: 3, encodingID: 1, langID: 0x0409, nameID: 1, text: "TinyFont"},
+	}, 64)
+	smallTTFKey, _, err := store.Put(ctx, bytes.NewReader(smallTTF))
+	if err != nil {
+		t.Fatalf("put smallTTF: %v", err)
+	}
+
+	memBackend, _ := storage.NewMemoryBackendFromMap(map[string][]byte{"anime/ep3.mkv": []byte("mkv")})
+	asset := AssetMeta{
+		AssetID:       77,
+		RelPath:       "anime/ep3.mkv",
+		MediaRevision: 1,
+		Subtitles:     []SubtitleMeta{{Index: 2, Codec: "ass", Language: "en", BlobKey: assKey}},
+		Attachments: []AttachmentMeta{
+			{Filename: "Already.woff2", MimeType: "font/woff2", BlobKey: woff2Key},
+			{Filename: "Tiny.ttf", MimeType: "font/ttf", BlobKey: smallTTFKey},
+		},
+	}
+	svc, err := NewService(Config{
+		Signer:       signer,
+		DerivedBlobs: store,
+		Assets:       &mapAssetResolver{assets: map[int64]AssetMeta{77: asset}, backend: memBackend},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	var subsetCalls atomic.Int32
+	svc.SetExternalFontSubsetter(func(_ context.Context, src []byte, _ uint32, _ []uint32, _ string) ([]byte, string, error) {
+		subsetCalls.Add(1)
+		// Return a subset larger than or equal to original to trigger deterministic passthrough caching.
+		return append([]byte("wOF2"), make([]byte, len(src)+16)...), "font/woff2", nil
+	})
+
+	tok, _, err := signer.Sign(ticket.Claims{
+		UserID: 1, SessionID: 1, AssetID: 77, MediaRevision: 1, AllowedPrefix: "/media/v1/assets/77/",
+	}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	h := svc.Handler()
+
+	// 1. Already-WOFF2 font: never invokes subsetter and caches passthrough decision.
+	woff2URL := buildSubtitleFontURL(77, 2, woff2Key, 0, tok)
+	for range 3 {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, woff2URL, nil))
+		if rec.Code != http.StatusOK || rec.Header().Get("X-Goby-Font-Subset") != "passthrough" || !bytes.Equal(rec.Body.Bytes(), woff2Orig) {
+			t.Fatalf("woff2 passthrough status=%d hdr=%q len=%d", rec.Code, rec.Header().Get("X-Goby-Font-Subset"), rec.Body.Len())
+		}
+	}
+	if subsetCalls.Load() != 0 {
+		t.Fatalf("already-WOFF2 invoked subsetter %d times, want 0", subsetCalls.Load())
+	}
+
+	// 2. subset >= orig: invokes subsetter ONCE, then caches passthrough for subsequent requests.
+	tinyURL := buildSubtitleFontURL(77, 2, smallTTFKey, 0, tok)
+	for range 4 {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tinyURL, nil))
+		if rec.Code != http.StatusOK || rec.Header().Get("X-Goby-Font-Subset") != "passthrough" || !bytes.Equal(rec.Body.Bytes(), smallTTF) {
+			t.Fatalf("tiny passthrough status=%d hdr=%q len=%d", rec.Code, rec.Header().Get("X-Goby-Font-Subset"), rec.Body.Len())
+		}
+	}
+	if subsetCalls.Load() != 1 {
+		t.Fatalf("subset>=orig invoked subsetter %d times across 4 requests, want 1", subsetCalls.Load())
+	}
+}

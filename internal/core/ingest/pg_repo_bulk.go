@@ -439,14 +439,11 @@ func (r *PGRepository) upsertAssetsBulkTx(
 			return cmp.Or(cmp.Compare(a.VersionID, b.VersionID), cmp.Compare(a.PartIndex, b.PartIndex))
 		})
 	}
-	if err := copyUpsertPlayableSegmentsTx(ctx, tx, segments); err != nil {
-		return nil, err
-	}
+	postBatch := &pgx.Batch{}
+	queuePlayableSegmentRows(postBatch, segments)
 	for _, seg := range segments {
 		affectedVersionIDs = append(affectedVersionIDs, seg.VersionID)
 	}
-
-	postBatch := &pgx.Batch{}
 	pg.QueueRefreshVersionSummaries(postBatch, affectedVersionIDs)
 
 	if len(orderings) > 0 {
@@ -1141,9 +1138,12 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 	return assetIDByPath, revByPath, nil
 }
 
-const upsertPlayableSegmentRowSQL = `
+const bulkUpsertPlayableSegmentsSQL = `
 		INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
-		VALUES ($1, $2, $3, $4, $5)
+		SELECT u.version_id, u.part_index, u.asset_id, u.start_ms, u.end_ms
+		FROM unnest($1::bigint[], $2::integer[], $3::bigint[], $4::bigint[], $5::bigint[])
+		    AS u(version_id, part_index, asset_id, start_ms, end_ms)
+		ORDER BY u.version_id ASC, u.part_index ASC
 		ON CONFLICT (version_id, part_index) DO UPDATE SET
 			asset_id = EXCLUDED.asset_id,
 			start_ms = EXCLUDED.start_ms,
@@ -1152,39 +1152,23 @@ const upsertPlayableSegmentRowSQL = `
 		   OR playable_segments.start_ms IS DISTINCT FROM EXCLUDED.start_ms
 		   OR playable_segments.end_ms   IS DISTINCT FROM EXCLUDED.end_ms`
 
-var playableSegmentCopyCols = []string{"version_id", "part_index", "asset_id", "start_ms", "end_ms"}
-
-func copyUpsertPlayableSegmentsTx(ctx context.Context, tx pgx.Tx, segments []bulkPlayableSegment) error {
-	if len(segments) == 0 {
-		return nil
-	}
-	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS _goby_stage_segments (LIKE playable_segments) ON COMMIT DELETE ROWS`); err != nil {
-		return err
-	}
-	if _, err := tx.CopyFrom(ctx, pgx.Identifier{"_goby_stage_segments"}, playableSegmentCopyCols, pgx.CopyFromSlice(len(segments), func(i int) ([]any, error) {
-		s := segments[i]
-		return []any{s.VersionID, s.PartIndex, s.AssetID, s.StartMS, s.EndMS}, nil
-	})); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
-		SELECT version_id, part_index, asset_id, start_ms, end_ms
-		FROM _goby_stage_segments
-		ORDER BY version_id ASC, part_index ASC
-		ON CONFLICT (version_id, part_index) DO UPDATE SET
-			asset_id = EXCLUDED.asset_id,
-			start_ms = EXCLUDED.start_ms,
-			end_ms   = EXCLUDED.end_ms
-		WHERE playable_segments.asset_id IS DISTINCT FROM EXCLUDED.asset_id
-		   OR playable_segments.start_ms IS DISTINCT FROM EXCLUDED.start_ms
-		   OR playable_segments.end_ms   IS DISTINCT FROM EXCLUDED.end_ms`)
-	return err
-}
-
 func queuePlayableSegmentRows(pgBatch *pgx.Batch, segments []bulkPlayableSegment) {
-	for _, s := range segments {
-		pgBatch.Queue(upsertPlayableSegmentRowSQL, s.VersionID, s.PartIndex, s.AssetID, s.StartMS, s.EndMS)
+	for start := 0; start < len(segments); start += maxBulkUnnestRows {
+		chunk := segments[start:min(start+maxBulkUnnestRows, len(segments))]
+		n := len(chunk)
+		versionIDs := make([]int64, n)
+		partIndices := make([]int32, n)
+		assetIDs := make([]int64, n)
+		startMS := make([]int64, n)
+		endMS := make([]int64, n)
+		for i, s := range chunk {
+			versionIDs[i] = s.VersionID
+			partIndices[i] = int32(s.PartIndex)
+			assetIDs[i] = s.AssetID
+			startMS[i] = s.StartMS
+			endMS[i] = s.EndMS
+		}
+		pgBatch.Queue(bulkUpsertPlayableSegmentsSQL, versionIDs, partIndices, assetIDs, startMS, endMS)
 	}
 }
 

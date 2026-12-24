@@ -26,9 +26,17 @@ const (
 	staleBurnSubTmpAge               = 5 * time.Minute
 )
 
+type burnSubDirState struct {
+	initialized  bool
+	entries      map[string]*burnSubCacheEntry // keyed by clean full path
+	totalBytes   int64
+	lastTmpSweep time.Time
+}
+
 var (
 	globalBurnSubMu   sync.Mutex
 	globalBurnSubPins = make(map[string]int)
+	globalBurnSubDirs = make(map[string]*burnSubDirState)
 )
 
 func pinBurnSubPathLocked(p string) {
@@ -303,6 +311,7 @@ func (c *BurnSubtitleCache) materializeSubtitle(ctx context.Context, subs []Burn
 			touchNow = c.now()
 		}
 		_ = os.Chtimes(dst, touchNow, touchNow)
+		touchBurnSubEntryLocked(dir, dst, touchNow)
 		if pin {
 			pinBurnSubPathLocked(dst)
 		}
@@ -322,6 +331,7 @@ func (c *BurnSubtitleCache) materializeSubtitle(ctx context.Context, subs []Burn
 		return "", err
 	}
 	tmpName := tmp.Name()
+	var writtenBytes int64
 	if convertCodec != "" {
 		raw, readErr := io.ReadAll(io.LimitReader(rc, maxBytes+1))
 		if readErr != nil {
@@ -350,6 +360,7 @@ func (c *BurnSubtitleCache) materializeSubtitle(ctx context.Context, subs []Burn
 			_ = os.Remove(tmpName)
 			return "", werr
 		}
+		writtenBytes = int64(len(converted))
 	} else {
 		written, copyErr := io.Copy(tmp, io.LimitReader(rc, maxBytes+1))
 		if copyErr != nil {
@@ -362,6 +373,7 @@ func (c *BurnSubtitleCache) materializeSubtitle(ctx context.Context, subs []Burn
 			_ = os.Remove(tmpName)
 			return "", fmt.Errorf("subtitle blob %s exceeds burn-in cache cap (%d > %d bytes)", target.BlobKey, written, maxBytes)
 		}
+		writtenBytes = written
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
@@ -369,16 +381,21 @@ func (c *BurnSubtitleCache) materializeSubtitle(ctx context.Context, subs []Burn
 	}
 
 	globalBurnSubMu.Lock()
-	defer globalBurnSubMu.Unlock()
-
 	if err := os.Rename(tmpName, dst); err != nil {
 		_ = os.Remove(tmpName)
 		if _, statErr := os.Stat(dst); statErr == nil {
+			touchNow := time.Now()
+			if c.now != nil {
+				touchNow = c.now()
+			}
+			touchBurnSubEntryLocked(dir, dst, touchNow)
 			if pin {
 				pinBurnSubPathLocked(dst)
 			}
+			globalBurnSubMu.Unlock()
 			return dst, nil
 		}
+		globalBurnSubMu.Unlock()
 		return "", err
 	}
 	touchNow := time.Now()
@@ -386,10 +403,15 @@ func (c *BurnSubtitleCache) materializeSubtitle(ctx context.Context, subs []Burn
 		touchNow = c.now()
 	}
 	_ = os.Chtimes(dst, touchNow, touchNow)
+	recordBurnSubEntryLocked(dir, dst, writtenBytes, touchNow, false)
 	if pin {
 		pinBurnSubPathLocked(dst)
 	}
-	evictBurnSubCacheLocked(dir, dst, "", evictBytes, maxFiles, touchNow)
+	needTmpSweep := evictBurnSubCacheLocked(dir, dst, "", evictBytes, maxFiles, touchNow)
+	globalBurnSubMu.Unlock()
+	if needTmpSweep {
+		sweepStaleBurnSubTmp(dir, touchNow)
+	}
 	return dst, nil
 }
 
@@ -506,6 +528,7 @@ func (c *BurnSubtitleCache) materializeFonts(
 	if len(missingFonts) == 0 && len(sharedRefFonts) == 0 && existingCount > 0 {
 		touchNow := nowFn()
 		_ = os.Chtimes(fontsDir, touchNow, touchNow)
+		touchBurnSubEntryLocked(baseDir, fontsDir, touchNow)
 		if pin {
 			pinBurnSubPathLocked(fontsDir)
 		}
@@ -528,6 +551,7 @@ func (c *BurnSubtitleCache) materializeFonts(
 	}()
 
 	stagedCount := 0
+	var stagedBytes int64
 	var firstErr error
 	for _, att := range missingFonts {
 		rc, _, getErr := c.derivedBlobs.Get(ctx, att.BlobKey)
@@ -568,6 +592,7 @@ func (c *BurnSubtitleCache) materializeFonts(
 			continue
 		}
 		stagedCount++
+		stagedBytes += written
 	}
 
 	if len(sharedRefFonts) > 0 && c.sharedFonts != nil {
@@ -575,6 +600,10 @@ func (c *BurnSubtitleCache) materializeFonts(
 		stagedCount += n
 		if sErr != nil && firstErr == nil {
 			firstErr = sErr
+		}
+		if n > 0 {
+			// Measure exact staged directory size outside globalBurnSubMu.
+			stagedBytes, _ = measureBurnSubDir(stageDir, time.Time{})
 		}
 	}
 
@@ -585,21 +614,25 @@ func (c *BurnSubtitleCache) materializeFonts(
 	// Commit staged files atomically under globalBurnSubMu and enforce the
 	// bounded byte/entry budget across both subtitle files and font subdirs.
 	globalBurnSubMu.Lock()
-	defer globalBurnSubMu.Unlock()
 
 	materialized := existingCount
+	renamedFresh := false
+	var movedDeltaBytes int64
 	if stagedCount > 0 {
 		if _, statErr := os.Stat(fontsDir); os.IsNotExist(statErr) {
 			if rerr := os.Rename(stageDir, fontsDir); rerr == nil {
 				stageDir = ""
 				materialized += stagedCount
+				renamedFresh = true
 			} else {
 				if mkErr := os.MkdirAll(fontsDir, 0o700); mkErr != nil {
 					if firstErr == nil {
 						firstErr = mkErr
 					}
 				} else {
-					materialized += moveStagedFontFiles(stageDir, fontsDir, &firstErr)
+					m, delta := moveStagedFontFiles(stageDir, fontsDir, &firstErr)
+					materialized += m
+					movedDeltaBytes += delta
 				}
 			}
 		} else {
@@ -608,38 +641,59 @@ func (c *BurnSubtitleCache) materializeFonts(
 					firstErr = mkErr
 				}
 			} else {
-				materialized += moveStagedFontFiles(stageDir, fontsDir, &firstErr)
+				m, delta := moveStagedFontFiles(stageDir, fontsDir, &firstErr)
+				materialized += m
+				movedDeltaBytes += delta
 			}
 		}
 	}
 
 	if materialized == 0 {
+		globalBurnSubMu.Unlock()
 		return "", firstErr
 	}
 	touchNow := nowFn()
 	_ = os.Chtimes(fontsDir, touchNow, touchNow)
+	if renamedFresh {
+		recordBurnSubEntryLocked(baseDir, fontsDir, stagedBytes, touchNow, true)
+	} else if movedDeltaBytes != 0 {
+		addBurnSubDirBytesLocked(baseDir, fontsDir, movedDeltaBytes, touchNow)
+	} else {
+		touchBurnSubEntryLocked(baseDir, fontsDir, touchNow)
+	}
 	if pin {
 		pinBurnSubPathLocked(fontsDir)
 	}
-	evictBurnSubCacheLocked(baseDir, fontsDir, burnSubPath, evictBytes, maxFiles, touchNow)
+	needTmpSweep := evictBurnSubCacheLocked(baseDir, fontsDir, burnSubPath, evictBytes, maxFiles, touchNow)
+	globalBurnSubMu.Unlock()
+	if needTmpSweep {
+		sweepStaleBurnSubTmp(baseDir, touchNow)
+	}
 	return fontsDir, nil
 }
 
-func moveStagedFontFiles(stageDir, fontsDir string, firstErr *error) int {
+func moveStagedFontFiles(stageDir, fontsDir string, firstErr *error) (moved int, deltaBytes int64) {
 	entries, err := os.ReadDir(stageDir)
 	if err != nil {
 		if *firstErr == nil {
 			*firstErr = err
 		}
-		return 0
+		return 0, 0
 	}
-	moved := 0
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		src := filepath.Join(stageDir, e.Name())
 		dst := filepath.Join(fontsDir, e.Name())
+		var srcSize int64
+		if info, ierr := e.Info(); ierr == nil && info.Size() > 0 {
+			srcSize = info.Size()
+		}
+		var prevSize int64
+		if dstInfo, serr := os.Stat(dst); serr == nil && dstInfo.Size() > 0 {
+			prevSize = dstInfo.Size()
+		}
 		if rerr := os.Rename(src, dst); rerr != nil {
 			_ = os.Remove(src)
 			if _, existsErr := os.Stat(dst); existsErr == nil {
@@ -649,9 +703,10 @@ func moveStagedFontFiles(stageDir, fontsDir string, firstErr *error) int {
 			}
 		} else {
 			moved++
+			deltaBytes += srcSize - prevSize
 		}
 	}
-	return moved
+	return moved, deltaBytes
 }
 
 func (c *BurnSubtitleCache) getSubtitleSidecar(ctx context.Context, blobKey, suffix string) ([]byte, error) {
@@ -729,49 +784,149 @@ func measureBurnSubDir(dirPath string, dirModTime time.Time) (int64, time.Time) 
 	return total, latest
 }
 
-func evictBurnSubCacheLocked(dir, keepPath, keepPath2 string, maxBytes int64, maxFiles int, now time.Time) {
+func ensureBurnSubDirStateLocked(dir string, now time.Time) (*burnSubDirState, bool) {
+	cleanDir := filepath.Clean(dir)
+	st := globalBurnSubDirs[cleanDir]
+	if st != nil && st.initialized {
+		return st, false
+	}
+	if st == nil {
+		st = &burnSubDirState{entries: make(map[string]*burnSubCacheEntry)}
+		globalBurnSubDirs[cleanDir] = st
+	} else {
+		st.entries = make(map[string]*burnSubCacheEntry)
+		st.totalBytes = 0
+	}
+
+	entries, err := os.ReadDir(cleanDir)
+	if err == nil {
+		for _, entry := range entries {
+			fullPath := filepath.Join(cleanDir, entry.Name())
+			info, statErr := entry.Info()
+			if statErr != nil {
+				continue
+			}
+			if strings.HasSuffix(entry.Name(), ".tmp") {
+				if now.Sub(info.ModTime()) > staleBurnSubTmpAge {
+					_ = os.RemoveAll(fullPath)
+				}
+				continue
+			}
+			if entry.IsDir() {
+				sz, latestMod := measureBurnSubDir(fullPath, info.ModTime())
+				st.totalBytes += sz
+				st.entries[fullPath] = &burnSubCacheEntry{
+					path:    fullPath,
+					size:    sz,
+					modTime: latestMod,
+					isDir:   true,
+				}
+				continue
+			}
+			sz := max(int64(0), info.Size())
+			st.totalBytes += sz
+			st.entries[fullPath] = &burnSubCacheEntry{
+				path:    fullPath,
+				size:    sz,
+				modTime: info.ModTime(),
+			}
+		}
+	}
+	st.initialized = true
+	st.lastTmpSweep = now
+	return st, true
+}
+
+func recordBurnSubEntryLocked(dir, fullPath string, size int64, modTime time.Time, isDir bool) {
+	st := globalBurnSubDirs[filepath.Clean(dir)]
+	if st == nil || !st.initialized {
+		return
+	}
+	cleanPath := filepath.Clean(fullPath)
+	sz := max(int64(0), size)
+	if prev, ok := st.entries[cleanPath]; ok {
+		st.totalBytes -= prev.size
+	}
+	st.entries[cleanPath] = &burnSubCacheEntry{
+		path:    cleanPath,
+		size:    sz,
+		modTime: modTime,
+		isDir:   isDir,
+	}
+	st.totalBytes += sz
+	if st.totalBytes < 0 {
+		st.totalBytes = 0
+	}
+}
+
+func addBurnSubDirBytesLocked(dir, fullPath string, deltaBytes int64, modTime time.Time) {
+	st := globalBurnSubDirs[filepath.Clean(dir)]
+	if st == nil || !st.initialized {
+		return
+	}
+	cleanPath := filepath.Clean(fullPath)
+	if prev, ok := st.entries[cleanPath]; ok {
+		next := max(int64(0), prev.size+deltaBytes)
+		st.totalBytes += next - prev.size
+		if st.totalBytes < 0 {
+			st.totalBytes = 0
+		}
+		prev.size = next
+		prev.modTime = modTime
+		return
+	}
+	sz := max(int64(0), deltaBytes)
+	st.entries[cleanPath] = &burnSubCacheEntry{
+		path:    cleanPath,
+		size:    sz,
+		modTime: modTime,
+		isDir:   true,
+	}
+	st.totalBytes += sz
+}
+
+func touchBurnSubEntryLocked(dir, fullPath string, modTime time.Time) {
+	st := globalBurnSubDirs[filepath.Clean(dir)]
+	if st == nil || !st.initialized {
+		return
+	}
+	if ent, ok := st.entries[filepath.Clean(fullPath)]; ok {
+		ent.modTime = modTime
+	}
+}
+
+func sweepStaleBurnSubTmp(dir string, now time.Time) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	items := make([]burnSubCacheEntry, 0, len(entries))
-	var totalBytes int64
 	for _, entry := range entries {
-		fullPath := filepath.Join(dir, entry.Name())
+		if !strings.HasSuffix(entry.Name(), ".tmp") {
+			continue
+		}
 		info, statErr := entry.Info()
 		if statErr != nil {
 			continue
 		}
-		if strings.HasSuffix(entry.Name(), ".tmp") {
-			if now.Sub(info.ModTime()) > staleBurnSubTmpAge {
-				_ = os.RemoveAll(fullPath)
-			}
-			continue
+		if now.Sub(info.ModTime()) > staleBurnSubTmpAge {
+			_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
 		}
-		if entry.IsDir() {
-			sz, latestMod := measureBurnSubDir(fullPath, info.ModTime())
-			totalBytes += sz
-			items = append(items, burnSubCacheEntry{
-				path:    fullPath,
-				size:    sz,
-				modTime: latestMod,
-				isDir:   true,
-			})
-			continue
-		}
-		sz := info.Size()
-		if sz < 0 {
-			sz = 0
-		}
-		totalBytes += sz
-		items = append(items, burnSubCacheEntry{
-			path:    fullPath,
-			size:    sz,
-			modTime: info.ModTime(),
-		})
 	}
-	if totalBytes <= maxBytes && len(items) <= maxFiles {
-		return
+}
+
+func evictBurnSubCacheLocked(dir, keepPath, keepPath2 string, maxBytes int64, maxFiles int, now time.Time) (needTmpSweep bool) {
+	st, scanned := ensureBurnSubDirStateLocked(dir, now)
+	if !scanned && now.Sub(st.lastTmpSweep) >= staleBurnSubTmpAge {
+		needTmpSweep = true
+		st.lastTmpSweep = now
+	}
+	if st.totalBytes <= maxBytes && len(st.entries) <= maxFiles {
+		return needTmpSweep
+	}
+
+	items := make([]burnSubCacheEntry, 0, len(st.entries))
+	for _, ent := range st.entries {
+		items = append(items, *ent)
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if !items[i].modTime.Equal(items[j].modTime) {
@@ -779,12 +934,18 @@ func evictBurnSubCacheLocked(dir, keepPath, keepPath2 string, maxBytes int64, ma
 		}
 		return items[i].path < items[j].path
 	})
-	remaining := len(items)
+
+	cleanKeep1 := filepath.Clean(keepPath)
+	cleanKeep2 := ""
+	if keepPath2 != "" {
+		cleanKeep2 = filepath.Clean(keepPath2)
+	}
+
 	for _, item := range items {
-		if totalBytes <= maxBytes && remaining <= maxFiles {
+		if st.totalBytes <= maxBytes && len(st.entries) <= maxFiles {
 			break
 		}
-		if item.path == keepPath || (keepPath2 != "" && item.path == keepPath2) || isBurnSubPathPinnedLocked(item.path) {
+		if item.path == cleanKeep1 || (cleanKeep2 != "" && item.path == cleanKeep2) || isBurnSubPathPinnedLocked(item.path) {
 			continue
 		}
 		var rmErr error
@@ -794,8 +955,16 @@ func evictBurnSubCacheLocked(dir, keepPath, keepPath2 string, maxBytes int64, ma
 			rmErr = os.Remove(item.path)
 		}
 		if rmErr == nil || os.IsNotExist(rmErr) {
-			totalBytes -= item.size
-			remaining--
+			delete(st.entries, item.path)
+			st.totalBytes -= item.size
+			if st.totalBytes < 0 {
+				st.totalBytes = 0
+			}
+			if !scanned {
+				needTmpSweep = true
+				st.lastTmpSweep = now
+			}
 		}
 	}
+	return needTmpSweep
 }

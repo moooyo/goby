@@ -40,7 +40,7 @@ func (s *Service) UpdateEdition(ctx context.Context, itemID, versionID, revision
 		return EditionState{}, err
 	}
 	s.InvalidateDetail(itemID)
-	s.notifyCatalogChanged(ctx, CatalogDelta{LibraryID: libraryID, ItemIDs: []int64{itemID}})
+	s.notifyCatalogChanged(ctx, CatalogDelta{LibraryID: libraryID, ItemIDs: []int64{itemID}, Reason: "edition"})
 	return state, nil
 }
 

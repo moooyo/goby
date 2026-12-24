@@ -81,8 +81,9 @@ type observedRoute struct {
 }
 
 type decisionShard struct {
-	entries atomic.Pointer[map[decisionKey]*observedRoute]
-	_       [120]byte // pad to 128B cache line to avoid false sharing
+	mu      sync.RWMutex
+	entries map[decisionKey]*observedRoute
+	_       [96]byte // pad to 128B cache line to avoid false sharing
 }
 
 type ringSlot struct {
@@ -91,9 +92,10 @@ type ringSlot struct {
 }
 
 // DecisionLog bounds both planning traces and their execution lookup index.
-// Record, Recent, and Summary synchronize on mu, while Observe (invoked on
-// every media HTTP segment request) is completely lock-free across 64 padded
-// copy-on-write shards and atomic observed-state pointers.
+// Record, Recent, and Summary synchronize ring state on mu while updating
+// per-shard observation maps in-place with zero map cloning. Observe (invoked
+// on every media HTTP segment request) acquires only a shared per-shard RLock
+// across 64 padded shards and updates route state via lock-free atomic CAS.
 type DecisionLog struct {
 	shards   [decisionShardCount]decisionShard
 	mu       sync.RWMutex
@@ -121,14 +123,15 @@ func NewDecisionLog(capacity int) *DecisionLog {
 func (l *DecisionLog) indexedCount() int {
 	total := 0
 	for i := range l.shards {
-		if mp := l.shards[i].entries.Load(); mp != nil {
-			total += len(*mp)
-		}
+		sh := &l.shards[i]
+		sh.mu.RLock()
+		total += len(sh.entries)
+		sh.mu.RUnlock()
 	}
 	return total
 }
 
-func (l *DecisionLog) updateShardLocked(
+func (l *DecisionLog) updateShard(
 	shardIdx int,
 	delKey decisionKey,
 	delObs *observedRoute,
@@ -136,39 +139,17 @@ func (l *DecisionLog) updateShardLocked(
 	addObs *observedRoute,
 ) {
 	sh := &l.shards[shardIdx]
-	curPtr := sh.entries.Load()
-	var cur map[decisionKey]*observedRoute
-	if curPtr != nil {
-		cur = *curPtr
+	sh.mu.Lock()
+	if delObs != nil && sh.entries != nil && sh.entries[delKey] == delObs {
+		delete(sh.entries, delKey)
 	}
-
-	shouldDelete := delObs != nil && cur[delKey] == delObs
-	if !shouldDelete && addObs == nil {
-		return
-	}
-
-	nextCap := len(cur)
 	if addObs != nil {
-		nextCap++
-	}
-	if shouldDelete && nextCap > 0 {
-		nextCap--
-	}
-	if nextCap == 0 {
-		sh.entries.Store(nil)
-		return
-	}
-	next := make(map[decisionKey]*observedRoute, nextCap)
-	for k, v := range cur {
-		if shouldDelete && k == delKey {
-			continue
+		if sh.entries == nil {
+			sh.entries = make(map[decisionKey]*observedRoute, 8)
 		}
-		next[k] = v
+		sh.entries[addKey] = addObs
 	}
-	if addObs != nil {
-		next[addKey] = addObs
-	}
-	sh.entries.Store(&next)
+	sh.mu.Unlock()
 }
 
 // Record appends trace to the bounded ring buffer and updates cumulative counters.
@@ -177,16 +158,6 @@ func (l *DecisionLog) Record(trace DecisionTrace) {
 	if l == nil {
 		return
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	capN := len(l.ring)
-	if capN == 0 {
-		capN = DefaultDecisionLogCapacity
-		l.ring = make([]ringSlot, capN)
-	}
-
-	old := l.ring[l.head]
 	var newObs *observedRoute
 	if trace.PlaybackID > 0 {
 		newObs = &observedRoute{}
@@ -199,19 +170,14 @@ func (l *DecisionLog) Record(trace DecisionTrace) {
 		}
 	}
 
-	oldActive := old.trace.PlaybackID > 0 && old.obs != nil
-	newActive := newObs != nil
-	if oldActive && newActive && decisionShardIndex(old.trace.PlaybackID) == decisionShardIndex(trace.PlaybackID) {
-		l.updateShardLocked(decisionShardIndex(trace.PlaybackID), old.trace.key(), old.obs, trace.key(), newObs)
-	} else {
-		if oldActive {
-			l.updateShardLocked(decisionShardIndex(old.trace.PlaybackID), old.trace.key(), old.obs, decisionKey{}, nil)
-		}
-		if newActive {
-			l.updateShardLocked(decisionShardIndex(trace.PlaybackID), decisionKey{}, nil, trace.key(), newObs)
-		}
+	l.mu.Lock()
+	capN := len(l.ring)
+	if capN == 0 {
+		capN = DefaultDecisionLogCapacity
+		l.ring = make([]ringSlot, capN)
 	}
 
+	old := l.ring[l.head]
 	l.ring[l.head] = ringSlot{trace: trace, obs: newObs}
 	l.head = (l.head + 1) % capN
 	if l.count < capN {
@@ -231,21 +197,36 @@ func (l *DecisionLog) Record(trace DecisionTrace) {
 	if trace.TranscodeReason != "" {
 		l.byReason[trace.TranscodeReason]++
 	}
+
+	oldActive := old.trace.PlaybackID > 0 && old.obs != nil
+	newActive := newObs != nil
+	if oldActive && newActive && decisionShardIndex(old.trace.PlaybackID) == decisionShardIndex(trace.PlaybackID) {
+		l.updateShard(decisionShardIndex(trace.PlaybackID), old.trace.key(), old.obs, trace.key(), newObs)
+	} else {
+		if oldActive {
+			l.updateShard(decisionShardIndex(old.trace.PlaybackID), old.trace.key(), old.obs, decisionKey{}, nil)
+		}
+		if newActive {
+			l.updateShard(decisionShardIndex(trace.PlaybackID), decisionKey{}, nil, trace.key(), newObs)
+		}
+	}
+	l.mu.Unlock()
 }
 
 // Observe records only what this node witnessed. A served route does not
 // establish hardware execution, nor does it prove the client presented a frame.
-// Observe is completely lock-free and allocates zero bytes once steady-state
-// routes are recorded.
+// Observe allocates zero bytes once steady-state routes are recorded.
 func (l *DecisionLog) Observe(playbackID, intent, assetID int64, video, audio string, presented bool) {
 	if l == nil || playbackID <= 0 {
 		return
 	}
-	mp := l.shards[decisionShardIndex(playbackID)].entries.Load()
-	if mp == nil {
-		return
+	sh := &l.shards[decisionShardIndex(playbackID)]
+	sh.mu.RLock()
+	var obs *observedRoute
+	if sh.entries != nil {
+		obs = sh.entries[decisionKey{playbackID: playbackID, intent: intent, assetID: assetID}]
 	}
-	obs := (*mp)[decisionKey{playbackID: playbackID, intent: intent, assetID: assetID}]
+	sh.mu.RUnlock()
 	if obs == nil {
 		return
 	}

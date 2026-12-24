@@ -2394,7 +2394,7 @@ mod tests {
         assert!(res1.ok, "window 1 failed: {:?}", res1);
         assert_eq!(res1.frames, 60);
         assert!(
-            hw.has_persistent_caches(),
+            hw.cached_stream.borrow().is_some(),
             "CPU pipeline must cache warm stream session after window 1"
         );
 
