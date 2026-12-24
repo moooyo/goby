@@ -10,7 +10,7 @@ Goby is a single-instance Linux media server for Web Player, Web Admin, and thir
 - [Library, storage and recovery](docs/architecture/library-and-storage.md) — 4-layer logical catalog, physical evidence, local derivative caches, and PostgreSQL backup.
 - [Playback, delivery and compute](docs/architecture/playback.md) — direct play, track-independent CMAF/MSE, fixed-grid video transcode, WASM audio, and in-place seek.
 - [Native and Media API](docs/api/v1-openapi.json) and [Admin API](docs/api/admin-v1-openapi.json) — OpenAPI contracts.
-- [Capacity measurements](docs/benchmarks/execution-boundaries.md) and [v9 A/B benchmarks](docs/benchmarks/v9-architecture-convergence.md) — tested loads, execution boundaries, and v8 → v9 measurements.
+- [Capacity measurements](docs/benchmarks/execution-boundaries.md), [v11 benchmarks](docs/benchmarks/v11-architecture-hardening-and-optimization.md), and [v9 A/B benchmarks](docs/benchmarks/v9-architecture-convergence.md) — tested loads, execution boundaries, and v9 → v11 measurements.
 - [Decision archive](docs/history/README.md) — historical RFCs and verification records.
 
 ## Deployment
