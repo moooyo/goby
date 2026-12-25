@@ -757,3 +757,270 @@ func TestPG17DelayedHeartbeatFenceAndConcurrentNonCompletedStop(t *testing.T) {
 		t.Fatalf("non-duplicate stop count = %d, want 1", got)
 	}
 }
+
+func TestPGProgressAndBatchSQLGuardsAndOrdering(t *testing.T) {
+	// F-P0-1: pgUpsertProgressBatchSQL must join users so deleted users never cause FK 23503 poison-pill loops.
+	if !strings.Contains(pgUpsertProgressBatchSQL, "JOIN users usr ON usr.id = u.user_id") {
+		t.Fatalf("pgUpsertProgressBatchSQL missing users INNER JOIN guard:\n%s", pgUpsertProgressBatchSQL)
+	}
+	// F-P2-3: explicit canonical lock order inside both batch SQL statements.
+	if !strings.Contains(pgUpsertProgressBatchSQL, "ORDER BY u.user_id ASC, u.item_id ASC") {
+		t.Fatalf("pgUpsertProgressBatchSQL missing explicit ORDER BY u.user_id ASC, u.item_id ASC:\n%s", pgUpsertProgressBatchSQL)
+	}
+	if !strings.Contains(pgUpsertBatchSQL, "ORDER BY u.user_id ASC, u.item_id ASC") {
+		t.Fatalf("pgUpsertBatchSQL missing explicit ORDER BY u.user_id ASC, u.item_id ASC:\n%s", pgUpsertBatchSQL)
+	}
+
+	// Verify ItemState canonical comparator orders by (UserID, ItemID, LastPlayedUnix).
+	states := []ItemState{
+		{UserID: 9, ItemID: 1, LastPlayedUnix: 200},
+		{UserID: 3, ItemID: 5, LastPlayedUnix: 300},
+		{UserID: 3, ItemID: 2, LastPlayedUnix: 100},
+		{UserID: 3, ItemID: 5, LastPlayedUnix: 100},
+	}
+	if isOrderedItemStatesByUserItem(states) {
+		t.Fatal("expected unsorted ItemState slice to report unordered")
+	}
+	slices.SortFunc(states, compareItemStateByUserItem)
+	if !isOrderedItemStatesByUserItem(states) {
+		t.Fatal("expected sorted ItemState slice to report ordered")
+	}
+	if states[0].UserID != 3 || states[0].ItemID != 2 ||
+		states[1].ItemID != 5 || states[1].LastPlayedUnix != 100 ||
+		states[2].ItemID != 5 || states[2].LastPlayedUnix != 300 ||
+		states[3].UserID != 9 {
+		t.Fatalf("unexpected ItemState canonical order: %+v", states)
+	}
+}
+
+func TestPG17DeletedUserProgressFlushSkipsWithoutPoisonPill(t *testing.T) {
+	pool := pgtest.Open(t)
+	ctx := t.Context()
+	pgtest.SeedUser(t, pool, 7, "alive", "user")
+	pgtest.SeedUser(t, pool, 8, "doomed", "user")
+	pgtest.SeedItem(t, pool, 42, 1, "movie", "Movie 42")
+
+	store := NewPGStore(pool)
+	svc := NewService(store, Config{NodeID: "node-poison", FlushInterval: time.Hour})
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	admAlive, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 1, UserID: 7, ItemID: 42, Now: t0})
+	if err != nil {
+		t.Fatalf("AdmitPlayback alive: %v", err)
+	}
+	admDoomed, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 2, UserID: 8, ItemID: 42, Now: t0})
+	if err != nil {
+		t.Fatalf("AdmitPlayback doomed: %v", err)
+	}
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: admAlive.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 42, PositionMS: 120_000, EventSeq: 1, Presented: true, Now: t0,
+	})
+	svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: admDoomed.PlaybackID, AuthSessionID: 2, UserID: 8, ItemID: 42, PositionMS: 90_000, EventSeq: 1, Presented: true, Now: t0,
+	})
+
+	// Delete user 8 before the background progress batch flushes.
+	if _, err := pool.Exec(ctx, `DELETE FROM users WHERE id = 8`); err != nil {
+		t.Fatalf("delete user 8: %v", err)
+	}
+
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("Flush with deleted user must succeed without FK 23503 error, got: %v", err)
+	}
+	if pending := svc.pendingProgressCount(); pending != 0 {
+		t.Fatalf("pendingProgressCount = %d after flush, want 0 (must not requeue poison pill)", pending)
+	}
+
+	stAlive, ok, err := store.Get(ctx, 7, 42)
+	if err != nil || !ok || stAlive.PositionMS != 120_000 {
+		t.Fatalf("surviving user progress = (%+v, ok=%v, err=%v), want PositionMS=120000", stAlive, ok, err)
+	}
+	if _, okDoomed, err := store.Get(ctx, 8, 42); err != nil || okDoomed {
+		t.Fatalf("deleted user should have no playstate row: ok=%v err=%v", okDoomed, err)
+	}
+}
+
+type blockingStopStore struct {
+	mu          sync.Mutex
+	inStop      chan struct{}
+	releaseStop chan struct{}
+	failNext    atomic.Bool
+	states      map[userItemKey]ItemState
+}
+
+func (b *blockingStopStore) UpsertBatch(_ context.Context, states []ItemState) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.states == nil {
+		b.states = make(map[userItemKey]ItemState)
+	}
+	for _, s := range states {
+		b.states[userItemKey{userID: s.UserID, itemID: s.ItemID}] = s
+	}
+	return nil
+}
+
+func (b *blockingStopStore) Get(_ context.Context, userID, itemID int64) (ItemState, bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.states[userItemKey{userID: userID, itemID: itemID}]
+	return st, ok, nil
+}
+
+func (b *blockingStopStore) CommitPlaybackStop(_ context.Context, req StopPlaybackRequest, wasPresented, completed bool) (ItemState, bool, error) {
+	if b.inStop != nil {
+		select {
+		case b.inStop <- struct{}{}:
+		default:
+		}
+	}
+	if b.releaseStop != nil {
+		<-b.releaseStop
+	}
+	if b.failNext.Swap(false) {
+		return ItemState{}, false, errors.New("transient pg error")
+	}
+	st := ItemState{
+		UserID:             req.UserID,
+		ItemID:             req.ItemID,
+		Watched:            completed,
+		PositionMS:         req.PositionMS,
+		LastPlayedUnix:     req.Now.UTC().UnixMilli(),
+		EventUnixMS:        req.Now.UTC().UnixMilli(),
+		LastPlaybackID:     req.PlaybackID,
+		LastStopReason:     string(req.Reason),
+		TerminalPlaybackID: req.PlaybackID,
+	}
+	if completed {
+		st.PositionMS = 0
+		st.PlayCount = 1
+	}
+	if wasPresented {
+		b.mu.Lock()
+		if b.states == nil {
+			b.states = make(map[userItemKey]ItemState)
+		}
+		b.states[userItemKey{userID: req.UserID, itemID: req.ItemID}] = st
+		b.mu.Unlock()
+	}
+	return st, false, nil
+}
+
+func TestStopPlaybackFencesInFlightProgressOverlayAndRollsBackOnTransientError(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+
+	store := &blockingStopStore{
+		inStop:      make(chan struct{}, 2),
+		releaseStop: make(chan struct{}),
+	}
+	svc := NewService(store, Config{
+		NodeID:        "node-fence",
+		FlushInterval: time.Hour,
+		Now:           func() time.Time { return t0 },
+	})
+
+	adm, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID:     1,
+		UserID:            7,
+		ItemID:            42,
+		LogicalDurationMS: 100_000,
+		Now:               t0,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback: %v", err)
+	}
+	// Present and report initial progress.
+	res1 := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: adm.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 42,
+		PositionMS: 50_000, EventSeq: 1, Presented: true, Now: t0.Add(time.Second),
+	})
+	if !res1.Accepted {
+		t.Fatalf("initial heartbeat rejected: %+v", res1)
+	}
+
+	// 1. Transient StopPlayback error must fence heartbeats while in-flight,
+	//    then roll back the fence cleanly on failure so retries still work.
+	store.failNext.Store(true)
+	errCh := make(chan error, 1)
+	go func() {
+		_, sErr := svc.StopPlayback(ctx, StopPlaybackRequest{
+			PlaybackID: adm.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 42,
+			PositionMS: 95_000, LogicalDurationMS: 100_000, EventSeq: 2,
+			Reason: StopReasonCompleted, Now: t0.Add(2 * time.Second),
+		})
+		errCh <- sErr
+	}()
+	<-store.inStop
+
+	// Heartbeat arriving during in-flight StopPlayback MUST be fenced immediately.
+	midRes := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: adm.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 42,
+		PositionMS: 55_000, EventSeq: 3, Presented: true, Now: t0.Add(3 * time.Second),
+	})
+	if midRes.Accepted || midRes.RejectReason != RejectPostTerminal {
+		t.Fatalf("in-flight heartbeat during StopPlayback = %+v, want RejectPostTerminal", midRes)
+	}
+
+	// Release failing stop and verify rollback allows subsequent heartbeat + retry stop.
+	store.releaseStop <- struct{}{}
+	if sErr := <-errCh; sErr == nil {
+		t.Fatal("expected transient StopPlayback error")
+	}
+
+	afterRollback := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: adm.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 42,
+		PositionMS: 60_000, EventSeq: 4, Presented: true, Now: t0.Add(4 * time.Second),
+	})
+	if !afterRollback.Accepted {
+		t.Fatalf("heartbeat after transient stop rollback rejected: %+v", afterRollback)
+	}
+
+	// 2. Successful StopPlayback fences concurrent delayed heartbeats so overlay
+	//    retains the completed terminal state (Watched=true, PositionMS=0).
+	stopDone := make(chan StopPlaybackResult, 1)
+	go func() {
+		res, sErr := svc.StopPlayback(ctx, StopPlaybackRequest{
+			PlaybackID: adm.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 42,
+			PositionMS: 96_000, LogicalDurationMS: 100_000, EventSeq: 5,
+			Reason: StopReasonCompleted, Now: t0.Add(5 * time.Second),
+		})
+		if sErr != nil {
+			t.Errorf("retry StopPlayback failed: %v", sErr)
+		}
+		stopDone <- res
+	}()
+	<-store.inStop
+
+	// Burst of delayed heartbeats while CommitPlaybackStop is blocked on PG RTT.
+	var hbWG sync.WaitGroup
+	for seq := int64(6); seq <= 15; seq++ {
+		hbWG.Add(1)
+		go func(s int64) {
+			defer hbWG.Done()
+			r := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+				PlaybackID: adm.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 42,
+				PositionMS: 60_000 + s*1000, EventSeq: s, Presented: true, Now: t0.Add(time.Duration(s) * time.Second),
+			})
+			if r.Accepted {
+				t.Errorf("heartbeat seq=%d accepted during stopping fence: %+v", s, r)
+			}
+		}(seq)
+	}
+	hbWG.Wait()
+
+	close(store.releaseStop)
+	stopRes := <-stopDone
+	if !stopRes.State.Watched || stopRes.State.PositionMS != 0 {
+		t.Fatalf("stop result state = %+v, want Watched=true PositionMS=0", stopRes.State)
+	}
+
+	// Live overlay MUST reflect the terminal completed state, never stale progress.
+	ov, ok := svc.LookupOverlay(7, 42)
+	if !ok || !ov.State.Watched || ov.State.PositionMS != 0 || ov.ProgressOnly {
+		t.Fatalf("overlay after StopPlayback = (%+v, ok=%v), want full Watched=true PositionMS=0", ov, ok)
+	}
+	if pending := svc.pendingProgressCount(); pending != 0 {
+		t.Fatalf("pendingProgressCount = %d after StopPlayback, want 0", pending)
+	}
+}

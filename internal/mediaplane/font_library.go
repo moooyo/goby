@@ -368,8 +368,51 @@ func (l *SharedFontLibrary) MatchReferencedFonts(referencedFonts []string) []Sha
 	return out
 }
 
-// MaterializeMatchedFonts copies (or hardlinks where supported) any shared font
-// files matching referencedFonts into dstDir for server-side libass burn-in.
+func sharedFontMaterializedFilename(m SharedFontMatch) string {
+	ext := strings.ToLower(path.Ext(m.Filename))
+	switch ext {
+	case ".ttf", ".otf", ".ttc", ".woff", ".woff2":
+	default:
+		ext = ".ttf"
+	}
+	return m.Key + ext
+}
+
+// MatchedFontFilenames returns the deduplicated destination filenames that
+// MaterializeMatchedFonts places in dstDir for referencedFonts, excluding files
+// exceeding maxFontBytes. Used by BurnSubtitleCache for zero-I/O warm hits.
+func (l *SharedFontLibrary) MatchedFontFilenames(referencedFonts []string, maxFontBytes int64) []string {
+	if l == nil || len(referencedFonts) == 0 {
+		return nil
+	}
+	if maxFontBytes <= 0 {
+		maxFontBytes = maxFontSubsetInputBytes
+	}
+	matches := l.MatchReferencedFonts(referencedFonts)
+	if len(matches) == 0 {
+		return nil
+	}
+	snap := l.snapshot()
+	seen := make(map[string]struct{}, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if _, dup := seen[m.Key]; dup {
+			continue
+		}
+		seen[m.Key] = struct{}{}
+		if snap != nil {
+			if entry, ok := snap.byKey[m.Key]; ok && (entry.Size <= 0 || entry.Size > maxFontBytes) {
+				continue
+			}
+		}
+		out = append(out, sharedFontMaterializedFilename(m))
+	}
+	return out
+}
+
+// MaterializeMatchedFonts hardlinks (when on the same filesystem) or streams via
+// io.Copy any shared font files matching referencedFonts into dstDir for
+// server-side libass burn-in without loading large CJK TTC files onto the Go heap.
 // Returns the number of materialized font files present in dstDir.
 func (l *SharedFontLibrary) MaterializeMatchedFonts(dstDir string, referencedFonts []string, maxFontBytes int64) (int, error) {
 	if l == nil || dstDir == "" || len(referencedFonts) == 0 {
@@ -395,49 +438,75 @@ func (l *SharedFontLibrary) MaterializeMatchedFonts(dstDir string, referencedFon
 		}
 		seenKeys[m.Key] = struct{}{}
 
-		ext := strings.ToLower(path.Ext(m.Filename))
-		switch ext {
-		case ".ttf", ".otf", ".ttc", ".woff", ".woff2":
-		default:
-			ext = ".ttf"
-		}
-		dst := filepath.Join(dstDir, m.Key+ext)
+		dst := filepath.Join(dstDir, sharedFontMaterializedFilename(m))
 		if _, err := os.Stat(dst); err == nil {
 			materialized++
 			continue
 		}
 
-		data, _, err := l.ReadFont(m.Key)
+		srcFile, entry, err := l.OpenFontFile(m.Key)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		if int64(len(data)) > maxFontBytes {
+		srcInfo, statErr := srcFile.Stat()
+		if statErr != nil || !srcInfo.Mode().IsRegular() || srcInfo.Size() <= 0 {
+			_ = srcFile.Close()
+			if statErr != nil && firstErr == nil {
+				firstErr = statErr
+			}
 			continue
 		}
+		if srcInfo.Size() > maxFontBytes || srcInfo.Size() > maxFontSubsetInputBytes {
+			_ = srcFile.Close()
+			continue
+		}
+
+		// Zero-copy hardlink fast path when dstDir shares a filesystem with l.dir
+		// and lstat confirms the path matches the confined os.Root file handle.
+		if l.dir != "" && entry.RelPath != "" {
+			srcPath := filepath.Join(l.dir, filepath.FromSlash(entry.RelPath))
+			if lstatInfo, lerr := os.Lstat(srcPath); lerr == nil && os.SameFile(srcInfo, lstatInfo) {
+				if linkErr := os.Link(srcPath, dst); linkErr == nil || os.IsExist(linkErr) {
+					_ = srcFile.Close()
+					materialized++
+					continue
+				}
+			}
+		}
+
+		// Cross-filesystem fallback: stream directly via io.Copy without buffering
+		// up to 128 MiB CJK TTC files onto the Go heap.
 		tmp, err := os.CreateTemp(dstDir, m.Key+"-*.tmp")
 		if err != nil {
+			_ = srcFile.Close()
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
 		tmpName := tmp.Name()
-		if _, wErr := tmp.Write(data); wErr != nil {
-			_ = tmp.Close()
+		written, copyErr := io.Copy(tmp, io.LimitReader(srcFile, maxFontBytes+1))
+		_ = srcFile.Close()
+		closeErr := tmp.Close()
+		if copyErr != nil {
 			_ = os.Remove(tmpName)
 			if firstErr == nil {
-				firstErr = wErr
+				firstErr = copyErr
 			}
 			continue
 		}
-		if cErr := tmp.Close(); cErr != nil {
+		if closeErr != nil {
 			_ = os.Remove(tmpName)
 			if firstErr == nil {
-				firstErr = cErr
+				firstErr = closeErr
 			}
+			continue
+		}
+		if written <= 0 || written > maxFontBytes {
+			_ = os.Remove(tmpName)
 			continue
 		}
 		if rErr := os.Rename(tmpName, dst); rErr != nil {

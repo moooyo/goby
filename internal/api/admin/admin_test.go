@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"mime/multipart"
@@ -1757,7 +1758,6 @@ func TestMetricsRendersSpillBytesAndExtendedOpsMetrics(t *testing.T) {
 			SearchReady:     true,
 			SearchLastSeq:   4291,
 			InvalidationAge: 500 * time.Millisecond, SearchVisibilityLag: 2 * time.Second,
-			SearchRestarts:  2,
 			JobsQueued:  7,
 			JobsRunning: 2,
 			JobsFailed:  1,
@@ -1783,7 +1783,6 @@ func TestMetricsRendersSpillBytesAndExtendedOpsMetrics(t *testing.T) {
 		"goby_search_visibility_lag_seconds 2\n",
 		"goby_search_rebuilding 0\n",
 		"goby_search_degraded 0\n",
-		"goby_search_restarts_total 2\n",
 		"goby_jobs_queued 7\n",
 		"goby_jobs_running 2\n",
 		"goby_jobs_failed 1\n",
@@ -1909,5 +1908,125 @@ func TestAdminItemArtworkUploadAndDelete(t *testing.T) {
 	env.routes.ServeHTTP(userRec, userReq)
 	if userRec.Code != http.StatusForbidden {
 		t.Fatalf("non-admin artwork delete status=%d want 403", userRec.Code)
+	}
+}
+
+func TestResetUserPasswordRejectsOver72BytesAndStopPlaybackByAuthSessionID(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	pool := pgtest.Open(t)
+	idSvc := identity.NewService(identity.NewPGRepository(pool),
+		identity.WithBcryptCost(bcrypt.MinCost),
+		identity.WithClock(nowFn),
+	)
+	defer idSvc.Close()
+
+	_, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "root-pw",
+		Password: "admin-password-123",
+		Role:     identity.RoleAdmin,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+	target, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "viewer-pw",
+		Password: "viewer-password-123",
+		Role:     identity.RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser viewer: %v", err)
+	}
+	adminTok, _, err := idSvc.Authenticate(ctx, "root-pw", "admin-password-123", "web", "a1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate admin: %v", err)
+	}
+	_, viewerP, err := idSvc.Authenticate(ctx, "viewer-pw", "viewer-password-123", "web", "v1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate viewer: %v", err)
+	}
+
+	psSvc := playstate.NewService(playstate.NewPGStore(pool), playstate.Config{
+		NodeID:        "node-stop-test",
+		FlushInterval: time.Hour,
+		ActiveTTL:     5 * time.Minute,
+	})
+	pb1, err := psSvc.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+		AuthSessionID: viewerP.SessionID,
+		UserID:        target.ID,
+		ItemID:        101,
+		AssetID:       501,
+		Tier:          "window_transcode",
+		Now:           now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback #1: %v", err)
+	}
+	pb2, err := psSvc.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+		AuthSessionID: viewerP.SessionID,
+		UserID:        target.ID,
+		ItemID:        102,
+		AssetID:       502,
+		Tier:          "direct_play",
+		Now:           now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback #2: %v", err)
+	}
+
+	var stoppedMu sync.Mutex
+	var stoppedIDs []int64
+	h := adminapi.NewHandler(adminapi.Config{
+		Identity:  idSvc,
+		Playstate: psSvc,
+		StopPlaybackSession: func(_ context.Context, id int64) error {
+			stoppedMu.Lock()
+			stoppedIDs = append(stoppedIDs, id)
+			stoppedMu.Unlock()
+			return nil
+		},
+		Now: nowFn,
+	})
+	routes := h.Routes()
+
+	// 1. >72-byte password on admin reset returns 400 Bad Request (not 500).
+	rec := doAdminJSON(t, routes, http.MethodPost,
+		fmt.Sprintf("/admin/v1/users/%d/password", target.ID),
+		adminTok,
+		adminapi.ResetPasswordRequest{Password: strings.Repeat("a", 73)},
+	)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("reset >72-byte password status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Stopping by playbackId stops only pb1.
+	rec = doAdminJSON(t, routes, http.MethodPost,
+		fmt.Sprintf("/admin/v1/playback/active/%d/stop", pb1.PlaybackID),
+		adminTok, nil,
+	)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("stop by playbackId status = %d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if active := psSvc.ActiveStreams(now); len(active) != 1 || active[0].PlaybackID != pb2.PlaybackID {
+		t.Fatalf("expected only pb2 active after stopping pb1, got %+v", active)
+	}
+
+	// 3. Stopping by auth sessionId stops remaining stream pb2 belonging to that session.
+	rec = doAdminJSON(t, routes, http.MethodPost,
+		fmt.Sprintf("/admin/v1/playback/active/%d/stop", viewerP.SessionID),
+		adminTok, nil,
+	)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("stop by auth sessionId status = %d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if active := psSvc.ActiveStreams(now); len(active) != 0 {
+		t.Fatalf("expected 0 active streams after stopping by auth sessionId, got %+v", active)
+	}
+	stoppedMu.Lock()
+	defer stoppedMu.Unlock()
+	if len(stoppedIDs) != 2 || stoppedIDs[0] != pb1.PlaybackID || stoppedIDs[1] != pb2.PlaybackID {
+		t.Fatalf("stoppedIDs = %v, want [%d, %d]", stoppedIDs, pb1.PlaybackID, pb2.PlaybackID)
 	}
 }

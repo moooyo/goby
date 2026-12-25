@@ -289,3 +289,63 @@ func TestEventsSSEPerUserConnectionLimit(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestEventsSSEAdminSignalsAndUserRevocationSecondaryIndexes(t *testing.T) {
+	env := setupTestEnv(t)
+	srv := httptest.NewServer(env.mux)
+	t.Cleanup(srv.Close)
+	ctx := context.Background()
+
+	_, err := env.idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "admin-sse",
+		Password: "admin-password",
+		Role:     identity.RoleAdmin,
+	})
+	if err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	adminTok, _, err := env.idSvc.Authenticate(ctx, "admin-sse", "admin-password", "web", "a1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth admin: %v", err)
+	}
+	aliceTok1, aliceP, err := env.idSvc.Authenticate(ctx, "alice", "secret123", "web", "d1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth alice1: %v", err)
+	}
+	aliceTok2, _, err := env.idSvc.Authenticate(ctx, "alice", "secret123", "web", "d2", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth alice2: %v", err)
+	}
+
+	adminR := dialSSE(t, srv.URL+"/api/v1/events", adminTok)
+	aliceR1 := dialSSE(t, srv.URL+"/api/v1/events", aliceTok1)
+	aliceR2 := dialSSE(t, srv.URL+"/api/v1/events", aliceTok2)
+	_ = adminR.next(t, 2*time.Second)
+	_ = aliceR1.next(t, 2*time.Second)
+	_ = aliceR2.next(t, 2*time.Second)
+
+	// Admin-only signals hit the admins secondary index and skip regular users.
+	env.handler.NotifyLiveSessionsChanged()
+	if ev := adminR.next(t, 2*time.Second); ev.Type != apiv1.EventTypeLiveSessionsChanged {
+		t.Fatalf("admin event = %+v, want live_sessions_changed", ev)
+	}
+	env.handler.NotifyJobsChangedWithReason("failed")
+	if ev := adminR.next(t, 2*time.Second); ev.Type != apiv1.EventTypeJobsChanged || ev.Reason != "failed" {
+		t.Fatalf("admin jobs event = %+v, want jobs_changed(failed)", ev)
+	}
+	aliceR1.expectNone(t, 80*time.Millisecond)
+	aliceR2.expectNone(t, 80*time.Millisecond)
+
+	// Disabling Alice revokes ALL of Alice's SSE connections via byUser index while keeping admin open.
+	if err := env.idSvc.DisableUser(ctx, aliceP.User.ID); err != nil {
+		t.Fatalf("DisableUser: %v", err)
+	}
+	for i, r := range []*sseReader{aliceR1, aliceR2} {
+		ev := r.next(t, 2*time.Second)
+		if ev.Type != apiv1.EventTypeSessionRevoked || ev.Reason != "user_disabled" {
+			t.Fatalf("aliceR%d event = %+v, want session_revoked(user_disabled)", i+1, ev)
+		}
+		r.expectClosed(t, 2*time.Second)
+	}
+	adminR.expectNone(t, 80*time.Millisecond)
+}

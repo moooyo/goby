@@ -351,6 +351,9 @@ func (p *Pool) runJobWithFDs(
 	for {
 		acquired, err := p.acquireHelper(ctx, lease, streamKey)
 		if err != nil {
+			if deadSeen > 0 {
+				p.ensureMinWarmRespawn()
+			}
 			return nil, err
 		}
 		if !acquired.isDead() {
@@ -363,14 +366,14 @@ func (p *Pool) runJobWithFDs(
 		p.retireDeadHelperForReplacement(acquired, lease)
 		deadSeen++
 		if deadSeen > maxDeadRetries {
+			p.ensureMinWarmRespawn()
 			return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
 		}
 	}
 
 	var tempArena *os.File
 	if kind == helperwire.JobKindBuildIndex && arenaFile == nil {
-		if f, terr := os.CreateTemp("", "goby-build-index-arena-*"); terr == nil {
-			_ = os.Remove(f.Name())
+		if f, terr := createSlabOSFile(); terr == nil {
 			tempArena = f
 			arenaFile = f
 			defer func() { _ = tempArena.Close() }()
@@ -464,7 +467,10 @@ func (p *Pool) execOnHelper(
 		pipeInput      = input
 		pipeWantOutput = wantOutput
 	)
-	if !lease.stateful && arenaFile == nil && h.slab != nil {
+	h.stateMu.Lock()
+	helperRetired := h.retired
+	h.stateMu.Unlock()
+	if !lease.stateful && arenaFile == nil && h.slab != nil && !helperRetired {
 		trySlabIn := inFile == nil && input != nil
 		trySlabOut := allowSlabOut && wantOutput && kindAllowsSlabOutput(kind)
 		if trySlabIn || trySlabOut {
@@ -560,8 +566,10 @@ func (p *Pool) execOnHelper(
 	p.lastHelperPID.Store(int64(h.pid))
 
 	// Zero-goroutine fast path when neither input nor output uses os.Pipe!
+	// Note: whenever useSlabOut is true, pipeInput == nil and pipeWantOutput == false,
+	// so slab output jobs always enter awaitNoPipeJob here.
 	if jp.inW == nil && jp.outR == nil {
-		return p.awaitNoPipeJob(ctx, h, lease, streamKey, kind, spec, inFile, input == nil, wantOutput, consumeOutput, respCh, seq, &slabSlot, hasSlabSlot, useSlabIn, slabInLen, useSlabOut, keepCheckedOut)
+		return p.awaitNoPipeJob(ctx, h, lease, streamKey, kind, spec, inFile, input == nil, wantOutput, consumeOutput, validateReady, respCh, seq, &slabSlot, hasSlabSlot, useSlabIn, slabInLen, useSlabOut, keepCheckedOut)
 	}
 
 	var (
@@ -699,44 +707,11 @@ func (p *Pool) execOnHelper(
 	drainInputPump()
 
 	if helperErr != nil {
-		var retryIn []byte
-		if useSlabOut && helperErr.Code == "slab_overflow" {
-			if useSlabIn {
-				retryIn = append([]byte(nil), slabSlot.inSlice()[:slabInLen]...)
-			}
-		}
 		if hasSlabSlot {
 			slabSlot.release()
 		}
 		nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
-		if !keepCheckedOut && useSlabOut && helperErr.Code == "slab_overflow" {
-			// Transparently retry over os.Pipe if output exceeded 1 MiB slab slot capacity.
-			var retryReader io.Reader
-			if len(retryIn) > 0 {
-				retryReader = bytes.NewReader(retryIn)
-			}
-			if inFile != nil || retryReader != nil {
-				r, rerr := p.runJobWithFDs(ctx, lease.lane, kind, spec, inFile, retryReader, nil, wantOutput, consumeOutput, validateReady, false)
-				return r, false, false, rerr
-			}
-		}
 		return nil, nr, false, JobError{Code: helperErr.Code, Message: helperErr.Message}
-	}
-
-	if useSlabOut {
-		if helperDone.SlabOutOffset != slabSlot.outOffset {
-			slabSlot.release()
-			nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
-			return nil, nr, false, fmt.Errorf("gpupool: slab output offset mismatch (%d != %d)", helperDone.SlabOutOffset, slabSlot.outOffset)
-		}
-		outBytes, ok := slabSlot.outSlice(helperDone.SlabOutLen)
-		if !ok {
-			slabSlot.release()
-			nr := p.finishHelperJob(h, lease, streamKey, false, keepCheckedOut)
-			return nil, nr, false, fmt.Errorf("gpupool: slab output length %d exceeds cap %d", helperDone.SlabOutLen, slabSlot.outCap)
-		}
-		_, cerr := consumeOutput(bytes.NewReader(outBytes))
-		consumeRes.err = cerr
 	}
 
 	if hasSlabSlot {
@@ -751,118 +726,34 @@ func (p *Pool) execOnHelper(
 	return helperDone.Result, needsRetire, false, nil
 
 handleCancel:
-	{
-		stopIO()
-		if !consumeResReceived {
-			consumeRes = <-consumeDone
-			consumeResReceived = true
-		}
-		if lease.stateful {
-			h.activeJobSeq.Store(0)
-		}
-
-		cancelTimer := time.NewTimer(p.cfg.CancelTimeout)
-		defer cancelTimer.Stop()
-
-		if !ctrlDone && consumeRes.earlyStop && ctx.Err() == nil {
-			ctrlDone = drainCtrlDoneNonBlocking(respCh, seq, &helperDone)
-		}
-
-		var cancelSent chan error
-		cancelSendDone := ctrlDone
-		if !ctrlDone {
-			cancelSent = make(chan error, 1)
-			go func() {
-				cancelSent <- h.conn.Send(helperwire.Message{Op: helperwire.OpCancel, ID: seq})
-			}()
-		}
-
-		cancelOK := true
-		cancelTimedOut := false
-		for cancelOK && (!cancelSendDone || !ctrlDone) {
-			var (
-				ctrlCh <-chan helperReadResult
-				pumpCh <-chan error
-			)
-			if !ctrlDone {
-				ctrlCh = respCh
-			}
-			if !inputPumpFinished {
-				pumpCh = inputPumpDone
-			}
-
-			select {
-			case sendErr := <-cancelSent:
-				cancelSent = nil
-				if sendErr != nil {
-					cancelOK = false
-				} else {
-					cancelSendDone = true
-				}
-			case res, ok := <-ctrlCh:
-				closeFiles(res.fds)
-				if !ok || res.err != nil {
-					cancelOK = false
-					break
-				}
-				switch classifyCtrlMessage(res.msg, seq) {
-				case ctrlMsgDone:
-					helperDone = res.msg
-					ctrlDone = true
-				case ctrlMsgErr:
-					ctrlDone = true
-				case ctrlMsgIgnore:
-				case ctrlMsgInvalid:
-					cancelOK = false
-				}
-			case <-pumpCh:
-				inputPumpFinished = true
-			case <-cancelTimer.C:
-				cancelOK = false
-				cancelTimedOut = true
-			}
-		}
-
-		drainInputPump()
-
-		if !cancelOK {
-			if cancelTimedOut && cancelSendDone && h.slotLimit() > 1 {
-				p.retireHelperOnCancelTimeout(h, lease)
-				if hasSlabSlot {
-					slabSlot.release()
-				}
-				return nil, true, true, cancelReturnError(consumeRes.earlyStop, consumeRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
-			}
-			h.kill()
-			if cancelSent != nil {
-				<-cancelSent
-			}
-			drainInputPump()
-			if hasSlabSlot {
-				slabSlot.release()
-			}
-			p.retireHelperAndRespawn(h, lease, "")
-			return nil, true, true, cancelReturnError(consumeRes.earlyStop, consumeRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
-		}
-
-		if hasSlabSlot {
-			slabSlot.release()
-		}
-		if consumeRes.earlyStop && ctx.Err() == nil {
-			p.jobsServed.Add(1)
-		} else {
-			p.fastCancels.Add(1)
-		}
-		nr := p.finishHelperJob(h, lease, streamKey, true, keepCheckedOut)
-
-		if consumeRes.earlyStop && ctx.Err() == nil {
-			return helperDone.Result, nr, false, nil
-		}
-		if ctx.Err() != nil {
-			return nil, nr, false, ctx.Err()
-		}
-		return nil, nr, false, consumeRes.err
+	stopIO()
+	if !consumeResReceived {
+		consumeRes = <-consumeDone
+		consumeResReceived = true
 	}
+	if lease.stateful {
+		h.activeJobSeq.Store(0)
+	}
+	if !ctrlDone && consumeRes.earlyStop && ctx.Err() == nil {
+		ctrlDone = drainCtrlDoneNonBlocking(respCh, seq, &helperDone)
+	}
+	return p.cancelHelperJob(ctx, helperCancelParams{
+		h:                 h,
+		lease:             lease,
+		streamKey:         streamKey,
+		seq:               seq,
+		respCh:            respCh,
+		ctrlDone:          ctrlDone,
+		helperDone:        helperDone,
+		inputPumpDone:     inputPumpDone,
+		inputPumpFinished: inputPumpFinished,
+		drainInputPump:    drainInputPump,
+		slabSlot:          &slabSlot,
+		hasSlabSlot:       hasSlabSlot,
+		earlyStop:         consumeRes.earlyStop,
+		consumeErr:        consumeRes.err,
+		keepCheckedOut:    keepCheckedOut,
+	})
 
 handleIPCError:
 	if lease.stateful {
@@ -872,9 +763,151 @@ handleIPCError:
 	if !consumeResReceived {
 		consumeRes = <-consumeDone
 	}
+	return p.failHelperIPC(h, lease, ipcErr, drainInputPump, &slabSlot, hasSlabSlot)
+}
+
+type helperCancelParams struct {
+	h                 *warmHelper
+	lease             slotLease
+	streamKey         string
+	seq               uint64
+	respCh            <-chan helperReadResult
+	ctrlDone          bool
+	helperDone        helperwire.Message
+	inputPumpDone     <-chan error
+	inputPumpFinished bool
+	drainInputPump    func()
+	slabSlot          *slabSlotLease
+	hasSlabSlot       bool
+	earlyStop         bool
+	consumeErr        error
+	keepCheckedOut    bool
+}
+
+func (p *Pool) cancelHelperJob(ctx context.Context, cp helperCancelParams) (json.RawMessage, bool, bool, error) {
+	cancelTimer := time.NewTimer(p.cfg.CancelTimeout)
+	defer cancelTimer.Stop()
+
+	var cancelSent chan error
+	cancelSendDone := cp.ctrlDone
+	ctrlDone := cp.ctrlDone
+	helperDone := cp.helperDone
+	inputPumpFinished := cp.inputPumpFinished
+	if !ctrlDone {
+		cancelSent = make(chan error, 1)
+		go func() {
+			cancelSent <- cp.h.conn.Send(helperwire.Message{Op: helperwire.OpCancel, ID: cp.seq})
+		}()
+	}
+
+	cancelOK := true
+	cancelTimedOut := false
+	for cancelOK && (!cancelSendDone || !ctrlDone) {
+		var (
+			ctrlCh <-chan helperReadResult
+			pumpCh <-chan error
+		)
+		if !ctrlDone {
+			ctrlCh = cp.respCh
+		}
+		if !inputPumpFinished && cp.inputPumpDone != nil {
+			pumpCh = cp.inputPumpDone
+		}
+
+		select {
+		case sendErr := <-cancelSent:
+			cancelSent = nil
+			if sendErr != nil {
+				cancelOK = false
+			} else {
+				cancelSendDone = true
+			}
+		case res, ok := <-ctrlCh:
+			closeFiles(res.fds)
+			if !ok || res.err != nil {
+				cancelOK = false
+				break
+			}
+			switch classifyCtrlMessage(res.msg, cp.seq) {
+			case ctrlMsgDone:
+				helperDone = res.msg
+				ctrlDone = true
+			case ctrlMsgErr:
+				ctrlDone = true
+			case ctrlMsgIgnore:
+			case ctrlMsgInvalid:
+				cancelOK = false
+			}
+		case <-pumpCh:
+			inputPumpFinished = true
+		case <-cancelTimer.C:
+			cancelOK = false
+			cancelTimedOut = true
+		}
+	}
+
+	if cp.drainInputPump != nil {
+		cp.drainInputPump()
+	}
+
+	if !cancelOK {
+		retErr := cancelReturnError(cp.earlyStop, cp.consumeErr, ctx.Err(), errors.New("gpu helper cancel timed out"))
+		if cancelTimedOut && cancelSendDone && cp.h.slotLimit() > 1 {
+			p.retireHelperOnCancelTimeout(cp.h, cp.lease)
+			if cp.hasSlabSlot {
+				// Keep the slot poisoned in usedMask while sibling jobs drain so
+				// no sibling can reuse the mmap slice while the stuck worker thread
+				// may still be writing to it.
+				cp.slabSlot.poison()
+			}
+			return nil, true, true, retErr
+		}
+		cp.h.kill()
+		if cancelSent != nil {
+			<-cancelSent
+		}
+		if cp.drainInputPump != nil {
+			cp.drainInputPump()
+		}
+		if cp.hasSlabSlot {
+			cp.slabSlot.release()
+		}
+		p.retireHelperAndRespawn(cp.h, cp.lease, "")
+		return nil, true, true, retErr
+	}
+
+	if cp.hasSlabSlot {
+		cp.slabSlot.release()
+	}
+	if cp.earlyStop && ctx.Err() == nil {
+		p.jobsServed.Add(1)
+	} else {
+		p.fastCancels.Add(1)
+	}
+	nr := p.finishHelperJob(cp.h, cp.lease, cp.streamKey, true, cp.keepCheckedOut)
+
+	if cp.earlyStop && ctx.Err() == nil {
+		return helperDone.Result, nr, false, nil
+	}
+	if ctx.Err() != nil {
+		return nil, nr, false, ctx.Err()
+	}
+	return nil, nr, false, cp.consumeErr
+}
+
+func (p *Pool) failHelperIPC(
+	h *warmHelper,
+	lease slotLease,
+	ipcErr error,
+	drainInputPump func(),
+	slabSlot *slabSlotLease,
+	hasSlabSlot bool,
+) (json.RawMessage, bool, bool, error) {
 	stderrMsg := strings.TrimSpace(h.stderr.String())
 	h.kill()
-	drainInputPump()
+	if drainInputPump != nil {
+		drainInputPump()
+	}
 	if hasSlabSlot {
 		slabSlot.release()
 	}
@@ -898,6 +931,7 @@ func (p *Pool) awaitNoPipeJob(
 	inputWasNil bool,
 	wantOutput bool,
 	consumeOutput func(io.Reader) (bool, error),
+	validateReady func(*helperwire.ReadyPayload) bool,
 	respCh <-chan helperReadResult,
 	seq uint64,
 	slabSlot *slabSlotLease,
@@ -910,71 +944,17 @@ func (p *Pool) awaitNoPipeJob(
 	for {
 		select {
 		case <-ctx.Done():
-			cancelTimer := time.NewTimer(p.cfg.CancelTimeout)
-			defer cancelTimer.Stop()
-			cancelSent := make(chan error, 1)
-			go func() {
-				cancelSent <- h.conn.Send(helperwire.Message{Op: helperwire.OpCancel, ID: seq})
-			}()
-			cancelSendDone := false
-			ctrlDone := false
-			cancelOK := true
-			cancelTimedOut := false
-			for cancelOK && (!cancelSendDone || !ctrlDone) {
-				var ctrlCh <-chan helperReadResult
-				if !ctrlDone {
-					ctrlCh = respCh
-				}
-				select {
-				case sendErr := <-cancelSent:
-					cancelSent = nil
-					if sendErr != nil {
-						cancelOK = false
-					} else {
-						cancelSendDone = true
-					}
-				case res, ok := <-ctrlCh:
-					closeFiles(res.fds)
-					if !ok || res.err != nil {
-						cancelOK = false
-						break
-					}
-					switch classifyCtrlMessage(res.msg, seq) {
-					case ctrlMsgDone, ctrlMsgErr:
-						ctrlDone = true
-					case ctrlMsgIgnore:
-					case ctrlMsgInvalid:
-						cancelOK = false
-					}
-				case <-cancelTimer.C:
-					cancelOK = false
-					cancelTimedOut = true
-				}
-			}
-			if !cancelOK {
-				if cancelTimedOut && cancelSendDone && h.slotLimit() > 1 {
-					p.retireHelperOnCancelTimeout(h, lease)
-					if hasSlabSlot {
-						slabSlot.release()
-					}
-					return nil, true, true, ctx.Err()
-				}
-				h.kill()
-				if cancelSent != nil {
-					<-cancelSent
-				}
-				if hasSlabSlot {
-					slabSlot.release()
-				}
-				p.retireHelperAndRespawn(h, lease, "")
-				return nil, true, true, ctx.Err()
-			}
-			if hasSlabSlot {
-				slabSlot.release()
-			}
-			p.fastCancels.Add(1)
-			nr := p.finishHelperJob(h, lease, streamKey, true, keepCheckedOut)
-			return nil, nr, false, ctx.Err()
+			return p.cancelHelperJob(ctx, helperCancelParams{
+				h:                 h,
+				lease:             lease,
+				streamKey:         streamKey,
+				seq:               seq,
+				respCh:            respCh,
+				inputPumpFinished: true,
+				slabSlot:          slabSlot,
+				hasSlabSlot:       hasSlabSlot,
+				keepCheckedOut:    keepCheckedOut,
+			})
 
 		case ctrlRes, ok := <-respCh:
 			closeFiles(ctrlRes.fds)
@@ -983,32 +963,13 @@ func (p *Pool) awaitNoPipeJob(
 				if ipcErr == nil {
 					ipcErr = io.ErrUnexpectedEOF
 				}
-				stderrMsg := strings.TrimSpace(h.stderr.String())
-				h.kill()
-				if hasSlabSlot {
-					slabSlot.release()
-				}
-				p.retireHelperAndRespawn(h, lease, "")
-				if stderrMsg != "" {
-					return nil, true, true, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
-				}
-				return nil, true, true, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
+				return p.failHelperIPC(h, lease, ipcErr, nil, slabSlot, hasSlabSlot)
 			}
 			switch classifyCtrlMessage(ctrlRes.msg, seq) {
 			case ctrlMsgIgnore:
 				continue
 			case ctrlMsgInvalid:
-				ipcErr := fmt.Errorf("unexpected helper control op %q", ctrlRes.msg.Op)
-				stderrMsg := strings.TrimSpace(h.stderr.String())
-				h.kill()
-				if hasSlabSlot {
-					slabSlot.release()
-				}
-				p.retireHelperAndRespawn(h, lease, "")
-				if stderrMsg != "" {
-					return nil, true, true, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
-				}
-				return nil, true, true, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
+				return p.failHelperIPC(h, lease, fmt.Errorf("unexpected helper control op %q", ctrlRes.msg.Op), nil, slabSlot, hasSlabSlot)
 			case ctrlMsgErr:
 				helperErr := ctrlRes.msg
 				var retryIn []byte
@@ -1025,7 +986,7 @@ func (p *Pool) awaitNoPipeJob(
 						retryReader = bytes.NewReader(retryIn)
 					}
 					if inFile != nil || retryReader != nil || inputWasNil {
-						r, rerr := p.runJobWithFDs(ctx, lease.lane, kind, spec, inFile, retryReader, nil, wantOutput, consumeOutput, nil, false)
+						r, rerr := p.runJobWithFDs(ctx, lease.lane, kind, spec, inFile, retryReader, nil, wantOutput, consumeOutput, validateReady, false)
 						return r, false, false, rerr
 					}
 				}

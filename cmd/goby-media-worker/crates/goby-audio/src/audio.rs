@@ -147,6 +147,8 @@ struct AudioPipe {
     max_samples: i64,
     reached_end: bool,
     encoded_frames: i64,
+    first_sent_ts: Option<i64>,
+    ts_shift_locked: bool,
     neg_ts_shift: i64,
     schedule_end_ms: Vec<i64>,
     schedule_slot: usize,
@@ -535,6 +537,8 @@ impl AudioPipe {
             max_samples,
             reached_end: false,
             encoded_frames: 0,
+            first_sent_ts: None,
+            ts_shift_locked: false,
             neg_ts_shift: 0,
             schedule_end_ms: Vec::new(),
             schedule_slot: 0,
@@ -665,8 +669,20 @@ impl AudioPipe {
             } else {
                 (*pkt).pts
             };
-            if min_ts != nopts && min_ts < 0 && self.neg_ts_shift == 0 {
-                self.neg_ts_shift = -min_ts;
+            if !self.ts_shift_locked && min_ts != nopts {
+                self.ts_shift_locked = true;
+                if let Some(expected_first_ts) = self.first_sent_ts {
+                    // Compensate encoder priming delay (e.g. AAC 1024 samples, Opus 312 samples)
+                    // uniformly on Window 0 and Window 1+ so schedule cutoffs and fragment tfdt
+                    // align with zero inter-window overlap across all sample rates.
+                    let priming = expected_first_ts.saturating_sub(min_ts);
+                    if priming > 0 && priming <= self.out_timescale as i64 {
+                        self.neg_ts_shift = priming;
+                    }
+                }
+                if min_ts.saturating_add(self.neg_ts_shift) < 0 {
+                    self.neg_ts_shift = min_ts.saturating_neg();
+                }
             }
             if self.neg_ts_shift > 0 {
                 if (*pkt).pts != nopts {
@@ -976,6 +992,11 @@ impl AudioPipe {
                     return av_err_unknown();
                 }
                 (*frame_ptr).pts = self.next_pts;
+                if self.first_sent_ts.is_none() {
+                    let enc_tb = (*enc_ptr).time_base;
+                    let dst_tb = rational(1, self.out_timescale.max(1) as i32);
+                    self.first_sent_ts = Some(ffi::av_rescale_q(self.next_pts, enc_tb, dst_tb));
+                }
             }
 
             self.next_pts += nb as i64;
@@ -1242,7 +1263,10 @@ impl AudioPipe {
                     }
                 }
                 let err = self.encode_fifo(cmaf, false, cancel);
-                if err < 0 || self.reached_end {
+                if err < 0 {
+                    return err;
+                }
+                if self.reached_end {
                     break;
                 }
             }
@@ -1293,8 +1317,9 @@ fn build_audio_cmaf_framing(job: &JobStartPayload) -> MediaFrameConfig {
         stream_epoch: job.stream_epoch,
         grid_duration_ms: grid_ms,
         anchor_start_ms: anchor_ms,
-        // Use canonical 64-stride per-segment sequence numbers (seg_index * 64 + 1 + part_index)
-        // matching video pipeline so chunked sequential and random-seek audio segments never collide.
+        // Use canonical CHUNKED_SEQUENCE_STRIDE per-segment sequence numbers
+        // (seg_index * CHUNKED_SEQUENCE_STRIDE + 1 + part_index) matching video pipeline
+        // so chunked sequential and random-seek audio segments never collide.
         start_sequence: 0,
         start_segment: start_seg,
         schedule: job.segment_schedule.clone(),
@@ -1332,6 +1357,7 @@ pub fn run_audio_cmaf(
             .and_then(|k| audio_cache.take_matching(k))
         {
             drop(in_file);
+            sess.ifmt.bind_cancel(cancel);
             sess.ifmt.reset_for_seek();
             let ap = match AudioPipe::init(
                 job,
@@ -1347,20 +1373,12 @@ pub fn run_audio_cmaf(
             reused_session = true;
             (sess.ifmt, sess.audio_idx, ap)
         } else {
-            // For cache-eligible seekable local regular files, bind libav's
-            // interrupt callback to a session-private CancelState so a per-job
-            // seek cancellation under ConcurrentDispatcher never permanently
-            // poisons a warm cached AvFormatInput with AVERROR_EXIT.
-            // Non-cacheable inputs (HTTP/pipes) keep the job's CancelState so
-            // blocking network/pipe I/O interrupts immediately.
-            let io_cancel = if session_key.is_some() {
-                Arc::new(CancelState::new())
-            } else {
-                Arc::clone(cancel)
-            };
+            // Bind the active job's CancelState through AvFormatInput's rebindable
+            // CancelSlot so blocking disk/network FFmpeg calls interrupt immediately
+            // on cancel/shutdown, then unbind before storing back in AudioSessionCache.
             let mut ifmt = match AvFormatInput::open(
                 OpenInput::new(&job.input_url, &job.input_format, in_file),
-                &io_cancel,
+                cancel,
             ) {
                 Ok(i) => i,
                 Err(res) => return res,
@@ -1594,6 +1612,7 @@ pub fn run_audio_cmaf(
             if ifmt.is_seekable() && audio_idx >= 0 {
                 let (adec_ctx, encoder) = ap.into_cached_parts();
                 if let Some(adec_ctx) = adec_ctx {
+                    ifmt.unbind_cancel();
                     audio_cache.store(CachedAudioSession {
                         key,
                         encoder,
@@ -2054,6 +2073,8 @@ mod tests {
             max_samples: 0,
             reached_end: false,
             encoded_frames: 0,
+            first_sent_ts: None,
+            ts_shift_locked: false,
             neg_ts_shift: 0,
             schedule_end_ms: Vec::new(),
             schedule_slot: 0,

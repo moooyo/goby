@@ -746,7 +746,18 @@ func TestEmbyPlaybackInfoProbeAndSameSessionConcurrency(t *testing.T) {
 		}
 	}
 
-	// dev-1 already holds the active slot -> direct stream succeeds and keeps dev-1's slot intact.
+	// dev-1 already holds the active slot for itemA -> direct stream for itemA succeeds and keeps dev-1's slot intact,
+	// while streaming a DIFFERENT item (itemB) on the same login session must still hit 429 MaxActiveSessions!
+	req1Other := httptest.NewRequest(http.MethodGet, "/emby/Videos/"+itemBHex+"/stream.mp4?Static=true", nil)
+	req1Other.SetPathValue("itemId", itemBHex)
+	req1Other.SetPathValue("streamFile", "stream.mp4")
+	req1Other = req1Other.WithContext(withPrincipal(req1Other.Context(), dev1))
+	rec1Other := httptest.NewRecorder()
+	adapter.serveDirectStream(rec1Other, req1Other, false)
+	if rec1Other.Code != http.StatusTooManyRequests || rec1Other.Header().Get("Retry-After") == "" {
+		t.Fatalf("dev-1 serveDirectStream(different itemB) status=%d retry=%q, want 429", rec1Other.Code, rec1Other.Header().Get("Retry-After"))
+	}
+
 	req1 := httptest.NewRequest(http.MethodGet, "/emby/Videos/"+itemAHex+"/stream.mp4?Static=true", nil)
 	req1.SetPathValue("itemId", itemAHex)
 	req1.SetPathValue("streamFile", "stream.mp4")
@@ -1296,5 +1307,171 @@ func TestEmbyWebSocketLimitsRevocationAndExpiry(t *testing.T) {
 	adapter.handleWebSocket(expRec, expReq)
 	if expRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expired WS principal status = %d, want 401", expRec.Code)
+	}
+}
+
+func TestEmbyHeartbeatRecoveryUUIDPlaySessionAndImageFormatCI(t *testing.T) {
+	ctx := context.Background()
+	cur := time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return cur }
+
+	const (
+		itemID  int64 = 701
+		assetID int64 = 7001
+	)
+	catRepo := (&testCatalogRepo{
+		shards: map[int64]testLibraryData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+				Items: []catalog.ItemSummary{{
+					ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Recovery Test", SortTitle: "Recovery Test",
+					DurationMS: 1_000_000, AddedAtUnix: cur.UnixMilli(),
+				}},
+			},
+		},
+		details: map[int64]*catalog.ItemDetail{
+			itemID: {
+				ItemSummary: catalog.ItemSummary{
+					ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Recovery Test", SortTitle: "Recovery Test",
+					DurationMS: 1_000_000, AddedAtUnix: cur.UnixMilli(),
+				},
+				Versions: []catalog.MediaVersion{{
+					ID: 71, ItemID: itemID, Label: "1080p", IsDefault: true,
+					Assets: []catalog.MediaAsset{{
+						ID: assetID, VersionID: 71, LibraryID: 1, RelPath: "movie.mp4", Container: "mp4",
+						DurationMS: 1_000_000, BitrateBPS: 4_000_000, Status: "active",
+						Streams: []catalog.MediaStream{
+							{AssetID: assetID, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+							{AssetID: assetID, StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true},
+						},
+					}},
+				}},
+			},
+		},
+	}).initPG(t)
+	catSvc := catalog.NewService(catRepo)
+
+	idSvc := identity.NewService(identity.NewPGRepository(catRepo.pool), identity.WithBcryptCost(bcrypt.MinCost), identity.WithClock(nowFn))
+	defer idSvc.Close()
+
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:          "recoverer",
+		Password:          "secret-pass",
+		Role:              identity.RoleUser,
+		AllowedLibraries:  []int64{1},
+		MaxActiveSessions: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := idSvc.Authenticate(ctx, "recoverer", "secret-pass", "Infuse", "dev-1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	psStore := playstate.NewPGStore(catRepo.pool)
+	psSvc := playstate.NewService(psStore, playstate.Config{
+		NodeID:        "node-recover",
+		FlushInterval: time.Hour,
+		ActiveTTL:     90 * time.Second,
+	})
+	ring, err := ticket.ParseKeyRing("", strings.Repeat("r", 32))
+	if err != nil {
+		t.Fatalf("ParseKeyRing: %v", err)
+	}
+	signer, err := ticket.NewSigner(ring)
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{Signer: signer, Now: nowFn})
+	if err != nil {
+		t.Fatalf("mediaplane: %v", err)
+	}
+
+	adapter := NewAdapter(Config{
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		Playstate:  psSvc,
+		MediaPlane: mpSvc,
+		Now:        nowFn,
+	})
+	defer func() { _ = adapter.Close() }()
+	h := adapter.Handler()
+
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Emby-Token", tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	itemHex := EncodeHex32(itemID)
+	assetHex := EncodeHex32(assetID)
+
+	// 1. IsPlayback=false probe followed by Playing + Stopped recovers cleanly (204, not 409) and saves position.
+	probeRec := post("/emby/Items/"+itemHex+"/PlaybackInfo?IsPlayback=false", `{}`)
+	if probeRec.Code != http.StatusOK {
+		t.Fatalf("IsPlayback=false status=%d body=%s", probeRec.Code, probeRec.Body.String())
+	}
+	var pbProbe playbackInfoResponse
+	if err := json.Unmarshal(probeRec.Body.Bytes(), &pbProbe); err != nil {
+		t.Fatalf("decode pbProbe: %v", err)
+	}
+	if rec := post("/emby/Sessions/Playing", fmt.Sprintf(`{"ItemId":%q,"MediaSourceId":%q,"PlaySessionId":%q,"PositionTicks":1200000000,"PlayMethod":"DirectPlay"}`, itemHex, assetHex, pbProbe.PlaySessionID)); rec.Code != http.StatusNoContent {
+		t.Fatalf("Playing after IsPlayback=false status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := post("/emby/Sessions/Playing/Stopped", fmt.Sprintf(`{"ItemId":%q,"MediaSourceId":%q,"PlaySessionId":%q,"PositionTicks":2400000000,"PlayMethod":"DirectPlay"}`, itemHex, assetHex, pbProbe.PlaySessionID)); rec.Code != http.StatusNoContent {
+		t.Fatalf("Stopped after IsPlayback=false status=%d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+	st, found, err := psStore.Get(ctx, user.ID, itemID)
+	if err != nil || !found || st.PositionMS != 240_000 {
+		t.Fatalf("persisted state after IsPlayback=false recovery = (%+v, found=%v, err=%v), want PositionMS=240000", st, found, err)
+	}
+
+	// 2. Planned probe evicted after >90s idle still recovers on Playing -> Stopped.
+	planRec := post("/emby/Items/"+itemHex+"/PlaybackInfo", `{}`)
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("PlaybackInfo status=%d", planRec.Code)
+	}
+	var pbPlan playbackInfoResponse
+	_ = json.Unmarshal(planRec.Body.Bytes(), &pbPlan)
+	cur = cur.Add(2 * time.Minute) // exceeds ActiveTTL=90s
+	if rec := post("/emby/Sessions/Playing", fmt.Sprintf(`{"ItemId":%q,"MediaSourceId":%q,"PlaySessionId":%q,"PositionTicks":3000000000,"PlayMethod":"DirectPlay"}`, itemHex, assetHex, pbPlan.PlaySessionID)); rec.Code != http.StatusNoContent {
+		t.Fatalf("Playing after >90s idle status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := post("/emby/Sessions/Playing/Stopped", fmt.Sprintf(`{"ItemId":%q,"MediaSourceId":%q,"PlaySessionId":%q,"PositionTicks":3600000000,"PlayMethod":"DirectPlay"}`, itemHex, assetHex, pbPlan.PlaySessionID)); rec.Code != http.StatusNoContent {
+		t.Fatalf("Stopped after >90s idle status=%d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+	st, found, err = psStore.Get(ctx, user.ID, itemID)
+	if err != nil || !found || st.PositionMS != 360_000 {
+		t.Fatalf("persisted state after >90s recovery = (%+v, found=%v, err=%v), want PositionMS=360000", st, found, err)
+	}
+
+	// 3. Third-party standard UUID PlaySessionId works across Playing -> Progress -> Stopped.
+	const thirdPartyUUID = "550e8400-e29b-41d4-a716-446655440000"
+	if rec := post("/emby/Sessions/Playing", fmt.Sprintf(`{"ItemId":%q,"MediaSourceId":%q,"PlaySessionId":%q,"PositionTicks":4000000000,"PlayMethod":"DirectPlay"}`, itemHex, assetHex, thirdPartyUUID)); rec.Code != http.StatusNoContent {
+		t.Fatalf("UUID Playing status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := post("/emby/Sessions/Playing/Progress", fmt.Sprintf(`{"ItemId":%q,"MediaSourceId":%q,"PlaySessionId":%q,"PositionTicks":4500000000,"PlayMethod":"DirectPlay"}`, itemHex, assetHex, thirdPartyUUID)); rec.Code != http.StatusNoContent {
+		t.Fatalf("UUID Progress status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := post("/emby/Sessions/Playing/Stopped", fmt.Sprintf(`{"ItemId":%q,"MediaSourceId":%q,"PlaySessionId":%q,"PositionTicks":5000000000,"PlayMethod":"DirectPlay"}`, itemHex, assetHex, thirdPartyUUID)); rec.Code != http.StatusNoContent {
+		t.Fatalf("UUID Stopped status=%d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+	st, found, err = psStore.Get(ctx, user.ID, itemID)
+	if err != nil || !found || st.PositionMS != 500_000 {
+		t.Fatalf("persisted state after UUID PlaySessionId = (%+v, found=%v, err=%v), want PositionMS=500000", st, found, err)
+	}
+
+	// 4. parseImageRequest handles case-insensitive Format query parameter (?Format=webp).
+	imgReq := parseImageRequest(httptest.NewRequest(http.MethodGet, "/emby/Items/1/Images/Primary?Format=webp&MaxWidth=320", nil), "blob-1")
+	if imgReq.Format != "webp" || imgReq.MaxWidth != 320 {
+		t.Fatalf("parseImageRequest(?Format=webp) = %+v, want Format=webp MaxWidth=320", imgReq)
+	}
+	imgReqExact := parseImageRequest(httptest.NewRequest(http.MethodGet, "/emby/Items/1/Images/Primary?Format=jpeg&format=webp", nil), "blob-1")
+	if imgReqExact.Format != "webp" {
+		t.Fatalf("parseImageRequest exact format priority = %q, want webp", imgReqExact.Format)
 	}
 }

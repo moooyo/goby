@@ -43,7 +43,7 @@ func (a *Adapter) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) 
 	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
-	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
+	parentID, ok := parseOptionalLibraryQueryID(w, q, "ParentId")
 	if !ok {
 		return
 	}
@@ -85,7 +85,7 @@ func (a *Adapter) handleUserItemsResume(w http.ResponseWriter, r *http.Request) 
 
 	q := r.URL.Query()
 	startIndex, limit := parsePageParams(q, 20)
-	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
+	parentID, ok := parseOptionalLibraryQueryID(w, q, "ParentId")
 	if !ok {
 		return
 	}
@@ -113,7 +113,7 @@ func (a *Adapter) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 	}
 
 	startIndex, limit := parsePageParams(q, 20)
-	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
+	parentID, ok := parseOptionalLibraryQueryID(w, q, "ParentId")
 	if !ok {
 		return
 	}
@@ -282,8 +282,7 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 	startIndex, limit := parsePageParams(q, 50)
 	sortBy := parseSortField(queryParam(q, "SortBy"))
 	desc := strings.EqualFold(strings.TrimSpace(queryParam(q, "SortOrder")), "Descending")
-	rawIncludeTypes := queryParam(q, "IncludeItemTypes")
-	kinds := parseIncludeItemTypes(rawIncludeTypes)
+	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
 	searchTerm := strings.TrimSpace(queryParam(q, "SearchTerm"))
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
@@ -292,14 +291,22 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 		writeEmbyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
-	if !ok {
-		return
+
+	var parentLibID, parentItemID int64
+	if rawParent := strings.TrimSpace(queryParam(q, "ParentId")); rawParent != "" {
+		if libID, isLib := DecodeLibraryID(rawParent); isLib {
+			parentLibID = libID
+		} else if itemID, parseErr := ParseFlexibleID(rawParent); parseErr == nil {
+			parentItemID = itemID
+		} else {
+			writeEmbyError(w, http.StatusBadRequest, "invalid ParentId")
+			return
+		}
 	}
 
 	// Direct lookup path when Ids= is provided (pushed down to PostgreSQL via LongTailFilter.IDs).
 	if len(listFilter.ids) > 0 {
-		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentID, listFilter.ids, kinds, listFilter, sortBy, desc, startIndex, limit))
+		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentLibID, listFilter.ids, kinds, listFilter, sortBy, desc, startIndex, limit))
 		if err != nil {
 			writeCatalogError(w, err)
 			return
@@ -311,7 +318,7 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 	// Search path when SearchTerm is provided.
 	if searchTerm != "" {
 		fetchLimit := min(startIndex+limit+1, maxEmbyPageLimit)
-		if parentID > 0 {
+		if parentLibID > 0 {
 			fetchLimit = max(fetchLimit, 100)
 		}
 		if listFilter.hasPostFilters() {
@@ -322,14 +329,14 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 			writeCatalogError(w, err)
 			return
 		}
-		scoped := filterSummaries(hits, parentID, nil)
+		scoped := filterSummaries(hits, parentLibID, nil)
 		if listFilter.hasPostFilters() {
 			ids := summaryIDs(scoped)
 			if len(ids) == 0 {
 				a.writePagedItems(w, r, access, nil, 0, startIndex, fields)
 				return
 			}
-			items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentID, ids, kinds, listFilter, sortBy, desc, startIndex, limit))
+			items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentLibID, ids, kinds, listFilter, sortBy, desc, startIndex, limit))
 			if err != nil {
 				writeCatalogError(w, err)
 				return
@@ -341,52 +348,54 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Single-library or container drill-down when ParentId is provided.
-	if parentID > 0 {
-		// libraries.id and catalog_items.id are independent sequences that both start
-		// at 1. When ParentId matches an accessible library, treat it as a library-root
-		// grid unless the caller is explicitly drilling down non-recursively into
-		// hierarchical child types (Season/Episode).
-		recursive := strings.EqualFold(strings.TrimSpace(queryParam(q, "Recursive")), "true")
-		isLib := a.isAccessibleLibrary(r.Context(), access, parentID)
-		tryContainerDrillDown := !isLib || (!recursive && requestsOnlyContainerChildren(rawIncludeTypes, kinds))
-
-		if tryContainerDrillDown {
-			if parentSummary, err := a.catalog.GetItemSummary(r.Context(), access, parentID); err == nil {
-				var children []catalog.ItemSummary
-				switch parentSummary.Kind {
-				case catalog.KindSeries:
-					children, err = a.catalog.SeriesDrillDown(r.Context(), access, parentSummary.ID, 0)
-				case catalog.KindSeason:
-					children, err = a.catalog.SeriesDrillDown(r.Context(), access, parentSummary.SeriesID, parentSummary.ID)
-				case catalog.KindAlbum:
-					children, err = a.catalog.AlbumDrillDown(r.Context(), access, parentSummary.ID)
-				}
-				if err == nil && parentSummary.Kind.IsContainer() {
-					scoped := filterSummaries(children, 0, kinds)
-					if listFilter.hasPostFilters() {
-						ids := summaryIDs(scoped)
-						if len(ids) == 0 {
-							a.writePagedItems(w, r, access, nil, 0, startIndex, fields)
-							return
-						}
-						items, total, qErr := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, ids, kinds, listFilter, sortBy, desc, startIndex, limit))
-						if qErr != nil {
-							writeCatalogError(w, qErr)
-							return
-						}
-						a.writePagedItems(w, r, access, items, total, startIndex, fields)
-						return
-					}
-					a.writeSlicedItems(w, r, access, scoped, startIndex, limit, fields)
-					return
-				}
-			}
+	// Container drill-down when ParentId is a catalog item ID (strictly disjoint from library IDs).
+	if parentItemID > 0 {
+		parentSummary, err := a.catalog.GetItemStaticSummary(r.Context(), access, parentItemID)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
 		}
+		if !parentSummary.Kind.IsContainer() {
+			a.writePagedItems(w, r, access, nil, 0, startIndex, fields)
+			return
+		}
+		var children []catalog.ItemSummary
+		switch parentSummary.Kind {
+		case catalog.KindSeries:
+			children, err = a.catalog.SeriesDrillDown(r.Context(), access, parentSummary.ID, 0)
+		case catalog.KindSeason:
+			children, err = a.catalog.SeriesDrillDown(r.Context(), access, parentSummary.SeriesID, parentSummary.ID)
+		case catalog.KindAlbum:
+			children, err = a.catalog.AlbumDrillDown(r.Context(), access, parentSummary.ID)
+		}
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		scoped := filterSummaries(children, 0, kinds)
+		if listFilter.hasPostFilters() {
+			ids := summaryIDs(scoped)
+			if len(ids) == 0 {
+				a.writePagedItems(w, r, access, nil, 0, startIndex, fields)
+				return
+			}
+			items, total, qErr := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, ids, kinds, listFilter, sortBy, desc, startIndex, limit))
+			if qErr != nil {
+				writeCatalogError(w, qErr)
+				return
+			}
+			a.writePagedItems(w, r, access, items, total, startIndex, fields)
+			return
+		}
+		a.writeSlicedItems(w, r, access, scoped, startIndex, limit, fields)
+		return
+	}
 
+	// Single-library grid when ParentId is a library ID.
+	if parentLibID > 0 {
 		// Fast path: single library grid served directly from index when no post-filters are active.
 		if len(kinds) <= 1 && !listFilter.hasPostFilters() {
-			items, total, err := a.catalog.BrowseLibrary(r.Context(), access, parentID, singleItemKind(kinds), sortBy, desc, startIndex, limit)
+			items, total, err := a.catalog.BrowseLibrary(r.Context(), access, parentLibID, singleItemKind(kinds), sortBy, desc, startIndex, limit)
 			if err != nil {
 				writeCatalogError(w, err)
 				return
@@ -395,11 +404,11 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 			return
 		}
 
-		if !access.AllowsLibrary(parentID) {
+		if !access.AllowsLibrary(parentLibID) {
 			writeCatalogError(w, catalog.ErrForbidden)
 			return
 		}
-		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentID, nil, kinds, listFilter, sortBy, desc, startIndex, limit))
+		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentLibID, nil, kinds, listFilter, sortBy, desc, startIndex, limit))
 		if err != nil {
 			writeCatalogError(w, err)
 			return
@@ -434,6 +443,31 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 func (a *Adapter) handleUserItemDetail(w http.ResponseWriter, r *http.Request) {
 	_, access, ok := a.requireCatalogAccess(w, r, r.PathValue("userId"))
 	if !ok {
+		return
+	}
+	rawID := strings.TrimSpace(r.PathValue("itemId"))
+	if libID, isLib := DecodeLibraryID(rawID); isLib {
+		views, err := a.catalog.ListLibraries(r.Context(), access)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		for _, v := range views {
+			if v.ID == libID {
+				writeJSON(w, http.StatusOK, a.toLibraryFolderDto(v))
+				return
+			}
+		}
+		writeCatalogError(w, catalog.ErrNotFound)
+		return
+	}
+	if entID, isEnt := DecodeEntityID(rawID); isEnt {
+		ent, err := a.catalog.GetEntity(r.Context(), access, entID)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, a.toEntityDto(ent, embyEntityType(ent.Kind)))
 		return
 	}
 	itemID, ok := parsePathID(w, r, "itemId", "itemId")

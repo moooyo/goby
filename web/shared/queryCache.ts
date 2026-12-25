@@ -105,6 +105,7 @@ export class QueryCache {
   private readonly defaultStaleTimeMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
+  private clearGen = 0;
 
   constructor(opts: QueryCacheOptions = {}) {
     this.defaultStaleTimeMs = Math.max(0, opts.defaultStaleTimeMs ?? 0);
@@ -117,6 +118,10 @@ export class QueryCache {
 
   get size(): number {
     return this.entries.size;
+  }
+
+  get clearGeneration(): number {
+    return this.clearGen;
   }
 
   private touchEntry(serializedKey: string, entry: InternalEntry): void {
@@ -363,6 +368,7 @@ export class QueryCache {
   }
 
   clear(): void {
+    this.clearGen += 1;
     const entriesToNotify: InternalEntry[] = [];
     for (const [key, entry] of this.entries) {
       entry.inFlightSeq += 1;
@@ -534,6 +540,28 @@ export function resolveQueryEffectAction(
   return { kind: 'none' };
 }
 
+export interface PreviousQueryDataTracker<T> {
+  cache: QueryCache;
+  clearGeneration: number;
+  data: T | undefined;
+}
+
+export function syncPreviousQueryData<T>(
+  tracker: PreviousQueryDataTracker<T>,
+  cache: QueryCache,
+  snapshot: QuerySnapshot<T>,
+): T | undefined {
+  if (tracker.cache !== cache || tracker.clearGeneration !== cache.clearGeneration) {
+    tracker.cache = cache;
+    tracker.clearGeneration = cache.clearGeneration;
+    tracker.data = undefined;
+  }
+  if (snapshot.hasData) {
+    tracker.data = snapshot.data;
+  }
+  return tracker.data;
+}
+
 export function useQuery<T>(
   key: QueryKey | null,
   fetcher: (signal: AbortSignal) => Promise<T>,
@@ -550,7 +578,11 @@ export function useQuery<T>(
   const onErrorRef = useRef(opts.onError);
   onErrorRef.current = opts.onError;
   const mountedRef = useRef(true);
-  const previousDataRef = useRef<T | undefined>(undefined);
+  const previousDataRef = useRef<PreviousQueryDataTracker<T>>({
+    cache,
+    clearGeneration: cache.clearGeneration,
+    data: undefined,
+  });
   const effectTrackerRef = useRef<QueryEffectTracker>({
     lastKey: serializedKey,
     lastInvalidationVersion:
@@ -585,9 +617,7 @@ export function useQuery<T>(
     };
   }, []);
 
-  if (snapshot.hasData) {
-    previousDataRef.current = snapshot.data;
-  }
+  const previousData = syncPreviousQueryData(previousDataRef.current, cache, snapshot);
 
   const runFetch = useCallback(
     async (fetchOpts: { force?: boolean; silent?: boolean } = {}): Promise<T | undefined> => {
@@ -671,10 +701,10 @@ export function useQuery<T>(
     snapshot.hasData
       ? snapshot.data
       : opts.keepPreviousData
-        ? previousDataRef.current
+        ? previousData
         : undefined;
   const hasVisibleData =
-    snapshot.hasData || (Boolean(opts.keepPreviousData) && previousDataRef.current !== undefined);
+    snapshot.hasData || (Boolean(opts.keepPreviousData) && previousData !== undefined);
 
   return {
     data: resolvedData,

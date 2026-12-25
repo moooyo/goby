@@ -465,20 +465,38 @@ func (h *Handler) handleCreatePlaybackSession(_ http.ResponseWriter, r *http.Req
 	subTracks := make([]SubtitleTrackDTO, 0)
 	blobClaims := blobClaimsForPrincipal(principal)
 
+	var (
+		fontAtts []mediaplane.AttachmentMeta
+		fontURLs []string
+	)
+	if len(asset.Attachments) > 0 {
+		fontAtts = make([]mediaplane.AttachmentMeta, 0, len(asset.Attachments))
+		seenFontBlobs := make(map[string]struct{}, len(asset.Attachments))
+		for _, att := range asset.Attachments {
+			if att.BlobKey == "" || !mediaplane.IsFontAttachment(att.Filename, att.MimeType) {
+				continue
+			}
+			if _, dup := seenFontBlobs[att.BlobKey]; dup {
+				continue
+			}
+			seenFontBlobs[att.BlobKey] = struct{}{}
+			fontAtts = append(fontAtts, mediaplane.AttachmentMeta{
+				Filename: att.Filename,
+				MimeType: att.MimeType,
+				BlobKey:  att.BlobKey,
+			})
+			if signedURL, bErr := h.mediaPlane.SignedDerivedBlobURL(att.BlobKey, blobClaims, h.ticketTTL); bErr == nil {
+				fontURLs = append(fontURLs, signedURL)
+			}
+		}
+	}
 	fontAssetMeta := mediaplane.AssetMeta{
 		AssetID:       asset.ID,
 		RelPath:       asset.RelPath,
 		Container:     asset.Container,
 		DurationMS:    asset.DurationMS,
 		MediaRevision: asset.MediaRevision,
-		Attachments:   make([]mediaplane.AttachmentMeta, 0, len(asset.Attachments)),
-	}
-	for _, att := range asset.Attachments {
-		fontAssetMeta.Attachments = append(fontAssetMeta.Attachments, mediaplane.AttachmentMeta{
-			Filename: att.Filename,
-			MimeType: att.MimeType,
-			BlobKey:  att.BlobKey,
-		})
+		Attachments:   fontAtts,
 	}
 
 	for _, st := range asset.Streams {
@@ -519,27 +537,14 @@ func (h *Handler) handleCreatePlaybackSession(_ http.ResponseWriter, r *http.Req
 					IsExternal: st.IsExternal,
 					BlobKey:    st.BlobKey,
 				}
-				subDTO.FontURLs = h.mediaPlane.PlanSubtitleFontURLs(r.Context(), fontAssetMeta, subMeta, tok)
+				if int(st.StreamIndex) == plan.SelectedSubIdx {
+					subDTO.FontURLs = h.mediaPlane.PlanSubtitleFontURLs(r.Context(), fontAssetMeta, subMeta, tok)
+				}
 				if mURL := h.mediaPlane.PlanPGSManifestURL(fontAssetMeta, subMeta, tok); mURL != "" {
 					subDTO.ManifestURL = mURL
 				}
 			}
 			subTracks = append(subTracks, subDTO)
-		}
-	}
-
-	var fontURLs []string
-	seenFontBlobs := make(map[string]struct{}, len(asset.Attachments))
-	for _, att := range asset.Attachments {
-		if att.BlobKey == "" || !mediaplane.IsFontAttachment(att.Filename, att.MimeType) {
-			continue
-		}
-		if _, dup := seenFontBlobs[att.BlobKey]; dup {
-			continue
-		}
-		seenFontBlobs[att.BlobKey] = struct{}{}
-		if signedURL, bErr := h.mediaPlane.SignedDerivedBlobURL(att.BlobKey, blobClaims, h.ticketTTL); bErr == nil {
-			fontURLs = append(fontURLs, signedURL)
 		}
 	}
 

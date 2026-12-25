@@ -133,17 +133,52 @@ func (s *Service) serveStagePreview(w http.ResponseWriter, r *http.Request, clai
 		return err
 	}
 	defer release()
-	reader, size, err := backend.OpenReaderAt(r.Context(), stagePreviewFilePath(claims.AssetID, source))
-	if err != nil {
-		return mapStorageError(err)
+
+	relPath := stagePreviewFilePath(claims.AssetID, source)
+	var (
+		rs     io.ReadSeeker
+		closer io.Closer
+		size   int64
+	)
+	if so, ok := backend.(storage.SeekableOpener); ok {
+		rsc, sz, openErr := so.OpenSeekable(r.Context(), relPath)
+		if openErr != nil {
+			return mapStorageError(openErr)
+		}
+		rs, closer, size = rsc, rsc, sz
+	} else if bc := s.ensureBlockCache(); bc != nil {
+		st, statErr := backend.Stat(r.Context(), relPath)
+		if statErr != nil {
+			return mapStorageError(statErr)
+		}
+		size = st.Size
+		if size != claims.FileSize || size <= 0 || size > source.maxBytes {
+			return ErrAssetNotFound
+		}
+		rev := int32(st.MtimeNS ^ st.Size ^ claims.LibraryID)
+		bcra := bc.WrapReaderAt(r.Context(), 0, rev, size, backend, relPath)
+		closer = bcra
+		applyDirectRangeHint(bcra, r, false)
+		rs = io.NewSectionReader(bcra, 0, size)
+	} else {
+		ra, sz, openErr := backend.OpenReaderAt(r.Context(), relPath)
+		if openErr != nil {
+			return mapStorageError(openErr)
+		}
+		closer, size = ra, sz
+		if seekable, ok := ra.(io.ReadSeeker); ok {
+			rs = seekable
+		} else {
+			rs = io.NewSectionReader(ra, 0, size)
+		}
 	}
-	defer reader.Close()
+	defer func() { _ = closer.Close() }()
 	if size != claims.FileSize || size <= 0 || size > source.maxBytes {
 		return ErrAssetNotFound
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Type", source.mime)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, source.filename, time.Time{}, io.NewSectionReader(reader, 0, size))
+	http.ServeContent(w, r, source.filename, time.Time{}, rs)
 	return nil
 }

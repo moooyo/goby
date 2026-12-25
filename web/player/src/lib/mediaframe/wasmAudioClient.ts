@@ -234,6 +234,7 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
         ...(this.wasmBinaryUrl ? { wasmBinaryUrl: this.wasmBinaryUrl } : {}),
       } satisfies WasmAudioWorkerRequest);
     } catch {
+      this.unhealthy = true;
       this.prewarmed = false;
       this.settlePrewarm();
     }
@@ -272,7 +273,13 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
         if (msg.ok && typeof msg.streamingPcmSupported === 'boolean') {
           this.streamingPcmCapable = msg.streamingPcmSupported;
         }
+        if (!msg.ok && msg.initFailed) {
+          this.unhealthy = true;
+        }
         if (this.prewarmId !== null && msg.id === this.prewarmId) {
+          if (!msg.ok) {
+            this.unhealthy = true;
+          }
           this.settlePrewarm();
         }
         const pcmEntry = this.pendingPcm.get(msg.id);

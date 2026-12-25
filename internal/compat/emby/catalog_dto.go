@@ -167,7 +167,7 @@ func (a *Adapter) toLibraryFolderDto(v catalog.LibraryView) baseItemDto {
 	return baseItemDto{
 		Name:           v.Name,
 		ServerID:       a.serverID,
-		ID:             EncodeHex32(v.ID),
+		ID:             EncodeLibraryID(v.ID),
 		Type:           "CollectionFolder",
 		CollectionType: mapLibraryKindToCollectionType(v.Kind),
 		IsFolder:       true,
@@ -232,7 +232,7 @@ func (a *Adapter) toBaseItemDtoFromSummary(it *catalog.ItemSummary, fields reque
 	if it.ParentID > 0 {
 		dto.ParentID = EncodeHex32(it.ParentID)
 	} else if it.LibraryID > 0 {
-		dto.ParentID = EncodeHex32(it.LibraryID)
+		dto.ParentID = EncodeLibraryID(it.LibraryID)
 	}
 	if it.SeriesID > 0 {
 		dto.SeriesID = EncodeHex32(it.SeriesID)
@@ -340,7 +340,7 @@ func buildStudioDtos(detail *catalog.ItemDetail) []nameIDDto {
 	}
 	for _, ent := range detail.Entities {
 		if strings.EqualFold(ent.Kind, "studio") || strings.EqualFold(ent.Kind, "network") {
-			add(ent.Name, EncodeHex32(ent.EntityID))
+			add(ent.Name, EncodeEntityID(ent.EntityID))
 		}
 	}
 	for _, name := range detail.Studios {
@@ -357,7 +357,7 @@ func buildPeopleDtos(entities []catalog.EntityCredit) []personDto {
 		}
 		p := personDto{
 			Name: ent.Name,
-			ID:   EncodeHex32(ent.EntityID),
+			ID:   EncodeEntityID(ent.EntityID),
 			Role: ent.CharacterName,
 			Type: firstNonEmpty(ent.Role, "Actor"),
 		}
@@ -433,38 +433,6 @@ var libraryKindToCollectionType = map[catalog.LibraryKind]string{
 
 func mapLibraryKindToCollectionType(kind catalog.LibraryKind) string {
 	return libraryKindToCollectionType[kind]
-}
-
-func (a *Adapter) isAccessibleLibrary(ctx context.Context, access catalog.UserAccess, id int64) bool {
-	if id <= 0 || !access.AllowsLibrary(id) || a.catalog == nil {
-		return false
-	}
-	views, err := a.catalog.ListLibraries(ctx, access)
-	if err != nil {
-		return false
-	}
-	return slices.ContainsFunc(views, func(v catalog.LibraryView) bool { return v.ID == id })
-}
-
-// requestsOnlyContainerChildren reports whether IncludeItemTypes explicitly and
-// exclusively asks for hierarchical container child types (Season, Episode, Audio/Track)
-// rather than top-level library entries (Movie, Series, BoxSet, MusicAlbum, etc.).
-func requestsOnlyContainerChildren(rawIncludeTypes string, kinds []catalog.ItemKind) bool {
-	if strings.TrimSpace(rawIncludeTypes) == "" || len(kinds) == 0 {
-		return false
-	}
-	for _, part := range strings.Split(rawIncludeTypes, ",") {
-		p := strings.ToLower(strings.TrimSpace(part))
-		if p != "" && p != "season" && p != "episode" && p != "audio" && p != "track" {
-			return false
-		}
-	}
-	for _, k := range kinds {
-		if k != catalog.KindSeason && k != catalog.KindEpisode && k != catalog.KindTrack {
-			return false
-		}
-	}
-	return true
 }
 
 var embyIncludeItemTypes = map[string]catalog.ItemKind{

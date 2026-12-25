@@ -689,7 +689,14 @@ func (f *SessionFacade) ReleaseLogin(ctx context.Context, userID, authSessionID 
 	}
 	if f.playstate != nil {
 		if f.releaseSession != nil {
-			for _, st := range f.playstate.ActiveStreamsForUser(userID, f.now().UTC()) {
+			now := f.now().UTC()
+			var streams []playstate.ActiveStream
+			if userID > 0 {
+				streams = f.playstate.ActiveStreamsForUser(userID, now)
+			} else {
+				streams = f.playstate.ActiveStreams(now)
+			}
+			for _, st := range streams {
 				if st.SessionID == authSessionID && st.PlaybackID > 0 {
 					f.releaseSession(st.PlaybackID)
 				}
@@ -699,6 +706,43 @@ func (f *SessionFacade) ReleaseLogin(ctx context.Context, userID, authSessionID 
 	}
 	if f.releaseSession != nil {
 		f.releaseSession(authSessionID)
+	}
+}
+
+// ReleaseUser detaches all active playback streams and compute sessions belonging
+// to userID across every login/device (used when disabling a user or resetting a password).
+func (f *SessionFacade) ReleaseUser(ctx context.Context, userID int64) {
+	if f == nil || userID <= 0 || f.playstate == nil {
+		return
+	}
+	streams := f.playstate.ActiveStreamsForUser(userID, f.now().UTC())
+	if len(streams) == 0 {
+		return
+	}
+	seenAuth := make(map[int64]struct{}, len(streams))
+	seenReleased := make(map[int64]struct{}, len(streams)*2)
+	for _, st := range streams {
+		if st.PlaybackID > 0 {
+			if f.releaseSession != nil {
+				if _, dup := seenReleased[st.PlaybackID]; !dup {
+					seenReleased[st.PlaybackID] = struct{}{}
+					f.releaseSession(st.PlaybackID)
+				}
+			}
+			f.playstate.ReleasePlayback(ctx, st.PlaybackID)
+		}
+		if st.SessionID > 0 {
+			if _, dup := seenAuth[st.SessionID]; !dup {
+				seenAuth[st.SessionID] = struct{}{}
+				f.playstate.ClearActiveStreamsByAuthSession(ctx, st.SessionID)
+				if f.releaseSession != nil {
+					if _, rdup := seenReleased[st.SessionID]; !rdup {
+						seenReleased[st.SessionID] = struct{}{}
+						f.releaseSession(st.SessionID)
+					}
+				}
+			}
+		}
 	}
 }
 

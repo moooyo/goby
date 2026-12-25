@@ -23,7 +23,10 @@ func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
 }
 
-var _ Repository = (*PGRepository)(nil)
+var (
+	_ Repository                    = (*PGRepository)(nil)
+	_ transactionalUpdateRepository = (*PGRepository)(nil)
+)
 
 func (r *PGRepository) Create(ctx context.Context, col Collection, itemIDs []int64) (Collection, error) {
 	if r == nil || r.pool == nil {
@@ -375,6 +378,120 @@ func (r *PGRepository) countAccessible(ctx context.Context, actor Actor, kind Ki
 		).Scan(&total)
 	}
 	return total, err
+}
+
+const lockCollectionForUpdateSQL = `
+	SELECT
+		id, kind, COALESCE(owner_user_id, 0), visibility,
+		title, sort_title, overview, poster_blob_key,
+		created_at, updated_at
+	FROM collections
+	WHERE id = $1
+	FOR UPDATE`
+
+const updateCollectionAuthorizedSQL = `
+	UPDATE collections
+	SET
+		visibility = $2,
+		title = $3,
+		sort_title = $4,
+		overview = $5,
+		poster_blob_key = $6,
+		updated_at = $7
+	WHERE id = $1
+	RETURNING id, kind, COALESCE(owner_user_id, 0), visibility, title, sort_title,
+		overview, poster_blob_key, created_at, updated_at,
+		(SELECT COUNT(*)::int FROM collection_entries ce WHERE ce.collection_id = $1)`
+
+// UpdateAuthorized locks the target collection row FOR UPDATE, verifies actor's
+// edit/manage permissions against committed state in the same transaction, and
+// applies the update atomically to eliminate read-then-write TOCTOU races.
+func (r *PGRepository) UpdateAuthorized(
+	ctx context.Context,
+	actor Actor,
+	collectionID int64,
+	input UpdateInput,
+	now time.Time,
+) (Collection, error) {
+	if r == nil || r.pool == nil {
+		return Collection{}, errors.New("collections: nil pg pool")
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Collection{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		col     Collection
+		kindRaw string
+		visRaw  string
+	)
+	if err := tx.QueryRow(ctx, lockCollectionForUpdateSQL, collectionID).Scan(
+		&col.ID, &kindRaw, &col.OwnerUserID, &visRaw,
+		&col.Title, &col.SortTitle, &col.Overview, &col.PosterBlobKey,
+		&col.CreatedAt, &col.UpdatedAt,
+	); err != nil {
+		return Collection{}, mapPGError(err)
+	}
+	col.Kind = Kind(kindRaw)
+	col.Visibility = Visibility(visRaw)
+
+	var shares []Share
+	if !canManage(actor, col) && actor.UserID > 0 {
+		var canEditShare bool
+		sErr := tx.QueryRow(ctx, `
+			SELECT can_edit
+			FROM collection_shares
+			WHERE collection_id = $1 AND user_id = $2
+			FOR SHARE`, collectionID, actor.UserID,
+		).Scan(&canEditShare)
+		if sErr != nil && !errors.Is(sErr, pgx.ErrNoRows) {
+			return Collection{}, mapPGError(sErr)
+		}
+		if sErr == nil {
+			shares = []Share{{CollectionID: collectionID, UserID: actor.UserID, CanEdit: canEditShare}}
+		}
+	}
+
+	nextCol, err := applyCollectionUpdate(actor, col, shares, input, now)
+	if err != nil {
+		return Collection{}, err
+	}
+
+	var out Collection
+	if err := tx.QueryRow(ctx, updateCollectionAuthorizedSQL,
+		nextCol.ID,
+		string(nextCol.Visibility),
+		nextCol.Title,
+		nextCol.SortTitle,
+		nextCol.Overview,
+		nextCol.PosterBlobKey,
+		nextCol.UpdatedAt.UTC(),
+	).Scan(
+		&out.ID,
+		&kindRaw,
+		&out.OwnerUserID,
+		&visRaw,
+		&out.Title,
+		&out.SortTitle,
+		&out.Overview,
+		&out.PosterBlobKey,
+		&out.CreatedAt,
+		&out.UpdatedAt,
+		&out.ItemCount,
+	); err != nil {
+		return Collection{}, mapPGError(err)
+	}
+	out.Kind = Kind(kindRaw)
+	out.Visibility = Visibility(visRaw)
+	out.CanEdit = true
+
+	if err := tx.Commit(ctx); err != nil {
+		return Collection{}, mapPGError(err)
+	}
+	return out, nil
 }
 
 func (r *PGRepository) Update(ctx context.Context, col Collection) (Collection, error) {

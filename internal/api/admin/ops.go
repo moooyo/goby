@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/moooyo/goby/internal/api/httpedge"
@@ -30,20 +29,18 @@ const (
 // ExtendedOpsMetricsConfig supplies runtime telemetry dependencies for
 // NewExtendedOpsMetricsCollector.
 type ExtendedOpsMetricsConfig struct {
-	SearchClient   *search.Client
-	SearchSyncer   *catalog.SearchSyncer
-	SearchRestarts *atomic.Int64
-	JobQueue       jobs.Queue
-	JobCacheTTL    time.Duration
-	Now            func() time.Time
+	SearchClient *search.Client
+	SearchSyncer *catalog.SearchSyncer
+	JobQueue     jobs.Queue
+	JobCacheTTL  time.Duration
+	Now          func() time.Time
 }
 
 type extendedOpsMetricsCollector struct {
-	searchClient   *search.Client
-	searchSyncer   *catalog.SearchSyncer
-	searchRestarts *atomic.Int64
-	jobQueue       jobs.Queue
-	now            func() time.Time
+	searchClient *search.Client
+	searchSyncer *catalog.SearchSyncer
+	jobQueue     jobs.Queue
+	now          func() time.Time
 
 	jobMu         sync.Mutex
 	jobCacheTTL   time.Duration
@@ -57,12 +54,11 @@ type extendedOpsMetricsCollector struct {
 // aggregates search and job queue stats.
 func NewExtendedOpsMetricsCollector(cfg ExtendedOpsMetricsConfig) ExtendedOpsMetricsProvider {
 	return &extendedOpsMetricsCollector{
-		searchClient:   cfg.SearchClient,
-		searchSyncer:   cfg.SearchSyncer,
-		searchRestarts: cfg.SearchRestarts,
-		jobQueue:       cfg.JobQueue,
-		now:            cfg.Now,
-		jobCacheTTL:    cfg.JobCacheTTL,
+		searchClient: cfg.SearchClient,
+		searchSyncer: cfg.SearchSyncer,
+		jobQueue:     cfg.JobQueue,
+		now:          cfg.Now,
+		jobCacheTTL:  cfg.JobCacheTTL,
 	}
 }
 
@@ -86,9 +82,6 @@ func (a *extendedOpsMetricsCollector) ExtendedOpsMetrics() ExtendedOpsMetricsSna
 		snap.SearchVisibilityLag = status.SearchVisibilityLag
 		snap.SearchRebuilding = status.SearchRebuilding
 		snap.SearchDegraded = status.SearchDegraded
-	}
-	if a.searchRestarts != nil {
-		snap.SearchRestarts = a.searchRestarts.Load()
 	}
 	snap.JobsQueued, snap.JobsRunning, snap.JobsFailed = a.sampleJobCounts(now)
 	return snap
@@ -322,32 +315,61 @@ func (h *Handler) handleActivePlayback(_ http.ResponseWriter, _ *http.Request, _
 	return ActivePlaybackResponse{Streams: streams, Total: len(streams)}, nil
 }
 
+// handleStopActivePlayback stops an active playback instance identified by
+// either its playback_id (used by the Admin UI when safe-integer) or its auth
+// session_id (stopping all active playback instances belonging to that session).
 func (h *Handler) handleStopActivePlayback(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
-	sessionID, ok := httpedge.ParsePositiveID(r.PathValue("sessionId"))
+	targetID, ok := httpedge.ParsePositiveID(r.PathValue("sessionId"))
 	if !ok {
 		return httpedge.NoBody{}, httpedge.BadRequest("invalid sessionId")
 	}
-	audit.SetTarget(fmt.Sprintf("session:%d", sessionID))
+	audit.SetTarget(fmt.Sprintf("session:%d", targetID))
 	if h.stopPlaybackSession == nil && h.playstate == nil {
 		return httpedge.NoBody{}, httpedge.ServiceUnavailable("playback control unavailable")
 	}
+
+	now := h.now().UTC()
+	var matched []playstate.ActiveStream
 	if h.playstate != nil {
-		if st, exists := h.playstate.GetPlaybackInstance(sessionID, h.now().UTC()); exists {
-			_, err := h.playstate.StopPlayback(r.Context(), playstate.StopPlaybackRequest{
-				PlaybackID: st.PlaybackID, UserID: st.UserID, AuthSessionID: st.SessionID, ItemID: st.ItemID, AssetID: st.AssetID,
-				PositionMS: st.PositionMS, Presented: &st.Presented, Reason: playstate.StopReasonAborted, TerminalOpID: fmt.Sprintf("admin:%d", sessionID), Now: h.now().UTC(),
-			})
-			if err != nil {
-				return httpedge.NoBody{}, httpedge.Conflict("stop_failed", "playback has changed")
+		if st, exists := h.playstate.GetPlaybackInstance(targetID, now); exists {
+			matched = []playstate.ActiveStream{st}
+		} else {
+			for _, st := range h.playstate.ActiveStreams(now) {
+				if st.SessionID == targetID && st.PlaybackID > 0 {
+					matched = append(matched, st)
+				}
 			}
 		}
 	}
-	if h.stopPlaybackSession != nil {
-		if err := h.stopPlaybackSession(r.Context(), sessionID); err != nil {
-			return httpedge.NoBody{}, httpedge.InternalError("failed to stop playback session")
+
+	if len(matched) == 0 {
+		if h.stopPlaybackSession != nil {
+			if err := h.stopPlaybackSession(r.Context(), targetID); err != nil {
+				return httpedge.NoBody{}, httpedge.InternalError("failed to stop playback session")
+			}
+		} else {
+			h.playstate.ClearActiveStream(r.Context(), targetID)
 		}
-	} else {
-		h.playstate.ClearActiveStream(r.Context(), sessionID)
+		return httpedge.NoBody{}, nil
+	}
+
+	for _, st := range matched {
+		presented := st.Presented
+		_, err := h.playstate.StopPlayback(r.Context(), playstate.StopPlaybackRequest{
+			PlaybackID: st.PlaybackID, UserID: st.UserID, AuthSessionID: st.SessionID, ItemID: st.ItemID, AssetID: st.AssetID,
+			PositionMS: st.PositionMS, Presented: &presented, Reason: playstate.StopReasonAborted,
+			TerminalOpID: fmt.Sprintf("admin:%d:%d", targetID, st.PlaybackID), Now: now,
+		})
+		if err != nil {
+			return httpedge.NoBody{}, httpedge.Conflict("stop_failed", "playback has changed")
+		}
+		if h.stopPlaybackSession != nil {
+			if err := h.stopPlaybackSession(r.Context(), st.PlaybackID); err != nil {
+				return httpedge.NoBody{}, httpedge.InternalError("failed to stop playback session")
+			}
+		} else {
+			h.playstate.ClearActiveStream(r.Context(), st.PlaybackID)
+		}
 	}
 	return httpedge.NoBody{}, nil
 }

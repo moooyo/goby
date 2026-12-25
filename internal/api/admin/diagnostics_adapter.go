@@ -168,10 +168,10 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeLibrary(
 		return ReprobeLibraryResponse{}, mapDiagnosticsError(err)
 	}
 
-	enqueued := 0
+	reqs := make([]jobs.EnqueueRequest, 0, len(targets))
 	for _, target := range targets {
 		a.invalidate(target.AssetID)
-		_, inserted, enqErr := a.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
+		reqs = append(reqs, jobs.EnqueueRequest{
 			Kind:        jobs.KindProbeMedia,
 			ResourceKey: fmt.Sprintf("reprobe:asset:%d", target.AssetID),
 			Priority:    priorityReprobeLibrary,
@@ -182,12 +182,10 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeLibrary(
 				MediaRevision: target.MediaRevision,
 			},
 		})
-		if enqErr != nil {
-			return ReprobeLibraryResponse{}, fmt.Errorf("diagnostics: enqueue reprobe for asset %d: %w", target.AssetID, enqErr)
-		}
-		if inserted {
-			enqueued++
-		}
+	}
+	enqueued, err := a.jobsRunner.EnqueueBatch(ctx, reqs)
+	if err != nil {
+		return ReprobeLibraryResponse{}, fmt.Errorf("diagnostics: enqueue reprobe batch for library %d: %w", libraryID, err)
 	}
 
 	if len(targets) > 0 && a.notifier != nil {

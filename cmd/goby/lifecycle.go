@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
+
+const lifecycleRollbackTimeout = 10 * time.Second
 
 type lifecycleHook struct {
 	name  string
@@ -68,13 +71,14 @@ func (g *lifecycleGroup) Start(ctx context.Context) error {
 			continue
 		}
 		if err := h.start(ctx); err != nil {
-			rollbackCtx := context.Background()
+			rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), lifecycleRollbackTimeout)
 			for j := len(startedIdx) - 1; j >= 0; j-- {
 				rh := hooks[startedIdx[j]]
 				if rh.close != nil {
 					_ = rh.close(rollbackCtx)
 				}
 			}
+			cancelRollback()
 			return fmt.Errorf("goby: start %s: %w", h.name, err)
 		}
 		startedIdx = append(startedIdx, i)

@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/kernel/cache"
 )
 
@@ -100,4 +101,79 @@ func (c *tokenCache) stats() (mapLen, listLen int) {
 	}
 	n := c.inner.Len()
 	return n, n
+}
+
+type cachedUserAccess struct {
+	policyVersion int32
+	authGen       int64
+	access        catalog.UserAccess
+}
+
+// UserAccessCache is a bounded, sharded SIEVE cache mapping user IDs to their
+// epoch-tagged catalog.UserAccess snapshots backed by kernel/cache.ShardedSIEVE.
+type UserAccessCache struct {
+	inner *cache.ShardedSIEVE[int64, cachedUserAccess]
+}
+
+// NewUserAccessCache constructs a UserAccessCache backed by ShardedSIEVE.
+func NewUserAccessCache(shards, totalCapacity int) *UserAccessCache {
+	return &UserAccessCache{
+		inner: cache.NewShardedSIEVE[int64, cachedUserAccess](shards, totalCapacity, func(userID int64) uint64 {
+			h := uint64(userID) * 0x9e3779b97f4a7c15
+			return h ^ (h >> 33)
+		}),
+	}
+}
+
+// Remember returns the cached catalog.UserAccess for u when (PolicyVersion, AuthGen)
+// matches, or computes and inserts a fresh snapshot.
+func (c *UserAccessCache) Remember(u User) catalog.UserAccess {
+	if c == nil || c.inner == nil || u.ID <= 0 || u.Disabled {
+		return u.CatalogAccess()
+	}
+	if cur, ok := c.inner.Get(u.ID, 0); ok && cur.policyVersion == u.PolicyVersion && cur.authGen == u.AuthGen {
+		return cur.access
+	}
+	entry := cachedUserAccess{
+		policyVersion: u.PolicyVersion,
+		authGen:       u.AuthGen,
+		access:        u.CatalogAccess(),
+	}
+	c.inner.Put(u.ID, entry, 0)
+	return entry.access
+}
+
+// Lookup returns a cached catalog.UserAccess if userID is present and matches
+// the requested policyVersion and authGen.
+func (c *UserAccessCache) Lookup(userID int64, policyVersion int32, authGen int64, allowZeroPolicy bool) (catalog.UserAccess, bool) {
+	if c == nil || c.inner == nil || userID <= 0 {
+		return catalog.UserAccess{}, false
+	}
+	entry, ok := c.inner.Get(userID, 0)
+	if !ok {
+		return catalog.UserAccess{}, false
+	}
+	if authGen > 0 && entry.authGen > 0 && authGen != entry.authGen {
+		return catalog.UserAccess{}, false
+	}
+	if (!allowZeroPolicy || policyVersion > 0) && policyVersion != entry.policyVersion {
+		return catalog.UserAccess{}, false
+	}
+	return entry.access, true
+}
+
+// Delete removes userID from the cache.
+func (c *UserAccessCache) Delete(userID int64) {
+	if c == nil || c.inner == nil || userID <= 0 {
+		return
+	}
+	c.inner.Delete(userID)
+}
+
+// Len returns the current number of cached entries across all shards.
+func (c *UserAccessCache) Len() int {
+	if c == nil || c.inner == nil {
+		return 0
+	}
+	return c.inner.Len()
 }

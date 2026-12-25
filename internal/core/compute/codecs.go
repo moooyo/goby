@@ -60,16 +60,9 @@ func MergeVideoCodecs(groups ...[]string) []string {
 	seen := make(map[string]struct{}, 4)
 	for _, group := range groups {
 		for _, raw := range group {
-			c := strings.ToLower(strings.TrimSpace(raw))
-			switch c {
-			case "":
+			c := hwspec.NormalizeCodec(raw)
+			if c == "" {
 				continue
-			case "avc", "avc1":
-				c = "h264"
-			case "h265", "hev1", "hvc1":
-				c = "hevc"
-			case "av01":
-				c = "av1"
 			}
 			seen[c] = struct{}{}
 		}

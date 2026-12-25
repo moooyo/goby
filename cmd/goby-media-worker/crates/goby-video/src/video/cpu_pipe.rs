@@ -93,14 +93,14 @@ impl HdrTonemapLuts {
 
     unsafe fn apply_10bit_to_8bit(
         &self,
-        src_yuv420p10: *const ffi::AVFrame,
+        src_10bit: *const ffi::AVFrame,
         dst_8bit: *mut ffi::AVFrame,
     ) -> Result<(), String> {
-        if src_yuv420p10.is_null() || dst_8bit.is_null() {
+        if src_10bit.is_null() || dst_8bit.is_null() {
             return Err("CPU HDR tonemap received null AVFrame".to_string());
         }
-        let raw_w = (*src_yuv420p10).width;
-        let raw_h = (*src_yuv420p10).height;
+        let raw_w = (*src_10bit).width;
+        let raw_h = (*src_10bit).height;
         if raw_w <= 0 || raw_h <= 0 {
             return Err(format!(
                 "invalid CPU HDR tonemap source dimensions {}x{}",
@@ -116,8 +116,9 @@ impl HdrTonemapLuts {
                 (*dst_8bit).height
             ));
         }
-        let src_fmt = (*src_yuv420p10).format as ffi::AVPixelFormat;
-        if src_fmt != ffi::AV_PIX_FMT_YUV420P10LE {
+        let src_fmt = (*src_10bit).format as ffi::AVPixelFormat;
+        let src_is_p010 = src_fmt == ffi::AV_PIX_FMT_P010LE;
+        if !src_is_p010 && src_fmt != ffi::AV_PIX_FMT_YUV420P10LE {
             return Err(format!(
                 "unsupported CPU HDR tonemap input pixel format {}",
                 src_fmt as i32
@@ -141,6 +142,9 @@ impl HdrTonemapLuts {
         let min_sc = cw
             .checked_mul(2)
             .ok_or_else(|| "CPU HDR tonemap chroma width overflow".to_string())?;
+        let min_sc_p010 = cw
+            .checked_mul(4)
+            .ok_or_else(|| "CPU HDR tonemap P010 chroma width overflow".to_string())?;
 
         let check_plane = |ptr: *const u8, ls: c_int, min_bytes: usize, label: &str| -> Result<usize, String> {
             if ptr.is_null() {
@@ -155,9 +159,18 @@ impl HdrTonemapLuts {
             Ok(ls as usize)
         };
 
-        let sy_ls = check_plane((*src_yuv420p10).data[0], (*src_yuv420p10).linesize[0], min_sy, "src Y")?;
-        let su_ls = check_plane((*src_yuv420p10).data[1], (*src_yuv420p10).linesize[1], min_sc, "src U")?;
-        let sv_ls = check_plane((*src_yuv420p10).data[2], (*src_yuv420p10).linesize[2], min_sc, "src V")?;
+        let sy_ls = check_plane((*src_10bit).data[0], (*src_10bit).linesize[0], min_sy, "src Y")?;
+        let (su_ls, sv_ls) = if src_is_p010 {
+            (
+                check_plane((*src_10bit).data[1], (*src_10bit).linesize[1], min_sc_p010, "src UV")?,
+                0usize,
+            )
+        } else {
+            (
+                check_plane((*src_10bit).data[1], (*src_10bit).linesize[1], min_sc, "src U")?,
+                check_plane((*src_10bit).data[2], (*src_10bit).linesize[2], min_sc, "src V")?,
+            )
+        };
         let dy_ls = check_plane((*dst_8bit).data[0], (*dst_8bit).linesize[0], w, "dst Y")?;
         let (du_ls, dv_ls) = if dst_fmt == ffi::AV_PIX_FMT_YUV420P {
             (
@@ -171,53 +184,102 @@ impl HdrTonemapLuts {
             )
         };
 
-        for r in 0..h {
-            let srow = std::slice::from_raw_parts(
-                (*src_yuv420p10).data[0].add(r * sy_ls) as *const u16,
-                w,
-            );
-            let drow = std::slice::from_raw_parts_mut((*dst_8bit).data[0].add(r * dy_ls), w);
-            for c in 0..w {
-                let y10 = (srow[c] as usize).min(1023);
-                drow[c] = self.y_lut[y10];
-            }
-        }
-
-        for r in 0..ch {
-            let yr = (r * 2).min(h - 1);
-            let yrow = std::slice::from_raw_parts(
-                (*src_yuv420p10).data[0].add(yr * sy_ls) as *const u16,
-                w,
-            );
-            let urow = std::slice::from_raw_parts(
-                (*src_yuv420p10).data[1].add(r * su_ls) as *const u16,
-                cw,
-            );
-            let vrow = std::slice::from_raw_parts(
-                (*src_yuv420p10).data[2].add(r * sv_ls) as *const u16,
-                cw,
-            );
-            if dst_fmt == ffi::AV_PIX_FMT_YUV420P {
-                let du = std::slice::from_raw_parts_mut((*dst_8bit).data[1].add(r * du_ls), cw);
-                let dv = std::slice::from_raw_parts_mut((*dst_8bit).data[2].add(r * dv_ls), cw);
-                for c in 0..cw {
-                    let y10 = (yrow[(c * 2).min(w - 1)] as usize).min(1023);
-                    let scale = self.chroma_scale[y10] as i32;
-                    let u_delta = (urow[c] as i32) - 512;
-                    let v_delta = (vrow[c] as i32) - 512;
-                    du[c] = (128 + ((u_delta * scale) >> 10)).clamp(16, 240) as u8;
-                    dv[c] = (128 + ((v_delta * scale) >> 10)).clamp(16, 240) as u8;
+        if src_is_p010 {
+            for r in 0..h {
+                let srow = std::slice::from_raw_parts(
+                    (*src_10bit).data[0].add(r * sy_ls) as *const u16,
+                    w,
+                );
+                let drow = std::slice::from_raw_parts_mut((*dst_8bit).data[0].add(r * dy_ls), w);
+                for c in 0..w {
+                    let y10 = (u16::from_le(srow[c]) >> 6) as usize;
+                    drow[c] = self.y_lut[y10];
                 }
-            } else {
-                let duv =
-                    std::slice::from_raw_parts_mut((*dst_8bit).data[1].add(r * du_ls), cw * 2);
-                for c in 0..cw {
-                    let y10 = (yrow[(c * 2).min(w - 1)] as usize).min(1023);
-                    let scale = self.chroma_scale[y10] as i32;
-                    let u_delta = (urow[c] as i32) - 512;
-                    let v_delta = (vrow[c] as i32) - 512;
-                    duv[c * 2] = (128 + ((u_delta * scale) >> 10)).clamp(16, 240) as u8;
-                    duv[c * 2 + 1] = (128 + ((v_delta * scale) >> 10)).clamp(16, 240) as u8;
+            }
+
+            for r in 0..ch {
+                let yr = (r * 2).min(h - 1);
+                let yrow = std::slice::from_raw_parts(
+                    (*src_10bit).data[0].add(yr * sy_ls) as *const u16,
+                    w,
+                );
+                let uvrow = std::slice::from_raw_parts(
+                    (*src_10bit).data[1].add(r * su_ls) as *const u16,
+                    cw * 2,
+                );
+                if dst_fmt == ffi::AV_PIX_FMT_YUV420P {
+                    let du = std::slice::from_raw_parts_mut((*dst_8bit).data[1].add(r * du_ls), cw);
+                    let dv = std::slice::from_raw_parts_mut((*dst_8bit).data[2].add(r * dv_ls), cw);
+                    for c in 0..cw {
+                        let y10 = (u16::from_le(yrow[(c * 2).min(w - 1)]) >> 6) as usize;
+                        let scale = self.chroma_scale[y10] as i32;
+                        let u_delta = ((u16::from_le(uvrow[c * 2]) >> 6) as i32) - 512;
+                        let v_delta = ((u16::from_le(uvrow[c * 2 + 1]) >> 6) as i32) - 512;
+                        du[c] = (128 + ((u_delta * scale) >> 10)).clamp(16, 240) as u8;
+                        dv[c] = (128 + ((v_delta * scale) >> 10)).clamp(16, 240) as u8;
+                    }
+                } else {
+                    let duv =
+                        std::slice::from_raw_parts_mut((*dst_8bit).data[1].add(r * du_ls), cw * 2);
+                    for c in 0..cw {
+                        let y10 = (u16::from_le(yrow[(c * 2).min(w - 1)]) >> 6) as usize;
+                        let scale = self.chroma_scale[y10] as i32;
+                        let u_delta = ((u16::from_le(uvrow[c * 2]) >> 6) as i32) - 512;
+                        let v_delta = ((u16::from_le(uvrow[c * 2 + 1]) >> 6) as i32) - 512;
+                        duv[c * 2] = (128 + ((u_delta * scale) >> 10)).clamp(16, 240) as u8;
+                        duv[c * 2 + 1] = (128 + ((v_delta * scale) >> 10)).clamp(16, 240) as u8;
+                    }
+                }
+            }
+        } else {
+            for r in 0..h {
+                let srow = std::slice::from_raw_parts(
+                    (*src_10bit).data[0].add(r * sy_ls) as *const u16,
+                    w,
+                );
+                let drow = std::slice::from_raw_parts_mut((*dst_8bit).data[0].add(r * dy_ls), w);
+                for c in 0..w {
+                    let y10 = (u16::from_le(srow[c]) as usize).min(1023);
+                    drow[c] = self.y_lut[y10];
+                }
+            }
+
+            for r in 0..ch {
+                let yr = (r * 2).min(h - 1);
+                let yrow = std::slice::from_raw_parts(
+                    (*src_10bit).data[0].add(yr * sy_ls) as *const u16,
+                    w,
+                );
+                let urow = std::slice::from_raw_parts(
+                    (*src_10bit).data[1].add(r * su_ls) as *const u16,
+                    cw,
+                );
+                let vrow = std::slice::from_raw_parts(
+                    (*src_10bit).data[2].add(r * sv_ls) as *const u16,
+                    cw,
+                );
+                if dst_fmt == ffi::AV_PIX_FMT_YUV420P {
+                    let du = std::slice::from_raw_parts_mut((*dst_8bit).data[1].add(r * du_ls), cw);
+                    let dv = std::slice::from_raw_parts_mut((*dst_8bit).data[2].add(r * dv_ls), cw);
+                    for c in 0..cw {
+                        let y10 = (u16::from_le(yrow[(c * 2).min(w - 1)]) as usize).min(1023);
+                        let scale = self.chroma_scale[y10] as i32;
+                        let u_delta = (u16::from_le(urow[c]) as i32) - 512;
+                        let v_delta = (u16::from_le(vrow[c]) as i32) - 512;
+                        du[c] = (128 + ((u_delta * scale) >> 10)).clamp(16, 240) as u8;
+                        dv[c] = (128 + ((v_delta * scale) >> 10)).clamp(16, 240) as u8;
+                    }
+                } else {
+                    let duv =
+                        std::slice::from_raw_parts_mut((*dst_8bit).data[1].add(r * du_ls), cw * 2);
+                    for c in 0..cw {
+                        let y10 = (u16::from_le(yrow[(c * 2).min(w - 1)]) as usize).min(1023);
+                        let scale = self.chroma_scale[y10] as i32;
+                        let u_delta = (u16::from_le(urow[c]) as i32) - 512;
+                        let v_delta = (u16::from_le(vrow[c]) as i32) - 512;
+                        duv[c * 2] = (128 + ((u_delta * scale) >> 10)).clamp(16, 240) as u8;
+                        duv[c * 2 + 1] = (128 + ((v_delta * scale) >> 10)).clamp(16, 240) as u8;
+                    }
                 }
             }
         }
@@ -557,6 +619,9 @@ impl CpuVideoPipeline {
                     ));
                 }
                 copy_color_tags(job, proc_in, out_frame, self.preserve_hdr);
+                if self.preserve_hdr {
+                    copy_hdr10_side_data(proc_in, out_frame);
+                }
                 (*out_frame).pts = in_pts;
                 (*out_frame).sample_aspect_ratio = self.dst_sar;
                 return Ok(());
@@ -595,6 +660,9 @@ impl CpuVideoPipeline {
             (*target).duration = 0;
             (*target).best_effort_timestamp = nopts;
             copy_color_tags(job, target, target, self.preserve_hdr);
+            if self.preserve_hdr {
+                strip_dovi_side_data(target);
+            }
             target
         } else {
             let dst = if self.hw_upload_frames.is_some() {
@@ -614,10 +682,11 @@ impl CpuVideoPipeline {
             if self.hdr_tonemap {
                 let src10: *const ffi::AVFrame = if src_w == self.out_w
                     && src_h == self.out_h
-                    && src_fmt == ffi::AV_PIX_FMT_YUV420P10LE
+                    && (src_fmt == ffi::AV_PIX_FMT_YUV420P10LE
+                        || src_fmt == ffi::AV_PIX_FMT_P010LE)
                 {
-                    // Already 10-bit YUV420P10LE at target dimensions: read directly
-                    // into the LUT pass with zero intermediate allocation or copy.
+                    // Already 10-bit YUV420P10LE or P010LE at target dimensions: read
+                    // directly into the LUT pass with zero extra SwsScaler pass.
                     proc_in
                 } else {
                     let tmp10 = ensure_sw_frame(
@@ -662,7 +731,36 @@ impl CpuVideoPipeline {
                     ffi::AVCOL_RANGE_MPEG,
                     ffi::SWS_BICUBIC as c_int,
                 )?;
-                copy_color_tags(job, proc_in, dst, self.preserve_hdr);
+                // Preserve dst's post-conversion colorspace (`dst_cs`) and MPEG range
+                // set by `SwsScaler::scale_frame` rather than overwriting them with
+                // `proc_in`'s pre-conversion BT.601/JPEG tags.
+                if self.preserve_hdr {
+                    (*dst).color_primaries = if (*proc_in).color_primaries != ffi::AVCOL_PRI_UNSPECIFIED {
+                        (*proc_in).color_primaries
+                    } else {
+                        ffi::AVCOL_PRI_BT2020
+                    };
+                    (*dst).color_trc = if (*proc_in).color_trc != ffi::AVCOL_TRC_UNSPECIFIED {
+                        (*proc_in).color_trc
+                    } else if is_hlg_source(&job.source_hdr) {
+                        ffi::AVCOL_TRC_ARIB_STD_B67
+                    } else {
+                        ffi::AVCOL_TRC_SMPTE2084
+                    };
+                    strip_dovi_side_data(dst);
+                    copy_hdr10_side_data(proc_in, dst);
+                } else {
+                    (*dst).color_primaries = if (*proc_in).color_primaries != ffi::AVCOL_PRI_UNSPECIFIED {
+                        (*proc_in).color_primaries
+                    } else {
+                        ffi::AVCOL_PRI_BT709
+                    };
+                    (*dst).color_trc = if (*proc_in).color_trc != ffi::AVCOL_TRC_UNSPECIFIED {
+                        (*proc_in).color_trc
+                    } else {
+                        ffi::AVCOL_TRC_BT709
+                    };
+                }
             }
             dst
         };
@@ -700,6 +798,9 @@ impl CpuVideoPipeline {
             (*out_frame).color_trc = (*dst_sw_ptr).color_trc;
             (*out_frame).colorspace = (*dst_sw_ptr).colorspace;
             (*out_frame).color_range = (*dst_sw_ptr).color_range;
+            if self.preserve_hdr {
+                copy_hdr10_side_data(dst_sw_ptr, out_frame);
+            }
         }
 
         Ok(())
@@ -736,6 +837,33 @@ unsafe fn ensure_sw_frame(
         }
     }
     Ok(f)
+}
+
+unsafe fn strip_dovi_side_data(frame: *mut ffi::AVFrame) {
+    if frame.is_null() {
+        return;
+    }
+    ffi::av_frame_remove_side_data(frame, ffi::AV_FRAME_DATA_DOVI_RPU_BUFFER);
+    ffi::av_frame_remove_side_data(frame, ffi::AV_FRAME_DATA_DOVI_METADATA);
+}
+
+unsafe fn copy_hdr10_side_data(src: *const ffi::AVFrame, dst: *mut ffi::AVFrame) {
+    if src.is_null() || dst.is_null() || ptr::eq(src, dst as *const ffi::AVFrame) {
+        return;
+    }
+    for sd_type in [
+        ffi::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+        ffi::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+    ] {
+        ffi::av_frame_remove_side_data(dst, sd_type);
+        let src_sd = ffi::av_frame_get_side_data(src, sd_type);
+        if !src_sd.is_null() && !(*src_sd).data.is_null() && (*src_sd).size > 0 {
+            let dst_sd = ffi::av_frame_new_side_data(dst, sd_type, (*src_sd).size);
+            if !dst_sd.is_null() && !(*dst_sd).data.is_null() {
+                ptr::copy_nonoverlapping((*src_sd).data, (*dst_sd).data, (*src_sd).size as usize);
+            }
+        }
+    }
 }
 
 unsafe fn copy_color_tags(
@@ -1179,5 +1307,204 @@ mod tests {
         assert!(restored.deint_buf.is_none());
         assert!(restored.hdr_10bit_buf.is_none());
         assert!(restored.sw_out_buf.is_none());
+    }
+
+    #[test]
+    fn p010le_direct_tonemap_matches_yuv420p10le_without_intermediate_swscale() {
+        let hw = PersistentHwState::software_only();
+        let hdr_job = JobStartPayload {
+            source_hdr: "hdr10".to_string(),
+            encode_backend: "software".to_string(),
+            ..Default::default()
+        };
+
+        for dst_fmt in [ffi::AV_PIX_FMT_YUV420P, ffi::AV_PIX_FMT_NV12] {
+            let mut pipe = CpuVideoPipeline::new(
+                &hdr_job,
+                &hw,
+                16,
+                16,
+                dst_fmt,
+                goby_libav::rational(1, 1),
+                false,
+                false,
+            )
+            .expect("init hdr cpu pipe");
+
+            unsafe {
+                let mut src_p10 = AvFrame::alloc().unwrap();
+                let mut src_p010 = AvFrame::alloc().unwrap();
+                let mut dst_p10 = AvFrame::alloc().unwrap();
+                let mut dst_p010 = AvFrame::alloc().unwrap();
+
+                let sp10 = src_p10.as_mut_ptr();
+                let sp010 = src_p010.as_mut_ptr();
+                (*sp10).width = 16;
+                (*sp10).height = 16;
+                (*sp10).format = ffi::AV_PIX_FMT_YUV420P10LE as c_int;
+                (*sp010).width = 16;
+                (*sp010).height = 16;
+                (*sp010).format = ffi::AV_PIX_FMT_P010LE as c_int;
+                assert!(ffi::av_frame_get_buffer(sp10, 32) >= 0);
+                assert!(ffi::av_frame_get_buffer(sp010, 32) >= 0);
+
+                for r in 0..16usize {
+                    let row_p10 = std::slice::from_raw_parts_mut(
+                        (*sp10).data[0].add(r * (*sp10).linesize[0] as usize) as *mut u16,
+                        16,
+                    );
+                    let row_p010 = std::slice::from_raw_parts_mut(
+                        (*sp010).data[0].add(r * (*sp010).linesize[0] as usize) as *mut u16,
+                        16,
+                    );
+                    for c in 0..16usize {
+                        let v10 = ((64 + (r * 16 + c) * 3) as u16).min(940);
+                        row_p10[c] = v10.to_le();
+                        row_p010[c] = (v10 << 6).to_le();
+                    }
+                }
+                for r in 0..8usize {
+                    let u_p10 = std::slice::from_raw_parts_mut(
+                        (*sp10).data[1].add(r * (*sp10).linesize[1] as usize) as *mut u16,
+                        8,
+                    );
+                    let v_p10 = std::slice::from_raw_parts_mut(
+                        (*sp10).data[2].add(r * (*sp10).linesize[2] as usize) as *mut u16,
+                        8,
+                    );
+                    let uv_p010 = std::slice::from_raw_parts_mut(
+                        (*sp010).data[1].add(r * (*sp010).linesize[1] as usize) as *mut u16,
+                        16,
+                    );
+                    for c in 0..8usize {
+                        let u10 = (320 + (r * 8 + c) * 5) as u16;
+                        let v10 = (700 - (r * 8 + c) * 4) as u16;
+                        u_p10[c] = u10.to_le();
+                        v_p10[c] = v10.to_le();
+                        uv_p010[c * 2] = (u10 << 6).to_le();
+                        uv_p010[c * 2 + 1] = (v10 << 6).to_le();
+                    }
+                }
+
+                pipe.process_frame(&hdr_job, sp10, None, 0, dst_p10.as_mut_ptr())
+                    .expect("yuv420p10le direct tonemap");
+                pipe.process_frame(&hdr_job, sp010, None, 0, dst_p010.as_mut_ptr())
+                    .expect("p010le direct tonemap");
+                assert!(
+                    pipe.hdr_10bit_buf.is_none(),
+                    "P010LE input at target dims must bypass SwsScaler hdr_10bit_buf"
+                );
+
+                let d1 = dst_p10.as_ptr();
+                let d2 = dst_p010.as_ptr();
+                for r in 0..16usize {
+                    let y1 = std::slice::from_raw_parts((*d1).data[0].add(r * (*d1).linesize[0] as usize), 16);
+                    let y2 = std::slice::from_raw_parts((*d2).data[0].add(r * (*d2).linesize[0] as usize), 16);
+                    assert_eq!(y1, y2, "Y plane mismatch at row {}", r);
+                }
+                if dst_fmt == ffi::AV_PIX_FMT_YUV420P {
+                    for p in 1..=2usize {
+                        for r in 0..8usize {
+                            let c1 = std::slice::from_raw_parts((*d1).data[p].add(r * (*d1).linesize[p] as usize), 8);
+                            let c2 = std::slice::from_raw_parts((*d2).data[p].add(r * (*d2).linesize[p] as usize), 8);
+                            assert_eq!(c1, c2, "plane {} mismatch at row {}", p, r);
+                        }
+                    }
+                } else {
+                    for r in 0..8usize {
+                        let uv1 = std::slice::from_raw_parts((*d1).data[1].add(r * (*d1).linesize[1] as usize), 16);
+                        let uv2 = std::slice::from_raw_parts((*d2).data[1].add(r * (*d2).linesize[1] as usize), 16);
+                        assert_eq!(uv1, uv2, "NV12 UV plane mismatch at row {}", r);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_pipeline_preserves_scaled_bt709_tags_and_strips_dovi_on_hdr_passthrough() {
+        let hw = PersistentHwState::software_only();
+
+        // 1. Non-passthrough SDR scaling from BT.601/JPEG must keep post-scale BT.709/MPEG tags.
+        let sdr_job = JobStartPayload {
+            encode_backend: "software".to_string(),
+            ..Default::default()
+        };
+        let mut scale_pipe = CpuVideoPipeline::new(
+            &sdr_job,
+            &hw,
+            16,
+            16,
+            ffi::AV_PIX_FMT_YUV420P,
+            goby_libav::rational(1, 1),
+            false,
+            false,
+        )
+        .expect("init scaling cpu pipe");
+        unsafe {
+            let mut in_f = AvFrame::alloc().unwrap();
+            let mut out_f = AvFrame::alloc().unwrap();
+            let ip = in_f.as_mut_ptr();
+            (*ip).width = 32;
+            (*ip).height = 32;
+            (*ip).format = ffi::AV_PIX_FMT_YUV420P as c_int;
+            (*ip).colorspace = ffi::AVCOL_SPC_SMPTE170M;
+            (*ip).color_range = ffi::AVCOL_RANGE_JPEG;
+            assert!(ffi::av_frame_get_buffer(ip, 32) >= 0);
+
+            scale_pipe
+                .process_frame(&sdr_job, ip, None, 0, out_f.as_mut_ptr())
+                .expect("scale bt601/jpeg -> bt709/mpeg");
+            assert_eq!((*out_f.as_ptr()).colorspace, ffi::AVCOL_SPC_BT709);
+            assert_eq!((*out_f.as_ptr()).color_range, ffi::AVCOL_RANGE_MPEG);
+        }
+
+        // 2. preserve_hdr direct passthrough strips DV RPU/metadata while keeping MDCV/CLL.
+        let dv_job = JobStartPayload {
+            source_hdr: "dolbyvision".to_string(),
+            dv_profile: 8,
+            dv_bl_compat_id: 1,
+            preserve_hdr: true,
+            video_codec: "hevc".to_string(),
+            encode_backend: "software".to_string(),
+            ..Default::default()
+        };
+        let mut hdr_pipe = CpuVideoPipeline::new(
+            &dv_job,
+            &hw,
+            16,
+            16,
+            ffi::AV_PIX_FMT_YUV420P10LE,
+            goby_libav::rational(1, 1),
+            false,
+            true,
+        )
+        .expect("init preserve_hdr cpu pipe");
+        unsafe {
+            let mut in_f = AvFrame::alloc().unwrap();
+            let mut out_f = AvFrame::alloc().unwrap();
+            let ip = in_f.as_mut_ptr();
+            (*ip).width = 16;
+            (*ip).height = 16;
+            (*ip).format = ffi::AV_PIX_FMT_YUV420P10LE as c_int;
+            assert!(ffi::av_frame_get_buffer(ip, 32) >= 0);
+            assert!(!ffi::av_frame_new_side_data(ip, ffi::AV_FRAME_DATA_DOVI_RPU_BUFFER, 16).is_null());
+            assert!(!ffi::av_frame_new_side_data(ip, ffi::AV_FRAME_DATA_DOVI_METADATA, 16).is_null());
+            assert!(
+                !ffi::av_frame_new_side_data(ip, ffi::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA, 16)
+                    .is_null()
+            );
+
+            hdr_pipe
+                .process_frame(&dv_job, ip, None, 0, out_f.as_mut_ptr())
+                .expect("preserve_hdr passthrough");
+            let op = out_f.as_ptr();
+            assert!(ffi::av_frame_get_side_data(op, ffi::AV_FRAME_DATA_DOVI_RPU_BUFFER).is_null());
+            assert!(ffi::av_frame_get_side_data(op, ffi::AV_FRAME_DATA_DOVI_METADATA).is_null());
+            assert!(
+                !ffi::av_frame_get_side_data(op, ffi::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)
+                    .is_null()
+            );
+        }
     }
 }

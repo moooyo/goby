@@ -472,3 +472,69 @@ test('WasmAudioWorkerClient.transcodeStream aborts pending stream-begin, stream-
   }
 });
 
+test('WasmAudioWorkerClient marks itself unhealthy on prewarm/init failure so releaseSharedWasmAudioDecoder discards broken workers', async () => {
+  const prevWorker = (globalThis as { Worker?: unknown }).Worker;
+  let terminateCalls = 0;
+  let activeWorker: { onmessage: ((ev: MessageEvent) => void) | null } | null = null;
+  const posted: Array<{ readonly id: number; readonly kind: string }> = [];
+
+  class FailingInitMockWorker {
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: ((ev: ErrorEvent) => void) | null = null;
+    constructor() {
+      activeWorker = this;
+    }
+    postMessage(msg: { readonly id: number; readonly kind: string }): void {
+      posted.push(msg);
+    }
+    terminate(): void {
+      terminateCalls += 1;
+    }
+  }
+
+  (globalThis as { Worker?: unknown }).Worker = FailingInitMockWorker;
+  try {
+    // Case A: prewarm returns ok: false -> client marked unhealthy and destroyed on release.
+    const c1 = acquireSharedWasmAudioDecoder('/assets/fail.mjs', '/assets/fail.wasm');
+    c1.prewarm();
+    const prewarmWait = c1.waitForPrewarm(500);
+    const req1 = posted[posted.length - 1]!;
+    assert.equal(req1.kind, 'prewarm');
+    activeWorker!.onmessage!({
+      data: { id: req1.id, ok: false, error: 'HTTP 503 fetching goby_audio.wasm', initFailed: true },
+    } as MessageEvent);
+    await prewarmWait;
+    assert.equal(c1.isHealthy(), false);
+    releaseSharedWasmAudioDecoder(c1);
+    assert.equal(terminateCalls, 1, 'broken worker must be terminated instead of pooled');
+
+    // Subsequent acquire creates a fresh healthy client instead of reusing the broken one.
+    const c2 = acquireSharedWasmAudioDecoder('/assets/fail.mjs', '/assets/fail.wasm');
+    assert.notEqual(c2, c1);
+    assert.equal(c2.isHealthy(), true);
+
+    // Case B: transcode fails with initFailed: true -> client marked unhealthy and discarded.
+    const p = c2.transcode(new Uint8Array([1, 2, 3]), {
+      sequenceNumber: 1,
+      targetChannels: 2,
+      reset: true,
+      flushEof: false,
+      needInit: true,
+    });
+    const req2 = posted[posted.length - 1]!;
+    activeWorker!.onmessage!({
+      data: { id: req2.id, ok: false, error: 'WASM compile failed', initFailed: true },
+    } as MessageEvent);
+    await assert.rejects(p, /WASM compile failed/);
+    assert.equal(c2.isHealthy(), false);
+    releaseSharedWasmAudioDecoder(c2);
+    assert.equal(terminateCalls, 2);
+  } finally {
+    if (prevWorker === undefined) {
+      delete (globalThis as { Worker?: unknown }).Worker;
+    } else {
+      (globalThis as { Worker?: unknown }).Worker = prevWorker;
+    }
+  }
+});
+

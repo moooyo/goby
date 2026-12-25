@@ -224,6 +224,54 @@ func (r *PGRepository) loadStartupAuthStates(ctx context.Context, visit func([]U
 	return r.visitAuthStates(ctx, visit, `SELECT id, auth_gen, disabled, policy_version FROM users WHERE disabled OR auth_gen <> 1 OR policy_version <> 1`)
 }
 
+// loadStartupRevokedSessions loads recently revoked auth_sessions within the
+// revocation TTL window so signed tickets cannot resurrect across restarts.
+func (r *PGRepository) loadStartupRevokedSessions(ctx context.Context, since time.Time, ttl time.Duration, visit func([]RevocationEntry)) error {
+	if r == nil || r.pool == nil {
+		return errors.New("identity: nil pg pool")
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, revoked_at
+		FROM auth_sessions
+		WHERE revoked_at IS NOT NULL AND revoked_at >= $1`,
+		since.UTC(),
+	)
+	if err != nil {
+		return mapPGError(err)
+	}
+	defer rows.Close()
+
+	var batch []RevocationEntry
+	for rows.Next() {
+		var (
+			sid       int64
+			revokedAt time.Time
+		)
+		if err := rows.Scan(&sid, &revokedAt); err != nil {
+			return err
+		}
+		if batch == nil {
+			batch = make([]RevocationEntry, 0, 1024)
+		}
+		batch = append(batch, RevocationEntry{
+			Scope:     RevocationSession,
+			TargetID:  sid,
+			ExpiresAt: revokedAt.UTC().Add(ttl),
+		})
+		if len(batch) == cap(batch) {
+			visit(batch)
+			batch = batch[:0]
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(batch) > 0 {
+		visit(batch)
+	}
+	return nil
+}
+
 // Even a dense population needs only one bounded scratch slice. Each batch
 // merges monotonically; only the service marks a complete pass as fresh.
 func (r *PGRepository) visitAuthStates(ctx context.Context, visit func([]UserAuthState), query string, args ...any) error {
@@ -387,22 +435,58 @@ func (r *PGRepository) SetLibraryGrants(ctx context.Context, userID int64, libra
 	return r.UpdateUserPolicy(ctx, userID, PolicyUpdate{AllowedLibraries: &libs}, now)
 }
 
-func (r *PGRepository) UpdatePasswordHash(ctx context.Context, userID int64, passwordHash string, now time.Time) (UserAuthState, error) {
+func (r *PGRepository) UpdatePasswordHash(ctx context.Context, userID int64, passwordHash string, now time.Time) (UserAuthState, []int64, error) {
 	if r == nil || r.pool == nil {
-		return UserAuthState{}, errors.New("identity: nil pg pool")
+		return UserAuthState{}, nil, errors.New("identity: nil pg pool")
 	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return UserAuthState{}, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	nowUTC := now.UTC()
 	var st UserAuthState
-	err := r.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		UPDATE users
 		SET password_hash = $2, auth_gen = auth_gen + 1, updated_at = $3
 		WHERE id = $1
 		RETURNING id, auth_gen, disabled, policy_version`,
-		userID, passwordHash, now.UTC(),
+		userID, passwordHash, nowUTC,
 	).Scan(&st.UserID, &st.AuthGen, &st.Disabled, &st.PolicyVersion)
 	if err != nil {
-		return UserAuthState{}, mapPGError(err)
+		return UserAuthState{}, nil, mapPGError(err)
 	}
-	return st, nil
+
+	rows, err := tx.Query(ctx, `
+		UPDATE auth_sessions
+		SET revoked_at = $2
+		WHERE user_id = $1 AND revoked_at IS NULL
+		RETURNING id`,
+		userID, nowUTC,
+	)
+	if err != nil {
+		return UserAuthState{}, nil, mapPGError(err)
+	}
+	var revokedIDs []int64
+	for rows.Next() {
+		var sid int64
+		if err := rows.Scan(&sid); err != nil {
+			rows.Close()
+			return UserAuthState{}, nil, err
+		}
+		revokedIDs = append(revokedIDs, sid)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return UserAuthState{}, nil, err
+	}
+	rows.Close()
+
+	if err := tx.Commit(ctx); err != nil {
+		return UserAuthState{}, nil, mapPGError(err)
+	}
+	return st, revokedIDs, nil
 }
 
 func (r *PGRepository) SetUserDisabled(ctx context.Context, userID int64, disabled bool, now time.Time) (UserAuthState, error) {

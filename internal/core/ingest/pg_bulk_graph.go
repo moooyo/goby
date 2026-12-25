@@ -70,12 +70,85 @@ type bulkLogicalEntry struct {
 }
 
 type bulkPhysicalAsset struct {
-	Asset               ScannedAsset
-	PrimaryItemKey      string
-	PrimaryVersionLabel string
-	PreservedVersionID  int64
-	PreservedPartIndex  int
-	PreservedSourceKey  string
+	Asset                 ScannedAsset
+	PrimaryItemKey        string
+	PrimaryVersionLabel   string
+	PreservedItemID       int64
+	PreservedCanonicalKey string
+	PreservedVersionID    int64
+	PreservedPartIndex    int
+	PreservedSourceKey    string
+}
+
+func buildAssetLocalIngestHints(
+	libraryID int64,
+	pa *bulkPhysicalAsset,
+	itemIDByKey map[string]int64,
+	seenSidecarKey map[string]struct{},
+) AssetLocalIngestHints {
+	a := &pa.Asset
+	var hints AssetLocalIngestHints
+
+	isMKV := isMKVAssetContainer(a.Facts.Container, a.RelPath)
+	for _, st := range a.Facts.Streams {
+		if st.Kind == probe.KindSubtitle {
+			if isMKV && isPGSSubtitleCodecName(st.Codec) {
+				continue
+			}
+			hints.EmbeddedStreamIndices = append(hints.EmbeddedStreamIndices, st.Index)
+		}
+	}
+	if len(a.SidecarSubtitles) > 0 {
+		hints.SidecarSubtitles = slices.Clone(a.SidecarSubtitles)
+		hints.SubtitleDigest = SubtitleSidecarDigest(a.SidecarDigest)
+	}
+	if len(a.SidecarMetadata) > 0 || len(a.SidecarPosters) > 0 || len(a.SidecarBackdrops) > 0 {
+		appendItem := func(itemID int64, canonicalKey string, epNum int) {
+			if seenSidecarKey != nil && canonicalKey != "" {
+				if _, dup := seenSidecarKey[canonicalKey]; dup {
+					return
+				}
+				seenSidecarKey[canonicalKey] = struct{}{}
+			}
+			hints.SidecarItems = append(hints.SidecarItems, MetadataImportPayload{
+				LibraryID:         libraryID,
+				ItemID:            itemID,
+				CanonicalKey:      canonicalKey,
+				Kind:              a.Parsed.Kind,
+				RelPath:           a.RelPath,
+				SidecarMetadata:   slices.Clone(a.SidecarMetadata),
+				SidecarPosters:    slices.Clone(a.SidecarPosters),
+				SidecarBackdrops:  slices.Clone(a.SidecarBackdrops),
+				SidecarHintsKnown: true,
+				ExternalIDs:       a.Parsed.ExternalIDs,
+				SeriesTitle:       a.Parsed.SeriesTitle,
+				ReleaseYear:       int(a.Parsed.ReleaseYear),
+				SeasonNumber:      a.Parsed.SeasonNumber,
+				EpisodeNumber:     epNum,
+			})
+		}
+		if pa.PreservedVersionID > 0 {
+			ck := pa.PreservedCanonicalKey
+			if ck == "" {
+				ck = a.Parsed.CanonicalKey
+			}
+			appendItem(pa.PreservedItemID, ck, a.Parsed.EpisodeNumber)
+		} else if span := MultiEpisodeSpan(a.Parsed); span > 1 {
+			hints.SidecarItems = make([]MetadataImportPayload, 0, span)
+			for i := 0; i < span; i++ {
+				ep := a.Parsed.EpisodeNumber + i
+				epParsed := ExpandMultiEpisodeParsed(a.Parsed, ep)
+				appendItem(itemIDByKey[epParsed.CanonicalKey], epParsed.CanonicalKey, ep)
+			}
+		} else {
+			ck := pa.PrimaryItemKey
+			if ck == "" {
+				ck = a.Parsed.CanonicalKey
+			}
+			appendItem(itemIDByKey[ck], ck, a.Parsed.EpisodeNumber)
+		}
+	}
+	return hints
 }
 
 type existingAssetBinding struct {

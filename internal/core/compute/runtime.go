@@ -77,7 +77,7 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 		localHW = *cfg.LocalHardware
 		if videoBin != "" {
 			probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, localSWEncoders = gpupool.ProbeHardwareWithHelper(probeCtx, videoBin, hwspec.BackendSoftware, "")
+			_, localSWEncoders = gpupool.ProbeHardwareWithHelperLogged(probeCtx, videoBin, hwspec.BackendSoftware, "", cfg.Logger)
 			probeCancel()
 		}
 	} else {
@@ -87,7 +87,7 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 		}
 		if videoBin != "" {
 			probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			localHW, localSWEncoders = gpupool.ProbeHardwareWithHelper(probeCtx, videoBin, backend, cfg.HWDevice)
+			localHW, localSWEncoders = gpupool.ProbeHardwareWithHelperLogged(probeCtx, videoBin, backend, cfg.HWDevice, cfg.Logger)
 			probeCancel()
 			if backend != hwspec.BackendSoftware && cfg.Logger != nil {
 				cfg.Logger.Info("local hardware probe complete",

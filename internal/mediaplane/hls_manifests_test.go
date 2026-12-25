@@ -239,6 +239,83 @@ func TestAudioOnlyTranscodeHLSUsesAudioRendition(t *testing.T) {
 	}
 }
 
+func TestHybridMasterPreservesPerTrackChannelsAndRoutesCopyCompatibleToRemux(t *testing.T) {
+	mkvBytes := makeStubMediaBytes("HYBRID-MULTI-AUDIO-", 4096)
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/multi.mkv": mkvBytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer mem.Close()
+
+	fixture := &stubRemuxFixture{
+		Index: &RemuxIndex{
+			Container:        "mkv",
+			DurationMS:       16_000,
+			GridMS:           4000,
+			VideoStreamIndex: 0,
+			VideoTrack:       &RemuxVideoTrack{StreamIndex: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10},
+			AudioTracks: []RemuxAudioTrack{
+				{StreamIndex: 1, Codec: "truehd", Channels: 6, SampleRate: 48000, Language: "eng", CMAFMuxable: false},
+				{StreamIndex: 2, Codec: "aac", Channels: 2, SampleRate: 48000, Language: "eng", CMAFMuxable: true, CodecConfig: []byte{0x11, 0x90}},
+				{StreamIndex: 3, Codec: "dts", Channels: 2, SampleRate: 48000, Language: "jpn", CMAFMuxable: false},
+			},
+			Segments: []RemuxSegmentEntry{{Index: 0, StartMS: 0, EndMS: 4000}},
+		},
+	}
+
+	asset := AssetMeta{
+		AssetID:       930,
+		LibraryID:     1,
+		RelPath:       "movies/multi.mkv",
+		Container:     "mkv",
+		FileSize:      int64(len(mkvBytes)),
+		DurationMS:    16_000,
+		MediaRevision: 1,
+		Video:         &VideoTrackMeta{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10},
+		AudioTracks: []TrackMeta{
+			{Index: 1, Codec: "truehd", Channels: 6, Language: "eng", Title: "Main 5.1", IsDefault: true},
+			{Index: 2, Codec: "aac", Channels: 2, Language: "eng", Title: "Commentary AAC"},
+			{Index: 3, Codec: "dts", Channels: 2, Language: "jpn", Title: "Commentary DTS"},
+		},
+	}
+	svc, err := NewService(Config{
+		Signer:      newTestSigner(t),
+		RemuxEngine: newFixedStubRemuxEngine(fixture),
+		Assets:      &mapAssetResolver{backend: mem, assets: map[int64]AssetMeta{930: asset}},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	profile := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label: "hybrid", VideoCodec: "hevc", AudioCodec: "aac",
+		TargetWidth: 3840, TargetHeight: 2160, AudioChannels: 6, TargetBitDepth: 10,
+		SelectedAudioIdx: 1, BurnSubtitleIdx: -1,
+	})
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/930/hybrid/"+profile+"/master.m3u8?ticket=tok", nil)
+	rec := httptest.NewRecorder()
+	if err := svc.ServeHybridMaster(context.Background(), rec, req, 930, profile, "ticket=tok"); err != nil {
+		t.Fatalf("ServeHybridMaster: %v", err)
+	}
+	body := rec.Body.String()
+
+	// Track 1 (5.1 TrueHD): 6ch transcode on primary hybrid profile, DEFAULT=YES.
+	if !strings.Contains(body, `NAME="Main 5.1",LANGUAGE="eng",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="6",URI="audio/audio-1/main.m3u8?ticket=tok"`) {
+		t.Fatalf("expected 6ch TrueHD track 1 on primary hybrid profile:\n%s", body)
+	}
+	// Track 2 (2.0 AAC commentary): copy-compatible -> routed to Tier-1 remux with CHANNELS="2"!
+	if !strings.Contains(body, `NAME="Commentary AAC",LANGUAGE="eng",DEFAULT=NO,AUTOSELECT=YES,CHANNELS="2",URI="/media/v1/assets/930/remux/audio-2/main.m3u8?ticket=tok"`) {
+		t.Fatalf("expected copy-compatible 2.0 AAC track 2 routed to Tier-1 remux:\n%s", body)
+	}
+	// Track 3 (2.0 DTS commentary): transcoded with per-track 2ch compact audio token (never upmixed to 6ch)!
+	wantTrack3Tok := playback.EncodeAudioProfileToken("aac", 2, 3)
+	wantTrack3Line := `NAME="Commentary DTS",LANGUAGE="jpn",DEFAULT=NO,AUTOSELECT=YES,CHANNELS="2",URI="/media/v1/assets/930/hybrid/` + wantTrack3Tok + `/audio/audio-3/main.m3u8?ticket=tok"`
+	if !strings.Contains(body, wantTrack3Line) {
+		t.Fatalf("expected 2.0 DTS track 3 with per-track 2ch token %q:\n%s", wantTrack3Tok, body)
+	}
+}
+
 func fetchHLSBody(t *testing.T, handler http.Handler, uri string) string {
 	t.Helper()
 	w := httptest.NewRecorder()

@@ -84,6 +84,75 @@ func (r *PGRepository) QueryHome(
 	return resume, nextUp, latest, nil
 }
 
+// QueryHomeUserBatch pipelines per-user Resume, NextUp, and Latest UserState
+// hydration into a single PostgreSQL pgx.Batch round-trip when Latest comes
+// from the cross-user shared static cache.
+func (r *PGRepository) QueryHomeUserBatch(
+	ctx context.Context,
+	access UserAccess,
+	libraryIDs []int64,
+	limit int,
+	latest []ItemSummary,
+) (resume []ItemSummary, nextUp []ItemSummary, err error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, nil, err
+	}
+	if access.UserID == 0 || limit <= 0 || len(libraryIDs) == 0 {
+		return nil, nil, nil
+	}
+	allowedLibs := filterAllowedLibraryIDs(access, libraryIDs)
+	if len(allowedLibs) == 0 {
+		return nil, nil, nil
+	}
+	slices.Sort(allowedLibs)
+
+	batch := &pgx.Batch{}
+	resumeSQL, resumeArgs := buildHomeResumeQuery(access, allowedLibs, limit)
+	batch.Queue(resumeSQL, resumeArgs...)
+	nextSQL, nextArgs := buildHomeNextUpQuery(access, allowedLibs, limit)
+	batch.Queue(nextSQL, nextArgs...)
+	queuedDirect, queuedContainers := queueUserStatesForSummariesBatch(batch, access.UserID, latest)
+
+	br := r.pool.SendBatch(ctx, batch)
+	defer func() { _ = br.Close() }()
+
+	scanRows := func(label string) ([]ItemSummary, error) {
+		rows, err := br.Query()
+		if err != nil {
+			return nil, fmt.Errorf("catalog: home %s: %w", label, err)
+		}
+		defer rows.Close()
+		var items []ItemSummary
+		for rows.Next() {
+			it, err := scanItemSummaryWithUserRow(rows)
+			if err != nil {
+				return nil, fmt.Errorf("catalog: scan home %s: %w", label, err)
+			}
+			items = append(items, it)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return items, nil
+	}
+
+	resume, err = scanRows("resume")
+	if err != nil {
+		return nil, nil, err
+	}
+	nextUp, err = scanRows("next up")
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := readUserStatesForSummariesBatch(br, latest, queuedDirect, queuedContainers); err != nil {
+		return nil, nil, err
+	}
+	if err := br.Close(); err != nil {
+		return nil, nil, fmt.Errorf("catalog: home user batch close: %w", err)
+	}
+	return resume, nextUp, nil
+}
+
 func filterAllowedLibraryIDs(access UserAccess, libraryIDs []int64) []int64 {
 	if len(libraryIDs) == 0 {
 		return nil

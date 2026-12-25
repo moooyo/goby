@@ -19,10 +19,7 @@ const (
 var ErrUnavailable = errors.New("search: engine unavailable")
 
 // Config configures the in-process pure-Go memory-resident search engine.
-// Legacy subprocess fields are retained for caller compatibility and ignored.
 type Config struct {
-	BinPath           string
-	IndexDir          string
 	WriterHeapMB      int
 	WriterIdleTimeout time.Duration
 	ReadThreads       int

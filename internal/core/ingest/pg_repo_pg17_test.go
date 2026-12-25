@@ -440,7 +440,7 @@ func TestPG17Wave1AScopedPrefixETagDurableJobsAndCuration(t *testing.T) {
 	}
 	failTxQ.fail = false
 	stRec, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem})
-	if err != nil || stRec.JobsEnqueued < 2 {
+	if err != nil || stRec.JobsEnqueued < 1 || stRec.PendingProbe != 1 {
 		t.Fatalf("healthy recovery rescan: stats=%+v err=%v", stRec, err)
 	}
 	stRecWarm, err := txScanner.ScanLibrary(ctx, LibraryTarget{LibraryID: libID, Kind: LibraryKindMovie, Prefix: "Recover", Backend: mem})

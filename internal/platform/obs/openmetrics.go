@@ -67,7 +67,6 @@ type ExtendedOpsMetricsSnapshot struct {
 	SearchDegraded      bool
 	SearchReady         bool
 	SearchLastSeq       int64
-	SearchRestarts      int64
 	JobsQueued          int64
 	JobsRunning         int64
 	JobsFailed          int64
@@ -213,13 +212,12 @@ func FormatNodeOpenMetrics(snap NodeMetricsSnapshot) string {
 	}
 
 	if ext := snap.ExtendedOps; ext != nil {
-		w.GaugeInt("goby_search_ready", "Whether the local Tantivy search index is running and caught up (1=ready, 0=not ready).", boolInt(ext.SearchReady))
+		w.GaugeInt("goby_search_ready", "Whether the in-process search index is ready and caught up (1=ready, 0=not ready).", boolInt(ext.SearchReady))
 		w.GaugeFloat("goby_catalog_invalidation_age_seconds", "", ext.InvalidationAge.Seconds())
 		w.GaugeFloat("goby_search_visibility_lag_seconds", "", ext.SearchVisibilityLag.Seconds())
 		w.GaugeInt("goby_search_rebuilding", "", boolInt(ext.SearchRebuilding))
 		w.GaugeInt("goby_search_degraded", "", boolInt(ext.SearchDegraded))
-		w.GaugeInt("goby_search_last_seq", "Highest search sync timestamp committed to the local Tantivy search index.", ext.SearchLastSeq)
-		w.CounterInt("goby_search_restarts_total", "Total automatic goby-search subprocess restarts.", ext.SearchRestarts)
+		w.GaugeInt("goby_search_last_seq", "Highest search sync timestamp committed to the in-process search index.", ext.SearchLastSeq)
 		w.GaugeInt("goby_jobs_queued", "Number of queued background jobs.", ext.JobsQueued)
 		w.GaugeInt("goby_jobs_running", "Number of currently running background jobs.", ext.JobsRunning)
 		w.GaugeInt("goby_jobs_failed", "Number of failed background jobs.", ext.JobsFailed)

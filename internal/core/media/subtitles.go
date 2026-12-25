@@ -146,6 +146,9 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 				"err", rustErr,
 			)
 		}
+		if isTransientSubtitleExtractError(rustErr) {
+			return false, rustErr
+		}
 		return false, nil
 	}
 	updated := false
@@ -203,6 +206,13 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 		}
 	}
 	return updated, nil
+}
+
+func isTransientSubtitleExtractError(err error) bool {
+	return errors.Is(err, gpupool.ErrPoolBusy) ||
+		errors.Is(err, gpupool.ErrHelperUnavailable) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled)
 }
 
 // UpsertMediaAttachments persists asset attachments via subStore when it

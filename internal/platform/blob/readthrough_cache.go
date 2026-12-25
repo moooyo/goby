@@ -492,7 +492,9 @@ func (c *DiskReadThroughCache) invalidateLocal(ctx context.Context, key string) 
 	mu := &c.fillMu[shardIndex(key)]
 	mu.Lock()
 	defer mu.Unlock()
-	_ = c.cache.Delete(ctx, key)
+	// Always remove the local disk file even if the caller's ctx was canceled
+	// after the authoritative origin mutation succeeded, preventing stale hits.
+	_ = c.cache.Delete(context.WithoutCancel(ctx), key)
 	sh := &c.shards[shardIndex(key)]
 	sh.mu.Lock()
 	prev, exists := sh.entries[key]

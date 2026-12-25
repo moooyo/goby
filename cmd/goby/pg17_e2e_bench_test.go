@@ -732,7 +732,7 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	}
 
 	node, err := NewPGNode(ctx, Config{
-		SearchBin: os.Getenv("GOBY_SEARCH_BIN"), LogLevel: "warn",
+		LogLevel:      "warn",
 		NodeID:        "bench-node",
 		ListenAddr:    "127.0.0.1:0",
 		EnableEmby:    true,

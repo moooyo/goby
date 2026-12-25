@@ -138,12 +138,38 @@ func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
 
 // PGRepository implements Repository against Goby's RFC v2.0 normalized PostgreSQL 17 schema.
 type PGRepository struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	bgPool *pgxpool.Pool
 }
 
 // NewPGRepository constructs a PostgreSQL 17 catalog repository using pool.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
+}
+
+// NewPGRepositoryWithMaintenance constructs a PGRepository whose heavy
+// administrative maintenance operations (such as cascading DeleteLibraryRecord)
+// execute on bgPool instead of the foreground query pool.
+func NewPGRepositoryWithMaintenance(pool, bgPool *pgxpool.Pool) *PGRepository {
+	return &PGRepository{pool: pool, bgPool: bgPool}
+}
+
+// SetBackgroundPool attaches a background maintenance pool used for heavy
+// administrative deletions without exhausting the foreground pool.
+func (r *PGRepository) SetBackgroundPool(bgPool *pgxpool.Pool) {
+	if r != nil {
+		r.bgPool = bgPool
+	}
+}
+
+func (r *PGRepository) maintenancePool() *pgxpool.Pool {
+	if r == nil {
+		return nil
+	}
+	if r.bgPool != nil {
+		return r.bgPool
+	}
+	return r.pool
 }
 
 // SupportsLongTail reports that PGRepository executes full multi-facet SQL grids.

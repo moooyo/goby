@@ -9,6 +9,7 @@ import type {
 } from '../api/adminClient';
 import { AdminIcon } from '../components/AdminIcons';
 import { useToast } from '../components/ToastStack';
+import { enqueueAllLibraryScans } from '../lib/adminHelpers';
 import '../styles/libraries.css';
 import { BackgroundJobsPanel } from './libraries/BackgroundJobsPanel';
 import { LibrariesTablePanel } from './libraries/LibrariesTablePanel';
@@ -215,36 +216,24 @@ export function LibrariesPage({
       return;
     }
     setScanningAll(true);
-    let enqueued = 0;
-    let deduplicated = 0;
-    let failed = 0;
-    const newEntries: ScanHistoryEntry[] = [];
     const requestedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
 
-    await Promise.all(
-      libraries.map(async (library) => {
-        const busyKey = `scan:${library.id}`;
-        markBusy(busyKey);
-        try {
-          const res = await client.enqueueLibraryScan(library.id, { force: forceScan });
-          newEntries.push({
-            ...res,
-            libraryName: library.name,
-            force: forceScan,
-            requestedAt,
-          });
-          if (res.enqueued) {
-            enqueued += 1;
-          } else {
-            deduplicated += 1;
-          }
-        } catch {
-          failed += 1;
-        } finally {
-          clearBusy(busyKey);
-        }
-      }),
+    const { enqueued, deduplicated, failed, results } = await enqueueAllLibraryScans(
+      client,
+      libraries,
+      {
+        force: forceScan,
+        onLibraryStart: (library) => markBusy(`scan:${library.id}`),
+        onLibraryFinish: (library) => clearBusy(`scan:${library.id}`),
+      },
     );
+
+    const newEntries: ScanHistoryEntry[] = results.map(({ library, response }) => ({
+      ...response,
+      libraryName: library.name,
+      force: forceScan,
+      requestedAt,
+    }));
 
     setScanningAll(false);
     if (newEntries.length > 0) {

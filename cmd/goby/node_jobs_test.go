@@ -421,7 +421,41 @@ func (r *countingCatalogRepo) GetItemDetail(context.Context, int64) (*catalog.It
 }
 
 type stubIngestRepoForJobTest struct {
-	nextID int64
+	mu      sync.Mutex
+	nextID  int64
+	pending []ingest.PendingLocalIngestAsset
+}
+
+func (r *stubIngestRepoForJobTest) ClaimPendingLocalIngestAssets(_ context.Context, afterID int64, limit int) ([]ingest.PendingLocalIngestAsset, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []ingest.PendingLocalIngestAsset
+	for _, p := range r.pending {
+		if p.AssetID > afterID {
+			out = append(out, p)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (r *stubIngestRepoForJobTest) MarkLocalIngestRevision(_ context.Context, assetID int64, _ int32) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	kept := r.pending[:0]
+	for _, p := range r.pending {
+		if p.AssetID != assetID {
+			kept = append(kept, p)
+		}
+	}
+	r.pending = kept
+	return nil
+}
+
+func (r *stubIngestRepoForJobTest) RecordLocalIngestFailure(context.Context, int64, int32, time.Duration) error {
+	return nil
 }
 
 func (r *stubIngestRepoForJobTest) HasAnyAssets(context.Context, int64) (bool, error) {
@@ -448,16 +482,31 @@ func (r *stubIngestRepoForJobTest) RelocateAssets(context.Context, int64, []inge
 	return nil, nil
 }
 
-func (r *stubIngestRepoForJobTest) UpsertBatch(_ context.Context, _ int64, batch ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
+func (r *stubIngestRepoForJobTest) UpsertBatch(_ context.Context, libraryID int64, batch ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	out := make([]ingest.UpsertedRecord, 0, len(batch.Assets))
 	for _, a := range batch.Assets {
 		r.nextID++
-		out = append(out, ingest.UpsertedRecord{
+		rec := ingest.UpsertedRecord{
 			ItemID:        r.nextID,
 			VersionID:     r.nextID,
 			AssetID:       r.nextID,
 			RelPath:       a.RelPath,
 			MediaRevision: 1,
+		}
+		out = append(out, rec)
+		r.pending = append(r.pending, ingest.PendingLocalIngestAsset{
+			AssetID:       rec.AssetID,
+			LibraryID:     libraryID,
+			ItemID:        rec.ItemID,
+			RelPath:       a.RelPath,
+			MediaRevision: rec.MediaRevision,
+			ProbeSource:   a.Facts.ProbeSource,
+			Hints: ingest.AssetLocalIngestHints{
+				SidecarSubtitles: a.SidecarSubtitles,
+				SubtitleDigest:   ingest.SubtitleSidecarDigest(a.SidecarDigest),
+			},
 		})
 	}
 	return out, nil
@@ -548,6 +597,7 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 		FallbackInterval: 10 * time.Millisecond,
 	})
 	ingestRepo := &stubIngestRepoForJobTest{}
+	var sweeper *ingest.AssetLocalIngestSweeper
 	scanner := ingest.NewScanner(ingestRepo, q, nil, ingest.ScannerConfig{
 		Workers:   2,
 		BatchSize: 16,
@@ -560,6 +610,11 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 			})
 		},
 		OnJobsEnqueued: runner.Wake,
+		OnLocalIngestPending: func() {
+			if sweeper != nil {
+				sweeper.Wake()
+			}
+		},
 	})
 	metaSvc := metadata.NewService(nil, blob.NewMemoryStore())
 
@@ -572,7 +627,7 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 	resolver := func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {
 		return ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: memBackend}, nil
 	}
-	handlers.RegisterAll(handlers.Deps{
+	handlerDeps := handlers.Deps{
 		NodeID:                "test-node",
 		Logger:                logger,
 		Blobs:                 blobs,
@@ -587,12 +642,21 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 			Blobs:  blobs,
 			Logger: logger,
 		}),
+	}
+	handlers.RegisterAll(handlerDeps)
+	sweeper = ingest.NewAssetLocalIngestSweeper(ingestRepo, ingest.LocalIngestSweeperConfig{
+		Logger: logger,
+		Process: func(sweepCtx context.Context, asset ingest.PendingLocalIngestAsset) error {
+			return handlers.RunAssetLocalIngest(sweepCtx, handlerDeps, asset.ToPayload())
+		},
 	})
 
 	runCtx, cancelRunner := context.WithCancel(ctx)
 	runner.Start(runCtx)
+	sweeper.Start(runCtx)
 	defer func() {
 		cancelRunner()
+		sweeper.Stop()
 		runner.Stop()
 	}()
 

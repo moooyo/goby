@@ -175,8 +175,7 @@ impl SingleSlotDispatcher {
             return false;
         }
         if g.busy && (id == 0 || (g.active_job_id == id && g.cancel.active_job_id() == id)) {
-            g.cancel.request_seek(seek_spec, arena_file);
-            return true;
+            return g.cancel.request_seek(seek_spec, arena_file);
         }
         drop(arena_file);
         false
@@ -784,14 +783,37 @@ fn execute_job_common<RunFn, FinishFn>(
         return;
     }
 
-    let (job_id, res, result_json) = run_fn(
-        &pending.kind,
-        pending.spec.as_deref(),
-        job_in,
-        job_out.as_mut(),
-        arena_file,
-        &cancel,
-    );
+    let run_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_fn(
+            &pending.kind,
+            pending.spec.as_deref(),
+            job_in,
+            job_out.as_mut(),
+            arena_file,
+            &cancel,
+        )
+    }));
+    let (job_id, res, result_json) = match run_outcome {
+        Ok(v) => v,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "worker job panicked".to_string()
+            };
+            eprintln!(
+                "goby-helper-wire: job {} ({}) panicked: {}",
+                req_id, pending.kind, msg
+            );
+            (
+                String::new(),
+                JobResult::error("worker_panic", true, format!("worker job panicked: {}", msg)),
+                None,
+            )
+        }
+    };
     let effective_job_id = if job_id.is_empty() {
         pending_job_id
     } else {
@@ -2107,5 +2129,142 @@ mod tests {
         host_sock.write_all(&frame).unwrap();
         host_sock.flush().unwrap();
         reader_thread.join().expect("ctrl loop join");
+    }
+
+    #[test]
+    fn execute_job_common_catches_panic_emits_err_and_keeps_worker_alive() {
+        use std::io::Read;
+
+        let recv_frame = |sock: &mut UnixStream| -> OutgoingMessage {
+            let mut hdr = [0u8; 4];
+            sock.read_exact(&mut hdr).expect("read reply len");
+            let len = u32::from_be_bytes(hdr) as usize;
+            let mut buf = vec![0u8; len];
+            sock.read_exact(&mut buf).expect("read reply payload");
+            serde_json::from_slice(&buf).expect("parse OutgoingMessage")
+        };
+
+        let (mut host_sock, child_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let child_writer = Arc::new(SocketControlWriter::new(child_sock));
+        let disp = Arc::new(ConcurrentDispatcher::new(1));
+
+        let worker_disp = Arc::clone(&disp);
+        let worker_cw = Arc::clone(&child_writer);
+        let worker = thread::spawn(move || {
+            while let Some(pending) = worker_disp.take_job() {
+                execute_job_common(
+                    pending,
+                    None,
+                    &worker_cw,
+                    |kind, _, _, _, _, _| {
+                        if kind == "panic_job" {
+                            panic!("simulated parser panic");
+                        }
+                        ("ok-job".to_string(), JobResult::success(1), None)
+                    },
+                    |rid, _| worker_disp.finish_job(rid),
+                );
+            }
+        });
+
+        // 1. Dispatch a panicking job; worker must catch it, release the slot, and emit OpErr.
+        assert_eq!(
+            disp.dispatch(
+                100,
+                "panic_job".to_string(),
+                "j-panic".to_string(),
+                String::new(),
+                vec![],
+                SlabRange::default(),
+                None,
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
+        match recv_frame(&mut host_sock) {
+            OutgoingMessage::Err {
+                id,
+                job_id,
+                code,
+                message,
+                fallback_ok,
+            } => {
+                assert_eq!(id, 100);
+                assert_eq!(job_id, "j-panic");
+                assert_eq!(code, "worker_panic");
+                assert!(message.contains("simulated parser panic"));
+                assert!(fallback_ok);
+            }
+            other => panic!("expected Err(worker_panic), got {:?}", other),
+        }
+        assert_eq!(disp.active_count(), 0, "panicking job must release concurrency slot");
+
+        // 2. Dispatch a follow-up job to prove the SAME worker thread survived and stays healthy.
+        assert_eq!(
+            disp.dispatch(
+                101,
+                "healthy_job".to_string(),
+                "j-healthy".to_string(),
+                String::new(),
+                vec![],
+                SlabRange::default(),
+                None,
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
+        match recv_frame(&mut host_sock) {
+            OutgoingMessage::Done {
+                id,
+                job_id,
+                canceled,
+                frames,
+                ..
+            } => {
+                assert_eq!(id, 101);
+                assert_eq!(job_id, "ok-job");
+                assert!(!canceled);
+                assert_eq!(frames, 1);
+            }
+            other => panic!("expected Done for follow-up job, got {:?}", other),
+        }
+
+        disp.trigger_shutdown(None);
+        worker.join().expect("worker thread must exit cleanly");
+    }
+
+    #[test]
+    fn single_slot_seek_job_rejects_out_of_order_seek_epochs() {
+        let disp = SingleSlotDispatcher::new();
+        assert_eq!(
+            disp.dispatch(
+                11,
+                "transcode".to_string(),
+                "j11".to_string(),
+                "movie-epoch".to_string(),
+                vec![],
+                SlabRange::default(),
+                raw_spec(r#"{"job_id":"j11","stream_key":"movie-epoch"}"#),
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
+        let j11 = disp.take_job().expect("job 11");
+        assert!(disp.seek_job(
+            11,
+            vec![],
+            raw_spec(r#"{"start_ms":8000,"start_seg":2,"seek_epoch":4}"#),
+            vec![],
+        ));
+        assert!(!disp.seek_job(
+            11,
+            vec![],
+            raw_spec(r#"{"start_ms":4000,"start_seg":1,"seek_epoch":3}"#),
+            vec![],
+        ));
+        let req = j11.cancel.take_seek().expect("epoch 4 preserved");
+        assert_eq!(req.spec.seek_epoch, 4);
+        assert_eq!(req.spec.start_ms, 8000);
+        disp.finish_job(j11.id, &j11.stream_key);
     }
 }

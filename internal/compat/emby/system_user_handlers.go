@@ -233,7 +233,7 @@ func (a *Adapter) handleAuthenticateByName(w http.ResponseWriter, r *http.Reques
 func (a *Adapter) toEmbyUserDto(u identity.User) embyUserDto {
 	enabledFolders := make([]string, 0, len(u.AllowedLibraries))
 	for _, libID := range u.AllowedLibraries {
-		enabledFolders = append(enabledFolders, EncodeHex32(libID))
+		enabledFolders = append(enabledFolders, EncodeLibraryID(libID))
 	}
 	audioLang, _ := u.UIPrefs["preferred_audio_lang"].(string)
 	audioLang = strings.TrimSpace(audioLang)

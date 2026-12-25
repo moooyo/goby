@@ -460,7 +460,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	}
 
 	authHdr := map[string]string{"X-Emby-Token": token}
-	lib1Hex := EncodeHex32(1)
+	lib1Hex := EncodeLibraryID(1)
 	movieHex := EncodeHex32(movieItemID)
 	seriesHex := EncodeHex32(seriesItemID)
 	ep1Hex := EncodeHex32(ep1ItemID)
@@ -2841,7 +2841,7 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 		t.Fatalf("Authenticate: %v", err)
 	}
 	userHex := EncodeHex32(user.ID)
-	lib1Hex := EncodeHex32(1)
+	lib1Hex := EncodeLibraryID(1)
 
 	ltRepo := &batchLongTailCatalogRepo{testCatalogRepo: baseRepo, supportsLongTail: true}
 	ltCatSvc := catalog.NewService(ltRepo)

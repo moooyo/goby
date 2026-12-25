@@ -53,7 +53,7 @@ jobs:
             fonts-dejavu-core \
             libavformat61 \
             libavcodec61 \
-            libavfilter10 \
+            libswscale8 \
             libavutil59 \
             libswresample5 \
             libplacebo349 \
@@ -200,7 +200,7 @@ jobs:
             pkg-config \
             libavformat-dev \
             libavcodec-dev \
-            libavfilter-dev \
+            libswscale-dev \
             libavutil-dev \
             libswresample-dev \
             libplacebo-dev \

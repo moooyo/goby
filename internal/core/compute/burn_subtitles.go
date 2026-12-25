@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -142,20 +141,6 @@ func NewBurnSubtitleCache(cfg BurnSubtitleCacheConfig) *BurnSubtitleCache {
 	}
 }
 
-func sameBlobStore(a, b blob.Store) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
-	if va.Type() != vb.Type() {
-		return false
-	}
-	if va.Kind() == reflect.Pointer {
-		return va.Pointer() == vb.Pointer()
-	}
-	return va.Comparable() && va.Interface() == vb.Interface()
-}
-
 func (c *BurnSubtitleCache) openSubtitleBlob(ctx context.Context, blobKey string, isExternal bool) (io.ReadCloser, int64, error) {
 	if !isExternal {
 		if c.derivedBlobs == nil {
@@ -168,7 +153,7 @@ func (c *BurnSubtitleCache) openSubtitleBlob(ctx context.Context, blobKey string
 		if err == nil {
 			return rc, size, nil
 		}
-		if !errors.Is(err, blob.ErrNotFound) || c.customBlobs == nil || sameBlobStore(c.derivedBlobs, c.customBlobs) {
+		if !errors.Is(err, blob.ErrNotFound) || c.customBlobs == nil || media.SameBlobStore(c.derivedBlobs, c.customBlobs) {
 			return nil, 0, err
 		}
 	}
@@ -504,6 +489,24 @@ func (c *BurnSubtitleCache) materializeFonts(
 		maxFontBytes = c.maxBytes
 	}
 
+	var (
+		sharedResolved      bool
+		expectedSharedFiles []string
+	)
+	if len(sharedRefFonts) > 0 && c.sharedFonts != nil {
+		if resolver, ok := c.sharedFonts.(interface {
+			MatchedFontFilenames(families []string, maxFontBytes int64) []string
+		}); ok {
+			expectedSharedFiles = resolver.MatchedFontFilenames(sharedRefFonts, maxFontBytes)
+			sharedResolved = true
+		}
+	} else {
+		sharedResolved = true
+	}
+	if len(fonts) == 0 && sharedResolved && len(expectedSharedFiles) == 0 {
+		return "", nil
+	}
+
 	fontsDir := filepath.Join(baseDir, fmt.Sprintf("fonts-a%d-r%d", assetID, mediaRev))
 	nowFn := func() time.Time {
 		if c.now != nil {
@@ -512,10 +515,11 @@ func (c *BurnSubtitleCache) materializeFonts(
 		return time.Now()
 	}
 
-	// Fast warm-hit check when only embedded attachments are required and every
-	// attachment is already present on disk.
+	// Fast warm-hit check across both embedded attachments and matched shared
+	// fonts so seeks reuse cached CJK font dirs without staging or copying.
 	var missingFonts []BurnAttachmentInput
 	existingCount := 0
+	missingSharedCount := 0
 	globalBurnSubMu.Lock()
 	for _, att := range fonts {
 		dst := filepath.Join(fontsDir, sanitizeBurnFontFilename(att))
@@ -525,7 +529,17 @@ func (c *BurnSubtitleCache) materializeFonts(
 			missingFonts = append(missingFonts, att)
 		}
 	}
-	if len(missingFonts) == 0 && len(sharedRefFonts) == 0 && existingCount > 0 {
+	if sharedResolved {
+		for _, fname := range expectedSharedFiles {
+			dst := filepath.Join(fontsDir, fname)
+			if _, err := os.Stat(dst); err == nil {
+				existingCount++
+			} else {
+				missingSharedCount++
+			}
+		}
+	}
+	if len(missingFonts) == 0 && sharedResolved && missingSharedCount == 0 && existingCount > 0 {
 		touchNow := nowFn()
 		_ = os.Chtimes(fontsDir, touchNow, touchNow)
 		touchBurnSubEntryLocked(baseDir, fontsDir, touchNow)
@@ -595,7 +609,7 @@ func (c *BurnSubtitleCache) materializeFonts(
 		stagedBytes += written
 	}
 
-	if len(sharedRefFonts) > 0 && c.sharedFonts != nil {
+	if len(sharedRefFonts) > 0 && c.sharedFonts != nil && (!sharedResolved || missingSharedCount > 0) {
 		n, sErr := c.sharedFonts.MaterializeMatchedFonts(stageDir, sharedRefFonts, maxFontBytes)
 		stagedCount += n
 		if sErr != nil && firstErr == nil {
@@ -715,7 +729,7 @@ func (c *BurnSubtitleCache) getSubtitleSidecar(ctx context.Context, blobKey, suf
 			return data, nil
 		}
 	}
-	if c.customBlobs != nil && !sameBlobStore(c.derivedBlobs, c.customBlobs) {
+	if c.customBlobs != nil && !media.SameBlobStore(c.derivedBlobs, c.customBlobs) {
 		if data, err := blob.GetSidecar(ctx, c.customBlobs, blobKey, suffix); err == nil {
 			return data, nil
 		}

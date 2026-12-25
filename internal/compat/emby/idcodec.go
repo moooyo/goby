@@ -1,8 +1,8 @@
 package emby
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"strconv"
 	"strings"
@@ -16,10 +16,12 @@ const (
 	hexIDLen     = 32
 	v1MagicUpper = 0x676f627900010000 // "goby" + version 1
 
-	// embyCollectionMagicUpper distinguishes collection/playlist hex32 IDs from
-	// catalog item and library hex32 IDs (which use v1MagicUpper) so independent
-	// PostgreSQL IDENTITY sequences never collide in ParentId or ItemId.
+	// Dedicated hex32 magic prefixes keep independent PostgreSQL IDENTITY
+	// sequences (catalog_items, collections, libraries, entities) strictly
+	// disjoint across ParentId and ItemId routes.
 	embyCollectionMagicUpper uint64 = 0x676f627900010002
+	embyLibraryMagicUpper    uint64 = 0x676f627900010003
+	embyEntityMagicUpper     uint64 = 0x676f627900010004
 )
 
 // EncodeHex32 encodes a positive int64 canonical primary key into a
@@ -49,9 +51,7 @@ func AppendHex32(dst []byte, id int64) []byte {
 	return append(dst, out[:]...)
 }
 
-// DecodeHex32 decodes a 32-character hex identifier (with optional hyphen
-// separators, case-insensitive) back to its canonical positive int64 primary key.
-func DecodeHex32(s string) (int64, error) {
+func parseRawHex32(s string) ([16]byte, bool) {
 	var raw [16]byte
 	n := 0
 	var hi byte
@@ -63,7 +63,7 @@ func DecodeHex32(s string) (int64, error) {
 		}
 		v, ok := fromHexChar(c)
 		if !ok {
-			return 0, ErrInvalidID
+			return raw, false
 		}
 		if !haveHi {
 			hi = v
@@ -71,16 +71,23 @@ func DecodeHex32(s string) (int64, error) {
 			continue
 		}
 		if n >= 16 {
-			return 0, ErrInvalidID
+			return raw, false
 		}
 		raw[n] = (hi << 4) | v
 		n++
 		haveHi = false
 	}
 	if haveHi || n != 16 {
-		return 0, ErrInvalidID
+		return raw, false
 	}
-	if binary.BigEndian.Uint64(raw[0:8]) != v1MagicUpper {
+	return raw, true
+}
+
+// DecodeHex32 decodes a 32-character hex identifier (with optional hyphen
+// separators, case-insensitive) back to its canonical positive int64 primary key.
+func DecodeHex32(s string) (int64, error) {
+	raw, ok := parseRawHex32(s)
+	if !ok || binary.BigEndian.Uint64(raw[0:8]) != v1MagicUpper {
 		return 0, ErrInvalidID
 	}
 	id := int64(unmix64(binary.BigEndian.Uint64(raw[8:16])))
@@ -108,24 +115,55 @@ func ParseFlexibleID(s string) (int64, error) {
 	return id, nil
 }
 
-func encodeEmbyCollectionID(id int64) string {
+func encodeTypedHex32(magic uint64, id int64) string {
 	var raw [16]byte
-	binary.BigEndian.PutUint64(raw[0:8], embyCollectionMagicUpper)
+	binary.BigEndian.PutUint64(raw[0:8], magic)
 	binary.BigEndian.PutUint64(raw[8:16], uint64(id))
-	return hex.EncodeToString(raw[:])
+	var out [hexIDLen]byte
+	for i, b := range raw {
+		out[i*2] = hexDigits[b>>4]
+		out[i*2+1] = hexDigits[b&0x0f]
+	}
+	return string(out[:])
 }
 
-func decodeEmbyCollectionID(s string) (int64, bool) {
-	cleaned := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
-	if len(cleaned) != hexIDLen {
-		return 0, false
-	}
-	raw, err := hex.DecodeString(cleaned)
-	if err != nil || len(raw) != 16 || binary.BigEndian.Uint64(raw[0:8]) != embyCollectionMagicUpper {
+func decodeTypedHex32(magic uint64, s string) (int64, bool) {
+	raw, ok := parseRawHex32(strings.TrimSpace(s))
+	if !ok || binary.BigEndian.Uint64(raw[0:8]) != magic {
 		return 0, false
 	}
 	id := int64(binary.BigEndian.Uint64(raw[8:16]))
 	return id, id > 0
+}
+
+// EncodeLibraryID encodes a positive library ID into the dedicated library
+// hex32 namespace disjoint from catalog items, entities, and collections.
+func EncodeLibraryID(id int64) string {
+	return encodeTypedHex32(embyLibraryMagicUpper, id)
+}
+
+// DecodeLibraryID decodes a library hex32 identifier back to its canonical library ID.
+func DecodeLibraryID(s string) (int64, bool) {
+	return decodeTypedHex32(embyLibraryMagicUpper, s)
+}
+
+// EncodeEntityID encodes a positive entity ID (person, genre, studio) into the
+// dedicated entity hex32 namespace disjoint from catalog items and libraries.
+func EncodeEntityID(id int64) string {
+	return encodeTypedHex32(embyEntityMagicUpper, id)
+}
+
+// DecodeEntityID decodes an entity hex32 identifier back to its canonical entity ID.
+func DecodeEntityID(s string) (int64, bool) {
+	return decodeTypedHex32(embyEntityMagicUpper, s)
+}
+
+func encodeEmbyCollectionID(id int64) string {
+	return encodeTypedHex32(embyCollectionMagicUpper, id)
+}
+
+func decodeEmbyCollectionID(s string) (int64, bool) {
+	return decodeTypedHex32(embyCollectionMagicUpper, s)
 }
 
 func parseEmbyCollectionID(raw string) (int64, error) {
@@ -133,6 +171,36 @@ func parseEmbyCollectionID(raw string) (int64, error) {
 		return id, nil
 	}
 	return ParseFlexibleID(strings.TrimSpace(raw))
+}
+
+// parseOrDerivePlaySessionID parses a Goby-issued hex32/decimal PlaySessionId
+// or, for third-party Emby clients that supply their own UUID/opaque string,
+// derives a deterministic positive int64 scoped to (userID, authSessionID, raw).
+// The third return value is true when the ID was derived rather than parsed.
+func parseOrDerivePlaySessionID(raw string, userID, authSessionID int64) (id int64, derived bool, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false, false
+	}
+	if parsed, err := ParseFlexibleID(raw); err == nil {
+		return parsed, false, true
+	}
+	if len(raw) > 128 {
+		return 0, false, false
+	}
+	var hdr [16]byte
+	binary.BigEndian.PutUint64(hdr[0:8], uint64(userID))
+	binary.BigEndian.PutUint64(hdr[8:16], uint64(authSessionID))
+	h := sha256.New()
+	_, _ = h.Write(hdr[:])
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.ToLower(raw)))
+	sum := h.Sum(nil)
+	out := int64(binary.BigEndian.Uint64(sum[:8]) & 0x7fffffffffffffff)
+	if out == 0 {
+		out = 1
+	}
+	return out, true, true
 }
 
 // mix64 is a bijective SplitMix64-style permutation over uint64.

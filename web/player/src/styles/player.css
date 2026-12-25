@@ -1160,6 +1160,34 @@
   }
 }
 
+/* Document Picture-in-Picture host: keep the compact floating window bright
+   and anchor captions close to the edges instead of desktop control-bar heights. */
+.player-pip-host,
+.player-shell--pip {
+  margin: 0;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background: #000;
+  --player-sub-bottom: 14px;
+  --player-float-bottom: 14px;
+}
+
+.player-pip-host .player-viewport::before,
+.player-pip-host .player-viewport::after,
+.player-shell--pip .player-viewport::before,
+.player-shell--pip .player-viewport::after {
+  display: none;
+}
+
+.player-pip-host .player-media-frame,
+.player-shell--pip .player-media-frame {
+  inset: 0;
+  height: 100%;
+  box-shadow: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .player-viewport::before,
   .player-viewport::after,

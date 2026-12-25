@@ -103,3 +103,23 @@ func TestNodeClosesEdgeStreamsBeforeHTTPListener(t *testing.T) {
 		t.Fatalf("edge_streams (idx=%d) must be registered after http_listener (idx=%d) for LIFO shutdown", streamsIdx, httpIdx)
 	}
 }
+
+func TestNodeBuilderWorkerHookStopsOnPartialStartRollback(t *testing.T) {
+	b := &nodeBuilder{lc: &lifecycleGroup{}}
+	stopped := 0
+	b.addWorkerHook("bg_worker", func(context.Context) {}, func() { stopped++ })
+	b.lc.Add("failing_listener", func(context.Context) error { return errors.New("addr in use") }, nil)
+
+	if err := b.lc.Start(context.Background()); err == nil {
+		t.Fatal("expected Start failure")
+	}
+	if stopped != 1 {
+		t.Fatalf("expected started worker to stop during partial-start rollback, stopped=%d", stopped)
+	}
+	if err := b.lc.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if stopped != 1 {
+		t.Fatalf("expected idempotent worker stop across Close, stopped=%d", stopped)
+	}
+}

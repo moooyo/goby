@@ -104,17 +104,7 @@ func TestEmbyUserAccessCacheShardedSIEVEAndZeroAllocSteadyState(t *testing.T) {
 	if acc, ok := a.lookupUserAccess(hotUser.ID, hotUser.PolicyVersion, hotUser.AuthGen, false); !ok || !acc.AllowsLibrary(3) {
 		t.Fatalf("hotUser was evicted during cold scan (ok=%v)", ok)
 	}
-	totalEntries := 0
-	for i := range a.accessCache.shards {
-		sh := &a.accessCache.shards[i]
-		sh.mu.RLock()
-		n := len(sh.entries)
-		sh.mu.RUnlock()
-		if n > userAccessCacheShardCapacity {
-			t.Fatalf("shard %d exceeded capacity: %d > %d", i, n, userAccessCacheShardCapacity)
-		}
-		totalEntries += n
-	}
+	totalEntries := a.accessCache.Len()
 	if totalEntries == 0 || totalEntries > userAccessCacheShards*userAccessCacheShardCapacity {
 		t.Fatalf("unexpected total cached entries = %d", totalEntries)
 	}

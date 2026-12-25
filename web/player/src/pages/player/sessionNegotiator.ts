@@ -69,13 +69,9 @@ export function computeTimelineOffsets(
 export function computeSubtitleOffsetMs(
   session: TimelineOffsetSession | null | undefined,
   userOffsetMs: number,
-  options: { readonly isLocal?: boolean; readonly isSecondary?: boolean } = {},
+  options: { readonly isLocal?: boolean } = {},
 ): number {
   const offsets = computeTimelineOffsets(session);
-  if (options.isSecondary) {
-    // Secondary subtitles track the presentation clock (already preroll-adjusted).
-    return userOffsetMs - offsets.sourceStartMs;
-  }
   return (
     userOffsetMs +
     offsets.prerollMs -

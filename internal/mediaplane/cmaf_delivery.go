@@ -94,18 +94,32 @@ type cachedDemandObserver interface {
 	ObserveCachedSegmentIntent(sessionID, intentRevision int64, key segcache.SegmentKey, mode string, schedule []cmaf.SegmentSpec)
 }
 
+type cachedDemandPrefetchObserver interface {
+	ObserveCachedSegmentAndPrefetch(
+		sessionID, intentRevision int64,
+		key segcache.SegmentKey,
+		mode string,
+		totalDurationMS int64,
+		seekByTime bool,
+		schedule []cmaf.SegmentSpec,
+		buildReq func(context.Context) (TranscodeRequest, error),
+	)
+}
+
 type transcodedCMAFSegmentParams struct {
-	sessionID      int64
-	intentRevision int64
-	mode           string
-	schedule       []cmaf.SegmentSpec
-	key            segcache.SegmentKey
-	contentType    string
-	cacheControl   string
-	segIndex       int
-	segCount       int
-	segEndMS       int64
-	buildReq       func(context.Context) (TranscodeRequest, error)
+	sessionID       int64
+	intentRevision  int64
+	mode            string
+	totalDurationMS int64
+	seekByTime      bool
+	schedule        []cmaf.SegmentSpec
+	key             segcache.SegmentKey
+	contentType     string
+	cacheControl    string
+	segIndex        int
+	segCount        int
+	segEndMS        int64
+	buildReq        func(context.Context) (TranscodeRequest, error)
 }
 
 // serveTranscodedCMAFSegment unifies Tier 2 Hybrid Audio and Tier 3 Windowed
@@ -126,8 +140,15 @@ func (s *Service) serveTranscodedCMAFSegment(
 	if s.segments != nil {
 		if handle, hitErr := segcache.OpenSegment(ctx, s.segments, p.key); hitErr == nil {
 			defer handle.Close()
-			if observer, ok := s.transcoder.(cachedDemandObserver); ok && p.sessionID > 0 && p.segIndex >= 0 && r != nil && r.Method == http.MethodGet && ctx.Err() == nil && r.Header.Get("Purpose") != "prefetch" && r.Header.Get("Sec-Purpose") != "prefetch" {
-				observer.ObserveCachedSegmentIntent(p.sessionID, p.intentRevision, p.key, p.mode, p.schedule)
+			if p.sessionID > 0 && p.segIndex >= 0 && r != nil && r.Method == http.MethodGet && ctx.Err() == nil && r.Header.Get("Purpose") != "prefetch" && r.Header.Get("Sec-Purpose") != "prefetch" {
+				if observer, ok := s.transcoder.(cachedDemandPrefetchObserver); ok {
+					observer.ObserveCachedSegmentAndPrefetch(
+						p.sessionID, p.intentRevision, p.key, p.mode,
+						p.totalDurationMS, p.seekByTime, p.schedule, p.buildReq,
+					)
+				} else if observer, ok := s.transcoder.(cachedDemandObserver); ok {
+					observer.ObserveCachedSegmentIntent(p.sessionID, p.intentRevision, p.key, p.mode, p.schedule)
+				}
 			}
 			setCMAFSegmentHeaders(w, "HIT", p.segIndex, p.segCount, p.segEndMS)
 			writeSegmentHandleResponse(w, r, p.contentType, p.cacheControl, handle)
@@ -295,6 +316,7 @@ func (s *Service) serveRemuxDelivery(
 		physicalIdx = segIndex
 		relEndMS = slot.EndMS
 		segSpec = cmaf.SegmentSpec{StartMS: win.startMS + slot.StartMS, EndMS: win.startMS + slot.EndMS}
+		endAtEOF = !win.active && segIndex == segCount-1
 		canonicalTrack = windowScopedTrack(canonicalTrack, win)
 	} else {
 		win := resolveMediaWindow(ctx, &claims, max(cached.index.DurationMS, asset.DurationMS))
@@ -419,15 +441,16 @@ func (s *Service) ServeHybridAudioSegment(
 	}
 
 	var (
-		schedule    []cmaf.SegmentSpec
-		startMS     int64
-		durMS       int64
-		segCount    int
-		relEndMS    int64
-		cacheIdx    = segIndex
-		trackKey    = canonicalTrack
-		reqSegIndex = segIndex
-		isSeekAlias = segIndex == seekByTimeSegmentIndex
+		schedule        []cmaf.SegmentSpec
+		startMS         int64
+		durMS           int64
+		totalDurationMS int64
+		segCount        int
+		relEndMS        int64
+		cacheIdx        = segIndex
+		trackKey        = canonicalTrack
+		reqSegIndex     = segIndex
+		isSeekAlias     = segIndex == seekByTimeSegmentIndex
 	)
 	idxCached, idxErr := s.resolveAudioSchedule(ctx, asset, claims)
 	if idxErr != nil {
@@ -436,6 +459,7 @@ func (s *Service) ServeHybridAudioSegment(
 	if idxCached != nil {
 		schedule = idxCached.segments
 		win := resolveMediaWindow(ctx, &claims, max(idxCached.index.DurationMS, asset.DurationMS))
+		totalDurationMS = win.durationMS
 		sliced, firstIdx := sliceWindowSegments(schedule, win)
 		segCount = len(sliced)
 		if isSeekAlias {
@@ -463,6 +487,7 @@ func (s *Service) ServeHybridAudioSegment(
 		}
 	} else {
 		win := resolveMediaWindow(ctx, &claims, asset.DurationMS)
+		totalDurationMS = win.durationMS
 		var slot cmaf.SegmentSpec
 		slot, segIndex, segCount, err = s.resolveGridSegment(r, win.durationMS, segIndex)
 		if err != nil {
@@ -488,13 +513,18 @@ func (s *Service) ServeHybridAudioSegment(
 	}
 
 	return s.serveTranscodedCMAFSegment(ctx, w, r, transcodedCMAFSegmentParams{
-		sessionID: claims.PlaybackSession(), intentRevision: claims.IntentRevision, mode: TranscodeModeAudioCMAF, schedule: schedule,
-		key:          key,
-		contentType:  contentTypeMP4Audio,
-		cacheControl: cc,
-		segIndex:     segIndex,
-		segCount:     segCount,
-		segEndMS:     relEndMS,
+		sessionID:       claims.PlaybackSession(),
+		intentRevision:  claims.IntentRevision,
+		mode:            TranscodeModeAudioCMAF,
+		totalDurationMS: totalDurationMS,
+		seekByTime:      isSeekAlias,
+		schedule:        schedule,
+		key:             key,
+		contentType:     contentTypeMP4Audio,
+		cacheControl:    cc,
+		segIndex:        segIndex,
+		segCount:        segCount,
+		segEndMS:        relEndMS,
 		buildReq: func(computeCtx context.Context) (TranscodeRequest, error) {
 			backend, beErr := s.resolveBackend(computeCtx, asset)
 			if beErr != nil {
@@ -582,13 +612,17 @@ func (s *Service) ServeTranscodeSegment(
 	}
 
 	return s.serveTranscodedCMAFSegment(ctx, w, r, transcodedCMAFSegmentParams{
-		sessionID: claims.PlaybackSession(), intentRevision: claims.IntentRevision, mode: TranscodeModeWindowCMAF,
-		key:          key,
-		contentType:  ct,
-		cacheControl: cc,
-		segIndex:     segIndex,
-		segCount:     segCount,
-		segEndMS:     slot.EndMS,
+		sessionID:       claims.PlaybackSession(),
+		intentRevision:  claims.IntentRevision,
+		mode:            TranscodeModeWindowCMAF,
+		totalDurationMS: win.durationMS,
+		seekByTime:      isSeekAlias,
+		key:             key,
+		contentType:     ct,
+		cacheControl:    cc,
+		segIndex:        segIndex,
+		segCount:        segCount,
+		segEndMS:        slot.EndMS,
 		buildReq: func(computeCtx context.Context) (TranscodeRequest, error) {
 			backend, beErr := s.resolveBackend(computeCtx, asset)
 			if beErr != nil {

@@ -32,6 +32,7 @@ const (
 		SELECT u.user_id, u.item_id, u.watched, u.pos, u.play_count, u.favorite, u.lp, u.lp, u.lp, u.lp, now()
 		FROM unnest($1::bigint[], $2::bigint[], $3::boolean[], $4::bigint[], $5::integer[], $6::boolean[], $7::timestamptz[])
 		     AS u(user_id, item_id, watched, pos, play_count, favorite, lp)
+		ORDER BY u.user_id ASC, u.item_id ASC
 		ON CONFLICT (user_id, item_id) DO UPDATE SET
 			watched = CASE
 				WHEN COALESCE(user_item_state.watched_updated_at, user_item_state.last_played_at) IS NULL
@@ -98,7 +99,9 @@ const (
 			u.playback_id, now()
 		FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::timestamptz[], $5::bigint[])
 		     AS u(user_id, item_id, pos, lp, playback_id)
+		JOIN users usr ON usr.id = u.user_id
 		JOIN catalog_items ci ON ci.id = u.item_id AND ci.deleted_at IS NULL
+		ORDER BY u.user_id ASC, u.item_id ASC
 		ON CONFLICT (user_id, item_id) DO UPDATE SET
 			position_ms = CASE
 				WHEN ` + pgProgressCanUpdatePosSQL + `
@@ -869,11 +872,47 @@ func nullableUTC(t time.Time) *time.Time {
 	return &u
 }
 
+func compareItemStateByUserItem(a, b ItemState) int {
+	if a.UserID != b.UserID {
+		if a.UserID < b.UserID {
+			return -1
+		}
+		return 1
+	}
+	if a.ItemID != b.ItemID {
+		if a.ItemID < b.ItemID {
+			return -1
+		}
+		return 1
+	}
+	if a.LastPlayedUnix != b.LastPlayedUnix {
+		if a.LastPlayedUnix < b.LastPlayedUnix {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func isOrderedItemStatesByUserItem(items []ItemState) bool {
+	for i := 1; i < len(items); i++ {
+		if compareItemStateByUserItem(items[i-1], items[i]) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
 	if p == nil || p.pool == nil || len(states) == 0 {
 		return nil
 	}
-	n := len(states)
+	ordered := states
+	if !isOrderedItemStatesByUserItem(ordered) {
+		ordered = slices.Clone(states)
+		slices.SortFunc(ordered, compareItemStateByUserItem)
+	}
+	n := len(ordered)
 	userIDs := make([]int64, n)
 	itemIDs := make([]int64, n)
 	watched := make([]bool, n)
@@ -882,7 +921,7 @@ func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
 	favorites := make([]bool, n)
 	lastPlayed := make([]*time.Time, n)
 	userItems := make(map[int64][]int64)
-	for i, s := range states {
+	for i, s := range ordered {
 		userIDs[i] = s.UserID
 		itemIDs[i] = s.ItemID
 		watched[i] = s.Watched
@@ -969,8 +1008,8 @@ func isOrderedProgressByUserItem(items []ProgressDelta) bool {
 
 // UpsertProgressBatch persists coalesced playback position deltas in canonical
 // (user_id ASC, item_id ASC) lock order across bounded UNNEST chunks on the
-// background pool. Unknown or soft-deleted item_ids are silently skipped via
-// INNER JOIN catalog_items.
+// background pool. Deleted users and unknown/soft-deleted item_ids are silently
+// skipped via INNER JOIN users and INNER JOIN catalog_items.
 func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelta) error {
 	if p == nil || len(deltas) == 0 {
 		return nil

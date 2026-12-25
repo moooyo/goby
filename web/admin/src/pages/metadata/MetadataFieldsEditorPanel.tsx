@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { LOCKABLE_METADATA_FIELDS } from '../../lib/presets';
 import type {
@@ -78,6 +78,29 @@ function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   return a.every((item) => setB.has(item));
 }
 
+function sameTextFields(a: MetadataFormSnapshot, b: MetadataFormSnapshot): boolean {
+  return (
+    a.kind === b.kind &&
+    a.title === b.title &&
+    a.sortTitle === b.sortTitle &&
+    a.originalTitle === b.originalTitle &&
+    a.tagline === b.tagline &&
+    a.overview === b.overview &&
+    a.releaseYear === b.releaseYear &&
+    a.premiereDate === b.premiereDate &&
+    a.parentalRating === b.parentalRating &&
+    a.communityRating === b.communityRating &&
+    a.genresCsv === b.genresCsv &&
+    a.tagsCsv === b.tagsCsv &&
+    a.studiosCsv === b.studiosCsv &&
+    a.externalIdsText === b.externalIdsText
+  );
+}
+
+function snapshotsEqual(a: MetadataFormSnapshot, b: MetadataFormSnapshot): boolean {
+  return sameTextFields(a, b) && sameStringSet(a.lockedFields, b.lockedFields);
+}
+
 export function MetadataFieldsEditorPanel({
   client,
   loadedDoc,
@@ -105,6 +128,29 @@ export function MetadataFieldsEditorPanel({
   const [lockedFields, setLockedFields] = useState<string[]>(initialSnapshot.lockedFields);
   const [saving, setSaving] = useState(false);
 
+  const syncedRef = useRef<{ itemId: number; snapshot: MetadataFormSnapshot }>({
+    itemId: loadedDoc.item_id,
+    snapshot: initialSnapshot,
+  });
+  const currentDraftRef = useRef<MetadataFormSnapshot>(initialSnapshot);
+  currentDraftRef.current = {
+    kind,
+    title,
+    sortTitle,
+    originalTitle,
+    tagline,
+    overview,
+    releaseYear,
+    premiereDate,
+    parentalRating,
+    communityRating,
+    genresCsv,
+    tagsCsv,
+    studiosCsv,
+    externalIdsText,
+    lockedFields,
+  };
+
   function applySnapshot(snapshot: MetadataFormSnapshot) {
     setKind(snapshot.kind);
     setTitle(snapshot.title);
@@ -124,8 +170,25 @@ export function MetadataFieldsEditorPanel({
   }
 
   useEffect(() => {
-    applySnapshot(initialSnapshot);
-  }, [initialSnapshot]);
+    const prev = syncedRef.current;
+    const itemChanged = prev.itemId !== loadedDoc.item_id;
+    const wasClean = snapshotsEqual(currentDraftRef.current, prev.snapshot);
+    syncedRef.current = { itemId: loadedDoc.item_id, snapshot: initialSnapshot };
+
+    if (itemChanged || wasClean) {
+      applySnapshot(initialSnapshot);
+      return;
+    }
+
+    // Same item with unsaved text edits (e.g. artwork upload/delete or field unlock):
+    // preserve local draft fields, only reflecting server-side lock changes if locks were clean.
+    if (
+      sameStringSet(currentDraftRef.current.lockedFields, prev.snapshot.lockedFields) &&
+      !sameStringSet(initialSnapshot.lockedFields, prev.snapshot.lockedFields)
+    ) {
+      setLockedFields([...initialSnapshot.lockedFields]);
+    }
+  }, [loadedDoc.item_id, initialSnapshot]);
 
   const externalIdsValidation = useMemo(
     () => parseExternalIdsStrict(externalIdsText),
@@ -249,6 +312,9 @@ export function MetadataFieldsEditorPanel({
         metadata: nextMeta,
         lock_fields: lockedFields,
       });
+      const savedSnapshot = buildSnapshotFromDoc(updated);
+      syncedRef.current = { itemId: updated.item_id, snapshot: savedSnapshot };
+      applySnapshot(savedSnapshot);
       onMetadataUpdated(
         updated,
         `已保存条目 #${updated.item_id} 的元数据（${updated.locked_fields.length} 项字段已锁定）。`,

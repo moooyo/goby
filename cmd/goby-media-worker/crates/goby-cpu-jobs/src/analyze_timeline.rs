@@ -45,6 +45,7 @@ struct Bucket {
 }
 
 impl Bucket {
+    #[cfg(test)]
     fn add(&mut self, value: f64) {
         if !value.is_finite() {
             return;
@@ -75,37 +76,241 @@ struct Audio {
     invalid: bool,
 }
 
-type SampleReader = unsafe fn(*const u8, usize) -> f64;
+fn is_supported_sample_format(format: i32) -> bool {
+    format == ffi::AV_SAMPLE_FMT_U8 as i32
+        || format == ffi::AV_SAMPLE_FMT_U8P as i32
+        || format == ffi::AV_SAMPLE_FMT_S16 as i32
+        || format == ffi::AV_SAMPLE_FMT_S16P as i32
+        || format == ffi::AV_SAMPLE_FMT_S32 as i32
+        || format == ffi::AV_SAMPLE_FMT_S32P as i32
+        || format == ffi::AV_SAMPLE_FMT_S64 as i32
+        || format == ffi::AV_SAMPLE_FMT_S64P as i32
+        || format == ffi::AV_SAMPLE_FMT_FLT as i32
+        || format == ffi::AV_SAMPLE_FMT_FLTP as i32
+        || format == ffi::AV_SAMPLE_FMT_DBL as i32
+        || format == ffi::AV_SAMPLE_FMT_DBLP as i32
+}
 
-fn sample_reader(format: i32) -> Option<(SampleReader, bool)> {
-    let (reader, planar): (SampleReader, bool) = match format {
-        x if x == ffi::AV_SAMPLE_FMT_U8 as i32 || x == ffi::AV_SAMPLE_FMT_U8P as i32 => (
-            |data, idx| (f64::from(unsafe { *data.add(idx) }) - 128.0) / 128.0,
-            x == ffi::AV_SAMPLE_FMT_U8P as i32,
+/// Branchless SIMD-friendly accumulator for finite normalized integer PCM slices
+/// (every integer PCM sample normalizes cleanly into `[-1.0, 1.0]`).
+#[inline(always)]
+fn accumulate_int_slice<T: Copy>(
+    bucket: &mut Bucket,
+    samples: &[T],
+    normalize: impl Fn(T) -> f64,
+) {
+    let mut peak = bucket.peak;
+    let mut sq_sum = bucket.square_sum;
+    for &s in samples {
+        let level = normalize(s).abs();
+        peak = peak.max(level);
+        sq_sum += level * level;
+    }
+    bucket.peak = peak;
+    bucket.square_sum = sq_sum;
+    bucket.count += samples.len() as u64;
+}
+
+#[inline(always)]
+fn accumulate_float_slice<T: Copy>(
+    bucket: &mut Bucket,
+    samples: &[T],
+    to_f64: impl Fn(T) -> f64,
+) {
+    let mut peak = bucket.peak;
+    let mut sq_sum = bucket.square_sum;
+    let mut count = bucket.count;
+    for &s in samples {
+        let v = to_f64(s);
+        if v.is_finite() {
+            let level = v.abs().min(1.0);
+            peak = peak.max(level);
+            sq_sum += level * level;
+            count += 1;
+        }
+    }
+    bucket.peak = peak;
+    bucket.square_sum = sq_sum;
+    bucket.count = count;
+}
+
+fn measure_runs<T: Copy, const PLANAR: bool>(
+    buckets: &mut [Bucket],
+    extended_data: *mut *mut u8,
+    channels: usize,
+    count: usize,
+    start_scaled: i64,
+    time_limit: i64,
+    accumulate: impl Fn(&mut Bucket, &[T]),
+) {
+    // Accumulate samples in runs belonging to one bucket so the inner PCM
+    // loop never divides, rescales timestamps, or dispatches indirectly per sample.
+    let mut sample = 0;
+    let mut position = start_scaled;
+    while sample < count && position < time_limit {
+        if position < 0 {
+            let skip = ((-position + 999_999) / 1_000_000) as usize;
+            sample = sample.saturating_add(skip);
+            position = start_scaled + sample as i64 * 1_000_000;
+            continue;
+        }
+        let bucket_idx = (position * BUCKETS as i64 / time_limit) as usize;
+        let next_position =
+            (time_limit * (bucket_idx as i64 + 1) + BUCKETS as i64 - 1) / BUCKETS as i64;
+        let stop =
+            count.min(sample + ((next_position - position + 999_999) / 1_000_000) as usize);
+        let bucket = &mut buckets[bucket_idx];
+        // SAFETY: channel planes and packed counts are derived from this frame only,
+        // and libav allocates sample planes aligned for native element access.
+        if PLANAR {
+            for channel in 0..channels {
+                let plane = unsafe { *extended_data.add(channel) };
+                if !plane.is_null() {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(plane.cast::<T>().add(sample), stop - sample)
+                    };
+                    accumulate(bucket, slice);
+                }
+            }
+        } else {
+            let plane = unsafe { *extended_data };
+            if !plane.is_null() {
+                let slice = unsafe {
+                    std::slice::from_raw_parts(
+                        plane.cast::<T>().add(sample * channels),
+                        (stop - sample) * channels,
+                    )
+                };
+                accumulate(bucket, slice);
+            }
+        }
+        sample = stop;
+        position = start_scaled + sample as i64 * 1_000_000;
+    }
+}
+
+/// Hoists `AVSampleFormat` dispatch once per frame so LLVM monomorphizes and
+/// auto-vectorizes the inner PCM peak/RMS reduction loop.
+fn measure_format_runs(
+    format: i32,
+    buckets: &mut [Bucket],
+    extended_data: *mut *mut u8,
+    channels: usize,
+    count: usize,
+    start_scaled: i64,
+    time_limit: i64,
+) {
+    match format {
+        x if x == ffi::AV_SAMPLE_FMT_U8 as i32 => measure_runs::<u8, false>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_int_slice(b, s, |v| (f64::from(v) - 128.0) * (1.0 / 128.0)),
         ),
-        x if x == ffi::AV_SAMPLE_FMT_S16 as i32 || x == ffi::AV_SAMPLE_FMT_S16P as i32 => (
-            |data, idx| f64::from(unsafe { *data.cast::<i16>().add(idx) }) / 32768.0,
-            x == ffi::AV_SAMPLE_FMT_S16P as i32,
+        x if x == ffi::AV_SAMPLE_FMT_U8P as i32 => measure_runs::<u8, true>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_int_slice(b, s, |v| (f64::from(v) - 128.0) * (1.0 / 128.0)),
         ),
-        x if x == ffi::AV_SAMPLE_FMT_S32 as i32 || x == ffi::AV_SAMPLE_FMT_S32P as i32 => (
-            |data, idx| f64::from(unsafe { *data.cast::<i32>().add(idx) }) / 2147483648.0,
-            x == ffi::AV_SAMPLE_FMT_S32P as i32,
+        x if x == ffi::AV_SAMPLE_FMT_S16 as i32 => measure_runs::<i16, false>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_int_slice(b, s, |v| f64::from(v) * (1.0 / 32768.0)),
         ),
-        x if x == ffi::AV_SAMPLE_FMT_S64 as i32 || x == ffi::AV_SAMPLE_FMT_S64P as i32 => (
-            |data, idx| unsafe { *data.cast::<i64>().add(idx) } as f64 / 9223372036854775808.0,
-            x == ffi::AV_SAMPLE_FMT_S64P as i32,
+        x if x == ffi::AV_SAMPLE_FMT_S16P as i32 => measure_runs::<i16, true>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_int_slice(b, s, |v| f64::from(v) * (1.0 / 32768.0)),
         ),
-        x if x == ffi::AV_SAMPLE_FMT_FLT as i32 || x == ffi::AV_SAMPLE_FMT_FLTP as i32 => (
-            |data, idx| f64::from(unsafe { *data.cast::<f32>().add(idx) }),
-            x == ffi::AV_SAMPLE_FMT_FLTP as i32,
+        x if x == ffi::AV_SAMPLE_FMT_S32 as i32 => measure_runs::<i32, false>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_int_slice(b, s, |v| f64::from(v) * (1.0 / 2147483648.0)),
         ),
-        x if x == ffi::AV_SAMPLE_FMT_DBL as i32 || x == ffi::AV_SAMPLE_FMT_DBLP as i32 => (
-            |data, idx| unsafe { *data.cast::<f64>().add(idx) },
-            x == ffi::AV_SAMPLE_FMT_DBLP as i32,
+        x if x == ffi::AV_SAMPLE_FMT_S32P as i32 => measure_runs::<i32, true>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_int_slice(b, s, |v| f64::from(v) * (1.0 / 2147483648.0)),
         ),
-        _ => return None,
-    };
-    Some((reader, planar))
+        x if x == ffi::AV_SAMPLE_FMT_S64 as i32 => measure_runs::<i64, false>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_int_slice(b, s, |v| (v as f64) * (1.0 / 9223372036854775808.0)),
+        ),
+        x if x == ffi::AV_SAMPLE_FMT_S64P as i32 => measure_runs::<i64, true>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_int_slice(b, s, |v| (v as f64) * (1.0 / 9223372036854775808.0)),
+        ),
+        x if x == ffi::AV_SAMPLE_FMT_FLT as i32 => measure_runs::<f32, false>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_float_slice(b, s, f64::from),
+        ),
+        x if x == ffi::AV_SAMPLE_FMT_FLTP as i32 => measure_runs::<f32, true>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_float_slice(b, s, f64::from),
+        ),
+        x if x == ffi::AV_SAMPLE_FMT_DBL as i32 => measure_runs::<f64, false>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_float_slice(b, s, |v| v),
+        ),
+        x if x == ffi::AV_SAMPLE_FMT_DBLP as i32 => measure_runs::<f64, true>(
+            buckets,
+            extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+            |b, s| accumulate_float_slice(b, s, |v| v),
+        ),
+        _ => {}
+    }
 }
 
 impl Audio {
@@ -167,10 +372,10 @@ impl Audio {
             self.invalid = true;
             return;
         }
-        let Some((read_sample, planar)) = sample_reader(frame.format) else {
+        if !is_supported_sample_format(frame.format) {
             self.invalid = true;
             return;
-        };
+        }
         let start = timestamp_us(frame.best_effort_timestamp, self.time_base)
             .or_else(|| timestamp_us(frame.pts, self.time_base))
             .map(|pts| pts.saturating_sub(origin_us))
@@ -184,44 +389,16 @@ impl Audio {
         let count = frame.nb_samples as usize;
         let channels = channels as usize;
         let time_limit = duration_us * rate;
-        // Accumulate samples in runs belonging to one bucket so the inner PCM
-        // loop never divides or rescales timestamps per channel.
-        let mut sample = 0;
         let start_scaled = start * rate;
-        let mut position = start_scaled;
-        while sample < count && position < time_limit {
-            if position < 0 {
-                let skip = ((-position + 999_999) / 1_000_000) as usize;
-                sample = sample.saturating_add(skip);
-                position = start_scaled + sample as i64 * 1_000_000;
-                continue;
-            }
-            let bucket = (position * BUCKETS as i64 / time_limit) as usize;
-            let next_position =
-                (time_limit * (bucket as i64 + 1) + BUCKETS as i64 - 1) / BUCKETS as i64;
-            let stop =
-                count.min(sample + ((next_position - position + 999_999) / 1_000_000) as usize);
-            // SAFETY: channel planes and packed counts are derived from this frame only.
-            if planar {
-                for channel in 0..channels {
-                    let plane = unsafe { *frame.extended_data.add(channel) };
-                    if !plane.is_null() {
-                        for index in sample..stop {
-                            self.buckets[bucket].add(unsafe { read_sample(plane, index) });
-                        }
-                    }
-                }
-            } else {
-                let plane = unsafe { *frame.extended_data };
-                if !plane.is_null() {
-                    for index in sample * channels..stop * channels {
-                        self.buckets[bucket].add(unsafe { read_sample(plane, index) });
-                    }
-                }
-            }
-            sample = stop;
-            position = start_scaled + sample as i64 * 1_000_000;
-        }
+        measure_format_runs(
+            frame.format,
+            &mut self.buckets,
+            frame.extended_data,
+            channels,
+            count,
+            start_scaled,
+            time_limit,
+        );
     }
 }
 
@@ -601,5 +778,68 @@ mod tests {
             normalized_intervals(vec![[60, 110], [-5, 5], [4, 8], [15, 20], [90, 105]], 100),
             vec![[0, 8], [15, 20], [60, 100]]
         );
+    }
+
+    #[test]
+    fn hoisted_sample_format_accumulators_handle_all_pcm_formats_and_non_finite_floats() {
+        let rate = 1_000i64;
+        // 4_096_000 us across 1024 buckets => 4_000 us (4 samples at 1 kHz) per bucket,
+        // keeping all 2..4 test samples inside bucket 0.
+        let duration_us = 4_096_000i64;
+        let time_limit = duration_us * rate;
+
+        // S16 interleaved stereo: ch0 = 0, ch1 = -32768 (-1.0) -> peak=65535, rms=46340
+        let mut s16_buf: [i16; 4] = [0, i16::MIN, 0, i16::MIN];
+        let mut s16_planes = [s16_buf.as_mut_ptr().cast::<u8>()];
+        let mut buckets = vec![Bucket::default(); BUCKETS];
+        measure_format_runs(
+            ffi::AV_SAMPLE_FMT_S16 as i32,
+            &mut buckets,
+            s16_planes.as_mut_ptr(),
+            2,
+            2,
+            0,
+            time_limit,
+        );
+        assert_eq!(buckets[0].levels(), Some([65535, 46340]));
+
+        // FLTP planar stereo with NaN, +Inf, and out-of-range clamping (> 1.0).
+        let mut ch0: [f32; 4] = [0.0, f32::NAN, f32::INFINITY, -2.5];
+        let mut ch1: [f32; 4] = [0.5, -0.5, f32::NEG_INFINITY, 0.0];
+        let mut fltp_planes = [
+            ch0.as_mut_ptr().cast::<u8>(),
+            ch1.as_mut_ptr().cast::<u8>(),
+        ];
+        let mut flt_buckets = vec![Bucket::default(); BUCKETS];
+        measure_format_runs(
+            ffi::AV_SAMPLE_FMT_FLTP as i32,
+            &mut flt_buckets,
+            fltp_planes.as_mut_ptr(),
+            2,
+            4,
+            0,
+            time_limit,
+        );
+        let mut expected = Bucket::default();
+        for &v in ch0.iter().chain(ch1.iter()) {
+            expected.add(f64::from(v));
+        }
+        assert_eq!(flt_buckets[0].levels(), expected.levels());
+        assert_eq!(flt_buckets[0].count, 5, "3 non-finite samples must be skipped");
+
+        // U8P planar mono: 0 -> -1.0, 128 -> 0.0
+        let mut u8_ch0: [u8; 2] = [0, 128];
+        let mut u8_planes = [u8_ch0.as_mut_ptr()];
+        let mut u8_buckets = vec![Bucket::default(); BUCKETS];
+        measure_format_runs(
+            ffi::AV_SAMPLE_FMT_U8P as i32,
+            &mut u8_buckets,
+            u8_planes.as_mut_ptr(),
+            1,
+            2,
+            0,
+            time_limit,
+        );
+        assert_eq!(u8_buckets[0].levels(), Some([65535, 46340]));
     }
 }

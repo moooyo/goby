@@ -130,7 +130,7 @@ impl Drop for ThreadSlotPermit<'_> {
     }
 }
 
-fn parallel_bif_thread_budget() -> &'static ThreadSlotBudget {
+pub(crate) fn shared_thread_budget() -> &'static ThreadSlotBudget {
     static BUDGET: OnceLock<ThreadSlotBudget> = OnceLock::new();
     BUDGET.get_or_init(|| {
         let avail = std::thread::available_parallelism()
@@ -811,7 +811,7 @@ pub(crate) fn collect_bif_targets(
         return collect_bif_targets_on_decoder(dec, targets_ms, first_needs_seek, bif, cancel);
     }
 
-    let extra_permit = parallel_bif_thread_budget().acquire_up_to(desired_workers - 1);
+    let extra_permit = shared_thread_budget().acquire_up_to(desired_workers - 1);
     let workers = 1 + extra_permit.count();
     if workers <= 1 {
         drop(extra_permit);
@@ -1241,7 +1241,7 @@ mod tests {
 
     #[test]
     fn parallel_bif_thread_budget_clamps_under_contention_and_releases_on_drop_and_panic() {
-        assert!(parallel_bif_thread_budget().limit() >= 2);
+        assert!(shared_thread_budget().limit() >= 2);
 
         let budget = ThreadSlotBudget::new(4);
         assert_eq!(budget.in_use(), 0);

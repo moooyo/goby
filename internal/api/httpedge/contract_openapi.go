@@ -367,38 +367,44 @@ func (r *Registry) openAPITypeRef(t reflect.Type, ov FieldOverride) any {
 		return obj
 	}
 
-	if len(ov.Enum) > 0 {
+	nullableType := func(typ string) any {
 		if ov.Nullable {
-			return withMeta(orderedObj{{Key: "type", Val: []string{"string", "null"}}, {Key: "enum", Val: ov.Enum}})
+			return []string{typ, "null"}
 		}
-		return withMeta(orderedObj{{Key: "type", Val: "string"}, {Key: "enum", Val: ov.Enum}})
+		return typ
+	}
+	nullableRef := func(name string) orderedObj {
+		ref := orderedObj{{Key: "$ref", Val: "#/components/schemas/" + name}}
+		if ov.Nullable {
+			return withMeta(orderedObj{{Key: "anyOf", Val: []any{ref, orderedObj{{Key: "type", Val: "null"}}}}})
+		}
+		return withMeta(ref)
+	}
+
+	if len(ov.Enum) > 0 {
+		return withMeta(orderedObj{{Key: "type", Val: nullableType("string")}, {Key: "enum", Val: ov.Enum}})
 	}
 
 	if ev, ok := r.enums[t]; ok {
 		if ev.Name != "" {
-			return orderedObj{{Key: "$ref", Val: "#/components/schemas/" + ev.Name}}
+			return nullableRef(ev.Name)
 		}
-		return withMeta(orderedObj{{Key: "type", Val: "string"}, {Key: "enum", Val: ev.Values}})
-	}
-
-	if t == timeType {
-		return withMeta(orderedObj{{Key: "type", Val: "string"}, {Key: "format", Val: "date-time"}})
-	}
-	if t == jsonRawMessageType {
-		return withMeta(orderedObj{{Key: "type", Val: "object"}, {Key: "additionalProperties", Val: true}})
+		return withMeta(orderedObj{{Key: "type", Val: nullableType("string")}, {Key: "enum", Val: ev.Values}})
 	}
 
 	scalar := func(typ, format string) orderedObj {
-		var obj orderedObj
-		if ov.Nullable {
-			obj = orderedObj{{Key: "type", Val: []string{typ, "null"}}}
-		} else {
-			obj = orderedObj{{Key: "type", Val: typ}}
-		}
+		obj := orderedObj{{Key: "type", Val: nullableType(typ)}}
 		if format != "" {
 			obj = append(obj, orderedKV{Key: "format", Val: format})
 		}
 		return withMeta(obj)
+	}
+
+	if t == timeType {
+		return scalar("string", "date-time")
+	}
+	if t == jsonRawMessageType {
+		return withMeta(orderedObj{{Key: "type", Val: nullableType("object")}, {Key: "additionalProperties", Val: true}})
 	}
 
 	switch t.Kind() {
@@ -414,19 +420,19 @@ func (r *Registry) openAPITypeRef(t reflect.Type, ov FieldOverride) any {
 		return scalar("number", "")
 	case reflect.Slice, reflect.Array:
 		return withMeta(orderedObj{
-			{Key: "type", Val: "array"},
+			{Key: "type", Val: nullableType("array")},
 			{Key: "items", Val: r.openAPITypeRef(t.Elem(), FieldOverride{})},
 		})
 	case reflect.Map:
 		if t.Elem().Kind() == reflect.Interface {
-			return withMeta(orderedObj{{Key: "type", Val: "object"}, {Key: "additionalProperties", Val: true}})
+			return withMeta(orderedObj{{Key: "type", Val: nullableType("object")}, {Key: "additionalProperties", Val: true}})
 		}
 		return withMeta(orderedObj{
-			{Key: "type", Val: "object"},
+			{Key: "type", Val: nullableType("object")},
 			{Key: "additionalProperties", Val: r.openAPITypeRef(t.Elem(), FieldOverride{})},
 		})
 	case reflect.Struct:
-		return orderedObj{{Key: "$ref", Val: "#/components/schemas/" + r.schemaName(t)}}
+		return nullableRef(r.schemaName(t))
 	case reflect.Interface:
 		return orderedObj{}
 	default:

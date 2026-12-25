@@ -160,7 +160,7 @@ export class PcmAudioEngine {
   private initialized = false;
   private disposed = false;
   private playing = false;
-  private rafId: number | null = null;
+  private syncTimerId: ReturnType<typeof setInterval> | null = null;
   private lastSyncAtMs = Number.NEGATIVE_INFINITY;
 
   private bufferedStartSec = 0;
@@ -246,7 +246,7 @@ export class PcmAudioEngine {
     const prevNode = this.workletNode;
     if (prevNode) {
       try {
-        prevNode.port.postMessage({ kind: 'flush', targetTimeSec: 0 });
+        prevNode.port.postMessage({ kind: 'dispose' });
         prevNode.disconnect?.();
       } catch {
         // Ignore teardown errors on the superseded node.
@@ -330,7 +330,7 @@ export class PcmAudioEngine {
     this.postSync(isCurrentlyPlaying);
     if (isCurrentlyPlaying) {
       this.resumeContextIfNeeded();
-      this.startRafSync();
+      this.startSyncTimer();
     }
   }
 
@@ -581,14 +581,14 @@ export class PcmAudioEngine {
     if (this.disposed) return;
     this.disposed = true;
     this.playing = false;
-    this.stopRafSync();
+    this.stopSyncTimer();
     if (this.video) {
       this.unbindVideoEvents(this.video);
       this.video = null;
     }
     if (this.workletNode) {
       try {
-        this.workletNode.port.postMessage({ kind: 'flush', targetTimeSec: 0 });
+        this.workletNode.port.postMessage({ kind: 'dispose' });
         this.workletNode.disconnect?.();
       } catch {
         // Ignore teardown errors.
@@ -873,28 +873,25 @@ export class PcmAudioEngine {
     });
   }
 
-  private startRafSync(): void {
-    if (this.rafId !== null || this.disposed) return;
-    if (typeof requestAnimationFrame !== 'function') return;
-    const tick = () => {
-      this.rafId = null;
-      if (this.disposed || !this.playing || !this.video) return;
+  private startSyncTimer(): void {
+    if (this.syncTimerId !== null || this.disposed) return;
+    this.syncTimerId = setInterval(() => {
+      if (this.disposed || !this.playing || !this.video) {
+        this.stopSyncTimer();
+        return;
+      }
       if (this.getNowMs() - this.lastSyncAtMs >= PCM_RAF_SYNC_INTERVAL_MS) {
         const nowSec = Math.max(0, this.video.currentTime || 0);
         this.postSync(true);
         this.onTimeUpdate(nowSec);
       }
-      this.rafId = requestAnimationFrame(tick);
-    };
-    this.rafId = requestAnimationFrame(tick);
+    }, PCM_RAF_SYNC_INTERVAL_MS);
   }
 
-  private stopRafSync(): void {
-    if (this.rafId !== null) {
-      if (typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(this.rafId);
-      }
-      this.rafId = null;
+  private stopSyncTimer(): void {
+    if (this.syncTimerId !== null) {
+      clearInterval(this.syncTimerId);
+      this.syncTimerId = null;
     }
   }
 
@@ -910,7 +907,7 @@ export class PcmAudioEngine {
     }
     this.playing = true;
     this.postSync(true);
-    this.startRafSync();
+    this.startSyncTimer();
   }
 
   private readonly handlePlay = (): void => {
@@ -928,15 +925,21 @@ export class PcmAudioEngine {
   private readonly handlePauseOrStall = (): void => {
     if (this.disposed) return;
     this.playing = false;
-    this.stopRafSync();
+    this.stopSyncTimer();
     this.postSync(false);
   };
 
   private readonly handleSeeking = (): void => {
     if (this.disposed || !this.video) return;
     this.playing = false;
-    this.stopRafSync();
+    this.stopSyncTimer();
     this.postSync(false);
+  };
+
+  private readonly handleSeeked = (): void => {
+    if (this.disposed || !this.video) return;
+    this.resumeContextIfNeeded();
+    this.syncActivePlayback();
   };
 
   private readonly handleRateChange = (): void => {
@@ -952,7 +955,18 @@ export class PcmAudioEngine {
   private readonly handleTimeUpdate = (): void => {
     if (this.disposed || !this.video) return;
     const nowSec = Math.max(0, this.video.currentTime || 0);
-    this.postSync(this.playing);
+    if (
+      !this.playing &&
+      !this.video.paused &&
+      !this.video.ended &&
+      !this.video.seeking &&
+      this.video.readyState >= 2
+    ) {
+      this.resumeContextIfNeeded();
+      this.syncActivePlayback();
+    } else {
+      this.postSync(this.playing);
+    }
     this.onTimeUpdate(nowSec);
   };
 
@@ -965,6 +979,7 @@ export class PcmAudioEngine {
     video.addEventListener('stalled', this.handlePauseOrStall);
     video.addEventListener('ended', this.handlePauseOrStall);
     video.addEventListener('seeking', this.handleSeeking);
+    video.addEventListener('seeked', this.handleSeeked);
     video.addEventListener('ratechange', this.handleRateChange);
     video.addEventListener('volumechange', this.handleVolumeChange);
     video.addEventListener('timeupdate', this.handleTimeUpdate);
@@ -979,6 +994,7 @@ export class PcmAudioEngine {
     video.removeEventListener('stalled', this.handlePauseOrStall);
     video.removeEventListener('ended', this.handlePauseOrStall);
     video.removeEventListener('seeking', this.handleSeeking);
+    video.removeEventListener('seeked', this.handleSeeked);
     video.removeEventListener('ratechange', this.handleRateChange);
     video.removeEventListener('volumechange', this.handleVolumeChange);
     video.removeEventListener('timeupdate', this.handleTimeUpdate);

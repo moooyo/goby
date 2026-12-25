@@ -417,6 +417,27 @@ func (p *managedArenaPool) writeBytes(data []byte) (*arenaSlice, error) {
 	}, nil
 }
 
+func (p *managedArenaPool) copyFromArena(src *ArenaFile, srcOff, length int64) (*arenaSlice, error) {
+	if src == nil || srcOff < 0 || length <= 0 {
+		return nil, errors.New("segcache: invalid source arena range")
+	}
+	arena, dstOff, alignedLen, err := p.reserve(length)
+	if err != nil {
+		return nil, err
+	}
+	if err := copyFileRangeAt(arena.File(), dstOff, src.File(), srcOff, length); err != nil {
+		_ = arena.PunchHole(dstOff, alignedLen)
+		_ = arena.Release()
+		return nil, err
+	}
+	return &arenaSlice{
+		arena:    arena,
+		offset:   dstOff,
+		length:   length,
+		punchLen: alignedLen,
+	}, nil
+}
+
 func (p *managedArenaPool) close() {
 	if p == nil {
 		return
@@ -666,6 +687,7 @@ func reclaimAbortedWrite(arena *ArenaFile, startOffset int64) {
 	if f == nil {
 		return
 	}
+	_, _ = f.Seek(startOffset, io.SeekStart)
 	fi, err := f.Stat()
 	if err != nil || fi.Size() <= startOffset {
 		return
@@ -965,6 +987,14 @@ type ArenaPutter interface {
 	PutArenaSegment(ctx context.Context, key SegmentKey, arena *ArenaFile, offset, length int64) error
 }
 
+// CompactArenaPutter is optionally implemented by Store substrates (such as
+// RingStore) capable of compacting an ArenaFile byte range into a rotating
+// shared ArenaFile pool so transient per-job memfd FDs are released immediately
+// while preserving zero-copy sendfile(2) delivery.
+type CompactArenaPutter interface {
+	PutArenaSegmentCompact(ctx context.Context, key SegmentKey, arena *ArenaFile, offset, length int64) error
+}
+
 // SegmentComputeOpener is optionally implemented by Store substrates (such as
 // RingStore) capable of serving cache hits and coalesced singleflight misses
 // via zero-copy SegmentHandles.
@@ -1027,6 +1057,60 @@ func PutArenaSegment(ctx context.Context, store Store, key SegmentKey, arena *Ar
 		return err
 	}
 	return PutOwned(ctx, store, key, raw)
+}
+
+// PutArenaSegmentCompact copies [offset, offset+length) from arena into store's
+// rotating shared ArenaFile pool when supported, preserving zero-copy sendfile(2)
+// delivery without pinning the caller's transient ArenaFile FD in the cache.
+func PutArenaSegmentCompact(ctx context.Context, store Store, key SegmentKey, arena *ArenaFile, offset, length int64) error {
+	if store == nil {
+		return nil
+	}
+	if putter, ok := store.(CompactArenaPutter); ok {
+		return putter.PutArenaSegmentCompact(ctx, key, arena, offset, length)
+	}
+	raw, err := arena.ReadRange(offset, length)
+	if err != nil {
+		return err
+	}
+	return PutOwned(ctx, store, key, raw)
+}
+
+func copyFileRangeAt(dst *os.File, dstOff int64, src *os.File, srcOff, length int64) error {
+	if dst == nil || src == nil {
+		return os.ErrClosed
+	}
+	bufPtr := arenaCopyBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer arenaCopyBufPool.Put(bufPtr)
+
+	var done int64
+	for done < length {
+		want := len(buf)
+		if rem := length - done; int64(want) > rem {
+			want = int(rem)
+		}
+		n, rerr := src.ReadAt(buf[:want], srcOff+done)
+		if n > 0 {
+			if werr := writeAllAt(dst, buf[:n], dstOff+done); werr != nil {
+				return werr
+			}
+			done += int64(n)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) && done == length {
+				return nil
+			}
+			if errors.Is(rerr, io.EOF) {
+				return io.ErrUnexpectedEOF
+			}
+			return rerr
+		}
+		if n == 0 {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	return nil
 }
 
 func readExactAt(f *os.File, dst []byte, off int64) error {

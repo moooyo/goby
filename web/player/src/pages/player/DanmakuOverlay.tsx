@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, type RefObject } from 'react';
+import '../../styles/danmaku.css';
 import type { DanmakuAppearance } from '../../lib/danmaku/appearance.ts';
 import { DanmakuLayout } from '../../lib/danmaku/layout.ts';
 import type { DanmakuComment } from '../../lib/danmaku/source.ts';

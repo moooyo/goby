@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,12 @@ var (
 // misses. Returning an error causes Service.ServeImage to transparently fall
 // back to the built-in pure-Go resizer.
 type ExternalImageResizer func(ctx context.Context, src []byte, width, height, quality int, format string) (resized []byte, contentType string, err error)
+
+// ExternalImageFileResizer is the zero-copy file-FD variant of
+// ExternalImageResizer: passes an open read-only *os.File via SCM_RIGHTS so
+// goby-cpu-worker reads/mmaps the artwork directly without copying up to 32 MiB
+// into Go heap.
+type ExternalImageFileResizer func(ctx context.Context, inFile *os.File, width, height, quality int, format string) (resized []byte, contentType string, err error)
 
 // ImageRequest describes an artwork delivery or on-demand resize request.
 // Dimensions and quality are quantized to canonical buckets before caching and
@@ -127,11 +134,12 @@ type imgCacheKey struct {
 type imageService struct {
 	// passthrough remembers keys whose original blob should be served directly
 	// without storing any image bytes in RAM.
-	passthrough     *cache.ShardedSIEVE[imgCacheKey, struct{}]
-	flights         *singleflight.Group[string, []byte]
-	extMu           sync.RWMutex
-	externalResizer ExternalImageResizer
-	decodeCount     atomic.Int64
+	passthrough         *cache.ShardedSIEVE[imgCacheKey, struct{}]
+	flights             *singleflight.Group[string, []byte]
+	extMu               sync.RWMutex
+	externalResizer     ExternalImageResizer
+	externalFileResizer ExternalImageFileResizer
+	decodeCount         atomic.Int64
 }
 
 func (im *imageService) setExternalResizer(fn ExternalImageResizer) {
@@ -153,6 +161,36 @@ func (im *imageService) getExternalResizer() ExternalImageResizer {
 	return fn
 }
 
+func (im *imageService) setExternalFileResizer(fn ExternalImageFileResizer) {
+	if im == nil {
+		return
+	}
+	im.extMu.Lock()
+	im.externalFileResizer = fn
+	im.extMu.Unlock()
+}
+
+func (im *imageService) setExternalFileResizerIfUnset(fn ExternalImageFileResizer) {
+	if im == nil || fn == nil {
+		return
+	}
+	im.extMu.Lock()
+	if im.externalFileResizer == nil {
+		im.externalFileResizer = fn
+	}
+	im.extMu.Unlock()
+}
+
+func (im *imageService) getExternalFileResizer() ExternalImageFileResizer {
+	if im == nil {
+		return nil
+	}
+	im.extMu.RLock()
+	fn := im.externalFileResizer
+	im.extMu.RUnlock()
+	return fn
+}
+
 // SetExternalResizer configures an optional external cold-path image resizer
 // invoked only on cache misses after the O(1) pixel-bomb header check.
 // Cache hits remain 100% zero-IPC in-process Go memory reads.
@@ -161,6 +199,26 @@ func (s *Service) SetExternalResizer(fn ExternalImageResizer) {
 		return
 	}
 	s.imaging.setExternalResizer(fn)
+}
+
+// SetExternalImageFileResizer configures the zero-copy *os.File variant of
+// SetExternalResizer (passing LocalCAS file descriptors directly via SCM_RIGHTS).
+func (s *Service) SetExternalImageFileResizer(fn ExternalImageFileResizer) {
+	if s == nil || s.imaging == nil {
+		return
+	}
+	s.imaging.setExternalFileResizer(fn)
+}
+
+func (s *Service) attachDefaultImageFileResizer(e RemuxEngine) {
+	if s == nil || s.imaging == nil || e == nil {
+		return
+	}
+	if fr, ok := e.(interface {
+		ResizeImageFile(context.Context, *os.File, int, int, int, string) ([]byte, string, error)
+	}); ok {
+		s.imaging.setExternalFileResizerIfUnset(fr.ResizeImageFile)
+	}
 }
 
 func newImageService(maxEntries int) *imageService {
@@ -283,11 +341,47 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 	if s.imageBlobs == nil {
 		return nil, ErrBlobNotFound
 	}
-	rc, _, err := s.imageBlobs.Get(ctx, qReq.BlobKey)
+	rc, sz, err := s.imageBlobs.Get(ctx, qReq.BlobKey)
 	if err != nil {
 		return nil, mapBlobError(err)
 	}
 	defer func() { _ = rc.Close() }()
+
+	// Zero-copy *os.File path: perform O(1) header pixel-bomb check on the open
+	// file descriptor, rewind to 0, and pass the FD directly via SCM_RIGHTS so
+	// goby-cpu-worker resizes artwork without copying up to 32 MiB into Go heap.
+	triedFileResizer := false
+	if f, ok := rc.(*os.File); ok && f != nil {
+		if fileResizer := s.imaging.getExternalFileResizer(); fileResizer != nil {
+			if sz <= 0 || sz > maxImageSourceBytes {
+				return nil, errImagePassthrough
+			}
+			cfg, cfgFmt, cfgErr := image.DecodeConfig(f)
+			if cfgErr != nil || (cfgFmt != "jpeg" && cfgFmt != "png") {
+				return nil, errImagePassthrough
+			}
+			if cfg.Width <= 0 || cfg.Height <= 0 {
+				return nil, errImagePassthrough
+			}
+			if int64(cfg.Width) > maxImagePixels/int64(cfg.Height) {
+				return nil, fmt.Errorf("%w: image pixel count %dx%d exceeds limit", ErrInvalidRequest, cfg.Width, cfg.Height)
+			}
+			dstW, dstH, downscale := computeImageDownscaleDims(cfg.Width, cfg.Height, qReq.MaxWidth, qReq.MaxHeight)
+			if !downscale && (qReq.Format == "" || qReq.Format == cfgFmt) {
+				return nil, errImagePassthrough
+			}
+			if _, serr := f.Seek(0, io.SeekStart); serr == nil {
+				triedFileResizer = true
+				resized, _, extErr := fileResizer(ctx, f, dstW, dstH, qReq.Quality, outFmt)
+				if extErr == nil && len(resized) > 0 {
+					return resized, nil
+				}
+			}
+			if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+				return nil, serr
+			}
+		}
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(rc, maxImageSourceBytes+1))
 	if err != nil {
@@ -314,12 +408,14 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 		return nil, errImagePassthrough
 	}
 
-	if extResizer := s.imaging.getExternalResizer(); extResizer != nil {
-		resized, _, extErr := extResizer(ctx, raw, dstW, dstH, qReq.Quality, outFmt)
-		if extErr == nil && len(resized) > 0 {
-			return resized, nil
+	if !triedFileResizer {
+		if extResizer := s.imaging.getExternalResizer(); extResizer != nil {
+			resized, _, extErr := extResizer(ctx, raw, dstW, dstH, qReq.Quality, outFmt)
+			if extErr == nil && len(resized) > 0 {
+				return resized, nil
+			}
+			// Transparently fall back to the built-in pure-Go resizer on error.
 		}
-		// Transparently fall back to the built-in pure-Go resizer on error.
 	}
 
 	if s.imaging != nil {

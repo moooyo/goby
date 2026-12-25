@@ -140,12 +140,14 @@ func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64,
 	return rec, nil
 }
 
-// DeleteLibraryRecord deletes a media library by ID.
+// DeleteLibraryRecord deletes a media library by ID using the background
+// maintenance pool when configured so cascading deletes do not starve foreground queries.
 func (r *PGRepository) DeleteLibraryRecord(ctx context.Context, libraryID int64) error {
-	if err := r.ensurePool(); err != nil {
-		return err
+	pool := r.maintenancePool()
+	if pool == nil {
+		return errors.New("catalog: nil pg pool")
 	}
-	tx, err := r.pool.Begin(ctx)
+	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("catalog: begin delete library tx: %w", err)
 	}

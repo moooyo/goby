@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/netip"
 	"path"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -339,7 +338,7 @@ func NewService(cfg Config) (*Service, error) {
 	if maxDownloads <= 0 {
 		maxDownloads = DefaultMaxDownloadsPerUser
 	}
-	return &Service{
+	svc := &Service{
 		remuxAdmissionLimit: admission,
 		originSizes:         singleflight.Group[originSizeKey, int64]{Timeout: time.Minute},
 		diagnostics:         cfg.Diagnostics,
@@ -370,7 +369,9 @@ func NewService(cfg Config) (*Service, error) {
 		imaging: newImageService(defaultImageCacheEntries),
 		fonts:   newFontService(),
 		pgs:     newPGSStreamService(),
-	}, nil
+	}
+	svc.attachDefaultImageFileResizer(cfg.RemuxEngine)
+	return svc, nil
 }
 
 // SetRemuxEngine attaches the Tier-1 remux/indexing engine (RustRemuxEngine in production).
@@ -379,6 +380,7 @@ func (s *Service) SetRemuxEngine(e RemuxEngine) {
 		return
 	}
 	s.remuxEngine = e
+	s.attachDefaultImageFileResizer(e)
 }
 
 // ensureBlockCache lazily constructs the Service's BlockReadAheadCache on first
@@ -553,13 +555,6 @@ func estimateBandwidthBPS(asset AssetMeta, durationMS int64) int64 {
 		}
 	}
 	return hls.DefaultBandwidthBPS
-}
-
-func inferHybridAudioCodecString(profile string) string {
-	if strings.Contains(strings.ToLower(profile), "opus") {
-		return "opus"
-	}
-	return "mp4a.40.2"
 }
 
 func isValidProfileHash(profile string) bool {
@@ -783,20 +778,6 @@ func mapBlobError(err error) error {
 	return err
 }
 
-func sameBlobStore(a, b blob.Store) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
-	if va.Type() != vb.Type() {
-		return false
-	}
-	if va.Kind() == reflect.Pointer {
-		return va.Pointer() == vb.Pointer()
-	}
-	return va.Comparable() && va.Interface() == vb.Interface()
-}
-
 func (s *Service) hasSubtitleBlobStore(isExternal bool) bool {
 	if !isExternal {
 		return s.derivedBlobs != nil
@@ -823,7 +804,7 @@ func (s *Service) openSubtitleBlob(ctx context.Context, blobKey string, isExtern
 		if err == nil {
 			return rc, size, nil
 		}
-		if !errors.Is(err, blob.ErrNotFound) || s.customBlobs == nil || sameBlobStore(s.derivedBlobs, s.customBlobs) {
+		if !errors.Is(err, blob.ErrNotFound) || s.customBlobs == nil || media.SameBlobStore(s.derivedBlobs, s.customBlobs) {
 			return nil, 0, mapBlobError(err)
 		}
 	}

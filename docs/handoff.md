@@ -14,7 +14,7 @@ The 100,000-playback state test used 32 drivers. The 1,024-reader test used 150 
 
 ## Next session
 
-Begin with the overloaded software case, not a new architecture revision. Compare against `e62d2b43` on the same CPU set. Look at queue delay versus actual encode time in [slot arbitration](../internal/core/compute/slot_pool.go), [stream execution](../internal/core/compute/stream_runner.go) and the [mixed workload](../cmd/goby/media_plane_cost_test.go). The final three-pair medians regressed for sequential and jumping users. Preserve demand sharing, cancellation isolation and zero unconsumed segments.
+Begin with the overloaded software case, not a new architecture revision. Compare against `e62d2b43` on the same CPU set. Look at queue delay versus actual encode time in [slot arbitration](../internal/core/compute/slot_pool.go) and [stream execution](../internal/core/compute/stream_runner.go) (note: this historical 2026-12-15 multi-role handoff has been superseded by the single-instance v6–v12 convergence documented in [architecture](architecture/README.md)). The final three-pair medians regressed for sequential and jumping users. Preserve demand sharing, cancellation isolation and zero unconsumed segments.
 
 From the repository root on the Linux test host, start with these checks. Use shared Go caches and a fresh local scratch area, never network-mounted media.
 
@@ -33,7 +33,7 @@ GOMAXPROCS=4 GOBY_COST_SATURATED=1 GOPROXY=off go test -mod=readonly -v -count=1
 Then isolate the remaining issues:
 
 1. Repeat the [paced HTTP experiment](benchmarks/execution-boundaries.md#4096-http-readers) with identical app memory, file-cache conditions, driver limits and equal per-reader throughput. Count late responses even if every byte matches.
-2. Profile [partition reconciliation](../internal/core/ingest/partition.go). The 1,000-change full pass regressed from 253.66 to 325.19 ms. Measure trusted delta input separately. Check peak live memory on a very large flat directory and unfinished administrative pagination before claiming all collections are bounded.
+2. Profile directory-tree reconciliation in [internal/core/ingest](../internal/core/ingest) (replacing the retired partitioned scanner). Measure trusted delta input separately. Check peak live memory on a very large flat directory and unfinished administrative pagination before claiming all collections are bounded.
 3. Provision storage and a supervised test window before the 10-million-item, 100-million-history and 24–72 hour trials. Exercise real multi-host disconnection separately. Browser/device, hardware-specific decode and encode, third-party client parity and populated pre-release schema conversion need independent evidence. Do not run GPU load on the virtualization host.
 
 **Destructive test boundary:** only after provisioning an isolated disposable PostgreSQL 17 cluster and setting `GOBY_PG17_TEST_URL` exclusively for that cluster, use the following commands one at a time. They reset or truncate data. Provide a real local `GOBY_SEARCH_BIN` for the role tests. The longer setting is opt-in; choose the duration and test timeout together. Stop the cluster and remove only the test's scratch data, images and fixtures on exit.

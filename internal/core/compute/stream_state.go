@@ -117,12 +117,22 @@ func releaseRetainedArenas(arenas []*segcache.ArenaFile) {
 
 type slotCleanup struct {
 	handle    *gpupool.Handle
+	waiter    *slotWaiter
 	audioSlot bool
 }
 
+func (c slotCleanup) nonEmpty() bool {
+	return c.handle != nil || c.waiter != nil || c.audioSlot
+}
+
 func (c slotCleanup) release(s *Scheduler) {
+	// Release the checked-out warm helper back to gpupool.idleList BEFORE waking
+	// the next EDF waiter so it hits the warm affinity fast path immediately.
 	if c.handle != nil {
 		c.handle.Release()
+	}
+	if c.waiter != nil {
+		c.waiter.grantCh <- struct{}{}
 	}
 	if c.audioSlot {
 		s.releaseAudioSlot()

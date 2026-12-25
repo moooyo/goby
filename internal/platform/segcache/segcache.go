@@ -118,6 +118,7 @@ var (
 	_ SegmentOpener        = (*RingStore)(nil)
 	_ SegmentComputeOpener = (*RingStore)(nil)
 	_ ArenaPutter          = (*RingStore)(nil)
+	_ CompactArenaPutter   = (*RingStore)(nil)
 	_ SharedArenaStore     = (*RingStore)(nil)
 )
 
@@ -127,13 +128,14 @@ type ringEntry struct {
 	assetID    int64
 	mediaRev   int32
 	gen        uint64
-	touchSeq   uint64
+	sieveGen   uint64
+	visited    atomic.Bool
 	data       []byte      // immutable inline bytes (< 32 KiB or non-Linux); cleared once spilled
 	arenaSlice *arenaSlice // non-nil when backed by zero-copy ArenaFile (external or managed memfd)
 	state      spillState
 	spillPath  string
 	size       int64
-	ramPrev    *ringEntry // intrusive RAM LRU links (guarded by shard.mu)
+	ramPrev    *ringEntry // intrusive RAM SIEVE FIFO links (guarded by shard.mu Lock)
 	ramNext    *ringEntry
 	inRAM      bool
 	spillEl    *list.Element // non-nil strictly while in spillLRU (guarded by store.spillMu)
@@ -165,31 +167,38 @@ type spillRef struct {
 }
 
 // Resident reports only completed, in-memory entries without spilling, reading
-// disk, or updating LRU state.
+// disk, or updating eviction state.
 func (s *RingStore) Resident(key SegmentKey) bool {
 	sh := &s.shards[ringShardIndex(key)]
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
+	sh.mu.RLock()
 	e := sh.items[key]
-	return e != nil && e.hasRAMPayload()
+	res := e != nil && e.hasRAMPayload()
+	sh.mu.RUnlock()
+	return res
 }
 
 type ringShard struct {
-	mu          sync.Mutex
-	items       map[SegmentKey]*ringEntry
-	ramHead     *ringEntry // strictly stateInRAM entries; head=MRU, tail=LRU
-	ramTail     *ringEntry
-	oldestTouch atomic.Uint64
-	hits        atomic.Int64
-	_           [80]byte // pad ringShard to 128B (covers 64B x86 & 128B arm64 cache lines)
+	mu        sync.RWMutex
+	items     map[SegmentKey]*ringEntry
+	ramHead   *ringEntry // strictly stateInRAM entries; head=newest, tail=oldest
+	ramTail   *ringEntry
+	hand      *ringEntry // SIEVE eviction hand scanning tail -> head
+	ramCount  int
+	oldestGen atomic.Uint64
+	hits      atomic.Int64
+	_         [48]byte // pad ringShard to 128B (covers 64B x86 & 128B arm64 cache lines)
 }
 
-func (sh *ringShard) updateOldestTouchLocked() {
-	if sh.ramTail == nil {
-		sh.oldestTouch.Store(0)
+func (sh *ringShard) updateOldestGenLocked() {
+	cand := sh.hand
+	if cand == nil {
+		cand = sh.ramTail
+	}
+	if cand == nil {
+		sh.oldestGen.Store(0)
 		return
 	}
-	sh.oldestTouch.Store(sh.ramTail.touchSeq)
+	sh.oldestGen.Store(cand.sieveGen)
 }
 
 func (sh *ringShard) pushFrontRAMLocked(e *ringEntry) {
@@ -202,11 +211,15 @@ func (sh *ringShard) pushFrontRAMLocked(e *ringEntry) {
 	}
 	sh.ramHead = e
 	e.inRAM = true
+	sh.ramCount++
 }
 
 func (sh *ringShard) removeRAMLocked(e *ringEntry) {
 	if !e.inRAM {
 		return
+	}
+	if sh.hand == e {
+		sh.hand = e.ramPrev
 	}
 	if e.ramPrev != nil {
 		e.ramPrev.ramNext = e.ramNext
@@ -221,6 +234,9 @@ func (sh *ringShard) removeRAMLocked(e *ringEntry) {
 	e.ramPrev = nil
 	e.ramNext = nil
 	e.inRAM = false
+	if sh.ramCount > 0 {
+		sh.ramCount--
+	}
 }
 
 func (sh *ringShard) moveToFrontRAMLocked(e *ringEntry) {
@@ -230,6 +246,9 @@ func (sh *ringShard) moveToFrontRAMLocked(e *ringEntry) {
 	}
 	if sh.ramHead == e {
 		return
+	}
+	if sh.hand == e {
+		sh.hand = e.ramPrev
 	}
 	if e.ramPrev != nil {
 		e.ramPrev.ramNext = e.ramNext
@@ -278,9 +297,6 @@ type RingStore struct {
 	managedArena  *managedArenaPool      // non-nil on Linux when memfd_create is available
 	sharedWriters *sharedArenaWriterPool // rotating shared ArenaFiles for variable-size zero-copy producers
 	shards        [ringShardCount]ringShard
-
-	touchSeq atomic.Uint64
-	_        [cacheLinePad]byte
 
 	genSeq atomic.Uint64
 	_      [cacheLinePad]byte
@@ -518,7 +534,9 @@ func (s *RingStore) Close() error {
 			sh.items = make(map[SegmentKey]*ringEntry)
 			sh.ramHead = nil
 			sh.ramTail = nil
-			sh.oldestTouch.Store(0)
+			sh.hand = nil
+			sh.ramCount = 0
+			sh.oldestGen.Store(0)
 			sh.mu.Unlock()
 		}
 
@@ -640,54 +658,43 @@ func (s *RingStore) OpenSegment(_ context.Context, key SegmentKey) (*SegmentHand
 	return &h, nil
 }
 
-// openEntryValue is the unified lookup path for OpenSegment, Get, and
-// GetResident across inline RAM, memfd ArenaFile, spilling, and NVMe spill states.
+// openEntryValue is the unified lock-free-read SIEVE lookup path for
+// OpenSegment, Get, and GetResident across inline RAM, memfd ArenaFile,
+// spilling, and NVMe spill states.
 func (s *RingStore) openEntryValue(key SegmentKey, residentOnly bool) (SegmentHandle, error) {
 	sh := &s.shards[ringShardIndex(key)]
 
-	sh.mu.Lock()
+	sh.mu.RLock()
 	entry, ok := sh.items[key]
 	if residentOnly && (!ok || !entry.hasRAMPayload()) {
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		return SegmentHandle{}, ErrNotFound
 	}
 	if !ok {
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		s.misses.Add(1)
 		return SegmentHandle{}, ErrNotFound
 	}
 	switch entry.state {
 	case stateInRAM, stateSpilling:
-		if entry.state == stateInRAM {
-			touch := s.touchSeq.Load() | 1
-			if entry.touchSeq != touch {
-				entry.touchSeq = touch
-			}
-			if entry.inRAM {
-				wasOldest := entry == sh.ramTail
-				if sh.ramHead != entry {
-					sh.moveToFrontRAMLocked(entry)
-				}
-				if wasOldest {
-					sh.updateOldestTouchLocked()
-				}
-			}
+		if entry.state == stateInRAM && !entry.visited.Load() {
+			entry.visited.Store(true)
 		}
 		if entry.arenaSlice != nil {
 			sl := entry.arenaSlice
 			if !sl.acquireReader() {
-				sh.mu.Unlock()
+				sh.mu.RUnlock()
 				if !residentOnly {
 					s.misses.Add(1)
 				}
 				return SegmentHandle{}, ErrNotFound
 			}
 			sh.hits.Add(1)
-			sh.mu.Unlock()
+			sh.mu.RUnlock()
 			return SegmentHandle{arena: sl.arena, slice: sl, offset: sl.offset, length: sl.length}, nil
 		}
 		if len(entry.data) == 0 {
-			sh.mu.Unlock()
+			sh.mu.RUnlock()
 			if !residentOnly {
 				s.misses.Add(1)
 			}
@@ -695,12 +702,12 @@ func (s *RingStore) openEntryValue(key SegmentKey, residentOnly bool) (SegmentHa
 		}
 		out := entry.data
 		sh.hits.Add(1)
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		return SegmentHandle{data: out, length: int64(len(out))}, nil
 	case stateSpilled:
 		spillPath := entry.spillPath
 		gen := entry.gen
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 
 		f, err := os.Open(spillPath)
 		var size int64
@@ -738,7 +745,7 @@ func (s *RingStore) openEntryValue(key SegmentKey, residentOnly bool) (SegmentHa
 		s.l2Hits.Add(1)
 		return SegmentHandle{file: f, offset: 0, length: size}, nil
 	default:
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		s.misses.Add(1)
 		return SegmentHandle{}, ErrNotFound
 	}
@@ -868,6 +875,59 @@ func (s *RingStore) PutArenaSegment(_ context.Context, key SegmentKey, arena *Ar
 	return s.putPayloadGen(key, nil, &arenaSlice{arena: arena, offset: offset, length: length}, length, gen)
 }
 
+// PutArenaSegmentCompact copies [offset, offset+length) from arena into
+// RingStore's rotating shared ArenaFile pool (managedArena on Linux,
+// sharedWriters on non-Linux) so small or single-segment batches preserve
+// zero-copy sendfile(2) delivery without pinning a per-job memfd FD.
+func (s *RingStore) PutArenaSegmentCompact(_ context.Context, key SegmentKey, arena *ArenaFile, offset, length int64) error {
+	if arena == nil || offset < 0 || length <= 0 {
+		return errors.New("segcache: invalid arena segment")
+	}
+	if s.closed.Load() {
+		return nil
+	}
+	gen := s.genSeq.Add(1)
+	if length > s.maxBytes || length > maxSegmentBytes {
+		s.removeExistingForOversized(key, gen)
+		return nil
+	}
+	if s.managedArena != nil {
+		if sl, err := s.managedArena.copyFromArena(arena, offset, length); err == nil {
+			return s.putPayloadGen(key, nil, sl, length, gen)
+		}
+	}
+	if s.sharedWriters != nil {
+		if w, err := s.sharedWriters.acquire(); err == nil {
+			dstOff := w.offset
+			alignedLen := s.sharedWriters.alignUp(length)
+			if cerr := copyFileRangeAt(w.arena.File(), dstOff, arena.File(), offset, length); cerr != nil {
+				reclaimAbortedWrite(w.arena, dstOff)
+				s.sharedWriters.releaseWriter(w, -1)
+				return cerr
+			}
+			if !w.arena.Acquire() {
+				reclaimAbortedWrite(w.arena, dstOff)
+				s.sharedWriters.releaseWriter(w, -1)
+				return os.ErrClosed
+			}
+			sl := &arenaSlice{
+				arena:    w.arena,
+				offset:   dstOff,
+				length:   length,
+				punchLen: alignedLen,
+			}
+			perr := s.putPayloadGen(key, nil, sl, length, gen)
+			s.sharedWriters.releaseWriter(w, length)
+			return perr
+		}
+	}
+	raw, err := arena.ReadRange(offset, length)
+	if err != nil {
+		return err
+	}
+	return s.putSliceGen(key, raw, true, gen)
+}
+
 func (s *RingStore) removeExistingForOversized(key SegmentKey, gen uint64) {
 	sh := &s.shards[ringShardIndex(key)]
 	var (
@@ -916,7 +976,6 @@ func (s *RingStore) putPayloadGen(key SegmentKey, data []byte, newSlice *arenaSl
 	pk := prefixKey{assetID: key.AssetID, mediaRevision: key.MediaRevision}
 	shardIdx := ringShardIndex(key)
 	sh := &s.shards[shardIdx]
-	touch := s.touchSeq.Add(2)
 
 	var (
 		removePaths   []string
@@ -956,14 +1015,15 @@ func (s *RingStore) putPayloadGen(key SegmentKey, data []byte, newSlice *arenaSl
 			releaseSlices = append(releaseSlices, arenaSliceRelease{slice: old.arenaSlice, punch: punch})
 		}
 		old.gen = gen
-		old.touchSeq = touch
+		old.sieveGen = gen
+		old.visited.Store(false)
 		old.data = data
 		old.arenaSlice = newSlice
 		old.state = stateInRAM
 		old.spillPath = ""
 		old.size = size
 		s.usedBytes.Add(size)
-		sh.updateOldestTouchLocked()
+		sh.updateOldestGenLocked()
 	} else {
 		entry := &ringEntry{
 			key:        key,
@@ -971,7 +1031,7 @@ func (s *RingStore) putPayloadGen(key SegmentKey, data []byte, newSlice *arenaSl
 			assetID:    key.AssetID,
 			mediaRev:   key.MediaRevision,
 			gen:        gen,
-			touchSeq:   touch,
+			sieveGen:   gen,
 			data:       data,
 			arenaSlice: newSlice,
 			state:      stateInRAM,
@@ -981,7 +1041,7 @@ func (s *RingStore) putPayloadGen(key SegmentKey, data []byte, newSlice *arenaSl
 		sh.items[key] = entry
 		s.entries.Add(1)
 		s.usedBytes.Add(size)
-		sh.updateOldestTouchLocked()
+		sh.updateOldestGenLocked()
 	}
 	sh.mu.Unlock()
 
@@ -999,10 +1059,10 @@ func (s *RingStore) GetOrCompute(ctx context.Context, key SegmentKey, compute fu
 
 func (s *RingStore) hasValidEntry(key SegmentKey) bool {
 	sh := &s.shards[ringShardIndex(key)]
-	sh.mu.Lock()
+	sh.mu.RLock()
 	entry, ok := sh.items[key]
 	if !ok {
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		return false
 	}
 	switch entry.state {
@@ -1011,15 +1071,15 @@ func (s *RingStore) hasValidEntry(key SegmentKey) bool {
 		if valid && entry.arenaSlice != nil && entry.arenaSlice.arena.Refs() <= 0 {
 			valid = false
 		}
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		return valid
 	case stateSpilled:
 		spillPath := entry.spillPath
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		info, err := os.Stat(spillPath)
 		return err == nil && info.Size() > 0
 	default:
-		sh.mu.Unlock()
+		sh.mu.RUnlock()
 		return false
 	}
 }
@@ -1161,7 +1221,7 @@ func (s *RingStore) evictEntryFromShardLocked(
 	releaseSlices *[]arenaSliceRelease,
 ) (task spillTask, hasTask bool) {
 	sh.removeRAMLocked(entry)
-	sh.updateOldestTouchLocked()
+	sh.updateOldestGenLocked()
 	s.usedBytes.Add(-entry.size)
 
 	canSpill := s.spillDir != "" && entry.size <= s.maxSpillBytes && !s.closed.Load()
@@ -1220,8 +1280,43 @@ func (s *RingStore) dispatchSpillOrDrop(sh *ringShard, task spillTask) {
 	releaseArenaSlices(dropSlices)
 }
 
-// evictToBudget evicts globally oldest stateInRAM entries across the 64 shards
-// until usedBytes <= maxBytes.
+// sieveEvictFromShardLocked runs one SIEVE hand sweep over sh, clearing visited
+// bits (and advancing sieveGen) on recently hit entries while evicting the first
+// unvisited non-protected entry encountered. Caller must hold sh.mu.Lock().
+func (s *RingStore) sieveEvictFromShardLocked(
+	sh *ringShard,
+	shardIdx int,
+	protectedKey SegmentKey,
+	protectedGen uint64,
+	releaseSlices *[]arenaSliceRelease,
+) (task spillTask, hasTask bool, evicted bool, clearedVisited bool) {
+	steps := sh.ramCount
+	for range steps {
+		cur := sh.hand
+		if cur == nil {
+			cur = sh.ramTail
+		}
+		if cur == nil {
+			break
+		}
+		sh.hand = cur.ramPrev
+		if cur.key == protectedKey && cur.gen == protectedGen {
+			continue
+		}
+		if cur.visited.Swap(false) {
+			cur.sieveGen = s.genSeq.Add(1)
+			clearedVisited = true
+			continue
+		}
+		task, hasTask = s.evictEntryFromShardLocked(sh, shardIdx, cur, releaseSlices)
+		return task, hasTask, true, clearedVisited
+	}
+	sh.updateOldestGenLocked()
+	return spillTask{}, false, false, clearedVisited
+}
+
+// evictToBudget evicts globally oldest unvisited stateInRAM entries across the
+// 64 shards using cross-shard SIEVE until usedBytes <= maxBytes.
 func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) {
 	const maxConsecutiveMisses = ringShardCount * 4
 	consecutiveMisses := 0
@@ -1235,14 +1330,14 @@ func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) 
 		)
 		for range 4 {
 			cand := -1
-			var minTouch uint64
+			var minGen uint64
 			for i := range s.shards {
 				if skipMask&(uint64(1)<<uint(i)) != 0 {
 					continue
 				}
-				t := s.shards[i].oldestTouch.Load()
-				if t != 0 && (cand < 0 || t < minTouch) {
-					minTouch, cand = t, i
+				g := s.shards[i].oldestGen.Load()
+				if g != 0 && (cand < 0 || g < minGen) {
+					minGen, cand = g, i
 				}
 			}
 			if cand < 0 {
@@ -1267,43 +1362,40 @@ func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) 
 
 		sh := &s.shards[victimShard]
 		var (
-			task          spillTask
-			hasTask       bool
-			evictedOne    bool
-			releaseSlices []arenaSliceRelease
+			task           spillTask
+			hasTask        bool
+			evictedOne     bool
+			clearedVisited bool
+			releaseSlices  []arenaSliceRelease
 		)
 
 		if s.usedBytes.Load() > s.maxBytes {
-			if entry := sh.ramTail; entry != nil {
-				if entry.key == protectedKey && entry.gen == protectedGen {
-					if entry.ramPrev != nil {
-						entry = entry.ramPrev
-					} else {
-						otherIdx := -1
-						var otherMin uint64
-						for i := range s.shards {
-							if i == victimShard {
-								continue
-							}
-							t := s.shards[i].oldestTouch.Load()
-							if t != 0 && (otherIdx < 0 || t < otherMin) {
-								otherMin, otherIdx = t, i
-							}
-						}
-						sh.mu.Unlock()
-						if otherIdx < 0 {
-							return
-						}
-						if s.evictOneFromShard(otherIdx, protectedKey, protectedGen) {
-							consecutiveMisses = 0
-						} else if consecutiveMisses++; consecutiveMisses >= maxConsecutiveMisses {
-							return
-						}
+			task, hasTask, evictedOne, clearedVisited = s.sieveEvictFromShardLocked(
+				sh, victimShard, protectedKey, protectedGen, &releaseSlices,
+			)
+			if !evictedOne && !clearedVisited && sh.ramCount > 0 {
+				// Shard currently holds only protectedKey; pick the oldest other shard.
+				otherIdx := -1
+				var otherMin uint64
+				for i := range s.shards {
+					if i == victimShard {
 						continue
 					}
+					g := s.shards[i].oldestGen.Load()
+					if g != 0 && (otherIdx < 0 || g < otherMin) {
+						otherMin, otherIdx = g, i
+					}
 				}
-				task, hasTask = s.evictEntryFromShardLocked(sh, victimShard, entry, &releaseSlices)
-				evictedOne = true
+				sh.mu.Unlock()
+				if otherIdx < 0 {
+					return
+				}
+				if s.evictOneFromShard(otherIdx, protectedKey, protectedGen) {
+					consecutiveMisses = 0
+				} else if consecutiveMisses++; consecutiveMisses >= maxConsecutiveMisses {
+					return
+				}
+				continue
 			}
 		}
 		sh.mu.Unlock()
@@ -1323,22 +1415,17 @@ func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) 
 func (s *RingStore) evictOneFromShard(shardIdx int, protectedKey SegmentKey, protectedGen uint64) bool {
 	sh := &s.shards[shardIdx]
 	var (
-		task          spillTask
-		hasTask       bool
-		evicted       bool
-		releaseSlices []arenaSliceRelease
+		task           spillTask
+		hasTask        bool
+		evicted        bool
+		clearedVisited bool
+		releaseSlices  []arenaSliceRelease
 	)
 	sh.mu.Lock()
 	if s.usedBytes.Load() > s.maxBytes {
-		if entry := sh.ramTail; entry != nil {
-			if entry.key == protectedKey && entry.gen == protectedGen {
-				entry = entry.ramPrev
-			}
-			if entry != nil {
-				task, hasTask = s.evictEntryFromShardLocked(sh, shardIdx, entry, &releaseSlices)
-				evicted = true
-			}
-		}
+		task, hasTask, evicted, clearedVisited = s.sieveEvictFromShardLocked(
+			sh, shardIdx, protectedKey, protectedGen, &releaseSlices,
+		)
 	}
 	sh.mu.Unlock()
 	releaseArenaSlices(releaseSlices)
@@ -1346,7 +1433,7 @@ func (s *RingStore) evictOneFromShard(shardIdx int, protectedKey SegmentKey, pro
 	if hasTask {
 		s.dispatchSpillOrDrop(sh, task)
 	}
-	return evicted
+	return evicted || clearedVisited
 }
 
 func (s *RingStore) enqueueSpill(task spillTask) bool {
@@ -1524,7 +1611,7 @@ func (s *RingStore) removeEntryLocked(sh *ringShard, entry *ringEntry, removePat
 	case stateInRAM:
 		if entry.inRAM {
 			sh.removeRAMLocked(entry)
-			sh.updateOldestTouchLocked()
+			sh.updateOldestGenLocked()
 		}
 		s.usedBytes.Add(-entry.size)
 	case stateSpilled:

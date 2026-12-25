@@ -3,15 +3,23 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 )
 
+type recommendationQueryRepository interface {
+	QueryRecommendations(context.Context, UserAccess, []int64, int64) ([]ItemSummary, error)
+}
+
 // ListRecommendations returns a small ranked shelf of visible films and series
-// related to the source by shared genres or credited people.
+// related to the source by shared genres or credited people, backed by a
+// short-TTL generation-fenced cache (plus cross-user static ranking reuse when
+// supported by the repository) with live write-through playstate overlay.
 func (s *Service) ListRecommendations(ctx context.Context, access UserAccess, itemID int64) ([]ItemSummary, error) {
-	repo, ok := s.repo.(interface {
-		QueryRecommendations(context.Context, UserAccess, []int64, int64) ([]ItemSummary, error)
-	})
+	if s == nil || s.repo == nil {
+		return nil, ErrNotFound
+	}
+	repo, ok := s.repo.(recommendationQueryRepository)
 	if !ok || itemID <= 0 {
 		return nil, ErrNotFound
 	}
@@ -23,12 +31,134 @@ func (s *Service) ListRecommendations(ctx context.Context, access UserAccess, it
 	if len(libraryIDs) == 0 {
 		return nil, ErrNotFound
 	}
-	items, err := repo.QueryRecommendations(ctx, access, libraryIDs, itemID)
-	if err != nil {
-		return nil, err
+	if !slices.IsSorted(libraryIDs) {
+		slices.Sort(libraryIDs)
+	}
+
+	if s.queryCache == nil {
+		items, err := repo.QueryRecommendations(ctx, access, libraryIDs, itemID)
+		if err != nil {
+			return nil, err
+		}
+		s.overlayWriteThroughList(access.UserID, items)
+		return items, nil
+	}
+
+	catGen := s.effectiveCatalogGen(access)
+	psGen := s.currentPlaystateGen(access.UserID)
+	policy, policyHash := normalizeAccessPolicy(access)
+	libsHash := hashLibraryIDs(libraryIDs)
+	uKey := recsUserCacheKey{
+		userID:     access.UserID,
+		itemID:     itemID,
+		allLibs:    access.AllLibraries,
+		libsHash:   libsHash,
+		policyHash: policyHash,
+	}
+	if cached, hit := s.queryCache.GetRecsUser(uKey, libraryIDs, policy, catGen, psGen); hit {
+		s.overlayWriteThroughList(access.UserID, cached)
+		return cached, nil
+	}
+
+	queryLibs := slices.Clone(libraryIDs)
+	loadUser := func(work context.Context) ([]ItemSummary, error) {
+		if cached, hit := s.queryCache.GetRecsUser(uKey, queryLibs, policy, catGen, psGen); hit {
+			return cached, nil
+		}
+		var (
+			items []ItemSummary
+			qErr  error
+		)
+		if loader, canOverlay := s.repo.(userStateSummaryLoader); canOverlay {
+			items, qErr = s.loadRecommendationsStatic(work, repo, access, queryLibs, itemID, policy, libsHash, policyHash, catGen)
+			if qErr != nil {
+				return nil, qErr
+			}
+			if access.UserID > 0 && len(items) > 0 {
+				if lErr := loader.LoadUserStatesForSummaries(work, access.UserID, items); lErr != nil {
+					return nil, lErr
+				}
+			}
+		} else {
+			items, qErr = repo.QueryRecommendations(work, access, queryLibs, itemID)
+			if qErr != nil {
+				return nil, qErr
+			}
+		}
+		if s.effectiveCatalogGen(access) == catGen && s.currentPlaystateGen(access.UserID) == psGen {
+			s.queryCache.SetRecsUser(uKey, queryLibs, policy, catGen, psGen, items)
+		}
+		return items, nil
+	}
+
+	var items []ItemSummary
+	if s.recsUserFlight != nil {
+		var shared bool
+		items, err, shared = s.recsUserFlight.DoShared(ctx, recsUserFlightKey{key: uKey, catGen: catGen, psGen: psGen}, loadUser)
+		if err != nil {
+			return nil, err
+		}
+		if shared {
+			items = cloneItemSummaries(items)
+		}
+	} else {
+		items, err = loadUser(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	s.overlayWriteThroughList(access.UserID, items)
 	return items, nil
+}
+
+func (s *Service) loadRecommendationsStatic(
+	ctx context.Context,
+	repo recommendationQueryRepository,
+	access UserAccess,
+	sortedLibs []int64,
+	itemID int64,
+	policy accessPolicyKey,
+	libsHash, policyHash, catGen uint64,
+) ([]ItemSummary, error) {
+	sKey := recsStaticCacheKey{
+		itemID:     itemID,
+		allLibs:    access.AllLibraries,
+		libsHash:   libsHash,
+		policyHash: policyHash,
+	}
+	if cached, hit := s.queryCache.GetRecsStatic(sKey, sortedLibs, policy, catGen); hit {
+		return cached, nil
+	}
+	anonAccess := UserAccess{
+		AllLibraries:      access.AllLibraries,
+		AllowedLibraries:  access.AllowedLibraries,
+		MaxParentalRating: access.MaxParentalRating,
+		BlockedTags:       access.BlockedTags,
+	}
+	load := func(work context.Context) ([]ItemSummary, error) {
+		if cached, hit := s.queryCache.GetRecsStatic(sKey, sortedLibs, policy, catGen); hit {
+			return cached, nil
+		}
+		loaded, err := repo.QueryRecommendations(work, anonAccess, sortedLibs, itemID)
+		if err != nil {
+			return nil, err
+		}
+		if s.effectiveCatalogGen(access) == catGen {
+			s.queryCache.SetRecsStatic(sKey, sortedLibs, policy, catGen, loaded)
+		}
+		return loaded, nil
+	}
+	if s.recsStaticFlight != nil {
+		base, err, shared := s.recsStaticFlight.DoShared(ctx, recsStaticFlightKey{key: sKey, catGen: catGen}, load)
+		if err != nil {
+			return nil, err
+		}
+		if shared {
+			return cloneStaticItemSummaries(base), nil
+		}
+		return base, nil
+	}
+	return load(ctx)
 }
 
 // QueryRecommendations ranks within the same SQL snapshot as source validation

@@ -140,6 +140,18 @@ func (s *Scheduler) acquireAudioSlot(ctx context.Context, preemptCh <-chan struc
 	}
 }
 
+func (s *Scheduler) tryAcquireAudioPrefetchSlot() bool {
+	if s == nil || s.audioSem == nil {
+		return false
+	}
+	select {
+	case s.audioSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Scheduler) releaseAudioSlot() {
 	if s == nil || s.audioSem == nil {
 		return
@@ -410,6 +422,16 @@ func (s *Scheduler) releaseSlotLocked(isBg bool) {
 }
 
 func (s *Scheduler) releaseSlotWithAffinityLocked(isBg bool, warmStreamKey string) {
+	if w := s.releaseSlotDeferredLocked(isBg, warmStreamKey); w != nil {
+		w.grantCh <- struct{}{}
+	}
+}
+
+// releaseSlotDeferredLocked updates slot accounting and pops the next EDF waiter
+// (if any) without waking it yet, allowing callers that also own a checked-out
+// *gpupool.Handle to release the handle back to gpupool.idleList BEFORE waking
+// the waiter so saturated workers hit the warm affinity fast path immediately.
+func (s *Scheduler) releaseSlotDeferredLocked(isBg bool, warmStreamKey string) *slotWaiter {
 	if s.usedSlots > 0 {
 		s.usedSlots--
 	}
@@ -420,13 +442,13 @@ func (s *Scheduler) releaseSlotWithAffinityLocked(isBg bool, warmStreamKey strin
 	if w := s.pickNextWaiterWithAffinityLocked(warmStreamKey); w != nil {
 		s.usedSlots++
 		s.fgUsedSlots.Store(int64(s.usedSlots - s.bgUsedSlots))
-		w.grantCh <- struct{}{}
-		return
+		return w
 	}
 	if warmStreamKey != "" {
 		s.recordWarmKeyLocked(warmStreamKey)
 	}
 	s.fgUsedSlots.Store(int64(s.usedSlots - s.bgUsedSlots))
+	return nil
 }
 
 // shouldYieldReusedSlotLocked decides whether a session finishing teardown of

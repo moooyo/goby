@@ -497,7 +497,7 @@ func TestEmbyQueryLongTailAndMediaMetricsUnification(t *testing.T) {
 	h := obs.WrapObservability(adapter.Handler(), nil, httpStats, "/emby")
 
 	userHex := EncodeHex32(userID)
-	libHex := EncodeHex32(1)
+	libHex := EncodeLibraryID(1)
 	itemHex := EncodeHex32(itemID)
 
 	// 1. Filtered library browse delegates directly to catalog.QueryLongTail (0 BrowseLibrary scans).

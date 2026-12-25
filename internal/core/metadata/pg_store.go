@@ -124,7 +124,7 @@ func (r *PGRepository) Save(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields, nil)
+	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields, nil, false)
 	if err != nil {
 		return StoredMetadata{}, err
 	}
@@ -194,14 +194,9 @@ func (r *PGRepository) update(ctx context.Context, itemID int64, fn UpdateFunc, 
 		return StoredMetadata{}, err
 	}
 
-	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields, &prev)
+	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields, &prev, completeScrape)
 	if err != nil {
 		return StoredMetadata{}, err
-	}
-	if completeScrape {
-		if _, err := tx.Exec(ctx, markMetadataScrapeDoneSQL, itemID); err != nil {
-			return StoredMetadata{}, fmt.Errorf("metadata: complete scrape for item %d: %w", itemID, err)
-		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return StoredMetadata{}, fmt.Errorf("metadata: commit update tx: %w", err)
@@ -284,6 +279,54 @@ func loadExistingRelationsSnapshotTx(ctx context.Context, tx pgx.Tx, itemID int6
 	}, nil
 }
 
+const saveCatalogItemMetadataSQL = `
+	UPDATE catalog_items ci
+	SET
+		kind                          = CASE WHEN $2 <> '' THEN $2 ELSE ci.kind END,
+		canonical_key                 = CASE WHEN $3 <> '' THEN $3 ELSE ci.canonical_key END,
+		title                         = CASE WHEN $4 <> '' THEN $4 ELSE ci.title END,
+		sort_title                    = CASE
+			WHEN $5 <> '' THEN $5
+			WHEN $4 <> '' AND ci.sort_title = '' THEN btrim($4)
+			ELSE ci.sort_title
+		END,
+		original_title                = $6,
+		release_year                  = $7,
+		premiere_date                 = $8,
+		parental_rating               = $9,
+		community_rating              = $10,
+		overview                      = $11,
+		tagline                       = $12,
+		studio_names                  = $13,
+		genres                        = $14,
+		tags                          = $15,
+		ratings                       = $16::jsonb,
+		artwork                       = $17::jsonb,
+		extra                         = $18::jsonb,
+		locked_fields                 = $19,
+		metadata_scrape_pending       = CASE WHEN $20 THEN FALSE ELSE ci.metadata_scrape_pending END,
+		metadata_scrape_attempts      = CASE WHEN $20 THEN 0 ELSE ci.metadata_scrape_attempts END,
+		metadata_scrape_next_retry_at = CASE WHEN $20 THEN NULL ELSE ci.metadata_scrape_next_retry_at END,
+		metadata_updated_at           = now(),
+		search_updated_at             = now(),
+		updated_at                    = now()
+	WHERE ci.id = $1
+	RETURNING ci.library_id, ci.updated_at, ci.metadata_updated_at`
+
+const upsertCatalogOrderingsMetadataSQL = `
+	INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+	SELECT $1, u.scheme, $2, $3, u.group_num, u.item_num
+	FROM unnest($4::text[], $5::integer[], $6::integer[]) AS u(scheme, group_num, item_num)
+	ON CONFLICT (item_id, scheme) DO UPDATE SET
+		parent_id = COALESCE(EXCLUDED.parent_id, catalog_orderings.parent_id),
+		series_id = COALESCE(EXCLUDED.series_id, catalog_orderings.series_id),
+		group_num = EXCLUDED.group_num,
+		item_num  = EXCLUDED.item_num
+	WHERE catalog_orderings.parent_id IS DISTINCT FROM COALESCE(EXCLUDED.parent_id, catalog_orderings.parent_id)
+	   OR catalog_orderings.series_id IS DISTINCT FROM COALESCE(EXCLUDED.series_id, catalog_orderings.series_id)
+	   OR catalog_orderings.group_num IS DISTINCT FROM EXCLUDED.group_num
+	   OR catalog_orderings.item_num  IS DISTINCT FROM EXCLUDED.item_num`
+
 func saveTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -291,6 +334,7 @@ func saveTx(
 	doc metacodec.CanonicalMetadata,
 	lockedFields []string,
 	prev *existingRelationsSnapshot,
+	completeScrape bool,
 ) (StoredMetadata, error) {
 	prepared, err := prepareCanonicalDoc(doc)
 	if err != nil {
@@ -343,36 +387,7 @@ func saveTx(
 		itemUpdatedAt time.Time
 		metaUpdatedAt time.Time
 	)
-	err = tx.QueryRow(ctx, `
-		UPDATE catalog_items ci
-		SET
-			kind                = CASE WHEN $2 <> '' THEN $2 ELSE ci.kind END,
-			canonical_key       = CASE WHEN $3 <> '' THEN $3 ELSE ci.canonical_key END,
-			title               = CASE WHEN $4 <> '' THEN $4 ELSE ci.title END,
-			sort_title          = CASE
-				WHEN $5 <> '' THEN $5
-				WHEN $4 <> '' AND ci.sort_title = '' THEN btrim($4)
-				ELSE ci.sort_title
-			END,
-			original_title      = $6,
-			release_year        = $7,
-			premiere_date       = $8,
-			parental_rating     = $9,
-			community_rating    = $10,
-			overview            = $11,
-			tagline             = $12,
-			studio_names        = $13,
-			genres              = $14,
-			tags                = $15,
-			ratings             = $16::jsonb,
-			artwork             = $17::jsonb,
-			extra               = $18::jsonb,
-			locked_fields       = $19,
-			metadata_updated_at = now(),
-			updated_at          = now()
-		WHERE ci.id = $1
-		RETURNING ci.library_id, ci.updated_at, ci.metadata_updated_at
-	`,
+	err = tx.QueryRow(ctx, saveCatalogItemMetadataSQL,
 		itemID,
 		prepared.Kind,
 		prepared.CanonicalKey,
@@ -393,6 +408,7 @@ func saveTx(
 		string(artworkJSON),
 		string(extraJSON),
 		locksArr,
+		completeScrape,
 	).Scan(&libraryID, &itemUpdatedAt, &metaUpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -457,30 +473,34 @@ func saveTx(
 				LIMIT 1
 			`, itemID).Scan(&existingParentID, &existingSeriesID)
 
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
-				SELECT $1, u.scheme, $2, $3, u.group_num, u.item_num
-				FROM unnest($4::text[], $5::integer[], $6::integer[]) AS u(scheme, group_num, item_num)
-				ON CONFLICT (item_id, scheme) DO UPDATE SET
-					parent_id = COALESCE(EXCLUDED.parent_id, catalog_orderings.parent_id),
-					series_id = COALESCE(EXCLUDED.series_id, catalog_orderings.series_id),
-					group_num = EXCLUDED.group_num,
-					item_num  = EXCLUDED.item_num
-			`, itemID, existingParentID, existingSeriesID, schemes, groupNums, itemNums); err != nil {
+			tag, err := tx.Exec(ctx, upsertCatalogOrderingsMetadataSQL, itemID, existingParentID, existingSeriesID, schemes, groupNums, itemNums)
+			if err != nil {
 				return StoredMetadata{}, fmt.Errorf("metadata: upsert catalog_orderings %d: %w", itemID, err)
 			}
-			if err := pg.RefreshContainerCountsForItemsTx(ctx, tx, []int64{itemID}); err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: refresh container counts %d: %w", itemID, err)
+			if tag.RowsAffected() > 0 {
+				if err := pg.RefreshContainerCountsForItemsTx(ctx, tx, []int64{itemID}); err != nil {
+					return StoredMetadata{}, fmt.Errorf("metadata: refresh container counts %d: %w", itemID, err)
+				}
 			}
 		}
 	}
 
-	ids := []int64{itemID}
-	for _, refs := range references {
-		ids = append(ids, refs.itemIDs...)
-	}
-	if err := pg.TouchSearchUpdatedAtTx(ctx, tx, ids); err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: touch search_updated_at %d: %w", itemID, err)
+	// itemID already received search_updated_at = now() in saveCatalogItemMetadataSQL.
+	// Only touch peer items when entity canonical name changes propagated to them.
+	if len(references) > 0 {
+		var peerIDs []int64
+		for _, refs := range references {
+			for _, id := range refs.itemIDs {
+				if id != itemID && id > 0 {
+					peerIDs = append(peerIDs, id)
+				}
+			}
+		}
+		if len(peerIDs) > 0 {
+			if err := pg.TouchSearchUpdatedAtTx(ctx, tx, peerIDs); err != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: touch search_updated_at peers %d: %w", itemID, err)
+			}
+		}
 	}
 
 	updatedAt := metaUpdatedAt

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 )
 
@@ -107,7 +108,7 @@ func (s *Service) SignedSubtitleBlobURL(ctx context.Context, blobKey string, isE
 	if !isExternal {
 		return s.SignedDerivedBlobURL(blobKey, claims, ttl)
 	}
-	if s.derivedBlobs != nil && !sameBlobStore(s.customBlobs, s.derivedBlobs) {
+	if s.derivedBlobs != nil && !media.SameBlobStore(s.customBlobs, s.derivedBlobs) {
 		if _, err := s.derivedBlobs.Stat(ctx, blobKey); err == nil {
 			return s.SignedDerivedBlobURL(blobKey, claims, ttl)
 		}

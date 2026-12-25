@@ -43,7 +43,7 @@ func main() {
 	rows := bufio.NewScanner(os.Stdin)
 	for rows.Scan() {
 		row := strings.Split(rows.Text(), "|")
-		if len(row) != 6 || seen[row[0]] {
+		if len(row) != 5 || seen[row[0]] {
 			log.Fatal("invalid or repeated asset row")
 		}
 		seen[row[0]] = true
@@ -57,13 +57,13 @@ func main() {
 		if kind != "rich" {
 			continue
 		}
-		if !bytes.Contains(blob(root, row[3]), []byte("Synthetic captions")) {
+		if !bytes.Contains(blob(root, row[2]), []byte("Synthetic captions")) {
 			log.Fatal("missing caption")
 		}
-		if !bytes.HasPrefix(blob(root, row[4]), []byte{0, 1, 0, 0}) {
+		if !bytes.HasPrefix(blob(root, row[3]), []byte{0, 1, 0, 0}) {
 			log.Fatal("missing TrueType data")
 		}
-		archive, err := bif.Decode(bytes.NewReader(blob(root, row[5])))
+		archive, err := bif.Decode(bytes.NewReader(blob(root, row[4])))
 		if err != nil || len(archive.Frames) == 0 {
 			log.Fatalf("invalid BIF: %v", err)
 		}

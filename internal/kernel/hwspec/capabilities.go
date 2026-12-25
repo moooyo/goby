@@ -102,7 +102,7 @@ func (m HardwareMatrix) SupportsDecode(codec string, bitDepth int, chroma string
 	if backend == "" || backend == BackendSoftware {
 		return false
 	}
-	wantCodec := normalizeCodec(codec)
+	wantCodec := NormalizeCodec(codec)
 	if wantCodec == "" {
 		return false
 	}
@@ -115,7 +115,7 @@ func (m HardwareMatrix) SupportsDecode(codec string, bitDepth int, chroma string
 	}
 
 	for _, cap := range m.Decode {
-		if normalizeCodec(cap.Codec) != wantCodec {
+		if NormalizeCodec(cap.Codec) != wantCodec {
 			continue
 		}
 		maxDepth := cap.MaxBitDepth
@@ -147,7 +147,7 @@ func (m HardwareMatrix) SupportsEncode(codec string, bitDepth int) bool {
 	if backend == "" || backend == BackendSoftware {
 		return false
 	}
-	wantCodec := normalizeCodec(codec)
+	wantCodec := NormalizeCodec(codec)
 	if wantCodec == "" {
 		return false
 	}
@@ -156,7 +156,7 @@ func (m HardwareMatrix) SupportsEncode(codec string, bitDepth int) bool {
 	}
 
 	for _, cap := range m.Encode {
-		if normalizeCodec(cap.Codec) != wantCodec {
+		if NormalizeCodec(cap.Codec) != wantCodec {
 			continue
 		}
 		maxDepth := cap.MaxBitDepth
@@ -323,7 +323,9 @@ func normalizeBackend(s string) string {
 	}
 }
 
-func normalizeCodec(s string) string {
+// NormalizeCodec canonicalizes common video and audio codec aliases into
+// Goby's canonical lowercase codec identifiers.
+func NormalizeCodec(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "h264", "avc", "avc1":
 		return "h264"
@@ -339,6 +341,14 @@ func normalizeCodec(s string) string {
 		return "mpeg2video"
 	case "vc1":
 		return "vc1"
+	case "aac", "mp4a":
+		return "aac"
+	case "opus", "libopus":
+		return "opus"
+	case "ac3", "ac-3":
+		return "ac3"
+	case "eac3", "ec-3":
+		return "eac3"
 	default:
 		return strings.ToLower(strings.TrimSpace(s))
 	}
@@ -391,7 +401,7 @@ func shouldPreserveHDR(hdr string, dvProfile, dvBLCompatID int, preserve bool, t
 	if !preserve {
 		return false
 	}
-	if normalizeCodec(targetCodec) == "h264" {
+	if NormalizeCodec(targetCodec) == "h264" {
 		return false
 	}
 	if hdr == HDR10 || hdr == HDRHLG {

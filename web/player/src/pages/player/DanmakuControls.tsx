@@ -1,5 +1,6 @@
 import { useId, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useModalFocusTrap } from '@goby/shared/modalFocusTrap';
+import '../../styles/danmaku.css';
 import { DanmakuKeywordTags } from '../../components/DanmakuKeywordTags.tsx';
 import { Icon } from '../../components/Icons';
 import {
@@ -46,40 +47,6 @@ function formatOffsetLabel(offsetSec: number): string {
   const rounded = Math.round(offsetSec * 10) / 10;
   if (Math.abs(rounded) < 0.05) return '0.0 秒';
   return `${rounded > 0 ? '+' : '−'}${Math.abs(rounded).toFixed(1)} 秒`;
-}
-
-export function DanmakuTrigger({
-  enabled,
-  open,
-  busy = false,
-  needsAttention = false,
-  onToggle,
-}: {
-  enabled: boolean;
-  open: boolean;
-  busy?: boolean;
-  needsAttention?: boolean;
-  onToggle: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      className={`player-bar-btn ${enabled ? 'is-active' : 'is-off'} ${open ? 'is-open' : ''}`}
-      data-panel-trigger="danmaku"
-      data-testid="danmaku-trigger-btn"
-      title={enabled ? '弹幕 · 已开启（D）' : '弹幕（D）'}
-      aria-label="弹幕"
-      aria-expanded={open}
-      onClick={(e) => {
-        blurOnPointerClick(e);
-        onToggle();
-      }}
-    >
-      <Icon name={enabled ? 'danmakuFilled' : 'danmaku'} size={21} />
-      {busy && <span className="danmaku-trigger-spin" aria-hidden="true" />}
-      {!busy && needsAttention && <span className="danmaku-trigger-badge" aria-hidden="true" />}
-    </button>
-  );
 }
 
 export function DanmakuPanel({

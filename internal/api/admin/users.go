@@ -254,11 +254,18 @@ func (h *Handler) handleResetUserPassword(_ http.ResponseWriter, r *http.Request
 	if len(req.Password) < 8 {
 		return httpedge.NoBody{}, httpedge.BadRequest("password must be at least 8 characters")
 	}
+	if len(req.Password) > 72 {
+		return httpedge.NoBody{}, httpedge.BadRequest("password must be at most 72 bytes")
+	}
 	if err := h.identity.ResetPassword(r.Context(), userID, req.Password); err != nil {
-		if errors.Is(err, identity.ErrNotFound) {
+		switch {
+		case errors.Is(err, identity.ErrNotFound):
 			return httpedge.NoBody{}, httpedge.NotFound("user not found")
+		case errors.Is(err, bcrypt.ErrPasswordTooLong):
+			return httpedge.NoBody{}, httpedge.BadRequest("password must be at most 72 bytes")
+		default:
+			return httpedge.NoBody{}, httpedge.InternalError("failed to reset password")
 		}
-		return httpedge.NoBody{}, httpedge.InternalError("failed to reset password")
 	}
 	return httpedge.NoBody{}, nil
 }

@@ -639,9 +639,21 @@ impl<'a> VideoEncPipe<'a> {
                 || rng != ffi::AVCOL_RANGE_UNSPECIFIED
             {
                 Some(VideoColorInfo {
-                    primaries: pri as u16,
-                    transfer: trc as u16,
-                    matrix: spc as u16,
+                    primaries: if pri == ffi::AVCOL_PRI_UNSPECIFIED {
+                        2
+                    } else {
+                        pri as u16
+                    },
+                    transfer: if trc == ffi::AVCOL_TRC_UNSPECIFIED {
+                        2
+                    } else {
+                        trc as u16
+                    },
+                    matrix: if spc == ffi::AVCOL_SPC_UNSPECIFIED {
+                        2
+                    } else {
+                        spc as u16
+                    },
                     full_range: rng == ffi::AVCOL_RANGE_JPEG,
                 })
             } else {
@@ -1086,6 +1098,13 @@ impl<'a> VideoEncPipe<'a> {
                         ffi::AVCOL_TRC_SMPTE2084
                     };
                     (*ctx).colorspace = ffi::AVCOL_SPC_BT2020_NCL;
+                    (*ctx).color_range = ffi::AVCOL_RANGE_MPEG;
+                } else {
+                    // Stamp standard SDR BT.709/MPEG tags so encoders write VUI
+                    // and `track_config()` emits a compliant CMAF `colr` box.
+                    (*ctx).color_primaries = ffi::AVCOL_PRI_BT709;
+                    (*ctx).color_trc = ffi::AVCOL_TRC_BT709;
+                    (*ctx).colorspace = ffi::AVCOL_SPC_BT709;
                     (*ctx).color_range = ffi::AVCOL_RANGE_MPEG;
                 }
 

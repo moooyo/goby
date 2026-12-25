@@ -359,10 +359,12 @@ func (r *PGRepository) upsertAssetsBulkTx(
 				srcKey = pw.Asset.Parsed.CanonicalKey
 			}
 			allPhysicalAssets = append(allPhysicalAssets, bulkPhysicalAsset{
-				Asset:              pw.Asset,
-				PreservedVersionID: pw.Binding.VersionID,
-				PreservedPartIndex: max(pw.Binding.PartIndex, 0),
-				PreservedSourceKey: srcKey,
+				Asset:                 pw.Asset,
+				PreservedItemID:       pw.Binding.ItemID,
+				PreservedCanonicalKey: pw.Binding.ItemCanonicalKey,
+				PreservedVersionID:    pw.Binding.VersionID,
+				PreservedPartIndex:    max(pw.Binding.PartIndex, 0),
+				PreservedSourceKey:    srcKey,
 			})
 		}
 		slices.SortFunc(allPhysicalAssets, func(a, b bulkPhysicalAsset) int {
@@ -983,6 +985,7 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 ) (map[string]int64, map[string]int32, error) {
 	assetIDByPath := make(map[string]int64, len(physicalAssets))
 	revByPath := make(map[string]int32, len(physicalAssets))
+	seenSidecarKey := make(map[string]struct{})
 
 	for start := 0; start < len(physicalAssets); start += maxBulkUnnestRows {
 		chunk := physicalAssets[start:min(start+maxBulkUnnestRows, len(physicalAssets))]
@@ -1001,6 +1004,7 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 		sidecarDigests := make([]string, n)
 		streamsJSON := make([]string, n)
 		markersJSON := make([]string, n)
+		localHintsJSON := make([]*string, n)
 
 		for i := range chunk {
 			pa := &chunk[i]
@@ -1035,20 +1039,28 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 				return nil, nil, err
 			}
 			markersJSON[i] = mkEnc
+			if hints := buildAssetLocalIngestHints(libraryID, pa, itemIDByKey, seenSidecarKey); !hints.IsEmpty() {
+				rawHints, err := json.Marshal(hints)
+				if err != nil {
+					return nil, nil, err
+				}
+				s := string(rawHints)
+				localHintsJSON[i] = &s
+			}
 		}
 
 		aRows, err := tx.Query(ctx, `
 			INSERT INTO media_assets (
 				library_id, rel_path, file_size, mtime_ns, etag,
 				fingerprint, source_key, container, duration_ms, bitrate_bps, media_revision,
-				status, probe_source, sidecar_digest, streams, markers, updated_at
+				status, probe_source, sidecar_digest, streams, markers, local_ingest_hints, updated_at
 			)
-			SELECT $1, rp, fs, mt, et, fp, sk, c, dur, br, rev, 'active', ps, sd, st::jsonb, mk::jsonb, now()
+			SELECT $1, rp, fs, mt, et, fp, sk, c, dur, br, rev, 'active', ps, sd, st::jsonb, mk::jsonb, lih::jsonb, now()
 			FROM unnest(
 				$2::text[], $3::bigint[], $4::bigint[], $5::text[],
 				$6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::integer[],
-				$12::text[], $13::text[], $14::text[], $15::text[]
-			) AS u(rp, fs, mt, et, fp, sk, c, dur, br, rev, ps, sd, st, mk)
+				$12::text[], $13::text[], $14::text[], $15::text[], $16::text[]
+			) AS u(rp, fs, mt, et, fp, sk, c, dur, br, rev, ps, sd, st, mk, lih)
 			ON CONFLICT (library_id, rel_path) DO UPDATE SET
 				file_size      = EXCLUDED.file_size,
 				mtime_ns       = EXCLUDED.mtime_ns,
@@ -1061,6 +1073,7 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 				media_revision             = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
 				local_ingest_attempts      = 0,
 				local_ingest_next_retry_at = NULL,
+				local_ingest_hints         = EXCLUDED.local_ingest_hints,
 				status                     = 'active',
 				probe_source   = EXCLUDED.probe_source,
 				sidecar_digest = EXCLUDED.sidecar_digest,
@@ -1113,7 +1126,7 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 			RETURNING rel_path, id, media_revision`,
 			libraryID, relPaths, fileSizes, mtimes, etags,
 			fps, sourceKeys, containers, durations, bitrates, revs,
-			probeSrcs, sidecarDigests, streamsJSON, markersJSON,
+			probeSrcs, sidecarDigests, streamsJSON, markersJSON, localHintsJSON,
 		)
 		if err != nil {
 			return nil, nil, err

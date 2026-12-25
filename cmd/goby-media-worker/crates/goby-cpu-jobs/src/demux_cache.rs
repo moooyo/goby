@@ -106,6 +106,16 @@ pub enum CachedContainer {
     Unsupported,
 }
 
+impl CachedContainer {
+    pub fn estimated_heap_bytes(&self) -> usize {
+        match self {
+            CachedContainer::Mp4(mp4) => mp4.estimated_heap_bytes(),
+            CachedContainer::Mkv(mkv) => mkv.estimated_heap_bytes(),
+            CachedContainer::Unsupported => UNSUPPORTED_ENTRY_BYTES,
+        }
+    }
+}
+
 struct CacheEntry {
     value: CachedContainer,
     bytes: usize,
@@ -273,9 +283,26 @@ impl DemuxCache {
 
     pub fn get(&mut self, key: &FileIdentity) -> Option<CachedContainer> {
         let tick = self.next_tick();
-        let entry = self.entries.get_mut(key)?;
-        entry.tick = tick;
-        Some(entry.value.clone())
+        let value = {
+            let entry = self.entries.get_mut(key)?;
+            entry.tick = tick;
+            let actual_bytes = entry
+                .value
+                .estimated_heap_bytes()
+                .max(UNSUPPORTED_ENTRY_BYTES);
+            if actual_bytes > entry.bytes {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(entry.bytes)
+                    .saturating_add(actual_bytes);
+                entry.bytes = actual_bytes;
+            }
+            entry.value.clone()
+        };
+        if self.total_bytes > self.max_bytes {
+            self.evict_if_needed(key);
+        }
+        Some(value)
     }
 
     pub fn insert(&mut self, key: FileIdentity, value: CachedContainer, bytes: usize) {
@@ -796,6 +823,218 @@ pub fn encode_gbra_v1_header(
     hdr
 }
 
+/// Error returned while appending packets into [`GbraV1Builder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GbraPushError {
+    TooManySamples,
+    PacketTooLarge,
+    SizeOverflow,
+}
+
+/// Summary returned by [`GbraV1Builder::finish_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GbraV1Stats {
+    pub bytes_written: u64,
+    pub packet_count: u32,
+    pub base_decode_time: u64,
+}
+
+/// Unified single-pass contiguous GBRA v1 serializer shared across pure-Rust
+/// MP4, pure-Rust MKV, and FFmpeg fallback raw-audio remuxers.
+///
+/// Appends `[dur: u32 BE][len: u32 BE][payload]` directly into one contiguous
+/// buffer (back-patching inter-packet durations and the 32-byte header in place)
+/// and flushes with ONE `write_all` syscall — zero per-packet `Vec<u8>`
+/// allocations and zero double-copy.
+pub struct GbraV1Builder {
+    codec_id: u8,
+    channels: u16,
+    sample_rate: u32,
+    timescale: u32,
+    codec_config_len: u32,
+    default_dur: u32,
+    buf: Vec<u8>,
+    packet_count: u32,
+    first_dts: Option<i64>,
+    last_dts: i64,
+    last_dur_off: Option<usize>,
+    last_dur: u32,
+}
+
+impl GbraV1Builder {
+    pub fn new(
+        codec_id: u8,
+        channels: u16,
+        sample_rate: u32,
+        timescale: u32,
+        default_dur: u32,
+        codec_config: &[u8],
+        reserve_payload_bytes: usize,
+    ) -> io::Result<Self> {
+        if codec_id == GBRA_CODEC_UNKNOWN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported GBRA codec id",
+            ));
+        }
+        if codec_config.len() > MAX_GBRA_CODEC_CFG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "GBRA codec config exceeds limit",
+            ));
+        }
+        let header_plus_cfg = GBRA_HEADER_SIZE
+            .checked_add(codec_config.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GBRA size overflow"))?;
+        let cap = header_plus_cfg.saturating_add(reserve_payload_bytes);
+        let mut buf = Vec::with_capacity(cap);
+        buf.resize(GBRA_HEADER_SIZE, 0);
+        if !codec_config.is_empty() {
+            buf.extend_from_slice(codec_config);
+        }
+        Ok(Self {
+            codec_id,
+            channels,
+            sample_rate,
+            timescale,
+            codec_config_len: codec_config.len() as u32,
+            default_dur: if default_dur > 0 { default_dur } else { 1536 },
+            buf,
+            packet_count: 0,
+            first_dts: None,
+            last_dts: 0,
+            last_dur_off: None,
+            last_dur: 0,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.packet_count == 0
+    }
+
+    pub fn packet_count(&self) -> u32 {
+        self.packet_count
+    }
+
+    /// Appends a packet with its track-timescale DTS, back-patching the previous
+    /// packet's duration from exact `dts - prev_dts`.
+    pub fn push_packet(
+        &mut self,
+        dts: i64,
+        raw_dur: u32,
+        data: &[u8],
+    ) -> Result<(), GbraPushError> {
+        if self.packet_count as usize >= MAX_GBRA_SAMPLES {
+            return Err(GbraPushError::TooManySamples);
+        }
+        if data.len() > MAX_GBRA_PACKET_BYTES {
+            return Err(GbraPushError::PacketTooLarge);
+        }
+        if self
+            .buf
+            .len()
+            .checked_add(8)
+            .and_then(|v| v.checked_add(data.len()))
+            .is_none()
+        {
+            return Err(GbraPushError::SizeOverflow);
+        }
+
+        if let Some(off) = self.last_dur_off {
+            let delta = dts.saturating_sub(self.last_dts);
+            let prev_dur = if delta > 0 && delta <= u32::MAX as i64 {
+                delta as u32
+            } else if self.last_dur > 0 {
+                self.last_dur
+            } else {
+                self.default_dur
+            };
+            self.buf[off..off + 4].copy_from_slice(&prev_dur.to_be_bytes());
+        } else {
+            self.first_dts = Some(dts);
+        }
+
+        let dur_off = self.buf.len();
+        self.buf.extend_from_slice(&raw_dur.to_be_bytes());
+        self.buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        self.buf.extend_from_slice(data);
+        self.last_dts = dts;
+        self.last_dur_off = Some(dur_off);
+        self.last_dur = raw_dur;
+        self.packet_count += 1;
+        Ok(())
+    }
+
+    /// Appends a packet with an already-finalized explicit duration (without DTS back-patching).
+    pub fn push_packet_explicit_dur(&mut self, dur: u32, data: &[u8]) -> Result<(), GbraPushError> {
+        if self.packet_count as usize >= MAX_GBRA_SAMPLES {
+            return Err(GbraPushError::TooManySamples);
+        }
+        if data.len() > MAX_GBRA_PACKET_BYTES {
+            return Err(GbraPushError::PacketTooLarge);
+        }
+        if self
+            .buf
+            .len()
+            .checked_add(8)
+            .and_then(|v| v.checked_add(data.len()))
+            .is_none()
+        {
+            return Err(GbraPushError::SizeOverflow);
+        }
+        self.buf.extend_from_slice(&dur.to_be_bytes());
+        self.buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        self.buf.extend_from_slice(data);
+        self.packet_count += 1;
+        Ok(())
+    }
+
+    /// Finalizes the last packet's duration (when `push_packet` was used),
+    /// writes the 32-byte GBRA v1 header in place, and flushes the entire
+    /// envelope to `out` in ONE `write_all` call.
+    pub fn finish_into<W: Write>(
+        mut self,
+        out: &mut W,
+        next_dts: Option<i64>,
+        explicit_base_dts: Option<u64>,
+    ) -> io::Result<GbraV1Stats> {
+        if let Some(off) = self.last_dur_off {
+            let mut final_dur = self.last_dur;
+            if let Some(nd) = next_dts {
+                let delta = nd.saturating_sub(self.last_dts);
+                if delta > 0 && delta <= u32::MAX as i64 {
+                    final_dur = delta as u32;
+                }
+            }
+            if final_dur == 0 {
+                final_dur = self.default_dur;
+            }
+            self.buf[off..off + 4].copy_from_slice(&final_dur.to_be_bytes());
+        }
+
+        let base_dts = explicit_base_dts
+            .unwrap_or_else(|| self.first_dts.unwrap_or(0).max(0) as u64);
+        let hdr = encode_gbra_v1_header(
+            self.codec_id,
+            self.channels,
+            self.sample_rate,
+            self.timescale,
+            base_dts,
+            self.packet_count,
+            self.codec_config_len,
+        );
+        self.buf[0..GBRA_HEADER_SIZE].copy_from_slice(&hdr);
+
+        out.write_all(&self.buf)?;
+        out.flush()?;
+        Ok(GbraV1Stats {
+            bytes_written: self.buf.len() as u64,
+            packet_count: self.packet_count,
+            base_decode_time: base_dts,
+        })
+    }
+}
+
 /// Serializes a GBRA v1 envelope into a single contiguous buffer and emits it
 /// with ONE `write_all` syscall, matching `internal/kernel/cmaf/raw_audio.go`
 /// and `web/player/wasm/goby_audio_wasm.c` byte-for-byte.
@@ -809,65 +1048,39 @@ pub fn write_gbra_v1<W: Write>(
     codec_config: &[u8],
     packets: &[(u32, Vec<u8>)],
 ) -> io::Result<u64> {
-    if codec_id == GBRA_CODEC_UNKNOWN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unsupported GBRA codec id",
-        ));
-    }
-    if codec_config.len() > MAX_GBRA_CODEC_CFG {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "GBRA codec config exceeds limit",
-        ));
-    }
-    if packets.len() > MAX_GBRA_SAMPLES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "GBRA packet count exceeds limit",
-        ));
-    }
-
-    let mut total_len: usize = GBRA_HEADER_SIZE
-        .checked_add(codec_config.len())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GBRA size overflow"))?;
+    let mut payload_bytes = 0usize;
     for (_, data) in packets {
-        if data.len() > MAX_GBRA_PACKET_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "GBRA packet exceeds 4 MiB cap",
-            ));
-        }
-        total_len = total_len
+        payload_bytes = payload_bytes
             .checked_add(8)
             .and_then(|v| v.checked_add(data.len()))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GBRA size overflow"))?;
     }
-
-    let hdr = encode_gbra_v1_header(
+    let mut builder = GbraV1Builder::new(
         codec_id,
         channels,
         sample_rate,
         timescale,
-        base_decode_time,
-        packets.len() as u32,
-        codec_config.len() as u32,
-    );
-
-    let mut buf = Vec::with_capacity(total_len);
-    buf.extend_from_slice(&hdr);
-    if !codec_config.is_empty() {
-        buf.extend_from_slice(codec_config);
-    }
+        1536,
+        codec_config,
+        payload_bytes,
+    )?;
     for (dur, data) in packets {
-        buf.extend_from_slice(&dur.to_be_bytes());
-        buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        buf.extend_from_slice(data);
+        builder
+            .push_packet_explicit_dur(*dur, data)
+            .map_err(|e| match e {
+                GbraPushError::TooManySamples => {
+                    io::Error::new(io::ErrorKind::InvalidInput, "GBRA packet count exceeds limit")
+                }
+                GbraPushError::PacketTooLarge => {
+                    io::Error::new(io::ErrorKind::InvalidData, "GBRA packet exceeds 4 MiB cap")
+                }
+                GbraPushError::SizeOverflow => {
+                    io::Error::new(io::ErrorKind::InvalidData, "GBRA size overflow")
+                }
+            })?;
     }
-
-    out.write_all(&buf)?;
-    out.flush()?;
-    Ok(buf.len() as u64)
+    let stats = builder.finish_into(out, None, Some(base_decode_time))?;
+    Ok(stats.bytes_written)
 }
 
 #[cfg(test)]
@@ -1067,5 +1280,36 @@ mod tests {
         let guard = cache.lock().unwrap();
         assert_eq!(guard.len(), 1);
         assert!(guard.in_flight.is_empty());
+    }
+
+    #[test]
+    fn gbra_v1_builder_backpatches_durations_and_emits_single_write() {
+        let mut builder = GbraV1Builder::new(
+            GBRA_CODEC_EAC3,
+            8,
+            48_000,
+            48_000,
+            1536,
+            &[0x11, 0x22],
+            64,
+        )
+        .unwrap();
+        builder.push_packet(48_000, 0, &[0x0B, 0x77, 1]).unwrap();
+        builder.push_packet(49_536, 0, &[0x0B, 0x77, 2, 3]).unwrap();
+        let mut out = Vec::new();
+        let stats = builder.finish_into(&mut out, Some(51_072), None).unwrap();
+        assert_eq!(stats.packet_count, 2);
+        assert_eq!(stats.base_decode_time, 48_000);
+        assert_eq!(stats.bytes_written as usize, out.len());
+        assert_eq!(&out[0..4], b"GBRA");
+        assert_eq!(u32::from_be_bytes([out[24], out[25], out[26], out[27]]), 2);
+        assert_eq!(u32::from_be_bytes([out[28], out[29], out[30], out[31]]), 2);
+        assert_eq!(&out[32..34], &[0x11, 0x22]);
+        // Packet 0 back-patched to 49536 - 48000 = 1536
+        assert_eq!(u32::from_be_bytes([out[34], out[35], out[36], out[37]]), 1536);
+        assert_eq!(u32::from_be_bytes([out[38], out[39], out[40], out[41]]), 3);
+        // Packet 1 back-patched to next_dts (51072) - 49536 = 1536
+        assert_eq!(u32::from_be_bytes([out[45], out[46], out[47], out[48]]), 1536);
+        assert_eq!(u32::from_be_bytes([out[49], out[50], out[51], out[52]]), 4);
     }
 }

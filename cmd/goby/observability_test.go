@@ -99,7 +99,7 @@ func TestObservabilityStructuredAccessLogRedactionAndHealthzSuppression(t *testi
 	logBuf.Reset()
 
 	// 3. Sensitive query params (ticket, api_key, ApiKey, X-Plex-Token, token) are redacted to [REDACTED].
-	req := httptest.NewRequest(http.MethodGet, "/media/v1/blobs/abc?ticket=secret1&api_key=secret2&ApiKey=secret5&X-Plex-Token=secret3&token=secret4&limit=25", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/blobs/abc?ticket=secret1&api_key=secret2&ApiKey=secret5&X-Plex-Token=secret3&token=secret4&limit=25", nil)
 	req.RemoteAddr = "10.0.0.5:54321"
 	req.Header.Set("X-Request-Id", "req-redact-1")
 	rec := httptest.NewRecorder()
@@ -109,7 +109,7 @@ func TestObservabilityStructuredAccessLogRedactionAndHealthzSuppression(t *testi
 	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); err != nil {
 		t.Fatalf("unmarshal access log JSON: %v (raw=%s)", err, logBuf.String())
 	}
-	if entry["event"] != "http_access" || entry["method"] != "GET" || entry["path"] != "/media/v1/blobs/abc" {
+	if entry["event"] != "http_access" || entry["method"] != "GET" || entry["path"] != "/api/v1/blobs/abc" {
 		t.Fatalf("unexpected access log fields: %+v", entry)
 	}
 	if entry["status"] != float64(200) || entry["bytes"] != float64(5) || entry["request_id"] != "req-redact-1" || entry["remote_addr"] != "10.0.0.5:54321" {
@@ -797,7 +797,6 @@ func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
 		"goby_segcache_spill_bytes 0\n",
 		"goby_search_ready 0\n",
 		"goby_search_last_seq 0\n",
-		"goby_search_restarts_total 0\n",
 		"goby_jobs_queued 1\n",
 		"goby_jobs_running 0\n",
 		"goby_jobs_failed 0\n",

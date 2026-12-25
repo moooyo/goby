@@ -408,10 +408,6 @@ func (s *Scanner) buildBatchJobs(
 			recs = singleRec[:]
 		}
 		primaryRec := recs[0]
-		rev := asset.MediaRevision
-		if primaryRec.MediaRevision > 0 {
-			rev = primaryRec.MediaRevision
-		}
 
 		// Enqueue parent series and season MetadataImport jobs (deduplicated) with
 		// higher priority than episodes so series-level TMDB IDs populate first.
@@ -476,112 +472,44 @@ func (s *Scanner) buildBatchJobs(
 			}
 		}
 
-		// Partition per-work metadata work: local NFO/artwork sidecars coalesce into
-		// the asset's single KindAssetLocalIngest job (1 disk wake-up), while pure
-		// online TMDB scraping remains an independent KindMetadataScrape job.
+		// Local NFO/artwork sidecars and subtitle/probe hints are persisted on
+		// media_assets.local_ingest_hints and processed by AssetLocalIngestSweeper.
+		// Only pure online TMDB scraping (when not deferred to MetadataScrapeSweeper)
+		// enqueues a KindMetadataScrape job here.
 		hasLocalSidecars := len(asset.SidecarMetadata) > 0 || len(asset.SidecarPosters) > 0 || len(asset.SidecarBackdrops) > 0
-		var sidecarItems []MetadataImportPayload
-		for _, rec := range recs {
-			canonicalKey := rec.CanonicalKey
-			if canonicalKey == "" {
-				canonicalKey = asset.Parsed.CanonicalKey
-			}
-			epNum := rec.EpisodeNumber
-			if epNum <= 0 {
-				epNum = asset.Parsed.EpisodeNumber
-			}
-			if hasLocalSidecars {
-				sidecarItems = append(sidecarItems, MetadataImportPayload{
-					LibraryID:         libraryID,
-					ItemID:            rec.ItemID,
-					CanonicalKey:      canonicalKey,
-					Kind:              asset.Parsed.Kind,
-					RelPath:           asset.RelPath,
-					SidecarMetadata:   asset.SidecarMetadata,
-					SidecarPosters:    asset.SidecarPosters,
-					SidecarBackdrops:  asset.SidecarBackdrops,
-					SidecarHintsKnown: true,
-					ExternalIDs:       asset.Parsed.ExternalIDs,
-					SeriesTitle:       asset.Parsed.SeriesTitle,
-					ReleaseYear:       int(asset.Parsed.ReleaseYear),
-					SeasonNumber:      asset.Parsed.SeasonNumber,
-					EpisodeNumber:     epNum,
-				})
-				continue
-			}
-			if workHasSidecar[canonicalKey] || s.cfg.DeferMetadataScrapeToSweeper {
-				// Either another version/part has local sidecars or online metadata
-				// scraping is deferred to MetadataScrapeSweeper via catalog_items.metadata_scrape_pending.
-				continue
-			}
-			metaKey := formatWorkResourceKey(libraryID, canonicalKey)
-			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-				Kind:        jobs.KindMetadataScrape,
-				ResourceKey: metaKey,
-				Priority:    priorityMetadataImport,
-				Payload: MetadataImportPayload{
-					LibraryID:         libraryID,
-					ItemID:            rec.ItemID,
-					CanonicalKey:      canonicalKey,
-					Kind:              asset.Parsed.Kind,
-					RelPath:           asset.RelPath,
-					SidecarHintsKnown: true,
-					ExternalIDs:       asset.Parsed.ExternalIDs,
-					SeriesTitle:       asset.Parsed.SeriesTitle,
-					ReleaseYear:       int(asset.Parsed.ReleaseYear),
-					SeasonNumber:      asset.Parsed.SeasonNumber,
-					EpisodeNumber:     epNum,
-				},
-			})
-		}
-
-		// Collect embedded subtitle stream indices (from inline SyncProbe) excluding
-		// Matroska PGS tracks, which stream on-demand via goby.idx.v2.
-		isMKV := isMKVAssetContainer(asset.Facts.Container, asset.RelPath)
-		var embeddedSubIndices []int
-		for _, st := range asset.Facts.Streams {
-			if st.Kind == probe.KindSubtitle {
-				if isMKV && isPGSSubtitleCodecName(st.Codec) {
+		if !hasLocalSidecars && !s.cfg.DeferMetadataScrapeToSweeper {
+			for _, rec := range recs {
+				canonicalKey := rec.CanonicalKey
+				if canonicalKey == "" {
+					canonicalKey = asset.Parsed.CanonicalKey
+				}
+				if workHasSidecar[canonicalKey] {
 					continue
 				}
-				embeddedSubIndices = append(embeddedSubIndices, st.Index)
+				epNum := rec.EpisodeNumber
+				if epNum <= 0 {
+					epNum = asset.Parsed.EpisodeNumber
+				}
+				metaKey := formatWorkResourceKey(libraryID, canonicalKey)
+				pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
+					Kind:        jobs.KindMetadataScrape,
+					ResourceKey: metaKey,
+					Priority:    priorityMetadataImport,
+					Payload: MetadataImportPayload{
+						LibraryID:         libraryID,
+						ItemID:            rec.ItemID,
+						CanonicalKey:      canonicalKey,
+						Kind:              asset.Parsed.Kind,
+						RelPath:           asset.RelPath,
+						SidecarHintsKnown: true,
+						ExternalIDs:       asset.Parsed.ExternalIDs,
+						SeriesTitle:       asset.Parsed.SeriesTitle,
+						ReleaseYear:       int(asset.Parsed.ReleaseYear),
+						SeasonNumber:      asset.Parsed.SeasonNumber,
+						EpisodeNumber:     epNum,
+					},
+				})
 			}
-		}
-
-		// Coalesce all local-disk work for this physical asset revision (Rust probe,
-		// embedded + sidecar subtitle/font extraction, chapter/marker analysis, and
-		// local NFO/artwork import) into ONE KindAssetLocalIngest job claim.
-		// When DeferProbeOnlyToSweeper is enabled, pure probe-only assets without
-		// walk-discovered sidecars are left for AssetLocalIngestSweeper via
-		// media_assets.(local_ingest_revision < media_revision) to avoid flooding
-		// the jobs table during large initial scans.
-		needsProbe := asset.Facts.ProbeSource == probe.SourcePending
-		hasSidecarOrEmbedded := len(embeddedSubIndices) > 0 || len(asset.SidecarSubtitles) > 0 || len(sidecarItems) > 0
-		if (needsProbe && !s.cfg.DeferProbeOnlyToSweeper) || hasSidecarOrEmbedded {
-			prio := priorityProbeMedia
-			if len(sidecarItems) > 0 {
-				prio = priorityMetadataImport
-			} else if len(embeddedSubIndices) > 0 || len(asset.SidecarSubtitles) > 0 {
-				prio = prioritySubtitleExtract
-			}
-			assetKey := formatAssetRevKey(libraryID, primaryRec.AssetID, asset.RelPath, rev)
-			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-				Kind:        jobs.KindAssetLocalIngest,
-				ResourceKey: assetKey,
-				Priority:    prio,
-				Payload: AssetLocalIngestPayload{
-					LibraryID:             libraryID,
-					AssetID:               primaryRec.AssetID,
-					ItemID:                primaryRec.ItemID,
-					RelPath:               asset.RelPath,
-					MediaRevision:         rev,
-					NeedsProbe:            needsProbe,
-					EmbeddedStreamIndices: embeddedSubIndices,
-					SidecarSubtitles:      asset.SidecarSubtitles,
-					SubtitleDigest:        SubtitleSidecarDigest(asset.SidecarDigest),
-					SidecarItems:          sidecarItems,
-				},
-			})
 		}
 	}
 

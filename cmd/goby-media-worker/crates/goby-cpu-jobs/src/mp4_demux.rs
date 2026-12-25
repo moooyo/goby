@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use goby_helper_wire::{
     BuildIndexResult, BuildIndexSpec, CancelState, IndexAudioTrack, IndexColorInfo, IndexKeyframe,
@@ -18,11 +18,11 @@ use goby_mediaframe::{
 };
 
 use crate::demux_cache::{
-    canonical_timescale_from_rational, encode_base64, encode_gbra_v1_header, gcd_u64,
-    normalize_lang, partition_segments, read_coalesced_extents, read_exact_at, read_range_at,
-    rescale_ticks, FastRemuxError, DEFAULT_GRID_MS, GBRA_CODEC_AC3, GBRA_CODEC_DTS,
+    canonical_timescale_from_rational, encode_base64, gcd_u64, normalize_lang, partition_segments,
+    read_coalesced_extents, read_exact_at, read_range_at, rescale_ticks, FastRemuxError,
+    GbraPushError, GbraV1Builder, DEFAULT_GRID_MS, GBRA_CODEC_AC3, GBRA_CODEC_DTS,
     GBRA_CODEC_EAC3, GBRA_CODEC_FLAC, GBRA_CODEC_MLP, GBRA_CODEC_TRUEHD, GBRA_CODEC_UNKNOWN,
-    GBRA_HEADER_SIZE, MAX_GBRA_CODEC_CFG, MAX_GBRA_PACKET_BYTES, MAX_GBRA_SAMPLES,
+    MAX_GBRA_CODEC_CFG, MAX_GBRA_PACKET_BYTES, MAX_GBRA_SAMPLES,
 };
 
 const MAX_TOP_LEVEL_BOXES: usize = 4096;
@@ -72,6 +72,58 @@ pub struct Mp4Sample {
     pub pts_offset: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mp4TableError {
+    Unsupported(&'static str),
+    Invalid(&'static str),
+}
+
+impl From<Mp4TableError> for Mp4Error {
+    fn from(e: Mp4TableError) -> Self {
+        match e {
+            Mp4TableError::Unsupported(s) => Mp4Error::Unsupported(s),
+            Mp4TableError::Invalid(s) => Mp4Error::Invalid(s),
+        }
+    }
+}
+
+/// Lazily expanded per-track sample table stored inside `Mp4Track::sample_table`.
+#[derive(Debug, Clone)]
+pub struct Mp4SampleTable {
+    pub samples: Vec<Mp4Sample>,
+    pub last_sample_duration: u32,
+    /// Sorted 0-based indices of sync samples when `stss` was present.
+    pub keyframe_indices: Vec<u32>,
+    /// True when `stss` was absent (every sample is a sync sample per ISO-BMFF).
+    pub all_keyframes: bool,
+}
+
+impl Mp4SampleTable {
+    pub fn sample_duration_mdhd(&self, idx: usize) -> u32 {
+        if idx + 1 < self.samples.len() {
+            let delta = self.samples[idx + 1]
+                .dts
+                .saturating_sub(self.samples[idx].dts);
+            if delta > 0 && delta <= u32::MAX as i64 {
+                return delta as u32;
+            }
+        }
+        self.last_sample_duration
+    }
+
+    pub fn is_sample_keyframe(&self, idx: usize) -> bool {
+        if self.all_keyframes {
+            return true;
+        }
+        self.keyframe_indices.binary_search(&(idx as u32)).is_ok()
+    }
+
+    fn estimated_heap_bytes(&self) -> usize {
+        self.samples.len() * std::mem::size_of::<Mp4Sample>()
+            + self.keyframe_indices.len() * std::mem::size_of::<u32>()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Mp4Track {
     /// 0-based `trak` ordinal matching libavformat `AVStream.index`.
@@ -117,13 +169,18 @@ pub struct Mp4Track {
     /// Optional raw-audio extradata (empty for AC-3/E-AC-3/DTS/TrueHD; 34B STREAMINFO for FLAC).
     pub raw_audio_config: Vec<u8>,
 
-    // Compact sample table
-    pub samples: Vec<Mp4Sample>,
-    pub last_sample_duration: u32,
-    /// Sorted 0-based indices of sync samples when `stss` was present.
-    pub keyframe_indices: Vec<u32>,
-    /// True when `stss` was absent (every sample is a sync sample per ISO-BMFF).
-    pub all_keyframes: bool,
+    /// Signed `elst` offset in `mdhd_timescale` ticks applied to sample 0 DTS.
+    pub edit_offset: i64,
+    /// Total file size used to validate sample extents during lazy `stbl` expansion.
+    file_size: u64,
+    /// Sample count extracted in O(1) from `stsz`/`stz2` without expanding `samples`.
+    pub sample_count: u32,
+    /// First non-zero `stts` sample delta extracted in O(1) without expanding `samples`.
+    first_stts_delta: u32,
+    /// Raw `stbl` child bytes retained for lazy per-track expansion via `OnceLock`.
+    raw_stbl: Vec<u8>,
+    /// Lazily expanded sample table (expanded on first access per track).
+    sample_table: OnceLock<Result<Mp4SampleTable, Mp4TableError>>,
 }
 
 impl Mp4Track {
@@ -137,75 +194,115 @@ impl Mp4Track {
         )
     }
 
+    /// Returns this track's sample table, expanding `raw_stbl` lazily once on
+    /// first access so unused tracks (e.g. non-selected audio tracks during
+    /// `build_index`) never allocate `Vec<Mp4Sample>`.
+    pub fn sample_table(&self) -> Result<&Mp4SampleTable, Mp4TableError> {
+        self.sample_table
+            .get_or_init(|| {
+                expand_sample_table_from_raw_stbl(&self.raw_stbl, self.edit_offset, self.file_size)
+            })
+            .as_ref()
+            .map_err(|&e| e)
+    }
+
+    pub fn is_sample_table_expanded(&self) -> bool {
+        self.sample_table.get().is_some()
+    }
+
     /// Uniform non-negative DTS shift in `mdhd.timescale` ticks when an `elst`
     /// edit list makes the first sample's DTS negative. Applied consistently across
-    /// `build_index`, `find_mp4_segment_range`, `remux_segment`, and `remux_raw_audio`.
+    /// `build_index`, `remux_init` (`edts`/`elst`), `find_mp4_segment_range`,
+    /// `remux_segment`, and `remux_raw_audio`.
     pub fn ts_shift_mdhd(&self) -> i64 {
-        self.samples
-            .first()
-            .filter(|s| s.dts < 0)
-            .map(|s| s.dts.saturating_neg())
-            .unwrap_or(0)
+        if self.sample_count > 0 && self.edit_offset < 0 {
+            self.edit_offset.saturating_neg()
+        } else {
+            0
+        }
     }
 
-    pub fn sample_duration_mdhd(&self, idx: usize) -> u32 {
-        if idx + 1 < self.samples.len() {
-            let delta = self.samples[idx + 1]
-                .dts
-                .saturating_sub(self.samples[idx].dts);
-            if delta > 0 && delta <= u32::MAX as i64 {
-                return delta as u32;
-            }
+    /// Matching `elst.media_time` offset in `canonical_timescale` ticks so
+    /// presentation time aligns `PTS[0] == 0` after shifting `tfdt` non-negative.
+    pub fn media_time_offset_canonical(&self) -> i64 {
+        let shift = self.ts_shift_mdhd();
+        if shift > 0 && self.mdhd_timescale > 0 {
+            rescale_ticks(
+                shift,
+                1,
+                self.mdhd_timescale as u64,
+                1,
+                self.canonical_timescale() as u64,
+            )
+            .max(0)
+        } else {
+            0
         }
-        self.last_sample_duration
-    }
-
-    pub fn is_sample_keyframe(&self, idx: usize) -> bool {
-        if self.all_keyframes {
-            return true;
-        }
-        self.keyframe_indices.binary_search(&(idx as u32)).is_ok()
     }
 
     pub fn default_sample_duration_canonical(&self) -> u32 {
         let ts = self.canonical_timescale();
         if self.kind == Mp4TrackKind::Video {
-            let n = self.samples.len() as u64;
-            if n > 0 && self.mdhd_timescale > 0 {
-                let total_mdhd = if self.samples.len() >= 2 {
-                    self.samples
-                        .last()
-                        .unwrap()
-                        .dts
-                        .saturating_sub(self.samples[0].dts)
-                        .max(0) as u64
-                        + self.last_sample_duration as u64
-                } else {
-                    self.last_sample_duration as u64
-                };
-                if total_mdhd > 0 {
-                    let dur = ((ts as u128) * (total_mdhd as u128))
-                        / ((self.mdhd_timescale as u128) * (n as u128));
-                    if dur > 0 && dur <= u32::MAX as u128 {
-                        return dur as u32;
+            if let Some(Ok(tbl)) = self.sample_table.get() {
+                let n = tbl.samples.len() as u64;
+                if n > 0 && self.mdhd_timescale > 0 {
+                    let total_mdhd = if tbl.samples.len() >= 2 {
+                        tbl.samples
+                            .last()
+                            .unwrap()
+                            .dts
+                            .saturating_sub(tbl.samples[0].dts)
+                            .max(0) as u64
+                            + tbl.last_sample_duration as u64
+                    } else {
+                        tbl.last_sample_duration as u64
+                    };
+                    if total_mdhd > 0 {
+                        let dur = ((ts as u128) * (total_mdhd as u128))
+                            / ((self.mdhd_timescale as u128) * (n as u128));
+                        if dur > 0 && dur <= u32::MAX as u128 {
+                            return dur as u32;
+                        }
                     }
+                }
+            }
+            if self.sample_count > 0 && self.mdhd_timescale > 0 && self.duration_ticks > 0 {
+                let dur = ((ts as u128) * (self.duration_ticks as u128))
+                    / ((self.mdhd_timescale as u128) * (self.sample_count as u128));
+                if dur > 0 && dur <= u32::MAX as u128 {
+                    return dur as u32;
+                }
+            }
+            if self.first_stts_delta > 0 && self.mdhd_timescale > 0 {
+                let scaled = rescale_ticks(
+                    self.first_stts_delta as i64,
+                    1,
+                    self.mdhd_timescale as u64,
+                    1,
+                    ts as u64,
+                );
+                if scaled > 0 && scaled <= u32::MAX as i64 {
+                    return scaled as u32;
                 }
             }
             0
         } else {
-            if let Some(first_dur) = (!self.samples.is_empty()).then(|| self.sample_duration_mdhd(0))
-            {
-                if first_dur > 0 && self.mdhd_timescale > 0 {
-                    let scaled = rescale_ticks(
-                        first_dur as i64,
-                        1,
-                        self.mdhd_timescale as u64,
-                        1,
-                        ts as u64,
-                    );
-                    if scaled > 0 && scaled <= u32::MAX as i64 {
-                        return scaled as u32;
-                    }
+            let first_dur = self
+                .sample_table
+                .get()
+                .and_then(|r| r.as_ref().ok())
+                .and_then(|tbl| (!tbl.samples.is_empty()).then(|| tbl.sample_duration_mdhd(0)))
+                .unwrap_or(self.first_stts_delta);
+            if first_dur > 0 && self.mdhd_timescale > 0 {
+                let scaled = rescale_ticks(
+                    first_dur as i64,
+                    1,
+                    self.mdhd_timescale as u64,
+                    1,
+                    ts as u64,
+                );
+                if scaled > 0 && scaled <= u32::MAX as i64 {
+                    return scaled as u32;
                 }
             }
             match self.cmaf_codec {
@@ -222,6 +319,7 @@ impl Mp4Track {
             return Err(format!("codec '{}' is not CMAF-muxable", self.codec_name));
         };
         let timescale = self.canonical_timescale();
+        let media_time_offset = self.media_time_offset_canonical();
         if codec.is_video() {
             let mut tc = TrackConfig::video(codec, self.width, self.height, timescale);
             tc.track_id = if track_id == 0 { 1 } else { track_id };
@@ -236,6 +334,7 @@ impl Mp4Track {
             tc.dv_config = self.dv_config.clone();
             tc.codec_config = self.codec_config.clone();
             tc.default_sample_duration = self.default_sample_duration_canonical();
+            tc.media_time_offset = media_time_offset;
             Ok(tc)
         } else {
             let sr = if self.sample_rate > 0 {
@@ -253,15 +352,21 @@ impl Mp4Track {
             tc.avg_bitrate = self.avg_bitrate;
             tc.max_bitrate = self.max_bitrate;
             tc.default_sample_duration = self.default_sample_duration_canonical();
+            tc.media_time_offset = media_time_offset;
             tc.codec_config = self.codec_config.clone();
             Ok(tc)
         }
     }
 
     fn estimated_heap_bytes(&self) -> usize {
+        let expanded_bytes = self
+            .sample_table
+            .get()
+            .and_then(|r| r.as_ref().ok())
+            .map_or(0, Mp4SampleTable::estimated_heap_bytes);
         std::mem::size_of::<Self>()
-            + self.samples.len() * std::mem::size_of::<Mp4Sample>()
-            + self.keyframe_indices.len() * std::mem::size_of::<u32>()
+            + self.raw_stbl.len()
+            + expanded_bytes
             + self.codec_config.len()
             + self.raw_audio_config.len()
             + self.dv_config.as_ref().map_or(0, |v| v.len())
@@ -504,10 +609,13 @@ impl ParsedMp4 {
         let mut total_video_samples = 0i32;
 
         if let Some(vt) = chosen_video {
-            if vt.samples.is_empty() || vt.mdhd_timescale == 0 {
+            let Ok(tbl) = vt.sample_table() else {
+                return None;
+            };
+            if tbl.samples.is_empty() || vt.mdhd_timescale == 0 {
                 return None;
             }
-            total_video_samples = vt.samples.len().min(i32::MAX as usize) as i32;
+            total_video_samples = tbl.samples.len().min(i32::MAX as usize) as i32;
             let target_ts = vt.canonical_timescale() as u64;
             let mdhd_ts = vt.mdhd_timescale as u64;
 
@@ -515,7 +623,7 @@ impl ParsedMp4 {
             let ts_shift = vt.ts_shift_mdhd();
 
             let push_kf = |idx: usize, kfs: &mut Vec<IndexKeyframe>| {
-                let s = &vt.samples[idx];
+                let s = &tbl.samples[idx];
                 let norm_ts = s.dts.saturating_add(ts_shift);
                 let time_ms = rescale_ticks(norm_ts, 1, mdhd_ts, 1, 1000).max(0);
                 let scaled_ts = rescale_ticks(norm_ts, 1, mdhd_ts, 1, target_ts);
@@ -528,16 +636,16 @@ impl ParsedMp4 {
                 });
             };
 
-            if vt.all_keyframes {
-                keyframes.reserve(vt.samples.len());
-                for idx in 0..vt.samples.len() {
+            if tbl.all_keyframes {
+                keyframes.reserve(tbl.samples.len());
+                for idx in 0..tbl.samples.len() {
                     push_kf(idx, &mut keyframes);
                 }
             } else {
-                keyframes.reserve(vt.keyframe_indices.len());
-                for &kf_idx in &vt.keyframe_indices {
+                keyframes.reserve(tbl.keyframe_indices.len());
+                for &kf_idx in &tbl.keyframe_indices {
                     let idx = kf_idx as usize;
-                    if idx < vt.samples.len() {
+                    if idx < tbl.samples.len() {
                         push_kf(idx, &mut keyframes);
                     }
                 }
@@ -596,7 +704,11 @@ impl ParsedMp4 {
             Ok(b) => b,
             Err(_) => {
                 // Lazy codec config extraction from sample 0 via pread.
-                let first_pkt = if let Some(s0) = track.samples.first() {
+                let first_pkt = if let Some(s0) = track
+                    .sample_table()
+                    .ok()
+                    .and_then(|tbl| tbl.samples.first())
+                {
                     if s0.size > 0 && (s0.size as usize) <= MAX_GBRA_PACKET_BYTES {
                         read_range_at(file, s0.offset, s0.size as usize).ok()
                     } else {
@@ -634,7 +746,8 @@ impl ParsedMp4 {
         let Some(track) = self.find_track(spec.stream_index, Mp4TrackKind::Video) else {
             return Err(FastRemuxError::Fallback);
         };
-        if track.mdhd_timescale == 0 || track.samples.is_empty() {
+        let tbl = track.sample_table().map_err(|_| FastRemuxError::Fallback)?;
+        if track.mdhd_timescale == 0 || tbl.samples.is_empty() {
             return Err(FastRemuxError::Fallback);
         }
         let cfg = track
@@ -650,8 +763,15 @@ impl ParsedMp4 {
         let mut writer = StandaloneSegmentWriter::new(cfg, spec.sequence_number, include_styp)
             .map_err(|e| FastRemuxError::Job(JobResult::error("invalid_request", false, e)))?;
 
-        let (range_start, range_end, next_dts) =
-            find_mp4_segment_range(track, is_video, spec.start_ms, spec.end_ms, spec.is_last_segment, target_ts);
+        let (range_start, range_end, next_dts) = find_mp4_segment_range(
+            track,
+            tbl,
+            is_video,
+            spec.start_ms,
+            spec.end_ms,
+            spec.is_last_segment,
+            target_ts,
+        );
 
         if range_start >= range_end {
             return Err(FastRemuxError::Job(JobResult::error(
@@ -661,16 +781,15 @@ impl ParsedMp4 {
             )));
         }
 
-        let extents: Vec<(u64, u32)> = track.samples[range_start..range_end]
+        let extents: Vec<(u64, u32)> = tbl.samples[range_start..range_end]
             .iter()
             .map(|s| (s.offset, s.size))
             .collect();
         let mut scratch = Vec::new();
-        let mut kf_cursor = if track.all_keyframes {
+        let mut kf_cursor = if tbl.all_keyframes {
             0usize
         } else {
-            track
-                .keyframe_indices
+            tbl.keyframe_indices
                 .partition_point(|&k| (k as usize) < range_start)
         };
 
@@ -688,22 +807,22 @@ impl ParsedMp4 {
                 return Ok(());
             }
             let abs_idx = range_start + rel_idx;
-            let s = &track.samples[abs_idx];
-            let is_key = if track.all_keyframes {
+            let s = &tbl.samples[abs_idx];
+            let is_key = if tbl.all_keyframes {
                 true
             } else {
-                while kf_cursor < track.keyframe_indices.len()
-                    && (track.keyframe_indices[kf_cursor] as usize) < abs_idx
+                while kf_cursor < tbl.keyframe_indices.len()
+                    && (tbl.keyframe_indices[kf_cursor] as usize) < abs_idx
                 {
                     kf_cursor += 1;
                 }
-                kf_cursor < track.keyframe_indices.len()
-                    && (track.keyframe_indices[kf_cursor] as usize) == abs_idx
+                kf_cursor < tbl.keyframe_indices.len()
+                    && (tbl.keyframe_indices[kf_cursor] as usize) == abs_idx
             };
 
             let raw_dts = s.dts.saturating_add(ts_shift);
             let raw_pts = raw_dts.saturating_add(s.pts_offset as i64);
-            let raw_dur = track.sample_duration_mdhd(abs_idx) as i64;
+            let raw_dur = tbl.sample_duration_mdhd(abs_idx) as i64;
             let scaled_dts = rescale_ticks(raw_dts, 1, mdhd_ts, 1, target_ts);
             let scaled_pts = rescale_ticks(raw_pts, 1, mdhd_ts, 1, target_ts);
             let scaled_dur = if raw_dur > 0 {
@@ -765,7 +884,8 @@ impl ParsedMp4 {
         let Some(track) = self.find_track(spec.stream_index, Mp4TrackKind::Audio) else {
             return Err(FastRemuxError::Fallback);
         };
-        if track.mdhd_timescale == 0 || track.samples.is_empty() {
+        let tbl = track.sample_table().map_err(|_| FastRemuxError::Fallback)?;
+        if track.mdhd_timescale == 0 || tbl.samples.is_empty() {
             return Err(FastRemuxError::Fallback);
         }
         let gbra_cid = track.raw_audio_codec_id;
@@ -794,27 +914,38 @@ impl ParsedMp4 {
 
         let mdhd_ts = track.mdhd_timescale as u64;
         let target_ts = timescale as u64;
-        let (range_start, range_end, next_dts) = find_mp4_segment_range(
+        let (range_start, range_end, has_next_dts) = find_mp4_segment_range(
             track,
+            tbl,
             false,
             spec.start_ms,
             spec.end_ms,
             spec.is_last_segment,
             target_ts,
         );
+        // Keep next_dts on the same unshifted presentation timeline as scaled_dts below
+        // so the last packet's delta doesn't pick up track.ts_shift_mdhd().
+        let next_dts = has_next_dts.and_then(|_| {
+            tbl.samples
+                .get(range_end)
+                .map(|s| rescale_ticks(s.dts, 1, mdhd_ts, 1, target_ts))
+        });
 
         let default_dur = {
             let d = track.default_sample_duration_canonical();
             if d > 0 { d } else { 1536 }
         };
 
-        let ts_shift = track.ts_shift_mdhd();
-        // Collect non-empty samples and validate caps before reading payload bytes.
-        let mut selected: Vec<(usize, i64, u32)> = Vec::with_capacity(range_end.saturating_sub(range_start));
+        // GBRA v1 carries presentation-aligned timestamps directly (no moov/elst box),
+        // matching FFmpeg av_read_frame on edit-listed audio tracks; negative priming
+        // timestamps on segment 0 are clamped to 0 in GbraV1Builder::finish_into.
+        // Pre-validate caps and collect extents so any error returns before reading payloads.
+        let mut selected: Vec<(usize, i64, u32)> =
+            Vec::with_capacity(range_end.saturating_sub(range_start));
         let mut total_payload_bytes: usize = 0;
 
         for idx in range_start..range_end {
-            let s = &track.samples[idx];
+            let s = &tbl.samples[idx];
             if s.size == 0 {
                 continue;
             }
@@ -832,21 +963,13 @@ impl ParsedMp4 {
                     "GBRA packet exceeds 4 MiB cap",
                 )));
             }
-            let scaled_dts = rescale_ticks(s.dts.saturating_add(ts_shift), 1, mdhd_ts, 1, target_ts);
-            let raw_dur = track.sample_duration_mdhd(idx) as i64;
+            let scaled_dts = rescale_ticks(s.dts, 1, mdhd_ts, 1, target_ts);
+            let raw_dur = tbl.sample_duration_mdhd(idx) as i64;
             let scaled_dur = if raw_dur > 0 {
                 rescale_ticks(raw_dur, 1, mdhd_ts, 1, target_ts).clamp(0, u32::MAX as i64) as u32
             } else {
                 0
             };
-            if let Some(prev) = selected.last_mut() {
-                let delta = scaled_dts.saturating_sub(prev.1);
-                if delta > 0 && delta <= u32::MAX as i64 {
-                    prev.2 = delta as u32;
-                } else if prev.2 == 0 {
-                    prev.2 = default_dur;
-                }
-            }
             total_payload_bytes = total_payload_bytes
                 .checked_add(8)
                 .and_then(|v| v.checked_add(s.size as usize))
@@ -862,45 +985,24 @@ impl ParsedMp4 {
             )));
         }
 
-        if let Some(last) = selected.last_mut() {
-            if let Some(nd) = next_dts {
-                let delta = nd.saturating_sub(last.1);
-                if delta > 0 && delta <= u32::MAX as i64 {
-                    last.2 = delta as u32;
-                }
-            }
-            if last.2 == 0 {
-                last.2 = default_dur;
-            }
-        }
-
-        let base_dts = selected[0].1.max(0) as u64;
-        let total_len = GBRA_HEADER_SIZE
-            .checked_add(codec_config.len())
-            .and_then(|v| v.checked_add(total_payload_bytes))
-            .ok_or(FastRemuxError::Fallback)?;
-
-        let mut gbra_buf = Vec::with_capacity(total_len);
-        let hdr = encode_gbra_v1_header(
+        let mut builder = GbraV1Builder::new(
             gbra_cid,
             channels,
             sample_rate,
             timescale,
-            base_dts,
-            selected.len() as u32,
-            codec_config.len() as u32,
-        );
-        gbra_buf.extend_from_slice(&hdr);
-        if !codec_config.is_empty() {
-            gbra_buf.extend_from_slice(codec_config);
-        }
+            default_dur,
+            codec_config,
+            total_payload_bytes,
+        )
+        .map_err(|_| FastRemuxError::Fallback)?;
 
         let extents: Vec<(u64, u32)> = selected
             .iter()
-            .map(|&(idx, _, _)| (track.samples[idx].offset, track.samples[idx].size))
+            .map(|&(idx, _, _)| (tbl.samples[idx].offset, tbl.samples[idx].size))
             .collect();
         let mut scratch = Vec::new();
         let mut cancel_hit = false;
+        let mut push_err: Option<GbraPushError> = None;
         let read_res = read_coalesced_extents(file, &extents, &mut scratch, |rel_idx, data| {
             if (rel_idx & 63) == 0 && cancel.is_canceled_or_shutdown() {
                 cancel_hit = true;
@@ -909,30 +1011,48 @@ impl ParsedMp4 {
                     "canceled",
                 ));
             }
-            let dur = selected[rel_idx].2;
-            gbra_buf.extend_from_slice(&dur.to_be_bytes());
-            gbra_buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            gbra_buf.extend_from_slice(data);
+            let (_, dts, raw_dur) = selected[rel_idx];
+            if let Err(e) = builder.push_packet(dts, raw_dur, data) {
+                push_err = Some(e);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "gbra limit exceeded",
+                ));
+            }
             Ok(())
         });
 
         if cancel_hit || cancel.is_canceled_or_shutdown() {
             return Err(FastRemuxError::Canceled);
         }
+        if let Some(e) = push_err {
+            return Err(match e {
+                GbraPushError::TooManySamples => FastRemuxError::Job(JobResult::error(
+                    "too_many_samples",
+                    true,
+                    "GBRA segment exceeds sample limit",
+                )),
+                GbraPushError::PacketTooLarge => FastRemuxError::Job(JobResult::error(
+                    "packet_too_large",
+                    true,
+                    "GBRA packet exceeds 4 MiB cap",
+                )),
+                GbraPushError::SizeOverflow => FastRemuxError::Fallback,
+            });
+        }
         if let Err(e) = read_res {
             return Err(FastRemuxError::Write(e));
         }
 
-        // Single coalesced write syscall into ArenaFile / JobOutput!
-        sink.write_all(&gbra_buf)
-            .and_then(|()| sink.flush())
+        let stats = builder
+            .finish_into(sink, next_dts, None)
             .map_err(FastRemuxError::Write)?;
 
         Ok(RemuxRawAudioResult {
-            bytes_written: gbra_buf.len() as u64,
+            bytes_written: stats.bytes_written,
             arena_offset,
-            packet_count: selected.len() as u32,
-            base_decode_time: base_dts,
+            packet_count: stats.packet_count,
+            base_decode_time: stats.base_decode_time,
             timescale,
             codec_id: gbra_cid,
         })
@@ -943,6 +1063,7 @@ impl ParsedMp4 {
 /// `remux.rs`'s segment boundary rules verbatim.
 fn find_mp4_segment_range(
     track: &Mp4Track,
+    tbl: &Mp4SampleTable,
     is_video: bool,
     start_ms: i64,
     end_ms: i64,
@@ -953,8 +1074,9 @@ fn find_mp4_segment_range(
     let ts_shift = track.ts_shift_mdhd();
     let has_end = end_ms > start_ms && !is_last_segment;
     let norm_dts = |s: &Mp4Sample| -> i64 { s.dts.saturating_add(ts_shift) };
+    // Movie-timeline PTS (after elst) aligns audio windows with video presentation time.
     let sample_pts_ms = |s: &Mp4Sample| -> i64 {
-        let pts = norm_dts(s).saturating_add(s.pts_offset as i64);
+        let pts = s.dts.saturating_add(s.pts_offset as i64);
         rescale_ticks(pts, 1, mdhd_ts, 1, 1000)
     };
     let sample_dts_ms = |s: &Mp4Sample| -> i64 { rescale_ticks(norm_dts(s), 1, mdhd_ts, 1, 1000) };
@@ -962,12 +1084,12 @@ fn find_mp4_segment_range(
     if is_video {
         // Locate the first keyframe matching build_index's shifted DTS timeline
         // (`start_ms == 0 || dts_ms >= start_ms - 50`).
-        let start_idx = if track.all_keyframes {
+        let start_idx = if tbl.all_keyframes {
             let target_dts = rescale_ticks((start_ms - 500).max(0), 1, 1000, 1, mdhd_ts);
-            let mut pos = track.samples.partition_point(|s| norm_dts(s) < target_dts);
+            let mut pos = tbl.samples.partition_point(|s| norm_dts(s) < target_dts);
             pos = pos.saturating_sub(16);
-            while pos < track.samples.len() {
-                if start_ms <= 0 || sample_dts_ms(&track.samples[pos]) >= start_ms - 50 {
+            while pos < tbl.samples.len() {
+                if start_ms <= 0 || sample_dts_ms(&tbl.samples[pos]) >= start_ms - 50 {
                     break;
                 }
                 pos += 1;
@@ -975,16 +1097,16 @@ fn find_mp4_segment_range(
             pos
         } else {
             let target_dts = rescale_ticks((start_ms - 500).max(0), 1, 1000, 1, mdhd_ts);
-            let mut kf_pos = track.keyframe_indices.partition_point(|&k| {
+            let mut kf_pos = tbl.keyframe_indices.partition_point(|&k| {
                 let idx = k as usize;
-                idx < track.samples.len() && norm_dts(&track.samples[idx]) < target_dts
+                idx < tbl.samples.len() && norm_dts(&tbl.samples[idx]) < target_dts
             });
             kf_pos = kf_pos.saturating_sub(4);
-            let mut found = track.samples.len();
-            while kf_pos < track.keyframe_indices.len() {
-                let idx = track.keyframe_indices[kf_pos] as usize;
-                if idx < track.samples.len()
-                    && (start_ms <= 0 || sample_dts_ms(&track.samples[idx]) >= start_ms - 50)
+            let mut found = tbl.samples.len();
+            while kf_pos < tbl.keyframe_indices.len() {
+                let idx = tbl.keyframe_indices[kf_pos] as usize;
+                if idx < tbl.samples.len()
+                    && (start_ms <= 0 || sample_dts_ms(&tbl.samples[idx]) >= start_ms - 50)
                 {
                     found = idx;
                     break;
@@ -994,38 +1116,37 @@ fn find_mp4_segment_range(
             found
         };
 
-        if start_idx >= track.samples.len() {
-            return (track.samples.len(), track.samples.len(), None);
+        if start_idx >= tbl.samples.len() {
+            return (tbl.samples.len(), tbl.samples.len(), None);
         }
 
         if !has_end {
-            return (start_idx, track.samples.len(), None);
+            return (start_idx, tbl.samples.len(), None);
         }
 
         // Scan forward from start_idx + 1 for next keyframe at/past end_ms - 5
         // or DTS past end_ms + 2000.
-        let mut kf_cursor = if track.all_keyframes {
+        let mut kf_cursor = if tbl.all_keyframes {
             0usize
         } else {
-            track
-                .keyframe_indices
+            tbl.keyframe_indices
                 .partition_point(|&k| (k as usize) <= start_idx)
         };
-        let mut end_idx = track.samples.len();
+        let mut end_idx = tbl.samples.len();
         let mut next_dts = None;
-        for i in (start_idx + 1)..track.samples.len() {
-            let is_key = if track.all_keyframes {
+        for i in (start_idx + 1)..tbl.samples.len() {
+            let is_key = if tbl.all_keyframes {
                 true
             } else {
-                while kf_cursor < track.keyframe_indices.len()
-                    && (track.keyframe_indices[kf_cursor] as usize) < i
+                while kf_cursor < tbl.keyframe_indices.len()
+                    && (tbl.keyframe_indices[kf_cursor] as usize) < i
                 {
                     kf_cursor += 1;
                 }
-                kf_cursor < track.keyframe_indices.len()
-                    && (track.keyframe_indices[kf_cursor] as usize) == i
+                kf_cursor < tbl.keyframe_indices.len()
+                    && (tbl.keyframe_indices[kf_cursor] as usize) == i
             };
-            let s = &track.samples[i];
+            let s = &tbl.samples[i];
             if (is_key && sample_dts_ms(s) >= end_ms - 5) || sample_dts_ms(s) >= end_ms + 2_000 {
                 end_idx = i;
                 next_dts = Some(rescale_ticks(norm_dts(s), 1, mdhd_ts, 1, target_ts));
@@ -1034,26 +1155,26 @@ fn find_mp4_segment_range(
         }
         (start_idx, end_idx, next_dts)
     } else {
-        // Audio: match [start_ms - 2, end_ms - 2).
+        // Audio: match [start_ms - 2, end_ms - 2) on movie presentation time.
         let target_dts = rescale_ticks((start_ms - 500).max(0), 1, 1000, 1, mdhd_ts);
-        let mut start_idx = track.samples.partition_point(|s| norm_dts(s) < target_dts);
+        let mut start_idx = tbl.samples.partition_point(|s| norm_dts(s) < target_dts);
         start_idx = start_idx.saturating_sub(8);
-        while start_idx < track.samples.len() {
-            if start_ms <= 0 || sample_pts_ms(&track.samples[start_idx]) >= start_ms - 2 {
+        while start_idx < tbl.samples.len() {
+            if start_ms <= 0 || sample_pts_ms(&tbl.samples[start_idx]) >= start_ms - 2 {
                 break;
             }
             start_idx += 1;
         }
-        if start_idx >= track.samples.len() {
-            return (track.samples.len(), track.samples.len(), None);
+        if start_idx >= tbl.samples.len() {
+            return (tbl.samples.len(), tbl.samples.len(), None);
         }
         if !has_end {
-            return (start_idx, track.samples.len(), None);
+            return (start_idx, tbl.samples.len(), None);
         }
-        let mut end_idx = track.samples.len();
+        let mut end_idx = tbl.samples.len();
         let mut next_dts = None;
-        for i in start_idx..track.samples.len() {
-            let s = &track.samples[i];
+        for i in start_idx..tbl.samples.len() {
+            let s = &tbl.samples[i];
             if sample_pts_ms(s) >= end_ms - 2 {
                 end_idx = i;
                 next_dts = Some(rescale_ticks(norm_dts(s), 1, mdhd_ts, 1, target_ts));
@@ -1452,10 +1573,12 @@ fn parse_trak(
         max_bitrate: 0,
         codec_config: Vec::new(),
         raw_audio_config: Vec::new(),
-        samples: Vec::new(),
-        last_sample_duration: 0,
-        keyframe_indices: Vec::new(),
-        all_keyframes: true,
+        edit_offset: 0,
+        file_size,
+        sample_count: 0,
+        first_stts_delta: 0,
+        raw_stbl: Vec::new(),
+        sample_table: OnceLock::new(),
     };
 
     // Non-media helper tracks (tmcd, hint, meta) only need their stream_index slot preserved.
@@ -1464,6 +1587,7 @@ fn parse_trak(
     }
 
     let edit_offset = resolve_elst_offset(&elst_entries, movie_timescale, mdhd_timescale)?;
+    track.edit_offset = edit_offset;
 
     let Some(minf) = minf_body else {
         return Err(Mp4Error::Invalid("mdia missing minf"));
@@ -1481,8 +1605,6 @@ fn parse_trak(
 
     let mut stsd_body: Option<&[u8]> = None;
     let mut stts_body: Option<&[u8]> = None;
-    let mut ctts_body: Option<&[u8]> = None;
-    let mut stss_body: Option<&[u8]> = None;
     let mut stsc_body: Option<&[u8]> = None;
     let mut stsz_body: Option<&[u8]> = None;
     let mut stz2_body: Option<&[u8]> = None;
@@ -1493,8 +1615,6 @@ fn parse_trak(
         match &c.fourcc {
             b"stsd" => stsd_body = Some(c.body),
             b"stts" => stts_body = Some(c.body),
-            b"ctts" => ctts_body = Some(c.body),
-            b"stss" => stss_body = Some(c.body),
             b"stsc" => stsc_body = Some(c.body),
             b"stsz" => stsz_body = Some(c.body),
             b"stz2" => stz2_body = Some(c.body),
@@ -1537,19 +1657,20 @@ fn parse_trak(
         return Ok(track);
     }
 
-    expand_sample_tables(
-        &mut track,
+    // Validate required sample-table headers in O(1) and retain raw `stbl` bytes
+    // so `Vec<Mp4Sample>` is expanded lazily via `OnceLock` on first track access.
+    let (sample_count, first_stts_delta) = validate_stbl_headers(
         stts_body,
-        ctts_body,
-        stss_body,
         stsc_body,
         stsz_body,
         stz2_body,
         stco_body,
         co64_body,
-        edit_offset,
         file_size,
     )?;
+    track.sample_count = sample_count;
+    track.first_stts_delta = first_stts_delta;
+    track.raw_stbl = stbl.to_vec();
 
     Ok(track)
 }
@@ -1812,7 +1933,17 @@ fn parse_audio_sample_entry(entry: &ChildBox<'_>, track: &mut Mp4Track) -> Resul
         _ => return Err(Mp4Error::Unsupported("unsupported audio sample entry version")),
     };
 
-    if track.sample_rate == 0 && track.mdhd_timescale > 0 {
+    // ISO-BMFF v0/v1 AudioSampleEntry stores samplerate as 16.16 fixed-point,
+    // which truncates >65535 Hz rates (e.g. 96 kHz -> 30464). Recover the full
+    // 32-bit rate from `mdhd.timescale` whenever truncated or unset.
+    if (version == 0 || version == 1)
+        && track.mdhd_timescale > u16::MAX as u32
+        && (track.sample_rate == 0
+            || track.sample_rate == (track.mdhd_timescale & 0xFFFF)
+            || track.sample_rate == u16::MAX as u32)
+    {
+        track.sample_rate = track.mdhd_timescale;
+    } else if track.sample_rate == 0 && track.mdhd_timescale > 0 {
         track.sample_rate = track.mdhd_timescale;
     }
 
@@ -1958,6 +2089,15 @@ fn parse_audio_sample_entry(entry: &ChildBox<'_>, track: &mut Mp4Track) -> Resul
             track.codec_name = "dts".to_string();
             track.raw_codec_id = "dts".to_string();
             track.raw_audio_codec_id = GBRA_CODEC_DTS;
+            if let Some(ddts) = child_boxes.iter().find(|c| &c.fourcc == b"ddts") {
+                if let Some(sr) = read_u32_be(ddts.body, 0) {
+                    if sr > 0 && sr <= 384_000 {
+                        track.sample_rate = sr;
+                    }
+                }
+            } else if track.mdhd_timescale > u16::MAX as u32 && track.mdhd_timescale <= 384_000 {
+                track.sample_rate = track.mdhd_timescale;
+            }
         }
         b"mlp " => {
             track.codec_name = "mlp".to_string();
@@ -2104,6 +2244,19 @@ fn parse_dac3(dac3: &[u8]) -> Option<(u32, u16)> {
     Some((sr, ac3_channels_from_acmod(acmod, lfeon)))
 }
 
+/// Counts additional channels carried by E-AC-3 dependent substreams from the
+/// 9-bit `chan_loc` mask in `dec3` (ETSI TS 102 366 Table F.6.1):
+///   bit 8 (0x100) Lc/Rc pair (2), bit 7 (0x080) Lrs/Rrs pair (2),
+///   bit 6 (0x040) Cs (1),         bit 5 (0x020) Ts (1),
+///   bit 4 (0x010) Lsd/Rsd pair (2), bit 3 (0x008) Lw/Rw pair (2),
+///   bit 2 (0x004) Lvh/Rvh pair (2), bit 1 (0x002) Cvh (1),
+///   bit 0 (0x001) LFE2 (1).
+fn eac3_chan_loc_channels(chan_loc: u16) -> u16 {
+    const PAIR_MASK: u16 = 0x100 | 0x080 | 0x010 | 0x008 | 0x004;
+    const MONO_MASK: u16 = 0x040 | 0x020 | 0x002 | 0x001;
+    ((chan_loc & PAIR_MASK).count_ones() * 2 + (chan_loc & MONO_MASK).count_ones()) as u16
+}
+
 fn parse_dec3(dec3: &[u8]) -> Option<(u32, u16)> {
     if dec3.len() < 5 {
         return None;
@@ -2112,13 +2265,19 @@ fn parse_dec3(dec3: &[u8]) -> Option<(u32, u16)> {
     let fscod = ((sub >> 22) & 0x03) as u8;
     let acmod = ((sub >> 9) & 0x07) as u8;
     let lfeon = ((sub >> 8) & 0x01) as u8;
+    let num_dep_sub = ((sub >> 1) & 0x0F) as u8;
     let sr = match fscod {
         0 => 48_000,
         1 => 44_100,
         2 => 32_000,
         _ => return None,
     };
-    Some((sr, ac3_channels_from_acmod(acmod, lfeon)))
+    let mut channels = ac3_channels_from_acmod(acmod, lfeon);
+    if num_dep_sub > 0 && dec3.len() >= 6 {
+        let chan_loc = (((sub & 0x01) as u16) << 8) | (dec3[5] as u16);
+        channels = channels.saturating_add(eac3_chan_loc_channels(chan_loc));
+    }
+    Some((sr, channels))
 }
 
 fn extract_flac_streaminfo_from_dfla(dfla: &[u8]) -> Option<(Vec<u8>, u32, u16, u16)> {
@@ -2173,9 +2332,174 @@ fn dops_to_opus_head(dops: &[u8]) -> Option<(Vec<u8>, u16)> {
     Some((head, channels as u16))
 }
 
+/// Validates `stbl` child headers in O(1) during `ParsedMp4::parse` without
+/// allocating `Vec<Mp4Sample>`, returning `(sample_count, first_stts_delta)`.
+fn validate_stbl_headers(
+    stts_body: Option<&[u8]>,
+    stsc_body: Option<&[u8]>,
+    stsz_body: Option<&[u8]>,
+    stz2_body: Option<&[u8]>,
+    stco_body: Option<&[u8]>,
+    co64_body: Option<&[u8]>,
+    file_size: u64,
+) -> Result<(u32, u32), Mp4Error> {
+    let max_sample_bytes = goby_mediaframe::MAX_STANDALONE_BOX_BYTES as u32;
+    let count = if let Some(stsz) = stsz_body {
+        if stsz.len() < 12 {
+            return Err(Mp4Error::Invalid("short stsz"));
+        }
+        let uniform = read_u32_be(stsz, 4).unwrap_or(0);
+        let count = read_u32_be(stsz, 8).unwrap_or(0);
+        if (count as usize) > MAX_SAMPLES_PER_TRACK {
+            return Err(Mp4Error::Unsupported("sample count exceeds limit"));
+        }
+        if uniform > max_sample_bytes {
+            return Err(Mp4Error::Unsupported("sample size exceeds limit"));
+        }
+        if uniform > 0 {
+            if (uniform as u64).saturating_mul(count as u64) > file_size {
+                return Err(Mp4Error::Invalid("stsz uniform sample bytes exceed file size"));
+            }
+        } else if stsz.len() < 12 + (count as usize).saturating_mul(4) {
+            return Err(Mp4Error::Invalid("truncated stsz table"));
+        }
+        count
+    } else if let Some(stz2) = stz2_body {
+        if stz2.len() < 12 {
+            return Err(Mp4Error::Invalid("short stz2"));
+        }
+        let count = read_u32_be(stz2, 8).unwrap_or(0);
+        if (count as usize) > MAX_SAMPLES_PER_TRACK {
+            return Err(Mp4Error::Unsupported("sample count exceeds limit"));
+        }
+        count
+    } else {
+        return Err(Mp4Error::Invalid("stbl missing stsz/stz2"));
+    };
+
+    if count == 0 {
+        return Ok((0, 0));
+    }
+
+    if let Some(co64) = co64_body {
+        if co64.len() < 8 {
+            return Err(Mp4Error::Invalid("short co64"));
+        }
+    } else if let Some(stco) = stco_body {
+        if stco.len() < 8 {
+            return Err(Mp4Error::Invalid("short stco"));
+        }
+    } else {
+        return Err(Mp4Error::Invalid("stbl missing stco/co64"));
+    }
+
+    let Some(stsc) = stsc_body else {
+        return Err(Mp4Error::Invalid("stbl missing stsc"));
+    };
+    if stsc.len() < 8 || read_u32_be(stsc, 4).unwrap_or(0) == 0 {
+        return Err(Mp4Error::Invalid("invalid stsc"));
+    }
+
+    let Some(stts) = stts_body else {
+        return Err(Mp4Error::Invalid("stbl missing stts"));
+    };
+    if stts.len() < 8 {
+        return Err(Mp4Error::Invalid("short stts"));
+    }
+    let stts_count = read_u32_be(stts, 4).unwrap_or(0) as usize;
+    if stts.len() < 8 + stts_count.saturating_mul(8) {
+        return Err(Mp4Error::Invalid("truncated stts"));
+    }
+    let mut first_stts_delta = 0u32;
+    for i in 0..stts_count {
+        let cnt = read_u32_be(stts, 8 + i * 8).unwrap_or(0);
+        let delta = read_u32_be(stts, 8 + i * 8 + 4).unwrap_or(0);
+        if cnt > 0 && delta > 0 {
+            first_stts_delta = delta;
+            break;
+        }
+    }
+
+    Ok((count, first_stts_delta))
+}
+
+fn expand_sample_table_from_raw_stbl(
+    raw_stbl: &[u8],
+    edit_offset: i64,
+    file_size: u64,
+) -> Result<Mp4SampleTable, Mp4TableError> {
+    if raw_stbl.is_empty() {
+        return Ok(Mp4SampleTable {
+            samples: Vec::new(),
+            last_sample_duration: 0,
+            keyframe_indices: Vec::new(),
+            all_keyframes: true,
+        });
+    }
+    let children = iter_boxes(raw_stbl).map_err(|e| match e {
+        Mp4Error::Unsupported(s) => Mp4TableError::Unsupported(s),
+        Mp4Error::Invalid(s) => Mp4TableError::Invalid(s),
+        Mp4Error::Io(_) => Mp4TableError::Invalid("unexpected io error in stbl"),
+    })?;
+    let mut stts_body: Option<&[u8]> = None;
+    let mut ctts_body: Option<&[u8]> = None;
+    let mut stss_body: Option<&[u8]> = None;
+    let mut stsc_body: Option<&[u8]> = None;
+    let mut stsz_body: Option<&[u8]> = None;
+    let mut stz2_body: Option<&[u8]> = None;
+    let mut stco_body: Option<&[u8]> = None;
+    let mut co64_body: Option<&[u8]> = None;
+    for c in children {
+        match &c.fourcc {
+            b"stts" => stts_body = Some(c.body),
+            b"ctts" => ctts_body = Some(c.body),
+            b"stss" => stss_body = Some(c.body),
+            b"stsc" => stsc_body = Some(c.body),
+            b"stsz" => stsz_body = Some(c.body),
+            b"stz2" => stz2_body = Some(c.body),
+            b"stco" => stco_body = Some(c.body),
+            b"co64" => co64_body = Some(c.body),
+            _ => {}
+        }
+    }
+    expand_sample_tables(
+        stts_body,
+        ctts_body,
+        stss_body,
+        stsc_body,
+        stsz_body,
+        stz2_body,
+        stco_body,
+        co64_body,
+        edit_offset,
+        file_size,
+    )
+}
+
+enum SampleSizes {
+    Uniform(u32, usize),
+    Table(Vec<u32>),
+}
+
+impl SampleSizes {
+    fn len(&self) -> usize {
+        match self {
+            SampleSizes::Uniform(_, n) => *n,
+            SampleSizes::Table(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> u32 {
+        match self {
+            SampleSizes::Uniform(u, _) => *u,
+            SampleSizes::Table(v) => v[idx],
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand_sample_tables(
-    track: &mut Mp4Track,
     stts_body: Option<&[u8]>,
     ctts_body: Option<&[u8]>,
     stss_body: Option<&[u8]>,
@@ -2186,52 +2510,58 @@ fn expand_sample_tables(
     co64_body: Option<&[u8]>,
     edit_offset: i64,
     file_size: u64,
-) -> Result<(), Mp4Error> {
+) -> Result<Mp4SampleTable, Mp4TableError> {
     // 1. Sample sizes (stsz or stz2)
     let max_sample_bytes = goby_mediaframe::MAX_STANDALONE_BOX_BYTES as u32;
-    let sizes: Vec<u32> = if let Some(stsz) = stsz_body {
+    let sizes: SampleSizes = if let Some(stsz) = stsz_body {
         if stsz.len() < 12 {
-            return Err(Mp4Error::Invalid("short stsz"));
+            return Err(Mp4TableError::Invalid("short stsz"));
         }
         let uniform = read_u32_be(stsz, 4).unwrap_or(0);
         let count = read_u32_be(stsz, 8).unwrap_or(0) as usize;
         if count > MAX_SAMPLES_PER_TRACK {
-            return Err(Mp4Error::Unsupported("sample count exceeds limit"));
+            return Err(Mp4TableError::Unsupported("sample count exceeds limit"));
         }
         if uniform > max_sample_bytes {
-            return Err(Mp4Error::Unsupported("sample size exceeds limit"));
+            return Err(Mp4TableError::Unsupported("sample size exceeds limit"));
         }
         if uniform > 0 {
-            vec![uniform; count]
+            // Guard against 1 KiB -> 560 MiB OOM amplification on crafted uniform `stsz`.
+            if (uniform as u64).saturating_mul(count as u64) > file_size {
+                return Err(Mp4TableError::Invalid(
+                    "stsz uniform sample bytes exceed file size",
+                ));
+            }
+            SampleSizes::Uniform(uniform, count)
         } else {
             if stsz.len() < 12 + count.saturating_mul(4) {
-                return Err(Mp4Error::Invalid("truncated stsz table"));
+                return Err(Mp4TableError::Invalid("truncated stsz table"));
             }
             let mut v = Vec::with_capacity(count);
             for i in 0..count {
                 let sz = read_u32_be(stsz, 12 + i * 4).unwrap();
                 if sz > max_sample_bytes {
-                    return Err(Mp4Error::Unsupported("sample size exceeds limit"));
+                    return Err(Mp4TableError::Unsupported("sample size exceeds limit"));
                 }
                 v.push(sz);
             }
-            v
+            SampleSizes::Table(v)
         }
     } else if let Some(stz2) = stz2_body {
         if stz2.len() < 12 {
-            return Err(Mp4Error::Invalid("short stz2"));
+            return Err(Mp4TableError::Invalid("short stz2"));
         }
         let field_size = stz2[7];
         let count = read_u32_be(stz2, 8).unwrap_or(0) as usize;
         if count > MAX_SAMPLES_PER_TRACK {
-            return Err(Mp4Error::Unsupported("sample count exceeds limit"));
+            return Err(Mp4TableError::Unsupported("sample count exceeds limit"));
         }
         let mut v = Vec::with_capacity(count);
         match field_size {
             4 => {
                 let need = 12 + count.div_ceil(2);
                 if stz2.len() < need {
-                    return Err(Mp4Error::Invalid("truncated stz2 4-bit"));
+                    return Err(Mp4TableError::Invalid("truncated stz2 4-bit"));
                 }
                 for i in 0..count {
                     let b = stz2[12 + i / 2];
@@ -2241,7 +2571,7 @@ fn expand_sample_tables(
             }
             8 => {
                 if stz2.len() < 12 + count {
-                    return Err(Mp4Error::Invalid("truncated stz2 8-bit"));
+                    return Err(Mp4TableError::Invalid("truncated stz2 8-bit"));
                 }
                 for i in 0..count {
                     v.push(stz2[12 + i] as u32);
@@ -2249,32 +2579,37 @@ fn expand_sample_tables(
             }
             16 => {
                 if stz2.len() < 12 + count.saturating_mul(2) {
-                    return Err(Mp4Error::Invalid("truncated stz2 16-bit"));
+                    return Err(Mp4TableError::Invalid("truncated stz2 16-bit"));
                 }
                 for i in 0..count {
                     v.push(read_u16_be(stz2, 12 + i * 2).unwrap() as u32);
                 }
             }
-            _ => return Err(Mp4Error::Invalid("invalid stz2 field_size")),
+            _ => return Err(Mp4TableError::Invalid("invalid stz2 field_size")),
         }
-        v
+        SampleSizes::Table(v)
     } else {
-        return Err(Mp4Error::Invalid("stbl missing stsz/stz2"));
+        return Err(Mp4TableError::Invalid("stbl missing stsz/stz2"));
     };
 
     let sample_count = sizes.len();
     if sample_count == 0 {
-        return Ok(());
+        return Ok(Mp4SampleTable {
+            samples: Vec::new(),
+            last_sample_duration: 0,
+            keyframe_indices: Vec::new(),
+            all_keyframes: true,
+        });
     }
 
     // 2. Chunk offsets (stco or co64)
     let chunk_offsets: Vec<u64> = if let Some(co64) = co64_body {
         if co64.len() < 8 {
-            return Err(Mp4Error::Invalid("short co64"));
+            return Err(Mp4TableError::Invalid("short co64"));
         }
         let count = read_u32_be(co64, 4).unwrap_or(0) as usize;
         if co64.len() < 8 + count.saturating_mul(8) {
-            return Err(Mp4Error::Invalid("truncated co64"));
+            return Err(Mp4TableError::Invalid("truncated co64"));
         }
         let mut v = Vec::with_capacity(count);
         for i in 0..count {
@@ -2283,11 +2618,11 @@ fn expand_sample_tables(
         v
     } else if let Some(stco) = stco_body {
         if stco.len() < 8 {
-            return Err(Mp4Error::Invalid("short stco"));
+            return Err(Mp4TableError::Invalid("short stco"));
         }
         let count = read_u32_be(stco, 4).unwrap_or(0) as usize;
         if stco.len() < 8 + count.saturating_mul(4) {
-            return Err(Mp4Error::Invalid("truncated stco"));
+            return Err(Mp4TableError::Invalid("truncated stco"));
         }
         let mut v = Vec::with_capacity(count);
         for i in 0..count {
@@ -2295,25 +2630,50 @@ fn expand_sample_tables(
         }
         v
     } else {
-        return Err(Mp4Error::Invalid("stbl missing stco/co64"));
+        return Err(Mp4TableError::Invalid("stbl missing stco/co64"));
     };
 
     // 3. Sample-to-chunk (stsc)
     let Some(stsc) = stsc_body else {
-        return Err(Mp4Error::Invalid("stbl missing stsc"));
+        return Err(Mp4TableError::Invalid("stbl missing stsc"));
     };
     if stsc.len() < 8 {
-        return Err(Mp4Error::Invalid("short stsc"));
+        return Err(Mp4TableError::Invalid("short stsc"));
     }
     let stsc_count = read_u32_be(stsc, 4).unwrap_or(0) as usize;
     if stsc_count == 0 || stsc.len() < 8 + stsc_count.saturating_mul(12) {
-        return Err(Mp4Error::Invalid("invalid stsc"));
+        return Err(Mp4TableError::Invalid("invalid stsc"));
     }
     let mut stsc_entries: Vec<(u32, u32)> = Vec::with_capacity(stsc_count);
     for i in 0..stsc_count {
         let first_chunk = read_u32_be(stsc, 8 + i * 12).unwrap();
         let spc = read_u32_be(stsc, 8 + i * 12 + 4).unwrap();
         stsc_entries.push((first_chunk, spc));
+    }
+
+    // Verify stsc/stco cover all `sample_count` samples BEFORE allocating `Vec<Mp4Sample>`.
+    let total_chunks = chunk_offsets.len() as u64;
+    if total_chunks == 0 {
+        return Err(Mp4TableError::Invalid("stsc/stco did not cover all samples"));
+    }
+    let mut covered_samples = 0u64;
+    for i in 0..stsc_entries.len() {
+        let run_start = stsc_entries[i].0.max(1) as u64;
+        if run_start > total_chunks {
+            break;
+        }
+        let next_start = if i + 1 < stsc_entries.len() {
+            (stsc_entries[i + 1].0 as u64).min(total_chunks + 1)
+        } else {
+            total_chunks + 1
+        };
+        if next_start > run_start {
+            covered_samples = covered_samples
+                .saturating_add((next_start - run_start).saturating_mul(stsc_entries[i].1 as u64));
+        }
+    }
+    if covered_samples < sample_count as u64 {
+        return Err(Mp4TableError::Invalid("stsc/stco did not cover all samples"));
     }
 
     let mut samples = Vec::with_capacity(sample_count);
@@ -2331,12 +2691,12 @@ fn expand_sample_tables(
             if sample_idx >= sample_count {
                 break;
             }
-            let sz = sizes[sample_idx];
+            let sz = sizes.get(sample_idx);
             let end = off
                 .checked_add(sz as u64)
-                .ok_or(Mp4Error::Invalid("sample offset overflow"))?;
+                .ok_or(Mp4TableError::Invalid("sample offset overflow"))?;
             if end > file_size {
-                return Err(Mp4Error::Invalid("sample extends past EOF"));
+                return Err(Mp4TableError::Invalid("sample extends past EOF"));
             }
             samples.push(Mp4Sample {
                 dts: 0,
@@ -2352,19 +2712,19 @@ fn expand_sample_tables(
         }
     }
     if samples.len() != sample_count {
-        return Err(Mp4Error::Invalid("stsc/stco did not cover all samples"));
+        return Err(Mp4TableError::Invalid("stsc/stco did not cover all samples"));
     }
 
     // 4. Time-to-sample (stts)
     let Some(stts) = stts_body else {
-        return Err(Mp4Error::Invalid("stbl missing stts"));
+        return Err(Mp4TableError::Invalid("stbl missing stts"));
     };
     if stts.len() < 8 {
-        return Err(Mp4Error::Invalid("short stts"));
+        return Err(Mp4TableError::Invalid("short stts"));
     }
     let stts_count = read_u32_be(stts, 4).unwrap_or(0) as usize;
     if stts.len() < 8 + stts_count.saturating_mul(8) {
-        return Err(Mp4Error::Invalid("truncated stts"));
+        return Err(Mp4TableError::Invalid("truncated stts"));
     }
     let mut cur_dts = edit_offset;
     let mut s_idx = 0usize;
@@ -2382,14 +2742,13 @@ fn expand_sample_tables(
             s_idx += 1;
         }
     }
-    track.last_sample_duration = last_dur;
 
     // 5. Composition time-to-sample (ctts, optional)
     if let Some(ctts) = ctts_body {
         if ctts.len() >= 8 {
             let ctts_count = read_u32_be(ctts, 4).unwrap_or(0) as usize;
             if ctts.len() < 8 + ctts_count.saturating_mul(8) {
-                return Err(Mp4Error::Invalid("truncated ctts"));
+                return Err(Mp4TableError::Invalid("truncated ctts"));
             }
             let mut c_idx = 0usize;
             for i in 0..ctts_count {
@@ -2408,13 +2767,13 @@ fn expand_sample_tables(
     }
 
     // 6. Sync samples (stss, optional: absent => all samples are sync samples)
-    if let Some(stss) = stss_body {
+    let (keyframe_indices, all_keyframes) = if let Some(stss) = stss_body {
         if stss.len() < 8 {
-            return Err(Mp4Error::Invalid("short stss"));
+            return Err(Mp4TableError::Invalid("short stss"));
         }
         let stss_count = read_u32_be(stss, 4).unwrap_or(0) as usize;
         if stss.len() < 8 + stss_count.saturating_mul(4) {
-            return Err(Mp4Error::Invalid("truncated stss"));
+            return Err(Mp4TableError::Invalid("truncated stss"));
         }
         let mut kfs = Vec::with_capacity(stss_count);
         for i in 0..stss_count {
@@ -2425,14 +2784,17 @@ fn expand_sample_tables(
         }
         kfs.sort_unstable();
         kfs.dedup();
-        track.keyframe_indices = kfs;
-        track.all_keyframes = false;
+        (kfs, false)
     } else {
-        track.all_keyframes = true;
-    }
+        (Vec::new(), true)
+    };
 
-    track.samples = samples;
-    Ok(())
+    Ok(Mp4SampleTable {
+        samples,
+        last_sample_duration: last_dur,
+        keyframe_indices,
+        all_keyframes,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2440,7 +2802,7 @@ fn expand_sample_tables(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs::OpenOptions;
 
@@ -2493,7 +2855,7 @@ mod tests {
     /// - Track 0: H.264 video (24000 timescale, 8 frames = 2 GOPs of 4 frames @ 1000ms each with B-frame ctts + elst)
     /// - Track 1: AAC-LC stereo 48kHz audio (esds)
     /// - Track 2: AC-3 5.1 48kHz audio (dac3)
-    fn build_synthetic_mp4(include_mvex: bool, encrypt_video: bool) -> Vec<u8> {
+    pub(crate) fn build_synthetic_mp4(include_mvex: bool, encrypt_video: bool) -> Vec<u8> {
         // Place sample payloads in an mdat starting after ftyp (24 bytes).
         let ftyp = mk_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41");
         let mdat_header_off = ftyp.len() as u64;
@@ -2966,12 +3328,7 @@ mod tests {
     }
 
     #[test]
-    fn mp4_rejects_oversized_stsz_sample_entries() {
-        let bytes = build_synthetic_mp4(false, false);
-        let file = write_tmp_file("stsz-cap", &bytes);
-        let mp4 = ParsedMp4::parse(&file, bytes.len() as u64).expect("parse synthetic mp4");
-        let mut track = mp4.tracks[0].clone();
-        track.samples.clear();
+    fn mp4_rejects_oversized_and_oom_amplifying_stsz_sample_entries() {
         let huge = (goby_mediaframe::MAX_STANDALONE_BOX_BYTES as u32) + 1;
         // Uniform stsz > MAX_STANDALONE_BOX_BYTES
         let mut uniform_stsz = vec![0u8; 12];
@@ -2979,7 +3336,6 @@ mod tests {
         uniform_stsz[8..12].copy_from_slice(&1u32.to_be_bytes());
         assert!(matches!(
             expand_sample_tables(
-                &mut track,
                 None,
                 None,
                 None,
@@ -2991,7 +3347,27 @@ mod tests {
                 0,
                 u64::MAX,
             ),
-            Err(Mp4Error::Unsupported(_))
+            Err(Mp4TableError::Unsupported(_))
+        ));
+
+        // 1 KiB file claiming 20_000_000 uniform 1-byte samples must fail before allocating.
+        let mut oom_stsz = vec![0u8; 12];
+        oom_stsz[4..8].copy_from_slice(&1u32.to_be_bytes());
+        oom_stsz[8..12].copy_from_slice(&(MAX_SAMPLES_PER_TRACK as u32).to_be_bytes());
+        assert!(matches!(
+            expand_sample_tables(
+                None,
+                None,
+                None,
+                None,
+                Some(&oom_stsz),
+                None,
+                None,
+                None,
+                0,
+                1024,
+            ),
+            Err(Mp4TableError::Invalid(_))
         ));
 
         // Per-sample stsz entry > MAX_STANDALONE_BOX_BYTES
@@ -3000,7 +3376,6 @@ mod tests {
         table_stsz[12..16].copy_from_slice(&huge.to_be_bytes());
         assert!(matches!(
             expand_sample_tables(
-                &mut track,
                 None,
                 None,
                 None,
@@ -3012,7 +3387,190 @@ mod tests {
                 0,
                 u64::MAX,
             ),
-            Err(Mp4Error::Unsupported(_))
+            Err(Mp4TableError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn mp4_elst_init_segment_aligns_bframe_pts_zero_and_lazy_expands_only_accessed_tracks() {
+        let bytes = build_synthetic_mp4(false, false);
+        let file = write_tmp_file("lazy-elst", &bytes);
+        let mp4 = ParsedMp4::parse(&file, bytes.len() as u64).expect("parse synthetic mp4");
+
+        // 1. Parse must NOT eagerly expand any track's sample table.
+        assert!(!mp4.tracks[0].is_sample_table_expanded());
+        assert!(!mp4.tracks[1].is_sample_table_expanded());
+        assert!(!mp4.tracks[2].is_sample_table_expanded());
+        let before_bytes = mp4.estimated_heap_bytes();
+
+        // 2. remux_init emits compliant edts/elst (media_time=24_000) WITHOUT expanding samples.
+        let (v_init, _) = mp4
+            .remux_init(
+                &file,
+                &RemuxInitSpec {
+                    stream_index: 0,
+                    track_id: 1,
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .expect("video init");
+        assert!(!mp4.tracks[0].is_sample_table_expanded());
+        let moov = find_box(&v_init, b"moov").unwrap();
+        let trak = find_box(&moov[8..], b"trak").unwrap();
+        let edts = find_box(&trak[8..], b"edts").expect("video moov must carry edts");
+        let elst = find_box(&edts[8..], b"elst").expect("edts must carry elst");
+        assert_eq!(elst[8], 0);
+        let seg_dur = u32::from_be_bytes([elst[16], elst[17], elst[18], elst[19]]);
+        let media_time = i32::from_be_bytes([elst[20], elst[21], elst[22], elst[23]]);
+        assert_eq!(seg_dur, 0);
+        assert_eq!(media_time, 24_000);
+
+        // 3. build_index expands ONLY the target video track; audio tracks remain unexpanded.
+        let _idx = mp4
+            .build_index(&BuildIndexSpec {
+                grid_ms: 4_000,
+                ..Default::default()
+            })
+            .expect("build_index");
+        assert!(mp4.tracks[0].is_sample_table_expanded());
+        assert!(!mp4.tracks[1].is_sample_table_expanded());
+        assert!(!mp4.tracks[2].is_sample_table_expanded());
+        assert!(mp4.estimated_heap_bytes() > before_bytes);
+
+        // 4. Verify Segment 0 first sample media_pts - elst.media_time == 0 and DTS <= PTS.
+        let cancel = Arc::new(CancelState::new());
+        let mut seg0 = Vec::new();
+        let seg0_meta = mp4
+            .remux_segment(
+                &file,
+                &RemuxSegmentSpec {
+                    stream_index: 0,
+                    track_id: 1,
+                    start_ms: 0,
+                    end_ms: 4_000,
+                    sequence_number: 1,
+                    ..Default::default()
+                },
+                &mut seg0,
+                0,
+                &cancel,
+            )
+            .ok()
+            .expect("seg 0");
+        let moof = find_box(&seg0, b"moof").unwrap();
+        let traf = find_box(&moof[8..], b"traf").unwrap();
+        let trun = find_box(&traf[8..], b"trun").unwrap();
+        let trun_ver = trun[8];
+        assert_eq!(trun_ver, 0, "all Closed-GOP cts_offsets must be non-negative (DTS <= PTS)");
+        // trun layout: hdr(8)+ver/flags(4)+count(4)+data_off(4)+first_flags(4) = 24, then (dur,size,cto)
+        let first_cto = u32::from_be_bytes([trun[32], trun[33], trun[34], trun[35]]) as i64;
+        let movie_pts0 = (seg0_meta.base_decode_time as i64) + first_cto - (media_time as i64);
+        assert_eq!(movie_pts0, 0, "elst must align PTS[0] == 0 with audio");
+
+        // 5. Audio track 1 still stays unexpanded even after track 2 is remuxed.
+        let mut gbra = Vec::new();
+        let _ = mp4
+            .remux_raw_audio(
+                &file,
+                &RemuxRawAudioSpec {
+                    stream_index: 2,
+                    start_ms: 0,
+                    end_ms: 4_000,
+                    ..Default::default()
+                },
+                &mut gbra,
+                0,
+                &cancel,
+            )
+            .ok()
+            .expect("track 2 gbra");
+        assert!(!mp4.tracks[1].is_sample_table_expanded());
+        assert!(mp4.tracks[2].is_sample_table_expanded());
+    }
+
+    #[test]
+    fn mp4_dec3_71_and_high_sample_rate_dts_are_parsed_accurately() {
+        // 7.1 E-AC-3 dec3: 5.1 independent (acmod=7, lfeon=1, fscod=0 -> 48kHz, 6ch)
+        // + 1 dependent substream (num_dep_sub=1) with chan_loc=0x080 (Lrs/Rrs pair -> +2ch = 8ch).
+        let sub: u32 = (0 << 22) | (16 << 17) | (7 << 9) | (1 << 8) | (1 << 1);
+        let dec3_71 = [
+            0x0F,
+            0x00,
+            ((sub >> 16) & 0xFF) as u8,
+            ((sub >> 8) & 0xFF) as u8,
+            (sub & 0xFF) as u8,
+            0x80,
+        ];
+        assert_eq!(parse_dec3(&dec3_71), Some((48_000, 8)));
+
+        // 5.1 E-AC-3 dec3 (num_dep_sub=0 -> 6ch).
+        let sub51: u32 = (0 << 22) | (16 << 17) | (7 << 9) | (1 << 8);
+        let dec3_51 = [
+            0x0F,
+            0x00,
+            ((sub51 >> 16) & 0xFF) as u8,
+            ((sub51 >> 8) & 0xFF) as u8,
+            (sub51 & 0xFF) as u8,
+        ];
+        assert_eq!(parse_dec3(&dec3_51), Some((48_000, 6)));
+
+        // 96 kHz dtsh AudioSampleEntry v0 with 16.16 truncated sample_rate (96000 & 0xFFFF = 30464)
+        // must recover 96_000 Hz from mdhd_timescale.
+        let mut dtsh_body = vec![0u8; 28];
+        dtsh_body[16..18].copy_from_slice(&6u16.to_be_bytes());
+        dtsh_body[18..20].copy_from_slice(&24u16.to_be_bytes());
+        let trunc_sr = (96_000u32 & 0xFFFF) << 16;
+        dtsh_body[24..28].copy_from_slice(&trunc_sr.to_be_bytes());
+        let mut track = Mp4Track {
+            stream_index: 1,
+            track_id: 2,
+            kind: Mp4TrackKind::Audio,
+            codec_name: String::new(),
+            raw_codec_id: String::new(),
+            cmaf_codec: None,
+            raw_audio_codec_id: GBRA_CODEC_UNKNOWN,
+            is_text_subtitle: false,
+            mdhd_timescale: 96_000,
+            duration_ticks: 0,
+            language: String::new(),
+            title: String::new(),
+            is_default: true,
+            is_forced: false,
+            width: 0,
+            height: 0,
+            bit_depth: 0,
+            pixel_aspect: None,
+            color_info: None,
+            mastering_display: None,
+            content_light_level: None,
+            sample_entry_type: None,
+            dv_profile: 0,
+            dv_bl_compat_id: 0,
+            dv_el_present: false,
+            dv_config_box_type: None,
+            dv_config: None,
+            sample_rate: 0,
+            channels: 0,
+            sample_size: 16,
+            avg_bitrate: 0,
+            max_bitrate: 0,
+            codec_config: Vec::new(),
+            raw_audio_config: Vec::new(),
+            edit_offset: 0,
+            file_size: 0,
+            sample_count: 0,
+            first_stts_delta: 0,
+            raw_stbl: Vec::new(),
+            sample_table: OnceLock::new(),
+        };
+        let entry = ChildBox {
+            fourcc: *b"dtsh",
+            body: &dtsh_body,
+        };
+        parse_audio_sample_entry(&entry, &mut track).expect("parse 96kHz dtsh");
+        assert_eq!(track.codec_name, "dts");
+        assert_eq!(track.sample_rate, 96_000);
+        assert_eq!(track.channels, 6);
     }
 }

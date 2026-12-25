@@ -49,6 +49,7 @@ func parseImageRequest(r *http.Request, blobKey string) mediaplane.ImageRequest 
 
 	var maxW, maxH, width, height, quality queryIntCandidate
 	hasFormat := false
+	hasExactFormat := false
 
 	for len(rest) > 0 {
 		seg := rest
@@ -76,10 +77,16 @@ func parseImageRequest(r *http.Request, blobKey string) mediaplane.ImageRequest 
 				target = &width
 			}
 		case 6:
-			if k == "format" && !hasFormat {
-				if v, ok := unescapeQueryComponent(seg[eq+1:]); ok {
-					req.Format = v
-					hasFormat = true
+			if strings.EqualFold(k, "format") {
+				exactFmt := k == "format"
+				if !hasFormat || (exactFmt && !hasExactFormat) {
+					if v, ok := unescapeQueryComponent(seg[eq+1:]); ok && v != "" {
+						req.Format = v
+						hasFormat = true
+						if exactFmt {
+							hasExactFormat = true
+						}
+					}
 				}
 				continue
 			}

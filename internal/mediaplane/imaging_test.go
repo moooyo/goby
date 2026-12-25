@@ -10,8 +10,10 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -734,6 +736,63 @@ func TestServeImageShortCircuits304BeforeDecodingOnCacheMiss(t *testing.T) {
 	}
 	if extCalls.Load() != 0 || svc.imaging.decodeCount.Load() != 0 {
 		t.Fatalf("304 triggered decode/resize: extCalls=%d decodeCount=%d, want 0/0", extCalls.Load(), svc.imaging.decodeCount.Load())
+	}
+}
+
+func TestServeImageZeroCopyFileResizerUsesRewoundOSFile(t *testing.T) {
+	cas, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+	posterBytes := makeTestPNG(t, 1200, 900, color.RGBA{R: 20, G: 180, B: 90, A: 255})
+	posterKey, _, err := cas.Put(context.Background(), bytes.NewReader(posterBytes))
+	if err != nil {
+		t.Fatalf("cas.Put: %v", err)
+	}
+
+	svc, err := NewService(Config{
+		Signer:      newTestSigner(t),
+		CustomBlobs: cas,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	fakeWebP := append([]byte("RIFF\x10\x00\x00\x00WEBP"), bytes.Repeat([]byte{0x42}, 16)...)
+	var (
+		fileCalls atomic.Int32
+		memCalls  atomic.Int32
+	)
+	svc.SetExternalResizer(func(_ context.Context, _ []byte, _, _, _ int, _ string) ([]byte, string, error) {
+		memCalls.Add(1)
+		return nil, "", errors.New("in-memory resizer must not run when *os.File resizer succeeds")
+	})
+	svc.SetExternalImageFileResizer(func(_ context.Context, inFile *os.File, w, h, q int, format string) ([]byte, string, error) {
+		fileCalls.Add(1)
+		if inFile == nil {
+			return nil, "", errors.New("nil inFile")
+		}
+		if pos, serr := inFile.Seek(0, io.SeekCurrent); serr != nil || pos != 0 {
+			t.Errorf("inFile seek offset = %d (err=%v), want 0", pos, serr)
+		}
+		if w != 480 || h != 360 || q != 85 || format != "webp" {
+			t.Errorf("unexpected resize args: %dx%d q=%d fmt=%q", w, h, q, format)
+		}
+		return fakeWebP, "image/webp", nil
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/images/"+posterKey+"?w=480&q=85&fmt=webp", nil)
+	rec := httptest.NewRecorder()
+	if err := svc.ServeImage(context.Background(), rec, req, ImageRequest{
+		BlobKey: posterKey, MaxWidth: 480, Quality: 85, Format: "webp",
+	}); err != nil {
+		t.Fatalf("ServeImage: %v", err)
+	}
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), fakeWebP) {
+		t.Fatalf("status=%d bodyLen=%d, want 200 / %d", rec.Code, rec.Body.Len(), len(fakeWebP))
+	}
+	if fileCalls.Load() != 1 || memCalls.Load() != 0 {
+		t.Fatalf("fileCalls=%d memCalls=%d, want 1/0", fileCalls.Load(), memCalls.Load())
 	}
 }
 

@@ -41,6 +41,9 @@ export type PcmWorkletCommand =
       readonly videoTimeSec: number;
       readonly playing: boolean;
       readonly playbackRate: number;
+    }
+  | {
+      readonly kind: 'dispose';
     };
 
 export interface PcmSyncOutcome {
@@ -979,11 +982,14 @@ declare const registerProcessor:
   | undefined;
 declare const sampleRate: number | undefined;
 
-if (typeof AudioWorkletProcessor === 'function' && typeof registerProcessor === 'function') {
-  class GobyPcmRingWorkletProcessor extends AudioWorkletProcessor {
+export function createPcmWorkletProcessorCtor(
+  Base: AudioWorkletProcessorCtor,
+): AudioWorkletProcessorCtor {
+  return class GobyPcmRingWorkletProcessor extends Base {
     private readonly ring: PcmRingBuffer;
     private readonly workletSampleRate: number;
     private playing = false;
+    private disposed = false;
     private playbackRate = 1.0;
     private videoTimeSec = 0;
     private hasVideoClock = false;
@@ -1010,6 +1016,7 @@ if (typeof AudioWorkletProcessor === 'function' && typeof registerProcessor === 
       this.port.onmessage = (ev: MessageEvent<PcmWorkletCommand>) => {
         const msg = ev.data;
         if (!msg || typeof msg !== 'object') return;
+        if (this.disposed) return;
         switch (msg.kind) {
           case 'push': {
             this.ring.push(msg.channels, msg.ptsSec, msg.sampleRate);
@@ -1037,11 +1044,27 @@ if (typeof AudioWorkletProcessor === 'function' && typeof registerProcessor === 
             }
             return;
           }
+          case 'dispose': {
+            this.disposed = true;
+            this.playing = false;
+            this.ring.flush(0);
+            this.port.onmessage = null;
+            return;
+          }
         }
       };
     }
 
     override process(_inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
+      if (this.disposed) {
+        const out = outputs[0];
+        if (out) {
+          for (let c = 0; c < out.length; c += 1) {
+            out[c]?.fill(0);
+          }
+        }
+        return false;
+      }
       const out = outputs[0];
       if (!out || out.length === 0) {
         return true;
@@ -1063,7 +1086,12 @@ if (typeof AudioWorkletProcessor === 'function' && typeof registerProcessor === 
       }
       return true;
     }
-  }
+  };
+}
 
-  registerProcessor(PCM_WORKLET_PROCESSOR_NAME, GobyPcmRingWorkletProcessor);
+if (typeof AudioWorkletProcessor === 'function' && typeof registerProcessor === 'function') {
+  registerProcessor(
+    PCM_WORKLET_PROCESSOR_NAME,
+    createPcmWorkletProcessorCtor(AudioWorkletProcessor),
+  );
 }

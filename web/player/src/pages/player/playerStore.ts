@@ -46,6 +46,7 @@ import {
   type QualitySwitchResult,
   type SubtitleTrackSwitchResult,
   type TimerHandle,
+  type VideoAudioEnhancerLike,
 } from './playerState.ts';
 import { ProgressReporter } from './progressReporter.ts';
 import { SessionNegotiator } from './sessionNegotiator.ts';
@@ -101,6 +102,7 @@ export class PlayerController {
   private latestPosMs = 0;
   private latestDurMs = 0;
   private nightMode = false;
+  private audioEnhancer: VideoAudioEnhancerLike | null = null;
 
   constructor(options: PlayerControllerOptions = {}) {
     this.deps = createDefaultDeps(options.deps);
@@ -144,6 +146,7 @@ export class PlayerController {
     if (video === this.videoElement) return;
     this.detachVideoListeners();
     this.disposeAdapter();
+    this.destroyAudioEnhancer();
     this.videoElement = video;
     if (!video) return;
 
@@ -345,7 +348,11 @@ export class PlayerController {
     });
     if (outcome.needsRenegotiate) this.captureRetryResumeTarget();
     this.patchState(outcome.patch);
-    if (outcome.needsRenegotiate && this.state.target) this.startNegotiation(true);
+    if (outcome.needsRenegotiate && this.state.target) {
+      this.startNegotiation(true);
+    } else if (outcome.result.mode === 'hot_switch') {
+      this.syncNightModeWithFallback();
+    }
     return outcome.result;
   }
 
@@ -428,9 +435,17 @@ export class PlayerController {
   }
 
   setNightMode(enabled: boolean): boolean {
-    this.nightMode = Boolean(enabled);
-    const result = this.getActiveAdapter()?.setNightMode?.(this.nightMode);
-    return result !== false;
+    const next = Boolean(enabled);
+    this.nightMode = next;
+    const ok = this.syncNightMode();
+    if (!ok && next) {
+      this.nightMode = false;
+      this.syncNightMode();
+      this.patchState({ nightMode: false });
+      return false;
+    }
+    this.patchState({ nightMode: this.nightMode });
+    return ok;
   }
 
   isDirectPcmActive(): boolean {
@@ -478,6 +493,7 @@ export class PlayerController {
   ): void {
     if (epoch !== this.state.sessionEpoch) return;
     this.patchState(createAttachReadyPatch(variants));
+    this.syncNightModeWithFallback();
   }
 
   handleNativeVideoLoadedMetadata(epoch: number, durationSec: number, videoHeight: number): void {
@@ -492,6 +508,7 @@ export class PlayerController {
       patch.loading = false;
     }
     if (Object.keys(patch).length > 0) this.patchState(patch);
+    this.syncNightModeWithFallback();
   }
 
   handleVideoVariantChanged(
@@ -753,6 +770,8 @@ export class PlayerController {
   dispose(): void {
     this.sendStopOnce();
     this.disposeAdapter();
+    this.nightMode = false;
+    this.destroyAudioEnhancer();
     this.detachVideoListeners();
     this.videoElement = null;
     this.metadata.dispose();
@@ -776,6 +795,74 @@ export class PlayerController {
   private detachVideoListeners(): void {
     this.videoListenersCleanup?.();
     this.videoListenersCleanup = null;
+  }
+
+  private destroyAudioEnhancer(): void {
+    if (this.audioEnhancer) {
+      this.audioEnhancer.destroy();
+      this.audioEnhancer = null;
+    }
+  }
+
+  private syncNightMode(): boolean {
+    const enabled = this.nightMode;
+    const adapter = this.getActiveAdapter();
+
+    if (!enabled) {
+      adapter?.setNightMode?.(false);
+      if (this.audioEnhancer) {
+        this.audioEnhancer.apply(this.videoElement, 'off');
+      }
+      return true;
+    }
+
+    // Direct-PCM owns audio output: apply DSP inside PcmAudioEngine and bypass VideoAudioEnhancer.
+    if (adapter?.isDirectPcmActive?.()) {
+      if (this.audioEnhancer) {
+        this.audioEnhancer.apply(this.videoElement, 'off');
+      }
+      return adapter.setNightMode?.(true) !== false;
+    }
+
+    // Defer VideoAudioEnhancer creation while negotiating or while Direct-PCM is attaching
+    // so we never allocate an idle AudioContext on a video-only <video> element.
+    if (
+      this.state.phase === 'idle' ||
+      this.state.phase === 'loading_item' ||
+      this.state.phase === 'negotiating' ||
+      (this.state.phase === 'attaching' && adapter?.isDirectPcmPending?.())
+    ) {
+      if (this.audioEnhancer) {
+        this.audioEnhancer.apply(this.videoElement, 'off');
+      }
+      adapter?.setNightMode?.(true);
+      return true;
+    }
+
+    // DirectPlay / CMAF / Safari HLS / FLAC-in-MSE fallback: audio plays via <video>.
+    if (!this.videoElement) {
+      return true;
+    }
+    if (!this.audioEnhancer) {
+      this.audioEnhancer = this.deps.createAudioEnhancer();
+    }
+    const ok = this.audioEnhancer.apply(this.videoElement, 'night');
+    adapter?.setNightMode?.(false);
+    return ok;
+  }
+
+  private syncNightModeWithFallback(): void {
+    if (!this.nightMode) {
+      if (this.audioEnhancer) {
+        this.audioEnhancer.apply(this.videoElement, 'off');
+      }
+      return;
+    }
+    if (!this.syncNightMode()) {
+      this.nightMode = false;
+      this.syncNightMode();
+      this.patchState({ nightMode: false });
+    }
   }
 
   private disposeAdapter(): void {
@@ -853,6 +940,7 @@ export class PlayerController {
     this.activeAdapter = adapter;
     this.activeAdapterEpoch = epoch;
     adapter.attach();
+    this.syncNightModeWithFallback();
   }
 
   private applyRecoveryDecision<T extends NativeFallbackOutcome>(decision: {

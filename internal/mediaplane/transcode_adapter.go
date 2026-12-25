@@ -95,6 +95,50 @@ func (a *TranscodeAdapter) ObserveCachedSegmentIntent(sessionID int64, intentRev
 	})
 }
 
+// ObserveCachedSegmentAndPrefetch updates Scheduler demand for a warm segcache
+// hit and triggers non-blocking 50%-watermark async prefetching, building the
+// full compute.SegmentRequest lazily ONLY when the batch tracker decides to
+// launch a prefetch job.
+func (a *TranscodeAdapter) ObserveCachedSegmentAndPrefetch(
+	sessionID int64,
+	intentRevision int64,
+	key segcache.SegmentKey,
+	mode string,
+	totalDurationMS int64,
+	seekByTime bool,
+	schedule []cmaf.SegmentSpec,
+	buildReq func(context.Context) (TranscodeRequest, error),
+) {
+	if a.scheduler == nil {
+		return
+	}
+	baseReq := compute.SegmentRequest{
+		SeekByTime:      seekByTime,
+		SessionID:       sessionID,
+		IntentRevision:  intentRevision,
+		AssetID:         key.AssetID,
+		MediaRevision:   key.MediaRevision,
+		ProfileHash:     key.ProfileHash,
+		Track:           key.Track,
+		SegmentIndex:    key.Index,
+		GridDurationMS:  key.Timeline.GridMS,
+		TotalDurationMS: totalDurationMS,
+		Mode:            mode,
+		SegmentSchedule: schedule,
+	}
+	if buildReq == nil {
+		a.scheduler.ObserveCachedSegment(baseReq)
+		return
+	}
+	a.scheduler.ObserveCachedSegmentWithPrefetch(baseReq, func(pfCtx context.Context) (compute.SegmentRequest, error) {
+		tReq, err := buildReq(pfCtx)
+		if err != nil {
+			return compute.SegmentRequest{}, err
+		}
+		return a.BuildSegmentRequest(pfCtx, tReq)
+	})
+}
+
 // MaterializeBurnSubtitle materializes a text subtitle blob into the bounded
 // tmpfs burn-in cache.
 func (a *TranscodeAdapter) MaterializeBurnSubtitle(ctx context.Context, subs []SubtitleMeta, subIdx int) (string, error) {

@@ -34,6 +34,7 @@ services:
     cpus: ${GOBY_POSTGRES_CPU_LIMIT:-2.0}
     mem_limit: ${GOBY_POSTGRES_MEMORY_LIMIT:-2g}
     memswap_limit: ${GOBY_POSTGRES_MEMORY_LIMIT:-2g}
+    shm_size: ${GOBY_POSTGRES_SHM_SIZE:-256m}
     pids_limit: ${GOBY_POSTGRES_PID_LIMIT:-256}
     environment:
       POSTGRES_DB: ${GOBY_POSTGRES_DB:-goby}
@@ -98,12 +99,15 @@ services:
       GOBY_SECRETS_FILE: "${GOBY_SECRETS_FILE:-/var/lib/goby/state/.goby-secrets.json}"
       # Optional external signing secret (>=32 bytes), instead of the automatic file.
       GOBY_TICKET_SECRET: ${GOBY_TICKET_SECRET:-}
+      GOBY_TICKET_PREVIOUS_SECRET: ${GOBY_TICKET_PREVIOUS_SECRET:-}
+      GOBY_TRUSTED_PROXIES: ${GOBY_TRUSTED_PROXIES:-}
       GOBY_ENABLE_EMBY: "${GOBY_ENABLE_EMBY:-true}"
       GOBY_LOG_LEVEL: ${GOBY_LOG_LEVEL:-info}
       GOBY_METRICS_TOKEN: ${GOBY_METRICS_TOKEN:-}
       GOBY_WEBHOOK_TOKEN: ${GOBY_WEBHOOK_TOKEN:-}
       GOMEMLIMIT: ${GOBY_GOMEMLIMIT:-768MiB}
-      GOBY_DATABASE_URL: "postgres://${GOBY_POSTGRES_USER:-goby}:${GOBY_POSTGRES_PASSWORD:-goby-single-node}@postgres:5432/${GOBY_POSTGRES_DB:-goby}?sslmode=disable"
+      PGPASSWORD: ${GOBY_POSTGRES_PASSWORD:-goby-single-node}
+      GOBY_DATABASE_URL: "postgres://${GOBY_POSTGRES_USER:-goby}@postgres:5432/${GOBY_POSTGRES_DB:-goby}?sslmode=disable"
       GOBY_PG_FG_CONNS: ${GOBY_PG_FG_CONNS:-20}
       GOBY_PG_BG_CONNS: ${GOBY_PG_BG_CONNS:-8}
       GOBY_MEDIA_ROOT: /media

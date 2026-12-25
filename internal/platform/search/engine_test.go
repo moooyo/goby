@@ -581,6 +581,84 @@ func TestInsertBatchStreamsDirectlyIntoStagingIndex(t *testing.T) {
 	}
 }
 
+func TestOffLockCopyOnWriteCompactionConcurrentSearch(t *testing.T) {
+	ctx := context.Background()
+	c := NewClient(Config{})
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = c.Close(ctx) }()
+
+	// Seed 2 libraries with 200 docs each (shared and unique terms + CJK).
+	var seed []Document
+	for i := 1; i <= 200; i++ {
+		d1 := makeTestDoc(int64(i), fmt.Sprintf("Alpha Chronicle %03d 星际", i))
+		d1.LibraryID = 1
+		seed = append(seed, d1)
+		d2 := makeTestDoc(int64(1000+i), fmt.Sprintf("Alpha Survivor %03d 沙丘", i))
+		d2.LibraryID = 2
+		seed = append(seed, d2)
+	}
+	if err := c.InsertBatch(ctx, seed, true); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for r := range 4 {
+		readerWG.Add(1)
+		go func(id int) {
+			defer readerWG.Done()
+			queries := []string{"Alpha", "Survivor", "沙丘", "Chronicle"}
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := c.Search(ctx, openSearchQuery(queries[(i+id)%len(queries)])); err != nil {
+					t.Errorf("concurrent Search failed: %v", err)
+					return
+				}
+			}
+		}(r)
+	}
+
+	// Trigger selective off-lock compaction (>= compactBatchTombstones deletes).
+	delIDs := make([]int64, 0, compactBatchTombstones+8)
+	for i := 1; i <= compactBatchTombstones+8; i++ {
+		delIDs = append(delIDs, int64(i))
+	}
+	if err := c.DeleteItems(ctx, delIDs, true); err != nil {
+		t.Fatalf("DeleteItems: %v", err)
+	}
+
+	// Trigger dirtyAll off-lock compaction via DeleteLibrary(1).
+	if err := c.DeleteLibrary(ctx, 1, true); err != nil {
+		t.Fatalf("DeleteLibrary: %v", err)
+	}
+
+	close(stop)
+	readerWG.Wait()
+
+	// Verify tombstones were cleared, slots recycled, and only library 2 survives.
+	c.indexMu.RLock()
+	remainingTombstones := len(c.idx.tombstonedSlots)
+	recycledSlots := len(c.idx.freeSlots)
+	docCount := c.idx.docCount
+	c.indexMu.RUnlock()
+	if remainingTombstones != 0 || recycledSlots != 200 || docCount != 200 {
+		t.Fatalf("post-compaction state: tombstones=%d freeSlots=%d docCount=%d, want (0, 200, 200)",
+			remainingTombstones, recycledSlots, docCount)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Chronicle")); len(ids) != 0 {
+		t.Fatalf("deleted Chronicle docs still matched: %v", ids)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Survivor 050")); !slices.Equal(ids, []int64{1050}) {
+		t.Fatalf("surviving doc search = %v, want [1050]", ids)
+	}
+}
+
 func BenchmarkDeleteLibraryAndCompaction(b *testing.B) {
 	ctx := b.Context()
 	const docsPerLib = 2500

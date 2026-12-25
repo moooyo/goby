@@ -629,7 +629,7 @@ func TestRingStoreStateSpillingServesRAMHits(t *testing.T) {
 		t.Fatalf("expected k0 in stateInRAM, got %+v", entry0)
 	}
 	sh.removeRAMLocked(entry0)
-	sh.updateOldestTouchLocked()
+	sh.updateOldestGenLocked()
 	store.usedBytes.Add(-entry0.size)
 	entry0.state = stateSpilling
 	task := spillTask{

@@ -171,18 +171,11 @@ interface PosterPageProps {
   libraryId?: number;
   category?: 'movie' | 'series';
   browse: BrowseLibraryOptions;
-  statusFilter: LibraryQueryState['status'];
   queryKey: LibraryQueryKey;
   onOpenItem: LibraryPageProps['onOpenItem'];
   onPlayItem: LibraryPageProps['onPlayItem'];
   onHoverItem: (item: ItemSummary) => void;
   onLeaveItem: () => void;
-}
-
-function filterByStatus(items: readonly ItemSummary[], status: LibraryQueryState['status']): ItemSummary[] {
-  if (status === 'unwatched') return items.filter((item) => !item.user_state?.watched);
-  if (status === 'watched') return items.filter((item) => Boolean(item.user_state?.watched));
-  return [...items];
 }
 
 function PosterPage({
@@ -314,19 +307,21 @@ function PosterOffsetContinuation({
   const page = useQuery(
     requested ? pageKey : null,
     (signal) =>
-      api.v1('browseCatalog', {
-        query: {
+      api.browseCatalog(
+        {
           kind: props.category,
           sort_by: props.browse.sort_by,
           desc: props.browse.desc,
+          watched: props.browse.watched,
+          favorite: props.browse.favorite,
           min_height: props.browse.min_height,
           video_range: props.browse.video_range,
           starts_with: props.browse.start_letter,
           offset,
           limit: PAGE_SIZE,
         },
-        options: { signal },
-      }),
+        signal,
+      ),
     QUERY_OPTIONS,
   );
 
@@ -343,13 +338,12 @@ function PosterOffsetContinuation({
   }, [requested]);
 
   if (page.data) {
-    const filtered = filterByStatus(page.data.items, props.statusFilter);
     const nextOffset = offset + page.data.items.length;
     return (
       <>
         <PosterPage
           {...props}
-          items={filtered}
+          items={page.data.items}
           nextOffset={page.data.items.length > 0 ? nextOffset : undefined}
           total={page.data.total}
         />
@@ -674,19 +668,21 @@ function LibraryCatalog({
       if (selectedLibId !== undefined) {
         return api.browseLibrary(selectedLibId, { ...browse, offset }, signal);
       }
-      const res = await api.v1('browseCatalog', {
-        query: {
+      const res = await api.browseCatalog(
+        {
           kind: category,
           sort_by: state.sortBy,
           desc: state.desc,
+          watched: state.status ? state.status === 'watched' : undefined,
+          favorite: state.favoriteOnly || undefined,
           min_height: state.minHeight ? Number(state.minHeight) : undefined,
           video_range: state.videoRange || undefined,
           starts_with: state.startLetter || undefined,
           offset,
           limit: PAGE_SIZE,
         },
-        options: { signal },
-      });
+        signal,
+      );
       return {
         items: res.items,
         total: res.total,
@@ -743,21 +739,8 @@ function LibraryCatalog({
   );
 
   const result = libraryQuery.data;
-  const rawItems = result?.items ?? [];
-  const items = useMemo(
-    () => (selectedLibId === undefined ? filterByStatus(rawItems, state.status) : rawItems),
-    [selectedLibId, rawItems, state.status],
-  );
-
-  const total = useMemo(() => {
-    if (selectedLibId === undefined && state.status) {
-      if (tabCountsQuery.data) {
-        return Object.values(tabCountsQuery.data).reduce((sum, count) => sum + count, 0);
-      }
-      return items.length;
-    }
-    return result?.total;
-  }, [selectedLibId, state.status, tabCountsQuery.data, items.length, result?.total]);
+  const items = result?.items ?? [];
+  const total = result?.total;
 
   // Seed random backdrop from loaded items whenever current tab has no backdrop yet.
   useEffect(() => {
@@ -1025,9 +1008,12 @@ function LibraryCatalog({
         ? tabCountsQuery.data?.[entry.id] ?? entry.item_count
         : entry.item_count;
     }
-    const allTotal = Object.values(perLib).reduce((sum, count) => sum + count, 0);
+    const allTotal =
+      selectedLibId === undefined && result?.total !== undefined
+        ? result.total
+        : Object.values(perLib).reduce((sum, count) => sum + count, 0);
     return { perLib, allTotal };
-  }, [matchingLibraries, hasFilters, tabCountsQuery.data]);
+  }, [matchingLibraries, hasFilters, tabCountsQuery.data, selectedLibId, result?.total]);
 
   const showPinyinRail =
     !esLib &&
@@ -1354,11 +1340,10 @@ function LibraryCatalog({
               libraryId={selectedLibId}
               category={category}
               browse={browse}
-              statusFilter={state.status}
               queryKey={queryKey}
               items={items}
               cursor={result?.next_cursor}
-              nextOffset={selectedLibId === undefined ? offset + rawItems.length : undefined}
+              nextOffset={selectedLibId === undefined ? offset + items.length : undefined}
               total={result?.total}
               onOpenItem={onOpenItem}
               onPlayItem={onPlayItem}

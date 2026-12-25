@@ -1715,3 +1715,154 @@ func TestFlushPendingTouchesBoundsFallbackAndRespectsContext(t *testing.T) {
 		t.Fatalf("fallback TouchSession not bounded: flushed=%d calls=%d (want 1..64)", flushed, repo2.singleCalls.Load())
 	}
 }
+
+func TestWarmRevocationsLoadsRecentRevokedSessionsAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	cur := now
+	clock := func() time.Time { return cur }
+
+	pool := pgtest.Open(t)
+	repo := NewPGRepository(pool)
+	const revTTL = 12 * time.Hour
+
+	nodeA := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(revTTL))
+	defer nodeA.Close()
+
+	user, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username: "active-user",
+		Password: "password123",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	_, sessOld, err := nodeA.Authenticate(ctx, "active-user", "password123", "Web", "old", "native", 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate old: %v", err)
+	}
+	_, sessRevoked, err := nodeA.Authenticate(ctx, "active-user", "password123", "Web", "rev", "native", 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate revoked: %v", err)
+	}
+	_, sessActive, err := nodeA.Authenticate(ctx, "active-user", "password123", "Web", "act", "native", 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate active: %v", err)
+	}
+
+	// Revoke sessOld outside the TTL window and sessRevoked within the TTL window.
+	if err := repo.RevokeSession(ctx, sessOld.SessionID, now.Add(-2*revTTL)); err != nil {
+		t.Fatalf("RevokeSession old: %v", err)
+	}
+	if err := nodeA.RevokeSession(ctx, sessRevoked.SessionID); err != nil {
+		t.Fatalf("RevokeSession recent: %v", err)
+	}
+
+	// Cold-start nodeB (user is still enabled with auth_gen=1).
+	nodeB := NewService(repo, WithClock(clock), WithRevocationTTL(revTTL))
+	defer nodeB.Close()
+	if err := nodeB.WarmRevocations(ctx); err != nil {
+		t.Fatalf("WarmRevocations: %v", err)
+	}
+
+	revClaims := ticket.Claims{UserID: user.ID, SessionID: sessRevoked.SessionID, AssetID: 1, PolicyVersion: 1, AuthGen: 1}
+	actClaims := ticket.Claims{UserID: user.ID, SessionID: sessActive.SessionID, AssetID: 1, PolicyVersion: 1, AuthGen: 1}
+	oldClaims := ticket.Claims{UserID: user.ID, SessionID: sessOld.SessionID, AssetID: 1, PolicyVersion: 1, AuthGen: 1}
+
+	if !nodeB.RevocationCache().IsTicketRevoked(revClaims, now) {
+		t.Fatalf("recently revoked session %d resurrected after restart warmup", sessRevoked.SessionID)
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(actClaims, now) {
+		t.Fatalf("active session %d was falsely marked revoked after restart warmup", sessActive.SessionID)
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(oldClaims, now) {
+		t.Fatalf("revoked session older than revocationTTL should not be loaded at startup")
+	}
+
+	if pruned := nodeB.RevocationCache().PruneExpired(now.Add(revTTL + time.Second)); pruned != 1 {
+		t.Fatalf("PruneExpired = %d, want 1 warmed session revocation", pruned)
+	}
+}
+
+func TestResetPasswordAtomicallyRevokesAllSessionsAndNotifiesHooks(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	repo := NewPGRepository(pgtest.Open(t))
+	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer svc.Close()
+
+	user, err := svc.CreateUser(ctx, CreateUserInput{
+		Username: "atomic-reset",
+		Password: "old-password-123",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	var tokens []string
+	var sessionIDs []int64
+	for i := range 3 {
+		tok, p, authErr := svc.Authenticate(ctx, "atomic-reset", "old-password-123", "Web", "dev-"+string(rune('1'+i)), "native", time.Hour)
+		if authErr != nil {
+			t.Fatalf("Authenticate #%d: %v", i, authErr)
+		}
+		if _, rErr := svc.ResolveToken(ctx, tok); rErr != nil {
+			t.Fatalf("warm ResolveToken #%d: %v", i, rErr)
+		}
+		tokens = append(tokens, tok)
+		sessionIDs = append(sessionIDs, p.SessionID)
+	}
+
+	var hookMu sync.Mutex
+	revokedSessions := make(map[int64]bool)
+	var bumpedAuthGen int64
+	svc.OnRevocation(func(e RevocationEntry) {
+		hookMu.Lock()
+		defer hookMu.Unlock()
+		if e.Scope == RevocationSession {
+			revokedSessions[e.TargetID] = true
+		}
+		if e.AuthState != nil && e.AuthState.UserID == user.ID {
+			bumpedAuthGen = e.AuthState.AuthGen
+		}
+	})
+
+	if err := svc.ResetPassword(ctx, user.ID, "new-password-456"); err != nil {
+		t.Fatalf("ResetPassword: %v", err)
+	}
+
+	active, err := svc.ListUserSessions(ctx, user.ID)
+	if err != nil || len(active) != 0 {
+		t.Fatalf("ListUserSessions after ResetPassword = (%d, %v), want (0, nil)", len(active), err)
+	}
+	for i, tok := range tokens {
+		if _, rErr := svc.ResolveToken(ctx, tok); !errors.Is(rErr, ErrUnauthorized) {
+			t.Fatalf("old token #%d ResolveToken = %v, want ErrUnauthorized", i, rErr)
+		}
+		if !svc.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, SessionID: sessionIDs[i], AuthGen: 1, PolicyVersion: 1}, now) {
+			t.Fatalf("ticket for session %d must be revoked", sessionIDs[i])
+		}
+	}
+
+	hookMu.Lock()
+	if bumpedAuthGen != 2 {
+		t.Fatalf("hook bumpedAuthGen = %d, want 2", bumpedAuthGen)
+	}
+	for _, sid := range sessionIDs {
+		if !revokedSessions[sid] {
+			t.Fatalf("OnRevocation hook missed session %d", sid)
+		}
+	}
+	hookMu.Unlock()
+
+	newTok, _, err := svc.Authenticate(ctx, "atomic-reset", "new-password-456", "Web", "dev-new", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate with new password: %v", err)
+	}
+	if p, err := svc.ResolveToken(ctx, newTok); err != nil || p.User.AuthGen != 2 {
+		t.Fatalf("ResolveToken new session = (%+v, %v), want AuthGen=2", p, err)
+	}
+}

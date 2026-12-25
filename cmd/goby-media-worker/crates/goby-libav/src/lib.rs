@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub use goby_helper_wire::{CancelState, JobInput, SlabSlice};
 use goby_helper_wire::JobResult;
@@ -752,11 +752,47 @@ impl Drop for AvIoCtx {
 // Custom AVIO callbacks and RAII input/output format contexts
 // ---------------------------------------------------------------------------
 
+/// Rebindable cancellation handle attached to an `AvFormatInput`'s libav
+/// `interrupt_callback` and custom AVIO opaques. Cached local demuxers bind
+/// the currently active job's `CancelState` on checkout and unbind on return
+/// to the pool so slow disk/network reads remain interruptible without a
+/// canceled job ever poisoning subsequent jobs.
+#[derive(Debug, Default)]
+pub struct CancelSlot {
+    inner: RwLock<Option<Arc<CancelState>>>,
+}
+
+impl CancelSlot {
+    pub fn new(initial: Option<Arc<CancelState>>) -> Self {
+        Self {
+            inner: RwLock::new(initial),
+        }
+    }
+
+    pub fn bind(&self, cancel: Arc<CancelState>) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        *g = Some(cancel);
+    }
+
+    pub fn unbind(&self) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        *g = None;
+    }
+
+    #[inline]
+    pub fn is_canceled_or_shutdown(&self) -> bool {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.as_ref()
+            .map(|c| c.is_canceled_or_shutdown())
+            .unwrap_or(false)
+    }
+}
+
 unsafe extern "C" fn avio_interrupt_cb(opaque: *mut c_void) -> c_int {
     if opaque.is_null() {
         return 0;
     }
-    let cancel = &*(opaque as *const CancelState);
+    let cancel = &*(opaque as *const CancelSlot);
     if cancel.is_canceled_or_shutdown() {
         1
     } else {
@@ -766,7 +802,7 @@ unsafe extern "C" fn avio_interrupt_cb(opaque: *mut c_void) -> c_int {
 
 struct PipeInputAvioOpaque {
     file: File,
-    cancel: Arc<CancelState>,
+    cancel: Arc<CancelSlot>,
 }
 
 fn av_err_from_io(err: &io::Error) -> c_int {
@@ -810,7 +846,7 @@ struct FileSeekableAvioOpaque {
     file: File,
     pos: AtomicU64,
     size: u64,
-    cancel: Arc<CancelState>,
+    cancel: Arc<CancelSlot>,
 }
 
 unsafe extern "C" fn file_seekable_avio_read(
@@ -879,7 +915,7 @@ unsafe extern "C" fn file_seekable_avio_seek(
 struct SlabAvioOpaque {
     slab: SlabSlice,
     pos: AtomicU64,
-    cancel: Arc<CancelState>,
+    cancel: Arc<CancelSlot>,
 }
 
 unsafe extern "C" fn slab_avio_read(
@@ -945,7 +981,7 @@ pub struct AvFormatInput {
     fmt: *mut ffi::AVFormatContext,
     pb: Option<AvIoCtx>,
     _read_opaque: Option<InputAvioOpaque>,
-    _cancel: Arc<CancelState>,
+    cancel_slot: Arc<CancelSlot>,
     seekable: bool,
 }
 
@@ -971,9 +1007,10 @@ impl AvFormatInput {
             ));
         }
 
+        let cancel_slot = Arc::new(CancelSlot::new(Some(Arc::clone(cancel))));
         unsafe {
             (*fmt).interrupt_callback.callback = Some(avio_interrupt_cb);
-            (*fmt).interrupt_callback.opaque = Arc::as_ptr(cancel) as *mut c_void;
+            (*fmt).interrupt_callback.opaque = Arc::as_ptr(&cancel_slot) as *mut c_void;
         }
 
         let ifmt = if !input.format.is_empty() {
@@ -1002,7 +1039,7 @@ impl AvFormatInput {
             let opaque = Box::new(SlabAvioOpaque {
                 slab,
                 pos: AtomicU64::new(0),
-                cancel: Arc::clone(cancel),
+                cancel: Arc::clone(&cancel_slot),
             });
             let opaque_ptr = (&*opaque as *const SlabAvioOpaque) as *mut c_void;
             let pb = unsafe {
@@ -1056,7 +1093,7 @@ impl AvFormatInput {
                     file,
                     pos: AtomicU64::new(0),
                     size,
-                    cancel: Arc::clone(cancel),
+                    cancel: Arc::clone(&cancel_slot),
                 });
                 let opaque_ptr = (&*opaque as *const FileSeekableAvioOpaque) as *mut c_void;
                 let pb = unsafe {
@@ -1075,7 +1112,7 @@ impl AvFormatInput {
             } else {
                 let opaque = Box::new(PipeInputAvioOpaque {
                     file,
-                    cancel: Arc::clone(cancel),
+                    cancel: Arc::clone(&cancel_slot),
                 });
                 let opaque_ptr = (&*opaque as *const PipeInputAvioOpaque) as *mut c_void;
                 let pb = unsafe {
@@ -1172,15 +1209,27 @@ impl AvFormatInput {
             fmt,
             pb: pb_guard,
             _read_opaque: read_opaque,
-            _cancel: Arc::clone(cancel),
+            cancel_slot,
             seekable,
         })
+    }
+
+    /// Rebinds this input's libav `interrupt_callback` and custom AVIO opaques
+    /// to the active job's `CancelState`.
+    pub fn bind_cancel(&self, cancel: &Arc<CancelState>) {
+        self.cancel_slot.bind(Arc::clone(cancel));
+    }
+
+    /// Unbinds the current job's `CancelState` before returning a warm input to
+    /// a session cache so a canceled job cannot poison future checkouts.
+    pub fn unbind_cancel(&self) {
+        self.cancel_slot.unbind();
     }
 
     pub fn find_stream_info(&mut self) -> Result<(), JobResult> {
         let probe_err = unsafe { ffi::avformat_find_stream_info(self.fmt, ptr::null_mut()) };
         if probe_err < 0 {
-            if self._cancel.is_canceled_or_shutdown() {
+            if self.cancel_slot.is_canceled_or_shutdown() {
                 return Err(JobResult::canceled(0));
             }
             return Err(JobResult::error(
@@ -1368,5 +1417,24 @@ mod tests {
             };
             assert_eq!(err.code, "invalid_request", "url={}", url);
         }
+    }
+
+    #[test]
+    fn cancel_slot_rebinds_and_unbinds_without_poisoning() {
+        let c1 = Arc::new(CancelState::new());
+        let c2 = Arc::new(CancelState::new());
+        let slot = CancelSlot::new(Some(Arc::clone(&c1)));
+        assert!(!slot.is_canceled_or_shutdown());
+
+        c1.set_canceled(true);
+        assert!(slot.is_canceled_or_shutdown());
+
+        slot.unbind();
+        assert!(!slot.is_canceled_or_shutdown());
+
+        slot.bind(Arc::clone(&c2));
+        assert!(!slot.is_canceled_or_shutdown());
+        c2.set_shutdown(true);
+        assert!(slot.is_canceled_or_shutdown());
     }
 }

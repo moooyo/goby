@@ -353,4 +353,26 @@ func TestSharedFontLibraryWithExternalHarfBuzzScanner(t *testing.T) {
 	if ent.Filename != "ExternalScanned.ttf" {
 		t.Fatalf("OpenFontFile entry filename = %q, want ExternalScanned.ttf", ent.Filename)
 	}
+
+	// Verify MatchedFontFilenames matches MaterializeMatchedFonts and hardlinks on same FS.
+	expectedNames := lib.MatchedFontFilenames([]string{"HarfBuzz Family TC"}, 0)
+	if len(expectedNames) != 1 || expectedNames[0] != matches[0].Key+".ttf" {
+		t.Fatalf("MatchedFontFilenames = %v, want [%s.ttf]", expectedNames, matches[0].Key)
+	}
+	dstDir := filepath.Join(t.TempDir(), "hardlink-fonts")
+	n, err := lib.MaterializeMatchedFonts(dstDir, []string{"HarfBuzz Family TC"}, 0)
+	if err != nil || n != 1 {
+		t.Fatalf("MaterializeMatchedFonts = (%d, %v), want (1, nil)", n, err)
+	}
+	srcInfo, err := os.Stat(filepath.Join(fontDir, "ExternalScanned.ttf"))
+	if err != nil {
+		t.Fatalf("stat src: %v", err)
+	}
+	dstInfo, err := os.Stat(filepath.Join(dstDir, expectedNames[0]))
+	if err != nil {
+		t.Fatalf("stat dst: %v", err)
+	}
+	if !os.SameFile(srcInfo, dstInfo) {
+		t.Fatal("expected MaterializeMatchedFonts on same filesystem to create a zero-copy hardlink")
+	}
 }

@@ -2686,3 +2686,185 @@ test('FIFO dispatch queue prevents re-entrant VERIFY_BUFFERED_SUPPLY from corrup
     URL.revokeObjectURL = origRevokeObjectURL;
   }
 });
+
+test('selectAudioTrack during opening phase rejects cross-pipeline wasm_raw<->CMAF and incompatible CMAF codec switches', () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  URL.createObjectURL = () => 'blob:mock-opening-switch';
+  URL.revokeObjectURL = () => {};
+  globalThis.fetch = (async () => new Response(new Uint8Array(0), { status: 200 })) as typeof fetch;
+
+  const { engine } = makeEngine();
+  const video = new MockVideoElement();
+
+  try {
+    // Case 1: Opening with a wasm_raw track rejects hot-switch to CMAF, allows compatible wasm_raw.
+    const wasmManifest: NativeStreamManifestDTO = {
+      duration_ms: 12000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/10/video/init.mp4',
+        segment_url_template: '/media/v1/assets/10/video/seg/{index}.m4s',
+      },
+      audio: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/assets/10/raw-1/seg/{index}.gbra',
+        wasm_raw: true,
+        channels: 6,
+      },
+      audio_tracks: [
+        {
+          index: 1,
+          codec: 'fLaC',
+          channels: 6,
+          is_default: true,
+          wasm_raw: true,
+          init_url: '',
+          segment_url_template: '/media/v1/assets/10/raw-1/seg/{index}.gbra',
+        },
+        {
+          index: 2,
+          codec: 'mp4a.40.2',
+          channels: 2,
+          is_default: false,
+          init_url: '/media/v1/assets/10/aac-2/init.mp4',
+          segment_url_template: '/media/v1/assets/10/aac-2/seg/{index}.m4s',
+        },
+        {
+          index: 3,
+          codec: 'fLaC',
+          channels: 2,
+          is_default: false,
+          wasm_raw: true,
+          init_url: '',
+          segment_url_template: '/media/v1/assets/10/raw-3/seg/{index}.gbra',
+        },
+      ],
+    };
+
+    const wasmPlayer = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest: wasmManifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        initialAudioTrackIdx: 1,
+        wasmAudioDecoder: {
+          prewarm() {},
+          async transcode() {
+            return {};
+          },
+          reset() {},
+          destroy() {},
+        },
+      },
+      engine,
+    );
+    wasmPlayer.attach(); // stays in phase === 'opening' before sourceopen
+    assert.equal(
+      wasmPlayer.selectAudioTrack(2),
+      false,
+      'wasm_raw -> CMAF hot-switch during opening must return false so caller renegotiates',
+    );
+    assert.equal(
+      wasmPlayer.selectAudioTrack(3),
+      true,
+      'wasm_raw -> wasm_raw hot-switch during opening remains allowed',
+    );
+    wasmPlayer.destroy();
+
+    // Case 2: Opening with CMAF AAC rejects CMAF->wasm_raw and incompatible CMAF codec when changeType is absent.
+    const prevSourceBuffer = (globalThis as { SourceBuffer?: unknown }).SourceBuffer;
+    (globalThis as { SourceBuffer?: unknown }).SourceBuffer = undefined;
+    try {
+      const cmafManifest: NativeStreamManifestDTO = {
+        duration_ms: 12000,
+        grid_duration_ms: 4000,
+        video: {
+          codec: 'avc1.640028',
+          init_url: '/media/v1/assets/11/video/init.mp4',
+          segment_url_template: '/media/v1/assets/11/video/seg/{index}.m4s',
+        },
+        audio: {
+          codec: 'mp4a.40.2',
+          init_url: '/media/v1/assets/11/aac-1/init.mp4',
+          segment_url_template: '/media/v1/assets/11/aac-1/seg/{index}.m4s',
+        },
+        audio_tracks: [
+          {
+            index: 1,
+            codec: 'mp4a.40.2',
+            channels: 2,
+            is_default: true,
+            init_url: '/media/v1/assets/11/aac-1/init.mp4',
+            segment_url_template: '/media/v1/assets/11/aac-1/seg/{index}.m4s',
+          },
+          {
+            index: 2,
+            codec: 'opus',
+            channels: 2,
+            is_default: false,
+            init_url: '/media/v1/assets/11/opus-2/init.mp4',
+            segment_url_template: '/media/v1/assets/11/opus-2/seg/{index}.m4s',
+          },
+          {
+            index: 3,
+            codec: 'fLaC',
+            channels: 6,
+            is_default: false,
+            wasm_raw: true,
+            init_url: '',
+            segment_url_template: '/media/v1/assets/11/raw-3/seg/{index}.gbra',
+          },
+          {
+            index: 4,
+            codec: 'mp4a.40.2',
+            channels: 2,
+            is_default: false,
+            init_url: '/media/v1/assets/11/aac-4/init.mp4',
+            segment_url_template: '/media/v1/assets/11/aac-4/seg/{index}.m4s',
+          },
+        ],
+      };
+
+      const cmafPlayer = new NativeMediaFramePlayer(
+        {
+          video: video as unknown as HTMLVideoElement,
+          manifest: cmafManifest,
+          resolveUrl: (p) => `http://localhost${p}`,
+          initialAudioTrackIdx: 1,
+        },
+        engine,
+      );
+      cmafPlayer.attach();
+      assert.equal(
+        cmafPlayer.selectAudioTrack(3),
+        false,
+        'CMAF -> wasm_raw hot-switch during opening must return false',
+      );
+      assert.equal(
+        cmafPlayer.selectAudioTrack(2),
+        false,
+        'CMAF AAC -> Opus during opening without SourceBuffer.changeType must return false',
+      );
+      assert.equal(
+        cmafPlayer.selectAudioTrack(4),
+        true,
+        'same-codec CMAF AAC -> AAC during opening remains hot-switchable',
+      );
+      cmafPlayer.destroy();
+    } finally {
+      if (prevSourceBuffer === undefined) {
+        delete (globalThis as { SourceBuffer?: unknown }).SourceBuffer;
+      } else {
+        (globalThis as { SourceBuffer?: unknown }).SourceBuffer = prevSourceBuffer;
+      }
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});

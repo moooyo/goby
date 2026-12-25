@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import type { IconName } from '../../components/Icons';
-import { VideoAudioEnhancer, type AudioEnhanceMode } from '../../lib/audioEnhancer.ts';
 import { togglePlayerFullscreen, type FullscreenVideoLike } from '../../lib/fullscreen.ts';
+import type { SubtitleStyle } from '../../lib/preferences.ts';
 import { formatPlaybackSpeedLabel } from '../../lib/upNext.ts';
 import { nextVideoFitMode, type VideoFitMode } from '../../lib/videoFit.ts';
-import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
 import { formatVideoFitLabelZh } from './playerLabels.ts';
 import type { PlayerController } from './playerStore.ts';
 
@@ -19,6 +18,38 @@ type SafariPipVideo = HTMLVideoElement & {
   webkitSetPresentationMode?: (mode: string) => void;
 };
 
+const DOC_PIP_CSS_VARS = [
+  '--goby-sub-scale',
+  '--goby-sub-bg-alpha',
+  '--goby-sub-bottom',
+  '--goby-sub-brightness',
+  '--player-art-accent',
+] as const;
+
+function syncDocPipHostStyling(
+  pipBody: HTMLElement,
+  stageEl: HTMLElement | null,
+  subStyle?: SubtitleStyle,
+  stageStyle?: CSSProperties,
+): void {
+  pipBody.classList.add('player-shell', 'player-shell--pip', 'player-pip-host');
+  const resolvedStyle = subStyle ?? stageEl?.getAttribute('data-sub-style') ?? '';
+  if (resolvedStyle) {
+    pipBody.setAttribute('data-sub-style', resolvedStyle);
+  } else {
+    pipBody.removeAttribute('data-sub-style');
+  }
+  const styleMap = stageStyle as Record<string, string | number | undefined> | undefined;
+  for (const prop of DOC_PIP_CSS_VARS) {
+    const raw = styleMap?.[prop] ?? stageEl?.style.getPropertyValue(prop);
+    if (raw !== undefined && String(raw).trim() !== '') {
+      pipBody.style.setProperty(prop, String(raw));
+    } else {
+      pipBody.style.removeProperty(prop);
+    }
+  }
+}
+
 export interface UsePlayerTransportOptions {
   controller: PlayerController;
   stageRef: RefObject<HTMLDivElement | null>;
@@ -27,9 +58,8 @@ export interface UsePlayerTransportOptions {
   videoFit: VideoFitMode;
   onVideoFitChange: (next: VideoFitMode) => void;
   hasCustomSubtitleOverlay?: boolean;
-  vttBlobUrl: string;
-  selectedSubIdx: number;
-  localSubtitle: LocalSubtitleTrack | null;
+  subStyle?: SubtitleStyle;
+  playerStageStyle?: CSSProperties;
   onUserSeek?: () => void;
   flashHud: (label: string, icon?: IconName, position?: 'center' | 'left' | 'right') => void;
   onNotify: (message: string) => void;
@@ -43,21 +73,20 @@ export function usePlayerTransport({
   videoFit,
   onVideoFitChange,
   hasCustomSubtitleOverlay = false,
-  vttBlobUrl,
-  selectedSubIdx,
-  localSubtitle,
+  subStyle,
+  playerStageStyle,
   onUserSeek,
   flashHud,
   onNotify,
 }: UsePlayerTransportOptions) {
   const [longPressBoostRate, setLongPressBoostRate] = useState<number | null>(null);
-  const [nightAudioMode, setNightAudioMode] = useState<AudioEnhanceMode>('off');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const videoFitRef = useRef<VideoFitMode>(videoFit);
   videoFitRef.current = videoFit;
-  const nightAudioModeRef = useRef<AudioEnhanceMode>(nightAudioMode);
-  nightAudioModeRef.current = nightAudioMode;
-  const audioEnhancerRef = useRef<VideoAudioEnhancer | null>(null);
+  const subStyleRef = useRef<SubtitleStyle | undefined>(subStyle);
+  subStyleRef.current = subStyle;
+  const playerStageStyleRef = useRef<CSSProperties | undefined>(playerStageStyle);
+  playerStageStyleRef.current = playerStageStyle;
   const docPipWindowRef = useRef<Window | null>(null);
   const docPipPlaceholderRef = useRef<Comment | null>(null);
 
@@ -81,11 +110,16 @@ export function usePlayerTransport({
   }, [viewportRef, controller]);
 
   useEffect(() => {
+    const pipWin = docPipWindowRef.current;
+    if (pipWin && !pipWin.closed && pipWin.document?.body) {
+      syncDocPipHostStyling(pipWin.document.body, stageRef.current, subStyle, playerStageStyle);
+    }
+  }, [stageRef, subStyle, playerStageStyle]);
+
+  useEffect(() => {
     return () => {
       restoreDocPip();
       controller.setNightMode(false);
-      audioEnhancerRef.current?.destroy();
-      audioEnhancerRef.current = null;
     };
   }, [restoreDocPip, controller]);
 
@@ -211,10 +245,10 @@ export function usePlayerTransport({
       stageRef.current,
       videoRef.current as (HTMLVideoElement & FullscreenVideoLike) | null,
     );
-    if (outcome === 'entered_ios_video' && !vttBlobUrl && (selectedSubIdx >= 0 || localSubtitle)) {
+    if (outcome === 'entered_ios_video' && hasCustomSubtitleOverlay) {
       onNotify('iOS 原生全屏无法显示 ASS 或图形字幕，如需全屏显示请切换至 VTT/SRT 字幕');
     }
-  }, [stageRef, videoRef, vttBlobUrl, selectedSubIdx, localSubtitle, onNotify]);
+  }, [stageRef, videoRef, hasCustomSubtitleOverlay, onNotify]);
 
   const togglePip = useCallback(() => {
     const video = videoRef.current as SafariPipVideo | null;
@@ -267,6 +301,12 @@ export function usePlayerTransport({
           pipWin.document.body.style.overflow = 'hidden';
           pipWin.document.body.style.width = '100vw';
           pipWin.document.body.style.height = '100vh';
+          syncDocPipHostStyling(
+            pipWin.document.body,
+            stageRef.current,
+            subStyleRef.current,
+            playerStageStyleRef.current,
+          );
 
           const placeholder = document.createComment('goby-doc-pip-placeholder');
           viewport.parentNode!.insertBefore(placeholder, viewport);
@@ -321,36 +361,17 @@ export function usePlayerTransport({
       video.webkitSetPresentationMode(nextMode);
       controller.setPip(nextMode === 'picture-in-picture');
     }
-  }, [videoRef, viewportRef, hasCustomSubtitleOverlay, restoreDocPip, controller, onNotify]);
+  }, [videoRef, stageRef, viewportRef, hasCustomSubtitleOverlay, restoreDocPip, controller, onNotify]);
 
   const toggleNightAudio = useCallback(() => {
-    const next: AudioEnhanceMode = nightAudioModeRef.current === 'night' ? 'off' : 'night';
-    let ok: boolean;
-    if (controller.isDirectPcmActive()) {
-      // Direct-PCM (PcmAudioEngine) owns audio output; avoid constructing an idle
-      // AudioContext + createMediaElementSource on the video-only <video> element.
-      if (audioEnhancerRef.current) {
-        audioEnhancerRef.current.apply(videoRef.current, 'off');
-      }
-      ok = controller.setNightMode(next === 'night');
-    } else {
-      if (!audioEnhancerRef.current) {
-        audioEnhancerRef.current = new VideoAudioEnhancer();
-      }
-      ok = audioEnhancerRef.current.apply(videoRef.current, next);
-      controller.setNightMode(ok && next === 'night');
-    }
-    if (!ok && next === 'night') {
-      controller.setNightMode(false);
-      nightAudioModeRef.current = 'off';
-      setNightAudioMode('off');
+    const nextEnabled = !controller.getNightMode();
+    const ok = controller.setNightMode(nextEnabled);
+    if (!ok && nextEnabled) {
       onNotify('当前浏览器暂不支持夜间音效');
       return;
     }
-    nightAudioModeRef.current = next;
-    setNightAudioMode(next);
-    flashHud(next === 'night' ? '夜间音效：开' : '夜间音效：关', 'audio');
-  }, [videoRef, controller, flashHud, onNotify]);
+    flashHud(nextEnabled ? '夜间音效：开' : '夜间音效：关', 'audio');
+  }, [controller, flashHud, onNotify]);
 
   const setVideoFitMode = useCallback(
     (next: VideoFitMode) => {
@@ -382,7 +403,6 @@ export function usePlayerTransport({
 
   return {
     videoFit,
-    nightAudioMode,
     longPressBoostRate,
     isFullscreen,
     togglePlayPause,

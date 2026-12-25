@@ -6,6 +6,7 @@ import {
   PCM_DRIFT_SNAP_THRESHOLD_SEC,
   PCM_WORKLET_PROCESSOR_NAME,
   PcmRingBuffer,
+  createPcmWorkletProcessorCtor,
   type PcmWorkletCommand,
 } from './audioWorkletProcessor.ts';
 import {
@@ -1598,22 +1599,29 @@ test('NativeMediaFramePlayer uses streaming PCM + inlined init_mp4_b64 (zero GET
 // 8. Surround reconfigure, mid-seek rAF stop, and WSOLA/resampler edge cases
 // ---------------------------------------------------------------------------
 
-test('PcmAudioEngine stops rAF on seeking and waits for readyState >= 2 before syncing playback', async () => {
+test('PcmAudioEngine stops sync timer on seeking, never uses rAF, and waits for readyState >= 2 before syncing playback', async () => {
   const prevRaf = globalThis.requestAnimationFrame;
-  const prevCancelRaf = globalThis.cancelAnimationFrame;
-  const rafQueue = new Map<number, () => void>();
-  let nextRafId = 1;
-  const cancelledIds: number[] = [];
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+  let rafCalls = 0;
+  const activeTimers = new Map<number, { fn: () => void; ms: number }>();
+  let nextTimerId = 1;
+  const clearedIds: number[] = [];
 
-  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
-    const id = nextRafId++;
-    rafQueue.set(id, () => cb(performance.now()));
-    return id;
+  globalThis.requestAnimationFrame = (() => {
+    rafCalls += 1;
+    return 1;
   }) as typeof requestAnimationFrame;
-  globalThis.cancelAnimationFrame = ((id: number) => {
-    cancelledIds.push(id);
-    rafQueue.delete(id);
-  }) as typeof cancelAnimationFrame;
+  globalThis.setInterval = ((cb: () => void, ms?: number) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, { fn: cb, ms: ms ?? 0 });
+    return id as unknown as ReturnType<typeof setInterval>;
+  }) as typeof setInterval;
+  globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
+    const numId = id as unknown as number;
+    clearedIds.push(numId);
+    activeTimers.delete(numId);
+  }) as typeof clearInterval;
 
   try {
     const video = new SimpleMockVideo() as SimpleMockVideo & { seeking: boolean };
@@ -1628,26 +1636,27 @@ test('PcmAudioEngine stops rAF on seeking and waits for readyState >= 2 before s
     video.paused = false;
     video.dispatch('play');
     assert.equal(commands.filter((c) => c.kind === 'sync' && c.playing).length, 0);
-    assert.equal(rafQueue.size, 0);
+    assert.equal(activeTimers.size, 0);
 
-    // Once readyState >= 2 and 'canplay' fires, audio sync & rAF start cleanly.
+    // Once readyState >= 2 and 'canplay' fires, audio sync & low-frequency interval start cleanly.
     video.readyState = 3;
     video.dispatch('canplay');
     assert.equal(commands.filter((c) => c.kind === 'sync' && c.playing).length, 1);
-    assert.equal(rafQueue.size, 1);
+    assert.equal(activeTimers.size, 1);
+    assert.equal([...activeTimers.values()][0]!.ms, PCM_RAF_SYNC_INTERVAL_MS);
 
-    // Firing 'seeking' MUST set playing=false, cancel rAF, and post playing:false.
+    // Firing 'seeking' MUST set playing=false, clear sync timer, and post playing:false.
     video.seeking = true;
     video.dispatch('seeking');
-    assert.equal(rafQueue.size, 0);
-    assert.equal(cancelledIds.length, 1);
+    assert.equal(activeTimers.size, 0);
+    assert.equal(clearedIds.length, 1);
     const lastAfterSeek = commands[commands.length - 1];
     assert.equal(lastAfterSeek?.kind, 'sync');
     assert.equal(lastAfterSeek.kind === 'sync' && lastAfterSeek.playing, false);
 
     // While seeking, 'canplay'/'play' must not prematurely resume audio.
     video.dispatch('canplay');
-    assert.equal(rafQueue.size, 0);
+    assert.equal(activeTimers.size, 0);
 
     // Once seek completes (seeking=false) and 'playing' fires, audio resumes cleanly.
     video.seeking = false;
@@ -1655,12 +1664,15 @@ test('PcmAudioEngine stops rAF on seeking and waits for readyState >= 2 before s
     const lastAfterResume = commands[commands.length - 1];
     assert.equal(lastAfterResume?.kind, 'sync');
     assert.equal(lastAfterResume.kind === 'sync' && lastAfterResume.playing, true);
-    assert.equal(rafQueue.size, 1);
+    assert.equal(activeTimers.size, 1);
+    assert.equal(rafCalls, 0, 'PcmAudioEngine must never wake the main thread via requestAnimationFrame');
 
     engine.dispose();
+    assert.equal(activeTimers.size, 0);
   } finally {
     globalThis.requestAnimationFrame = prevRaf;
-    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.setInterval = prevSetInterval;
+    globalThis.clearInterval = prevClearInterval;
   }
 });
 
@@ -1934,19 +1946,25 @@ test('PcmRingBuffer fixes writeSilenceInternal overflow WSOLA reset, pullWsola r
   );
 });
 
-test('PcmAudioEngine throttles steady-state rAF sync messages to ~15Hz while keeping state transitions immediate', async () => {
+test('PcmAudioEngine drives steady-state sync via ~15Hz timer while keeping state transitions immediate', async () => {
   const prevRaf = globalThis.requestAnimationFrame;
-  const prevCancelRaf = globalThis.cancelAnimationFrame;
-  let nextRafId = 1;
-  const rafQueue = new Map<number, FrameRequestCallback>();
-  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
-    const id = nextRafId++;
-    rafQueue.set(id, cb);
-    return id;
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+  let rafCalls = 0;
+  let nextTimerId = 1;
+  const activeTimers = new Map<number, () => void>();
+  globalThis.requestAnimationFrame = (() => {
+    rafCalls += 1;
+    return 1;
   }) as typeof requestAnimationFrame;
-  globalThis.cancelAnimationFrame = ((id: number) => {
-    rafQueue.delete(id);
-  }) as typeof cancelAnimationFrame;
+  globalThis.setInterval = ((cb: () => void) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, cb);
+    return id as unknown as ReturnType<typeof setInterval>;
+  }) as typeof setInterval;
+  globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
+    activeTimers.delete(id as unknown as number);
+  }) as typeof clearInterval;
 
   let nowMs = 1000;
   const commands: PcmWorkletCommand[] = [];
@@ -1981,28 +1999,22 @@ test('PcmAudioEngine throttles steady-state rAF sync messages to ~15Hz while kee
     await engine.init(video as unknown as HTMLVideoElement, 48_000, 2);
     const syncCount = () => commands.filter((c) => c.kind === 'sync').length;
     assert.equal(syncCount(), 1, 'initial play sync is sent immediately');
+    assert.equal(rafCalls, 0, 'must not register requestAnimationFrame loop');
+    assert.equal(activeTimers.size, 1);
 
-    // Run 60Hz ticks at +16ms, +32ms, +48ms, +64ms (< 66ms) -> zero extra sync messages.
-    for (const dt of [16, 16, 16, 16]) {
-      nowMs += dt;
-      video.currentTime += dt / 1000;
-      const [[id, cb]] = [...rafQueue.entries()];
-      rafQueue.delete(id);
-      cb(nowMs);
-    }
-    assert.equal(syncCount(), 1, 'sub-66ms rAF ticks must not spam AudioWorklet sync IPC');
+    // Timer firing earlier than 66ms after a recent sync does not spam IPC.
+    nowMs += 30;
+    video.currentTime += 0.03;
+    for (const cb of [...activeTimers.values()]) cb();
+    assert.equal(syncCount(), 1, 'sub-66ms timer ticks must not spam AudioWorklet sync IPC');
 
-    // Advancing past 66ms fires exactly one throttled sync.
-    nowMs += PCM_RAF_SYNC_INTERVAL_MS - 64;
-    video.currentTime += 0.01;
-    {
-      const [[id, cb]] = [...rafQueue.entries()];
-      rafQueue.delete(id);
-      cb(nowMs);
-    }
-    assert.equal(syncCount(), 2, 'rAF sync fires once >=66ms elapsed');
+    // Advancing past 66ms fires exactly one steady-state sync.
+    nowMs += PCM_RAF_SYNC_INTERVAL_MS - 30;
+    video.currentTime += 0.036;
+    for (const cb of [...activeTimers.values()]) cb();
+    assert.equal(syncCount(), 2, 'timer sync fires once >=66ms elapsed');
 
-    // Immediate transitions (ratechange, pause) bypass rAF throttle even 5ms later.
+    // Immediate transitions (ratechange, pause) bypass interval throttle even 5ms later.
     nowMs += 5;
     video.playbackRate = 1.5;
     video.dispatch('ratechange');
@@ -2012,11 +2024,167 @@ test('PcmAudioEngine throttles steady-state rAF sync messages to ~15Hz while kee
     video.paused = true;
     video.dispatch('pause');
     assert.equal(syncCount(), 4, 'pause posts immediate sync');
+    assert.equal(activeTimers.size, 0, 'pause clears steady-state sync timer');
   } finally {
     engine.dispose();
     globalThis.requestAnimationFrame = prevRaf;
-    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.setInterval = prevSetInterval;
+    globalThis.clearInterval = prevClearInterval;
   }
+});
+
+test('PcmAudioEngine recovers from in-buffer seeking->seeked and non-downgrading stalled->timeupdate without permanent silence', async () => {
+  const video = new SimpleMockVideo() as SimpleMockVideo & { seeking: boolean };
+  video.seeking = false;
+  video.readyState = 4;
+  video.paused = false;
+  video.currentTime = 10.0;
+  const { engine, commands, state } = createMockPcmEngineHarness();
+
+  await engine.init(video as unknown as HTMLVideoElement, 48_000, 2);
+  commands.length = 0;
+
+  // Scenario 1: In-buffer seek fires seeking -> seeked with readyState staying 4 (no 'canplay'/'playing').
+  video.seeking = true;
+  video.currentTime = 12.0;
+  video.dispatch('seeking');
+  const afterSeeking = commands[commands.length - 1];
+  assert.deepEqual(afterSeeking, {
+    kind: 'sync',
+    videoTimeSec: 12.0,
+    playing: false,
+    playbackRate: 1,
+  });
+
+  video.seeking = false;
+  const resumedBeforeSeeked = state.resumed;
+  video.dispatch('seeked');
+  assert.equal(state.resumed, resumedBeforeSeeked + 1);
+  assert.deepEqual(commands[commands.length - 1], {
+    kind: 'sync',
+    videoTimeSec: 12.0,
+    playing: true,
+    playbackRate: 1,
+  });
+
+  // Scenario 2: Non-downgrading 'stalled' pauses worklet without subsequent 'playing'; next 'timeupdate' recovers.
+  video.dispatch('stalled');
+  assert.deepEqual(commands[commands.length - 1], {
+    kind: 'sync',
+    videoTimeSec: 12.0,
+    playing: false,
+    playbackRate: 1,
+  });
+
+  video.currentTime = 12.25;
+  video.dispatch('timeupdate');
+  assert.deepEqual(commands[commands.length - 1], {
+    kind: 'sync',
+    videoTimeSec: 12.25,
+    playing: true,
+    playbackRate: 1,
+  });
+
+  // Dispose posts { kind: 'dispose' } and detaches 'seeked' listener.
+  engine.dispose();
+  assert.deepEqual(commands[commands.length - 1], { kind: 'dispose' });
+  assert.equal(video.listenerCount('seeked'), 0);
+});
+
+test('GobyPcmRingWorkletProcessor handles dispose by clearing buffers and returning false from process(), and reconfigureChannels disposes old node', async () => {
+  // 1. Direct worklet processor verification.
+  class FakeWorkletBase {
+    readonly port = {
+      onmessage: null as ((ev: MessageEvent<PcmWorkletCommand>) => void) | null,
+    } as unknown as MessagePort;
+    process(): boolean {
+      return true;
+    }
+  }
+  const ProcessorCtor = createPcmWorkletProcessorCtor(
+    FakeWorkletBase as unknown as Parameters<typeof createPcmWorkletProcessorCtor>[0],
+  );
+  const proc = new ProcessorCtor({
+    processorOptions: { channels: 2, sampleRate: 48_000, capacityFrames: 4800 },
+  });
+
+  // Push non-zero audio and start playback -> process() outputs audio and returns true.
+  proc.port.onmessage!({
+    data: {
+      kind: 'push',
+      channels: [new Float32Array(256).fill(0.5), new Float32Array(256).fill(-0.5)],
+      frames: 256,
+      ptsSec: 0,
+      sampleRate: 48_000,
+    },
+  } as MessageEvent<PcmWorkletCommand>);
+  proc.port.onmessage!({
+    data: { kind: 'sync', videoTimeSec: 0, playing: true, playbackRate: 1 },
+  } as MessageEvent<PcmWorkletCommand>);
+
+  const activeOut = [new Float32Array(128), new Float32Array(128)];
+  assert.equal(proc.process([], [activeOut], {}), true);
+  approx(activeOut[0]![127]!, 0.5);
+
+  // Send dispose -> process() zeroes output and returns false so Web Audio can GC the processor.
+  proc.port.onmessage!({ data: { kind: 'dispose' } } as MessageEvent<PcmWorkletCommand>);
+  assert.equal(proc.port.onmessage, null);
+  const disposedOut = [new Float32Array(128).fill(1), new Float32Array(128).fill(1)];
+  assert.equal(proc.process([], [disposedOut], {}), false);
+  assert.equal(disposedOut[0]![0], 0);
+  assert.equal(disposedOut[1]![127], 0);
+
+  // 2. PcmAudioEngine.reconfigureChannels posts { kind: 'dispose' } to superseded node before disconnect.
+  const nodeEvents: Array<{ nodeIdx: number; event: string }> = [];
+  let nodeCount = 0;
+  const engine = new PcmAudioEngine({
+    createAudioContext: () => ({
+      sampleRate: 48_000,
+      state: 'running',
+      destination: { maxChannelCount: 6 },
+      audioWorklet: { async addModule() {} },
+      createGain: () => ({ gain: { value: 1 }, connect() {}, disconnect() {} }),
+      async resume() {},
+      async close() {},
+    }),
+    createWorkletNode: () => {
+      const idx = nodeCount++;
+      return {
+        port: {
+          postMessage(msg) {
+            nodeEvents.push({ nodeIdx: idx, event: `msg:${msg.kind}` });
+          },
+        },
+        connect() {},
+        disconnect() {
+          nodeEvents.push({ nodeIdx: idx, event: 'disconnect' });
+        },
+      };
+    },
+    resolveWorkletModuleUrl: async () => '/assets/audioWorkletProcessor.js',
+  });
+
+  const video = new SimpleMockVideo();
+  await engine.init(video as unknown as HTMLVideoElement, 48_000, 2);
+  nodeEvents.length = 0;
+
+  assert.equal(engine.reconfigureChannels(6, 5.0), true);
+  assert.deepEqual(
+    nodeEvents.filter((e) => e.nodeIdx === 0),
+    [
+      { nodeIdx: 0, event: 'msg:dispose' },
+      { nodeIdx: 0, event: 'disconnect' },
+    ],
+  );
+
+  engine.dispose();
+  assert.deepEqual(
+    nodeEvents.filter((e) => e.nodeIdx === 1).slice(-2),
+    [
+      { nodeIdx: 1, event: 'msg:dispose' },
+      { nodeIdx: 1, event: 'disconnect' },
+    ],
+  );
 });
 
 

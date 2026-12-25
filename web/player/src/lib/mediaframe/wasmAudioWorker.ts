@@ -189,6 +189,7 @@ export type WasmAudioWorkerResponse =
       readonly id: number;
       readonly ok: false;
       readonly error: string;
+      readonly initFailed?: boolean;
     };
 
 interface FallbackStreamState {
@@ -386,7 +387,10 @@ async function ensureModule(
       }
       modInstance = mod;
       return mod;
-    })();
+    })().catch((err: unknown) => {
+      modPromise = null;
+      throw err;
+    });
   }
   return modPromise;
 }
@@ -803,7 +807,12 @@ if (typeof self !== 'undefined' && typeof (self as unknown as Worker).postMessag
       })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
-        workerSelf.postMessage({ id: req.id, ok: false, error: msg } satisfies WasmAudioWorkerResponse);
+        workerSelf.postMessage({
+          id: req.id,
+          ok: false,
+          error: msg,
+          ...(!modInstance ? { initFailed: true } : {}),
+        } satisfies WasmAudioWorkerResponse);
       });
   };
 }

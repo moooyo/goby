@@ -1148,6 +1148,45 @@ func TestDolbyVisionProfiles5_7_8PlanningAcrossClients(t *testing.T) {
 		}
 	})
 
+	t.Run("DV-capable client Tier 3 transcode forces ToneMapSDR for DV Profile 5 and shares cache key with HDR10-only client", func(t *testing.T) {
+		pDV, err := Plan(PlanRequest{
+			Asset:             mkAsset("mkv", "eac3", dvP5),
+			Client:            dvClient,
+			UserMaxBitrateBPS: 8_000_000,
+			AllowTranscode:    true,
+		})
+		if err != nil {
+			t.Fatalf("Plan DV client P5 Tier 3: %v", err)
+		}
+		if pDV.Tier != TierWindowTranscode || !pDV.ToneMapSDR {
+			t.Fatalf("DV client P5 Tier 3 must set ToneMapSDR=true (no DV RPU re-synthesis), got %+v", pDV)
+		}
+
+		pHDR10, err := Plan(PlanRequest{
+			Asset:             mkAsset("mkv", "eac3", dvP5),
+			Client:            hdr10OnlyClient,
+			UserMaxBitrateBPS: 8_000_000,
+			AllowTranscode:    true,
+		})
+		if err != nil {
+			t.Fatalf("Plan HDR10 client P5 Tier 3: %v", err)
+		}
+		if pDV.ProfileHash != pHDR10.ProfileHash {
+			t.Fatalf("DV P5 Tier 3 cache split: dvClient=%q hdr10Client=%q", pDV.ProfileHash, pHDR10.ProfileHash)
+		}
+
+		// Profile 8.1 (HDR10-compatible base layer) still preserves 10-bit HDR10 on Tier 3.
+		pDV81, err := Plan(PlanRequest{
+			Asset:             mkAsset("mkv", "eac3", dvP81),
+			Client:            dvClient,
+			UserMaxBitrateBPS: 8_000_000,
+			AllowTranscode:    true,
+		})
+		if err != nil || pDV81.Tier != TierWindowTranscode || pDV81.ToneMapSDR || pDV81.TargetBitDepth != 10 {
+			t.Fatalf("DV P8.1 Tier 3 should preserve 10-bit HDR10: got (%+v, %v)", pDV81, err)
+		}
+	})
+
 	t.Run("DV-capable client Direct Plays P5, P7, and P8.1", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string

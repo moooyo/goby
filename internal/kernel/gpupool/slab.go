@@ -142,13 +142,27 @@ func (l *slabSlotLease) outSlice(n int) ([]byte, bool) {
 }
 
 func (l *slabSlotLease) release() {
+	l.releaseWithPoison(false)
+}
+
+// poison permanently retires this slot (leaving its bit set in usedMask) while
+// decrementing active so munmap completes once the helper exits. Used when
+// OpCancel times out on a retiring multiplexed helper so no sibling job can
+// reuse this mmap slice while a stuck worker thread may still write to it.
+func (l *slabSlotLease) poison() {
+	l.releaseWithPoison(true)
+}
+
+func (l *slabSlotLease) releaseWithPoison(poison bool) {
 	if l == nil || l.slab == nil || l.released {
 		return
 	}
 	l.released = true
 	s := l.slab
 	s.mu.Lock()
-	s.usedMask &^= uint64(1) << uint(l.idx)
+	if !poison {
+		s.usedMask &^= uint64(1) << uint(l.idx)
+	}
 	if s.active > 0 {
 		s.active--
 	}

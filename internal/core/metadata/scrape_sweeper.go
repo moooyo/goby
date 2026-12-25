@@ -295,7 +295,22 @@ func (s *MetadataScrapeSweeper) Stop() {
 	s.wg.Wait()
 }
 
-// SweepOnce executes one bounded keyset batch sweep and returns the number of
+// metadataScrapeStage orders a keyset batch by container hierarchy so parent
+// series/album external IDs are persisted before child seasons, and seasons
+// before leaves (episodes/movies/tracks).
+func metadataScrapeStage(kind string) int {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "series", "album":
+		return 0
+	case "season":
+		return 1
+	default:
+		return 2
+	}
+}
+
+// SweepOnce executes one bounded keyset batch sweep, staged by container
+// hierarchy (series/album -> season -> leaves), and returns the number of
 // items scraped, the safe next cursor ID, and whether more pending items remain.
 func (s *MetadataScrapeSweeper) SweepOnce(ctx context.Context, afterID int64) (processed int, nextAfterID int64, more bool, err error) {
 	if s == nil || s.repo == nil || s.cfg.Process == nil {
@@ -313,56 +328,78 @@ func (s *MetadataScrapeSweeper) SweepOnce(ctx context.Context, afterID int64) (p
 	}
 	more = len(batch) >= s.cfg.BatchSize
 
-	workers := min(s.cfg.Concurrency, len(batch))
-	if workers <= 1 {
-		nextAfterID = afterID
-		for _, item := range batch {
-			if ctx.Err() != nil {
-				return processed, nextAfterID, true, ctx.Err()
-			}
-			if s.cfg.PlaybackPressure != nil && s.cfg.PlaybackPressure() {
-				return processed, nextAfterID, true, nil
-			}
-			if pErr := s.processOne(ctx, item); pErr == nil {
-				processed++
-			}
-			nextAfterID = item.ItemID
-		}
-		return processed, nextAfterID, more, nil
+	var stages [3][]int
+	for i := range batch {
+		st := metadataScrapeStage(batch[i].Kind)
+		stages[st] = append(stages[st], i)
 	}
 
 	attempted := make([]atomic.Bool, len(batch))
 	var (
-		nextIdx        atomic.Int64
 		processedCount atomic.Int64
 		interrupted    atomic.Bool
-		wg             sync.WaitGroup
 	)
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				if ctx.Err() != nil {
+
+	for _, stage := range stages {
+		if len(stage) == 0 {
+			continue
+		}
+		if ctx.Err() != nil || (s.cfg.PlaybackPressure != nil && s.cfg.PlaybackPressure()) {
+			interrupted.Store(true)
+			break
+		}
+		workers := min(s.cfg.Concurrency, len(stage))
+		if workers <= 1 {
+			for _, origIdx := range stage {
+				if ctx.Err() != nil || (s.cfg.PlaybackPressure != nil && s.cfg.PlaybackPressure()) {
 					interrupted.Store(true)
-					return
+					break
 				}
-				if s.cfg.PlaybackPressure != nil && s.cfg.PlaybackPressure() {
-					interrupted.Store(true)
-					return
-				}
-				idx := int(nextIdx.Add(1) - 1)
-				if idx >= len(batch) {
-					return
-				}
-				attempted[idx].Store(true)
-				if pErr := s.processOne(ctx, batch[idx]); pErr == nil {
+				attempted[origIdx].Store(true)
+				if pErr := s.processOne(ctx, batch[origIdx]); pErr == nil {
 					processedCount.Add(1)
 				}
 			}
-		}()
+			if interrupted.Load() {
+				break
+			}
+			continue
+		}
+
+		var (
+			nextIdx atomic.Int64
+			wg      sync.WaitGroup
+		)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					if ctx.Err() != nil {
+						interrupted.Store(true)
+						return
+					}
+					if s.cfg.PlaybackPressure != nil && s.cfg.PlaybackPressure() {
+						interrupted.Store(true)
+						return
+					}
+					si := int(nextIdx.Add(1) - 1)
+					if si >= len(stage) {
+						return
+					}
+					origIdx := stage[si]
+					attempted[origIdx].Store(true)
+					if pErr := s.processOne(ctx, batch[origIdx]); pErr == nil {
+						processedCount.Add(1)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if interrupted.Load() {
+			break
+		}
 	}
-	wg.Wait()
 
 	processed = int(processedCount.Load())
 	nextAfterID = afterID
@@ -385,28 +422,33 @@ func (s *MetadataScrapeSweeper) SweepOnce(ctx context.Context, afterID int64) (p
 
 func (s *MetadataScrapeSweeper) processOne(ctx context.Context, item PendingMetadataScrapeItem) error {
 	err := s.cfg.Process(ctx, item)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		if ctx.Err() == nil {
-			delay := metadataScrapeRetryDelay(item.Attempts + 1)
-			if rErr := s.repo.RecordMetadataScrapeFailure(ctx, item.ItemID, delay); rErr != nil && s.cfg.Logger != nil {
-				s.cfg.Logger.Warn("metadata scrape sweep record failure error",
-					"item_id", item.ItemID,
-					"err", rErr,
-				)
-			}
-			if s.cfg.Logger != nil {
-				s.cfg.Logger.Warn("metadata scrape sweep item failed",
-					"item_id", item.ItemID,
-					"kind", item.Kind,
-					"attempt", item.Attempts+1,
-					"retry_after", delay,
-					"err", err,
-				)
-			}
-		}
-		return err
+	if err == nil {
+		// Successful Process calls (Service.RunScraper -> UpdateFromProvider) already
+		// clear metadata_scrape_pending in their single coalesced catalog_items UPDATE.
+		return nil
 	}
-	return s.repo.MarkMetadataScrapeDone(ctx, item.ItemID)
+	if errors.Is(err, ErrNotFound) {
+		return s.repo.MarkMetadataScrapeDone(ctx, item.ItemID)
+	}
+	if ctx.Err() == nil {
+		delay := metadataScrapeRetryDelay(item.Attempts + 1)
+		if rErr := s.repo.RecordMetadataScrapeFailure(ctx, item.ItemID, delay); rErr != nil && s.cfg.Logger != nil {
+			s.cfg.Logger.Warn("metadata scrape sweep record failure error",
+				"item_id", item.ItemID,
+				"err", rErr,
+			)
+		}
+		if s.cfg.Logger != nil {
+			s.cfg.Logger.Warn("metadata scrape sweep item failed",
+				"item_id", item.ItemID,
+				"kind", item.Kind,
+				"attempt", item.Attempts+1,
+				"retry_after", delay,
+				"err", err,
+			)
+		}
+	}
+	return err
 }
 
 func (s *MetadataScrapeSweeper) run(ctx context.Context) {

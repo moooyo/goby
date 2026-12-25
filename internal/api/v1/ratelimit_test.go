@@ -192,21 +192,30 @@ func (r *memAuthRepo) RevokeSession(_ context.Context, sessionID int64, revokedA
 	return identity.ErrNotFound
 }
 
-func (r *memAuthRepo) UpdatePasswordHash(_ context.Context, userID int64, hash string, now time.Time) (identity.UserAuthState, error) {
+func (r *memAuthRepo) UpdatePasswordHash(_ context.Context, userID int64, hash string, now time.Time) (identity.UserAuthState, []int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.updateErr != nil {
-		return identity.UserAuthState{}, r.updateErr
+		return identity.UserAuthState{}, nil, r.updateErr
 	}
 	u, ok := r.users[userID]
 	if !ok {
-		return identity.UserAuthState{}, identity.ErrNotFound
+		return identity.UserAuthState{}, nil, identity.ErrNotFound
 	}
 	u.PasswordHash = hash
 	u.AuthGen++
 	u.UpdatedAt = now
 	r.users[userID] = u
-	return u.AuthState(), nil
+	var revokedIDs []int64
+	for k, s := range r.sessions {
+		if s.UserID == userID && s.RevokedAt == nil {
+			t := now
+			s.RevokedAt = &t
+			r.sessions[k] = s
+			revokedIDs = append(revokedIDs, s.ID)
+		}
+	}
+	return u.AuthState(), revokedIDs, nil
 }
 
 func (r *memAuthRepo) UpdateUserUIPrefs(_ context.Context, userID int64, uiPrefs map[string]any, now time.Time) (identity.User, error) {

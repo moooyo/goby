@@ -32,6 +32,7 @@ func (h *Handler) registerCatalogBrowseRoute(reg *httpedge.Registry) {
 			{Name: "kind", EnumTypeName: "ItemKind"},
 			{Name: "library_id", Type: "integer", Format: "int64"},
 			{Name: "favorite", Type: "boolean"},
+			{Name: "watched", Type: "boolean"},
 			{Name: "genre", Type: "string"},
 			{Name: "person_id", Type: "integer", Format: "int64"},
 			{Name: "year", Type: "integer"},
@@ -152,6 +153,9 @@ func (h *Handler) handleBrowseCatalog(w http.ResponseWriter, r *http.Request, pr
 	}
 	if filter.Favorite, ok = parseOptionalBoolQuery(r, "favorite"); !ok {
 		return CatalogBrowseResponse{}, httpedge.BadRequest("invalid favorite parameter")
+	}
+	if filter.Watched, ok = parseOptionalBoolQuery(r, "watched"); !ok {
+		return CatalogBrowseResponse{}, httpedge.BadRequest("invalid watched parameter")
 	}
 	if filter.Offset, ok = httpedge.ParseIntQuery(r, "offset", 0, 0, 1_000_000); !ok {
 		return CatalogBrowseResponse{}, httpedge.BadRequest("invalid offset parameter")

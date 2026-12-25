@@ -29,6 +29,7 @@ export interface PlaybackAdapter {
   selectVideoVariant(target: 'auto' | number): boolean;
   setNightMode?(enabled: boolean): boolean | void;
   isDirectPcmActive?(): boolean;
+  isDirectPcmPending?(): boolean;
   dispose(): void;
 }
 
@@ -317,6 +318,20 @@ export class MsePlaybackAdapter extends BaseVideoPlaybackAdapter {
 
   isDirectPcmActive(): boolean {
     return this.nativePlayer?.isDirectPcmActive() ?? false;
+  }
+
+  isDirectPcmPending(): boolean {
+    const manifest = this.ctx.session.native_stream;
+    if (!manifest?.video) return false;
+    if (this.nativePlayer) {
+      return this.nativePlayer.isDirectPcmPending();
+    }
+    const requested =
+      this.ctx.initialAudioTrackIdx !== undefined
+        ? manifest.audio_tracks?.find((a) => a.index === this.ctx.initialAudioTrackIdx)
+        : undefined;
+    const track = requested ?? manifest.audio;
+    return Boolean(track?.wasm_raw);
   }
 
   protected override teardownEngine(): void {

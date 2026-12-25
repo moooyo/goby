@@ -59,27 +59,7 @@ type TrustedProxyMatcher struct {
 
 // NewTrustedProxyMatcher parses IP addresses and CIDR prefixes into a reusable matcher.
 func NewTrustedProxyMatcher(entries []string) TrustedProxyMatcher {
-	if len(entries) == 0 {
-		return TrustedProxyMatcher{}
-	}
-	prefixes := make([]netip.Prefix, 0, len(entries))
-	for _, raw := range entries {
-		entry := strings.TrimSpace(raw)
-		if entry == "" {
-			continue
-		}
-		if strings.Contains(entry, "/") {
-			if p, err := netip.ParsePrefix(entry); err == nil {
-				prefixes = append(prefixes, p.Masked())
-			}
-			continue
-		}
-		if addr, err := netip.ParseAddr(entry); err == nil {
-			addr = addr.Unmap().WithZone("")
-			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
-		}
-	}
-	return TrustedProxyMatcher{prefixes: prefixes}
+	return TrustedProxyMatcher{prefixes: identity.ParseTrustedProxyPrefixes(entries)}
 }
 
 // ContainsRequest reports whether r.RemoteAddr belongs to a configured trusted proxy.
@@ -95,13 +75,7 @@ func (m TrustedProxyMatcher) ContainsRequest(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	addr = addr.Unmap().WithZone("")
-	for _, p := range m.prefixes {
-		if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return identity.IsTrustedProxyAddr(addr, m.prefixes)
 }
 
 // IsSecureRequest reports whether r arrived over direct TLS or via a trusted

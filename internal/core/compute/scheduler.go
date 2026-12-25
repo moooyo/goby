@@ -537,6 +537,111 @@ func (s *Scheduler) ObserveCachedSegment(rawReq SegmentRequest) {
 	s.observeCachedDemand(req, streamIdentityFor(req))
 }
 
+// ObserveCachedSegmentWithPrefetch updates committed media-segment demand for a
+// warm cache hit served outside Scheduler and, when the session crosses its 50%
+// batch watermark with an uncached gap ahead, lazily invokes buildPrefetchReq
+// inside the async prefetch goroutine to fetch the next batch.
+//
+// Steady-state warm hits below the watermark (or when the next batch is already
+// warm/in-flight) never invoke buildPrefetchReq.
+func (s *Scheduler) ObserveCachedSegmentWithPrefetch(
+	rawReq SegmentRequest,
+	buildPrefetchReq func(ctx context.Context) (SegmentRequest, error),
+) {
+	if rawReq.SessionID <= 0 || rawReq.SegmentIndex < 0 {
+		return
+	}
+	req, err := rawReq.normalized()
+	if err != nil {
+		return
+	}
+	sKey := streamIdentityFor(req)
+	s.observeCachedDemand(req, sKey)
+	if buildPrefetchReq != nil && !req.SeekByTime {
+		s.maybePrefetchNextBatchWithBuilder(req, sKey, buildPrefetchReq)
+	}
+}
+
+type startWindowClass struct {
+	isJumpStart bool
+	inSeekBurst bool
+}
+
+func (s *Scheduler) classifyStartWindow(
+	state laneIntentState,
+	req SegmentRequest,
+	sKey streamIdentity,
+	isSeek bool,
+	now time.Time,
+) startWindowClass {
+	isSeq := state.hasStreamHistory &&
+		!req.SeekByTime &&
+		state.lastStreamKey == sKey &&
+		req.SegmentIndex >= state.lastStartSeg &&
+		req.SegmentIndex <= state.lastNextSeq
+	isNonSeqJump := state.hasStreamHistory && !isSeq
+	isJump := req.SeekByTime || isNonSeqJump || (isSeek && !isSeq)
+	inBurst := s.cfg.SeekBurstWindow > 0 && isJump &&
+		!state.lastSeekAt.IsZero() && now.Sub(state.lastSeekAt) <= s.cfg.SeekBurstWindow
+	return startWindowClass{
+		isJumpStart: isJump,
+		inSeekBurst: inBurst,
+	}
+}
+
+func (s *Scheduler) applyJumpAndBurstClampLocked(
+	req *SegmentRequest,
+	sess *sessionState,
+	inSeekBurst bool,
+	now time.Time,
+	commitJump bool,
+) {
+	if req.SeekByTime && s.defaultBatchSize() > 1 {
+		limit := true
+		if req.SessionID > 0 && req.IntentRevision > 0 {
+			state := s.intentStates[sess.laneKey]
+			limit = state.noteJump(now, req.SegmentIndex)
+			if commitJump {
+				s.setIntentStateLocked(sess.laneKey, state)
+			}
+		}
+		// Under contention (queued waiters or another foreground session
+		// starting while slots are saturated), the next viewer's requested
+		// segment takes precedence over speculative work after even a first jump.
+		if limit || s.fgWaiters.Load() > 0 || (s.usedSlots >= s.cfg.MaxPoolSlots && s.fgPendingStarts > sess.pendingCount) {
+			req.MaxBatchSegments = 1
+		} else {
+			req.SeekByTime = false // record the normal prefetch window
+		}
+	}
+	if inSeekBurst && req.SegmentIndex >= 0 {
+		req.MaxBatchSegments = 1
+	}
+}
+
+func (s *Scheduler) applyPeerAndContentionClampLocked(
+	req *SegmentRequest,
+	sKey streamIdentity,
+	baseBatch int,
+	cacheLimit int,
+	isJumpStart bool,
+	useAudioPool bool,
+) {
+	if clamped := s.clampBatchAgainstPeersLocked(sKey, req.SegmentIndex, cacheLimit); clamped > 0 && clamped < baseBatch {
+		req.MaxBatchSegments = clamped
+		s.overlapSaves.Add(int64(baseBatch - clamped))
+	}
+	if !useAudioPool && s.hasForegroundWaitersLocked() {
+		contendedCap := 1
+		if !isJumpStart {
+			contendedCap = contendedSequentialBatchSegments
+		}
+		if req.MaxBatchSegments <= 0 || req.MaxBatchSegments > contendedCap {
+			req.MaxBatchSegments = contendedCap
+		}
+	}
+}
+
 func (s *Scheduler) openCachedHandle(ctx context.Context, key segcache.SegmentKey) (*segcache.SegmentHandle, bool) {
 	h, err := segcache.OpenSegment(ctx, s.cache, key)
 	if err != nil {
@@ -795,30 +900,9 @@ func (s *Scheduler) streamSegment(
 				seekReq := req
 				now := s.nowTime()
 				state := s.intentStates[sess.laneKey]
-				isSequentialContinuation := state.hasStreamHistory &&
-					!req.SeekByTime &&
-					state.lastStreamKey == sKey &&
-					req.SegmentIndex >= state.lastStartSeg &&
-					req.SegmentIndex <= state.lastNextSeq
-				isNonSequentialJump := state.hasStreamHistory && !isSequentialContinuation
-				isJumpStart := req.SeekByTime || isNonSequentialJump || !isSequentialContinuation
-				inSeekBurst := s.cfg.SeekBurstWindow > 0 && isJumpStart &&
-					!state.lastSeekAt.IsZero() && now.Sub(state.lastSeekAt) <= s.cfg.SeekBurstWindow
-				if seekReq.SeekByTime && s.defaultBatchSize() > 1 {
-					probeState := state
-					limit := true
-					if req.IntentRevision > 0 {
-						limit = probeState.noteJump(now, req.SegmentIndex)
-					}
-					if limit || s.fgWaiters.Load() > 0 || (s.usedSlots >= s.cfg.MaxPoolSlots && s.fgPendingStarts > sess.pendingCount) {
-						seekReq.MaxBatchSegments = 1
-					} else {
-						seekReq.SeekByTime = false
-					}
-				}
-				if inSeekBurst {
-					seekReq.MaxBatchSegments = 1
-				}
+				winClass := s.classifyStartWindow(state, req, sKey, true, now)
+				isJumpStart, inSeekBurst := winClass.isJumpStart, winClass.inSeekBurst
+				s.applyJumpAndBurstClampLocked(&seekReq, sess, inSeekBurst, now, false)
 
 				canInPlace := true
 				var cacheLimit int
@@ -844,19 +928,7 @@ func (s *Scheduler) streamSegment(
 						canInPlace = false
 					} else {
 						ctrl = latestCtrl
-						if clamped := s.clampBatchAgainstPeersLocked(sKey, seekReq.SegmentIndex, cacheLimit); clamped > 0 && clamped < b {
-							seekReq.MaxBatchSegments = clamped
-							s.overlapSaves.Add(int64(b - clamped))
-						}
-						if s.hasForegroundWaitersLocked() {
-							contendedCap := 1
-							if !isJumpStart {
-								contendedCap = contendedSequentialBatchSegments
-							}
-							if seekReq.MaxBatchSegments <= 0 || seekReq.MaxBatchSegments > contendedCap {
-								seekReq.MaxBatchSegments = contendedCap
-							}
-						}
+						s.applyPeerAndContentionClampLocked(&seekReq, sKey, b, cacheLimit, isJumpStart, false)
 					}
 				}
 
@@ -910,12 +982,19 @@ func (s *Scheduler) streamSegment(
 
 					if seekErr := ctrl.SendSeek(seekSpec); seekErr != nil {
 						s.unsubscribeFromStream(sess, subRef, false)
+						if isSubCanceled(subRef.cancelCh) || errors.Is(seekErr, ErrStaleSeekEpoch) {
+							return false, 0, ErrPreempted
+						}
 						s.mu.Lock()
 						var oldSt *activeStream
-						if sess.stream == st {
+						superseded := isSubCanceled(subRef.cancelCh) || st.activeSeekEpoch() != nextEpoch
+						if !superseded && sess.stream == st {
 							oldSt = s.detachSessionStreamLocked(sess, true, false)
 						}
 						s.mu.Unlock()
+						if superseded {
+							return false, 0, ErrPreempted
+						}
 						if oldSt != nil {
 							select {
 							case <-oldSt.done:
@@ -971,17 +1050,9 @@ func (s *Scheduler) streamSegment(
 		isJumpStart := req.SeekByTime || isSeek
 		if req.SegmentIndex >= 0 && req.SessionID > 0 {
 			state := s.intentStates[sess.laneKey]
-			isSequentialContinuation := state.hasStreamHistory &&
-				!req.SeekByTime &&
-				state.lastStreamKey == sKey &&
-				req.SegmentIndex >= state.lastStartSeg &&
-				req.SegmentIndex <= state.lastNextSeq
-			isNonSequentialJump := state.hasStreamHistory && !isSequentialContinuation
-			isJumpStart = req.SeekByTime || isNonSequentialJump || (isSeek && !isSequentialContinuation)
+			winClass := s.classifyStartWindow(state, req, sKey, isSeek, now)
+			isJumpStart, inSeekBurst = winClass.isJumpStart, winClass.inSeekBurst
 			if s.cfg.SeekBurstWindow > 0 && isJumpStart {
-				if !state.lastSeekAt.IsZero() && now.Sub(state.lastSeekAt) <= s.cfg.SeekBurstWindow {
-					inSeekBurst = true
-				}
 				state.lastSeekAt = now
 			}
 			state.hasStreamHistory = true
@@ -1056,7 +1127,10 @@ func (s *Scheduler) streamSegment(
 			abortPending()
 			return false, 0, ErrPreempted
 		}
-		var yieldedHandle *gpupool.Handle
+		var (
+			yieldedHandle *gpupool.Handle
+			yieldedWaiter *slotWaiter
+		)
 		if sess.holdsSlot && s.shouldYieldReusedSlotLocked() {
 			sess.holdsSlot = false
 			yieldedHandle = sess.pinnedHandle
@@ -1065,13 +1139,16 @@ func (s *Scheduler) streamSegment(
 			if oldStream != nil && oldStream.warmStreamKey != "" {
 				releasedWarmKey = oldStream.warmStreamKey
 			}
-			s.releaseSlotWithAffinityLocked(false, releasedWarmKey)
+			yieldedWaiter = s.releaseSlotDeferredLocked(false, releasedWarmKey)
 		}
 		useAudioPool := s.usesDedicatedAudioPool(req.Mode)
 		needAudioSlot := useAudioPool && !sess.holdsAudioSlot
 		needSlot := !useAudioPool && !sess.holdsSlot
 		s.mu.Unlock()
 		yieldedHandle.Release()
+		if yieldedWaiter != nil {
+			yieldedWaiter.grantCh <- struct{}{}
+		}
 
 		acquiredAudioSlot := false
 		releaseAudioIfHeld := func() {
@@ -1209,27 +1286,7 @@ func (s *Scheduler) streamSegment(
 		// The first cold alias often starts a normal viewing run. Limit only
 		// repeated jumps on the same lane, not a producer already shared by
 		// other viewers. Unversioned demands have no reliable intent history.
-		if startReq.SeekByTime && s.defaultBatchSize() > 1 {
-			limit := true
-			if req.SessionID > 0 && req.IntentRevision > 0 {
-				state := s.intentStates[sess.laneKey]
-				limit = state.noteJump(s.nowTime(), req.SegmentIndex)
-				s.setIntentStateLocked(sess.laneKey, state)
-			}
-			// Under contention (queued waiters or another foreground session
-			// starting while slots are saturated), the next viewer's requested
-			// segment takes precedence over speculative work after even a first jump.
-			if limit || s.fgWaiters.Load() > 0 || (s.usedSlots >= s.cfg.MaxPoolSlots && s.fgPendingStarts > sess.pendingCount) {
-				startReq.MaxBatchSegments = 1
-			} else {
-				startReq.SeekByTime = false // record the normal prefetch window
-			}
-		}
-		// Rapid back-to-back seeks within SeekBurstWindow clamp to a single segment
-		// so scrubbing never wastes GPU time on speculative lookahead.
-		if inSeekBurst && req.SegmentIndex >= 0 {
-			startReq.MaxBatchSegments = 1
-		}
+		s.applyJumpAndBurstClampLocked(&startReq, sess, inSeekBurst, s.nowTime(), true)
 		// Probe the cache outside s.mu, then refine against in-flight peers.
 		var cacheLimit int
 		if b := s.effectiveBatchSize(startReq); b > 1 {
@@ -1257,19 +1314,7 @@ func (s *Scheduler) streamSegment(
 				abortPending()
 				return false, 0, ErrPreempted
 			}
-			if clamped := s.clampBatchAgainstPeersLocked(sKey, startReq.SegmentIndex, cacheLimit); clamped > 0 && clamped < b {
-				startReq.MaxBatchSegments = clamped
-				s.overlapSaves.Add(int64(b - clamped))
-			}
-			if !useAudioPool && s.hasForegroundWaitersLocked() {
-				contendedCap := 1
-				if !isJumpStart {
-					contendedCap = contendedSequentialBatchSegments
-				}
-				if startReq.MaxBatchSegments <= 0 || startReq.MaxBatchSegments > contendedCap {
-					startReq.MaxBatchSegments = contendedCap
-				}
-			}
+			s.applyPeerAndContentionClampLocked(&startReq, sKey, b, cacheLimit, isJumpStart, useAudioPool)
 		}
 		streamParent := reqid.WithContext(s.baseCtx, reqid.FromContext(ctx))
 		st := newActiveStream(streamParent, sess.id, sKey, startReq.SegmentIndex)
@@ -1434,7 +1479,7 @@ func (s *Scheduler) releaseSession(sessionID int64, intentRevision int64) {
 		}
 		detached, cl := s.detachSessionLaneLocked(lKey)
 		oldStreams = append(oldStreams, detached...)
-		if cl.handle != nil || cl.audioSlot {
+		if cl.nonEmpty() {
 			cleanups = append(cleanups, cl)
 		}
 	}

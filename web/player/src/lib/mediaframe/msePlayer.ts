@@ -341,8 +341,41 @@ export class NativeMediaFramePlayer {
       if (!target.wasm_raw) {
         return false;
       }
-    } else if (audioPipeline?.queue && !audioPipeline.queue.canChangeType(nextMime)) {
-      return false;
+    } else if (audioPipeline?.queue) {
+      if (Boolean(audioPipeline.track.wasm_raw) !== Boolean(target.wasm_raw)) {
+        return false;
+      }
+      if (!audioPipeline.queue.canChangeType(nextMime)) {
+        return false;
+      }
+    } else {
+      // While phase === 'opening' (before sourceopen builds TrackPipelines), validate
+      // against the initial/pending audio track so cross-pipeline (wasm_raw <-> CMAF)
+      // or incompatible CMAF codec switches cleanly renegotiate instead of stalling.
+      const baseTrack = this.initialAudioTrack;
+      if (!baseTrack) {
+        return false;
+      }
+      const pendingTrack =
+        this.fsm.pendingAudioTrackIdx !== null
+          ? this.audioTracks.find((a) => a.index === this.fsm.pendingAudioTrackIdx)
+          : undefined;
+      if (
+        Boolean(baseTrack.wasm_raw) !== Boolean(target.wasm_raw) ||
+        (pendingTrack && Boolean(pendingTrack.wasm_raw) !== Boolean(target.wasm_raw))
+      ) {
+        return false;
+      }
+      if (!baseTrack.wasm_raw) {
+        const baseMime = trackMimeType('audio', baseTrack.codec);
+        const pendingMime = pendingTrack ? trackMimeType('audio', pendingTrack.codec) : baseMime;
+        const supportsChangeType =
+          typeof SourceBuffer === 'function' &&
+          typeof SourceBuffer.prototype?.changeType === 'function';
+        if ((nextMime !== baseMime || nextMime !== pendingMime) && !supportsChangeType) {
+          return false;
+        }
+      }
     }
 
     const nowSec = Math.max(0, this.video.currentTime);
@@ -361,6 +394,17 @@ export class NativeMediaFramePlayer {
 
   isDirectPcmActive(): boolean {
     return this.tracks.some((tp) => tp.pcmEngine !== null);
+  }
+
+  isDirectPcmPending(): boolean {
+    return (
+      this.fsm.phase === 'opening' &&
+      Boolean(
+        this.manifest.video &&
+          this.initialAudioTrack?.wasm_raw &&
+          this.isDirectPcmRuntimeSupported(),
+      )
+    );
   }
 
   setNightMode(enabled: boolean): boolean {

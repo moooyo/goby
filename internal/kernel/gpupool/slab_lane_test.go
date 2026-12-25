@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -637,4 +638,173 @@ func TestMultiplexedCancelTimeoutDrainsHealthySiblingsAndHardKillsOnCeiling(t *t
 			t.Fatal("drain ceiling watchdog did not kill retiring helper in time")
 		}
 	})
+}
+
+func TestSlabSlotPoisoningAndUnmap(t *testing.T) {
+	slab, err := newHelperSlab(2)
+	if err != nil {
+		t.Fatalf("newHelperSlab: %v", err)
+	}
+
+	s0, ok := slab.acquireSlot()
+	if !ok || s0.idx != 0 {
+		t.Fatalf("acquireSlot(0) = (%+v, %v)", s0, ok)
+	}
+	s1, ok := slab.acquireSlot()
+	if !ok || s1.idx != 1 {
+		t.Fatalf("acquireSlot(1) = (%+v, %v)", s1, ok)
+	}
+
+	// Poisoning slot 0 must keep bit 0 permanently set in usedMask while
+	// decrementing active so munmap completes once slot 1 finishes and slab closes.
+	s0.poison()
+	slab.mu.Lock()
+	maskAfterPoison := slab.usedMask
+	activeAfterPoison := slab.active
+	slab.mu.Unlock()
+	if maskAfterPoison&(1<<uint(s0.idx)) == 0 {
+		t.Fatalf("poisoned slot %d bit cleared in usedMask: %b", s0.idx, maskAfterPoison)
+	}
+	if activeAfterPoison != 1 {
+		t.Fatalf("active after poison = %d, want 1", activeAfterPoison)
+	}
+
+	// No sibling may acquire the poisoned slot even though active < slotCount.
+	if _, acquired := slab.acquireSlot(); acquired {
+		t.Fatal("expected poisoned slot 0 not to be reacquired")
+	}
+
+	// Releasing slot 1 allows reacquisition of slot 1 only, never poisoned slot 0.
+	s1.release()
+	s1Again, ok := slab.acquireSlot()
+	if !ok || s1Again.idx != 1 {
+		t.Fatalf("expected reacquire of slot 1 only, got idx=%d ok=%v", s1Again.idx, ok)
+	}
+
+	// Close while s1Again is active: must stay mapped until s1Again releases, then unmap.
+	slab.close()
+	slab.mu.Lock()
+	unmappedWhileActive := slab.unmapped
+	slab.mu.Unlock()
+	if unmappedWhileActive {
+		t.Fatal("slab unmapped while slot 1 still active")
+	}
+
+	s1Again.release()
+	slab.mu.Lock()
+	unmappedAfterDrain := slab.unmapped
+	slab.mu.Unlock()
+	if !unmappedAfterDrain {
+		t.Fatal("expected slab to unmap once closed and all non-poisoned leases drained")
+	}
+}
+
+func TestMultiplexedCancelTimeoutPoisonsSlabSlot(t *testing.T) {
+	wrapper := writeSlabMockWrapper(t)
+	p := New(Config{
+		HelperBin:                  wrapper,
+		PoolSize:                   1,
+		MinWarmProcs:               1,
+		MaxConcurrentJobsPerHelper: 2,
+		EnableSlabIPC:              true,
+		CancelTimeout:              60 * time.Millisecond,
+		MultiplexDrainTimeout:      2 * time.Second,
+		AcquireWait:                2 * time.Second,
+		Hardware:                   hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = p.Close(context.Background()) }()
+
+	p.mu.Lock()
+	var origHelper *warmHelper
+	for h := range p.allHelpers {
+		origHelper = h
+	}
+	p.mu.Unlock()
+	if origHelper == nil || origHelper.slab == nil {
+		t.Fatal("expected initial warm helper with active slab")
+	}
+
+	stuckCtx, stuckCancel := context.WithCancel(ctx)
+	stuckDone := make(chan error, 1)
+	go func() {
+		_, err := p.RunJobWithFDsInLane(
+			stuckCtx,
+			helperwire.LaneInteractive,
+			helperwire.JobKindResizeImage,
+			map[string]any{"job_id": "stuck-slab", "sleep_ms": 5000, "ignore_cancel": true},
+			nil,
+			bytes.NewReader([]byte("stuck-payload")),
+			true,
+			func(r io.Reader) (bool, error) { _, cerr := io.Copy(io.Discard, r); return false, cerr },
+		)
+		stuckDone <- err
+	}()
+
+	siblingDone := make(chan error, 1)
+	go func() {
+		_, err := p.RunJobWithFDsInLane(
+			ctx,
+			helperwire.LaneInteractive,
+			helperwire.JobKindResizeImage,
+			map[string]any{"job_id": "sibling-slab", "sleep_ms": 300},
+			nil,
+			bytes.NewReader([]byte("sibling-payload")),
+			true,
+			func(r io.Reader) (bool, error) { _, cerr := io.Copy(io.Discard, r); return false, cerr },
+		)
+		siblingDone <- err
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && p.Stats().Busy < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if p.Stats().Busy < 2 {
+		stuckCancel()
+		t.Fatalf("expected 2 busy jobs, got %+v", p.Stats())
+	}
+
+	stuckCancel()
+	if err := <-stuckDone; err == nil {
+		t.Fatal("expected cancel error from stuck job")
+	}
+
+	// While the sibling is still draining on origHelper, the timed-out slot bit
+	// must remain poisoned in origHelper.slab.usedMask while active == 1!
+	origHelper.slab.mu.Lock()
+	mask := origHelper.slab.usedMask
+	active := origHelper.slab.active
+	origHelper.slab.mu.Unlock()
+	if mask != 0b11 {
+		t.Fatalf("expected both slot bits set (1 active + 1 poisoned), got usedMask=%b active=%d", mask, active)
+	}
+	if active != 1 {
+		t.Fatalf("expected active=1 while sibling drains after stuck slot poisoned, got %d", active)
+	}
+
+	if err := <-siblingDone; err != nil {
+		t.Fatalf("healthy sibling failed: %v", err)
+	}
+}
+
+func TestProbeHardwareWithHelperLogsStderrOnFailure(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "fail-probe.sh")
+	body := "#!/bin/sh\necho 'vaInitialize failed: permission denied on /dev/dri/renderD128' >&2\nexit 1\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	hw, sw := ProbeHardwareWithHelperLogged(context.Background(), script, hwspec.BackendVAAPI, "/dev/dri/renderD128", logger)
+	if hw.Backend != hwspec.BackendSoftware || len(sw) != 0 {
+		t.Fatalf("got (%+v, %v), want software fallback", hw, sw)
+	}
+	if !strings.Contains(logBuf.String(), "vaInitialize failed: permission denied") {
+		t.Fatalf("expected bounded stderr logged via slog.Warn, got %q", logBuf.String())
+	}
 }

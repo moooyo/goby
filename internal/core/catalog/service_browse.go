@@ -195,11 +195,53 @@ func (s *Service) ListFacets(ctx context.Context, access UserAccess, libraryID i
 	if len(libIDs) == 0 {
 		return empty, nil
 	}
+	if !slices.IsSorted(libIDs) {
+		slices.Sort(libIDs)
+	}
 
 	if facetRepo, ok := s.repo.(interface {
 		QueryFacets(context.Context, UserAccess, []int64, []ItemKind) (CatalogFacets, error)
 	}); ok {
-		return facetRepo.QueryFacets(ctx, access, libIDs, kinds)
+		if s.queryCache == nil {
+			return facetRepo.QueryFacets(ctx, access, libIDs, kinds)
+		}
+		catGen := s.catalogGenForLibraries(access, libIDs)
+		sortedKinds, kindsHash := normalizeCacheKinds(kinds)
+		policy, policyHash := normalizeAccessPolicy(access)
+		key := facetsCacheKey{
+			allLibs:    access.AllLibraries && libraryID == 0,
+			libsHash:   hashLibraryIDs(libIDs),
+			kindsHash:  kindsHash,
+			policyHash: policyHash,
+		}
+		if cached, hit := s.queryCache.GetFacets(key, libIDs, sortedKinds, policy, catGen); hit {
+			return cached, nil
+		}
+		queryLibs := slices.Clone(libIDs)
+		load := func(work context.Context) (CatalogFacets, error) {
+			if cached, hit := s.queryCache.GetFacets(key, queryLibs, sortedKinds, policy, catGen); hit {
+				return cached, nil
+			}
+			loaded, qErr := facetRepo.QueryFacets(work, access, queryLibs, sortedKinds)
+			if qErr != nil {
+				return empty, qErr
+			}
+			if s.catalogGenForLibraries(access, queryLibs) == catGen {
+				s.queryCache.SetFacets(key, queryLibs, sortedKinds, policy, catGen, loaded)
+			}
+			return loaded, nil
+		}
+		if s.facetsFlight != nil {
+			res, qErr, shared := s.facetsFlight.DoShared(ctx, facetsFlightKey{key: key, catGen: catGen}, load)
+			if qErr != nil {
+				return empty, qErr
+			}
+			if shared {
+				return cloneCatalogFacets(res), nil
+			}
+			return res, nil
+		}
+		return load(ctx)
 	}
 
 	// Fallback for minimal in-memory test repositories.

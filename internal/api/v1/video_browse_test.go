@@ -43,7 +43,7 @@ func TestPG17CrossLibraryVideoBrowse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seed(`INSERT INTO user_item_state (user_id, item_id, favorite) SELECT $1, id, true FROM unnest(ARRAY[501,502,503,506,507]::bigint[]) AS id`, user.ID)
+	seed(`INSERT INTO user_item_state (user_id, item_id, favorite, watched) SELECT $1, id, true, id = 501 FROM unnest(ARRAY[501,502,503,506,507]::bigint[]) AS id`, user.ID)
 	login := doJSON(t, env.mux, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
 		"username": "video-viewer", "password": "video-test-pass", "client_name": "Native browse",
 	})
@@ -99,7 +99,13 @@ func TestPG17CrossLibraryVideoBrowse(t *testing.T) {
 	}) {
 		t.Fatalf("metadata hints status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	for _, route := range []string{"/api/v1/browse?library_id=3", "/api/v1/browse?kind=episode", "/api/v1/browse?min_height=-1", "/api/v1/browse?video_range=foo"} {
+	if p, ids := read("kind=movie&watched=true"); p.Total != 1 || !slices.Equal(ids, []int64{501}) {
+		t.Fatalf("watched movies page=%+v ids=%v", p, ids)
+	}
+	if p, ids := read("kind=movie&watched=false"); p.Total != 1 || !slices.Equal(ids, []int64{508}) {
+		t.Fatalf("unwatched movies page=%+v ids=%v", p, ids)
+	}
+	for _, route := range []string{"/api/v1/browse?library_id=3", "/api/v1/browse?kind=episode", "/api/v1/browse?min_height=-1", "/api/v1/browse?video_range=foo", "/api/v1/browse?watched=maybe"} {
 		if rec := doJSON(t, env.mux, http.MethodGet, route, token, nil); rec.Code != http.StatusForbidden && rec.Code != http.StatusBadRequest {
 			t.Fatalf("invalid or forbidden %s status=%d", route, rec.Code)
 		}

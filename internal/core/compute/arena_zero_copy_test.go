@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -796,4 +797,466 @@ func TestDedicatedAudioPoolSeekContentionNoSpuriousPoolBusy(t *testing.T) {
 	if st := sched.Stats(); st.PoolBusyRejects != 0 {
 		t.Fatalf("PoolBusyRejects = %d, want 0", st.PoolBusyRejects)
 	}
+}
+
+// outOfOrderSeekController simulates two concurrent in-place OpSeek calls where
+// epoch 1 is delayed in flight until after epoch 2 succeeds, then epoch 1 fails.
+type outOfOrderSeekController struct {
+	mu           sync.Mutex
+	activeEpoch  uint64
+	epoch1Paused chan struct{}
+	releaseEp1   chan struct{}
+	seekCh       chan helperwire.SeekSpec
+	streamKilled atomic.Bool
+}
+
+func (c *outOfOrderSeekController) SendSeek(spec helperwire.SeekSpec) error {
+	if spec.SeekEpoch == 1 {
+		close(c.epoch1Paused)
+		<-c.releaseEp1
+	}
+	c.mu.Lock()
+	if spec.SeekEpoch <= c.activeEpoch {
+		c.mu.Unlock()
+		return ErrStaleSeekEpoch
+	}
+	c.activeEpoch = spec.SeekEpoch
+	c.mu.Unlock()
+	c.seekCh <- spec
+	return nil
+}
+
+type outOfOrderSeekRunner struct {
+	ctrl    *outOfOrderSeekController
+	started chan struct{}
+}
+
+func (r *outOfOrderSeekRunner) BatchSize() int { return 4 }
+
+func (r *outOfOrderSeekRunner) RunStreamFrames(_ context.Context, _ SegmentRequest, _ func(int, mediaframe.Header, []byte, bool) error) error {
+	return errors.New("expected RunSeekableStreamWithHandle")
+}
+
+func (r *outOfOrderSeekRunner) RunSeekableStreamWithHandle(
+	ctx context.Context,
+	req SegmentRequest,
+	handle *gpupool.Handle,
+	onLiveSeek func(LiveSeekController),
+	emit func(int, StreamPart, bool) error,
+) (*gpupool.Handle, error) {
+	if onLiveSeek != nil {
+		onLiveSeek(r.ctrl)
+		defer onLiveSeek(nil)
+	}
+	emitSeg := func(epoch uint32, segIdx int) error {
+		return emit(segIdx, StreamPart{
+			Header: mediaframe.Header{
+				Type:        mediaframe.TypePart,
+				Flags:       mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
+				StreamEpoch: epoch,
+				SegIndex:    uint32(segIdx),
+			},
+			Data: []byte("OK-SEG"),
+		}, true)
+	}
+	if err := emitSeg(0, req.SegmentIndex); err != nil {
+		return handle, err
+	}
+	select {
+	case <-r.started:
+	default:
+		close(r.started)
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			r.ctrl.streamKilled.Store(true)
+			return handle, ctx.Err()
+		case spec := <-r.ctrl.seekCh:
+			if err := emitSeg(uint32(spec.SeekEpoch), spec.StartSeg); err != nil {
+				return handle, err
+			}
+		}
+	}
+}
+
+func TestConcurrentInPlaceOpSeekOrderingAndErrorIsolation(t *testing.T) {
+	t.Run("helperLiveSeekController_monotonic_epoch", func(t *testing.T) {
+		initArena, err := segcache.NewArenaFile()
+		if err != nil {
+			t.Fatalf("NewArenaFile: %v", err)
+		}
+		ctrl := newHelperLiveSeekController(nil, initArena, 4)
+		defer ctrl.close()
+
+		// Epoch 0 is <= activeEpoch (0) -> rejected before touching handle or allocating arena.
+		if err := ctrl.SendSeek(helperwire.SeekSpec{SeekEpoch: 0, StartSeg: 5}); !errors.Is(err, ErrStaleSeekEpoch) {
+			t.Fatalf("SendSeek(epoch=0) = %v, want ErrStaleSeekEpoch", err)
+		}
+
+		// Simulate activeEpoch already at 3; stale epochs 1, 2, 3 must all reject with
+		// ErrStaleSeekEpoch without mutating activeEpoch or allocating arenas.
+		ctrl.mu.Lock()
+		ctrl.activeEpoch = 3
+		ctrl.mu.Unlock()
+
+		var wg sync.WaitGroup
+		for _, ep := range []uint64{1, 2, 3, 2, 1} {
+			wg.Add(1)
+			go func(epoch uint64) {
+				defer wg.Done()
+				if serr := ctrl.SendSeek(helperwire.SeekSpec{SeekEpoch: epoch, StartSeg: 10}); !errors.Is(serr, ErrStaleSeekEpoch) {
+					t.Errorf("SendSeek(stale epoch=%d) = %v, want ErrStaleSeekEpoch", epoch, serr)
+				}
+			}(ep)
+		}
+		wg.Wait()
+
+		gotEpoch, _ := ctrl.state()
+		if gotEpoch != 3 {
+			t.Fatalf("activeEpoch regressed to %d, want 3", gotEpoch)
+		}
+		if ctrl.arenaForEpoch(1) != nil || ctrl.arenaForEpoch(2) != nil {
+			t.Fatal("stale SendSeek unexpectedly allocated arena")
+		}
+	})
+
+	t.Run("stale_seek_error_never_kills_newer_live_stream", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		cache, err := segcache.NewRingStore(8<<20, "")
+		if err != nil {
+			t.Fatalf("NewRingStore: %v", err)
+		}
+		defer cache.Close()
+
+		ctrl := &outOfOrderSeekController{
+			epoch1Paused: make(chan struct{}),
+			releaseEp1:   make(chan struct{}),
+			seekCh:       make(chan helperwire.SeekSpec, 4),
+		}
+		runner := &outOfOrderSeekRunner{
+			ctrl:    ctrl,
+			started: make(chan struct{}),
+		}
+		sched, err := NewScheduler(runner, cache, SchedulerConfig{
+			MaxPoolSlots:    2,
+			BatchSegments:   4,
+			SeekBurstWindow: -1,
+			IdleTimeout:     -1,
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler: %v", err)
+		}
+		defer sched.Close()
+
+		makeReq := func(seg int, rev int64) SegmentRequest {
+			return SegmentRequest{
+				SessionID:       88,
+				IntentRevision:  rev,
+				AssetID:         401,
+				MediaRevision:   1,
+				ProfileHash:     "1080p",
+				Track:           "video",
+				SegmentIndex:    seg,
+				GridDurationMS:  4000,
+				TotalDurationMS: 400_000,
+				Mode:            ModeWindowCMAF,
+			}
+		}
+
+		if _, err := sched.FetchSegment(ctx, makeReq(0, 1)); err != nil {
+			t.Fatalf("initial FetchSegment(0): %v", err)
+		}
+		<-runner.started
+
+		// Launch seek 1 (epoch 1) which pauses right before SendSeek.
+		seek1Err := make(chan error, 1)
+		go func() {
+			_, ferr := sched.FetchSegment(ctx, makeReq(20, 2))
+			seek1Err <- ferr
+		}()
+		<-ctrl.epoch1Paused
+
+		// Launch newer seek 2 (epoch 2) -> completes cleanly via in-place OpSeek!
+		got2, err := sched.FetchSegment(ctx, makeReq(40, 3))
+		if err != nil || string(got2) != "OK-SEG" {
+			t.Fatalf("newer seek 2 failed: (%q, %v)", string(got2), err)
+		}
+
+		// Now unblock stale seek 1 -> gets ErrStaleSeekEpoch -> returns ErrPreempted WITHOUT killing live stream!
+		close(ctrl.releaseEp1)
+		if err := <-seek1Err; !errors.Is(err, ErrPreempted) {
+			t.Fatalf("stale seek 1 err = %v, want ErrPreempted", err)
+		}
+		if ctrl.streamKilled.Load() {
+			t.Fatal("stale seek 1 error killed the newer live seek stream")
+		}
+
+		// Verify live stream is STILL healthy and handles seek 3 in place!
+		beforeSeeks := sched.Stats().InPlaceSeeks
+		if _, err := sched.FetchSegment(ctx, makeReq(60, 4)); err != nil {
+			t.Fatalf("subsequent seek 3 after stale seek error failed: %v", err)
+		}
+		if sched.Stats().InPlaceSeeks <= beforeSeeks {
+			t.Fatalf("expected seek 3 to reuse live stream in-place (before=%d after=%d)", beforeSeeks, sched.Stats().InPlaceSeeks)
+		}
+	})
+}
+
+type dedicatedAudioPrefetchRunner struct {
+	audioSlots   int
+	videoBlock   chan struct{}
+	videoStarted chan struct{}
+	audioEmitted chan int
+}
+
+func (r *dedicatedAudioPrefetchRunner) DedicatedAudioSlots() int { return r.audioSlots }
+func (r *dedicatedAudioPrefetchRunner) BatchSize() int           { return 4 }
+
+func (r *dedicatedAudioPrefetchRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emit func(int, mediaframe.Header, []byte, bool) error) error {
+	if req.Mode == ModeWindowCMAF {
+		select {
+		case <-r.videoStarted:
+		default:
+			close(r.videoStarted)
+		}
+		select {
+		case <-r.videoBlock:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return emit(req.SegmentIndex, mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: uint32(req.SegmentIndex)}, []byte("VID"), true)
+	}
+	batch := 4
+	if req.MaxBatchSegments > 0 && req.MaxBatchSegments < batch {
+		batch = req.MaxBatchSegments
+	}
+	for i := range batch {
+		idx := req.SegmentIndex + i
+		if err := emit(idx, mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: uint32(idx)}, []byte("AUD"), true); err != nil {
+			return err
+		}
+		select {
+		case r.audioEmitted <- idx:
+		default:
+		}
+	}
+	return nil
+}
+
+func TestModeAudioCMAFPrefetchUsesDedicatedAudioPoolNotVideoSlots(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer cache.Close()
+
+	runner := &dedicatedAudioPrefetchRunner{
+		audioSlots:   2,
+		videoBlock:   make(chan struct{}),
+		videoStarted: make(chan struct{}),
+		audioEmitted: make(chan int, 32),
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:  1, // 1 GPU video slot total
+		BatchSegments: 4,
+		QueueTimeout:  3 * time.Second,
+		IdleTimeout:   -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() {
+		close(runner.videoBlock)
+		_ = sched.Close()
+	}()
+
+	// 1. Saturate the single GPU video slot AND enqueue a foreground video waiter.
+	vidReq := func(sessID int64, assetID int64) SegmentRequest {
+		return SegmentRequest{
+			SessionID:       sessID,
+			AssetID:         assetID,
+			MediaRevision:   1,
+			ProfileHash:     "1080p",
+			Track:           "video",
+			SegmentIndex:    0,
+			GridDurationMS:  4000,
+			TotalDurationMS: 120_000,
+			Mode:            ModeWindowCMAF,
+		}
+	}
+	go func() { _, _ = sched.FetchSegment(ctx, vidReq(1, 501)) }()
+	<-runner.videoStarted
+	go func() { _, _ = sched.FetchSegment(ctx, vidReq(2, 502)) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sched.Stats().ForegroundWaiters == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sched.Stats().ForegroundWaiters == 0 {
+		t.Fatal("expected foreground video waiter queued on saturated GPU pool")
+	}
+
+	// 2. Run ModeAudioCMAF batch 0..3 and trigger warm-hit 50% watermark prefetch at seg 2!
+	audioReq := func(seg int) SegmentRequest {
+		return SegmentRequest{
+			SessionID:       3,
+			AssetID:         503,
+			MediaRevision:   1,
+			ProfileHash:     "audio-aac-c2",
+			Track:           "audio-1",
+			SegmentIndex:    seg,
+			GridDurationMS:  4000,
+			TotalDurationMS: 120_000,
+			Mode:            ModeAudioCMAF,
+		}
+	}
+	if _, err := sched.FetchSegment(ctx, audioReq(0)); err != nil {
+		t.Fatalf("FetchSegment(audio 0): %v", err)
+	}
+	// Wait for batch 0..3 to populate segcache, then hit seg 2 (50% watermark) while GPU slots are 100% saturated + queued!
+	seg2Key := audioReq(2).CacheKey(2)
+	for time.Now().Before(deadline) && !cache.Resident(seg2Key) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	var lazyBuilds atomic.Int32
+	sched.ObserveCachedSegmentWithPrefetch(audioReq(1), func(context.Context) (SegmentRequest, error) {
+		lazyBuilds.Add(1)
+		return audioReq(1), nil
+	})
+	if lazyBuilds.Load() != 0 {
+		t.Fatalf("below-watermark warm hit invoked lazy builder %d times, want 0", lazyBuilds.Load())
+	}
+
+	sched.ObserveCachedSegmentWithPrefetch(audioReq(2), func(context.Context) (SegmentRequest, error) {
+		lazyBuilds.Add(1)
+		return audioReq(2), nil
+	})
+
+	// Audio prefetch of seg 4 MUST succeed despite saturated GPU video pool + queued video waiter!
+	seg4Key := audioReq(4).CacheKey(4)
+	pfDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(pfDeadline) && !cache.Resident(seg4Key) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !cache.Resident(seg4Key) {
+		t.Fatalf("expected ModeAudioCMAF 50%% watermark prefetch to populate seg 4 via audioSem while GPU video slots busy; stats=%+v", sched.Stats())
+	}
+	if lazyBuilds.Load() != 1 {
+		t.Fatalf("expected lazy builder invoked once at 50%% watermark, got %d", lazyBuilds.Load())
+	}
+	if st := sched.Stats(); st.BackgroundUsedSlots != 0 {
+		t.Fatalf("audio prefetch polluted GPU BackgroundUsedSlots=%d, want 0", st.BackgroundUsedSlots)
+	}
+}
+
+func TestSmallAndAudioTranscodeArenasCompactAndReleaseTransientFD(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer cache.Close()
+
+	var (
+		mu      sync.Mutex
+		created []*segcache.ArenaFile
+	)
+	runner := &compactArenaTestRunner{
+		onArena: func(a *segcache.ArenaFile) {
+			mu.Lock()
+			created = append(created, a)
+			mu.Unlock()
+		},
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:  2,
+		BatchSegments: 1,
+		IdleTimeout:   -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	for i := range 6 {
+		req := SegmentRequest{
+			SessionID:       int64(900 + i),
+			AssetID:         700,
+			MediaRevision:   1,
+			ProfileHash:     "audio-aac-c2",
+			Track:           "audio-0",
+			SegmentIndex:    i,
+			GridDurationMS:  4000,
+			TotalDurationMS: 60_000,
+			Mode:            ModeAudioCMAF,
+		}
+		if _, err := sched.FetchSegment(ctx, req); err != nil {
+			t.Fatalf("FetchSegment(%d): %v", i, err)
+		}
+	}
+
+	// Wait briefly for all single-segment streams to finish and release their transient ArenaFiles.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		allReleased := true
+		mu.Lock()
+		for _, a := range created {
+			if a.Refs() != 0 {
+				allReleased = false
+				break
+			}
+		}
+		mu.Unlock()
+		if allReleased {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(created) != 6 {
+		t.Fatalf("created %d transient arenas, want 6", len(created))
+	}
+	for i, a := range created {
+		if refs := a.Refs(); refs != 0 {
+			t.Fatalf("transient worker ArenaFile %d leaked refs=%d in RingStore (want 0)", i, refs)
+		}
+	}
+}
+
+type compactArenaTestRunner struct {
+	onArena func(*segcache.ArenaFile)
+}
+
+func (r *compactArenaTestRunner) RunStreamFrames(_ context.Context, _ SegmentRequest, _ func(int, mediaframe.Header, []byte, bool) error) error {
+	return errors.New("expected RunStreamArenaFrames")
+}
+
+func (r *compactArenaTestRunner) RunStreamArenaFrames(_ context.Context, req SegmentRequest, emit func(int, StreamPart, bool) error) error {
+	a, err := segcache.NewArenaFile()
+	if err != nil {
+		return err
+	}
+	defer a.Release()
+	if r.onArena != nil {
+		r.onArena(a)
+	}
+	payload := bytes.Repeat([]byte("AUD-COMPACT-"), 4096) // 48 KiB
+	if _, err := a.File().WriteAt(payload, 0); err != nil {
+		return err
+	}
+	return emit(req.SegmentIndex, StreamPart{
+		Header: mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: uint32(req.SegmentIndex)},
+		Arena:  a,
+		Offset: 0,
+		Length: int64(len(payload)),
+	}, true)
 }

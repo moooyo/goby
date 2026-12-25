@@ -12,7 +12,7 @@ use crate::hw_device::PersistentHwState;
 use crate::session::CachedPlaceboVideoState;
 
 use super::bitmap_sub::BitmapCue;
-use super::color::is_hlg_source;
+use super::color::{is_hdr_source, is_hlg_source};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn is_job_eligible_for_direct_placebo(
@@ -444,6 +444,33 @@ pub(crate) unsafe fn verify_placebo_codec_ctx_agreement(
     })
 }
 
+/// Stamps container-derived HDR10/HLG color tags onto decoded `in_frame`
+/// whenever the bitstream/decoder left transfer/primaries/space unspecified, so
+/// `goby_pl_render_frame`'s `pl_color_space_is_hdr(&src_frame.color)` triggers
+/// BT.2390 tone-mapping (for SDR) and preserves 203-nit HDR subtitle compositing
+/// and HDR color metadata (for `preserve_hdr == true`).
+unsafe fn stamp_source_hdr_fallback(job: &JobStartPayload, frame: *mut ffi::AVFrame) {
+    if frame.is_null() || !is_hdr_source(&job.source_hdr) {
+        return;
+    }
+    if (*frame).color_trc == ffi::AVCOL_TRC_UNSPECIFIED {
+        (*frame).color_trc = if is_hlg_source(&job.source_hdr) {
+            ffi::AVCOL_TRC_ARIB_STD_B67
+        } else {
+            ffi::AVCOL_TRC_SMPTE2084
+        };
+    }
+    if (*frame).color_primaries == ffi::AVCOL_PRI_UNSPECIFIED {
+        (*frame).color_primaries = ffi::AVCOL_PRI_BT2020;
+    }
+    if (*frame).colorspace == ffi::AVCOL_SPC_UNSPECIFIED {
+        (*frame).colorspace = ffi::AVCOL_SPC_BT2020_NCL;
+    }
+    if (*frame).color_range == ffi::AVCOL_RANGE_UNSPECIFIED {
+        (*frame).color_range = ffi::AVCOL_RANGE_MPEG;
+    }
+}
+
 unsafe fn stamp_preserve_hdr_color(
     job: &JobStartPayload,
     src: *const ffi::AVFrame,
@@ -614,6 +641,8 @@ impl PlaceboProcessor {
                 }
             }
         }
+
+        stamp_source_hdr_fallback(job, in_frame);
 
         let mut dst_frame =
             hw.alloc_placebo_output_frame(&self.output_key, expected_frames_addr)?;

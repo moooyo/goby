@@ -449,3 +449,44 @@ func TestDiskReadThroughCacheConcurrentFillEvictAndCloseNoRace(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func TestDiskReadThroughCacheInvalidateLocalSucceedsOnCanceledContext(t *testing.T) {
+	ctx := context.Background()
+	origin := NewMemoryStore()
+	store, err := NewDiskReadThroughCache(origin, t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatalf("NewDiskReadThroughCache: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	payload := []byte("cached-artwork-bytes")
+	key, _, err := origin.Put(ctx, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("origin.Put: %v", err)
+	}
+	rc, _, err := store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("warm Get: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, rc)
+	_ = rc.Close()
+
+	// Confirm blob is cached on local disk.
+	if _, err := store.cache.Stat(ctx, key); err != nil {
+		t.Fatalf("expected blob cached on disk before invalidateLocal: %v", err)
+	}
+
+	// Cancel ctx and delete from origin, then call invalidateLocal(canceledCtx, key):
+	// local disk file must STILL be deleted so no stale cached copy survives!
+	_ = origin.Delete(ctx, key)
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	store.invalidateLocal(canceledCtx, key)
+
+	if _, err := store.cache.Stat(ctx, key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("local disk cache still holds stale file after canceled invalidateLocal: err=%v", err)
+	}
+	if _, _, err := store.Get(ctx, key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound from Get after origin delete + canceled invalidateLocal, got %v", err)
+	}
+}

@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -14,7 +16,6 @@ import { api, safeResolveMediaUrl, type ItemDetail } from '../lib/api.ts';
 import '../styles/player.css';
 import '../styles/player-overlays.css';
 import '../styles/subtitles.css';
-import '../styles/danmaku.css';
 import { readArtworkAccent } from '../lib/artworkAccent.ts';
 import {
   DEFAULT_USER_PREFS,
@@ -39,12 +40,13 @@ import {
   type PlayerUIContextValue,
 } from './player/playerUIContext.tsx';
 import { computeSubtitleOffsetMs, computeTimelineOffsets } from './player/sessionNegotiator.ts';
-import type {
-  PanelAnchor,
-  PanelTriggerKey,
-  PlayerLayoutMode,
-  PlayerPageProps,
-  PlayerPanelId,
+import {
+  blurOnPointerClick,
+  type PanelAnchor,
+  type PanelTriggerKey,
+  type PlayerLayoutMode,
+  type PlayerPageProps,
+  type PlayerPanelId,
 } from './player/types.ts';
 import { useLocalSubtitleDrop } from './player/useLocalSubtitleDrop.ts';
 import { useMediaSession } from './player/useMediaSession.ts';
@@ -70,17 +72,62 @@ import {
   type DanmakuAppearance,
 } from '../lib/danmaku/appearance.ts';
 import type { DanmakuTarget } from '../lib/danmaku/source.ts';
-import { AmbientLight } from './player/AmbientLight.tsx';
-import { DanmakuPanel, DanmakuTrigger } from './player/DanmakuControls.tsx';
-import { DanmakuOverlay } from './player/DanmakuOverlay.tsx';
 import { PauseInfo } from './player/PauseInfo.tsx';
 import { PlayerControlsBar } from './player/PlayerControlsBar.tsx';
 import { useDanmaku } from './player/useDanmaku.ts';
-import { PlayerEpisodeDrawer } from './player/PlayerEpisodeDrawer.tsx';
 import { PlayerOverlays } from './player/PlayerOverlays.tsx';
-import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerTopBar } from './player/PlayerTopBar.tsx';
 import { MobileActionSheet } from './player/overlays/MobileActionSheet.tsx';
+
+const AmbientLight = lazy(() =>
+  import('./player/AmbientLight.tsx').then((m) => ({ default: m.AmbientLight })),
+);
+const DanmakuPanel = lazy(() =>
+  import('./player/DanmakuControls.tsx').then((m) => ({ default: m.DanmakuPanel })),
+);
+const DanmakuOverlay = lazy(() =>
+  import('./player/DanmakuOverlay.tsx').then((m) => ({ default: m.DanmakuOverlay })),
+);
+const PlayerEpisodeDrawer = lazy(() =>
+  import('./player/PlayerEpisodeDrawer.tsx').then((m) => ({ default: m.PlayerEpisodeDrawer })),
+);
+const PlayerStatsOverlay = lazy(() =>
+  import('./player/PlayerStatsOverlay.tsx').then((m) => ({ default: m.PlayerStatsOverlay })),
+);
+
+function DanmakuTrigger({
+  enabled,
+  open,
+  busy = false,
+  needsAttention = false,
+  onToggle,
+}: {
+  enabled: boolean;
+  open: boolean;
+  busy?: boolean;
+  needsAttention?: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`player-bar-btn ${enabled ? 'is-active' : 'is-off'} ${open ? 'is-open' : ''}`}
+      data-panel-trigger="danmaku"
+      data-testid="danmaku-trigger-btn"
+      title={enabled ? '弹幕 · 已开启（D）' : '弹幕（D）'}
+      aria-label="弹幕"
+      aria-expanded={open}
+      onClick={(e) => {
+        blurOnPointerClick(e);
+        onToggle();
+      }}
+    >
+      <Icon name={enabled ? 'danmakuFilled' : 'danmaku'} size={21} />
+      {busy && <span className="danmaku-trigger-spin" aria-hidden="true" />}
+      {!busy && needsAttention && <span className="danmaku-trigger-badge" aria-hidden="true" />}
+    </button>
+  );
+}
 
 const PORTRAIT_MEDIA_QUERY = '(max-width: 719px) and (orientation: portrait)';
 const LANDSCAPE_MEDIA_QUERY = '(max-height: 539px)';
@@ -482,6 +529,7 @@ function PlayerPageBody({
     paused,
     autoplayBlocked,
     ended,
+    nightMode,
     durationMs,
     playbackRate,
   } = usePlayerSelector(
@@ -501,6 +549,7 @@ function PlayerPageBody({
       paused: s.paused,
       autoplayBlocked: s.autoplayBlocked,
       ended: s.ended,
+      nightMode: s.nightMode,
       durationMs: s.durationMs,
       playbackRate: s.playbackRate,
     }),
@@ -584,7 +633,7 @@ function PlayerPageBody({
   const danmaku = useDanmaku(danmakuTarget, danmakuAutoEnable);
   const canUseDanmaku = Boolean(session && (danmakuMovie || seriesId));
 
-  const { vttBlobUrl, primaryVttLines } = useSubtitleRenderer({
+  const { vttBlobUrl, primaryVttLines, resolvedSubtitleKind } = useSubtitleRenderer({
     videoRef,
     assContainerRef,
     pgsCanvasRef,
@@ -720,12 +769,18 @@ function PlayerPageBody({
 
   const hasCustomSubtitleOverlay = Boolean(
     secondarySubIdx >= 0 ||
-      (localSubtitle && (localSubtitle.codec === 'ass' || localSubtitle.codec === 'pgs')) ||
-      (selectedSubIdx >= 0 && !vttBlobUrl && session?.subtitle_delivery !== 'burn_in'),
+      (resolvedSubtitleKind !== null && resolvedSubtitleKind !== 'vtt'),
+  );
+
+  const stageStyle = useMemo<CSSProperties>(
+    () =>
+      activeAccent
+        ? ({ ...playerStageStyle, '--player-art-accent': activeAccent } as CSSProperties)
+        : playerStageStyle,
+    [activeAccent, playerStageStyle],
   );
 
   const {
-    nightAudioMode,
     longPressBoostRate,
     isFullscreen,
     togglePlayPause,
@@ -748,9 +803,8 @@ function PlayerPageBody({
     videoFit,
     onVideoFitChange: setVideoFit,
     hasCustomSubtitleOverlay,
-    vttBlobUrl,
-    selectedSubIdx,
-    localSubtitle,
+    subStyle,
+    playerStageStyle: stageStyle,
     onUserSeek: dismissResumePill,
     flashHud,
     onNotify,
@@ -1061,7 +1115,7 @@ function PlayerPageBody({
     return localSubtitle?.label || '字幕';
   }, [activeSubtitleTrack, localSubtitle?.label]);
   const canUpdatePrefs = Boolean(onUpdatePrefs);
-  const nightAudioActive = nightAudioMode === 'night';
+  const nightAudioActive = nightMode;
 
   const showResumePill =
     resumedFromMs > 0 &&
@@ -1280,11 +1334,7 @@ function PlayerPageBody({
           className={`player-shell player-shell--${layoutMode} ${isChromeHidden ? 'player-shell--idle' : ''} ${pauseInfoVisible ? 'player-shell--pause-info' : ''} ${hideMediaOverlays ? 'player-shell--hide-media-overlays' : ''}`}
           data-sub-style={subStyle}
           ref={stageRef}
-          style={
-            activeAccent
-              ? ({ ...playerStageStyle, '--player-art-accent': activeAccent } as CSSProperties)
-              : playerStageStyle
-          }
+          style={stageStyle}
           onPointerMove={(e) => {
             if (e.pointerType !== 'touch') {
               wakeChrome();
@@ -1325,14 +1375,18 @@ function PlayerPageBody({
             }}
           />
           <div className="player-viewport" ref={viewportRef}>
-            <AmbientLight
-              enabled={ambientLightEnabled}
-              videoRef={videoRef}
-              viewportRef={viewportRef}
-              videoFit={videoFit}
-              layoutMode={layoutMode}
-              sourceKey={`${mediaKey}:${session?.playback_id ?? ''}`}
-            />
+            {ambientLightEnabled && videoFit !== 'cover' && videoFit !== 'fill' && (
+              <Suspense fallback={null}>
+                <AmbientLight
+                  enabled={ambientLightEnabled}
+                  videoRef={videoRef}
+                  viewportRef={viewportRef}
+                  videoFit={videoFit}
+                  layoutMode={layoutMode}
+                  sourceKey={`${mediaKey}:${session?.playback_id ?? ''}`}
+                />
+              </Suspense>
+            )}
             <div className="player-media-frame">
               <video
                 ref={videoRef}
@@ -1364,17 +1418,19 @@ function PlayerPageBody({
               </video>
 
               {!hideMediaOverlays && danmaku.enabled && danmaku.comments.length > 0 && (
-                <DanmakuOverlay
-                  comments={danmaku.comments}
-                  videoRef={videoRef}
-                  videoFit={videoFit}
-                  layoutMode={layoutMode}
-                  isChromeHidden={isChromeHidden}
-                  subBottomOffset={subBottomOffset}
-                  subFontScale={subFontScale}
-                  offsetSec={danmakuOffsetSec}
-                  appearance={danmakuAppearance}
-                />
+                <Suspense fallback={null}>
+                  <DanmakuOverlay
+                    comments={danmaku.comments}
+                    videoRef={videoRef}
+                    videoFit={videoFit}
+                    layoutMode={layoutMode}
+                    isChromeHidden={isChromeHidden}
+                    subBottomOffset={subBottomOffset}
+                    subFontScale={subFontScale}
+                    offsetSec={danmakuOffsetSec}
+                    appearance={danmakuAppearance}
+                  />
+                </Suspense>
               )}
               <div ref={assContainerRef} style={{ display: 'contents' }} aria-hidden="true" />
               <canvas
@@ -1421,18 +1477,26 @@ function PlayerPageBody({
               </div>
             )}
 
-            <PlayerEpisodeDrawer
-              open={showEpisodes}
-              currentItemId={itemId}
-              onSelectEpisode={handleSelectEpisodeFromDrawer}
-              onClose={handleCloseEpisodes}
-            />
+            {showEpisodes && (
+              <Suspense fallback={null}>
+                <PlayerEpisodeDrawer
+                  open={showEpisodes}
+                  currentItemId={itemId}
+                  onSelectEpisode={handleSelectEpisodeFromDrawer}
+                  onClose={handleCloseEpisodes}
+                />
+              </Suspense>
+            )}
 
-            <PlayerStatsOverlay
-              open={showStats}
-              videoRef={videoRef}
-              onClose={handleCloseStats}
-            />
+            {showStats && (
+              <Suspense fallback={null}>
+                <PlayerStatsOverlay
+                  open={showStats}
+                  videoRef={videoRef}
+                  onClose={handleCloseStats}
+                />
+              </Suspense>
+            )}
           </div>
 
           <PlayerTopBar
@@ -1465,19 +1529,21 @@ function PlayerPageBody({
           <MobileActionSheet />
 
           {activePanel === 'danmaku' && canUseDanmaku && (
-            <DanmakuPanel
-              danmaku={danmaku}
-              target={danmakuTarget}
-              metadataError={Boolean(resolvedSeries && !resolvedSeries.title)}
-              anchor={panelAnchor}
-              layoutMode={layoutMode}
-              onRetryMetadata={() => setFetchedSeries(null)}
-              onOptIn={handleDanmakuOptIn}
-              offsetSec={danmakuOffsetSec}
-              onOffset={setDanmakuOffsetSec}
-              appearance={danmakuAppearance}
-              onAppearance={handleDanmakuAppearance}
-            />
+            <Suspense fallback={null}>
+              <DanmakuPanel
+                danmaku={danmaku}
+                target={danmakuTarget}
+                metadataError={Boolean(resolvedSeries && !resolvedSeries.title)}
+                anchor={panelAnchor}
+                layoutMode={layoutMode}
+                onRetryMetadata={() => setFetchedSeries(null)}
+                onOptIn={handleDanmakuOptIn}
+                offsetSec={danmakuOffsetSec}
+                onOffset={setDanmakuOffsetSec}
+                appearance={danmakuAppearance}
+                onAppearance={handleDanmakuAppearance}
+              />
+            </Suspense>
           )}
         </div>
       </PlayerHudProvider>

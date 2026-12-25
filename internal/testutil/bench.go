@@ -50,7 +50,7 @@ func SHA256Bytes(data []byte) []byte {
 
 // ChunkedSequenceStride matches the canonical mfhd.sequence_number stride
 // per deterministic segment stamped by the Rust helper mediaframe pipeline.
-const ChunkedSequenceStride uint32 = 64
+const ChunkedSequenceStride uint32 = 1024
 
 // FMP4Fragment holds parsed primary-track timing fields from an fMP4 moof fragment.
 type FMP4Fragment struct {

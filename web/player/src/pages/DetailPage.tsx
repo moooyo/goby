@@ -20,6 +20,7 @@ import { DetailMobileView } from './detail/DetailMobileView.tsx';
 import { DetailRecommendationsShelf } from './detail/DetailRecommendationsShelf.tsx';
 import { DetailCreditsShelf, DetailEpisodesSection, DetailMediaSection, DetailTracksShelf } from './detail/DetailShelvesSection.tsx';
 import { automaticPlaybackAsset, availableSeasons, defaultVersion, isPlayableDetailKind, playbackAsset } from './detail/detailHelpers.ts';
+import '../styles/detail.css';
 import './detail/detail-stage.css';
 
 const MOBILE_DETAIL_MEDIA = '(max-width: 719px)';

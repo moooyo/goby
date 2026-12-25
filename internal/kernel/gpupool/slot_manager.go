@@ -79,6 +79,7 @@ func (p *Pool) Checkout(ctx context.Context, streamKey string) (*Handle, error) 
 			p.retireDeadHelperForReplacement(h, lease)
 			deadSeen++
 			if deadSeen > maxDeadRetries {
+				p.ensureMinWarmRespawn()
 				return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
 			}
 			continue
@@ -103,6 +104,9 @@ func (p *Pool) Checkout(ctx context.Context, streamKey string) (*Handle, error) 
 		// spawn in flight: wait event-driven for handoff.
 		h, err := p.acquireHelper(ctx, lease, key)
 		if err != nil {
+			if deadSeen > 0 {
+				p.ensureMinWarmRespawn()
+			}
 			return nil, err
 		}
 		if !h.isDead() {
@@ -119,6 +123,7 @@ func (p *Pool) Checkout(ctx context.Context, streamKey string) (*Handle, error) 
 		p.retireDeadHelperForReplacement(h, lease)
 		deadSeen++
 		if deadSeen > maxDeadRetries {
+			p.ensureMinWarmRespawn()
 			return nil, fmt.Errorf("%w: idle helper exited unexpectedly", ErrHelperUnavailable)
 		}
 	}
@@ -747,6 +752,9 @@ func (p *Pool) trySpawnDirectForCheckout(
 			p.spawning--
 		}
 		p.mu.Unlock()
+		if !p.isClosed() {
+			p.ensureMinWarmRespawn()
+		}
 		if !p.isClosed() && ctx.Err() != nil {
 			// Caller canceled while a peer waiter may be queued; ensure demand spawn runs.
 			p.tryStartDemandSpawn()

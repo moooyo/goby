@@ -1354,3 +1354,90 @@ func TestPOSIXBackendWalkDirsConcurrentFilteredAndSafe(t *testing.T) {
 		t.Fatalf("WalkDirs abort err = %v, want %v", err, stopErr)
 	}
 }
+
+func TestWebDAVPropfindSameHostTrailingSlashRedirectAndBlocksOpenRedirect(t *testing.T) {
+	// 1. Pure URL guard unit cases.
+	if got, ok := sameHostTrailingSlashRedirect("http://dav.local:8080/root/Movies", "/root/Movies/"); !ok || got != "http://dav.local:8080/root/Movies/" {
+		t.Fatalf("relative trailing slash = (%q, %v)", got, ok)
+	}
+	if got, ok := sameHostTrailingSlashRedirect("http://dav.local:8080/root/Movies", "http://dav.local:8080/root/Movies/"); !ok || got != "http://dav.local:8080/root/Movies/" {
+		t.Fatalf("absolute same-host trailing slash = (%q, %v)", got, ok)
+	}
+	for _, bad := range []string{
+		"http://evil.example/root/Movies/",
+		"https://dav.local:8080/root/Movies/",
+		"http://dav.local:9090/root/Movies/",
+		"http://user:pass@dav.local:8080/root/Movies/",
+		"/root/Other/",
+		"/root/Movies/?x=1",
+		"",
+	} {
+		if got, ok := sameHostTrailingSlashRedirect("http://dav.local:8080/root/Movies", bad); ok {
+			t.Fatalf("expected reject for Location=%q, got allowed %q", bad, got)
+		}
+	}
+
+	// 2. End-to-end WebDAV server returning 301/308 for directory Stat without trailing slash
+	//    and an evil cross-host 301 for /dav/Evil.
+	var propfindPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PROPFIND" {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		propfindPaths = append(propfindPaths, r.URL.Path)
+		switch r.URL.Path {
+		case "/dav/Movies":
+			w.Header().Set("Location", "/dav/Movies/")
+			w.WriteHeader(http.StatusMovedPermanently)
+		case "/dav/Series":
+			w.Header().Set("Location", "http://"+r.Host+"/dav/Series/")
+			w.WriteHeader(http.StatusPermanentRedirect)
+		case "/dav/Movies/", "/dav/Series/":
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>%s</d:href>
+    <d:propstat>
+      <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`, r.URL.Path)
+		case "/dav/Evil":
+			w.Header().Set("Location", "http://169.254.169.254/latest/meta-data/")
+			w.WriteHeader(http.StatusMovedPermanently)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	hc := srv.Client()
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	b, err := NewWebDAVBackend(WebDAVConfig{
+		BaseURL:    srv.URL + "/dav",
+		HTTPClient: hc,
+	})
+	if err != nil {
+		t.Fatalf("NewWebDAVBackend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	ctx := context.Background()
+	st1, err := b.Stat(ctx, "Movies")
+	if err != nil || !st1.IsDir || st1.RelPath != "Movies" {
+		t.Fatalf("Stat(Movies) after 301 = (%+v, %v), want IsDir=true", st1, err)
+	}
+	st2, err := b.Stat(ctx, "Series")
+	if err != nil || !st2.IsDir || st2.RelPath != "Series" {
+		t.Fatalf("Stat(Series) after 308 = (%+v, %v), want IsDir=true", st2, err)
+	}
+	if _, err := b.Stat(ctx, "Evil"); err == nil {
+		t.Fatal("expected Stat(Evil) with cross-host 301 redirect to fail")
+	}
+	if !slices.Equal(propfindPaths, []string{"/dav/Movies", "/dav/Movies/", "/dav/Series", "/dav/Series/", "/dav/Evil"}) {
+		t.Fatalf("unexpected PROPFIND sequence: %v", propfindPaths)
+	}
+}

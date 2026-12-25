@@ -203,6 +203,7 @@ type memAsset struct {
 	Streams          []probe.StreamFacts
 	SidecarSubtitles []string
 	SidecarDigest    string
+	LocalIngestHints AssetLocalIngestHints
 }
 
 type memSegKey struct {
@@ -608,6 +609,7 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 	}
 
 	records := make([]UpsertedRecord, 0, len(batch.Assets))
+	seenSidecarKey := make(map[string]struct{})
 	for _, asset := range batch.Assets {
 		mapKey := fmt.Sprintf("%d:%s", libraryID, asset.RelPath)
 		existing := r.assetsByLibPath[mapKey]
@@ -705,6 +707,18 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 			assetID = r.allocID()
 		}
 
+		pa := bulkPhysicalAsset{
+			Asset:          asset,
+			PrimaryItemKey: canonicalKey,
+		}
+		if preserved {
+			pa.PreservedItemID = itemID
+			pa.PreservedCanonicalKey = canonicalKey
+			pa.PreservedVersionID = versionID
+			pa.PreservedPartIndex = partIdx
+		}
+		hints := buildAssetLocalIngestHints(libraryID, &pa, map[string]int64{canonicalKey: itemID}, seenSidecarKey)
+
 		r.assetsByLibPath[mapKey] = &memAsset{
 			ID:               assetID,
 			LibraryID:        libraryID,
@@ -723,6 +737,7 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 			Streams:          append([]probe.StreamFacts(nil), asset.Facts.Streams...),
 			SidecarSubtitles: append([]string(nil), asset.SidecarSubtitles...),
 			SidecarDigest:    asset.SidecarDigest,
+			LocalIngestHints: hints,
 		}
 		r.segments[memSegKey{VersionID: versionID, PartIndex: partIdx}] = assetID
 
@@ -1428,51 +1443,33 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	// Verify async jobs enqueued in Phase 1:
 	// MetadataScrape: Dune (1, deduped across 2 versions), Matrix (1, deduped across 2 parts),
 	//                 Andor Series (1), Andor Season 1 (1), Andor E1 (1), Andor E2 (1) = 6
-	// AssetLocalIngest (coalesced probe + sidecar subtitle/metadata/artwork):
-	//                 4 movie assets + 2 TV episode assets = 6
-	// Total = 12 jobs (down from 13 before coalescing sidecar subtitle + probe).
+	// Local ingest (probe + sidecar subtitle/metadata/artwork) runs via AssetLocalIngestSweeper
+	// reading media_assets.local_ingest_hints with 0 jobs-table rows.
 	totalColdJobs := movieCold.JobsEnqueued + tvCold.JobsEnqueued
-	if totalColdJobs != 12 {
-		t.Fatalf("total cold JobsEnqueued = %d, want 12 (movie=%d tv=%d)", totalColdJobs, movieCold.JobsEnqueued, tvCold.JobsEnqueued)
+	if totalColdJobs != 6 {
+		t.Fatalf("total cold JobsEnqueued = %d, want 6 (movie=%d tv=%d)", totalColdJobs, movieCold.JobsEnqueued, tvCold.JobsEnqueued)
 	}
 
-	var metaJobs, localIngestJobs, localWithSubs int
+	var metaJobs int
 	for {
-		j, err := queue.ClaimNext(ctx, "test-worker", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindAssetLocalIngest}, time.Minute)
+		j, err := queue.ClaimNext(ctx, "test-worker", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape}, time.Minute)
 		if err != nil {
 			t.Fatalf("ClaimNext: %v", err)
 		}
 		if j == nil {
 			break
 		}
-		switch j.Kind {
-		case jobs.KindSidecarImport, jobs.KindMetadataScrape:
-			metaJobs++
-		case jobs.KindAssetLocalIngest:
-			localIngestJobs++
-			if !strings.HasPrefix(j.ResourceKey, "asset:") {
-				t.Fatalf("asset_local_ingest resource_key = %q, want asset:<id>", j.ResourceKey)
-			}
-			var p AssetLocalIngestPayload
-			if err := json.Unmarshal(j.Payload, &p); err != nil {
-				t.Fatalf("unmarshal asset_local_ingest payload: %v", err)
-			}
-			if !p.NeedsProbe {
-				t.Fatalf("expected NeedsProbe=true on %+v", p)
-			}
-			if len(p.SidecarSubtitles) > 0 {
-				localWithSubs++
-				if j.Priority != prioritySubtitleExtract {
-					t.Fatalf("asset_local_ingest with subs priority = %d, want %d", j.Priority, prioritySubtitleExtract)
-				}
-			} else if j.Priority != priorityProbeMedia {
-				t.Fatalf("asset_local_ingest probe-only priority = %d, want %d", j.Priority, priorityProbeMedia)
-			}
-		}
+		metaJobs++
 		_ = queue.Complete(ctx, j.ID, "test-worker")
 	}
-	if metaJobs != 6 || localIngestJobs != 6 || localWithSubs != 1 {
-		t.Fatalf("claimed jobs: metadata=%d asset_local_ingest=%d (withSubs=%d), want 6, 6, 1", metaJobs, localIngestJobs, localWithSubs)
+	var localWithSubs int
+	for _, a := range repo.assetsByLibPath {
+		if len(a.LocalIngestHints.SidecarSubtitles) > 0 {
+			localWithSubs++
+		}
+	}
+	if metaJobs != 6 || len(repo.assetsByLibPath) != 6 || localWithSubs != 1 {
+		t.Fatalf("cold scan: metadataJobs=%d assets=%d (withSubs=%d), want 6, 6, 1", metaJobs, len(repo.assetsByLibPath), localWithSubs)
 	}
 
 	// Verify TopicCatalogWakeup published for both libraries.
@@ -1549,9 +1546,9 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	if len(deltaEvents) != 1 || deltaEvents[0].LibraryID != 1 || deltaEvents[0].Upserted != 2 || deltaEvents[0].MarkedMissing != 1 {
 		t.Fatalf("unexpected delta bus events: %+v", deltaEvents)
 	}
-	if deltaStats.JobsEnqueued != 4 {
-		// 2 MetadataImport (Inception + Dune) + 2 BuildMediaIndex (Phase 2 Rust probe + CMAF index)
-		t.Fatalf("delta JobsEnqueued = %d, want 4", deltaStats.JobsEnqueued)
+	if deltaStats.JobsEnqueued != 2 {
+		// 2 MetadataScrape (Inception + Dune); Phase 2 probing runs via AssetLocalIngestSweeper.
+		t.Fatalf("delta JobsEnqueued = %d, want 2", deltaStats.JobsEnqueued)
 	}
 }
 
@@ -1653,9 +1650,9 @@ func TestScannerMultiLibraryCanonicalKeyIsolation(t *testing.T) {
 		t.Fatalf("unexpected library IDs: lib10=%d lib20=%d", itemLib10.LibraryID, itemLib20.LibraryID)
 	}
 
-	// Both libraries should enqueue independent metadata import and build_media_index jobs.
-	if stats[0].JobsEnqueued != 2 || stats[1].JobsEnqueued != 2 {
-		t.Fatalf("expected 2 jobs (metadata + build_media_index) per library, got lib10=%d lib20=%d", stats[0].JobsEnqueued, stats[1].JobsEnqueued)
+	// Both libraries should enqueue independent metadata_scrape jobs (local probe runs via sweeper).
+	if stats[0].JobsEnqueued != 1 || stats[1].JobsEnqueued != 1 {
+		t.Fatalf("expected 1 metadata job per library, got lib10=%d lib20=%d", stats[0].JobsEnqueued, stats[1].JobsEnqueued)
 	}
 }
 
@@ -1903,9 +1900,9 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 	if coldStats.Upserted != 1 || coldStats.Relocated != 0 || coldStats.MarkedMissing != 0 {
 		t.Fatalf("unexpected cold stats: %+v", coldStats)
 	}
-	// Expect 1 MetadataImport + 1 BuildMediaIndex (Phase 2 Rust probe + index) on initial ingest.
-	if coldStats.JobsEnqueued != 2 {
-		t.Fatalf("cold JobsEnqueued = %d, want 2", coldStats.JobsEnqueued)
+	// Expect 1 MetadataScrape job on initial ingest (local probe runs via AssetLocalIngestSweeper).
+	if coldStats.JobsEnqueued != 1 {
+		t.Fatalf("cold JobsEnqueued = %d, want 1", coldStats.JobsEnqueued)
 	}
 
 	origAsset := repo.assetsByLibPath["1:"+origPath]
@@ -2999,33 +2996,28 @@ func TestScannerParallelRelocationAndSidecarChangeDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cold scan: %v", err)
 	}
-	if coldStats.Upserted != 2 || coldStats.JobsEnqueued != 4 {
-		t.Fatalf("expected 2 upserts and 4 jobs (series+season sidecar + 2 coalesced asset_local_ingest), got %+v", coldStats)
+	if coldStats.Upserted != 2 || coldStats.JobsEnqueued != 2 {
+		t.Fatalf("expected 2 upserts and 2 jobs (series+season sidecar; episode sidecars on media_assets.local_ingest_hints), got %+v", coldStats)
 	}
 
-	// Inspect claimed jobs: series & season container sidecar jobs + 2 coalesced episode jobs with SidecarHintsKnown=true.
+	// Inspect claimed container sidecar jobs + episode local_ingest_hints with SidecarHintsKnown=true.
 	jobsByKind := make(map[string][]MetadataImportPayload)
 	for {
-		j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindAssetLocalIngest}, time.Minute)
+		j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape}, time.Minute)
 		if err != nil || j == nil {
 			break
 		}
-		if j.Kind == jobs.KindAssetLocalIngest {
-			var lp AssetLocalIngestPayload
-			if err := json.Unmarshal(j.Payload, &lp); err != nil {
-				t.Fatalf("unmarshal local ingest payload: %v", err)
-			}
-			for _, item := range lp.SidecarItems {
-				jobsByKind[item.Kind] = append(jobsByKind[item.Kind], item)
-			}
-		} else {
-			var p MetadataImportPayload
-			if err := json.Unmarshal(j.Payload, &p); err != nil {
-				t.Fatalf("unmarshal payload: %v", err)
-			}
-			jobsByKind[p.Kind] = append(jobsByKind[p.Kind], p)
+		var p MetadataImportPayload
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
 		}
+		jobsByKind[p.Kind] = append(jobsByKind[p.Kind], p)
 		_ = queue.Complete(ctx, j.ID, "w1")
+	}
+	for _, a := range repo.assetsByLibPath {
+		for _, item := range a.LocalIngestHints.SidecarItems {
+			jobsByKind[item.Kind] = append(jobsByKind[item.Kind], item)
+		}
 	}
 	if len(jobsByKind[ItemKindSeries]) != 1 || len(jobsByKind[ItemKindSeason]) != 1 || len(jobsByKind[ItemKindEpisode]) != 2 {
 		t.Fatalf("unexpected job kinds: series=%d season=%d episode=%d",
@@ -3192,9 +3184,9 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 	scanner := NewScanner(repo, queue, nil, ScannerConfig{Workers: 2, BatchSize: 16})
 	target := LibraryTarget{LibraryID: 11, Kind: LibraryKindMovie, Backend: mem}
 
-	drainAll := func() (metaCnt, subCnt, localCnt int) {
+	drainAll := func() (metaCnt, subCnt int) {
 		for {
-			j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindSubtitleExtract, jobs.KindProbeMedia, jobs.KindAssetLocalIngest}, time.Minute)
+			j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindSidecarImport, jobs.KindMetadataScrape, jobs.KindSubtitleExtract, jobs.KindProbeMedia}, time.Minute)
 			if err != nil || j == nil {
 				break
 			}
@@ -3203,31 +3195,22 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 				metaCnt++
 			case jobs.KindSubtitleExtract:
 				subCnt++
-			case jobs.KindAssetLocalIngest:
-				localCnt++
-				var lp AssetLocalIngestPayload
-				if err := json.Unmarshal(j.Payload, &lp); err == nil {
-					if len(lp.SidecarItems) > 0 {
-						metaCnt++
-					}
-					if len(lp.SidecarSubtitles) > 0 {
-						subCnt++
-					}
-				}
 			}
 			_ = queue.Complete(ctx, j.ID, "w1")
 		}
-		return metaCnt, subCnt, localCnt
+		return metaCnt, subCnt
 	}
 
-	// Scan 1: cold ingest coalesces probe + sidecar NFO + sidecar SRT into 1 KindAssetLocalIngest job.
+	// Scan 1: cold ingest persists probe + sidecar NFO + sidecar SRT hints on media_assets.local_ingest_hints (0 jobs).
 	s1, err := scanner.ScanLibrary(ctx, target)
 	if err != nil {
 		t.Fatalf("scan 1: %v", err)
 	}
-	meta1, sub1, local1 := drainAll()
-	if s1.Upserted != 1 || s1.JobsEnqueued != 1 || local1 != 1 || meta1 != 1 || sub1 != 1 {
-		t.Fatalf("scan 1 unexpected: stats=%+v local=%d meta=%d sub=%d", s1, local1, meta1, sub1)
+	meta1, sub1 := drainAll()
+	duneAsset := repo.assetsByLibPath["11:Dune (2024)/Dune (2024).mkv"]
+	if s1.Upserted != 1 || s1.JobsEnqueued != 0 || meta1 != 0 || sub1 != 0 ||
+		duneAsset == nil || len(duneAsset.LocalIngestHints.SidecarItems) != 1 || len(duneAsset.LocalIngestHints.SidecarSubtitles) != 1 {
+		t.Fatalf("scan 1 unexpected: stats=%+v meta=%d sub=%d asset=%+v", s1, meta1, sub1, duneAsset)
 	}
 
 	// Scan 2: unchanged media and unchanged sidecars (even though sidecars have mtime t1 > media t0)
@@ -3236,7 +3219,7 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan 2: %v", err)
 	}
-	meta2, sub2, _ := drainAll()
+	meta2, sub2 := drainAll()
 	if s2.UnchangedSkipped != 1 || s2.JobsEnqueued != 0 || meta2 != 0 || sub2 != 0 {
 		t.Fatalf("scan 2 triggered rescan storm: stats=%+v meta=%d sub=%d", s2, meta2, sub2)
 	}
@@ -3247,7 +3230,7 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan 3: %v", err)
 	}
-	meta3, sub3, _ := drainAll()
+	meta3, sub3 := drainAll()
 	if s3.UnchangedSkipped != 1 || s3.JobsEnqueued != 1 || meta3 != 1 || sub3 != 0 {
 		t.Fatalf("scan 3 expected 1 metadata_import and 0 subtitle_extract: stats=%+v meta=%d sub=%d", s3, meta3, sub3)
 	}
@@ -3257,7 +3240,7 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan 4: %v", err)
 	}
-	meta4, sub4, _ := drainAll()
+	meta4, sub4 := drainAll()
 	if s4.JobsEnqueued != 0 || meta4 != 0 || sub4 != 0 {
 		t.Fatalf("scan 4 re-enqueued duplicate jobs: stats=%+v meta=%d sub=%d", s4, meta4, sub4)
 	}
@@ -3268,7 +3251,7 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan 5: %v", err)
 	}
-	meta5, sub5, _ := drainAll()
+	meta5, sub5 := drainAll()
 	if s5.JobsEnqueued != 1 || meta5 != 0 || sub5 != 1 {
 		t.Fatalf("scan 5 expected 0 metadata_import and 1 subtitle_extract: stats=%+v meta=%d sub=%d", s5, meta5, sub5)
 	}
@@ -3319,27 +3302,25 @@ func TestScannerTwoPhasePendingAndAllContainerJobs(t *testing.T) {
 		}
 	}
 
-	// Both the MP4 and the non-CMAF AVI must enqueue Phase 2 KindAssetLocalIngest jobs with NeedsProbe=true.
-	var idxJobs int
-	for {
-		j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindAssetLocalIngest}, time.Minute)
-		if err != nil {
-			t.Fatalf("ClaimNext: %v", err)
+	// Both the MP4 and the non-CMAF AVI are marked ProbeSource=pending so
+	// AssetLocalIngestSweeper runs Phase 2 probing (NeedsProbe=true) with 0 local-ingest jobs.
+	var pendingCount int
+	for _, rel := range []string{"42:Dune HDR DV (2024).mp4", "42:Classic Film (1998).avi"} {
+		a := repo.assetsByLibPath[rel]
+		p := PendingLocalIngestAsset{
+			AssetID:       a.ID,
+			LibraryID:     a.LibraryID,
+			RelPath:       a.RelPath,
+			MediaRevision: a.MediaRevision,
+			ProbeSource:   a.ProbeSource,
+			Hints:         a.LocalIngestHints,
+		}.ToPayload()
+		if p.NeedsProbe {
+			pendingCount++
 		}
-		if j == nil {
-			break
-		}
-		var lp AssetLocalIngestPayload
-		if err := json.Unmarshal(j.Payload, &lp); err != nil {
-			t.Fatalf("unmarshal local ingest payload: %v", err)
-		}
-		if lp.NeedsProbe {
-			idxJobs++
-		}
-		_ = queue.Complete(ctx, j.ID, "w1")
 	}
-	if idxJobs != 2 {
-		t.Fatalf("enqueued Phase 2 probe/index jobs = %d, want 2 (MP4 + AVI)", idxJobs)
+	if pendingCount != 2 {
+		t.Fatalf("pending Phase 2 probe assets = %d, want 2 (MP4 + AVI)", pendingCount)
 	}
 }
 
@@ -3526,17 +3507,10 @@ func TestScannerFilteredStreamWalkerSkipsIrrelevantFiles(t *testing.T) {
 		t.Fatalf("expected sidecar subtitle attached on filtered walk, got %+v", asset)
 	}
 
-	// Verify coalesced local ingest job received NFO, poster, and fanart hints.
-	j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindAssetLocalIngest}, time.Minute)
-	if err != nil || j == nil {
-		t.Fatalf("expected asset_local_ingest job, got j=%v err=%v", j, err)
-	}
-	var lp AssetLocalIngestPayload
-	if err := json.Unmarshal(j.Payload, &lp); err != nil {
-		t.Fatalf("unmarshal local ingest payload: %v", err)
-	}
-	if len(lp.SidecarItems) != 1 || len(lp.SidecarItems[0].SidecarMetadata) != 1 || len(lp.SidecarItems[0].SidecarPosters) != 1 || len(lp.SidecarItems[0].SidecarBackdrops) != 1 {
-		t.Fatalf("expected 1 metadata, 1 poster, 1 backdrop sidecars in coalesced job, got %+v", lp)
+	// Verify persisted local_ingest_hints received NFO, poster, and fanart hints.
+	hints := asset.LocalIngestHints
+	if len(hints.SidecarItems) != 1 || len(hints.SidecarItems[0].SidecarMetadata) != 1 || len(hints.SidecarItems[0].SidecarPosters) != 1 || len(hints.SidecarItems[0].SidecarBackdrops) != 1 {
+		t.Fatalf("expected 1 metadata, 1 poster, 1 backdrop sidecars in local_ingest_hints, got %+v", hints)
 	}
 }
 
@@ -4065,28 +4039,18 @@ func TestScannerDurableJobRegistrationAfterQueueFailure(t *testing.T) {
 		t.Fatalf("expected 0 jobs queued after failure, got %d", queued)
 	}
 
-	// Scan #2: healthy atomic scan commits asset + series/season/episode metadata_scrape + 1 coalesced asset_local_ingest.
+	// Scan #2: healthy atomic scan commits asset + series/season/episode metadata_scrape (local ingest handled via sweeper).
 	txQ.failTx.Store(false)
 	stRecover, err := scanner.ScanLibrary(ctx, target)
 	if err != nil {
 		t.Fatalf("healthy atomic scan #2 failed: %v", err)
 	}
-	if stRecover.JobsEnqueued != 4 {
-		t.Fatalf("healthy atomic scan #2 JobsEnqueued = %d, want 4 (series+season+episode scrape + 1 coalesced asset_local_ingest)", stRecover.JobsEnqueued)
+	if stRecover.JobsEnqueued != 3 {
+		t.Fatalf("healthy atomic scan #2 JobsEnqueued = %d, want 3 (series+season+episode scrape)", stRecover.JobsEnqueued)
 	}
 	a := repo.assetsByLibPath["1:Andor/Season 01/Andor - S01E01.mkv"]
-	if a == nil {
-		t.Fatal("expected asset committed after healthy atomic scan")
-	}
-	recent, _ := txQ.ListRecent(ctx, 20, jobs.StateQueued, "")
-	var foundLocalIngestKey bool
-	for _, j := range recent {
-		if j.Kind == jobs.KindAssetLocalIngest && strings.HasPrefix(j.ResourceKey, fmt.Sprintf("asset:%d:rev:", a.ID)) {
-			foundLocalIngestKey = true
-		}
-	}
-	if !foundLocalIngestKey {
-		t.Fatalf("expected revision-scoped asset:<id>:rev:<rev> key for coalesced asset_local_ingest job, got %+v", recent)
+	if a == nil || a.MediaRevision != 1 {
+		t.Fatalf("expected committed asset at rev 1 after healthy atomic scan, got %+v", a)
 	}
 
 	// Scan #3: ordinary unchanged rescan -> MUST skip with 0 duplicate jobs.
@@ -4098,15 +4062,15 @@ func TestScannerDurableJobRegistrationAfterQueueFailure(t *testing.T) {
 		t.Fatalf("warm rescan #3 stats = %+v, want UnchangedSkipped=1 Upserted=0 JobsEnqueued=0", stWarm)
 	}
 
-	// 3b. Revision-scoped key test: while rev N asset_local_ingest is still queued,
-	//     replacing the file must enqueue a distinct rev N+1 job instead of dropping it.
+	// 3b. Replacing the file bumps media_revision -> re-enters AssetLocalIngestSweeper.
 	_ = mem.Put("Andor/Season 01/Andor - S01E01.mkv", []byte("episode-1-content-updated-v2"), t0+1000, "ep1-v2")
 	stRev2, err := scanner.ScanLibrary(ctx, target)
 	if err != nil {
 		t.Fatalf("rev2 rescan failed: %v", err)
 	}
-	if stRev2.Upserted != 1 || stRev2.JobsEnqueued < 1 {
-		t.Fatalf("rev2 rescan should enqueue distinct rev job for asset_local_ingest, got stats=%+v", stRev2)
+	a2 := repo.assetsByLibPath["1:Andor/Season 01/Andor - S01E01.mkv"]
+	if stRev2.Upserted != 1 || a2 == nil || a2.MediaRevision != 2 {
+		t.Fatalf("rev2 rescan should bump media_revision to 2 for sweeper, got stats=%+v asset=%+v", stRev2, a2)
 	}
 
 	// 3c. Phase 2.5 sidecar queue failure -> sidecar_digest must not advance; ordinary
@@ -4150,8 +4114,8 @@ func TestScannerDurableJobRegistrationAfterQueueFailure(t *testing.T) {
 
 	txQ2.failTx.Store(false)
 	stAtomicOK, err := atomicScanner.ScanLibrary(ctx, atomicTarget)
-	if err != nil || stAtomicOK.Upserted != 1 || stAtomicOK.JobsEnqueued != 2 {
-		t.Fatalf("atomic healthy scan = (%+v, %v), want Upserted=1 JobsEnqueued=2", stAtomicOK, err)
+	if err != nil || stAtomicOK.Upserted != 1 || stAtomicOK.JobsEnqueued != 1 {
+		t.Fatalf("atomic healthy scan = (%+v, %v), want Upserted=1 JobsEnqueued=1", stAtomicOK, err)
 	}
 	stAtomicWarm, err := atomicScanner.ScanLibrary(ctx, atomicTarget)
 	if err != nil || stAtomicWarm.UnchangedSkipped != 1 || stAtomicWarm.JobsEnqueued != 0 {
@@ -4474,17 +4438,14 @@ func TestScannerLargeFlatDirDeletionSidecarMultiVersionMultiPart(t *testing.T) {
 		t.Fatalf("ListRecent: %v", err)
 	}
 	mvSidecar, mvScrape := 0, 0
-	for _, j := range recentJobs {
-		if j.Kind == jobs.KindAssetLocalIngest {
-			var lp AssetLocalIngestPayload
-			if err := json.Unmarshal(j.Payload, &lp); err == nil {
-				for _, item := range lp.SidecarItems {
-					if item.CanonicalKey == "movie:multiver:2024" {
-						mvSidecar++
-					}
-				}
+	for _, a := range repo.assetsByLibPath {
+		for _, item := range a.LocalIngestHints.SidecarItems {
+			if item.CanonicalKey == "movie:multiver:2024" {
+				mvSidecar++
 			}
 		}
+	}
+	for _, j := range recentJobs {
 		if j.ResourceKey == "lib:1:work:movie:multiver:2024" && j.Kind == jobs.KindMetadataScrape {
 			mvScrape++
 		}
@@ -4656,17 +4617,14 @@ func TestScannerPartitionedBoundedPagesAndCrossDirMoves(t *testing.T) {
 	// Verify Dune multi-version suppressed duplicate metadata_scrape within partition.
 	recentJobs, _ := q.ListRecent(ctx, 500, "", "")
 	duneSidecar, duneScrape := 0, 0
-	for _, j := range recentJobs {
-		if j.Kind == jobs.KindAssetLocalIngest {
-			var lp AssetLocalIngestPayload
-			if err := json.Unmarshal(j.Payload, &lp); err == nil {
-				for _, item := range lp.SidecarItems {
-					if item.CanonicalKey == "movie:dune:2021" {
-						duneSidecar++
-					}
-				}
+	for _, a := range repo.assetsByLibPath {
+		for _, item := range a.LocalIngestHints.SidecarItems {
+			if item.CanonicalKey == "movie:dune:2021" {
+				duneSidecar++
 			}
 		}
+	}
+	for _, j := range recentJobs {
 		if j.ResourceKey == "lib:1:work:movie:dune:2021" && j.Kind == jobs.KindMetadataScrape {
 			duneScrape++
 		}
@@ -4853,8 +4811,8 @@ func TestScannerInterruptionSafeResumeAndNoFalseMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recovery scan after Partition 2 queue failure: %v", err)
 	}
-	if !stRec2.CompleteEnumeration || stRec2.UnchangedSkipped != 3 || stRec2.JobsEnqueued < 6 {
-		t.Fatalf("expected Partition 2 recovery (CompleteEnumeration=true UnchangedSkipped=3 Jobs>=6), got %+v", stRec2)
+	if !stRec2.CompleteEnumeration || stRec2.UnchangedSkipped != 3 || stRec2.JobsEnqueued < 3 {
+		t.Fatalf("expected Partition 2 recovery (CompleteEnumeration=true UnchangedSkipped=3 Jobs>=3), got %+v", stRec2)
 	}
 	stWarm2, err := scanner2.ScanLibrary(ctx, LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: mem2})
 	if err != nil || !stWarm2.CompleteEnumeration || stWarm2.UnchangedSkipped != 6 || stWarm2.JobsEnqueued != 0 {

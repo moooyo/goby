@@ -615,18 +615,63 @@ type davResourceType struct {
 	Collection *struct{} `xml:"collection"`
 }
 
-func (b *WebDAVBackend) propfind(ctx context.Context, cleanRel, depth string) ([]FileEntry, error) {
-	isDirTarget := depth == "1" || cleanRel == ""
-	req, err := b.newRequest(ctx, "PROPFIND", b.buildTargetURL(cleanRel, isDirTarget), strings.NewReader(webdavPropfindRequestXML))
+// sameHostTrailingSlashRedirect validates that a 301/308 Location header points
+// strictly to the same scheme+host+query with only a trailing "/" added to the
+// path, preventing open redirects and SSRF while allowing standard WebDAV
+// directory canonicalization.
+func sameHostTrailingSlashRedirect(origURL, location string) (string, bool) {
+	loc := strings.TrimSpace(location)
+	if loc == "" {
+		return "", false
+	}
+	orig, err := url.Parse(origURL)
+	if err != nil {
+		return "", false
+	}
+	resolved, err := orig.Parse(loc)
+	if err != nil {
+		return "", false
+	}
+	if !strings.EqualFold(resolved.Scheme, orig.Scheme) || !strings.EqualFold(resolved.Host, orig.Host) {
+		return "", false
+	}
+	if resolved.User != nil || resolved.RawQuery != orig.RawQuery {
+		return "", false
+	}
+	if strings.HasSuffix(orig.Path, "/") || resolved.Path != orig.Path+"/" {
+		return "", false
+	}
+	return resolved.String(), true
+}
+
+func (b *WebDAVBackend) doPropfindRequest(ctx context.Context, targetURL, depth string) (*http.Response, error) {
+	req, err := b.newRequest(ctx, "PROPFIND", targetURL, strings.NewReader(webdavPropfindRequestXML))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Depth", depth)
 	req.Header.Set("Content-Type", "application/xml; charset=utf-8")
+	return b.httpClient.Do(req)
+}
 
-	resp, err := b.httpClient.Do(req)
+func (b *WebDAVBackend) propfind(ctx context.Context, cleanRel, depth string) ([]FileEntry, error) {
+	isDirTarget := depth == "1" || cleanRel == ""
+	targetURL := b.buildTargetURL(cleanRel, isDirTarget)
+
+	resp, err := b.doPropfindRequest(ctx, targetURL, depth)
 	if err != nil {
 		return nil, fmt.Errorf("storage/webdav: PROPFIND %q: %w", cleanRel, err)
+	}
+	if !isDirTarget && (resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusPermanentRedirect) {
+		loc := resp.Header.Get("Location")
+		if retryURL, ok := sameHostTrailingSlashRedirect(targetURL, loc); ok {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			resp, err = b.doPropfindRequest(ctx, retryURL, depth)
+			if err != nil {
+				return nil, fmt.Errorf("storage/webdav: PROPFIND %q (trailing slash retry): %w", cleanRel, err)
+			}
+		}
 	}
 	defer func() { _ = resp.Body.Close() }()
 

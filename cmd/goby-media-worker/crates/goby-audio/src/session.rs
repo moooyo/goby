@@ -123,7 +123,7 @@ pub struct CachedAudioSession {
 }
 
 // SAFETY: `CachedAudioSession` exclusively owns its `AvFormatInput` (with
-// thread-safe `Arc<CancelState>` and `AtomicU64` AVIO opaques), software audio
+// thread-safe `Arc<CancelSlot>` and `AtomicU64` AVIO opaques), software audio
 // `AvCodecCtx`, and optional `CachedAudioEncoderState`. No raw pointer inside
 // aliases state outside this struct, and FFmpeg software audio demuxers/codecs
 // have no thread-local affinity. Exclusive checkout/return through

@@ -136,6 +136,37 @@
   scrollbar-width: none;
 }
 
+/* Compact Document PiP caption anchoring and sizing */
+.player-pip-host .player-primary-sub,
+.player-shell--pip .player-primary-sub {
+  top: auto;
+  bottom: max(8px, calc(var(--player-sub-bottom, 14px) + (var(--goby-sub-bottom, 4%) - 4%)));
+  left: 4%;
+  right: 4%;
+}
+
+.player-pip-host .player-primary-sub__line,
+.player-shell--pip .player-primary-sub__line {
+  font-size: calc(clamp(12px, 3.6vw, 22px) * var(--goby-sub-scale, 1));
+}
+
+.player-pip-host .player-primary-sub__line.is-second,
+.player-shell--pip .player-primary-sub__line.is-second {
+  font-size: calc(clamp(10px, 2.8vw, 17px) * var(--goby-sub-scale, 1));
+}
+
+.player-pip-host .player-secondary-sub,
+.player-shell--pip .player-secondary-sub {
+  top: 10px;
+  left: 4%;
+  right: 4%;
+}
+
+.player-pip-host .player-secondary-sub__line,
+.player-shell--pip .player-secondary-sub__line {
+  font-size: calc(clamp(10px, 2.6vw, 16px) * var(--goby-sub-scale, 1));
+}
+
 @media (prefers-reduced-motion: reduce) {
   .player-primary-sub {
     transition: none;

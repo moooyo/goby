@@ -86,10 +86,12 @@ type eventHub struct {
 	now          func() time.Time
 	pingInterval time.Duration
 
-	mu      sync.RWMutex
-	closed  bool
-	clients map[*sseClient]struct{}
-	perUser map[int64]int
+	mu        sync.RWMutex
+	closed    bool
+	clients   map[*sseClient]struct{}
+	byUser    map[int64]map[*sseClient]struct{}
+	bySession map[int64]map[*sseClient]struct{}
+	admins    map[*sseClient]struct{}
 }
 
 func newEventHub(nowFn func() time.Time, pingInterval time.Duration) *eventHub {
@@ -103,7 +105,9 @@ func newEventHub(nowFn func() time.Time, pingInterval time.Duration) *eventHub {
 		now:          nowFn,
 		pingInterval: pingInterval,
 		clients:      make(map[*sseClient]struct{}),
-		perUser:      make(map[int64]int),
+		byUser:       make(map[int64]map[*sseClient]struct{}),
+		bySession:    make(map[int64]map[*sseClient]struct{}),
+		admins:       make(map[*sseClient]struct{}),
 	}
 }
 
@@ -193,11 +197,27 @@ func (hub *eventHub) register(c *sseClient) error {
 	if hub.closed {
 		return errEventHubClosed
 	}
-	if len(hub.clients) >= maxSSEClientsGlobal || hub.perUser[c.userID] >= maxSSEClientsPerUser {
+	if len(hub.clients) >= maxSSEClientsGlobal || len(hub.byUser[c.userID]) >= maxSSEClientsPerUser {
 		return errEventHubLimitExceeded
 	}
 	hub.clients[c] = struct{}{}
-	hub.perUser[c.userID]++
+	uSet := hub.byUser[c.userID]
+	if uSet == nil {
+		uSet = make(map[*sseClient]struct{}, 2)
+		hub.byUser[c.userID] = uSet
+	}
+	uSet[c] = struct{}{}
+	if c.sessionID > 0 {
+		sSet := hub.bySession[c.sessionID]
+		if sSet == nil {
+			sSet = make(map[*sseClient]struct{}, 1)
+			hub.bySession[c.sessionID] = sSet
+		}
+		sSet[c] = struct{}{}
+	}
+	if c.isAdmin {
+		hub.admins[c] = struct{}{}
+	}
 	return nil
 }
 
@@ -206,10 +226,22 @@ func (hub *eventHub) removeClientLocked(c *sseClient) {
 		return
 	}
 	delete(hub.clients, c)
-	if n := hub.perUser[c.userID] - 1; n <= 0 {
-		delete(hub.perUser, c.userID)
-	} else {
-		hub.perUser[c.userID] = n
+	if uSet := hub.byUser[c.userID]; uSet != nil {
+		delete(uSet, c)
+		if len(uSet) == 0 {
+			delete(hub.byUser, c.userID)
+		}
+	}
+	if c.sessionID > 0 {
+		if sSet := hub.bySession[c.sessionID]; sSet != nil {
+			delete(sSet, c)
+			if len(sSet) == 0 {
+				delete(hub.bySession, c.sessionID)
+			}
+		}
+	}
+	if c.isAdmin {
+		delete(hub.admins, c)
 	}
 }
 
@@ -231,15 +263,63 @@ func (hub *eventHub) match(pred func(*sseClient) bool) []*sseClient {
 	return out
 }
 
-func (hub *eventHub) removeMatching(pred func(*sseClient) bool) []*sseClient {
+func (hub *eventHub) clientsForUser(userID int64) []*sseClient {
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	uSet := hub.byUser[userID]
+	if len(uSet) == 0 {
+		return nil
+	}
+	out := make([]*sseClient, 0, len(uSet))
+	for c := range uSet {
+		out = append(out, c)
+	}
+	return out
+}
+
+func (hub *eventHub) adminClients() []*sseClient {
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	if len(hub.admins) == 0 {
+		return nil
+	}
+	out := make([]*sseClient, 0, len(hub.admins))
+	for c := range hub.admins {
+		out = append(out, c)
+	}
+	return out
+}
+
+func (hub *eventHub) removeBySession(sessionID int64) []*sseClient {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
-	var out []*sseClient
-	for c := range hub.clients {
-		if pred(c) {
-			hub.removeClientLocked(c)
-			out = append(out, c)
-		}
+	sSet := hub.bySession[sessionID]
+	if len(sSet) == 0 {
+		return nil
+	}
+	out := make([]*sseClient, 0, len(sSet))
+	for c := range sSet {
+		out = append(out, c)
+	}
+	for _, c := range out {
+		hub.removeClientLocked(c)
+	}
+	return out
+}
+
+func (hub *eventHub) removeByUser(userID int64) []*sseClient {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	uSet := hub.byUser[userID]
+	if len(uSet) == 0 {
+		return nil
+	}
+	out := make([]*sseClient, 0, len(uSet))
+	for c := range uSet {
+		out = append(out, c)
+	}
+	for _, c := range out {
+		hub.removeClientLocked(c)
 	}
 	return out
 }
@@ -313,7 +393,7 @@ func (hub *eventHub) pushPlaystateChanged(st playstate.ItemState) {
 	if st.UserID <= 0 || st.ItemID <= 0 {
 		return
 	}
-	targets := hub.match(func(c *sseClient) bool { return c.userID == st.UserID })
+	targets := hub.clientsForUser(st.UserID)
 	if len(targets) == 0 {
 		return
 	}
@@ -349,7 +429,7 @@ func (hub *eventHub) revokeSession(sessionID int64, reason string) {
 	if hub == nil || sessionID <= 0 {
 		return
 	}
-	targets := hub.removeMatching(func(c *sseClient) bool { return c.sessionID == sessionID })
+	targets := hub.removeBySession(sessionID)
 	if len(targets) == 0 {
 		return
 	}
@@ -369,7 +449,7 @@ func (hub *eventHub) revokeUser(userID int64, reason string) {
 	if hub == nil || userID <= 0 {
 		return
 	}
-	targets := hub.removeMatching(func(c *sseClient) bool { return c.userID == userID })
+	targets := hub.removeByUser(userID)
 	if len(targets) == 0 {
 		return
 	}
@@ -385,7 +465,7 @@ func (hub *eventHub) revokeUser(userID int64, reason string) {
 }
 
 func (hub *eventHub) pushAdminSignal(eventType RealtimeEventType, reason string) {
-	targets := hub.match(func(c *sseClient) bool { return c.isAdmin })
+	targets := hub.adminClients()
 	if len(targets) == 0 {
 		return
 	}

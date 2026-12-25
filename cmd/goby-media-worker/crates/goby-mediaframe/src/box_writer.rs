@@ -90,6 +90,10 @@ impl<'a> BoxWriter<'a> {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    pub(crate) fn i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
     pub(crate) fn fourcc(&mut self, fourcc: &[u8; 4]) {
         self.buf.extend_from_slice(fourcc);
     }

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,8 +23,9 @@ import (
 const hexDigits = "0123456789abcdef"
 
 var (
-	reqIDPrefixHex [16]byte
-	reqIDCounter   atomic.Uint64
+	reqIDPrefixHex    [16]byte
+	reqIDCounter      atomic.Uint64
+	httpStatusStrings [500]string
 )
 
 func init() {
@@ -32,6 +34,9 @@ func init() {
 		binary.BigEndian.PutUint64(seed[:], uint64(time.Now().UTC().UnixNano()))
 	}
 	hex.Encode(reqIDPrefixHex[:], seed[:])
+	for i := range httpStatusStrings {
+		httpStatusStrings[i] = strconv.Itoa(100 + i)
+	}
 }
 
 func generateRequestID() string {
@@ -238,15 +243,51 @@ type groupHistogram struct {
 }
 
 // HTTPMetrics collects lock-free OpenMetrics HTTP request counts and duration
-// histograms with strictly bounded label cardinality.
+// histograms with strictly bounded label cardinality and zero allocations on
+// steady-state hot hits.
 type HTTPMetrics struct {
-	requests   sync.Map // httpMetricKey -> *atomic.Uint64
-	histograms sync.Map // string (group) -> *groupHistogram
+	writeMu    sync.Mutex
+	reqSnap    atomic.Pointer[map[httpMetricKey]*atomic.Uint64]
+	histSnap   atomic.Pointer[map[string]*groupHistogram]
+	requests   map[httpMetricKey]*atomic.Uint64
+	histograms map[string]*groupHistogram
 }
 
 // NewHTTPMetrics constructs an empty lock-free HTTP metrics collector.
 func NewHTTPMetrics() *HTTPMetrics {
 	return &HTTPMetrics{}
+}
+
+func (m *HTTPMetrics) getOrCreateCounter(key httpMetricKey) *atomic.Uint64 {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	if m.requests == nil {
+		m.requests = make(map[httpMetricKey]*atomic.Uint64, 32)
+	}
+	if c, ok := m.requests[key]; ok {
+		return c
+	}
+	c := &atomic.Uint64{}
+	m.requests[key] = c
+	cloned := maps.Clone(m.requests)
+	m.reqSnap.Store(&cloned)
+	return c
+}
+
+func (m *HTTPMetrics) getOrCreateHistogram(group string) *groupHistogram {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	if m.histograms == nil {
+		m.histograms = make(map[string]*groupHistogram, 8)
+	}
+	if h, ok := m.histograms[group]; ok {
+		return h
+	}
+	h := &groupHistogram{}
+	m.histograms[group] = h
+	cloned := maps.Clone(m.histograms)
+	m.histSnap.Store(&cloned)
+	return h
 }
 
 // Observe records one completed HTTP request in the request counter and, when
@@ -260,23 +301,25 @@ func (m *HTTPMetrics) Observe(group, method string, status int, dur time.Duratio
 		method: normalizeMetricMethod(method),
 		status: normalizeMetricStatus(status),
 	}
-	if v, ok := m.requests.Load(key); ok {
-		v.(*atomic.Uint64).Add(1)
-	} else {
-		actual, _ := m.requests.LoadOrStore(key, &atomic.Uint64{})
-		actual.(*atomic.Uint64).Add(1)
+	var counter *atomic.Uint64
+	if snap := m.reqSnap.Load(); snap != nil {
+		counter = (*snap)[key]
 	}
+	if counter == nil {
+		counter = m.getOrCreateCounter(key)
+	}
+	counter.Add(1)
 
 	if !recordHistogram {
 		return
 	}
 
 	var hist *groupHistogram
-	if v, ok := m.histograms.Load(group); ok {
-		hist = v.(*groupHistogram)
-	} else {
-		actual, _ := m.histograms.LoadOrStore(group, &groupHistogram{})
-		hist = actual.(*groupHistogram)
+	if snap := m.histSnap.Load(); snap != nil {
+		hist = (*snap)[group]
+	}
+	if hist == nil {
+		hist = m.getOrCreateHistogram(group)
 	}
 	ns := dur.Nanoseconds()
 	if ns < 0 {
@@ -299,40 +342,40 @@ func (m *HTTPMetrics) Snapshot() MetricsSnapshot {
 		return MetricsSnapshot{}
 	}
 	var snap MetricsSnapshot
-	m.requests.Range(func(k, v any) bool {
-		mk := k.(httpMetricKey)
-		cnt := v.(*atomic.Uint64).Load()
-		snap.Requests = append(snap.Requests, MetricCount{
-			Group:  mk.group,
-			Method: mk.method,
-			Status: mk.status,
-			Count:  cnt,
-		})
-		return true
-	})
-	m.histograms.Range(func(k, v any) bool {
-		group := k.(string)
-		h := v.(*groupHistogram)
-		counts := make([]uint64, len(httpDurationBuckets))
-		var cumulative uint64
-		for i := range httpDurationBuckets {
-			cumulative += h.buckets[i].Load()
-			counts[i] = cumulative
+	if reqs := m.reqSnap.Load(); reqs != nil {
+		snap.Requests = make([]MetricCount, 0, len(*reqs))
+		for mk, cnt := range *reqs {
+			snap.Requests = append(snap.Requests, MetricCount{
+				Group:  mk.group,
+				Method: mk.method,
+				Status: mk.status,
+				Count:  cnt.Load(),
+			})
 		}
-		total := h.count.Load()
-		if total < cumulative {
-			total = cumulative
+	}
+	if hists := m.histSnap.Load(); hists != nil {
+		snap.Histograms = make([]HistogramSnapshot, 0, len(*hists))
+		for group, h := range *hists {
+			counts := make([]uint64, len(httpDurationBuckets))
+			var cumulative uint64
+			for i := range httpDurationBuckets {
+				cumulative += h.buckets[i].Load()
+				counts[i] = cumulative
+			}
+			total := h.count.Load()
+			if total < cumulative {
+				total = cumulative
+			}
+			sumSec := float64(h.sumNS.Load()) / float64(time.Second)
+			snap.Histograms = append(snap.Histograms, HistogramSnapshot{
+				Group:        group,
+				Buckets:      append([]float64(nil), httpDurationBuckets...),
+				BucketCounts: counts,
+				Count:        total,
+				SumSeconds:   sumSec,
+			})
 		}
-		sumSec := float64(h.sumNS.Load()) / float64(time.Second)
-		snap.Histograms = append(snap.Histograms, HistogramSnapshot{
-			Group:        group,
-			Buckets:      append([]float64(nil), httpDurationBuckets...),
-			BucketCounts: counts,
-			Count:        total,
-			SumSeconds:   sumSec,
-		})
-		return true
-	})
+	}
 	return snap
 }
 
@@ -370,7 +413,7 @@ func normalizeMetricStatus(status int) string {
 	if status < 100 || status > 599 {
 		return "000"
 	}
-	return strconv.Itoa(status)
+	return httpStatusStrings[status-100]
 }
 
 // IsStreamingOrWebSocketPath reports whether path belongs to a long-lived
@@ -555,6 +598,8 @@ func WrapObservability(next http.Handler, logger *slog.Logger, metrics *HTTPMetr
 					default:
 						level = slog.LevelDebug
 					}
+				case group == "/media/v1" && (rw.status == http.StatusOK || rw.status == http.StatusPartialContent):
+					level = slog.LevelDebug
 				case rw.status >= 500:
 					level = slog.LevelError
 				}

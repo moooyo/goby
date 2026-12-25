@@ -957,6 +957,64 @@ func TestPlanPreferredLanguageTrackNegotiationAndFacadeLifecycle(t *testing.T) {
 	}
 }
 
+func TestSessionFacadeReleaseUserDetachesAllDevices(t *testing.T) {
+	ctx := context.Background()
+	var released []int64
+	ps := playstate.NewService(nil, playstate.Config{
+		NodeID: "test-node", ActiveTTL: 5 * time.Minute, FlushInterval: time.Hour,
+	})
+	fac := NewSessionFacade(FacadeConfig{
+		Playstate: ps,
+		ReleaseSession: func(id int64) {
+			released = append(released, id)
+		},
+	})
+
+	for _, s := range []struct {
+		userID, authID, playbackID, itemID int64
+	}{
+		{7, 101, 5001, 10},
+		{7, 102, 5002, 11},
+		{8, 201, 6001, 12},
+	} {
+		if _, err := fac.AdmitPlayback(ctx, AdmitPlaybackRequest{
+			Principal: identity.Principal{
+				SessionID: s.authID,
+				User:      identity.User{ID: s.userID, MaxActiveSessions: 5},
+			},
+			PlaybackID:        s.playbackID,
+			ItemID:            s.itemID,
+			AssetID:           s.itemID * 10,
+			Tier:              string(TierWindowTranscode),
+			LogicalDurationMS: 60_000,
+			IntentRevision:    1,
+		}); err != nil {
+			t.Fatalf("AdmitPlayback(%+v): %v", s, err)
+		}
+	}
+
+	fac.ReleaseUser(ctx, 7)
+
+	if got := len(ps.ActiveStreamsForUser(7, time.Now().UTC())); got != 0 {
+		t.Fatalf("user 7 active streams after ReleaseUser = %d, want 0", got)
+	}
+	if got := len(ps.ActiveStreamsForUser(8, time.Now().UTC())); got != 1 {
+		t.Fatalf("unrelated user 8 active streams = %d, want 1", got)
+	}
+	seen := make(map[int64]bool, len(released))
+	for _, id := range released {
+		seen[id] = true
+	}
+	for _, want := range []int64{5001, 5002, 101, 102} {
+		if !seen[want] {
+			t.Fatalf("expected session %d released by ReleaseUser, got %v", want, released)
+		}
+	}
+	if seen[6001] || seen[201] {
+		t.Fatalf("ReleaseUser touched unrelated user 8 sessions: %v", released)
+	}
+}
+
 func TestFacadeInvalidatesStalePendingCacheWhenOnDemandProberReturnsFalse(t *testing.T) {
 	ctx := context.Background()
 	audio := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true}}

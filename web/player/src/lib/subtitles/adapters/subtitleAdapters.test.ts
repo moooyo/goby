@@ -750,6 +750,76 @@ test('AssSubtitleAdapter fetches .ass script and loads JASSUB runtime in paralle
   adapter.destroy();
 });
 
+test('AssSubtitleAdapter disconnects JASSUB internal _ro and preserves cover/fill canvas box style without double resize', async () => {
+  let internalRoDisconnects = 0;
+  let resizeCount = 0;
+  const canvasStyle: Record<string, string> = {};
+  const fakeCanvas = {
+    style: canvasStyle,
+    remove() {},
+  } as unknown as HTMLCanvasElement;
+
+  const fakeInstance: JassubInstanceLike & { _ro: { disconnect: () => void } } = {
+    ready: Promise.resolve(),
+    timeOffset: 0,
+    _ro: {
+      disconnect() {
+        internalRoDisconnects += 1;
+      },
+    },
+    async resize() {
+      resizeCount += 1;
+      // Simulate JASSUB overwriting canvas box style back to 'contain' (16:9 inside 1000x1000 -> 1000x563).
+      canvasStyle.width = '1000px';
+      canvasStyle.height = '563px';
+      canvasStyle.left = '0px';
+      canvasStyle.top = '218.5px';
+    },
+    async destroy() {},
+  };
+
+  const fakeVideo = {
+    videoWidth: 1920,
+    videoHeight: 1080,
+    clientWidth: 1000,
+    clientHeight: 1000,
+    offsetLeft: 0,
+    offsetTop: 0,
+    getBoundingClientRect: () => ({ width: 1000, height: 1000 }),
+    addEventListener() {},
+    removeEventListener() {},
+    currentTime: 0,
+    paused: true,
+    textTracks: [],
+  } as unknown as HTMLVideoElement;
+
+  const baseAssets = (await dummyJassubRuntime()).assets;
+  const adapter = new AssSubtitleAdapter(
+    { kind: 'ass', origin: 'local', content: '[Script Info]\n', fontUrls: [] },
+    {
+      loadRuntime: async () => ({
+        createInstance: () => fakeInstance,
+        assets: baseAssets,
+      }),
+      mountCanvas: () => fakeCanvas,
+    },
+  );
+
+  const harness = makeMountContext({ video: fakeVideo, videoFit: 'fill' });
+  adapter.mount(harness.ctx);
+  await flushMicrotasks();
+
+  assert.equal(internalRoDisconnects, 1, 'JASSUB internal _ro must be disconnected to prevent double resize');
+  assert.equal(resizeCount, 1);
+  // Fill mode must stretch canvas to full 1000x1000 at (0,0), not JASSUB contain (1000x563).
+  assert.equal(canvasStyle.width, '1000px');
+  assert.equal(canvasStyle.height, '1000px');
+  assert.equal(canvasStyle.left, '0px');
+  assert.equal(canvasStyle.top, '0px');
+
+  adapter.destroy();
+});
+
 test('getSubtitleSourceIdentityKey stays stable across audio/quality renegotiations with rotated tickets', () => {
   const sessionBefore: SubtitleSessionLike = {
     subtitle_delivery: 'client',

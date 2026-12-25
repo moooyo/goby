@@ -13,16 +13,15 @@ use goby_helper_wire::{
     RemuxRawAudioResult, RemuxRawAudioSpec, RemuxSegmentResult, RemuxSegmentSpec,
 };
 use goby_mediaframe::{
-    build_init_segment_with_fallback, Codec, SampleInput, StandaloneSegmentWriter, TrackConfig,
-    VideoColorInfo,
+    build_init_segment_with_fallback, strip_emulation_prevention, BitReader, Codec, SampleInput,
+    StandaloneSegmentWriter, TrackConfig, VideoColorInfo,
 };
 
 use crate::demux_cache::{
-    canonical_timescale_from_rational, encode_base64, encode_gbra_v1_header, gcd_u64,
-    normalize_lang, partition_segments, read_range_at, rescale_ticks, BufferedPread,
-    FastRemuxError, DEFAULT_GRID_MS, GBRA_CODEC_AC3, GBRA_CODEC_DTS, GBRA_CODEC_EAC3,
-    GBRA_CODEC_FLAC, GBRA_CODEC_MLP, GBRA_CODEC_TRUEHD, GBRA_CODEC_UNKNOWN, GBRA_HEADER_SIZE,
-    MAX_GBRA_CODEC_CFG, MAX_GBRA_PACKET_BYTES, MAX_GBRA_SAMPLES,
+    canonical_timescale_from_rational, encode_base64, normalize_lang, partition_segments,
+    read_range_at, rescale_ticks, BufferedPread, FastRemuxError, GbraPushError, GbraV1Builder,
+    DEFAULT_GRID_MS, GBRA_CODEC_AC3, GBRA_CODEC_DTS, GBRA_CODEC_EAC3, GBRA_CODEC_FLAC,
+    GBRA_CODEC_MLP, GBRA_CODEC_TRUEHD, GBRA_CODEC_UNKNOWN, MAX_GBRA_CODEC_CFG,
 };
 
 // EBML / Matroska Element IDs
@@ -249,6 +248,31 @@ impl MkvTrack {
         rescale_audio_samples_to_ts(samples, self.sample_rate, ts as u64)
     }
 
+    /// Computes the deterministic track-level `elst.media_time` offset (in
+    /// `canonical_timescale` ticks) shared by `remux_init` and every
+    /// `remux_segment` so Closed-GOP B-frame synthesis keeps `DTS <= PTS`
+    /// (`cts_offset >= 0`) while presentation aligns `PTS[0] == 0`.
+    pub fn video_media_time_offset(&self, timecode_scale_ns: u64) -> i64 {
+        if self.kind != MkvTrackKind::Video {
+            return 0;
+        }
+        let reorder_frames: u32 = match self.cmaf_codec {
+            Some(Codec::H264) => parse_h264_avcc_reorder_frames(&self.codec_config).unwrap_or(4),
+            Some(Codec::Hevc) => parse_hevc_hvcc_reorder_frames(&self.codec_config).unwrap_or(4),
+            Some(Codec::Av1) => 4,
+            _ => 0,
+        };
+        if reorder_frames == 0 {
+            return 0;
+        }
+        let ts = self.canonical_timescale(timecode_scale_ns);
+        let mut frame_dur = self.default_sample_duration_canonical(timecode_scale_ns);
+        if frame_dur == 0 {
+            frame_dur = rescale_ticks(1, 1, 24, 1, ts as u64).clamp(1, u32::MAX as i64) as u32;
+        }
+        (reorder_frames as i64).saturating_mul(frame_dur as i64)
+    }
+
     pub fn to_track_config(
         &self,
         track_id: u32,
@@ -272,6 +296,7 @@ impl MkvTrack {
             tc.dv_config = self.dv_config.clone();
             tc.codec_config = self.codec_config.clone();
             tc.default_sample_duration = self.default_sample_duration_canonical(timecode_scale_ns);
+            tc.media_time_offset = self.video_media_time_offset(timecode_scale_ns);
             Ok(tc)
         } else {
             let sr = if self.sample_rate > 0 {
@@ -817,18 +842,25 @@ impl ParsedMkv {
         };
         let start_cluster_off = self.seek_cluster_offset(track.track_number, seek_ms);
 
-        // Collect segment frames in memory before writing to sink so:
-        //  (1) Video B-frame monotonic DTS can be synthesized exactly from sorted PTS;
-        //  (2) Any unexpected Cluster parse error falls back cleanly with 0 bytes written to sink.
+        // Collect segment frames into ONE contiguous payload buffer + metadata table so:
+        //  (1) Zero per-frame `Vec<u8>` heap allocations occur during Cluster scanning;
+        //  (2) Video B-frame monotonic DTS can be synthesized from sorted PTS with
+        //      matching `media_time_offset` (`DTS <= PTS` strictly preserved);
+        //  (3) Any unexpected Cluster parse error falls back cleanly with 0 bytes written to sink.
         struct CollectedFrame {
             pts: i64,
             duration: u32,
             is_keyframe: bool,
-            data: Vec<u8>,
+            data_off: usize,
+            data_len: usize,
         }
+        let mut frame_data: Vec<u8> =
+            Vec::with_capacity(if is_video { 512 * 1024 } else { 64 * 1024 });
         let mut frames: Vec<CollectedFrame> = Vec::with_capacity(if is_video { 128 } else { 256 });
         let mut started = false;
         let mut next_boundary_pts: Option<i64> = None;
+        let mut boundary_kf_pts: Option<i64> = None;
+        let mut boundary_lookahead: usize = 0;
 
         let scan_res = self.scan_track_frames(
             file,
@@ -838,6 +870,27 @@ impl ParsedMkv {
             cancel,
             |f| {
                 if is_video {
+                    // After hitting the next segment's boundary keyframe, peek any
+                    // immediately following Open-GOP leading B-frames (`pts < bkf`)
+                    // so `next_dts` matches Segment N+1's exact `sorted[0]` (`tfdt`)
+                    // with zero overlap and zero gap.
+                    if let Some(bkf) = boundary_kf_pts {
+                        if f.is_keyframe {
+                            return Ok(ScanControl::Stop);
+                        }
+                        if f.pts_scaled < bkf {
+                            next_boundary_pts = Some(
+                                next_boundary_pts
+                                    .map_or(f.pts_scaled, |cur| cur.min(f.pts_scaled)),
+                            );
+                            boundary_lookahead += 1;
+                            if boundary_lookahead >= 16 {
+                                return Ok(ScanControl::Stop);
+                            }
+                            return Ok(ScanControl::Continue);
+                        }
+                        return Ok(ScanControl::Stop);
+                    }
                     if !started {
                         if !f.is_keyframe {
                             return Ok(ScanControl::Continue);
@@ -847,9 +900,12 @@ impl ParsedMkv {
                         }
                         started = true;
                     } else if has_end {
-                        if (f.is_keyframe && f.pts_ms >= spec.end_ms - 5)
-                            || f.pts_ms >= spec.end_ms + 2_000
-                        {
+                        if f.is_keyframe && f.pts_ms >= spec.end_ms - 5 {
+                            boundary_kf_pts = Some(f.pts_scaled);
+                            next_boundary_pts = Some(f.pts_scaled);
+                            return Ok(ScanControl::Continue);
+                        }
+                        if f.pts_ms >= spec.end_ms + 2_000 {
                             next_boundary_pts = Some(f.pts_scaled);
                             return Ok(ScanControl::Stop);
                         }
@@ -866,11 +922,14 @@ impl ParsedMkv {
                 }
 
                 if !f.data.is_empty() {
+                    let data_off = frame_data.len();
+                    frame_data.extend_from_slice(f.data);
                     frames.push(CollectedFrame {
                         pts: f.pts_scaled,
                         duration: f.duration_scaled,
                         is_keyframe: f.is_keyframe,
-                        data: f.data.to_vec(),
+                        data_off,
+                        data_len: f.data.len(),
                     });
                 }
                 Ok(ScanControl::Continue)
@@ -892,12 +951,14 @@ impl ParsedMkv {
             )));
         }
 
-        // Synthesize monotonic DTS for Matroska video (preserving exact PTS for B-frames).
+        // Synthesize monotonic DTS for Matroska video and shift media PTS by
+        // `cfg.media_time_offset` (matching `moov.elst.media_time`) so `DTS <= PTS`
+        // strictly holds while movie presentation time equals exact source PTS.
+        let media_time_offset = cfg.media_time_offset;
         let (dts_values, next_dts) = if is_video {
             let pts_slice: Vec<i64> = frames.iter().map(|f| f.pts).collect();
-            let (dts, shift) = synthesize_mkv_video_dts(&pts_slice);
-            let nd = next_boundary_pts.map(|np| np.saturating_sub(shift));
-            (dts, nd)
+            let (dts, _reorder_delay) = synthesize_mkv_video_dts(&pts_slice);
+            (dts, next_boundary_pts)
         } else {
             let dts: Vec<i64> = frames.iter().map(|f| f.pts).collect();
             (dts, next_boundary_pts)
@@ -907,14 +968,20 @@ impl ParsedMkv {
             .map_err(|e| FastRemuxError::Job(JobResult::error("invalid_request", false, e)))?;
 
         for (frame, dts) in frames.iter().zip(dts_values.iter().copied()) {
+            let media_pts = if is_video {
+                frame.pts.saturating_add(media_time_offset)
+            } else {
+                frame.pts
+            };
+            let data = &frame_data[frame.data_off..frame.data_off + frame.data_len];
             writer
                 .push_sample(
                     SampleInput {
                         dts,
-                        pts: frame.pts,
+                        pts: media_pts,
                         duration: frame.duration,
                         is_keyframe: frame.is_keyframe,
-                        data: &frame.data,
+                        data,
                     },
                     sink,
                 )
@@ -990,10 +1057,17 @@ impl ParsedMkv {
         let seek_ms = (spec.start_ms - 500).max(0);
         let start_cluster_off = self.seek_cluster_offset(track.track_number, seek_ms);
 
-        let mut packets: Vec<(u32, Vec<u8>)> = Vec::with_capacity(256);
-        let mut dts_list: Vec<i64> = Vec::with_capacity(256);
+        let mut builder = GbraV1Builder::new(
+            gbra_cid,
+            channels,
+            sample_rate,
+            timescale,
+            default_dur,
+            codec_config,
+            64 * 1024,
+        )
+        .map_err(|_| FastRemuxError::Fallback)?;
         let mut next_dts: Option<i64> = None;
-        let mut total_payload_bytes: usize = 0;
 
         let scan_res = self.scan_track_frames(
             file,
@@ -1012,34 +1086,21 @@ impl ParsedMkv {
                 if f.data.is_empty() {
                     return Ok(ScanControl::Continue);
                 }
-                if packets.len() >= MAX_GBRA_SAMPLES {
-                    return Err(FastRemuxError::Job(JobResult::error(
-                        "too_many_samples",
-                        true,
-                        "GBRA segment exceeds sample limit",
-                    )));
-                }
-                if f.data.len() > MAX_GBRA_PACKET_BYTES {
-                    return Err(FastRemuxError::Job(JobResult::error(
-                        "packet_too_large",
-                        true,
-                        "GBRA packet exceeds 4 MiB cap",
-                    )));
-                }
-                if let (Some(prev), Some(&prev_dts)) = (packets.last_mut(), dts_list.last()) {
-                    let delta = f.pts_scaled.saturating_sub(prev_dts);
-                    if delta > 0 && delta <= u32::MAX as i64 {
-                        prev.0 = delta as u32;
-                    } else if prev.0 == 0 {
-                        prev.0 = default_dur;
-                    }
-                }
-                total_payload_bytes = total_payload_bytes
-                    .checked_add(8)
-                    .and_then(|v| v.checked_add(f.data.len()))
-                    .ok_or(FastRemuxError::Fallback)?;
-                packets.push((f.duration_scaled, f.data.to_vec()));
-                dts_list.push(f.pts_scaled);
+                builder
+                    .push_packet(f.pts_scaled, f.duration_scaled, f.data)
+                    .map_err(|e| match e {
+                        GbraPushError::TooManySamples => FastRemuxError::Job(JobResult::error(
+                            "too_many_samples",
+                            true,
+                            "GBRA segment exceeds sample limit",
+                        )),
+                        GbraPushError::PacketTooLarge => FastRemuxError::Job(JobResult::error(
+                            "packet_too_large",
+                            true,
+                            "GBRA packet exceeds 4 MiB cap",
+                        )),
+                        GbraPushError::SizeOverflow => FastRemuxError::Fallback,
+                    })?;
                 Ok(ScanControl::Continue)
             },
         );
@@ -1051,7 +1112,7 @@ impl ParsedMkv {
             Err(_) => return Err(FastRemuxError::Fallback),
         }
 
-        if packets.is_empty() {
+        if builder.is_empty() {
             return Err(FastRemuxError::Job(JobResult::error(
                 "segment_empty",
                 true,
@@ -1059,54 +1120,15 @@ impl ParsedMkv {
             )));
         }
 
-        if let (Some(last), Some(&last_dts)) = (packets.last_mut(), dts_list.last()) {
-            if let Some(nd) = next_dts {
-                let delta = nd.saturating_sub(last_dts);
-                if delta > 0 && delta <= u32::MAX as i64 {
-                    last.0 = delta as u32;
-                }
-            }
-            if last.0 == 0 {
-                last.0 = default_dur;
-            }
-        }
-
-        let base_dts = dts_list.first().copied().unwrap_or(0).max(0) as u64;
-        let total_len = GBRA_HEADER_SIZE
-            .checked_add(codec_config.len())
-            .and_then(|v| v.checked_add(total_payload_bytes))
-            .ok_or(FastRemuxError::Fallback)?;
-
-        let mut gbra_buf = Vec::with_capacity(total_len);
-        let hdr = encode_gbra_v1_header(
-            gbra_cid,
-            channels,
-            sample_rate,
-            timescale,
-            base_dts,
-            packets.len() as u32,
-            codec_config.len() as u32,
-        );
-        gbra_buf.extend_from_slice(&hdr);
-        if !codec_config.is_empty() {
-            gbra_buf.extend_from_slice(codec_config);
-        }
-        for (dur, data) in &packets {
-            gbra_buf.extend_from_slice(&dur.to_be_bytes());
-            gbra_buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            gbra_buf.extend_from_slice(data);
-        }
-
-        // Single coalesced write syscall!
-        sink.write_all(&gbra_buf)
-            .and_then(|()| sink.flush())
+        let stats = builder
+            .finish_into(sink, next_dts, None)
             .map_err(FastRemuxError::Write)?;
 
         Ok(RemuxRawAudioResult {
-            bytes_written: gbra_buf.len() as u64,
+            bytes_written: stats.bytes_written,
             arena_offset,
-            packet_count: packets.len() as u32,
-            base_decode_time: base_dts,
+            packet_count: stats.packet_count,
+            base_decode_time: stats.base_decode_time,
             timescale,
             codec_id: gbra_cid,
         })
@@ -1561,10 +1583,9 @@ struct MkvDecodedFrame<'a> {
 }
 
 /// Synthesizes strictly monotonic non-negative DTS from Matroska presentation-order
-/// PTS values without introducing a per-segment negative reorder shift.
-/// `StandaloneSegmentWriter` emits ISO-BMFF `trun` v1 signed `cts_offset`
-/// (`pts[i] - dts[i]`), so Segment 0 and Segment 1+ share a single continuous
-/// `tfdt` timeline with exact PTS preservation.
+/// PTS values and returns `(dts, reorder_delay)` where `reorder_delay >= 0` is the
+/// minimum non-negative `media_time_offset` needed so `dts[i] <= pts[i] + offset`
+/// (`cts_offset >= 0`) strictly holds for every frame.
 pub fn synthesize_mkv_video_dts(pts: &[i64]) -> (Vec<i64>, i64) {
     if pts.is_empty() {
         return (Vec::new(), 0);
@@ -1575,7 +1596,252 @@ pub fn synthesize_mkv_video_dts(pts: &[i64]) -> (Vec<i64>, i64) {
     }
     let mut sorted = pts.to_vec();
     sorted.sort_unstable();
-    (sorted, 0)
+    let reorder_delay = sorted
+        .iter()
+        .zip(pts.iter())
+        .map(|(&d, &p)| d.saturating_sub(p))
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    (sorted, reorder_delay)
+}
+
+/// Parses exact `sps_max_num_reorder_pics` from an ISO-BMFF `hvcC` configuration record.
+fn parse_hevc_hvcc_reorder_frames(hvcc: &[u8]) -> Option<u32> {
+    if hvcc.len() < 23 || hvcc[0] != 1 {
+        return None;
+    }
+    let num_arrays = hvcc[22] as usize;
+    let mut pos = 23usize;
+    let mut sps_nal: Option<&[u8]> = None;
+    for _ in 0..num_arrays {
+        let nal_type = *hvcc.get(pos)? & 0x3F;
+        let num_nals = u16::from_be_bytes([*hvcc.get(pos + 1)?, *hvcc.get(pos + 2)?]) as usize;
+        pos += 3;
+        for _ in 0..num_nals {
+            let len = u16::from_be_bytes([*hvcc.get(pos)?, *hvcc.get(pos + 1)?]) as usize;
+            pos += 2;
+            let end = pos.checked_add(len)?;
+            let nal = hvcc.get(pos..end)?;
+            if nal_type == 33 && sps_nal.is_none() {
+                sps_nal = Some(nal);
+            }
+            pos = end;
+        }
+    }
+    let sps = sps_nal?;
+    if sps.len() < 4 {
+        return None;
+    }
+    let rbsp = strip_emulation_prevention(&sps[2..]);
+    let mut br = BitReader::new(&rbsp);
+    let _vps_id = br.read_bits(4)?;
+    let max_sub_layers_minus1 = br.read_bits(3)? as usize;
+    let _temporal_id_nested = br.read_bits(1)?;
+    // profile_tier_level(1, max_sub_layers_minus1): 12 bytes = 96 bits
+    br.skip_bits(96)?;
+    let mut sub_profile = [false; 8];
+    let mut sub_level = [false; 8];
+    for i in 0..max_sub_layers_minus1.min(8) {
+        sub_profile[i] = br.read_flag()?;
+        sub_level[i] = br.read_flag()?;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            br.skip_bits(2)?;
+        }
+    }
+    for i in 0..max_sub_layers_minus1.min(8) {
+        if sub_profile[i] {
+            br.skip_bits(88)?;
+        }
+        if sub_level[i] {
+            br.skip_bits(8)?;
+        }
+    }
+    let _sps_id = br.read_ue()?;
+    let chroma_format_idc = br.read_ue()?;
+    if chroma_format_idc == 3 {
+        br.skip_bits(1)?;
+    }
+    let _pic_w = br.read_ue()?;
+    let _pic_h = br.read_ue()?;
+    if br.read_flag()? {
+        for _ in 0..4 {
+            let _ = br.read_ue()?;
+        }
+    }
+    let _bd_luma = br.read_ue()?;
+    let _bd_chroma = br.read_ue()?;
+    let _log2_max_poc_lsb = br.read_ue()?;
+    let ordering_info_present = br.read_flag()?;
+    let start_layer = if ordering_info_present {
+        0
+    } else {
+        max_sub_layers_minus1
+    };
+    let mut max_reorder = 0u32;
+    for _ in start_layer..=max_sub_layers_minus1 {
+        let _max_dec_pic_buffering = br.read_ue()?;
+        let num_reorder = br.read_ue()?;
+        let _max_latency = br.read_ue()?;
+        max_reorder = max_reorder.max(num_reorder);
+    }
+    Some(max_reorder.min(16))
+}
+
+/// Parses `max_num_reorder_frames` from an ISO-BMFF `avcC` record when present
+/// (returns `Some(0)` immediately for Baseline profile `66`, or parses SPS VUI
+/// `bitstream_restriction_flag` when available; `None` falls back to default).
+fn parse_h264_avcc_reorder_frames(avcc: &[u8]) -> Option<u32> {
+    if avcc.len() < 7 || avcc[0] != 1 {
+        return None;
+    }
+    let profile_idc = avcc[1];
+    if profile_idc == 66 {
+        return Some(0);
+    }
+    let num_sps = (avcc[5] & 0x1F) as usize;
+    if num_sps == 0 {
+        return None;
+    }
+    let sps_len = u16::from_be_bytes([*avcc.get(6)?, *avcc.get(7)?]) as usize;
+    let sps = avcc.get(8..8usize.checked_add(sps_len)?)?;
+    parse_h264_sps_vui_reorder_frames(sps)
+}
+
+fn parse_h264_sps_vui_reorder_frames(sps: &[u8]) -> Option<u32> {
+    if sps.len() < 5 {
+        return None;
+    }
+    let rbsp = strip_emulation_prevention(&sps[1..]);
+    if rbsp.len() < 4 {
+        return None;
+    }
+    let profile_idc = rbsp[0];
+    let mut br = BitReader::new(&rbsp[3..]);
+    let _sps_id = br.read_ue()?;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_fmt = br.read_ue()?;
+        if chroma_fmt == 3 {
+            br.skip_bits(1)?;
+        }
+        let _ = br.read_ue()?; // bit_depth_luma_minus8
+        let _ = br.read_ue()?; // bit_depth_chroma_minus8
+        br.skip_bits(1)?; // qpprime_y_zero_transform_bypass_flag
+        if br.read_flag()? {
+            // seq_scaling_matrix_present_flag
+            let list_count = if chroma_fmt != 3 { 8 } else { 12 };
+            for i in 0..list_count {
+                if br.read_flag()? {
+                    let size = if i < 6 { 16 } else { 64 };
+                    let mut last_scale = 8i64;
+                    let mut next_scale = 8i64;
+                    for _ in 0..size {
+                        if next_scale != 0 {
+                            let delta = i64::from(br.read_se()?);
+                            next_scale = (last_scale + delta + 256) % 256;
+                        }
+                        if next_scale != 0 {
+                            last_scale = next_scale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _log2_max_frame_num = br.read_ue()?;
+    let poc_type = br.read_ue()?;
+    if poc_type == 0 {
+        let _ = br.read_ue()?;
+    } else if poc_type == 1 {
+        br.skip_bits(1)?;
+        let _ = br.read_se()?;
+        let _ = br.read_se()?;
+        let num_ref = br.read_ue()?;
+        for _ in 0..num_ref.min(256) {
+            let _ = br.read_se()?;
+        }
+    }
+    let _max_num_ref_frames = br.read_ue()?;
+    br.skip_bits(1)?; // gaps_in_frame_num_value_allowed_flag
+    let _ = br.read_ue()?; // pic_width_in_mbs_minus1
+    let _ = br.read_ue()?; // pic_height_in_map_units_minus1
+    let frame_mbs_only = br.read_flag()?;
+    if !frame_mbs_only {
+        br.skip_bits(1)?; // mb_adaptive_frame_field_flag
+    }
+    br.skip_bits(1)?; // direct_8x8_inference_flag
+    if br.read_flag()? {
+        // frame_cropping_flag
+        for _ in 0..4 {
+            let _ = br.read_ue()?;
+        }
+    }
+    if !br.read_flag()? {
+        return None; // vui_parameters_present_flag == 0
+    }
+    if br.read_flag()? {
+        // aspect_ratio_info_present_flag
+        if br.read_bits(8)? == 255 {
+            br.skip_bits(32)?;
+        }
+    }
+    if br.read_flag()? {
+        br.skip_bits(1)?; // overscan_appropriate_flag
+    }
+    if br.read_flag()? {
+        // video_signal_type_present_flag
+        br.skip_bits(4)?;
+        if br.read_flag()? {
+            br.skip_bits(24)?;
+        }
+    }
+    if br.read_flag()? {
+        // chroma_loc_info_present_flag
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+    }
+    if br.read_flag()? {
+        // timing_info_present_flag
+        br.skip_bits(65)?;
+    }
+    let skip_hrd = |br: &mut BitReader<'_>| -> Option<()> {
+        let cpb_cnt_m1 = br.read_ue()?;
+        br.skip_bits(8)?;
+        for _ in 0..=cpb_cnt_m1.min(31) {
+            let _ = br.read_ue()?;
+            let _ = br.read_ue()?;
+            br.skip_bits(1)?;
+        }
+        br.skip_bits(20)?;
+        Some(())
+    };
+    let nal_hrd = br.read_flag()?;
+    if nal_hrd {
+        skip_hrd(&mut br)?;
+    }
+    let vcl_hrd = br.read_flag()?;
+    if vcl_hrd {
+        skip_hrd(&mut br)?;
+    }
+    if nal_hrd || vcl_hrd {
+        br.skip_bits(1)?; // low_delay_hrd_flag
+    }
+    br.skip_bits(1)?; // pic_struct_present_flag
+    if !br.read_flag()? {
+        return None; // bitstream_restriction_flag == 0
+    }
+    br.skip_bits(1)?; // motion_vectors_over_pic_boundaries_flag
+    let _ = br.read_ue()?; // max_bytes_per_pic_denom
+    let _ = br.read_ue()?; // max_bits_per_mb_denom
+    let _ = br.read_ue()?; // log2_max_mv_length_horizontal
+    let _ = br.read_ue()?; // log2_max_mv_length_vertical
+    let max_num_reorder_frames = br.read_ue()?;
+    Some(max_num_reorder_frames.min(16))
 }
 
 // ---------------------------------------------------------------------------
@@ -1929,13 +2195,19 @@ fn parse_track_entry(body: &[u8], stream_index: i32) -> MkvTrack {
                     && height > 0
                     && (disp_w != width as u64 || disp_h != height as u64)
                 {
-                    let num = disp_w * (height as u64);
-                    let den = disp_h * (width as u64);
-                    let g = gcd_u64(num, den).max(1);
-                    let sn = (num / g).min(u32::MAX as u64) as u32;
-                    let sd = (den / g).min(u32::MAX as u64) as u32;
-                    if sn > 0 && sd > 0 && sn != sd {
-                        pixel_aspect = Some([sn, sd]);
+                    let num = (disp_w as u128) * (height as u128);
+                    let den = (disp_h as u128) * (width as u128);
+                    let (mut a, mut b) = (num, den);
+                    while b != 0 {
+                        let t = a % b;
+                        a = b;
+                        b = t;
+                    }
+                    let g = a.max(1);
+                    if let (Ok(sn), Ok(sd)) = (u32::try_from(num / g), u32::try_from(den / g)) {
+                        if sn > 0 && sd > 0 && sn != sd {
+                            pixel_aspect = Some([sn, sd]);
+                        }
                     }
                 }
             }
@@ -2854,15 +3126,27 @@ mod tests {
     #[test]
     fn synthesize_mkv_video_dts_handles_bframes_and_preserves_pts() {
         let seg0_pts = [0i64, 120, 40, 80];
-        let (dts0, shift0) = synthesize_mkv_video_dts(&seg0_pts);
-        assert_eq!(shift0, 0);
+        let (dts0, delay0) = synthesize_mkv_video_dts(&seg0_pts);
+        assert_eq!(delay0, 40);
         assert_eq!(dts0, vec![0, 40, 80, 120]);
+        for (&d, &p) in dts0.iter().zip(seg0_pts.iter()) {
+            assert!(d <= p + delay0, "DTS ({}) must be <= media PTS ({})", d, p + delay0);
+        }
 
-        // Segment 1+ uses the exact same zero-shift rule so tfdt stays continuous across segments.
+        // Segment 1+ produces continuous DTS with identical reorder delay invariant.
         let seg1_pts = [4000i64, 4120, 4040, 4080];
-        let (dts1, shift1) = synthesize_mkv_video_dts(&seg1_pts);
-        assert_eq!(shift1, 0);
+        let (dts1, delay1) = synthesize_mkv_video_dts(&seg1_pts);
+        assert_eq!(delay1, 40);
         assert_eq!(dts1, vec![4000, 4040, 4080, 4120]);
+        for (&d, &p) in dts1.iter().zip(seg1_pts.iter()) {
+            assert!(d <= p + delay1, "DTS ({}) must be <= media PTS ({})", d, p + delay1);
+        }
+
+        // Monotonic IPPP stream requires zero reorder delay.
+        let mono_pts = [0i64, 40, 80, 120];
+        let (dts_m, delay_m) = synthesize_mkv_video_dts(&mono_pts);
+        assert_eq!(delay_m, 0);
+        assert_eq!(dts_m, vec![0, 40, 80, 120]);
     }
 
     #[test]
@@ -3227,5 +3511,189 @@ mod tests {
             .expect("remux audio from BlockGroup");
         assert_eq!(meta.sample_count, 1, "only matching Track 2 BlockGroup must be emitted");
         assert!(out.windows(4).any(|w| w == audio_payload));
+    }
+
+    #[test]
+    fn mkv_closed_and_open_gop_emit_elst_with_non_negative_cts_and_non_overlapping_tfdt() {
+        // Build an Open-GOP MKV where Cluster 0 ends at PTS 2000 (missing 3000) and
+        // Cluster 1 starts with CRA keyframe I(4000) followed by leading B-frame B(3000)
+        // and P(5000), P(6000).
+        let ebml_hdr = ebml_elem(ID_EBML, &ebml_elem(ID_DOC_TYPE, b"matroska"));
+        let mut info_b = Vec::new();
+        info_b.extend_from_slice(&ebml_uint(ID_TIMECODE_SCALE, 1_000_000));
+        info_b.extend_from_slice(&ebml_f64(ID_DURATION, 8000.0));
+        let info = ebml_elem(ID_INFO, &info_b);
+
+        let mut vid_e = Vec::new();
+        vid_e.extend_from_slice(&ebml_uint(ID_PIXEL_WIDTH, 1280));
+        vid_e.extend_from_slice(&ebml_uint(ID_PIXEL_HEIGHT, 720));
+        let mut t1_b = Vec::new();
+        t1_b.extend_from_slice(&ebml_uint(ID_TRACK_NUMBER, 1));
+        t1_b.extend_from_slice(&ebml_uint(ID_TRACK_TYPE, 1));
+        t1_b.extend_from_slice(&ebml_uint(ID_DEFAULT_DURATION, 1_000_000_000));
+        t1_b.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"V_MPEG4/ISO/AVC"));
+        t1_b.extend_from_slice(&ebml_elem(ID_CODEC_PRIVATE, &sample_avcc()));
+        t1_b.extend_from_slice(&ebml_elem(ID_VIDEO, &vid_e));
+        let tracks = ebml_elem(ID_TRACKS, &ebml_elem(ID_TRACK_ENTRY, &t1_b));
+
+        // Cluster 0: I(0), P(2000), B(1000) -> 3 frames (B(3000) lives after I(4000)!)
+        let mut c0_b = Vec::new();
+        c0_b.extend_from_slice(&ebml_uint(ID_CLUSTER_TIMECODE, 0));
+        c0_b.extend_from_slice(&make_simple_block(1, 0, 0x80, &[0, 0, 0, 4, 0x65, 1, 2, 3]));
+        c0_b.extend_from_slice(&make_simple_block(1, 2000, 0x00, &[0, 0, 0, 4, 0x41, 4, 5, 6]));
+        c0_b.extend_from_slice(&make_simple_block(1, 1000, 0x00, &[0, 0, 0, 4, 0x41, 7, 8, 9]));
+        let c0 = ebml_elem(ID_CLUSTER, &c0_b);
+
+        // Cluster 1 (Open-GOP): I(4000), B(3000) [leading!], P(6000), B(5000)
+        let mut c1_b = Vec::new();
+        c1_b.extend_from_slice(&ebml_uint(ID_CLUSTER_TIMECODE, 4000));
+        c1_b.extend_from_slice(&make_simple_block(1, 0, 0x80, &[0, 0, 0, 4, 0x65, 10, 11, 12]));
+        c1_b.extend_from_slice(&make_simple_block(1, -1000, 0x00, &[0, 0, 0, 4, 0x41, 13, 14, 15]));
+        c1_b.extend_from_slice(&make_simple_block(1, 2000, 0x00, &[0, 0, 0, 4, 0x41, 16, 17, 18]));
+        c1_b.extend_from_slice(&make_simple_block(1, 1000, 0x00, &[0, 0, 0, 4, 0x41, 19, 20, 21]));
+        let c1 = ebml_elem(ID_CLUSTER, &c1_b);
+
+        let placeholder_sh_len = 64usize;
+        let info_rel = placeholder_sh_len as u64;
+        let tracks_rel = info_rel + info.len() as u64;
+        let c0_rel = tracks_rel + tracks.len() as u64;
+        let c1_rel = c0_rel + c0.len() as u64;
+        let cues_rel = c1_rel + c1.len() as u64;
+
+        let mk_seek = |id: u32, pos: u64| -> Vec<u8> {
+            let mut sb = Vec::new();
+            sb.extend_from_slice(&ebml_elem(ID_SEEK_ID, &encode_id(id)));
+            sb.extend_from_slice(&ebml_uint(ID_SEEK_POSITION, pos));
+            ebml_elem(ID_SEEK, &sb)
+        };
+        let mut sh_b = Vec::new();
+        sh_b.extend_from_slice(&mk_seek(ID_INFO, info_rel));
+        sh_b.extend_from_slice(&mk_seek(ID_TRACKS, tracks_rel));
+        sh_b.extend_from_slice(&mk_seek(ID_CUES, cues_rel));
+        let mut sh = ebml_elem(ID_SEEK_HEAD, &sh_b);
+        let pad = placeholder_sh_len - sh.len();
+        if pad >= 2 {
+            sh.extend_from_slice(&ebml_elem(0xEC, &vec![0u8; pad - 2]));
+        }
+
+        let mk_cue = |time: u64, pos: u64| -> Vec<u8> {
+            let mut tp = Vec::new();
+            tp.extend_from_slice(&ebml_uint(ID_CUE_TRACK, 1));
+            tp.extend_from_slice(&ebml_uint(ID_CUE_CLUSTER_POSITION, pos));
+            let mut cp = Vec::new();
+            cp.extend_from_slice(&ebml_uint(ID_CUE_TIME, time));
+            cp.extend_from_slice(&ebml_elem(ID_CUE_TRACK_POSITIONS, &tp));
+            ebml_elem(ID_CUE_POINT, &cp)
+        };
+        let mut cues_b = Vec::new();
+        cues_b.extend_from_slice(&mk_cue(0, c0_rel));
+        cues_b.extend_from_slice(&mk_cue(4000, c1_rel));
+        let cues = ebml_elem(ID_CUES, &cues_b);
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&sh);
+        seg_body.extend_from_slice(&info);
+        seg_body.extend_from_slice(&tracks);
+        seg_body.extend_from_slice(&c0);
+        seg_body.extend_from_slice(&c1);
+        seg_body.extend_from_slice(&cues);
+        let mut full = ebml_hdr;
+        full.extend_from_slice(&ebml_elem(ID_SEGMENT, &seg_body));
+
+        let file = write_tmp_file("open-gop", &full);
+        let mkv = ParsedMkv::parse(&file, full.len() as u64).expect("parse open-gop mkv");
+
+        // Init segment must carry edts/elst with matching media_time_offset.
+        let (init_bytes, _) = mkv
+            .remux_init(
+                &file,
+                &RemuxInitSpec {
+                    stream_index: 0,
+                    track_id: 1,
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .expect("init");
+        let moov = find_box(&init_bytes, b"moov").unwrap();
+        let trak = find_box(&moov[8..], b"trak").unwrap();
+        let edts = find_box(&trak[8..], b"edts").expect("mkv video moov must emit edts");
+        let elst = find_box(&edts[8..], b"elst").expect("edts must emit elst");
+        let media_time = i32::from_be_bytes([elst[20], elst[21], elst[22], elst[23]]) as i64;
+        assert_eq!(media_time, 4_000);
+
+        let cancel = Arc::new(CancelState::new());
+        let mut seg0 = Vec::new();
+        let m0 = mkv
+            .remux_segment(
+                &file,
+                &RemuxSegmentSpec {
+                    stream_index: 0,
+                    track_id: 1,
+                    start_ms: 0,
+                    end_ms: 4_000,
+                    sequence_number: 1,
+                    ..Default::default()
+                },
+                &mut seg0,
+                0,
+                &cancel,
+            )
+            .ok()
+            .expect("seg 0");
+        let mut seg1 = Vec::new();
+        let m1 = mkv
+            .remux_segment(
+                &file,
+                &RemuxSegmentSpec {
+                    stream_index: 0,
+                    track_id: 1,
+                    start_ms: 4_000,
+                    end_ms: 8_000,
+                    is_last_segment: true,
+                    sequence_number: 2,
+                    ..Default::default()
+                },
+                &mut seg1,
+                0,
+                &cancel,
+            )
+            .ok()
+            .expect("seg 1");
+
+        // Segment 0 ends at 3000ms (leading B-frame B(3000)'s DTS) == Segment 1 tfdt: zero overlap!
+        assert_eq!(m0.base_decode_time, 0);
+        assert_eq!(m0.duration_ticks, 3_000);
+        assert_eq!(m1.base_decode_time, 3_000);
+        assert_eq!(m0.base_decode_time + m0.duration_ticks, m1.base_decode_time);
+
+        // Both segments must use trun v0 (all cts_offset >= 0 -> DTS <= PTS) and PTS[0] == 0 after elst.
+        let moof0 = find_box(&seg0, b"moof").unwrap();
+        let trun0 = find_box(&find_box(&moof0[8..], b"traf").unwrap()[8..], b"trun").unwrap();
+        assert_eq!(trun0[8], 0, "seg 0 trun must be v0 (DTS <= PTS)");
+        let cto0 = u32::from_be_bytes([trun0[32], trun0[33], trun0[34], trun0[35]]) as i64;
+        assert_eq!((m0.base_decode_time as i64) + cto0 - media_time, 0);
+
+        let moof1 = find_box(&seg1, b"moof").unwrap();
+        let trun1 = find_box(&find_box(&moof1[8..], b"traf").unwrap()[8..], b"trun").unwrap();
+        assert_eq!(trun1[8], 0, "seg 1 Open-GOP trun must be v0 (DTS <= PTS)");
+    }
+
+    #[test]
+    fn mkv_display_width_u64_max_does_not_overflow() {
+        let mut vid_e = Vec::new();
+        vid_e.extend_from_slice(&ebml_uint(ID_PIXEL_WIDTH, 1920));
+        vid_e.extend_from_slice(&ebml_uint(ID_PIXEL_HEIGHT, 1080));
+        vid_e.extend_from_slice(&ebml_uint(ID_DISPLAY_WIDTH, u64::MAX));
+        vid_e.extend_from_slice(&ebml_uint(ID_DISPLAY_HEIGHT, 1080));
+        let mut t1_b = Vec::new();
+        t1_b.extend_from_slice(&ebml_uint(ID_TRACK_NUMBER, 1));
+        t1_b.extend_from_slice(&ebml_uint(ID_TRACK_TYPE, 1));
+        t1_b.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"V_MPEG4/ISO/AVC"));
+        t1_b.extend_from_slice(&ebml_elem(ID_VIDEO, &vid_e));
+        let track = parse_track_entry(&t1_b, 0);
+        assert_eq!(track.width, 1920);
+        assert_eq!(track.height, 1080);
+        assert!(track.pixel_aspect.is_none());
     }
 }

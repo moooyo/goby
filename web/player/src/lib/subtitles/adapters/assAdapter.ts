@@ -66,6 +66,7 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
   private videoFit: SubtitleVideoFitMode = 'contain';
   private lastFrameWidth = 0;
   private lastFrameHeight = 0;
+  private resizeSeq = 0;
   private destroyed = false;
 
   constructor(source: AssSubtitleSource, deps: AssSubtitleAdapterDeps) {
@@ -133,6 +134,15 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
         await instance.ready;
         if (this.isAborted() || this.instance !== instance) return;
 
+        // Disconnect JASSUB's internal ResizeObserver so AssSubtitleAdapter owns
+        // a single resize path (preventing duplicate libass frame renders and
+        // stopping JASSUB from overwriting cover/fill canvas geometry back to contain).
+        (
+          instance as JassubInstanceLike & {
+            _ro?: { disconnect?: () => void };
+          }
+        )._ro?.disconnect?.();
+
         // Attach lightweight seek/pause/resize listeners only; JASSUB's own
         // internal rVFC loop handles steady-state per-frame playback.
         this.attachLightweightListeners(ctx.video, ctx.assHost);
@@ -197,15 +207,20 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
     if (this.destroyed) return;
     const inst = this.instance;
     if (!inst) return;
+    const seq = ++this.resizeSeq;
     const geom = this.computeDprRenderGeometry();
     void inst.ready
       .then(() => {
-        if (this.destroyed || this.instance !== inst) {
+        if (this.destroyed || this.instance !== inst || this.resizeSeq !== seq) {
           return undefined;
         }
         if (geom) {
-          return inst.resize(forceRepaint, geom.renderWidth, geom.renderHeight).then(() => {
-            if (!this.destroyed && this.instance === inst && this.videoFit !== 'contain') {
+          const resizePromise = inst.resize(forceRepaint, geom.renderWidth, geom.renderHeight);
+          // JASSUB synchronously writes contain box styles before awaiting worker resize;
+          // apply our contentRect immediately to avoid a 1-frame snap and again on settle.
+          this.applyCanvasBoxStyle(geom.contentRect);
+          return resizePromise.then(() => {
+            if (!this.destroyed && this.instance === inst && this.resizeSeq === seq) {
               this.applyCanvasBoxStyle(geom.contentRect);
             }
           });

@@ -258,7 +258,7 @@ func buildCatalogSuggestionsSQL(
 		WHERE e.kind = 'person' AND %s
 		AND EXISTS (SELECT 1 FROM item_entities ie JOIN catalog_items ci ON ci.id = ie.item_id
 			WHERE ie.entity_id = e.id AND %s)
-		ORDER BY exact DESC, e.norm_name COLLATE "C", e.id LIMIT %d
+		ORDER BY e.norm_name COLLATE "C", e.id LIMIT %d
 	)`, loArg, personPrefixCond, visible, maxSuggestionsPerKind)
 
 	if useCachedGenres {

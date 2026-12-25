@@ -3,7 +3,7 @@
 
 use std::ffi::c_int;
 use std::fs::File;
-use std::io::{self, IoSlice, Seek, SeekFrom, Write};
+use std::io::{self, IoSlice, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
@@ -31,8 +31,8 @@ pub use crate::demux_cache::{
     GBRA_CODEC_TRUEHD, GBRA_CODEC_UNKNOWN, GBRA_HEADER_SIZE, GBRA_MAGIC, GBRA_VERSION,
 };
 use crate::demux_cache::{
-    get_or_parse_container, normalize_lang, CachedContainer, FastRemuxError,
-    MAX_GBRA_PACKET_BYTES, MAX_GBRA_SAMPLES,
+    get_or_parse_container, normalize_lang, CachedContainer, FastRemuxError, GbraPushError,
+    GbraV1Builder,
 };
 use crate::probe::{
     is_attached_pic_disposition, normalize_codec_name, normalize_container,
@@ -142,7 +142,7 @@ pub fn parse_extract_pgs_window_spec(
 // ---------------------------------------------------------------------------
 
 enum OutputSink<'a> {
-    Arena(File),
+    Arena { file: File, offset: u64 },
     Job(&'a mut JobOutput),
 }
 
@@ -153,17 +153,14 @@ impl<'a> OutputSink<'a> {
         arena_offset: u64,
         op_name: &str,
     ) -> Result<(Self, u64), JobResult> {
-        if let Some(mut af) = arena_file {
-            if arena_offset > 0 {
-                af.seek(SeekFrom::Start(arena_offset)).map_err(|e| {
-                    JobResult::error(
-                        "io_error",
-                        false,
-                        format!("{} seek arena_file to {} failed: {}", op_name, arena_offset, e),
-                    )
-                })?;
-            }
-            Ok((OutputSink::Arena(af), arena_offset))
+        if let Some(af) = arena_file {
+            Ok((
+                OutputSink::Arena {
+                    file: af,
+                    offset: arena_offset,
+                },
+                arena_offset,
+            ))
         } else if let Some(jo) = output {
             Ok((OutputSink::Job(jo), 0))
         } else {
@@ -184,14 +181,35 @@ impl<'a> OutputSink<'a> {
 impl Write for OutputSink<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            OutputSink::Arena(f) => f.write(buf),
+            OutputSink::Arena { file, offset } => {
+                file.write_all_at(buf, *offset)?;
+                *offset = offset.checked_add(buf.len() as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "arena write offset overflow")
+                })?;
+                Ok(buf.len())
+            }
             OutputSink::Job(j) => j.write(buf),
         }
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         match self {
-            OutputSink::Arena(f) => f.write_vectored(bufs),
+            OutputSink::Arena { file, offset } => {
+                let mut total = 0usize;
+                for s in bufs {
+                    if !s.is_empty() {
+                        file.write_all_at(s, *offset)?;
+                        *offset = offset.checked_add(s.len() as u64).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "arena write offset overflow",
+                            )
+                        })?;
+                        total += s.len();
+                    }
+                }
+                Ok(total)
+            }
             OutputSink::Job(j) => match j {
                 JobOutput::File(f) => f.write_vectored(bufs),
                 JobOutput::Slab(w) => {
@@ -213,7 +231,7 @@ impl Write for OutputSink<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            OutputSink::Arena(f) => f.flush(),
+            OutputSink::Arena { .. } => Ok(()),
             OutputSink::Job(j) => j.flush(),
         }
     }
@@ -431,8 +449,60 @@ unsafe fn extract_color_info(par: *const ffi::AVCodecParameters) -> Option<Video
     })
 }
 
+/// Computes the uniform non-negative timestamp shift (in `st->time_base` ticks)
+/// needed to keep CMAF `tfdt >= 0` across Segment 0 and all subsequent segments
+/// when the container carries an `elst` negative DTS/PTS offset or Matroska
+/// B-frame reorder delay. Returns `(ts_shift_st, index_has_neg_ts)`.
+unsafe fn stream_neg_dts_shift(
+    fmt: *const ffi::AVFormatContext,
+    st: *mut ffi::AVStream,
+) -> (i64, bool) {
+    if st.is_null() {
+        return (0, false);
+    }
+    let nopts = av_nopts();
+    let nb_entries = ffi::avformat_index_get_entries_count(st);
+    if nb_entries > 0 {
+        let first_ent = ffi::avformat_index_get_entry(st, 0);
+        if !first_ent.is_null()
+            && (*first_ent).timestamp != nopts
+            && (*first_ent).timestamp < 0
+        {
+            return (-(*first_ent).timestamp, true);
+        }
+    }
+    if (*st).start_time != nopts && (*st).start_time < 0 {
+        return (-(*st).start_time, false);
+    }
+    if !fmt.is_null() && !(*fmt).iformat.is_null() && !(*st).codecpar.is_null() {
+        let par = (*st).codecpar;
+        if (*par).codec_type == ffi::AVMEDIA_TYPE_VIDEO && (*par).video_delay > 0 {
+            let fmt_name = cstr_to_string((*(*fmt).iformat).name);
+            if fmt_name.contains("matroska") || fmt_name.contains("webm") {
+                let fr = if (*st).avg_frame_rate.num > 0 && (*st).avg_frame_rate.den > 0 {
+                    (*st).avg_frame_rate
+                } else if (*st).r_frame_rate.num > 0 && (*st).r_frame_rate.den > 0 {
+                    (*st).r_frame_rate
+                } else {
+                    rational(24, 1)
+                };
+                let frame_dur_st = ffi::av_rescale_q(
+                    1,
+                    rational(fr.den, fr.num),
+                    (*st).time_base,
+                )
+                .max(1);
+                let delay = ((*par).video_delay as i64).min(16);
+                return (delay.saturating_mul(frame_dur_st), false);
+            }
+        }
+    }
+    (0, false)
+}
+
 unsafe fn build_track_config_from_stream(
-    st: *const ffi::AVStream,
+    fmt: *const ffi::AVFormatContext,
+    st: *mut ffi::AVStream,
     track_id: u32,
 ) -> Result<(TrackConfig, String), String> {
     if st.is_null() || (*st).codecpar.is_null() {
@@ -447,6 +517,7 @@ unsafe fn build_track_config_from_stream(
 
     let lang = normalize_lang(&dict_get_string((*st).metadata, "language"));
     let extra = extradata_slice(par).to_vec();
+    let (ts_shift_st, _) = stream_neg_dts_shift(fmt, st);
 
     if codec.is_video() {
         let width = u16::try_from((*par).width.max(0))
@@ -486,6 +557,14 @@ unsafe fn build_track_config_from_stream(
                 tc.default_sample_duration = dur as u32;
             }
         }
+        if ts_shift_st > 0 {
+            tc.media_time_offset = ffi::av_rescale_q(
+                ts_shift_st,
+                (*st).time_base,
+                rational(1, timescale as i32),
+            )
+            .max(0);
+        }
         Ok((tc, norm_codec))
     } else {
         let sr = (*par).sample_rate.max(0) as u32;
@@ -509,6 +588,14 @@ unsafe fn build_track_config_from_stream(
             tc.default_sample_duration = 1024;
         } else if codec == Codec::Opus {
             tc.default_sample_duration = 960;
+        }
+        if ts_shift_st > 0 {
+            tc.media_time_offset = ffi::av_rescale_q(
+                ts_shift_st,
+                (*st).time_base,
+                rational(1, timescale as i32),
+            )
+            .max(0);
         }
         tc.codec_config = extra;
         Ok((tc, norm_codec))
@@ -1130,7 +1217,7 @@ fn run_remux_init_ffmpeg(
         );
     };
 
-    let (cfg, norm_codec) = match unsafe { build_track_config_from_stream(st, spec.track_id) } {
+    let (cfg, norm_codec) = match unsafe { build_track_config_from_stream(fmt, st, spec.track_id) } {
         Ok(v) => v,
         Err(e) => return (JobResult::error("unsupported", true, e), None),
     };
@@ -1270,7 +1357,7 @@ fn run_remux_segment_ffmpeg(
         );
     };
 
-    let (cfg, _) = match unsafe { build_track_config_from_stream(st, spec.track_id) } {
+    let (cfg, _) = match unsafe { build_track_config_from_stream(fmt, st, spec.track_id) } {
         Ok(v) => v,
         Err(e) => return (JobResult::error("unsupported", true, e), None),
     };
@@ -1291,6 +1378,7 @@ fn run_remux_segment_ffmpeg(
         let nopts = av_nopts();
         let eof = av_err_eof();
         let key_flag = ffi::AV_PKT_FLAG_KEY as c_int;
+        let (ts_shift_st, index_has_neg_ts) = stream_neg_dts_shift(fmt, st);
 
         if spec.start_ms > 0 && input.is_seekable() {
             let seek_ms = if is_video {
@@ -1298,7 +1386,10 @@ fn run_remux_segment_ffmpeg(
             } else {
                 (spec.start_ms - 500).max(0)
             };
-            let seek_ts = ffi::av_rescale_q(seek_ms, ms_tb, st_tb);
+            let mut seek_ts = ffi::av_rescale_q(seek_ms, ms_tb, st_tb);
+            if index_has_neg_ts && ts_shift_st > 0 {
+                seek_ts = seek_ts.saturating_sub(ts_shift_st);
+            }
             let _ = ffi::av_seek_frame(fmt, stream_idx, seek_ts, ffi::AVSEEK_FLAG_BACKWARD as c_int);
         }
 
@@ -1340,25 +1431,43 @@ fn run_remux_segment_ffmpeg(
 
             let raw_pts = if p.pts != nopts { p.pts } else { p.dts };
             let raw_dts = if p.dts != nopts { p.dts } else { raw_pts };
-            let pts_ms = if raw_pts != nopts {
+            let norm_pts = if raw_pts != nopts {
+                raw_pts.saturating_add(ts_shift_st)
+            } else {
+                nopts
+            };
+            let norm_dts = if raw_dts != nopts {
+                raw_dts.saturating_add(ts_shift_st)
+            } else {
+                nopts
+            };
+            let raw_pts_ms = if raw_pts != nopts {
                 ffi::av_rescale_q(raw_pts, st_tb, ms_tb)
             } else {
                 0
             };
-            let dts_ms = if raw_dts != nopts {
-                ffi::av_rescale_q(raw_dts, st_tb, ms_tb)
+            let norm_dts_ms = if norm_dts != nopts {
+                ffi::av_rescale_q(norm_dts, st_tb, ms_tb)
             } else {
-                pts_ms
+                raw_pts_ms
+            };
+            // When build_index normalized negative elst AVIndexEntry timestamps by
+            // +ts_shift_st, segment boundaries align on `norm_dts_ms` regardless of
+            // whether `elst.media_time` exceeds 50ms.
+            let key_match_ms = if index_has_neg_ts {
+                norm_dts_ms
+            } else {
+                raw_pts_ms
             };
             let is_key = (p.flags & key_flag) != 0;
 
-            let scaled_dts = if raw_dts != nopts {
-                ffi::av_rescale_q(raw_dts, st_tb, target_tb)
+            let scaled_dts = if norm_dts != nopts {
+                ffi::av_rescale_q(norm_dts, st_tb, target_tb)
             } else {
                 NOPTS
             };
-            let scaled_pts = if raw_pts != nopts {
-                ffi::av_rescale_q(raw_pts, st_tb, target_tb)
+            let scaled_pts = if norm_pts != nopts {
+                ffi::av_rescale_q(norm_pts, st_tb, target_tb)
             } else {
                 NOPTS
             };
@@ -1374,14 +1483,16 @@ fn run_remux_segment_ffmpeg(
                         pkt.unref();
                         continue;
                     }
-                    if spec.start_ms > 0 && pts_ms < spec.start_ms - 50 {
+                    if spec.start_ms > 0 && key_match_ms < spec.start_ms - 50 {
                         pkt.unref();
                         continue;
                     }
                     started = true;
                 } else if has_end {
                     // Close GOP cleanly at the next keyframe at/past end_ms.
-                    if (is_key && pts_ms >= spec.end_ms - 5) || dts_ms >= spec.end_ms + 2_000 {
+                    if (is_key && key_match_ms >= spec.end_ms - 5)
+                        || norm_dts_ms >= spec.end_ms + 2_000
+                    {
                         if scaled_dts != NOPTS {
                             next_dts = Some(scaled_dts);
                         }
@@ -1390,11 +1501,11 @@ fn run_remux_segment_ffmpeg(
                     }
                 }
             } else {
-                if spec.start_ms > 0 && pts_ms < spec.start_ms - 2 {
+                if spec.start_ms > 0 && raw_pts_ms < spec.start_ms - 2 {
                     pkt.unref();
                     continue;
                 }
-                if has_end && pts_ms >= spec.end_ms - 2 {
+                if has_end && raw_pts_ms >= spec.end_ms - 2 {
                     if scaled_dts != NOPTS {
                         next_dts = Some(scaled_dts);
                     }
@@ -1583,14 +1694,29 @@ fn run_remux_raw_audio_ffmpeg(
         };
 
         let has_end = spec.end_ms > spec.start_ms && !spec.is_last_segment;
-        let mut packets: Vec<(u32, Vec<u8>)> = Vec::with_capacity(256);
-        let mut dts_list: Vec<i64> = Vec::with_capacity(256);
-        let mut next_dts: Option<i64> = None;
         let default_dur = if (*par).frame_size > 0 {
             (*par).frame_size as u32
         } else {
             1536
         };
+        let mut builder = match GbraV1Builder::new(
+            gbra_cid,
+            channels,
+            sample_rate,
+            timescale,
+            default_dur,
+            &codec_config,
+            64 * 1024,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    JobResult::error("invalid_request", true, format!("invalid GBRA codec config: {}", e)),
+                    None,
+                );
+            }
+        };
+        let mut next_dts: Option<i64> = None;
 
         loop {
             if cancel.is_canceled_or_shutdown() {
@@ -1641,85 +1767,55 @@ fn run_remux_raw_audio_ffmpeg(
             }
 
             if !p.data.is_null() && p.size > 0 {
-                if packets.len() >= MAX_GBRA_SAMPLES {
-                    pkt.unref();
-                    return (
-                        JobResult::error("too_many_samples", true, "GBRA segment exceeds sample limit"),
-                        None,
-                    );
-                }
-                if (p.size as usize) > MAX_GBRA_PACKET_BYTES {
-                    pkt.unref();
-                    return (
-                        JobResult::error("packet_too_large", true, "GBRA packet exceeds 4 MiB cap"),
-                        None,
-                    );
-                }
                 let scaled_dur = if p.duration > 0 {
                     ffi::av_rescale_q(p.duration, st_tb, target_tb).clamp(0, u32::MAX as i64) as u32
                 } else {
                     0
                 };
-                if let (Some(prev), Some(&prev_dts)) = (packets.last_mut(), dts_list.last()) {
-                    let delta = scaled_dts.saturating_sub(prev_dts);
-                    if delta > 0 && delta <= u32::MAX as i64 {
-                        prev.0 = delta as u32;
-                    } else if prev.0 == 0 {
-                        prev.0 = default_dur;
-                    }
+                let bytes = std::slice::from_raw_parts(p.data, p.size as usize);
+                if let Err(err) = builder.push_packet(scaled_dts, scaled_dur, bytes) {
+                    pkt.unref();
+                    return match err {
+                        GbraPushError::TooManySamples => (
+                            JobResult::error("too_many_samples", true, "GBRA segment exceeds sample limit"),
+                            None,
+                        ),
+                        GbraPushError::PacketTooLarge => (
+                            JobResult::error("packet_too_large", true, "GBRA packet exceeds 4 MiB cap"),
+                            None,
+                        ),
+                        GbraPushError::SizeOverflow => (
+                            JobResult::error("io_error", false, "GBRA payload size overflow"),
+                            None,
+                        ),
+                    };
                 }
-                let bytes = std::slice::from_raw_parts(p.data, p.size as usize).to_vec();
-                packets.push((scaled_dur, bytes));
-                dts_list.push(scaled_dts);
             }
             pkt.unref();
         }
 
-        if packets.is_empty() {
+        if builder.is_empty() {
             return (
                 JobResult::error("segment_empty", true, "remux_raw_audio matched zero packets"),
                 None,
             );
         }
 
-        // Finalize last packet duration from next_dts or fallback.
-        if let (Some(last), Some(&last_dts)) = (packets.last_mut(), dts_list.last()) {
-            if let Some(nd) = next_dts {
-                let delta = nd.saturating_sub(last_dts);
-                if delta > 0 && delta <= u32::MAX as i64 {
-                    last.0 = delta as u32;
-                }
-            }
-            if last.0 == 0 {
-                last.0 = default_dur;
-            }
-        }
-
-        let base_dts = dts_list.first().copied().unwrap_or(0).max(0) as u64;
-        let bytes_written = match write_gbra_v1(
-            sink,
-            gbra_cid,
-            channels,
-            sample_rate,
-            timescale,
-            base_dts,
-            &codec_config,
-            &packets,
-        ) {
-            Ok(n) => n,
+        let stats = match builder.finish_into(sink, next_dts, None) {
+            Ok(s) => s,
             Err(e) => return (map_write_err(sink, e, "remux_raw_audio"), None),
         };
 
         let meta = RemuxRawAudioResult {
-            bytes_written,
+            bytes_written: stats.bytes_written,
             arena_offset: arena_off,
-            packet_count: packets.len() as u32,
-            base_decode_time: base_dts,
+            packet_count: stats.packet_count,
+            base_decode_time: stats.base_decode_time,
             timescale,
             codec_id: gbra_cid,
         };
         (
-            JobResult::success(packets.len() as i64),
+            JobResult::success(stats.packet_count as i64),
             serde_json::to_value(&meta).ok(),
         )
     }
@@ -2123,7 +2219,7 @@ pub fn run_extract_pgs_window(
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -2257,17 +2353,43 @@ mod tests {
         assert_eq!(ass_packet_to_plain_text(mkv_pkt), "Hello\nWorld !");
     }
 
+    fn pick_ffmpeg_cmaf_video_encoder_args(bframes: bool) -> Option<Vec<&'static str>> {
+        let out = Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let encoders = String::from_utf8_lossy(&out.stdout);
+        if encoders.contains(" libx264 ") {
+            let mut args = vec![
+                "-c:v", "libx264", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+                "-pix_fmt", "yuv420p",
+            ];
+            if bframes {
+                args.extend_from_slice(&["-bf", "2"]);
+            }
+            return Some(args);
+        }
+        if encoders.contains(" libsvtav1 ") {
+            return Some(vec![
+                "-c:v", "libsvtav1", "-preset", "12", "-g", "48", "-pix_fmt", "yuv420p",
+            ]);
+        }
+        if encoders.contains(" libopenh264 ") {
+            return Some(vec![
+                "-c:v", "libopenh264", "-g", "48", "-pix_fmt", "yuv420p",
+            ]);
+        }
+        None
+    }
+
     #[test]
     fn end_to_end_remux_jobs_on_ffmpeg_synthetic_mkv_and_mp4() {
-        // Skip only if CLI `ffmpeg` is not installed in the test environment.
-        let has_ffmpeg = Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !has_ffmpeg {
+        let Some(vcodec_args) = pick_ffmpeg_cmaf_video_encoder_args(false) else {
             return;
-        }
+        };
 
         let mkv_path = temp_test_path("fixture", "mkv");
         let sub_path = temp_test_path("fixture", "srt");
@@ -2291,7 +2413,9 @@ mod tests {
                 "-map", "1:a:0",
                 "-map", "2:a:0",
                 "-map", "3:s:0",
-                "-c:v", "libx264", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+            ])
+            .args(&vcodec_args)
+            .args([
                 "-c:a:0", "aac", "-b:a:0", "128k",
                 "-c:a:1", "ac3", "-b:a:1", "192k",
                 "-c:s", "srt",
@@ -2514,14 +2638,9 @@ mod tests {
 
     #[test]
     fn pure_rust_vs_ffmpeg_parity_on_generated_mp4_and_mkv() {
-        let has_ffmpeg = Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !has_ffmpeg {
+        let Some(vcodec_args) = pick_ffmpeg_cmaf_video_encoder_args(true) else {
             return;
-        }
+        };
 
         let cancel = Arc::new(CancelState::new());
 
@@ -2536,8 +2655,9 @@ mod tests {
                 "-map", "0:v:0",
                 "-map", "1:a:0",
                 "-map", "2:a:0",
-                "-c:v", "libx264", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
-                "-bf", "2", "-pix_fmt", "yuv420p",
+            ]);
+            cmd.args(&vcodec_args);
+            cmd.args([
                 "-c:a:0", "aac", "-b:a:0", "128k",
                 "-c:a:1", "ac3", "-b:a:1", "192k",
             ]);
@@ -2665,7 +2785,7 @@ mod tests {
                     ..Default::default()
                 };
                 let (res, val) = if use_ff {
-                    let mut sink = OutputSink::Arena(f);
+                    let mut sink = OutputSink::Arena { file: f, offset: 0 };
                     run_remux_segment_ffmpeg(&spec, None, &mut sink, 0, &cancel)
                 } else {
                     run_remux_segment(&spec, None, None, Some(f), &cancel)
@@ -2711,7 +2831,7 @@ mod tests {
                     ..Default::default()
                 };
                 let (res, val) = if use_ff {
-                    let mut sink = OutputSink::Arena(f);
+                    let mut sink = OutputSink::Arena { file: f, offset: 0 };
                     run_remux_raw_audio_ffmpeg(&spec, None, &mut sink, 0, &cancel)
                 } else {
                     run_remux_raw_audio(&spec, None, None, Some(f), &cancel)
@@ -2798,5 +2918,171 @@ mod tests {
         assert_eq!(decoded_arena.container, "mkv");
         assert_eq!(decoded_arena.keyframes.len(), 200);
         let _ = std::fs::remove_file(&spill_path);
+    }
+
+    #[test]
+    fn output_sink_arena_pwrite_ignores_shared_cursor_at_zero_and_nonzero_offsets() {
+        let p = temp_test_path("arena-pwrite", "bin");
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&p)
+            .unwrap();
+        f.write_all(&vec![0xAAu8; 64]).unwrap();
+        let mut cursor_observer = f.try_clone().unwrap();
+        assert_eq!(cursor_observer.stream_position().unwrap(), 64);
+
+        // arena_offset == 0 must still pwrite at byte 0 without touching the shared cursor at 64.
+        let (mut sink0, off0) = OutputSink::open(None, Some(f.try_clone().unwrap()), 0, "test").unwrap();
+        assert_eq!(off0, 0);
+        sink0.write_all(b"zero-").unwrap();
+        let n = sink0
+            .write_vectored(&[IoSlice::new(b"off-"), IoSlice::new(b""), IoSlice::new(b"pwrite")])
+            .unwrap();
+        assert_eq!(n, 10);
+        sink0.flush().unwrap();
+        assert_eq!(
+            cursor_observer.stream_position().unwrap(),
+            64,
+            "pwrite must never mutate the shared kernel file offset"
+        );
+
+        // Non-zero arena_offset writes at exact offset without seeking.
+        let (mut sink32, off32) = OutputSink::open(None, Some(f), 32, "test").unwrap();
+        assert_eq!(off32, 32);
+        sink32.write_all(b"slot32!").unwrap();
+        assert_eq!(cursor_observer.stream_position().unwrap(), 64);
+
+        let raw = std::fs::read(&p).unwrap();
+        assert_eq!(raw.len(), 64);
+        assert_eq!(&raw[0..15], b"zero-off-pwrite");
+        assert!(raw[15..32].iter().all(|&b| b == 0xAA));
+        assert_eq!(&raw[32..39], b"slot32!");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn ffmpeg_fallback_remux_handles_large_elst_media_time_above_50ms() {
+        // Use a deterministic compliant H.264 MP4 with 2 GOPs of 4 frames @ 1000ms each
+        // and elst media_time = 24000 ticks (1000ms >> 50ms threshold), so this test runs
+        // reliably on any host libavformat build regardless of CLI libx264 availability.
+        let mp4_path = temp_test_path("elst-large", "mp4");
+        let mp4_bytes = crate::mp4_demux::tests::build_synthetic_mp4(false, false);
+        std::fs::write(&mp4_path, &mp4_bytes).expect("write synthetic elst mp4");
+
+        let cancel = Arc::new(CancelState::new());
+        let url = mp4_path.to_string_lossy().into_owned();
+        let (idx_res, idx_val) = run_build_index_ffmpeg(
+            &BuildIndexSpec {
+                job_id: "elst-idx".to_string(),
+                input_url: url.clone(),
+                grid_ms: 4_000,
+                ..Default::default()
+            },
+            None,
+            None,
+            &cancel,
+        );
+        assert!(idx_res.ok, "build_index_ffmpeg failed: {:?}", idx_res);
+        let idx: BuildIndexResult = serde_json::from_value(idx_val.unwrap()).unwrap();
+        assert!(idx.segments.len() >= 2);
+
+        // Init segment must carry edts/elst with positive media_time.
+        let init_p = temp_test_path("elst-init", "mp4");
+        let init_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&init_p)
+            .unwrap();
+        let mut init_r = init_f.try_clone().unwrap();
+        let _ = std::fs::remove_file(&init_p);
+        let mut init_out = JobOutput::File(init_f);
+        let (init_res, _) = run_remux_init_ffmpeg(
+            &RemuxInitSpec {
+                job_id: "elst-init".to_string(),
+                input_url: url.clone(),
+                stream_index: idx.video_stream_index,
+                track_id: 1,
+                ..Default::default()
+            },
+            None,
+            &mut init_out,
+            &cancel,
+        );
+        assert!(init_res.ok, "remux_init_ffmpeg failed: {:?}", init_res);
+        init_r.seek(SeekFrom::Start(0)).unwrap();
+        let mut init_bytes = Vec::new();
+        init_r.read_to_end(&mut init_bytes).unwrap();
+        let moov = find_box(&init_bytes, b"moov").unwrap();
+        let trak = find_box(&moov[8..], b"trak").unwrap();
+        let edts = find_box(&trak[8..], b"edts").expect("elst MP4 must emit edts");
+        let elst = find_box(&edts[8..], b"elst").expect("edts must emit elst");
+        let media_time = i32::from_be_bytes([elst[20], elst[21], elst[22], elst[23]]) as i64;
+        assert!(media_time > 0, "expected positive elst media_time, got {}", media_time);
+
+        let run_seg = |seg_idx: usize, seq: u32| -> (RemuxSegmentResult, Vec<u8>) {
+            let p = temp_test_path("elst-seg", "bin");
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&p)
+                .unwrap();
+            let mut r = f.try_clone().unwrap();
+            let _ = std::fs::remove_file(&p);
+            let seg = &idx.segments[seg_idx];
+            let mut sink = OutputSink::Arena { file: f, offset: 0 };
+            let (res, val) = run_remux_segment_ffmpeg(
+                &RemuxSegmentSpec {
+                    job_id: format!("elst-seg-{}", seg_idx),
+                    input_url: url.clone(),
+                    stream_index: idx.video_stream_index,
+                    track_id: 1,
+                    start_ms: seg.start_ms,
+                    end_ms: seg.end_ms,
+                    sequence_number: seq,
+                    ..Default::default()
+                },
+                None,
+                &mut sink,
+                0,
+                &cancel,
+            );
+            assert!(res.ok, "seg {} failed: {:?}", seg_idx, res);
+            let meta: RemuxSegmentResult = serde_json::from_value(val.unwrap()).unwrap();
+            r.seek(SeekFrom::Start(0)).unwrap();
+            let mut bytes = vec![0u8; meta.bytes_written as usize];
+            r.read_exact(&mut bytes).unwrap();
+            (meta, bytes)
+        };
+
+        let (m0, s0) = run_seg(0, 1);
+        let (m1, s1) = run_seg(1, 2);
+        assert_eq!(m0.base_decode_time, 0);
+        assert_eq!(
+            m0.base_decode_time + m0.duration_ticks,
+            m1.base_decode_time,
+            "seg 0 -> seg 1 tfdt must be continuous with zero overlap"
+        );
+        assert_eq!(m0.sample_count, 4);
+        assert_eq!(m1.sample_count, 4);
+
+        // Both segments must keep DTS <= PTS (trun v0) and PTS[0] == 0 after elst.
+        let moof0 = find_box(&s0, b"moof").unwrap();
+        let trun0 = find_box(&find_box(&moof0[8..], b"traf").unwrap()[8..], b"trun").unwrap();
+        assert_eq!(trun0[8], 0, "seg 0 trun must be v0 (DTS <= PTS)");
+        let cto0 = u32::from_be_bytes([trun0[32], trun0[33], trun0[34], trun0[35]]) as i64;
+        assert_eq!(cto0 - media_time, 0, "seg 0 presentation PTS[0] must equal 0");
+
+        let moof1 = find_box(&s1, b"moof").unwrap();
+        let trun1 = find_box(&find_box(&moof1[8..], b"traf").unwrap()[8..], b"trun").unwrap();
+        assert_eq!(trun1[8], 0, "seg 1 trun must be v0 (DTS <= PTS)");
+
+        let _ = std::fs::remove_file(&mp4_path);
     }
 }

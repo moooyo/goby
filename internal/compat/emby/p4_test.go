@@ -329,8 +329,33 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 
 func TestEmbyActiveEncodingsCancellationAndRBAC(t *testing.T) {
 	env := newP4EmbyEnv(t)
+	ctx := context.Background()
+	now := env.adapter.now().UTC()
 
-	// 1. Default cancels caller's own session.
+	alicePB, err := env.playstate.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+		AuthSessionID: env.alicePrincipal.SessionID,
+		UserID:        env.alicePrincipal.User.ID,
+		ItemID:        101,
+		AssetID:       5001,
+		Tier:          "window_transcode",
+		Now:           now,
+	})
+	if err != nil {
+		t.Fatalf("admit alice playback: %v", err)
+	}
+	bobPB, err := env.playstate.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
+		AuthSessionID: env.bobPrincipal.SessionID,
+		UserID:        env.bobPrincipal.User.ID,
+		ItemID:        101,
+		AssetID:       5001,
+		Tier:          "window_transcode",
+		Now:           now,
+	})
+	if err != nil {
+		t.Fatalf("admit bob playback: %v", err)
+	}
+
+	// 1. Default omits PlaySessionId and releases caller's active playback IDs (not raw auth session ID).
 	req := httptest.NewRequest(http.MethodDelete, "/emby/Videos/ActiveEncodings", nil)
 	req.Header.Set("X-Emby-Token", env.aliceToken)
 	rec := httptest.NewRecorder()
@@ -340,7 +365,7 @@ func TestEmbyActiveEncodingsCancellationAndRBAC(t *testing.T) {
 	}
 
 	// 2. Non-admin cannot cancel another user's PlaySessionId.
-	req = httptest.NewRequest(http.MethodDelete, "/emby/Videos/ActiveEncodings?PlaySessionId="+EncodeHex32(env.bobPrincipal.SessionID), nil)
+	req = httptest.NewRequest(http.MethodDelete, "/emby/Videos/ActiveEncodings?PlaySessionId="+EncodeHex32(bobPB.PlaybackID), nil)
 	req.Header.Set("X-Emby-Token", env.aliceToken)
 	rec = httptest.NewRecorder()
 	env.handler.ServeHTTP(rec, req)
@@ -349,7 +374,7 @@ func TestEmbyActiveEncodingsCancellationAndRBAC(t *testing.T) {
 	}
 
 	// 3. Admin can cancel another user's PlaySessionId.
-	req = httptest.NewRequest(http.MethodDelete, "/emby/Videos/ActiveEncodings?PlaySessionId="+EncodeHex32(env.bobPrincipal.SessionID), nil)
+	req = httptest.NewRequest(http.MethodDelete, "/emby/Videos/ActiveEncodings?PlaySessionId="+EncodeHex32(bobPB.PlaybackID), nil)
 	req.Header.Set("X-Emby-Token", env.adminToken)
 	rec = httptest.NewRecorder()
 	env.handler.ServeHTTP(rec, req)
@@ -360,8 +385,8 @@ func TestEmbyActiveEncodingsCancellationAndRBAC(t *testing.T) {
 	env.releasedMu.Lock()
 	got := append([]int64(nil), env.releasedSessions...)
 	env.releasedMu.Unlock()
-	if len(got) != 2 || got[0] != env.alicePrincipal.SessionID || got[1] != env.bobPrincipal.SessionID {
-		t.Fatalf("unexpected released sessions: %v (want [%d, %d])", got, env.alicePrincipal.SessionID, env.bobPrincipal.SessionID)
+	if len(got) != 2 || got[0] != alicePB.PlaybackID || got[1] != bobPB.PlaybackID {
+		t.Fatalf("unexpected released sessions: %v (want [%d, %d])", got, alicePB.PlaybackID, bobPB.PlaybackID)
 	}
 }
 
@@ -456,7 +481,7 @@ func TestEmbyConsumerEndpointsAndItemFilters(t *testing.T) {
 	}
 
 	// 6. /Items filters: IsUnplayed, IsPlayed, IsFavorite, Genres, Years, NameStartsWith, Ids.
-	lib1Hex := EncodeHex32(1)
+	lib1Hex := EncodeLibraryID(1)
 	checkFilter := func(query string, wantNames ...string) {
 		t.Helper()
 		u := "/emby/Users/" + aliceHex + "/Items?" + query
@@ -743,7 +768,8 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 	handler := adapter.Handler()
 
 	userHex := EncodeHex32(principal.User.ID)
-	lib1Hex := EncodeHex32(1)
+	lib1Hex := EncodeLibraryID(1)
+	series1Hex := EncodeHex32(1)
 	season2Hex := EncodeHex32(2)
 	series100Hex := EncodeHex32(100)
 
@@ -763,19 +789,19 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 		return out.Items
 	}
 
-	// 1. ParentId=1 with IncludeItemTypes=Movie must resolve Library #1 (returning Rogue One), NOT Series #1.
+	// 1. Disjoint Library #1 ID resolves Library #1 (returning Rogue One), NOT Series #1.
 	movies := fetchItems("ParentId=" + lib1Hex + "&IncludeItemTypes=Movie")
 	if len(movies) != 1 || movies[0].Name != "Rogue One" {
-		t.Fatalf("ParentId=1&IncludeItemTypes=Movie = %+v, want [Rogue One]", movies)
+		t.Fatalf("ParentId=lib1&IncludeItemTypes=Movie = %+v, want [Rogue One]", movies)
 	}
 
-	// 2. ParentId=1 with IncludeItemTypes=Series must resolve Library #1 (returning Andor & Severance).
+	// 2. Disjoint Library #1 ID with IncludeItemTypes=Series returns Andor & Severance.
 	series := fetchItems("ParentId=" + lib1Hex + "&IncludeItemTypes=Series")
 	if len(series) != 2 || series[0].Name != "Andor" || series[1].Name != "Severance" {
-		t.Fatalf("ParentId=1&IncludeItemTypes=Series = %+v, want [Andor, Severance]", series)
+		t.Fatalf("ParentId=lib1&IncludeItemTypes=Series = %+v, want [Andor, Severance]", series)
 	}
 
-	// 3. ParentId=1 with NO IncludeItemTypes must resolve Library #1 root grid (includes Rogue One), NOT Series #1's seasons.
+	// 3. Bare Library #1 ID resolves Library #1 root grid (includes Rogue One), NOT Series #1's seasons.
 	allLib1 := fetchItems("ParentId=" + lib1Hex)
 	foundMovie := false
 	for _, it := range allLib1 {
@@ -784,13 +810,17 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 		}
 	}
 	if !foundMovie || len(allLib1) < 2 {
-		t.Fatalf("ParentId=1 (bare) resolved Series #1 instead of Library #1: %+v", allLib1)
+		t.Fatalf("ParentId=lib1 (bare) resolved Series #1 instead of Library #1: %+v", allLib1)
 	}
 
-	// 4. Explicit non-recursive child drill-down ParentId=1&IncludeItemTypes=Season still drills into Series #1.
-	seasonsOf1 := fetchItems("ParentId=" + lib1Hex + "&IncludeItemTypes=Season")
+	// 4. Disjoint Series #1 item ID drills directly into Series #1's seasons (even without IncludeItemTypes).
+	seasonsOf1 := fetchItems("ParentId=" + series1Hex)
 	if len(seasonsOf1) != 1 || seasonsOf1[0].ID != season2Hex {
-		t.Fatalf("ParentId=1&IncludeItemTypes=Season = %+v, want [Season 1 (#2)]", seasonsOf1)
+		t.Fatalf("ParentId=series1 = %+v, want [Season 1 (#2)]", seasonsOf1)
+	}
+	seasonsOf1Typed := fetchItems("ParentId=" + series1Hex + "&IncludeItemTypes=Season")
+	if len(seasonsOf1Typed) != 1 || seasonsOf1Typed[0].ID != season2Hex {
+		t.Fatalf("ParentId=series1&IncludeItemTypes=Season = %+v, want [Season 1 (#2)]", seasonsOf1Typed)
 	}
 
 	// 5. Non-colliding Series #100 and Season #2 drill-downs work even without IncludeItemTypes.

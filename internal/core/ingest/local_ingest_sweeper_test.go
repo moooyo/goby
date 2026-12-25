@@ -11,21 +11,21 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-func TestDeferProbeOnlyToSweeperSkipsJobsForPureMediaFiles(t *testing.T) {
+func TestSingleTrackLocalIngestSweeperPersistsHintsWithoutJobs(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
 	queue := newRecordingJobQueue()
 	var wakeCount atomic.Int32
 
 	scanner := NewScanner(repo, queue, nil, ScannerConfig{
-		Workers:                 2,
-		BatchSize:               16,
-		DeferProbeOnlyToSweeper: true,
-		OnLocalIngestPending:    func() { wakeCount.Add(1) },
+		Workers:              2,
+		BatchSize:            16,
+		OnLocalIngestPending: func() { wakeCount.Add(1) },
 	})
 
 	backend := storage.NewMemoryBackend()
@@ -34,6 +34,7 @@ func TestDeferProbeOnlyToSweeperSkipsJobsForPureMediaFiles(t *testing.T) {
 		"Movies/Dune (2021)/Dune (2021).mkv":                 "fake-mkv-dune",
 		"Movies/Arrival (2016)/Arrival (2016).mkv":           "fake-mkv-arrival",
 		"Movies/Arrival (2016)/Arrival (2016).en.srt":        "1\n00:00:01,000 --> 00:00:02,000\nHi\n",
+		"Movies/Arrival (2016)/Arrival (2016).nfo":           "<movie><title>Arrival</title></movie>",
 		"Movies/Blade Runner (1982)/Blade Runner (1982).mkv": "fake-mkv-br",
 	}
 	for rel, content := range files {
@@ -57,19 +58,50 @@ func TestDeferProbeOnlyToSweeperSkipsJobsForPureMediaFiles(t *testing.T) {
 		t.Fatal("expected OnLocalIngestPending to be called after upserts")
 	}
 
-	var localIngestJobs int
-	for {
-		j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindAssetLocalIngest}, time.Minute)
-		if err != nil || j == nil {
-			break
+	// Pure media files must have empty (NULL in PG) local_ingest_hints.
+	for _, rel := range []string{
+		"1:Movies/Dune (2021)/Dune (2021).mkv",
+		"1:Movies/Blade Runner (1982)/Blade Runner (1982).mkv",
+	} {
+		a := repo.assetsByLibPath[rel]
+		if a == nil || !a.LocalIngestHints.IsEmpty() {
+			t.Fatalf("pure media asset %s expected empty local_ingest_hints, got %+v", rel, a)
 		}
-		localIngestJobs++
-		_ = queue.Complete(ctx, j.ID, "w1")
 	}
-	// Only Arrival (which has a walk-discovered .srt sidecar) should enqueue a durable
-	// KindAssetLocalIngest job; Dune and Blade Runner are swept via media_assets revision!
-	if localIngestJobs != 1 {
-		t.Fatalf("KindAssetLocalIngest jobs enqueued = %d, want 1 (only sidecar-bearing asset)", localIngestJobs)
+
+	// Sidecar-bearing asset persists subtitle + NFO hints for AssetLocalIngestSweeper.
+	arrival := repo.assetsByLibPath["1:Movies/Arrival (2016)/Arrival (2016).mkv"]
+	if arrival == nil || arrival.LocalIngestHints.IsEmpty() {
+		t.Fatalf("expected non-empty local_ingest_hints on Arrival, got %+v", arrival)
+	}
+	payload := PendingLocalIngestAsset{
+		AssetID:       arrival.ID,
+		LibraryID:     arrival.LibraryID,
+		RelPath:       arrival.RelPath,
+		MediaRevision: arrival.MediaRevision,
+		ProbeSource:   arrival.ProbeSource,
+		Hints:         arrival.LocalIngestHints,
+	}.ToPayload()
+	if !payload.NeedsProbe ||
+		!slices.Equal(payload.SidecarSubtitles, []string{"Movies/Arrival (2016)/Arrival (2016).en.srt"}) ||
+		len(payload.SidecarItems) != 1 ||
+		!slices.Equal(payload.SidecarItems[0].SidecarMetadata, []string{"Movies/Arrival (2016)/Arrival (2016).nfo"}) {
+		t.Fatalf("unexpected sweeper payload from hints: %+v", payload)
+	}
+
+	// Only Dune and Blade Runner (no local NFO) should enqueue KindMetadataScrape;
+	// Arrival's NFO is handled via local_ingest_hints without any jobs-table local-ingest row.
+	recent, err := queue.ListRecent(ctx, 20, "", "")
+	if err != nil {
+		t.Fatalf("ListRecent: %v", err)
+	}
+	if len(recent) != 2 {
+		t.Fatalf("enqueued jobs = %d (%+v), want 2 KindMetadataScrape jobs", len(recent), recent)
+	}
+	for _, j := range recent {
+		if j.Kind != jobs.KindMetadataScrape {
+			t.Fatalf("unexpected job kind %q in single-track mode", j.Kind)
+		}
 	}
 }
 
@@ -351,7 +383,6 @@ func TestDeferMetadataScrapeToSweeperSkipsMetadataScrapeJobs(t *testing.T) {
 	scanner := NewScanner(repo, queue, nil, ScannerConfig{
 		Workers:                      2,
 		BatchSize:                    16,
-		DeferProbeOnlyToSweeper:      true,
 		DeferMetadataScrapeToSweeper: true,
 		OnMetadataScrapePending:      func() { metaWakeCount.Add(1) },
 	})
@@ -416,7 +447,73 @@ func TestClaimPendingLocalIngestAssetsUsesLiteralPartialIndexPredicate(t *testin
 	if !strings.Contains(claimPendingLocalIngestAssetsSQL, "ma.local_ingest_attempts < 5") {
 		t.Fatalf("expected literal partial-index predicate in SQL:\n%s", claimPendingLocalIngestAssetsSQL)
 	}
+	if !strings.Contains(claimPendingLocalIngestAssetsSQL, "ma.local_ingest_hints") {
+		t.Fatalf("expected claimPendingLocalIngestAssetsSQL to select ma.local_ingest_hints:\n%s", claimPendingLocalIngestAssetsSQL)
+	}
 	if strings.Contains(claimPendingLocalIngestAssetsSQL, "$3") {
 		t.Fatalf("claimPendingLocalIngestAssetsSQL must not parameterize attempts threshold:\n%s", claimPendingLocalIngestAssetsSQL)
+	}
+	if !strings.Contains(markLocalIngestRevisionSQL, "local_ingest_hints         = NULL") {
+		t.Fatalf("expected markLocalIngestRevisionSQL to clear local_ingest_hints:\n%s", markLocalIngestRevisionSQL)
+	}
+}
+
+func TestBuildProbedPlayableSegmentsOrderingAndReprobe(t *testing.T) {
+	// F-P1-11 SQL contract: loadAssetProbeSegmentsSQL must join catalog_orderings.
+	if !strings.Contains(loadAssetProbeSegmentsSQL, "FROM catalog_orderings o") ||
+		!strings.Contains(loadAssetProbeSegmentsSQL, "FOR UPDATE OF ps") {
+		t.Fatalf("loadAssetProbeSegmentsSQL missing catalog_orderings join or FOR UPDATE OF ps:\n%s", loadAssetProbeSegmentsSQL)
+	}
+
+	// 1. Multi-episode segments must be ordered by catalog_orderings (group_num, item_num)
+	// even when version_id order is inverted (e.g. ep1 created with higher version_id than ep2).
+	chapters := []probe.ChapterFacts{
+		{StartMS: 0, EndMS: 1_200_000, Title: "Episode 1"},
+		{StartMS: 1_200_000, EndMS: 2_600_000, Title: "Episode 2"},
+	}
+	multiSegs := []probeSegRow{
+		{versionID: 100, partIndex: 0, startMS: 0, endMS: 0, hasOrder: true, groupNum: 1, itemNum: 2},
+		{versionID: 200, partIndex: 0, startMS: 0, endMS: 0, hasOrder: true, groupNum: 1, itemNum: 1},
+	}
+	gotMulti := buildProbedPlayableSegments(42, 0, 2_600_000, chapters, multiSegs)
+	if len(gotMulti) != 2 {
+		t.Fatalf("multi-episode segments = %+v, want 2 rows", gotMulti)
+	}
+	// Returned rows are sorted by VersionID ASC for lock ordering, so version 100 (ep2) is index 0
+	// and version 200 (ep1) is index 1, with ep1 getting [0, 1_200_000] and ep2 getting [1_200_000, 2_600_000].
+	if gotMulti[0].VersionID != 100 || gotMulti[0].StartMS != 1_200_000 || gotMulti[0].EndMS != 2_600_000 {
+		t.Fatalf("ep2 (version 100) window = [%d, %d], want [1200000, 2600000]", gotMulti[0].StartMS, gotMulti[0].EndMS)
+	}
+	if gotMulti[1].VersionID != 200 || gotMulti[1].StartMS != 0 || gotMulti[1].EndMS != 1_200_000 {
+		t.Fatalf("ep1 (version 200) window = [%d, %d], want [0, 1200000]", gotMulti[1].StartMS, gotMulti[1].EndMS)
+	}
+
+	// 2. Reprobe updates existing single-segment full-asset end_ms when duration changes.
+	singleReprobe := buildProbedPlayableSegments(42, 100_000, 125_000, nil, []probeSegRow{
+		{versionID: 10, partIndex: 0, startMS: 0, endMS: 100_000},
+	})
+	if len(singleReprobe) != 1 || singleReprobe[0].StartMS != 0 || singleReprobe[0].EndMS != 125_000 {
+		t.Fatalf("single-segment reprobe = %+v, want [0, 125000]", singleReprobe)
+	}
+
+	// 3. Custom trimmed single-segment window must NOT be overwritten on reprobe.
+	customTrimmed := buildProbedPlayableSegments(42, 100_000, 125_000, nil, []probeSegRow{
+		{versionID: 10, partIndex: 0, startMS: 5_000, endMS: 95_000},
+	})
+	if len(customTrimmed) != 0 {
+		t.Fatalf("custom trimmed segment overwritten on reprobe: %+v", customTrimmed)
+	}
+
+	// 4. Contiguous multi-episode full-asset partition updates on reprobe when duration changes.
+	reprobeMulti := buildProbedPlayableSegments(42, 2_600_000, 2_800_000, []probe.ChapterFacts{
+		{StartMS: 0, EndMS: 1_300_000},
+		{StartMS: 1_300_000, EndMS: 2_800_000},
+	}, []probeSegRow{
+		{versionID: 100, partIndex: 0, startMS: 1_200_000, endMS: 2_600_000, hasOrder: true, groupNum: 1, itemNum: 2},
+		{versionID: 200, partIndex: 0, startMS: 0, endMS: 1_200_000, hasOrder: true, groupNum: 1, itemNum: 1},
+	})
+	if len(reprobeMulti) != 2 || reprobeMulti[0].StartMS != 1_300_000 || reprobeMulti[0].EndMS != 2_800_000 ||
+		reprobeMulti[1].StartMS != 0 || reprobeMulti[1].EndMS != 1_300_000 {
+		t.Fatalf("multi-episode reprobe = %+v", reprobeMulti)
 	}
 }

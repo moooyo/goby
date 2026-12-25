@@ -124,6 +124,7 @@ type Service struct {
 	repo         Repository
 	detailCache  *detailCache
 	homeCache    *userHomeCache
+	queryCache   *catalogQueryCache
 	notifier     CatalogNotifier
 	searchEngine SearchEngine
 
@@ -139,6 +140,10 @@ type Service struct {
 	homeFlight         *singleflight.Group[homeFlightKey, HomeResult]
 	sectionFlight      *singleflight.Group[homeFlightKey, []ItemSummary]
 	sharedLatestFlight *singleflight.Group[sharedLatestFlightKey, []ItemSummary]
+	genreCardsFlight   *singleflight.Group[genreCardsFlightKey, []GenreCardSummary]
+	facetsFlight       *singleflight.Group[facetsFlightKey, CatalogFacets]
+	recsStaticFlight   *singleflight.Group[recsStaticFlightKey, []ItemSummary]
+	recsUserFlight     *singleflight.Group[recsUserFlightKey, []ItemSummary]
 
 	libsMu           sync.RWMutex
 	cachedLibs       []LibraryView
@@ -159,9 +164,14 @@ func NewService(repo Repository) *Service {
 		repo:               repo,
 		detailCache:        newDetailCache(defaultDetailCacheCap),
 		homeCache:          newUserHomeCache(defaultHomeCacheCap),
+		queryCache:         newCatalogQueryCache(defaultQueryCacheTTL, nil),
 		homeFlight:         singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
 		sectionFlight:      singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
 		sharedLatestFlight: singleflight.New[sharedLatestFlightKey, []ItemSummary](singleflightLoadTimeout),
+		genreCardsFlight:   singleflight.New[genreCardsFlightKey, []GenreCardSummary](singleflightLoadTimeout),
+		facetsFlight:       singleflight.New[facetsFlightKey, CatalogFacets](singleflightLoadTimeout),
+		recsStaticFlight:   singleflight.New[recsStaticFlightKey, []ItemSummary](singleflightLoadTimeout),
+		recsUserFlight:     singleflight.New[recsUserFlightKey, []ItemSummary](singleflightLoadTimeout),
 		detailFlight:       singleflight.New[detailFlightKey, *ItemDetail](singleflightLoadTimeout),
 		batchDetailFlight:  singleflight.New[string, map[int64]*ItemDetail](singleflightLoadTimeout),
 	}
@@ -260,6 +270,22 @@ func (s *Service) effectiveCatalogGen(access UserAccess) uint64 {
 		return gen + s.allLibsCatalogGen.Load()
 	}
 	for libID := range access.AllowedLibraries {
+		if libID > 0 {
+			gen += s.libCatalogGen[uint64(libID)&(libraryGenBuckets-1)].Load()
+		}
+	}
+	return gen
+}
+
+func (s *Service) catalogGenForLibraries(access UserAccess, sortedLibIDs []int64) uint64 {
+	if s == nil {
+		return 0
+	}
+	if len(sortedLibIDs) == 0 {
+		return s.effectiveCatalogGen(access)
+	}
+	gen := s.globalCatalogGen.Load()
+	for _, libID := range sortedLibIDs {
 		if libID > 0 {
 			gen += s.libCatalogGen[uint64(libID)&(libraryGenBuckets-1)].Load()
 		}

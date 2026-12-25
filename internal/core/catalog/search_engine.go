@@ -18,7 +18,8 @@ const (
 	defaultSearchSweepPageSize = 2000
 	defaultSearchSweepInterval = 5 * time.Minute
 	searchSweepOverlap         = 10 * time.Second
-	maxCoalescedDirtyItems     = 65536
+	maxCoalescedDirtyItems = 65536
+	maxDeltaIndexedEntries = 200000
 )
 
 // LibraryProjectionDelta describes the committed mutations for one library.
@@ -100,6 +101,39 @@ type searchClockStore interface {
 type searchSweepCursor struct {
 	UpdatedAt time.Time
 	ItemID    int64
+}
+
+// searchSweepRow pairs a catalog item's ID, search_updated_at timestamp, and
+// soft-deleted flag so SearchSyncer can skip items already indexed via EnqueueDelta.
+type searchSweepRow struct {
+	ItemID    int64
+	UpdatedAt time.Time
+	Deleted   bool
+}
+
+// timestampedSearchDocStore extends SearchStore by returning each fetched
+// document's search_updated_at timestamp in the same query.
+type timestampedSearchDocStore interface {
+	FetchSearchDocsWithTimestampsByItemIDs(
+		ctx context.Context,
+		itemIDs []int64,
+	) (docs []search.Document, updatedAt map[int64]time.Time, missingIDs []int64, err error)
+}
+
+// timestampedSearchSweepStore extends SearchStore by returning per-row
+// search_updated_at timestamps during keyset pagination.
+type timestampedSearchSweepStore interface {
+	FetchSearchItemRowsUpdatedPage(
+		ctx context.Context,
+		afterUpdatedAt time.Time,
+		afterItemID int64,
+		limit int,
+	) (rows []searchSweepRow, nextCursor searchSweepCursor, serverNow time.Time, err error)
+}
+
+type deltaIndexedEntry struct {
+	updatedAt time.Time
+	deleted   bool
 }
 
 // pagedSearchSweepStore is an optional SearchStore extension that keyset-paginates
@@ -241,7 +275,8 @@ type SearchSyncer struct {
 	batchSize     int
 	sweepPageSize int
 
-	syncMu sync.Mutex // serializes Tantivy writes / rebuilds
+	syncMu       sync.Mutex                 // serializes search engine writes / rebuilds
+	deltaIndexed map[int64]deltaIndexedEntry // guarded by syncMu: items already committed via delta sync
 
 	mu                sync.Mutex
 	bootstrapped      bool
@@ -292,6 +327,7 @@ func NewSearchSyncer(store SearchStore, engine SearchEngine, cfg SearchSyncerCon
 		pendingUpsertIDs:  make(map[int64]struct{}),
 		pendingDeleteIDs:  make(map[int64]struct{}),
 		pendingDeleteLibs: make(map[int64]struct{}),
+		deltaIndexed:      make(map[int64]deltaIndexedEntry),
 		wakeCh:            make(chan struct{}, 1),
 	}
 	if ra, ok := engine.(restartAwareSearchEngine); ok {
@@ -761,8 +797,13 @@ func (sy *SearchSyncer) Sync(ctx context.Context) error {
 		}
 		preDirty = true
 	}
+	var pendingDeltaStamps map[int64]deltaIndexedEntry
 	if len(upsertIDs) > 0 {
-		upsertDirty, err := sy.applySweepItems(ctx, eng, upsertIDs, nil)
+		var (
+			upsertDirty bool
+			err         error
+		)
+		upsertDirty, pendingDeltaStamps, err = sy.applySweepItemsWithTimestamps(ctx, eng, upsertIDs, nil)
 		if err != nil {
 			return failSync(err, hadHardDeletes, upsertIDs, needSweep)
 		}
@@ -772,10 +813,21 @@ func (sy *SearchSyncer) Sync(ctx context.Context) error {
 	}
 
 	if needSweep {
-		finalCommitted, syncedAt, preDirtyCommitted, err := sy.sweepSinceLocked(ctx, eng, since, preDirty)
+		finalCommitted, syncedAt, preDirtyCommitted, err := sy.sweepSinceLocked(ctx, eng, since, preDirty, pendingDeltaStamps)
 		if err != nil {
+			if preDirtyCommitted {
+				if len(delLibs) > 0 {
+					clear(sy.deltaIndexed)
+				}
+				sy.recordDeltaStampsLocked(pendingDeltaStamps)
+			}
 			return failSync(err, hadHardDeletes && !preDirtyCommitted, nil, true)
 		}
+		if len(delLibs) > 0 {
+			clear(sy.deltaIndexed)
+		}
+		sy.recordDeltaStampsLocked(pendingDeltaStamps)
+		sy.pruneDeltaIndexedLocked(syncedAt)
 		sy.recordSynced(syncedAt, finalCommitted)
 		return nil
 	}
@@ -784,10 +836,50 @@ func (sy *SearchSyncer) Sync(ctx context.Context) error {
 		if err := persistWatermarkToEngine(ctx, eng, lastWatermark, true, true); err != nil {
 			return failSync(err, hadHardDeletes, upsertIDs, false)
 		}
+		if len(delLibs) > 0 {
+			clear(sy.deltaIndexed)
+		}
+		for _, id := range delIDs {
+			delete(sy.deltaIndexed, id)
+		}
+		sy.recordDeltaStampsLocked(pendingDeltaStamps)
 	}
 	eng.SetReady(true)
 	sy.recordSynced(lastWatermark, preDirty)
 	return nil
+}
+
+func (sy *SearchSyncer) recordDeltaStampsLocked(stamps map[int64]deltaIndexedEntry) {
+	if len(stamps) == 0 {
+		return
+	}
+	if sy.deltaIndexed == nil {
+		sy.deltaIndexed = make(map[int64]deltaIndexedEntry, min(len(stamps), maxDeltaIndexedEntries))
+	}
+	for id, entry := range stamps {
+		if existing, ok := sy.deltaIndexed[id]; ok {
+			if !entry.updatedAt.Before(existing.updatedAt) {
+				sy.deltaIndexed[id] = entry
+			}
+			continue
+		}
+		if len(sy.deltaIndexed) >= maxDeltaIndexedEntries {
+			continue
+		}
+		sy.deltaIndexed[id] = entry
+	}
+}
+
+func (sy *SearchSyncer) pruneDeltaIndexedLocked(watermark time.Time) {
+	if len(sy.deltaIndexed) == 0 || watermark.IsZero() {
+		return
+	}
+	cutoff := watermark.Add(-searchSweepOverlap)
+	for id, entry := range sy.deltaIndexed {
+		if !entry.updatedAt.After(cutoff) {
+			delete(sy.deltaIndexed, id)
+		}
+	}
 }
 
 // SweepUpdated indexes any catalog_items whose search_updated_at >= last_indexed_at - 10s.
@@ -813,7 +905,7 @@ func (sy *SearchSyncer) SweepUpdated(ctx context.Context) error {
 	sy.needsSweep = false
 	sy.mu.Unlock()
 
-	finalCommitted, serverNow, _, err := sy.sweepSinceLocked(ctx, eng, since, false)
+	finalCommitted, serverNow, _, err := sy.sweepSinceLocked(ctx, eng, since, false, nil)
 	if err != nil {
 		sy.mu.Lock()
 		sy.needsSweep = true
@@ -824,8 +916,58 @@ func (sy *SearchSyncer) SweepUpdated(ctx context.Context) error {
 		sy.recordError(err)
 		return err
 	}
+	sy.pruneDeltaIndexedLocked(serverNow)
 	sy.recordSynced(serverNow, finalCommitted)
 	return nil
+}
+
+func (sy *SearchSyncer) applySweepItemsWithTimestamps(
+	ctx context.Context,
+	eng SearchEngine,
+	upsertIDs []int64,
+	deleteIDs []int64,
+) (bool, map[int64]deltaIndexedEntry, error) {
+	tsStore, hasTS := sy.store.(timestampedSearchDocStore)
+	if !hasTS {
+		dirty, err := sy.applySweepItems(ctx, eng, upsertIDs, deleteIDs)
+		return dirty, nil, err
+	}
+	dirty := false
+	if len(deleteIDs) > 0 {
+		if err := eng.DeleteItems(ctx, deleteIDs, false); err != nil {
+			return false, nil, err
+		}
+		dirty = true
+	}
+	var stamps map[int64]deltaIndexedEntry
+	for start := 0; start < len(upsertIDs); start += sy.batchSize {
+		end := min(start+sy.batchSize, len(upsertIDs))
+		docs, updatedAt, missing, err := tsStore.FetchSearchDocsWithTimestampsByItemIDs(ctx, upsertIDs[start:end])
+		if err != nil {
+			return false, nil, err
+		}
+		if len(docs) > 0 {
+			if err := eng.UpsertBatch(ctx, docs, false); err != nil {
+				return false, nil, err
+			}
+			dirty = true
+			if stamps == nil {
+				stamps = make(map[int64]deltaIndexedEntry, len(docs))
+			}
+			for id, ts := range updatedAt {
+				if !ts.IsZero() {
+					stamps[id] = deltaIndexedEntry{updatedAt: ts.UTC(), deleted: false}
+				}
+			}
+		}
+		if len(missing) > 0 {
+			if err := eng.DeleteItems(ctx, missing, false); err != nil {
+				return false, nil, err
+			}
+			dirty = true
+		}
+	}
+	return dirty, stamps, nil
 }
 
 func (sy *SearchSyncer) applySweepItems(
@@ -868,7 +1010,69 @@ func (sy *SearchSyncer) sweepSinceLocked(
 	eng SearchEngine,
 	since time.Time,
 	preDirty bool,
+	inFlightStamps map[int64]deltaIndexedEntry,
 ) (finalCommitted bool, finalWatermark time.Time, preDirtyCommitted bool, err error) {
+	if tsSweep, ok := sy.store.(timestampedSearchSweepStore); ok {
+		cursor := searchSweepCursor{UpdatedAt: since.UTC(), ItemID: 0}
+		pageSize := sy.sweepPageSize
+		for {
+			rows, nextCursor, serverNow, err := tsSweep.FetchSearchItemRowsUpdatedPage(
+				ctx, cursor.UpdatedAt, cursor.ItemID, pageSize,
+			)
+			if err != nil {
+				return false, time.Time{}, preDirtyCommitted, err
+			}
+			if serverNow.IsZero() {
+				serverNow = time.Now().UTC()
+			}
+			var upsertIDs, deleteIDs []int64
+			for _, row := range rows {
+				if entry, seen := inFlightStamps[row.ItemID]; seen &&
+					entry.deleted == row.Deleted &&
+					!row.UpdatedAt.After(entry.updatedAt) {
+					continue
+				}
+				if entry, seen := sy.deltaIndexed[row.ItemID]; seen &&
+					entry.deleted == row.Deleted &&
+					!row.UpdatedAt.After(entry.updatedAt) {
+					continue
+				}
+				if row.Deleted {
+					deleteIDs = append(deleteIDs, row.ItemID)
+				} else {
+					upsertIDs = append(upsertIDs, row.ItemID)
+				}
+			}
+			pageDirty, err := sy.applySweepItems(ctx, eng, upsertIDs, deleteIDs)
+			if err != nil {
+				return false, time.Time{}, preDirtyCommitted, err
+			}
+			needCommit := preDirty || pageDirty
+			hasMore := len(rows) >= pageSize &&
+				(nextCursor.UpdatedAt.After(cursor.UpdatedAt) || nextCursor.ItemID > cursor.ItemID)
+
+			pageWatermark := serverNow.UTC()
+			if hasMore && !nextCursor.UpdatedAt.IsZero() {
+				pageWatermark = nextCursor.UpdatedAt.UTC()
+			} else if !nextCursor.UpdatedAt.IsZero() && nextCursor.UpdatedAt.After(pageWatermark) {
+				pageWatermark = nextCursor.UpdatedAt.UTC()
+			}
+
+			if err := persistWatermarkToEngine(ctx, eng, pageWatermark, true, needCommit); err != nil {
+				return false, time.Time{}, preDirtyCommitted, err
+			}
+			if needCommit && preDirty {
+				preDirty = false
+				preDirtyCommitted = true
+			}
+			if !hasMore {
+				return needCommit, pageWatermark, preDirtyCommitted, nil
+			}
+			sy.advancePageProgress(pageWatermark, needCommit)
+			cursor = nextCursor
+		}
+	}
+
 	if ps, ok := sy.store.(pagedSearchSweepStore); ok {
 		cursor := searchSweepCursor{UpdatedAt: since.UTC(), ItemID: 0}
 		pageSize := sy.sweepPageSize
@@ -979,6 +1183,7 @@ func (sy *SearchSyncer) fullRebuildLocked(ctx context.Context, eng SearchEngine)
 	if err := eng.Reset(ctx); err != nil {
 		return failRebuild(err)
 	}
+	clear(sy.deltaIndexed)
 	// Stream all active libraries in a single indexed keyset pass over
 	// catalog_items_pkey (searchDocsPageAllSQL) instead of looping per library
 	// over unindexed (library_id, id).

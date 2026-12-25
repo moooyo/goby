@@ -275,3 +275,98 @@ func TestJSONStringTagEmitsStringSchemaAndTypeScript(t *testing.T) {
 	}
 }
 
+func TestOpenAPIFieldOverrideNullableAllTypes(t *testing.T) {
+	type inlineStatus string
+	type nestedStruct struct {
+		Value string `json:"value"`
+	}
+	type nullableAllDTO struct {
+		NamedEnum   sampleRole        `json:"named_enum,omitempty"`
+		InlineEnum  inlineStatus      `json:"inline_enum,omitempty"`
+		When        *time.Time        `json:"when,omitempty"`
+		Raw         json.RawMessage   `json:"raw,omitempty"`
+		Tags        []string          `json:"tags,omitempty"`
+		AnyMap      map[string]any    `json:"any_map,omitempty"`
+		TypedMap    map[string]int    `json:"typed_map,omitempty"`
+		Nested      *nestedStruct     `json:"nested,omitempty"`
+	}
+
+	reg := NewRegistry(APIInfo{Title: "Nullable Test", Version: "1.0.0"})
+	reg.RenameType(nestedStruct{}, "NestedStruct")
+	reg.RenameType(nullableAllDTO{}, "NullableAllDTO")
+	reg.RegisterEnum(sampleRole(""), "SampleRole", "admin", "user")
+	reg.RegisterEnum(inlineStatus(""), "", "open", "closed")
+	for _, field := range []string{"named_enum", "inline_enum", "when", "raw", "tags", "any_map", "typed_map", "nested"} {
+		reg.RegisterFieldOverride(nullableAllDTO{}, field, FieldOverride{Nullable: true})
+	}
+	reg.RegisterSchema(nullableAllDTO{})
+
+	oaBytes, err := reg.EmitOpenAPIJSON()
+	if err != nil {
+		t.Fatalf("EmitOpenAPIJSON: %v", err)
+	}
+	var doc struct {
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]map[string]any `json:"properties"`
+			} `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(oaBytes, &doc); err != nil {
+		t.Fatalf("unmarshal OpenAPI: %v", err)
+	}
+	props := doc.Components.Schemas["NullableAllDTO"].Properties
+
+	checkTypePair := func(field, wantBase string) {
+		t.Helper()
+		rawType, ok := props[field]["type"].([]any)
+		if !ok || len(rawType) != 2 || rawType[0] != wantBase || rawType[1] != "null" {
+			t.Errorf("%s type = %#v, want [%q, \"null\"]", field, props[field]["type"], wantBase)
+		}
+	}
+	checkAnyOfRef := func(field, wantRef string) {
+		t.Helper()
+		anyOf, ok := props[field]["anyOf"].([]any)
+		if !ok || len(anyOf) != 2 {
+			t.Fatalf("%s anyOf = %#v, want 2-element [$ref, null]", field, props[field]["anyOf"])
+		}
+		first, _ := anyOf[0].(map[string]any)
+		second, _ := anyOf[1].(map[string]any)
+		if first["$ref"] != wantRef || second["type"] != "null" {
+			t.Errorf("%s anyOf = %#v, want [$ref=%q, type=null]", field, anyOf, wantRef)
+		}
+	}
+
+	checkAnyOfRef("named_enum", "#/components/schemas/SampleRole")
+	checkTypePair("inline_enum", "string")
+	checkTypePair("when", "string")
+	if props["when"]["format"] != "date-time" {
+		t.Errorf("when format = %#v, want date-time", props["when"]["format"])
+	}
+	checkTypePair("raw", "object")
+	checkTypePair("tags", "array")
+	checkTypePair("any_map", "object")
+	checkTypePair("typed_map", "object")
+	checkAnyOfRef("nested", "#/components/schemas/NestedStruct")
+
+	tsBytes, err := reg.EmitTypeScriptSDK("Nullable", "test")
+	if err != nil {
+		t.Fatalf("EmitTypeScriptSDK: %v", err)
+	}
+	tsStr := string(tsBytes)
+	for _, want := range []string{
+		"named_enum?: SampleRole | null;",
+		"inline_enum?: 'open' | 'closed' | null;",
+		"when?: string | null;",
+		"raw?: Record<string, unknown> | null;",
+		"tags?: string[] | null;",
+		"any_map?: Record<string, unknown> | null;",
+		"typed_map?: Record<string, number> | null;",
+		"nested?: NestedStruct | null;",
+	} {
+		if !strings.Contains(tsStr, want) {
+			t.Errorf("TypeScript output missing %q:\n%s", want, tsStr)
+		}
+	}
+}
+

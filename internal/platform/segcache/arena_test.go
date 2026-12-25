@@ -1177,6 +1177,130 @@ func TestSharedArenaLeaseReleaseReclaimsPartialWrite(t *testing.T) {
 	}
 }
 
+func TestSharedArenaLeaseZeroByteCommitResetsSeekOffset(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer store.Close()
+
+	lease1, err := AcquireSharedArena(store)
+	if err != nil {
+		t.Fatalf("AcquireSharedArena(1): %v", err)
+	}
+	arena := lease1.Arena()
+	seg1 := bytes.Repeat([]byte("A"), 8<<10)
+	if _, err := arena.File().Write(seg1); err != nil {
+		lease1.Release()
+		t.Fatalf("Write(seg1): %v", err)
+	}
+	k1 := SegmentKey{AssetID: 951, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: 0}
+	h1, cached, err := lease1.CommitAndOpen(ctx, k1, int64(len(seg1)), true)
+	if err != nil || !cached {
+		t.Fatalf("CommitAndOpen(1): cached=%v err=%v", cached, err)
+	}
+	defer h1.Close()
+
+	// Lease 2 advances the OS seek offset via Write then aborts with 0 bytesWritten.
+	lease2, err := AcquireSharedArena(store)
+	if err != nil {
+		t.Fatalf("AcquireSharedArena(2): %v", err)
+	}
+	if lease2.Arena() != arena {
+		lease2.Release()
+		t.Fatal("expected lease2 to reuse shared ArenaFile")
+	}
+	startOff := lease2.Offset()
+	if _, err := arena.File().Seek(startOff, io.SeekStart); err != nil {
+		lease2.Release()
+		t.Fatalf("Seek(startOff): %v", err)
+	}
+	if _, err := arena.File().Write(bytes.Repeat([]byte("X"), 4096)); err != nil {
+		lease2.Release()
+		t.Fatalf("Write(partial): %v", err)
+	}
+	k2 := SegmentKey{AssetID: 951, MediaRevision: 1, ProfileHash: "cmaf-remux", Track: "video", Index: 1}
+	if _, _, err := lease2.CommitAndOpen(ctx, k2, 0, true); err == nil {
+		t.Fatal("expected error for 0-byte CommitAndOpen")
+	}
+
+	// Lease 3 reuses the writer; its OS seek offset MUST be rewound to startOff!
+	lease3, err := AcquireSharedArena(store)
+	if err != nil {
+		t.Fatalf("AcquireSharedArena(3): %v", err)
+	}
+	defer lease3.Release()
+	if lease3.Arena() != arena || lease3.Offset() != startOff {
+		t.Fatalf("lease3 got arenaSame=%v off=%d, want true %d", lease3.Arena() == arena, lease3.Offset(), startOff)
+	}
+	curOff, err := arena.File().Seek(0, io.SeekCurrent)
+	if err != nil {
+		t.Fatalf("Seek(SeekCurrent): %v", err)
+	}
+	if curOff != startOff {
+		t.Fatalf("OS file seek offset after 0-byte CommitAndOpen = %d, want %d", curOff, startOff)
+	}
+}
+
+func TestPutArenaSegmentCompactReleasesTransientFDAndPreservesZeroCopy(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer store.Close()
+
+	const count = 8
+	payloads := make([][]byte, count)
+	for i := range count {
+		transient, err := NewArenaFile()
+		if err != nil {
+			t.Fatalf("NewArenaFile(%d): %v", i, err)
+		}
+		payload := bytes.Repeat([]byte{byte('A' + i)}, 40<<10) // 40 KiB
+		payloads[i] = payload
+		if _, err := transient.File().WriteAt(payload, 0); err != nil {
+			_ = transient.Release()
+			t.Fatalf("WriteAt(%d): %v", i, err)
+		}
+		key := SegmentKey{AssetID: 960, MediaRevision: 1, ProfileHash: "audio-aac-c2", Track: "audio-0", Index: i}
+		if err := PutArenaSegmentCompact(ctx, store, key, transient, 0, int64(len(payload))); err != nil {
+			_ = transient.Release()
+			t.Fatalf("PutArenaSegmentCompact(%d): %v", i, err)
+		}
+		// RingStore must NOT pin the transient ArenaFile FD!
+		if refs := transient.Refs(); refs != 1 {
+			_ = transient.Release()
+			t.Fatalf("transient(%d) Refs before caller Release = %d, want 1", i, refs)
+		}
+		if err := transient.Release(); err != nil {
+			t.Fatalf("transient(%d) Release: %v", i, err)
+		}
+		if refs := transient.Refs(); refs != 0 {
+			t.Fatalf("transient(%d) Refs after Release = %d, want 0", i, refs)
+		}
+	}
+
+	// All compacted segments must remain cached, Arena-backed, and byte-exact.
+	for i, want := range payloads {
+		key := SegmentKey{AssetID: 960, MediaRevision: 1, ProfileHash: "audio-aac-c2", Track: "audio-0", Index: i}
+		h, err := store.OpenSegment(ctx, key)
+		if err != nil {
+			t.Fatalf("OpenSegment(%d): %v", i, err)
+		}
+		if !h.IsArenaBacked() {
+			_ = h.Close()
+			t.Fatalf("compacted segment %d expected IsArenaBacked=true", i)
+		}
+		got, err := h.Bytes()
+		_ = h.Close()
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("compacted segment %d mismatch: err=%v len=%d", i, err, len(got))
+		}
+	}
+}
+
 func BenchmarkRingStorePutAndOpenManagedArena_2MiB(b *testing.B) {
 	ctx := context.Background()
 	const segSize = 2 << 20

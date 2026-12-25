@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cache"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
@@ -228,7 +229,7 @@ func (s *Service) getSubtitleSidecar(ctx context.Context, blobKey string, isExte
 			return data, nil
 		}
 	}
-	if isExternal && s.customBlobs != nil && !sameBlobStore(s.derivedBlobs, s.customBlobs) {
+	if isExternal && s.customBlobs != nil && !media.SameBlobStore(s.derivedBlobs, s.customBlobs) {
 		if data, err := blob.GetSidecar(ctx, s.customBlobs, blobKey, suffix); err == nil {
 			return data, nil
 		}

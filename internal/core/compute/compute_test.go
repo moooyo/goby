@@ -1662,8 +1662,8 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 		f0 := parseEmittedFragment(t, initSeg, emitted[0])
 		f1 := parseEmittedFragment(t, initSeg, emitted[1])
 		f2 := parseEmittedFragment(t, initSeg, emitted[2])
-		if f0.Sequence != 1 || f1.Sequence != 65 || f2.Sequence != 129 {
-			t.Fatalf("unexpected sequences: %d, %d, %d (want canonical 64-stride 1, 65, 129)", f0.Sequence, f1.Sequence, f2.Sequence)
+		if f0.Sequence != 1 || f1.Sequence != 1025 || f2.Sequence != 2049 {
+			t.Fatalf("unexpected sequences: %d, %d, %d (want canonical 1024-stride 1, 1025, 2049)", f0.Sequence, f1.Sequence, f2.Sequence)
 		}
 		if f1.BaseDecodeTime != f0.BaseDecodeTime+f0.DurationUnits || f2.BaseDecodeTime != f1.BaseDecodeTime+f1.DurationUnits {
 			t.Fatalf("non-monotonic real ffmpeg tfdt: f0=(%d+%d) f1=(%d+%d) f2=(%d)",

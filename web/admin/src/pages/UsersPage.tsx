@@ -66,6 +66,15 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   const [selectedUserIds, setSelectedUserIds] = useState<number[]>([]);
   const [batchDisableState, setBatchDisableState] = useState<BatchDisableState | null>(null);
   const batchStopRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      batchStopRef.current = true;
+    };
+  }, []);
 
   // Right-side 4-tab user detail drawer
   const [editingUser, setEditingUser] = useState<User | null>(null);
@@ -291,7 +300,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     let stopped = false;
 
     for (const target of targets) {
-      if (batchStopRef.current) {
+      if (batchStopRef.current || !mountedRef.current) {
         stopped = true;
         break;
       }
@@ -312,37 +321,43 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
         patchCachedUsers((prev) =>
           prev.map((u) => (u.id === target.id ? { ...u, disabled: true } : u)),
         );
-        setEditingUser((prev) => (prev?.id === target.id ? { ...prev, disabled: true } : prev));
-        setSelectedUserIds((prev) => prev.filter((id) => id !== target.id));
+        if (mountedRef.current) {
+          setEditingUser((prev) => (prev?.id === target.id ? { ...prev, disabled: true } : prev));
+          setSelectedUserIds((prev) => prev.filter((id) => id !== target.id));
+        }
       } catch {
         skipped += 1;
       }
 
       completed += 1;
-      setBatchDisableState({
-        total: targets.length,
-        completed,
-        succeeded,
-        skipped,
-        currentUsername: target.username,
-        running: !batchStopRef.current && completed < targets.length,
-        stopped: batchStopRef.current && completed < targets.length,
-      });
+      if (mountedRef.current) {
+        setBatchDisableState({
+          total: targets.length,
+          completed,
+          succeeded,
+          skipped,
+          currentUsername: target.username,
+          running: !batchStopRef.current && completed < targets.length,
+          stopped: batchStopRef.current && completed < targets.length,
+        });
+      }
     }
 
     if (batchStopRef.current && completed < targets.length) {
       stopped = true;
     }
 
-    setBatchDisableState({
-      total: targets.length,
-      completed,
-      succeeded,
-      skipped,
-      currentUsername: '',
-      running: false,
-      stopped,
-    });
+    if (mountedRef.current) {
+      setBatchDisableState({
+        total: targets.length,
+        completed,
+        succeeded,
+        skipped,
+        currentUsername: '',
+        running: false,
+        stopped,
+      });
+    }
 
     if (succeeded > 0) {
       queryCache.invalidate('users');

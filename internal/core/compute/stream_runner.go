@@ -94,7 +94,10 @@ func (s *Scheduler) recordLocalIntentLocked(sessionID int64, lane string, intent
 	return advanced
 }
 
-const maxInlineInitSegmentBytes = 64 * 1024
+const (
+	maxInlineInitSegmentBytes    = 64 * 1024
+	maxCompactTranscodeArenaSize = 512 * 1024
+)
 
 var errBatchComplete = errors.New("compute: short batch complete")
 
@@ -232,8 +235,21 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		key := req.CacheKey(segIdx)
 		if coalesced.arena != nil && coalesced.length > 0 {
 			putCtx := context.WithoutCancel(st.ctx)
-			if err := segcache.PutArenaSegment(putCtx, s.cache, key, coalesced.arena, coalesced.offset, coalesced.length); err != nil {
-				return err
+			batchCap := curBatch
+			if batchCap <= 0 {
+				batchCap = s.defaultBatchSize()
+			}
+			var perr error
+			if req.Mode == ModeAudioCMAF || batchCap <= 1 || coalesced.length <= maxCompactTranscodeArenaSize {
+				// Compact audio, single-segment seek bursts, and small segments into
+				// RingStore's rotating shared ArenaFile pool so transient per-batch
+				// memfd FDs are released promptly while keeping zero-copy sendfile(2).
+				perr = segcache.PutArenaSegmentCompact(putCtx, s.cache, key, coalesced.arena, coalesced.offset, coalesced.length)
+			} else {
+				perr = segcache.PutArenaSegment(putCtx, s.cache, key, coalesced.arena, coalesced.offset, coalesced.length)
+			}
+			if perr != nil {
+				return perr
 			}
 			s.notifyStream(st.streamKey)
 		} else if len(coalesced.buf) > 0 {
@@ -274,7 +290,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		if curBatch <= 0 {
 			curBatch = s.defaultBatchSize()
 		}
-		if segIdx+1 < startSeg+curBatch && s.fgWaiters.Load() > 0 {
+		if segIdx+1 < startSeg+curBatch && !s.usesDedicatedAudioPool(req.Mode) && s.fgWaiters.Load() > 0 {
 			shouldYield := st.jumpStart.Load() || st.startedAsPrefetch || (segIdx-startSeg+1) >= contendedSequentialBatchSegments
 			if shouldYield && s.yieldSpeculativeLookahead(st, segIdx) {
 				return errBatchComplete
@@ -390,7 +406,10 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 
 	retainedHandle := st.pinnedHandle
 	st.pinnedHandle = nil
-	var handlesToRelease []*gpupool.Handle
+	var (
+		handlesToRelease []*gpupool.Handle
+		waitersToWake    []*slotWaiter
+	)
 	audioSlotsToRelease := 0
 
 	// Detach stream and release capacity exactly once AFTER executor exit and
@@ -437,8 +456,8 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 				owner.pinnedHandle = retainedHandle
 				retainedHandle = nil
 			}
-		} else {
-			s.releaseSlotWithAffinityLocked(isBg, st.warmStreamKey)
+		} else if w := s.releaseSlotDeferredLocked(isBg, st.warmStreamKey); w != nil {
+			waitersToWake = append(waitersToWake, w)
 		}
 	}
 	if owner != nil {
@@ -446,17 +465,25 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 		if oc.handle != nil {
 			handlesToRelease = append(handlesToRelease, oc.handle)
 		}
+		if oc.waiter != nil {
+			waitersToWake = append(waitersToWake, oc.waiter)
+		}
 		if oc.audioSlot {
 			audioSlotsToRelease++
 		}
 	}
 	s.mu.Unlock()
 
+	// Return warm gpupool.Handles to idleList BEFORE waking queued EDF waiters
+	// so saturated workers hit the warm affinity fast path in gpupool.Checkout.
 	if retainedHandle != nil {
 		retainedHandle.Release()
 	}
 	for _, h := range handlesToRelease {
 		h.Release()
+	}
+	for _, w := range waitersToWake {
+		w.grantCh <- struct{}{}
 	}
 	for range audioSlotsToRelease {
 		s.releaseAudioSlot()
@@ -593,6 +620,14 @@ func (s *Scheduler) cancelObsoleteSessionPrefetchesLocked(sessionID int64, lane 
 }
 
 func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdentity) {
+	s.maybePrefetchNextBatchWithBuilder(req, sKey, nil)
+}
+
+func (s *Scheduler) maybePrefetchNextBatchWithBuilder(
+	req SegmentRequest,
+	sKey streamIdentity,
+	buildReq func(ctx context.Context) (SegmentRequest, error),
+) {
 	if req.SeekByTime || req.SessionID <= 0 || req.SegmentIndex < 0 {
 		return
 	}
@@ -764,7 +799,11 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		return
 	}
 
-	prefetchReq := cloneRequestForSegment(req, nextStart)
+	useAudioPool := s.usesDedicatedAudioPool(req.Mode)
+	var prefetchReq SegmentRequest
+	if buildReq == nil {
+		prefetchReq = cloneRequestForSegment(req, nextStart)
+	}
 	go func() {
 		resetMark := true
 		defer func() {
@@ -775,14 +814,22 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		if pfCtx.Err() != nil {
 			return
 		}
-		if !s.acquirePrefetchSlot() {
+		if useAudioPool {
+			if !s.tryAcquireAudioPrefetchSlot() {
+				return
+			}
+		} else if !s.acquirePrefetchSlot() {
 			return
 		}
 		slotReleased := false
 		releaseSlot := func() {
 			if !slotReleased {
 				slotReleased = true
-				s.releaseSlot(true)
+				if useAudioPool {
+					s.releaseAudioSlot()
+				} else {
+					s.releaseSlot(true)
+				}
 			}
 		}
 		defer releaseSlot()
@@ -791,6 +838,17 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		if segcache.Resident(s.cache, nextKey) {
 			resetMark = false
 			return
+		}
+		if buildReq != nil {
+			built, berr := buildReq(pfCtx)
+			if berr != nil {
+				return
+			}
+			normBuilt, nerr := built.normalized()
+			if nerr != nil {
+				return
+			}
+			prefetchReq = cloneRequestForSegment(normBuilt, nextStart)
 		}
 		pfCacheLimit := s.defaultBatchSize()
 		if pfCacheLimit > 1 {
@@ -812,7 +870,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 
 		s.mu.Lock()
 		hasPeer := s.findCoveringProducerLocked(sKey, nextStart, nil, nil) != nil
-		if s.closed || pfCtx.Err() != nil || s.hasForegroundWaitersLocked() || s.sessionBatches[k] != origBT ||
+		if s.closed || pfCtx.Err() != nil || (!useAudioPool && s.hasForegroundWaitersLocked()) || s.sessionBatches[k] != origBT ||
 			(req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) ||
 			hasPeer {
 			if hasPeer {
@@ -831,8 +889,12 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		st.startedAsPrefetch = true
 		st.isPrefetch = true
 		st.intentRev.Store(req.IntentRevision)
-		st.holdsSlot = true
-		st.holdsBgSlot = true
+		if useAudioPool {
+			st.holdsAudioSlot = true
+		} else {
+			st.holdsSlot = true
+			st.holdsBgSlot = true
+		}
 		slotReleased = true
 		origBT.cancels[pfID] = func() *activeStream {
 			pfCancel()
@@ -1076,7 +1138,7 @@ func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) slotCleanup {
 		}
 		if sess.holdsSlot {
 			sess.holdsSlot = false
-			s.releaseSlotLocked(false)
+			cleanup.waiter = s.releaseSlotDeferredLocked(false, "")
 		}
 		if sess.holdsAudioSlot {
 			sess.holdsAudioSlot = false

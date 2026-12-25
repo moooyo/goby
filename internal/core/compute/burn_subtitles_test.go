@@ -348,3 +348,73 @@ func TestBurnSubtitleCacheIncrementalMemoryByteAccounting(t *testing.T) {
 		t.Fatalf("tracked state after eviction = (%d bytes, %d entries), want (4500, 2)", gotBytes, gotEntries)
 	}
 }
+
+type countingSharedFonts struct {
+	mu           sync.Mutex
+	calls        int
+	expectedFile string
+	content      []byte
+}
+
+func (m *countingSharedFonts) Count() int { return 1 }
+
+func (m *countingSharedFonts) MatchedFontFilenames(_ []string, _ int64) []string {
+	return []string{m.expectedFile}
+}
+
+func (m *countingSharedFonts) MaterializeMatchedFonts(destDir string, _ []string, _ int64) (int, error) {
+	m.mu.Lock()
+	m.calls++
+	m.mu.Unlock()
+	if err := os.WriteFile(filepath.Join(destDir, m.expectedFile), m.content, 0o600); err != nil {
+		return 0, err
+	}
+	return 1, nil
+}
+
+func TestBurnSubtitleCacheWarmSharedFontsHitSkipsStaging(t *testing.T) {
+	ctx := context.Background()
+	store := blob.NewMemoryStore()
+	subKey, _, err := store.Put(ctx, bytes.NewReader([]byte("[Script Info]\nTitle: warm\n")))
+	if err != nil {
+		t.Fatalf("blob.Put: %v", err)
+	}
+	sidecar, _ := json.Marshal(subtitle.ASSFontAnalysis{ReferencedFonts: []string{"Noto Sans CJK"}})
+	if err := blob.PutSidecar(ctx, store, subKey, blob.SidecarASSFonts, sidecar); err != nil {
+		t.Fatalf("PutSidecar: %v", err)
+	}
+
+	shared := &countingSharedFonts{
+		expectedFile: "shared-cjk.ttc",
+		content:      bytes.Repeat([]byte("F"), 4096),
+	}
+	cache := NewBurnSubtitleCache(BurnSubtitleCacheConfig{
+		DerivedBlobs: store,
+		SharedFonts:  shared,
+		Dir:          t.TempDir(),
+	})
+
+	subPath, err := cache.MaterializeSubtitle(ctx, []BurnSubtitleInput{{Index: 1, Codec: "ass", BlobKey: subKey}}, 1)
+	if err != nil {
+		t.Fatalf("MaterializeSubtitle: %v", err)
+	}
+
+	// First call: cold miss -> materializes once.
+	dir1, err := cache.MaterializeFonts(ctx, 77, 1, nil, subPath)
+	if err != nil || dir1 == "" {
+		t.Fatalf("cold MaterializeFonts: dir=%q err=%v", dir1, err)
+	}
+	if shared.calls != 1 {
+		t.Fatalf("cold MaterializeMatchedFonts calls = %d, want 1", shared.calls)
+	}
+
+	// Second call (e.g. seek): warm hit -> MUST NOT invoke MaterializeMatchedFonts!
+	dir2, rel2, err := cache.AcquireFonts(ctx, 77, 1, nil, subPath)
+	if err != nil || dir2 != dir1 {
+		t.Fatalf("warm AcquireFonts: dir=%q err=%v, want %q", dir2, err, dir1)
+	}
+	rel2()
+	if shared.calls != 1 {
+		t.Fatalf("warm hit invoked MaterializeMatchedFonts again (calls=%d, want 1)", shared.calls)
+	}
+}

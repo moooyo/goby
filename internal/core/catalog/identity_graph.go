@@ -122,8 +122,14 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		return MergeResult{}, nil, ErrNotFound
 	}
 	target := found[targetItemID]
+	if target.deletedAt != nil {
+		return MergeResult{}, nil, ErrNotFound
+	}
 	for _, id := range dedupSources {
 		src := found[id]
+		if src.deletedAt != nil {
+			return MergeResult{}, nil, ErrNotFound
+		}
 		if src.libraryID != target.libraryID || src.kind != target.kind {
 			return MergeResult{}, nil, ErrInvalidMerge
 		}
@@ -243,41 +249,9 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 	}
 
 	sort.Slice(affectedUserIDs, func(i, j int) bool { return affectedUserIDs[i] < affectedUserIDs[j] })
-	for _, uid := range affectedUserIDs {
-		merged := mergeUserPlaystates(byUser[uid])
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO user_item_state (
-				user_id, item_id, watched, position_ms, play_count, favorite,
-				last_played_at, position_updated_at, watched_updated_at, favorite_updated_at, updated_at
-			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
-			ON CONFLICT (user_id, item_id) DO UPDATE SET
-				watched             = EXCLUDED.watched,
-				position_ms         = EXCLUDED.position_ms,
-				play_count          = EXCLUDED.play_count,
-				favorite            = EXCLUDED.favorite,
-				last_played_at      = EXCLUDED.last_played_at,
-				position_updated_at = COALESCE(
-					GREATEST(user_item_state.position_updated_at, EXCLUDED.position_updated_at),
-					EXCLUDED.position_updated_at,
-					user_item_state.position_updated_at
-				),
-				watched_updated_at  = COALESCE(
-					GREATEST(user_item_state.watched_updated_at, EXCLUDED.watched_updated_at),
-					EXCLUDED.watched_updated_at,
-					user_item_state.watched_updated_at
-				),
-				favorite_updated_at = COALESCE(
-					GREATEST(user_item_state.favorite_updated_at, EXCLUDED.favorite_updated_at),
-					EXCLUDED.favorite_updated_at,
-					user_item_state.favorite_updated_at
-				),
-				updated_at          = now()`,
-			uid, targetItemID, merged.watched, merged.positionMS, merged.playCount, merged.favorite,
-			merged.lastPlayedAt, merged.positionUpdatedAt, merged.watchedUpdatedAt, merged.favoriteUpdatedAt,
-		); err != nil {
-			return MergeResult{}, nil, fmt.Errorf("catalog: merge user_item_state user %d: %w", uid, err)
-		}
+	mergedPlaystateCount := len(affectedUserIDs)
+	if err := upsertMergedUserPlaystatesTx(ctx, tx, targetItemID, affectedUserIDs, byUser); err != nil {
+		return MergeResult{}, nil, err
 	}
 
 	// 4. Re-parent catalog_orderings before deleting sources so merging Series/Seasons
@@ -417,6 +391,11 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 	}
 	if ItemKind(target.kind).IsContainer() {
 		affectedContainers = append(affectedContainers, targetItemID)
+		descendantUsers, err := collectContainerAffectedUsersTx(ctx, tx, allIDs, affectedContainers)
+		if err != nil {
+			return MergeResult{}, nil, fmt.Errorf("catalog: collect container merge affected users: %w", err)
+		}
+		affectedUserIDs = mergeSortedUniqueIDs(affectedUserIDs, descendantUsers)
 	}
 
 	// 9. Delete merged source catalog_items (cascades obsolete orderings and old playstates).
@@ -455,7 +434,7 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		TargetItemID:     targetItemID,
 		MergedSourceIDs:  dedupSources,
 		MovedVersions:    len(toMove),
-		MergedPlaystates: len(affectedUserIDs),
+		MergedPlaystates: mergedPlaystateCount,
 		LibraryID:        target.libraryID,
 	}, affectedUserIDs, nil
 }
@@ -490,6 +469,7 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 		SELECT library_id, kind, title, original_title, release_year, premiere_date, parental_rating, community_rating
 		FROM catalog_items
 		WHERE id = $1
+		  AND deleted_at IS NULL
 		FOR UPDATE`, sourceItemID,
 	).Scan(&libraryID, &kind, &sourceTitle, &originalTitle, &releaseYear, &premiereDate, &parentalRating, &communityRating)
 	if err != nil {
@@ -689,6 +669,151 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 		LibraryID:        libraryID,
 		AffectedUserIDs:  affectedUserIDs,
 	}, nil
+}
+
+const mergeUserItemStateBatchSize = 1000
+
+const mergeUserItemStateBatchSQL = `
+	INSERT INTO user_item_state (
+		user_id, item_id, watched, position_ms, play_count, favorite,
+		last_played_at, position_updated_at, watched_updated_at, favorite_updated_at, updated_at
+	)
+	SELECT
+		u.user_id, $1::bigint, u.watched, u.position_ms, u.play_count, u.favorite,
+		u.last_played_at, u.position_updated_at, u.watched_updated_at, u.favorite_updated_at, now()
+	FROM unnest(
+		$2::bigint[], $3::boolean[], $4::bigint[], $5::integer[], $6::boolean[],
+		$7::timestamptz[], $8::timestamptz[], $9::timestamptz[], $10::timestamptz[]
+	) AS u(
+		user_id, watched, position_ms, play_count, favorite,
+		last_played_at, position_updated_at, watched_updated_at, favorite_updated_at
+	)
+	ORDER BY u.user_id ASC
+	ON CONFLICT (user_id, item_id) DO UPDATE SET
+		watched             = EXCLUDED.watched,
+		position_ms         = EXCLUDED.position_ms,
+		play_count          = EXCLUDED.play_count,
+		favorite            = EXCLUDED.favorite,
+		last_played_at      = EXCLUDED.last_played_at,
+		position_updated_at = COALESCE(
+			GREATEST(user_item_state.position_updated_at, EXCLUDED.position_updated_at),
+			EXCLUDED.position_updated_at,
+			user_item_state.position_updated_at
+		),
+		watched_updated_at  = COALESCE(
+			GREATEST(user_item_state.watched_updated_at, EXCLUDED.watched_updated_at),
+			EXCLUDED.watched_updated_at,
+			user_item_state.watched_updated_at
+		),
+		favorite_updated_at = COALESCE(
+			GREATEST(user_item_state.favorite_updated_at, EXCLUDED.favorite_updated_at),
+			EXCLUDED.favorite_updated_at,
+			user_item_state.favorite_updated_at
+		),
+		updated_at          = now()`
+
+func upsertMergedUserPlaystatesTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	targetItemID int64,
+	sortedUserIDs []int64,
+	byUser map[int64][]rawUserState,
+) error {
+	for start := 0; start < len(sortedUserIDs); start += mergeUserItemStateBatchSize {
+		chunk := sortedUserIDs[start:min(start+mergeUserItemStateBatchSize, len(sortedUserIDs))]
+		n := len(chunk)
+		userIDs := make([]int64, n)
+		watched := make([]bool, n)
+		posMS := make([]int64, n)
+		playCounts := make([]int32, n)
+		favorites := make([]bool, n)
+		lastPlayed := make([]*time.Time, n)
+		posUpdated := make([]*time.Time, n)
+		watchedUpdated := make([]*time.Time, n)
+		favUpdated := make([]*time.Time, n)
+		for i, uid := range chunk {
+			merged := mergeUserPlaystates(byUser[uid])
+			userIDs[i] = uid
+			watched[i] = merged.watched
+			posMS[i] = merged.positionMS
+			playCounts[i] = int32(merged.playCount)
+			favorites[i] = merged.favorite
+			lastPlayed[i] = merged.lastPlayedAt
+			posUpdated[i] = merged.positionUpdatedAt
+			watchedUpdated[i] = merged.watchedUpdatedAt
+			favUpdated[i] = merged.favoriteUpdatedAt
+		}
+		if _, err := tx.Exec(ctx, mergeUserItemStateBatchSQL,
+			targetItemID, userIDs, watched, posMS, playCounts, favorites,
+			lastPlayed, posUpdated, watchedUpdated, favUpdated,
+		); err != nil {
+			return fmt.Errorf("catalog: merge user_item_state batch (size=%d): %w", n, err)
+		}
+	}
+	return nil
+}
+
+const collectContainerAffectedUsersSQL = `
+	SELECT DISTINCT user_id
+	FROM (
+		SELECT ucs.user_id
+		FROM user_container_state ucs
+		WHERE ucs.container_id = ANY($1::bigint[])
+		UNION
+		SELECT uis.user_id
+		FROM catalog_orderings co
+		JOIN user_item_state uis ON uis.item_id = co.item_id
+		WHERE co.parent_id = ANY($2::bigint[]) OR co.series_id = ANY($2::bigint[])
+	) u
+	ORDER BY user_id ASC`
+
+func collectContainerAffectedUsersTx(ctx context.Context, tx pgx.Tx, mergedContainerIDs, affectedContainers []int64) ([]int64, error) {
+	allContainers := mergeSortedUniqueIDs(mergedContainerIDs, affectedContainers)
+	if len(allContainers) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.Query(ctx, collectContainerAffectedUsersSQL, allContainers, allContainers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var uid int64
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		if uid > 0 {
+			ids = append(ids, uid)
+		}
+	}
+	return ids, rows.Err()
+}
+
+func mergeSortedUniqueIDs(a, b []int64) []int64 {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(a)+len(b))
+	out := make([]int64, 0, len(a)+len(b))
+	for _, id := range a {
+		if id > 0 {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+	}
+	for _, id := range b {
+		if id > 0 {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }
 
 func collectAffectedContainersTx(ctx context.Context, tx pgx.Tx, itemIDs []int64) ([]int64, error) {

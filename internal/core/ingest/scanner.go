@@ -28,7 +28,6 @@ const (
 	prioritySeasonMetadataImport int16 = 75
 	priorityMetadataImport       int16 = 80
 	prioritySubtitleExtract      int16 = 120
-	priorityProbeMedia           int16 = 130
 )
 
 // ExistingAsset captures the persisted file metadata needed for O(1) skip
@@ -248,10 +247,28 @@ type ProbeMediaPayload struct {
 	MediaRevision int32  `json:"media_revision"`
 }
 
-// AssetLocalIngestPayload is the coalesced local-disk job payload enqueued for
-// jobs.KindAssetLocalIngest. It executes container probing, embedded + sidecar
+// AssetLocalIngestHints stores optional walk-discovered sidecar and embedded
+// subtitle hints persisted on media_assets.local_ingest_hints (JSONB, NULL for
+// pure media assets) and consumed by AssetLocalIngestSweeper.
+type AssetLocalIngestHints struct {
+	EmbeddedStreamIndices []int                   `json:"embedded_stream_indices,omitempty"`
+	SidecarSubtitles      []string                `json:"sidecar_subtitles,omitempty"`
+	SubtitleDigest        string                  `json:"subtitle_digest,omitempty"`
+	SidecarItems          []MetadataImportPayload `json:"sidecar_items,omitempty"`
+}
+
+// IsEmpty reports whether h carries no sidecar or embedded subtitle hints.
+func (h AssetLocalIngestHints) IsEmpty() bool {
+	return len(h.EmbeddedStreamIndices) == 0 &&
+		len(h.SidecarSubtitles) == 0 &&
+		h.SubtitleDigest == "" &&
+		len(h.SidecarItems) == 0
+}
+
+// AssetLocalIngestPayload is the coalesced local-disk ingest payload processed
+// by AssetLocalIngestSweeper. It executes container probing, embedded + sidecar
 // subtitle/font extraction, chapter/marker detection, and local sidecar NFO and
-// artwork import within a single job claim and disk wake-up window.
+// artwork import within a single disk wake-up window.
 type AssetLocalIngestPayload struct {
 	LibraryID             int64                   `json:"library_id"`
 	AssetID               int64                   `json:"asset_id"`
@@ -289,12 +306,8 @@ type ScannerConfig struct {
 	// Zero requires exact MtimeNS equality unless both entries supply matching ETags.
 	MtimeTolerance time.Duration
 	// SyncProbe forces inline Prober execution during Phase 1 scan instead of
-	// deferring container probing to Phase 2 background jobs + on-demand playback.
+	// deferring container probing to AssetLocalIngestSweeper + on-demand playback.
 	SyncProbe bool
-	// DeferProbeOnlyToSweeper skips inserting durable jobs rows for probe-only
-	// assets (no discovered sidecar files/subtitles), letting AssetLocalIngestSweeper
-	// claim them in keyset batches via media_assets.(local_ingest_revision < media_revision).
-	DeferProbeOnlyToSweeper bool
 	// DeferMetadataScrapeToSweeper skips inserting per-item KindMetadataScrape rows
 	// into the durable jobs table, instead flagging newly inserted catalog_items with
 	// metadata_scrape_pending = true for MetadataScrapeSweeper.

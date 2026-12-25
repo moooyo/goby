@@ -864,13 +864,16 @@ unsafe fn probe_video_frames(
     if dec.is_null() {
         return out;
     }
+    // Acquire thread budget permit before allocating dec_ctx so FFmpeg's decoder
+    // threads are joined (dec_ctx drops) before the permit is released.
+    let _thread_permit = crate::bif::shared_thread_budget().acquire_up_to(1);
     let Some(mut dec_ctx) = AvCodecCtx::alloc(dec) else {
         return out;
     };
     if ffi::avcodec_parameters_to_context(dec_ctx.as_mut_ptr(), par) < 0 {
         return out;
     }
-    (*dec_ctx.as_mut_ptr()).thread_count = 2;
+    (*dec_ctx.as_mut_ptr()).thread_count = (1 + _thread_permit.count()) as c_int;
     if ffi::avcodec_open2(dec_ctx.as_mut_ptr(), dec, ptr::null_mut()) < 0 {
         return out;
     }

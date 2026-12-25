@@ -3,12 +3,14 @@
 import { AdminApiError } from '../api/adminClient.ts';
 import { mbpsInputToBps } from './presets.ts';
 import type {
+  AdminClient,
   HealthResponse,
   JobSummary,
   LibraryKind,
   LibrarySummary,
   MediaDiagnosticsCategory,
   MediaDiagnosticsSummary,
+  ScanLibraryResponse,
   UpdatePolicyRequest,
   UserRole,
 } from '../api/adminClient.ts';
@@ -595,4 +597,59 @@ export function formatScanAllSummaryZh(
         ? `已请求扫描媒体库：${parts.join('，')}。`
         : '当前没有需要扫描的媒体库。',
   };
+}
+
+export interface EnqueueAllLibraryScansOptions {
+  readonly force?: boolean;
+  readonly onLibraryStart?: (library: LibrarySummary) => void;
+  readonly onLibraryFinish?: (library: LibrarySummary, completed: number, total: number) => void;
+}
+
+export interface EnqueueAllLibraryScansResult {
+  readonly enqueued: number;
+  readonly deduplicated: number;
+  readonly failed: number;
+  readonly results: Array<{
+    readonly library: LibrarySummary;
+    readonly response: ScanLibraryResponse;
+  }>;
+}
+
+/**
+ * Concurrently enqueues scans for all supplied libraries via `Promise.all`,
+ * aggregating enqueued/deduplicated/failed counts for OverviewPage and LibrariesPage.
+ */
+export async function enqueueAllLibraryScans(
+  client: Pick<AdminClient, 'enqueueLibraryScan'>,
+  libraries: readonly LibrarySummary[],
+  opts: EnqueueAllLibraryScansOptions = {},
+): Promise<EnqueueAllLibraryScansResult> {
+  const force = Boolean(opts.force);
+  let enqueued = 0;
+  let deduplicated = 0;
+  let failed = 0;
+  let completed = 0;
+  const results: Array<{ library: LibrarySummary; response: ScanLibraryResponse }> = [];
+
+  await Promise.all(
+    libraries.map(async (library) => {
+      opts.onLibraryStart?.(library);
+      try {
+        const response = await client.enqueueLibraryScan(library.id, { force });
+        results.push({ library, response });
+        if (response.enqueued) {
+          enqueued += 1;
+        } else {
+          deduplicated += 1;
+        }
+      } catch {
+        failed += 1;
+      } finally {
+        completed += 1;
+        opts.onLibraryFinish?.(library, completed, libraries.length);
+      }
+    }),
+  );
+
+  return { enqueued, deduplicated, failed, results };
 }

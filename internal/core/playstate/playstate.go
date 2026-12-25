@@ -212,6 +212,7 @@ const (
 type activeShard struct {
 	mu               sync.RWMutex
 	active           map[int64]ActiveStream
+	stopping         map[int64]int // playbackID -> in-flight StopPlayback fence count
 	userActive       map[int64]map[int64]struct{}
 	createOps        map[userOpKey]int64   // (userID, createOpID) -> playbackID
 	activeOwners     map[userItemKey]int64 // (userID, itemID) -> latest presenting playbackID
@@ -220,6 +221,24 @@ type activeShard struct {
 	lastCritical     map[userItemKey]int64
 	criticalRing     ringBuf[userItemKey]
 	terminalOps      map[userOpKey]int64 // (userID, terminalOpID) -> playbackID
+}
+
+func (sh *activeShard) markStoppingLocked(playbackID int64) {
+	if sh.stopping == nil {
+		sh.stopping = make(map[int64]int)
+	}
+	sh.stopping[playbackID]++
+}
+
+func (sh *activeShard) unmarkStoppingLocked(playbackID int64) {
+	if sh.stopping == nil {
+		return
+	}
+	if n := sh.stopping[playbackID]; n <= 1 {
+		delete(sh.stopping, playbackID)
+	} else {
+		sh.stopping[playbackID] = n - 1
+	}
 }
 
 func (sh *activeShard) setActiveOwnerLocked(key userItemKey, playbackID int64) {
@@ -731,6 +750,10 @@ func (s *Service) ConfirmPlaybackPresented(_ context.Context, req ConfirmPresent
 	sh := s.activeShardForUser(req.UserID)
 	sh.mu.Lock()
 
+	if sh.stopping[req.PlaybackID] > 0 {
+		sh.mu.Unlock()
+		return ConfirmPresentedResult{PlaybackID: req.PlaybackID, State: PlaybackStateTerminal, RejectReason: RejectPostTerminal}, ErrPlaybackTerminal
+	}
 	cur, exists := sh.active[req.PlaybackID]
 	if !exists {
 		sh.mu.Unlock()
@@ -798,6 +821,10 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 
 	sh := s.activeShardForUser(req.UserID)
 	sh.mu.Lock()
+	if sh.stopping[req.PlaybackID] > 0 {
+		sh.mu.Unlock()
+		return ProgressResult{PlaybackID: req.PlaybackID, RejectReason: RejectPostTerminal}
+	}
 	cur, exists := sh.active[req.PlaybackID]
 	if !exists {
 		sh.mu.Unlock()
@@ -827,6 +854,10 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 						UpdatedAt:      now.UTC().Unix(),
 					}
 					sh.mu.Lock()
+					if sh.stopping[req.PlaybackID] > 0 || s.IsPlaybackTerminal(req.PlaybackID) {
+						sh.mu.Unlock()
+						return ProgressResult{PlaybackID: req.PlaybackID, RejectReason: RejectPostTerminal}
+					}
 					if existing, ok := sh.active[req.PlaybackID]; ok {
 						cur = existing
 						exists = true
@@ -840,6 +871,10 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 						sh.mu.Unlock()
 						s.emitLiveSessionChanged()
 						sh.mu.Lock()
+						if sh.stopping[req.PlaybackID] > 0 || s.IsPlaybackTerminal(req.PlaybackID) {
+							sh.mu.Unlock()
+							return ProgressResult{PlaybackID: req.PlaybackID, RejectReason: RejectPostTerminal}
+						}
 						cur, exists = sh.active[req.PlaybackID]
 						if !exists {
 							sh.mu.Unlock()
@@ -908,10 +943,13 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 	sh.active[req.PlaybackID] = cur
 
 	var (
-		delta    ProgressDelta
-		enqueued bool
+		delta             ProgressDelta
+		enqueued          bool
+		overlayTransition bool
 	)
 	// Only a presented, non-superseded playback instance mutates resume progress.
+	// Apply to the in-memory overlay under sh.mu so a concurrent StopPlayback can
+	// never be overwritten by a preempted heartbeat after releasing sh.mu.
 	if cur.Presented && !superseded {
 		delta = ProgressDelta{
 			UserID:         req.UserID,
@@ -922,11 +960,13 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 			LastPlayedUnix: now.UTC().UnixMilli(),
 		}
 		enqueued = s.enqueueProgressDeltaLocked(sh, uiKey, delta)
+		if enqueued {
+			overlayTransition = s.overlay.applyProgress(delta.UserID, delta.ItemID, delta.PositionMS, delta.LastPlayedUnix)
+		}
 	}
 	sh.mu.Unlock()
 
 	if enqueued {
-		overlayTransition := s.overlay.applyProgress(delta.UserID, delta.ItemID, delta.PositionMS, delta.LastPlayedUnix)
 		delta.Transition = newlyPresented || overlayTransition
 		s.emitProgressHooks(delta)
 	}
@@ -1001,6 +1041,14 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 	}
 	uiKey := userItemKey{userID: req.UserID, itemID: req.ItemID}
 	activeOwner := sh.activeOwners[uiKey]
+	fenced := false
+	if hadTracked {
+		// Fence delayed ReportPlaybackProgress heartbeats BEFORE releasing sh.mu
+		// for the PG round-trip so concurrent heartbeats cannot mutate pendingProgress
+		// or the live overlay while StopPlayback is committing.
+		sh.markStoppingLocked(req.PlaybackID)
+		fenced = true
+	}
 	sh.mu.Unlock()
 
 	if !hadTracked && s.hasTrackedPlaybackForOtherUser(req.PlaybackID, req.UserID) {
@@ -1036,12 +1084,25 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 						Presented:  true,
 					}
 					activeOwner = req.PlaybackID
+					sh.mu.Lock()
+					sh.markStoppingLocked(req.PlaybackID)
+					fenced = true
+					sh.mu.Unlock()
 				}
 			}
 		}
 		if !hadTracked {
 			return StopPlaybackResult{}, ErrPlaybackNotFound
 		}
+	}
+
+	rollbackStopFence := func() {
+		if !fenced {
+			return
+		}
+		sh.mu.Lock()
+		sh.unmarkStoppingLocked(req.PlaybackID)
+		sh.mu.Unlock()
 	}
 
 	// Authoritative server duration from admitted stream wins over client duration.
@@ -1070,33 +1131,15 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 	if ss, ok := s.store.(StopStore); ok {
 		st, deduplicated, err = ss.CommitPlaybackStop(ctx, req, effectivePresented, completed)
 		if err != nil {
+			rollbackStopFence()
 			return StopPlaybackResult{}, err
 		}
 	} else {
 		st, err = s.commitStopFallback(ctx, req, effectivePresented, completed)
 		if err != nil {
+			rollbackStopFence()
 			return StopPlaybackResult{}, err
 		}
-	}
-
-	// Remove active stream and purge any queued progress delta for this playback under one user shard lock.
-	sh.mu.Lock()
-	_, removedActive := s.deleteActiveLocked(sh, req.PlaybackID)
-	if sh.activeOwners[uiKey] == req.PlaybackID {
-		delete(sh.activeOwners, uiKey)
-	}
-	if cur, ok := sh.pendingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || effectivePresented) {
-		delete(sh.pendingProgress, uiKey)
-	}
-	if cur, ok := sh.flushingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || effectivePresented) {
-		delete(sh.flushingProgress, uiKey)
-	}
-	if effectivePresented {
-		sh.recordCriticalLocked(uiKey, now.UTC().UnixMilli())
-	}
-	sh.mu.Unlock()
-	if removedActive {
-		s.emitLiveSessionChanged()
 	}
 
 	receipt := TerminalReceipt{
@@ -1117,10 +1160,46 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 		ResultState:        st,
 		CommittedAtUnixMS:  now.UTC().UnixMilli(),
 	}
-	s.recordTerminalReceipt(receipt)
+	// Record terminal receipt while sh.stopping still fences this PlaybackID so
+	// IsPlaybackTerminal becomes true with zero gap before the fence clears.
+	if deduplicated {
+		if existingRec, ok, _ := s.GetTerminalReceipt(ctx, req.PlaybackID); ok {
+			receipt = existingRec
+		} else {
+			s.recordTerminalReceipt(receipt)
+		}
+	} else {
+		s.recordTerminalReceipt(receipt)
+	}
 
+	// Remove active stream, purge queued progress deltas, clear the stop fence,
+	// and apply final overlay state atomically under one user shard lock.
+	sh.mu.Lock()
+	if fenced {
+		sh.unmarkStoppingLocked(req.PlaybackID)
+	}
+	_, removedActive := s.deleteActiveLocked(sh, req.PlaybackID)
+	if sh.activeOwners[uiKey] == req.PlaybackID {
+		delete(sh.activeOwners, uiKey)
+	}
+	if cur, ok := sh.pendingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || effectivePresented) {
+		delete(sh.pendingProgress, uiKey)
+	}
+	if cur, ok := sh.flushingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || effectivePresented) {
+		delete(sh.flushingProgress, uiKey)
+	}
+	if effectivePresented {
+		sh.recordCriticalLocked(uiKey, now.UTC().UnixMilli())
+	}
 	if effectivePresented && !deduplicated {
 		s.overlay.applyState(st.UserID, st.ItemID, overlayStateFromItemState(st))
+	}
+	sh.mu.Unlock()
+	if removedActive {
+		s.emitLiveSessionChanged()
+	}
+
+	if effectivePresented && !deduplicated {
 		s.emitLocalHooks(st)
 	}
 
@@ -1332,17 +1411,16 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 		st = cur
 	}
 
+	uiKey := userItemKey{userID: userID, itemID: itemID}
+	sh := s.activeShardForUser(userID)
+	sh.mu.Lock()
 	if watched {
-		uiKey := userItemKey{userID: userID, itemID: itemID}
-		sh := s.activeShardForUser(userID)
-		sh.mu.Lock()
 		delete(sh.pendingProgress, uiKey)
 		delete(sh.flushingProgress, uiKey)
 		sh.recordCriticalLocked(uiKey, now.UTC().UnixMilli())
-		sh.mu.Unlock()
 	}
-
 	s.overlay.applyState(st.UserID, st.ItemID, overlayStateFromItemState(st))
+	sh.mu.Unlock()
 	s.emitLocalHooks(st)
 	return st, nil
 }
@@ -1554,6 +1632,10 @@ func (s *Service) requeueProgress(deltas []ProgressDelta) {
 		k := userItemKey{userID: d.UserID, itemID: d.ItemID}
 		sh := s.activeShardForUser(d.UserID)
 		sh.mu.Lock()
+		if d.PlaybackID > 0 && sh.stopping[d.PlaybackID] > 0 {
+			sh.mu.Unlock()
+			continue
+		}
 		if ts, ok := sh.lastCritical[k]; ok && d.LastPlayedUnix <= ts {
 			sh.mu.Unlock()
 			continue

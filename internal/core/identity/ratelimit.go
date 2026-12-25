@@ -139,7 +139,7 @@ func NewLoginRateLimiter(cfg LoginRateLimiterConfig) *LoginRateLimiter {
 		ipFailureWindow:    cfg.IPFailureWindow,
 		inFlightTTL:        cfg.InFlightTTL,
 		maxEntriesPerShard: cfg.MaxEntriesPerShard,
-		trustedProxies:     parseTrustedProxyPrefixes(cfg.TrustedProxies),
+		trustedProxies:     ParseTrustedProxyPrefixes(cfg.TrustedProxies),
 		now:                nowFn,
 	}
 	for i := range l.shards {
@@ -427,8 +427,12 @@ func (l *LoginRateLimiter) AuthenticateWithRateLimit(
 	}
 	rawToken, principal, err = svc.Authenticate(ctx, username, password, clientName, deviceID, protocol, ttl)
 	if err != nil {
-		if l != nil && (errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrDisabled)) {
-			l.RecordFailure(clientIP, username)
+		if l != nil {
+			if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrDisabled) {
+				l.RecordFailure(clientIP, username)
+			} else {
+				l.EndAttempt(clientIP, username)
+			}
 		}
 		return "", Principal{}, 0, err
 	}
@@ -490,26 +494,7 @@ func ClientIP(r *http.Request) string {
 // trustedProxies. Returns nil when trustedProxies is empty so callers fall back
 // to raw r.RemoteAddr.
 func NewTrustedProxyIPResolver(trustedProxies []string) func(*http.Request) string {
-	if len(trustedProxies) == 0 {
-		return nil
-	}
-	prefixes := make([]netip.Prefix, 0, len(trustedProxies))
-	for _, raw := range trustedProxies {
-		entry := strings.TrimSpace(raw)
-		if entry == "" {
-			continue
-		}
-		if strings.Contains(entry, "/") {
-			if p, err := netip.ParsePrefix(entry); err == nil {
-				prefixes = append(prefixes, p.Masked())
-			}
-			continue
-		}
-		if addr, err := netip.ParseAddr(entry); err == nil {
-			addr = addr.Unmap()
-			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
-		}
-	}
+	prefixes := ParseTrustedProxyPrefixes(trustedProxies)
 	if len(prefixes) == 0 {
 		return nil
 	}
@@ -532,9 +517,10 @@ func (l *LoginRateLimiter) ClientIP(r *http.Request) string {
 	return ClientIPWithTrustedProxies(r, l.trustedProxies)
 }
 
-// ClientIPWithTrustedProxies extracts the client IP by walking X-Forwarded-For
-// right-to-left past trusted proxy hops (or falling back to X-Real-IP) only if
-// r.RemoteAddr is inside trusted.
+// ClientIPWithTrustedProxies extracts the client IP by walking all
+// X-Forwarded-For header values right-to-left past trusted proxy hops (or
+// falling back to the rightmost valid X-Real-IP) only if r.RemoteAddr is inside
+// trusted.
 func ClientIPWithTrustedProxies(r *http.Request, trusted []netip.Prefix) string {
 	if r == nil {
 		return ""
@@ -544,26 +530,35 @@ func ClientIPWithTrustedProxies(r *http.Request, trusted []netip.Prefix) string 
 		return direct
 	}
 	directAddr, err := netip.ParseAddr(direct)
-	if err != nil || !isTrustedProxyAddr(directAddr, trusted) {
+	if err != nil || !IsTrustedProxyAddr(directAddr, trusted) {
 		return direct
 	}
 
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		for i := len(parts) - 1; i >= 0; i-- {
-			cand := normalizeClientIP(parts[i])
+	xffVals := r.Header.Values("X-Forwarded-For")
+	for i := len(xffVals) - 1; i >= 0; i-- {
+		parts := strings.Split(xffVals[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			cand := normalizeClientIP(parts[j])
 			addr, parseErr := netip.ParseAddr(cand)
 			if parseErr != nil {
 				continue
 			}
-			if !isTrustedProxyAddr(addr, trusted) {
-				return addr.Unmap().String()
+			if !IsTrustedProxyAddr(addr, trusted) {
+				return addr.Unmap().WithZone("").String()
 			}
 		}
 	}
-	if xri := normalizeClientIP(r.Header.Get("X-Real-IP")); xri != "" {
-		if addr, parseErr := netip.ParseAddr(xri); parseErr == nil {
-			return addr.Unmap().String()
+	xriVals := r.Header.Values("X-Real-IP")
+	for i := len(xriVals) - 1; i >= 0; i-- {
+		parts := strings.Split(xriVals[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			xri := normalizeClientIP(parts[j])
+			if xri == "" {
+				continue
+			}
+			if addr, parseErr := netip.ParseAddr(xri); parseErr == nil {
+				return addr.Unmap().WithZone("").String()
+			}
 		}
 	}
 	return direct
@@ -591,13 +586,19 @@ func ParseTrustedProxies(raw string) ([]string, error) {
 	return out, nil
 }
 
-func parseTrustedProxyPrefixes(entries []string) []netip.Prefix {
+// ParseTrustedProxyPrefixes parses IP addresses and CIDR prefixes into canonical
+// netip.Prefix entries, skipping blank or malformed entries.
+func ParseTrustedProxyPrefixes(entries []string) []netip.Prefix {
 	if len(entries) == 0 {
 		return nil
 	}
 	out := make([]netip.Prefix, 0, len(entries))
 	for _, raw := range entries {
-		if p, err := parseSingleProxyPrefix(strings.TrimSpace(raw)); err == nil {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if p, err := parseSingleProxyPrefix(entry); err == nil {
 			out = append(out, p)
 		}
 	}
@@ -616,12 +617,13 @@ func parseSingleProxyPrefix(raw string) (netip.Prefix, error) {
 	if err != nil {
 		return netip.Prefix{}, err
 	}
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
-func isTrustedProxyAddr(addr netip.Addr, trusted []netip.Prefix) bool {
-	addr = addr.Unmap()
+// IsTrustedProxyAddr reports whether addr falls within any prefix in trusted.
+func IsTrustedProxyAddr(addr netip.Addr, trusted []netip.Prefix) bool {
+	addr = addr.Unmap().WithZone("")
 	for _, p := range trusted {
 		if p.Contains(addr) {
 			return true

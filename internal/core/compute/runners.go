@@ -647,9 +647,14 @@ func openRunnerInput(
 	return nil, nil, nil
 }
 
+// ErrStaleSeekEpoch indicates an out-of-order OpSeek whose epoch is no longer
+// strictly greater than the stream's active seek epoch.
+var ErrStaleSeekEpoch = errors.New("compute: stale seek epoch")
+
 type helperLiveSeekController struct {
 	handle *gpupool.Handle
 
+	sendMu      sync.Mutex // serializes epoch monotonicity checks + OpSeek socket sends
 	mu          sync.Mutex
 	closed      bool
 	activeEpoch uint32
@@ -670,12 +675,21 @@ func newHelperLiveSeekController(handle *gpupool.Handle, initialArena *segcache.
 }
 
 func (c *helperLiveSeekController) SendSeek(spec helperwire.SeekSpec) error {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+
+	epoch := uint32(spec.SeekEpoch)
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return gpupool.ErrHelperUnavailable
 	}
-	epoch := uint32(spec.SeekEpoch)
+	if epoch <= c.activeEpoch {
+		c.mu.Unlock()
+		return ErrStaleSeekEpoch
+	}
+	c.mu.Unlock()
+
 	var (
 		newArena    *segcache.ArenaFile
 		arenaOSFile *os.File
@@ -683,6 +697,15 @@ func (c *helperLiveSeekController) SendSeek(spec helperwire.SeekSpec) error {
 	if a, err := segcache.NewArenaFile(); err == nil {
 		newArena = a
 		arenaOSFile = a.File()
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		if newArena != nil {
+			_ = newArena.Release()
+		}
+		return gpupool.ErrHelperUnavailable
 	}
 	prevEpoch := c.activeEpoch
 	prevMax := c.maxSegs

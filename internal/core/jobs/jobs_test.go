@@ -830,6 +830,86 @@ func TestPGQueueSQLUsesServerSideNowAndQueuedDedup(t *testing.T) {
 			t.Errorf("%s SQL must not deduplicate running jobs", name)
 		}
 	}
+
+	// F-P1-8: ClaimNext must not claim a queued follow-up while the same (kind, resource_key) is running.
+	if !strings.Contains(pgClaimNextSQL, "AND NOT EXISTS (") ||
+		!strings.Contains(pgClaimNextSQL, "r.state = 'running'") ||
+		!strings.Contains(pgClaimNextSQL, "r.kind = jobs.kind") ||
+		!strings.Contains(pgClaimNextSQL, "r.resource_key = jobs.resource_key") {
+		t.Errorf("pgClaimNextSQL missing running (kind, resource_key) exclusion:\n%s", pgClaimNextSQL)
+	}
+	// F-P1-9: ResetRunningJobs must transition exhausted poison jobs to failed instead of requeueing forever.
+	if !strings.Contains(pgResetRunningJobsSQL, "WHEN r.attempts >= r.max_attempts THEN 'failed'") {
+		t.Errorf("pgResetRunningJobsSQL missing max_attempts terminal failure guard:\n%s", pgResetRunningJobsSQL)
+	}
+}
+
+func TestPGQueueClaimExcludesRunningSameKeyAndResetFailsExhausted(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+	q := NewPGQueue(pool)
+
+	// F-P1-8: While job 1 for (KindLibraryScan, lib:99) is running, follow-up job 2 must NOT be claimed concurrently.
+	id1, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:99", MaxAttempts: 3})
+	if err != nil || !ok {
+		t.Fatalf("Enqueue 1: ok=%v err=%v", ok, err)
+	}
+	j1, err := q.ClaimNext(ctx, "w1", []string{KindLibraryScan}, time.Minute)
+	if err != nil || j1 == nil || j1.ID != id1 {
+		t.Fatalf("ClaimNext 1: j=%+v err=%v", j1, err)
+	}
+	id2, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:99", MaxAttempts: 3})
+	if err != nil || !ok || id2 == id1 {
+		t.Fatalf("Enqueue follow-up 2: id=%d ok=%v err=%v", id2, ok, err)
+	}
+	// Second worker must NOT claim id2 while id1 is running.
+	concurrent, err := q.ClaimNext(ctx, "w2", []string{KindLibraryScan}, time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimNext concurrent: %v", err)
+	}
+	if concurrent != nil {
+		t.Fatalf("worker 2 concurrently claimed follow-up job %+v while %d was running", concurrent, id1)
+	}
+	// A different resource_key is still claimable concurrently.
+	idOther, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:100", MaxAttempts: 3})
+	if err != nil || !ok {
+		t.Fatalf("Enqueue other: ok=%v err=%v", ok, err)
+	}
+	jOther, err := q.ClaimNext(ctx, "w2", []string{KindLibraryScan}, time.Minute)
+	if err != nil || jOther == nil || jOther.ID != idOther {
+		t.Fatalf("ClaimNext other resource: j=%+v err=%v", jOther, err)
+	}
+	_ = q.Complete(ctx, idOther, "w2")
+	// Once id1 completes, id2 becomes immediately claimable.
+	if err := q.Complete(ctx, id1, "w1"); err != nil {
+		t.Fatalf("Complete id1: %v", err)
+	}
+	j2, err := q.ClaimNext(ctx, "w2", []string{KindLibraryScan}, time.Minute)
+	if err != nil || j2 == nil || j2.ID != id2 {
+		t.Fatalf("ClaimNext after complete: j=%+v err=%v", j2, err)
+	}
+	_ = q.Complete(ctx, id2, "w2")
+
+	// F-P1-9: Poison job that crashed at attempts == max_attempts must transition to failed on ResetRunningJobs.
+	poisonID, ok, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindProbeMedia, ResourceKey: "asset:poison", MaxAttempts: 1})
+	if err != nil || !ok {
+		t.Fatalf("Enqueue poison: ok=%v err=%v", ok, err)
+	}
+	jPoison, err := q.ClaimNext(ctx, "crashed-w0", []string{KindProbeMedia}, time.Minute)
+	if err != nil || jPoison == nil || jPoison.ID != poisonID || jPoison.Attempts != 1 {
+		t.Fatalf("ClaimNext poison: j=%+v err=%v", jPoison, err)
+	}
+	resetCount, err := q.ResetRunningJobs(ctx)
+	if err != nil || resetCount != 1 {
+		t.Fatalf("ResetRunningJobs = (%d, %v), want (1, nil)", resetCount, err)
+	}
+	var poisonState JobState
+	if err := pool.QueryRow(ctx, `SELECT state FROM jobs WHERE id = $1`, poisonID).Scan(&poisonState); err != nil {
+		t.Fatalf("read poison job state: %v", err)
+	}
+	if poisonState != StateFailed {
+		t.Fatalf("poison job state after ResetRunningJobs = %q, want %q", poisonState, StateFailed)
+	}
 }
 
 func TestPGQueueCountByState(t *testing.T) {

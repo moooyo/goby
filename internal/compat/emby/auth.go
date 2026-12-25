@@ -6,8 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -56,199 +54,22 @@ const (
 	userAccessCacheShardCapacity = 256 // 16 * 256 = 4096 total cached entries
 )
 
-type cachedUserAccess struct {
-	policyVersion int32
-	authGen       int64
-	access        catalog.UserAccess
-}
-
-type userAccessNode struct {
-	key        int64
-	val        cachedUserAccess
-	visited    atomic.Bool
-	prev, next *userAccessNode
-}
-
-type userAccessShard struct {
-	mu      sync.RWMutex
-	entries map[int64]*userAccessNode
-	head    *userAccessNode // newest insertions
-	tail    *userAccessNode // oldest insertions
-	hand    *userAccessNode // SIEVE eviction hand (walks tail -> head)
-}
-
-func (sh *userAccessShard) pushHeadLocked(node *userAccessNode) {
-	node.prev = nil
-	node.next = sh.head
-	if sh.head != nil {
-		sh.head.prev = node
-	} else {
-		sh.tail = node
-	}
-	sh.head = node
-}
-
-func (sh *userAccessShard) removeLocked(node *userAccessNode) {
-	if node.prev != nil {
-		node.prev.next = node.next
-	} else {
-		sh.head = node.next
-	}
-	if node.next != nil {
-		node.next.prev = node.prev
-	} else {
-		sh.tail = node.prev
-	}
-	node.prev = nil
-	node.next = nil
-}
-
-func (sh *userAccessShard) evictOneLocked() {
-	if sh.tail == nil {
-		return
-	}
-	o := sh.hand
-	if o == nil {
-		o = sh.tail
-	}
-	for o.visited.Load() {
-		o.visited.Store(false)
-		o = o.prev
-		if o == nil {
-			o = sh.tail
-		}
-	}
-	sh.hand = o.prev
-	delete(sh.entries, o.key)
-	sh.removeLocked(o)
-}
-
-// userAccessCache is a bounded, sharded SIEVE cache mapping user IDs to their
-// epoch-tagged catalog.UserAccess snapshots. Steady-state hits require only a
-// shared shard RLock and zero map allocations (no global write lock and no
-// full-table clear() thundering herds).
-type userAccessCache struct {
-	shards [userAccessCacheShards]userAccessShard
-}
-
-func (c *userAccessCache) init() {
-	for i := range c.shards {
-		c.shards[i].entries = make(map[int64]*userAccessNode, 16)
-	}
-}
-
-func (c *userAccessCache) shardFor(userID int64) *userAccessShard {
-	h := uint64(userID) * 0x9e3779b97f4a7c15
-	return &c.shards[h>>60]
-}
-
-func (c *userAccessCache) get(userID int64) (cachedUserAccess, bool) {
-	if c == nil || userID <= 0 {
-		return cachedUserAccess{}, false
-	}
-	sh := c.shardFor(userID)
-	sh.mu.RLock()
-	node, ok := sh.entries[userID]
-	if !ok {
-		sh.mu.RUnlock()
-		return cachedUserAccess{}, false
-	}
-	val := node.val
-	if !node.visited.Load() {
-		node.visited.Store(true)
-	}
-	sh.mu.RUnlock()
-	return val, true
-}
-
-func (c *userAccessCache) remember(u identity.User) catalog.UserAccess {
-	if c == nil || u.ID <= 0 || u.Disabled {
-		return u.CatalogAccess()
-	}
-	sh := c.shardFor(u.ID)
-	// Fast path: check (ID, PolicyVersion, AuthGen) under shared shard RLock
-	// BEFORE calling u.CatalogAccess() so steady-state auth takes zero map
-	// allocations and zero write locks.
-	sh.mu.RLock()
-	if node, ok := sh.entries[u.ID]; ok && node.val.policyVersion == u.PolicyVersion && node.val.authGen == u.AuthGen {
-		access := node.val.access
-		if !node.visited.Load() {
-			node.visited.Store(true)
-		}
-		sh.mu.RUnlock()
-		return access
-	}
-	sh.mu.RUnlock()
-
-	entry := cachedUserAccess{
-		policyVersion: u.PolicyVersion,
-		authGen:       u.AuthGen,
-		access:        u.CatalogAccess(),
-	}
-	sh.mu.Lock()
-	if sh.entries == nil {
-		sh.entries = make(map[int64]*userAccessNode, 16)
-	}
-	if node, ok := sh.entries[u.ID]; ok {
-		if node.val.policyVersion == entry.policyVersion && node.val.authGen == entry.authGen {
-			access := node.val.access
-			node.visited.Store(true)
-			sh.mu.Unlock()
-			return access
-		}
-		node.val = entry
-		node.visited.Store(true)
-		sh.mu.Unlock()
-		return entry.access
-	}
-	if len(sh.entries) >= userAccessCacheShardCapacity {
-		sh.evictOneLocked()
-	}
-	node := &userAccessNode{key: u.ID, val: entry}
-	sh.pushHeadLocked(node)
-	sh.entries[u.ID] = node
-	sh.mu.Unlock()
-	return entry.access
-}
-
-func (c *userAccessCache) delete(userID int64) {
-	if c == nil || userID <= 0 {
-		return
-	}
-	sh := c.shardFor(userID)
-	sh.mu.Lock()
-	if node, ok := sh.entries[userID]; ok {
-		if sh.hand == node {
-			sh.hand = node.prev
-		}
-		delete(sh.entries, userID)
-		sh.removeLocked(node)
-	}
-	sh.mu.Unlock()
+func newUserAccessCache() *identity.UserAccessCache {
+	return identity.NewUserAccessCache(userAccessCacheShards, userAccessCacheShards*userAccessCacheShardCapacity)
 }
 
 func (a *Adapter) rememberUserAccess(u identity.User) catalog.UserAccess {
 	if a == nil {
 		return u.CatalogAccess()
 	}
-	return a.accessCache.remember(u)
+	return a.accessCache.Remember(u)
 }
 
 func (a *Adapter) lookupUserAccess(userID int64, policyVersion int32, authGen int64, allowZeroPolicy bool) (catalog.UserAccess, bool) {
-	if a == nil || userID <= 0 {
+	if a == nil {
 		return catalog.UserAccess{}, false
 	}
-	entry, ok := a.accessCache.get(userID)
-	if !ok {
-		return catalog.UserAccess{}, false
-	}
-	if authGen > 0 && entry.authGen > 0 && authGen != entry.authGen {
-		return catalog.UserAccess{}, false
-	}
-	if (!allowZeroPolicy || policyVersion > 0) && policyVersion != entry.policyVersion {
-		return catalog.UserAccess{}, false
-	}
-	return entry.access, true
+	return a.accessCache.Lookup(userID, policyVersion, authGen, allowZeroPolicy)
 }
 
 func (a *Adapter) resolveEmbyToken(w http.ResponseWriter, r *http.Request, tok string) (identity.Principal, catalog.UserAccess, bool) {

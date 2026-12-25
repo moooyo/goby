@@ -392,7 +392,7 @@ func (a *Adapter) serveDirectStream(w http.ResponseWriter, r *http.Request, isAu
 		}
 		var playSessionID int64
 		if rawPSID := strings.TrimSpace(queryParam(q, "PlaySessionId")); rawPSID != "" {
-			if parsed, parseErr := ParseFlexibleID(rawPSID); parseErr == nil && parsed > 0 {
+			if parsed, _, ok := parseOrDerivePlaySessionID(rawPSID, principal.User.ID, principal.SessionID); ok && parsed > 0 {
 				playSessionID = parsed
 			}
 		}
@@ -400,11 +400,11 @@ func (a *Adapter) serveDirectStream(w http.ResponseWriter, r *http.Request, isAu
 		hasSlot := false
 		for _, st := range a.playstate.ActiveStreamsForUser(principal.User.ID, now) {
 			if principal.SessionID > 0 {
-				if st.SessionID == principal.SessionID {
+				if st.SessionID == principal.SessionID && st.ItemID == itemID {
 					hasSlot = true
 					break
 				}
-			} else if playSessionID > 0 && st.PlaybackID == playSessionID {
+			} else if playSessionID > 0 && st.PlaybackID == playSessionID && st.ItemID == itemID {
 				hasSlot = true
 				break
 			}
@@ -470,24 +470,37 @@ func (a *Adapter) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	targetSessionID := principal.SessionID
-	if rawPlaySessionID := strings.TrimSpace(rawQueryParamCI(r.URL.RawQuery, "PlaySessionId")); rawPlaySessionID != "" {
-		if parsedID, err := ParseFlexibleID(rawPlaySessionID); err == nil && parsedID > 0 {
-			allowed := principal.User.IsAdmin() || parsedID == principal.SessionID
-			if !allowed && a.playstate != nil {
-				if stream, ok := a.playstate.GetPlaybackInstance(parsedID, a.now().UTC()); ok && stream.UserID == principal.User.ID {
-					allowed = true
+	rawPlaySessionID := strings.TrimSpace(rawQueryParamCI(r.URL.RawQuery, "PlaySessionId"))
+	if rawPlaySessionID == "" {
+		if a.playstate != nil {
+			now := a.now().UTC()
+			for _, st := range a.playstate.ActiveStreamsForUser(principal.User.ID, now) {
+				if st.PlaybackID > 0 && (principal.SessionID <= 0 || st.SessionID == principal.SessionID) {
+					a.playbackFacade.ReleasePlaybackSession(st.PlaybackID)
 				}
 			}
-			if !allowed {
-				writeEmbyError(w, http.StatusForbidden, "cannot cancel another user's encoding session")
-				return
-			}
-			targetSessionID = parsedID
 		}
+		w.WriteHeader(http.StatusNoContent)
+		return
 	}
 
-	a.playbackFacade.ReleasePlaybackSession(targetSessionID)
+	parsedID, derived, parsedOK := parseOrDerivePlaySessionID(rawPlaySessionID, principal.User.ID, principal.SessionID)
+	if !parsedOK || parsedID <= 0 {
+		writeEmbyError(w, http.StatusBadRequest, "invalid PlaySessionId")
+		return
+	}
+	allowed := principal.User.IsAdmin() || derived || parsedID == principal.SessionID
+	if !allowed && a.playstate != nil {
+		if stream, exists := a.playstate.GetPlaybackInstance(parsedID, a.now().UTC()); exists && stream.UserID == principal.User.ID {
+			allowed = true
+		}
+	}
+	if !allowed {
+		writeEmbyError(w, http.StatusForbidden, "cannot cancel another user's encoding session")
+		return
+	}
+
+	a.playbackFacade.ReleasePlaybackSession(parsedID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -502,19 +515,24 @@ func extractItemImageBlobKey(sum catalog.ItemSummary, imageType string) (string,
 	}
 }
 
-func (a *Adapter) resolveImageTarget(ctx context.Context, access catalog.UserAccess, itemID int64, imageType string) (summary catalog.ItemSummary, blobKey string, supported, isEntity bool, err error) {
-	summary, err = a.resolveItemSummary(ctx, access, itemID)
-	if err == nil {
-		blobKey, supported = extractItemImageBlobKey(summary, imageType)
-		return summary, blobKey, supported, false, nil
-	}
-	if errors.Is(err, catalog.ErrNotFound) {
-		if entity, entErr := a.catalog.GetEntity(ctx, itemID); entErr == nil {
-			supported = imageType == "primary" || imageType == "thumb"
-			return catalog.ItemSummary{}, entity.ImageBlobKey, supported, true, nil
+func (a *Adapter) resolveImageTarget(ctx context.Context, access catalog.UserAccess, rawItemID, imageType string) (blobKey string, supported bool, err error) {
+	if entityID, isEntity := DecodeEntityID(rawItemID); isEntity {
+		entity, entErr := a.catalog.GetEntity(ctx, access, entityID)
+		if entErr != nil {
+			return "", false, entErr
 		}
+		return entity.ImageBlobKey, imageType == "primary" || imageType == "thumb", nil
 	}
-	return catalog.ItemSummary{}, "", false, false, err
+	itemID, parseErr := ParseFlexibleID(rawItemID)
+	if parseErr != nil {
+		return "", false, parseErr
+	}
+	summary, sumErr := a.resolveItemSummary(ctx, access, itemID)
+	if sumErr != nil {
+		return "", false, sumErr
+	}
+	blobKey, supported = extractItemImageBlobKey(summary, imageType)
+	return blobKey, supported, nil
 }
 
 // GET/HEAD /emby/Items/{itemId}/Images/{imageType}
@@ -568,20 +586,34 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
 		return
 	}
-	itemID, ok := parsePathID(w, r, "itemId", "itemId")
-	if !ok {
-		return
+	var expectedID int64
+	isLib := false
+	if entID, isEnt := DecodeEntityID(rawItemID); isEnt {
+		expectedID = entID
+	} else if libID, okLib := DecodeLibraryID(rawItemID); okLib {
+		expectedID = libID
+		isLib = true
+	} else {
+		itemID, ok := parsePathID(w, r, "itemId", "itemId")
+		if !ok {
+			return
+		}
+		expectedID = itemID
 	}
 
 	authRes, ok := a.authorizeEmbyMediaRequest(w, r, embyMediaAuthOptions{
 		AllowBlobTicket: true,
-		ExpectedAssetID: itemID,
+		ExpectedAssetID: expectedID,
 	})
 	if !ok {
 		return
 	}
+	if isLib {
+		writeEmbyError(w, http.StatusNotFound, "image not found")
+		return
+	}
 
-	_, blobKey, supported, _, err := a.resolveImageTarget(r.Context(), authRes.Access, itemID, imageType)
+	blobKey, supported, err := a.resolveImageTarget(r.Context(), authRes.Access, rawItemID, imageType)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
@@ -605,15 +637,7 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Adapter) resolveItemSummary(ctx context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
-	summary, err := a.catalog.GetItemSummary(ctx, access, itemID)
-	if err == nil || errors.Is(err, catalog.ErrForbidden) {
-		return summary, err
-	}
-	detail, detErr := a.catalog.GetDetailStatic(ctx, access, itemID)
-	if detErr != nil {
-		return catalog.ItemSummary{}, detErr
-	}
-	return detail.ItemSummary, nil
+	return a.catalog.GetItemStaticSummary(ctx, access, itemID)
 }
 
 // GET/HEAD /emby/Items/{itemId}/Download and /emby/Items/{itemId}/File

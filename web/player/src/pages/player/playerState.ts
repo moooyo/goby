@@ -5,6 +5,7 @@ import {
   type PlaybackSessionResponse,
   type RenditionInfo,
 } from '../../lib/api.ts';
+import { VideoAudioEnhancer, type AudioEnhanceMode } from '../../lib/audioEnhancer.ts';
 import {
   buildClientCapability,
   ensureHardwareDecodeCapabilitiesWarmed,
@@ -83,6 +84,7 @@ export interface PlayerState {
   readonly buffering: boolean;
   readonly ended: boolean;
   readonly isPip: boolean;
+  readonly nightMode: boolean;
   readonly durationMs: number;
   readonly volume: number;
   readonly muted: boolean;
@@ -129,6 +131,12 @@ export interface PlayerApiLike {
   resolveMediaUrl: typeof api.resolveMediaUrl;
 }
 
+export interface VideoAudioEnhancerLike {
+  getMode(): AudioEnhanceMode;
+  apply(video: HTMLMediaElement | null, mode: AudioEnhanceMode): boolean;
+  destroy(): void;
+}
+
 export interface PlayerControllerDeps {
   readonly api: PlayerApiLike;
   readonly fetchFn: typeof fetch;
@@ -142,6 +150,7 @@ export interface PlayerControllerDeps {
   readonly saveTrackMemory: typeof rememberTrackChoice;
   readonly supportsMseHls: () => boolean;
   readonly createAdapter: PlaybackAdapterFactory;
+  readonly createAudioEnhancer: () => VideoAudioEnhancerLike;
   readonly now: () => number;
   readonly setTimeout: (fn: () => void, ms: number) => TimerHandle;
   readonly clearTimeout: (handle: TimerHandle) => void;
@@ -189,6 +198,7 @@ export function createDefaultDeps(overrides?: Partial<PlayerControllerDeps>): Pl
     saveTrackMemory: rememberTrackChoice,
     supportsMseHls: defaultSupportsMseHls,
     createAdapter: createDefaultPlaybackAdapter(detectMseEngine),
+    createAudioEnhancer: () => new VideoAudioEnhancer(),
     now: () => Date.now(),
     setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
     clearTimeout: (handle) => globalThis.clearTimeout(handle),
@@ -237,6 +247,7 @@ export function createInitialState(localPrefs: LocalPlaybackPrefs): PlayerState 
     buffering: false,
     ended: false,
     isPip: false,
+    nightMode: false,
     durationMs: 0,
     volume: localPrefs.volume,
     muted: localPrefs.muted,
@@ -299,6 +310,7 @@ export function createDisposePatch(mediaEpoch: number, sessionEpoch: number): Mu
     session: null,
     hlsLevels: [],
     activeHlsLevelIdx: -1,
+    nightMode: false,
   };
 }
 

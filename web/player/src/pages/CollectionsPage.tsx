@@ -17,6 +17,7 @@ import {
 import { formatDurationZh } from './detail/detailHelpers.ts';
 import { Icon } from '../components/Icons';
 import { chineseKindLabels } from '../components/MediaCard';
+import '../styles/detail.css';
 import '../styles/collections-settings.css';
 import '../styles/catalog-handoff.css';
 

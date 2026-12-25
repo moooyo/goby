@@ -425,6 +425,13 @@
             }
           },
           {
+            "name": "watched",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "genre",
             "in": "query",
             "schema": {

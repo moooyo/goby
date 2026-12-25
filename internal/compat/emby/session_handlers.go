@@ -2,6 +2,7 @@ package emby
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -101,9 +102,9 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 	posMS := ticksToMS(req.PositionTicks)
 
 	var playbackID int64
-	if req.PlaySessionID != "" {
-		id, err := ParseFlexibleID(req.PlaySessionID)
-		if err != nil {
+	if strings.TrimSpace(req.PlaySessionID) != "" {
+		id, _, valid := parseOrDerivePlaySessionID(req.PlaySessionID, principal.User.ID, principal.SessionID)
+		if !valid {
 			writeEmbyError(w, http.StatusBadRequest, "invalid PlaySessionId")
 			return
 		}
@@ -118,7 +119,7 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 		playbackID = id
 	}
 
-	result := a.playstate.ReportPlaybackProgress(r.Context(), playstate.PlaybackProgressReport{
+	report := playstate.PlaybackProgressReport{
 		PlaybackID:    playbackID,
 		AuthSessionID: principal.SessionID,
 		UserID:        principal.User.ID,
@@ -129,7 +130,46 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 		Paused:        req.IsPaused,
 		Presented:     true,
 		Now:           now,
-	})
+	}
+	result := a.playstate.ReportPlaybackProgress(r.Context(), report)
+	if !result.Accepted && result.RejectReason == playstate.RejectUnknownPlayback {
+		// Automatically admit/recover unknown PlaySessionIds (e.g., IsPlayback=false
+		// probe reuse, >90s idle planned probe eviction, or third-party client UUIDs)
+		// so subsequent Progress/Stopped calls persist watch history cleanly.
+		if principal.User.MaxActiveSessions > 0 && principal.SessionID > 0 {
+			for _, st := range a.playstate.ActiveStreamsForUser(principal.User.ID, now) {
+				if st.SessionID == principal.SessionID && st.State == playstate.PlaybackStatePlanned && st.PlaybackID > 0 && st.PlaybackID != playbackID {
+					a.playstate.ReleasePlayback(r.Context(), st.PlaybackID)
+				}
+			}
+		}
+		var logicalDurationMS int64
+		if a.catalog != nil {
+			if sum, sumErr := a.catalog.GetItemStaticSummary(r.Context(), access, itemID); sumErr == nil {
+				logicalDurationMS = sum.DurationMS
+			}
+		}
+		_, admitErr := a.playstate.AdmitPlayback(r.Context(), playstate.AdmitPlaybackRequest{
+			PlaybackID:        playbackID,
+			AuthSessionID:     principal.SessionID,
+			UserID:            principal.User.ID,
+			MaxActiveSessions: principal.User.MaxActiveSessions,
+			ItemID:            itemID,
+			AssetID:           assetID,
+			LogicalDurationMS: logicalDurationMS,
+			Tier:              tier,
+			PositionMS:        posMS,
+			Now:               now,
+		})
+		if errors.Is(admitErr, playstate.ErrConcurrencyLimit) {
+			w.Header().Set("Retry-After", "5")
+			writeEmbyError(w, http.StatusTooManyRequests, "maximum concurrent playback sessions reached")
+			return
+		}
+		if admitErr == nil {
+			result = a.playstate.ReportPlaybackProgress(r.Context(), report)
+		}
+	}
 	if !result.Accepted && result.RejectReason == playstate.RejectPrincipalMismatch {
 		writeEmbyError(w, http.StatusNotFound, "unknown playback")
 		return
@@ -166,10 +206,10 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 		Now:           now,
 	}
 
-	hasExplicitSession := req.PlaySessionID != ""
+	hasExplicitSession := strings.TrimSpace(req.PlaySessionID) != ""
 	if hasExplicitSession {
-		id, err := ParseFlexibleID(req.PlaySessionID)
-		if err != nil {
+		id, _, valid := parseOrDerivePlaySessionID(req.PlaySessionID, principal.User.ID, principal.SessionID)
+		if !valid {
 			writeEmbyError(w, http.StatusBadRequest, "invalid PlaySessionId")
 			return
 		}

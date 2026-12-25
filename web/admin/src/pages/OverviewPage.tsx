@@ -11,6 +11,7 @@ import { useToast } from '../components/ToastStack';
 import {
   buildOverviewPendingItems,
   deriveRecentLibraryScans,
+  enqueueAllLibraryScans,
   extractOverviewJobLibraryId,
   formatJobKindLabel,
   formatJobStateLabel,
@@ -271,28 +272,18 @@ export function OverviewPage({
       return;
     }
 
-    let enqueued = 0;
-    let deduplicated = 0;
-    let failed = 0;
+    setScanAllProgress({
+      current: 0,
+      total: libraries.length,
+      libraryName: libraries[0]?.name ?? '',
+    });
 
-    for (let idx = 0; idx < libraries.length; idx++) {
-      const library = libraries[idx];
-      setScanAllProgress({
-        current: idx + 1,
-        total: libraries.length,
-        libraryName: library.name,
-      });
-      try {
-        const res = await client.enqueueLibraryScan(library.id, { force: false });
-        if (res.enqueued) {
-          enqueued += 1;
-        } else {
-          deduplicated += 1;
-        }
-      } catch {
-        failed += 1;
-      }
-    }
+    const { enqueued, deduplicated, failed } = await enqueueAllLibraryScans(client, libraries, {
+      force: false,
+      onLibraryFinish: (library, current, total) => {
+        setScanAllProgress({ current, total, libraryName: library.name });
+      },
+    });
 
     setScanAllProgress(null);
     const summary = formatScanAllSummaryZh(enqueued, deduplicated, failed);

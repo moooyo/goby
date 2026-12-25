@@ -41,16 +41,19 @@ const (
 )
 
 type embyWSHub struct {
-	mu      sync.Mutex
-	closed  bool
-	clients map[*embyWSClient]struct{}
-	perUser map[int64]int
+	mu        sync.Mutex
+	closed    bool
+	clients   map[*embyWSClient]struct{}
+	byUser    map[int64]map[*embyWSClient]struct{}
+	bySession map[int64]map[*embyWSClient]struct{}
+	wg        sync.WaitGroup
 }
 
 func newEmbyWSHub() *embyWSHub {
 	return &embyWSHub{
-		clients: make(map[*embyWSClient]struct{}),
-		perUser: make(map[int64]int),
+		clients:   make(map[*embyWSClient]struct{}),
+		byUser:    make(map[int64]map[*embyWSClient]struct{}),
+		bySession: make(map[int64]map[*embyWSClient]struct{}),
 	}
 }
 
@@ -60,11 +63,25 @@ func (h *embyWSHub) register(c *embyWSClient) wsRegisterStatus {
 	if h.closed {
 		return wsRegClosed
 	}
-	if len(h.clients) >= maxEmbyWSClientsGlobal || h.perUser[c.userID] >= maxEmbyWSClientsPerUser {
+	if len(h.clients) >= maxEmbyWSClientsGlobal || len(h.byUser[c.userID]) >= maxEmbyWSClientsPerUser {
 		return wsRegLimitExceeded
 	}
 	h.clients[c] = struct{}{}
-	h.perUser[c.userID]++
+	uSet := h.byUser[c.userID]
+	if uSet == nil {
+		uSet = make(map[*embyWSClient]struct{}, 2)
+		h.byUser[c.userID] = uSet
+	}
+	uSet[c] = struct{}{}
+	if c.sessionID > 0 {
+		sSet := h.bySession[c.sessionID]
+		if sSet == nil {
+			sSet = make(map[*embyWSClient]struct{}, 1)
+			h.bySession[c.sessionID] = sSet
+		}
+		sSet[c] = struct{}{}
+	}
+	h.wg.Add(1)
 	return wsRegOK
 }
 
@@ -73,27 +90,64 @@ func (h *embyWSHub) removeLocked(c *embyWSClient) {
 		return
 	}
 	delete(h.clients, c)
-	if n := h.perUser[c.userID] - 1; n <= 0 {
-		delete(h.perUser, c.userID)
-	} else {
-		h.perUser[c.userID] = n
+	if uSet := h.byUser[c.userID]; uSet != nil {
+		delete(uSet, c)
+		if len(uSet) == 0 {
+			delete(h.byUser, c.userID)
+		}
+	}
+	if c.sessionID > 0 {
+		if sSet := h.bySession[c.sessionID]; sSet != nil {
+			delete(sSet, c)
+			if len(sSet) == 0 {
+				delete(h.bySession, c.sessionID)
+			}
+		}
 	}
 }
 
-func (h *embyWSHub) unregister(c *embyWSClient) {
+func (h *embyWSHub) finish(c *embyWSClient) {
 	h.mu.Lock()
 	h.removeLocked(c)
 	h.mu.Unlock()
+	h.wg.Done()
 }
 
-func (h *embyWSHub) revokeMatching(pred func(*embyWSClient) bool) {
+func (h *embyWSHub) revokeSession(sessionID int64) {
 	h.mu.Lock()
-	var targets []*embyWSClient
-	for c := range h.clients {
-		if pred(c) {
-			h.removeLocked(c)
-			targets = append(targets, c)
+	sSet := h.bySession[sessionID]
+	if len(sSet) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	targets := make([]*embyWSClient, 0, len(sSet))
+	for c := range sSet {
+		targets = append(targets, c)
+	}
+	for _, c := range targets {
+		h.removeLocked(c)
+	}
+	h.mu.Unlock()
+	for _, c := range targets {
+		if c.cancel != nil {
+			c.cancel()
 		}
+	}
+}
+
+func (h *embyWSHub) revokeUser(userID int64) {
+	h.mu.Lock()
+	uSet := h.byUser[userID]
+	if len(uSet) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	targets := make([]*embyWSClient, 0, len(uSet))
+	for c := range uSet {
+		targets = append(targets, c)
+	}
+	for _, c := range targets {
+		h.removeLocked(c)
 	}
 	h.mu.Unlock()
 	for _, c := range targets {
@@ -108,8 +162,10 @@ func (h *embyWSHub) closeAll() {
 	h.closed = true
 	targets := make([]*embyWSClient, 0, len(h.clients))
 	for c := range h.clients {
-		h.removeLocked(c)
 		targets = append(targets, c)
+	}
+	for _, c := range targets {
+		h.removeLocked(c)
 	}
 	h.mu.Unlock()
 	for _, c := range targets {
@@ -117,6 +173,7 @@ func (h *embyWSHub) closeAll() {
 			c.cancel()
 		}
 	}
+	h.wg.Wait()
 }
 
 // NotifyRevocation tears down active Emby WebSocket connections impacted by a
@@ -127,17 +184,17 @@ func (a *Adapter) NotifyRevocation(entry identity.RevocationEntry) {
 	}
 	switch {
 	case entry.Scope == identity.RevocationSession && entry.TargetID > 0:
-		a.wsHub.revokeMatching(func(c *embyWSClient) bool { return c.sessionID == entry.TargetID })
+		a.wsHub.revokeSession(entry.TargetID)
 	case entry.AuthState != nil && entry.AuthState.Disabled && entry.AuthState.UserID > 0:
 		uid := entry.AuthState.UserID
-		a.accessCache.delete(uid)
-		a.wsHub.revokeMatching(func(c *embyWSClient) bool { return c.userID == uid })
+		a.accessCache.Delete(uid)
+		a.wsHub.revokeUser(uid)
 	case entry.Scope == identity.RevocationPolicy && entry.TargetID > 0:
-		a.accessCache.delete(entry.TargetID)
-		a.wsHub.revokeMatching(func(c *embyWSClient) bool { return c.userID == entry.TargetID })
+		a.accessCache.Delete(entry.TargetID)
+		a.wsHub.revokeUser(entry.TargetID)
 	case entry.Scope == identity.RevocationUser && entry.AuthState == nil && entry.TargetID > 0:
-		a.accessCache.delete(entry.TargetID)
-		a.wsHub.revokeMatching(func(c *embyWSClient) bool { return c.userID == entry.TargetID })
+		a.accessCache.Delete(entry.TargetID)
+		a.wsHub.revokeUser(entry.TargetID)
 	}
 }
 
@@ -184,7 +241,7 @@ func (a *Adapter) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			writeEmbyError(w, http.StatusTooManyRequests, "too many concurrent websocket connections")
 			return
 		}
-		defer a.wsHub.unregister(client)
+		defer a.wsHub.finish(client)
 	}
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
@@ -193,11 +250,18 @@ func (a *Adapter) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
+	var pingWG sync.WaitGroup
+	defer func() {
+		cancel()
+		pingWG.Wait()
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}()
 	conn.SetReadLimit(wsMaxFrameSize)
 
 	// Periodic ping keeps NAT/proxy connections healthy.
+	pingWG.Add(1)
 	go func() {
+		defer pingWG.Done()
 		ticker := time.NewTicker(wsKeepAliveEvery)
 		defer ticker.Stop()
 		for {

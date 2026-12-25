@@ -362,11 +362,15 @@ func (s *Service) ReidentifyItem(
 	}
 
 	artworkLocked := !unlockAll && isFieldLocked(existing.LockedFields, "artwork")
+	seasonNum, episodeNum := seasonEpisodeFromOrderings(existing.Canonical.Kind, existing.Canonical.Orderings)
 	metaReq := ProviderMetadataRequest{
-		ExternalID: extID,
-		Kind:       existing.Canonical.Kind,
-		Title:      existing.Canonical.Title,
-		Year:       existing.Canonical.ReleaseYear,
+		ItemID:        itemID,
+		ExternalID:    extID,
+		Kind:          existing.Canonical.Kind,
+		Title:         existing.Canonical.Title,
+		Year:          existing.Canonical.ReleaseYear,
+		SeasonNumber:  seasonNum,
+		EpisodeNumber: episodeNum,
 	}
 
 	var (
@@ -480,6 +484,33 @@ func (s *Service) persistFetchedMetadata(
 	}
 	s.publishDelta(ctx, stored, deltaReason)
 	return stored, nil
+}
+
+func seasonEpisodeFromOrderings(kind string, orderings []metacodec.Ordering) (seasonNum, episodeNum int) {
+	if len(orderings) == 0 {
+		return 0, 0
+	}
+	best := orderings[0]
+	for _, o := range orderings[1:] {
+		if strings.EqualFold(o.Scheme, "aired") {
+			best = o
+			break
+		}
+		if !strings.EqualFold(best.Scheme, "aired") && strings.ToLower(o.Scheme) < strings.ToLower(best.Scheme) {
+			best = o
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case metacodec.KindSeason:
+		if best.GroupNum > 0 {
+			return best.GroupNum, 0
+		}
+		return best.ItemNum, 0
+	case metacodec.KindEpisode:
+		return best.GroupNum, best.ItemNum
+	default:
+		return 0, 0
+	}
 }
 
 func normalizeCandidateProviders(cands []ProviderCandidate, defaultProvider string) []ProviderCandidate {

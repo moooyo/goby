@@ -17,8 +17,6 @@ const defaultSearchStartTimeout = 15 * time.Second
 type SearchRuntimeConfig struct {
 	NodeID              string
 	DisableSearchClient bool // test-only: skip attaching in-process search engine
-	BinPath             string
-	IndexDir            string
 	SearchStore         SearchStore
 	CatalogRepo         Repository
 	Catalog             *Service
@@ -53,7 +51,7 @@ func (e *restartCountingSearchEngine) SetOnRestart(fn func()) {
 	})
 }
 
-// NewSearchRuntime initializes the local Tantivy client and SearchSyncer.
+// NewSearchRuntime initializes the local in-process search client and SearchSyncer.
 func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 	logger := cfg.Logger
 	if logger == nil {
@@ -77,8 +75,6 @@ func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 	var engine SearchEngine
 	if !cfg.DisableSearchClient {
 		client := search.NewClient(search.Config{
-			BinPath:  cfg.BinPath,
-			IndexDir: cfg.IndexDir,
 			OnRestart: func() {
 				rt.Restarts.Add(1)
 			},

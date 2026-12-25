@@ -614,6 +614,7 @@ export function SettingsPage({
   const pendingPatchRef = useRef<Partial<UserPlaybackPrefs>>({});
   const debounceTimerRef = useRef<number | null>(null);
   const saveSeqRef = useRef(0);
+  const settledSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
@@ -641,9 +642,16 @@ export function SettingsPage({
   const [pwError, setPwError] = useState('');
 
   useEffect(() => {
+    lastSavedRef.current = initialPrefs;
+    const hasPendingEdits =
+      debounceTimerRef.current !== null ||
+      Object.keys(pendingPatchRef.current).length > 0 ||
+      settledSeqRef.current < saveSeqRef.current;
+    if (hasPendingEdits) {
+      return;
+    }
     setPrefs(initialPrefs);
     prefsRef.current = initialPrefs;
-    lastSavedRef.current = initialPrefs;
   }, [initialPrefs]);
 
   const flushPrefsPatch = useCallback(() => {
@@ -656,12 +664,21 @@ export function SettingsPage({
     void api
       .updatePreferences(toUiPrefsPatch(patch))
       .then(() => {
+        if (seq > settledSeqRef.current) {
+          settledSeqRef.current = seq;
+        }
         if (seq === saveSeqRef.current) {
           lastSavedRef.current = optimisticSnapshot;
         }
       })
       .catch((err) => {
-        if (mountedRef.current && seq === saveSeqRef.current) {
+        if (seq > settledSeqRef.current) {
+          settledSeqRef.current = seq;
+        }
+        const hasPendingDebounced =
+          debounceTimerRef.current !== null ||
+          Object.keys(pendingPatchRef.current).length > 0;
+        if (mountedRef.current && seq === saveSeqRef.current && !hasPendingDebounced) {
           prefsRef.current = lastSavedRef.current;
           setPrefs(lastSavedRef.current);
         }
@@ -780,6 +797,9 @@ export function SettingsPage({
       }
       onNotify(err instanceof Error ? err.message : '无法恢复默认偏好。');
     } finally {
+      if (seq > settledSeqRef.current) {
+        settledSeqRef.current = seq;
+      }
       setResetting(false);
     }
   }

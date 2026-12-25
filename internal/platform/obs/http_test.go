@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestWrapObservabilityAndHelpers(t *testing.T) {
@@ -174,6 +175,56 @@ func TestIsStreamingOrWebSocketPathCasesAndZeroAlloc(t *testing.T) {
 		_ = IsStreamingOrWebSocketPath("/EMBY/Videos/0000000000000001/Stream.mp4/")
 	}); allocs != 0 {
 		t.Fatalf("IsStreamingOrWebSocketPath allocs = %.1f, want 0", allocs)
+	}
+}
+
+func TestHTTPMetricsObserveZeroAllocsAndMediaDebugLogging(t *testing.T) {
+	metrics := NewHTTPMetrics()
+	// Warm the key and histogram buckets.
+	metrics.Observe("/media/v1", http.MethodGet, http.StatusOK, 5*time.Millisecond, true)
+	metrics.Observe("/media/v1", http.MethodGet, http.StatusPartialContent, 2*time.Millisecond, false)
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		metrics.Observe("/media/v1", http.MethodGet, http.StatusOK, 5*time.Millisecond, true)
+		metrics.Observe("/media/v1", http.MethodGet, http.StatusPartialContent, 2*time.Millisecond, false)
+	}); allocs != 0 {
+		t.Fatalf("HTTPMetrics.Observe hot path allocs = %.1f, want 0", allocs)
+	}
+
+	// 200 and 206 /media/v1/ hits are suppressed at LevelInfo, logged at LevelDebug;
+	// 404/500 /media/v1/ hits remain logged at LevelInfo.
+	var infoBuf bytes.Buffer
+	infoLogger := slog.New(slog.NewJSONHandler(&infoBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	hInfo := WrapObservability(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/media/v1/assets/1/seg/0.m4s":
+			w.WriteHeader(http.StatusOK)
+		case "/media/v1/assets/1/direct":
+			w.WriteHeader(http.StatusPartialContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}), infoLogger, metrics, "/other")
+
+	hInfo.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/media/v1/assets/1/seg/0.m4s", nil))
+	hInfo.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/media/v1/assets/1/direct", nil))
+	if infoBuf.Len() != 0 {
+		t.Fatalf("expected 200/206 /media/v1/ hits to log at Debug (not Info), got: %s", infoBuf.String())
+	}
+
+	hInfo.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/media/v1/blobs/missing", nil))
+	if !bytes.Contains(infoBuf.Bytes(), []byte(`"status":404`)) {
+		t.Fatalf("expected 404 /media/v1/ hit to log at Info, got: %s", infoBuf.String())
+	}
+
+	var debugBuf bytes.Buffer
+	debugLogger := slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	hDebug := WrapObservability(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), debugLogger, metrics, "/other")
+	hDebug.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/media/v1/assets/1/seg/0.m4s", nil))
+	if !bytes.Contains(debugBuf.Bytes(), []byte(`"/media/v1/assets/1/seg/0.m4s"`)) {
+		t.Fatalf("expected 200 /media/v1/ hit to log at Debug, got: %s", debugBuf.String())
 	}
 }
 

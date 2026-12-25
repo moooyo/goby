@@ -65,4 +65,13 @@ func TestFormatNodeOpenMetrics(t *testing.T) {
 			t.Errorf("OpenMetrics output missing %q\n%s", needle, out)
 		}
 	}
+	if strings.Contains(out, "goby_search_restarts_total") {
+		t.Errorf("OpenMetrics output must not emit obsolete goby_search_restarts_total:\n%s", out)
+	}
+	if strings.Contains(out, "local Tantivy search index") {
+		t.Errorf("OpenMetrics output contains stale Tantivy help string:\n%s", out)
+	}
+	if !strings.Contains(out, "in-process search index") {
+		t.Errorf("OpenMetrics output missing updated in-process search help string:\n%s", out)
+	}
 }

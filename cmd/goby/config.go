@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -75,9 +74,7 @@ type Config struct {
 	S3SessionToken      string
 	S3PathStyle         bool
 
-	// Search & Compute
-	SearchBin        string
-	SearchIndexDir   string
+	// Compute
 	HWBackend        string
 	HWDevice         string
 	HelperBin        string // GOBY_MEDIA_WORKER_BIN (primary helper path or sibling discovery anchor)
@@ -260,9 +257,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		S3SessionToken:      getenv("GOBY_S3_SESSION_TOKEN"),
 		S3PathStyle:         p.boolVal("GOBY_S3_PATH_STYLE", false),
 
-		// Search & Compute
-		SearchBin:        p.str("GOBY_SEARCH_BIN", ""),
-		SearchIndexDir:   p.str("GOBY_SEARCH_DIR", ""),
+		// Compute
 		HWBackend:        p.lower("GOBY_HW_BACKEND", ""),
 		HWDevice:         p.str("GOBY_HW_DEVICE", ""),
 		HelperBin:        p.str("GOBY_MEDIA_WORKER_BIN", ""),
@@ -291,9 +286,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if p.err != nil {
 		return Config{}, p.err
-	}
-	if cfg.SearchIndexDir == "" && cfg.BlobDir != "" {
-		cfg.SearchIndexDir = filepath.Join(cfg.BlobDir, "search")
 	}
 	if cfg.AutoSecrets {
 		sec, secFile, err := identity.EnsureAutoTicketSecret(cfg.SecretsFile, cfg.TicketSecret)
@@ -369,7 +361,7 @@ func (c Config) validateSecurityAndMetadata() error {
 		return fmt.Errorf("config: GOBY_TICKET_PREVIOUS_SECRET must be at least %d bytes", minSecretBytes)
 	}
 	for _, f := range []struct{ env, val string }{
-		{"GOBY_HW_DEVICE", c.HWDevice}, {"GOBY_SEARCH_BIN", c.SearchBin}, {"GOBY_SEARCH_DIR", c.SearchIndexDir},
+		{"GOBY_HW_DEVICE", c.HWDevice},
 		{"GOBY_MEDIA_WORKER_BIN", c.HelperBin}, {"GOBY_VIDEO_WORKER_BIN", c.VideoWorkerBin}, {"GOBY_CPU_WORKER_BIN", c.CPUWorkerBin},
 		{"GOBY_GPU_CACHE_DIR", c.GPUCacheDir}, {"GOBY_FONT_DIR", c.FontDir}, {"GOBY_METRICS_TOKEN", c.MetricsToken},
 		{"GOBY_WEBHOOK_TOKEN", c.WebhookToken}, {"GOBY_UI_DIR", c.UIDir}, {"GOBY_SECRETS_FILE", c.SecretsFile},
@@ -419,9 +411,6 @@ func (c Config) withDefaults() Config {
 	}
 	if strings.TrimSpace(c.LogLevel) == "" {
 		c.LogLevel = defaultLogLevel
-	}
-	if strings.TrimSpace(c.SearchIndexDir) == "" && strings.TrimSpace(c.BlobDir) != "" {
-		c.SearchIndexDir = filepath.Join(strings.TrimSpace(c.BlobDir), "search")
 	}
 	return c
 }

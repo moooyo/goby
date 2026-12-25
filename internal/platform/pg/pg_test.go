@@ -158,11 +158,13 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		t.Errorf("baseline schema contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 
-	var videoRangesSQL string
+	var videoRangesSQL, v12SQL string
 	for _, m := range migrations {
-		if m.Name == "0004_catalog_video_ranges.sql" {
+		switch m.Name {
+		case "0004_catalog_video_ranges.sql":
 			videoRangesSQL = m.SQL
-			break
+		case "0005_v12_perf_indexes_and_ingest.sql":
+			v12SQL = m.SQL
 		}
 	}
 	if videoRangesSQL == "" {
@@ -176,6 +178,29 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		if !strings.Contains(videoRangesSQL, clause) {
 			t.Errorf("0004_catalog_video_ranges.sql missing required clause %q", clause)
 		}
+	}
+	if v12SQL == "" {
+		t.Fatal("missing embedded migration 0005_v12_perf_indexes_and_ingest.sql")
+	}
+	for _, clause := range []string{
+		"ADD COLUMN IF NOT EXISTS local_ingest_hints JSONB",
+		"user_container_state_last_watched_item_idx",
+		"media_versions_primary_asset_idx",
+		"user_library_grants_library_idx",
+		"user_item_state_last_stopped_idx",
+		"user_item_state_last_played_idx",
+		"collection_shares_user_idx",
+		"INCLUDE (metadata_scrape_next_retry_at)",
+		"INCLUDE (local_ingest_next_retry_at)",
+		"ON jobs (kind, priority ASC, run_after ASC, id ASC)",
+		"jobs_running_key_idx",
+	} {
+		if !strings.Contains(v12SQL, clause) {
+			t.Errorf("0005_v12_perf_indexes_and_ingest.sql missing required clause %q", clause)
+		}
+	}
+	if nonIdempotentIdx.MatchString(v12SQL) {
+		t.Errorf("0005_v12_perf_indexes_and_ingest.sql contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 

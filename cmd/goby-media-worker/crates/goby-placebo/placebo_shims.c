@@ -1508,6 +1508,7 @@ int goby_pl_render_frame(
                 };
                 if (pl_map_avframe_ex(gpu, &dst_frame, &map_dst)) {
                     dst_mapped = true;
+                    dst_is_vulkan = true;
                 } else {
                     for (int i = 0; i < 4; i++) {
                         pl_tex_destroy(gpu, &dst_tex[i]);
@@ -1566,6 +1567,19 @@ int goby_pl_render_frame(
         }
         dst_recreated = true;
         dst_borrowed = (io && io->sw_dst_tex != NULL);
+    }
+
+    if (preserve_hdr && !pl_color_space_is_hdr(&src_frame.color) &&
+        (dst->color_trc == AVCOL_TRC_SMPTE2084 || dst->color_trc == AVCOL_TRC_ARIB_STD_B67)) {
+        struct pl_frame dst_hint = {0};
+        pl_frame_from_avframe(&dst_hint, dst);
+        src_frame.color = dst_hint.color;
+        if (src_frame.repr.sys == PL_COLOR_SYSTEM_UNKNOWN) {
+            src_frame.repr.sys = dst_hint.repr.sys;
+        }
+        if (src_frame.repr.levels == PL_COLOR_LEVELS_UNKNOWN) {
+            src_frame.repr.levels = dst_hint.repr.levels;
+        }
     }
 
     bool src_is_hdr = pl_color_space_is_hdr(&src_frame.color) || src_frame.repr.dovi != NULL;
@@ -1703,7 +1717,9 @@ cleanup:
     }
     if (rc == 0 && dst_is_vulkan) {
         pl_gpu_flush(gpu);
-        if (src_is_vaapi) {
+        if (sync_gpu) {
+            pl_gpu_finish(gpu);
+        } else if (src_is_vaapi) {
             if (!src_mapped) {
                 goby_pl_tex_poll_planes(gpu, src_tex, src_frame.num_planes);
             } else {

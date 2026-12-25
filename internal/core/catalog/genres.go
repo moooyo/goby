@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -15,14 +16,59 @@ type GenreCardSummary struct {
 	PosterBlobKey   string
 }
 
-// ListGenreCards lists the eight largest genres of visible movies and series.
+// ListGenreCards lists the eight largest genres of visible movies and series,
+// backed by a short-TTL catalog-generation-fenced cache with singleflight coalescing.
 func (s *Service) ListGenreCards(ctx context.Context, access UserAccess) ([]GenreCardSummary, error) {
+	if s == nil || s.repo == nil {
+		return nil, nil
+	}
 	var buf [16]int64
 	libraryIDs, err := s.collectAllowedLibIDsPG(ctx, access, buf[:0])
 	if err != nil || len(libraryIDs) == 0 {
 		return nil, err
 	}
-	return s.repo.QueryGenreCards(ctx, access, libraryIDs)
+	if !slices.IsSorted(libraryIDs) {
+		slices.Sort(libraryIDs)
+	}
+	if s.queryCache == nil {
+		return s.repo.QueryGenreCards(ctx, access, libraryIDs)
+	}
+	catGen := s.effectiveCatalogGen(access)
+	policy, policyHash := normalizeAccessPolicy(access)
+	key := genreCardsCacheKey{
+		allLibs:    access.AllLibraries,
+		libsHash:   hashLibraryIDs(libraryIDs),
+		policyHash: policyHash,
+	}
+	if cached, hit := s.queryCache.GetGenreCards(key, libraryIDs, policy, catGen); hit {
+		return cached, nil
+	}
+	load := func(work context.Context) ([]GenreCardSummary, error) {
+		if cached, hit := s.queryCache.GetGenreCards(key, libraryIDs, policy, catGen); hit {
+			return cached, nil
+		}
+		cards, qErr := s.repo.QueryGenreCards(work, access, libraryIDs)
+		if qErr != nil {
+			return nil, qErr
+		}
+		if s.effectiveCatalogGen(access) == catGen {
+			s.queryCache.SetGenreCards(key, libraryIDs, policy, catGen, cards)
+		}
+		return cards, nil
+	}
+	if s.genreCardsFlight != nil {
+		queryLibs := slices.Clone(libraryIDs)
+		libraryIDs = queryLibs
+		cards, qErr, shared := s.genreCardsFlight.DoShared(ctx, genreCardsFlightKey{key: key, catGen: catGen}, load)
+		if qErr != nil {
+			return nil, qErr
+		}
+		if shared {
+			return slices.Clone(cards), nil
+		}
+		return cards, nil
+	}
+	return load(ctx)
 }
 
 // BrowseGenre pages through visible movies and series matching one exact genre.

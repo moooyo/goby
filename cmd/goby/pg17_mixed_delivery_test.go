@@ -36,7 +36,6 @@ func TestPG17MixedDelivery(t *testing.T) {
 	const viewers, rounds, block = 128, 6, 64 << 10
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()
-	bin := requireTantivyBin(t)
 	media, err := os.ReadFile(os.Getenv("GOBY_MIXED_MP4"))
 	if err != nil || len(media) < 64*block || string(media[4:8]) != "ftyp" {
 		t.Fatalf("expected a generated MP4 of at least 4 MiB: %v", err)
@@ -109,7 +108,7 @@ func TestPG17MixedDelivery(t *testing.T) {
 		}
 	}
 	check(`SELECT count(*) FROM user_item_state u WHERE u.active_playback_id > 0 AND u.position_ms=999+u.user_id`, viewers)
-	c := search.NewClient(search.Config{BinPath: bin, WriterHeapMB: 64, ReadThreads: 4})
+	c := search.NewClient(search.Config{WriterHeapMB: 64, ReadThreads: 4})
 	if err := c.Start(ctx); err != nil {
 		t.Fatal(err)
 	}

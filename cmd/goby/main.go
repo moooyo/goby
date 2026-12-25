@@ -84,10 +84,7 @@ func resolveHealthcheckURL(getenv func(string) string) string {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	raw := strings.TrimSpace(getenv("GOBY_LISTEN_ADDR"))
-	if raw == "" {
-		raw = strings.TrimSpace(getenv("GOBY_LISTEN"))
-	}
+	raw := strings.TrimSpace(getenv("GOBY_LISTEN"))
 	if raw == "" {
 		raw = "127.0.0.1:8096"
 	}

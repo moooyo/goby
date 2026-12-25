@@ -3,13 +3,19 @@ package mediaplane
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -477,5 +483,294 @@ func TestLocalPOSIXBackendBypassesBlockCacheOnTier1Remux(t *testing.T) {
 	}
 	if remoteSvc.BlockCache().Stats().Entries == 0 {
 		t.Fatalf("expected non-POSIX backend to populate BlockReadAheadCache, got %+v", remoteSvc.BlockCache().Stats())
+	}
+}
+
+type batchTestRunner struct {
+	batch int
+}
+
+func (r *batchTestRunner) BatchSize() int { return r.batch }
+
+func (r *batchTestRunner) RunStreamFrames(_ context.Context, req compute.SegmentRequest, emit func(int, mediaframe.Header, []byte, bool) error) error {
+	count := r.batch
+	if req.MaxBatchSegments > 0 && req.MaxBatchSegments < count {
+		count = req.MaxBatchSegments
+	}
+	for i := range count {
+		idx := req.SegmentIndex + i
+		payload := []byte(fmt.Sprintf("SEG-%d", idx))
+		if err := emit(idx, mediaframe.Header{
+			Type:       mediaframe.TypePart,
+			Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
+			SegIndex:   uint32(idx),
+			PayloadLen: uint32(len(payload)),
+		}, payload, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestWarmCacheHitAtWatermarkTriggersAsyncPrefetch(t *testing.T) {
+	ring, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer ring.Close()
+
+	sched, err := compute.NewScheduler(&batchTestRunner{batch: 4}, ring, compute.SchedulerConfig{
+		MaxPoolSlots:  2,
+		BatchSegments: 4,
+		IdleTimeout:   -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{Scheduler: sched})
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	asset := AssetMeta{
+		AssetID:       911,
+		MediaRevision: 1,
+		RelPath:       "movie.mkv",
+		Container:     "mkv",
+		DurationMS:    40_000, // 10 x 4s segments
+		Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+	}
+	signer := newTestSigner(t)
+	svc, err := NewService(Config{
+		Signer:         signer,
+		Assets:         &mapAssetResolver{backend: mem, assets: map[int64]AssetMeta{911: asset}},
+		Segments:       ring,
+		Transcoder:     adapter,
+		GridDurationMS: 4000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	tok, _, err := signer.Sign(ticket.Claims{
+		AssetID:        911,
+		MediaRevision:  1,
+		UserID:         1,
+		SessionID:      42,
+		PlaybackID:     4200,
+		IntentRevision: 1,
+		AllowTranscode: true,
+		AllowedPrefix:  "/media/v1/assets/911/",
+		AuthGen:        1,
+		PolicyVersion:  1,
+	}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	h := svc.Handler()
+	segURL := func(idx int) string {
+		return fmt.Sprintf("/media/v1/assets/911/transcode/720p-h264/seg/%d.m4s?ticket=%s", idx, tok)
+	}
+	segKey := func(idx int) segcache.SegmentKey {
+		return segcache.SegmentKey{
+			Timeline:      segcache.Timeline{GridMS: 4000},
+			AssetID:       911,
+			MediaRevision: 1,
+			ProfileHash:   "720p-h264",
+			Track:         "video",
+			Index:         idx,
+		}
+	}
+
+	// 1. Cold miss on seg 0 produces batch 0..3.
+	rec0 := httptest.NewRecorder()
+	h.ServeHTTP(rec0, httptest.NewRequest(http.MethodGet, segURL(0), nil))
+	if rec0.Code != http.StatusOK || rec0.Header().Get(headerGobyCache) != "MISS" {
+		t.Fatalf("seg 0: status=%d cache=%q body=%q", rec0.Code, rec0.Header().Get(headerGobyCache), rec0.Body.String())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !ring.Resident(segKey(3)) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !ring.Resident(segKey(3)) {
+		t.Fatal("expected initial batch 0..3 in segcache")
+	}
+
+	// 2. Warm hit on seg 1 (< 50% watermark): must NOT trigger batch 4..7 yet.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, segURL(1), nil))
+	if rec1.Code != http.StatusOK || rec1.Header().Get(headerGobyCache) != "HIT" {
+		t.Fatalf("seg 1: status=%d cache=%q", rec1.Code, rec1.Header().Get(headerGobyCache))
+	}
+	time.Sleep(30 * time.Millisecond)
+	if ring.Resident(segKey(4)) {
+		t.Fatal("below-watermark warm hit at seg 1 unexpectedly triggered prefetch of seg 4")
+	}
+
+	// 3. Warm hit on seg 2 (>= 50% watermark): MUST asynchronously prefetch batch 4..7!
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, segURL(2), nil))
+	if rec2.Code != http.StatusOK || rec2.Header().Get(headerGobyCache) != "HIT" {
+		t.Fatalf("seg 2: status=%d cache=%q", rec2.Code, rec2.Header().Get(headerGobyCache))
+	}
+	pfDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(pfDeadline) && !ring.Resident(segKey(4)) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !ring.Resident(segKey(4)) {
+		t.Fatal("warm cache hit at 50% watermark (seg 2) failed to trigger async prefetch of seg 4")
+	}
+}
+
+func TestResolveRemuxAndRawAudioTrackStrictContainerIndex(t *testing.T) {
+	idx := &cmaf.MultiAudioIndex{
+		VideoTrack:    &cmaf.TrackConfig{Codec: cmaf.CodecH264},
+		VideoTrackIdx: 0,
+		AudioTracks: []cmaf.MultiAudioTrack{
+			{
+				ContainerTrackIndex: 2,
+				CMAFMuxable:         true,
+				Config:              cmaf.TrackConfig{Codec: cmaf.CodecAAC},
+			},
+			{
+				ContainerTrackIndex: 5,
+				CMAFMuxable:         false,
+				RawAudioCodecID:     cmaf.RawAudioCodecTrueHD,
+				Config:              cmaf.TrackConfig{Codec: cmaf.CodecTrueHD},
+			},
+		},
+	}
+
+	// Positional indices 0 and 1 do NOT exist as ContainerTrackIndex and MUST return ErrTrackNotFound.
+	for _, bad := range []string{"audio-0", "audio-1", "audio-5", "audio-9"} {
+		if _, _, _, err := resolveRemuxTrack(idx, bad); !errors.Is(err, ErrTrackNotFound) {
+			t.Fatalf("resolveRemuxTrack(%q) err = %v, want ErrTrackNotFound", bad, err)
+		}
+	}
+	isVid, pos, canonical, err := resolveRemuxTrack(idx, "audio-2")
+	if err != nil || isVid || pos != 0 || canonical != "audio-2" {
+		t.Fatalf("resolveRemuxTrack(audio-2) = (%v, %d, %q, %v)", isVid, pos, canonical, err)
+	}
+
+	for _, bad := range []string{"raw-audio-0", "raw-audio-1", "raw-audio-2", "raw-audio-9"} {
+		if _, _, err := resolveRawAudioTrack(idx, bad); !errors.Is(err, ErrTrackNotFound) {
+			t.Fatalf("resolveRawAudioTrack(%q) err = %v, want ErrTrackNotFound", bad, err)
+		}
+	}
+	rawPos, rawCanonical, err := resolveRawAudioTrack(idx, "raw-audio-5")
+	if err != nil || rawPos != 1 || rawCanonical != "raw-audio-5" {
+		t.Fatalf("resolveRawAudioTrack(raw-audio-5) = (%d, %q, %v)", rawPos, rawCanonical, err)
+	}
+}
+
+type recordingLastSegRemuxEngine struct {
+	RemuxEngine
+	mu       sync.Mutex
+	recorded []RemuxSegmentRequest
+}
+
+func (e *recordingLastSegRemuxEngine) RemuxSegment(ctx context.Context, input RemuxInput, req RemuxSegmentRequest) ([]byte, RemuxSegmentResult, error) {
+	e.mu.Lock()
+	e.recorded = append(e.recorded, req)
+	e.mu.Unlock()
+	return e.RemuxEngine.RemuxSegment(ctx, input, req)
+}
+
+func (e *recordingLastSegRemuxEngine) RemuxSegmentToArena(ctx context.Context, input RemuxInput, req RemuxSegmentRequest, arena *segcache.ArenaFile) (RemuxSegmentResult, error) {
+	e.mu.Lock()
+	e.recorded = append(e.recorded, req)
+	e.mu.Unlock()
+	return e.RemuxEngine.RemuxSegmentToArena(ctx, input, req, arena)
+}
+
+func TestFixedAudioGridSetsIsLastSegmentOnFinalAudioSegment(t *testing.T) {
+	mp4Bytes, _ := buildStandardMP4StubFixture("fixed-audio-eof", 3, 2048, 256)
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movie.mp4": mp4Bytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer mem.Close()
+
+	recEngine := &recordingLastSegRemuxEngine{RemuxEngine: newTestRemuxEngine()}
+	signer := newTestSigner(t)
+	svc, err := NewService(Config{
+		Signer:         signer,
+		RemuxEngine:    recEngine,
+		GridDurationMS: 4000,
+		Assets: &mapAssetResolver{
+			backend: mem,
+			assets: map[int64]AssetMeta{
+				920: {
+					AssetID: 920, LibraryID: 1, RelPath: "movie.mp4", Container: "mp4",
+					FileSize: int64(len(mp4Bytes)), DurationMS: 12_000, MediaRevision: 1,
+					Video:       &VideoTrackMeta{Index: 0, Codec: "h264", Width: 640, Height: 360},
+					AudioTracks: []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	// Full-file FixedAudioGrid (3 segments: 0, 1, 2): seg 0 -> IsLastSegment=false, seg 2 -> IsLastSegment=true.
+	tokFull, _, err := signer.Sign(ticket.Claims{
+		AssetID:        920,
+		MediaRevision:  1,
+		UserID:         1,
+		SessionID:      1,
+		FixedAudioGrid: true,
+		AllowedPrefix:  "/media/v1/assets/920/",
+		AuthGen:        1,
+	}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatalf("Sign full: %v", err)
+	}
+	for _, segIdx := range []int{0, 2} {
+		rec := httptest.NewRecorder()
+		url := fmt.Sprintf("/media/v1/assets/920/remux/audio-1/seg/%d.m4s?ticket=%s", segIdx, tokFull)
+		svc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("full seg %d status=%d body=%q", segIdx, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Sub-window FixedAudioGrid [0, 8000ms) (win.active == true): seg 1 -> IsLastSegment=false.
+	tokWin, _, err := signer.Sign(ticket.Claims{
+		AssetID:        920,
+		MediaRevision:  1,
+		UserID:         1,
+		SessionID:      2,
+		FixedAudioGrid: true,
+		SegmentStartMS: 0,
+		SegmentEndMS:   8000,
+		AllowedPrefix:  "/media/v1/assets/920/",
+		AuthGen:        1,
+	}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatalf("Sign window: %v", err)
+	}
+	recWin := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(recWin, httptest.NewRequest(http.MethodGet, "/media/v1/assets/920/remux/audio-1/seg/1.m4s?ticket="+tokWin, nil))
+	if recWin.Code != http.StatusOK {
+		t.Fatalf("sub-window seg 1 status=%d body=%q", recWin.Code, recWin.Body.String())
+	}
+
+	recEngine.mu.Lock()
+	defer recEngine.mu.Unlock()
+	if len(recEngine.recorded) != 3 {
+		t.Fatalf("recorded %d remux calls, want 3", len(recEngine.recorded))
+	}
+	if recEngine.recorded[0].IsLastSegment {
+		t.Fatal("seg 0 of 3 unexpectedly set IsLastSegment=true")
+	}
+	if !recEngine.recorded[1].IsLastSegment {
+		t.Fatal("final FixedAudioGrid seg 2 of 3 must set IsLastSegment=true")
+	}
+	if recEngine.recorded[2].IsLastSegment {
+		t.Fatal("sub-window FixedAudioGrid seg must keep IsLastSegment=false")
 	}
 }

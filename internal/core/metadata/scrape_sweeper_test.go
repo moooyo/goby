@@ -21,10 +21,11 @@ type fakeMetaScrapeRow struct {
 }
 
 type fakeMetaScrapeRepo struct {
-	mu      sync.Mutex
-	now     time.Time
-	rows    []*fakeMetaScrapeRow
-	retries []time.Duration
+	mu            sync.Mutex
+	now           time.Time
+	rows          []*fakeMetaScrapeRow
+	retries       []time.Duration
+	markDoneCalls int
 }
 
 func (r *fakeMetaScrapeRepo) ClaimPendingMetadataScrapeItems(_ context.Context, afterID int64, limit int) ([]PendingMetadataScrapeItem, error) {
@@ -52,6 +53,7 @@ func (r *fakeMetaScrapeRepo) ClaimPendingMetadataScrapeItems(_ context.Context, 
 func (r *fakeMetaScrapeRepo) MarkMetadataScrapeDone(_ context.Context, itemID int64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.markDoneCalls++
 	for _, row := range r.rows {
 		if row.item.ItemID == itemID {
 			row.pending = false
@@ -276,5 +278,143 @@ func TestClaimPendingMetadataScrapeItemsUsesLiteralPartialIndexPredicate(t *test
 	}
 	if strings.Contains(claimPendingMetadataScrapeItemsSQL, "$3") {
 		t.Fatalf("claimPendingMetadataScrapeItemsSQL must not parameterize attempts threshold:\n%s", claimPendingMetadataScrapeItemsSQL)
+	}
+	// O1: single catalog_items UPDATE coalesces metadata, search_updated_at, and scrape completion.
+	for _, want := range []string{
+		"metadata_scrape_pending       = CASE WHEN $20 THEN FALSE",
+		"search_updated_at             = now()",
+	} {
+		if !strings.Contains(saveCatalogItemMetadataSQL, want) {
+			t.Fatalf("saveCatalogItemMetadataSQL missing %q:\n%s", want, saveCatalogItemMetadataSQL)
+		}
+	}
+	// O1: catalog_orderings upsert skips no-op writes with IS DISTINCT FROM.
+	if !strings.Contains(upsertCatalogOrderingsMetadataSQL, "IS DISTINCT FROM") {
+		t.Fatalf("upsertCatalogOrderingsMetadataSQL missing IS DISTINCT FROM guard:\n%s", upsertCatalogOrderingsMetadataSQL)
+	}
+}
+
+func TestMetadataScrapeSweeperHierarchyStagingAndZeroRedundantMarkDone(t *testing.T) {
+	ctx := context.Background()
+	repo := &fakeMetaScrapeRepo{
+		now: time.Now(),
+		rows: []*fakeMetaScrapeRow{
+			// Deliberately unsorted by hierarchy in ascending ItemID order.
+			{item: PendingMetadataScrapeItem{ItemID: 1, Kind: "episode", Title: "Ep 1"}, pending: true},
+			{item: PendingMetadataScrapeItem{ItemID: 2, Kind: "season", Title: "Season 1"}, pending: true},
+			{item: PendingMetadataScrapeItem{ItemID: 3, Kind: "movie", Title: "Missing Movie"}, pending: true},
+			{item: PendingMetadataScrapeItem{ItemID: 4, Kind: "series", Title: "Andor"}, pending: true},
+			{item: PendingMetadataScrapeItem{ItemID: 5, Kind: "album", Title: "OST"}, pending: true},
+		},
+	}
+
+	var (
+		mu    sync.Mutex
+		order []string
+	)
+	sweeper := NewMetadataScrapeSweeper(repo, MetadataScrapeSweeperConfig{
+		BatchSize:   8,
+		Concurrency: 4,
+		Process: func(_ context.Context, item PendingMetadataScrapeItem) error {
+			// Give earlier stages slight work so barrier violations would surface under -race.
+			if item.Kind == "series" || item.Kind == "album" {
+				time.Sleep(5 * time.Millisecond)
+			}
+			mu.Lock()
+			order = append(order, item.Kind)
+			mu.Unlock()
+			if item.ItemID == 3 {
+				return ErrNotFound
+			}
+			return nil
+		},
+	})
+
+	processed, nextID, more, err := sweeper.SweepOnce(ctx, 0)
+	if err != nil || processed != 5 || nextID != 5 || more {
+		t.Fatalf("SweepOnce = (%d, %d, %v, %v), want (5, 5, false, nil)", processed, nextID, more, err)
+	}
+	if len(order) != 5 {
+		t.Fatalf("order = %v, want 5 items", order)
+	}
+	// Stage 0 (series, album) must finish before Stage 1 (season), which must finish before Stage 2 (episode, movie).
+	for i := 0; i < 2; i++ {
+		if order[i] != "series" && order[i] != "album" {
+			t.Fatalf("expected stage 0 container at index %d, got order=%v", i, order)
+		}
+	}
+	if order[2] != "season" {
+		t.Fatalf("expected stage 1 season at index 2, got order=%v", order)
+	}
+	for i := 3; i < 5; i++ {
+		if order[i] != "episode" && order[i] != "movie" {
+			t.Fatalf("expected stage 2 leaf at index %d, got order=%v", i, order)
+		}
+	}
+	// Only the ErrNotFound item (ID 3) should trigger MarkMetadataScrapeDone; the 4 successful items must not.
+	if repo.markDoneCalls != 1 {
+		t.Fatalf("MarkMetadataScrapeDone calls = %d, want 1 (only ErrNotFound item)", repo.markDoneCalls)
+	}
+}
+
+type captureReqProvider struct {
+	name    string
+	lastReq ProviderMetadataRequest
+	doc     metacodec.CanonicalMetadata
+}
+
+func (p *captureReqProvider) Name() string { return p.name }
+func (p *captureReqProvider) Search(context.Context, ProviderSearchRequest) ([]ProviderCandidate, error) {
+	return nil, nil
+}
+func (p *captureReqProvider) Fetch(_ context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, error) {
+	p.lastReq = req
+	return p.doc, nil
+}
+
+func TestReidentifyItemPopulatesSeasonEpisodeFromOrderings(t *testing.T) {
+	ctx := context.Background()
+	repo := &memMetadataRepo{items: make(map[int64]StoredMetadata)}
+	// Seed an episode with both absolute and aired orderings (aired must win).
+	if _, err := repo.Save(ctx, 201, metacodec.CanonicalMetadata{
+		Kind:  metacodec.KindEpisode,
+		Title: "Kassa",
+		Orderings: []metacodec.Ordering{
+			{Scheme: "absolute", GroupNum: 0, ItemNum: 15},
+			{Scheme: "aired", GroupNum: 2, ItemNum: 3},
+		},
+	}, nil); err != nil {
+		t.Fatalf("seed episode: %v", err)
+	}
+	// Seed a season item.
+	if _, err := repo.Save(ctx, 202, metacodec.CanonicalMetadata{
+		Kind:  metacodec.KindSeason,
+		Title: "Season 2",
+		Orderings: []metacodec.Ordering{
+			{Scheme: "aired", GroupNum: 2, ItemNum: 2},
+		},
+	}, nil); err != nil {
+		t.Fatalf("seed season: %v", err)
+	}
+
+	prov := &captureReqProvider{
+		name: "tmdb",
+		doc:  metacodec.CanonicalMetadata{Kind: metacodec.KindEpisode, Title: "Reidentified"},
+	}
+	svc := NewService(repo, nil, WithProvider(prov))
+
+	if _, _, err := svc.ReidentifyItem(ctx, 201, "tmdb", "83867", false); err != nil {
+		t.Fatalf("ReidentifyItem episode: %v", err)
+	}
+	if prov.lastReq.SeasonNumber != 2 || prov.lastReq.EpisodeNumber != 3 || prov.lastReq.ItemID != 201 {
+		t.Fatalf("episode reidentify req = %+v, want SeasonNumber=2 EpisodeNumber=3 ItemID=201", prov.lastReq)
+	}
+
+	prov.doc.Kind = metacodec.KindSeason
+	if _, _, err := svc.ReidentifyItem(ctx, 202, "tmdb", "83867", false); err != nil {
+		t.Fatalf("ReidentifyItem season: %v", err)
+	}
+	if prov.lastReq.SeasonNumber != 2 || prov.lastReq.EpisodeNumber != 0 || prov.lastReq.ItemID != 202 {
+		t.Fatalf("season reidentify req = %+v, want SeasonNumber=2 EpisodeNumber=0 ItemID=202", prov.lastReq)
 	}
 }

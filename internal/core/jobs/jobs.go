@@ -48,13 +48,12 @@ const (
 
 // Common job kinds across homogeneous goby nodes.
 const (
-	KindLibraryScan      = "library_scan"
-	KindAssetLocalIngest = "asset_local_ingest"
-	KindSidecarImport    = "sidecar_import"
-	KindMetadataScrape   = "metadata_scrape"
-	KindSubtitleExtract  = "subtitle_extract"
-	KindProbeMedia       = "probe_media"
-	KindMediaAnalysis    = "media_analysis"
+	KindLibraryScan     = "library_scan"
+	KindSidecarImport   = "sidecar_import"
+	KindMetadataScrape  = "metadata_scrape"
+	KindSubtitleExtract = "subtitle_extract"
+	KindProbeMedia      = "probe_media"
+	KindMediaAnalysis   = "media_analysis"
 )
 
 // Job represents one unit of work claimed via PostgreSQL FOR UPDATE SKIP LOCKED.

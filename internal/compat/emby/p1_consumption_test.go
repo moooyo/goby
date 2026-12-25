@@ -28,22 +28,44 @@ import (
 type p1EntityCatalogRepo struct {
 	*testCatalogRepo
 	entities map[int64]catalog.EntitySummary
+	// optional per-entity library ID for RBAC verification; 0 means visible to any library.
+	entityLib map[int64]int64
 }
 
-func (r *p1EntityCatalogRepo) GetEntity(_ context.Context, entityID int64) (catalog.EntitySummary, error) {
+func (r *p1EntityCatalogRepo) GetEntity(_ context.Context, access catalog.UserAccess, entityID int64) (catalog.EntitySummary, error) {
 	ent, ok := r.entities[entityID]
 	if !ok {
+		return catalog.EntitySummary{}, catalog.ErrNotFound
+	}
+	if libID := r.entityLib[entityID]; libID > 0 && !access.AllowsLibrary(libID) {
 		return catalog.EntitySummary{}, catalog.ErrNotFound
 	}
 	return ent, nil
 }
 
-func (r *p1EntityCatalogRepo) ListEntities(_ context.Context, _ catalog.UserAccess, kind string, limit, offset int) ([]catalog.EntitySummary, int, error) {
+func (r *p1EntityCatalogRepo) ListEntities(ctx context.Context, access catalog.UserAccess, kind string, limit, offset int) ([]catalog.EntitySummary, int, error) {
+	return r.ListEntitiesFiltered(ctx, access, kind, "", "", limit, offset)
+}
+
+func (r *p1EntityCatalogRepo) ListEntitiesFiltered(_ context.Context, access catalog.UserAccess, kind, searchTerm, nameStartsWith string, limit, offset int) ([]catalog.EntitySummary, int, error) {
+	searchLower := strings.ToLower(strings.TrimSpace(searchTerm))
+	prefixLower := strings.ToLower(strings.TrimSpace(nameStartsWith))
 	var all []catalog.EntitySummary
 	for _, ent := range r.entities {
-		if kind == "" || strings.EqualFold(ent.Kind, kind) {
-			all = append(all, ent)
+		if libID := r.entityLib[ent.ID]; libID > 0 && !access.AllowsLibrary(libID) {
+			continue
 		}
+		if kind != "" && !strings.EqualFold(ent.Kind, kind) {
+			continue
+		}
+		lowerName := strings.ToLower(ent.Name)
+		if searchLower != "" && !strings.Contains(lowerName, searchLower) {
+			continue
+		}
+		if prefixLower != "" && !strings.HasPrefix(lowerName, prefixLower) {
+			continue
+		}
+		all = append(all, ent)
 	}
 	total := len(all)
 	if offset >= total {
@@ -336,12 +358,19 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 		t.Fatalf("unexpected album drill-down items: %+v", albumItems)
 	}
 
-	// 4. Actor portrait serves entity ImageBlobKey instead of 404.
-	personHex := EncodeHex32(9001)
+	// 4. Actor portrait serves entity ImageBlobKey via disjoint entity hex32 ID instead of 404,
+	//    and enforces RBAC against users without access to the entity's library.
+	personHex := EncodeEntityID(9001)
 	imgRec := doReq(http.MethodGet, "/emby/Items/"+personHex+"/Images/Primary", tok1, nil)
 	if imgRec.Code != http.StatusOK || !strings.HasPrefix(imgRec.Header().Get("Content-Type"), "image/") || len(imgRec.Body.Bytes()) == 0 {
 		t.Fatalf("actor portrait status=%d ct=%q len=%d body=%s", imgRec.Code, imgRec.Header().Get("Content-Type"), imgRec.Body.Len(), imgRec.Body.String())
 	}
+	catRepo.entityLib = map[int64]int64{9001: 99} // library 99 not granted to listener
+	deniedImgRec := doReq(http.MethodGet, "/emby/Items/"+personHex+"/Images/Primary", tok1, nil)
+	if deniedImgRec.Code != http.StatusNotFound {
+		t.Fatalf("unauthorized entity portrait status=%d, want 404 (body=%s)", deniedImgRec.Code, deniedImgRec.Body.String())
+	}
+	catRepo.entityLib = nil
 
 	// 5. Missing Emby consumption routes: /Users/Me, /Genres, /Persons, /Studios, /Items/Filters.
 	meRec := doReq(http.MethodGet, "/emby/Users/Me", tok1, nil)
@@ -374,6 +403,20 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 		if res.TotalRecordCount != 1 || len(res.Items) != 1 || res.Items[0].Type != tc.wantType || res.Items[0].Name != tc.wantName {
 			t.Fatalf("GET %s unexpected result: %+v", tc.path, res)
 		}
+		if _, isEnt := DecodeEntityID(res.Items[0].ID); !isEnt {
+			t.Fatalf("GET %s returned non-entity ID %q", tc.path, res.Items[0].ID)
+		}
+	}
+	filteredPersonsRec := doReq(http.MethodGet, "/emby/Persons?SearchTerm=matthew&NameStartsWith=m", tok1, nil)
+	if filteredPersonsRec.Code != http.StatusOK {
+		t.Fatalf("GET filtered /emby/Persons status=%d body=%s", filteredPersonsRec.Code, filteredPersonsRec.Body.String())
+	}
+	var filteredPersons itemsResultDto
+	if err := json.Unmarshal(filteredPersonsRec.Body.Bytes(), &filteredPersons); err != nil {
+		t.Fatalf("unmarshal filtered /emby/Persons: %v", err)
+	}
+	if filteredPersons.TotalRecordCount != 1 || len(filteredPersons.Items) != 1 || filteredPersons.Items[0].ID != personHex {
+		t.Fatalf("GET filtered /emby/Persons unexpected result: %+v", filteredPersons)
 	}
 
 	filtersRec := doReq(http.MethodGet, "/emby/Items/Filters", tok1, nil)

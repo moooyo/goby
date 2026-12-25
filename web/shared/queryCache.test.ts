@@ -5,6 +5,8 @@ import {
   bindRealtimeInvalidation,
   resolveQueryEffectAction,
   serializeQueryKey,
+  syncPreviousQueryData,
+  type PreviousQueryDataTracker,
   type QueryEffectTracker,
 } from './queryCache.ts';
 import {
@@ -606,4 +608,51 @@ test('useQuery with staleTimeMs: 0 fetches once on mount and refetches only on i
   assert.equal(cache.getQueryData<string>('item:2'), 'item:2#4');
 
   unsub();
+});
+
+test('QueryCache.clearGeneration wipes keepPreviousData tracker on clear() so logout never leaks User A data to User B', () => {
+  const cache = new QueryCache({ defaultStaleTimeMs: 30_000 });
+  assert.equal(cache.clearGeneration, 0);
+
+  const tracker: PreviousQueryDataTracker<{ owner: string; items: string[] }> = {
+    cache,
+    clearGeneration: cache.clearGeneration,
+    data: undefined,
+  };
+
+  // User A loads home data.
+  cache.setQueryData('home', { owner: 'userA', items: ['Private A'] });
+  const snapA = cache.getSnapshot<{ owner: string; items: string[] }>('home');
+  assert.deepEqual(syncPreviousQueryData(tracker, cache, snapA), {
+    owner: 'userA',
+    items: ['Private A'],
+  });
+
+  // Normal key change (e.g. page 2 before data arrives) without clear() keeps previous data.
+  const emptyPage2Snap = cache.getSnapshot<{ owner: string; items: string[] }>('home:page2');
+  assert.equal(emptyPage2Snap.hasData, false);
+  assert.deepEqual(syncPreviousQueryData(tracker, cache, emptyPage2Snap), {
+    owner: 'userA',
+    items: ['Private A'],
+  });
+
+  // Logout calls cache.clear() -> clearGeneration advances and wipes previousData immediately.
+  cache.clear();
+  assert.equal(cache.clearGeneration, 1);
+
+  const clearedSnap = cache.getSnapshot<{ owner: string; items: string[] }>('home');
+  assert.equal(clearedSnap.hasData, false);
+  assert.equal(syncPreviousQueryData(tracker, cache, clearedSnap), undefined);
+
+  // User B logs in: before User B's fetch completes, previousData stays undefined (no User A leak).
+  cache.clear();
+  assert.equal(cache.clearGeneration, 2);
+  assert.equal(syncPreviousQueryData(tracker, cache, cache.getSnapshot('home')), undefined);
+
+  // Once User B's data arrives, tracker stores User B's data under the new clearGeneration.
+  cache.setQueryData('home', { owner: 'userB', items: ['Public B'] });
+  assert.deepEqual(syncPreviousQueryData(tracker, cache, cache.getSnapshot('home')), {
+    owner: 'userB',
+    items: ['Public B'],
+  });
 });

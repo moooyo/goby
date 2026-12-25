@@ -160,24 +160,17 @@ func (s *Service) List(ctx context.Context, actor Actor, filter ListFilter) ([]C
 	return cols, total, nil
 }
 
-// Update modifies mutable metadata on a collection. Requires edit access;
-// changing visibility additionally requires owner or admin privileges.
-func (s *Service) Update(ctx context.Context, actor Actor, collectionID int64, input UpdateInput) (Collection, error) {
-	if err := s.ensureRepo(); err != nil {
-		return Collection{}, err
-	}
-	if collectionID <= 0 {
-		return Collection{}, ErrInvalidInput
-	}
-	detail, err := s.repo.GetDetail(ctx, collectionID)
-	if err != nil {
-		return Collection{}, err
-	}
-	if !canEdit(actor, detail.Collection, detail.Shares) {
+// transactionalUpdateRepository is an optional Repository extension implemented
+// by *PGRepository that locks the collection row FOR UPDATE, verifies actor ACLs
+// inside the same transaction, and applies UpdateInput atomically without TOCTOU.
+type transactionalUpdateRepository interface {
+	UpdateAuthorized(ctx context.Context, actor Actor, collectionID int64, input UpdateInput, now time.Time) (Collection, error)
+}
+
+func applyCollectionUpdate(actor Actor, col Collection, shares []Share, input UpdateInput, now time.Time) (Collection, error) {
+	if !canEdit(actor, col, shares) {
 		return Collection{}, ErrForbidden
 	}
-
-	col := detail.Collection
 	if input.Visibility != nil {
 		if !canManage(actor, col) {
 			return Collection{}, ErrForbidden
@@ -193,9 +186,10 @@ func (s *Service) Update(ctx context.Context, actor Actor, collectionID int64, i
 		if title == "" {
 			return Collection{}, ErrInvalidInput
 		}
+		oldDefault := normalizeSortTitle(col.Title, "")
 		col.Title = title
-		if input.SortTitle == nil {
-			col.SortTitle = normalizeSortTitle(title, col.SortTitle)
+		if input.SortTitle == nil && (col.SortTitle == "" || strings.EqualFold(strings.TrimSpace(col.SortTitle), oldDefault)) {
+			col.SortTitle = normalizeSortTitle(title, "")
 		}
 	}
 	if input.SortTitle != nil {
@@ -207,7 +201,37 @@ func (s *Service) Update(ctx context.Context, actor Actor, collectionID int64, i
 	if input.PosterBlobKey != nil {
 		col.PosterBlobKey = strings.TrimSpace(*input.PosterBlobKey)
 	}
-	col.UpdatedAt = s.now().UTC()
+	col.UpdatedAt = now.UTC()
+	return col, nil
+}
+
+// Update modifies mutable metadata on a collection. Requires edit access;
+// changing visibility additionally requires owner or admin privileges.
+func (s *Service) Update(ctx context.Context, actor Actor, collectionID int64, input UpdateInput) (Collection, error) {
+	if err := s.ensureRepo(); err != nil {
+		return Collection{}, err
+	}
+	if collectionID <= 0 {
+		return Collection{}, ErrInvalidInput
+	}
+	now := s.now().UTC()
+	if txRepo, ok := s.repo.(transactionalUpdateRepository); ok {
+		updated, err := txRepo.UpdateAuthorized(ctx, actor, collectionID, input, now)
+		if err != nil {
+			return Collection{}, err
+		}
+		updated.CanEdit = true
+		return updated, nil
+	}
+
+	detail, err := s.repo.GetDetail(ctx, collectionID)
+	if err != nil {
+		return Collection{}, err
+	}
+	col, err := applyCollectionUpdate(actor, detail.Collection, detail.Shares, input, now)
+	if err != nil {
+		return Collection{}, err
+	}
 
 	updated, err := s.repo.Update(ctx, col)
 	if err != nil {

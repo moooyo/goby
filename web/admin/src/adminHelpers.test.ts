@@ -12,6 +12,7 @@ import {
   buildUserPolicyUpdateRequest,
   classifyWebhookIngestError,
   deriveRecentLibraryScans,
+  enqueueAllLibraryScans,
   formatJobKindLabel,
   formatJobStateLabel,
   formatLibraryKindLabel,
@@ -359,4 +360,60 @@ test('Chinese display formatters format kinds, states, scan summaries, and relat
   assert.equal(formatScanAllSummaryZh(3, 0, 0).tone, 'ok');
   assert.equal(formatScanAllSummaryZh(2, 0, 1).tone, 'warn');
   assert.equal(formatScanAllSummaryZh(0, 0, 2).tone, 'err');
+});
+
+test('enqueueAllLibraryScans dispatches all library scan requests concurrently and tallies results', async () => {
+  const libs: LibrarySummary[] = [
+    { id: 1, name: 'Movies', kind: 'movie', storage_uri: '/movies', item_count: 10 },
+    { id: 2, name: 'Series', kind: 'tv', storage_uri: '/series', item_count: 20 },
+    { id: 3, name: 'Music', kind: 'music', storage_uri: '/music', item_count: 30 },
+  ];
+
+  const started: number[] = [];
+  const finished: Array<{ id: number; completed: number; total: number }> = [];
+  const resolvers: Array<() => void> = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const mockClient = {
+    enqueueLibraryScan(libraryId: number) {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise<{ library_id: number; job_id: number; kind: string; enqueued: boolean }>(
+        (resolve, reject) => {
+          resolvers.push(() => {
+            inFlight -= 1;
+            if (libraryId === 1) {
+              resolve({ library_id: 1, job_id: 101, kind: 'library_scan', enqueued: true });
+            } else if (libraryId === 2) {
+              resolve({ library_id: 2, job_id: 102, kind: 'library_scan', enqueued: false });
+            } else {
+              reject(new Error('offline'));
+            }
+          });
+        },
+      );
+    },
+  };
+
+  const scanPromise = enqueueAllLibraryScans(mockClient, libs, {
+    force: true,
+    onLibraryStart: (lib) => started.push(lib.id),
+    onLibraryFinish: (lib, completed, total) => finished.push({ id: lib.id, completed, total }),
+  });
+
+  // All 3 requests must be dispatched concurrently before any resolves.
+  assert.deepEqual(started, [1, 2, 3]);
+  assert.equal(maxInFlight, 3);
+
+  for (const r of resolvers) r();
+  const outcome = await scanPromise;
+
+  assert.equal(outcome.enqueued, 1);
+  assert.equal(outcome.deduplicated, 1);
+  assert.equal(outcome.failed, 1);
+  assert.equal(outcome.results.length, 2);
+  assert.equal(finished.length, 3);
+  assert.equal(finished[2]?.completed, 3);
+  assert.equal(finished[2]?.total, 3);
 });

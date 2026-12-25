@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 )
 
 // ErrNoCompatibleEncoder is returned when the intersection of client output
@@ -604,8 +606,9 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	toneMapSDR := false
 	if video != nil {
 		if video.DolbyVision {
-			canKeepHDR := clientSupportsVideoDV(client, targetVideo) ||
-				(clientSupportsVideoHDR(client, targetVideo) && hasHDR10CompatibleBaseLayer(*video))
+			// Tier-3 transcode never re-synthesizes DV RPU; align with hwspec.ShouldPreserveHDR
+			// and only preserve 10-bit HDR10 when the DV stream has an HDR10-compatible base layer.
+			canKeepHDR := clientSupportsVideoHDR(client, targetVideo) && hasHDR10CompatibleBaseLayer(*video)
 			toneMapSDR = !canKeepHDR || targetBitDepth < 10
 		} else if video.HDR {
 			toneMapSDR = !clientSupportsVideoHDR(client, targetVideo) || targetBitDepth < 10
@@ -1215,12 +1218,7 @@ func resolvedBitDepth(bitDepth int) int {
 // and DVBLCompatID == 0) and Profile 5 (IPTPQc2) return false conservatively so
 // they require DV support or SDR tone-mapping.
 func hasHDR10CompatibleBaseLayer(v VideoStream) bool {
-	if !v.DolbyVision || v.DVProfile == 5 {
-		return false
-	}
-	return v.DVBLCompatID == 1 ||
-		v.DVProfile == 7 ||
-		(v.DVProfile == 8 && v.DVBLCompatID == 0)
+	return v.DolbyVision && hwspec.IsHDR10CompatibleDolbyVision(v.DVProfile, v.DVBLCompatID)
 }
 
 func isDirectVideoCompatible(v *VideoStream, c ClientCapability, maxBitrate, totalBitrate int64) bool {
@@ -1422,21 +1420,11 @@ func hasCodec(list []string, target string) bool {
 }
 
 func normalize(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	switch s {
-	case "avc", "avc1":
-		return "h264"
-	case "h265", "hvc1", "hev1":
-		return "hevc"
-	case "ac-3":
-		return "ac3"
-	case "ec-3":
-		return "eac3"
-	case "matroska":
+	c := hwspec.NormalizeCodec(s)
+	if c == "matroska" {
 		return "mkv"
-	default:
-		return s
 	}
+	return c
 }
 
 func minPositive(a, b int64) int64 {

@@ -1111,6 +1111,7 @@ func TestPlaybackSessionPerTrackSubtitleFontURLs(t *testing.T) {
 					{AssetID: 701, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
 					{AssetID: 701, StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true},
 					{AssetID: 701, StreamIndex: 2, Kind: "subtitle", Codec: "ass", Language: "zh", BlobKey: assKey, IsDefault: true},
+					{AssetID: 701, StreamIndex: 3, Kind: "subtitle", Codec: "ass", Language: "en", BlobKey: assKey},
 				},
 				Attachments: []catalog.MediaAttachment{
 					{AssetID: 701, Filename: "SubFont.ttf", MimeType: "font/ttf", BlobKey: fontKey1},
@@ -1215,8 +1216,11 @@ func TestPlaybackSessionPerTrackSubtitleFontURLs(t *testing.T) {
 	if err := json.Unmarshal(sessRec.Body.Bytes(), &sess); err != nil {
 		t.Fatalf("decode session: %v", err)
 	}
-	if len(sess.SubtitleTracks) != 1 || len(sess.SubtitleTracks[0].FontURLs) != 1 {
-		t.Fatalf("expected 1 per-track font_url on ASS subtitle, got %+v", sess.SubtitleTracks)
+	if len(sess.SubtitleTracks) != 2 || len(sess.SubtitleTracks[0].FontURLs) != 1 || len(sess.SubtitleTracks[1].FontURLs) != 0 {
+		t.Fatalf("expected per-track font_urls only on selected ASS track 2 (and omitted on unselected track 3), got %+v", sess.SubtitleTracks)
+	}
+	if len(sess.FontURLs) != 1 {
+		t.Fatalf("expected session-level fallback font_urls populated once, got %v", sess.FontURLs)
 	}
 	subFontURL := sess.SubtitleTracks[0].FontURLs[0]
 	if !strings.Contains(subFontURL, "/media/v1/assets/701/sub/2/fonts/"+fontKey1) {

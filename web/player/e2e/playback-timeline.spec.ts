@@ -745,9 +745,9 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
     const seekFirstBuf = await seekFirstRes.body();
     const seekMoof = parseSegmentMoof(new Uint8Array(seekFirstBuf));
     const seekTiming = primaryTrackTfdtMs(seekMoof, trackTimescales);
-    // Chunked 4s CMAF uses canonical ChunkedSequenceStride=64 per segment (segIdx*64+1);
+    // Chunked 4s CMAF uses canonical ChunkedSequenceStride=1024 per segment (segIdx*1024+1);
     // single-fragment mode uses segIdx+1. Either way, sequence is strictly canonical.
-    const validFirstSeq = (idx: number): number[] => [idx + 1, idx * 64 + 1];
+    const validFirstSeq = (idx: number): number[] => [idx + 1, idx * 1024 + 1];
     expect(validFirstSeq(seekIdx)).toContain(seekMoof.sequenceNumber);
     expect(
       Math.abs(seekTiming.tfdtMs - expectedSeekStartMs),

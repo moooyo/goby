@@ -1121,7 +1121,7 @@ func (r *PGRepository) QueryFacets(
 					SELECT e.name AS g
 					FROM scoped
 					JOIN item_entities ie ON ie.item_id = scoped.id
-					JOIN entities e ON e.id = ie.entity_id AND lower(e.kind) = 'genre'
+					JOIN entities e ON e.id = ie.entity_id AND e.kind = 'genre'
 				) all_genres
 				WHERE btrim(g) <> ''
 			),

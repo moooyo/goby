@@ -76,7 +76,7 @@ type Repository interface {
 	UpdateUserPolicy(ctx context.Context, userID int64, update PolicyUpdate, now time.Time) (User, error)
 	UpdateUserUIPrefs(ctx context.Context, userID int64, uiPrefs map[string]any, now time.Time) (User, error)
 	SetLibraryGrants(ctx context.Context, userID int64, libraryIDs []int64, now time.Time) (User, error)
-	UpdatePasswordHash(ctx context.Context, userID int64, passwordHash string, now time.Time) (UserAuthState, error)
+	UpdatePasswordHash(ctx context.Context, userID int64, passwordHash string, now time.Time) (UserAuthState, []int64, error)
 	SetUserDisabled(ctx context.Context, userID int64, disabled bool, now time.Time) (UserAuthState, error)
 	DeleteUser(ctx context.Context, userID int64, now time.Time) (UserAuthState, error)
 
@@ -414,13 +414,18 @@ type startupAuthStateLoader interface {
 	loadStartupAuthStates(ctx context.Context, visit func([]UserAuthState)) error
 }
 
-// WarmRevocations loads exceptional UserAuthState snapshots into the in-memory
-// RevocationCache at single-instance startup.
+type startupRevokedSessionLoader interface {
+	loadStartupRevokedSessions(ctx context.Context, since time.Time, ttl time.Duration, visit func([]RevocationEntry)) error
+}
+
+// WarmRevocations loads exceptional UserAuthState snapshots and recently
+// revoked sessions into the in-memory RevocationCache at startup.
 func (s *Service) WarmRevocations(ctx context.Context) error {
 	return s.warmRevocations(ctx)
 }
 
-// WarmRevocationsFull reloads exceptional UserAuthState snapshots into memory.
+// WarmRevocationsFull reloads exceptional UserAuthState snapshots and recently
+// revoked sessions into memory.
 func (s *Service) WarmRevocationsFull(ctx context.Context) error {
 	return s.warmRevocations(ctx)
 }
@@ -453,6 +458,17 @@ func (s *Service) warmRevocations(ctx context.Context) error {
 		loadBatch(states)
 	}
 	s.revocations.ReconcileExplicitUsers(disabledIDs)
+
+	if sessLoader, ok := s.repo.(startupRevokedSessionLoader); ok {
+		ttl := s.revocationTTL
+		if ttl <= 0 {
+			ttl = DefaultRevocationTTL
+		}
+		since := s.now().UTC().Add(-ttl)
+		if err := sessLoader.loadStartupRevokedSessions(ctx, since, ttl, s.revocations.LoadSnapshot); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -651,9 +667,10 @@ func (s *Service) DeleteUser(ctx context.Context, userID int64) error {
 	return nil
 }
 
-// ResetPassword hashes newPassword with bcrypt, updates users.password_hash
-// while incrementing auth_gen, applies the updated UserAuthState, and revokes
-// all active sessions for userID for security.
+// ResetPassword hashes newPassword with bcrypt, atomically updates
+// users.password_hash (incrementing auth_gen) and revokes all active sessions
+// for userID inside a single transaction, then applies the updated
+// UserAuthState and session revocations in memory.
 func (s *Service) ResetPassword(ctx context.Context, userID int64, newPassword string) error {
 	if s == nil || s.repo == nil {
 		return errNilRepository
@@ -669,19 +686,18 @@ func (s *Service) ResetPassword(ctx context.Context, userID int64, newPassword s
 		return fmt.Errorf("identity: hash password: %w", err)
 	}
 	now := s.now().UTC()
-	st, err := s.repo.UpdatePasswordHash(ctx, userID, string(hash), now)
+	st, revokedIDs, err := s.repo.UpdatePasswordHash(ctx, userID, string(hash), now)
 	if err != nil {
 		return err
 	}
 	s.broadcastUserAuthState(RevocationUser, st)
-	sessions, err := s.repo.ListUserSessions(ctx, userID, now)
-	if err != nil {
-		return err
-	}
-	for _, sess := range sessions {
-		if err := s.RevokeSession(ctx, sess.ID); err != nil && !errors.Is(err, ErrNotFound) {
-			return err
-		}
+	exp := now.Add(s.revocationTTL)
+	for _, sid := range revokedIDs {
+		s.applyRevocation(RevocationEntry{
+			Scope:     RevocationSession,
+			TargetID:  sid,
+			ExpiresAt: exp,
+		})
 	}
 	return nil
 }

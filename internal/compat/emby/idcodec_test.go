@@ -67,6 +67,67 @@ func TestCollectionIDDisjointFromCatalogID(t *testing.T) {
 	}
 }
 
+func TestDisjointIDNamespaces(t *testing.T) {
+	itemHex := EncodeHex32(42)
+	colHex := encodeEmbyCollectionID(42)
+	libHex := EncodeLibraryID(42)
+	entHex := EncodeEntityID(42)
+
+	all := map[string]string{
+		"item":       itemHex,
+		"collection": colHex,
+		"library":    libHex,
+		"entity":     entHex,
+	}
+	seen := make(map[string]string, len(all))
+	for kind, encoded := range all {
+		if len(encoded) != hexIDLen {
+			t.Fatalf("%s ID %q len = %d, want %d", kind, encoded, len(encoded), hexIDLen)
+		}
+		if prev, dup := seen[encoded]; dup {
+			t.Fatalf("%s ID collided with %s ID: %q", kind, prev, encoded)
+		}
+		seen[encoded] = kind
+	}
+
+	if got, ok := DecodeLibraryID(libHex); !ok || got != 42 {
+		t.Fatalf("DecodeLibraryID(%q) = (%d, %v), want (42, true)", libHex, got, ok)
+	}
+	if got, ok := DecodeEntityID(entHex); !ok || got != 42 {
+		t.Fatalf("DecodeEntityID(%q) = (%d, %v), want (42, true)", entHex, got, ok)
+	}
+	for _, foreign := range []string{itemHex, colHex, entHex} {
+		if _, ok := DecodeLibraryID(foreign); ok {
+			t.Fatalf("DecodeLibraryID unexpectedly accepted %q", foreign)
+		}
+	}
+	for _, foreign := range []string{itemHex, colHex, libHex} {
+		if _, ok := DecodeEntityID(foreign); ok {
+			t.Fatalf("DecodeEntityID unexpectedly accepted %q", foreign)
+		}
+	}
+	for _, foreign := range []string{colHex, libHex, entHex} {
+		if _, err := DecodeHex32(foreign); err == nil {
+			t.Fatalf("DecodeHex32 unexpectedly accepted %q", foreign)
+		}
+	}
+
+	// Standard third-party UUID PlaySessionId derives deterministically and stays scoped per user/session.
+	uuid := "550e8400-e29b-41d4-a716-446655440000"
+	id1, derived1, ok1 := parseOrDerivePlaySessionID(uuid, 7, 10)
+	id2, derived2, ok2 := parseOrDerivePlaySessionID(strings.ToUpper(uuid), 7, 10)
+	idOtherUser, _, ok3 := parseOrDerivePlaySessionID(uuid, 8, 10)
+	if !ok1 || !derived1 || !ok2 || !derived2 || id1 <= 0 || id1 != id2 {
+		t.Fatalf("parseOrDerivePlaySessionID UUID deterministic check failed: (%d,%v,%v) vs (%d,%v,%v)", id1, derived1, ok1, id2, derived2, ok2)
+	}
+	if !ok3 || idOtherUser == id1 {
+		t.Fatalf("expected distinct derived PlaySessionId across users: got %d vs %d", id1, idOtherUser)
+	}
+	if parsed, derived, ok := parseOrDerivePlaySessionID(itemHex, 7, 10); !ok || derived || parsed != 42 {
+		t.Fatalf("parseOrDerivePlaySessionID(hex32) = (%d, %v, %v), want (42, false, true)", parsed, derived, ok)
+	}
+}
+
 func BenchmarkAppendHex32(b *testing.B) {
 	var buf [32]byte
 	b.ReportAllocs()

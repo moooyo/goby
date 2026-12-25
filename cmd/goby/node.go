@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,7 +154,7 @@ func fillPGDependencies(cfg Config, pools *pg.Pools, storageReg *storage.Backend
 		var fgCatalogRepo *catalog.PGRepository
 		getFGCatalogRepo := func() *catalog.PGRepository {
 			if fgCatalogRepo == nil {
-				fgCatalogRepo = catalog.NewPGRepository(fg)
+				fgCatalogRepo = catalog.NewPGRepositoryWithMaintenance(fg, pools.Background)
 			}
 			return fgCatalogRepo
 		}
@@ -247,9 +248,10 @@ type nodeBuilder struct {
 	deps     Dependencies
 	logger   *slog.Logger
 	nowFn    func() time.Time
-	lc       *lifecycleGroup
-	pressure pressureRegistry
-	apiSink  atomic.Pointer[apiv1.Handler]
+	lc           *lifecycleGroup
+	pressure     pressureRegistry
+	apiSink      atomic.Pointer[apiv1.Handler]
+	playbackSink atomic.Pointer[playback.SessionFacade]
 
 	// Stage 1: storage & catalog
 	customBlobs     blob.Store
@@ -394,6 +396,19 @@ func (b *nodeBuilder) buildStorageAndCatalog() error {
 		if h := b.apiSink.Load(); h != nil {
 			h.NotifyRevocation(ev)
 		}
+		if ev.Clear || ev.RefreshTokenOnly {
+			return
+		}
+		if pf := b.playbackSink.Load(); pf != nil {
+			switch {
+			case ev.Scope == identity.RevocationSession && ev.TargetID > 0:
+				pf.ReleaseLogin(context.Background(), 0, ev.TargetID)
+			case ev.AuthState != nil && ev.AuthState.Disabled && ev.AuthState.UserID > 0:
+				pf.ReleaseUser(context.Background(), ev.AuthState.UserID)
+			case ev.Scope == identity.RevocationUser && ev.AuthState == nil && ev.TargetID > 0:
+				pf.ReleaseUser(context.Background(), ev.TargetID)
+			}
+		}
 	})
 	b.lc.Add("identity",
 		func(ctx context.Context) error {
@@ -411,8 +426,6 @@ func (b *nodeBuilder) buildStorageAndCatalog() error {
 
 	b.searchRuntime = catalog.NewSearchRuntime(catalog.SearchRuntimeConfig{
 		NodeID:      b.cfg.NodeID,
-		BinPath:     b.cfg.SearchBin,
-		IndexDir:    b.cfg.SearchIndexDir,
 		SearchStore: b.deps.SearchCatalogRepo,
 		CatalogRepo: b.deps.CatalogRepo,
 		Catalog:     b.catalog,
@@ -532,6 +545,12 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 	}
 	if schedCfg.MaxPoolSlots <= 0 && b.helperRT.VideoPool != nil {
 		schedCfg.MaxPoolSlots = b.helperRT.VideoPool.PoolSize()
+	} else if b.helperRT.VideoPool != nil && b.helperRT.VideoPool.PoolSize() > 0 && schedCfg.MaxPoolSlots > b.helperRT.VideoPool.PoolSize() {
+		b.logger.Warn("clamping scheduler max_pool_slots to video warm pool size",
+			"configured_max_pool_slots", schedCfg.MaxPoolSlots,
+			"video_pool_size", b.helperRT.VideoPool.PoolSize(),
+		)
+		schedCfg.MaxPoolSlots = b.helperRT.VideoPool.PoolSize()
 	}
 	if schedCfg.QueueTimeout <= 0 && b.cfg.QueueTimeout > 0 {
 		schedCfg.QueueTimeout = b.cfg.QueueTimeout
@@ -552,11 +571,16 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 		return err
 	}
 
+	var burnSubDir string
+	if dir := strings.TrimSpace(b.cfg.BlobDir); dir != "" {
+		burnSubDir = filepath.Join(dir, "burn-subs")
+	}
 	transcodeAdapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
 		Scheduler:    b.scheduler,
 		CustomBlobs:  b.customBlobs,
 		DerivedBlobs: b.derivedBlobs,
 		SharedFonts:  sharedFonts,
+		BurnSubDir:   burnSubDir,
 		Now:          b.nowFn,
 		Logger:       b.logger,
 	})
@@ -597,21 +621,7 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 		b.mediaPlane.SetExternalFontFileSubsetter(func(rctx context.Context, inFile *os.File, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {
 			return media.SubsetFontFile(rctx, cpuPool, inFile, faceIndex, codepoints, outputFormat)
 		})
-		b.mediaPlane.SetExternalFontNameScanner(func(rctx context.Context, inFile *os.File, data []byte) ([]subtitle.FontFaceNames, bool, error) {
-			var (
-				out  media.RustScanFontNamesOutput
-				serr error
-			)
-			if inFile != nil {
-				out, serr = media.ScanFontNamesFile(rctx, cpuPool, inFile)
-			} else {
-				out, serr = media.ScanFontNames(rctx, cpuPool, data)
-			}
-			if serr != nil {
-				return nil, false, serr
-			}
-			return out.SubtitleFaces(), out.Valid, nil
-		})
+		b.mediaPlane.SetExternalFontNameScanner(makeFontNameScanner(cpuPool, helperwire.LaneInteractive))
 	}
 	remuxEngine := b.deps.RemuxEngine
 	if remuxEngine == nil && b.helperRT.CPUPool != nil {
@@ -639,6 +649,24 @@ func (b *nodeBuilder) closeEdgeStreams(context.Context) error {
 	return errors.Join(err1, err2)
 }
 
+func makeFontNameScanner(pool *gpupool.Pool, lane string) func(context.Context, *os.File, []byte) ([]subtitle.FontFaceNames, bool, error) {
+	return func(ctx context.Context, inFile *os.File, data []byte) ([]subtitle.FontFaceNames, bool, error) {
+		var (
+			out media.RustScanFontNamesOutput
+			err error
+		)
+		if inFile != nil {
+			out, err = media.ScanFontNamesFileInLane(ctx, pool, lane, inFile)
+		} else {
+			out, err = media.ScanFontNamesInLane(ctx, pool, lane, data)
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		return out.SubtitleFaces(), out.Valid, nil
+	}
+}
+
 func (b *nodeBuilder) buildSharedFonts() (*mediaplane.SharedFontLibrary, error) {
 	bgCPUPool := b.bgCPUPool()
 	if bgCPUPool == nil {
@@ -659,21 +687,7 @@ func (b *nodeBuilder) buildSharedFonts() (*mediaplane.SharedFontLibrary, error) 
 	if sf == nil {
 		return nil, nil
 	}
-	bgFontScanner := func(sctx context.Context, inFile *os.File, data []byte) ([]subtitle.FontFaceNames, bool, error) {
-		var (
-			out  media.RustScanFontNamesOutput
-			serr error
-		)
-		if inFile != nil {
-			out, serr = media.ScanFontNamesFileInLane(sctx, bgCPUPool, helperwire.LaneBackground, inFile)
-		} else {
-			out, serr = media.ScanFontNamesInLane(sctx, bgCPUPool, helperwire.LaneBackground, data)
-		}
-		if serr != nil {
-			return nil, false, serr
-		}
-		return out.SubtitleFaces(), out.Valid, nil
-	}
+	bgFontScanner := makeFontNameScanner(bgCPUPool, helperwire.LaneBackground)
 	b.lc.Add("shared_fonts",
 		func(sctx context.Context) error {
 			if serr := sf.Scan(sctx, bgFontScanner); serr != nil {
@@ -723,7 +737,6 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 	sweepRepo, hasSweepRepo := b.deps.IngestRepo.(ingest.LocalIngestSweepRepository)
 	metaSweepRepo, hasMetaSweepRepo := b.deps.MetadataRepo.(metadata.MetadataScrapeSweepRepository)
 	b.scanner = ingest.NewScanner(b.deps.IngestRepo, b.deps.JobQueue, mediaProber, ingest.ScannerConfig{
-		DeferProbeOnlyToSweeper:      hasSweepRepo,
 		DeferMetadataScrapeToSweeper: hasMetaSweepRepo,
 		OnCatalogDelta: func(evCtx context.Context, ev ingest.CatalogDeltaEvent) {
 			b.projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
@@ -789,25 +802,11 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 		Subtitles:             pipelines.Subtitles,
 	}
 	if hasSweepRepo {
-		handlerDeps.LocalIngestMarker = sweepRepo.MarkLocalIngestRevision
-		// AssetLocalIngestSweeper.processOne already calls MarkLocalIngestRevision
-		// on success, so omit LocalIngestMarker inside the sweeper callback to
-		// avoid double-writing media_assets.local_ingest_revision while preserving
-		// revision marking for standalone durable KindAssetLocalIngest jobs.
-		sweepHandlerDeps := handlerDeps
-		sweepHandlerDeps.LocalIngestMarker = nil
 		b.sweeper = ingest.NewAssetLocalIngestSweeper(sweepRepo, ingest.LocalIngestSweeperConfig{
 			PlaybackPressure: b.pressure.active,
 			Logger:           b.logger,
 			Process: func(sweepCtx context.Context, asset ingest.PendingLocalIngestAsset) error {
-				return handlers.RunAssetLocalIngest(sweepCtx, sweepHandlerDeps, ingest.AssetLocalIngestPayload{
-					LibraryID:     asset.LibraryID,
-					AssetID:       asset.AssetID,
-					ItemID:        asset.ItemID,
-					RelPath:       asset.RelPath,
-					MediaRevision: asset.MediaRevision,
-					NeedsProbe:    true,
-				})
+				return handlers.RunAssetLocalIngest(sweepCtx, handlerDeps, asset.ToPayload())
 			},
 		})
 	}
@@ -856,6 +855,7 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 	if b.onDemandProbe != nil {
 		sharedFacade.SetOnDemandProber(b.onDemandProbe)
 	}
+	b.playbackSink.Store(sharedFacade)
 
 	httpStats := obs.NewHTTPMetrics()
 	pgPoolStats, healthChecker, mediaDiag := buildPGAdminProviders(b.deps, b.jobsRunner, b.projector)
@@ -908,7 +908,6 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 		TrustedProxies:   b.cfg.TrustedProxies,
 		Now:              b.nowFn,
 	})
-	b.lc.AddCloser("api_v1", func(context.Context) error { return b.apiV1.Close() })
 	b.apiSink.Store(b.apiV1)
 
 	var jobCacheTTL time.Duration
@@ -916,12 +915,11 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 		jobCacheTTL = adminapi.DefaultExtendedJobStatsCacheTTL
 	}
 	adminAPIHandler.SetExtendedOpsMetrics(adminapi.NewExtendedOpsMetricsCollector(adminapi.ExtendedOpsMetricsConfig{
-		SearchClient:   b.searchRuntime.Client,
-		SearchSyncer:   b.searchRuntime.Syncer,
-		SearchRestarts: b.searchRuntime.Restarts,
-		JobQueue:       b.deps.JobQueue,
-		JobCacheTTL:    jobCacheTTL,
-		Now:            b.nowFn,
+		SearchClient: b.searchRuntime.Client,
+		SearchSyncer: b.searchRuntime.Syncer,
+		JobQueue:     b.deps.JobQueue,
+		JobCacheTTL:  jobCacheTTL,
+		Now:          b.nowFn,
 	}))
 
 	var embyHandler http.Handler
@@ -943,7 +941,7 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 		})
 		b.embyAdapter = embyAdapter
 		embyHandler = embyAdapter.Handler()
-		b.lc.Add("emby", embyAdapter.Start, func(context.Context) error { return embyAdapter.Close() })
+		b.lc.Add("emby", embyAdapter.Start, nil)
 	}
 
 	b.primaryHandler = router.AssembleHandlers(router.AssemblyConfig{
@@ -961,10 +959,15 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 }
 
 func (b *nodeBuilder) addWorkerHook(name string, start func(context.Context), stop func()) {
+	var started atomic.Bool
 	b.lc.Add(name,
-		func(ctx context.Context) error { start(ctx); return nil },
+		func(ctx context.Context) error {
+			started.Store(true)
+			start(ctx)
+			return nil
+		},
 		func(context.Context) error {
-			if b.lc.isStarted() {
+			if started.Swap(false) {
 				stop()
 			}
 			return nil
@@ -982,10 +985,15 @@ func (b *nodeBuilder) registerWorkerLifecycle() {
 		b.addWorkerHook("metadata_scrape_sweeper", b.metaSweeper.Start, b.metaSweeper.Stop)
 	}
 	b.addWorkerHook("jobs", b.jobsRunner.Start, b.jobsRunner.Stop)
+	var psStarted atomic.Bool
 	b.lc.Add("playstate",
-		func(ctx context.Context) error { b.playstate.Start(ctx); return nil },
 		func(ctx context.Context) error {
-			if b.lc.isStarted() {
+			psStarted.Store(true)
+			b.playstate.Start(ctx)
+			return nil
+		},
+		func(ctx context.Context) error {
+			if psStarted.Swap(false) {
 				b.playstate.Stop()
 			} else {
 				_ = b.playstate.Flush(ctx)

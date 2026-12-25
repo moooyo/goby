@@ -10,6 +10,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -122,7 +123,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	if err != nil {
 		return err
 	}
-	asset, _, video, err := s.loadRemuxVideoSource(ctx, assetID)
+	asset, cached, video, err := s.loadRemuxVideoSource(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -133,7 +134,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	)
 	return writeMasterPlaylist(w, r, hls.MasterPlaylistSpec{
 		Video:     video,
-		Audio:     buildHybridAudioRenditions(asset, profile),
+		Audio:     s.buildHybridAudioRenditions(r, asset, cached, profile),
 		Subtitles: s.buildMasterSubtitleRenditions(r, asset, -1),
 		Query:     query,
 	})
@@ -391,22 +392,78 @@ func buildRemuxAudioRenditions(asset AssetMeta, cached *cachedMediaIndex) []hls.
 	return out
 }
 
-func buildHybridAudioRenditions(asset AssetMeta, profile string) []hls.AudioRendition {
-	codec, channels, selected := inferHybridAudioCodecString(profile), 2, -1
-	if audio, ok := playback.DecodeAudioProfileToken(profile); ok {
-		codec, selected = playback.RFC6381AudioCodec(audio.AudioCodec), audio.SelectedAudioIdx
-		if audio.AudioChannels > 0 {
-			channels = audio.AudioChannels
-		}
-	}
+func (s *Service) buildHybridAudioRenditions(r *http.Request, asset AssetMeta, cached *cachedMediaIndex, profile string) []hls.AudioRendition {
 	if len(asset.AudioTracks) == 0 {
 		return nil
 	}
+	targetCodec := "aac"
+	if strings.Contains(strings.ToLower(profile), "opus") {
+		targetCodec = "opus"
+	}
+	channelCap := 2
+	selected := -1
+	if audio, ok := playback.DecodeAudioProfileToken(profile); ok {
+		if audio.AudioCodec != "" {
+			targetCodec = hwspec.NormalizeCodec(audio.AudioCodec)
+		}
+		if audio.AudioChannels > 0 {
+			channelCap = audio.AudioChannels
+		}
+		selected = audio.SelectedAudioIdx
+	} else if spec, ok := playback.DecodeProfileToken(profile); ok {
+		if spec.AudioCodec != "" {
+			targetCodec = hwspec.NormalizeCodec(spec.AudioCodec)
+		}
+		if spec.AudioChannels > 0 {
+			channelCap = spec.AudioChannels
+		}
+		selected = spec.SelectedAudioIdx
+	}
+
+	transcodeCodecStr := playback.RFC6381AudioCodec(targetCodec)
 	out := make([]hls.AudioRendition, 0, len(asset.AudioTracks))
 	for i, tr := range asset.AudioTracks {
+		trackCh := tr.Channels
+		if trackCh <= 0 {
+			trackCh = 2
+		}
 		isDefault := tr.Index == selected || (selected < 0 && tr.IsDefault)
-		out = append(out, makeAudioRendition(tr.Title, tr.Language, channels, codec, isDefault,
-			fmt.Sprintf("audio/audio-%d/main.m3u8", tr.Index), i+1))
+
+		// Route copy-compatible tracks directly to Tier-1 remux (zero transcode,
+		// native channel count preserved).
+		if cached != nil && hwspec.NormalizeCodec(tr.Codec) == targetCodec && trackCh <= channelCap {
+			if pos := findAudioTrackPos(cached.index, tr.Index); pos >= 0 {
+				copyCodec := playback.RFC6381AudioCodec(tr.Codec)
+				if pos < len(cached.audioCodecs) && cached.audioCodecs[pos] != "" {
+					copyCodec = cached.audioCodecs[pos]
+				}
+				remuxRel := fmt.Sprintf("remux/audio-%d/main.m3u8", tr.Index)
+				uri := s.resolveMasterRelativeURI(
+					r, asset.AssetID,
+					"/hybrid/"+profile+"/master.m3u8", "/hybrid/", false,
+					"/"+remuxRel, remuxRel,
+				)
+				out = append(out, makeAudioRendition(tr.Title, tr.Language, trackCh, copyCodec, isDefault, uri, i+1))
+				continue
+			}
+		}
+
+		// Transcode track: preserve its own channel count capped at channelCap
+		// (never upmix 2.0 commentary to 6 channels). When the track's channel
+		// count differs from the master profile's channel cap, emit a per-track
+		// compact audio profile token so the worker encodes at outCh.
+		outCh := min(trackCh, channelCap)
+		uri := fmt.Sprintf("audio/audio-%d/main.m3u8", tr.Index)
+		if outCh != channelCap {
+			trackProfile := playback.EncodeAudioProfileToken(targetCodec, outCh, tr.Index)
+			hybridRel := fmt.Sprintf("hybrid/%s/audio/audio-%d/main.m3u8", trackProfile, tr.Index)
+			uri = s.resolveMasterRelativeURI(
+				r, asset.AssetID,
+				"/hybrid/"+profile+"/master.m3u8", "/hybrid/", false,
+				"/"+hybridRel, hybridRel,
+			)
+		}
+		out = append(out, makeAudioRendition(tr.Title, tr.Language, outCh, transcodeCodecStr, isDefault, uri, i+1))
 	}
 	return out
 }
@@ -500,7 +557,7 @@ func (s *Service) buildTranscodeAudioRenditions(
 			return ""
 		}
 		if !(primary && claims.AudioMode == string(playback.TrackActionCopy)) &&
-			((targetAudioCodec != "copy" && normalizeAudioCodecName(st.Codec) != targetAudioCodec) ||
+			((targetAudioCodec != "copy" && hwspec.NormalizeCodec(st.Codec) != targetAudioCodec) ||
 				(targetChannels > 0 && st.Channels > targetChannels)) {
 			return ""
 		}
@@ -522,19 +579,6 @@ func (s *Service) buildTranscodeAudioRenditions(
 }
 
 // --- Codec and transcode profile metadata helpers ---
-
-func normalizeAudioCodecName(codec string) string {
-	switch c := strings.ToLower(strings.TrimSpace(codec)); c {
-	case "aac", "mp4a":
-		return "aac"
-	case "ac3", "ac-3":
-		return "ac3"
-	case "eac3", "ec-3":
-		return "eac3"
-	default:
-		return c
-	}
-}
 
 var legacyProfileDefaults = [...]struct {
 	prefix string

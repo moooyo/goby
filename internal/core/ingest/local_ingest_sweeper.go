@@ -2,11 +2,15 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/moooyo/goby/internal/kernel/probe"
 )
 
 const (
@@ -31,7 +35,8 @@ const claimPendingLocalIngestAssetsSQL = `
 		ma.rel_path,
 		ma.media_revision,
 		ma.probe_source,
-		ma.local_ingest_attempts
+		ma.local_ingest_attempts,
+		ma.local_ingest_hints
 	FROM media_assets ma
 	LEFT JOIN LATERAL (
 		SELECT mv.item_id
@@ -69,7 +74,7 @@ func localIngestRetryDelay(attempt int) time.Duration {
 
 // PendingLocalIngestAsset describes one active media_assets row whose
 // local_ingest_revision lags behind media_revision and needs background
-// probe / embedded-subtitle / chapter-marker ingest.
+// probe / embedded-subtitle / chapter-marker / local sidecar ingest.
 type PendingLocalIngestAsset struct {
 	AssetID       int64
 	LibraryID     int64
@@ -78,6 +83,23 @@ type PendingLocalIngestAsset struct {
 	MediaRevision int32
 	ProbeSource   string
 	Attempts      int
+	Hints         AssetLocalIngestHints
+}
+
+// ToPayload builds the coalesced AssetLocalIngestPayload consumed by RunAssetLocalIngest.
+func (a PendingLocalIngestAsset) ToPayload() AssetLocalIngestPayload {
+	return AssetLocalIngestPayload{
+		LibraryID:             a.LibraryID,
+		AssetID:               a.AssetID,
+		ItemID:                a.ItemID,
+		RelPath:               a.RelPath,
+		MediaRevision:         a.MediaRevision,
+		NeedsProbe:            a.ProbeSource == "" || a.ProbeSource == probe.SourcePending,
+		EmbeddedStreamIndices: a.Hints.EmbeddedStreamIndices,
+		SidecarSubtitles:      a.Hints.SidecarSubtitles,
+		SubtitleDigest:        a.Hints.SubtitleDigest,
+		SidecarItems:          a.Hints.SidecarItems,
+	}
 }
 
 // LocalIngestSweepRepository claims and marks media_assets rows for revision-based
@@ -109,9 +131,17 @@ func (r *PGRepository) ClaimPendingLocalIngestAssets(ctx context.Context, afterI
 
 	var out []PendingLocalIngestAsset
 	for rows.Next() {
-		var a PendingLocalIngestAsset
-		if err := rows.Scan(&a.AssetID, &a.LibraryID, &a.ItemID, &a.RelPath, &a.MediaRevision, &a.ProbeSource, &a.Attempts); err != nil {
+		var (
+			a        PendingLocalIngestAsset
+			hintsRaw []byte
+		)
+		if err := rows.Scan(&a.AssetID, &a.LibraryID, &a.ItemID, &a.RelPath, &a.MediaRevision, &a.ProbeSource, &a.Attempts, &hintsRaw); err != nil {
 			return nil, err
+		}
+		if len(hintsRaw) > 0 {
+			if err := json.Unmarshal(hintsRaw, &a.Hints); err != nil {
+				return nil, fmt.Errorf("ingest: decode local_ingest_hints for asset %d: %w", a.AssetID, err)
+			}
 		}
 		out = append(out, a)
 	}
@@ -121,22 +151,24 @@ func (r *PGRepository) ClaimPendingLocalIngestAssets(ctx context.Context, afterI
 	return out, nil
 }
 
-// MarkLocalIngestRevision completes local ingest for the current media revision.
+const markLocalIngestRevisionSQL = `
+	UPDATE media_assets
+	SET local_ingest_revision      = media_revision,
+	    local_ingest_attempts      = 0,
+	    local_ingest_next_retry_at = NULL,
+	    local_ingest_hints         = NULL,
+	    updated_at                 = now()
+	WHERE id = $1
+	  AND media_revision = $2::integer
+	  AND local_ingest_revision < media_revision`
+
+// MarkLocalIngestRevision completes local ingest for the current media revision
+// and clears transient local_ingest_hints.
 func (r *PGRepository) MarkLocalIngestRevision(ctx context.Context, assetID int64, mediaRevision int32) error {
 	if r == nil || r.pool == nil || assetID <= 0 || mediaRevision <= 0 {
 		return nil
 	}
-	_, err := r.pool.Exec(ctx, `
-		UPDATE media_assets
-		SET local_ingest_revision      = media_revision,
-		    local_ingest_attempts      = 0,
-		    local_ingest_next_retry_at = NULL,
-		    updated_at                 = now()
-		WHERE id = $1
-		  AND media_revision = $2::integer
-		  AND local_ingest_revision < media_revision`,
-		assetID, mediaRevision,
-	)
+	_, err := r.pool.Exec(ctx, markLocalIngestRevisionSQL, assetID, mediaRevision)
 	return err
 }
 

@@ -18,10 +18,6 @@ import {
 import {
   V1_OPERATION_SPECS,
   type LoginResponse,
-  type NativeStreamAudioTrackDTO as GeneratedNativeStreamAudioTrackDTO,
-  type NativeStreamManifestDTO as GeneratedNativeStreamManifestDTO,
-  type NativeStreamTrackDTO as GeneratedNativeStreamTrackDTO,
-  type NativeStreamVideoVariantDTO as GeneratedNativeStreamVideoVariantDTO,
   type PlaybackClientCapability,
   type PlaybackProgressRequest,
   type User,
@@ -32,29 +28,8 @@ export { ApiError, V1_OPERATION_SPECS };
 export type { FetchFn, OperationCaller };
 export type * from './generated/v1Types.ts';
 
-export type NativeStreamTrackDTO = GeneratedNativeStreamTrackDTO & {
-  init_mp4_b64?: string;
-};
-
-export type NativeStreamVideoVariantDTO = GeneratedNativeStreamVideoVariantDTO & {
-  init_mp4_b64?: string;
-};
-
-export type NativeStreamAudioTrackDTO = GeneratedNativeStreamAudioTrackDTO & {
-  init_mp4_b64?: string;
-};
-
-export type NativeStreamManifestDTO = Omit<
-  GeneratedNativeStreamManifestDTO,
-  'video' | 'audio' | 'video_variants' | 'audio_tracks'
-> & {
-  video?: NativeStreamTrackDTO;
-  audio?: NativeStreamTrackDTO;
-  video_variants?: NativeStreamVideoVariantDTO[];
-  audio_tracks?: NativeStreamAudioTrackDTO[];
-};
-
 export type UserRole = User['role'];
+export type BrowseCatalogOptions = V1Operations['browseCatalog']['queryParams'];
 export type BrowseLibraryOptions = V1Operations['browseLibrary']['queryParams'];
 export type SearchOptions = Omit<V1Operations['searchCatalog']['queryParams'], 'q'>;
 export type ListCollectionsOptions = V1Operations['listCollections']['queryParams'];
@@ -188,7 +163,7 @@ export class GobyNativeClient {
 
   async logout(signal?: AbortSignal): Promise<void> {
     try {
-      if (this.http.hasToken()) {
+      if (this.http.hasAuth()) {
         await this.v1('logoutNative', { options: { signal } });
       }
     } finally {
@@ -215,6 +190,17 @@ export class GobyNativeClient {
 
   getHome(limit = 20, signal?: AbortSignal) {
     return this.v1('getHome', { query: { limit }, options: { signal } });
+  }
+
+  browseCatalog(opts: BrowseCatalogOptions = {}, signal?: AbortSignal) {
+    return this.v1('browseCatalog', {
+      query: {
+        ...opts,
+        genre: trimNonEmpty(opts.genre),
+        starts_with: trimNonEmpty(opts.starts_with),
+      },
+      options: { signal },
+    });
   }
 
   browseLibrary(libraryId: number, opts: BrowseLibraryOptions = {}, signal?: AbortSignal) {

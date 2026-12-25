@@ -43,6 +43,7 @@ export function useSubtitleRenderer({
 }: UseSubtitleRendererOptions): {
   vttBlobUrl: string;
   primaryVttLines: readonly string[];
+  resolvedSubtitleKind: ResolvedSubtitleSource['kind'] | null;
   setVideoFit: (fit: SubtitleVideoFitMode) => void;
 } {
   const [vttBlobUrl, setVttBlobUrl] = useState<string>('');
@@ -196,5 +197,10 @@ export function useSubtitleRenderer({
     adapterRef.current?.update({ videoFit: fit });
   }, []);
 
-  return { vttBlobUrl, primaryVttLines, setVideoFit };
+  return {
+    vttBlobUrl,
+    primaryVttLines,
+    resolvedSubtitleKind: resolvedSource?.kind ?? null,
+    setVideoFit,
+  };
 }

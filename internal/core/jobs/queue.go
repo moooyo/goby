@@ -48,6 +48,12 @@ const (
 			WHERE state = 'queued'
 			  AND kind = ANY($1::text[])
 			  AND run_after <= now()
+			  AND NOT EXISTS (
+			      SELECT 1 FROM jobs r
+			      WHERE r.state = 'running'
+			        AND r.kind = jobs.kind
+			        AND r.resource_key = jobs.resource_key
+			  )
 			ORDER BY priority ASC, run_after ASC, id ASC
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
@@ -167,18 +173,19 @@ const (
 
 	pgResetRunningJobsSQL = `
 		WITH locked AS (
-			SELECT id, kind, resource_key
+			SELECT id, kind, resource_key, attempts, max_attempts
 			FROM jobs
 			WHERE state = 'running'
 			FOR UPDATE SKIP LOCKED
 		),
 		ranked AS (
-			SELECT id, kind, resource_key,
+			SELECT id, kind, resource_key, attempts, max_attempts,
 			       ROW_NUMBER() OVER (PARTITION BY kind, resource_key ORDER BY id DESC) AS rn
 			FROM locked
 		)
 		UPDATE jobs j
 		SET state = CASE
+				WHEN r.attempts >= r.max_attempts THEN 'failed'
 				WHEN r.rn > 1 THEN 'done'
 				WHEN EXISTS (
 					SELECT 1 FROM jobs q
@@ -188,6 +195,10 @@ const (
 					  AND q.id <> r.id
 				) THEN 'done'
 				ELSE 'queued'
+			END,
+		    last_error = CASE
+				WHEN r.attempts >= r.max_attempts THEN 'process restarted after max attempts'
+				ELSE j.last_error
 			END,
 		    lease_owner = '',
 		    lease_until = NULL,

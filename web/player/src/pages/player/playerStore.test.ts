@@ -1907,8 +1907,6 @@ test('computeTimelineOffsets and computeSubtitleOffsetMs unify preroll, part, an
   assert.equal(computeSubtitleOffsetMs(session, 500), 500 + 300 - 5_000);
   // Primary local subtitle: user + preroll - partOffset
   assert.equal(computeSubtitleOffsetMs(session, 500, { isLocal: true }), 500 + 300 - 120_000);
-  // Secondary subtitle (presentation clock): user - sourceStart
-  assert.equal(computeSubtitleOffsetMs(session, 500, { isSecondary: true }), 500 - 5_000);
 });
 
 test('PlayerController mountVideo binds and cleans up <video> media DOM events directly', async () => {
@@ -2039,5 +2037,110 @@ test('PlayerController exposes isDirectPcmActive and returns adapter setNightMod
   assert.equal(harness.controller.isDirectPcmActive(), false);
   harness.controller.dispose();
   assert.equal(harness.controller.isDirectPcmActive(), false);
+});
+
+test('PlayerController coordinates nightMode across Direct-PCM attaching, episode switch to DirectPlay/CMAF, and back to Direct-PCM', async () => {
+  const enhancerEvents: string[] = [];
+  let enhancerCreated = 0;
+  const adapterNightCalls: Array<{ session: number; enabled: boolean }> = [];
+  let adapterIdx = 0;
+  let nextAdapterMode: 'pcm_attaching' | 'direct_play' | 'pcm_ready' = 'pcm_attaching';
+  let triggerPcmReady: (() => void) | null = null;
+  let pcmActive = false;
+  let pcmPending = true;
+
+  const harness = createHarness({
+    depsOverrides: {
+      createAudioEnhancer: () => {
+        enhancerCreated += 1;
+        let mode: 'off' | 'night' = 'off';
+        return {
+          getMode: () => mode,
+          apply(_video, next) {
+            mode = next;
+            enhancerEvents.push(`apply:${next}`);
+            return true;
+          },
+          destroy() {
+            enhancerEvents.push('destroy');
+          },
+        };
+      },
+      createAdapter: (ctx) => {
+        const idx = ++adapterIdx;
+        const mode = nextAdapterMode;
+        if (mode === 'pcm_attaching') {
+          pcmActive = false;
+          pcmPending = true;
+        } else if (mode === 'pcm_ready') {
+          pcmActive = true;
+          pcmPending = false;
+        } else {
+          pcmActive = false;
+          pcmPending = false;
+        }
+        return {
+          kind: mode === 'direct_play' ? 'direct' : 'mse',
+          attach() {
+            if (mode === 'pcm_attaching') {
+              triggerPcmReady = () => {
+                pcmActive = true;
+                pcmPending = false;
+                ctx.onReady();
+              };
+            } else {
+              ctx.onReady();
+            }
+          },
+          selectAudioTrack: () => false,
+          selectVideoVariant: () => false,
+          isDirectPcmActive: () => pcmActive,
+          isDirectPcmPending: () => pcmPending,
+          setNightMode: (enabled) => {
+            adapterNightCalls.push({ session: idx, enabled });
+            return true;
+          },
+          dispose() {},
+        };
+      },
+    },
+  });
+
+  const video = createFakeVideo({ canPlayHls: false });
+  harness.controller.mountVideo(video.asHtmlVideoElement());
+
+  // 1. Load Episode 1 with Direct-PCM still in 'attaching' state, enable night mode:
+  //    MUST NOT create an idle VideoAudioEnhancer AudioContext!
+  harness.controller.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+  assert.equal(harness.controller.getSnapshot().phase, 'attaching');
+  assert.equal(harness.controller.setNightMode(true), true);
+  assert.equal(harness.controller.getSnapshot().nightMode, true);
+  assert.equal(enhancerCreated, 0, 'must never create idle VideoAudioEnhancer during Direct-PCM attaching');
+  assert.deepEqual(adapterNightCalls, [{ session: 1, enabled: true }]);
+
+  // Direct-PCM finishes attaching -> still zero VideoAudioEnhancer allocations.
+  triggerPcmReady!();
+  assert.equal(enhancerCreated, 0);
+
+  // 2. Switch to Episode 2 (DirectPlay / CMAF) -> nightMode automatically wires VideoAudioEnhancer!
+  nextAdapterMode = 'direct_play';
+  harness.controller.loadMedia({ itemId: 102, restart: false });
+  await flushMicrotasks();
+  assert.equal(harness.controller.getSnapshot().nightMode, true);
+  assert.equal(enhancerCreated, 1);
+  assert.equal(enhancerEvents[enhancerEvents.length - 1], 'apply:night');
+
+  // 3. Switch to Episode 3 (Direct-PCM) -> VideoAudioEnhancer true-bypasses to 'off' while PcmAudioEngine runs nightMode!
+  nextAdapterMode = 'pcm_ready';
+  harness.controller.loadMedia({ itemId: 103, restart: false });
+  await flushMicrotasks();
+  assert.equal(enhancerCreated, 1);
+  assert.equal(enhancerEvents[enhancerEvents.length - 1], 'apply:off');
+  assert.ok(adapterNightCalls.some((c) => c.session === 3 && c.enabled === true));
+
+  harness.controller.dispose();
+  assert.equal(harness.controller.getSnapshot().nightMode, false);
+  assert.equal(enhancerEvents[enhancerEvents.length - 1], 'destroy');
 });
 

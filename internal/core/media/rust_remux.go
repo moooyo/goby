@@ -266,6 +266,20 @@ func (e *RustRemuxEngine) Enabled() bool {
 	return e != nil && e.pool != nil && e.pool.Enabled()
 }
 
+// ResizeImageFile offloads zero-copy *os.File image resizing onto the engine's
+// interactive CPU worker pool via SCM_RIGHTS.
+func (e *RustRemuxEngine) ResizeImageFile(
+	ctx context.Context,
+	inFile *os.File,
+	width, height, quality int,
+	format string,
+) ([]byte, string, error) {
+	if !e.Enabled() {
+		return nil, "", gpupool.ErrHelperUnavailable
+	}
+	return ResizeImageFile(ctx, e.pool, inFile, width, height, quality, format)
+}
+
 func resolveRemuxInput(in RustRemuxInput) (file *os.File, mode, rawURL string, err error) {
 	if in.File != nil {
 		return in.File, "fd", "", nil

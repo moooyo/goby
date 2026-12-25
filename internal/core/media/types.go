@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"path"
+	"reflect"
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -253,9 +256,26 @@ func selectCMAFAudioTrackIndices(asset AssetMeta) []int {
 	return out
 }
 
+// SameBlobStore reports whether a and b reference the exact same underlying
+// blob.Store instance without panicking on uncomparable concrete types.
+func SameBlobStore(a, b blob.Store) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	if va.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+	return va.Comparable() && va.Interface() == vb.Interface()
+}
+
 func isCMAFAudioCodecName(codec string) bool {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "aac", "mp4a", "opus", "ac3", "ac-3", "eac3", "ec-3", "flac":
+	switch hwspec.NormalizeCodec(codec) {
+	case "aac", "opus", "ac3", "eac3", "flac",
+		"truehd", "mlp", "dts", "dca":
 		return true
 	default:
 		return false

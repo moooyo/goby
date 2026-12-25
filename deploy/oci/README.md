@@ -8,7 +8,7 @@ Goby runs as a single hardened rootless container (`goby`, UID/GID `10001:10001`
 - **`deploy/oci/compose.yaml`**: Default 2-container stack (`goby` + `postgres:17`).
 - **`deploy/oci/compose.{amd,intel,nvidia}-gpu.override.yaml`**: Optional local hardware transcoding overlays for AMD VA-API/Vulkan, Intel QSV/VA-API, and NVIDIA NVENC.
 - **`deploy/oci/goby.env.example`**: Environment configuration template.
-- **`deploy/oci/seccomp.amd.json`**: Hardened seccomp profile for rootless AMD GPU transcoding.
+- **`deploy/oci/seccomp.amd.json`**: Hardened Mesa DRM/Vulkan seccomp profile (allows `kcmp(KCMP_FILE)` for rootless AMD and Intel GPU transcoding).
 
 ## Quick Start
 
@@ -44,7 +44,7 @@ GOBY_MEDIA_DIR=/path/to/media docker compose \
 
 For zero-copy timeline-semaphore encoding directly from `libplacebo` into FFmpeg Vulkan Video (`h264_vulkan` / `hevc_vulkan` / `av1_vulkan`), set `GOBY_HW_BACKEND=vulkan`:
 
-- **AMD (RADV) / Intel (ANV)**: use the `runtime-gpu` image target (e.g. `compose.amd-gpu.override.yaml` or `compose.intel-gpu.override.yaml`) with `GOBY_HW_BACKEND=vulkan`. `GOBY_HW_DEVICE` accepts either a DRM render node path (`/dev/dri/renderD128`, automatically derived via `AV_HWDEVICE_TYPE_DRM`) or a Vulkan device index (`0`).
+- **AMD (RADV) / Intel (ANV)**: use the `runtime-gpu` image target (e.g. `compose.amd-gpu.override.yaml` or `compose.intel-gpu.override.yaml`) with `GOBY_HW_BACKEND=vulkan`. `GOBY_DRM_DEVICE` controls the host DRM render node passed into the container (default `/dev/dri/renderD128`), while `GOBY_HW_DEVICE` accepts either that DRM render node path or a Vulkan device index (`0`).
 - **NVIDIA**: use the default `runtime-slim` image target with `compose.nvidia-gpu.override.yaml` (NVIDIA container runtime with `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility,graphics`), `GOBY_HW_BACKEND=vulkan`, and `GOBY_HW_DEVICE=0`.
 - Startup hardware probing automatically verifies physical Vulkan Video decode/encode queues and shared-`VkDevice` `libplacebo` rendering, falling back cleanly to `software` if the driver lacks Vulkan Video queues or exposes only a software CPU ICD.
 

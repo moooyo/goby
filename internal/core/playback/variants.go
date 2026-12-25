@@ -1,6 +1,10 @@
 package playback
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/moooyo/goby/internal/kernel/hwspec"
+)
 
 // VideoVariantSpec describes one playable video rendition in a CMAF stream
 // manifest (either an original remux/hybrid copy or a transcoded ABR ladder rung).
@@ -31,11 +35,10 @@ type AudioTrackSpec struct {
 // RFC6381VideoCodec formats an RFC 6381 MIME codecs parameter for a video codec,
 // bit depth, and vertical resolution.
 func RFC6381VideoCodec(codec string, bitDepth, height int) string {
-	c := strings.ToLower(strings.TrimSpace(codec))
 	isUHD := height >= 2160
 
-	switch c {
-	case "hevc", "h265", "hvc1", "hev1":
+	switch hwspec.NormalizeCodec(codec) {
+	case "hevc":
 		if bitDepth >= 10 {
 			if isUHD {
 				return "hvc1.2.4.L150.B0"
@@ -46,7 +49,7 @@ func RFC6381VideoCodec(codec string, bitDepth, height int) string {
 			return "hvc1.1.6.L150.90"
 		}
 		return "hvc1.1.6.L120.90"
-	case "av1", "av01":
+	case "av1":
 		if bitDepth >= 10 {
 			if isUHD {
 				return "av01.0.12M.10"
@@ -84,14 +87,14 @@ func TranscodeVideoRFC6381Codec(codec string, bitDepth, width, height int) strin
 	case pixels > 0 && pixels <= 1280*720 && width <= 1280 && height <= 720:
 		tier = 1
 	}
-	switch normalize(codec) {
-	case "av1", "av01":
+	switch hwspec.NormalizeCodec(codec) {
+	case "av1":
 		depth := "08"
 		if bitDepth >= 10 {
 			depth = "10"
 		}
 		return "av01.0." + [...]string{"04", "05", "08", "12", "13"}[tier] + "M." + depth
-	case "hevc", "h265", "hvc1", "hev1":
+	case "hevc":
 		profile := "1.6"
 		if bitDepth >= 10 {
 			profile = "2.4"
@@ -106,12 +109,12 @@ func TranscodeVideoRFC6381Codec(codec string, bitDepth, width, height int) strin
 
 // RFC6381AudioCodec formats an RFC 6381 MIME codecs parameter for an audio codec.
 func RFC6381AudioCodec(codec string) string {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "opus", "libopus":
+	switch hwspec.NormalizeCodec(codec) {
+	case "opus":
 		return "opus"
-	case "ac3", "ac-3":
+	case "ac3":
 		return "ac-3"
-	case "eac3", "ec-3":
+	case "eac3":
 		return "ec-3"
 	case "flac":
 		return "fLaC"
@@ -123,8 +126,8 @@ func RFC6381AudioCodec(codec string) string {
 // IsCMAFRemuxableAudioCodec reports whether codec can be losslessly packaged
 // inside ISO BMFF / CMAF fragmented MP4 segments without transcoding.
 func IsCMAFRemuxableAudioCodec(codec string) bool {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "aac", "mp4a", "opus", "ac3", "ac-3", "eac3", "ec-3", "flac":
+	switch hwspec.NormalizeCodec(codec) {
+	case "aac", "opus", "ac3", "eac3", "flac":
 		return true
 	default:
 		return false

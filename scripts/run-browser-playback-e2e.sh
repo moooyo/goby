@@ -100,6 +100,21 @@ echo "==> Building cmd/goby"
   go build -o "$GOBY_BIN" ./cmd/goby
 )
 
+VIDEO_WORKER_BIN="${GOBY_MEDIA_WORKER_BIN:-${REPO_ROOT}/cmd/goby-media-worker/target/release/goby-video-worker}"
+CPU_WORKER_BIN="${GOBY_CPU_WORKER_BIN:-${REPO_ROOT}/cmd/goby-media-worker/target/release/goby-cpu-worker}"
+if [[ ! -x "$VIDEO_WORKER_BIN" || ! -x "$CPU_WORKER_BIN" ]]; then
+  if command -v cargo >/dev/null 2>&1; then
+    echo "==> Building Rust media workers"
+    (
+      cd "${REPO_ROOT}/cmd/goby-media-worker"
+      cargo build --release --locked --bins
+    )
+  else
+    echo "ERROR: Rust workers missing (${VIDEO_WORKER_BIN}, ${CPU_WORKER_BIN}) and cargo not in PATH" >&2
+    exit 1
+  fi
+fi
+
 FIXTURE_PATH="${MEDIA_DIR}/Cosmos Demo (2025)/Cosmos Demo (2025).mp4"
 FFMPEG_ENCODERS="$(ffmpeg -hide_banner -encoders 2>/dev/null || true)"
 
@@ -159,8 +174,9 @@ WEBVTT
 EOF
 
 echo "==> Starting goby server on 127.0.0.1:${GOBY_E2E_API_PORT}"
-GOBY_NODE_ID="goby-browser-e2e" \
 GOBY_LISTEN="127.0.0.1:${GOBY_E2E_API_PORT}" \
+GOBY_MEDIA_WORKER_BIN="$VIDEO_WORKER_BIN" \
+GOBY_CPU_WORKER_BIN="$CPU_WORKER_BIN" \
 GOBY_DATABASE_URL="postgres://goby:goby-e2e-pg@127.0.0.1:${GOBY_E2E_PG_PORT}/goby?sslmode=disable" \
 GOBY_TICKET_SECRET="goby-browser-e2e-ticket-secret-0123456789abcdef" \
 GOBY_MEDIA_ROOT="$MEDIA_DIR" \
@@ -193,11 +209,11 @@ fi
 
 echo "==> Building web/player"
 (
-  cd "${REPO_ROOT}/web/player"
+  cd "${REPO_ROOT}/web"
   if [[ ! -d node_modules ]]; then
-    npm ci
+    npm ci --no-audit --no-fund
   fi
-  npm run build
+  npm --workspace @goby/player run build
 )
 
 cat >"$PROXY_SCRIPT" <<'EOF'

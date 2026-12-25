@@ -82,7 +82,7 @@ type Adapter struct {
 	playbackFacade *playback.SessionFacade
 	now            func() time.Time
 
-	accessCache userAccessCache
+	accessCache *identity.UserAccessCache
 
 	wsHub *embyWSHub
 
@@ -143,10 +143,10 @@ func NewAdapter(cfg Config) *Adapter {
 		diagnostics:    cfg.Diagnostics,
 		releaseSession: cfg.ReleaseSession,
 		now:            nowFn,
+		accessCache:    newUserAccessCache(),
 		wsHub:          newEmbyWSHub(),
 		playbackFacade: facade,
 	}
-	a.accessCache.init()
 	if a.identity != nil {
 		a.identity.OnRevocation(a.NotifyRevocation)
 	}
@@ -241,6 +241,23 @@ func parseOptionalQueryID(w http.ResponseWriter, q url.Values, name string) (int
 		return 0, false
 	}
 	return id, true
+}
+
+func parseOptionalLibraryQueryID(w http.ResponseWriter, q url.Values, name string) (int64, bool) {
+	raw := strings.TrimSpace(queryParam(q, name))
+	if raw == "" {
+		return 0, true
+	}
+	if id, ok := DecodeLibraryID(raw); ok {
+		return id, true
+	}
+	if len(raw) < hexIDLen {
+		if id, err := ParseFlexibleID(raw); err == nil {
+			return id, true
+		}
+	}
+	writeEmbyError(w, http.StatusBadRequest, "invalid "+name)
+	return 0, false
 }
 
 func parsePageParams(q url.Values, defaultLimit int) (startIndex, limit int) {

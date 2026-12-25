@@ -3,4 +3,8 @@
 **/node_modules
 **/dist
 **/*.tmp
-cmd/goby-gpu-helper/target
+**/target
+deploy/oci/.env
+docs
+third_party
+tests

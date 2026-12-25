@@ -325,7 +325,7 @@ func (a *Adapter) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	}
 	_, limit := parsePageParams(q, 25)
 	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
-	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
+	parentID, ok := parseOptionalLibraryQueryID(w, q, "ParentId")
 	if !ok {
 		return
 	}
@@ -367,9 +367,36 @@ type queryFiltersLegacyDto struct {
 	Years           []int    `json:"Years"`
 }
 
+func embyEntityType(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "genre":
+		return "Genre"
+	case "person":
+		return "Person"
+	case "studio", "network":
+		return "Studio"
+	default:
+		return "Folder"
+	}
+}
+
+func (a *Adapter) toEntityDto(ent catalog.EntitySummary, embyType string) baseItemDto {
+	dto := baseItemDto{
+		Name:       ent.Name,
+		ServerID:   a.serverID,
+		ID:         EncodeEntityID(ent.ID),
+		Type:       embyType,
+		IsFolder:   embyType == "Genre" || embyType == "Studio",
+		ChildCount: ent.ItemCount,
+	}
+	if ent.ImageBlobKey != "" {
+		dto.ImageTags = map[string]string{"Primary": shortBlobTag(ent.ImageBlobKey)}
+	}
+	return dto
+}
+
 // GET /emby/Genres, /emby/Persons, /emby/Studios
 func (a *Adapter) handleListEntities(kind, embyType string) http.HandlerFunc {
-	isFolder := embyType == "Genre" || embyType == "Studio"
 	return func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		_, access, ok := a.requireCatalogAccess(w, r, queryParam(q, "UserId"))
@@ -378,49 +405,18 @@ func (a *Adapter) handleListEntities(kind, embyType string) http.HandlerFunc {
 		}
 
 		startIndex, limit := parsePageParams(q, 100)
-		searchTerm := strings.ToLower(strings.TrimSpace(queryParam(q, "SearchTerm")))
-		nameStartsWith := strings.ToLower(strings.TrimSpace(queryParam(q, "NameStartsWith")))
-		hasFilter := searchTerm != "" || nameStartsWith != ""
+		searchTerm := strings.TrimSpace(queryParam(q, "SearchTerm"))
+		nameStartsWith := strings.TrimSpace(queryParam(q, "NameStartsWith"))
 
-		fetchLimit, fetchOffset := limit, startIndex
-		if hasFilter {
-			fetchLimit, fetchOffset = max(startIndex+limit, 1000), 0
-		}
-
-		entities, total, err := a.catalog.ListEntities(r.Context(), access, kind, fetchLimit, fetchOffset)
+		entities, total, err := a.catalog.ListEntitiesFiltered(r.Context(), access, kind, searchTerm, nameStartsWith, limit, startIndex)
 		if err != nil {
 			writeCatalogError(w, err)
 			return
 		}
 
-		if hasFilter {
-			filtered := make([]catalog.EntitySummary, 0, len(entities))
-			for _, ent := range entities {
-				lowerName := strings.ToLower(ent.Name)
-				if (searchTerm != "" && !strings.Contains(lowerName, searchTerm)) ||
-					(nameStartsWith != "" && !strings.HasPrefix(lowerName, nameStartsWith)) {
-					continue
-				}
-				filtered = append(filtered, ent)
-			}
-			total = len(filtered)
-			entities = slicePage(filtered, startIndex, limit)
-		}
-
 		items := make([]baseItemDto, 0, len(entities))
 		for _, ent := range entities {
-			dto := baseItemDto{
-				Name:       ent.Name,
-				ServerID:   a.serverID,
-				ID:         EncodeHex32(ent.ID),
-				Type:       embyType,
-				IsFolder:   isFolder,
-				ChildCount: ent.ItemCount,
-			}
-			if ent.ImageBlobKey != "" {
-				dto.ImageTags = map[string]string{"Primary": shortBlobTag(ent.ImageBlobKey)}
-			}
-			items = append(items, dto)
+			items = append(items, a.toEntityDto(ent, embyType))
 		}
 
 		writeJSON(w, http.StatusOK, itemsResultDto{
@@ -439,7 +435,7 @@ func (a *Adapter) handleItemsFilters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	parentID, ok := parseOptionalQueryID(w, q, "ParentId")
+	parentID, ok := parseOptionalLibraryQueryID(w, q, "ParentId")
 	if !ok {
 		return
 	}
@@ -483,30 +479,28 @@ func (a *Adapter) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sum, err := a.catalog.GetItemSummary(r.Context(), access, itemID)
+	sum, err := a.catalog.GetItemStaticSummary(r.Context(), access, itemID)
 	if err != nil {
 		writeCatalogError(w, err)
+		return
+	}
+	if sum.Kind != catalog.KindMovie && sum.Kind != catalog.KindSeries {
+		writeJSON(w, http.StatusOK, emptyItemsResult())
 		return
 	}
 
 	_, limit := parsePageParams(q, 12)
 	limit = min(limit, 50)
-	items, _, err := a.catalog.BrowseLibrary(r.Context(), access, sum.LibraryID, sum.Kind, catalog.SortByCommunityRating, true, 0, limit+1)
+	items, err := a.catalog.ListRecommendations(r.Context(), access, itemID)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
-	fields := parseRequestedFields(queryParam(q, "Fields"))
-	out := make([]baseItemDto, 0, limit)
-	for i := range items {
-		if items[i].ID == itemID {
-			continue
-		}
-		out = append(out, a.toBaseItemDtoFromSummary(&items[i], fields))
-		if len(out) >= limit {
-			break
-		}
+	if len(items) > limit {
+		items = items[:limit]
 	}
+	fields := parseRequestedFields(queryParam(q, "Fields"))
+	out := a.projectItems(r.Context(), access, items, fields)
 	writeJSON(w, http.StatusOK, itemsResultDto{Items: out, TotalRecordCount: len(out)})
 }
 

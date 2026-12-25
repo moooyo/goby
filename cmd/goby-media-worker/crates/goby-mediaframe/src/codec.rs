@@ -74,6 +74,11 @@ pub struct TrackConfig {
     pub codec: Codec,
     pub timescale: u32,
     pub default_sample_duration: u32,
+    /// Optional positive edit-list `media_time` offset in track `timescale` units
+    /// (`0` when unused). When `> 0`, `write_init_trak` emits an ISO-BMFF `edts`/`elst`
+    /// box with `segment_duration = 0` (indefinite fragmented duration) and
+    /// `media_time = media_time_offset` so presentation aligns `PTS[0] == 0`.
+    pub media_time_offset: i64,
     pub language: String,
 
     // Video parameters
@@ -112,6 +117,7 @@ impl TrackConfig {
             codec,
             timescale,
             default_sample_duration: 0,
+            media_time_offset: 0,
             language: String::new(),
             width,
             height,
@@ -142,6 +148,7 @@ impl TrackConfig {
                 sample_rate
             },
             default_sample_duration: 0,
+            media_time_offset: 0,
             language: String::new(),
             width: 0,
             height: 0,
@@ -391,6 +398,29 @@ fn write_init_trak(
         w.u32(0);
     }
     w.end_box(tkhd);
+
+    // Optional ISO/IEC 14496-12 §8.6.5-8.6.6 `edts`/`elst` for B-frame / priming delay.
+    if cfg.media_time_offset > 0 {
+        let edts = w.begin_box(b"edts");
+        if cfg.media_time_offset <= i32::MAX as i64 {
+            let elst = w.begin_full_box(b"elst", 0, 0);
+            w.u32(1); // entry_count
+            w.u32(0); // segment_duration = 0 (indefinite fragmented duration)
+            w.i32(cfg.media_time_offset as i32); // media_time (track timescale)
+            w.i16(1); // media_rate_integer = 1
+            w.i16(0); // media_rate_fraction = 0
+            w.end_box(elst);
+        } else {
+            let elst = w.begin_full_box(b"elst", 1, 0);
+            w.u32(1); // entry_count
+            w.u64(0); // segment_duration = 0 (indefinite fragmented duration)
+            w.i64(cfg.media_time_offset); // media_time (track timescale)
+            w.i16(1); // media_rate_integer = 1
+            w.i16(0); // media_rate_fraction = 0
+            w.end_box(elst);
+        }
+        w.end_box(edts);
+    }
 
     // mdia
     let mdia = w.begin_box(b"mdia");
@@ -1027,14 +1057,16 @@ fn prepare_avcc(data: &[u8]) -> Option<(Vec<u8>, u8)> {
     let sps_count = sps_list.len().min(31);
     out.push(0xE0 | (sps_count as u8));
     for sps in sps_list.iter().take(sps_count) {
-        out.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        let len = u16::try_from(sps.len()).ok()?;
+        out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(sps);
     }
 
     let pps_count = pps_list.len().min(255);
     out.push(pps_count as u8);
     for pps in pps_list.iter().take(pps_count) {
-        out.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        let len = u16::try_from(pps.len()).ok()?;
+        out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(pps);
     }
 
@@ -1048,7 +1080,8 @@ fn prepare_avcc(data: &[u8]) -> Option<(Vec<u8>, u8)> {
         let ext_count = sps_ext_list.len().min(255);
         out.push(ext_count as u8);
         for ext in sps_ext_list.iter().take(ext_count) {
-            out.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+            let len = u16::try_from(ext.len()).ok()?;
+            out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(ext);
         }
     }
@@ -1244,9 +1277,11 @@ fn prepare_hvcc(data: &[u8]) -> Option<(Vec<u8>, u8)> {
     for (nal_type, list) in arrays {
         // array_completeness = 1 (bit 7) for hvc1
         out.push(0x80 | (nal_type & 0x3F));
-        out.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        let count = u16::try_from(list.len()).ok()?;
+        out.extend_from_slice(&count.to_be_bytes());
         for nal in list {
-            out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            let len = u16::try_from(nal.len()).ok()?;
+            out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(nal);
         }
     }

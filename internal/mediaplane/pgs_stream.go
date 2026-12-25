@@ -22,9 +22,12 @@ import (
 )
 
 const (
-	defaultPGSManifestEnts = 128
-	defaultPGSFlightTime   = 30 * time.Second
+	defaultPGSManifestEnts  = 128
+	defaultPGSEmptyLiveEnts = 512
+	defaultPGSFlightTime    = 30 * time.Second
 )
+
+var errPGSEmptyWindow = errors.New("mediaplane: empty live PGS window")
 
 // PGSManifestResponse is the JSON payload served by
 // GET /media/v1/assets/{assetId}/sub/{track}/pgs/manifest.json.
@@ -35,6 +38,7 @@ type PGSManifestResponse struct {
 
 type pgsStreamService struct {
 	manifests  *cache.ShardedSIEVE[string, subtitle.PGSWindowManifest]
+	emptyLive  *cache.ShardedSIEVE[string, struct{}]
 	flights    *singleflight.Group[string, subtitle.PGSWindowManifest]
 	winFlights *singleflight.Group[string, []byte]
 }
@@ -42,6 +46,7 @@ type pgsStreamService struct {
 func newPGSStreamService() *pgsStreamService {
 	return &pgsStreamService{
 		manifests:  cache.NewShardedSIEVE[string, subtitle.PGSWindowManifest](4, defaultPGSManifestEnts, nil),
+		emptyLive:  cache.NewShardedSIEVE[string, struct{}](4, defaultPGSEmptyLiveEnts, nil),
 		flights:    singleflight.New[string, subtitle.PGSWindowManifest](defaultPGSFlightTime),
 		winFlights: singleflight.New[string, []byte](defaultPGSFlightTime),
 	}
@@ -325,7 +330,7 @@ func (s *Service) ServePGSWindow(
 	}
 
 	var (
-		slice     []byte
+		handle    *segcache.SegmentHandle
 		etag      string
 		pgsSource string
 	)
@@ -359,33 +364,20 @@ func (s *Service) ServePGSWindow(
 			Track:         "pgs-" + strconv.Itoa(sub.Index),
 			Index:         winIdx,
 		}
-
+		compute := func(fctx context.Context) ([]byte, error) {
+			return readBlobByteRange(fctx, s.derivedBlobs, sub.BlobKey, entry.ByteOffset, entry.ByteLength)
+		}
 		if s.imageL2 != nil {
-			if cached, gErr := s.imageL2.Get(ctx, l2Key); gErr == nil && len(cached) > 0 {
-				slice = cached
+			handle, _, err = segcache.OpenOrCompute(ctx, s.imageL2, l2Key, compute)
+		} else {
+			var raw []byte
+			raw, err = s.pgs.winFlights.Do(ctx, fmt.Sprintf("pgsblob:%s:%d", sub.BlobKey, winIdx), compute)
+			if err == nil {
+				handle = segcache.NewBytesHandle(raw)
 			}
 		}
-		if slice == nil {
-			flightKey := fmt.Sprintf("pgsblob:%s:%d", sub.BlobKey, winIdx)
-			var fErr error
-			slice, fErr = s.pgs.winFlights.Do(ctx, flightKey, func(fctx context.Context) ([]byte, error) {
-				if s.imageL2 != nil {
-					if cached, gErr := s.imageL2.Get(fctx, l2Key); gErr == nil && len(cached) > 0 {
-						return cached, nil
-					}
-				}
-				raw, readErr := readBlobByteRange(fctx, s.derivedBlobs, sub.BlobKey, entry.ByteOffset, entry.ByteLength)
-				if readErr != nil {
-					return nil, readErr
-				}
-				if s.imageL2 != nil {
-					_ = s.imageL2.Put(fctx, l2Key, raw)
-				}
-				return raw, nil
-			})
-			if fErr != nil {
-				return fErr
-			}
+		if err != nil {
+			return err
 		}
 	} else {
 		cached, subTrack, rErr := s.resolveMKVPGSTrack(ctx, asset, *sub)
@@ -410,29 +402,18 @@ func (s *Service) ServePGSWindow(
 			return nil
 		}
 
-		l2Key := segcache.SegmentKey{
-			AssetID:       asset.AssetID,
-			MediaRevision: asset.MediaRevision,
-			ProfileHash:   "pgslive1",
-			Track:         "pgs-" + strconv.Itoa(sub.Index),
-			Index:         winIdx,
-		}
-		// Live windows are stored with a 1-byte version prefix (0x01) so empty
-		// 0-byte subtitle windows also cache cleanly in segcache without re-scanning.
-		if s.imageL2 != nil {
-			if raw, gErr := s.imageL2.Get(ctx, l2Key); gErr == nil && len(raw) >= 1 && raw[0] == 1 {
-				slice = raw[1:]
+		emptyKey := fmt.Sprintf("pgslive:%d:%d:%d:%d", asset.AssetID, asset.MediaRevision, sub.Index, winIdx)
+		if _, isEmpty := s.pgs.emptyLive.Get(emptyKey, 0); isEmpty {
+			handle = segcache.NewBytesHandle(nil)
+		} else {
+			l2Key := segcache.SegmentKey{
+				AssetID:       asset.AssetID,
+				MediaRevision: asset.MediaRevision,
+				ProfileHash:   "pgslive1",
+				Track:         "pgs-" + strconv.Itoa(sub.Index),
+				Index:         winIdx,
 			}
-		}
-		if slice == nil {
-			flightKey := fmt.Sprintf("pgslive:%d:%d:%d:%d", asset.AssetID, asset.MediaRevision, sub.Index, winIdx)
-			var fErr error
-			slice, fErr = s.pgs.winFlights.Do(ctx, flightKey, func(fctx context.Context) ([]byte, error) {
-				if s.imageL2 != nil {
-					if raw, gErr := s.imageL2.Get(fctx, l2Key); gErr == nil && len(raw) >= 1 && raw[0] == 1 {
-						return raw[1:], nil
-					}
-				}
+			compute := func(fctx context.Context) ([]byte, error) {
 				if s.remuxEngine == nil {
 					return nil, ErrTrackNotFound
 				}
@@ -454,34 +435,37 @@ func (s *Service) ServePGSWindow(
 					}
 					return nil, mapped
 				}
-				extracted := res.Data
-				if s.imageL2 != nil {
-					wrapped := make([]byte, 1+len(extracted))
-					wrapped[0] = 1
-					copy(wrapped[1:], extracted)
-					_ = s.imageL2.Put(fctx, l2Key, wrapped)
+				if len(res.Data) == 0 {
+					return nil, errPGSEmptyWindow
 				}
-				return extracted, nil
-			})
-			if fErr != nil {
-				return fErr
+				return res.Data, nil
+			}
+			if s.imageL2 != nil {
+				handle, _, err = segcache.OpenOrCompute(ctx, s.imageL2, l2Key, compute)
+			} else {
+				var raw []byte
+				raw, err = s.pgs.winFlights.Do(ctx, emptyKey, compute)
+				if err == nil {
+					handle = segcache.NewBytesHandle(raw)
+				}
+			}
+			if errors.Is(err, errPGSEmptyWindow) {
+				s.pgs.emptyLive.Put(emptyKey, struct{}{}, 0)
+				handle = segcache.NewBytesHandle(nil)
+				err = nil
+			}
+			if err != nil {
+				return err
 			}
 		}
 	}
+	defer func() { _ = handle.Close() }()
 
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", cacheControlImmutable)
 	w.Header().Set("X-Goby-PGS-Window", strconv.Itoa(winIdx))
 	if pgsSource != "" {
 		w.Header().Set("X-Goby-PGS-Source", pgsSource)
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return nil
-	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(slice)
+	writeSegmentHandleResponse(w, r, "application/octet-stream", cacheControlImmutable, handle)
 	return nil
 }

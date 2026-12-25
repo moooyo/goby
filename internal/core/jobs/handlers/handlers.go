@@ -44,7 +44,6 @@ type Deps struct {
 	AssetItemIDResolver   media.AssetItemIDResolver
 	Analyzer              *media.Analyzer
 	Subtitles             *media.SubtitlePipeline
-	LocalIngestMarker     func(ctx context.Context, assetID int64, mediaRevision int32) error
 }
 
 // InvalidateAssetAndItems performs targeted DetailCache + AssetResolver
@@ -147,16 +146,6 @@ func RegisterAll(deps Deps) {
 		}
 		applyLibraryScanCatalogRefresh(ctx, deps, payload.LibraryID, payload.Force, stats)
 		return nil
-	})
-
-	deps.Runner.Register(jobs.KindAssetLocalIngest, func(ctx context.Context, job jobs.Job) error {
-		var payload ingest.AssetLocalIngestPayload
-		if len(job.Payload) > 0 {
-			if err := json.Unmarshal(job.Payload, &payload); err != nil {
-				return jobs.PermanentError(fmt.Errorf("jobs: decode asset_local_ingest payload: %w", err))
-			}
-		}
-		return RunAssetLocalIngest(ctx, deps, payload)
 	})
 
 	deps.Runner.Register(jobs.KindSidecarImport, func(ctx context.Context, job jobs.Job) error {
@@ -268,7 +257,6 @@ func RegisterAll(deps Deps) {
 		}
 		probeDeps := deps
 		probeDeps.TargetResolver = nil
-		probeDeps.LocalIngestMarker = nil
 		return runAssetLocalIngest(ctx, probeDeps, ingest.AssetLocalIngestPayload{
 			LibraryID:     payload.LibraryID,
 			AssetID:       payload.AssetID,
@@ -496,8 +484,7 @@ func runOnlineScrapeWithDeps(ctx context.Context, deps Deps, payload ingest.Meta
 
 // RunAssetLocalIngest executes the coalesced local-disk ingest pipeline
 // (Rust probe, embedded/sidecar subtitle extraction, chapter/marker analysis,
-// local sidecar NFO/artwork import, and revision completion marking) for both
-// jobs.KindAssetLocalIngest and ingest.AssetLocalIngestSweeper.
+// and local sidecar NFO/artwork import) invoked by ingest.AssetLocalIngestSweeper.
 func RunAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLocalIngestPayload) error {
 	return runAssetLocalIngest(ctx, deps, payload, "asset_local_ingest")
 }
@@ -735,9 +722,6 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 				Reason:    reason,
 			})
 		}
-	}
-	if deps.LocalIngestMarker != nil && assetID > 0 && mediaRev > 0 {
-		return deps.LocalIngestMarker(ctx, assetID, mediaRev)
 	}
 	return nil
 }

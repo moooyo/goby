@@ -411,9 +411,27 @@ func (c *Client) commitLocked() {
 		}
 	}
 	batchTombstones := len(c.idx.tombstonedSlots) - beforeTombstones
-	c.idx.maybeCompact(hadLibDelete || batchTombstones >= compactBatchTombstones)
+	forceCompact := hadLibDelete || batchTombstones >= compactBatchTombstones
+	needCompact := false
+	if c.idx.needsCompact(forceCompact) {
+		if c.idx.docCount == 0 {
+			c.idx.resetEmpty()
+		} else {
+			needCompact = true
+		}
+	}
 	c.indexMu.Unlock()
 	c.revision.Add(1)
+
+	if needCompact {
+		// writeMu serializes all writers, so prepareCompaction can safely read c.idx
+		// and build copy-on-write replacement slices without holding indexMu.Lock().
+		plan := c.idx.prepareCompaction()
+		c.indexMu.Lock()
+		c.idx.applyCompaction(plan)
+		c.indexMu.Unlock()
+		c.revision.Add(1)
+	}
 }
 
 // Search executes full-text / CJK bigram / prefix search and returns BM25-ranked

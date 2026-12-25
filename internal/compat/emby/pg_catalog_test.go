@@ -501,6 +501,10 @@ func (r *testCatalogRepo) QueryGenreCards(ctx context.Context, access catalog.Us
 	return r.pg.QueryGenreCards(ctx, access, libraryIDs)
 }
 
+func (r *testCatalogRepo) QueryRecommendations(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, itemID int64) ([]catalog.ItemSummary, error) {
+	return r.pg.QueryRecommendations(ctx, access, libraryIDs, itemID)
+}
+
 func appendEmbyAccessConds(conds []string, args *[]any, access catalog.UserAccess) []string {
 	add := func(v any) string { *args = append(*args, v); return fmt.Sprintf("$%d", len(*args)) }
 	if access.MaxParentalRating != nil {

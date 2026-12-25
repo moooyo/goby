@@ -13,29 +13,6 @@
   opacity: 0 !important;
 }
 
-/* Trigger button status indicators */
-.danmaku-trigger-spin {
-  position: absolute;
-  inset: 7px;
-  border-radius: 50%;
-  border: 1.6px solid rgb(255 255 255 / 18%);
-  border-top-color: #fff;
-  animation: player-spin .9s linear infinite;
-  pointer-events: none;
-}
-
-.danmaku-trigger-badge {
-  position: absolute;
-  top: 8px;
-  right: 7px;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #f0b45a;
-  box-shadow: 0 0 0 2px rgb(6 6 7 / 80%);
-  pointer-events: none;
-}
-
 /* Danmaku panel */
 .danmaku-panel {
   white-space: normal;

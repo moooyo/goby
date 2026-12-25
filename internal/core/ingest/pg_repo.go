@@ -890,10 +890,139 @@ type preservedExternalStream struct {
 	blobKey     string
 }
 
+type probeSegRow struct {
+	versionID int64
+	partIndex int
+	startMS   int64
+	endMS     int64
+	hasOrder  bool
+	groupNum  int
+	itemNum   int
+}
+
+const loadAssetProbeSegmentsSQL = `
+	SELECT
+		ps.version_id,
+		ps.part_index,
+		ps.start_ms,
+		ps.end_ms,
+		(co.item_id IS NOT NULL) AS has_order,
+		COALESCE(co.group_num, 0),
+		COALESCE(co.item_num, 0)
+	FROM playable_segments ps
+	JOIN media_versions mv ON mv.id = ps.version_id
+	LEFT JOIN catalog_items ci ON ci.id = mv.item_id
+	LEFT JOIN libraries l ON l.id = ci.library_id
+	LEFT JOIN LATERAL (
+		SELECT o.item_id, o.group_num, o.item_num
+		FROM catalog_orderings o
+		WHERE o.item_id = mv.item_id
+		ORDER BY (o.scheme = l.default_ordering_scheme) DESC, (o.scheme = 'aired') DESC, o.scheme ASC
+		LIMIT 1
+	) co ON TRUE
+	WHERE ps.asset_id = $1
+	ORDER BY ps.version_id ASC, ps.part_index ASC
+	FOR UPDATE OF ps`
+
+func compareProbeSegOrder(a, b probeSegRow) int {
+	if a.hasOrder != b.hasOrder {
+		if a.hasOrder {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Or(
+		cmp.Compare(a.groupNum, b.groupNum),
+		cmp.Compare(a.itemNum, b.itemNum),
+		cmp.Compare(a.versionID, b.versionID),
+		cmp.Compare(a.partIndex, b.partIndex),
+	)
+}
+
+// buildProbedPlayableSegments computes updated playable_segments windows for an
+// asset after probing or reprobing. Multi-episode segments are ordered by
+// catalog_orderings.(group_num, item_num) ASC rather than version_id ASC;
+// existing single-segment / non-custom full-asset windows update end_ms on
+// reprobe while custom trimmed ranges are preserved.
+func buildProbedPlayableSegments(
+	assetID, prevDurationMS, durationMS int64,
+	chapters []probe.ChapterFacts,
+	segs []probeSegRow,
+) []bulkPlayableSegment {
+	if durationMS <= 0 || len(segs) == 0 {
+		return nil
+	}
+	if len(segs) == 1 {
+		s := segs[0]
+		isFullAsset := s.startMS == 0 && (s.endMS == 0 || prevDurationMS <= 0 || s.endMS == prevDurationMS)
+		if !isFullAsset || s.endMS == durationMS {
+			return nil
+		}
+		return []bulkPlayableSegment{{
+			VersionID: s.versionID,
+			PartIndex: s.partIndex,
+			AssetID:   assetID,
+			StartMS:   0,
+			EndMS:     durationMS,
+		}}
+	}
+
+	ordered := slices.Clone(segs)
+	slices.SortFunc(ordered, compareProbeSegOrder)
+
+	allUnprobed := true
+	allContiguousFull := prevDurationMS > 0 && ordered[0].startMS == 0 && ordered[len(ordered)-1].endMS == prevDurationMS
+	for i, sr := range ordered {
+		if sr.startMS != 0 || sr.endMS != 0 {
+			allUnprobed = false
+		}
+		if sr.endMS <= sr.startMS {
+			allContiguousFull = false
+		} else if i > 0 && sr.startMS != ordered[i-1].endMS {
+			allContiguousFull = false
+		}
+	}
+
+	var targets []probeSegRow
+	switch {
+	case allUnprobed || (allContiguousFull && durationMS != prevDurationMS):
+		targets = ordered
+	default:
+		for _, sr := range ordered {
+			if sr.startMS == 0 && sr.endMS == 0 {
+				targets = append(targets, sr)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	epSlices := ComputeMultiEpisodeSlices(durationMS, chapters, len(targets))
+	bulkSegs := make([]bulkPlayableSegment, 0, len(targets))
+	for i, sr := range targets {
+		if sr.startMS == epSlices[i].StartMS && sr.endMS == epSlices[i].EndMS {
+			continue
+		}
+		bulkSegs = append(bulkSegs, bulkPlayableSegment{
+			VersionID: sr.versionID,
+			PartIndex: sr.partIndex,
+			AssetID:   assetID,
+			StartMS:   epSlices[i].StartMS,
+			EndMS:     epSlices[i].EndMS,
+		})
+	}
+	slices.SortFunc(bulkSegs, func(a, b bulkPlayableSegment) int {
+		return cmp.Or(cmp.Compare(a.VersionID, b.VersionID), cmp.Compare(a.PartIndex, b.PartIndex))
+	})
+	return bulkSegs
+}
+
 // UpdateAssetProbeFacts atomically persists Rust probe metadata onto media_assets,
 // replaces embedded streams in media_assets.streams JSONB while preserving and
-// re-indexing all external streams, backfills unprobed playable_segments windows
-// (including multi-episode chapter splits), and merges container chapter markers into
+// re-indexing all external streams, updates unprobed or non-custom full-asset
+// playable_segments windows (including multi-episode chapter splits ordered by
+// catalog_orderings.item_num ASC), and merges container chapter markers into
 // media_assets.markers JSONB while preserving manual markers.
 func (r *PGRepository) UpdateAssetProbeFacts(
 	ctx context.Context,
@@ -918,16 +1047,20 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 		itemIDs []int64
 	)
 	err := r.runTx(ctx, func(tx pgx.Tx) error {
-		var existingStreamsRaw, existingMarkersRaw []byte
+		var (
+			prevDurationMS     int64
+			existingStreamsRaw []byte
+			existingMarkersRaw []byte
+		)
 		execErr := tx.QueryRow(ctx, `
-			SELECT streams, markers
+			SELECT duration_ms, streams, markers
 			FROM media_assets
 			WHERE id = $1
 			  AND ($2::integer = 0 OR media_revision = $2::integer)
 			  AND status = 'active'
 			FOR UPDATE`,
 			assetID, mediaRevision,
-		).Scan(&existingStreamsRaw, &existingMarkersRaw)
+		).Scan(&prevDurationMS, &existingStreamsRaw, &existingMarkersRaw)
 		if errors.Is(execErr, pgx.ErrNoRows) {
 			return nil
 		}
@@ -978,25 +1111,14 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 			}
 		}
 
-		// Pipeline unprobed segment locking and affected-item lookup into one pgx.Batch.
-		type segRow struct {
-			versionID int64
-			partIndex int
-		}
-		var segs []segRow
+		// Pipeline segment locking (with catalog_orderings item_num) and affected-item lookup into one pgx.Batch.
+		var segs []probeSegRow
 		readBatch := &pgx.Batch{}
 		if durationMS > 0 {
-			readBatch.Queue(`
-				SELECT version_id, part_index
-				FROM playable_segments
-				WHERE asset_id = $1 AND start_ms = 0 AND end_ms = 0
-				ORDER BY version_id ASC, part_index ASC
-				FOR UPDATE`,
-				assetID,
-			).Query(func(rows pgx.Rows) error {
+			readBatch.Queue(loadAssetProbeSegmentsSQL, assetID).Query(func(rows pgx.Rows) error {
 				for rows.Next() {
-					var sr segRow
-					if err := rows.Scan(&sr.versionID, &sr.partIndex); err != nil {
+					var sr probeSegRow
+					if err := rows.Scan(&sr.versionID, &sr.partIndex, &sr.startMS, &sr.endMS, &sr.hasOrder, &sr.groupNum, &sr.itemNum); err != nil {
 						return err
 					}
 					segs = append(segs, sr)
@@ -1042,18 +1164,7 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 			WHERE id = $1`,
 			assetID, container, durationMS, bitrateBPS, probeSource, nextStreamsJSON, nextMarkersJSON,
 		)
-		if len(segs) > 0 {
-			epSlices := ComputeMultiEpisodeSlices(durationMS, facts.Chapters, len(segs))
-			bulkSegs := make([]bulkPlayableSegment, len(segs))
-			for i, sr := range segs {
-				bulkSegs[i] = bulkPlayableSegment{
-					VersionID: sr.versionID,
-					PartIndex: sr.partIndex,
-					AssetID:   assetID,
-					StartMS:   epSlices[i].StartMS,
-					EndMS:     epSlices[i].EndMS,
-				}
-			}
+		if bulkSegs := buildProbedPlayableSegments(assetID, prevDurationMS, durationMS, facts.Chapters, segs); len(bulkSegs) > 0 {
 			queuePlayableSegmentRows(writeBatch, bulkSegs)
 		}
 

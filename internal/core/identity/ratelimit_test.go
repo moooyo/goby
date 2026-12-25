@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
@@ -443,5 +444,64 @@ func TestLoginRateLimiterConcurrentBurstProtectionAndLockoutRetention(t *testing
 	sh.mu.Unlock()
 	if entCount > 4 {
 		t.Fatalf("shard entries = %d, want <= 4", entCount)
+	}
+}
+
+type errGetUserRepo struct {
+	Repository
+	err error
+}
+
+func (r *errGetUserRepo) GetUserByUsername(context.Context, string) (User, error) {
+	return User{}, r.err
+}
+
+func TestClientIPMultiHeaderSpoofingAndNonAuthErrorEndAttempt(t *testing.T) {
+	proxies, err := ParseTrustedProxies("127.0.0.1/32,10.0.0.0/8")
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+	lim := NewLoginRateLimiter(LoginRateLimiterConfig{
+		MaxFailuresPerPair: 1,
+		FailureWindow:      5 * time.Minute,
+		MaxFailuresPerIP:   2,
+		IPFailureWindow:    5 * time.Minute,
+		InFlightTTL:        10 * time.Second,
+		TrustedProxies:     proxies,
+	})
+
+	// Multi-header X-Forwarded-For: spoofed first header must be ignored in favor
+	// of the rightmost untrusted hop across all X-Forwarded-For header values.
+	reqMultiXFF := httptest.NewRequest("POST", "/api/v1/auth/login", nil)
+	reqMultiXFF.RemoteAddr = "10.0.0.2:44321"
+	reqMultiXFF.Header.Add("X-Forwarded-For", "1.1.1.1")
+	reqMultiXFF.Header.Add("X-Forwarded-For", "203.0.113.42, 127.0.0.1")
+	if got := lim.ClientIP(reqMultiXFF); got != "203.0.113.42" {
+		t.Fatalf("multi-header XFF ClientIP = %q, want 203.0.113.42", got)
+	}
+
+	// Multi-header X-Real-IP: rightmost valid value wins.
+	reqMultiXRI := httptest.NewRequest("POST", "/api/v1/auth/login", nil)
+	reqMultiXRI.RemoteAddr = "10.0.0.2:44321"
+	reqMultiXRI.Header.Add("X-Real-IP", "1.1.1.1")
+	reqMultiXRI.Header.Add("X-Real-IP", "198.51.100.77")
+	if got := lim.ClientIP(reqMultiXRI); got != "198.51.100.77" {
+		t.Fatalf("multi-header X-Real-IP ClientIP = %q, want 198.51.100.77", got)
+	}
+
+	// AuthenticateWithRateLimit releases the in-flight reservation via EndAttempt
+	// on non-auth (DB/context) errors so transient backend errors do not lock out
+	// the user for InFlightTTL.
+	dbErr := errors.New("db connection reset")
+	svc := NewService(&errGetUserRepo{err: dbErr}, WithBcryptCost(bcrypt.MinCost))
+	defer svc.Close()
+
+	for i := 0; i < 4; i++ {
+		_, _, _, authErr := lim.AuthenticateWithRateLimit(
+			context.Background(), svc, reqMultiXFF, "alice", "pw", "web", "d1", DefaultProtocol, time.Hour,
+		)
+		if !errors.Is(authErr, dbErr) {
+			t.Fatalf("attempt %d: err = %v, want %v (must not become ErrRateLimited)", i+1, authErr, dbErr)
+		}
 	}
 }

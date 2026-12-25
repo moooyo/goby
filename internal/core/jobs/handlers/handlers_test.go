@@ -123,15 +123,6 @@ func TestAssetLocalIngestCoalescesSubtitlesAndSidecarNFO(t *testing.T) {
 	_ = mem.Put("Arrival (2016)/Arrival.en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n"), t0, "")
 	_ = mem.Put("Arrival (2016)/Arrival.nfo", []byte("<movie><title>Arrival Coalesced</title><year>2016</year><plot>First contact.</plot></movie>"), t0, "")
 
-	q := jobs.NewPGQueue(pool)
-	runner := jobs.NewRunner(q, jobs.RunnerConfig{
-		NodeID:              "test-node",
-		Concurrency:         1,
-		FallbackInterval:    10 * time.Millisecond,
-		MaintenanceInterval: time.Hour,
-		RetryBaseDelay:      time.Millisecond,
-	})
-
 	blobs := blob.NewMemoryStore()
 	metaSvc := metadata.NewService(metadata.NewPGRepository(pool), blobs)
 	subStore := &stubExtSubStore{}
@@ -142,9 +133,8 @@ func TestAssetLocalIngestCoalescesSubtitlesAndSidecarNFO(t *testing.T) {
 	)
 	var targetCalls atomic.Int32
 
-	RegisterAll(Deps{
+	deps := Deps{
 		NodeID:                "test-node",
-		Runner:                runner,
 		Blobs:                 blobs,
 		Metadata:              metaSvc,
 		ExternalSubtitleStore: subStore,
@@ -158,69 +148,47 @@ func TestAssetLocalIngestCoalescesSubtitlesAndSidecarNFO(t *testing.T) {
 			targetCalls.Add(1)
 			return ingest.LibraryTarget{LibraryID: libraryID, Kind: ingest.LibraryKindMovie, Backend: mem}, nil
 		},
-	})
-
-	runner.Start(ctx)
-	defer runner.Stop()
-
-	jobID, inserted, err := runner.Enqueue(ctx, jobs.EnqueueRequest{
-		Kind:        jobs.KindAssetLocalIngest,
-		ResourceKey: "asset:42:rev:1",
-		Payload: ingest.AssetLocalIngestPayload{
-			LibraryID:        libID,
-			AssetID:          42,
-			ItemID:           itemID,
-			RelPath:          "Arrival (2016)/Arrival.mkv",
-			MediaRevision:    1,
-			SidecarSubtitles: []string{"Arrival (2016)/Arrival.en.srt"},
-			SidecarItems: []ingest.MetadataImportPayload{{
-				LibraryID:         libID,
-				ItemID:            itemID,
-				CanonicalKey:      "movie:arrival:2016",
-				Kind:              ingest.ItemKindMovie,
-				RelPath:           "Arrival (2016)/Arrival.mkv",
-				SidecarMetadata:   []string{"Arrival (2016)/Arrival.nfo"},
-				SidecarHintsKnown: true,
-			}},
-		},
-		MaxAttempts: 1,
-	})
-	if err != nil || !inserted {
-		t.Fatalf("enqueue asset_local_ingest: inserted=%v err=%v", inserted, err)
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		list, err := q.ListRecent(ctx, 20, jobs.StateDone, jobs.KindAssetLocalIngest)
-		if err == nil {
-			for _, j := range list {
-				if j.ID == jobID {
-					if got := targetCalls.Load(); got != 1 {
-						t.Fatalf("TargetResolver calls = %d, want 1", got)
-					}
-					subStore.mu.Lock()
-					gotSubs := len(subStore.subs[42])
-					subStore.mu.Unlock()
-					if gotSubs != 1 {
-						t.Fatalf("extracted sidecar subtitles = %d, want 1", gotSubs)
-					}
-					stored, err := metaSvc.Get(ctx, itemID)
-					if err != nil || stored.Canonical.Title != "Arrival Coalesced" {
-						t.Fatalf("imported sidecar metadata = (%+v, %v), want Title='Arrival Coalesced'", stored, err)
-					}
-					deltaMu.Lock()
-					gotDeltas := len(deltas)
-					deltaMu.Unlock()
-					if gotDeltas != 1 {
-						t.Fatalf("CatalogDelta notifications = %d, want 1 consolidated notification", gotDeltas)
-					}
-					return
-				}
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
+	err := RunAssetLocalIngest(ctx, deps, ingest.AssetLocalIngestPayload{
+		LibraryID:        libID,
+		AssetID:          42,
+		ItemID:           itemID,
+		RelPath:          "Arrival (2016)/Arrival.mkv",
+		MediaRevision:    1,
+		SidecarSubtitles: []string{"Arrival (2016)/Arrival.en.srt"},
+		SidecarItems: []ingest.MetadataImportPayload{{
+			LibraryID:         libID,
+			ItemID:            itemID,
+			CanonicalKey:      "movie:arrival:2016",
+			Kind:              ingest.ItemKindMovie,
+			RelPath:           "Arrival (2016)/Arrival.mkv",
+			SidecarMetadata:   []string{"Arrival (2016)/Arrival.nfo"},
+			SidecarHintsKnown: true,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("RunAssetLocalIngest: %v", err)
 	}
-	t.Fatalf("job %d did not reach state %q in time", jobID, jobs.StateDone)
+	if got := targetCalls.Load(); got != 1 {
+		t.Fatalf("TargetResolver calls = %d, want 1", got)
+	}
+	subStore.mu.Lock()
+	gotSubs := len(subStore.subs[42])
+	subStore.mu.Unlock()
+	if gotSubs != 1 {
+		t.Fatalf("extracted sidecar subtitles = %d, want 1", gotSubs)
+	}
+	stored, err := metaSvc.Get(ctx, itemID)
+	if err != nil || stored.Canonical.Title != "Arrival Coalesced" {
+		t.Fatalf("imported sidecar metadata = (%+v, %v), want Title='Arrival Coalesced'", stored, err)
+	}
+	deltaMu.Lock()
+	gotDeltas := len(deltas)
+	deltaMu.Unlock()
+	if gotDeltas != 1 {
+		t.Fatalf("CatalogDelta notifications = %d, want 1 consolidated notification", gotDeltas)
+	}
 }
 
 func TestPG17SidecarReconciliationPreservesManualSubtitles(t *testing.T) {
@@ -281,10 +249,16 @@ func TestPG17SidecarReconciliationPreservesManualSubtitles(t *testing.T) {
 	}
 	store := media.NewPGExternalSubtitleStore(pool)
 	runner := jobs.NewRunner(q, jobs.RunnerConfig{NodeID: "subtitle-test", Concurrency: 1, FallbackInterval: 10 * time.Millisecond})
-	RegisterAll(Deps{
+	deps := Deps{
 		Runner: runner, Blobs: blobs, ExternalSubtitleStore: store,
 		Subtitles:      media.NewSubtitlePipeline(media.SubtitlePipelineConfig{Blobs: blobs}),
 		TargetResolver: func(context.Context, int64) (ingest.LibraryTarget, error) { return target, nil },
+	}
+	RegisterAll(deps)
+	sweeper := ingest.NewAssetLocalIngestSweeper(repo, ingest.LocalIngestSweeperConfig{
+		Process: func(ctx context.Context, asset ingest.PendingLocalIngestAsset) error {
+			return RunAssetLocalIngest(ctx, deps, asset.ToPayload())
+		},
 	})
 	drain := func(kind string, count int) {
 		t.Helper()
@@ -345,7 +319,9 @@ func TestPG17SidecarReconciliationPreservesManualSubtitles(t *testing.T) {
 		return revision, ingest.SubtitleSidecarDigest(digest), sidecarKey
 	}
 
-	drain(jobs.KindAssetLocalIngest, 1)
+	if n, _, _, err := sweeper.SweepOnce(ctx, 0); err != nil || n != 1 {
+		t.Fatalf("SweepOnce initial local ingest = (%d, %v), want (1, nil)", n, err)
+	}
 	rev, oldDigest, oldKey := readStreams(1, 0)
 	if updated, _, err := repo.UpdateAssetProbeFacts(ctx, assetID, rev, probe.AssetFacts{
 		Container: "mkv", ProbeSource: probe.SourceRust,
@@ -455,7 +431,7 @@ func (r *stubLocalIngestProbeRepo) MarkAssetProbeFailed(context.Context, int64, 
 	return true, nil
 }
 
-func TestRunAssetLocalIngestSingleResolveAndMarkerDelegation(t *testing.T) {
+func TestRunAssetLocalIngestSingleResolve(t *testing.T) {
 	ctx := context.Background()
 	mem := storage.NewMemoryBackend()
 	defer mem.Close()
@@ -484,14 +460,9 @@ func TestRunAssetLocalIngestSingleResolveAndMarkerDelegation(t *testing.T) {
 		AssetResolver: resolver,
 	})
 
-	var markCalls atomic.Int64
 	deps := Deps{
 		AssetResolver: resolver,
 		Analyzer:      analyzer,
-		LocalIngestMarker: func(context.Context, int64, int32) error {
-			markCalls.Add(1)
-			return nil
-		},
 	}
 
 	payload := ingest.AssetLocalIngestPayload{
@@ -503,25 +474,12 @@ func TestRunAssetLocalIngestSingleResolveAndMarkerDelegation(t *testing.T) {
 		NeedsProbe:    true,
 	}
 
-	// Standalone job path: resolves once (no post-probe re-resolve) and marks once.
+	// Single-track sweeper path resolves once without post-probe re-resolve.
 	if err := RunAssetLocalIngest(ctx, deps, payload); err != nil {
-		t.Fatalf("RunAssetLocalIngest (job path): %v", err)
+		t.Fatalf("RunAssetLocalIngest: %v", err)
 	}
 	if got := resolver.calls.Load(); got != 1 {
 		t.Fatalf("ResolveAsset calls = %d, want 1", got)
-	}
-	if got := markCalls.Load(); got != 1 {
-		t.Fatalf("LocalIngestMarker calls (job path) = %d, want 1", got)
-	}
-
-	// Sweeper path (LocalIngestMarker nil because sweeper.processOne marks once): 0 marker calls inside RunAssetLocalIngest.
-	sweepDeps := deps
-	sweepDeps.LocalIngestMarker = nil
-	if err := RunAssetLocalIngest(ctx, sweepDeps, payload); err != nil {
-		t.Fatalf("RunAssetLocalIngest (sweeper path): %v", err)
-	}
-	if got := markCalls.Load(); got != 1 {
-		t.Fatalf("LocalIngestMarker calls after sweeper path = %d, want 1", got)
 	}
 }
 
@@ -637,16 +595,11 @@ func TestProbeMediaHandlerRoutesThroughAssetLocalIngest(t *testing.T) {
 		AssetResolver: resolver,
 	})
 
-	var markCalls atomic.Int64
 	RegisterAll(Deps{
 		NodeID:        "test-node",
 		Runner:        runner,
 		AssetResolver: resolver,
 		Analyzer:      analyzer,
-		LocalIngestMarker: func(context.Context, int64, int32) error {
-			markCalls.Add(1)
-			return nil
-		},
 	})
 
 	runner.Start(ctx)
@@ -675,9 +628,6 @@ func TestProbeMediaHandlerRoutesThroughAssetLocalIngest(t *testing.T) {
 				if j.ID == jobID {
 					if got := resolver.calls.Load(); got != 1 {
 						t.Fatalf("ResolveAsset calls = %d, want 1", got)
-					}
-					if got := markCalls.Load(); got != 0 {
-						t.Fatalf("probe_media must not invoke LocalIngestMarker, got %d calls", got)
 					}
 					return
 				}

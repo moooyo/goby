@@ -42,9 +42,10 @@ pub const NOPTS: i64 = i64::MIN;
 const TIMESTAMP_REBASE_DEADBAND_US: i64 = 20_000;
 
 /// Canonical per-segment `mfhd.sequence_number` stride for chunked deterministic-grid
-/// CMAF streams (`seg_index * 64 + 1 + part_index`), guaranteeing identical strictly
-/// monotonic fragment sequence numbers across sequential and random-seek transcodes.
-pub const CHUNKED_SEQUENCE_STRIDE: u32 = 64;
+/// CMAF streams (`seg_index * 1024 + 1 + part_index`), guaranteeing identical strictly
+/// monotonic fragment sequence numbers across sequential and random-seek transcodes
+/// even for long natural GOPs (>32s / >64 parts).
+pub const CHUNKED_SEQUENCE_STRIDE: u32 = 1024;
 
 pub const NO_SEGMENT: u32 = 0xFFFF_FFFF;
 pub const NO_PART: u16 = 0xFFFF;
@@ -490,6 +491,7 @@ pub struct CmafWriter {
     anchor_us: i64,
     rebase_decided: bool,
     next_seq: u32,
+    last_emitted_seq: u32,
     last_grid_segment: Option<u32>,
     current_seg: Option<u32>,
     current_seg_start_us: i64,
@@ -522,6 +524,7 @@ impl CmafWriter {
             anchor_us: anchor_ms.saturating_mul(1000),
             rebase_decided: false,
             next_seq,
+            last_emitted_seq: 0,
             last_grid_segment: None,
             current_seg: None,
             current_seg_start_us: 0,
@@ -713,15 +716,17 @@ impl CmafWriter {
         self.current_seg_dur_us = self.current_seg_dur_us.saturating_add(duration_us as u64);
 
         let seq = if self.cfg.start_sequence == 0 {
-            seg_index
+            let canonical = seg_index
                 .saturating_mul(CHUNKED_SEQUENCE_STRIDE)
                 .saturating_add(1)
-                .saturating_add(part_index as u32)
+                .saturating_add(part_index as u32);
+            canonical.max(self.last_emitted_seq.saturating_add(1))
         } else {
             let s = self.next_seq.max(1);
             self.next_seq = s.saturating_add(1);
             s
         };
+        self.last_emitted_seq = seq;
 
         // Serialize `moof` directly into reusable `self.box_buf` with exact rebased
         // `tfdt` and canonical `mfhd.sequence_number` (zero post-hoc patching).
@@ -1668,7 +1673,7 @@ mod tests {
             .filter(|(h, _)| h.frame_type == TYPE_PART)
             .map(|(_, payload)| parse_mfhd_seq(find_box(&payload, b"moof").unwrap()))
             .collect();
-        assert_eq!(seqs, vec![1, 2, 65]);
+        assert_eq!(seqs, vec![1, 2, CHUNKED_SEQUENCE_STRIDE + 1]);
     }
 
     #[test]
@@ -2389,5 +2394,117 @@ mod tests {
         assert_eq!(find_annexb_start_code(&stream, 0), Some((1, 3)));
         assert_eq!(find_annexb_start_code(&stream, 4), Some((5, 4)));
         assert_eq!(find_annexb_start_code(&stream, 9), None);
+    }
+
+    #[test]
+    fn init_segment_emits_compliant_edts_elst_when_media_time_offset_is_positive() {
+        // 1. Default media_time_offset == 0 omits edts.
+        let no_edts_init = build_init_segment(&make_h264_track()).expect("init without edts");
+        let moov0 = find_box(&no_edts_init, b"moov").unwrap();
+        let trak0 = find_child_box(moov0, b"trak").unwrap();
+        assert!(find_child_box(trak0, b"edts").is_none());
+
+        // 2. Positive v0 media_time_offset emits edts -> elst v0 with segment_duration=0, rate=1.0.
+        let mut t_v0 = make_h264_track();
+        t_v0.timescale = 24_000;
+        t_v0.media_time_offset = 2_002;
+        let init_v0 = build_init_segment(&t_v0).expect("init with v0 elst");
+        let trak_v0 = find_child_box(find_box(&init_v0, b"moov").unwrap(), b"trak").unwrap();
+        let edts_v0 = find_child_box(trak_v0, b"edts").expect("edts box");
+        let elst_v0 = find_child_box(edts_v0, b"elst").expect("elst box");
+        assert_eq!(elst_v0.len(), 8 + 4 + 4 + 12);
+        assert_eq!(elst_v0[8], 0, "elst version 0");
+        assert_eq!(u32::from_be_bytes([elst_v0[12], elst_v0[13], elst_v0[14], elst_v0[15]]), 1);
+        assert_eq!(u32::from_be_bytes([elst_v0[16], elst_v0[17], elst_v0[18], elst_v0[19]]), 0);
+        assert_eq!(i32::from_be_bytes([elst_v0[20], elst_v0[21], elst_v0[22], elst_v0[23]]), 2_002);
+        assert_eq!(i16::from_be_bytes([elst_v0[24], elst_v0[25]]), 1);
+        assert_eq!(i16::from_be_bytes([elst_v0[26], elst_v0[27]]), 0);
+
+        // 3. Large >i32::MAX media_time_offset upgrades cleanly to elst v1.
+        let mut t_v1 = make_h264_track();
+        t_v1.media_time_offset = (i32::MAX as i64) + 1234;
+        let init_v1 = build_init_segment(&t_v1).expect("init with v1 elst");
+        let trak_v1 = find_child_box(find_box(&init_v1, b"moov").unwrap(), b"trak").unwrap();
+        let elst_v1 = find_child_box(find_child_box(trak_v1, b"edts").unwrap(), b"elst").unwrap();
+        assert_eq!(elst_v1.len(), 8 + 4 + 4 + 20);
+        assert_eq!(elst_v1[8], 1, "elst version 1");
+        assert_eq!(u64::from_be_bytes(elst_v1[16..24].try_into().unwrap()), 0);
+        assert_eq!(
+            i64::from_be_bytes(elst_v1[24..32].try_into().unwrap()),
+            (i32::MAX as i64) + 1234
+        );
+        assert_eq!(i16::from_be_bytes([elst_v1[32], elst_v1[33]]), 1);
+        assert_eq!(i16::from_be_bytes([elst_v1[34], elst_v1[35]]), 0);
+    }
+
+    #[test]
+    fn long_natural_gop_parts_do_not_collide_with_next_segment_sequence_number() {
+        let mut writer = CmafWriter::new(MediaFrameConfig {
+            stream_epoch: 1,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 0,
+            start_sequence: 0,
+            start_segment: 0,
+            schedule: Vec::new(),
+            track_flags: FLAG_VIDEO,
+        });
+        writer.set_track(make_h264_track()).unwrap();
+        let mut wire = Vec::new();
+        // 80 parts (40s natural GOP at 500ms/part) in segment 0, followed by IDR starting seg 10.
+        for i in 0..80u32 {
+            let dts = (i as i64) * 45_000;
+            writer
+                .push_sample(SampleInput {
+                    dts,
+                    pts: dts,
+                    duration: 45_000,
+                    is_keyframe: i == 0,
+                    data: &[0, 0, 0, 2, if i == 0 { 0x65 } else { 0x41 }, 0xAA],
+                })
+                .unwrap();
+            writer.flush_fragment(&mut wire, None).unwrap();
+        }
+        writer
+            .push_sample(SampleInput {
+                dts: 80 * 45_000,
+                pts: 80 * 45_000,
+                duration: 45_000,
+                is_keyframe: true,
+                data: &[0, 0, 0, 2, 0x65, 0xBB],
+            })
+            .unwrap();
+        writer.finish(&mut wire).unwrap();
+
+        let seqs: Vec<u32> = parse_wire_frames(&wire)
+            .into_iter()
+            .filter(|(h, _)| h.frame_type == TYPE_PART)
+            .map(|(_, payload)| parse_mfhd_seq(find_box(&payload, b"moof").unwrap()))
+            .collect();
+        assert_eq!(seqs.len(), 81);
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "sequence numbers must be strictly increasing");
+        assert!(seqs[79] < CHUNKED_SEQUENCE_STRIDE + 1, "80-part GOP must stay below seg 1 base seq");
+    }
+
+    #[test]
+    fn avcc_and_hvcc_reject_oversized_parameter_sets_without_u16_truncation() {
+        // Annex-B H.264 with >65535-byte SPS must fail cleanly rather than truncating length to u16.
+        let mut bad_h264 = vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F];
+        bad_h264.resize(4 + 66_000, 0xAA);
+        bad_h264.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0xB0]);
+        let mut t = TrackConfig::video(Codec::H264, 1280, 720, 90_000);
+        t.codec_config = bad_h264;
+        assert!(build_init_segment(&t).is_err());
+
+        // Annex-B HEVC with >65535-byte PPS must fail cleanly rather than truncating length to u16.
+        let mut bad_hevc = vec![
+            0, 0, 0, 1, 0x42, 0x01, // SPS NAL header
+            0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+            0x00, 0x78, 0xA0, 0x03, 0xC0, 0x80, 0x10, 0xE5, 0x8D, 0xAE, 0x49, 0x32,
+            0, 0, 0, 1, 0x44, 0x01, // PPS NAL header
+        ];
+        bad_hevc.resize(bad_hevc.len() + 66_000, 0xBB);
+        let mut th = TrackConfig::video(Codec::Hevc, 1920, 1080, 90_000);
+        th.codec_config = bad_hevc;
+        assert!(build_init_segment(&th).is_err());
     }
 }

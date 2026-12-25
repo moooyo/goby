@@ -290,7 +290,7 @@ func (s WindowTranscodeSpec) Validate() error {
 		return invalidSpec("chunk duration ms")
 	}
 
-	vcodec := normalizeCodec(s.VideoCodec)
+	vcodec := NormalizeCodec(s.VideoCodec)
 	if vcodec != "h264" && vcodec != "hevc" && vcodec != "av1" {
 		return invalidSpec("unsupported video codec %q", s.VideoCodec)
 	}

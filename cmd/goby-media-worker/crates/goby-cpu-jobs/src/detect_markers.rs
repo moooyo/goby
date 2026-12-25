@@ -427,9 +427,12 @@ pub fn run_detect_markers(
     }
 
     let cfg = DetectionConfig::from_spec(spec);
+    // Acquire thread budget permit before opening the decoder so dec drops (joining
+    // FFmpeg's decoder thread pool) before the permit is returned.
+    let _thread_permit = crate::bif::shared_thread_budget().acquire_up_to(1);
     let mut dec = match KeyframeVideoDecoder::open(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
-        2,
+        (1 + _thread_permit.count()) as c_int,
         cancel,
     ) {
         Ok(d) => d,

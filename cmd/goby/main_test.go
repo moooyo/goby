@@ -20,17 +20,17 @@ func TestResolveHealthcheckURL(t *testing.T) {
 			want: "http://127.0.0.1:8096/healthz",
 		},
 		{
-			name: "listen_addr_explicit",
-			env:  map[string]string{"GOBY_LISTEN_ADDR": "127.0.0.1:9090"},
+			name: "listen_explicit",
+			env:  map[string]string{"GOBY_LISTEN": "127.0.0.1:9090"},
 			want: "http://127.0.0.1:9090/healthz",
 		},
 		{
-			name: "listen_addr_precedence_over_listen",
+			name: "listen_ignores_legacy_listen_addr",
 			env: map[string]string{
 				"GOBY_LISTEN_ADDR": ":9091",
 				"GOBY_LISTEN":      ":8096",
 			},
-			want: "http://127.0.0.1:9091/healthz",
+			want: "http://127.0.0.1:8096/healthz",
 		},
 		{
 			name: "listen_wildcard_port_only",
@@ -39,12 +39,12 @@ func TestResolveHealthcheckURL(t *testing.T) {
 		},
 		{
 			name: "listen_wildcard_ipv4",
-			env:  map[string]string{"GOBY_LISTEN_ADDR": "0.0.0.0:8123"},
+			env:  map[string]string{"GOBY_LISTEN": "0.0.0.0:8123"},
 			want: "http://127.0.0.1:8123/healthz",
 		},
 		{
 			name: "listen_wildcard_ipv6",
-			env:  map[string]string{"GOBY_LISTEN_ADDR": "[::]:8124"},
+			env:  map[string]string{"GOBY_LISTEN": "[::]:8124"},
 			want: "http://127.0.0.1:8124/healthz",
 		},
 	}
@@ -72,7 +72,7 @@ func TestRunHealthcheck(t *testing.T) {
 
 	addr := strings.TrimPrefix(srv.URL, "http://")
 	getenv := func(k string) string {
-		if k == "GOBY_LISTEN_ADDR" {
+		if k == "GOBY_LISTEN" {
 			return addr
 		}
 		return ""

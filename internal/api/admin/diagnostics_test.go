@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
@@ -642,5 +644,69 @@ func TestPostReimportItemSidecars(t *testing.T) {
 	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/items/404/reimport-sidecars", env.adminToken, "")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+type batchTrackingJobQueue struct {
+	jobs.Queue
+	batchCalls  atomic.Int64
+	singleCalls atomic.Int64
+	lastBatchN  atomic.Int64
+}
+
+func (q *batchTrackingJobQueue) Enqueue(ctx context.Context, req jobs.EnqueueRequest) (int64, bool, error) {
+	q.singleCalls.Add(1)
+	return q.Queue.Enqueue(ctx, req)
+}
+
+func (q *batchTrackingJobQueue) EnqueueBatch(ctx context.Context, reqs []jobs.EnqueueRequest) (int, error) {
+	q.batchCalls.Add(1)
+	q.lastBatchN.Store(int64(len(reqs)))
+	if be, ok := q.Queue.(jobs.BatchEnqueuer); ok {
+		return be.EnqueueBatch(ctx, reqs)
+	}
+	return len(reqs), nil
+}
+
+type stubDiagnosticsStore struct {
+	adminapi.DiagnosticsStore
+	targets []diagnostics.AssetReprobeTarget
+}
+
+func (s *stubDiagnosticsStore) ResetLibraryProbesPending(context.Context, int64, string, int) ([]diagnostics.AssetReprobeTarget, error) {
+	return s.targets, nil
+}
+
+func TestReprobeLibraryUsesEnqueueBatch(t *testing.T) {
+	pool := pgtest.Open(t)
+	pgQueue := jobs.NewPGQueue(pool)
+	q := &batchTrackingJobQueue{Queue: pgQueue}
+	runner := jobs.NewRunner(q, jobs.RunnerConfig{NodeID: "test-diag-batch"})
+
+	store := &stubDiagnosticsStore{
+		targets: []diagnostics.AssetReprobeTarget{
+			{AssetID: 11, LibraryID: 7, RelPath: "a.mkv", MediaRevision: 1},
+			{AssetID: 12, LibraryID: 7, RelPath: "b.mkv", MediaRevision: 1},
+			{AssetID: 13, LibraryID: 7, RelPath: "c.mkv", MediaRevision: 1},
+		},
+	}
+	var invalidated []int64
+	adapter := adminapi.NewMediaDiagnosticsAdmin(store, runner, func(id int64) {
+		invalidated = append(invalidated, id)
+	}, nil)
+
+	resp, err := adapter.ReprobeLibrary(context.Background(), 7, "failed", 50)
+	if err != nil {
+		t.Fatalf("ReprobeLibrary: %v", err)
+	}
+	if resp.MatchedAssets != 3 || resp.JobsEnqueued != 3 {
+		t.Fatalf("ReprobeLibrary resp = %+v, want MatchedAssets=3 JobsEnqueued=3", resp)
+	}
+	if q.batchCalls.Load() != 1 || q.lastBatchN.Load() != 3 || q.singleCalls.Load() != 0 {
+		t.Fatalf("expected 1 EnqueueBatch(3) and 0 Enqueue calls, got batch=%d(n=%d) single=%d",
+			q.batchCalls.Load(), q.lastBatchN.Load(), q.singleCalls.Load())
+	}
+	if len(invalidated) != 3 {
+		t.Fatalf("expected 3 invalidated asset IDs, got %v", invalidated)
 	}
 }

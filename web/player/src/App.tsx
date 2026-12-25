@@ -398,11 +398,16 @@ function PlayerShell() {
 
   useEffect(() => {
     const syncSession = () => {
-      setSession(api.getSession());
+      const next = api.getSession();
+      if (!next) {
+        queryCache.clear();
+        setAudioQueue(EMPTY_AUDIO_QUEUE);
+      }
+      setSession(next);
     };
     window.addEventListener('goby:session', syncSession);
     return () => window.removeEventListener('goby:session', syncSession);
-  }, []);
+  }, [queryCache]);
 
   // Probe HttpOnly goby_session cookie on startup.
   useEffect(() => {
@@ -457,6 +462,7 @@ function PlayerShell() {
       onSessionRevoked: () => {
         api.clearSession();
         queryCache.clear();
+        setAudioQueue(EMPTY_AUDIO_QUEUE);
         notify('当前会话已退出登录。');
       },
     });

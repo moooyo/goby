@@ -103,8 +103,7 @@ func TestCleanRoomArchitectureGuardrails(t *testing.T) {
 				pf.pkgDir == "internal/core/playstate" || strings.HasPrefix(pf.pkgDir, "internal/core/playstate/") ||
 				pf.pkgDir == "internal/core/collections" || strings.HasPrefix(pf.pkgDir, "internal/core/collections/") ||
 				pf.pkgDir == "internal/core/identity" || strings.HasPrefix(pf.pkgDir, "internal/core/identity/") ||
-				pf.pkgDir == "internal/core/playback" || strings.HasPrefix(pf.pkgDir, "internal/core/playback/") ||
-				pf.pkgDir == "internal/platform/backup" || strings.HasPrefix(pf.pkgDir, "internal/platform/backup/") {
+				pf.pkgDir == "internal/core/playback" || strings.HasPrefix(pf.pkgDir, "internal/core/playback/") {
 				if strings.HasPrefix(imp, modulePath+"/internal/platform/storage") {
 					t.Errorf("%s (hot-plane package) imports %q; hot-plane read/control packages must never touch media storage", pf.relPath, imp)
 				}

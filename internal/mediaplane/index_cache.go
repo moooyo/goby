@@ -148,9 +148,6 @@ func resolveRemuxTrack(idx *cmaf.MultiAudioIndex, track string) (isVideo bool, a
 				return false, pos, fmt.Sprintf("audio-%d", tr.ContainerTrackIndex), nil
 			}
 		}
-		if n < len(idx.AudioTracks) && idx.AudioTracks[n].CMAFMuxable {
-			return false, n, fmt.Sprintf("audio-%d", idx.AudioTracks[n].ContainerTrackIndex), nil
-		}
 	}
 	return false, -1, "", ErrTrackNotFound
 }
@@ -178,9 +175,6 @@ func resolveRawAudioTrack(idx *cmaf.MultiAudioIndex, track string) (audioPos int
 			}
 			return pos, fmt.Sprintf("raw-audio-%d", tr.ContainerTrackIndex), nil
 		}
-	}
-	if n < len(idx.AudioTracks) && audioTrackRawCodecID(idx.AudioTracks[n]) != cmaf.RawAudioCodecUnknown {
-		return n, fmt.Sprintf("raw-audio-%d", idx.AudioTracks[n].ContainerTrackIndex), nil
 	}
 	return -1, "", ErrTrackNotFound
 }

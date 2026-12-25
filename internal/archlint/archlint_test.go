@@ -135,30 +135,36 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			},
 		},
 		{
-			// Platform substrates must remain independent of core domain logic, HTTP edges, and compat adapters.
+			// Platform substrates must remain independent of core domain logic, HTTP edges, embedded UI, and compat adapters.
 			pkgPrefix: "internal/platform",
 			forbidden: []string{
 				modulePath + "/internal/core",
 				modulePath + "/internal/mediaplane",
 				modulePath + "/internal/api",
 				modulePath + "/internal/compat",
+				modulePath + "/internal/webui",
+				modulePath + "/internal/archlint",
 			},
 		},
 		{
-			// Core domain packages must never depend on HTTP edge handlers, mediaplane delivery, or compat adapters.
+			// Core domain packages must never depend on HTTP edge handlers, mediaplane delivery, embedded UI, or compat adapters.
 			pkgPrefix: "internal/core",
 			forbidden: []string{
 				modulePath + "/internal/mediaplane",
 				modulePath + "/internal/api",
 				modulePath + "/internal/compat",
+				modulePath + "/internal/webui",
+				modulePath + "/internal/archlint",
 			},
 		},
 		{
-			// MediaPlane delivery must remain protocol-neutral and never depend on HTTP API edges or compat adapters.
+			// MediaPlane delivery must remain protocol-neutral and never depend on HTTP API edges, embedded UI, or compat adapters.
 			pkgPrefix: "internal/mediaplane",
 			forbidden: []string{
 				modulePath + "/internal/api",
 				modulePath + "/internal/compat",
+				modulePath + "/internal/webui",
+				modulePath + "/internal/archlint",
 			},
 		},
 		{
@@ -333,7 +339,7 @@ func TestDependencyPolicy(t *testing.T) {
 		}
 	}
 
-	for _, relPkg := range []string{"web/package.json", "web/admin/package.json", "web/player/package.json"} {
+	for _, relPkg := range []string{"web/package.json", "web/shared/package.json", "web/admin/package.json", "web/player/package.json"} {
 		pkgBytes, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(relPkg)))
 		if err != nil {
 			t.Fatalf("read %s: %v", relPkg, err)
@@ -376,16 +382,40 @@ func TestNoCLIFfmpegInProductionCode(t *testing.T) {
 		if allowedExecFiles[pf.relPath] {
 			continue
 		}
+		execAliases := map[string]bool{}
 		for _, imp := range pf.file.Imports {
 			if strings.Trim(imp.Path.Value, `"`) == "os/exec" {
-				// LookPath-only helper discovery is allowed in main/node_warm_pool;
-				// any exec.Command* call outside internal/kernel/gpupool is forbidden.
-				if strings.Contains(string(pf.raw), "exec.Command") {
-					t.Errorf("%s invokes exec.Command in production code; only internal/kernel/gpupool may spawn goby-media-worker", pf.relPath)
+				if imp.Name != nil {
+					execAliases[imp.Name.Name] = true
+				} else {
+					execAliases["exec"] = true
 				}
-				break
 			}
 		}
+		if len(execAliases) == 0 {
+			continue
+		}
+		// LookPath-only helper discovery is allowed outside internal/kernel/gpupool;
+		// any Command/CommandContext call (even via aliased os/exec import) is forbidden.
+		ast.Inspect(pf.file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			ident, ok := sel.X.(*ast.Ident)
+			if !ok || !execAliases[ident.Name] {
+				return true
+			}
+			if sel.Sel.Name == "Command" || sel.Sel.Name == "CommandContext" {
+				pos := pf.fset.Position(call.Pos())
+				t.Errorf("%s:%d invokes os/exec.%s in production code; only internal/kernel/gpupool may spawn goby-media-worker", pf.relPath, pos.Line, sel.Sel.Name)
+			}
+			return true
+		})
 	}
 }
 
@@ -522,39 +552,42 @@ func TestMigrationManifestAndNaming(t *testing.T) {
 	}
 }
 
-// TestNoSecretsInAdminBrowserStorage enforces that web/admin never persists
-// credentials, tokens, API keys, or CSRF secrets in localStorage/sessionStorage.
+// TestNoSecretsInAdminBrowserStorage enforces that web/admin, web/player, and
+// web/shared never persist credentials, tokens, API keys, or CSRF secrets in
+// localStorage/sessionStorage.
 func TestNoSecretsInAdminBrowserStorage(t *testing.T) {
 	root := repoRoot(t)
-	srcDir := filepath.Join(root, "web", "admin", "src")
-	if _, err := os.Stat(srcDir); err != nil {
-		t.Skip("web/admin/src not present")
-	}
 	setItemRe := regexp.MustCompile(`(?:localStorage|sessionStorage)\.setItem\s*\(([^,]+)`)
 	secretKeyRe := regexp.MustCompile(`(?i)(token|password|passwd|secret|apikey|api_key|csrf|credential|auth)`)
 
-	err := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
+	for _, relDir := range []string{"web/admin/src", "web/player/src", "web/shared"} {
+		srcDir := filepath.Join(root, filepath.FromSlash(relDir))
+		if _, err := os.Stat(srcDir); err != nil {
+			continue
 		}
-		if !strings.HasSuffix(path, ".ts") && !strings.HasSuffix(path, ".tsx") {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(root, path)
-		for _, m := range setItemRe.FindAllStringSubmatch(string(data), -1) {
-			keyExpr := strings.TrimSpace(m[1])
-			if secretKeyRe.MatchString(keyExpr) {
-				t.Errorf("%s writes secret-like key %s to browser storage", filepath.ToSlash(rel), keyExpr)
+		err := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
 			}
+			if !strings.HasSuffix(path, ".ts") && !strings.HasSuffix(path, ".tsx") {
+				return nil
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			rel, _ := filepath.Rel(root, path)
+			for _, m := range setItemRe.FindAllStringSubmatch(string(data), -1) {
+				keyExpr := strings.TrimSpace(m[1])
+				if secretKeyRe.MatchString(keyExpr) {
+					t.Errorf("%s writes secret-like key %s to browser storage", filepath.ToSlash(rel), keyExpr)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", relDir, err)
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk web/admin/src: %v", err)
 	}
 }
 
@@ -658,6 +691,52 @@ func TestPlayerIsolationAndSafety(t *testing.T) {
 		t.Fatalf("walk web/player/src: %v", err)
 	}
 
+	// Enforce no external CDNs and no unsafe DOM/eval sinks across web/admin and web/shared too.
+	checkSafetyOnly := func(path string, checkCode bool) {
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Errorf("read %s: %v", rel, err)
+			return
+		}
+		text := string(data)
+		lower := strings.ToLower(text)
+		for _, cdn := range forbiddenCDNs {
+			if strings.Contains(lower, cdn) {
+				t.Errorf("%s references external CDN %q; bundle assets locally", rel, cdn)
+			}
+		}
+		if checkCode {
+			if m := unsafeJSRe.FindString(text); m != "" {
+				t.Errorf("%s uses forbidden unsafe pattern %q", rel, m)
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "web", "admin", "index.html")); err == nil {
+		checkSafetyOnly(filepath.Join(root, "web", "admin", "index.html"), false)
+	}
+	for _, relDir := range []string{"web/admin/src", "web/shared"} {
+		dir := filepath.Join(root, filepath.FromSlash(relDir))
+		if _, err := os.Stat(dir); err != nil {
+			continue
+		}
+		if werr := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			switch strings.ToLower(filepath.Ext(path)) {
+			case ".ts", ".tsx", ".js", ".mjs":
+				checkSafetyOnly(path, true)
+			case ".css", ".html":
+				checkSafetyOnly(path, false)
+			}
+			return nil
+		}); werr != nil {
+			t.Fatalf("walk %s: %v", relDir, werr)
+		}
+	}
+
 	// Verify production Go files only embed frontend assets inside internal/webui/
 	// (RFC v3.0 Pillar 5: single-binary UI embedding isolated from core/api/cmd).
 	embedFrontendRe := regexp.MustCompile(`(?m)^//go:embed\b.*(?:player|admin|dist)`)
@@ -703,7 +782,15 @@ func TestRootMarkdownLinksValid(t *testing.T) {
 	linkRe := regexp.MustCompile(`\[[^\]]+\]\(([^)]+)\)`)
 	winPathRe := regexp.MustCompile(`[A-Z]:[/\\]Code[/\\]`)
 
-	for _, rel := range []string{"AGENTS.md", "README.md"} {
+	mdFiles := []string{"AGENTS.md", "README.md", "deploy/oci/README.md", "docs/handoff.md"}
+	if archEntries, err := os.ReadDir(filepath.Join(root, "docs", "architecture")); err == nil {
+		for _, e := range archEntries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+				mdFiles = append(mdFiles, filepath.ToSlash(filepath.Join("docs", "architecture", e.Name())))
+			}
+		}
+	}
+	for _, rel := range mdFiles {
 		full := filepath.Join(root, rel)
 		data, err := os.ReadFile(full)
 		if err != nil {
@@ -826,6 +913,7 @@ func TestComposeEnvParityWithExample(t *testing.T) {
 		"GOBY_MEDIA_DIR":          true,
 		"GOBY_PORT":               true,
 		"GOBY_POSTGRES_PASSWORD":  true,
+		"GOBY_DRM_DEVICE":         true,
 		"GOBY_RENDER_GID":         true,
 		"GOBY_LIBVA_DRIVER":       true,
 		"GOBY_INTEL_HW_BACKEND":   true,
@@ -835,9 +923,11 @@ func TestComposeEnvParityWithExample(t *testing.T) {
 	}
 
 	// Collect all compose + GPU override texts so compose-only variables are also
-	// verified to be actively interpolated somewhere in deploy/oci/compose*.yaml.
+	// verified to be actively interpolated somewhere in deploy/oci/compose*.yaml,
+	// and verify GPU overrides allow overriding GOBY_HW_BACKEND (e.g. vulkan).
 	var allComposeText strings.Builder
 	allComposeText.Write(composeBytes)
+	hardcodedBackendRe := regexp.MustCompile(`(?m)^\s*GOBY_HW_BACKEND:\s*[a-z0-9_-]+\s*$`)
 	for _, override := range []string{
 		"compose.amd-gpu.override.yaml",
 		"compose.intel-gpu.override.yaml",
@@ -846,6 +936,9 @@ func TestComposeEnvParityWithExample(t *testing.T) {
 		data, rerr := os.ReadFile(filepath.Join(ociDir, override))
 		if rerr != nil {
 			t.Fatalf("read deploy/oci/%s: %v", override, rerr)
+		}
+		if hardcodedBackendRe.Match(data) {
+			t.Errorf("deploy/oci/%s hardcodes GOBY_HW_BACKEND; interpolate ${GOBY_HW_BACKEND:-...} so GOBY_HW_BACKEND=vulkan works", override)
 		}
 		allComposeText.WriteByte('\n')
 		allComposeText.Write(data)

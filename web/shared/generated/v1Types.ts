@@ -798,6 +798,7 @@ export interface V1Operations {
       kind?: ItemKind;
       library_id?: number;
       favorite?: boolean;
+      watched?: boolean;
       genre?: string;
       person_id?: number;
       year?: number;
