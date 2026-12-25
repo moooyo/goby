@@ -346,9 +346,9 @@ func (s *Service) GetItemSummary(ctx context.Context, access UserAccess, itemID 
 }
 
 // Search executes full-text catalog search across authorized libraries via the
-// attached node-local Tantivy SearchEngine. In-memory unit-test repositories
+// attached in-process Go SearchEngine. In-memory unit-test repositories
 // implementing SearchFallbackRepository remain supported; PostgreSQL production
-// deployments return ErrSearchUnavailable when Tantivy is not yet ready.
+// deployments return ErrSearchUnavailable when SearchEngine is not yet ready.
 func (s *Service) Search(ctx context.Context, access UserAccess, query string, kinds []ItemKind, limit int) ([]ItemSummary, error) {
 	if limit <= 0 {
 		limit = 25

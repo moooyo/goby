@@ -12,7 +12,7 @@ import (
 	"github.com/moooyo/goby/internal/testutil"
 )
 
-// Measure the PG fallback, not Tantivy or outbox polling. Apply each delta
+// Measure the PG home refresh path directly, without search engine polling. Apply each delta
 // synchronously after the real data and outbox transaction commits.
 func TestPG17ScopedHomeRefresh(t *testing.T) {
 	ctx := t.Context()

@@ -4,19 +4,12 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/testutil"
 )
-
-func requireTantivyBin(t *testing.T) string {
-	t.Helper()
-	return testutil.RequireTantivyBin(t)
-}
 
 const pgTestSummarySelect = `
 	SELECT ci.id, ci.library_id, ci.kind, ci.title, ci.sort_title, ci.original_title,
@@ -29,7 +22,7 @@ const pgTestSummarySelect = `
 	LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme`
 
 // pgTestCatalogFallback wraps *catalog.PGRepository with a SQL SearchFallbackRepository
-// for cmd/goby tests that run without an external Tantivy subprocess (grid queries
+// for cmd/goby tests that run without an attached SearchEngine (grid queries
 // are inherited directly from *catalog.PGRepository).
 type pgTestCatalogFallback struct {
 	pool *pgxpool.Pool

@@ -251,8 +251,8 @@ const (
 )
 
 // TouchSearchUpdatedAtTx stamps catalog_items.search_updated_at = now() for the
-// given item IDs inside tx so the single-node Tantivy safety-net sweep picks up
-// mutations even if the process crashes before the in-process dirty queue flushes.
+// given item IDs inside tx so the in-process search safety-net sweep picks up
+// mutations even if the process crashes before the dirty queue flushes.
 func TouchSearchUpdatedAtTx(ctx context.Context, tx pgx.Tx, itemIDs []int64) error {
 	if tx == nil {
 		return errors.New("pg: nil tx in TouchSearchUpdatedAtTx")

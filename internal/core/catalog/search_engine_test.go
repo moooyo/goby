@@ -450,7 +450,7 @@ func TestSearchSyncerPGClockDomainAndIdleSweepNoCommit(t *testing.T) {
 		}
 
 		// Idle SweepUpdated with zero changed items must advance LastIndexedAt
-		// without invoking an empty Tantivy Commit (keeps idle writer released).
+		// without invoking an empty search index Commit.
 		commitsBefore := eng.commitCalls
 		pgT2 := pgT1.Add(5 * time.Minute)
 		store.mu.Lock()

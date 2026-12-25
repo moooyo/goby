@@ -1367,19 +1367,19 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 		AllowedLibraries: map[int64]struct{}{libAllowed: {}},
 	}
 
-	// Without Tantivy attached, full-text Search fails fast with ErrSearchUnavailable,
+	// Without a search engine attached, full-text Search fails fast with ErrSearchUnavailable,
 	// while deterministic BrowseLibrary and QueryLongTail grids run directly on PG17.
 	if _, err := catSvc.Search(ctx, access, "星际", nil, 10); !errors.Is(err, catalog.ErrSearchUnavailable) {
-		t.Fatalf("expected ErrSearchUnavailable for Search without Tantivy, got %v", err)
+		t.Fatalf("expected ErrSearchUnavailable for Search without search engine, got %v", err)
 	}
 	if items, total, err := catSvc.BrowseLibrary(ctx, access, libAllowed, "", catalog.SortBySortTitle, false, 0, 10); err != nil || total != 6 || len(items) != 6 {
-		t.Fatalf("BrowseLibrary without Tantivy = (len=%d, total=%d, err=%v), want 6", len(items), total, err)
+		t.Fatalf("BrowseLibrary without search engine = (len=%d, total=%d, err=%v), want 6", len(items), total, err)
 	}
 	if items, total, err := catSvc.QueryLongTail(ctx, access, catalog.LongTailFilter{NameStartsWith: "星", Limit: 10}); err != nil || total != 2 || len(items) != 2 {
-		t.Fatalf("QueryLongTail(NameStartsWith='星') without Tantivy = (len=%d, total=%d, err=%v), want 2", len(items), total, err)
+		t.Fatalf("QueryLongTail(NameStartsWith='星') without search engine = (len=%d, total=%d, err=%v), want 2", len(items), total, err)
 	}
 
-	// Verify Tantivy search document export streams all 6 accessible CJK items cleanly.
+	// Verify search document export streams all 6 accessible CJK items cleanly.
 	docs, _, err := repo.FetchSearchDocsPage(ctx, libAllowed, 0, 50)
 	if err != nil {
 		t.Fatalf("FetchSearchDocsPage: %v", err)
@@ -1389,7 +1389,7 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 		t.Fatalf("FetchSearchDocsPage len=%d want=%d", len(docs), len(wantIDs))
 	}
 
-	// Soft-delete idToDelete and verify FetchSearchItemIDsUpdatedSince surfaces it for Tantivy deletion.
+	// Soft-delete idToDelete and verify FetchSearchItemIDsUpdatedSince surfaces it for search index deletion.
 	beforeDel := time.Now().UTC().Add(-time.Second)
 	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = NOW(), search_updated_at = NOW() WHERE id = $1`, idToDelete); err != nil {
 		t.Fatalf("soft-delete: %v", err)

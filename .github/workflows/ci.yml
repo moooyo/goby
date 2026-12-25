@@ -271,7 +271,7 @@ jobs:
             TestPG17PhaseAStopBleedingInvariants \
             TestPG17SingleInstanceCatalogWakeupSyncE2E \
             TestPG17SearchProjectionPageBoundaries \
-            TestPG17TantivySearchAndFacetParity \
+            TestPG17SearchAndFacetParity \
             TestPG17SearchOutboxHardDeletesAndLibraryOps \
             TestWave1RealFFmpegMKVRustRemuxRawAudioAndSubtitles \
             TestRustRemuxEngine_CorruptAndL3MissRemux \

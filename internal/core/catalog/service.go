@@ -13,8 +13,8 @@ import (
 // Repository defines the persistence boundary for core/catalog.
 // Production deployments backed by PostgreSQL 17 (*PGRepository) own
 // transactional truth, deterministic catalog grids, multi-facet filtering,
-// Home shelves, ItemDetail, and drill-down queries, while Tantivy (SearchEngine)
-// serves pure full-text / CJK / prefix search ranking.
+// Home shelves, ItemDetail, and drill-down queries, while the in-process Go
+// SearchEngine serves pure full-text / CJK / prefix search ranking.
 type Repository interface {
 	ListLibraries(ctx context.Context) ([]LibraryView, error)
 	GetItemDetail(ctx context.Context, itemID int64) (*ItemDetail, error)
@@ -35,7 +35,7 @@ type Repository interface {
 }
 
 // SearchFallbackRepository is a test-only optional capability for in-memory
-// unit-test repositories executing search without spawning Tantivy. Production
+// unit-test repositories executing search without attaching SearchEngine. Production
 // *PGRepository deliberately does not implement this interface.
 type SearchFallbackRepository interface {
 	QuerySearchFallback(ctx context.Context, access UserAccess, libraryIDs []int64, query string, kinds []ItemKind, limit int) ([]ItemSummary, error)

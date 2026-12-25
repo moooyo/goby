@@ -28,7 +28,7 @@ type CatalogSyncConfig struct {
 
 // CatalogProjector implements catalog.CatalogNotifier by projecting committed
 // catalog and asset mutations directly into local caches, SSE notifications,
-// and the local Tantivy SearchSyncer without JSON serialization.
+// and the in-process SearchSyncer without JSON serialization.
 type CatalogProjector struct {
 	cfg CatalogSyncConfig
 }

@@ -20,7 +20,7 @@ import (
 	"github.com/moooyo/goby/internal/testutil"
 )
 
-// TestPG17TantivySearchAndFacetParity verifies the in-process pure-Go search
+// TestPG17SearchAndFacetParity verifies the in-process pure-Go search
 // engine end-to-end against real PostgreSQL 17:
 //   - CJK bigram & ASCII prefix/token search parity
 //   - Multi-facet LongTailFilter parity (genres, tags, years, codec, min_height, name_starts_with)
@@ -28,7 +28,7 @@ import (
 //   - Per-user sparse Watched / Unwatched / Favorite filtering with zero write amplification
 //   - All 4 sort fields (sort_title, added_at, premiere_date, community_rating) asc/desc + pagination
 //   - Debounced incremental catalog delta sync & soft-delete removal
-func TestPG17TantivySearchAndFacetParity(t *testing.T) {
+func TestPG17SearchAndFacetParity(t *testing.T) {
 	dbURL := testutil.RequirePG17TestURL(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -136,9 +136,9 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 
 	pgRepo := catalog.NewPGRepository(pool)
 
-	// Baseline PG-only service vs Tantivy-accelerated service sharing the same PG truth.
+	// Baseline PG-only service vs search-enabled service sharing the same PG truth.
 	pgSvc := catalog.NewService(pgRepo)
-	tantivySvc := catalog.NewService(pgRepo)
+	searchSvc := catalog.NewService(pgRepo)
 
 	client := search.NewClient(search.Config{})
 	if err := client.Start(ctx); err != nil {
@@ -152,7 +152,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	if err := syncer.FullRebuild(ctx); err != nil {
 		t.Fatalf("FullRebuild: %v", err)
 	}
-	tantivySvc.SetSearchEngine(client)
+	searchSvc.SetSearchEngine(client)
 
 	allAccess := catalog.UserAccess{UserID: userID, AllLibraries: true}
 	maxKid := int16(13)
@@ -170,7 +170,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, a := range []catalog.UserAccess{allAccess, {UserID: otherUser, AllLibraries: true}, kidAccess} {
-		latest, err := tantivySvc.HomeLatest(ctx, a, 16)
+		latest, err := searchSvc.HomeLatest(ctx, a, 16)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -254,7 +254,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	}
 
 	// 1. ASCII prefix & word search + verify stored static ItemSummary fields (zero static PG JOIN).
-	gotInter, err := tantivySvc.Search(ctx, allAccess, "Inter", nil, 10)
+	gotInter, err := searchSvc.Search(ctx, allAccess, "Inter", nil, 10)
 	if err != nil || len(gotInter) == 0 || gotInter[0].ID != ids[0] {
 		t.Fatalf("Search('Inter') = %+v, err=%v; want Interstellar (%d) first", gotInter, err, ids[0])
 	}
@@ -263,22 +263,22 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	}
 
 	// 2. CJK bigram search (Chinese & Japanese original_title).
-	gotCJK, err := tantivySvc.Search(ctx, allAccess, "巨人", nil, 10)
+	gotCJK, err := searchSvc.Search(ctx, allAccess, "巨人", nil, 10)
 	if err != nil || len(gotCJK) != 1 || gotCJK[0].ID != ids[4] {
 		t.Fatalf("Search('巨人') = %+v, err=%v; want item %d", gotCJK, err, ids[4])
 	}
-	gotJP, err := tantivySvc.Search(ctx, allAccess, "神隠", nil, 10)
+	gotJP, err := searchSvc.Search(ctx, allAccess, "神隠", nil, 10)
 	if err != nil || len(gotJP) != 1 || gotJP[0].ID != ids[5] {
 		t.Fatalf("Search('神隠') = %+v, err=%v; want item %d", gotJP, err, ids[5])
 	}
 
 	// 3. RBAC enforcement on search (Deadpool parental=18 + tag=nsfw must be hidden from kidAccess).
-	gotDeadpool, err := tantivySvc.Search(ctx, kidAccess, "Deadpool", nil, 10)
+	gotDeadpool, err := searchSvc.Search(ctx, kidAccess, "Deadpool", nil, 10)
 	if err != nil || len(gotDeadpool) != 0 {
 		t.Fatalf("kid Search('Deadpool') = %+v, err=%v; want 0 hits", gotDeadpool, err)
 	}
 
-	// 4. Unified Tantivy grid verification across multi-facet, pure user-state, and paginated queries.
+	// 4. Unified grid verification across multi-facet, pure user-state, and paginated queries.
 	boolTrue := true
 	boolFalse := false
 	yMin := int16(2010)
@@ -378,15 +378,15 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tItems, tTotal, err := tantivySvc.QueryLongTail(ctx, tc.access, tc.filter)
+			tItems, tTotal, err := searchSvc.QueryLongTail(ctx, tc.access, tc.filter)
 			if err != nil {
-				t.Fatalf("tantivySvc.QueryLongTail: %v", err)
+				t.Fatalf("searchSvc.QueryLongTail: %v", err)
 			}
 			tIDs := extractIDs(tItems)
 			if tTotal != tc.wantTotal || !slices.Equal(tIDs, tc.wantIDs) {
 				t.Fatalf("grid mismatch: got=(total=%d ids=%v), want=(total=%d ids=%v)", tTotal, tIDs, tc.wantTotal, tc.wantIDs)
 			}
-			// Without Tantivy attached, PG-only Service must serve all deterministic grids cleanly.
+			// Without SearchEngine attached, PG-only Service must serve all deterministic grids cleanly.
 			pgItems, pgTotal, pgErr := pgSvc.QueryLongTail(ctx, tc.access, tc.filter)
 			if pgErr != nil {
 				t.Fatalf("pgSvc.QueryLongTail: %v", pgErr)
@@ -419,9 +419,9 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	if err := syncer.SweepUpdated(ctx); err != nil {
 		t.Fatalf("SweepUpdated after soft-delete: %v", err)
 	}
-	gotAfterDel, err := tantivySvc.Search(ctx, allAccess, "Inception", nil, 10)
+	gotAfterDel, err := searchSvc.Search(ctx, allAccess, "Inception", nil, 10)
 	if err != nil || len(gotAfterDel) != 0 {
-		t.Fatalf("expected soft-deleted Inception to be removed from Tantivy, got %+v (err=%v)", gotAfterDel, err)
+		t.Fatalf("expected soft-deleted Inception to be removed from search index, got %+v (err=%v)", gotAfterDel, err)
 	}
 
 	// 6. True concurrent multiplexed reads across 32 goroutines.
@@ -433,13 +433,13 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 			defer concWG.Done()
 			for range 10 {
 				if worker%2 == 0 {
-					res, err := tantivySvc.Search(ctx, allAccess, "巨人", nil, 5)
+					res, err := searchSvc.Search(ctx, allAccess, "巨人", nil, 5)
 					if err != nil || len(res) != 1 || res[0].ID != ids[4] {
 						concErr <- fmt.Errorf("concurrent search mismatch: res=%+v err=%v", res, err)
 						return
 					}
 				} else {
-					res, tot, err := tantivySvc.QueryLongTail(ctx, kidAccess, catalog.LongTailFilter{
+					res, tot, err := searchSvc.QueryLongTail(ctx, kidAccess, catalog.LongTailFilter{
 						Watched: &boolFalse,
 						SortBy:  catalog.SortBySortTitle,
 						Limit:   20,
@@ -496,7 +496,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	syncer2.Start(ctx)
 	defer syncer2.Close()
 
-	// Wait briefly for Start() to load the atomic Tantivy commit watermark and sweep the offline insert.
+	// Wait briefly for Start() to load the search watermark and sweep the offline insert.
 	deadline := time.Now().Add(5 * time.Second)
 	for !client2.Ready() || syncer2.LastSeq() == 0 {
 		if time.Now().After(deadline) {
@@ -504,8 +504,8 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	tantivySvc.SetSearchEngine(client2)
-	gotDune, err := tantivySvc.Search(ctx, allAccess, "Dune", nil, 5)
+	searchSvc.SetSearchEngine(client2)
+	gotDune, err := searchSvc.Search(ctx, allAccess, "Dune", nil, 5)
 	if err != nil || len(gotDune) != 1 || gotDune[0].ID != newID {
 		t.Fatalf("Search('Dune') after restart cursor resume = %+v, err=%v; want %d", gotDune, err, newID)
 	}
@@ -515,18 +515,18 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		t.Fatalf("Stats: %v", err)
 	}
 	if st.DocCount != uint64(len(seeds)) {
-		t.Fatalf("Tantivy doc_count = %d, want %d", st.DocCount, len(seeds))
+		t.Fatalf("search index doc_count = %d, want %d", st.DocCount, len(seeds))
 	}
-	t.Logf("Tantivy Tier 1 complete verification PASSED: docs=%d segments=%d resumed_seq=%d->%d",
+	t.Logf("In-process search Tier 1 complete verification PASSED: docs=%d segments=%d resumed_seq=%d->%d",
 		st.DocCount, st.SegmentCount, seqBeforeRestart, syncer2.LastSeq())
 }
 
-// TestPG17Tantivy10kLatencyComparison benchmarks cold build and multi-facet/RBAC/CJK
-// query latency across 10,000 items comparing stock PG17 vs Tantivy + PG hydration.
-// Gated behind GOBY_TANTIVY_BENCH=1 so standard CI stays fast.
-func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
-	if strings.TrimSpace(os.Getenv("GOBY_TANTIVY_BENCH")) != "1" {
-		t.Skip("set GOBY_TANTIVY_BENCH=1 to run 10k-item PG17 vs Tantivy latency comparison")
+// TestPG17Search10kLatencyComparison benchmarks cold build and multi-facet/RBAC/CJK
+// query latency across 10,000 items for the in-process search engine + PG hydration.
+// Gated behind GOBY_SEARCH_BENCH=1 so standard CI stays fast.
+func TestPG17Search10kLatencyComparison(t *testing.T) {
+	if strings.TrimSpace(os.Getenv("GOBY_SEARCH_BENCH")) != "1" {
+		t.Skip("set GOBY_SEARCH_BENCH=1 to run 10k-item PG17 vs in-process search latency comparison")
 	}
 	dbURL := testutil.RequirePG17TestURL(t)
 
@@ -585,7 +585,7 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 
 	pgRepo := catalog.NewPGRepository(pool)
 	pgSvc := catalog.NewService(pgRepo)
-	tantivySvc := catalog.NewService(pgRepo)
+	searchSvc := catalog.NewService(pgRepo)
 
 	client := search.NewClient(search.Config{})
 	if err := client.Start(ctx); err != nil {
@@ -600,7 +600,7 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FullRebuild = %v", err)
 	}
-	tantivySvc.SetSearchEngine(client)
+	searchSvc.SetSearchEngine(client)
 
 	maxRating := int16(13)
 	rbacAccess := catalog.UserAccess{
@@ -624,31 +624,31 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 		Limit:      40,
 	}
 
-	// Warmup + measure 50 iterations on the sole Tantivy search & multi-facet engine.
+	// Warmup + measure 50 iterations on the in-process search & multi-facet engine.
 	const iters = 50
 	var tFacetTotal int
-	tTantivyStart := time.Now()
+	tSearchStart := time.Now()
 	for range iters {
-		_, tFacetTotal, err = tantivySvc.QueryLongTail(ctx, rbacAccess, complexFilter)
+		_, tFacetTotal, err = searchSvc.QueryLongTail(ctx, rbacAccess, complexFilter)
 		if err != nil {
-			t.Fatalf("tantivy complex facet: %v", err)
+			t.Fatalf("search complex facet: %v", err)
 		}
 	}
-	tFacetAvg := time.Since(tTantivyStart) / iters
+	tFacetAvg := time.Since(tSearchStart) / iters
 	if tFacetTotal == 0 {
-		t.Fatal("expected non-zero Tantivy 10k complex facet matches")
+		t.Fatal("expected non-zero 10k complex facet matches")
 	}
 
-	tTantivyCJK := time.Now()
+	tSearchCJK := time.Now()
 	for range iters {
-		if _, err := tantivySvc.Search(ctx, rbacAccess, "星际穿越", nil, 25); err != nil {
-			t.Fatalf("tantivy cjk search: %v", err)
+		if _, err := searchSvc.Search(ctx, rbacAccess, "星际穿越", nil, 25); err != nil {
+			t.Fatalf("search cjk query: %v", err)
 		}
 	}
-	tCJKAvg := time.Since(tTantivyCJK) / iters
+	tCJKAvg := time.Since(tSearchCJK) / iters
 	_ = pgSvc
 
-	t.Logf("10k-item benchmark: cold_build=%s | multi-facet+RBAC+unwatched+deep_page(total=%d): Tantivy+Hydrate=%s | 4-char CJK+RBAC search: Tantivy+Hydrate=%s",
+	t.Logf("10k-item benchmark: cold_build=%s | multi-facet+RBAC+unwatched+deep_page(total=%d): Search+Hydrate=%s | 4-char CJK+RBAC search: Search+Hydrate=%s",
 		buildDur.Round(time.Millisecond), tFacetTotal, tFacetAvg, tCJKAvg)
 }
 
@@ -725,7 +725,7 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	pgRepo := catalog.NewPGRepository(pool)
 
 	pgSvc := catalog.NewService(pgRepo)
-	tantivySvc := catalog.NewService(pgRepo)
+	searchSvc := catalog.NewService(pgRepo)
 
 	client := search.NewClient(search.Config{})
 	if err := client.Start(ctx); err != nil {
@@ -734,18 +734,18 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	defer func() { _ = client.Close(ctx) }()
 
 	syncer := catalog.NewSearchSyncer(pgRepo, client, catalog.SearchSyncerConfig{FlushInterval: 20 * time.Millisecond})
-	tantivySvc.SetCatalogNotifier(catalog.CatalogNotifierFunc(func(_ context.Context, d catalog.CatalogDelta) {
+	searchSvc.SetCatalogNotifier(catalog.CatalogNotifierFunc(func(_ context.Context, d catalog.CatalogDelta) {
 		syncer.EnqueueDelta(d)
 	}))
 	if err := syncer.FullRebuild(ctx); err != nil {
 		t.Fatalf("FullRebuild: %v", err)
 	}
-	tantivySvc.SetSearchEngine(client)
+	searchSvc.SetSearchEngine(client)
 
 	allAccess := catalog.UserAccess{UserID: userID, AllLibraries: true}
 
 	// 1. Verify word-level edge prefix ("matr" -> "The Matrix") and NULLS LAST premiere_date parity.
-	matrHits, err := tantivySvc.Search(ctx, allAccess, "matr", nil, 10)
+	matrHits, err := searchSvc.Search(ctx, allAccess, "matr", nil, 10)
 	if err != nil || len(matrHits) == 0 || matrHits[0].ID != targetID {
 		t.Fatalf("Search('matr') = %+v (err=%v), want The Matrix (%d) first", matrHits, err, targetID)
 	}
@@ -769,31 +769,31 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 		if pgTot != len(tc.wantIDs) || len(pgItems) != len(tc.wantIDs) {
 			t.Fatalf("pgSvc premiere NULLS LAST count mismatch (desc=%v): got total=%d len=%d, want %d", tc.desc, pgTot, len(pgItems), len(tc.wantIDs))
 		}
-		tItems, tTot, err := tantivySvc.QueryLongTail(ctx, allAccess, f)
+		tItems, tTot, err := searchSvc.QueryLongTail(ctx, allAccess, f)
 		if err != nil {
-			t.Fatalf("tantivySvc premiere sort desc=%v: %v", tc.desc, err)
+			t.Fatalf("searchSvc premiere sort desc=%v: %v", tc.desc, err)
 		}
 		if tTot != len(tc.wantIDs) || len(tItems) != len(tc.wantIDs) {
 			t.Fatalf("premiere NULLS LAST count mismatch (desc=%v): got total=%d len=%d, want %d", tc.desc, tTot, len(tItems), len(tc.wantIDs))
 		}
 		for i, wantID := range tc.wantIDs {
 			if pgItems[i].ID != wantID || tItems[i].ID != wantID {
-				t.Fatalf("premiere order mismatch at %d (desc=%v): pg=%d tantivy=%d, want %d", i, tc.desc, pgItems[i].ID, tItems[i].ID, wantID)
+				t.Fatalf("premiere order mismatch at %d (desc=%v): pg=%d search=%d, want %d", i, tc.desc, pgItems[i].ID, tItems[i].ID, wantID)
 			}
 		}
 	}
 
-	// 2. MergeItems hard-deletes sourceID -> EnqueueDelta deletes sourceID from Tantivy!
-	if _, err := tantivySvc.MergeItems(ctx, targetID, []int64{sourceID}); err != nil {
+	// 2. MergeItems hard-deletes sourceID -> EnqueueDelta deletes sourceID from search index.
+	if _, err := searchSvc.MergeItems(ctx, targetID, []int64{sourceID}); err != nil {
 		t.Fatalf("MergeItems: %v", err)
 	}
 	syncer.EnqueueDelta(catalog.CatalogDelta{DeletedItemIDs: []int64{sourceID}})
 	if err := syncer.Sync(ctx); err != nil {
 		t.Fatalf("Sync after MergeItems: %v", err)
 	}
-	dupHits, err := tantivySvc.Search(ctx, allAccess, "Duplicate", nil, 10)
+	dupHits, err := searchSvc.Search(ctx, allAccess, "Duplicate", nil, 10)
 	if err != nil || len(dupHits) != 0 {
-		t.Fatalf("expected merged hard-deleted source (%d) to be evicted from Tantivy, got %+v (err=%v)", sourceID, dupHits, err)
+		t.Fatalf("expected merged hard-deleted source (%d) to be evicted from search index, got %+v (err=%v)", sourceID, dupHits, err)
 	}
 
 	// 3. Entity update via metadata.PGRepository -> search_updated_at sweep reindexes linked targetID.
@@ -810,7 +810,7 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	if err := syncer.SweepUpdated(ctx); err != nil {
 		t.Fatalf("SweepUpdated after entity rename: %v", err)
 	}
-	entHits, err := tantivySvc.Search(ctx, allAccess, "KeanuReevesRenamed", nil, 10)
+	entHits, err := searchSvc.Search(ctx, allAccess, "KeanuReevesRenamed", nil, 10)
 	if err != nil || len(entHits) != 1 || entHits[0].ID != targetID {
 		t.Fatalf("Search after entity rename = %+v (err=%v), want %d", entHits, err, targetID)
 	}
@@ -823,9 +823,9 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	if err := syncer.Sync(ctx); err != nil {
 		t.Fatalf("Sync after DeleteLibrary: %v", err)
 	}
-	ghostHits, err := tantivySvc.Search(ctx, allAccess, "Ghost", nil, 10)
+	ghostHits, err := searchSvc.Search(ctx, allAccess, "Ghost", nil, 10)
 	if err != nil || len(ghostHits) != 0 {
-		t.Fatalf("expected deleted library doc (%d) to be evicted from Tantivy, got %+v (err=%v)", doomedID, ghostHits, err)
+		t.Fatalf("expected deleted library doc (%d) to be evicted from search index, got %+v (err=%v)", doomedID, ghostHits, err)
 	}
 }
 

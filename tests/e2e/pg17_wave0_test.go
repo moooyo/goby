@@ -292,17 +292,17 @@ func TestPG17Wave0Hardening(t *testing.T) {
 	if !foundSeries {
 		t.Fatalf("QueryHomeLatest(open) = %+v, want series %d included", openLatest, seriesID)
 	}
-	// Deterministic catalog grids run directly on PG17 even without Tantivy attached.
+	// Deterministic catalog grids run directly on PG17 even without SearchEngine attached.
 	browseItems, browseTotal, err := catSvc.BrowseLibrary(ctx, accessOpen, libID, "", catalog.SortBySortTitle, false, 0, 10)
 	if err != nil || browseTotal != 2 || len(browseItems) != 2 {
-		t.Fatalf("BrowseLibrary without Tantivy = (len=%d, total=%d, err=%v), want 2", len(browseItems), browseTotal, err)
+		t.Fatalf("BrowseLibrary without SearchEngine = (len=%d, total=%d, err=%v), want 2", len(browseItems), browseTotal, err)
 	}
 	ltItems, ltTotal, err := catSvc.QueryLongTail(ctx, accessOpen, catalog.LongTailFilter{Tags: []string{"Sci-Fi"}, Limit: 10})
 	if err != nil || ltTotal != 1 || len(ltItems) != 1 || ltItems[0].ID != liveItemID {
-		t.Fatalf("QueryLongTail(Tags=[Sci-Fi]) without Tantivy = (%+v, total=%d, err=%v), want item %d", ltItems, ltTotal, err, liveItemID)
+		t.Fatalf("QueryLongTail(Tags=[Sci-Fi]) without SearchEngine = (%+v, total=%d, err=%v), want item %d", ltItems, ltTotal, err, liveItemID)
 	}
-	// Full-text Search still requires Tantivy.
+	// Full-text Search still requires SearchEngine.
 	if _, err := catSvc.Search(ctx, accessOpen, "Arrival", nil, 10); !errors.Is(err, catalog.ErrSearchUnavailable) {
-		t.Fatalf("expected ErrSearchUnavailable for Search without Tantivy, got %v", err)
+		t.Fatalf("expected ErrSearchUnavailable for Search without SearchEngine, got %v", err)
 	}
 }

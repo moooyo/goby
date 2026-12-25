@@ -158,8 +158,8 @@ func (r *coldOriginCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (
 	return &cp, nil
 }
 
-// QueryLongTail and QueryLibraryFallback implement catalog.GridFallbackRepository
-// so steady-state browse routes succeed without spawning a Tantivy subprocess.
+// QueryLongTail and QueryLibrary implement catalog.Repository grid paths
+// so steady-state browse routes succeed without an attached search engine.
 func (r *coldOriginCatalogRepo) QueryLongTail(context.Context, catalog.UserAccess, catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
 	return nil, 0, nil
 }

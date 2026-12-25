@@ -678,7 +678,7 @@ func TestSQLFallbackBlockedTagsCaseInsensitiveAndSingleSearchEngineContract(t *t
 
 	// 2. Decision 1B search vs grid boundary:
 	//    - PGRepository implements the unified Repository contract.
-	//    - PGRepository does NOT implement SearchFallbackRepository; full-text Search requires Tantivy.
+	//    - PGRepository does NOT implement SearchFallbackRepository; full-text Search requires SearchEngine.
 	var pgRepo any = &PGRepository{}
 	if _, ok := pgRepo.(SearchFallbackRepository); ok {
 		t.Fatal("PGRepository must not implement retired SearchFallbackRepository")
@@ -691,7 +691,7 @@ func TestSQLFallbackBlockedTagsCaseInsensitiveAndSingleSearchEngineContract(t *t
 		t.Fatal("expected SupportsLongTail()=false on nil-pool PGRepository")
 	}
 	if _, err := pgOnlySvc.Search(context.Background(), access, "matrix", nil, 10); !errors.Is(err, ErrSearchUnavailable) {
-		t.Fatalf("Search without Tantivy: got %v, want ErrSearchUnavailable", err)
+		t.Fatalf("Search without SearchEngine: got %v, want ErrSearchUnavailable", err)
 	}
 
 	// 3. In-memory unit-test repo implementing SearchFallbackRepository continues to work cleanly.
@@ -1751,7 +1751,7 @@ type pgDirectWithSearchStore struct {
 	*stubSearchStore
 }
 
-func TestGridsRouteDirectlyToRepoWhileSearchUsesTantivyAndHydratesInOrder(t *testing.T) {
+func TestGridsRouteDirectlyToRepoWhileSearchUsesSearchEngineAndHydratesInOrder(t *testing.T) {
 	base := newMemRepo()
 	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie, ItemCount: 2}, []ItemSummary{
 		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Dune", SortTitle: "dune"},
@@ -1777,23 +1777,23 @@ func TestGridsRouteDirectlyToRepoWhileSearchUsesTantivyAndHydratesInOrder(t *tes
 	boolFalse := false
 	boolTrue := true
 
-	// 1. Even while Tantivy is not ready, BrowseLibrary and QueryLongTail serve directly from Repository.
+	// 1. Even while SearchEngine is not ready, BrowseLibrary and QueryLongTail serve directly from Repository.
 	if _, _, err := svc.BrowseLibrary(ctx, acc, 1, KindMovie, SortBySortTitle, false, 0, 20); err != nil {
-		t.Fatalf("BrowseLibrary while Tantivy unready: %v", err)
+		t.Fatalf("BrowseLibrary while SearchEngine unready: %v", err)
 	}
 	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
 		LibraryIDs: []int64{1},
 		Watched:    &boolFalse,
 		Limit:      20,
 	}); err != nil {
-		t.Fatalf("pure Watched=false QueryLongTail while Tantivy unready: %v", err)
+		t.Fatalf("pure Watched=false QueryLongTail while SearchEngine unready: %v", err)
 	}
 	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
 		LibraryIDs: []int64{1},
 		Favorite:   &boolTrue,
 		Limit:      20,
 	}); err != nil {
-		t.Fatalf("pure Favorite=true QueryLongTail while Tantivy unready: %v", err)
+		t.Fatalf("pure Favorite=true QueryLongTail while SearchEngine unready: %v", err)
 	}
 	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
 		LibraryIDs: []int64{1},
@@ -1801,14 +1801,14 @@ func TestGridsRouteDirectlyToRepoWhileSearchUsesTantivyAndHydratesInOrder(t *tes
 		Watched:    &boolFalse,
 		Limit:      20,
 	}); err != nil {
-		t.Fatalf("multi-facet QueryLongTail while Tantivy unready: %v", err)
+		t.Fatalf("multi-facet QueryLongTail while SearchEngine unready: %v", err)
 	}
 	if base.fallbackCalls.Load() != 1 || base.longTailCalls.Load() != 3 {
 		t.Fatalf("expected grids to hit repo directly (fallback=1, longTail=3), got fallback=%d longTail=%d",
 			base.fallbackCalls.Load(), base.longTailCalls.Load())
 	}
 
-	// 2. Search uses Tantivy ranked IDs -> LoadItemSummariesByIDs preserving order + live playstate overlay.
+	// 2. Search uses SearchEngine ranked IDs -> LoadItemSummariesByIDs preserving order + live playstate overlay.
 	eng.SetReady(true)
 	svc.ApplyProgressDelta(acc.UserID, 102, 42_000, 999)
 	hits, err := svc.Search(ctx, acc, "dune", nil, 10)
@@ -1816,7 +1816,7 @@ func TestGridsRouteDirectlyToRepoWhileSearchUsesTantivyAndHydratesInOrder(t *tes
 		t.Fatalf("Search: %v", err)
 	}
 	if len(hits) != 2 || hits[0].ID != 102 || hits[1].ID != 101 {
-		t.Fatalf("Search did not preserve Tantivy rank order [102, 101]: %+v", hits)
+		t.Fatalf("Search did not preserve SearchEngine rank order [102, 101]: %+v", hits)
 	}
 	if hits[0].UserState.PositionMS != 42_000 {
 		t.Fatalf("Search did not apply live playstate overlay: %+v", hits[0].UserState)
@@ -1958,14 +1958,14 @@ func TestSearchFailFastWithoutPGFallback(t *testing.T) {
 	svc.SetSearchEngine(eng)
 	acc := allAccess(7)
 
-	// 1. When Tantivy is attached but not yet ready, full-text Search fails fast
+	// 1. When SearchEngine is attached but not yet ready, full-text Search fails fast
 	//    with ErrSearchUnavailable instead of falling through to repo fallback.
 	if _, err := svc.Search(ctx, acc, "dune", nil, 10); !errors.Is(err, ErrSearchUnavailable) {
 		t.Fatalf("Search while unready = %v, want ErrSearchUnavailable", err)
 	}
 
-	// 2. When Tantivy is ready and returns an error, propagate the error instead of falling back.
-	wantSearchErr := errors.New("tantivy search ipc broken")
+	// 2. When SearchEngine is ready and returns an error, propagate the error instead of falling back.
+	wantSearchErr := errors.New("search engine backend broken")
 	eng.SetReady(true)
 	eng.searchErr = wantSearchErr
 

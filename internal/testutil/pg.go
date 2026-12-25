@@ -50,13 +50,6 @@ func FindCPUWorkerBin() string {
 	return ""
 }
 
-// RequireTantivyBin is retained for test helper compatibility; full-text search
-// now runs in-process in pure Go and requires no external binary.
-func RequireTantivyBin(t testing.TB) string {
-	t.Helper()
-	return ""
-}
-
 // StartRustRemuxEngine boots a resident Rust CPU worker pool and returns a
 // *media.RustRemuxEngine registered for automatic t.Cleanup shutdown.
 func StartRustRemuxEngine(t testing.TB, ctx context.Context) *media.RustRemuxEngine {
