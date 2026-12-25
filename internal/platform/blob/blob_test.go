@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestStorePutGetStatDeleteWalk(t *testing.T) {
@@ -271,3 +273,41 @@ func TestSidecarAndRangeOpener(t *testing.T) {
 		})
 	}
 }
+
+func TestPGCustomBlobStoreDualPoolWiringAndFallback(t *testing.T) {
+	fg := &pgxpool.Pool{}
+	bg := &pgxpool.Pool{}
+
+	dual := NewPGCustomBlobStoreWithPools(fg, bg)
+	if dual.readPool != fg || dual.writePool != bg {
+		t.Fatalf("dual pool wiring = (%p, %p), want (%p, %p)", dual.readPool, dual.writePool, fg, bg)
+	}
+
+	writeOnly := NewPGCustomBlobStoreWithPools(nil, bg)
+	if writeOnly.readPool != bg || writeOnly.writePool != bg {
+		t.Fatalf("write-only fallback = (%p, %p), want (%p, %p)", writeOnly.readPool, writeOnly.writePool, bg, bg)
+	}
+
+	readOnly := NewPGCustomBlobStoreWithPools(fg, nil)
+	if readOnly.readPool != fg || readOnly.writePool != fg {
+		t.Fatalf("read-only fallback = (%p, %p), want (%p, %p)", readOnly.readPool, readOnly.writePool, fg, fg)
+	}
+
+	custom, _, _, err := ResolveNodeStores(StoreConfig{BlobDir: t.TempDir(), ReadPool: fg}, bg, nil, nil)
+	if err != nil {
+		t.Fatalf("ResolveNodeStores(dual pools): %v", err)
+	}
+	rtc, ok := custom.(*DiskReadThroughCache)
+	if !ok {
+		t.Fatalf("custom store type = %T, want *DiskReadThroughCache", custom)
+	}
+	t.Cleanup(func() { _ = rtc.Close() })
+	pgStore, ok := rtc.origin.(*PGCustomBlobStore)
+	if !ok {
+		t.Fatalf("origin type = %T, want *PGCustomBlobStore", rtc.origin)
+	}
+	if pgStore.readPool != fg || pgStore.writePool != bg {
+		t.Fatalf("ResolveNodeStores PGCustomBlobStore pools = (%p, %p), want (%p, %p)", pgStore.readPool, pgStore.writePool, fg, bg)
+	}
+}
+

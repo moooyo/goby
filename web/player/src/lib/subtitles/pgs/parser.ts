@@ -1,6 +1,6 @@
 // Pure-TypeScript Blu-ray PGS (.sup) binary parser and timestamp cue index.
 
-import { decodePgsRle, ycbcrToRgba } from './rle.ts';
+import { decodePgsRle, MAX_PGS_DIM, MAX_PGS_PIXELS, ycbcrToRgba } from './rle.ts';
 
 export const PGS_CLOCK_HZ = 90_000;
 
@@ -279,6 +279,17 @@ export function parsePgsSup(input: ArrayBuffer | Uint8Array): PgsTrack {
             bytes[payloadStart + 6]!;
           const width = view.getUint16(payloadStart + 7, false);
           const height = view.getUint16(payloadStart + 9, false);
+          if (
+            width <= 0 ||
+            height <= 0 ||
+            width > MAX_PGS_DIM ||
+            height > MAX_PGS_DIM ||
+            width * height > MAX_PGS_PIXELS
+          ) {
+            pendingOds.delete(objectId);
+            objects.delete(objectId);
+            break;
+          }
           const expectedRleLen = Math.max(0, dataLen - 4);
           const fragment = bytes.subarray(payloadStart + 11, payloadEnd);
 
@@ -325,7 +336,16 @@ export function parsePgsSup(input: ArrayBuffer | Uint8Array): PgsTrack {
 
         for (const ref of pendingPcs.objects) {
           const decoded = objects.get(ref.objectId);
-          if (!decoded || decoded.width <= 0 || decoded.height <= 0) continue;
+          if (
+            !decoded ||
+            decoded.width <= 0 ||
+            decoded.height <= 0 ||
+            decoded.width > MAX_PGS_DIM ||
+            decoded.height > MAX_PGS_DIM ||
+            decoded.width * decoded.height > MAX_PGS_PIXELS
+          ) {
+            continue;
+          }
           const win = windows.get(ref.windowId);
           renderedObjects.push({
             objectId: ref.objectId,

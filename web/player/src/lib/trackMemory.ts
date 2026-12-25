@@ -2,7 +2,11 @@
 // with bounded LRU eviction so switching tracks on Episode 1 automatically
 // carries forward to Episode 2, 3, ... and movie resumes.
 
-import { languageMatches, type PreferenceStorageLike } from './preferences.ts';
+import {
+  languageMatches,
+  scopedPreferenceStorageKey,
+  type PreferenceStorageLike,
+} from './preferences.ts';
 
 export interface RememberedAudioTrack {
   language?: string;
@@ -60,10 +64,13 @@ function normText(v: string | undefined): string {
   return (v ?? '').trim().toLowerCase();
 }
 
-function loadStore(storage: PreferenceStorageLike | null): Record<string, TrackMemoryEntry> {
+function loadStore(
+  storage: PreferenceStorageLike | null,
+  userId?: number | null,
+): Record<string, TrackMemoryEntry> {
   if (!storage) return {};
   try {
-    const raw = storage.getItem(TRACK_MEMORY_STORAGE_KEY);
+    const raw = storage.getItem(scopedPreferenceStorageKey(TRACK_MEMORY_STORAGE_KEY, userId));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
@@ -76,6 +83,7 @@ function loadStore(storage: PreferenceStorageLike | null): Record<string, TrackM
 function saveStore(
   store: Record<string, TrackMemoryEntry>,
   storage: PreferenceStorageLike | null,
+  userId?: number | null,
 ): void {
   if (!storage) return;
   const entries = Object.entries(store);
@@ -85,9 +93,23 @@ function saveStore(
     trimmed = Object.fromEntries(entries.slice(0, MAX_TRACK_MEMORY_ENTRIES));
   }
   try {
-    storage.setItem(TRACK_MEMORY_STORAGE_KEY, JSON.stringify(trimmed));
+    storage.setItem(
+      scopedPreferenceStorageKey(TRACK_MEMORY_STORAGE_KEY, userId),
+      JSON.stringify(trimmed),
+    );
   } catch {
     // Ignore storage quota or private-mode write failures.
+  }
+}
+
+export function clearLegacyTrackMemory(
+  storage: PreferenceStorageLike | null = getBrowserStorage(),
+): void {
+  if (!storage || typeof storage.removeItem !== 'function') return;
+  try {
+    storage.removeItem(TRACK_MEMORY_STORAGE_KEY);
+  } catch {
+    // Ignore restricted storage environments.
   }
 }
 
@@ -111,10 +133,11 @@ export function rememberTrackChoice(
     now?: number;
   },
   storage: PreferenceStorageLike | null = getBrowserStorage(),
+  userId?: number | null,
 ): void {
   const keys = buildTrackMemoryKeys(params.itemId, params.seriesId);
   if (keys.length === 0) return;
-  const store = loadStore(storage);
+  const store = loadStore(storage, userId);
   const ts = params.now ?? Date.now();
   for (const key of keys) {
     const prev = store[key];
@@ -124,7 +147,7 @@ export function rememberTrackChoice(
       updatedAt: ts,
     };
   }
-  saveStore(store, storage);
+  saveStore(store, storage, userId);
 }
 
 /**
@@ -136,8 +159,9 @@ export function loadRememberedTrackChoice(
   itemId: number,
   seriesId?: number,
   storage: PreferenceStorageLike | null = getBrowserStorage(),
+  userId?: number | null,
 ): TrackMemoryEntry | null {
-  const store = loadStore(storage);
+  const store = loadStore(storage, userId);
   const itemEntry = itemId > 0 ? store[`item:${itemId}`] : undefined;
   const seriesEntry = seriesId && seriesId > 0 ? store[`series:${seriesId}`] : undefined;
   if (!itemEntry && !seriesEntry) return null;

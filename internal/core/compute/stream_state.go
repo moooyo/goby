@@ -226,12 +226,16 @@ func (st *activeStream) currentStartSeg() int {
 	return int(st.startSegAtom.Load())
 }
 
-func (st *activeStream) windowBounds() (startSeg int, batchSize int) {
+func (st *activeStream) windowBoundsForEpoch(partEpoch uint64) (startSeg int, batchSize int, ok bool) {
 	st.mu.Lock()
+	if curEpoch := st.seekEpoch.Load(); curEpoch > 0 && partEpoch < curEpoch {
+		st.mu.Unlock()
+		return 0, 0, false
+	}
 	startSeg = st.startSeg
 	batchSize = int(st.batchSize.Load())
 	st.mu.Unlock()
-	return startSeg, batchSize
+	return startSeg, batchSize, true
 }
 
 // liveSeekForSoleOwner returns the live OpSeek controller iff this stream is
@@ -542,8 +546,12 @@ func (st *activeStream) inBatchWindow(segIdx int) bool {
 	return segIdx < st.startSeg+b
 }
 
-func (st *activeStream) recordEmit(segIdx int) {
+func (st *activeStream) recordEmitForEpoch(segIdx int, partEpoch uint64) bool {
 	st.mu.Lock()
+	if curEpoch := st.seekEpoch.Load(); curEpoch > 0 && partEpoch < curEpoch {
+		st.mu.Unlock()
+		return false
+	}
 	st.emitted[segIdx] = struct{}{}
 	delete(st.inFlight, segIdx)
 	if segIdx >= 0 && (!st.hasMedia || segIdx > st.maxEmitted) {
@@ -553,6 +561,7 @@ func (st *activeStream) recordEmit(segIdx int) {
 	close(st.emitCh)
 	st.emitCh = make(chan struct{})
 	st.mu.Unlock()
+	return true
 }
 
 func (st *activeStream) markPreempted() bool {

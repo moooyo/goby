@@ -77,6 +77,81 @@ func createArenaOSFile() (*os.File, error) {
 	return createUnlinkedTempArena()
 }
 
+func sysCopyFileRange() (uintptr, bool) {
+	switch runtime.GOARCH {
+	case "amd64":
+		return 326, true
+	case "arm64", "riscv64", "loong64":
+		return 285, true
+	case "arm":
+		return 391, true
+	case "386":
+		return 377, true
+	case "ppc64", "ppc64le":
+		return 379, true
+	case "s390x":
+		return 375, true
+	default:
+		return 0, false
+	}
+}
+
+func copyFileRangeAt(dst *os.File, dstOff int64, src *os.File, srcOff, length int64) error {
+	if dst == nil || src == nil {
+		return os.ErrClosed
+	}
+	if length <= 0 {
+		return nil
+	}
+	nr, ok := sysCopyFileRange()
+	if !ok {
+		return preadPwriteCopyRangeAt(dst, dstOff, src, srcOff, length)
+	}
+	inFD := src.Fd()
+	outFD := dst.Fd()
+	defer runtime.KeepAlive(src)
+	defer runtime.KeepAlive(dst)
+
+	inOff := srcOff
+	outOff := dstOff
+	rem := length
+	for rem > 0 {
+		chunk := rem
+		if chunk > maxSendfileChunk {
+			chunk = maxSendfileChunk
+		}
+		r1, _, errno := syscall.Syscall6(
+			nr,
+			inFD,
+			uintptr(unsafe.Pointer(&inOff)),
+			outFD,
+			uintptr(unsafe.Pointer(&outOff)),
+			uintptr(chunk),
+			0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			switch errno {
+			case syscall.EXDEV, syscall.ENOSYS, syscall.EINVAL, syscall.EOPNOTSUPP, syscall.EPERM:
+				return preadPwriteCopyRangeAt(dst, outOff, src, inOff, rem)
+			default:
+				return errno
+			}
+		}
+		n := int64(r1)
+		if n == 0 {
+			if rem == length {
+				return preadPwriteCopyRangeAt(dst, outOff, src, inOff, rem)
+			}
+			return io.ErrUnexpectedEOF
+		}
+		rem -= n
+	}
+	return nil
+}
+
 // punchArenaHole releases whole OS page-aligned interior ranges within
 // [offset, offset+length) back to the kernel via FALLOC_FL_PUNCH_HOLE |
 // FALLOC_FL_KEEP_SIZE without altering file size or touching boundary pages.

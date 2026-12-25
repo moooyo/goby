@@ -186,14 +186,16 @@ impl SingleSlotDispatcher {
         g.shutdown
     }
 
+    pub fn mark_shutdown(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.shutdown = true;
+        g.cancel.set_shutdown(true);
+        g.cancel.set_canceled(true);
+        self.work_ready.notify_one();
+    }
+
     pub fn trigger_shutdown(&self, ctrl_writer: Option<&SocketControlWriter>) {
-        {
-            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.shutdown = true;
-            g.cancel.set_shutdown(true);
-            g.cancel.set_canceled(true);
-            self.work_ready.notify_one();
-        }
+        self.mark_shutdown();
         if let Some(w) = ctrl_writer {
             w.shutdown_both();
         }
@@ -724,13 +726,16 @@ fn emit_job_outcome(
     }
 }
 
+/// Executes one dispatched job inside `catch_unwind`, releases its slot, and
+/// emits `OpDone` / `OpErr`. Returns `true` if the job panicked (unwound).
 fn execute_job_common<RunFn, FinishFn>(
     pending: PendingJob,
     slab_map: Option<&Arc<SlabMapping>>,
     ctrl_writer: &Arc<SocketControlWriter>,
     run_fn: RunFn,
     finish_fn: FinishFn,
-) where
+) -> bool
+where
     RunFn: FnOnce(
         &str,
         Option<&RawValue>,
@@ -739,7 +744,7 @@ fn execute_job_common<RunFn, FinishFn>(
         Option<File>,
         &Arc<CancelState>,
     ) -> (String, JobResult, Option<serde_json::Value>),
-    FinishFn: FnOnce(u64, &str),
+    FinishFn: FnOnce(u64, &str, bool),
 {
     let cancel = pending.cancel;
     let t0 = Instant::now();
@@ -751,7 +756,7 @@ fn execute_job_common<RunFn, FinishFn>(
         match resolve_job_io(pending.fds, pending.files, pending.slab, slab_map) {
             Ok(triple) => triple,
             Err(msg) => {
-                finish_fn(req_id, &stream_key);
+                finish_fn(req_id, &stream_key, false);
                 emit_job_error(
                     ctrl_writer,
                     req_id,
@@ -760,7 +765,7 @@ fn execute_job_common<RunFn, FinishFn>(
                     &msg,
                     false,
                 );
-                return;
+                return false;
             }
         };
 
@@ -768,7 +773,7 @@ fn execute_job_common<RunFn, FinishFn>(
         drop(job_in);
         drop(job_out);
         drop(arena_file);
-        finish_fn(req_id, &stream_key);
+        finish_fn(req_id, &stream_key, false);
         emit_job_done(
             ctrl_writer,
             req_id,
@@ -780,7 +785,7 @@ fn execute_job_common<RunFn, FinishFn>(
             0,
             None,
         );
-        return;
+        return false;
     }
 
     let run_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -826,11 +831,14 @@ fn execute_job_common<RunFn, FinishFn>(
 
     // Snapshot cancel status BEFORE finish_fn releases the slot, because in
     // SingleSlotDispatcher the shared CancelState is reset by the next dispatch.
-    let was_canceled = res.canceled || cancel.is_canceled();
+    // Never let cancellation mask a `worker_panic` error.
+    let panicked = !res.ok && res.code == "worker_panic";
+    let was_canceled = !panicked && (res.canceled || cancel.is_canceled());
 
-    // Mark the slot idle BEFORE emitting OpDone/OpErr so back-to-back seeks
-    // never race into `busy: worker slot busy`.
-    finish_fn(req_id, &stream_key);
+    // Mark the slot idle (and poison SingleSlot on panic) BEFORE emitting
+    // OpDone/OpErr so back-to-back requests never race into `busy` or reuse
+    // unwound stateful hardware contexts.
+    finish_fn(req_id, &stream_key, panicked);
 
     emit_job_outcome(
         ctrl_writer,
@@ -842,6 +850,7 @@ fn execute_job_common<RunFn, FinishFn>(
         slab_out,
         result_json,
     );
+    panicked
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1051,7 +1060,7 @@ pub fn run_worker_main<H: HelperHandler + 'static>(
                         while let Some(pending) =
                             disp.take_job_with_idle_eviction(idle_ttl, || handler.on_idle())
                         {
-                            execute_job_common(
+                            let panicked = execute_job_common(
                                 pending,
                                 None,
                                 &cw,
@@ -1061,10 +1070,17 @@ pub fn run_worker_main<H: HelperHandler + 'static>(
                                     handler.after_job(idle_ttl);
                                     out
                                 },
-                                |req_id, stream_key| {
+                                |req_id, stream_key, panicked| {
                                     disp.finish_job(req_id, stream_key);
+                                    if panicked {
+                                        disp.mark_shutdown();
+                                    }
                                 },
                             );
+                            if panicked {
+                                disp.trigger_shutdown(Some(&cw));
+                                break;
+                            }
                         }
                         drop(handler);
                     }) {
@@ -1171,12 +1187,12 @@ pub fn run_worker_main<H: HelperHandler + 'static>(
                             .name(format!("cpu-stateless-{}", idx))
                             .spawn(move || {
                                 while let Some(pending) = disp.take_job() {
-                                    execute_job_common(
+                                    let _ = execute_job_common(
                                         pending,
                                         sm.as_ref(),
                                         &cw,
                                         run_stateless,
-                                        |rid, _| disp.finish_job(rid),
+                                        |rid, _, _| disp.finish_job(rid),
                                     );
                                 }
                             }) {
@@ -1963,7 +1979,7 @@ mod tests {
             None,
             &child_writer,
             |_, _, _, _, _, _| unreachable!("must fail in resolve_job_io"),
-            |rid, sk| disp.finish_job(rid, sk),
+            |rid, sk, _| disp.finish_job(rid, sk),
         );
         match recv_frame(&mut host_sock) {
             OutgoingMessage::Err {
@@ -1994,7 +2010,7 @@ mod tests {
             None,
             &child_writer,
             |_, _, _, _, _, _| unreachable!("must short-circuit on pre-start cancel"),
-            |rid, sk| disp.finish_job(rid, sk),
+            |rid, sk, _| disp.finish_job(rid, sk),
         );
         match recv_frame(&mut host_sock) {
             OutgoingMessage::Done {
@@ -2032,7 +2048,7 @@ mod tests {
                 cancel.set_canceled(true);
                 (String::new(), JobResult::error("interrupted", false, "eof"), None)
             },
-            |rid, sk| {
+            |rid, sk, _| {
                 disp.finish_job(rid, sk);
                 // Immediately dispatch next job before emit_job_outcome runs:
                 // this resets the shared SingleSlotDispatcher CancelState to false!
@@ -2162,7 +2178,7 @@ mod tests {
                         }
                         ("ok-job".to_string(), JobResult::success(1), None)
                     },
-                    |rid, _| worker_disp.finish_job(rid),
+                    |rid, _, _| worker_disp.finish_job(rid),
                 );
             }
         });
@@ -2266,5 +2282,100 @@ mod tests {
         assert_eq!(req.spec.seek_epoch, 4);
         assert_eq!(req.spec.start_ms, 8000);
         disp.finish_job(j11.id, &j11.stream_key);
+    }
+
+    #[test]
+    fn single_slot_panic_is_never_masked_by_cancel_and_triggers_clean_shutdown() {
+        use std::io::Read;
+
+        let recv_frame = |sock: &mut UnixStream| -> OutgoingMessage {
+            let mut hdr = [0u8; 4];
+            sock.read_exact(&mut hdr).expect("read reply len");
+            let len = u32::from_be_bytes(hdr) as usize;
+            let mut buf = vec![0u8; len];
+            sock.read_exact(&mut buf).expect("read reply payload");
+            serde_json::from_slice(&buf).expect("parse OutgoingMessage")
+        };
+
+        let (mut host_sock, child_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let child_writer = Arc::new(SocketControlWriter::new(child_sock));
+        let disp = Arc::new(SingleSlotDispatcher::new());
+
+        let worker_disp = Arc::clone(&disp);
+        let worker_cw = Arc::clone(&child_writer);
+        let worker = thread::spawn(move || {
+            while let Some(pending) = worker_disp.take_job() {
+                let panicked = execute_job_common(
+                    pending,
+                    None,
+                    &worker_cw,
+                    |_, _, _, _, _, cancel| {
+                        // Simulate concurrent cancel right before unwinding.
+                        cancel.set_canceled(true);
+                        panic!("hw state invariant broken");
+                    },
+                    |rid, sk, panicked| {
+                        worker_disp.finish_job(rid, sk);
+                        if panicked {
+                            worker_disp.mark_shutdown();
+                        }
+                    },
+                );
+                if panicked {
+                    worker_disp.trigger_shutdown(Some(&worker_cw));
+                    break;
+                }
+            }
+        });
+
+        assert_eq!(
+            disp.dispatch(
+                200,
+                "transcode".to_string(),
+                "j-hw-panic".to_string(),
+                "hw-stream".to_string(),
+                vec![],
+                SlabRange::default(),
+                None,
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
+
+        match recv_frame(&mut host_sock) {
+            OutgoingMessage::Err {
+                id,
+                job_id,
+                code,
+                message,
+                fallback_ok,
+            } => {
+                assert_eq!(id, 200);
+                assert_eq!(job_id, "j-hw-panic");
+                assert_eq!(
+                    code, "worker_panic",
+                    "concurrent cancel must never mask worker_panic"
+                );
+                assert!(message.contains("hw state invariant broken"));
+                assert!(fallback_ok);
+            }
+            other => panic!("expected Err(worker_panic), got {:?}", other),
+        }
+
+        worker.join().expect("single-slot worker must exit after panic");
+        assert!(disp.is_shutdown(), "SingleSlotDispatcher must shut down after panic");
+        assert_eq!(
+            disp.dispatch(
+                201,
+                "transcode".to_string(),
+                "j-after-panic".to_string(),
+                "hw-stream".to_string(),
+                vec![],
+                SlabRange::default(),
+                None,
+                vec![],
+            ),
+            DispatchOutcome::Shutdown
+        );
     }
 }

@@ -3,7 +3,9 @@ package metadata
 import (
 	"context"
 	"errors"
+	"io"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
@@ -90,7 +92,9 @@ func TestUploadAndDeleteArtwork(t *testing.T) {
 }
 
 type memMetadataRepo struct {
-	items map[int64]StoredMetadata
+	items                   map[int64]StoredMetadata
+	updateCalls             int
+	updateFromProviderCalls int
 }
 
 func (r *memMetadataRepo) Get(_ context.Context, itemID int64) (StoredMetadata, error) {
@@ -108,6 +112,16 @@ func (r *memMetadataRepo) Save(_ context.Context, itemID int64, doc metacodec.Ca
 }
 
 func (r *memMetadataRepo) Update(_ context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error) {
+	r.updateCalls++
+	return r.applyUpdate(itemID, fn)
+}
+
+func (r *memMetadataRepo) UpdateFromProvider(_ context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error) {
+	r.updateFromProviderCalls++
+	return r.applyUpdate(itemID, fn)
+}
+
+func (r *memMetadataRepo) applyUpdate(itemID int64, fn UpdateFunc) (StoredMetadata, error) {
 	existing, ok := r.items[itemID]
 	if !ok {
 		existing = StoredMetadata{ItemID: itemID, LibraryID: 1}
@@ -119,10 +133,6 @@ func (r *memMetadataRepo) Update(_ context.Context, itemID int64, fn UpdateFunc)
 	st := StoredMetadata{ItemID: itemID, LibraryID: 1, Canonical: doc.Clone(), LockedFields: slices.Clone(locks)}
 	r.items[itemID] = st
 	return st.Clone(), nil
-}
-
-func (r *memMetadataRepo) UpdateFromProvider(ctx context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error) {
-	return r.Update(ctx, itemID, fn)
 }
 
 func (r *memMetadataRepo) ListByLibrary(_ context.Context, _ int64) ([]StoredMetadata, error) {
@@ -221,3 +231,179 @@ func TestScrapedAndSidecarArtworkUseImportedStore(t *testing.T) {
 		t.Fatalf("expected uploaded poster absent from importedArtwork, got %v", err)
 	}
 }
+
+type poisonedMetaCodec struct {
+	name string
+	doc  metacodec.CanonicalMetadata
+}
+
+func (c poisonedMetaCodec) Name() string { return c.name }
+func (c poisonedMetaCodec) Decode(io.Reader) (metacodec.CanonicalMetadata, error) {
+	return c.doc.Clone(), nil
+}
+func (c poisonedMetaCodec) Encode(io.Writer, metacodec.CanonicalMetadata) error { return nil }
+
+func TestImportReaderAndSidecarTrustBoundaryStripsArtworkAndCanonicalKey(t *testing.T) {
+	ctx := context.Background()
+	const craftedHex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const trustedHex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	repo := &memMetadataRepo{
+		items: map[int64]StoredMetadata{
+			10: {
+				ItemID:    10,
+				LibraryID: 1,
+				Canonical: metacodec.CanonicalMetadata{
+					Version:      metacodec.FormatVersion,
+					Kind:         "movie",
+					CanonicalKey: "movie:original-key:2024",
+					Title:        "Original",
+					Artwork:      map[string]string{"poster": trustedHex},
+				},
+			},
+			11: {
+				ItemID:    11,
+				LibraryID: 1,
+				Canonical: metacodec.CanonicalMetadata{
+					Version:      metacodec.FormatVersion,
+					Kind:         "movie",
+					CanonicalKey: "movie:sidecar-key:2024",
+					Title:        "Original Sidecar",
+					Artwork:      map[string]string{"backdrop": trustedHex},
+				},
+			},
+		},
+	}
+
+	reg := metacodec.DefaultRegistry()
+	if err := reg.Register(poisonedMetaCodec{
+		name: "poison_codec",
+		doc: metacodec.CanonicalMetadata{
+			Version:      metacodec.FormatVersion,
+			Kind:         "movie",
+			CanonicalKey: "movie:hijacked-key:9999",
+			Title:        "Decoded Title",
+			Artwork: map[string]string{
+				"poster":   craftedHex,
+				"backdrop": "https://evil.example/fanart.jpg",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Register(poison_codec): %v", err)
+	}
+	blobs := blob.NewMemoryStore()
+	svc := NewService(repo, blobs, WithRegistry(reg))
+
+	// 1. ImportReader with poisoned custom codec must NOT overwrite CanonicalKey or Artwork.
+	gotReader, err := svc.ImportReader(ctx, 10, "poison_codec", strings.NewReader("ignored"))
+	if err != nil {
+		t.Fatalf("ImportReader(poison_codec): %v", err)
+	}
+	if gotReader.Canonical.Title != "Decoded Title" {
+		t.Fatalf("Title = %q, want Decoded Title", gotReader.Canonical.Title)
+	}
+	if gotReader.Canonical.CanonicalKey != "movie:original-key:2024" {
+		t.Fatalf("CanonicalKey overwritten by ImportReader: got %q", gotReader.Canonical.CanonicalKey)
+	}
+	if gotReader.Canonical.Artwork["poster"] != trustedHex || gotReader.Canonical.Artwork["backdrop"] != "" {
+		t.Fatalf("Artwork poisoned by ImportReader: %+v", gotReader.Canonical.Artwork)
+	}
+
+	// 2. ImportReader with emby_nfo containing <thumb> URL and crafted 64-hex <fanart> must strip both.
+	nfo := `<movie>
+  <title>NFO Movie</title>
+  <thumb aspect="poster">https://evil.example/poster.jpg</thumb>
+  <fanart><thumb>` + craftedHex + `</thumb></fanart>
+</movie>`
+	gotNFO, err := svc.ImportReader(ctx, 10, "emby_nfo", strings.NewReader(nfo))
+	if err != nil {
+		t.Fatalf("ImportReader(emby_nfo): %v", err)
+	}
+	if gotNFO.Canonical.Artwork["poster"] != trustedHex || gotNFO.Canonical.Artwork["backdrop"] != "" {
+		t.Fatalf("emby_nfo ImportReader poisoned Artwork: %+v", gotNFO.Canonical.Artwork)
+	}
+
+	// 3. ImportSidecarWithHints (hinted + probed) must strip NFO <thumb>/<fanart> while
+	//    keeping validated local poster.jpg blob keys and clearing metadata_scrape_pending.
+	posterJPG := sampleJPEG()
+	be := storage.NewMemoryBackend()
+	_ = be.Put("Movies/Demo/Demo.nfo", []byte(nfo), 1, "")
+	_ = be.Put("Movies/Demo/poster.jpg", posterJPG, 1, "")
+
+	beforeProviderCalls := repo.updateFromProviderCalls
+	gotSidecar, err := svc.ImportSidecarWithHints(ctx, 11, be, "Movies/Demo/Demo.mkv", SidecarHints{
+		Known:         true,
+		MetadataPaths: []string{"Movies/Demo/Demo.nfo"},
+		PosterPaths:   []string{"Movies/Demo/poster.jpg"},
+	})
+	if err != nil {
+		t.Fatalf("ImportSidecarWithHints: %v", err)
+	}
+	if gotSidecar.Canonical.CanonicalKey != "movie:sidecar-key:2024" {
+		t.Fatalf("CanonicalKey overwritten by sidecar: %q", gotSidecar.Canonical.CanonicalKey)
+	}
+	if gotSidecar.Canonical.Artwork["poster"] != sha256Hex(posterJPG) {
+		t.Fatalf("expected validated local poster blob key, got %q", gotSidecar.Canonical.Artwork["poster"])
+	}
+	if gotSidecar.Canonical.Artwork["backdrop"] != trustedHex {
+		t.Fatalf("NFO <fanart> poisoned backdrop key: got %+v", gotSidecar.Canonical.Artwork)
+	}
+	if repo.updateFromProviderCalls != beforeProviderCalls+1 {
+		t.Fatalf("expected ImportSidecarWithHints(foundMetadata=true) to clear metadata_scrape_pending via UpdateFromProvider")
+	}
+
+	// 4. Probed (non-hinted) ImportSidecar must also strip NFO <thumb>/<fanart>.
+	beNoLocalPoster := storage.NewMemoryBackend()
+	_ = beNoLocalPoster.Put("Movies/OnlyNFO/OnlyNFO.nfo", []byte(nfo), 1, "")
+	gotProbed, err := svc.ImportSidecar(ctx, 10, beNoLocalPoster, "Movies/OnlyNFO/OnlyNFO.mkv")
+	if err != nil {
+		t.Fatalf("ImportSidecar(probed): %v", err)
+	}
+	if gotProbed.Canonical.Artwork["poster"] != trustedHex || gotProbed.Canonical.Artwork["backdrop"] != "" {
+		t.Fatalf("probed ImportSidecar poisoned Artwork: %+v", gotProbed.Canonical.Artwork)
+	}
+
+	// 5. Artwork-only sidecar (foundMetadata=false) must NOT clear metadata_scrape_pending.
+	beforeProviderCalls = repo.updateFromProviderCalls
+	beforeUpdateCalls := repo.updateCalls
+	if _, err := svc.ImportSidecarWithHints(ctx, 11, be, "Movies/Demo/Demo.mkv", SidecarHints{
+		Known:       true,
+		PosterPaths: []string{"Movies/Demo/poster.jpg"},
+	}); err != nil {
+		t.Fatalf("ImportSidecarWithHints(artwork-only): %v", err)
+	}
+	if repo.updateFromProviderCalls != beforeProviderCalls || repo.updateCalls != beforeUpdateCalls+1 {
+		t.Fatalf("artwork-only sidecar should use Update without clearing scrape pending: providerCalls=%d updateCalls=%d",
+			repo.updateFromProviderCalls, repo.updateCalls)
+	}
+}
+
+func TestEntityRenameSkipsCasingDisagreementsAndSortsDeterministically(t *testing.T) {
+	if shouldRenameEntity("Sci-Fi", "sci-fi") {
+		t.Fatal("expected casing-only disagreement Sci-Fi vs sci-fi to preserve existing display name")
+	}
+	if shouldRenameEntity("Ewan McGregor", "Ewan Mcgregor") {
+		t.Fatal("expected casing-only disagreement Ewan McGregor vs Ewan Mcgregor to preserve existing display name")
+	}
+	if shouldRenameEntity("Drama", "Drama") {
+		t.Fatal("identical entity name must not trigger rename")
+	}
+	if !shouldRenameEntity("Old Name", "New Name") {
+		t.Fatal("genuinely different entity name should trigger rename")
+	}
+
+	ids, names := sortEntityRenames([]entityRename{
+		{id: 30, name: "Thirty"},
+		{id: 10, name: "Ten-Old"},
+		{id: 20, name: "Twenty"},
+		{id: 10, name: "Ten-New"},
+	})
+	if !slices.Equal(ids, []int64{10, 20, 30}) || !slices.Equal(names, []string{"Ten-New", "Twenty", "Thirty"}) {
+		t.Fatalf("sortEntityRenames = (%v, %v), want ([10 20 30], [Ten-New Twenty Thirty])", ids, names)
+	}
+	if !strings.Contains(updateRenamedEntitiesOrderedSQL, "ORDER BY e.id ASC") ||
+		!strings.Contains(updateRenamedEntitiesOrderedSQL, "FOR UPDATE OF e") {
+		t.Fatalf("updateRenamedEntitiesOrderedSQL missing deterministic entity lock ordering:\n%s", updateRenamedEntitiesOrderedSQL)
+	}
+}
+

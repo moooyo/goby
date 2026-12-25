@@ -135,15 +135,16 @@ func (u User) Clone() User {
 
 // Session represents an authenticated client session backed by auth_sessions.
 type Session struct {
-	ID         int64      `json:"id"`
-	UserID     int64      `json:"user_id"`
-	ClientName string     `json:"client_name"`
-	DeviceID   string     `json:"device_id"`
-	Protocol   string     `json:"protocol"`
-	ExpiresAt  time.Time  `json:"expires_at"`
-	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
-	LastSeenAt time.Time  `json:"last_seen_at"`
-	CreatedAt  time.Time  `json:"created_at,omitempty"`
+	ID              int64      `json:"id"`
+	UserID          int64      `json:"user_id"`
+	ExpectedAuthGen int64      `json:"-"`
+	ClientName      string     `json:"client_name"`
+	DeviceID        string     `json:"device_id"`
+	Protocol        string     `json:"protocol"`
+	ExpiresAt       time.Time  `json:"expires_at"`
+	RevokedAt       *time.Time `json:"revoked_at,omitempty"`
+	LastSeenAt      time.Time  `json:"last_seen_at"`
+	CreatedAt       time.Time  `json:"created_at,omitempty"`
 }
 
 // Clone returns a deep copy of s.
@@ -186,13 +187,15 @@ func (s RevocationScope) Valid() bool {
 // are removed; when RefreshTokenOnly is true, cached session views for TargetID
 // are evicted without mutating auth_gen, policy_version, media tickets, or SSE connections.
 type RevocationEntry struct {
-	Scope            RevocationScope `json:"scope"`
-	TargetID         int64           `json:"target_id"`
-	MinEpoch         int32           `json:"min_epoch,omitempty"`
-	ExpiresAt        time.Time       `json:"expires_at,omitempty"`
-	Clear            bool            `json:"clear,omitempty"`
-	RefreshTokenOnly bool            `json:"refresh_token_only,omitempty"`
-	AuthState        *UserAuthState  `json:"auth_state,omitempty"`
+	Scope             RevocationScope `json:"scope"`
+	TargetID          int64           `json:"target_id"`
+	UserID            int64           `json:"user_id,omitempty"`
+	MinEpoch          int32           `json:"min_epoch,omitempty"`
+	ExpiresAt         time.Time       `json:"expires_at,omitempty"`
+	Clear             bool            `json:"clear,omitempty"`
+	RefreshTokenOnly  bool            `json:"refresh_token_only,omitempty"`
+	AuthState         *UserAuthState  `json:"auth_state,omitempty"`
+	RevokedSessionIDs []int64         `json:"revoked_session_ids,omitempty"`
 }
 
 // CreateUserInput defines parameters for creating a new user.

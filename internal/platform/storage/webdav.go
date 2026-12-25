@@ -31,6 +31,7 @@ const (
 	defaultWebDAVMaxDepth       = 64
 	maxWebDAVPropfindBodyBytes  = 16 << 20 // 16 MiB XML safety cap per directory PROPFIND
 	maxWebDAVDiscardOn200Bytes  = 8 << 20  // 8 MiB safety cap if server ignores Range header
+	maxWebDAVErrorDrainBytes    = 4096     // bounded drain for HEAD/error/redirect response bodies
 	webdavPropfindRequestXML    = `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:getetag/></D:prop></D:propfind>`
 )
 
@@ -440,7 +441,7 @@ func (b *WebDAVBackend) Stat(ctx context.Context, relPath string) (FileEntry, er
 	if err != nil {
 		return FileEntry{}, fmt.Errorf("storage/webdav: HEAD %q: %w", clean, err)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebDAVErrorDrainBytes))
 	_ = resp.Body.Close()
 
 	switch resp.StatusCode {
@@ -538,7 +539,7 @@ func (b *WebDAVBackend) OpenRange(ctx context.Context, relPath string, offset, l
 		return resp.Body, nil
 
 	case http.StatusRequestedRangeNotSatisfiable:
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebDAVErrorDrainBytes))
 		_ = resp.Body.Close()
 		if st, statErr := b.Stat(ctx, clean); statErr == nil && offset >= st.Size {
 			return io.NopCloser(bytes.NewReader(nil)), nil
@@ -546,12 +547,12 @@ func (b *WebDAVBackend) OpenRange(ctx context.Context, relPath string, offset, l
 		return nil, fmt.Errorf("storage/webdav: range not satisfiable for %q offset=%d", clean, offset)
 
 	case http.StatusNotFound:
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebDAVErrorDrainBytes))
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("%w: webdav %q", ErrNotFound, clean)
 
 	default:
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebDAVErrorDrainBytes))
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("storage/webdav: GET %q returned HTTP %d", clean, resp.StatusCode)
 	}
@@ -665,7 +666,7 @@ func (b *WebDAVBackend) propfind(ctx context.Context, cleanRel, depth string) ([
 	if !isDirTarget && (resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusPermanentRedirect) {
 		loc := resp.Header.Get("Location")
 		if retryURL, ok := sameHostTrailingSlashRedirect(targetURL, loc); ok {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebDAVErrorDrainBytes))
 			_ = resp.Body.Close()
 			resp, err = b.doPropfindRequest(ctx, retryURL, depth)
 			if err != nil {
@@ -676,11 +677,11 @@ func (b *WebDAVBackend) propfind(ctx context.Context, cleanRel, depth string) ([
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebDAVErrorDrainBytes))
 		return nil, fmt.Errorf("%w: webdav %q", ErrNotFound, cleanRel)
 	}
 	if resp.StatusCode != http.StatusMultiStatus && resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebDAVErrorDrainBytes))
 		return nil, fmt.Errorf("storage/webdav: PROPFIND %q returned HTTP %d", cleanRel, resp.StatusCode)
 	}
 
@@ -827,6 +828,21 @@ func parseWebDAVTimeNS(raw string) int64 {
 
 func cleanWebDAVETag(raw string) string {
 	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "W/")
-	return strings.Trim(s, `"`)
+	weak := false
+	switch {
+	case strings.HasPrefix(s, "W/"):
+		weak = true
+		s = s[2:]
+	case strings.HasPrefix(s, "w/"):
+		weak = true
+		s = s[2:]
+	}
+	s = strings.Trim(strings.TrimSpace(s), `"`)
+	if s == "" {
+		return ""
+	}
+	if weak {
+		return "W/" + s
+	}
+	return s
 }

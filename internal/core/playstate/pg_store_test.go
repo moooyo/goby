@@ -1024,3 +1024,135 @@ func TestStopPlaybackFencesInFlightProgressOverlayAndRollsBackOnTransientError(t
 		t.Fatalf("pendingProgressCount = %d after StopPlayback, want 0", pending)
 	}
 }
+
+func TestV13StopPlaybackSupersededByNewerPlaybackPreservesNewerState(t *testing.T) {
+	ctx := context.Background()
+	store := &blockingStopStore{
+		inStop:      make(chan struct{}, 2),
+		releaseStop: make(chan struct{}),
+	}
+	t0 := time.Date(2026, 12, 25, 17, 0, 0, 0, time.UTC)
+	svc := NewService(store, Config{
+		NodeID:        "node-p2-9",
+		ActiveTTL:     5 * time.Minute,
+		FlushInterval: time.Hour,
+		Now:           func() time.Time { return t0 },
+	})
+
+	p1, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 1, UserID: 7, ItemID: 42, LogicalDurationMS: 600_000, Now: t0,
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback P1: %v", err)
+	}
+	if res := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: p1.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 42,
+		PositionMS: 12_000, EventSeq: 1, Presented: true, Now: t0.Add(time.Second),
+	}); !res.Accepted {
+		t.Fatalf("P1 progress: %+v", res)
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		_, sErr := svc.StopPlayback(ctx, StopPlaybackRequest{
+			PlaybackID: p1.PlaybackID, AuthSessionID: 1, UserID: 7, ItemID: 42,
+			PositionMS: 15_000, LogicalDurationMS: 600_000, EventSeq: 2,
+			Reason: StopReasonNormal, Now: t0.Add(2 * time.Second),
+		})
+		stopDone <- sErr
+	}()
+	<-store.inStop
+
+	// While P1 is committing in PG, a strictly newer PlaybackID P2 claims (7, 42) and progresses.
+	p2, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 2, UserID: 7, ItemID: 42, LogicalDurationMS: 600_000, Now: t0.Add(3 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("AdmitPlayback P2: %v", err)
+	}
+	if res := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: p2.PlaybackID, AuthSessionID: 2, UserID: 7, ItemID: 42,
+		PositionMS: 90_000, EventSeq: 1, Presented: true, Now: t0.Add(4 * time.Second),
+	}); !res.Accepted {
+		t.Fatalf("P2 progress: %+v", res)
+	}
+
+	// Unblock P1's StopPlayback.
+	close(store.releaseStop)
+	if err := <-stopDone; err != nil {
+		t.Fatalf("P1 StopPlayback: %v", err)
+	}
+
+	// P2's pending progress and live overlay MUST NOT be deleted or overwritten by P1's stop!
+	if got := svc.pendingProgressCount(); got != 1 {
+		t.Fatalf("pendingProgressCount after superseded P1 stop = %d, want 1 (P2 preserved)", got)
+	}
+	ov, ok := svc.LookupOverlay(7, 42)
+	if !ok || ov.State.PositionMS != 90_000 || ov.State.LastPlayedUnix != t0.Add(4*time.Second).UnixMilli() {
+		t.Fatalf("overlay clobbered by superseded P1 stop: (%+v, ok=%v), want PositionMS=90000", ov, ok)
+	}
+}
+
+func TestV13PGSQLContracts(t *testing.T) {
+	// P2-10: pgInsertPlaybackEventBatchSQL must join users and catalog_items to drop deleted FKs cleanly.
+	if !strings.Contains(pgInsertPlaybackEventBatchSQL, "JOIN users usr ON usr.id = u.user_id") ||
+		!strings.Contains(pgInsertPlaybackEventBatchSQL, "JOIN catalog_items ci ON ci.id = u.item_id") {
+		t.Fatalf("pgInsertPlaybackEventBatchSQL missing FK safety joins:\n%s", pgInsertPlaybackEventBatchSQL)
+	}
+	// OPT-3: pgUpsertProgressBatchSQL must NOT trigger updates solely on advancing position_updated_at.
+	if strings.Contains(pgUpsertProgressBatchSQL, "EXCLUDED.position_updated_at > user_item_state.position_updated_at") {
+		t.Fatalf("pgUpsertProgressBatchSQL must not re-write unchanged paused rows on position_updated_at:\n%s", pgUpsertProgressBatchSQL)
+	}
+}
+
+func TestV13PlaybackEventBatchFiltersDeletedUserItemAndUnchangedProgressZeroWrites(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+	pgtest.SeedUser(t, pool, 7, "", "")
+	pgtest.SeedItem(t, pool, 42, 1, "movie", "")
+	store := NewPGStore(pool)
+
+	// 1. P2-10: pgInsertPlaybackEventBatchSQL joins users and catalog_items so deleted rows never poison-pill the batch.
+	if !strings.Contains(pgInsertPlaybackEventBatchSQL, "JOIN users usr ON usr.id = u.user_id") ||
+		!strings.Contains(pgInsertPlaybackEventBatchSQL, "JOIN catalog_items ci ON ci.id = u.item_id") {
+		t.Fatalf("pgInsertPlaybackEventBatchSQL missing FK safety joins:\n%s", pgInsertPlaybackEventBatchSQL)
+	}
+	err := store.flushPlaybackEvents(ctx, []PlaybackEvent{
+		{UserID: 7, ItemID: 42, EventKind: "start", PositionMS: 1000, DurationMS: 60_000},
+		{UserID: 999999, ItemID: 42, EventKind: "start", PositionMS: 1000, DurationMS: 60_000},
+		{UserID: 7, ItemID: 888888, EventKind: "stop", PositionMS: 2000, DurationMS: 60_000},
+	})
+	if err != nil {
+		t.Fatalf("flushPlaybackEvents with deleted user/item failed: %v", err)
+	}
+	var evCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM playback_events WHERE user_id = 7 AND item_id = 42`).Scan(&evCount); err != nil || evCount != 1 {
+		t.Fatalf("playback_events count = (%d, %v), want 1", evCount, err)
+	}
+
+	// 2. OPT-3: UpsertProgressBatch with unchanged position_ms and active_playback_id within <5m performs zero PG updates.
+	t0 := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+	const pid int64 = MinPlaybackID + 4242
+	if err := store.UpsertProgressBatch(ctx, []ProgressDelta{{
+		UserID: 7, ItemID: 42, PlaybackID: pid, PositionMS: 30_000, LastPlayedUnix: t0.UnixMilli(),
+	}}); err != nil {
+		t.Fatalf("initial UpsertProgressBatch: %v", err)
+	}
+	var updatedBefore time.Time
+	if err := pool.QueryRow(ctx, `SELECT updated_at FROM user_item_state WHERE user_id = 7 AND item_id = 42`).Scan(&updatedBefore); err != nil {
+		t.Fatalf("query updated_at before: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if err := store.UpsertProgressBatch(ctx, []ProgressDelta{{
+		UserID: 7, ItemID: 42, PlaybackID: pid, PositionMS: 30_000, LastPlayedUnix: t0.Add(30 * time.Second).UnixMilli(),
+	}}); err != nil {
+		t.Fatalf("unchanged UpsertProgressBatch: %v", err)
+	}
+	var updatedAfter time.Time
+	if err := pool.QueryRow(ctx, `SELECT updated_at FROM user_item_state WHERE user_id = 7 AND item_id = 42`).Scan(&updatedAfter); err != nil {
+		t.Fatalf("query updated_at after: %v", err)
+	}
+	if !updatedAfter.Equal(updatedBefore) {
+		t.Fatalf("unchanged progress wrote heap tuple: updated_at %v -> %v", updatedBefore, updatedAfter)
+	}
+}

@@ -183,7 +183,7 @@ impl KeyframeVideoDecoder {
         std::mem::take(&mut self.chapters)
     }
 
-    fn frame_ts_ms(&self) -> Option<i64> {
+    pub(crate) fn frame_ts_ms(&self) -> Option<i64> {
         let nopts = av_nopts();
         let raw_pts = unsafe {
             let f = self.frame.as_ptr();
@@ -487,7 +487,7 @@ pub fn run_analyze_video(
     let chapters = dec.take_chapters();
     let run_markers = spec.detect_markers && duration_ms >= cfg.min_media_duration_ms;
 
-    let mut bif = BifCollector::new(width, max_frames as usize);
+    let mut bif = BifCollector::new(width, max_frames as usize, interval_ms);
     let mut samples: Vec<FrameLumaSample> = Vec::with_capacity(if run_markers { 128 } else { 0 });
 
     let intro_end_ms = cfg.intro_max_ms.min((duration_ms * 45) / 100);
@@ -515,9 +515,10 @@ pub fn run_analyze_video(
                     }
                 }
                 if !bif.is_full() && ts_ms >= next_bif_target_ms {
-                    bif.push_decoded_frame(frame_ptr, vstream)?;
+                    let bif_ts_ms = ts_opt.unwrap_or(next_bif_target_ms);
+                    bif.push_decoded_frame(bif_ts_ms, frame_ptr, vstream)?;
                     next_bif_target_ms =
-                        ((ts_ms / interval_ms) + 1).saturating_mul(interval_ms);
+                        ((bif_ts_ms / interval_ms) + 1).saturating_mul(interval_ms);
                 }
                 Ok(true)
             },
@@ -572,9 +573,10 @@ pub fn run_analyze_video(
                         }
                     }
                     if !bif.is_full() && ts_ms >= next_bif_target_ms {
-                        bif.push_decoded_frame(frame_ptr, vstream)?;
+                        let bif_ts_ms = ts_opt.unwrap_or(next_bif_target_ms);
+                        bif.push_decoded_frame(bif_ts_ms, frame_ptr, vstream)?;
                         next_bif_target_ms =
-                            ((ts_ms / interval_ms) + 1).saturating_mul(interval_ms);
+                            ((bif_ts_ms / interval_ms) + 1).saturating_mul(interval_ms);
                     }
                     Ok(true)
                 },
@@ -603,7 +605,7 @@ pub fn run_analyze_video(
                     }
                 }
                 if !bif.is_full() && ts_ms >= next_bif_target_ms {
-                    bif.push_decoded_frame(frame_ptr, vstream)?;
+                    bif.push_decoded_frame(ts_ms, frame_ptr, vstream)?;
                     next_bif_target_ms = ts_ms.saturating_add(interval_ms);
                 }
                 Ok(!bif.is_full() || samples.len() < MAX_SCAN_FRAMES)
@@ -645,9 +647,13 @@ pub fn run_analyze_video(
     let bif_count = bif_buf.len();
     if let Some(ref mut out) = out_file {
         if want_bif {
-            if let Err(e) =
-                encode_bif_v0_flat(out, interval_ms as u32, bif_buf.data(), bif_buf.lengths())
-            {
+            if let Err(e) = encode_bif_v0_flat(
+                out,
+                interval_ms as u32,
+                bif_buf.data(),
+                bif_buf.lengths(),
+                bif_buf.timestamps(),
+            ) {
                 if cancel.is_canceled_or_shutdown() {
                     return (JobResult::canceled(bif_count as i64), None);
                 }

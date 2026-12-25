@@ -4,6 +4,7 @@ import type { NativeStreamManifestDTO } from '@goby/shared/nativeSdk';
 import {
   PCM_ANTI_CLICK_FADE_FRAMES,
   PCM_DRIFT_SNAP_THRESHOLD_SEC,
+  PCM_RING_DEFAULT_CAPACITY_SEC,
   PCM_WORKLET_PROCESSOR_NAME,
   PcmRingBuffer,
   createPcmWorkletProcessorCtor,
@@ -2186,5 +2187,449 @@ test('GobyPcmRingWorkletProcessor handles dispose by clearing buffers and return
     ],
   );
 });
+
+test('PcmAudioEngine configures genuine 5.1/7.1 destination.channelCount on init & reconfigureChannels and catches destination rejection safely', async () => {
+  assert.equal(PCM_RING_DEFAULT_CAPACITY_SEC, 18);
+
+  const destination: { maxChannelCount: number; channelCount?: number } = {
+    maxChannelCount: 8,
+    channelCount: 2,
+  };
+  const engine = new PcmAudioEngine({
+    createAudioContext: () => ({
+      sampleRate: 48_000,
+      state: 'running',
+      destination,
+      audioWorklet: { async addModule() {} },
+      createGain: () => ({ gain: { value: 1 }, connect() {}, disconnect() {} }),
+      async resume() {},
+      async close() {},
+    }),
+    createWorkletNode: () => ({
+      port: { postMessage() {} },
+      connect() {},
+      disconnect() {},
+    }),
+    resolveWorkletModuleUrl: async () => '/assets/audioWorkletProcessor.js',
+  });
+
+  const video = new SimpleMockVideo();
+  await engine.init(video as unknown as HTMLVideoElement, 48_000, 6);
+  assert.equal(engine.getChannels(), 6);
+  assert.equal(destination.channelCount, 6, '5.1 track must set destination.channelCount=6');
+
+  assert.equal(engine.reconfigureChannels(8, 2.0), true);
+  assert.equal(engine.getChannels(), 8);
+  assert.equal(destination.channelCount, 8, '7.1 upgrade must set destination.channelCount=8');
+  engine.dispose();
+
+  // Destination rejecting >2 channels must not crash init().
+  const throwingDestination = {
+    maxChannelCount: 6,
+    set channelCount(_val: number) {
+      throw new DOMException('NotSupportedError', 'NotSupportedError');
+    },
+  };
+  const safeEngine = new PcmAudioEngine({
+    createAudioContext: () => ({
+      sampleRate: 48_000,
+      state: 'running',
+      destination: throwingDestination,
+      audioWorklet: { async addModule() {} },
+      createGain: () => ({ gain: { value: 1 }, connect() {}, disconnect() {} }),
+      async resume() {},
+      async close() {},
+    }),
+    createWorkletNode: () => ({
+      port: { postMessage() {} },
+      connect() {},
+      disconnect() {},
+    }),
+    resolveWorkletModuleUrl: async () => '/assets/audioWorkletProcessor.js',
+  });
+  await safeEngine.init(video as unknown as HTMLVideoElement, 48_000, 6);
+  assert.equal(safeEngine.getChannels(), 6);
+  safeEngine.dispose();
+});
+
+test('PcmAudioEngine resumes AudioContext on unmute, statechange interruption, and timeupdate, removes statechange listener on dispose, syncs bufferedStartSec on seeked, and cleans aborted waitForBudget waiters', async () => {
+  const ctxListeners = new Map<string, Set<() => void>>();
+  let ctxState = 'suspended';
+  let resumeCalls = 0;
+
+  const engine = new PcmAudioEngine({
+    createAudioContext: () => ({
+      sampleRate: 48_000,
+      get state() {
+        return ctxState;
+      },
+      destination: { maxChannelCount: 2 },
+      audioWorklet: { async addModule() {} },
+      createGain: () => ({ gain: { value: 1 }, connect() {}, disconnect() {} }),
+      addEventListener(type, fn) {
+        if (!ctxListeners.has(type)) ctxListeners.set(type, new Set());
+        ctxListeners.get(type)!.add(fn);
+      },
+      removeEventListener(type, fn) {
+        ctxListeners.get(type)?.delete(fn);
+      },
+      async resume() {
+        resumeCalls += 1;
+        ctxState = 'running';
+      },
+      async close() {},
+    }),
+    createWorkletNode: () => ({
+      port: { postMessage() {} },
+      connect() {},
+      disconnect() {},
+    }),
+    resolveWorkletModuleUrl: async () => '/assets/audioWorkletProcessor.js',
+  });
+
+  const video = new SimpleMockVideo();
+  video.paused = false;
+  video.muted = true;
+  video.readyState = 4;
+  await engine.init(video as unknown as HTMLVideoElement, 48_000, 2);
+  try {
+    const initialResumes = resumeCalls;
+
+    // 1. Unmute while playing triggers resumeContextIfNeeded().
+    ctxState = 'suspended';
+    video.muted = false;
+    video.dispatch('volumechange');
+    assert.equal(resumeCalls, initialResumes + 1);
+
+    // 2. OS interruption ('interrupted' / 'suspended') triggers statechange recovery while active.
+    ctxState = 'interrupted';
+    for (const fn of ctxListeners.get('statechange') ?? []) fn();
+    assert.equal(resumeCalls, initialResumes + 2);
+    assert.equal(ctxState, 'running');
+
+    // 3. timeupdate while playing and ctx.state !== 'running' also recovers.
+    ctxState = 'suspended';
+    video.dispatch('timeupdate');
+    assert.equal(resumeCalls, initialResumes + 3);
+
+    // 4. Forward buffered seek to 15s immediately advances bufferedStartSec to 15s on seeked
+    //    (no 0.1s lag) so a quick backward scrub to 12s knows [10s, 15s) was discarded!
+    engine.appendPcmSegment({
+      channels: [new Float32Array(48_000 * 8), new Float32Array(48_000 * 8)],
+      frames: 48_000 * 8,
+      sampleRate: 48_000,
+      ptsSec: 10.0,
+    });
+    video.currentTime = 15.0;
+    video.dispatch('seeked');
+    const br = engine.getBufferedTimeRanges();
+    assert.equal(br.length, 1);
+    assert.equal(br.start(0), 15.0);
+    assert.equal(br.end(0), 18.0);
+
+    // 5. Aborting waitForBudget removes the waiter closure cleanly (no leak).
+    engine.appendPcmSegment({
+      channels: [new Float32Array(48_000 * 6), new Float32Array(48_000 * 6)],
+      frames: 48_000 * 6,
+      sampleRate: 48_000,
+      ptsSec: 18.0,
+    });
+    const ac1 = new AbortController();
+    const wait1 = engine.waitForBudget(() => false, ac1.signal);
+    await Promise.resolve();
+    ac1.abort();
+    await wait1;
+    const wakeArr = (engine as unknown as { backpressureWake: Array<() => void> }).backpressureWake;
+    assert.equal(wakeArr.length, 0, 'aborted waitForBudget waiter must be removed from backpressureWake');
+  } finally {
+    // 6. dispose() removes statechange listener from AudioContext.
+    engine.dispose();
+  }
+  assert.equal(ctxListeners.get('statechange')?.size ?? 0, 0);
+});
+
+test('PcmRingBuffer mid-stream sample-rate switch flushes old-rate frames, resizes capacity proportionally, arms anti-click fade, and preserves pitch & PTS', () => {
+  // Ring starts at 48 kHz with 2.0s capacity (96,000 frames) targeting a 48 kHz worklet.
+  const ring = new PcmRingBuffer(2, 96_000, 48_000, 48_000);
+  const oldTone = makeSineWave(440, 48_000, 0.5);
+  ring.push([oldTone, oldTone], 10.0, 48_000);
+  assert.equal(ring.getAvailableFrames(), 24_000);
+  approx(ring.getWritePtsSec(), 10.5);
+
+  // Mid-stream switch to 44.1 kHz at PTS 10.5s: old 48 kHz frames must be flushed
+  // instead of played at wrong pitch or corrupting expectedWritePts!
+  const newTone = makeSineWave(440, 44_100, 0.5);
+  ring.push([newTone, newTone], 10.5, 44_100);
+  assert.equal(ring.getSampleRate(), 44_100);
+  assert.equal(ring.getCapacityFrames(), 88_200, 'capacity must resize proportionally to 2.0s @ 44.1 kHz');
+  assert.equal(ring.getAvailableFrames(), 22_050, 'old 48 kHz frames must be flushed');
+  assert.equal(ring.getPendingFadeFrames(), PCM_ANTI_CLICK_FADE_FRAMES);
+  approx(ring.getReadPtsSec(), 10.5, 1e-4);
+  approx(ring.getWritePtsSec(), 11.0, 1e-4);
+
+  // Subsequent 44.1 kHz segment at 11.0s appends contiguously with zero gap/overlap.
+  const nextTone = makeSineWave(440, 44_100, 0.5);
+  ring.push([nextTone, nextTone], 11.0, 44_100);
+  assert.equal(ring.getAvailableFrames(), 44_100);
+  approx(ring.getWritePtsSec(), 11.5, 1e-4);
+
+  // Rendered output on 48 kHz worklet maintains exact 440 Hz pitch!
+  const outFrames = 38_400; // 0.8s @ 48 kHz
+  const rendered = new Float32Array(outFrames);
+  const qL = new Float32Array(128);
+  const qR = new Float32Array(128);
+  for (let off = 0; off < outFrames; off += 128) {
+    ring.pullWithRate([qL, qR], 1.0, 128);
+    rendered.set(qL, off);
+  }
+  const freq = estimateFrequencyHz(rendered.subarray(256), 48_000);
+  approx(freq, 440, 1.5, `expected 440 Hz after mid-stream SR switch, got ${freq} Hz`);
+});
+
+test('NativeMediaFramePlayer Direct-PCM: calls endOfStream when video finishes while audio is still buffered, jumps non-zero start PTS gap on PCM append, and skips video re-fetch on short rewind (OPT-1)', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateUrl = URL.createObjectURL;
+  const origRevokeUrl = URL.revokeObjectURL;
+
+  const videoFetches: string[] = [];
+  const audioFetches: string[] = [];
+  let endOfStreamCalls = 0;
+  let releaseAudioSeg1!: () => void;
+  let audioSeg1Started!: () => void;
+  const audioSeg1StartedP = new Promise<void>((r) => {
+    audioSeg1Started = r;
+  });
+
+  // Minimal fake MSE + Video harness for Direct-PCM integration.
+  class FakeRanges implements TimeRanges {
+    private readonly spans: Array<[number, number]>;
+    constructor(spans: Array<[number, number]>) {
+      this.spans = spans;
+    }
+    get length() {
+      return this.spans.length;
+    }
+    start(i: number) {
+      return this.spans[i]![0];
+    }
+    end(i: number) {
+      return this.spans[i]![1];
+    }
+  }
+  class FakeSB extends EventTarget {
+    mode: AppendMode = 'segments';
+    updating = false;
+    timestampOffset = 0;
+    appendWindowStart = 0;
+    appendWindowEnd = Number.POSITIVE_INFINITY;
+    spans: Array<[number, number]> = [];
+    get buffered(): TimeRanges {
+      return new FakeRanges(this.spans);
+    }
+    abort() {}
+    remove() {
+      this.updating = true;
+      queueMicrotask(() => {
+        this.updating = false;
+        this.dispatchEvent(new Event('updateend'));
+      });
+    }
+    appendBuffer(data: BufferSource) {
+      const bytes =
+        data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      if (bytes.byteLength > 8) {
+        // Non-init video segment covers [0.042, 20.0]
+        this.spans = [[0.042, 20.0]];
+      }
+      this.updating = true;
+      queueMicrotask(() => {
+        this.updating = false;
+        this.dispatchEvent(new Event('updateend'));
+      });
+    }
+  }
+  class FakeMS extends EventTarget {
+    readyState: ReadyState = 'open';
+    duration = NaN;
+    static isTypeSupported() {
+      return true;
+    }
+    addSourceBuffer() {
+      return new FakeSB();
+    }
+    endOfStream() {
+      endOfStreamCalls += 1;
+      this.readyState = 'ended';
+    }
+  }
+  const msHolder: { current: FakeMS | null } = { current: null };
+  class TrackingMS extends FakeMS {
+    constructor() {
+      super();
+      msHolder.current = this;
+    }
+  }
+
+  URL.createObjectURL = () => 'blob:pcm-integration-test';
+  URL.revokeObjectURL = () => {};
+
+  const makeBox = (type: string, bodyLen: number): Uint8Array => {
+    const out = new Uint8Array(8 + bodyLen);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, out.byteLength, false);
+    for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
+    return out;
+  };
+  const moof = makeBox('moof', 4);
+  const mdat = makeBox('mdat', 8);
+  const videoSeg = new Uint8Array(moof.length + mdat.length);
+  videoSeg.set(moof, 0);
+  videoSeg.set(mdat, moof.length);
+
+  let audioSeg0Count = 0;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('/video/init.mp4')) {
+      return new Response(new Uint8Array([0, 0, 0, 8, 0x66, 0x74, 0x79, 0x70]), { status: 200 });
+    }
+    if (url.includes('/video/seg/')) {
+      videoFetches.push(url);
+      return new Response(videoSeg, {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '1', 'X-Goby-Seg-End-MS': '20000' },
+      });
+    }
+    audioFetches.push(url);
+    if (url.includes('/raw-audio/seg/0.gbra') || url.includes('/raw-audio/at.gbra')) {
+      audioSeg0Count += 1;
+      const idx = url.includes('from_ms=5000') ? 5 : 0;
+      return new Response(new Uint8Array([0x47, 0x42, 0x52, 0x41, idx]), {
+        status: 200,
+        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '2', 'X-Goby-Seg-End-MS': '10000' },
+      });
+    }
+    // Audio seg 1 stays pending so audio track is still pumping when video reaches EOS!
+    audioSeg1Started();
+    return await new Promise<Response>((res, rej) => {
+      init?.signal?.addEventListener('abort', () => rej(new DOMException('Aborted', 'AbortError')));
+      releaseAudioSeg1 = () =>
+        res(
+          new Response(new Uint8Array([0x47, 0x42, 0x52, 0x41, 1]), {
+            status: 200,
+            headers: { 'X-Goby-Seg-Index': '1', 'X-Goby-Seg-Count': '2', 'X-Goby-Seg-End-MS': '20000' },
+          }),
+        );
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new SimpleMockVideo();
+    video.currentTime = 0;
+    video.paused = false;
+    video.readyState = 4;
+
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 20_000,
+      grid_duration_ms: 10_000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/video/init.mp4',
+        segment_url_template: '/media/v1/video/seg/{index}.m4s',
+      },
+      audio: {
+        codec: 'ac-3',
+        init_url: '',
+        segment_url_template: '/media/v1/raw-audio/seg/{index}.gbra',
+        seek_url_template: '/media/v1/raw-audio/at.gbra?from_ms={ms}',
+        wasm_raw: true,
+        channels: 6,
+      },
+    };
+
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        rapidSeekDebounceMs: 0,
+        wasmAudioDecoder: {
+          directPcmSupported: true,
+          async transcode() {
+            throw new Error('unused');
+          },
+          async decodePcm(gbra) {
+            const tag = gbra[4]!;
+            const ptsMs = tag === 5 ? 5000 : tag === 1 ? 10_042 : 42;
+            const frames = 48_000 * 4; // 4s per segment
+            return {
+              channels: Array.from({ length: 6 }, () => new Float32Array(frames)),
+              frames,
+              sampleRate: 48_000,
+              firstPtsMs: ptsMs,
+            };
+          },
+          reset() {},
+          destroy() {},
+        },
+        pcmAudioEngineFactory: () =>
+          new PcmAudioEngine({
+            createAudioContext: () => ({
+              sampleRate: 48_000,
+              state: 'running',
+              destination: { maxChannelCount: 6 },
+              audioWorklet: { async addModule() {} },
+              createGain: () => ({ gain: { value: 1 }, connect() {}, disconnect() {} }),
+              async resume() {},
+              async close() {},
+            }),
+            createWorkletNode: () => ({
+              port: { postMessage() {} },
+              connect() {},
+              disconnect() {},
+            }),
+            resolveWorkletModuleUrl: async () => '/assets/audioWorkletProcessor.js',
+          }),
+      },
+      { kind: 'standard', ctor: TrackingMS as unknown as typeof MediaSource } as DetectedMseEngine,
+    );
+
+    try {
+      player.attach();
+      assert.ok(msHolder.current);
+      msHolder.current.dispatchEvent(new Event('sourceopen'));
+
+      await audioSeg1StartedP;
+      await waitFor(() => endOfStreamCalls === 1);
+
+      // 1. P0: Video reached EOS while Direct-PCM audio seg 1 was still in-flight -> endOfStream() fired immediately!
+      assert.equal(endOfStreamCalls, 1);
+      // 2. P1: Non-zero 42ms start PTS was jumped when Direct-PCM audio seg 0 appended!
+      assert.ok(video.currentTime > 0.04 && video.currentTime < 0.1, `expected gap jump from 0 to ~0.052, got ${video.currentTime}`);
+      assert.equal(videoFetches.length, 1);
+
+      // 3. OPT-1: Short seek to 5.0s where video is buffered [0.042, 20.0] and Direct-PCM audio [0.042, 4.042] misses:
+      //    ONLY audio re-fetches, video MUST NOT re-fetch!
+      const audioFetchesBeforeSeek = audioSeg0Count;
+      video.currentTime = 5.0;
+      video.dispatch('seeking');
+      await waitFor(() => audioSeg0Count > audioFetchesBeforeSeek);
+      assert.equal(videoFetches.length, 1, 'video MUST NOT re-fetch on Direct-PCM-only short seek');
+      assert.ok(
+        audioFetches.some((u) => u.includes('from_ms=5000')),
+        `expected audio seek fetch at 5000ms, got ${JSON.stringify(audioFetches)}`,
+      );
+    } finally {
+      releaseAudioSeg1?.();
+      player.destroy();
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateUrl;
+    URL.revokeObjectURL = origRevokeUrl;
+  }
+});
+
 
 

@@ -59,7 +59,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 
 	required := []string{
 		"goby_schema_migrations",
-		"users", "user_library_grants", "auth_sessions",
+		"users", "user_library_grants", "auth_sessions", "deleted_user_tombstones",
 		"libraries",
 		"catalog_items", "catalog_orderings", "catalog_container_counts", "catalog_item_external_ids",
 		"media_versions", "media_assets", "playable_segments",
@@ -80,6 +80,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"auth_gen            BIGINT NOT NULL DEFAULT 1",
 		"CREATE INDEX IF NOT EXISTS users_auth_nondefault_idx",
 		"CREATE INDEX IF NOT EXISTS auth_sessions_expires_idx",
+		"CREATE INDEX IF NOT EXISTS deleted_user_tombstones_expires_idx",
+		"WHERE active_playback_id > 0 AND last_played_at IS NOT NULL;",
 		"CREATE INDEX IF NOT EXISTS libraries_active_idx",
 		"CREATE UNIQUE INDEX IF NOT EXISTS catalog_items_lib_canonical_active_uidx",
 		"CREATE INDEX IF NOT EXISTS catalog_items_library_active_idx",
@@ -158,13 +160,18 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		t.Errorf("baseline schema contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 
-	var videoRangesSQL, v12SQL string
+	var videoRangesSQL, v12SQL, v13SQL string
 	for _, m := range migrations {
 		switch m.Name {
 		case "0004_catalog_video_ranges.sql":
 			videoRangesSQL = m.SQL
 		case "0005_v12_perf_indexes_and_ingest.sql":
 			v12SQL = m.SQL
+		case "0006_v13_perf_and_revocation_tombstones.sql":
+			if m.Version != 6 {
+				t.Errorf("0006 migration version = %d, want 6", m.Version)
+			}
+			v13SQL = m.SQL
 		}
 	}
 	if videoRangesSQL == "" {
@@ -201,6 +208,28 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	if nonIdempotentIdx.MatchString(v12SQL) {
 		t.Errorf("0005_v12_perf_indexes_and_ingest.sql contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+
+	if v13SQL == "" {
+		t.Fatal("missing embedded migration 0006_v13_perf_and_revocation_tombstones.sql")
+	}
+	for _, clause := range []string{
+		"DROP INDEX IF EXISTS user_item_state_last_played_idx;",
+		"CREATE INDEX IF NOT EXISTS user_item_state_last_played_idx",
+		"ON user_item_state (user_id, last_played_at DESC NULLS LAST)",
+		"WHERE active_playback_id > 0 AND last_played_at IS NOT NULL;",
+		"CREATE TABLE IF NOT EXISTS deleted_user_tombstones",
+		"user_id    BIGINT      PRIMARY KEY",
+		"expires_at TIMESTAMPTZ NOT NULL",
+		"CREATE INDEX IF NOT EXISTS deleted_user_tombstones_expires_idx",
+		"ON deleted_user_tombstones (expires_at);",
+	} {
+		if !strings.Contains(v13SQL, clause) {
+			t.Errorf("0006_v13_perf_and_revocation_tombstones.sql missing required clause %q", clause)
+		}
+	}
+	if nonIdempotentIdx.MatchString(v13SQL) {
+		t.Errorf("0006_v13_perf_and_revocation_tombstones.sql contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 
@@ -376,5 +405,12 @@ func TestAssetJSONBCodecsAndMerge(t *testing.T) {
 	}
 	if decMarkers[4].Kind != "credits" || decMarkers[4].Source != "container" {
 		t.Fatalf("marker[4] = %+v, want promoted container credits", decMarkers[4])
+	}
+
+	// Empty-chapter reprobe must strip ALL container markers (chapters + promoted intro/credits)
+	// while preserving manual and auto_detect markers.
+	stripped := MergeContainerMarkers(decMarkers, nil)
+	if len(stripped) != 2 || stripped[0].Source != "manual" || stripped[1].Source != "auto_detect" {
+		t.Fatalf("MergeContainerMarkers(decMarkers, nil) = %+v, want only manual + auto_detect", stripped)
 	}
 }

@@ -471,39 +471,42 @@ func (b *POSIXBackend) ReadDir(ctx context.Context, relDir string) ([]FileEntry,
 		b.releaseRoot(h, retErr)
 	}()
 
-	dirInfo, rawEntries, _, openErr := openAndReadDir(h.root, cleanDir, false)
+	var entries []FileEntry
+	dirInfo, _, openErr := openAndReadDirChunked(h.root, cleanDir, false, func(_ fs.FileInfo, rawChunk []fs.DirEntry) error {
+		for _, d := range rawChunk {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			mode := d.Type()
+			if mode.IsDir() {
+				continue
+			}
+			childPath := joinWalkChild(cleanDir, d.Name())
+			if mode.IsRegular() || mode&fs.ModeSymlink != 0 || mode == 0 {
+				info, err := h.root.Stat(childPath)
+				if err != nil {
+					if isSkippableWalkError(err) {
+						continue
+					}
+					retErr = err
+					return mapPOSIXError(err)
+				}
+				if !info.Mode().IsRegular() {
+					continue
+				}
+				entries = append(entries, fileEntryFromInfo(childPath, info))
+			}
+		}
+		return nil
+	})
 	if openErr != nil {
-		retErr = openErr
+		if retErr == nil {
+			retErr = openErr
+		}
 		return nil, mapPOSIXError(openErr)
 	}
 	if !dirInfo.IsDir() {
 		return nil, fmt.Errorf("%w: %q is not a directory", ErrInvalidPath, cleanDir)
-	}
-
-	entries := make([]FileEntry, 0, len(rawEntries))
-	for _, d := range rawEntries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		mode := d.Type()
-		if mode.IsDir() {
-			continue
-		}
-		childPath := joinWalkChild(cleanDir, d.Name())
-		if mode.IsRegular() || mode&fs.ModeSymlink != 0 || mode == 0 {
-			info, err := h.root.Stat(childPath)
-			if err != nil {
-				if isSkippableWalkError(err) {
-					continue
-				}
-				retErr = err
-				return nil, mapPOSIXError(err)
-			}
-			if !info.Mode().IsRegular() {
-				continue
-			}
-			entries = append(entries, fileEntryFromInfo(childPath, info))
-		}
 	}
 	slices.SortFunc(entries, func(a, b FileEntry) int {
 		return strings.Compare(a.RelPath, b.RelPath)
@@ -828,7 +831,7 @@ func (b *POSIXBackend) WalkDirs(
 				mu.Unlock()
 
 				entries, subdirs, readErr := b.readDirUnordered(walkCtx, h.root, task.relPath, task.ancestors, opts.NameFilter)
-				if readErr == nil && len(entries) > 0 {
+				if readErr == nil && (len(entries) > 0 || len(subdirs) > 0) {
 					select {
 					case outCh <- dirWalkBatch{dir: task.relPath, entries: entries}:
 					case <-walkCtx.Done():
@@ -919,6 +922,56 @@ func (b *POSIXBackend) resolveWalkPrefix(root *os.Root, cleanPrefix string, useH
 		return &entry, false, nil
 	}
 	return nil, false, nil
+}
+
+const readDirChunkSize = 2048
+
+func openAndReadDirChunked(
+	root *os.Root,
+	dirRel string,
+	skipWalkErrs bool,
+	onChunk func(dirInfo fs.FileInfo, chunk []fs.DirEntry) error,
+) (fs.FileInfo, bool, error) {
+	openPath := "."
+	if dirRel != "" {
+		openPath = dirRel
+	}
+	dirFile, err := root.Open(openPath)
+	if err != nil {
+		if skipWalkErrs && dirRel != "" && isSkippableWalkError(err) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	defer func() { _ = dirFile.Close() }()
+
+	dirInfo, statErr := dirFile.Stat()
+	if statErr != nil {
+		if skipWalkErrs && dirRel != "" && isSkippableWalkError(statErr) {
+			return nil, true, nil
+		}
+		return nil, false, statErr
+	}
+	if !dirInfo.IsDir() {
+		return dirInfo, false, nil
+	}
+	for {
+		rawChunk, readErr := dirFile.ReadDir(readDirChunkSize)
+		if len(rawChunk) > 0 {
+			if cbErr := onChunk(dirInfo, rawChunk); cbErr != nil {
+				return dirInfo, false, cbErr
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return dirInfo, false, nil
+			}
+			if skipWalkErrs && dirRel != "" && isSkippableWalkError(readErr) {
+				return nil, true, nil
+			}
+			return dirInfo, false, readErr
+		}
+	}
 }
 
 func openAndReadDir(root *os.Root, dirRel string, skipWalkErrs bool) (fs.FileInfo, []fs.DirEntry, bool, error) {
@@ -1062,29 +1115,30 @@ func (b *POSIXBackend) readDirUnordered(
 		return nil, nil, err
 	}
 
-	dirInfo, rawEntries, skipped, err := openAndReadDir(root, dirRel, true)
+	var (
+		nextAncestors []fs.FileInfo
+		files         []FileEntry
+		subdirs       []dirWalkTask
+	)
+	_, skipped, err := openAndReadDirChunked(root, dirRel, true, func(dirInfo fs.FileInfo, rawChunk []fs.DirEntry) error {
+		if nextAncestors == nil {
+			nextAncestors = appendAncestor(ancestors, dirInfo)
+		}
+		return b.scanConfinedDirEntries(
+			ctx, root, dirRel, rawChunk, nextAncestors, "", nameFilter, true,
+			func(childPath, _ string, _ bool, _ fs.FileInfo) {
+				subdirs = append(subdirs, dirWalkTask{relPath: childPath, ancestors: nextAncestors})
+			},
+			func(childPath, _ string, info fs.FileInfo) {
+				files = append(files, fileEntryFromInfo(childPath, info))
+			},
+		)
+	})
 	if err != nil {
 		return nil, nil, mapPOSIXError(err)
 	}
 	if skipped {
 		return nil, nil, nil
-	}
-
-	nextAncestors := appendAncestor(ancestors, dirInfo)
-	var (
-		files   []FileEntry
-		subdirs []dirWalkTask
-	)
-	if err := b.scanConfinedDirEntries(
-		ctx, root, dirRel, rawEntries, nextAncestors, "", nameFilter, true,
-		func(childPath, _ string, _ bool, _ fs.FileInfo) {
-			subdirs = append(subdirs, dirWalkTask{relPath: childPath, ancestors: nextAncestors})
-		},
-		func(childPath, _ string, info fs.FileInfo) {
-			files = append(files, fileEntryFromInfo(childPath, info))
-		},
-	); err != nil {
-		return nil, nil, err
 	}
 	return files, subdirs, nil
 }

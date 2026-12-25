@@ -47,7 +47,14 @@ const (
 	cacheControlPlaylist  = "private, max-age=60"
 	cacheControlSubtitle  = "private, max-age=86400"
 	cacheControlNoStore   = "no-store"
+
+	blobSandboxCSP = "default-src 'none'; sandbox"
 )
+
+func setBlobSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", blobSandboxCSP)
+}
 
 type requestClaimsContextKey struct{}
 
@@ -270,8 +277,10 @@ type Service struct {
 	revocations         RevocationChecker
 	assets              AssetResolver
 	segments            segcache.Store
+	ownedSegments       *segcache.RingStore
 	remuxAdmissionLimit int64
 	imageL2             segcache.Store
+	ownedImageL2        *segcache.RingStore
 	customBlobs         blob.Store
 	imageBlobs          blob.Store
 	derivedBlobs        blob.Store
@@ -301,24 +310,31 @@ func NewService(cfg Config) (*Service, error) {
 		return nil, errors.New("mediaplane: ticket signer is required")
 	}
 	segStore := cfg.Segments
+	var ownedSegments *segcache.RingStore
 	if segStore == nil {
 		var err error
-		segStore, err = segcache.NewRingStore(256<<20, "")
+		ownedSegments, err = segcache.NewRingStore(256<<20, "")
 		if err != nil {
 			return nil, err
 		}
+		segStore = ownedSegments
 	}
 	imageL2 := cfg.ImageL2Cache
+	var ownedImageL2 *segcache.RingStore
 	if imageL2 == nil {
 		imgMaxBytes := cfg.ImageL2MaxBytes
 		if imgMaxBytes <= 0 {
 			imgMaxBytes = defaultImageL2CacheBytes
 		}
 		var err error
-		imageL2, err = segcache.NewRingStore(imgMaxBytes, "")
+		ownedImageL2, err = segcache.NewRingStore(imgMaxBytes, "")
 		if err != nil {
+			if ownedSegments != nil {
+				_ = ownedSegments.Close()
+			}
 			return nil, err
 		}
+		imageL2 = ownedImageL2
 	}
 	gridMS := cfg.GridDurationMS
 	if gridMS <= 0 {
@@ -348,7 +364,9 @@ func NewService(cfg Config) (*Service, error) {
 		revocations:         cfg.Revocations,
 		assets:              cfg.Assets,
 		segments:            segStore,
+		ownedSegments:       ownedSegments,
 		imageL2:             imageL2,
+		ownedImageL2:        ownedImageL2,
 		customBlobs:         cfg.CustomBlobs,
 		imageBlobs:          blob.NewReadFallbackStore(cfg.ImportedArtwork, cfg.CustomBlobs),
 		derivedBlobs:        cfg.DerivedBlobs,
@@ -438,10 +456,18 @@ func (s *Service) Close() error {
 	s.blockCacheClosed = true
 	bc := s.blockCache
 	s.blockCacheMu.Unlock()
-	if bc == nil {
-		return rpErr
+
+	var bcErr, imgErr, segErr error
+	if bc != nil {
+		bcErr = bc.Close()
 	}
-	return errors.Join(rpErr, bc.Close())
+	if s.ownedImageL2 != nil {
+		imgErr = s.ownedImageL2.Close()
+	}
+	if s.ownedSegments != nil {
+		segErr = s.ownedSegments.Close()
+	}
+	return errors.Join(rpErr, bcErr, imgErr, segErr)
 }
 
 // LookupTranscodeSpec statelessly reconstructs the structured TranscodeSpec
@@ -640,12 +666,14 @@ func detectBlobContentType(prefix []byte) string {
 	if len(prefix) == 0 {
 		return "application/octet-stream"
 	}
-	trimmed := strings.TrimSpace(string(prefix))
+	trimmed := strings.TrimSpace(strings.TrimPrefix(string(prefix), "\xef\xbb\xbf"))
 	switch {
 	case strings.HasPrefix(trimmed, "WEBVTT"):
 		return "text/vtt; charset=utf-8"
 	case strings.HasPrefix(trimmed, "[Script Info]"):
 		return "text/x-ssa; charset=utf-8"
+	case strings.HasPrefix(strings.ToLower(trimmed), "<svg"):
+		return "application/octet-stream"
 	}
 	if len(prefix) >= 8 && string(prefix[:8]) == "\x89BIF\r\n\x1a\n" {
 		return ContentTypeBIF
@@ -662,7 +690,17 @@ func detectBlobContentType(prefix []byte) string {
 			return "font/woff2"
 		}
 	}
-	return http.DetectContentType(prefix)
+	if len(prefix) >= 12 && string(prefix[4:8]) == "ftyp" {
+		if brand := string(prefix[8:12]); brand == "avif" || brand == "avis" {
+			return "image/avif"
+		}
+	}
+	switch detected := http.DetectContentType(prefix); detected {
+	case "image/jpeg", "image/png", "image/webp", "image/gif", "image/avif", "text/plain; charset=utf-8":
+		return detected
+	default:
+		return "application/octet-stream"
+	}
 }
 
 func ifNoneMatchMatches(headerVal, etag string) bool {

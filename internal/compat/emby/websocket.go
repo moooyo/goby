@@ -11,6 +11,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/ticket"
 )
 
 const (
@@ -189,6 +190,9 @@ func (a *Adapter) NotifyRevocation(entry identity.RevocationEntry) {
 		uid := entry.AuthState.UserID
 		a.accessCache.Delete(uid)
 		a.wsHub.revokeUser(uid)
+	case len(entry.RevokedSessionIDs) > 0 && entry.TargetID > 0:
+		a.accessCache.Delete(entry.TargetID)
+		a.wsHub.revokeUser(entry.TargetID)
 	case entry.Scope == identity.RevocationPolicy && entry.TargetID > 0:
 		a.accessCache.Delete(entry.TargetID)
 		a.wsHub.revokeUser(entry.TargetID)
@@ -242,6 +246,21 @@ func (a *Adapter) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer a.wsHub.finish(client)
+	}
+
+	// Re-check lock-free revocation state AFTER registering with wsHub so any
+	// revocation racing between auth middleware and register() cannot slip past
+	// NotifyRevocation.
+	if a.identity != nil && a.identity.RevocationCache() != nil {
+		if err := a.identity.RevocationCache().CheckTicket(ticket.Claims{
+			UserID:        principal.User.ID,
+			SessionID:     principal.SessionID,
+			AuthGen:       principal.User.AuthGen,
+			PolicyVersion: principal.User.PolicyVersion,
+		}, a.now().UTC()); err != nil {
+			writeEmbyError(w, http.StatusUnauthorized, "session revoked")
+			return
+		}
 	}
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{

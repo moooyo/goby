@@ -21,7 +21,7 @@ import (
 // idempotent schema migrations under a PostgreSQL transaction advisory lock
 // (zero leader role split), wires production substrates, and returns a Node.
 func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
-	cfg = cfg.withDefaults()
+	cfg = cfg.WithDefaults()
 	if err := cfg.ValidateForPG(); err != nil {
 		return nil, err
 	}
@@ -36,7 +36,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		}
 	}()
 
-	pools, err := pg.Open(ctx, cfg.pgConfig())
+	pools, err := pg.Open(ctx, cfg.PGConfig())
 	if err != nil {
 		return nil, fmt.Errorf("goby: open postgres pools: %w", err)
 	}
@@ -46,7 +46,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby: migrate postgres schema: %w", err)
 	}
 
-	storageReg := storage.NewBackendRegistry(cfg.storageRegistryConfig())
+	storageReg := storage.NewBackendRegistry(cfg.StorageRegistryConfig())
 	preLC.AddCloser("storage_registry", func(context.Context) error { storageReg.Close(); return nil })
 
 	deps := Dependencies{
@@ -68,7 +68,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		node.ticketSigner.SetRequireAuthGen(true)
 	}
 	ok = true
-	if err := adminapi.ApplyEnvBootstrap(ctx, cfg.envBootstrapConfig(node, deps.LibraryAdmin)); err != nil {
+	if err := adminapi.ApplyEnvBootstrap(ctx, cfg.EnvBootstrapConfig(node.identity, node.jobsRunner, deps.LibraryAdmin, node.logger)); err != nil {
 		_ = node.Close(context.Background())
 		return nil, err
 	}

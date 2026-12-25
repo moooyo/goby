@@ -1,46 +1,77 @@
-# Engineering handoff — 2026-12-15
+# Engineering handoff — Single-instance architecture (v12/v13)
 
-## Delivered
+## Current runtime topology
 
-The implementation is on `main` at `e62d2b43`. It separates server roles, constrains foreground and background work, shares remote reads and eligible completed encode windows, scans by ordered partitions, reconciles account changes behind an MVCC watermark, pages the admin directory, and adds differential CAS archives and disk-backed GC marks. The [architecture](architecture/README.md) describes current behavior without requiring the archived RFCs. This documentation pass changes no runtime defaults or schema.
+Goby is a single-instance Linux media server (`goby`, `CGO_ENABLED=0`) paired with PostgreSQL 17 and two locally managed, loopback-only Rust worker binaries (`goby-video-worker` for GPU/SW video CMAF + `libplacebo`/`libass`, and `goby-cpu-worker` for pure-Rust Tier-1 MKV/MP4 indexing & CMAF/GBRA remuxing, concurrent audio transcoding, BIF/image/subtitle jobs, and HarfBuzz/WOFF2 font subsetting). Full-text/CJK/prefix catalog search runs in-process in pure Go (`internal/platform/search`) with zero external search daemon. Release OCI builds (`-tags embed_ui`) embed both Web Player (`/`) and Web Admin (`/admin/`) SPAs inside `internal/webui`.
 
-## Evidence and limits
+See [architecture](architecture/README.md) for current contracts, [v12 benchmarks](benchmarks/v12-architecture-review-hardening-and-optimization.md) and [capacity evidence](benchmarks/execution-boundaries.md) for measured baselines, the [CI workflow](../.github/workflows/ci.yml) for automated release gates, and the [OCI deployment guide](../deploy/oci/README.md) for container operations and backup/restore.
 
-The implementation pass completed architecture checks, `go vet`, race tests in 47 local packages and 11 Linux packages, Linux server and worker builds, 35 PG17/helper integration cases, a separate real software worker reuse case, 68 Admin unit tests, the Admin build and three Chrome scenarios. The [measurement record](benchmarks/execution-boundaries.md) contains the comparison arms and limitations. No test cluster or fixture is left running. These are prior implementation results, not a claim that all qualification was repeated for a docs change.
+## Baseline verification commands
 
-For this documentation-only closeout, `./scripts/verify-arch.sh` (architecture lint and Go vet) and `CGO_ENABLED=0` builds of both Go entry points passed on Linux. The eleven historical records were compared byte-for-byte with their originals. The temporary verification checkout was removed. The full performance suite was not rerun.
+Run all verification on Linux (`test-env` or CI) using shared Go build/module caches and disposable local scratch directories. Never read, stat, mount, or benchmark against any NAS path, and never run GPU transcode load tests on the virtualization host.
 
-The 100,000-playback state test used 32 drivers. The 1,024-reader test used 150 seconds of TCP reads against a sparse local file and controlled removal of one delivery node. Neither establishes production streaming capacity or real multi-host failover. At 4,096 independent readers, doubling 64 KiB requests from 2 to 4 Hz produced missed deadlines. The same nominal throughput with larger ranges varied across runs. Do not advertise a stable 1 GiB/s tier.
-
-## Next session
-
-Begin with the overloaded software case, not a new architecture revision. Compare against `e62d2b43` on the same CPU set. Look at queue delay versus actual encode time in [slot arbitration](../internal/core/compute/slot_pool.go) and [stream execution](../internal/core/compute/stream_runner.go) (note: this historical 2026-12-15 multi-role handoff has been superseded by the single-instance v6–v12 convergence documented in [architecture](architecture/README.md)). The final three-pair medians regressed for sequential and jumping users. Preserve demand sharing, cancellation isolation and zero unconsumed segments.
-
-From the repository root on the Linux test host, start with these checks. Use shared Go caches and a fresh local scratch area, never network-mounted media.
+### 1. Architecture guardrails, static checks, and build
 
 ```bash
-GOPROXY=off ./scripts/verify-arch.sh
-GOPROXY=off go test -mod=readonly -race -count=1 ./internal/core/compute ./internal/mediaplane ./internal/core/ingest
-GOPROXY=off go test -mod=readonly -run '^$' -bench '^BenchmarkBlockCacheLargeOffsetContinuousSeek$' -benchmem ./internal/mediaplane
+./scripts/verify-arch.sh
+CGO_ENABLED=0 go build -mod=readonly -o /dev/null ./cmd/goby
 ```
 
-For the real software test, rebuild the release helpers and set `GOBY_GPU_HELPER_BIN` and `GOBY_CPU_HELPER_BIN` to their local executables. Put their directory on PATH. Set `GOBY_COST_MP4` to a synthetic 160-second H.264/AAC clip at 24 fps with a two-second GOP. Set `GOBY_COST_BACKGROUND` to the local fixture directory containing the short `sample.mp4` and subtitle-bearing `caption.mkv`. Compare alternating baseline and candidate runs. Require the `COST` and `BACKGROUND` lines and no test skips.
+`verify-arch.sh` runs `internal/archlint` and `internal/kernel/helperwire` tests, `go vet` across `./cmd/...`, `./internal/...`, and `-tags e2e ./tests/e2e` (plus `-tags embed_ui ./internal/webui` when built UI assets exist), compiles `-tags e2e ./tests/e2e`, and compile-checks all standalone `scripts/*.go` tools.
+
+### 2. Go unit, PostgreSQL 17 repository, and race suite
 
 ```bash
-GOMAXPROCS=4 GOBY_COST_SATURATED=1 GOPROXY=off go test -mod=readonly -v -count=1 -timeout=4m -run '^TestSoftwareJumpOutputCost$/^time_addressed_true_resume_false$' ./cmd/goby
+# Pure unit + race suite (no PG17 required)
+go test -mod=readonly -race ./...
+
+# Full unit + PG17 repository + race suite against an isolated disposable PostgreSQL 17 database
+GOBY_PG17_TEST_URL="postgres://goby:pass@127.0.0.1:5432/goby_test?sslmode=disable" \
+  go test -mod=readonly -race -count=1 ./internal/... ./cmd/goby/...
 ```
 
-Then isolate the remaining issues:
+Opt-in scale/cost tests (`GOBY_RUN_GRID_COST`, `GOBY_RUN_MIXED_DELIVERY`, `GOBY_RUN_DIRECT_SCALING`, `GOBY_RUN_STATE_COST`, `GOBY_RUN_SCALE_BENCH`, `GOBY_RUN_CACHE_SOAK`) remain env-gated and skip during normal `-race` runs.
 
-1. Repeat the [paced HTTP experiment](benchmarks/execution-boundaries.md#4096-http-readers) with identical app memory, file-cache conditions, driver limits and equal per-reader throughput. Count late responses even if every byte matches.
-2. Profile directory-tree reconciliation in [internal/core/ingest](../internal/core/ingest) (replacing the retired partitioned scanner). Measure trusted delta input separately. Check peak live memory on a very large flat directory and unfinished administrative pagination before claiming all collections are bounded.
-3. Provision storage and a supervised test window before the 10-million-item, 100-million-history and 24–72 hour trials. Exercise real multi-host disconnection separately. Browser/device, hardware-specific decode and encode, third-party client parity and populated pre-release schema conversion need independent evidence. Do not run GPU load on the virtualization host.
-
-**Destructive test boundary:** only after provisioning an isolated disposable PostgreSQL 17 cluster and setting `GOBY_PG17_TEST_URL` exclusively for that cluster, use the following commands one at a time. They reset or truncate data. Provide a real local `GOBY_SEARCH_BIN` for the role tests. The longer setting is opt-in; choose the duration and test timeout together. Stop the cluster and remove only the test's scratch data, images and fixtures on exit.
+### 3. Rust media workers (`goby-video-worker` & `goby-cpu-worker`)
 
 ```bash
-GOPROXY=off go test -mod=readonly -count=1 -run '^$' -bench '^BenchmarkPG17IngestLargeScale$' -benchtime=1x -benchmem ./internal/core/ingest
-GOBY_ROLE_SOAK=150s GOBY_ROLE_VIEWERS=1024 GOPROXY=off go test -mod=readonly -count=1 -v -timeout=6m -run '^TestPG17RoleSoak$' ./cmd/goby
+cd cmd/goby-media-worker
+GOBY_REQUIRE_ALL_NATIVE_DEPS=1 cargo test --workspace --locked
+GOBY_REQUIRE_ALL_NATIVE_DEPS=1 cargo build --release --locked --bins
 ```
 
-Use the [CI workflow](../.github/workflows/ci.yml) for release gates, and the [offline deployment runbook](../deploy/oci/README.md) for upgrade and recovery prerequisites. No production deployment or data conversion is part of this handoff.
+Verify with `ldd` that `goby-video-worker` links `libass` and `libva` and `goby-cpu-worker` links `libharfbuzz-subset` and `libwoff2enc` with zero missing shared libraries.
+
+### 4. End-to-end PG17 + FFmpeg + Rust worker suite
+
+Against a disposable PostgreSQL 17 container with compiled Rust workers and `ffmpeg` on `PATH`:
+
+```bash
+GOBY_PG17_TEST_URL="postgres://goby:pass@127.0.0.1:5432/goby_test?sslmode=disable" \
+GOBY_MEDIA_WORKER_BIN="$PWD/cmd/goby-media-worker/target/release/goby-video-worker" \
+GOBY_CPU_WORKER_BIN="$PWD/cmd/goby-media-worker/target/release/goby-cpu-worker" \
+  go test -mod=readonly -tags e2e -count=1 -timeout 15m ./tests/e2e
+```
+
+### 5. Web frontends (`web/shared`, `web/player`, `web/admin`)
+
+```bash
+cd web
+npm ci --no-audit --no-fund
+npm run typecheck
+npm run test:unit
+npm run build
+```
+
+## Disposable operational & scale drills
+
+Each script provisions isolated local containers and synthetic fixtures and removes temporary containers, networks, volumes, and scratch files on exit:
+
+- **50k-item catalog scale benchmark:** [`scripts/run-catalog-scale-bench.sh`](../scripts/run-catalog-scale-bench.sh) (restarts the benchmark node after SQL seeding so startup in-process search `FullRebuild` indexes all seeded rows before W1–W5 workloads run).
+- **Backup/restore & cache-reset rehearsal:** [`scripts/run-recovery-rehearsal.sh`](../scripts/run-recovery-rehearsal.sh).
+- **Playwright real-browser playback & timeline continuity E2E:** [`scripts/run-browser-playback-e2e.sh`](../scripts/run-browser-playback-e2e.sh) (probes `goby-video-worker --probe-hw --backend software` to select a supported Tier-3 software video codec automatically).
+
+## Open qualification & licensing scope
+
+- Software worker verification does not certify hardware GPU drivers (`vaapi`, `qsv`, `nvenc`, `vulkan`). Validate GPU overlays on dedicated target hardware outside the virtualization host.
+- External redistribution remains unapproved until Goby's project license is selected and the open exact-version notice items listed in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) (including LGPL FFmpeg 7.1.1 WASM and `jassub` / `rvfc-polyfill`) are closed.

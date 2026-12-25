@@ -24,6 +24,7 @@ import {
   buildSegmentUrl,
   computeInitialPullPosition,
   findContiguousBufferedRange,
+  isTimeBuffered,
   isTimeBufferedAcross,
   SeekCoordinator,
 } from './seekCoordinator.ts';
@@ -34,7 +35,7 @@ import {
   type SegmentPumpSample,
 } from './segmentPump.ts';
 import { pumpWasmAudioTrack } from './wasmAudioSegmentPump.ts';
-import { PcmAudioEngine } from './pcmAudioEngine.ts';
+import { PCM_BUFFER_AHEAD_SEC, PcmAudioEngine } from './pcmAudioEngine.ts';
 import {
   BufferBudget,
   SourceBufferQueue,
@@ -223,6 +224,19 @@ export class NativeMediaFramePlayer {
         let evicted = false;
         for (const other of this.tracks) {
           if (other.queue && other.queue !== exclude && other.queue.evictBehind(nowSec, behindWindow)) {
+            evicted = true;
+          }
+        }
+        return evicted;
+      },
+      evictSiblingTracksForward: (exclude, nowSec, keepAheadSec) => {
+        let evicted = false;
+        for (const other of this.tracks) {
+          if (
+            other.queue &&
+            other.queue !== exclude &&
+            other.queue.evictForwardAndRewind(nowSec, keepAheadSec)
+          ) {
             evicted = true;
           }
         }
@@ -475,6 +489,7 @@ export class NativeMediaFramePlayer {
             type: 'SEEK_TIMER_FIRED',
             intentId,
             buffered: this.isTargetBuffered(pendingSec),
+            videoBuffered: this.isVideoTargetBuffered(pendingSec),
             nowMs: performance.now(),
           });
         }, effect.delayMs);
@@ -525,7 +540,7 @@ export class NativeMediaFramePlayer {
       }
 
       case 'FINALIZE_END_OF_STREAM': {
-        if (this.fsm.phase !== 'ended') return;
+        if (!this.fsm.endOfStreamSignaled) return;
         if (!this.mediaSource || this.mediaSource.readyState !== 'open') return;
         try {
           this.mediaSource.endOfStream();
@@ -673,6 +688,12 @@ export class NativeMediaFramePlayer {
       this.tracks.map((tp) => this.getTrackBuffered(tp)),
       targetSec,
     );
+  }
+
+  private isVideoTargetBuffered(targetSec: number): boolean {
+    const videoTp = this.tracks.find((tp) => tp.kind === 'video');
+    if (!videoTp) return false;
+    return isTimeBuffered(this.getTrackBuffered(videoTp), targetSec);
   }
 
   private resolveTrackDtoForEffect(
@@ -1097,7 +1118,7 @@ export class NativeMediaFramePlayer {
     // nudges cleanly on first updateend even while paused.
     this.seekCoordinator.markStallPendingGapCheck(true);
 
-    this.dispatch({ type: 'SOURCE_OPEN' });
+    this.dispatch({ type: 'SOURCE_OPEN', audioMseBacked: !pcmEngine });
   }
 
   private createTrackPipeline(kind: TrackKind, track: NativeStreamTrackDTO): TrackPipeline {
@@ -1164,6 +1185,7 @@ export class NativeMediaFramePlayer {
       targetSec,
       nowMs: performance.now(),
       buffered: this.isTargetBuffered(targetSec),
+      videoBuffered: this.isVideoTargetBuffered(targetSec),
       debounceMs: this.rapidSeekDebounceMs,
     });
   };
@@ -1358,6 +1380,16 @@ export class NativeMediaFramePlayer {
         pcmEngine
           ? pcmEngine.waitForBudget(() => !isActive(), sig)
           : tp.queue!.waitForBudget(() => !isActive(), sig),
+      hasLookaheadBudget: tp.track.wasm_raw
+        ? () => {
+            const gridSec = (this.manifest.grid_duration_ms || 4000) / 1000;
+            if (pcmEngine) {
+              return pcmEngine.getBufferedAheadSec() + gridSec < PCM_BUFFER_AHEAD_SEC;
+            }
+            if (!this.mmsStreamingAllowed || !tp.queue) return false;
+            return tp.queue.getBufferedAheadSec() + gridSec < this.budget.bufferAheadSec;
+          }
+        : undefined,
       waitForQueueHeadroom: pcmEngine
         ? undefined
         : (sig: AbortSignal) => tp.queue!.waitForQueueHeadroom(() => !isActive(), sig),
@@ -1453,6 +1485,9 @@ export class NativeMediaFramePlayer {
           appendPcmSegment: (seg) => {
             if (!isActive()) return;
             pcmEngine.appendPcmSegment(seg);
+            if (this.seekCoordinator.isStallPendingGapCheck()) {
+              this.tryJumpBufferGap();
+            }
           },
         },
       });

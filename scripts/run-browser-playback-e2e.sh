@@ -13,7 +13,7 @@ GOBY_E2E_LIBRARY="${GOBY_E2E_LIBRARY:-Movies}"
 GOBY_E2E_ITEM="${GOBY_E2E_ITEM:-Cosmos Demo}"
 GOBY_PG_IMAGE="${GOBY_PG_IMAGE:-postgres:17-bookworm}"
 
-WORK_DIR="/tmp/goby-browser-e2e-$$"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/goby-browser-e2e-XXXXXX")"
 MEDIA_DIR="${WORK_DIR}/media"
 BLOB_DIR="${WORK_DIR}/blobs"
 SEGCACHE_DIR="${WORK_DIR}/segcache"
@@ -21,7 +21,7 @@ GOBY_BIN="${WORK_DIR}/goby"
 GOBY_LOG="${WORK_DIR}/goby.log"
 PROXY_SCRIPT="${WORK_DIR}/player-proxy.mjs"
 PROXY_LOG="${WORK_DIR}/proxy.log"
-PG_CONTAINER="goby-pg17-browser-e2e-$$"
+PG_CONTAINER="goby-pg17-$(basename "$WORK_DIR" | tr '[:upper:].' '[:lower:]-')"
 
 GOBY_PID=""
 PROXY_PID=""
@@ -132,13 +132,30 @@ else
   exit 1
 fi
 
+if [[ -z "${GOBY_E2E_TRANSCODE_VCODEC:-}" && -x "$VIDEO_WORKER_BIN" ]]; then
+  PROBE_JSON="$("$VIDEO_WORKER_BIN" --probe-hw --backend software 2>/dev/null || true)"
+  if [[ -n "$PROBE_JSON" ]]; then
+    GOBY_E2E_TRANSCODE_VCODEC="$(printf '%s' "$PROBE_JSON" | node -e '
+      const fs = require("node:fs");
+      try {
+        const data = JSON.parse(fs.readFileSync(0, "utf8"));
+        const encs = Array.isArray(data.software_encoders)
+          ? data.software_encoders.map((s) => String(s).toLowerCase())
+          : [];
+        if (encs.includes("av1")) process.stdout.write("av1");
+        else if (encs.includes("h264")) process.stdout.write("h264");
+      } catch {}
+    ')"
+  fi
+fi
+
 if [[ -z "${GOBY_E2E_TRANSCODE_VCODEC:-}" ]]; then
-  if echo "$FFMPEG_ENCODERS" | grep -qE '[[:space:]]libaom-av1[[:space:]]'; then
+  if echo "$FFMPEG_ENCODERS" | grep -qE '[[:space:]](libsvtav1|libaom-av1)[[:space:]]'; then
     GOBY_E2E_TRANSCODE_VCODEC="av1"
   elif echo "$FFMPEG_ENCODERS" | grep -qE '[[:space:]]libx264[[:space:]]'; then
     GOBY_E2E_TRANSCODE_VCODEC="h264"
   else
-    echo "ERROR: ffmpeg lacks both libaom-av1 and libx264 for Tier 3 transcode" >&2
+    echo "ERROR: neither goby-video-worker nor ffmpeg exposes a supported software video encoder (av1/h264) for Tier 3 transcode" >&2
     exit 1
   fi
 fi

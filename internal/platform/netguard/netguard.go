@@ -28,7 +28,8 @@ var (
 	prefixIPv4Reserved     = netip.MustParsePrefix("240.0.0.0/4")    // Class E + 255.255.255.255 broadcast
 	prefixIPv6LinkLocal    = netip.MustParsePrefix("fe80::/10")
 	prefixIPv6Discard      = netip.MustParsePrefix("100::/64")
-	prefixIPv6AWSIMDS      = netip.MustParsePrefix("fd00:ec2::254/128") // AWS EC2 IPv6 IMDS (must stay blocked even when AllowPrivate=true)
+	prefixIPv4AlibabaIMDS  = netip.MustParsePrefix("100.100.100.200/32") // Alibaba Cloud IPv4 IMDS (must stay blocked even when AllowPrivate=true)
+	prefixIPv6AWSIMDS      = netip.MustParsePrefix("fd00:ec2::254/128")  // AWS EC2 IPv6 IMDS (must stay blocked even when AllowPrivate=true)
 	prefixIPv6NAT64WellKwn = netip.MustParsePrefix("64:ff9b::/96")      // RFC 6052 NAT64 well-known prefix
 	prefixIPv6NAT64Local   = netip.MustParsePrefix("64:ff9b:1::/48")    // RFC 8215 NAT64 local-use prefix
 	prefixIPv66to4         = netip.MustParsePrefix("2002::/16")         // RFC 3056 6to4
@@ -84,6 +85,7 @@ func ValidateAddr(addr netip.Addr, opts Options) error {
 		prefixIPv4Reserved.Contains(addr) ||
 		prefixIPv6LinkLocal.Contains(addr) ||
 		prefixIPv6Discard.Contains(addr) ||
+		prefixIPv4AlibabaIMDS.Contains(addr) ||
 		prefixIPv6AWSIMDS.Contains(addr) ||
 		prefixIPv6NAT64WellKwn.Contains(addr) ||
 		prefixIPv6NAT64Local.Contains(addr) ||

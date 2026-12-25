@@ -164,6 +164,7 @@ const (
 	RejectStalePlan         ProgressRejectReason = "stale_plan"
 	RejectPrincipalMismatch ProgressRejectReason = "principal_mismatch"
 	RejectSupersededOwner   ProgressRejectReason = "superseded_owner"
+	RejectConcurrencyLimit  ProgressRejectReason = "concurrency_limit"
 )
 
 // NewPlaybackID generates a cryptographically random positive int64 playback
@@ -279,20 +280,21 @@ type ConfirmPresentedResult struct {
 
 // PlaybackProgressReport is an ordered v6 progress observation for one playback instance.
 type PlaybackProgressReport struct {
-	PlaybackID     int64
-	AuthSessionID  int64
-	UserID         int64
-	ItemID         int64
-	AssetID        int64
-	Tier           string
-	PositionMS     int64
-	Paused         bool
-	State          PlaybackState
-	EventSeq       int64
-	IntentRevision int64
-	PlanRevision   int64
-	Presented      bool
-	Now            time.Time
+	PlaybackID        int64
+	AuthSessionID     int64
+	UserID            int64
+	ItemID            int64
+	AssetID           int64
+	Tier              string
+	PositionMS        int64
+	Paused            bool
+	State             PlaybackState
+	EventSeq          int64
+	IntentRevision    int64
+	PlanRevision      int64
+	Presented         bool
+	MaxActiveSessions int // 0 = unlimited; enforced on post-restart PG auto-restore
+	Now               time.Time
 }
 
 // ProgressResult reports whether an ordered progress observation was accepted

@@ -18,6 +18,8 @@ func TestValidateAddrMatrix(t *testing.T) {
 
 	alwaysBlocked := []string{
 		"169.254.169.254",          // AWS/GCP/Azure IMDS
+		"100.100.100.200",          // Alibaba Cloud IMDS (must stay blocked even when AllowPrivate=true)
+		"::ffff:100.100.100.200",   // IPv4-mapped IPv6 Alibaba Cloud IMDS bypass attempt
 		"169.254.0.1",              // IPv4 link-local
 		"::ffff:169.254.169.254",   // IPv4-mapped IPv6 IMDS bypass attempt
 		"fe80::1",                  // IPv6 link-local
@@ -188,6 +190,9 @@ func TestSafeDialContextAndDisableRedirects(t *testing.T) {
 	dialFn := NewSafeDialContext(&net.Dialer{Timeout: time.Second}, Options{AllowLoopback: true, AllowPrivate: true})
 	if _, err := dialFn(context.Background(), "tcp", "169.254.169.254:80"); !errors.Is(err, ErrBlockedAddress) {
 		t.Fatalf("dial IMDS err = %v, want ErrBlockedAddress", err)
+	}
+	if _, err := dialFn(context.Background(), "tcp", "100.100.100.200:80"); !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("dial Alibaba IMDS err = %v, want ErrBlockedAddress", err)
 	}
 	if _, err := dialFn(context.Background(), "tcp", "[fd00:ec2::254]:80"); !errors.Is(err, ErrBlockedAddress) {
 		t.Fatalf("dial AWS IPv6 IMDS err = %v, want ErrBlockedAddress", err)

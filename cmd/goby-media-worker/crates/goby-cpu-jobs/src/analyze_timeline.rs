@@ -12,10 +12,23 @@ use goby_libav::{
 
 const BUCKETS: usize = 1024;
 const MAX_DURATION_MS: i64 = 6 * 60 * 60 * 1000;
-const MAX_PACKETS: usize = 15_000_000;
+const BASE_MAX_PACKETS: usize = 15_000_000;
+const HARD_MAX_PACKETS: usize = 60_000_000;
+const PACKETS_PER_AUDIO_TRACK_SEC: usize = 1_500;
 const MAX_AUDIO_TRACKS: usize = 8;
 const MAX_BITMAP_TRACKS: usize = 16;
 const MAX_INTERVALS: usize = 8000;
+
+/// Scales the demux packet budget with `duration_ms` and active audio track count
+/// (TrueHD carries ~1,200 packets/sec per track) while enforcing a hard safety cap.
+fn compute_packet_budget(duration_ms: i64, active_audio_tracks: usize) -> usize {
+    let duration_secs = (duration_ms.max(0) as u64).div_ceil(1000) as usize;
+    let scaled = active_audio_tracks
+        .max(1)
+        .saturating_mul(duration_secs)
+        .saturating_mul(PACKETS_PER_AUDIO_TRACK_SEC);
+    scaled.clamp(BASE_MAX_PACKETS, HARD_MAX_PACKETS)
+}
 
 #[derive(Serialize)]
 struct Timeline {
@@ -651,8 +664,9 @@ fn analyze(
         .ok_or_else(|| JobResult::error("oom", false, "allocate timeline packet"))?;
     let mut frame = AvFrame::alloc()
         .ok_or_else(|| JobResult::error("oom", false, "allocate timeline frame"))?;
+    let max_packets = compute_packet_budget(spec.duration_ms, audio.len());
     let mut reached_end = false;
-    for _ in 0..MAX_PACKETS {
+    for _ in 0..max_packets {
         if cancel.is_canceled_or_shutdown() {
             return Err(JobResult::canceled(0));
         }
@@ -841,5 +855,17 @@ mod tests {
             time_limit,
         );
         assert_eq!(u8_buckets[0].levels(), Some([65535, 46340]));
+    }
+
+    #[test]
+    fn packet_budget_scales_for_long_multi_truehd_blurays_and_clamps() {
+        // Short clip keeps the 15M base ceiling.
+        assert_eq!(compute_packet_budget(600_000, 2), BASE_MAX_PACKETS);
+        // 3.5h (12,600s) dual-TrueHD UHD Blu-ray: 2 * 12_600 * 1_500 = 37,800,000 (> 30.24M).
+        let dual_truehd = compute_packet_budget(12_600_000, 2);
+        assert_eq!(dual_truehd, 37_800_000);
+        assert!(dual_truehd > 2 * 12_600 * 1_200);
+        // Extreme 6h * 8 tracks clamps at 60M safety ceiling.
+        assert_eq!(compute_packet_budget(MAX_DURATION_MS, 8), HARD_MAX_PACKETS);
     }
 }

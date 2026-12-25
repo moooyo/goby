@@ -95,7 +95,7 @@ func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 	return rt
 }
 
-// Status returns the local Tantivy syncer status.
+// Status returns the local search syncer status.
 func (r *SearchRuntime) Status() SearchSyncerStatus {
 	if r == nil || r.Syncer == nil {
 		return SearchSyncerStatus{}

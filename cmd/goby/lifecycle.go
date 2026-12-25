@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const lifecycleRollbackTimeout = 10 * time.Second
+
+var errNodeClosed = errors.New("goby: node already closed")
 
 type lifecycleHook struct {
 	name  string
@@ -16,13 +19,19 @@ type lifecycleHook struct {
 	close func(context.Context) error
 }
 
-// lifecycleGroup coordinates component startup (FIFO with automatic LIFO rollback
-// on partial failure) and shutdown (strict LIFO across all registered components).
+// lifecycleGroup coordinates FIFO startup (with automatic LIFO rollback on
+// partial failure or concurrent Close) and strict LIFO shutdown. Start/Close
+// transitions are serialized by opMu; lock order is strictly opMu -> mu.
 type lifecycleGroup struct {
-	mu      sync.Mutex
-	hooks   []lifecycleHook
-	started bool
-	closed  bool
+	opMu           sync.Mutex
+	closeRequested atomic.Bool
+
+	mu          sync.Mutex
+	hooks       []lifecycleHook
+	starting    bool
+	startCancel context.CancelFunc
+	started     bool
+	closed      bool
 }
 
 func (g *lifecycleGroup) Add(name string, start, closeFn func(context.Context) error) {
@@ -32,14 +41,12 @@ func (g *lifecycleGroup) Add(name string, start, closeFn func(context.Context) e
 }
 
 func (g *lifecycleGroup) AddCloser(name string, closeFn func(context.Context) error) {
-	if closeFn == nil {
-		return
+	if closeFn != nil {
+		g.Add(name, nil, closeFn)
 	}
-	g.Add(name, nil, closeFn)
 }
 
-// PrependCloser inserts a closer at the front of the group so it runs LAST
-// during LIFO shutdown (e.g. owned storage registries and PostgreSQL pools).
+// PrependCloser inserts a closer at the front so it runs LAST during LIFO shutdown.
 func (g *lifecycleGroup) PrependCloser(name string, closeFn func(context.Context) error) {
 	if closeFn == nil {
 		return
@@ -49,61 +56,109 @@ func (g *lifecycleGroup) PrependCloser(name string, closeFn func(context.Context
 	g.mu.Unlock()
 }
 
-// Start runs all registered start hooks in FIFO order. If any hook returns an
-// error, all previously started hooks are rolled back in strict LIFO order and
-// the group remains unstarted.
+// Start runs registered start hooks in FIFO order, serialized against concurrent
+// Start and Close calls. On hook failure or concurrent Close, already-started
+// hooks roll back in strict LIFO order and the group stays unstarted.
 func (g *lifecycleGroup) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	g.opMu.Lock()
+	defer g.opMu.Unlock()
+
 	g.mu.Lock()
-	if g.closed {
+	if g.closed || g.closeRequested.Load() {
 		g.mu.Unlock()
-		return errors.New("goby: node already closed")
+		return errNodeClosed
 	}
 	if g.started {
 		g.mu.Unlock()
 		return nil
 	}
+	runCtx, startCancel := context.WithCancel(ctx)
+	g.starting, g.startCancel = true, startCancel
 	hooks := append([]lifecycleHook(nil), g.hooks...)
 	g.mu.Unlock()
 
 	startedIdx := make([]int, 0, len(hooks))
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			g.mu.Lock()
+			g.starting, g.startCancel = false, nil
+			g.mu.Unlock()
+		}
+	}()
+
 	for i, h := range hooks {
+		if g.closeRequested.Load() {
+			g.rollback(hooks, startedIdx, startCancel)
+			return errNodeClosed
+		}
 		if h.start == nil {
 			continue
 		}
-		if err := h.start(ctx); err != nil {
-			rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), lifecycleRollbackTimeout)
-			for j := len(startedIdx) - 1; j >= 0; j-- {
-				rh := hooks[startedIdx[j]]
-				if rh.close != nil {
-					_ = rh.close(rollbackCtx)
-				}
-			}
-			cancelRollback()
+		if err := h.start(runCtx); err != nil {
+			g.rollback(hooks, startedIdx, startCancel)
 			return fmt.Errorf("goby: start %s: %w", h.name, err)
 		}
 		startedIdx = append(startedIdx, i)
 	}
 
 	g.mu.Lock()
-	if !g.closed {
-		g.started = true
+	if g.closed || g.closeRequested.Load() {
+		g.mu.Unlock()
+		g.rollback(hooks, startedIdx, startCancel)
+		return errNodeClosed
 	}
+	g.starting, g.started, succeeded = false, true, true
 	g.mu.Unlock()
 	return nil
 }
 
-// Close runs every registered close hook in strict LIFO order, joining all errors.
-// Close is idempotent.
+func (g *lifecycleGroup) rollback(hooks []lifecycleHook, startedIdx []int, startCancel context.CancelFunc) {
+	if len(startedIdx) > 0 {
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), lifecycleRollbackTimeout)
+		for j := len(startedIdx) - 1; j >= 0; j-- {
+			if rh := hooks[startedIdx[j]]; rh.close != nil {
+				_ = rh.close(rollbackCtx)
+			}
+		}
+		cancel()
+	}
+	if startCancel != nil {
+		startCancel()
+	}
+}
+
+// Close aborts any in-progress Start, waits for opMu, and runs all registered
+// close hooks in strict LIFO order. Close is idempotent.
 func (g *lifecycleGroup) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	g.closeRequested.Store(true)
+	g.mu.Lock()
+	var interruptCancel context.CancelFunc
+	if g.starting {
+		interruptCancel = g.startCancel
+	}
+	g.mu.Unlock()
+	if interruptCancel != nil {
+		interruptCancel()
+	}
+
+	g.opMu.Lock()
+	defer g.opMu.Unlock()
+
 	g.mu.Lock()
 	if g.closed {
 		g.mu.Unlock()
 		return nil
 	}
-	g.closed = true
+	g.closed, g.started = true, false
+	finalCancel := g.startCancel
+	g.startCancel = nil
 	hooks := append([]lifecycleHook(nil), g.hooks...)
 	g.mu.Unlock()
 
@@ -114,6 +169,9 @@ func (g *lifecycleGroup) Close(ctx context.Context) error {
 				errs = append(errs, err)
 			}
 		}
+	}
+	if finalCancel != nil {
+		finalCancel()
 	}
 	return errors.Join(errs...)
 }

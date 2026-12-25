@@ -240,6 +240,7 @@ type AllSourcesRequest struct {
 	RequireSubtitle      bool
 	AllowTranscode       *bool // nil uses principal.User.AllowTranscode; may only narrow policy, never broaden it
 	SkipConcurrencyCheck bool
+	ProbeOnly            bool // skip ticket minting and diagnostics recording for metadata-only probes
 	AllowedPrefixFn      func(itemID, assetID int64, plan MediaPlan) string
 }
 
@@ -512,7 +513,7 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 // Candidate-local planning incompatibility skips only that candidate instead of
 // aborting other playable sources; non-local system errors abort immediately.
 func (f *SessionFacade) PlanAllSources(ctx context.Context, req AllSourcesRequest) (*PlannedItem, error) {
-	if f == nil || f.catalog == nil || f.tickets == nil {
+	if f == nil || f.catalog == nil || (!req.ProbeOnly && f.tickets == nil) {
 		return nil, ErrServiceUnavailable
 	}
 	now := f.now().UTC()
@@ -560,6 +561,19 @@ func (f *SessionFacade) PlanAllSources(ctx context.Context, req AllSourcesReques
 					continue
 				}
 				return nil, planErr
+			}
+			if req.ProbeOnly {
+				sources = append(sources, PlannedSource{
+					Detail:       detail,
+					VersionLabel: version.Label,
+					Asset:        planned.effectiveAsset,
+					Descriptor:   planned.desc,
+					Plan:         planned.plan,
+					SegStartMS:   segStartMS,
+					SegEndMS:     segEndMS,
+					HasSubWindow: hasSubWindow,
+				})
+				continue
 			}
 			src, mintErr := f.mintPlannedSource(
 				req.Protocol, req.Principal, req.PlaybackID, 0, detail, version.Label,
@@ -702,7 +716,11 @@ func (f *SessionFacade) ReleaseLogin(ctx context.Context, userID, authSessionID 
 				}
 			}
 		}
-		f.playstate.ClearActiveStreamsByAuthSession(ctx, authSessionID)
+		if userID > 0 {
+			f.playstate.ClearActiveStreamsForUserSession(ctx, userID, authSessionID)
+		} else {
+			f.playstate.ClearActiveStreamsByAuthSession(ctx, authSessionID)
+		}
 	}
 	if f.releaseSession != nil {
 		f.releaseSession(authSessionID)
@@ -734,7 +752,6 @@ func (f *SessionFacade) ReleaseUser(ctx context.Context, userID int64) {
 		if st.SessionID > 0 {
 			if _, dup := seenAuth[st.SessionID]; !dup {
 				seenAuth[st.SessionID] = struct{}{}
-				f.playstate.ClearActiveStreamsByAuthSession(ctx, st.SessionID)
 				if f.releaseSession != nil {
 					if _, rdup := seenReleased[st.SessionID]; !rdup {
 						seenReleased[st.SessionID] = struct{}{}

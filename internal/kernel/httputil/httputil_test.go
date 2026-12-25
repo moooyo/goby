@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDecodeJSONBodyContentType(t *testing.T) {
@@ -129,6 +130,38 @@ func TestDecodeJSONBodyLargePayloadAndWhitespace(t *testing.T) {
 	}
 	if dst.Content != large {
 		t.Fatalf("decoded length=%d, want %d", len(dst.Content), len(large))
+	}
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
+	d.deadlines = append(d.deadlines, t)
+	return nil
+}
+
+func TestDecodeJSONBodySetsAndClearsReadDeadline(t *testing.T) {
+	var dst struct {
+		Name string `json:"name"`
+	}
+	rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"goby"}`))
+	req.Header.Set("Content-Type", "application/json")
+	before := time.Now()
+	if err := DecodeJSONBody(rec, req, &dst, MaxJSONBodyBytes, false); err != nil {
+		t.Fatalf("DecodeJSONBody err=%v", err)
+	}
+	if len(rec.deadlines) != 2 {
+		t.Fatalf("expected 2 SetReadDeadline calls (set + clear), got %d: %v", len(rec.deadlines), rec.deadlines)
+	}
+	if rec.deadlines[0].Before(before.Add(DefaultJSONReadTimeout - time.Second)) {
+		t.Fatalf("read deadline %v too early (before=%v)", rec.deadlines[0], before)
+	}
+	if !rec.deadlines[1].IsZero() {
+		t.Fatalf("expected second SetReadDeadline to clear deadline to zero, got %v", rec.deadlines[1])
 	}
 }
 

@@ -131,23 +131,6 @@ func TestServiceEntityRBACAndFilteredFallback(t *testing.T) {
 	}
 }
 
-func TestIdentityGraphMergeSQLContractsAndHelpers(t *testing.T) {
-	for _, want := range []string{"FROM unnest(", "ORDER BY u.user_id ASC", "ON CONFLICT (user_id, item_id) DO UPDATE"} {
-		if !strings.Contains(mergeUserItemStateBatchSQL, want) {
-			t.Fatalf("mergeUserItemStateBatchSQL missing %q:\n%s", want, mergeUserItemStateBatchSQL)
-		}
-	}
-	for _, want := range []string{"FROM user_container_state", "FROM catalog_orderings", "JOIN user_item_state"} {
-		if !strings.Contains(collectContainerAffectedUsersSQL, want) {
-			t.Fatalf("collectContainerAffectedUsersSQL missing %q:\n%s", want, collectContainerAffectedUsersSQL)
-		}
-	}
-	merged := mergeSortedUniqueIDs([]int64{9, 2, 0, -1, 5}, []int64{5, 1, 9, 3})
-	if !slices.Equal(merged, []int64{1, 2, 3, 5, 9}) {
-		t.Fatalf("mergeSortedUniqueIDs = %v, want [1 2 3 5 9]", merged)
-	}
-}
-
 func TestPeopleCTEOmitsRedundantExactSort(t *testing.T) {
 	q, _, ok := buildCatalogSuggestionsSQL(UserAccess{AllLibraries: true}, "alice", []string{"action"}, true, false)
 	if !ok {
@@ -541,8 +524,8 @@ func TestSearchSyncerDeltaTrackingSkipsRedundantSweepReindex(t *testing.T) {
 		t.Fatalf("SweepUpdated FetchSearchDocsByItemIDs count = %d, want 1 (items 1..49 skipped via deltaIndexed)", store.fetchByIDs)
 	}
 	// Pruned after watermark advanced to t2 (t1 < t2 - 10s).
-	if len(syncer.deltaIndexed) != 0 {
-		t.Fatalf("expected deltaIndexed pruned after watermark advance, got %d entries", len(syncer.deltaIndexed))
+	if syncer.deltaIndexedCount() != 0 {
+		t.Fatalf("expected deltaIndexed pruned after watermark advance, got %d entries", syncer.deltaIndexedCount())
 	}
 	ids, err := eng.Search(ctx, search.SearchQuery{
 		Q:      "Updated Title Fifty",

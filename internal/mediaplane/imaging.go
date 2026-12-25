@@ -263,6 +263,7 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	// Short-circuit conditional 304 before touching BlobStore or decoding/resizing
 	// when the client already holds this deterministic immutable ETag.
 	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		setBlobSecurityHeaders(w)
 		w.Header().Set("Cache-Control", cacheControlImmutable)
 		w.Header().Set("ETag", etag)
 		w.WriteHeader(http.StatusNotModified)
@@ -458,6 +459,7 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 }
 
 func writeRenderedImageHandle(w http.ResponseWriter, r *http.Request, handle *segcache.SegmentHandle, contentType, etag string) error {
+	setBlobSecurityHeaders(w)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", cacheControlImmutable)
 	w.Header().Set("ETag", etag)

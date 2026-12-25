@@ -482,12 +482,29 @@ fn sws_cs_from_av_colorspace(cs: ffi::AVColorSpace) -> c_int {
     }
 }
 
+#[cfg(feature = "swscale")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SwsColorspaceKey {
+    ctx: *mut ffi::SwsContext,
+    src_w: c_int,
+    src_h: c_int,
+    src_fmt: ffi::AVPixelFormat,
+    dst_w: c_int,
+    dst_h: c_int,
+    dst_fmt: ffi::AVPixelFormat,
+    flags: c_int,
+    src_sws_cs: c_int,
+    src_full: c_int,
+    dst_sws_cs: c_int,
+    dst_full: c_int,
+}
+
 /// RAII wrapper around `libswscale`'s `SwsContext` for direct SIMD scaling and
 /// pixel-format conversion without constructing an `AVFilterGraph`.
 #[cfg(feature = "swscale")]
 pub struct SwsScaler {
     ptr: *mut ffi::SwsContext,
-    last_cs: Option<(*mut ffi::SwsContext, c_int, c_int, c_int, c_int)>,
+    last_cs: Option<SwsColorspaceKey>,
 }
 
 #[cfg(feature = "swscale")]
@@ -578,7 +595,23 @@ impl SwsScaler {
             };
             let src_sws_cs = sws_cs_from_av_colorspace(eff_src_cs);
             let dst_sws_cs = sws_cs_from_av_colorspace(dst_color_space);
-            let cs_key = (self.ptr, src_sws_cs, src_full, dst_sws_cs, dst_full);
+            // Include full geometry/format/flags tuple in `last_cs` so allocator
+            // pointer reuse (ABA) after `sws_getCachedContext` reallocation never
+            // skips `sws_setColorspaceDetails` on a newly created `SwsContext`.
+            let cs_key = SwsColorspaceKey {
+                ctx: self.ptr,
+                src_w: s.width,
+                src_h: s.height,
+                src_fmt,
+                dst_w: d.width,
+                dst_h: d.height,
+                dst_fmt,
+                flags,
+                src_sws_cs,
+                src_full,
+                dst_sws_cs,
+                dst_full,
+            };
             if self.last_cs != Some(cs_key) {
                 let inv_table = ffi::sws_getCoefficients(src_sws_cs);
                 let table = ffi::sws_getCoefficients(dst_sws_cs);
@@ -1436,5 +1469,32 @@ mod tests {
         assert!(!slot.is_canceled_or_shutdown());
         c2.set_shutdown(true);
         assert!(slot.is_canceled_or_shutdown());
+    }
+
+    #[cfg(feature = "swscale")]
+    #[test]
+    fn sws_colorspace_key_detects_geometry_format_and_flags_aba() {
+        let same_ptr = 0x1000usize as *mut ffi::SwsContext;
+        let base = SwsColorspaceKey {
+            ctx: same_ptr,
+            src_w: 1920,
+            src_h: 1080,
+            src_fmt: ffi::AV_PIX_FMT_YUV420P,
+            dst_w: 1280,
+            dst_h: 720,
+            dst_fmt: ffi::AV_PIX_FMT_NV12,
+            flags: ffi::SWS_BILINEAR as c_int,
+            src_sws_cs: ffi::SWS_CS_ITU709 as c_int,
+            src_full: 0,
+            dst_sws_cs: ffi::SWS_CS_ITU709 as c_int,
+            dst_full: 0,
+        };
+        assert_ne!(base, SwsColorspaceKey { src_w: 3840, ..base });
+        assert_ne!(base, SwsColorspaceKey { src_h: 2160, ..base });
+        assert_ne!(base, SwsColorspaceKey { src_fmt: ffi::AV_PIX_FMT_YUV420P10LE, ..base });
+        assert_ne!(base, SwsColorspaceKey { dst_w: 640, ..base });
+        assert_ne!(base, SwsColorspaceKey { dst_h: 360, ..base });
+        assert_ne!(base, SwsColorspaceKey { dst_fmt: ffi::AV_PIX_FMT_YUV420P, ..base });
+        assert_ne!(base, SwsColorspaceKey { flags: ffi::SWS_FAST_BILINEAR as c_int, ..base });
     }
 }

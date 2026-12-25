@@ -399,6 +399,21 @@ test('VttSubtitleAdapter renders DOM cues via ParsedVttCue + VideoFrameSync and 
   assert.equal(harness.vttUrls[harness.vttUrls.length - 1], '');
   assert.deepEqual(harness.vttLineUpdates[harness.vttLineUpdates.length - 1], ['Line 1']);
 
+  // Entering Safari presentation-mode PiP activates native Blob <track> and hides DOM cues.
+  (video as unknown as { webkitPresentationMode?: string }).webkitPresentationMode =
+    'picture-in-picture';
+  dispatch('webkitpresentationmodechanged');
+  assert.equal(blobs.length, 2);
+  assert.equal(harness.vttUrls[harness.vttUrls.length - 1], 'blob:vtt-2');
+  assert.deepEqual(harness.vttLineUpdates[harness.vttLineUpdates.length - 1], []);
+
+  // Returning to inline presentation mode revokes Blob and restores DOM cues.
+  (video as unknown as { webkitPresentationMode?: string }).webkitPresentationMode = 'inline';
+  dispatch('webkitpresentationmodechanged');
+  assert.deepEqual(revoked, ['blob:vtt-1', 'blob:vtt-2']);
+  assert.equal(harness.vttUrls[harness.vttUrls.length - 1], '');
+  assert.deepEqual(harness.vttLineUpdates[harness.vttLineUpdates.length - 1], ['Line 1']);
+
   // Destroy detaches listeners and clears active lines cleanly.
   adapter.destroy();
   adapter.destroy();
@@ -504,11 +519,11 @@ test('AssSubtitleAdapter mounts fresh canvas, applies live offset & resize, and 
   adapter.setOffset(-1250);
   await flushMicrotasks();
   assert.equal(fakeInstance.timeOffset, 1.25);
-  assert.deepEqual(resizeCalls, [true]);
+  assert.deepEqual(resizeCalls, [], 'setOffset must not trigger a redundant resize');
 
   adapter.resize(false);
   await flushMicrotasks();
-  assert.deepEqual(resizeCalls, [true, false]);
+  assert.deepEqual(resizeCalls, [false]);
 
   adapter.destroy();
   adapter.destroy();
@@ -653,13 +668,18 @@ test('AssSubtitleAdapter avoids redundant playback rVFC loop, snaps paused seeks
   assert.equal(rvfcRegistrations, 0, 'no redundant per-frame rVFC loop during playback');
   assert.equal(manualCalls.length, 0);
 
-  // Live offset change renders at current video time + DPR resize.
+  // Live offset change renders at current video time without redundant DPR resize.
   adapter.setOffset(250);
   await flushMicrotasks();
   assert.equal(fakeInstance.timeOffset, -0.25);
   assert.equal(manualCalls.length, 1);
   assert.equal(manualCalls[0]!.mediaTime, 12.0417);
   assert.equal(manualCalls[0]!.repaint, true);
+  assert.equal(resizeCalls.length, 0);
+
+  // Explicit resize computes exact DPR letterbox geometry.
+  adapter.resize(true);
+  await flushMicrotasks();
   assert.equal(resizeCalls.length, 1);
   assert.equal(resizeCalls[0]!.w, 1000);
   assert.equal(resizeCalls[0]!.h, 563); // 16:9 letterboxed in 1000x1000 at DPR=1

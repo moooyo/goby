@@ -2,7 +2,9 @@ package identity
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,23 +25,49 @@ type autoSecretsFile struct {
 	TicketSecret string `json:"ticket_secret"`
 }
 
+func ticketSecretEpoch(secret string) uint32 {
+	sum := sha256.Sum256([]byte("goby.ticket.epoch.v1:" + secret))
+	ep := binary.BigEndian.Uint32(sum[:4])
+	if ep == 0 {
+		ep = 1
+	}
+	return ep
+}
+
 // BuildTicketSigner constructs a *ticket.Signer from a primary secret and an
-// optional previous secret for manual rotation.
+// optional previous secret for zero-downtime key rotation. Each secret gets a
+// deterministic non-zero epoch derived from its SHA-256 digest so adding,
+// removing, or advancing previousSecret never renumbers an active key epoch
+// and secrets containing ',' or ':' are accepted directly.
 func BuildTicketSigner(secret, previousSecret string) (*ticket.Signer, error) {
 	sec := strings.TrimSpace(secret)
 	prev := strings.TrimSpace(previousSecret)
 	if sec == "" {
 		return nil, fmt.Errorf("init ticket signer: ticket secret (>=%d bytes) is required", minTicketSecretBytes)
 	}
-	var ringSpec string
+	if len(sec) < minTicketSecretBytes {
+		return nil, fmt.Errorf("init ticket key ring: %w", ticket.ErrWeakSecret)
+	}
+	activeEpoch := ticketSecretEpoch(sec)
+	keys := map[uint32][]byte{
+		activeEpoch: []byte(sec),
+	}
 	if prev != "" {
-		ringSpec = "2:" + sec + ",1:" + prev
+		if len(prev) < minTicketSecretBytes {
+			return nil, fmt.Errorf("init ticket key ring: %w", ticket.ErrWeakSecret)
+		}
+		if prev != sec {
+			prevEpoch := ticketSecretEpoch(prev)
+			if prevEpoch == activeEpoch {
+				return nil, fmt.Errorf("init ticket key ring: duplicate key epoch %d", prevEpoch)
+			}
+			keys[prevEpoch] = []byte(prev)
+		}
 	}
-	ring, err := ticket.ParseKeyRing(ringSpec, sec)
-	if err != nil {
-		return nil, fmt.Errorf("init ticket key ring: %w", err)
-	}
-	signer, err := ticket.NewSigner(ring)
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: activeEpoch,
+		Keys:        keys,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("init ticket signer: %w", err)
 	}

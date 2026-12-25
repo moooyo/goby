@@ -637,9 +637,13 @@ func (h *Handler) handlePlaybackProgress(_ http.ResponseWriter, r *http.Request,
 	}
 	result := h.playstate.ReportPlaybackProgress(r.Context(), playstate.PlaybackProgressReport{
 		PlaybackID: id, AuthSessionID: principal.SessionID, UserID: principal.User.ID, ItemID: req.ItemID, AssetID: req.AssetID, Tier: req.Tier,
-		PositionMS: req.PositionMS, Paused: req.Paused, State: state, EventSeq: req.EventSeq, IntentRevision: req.IntentRevision, PlanRevision: req.PlanRevision, Presented: *req.Presented, Now: h.now().UTC(),
+		PositionMS: req.PositionMS, Paused: req.Paused, State: state, EventSeq: req.EventSeq, IntentRevision: req.IntentRevision, PlanRevision: req.PlanRevision, Presented: *req.Presented,
+		MaxActiveSessions: principal.User.MaxActiveSessions, Now: h.now().UTC(),
 	})
 	if !result.Accepted && result.RejectReason != playstate.RejectDuplicateSeq {
+		if result.RejectReason == playstate.RejectConcurrencyLimit {
+			return httpedge.NoBody{}, playbackInstanceError(playstate.ErrConcurrencyLimit)
+		}
 		if result.RejectReason == playstate.RejectPrincipalMismatch || result.RejectReason == playstate.RejectUnknownPlayback {
 			return httpedge.NoBody{}, playbackInstanceError(playstate.ErrPlaybackMismatch)
 		}

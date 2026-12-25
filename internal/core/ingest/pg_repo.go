@@ -1095,20 +1095,18 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 		}
 
 		var nextMarkersJSON string
-		if len(facts.Chapters) > 0 {
-			existingMarkers, err := pg.DecodeAssetMarkers(existingMarkersRaw)
+		existingMarkers, err := pg.DecodeAssetMarkers(existingMarkersRaw)
+		if err != nil {
+			return err
+		}
+		if len(facts.Chapters) > 0 || hasContainerMarkers(existingMarkers) {
+			incoming := buildPromotedContainerChapterMarkers(facts.Chapters)
+			merged := pg.MergeContainerMarkers(existingMarkers, incoming)
+			enc, err := pg.EncodeAssetMarkers(merged)
 			if err != nil {
 				return err
 			}
-			incoming := buildPromotedContainerChapterMarkers(facts.Chapters)
-			if len(incoming) > 0 {
-				merged := pg.MergeContainerMarkers(existingMarkers, incoming)
-				enc, err := pg.EncodeAssetMarkers(merged)
-				if err != nil {
-					return err
-				}
-				nextMarkersJSON = enc
-			}
+			nextMarkersJSON = enc
 		}
 
 		// Pipeline segment locking (with catalog_orderings item_num) and affected-item lookup into one pgx.Batch.
@@ -1225,6 +1223,15 @@ func ClassifyChapterMarkerKind(title string) string {
 		return "credits"
 	}
 	return ""
+}
+
+func hasContainerMarkers(markers []pg.AssetMarkerJSON) bool {
+	for _, m := range markers {
+		if m.Source == "container" {
+			return true
+		}
+	}
+	return false
 }
 
 func buildPromotedContainerChapterMarkers(chapters []probe.ChapterFacts) []pg.AssetMarkerJSON {

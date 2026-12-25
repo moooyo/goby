@@ -31,7 +31,7 @@ const (
 
 	cspPrefix  = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
 	connectSrc = "connect-src 'self'"
-	cspSuffix  = "; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; frame-ancestors 'none'"
+	cspSuffix  = "; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'"
 
 	contentSecurityPolicy       = cspPrefix + connectSrc + cspSuffix
 	playerContentSecurityPolicy = cspPrefix + connectSrc + " https://ddplay-api.7o7o.cc" + cspSuffix
@@ -45,8 +45,9 @@ type Config struct {
 
 type cachedAsset struct {
 	name        string
-	raw         []byte
+	raw         []byte // nil when gz is populated; decompressed lazily for non-gzip clients
 	gz          []byte
+	rawLen      int64
 	etag        string
 	contentType string
 }
@@ -154,7 +155,7 @@ func buildSPAAssets(fsys fs.FS, immutable, skipAdminDir bool) *spaAssets {
 		sum := sha256.Sum256(raw)
 		entry := &cachedAsset{
 			name:        path.Base(p),
-			raw:         raw,
+			rawLen:      int64(len(raw)),
 			etag:        `W/"` + hex.EncodeToString(sum[:8]) + `"`,
 			contentType: contentTypeForName(p),
 		}
@@ -170,6 +171,11 @@ func buildSPAAssets(fsys fs.FS, immutable, skipAdminDir bool) *spaAssets {
 					}
 				}
 			}
+		}
+		// Keep raw bytes in memory ONLY when no gzip payload is stored,
+		// avoiding duplicate raw + .gz resident heap for embedded assets.
+		if len(entry.gz) == 0 {
+			entry.raw = raw
 		}
 		cached[p] = entry
 		return nil
@@ -318,6 +324,7 @@ func serveFileIfExists(w http.ResponseWriter, r *http.Request, spa *spaAssets, n
 	if strings.HasSuffix(strings.ToLower(name), ".gz") {
 		return false
 	}
+	methodAllowsGzip := r.Method == http.MethodGet || r.Method == http.MethodHead
 	if spa.cached != nil {
 		entry, ok := spa.cached[name]
 		if !ok {
@@ -330,14 +337,23 @@ func serveFileIfExists(w http.ResponseWriter, r *http.Request, spa *spaAssets, n
 		w.Header().Set("ETag", entry.etag)
 		if isCompressible(name) {
 			addVaryHeader(w.Header(), "Accept-Encoding")
-			if len(entry.gz) > 0 && r.Method == http.MethodGet && r.Header.Get("Range") == "" && acceptsGzip(r) {
+			if len(entry.gz) > 0 && methodAllowsGzip && r.Header.Get("Range") == "" && acceptsGzip(r) {
 				w.Header().Set("Content-Encoding", "gzip")
 				w.Header().Set("Content-Length", strconv.Itoa(len(entry.gz)))
 				http.ServeContent(w, r, entry.name, time.Time{}, bytes.NewReader(entry.gz))
 				return true
 			}
 		}
-		http.ServeContent(w, r, entry.name, time.Time{}, bytes.NewReader(entry.raw))
+		raw := entry.raw
+		if raw == nil && len(entry.gz) > 0 {
+			var err error
+			raw, err = gunzipAsset(entry.gz, entry.rawLen)
+			if err != nil {
+				http.Error(w, "failed to decompress asset", http.StatusInternalServerError)
+				return true
+			}
+		}
+		http.ServeContent(w, r, entry.name, time.Time{}, bytes.NewReader(raw))
 		return true
 	}
 
@@ -361,14 +377,22 @@ func serveFileIfExists(w http.ResponseWriter, r *http.Request, spa *spaAssets, n
 	var gzw *gzipResponseWriter
 	if isCompressible(name) {
 		addVaryHeader(w.Header(), "Accept-Encoding")
-		if st.Size() > 0 && r.Method == http.MethodGet && r.Header.Get("Range") == "" && acceptsGzip(r) {
+		if st.Size() > 0 && methodAllowsGzip && r.Header.Get("Range") == "" && acceptsGzip(r) {
 			if servePrecompressedDiskGzip(w, r, spa.fsys, name, st) {
 				return true
 			}
-			gzw = &gzipResponseWriter{ResponseWriter: w}
+			w.Header().Set("ETag", diskAssetETag(st, "-gz"))
+			gzw = &gzipResponseWriter{
+				ResponseWriter: w,
+				isHead:         r.Method == http.MethodHead,
+			}
 			defer gzw.Close()
 			target = gzw
+		} else {
+			w.Header().Set("ETag", diskAssetETag(st, ""))
 		}
+	} else {
+		w.Header().Set("ETag", diskAssetETag(st, ""))
 	}
 
 	if rs, ok := f.(io.ReadSeeker); ok {
@@ -385,6 +409,26 @@ func serveFileIfExists(w http.ResponseWriter, r *http.Request, spa *spaAssets, n
 	return true
 }
 
+func gunzipAsset(gz []byte, expectedLen int64) ([]byte, error) {
+	gr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = gr.Close() }()
+	var buf bytes.Buffer
+	if expectedLen > 0 && expectedLen <= 64<<20 {
+		buf.Grow(int(expectedLen))
+	}
+	if _, err := buf.ReadFrom(gr); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func diskAssetETag(st fs.FileInfo, suffix string) string {
+	return `"` + strconv.FormatInt(st.Size(), 16) + "-" + strconv.FormatInt(st.ModTime().UnixNano(), 16) + suffix + `"`
+}
+
 func servePrecompressedDiskGzip(w http.ResponseWriter, r *http.Request, fsys fs.FS, name string, origStat fs.FileInfo) bool {
 	gzFile, err := fsys.Open(name + ".gz")
 	if err != nil {
@@ -396,6 +440,10 @@ func servePrecompressedDiskGzip(w http.ResponseWriter, r *http.Request, fsys fs.
 	if err != nil || gzStat.IsDir() || gzStat.Size() <= 0 {
 		return false
 	}
+	if gzStat.ModTime().Compare(origStat.ModTime()) < 0 {
+		return false
+	}
+	w.Header().Set("ETag", diskAssetETag(origStat, "-gz"))
 	w.Header().Set("Content-Encoding", "gzip")
 	if rs, ok := gzFile.(io.ReadSeeker); ok {
 		http.ServeContent(w, r, origStat.Name(), modTimeOrZero(origStat), rs)
@@ -414,6 +462,7 @@ type gzipResponseWriter struct {
 	gz          *gzip.Writer
 	wroteHeader bool
 	compress    bool
+	isHead      bool
 }
 
 func (g *gzipResponseWriter) WriteHeader(code int) {
@@ -444,8 +493,8 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (g *gzipResponseWriter) Close() {
-	if g.compress && g.gz == nil {
-		// Defense-in-depth: if Content-Encoding: gzip was sent with a 200 header
+	if g.compress && g.gz == nil && !g.isHead {
+		// Defense-in-depth: if Content-Encoding: gzip was sent with a 200 GET header
 		// but no Write occurred, emit a valid empty gzip stream.
 		g.gz = gzipWriterPool.Get().(*gzip.Writer)
 		g.gz.Reset(g.ResponseWriter)

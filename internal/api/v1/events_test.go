@@ -349,3 +349,69 @@ func TestEventsSSEAdminSignalsAndUserRevocationSecondaryIndexes(t *testing.T) {
 	}
 	adminR.expectNone(t, 80*time.Millisecond)
 }
+
+func TestV13SSERevocationAfterPasswordChangeAndWriteDeadline(t *testing.T) {
+	ctx := context.Background()
+	nowFn := func() time.Time { return time.Now().UTC() }
+
+	repo := newMemAuthRepo()
+	idSvc := identity.NewService(repo, identity.WithBcryptCost(4), identity.WithClock(nowFn))
+	defer idSvc.Close()
+
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "alice",
+		Password: "secret123",
+		Role:     identity.RoleUser,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	h := apiv1.NewHandler(apiv1.Config{
+		Identity: idSvc,
+		Now:      nowFn,
+	})
+	t.Cleanup(func() { _ = h.Close() })
+	idSvc.OnRevocation(h.NotifyRevocation)
+
+	routes := h.Routes()
+	srv := httptest.NewServer(routes)
+	t.Cleanup(srv.Close)
+
+	aliceTok1, _, err := idSvc.Authenticate(ctx, "alice", "secret123", "web", "d1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth alice1: %v", err)
+	}
+	aliceR1 := dialSSE(t, srv.URL+"/api/v1/events", aliceTok1)
+	if ev := aliceR1.next(t, 2*time.Second); ev.Type != apiv1.EventTypeConnected {
+		t.Fatalf("expected connected, got %+v", ev)
+	}
+
+	// OPT-5 + OPT-1: POST /api/v1/auth/me/password atomically issues replacement session and revokes old SSE connection.
+	pwRec := doJSON(t, routes, http.MethodPost, "/api/v1/auth/me/password", aliceTok1, map[string]string{
+		"current_password": "secret123",
+		"new_password":     "new-secret-789",
+	})
+	if pwRec.Code != http.StatusOK {
+		t.Fatalf("change password status=%d body=%s", pwRec.Code, pwRec.Body.String())
+	}
+	revEv := aliceR1.next(t, 2*time.Second)
+	if revEv.Type != apiv1.EventTypeSessionRevoked {
+		t.Fatalf("expected session_revoked on password change, got %+v", revEv)
+	}
+	aliceR1.expectClosed(t, 2*time.Second)
+
+	// New replacement token opens SSE cleanly and has bumped AuthGen=2.
+	var loginResp apiv1.LoginResponse
+	if err := json.Unmarshal(pwRec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatalf("unmarshal loginResp: %v", err)
+	}
+	if loginResp.User.AuthGen != 2 {
+		t.Fatalf("replacement user AuthGen = %d, want 2", loginResp.User.AuthGen)
+	}
+	aliceR2 := dialSSE(t, srv.URL+"/api/v1/events", loginResp.AccessToken)
+	if ev := aliceR2.next(t, 2*time.Second); ev.Type != apiv1.EventTypeConnected || ev.SessionID != loginResp.SessionID {
+		t.Fatalf("replacement SSE connected = %+v, want SessionID=%d", ev, loginResp.SessionID)
+	}
+	aliceR2.cancel()
+	aliceR2.expectClosed(t, 2*time.Second)
+}

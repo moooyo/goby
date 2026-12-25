@@ -74,7 +74,7 @@ func (s *Service) UploadArtwork(
 		return StoredMetadata{}, fmt.Errorf("metadata: store artwork %q: %w", normSlot, err)
 	}
 
-	return s.updateAndPublish(ctx, itemID, "artwork_upload", func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "artwork_upload", false, func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
 		if !exists {
 			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
@@ -115,7 +115,7 @@ func (s *Service) DeleteArtwork(
 		return StoredMetadata{}, err
 	}
 
-	return s.updateAndPublish(ctx, itemID, "artwork_delete", func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "artwork_delete", false, func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
 		if !exists {
 			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}

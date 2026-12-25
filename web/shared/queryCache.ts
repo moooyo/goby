@@ -124,6 +124,14 @@ export class QueryCache {
     return this.clearGen;
   }
 
+  getClearGeneration(): number {
+    return this.clearGen;
+  }
+
+  getEntrySeq(key: QueryKey): number {
+    return this.entries.get(serializeQueryKey(key))?.inFlightSeq ?? 0;
+  }
+
   private touchEntry(serializedKey: string, entry: InternalEntry): void {
     this.entries.delete(serializedKey);
     this.entries.set(serializedKey, entry);
@@ -256,6 +264,7 @@ export class QueryCache {
     }
 
     const controller = new AbortController();
+    const startClearGen = this.clearGen;
     const seq = ++entry.inFlightSeq;
     entry.inFlightController = controller;
 
@@ -268,7 +277,11 @@ export class QueryCache {
 
     const promise = rawPromise.then(
       (data) => {
-        if (entry.inFlightSeq === seq && this.entries.get(serialized) === entry) {
+        if (
+          this.clearGen === startClearGen &&
+          entry.inFlightSeq === seq &&
+          this.entries.get(serialized) === entry
+        ) {
           entry.data = data;
           entry.hasData = true;
           entry.error = null;
@@ -277,11 +290,22 @@ export class QueryCache {
           entry.inFlightController = null;
           this.commitAndNotify(entry as InternalEntry);
           this.evictIfNeeded();
+          return data;
+        }
+        // When superseded on the same cache generation by a newer write/fetch,
+        // avoid returning stale data if newer cached data is already present.
+        const current = this.entries.get(serialized) as InternalEntry<T> | undefined;
+        if (this.clearGen === startClearGen && current && current.hasData) {
+          return current.data as T;
         }
         return data;
       },
       (err: unknown) => {
-        if (entry.inFlightSeq === seq && this.entries.get(serialized) === entry) {
+        if (
+          this.clearGen === startClearGen &&
+          entry.inFlightSeq === seq &&
+          this.entries.get(serialized) === entry
+        ) {
           entry.inFlight = null;
           entry.inFlightController = null;
           if (!controller.signal.aborted && !isAbortError(err)) {
@@ -300,8 +324,8 @@ export class QueryCache {
   }
 
   private invalidateEntry(entry: InternalEntry<unknown>): void {
+    entry.inFlightSeq += 1;
     if (entry.inFlightController) {
-      entry.inFlightSeq += 1;
       entry.inFlightController.abort();
       entry.inFlight = null;
       entry.inFlightController = null;
@@ -562,6 +586,57 @@ export function syncPreviousQueryData<T>(
   return tracker.data;
 }
 
+export interface GuardedQueryFetchHooks<T> {
+  readonly isMounted: () => boolean;
+  readonly isEnabled: () => boolean;
+  readonly getActiveKey: () => string | null;
+  readonly nextFetchSeq: () => number;
+  readonly getFetchSeq: () => number;
+  readonly getOnSuccess: () => ((data: T) => void) | undefined;
+  readonly getOnError: () => ((err: Error) => void) | undefined;
+}
+
+/**
+ * Executes a `QueryCache.fetch` and invokes `onSuccess`/`onError` ONLY if the
+ * caller is still mounted, enabled, on the same serialized key, on the same
+ * cache clear generation, and not superseded by a newer `setQueryData`,
+ * `invalidate`, or fetch sequence.
+ */
+export async function runGuardedQueryFetch<T>(
+  cache: QueryCache,
+  serializedKey: string,
+  fetcher: (signal: AbortSignal) => Promise<T>,
+  fetchOpts: FetchQueryOptions,
+  hooks: GuardedQueryFetchHooks<T>,
+): Promise<T | undefined> {
+  const myFetchSeq = hooks.nextFetchSeq();
+  const startGen = cache.getClearGeneration();
+  const fetchPromise = cache.fetch<T>(serializedKey, fetcher, fetchOpts);
+  const entrySeq = cache.getEntrySeq(serializedKey);
+
+  const isStillCurrent = (): boolean =>
+    hooks.isMounted() &&
+    hooks.isEnabled() &&
+    hooks.getActiveKey() === serializedKey &&
+    hooks.getFetchSeq() === myFetchSeq &&
+    cache.getClearGeneration() === startGen &&
+    cache.getEntrySeq(serializedKey) === entrySeq;
+
+  try {
+    const result = await fetchPromise;
+    if (!isStillCurrent()) {
+      return undefined;
+    }
+    hooks.getOnSuccess()?.(result);
+    return result;
+  } catch (err: unknown) {
+    if (isStillCurrent() && !isAbortError(err)) {
+      hooks.getOnError()?.(toError(err));
+    }
+    return undefined;
+  }
+}
+
 export function useQuery<T>(
   key: QueryKey | null,
   fetcher: (signal: AbortSignal) => Promise<T>,
@@ -577,6 +652,12 @@ export function useQuery<T>(
   onSuccessRef.current = opts.onSuccess;
   const onErrorRef = useRef(opts.onError);
   onErrorRef.current = opts.onError;
+  const activeKeyRef = useRef<string | null>(serializedKey);
+  activeKeyRef.current = serializedKey;
+  const enabledRef = useRef<boolean>(enabled);
+  enabledRef.current = enabled;
+  const fetchSeqRef = useRef(0);
+  const manualRefreshCountRef = useRef(0);
   const mountedRef = useRef(true);
   const previousDataRef = useRef<PreviousQueryDataTracker<T>>({
     cache,
@@ -627,25 +708,34 @@ export function useQuery<T>(
       const hadData = cache.getSnapshot<T>(serializedKey).hasData;
       const showManualRefresh = !fetchOpts.silent && hadData && Boolean(fetchOpts.force);
       if (showManualRefresh && mountedRef.current) {
+        manualRefreshCountRef.current += 1;
         setManualRefreshing(true);
       }
       try {
-        const result = await cache.fetch<T>(serializedKey, (signal) => fetcherRef.current(signal), {
-          staleTimeMs: opts.staleTimeMs,
-          force: fetchOpts.force,
-        });
-        if (mountedRef.current) {
-          onSuccessRef.current?.(result);
-        }
-        return result;
-      } catch (err: unknown) {
-        if (mountedRef.current && !isAbortError(err)) {
-          onErrorRef.current?.(toError(err));
-        }
-        return undefined;
+        return await runGuardedQueryFetch<T>(
+          cache,
+          serializedKey,
+          (signal) => fetcherRef.current(signal),
+          {
+            staleTimeMs: opts.staleTimeMs,
+            force: fetchOpts.force,
+          },
+          {
+            isMounted: () => mountedRef.current,
+            isEnabled: () => enabledRef.current,
+            getActiveKey: () => activeKeyRef.current,
+            nextFetchSeq: () => ++fetchSeqRef.current,
+            getFetchSeq: () => fetchSeqRef.current,
+            getOnSuccess: () => onSuccessRef.current,
+            getOnError: () => onErrorRef.current,
+          },
+        );
       } finally {
-        if (showManualRefresh && mountedRef.current) {
-          setManualRefreshing(false);
+        if (showManualRefresh) {
+          manualRefreshCountRef.current = Math.max(0, manualRefreshCountRef.current - 1);
+          if (manualRefreshCountRef.current === 0 && mountedRef.current) {
+            setManualRefreshing(false);
+          }
         }
       }
     },

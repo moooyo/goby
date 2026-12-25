@@ -15,7 +15,7 @@ const (
 	arenaCopyBufSize        = 64 << 10
 	managedArenaThreshold   = 32 << 10 // segments >= 32 KiB stored in managed memfd ArenaFile on Linux
 	managedArenaMinRotate   = 16 << 20
-	managedArenaMaxRotate   = 64 << 20
+	managedArenaMaxRotate   = 256 << 20
 	sharedArenaMaxIdleCount = 8
 )
 
@@ -1076,7 +1076,7 @@ func PutArenaSegmentCompact(ctx context.Context, store Store, key SegmentKey, ar
 	return PutOwned(ctx, store, key, raw)
 }
 
-func copyFileRangeAt(dst *os.File, dstOff int64, src *os.File, srcOff, length int64) error {
+func preadPwriteCopyRangeAt(dst *os.File, dstOff int64, src *os.File, srcOff, length int64) error {
 	if dst == nil || src == nil {
 		return os.ErrClosed
 	}

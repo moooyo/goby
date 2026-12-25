@@ -306,3 +306,76 @@ pub unsafe fn vulkan_frame_sem_value(frame: *const goby_libav::ffi::AVFrame) -> 
     }
     ffi::goby_pl_vulkan_frame_sem_value(frame.cast::<ffi::AVFrame>())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use goby_libav::{ffi as av, AvFrame};
+
+    #[test]
+    fn copy_color_props_preserves_hdr_mdcv_cll_and_strips_on_sdr_tonemap() {
+        unsafe {
+            let mut src = AvFrame::alloc().expect("alloc src frame");
+            let mut dst = AvFrame::alloc().expect("alloc dst frame");
+            let sp = src.as_mut_ptr();
+            let dp = dst.as_mut_ptr();
+
+            (*sp).color_primaries = av::AVCOL_PRI_BT2020;
+            (*sp).color_trc = av::AVCOL_TRC_SMPTE2084;
+            (*sp).colorspace = av::AVCOL_SPC_BT2020_NCL;
+            (*sp).color_range = av::AVCOL_RANGE_MPEG;
+
+            let mdcv_payload = [0x42u8; std::mem::size_of::<av::AVMasteringDisplayMetadata>()];
+            let mdcv_sd = av::av_frame_new_side_data(
+                sp,
+                av::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+                mdcv_payload.len(),
+            );
+            assert!(!mdcv_sd.is_null());
+            ptr::copy_nonoverlapping(mdcv_payload.as_ptr(), (*mdcv_sd).data, mdcv_payload.len());
+
+            let cll_payload = [0x24u8; std::mem::size_of::<av::AVContentLightMetadata>()];
+            let cll_sd = av::av_frame_new_side_data(
+                sp,
+                av::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+                cll_payload.len(),
+            );
+            assert!(!cll_sd.is_null());
+            ptr::copy_nonoverlapping(cll_payload.as_ptr(), (*cll_sd).data, cll_payload.len());
+
+            // Pre-seed stale Dolby Vision RPU side data on dst to ensure PreserveHDR strips it.
+            let stale_rpu = av::av_frame_new_side_data(dp, av::AV_FRAME_DATA_DOVI_RPU_BUFFER, 4);
+            assert!(!stale_rpu.is_null());
+
+            // PreserveHDR (strip_hdr = 0): copies color tags + MDCV + CLL and drops DV RPU.
+            ffi::goby_pl_copy_color_props(dp.cast::<ffi::AVFrame>(), sp.cast::<ffi::AVFrame>(), 0);
+            assert_eq!((*dp).color_primaries, av::AVCOL_PRI_BT2020);
+            assert_eq!((*dp).color_trc, av::AVCOL_TRC_SMPTE2084);
+            assert_eq!((*dp).colorspace, av::AVCOL_SPC_BT2020_NCL);
+            assert_eq!((*dp).color_range, av::AVCOL_RANGE_MPEG);
+            assert!(av::av_frame_get_side_data(dp, av::AV_FRAME_DATA_DOVI_RPU_BUFFER).is_null());
+
+            let got_mdcv =
+                av::av_frame_get_side_data(dp, av::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+            assert!(!got_mdcv.is_null());
+            assert_eq!(
+                std::slice::from_raw_parts((*got_mdcv).data, (*got_mdcv).size as usize),
+                &mdcv_payload[..]
+            );
+            let got_cll = av::av_frame_get_side_data(dp, av::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+            assert!(!got_cll.is_null());
+            assert_eq!(
+                std::slice::from_raw_parts((*got_cll).data, (*got_cll).size as usize),
+                &cll_payload[..]
+            );
+
+            // Tone-mapped SDR (strip_hdr = 1): strips MDCV and CLL cleanly.
+            ffi::goby_pl_copy_color_props(dp.cast::<ffi::AVFrame>(), sp.cast::<ffi::AVFrame>(), 1);
+            assert!(
+                av::av_frame_get_side_data(dp, av::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)
+                    .is_null()
+            );
+            assert!(av::av_frame_get_side_data(dp, av::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL).is_null());
+        }
+    }
+}

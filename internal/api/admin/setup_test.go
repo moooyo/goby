@@ -19,6 +19,7 @@ import (
 	"github.com/moooyo/goby/internal/api/httpedge"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
@@ -513,6 +514,18 @@ func (r *memAdminIdentityRepo) UpdateUserPolicy(_ context.Context, userID int64,
 func (r *memAdminIdentityRepo) CreateSession(_ context.Context, s identity.Session, tokenHash []byte) (identity.Session, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if s.ExpectedAuthGen > 0 {
+		u, ok := r.users[s.UserID]
+		if !ok {
+			return identity.Session{}, identity.ErrUnauthorized
+		}
+		if u.Disabled {
+			return identity.Session{}, identity.ErrDisabled
+		}
+		if u.AuthGen != s.ExpectedAuthGen {
+			return identity.Session{}, identity.ErrUnauthorized
+		}
+	}
 	r.nextSessID++
 	s.ID = r.nextSessID
 	r.sessions[string(tokenHash)] = s
@@ -703,5 +716,44 @@ func TestSetupInitializeRollsBackLibraryOnCreateUserFailure(t *testing.T) {
 	}
 	if len(libs) != 0 {
 		t.Fatalf("expected failed setup to roll back library, found %+v", libs)
+	}
+}
+
+func TestV13AdminMetricsActiveStreamsByTier(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	psSvc := playstate.NewService(nil, playstate.Config{NodeID: "metrics-node", ActiveTTL: 90 * time.Second, Now: nowFn})
+	if _, err := psSvc.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{AuthSessionID: 1, UserID: 7, ItemID: 101, Tier: "direct_play", Now: now}); err != nil {
+		t.Fatalf("AdmitPlayback #1: %v", err)
+	}
+	if _, err := psSvc.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{AuthSessionID: 2, UserID: 8, ItemID: 102, Tier: "transcode", Now: now}); err != nil {
+		t.Fatalf("AdmitPlayback #2: %v", err)
+	}
+
+	routes := NewHandler(Config{
+		NodeID:       "metrics-node",
+		MetricsToken: "scrape-token",
+		Playstate:    psSvc,
+		Now:          nowFn,
+	}).Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/v1/metrics", nil)
+	req.Header.Set("Authorization", "Bearer scrape-token")
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"goby_playback_active_streams 2",
+		`goby_playback_active_streams_by_tier{tier="direct_play"} 1`,
+		`goby_playback_active_streams_by_tier{tier="transcode"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		}
 	}
 }

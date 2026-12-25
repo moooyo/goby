@@ -63,6 +63,14 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
   const lastDeepLinkedIdRef = useRef<number | undefined>(initialItemId);
   const activeItemIdRef = useRef<number | null>(activeItemId);
   activeItemIdRef.current = activeItemId;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const reportError = useCallback(
     (msg: string | null, toast = false) => {
@@ -125,6 +133,8 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
       setItemIdInput(String(itemId));
       lastDeepLinkedIdRef.current = itemId;
       setActionError(null);
+      setUnlocking(false);
+      setSplitting(false);
       setArtworkBusySlot(null);
       setReidApplyingKey(null);
       setSplitResult(null);
@@ -180,17 +190,29 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
         doc: updated,
         detail: prev?.detail ?? null,
       }));
-      setPendingConfirm(null);
+      if (!mountedRef.current) {
+        return;
+      }
+      if (activeItemIdRef.current === itemId) {
+        setPendingConfirm(null);
+      }
       const msg = unlockAll
         ? `已解锁条目 #${updated.item_id} 的全部元数据字段。`
         : `已解锁条目 #${updated.item_id} 的 ${fields.length} 项字段（当前剩余 ${updated.locked_fields.length} 项锁定）。`;
       pushToast('ok', msg);
     } catch (err: unknown) {
+      if (!mountedRef.current) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '解锁元数据字段失败。';
-      reportError(msg, true);
-      setPendingConfirm(null);
+      if (activeItemIdRef.current === itemId) {
+        reportError(msg, true);
+        setPendingConfirm(null);
+      }
     } finally {
-      setUnlocking(false);
+      if (mountedRef.current && activeItemIdRef.current === itemId) {
+        setUnlocking(false);
+      }
     }
   }
 
@@ -300,6 +322,7 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
   }
 
   async function executeMerge(targetId: number, sourceIds: number[]) {
+    const startItemId = activeItemIdRef.current;
     setMerging(true);
     setActionError(null);
     try {
@@ -307,17 +330,31 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
         target_item_id: targetId,
         source_item_ids: sourceIds,
       });
-      setPendingConfirm(null);
-      setMergeResetNonce((n) => n + 1);
+      queryCache.invalidateMany([['metadata', 'item', res.target_item_id], 'diagnostics']);
+      if (!mountedRef.current) {
+        return;
+      }
+      const sameContext =
+        activeItemIdRef.current === startItemId || activeItemIdRef.current === targetId;
+      if (sameContext) {
+        setPendingConfirm(null);
+        setMergeResetNonce((n) => n + 1);
+      }
       const msg = `已将 ${res.merged_source_ids.length} 个来源条目合并到 #${res.target_item_id}：迁移 ${res.moved_versions} 个版本、合并 ${res.merged_playstates} 条观看进度。`;
       pushToast('ok', msg);
-      queryCache.invalidateMany([['metadata', 'item', res.target_item_id], 'diagnostics']);
     } catch (err: unknown) {
+      if (!mountedRef.current) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '合并媒体条目失败。';
-      reportError(msg, true);
-      setPendingConfirm(null);
+      if (activeItemIdRef.current === startItemId || activeItemIdRef.current === targetId) {
+        reportError(msg, true);
+        setPendingConfirm(null);
+      }
     } finally {
-      setMerging(false);
+      if (mountedRef.current) {
+        setMerging(false);
+      }
     }
   }
 
@@ -329,11 +366,6 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
         version_id: versionId,
         title: newTitle,
       });
-      setSplitResult(res);
-      setPendingConfirm(null);
-      setSplitResetNonce((n) => n + 1);
-      const msg = `已将版本 #${res.moved_version_id} 从条目 #${res.source_item_id} 拆分为新条目 #${res.new_item_id}（已复制 ${res.copied_playstates} 条观看进度）。`;
-      pushToast('ok', msg);
       void client
         .getCatalogItem(sourceItemId)
         .then((det) => {
@@ -342,12 +374,29 @@ export function MetadataPage({ client, initialItemId, onItemLoaded }: MetadataPa
           );
         })
         .catch(() => {});
+      if (!mountedRef.current) {
+        return;
+      }
+      if (activeItemIdRef.current === sourceItemId) {
+        setSplitResult(res);
+        setPendingConfirm(null);
+        setSplitResetNonce((n) => n + 1);
+      }
+      const msg = `已将版本 #${res.moved_version_id} 从条目 #${res.source_item_id} 拆分为新条目 #${res.new_item_id}（已复制 ${res.copied_playstates} 条观看进度）。`;
+      pushToast('ok', msg);
     } catch (err: unknown) {
+      if (!mountedRef.current) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '拆分媒体版本失败。';
-      reportError(msg, true);
-      setPendingConfirm(null);
+      if (activeItemIdRef.current === sourceItemId) {
+        reportError(msg, true);
+        setPendingConfirm(null);
+      }
     } finally {
-      setSplitting(false);
+      if (mountedRef.current && activeItemIdRef.current === sourceItemId) {
+        setSplitting(false);
+      }
     }
   }
 

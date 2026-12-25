@@ -18,6 +18,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -603,6 +604,103 @@ func TestEmbyDeviceProfileFidelityConditions(t *testing.T) {
 	}
 	if got := chooseExternalSubtitleFormat("ass", "ja", "mp4", dp.SubtitleProfiles); got != "vtt" {
 		t.Fatalf("expected vtt fallback for ja/mp4, got %q", got)
+	}
+}
+
+func TestV13TranslateCodecProfilesGlobal10BitAndHDRInheritance(t *testing.T) {
+	dp := &embyDeviceProfile{
+		Name: "Apple TV 4K",
+		DirectPlayProfiles: []embyDirectPlayProfile{
+			{Type: "Video", Container: "mkv,mp4", VideoCodec: "h264,hevc,av1", AudioCodec: "aac,eac3"},
+		},
+		CodecProfiles: []embyCodecProfile{
+			{
+				// Global profile (empty Codec) declares 10-bit + HDR10/HLG/DOVI.
+				Type: "Video",
+				Conditions: []embyProfileCondition{
+					{Condition: "LessThanEqual", Property: "VideoBitDepth", Value: "10"},
+					{Condition: "EqualsAny", Property: "VideoRangeType", Value: "SDR|HDR10|HLG|DOVI"},
+				},
+			},
+			{
+				// Codec-specific HEVC profile only sets level ceiling (omits VideoRangeType/VideoBitDepth).
+				Type:  "Video",
+				Codec: "hevc",
+				Conditions: []embyProfileCondition{
+					{Condition: "LessThanEqual", Property: "VideoLevel", Value: "153"},
+				},
+			},
+			{
+				// Codec-specific AV1 profile only sets resolution ceiling.
+				Type:  "Video",
+				Codec: "av1",
+				Conditions: []embyProfileCondition{
+					{Condition: "LessThanEqual", Property: "Width", Value: "3840"},
+					{Condition: "LessThanEqual", Property: "Height", Value: "2160"},
+				},
+			},
+			{
+				// Codec-specific H.264 profile only sets level ceiling (must NOT inherit 10-bit Hi10P).
+				Type:  "Video",
+				Codec: "h264",
+				Conditions: []embyProfileCondition{
+					{Condition: "LessThanEqual", Property: "VideoLevel", Value: "41"},
+				},
+			},
+			{
+				// Codec-specific VP9 explicitly restricts VideoRangeType to SDR and denies 10-bit.
+				Type:  "Video",
+				Codec: "vp9",
+				Conditions: []embyProfileCondition{
+					{Condition: "EqualsAny", Property: "VideoRangeType", Value: "SDR"},
+					{Condition: "NotEquals", Property: "VideoBitDepth", Value: "10"},
+				},
+			},
+		},
+	}
+
+	cap := translateDeviceProfile(dp, playbackInfoRequest{})
+	if !cap.Supports10Bit || !cap.SupportsHDR || !cap.SupportsDV {
+		t.Fatalf("expected global Supports10Bit/SupportsHDR/SupportsDV all true, got %+v", cap)
+	}
+
+	hevc := cap.VideoConstraints["hevc"]
+	if !hevc.SupportsHDR || !hevc.SupportsDV || hevc.MaxBitDepth != 10 || hevc.MaxWidth != 3840 || hevc.MaxHeight != 2160 {
+		t.Fatalf("hevc constraint did not inherit global HDR/DV/10-bit: %+v", hevc)
+	}
+	av1 := cap.VideoConstraints["av1"]
+	if !av1.SupportsHDR || !av1.SupportsDV || av1.MaxBitDepth != 10 || av1.MaxWidth != 3840 || av1.MaxHeight != 2160 {
+		t.Fatalf("av1 constraint did not inherit global HDR/DV/10-bit: %+v", av1)
+	}
+	h264 := cap.VideoConstraints["h264"]
+	if h264.MaxBitDepth != 0 {
+		t.Fatalf("h264 must not inherit global 10-bit MaxBitDepth, got %+v", h264)
+	}
+	vp9 := cap.VideoConstraints["vp9"]
+	if vp9.SupportsHDR || vp9.SupportsDV || vp9.MaxBitDepth != 8 {
+		t.Fatalf("explicitly denied vp9 constraint unexpectedly inherited global capabilities: %+v", vp9)
+	}
+
+	// Verify planner chooses DirectPlay (not transcode) for 4K 10-bit HDR10 HEVC MKV.
+	plan, err := playback.Plan(playback.PlanRequest{
+		Asset: playback.AssetDescriptor{
+			AssetID:    1,
+			Container:  "mkv",
+			DurationMS: 600_000,
+			Video: &playback.VideoStream{
+				Codec:    "hevc",
+				Width:    3840,
+				Height:   2160,
+				BitDepth: 10,
+				HDR:      true,
+			},
+			AudioStreams: []playback.AudioStream{{Index: 1, Codec: "eac3", Channels: 6, IsDefault: true}},
+		},
+		Client:         cap,
+		AllowTranscode: true,
+	})
+	if err != nil || plan.Tier != playback.TierDirectPlay {
+		t.Fatalf("4K 10-bit HDR10 HEVC plan = (%+v, %v), want TierDirectPlay", plan, err)
 	}
 }
 

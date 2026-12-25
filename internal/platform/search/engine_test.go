@@ -641,21 +641,178 @@ func TestOffLockCopyOnWriteCompactionConcurrentSearch(t *testing.T) {
 	close(stop)
 	readerWG.Wait()
 
-	// Verify tombstones were cleared, slots recycled, and only library 2 survives.
+	// Verify tombstones were cleared, docs densified, and only library 2 survives.
 	c.indexMu.RLock()
 	remainingTombstones := len(c.idx.tombstonedSlots)
-	recycledSlots := len(c.idx.freeSlots)
+	docsLen := len(c.idx.docs)
 	docCount := c.idx.docCount
 	c.indexMu.RUnlock()
-	if remainingTombstones != 0 || recycledSlots != 200 || docCount != 200 {
-		t.Fatalf("post-compaction state: tombstones=%d freeSlots=%d docCount=%d, want (0, 200, 200)",
-			remainingTombstones, recycledSlots, docCount)
+	if remainingTombstones != 0 || docsLen != 200 || docCount != 200 {
+		t.Fatalf("post-compaction state: tombstones=%d len(docs)=%d docCount=%d, want (0, 200, 200)",
+			remainingTombstones, docsLen, docCount)
 	}
 	if ids, _ := c.Search(ctx, openSearchQuery("Chronicle")); len(ids) != 0 {
 		t.Fatalf("deleted Chronicle docs still matched: %v", ids)
 	}
 	if ids, _ := c.Search(ctx, openSearchQuery("Survivor 050")); !slices.Equal(ids, []int64{1050}) {
 		t.Fatalf("surviving doc search = %v, want [1050]", ids)
+	}
+}
+
+func assertPostingListsStrictlySorted(t *testing.T, idx *memIndex, requireAllAlive bool) {
+	t.Helper()
+	checkFreq := func(name string, m map[string][]freqPosting) {
+		for term, list := range m {
+			for i, p := range list {
+				if int(p.docID) >= len(idx.docs) {
+					t.Fatalf("%s[%q][%d].docID=%d out of range len(docs)=%d", name, term, i, p.docID, len(idx.docs))
+				}
+				if i > 0 && list[i-1].docID >= p.docID {
+					t.Fatalf("%s[%q] not strictly sorted at %d: %d >= %d", name, term, i, list[i-1].docID, p.docID)
+				}
+				if requireAllAlive && !idx.docs[p.docID].alive {
+					t.Fatalf("%s[%q][%d].docID=%d points to dead slot after densification", name, term, i, p.docID)
+				}
+			}
+		}
+	}
+	checkBasic := func(name string, m map[string][]uint32) {
+		for term, list := range m {
+			for i, docID := range list {
+				if int(docID) >= len(idx.docs) {
+					t.Fatalf("%s[%q][%d].docID=%d out of range len(docs)=%d", name, term, i, docID, len(idx.docs))
+				}
+				if i > 0 && list[i-1] >= docID {
+					t.Fatalf("%s[%q] not strictly sorted at %d: %d >= %d", name, term, i, list[i-1], docID)
+				}
+				if requireAllAlive && !idx.docs[docID].alive {
+					t.Fatalf("%s[%q][%d].docID=%d points to dead slot after densification", name, term, i, docID)
+				}
+			}
+		}
+	}
+	checkFreq("title", idx.titlePostings)
+	checkFreq("orig", idx.origTitlePostings)
+	checkFreq("extra", idx.extraPostings)
+	checkBasic("prefix", idx.titlePrefixPostings)
+	checkBasic("titleCJK", idx.titleCJKPostings)
+	checkBasic("extraCJK", idx.extraCJKPostings)
+}
+
+func TestMonotonicDocIDAllocationAndDensifyingCompaction(t *testing.T) {
+	ctx := context.Background()
+	c := NewClient(Config{})
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = c.Close(ctx) }()
+
+	// Seed 400 documents sharing common terms so posting lists are long.
+	const total = 400
+	seed := make([]Document, total)
+	for i := range total {
+		d := makeTestDoc(int64(i+1), fmt.Sprintf("Common Saga Chapter %04d 星辰", i+1))
+		d.OriginalTitle = fmt.Sprintf("Saga Orig %04d", i+1)
+		d.EntityNames = []string{"Shared Director", fmt.Sprintf("Actor %04d", i+1)}
+		seed[i] = d
+	}
+	if err := c.InsertBatch(ctx, seed, true); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Small selective update/delete cycle (below densify threshold) must allocate
+	// strictly monotonic docIDs (never reusing deleted low slots) and keep all
+	// posting lists strictly sorted.
+	if err := c.DeleteItems(ctx, []int64{1, 2, 3, 4, 5}, true); err != nil {
+		t.Fatalf("DeleteItems: %v", err)
+	}
+	prevLen := uint32(len(c.idx.docs))
+	if err := c.UpsertBatch(ctx, []Document{makeTestDoc(1, "Common Saga Rebooted 0001")}, true); err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
+	}
+	c.indexMu.RLock()
+	newDocID := c.idx.itemToDoc[1]
+	assertPostingListsStrictlySorted(t, c.idx, false)
+	c.indexMu.RUnlock()
+	if newDocID < prevLen {
+		t.Fatalf("expected strictly monotonic docID >= %d, got %d", prevLen, newDocID)
+	}
+
+	// Heavy upsert/delete churn across multiple rounds triggers off-lock COW
+	// densifying compaction, reclaiming dead holes and remapping docIDs cleanly.
+	for round := range 6 {
+		batch := make([]Document, 80)
+		for i := range batch {
+			id := int64((round*37+i)%total + 1)
+			d := makeTestDoc(id, fmt.Sprintf("Common Saga Round%d Item%04d 星辰", round, id))
+			d.OriginalTitle = fmt.Sprintf("Saga Orig Round%d %04d", round, id)
+			d.EntityNames = []string{"Shared Director"}
+			batch[i] = d
+		}
+		if err := c.UpsertBatch(ctx, batch, true); err != nil {
+			t.Fatalf("UpsertBatch round %d: %v", round, err)
+		}
+		c.indexMu.RLock()
+		assertPostingListsStrictlySorted(t, c.idx, c.idx.deadSlots() == 0)
+		c.indexMu.RUnlock()
+	}
+
+	// Delete 200 items (> 25% and >= compactMinTombstones when combined or via dirtyAll)
+	// and verify densifying compaction shrinks len(docs) down to exact docCount.
+	bulkDel := make([]int64, 0, 260)
+	for i := 1; i <= 260; i++ {
+		bulkDel = append(bulkDel, int64(i))
+	}
+	if err := c.DeleteItems(ctx, bulkDel, true); err != nil {
+		t.Fatalf("bulk DeleteItems: %v", err)
+	}
+
+	c.indexMu.RLock()
+	gotDocsLen := len(c.idx.docs)
+	gotDocCount := c.idx.docCount
+	gotTombstones := len(c.idx.tombstonedSlots)
+	assertPostingListsStrictlySorted(t, c.idx, true)
+	c.indexMu.RUnlock()
+
+	wantSurvivors := total - 260
+	if gotDocCount != wantSurvivors || gotDocsLen != wantSurvivors || gotTombstones != 0 {
+		t.Fatalf("after densify: docCount=%d len(docs)=%d tombstones=%d, want (%d, %d, 0)",
+			gotDocCount, gotDocsLen, gotTombstones, wantSurvivors, wantSurvivors)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("Common Saga")); len(ids) == 0 {
+		t.Fatal("expected surviving docs to match Common Saga after densifying compaction")
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("0350")); !slices.Equal(ids, []int64{350}) {
+		t.Fatalf("Search surviving doc 350 = %v, want [350]", ids)
+	}
+	if ids, _ := c.Search(ctx, openSearchQuery("0010")); len(ids) != 0 {
+		t.Fatalf("Search deleted doc 10 = %v, want []", ids)
+	}
+}
+
+func BenchmarkUpsertChurnMonotonicDocID(b *testing.B) {
+	ctx := b.Context()
+	const total = 4000
+	seed := make([]Document, total)
+	for i := range total {
+		seed[i] = makeTestDoc(int64(i+1), fmt.Sprintf("Common Shared Term Film %05d", i+1))
+	}
+	c := NewClient(Config{})
+	if err := c.Start(ctx); err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = c.Close(ctx) }()
+	if err := c.InsertBatch(ctx, seed, true); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	for i := range b.N {
+		id := int64(i%total + 1)
+		doc := makeTestDoc(id, fmt.Sprintf("Common Shared Term Film %05d Rev%d", id, i))
+		if err := c.UpsertBatch(ctx, []Document{doc}, true); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

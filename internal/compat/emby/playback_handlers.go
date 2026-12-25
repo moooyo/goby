@@ -123,6 +123,7 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	planned, err := a.playbackFacade.PlanAllSources(r.Context(), playback.AllSourcesRequest{
 		PlaybackID:           playbackID,
 		SkipConcurrencyCheck: isProbeOnly || a.playstate != nil,
+		ProbeOnly:            isProbeOnly,
 		Protocol:             "emby",
 		Principal:            principal,
 		Access:               access,
@@ -382,6 +383,10 @@ func (a *Adapter) serveDirectStream(w http.ResponseWriter, r *http.Request, isAu
 	}
 	if needsTranscode {
 		writeEmbyError(w, http.StatusNotImplemented, "progressive transcoding is unsupported; use HLS transcoding")
+		return
+	}
+	if principal.User.MaxBitrateBPS > 0 && asset.BitrateBPS > principal.User.MaxBitrateBPS && !principal.User.AllowDownload {
+		writeEmbyError(w, http.StatusForbidden, "asset bitrate exceeds user maximum streaming bitrate")
 		return
 	}
 

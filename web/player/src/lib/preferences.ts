@@ -241,6 +241,26 @@ const LOCAL_PLAYBACK_PREFS_KEY = 'goby.player.local.prefs.v1';
 export interface PreferenceStorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+let activePreferenceUserId: number | null = null;
+
+function normalizeUserId(userId: number | null | undefined): number | null {
+  return typeof userId === 'number' && Number.isSafeInteger(userId) && userId > 0 ? userId : null;
+}
+
+export function setActivePreferenceUserId(userId: number | null): void {
+  activePreferenceUserId = normalizeUserId(userId);
+}
+
+export function getActivePreferenceUserId(): number | null {
+  return activePreferenceUserId;
+}
+
+export function scopedPreferenceStorageKey(baseKey: string, userId?: number | null): string {
+  const resolved = userId !== undefined ? normalizeUserId(userId) : activePreferenceUserId;
+  return resolved !== null ? `${baseKey}:${resolved}` : baseKey;
 }
 
 function getBrowserLocalStorage(): PreferenceStorageLike | null {
@@ -272,10 +292,11 @@ function normalizeLocalPlaybackPrefs(raw: Partial<LocalPlaybackPrefs> | null | u
 
 export function loadLocalPlaybackPrefs(
   storage: PreferenceStorageLike | null = getBrowserLocalStorage(),
+  userId?: number | null,
 ): LocalPlaybackPrefs {
   if (!storage) return { ...DEFAULT_LOCAL_PLAYBACK_PREFS };
   try {
-    const raw = storage.getItem(LOCAL_PLAYBACK_PREFS_KEY);
+    const raw = storage.getItem(scopedPreferenceStorageKey(LOCAL_PLAYBACK_PREFS_KEY, userId));
     if (!raw) return { ...DEFAULT_LOCAL_PLAYBACK_PREFS };
     const parsed = JSON.parse(raw) as Partial<LocalPlaybackPrefs>;
     return normalizeLocalPlaybackPrefs(parsed);
@@ -287,16 +308,31 @@ export function loadLocalPlaybackPrefs(
 export function saveLocalPlaybackPrefs(
   patch: Partial<LocalPlaybackPrefs>,
   storage: PreferenceStorageLike | null = getBrowserLocalStorage(),
+  userId?: number | null,
 ): LocalPlaybackPrefs {
-  const current = loadLocalPlaybackPrefs(storage);
+  const current = loadLocalPlaybackPrefs(storage, userId);
   const next = normalizeLocalPlaybackPrefs({ ...current, ...patch });
   if (storage) {
     try {
-      storage.setItem(LOCAL_PLAYBACK_PREFS_KEY, JSON.stringify(next));
+      storage.setItem(
+        scopedPreferenceStorageKey(LOCAL_PLAYBACK_PREFS_KEY, userId),
+        JSON.stringify(next),
+      );
     } catch {
       // Ignore storage quota or private-mode write failures.
     }
   }
   return next;
+}
+
+export function clearLegacyLocalPlaybackPrefs(
+  storage: PreferenceStorageLike | null = getBrowserLocalStorage(),
+): void {
+  if (!storage || typeof storage.removeItem !== 'function') return;
+  try {
+    storage.removeItem(LOCAL_PLAYBACK_PREFS_KEY);
+  } catch {
+    // Ignore restricted storage environments.
+  }
 }
 

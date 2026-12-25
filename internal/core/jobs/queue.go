@@ -42,20 +42,33 @@ const (
 		DO NOTHING`
 
 	pgClaimNextSQL = `
-		WITH next_job AS (
-			SELECT id
-			FROM jobs
-			WHERE state = 'queued'
-			  AND kind = ANY($1::text[])
-			  AND run_after <= now()
-			  AND NOT EXISTS (
-			      SELECT 1 FROM jobs r
-			      WHERE r.state = 'running'
-			        AND r.kind = jobs.kind
-			        AND r.resource_key = jobs.resource_key
-			  )
-			ORDER BY priority ASC, run_after ASC, id ASC
-			FOR UPDATE SKIP LOCKED
+		WITH candidates AS MATERIALIZED (
+			SELECT c.id, c.priority, c.run_after
+			FROM (
+				SELECT DISTINCT kind
+				FROM unnest($1::text[]) AS t(kind)
+			) k
+			CROSS JOIN LATERAL (
+				SELECT jobs.id, jobs.priority, jobs.run_after
+				FROM jobs
+				WHERE jobs.state = 'queued'
+				  AND jobs.kind = k.kind
+				  AND jobs.run_after <= now()
+				  AND NOT EXISTS (
+				      SELECT 1 FROM jobs r
+				      WHERE r.state = 'running'
+				        AND r.kind = jobs.kind
+				        AND r.resource_key = jobs.resource_key
+				  )
+				ORDER BY jobs.priority ASC, jobs.run_after ASC, jobs.id ASC
+				FOR UPDATE OF jobs SKIP LOCKED
+				LIMIT 1
+			) c
+		),
+		next_job AS (
+			SELECT c.id
+			FROM candidates c
+			ORDER BY c.priority ASC, c.run_after ASC, c.id ASC
 			LIMIT 1
 		)
 		UPDATE jobs j
@@ -66,6 +79,7 @@ const (
 		    updated_at = now()
 		FROM next_job
 		WHERE j.id = next_job.id
+		  AND j.state = 'queued'
 		RETURNING j.id, j.kind, j.resource_key, j.priority, j.state, j.payload,
 		          j.attempts, j.max_attempts, j.run_after, j.lease_owner,
 		          j.lease_until, j.last_error, j.created_at, j.updated_at`

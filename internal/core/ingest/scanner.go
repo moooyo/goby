@@ -58,12 +58,14 @@ type ScannedAsset struct {
 	Fingerprint      string
 	Parsed           ParsedMedia
 	Facts            probe.AssetFacts
-	SidecarSubtitles []string
-	SidecarMetadata  []string
-	SidecarPosters   []string
-	SidecarBackdrops []string
-	SidecarDigest    string
-	MediaRevision    int32
+	SidecarSubtitles      []string
+	SidecarMetadata       []string
+	SidecarPosters        []string
+	SidecarBackdrops      []string
+	SeriesHasLocalSidecar bool
+	SeasonHasLocalSidecar bool
+	SidecarDigest         string
+	MediaRevision         int32
 }
 
 // IngestBatch carries a bounded batch of probed assets (and optional missing paths)
@@ -442,11 +444,13 @@ type probeTask struct {
 	existing         ExistingAsset
 	hasParsed        bool
 	parsed           ParsedMedia // populated inline when pre-parsed for sidecar grouping
-	sidecarSubtitles []string
-	sidecarMetadata  []string
-	sidecarPosters   []string
-	sidecarBackdrops []string
-	sidecarDigest    string
+	sidecarSubtitles      []string
+	sidecarMetadata       []string
+	sidecarPosters        []string
+	sidecarBackdrops      []string
+	seriesHasLocalSidecar bool
+	seasonHasLocalSidecar bool
+	sidecarDigest         string
 }
 
 type touchedItemSet struct {

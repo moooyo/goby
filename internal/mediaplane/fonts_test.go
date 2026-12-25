@@ -610,3 +610,101 @@ func TestServeSubtitleFontCachesDeterministicPassthroughs(t *testing.T) {
 		t.Fatalf("subset>=orig invoked subsetter %d times across 4 requests, want 1", subsetCalls.Load())
 	}
 }
+
+func TestPlanSubtitleFontURLsParallelColdScanBoundedConcurrencyAndOrder(t *testing.T) {
+	ctx := context.Background()
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	store := blob.NewMemoryStore()
+
+	assKey, _, err := store.Put(ctx, strings.NewReader("[Script Info]\nTitle: ParallelFonts\n"))
+	if err != nil {
+		t.Fatalf("put ass: %v", err)
+	}
+	referenced := []string{"Font0", "Font1", "Font2", "Font3", "Font4", "Font5"}
+	sidecar, _ := json.Marshal(subtitle.ASSFontAnalysis{
+		ReferencedFonts: referenced,
+		Codepoints:      []uint32{'A', 'B'},
+	})
+	if err := blob.PutSidecar(ctx, store, assKey, blob.SidecarASSFonts, sidecar); err != nil {
+		t.Fatalf("PutSidecar: %v", err)
+	}
+
+	attachments := make([]AttachmentMeta, len(referenced))
+	keys := make([]string, len(referenced))
+	for i, name := range referenced {
+		// Encode the font name inside the raw bytes so our mock scanner returns the matching face.
+		raw := append([]byte{0x00, 0x01, 0x00, 0x00}, []byte(name)...)
+		k, _, perr := store.Put(ctx, bytes.NewReader(raw))
+		if perr != nil {
+			t.Fatalf("put font %d: %v", i, perr)
+		}
+		keys[i] = k
+		attachments[i] = AttachmentMeta{
+			Filename: name + ".ttf",
+			MimeType: "font/ttf",
+			BlobKey:  k,
+		}
+	}
+
+	svc, err := NewService(Config{
+		Signer:       signer,
+		DerivedBlobs: store,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	var (
+		inFlight atomic.Int32
+		maxConc  atomic.Int32
+	)
+	reachedParallel := make(chan struct{})
+	var parallelOnce sync.Once
+	svc.SetExternalFontNameScanner(func(_ context.Context, _ *os.File, data []byte) ([]subtitle.FontFaceNames, bool, error) {
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			prev := maxConc.Load()
+			if cur <= prev || maxConc.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if cur >= 2 {
+			parallelOnce.Do(func() { close(reachedParallel) })
+		}
+		select {
+		case <-reachedParallel:
+		case <-time.After(25 * time.Millisecond):
+		}
+		name := string(data[4:])
+		return []subtitle.FontFaceNames{{FaceIndex: 0, Names: []string{name}}}, true, nil
+	})
+
+	asset := AssetMeta{
+		AssetID:       88,
+		MediaRevision: 1,
+		Attachments:   attachments,
+	}
+	sub := SubtitleMeta{Index: 3, Codec: "ass", BlobKey: assKey}
+	urls := svc.PlanSubtitleFontURLs(ctx, asset, sub, "test-ticket")
+
+	if len(urls) != len(keys) {
+		t.Fatalf("PlanSubtitleFontURLs returned %d URLs, want %d: %v", len(urls), len(keys), urls)
+	}
+	for i, k := range keys {
+		wantPrefix := "/media/v1/assets/88/sub/3/fonts/" + k + "?"
+		if !strings.HasPrefix(urls[i], wantPrefix) {
+			t.Fatalf("url[%d] = %q, want prefix %q (original attachment order must be preserved)", i, urls[i], wantPrefix)
+		}
+	}
+	if peak := maxConc.Load(); peak < 2 || peak > 4 {
+		t.Fatalf("cold font name scan peak concurrency = %d, want in [2, 4]", peak)
+	}
+}

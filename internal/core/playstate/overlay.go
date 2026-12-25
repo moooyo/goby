@@ -259,6 +259,10 @@ func (o *liveOverlay) applyState(userID, itemID int64, state OverlayState) {
 	sh.mu.Lock()
 	u, overflow := o.ensureUserLocked(sh, userID)
 	o.pruneExpiredLocked(u, now)
+	if existing, ok := u.deltas[itemID]; ok && existing.entry.State.LastPlayedUnix > state.LastPlayedUnix {
+		state.PositionMS = existing.entry.State.PositionMS
+		state.LastPlayedUnix = existing.entry.State.LastPlayedUnix
+	}
 	expiresAt := now.Add(o.entryTTL())
 	u.noteExpiry(expiresAt)
 	u.deltas[itemID] = overlayDelta{

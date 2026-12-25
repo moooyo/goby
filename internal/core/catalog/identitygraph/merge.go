@@ -1,4 +1,4 @@
-package catalog
+package identitygraph
 
 import (
 	"context"
@@ -13,16 +13,17 @@ import (
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
-type rawUserState struct {
-	userID            int64
-	watched           bool
-	positionMS        int64
-	playCount         int32
-	favorite          bool
-	lastPlayedAt      *time.Time
-	positionUpdatedAt *time.Time
-	watchedUpdatedAt  *time.Time
-	favoriteUpdatedAt *time.Time
+// RawUserState holds one user_item_state row participating in a lossless merge.
+type RawUserState struct {
+	UserID            int64
+	Watched           bool
+	PositionMS        int64
+	PlayCount         int32
+	Favorite          bool
+	LastPlayedAt      *time.Time
+	PositionUpdatedAt *time.Time
+	WatchedUpdatedAt  *time.Time
+	FavoriteUpdatedAt *time.Time
 }
 
 func maxTimePtr(a, b *time.Time) *time.Time {
@@ -45,53 +46,56 @@ func coalesceTimePtr(primary, fallback *time.Time) *time.Time {
 	return fallback
 }
 
-func mergeUserPlaystates(states []rawUserState) rawUserState {
+// MergeUserPlaystates losslessly combines multiple playstate records for one
+// user across merged catalog items.
+func MergeUserPlaystates(states []RawUserState) RawUserState {
 	if len(states) == 0 {
-		return rawUserState{}
+		return RawUserState{}
 	}
 	var watched, favorite bool
 	var playCount int32
 	var posUpdatedAt, watUpdatedAt, favUpdatedAt *time.Time
 	latest := states[0]
 	for i, st := range states {
-		watched = watched || st.watched
-		favorite = favorite || st.favorite
-		playCount += st.playCount
-		posUpdatedAt = maxTimePtr(posUpdatedAt, coalesceTimePtr(st.positionUpdatedAt, st.lastPlayedAt))
-		watUpdatedAt = maxTimePtr(watUpdatedAt, st.watchedUpdatedAt)
-		favUpdatedAt = maxTimePtr(favUpdatedAt, st.favoriteUpdatedAt)
-		if i > 0 && isNewerPlaystate(st.lastPlayedAt, st.positionMS, latest.lastPlayedAt, latest.positionMS) {
+		watched = watched || st.Watched
+		favorite = favorite || st.Favorite
+		playCount += st.PlayCount
+		posUpdatedAt = maxTimePtr(posUpdatedAt, coalesceTimePtr(st.PositionUpdatedAt, st.LastPlayedAt))
+		watUpdatedAt = maxTimePtr(watUpdatedAt, st.WatchedUpdatedAt)
+		favUpdatedAt = maxTimePtr(favUpdatedAt, st.FavoriteUpdatedAt)
+		if i > 0 && isNewerPlaystate(st.LastPlayedAt, st.PositionMS, latest.LastPlayedAt, latest.PositionMS) {
 			latest = st
 		}
 	}
-	posMS := latest.positionMS
+	posMS := latest.PositionMS
 	if watched {
 		posMS = 0
 	}
-	return rawUserState{
-		userID:            states[0].userID,
-		watched:           watched,
-		positionMS:        posMS,
-		playCount:         playCount,
-		favorite:          favorite,
-		lastPlayedAt:      latest.lastPlayedAt,
-		positionUpdatedAt: posUpdatedAt,
-		watchedUpdatedAt:  watUpdatedAt,
-		favoriteUpdatedAt: favUpdatedAt,
+	return RawUserState{
+		UserID:            states[0].UserID,
+		Watched:           watched,
+		PositionMS:        posMS,
+		PlayCount:         playCount,
+		Favorite:          favorite,
+		LastPlayedAt:      latest.LastPlayedAt,
+		PositionUpdatedAt: posUpdatedAt,
+		WatchedUpdatedAt:  watUpdatedAt,
+		FavoriteUpdatedAt: favUpdatedAt,
 	}
 }
 
-type rawCatalogMetadata struct {
-	itemID       int64
-	overview     string
-	tagline      string
-	studioNames  []string
-	genres       []string
-	tags         []string
-	ratings      map[string]any
-	artwork      map[string]any
-	extra        map[string]any
-	lockedFields []string
+// RawCatalogMetadata holds one catalog_items metadata snapshot participating in a merge.
+type RawCatalogMetadata struct {
+	ItemID       int64
+	Overview     string
+	Tagline      string
+	StudioNames  []string
+	Genres       []string
+	Tags         []string
+	Ratings      map[string]any
+	Artwork      map[string]any
+	Extra        map[string]any
+	LockedFields []string
 }
 
 func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, allIDs []int64) error {
@@ -106,30 +110,30 @@ func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, 
 	if err != nil {
 		return fmt.Errorf("catalog: load merge metadata: %w", err)
 	}
-	var targetMeta *rawCatalogMetadata
-	var sourceMetas []rawCatalogMetadata
+	var targetMeta *RawCatalogMetadata
+	var sourceMetas []RawCatalogMetadata
 	for rows.Next() {
 		var (
-			m                               rawCatalogMetadata
+			m                               RawCatalogMetadata
 			ratingsRaw, artworkRaw, extJSON []byte
 		)
 		if err := rows.Scan(
-			&m.itemID, &m.overview, &m.tagline, &m.studioNames, &m.genres, &m.tags,
-			&ratingsRaw, &artworkRaw, &extJSON, &m.lockedFields,
+			&m.ItemID, &m.Overview, &m.Tagline, &m.StudioNames, &m.Genres, &m.Tags,
+			&ratingsRaw, &artworkRaw, &extJSON, &m.LockedFields,
 		); err != nil {
 			rows.Close()
 			return fmt.Errorf("catalog: scan merge metadata: %w", err)
 		}
 		if len(ratingsRaw) > 0 {
-			_ = json.Unmarshal(ratingsRaw, &m.ratings)
+			_ = json.Unmarshal(ratingsRaw, &m.Ratings)
 		}
 		if len(artworkRaw) > 0 {
-			_ = json.Unmarshal(artworkRaw, &m.artwork)
+			_ = json.Unmarshal(artworkRaw, &m.Artwork)
 		}
 		if len(extJSON) > 0 {
-			_ = json.Unmarshal(extJSON, &m.extra)
+			_ = json.Unmarshal(extJSON, &m.Extra)
 		}
-		if m.itemID == targetItemID {
+		if m.ItemID == targetItemID {
 			cp := m
 			targetMeta = &cp
 		} else {
@@ -145,11 +149,11 @@ func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, 
 		return nil
 	}
 
-	merged := mergeCatalogMetadata(targetMeta, sourceMetas)
+	merged := MergeCatalogMetadata(targetMeta, sourceMetas)
 
-	ratingsBytes := marshalJSONObject(merged.ratings)
-	artworkBytes := marshalJSONObject(merged.artwork)
-	extraBytes := marshalJSONObject(merged.extra)
+	ratingsBytes := marshalJSONObject(merged.Ratings)
+	artworkBytes := marshalJSONObject(merged.Artwork)
+	extraBytes := marshalJSONObject(merged.Extra)
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE catalog_items
@@ -165,36 +169,38 @@ func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, 
 		    metadata_updated_at = now(),
 		    updated_at          = now()
 		WHERE id = $1`,
-		targetItemID, merged.overview, merged.tagline,
-		nonNilStrings(merged.studioNames), pg.NormalizeLowerTags(merged.genres), pg.NormalizeLowerTags(merged.tags),
+		targetItemID, merged.Overview, merged.Tagline,
+		nonNilStrings(merged.StudioNames), pg.NormalizeLowerTags(merged.Genres), pg.NormalizeLowerTags(merged.Tags),
 		string(ratingsBytes), string(artworkBytes), string(extraBytes),
-		nonNilStrings(merged.lockedFields),
+		nonNilStrings(merged.LockedFields),
 	); err != nil {
 		return fmt.Errorf("catalog: update merged metadata: %w", err)
 	}
 	return nil
 }
 
-func mergeCatalogMetadata(target *rawCatalogMetadata, sources []rawCatalogMetadata) rawCatalogMetadata {
-	out := rawCatalogMetadata{
-		ratings: make(map[string]any),
-		artwork: make(map[string]any),
-		extra:   make(map[string]any),
+// MergeCatalogMetadata merges source metadata into target while preserving
+// target's non-empty fields and locked_fields.
+func MergeCatalogMetadata(target *RawCatalogMetadata, sources []RawCatalogMetadata) RawCatalogMetadata {
+	out := RawCatalogMetadata{
+		Ratings: make(map[string]any),
+		Artwork: make(map[string]any),
+		Extra:   make(map[string]any),
 	}
 	locked := make(map[string]struct{})
 	if target != nil {
-		out.overview = target.overview
-		out.tagline = target.tagline
-		out.studioNames = append([]string(nil), target.studioNames...)
-		out.genres = append([]string(nil), target.genres...)
-		out.tags = normalizeBlockedTagsLower(target.tags)
-		out.lockedFields = append([]string(nil), target.lockedFields...)
-		for _, f := range target.lockedFields {
+		out.Overview = target.Overview
+		out.Tagline = target.Tagline
+		out.StudioNames = append([]string(nil), target.StudioNames...)
+		out.Genres = append([]string(nil), target.Genres...)
+		out.Tags = pg.NormalizeLowerTags(target.Tags)
+		out.LockedFields = append([]string(nil), target.LockedFields...)
+		for _, f := range target.LockedFields {
 			locked[strings.ToLower(strings.TrimSpace(f))] = struct{}{}
 		}
-		maps.Copy(out.ratings, target.ratings)
-		maps.Copy(out.artwork, target.artwork)
-		maps.Copy(out.extra, target.extra)
+		maps.Copy(out.Ratings, target.Ratings)
+		maps.Copy(out.Artwork, target.Artwork)
+		maps.Copy(out.Extra, target.Extra)
 	}
 	isLocked := func(names ...string) bool {
 		if _, all := locked["all"]; all {
@@ -212,41 +218,41 @@ func mergeCatalogMetadata(target *rawCatalogMetadata, sources []rawCatalogMetada
 	}
 
 	for _, src := range sources {
-		if out.overview == "" && src.overview != "" && !isLocked("overview") {
-			out.overview = src.overview
+		if out.Overview == "" && src.Overview != "" && !isLocked("overview") {
+			out.Overview = src.Overview
 		}
-		if out.tagline == "" && src.tagline != "" && !isLocked("tagline") {
-			out.tagline = src.tagline
+		if out.Tagline == "" && src.Tagline != "" && !isLocked("tagline") {
+			out.Tagline = src.Tagline
 		}
 		if !isLocked("genres") {
-			out.genres = unionStringsCI(out.genres, src.genres, false)
+			out.Genres = unionStringsCI(out.Genres, src.Genres, false)
 		}
 		if !isLocked("tags") {
-			out.tags = unionStringsCI(out.tags, src.tags, true)
+			out.Tags = unionStringsCI(out.Tags, src.Tags, true)
 		}
 		if !isLocked("studios", "studio_names") {
-			out.studioNames = unionStringsCI(out.studioNames, src.studioNames, false)
+			out.StudioNames = unionStringsCI(out.StudioNames, src.StudioNames, false)
 		}
 		if !isLocked("artwork") {
-			for k, v := range src.artwork {
-				if existing, ok := out.artwork[k]; !ok || existing == nil || existing == "" {
+			for k, v := range src.Artwork {
+				if existing, ok := out.Artwork[k]; !ok || existing == nil || existing == "" {
 					if v != nil && v != "" {
-						out.artwork[k] = v
+						out.Artwork[k] = v
 					}
 				}
 			}
 		}
 		if !isLocked("ratings") {
-			for k, v := range src.ratings {
-				if _, ok := out.ratings[k]; !ok {
-					out.ratings[k] = v
+			for k, v := range src.Ratings {
+				if _, ok := out.Ratings[k]; !ok {
+					out.Ratings[k] = v
 				}
 			}
 		}
 		if !isLocked("extra") {
-			for k, v := range src.extra {
-				if _, ok := out.extra[k]; !ok {
-					out.extra[k] = v
+			for k, v := range src.Extra {
+				if _, ok := out.Extra[k]; !ok {
+					out.Extra[k] = v
 				}
 			}
 		}

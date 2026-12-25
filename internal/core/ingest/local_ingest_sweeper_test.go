@@ -12,6 +12,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -517,3 +518,137 @@ func TestBuildProbedPlayableSegmentsOrderingAndReprobe(t *testing.T) {
 		t.Fatalf("multi-episode reprobe = %+v", reprobeMulti)
 	}
 }
+
+func TestMarkDeferredMetadataScrapeProtectsSeriesAndSeasonLocalSidecars(t *testing.T) {
+	ctx := context.Background()
+	repo := &bindingInspectRepo{memoryRepo: newMemoryRepo()}
+	queue := newRecordingJobQueue()
+	scanner := NewScanner(repo, queue, nil, ScannerConfig{
+		Workers:                      2,
+		BatchSize:                    16,
+		DeferMetadataScrapeToSweeper: true,
+	})
+
+	backend := storage.NewMemoryBackend()
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC).UnixNano()
+	for rel, body := range map[string]string{
+		"TV/Severance (2022)/tvshow.nfo":                    "<tvshow><title>Severance</title></tvshow>",
+		"TV/Severance (2022)/Season 01/season.nfo":          "<season><title>Season 1</title></season>",
+		"TV/Severance (2022)/Season 01/S01E01.mkv":          "ep-sev-1",
+		"TV/Andor (2022)/Season 01/Andor - S01E01.mkv":      "ep-andor-1",
+		"TV/Shogun (2024)/season01-poster.jpg":              "fake-jpg-bytes",
+		"TV/Shogun (2024)/Season 01/Shogun - S01E01.mkv":    "ep-shogun-1",
+	} {
+		if err := backend.Put(rel, []byte(body), t0, ""); err != nil {
+			t.Fatalf("Put(%s): %v", rel, err)
+		}
+	}
+
+	if _, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindTV,
+		Backend:   backend,
+	}); err != nil {
+		t.Fatalf("ScanLibrary: %v", err)
+	}
+
+	var allAssets []ScannedAsset
+	for _, b := range repo.batches {
+		allAssets = append(allAssets, b.Assets...)
+	}
+	if len(allAssets) != 3 {
+		t.Fatalf("len(allAssets) = %d, want 3", len(allAssets))
+	}
+
+	graph := buildIngestBatchGraph(allAssets)
+	markDeferredMetadataScrape(graph.items, allAssets)
+	pendingByKey := make(map[string]bool, len(graph.items))
+	for _, it := range graph.items {
+		pendingByKey[it.CanonicalKey] = it.MetadataScrapePending
+	}
+
+	var sevParsed, andorParsed, shogunParsed ParsedMedia
+	for _, a := range allAssets {
+		switch {
+		case strings.Contains(a.RelPath, "Severance"):
+			sevParsed = a.Parsed
+		case strings.Contains(a.RelPath, "Andor"):
+			andorParsed = a.Parsed
+		case strings.Contains(a.RelPath, "Shogun"):
+			shogunParsed = a.Parsed
+		}
+	}
+
+	// Severance has local tvshow.nfo and season.nfo -> series & season MUST NOT be pending scrape.
+	if pendingByKey[sevParsed.SeriesCanonicalKey] {
+		t.Fatalf("Severance series (%s) marked MetadataScrapePending=true despite local tvshow.nfo", sevParsed.SeriesCanonicalKey)
+	}
+	if pendingByKey[sevParsed.SeasonCanonicalKey] {
+		t.Fatalf("Severance season (%s) marked MetadataScrapePending=true despite local season.nfo", sevParsed.SeasonCanonicalKey)
+	}
+
+	// Shogun has season01-poster.jpg only -> season protected, series & episode still pending scrape.
+	if !pendingByKey[shogunParsed.SeriesCanonicalKey] {
+		t.Fatalf("Shogun series (%s) expected MetadataScrapePending=true", shogunParsed.SeriesCanonicalKey)
+	}
+	if pendingByKey[shogunParsed.SeasonCanonicalKey] {
+		t.Fatalf("Shogun season (%s) marked MetadataScrapePending=true despite local season01-poster.jpg", shogunParsed.SeasonCanonicalKey)
+	}
+	if !pendingByKey[shogunParsed.CanonicalKey] {
+		t.Fatalf("Shogun episode (%s) expected MetadataScrapePending=true without episode NFO", shogunParsed.CanonicalKey)
+	}
+
+	// Andor has zero local sidecars -> series, season, and episode all pending scrape.
+	for _, key := range []string{andorParsed.SeriesCanonicalKey, andorParsed.SeasonCanonicalKey, andorParsed.CanonicalKey} {
+		if !pendingByKey[key] {
+			t.Fatalf("Andor key %q expected MetadataScrapePending=true", key)
+		}
+	}
+}
+
+func TestSyncProbeChapterPromotionAndContainerMarkerStripping(t *testing.T) {
+	encoded, err := encodeScannedAssetChapters(&ScannedAsset{
+		Facts: probe.AssetFacts{
+			Chapters: []probe.ChapterFacts{
+				{StartMS: 0, EndMS: 90_000, Title: "Opening"},
+				{StartMS: 90_000, EndMS: 1_200_000, Title: "Main"},
+				{StartMS: 1_200_000, EndMS: 1_300_000, Title: "End Credits"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("encodeScannedAssetChapters: %v", err)
+	}
+	decoded, err := pg.DecodeAssetMarkers([]byte(encoded))
+	if err != nil {
+		t.Fatalf("DecodeAssetMarkers: %v", err)
+	}
+	var sawIntro, sawCredits bool
+	for _, m := range decoded {
+		if m.Kind == "intro" && m.Source == "container" && m.StartMS == 0 && m.EndMS == 90_000 {
+			sawIntro = true
+		}
+		if m.Kind == "credits" && m.Source == "container" && m.StartMS == 1_200_000 && m.EndMS == 1_300_000 {
+			sawCredits = true
+		}
+	}
+	if !sawIntro || !sawCredits {
+		t.Fatalf("encodeScannedAssetChapters did not promote Opening/End Credits: %+v", decoded)
+	}
+
+	if !hasContainerMarkers(decoded) {
+		t.Fatal("hasContainerMarkers expected true for promoted container markers")
+	}
+	if hasContainerMarkers([]pg.AssetMarkerJSON{{Kind: "intro", Source: "manual"}}) {
+		t.Fatal("hasContainerMarkers expected false for manual-only markers")
+	}
+
+	// Verify bulkUpsertMediaAssetsSQL strips ALL source='container' markers (not only kind='chapter').
+	if strings.Contains(bulkUpsertMediaAssetsSQL, "old_t.m->>'kind' = 'chapter' AND COALESCE(old_t.m->>'source', 'auto') = 'container'") {
+		t.Fatalf("bulkUpsertMediaAssetsSQL must strip all source='container' markers, not only kind='chapter'")
+	}
+	if !strings.Contains(bulkUpsertMediaAssetsSQL, "WHERE COALESCE(old_t.m->>'source', 'auto') <> 'container'") {
+		t.Fatalf("bulkUpsertMediaAssetsSQL missing full source='container' strip predicate")
+	}
+}
+

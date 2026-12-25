@@ -577,6 +577,7 @@ func (c *DiskReadThroughCache) runEvict() {
 		sh.mu.RUnlock()
 	}
 	if actualTotal <= c.maxCacheBytes {
+		c.totalBytes.Store(actualTotal)
 		return
 	}
 	slices.SortFunc(candidates, func(a, b evictCandidate) int {

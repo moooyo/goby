@@ -43,14 +43,18 @@ function buildProcessedVtt(rawVtt: string, offsetMs: number, bottomOffset: numbe
   return applyVttBottomOffset(shifted, bottomOffset);
 }
 
+type SafariPresentationVideo = HTMLVideoElement & {
+  webkitDisplayingFullscreen?: boolean;
+  webkitPresentationMode?: string;
+};
+
 function isVideoInNativeSurface(video: HTMLVideoElement): boolean {
-  const webkitFs = Boolean(
-    (video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean })
-      .webkitDisplayingFullscreen,
-  );
+  const safariVideo = video as SafariPresentationVideo;
+  const webkitFs = Boolean(safariVideo.webkitDisplayingFullscreen);
+  const webkitPip = safariVideo.webkitPresentationMode === 'picture-in-picture';
   const nativePip =
     typeof document !== 'undefined' && document.pictureInPictureElement === video;
-  return webkitFs || nativePip;
+  return webkitFs || webkitPip || nativePip;
 }
 
 export class VttSubtitleAdapter implements SubtitleAdapter {
@@ -254,12 +258,22 @@ export class VttSubtitleAdapter implements SubtitleAdapter {
     }
   };
 
+  private readonly onWebkitPresentationModeChanged = (): void => {
+    if (this.destroyed || !this.ctx) return;
+    if (isVideoInNativeSurface(this.ctx.video)) {
+      this.onEnterNativeSurface();
+    } else {
+      this.onExitNativeSurface();
+    }
+  };
+
   private attachNativeSurfaceListeners(video: HTMLVideoElement): void {
     if (typeof video.addEventListener !== 'function') return;
     video.addEventListener('webkitbeginfullscreen', this.onEnterNativeSurface);
     video.addEventListener('webkitendfullscreen', this.onExitNativeSurface);
     video.addEventListener('enterpictureinpicture', this.onEnterNativeSurface);
     video.addEventListener('leavepictureinpicture', this.onExitNativeSurface);
+    video.addEventListener('webkitpresentationmodechanged', this.onWebkitPresentationModeChanged);
   }
 
   private detachNativeSurfaceListeners(video: HTMLVideoElement): void {
@@ -268,5 +282,6 @@ export class VttSubtitleAdapter implements SubtitleAdapter {
     video.removeEventListener('webkitendfullscreen', this.onExitNativeSurface);
     video.removeEventListener('enterpictureinpicture', this.onEnterNativeSurface);
     video.removeEventListener('leavepictureinpicture', this.onExitNativeSurface);
+    video.removeEventListener('webkitpresentationmodechanged', this.onWebkitPresentationModeChanged);
   }
 }

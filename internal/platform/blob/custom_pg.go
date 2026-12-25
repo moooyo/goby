@@ -18,16 +18,35 @@ import (
 // PostgreSQL TOAST table custom_blobs so pgBackRest / pg_dump captures 100% of
 // authoritative state with zero separate CAS GC.
 type PGCustomBlobStore struct {
-	pool         *pgxpool.Pool
+	readPool     *pgxpool.Pool
+	writePool    *pgxpool.Pool
 	maxBlobBytes int64
 }
 
 var _ Store = (*PGCustomBlobStore)(nil)
 
-// NewPGCustomBlobStore returns a PostgreSQL TOAST store for small curated blobs.
+// NewPGCustomBlobStore returns a PostgreSQL TOAST store for small curated blobs
+// using pool for both reads and writes/GC.
 func NewPGCustomBlobStore(pool *pgxpool.Pool, opts ...Option) *PGCustomBlobStore {
+	return NewPGCustomBlobStoreWithPools(pool, pool, opts...)
+}
+
+// NewPGCustomBlobStoreWithPools separates user-facing foreground reads
+// (Get/Stat via readPool) from background writes and GC scans (Put/Delete/Walk
+// via writePool), falling back cleanly when only one pool is provided.
+func NewPGCustomBlobStoreWithPools(readPool, writePool *pgxpool.Pool, opts ...Option) *PGCustomBlobStore {
 	cfg := resolveConfig(opts)
-	return &PGCustomBlobStore{pool: pool, maxBlobBytes: cfg.MaxBlobBytes}
+	if readPool == nil {
+		readPool = writePool
+	}
+	if writePool == nil {
+		writePool = readPool
+	}
+	return &PGCustomBlobStore{
+		readPool:     readPool,
+		writePool:    writePool,
+		maxBlobBytes: cfg.MaxBlobBytes,
+	}
 }
 
 func (s *PGCustomBlobStore) Put(ctx context.Context, r io.Reader) (string, int64, error) {
@@ -37,7 +56,7 @@ func (s *PGCustomBlobStore) Put(ctx context.Context, r io.Reader) (string, int64
 	if r == nil {
 		return "", 0, io.ErrUnexpectedEOF
 	}
-	if s == nil || s.pool == nil {
+	if s == nil || s.writePool == nil {
 		return "", 0, errors.New("blob: nil pg pool")
 	}
 	var buf bytes.Buffer
@@ -51,7 +70,7 @@ func (s *PGCustomBlobStore) Put(ctx context.Context, r io.Reader) (string, int64
 		data = []byte{}
 	}
 	key := hex.EncodeToString(h.Sum(nil))
-	if _, err := s.pool.Exec(ctx, `
+	if _, err := s.writePool.Exec(ctx, `
 		INSERT INTO custom_blobs (key, data, size_bytes, updated_at)
 		VALUES ($1, $2, $3, now())
 		ON CONFLICT (key) DO UPDATE SET updated_at = now()`,
@@ -69,11 +88,11 @@ func (s *PGCustomBlobStore) Get(ctx context.Context, key string) (io.ReadCloser,
 	if !IsValidKey(key) {
 		return nil, 0, ErrInvalidKey
 	}
-	if s == nil || s.pool == nil {
+	if s == nil || s.readPool == nil {
 		return nil, 0, errors.New("blob: nil pg pool")
 	}
 	var data []byte
-	err := s.pool.QueryRow(ctx, `SELECT data FROM custom_blobs WHERE key = $1`, key).Scan(&data)
+	err := s.readPool.QueryRow(ctx, `SELECT data FROM custom_blobs WHERE key = $1`, key).Scan(&data)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, 0, ErrNotFound
@@ -90,14 +109,14 @@ func (s *PGCustomBlobStore) Stat(ctx context.Context, key string) (BlobInfo, err
 	if !IsValidKey(key) {
 		return BlobInfo{}, ErrInvalidKey
 	}
-	if s == nil || s.pool == nil {
+	if s == nil || s.readPool == nil {
 		return BlobInfo{}, errors.New("blob: nil pg pool")
 	}
 	var (
 		size    int64
 		modTime time.Time
 	)
-	err := s.pool.QueryRow(ctx, `SELECT size_bytes, updated_at FROM custom_blobs WHERE key = $1`, key).Scan(&size, &modTime)
+	err := s.readPool.QueryRow(ctx, `SELECT size_bytes, updated_at FROM custom_blobs WHERE key = $1`, key).Scan(&size, &modTime)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return BlobInfo{}, ErrNotFound
@@ -114,10 +133,10 @@ func (s *PGCustomBlobStore) Delete(ctx context.Context, key string) error {
 	if !IsValidKey(key) {
 		return ErrInvalidKey
 	}
-	if s == nil || s.pool == nil {
+	if s == nil || s.writePool == nil {
 		return errors.New("blob: nil pg pool")
 	}
-	tag, err := s.pool.Exec(ctx, `DELETE FROM custom_blobs WHERE key = $1`, key)
+	tag, err := s.writePool.Exec(ctx, `DELETE FROM custom_blobs WHERE key = $1`, key)
 	if err != nil {
 		return err
 	}
@@ -134,10 +153,10 @@ func (s *PGCustomBlobStore) Walk(ctx context.Context, fn func(BlobInfo) error) e
 	if fn == nil {
 		return nil
 	}
-	if s == nil || s.pool == nil {
+	if s == nil || s.writePool == nil {
 		return errors.New("blob: nil pg pool")
 	}
-	rows, err := s.pool.Query(ctx, `SELECT key, size_bytes, updated_at FROM custom_blobs ORDER BY key ASC`)
+	rows, err := s.writePool.Query(ctx, `SELECT key, size_bytes, updated_at FROM custom_blobs ORDER BY key ASC`)
 	if err != nil {
 		return err
 	}

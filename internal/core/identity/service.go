@@ -85,7 +85,7 @@ type Repository interface {
 	ListUserSessions(ctx context.Context, userID int64, now time.Time) ([]Session, error)
 	CountActiveSessions(ctx context.Context, userID int64, now time.Time) (int, error)
 	TouchSession(ctx context.Context, sessionID int64, seenAt time.Time) error
-	RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error
+	RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) (int64, error)
 }
 
 // SessionPruner is an optional extension implemented by repositories that
@@ -418,6 +418,14 @@ type startupRevokedSessionLoader interface {
 	loadStartupRevokedSessions(ctx context.Context, since time.Time, ttl time.Duration, visit func([]RevocationEntry)) error
 }
 
+type startupDeletedUserLoader interface {
+	loadStartupDeletedUsers(ctx context.Context, now time.Time, visit func([]RevocationEntry)) error
+}
+
+type passwordSessionRotator interface {
+	UpdatePasswordAndCreateSession(ctx context.Context, userID int64, expectedAuthGen int64, passwordHash string, session Session, tokenHash []byte, now time.Time) (User, Session, []int64, error)
+}
+
 // WarmRevocations loads exceptional UserAuthState snapshots and recently
 // revoked sessions into the in-memory RevocationCache at startup.
 func (s *Service) WarmRevocations(ctx context.Context) error {
@@ -456,6 +464,19 @@ func (s *Service) warmRevocations(ctx context.Context) error {
 			return err
 		}
 		loadBatch(states)
+	}
+	if delLoader, ok := s.repo.(startupDeletedUserLoader); ok {
+		now := s.now().UTC()
+		if err := delLoader.loadStartupDeletedUsers(ctx, now, func(entries []RevocationEntry) {
+			for _, e := range entries {
+				if e.TargetID > 0 {
+					disabledIDs[e.TargetID] = struct{}{}
+				}
+			}
+			s.revocations.LoadSnapshot(entries)
+		}); err != nil {
+			return err
+		}
 	}
 	s.revocations.ReconcileExplicitUsers(disabledIDs)
 
@@ -690,16 +711,21 @@ func (s *Service) ResetPassword(ctx context.Context, userID int64, newPassword s
 	if err != nil {
 		return err
 	}
-	s.broadcastUserAuthState(RevocationUser, st)
-	exp := now.Add(s.revocationTTL)
-	for _, sid := range revokedIDs {
-		s.applyRevocation(RevocationEntry{
-			Scope:     RevocationSession,
-			TargetID:  sid,
-			ExpiresAt: exp,
-		})
-	}
+	s.emitPasswordResetRevocation(st, revokedIDs, now)
 	return nil
+}
+
+func (s *Service) emitPasswordResetRevocation(st UserAuthState, revokedIDs []int64, now time.Time) {
+	stCopy := st
+	s.applyRevocation(RevocationEntry{
+		Scope:             RevocationUser,
+		TargetID:          st.UserID,
+		UserID:            st.UserID,
+		MinEpoch:          st.PolicyVersion,
+		ExpiresAt:         now.Add(s.revocationTTL),
+		AuthState:         &stCopy,
+		RevokedSessionIDs: revokedIDs,
+	})
 }
 
 // ListUserSessions returns all non-revoked, unexpired sessions for userID.
@@ -743,6 +769,105 @@ func (s *Service) ChangeOwnPassword(ctx context.Context, userID int64, currentPa
 		return ErrUnauthorized
 	}
 	return s.ResetPassword(ctx, userID, newPassword)
+}
+
+// ChangeOwnPasswordWithSession verifies currentPassword once, hashes newPassword
+// once, atomically updates the password hash, increments auth_gen, revokes all
+// prior sessions, and mints a replacement session without a third bcrypt pass.
+func (s *Service) ChangeOwnPasswordWithSession(
+	ctx context.Context,
+	userID int64,
+	currentPassword, newPassword string,
+	clientName, deviceID, protocol string,
+	ttl time.Duration,
+) (string, Principal, error) {
+	if s == nil || s.repo == nil {
+		return "", Principal{}, errNilRepository
+	}
+	if userID <= 0 {
+		return "", Principal{}, ErrNotFound
+	}
+	if currentPassword == "" {
+		return "", Principal{}, ErrUnauthorized
+	}
+	if len(newPassword) < 8 {
+		return "", Principal{}, fmt.Errorf("identity: new password must be at least 8 characters")
+	}
+	user, err := s.repo.GetUser(ctx, userID)
+	if err != nil {
+		return "", Principal{}, err
+	}
+	if user.Disabled {
+		return "", Principal{}, ErrDisabled
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(currentPassword)); err != nil {
+		return "", Principal{}, ErrUnauthorized
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), s.bcryptCost)
+	if err != nil {
+		return "", Principal{}, fmt.Errorf("identity: hash password: %w", err)
+	}
+
+	rawToken, tokenHash, err := generateSessionToken()
+	if err != nil {
+		return "", Principal{}, fmt.Errorf("identity: generate token: %w", err)
+	}
+	if ttl <= 0 {
+		ttl = DefaultSessionTTL
+	}
+	protocol = strings.TrimSpace(protocol)
+	if protocol == "" {
+		protocol = DefaultProtocol
+	}
+	now := s.now().UTC()
+	nextSess := Session{
+		UserID:     userID,
+		ClientName: clientName,
+		DeviceID:   deviceID,
+		Protocol:   protocol,
+		ExpiresAt:  now.Add(ttl),
+		LastSeenAt: now,
+		CreatedAt:  now,
+	}
+
+	var (
+		updatedUser User
+		createdSess Session
+		revokedIDs  []int64
+	)
+	if rot, ok := s.repo.(passwordSessionRotator); ok {
+		updatedUser, createdSess, revokedIDs, err = rot.UpdatePasswordAndCreateSession(ctx, userID, user.AuthGen, string(hash), nextSess, tokenHash, now)
+		if err != nil {
+			return "", Principal{}, err
+		}
+	} else {
+		st, ids, uErr := s.repo.UpdatePasswordHash(ctx, userID, string(hash), now)
+		if uErr != nil {
+			return "", Principal{}, uErr
+		}
+		nextSess.ExpectedAuthGen = st.AuthGen
+		createdSess, err = s.repo.CreateSession(ctx, nextSess, tokenHash)
+		if err != nil {
+			return "", Principal{}, err
+		}
+		updatedUser = user.Clone()
+		updatedUser.PasswordHash = string(hash)
+		updatedUser.AuthGen = st.AuthGen
+		updatedUser.PolicyVersion = st.PolicyVersion
+		updatedUser.Disabled = st.Disabled
+		updatedUser.UpdatedAt = now
+		revokedIDs = ids
+	}
+
+	s.emitPasswordResetRevocation(updatedUser.AuthState(), revokedIDs, now)
+	return rawToken, Principal{
+		User:       updatedUser,
+		SessionID:  createdSess.ID,
+		Protocol:   createdSess.Protocol,
+		DeviceID:   createdSess.DeviceID,
+		ClientName: createdSess.ClientName,
+		ExpiresAt:  createdSess.ExpiresAt,
+	}, nil
 }
 
 // RevokeOwnSession revokes sessionID only if it currently belongs to userID.
@@ -880,13 +1005,14 @@ func (s *Service) Authenticate(
 	}
 
 	sess, err := s.repo.CreateSession(ctx, Session{
-		UserID:     user.ID,
-		ClientName: clientName,
-		DeviceID:   deviceID,
-		Protocol:   protocol,
-		ExpiresAt:  now.Add(ttl),
-		LastSeenAt: now,
-		CreatedAt:  now,
+		UserID:          user.ID,
+		ExpectedAuthGen: user.AuthGen,
+		ClientName:      clientName,
+		DeviceID:        deviceID,
+		Protocol:        protocol,
+		ExpiresAt:       now.Add(ttl),
+		LastSeenAt:      now,
+		CreatedAt:       now,
 	}, tokenHash)
 	if err != nil {
 		return "", Principal{}, err
@@ -1030,13 +1156,15 @@ func (s *Service) RevokeSession(ctx context.Context, sessionID int64) error {
 		return ErrNotFound
 	}
 	now := s.now().UTC()
-	if err := s.repo.RevokeSession(ctx, sessionID, now); err != nil {
+	userID, err := s.repo.RevokeSession(ctx, sessionID, now)
+	if err != nil {
 		return err
 	}
 
 	s.applyRevocation(RevocationEntry{
 		Scope:     RevocationSession,
 		TargetID:  sessionID,
+		UserID:    userID,
 		ExpiresAt: now.Add(s.revocationTTL),
 	})
 	return nil
@@ -1047,6 +1175,7 @@ func (s *Service) broadcastUserAuthState(scope RevocationScope, st UserAuthState
 	s.applyRevocation(RevocationEntry{
 		Scope:     scope,
 		TargetID:  st.UserID,
+		UserID:    st.UserID,
 		MinEpoch:  st.PolicyVersion,
 		AuthState: &stCopy,
 	})
@@ -1070,6 +1199,16 @@ func (s *Service) applyRevocation(entry RevocationEntry) {
 			}
 		default:
 			s.revocations.Record(entry)
+		}
+		if len(entry.RevokedSessionIDs) > 0 && !entry.ExpiresAt.IsZero() {
+			for _, sid := range entry.RevokedSessionIDs {
+				s.revocations.Record(RevocationEntry{
+					Scope:     RevocationSession,
+					TargetID:  sid,
+					UserID:    entry.UserID,
+					ExpiresAt: entry.ExpiresAt,
+				})
+			}
 		}
 	}
 	s.hooksMu.RLock()

@@ -630,6 +630,7 @@ test('PlayerController epoch guards cancel and ignore stale async responses acro
   assert.equal(snap.hlsLevels.length, 0);
 
   // Switching to episode 103 after episode 102 was active reports stop once for 102.
+  controller.handleAttachReady(controller.getSnapshot().sessionEpoch);
   controller.onVideoTimeUpdate(45_000);
   controller.loadMedia({ itemId: 103, restart: false });
   await flushMicrotasks();
@@ -687,6 +688,7 @@ test('PlayerController audio switching uses zero-RTT MSE hot-switch when support
 
   // Renegotiation path: hot-switch returns false -> renegotiates from current position.
   allowHotSwitch = false;
+  controller.handleAttachReady(controller.getSnapshot().sessionEpoch);
   controller.onVideoTimeUpdate(88_000);
   const renegRes = controller.selectAudioTrack(0);
   assert.equal(renegRes.mode, 'renegotiate');
@@ -722,6 +724,7 @@ test('PlayerController subtitle switching distinguishes client-side render vs bu
   assert.equal(controller.getSnapshot().renegotiateCount, 0);
 
   // Selecting track 1 (PGS with empty external URL) requires server burn-in renegotiation.
+  controller.handleAttachReady(controller.getSnapshot().sessionEpoch);
   controller.onVideoTimeUpdate(33_000);
   const renegRes = controller.selectSubtitleTrack(1);
   assert.equal(renegRes.mode, 'renegotiate');
@@ -782,6 +785,7 @@ test('PlayerController quality switching supports instant ABR lock, server cap r
   assert.equal(controller.getSnapshot().renegotiateCount, 0);
 
   // Server cap option (no hlsLevelIndex) renegotiates with qualityCap.
+  controller.handleAttachReady(controller.getSnapshot().sessionEpoch);
   controller.onVideoTimeUpdate(55_000);
   const capRes = controller.selectQualityOption({
     id: 'rung:720p',
@@ -851,6 +855,7 @@ test('PlayerController handles expired ticket refresh, HTTP 422 force_transcode,
   await flushMicrotasks();
 
   // 1) Expired ticket (401 after expires_at_unix_ms) refreshes transparently once.
+  controller.handleAttachReady(controller.getSnapshot().sessionEpoch);
   controller.onVideoTimeUpdate(120_000);
   clock.advance(4_000_000); // past expires_at_unix_ms (1_700_003_600_000)
   const epoch1 = controller.getSnapshot().sessionEpoch;
@@ -1058,6 +1063,7 @@ test('PlayerController coordinates transport state, buffering debounce, heartbea
   assert.equal(controller.getSnapshot().session?.item_id, 102);
 
   // Unload keepalive fires once when session is active and not yet stopped.
+  controller.handleAttachReady(controller.getSnapshot().sessionEpoch);
   controller.onVideoTimeUpdate(5_000);
   controller.flushProgressOnUnload();
   controller.flushProgressOnUnload();
@@ -1065,6 +1071,27 @@ test('PlayerController coordinates transport state, buffering debounce, heartbea
   assert.deepEqual(harness.keepaliveCalls[0], {
     item_id: 102,
     position_ms: 5_000,
+    paused: true,
+  });
+
+  // bfcache restore (pageshow) or playback resume clears unloadFlushed so subsequent unload flushes again.
+  controller.onPageShow();
+  controller.onVideoTimeUpdate(9_000);
+  controller.flushProgressOnUnload();
+  assert.equal(harness.keepaliveCalls.length, 2);
+  assert.deepEqual(harness.keepaliveCalls[1], {
+    item_id: 102,
+    position_ms: 9_000,
+    paused: true,
+  });
+
+  controller.onVideoPlay();
+  controller.onVideoTimeUpdate(14_000);
+  controller.flushProgressOnUnload();
+  assert.equal(harness.keepaliveCalls.length, 3);
+  assert.deepEqual(harness.keepaliveCalls[2], {
+    item_id: 102,
+    position_ms: 14_000,
     paused: true,
   });
 
@@ -2143,4 +2170,45 @@ test('PlayerController coordinates nightMode across Direct-PCM attaching, episod
   assert.equal(harness.controller.getSnapshot().nightMode, false);
   assert.equal(enhancerEvents[enhancerEvents.length - 1], 'destroy');
 });
+
+test('PlayerController ignores pre-seek timeupdate(0) while phase is attaching so resume position is never corrupted', async () => {
+  const harness = createHarness({
+    apiOverrides: {
+      startPlaybackSession: async (req) => {
+        harness.sessionCalls.push({ req });
+        return makeSession({ position_ms: 185_000 });
+      },
+    },
+  });
+  const { controller } = harness;
+
+  controller.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+
+  assert.equal(controller.getSnapshot().phase, 'attaching');
+  assert.equal(controller.getLatestPositionMs(), 185_000);
+
+  // Browser emits an initial timeupdate(0) on src attach before the resume seek completes.
+  controller.onVideoTimeUpdate(0);
+  assert.equal(
+    controller.getLatestPositionMs(),
+    185_000,
+    'timeupdate during attaching must not clobber resume position',
+  );
+
+  // Fallback during attaching must still renegotiate from the true 185_000ms resume target.
+  const epoch = controller.getSnapshot().sessionEpoch;
+  controller.handleNativeFallback(epoch, 'init_422', { httpStatus: 422 }, false);
+  await flushMicrotasks();
+  assert.equal(harness.sessionCalls[1]!.req.start_position_ms, 185_000);
+
+  // Once ready, timeupdate updates latestPosMs normally.
+  controller.handleAttachReady(controller.getSnapshot().sessionEpoch);
+  assert.equal(controller.getSnapshot().phase, 'ready');
+  controller.onVideoTimeUpdate(186_500);
+  assert.equal(controller.getLatestPositionMs(), 186_500);
+
+  controller.dispose();
+});
+
 

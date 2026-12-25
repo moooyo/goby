@@ -32,20 +32,36 @@ func (a *Adapter) resolveOrAdmitPlaybackID(
 	itemID, assetID, logicalDurationMS, positionMS int64,
 	tier string,
 	now time.Time,
+	enforceQuota bool,
 ) (int64, error) {
-	var best playstate.ActiveStream
+	var (
+		best          playstate.ActiveStream
+		staleProbeIDs []int64
+	)
 	for _, st := range a.playstate.ActiveStreamsForUser(principal.User.ID, now) {
-		if st.SessionID == principal.SessionID && st.ItemID == itemID && st.PlaybackID > 0 &&
-			(best.PlaybackID == 0 || st.UpdatedAt >= best.UpdatedAt) {
+		if st.SessionID != principal.SessionID || st.PlaybackID <= 0 {
+			continue
+		}
+		if st.ItemID == itemID && (best.PlaybackID == 0 || st.UpdatedAt >= best.UpdatedAt) {
 			best = st
+		} else if enforceQuota && principal.SessionID > 0 && st.State == playstate.PlaybackStatePlanned {
+			staleProbeIDs = append(staleProbeIDs, st.PlaybackID)
 		}
 	}
 	if best.PlaybackID > 0 {
 		return best.PlaybackID, nil
 	}
+	var maxActive int
+	if enforceQuota && principal.User.MaxActiveSessions > 0 {
+		for _, oldID := range staleProbeIDs {
+			a.playstate.ReleasePlayback(ctx, oldID)
+		}
+		maxActive = principal.User.MaxActiveSessions
+	}
 	admitted, err := a.playstate.AdmitPlayback(ctx, playstate.AdmitPlaybackRequest{
 		AuthSessionID:     principal.SessionID,
 		UserID:            principal.User.ID,
+		MaxActiveSessions: maxActive,
 		ItemID:            itemID,
 		AssetID:           assetID,
 		LogicalDurationMS: logicalDurationMS,
@@ -111,7 +127,12 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 		playbackID = id
 	} else {
 		// Clients that omit PlaySessionId reuse or mint a per-session playback instance.
-		id, err := a.resolveOrAdmitPlaybackID(r.Context(), principal, itemID, assetID, 0, posMS, tier, now)
+		id, err := a.resolveOrAdmitPlaybackID(r.Context(), principal, itemID, assetID, 0, posMS, tier, now, true)
+		if errors.Is(err, playstate.ErrConcurrencyLimit) {
+			w.Header().Set("Retry-After", "5")
+			writeEmbyError(w, http.StatusTooManyRequests, "maximum concurrent playback sessions reached")
+			return
+		}
 		if err != nil {
 			writeEmbyError(w, http.StatusInternalServerError, "failed to record playback progress")
 			return
@@ -120,18 +141,24 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 	}
 
 	report := playstate.PlaybackProgressReport{
-		PlaybackID:    playbackID,
-		AuthSessionID: principal.SessionID,
-		UserID:        principal.User.ID,
-		ItemID:        itemID,
-		AssetID:       assetID,
-		Tier:          tier,
-		PositionMS:    posMS,
-		Paused:        req.IsPaused,
-		Presented:     true,
-		Now:           now,
+		PlaybackID:        playbackID,
+		AuthSessionID:     principal.SessionID,
+		UserID:            principal.User.ID,
+		ItemID:            itemID,
+		AssetID:           assetID,
+		Tier:              tier,
+		PositionMS:        posMS,
+		Paused:            req.IsPaused,
+		Presented:         true,
+		MaxActiveSessions: principal.User.MaxActiveSessions,
+		Now:               now,
 	}
 	result := a.playstate.ReportPlaybackProgress(r.Context(), report)
+	if !result.Accepted && result.RejectReason == playstate.RejectConcurrencyLimit {
+		w.Header().Set("Retry-After", "5")
+		writeEmbyError(w, http.StatusTooManyRequests, "maximum concurrent playback sessions reached")
+		return
+	}
 	if !result.Accepted && result.RejectReason == playstate.RejectUnknownPlayback {
 		// Automatically admit/recover unknown PlaySessionIds (e.g., IsPlayback=false
 		// probe reuse, >90s idle planned probe eviction, or third-party client UUIDs)
@@ -230,7 +257,7 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 			stopReq.LogicalDurationMS = sum.DurationMS
 		}
 		playbackID, err := a.resolveOrAdmitPlaybackID(
-			r.Context(), principal, itemID, assetID, stopReq.LogicalDurationMS, posMS, mapPlayMethodToTier(req.PlayMethod), now,
+			r.Context(), principal, itemID, assetID, stopReq.LogicalDurationMS, posMS, mapPlayMethodToTier(req.PlayMethod), now, false,
 		)
 		if err != nil {
 			writeEmbyError(w, http.StatusInternalServerError, "failed to record playback stop")
@@ -346,7 +373,12 @@ func (a *Adapter) handleGetSessions(w http.ResponseWriter, r *http.Request) {
 	out := make([]sessionInfoDto, 0)
 
 	if a.playstate != nil {
-		rawStreams := a.playstate.ActiveStreams(now)
+		var rawStreams []playstate.ActiveStream
+		if principal.User.IsAdmin() {
+			rawStreams = a.playstate.ActiveStreams(now)
+		} else {
+			rawStreams = a.playstate.ActiveStreamsForUser(principal.User.ID, now)
+		}
 		visible := make([]playstate.ActiveStream, 0, len(rawStreams))
 		var itemIDs []int64
 		for _, st := range rawStreams {

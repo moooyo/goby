@@ -12,7 +12,30 @@ use goby_libav::{
 
 /// Default maximum number of warm concurrent audio sessions retained in an
 /// `AudioSessionCache` / `AudioSessionPool`.
-pub const DEFAULT_AUDIO_SESSION_POOL_CAPACITY: usize = 16;
+pub const DEFAULT_AUDIO_SESSION_POOL_CAPACITY: usize = 64;
+/// Minimum allowed `GOBY_AUDIO_SESSION_POOL_CAP` override.
+pub const MIN_AUDIO_SESSION_POOL_CAPACITY: usize = 16;
+/// Maximum allowed `GOBY_AUDIO_SESSION_POOL_CAP` override.
+pub const MAX_AUDIO_SESSION_POOL_CAPACITY: usize = 256;
+
+/// Resolves the `AudioSessionPool` slot cap from `GOBY_AUDIO_SESSION_POOL_CAP`,
+/// clamped to `[MIN_AUDIO_SESSION_POOL_CAPACITY, MAX_AUDIO_SESSION_POOL_CAPACITY]`
+/// and defaulting to `DEFAULT_AUDIO_SESSION_POOL_CAPACITY`.
+pub fn resolve_audio_session_pool_capacity() -> usize {
+    resolve_audio_session_pool_capacity_from(
+        std::env::var("GOBY_AUDIO_SESSION_POOL_CAP").ok().as_deref(),
+    )
+}
+
+fn resolve_audio_session_pool_capacity_from(raw: Option<&str>) -> usize {
+    match raw.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(v) => v.clamp(
+            MIN_AUDIO_SESSION_POOL_CAPACITY,
+            MAX_AUDIO_SESSION_POOL_CAPACITY,
+        ),
+        None => DEFAULT_AUDIO_SESSION_POOL_CAPACITY,
+    }
+}
 
 /// Exact matching key for a resident `CachedAudioSession` reused across
 /// consecutive seekable `audio_cmaf` windows/seeks for the same stream.
@@ -158,9 +181,10 @@ impl Default for AudioSessionCache {
 }
 
 impl AudioSessionCache {
-    /// Creates a pool with the default capacity (`DEFAULT_AUDIO_SESSION_POOL_CAPACITY`).
+    /// Creates a pool using `GOBY_AUDIO_SESSION_POOL_CAP` (bounded `[16, 256]`)
+    /// or `DEFAULT_AUDIO_SESSION_POOL_CAPACITY` (64).
     pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_AUDIO_SESSION_POOL_CAPACITY)
+        Self::with_capacity(resolve_audio_session_pool_capacity())
     }
 
     /// Creates a bounded LRU pool retaining up to `max_slots` idle warm sessions.
@@ -565,5 +589,18 @@ mod tests {
             h.join().expect("worker thread must not panic");
         }
         assert_eq!(pool.len(), 4);
+    }
+
+    #[test]
+    fn audio_session_pool_capacity_defaults_to_64_and_clamps_env_override() {
+        assert_eq!(DEFAULT_AUDIO_SESSION_POOL_CAPACITY, 64);
+        assert_eq!(resolve_audio_session_pool_capacity_from(None), 64);
+        assert_eq!(resolve_audio_session_pool_capacity_from(Some("")), 64);
+        assert_eq!(resolve_audio_session_pool_capacity_from(Some("invalid")), 64);
+        assert_eq!(resolve_audio_session_pool_capacity_from(Some("4")), 16);
+        assert_eq!(resolve_audio_session_pool_capacity_from(Some("16")), 16);
+        assert_eq!(resolve_audio_session_pool_capacity_from(Some("128")), 128);
+        assert_eq!(resolve_audio_session_pool_capacity_from(Some("256")), 256);
+        assert_eq!(resolve_audio_session_pool_capacity_from(Some("999")), 256);
     }
 }

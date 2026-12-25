@@ -1080,3 +1080,56 @@ func TestFacadeInvalidatesStalePendingCacheWhenOnDemandProberReturnsFalse(t *tes
 		t.Fatalf("stale pending re-probe loop detected: probeCalls = %d, want 1", probeCalls)
 	}
 }
+
+type countingTicketMinter struct {
+	calls int
+}
+
+func (m *countingTicketMinter) MintAssetTicket(claims ticket.Claims, _ time.Duration) (string, string, error) {
+	m.calls++
+	return "tok", claims.AllowedPrefix, nil
+}
+
+func TestV13PlanAllSourcesProbeOnlySkipsTicketsAndDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	audio := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true}}
+	asset := mkTestAsset(901, 1, "mp4", "h264", 1920, 1080, 8, 120_000, audio, nil)
+	repo := &stubCatalogRepo{
+		details: map[int64]*catalog.ItemDetail{
+			99: {
+				ItemSummary: catalog.ItemSummary{ID: 99, LibraryID: 1, Kind: catalog.KindMovie, Title: "Probe Movie"},
+				Versions:    []catalog.MediaVersion{{ID: 1, ItemID: 99, IsDefault: true, Assets: []catalog.MediaAsset{asset}}},
+			},
+		},
+	}
+	minter := &countingTicketMinter{}
+	diag := NewDecisionLog(16)
+	fac := NewSessionFacade(FacadeConfig{
+		Catalog:     catalog.NewService(repo),
+		Tickets:     minter,
+		Diagnostics: diag,
+	})
+	req := AllSourcesRequest{
+		Protocol:             "emby",
+		Principal:            identity.Principal{SessionID: 1, User: identity.User{ID: 7, AllowTranscode: true}},
+		Access:               catalog.UserAccess{UserID: 7, AllLibraries: true},
+		ItemID:               99,
+		Client:               ClientCapability{Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+		SkipConcurrencyCheck: true,
+		ProbeOnly:            true,
+	}
+
+	res, err := fac.PlanAllSources(ctx, req)
+	if err != nil {
+		t.Fatalf("PlanAllSources(ProbeOnly): %v", err)
+	}
+	if len(res.Sources) != 1 || res.Sources[0].Ticket != "" || res.Sources[0].Plan.Tier != TierDirectPlay {
+		t.Fatalf("unexpected ProbeOnly sources: %+v", res.Sources)
+	}
+	if minter.calls != 0 {
+		t.Fatalf("ProbeOnly called MintAssetTicket %d times, want 0", minter.calls)
+	}
+	if got := len(diag.Recent(16)); got != 0 {
+		t.Fatalf("ProbeOnly recorded %d diagnostics entries, want 0", got)
+	}
+}

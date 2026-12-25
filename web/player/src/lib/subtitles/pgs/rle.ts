@@ -1,5 +1,8 @@
 // Blu-ray PGS (Presentation Graphic Stream) YCbCrA -> RGBA conversion and RLE bitmap decoder.
 
+export const MAX_PGS_DIM = 4096;
+export const MAX_PGS_PIXELS = 4096 * 2160;
+
 function clampByte(value: number): number {
   if (value <= 0) return 0;
   if (value >= 255) return 255;
@@ -57,6 +60,9 @@ export function decodePgsRle(
 
   const w = Math.floor(width);
   const h = Math.floor(height);
+  if (w > MAX_PGS_DIM || h > MAX_PGS_DIM || w * h > MAX_PGS_PIXELS) {
+    return new Uint8ClampedArray(0);
+  }
   const out = new Uint8ClampedArray(w * h * 4);
   const paletteLen = paletteRgba.length;
 

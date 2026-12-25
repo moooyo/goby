@@ -21,13 +21,14 @@ RUNTIME_IMAGE="${GOBY_SCALE_RUNTIME_IMAGE:-debian:bookworm-slim}"
 BUILD_MODE="${GOBY_SCALE_BUILD_MODE:-go}" # "go" (fast local linux binary) or "oci" (Dockerfile runtime-slim)
 JSON_OUT="${GOBY_SCALE_JSON_OUT:-}"
 TICKET_SECRET="${GOBY_SCALE_TICKET_SECRET:-0123456789abcdef0123456789abcdef}"
+METRICS_TOKEN="bench-metrics-token"
 
-RUN_TAG="goby-scale-$$"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/goby-scale-XXXXXX")"
+RUN_TAG="$(basename "$WORK_DIR" | tr '[:upper:].' '[:lower:]-')"
 NET="${RUN_TAG}-net"
 CID_PG="${RUN_TAG}-pg"
 CID_NODE="${RUN_TAG}-node"
 IMG_NODE="${RUN_TAG}-node:tmp"
-WORK_DIR="/tmp/${RUN_TAG}"
 BUILT_OCI_IMAGE=0
 CLEANED_UP=0
 
@@ -43,7 +44,7 @@ cleanup() {
   fi
   rm -rf "$WORK_DIR"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 for cmd in docker go curl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -52,8 +53,62 @@ for cmd in docker go curl; do
   fi
 done
 
-mkdir -p "${WORK_DIR}/media" "${WORK_DIR}/blobs" "${WORK_DIR}/segcache"
-chmod 0777 "${WORK_DIR}/blobs" "${WORK_DIR}/segcache"
+wait_for_pg() {
+  local ready=0
+  for _ in $(seq 1 60); do
+    if docker exec "$CID_PG" psql -U goby -d goby -c "SELECT 1" >/dev/null 2>&1; then
+      sleep 0.5
+      if docker exec "$CID_PG" psql -U goby -d goby -c "SELECT 1" >/dev/null 2>&1; then
+        ready=1
+        break
+      fi
+    fi
+    sleep 0.25
+  done
+  if [[ "$ready" -ne 1 ]]; then
+    echo "ERROR: PostgreSQL container ${CID_PG} failed to become ready after 60 attempts" >&2
+    docker logs --tail 40 "$CID_PG" >&2 || true
+    exit 1
+  fi
+}
+
+wait_for_healthz() {
+  local ready=0
+  for _ in $(seq 1 60); do
+    if curl -sf "http://127.0.0.1:${API_PORT}/healthz" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [[ "$ready" -ne 1 ]]; then
+    echo "ERROR: Goby container ${CID_NODE} failed /healthz readiness check after 60 attempts" >&2
+    docker logs --tail 40 "$CID_NODE" >&2 || true
+    exit 1
+  fi
+}
+
+wait_for_search_ready() {
+  local ready=0
+  for _ in $(seq 1 90); do
+    local val
+    val="$(curl -sf -H "Authorization: Bearer ${METRICS_TOKEN}" "http://127.0.0.1:${API_PORT}/admin/v1/metrics" | awk '/^goby_search_ready /{print int($2)}' || echo 0)"
+    if [[ "${val:-0}" -ge 1 ]]; then
+      echo "In-process search ready: goby_search_ready=${val}"
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$ready" -ne 1 ]]; then
+    echo "ERROR: in-process search failed to reach goby_search_ready >= 1 within 90s" >&2
+    docker logs --tail 40 "$CID_NODE" >&2 || true
+    exit 1
+  fi
+}
+
+mkdir -p "${WORK_DIR}/media"
+chmod 0755 "${WORK_DIR}/media"
 
 echo "=== 1. Building Goby server (${BUILD_MODE}) and benchmark driver ==="
 if [[ "$BUILD_MODE" == "oci" ]]; then
@@ -75,26 +130,20 @@ docker run -d --name "$CID_PG" --network "$NET" \
   -c effective_cache_size=2GB \
   -c max_connections=200 >/dev/null
 
-for _ in $(seq 1 60); do
-  if docker exec "$CID_PG" psql -U goby -d goby -c "SELECT 1" >/dev/null 2>&1; then
-    sleep 0.5
-    docker exec "$CID_PG" psql -U goby -d goby -c "SELECT 1" >/dev/null 2>&1 && break
-  fi
-  sleep 0.25
-done
+wait_for_pg
 
 if [[ "$BUILD_MODE" == "oci" ]]; then
   docker run -d --name "$CID_NODE" --network "$NET" \
     -p "127.0.0.1:${API_PORT}:8096" \
     -v "${WORK_DIR}/media:/media:ro" \
-    -v "${WORK_DIR}/blobs:/blobs" \
-    -v "${WORK_DIR}/segcache:/var/cache/goby/segcache" \
+    --tmpfs /var/cache/goby/blobs:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001 \
+    --tmpfs /var/cache/goby/segcache:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001 \
     -e "GOBY_DATABASE_URL=postgres://goby:goby@${CID_PG}:5432/goby?sslmode=disable" \
     -e "GOBY_LISTEN=0.0.0.0:8096" \
     -e "GOBY_TICKET_SECRET=${TICKET_SECRET}" \
-    -e "GOBY_METRICS_TOKEN=bench-metrics-token" \
+    -e "GOBY_METRICS_TOKEN=${METRICS_TOKEN}" \
     -e "GOBY_MEDIA_ROOT=/media" \
-    -e "GOBY_BLOB_DIR=/blobs" \
+    -e "GOBY_BLOB_DIR=/var/cache/goby/blobs" \
     -e "GOBY_SEGCACHE_SPILL_DIR=/var/cache/goby/segcache" \
     -e "GOBY_BOOTSTRAP_ADMIN_USER=admin" \
     -e "GOBY_BOOTSTRAP_ADMIN_PASSWORD=admin-bench-pass" \
@@ -107,12 +156,13 @@ else
     -p "127.0.0.1:${API_PORT}:8096" \
     -v "${WORK_DIR}/goby:/usr/local/bin/goby:ro" \
     -v "${WORK_DIR}/media:/media:ro" \
-    -v "${WORK_DIR}/blobs:/blobs" \
+    --tmpfs /var/cache/goby/blobs:rw,noexec,nosuid,nodev,size=64m \
     -e "GOBY_DATABASE_URL=postgres://goby:goby@${CID_PG}:5432/goby?sslmode=disable" \
     -e "GOBY_LISTEN=0.0.0.0:8096" \
     -e "GOBY_TICKET_SECRET=${TICKET_SECRET}" \
+    -e "GOBY_METRICS_TOKEN=${METRICS_TOKEN}" \
     -e "GOBY_MEDIA_ROOT=/media" \
-    -e "GOBY_BLOB_DIR=/blobs" \
+    -e "GOBY_BLOB_DIR=/var/cache/goby/blobs" \
     -e "GOBY_BOOTSTRAP_ADMIN_USER=admin" \
     -e "GOBY_BOOTSTRAP_ADMIN_PASSWORD=admin-bench-pass" \
     -e "GOBY_BOOTSTRAP_LIBRARY_NAME=Movies" \
@@ -121,10 +171,7 @@ else
     "$RUNTIME_IMAGE" /usr/local/bin/goby >/dev/null
 fi
 
-for _ in $(seq 1 60); do
-  curl -sf "http://127.0.0.1:${API_PORT}/healthz" >/dev/null 2>&1 && break
-  sleep 0.25
-done
+wait_for_healthz
 
 echo "=== 3. Seeding ${ITEM_COUNT} synthetic movies into PG17 ==="
 docker exec -i "$CID_PG" psql -U goby -d goby -v ON_ERROR_STOP=1 -v item_count="$ITEM_COUNT" <<'SQL'
@@ -224,16 +271,10 @@ SELECT
   (SELECT COUNT(*) FROM user_item_state) AS playstates;
 SQL
 
-if [[ "$BUILD_MODE" == "oci" ]]; then
-  for _ in $(seq 1 90); do
-    READY="$(curl -sf -H "Authorization: Bearer bench-metrics-token" "http://127.0.0.1:${API_PORT}/admin/v1/metrics" | awk '/^goby_search_ready /{print $2}' || echo 0)"
-    if [[ "${READY:-0}" -ge 1 ]]; then
-      echo "Tantivy ready: goby_search_ready=${READY}"
-      break
-    fi
-    sleep 1
-  done
-fi
+echo "=== 4b. Restarting Goby node so startup in-process search FullRebuild indexes seeded rows ==="
+docker restart "$CID_NODE" >/dev/null
+wait_for_healthz
+wait_for_search_ready
 
 echo "=== 5. Executing W1-W5 + substring scale benchmark ==="
 DRIVER_ARGS=(

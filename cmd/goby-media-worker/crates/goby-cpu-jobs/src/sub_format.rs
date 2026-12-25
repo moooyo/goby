@@ -212,6 +212,11 @@ pub fn append_pgs_sup_segments(out: &mut Vec<u8>, raw: &[u8], pts_90k: u32, dts_
         out.extend_from_slice(raw);
         return;
     }
+    let mut seg_hdr = [0u8; 10];
+    seg_hdr[0] = b'P';
+    seg_hdr[1] = b'G';
+    seg_hdr[2..6].copy_from_slice(&pts_90k.to_be_bytes());
+    seg_hdr[6..10].copy_from_slice(&dts_90k.to_be_bytes());
     let mut pos = 0usize;
     while pos + 3 <= raw.len() {
         let seg_len = u16::from_be_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
@@ -219,9 +224,7 @@ pub fn append_pgs_sup_segments(out: &mut Vec<u8>, raw: &[u8], pts_90k: u32, dts_
         if end > raw.len() {
             break;
         }
-        out.extend_from_slice(b"PG");
-        out.extend_from_slice(&pts_90k.to_be_bytes());
-        out.extend_from_slice(&dts_90k.to_be_bytes());
+        out.extend_from_slice(&seg_hdr);
         out.extend_from_slice(&raw[pos..end]);
         pos = end;
     }

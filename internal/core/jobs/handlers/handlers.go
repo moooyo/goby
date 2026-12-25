@@ -421,6 +421,55 @@ func firstPositiveInt64(vals ...int64) int64 {
 	return 0
 }
 
+func isExtractableEmbeddedTextSubtitleCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "srt", "subrip", "vtt", "webvtt", "ass", "ssa", "mov_text", "text",
+		"s_text/utf8", "s_text/ascii", "s_text/webvtt", "s_text/ass", "s_text/ssa", "s_ass", "s_ssa":
+		return true
+	default:
+		return false
+	}
+}
+
+func deriveUnextractedEmbeddedSubIndices(asset media.AssetMeta) []int {
+	var indices []int
+	for _, st := range asset.Subtitles {
+		if st.IsExternal || strings.TrimSpace(st.BlobKey) != "" || st.Index < 0 {
+			continue
+		}
+		if !isExtractableEmbeddedTextSubtitleCodec(st.Codec) {
+			continue
+		}
+		indices = append(indices, st.Index)
+	}
+	return indices
+}
+
+func loadExistingContainerChapters(ctx context.Context, cat *catalog.Service, itemID, assetID int64) []probe.ChapterFacts {
+	if cat == nil || itemID <= 0 || assetID <= 0 {
+		return nil
+	}
+	detail, err := cat.GetDetailStatic(ctx, catalog.UserAccess{AllLibraries: true}, itemID)
+	if err != nil || detail == nil || len(detail.Markers) == 0 {
+		return nil
+	}
+	var chapters []probe.ChapterFacts
+	for _, m := range detail.Markers {
+		if m.AssetID != assetID || m.Kind != "chapter" {
+			continue
+		}
+		if m.Source != "" && m.Source != "container" {
+			continue
+		}
+		chapters = append(chapters, probe.ChapterFacts{
+			StartMS: m.StartMS,
+			EndMS:   m.EndMS,
+			Title:   m.Title,
+		})
+	}
+	return chapters
+}
+
 func mergeUniqueInts(a, b []int) []int {
 	if len(a) == 0 {
 		return b
@@ -602,6 +651,9 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 	// 2. Sidecar + embedded subtitle/font extraction within the same disk wake-up.
 	var subChanged bool
 	mergedEmbedded := mergeUniqueInts(payload.EmbeddedStreamIndices, inlineSubIndices)
+	if len(mergedEmbedded) == 0 && asset.ProbeSource != probe.SourcePending && asset.ProbeSource != probe.SourceFailed {
+		mergedEmbedded = deriveUnextractedEmbeddedSubIndices(asset)
+	}
 	if assetID > 0 && deps.Subtitles != nil && (payload.SidecarSubtitles != nil || len(mergedEmbedded) > 0) {
 		subPayload := ingest.SubtitleExtractPayload{
 			LibraryID:             libraryID,
@@ -625,18 +677,9 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 		if len(subPayload.EmbeddedStreamIndices) > 0 && deps.ExternalSubtitleStore != nil {
 			embUpdated, embErr := deps.Subtitles.ExtractEmbeddedSubtitles(ctx, backend, subPayload, deps.ExternalSubtitleStore, maxSubtitleBytes)
 			if embErr != nil {
-				if alreadyProbed {
-					if deps.Logger != nil {
-						deps.Logger.Warn("inline embedded subtitle extraction failed",
-							"asset_id", assetID,
-							"rel_path", relPath,
-							"err", embErr,
-						)
-					}
-				} else {
-					return embErr
-				}
-			} else if embUpdated {
+				return embErr
+			}
+			if embUpdated {
 				subChanged = true
 			}
 		}
@@ -644,14 +687,18 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 
 	// 3. Container chapter promotion and fast Intro/Credits marker analysis.
 	var markersChanged bool
-	if payload.NeedsProbe && deps.Analyzer != nil && asset.AssetID > 0 && asset.ProbeSource != probe.SourceFailed {
+	if deps.Analyzer != nil && asset.AssetID > 0 && asset.ProbeSource != probe.SourceFailed {
+		chapters := probedChapters
+		if !alreadyProbed && len(chapters) == 0 {
+			chapters = loadExistingContainerChapters(ctx, deps.Catalog, firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID), asset.AssetID)
+		}
 		markersUpdated, mErr := deps.Analyzer.AnalyzeChaptersAndMarkers(
 			ctx,
 			asset.AssetID,
 			backend,
 			asset.RelPath,
 			asset.DurationMS,
-			probedChapters,
+			chapters,
 			alreadyProbed,
 			deps.ExternalSubtitleStore,
 		)

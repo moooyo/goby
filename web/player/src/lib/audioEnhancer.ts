@@ -77,6 +77,8 @@ export interface AudioContextLike {
   state: string;
   currentTime?: number;
   destination: AudioNodeLike;
+  addEventListener?(type: string, listener: () => void): void;
+  removeEventListener?(type: string, listener: () => void): void;
   resume(): Promise<void>;
   close(): Promise<void>;
   createMediaElementSource(el: HTMLMediaElement): AudioNodeLike;
@@ -158,6 +160,13 @@ export class VideoAudioEnhancer {
     }
   };
 
+  private readonly onContextStateChange = (): void => {
+    if (!this.ctx || !isContextResumable(this.ctx.state)) return;
+    if (this.videoEl && !this.videoEl.paused && !this.videoEl.ended) {
+      void this.ctx.resume().catch(() => undefined);
+    }
+  };
+
   constructor(createContext?: () => AudioContextLike | null) {
     this.createContext =
       createContext ??
@@ -206,6 +215,7 @@ export class VideoAudioEnhancer {
         if (typeof video.addEventListener === 'function') {
           video.addEventListener('play', this.onVideoPlay);
         }
+        ctx.addEventListener?.('statechange', this.onContextStateChange);
       } catch {
         void ctx.close().catch(() => undefined);
         return false;
@@ -262,6 +272,7 @@ export class VideoAudioEnhancer {
       // Ignore teardown disconnect errors.
     }
     if (this.ctx) {
+      this.ctx.removeEventListener?.('statechange', this.onContextStateChange);
       void this.ctx.close().catch(() => undefined);
     }
     this.ctx = null;

@@ -24,8 +24,9 @@ func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 }
 
 var (
-	_ Repository                    = (*PGRepository)(nil)
-	_ transactionalUpdateRepository = (*PGRepository)(nil)
+	_ Repository                      = (*PGRepository)(nil)
+	_ transactionalUpdateRepository   = (*PGRepository)(nil)
+	_ transactionalMutationRepository = (*PGRepository)(nil)
 )
 
 func (r *PGRepository) Create(ctx context.Context, col Collection, itemIDs []int64) (Collection, error) {
@@ -543,6 +544,72 @@ func (r *PGRepository) Update(ctx context.Context, col Collection) (Collection, 
 	return out, nil
 }
 
+func lockCollectionForManageTx(ctx context.Context, tx pgx.Tx, actor Actor, collectionID int64) (Collection, error) {
+	col, err := queryCollectionRow(ctx, tx, collectionID, true)
+	if err != nil {
+		return Collection{}, err
+	}
+	if !canManage(actor, col) {
+		return Collection{}, ErrForbidden
+	}
+	return col, nil
+}
+
+func lockCollectionForEditTx(ctx context.Context, tx pgx.Tx, actor Actor, collectionID int64) (Collection, error) {
+	col, err := queryCollectionRow(ctx, tx, collectionID, true)
+	if err != nil {
+		return Collection{}, err
+	}
+	if canManage(actor, col) {
+		return col, nil
+	}
+	var shares []Share
+	if actor.UserID > 0 {
+		var canEditShare bool
+		sErr := tx.QueryRow(ctx, `
+			SELECT can_edit
+			FROM collection_shares
+			WHERE collection_id = $1 AND user_id = $2
+			FOR SHARE`, collectionID, actor.UserID,
+		).Scan(&canEditShare)
+		if sErr != nil && !errors.Is(sErr, pgx.ErrNoRows) {
+			return Collection{}, mapPGError(sErr)
+		}
+		if sErr == nil {
+			shares = []Share{{CollectionID: collectionID, UserID: actor.UserID, CanEdit: canEditShare}}
+		}
+	}
+	if !canEdit(actor, col, shares) {
+		return Collection{}, ErrForbidden
+	}
+	return col, nil
+}
+
+// DeleteAuthorized locks the collection row FOR UPDATE, verifies owner/admin
+// privileges against committed state, and deletes the collection atomically.
+func (r *PGRepository) DeleteAuthorized(ctx context.Context, actor Actor, collectionID int64) error {
+	if r == nil || r.pool == nil {
+		return errors.New("collections: nil pg pool")
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := lockCollectionForManageTx(ctx, tx, actor, collectionID); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM collections WHERE id = $1`, collectionID)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return mapPGError(tx.Commit(ctx))
+}
+
 func (r *PGRepository) Delete(ctx context.Context, collectionID int64) error {
 	if r == nil || r.pool == nil {
 		return errors.New("collections: nil pg pool")
@@ -557,7 +624,17 @@ func (r *PGRepository) Delete(ctx context.Context, collectionID int64) error {
 	return nil
 }
 
+// AddItemsAuthorized locks the collection FOR UPDATE, verifies edit ACLs in
+// the same transaction, and appends deduplicated items atomically.
+func (r *PGRepository) AddItemsAuthorized(ctx context.Context, actor Actor, collectionID int64, itemIDs []int64, now time.Time) (CollectionDetail, error) {
+	return r.addItems(ctx, &actor, collectionID, itemIDs, now)
+}
+
 func (r *PGRepository) AddItems(ctx context.Context, collectionID int64, itemIDs []int64, now time.Time) (CollectionDetail, error) {
+	return r.addItems(ctx, nil, collectionID, itemIDs, now)
+}
+
+func (r *PGRepository) addItems(ctx context.Context, actor *Actor, collectionID int64, itemIDs []int64, now time.Time) (CollectionDetail, error) {
 	if r == nil || r.pool == nil {
 		return CollectionDetail{}, errors.New("collections: nil pg pool")
 	}
@@ -568,13 +645,30 @@ func (r *PGRepository) AddItems(ctx context.Context, collectionID int64, itemIDs
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	col, err := queryCollectionRow(ctx, tx, collectionID, true)
+	var col Collection
+	if actor != nil {
+		col, err = lockCollectionForEditTx(ctx, tx, *actor, collectionID)
+	} else {
+		col, err = queryCollectionRow(ctx, tx, collectionID, true)
+	}
 	if err != nil {
 		return CollectionDetail{}, err
 	}
 	entries, err := queryEntries(ctx, tx, collectionID)
 	if err != nil {
 		return CollectionDetail{}, err
+	}
+
+	if len(itemIDs) == 0 {
+		shares, err := queryShares(ctx, tx, collectionID)
+		if err != nil {
+			return CollectionDetail{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return CollectionDetail{}, mapPGError(err)
+		}
+		col.ItemCount = len(entries)
+		return CollectionDetail{Collection: col, Entries: entries, Shares: shares}, nil
 	}
 
 	existing := make(map[int64]struct{}, len(entries))
@@ -636,7 +730,17 @@ func (r *PGRepository) AddItems(ctx context.Context, collectionID int64, itemIDs
 	}, nil
 }
 
+// RemoveItemsAuthorized locks the collection FOR UPDATE, verifies edit ACLs in
+// the same transaction, and removes/compacts items atomically.
+func (r *PGRepository) RemoveItemsAuthorized(ctx context.Context, actor Actor, collectionID int64, itemIDs []int64, now time.Time) (CollectionDetail, error) {
+	return r.removeItems(ctx, &actor, collectionID, itemIDs, now)
+}
+
 func (r *PGRepository) RemoveItems(ctx context.Context, collectionID int64, itemIDs []int64, now time.Time) (CollectionDetail, error) {
+	return r.removeItems(ctx, nil, collectionID, itemIDs, now)
+}
+
+func (r *PGRepository) removeItems(ctx context.Context, actor *Actor, collectionID int64, itemIDs []int64, now time.Time) (CollectionDetail, error) {
 	if r == nil || r.pool == nil {
 		return CollectionDetail{}, errors.New("collections: nil pg pool")
 	}
@@ -647,13 +751,30 @@ func (r *PGRepository) RemoveItems(ctx context.Context, collectionID int64, item
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	col, err := queryCollectionRow(ctx, tx, collectionID, true)
+	var col Collection
+	if actor != nil {
+		col, err = lockCollectionForEditTx(ctx, tx, *actor, collectionID)
+	} else {
+		col, err = queryCollectionRow(ctx, tx, collectionID, true)
+	}
 	if err != nil {
 		return CollectionDetail{}, err
 	}
 	entries, err := queryEntries(ctx, tx, collectionID)
 	if err != nil {
 		return CollectionDetail{}, err
+	}
+
+	if len(itemIDs) == 0 {
+		shares, err := queryShares(ctx, tx, collectionID)
+		if err != nil {
+			return CollectionDetail{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return CollectionDetail{}, mapPGError(err)
+		}
+		col.ItemCount = len(entries)
+		return CollectionDetail{Collection: col, Entries: entries, Shares: shares}, nil
 	}
 
 	removeSet := make(map[int64]struct{}, len(itemIDs))
@@ -694,7 +815,17 @@ func (r *PGRepository) RemoveItems(ctx context.Context, collectionID int64, item
 	}, nil
 }
 
+// ReorderItemsAuthorized locks the collection FOR UPDATE, verifies edit ACLs in
+// the same transaction, and rewrites item positions atomically.
+func (r *PGRepository) ReorderItemsAuthorized(ctx context.Context, actor Actor, collectionID int64, orderedItemIDs []int64, now time.Time) (CollectionDetail, error) {
+	return r.reorderItems(ctx, &actor, collectionID, orderedItemIDs, now)
+}
+
 func (r *PGRepository) ReorderItems(ctx context.Context, collectionID int64, orderedItemIDs []int64, now time.Time) (CollectionDetail, error) {
+	return r.reorderItems(ctx, nil, collectionID, orderedItemIDs, now)
+}
+
+func (r *PGRepository) reorderItems(ctx context.Context, actor *Actor, collectionID int64, orderedItemIDs []int64, now time.Time) (CollectionDetail, error) {
 	if r == nil || r.pool == nil {
 		return CollectionDetail{}, errors.New("collections: nil pg pool")
 	}
@@ -705,7 +836,12 @@ func (r *PGRepository) ReorderItems(ctx context.Context, collectionID int64, ord
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	col, err := queryCollectionRow(ctx, tx, collectionID, true)
+	var col Collection
+	if actor != nil {
+		col, err = lockCollectionForEditTx(ctx, tx, *actor, collectionID)
+	} else {
+		col, err = queryCollectionRow(ctx, tx, collectionID, true)
+	}
 	if err != nil {
 		return CollectionDetail{}, err
 	}
@@ -744,7 +880,17 @@ func (r *PGRepository) ReorderItems(ctx context.Context, collectionID int64, ord
 	}, nil
 }
 
+// SetShareAuthorized locks the collection FOR UPDATE, verifies owner/admin ACLs
+// and owner-self-share rejection inside the same transaction, and upserts the share.
+func (r *PGRepository) SetShareAuthorized(ctx context.Context, actor Actor, collectionID, targetUserID int64, allowEdit bool, now time.Time) error {
+	return r.setShare(ctx, &actor, collectionID, targetUserID, allowEdit, now)
+}
+
 func (r *PGRepository) SetShare(ctx context.Context, collectionID, targetUserID int64, allowEdit bool, now time.Time) error {
+	return r.setShare(ctx, nil, collectionID, targetUserID, allowEdit, now)
+}
+
+func (r *PGRepository) setShare(ctx context.Context, actor *Actor, collectionID, targetUserID int64, allowEdit bool, now time.Time) error {
 	if r == nil || r.pool == nil {
 		return errors.New("collections: nil pg pool")
 	}
@@ -755,8 +901,19 @@ func (r *PGRepository) SetShare(ctx context.Context, collectionID, targetUserID 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := queryCollectionRow(ctx, tx, collectionID, true); err != nil {
-		return err
+	var col Collection
+	if actor != nil {
+		col, err = lockCollectionForManageTx(ctx, tx, *actor, collectionID)
+		if err != nil {
+			return err
+		}
+		if col.OwnerUserID > 0 && targetUserID == col.OwnerUserID {
+			return ErrInvalidInput
+		}
+	} else {
+		if _, err := queryCollectionRow(ctx, tx, collectionID, true); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO collection_shares (collection_id, user_id, can_edit)
@@ -772,7 +929,17 @@ func (r *PGRepository) SetShare(ctx context.Context, collectionID, targetUserID 
 	return mapPGError(tx.Commit(ctx))
 }
 
+// RemoveShareAuthorized locks the collection FOR UPDATE, verifies owner/admin
+// ACLs inside the same transaction, and revokes the share atomically.
+func (r *PGRepository) RemoveShareAuthorized(ctx context.Context, actor Actor, collectionID, targetUserID int64, now time.Time) error {
+	return r.removeShare(ctx, &actor, collectionID, targetUserID, now)
+}
+
 func (r *PGRepository) RemoveShare(ctx context.Context, collectionID, targetUserID int64, now time.Time) error {
+	return r.removeShare(ctx, nil, collectionID, targetUserID, now)
+}
+
+func (r *PGRepository) removeShare(ctx context.Context, actor *Actor, collectionID, targetUserID int64, now time.Time) error {
 	if r == nil || r.pool == nil {
 		return errors.New("collections: nil pg pool")
 	}
@@ -783,8 +950,14 @@ func (r *PGRepository) RemoveShare(ctx context.Context, collectionID, targetUser
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := queryCollectionRow(ctx, tx, collectionID, true); err != nil {
-		return err
+	if actor != nil {
+		if _, err := lockCollectionForManageTx(ctx, tx, *actor, collectionID); err != nil {
+			return err
+		}
+	} else {
+		if _, err := queryCollectionRow(ctx, tx, collectionID, true); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(ctx, `
 		DELETE FROM collection_shares WHERE collection_id = $1 AND user_id = $2`,

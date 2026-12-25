@@ -838,6 +838,22 @@ func TestPGQueueSQLUsesServerSideNowAndQueuedDedup(t *testing.T) {
 		!strings.Contains(pgClaimNextSQL, "r.resource_key = jobs.resource_key") {
 		t.Errorf("pgClaimNextSQL missing running (kind, resource_key) exclusion:\n%s", pgClaimNextSQL)
 	}
+	// OPT-2: ClaimNext must probe jobs_claim_kind_idx via per-kind LATERAL Top-1
+	// with FOR UPDATE SKIP LOCKED instead of scanning and sorting across all kinds.
+	for _, want := range []string{
+		"CROSS JOIN LATERAL (",
+		"AND jobs.kind = k.kind",
+		"ORDER BY jobs.priority ASC, jobs.run_after ASC, jobs.id ASC",
+		"FOR UPDATE OF jobs SKIP LOCKED",
+		"ORDER BY c.priority ASC, c.run_after ASC, c.id ASC",
+	} {
+		if !strings.Contains(pgClaimNextSQL, want) {
+			t.Errorf("pgClaimNextSQL missing per-kind LATERAL clause %q:\n%s", want, pgClaimNextSQL)
+		}
+	}
+	if strings.Contains(pgClaimNextSQL, "kind = ANY($1") {
+		t.Errorf("pgClaimNextSQL must not use multi-kind scan-and-sort predicate kind = ANY($1):\n%s", pgClaimNextSQL)
+	}
 	// F-P1-9: ResetRunningJobs must transition exhausted poison jobs to failed instead of requeueing forever.
 	if !strings.Contains(pgResetRunningJobsSQL, "WHEN r.attempts >= r.max_attempts THEN 'failed'") {
 		t.Errorf("pgResetRunningJobsSQL missing max_attempts terminal failure guard:\n%s", pgResetRunningJobsSQL)

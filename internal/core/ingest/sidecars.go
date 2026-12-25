@@ -778,6 +778,17 @@ func appendSharedContainerArtwork(ab *artDirBucket, rankedPosters, rankedBackdro
 	}
 }
 
+func (idx *sidecarIndex) hasParentContainerSidecars(relPath string) bool {
+	if idx.isEmpty() {
+		return false
+	}
+	seriesDir, seasonDir, hasSeasonDir := episodeParentDirs(relPath)
+	if idx.dirMetadata[seriesDir] != nil || idx.dirArtwork[seriesDir] != nil {
+		return true
+	}
+	return hasSeasonDir && (idx.dirMetadata[seasonDir] != nil || idx.dirArtwork[seasonDir] != nil)
+}
+
 func (idx *sidecarIndex) matchSeriesSidecars(episodeRelPath string) (meta, posters, backdrops []string) {
 	if idx.isEmpty() {
 		return nil, nil, nil

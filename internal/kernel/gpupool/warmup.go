@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -103,7 +104,7 @@ func WarmupGPUCaches(ctx context.Context, helperBin string, hw hwspec.HardwareMa
 		args = append(args, "--device", hw.DevicePath)
 	}
 	cmd := exec.CommandContext(runCtx, resolvedBin, args...)
-	cmd.Env = MergeEnv(os.Environ(), envOverlay)
+	cmd.Env = SanitizedHelperEnv(envOverlay)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = io.Discard
@@ -121,10 +122,129 @@ func WarmupGPUCaches(ctx context.Context, helperBin string, hw hwspec.HardwareMa
 	}
 }
 
+var helperEnvExactAllowlist = map[string]struct{}{
+	"PATH":                           {},
+	"LD_LIBRARY_PATH":                {},
+	"HOME":                           {},
+	"TMPDIR":                         {},
+	"XDG_CACHE_HOME":                 {},
+	"XDG_RUNTIME_DIR":                {},
+	"TZ":                             {},
+	"LANG":                           {},
+	"LC_ALL":                         {},
+	"LC_CTYPE":                       {},
+	"SSL_CERT_FILE":                  {},
+	"SSL_CERT_DIR":                   {},
+	"GOBY_GPU_CACHE_DIR":             {},
+	"GOBY_QSV_LOW_POWER":             {},
+	"GOBY_VIDEO_PIPELINE":            {},
+	"GOBY_PLACEBO_ALLOW_SW_VULKAN":   {},
+	"GOBY_PLACEBO_PRESET":            {},
+	"GOBY_HELPER_IDLE_VRAM_TTL_SECS": {},
+	"GOBY_AUDIO_SESSION_POOL_CAP":    {},
+	"RUST_BACKTRACE":                 {},
+	"RUST_LOG":                       {},
+}
+
+var helperEnvPrefixAllowlist = [...]string{
+	"LIBVA_",
+	"MESA_",
+	"NVIDIA_",
+	"VK_",
+	"CUDA_",
+	"__GL_",
+	"INTEL_",
+	"ONEVPL_",
+	"MFX_",
+	"VDPAU_",
+	"DRM_",
+	"AMD_",
+	"RADV_",
+	"ANV_",
+	"GALLIUM_",
+	"VAAPI_",
+	"ASAN_",
+	"UBSAN_",
+}
+
+func isAllowedHelperEnvKey(key string) bool {
+	if _, ok := helperEnvExactAllowlist[key]; ok {
+		return true
+	}
+	for _, prefix := range helperEnvPrefixAllowlist {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// SanitizedHelperEnv constructs a child process environment for native media
+// workers strictly from an explicit allowlist of parent environment variables
+// (preventing database, S3, ticket, metrics, and API secrets from leaking into
+// native C/Rust child processes), overlaid with extra entries. Always returns a
+// non-nil slice so exec.Cmd never falls back to inheriting os.Environ().
+func SanitizedHelperEnv(extra []string) []string {
+	parent := os.Environ()
+	filtered := make([]string, 0, len(extra)+16)
+	for _, kv := range parent {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || !isAllowedHelperEnvKey(k) {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	return MergeEnv(filtered, extra)
+}
+
+var selfTestMockEnvPrefixes = [...]string{
+	"GO_WANT_",
+	"GO_GPUPOOL_MOCK_",
+	"GO_COMPUTE_CRASH_",
+	"GO_RUST_PROBE_MOCK_",
+	"GO_NODE_WARM_HELPER_",
+	"GOBY_TEST_",
+}
+
+// selfTestHelperMockEnv forwards only non-secret Go test harness mock switches
+// when a `go test` binary self-executes via os.Args[0] with -test.run. Always
+// returns nil in production binaries (where flag.Lookup("test.v") is nil).
+func selfTestHelperMockEnv(helperBin string, helperArgs []string) []string {
+	if flag.Lookup("test.v") == nil || len(os.Args) == 0 || helperBin != os.Args[0] {
+		return nil
+	}
+	hasTestRun := false
+	for _, arg := range helperArgs {
+		if strings.HasPrefix(arg, "-test.run") {
+			hasTestRun = true
+			break
+		}
+	}
+	if !hasTestRun {
+		return nil
+	}
+	var out []string
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		for _, prefix := range selfTestMockEnvPrefixes {
+			if strings.HasPrefix(k, prefix) {
+				out = append(out, kv)
+				break
+			}
+		}
+	}
+	return out
+}
+
 // MergeEnv overlays key=value entries on top of base without duplicating keys.
 func MergeEnv(base, overlay []string) []string {
 	if len(overlay) == 0 {
-		return append([]string(nil), base...)
+		out := make([]string, len(base))
+		copy(out, base)
+		return out
 	}
 	overKeys := make(map[string]struct{}, len(overlay))
 	for _, kv := range overlay {

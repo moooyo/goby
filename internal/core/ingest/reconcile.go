@@ -304,6 +304,20 @@ func (s *Scanner) attachBatchSidecars(
 				t.hasParsed = true
 				localHasSidecar[t.parsed.CanonicalKey] = true
 			}
+			if sidecars.hasParentContainerSidecars(t.relPath) {
+				if !t.hasParsed {
+					t.parsed = parsePathClean(libraryKind, t.relPath)
+					t.hasParsed = true
+				}
+				if t.parsed.Kind == ItemKindEpisode {
+					if sMeta, sPosters, sBackdrops := sidecars.matchSeriesSidecars(t.relPath); len(sMeta) > 0 || len(sPosters) > 0 || len(sBackdrops) > 0 {
+						t.seriesHasLocalSidecar = true
+					}
+					if snMeta, snPosters, snBackdrops := sidecars.matchSeasonSidecars(t.relPath, t.parsed.SeasonNumber); len(snMeta) > 0 || len(snPosters) > 0 || len(snBackdrops) > 0 {
+						t.seasonHasLocalSidecar = true
+					}
+				}
+			}
 		}
 	}
 	if len(changedTasks) >= 256 && s.cfg.Workers > 1 {

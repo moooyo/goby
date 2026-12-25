@@ -3,6 +3,7 @@ package playstate
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -132,7 +133,6 @@ const (
 			(user_item_state.position_ms IS DISTINCT FROM EXCLUDED.position_ms AND ` + pgProgressCanUpdatePosSQL + `)
 			OR (EXCLUDED.active_playback_id > 0 AND user_item_state.active_playback_id IS DISTINCT FROM EXCLUDED.active_playback_id AND ` + pgProgressCanSwitchActiveSQL + `)
 			OR (EXCLUDED.last_played_at IS NOT NULL AND (user_item_state.last_played_at IS NULL OR EXCLUDED.last_played_at - user_item_state.last_played_at >= interval '5 minutes'))
-			OR (EXCLUDED.position_updated_at IS NOT NULL AND (user_item_state.position_updated_at IS NULL OR EXCLUDED.position_updated_at > user_item_state.position_updated_at))
 		  )`
 
 	pgSetFavoriteStateSQL = `
@@ -732,7 +732,9 @@ const (
 			user_id, item_id, asset_id, session_id, event_kind,
 			position_ms, duration_ms, client_name, device_id, delivery_tier,
 			playback_id, stop_reason
-		)`
+		)
+		JOIN users usr ON usr.id = u.user_id
+		JOIN catalog_items ci ON ci.id = u.item_id`
 )
 
 type rollupTask struct {
@@ -1524,6 +1526,9 @@ func (p *PGStore) runTelemetryLoop(
 			return nil
 		}
 		err := p.flushPlaybackEvents(flushCtx, batch)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("playstate telemetry batch flush failed", "count", len(batch), "err", err)
+		}
 		batch = batch[:0]
 		return err
 	}

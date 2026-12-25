@@ -98,3 +98,67 @@ func TestHandleEventsExpiresAtDeadlineTeardown(t *testing.T) {
 		t.Fatal("expected SSE stream to terminate automatically upon Principal.ExpiresAt")
 	}
 }
+
+type writeDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (w *writeDeadlineRecorder) SetWriteDeadline(t time.Time) error {
+	w.deadlines = append(w.deadlines, t)
+	return nil
+}
+
+func TestV13HandleEventsRevocationTOCTOUAndWriteDeadline(t *testing.T) {
+	now := time.Now().UTC()
+	idSvc := identity.NewService(nil, identity.WithClock(func() time.Time { return now }))
+	defer idSvc.Close()
+
+	h := NewHandler(Config{
+		Identity: idSvc,
+		Now:      func() time.Time { return now },
+	})
+	defer func() { _ = h.Close() }()
+
+	// Record session revocation in RevocationCache before handleEvents runs (TOCTOU window).
+	idSvc.RevocationCache().Record(identity.RevocationEntry{
+		Scope:     identity.RevocationSession,
+		TargetID:  99,
+		UserID:    7,
+		ExpiresAt: now.Add(time.Hour),
+	})
+
+	revRec := httptest.NewRecorder()
+	revReq := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil)
+	h.handleEvents(revRec, revReq, identity.Principal{
+		User:      identity.User{ID: 7, Username: "alice", Role: identity.RoleUser, AuthGen: 1, PolicyVersion: 1},
+		SessionID: 99,
+		ExpiresAt: now.Add(time.Hour),
+	})
+	if revRec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked SSE TOCTOU status = %d, want 401", revRec.Code)
+	}
+	h.events.mu.Lock()
+	leaked := len(h.events.clients)
+	h.events.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("revoked SSE left %d leaked hub clients, want 0", leaked)
+	}
+
+	// Verify writeSSEFrame sets a bounded write deadline and clears it after flush.
+	wRec := &writeDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	rc := http.NewResponseController(wRec)
+	before := time.Now()
+	if err := writeSSEFrame(rc, wRec, wRec, ": ping\n\n"); err != nil {
+		t.Fatalf("writeSSEFrame err=%v", err)
+	}
+	if len(wRec.deadlines) != 2 {
+		t.Fatalf("expected 2 SetWriteDeadline calls (set + clear), got %d", len(wRec.deadlines))
+	}
+	if wRec.deadlines[0].Before(before.Add(sseWriteTimeout - time.Second)) {
+		t.Fatalf("write deadline %v too early (before=%v)", wRec.deadlines[0], before)
+	}
+	if !wRec.deadlines[1].IsZero() {
+		t.Fatalf("expected second SetWriteDeadline to clear deadline, got %v", wRec.deadlines[1])
+	}
+}

@@ -119,9 +119,23 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
       }
 
       // Always enforce buffer budget before decoding/pushing — including when a
-      // lookahead fetch is already ready — so unread frames in the 12s PCM ring
-      // buffer are never overwritten ahead of the playhead.
-      await ctx.waitForBufferBudget(ctx.signal);
+      // lookahead fetch is already ready — so unread frames in the 18s PCM ring
+      // buffer are never overwritten ahead of the playhead. If waiting on budget
+      // blocks (e.g. while paused), cancel any open lookahead stream immediately
+      // so no unconsumed HTTP response stays parked on the server.
+      if (wasmLookahead) {
+        let budgetSettled = false;
+        const budgetPromise = ctx.waitForBufferBudget(ctx.signal).finally(() => {
+          budgetSettled = true;
+        });
+        await Promise.resolve();
+        if (!budgetSettled) {
+          cancelLookahead();
+        }
+        await budgetPromise;
+      } else {
+        await ctx.waitForBufferBudget(ctx.signal);
+      }
       if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
 
       let claimedLookahead: WasmLookaheadSlot | null = null;
@@ -192,7 +206,8 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
           (state.pendingSeekMs === null || meta.segIdx !== null) &&
           Number.isFinite(state.knownTotalSegs) &&
           nextIdx < state.knownTotalSegs &&
-          !wasmLookahead;
+          !wasmLookahead &&
+          (ctx.hasLookaheadBudget ? ctx.hasLookaheadBudget() : true);
 
         const pcmSink = ctx.directPcmSink;
         const useStreaming = Boolean(!pcmSink && resp.body && ctx.streamWasmAudio?.());

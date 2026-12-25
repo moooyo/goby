@@ -464,3 +464,61 @@ test('SourceBufferQueue waitForQueueHeadroom bounds pending bytes while admittin
 
   queue.destroy();
 });
+
+test('SourceBufferQueue cleans aborted waiters from queueHeadroomWake/backpressureWake and evicts sibling forward on QuotaExceededError', async () => {
+  const sb = new MockSourceBuffer();
+  sb.ranges = [[0, 4]]; // Within keepAhead=6 and behind=1 -> self cannot evict behind or forward.
+  let siblingForwardCalls = 0;
+
+  const { host, state } = makeHost({
+    evictSiblingTracksBehind: () => false,
+    evictSiblingTracksForward: (_exclude, nowSec, keepAhead) => {
+      siblingForwardCalls += 1;
+      assert.equal(nowSec, 0.5);
+      assert.equal(keepAhead, 6);
+      return true;
+    },
+  });
+  state.currentTime = 0.5;
+
+  const queue = new SourceBufferQueue({
+    kind: 'audio',
+    mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+    sourceBuffer: sb as unknown as SourceBuffer,
+    host,
+    maxPendingBytes: 100,
+    siblingEvictRetryDelayMs: 10,
+  });
+
+  // 1. QuotaExceededError with nothing to evict behind/sibling-behind/self-forward triggers evictSiblingTracksForward!
+  sb.failNextAppendWithQuotaCount = 1;
+  queue.enqueueAppend(new Uint8Array(64), false);
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(siblingForwardCalls, 1);
+  assert.equal(sb.appended.length, 1);
+  assert.equal(state.fatalErrors.length, 0);
+
+  // 2. Aborting waitForQueueHeadroom and waitForBudget removes closures cleanly (no leak).
+  sb.updating = true;
+  queue.enqueueAppend(new Uint8Array(200), false); // pendingBytes = 200 >= 100
+  const acHeadroom = new AbortController();
+  const pHeadroom = queue.waitForQueueHeadroom(() => false, acHeadroom.signal);
+  await Promise.resolve();
+  acHeadroom.abort();
+  await pHeadroom;
+  const headroomArr = (queue as unknown as { queueHeadroomWake: Array<() => void> })
+    .queueHeadroomWake;
+  assert.equal(headroomArr.length, 0, 'aborted queueHeadroom waiter must be removed');
+
+  state.streamingAllowed = false;
+  const acBudget = new AbortController();
+  const pBudget = queue.waitForBudget(() => false, acBudget.signal);
+  await Promise.resolve();
+  acBudget.abort();
+  await pBudget;
+  const budgetArr = (queue as unknown as { backpressureWake: Array<() => void> }).backpressureWake;
+  assert.equal(budgetArr.length, 0, 'aborted backpressure waiter must be removed');
+
+  queue.destroy();
+});
+

@@ -142,8 +142,22 @@ func NewService(repo Repository, blobs blob.Store, opts ...Option) *Service {
 	return s
 }
 
-func (s *Service) updateAndPublish(ctx context.Context, itemID int64, reason string, fn UpdateFunc) (StoredMetadata, error) {
-	stored, err := s.repo.Update(ctx, itemID, fn)
+func (s *Service) updateAndPublish(
+	ctx context.Context,
+	itemID int64,
+	reason string,
+	clearScrapePending bool,
+	fn UpdateFunc,
+) (StoredMetadata, error) {
+	var (
+		stored StoredMetadata
+		err    error
+	)
+	if clearScrapePending {
+		stored, err = s.repo.UpdateFromProvider(ctx, itemID, fn)
+	} else {
+		stored, err = s.repo.Update(ctx, itemID, fn)
+	}
 	if err != nil {
 		return StoredMetadata{}, err
 	}
@@ -563,8 +577,12 @@ func (s *Service) ImportReader(
 	if err != nil {
 		return StoredMetadata{}, err
 	}
+	// Trust boundary: external metadata imports must never overwrite internal
+	// catalog identity keys or inject arbitrary internal BlobStore keys/URLs.
+	incoming.CanonicalKey = ""
+	incoming.Artwork = nil
 
-	return s.updateAndPublish(ctx, itemID, "import", func(existing StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "import", false, func(existing StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
 		merged := metacodec.ApplyWithLocks(existing.Canonical, incoming, existing.LockedFields)
 		return merged, existing.LockedFields, nil
 	})

@@ -607,9 +607,11 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 	procCtx, procCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(procCtx, p.cfg.HelperBin, p.cfg.HelperArgs...)
 	cmd.ExtraFiles = []*os.File{childFile}
-	if len(p.cacheEnv) > 0 {
-		cmd.Env = MergeEnv(os.Environ(), p.cacheEnv)
+	extraEnv := p.cacheEnv
+	if mockEnv := selfTestHelperMockEnv(p.cfg.HelperBin, p.cfg.HelperArgs); len(mockEnv) > 0 {
+		extraEnv = MergeEnv(extraEnv, mockEnv)
 	}
+	cmd.Env = SanitizedHelperEnv(extraEnv)
 	cmd.Stdout = io.Discard
 	stderrBuf := &syncLimitedBuffer{limit: maxStderrCaptureBytes}
 	cmd.Stderr = stderrBuf

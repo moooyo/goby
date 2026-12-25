@@ -84,7 +84,6 @@ func (a *Adapter) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusInternalServerError, "failed to revoke session")
 		return
 	}
-	a.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, principal.SessionID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

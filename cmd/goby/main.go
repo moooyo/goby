@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
+
+	nodecfg "github.com/moooyo/goby/cmd/goby/internal/config"
 )
 
 const (
@@ -81,24 +81,7 @@ func main() {
 }
 
 func resolveHealthcheckURL(getenv func(string) string) string {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	raw := strings.TrimSpace(getenv("GOBY_LISTEN"))
-	if raw == "" {
-		raw = "127.0.0.1:8096"
-	}
-	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
-		return strings.TrimRight(raw, "/") + "/healthz"
-	}
-	host, port, err := net.SplitHostPort(raw)
-	if err != nil {
-		return "http://" + strings.TrimRight(raw, "/") + "/healthz"
-	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
-	}
-	return "http://" + net.JoinHostPort(host, port) + "/healthz"
+	return nodecfg.ResolveHealthcheckURL(getenv)
 }
 
 func runHealthcheck(ctx context.Context, getenv func(string) string, client *http.Client) error {

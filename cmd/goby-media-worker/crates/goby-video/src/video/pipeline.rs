@@ -1209,50 +1209,66 @@ fn run_window_cmaf_body(
         return JobResult::error("oom", false, "failed to allocate video encoder packet buffer");
     };
 
-    let loop_res = run_window_cmaf_unified(
-        job,
-        hw,
-        vcodec,
-        enc_name,
-        use_hw_encode,
-        ifmt,
-        cmaf,
-        out_file_dup,
-        vidx,
-        in_vstream,
-        vdec_ctx,
-        vp,
-        sub_burner.as_mut(),
-        &mut header_written,
-        timing,
-        cancel,
-    );
-    if let Err(err_res) = loop_res {
-        return err_res;
-    }
+    loop {
+        let loop_res = run_window_cmaf_unified(
+            job,
+            hw,
+            vcodec,
+            enc_name,
+            use_hw_encode,
+            ifmt,
+            cmaf,
+            out_file_dup.as_ref(),
+            vidx,
+            in_vstream,
+            vdec_ctx,
+            vp,
+            sub_burner.as_mut(),
+            &mut header_written,
+            timing,
+            cancel,
+        );
+        if let Err(err_res) = loop_res {
+            return err_res;
+        }
+        if cancel.is_canceled_or_shutdown() {
+            break;
+        }
+        // If an in-band OpSeek arrived while Stage 2/3 were draining tail frames
+        // (or immediately before EOF drain), skip `avcodec_send_frame(NULL)` and
+        // `cmaf.finish()` so non-flushable warm encoders stay live across the seek.
+        if cancel.has_seek() {
+            continue;
+        }
 
-    if vp.initialized && !cancel.is_canceled_or_shutdown() {
-        vp.enc.enc_drained = true;
-        unsafe {
-            let _ = ffi::avcodec_send_frame(
-                vp.enc.enc_ctx.as_mut().unwrap().as_mut_ptr(),
-                ptr::null(),
-            );
-        }
-        let derr = vp.enc.drain_encoder(cmaf, venc_pkt.as_mut_ptr(), cancel);
-        if derr < 0 && !cancel.is_canceled_or_shutdown() {
-            if cmaf.write_failed() {
-                return JobResult::error("output_write_failed", false, "output pipe write failed");
+        if vp.initialized {
+            vp.enc.enc_drained = true;
+            unsafe {
+                let _ = ffi::avcodec_send_frame(
+                    vp.enc.enc_ctx.as_mut().unwrap().as_mut_ptr(),
+                    ptr::null(),
+                );
             }
-            return JobResult::error(
-                "video_flush_failed",
-                false,
-                format!("video flush failed: {}", av_err_string(derr)),
-            );
+            let derr = vp.enc.drain_encoder(cmaf, venc_pkt.as_mut_ptr(), cancel);
+            if derr < 0 && !cancel.is_canceled_or_shutdown() {
+                if cmaf.write_failed() {
+                    return JobResult::error(
+                        "output_write_failed",
+                        false,
+                        "output pipe write failed",
+                    );
+                }
+                return JobResult::error(
+                    "video_flush_failed",
+                    false,
+                    format!("video flush failed: {}", av_err_string(derr)),
+                );
+            }
+            if derr >= 0 && !cancel.is_canceled_or_shutdown() {
+                vp.enc.try_reset_drained_encoder();
+            }
         }
-        if derr >= 0 && !cancel.is_canceled_or_shutdown() {
-            vp.enc.try_reset_drained_encoder();
-        }
+        break;
     }
 
     if header_written && !cancel.is_canceled_or_shutdown() {
@@ -1289,7 +1305,7 @@ fn run_window_cmaf_unified(
     use_hw_encode: bool,
     ifmt: &mut AvFormatInput,
     cmaf: &mut CmafFileOutput,
-    out_file_dup: Option<File>,
+    out_file_dup: Option<&File>,
     vidx: i32,
     in_vstream: *mut ffi::AVStream,
     vdec_ctx: &mut AvCodecCtx,
@@ -1329,7 +1345,7 @@ fn run_window_cmaf_unified(
                     demux_dec.apply_seek(seek_req, default_grid_ms, job.duration_ms)?;
                 active_start_ms = barrier.start_ms;
                 active_duration_ms = new_dur_ms;
-                if let Some(ref out_tmpl) = out_file_dup {
+                if let Some(out_tmpl) = out_file_dup {
                     let new_out = out_tmpl.try_clone().map_err(|e| {
                         JobResult::error(
                             "io_error",
@@ -1413,7 +1429,6 @@ fn run_window_cmaf_unified(
     } = vp;
 
     let stop = AtomicBool::new(false);
-    let stage1_done = AtomicBool::new(false);
     let (q1_tx, q1_rx) = mpsc::sync_channel::<Stage1Event>(PIPELINE_Q1_CAPACITY);
     let (q2_tx, q2_rx) = mpsc::sync_channel::<Stage2Event>(PIPELINE_Q2_CAPACITY);
     let (ret_q1_tx, ret_q1_rx) = mpsc::sync_channel::<SendAvFrame>(Q1_FRAME_RING_SIZE);
@@ -1429,7 +1444,6 @@ fn run_window_cmaf_unified(
         // Stage 1 (Thread 1): Demux + Video Decode + Interleaved Bitmap Sub
         // -------------------------------------------------------------------
         let stop_s1 = &stop;
-        let stage1_done_s1 = &stage1_done;
         let cancel_s1 = cancel.as_ref();
         let mut stage1_duration_ms = active_duration_ms;
         let s1_handle = scope.spawn(move || -> Result<(), JobResult> {
@@ -1442,7 +1456,6 @@ fn run_window_cmaf_unified(
                 if cancel_s1.has_seek() {
                     drop(first_msg);
                 } else if should_stop() || q1_tx.send(Stage1Event::Frame(first_msg)).is_err() {
-                    stage1_done_s1.store(true, Ordering::SeqCst);
                     drop(q1_tx);
                     drop(ret_q1_rx);
                     return Ok(());
@@ -1515,17 +1528,16 @@ fn run_window_cmaf_unified(
                     }
                 }
 
-                // Dekker SeqCst handoff: publish stage1_done BEFORE re-checking
-                // has_seek(). Either Stage 1 sees a late OpSeek and resumes to
-                // service it, or Stage 2/3 observes stage1_done == true and
-                // finishes encoding the remaining tail frames without dropping them.
-                stage1_done_s1.store(true, Ordering::SeqCst);
+                // Re-check for a late OpSeek before exiting Stage 1 so an in-band
+                // seek arriving right at window EOF is serviced immediately without
+                // respawning the 3-stage scope. If an OpSeek arrives after Stage 1
+                // exits while Stage 2/3 drain tail frames, Stage 2/3 drop obsolete
+                // frames promptly and `run_window_cmaf_body` re-enters on live `vp.enc`.
                 if stage1_result.is_ok()
                     && !q1_closed
                     && !should_stop()
                     && cancel_s1.has_seek()
                 {
-                    stage1_done_s1.store(false, Ordering::SeqCst);
                     continue;
                 }
                 break;
@@ -1540,7 +1552,6 @@ fn run_window_cmaf_unified(
         // Stage 3 (Thread 3): Encode + CMAF Arena write
         // -------------------------------------------------------------------
         let stop_s3 = &stop;
-        let stage1_done_s3 = &stage1_done;
         let cancel_s3 = cancel.as_ref();
         let mut stage3_start_ms = active_start_ms;
         let s3_handle = scope.spawn(move || -> Result<(), JobResult> {
@@ -1569,7 +1580,7 @@ fn run_window_cmaf_unified(
                     Stage2Event::SeekReset(barrier) => {
                         enc.reset_for_in_place_seek(barrier.grid_ms, job_chunk_ms);
                         stage3_start_ms = barrier.start_ms;
-                        let Some(ref out_tmpl) = out_file_dup else {
+                        let Some(out_tmpl) = out_file_dup else {
                             stop_s3.store(true, Ordering::Release);
                             stage3_result = Err(JobResult::error(
                                 "seek_failed",
@@ -1615,9 +1626,11 @@ fn run_window_cmaf_unified(
                             frame: SendAvFrame(mut dst_frame),
                             rel_us,
                         } = msg;
-                        if cancel_s3.has_seek() && !stage1_done_s3.load(Ordering::SeqCst) {
-                            // Discard pre-seek frame immediately so Q2 drains and Stage 1
-                            // processes the pending OpSeek without delay.
+                        if cancel_s3.has_seek() {
+                            // Discard pre-seek / obsolete tail frame immediately so Q2
+                            // drains without wasting encoder work, allowing Stage 1 (or
+                            // `run_window_cmaf_body` re-entry) to service OpSeek on the
+                            // warm encoder without delay.
                             recycle_av_frame(dst_frame, &ret_q2_tx);
                             continue;
                         }
@@ -1731,8 +1744,10 @@ fn run_window_cmaf_unified(
                         bitmap_cue,
                     } = msg;
 
-                    if cancel.has_seek() && !stage1_done.load(Ordering::SeqCst) {
-                        // Fast-drain pre-seek frames so Stage 1 unblocks and seeks immediately.
+                    if cancel.has_seek() {
+                        // Fast-drain pre-seek / obsolete tail frames so Stage 2 drops
+                        // stale work immediately and Stage 1 (or `run_window_cmaf_body`
+                        // re-entry) services OpSeek on the live warm encoder.
                         recycle_av_frame(src_frame, &ret_q1_tx);
                         continue;
                     }
@@ -1895,7 +1910,7 @@ fn run_window_cmaf_unified(
                 }
             }
             recycle_av_frame(prev.src, &ret_q1_tx);
-            if stage2_result.is_ok() && !should_stop_s2() {
+            if stage2_result.is_ok() && !should_stop_s2() && !cancel.has_seek() {
                 let _ = q2_tx.send(Stage2Event::Frame(RenderedFrameMsg {
                     frame: SendAvFrame(prev.dst),
                     rel_us: prev.rel_us,
@@ -3078,6 +3093,216 @@ mod tests {
                 .filter(|f| f.frame_type == TYPE_PART)
                 .all(|f| f.seg_index < 2),
             "no frame may spill into the next batch"
+        );
+    }
+
+    #[test]
+    fn late_tail_drain_op_seek_skips_eof_drain_and_preserves_warm_encoder() {
+        let in_path = unique_temp_path("tail-opseek-in", "mp4");
+        let _in_guard = TempFileGuard(in_path.clone());
+
+        // 6s @ 30fps (180 frames)
+        if !write_synthetic_h264_mp4(&in_path, 320, 240, 30, 180) {
+            return;
+        }
+
+        let (mut rd_sock, wr_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let out_file = File::from(OwnedFd::from(wr_sock));
+        let out_dup = out_file.try_clone().expect("clone output socket fd");
+
+        let reader_handle = std::thread::spawn(move || -> Vec<ParsedMediaFrame> {
+            let mut parsed = Vec::new();
+            let mut hdr = [0u8; HEADER_SIZE];
+            while rd_sock.read_exact(&mut hdr).is_ok() {
+                assert_eq!(&hdr[0..2], &MAGIC, "bad mediaframe magic");
+                let frame_type = hdr[2] & 0x0F;
+                let flags = hdr[3];
+                let stream_epoch = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                let seg_index = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                let start_us = i64::from_be_bytes([
+                    hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+                ]);
+                let duration_us = u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+                let payload_len =
+                    u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+                let mut payload = vec![0u8; payload_len];
+                if payload_len > 0 && rd_sock.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                parsed.push(ParsedMediaFrame {
+                    frame_type,
+                    flags,
+                    stream_epoch,
+                    seg_index,
+                    start_us,
+                    duration_us,
+                    payload,
+                });
+            }
+            parsed
+        });
+
+        let cancel = Arc::new(CancelState::new());
+        let hw = PersistentHwState::software_only();
+        let mut ifmt = AvFormatInput::open(
+            OpenInput::new(in_path.to_str().unwrap(), "", None),
+            &cancel,
+        )
+        .expect("open input");
+        let vidx = unsafe {
+            ffi::av_find_best_stream(
+                ifmt.as_mut_ptr(),
+                ffi::AVMEDIA_TYPE_VIDEO,
+                -1,
+                -1,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(vidx >= 0);
+        let in_vstream = unsafe { *(*ifmt.as_mut_ptr()).streams.add(vidx as usize) };
+        let vdec = unsafe { ffi::avcodec_find_decoder((*(*in_vstream).codecpar).codec_id) };
+        assert!(!vdec.is_null());
+        let mut vdec_ctx = AvCodecCtx::alloc(vdec).expect("alloc vdec");
+        unsafe {
+            assert!(
+                ffi::avcodec_parameters_to_context(vdec_ctx.as_mut_ptr(), (*in_vstream).codecpar)
+                    >= 0
+            );
+            assert!(ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) >= 0);
+        }
+
+        let mut job = base_test_job(&in_path, 0, 400);
+        job.target_width = 320;
+        job.target_height = 240;
+        job.chunk_duration_ms = 200;
+        job.stream_epoch = 1;
+
+        let mut cmaf = CmafFileOutput::new(
+            out_file,
+            None,
+            MediaFrameConfig {
+                stream_epoch: 1,
+                grid_duration_ms: 2000,
+                anchor_start_ms: 0,
+                start_sequence: 0,
+                start_segment: 0,
+                schedule: Vec::new(),
+                track_flags: goby_mediaframe::FLAG_VIDEO,
+            },
+            &cancel,
+        );
+        let mut vp = VideoEncPipe::new(&hw);
+        let mut header_written = false;
+        let in_vstream_tb = unsafe { (*in_vstream).time_base };
+        let timing = DemuxTimingState {
+            in_vstream_tb,
+            is_seekable: true,
+            trim_enabled: false,
+            first_ts_seen: false,
+            base_us: 0,
+            target_start_us: 0,
+            rel_origin_set: false,
+            rel_origin_us: 0,
+        };
+
+        // 1. Run epoch-1 window through Stage 1..3 exit (no EOF drain yet).
+        run_window_cmaf_unified(
+            &job,
+            &hw,
+            "h264",
+            "libx264",
+            false,
+            &mut ifmt,
+            &mut cmaf,
+            Some(&out_dup),
+            vidx,
+            in_vstream,
+            &mut vdec_ctx,
+            &mut vp,
+            None,
+            &mut header_written,
+            timing,
+            &cancel,
+        )
+        .expect("epoch-1 unified window");
+        assert!(vp.initialized);
+        assert!(header_written);
+        assert_eq!(vp.enc.open_count, 1);
+        assert!(!vp.enc.enc_drained);
+
+        // 2. Deterministically enqueue a late OpSeek after Stage 1 exited (simulating
+        //    arrival during Stage 2/3 tail drain right before EOF drain).
+        cancel.request_seek(
+            goby_helper_wire::SeekSpec {
+                start_ms: 2000,
+                start_seg: 1,
+                segment_count: 1,
+                seek_epoch: 2,
+                seek_anchor_ms: 2000,
+                total_duration_ms: 6000,
+                segment_grid_ms: 2000,
+                duration_ms: 2000,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(cancel.has_seek());
+
+        // 3. Re-enter `run_window_cmaf_body` on the live warm encoder: it must service
+        //    the pending OpSeek without EOF-draining or reopening `vp.enc`.
+        let res = run_window_cmaf_body(
+            &job,
+            &hw,
+            "h264",
+            "libx264",
+            false,
+            false,
+            false,
+            header_written,
+            &mut ifmt,
+            &mut cmaf,
+            Some(out_dup),
+            vidx,
+            in_vstream,
+            &mut vdec_ctx,
+            &mut vp,
+            &cancel,
+        );
+        drop(cmaf);
+        let frames = reader_handle.join().expect("reader thread panicked");
+
+        assert!(res.ok, "tail-drain OpSeek re-entry must succeed, got {:?}", res);
+        assert!(!res.canceled);
+        assert_eq!(
+            vp.enc.open_count, 1,
+            "warm encoder must survive late tail-drain OpSeek without reopening"
+        );
+        let epoch1: Vec<&ParsedMediaFrame> =
+            frames.iter().filter(|f| f.stream_epoch == 1).collect();
+        assert!(!epoch1.is_empty());
+        assert_eq!(epoch1[0].frame_type, TYPE_INIT);
+        assert!(
+            epoch1.iter().all(|f| f.frame_type != TYPE_EOS),
+            "superseded epoch 1 must not emit TYPE_EOS before epoch 2"
+        );
+
+        let epoch2: Vec<&ParsedMediaFrame> =
+            frames.iter().filter(|f| f.stream_epoch == 2).collect();
+        assert!(!epoch2.is_empty(), "expected post-seek frames in epoch 2");
+        assert_eq!(epoch2[0].frame_type, TYPE_INIT);
+        assert_eq!(epoch2.last().unwrap().frame_type, TYPE_EOS);
+        let e2_parts: Vec<&ParsedMediaFrame> = epoch2
+            .iter()
+            .copied()
+            .filter(|f| f.frame_type == TYPE_PART)
+            .collect();
+        assert!(!e2_parts.is_empty(), "expected post-seek parts in epoch 2");
+        assert_eq!(e2_parts[0].seg_index, 1);
+        assert!(
+            e2_parts[0].start_us >= 1_950_000 && e2_parts[0].start_us <= 2_100_000,
+            "epoch 2 must anchor near 2.0s, got {}",
+            e2_parts[0].start_us
         );
     }
 }

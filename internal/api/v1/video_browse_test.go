@@ -102,7 +102,7 @@ func TestPG17CrossLibraryVideoBrowse(t *testing.T) {
 	if p, ids := read("kind=movie&watched=true"); p.Total != 1 || !slices.Equal(ids, []int64{501}) {
 		t.Fatalf("watched movies page=%+v ids=%v", p, ids)
 	}
-	if p, ids := read("kind=movie&watched=false"); p.Total != 1 || !slices.Equal(ids, []int64{508}) {
+	if p, ids := read("kind=movie&watched=false"); p.Total != 2 || !slices.Equal(ids, []int64{101, 508}) {
 		t.Fatalf("unwatched movies page=%+v ids=%v", p, ids)
 	}
 	for _, route := range []string{"/api/v1/browse?library_id=3", "/api/v1/browse?kind=episode", "/api/v1/browse?min_height=-1", "/api/v1/browse?video_range=foo", "/api/v1/browse?watched=maybe"} {

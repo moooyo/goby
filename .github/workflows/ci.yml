@@ -6,26 +6,125 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: goby-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   archlint-and-go:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-      - name: Architectural guardrails and go vet
+      - name: Architectural guardrails, go vet, and script compile checks
         run: ./scripts/verify-arch.sh
       - name: Build static binary (CGO_ENABLED=0)
         run: |
           CGO_ENABLED=0 go build -mod=readonly -o /dev/null ./cmd/goby
-      - name: Full unit and race test suite
-        run: go test -mod=readonly -race ./...
+
+  go-pg17-race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: goby
+          POSTGRES_PASSWORD: goby-ci-password
+          POSTGRES_DB: goby_test
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size=256m
+          --health-cmd="pg_isready -h 127.0.0.1 -p 5432 -U goby -d goby_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Full Go unit, PG17 repository, and race test suite
+        env:
+          GOBY_PG17_TEST_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
+        run: |
+          go test -mod=readonly -race -count=1 -timeout 20m ./internal/... ./cmd/goby/...
+
+  rust-engines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: debian:trixie-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain and shipped helper build dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            rustc \
+            cargo \
+            bindgen \
+            clang \
+            g++ \
+            pkg-config \
+            libavformat-dev \
+            libavcodec-dev \
+            libswscale-dev \
+            libavutil-dev \
+            libswresample-dev \
+            libplacebo-dev \
+            libvulkan-dev \
+            libdrm-dev \
+            libva-dev \
+            libass-dev \
+            libharfbuzz-dev \
+            libwoff-dev
+      - name: Test and build goby-media-worker workspace (all native deps required)
+        working-directory: cmd/goby-media-worker
+        env:
+          GOBY_REQUIRE_ALL_NATIVE_DEPS: "1"
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked
+          cargo build --release --locked --bins
+          video_ldd="$(ldd target/release/goby-video-worker)"
+          cpu_ldd="$(ldd target/release/goby-cpu-worker)"
+          if printf '%s\n%s\n' "$video_ldd" "$cpu_ldd" | grep -q "not found"; then
+            echo "Missing shared library in built Rust workers:" >&2
+            printf '=== goby-video-worker ===\n%s\n=== goby-cpu-worker ===\n%s\n' "$video_ldd" "$cpu_ldd" >&2
+            exit 1
+          fi
+          printf '%s\n' "$video_ldd" | grep -q 'libass\.so'
+          printf '%s\n' "$video_ldd" | grep -q 'libva\.so'
+          printf '%s\n' "$cpu_ldd" | grep -q 'libharfbuzz-subset\.so'
+          printf '%s\n' "$cpu_ldd" | grep -q 'libwoff2enc\.so'
+      - name: Stage built Rust workers
+        run: |
+          mkdir -p dist/ci-helpers
+          cp cmd/goby-media-worker/target/release/goby-video-worker dist/ci-helpers/
+          cp cmd/goby-media-worker/target/release/goby-cpu-worker dist/ci-helpers/
+      - name: Upload built Rust workers
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-helpers-trixie
+          path: dist/ci-helpers/*
+          retention-days: 1
+          if-no-files-found: error
 
   postgres17-ffmpeg-e2e:
     needs: [rust-engines]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     container:
       image: debian:trixie-slim
     services:
@@ -38,6 +137,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --shm-size=256m
           --health-cmd="pg_isready -h 127.0.0.1 -p 5432 -U goby -d goby_test"
           --health-interval=5s
           --health-timeout=5s
@@ -70,19 +170,26 @@ jobs:
         with:
           name: rust-helpers-trixie
           path: /usr/local/bin
-      - name: Verify built Rust helpers on PATH
+      - name: Verify built Rust helpers and linked native libraries on PATH
+        shell: bash
         run: |
+          set -euo pipefail
           chmod +x \
             /usr/local/bin/goby-video-worker \
             /usr/local/bin/goby-cpu-worker
-          for bin in goby-video-worker goby-cpu-worker; do
-            command -v "$bin"
-            if ldd "/usr/local/bin/$bin" | grep -q "not found"; then
-              echo "Missing shared library for $bin:" >&2
-              ldd "/usr/local/bin/$bin" >&2
-              exit 1
-            fi
-          done
+          command -v goby-video-worker
+          command -v goby-cpu-worker
+          video_ldd="$(ldd /usr/local/bin/goby-video-worker)"
+          cpu_ldd="$(ldd /usr/local/bin/goby-cpu-worker)"
+          if printf '%s\n%s\n' "$video_ldd" "$cpu_ldd" | grep -q "not found"; then
+            echo "Missing shared library in downloaded Rust workers:" >&2
+            printf '=== goby-video-worker ===\n%s\n=== goby-cpu-worker ===\n%s\n' "$video_ldd" "$cpu_ldd" >&2
+            exit 1
+          fi
+          printf '%s\n' "$video_ldd" | grep -q 'libass\.so'
+          printf '%s\n' "$video_ldd" | grep -q 'libva\.so'
+          printf '%s\n' "$cpu_ldd" | grep -q 'libharfbuzz-subset\.so'
+          printf '%s\n' "$cpu_ldd" | grep -q 'libwoff2enc\.so'
           goby-video-worker --probe-hw --backend software
       - name: Real H.264 and AAC encoded tail regression
         shell: bash
@@ -90,7 +197,9 @@ jobs:
           CGO_ENABLED: "0"
           GOBY_PG17_TEST_URL: postgres://goby:goby-ci-password@postgres:5432/goby_test?sslmode=disable
           GOBY_MEDIA_WORKER_BIN: /usr/local/bin/goby-video-worker
+          GOBY_CPU_WORKER_BIN: /usr/local/bin/goby-cpu-worker
         run: |
+          set -euo pipefail
           go test -mod=readonly -v -count=1 -timeout 3m \
             -run '^TestPG17RealEncodedSegmentTail$' ./cmd/goby | tee /tmp/goby-encoded-tail.log
           grep -q '^--- PASS: TestPG17RealEncodedSegmentTail ' /tmp/goby-encoded-tail.log
@@ -141,20 +250,49 @@ jobs:
               TestPG17CoreBoundaries TestPG17Population TestPG17ScopedHomeRefresh TestPG17DeliveryPointAndBatchParity
             verify ./internal/core/playstate TestPG17PlaystateRetentionAndRestartResume
           }
+
           ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=640x360:rate=24:duration=96 \
             -f lavfi -i sine=frequency=440:sample_rate=48000:duration=96 -c:v mpeg4 -b:v 1800k \
             -threads 2 -g 48 -c:a aac -movflags +faststart "$GOBY_MIXED_MP4"
           ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=480x270:rate=24:duration=5 \
             -f lavfi -i sine=frequency=440:sample_rate=48000:duration=5 -c:v mpeg4 -b:v 850k \
             -threads 2 -g 48 -c:a aac -movflags +faststart "$GOBY_DIRECT_MP4"
+
           verify ./cmd/goby TestPG17TwoNodeE2EAndRealFFmpeg TestPG17MixedDelivery \
             TestPG17DirectScaling TestPG17TwoPhaseColdScanAndOnDemandRustProbe
           grep -q 'Real FFmpeg Tier 2 Audio-Only CMAF verified:' "$work/suite.log"
           grep -q 'Real FFmpeg Tier 3 4s-Grid CMAF verified:' "$work/suite.log"
-          verify ./tests/e2e TestRustHDR10SubtitleBurnIn_EndToEnd TestPG17SearchProjectionPageBoundaries \
-            TestPG17TantivySearchAndFacetParity TestPG17SearchOutboxHardDeletesAndLibraryOps \
-            TestPG17SingleInstanceCatalogWakeupSyncE2E TestWave1RealFFmpegMKVRustRemuxRawAudioAndSubtitles \
-            TestRealRustHelperFontSubsetEndToEnd
+
+          # Execute the entire ./tests/e2e package so all confinement, in-process search,
+          # font subsetting, subtitle burn-in, and Rust worker E2E tests run automatically.
+          go test -mod=readonly -tags e2e -v -count=1 -timeout 15m ./tests/e2e | tee "$work/e2e.log"
+          for required_test in \
+            TestPG17Wave0Hardening \
+            TestPG17PhaseAStopBleedingInvariants \
+            TestPG17SingleInstanceCatalogWakeupSyncE2E \
+            TestPG17SearchProjectionPageBoundaries \
+            TestPG17TantivySearchAndFacetParity \
+            TestPG17SearchOutboxHardDeletesAndLibraryOps \
+            TestWave1RealFFmpegMKVRustRemuxRawAudioAndSubtitles \
+            TestRustRemuxEngine_CorruptAndL3MissRemux \
+            TestRealRustHelperFontSubsetEndToEnd \
+            TestRealRustHelperScanFontNamesMmapSubsetAndPrecomputedManifests \
+            TestMediaQualityRegressionGate \
+            TestRustPGSBitmapSubtitleBurnIn_EndToEnd \
+            TestRustTextSubtitleBurnIn_EndToEnd \
+            TestRustSRTAndWebVTTSubtitleBurnIn_EndToEnd \
+            TestRustHDR10SubtitleBurnIn_EndToEnd \
+            TestResolveStorageDirConfinement \
+            TestResolvePOSIXInputPathConfinement \
+            TestSeccompAMDProfileHardened \
+            TestMaterializeBurnSubtitleBoundedLRUEviction \
+            TestSecuritySSRFConfinementBoundaries; do
+            if ! grep -Fq -- "--- PASS: ${required_test} (" "$work/e2e.log"; then
+              printf 'Required E2E test did not pass: %s\n' "$required_test" >&2
+              exit 1
+            fi
+          done
+
           verify ./internal/compat/emby TestPG17GridCost
           verify_catalog_and_playstate
           verify ./internal/core/ingest TestPG17UnifiedBulkUpsertBatchAllShapes \
@@ -166,6 +304,7 @@ jobs:
 
   web-frontends:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -181,71 +320,79 @@ jobs:
           npm run test:unit
           npm run build
 
-  rust-engines:
-    runs-on: ubuntu-latest
-    container:
-      image: debian:trixie-slim
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust toolchain and shipped helper build dependencies
-        run: |
-          apt-get update -qq
-          apt-get install -y --no-install-recommends \
-            ca-certificates \
-            rustc \
-            cargo \
-            bindgen \
-            clang \
-            g++ \
-            pkg-config \
-            libavformat-dev \
-            libavcodec-dev \
-            libswscale-dev \
-            libavutil-dev \
-            libswresample-dev \
-            libplacebo-dev \
-            libvulkan-dev \
-            libdrm-dev \
-            libva-dev \
-            libass-dev \
-            libharfbuzz-dev \
-            libwoff-dev
-      - name: Test and build goby-media-worker workspace
-        working-directory: cmd/goby-media-worker
-        run: |
-          cargo test --workspace --locked
-          cargo build --release --locked --bins
-      - name: Stage built Rust workers
-        run: |
-          mkdir -p dist/ci-helpers
-          cp cmd/goby-media-worker/target/release/goby-video-worker dist/ci-helpers/
-          cp cmd/goby-media-worker/target/release/goby-cpu-worker dist/ci-helpers/
-      - name: Upload built Rust workers
-        uses: actions/upload-artifact@v4
-        with:
-          name: rust-helpers-trixie
-          path: dist/ci-helpers/*
-          retention-days: 1
-          if-no-files-found: error
-
   oci-images:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: goby-server
+          - name: goby-runtime-slim
             context: .
             file: deploy/oci/Dockerfile
             target: runtime-slim
+            build_args: ""
+          - name: goby-runtime-gpu
+            context: .
+            file: deploy/oci/Dockerfile
+            target: runtime-gpu
+            build_args: ""
+          - name: goby-runtime-gpu-intel-qsv
+            context: .
+            file: deploy/oci/Dockerfile
+            target: runtime-gpu
+            build_args: |
+              ENABLE_INTEL_QSV=1
     steps:
       - uses: actions/checkout@v4
+      - name: Validate Compose base stack and GPU overlays against goby.env.example
+        if: matrix.name == 'goby-runtime-slim'
+        shell: bash
+        run: |
+          set -euo pipefail
+          compose_cfg() {
+            GOBY_POSTGRES_PASSWORD=ci-test-password \
+            GOBY_MEDIA_DIR=/tmp \
+              docker compose --env-file deploy/oci/goby.env.example "$@"
+          }
+
+          compose_cfg -f deploy/oci/compose.yaml config -q
+          base_cfg="$(compose_cfg -f deploy/oci/compose.yaml config)"
+          printf '%s\n' "$base_cfg" | grep -Eq '^[[:space:]]*GOBY_HW_BACKEND:[[:space:]]*"?software"?[[:space:]]*$'
+
+          check_overlay() {
+            local file="$1" expected_backend="$2" expected_device="$3"
+            compose_cfg -f deploy/oci/compose.yaml -f "$file" config -q
+            local rendered
+            rendered="$(compose_cfg -f deploy/oci/compose.yaml -f "$file" config)"
+            if printf '%s\n' "$rendered" | grep -Eq '^[[:space:]]*GOBY_HW_BACKEND:[[:space:]]*"?software"?[[:space:]]*$'; then
+              echo "ERROR: $file shadowed by software backend" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "$rendered" | grep -Eq "^[[:space:]]*GOBY_HW_BACKEND:[[:space:]]*\"?${expected_backend}\"?[[:space:]]*$"; then
+              echo "ERROR: $file did not resolve GOBY_HW_BACKEND=${expected_backend}" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "$rendered" | grep -Eq "^[[:space:]]*GOBY_HW_DEVICE:[[:space:]]*\"?${expected_device}\"?[[:space:]]*$"; then
+              echo "ERROR: $file did not resolve GOBY_HW_DEVICE=${expected_device}" >&2
+              exit 1
+            fi
+          }
+
+          check_overlay deploy/oci/compose.amd-gpu.override.yaml vaapi /dev/dri/renderD128
+          check_overlay deploy/oci/compose.intel-gpu.override.yaml qsv /dev/dri/renderD128
+          check_overlay deploy/oci/compose.nvidia-gpu.override.yaml nvenc 0
+
+          nv_cfg="$(compose_cfg -f deploy/oci/compose.yaml -f deploy/oci/compose.nvidia-gpu.override.yaml config)"
+          printf '%s\n' "$nv_cfg" | grep -Eq '^[[:space:]]*CUDA_CACHE_PATH:[[:space:]]*"?/var/cache/goby/gpu/nv"?[[:space:]]*$'
+          printf '%s\n' "$nv_cfg" | grep -Eq '^[[:space:]]*__GL_SHADER_DISK_CACHE_PATH:[[:space:]]*"?/var/cache/goby/gpu/gl"?[[:space:]]*$'
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           target: ${{ matrix.target }}
+          build-args: ${{ matrix.build_args }}
           push: false
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}

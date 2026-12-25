@@ -2,6 +2,7 @@ package playstate
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +13,8 @@ const (
 	defaultActiveTTL     = 90 * time.Second
 	maxTrackedTerminal   = 65536
 	activeShardCount     = 64
+	progressMissCacheTTL = 30 * time.Second
+	maxMissPerShard      = 256
 )
 
 // shutdownFlushTimeout bounds the final dirty-progress flush during Service.Stop
@@ -209,6 +212,11 @@ const (
 	maxLastCriticalPerShard = 1024 // 65,536 bounded entries across 64 shards
 )
 
+type userPlaybackKey struct {
+	userID     int64
+	playbackID int64
+}
+
 type activeShard struct {
 	mu               sync.RWMutex
 	active           map[int64]ActiveStream
@@ -220,7 +228,33 @@ type activeShard struct {
 	flushingProgress map[userItemKey]ProgressDelta
 	lastCritical     map[userItemKey]int64
 	criticalRing     ringBuf[userItemKey]
-	terminalOps      map[userOpKey]int64 // (userID, terminalOpID) -> playbackID
+	terminalOps      map[userOpKey]int64       // (userID, terminalOpID) -> playbackID
+	missCache        map[userPlaybackKey]int64 // bounded negative cache for PG restore misses -> expiry unix sec
+	missRing         ringBuf[userPlaybackKey]
+}
+
+func (sh *activeShard) isMissedLocked(key userPlaybackKey, nowUnix int64) bool {
+	exp, ok := sh.missCache[key]
+	if !ok {
+		return false
+	}
+	if exp > nowUnix {
+		return true
+	}
+	delete(sh.missCache, key)
+	return false
+}
+
+func (sh *activeShard) recordMissLocked(key userPlaybackKey, expiresUnix int64) {
+	if sh.missCache == nil {
+		sh.missCache = make(map[userPlaybackKey]int64)
+	}
+	if _, exists := sh.missCache[key]; !exists {
+		if oldKey, evicted := sh.missRing.push(key); evicted {
+			delete(sh.missCache, oldKey)
+		}
+	}
+	sh.missCache[key] = expiresUnix
 }
 
 func (sh *activeShard) markStoppingLocked(playbackID int64) {
@@ -252,10 +286,14 @@ func (sh *activeShard) recordCriticalLocked(key userItemKey, ts int64) {
 	if sh.lastCritical == nil {
 		sh.lastCritical = make(map[userItemKey]int64)
 	}
-	if _, exists := sh.lastCritical[key]; !exists {
-		if oldKey, evicted := sh.criticalRing.push(key); evicted {
-			delete(sh.lastCritical, oldKey)
+	if cur, exists := sh.lastCritical[key]; exists {
+		if ts > cur {
+			sh.lastCritical[key] = ts
 		}
+		return
+	}
+	if oldKey, evicted := sh.criticalRing.push(key); evicted {
+		delete(sh.lastCritical, oldKey)
 	}
 	sh.lastCritical[key] = ts
 }
@@ -287,8 +325,10 @@ type Service struct {
 	flushedHooks     atomic.Pointer[[]ProgressFlushedHook]
 	liveSessionHooks atomic.Pointer[[]func()]
 
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	lifecycleMu sync.Mutex
+	started     bool
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
 }
 
 func NewService(store Store, cfg Config) *Service {
@@ -314,6 +354,7 @@ func NewService(store Store, cfg Config) *Service {
 	}
 	for i := range s.activeShards {
 		s.activeShards[i].criticalRing = newRingBuf[userItemKey](maxLastCriticalPerShard, 16)
+		s.activeShards[i].missRing = newRingBuf[userPlaybackKey](maxMissPerShard, 16)
 		s.pidShards[i].terminalRing = newRingBuf[int64](maxTerminalPerShard, 64)
 	}
 	return s
@@ -422,8 +463,17 @@ func (s *Service) OnLiveSessionChanged(fn func()) {
 // Start launches the coalesced progress flusher, async container rollups,
 // playback_events telemetry batcher, and daily retention pruning loop.
 func (s *Service) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.lifecycleMu.Lock()
+	if s.started {
+		s.lifecycleMu.Unlock()
+		return
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
+	s.started = true
 
 	if tb, ok := s.store.(TelemetryBatcher); ok {
 		tb.StartTelemetry(runCtx)
@@ -432,7 +482,9 @@ func (s *Service) Start(ctx context.Context) {
 		ar.StartAsyncRollups(runCtx)
 	}
 
-	s.wg.Add(1)
+	s.wg.Add(2)
+	s.lifecycleMu.Unlock()
+
 	go func() {
 		defer s.wg.Done()
 		flushTicker := time.NewTicker(s.cfg.FlushInterval)
@@ -448,17 +500,20 @@ func (s *Service) Start(ctx context.Context) {
 		}
 	}()
 
-	s.wg.Add(1)
 	go s.runRetentionLoop(runCtx)
 }
 
 // Stop stops background loops and synchronously flushes all dirty in-memory
 // playstate rows, async container rollups, and telemetry events to PostgreSQL.
 func (s *Service) Stop() {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
 	}
+	s.started = false
 	s.wg.Wait()
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
@@ -827,17 +882,23 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 	}
 	cur, exists := sh.active[req.PlaybackID]
 	if !exists {
+		missKey := userPlaybackKey{userID: req.UserID, playbackID: req.PlaybackID}
+		if sh.isMissedLocked(missKey, now.UTC().Unix()) {
+			sh.mu.Unlock()
+			return ProgressResult{PlaybackID: req.PlaybackID, RejectReason: RejectUnknownPlayback}
+		}
 		sh.mu.Unlock()
 		if s.hasTrackedPlaybackForOtherUser(req.PlaybackID, req.UserID) {
 			return ProgressResult{PlaybackID: req.PlaybackID, RejectReason: RejectPrincipalMismatch}
 		}
 		if s.store != nil {
 			// Check PG only on memory miss (e.g. post-restart heartbeat resume or replay).
-			if st, found, err := s.store.Get(ctx, req.UserID, req.ItemID); err == nil && found {
-				if st.LastPlaybackID == req.PlaybackID {
+			st, found, err := s.store.Get(ctx, req.UserID, req.ItemID)
+			if err == nil {
+				if found && st.LastPlaybackID == req.PlaybackID {
 					return ProgressResult{PlaybackID: req.PlaybackID, RejectReason: RejectPostTerminal}
 				}
-				if st.ActivePlaybackID == req.PlaybackID {
+				if found && st.ActivePlaybackID == req.PlaybackID {
 					restored := ActiveStream{
 						PlaybackID:     req.PlaybackID,
 						SessionID:      req.AuthSessionID,
@@ -862,6 +923,14 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 						cur = existing
 						exists = true
 					} else {
+						pruned := s.pruneUserActiveLocked(sh, req.UserID, now)
+						if req.MaxActiveSessions > 0 && len(sh.userActive[req.UserID]) >= req.MaxActiveSessions {
+							sh.mu.Unlock()
+							if pruned {
+								s.emitLiveSessionChanged()
+							}
+							return ProgressResult{PlaybackID: req.PlaybackID, RejectReason: RejectConcurrencyLimit}
+						}
 						uiKey := userItemKey{userID: req.UserID, itemID: req.ItemID}
 						restored.OwnerVersion = s.nextOwnerVersionLocked(sh, uiKey)
 						sh.setActiveOwnerLocked(uiKey, req.PlaybackID)
@@ -881,6 +950,12 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 							return ProgressResult{PlaybackID: req.PlaybackID, RejectReason: RejectUnknownPlayback}
 						}
 					}
+				} else {
+					sh.mu.Lock()
+					if _, live := sh.active[req.PlaybackID]; !live {
+						sh.recordMissLocked(missKey, now.Add(progressMissCacheTTL).UTC().Unix())
+					}
+					sh.mu.Unlock()
 				}
 			}
 		}
@@ -921,6 +996,7 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 	if req.Tier != "" {
 		cur.Tier = req.Tier
 	}
+	prev := cur
 	cur.Paused = req.Paused || req.State == PlaybackStatePaused
 	cur.State = NormalizePlaybackState(req.State, cur.Paused)
 	cur.PositionMS = max(req.PositionMS, 0)
@@ -942,15 +1018,18 @@ func (s *Service) ReportPlaybackProgress(ctx context.Context, req PlaybackProgre
 	// progress delta under the same activeShard lock.
 	sh.active[req.PlaybackID] = cur
 
+	unchangedPaused := prev.Presented && prev.Paused && cur.Paused && cur.PositionMS == prev.PositionMS && activeOwner == req.PlaybackID
 	var (
 		delta             ProgressDelta
 		enqueued          bool
 		overlayTransition bool
 	)
 	// Only a presented, non-superseded playback instance mutates resume progress.
+	// Skip re-enqueuing unchanged paused heartbeats so paused clients keep their
+	// active lease alive without amplifying PostgreSQL progress writes.
 	// Apply to the in-memory overlay under sh.mu so a concurrent StopPlayback can
 	// never be overwritten by a preempted heartbeat after releasing sh.mu.
-	if cur.Presented && !superseded {
+	if cur.Presented && !superseded && !unchangedPaused {
 		delta = ProgressDelta{
 			UserID:         req.UserID,
 			ItemID:         req.ItemID,
@@ -1174,6 +1253,7 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 
 	// Remove active stream, purge queued progress deltas, clear the stop fence,
 	// and apply final overlay state atomically under one user shard lock.
+	stopTS := now.UTC().UnixMilli()
 	sh.mu.Lock()
 	if fenced {
 		sh.unmarkStoppingLocked(req.PlaybackID)
@@ -1182,16 +1262,17 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 	if sh.activeOwners[uiKey] == req.PlaybackID {
 		delete(sh.activeOwners, uiKey)
 	}
-	if cur, ok := sh.pendingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || effectivePresented) {
+	supersededDuringStop := sh.activeOwners[uiKey] > 0 && sh.activeOwners[uiKey] != req.PlaybackID
+	if cur, ok := sh.pendingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || (effectivePresented && !supersededDuringStop && cur.LastPlayedUnix <= stopTS)) {
 		delete(sh.pendingProgress, uiKey)
 	}
-	if cur, ok := sh.flushingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || effectivePresented) {
+	if cur, ok := sh.flushingProgress[uiKey]; ok && (cur.PlaybackID == req.PlaybackID || (effectivePresented && !supersededDuringStop && cur.LastPlayedUnix <= stopTS)) {
 		delete(sh.flushingProgress, uiKey)
 	}
-	if effectivePresented {
-		sh.recordCriticalLocked(uiKey, now.UTC().UnixMilli())
+	if effectivePresented && !supersededDuringStop {
+		sh.recordCriticalLocked(uiKey, stopTS)
 	}
-	if effectivePresented && !deduplicated {
+	if effectivePresented && !deduplicated && !supersededDuringStop {
 		s.overlay.applyState(st.UserID, st.ItemID, overlayStateFromItemState(st))
 	}
 	sh.mu.Unlock()
@@ -1199,7 +1280,7 @@ func (s *Service) StopPlayback(ctx context.Context, req StopPlaybackRequest) (St
 		s.emitLiveSessionChanged()
 	}
 
-	if effectivePresented && !deduplicated {
+	if effectivePresented && !deduplicated && !supersededDuringStop {
 		s.emitLocalHooks(st)
 	}
 
@@ -1268,6 +1349,40 @@ func (s *Service) ReleasePlayback(_ context.Context, playbackID int64) bool {
 
 func (s *Service) ClearPlaybackInstance(ctx context.Context, playbackID int64) bool {
 	return s.ReleasePlayback(ctx, playbackID)
+}
+
+// ClearActiveStreamsForUserSession removes all active streams bound to
+// (userID, authSessionID) inside a single user shard lock, falling back to a
+// full-shard scan only when userID <= 0.
+func (s *Service) ClearActiveStreamsForUserSession(ctx context.Context, userID, authSessionID int64) int {
+	if authSessionID <= 0 {
+		return 0
+	}
+	if userID <= 0 {
+		return s.ClearActiveStreamsByAuthSession(ctx, authSessionID)
+	}
+	sh := s.activeShardForUser(userID)
+	sh.mu.Lock()
+	var ids []int64
+	for id := range sh.userActive[userID] {
+		if st, ok := sh.active[id]; ok && st.SessionID == authSessionID {
+			ids = append(ids, id)
+		}
+	}
+	for _, id := range ids {
+		st, ok := s.deleteActiveLocked(sh, id)
+		if ok && st.PlaybackID > 0 {
+			uiKey := userItemKey{userID: st.UserID, itemID: st.ItemID}
+			if sh.activeOwners[uiKey] == st.PlaybackID {
+				delete(sh.activeOwners, uiKey)
+			}
+		}
+	}
+	sh.mu.Unlock()
+	if len(ids) > 0 {
+		s.emitLiveSessionChanged()
+	}
+	return len(ids)
 }
 
 func (s *Service) ClearActiveStreamsByAuthSession(_ context.Context, authSessionID int64) int {
@@ -1501,6 +1616,33 @@ func (s *Service) ActiveStreams(now time.Time) []ActiveStream {
 		sh.mu.RUnlock()
 	}
 	return out
+}
+
+// CountActiveStreamsByTier counts non-expired active streams grouped by
+// delivery tier without allocating or copying ActiveStream slices.
+func (s *Service) CountActiveStreamsByTier(now time.Time) (total int, byTier map[string]int) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	cutoff := now.Add(-s.cfg.ActiveTTL).Unix()
+	byTier = make(map[string]int, 4)
+	for i := range s.activeShards {
+		sh := &s.activeShards[i]
+		sh.mu.RLock()
+		for _, st := range sh.active {
+			if st.UpdatedAt < cutoff {
+				continue
+			}
+			total++
+			tier := strings.TrimSpace(st.Tier)
+			if tier == "" {
+				tier = "unknown"
+			}
+			byTier[tier]++
+		}
+		sh.mu.RUnlock()
+	}
+	return total, byTier
 }
 
 func (s *Service) ActiveCountForUser(userID int64, now time.Time) int {
@@ -1754,6 +1896,9 @@ func (s *Service) putActiveEntryLocked(sh *activeShard, playbackID int64, stream
 	}
 	sh.active[playbackID] = stream
 	if stream.UserID > 0 {
+		if sh.missCache != nil {
+			delete(sh.missCache, userPlaybackKey{userID: stream.UserID, playbackID: playbackID})
+		}
 		if sh.userActive == nil {
 			sh.userActive = make(map[int64]map[int64]struct{})
 		}

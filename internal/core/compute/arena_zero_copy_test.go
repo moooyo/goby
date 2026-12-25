@@ -105,12 +105,12 @@ func TestComputeArenaMockHelperSubprocess(t *testing.T) {
 				PartIndex: mediaframe.NoPart,
 			}, []byte("ARENA-INIT-MOOV"))
 
-			// Segment startSeg: 3 progressive parts (contiguously written to arena)
+			// Segment startSeg: 3 progressive parts (contiguously written to arena, 36 KiB >= 32 KiB managedArenaThreshold)
 			seg0 := uint32(job.StartSegment)
 			parts0 := [][]byte{
-				bytes.Repeat([]byte("P0-"), 1024),
-				bytes.Repeat([]byte("P1-"), 1024),
-				bytes.Repeat([]byte("P2-"), 1024),
+				bytes.Repeat([]byte("P0-"), 4096),
+				bytes.Repeat([]byte("P1-"), 4096),
+				bytes.Repeat([]byte("P2-"), 4096),
 			}
 			for pi, p := range parts0 {
 				flags := mediaframe.FlagVideo
@@ -240,9 +240,9 @@ func TestArenaZeroCopyEndToEndProgressiveAndFanout(t *testing.T) {
 	}
 
 	wantSeg0 := bytes.Join([][]byte{
-		bytes.Repeat([]byte("P0-"), 1024),
-		bytes.Repeat([]byte("P1-"), 1024),
-		bytes.Repeat([]byte("P2-"), 1024),
+		bytes.Repeat([]byte("P0-"), 4096),
+		bytes.Repeat([]byte("P1-"), 4096),
+		bytes.Repeat([]byte("P2-"), 4096),
 	}, nil)
 
 	// Launch two concurrent subscribers (progressive StreamSegmentHandles + FetchSegment)
@@ -1229,6 +1229,495 @@ func TestSmallAndAudioTranscodeArenasCompactAndReleaseTransientFD(t *testing.T) 
 		if refs := a.Refs(); refs != 0 {
 			t.Fatalf("transient worker ArenaFile %d leaked refs=%d in RingStore (want 0)", i, refs)
 		}
+	}
+}
+
+type blockingPutStore struct {
+	segcache.Store
+	onPut func(segcache.SegmentKey)
+}
+
+func (b *blockingPutStore) Put(ctx context.Context, key segcache.SegmentKey, data []byte) error {
+	if b.onPut != nil {
+		b.onPut(key)
+	}
+	return b.Store.Put(ctx, key, data)
+}
+
+type epochRaceSeekRunner struct {
+	emitEpoch0Blocked chan struct{}
+	seekDone          chan struct{}
+	epoch1Emitted     chan struct{}
+	emit0Err          chan error
+	emit1Err          chan error
+	backward0Err      chan error
+	backwardDone      chan struct{}
+}
+
+func (r *epochRaceSeekRunner) BatchSize() int { return 4 }
+
+func (r *epochRaceSeekRunner) RunStreamFrames(_ context.Context, _ SegmentRequest, _ func(int, mediaframe.Header, []byte, bool) error) error {
+	return errors.New("expected RunSeekableStreamWithHandle")
+}
+
+func (r *epochRaceSeekRunner) RunSeekableStreamWithHandle(
+	ctx context.Context,
+	req SegmentRequest,
+	handle *gpupool.Handle,
+	onLiveSeek func(LiveSeekController),
+	emitPart func(int, StreamPart, bool) error,
+) (*gpupool.Handle, error) {
+	if onLiveSeek != nil {
+		onLiveSeek(seekFuncController(func(_ helperwire.SeekSpec) error {
+			return nil
+		}))
+		defer onLiveSeek(nil)
+	}
+	// Emit epoch-0 seg 10 (will pause inside blockingPutStore.Put while prepareInPlaceSeek advances to epoch 1).
+	err0 := emitPart(10, StreamPart{
+		Header: mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: 10, StreamEpoch: 0},
+		Data:   []byte("E0-SEG10"),
+	}, true)
+	r.emit0Err <- err0
+
+	// Wait until test has verified epoch-1 state is uncorrupted after stale epoch-0 emit returned.
+	select {
+	case <-r.seekDone:
+	case <-ctx.Done():
+		return handle, ctx.Err()
+	}
+
+	// Stale epoch-0 seg 11 arriving after backward seek to startSeg=2 must be discarded cleanly
+	// (return nil, NOT errBatchComplete!) without killing epoch 1.
+	errBack := emitPart(11, StreamPart{
+		Header: mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: 11, StreamEpoch: 0},
+		Data:   []byte("E0-SEG11-STALE"),
+	}, true)
+	r.backward0Err <- errBack
+
+	// Now emit epoch-1 seg 2 to verify stream liveness and clean epoch-1 delivery.
+	err1 := emitPart(2, StreamPart{
+		Header: mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: 2, StreamEpoch: 1},
+		Data:   []byte("E1-SEG2-OK"),
+	}, true)
+	r.emit1Err <- err1
+	close(r.epoch1Emitted)
+	<-r.backwardDone
+	return handle, nil
+}
+
+// TestEmitArenaPartStaleEpochRacePreservesNewEpochState reproduces the P0-1 race
+// where an epoch-0 emitArenaPart finishes its segcache Put AFTER prepareInPlaceSeek
+// has advanced the live activeStream to epoch 1, asserting epoch-1 state
+// (maxEmitted, hasMedia, inFlight, emitted) and stream liveness remain untouched.
+func TestEmitArenaPartStaleEpochRacePreservesNewEpochState(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	baseCache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer baseCache.Close()
+
+	putEntered := make(chan struct{})
+	putRelease := make(chan struct{})
+	var hooked atomic.Bool
+	cache := &blockingPutStore{
+		Store: baseCache,
+		onPut: func(key segcache.SegmentKey) {
+			if key.Index == 10 && hooked.CompareAndSwap(false, true) {
+				close(putEntered)
+				<-putRelease
+			}
+		},
+	}
+
+	runner := &epochRaceSeekRunner{
+		emitEpoch0Blocked: putEntered,
+		seekDone:          make(chan struct{}),
+		epoch1Emitted:     make(chan struct{}),
+		emit0Err:          make(chan error, 1),
+		emit1Err:          make(chan error, 1),
+		backward0Err:      make(chan error, 1),
+		backwardDone:      make(chan struct{}),
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:  2,
+		BatchSegments: 4,
+		IdleTimeout:   -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() {
+		select {
+		case <-runner.backwardDone:
+		default:
+			close(runner.backwardDone)
+		}
+		_ = sched.Close()
+	}()
+
+	req0 := SegmentRequest{
+		SessionID:       801,
+		IntentRevision:  1,
+		AssetID:         8801,
+		MediaRevision:   1,
+		ProfileHash:     "1080p",
+		Track:           "video",
+		SegmentIndex:    10,
+		GridDurationMS:  4000,
+		TotalDurationMS: 120_000,
+		Mode:            ModeWindowCMAF,
+	}
+
+	// Start epoch-0 request; it will block inside cache.Put(seg 10) right BEFORE recordEmitForEpoch.
+	req0Done := make(chan error, 1)
+	go func() {
+		_, ferr := sched.FetchSegment(ctx, req0)
+		req0Done <- ferr
+	}()
+	<-putEntered
+
+	// Locate the live activeStream and issue backward OpSeek to seg 2 (epoch 1)
+	// while epoch-0 emitArenaPart is paused inside cache.Put(seg 10).
+	lKey := sessionLaneKey{sessionID: req0.SessionID, lane: "video"}
+	sched.mu.RLock()
+	sess := sched.sessions[lKey]
+	st := sess.stream
+	sched.mu.RUnlock()
+	if st == nil {
+		t.Fatal("expected active stream for session 801")
+	}
+
+	// Launch epoch-1 backward seek to seg 2; it calls prepareInPlaceSeek(epoch=1),
+	// sets startSeg=2, resets hasMedia=false/maxEmitted=-2/emitted={}/inFlight={},
+	// and subscribes to epoch-1 seg 2.
+	req1 := req0
+	req1.SegmentIndex = 2
+	req1.IntentRevision = 2
+	req1Res := make(chan struct {
+		data []byte
+		err  error
+	}, 1)
+	go func() {
+		d, ferr := sched.FetchSegment(ctx, req1)
+		req1Res <- struct {
+			data []byte
+			err  error
+		}{d, ferr}
+	}()
+
+	waitForCondition(t, 2*time.Second, "epoch 1 seek prepared with inFlight[2]", func() bool {
+		if st.activeSeekEpoch() != 1 {
+			return false
+		}
+		st.mu.Lock()
+		_, hasInFlight2 := st.inFlight[2]
+		st.mu.Unlock()
+		return hasInFlight2
+	})
+
+	// Unblock stale epoch-0 emitArenaPart(seg=10, epoch=0)!
+	close(putRelease)
+	if err0 := <-runner.emit0Err; err0 != nil {
+		t.Fatalf("stale epoch-0 emitArenaPart returned error %v, want nil", err0)
+	}
+
+	// Assert epoch-1 stream state was NOT corrupted by stale epoch-0 seg 10!
+	st.mu.Lock()
+	gotHasMedia := st.hasMedia
+	gotMaxEmitted := st.maxEmitted
+	gotEmittedLen := len(st.emitted)
+	_, stillHasInFlight2 := st.inFlight[2]
+	st.mu.Unlock()
+	if gotHasMedia || gotMaxEmitted != -2 || gotEmittedLen != 0 || !stillHasInFlight2 {
+		t.Fatalf("stale epoch-0 emit corrupted epoch-1 state: hasMedia=%v maxEmitted=%d emittedLen=%d inFlight[2]=%v",
+			gotHasMedia, gotMaxEmitted, gotEmittedLen, stillHasInFlight2)
+	}
+
+	// Let runner send stale epoch-0 seg 11 (>= epoch-1 startSeg+batch = 6) then epoch-1 seg 2.
+	close(runner.seekDone)
+	if errBack := <-runner.backward0Err; errBack != nil {
+		t.Fatalf("stale epoch-0 seg 11 after backward seek returned %v, want nil (must not return errBatchComplete)", errBack)
+	}
+	if err1 := <-runner.emit1Err; err1 != nil {
+		t.Fatalf("epoch-1 seg 2 emit returned %v, want nil", err1)
+	}
+	<-runner.epoch1Emitted
+
+	res1 := <-req1Res
+	if res1.err != nil || string(res1.data) != "E1-SEG2-OK" {
+		t.Fatalf("epoch-1 FetchSegment(2) = (%q, %v), want (E1-SEG2-OK, nil)", string(res1.data), res1.err)
+	}
+	<-req0Done
+
+	st.mu.Lock()
+	finalHasMedia := st.hasMedia
+	finalMaxEmitted := st.maxEmitted
+	_, has2 := st.emitted[2]
+	_, has10 := st.emitted[10]
+	st.mu.Unlock()
+	if !finalHasMedia || finalMaxEmitted != 2 || !has2 || has10 {
+		t.Fatalf("final epoch-1 state mismatch: hasMedia=%v maxEmitted=%d has2=%v has10=%v",
+			finalHasMedia, finalMaxEmitted, has2, has10)
+	}
+	close(runner.backwardDone)
+}
+
+const envSeekSeqMockHelper = "GOBY_TEST_SEEK_SEQ_MOCK_HELPER"
+
+func TestComputeSeekSeqMockHelperSubprocess(t *testing.T) {
+	if os.Getenv(envSeekSeqMockHelper) != "1" {
+		return
+	}
+	conn, err := helperwire.OpenInheritedConn()
+	if err != nil {
+		os.Exit(2)
+	}
+	defer conn.Close()
+	hello, fds, err := conn.RecvMessage()
+	for _, f := range fds {
+		_ = f.Close()
+	}
+	if err != nil || hello.Op != helperwire.OpHello {
+		os.Exit(3)
+	}
+	_ = conn.Send(helperwire.Message{
+		Op:                helperwire.OpReady,
+		PID:               os.Getpid(),
+		HWBackend:         "software",
+		MaxConcurrentJobs: 1,
+		SupportedJobs:     []string{helperwire.JobKindTranscode},
+	})
+
+	type seekEvt struct {
+		id   uint64
+		spec helperwire.SeekSpec
+		fd   *os.File
+	}
+	var (
+		mu       sync.Mutex
+		activeID uint64
+		seekCh   chan seekEvt
+		wg       sync.WaitGroup
+	)
+	for {
+		msg, rxFDs, rerr := conn.RecvMessage()
+		if rerr != nil {
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
+			wg.Wait()
+			os.Exit(0)
+		}
+		switch msg.Op {
+		case helperwire.OpShutdown:
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
+			wg.Wait()
+			os.Exit(0)
+		case helperwire.OpRun:
+			ch := make(chan seekEvt, 4)
+			mu.Lock()
+			activeID = msg.ID
+			seekCh = ch
+			mu.Unlock()
+			wg.Add(1)
+			go func(m helperwire.Message, files []*os.File, ch chan seekEvt) {
+				defer wg.Done()
+				var outFD *os.File
+				for i, role := range m.FDs {
+					if i < len(files) && role == helperwire.FDRoleOut {
+						outFD = files[i]
+					} else if i < len(files) && files[i] != nil {
+						_ = files[i].Close()
+					}
+				}
+				var job helperwire.JobStartPayload
+				_ = json.Unmarshal(m.Spec, &job)
+				if outFD != nil {
+					fw := mediaframe.NewWriter(outFD)
+					_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT"))
+					_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagFinalPart, SegIndex: uint32(job.StartSegment)}, []byte("PRE-SEEK"))
+					ev := <-ch
+					if ev.fd != nil {
+						_ = ev.fd.Close()
+					}
+					_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart, StreamEpoch: uint32(ev.spec.SeekEpoch)}, []byte("INIT"))
+					_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagFinalPart, SegIndex: uint32(ev.spec.StartSeg), StreamEpoch: uint32(ev.spec.SeekEpoch)}, []byte("POST-SEEK"))
+					_ = outFD.Close()
+				}
+				mu.Lock()
+				if activeID == m.ID {
+					activeID = 0
+					seekCh = nil
+				}
+				mu.Unlock()
+				_ = conn.Send(helperwire.Message{Op: helperwire.OpDone, ID: m.ID, JobID: job.JobID, Frames: 2})
+			}(msg, rxFDs, ch)
+		case helperwire.OpSeek:
+			var spec helperwire.SeekSpec
+			_ = json.Unmarshal(msg.Spec, &spec)
+			var arenaFD *os.File
+			for i, role := range msg.FDs {
+				if i < len(rxFDs) && role == helperwire.FDRoleArena {
+					arenaFD = rxFDs[i]
+				} else if i < len(rxFDs) && rxFDs[i] != nil {
+					_ = rxFDs[i].Close()
+				}
+			}
+			mu.Lock()
+			ch := seekCh
+			cur := activeID
+			mu.Unlock()
+			if ch != nil && (msg.ID == 0 || msg.ID == cur) {
+				ch <- seekEvt{id: msg.ID, spec: spec, fd: arenaFD}
+			} else if arenaFD != nil {
+				_ = arenaFD.Close()
+			}
+		default:
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
+		}
+	}
+}
+
+// TestHelperLiveSeekControllerExplicitJobSeqRejectsStaleControllerOnRetainedHandle
+// verifies P1-1: helperLiveSeekController captures the explicit non-zero jobSeq
+// of its OpRun and passes it to Handle.SendSeek (never 0), so a late SendSeek
+// from an old job controller never targets a newly started OpRun on the same
+// retained *gpupool.Handle.
+func TestHelperLiveSeekControllerExplicitJobSeqRejectsStaleControllerOnRetainedHandle(t *testing.T) {
+	t.Setenv(envSeekSeqMockHelper, "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pool := gpupool.New(gpupool.Config{
+		HelperBin:      os.Args[0],
+		HelperArgs:     []string{"-test.run=^TestComputeSeekSeqMockHelperSubprocess$", "--"},
+		PoolSize:       1,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  2 * time.Second,
+		AcquireWait:    3 * time.Second,
+		CacheDir:       t.TempDir(),
+		Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	})
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+
+	runner := &HelperPoolRunner{
+		Pool:          pool,
+		Hardware:      hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+		BatchSegments: 4,
+	}
+	mkReq := func(seg int) SegmentRequest {
+		return SegmentRequest{
+			SessionID:       911,
+			AssetID:         911,
+			MediaRevision:   1,
+			ProfileHash:     "1080p",
+			Track:           "video",
+			SegmentIndex:    seg,
+			GridDurationMS:  4000,
+			TotalDurationMS: 120_000,
+			Mode:            ModeWindowCMAF,
+			WindowSpec: &hwspec.WindowTranscodeSpec{
+				Input:          "/tmp/fake-seek-seq.mp4",
+				GridDurationMS: 4000,
+				VideoCodec:     "h264",
+				TargetWidth:    1280,
+				TargetHeight:   720,
+				Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+			},
+		}
+	}
+
+	// 1. Run job 1 on a checked-out Handle, capture its controller + jobSeq, finish job 1.
+	ctrl1Ch := make(chan *helperLiveSeekController, 1)
+	job1Done := make(chan struct {
+		h   *gpupool.Handle
+		err error
+	}, 1)
+	go func() {
+		h, err := runner.RunSeekableStreamWithHandle(ctx, mkReq(0), nil, func(c LiveSeekController) {
+			if hc, ok := c.(*helperLiveSeekController); ok && hc != nil {
+				select {
+				case ctrl1Ch <- hc:
+				default:
+				}
+			}
+		}, func(_ int, _ StreamPart, _ bool) error { return nil })
+		job1Done <- struct {
+			h   *gpupool.Handle
+			err error
+		}{h, err}
+	}()
+
+	ctrl1 := <-ctrl1Ch
+	ctrl1.mu.Lock()
+	job1Seq := ctrl1.jobSeq
+	ctrl1.mu.Unlock()
+	if job1Seq == 0 {
+		t.Fatal("expected non-zero jobSeq captured on helperLiveSeekController")
+	}
+	if err := ctrl1.SendSeek(helperwire.SeekSpec{StartMS: 8000, StartSeg: 2, SegmentCount: 4, SeekEpoch: 1}); err != nil {
+		t.Fatalf("ctrl1.SendSeek(job1): %v", err)
+	}
+	res1 := <-job1Done
+	if res1.err != nil || res1.h == nil {
+		t.Fatalf("job 1 failed: handle=%v err=%v", res1.h, res1.err)
+	}
+	retainedHandle := res1.h
+	defer retainedHandle.Release()
+
+	// 2. Start job 2 on the SAME retained *gpupool.Handle.
+	ctrl2Ch := make(chan *helperLiveSeekController, 1)
+	job2Done := make(chan error, 1)
+	go func() {
+		h2, err := runner.RunSeekableStreamWithHandle(ctx, mkReq(10), retainedHandle, func(c LiveSeekController) {
+			if hc, ok := c.(*helperLiveSeekController); ok && hc != nil {
+				select {
+				case ctrl2Ch <- hc:
+				default:
+				}
+			}
+		}, func(_ int, _ StreamPart, _ bool) error { return nil })
+		if h2 != nil && h2 != retainedHandle {
+			h2.Release()
+		}
+		job2Done <- err
+	}()
+
+	ctrl2 := <-ctrl2Ch
+	ctrl2.mu.Lock()
+	job2Seq := ctrl2.jobSeq
+	ctrl2.mu.Unlock()
+	if job2Seq == 0 || job2Seq == job1Seq {
+		t.Fatalf("expected distinct non-zero job2Seq != %d, got %d", job1Seq, job2Seq)
+	}
+
+	// Simulate a racing stale controller still holding job1Seq (unclosed) targeting retainedHandle:
+	// because SendSeek passes explicit job1Seq (never 0), it MUST fail with ErrHelperUnavailable
+	// without targeting job 2!
+	staleCtrl := newHelperLiveSeekController(retainedHandle, nil, 4)
+	staleCtrl.setJobSeq(job1Seq)
+	defer staleCtrl.close()
+	if err := staleCtrl.SendSeek(helperwire.SeekSpec{StartMS: 40000, StartSeg: 10, SegmentCount: 4, SeekEpoch: 5}); !errors.Is(err, gpupool.ErrHelperUnavailable) {
+		t.Fatalf("stale controller SendSeek(job1Seq=%d) during job2Seq=%d = %v, want ErrHelperUnavailable", job1Seq, job2Seq, err)
+	}
+
+	// Job 2 must still be alive and complete cleanly upon its own ctrl2.SendSeek.
+	if err := ctrl2.SendSeek(helperwire.SeekSpec{StartMS: 48000, StartSeg: 12, SegmentCount: 4, SeekEpoch: 1}); err != nil {
+		t.Fatalf("ctrl2.SendSeek(job2): %v", err)
+	}
+	if err := <-job2Done; err != nil {
+		t.Fatalf("job 2 failed: %v", err)
 	}
 }
 

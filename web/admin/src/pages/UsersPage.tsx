@@ -67,17 +67,23 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   const [batchDisableState, setBatchDisableState] = useState<BatchDisableState | null>(null);
   const batchStopRef = useRef(false);
   const mountedRef = useRef(true);
+  const sessionsReqSeqRef = useRef(0);
+  const sessionsAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       batchStopRef.current = true;
+      sessionsAbortRef.current?.abort();
+      sessionsAbortRef.current = null;
     };
   }, []);
 
   // Right-side 4-tab user detail drawer
   const [editingUser, setEditingUser] = useState<User | null>(null);
+  const editingUserRef = useRef<User | null>(editingUser);
+  editingUserRef.current = editingUser;
   const [drawerTab, setDrawerTab] = useState<UserDetailTab>('permissions');
   const [drawerBanner, setDrawerBanner] = useState<DrawerBanner | null>(null);
   const [policyDraft, setPolicyDraft] = useState<PolicyDraft | null>(null);
@@ -205,15 +211,27 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
 
   const loadUserSessions = useCallback(
     async (userId: number) => {
+      sessionsAbortRef.current?.abort();
+      const controller = new AbortController();
+      sessionsAbortRef.current = controller;
+      const reqSeq = ++sessionsReqSeqRef.current;
       setLoadingSessionsUserId(userId);
       try {
-        const res = await client.listUserSessions(userId);
+        const res = await client.listUserSessions(userId, controller.signal);
+        if (!mountedRef.current || reqSeq !== sessionsReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
         setSessionsByUser((prev) => ({ ...prev, [userId]: res.sessions ?? [] }));
       } catch (err: unknown) {
+        if (!mountedRef.current || reqSeq !== sessionsReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : '加载登录设备失败。';
         pushToast('err', msg);
       } finally {
-        setLoadingSessionsUserId(null);
+        if (mountedRef.current && reqSeq === sessionsReqSeqRef.current) {
+          setLoadingSessionsUserId((prev) => (prev === userId ? null : prev));
+        }
       }
     },
     [client, pushToast],
@@ -395,7 +413,9 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     setPolicyFormError(null);
     try {
       const updated = await client.updateUserPolicy(targetUser.id, req);
-      setPendingConfirm(null);
+      if (mountedRef.current) {
+        setPendingConfirm(null);
+      }
 
       // Self-demotion invalidates admin console privileges cleanly.
       if (
@@ -403,28 +423,42 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
         targetUser.role === 'admin' &&
         updated.role !== 'admin'
       ) {
-        pushToast('warn', `已将「${updated.username}」改为普通用户，正在退出管理端…`);
+        if (mountedRef.current) {
+          pushToast('warn', `已将「${updated.username}」改为普通用户，正在退出管理端…`);
+        }
         redirectToLoginCleanly();
         return;
       }
 
       patchCachedUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
-      setEditingUser(updated);
-      setPolicyDraft(userToPolicyDraft(updated));
+      queryCache.invalidate('users');
+      if (!mountedRef.current) {
+        return;
+      }
 
       const message = roleChanged
         ? getRoleChangeBannerText(updated.username, updated.role)
         : `已保存「${updated.username}」的权限设置。`;
-      setDrawerBanner({ tone: 'ok', text: message });
+      if (editingUserRef.current?.id === targetUser.id) {
+        setEditingUser(updated);
+        setPolicyDraft(userToPolicyDraft(updated));
+        setDrawerBanner({ tone: 'ok', text: message });
+      }
       pushToast('ok', message);
-      queryCache.invalidate('users');
     } catch (err: unknown) {
+      if (!mountedRef.current) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '保存用户权限失败。';
-      setPolicyFormError(msg);
+      if (editingUserRef.current?.id === targetUser.id) {
+        setPolicyFormError(msg);
+      }
       pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
-      setSavingPolicy(false);
+      if (mountedRef.current) {
+        setSavingPolicy(false);
+      }
     }
   }
 
@@ -515,8 +549,12 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     try {
       await client.disableUser(user.id);
       patchCachedUsers((prev) => prev.map((u) => (u.id === user.id ? { ...u, disabled: true } : u)));
-      if (editingUser?.id === user.id) {
-        setEditingUser((prev) => (prev ? { ...prev, disabled: true } : prev));
+      queryCache.invalidate('users');
+      if (!mountedRef.current) {
+        return;
+      }
+      if (editingUserRef.current?.id === user.id) {
+        setEditingUser((prev) => (prev?.id === user.id ? { ...prev, disabled: true } : prev));
         setDrawerBanner({
           tone: 'ok',
           text: `已停用「${user.username}」，其全部有效登录已结束。`,
@@ -525,13 +563,17 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       setSessionsByUser((prev) => (user.id in prev ? { ...prev, [user.id]: [] } : prev));
       setPendingConfirm(null);
       pushToast('ok', `已停用用户「${user.username}」并结束其全部有效登录。`);
-      queryCache.invalidate('users');
     } catch (err: unknown) {
+      if (!mountedRef.current) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '停用用户失败。';
       pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
-      setTogglingUserId(null);
+      if (mountedRef.current) {
+        setTogglingUserId((prev) => (prev === user.id ? null : prev));
+      }
     }
   }
 
@@ -540,8 +582,12 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     try {
       await client.enableUser(user.id);
       patchCachedUsers((prev) => prev.map((u) => (u.id === user.id ? { ...u, disabled: false } : u)));
-      if (editingUser?.id === user.id) {
-        setEditingUser((prev) => (prev ? { ...prev, disabled: false } : prev));
+      queryCache.invalidate('users');
+      if (!mountedRef.current) {
+        return;
+      }
+      if (editingUserRef.current?.id === user.id) {
+        setEditingUser((prev) => (prev?.id === user.id ? { ...prev, disabled: false } : prev));
         setDrawerBanner({
           tone: 'ok',
           text: `已重新启用「${user.username}」。`,
@@ -549,13 +595,17 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       }
       setPendingConfirm(null);
       pushToast('ok', `已重新启用用户「${user.username}」。`);
-      queryCache.invalidate('users');
     } catch (err: unknown) {
+      if (!mountedRef.current) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '重新启用用户失败。';
       pushToast('err', msg);
       setPendingConfirm(null);
     } finally {
-      setTogglingUserId(null);
+      if (mountedRef.current) {
+        setTogglingUserId((prev) => (prev === user.id ? null : prev));
+      }
     }
   }
 

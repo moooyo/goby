@@ -10,7 +10,7 @@ Goby is a single-instance Linux media server for Web Player, Web Admin, and thir
 - [Library, storage and recovery](docs/architecture/library-and-storage.md) — 4-layer logical catalog, physical evidence, local derivative caches, and PostgreSQL backup.
 - [Playback, delivery and compute](docs/architecture/playback.md) — direct play, track-independent CMAF/MSE, fixed-grid video transcode, WASM audio, and in-place seek.
 - [Native and Media API](docs/api/v1-openapi.json) and [Admin API](docs/api/admin-v1-openapi.json) — OpenAPI contracts.
-- [Capacity measurements](docs/benchmarks/execution-boundaries.md), [v11 benchmarks](docs/benchmarks/v11-architecture-hardening-and-optimization.md), and [v9 A/B benchmarks](docs/benchmarks/v9-architecture-convergence.md) — tested loads, execution boundaries, and v9 → v11 measurements.
+- [v13 benchmarks](docs/benchmarks/v13-architecture-review-hardening-and-optimization.md), [v12 benchmarks](docs/benchmarks/v12-architecture-review-hardening-and-optimization.md), [v11 benchmarks](docs/benchmarks/v11-architecture-hardening-and-optimization.md), [v9 A/B benchmarks](docs/benchmarks/v9-architecture-convergence.md), [post-simplification benchmarks](docs/benchmarks/single-instance-simplification.md), [capacity measurements](docs/benchmarks/execution-boundaries.md), and [engineering handoff](docs/handoff.md) — tested loads, execution boundaries, and v9 → v13 measurements.
 - [Decision archive](docs/history/README.md) — historical RFCs and verification records.
 
 ## Deployment

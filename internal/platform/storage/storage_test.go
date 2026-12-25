@@ -1441,3 +1441,120 @@ func TestWebDAVPropfindSameHostTrailingSlashRedirectAndBlocksOpenRedirect(t *tes
 		t.Fatalf("unexpected PROPFIND sequence: %v", propfindPaths)
 	}
 }
+
+func TestPOSIXWalkDirsEmitsEmptyParentDirAndChunksLargeDir(t *testing.T) {
+	root := t.TempDir()
+	// Empty parent directory "Show" containing only subdirectory "Season 01".
+	epPath := filepath.Join(root, "Show", "Season 01", "S01E01.mkv")
+	if err := os.MkdirAll(filepath.Dir(epPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(epPath, []byte("ep1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Flat directory exceeding readDirChunkSize (2048) to exercise chunked ReadDir loop.
+	bigDir := filepath.Join(root, "Flat")
+	if err := os.MkdirAll(bigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const flatFiles = readDirChunkSize + 150
+	for i := 0; i < flatFiles; i++ {
+		name := fmt.Sprintf("f_%04d.mkv", i)
+		if err := os.WriteFile(filepath.Join(bigDir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	b, err := NewPOSIXBackend(root)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	var (
+		gotEmptyShow bool
+		flatCount    int
+	)
+	if err := b.WalkDirs(context.Background(), "", WalkOptions{Workers: 2}, func(dir string, entries []FileEntry) error {
+		switch dir {
+		case "Show":
+			if len(entries) != 0 {
+				t.Fatalf("Show entries = %d, want 0", len(entries))
+			}
+			gotEmptyShow = true
+		case "Flat":
+			flatCount += len(entries)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkDirs: %v", err)
+	}
+	if !gotEmptyShow {
+		t.Fatal("expected WalkDirs to emit empty batch for parent dir Show with subdirs")
+	}
+	if flatCount != flatFiles {
+		t.Fatalf("Flat dir count = %d, want %d", flatCount, flatFiles)
+	}
+}
+
+func TestWebDAVWeakETagPreservedAndBoundedErrorDrain(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: `"abc123"`, want: "abc123"},
+		{in: `W/"abc123"`, want: "W/abc123"},
+		{in: `w/"abc123"`, want: "W/abc123"},
+		{in: ` W/"xyz" `, want: "W/xyz"},
+		{in: `W/""`, want: ""},
+		{in: ``, want: ""},
+	}
+	for _, tc := range cases {
+		if got := cleanWebDAVETag(tc.in); got != tc.want {
+			t.Errorf("cleanWebDAVETag(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dav/weak.mkv":
+			w.Header().Set("ETag", `W/"weak-42"`)
+			w.Header().Set("Content-Length", "128")
+			w.WriteHeader(http.StatusOK)
+		case "/dav/huge-err.mkv":
+			w.WriteHeader(http.StatusInternalServerError)
+			chunk := bytes.Repeat([]byte("E"), 4096)
+			for i := 0; i < 64; i++ {
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	b, err := NewWebDAVBackend(WebDAVConfig{
+		BaseURL:    srv.URL + "/dav",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewWebDAVBackend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	st, err := b.Stat(context.Background(), "weak.mkv")
+	if err != nil {
+		t.Fatalf("Stat(weak.mkv): %v", err)
+	}
+	if st.ETag != "W/weak-42" {
+		t.Fatalf("Stat(weak.mkv).ETag = %q, want W/weak-42", st.ETag)
+	}
+
+	// Verify 500 error path returns error cleanly with bounded drain (no full-body read).
+	if _, err := b.OpenRange(context.Background(), "huge-err.mkv", 0, 16); err == nil {
+		t.Fatal("expected error for HTTP 500 OpenRange")
+	}
+}
+

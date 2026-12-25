@@ -290,7 +290,7 @@ type nodeBuilder struct {
 // NewNode constructs a homogeneous stateless Node from cfg and injected deps
 // using a top-down 4-stage builder DAG managed by a strict LIFO lifecycleGroup.
 func NewNode(cfg Config, deps Dependencies) (*Node, error) {
-	cfg = cfg.withDefaults()
+	cfg = cfg.WithDefaults()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -361,15 +361,32 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	return n, nil
 }
 
+func (b *nodeBuilder) addOwnedCloser(name string, store any, owned bool) {
+	if !owned || store == nil {
+		return
+	}
+	if closer, ok := store.(io.Closer); ok {
+		b.lc.AddCloser(name, func(context.Context) error { return closer.Close() })
+	}
+}
+
 func (b *nodeBuilder) buildStorageAndCatalog() error {
 	var err error
+	blobCfg := blob.StoreConfig{BlobDir: b.cfg.BlobDir, ArtworkDir: b.cfg.ArtworkDir}
+	if b.deps.Pools != nil {
+		blobCfg.ReadPool = b.deps.Pools.Foreground
+	}
 	b.customBlobs, b.derivedBlobs, b.importedArtwork, err = blob.ResolveNodeStores(
-		blob.StoreConfig{BlobDir: b.cfg.BlobDir, ArtworkDir: b.cfg.ArtworkDir},
+		blobCfg,
 		b.deps.Pools.PreferredBackground(), b.deps.CustomBlobs, b.deps.Blobs,
 	)
 	if err != nil {
 		return fmt.Errorf("goby: %w", err)
 	}
+	hasPool := b.deps.Pools != nil && (b.deps.Pools.Foreground != nil || b.deps.Pools.Background != nil)
+	b.addOwnedCloser("custom_blobs", b.customBlobs, b.deps.CustomBlobs == nil && (hasPool || b.deps.Blobs == nil))
+	b.addOwnedCloser("derived_blobs", b.derivedBlobs, b.deps.Blobs == nil && (hasPool || b.deps.CustomBlobs != nil))
+	b.addOwnedCloser("imported_artwork", b.importedArtwork, true)
 
 	b.signer = b.deps.TicketSigner
 	if b.signer == nil {
@@ -402,10 +419,12 @@ func (b *nodeBuilder) buildStorageAndCatalog() error {
 		if pf := b.playbackSink.Load(); pf != nil {
 			switch {
 			case ev.Scope == identity.RevocationSession && ev.TargetID > 0:
-				pf.ReleaseLogin(context.Background(), 0, ev.TargetID)
+				pf.ReleaseLogin(context.Background(), ev.UserID, ev.TargetID)
 			case ev.AuthState != nil && ev.AuthState.Disabled && ev.AuthState.UserID > 0:
 				pf.ReleaseUser(context.Background(), ev.AuthState.UserID)
-			case ev.Scope == identity.RevocationUser && ev.AuthState == nil && ev.TargetID > 0:
+			case ev.Scope == identity.RevocationUser && ev.TargetID > 0 && (ev.AuthState == nil || len(ev.RevokedSessionIDs) > 0 || !ev.ExpiresAt.IsZero()):
+				pf.ReleaseUser(context.Background(), ev.TargetID)
+			case ev.Scope == identity.RevocationPolicy && ev.TargetID > 0:
 				pf.ReleaseUser(context.Background(), ev.TargetID)
 			}
 		}
@@ -504,7 +523,7 @@ func (b *nodeBuilder) buildStorageAndCatalog() error {
 			})
 		}),
 	)
-	metaReg, err := metadata.NewDefaultRegistry(b.cfg.metadataRegistryConfig())
+	metaReg, err := metadata.NewDefaultRegistry(b.cfg.MetadataRegistryConfig())
 	if err != nil {
 		return fmt.Errorf("goby: %w", err)
 	}

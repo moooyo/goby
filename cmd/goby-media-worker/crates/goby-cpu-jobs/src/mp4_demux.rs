@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use goby_helper_wire::{
     BuildIndexResult, BuildIndexSpec, CancelState, IndexAudioTrack, IndexColorInfo, IndexKeyframe,
@@ -124,7 +124,7 @@ impl Mp4SampleTable {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Mp4Track {
     /// 0-based `trak` ordinal matching libavformat `AVStream.index`.
     pub stream_index: i32,
@@ -177,8 +177,10 @@ pub struct Mp4Track {
     pub sample_count: u32,
     /// First non-zero `stts` sample delta extracted in O(1) without expanding `samples`.
     first_stts_delta: u32,
-    /// Raw `stbl` child bytes retained for lazy per-track expansion via `OnceLock`.
-    raw_stbl: Vec<u8>,
+    /// Raw `stbl` child bytes retained for lazy per-track expansion via `OnceLock`,
+    /// reclaimed immediately upon expansion so `raw_stbl` and `Mp4SampleTable` are
+    /// never held in RAM simultaneously.
+    raw_stbl: Mutex<Vec<u8>>,
     /// Lazily expanded sample table (expanded on first access per track).
     sample_table: OnceLock<Result<Mp4SampleTable, Mp4TableError>>,
 }
@@ -195,12 +197,16 @@ impl Mp4Track {
     }
 
     /// Returns this track's sample table, expanding `raw_stbl` lazily once on
-    /// first access so unused tracks (e.g. non-selected audio tracks during
-    /// `build_index`) never allocate `Vec<Mp4Sample>`.
+    /// first access and freeing `raw_stbl` immediately so unused tracks never
+    /// allocate `Vec<Mp4Sample>` and expanded tracks never double-hold both.
     pub fn sample_table(&self) -> Result<&Mp4SampleTable, Mp4TableError> {
         self.sample_table
             .get_or_init(|| {
-                expand_sample_table_from_raw_stbl(&self.raw_stbl, self.edit_offset, self.file_size)
+                let raw = {
+                    let mut guard = self.raw_stbl.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *guard)
+                };
+                expand_sample_table_from_raw_stbl(&raw, self.edit_offset, self.file_size)
             })
             .as_ref()
             .map_err(|&e| e)
@@ -208,6 +214,14 @@ impl Mp4Track {
 
     pub fn is_sample_table_expanded(&self) -> bool {
         self.sample_table.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_stbl_len(&self) -> usize {
+        self.raw_stbl
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Uniform non-negative DTS shift in `mdhd.timescale` ticks when an `elst`
@@ -359,13 +373,18 @@ impl Mp4Track {
     }
 
     fn estimated_heap_bytes(&self) -> usize {
+        let raw_stbl_bytes = self
+            .raw_stbl
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         let expanded_bytes = self
             .sample_table
             .get()
             .and_then(|r| r.as_ref().ok())
             .map_or(0, Mp4SampleTable::estimated_heap_bytes);
         std::mem::size_of::<Self>()
-            + self.raw_stbl.len()
+            + raw_stbl_bytes
             + expanded_bytes
             + self.codec_config.len()
             + self.raw_audio_config.len()
@@ -378,7 +397,7 @@ impl Mp4Track {
 }
 
 /// Parsed ISO-BMFF container metadata and per-sample index cached in RAM.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ParsedMp4 {
     pub file_size: u64,
     pub movie_timescale: u32,
@@ -1577,7 +1596,7 @@ fn parse_trak(
         file_size,
         sample_count: 0,
         first_stts_delta: 0,
-        raw_stbl: Vec::new(),
+        raw_stbl: Mutex::new(Vec::new()),
         sample_table: OnceLock::new(),
     };
 
@@ -1670,7 +1689,7 @@ fn parse_trak(
     )?;
     track.sample_count = sample_count;
     track.first_stts_delta = first_stts_delta;
-    track.raw_stbl = stbl.to_vec();
+    track.raw_stbl = Mutex::new(stbl.to_vec());
 
     Ok(track)
 }
@@ -2332,6 +2351,32 @@ fn dops_to_opus_head(dops: &[u8]) -> Option<(Vec<u8>, u16)> {
     Some((head, channels as u16))
 }
 
+/// Validates an ISO-BMFF `stz2` compact sample-size box header and exact byte
+/// length before allocating any `Vec<u32>`, returning `(field_size, sample_count)`.
+fn validate_stz2(stz2: &[u8]) -> Result<(u8, usize), Mp4TableError> {
+    if stz2.len() < 12 {
+        return Err(Mp4TableError::Invalid("short stz2"));
+    }
+    let field_size = stz2[7];
+    let count = read_u32_be(stz2, 8).unwrap_or(0) as usize;
+    if count > MAX_SAMPLES_PER_TRACK {
+        return Err(Mp4TableError::Unsupported("sample count exceeds limit"));
+    }
+    let needed_bytes = match field_size {
+        4 => count.div_ceil(2),
+        8 => count,
+        16 => count.saturating_mul(2),
+        _ => return Err(Mp4TableError::Invalid("invalid stz2 field_size")),
+    };
+    let need = 12usize
+        .checked_add(needed_bytes)
+        .ok_or(Mp4TableError::Invalid("stz2 length overflow"))?;
+    if stz2.len() < need {
+        return Err(Mp4TableError::Invalid("truncated stz2"));
+    }
+    Ok((field_size, count))
+}
+
 /// Validates `stbl` child headers in O(1) during `ParsedMp4::parse` without
 /// allocating `Vec<Mp4Sample>`, returning `(sample_count, first_stts_delta)`.
 fn validate_stbl_headers(
@@ -2365,14 +2410,8 @@ fn validate_stbl_headers(
         }
         count
     } else if let Some(stz2) = stz2_body {
-        if stz2.len() < 12 {
-            return Err(Mp4Error::Invalid("short stz2"));
-        }
-        let count = read_u32_be(stz2, 8).unwrap_or(0);
-        if (count as usize) > MAX_SAMPLES_PER_TRACK {
-            return Err(Mp4Error::Unsupported("sample count exceeds limit"));
-        }
-        count
+        let (_, count) = validate_stz2(stz2)?;
+        count as u32
     } else {
         return Err(Mp4Error::Invalid("stbl missing stsz/stz2"));
     };
@@ -2411,13 +2450,17 @@ fn validate_stbl_headers(
         return Err(Mp4Error::Invalid("truncated stts"));
     }
     let mut first_stts_delta = 0u32;
+    let mut stts_covered = 0u64;
     for i in 0..stts_count {
         let cnt = read_u32_be(stts, 8 + i * 8).unwrap_or(0);
         let delta = read_u32_be(stts, 8 + i * 8 + 4).unwrap_or(0);
-        if cnt > 0 && delta > 0 {
+        stts_covered = stts_covered.saturating_add(cnt as u64);
+        if first_stts_delta == 0 && cnt > 0 && delta > 0 {
             first_stts_delta = delta;
-            break;
         }
+    }
+    if stts_covered < count as u64 {
+        return Err(Mp4Error::Invalid("stts did not cover all samples"));
     }
 
     Ok((count, first_stts_delta))
@@ -2548,21 +2591,11 @@ fn expand_sample_tables(
             SampleSizes::Table(v)
         }
     } else if let Some(stz2) = stz2_body {
-        if stz2.len() < 12 {
-            return Err(Mp4TableError::Invalid("short stz2"));
-        }
-        let field_size = stz2[7];
-        let count = read_u32_be(stz2, 8).unwrap_or(0) as usize;
-        if count > MAX_SAMPLES_PER_TRACK {
-            return Err(Mp4TableError::Unsupported("sample count exceeds limit"));
-        }
+        // Validate field_size and byte length BEFORE allocating `Vec::with_capacity(count)`.
+        let (field_size, count) = validate_stz2(stz2)?;
         let mut v = Vec::with_capacity(count);
         match field_size {
             4 => {
-                let need = 12 + count.div_ceil(2);
-                if stz2.len() < need {
-                    return Err(Mp4TableError::Invalid("truncated stz2 4-bit"));
-                }
                 for i in 0..count {
                     let b = stz2[12 + i / 2];
                     let sz = if i % 2 == 0 { b >> 4 } else { b & 0x0F };
@@ -2570,22 +2603,16 @@ fn expand_sample_tables(
                 }
             }
             8 => {
-                if stz2.len() < 12 + count {
-                    return Err(Mp4TableError::Invalid("truncated stz2 8-bit"));
-                }
                 for i in 0..count {
                     v.push(stz2[12 + i] as u32);
                 }
             }
             16 => {
-                if stz2.len() < 12 + count.saturating_mul(2) {
-                    return Err(Mp4TableError::Invalid("truncated stz2 16-bit"));
-                }
                 for i in 0..count {
                     v.push(read_u16_be(stz2, 12 + i * 2).unwrap() as u32);
                 }
             }
-            _ => return Err(Mp4TableError::Invalid("invalid stz2 field_size")),
+            _ => unreachable!("validate_stz2 restricts field_size to 4, 8, or 16"),
         }
         SampleSizes::Table(v)
     } else {
@@ -2730,17 +2757,20 @@ fn expand_sample_tables(
     let mut s_idx = 0usize;
     let mut last_dur = 0u32;
     for i in 0..stts_count {
-        let cnt = read_u32_be(stts, 8 + i * 8).unwrap() as usize;
+        if s_idx >= sample_count {
+            break;
+        }
+        let cnt = (read_u32_be(stts, 8 + i * 8).unwrap() as usize).min(sample_count - s_idx);
         let delta = read_u32_be(stts, 8 + i * 8 + 4).unwrap();
         for _ in 0..cnt {
-            if s_idx >= sample_count {
-                break;
-            }
             samples[s_idx].dts = cur_dts;
             cur_dts = cur_dts.saturating_add(delta as i64);
             last_dur = delta;
             s_idx += 1;
         }
+    }
+    if s_idx < sample_count {
+        return Err(Mp4TableError::Invalid("stts did not cover all samples"));
     }
 
     // 5. Composition time-to-sample (ctts, optional)
@@ -2752,13 +2782,14 @@ fn expand_sample_tables(
             }
             let mut c_idx = 0usize;
             for i in 0..ctts_count {
-                let cnt = read_u32_be(ctts, 8 + i * 8).unwrap() as usize;
+                if c_idx >= sample_count {
+                    break;
+                }
+                let cnt =
+                    (read_u32_be(ctts, 8 + i * 8).unwrap() as usize).min(sample_count - c_idx);
                 // Both v0 (unsigned, with legacy wrapped negatives) and v1 (signed) cast cleanly to i32.
                 let off = read_i32_be(ctts, 8 + i * 8 + 4).unwrap();
                 for _ in 0..cnt {
-                    if c_idx >= sample_count {
-                        break;
-                    }
                     samples[c_idx].pts_offset = off;
                     c_idx += 1;
                 }
@@ -3426,7 +3457,9 @@ pub(crate) mod tests {
         assert_eq!(seg_dur, 0);
         assert_eq!(media_time, 24_000);
 
-        // 3. build_index expands ONLY the target video track; audio tracks remain unexpanded.
+        // 3. build_index expands ONLY the target video track and immediately reclaims
+        //    its `raw_stbl` bytes; audio tracks remain unexpanded with `raw_stbl` intact.
+        assert!(mp4.tracks[0].raw_stbl_len() > 0);
         let _idx = mp4
             .build_index(&BuildIndexSpec {
                 grid_ms: 4_000,
@@ -3434,9 +3467,16 @@ pub(crate) mod tests {
             })
             .expect("build_index");
         assert!(mp4.tracks[0].is_sample_table_expanded());
+        assert_eq!(
+            mp4.tracks[0].raw_stbl_len(),
+            0,
+            "raw_stbl must be reclaimed immediately after OnceLock expansion"
+        );
         assert!(!mp4.tracks[1].is_sample_table_expanded());
+        assert!(mp4.tracks[1].raw_stbl_len() > 0);
         assert!(!mp4.tracks[2].is_sample_table_expanded());
-        assert!(mp4.estimated_heap_bytes() > before_bytes);
+        assert!(mp4.tracks[2].raw_stbl_len() > 0);
+        assert_ne!(mp4.estimated_heap_bytes(), before_bytes);
 
         // 4. Verify Segment 0 first sample media_pts - elst.media_time == 0 and DTS <= PTS.
         let cancel = Arc::new(CancelState::new());
@@ -3561,7 +3601,7 @@ pub(crate) mod tests {
             file_size: 0,
             sample_count: 0,
             first_stts_delta: 0,
-            raw_stbl: Vec::new(),
+            raw_stbl: Mutex::new(Vec::new()),
             sample_table: OnceLock::new(),
         };
         let entry = ChildBox {
@@ -3572,5 +3612,110 @@ pub(crate) mod tests {
         assert_eq!(track.codec_name, "dts");
         assert_eq!(track.sample_rate, 96_000);
         assert_eq!(track.channels, 6);
+    }
+
+    #[test]
+    fn mp4_stz2_oom_guard_and_truncated_stts_are_rejected_and_demux_cache_reconciles_raw_stbl_reclaim()
+    {
+        // 1. Crafted 12-byte stz2 claiming 20_000_000 16-bit samples must be rejected
+        //    BEFORE Vec::with_capacity in both validate_stbl_headers and expand_sample_tables.
+        let mut crafted_stz2 = vec![0u8; 12];
+        crafted_stz2[7] = 16; // field_size = 16 bits
+        crafted_stz2[8..12].copy_from_slice(&(MAX_SAMPLES_PER_TRACK as u32).to_be_bytes());
+        assert!(matches!(
+            validate_stz2(&crafted_stz2),
+            Err(Mp4TableError::Invalid("truncated stz2"))
+        ));
+        assert!(matches!(
+            expand_sample_tables(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&crafted_stz2),
+                None,
+                None,
+                0,
+                u64::MAX,
+            ),
+            Err(Mp4TableError::Invalid("truncated stz2"))
+        ));
+
+        // 2. Truncated stts (sum(cnt) = 2 < sample_count = 4) must be rejected cleanly
+        //    instead of leaving trailing samples at dts == 0.
+        let mut stsz4 = vec![0u8; 12];
+        stsz4[4..8].copy_from_slice(&16u32.to_be_bytes()); // uniform 16B
+        stsz4[8..12].copy_from_slice(&4u32.to_be_bytes()); // 4 samples
+        let mut stco1 = vec![0u8; 12];
+        stco1[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stco1[8..12].copy_from_slice(&0u32.to_be_bytes());
+        let mut stsc1 = vec![0u8; 20];
+        stsc1[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsc1[8..12].copy_from_slice(&1u32.to_be_bytes()); // first_chunk = 1
+        stsc1[12..16].copy_from_slice(&4u32.to_be_bytes()); // spc = 4
+        stsc1[16..20].copy_from_slice(&1u32.to_be_bytes());
+        let mut short_stts = vec![0u8; 16];
+        short_stts[4..8].copy_from_slice(&1u32.to_be_bytes()); // 1 entry
+        short_stts[8..12].copy_from_slice(&2u32.to_be_bytes()); // covers only 2 of 4 samples!
+        short_stts[12..16].copy_from_slice(&1000u32.to_be_bytes());
+
+        assert!(matches!(
+            validate_stbl_headers(
+                Some(&short_stts),
+                Some(&stsc1),
+                Some(&stsz4),
+                None,
+                Some(&stco1),
+                None,
+                1024,
+            ),
+            Err(Mp4Error::Invalid("stts did not cover all samples"))
+        ));
+        assert!(matches!(
+            expand_sample_tables(
+                Some(&short_stts),
+                None,
+                None,
+                Some(&stsc1),
+                Some(&stsz4),
+                None,
+                Some(&stco1),
+                None,
+                0,
+                1024,
+            ),
+            Err(Mp4TableError::Invalid("stts did not cover all samples"))
+        ));
+
+        // 3. DemuxCache::get reconciles total_bytes when raw_stbl is reclaimed on expansion
+        //    (both shrinkage on small fixtures and growth on larger tables).
+        use crate::demux_cache::{CachedContainer, DemuxCache, FileIdentity};
+        let bytes = build_synthetic_mp4(false, false);
+        let file = write_tmp_file("cache-reclaim", &bytes);
+        let mp4 = Arc::new(ParsedMp4::parse(&file, bytes.len() as u64).expect("parse"));
+        let key = FileIdentity {
+            dev: 1,
+            ino: 999,
+            size: bytes.len() as u64,
+            mtime_sec: 1,
+            mtime_nsec: 0,
+        };
+        let initial_bytes = mp4.estimated_heap_bytes();
+        let mut cache = DemuxCache::new(16, 1024 * 1024);
+        cache.insert(key, CachedContainer::Mp4(Arc::clone(&mp4)), initial_bytes);
+        assert_eq!(cache.total_bytes(), initial_bytes);
+
+        // Expand track 0 -> raw_stbl freed, estimated_heap_bytes changes (shrinks on 8-sample fixture).
+        assert!(mp4.tracks[0].sample_table().is_ok());
+        assert_eq!(mp4.tracks[0].raw_stbl_len(), 0);
+        let after_bytes = mp4.estimated_heap_bytes();
+        assert_ne!(after_bytes, initial_bytes);
+        assert!(cache.get(&key).is_some());
+        assert_eq!(
+            cache.total_bytes(),
+            after_bytes,
+            "DemuxCache::get must reconcile total_bytes on both growth and shrinkage"
+        );
     }
 }

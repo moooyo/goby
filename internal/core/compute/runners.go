@@ -569,6 +569,7 @@ func (r *HelperPoolRunner) RunSeekableStreamWithHandle(
 			if ctrl != nil {
 				// Publish LiveSeekController only after OpRun has been sent and
 				// activeJobSeq is stored so startup seeks never race against activeJobSeq == 0.
+				ctrl.setJobSeq(handle.ActiveJobID())
 				onLiveSeek(ctrl)
 				defer func() {
 					onLiveSeek(nil)
@@ -604,8 +605,14 @@ func (r *HelperPoolRunner) RunSeekableStreamWithHandle(
 			return nil, fmt.Errorf("%w: %w", ErrPoolBusy, runErr)
 		}
 		var jobErr gpupool.JobError
-		if errors.As(runErr, &jobErr) && jobErr.Code == "unsupported" {
-			return handle, fmt.Errorf("%w: %w", ErrUnsupportedInput, runErr)
+		if errors.As(runErr, &jobErr) {
+			switch jobErr.Code {
+			case "busy":
+				releaseHandle()
+				return nil, fmt.Errorf("%w: %w: %w", ErrPoolBusy, gpupool.ErrPoolBusy, runErr)
+			case "unsupported":
+				return handle, fmt.Errorf("%w: %w", ErrUnsupportedInput, runErr)
+			}
 		}
 		if ctx.Err() == nil && isHelperCrashError(runErr) {
 			strikes := r.poison.recordCrash(req.AssetID, req.MediaRevision, r.poisonNow(), r.poisonTTL())
@@ -657,6 +664,7 @@ type helperLiveSeekController struct {
 	sendMu      sync.Mutex // serializes epoch monotonicity checks + OpSeek socket sends
 	mu          sync.Mutex
 	closed      bool
+	jobSeq      uint64
 	activeEpoch uint32
 	maxSegs     int
 	arenas      map[uint32]*segcache.ArenaFile
@@ -674,6 +682,12 @@ func newHelperLiveSeekController(handle *gpupool.Handle, initialArena *segcache.
 	}
 }
 
+func (c *helperLiveSeekController) setJobSeq(seq uint64) {
+	c.mu.Lock()
+	c.jobSeq = seq
+	c.mu.Unlock()
+}
+
 func (c *helperLiveSeekController) SendSeek(spec helperwire.SeekSpec) error {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
@@ -687,6 +701,11 @@ func (c *helperLiveSeekController) SendSeek(spec helperwire.SeekSpec) error {
 	if epoch <= c.activeEpoch {
 		c.mu.Unlock()
 		return ErrStaleSeekEpoch
+	}
+	jobSeq := c.jobSeq
+	if jobSeq == 0 {
+		c.mu.Unlock()
+		return gpupool.ErrHelperUnavailable
 	}
 	c.mu.Unlock()
 
@@ -726,7 +745,7 @@ func (c *helperLiveSeekController) SendSeek(spec helperwire.SeekSpec) error {
 		_ = prevArena.Release()
 	}
 
-	err := c.handle.SendSeek(0, spec, arenaOSFile)
+	err := c.handle.SendSeek(jobSeq, spec, arenaOSFile)
 	if err != nil {
 		var toRelease *segcache.ArenaFile
 		c.mu.Lock()

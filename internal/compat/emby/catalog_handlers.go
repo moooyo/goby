@@ -232,6 +232,7 @@ func summaryIDs(items []catalog.ItemSummary) []int64 {
 
 func buildLongTailFilter(
 	parentID int64,
+	parentEntity *catalog.EntitySummary,
 	ids []int64,
 	kinds []catalog.ItemKind,
 	f itemListFilter,
@@ -252,6 +253,10 @@ func buildLongTailFilter(
 	}
 	if parentID > 0 {
 		lt.LibraryIDs = []int64{parentID}
+	}
+	if parentEntity != nil {
+		lt.EntityID = parentEntity.ID
+		lt.EntityKind = parentEntity.Kind
 	}
 	if f.wantFavorite {
 		v := true
@@ -292,10 +297,20 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	var parentLibID, parentItemID int64
+	var (
+		parentLibID, parentItemID int64
+		parentEntity              *catalog.EntitySummary
+	)
 	if rawParent := strings.TrimSpace(queryParam(q, "ParentId")); rawParent != "" {
 		if libID, isLib := DecodeLibraryID(rawParent); isLib {
 			parentLibID = libID
+		} else if entID, isEnt := DecodeEntityID(rawParent); isEnt {
+			ent, entErr := a.catalog.GetEntity(r.Context(), access, entID)
+			if entErr != nil {
+				writeCatalogError(w, entErr)
+				return
+			}
+			parentEntity = &ent
 		} else if itemID, parseErr := ParseFlexibleID(rawParent); parseErr == nil {
 			parentItemID = itemID
 		} else {
@@ -306,7 +321,7 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 
 	// Direct lookup path when Ids= is provided (pushed down to PostgreSQL via LongTailFilter.IDs).
 	if len(listFilter.ids) > 0 {
-		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentLibID, listFilter.ids, kinds, listFilter, sortBy, desc, startIndex, limit))
+		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentLibID, parentEntity, listFilter.ids, kinds, listFilter, sortBy, desc, startIndex, limit))
 		if err != nil {
 			writeCatalogError(w, err)
 			return
@@ -321,7 +336,7 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 		if parentLibID > 0 {
 			fetchLimit = max(fetchLimit, 100)
 		}
-		if listFilter.hasPostFilters() {
+		if listFilter.hasPostFilters() || parentEntity != nil {
 			fetchLimit = max(fetchLimit, maxEmbyPageLimit)
 		}
 		hits, err := a.catalog.Search(r.Context(), access, searchTerm, kinds, fetchLimit)
@@ -330,13 +345,13 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		scoped := filterSummaries(hits, parentLibID, nil)
-		if listFilter.hasPostFilters() {
+		if listFilter.hasPostFilters() || parentEntity != nil {
 			ids := summaryIDs(scoped)
 			if len(ids) == 0 {
 				a.writePagedItems(w, r, access, nil, 0, startIndex, fields)
 				return
 			}
-			items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentLibID, ids, kinds, listFilter, sortBy, desc, startIndex, limit))
+			items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentLibID, parentEntity, ids, kinds, listFilter, sortBy, desc, startIndex, limit))
 			if err != nil {
 				writeCatalogError(w, err)
 				return
@@ -379,7 +394,7 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 				a.writePagedItems(w, r, access, nil, 0, startIndex, fields)
 				return
 			}
-			items, total, qErr := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, ids, kinds, listFilter, sortBy, desc, startIndex, limit))
+			items, total, qErr := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, nil, ids, kinds, listFilter, sortBy, desc, startIndex, limit))
 			if qErr != nil {
 				writeCatalogError(w, qErr)
 				return
@@ -408,7 +423,7 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 			writeCatalogError(w, catalog.ErrForbidden)
 			return
 		}
-		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentLibID, nil, kinds, listFilter, sortBy, desc, startIndex, limit))
+		items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(parentLibID, nil, nil, kinds, listFilter, sortBy, desc, startIndex, limit))
 		if err != nil {
 			writeCatalogError(w, err)
 			return
@@ -418,7 +433,7 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Cross-library browse across all authorized libraries.
-	if len(kinds) <= 1 && !listFilter.hasPostFilters() && !access.AllLibraries && len(access.AllowedLibraries) == 1 {
+	if parentEntity == nil && len(kinds) <= 1 && !listFilter.hasPostFilters() && !access.AllLibraries && len(access.AllowedLibraries) == 1 {
 		var onlyLibID int64
 		for id := range access.AllowedLibraries {
 			onlyLibID = id
@@ -431,7 +446,7 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 		a.writePagedItems(w, r, access, items, total, startIndex, fields)
 		return
 	}
-	items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, nil, kinds, listFilter, sortBy, desc, startIndex, limit))
+	items, total, err := a.catalog.QueryLongTail(r.Context(), access, buildLongTailFilter(0, parentEntity, nil, kinds, listFilter, sortBy, desc, startIndex, limit))
 	if err != nil {
 		writeCatalogError(w, err)
 		return

@@ -128,6 +128,17 @@ export function MetadataFieldsEditorPanel({
   const [lockedFields, setLockedFields] = useState<string[]>(initialSnapshot.lockedFields);
   const [saving, setSaving] = useState(false);
 
+  const mountedRef = useRef(true);
+  const itemIdRef = useRef(loadedDoc.item_id);
+  itemIdRef.current = loadedDoc.item_id;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const syncedRef = useRef<{ itemId: number; snapshot: MetadataFormSnapshot }>({
     itemId: loadedDoc.item_id,
     snapshot: initialSnapshot,
@@ -176,6 +187,9 @@ export function MetadataFieldsEditorPanel({
     syncedRef.current = { itemId: loadedDoc.item_id, snapshot: initialSnapshot };
 
     if (itemChanged || wasClean) {
+      if (itemChanged) {
+        setSaving(false);
+      }
       applySnapshot(initialSnapshot);
       return;
     }
@@ -265,7 +279,7 @@ export function MetadataFieldsEditorPanel({
 
   async function handleSaveMetadata(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const itemId = loadedDoc.item_id;
+    const savedItemId = loadedDoc.item_id;
 
     const parsedYear = releaseYear.trim() ? Number.parseInt(releaseYear.trim(), 10) : undefined;
     if (parsedYear !== undefined && (!Number.isFinite(parsedYear) || parsedYear < 0)) {
@@ -308,22 +322,31 @@ export function MetadataFieldsEditorPanel({
     setSaving(true);
     onError(null);
     try {
-      const updated = await client.updateItemMetadata(itemId, {
+      const updated = await client.updateItemMetadata(savedItemId, {
         metadata: nextMeta,
         lock_fields: lockedFields,
       });
-      const savedSnapshot = buildSnapshotFromDoc(updated);
-      syncedRef.current = { itemId: updated.item_id, snapshot: savedSnapshot };
-      applySnapshot(savedSnapshot);
+      if (!mountedRef.current) {
+        return;
+      }
+      if (itemIdRef.current === savedItemId) {
+        const savedSnapshot = buildSnapshotFromDoc(updated);
+        syncedRef.current = { itemId: updated.item_id, snapshot: savedSnapshot };
+        applySnapshot(savedSnapshot);
+      }
       onMetadataUpdated(
         updated,
         `已保存条目 #${updated.item_id} 的元数据（${updated.locked_fields.length} 项字段已锁定）。`,
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : '保存元数据失败。';
-      onError(msg, true);
+      if (mountedRef.current && itemIdRef.current === savedItemId) {
+        const msg = err instanceof Error ? err.message : '保存元数据失败。';
+        onError(msg, true);
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current && itemIdRef.current === savedItemId) {
+        setSaving(false);
+      }
     }
   }
 

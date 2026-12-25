@@ -509,6 +509,7 @@ fn main() -> ExitCode {
             }),
             on_idle: Box::new(|idle_ttl: Duration| {
                 shared_audio_session_pool().evict_expired(idle_ttl);
+                goby_cpu_jobs::demux_cache::evict_expired_containers(idle_ttl);
             }),
             run_stateless: execute_stateless_job,
         },

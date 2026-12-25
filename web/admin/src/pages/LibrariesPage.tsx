@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmDialog } from '@goby/shared/ConfirmDialog';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import type { RealtimeStatus } from '@goby/shared/realtimeEvents';
@@ -74,6 +74,14 @@ export function LibrariesPage({
   );
   const [jobKindFilter, setJobKindFilter] = useState('');
   const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (initialTab) {
@@ -223,10 +231,23 @@ export function LibrariesPage({
       libraries,
       {
         force: forceScan,
-        onLibraryStart: (library) => markBusy(`scan:${library.id}`),
-        onLibraryFinish: (library) => clearBusy(`scan:${library.id}`),
+        onLibraryStart: (library) => {
+          if (mountedRef.current) {
+            markBusy(`scan:${library.id}`);
+          }
+        },
+        onLibraryFinish: (library) => {
+          if (mountedRef.current) {
+            clearBusy(`scan:${library.id}`);
+          }
+        },
       },
     );
+
+    queryCache.invalidate('jobs');
+    if (!mountedRef.current) {
+      return;
+    }
 
     const newEntries: ScanHistoryEntry[] = results.map(({ library, response }) => ({
       ...response,
@@ -241,7 +262,6 @@ export function LibrariesPage({
     }
     const summary = formatScanAllSummary(enqueued, deduplicated, failed);
     pushToast(summary.tone, summary.message);
-    queryCache.invalidate('jobs');
   }
 
   function handleOpenCreateDrawer() {

@@ -68,10 +68,20 @@ export function useScrubPreview({
   const [scrubPreview, setScrubPreview] = useState<ScrubPreviewState | null>(null);
   const [scrubbingMs, setScrubbingMs] = useState<number | null>(null);
 
-  // Cache track geometry between resizes and coalesce pointermove hover updates via rAF.
+  // Cache track geometry between resizes and coalesce pointermove/scrub updates via rAF.
   const cachedTrackRectRef = useRef<{ left: number; width: number } | null>(null);
   const pendingHoverClientXRef = useRef<number | null>(null);
   const hoverRafIdRef = useRef<number | null>(null);
+  const pendingScrubMsRef = useRef<number | null>(null);
+  const scrubRafIdRef = useRef<number | null>(null);
+
+  const clearPendingScrubChange = useCallback(() => {
+    pendingScrubMsRef.current = null;
+    if (scrubRafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(scrubRafIdRef.current);
+      scrubRafIdRef.current = null;
+    }
+  }, []);
 
   const clearPendingScrubHover = useCallback(() => {
     pendingHoverClientXRef.current = null;
@@ -84,6 +94,7 @@ export function useScrubPreview({
 
   resetScrubRef.current = () => {
     clearPendingScrubHover();
+    clearPendingScrubChange();
     setScrubbingMs(null);
     setScrubPreview(null);
     onScrubbingChange(false);
@@ -111,6 +122,10 @@ export function useScrubPreview({
       if (hoverRafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(hoverRafIdRef.current);
         hoverRafIdRef.current = null;
+      }
+      if (scrubRafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scrubRafIdRef.current);
+        scrubRafIdRef.current = null;
       }
     };
   }, []);
@@ -200,25 +215,23 @@ export function useScrubPreview({
   );
 
   const commitActiveScrub = useCallback(() => {
+    clearPendingScrubChange();
     const targetMs = scrubTracker.commitPointerDrag();
     setScrubbingMs(null);
     onScrubbingChange(false);
     if (targetMs !== null) {
       seekToMs(targetMs);
     }
-  }, [seekToMs, scrubTracker, onScrubbingChange]);
+  }, [clearPendingScrubChange, seekToMs, scrubTracker, onScrubbingChange]);
 
   const handlePointerEnd = useCallback(() => {
     commitActiveScrub();
     setScrubPreview(null);
   }, [commitActiveScrub]);
 
-  const handleScrubChange = useCallback(
-    (nextMs: number) => {
-      const immediateTarget = scrubTracker.handleChange(nextMs);
-      if (immediateTarget !== null) {
-        seekToMs(immediateTarget);
-      } else {
+  const applyScrubPreviewMs = useCallback(
+    (nextMs: number, updateScrubbingState: boolean) => {
+      if (updateScrubbingState) {
         setScrubbingMs(nextMs);
       }
       const thumbUrl = controller.isCurrentPart(nextMs)
@@ -227,18 +240,58 @@ export function useScrubPreview({
       const ch = findActiveChapter(chapters, nextMs);
       const isDragging = scrubTracker.isDragging();
       const trackWidth = readCachedTrackRect()?.width ?? 0;
+      const ratio = effectiveDurationMs > 0 ? Math.max(0, Math.min(1, nextMs / effectiveDurationMs)) : 0;
       setScrubPreview((prev) => {
         if (!prev && !isDragging) return prev;
+        const resolvedWidth = trackWidth || prev?.trackWidth || 0;
+        if (
+          prev &&
+          prev.ms === nextMs &&
+          prev.trackWidth === resolvedWidth &&
+          prev.thumbUrl === thumbUrl &&
+          prev.chapterTitle === ch?.title &&
+          Math.abs(prev.ratio - ratio) < 0.0005
+        ) {
+          return prev;
+        }
         return {
           ms: nextMs,
-          ratio: Math.max(0, Math.min(1, nextMs / effectiveDurationMs)),
-          trackWidth: trackWidth || prev?.trackWidth || 0,
+          ratio,
+          trackWidth: resolvedWidth,
           thumbUrl,
           chapterTitle: ch?.title,
         };
       });
     },
-    [scrubTracker, seekToMs, controller, chapters, effectiveDurationMs, readCachedTrackRect],
+    [controller, chapters, scrubTracker, readCachedTrackRect, effectiveDurationMs],
+  );
+
+  const handleScrubChange = useCallback(
+    (nextMs: number) => {
+      const immediateTarget = scrubTracker.handleChange(nextMs);
+      if (immediateTarget !== null) {
+        clearPendingScrubChange();
+        seekToMs(immediateTarget);
+        applyScrubPreviewMs(nextMs, false);
+        return;
+      }
+      pendingScrubMsRef.current = nextMs;
+      if (typeof requestAnimationFrame !== 'function') {
+        pendingScrubMsRef.current = null;
+        applyScrubPreviewMs(nextMs, true);
+        return;
+      }
+      if (scrubRafIdRef.current !== null) return;
+      scrubRafIdRef.current = requestAnimationFrame(() => {
+        scrubRafIdRef.current = null;
+        const latestMs = pendingScrubMsRef.current;
+        pendingScrubMsRef.current = null;
+        if (latestMs !== null && scrubTracker.isDragging()) {
+          applyScrubPreviewMs(latestMs, true);
+        }
+      });
+    },
+    [scrubTracker, clearPendingScrubChange, seekToMs, applyScrubPreviewMs],
   );
 
   return {

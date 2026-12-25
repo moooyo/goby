@@ -308,11 +308,11 @@ impl VideoEncoderState {
             }
         }
         let step_ticks = self.framerate_step_ticks().max(1);
-        let min_jump = step_ticks.saturating_mul(2).max(90_000);
+        let min_jump = step_ticks.saturating_mul(2).max(1);
         self.enc_epoch_base = self
             .enc_last_internal_pts
             .saturating_add(min_jump)
-            .max(90_000);
+            .max(min_jump);
         self.enc_out_origin = 0;
         self.enc_origin_set = false;
         self.enc_last_internal_pts = self.enc_epoch_base;
@@ -770,7 +770,11 @@ impl<'a> VideoEncPipe<'a> {
         self.enc.enc_ctx = Some(enc_ctx);
         self.enc.enc_name = venc_name;
         self.enc.enc_use_hw = venc_use_hw;
-        self.enc.enc_epoch_base = venc_last_internal_pts.saturating_add(90_000).max(90_000);
+        let step_ticks = self.enc.framerate_step_ticks().max(1);
+        let min_jump = step_ticks.saturating_mul(2).max(1);
+        self.enc.enc_epoch_base = venc_last_internal_pts
+            .saturating_add(min_jump)
+            .max(min_jump);
         self.enc.enc_out_origin = 0;
         self.enc.enc_origin_set = false;
         self.enc.enc_last_internal_pts = self.enc.enc_epoch_base;
@@ -1061,7 +1065,7 @@ impl<'a> VideoEncPipe<'a> {
                     + 15)
                     .clamp(12, 600);
                 (*ctx).gop_size = gop as c_int;
-                if use_hw_encode {
+                if use_hw_encode || enc_name == "libsvtav1" {
                     (*ctx).max_b_frames = 0;
                 }
 
@@ -1151,46 +1155,11 @@ impl<'a> VideoEncPipe<'a> {
             use_hw_encode && job.encode_backend.eq_ignore_ascii_case("vulkan");
         let mut vopts = if is_vulkan_hw_encode {
             build_vulkan_encoder_opts(&job.video_codec, dst_depth, false)
+        } else if !use_hw_encode {
+            build_sw_encoder_opts(enc_name, dst_depth)
         } else {
             let mut opts = AvDict::new();
-            if !use_hw_encode {
-                match enc_name {
-                    "libx264" => {
-                        opts.set("preset", "veryfast");
-                        opts.set("crf", "21");
-                        opts.set("forced-idr", "1");
-                        opts.set("sc_threshold", "0");
-                        opts.set("rc-lookahead", "0");
-                        opts.set("sync-lookahead", "0");
-                        opts.set("bf", "0");
-                        if dst_depth == 8 {
-                            opts.set("profile", "high");
-                        }
-                    }
-                    "libx265" => {
-                        opts.set("preset", "veryfast");
-                        opts.set("crf", "21");
-                        opts.set("forced-idr", "1");
-                        opts.set(
-                            "x265-params",
-                            "open-gop=0:scenecut=0:repeat-headers=1:rc-lookahead=0:bframes=0",
-                        );
-                        opts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
-                    }
-                    "libsvtav1" => {
-                        opts.set("preset", "10");
-                        opts.set("crf", "30");
-                        opts.set("svtav1-params", "tune=0:enable-overlays=0");
-                    }
-                    "libaom-av1" => {
-                        opts.set("usage", "realtime");
-                        opts.set("cpu-used", "8");
-                        opts.set("row-mt", "1");
-                        opts.set("lag-in-frames", "0");
-                    }
-                    _ => {}
-                }
-            } else if job.encode_backend.eq_ignore_ascii_case("vaapi") {
+            if job.encode_backend.eq_ignore_ascii_case("vaapi") {
                 opts.set("idr_interval", "0");
                 if job.video_codec.eq_ignore_ascii_case("h264")
                     || job.video_codec.eq_ignore_ascii_case("avc")
@@ -1290,6 +1259,53 @@ impl Drop for VideoEncPipe<'_> {
         self.enc.enc_ctx = None;
         self.initialized = false;
     }
+}
+
+/// Builds low-latency software video encoder options (`libx264`, `libx265`,
+/// `libsvtav1`, `libaom-av1`) with zero B-frames and zero lookahead so
+/// continuous seeks never stall behind buffered lookahead frames.
+pub(crate) fn build_sw_encoder_opts(enc_name: &str, dst_depth: i32) -> AvDict {
+    let mut opts = AvDict::new();
+    match enc_name {
+        "libx264" => {
+            opts.set("preset", "veryfast");
+            opts.set("crf", "21");
+            opts.set("forced-idr", "1");
+            opts.set("sc_threshold", "0");
+            opts.set("rc-lookahead", "0");
+            opts.set("sync-lookahead", "0");
+            opts.set("bf", "0");
+            if dst_depth == 8 {
+                opts.set("profile", "high");
+            }
+        }
+        "libx265" => {
+            opts.set("preset", "veryfast");
+            opts.set("crf", "21");
+            opts.set("forced-idr", "1");
+            opts.set(
+                "x265-params",
+                "open-gop=0:scenecut=0:repeat-headers=1:rc-lookahead=0:bframes=0",
+            );
+            opts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
+        }
+        "libsvtav1" => {
+            opts.set("preset", "10");
+            opts.set("crf", "30");
+            opts.set(
+                "svtav1-params",
+                "tune=0:enable-overlays=0:pred-struct=1:lookahead=0",
+            );
+        }
+        "libaom-av1" => {
+            opts.set("usage", "realtime");
+            opts.set("cpu-used", "8");
+            opts.set("row-mt", "1");
+            opts.set("lag-in-frames", "0");
+        }
+        _ => {}
+    }
+    opts
 }
 
 /// Builds FFmpeg `h264_vulkan` / `hevc_vulkan` / `av1_vulkan` encoder options.
@@ -1835,5 +1851,92 @@ mod tests {
             }
             CachedVideoProcessor::Placebo(_) => panic!("expected Cpu cached processor"),
         }
+    }
+
+    #[test]
+    fn sw_encoder_opts_configure_libsvtav1_low_delay_zero_lookahead() {
+        let mut svt = build_sw_encoder_opts("libsvtav1", 10);
+        assert_eq!(dict_get(&mut svt, "preset").as_deref(), Some("10"));
+        assert_eq!(dict_get(&mut svt, "crf").as_deref(), Some("30"));
+        assert_eq!(
+            dict_get(&mut svt, "svtav1-params").as_deref(),
+            Some("tune=0:enable-overlays=0:pred-struct=1:lookahead=0")
+        );
+    }
+
+    #[test]
+    fn seek_and_cached_session_epoch_jump_uses_two_frame_steps_not_one_second() {
+        let Some((enc_name, enc)) = ["mpeg4", "libx264"].iter().find_map(|name| {
+            let c = to_cstring(name)?;
+            let p = unsafe { ffi::avcodec_find_encoder_by_name(c.as_ptr()) };
+            if p.is_null() { None } else { Some((*name, p)) }
+        }) else {
+            return;
+        };
+
+        let make_open_ctx = || {
+            let mut ctx = AvCodecCtx::alloc(enc).expect("alloc enc ctx");
+            let rc = unsafe {
+                let ep = ctx.as_mut_ptr();
+                (*ep).width = 64;
+                (*ep).height = 64;
+                (*ep).pix_fmt = ffi::AV_PIX_FMT_YUV420P;
+                // Keep time_base denominator <= 65535 so `mpeg4` accepts it cleanly.
+                (*ep).time_base = rational(1, 30_000);
+                (*ep).framerate = rational(30, 1);
+                ffi::avcodec_open2(ep, enc, ptr::null_mut())
+            };
+            assert!(rc >= 0, "open test encoder failed: {}", rc);
+            ctx
+        };
+
+        // 1. reset_for_in_place_seek: 30fps on 30kHz -> step_ticks=1000 -> min_jump=2000 (not 90_000).
+        let mut st = VideoEncoderState::new();
+        st.enc_ctx = Some(make_open_ctx());
+        st.enc_last_internal_pts = 12_000;
+        st.reset_for_in_place_seek(4000, 500);
+        assert_eq!(st.enc_epoch_base, 14_000);
+        assert_eq!(st.enc_last_internal_pts, 14_000);
+        assert!(st.force_next_idr);
+
+        // Starting from 0 still yields strictly positive enc_epoch_base (2000 > 0).
+        st.enc_last_internal_pts = 0;
+        st.reset_for_in_place_seek(4000, 500);
+        assert_eq!(st.enc_epoch_base, 2_000);
+
+        // 2. attach_cached_session uses the same 2-frame jump.
+        let hw = PersistentHwState::software_only();
+        let sw_job = JobStartPayload {
+            encode_backend: "software".to_string(),
+            grid_duration_ms: 4000,
+            ..Default::default()
+        };
+        let cpu_pipe = CpuVideoPipeline::new(
+            &sw_job,
+            &hw,
+            64,
+            64,
+            ffi::AV_PIX_FMT_YUV420P,
+            rational(1, 1),
+            false,
+            false,
+        )
+        .expect("init cpu pipe");
+        let mut dummy_stream: ffi::AVStream = unsafe { std::mem::zeroed() };
+        dummy_stream.time_base = rational(1, 30_000);
+        let mut vp = VideoEncPipe::new(&hw);
+        vp.attach_cached_session(
+            &sw_job,
+            &mut dummy_stream,
+            CachedVideoProcessor::Cpu(cpu_pipe.into_cached(None, None)),
+            make_open_ctx(),
+            0,
+            0,
+            24_000,
+            enc_name,
+            false,
+        )
+        .expect("attach cached session");
+        assert_eq!(vp.enc.enc_epoch_base, 26_000);
     }
 }

@@ -89,8 +89,13 @@ export function usePlayerTransport({
   playerStageStyleRef.current = playerStageStyle;
   const docPipWindowRef = useRef<Window | null>(null);
   const docPipPlaceholderRef = useRef<Comment | null>(null);
+  const docPipOpeningRef = useRef<boolean>(false);
+  const docPipAttemptSeqRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
 
   const restoreDocPip = useCallback(() => {
+    docPipAttemptSeqRef.current += 1;
+    docPipOpeningRef.current = false;
     const viewport = viewportRef?.current;
     const placeholder = docPipPlaceholderRef.current;
     if (viewport && placeholder && placeholder.parentNode) {
@@ -117,7 +122,9 @@ export function usePlayerTransport({
   }, [stageRef, subStyle, playerStageStyle]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       restoreDocPip();
       controller.setNightMode(false);
     };
@@ -138,7 +145,7 @@ export function usePlayerTransport({
     };
   }, []);
 
-  // Synchronize fullscreen state when iOS Safari enters/exits native video fullscreen.
+  // Synchronize fullscreen and Safari presentation-mode PiP state.
   // Native WebVTT <track> visibility is managed by VttSubtitleAdapter.
   useEffect(() => {
     const video = videoRef.current;
@@ -149,13 +156,21 @@ export function usePlayerTransport({
     const onWebkitEndFullscreen = () => {
       setIsFullscreen(false);
     };
+    const onWebkitPresentationModeChanged = () => {
+      const mode = (video as SafariPipVideo).webkitPresentationMode;
+      if (typeof mode === 'string') {
+        controller.setPip(mode === 'picture-in-picture');
+      }
+    };
     video.addEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
     video.addEventListener('webkitendfullscreen', onWebkitEndFullscreen);
+    video.addEventListener('webkitpresentationmodechanged', onWebkitPresentationModeChanged);
     return () => {
       video.removeEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
       video.removeEventListener('webkitendfullscreen', onWebkitEndFullscreen);
+      video.removeEventListener('webkitpresentationmodechanged', onWebkitPresentationModeChanged);
     };
-  }, [videoRef]);
+  }, [videoRef, controller]);
 
   const togglePlayPause = useCallback(
     (showHud = false) => {
@@ -266,6 +281,11 @@ export function usePlayerTransport({
       .documentPictureInPicture;
     const viewport = viewportRef?.current;
     if (hasCustomSubtitleOverlay && docPip && viewport && viewport.parentNode) {
+      if (docPipOpeningRef.current) {
+        return;
+      }
+      docPipOpeningRef.current = true;
+      const attemptSeq = ++docPipAttemptSeqRef.current;
       void (async () => {
         try {
           const pipWin = await docPip.requestWindow({
@@ -278,22 +298,40 @@ export function usePlayerTransport({
               Math.max(202, video.videoHeight ? Math.round(video.videoHeight / 3) : 292),
             ),
           });
-          // Copy stylesheets so subtitle canvas/overlay positioning remains intact in PiP.
+          if (
+            !mountedRef.current ||
+            attemptSeq !== docPipAttemptSeqRef.current ||
+            !viewport.isConnected ||
+            !viewport.parentNode
+          ) {
+            try {
+              pipWin.close();
+            } catch {
+              // Ignore close race on unmounted/superseded Document PiP window.
+            }
+            return;
+          }
+          // Mirror stylesheets: prefer <link rel="stylesheet"> for linked sheets so
+          // relative url(...) references resolve against the stylesheet URL, not about:blank.
           for (const sheet of Array.from(document.styleSheets)) {
+            if (sheet.href) {
+              const link = pipWin.document.createElement('link');
+              link.rel = 'stylesheet';
+              link.href = sheet.href;
+              pipWin.document.head.appendChild(link);
+              continue;
+            }
             try {
               const cssText = Array.from(sheet.cssRules)
                 .map((r) => r.cssText)
                 .join('\n');
-              const style = pipWin.document.createElement('style');
-              style.textContent = cssText;
-              pipWin.document.head.appendChild(style);
-            } catch {
-              if (sheet.href) {
-                const link = pipWin.document.createElement('link');
-                link.rel = 'stylesheet';
-                link.href = sheet.href;
-                pipWin.document.head.appendChild(link);
+              if (cssText) {
+                const style = pipWin.document.createElement('style');
+                style.textContent = cssText;
+                pipWin.document.head.appendChild(style);
               }
+            } catch {
+              // Ignore inaccessible inline stylesheets without href.
             }
           }
           pipWin.document.body.style.margin = '0';
@@ -309,7 +347,7 @@ export function usePlayerTransport({
           );
 
           const placeholder = document.createComment('goby-doc-pip-placeholder');
-          viewport.parentNode!.insertBefore(placeholder, viewport);
+          viewport.parentNode.insertBefore(placeholder, viewport);
           docPipPlaceholderRef.current = placeholder;
           docPipWindowRef.current = pipWin;
           pipWin.document.body.appendChild(viewport);
@@ -323,12 +361,19 @@ export function usePlayerTransport({
             { once: true },
           );
         } catch {
+          if (!mountedRef.current || attemptSeq !== docPipAttemptSeqRef.current) {
+            return;
+          }
           // Fallback to standard video PiP if Document PiP is blocked.
           if (
             document.pictureInPictureEnabled &&
             typeof video.requestPictureInPicture === 'function'
           ) {
             void video.requestPictureInPicture().catch(() => undefined);
+          }
+        } finally {
+          if (attemptSeq === docPipAttemptSeqRef.current) {
+            docPipOpeningRef.current = false;
           }
         }
       })();

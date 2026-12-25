@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/catalog/identitygraph"
 	"github.com/moooyo/goby/internal/kernel/playstateoverlay"
 	"github.com/moooyo/goby/internal/platform/search"
 )
@@ -1082,74 +1083,78 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 	// 1. user_item_state merge: watched=true ALWAYS forces position_ms=0 even when an unwatched source is newer.
 	tOld := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	tNew := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-	mergedSt := mergeUserPlaystates([]rawUserState{
-		{userID: 7, watched: true, positionMS: 0, playCount: 1, favorite: false, lastPlayedAt: &tOld},
-		{userID: 7, watched: false, positionMS: 450_000, playCount: 0, favorite: true, lastPlayedAt: &tNew},
+	mergedSt := identitygraph.MergeUserPlaystates([]identitygraph.RawUserState{
+		{UserID: 7, Watched: true, PositionMS: 0, PlayCount: 1, Favorite: false, LastPlayedAt: &tOld},
+		{UserID: 7, Watched: false, PositionMS: 450_000, PlayCount: 0, Favorite: true, LastPlayedAt: &tNew},
 	})
-	if !mergedSt.watched || mergedSt.positionMS != 0 || mergedSt.playCount != 1 || !mergedSt.favorite || mergedSt.lastPlayedAt == nil || !mergedSt.lastPlayedAt.Equal(tNew) {
-		t.Fatalf("mergeUserPlaystates watched=true invariant violated: %+v", mergedSt)
+	if !mergedSt.Watched || mergedSt.PositionMS != 0 || mergedSt.PlayCount != 1 || !mergedSt.Favorite || mergedSt.LastPlayedAt == nil || !mergedSt.LastPlayedAt.Equal(tNew) {
+		t.Fatalf("MergeUserPlaystates watched=true invariant violated: %+v", mergedSt)
 	}
 
 	// Two unwatched states preserve the newer position_ms.
-	unwatchedSt := mergeUserPlaystates([]rawUserState{
-		{userID: 8, watched: false, positionMS: 120_000, playCount: 0, lastPlayedAt: &tOld},
-		{userID: 8, watched: false, positionMS: 300_000, playCount: 0, lastPlayedAt: &tNew},
+	unwatchedSt := identitygraph.MergeUserPlaystates([]identitygraph.RawUserState{
+		{UserID: 8, Watched: false, PositionMS: 120_000, PlayCount: 0, LastPlayedAt: &tOld},
+		{UserID: 8, Watched: false, PositionMS: 300_000, PlayCount: 0, LastPlayedAt: &tNew},
 	})
-	if unwatchedSt.watched || unwatchedSt.positionMS != 300_000 {
-		t.Fatalf("mergeUserPlaystates unwatched merge failed: %+v", unwatchedSt)
+	if unwatchedSt.Watched || unwatchedSt.PositionMS != 300_000 {
+		t.Fatalf("MergeUserPlaystates unwatched merge failed: %+v", unwatchedSt)
 	}
 
 	// 2. catalog metadata merge preserves target fields & locked_fields, fills empty slots,
 	//    and unions genres/tags/studios/artwork (external_ids are solely in catalog_item_external_ids).
-	targetMeta := &rawCatalogMetadata{
-		itemID:       10,
-		overview:     "Target overview",
-		tagline:      "",
-		genres:       []string{"Sci-Fi"},
-		tags:         []string{"4K"},
-		studioNames:  []string{"Syncopy"},
-		artwork:      map[string]any{"poster": "poster-target"},
-		lockedFields: []string{"tagline"},
+	targetMeta := &identitygraph.RawCatalogMetadata{
+		ItemID:       10,
+		Overview:     "Target overview",
+		Tagline:      "",
+		Genres:       []string{"Sci-Fi"},
+		Tags:         []string{"4K"},
+		StudioNames:  []string{"Syncopy"},
+		Artwork:      map[string]any{"poster": "poster-target"},
+		LockedFields: []string{"tagline"},
 	}
-	sourceMetas := []rawCatalogMetadata{{
-		itemID:      11,
-		overview:    "Source overview should not overwrite",
-		tagline:     "Source tagline blocked by lock",
-		genres:      []string{"sci-fi", "Drama"},
-		tags:        []string{"HDR", "4k"},
-		studioNames: []string{"syncopy", "Warner Bros."},
-		artwork:     map[string]any{"poster": "poster-source", "backdrop": "backdrop-source"},
+	sourceMetas := []identitygraph.RawCatalogMetadata{{
+		ItemID:      11,
+		Overview:    "Source overview should not overwrite",
+		Tagline:     "Source tagline blocked by lock",
+		Genres:      []string{"sci-fi", "Drama"},
+		Tags:        []string{"HDR", "4k"},
+		StudioNames: []string{"syncopy", "Warner Bros."},
+		Artwork:     map[string]any{"poster": "poster-source", "backdrop": "backdrop-source"},
 	}}
-	mergedMeta := mergeCatalogMetadata(targetMeta, sourceMetas)
-	if mergedMeta.overview != "Target overview" {
-		t.Fatalf("target overview overwritten: %q", mergedMeta.overview)
+	mergedMeta := identitygraph.MergeCatalogMetadata(targetMeta, sourceMetas)
+	if mergedMeta.Overview != "Target overview" {
+		t.Fatalf("target overview overwritten: %q", mergedMeta.Overview)
 	}
-	if mergedMeta.tagline != "" {
-		t.Fatalf("locked tagline was overwritten: %q", mergedMeta.tagline)
+	if mergedMeta.Tagline != "" {
+		t.Fatalf("locked tagline was overwritten: %q", mergedMeta.Tagline)
 	}
-	if !slices.Equal(mergedMeta.lockedFields, []string{"tagline"}) {
-		t.Fatalf("locked_fields not preserved: %v", mergedMeta.lockedFields)
+	if !slices.Equal(mergedMeta.LockedFields, []string{"tagline"}) {
+		t.Fatalf("locked_fields not preserved: %v", mergedMeta.LockedFields)
 	}
-	if !slices.Equal(mergedMeta.genres, []string{"Sci-Fi", "Drama"}) {
-		t.Fatalf("genres union mismatch: %v", mergedMeta.genres)
+	if !slices.Equal(mergedMeta.Genres, []string{"Sci-Fi", "Drama"}) {
+		t.Fatalf("genres union mismatch: %v", mergedMeta.Genres)
 	}
-	if !slices.Equal(mergedMeta.tags, []string{"4k", "hdr"}) {
-		t.Fatalf("tags union/lowercase mismatch: %v", mergedMeta.tags)
+	if !slices.Equal(mergedMeta.Tags, []string{"4k", "hdr"}) {
+		t.Fatalf("tags union/lowercase mismatch: %v", mergedMeta.Tags)
 	}
-	if !slices.Equal(mergedMeta.studioNames, []string{"Syncopy", "Warner Bros."}) {
-		t.Fatalf("studios union mismatch: %v", mergedMeta.studioNames)
+	if !slices.Equal(mergedMeta.StudioNames, []string{"Syncopy", "Warner Bros."}) {
+		t.Fatalf("studios union mismatch: %v", mergedMeta.StudioNames)
 	}
-	if mergedMeta.artwork["poster"] != "poster-target" || mergedMeta.artwork["backdrop"] != "backdrop-source" {
-		t.Fatalf("artwork merge mismatch: %+v", mergedMeta.artwork)
+	if mergedMeta.Artwork["poster"] != "poster-target" || mergedMeta.Artwork["backdrop"] != "backdrop-source" {
+		t.Fatalf("artwork merge mismatch: %+v", mergedMeta.Artwork)
 	}
 
-	// 3. Verify identity_graph.go SQL closure statements cover catalog_orderings reparenting,
+	// 3. Verify identitygraph/graph.go SQL closure statements cover catalog_orderings reparenting,
 	//    item_entities merge, SplitVersion metadata/entities/external_ids copy, and zero InvalidateAllUsers calls.
-	igBytes, err := os.ReadFile("identity_graph.go")
+	igBytes, err := os.ReadFile(filepath.Join("identitygraph", "graph.go"))
+	if err != nil {
+		t.Fatalf("read identitygraph/graph.go: %v", err)
+	}
+	igFacadeBytes, err := os.ReadFile("identity_graph.go")
 	if err != nil {
 		t.Fatalf("read identity_graph.go: %v", err)
 	}
-	igSrc := string(igBytes)
+	igSrc := string(igBytes) + "\n" + string(igFacadeBytes)
 	for _, must := range []string{
 		"UPDATE catalog_orderings\n\t\tSET parent_id = $1",
 		"UPDATE catalog_orderings\n\t\tSET series_id = $1",

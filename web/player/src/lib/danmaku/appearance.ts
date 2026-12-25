@@ -1,3 +1,5 @@
+import { scopedPreferenceStorageKey } from '../preferences.ts';
+
 const STORAGE_KEY = 'goby.player.danmaku.appearance.v1';
 const AUTO_ENABLE_STORAGE_KEY = 'goby.player.danmaku.autoEnable.v1';
 
@@ -46,16 +48,19 @@ export function parseDanmakuKeywordList(value: string): string[] {
   return cleanDanmakuKeywords(value).split('\n').filter(Boolean);
 }
 
-type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem'>;
+type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem'> & {
+  removeItem?(key: string): void;
+};
 
 function setting<T>(values: readonly T[], value: unknown, fallback: T): T {
   return values.find((choice) => choice === value) ?? fallback;
 }
 
-export function loadDanmakuAppearance(storage?: Storage): DanmakuAppearance {
+export function loadDanmakuAppearance(storage?: Storage, userId?: number | null): DanmakuAppearance {
   const defaults = DEFAULT_DANMAKU_APPEARANCE;
   try {
-    const raw = JSON.parse((storage ?? globalThis.localStorage)?.getItem(STORAGE_KEY) ?? 'null');
+    const key = scopedPreferenceStorageKey(STORAGE_KEY, userId);
+    const raw = JSON.parse((storage ?? globalThis.localStorage)?.getItem(key) ?? 'null');
     return {
       area: setting(DANMAKU_AREAS, raw?.area, defaults.area),
       speed: setting(DANMAKU_SPEEDS, raw?.speed, defaults.speed),
@@ -72,11 +77,16 @@ export function loadDanmakuAppearance(storage?: Storage): DanmakuAppearance {
   }
 }
 
-export function saveDanmakuAppearance(appearance: DanmakuAppearance, storage?: Storage): void {
+export function saveDanmakuAppearance(
+  appearance: DanmakuAppearance,
+  storage?: Storage,
+  userId?: number | null,
+): void {
   try {
     // Display and filter preferences are local. Auto-enable consent is stored separately.
     const { area, speed, opacity, fontSize, density, showScrolling, showTop, showBottom, blockedKeywords } = appearance;
-    (storage ?? globalThis.localStorage)?.setItem(STORAGE_KEY, JSON.stringify({
+    const key = scopedPreferenceStorageKey(STORAGE_KEY, userId);
+    (storage ?? globalThis.localStorage)?.setItem(key, JSON.stringify({
       area, speed, opacity, fontSize, density, showScrolling, showTop, showBottom, blockedKeywords,
     }));
   } catch {
@@ -88,18 +98,34 @@ export function saveDanmakuAppearance(appearance: DanmakuAppearance, storage?: S
  * Local-only opt-in for automatically enabling danmaku on entering playback.
  * Defaults to false so titles are never disclosed without explicit local consent.
  */
-export function loadDanmakuAutoEnable(storage?: Storage): boolean {
+export function loadDanmakuAutoEnable(storage?: Storage, userId?: number | null): boolean {
   try {
-    return (storage ?? globalThis.localStorage)?.getItem(AUTO_ENABLE_STORAGE_KEY) === '1';
+    const key = scopedPreferenceStorageKey(AUTO_ENABLE_STORAGE_KEY, userId);
+    return (storage ?? globalThis.localStorage)?.getItem(key) === '1';
   } catch {
     return false;
   }
 }
 
-export function saveDanmakuAutoEnable(enabled: boolean, storage?: Storage): void {
+export function saveDanmakuAutoEnable(
+  enabled: boolean,
+  storage?: Storage,
+  userId?: number | null,
+): void {
   try {
-    (storage ?? globalThis.localStorage)?.setItem(AUTO_ENABLE_STORAGE_KEY, enabled ? '1' : '0');
+    const key = scopedPreferenceStorageKey(AUTO_ENABLE_STORAGE_KEY, userId);
+    (storage ?? globalThis.localStorage)?.setItem(key, enabled ? '1' : '0');
   } catch {
     // Ignore storage write errors in restricted browsing contexts.
+  }
+}
+
+export function clearLegacyDanmakuPrefs(storage?: Storage): void {
+  try {
+    const store = storage ?? globalThis.localStorage;
+    store?.removeItem?.(STORAGE_KEY);
+    store?.removeItem?.(AUTO_ENABLE_STORAGE_KEY);
+  } catch {
+    // Ignore restricted storage environments.
   }
 }

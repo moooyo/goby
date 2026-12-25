@@ -1140,3 +1140,131 @@ test('DST seeded simulation: 60 seeds x 300 randomized interleaved events (18,00
     `DST 18,000-step suite must run in < 500ms, took ${elapsedMs.toFixed(1)}ms`,
   );
 });
+
+test('Direct-PCM EOF decoupling: video TRACK_EOS immediately emits FINALIZE_END_OF_STREAM while Direct-PCM audio is still pumping', () => {
+  let state = createInitialMseFsmState({
+    hasVideo: true,
+    hasAudio: true,
+    audioMseBacked: true,
+    startSec: 0,
+    initialVideoVariantIdx: 0,
+    initialAudioTrackIdx: 1,
+  });
+  state = step(state, { type: 'START' }).state;
+  // SOURCE_OPEN confirms Direct-PCM audio (not MSE-backed).
+  state = step(state, { type: 'SOURCE_OPEN', audioMseBacked: false }).state;
+  assert.equal(state.tracks.video.mseBacked, true);
+  assert.equal(state.tracks.audio.mseBacked, false);
+
+  state = step(state, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'video',
+    epoch: state.tracks.video.epoch,
+  }).state;
+  state = step(state, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'audio',
+    epoch: state.tracks.audio.epoch,
+  }).state;
+
+  // Video reaches EOS while Direct-PCM audio is still pumping (e.g. blocked in waitForBudget).
+  // MediaSource.endOfStream() MUST fire immediately so <video> does not deadlock in 'waiting'!
+  const videoEos = step(state, {
+    type: 'TRACK_EOS',
+    track: 'video',
+    epoch: state.tracks.video.epoch,
+    queueIdle: true,
+  });
+  assert.equal(videoEos.state.endOfStreamSignaled, true);
+  assert.equal(videoEos.state.phase, 'ready');
+  assert.equal(videoEos.state.tracks.audio.phase, 'pumping');
+  assert.deepEqual(videoEos.effects, [{ type: 'FINALIZE_END_OF_STREAM' }]);
+
+  // When Direct-PCM audio later reaches EOS, FSM transitions cleanly to 'ended' without
+  // re-emitting FINALIZE_END_OF_STREAM.
+  const audioEos = step(videoEos.state, {
+    type: 'TRACK_EOS',
+    track: 'audio',
+    epoch: videoEos.state.tracks.audio.epoch,
+    queueIdle: true,
+  });
+  assert.equal(audioEos.state.phase, 'ended');
+  assert.equal(audioEos.state.endOfStreamSignaled, true);
+  assert.deepEqual(audioEos.effects, []);
+});
+
+test('OPT-1: Direct-PCM short rewind with buffered video restarts only audio and verifies video supply without flushing video', () => {
+  let state = createInitialMseFsmState({
+    hasVideo: true,
+    hasAudio: true,
+    audioMseBacked: false,
+    startSec: 0,
+    initialVideoVariantIdx: 0,
+    initialAudioTrackIdx: 0,
+  });
+  state = step(state, { type: 'START' }).state;
+  state = step(state, { type: 'SOURCE_OPEN', audioMseBacked: false }).state;
+  state = step(state, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'video',
+    epoch: state.tracks.video.epoch,
+  }).state;
+  state = step(state, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'audio',
+    epoch: state.tracks.audio.epoch,
+  }).state;
+
+  const prevVideoEpoch = state.tracks.video.epoch;
+  const prevAudioEpoch = state.tracks.audio.epoch;
+
+  // Short rewind: video is already buffered at 12s, only Direct-PCM audio misses.
+  const rewind = step(state, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 12,
+    nowMs: 1000,
+    buffered: false,
+    videoBuffered: true,
+  });
+  assert.equal(rewind.state.phase, 'seeking');
+  assert.equal(rewind.state.tracks.video.epoch, prevVideoEpoch, 'video epoch must not advance');
+  assert.ok(rewind.state.tracks.audio.epoch > prevAudioEpoch, 'audio epoch must advance');
+
+  const abortEff = rewind.effects.find((e) => e.type === 'ABORT_ACTIVE_PUMPS');
+  assert.deepEqual(abortEff?.tracks, ['audio']);
+  assert.ok(rewind.effects.some((e) => e.type === 'VERIFY_BUFFERED_SUPPLY' && e.targetSec === 12));
+  const started = rewind.effects.filter((e) => e.type === 'START_TRACK_PUMP');
+  assert.equal(started.length, 1);
+  assert.equal(started[0]!.track, 'audio');
+  assert.equal(started[0]!.startSec, 12);
+
+  // Audio init settles immediately back to ready (video initAppended remained true).
+  const settled = step(rewind.state, {
+    type: 'TRACK_INIT_APPENDED',
+    track: 'audio',
+    epoch: rewind.state.tracks.audio.epoch,
+  });
+  assert.equal(settled.state.phase, 'ready');
+
+  // Even when video has already hit EOS (endOfStreamSignaled=true), an audio-only rewind
+  // preserves endOfStreamSignaled=true because MediaSource stays ended for video.
+  const videoEnded = step(settled.state, {
+    type: 'TRACK_EOS',
+    track: 'video',
+    epoch: settled.state.tracks.video.epoch,
+    queueIdle: true,
+  }).state;
+  assert.equal(videoEnded.endOfStreamSignaled, true);
+
+  const rewindAfterVideoEos = step(videoEnded, {
+    type: 'SEEK_REQUESTED',
+    targetSec: 15,
+    nowMs: 5000,
+    buffered: false,
+    videoBuffered: true,
+  });
+  assert.equal(rewindAfterVideoEos.state.endOfStreamSignaled, true);
+  assert.equal(rewindAfterVideoEos.state.tracks.video.phase, 'eos');
+  assert.equal(rewindAfterVideoEos.state.tracks.audio.phase, 'pumping');
+});
+

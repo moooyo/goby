@@ -1625,3 +1625,206 @@ func TestOwnerVersionMonotonicWithoutShardLeak(t *testing.T) {
 		t.Fatalf("reopen OwnerVersion = %d, want > %d", reopen.OwnerVersion, prevVer)
 	}
 }
+
+type countingGetStore struct {
+	mu    sync.Mutex
+	items map[userItemKey]ItemState
+	gets  atomic.Int64
+}
+
+func (s *countingGetStore) UpsertBatch(_ context.Context, states []ItemState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items == nil {
+		s.items = make(map[userItemKey]ItemState)
+	}
+	for _, st := range states {
+		s.items[userItemKey{userID: st.UserID, itemID: st.ItemID}] = st
+	}
+	return nil
+}
+
+func (s *countingGetStore) Get(_ context.Context, userID, itemID int64) (ItemState, bool, error) {
+	s.gets.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.items[userItemKey{userID: userID, itemID: itemID}]
+	return st, ok, nil
+}
+
+func TestV13ReportPlaybackProgressAutoRestoreQuotaAndNegativeCache(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
+
+	const restoredPID int64 = MinPlaybackID + 7001
+	store := &countingGetStore{
+		items: map[userItemKey]ItemState{
+			{userID: 7, itemID: 101}: {
+				UserID:           7,
+				ItemID:           101,
+				PositionMS:       45_000,
+				ActivePlaybackID: restoredPID,
+			},
+		},
+	}
+	svc := NewService(store, Config{NodeID: "n1", ActiveTTL: 90 * time.Second, FlushInterval: time.Hour})
+
+	// 1. User already at MaxActiveSessions=1 on item 202: PG auto-restore for item 101 must fail with RejectConcurrencyLimit.
+	if _, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{
+		AuthSessionID: 1, UserID: 7, ItemID: 202, MaxActiveSessions: 1, Now: now,
+	}); err != nil {
+		t.Fatalf("AdmitPlayback item 202: %v", err)
+	}
+	blocked := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: restoredPID, AuthSessionID: 2, UserID: 7, ItemID: 101,
+		PositionMS: 50_000, EventSeq: 1, Presented: true, MaxActiveSessions: 1, Now: now.Add(time.Second),
+	})
+	if blocked.Accepted || blocked.RejectReason != RejectConcurrencyLimit {
+		t.Fatalf("auto-restore at quota = %+v, want RejectConcurrencyLimit", blocked)
+	}
+
+	// 2. With MaxActiveSessions=2, auto-restore succeeds and registers in memory.
+	allowed := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: restoredPID, AuthSessionID: 2, UserID: 7, ItemID: 101,
+		PositionMS: 50_000, EventSeq: 1, Presented: true, MaxActiveSessions: 2, Now: now.Add(2 * time.Second),
+	})
+	if !allowed.Accepted {
+		t.Fatalf("auto-restore below quota rejected: %+v", allowed)
+	}
+
+	// 3. Repeated misses for unknown PlaybackID hit the bounded negative cache (only 1 store.Get in 30s).
+	beforeGets := store.gets.Load()
+	const roguePID int64 = MinPlaybackID + 99999
+	for i := range 10 {
+		res := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+			PlaybackID: roguePID, AuthSessionID: 3, UserID: 7, ItemID: 303,
+			PositionMS: 1000, EventSeq: int64(i + 1), Presented: true, Now: now.Add(time.Duration(i) * time.Second),
+		})
+		if res.Accepted || res.RejectReason != RejectUnknownPlayback {
+			t.Fatalf("rogue heartbeat #%d = %+v, want RejectUnknownPlayback", i, res)
+		}
+	}
+	if got := store.gets.Load() - beforeGets; got != 1 {
+		t.Fatalf("10 unknown heartbeats executed %d store.Get calls, want 1", got)
+	}
+
+	// After missCacheTTL (30s), one more store.Get is allowed.
+	_ = svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: roguePID, AuthSessionID: 3, UserID: 7, ItemID: 303,
+		PositionMS: 1000, EventSeq: 11, Presented: true, Now: now.Add(progressMissCacheTTL + 5*time.Second),
+	})
+	if got := store.gets.Load() - beforeGets; got != 2 {
+		t.Fatalf("post-TTL unknown heartbeat store.Get count = %d, want 2", got)
+	}
+}
+
+func TestV13StartStopConcurrentRaceFree(t *testing.T) {
+	svc := NewService(nil, Config{NodeID: "lifecycle-race", FlushInterval: 10 * time.Millisecond})
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for range 15 {
+				if id%2 == 0 {
+					svc.Start(context.Background())
+				} else {
+					svc.Stop()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	svc.Stop()
+}
+
+func TestV13PausedHeartbeatsSkipWriteAmplificationAndHelpers(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 16, 30, 0, 0, time.UTC)
+	store := &countingGetStore{}
+	svc := NewService(store, Config{NodeID: "n1", ActiveTTL: 90 * time.Second, FlushInterval: time.Hour})
+
+	a1, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 10, UserID: 7, ItemID: 101, Tier: "direct_play", Now: now})
+	if err != nil {
+		t.Fatalf("AdmitPlayback a1: %v", err)
+	}
+	a2, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 20, UserID: 7, ItemID: 102, Tier: "transcode", Now: now})
+	if err != nil {
+		t.Fatalf("AdmitPlayback a2: %v", err)
+	}
+	if _, err := svc.AdmitPlayback(ctx, AdmitPlaybackRequest{AuthSessionID: 30, UserID: 8, ItemID: 103, Tier: "", Now: now}); err != nil {
+		t.Fatalf("AdmitPlayback a3: %v", err)
+	}
+
+	// Present & pause a1 at 30_000ms -> enqueues initial pause position.
+	if res := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: a1.PlaybackID, AuthSessionID: 10, UserID: 7, ItemID: 101,
+		PositionMS: 30_000, Paused: true, State: PlaybackStatePaused, EventSeq: 1, Presented: true, Now: now.Add(time.Second),
+	}); !res.Accepted {
+		t.Fatalf("initial paused heartbeat rejected: %+v", res)
+	}
+	if got := svc.pendingProgressCount(); got != 1 {
+		t.Fatalf("pendingProgressCount after initial pause = %d, want 1", got)
+	}
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// Repeated unchanged paused heartbeats keep lease alive without re-enqueuing pendingProgress.
+	for seq := int64(2); seq <= 6; seq++ {
+		ts := now.Add(time.Duration(seq*15) * time.Second)
+		if res := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+			PlaybackID: a1.PlaybackID, AuthSessionID: 10, UserID: 7, ItemID: 101,
+			PositionMS: 30_000, Paused: true, State: PlaybackStatePaused, EventSeq: seq, Presented: true, Now: ts,
+		}); !res.Accepted {
+			t.Fatalf("paused heartbeat seq=%d rejected: %+v", seq, res)
+		}
+	}
+	if got := svc.pendingProgressCount(); got != 0 {
+		t.Fatalf("unchanged paused heartbeats re-enqueued %d deltas, want 0", got)
+	}
+	// Verify UpdatedAt advanced on the active stream.
+	if st, ok := svc.GetPlaybackInstance(a1.PlaybackID, now.Add(95*time.Second)); !ok || st.UpdatedAt != now.Add(90*time.Second).Unix() {
+		t.Fatalf("paused active lease not refreshed: st=%+v ok=%v", st, ok)
+	}
+
+	// Seeking while paused MUST enqueue the new position.
+	if res := svc.ReportPlaybackProgress(ctx, PlaybackProgressReport{
+		PlaybackID: a1.PlaybackID, AuthSessionID: 10, UserID: 7, ItemID: 101,
+		PositionMS: 45_000, Paused: true, State: PlaybackStatePaused, EventSeq: 7, Presented: true, Now: now.Add(95 * time.Second),
+	}); !res.Accepted {
+		t.Fatalf("paused seek rejected: %+v", res)
+	}
+	if got := svc.pendingProgressCount(); got != 1 {
+		t.Fatalf("paused seek pendingProgressCount = %d, want 1", got)
+	}
+
+	// CountActiveStreamsByTier counts non-expired streams accurately without slice copy.
+	total, byTier := svc.CountActiveStreamsByTier(now.Add(10 * time.Second))
+	if total != 3 || byTier["direct_play"] != 1 || byTier["transcode"] != 1 || byTier["unknown"] != 1 {
+		t.Fatalf("CountActiveStreamsByTier = (%d, %v), want (3, direct_play:1 transcode:1 unknown:1)", total, byTier)
+	}
+
+	// ClearActiveStreamsForUserSession removes only (user=7, authSession=10), leaving (7, 20) and (8, 30).
+	if removed := svc.ClearActiveStreamsForUserSession(ctx, 7, 10); removed != 1 {
+		t.Fatalf("ClearActiveStreamsForUserSession = %d, want 1", removed)
+	}
+	if _, live := svc.GetPlaybackInstance(a1.PlaybackID, now.Add(95*time.Second)); live {
+		t.Fatal("a1 should have been cleared")
+	}
+	if _, live := svc.GetPlaybackInstance(a2.PlaybackID, now.Add(10*time.Second)); !live {
+		t.Fatal("sibling session a2 should remain active")
+	}
+}
+
+func TestV13OverlayApplyStateMonotonicity(t *testing.T) {
+	now := time.Unix(1000, 0).UTC()
+	svc := NewService(nil, Config{NodeID: "n1", Now: func() time.Time { return now }})
+	svc.ApplyOverlayProgress(7, 42, 55_000, 2000)
+	// Stale full-state write with older LastPlayedUnix must not regress PositionMS/LastPlayedUnix.
+	svc.ApplyOverlayState(7, 42, OverlayState{Watched: false, Favorite: true, PositionMS: 10_000, LastPlayedUnix: 1000})
+	ov, ok := svc.LookupOverlay(7, 42)
+	if !ok || !ov.State.Favorite || ov.State.PositionMS != 55_000 || ov.State.LastPlayedUnix != 2000 {
+		t.Fatalf("stale ApplyOverlayState regressed overlay: %+v ok=%v", ov, ok)
+	}
+}

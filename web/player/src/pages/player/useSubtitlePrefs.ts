@@ -16,10 +16,19 @@ export function useSubtitlePrefs({ prefs, onUpdatePrefs }: UseSubtitlePrefsOptio
 
   const prefsDebounceTimerRef = useRef<number | null>(null);
   const pendingPrefsPatchRef = useRef<Partial<UserPlaybackPrefs>>({});
+  const saveSeqRef = useRef(0);
+  const settledSeqRef = useRef(0);
   const onUpdatePrefsRef = useRef(onUpdatePrefs);
   onUpdatePrefsRef.current = onUpdatePrefs;
 
   useEffect(() => {
+    const hasPendingEdits =
+      prefsDebounceTimerRef.current !== null ||
+      Object.keys(pendingPrefsPatchRef.current).length > 0 ||
+      settledSeqRef.current < saveSeqRef.current;
+    if (hasPendingEdits) {
+      return;
+    }
     setSubStyle(prefs.subtitle_style);
     setSubFontScale(prefs.subtitle_font_scale);
     setSubBgOpacity(prefs.subtitle_bg_opacity);
@@ -42,7 +51,14 @@ export function useSubtitlePrefs({ prefs, onUpdatePrefs }: UseSubtitlePrefsOptio
     if (Object.keys(patch).length === 0) return;
     pendingPrefsPatchRef.current = {};
     if (onUpdatePrefsRef.current) {
-      void onUpdatePrefsRef.current(patch)?.catch?.(() => undefined);
+      const seq = ++saveSeqRef.current;
+      void Promise.resolve(onUpdatePrefsRef.current(patch))
+        .catch(() => undefined)
+        .finally(() => {
+          if (seq > settledSeqRef.current) {
+            settledSeqRef.current = seq;
+          }
+        });
     }
   }, []);
 

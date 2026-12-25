@@ -74,6 +74,7 @@ func ProbeHardwareWithHelperLogged(ctx context.Context, helperBin, backend, devi
 	}
 
 	cmd := exec.CommandContext(runCtx, resolved, args...)
+	cmd.Env = SanitizedHelperEnv(nil)
 	var stdout bytes.Buffer
 	stderr := &syncLimitedBuffer{limit: maxProbeStderrBytes}
 	cmd.Stdout = &stdout

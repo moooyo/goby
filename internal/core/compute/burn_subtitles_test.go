@@ -418,3 +418,128 @@ func TestBurnSubtitleCacheWarmSharedFontsHitSkipsStaging(t *testing.T) {
 		t.Fatalf("warm hit invoked MaterializeMatchedFonts again (calls=%d, want 1)", shared.calls)
 	}
 }
+
+func TestBurnSubtitleCachePinsExistingFontsDirDuringMissingFontStaging(t *testing.T) {
+	ctx := context.Background()
+	store := blob.NewMemoryStore()
+
+	putBlob := func(raw []byte) string {
+		t.Helper()
+		key, _, err := store.Put(ctx, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("blob.Put: %v", err)
+		}
+		return key
+	}
+
+	subKey := putBlob([]byte("[Script Info]\nTitle: StagePinTest\n"))
+	sidecar, _ := json.Marshal(subtitle.ASSFontAnalysis{ReferencedFonts: []string{"SharedFont"}})
+	if err := blob.PutSidecar(ctx, store, subKey, blob.SidecarASSFonts, sidecar); err != nil {
+		t.Fatalf("PutSidecar: %v", err)
+	}
+	font1Key := putBlob(bytes.Repeat([]byte("1"), 3000))
+	font2Key := putBlob(bytes.Repeat([]byte("2"), 4500))
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advanceNow := func() {
+		nowMu.Lock()
+		now = now.Add(time.Second)
+		nowMu.Unlock()
+	}
+
+	cacheDir := t.TempDir()
+	// Step 1: Materialize Font1.ttf for asset 1 WITHOUT shared fonts so fonts-a1-r1 exists.
+	initCache := NewBurnSubtitleCache(BurnSubtitleCacheConfig{
+		DerivedBlobs: store,
+		Dir:          cacheDir,
+		MaxBytes:     5000,
+		MaxFiles:     10,
+		Now:          nowFn,
+	})
+	subPath, err := initCache.MaterializeSubtitle(ctx, []BurnSubtitleInput{{Index: 1, Codec: "ass", BlobKey: subKey}}, 1)
+	if err != nil {
+		t.Fatalf("MaterializeSubtitle: %v", err)
+	}
+	advanceNow()
+	dir1, err := initCache.MaterializeFonts(ctx, 1, 1, []BurnAttachmentInput{{
+		Filename: "Font1.ttf", MimeType: "font/ttf", BlobKey: font1Key,
+	}}, subPath)
+	if err != nil || dir1 == "" {
+		t.Fatalf("initial MaterializeFonts(asset 1): dir=%q err=%v", dir1, err)
+	}
+
+	// Step 2: Now call MaterializeFonts for asset 1 with a blocking SharedFonts
+	// materializer so existingCount == 1 (Font1.ttf present) while SharedFont.ttf is staged outside lock.
+	blocker := &blockingFontMaterializer{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		payload: bytes.Repeat([]byte("S"), 1024),
+	}
+	cache := NewBurnSubtitleCache(BurnSubtitleCacheConfig{
+		DerivedBlobs: store,
+		SharedFonts:  blocker,
+		Dir:          cacheDir,
+		MaxBytes:     5000, // tighter than dir1 + dir2 combined -> forces eviction!
+		MaxFiles:     10,
+		Now:          nowFn,
+	})
+
+	stageDone := make(chan struct {
+		dir string
+		err error
+	}, 1)
+	go func() {
+		d, merr := cache.MaterializeFonts(ctx, 1, 1, []BurnAttachmentInput{{
+			Filename: "Font1.ttf", MimeType: "font/ttf", BlobKey: font1Key,
+		}}, subPath)
+		stageDone <- struct {
+			dir string
+			err error
+		}{d, merr}
+	}()
+
+	// Wait until asset 1 has unlocked globalBurnSubMu and is staging SharedFont.ttf.
+	<-blocker.started
+
+	// Trigger concurrent eviction from asset 2 exceeding MaxBytes=5000 on the same cacheDir.
+	advanceNow()
+	if _, err := initCache.MaterializeFonts(ctx, 2, 1, []BurnAttachmentInput{{
+		Filename: "Font2.ttf", MimeType: "font/ttf", BlobKey: font2Key,
+	}}, subPath); err != nil {
+		close(blocker.release)
+		t.Fatalf("concurrent MaterializeFonts(asset 2): %v", err)
+	}
+
+	// Asset 1's existing Font1.ttf MUST NOT have been evicted while staging!
+	if _, err := os.Stat(filepath.Join(dir1, "Font1.ttf")); err != nil {
+		close(blocker.release)
+		t.Fatalf("existing Font1.ttf in %s was evicted during concurrent staging: %v", dir1, err)
+	}
+
+	// Unblock staging and verify both Font1.ttf and SharedFont.ttf are present and pin count returns to 0.
+	advanceNow()
+	close(blocker.release)
+	res := <-stageDone
+	if res.err != nil || res.dir != dir1 {
+		t.Fatalf("MaterializeFonts(asset 1 with shared): dir=%q err=%v", res.dir, res.err)
+	}
+	if _, err := os.Stat(filepath.Join(dir1, "Font1.ttf")); err != nil {
+		t.Fatalf("Font1.ttf missing after commit: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir1, "SharedFont.ttf")); err != nil {
+		t.Fatalf("SharedFont.ttf missing after commit: %v", err)
+	}
+
+	globalBurnSubMu.Lock()
+	remainingPins := globalBurnSubPins[filepath.Clean(dir1)]
+	globalBurnSubMu.Unlock()
+	if remainingPins != 0 {
+		t.Fatalf("temporary staging pin leaked on %s: pins=%d, want 0", dir1, remainingPins)
+	}
+}

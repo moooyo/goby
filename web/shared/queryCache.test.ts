@@ -4,6 +4,7 @@ import {
   QueryCache,
   bindRealtimeInvalidation,
   resolveQueryEffectAction,
+  runGuardedQueryFetch,
   serializeQueryKey,
   syncPreviousQueryData,
   type PreviousQueryDataTracker,
@@ -656,3 +657,162 @@ test('QueryCache.clearGeneration wipes keepPreviousData tracker on clear() so lo
     items: ['Public B'],
   });
 });
+
+test('runGuardedQueryFetch suppresses stale onSuccess/onError across clear(), setQueryData(), invalidate(), key switch, force refetch, and unmount', async () => {
+  const cache = new QueryCache({ defaultStaleTimeMs: 30_000 });
+  let mounted = true;
+  let enabled = true;
+  let activeKey: string | null = 'item:1';
+  let fetchSeq = 0;
+  const successes: string[] = [];
+  const errors: string[] = [];
+
+  const makeHooks = () => ({
+    isMounted: () => mounted,
+    isEnabled: () => enabled,
+    getActiveKey: () => activeKey,
+    nextFetchSeq: () => ++fetchSeq,
+    getFetchSeq: () => fetchSeq,
+    getOnSuccess: () => (data: string) => successes.push(data),
+    getOnError: () => (err: Error) => errors.push(err.message),
+  });
+
+  // 1. clear() while in-flight suppresses late onSuccess and late onError.
+  const dClear = deferred<string>();
+  const pClear = runGuardedQueryFetch(cache, 'item:1', () => dClear.promise, {}, makeHooks());
+  cache.clear();
+  dClear.resolve('stale-after-clear');
+  assert.equal(await pClear, undefined);
+  assert.deepEqual(successes, []);
+
+  const dClearErr = deferred<string>();
+  const pClearErr = runGuardedQueryFetch(cache, 'item:1', () => dClearErr.promise, {}, makeHooks());
+  cache.clear();
+  dClearErr.reject(new Error('stale-err-after-clear'));
+  assert.equal(await pClearErr, undefined);
+  assert.deepEqual(errors, []);
+
+  // 2. setQueryData() while in-flight suppresses stale onSuccess, and cache.fetch avoids returning stale bytes.
+  const dMut = deferred<string>();
+  const rawMutPromise = cache.fetch('item:1', () => dMut.promise);
+  const pMut = runGuardedQueryFetch(cache, 'item:1', () => dMut.promise, {}, makeHooks());
+  cache.setQueryData('item:1', 'optimistic-new');
+  dMut.resolve('stale-old');
+  assert.equal(await rawMutPromise, 'optimistic-new');
+  assert.equal(await pMut, undefined);
+  assert.deepEqual(successes, []);
+
+  // 3. invalidate() while in-flight suppresses stale onSuccess & onError.
+  const dInv = deferred<string>();
+  const pInv = runGuardedQueryFetch(cache, 'item:1', () => dInv.promise, { force: true }, makeHooks());
+  cache.invalidate('item:1');
+  dInv.resolve('stale-after-invalidate');
+  assert.equal(await pInv, undefined);
+  assert.deepEqual(successes, []);
+
+  // 4. Key switch while in-flight suppresses stale callback for previous key.
+  const dSwitch = deferred<string>();
+  const pSwitch = runGuardedQueryFetch(cache, 'item:1', () => dSwitch.promise, { force: true }, makeHooks());
+  activeKey = 'item:2';
+  dSwitch.resolve('stale-key-1');
+  assert.equal(await pSwitch, undefined);
+  assert.deepEqual(successes, []);
+
+  // 5. Force refetch supersedes earlier fetch; only the newest fires onSuccess.
+  const dOld = deferred<string>();
+  const dNew = deferred<string>();
+  const pOld = runGuardedQueryFetch(cache, 'item:2', () => dOld.promise, { force: true }, makeHooks());
+  const pNew = runGuardedQueryFetch(cache, 'item:2', () => dNew.promise, { force: true }, makeHooks());
+  dNew.resolve('newest-2');
+  assert.equal(await pNew, 'newest-2');
+  dOld.resolve('older-2');
+  assert.equal(await pOld, undefined);
+  assert.deepEqual(successes, ['newest-2']);
+
+  // 6. Unmount while in-flight suppresses callbacks.
+  const dUnmount = deferred<string>();
+  const pUnmount = runGuardedQueryFetch(cache, 'item:2', () => dUnmount.promise, { force: true }, makeHooks());
+  mounted = false;
+  dUnmount.reject(new Error('late-unmount-err'));
+  assert.equal(await pUnmount, undefined);
+  assert.deepEqual(errors, []);
+  enabled = false;
+  assert.equal(enabled, false);
+});
+
+test('SharedRealtimeClient probes /api/v1/auth/me after consecutive EventSource errors and halts on HTTP 401', async (t) => {
+  FakeEventSource.instances = [];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const probeCalls: Array<{ url: string; credentials?: RequestCredentials }> = [];
+  const revoked: string[] = [];
+  let probeStatus = 401;
+
+  const rt = new SharedRealtimeClient<RealtimeEventEnvelope>({
+    getUrl: () => '/api/v1/events',
+    onSessionRevoked: (reason) => revoked.push(reason),
+    EventSourceImpl: FakeEventSource,
+    fetchImpl: async (url, init) => {
+      probeCalls.push({ url, credentials: init?.credentials });
+      return { status: probeStatus };
+    },
+    baseReconnectMs: 500,
+    random: () => 0,
+  });
+
+  rt.start();
+  assert.equal(FakeEventSource.instances.length, 1);
+
+  // 1st error: schedules normal reconnect without probing yet.
+  FakeEventSource.instances[0]!.onerror?.({});
+  assert.equal(probeCalls.length, 0);
+  t.mock.timers.tick(500);
+  assert.equal(FakeEventSource.instances.length, 2);
+
+  // 2nd consecutive error: triggers /api/v1/auth/me probe -> 401 -> stops reconnecting and invokes onSessionRevoked!
+  FakeEventSource.instances[1]!.onerror?.({});
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(probeCalls.length, 1);
+  assert.equal(probeCalls[0]!.url, '/api/v1/auth/me');
+  assert.equal(probeCalls[0]!.credentials, 'same-origin');
+  assert.deepEqual(revoked, ['unauthorized']);
+
+  // No further reconnects even after long timer advance.
+  t.mock.timers.tick(120_000);
+  assert.equal(FakeEventSource.instances.length, 2);
+  rt.stop();
+
+  // Verify non-401 probe (e.g. 200 or 503 transient outage) still schedules backoff reconnect cleanly.
+  FakeEventSource.instances = [];
+  probeCalls.length = 0;
+  revoked.length = 0;
+  probeStatus = 503;
+
+  const rtTransient = new SharedRealtimeClient<RealtimeEventEnvelope>({
+    getUrl: () => 'https://media.local/api/v1/events',
+    onSessionRevoked: (reason) => revoked.push(reason),
+    EventSourceImpl: FakeEventSource,
+    fetchImpl: async (url, init) => {
+      probeCalls.push({ url, credentials: init?.credentials });
+      return { status: probeStatus };
+    },
+    baseReconnectMs: 500,
+    random: () => 0,
+  });
+
+  rtTransient.start();
+  FakeEventSource.instances[0]!.onerror?.({});
+  t.mock.timers.tick(500);
+  FakeEventSource.instances[1]!.onerror?.({});
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(probeCalls.length, 1);
+  assert.equal(probeCalls[0]!.url, 'https://media.local/api/v1/auth/me');
+  assert.deepEqual(revoked, []);
+
+  t.mock.timers.tick(1000);
+  assert.equal(FakeEventSource.instances.length, 3, 'non-401 probe must continue reconnecting');
+  rtTransient.stop();
+});
+

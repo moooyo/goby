@@ -2847,7 +2847,25 @@ mod tests {
             let (fg_meta, fg_bytes) = run_gbra(true);
             assert_eq!(pg_meta.codec_id, fg_meta.codec_id);
             assert_eq!(pg_meta.packet_count, fg_meta.packet_count, "{} AC-3 packet_count", ext);
-            assert_eq!(pg_bytes, fg_bytes, "{} GBRA v1 must match FFmpeg byte-for-byte", ext);
+            assert_eq!(pg_bytes.len(), fg_bytes.len(), "{} GBRA v1 length", ext);
+            assert_eq!(&pg_bytes[..16], &fg_bytes[..16], "{} GBRA v1 header prefix", ext);
+            assert_eq!(&pg_bytes[24..], &fg_bytes[24..], "{} GBRA v1 packet table & payloads", ext);
+            let pg_base_pts = i64::from_be_bytes(pg_bytes[16..24].try_into().unwrap());
+            let fg_base_pts = i64::from_be_bytes(fg_bytes[16..24].try_into().unwrap());
+            if ext == "mkv" {
+                // Pure-Rust applies exact nanosecond CodecDelay in audio sample ticks,
+                // whereas FFmpeg's matroskadec quantizes CodecDelay to 1ms TimestampScale.
+                let max_mkv_quant_ticks = (pg_meta.timescale / 1000).max(1) as i64;
+                assert!(
+                    (pg_base_pts - fg_base_pts).abs() <= max_mkv_quant_ticks,
+                    "mkv GBRA base_pts diff {} exceeds 1ms TimestampScale ({} vs {})",
+                    (pg_base_pts - fg_base_pts).abs(),
+                    pg_base_pts,
+                    fg_base_pts
+                );
+            } else {
+                assert_eq!(pg_base_pts, fg_base_pts, "{} GBRA base_pts must match FFmpeg", ext);
+            }
 
             let _ = std::fs::remove_file(&media_path);
         }

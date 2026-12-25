@@ -419,8 +419,48 @@ func (s *Service) PlanSubtitleFontURLs(
 	var nonSFNT []fontSelection
 	satisfiedNames := make(map[string]struct{}, len(analysis.ReferencedFonts))
 
-	for _, att := range fontAtts {
-		entry, iErr := s.inspectFontAttachmentNames(ctx, att.BlobKey)
+	type inspectedFont struct {
+		entry sfntNameEntry
+		err   error
+	}
+	inspected := make([]inspectedFont, len(fontAtts))
+	var missIndices []int
+	for i, att := range fontAtts {
+		if cached, ok := s.fonts.getSFNT(att.BlobKey); ok {
+			inspected[i] = inspectedFont{entry: cached}
+			continue
+		}
+		missIndices = append(missIndices, i)
+	}
+	if len(missIndices) == 1 || s.derivedBlobs == nil || s.fonts.getNameScanner() == nil {
+		for _, idx := range missIndices {
+			entry, iErr := s.inspectFontAttachmentNames(ctx, fontAtts[idx].BlobKey)
+			inspected[idx] = inspectedFont{entry: entry, err: iErr}
+		}
+	} else if len(missIndices) > 1 {
+		const maxFontScanConcurrency = 4
+		workers := min(maxFontScanConcurrency, len(missIndices))
+		jobs := make(chan int, len(missIndices))
+		for _, idx := range missIndices {
+			jobs <- idx
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					entry, iErr := s.inspectFontAttachmentNames(ctx, fontAtts[idx].BlobKey)
+					inspected[idx] = inspectedFont{entry: entry, err: iErr}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	for i, att := range fontAtts {
+		entry, iErr := inspected[i].entry, inspected[i].err
 		if iErr != nil || !entry.valid {
 			// Non-SFNT (e.g. already WOFF/WOFF2) or unreadable: retain safely.
 			nonSFNT = append(nonSFNT, fontSelection{blobKey: att.BlobKey, faceIndex: 0})
@@ -583,6 +623,7 @@ func (s *Service) ServeSubtitleFont(
 			return rErr
 		}
 		etag := `"` + fontBlobKey + `"`
+		setBlobSecurityHeaders(w)
 		w.Header().Set("X-Goby-Font-Subset", "passthrough")
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", cacheControlImmutable)
@@ -641,6 +682,7 @@ func (s *Service) ServeSubtitleFont(
 
 	// Fast-path 304 when client already holds this exact subset ETag.
 	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		setBlobSecurityHeaders(w)
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", cacheControlImmutable)
 		w.Header().Set("X-Goby-Font-Subset", "hit")
@@ -797,6 +839,7 @@ func (s *Service) ServeSubtitleFont(
 }
 
 func writeSubsetFontHandleResponse(w http.ResponseWriter, r *http.Request, handle *segcache.SegmentHandle, contentType, etag, cacheStatus string) error {
+	setBlobSecurityHeaders(w)
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", cacheControlImmutable)
 	w.Header().Set("Content-Type", contentType)

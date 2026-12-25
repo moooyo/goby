@@ -2659,8 +2659,9 @@ func TestUnifiedBulkGraphAllMediaShapesAndColumns(t *testing.T) {
 		t.Fatalf("multi-part Matrix segment part indices = %v, want [1 2]", matrixParts)
 	}
 
-	// Verify streams (2 embedded + 1 external sidecar on Arrival) and chapters (2 deduped on Arrival + 2 on tvMulti = 4).
-	var totalStreams, totalChapters int
+	// Verify streams (2 embedded + 1 external sidecar on Arrival) and chapters
+	// (2 deduped on Arrival + 1 promoted Opening intro + 2 on tvMulti = 4 chapters + 1 intro).
+	var totalStreams, totalChapters, promotedIntros int
 	var arrivalExtStream pg.AssetStreamJSON
 	foundArrivalRevised := false
 	for i := range physAssets {
@@ -2685,10 +2686,17 @@ func TestUnifiedBulkGraphAllMediaShapesAndColumns(t *testing.T) {
 		if err != nil {
 			t.Fatalf("DecodeAssetMarkers(%s): %v", physAssets[i].RelPath, err)
 		}
-		totalChapters += len(decodedChaps)
+		for _, ch := range decodedChaps {
+			switch ch.Kind {
+			case "chapter":
+				totalChapters++
+			case "intro":
+				promotedIntros++
+			}
+		}
 		if physAssets[i].RelPath == movieFlat.RelPath {
 			for _, ch := range decodedChaps {
-				if ch.StartMS == 600_000 {
+				if ch.Kind == "chapter" && ch.StartMS == 600_000 {
 					if ch.EndMS != 1_250_000 || ch.Title != "First Contact (Revised)" {
 						t.Fatalf("duplicate chapter start_ms not overwritten: end=%d title=%q", ch.EndMS, ch.Title)
 					}
@@ -2714,8 +2722,8 @@ func TestUnifiedBulkGraphAllMediaShapesAndColumns(t *testing.T) {
 		t.Fatalf("unexpected probedRows external stream: %+v", probedRows)
 	}
 
-	if totalChapters != 4 {
-		t.Fatalf("total decoded chapters = %d, want 4", totalChapters)
+	if totalChapters != 4 || promotedIntros != 1 {
+		t.Fatalf("decoded markers: chapters=%d promotedIntros=%d, want (4, 1)", totalChapters, promotedIntros)
 	}
 	if !foundArrivalRevised {
 		t.Fatal("missing Arrival revised chapter at 600_000ms")
@@ -6278,12 +6286,25 @@ func TestSelectBindingLookupPathsAndSingleQueryReuse(t *testing.T) {
 			t.Fatalf("empty library lookup paths = %v, want 0", qEmpty)
 		}
 
-		// Non-empty library: EVERY single-version path must be checked in-transaction
-		// (only multi-episode spans are skipped).
+		// Non-empty library: EVERY path (including multi-episode spans) must be
+		// pre-locked FOR UPDATE in Stage 0 before Stage 1 touches catalog_items
+		// to prevent 40P01 lock-order deadlocks, while multi-episode assets still
+		// skip preserved-binding partitioning.
 		qNonEmpty := selectBindingLookupPaths([]ScannedAsset{newAsset, normalExisting, multiEpExisting, splitExisting}, false)
-		wantNonEmpty := []string{newAsset.RelPath, normalExisting.RelPath, splitExisting.RelPath}
+		wantNonEmpty := []string{newAsset.RelPath, normalExisting.RelPath, multiEpExisting.RelPath, splitExisting.RelPath}
 		if !slices.Equal(qNonEmpty, wantNonEmpty) {
 			t.Fatalf("non-empty lookup paths = %v, want %v", qNonEmpty, wantNonEmpty)
+		}
+		if shouldPreserveExistingAssetBinding(multiEpExisting, existingAssetBinding{
+			AssetID:          77,
+			RelPath:          multiEpExisting.RelPath,
+			VersionID:        88,
+			ItemID:           99,
+			ItemKind:         ItemKindEpisode,
+			ItemCanonicalKey: "split:show:s01e01",
+			ItemActive:       true,
+		}, false) {
+			t.Fatal("multi-episode asset must never be partitioned into preserved bindings")
 		}
 	})
 

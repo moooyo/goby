@@ -131,7 +131,7 @@ func TestPG17UnifiedBulkUpsertBatchAllShapes(t *testing.T) {
 	_ = direct.QueryRow(ctx, `SELECT COALESCE(SUM(jsonb_array_length(streams)), 0) FROM media_assets WHERE library_id = $1`, movieLibID).Scan(&movieStreams)
 	_ = direct.QueryRow(ctx, `SELECT COALESCE(SUM(jsonb_array_length(markers)), 0) FROM media_assets WHERE library_id = $1`, movieLibID).Scan(&movieMarkers)
 	_ = direct.QueryRow(ctx, `SELECT count(*) FROM catalog_item_external_ids e JOIN catalog_items ci ON ci.id = e.item_id WHERE ci.library_id = $1`, movieLibID).Scan(&movieExtIDs)
-	if movieItems != 2 || movieVersions != 3 || movieAssets != 4 || movieSegs != 4 || movieStreams != 2 || movieMarkers != 1 || movieExtIDs != 1 {
+	if movieItems != 2 || movieVersions != 3 || movieAssets != 4 || movieSegs != 4 || movieStreams != 2 || movieMarkers != 2 || movieExtIDs != 1 {
 		t.Fatalf("unexpected movie counts: items=%d versions=%d assets=%d segs=%d streams=%d markers=%d ext=%d",
 			movieItems, movieVersions, movieAssets, movieSegs, movieStreams, movieMarkers, movieExtIDs)
 	}

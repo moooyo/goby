@@ -165,9 +165,16 @@ func (h *Handle) Ready() helperwire.ReadyPayload {
 }
 
 // ActiveJobID returns the control-wire sequence ID of the currently executing
-// stateful job on this Handle, or 0 if no job is active.
+// stateful job on this Handle, or 0 if no job is active or the Handle has been
+// released or retired.
 func (h *Handle) ActiveJobID() uint64 {
 	if h == nil || h.helper == nil {
+		return 0
+	}
+	h.mu.Lock()
+	dead := h.released || h.retired
+	h.mu.Unlock()
+	if dead {
 		return 0
 	}
 	return h.helper.activeJobSeq.Load()
@@ -176,7 +183,8 @@ func (h *Handle) ActiveJobID() uint64 {
 // SendSeek sends an in-band OpSeek control message (with an optional shared
 // Arena FD passed via SCM_RIGHTS) over the control socket without canceling
 // the live job. Passing jobID == 0 targets the currently active job on this
-// Handle and returns ErrHelperUnavailable if no job is active.
+// Handle; passing a non-zero jobID requires it to match the currently active
+// job so late seeks from a completed job never disrupt a newly started OpRun.
 func (h *Handle) SendSeek(jobID uint64, spec helperwire.SeekSpec, arenaFD *os.File) error {
 	if h == nil || h.pool == nil || h.helper == nil {
 		return fmt.Errorf("%w: nil helper handle", ErrHelperUnavailable)
@@ -187,11 +195,14 @@ func (h *Handle) SendSeek(jobID uint64, spec helperwire.SeekSpec, arenaFD *os.Fi
 	if dead || h.pool.isClosed() {
 		return fmt.Errorf("%w: helper handle already released or retired", ErrHelperUnavailable)
 	}
+	active := h.helper.activeJobSeq.Load()
+	if active == 0 {
+		return fmt.Errorf("%w: no active job on helper handle", ErrHelperUnavailable)
+	}
 	if jobID == 0 {
-		jobID = h.helper.activeJobSeq.Load()
-		if jobID == 0 {
-			return fmt.Errorf("%w: no active job on helper handle", ErrHelperUnavailable)
-		}
+		jobID = active
+	} else if jobID != active {
+		return fmt.Errorf("%w: seek job %d does not match active job %d", ErrHelperUnavailable, jobID, active)
 	}
 	return h.helper.sendSeek(jobID, spec, arenaFD)
 }
@@ -344,11 +355,8 @@ func (h *warmHelper) slotLimit() int {
 }
 
 func (h *warmHelper) canAcceptLocked(stateful bool) bool {
-	if h.retired {
+	if h.retired || h.inFlight >= h.slotLimit() {
 		return false
-	}
-	if h.slotLimit() <= 1 {
-		return h.inFlight == 0
 	}
 	if stateful {
 		return !h.statefulBusy
@@ -357,11 +365,8 @@ func (h *warmHelper) canAcceptLocked(stateful bool) bool {
 }
 
 func (h *warmHelper) hasAnyCapacityLocked() bool {
-	if h.retired {
+	if h.retired || h.inFlight >= h.slotLimit() {
 		return false
-	}
-	if h.slotLimit() <= 1 {
-		return h.inFlight == 0
 	}
 	return !h.statefulBusy || h.statelessInFlight < h.slotLimit()
 }
@@ -657,7 +662,7 @@ func (p *Pool) popIdleLocked(lease slotLease, streamKey string) (*warmHelper, bo
 		for i, h := range p.idleList {
 			h.stateMu.Lock()
 			ok := h.canAcceptLocked(false)
-			load := h.statelessInFlight
+			load := h.inFlight
 			h.stateMu.Unlock()
 			if !ok {
 				continue

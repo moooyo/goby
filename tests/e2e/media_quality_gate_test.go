@@ -143,6 +143,8 @@ func (e mqEnv) synthesizeSDRFixtureMP4(t *testing.T, ctx context.Context, outPat
 		"-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=640x360:rate=24:duration=%d", durationSec),
 		"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=440:sample_rate=48000:duration=%d", durationSec),
 		"-map", "0:v:0", "-map", "1:a:0",
+		"-vf", "scale=out_color_matrix=bt709:out_range=tv",
+		"-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
 	}
 
 	switch vEnc {
@@ -411,22 +413,42 @@ type mqGatedLocalRunner struct {
 
 func newMQHelperRunner(t *testing.T, ctx context.Context) *compute.HelperPoolRunner {
 	t.Helper()
-	helperBin := compute.ResolveLocalHelperBin(strings.TrimSpace(os.Getenv("GOBY_MEDIA_WORKER_BIN")))
-	if helperBin == "" {
-		t.Skip("goby-media-worker not found on PATH; skipping Rust transcode quality gate")
+	videoBin, cpuBin := compute.ResolveWorkerBins(strings.TrimSpace(os.Getenv("GOBY_MEDIA_WORKER_BIN")))
+	if videoBin == "" {
+		t.Skip("goby-video-worker not found on PATH; skipping Rust transcode quality gate")
 	}
 	pool := gpupool.New(gpupool.Config{
-		HelperBin:  helperBin,
+		HelperBin:  videoBin,
 		HelperArgs: []string{"--profile", "gpu"},
 		PoolSize:   2,
 		CacheDir:   t.TempDir(),
 		Hardware:   hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
 	})
 	if err := pool.Start(ctx); err != nil {
-		t.Fatalf("start goby-media-worker pool: %v", err)
+		t.Fatalf("start goby-video-worker pool: %v", err)
 	}
 	t.Cleanup(func() { _ = pool.Close(context.Background()) })
-	return &compute.HelperPoolRunner{Pool: pool, Hardware: hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware}}
+
+	var audioPool *gpupool.Pool
+	if cpuBin != "" {
+		audioPool = gpupool.New(gpupool.Config{
+			HelperBin:                  cpuBin,
+			HelperArgs:                 []string{"--profile", "cpu"},
+			PoolSize:                   1,
+			MaxConcurrentJobsPerHelper: 4,
+			CacheDir:                   t.TempDir(),
+			Hardware:                   hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+		})
+		if err := audioPool.Start(ctx); err != nil {
+			t.Fatalf("start goby-cpu-worker pool: %v", err)
+		}
+		t.Cleanup(func() { _ = audioPool.Close(context.Background()) })
+	}
+	return &compute.HelperPoolRunner{
+		Pool:      pool,
+		AudioPool: audioPool,
+		Hardware:  hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	}
 }
 
 func (g *mqGatedLocalRunner) RunStreamFrames(ctx context.Context, req compute.SegmentRequest, emitFrame func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
@@ -835,9 +857,63 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 			return initBytes, segBytes
 		}
 
-		// Fetch seg/1 (t=4000ms) FIRST, then seg/0 (t=0ms).
+		fetchSingleTier3AudioSeg := func(targetSeg int) (initBytes, segBytes []byte) {
+			t.Helper()
+			runCtx, runCancel := context.WithCancel(ctx)
+			defer runCancel()
+
+			errStop := errors.New("mq-target-audio-segment-complete")
+			rerr := runMQProgressive(runCtx, runner, compute.SegmentRequest{
+				SessionID:      2102 + int64(targetSeg),
+				AssetID:        9003,
+				MediaRevision:  1,
+				ProfileHash:    "mq-tier3-random-seek-audio",
+				Track:          "audio-1",
+				SegmentIndex:   targetSeg,
+				GridDurationMS: 4000,
+				Mode:           compute.ModeAudioCMAF,
+				AudioSpec: &hwspec.AudioTranscodeSpec{
+					Input:             sdrFixturePath,
+					AudioStreamIndex:  1,
+					StartMS:           int64(targetSeg) * 4000,
+					DurationMS:        4000,
+					AudioCodec:        runnerACodec,
+					Channels:          2,
+					SampleRate:        48000,
+					SegmentDurationMS: 4000,
+					Threads:           2,
+				},
+			}, func(segIndex int, chunk []byte, isFinal bool) error {
+				if segIndex == -1 {
+					initBytes = append(initBytes[:0], chunk...)
+					return nil
+				}
+				if segIndex == targetSeg {
+					if len(chunk) > 0 {
+						segBytes = append(segBytes, chunk...)
+					}
+					if isFinal {
+						return errStop
+					}
+				} else if segIndex > targetSeg {
+					return errStop
+				}
+				return nil
+			})
+			if rerr != nil && !errors.Is(rerr, errStop) {
+				t.Fatalf("Tier 3 audio random seek seg/%d failed: %v", targetSeg, rerr)
+			}
+			if len(initBytes) == 0 || len(segBytes) == 0 {
+				t.Fatalf("Tier 3 audio seg/%d produced empty bytes: init=%d seg=%d", targetSeg, len(initBytes), len(segBytes))
+			}
+			return initBytes, segBytes
+		}
+
+		// Fetch seg/1 (t=4000ms) FIRST, then seg/0 (t=0ms) across split video + audio tracks.
 		t3Init1, t3Seg1 := fetchSingleTier3Seg(1)
 		t3Init0, t3Seg0 := fetchSingleTier3Seg(0)
+		t3AudInit1, t3AudSeg1 := fetchSingleTier3AudioSeg(1)
+		t3AudInit0, t3AudSeg0 := fetchSingleTier3AudioSeg(0)
 
 		t3Seg1Path := filepath.Join(workDir, "tier3_seg1_only.mp4")
 		if err := os.WriteFile(t3Seg1Path, append(append([]byte(nil), t3Init1...), t3Seg1...), 0o600); err != nil {
@@ -847,10 +923,19 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		if err := os.WriteFile(t3Seg0Path, append(append([]byte(nil), t3Init0...), t3Seg0...), 0o600); err != nil {
 			t.Fatalf("write tier3_seg0_only.mp4: %v", err)
 		}
+		t3AudSeg1Path := filepath.Join(workDir, "tier3_aud_seg1_only.mp4")
+		if err := os.WriteFile(t3AudSeg1Path, append(append([]byte(nil), t3AudInit1...), t3AudSeg1...), 0o600); err != nil {
+			t.Fatalf("write tier3_aud_seg1_only.mp4: %v", err)
+		}
+		t3AudSeg0Path := filepath.Join(workDir, "tier3_aud_seg0_only.mp4")
+		if err := os.WriteFile(t3AudSeg0Path, append(append([]byte(nil), t3AudInit0...), t3AudSeg0...), 0o600); err != nil {
+			t.Fatalf("write tier3_aud_seg0_only.mp4: %v", err)
+		}
 
 		seg1Probe := env.ffprobeJSON(t, ctx, "", t3Seg1Path, "-show_packets")
+		seg1AudProbe := env.ffprobeJSON(t, ctx, "", t3AudSeg1Path, "-show_packets")
 		seg1Start, _ := assertMonotonicDTS(t, "Tier3-RandomSeek-Seg1-Video", seg1Probe.Packets, "video")
-		seg1AudStart, _ := assertMonotonicDTS(t, "Tier3-RandomSeek-Seg1-Audio", seg1Probe.Packets, "audio")
+		seg1AudStart, _ := assertMonotonicDTS(t, "Tier3-RandomSeek-Seg1-Audio", seg1AudProbe.Packets, "audio")
 		if seg1Start < 3.70 || seg1Start > 4.30 {
 			t.Fatalf("Tier 3 seg/1 canonical start time = %.4fs, want ~4.0s (not 0.0s)", seg1Start)
 		}
@@ -860,8 +945,9 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		}
 
 		seg0Probe := env.ffprobeJSON(t, ctx, "", t3Seg0Path, "-show_packets")
+		seg0AudProbe := env.ffprobeJSON(t, ctx, "", t3AudSeg0Path, "-show_packets")
 		seg0Start, _ := assertMonotonicDTS(t, "Tier3-RandomSeek-Seg0-Video", seg0Probe.Packets, "video")
-		seg0AudStart, _ := assertMonotonicDTS(t, "Tier3-RandomSeek-Seg0-Audio", seg0Probe.Packets, "audio")
+		seg0AudStart, _ := assertMonotonicDTS(t, "Tier3-RandomSeek-Seg0-Audio", seg0AudProbe.Packets, "audio")
 		if seg0Start < -0.10 || seg0Start > 0.30 {
 			t.Fatalf("Tier 3 seg/0 canonical start time = %.4fs, want ~0.0s", seg0Start)
 		}

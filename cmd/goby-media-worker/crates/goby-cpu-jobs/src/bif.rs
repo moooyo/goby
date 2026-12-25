@@ -281,12 +281,25 @@ pub(crate) fn clone_reopenable_input(
     }
 }
 
-/// Contiguous staging buffer of JPEG thumbnail payloads and per-frame byte lengths,
-/// avoiding per-frame `Vec<u8>` heap allocations during BIF extraction.
+/// Quantizes a decoded frame timestamp (`ts_ms`) to its nearest Roku BIF v0
+/// index slot matching Go's `TimestampMS = uint64(ts) * uint64(intervalMS)`.
+#[inline]
+pub(crate) fn quantize_bif_slot(ts_ms: i64, interval_ms: i64) -> u32 {
+    let iv = interval_ms.max(1);
+    let clamped = ts_ms.max(0);
+    let slot = clamped.saturating_add(iv / 2) / iv;
+    slot.min((BIF_SENTINEL_TIMESTAMP - 1) as i64) as u32
+}
+
+/// Contiguous staging buffer of JPEG thumbnail payloads, per-frame byte lengths,
+/// and quantized BIF v0 timestamp slots (`ts * interval_ms`), avoiding per-frame
+/// `Vec<u8>` heap allocations and preventing timestamp drift when GOPs exceed
+/// `interval_ms` or individual seeks fail.
 #[derive(Default)]
 pub(crate) struct BifFrameBuffer {
     data: Vec<u8>,
     lengths: Vec<u32>,
+    timestamps: Vec<u32>,
 }
 
 impl BifFrameBuffer {
@@ -294,6 +307,7 @@ impl BifFrameBuffer {
         Self {
             data: Vec::with_capacity(bytes_cap),
             lengths: Vec::with_capacity(frame_cap),
+            timestamps: Vec::with_capacity(frame_cap),
         }
     }
 
@@ -314,58 +328,90 @@ impl BifFrameBuffer {
         &self.lengths
     }
 
-    #[cfg(test)]
-    pub(crate) fn push_frame(&mut self, bytes: &[u8]) {
-        self.data.extend_from_slice(bytes);
-        self.lengths.push(bytes.len() as u32);
+    pub(crate) fn timestamps(&self) -> &[u32] {
+        &self.timestamps
     }
 
-    /// Appends frames from `other` in order while honoring `max_frames` and
-    /// `max_bytes`. Returns `true` if `max_bytes` was hit.
+    pub(crate) fn last_timestamp(&self) -> Option<u32> {
+        self.timestamps.last().copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_frame(&mut self, timestamp: u32, bytes: &[u8]) {
+        let slot = timestamp.min(BIF_SENTINEL_TIMESTAMP - 1);
+        if self.timestamps.last().is_some_and(|&prev| slot <= prev) {
+            return;
+        }
+        self.data.extend_from_slice(bytes);
+        self.lengths.push(bytes.len() as u32);
+        self.timestamps.push(slot);
+    }
+
+    /// Appends frames from `other` in order while enforcing strictly increasing
+    /// unique timestamp slots (deduplicating backward-seeked keyframes across
+    /// parallel partition boundaries) and honoring `max_frames` and `max_bytes`.
+    /// Returns `true` if `max_bytes` was hit.
     pub(crate) fn append_capped(
         &mut self,
         other: &BifFrameBuffer,
         max_frames: usize,
         max_bytes: usize,
     ) -> bool {
-        let mut copy_bytes = 0usize;
-        let mut copy_frames = 0usize;
         let mut byte_capped = false;
-        let avail_frames = max_frames.saturating_sub(self.lengths.len());
-        let avail_bytes = max_bytes.saturating_sub(self.data.len());
+        let mut src_off = 0usize;
 
-        for &len_u32 in other.lengths.iter().take(avail_frames) {
+        for (&ts, &len_u32) in other.timestamps.iter().zip(other.lengths.iter()) {
             let len = len_u32 as usize;
-            if copy_bytes.saturating_add(len) > avail_bytes {
+            let src_end = src_off + len;
+            if self.lengths.len() >= max_frames {
+                break;
+            }
+            let slot = ts.min(BIF_SENTINEL_TIMESTAMP - 1);
+            if self.timestamps.last().is_some_and(|&prev| slot <= prev) {
+                src_off = src_end;
+                continue;
+            }
+            if self.data.len().saturating_add(len) > max_bytes {
                 byte_capped = true;
                 break;
             }
-            copy_bytes += len;
-            copy_frames += 1;
-        }
-
-        if copy_frames > 0 {
-            self.data.extend_from_slice(&other.data[..copy_bytes]);
-            self.lengths.extend_from_slice(&other.lengths[..copy_frames]);
+            self.data.extend_from_slice(&other.data[src_off..src_end]);
+            self.lengths.push(len_u32);
+            self.timestamps.push(slot);
+            src_off = src_end;
         }
         byte_capped
     }
 }
 
-/// Encodes contiguous JPEG thumbnail payloads (`data`, `lengths`) into a single
-/// flat pre-sized Roku BIF v0 staging buffer and writes it in one `write_all`.
+/// Encodes contiguous JPEG thumbnail payloads (`data`, `lengths`, `timestamps`)
+/// into a single flat pre-sized Roku BIF v0 staging buffer and writes it in one
+/// `write_all`.
 pub(crate) fn encode_bif_v0_flat<W: Write>(
     w: &mut W,
     interval_ms: u32,
     data: &[u8],
     lengths: &[u32],
+    timestamps: &[u32],
 ) -> io::Result<()> {
+    if timestamps.len() != lengths.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bif timestamp/length count mismatch",
+        ));
+    }
     let eff_interval = if interval_ms == 0 { 1000 } else { interval_ms };
     let index_bytes = (lengths.len() as u64 + 1) * (BIF_INDEX_ENTRY_SIZE as u64);
     let mut cur_offset = (BIF_HEADER_SIZE as u64) + index_bytes;
     let mut sum_payload: u64 = 0;
 
-    for &len in lengths {
+    for (&ts, &len) in timestamps.iter().zip(lengths.iter()) {
+        if ts == BIF_SENTINEL_TIMESTAMP {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bif frame timestamp collides with sentinel",
+            ));
+        }
         if cur_offset > (u32::MAX as u64) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -405,8 +451,8 @@ pub(crate) fn encode_bif_v0_flat<W: Write>(
     out.extend_from_slice(&hdr);
 
     let mut off = ((BIF_HEADER_SIZE as u64) + index_bytes) as u32;
-    for (i, &len) in lengths.iter().enumerate() {
-        out.extend_from_slice(&(i as u32).to_le_bytes());
+    for (&ts, &len) in timestamps.iter().zip(lengths.iter()) {
+        out.extend_from_slice(&ts.to_le_bytes());
         out.extend_from_slice(&off.to_le_bytes());
         off += len;
     }
@@ -671,18 +717,20 @@ impl ThumbnailPipeline {
 pub(crate) struct BifCollector {
     width: i32,
     max_frames: usize,
+    interval_ms: i64,
     pipeline: Option<ThumbnailPipeline>,
     buf: BifFrameBuffer,
     capped: bool,
 }
 
 impl BifCollector {
-    pub(crate) fn new(width: i32, max_frames: usize) -> Self {
+    pub(crate) fn new(width: i32, max_frames: usize, interval_ms: i64) -> Self {
         let cap_frames = max_frames.min(1024);
         let cap_bytes = cap_frames.min(64).saturating_mul(8 * 1024);
         Self {
             width,
             max_frames,
+            interval_ms: interval_ms.max(1),
             pipeline: None,
             buf: BifFrameBuffer::with_capacity(cap_frames, cap_bytes),
             capped: false,
@@ -709,12 +757,21 @@ impl BifCollector {
         self.width
     }
 
+    pub(crate) fn interval_ms(&self) -> i64 {
+        self.interval_ms
+    }
+
     pub(crate) fn push_decoded_frame(
         &mut self,
+        ts_ms: i64,
         frame: *mut ffi::AVFrame,
         in_vstream: *const ffi::AVStream,
     ) -> Result<(), JobResult> {
         if self.is_full() {
+            return Ok(());
+        }
+        let slot = quantize_bif_slot(ts_ms, self.interval_ms);
+        if self.buf.last_timestamp().is_some_and(|prev| slot <= prev) {
             return Ok(());
         }
         if self.pipeline.is_none() {
@@ -729,6 +786,7 @@ impl BifCollector {
                     return Ok(());
                 }
                 self.buf.lengths.push(jpeg_len as u32);
+                self.buf.timestamps.push(slot);
             }
         }
         Ok(())
@@ -772,9 +830,10 @@ fn collect_bif_targets_on_decoder(
             }
             true => {}
         }
+        let actual_ts_ms = dec.frame_ts_ms().unwrap_or(target_ms);
         let frame_ptr = dec.current_frame_mut();
         let vstream = dec.in_vstream();
-        bif.push_decoded_frame(frame_ptr, vstream)?;
+        bif.push_decoded_frame(actual_ts_ms, frame_ptr, vstream)?;
         dec.unref_frame();
     }
     Ok(())
@@ -839,6 +898,7 @@ pub(crate) fn collect_bif_targets(
 
     let ranges = partition_ranges(targets_ms.len(), workers);
     let width = bif.width();
+    let interval_ms = bif.interval_ms();
 
     let (part0_res, other_results) = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranges.len() - 1);
@@ -847,7 +907,7 @@ pub(crate) fn collect_bif_targets(
             let cancel_ref = cancel;
             handles.push(scope.spawn(move || -> Result<BifFrameBuffer, JobResult> {
                 let mut worker_dec = KeyframeVideoDecoder::open(worker_input, 1, cancel_ref)?;
-                let mut worker_bif = BifCollector::new(width, part_targets.len());
+                let mut worker_bif = BifCollector::new(width, part_targets.len(), interval_ms);
                 collect_bif_targets_on_decoder(
                     &mut worker_dec,
                     part_targets,
@@ -860,7 +920,7 @@ pub(crate) fn collect_bif_targets(
         }
 
         let part0_targets = &targets_ms[ranges[0].clone()];
-        let mut part0_bif = BifCollector::new(width, part0_targets.len());
+        let mut part0_bif = BifCollector::new(width, part0_targets.len(), interval_ms);
         let p0 = collect_bif_targets_on_decoder(
             dec,
             part0_targets,
@@ -926,7 +986,7 @@ pub(crate) fn collect_bif_from_decoder_with_reopen(
             |ts_opt, frame_ptr, vstream| {
                 let pts_ms = ts_opt.unwrap_or(next_target_ms);
                 if pts_ms >= next_target_ms {
-                    bif.push_decoded_frame(frame_ptr, vstream)?;
+                    bif.push_decoded_frame(pts_ms, frame_ptr, vstream)?;
                     next_target_ms = pts_ms.saturating_add(interval_ms);
                 }
                 Ok(!bif.is_full())
@@ -962,7 +1022,7 @@ pub fn run_build_bif(
         Err(res) => return res,
     };
 
-    let mut bif = BifCollector::new(width, max_frames as usize);
+    let mut bif = BifCollector::new(width, max_frames as usize, interval_ms);
     if let Err(res) = collect_bif_from_decoder_with_reopen(
         &mut dec,
         reopen.as_ref(),
@@ -976,7 +1036,13 @@ pub fn run_build_bif(
 
     let buf = bif.into_buffer();
     let frame_count = buf.len();
-    if let Err(e) = encode_bif_v0_flat(out_file, interval_ms as u32, buf.data(), buf.lengths()) {
+    if let Err(e) = encode_bif_v0_flat(
+        out_file,
+        interval_ms as u32,
+        buf.data(),
+        buf.lengths(),
+        buf.timestamps(),
+    ) {
         if cancel.is_canceled_or_shutdown() {
             return JobResult::canceled(frame_count as i64);
         }
@@ -1139,6 +1205,7 @@ mod tests {
                 .cloned()
                 .enumerate()
                 .map(|(part_idx, range)| {
+                    let base_idx = range.start;
                     let slice = &expected_frames[range];
                     s.spawn(move || {
                         // Reverse-skew work slightly so later partitions can finish first.
@@ -1146,8 +1213,8 @@ mod tests {
                             std::thread::yield_now();
                         }
                         let mut pb = BifFrameBuffer::with_capacity(slice.len(), 512);
-                        for frame in slice {
-                            pb.push_frame(frame);
+                        for (rel, frame) in slice.iter().enumerate() {
+                            pb.push_frame((base_idx + rel) as u32, frame);
                         }
                         pb
                     })
@@ -1156,7 +1223,7 @@ mod tests {
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
 
-        let mut merged = BifCollector::new(320, total_frames);
+        let mut merged = BifCollector::new(320, total_frames, 10_000);
         for pb in &part_bufs {
             merged.append_buffer(pb);
         }
@@ -1164,7 +1231,14 @@ mod tests {
         assert_eq!(merged_buf.len(), total_frames);
 
         let mut flat_out = CountingWriter::new();
-        encode_bif_v0_flat(&mut flat_out, 10_000, merged_buf.data(), merged_buf.lengths()).unwrap();
+        encode_bif_v0_flat(
+            &mut flat_out,
+            10_000,
+            merged_buf.data(),
+            merged_buf.lengths(),
+            merged_buf.timestamps(),
+        )
+        .unwrap();
         assert_eq!(
             flat_out.writes, 1,
             "encode_bif_v0_flat must write single flat staging buffer"
@@ -1207,12 +1281,12 @@ mod tests {
     #[test]
     fn bif_frame_buffer_append_capped_enforces_frame_and_byte_limits() {
         let mut p1 = BifFrameBuffer::default();
-        p1.push_frame(&[1u8; 10]);
-        p1.push_frame(&[2u8; 10]);
+        p1.push_frame(0, &[1u8; 10]);
+        p1.push_frame(1, &[2u8; 10]);
 
         let mut p2 = BifFrameBuffer::default();
-        p2.push_frame(&[3u8; 10]);
-        p2.push_frame(&[4u8; 10]);
+        p2.push_frame(2, &[3u8; 10]);
+        p2.push_frame(3, &[4u8; 10]);
 
         let mut dst = BifFrameBuffer::default();
         assert!(!dst.append_capped(&p1, 10, 25));
@@ -1229,6 +1303,52 @@ mod tests {
         assert!(!dst2.append_capped(&p2, 3, 100));
         assert_eq!(dst2.len(), 3);
         assert_eq!(dst2.total_bytes(), 30);
+    }
+
+    #[test]
+    fn bif_timestamps_avoid_drift_for_long_gops_and_skipped_seeks() {
+        let interval_ms = 10_000i64;
+        // GOP > 10s (keyframes at 0s, 25s, 50s) + failed seek at 60s + recovery at 70s.
+        let mut part0 = BifFrameBuffer::default();
+        part0.push_frame(quantize_bif_slot(0, interval_ms), b"kf-00s");
+        // Backward seek for 10s target lands back on 0s -> duplicate slot 0 skipped.
+        part0.push_frame(quantize_bif_slot(0, interval_ms), b"kf-00s-dup");
+        part0.push_frame(quantize_bif_slot(25_000, interval_ms), b"kf-25s");
+
+        // Second parallel partition starts on 40s target, backward-seeking to 25s (slot 3),
+        // then 50s (slot 5), skips failed 60s seek, then decodes 70s (slot 7).
+        let mut part1 = BifFrameBuffer::default();
+        part1.push_frame(quantize_bif_slot(25_000, interval_ms), b"kf-25s-dup");
+        part1.push_frame(quantize_bif_slot(50_000, interval_ms), b"kf-50s");
+        part1.push_frame(quantize_bif_slot(70_000, interval_ms), b"kf-70s");
+
+        let mut merged = BifCollector::new(320, 16, interval_ms);
+        merged.append_buffer(&part0);
+        merged.append_buffer(&part1);
+        let buf = merged.into_buffer();
+
+        // Expected strictly monotonic actual slots [0, 3, 5, 7], NOT dense [0, 1, 2, 3]!
+        assert_eq!(buf.timestamps(), &[0, 3, 5, 7]);
+        assert_eq!(buf.len(), 4);
+
+        let mut out = Vec::new();
+        encode_bif_v0_flat(
+            &mut out,
+            interval_ms as u32,
+            buf.data(),
+            buf.lengths(),
+            buf.timestamps(),
+        )
+        .unwrap();
+
+        let frame_count = u32::from_le_bytes(out[12..16].try_into().unwrap()) as usize;
+        assert_eq!(frame_count, 4);
+        let mut decoded_ts = Vec::new();
+        for i in 0..frame_count {
+            let pos = BIF_HEADER_SIZE + i * BIF_INDEX_ENTRY_SIZE;
+            decoded_ts.push(u32::from_le_bytes(out[pos..pos + 4].try_into().unwrap()));
+        }
+        assert_eq!(decoded_ts, vec![0, 3, 5, 7]);
     }
 
     #[test]

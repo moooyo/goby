@@ -964,6 +964,24 @@ int goby_pl_qsv_transfer_to_sw(
     return 0;
 }
 
+static void goby_pl_copy_side_data_type(
+    struct AVFrame *dst,
+    const struct AVFrame *src,
+    enum AVFrameSideDataType sd_type
+) {
+    if (!dst || !src || dst == src) {
+        return;
+    }
+    av_frame_remove_side_data(dst, sd_type);
+    const AVFrameSideData *sd = av_frame_get_side_data(src, sd_type);
+    if (sd && sd->data && sd->size > 0) {
+        AVFrameSideData *dst_sd = av_frame_new_side_data(dst, sd_type, sd->size);
+        if (dst_sd && dst_sd->data) {
+            memcpy(dst_sd->data, sd->data, sd->size);
+        }
+    }
+}
+
 void goby_pl_copy_color_props(
     struct AVFrame *dst,
     const struct AVFrame *src,
@@ -977,6 +995,8 @@ void goby_pl_copy_color_props(
     } else {
         av_frame_remove_side_data(dst, AV_FRAME_DATA_DOVI_RPU_BUFFER);
         av_frame_remove_side_data(dst, AV_FRAME_DATA_DOVI_METADATA);
+        goby_pl_copy_side_data_type(dst, src, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+        goby_pl_copy_side_data_type(dst, src, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
     }
     dst->color_primaries = src->color_primaries;
     dst->color_trc = src->color_trc;
@@ -1695,6 +1715,8 @@ int goby_pl_render_frame(
             av_frame_remove_side_data(dst, AV_FRAME_DATA_DOVI_METADATA);
             pl_avframe_set_color(dst, dst_frame.color);
             pl_avframe_set_repr(dst, dst_frame.repr);
+            goby_pl_copy_side_data_type(dst, src, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+            goby_pl_copy_side_data_type(dst, src, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
         } else {
             dst->color_primaries = src->color_primaries;
             dst->color_trc = src->color_trc;

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import type { RealtimeStatus } from '@goby/shared/realtimeEvents';
 import type {
@@ -61,6 +61,14 @@ export function OverviewPage({
   const queryCache = useQueryCache();
   const { pushToast } = useToast();
   const metricsRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [scanAllProgress, setScanAllProgress] = useState<{
     current: number;
@@ -281,15 +289,21 @@ export function OverviewPage({
     const { enqueued, deduplicated, failed } = await enqueueAllLibraryScans(client, libraries, {
       force: false,
       onLibraryFinish: (library, current, total) => {
-        setScanAllProgress({ current, total, libraryName: library.name });
+        if (mountedRef.current) {
+          setScanAllProgress({ current, total, libraryName: library.name });
+        }
       },
     });
+
+    queryCache.invalidateMany(['jobs', 'libraries']);
+    if (!mountedRef.current) {
+      return;
+    }
 
     setScanAllProgress(null);
     const summary = formatScanAllSummaryZh(enqueued, deduplicated, failed);
     setScanNotice(summary);
     pushToast(summary.tone, summary.message);
-    queryCache.invalidateMany(['jobs', 'libraries']);
     void jobsQuery.refetch();
   }
 

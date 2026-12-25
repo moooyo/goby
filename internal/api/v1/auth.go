@@ -87,8 +87,6 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request, principal
 	if err := h.identity.RevokeSession(r.Context(), principal.SessionID); err != nil && !errors.Is(err, identity.ErrNotFound) {
 		return httpedge.NoBody{}, httpedge.InternalError("failed to revoke session")
 	}
-	h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, principal.SessionID)
-	h.events.revokeSession(principal.SessionID, "logout")
 	h.trustedProxies.ClearSessionCookie(w, r)
 	return httpedge.NoBody{}, nil
 }
@@ -151,7 +149,17 @@ func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request
 			).WithHeader("Retry-After", strconv.Itoa(secs))
 		}
 	}
-	if err := h.identity.ChangeOwnPassword(r.Context(), principal.User.ID, req.CurrentPassword, req.NewPassword); err != nil {
+	rawToken, nextPrincipal, err := h.identity.ChangeOwnPasswordWithSession(
+		r.Context(),
+		principal.User.ID,
+		req.CurrentPassword,
+		req.NewPassword,
+		principal.ClientName,
+		principal.DeviceID,
+		principal.Protocol,
+		h.sessionTTL,
+	)
+	if err != nil {
 		if h.loginLimiter != nil {
 			if errors.Is(err, identity.ErrUnauthorized) || errors.Is(err, identity.ErrDisabled) {
 				h.loginLimiter.RecordFailure(clientIP, principal.User.Username)
@@ -174,19 +182,6 @@ func (h *Handler) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request
 	}
 	if h.loginLimiter != nil {
 		h.loginLimiter.RecordSuccess(clientIP, principal.User.Username)
-	}
-	// Mint a fresh replacement session for this device while all prior sessions stay revoked.
-	rawToken, nextPrincipal, err := h.identity.Authenticate(
-		r.Context(),
-		principal.User.Username,
-		req.NewPassword,
-		principal.ClientName,
-		principal.DeviceID,
-		principal.Protocol,
-		h.sessionTTL,
-	)
-	if err != nil {
-		return LoginResponse{}, httpedge.InternalError("password updated, but failed to issue replacement session")
 	}
 	h.trustedProxies.SetSessionCookie(w, r, rawToken, h.sessionTTL)
 	return LoginResponse{
@@ -266,8 +261,6 @@ func (h *Handler) handleRevokeOwnSession(w http.ResponseWriter, r *http.Request,
 		}
 		return httpedge.NoBody{}, httpedge.InternalError("failed to revoke session")
 	}
-	h.playbackFacade.ReleaseLogin(r.Context(), principal.User.ID, sessionID)
-	h.events.revokeSession(sessionID, "session_revoked")
 	if sessionID == principal.SessionID {
 		h.trustedProxies.ClearSessionCookie(w, r)
 	}

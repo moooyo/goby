@@ -1,5 +1,6 @@
 import {
   allEnabledTracksEosAndIdle,
+  allMseBackedTracksEosAndIdle,
   getEnabledTrackKinds,
   type MseFsmState,
 } from './mseFsmTypes.ts';
@@ -160,10 +161,12 @@ export function assertMseFsmInvariants(state: MseFsmState): void {
     case 'switching': {
       invariant(state.readyNotified, `${state.phase} phase must have readyNotified=true`);
       invariant(state.epoch >= 1, `${state.phase} phase must have epoch >= 1`);
-      invariant(
-        !state.endOfStreamSignaled,
-        `${state.phase} phase must have endOfStreamSignaled=false`,
-      );
+      if (state.endOfStreamSignaled) {
+        invariant(
+          allMseBackedTracksEosAndIdle(state.tracks),
+          `${state.phase} phase with endOfStreamSignaled=true requires all MSE-backed tracks to be eos and queueIdle`,
+        );
+      }
       invariant(
         state.fallbackReason === null,
         `${state.phase} phase must have fallbackReason=null`,
@@ -178,7 +181,12 @@ export function assertMseFsmInvariants(state: MseFsmState): void {
     case 'ended': {
       invariant(state.readyNotified, 'ended phase must have readyNotified=true');
       invariant(state.epoch >= 1, 'ended phase must have epoch >= 1');
-      invariant(state.endOfStreamSignaled, 'ended phase must have endOfStreamSignaled=true');
+      const hasMseBacked =
+        (state.tracks.video.phase !== 'disabled' && state.tracks.video.mseBacked) ||
+        (state.tracks.audio.phase !== 'disabled' && state.tracks.audio.mseBacked);
+      if (hasMseBacked) {
+        invariant(state.endOfStreamSignaled, 'ended phase must have endOfStreamSignaled=true');
+      }
       invariant(state.fallbackReason === null, 'ended phase must have fallbackReason=null');
       invariant(
         allEnabledTracksEosAndIdle(state.tracks),

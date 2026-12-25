@@ -49,12 +49,19 @@ func TestRustRemuxEngine_CorruptAndL3MissRemux(t *testing.T) {
 	}
 
 	mp4Path := filepath.Join(rootDir, "sample.mp4")
+	vCodec := "libx264"
+	if mqEnv := probeMQEnv(t); mqEnv.ffmpegBin != "" {
+		if enc, _, ok := mqEnv.selectSDRFixtureVideoEncoder(); ok {
+			vCodec = enc
+		}
+	}
 	testutil.GenerateMediaFixture(t, ctx, mp4Path, testutil.VideoFixtureSpec{
 		DurationSec: 2,
 		Width:       160,
 		Height:      90,
 		FPS:         24,
 		GOP:         24,
+		VideoCodec:  vCodec,
 		FastStart:   true,
 	})
 

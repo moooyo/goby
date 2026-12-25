@@ -490,3 +490,38 @@ func TestDiskReadThroughCacheInvalidateLocalSucceedsOnCanceledContext(t *testing
 		t.Fatalf("expected ErrNotFound from Get after origin delete + canceled invalidateLocal, got %v", err)
 	}
 }
+
+func TestDiskReadThroughCacheRunEvictHealsDriftedTotalBytes(t *testing.T) {
+	ctx := context.Background()
+	origin := NewMemoryStore()
+	store, err := NewDiskReadThroughCache(origin, t.TempDir(), 4096)
+	if err != nil {
+		t.Fatalf("NewDiskReadThroughCache: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	payload := bytes.Repeat([]byte("A"), 256)
+	key, _, err := origin.Put(ctx, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("origin.Put: %v", err)
+	}
+	rc, _, err := store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, rc)
+	_ = rc.Close()
+
+	// Simulate upward drift of totalBytes above maxCacheBytes while actual cached bytes stay small.
+	store.totalBytes.Store(store.maxCacheBytes + 10_000)
+	store.runEvict()
+
+	if got := store.totalBytes.Load(); got != int64(len(payload)) {
+		t.Fatalf("totalBytes after drift-healing runEvict = %d, want %d", got, len(payload))
+	}
+	// Cached entry must remain intact because actualTotal <= maxCacheBytes.
+	if _, err := store.cache.Stat(ctx, key); err != nil {
+		t.Fatalf("expected cached entry retained after drift heal, got err=%v", err)
+	}
+}
+

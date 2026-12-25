@@ -62,10 +62,18 @@ function makeMockAudioContext() {
   };
 
   let resumeCount = 0;
+  const ctxListeners = new Map<string, Set<() => void>>();
   const ctx: AudioContextLike = {
     state: 'suspended',
     currentTime: 1.25,
     destination: mkNode('dest'),
+    addEventListener(type, fn) {
+      if (!ctxListeners.has(type)) ctxListeners.set(type, new Set());
+      ctxListeners.get(type)!.add(fn);
+    },
+    removeEventListener(type, fn) {
+      ctxListeners.get(type)?.delete(fn);
+    },
     async resume() {
       resumed = true;
       resumeCount += 1;
@@ -82,6 +90,7 @@ function makeMockAudioContext() {
 
   return {
     ctx,
+    ctxListeners,
     voiceEq,
     comp,
     gain,
@@ -141,14 +150,23 @@ test('VideoAudioEnhancer stays lazy when off, applies night preset smoothly, tru
   assert.equal(enhancer.apply(fakeVideo, 'night'), true);
   assert.equal(mock.connections[mock.connections.length - 1], 'src->eq');
 
-  // iOS Safari 'interrupted' state resumes automatically when <video> fires 'play'.
+  // iOS Safari 'interrupted' state resumes automatically when <video> fires 'play'
+  // or when AudioContext fires 'statechange' during active playback.
+  (fakeVideo as unknown as { paused: boolean; ended: boolean }).paused = false;
+  (fakeVideo as unknown as { paused: boolean; ended: boolean }).ended = false;
   mock.ctx.state = 'interrupted';
   const beforeResumes = mock.getResumeCount();
   for (const fn of videoListeners.get('play') ?? []) fn();
   assert.equal(mock.getResumeCount(), beforeResumes + 1);
   assert.equal(mock.ctx.state, 'running');
 
+  mock.ctx.state = 'interrupted';
+  for (const fn of mock.ctxListeners.get('statechange') ?? []) fn();
+  assert.equal(mock.getResumeCount(), beforeResumes + 2);
+  assert.equal(mock.ctx.state, 'running');
+
   enhancer.destroy();
   assert.equal(mock.wasClosed(), true);
   assert.equal(videoListeners.get('play')?.size ?? 0, 0);
+  assert.equal(mock.ctxListeners.get('statechange')?.size ?? 0, 0);
 });

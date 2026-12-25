@@ -161,6 +161,10 @@ export class ProgressReporter {
     void this.commitStop(event, onStateChanged);
   }
 
+  resetUnloadFlushed(): void {
+    this.unloadFlushed = false;
+  }
+
   flushOnUnload(session: PlaybackSessionResponse | null, latestPosMs: number): void {
     if (this.unloadFlushed || this.isStopped() || !session) return;
     this.unloadFlushed = true;

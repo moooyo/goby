@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/catalog/searchsync"
 	"github.com/moooyo/goby/internal/platform/search"
 )
 
@@ -437,7 +438,7 @@ func TestSearchSyncerPGClockDomainAndIdleSweepNoCommit(t *testing.T) {
 		if err := sy.SweepUpdated(ctx); err != nil {
 			t.Fatalf("SweepUpdated: %v", err)
 		}
-		wantSince := pgT0.Add(-searchSweepOverlap)
+		wantSince := pgT0.Add(-searchsync.SweepOverlap)
 		if got := store.sweepSince[len(store.sweepSince)-1]; !got.Equal(wantSince) {
 			t.Fatalf("SweepUpdated since = %s, want %s", got, wantSince)
 		}
@@ -867,9 +868,9 @@ func TestSearchSyncerBoundedKeysetSweepAndResumableWatermark(t *testing.T) {
 
 func TestSearchDocsQueriesUseBatchedEntitiesCTEWithoutLateral(t *testing.T) {
 	for name, sqlText := range map[string]string{
-		"by_ids":          searchDocsByIDsSQL,
-		"page_all":        searchDocsPageAllSQL,
-		"page_by_library": searchDocsPageByLibrarySQL,
+		"by_ids":          searchsync.SearchDocsByIDsSQL,
+		"page_all":        searchsync.SearchDocsPageAllSQL,
+		"page_by_library": searchsync.SearchDocsPageByLibrarySQL,
 	} {
 		upper := strings.ToUpper(sqlText)
 		if strings.Contains(upper, "LATERAL") {

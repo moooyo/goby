@@ -392,21 +392,18 @@ func (h *Handler) handlePlaybackDiagnostics(_ http.ResponseWriter, r *http.Reque
 
 func (h *Handler) handleMetrics(w http.ResponseWriter, _ *http.Request, _ identity.Principal) {
 	now := h.now().UTC()
-	var activeStreams []playstate.ActiveStream
+	var (
+		activeCount int
+		tierCounts  map[string]int
+	)
 	if h.playstate != nil {
-		activeStreams = h.playstate.ActiveStreams(now)
-	}
-	tierCounts := make(map[string]int, len(activeStreams))
-	for _, st := range activeStreams {
-		tier := strings.TrimSpace(st.Tier)
-		if tier == "" {
-			tier = "unknown"
-		}
-		tierCounts[tier]++
+		activeCount, tierCounts = h.playstate.CountActiveStreamsByTier(now)
+	} else {
+		tierCounts = map[string]int{}
 	}
 
 	snap := obs.NodeMetricsSnapshot{
-		ActiveStreams:       len(activeStreams),
+		ActiveStreams:       activeCount,
 		ActiveStreamsByTier: tierCounts,
 		POSIXRootOpens:      storage.POSIXRootOpens(),
 	}

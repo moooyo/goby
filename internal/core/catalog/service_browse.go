@@ -434,6 +434,7 @@ func (s *Service) Presentation(ctx context.Context, access UserAccess, itemID in
 type DeliveryAsset struct {
 	ID                 int64
 	RelPath, Container string
+	BitrateBPS         int64
 	IsDefault          bool
 }
 
@@ -468,7 +469,7 @@ func (s *Service) VisitDeliveryAssets(ctx context.Context, access UserAccess, it
 		version := &detail.Versions[i]
 		for j := range version.Assets {
 			asset := &version.Assets[j]
-			if !visit(DeliveryAsset{ID: asset.ID, RelPath: asset.RelPath, Container: asset.Container, IsDefault: version.IsDefault}) {
+			if !visit(DeliveryAsset{ID: asset.ID, RelPath: asset.RelPath, Container: asset.Container, BitrateBPS: asset.BitrateBPS, IsDefault: version.IsDefault}) {
 				return nil
 			}
 		}

@@ -140,7 +140,7 @@ func TestLoadConfigVideoToolbox(t *testing.T) {
 }
 
 func TestConfigWithDefaultsAndValidateTranscodeGridMS(t *testing.T) {
-	cfg := (Config{NodeID: "n1"}).withDefaults()
+	cfg := (Config{NodeID: "n1"}).WithDefaults()
 	if cfg.TranscodeGridMS != defaultTranscodeGridMS {
 		t.Fatalf("withDefaults() TranscodeGridMS=%d, want %d", cfg.TranscodeGridMS, defaultTranscodeGridMS)
 	}
@@ -292,7 +292,7 @@ func TestLoadConfigPGPoolsAndSimpleProtocol(t *testing.T) {
 		if cfg.PGSimpleProtocol {
 			t.Fatal("expected PGSimpleProtocol default false")
 		}
-		pgCfg := cfg.pgConfig()
+		pgCfg := cfg.PGConfig()
 		if pgCfg.ForegroundConns != pg.DefaultForegroundConns || pgCfg.BackgroundConns != pg.DefaultBackgroundConns || pgCfg.SimpleProtocol {
 			t.Fatalf("unexpected default pgConfig: %+v", pgCfg)
 		}
@@ -312,7 +312,7 @@ func TestLoadConfigPGPoolsAndSimpleProtocol(t *testing.T) {
 		if cfg.PGForegroundConns != 48 || cfg.PGBackgroundConns != 16 || !cfg.PGSimpleProtocol {
 			t.Fatalf("unexpected PG config: %+v", cfg)
 		}
-		pgCfg := cfg.pgConfig()
+		pgCfg := cfg.PGConfig()
 		if pgCfg.DatabaseURL != env["GOBY_DATABASE_URL"] ||
 			pgCfg.ForegroundConns != 48 ||
 			pgCfg.BackgroundConns != 16 ||

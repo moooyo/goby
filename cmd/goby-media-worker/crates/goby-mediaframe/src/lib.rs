@@ -1107,6 +1107,10 @@ impl StandaloneSegmentWriter {
         !self.track.samples.is_empty()
     }
 
+    pub fn bytes_written(&self) -> u64 {
+        self.stats.bytes_written
+    }
+
     /// Pushes one encoded sample into the current fragment buffer, flushing a
     /// bounded `moof`+`mdat` fragment into `out` first if appending this sample
     /// would exceed `target_fragment_bytes`.
@@ -2506,5 +2510,131 @@ mod tests {
         let mut th = TrackConfig::video(Codec::Hevc, 1920, 1080, 90_000);
         th.codec_config = bad_hevc;
         assert!(build_init_segment(&th).is_err());
+    }
+
+    fn extract_dec3_from_init(init: &[u8]) -> Vec<u8> {
+        let moov = find_box(init, b"moov").expect("moov");
+        let stsd = find_child_box(
+            find_child_box(
+                find_child_box(find_child_box(moov, b"trak").unwrap(), b"mdia").unwrap(),
+                b"minf",
+            )
+            .unwrap(),
+            b"stbl",
+        )
+        .and_then(|s| find_child_box(s, b"stsd"))
+        .unwrap();
+        let ec3 = find_box(&stsd[16..], b"ec-3").expect("ec-3");
+        let dec3 = find_box(&ec3[36..], b"dec3").expect("dec3");
+        dec3[8..].to_vec()
+    }
+
+    fn make_eac3_syncframe(
+        strmtyp: u8,
+        substream_id: u8,
+        words: u16,
+        fscod: u8,
+        numblkscod: u8,
+        acmod: u8,
+        lfeon: u8,
+        bsid: u8,
+        chanmap: Option<u16>,
+    ) -> Vec<u8> {
+        assert!(words >= 4);
+        let frmsiz = words - 1;
+        let mut frame = vec![0u8; (words as usize) * 2];
+        frame[0] = 0x0B;
+        frame[1] = 0x77;
+        frame[2] = ((strmtyp & 0x03) << 6)
+            | ((substream_id & 0x07) << 3)
+            | (((frmsiz >> 8) & 0x07) as u8);
+        frame[3] = (frmsiz & 0xFF) as u8;
+        frame[4] = ((fscod & 0x03) << 6)
+            | ((numblkscod & 0x03) << 4)
+            | ((acmod & 0x07) << 1)
+            | (lfeon & 0x01);
+        // BSI starting at byte 5:
+        // bsid(5) | dialnorm(5)=0 | compre(1)=0 | [if strmtyp==1: chanmape(1) | chanmap(16)]
+        let mut bits: u64 = ((bsid as u64) & 0x1F) << 59;
+        // dialnorm(5)=0, compre(1)=0 -> next bit is bit 52 (offset 11 from MSB)
+        if strmtyp == 1 {
+            if let Some(cm) = chanmap {
+                bits |= 1u64 << 52; // chanmape = 1
+                bits |= (cm as u64) << 36; // chanmap(16)
+            }
+        }
+        let bsi_bytes = bits.to_be_bytes();
+        let copy_len = bsi_bytes.len().min(frame.len() - 5);
+        frame[5..5 + copy_len].copy_from_slice(&bsi_bytes[..copy_len]);
+        frame
+    }
+
+    #[test]
+    fn eac3_dec3_parses_51_71_atmos_and_half_rate_24khz() {
+        // 1. 5.1 E-AC-3 @ 48 kHz, 6 blocks, 768 words (1536 bytes) = 384 kbps.
+        let pkt_51 = make_eac3_syncframe(0, 0, 768, 0, 3, 7, 1, 16, None);
+        let t51 = TrackConfig::audio(Codec::Eac3, 48_000, 6);
+        let init_51 = build_init_segment_with_fallback(&t51, Some(&pkt_51)).expect("5.1 init");
+        let dec3_51 = extract_dec3_from_init(&init_51);
+        assert_eq!(dec3_51.len(), 5);
+        let hdr51 = u16::from_be_bytes([dec3_51[0], dec3_51[1]]);
+        assert_eq!(hdr51 >> 3, 384, "5.1 data_rate must be 384 kbps");
+        assert_eq!(hdr51 & 0x07, 0, "num_ind_sub must be 0");
+        assert_eq!((dec3_51[2] >> 6) & 0x03, 0, "fscod=0 (48kHz)");
+        assert_eq!((dec3_51[2] >> 1) & 0x1F, 16, "bsid=16");
+        assert_eq!((dec3_51[3] >> 1) & 0x07, 7, "acmod=7 (3/2)");
+        assert_eq!(dec3_51[3] & 0x01, 1, "lfeon=1");
+        assert_eq!((dec3_51[4] >> 1) & 0x0F, 0, "num_dep_sub=0");
+
+        // 2. 7.1 E-AC-3 / Atmos: 5.1 independent (768 words) + dependent substream (768 words)
+        //    carrying chanmap with Lrs/Rrs (0x0200 -> chan_loc 0x080) and Lc/Rc (0x0400 -> 0x100).
+        let mut pkt_71 = make_eac3_syncframe(0, 0, 768, 0, 3, 7, 1, 16, None);
+        pkt_71.extend_from_slice(&make_eac3_syncframe(
+            1,
+            0,
+            768,
+            0,
+            3,
+            2,
+            0,
+            16,
+            Some(0x0200), // Lrs/Rrs pair
+        ));
+        let t71 = TrackConfig::audio(Codec::Eac3, 48_000, 8);
+        let init_71 = build_init_segment_with_fallback(&t71, Some(&pkt_71)).expect("7.1 init");
+        let dec3_71 = extract_dec3_from_init(&init_71);
+        assert_eq!(dec3_71.len(), 6, "7.1 dec3 with dependent substream must be 6 bytes");
+        let hdr71 = u16::from_be_bytes([dec3_71[0], dec3_71[1]]);
+        assert_eq!(hdr71 >> 3, 768, "7.1 total data_rate must sum both substreams (768 kbps)");
+        assert_eq!(hdr71 & 0x07, 0, "num_ind_sub=0 (1 independent substream)");
+        assert_eq!((dec3_71[4] >> 1) & 0x0F, 1, "num_dep_sub=1");
+        let chan_loc = (((dec3_71[4] & 0x01) as u16) << 8) | (dec3_71[5] as u16);
+        assert_eq!(chan_loc, 0x080, "chan_loc must signal Lrs/Rrs pair (0x080)");
+
+        // 2b. Dependent substream without chanmape falls back to standard 7.1 Lrs/Rrs (0x080).
+        let mut pkt_71_fallback = make_eac3_syncframe(0, 0, 512, 0, 3, 7, 1, 16, None);
+        pkt_71_fallback.extend_from_slice(&make_eac3_syncframe(1, 0, 512, 0, 3, 2, 0, 16, None));
+        let init_71_fb =
+            build_init_segment_with_fallback(&t71, Some(&pkt_71_fallback)).expect("7.1 fb init");
+        let dec3_71_fb = extract_dec3_from_init(&init_71_fb);
+        assert_eq!(dec3_71_fb.len(), 6);
+        assert_eq!(u16::from_be_bytes([dec3_71_fb[0], dec3_71_fb[1]]) >> 3, 512);
+        assert_eq!((dec3_71_fb[4] >> 1) & 0x0F, 1);
+        assert_eq!(
+            (((dec3_71_fb[4] & 0x01) as u16) << 8) | (dec3_71_fb[5] as u16),
+            0x080
+        );
+
+        // 3. 24 kHz half-rate E-AC-3 (fscod=3, fscod2=0, 6 blocks, 768 words = 192 kbps, NOT 384!).
+        let pkt_24k = make_eac3_syncframe(0, 0, 768, 3, 0, 2, 0, 16, None);
+        let t24k = TrackConfig::audio(Codec::Eac3, 24_000, 2);
+        let init_24k = build_init_segment_with_fallback(&t24k, Some(&pkt_24k)).expect("24k init");
+        let dec3_24k = extract_dec3_from_init(&init_24k);
+        assert_eq!(dec3_24k.len(), 5);
+        let hdr24 = u16::from_be_bytes([dec3_24k[0], dec3_24k[1]]);
+        assert_eq!(hdr24 >> 3, 192, "24kHz half-rate data_rate must be 192 kbps (not 384)");
+        assert_eq!((dec3_24k[2] >> 6) & 0x03, 3, "half-rate dec3 must preserve fscod=3");
+        assert_eq!((dec3_24k[3] >> 1) & 0x07, 2, "acmod=2 (stereo)");
+        assert_eq!(dec3_24k[3] & 0x01, 0, "lfeon=0");
     }
 }

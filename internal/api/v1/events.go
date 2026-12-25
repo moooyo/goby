@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,10 +15,12 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/ticket"
 )
 
 const (
 	defaultEventsPingInterval = 30 * time.Second
+	sseWriteTimeout           = 10 * time.Second
 	eventsOutboundQueueCap    = 64
 	maxSSEClientsPerUser      = 16
 	maxSSEClientsGlobal       = 4096
@@ -156,6 +159,8 @@ func (h *Handler) NotifyRevocation(entry identity.RevocationEntry) {
 		h.events.revokeSession(entry.TargetID, "session_revoked")
 	case entry.AuthState != nil && entry.AuthState.Disabled && entry.AuthState.UserID > 0:
 		h.events.revokeUser(entry.AuthState.UserID, "user_disabled")
+	case len(entry.RevokedSessionIDs) > 0 && entry.TargetID > 0:
+		h.events.revokeUser(entry.TargetID, "session_revoked")
 	case entry.Scope == identity.RevocationPolicy && entry.TargetID > 0:
 		h.events.revokeUser(entry.TargetID, "policy_updated")
 	case entry.Scope == identity.RevocationUser && entry.AuthState == nil && entry.TargetID > 0:
@@ -521,21 +526,36 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request, principal
 	}
 	defer h.events.unregister(client)
 
+	// Re-check lock-free revocation state AFTER registering with the hub so any
+	// revocation that raced between token resolution and register() cannot slip
+	// past NotifyRevocation.
+	if h.identity != nil && h.identity.RevocationCache() != nil {
+		if err := h.identity.RevocationCache().CheckTicket(ticket.Claims{
+			UserID:        principal.User.ID,
+			SessionID:     principal.SessionID,
+			AuthGen:       principal.User.AuthGen,
+			PolicyVersion: principal.User.PolicyVersion,
+		}, h.now().UTC()); err != nil {
+			httpedge.WriteError(w, http.StatusUnauthorized, "unauthorized", "session revoked")
+			return
+		}
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
+	rc := http.NewResponseController(w)
 	connectedRaw, _ := json.Marshal(RealtimeEvent{
 		Type:        EventTypeConnected,
 		TimestampMS: h.now().UnixMilli(),
 		SessionID:   principal.SessionID,
 	})
-	if _, err := fmt.Fprintf(w, "data: %s\n\n", connectedRaw); err != nil {
+	if err := writeSSEFrame(rc, w, flusher, "data: %s\n\n", connectedRaw); err != nil {
 		return
 	}
-	flusher.Flush()
 
 	pingTicker := time.NewTicker(h.events.pingInterval)
 	defer pingTicker.Stop()
@@ -545,26 +565,54 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request, principal
 		case <-ctx.Done():
 			return
 		case raw := <-client.ch:
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+			if err := writeSSEFrame(rc, w, flusher, "data: %s\n\n", raw); err != nil {
 				return
 			}
-			flusher.Flush()
 		case <-client.done:
 			// Drain any final session_revoked message queued immediately before close.
 			for {
 				select {
 				case raw := <-client.ch:
-					_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
-					flusher.Flush()
+					if err := writeSSEFrame(rc, w, flusher, "data: %s\n\n", raw); err != nil {
+						return
+					}
 				default:
 					return
 				}
 			}
 		case <-pingTicker.C:
-			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+			if err := writeSSEFrame(rc, w, flusher, ": ping\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
 	}
+}
+
+func writeSSEFrame(rc *http.ResponseController, w http.ResponseWriter, flusher http.Flusher, format string, args ...any) error {
+	deadlineSet := false
+	if err := rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)); err == nil {
+		deadlineSet = true
+	} else if !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+	var err error
+	if len(args) == 0 {
+		_, err = io.WriteString(w, format)
+	} else {
+		_, err = fmt.Fprintf(w, format, args...)
+	}
+	if err != nil {
+		return err
+	}
+	if err := rc.Flush(); err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			flusher.Flush()
+		} else {
+			return err
+		}
+	}
+	if deadlineSet {
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
+	return nil
 }

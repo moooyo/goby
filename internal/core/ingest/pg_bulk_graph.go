@@ -195,6 +195,9 @@ func shouldPreserveExistingAssetBinding(
 	ex existingAssetBinding,
 	conflictingActiveItemExists bool,
 ) bool {
+	if MultiEpisodeSpan(asset.Parsed) > 1 {
+		return false
+	}
 	if ex.AssetID <= 0 || ex.VersionID <= 0 || ex.ItemID <= 0 || !ex.ItemActive {
 		return false
 	}

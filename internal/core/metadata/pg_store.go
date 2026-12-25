@@ -124,13 +124,14 @@ func (r *PGRepository) Save(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields, nil, false)
+	stored, peerIDs, err := saveTx(ctx, tx, itemID, doc, lockedFields, nil, false)
 	if err != nil {
 		return StoredMetadata{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return StoredMetadata{}, fmt.Errorf("metadata: commit tx: %w", err)
 	}
+	r.touchPeerSearchUpdatedAt(ctx, peerIDs)
 	return stored, nil
 }
 
@@ -194,14 +195,40 @@ func (r *PGRepository) update(ctx context.Context, itemID int64, fn UpdateFunc, 
 		return StoredMetadata{}, err
 	}
 
-	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields, &prev, completeScrape)
+	stored, peerIDs, err := saveTx(ctx, tx, itemID, doc, lockedFields, &prev, completeScrape)
 	if err != nil {
 		return StoredMetadata{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return StoredMetadata{}, fmt.Errorf("metadata: commit update tx: %w", err)
 	}
+	r.touchPeerSearchUpdatedAt(ctx, peerIDs)
 	return stored, nil
+}
+
+// touchPeerSearchUpdatedAt updates search_updated_at for peer items referencing
+// genuinely renamed entities strictly outside the item-locked metadata
+// transaction, locking rows in deterministic ascending ID order in bounded chunks.
+func (r *PGRepository) touchPeerSearchUpdatedAt(ctx context.Context, peerIDs []int64) {
+	if r == nil || r.pool == nil || len(peerIDs) == 0 {
+		return
+	}
+	const chunkSize = 4096
+	for start := 0; start < len(peerIDs); start += chunkSize {
+		chunk := peerIDs[start:min(start+chunkSize, len(peerIDs))]
+		_, _ = r.pool.Exec(ctx, `
+			WITH locked AS MATERIALIZED (
+				SELECT id
+				FROM catalog_items
+				WHERE id = ANY($1::bigint[])
+				ORDER BY id ASC
+				FOR UPDATE
+			)
+			UPDATE catalog_items ci
+			SET search_updated_at = now()
+			FROM locked
+			WHERE ci.id = locked.id`, chunk)
+	}
 }
 
 type existingRelationsSnapshot struct {
@@ -335,10 +362,10 @@ func saveTx(
 	lockedFields []string,
 	prev *existingRelationsSnapshot,
 	completeScrape bool,
-) (StoredMetadata, error) {
+) (StoredMetadata, []int64, error) {
 	prepared, err := prepareCanonicalDoc(doc)
 	if err != nil {
-		return StoredMetadata{}, err
+		return StoredMetadata{}, nil, err
 	}
 	locks := normalizeLockedFields(lockedFields)
 
@@ -357,11 +384,11 @@ func saveTx(
 
 	ratingsJSON, err := marshalJSONObject(prepared.Ratings)
 	if err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: marshal ratings: %w", err)
+		return StoredMetadata{}, nil, fmt.Errorf("metadata: marshal ratings: %w", err)
 	}
 	artworkJSON, err := marshalJSONObject(prepared.Artwork)
 	if err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: marshal artwork: %w", err)
+		return StoredMetadata{}, nil, fmt.Errorf("metadata: marshal artwork: %w", err)
 	}
 
 	extraMap := make(map[string]any, len(prepared.Extra)+1)
@@ -375,7 +402,7 @@ func saveTx(
 	}
 	extraJSON, err := marshalJSONObject(extraMap)
 	if err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: marshal extra: %w", err)
+		return StoredMetadata{}, nil, fmt.Errorf("metadata: marshal extra: %w", err)
 	}
 
 	studios, genres, tags := projectTaxonomyColumns(&prepared)
@@ -412,9 +439,9 @@ func saveTx(
 	).Scan(&libraryID, &itemUpdatedAt, &metaUpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return StoredMetadata{}, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
+			return StoredMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
-		return StoredMetadata{}, fmt.Errorf("metadata: update catalog_items %d: %w", itemID, err)
+		return StoredMetadata{}, nil, fmt.Errorf("metadata: update catalog_items %d: %w", itemID, err)
 	}
 
 	var snap existingRelationsSnapshot
@@ -423,23 +450,23 @@ func saveTx(
 	} else {
 		snap, err = loadExistingRelationsSnapshotTx(ctx, tx, itemID)
 		if err != nil {
-			return StoredMetadata{}, err
+			return StoredMetadata{}, nil, err
 		}
 	}
 
 	nextExt := normalizeExternalIDs(prepared.ExternalIDs)
 	if snap.extRawCount != len(nextExt) || !maps.Equal(snap.extIDs, nextExt) {
 		if err := syncItemExternalIDsTx(ctx, tx, itemID, nextExt, snap.extRawCount > 0); err != nil {
-			return StoredMetadata{}, err
+			return StoredMetadata{}, nil, err
 		}
 	}
 
-	var references []libraryReferences
+	var peerIDs []int64
 	nextEnt := prepareEntitiesForSync(prepared.Entities)
 	if snap.entRawCount != len(nextEnt) || !slices.Equal(snap.entities, nextEnt) {
-		references, err = syncItemEntitiesTx(ctx, tx, itemID, prepared.Entities)
+		peerIDs, err = syncItemEntitiesTx(ctx, tx, itemID, prepared.Entities, !completeScrape)
 		if err != nil {
-			return StoredMetadata{}, err
+			return StoredMetadata{}, nil, err
 		}
 	}
 
@@ -475,30 +502,12 @@ func saveTx(
 
 			tag, err := tx.Exec(ctx, upsertCatalogOrderingsMetadataSQL, itemID, existingParentID, existingSeriesID, schemes, groupNums, itemNums)
 			if err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: upsert catalog_orderings %d: %w", itemID, err)
+				return StoredMetadata{}, nil, fmt.Errorf("metadata: upsert catalog_orderings %d: %w", itemID, err)
 			}
 			if tag.RowsAffected() > 0 {
 				if err := pg.RefreshContainerCountsForItemsTx(ctx, tx, []int64{itemID}); err != nil {
-					return StoredMetadata{}, fmt.Errorf("metadata: refresh container counts %d: %w", itemID, err)
+					return StoredMetadata{}, nil, fmt.Errorf("metadata: refresh container counts %d: %w", itemID, err)
 				}
-			}
-		}
-	}
-
-	// itemID already received search_updated_at = now() in saveCatalogItemMetadataSQL.
-	// Only touch peer items when entity canonical name changes propagated to them.
-	if len(references) > 0 {
-		var peerIDs []int64
-		for _, refs := range references {
-			for _, id := range refs.itemIDs {
-				if id != itemID && id > 0 {
-					peerIDs = append(peerIDs, id)
-				}
-			}
-		}
-		if len(peerIDs) > 0 {
-			if err := pg.TouchSearchUpdatedAtTx(ctx, tx, peerIDs); err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: touch search_updated_at peers %d: %w", itemID, err)
 			}
 		}
 	}
@@ -514,7 +523,7 @@ func saveTx(
 		Canonical:    prepared,
 		LockedFields: locks,
 		UpdatedAt:    updatedAt.UTC(),
-	}, nil
+	}, peerIDs, nil
 }
 
 // ListByLibrary returns canonical metadata for every item in libraryID ordered

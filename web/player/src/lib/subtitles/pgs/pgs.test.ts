@@ -18,7 +18,7 @@ import {
   PgsCanvasRenderer,
   PgsTrackSource,
 } from './renderer.ts';
-import { decodePgsRle, ycbcrToRgba } from './rle.ts';
+import { decodePgsRle, MAX_PGS_DIM, MAX_PGS_PIXELS, ycbcrToRgba } from './rle.ts';
 import {
   createBitmapWorkerMessageHandler,
   decodePgsCueFromTrack,
@@ -1659,5 +1659,84 @@ test('PgsTrackSource guards ensureWindowsForTime with lastCheckedWinIdx for zero
     client.dispose();
     globalThis.fetch = origFetch;
   }
+});
+
+test('PGS parser and RLE decoder enforce MAX_PGS_DIM / MAX_PGS_PIXELS OOM guard against crafted 65535x65535 ODS headers', () => {
+  assert.equal(MAX_PGS_DIM, 4096);
+  assert.equal(MAX_PGS_PIXELS, 4096 * 2160);
+
+  const palette = new Uint8ClampedArray(256 * 4);
+  palette[4] = 255;
+  palette[7] = 255;
+
+  // Direct RLE decode with malicious dimensions returns empty buffer without allocating gigabytes.
+  assert.equal(decodePgsRle(new Uint8Array([0x01]), 65535, 65535, palette).byteLength, 0);
+  assert.equal(decodePgsRle(new Uint8Array([0x01]), 4097, 10, palette).byteLength, 0);
+  assert.equal(decodePgsRle(new Uint8Array([0x01]), 4096, 2161, palette).byteLength, 0);
+
+  // Crafted .sup stream with 65535x65535 ODS header + 4096x4096 pixel-overflow ODS header
+  // alongside a valid 2x2 ODS object: parser drops the oversized objects safely and keeps valid ones.
+  const sup = concatBytes(
+    buildSegment(
+      PGS_SEG_PCS,
+      90_000,
+      buildPcsPayload({
+        videoWidth: 1920,
+        videoHeight: 1080,
+        compositionState: 0x80,
+        paletteId: 0,
+        objects: [
+          { objectId: 1, windowId: 0, x: 0, y: 0 },
+          { objectId: 2, windowId: 0, x: 0, y: 0 },
+          { objectId: 3, windowId: 0, x: 10, y: 20 },
+        ],
+      }),
+    ),
+    buildSegment(PGS_SEG_PDS, 90_000, buildPdsPayload(0, 0, [[1, 235, 128, 128, 255]])),
+    buildSegment(
+      PGS_SEG_ODS,
+      90_000,
+      buildOdsFirstPayload({
+        objectId: 1,
+        seqFlag: 0xc0,
+        totalRleLen: 3,
+        width: 65535,
+        height: 65535,
+        rleChunk: new Uint8Array([0x01, 0x00, 0x00]),
+      }),
+    ),
+    buildSegment(
+      PGS_SEG_ODS,
+      90_000,
+      buildOdsFirstPayload({
+        objectId: 2,
+        seqFlag: 0xc0,
+        totalRleLen: 3,
+        width: 4096,
+        height: 4096,
+        rleChunk: new Uint8Array([0x01, 0x00, 0x00]),
+      }),
+    ),
+    buildSegment(
+      PGS_SEG_ODS,
+      90_000,
+      buildOdsFirstPayload({
+        objectId: 3,
+        seqFlag: 0xc0,
+        totalRleLen: 8,
+        width: 2,
+        height: 2,
+        rleChunk: new Uint8Array([0x01, 0x01, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00]),
+      }),
+    ),
+    buildSegment(PGS_SEG_END, 90_000, new Uint8Array(0)),
+  );
+
+  const track = parsePgsSup(sup);
+  assert.equal(track.cues.length, 1);
+  assert.equal(track.cues[0]!.objects.length, 1);
+  assert.equal(track.cues[0]!.objects[0]!.objectId, 3);
+  const rgba = decodePgsObjectRgba(track.cues[0]!.objects[0]!);
+  assert.equal(rgba.byteLength, 2 * 2 * 4);
 });
 

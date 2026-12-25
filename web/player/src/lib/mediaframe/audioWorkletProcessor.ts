@@ -6,7 +6,7 @@
 // Content-Security-Policy (AudioWorklet.addModule enforces `script-src`, not `worker-src`).
 
 export const PCM_WORKLET_PROCESSOR_NAME = 'goby-pcm-ring-processor';
-export const PCM_RING_DEFAULT_CAPACITY_SEC = 12;
+export const PCM_RING_DEFAULT_CAPACITY_SEC = 18;
 export const PCM_DRIFT_SNAP_THRESHOLD_SEC = 0.04;
 export const PCM_ANTI_CLICK_FADE_FRAMES = 64;
 const PTS_CONTIGUOUS_TOLERANCE_SEC = 0.002;
@@ -245,16 +245,42 @@ export class PcmRingBuffer {
       Number.isFinite(sampleRate) &&
       Math.floor(sampleRate) !== this.sampleRate
     ) {
+      const prevSr = this.sampleRate;
       const nextSr = Math.floor(sampleRate);
-      if (this.hasTimeline) {
-        // Re-anchor timeline cleanly across mid-stream input sample-rate switches.
-        this.anchorPtsSec = this.getReadPtsSec();
-        this.framesConsumedSinceAnchor = 0;
-        this.leadSilenceFrames = Math.round((this.leadSilenceFrames / this.sampleRate) * nextSr);
-        this.resetWsolaState();
-        this.srPhase = 0;
+      const hadBufferedFrames =
+        this.hasTimeline &&
+        (this.availableFrames > 0 || this.wsolaReadyPos < this.wsolaReadyLen);
+      const prevReadPts = this.hasTimeline ? this.getReadPtsSec() : this.anchorPtsSec;
+      const nextCapacity = Math.max(128, Math.round((this.capacityFrames / prevSr) * nextSr));
+
+      // Discard old-rate samples cleanly so they are never played at the new rate's pitch
+      // or mixed into expectedWritePts calculations.
+      this.readPos = 0;
+      this.writePos = 0;
+      this.availableFrames = 0;
+      this.leadSilenceFrames = 0;
+      this.anchorPtsSec = prevReadPts;
+      this.framesConsumedSinceAnchor = 0;
+      this.hasTimeline = false;
+      this.srPhase = 0;
+      this.srPrevSamples.fill(0);
+      this.resetWsolaState();
+      if (hadBufferedFrames) {
+        this.armAntiClickFade();
       }
+
       this.sampleRate = nextSr;
+      if (nextCapacity !== this.capacityFrames) {
+        this.capacityFrames = nextCapacity;
+        this.buffers = Array.from(
+          { length: this.channels },
+          () => new Float32Array(this.capacityFrames),
+        );
+      } else {
+        for (let c = 0; c < this.channels; c += 1) {
+          this.buffers[c]!.fill(0);
+        }
+      }
       this.configureWsolaForSampleRate(nextSr);
     }
 

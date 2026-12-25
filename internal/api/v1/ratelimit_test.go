@@ -144,6 +144,18 @@ func (r *memAuthRepo) GetUserByUsername(_ context.Context, username string) (ide
 func (r *memAuthRepo) CreateSession(_ context.Context, s identity.Session, tokenHash []byte) (identity.Session, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if s.ExpectedAuthGen > 0 {
+		u, ok := r.users[s.UserID]
+		if !ok {
+			return identity.Session{}, identity.ErrUnauthorized
+		}
+		if u.Disabled {
+			return identity.Session{}, identity.ErrDisabled
+		}
+		if u.AuthGen != s.ExpectedAuthGen {
+			return identity.Session{}, identity.ErrUnauthorized
+		}
+	}
 	r.nextSessID++
 	s.ID = r.nextSessID
 	r.sessions[string(tokenHash)] = s
@@ -178,7 +190,7 @@ func (r *memAuthRepo) ListUserSessions(_ context.Context, userID int64, _ time.T
 	return out, nil
 }
 
-func (r *memAuthRepo) RevokeSession(_ context.Context, sessionID int64, revokedAt time.Time) error {
+func (r *memAuthRepo) RevokeSession(_ context.Context, sessionID int64, revokedAt time.Time) (int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for k, s := range r.sessions {
@@ -186,10 +198,10 @@ func (r *memAuthRepo) RevokeSession(_ context.Context, sessionID int64, revokedA
 			t := revokedAt
 			s.RevokedAt = &t
 			r.sessions[k] = s
-			return nil
+			return s.UserID, nil
 		}
 	}
-	return identity.ErrNotFound
+	return 0, identity.ErrNotFound
 }
 
 func (r *memAuthRepo) UpdatePasswordHash(_ context.Context, userID int64, hash string, now time.Time) (identity.UserAuthState, []int64, error) {

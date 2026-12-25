@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  clearLegacyDanmakuPrefs,
   DEFAULT_DANMAKU_APPEARANCE,
   loadDanmakuAppearance,
   loadDanmakuAutoEnable,
   saveDanmakuAppearance,
   saveDanmakuAutoEnable,
 } from './appearance.ts';
+import { setActivePreferenceUserId } from '../preferences.ts';
 
 test('remembers only appearance settings and ignores invalid stored options', () => {
   let value: string | null = null;
@@ -45,3 +47,38 @@ test('danmaku auto-enable defaults to false and is stored under its own key', ()
   saveDanmakuAutoEnable(false, storage);
   assert.equal(loadDanmakuAutoEnable(storage), false);
 });
+
+test('danmaku preferences and blockedKeywords are isolated per userId and legacy unscoped keys are cleared', () => {
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, next: string) => {
+      map.set(key, next);
+    },
+    removeItem: (key: string) => {
+      map.delete(key);
+    },
+  };
+  map.set('goby.player.danmaku.appearance.v1', JSON.stringify({ blockedKeywords: 'legacy' }));
+  map.set('goby.player.danmaku.autoEnable.v1', '1');
+
+  try {
+    setActivePreferenceUserId(101);
+    saveDanmakuAppearance({ ...DEFAULT_DANMAKU_APPEARANCE, blockedKeywords: 'secret-a' }, storage);
+    saveDanmakuAutoEnable(true, storage);
+    assert.equal(loadDanmakuAppearance(storage).blockedKeywords, 'secret-a');
+    assert.equal(loadDanmakuAutoEnable(storage), true);
+
+    setActivePreferenceUserId(202);
+    assert.equal(loadDanmakuAppearance(storage).blockedKeywords, '');
+    assert.equal(loadDanmakuAutoEnable(storage), false);
+
+    clearLegacyDanmakuPrefs(storage);
+    assert.equal(map.has('goby.player.danmaku.appearance.v1'), false);
+    assert.equal(map.has('goby.player.danmaku.autoEnable.v1'), false);
+    assert.equal(map.has('goby.player.danmaku.appearance.v1:101'), true);
+  } finally {
+    setActivePreferenceUserId(null);
+  }
+});
+

@@ -95,6 +95,7 @@ func TestPG17NativeItemRecommendations(t *testing.T) {
 	}
 	seed(`INSERT INTO catalog_items (id, library_id, kind, title, sort_title, genres)
 		SELECT id, 1, 'movie', 'Related', 'Related', '{aurora}' FROM generate_series(600, 640) AS id`)
+	env.catSvc.InvalidateLibraryDetails(1)
 	if r := read(path); r.Total != 16 {
 		t.Fatalf("expected bounded shelf, got %d", r.Total)
 	}

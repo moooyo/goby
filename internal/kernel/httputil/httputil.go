@@ -11,10 +11,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // MaxJSONBodyBytes caps JSON request bodies accepted by HTTP edge handlers (1 MiB).
 const MaxJSONBodyBytes int64 = 1 << 20
+
+// DefaultJSONReadTimeout bounds how long DecodeJSONBody waits for a slow client
+// to finish sending a JSON request body.
+const DefaultJSONReadTimeout = 15 * time.Second
 
 // ErrUnsupportedMediaType is returned by DecodeJSONBody when a request carries a
 // non-empty Content-Type that is neither application/json nor a +json media type.
@@ -73,6 +78,12 @@ func DecodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, maxBytes in
 	}
 	if maxBytes <= 0 {
 		maxBytes = MaxJSONBodyBytes
+	}
+	if w != nil {
+		rc := http.NewResponseController(w)
+		if err := rc.SetReadDeadline(time.Now().Add(DefaultJSONReadTimeout)); err == nil {
+			defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+		}
 	}
 	limited := http.MaxBytesReader(w, r.Body, maxBytes)
 	raw, err := io.ReadAll(limited)

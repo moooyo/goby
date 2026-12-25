@@ -37,7 +37,7 @@ const (
 	defaultMaxForwardSkipSegments          = 1 // preempt forward jumps skipping >=2 un-encoded segments (>=8s) instead of waiting linearly
 	contendedSequentialBatchSegments       = 2 // bounded sequential batch under contention to amortize encoder cold starts while keeping jump fairness
 	defaultIdleTimeout                     = 30 * time.Second
-	maxSessionBatchTrackers                = 4096
+	maxSessionBatchTrackers                = 32768
 	maxIntentStateEntries                  = 8192
 )
 
@@ -937,7 +937,8 @@ func (s *Scheduler) streamSegment(
 					if req.IntentRevision > sess.intentRev {
 						sess.intentRev = req.IntentRevision
 					}
-					state = s.intentStates[sess.laneKey]
+					prevState := s.intentStates[sess.laneKey]
+					state = prevState
 					if req.SeekByTime && req.IntentRevision > 0 && s.defaultBatchSize() > 1 {
 						state.noteJump(now, req.SegmentIndex)
 					}
@@ -988,8 +989,21 @@ func (s *Scheduler) streamSegment(
 						s.mu.Lock()
 						var oldSt *activeStream
 						superseded := isSubCanceled(subRef.cancelCh) || st.activeSeekEpoch() != nextEpoch
-						if !superseded && sess.stream == st {
-							oldSt = s.detachSessionStreamLocked(sess, true, false)
+						if !superseded {
+							// Restore pre-OpSeek intent state so falling back to Step 3 does not
+							// misclassify this same seek as a rapid back-to-back seek burst.
+							curState := s.intentStates[sess.laneKey]
+							restored := prevState
+							if curState.intentRev > restored.intentRev {
+								restored.intentRev = curState.intentRev
+							}
+							if curState.stoppedRev > restored.stoppedRev {
+								restored.stoppedRev = curState.stoppedRev
+							}
+							s.setIntentStateLocked(sess.laneKey, restored)
+							if sess.stream == st {
+								oldSt = s.detachSessionStreamLocked(sess, true, false)
+							}
 						}
 						s.mu.Unlock()
 						if superseded {
@@ -1280,6 +1294,7 @@ func (s *Scheduler) streamSegment(
 		myProd.phase = producerStarting
 
 		startReq := req
+		startReq.PinBurnAssets = nil
 		if startReq.SegmentIndex < 0 {
 			startReq.SegmentIndex = 0
 		}

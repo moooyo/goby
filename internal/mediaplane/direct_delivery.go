@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -235,6 +236,15 @@ func (s *Service) ServeDerivedBlob(ctx context.Context, w http.ResponseWriter, r
 	return s.serveBlobFrom(ctx, w, r, s.derivedBlobs, blobKey)
 }
 
+func readerModTime(rc io.ReadCloser) time.Time {
+	if st, ok := rc.(interface{ Stat() (os.FileInfo, error) }); ok {
+		if fi, err := st.Stat(); err == nil && fi != nil {
+			return fi.ModTime()
+		}
+	}
+	return time.Time{}
+}
+
 func (s *Service) serveBlobFrom(ctx context.Context, w http.ResponseWriter, r *http.Request, store blob.Store, blobKey string) error {
 	if !blob.IsValidKey(blobKey) {
 		return fmt.Errorf("%w: invalid blob key", ErrInvalidRequest)
@@ -242,13 +252,14 @@ func (s *Service) serveBlobFrom(ctx context.Context, w http.ResponseWriter, r *h
 	if store == nil {
 		return ErrBlobNotFound
 	}
-	info, err := store.Stat(ctx, blobKey)
-	if err != nil {
-		return mapBlobError(err)
-	}
 
 	etag := `"` + blobKey + `"`
-	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+	if r != nil && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		info, err := store.Stat(ctx, blobKey)
+		if err != nil {
+			return mapBlobError(err)
+		}
+		setBlobSecurityHeaders(w)
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", cacheControlImmutable)
 		if !info.ModTime.IsZero() {
@@ -264,20 +275,22 @@ func (s *Service) serveBlobFrom(ctx context.Context, w http.ResponseWriter, r *h
 	}
 	defer func() { _ = rc.Close() }()
 
+	modTime := readerModTime(rc)
 	var sniffBuf [512]byte
 	n, readErr := io.ReadFull(rc, sniffBuf[:])
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
 		return readErr
 	}
 	prefix := sniffBuf[:n]
+	setBlobSecurityHeaders(w)
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", cacheControlImmutable)
-	if !info.ModTime.IsZero() {
-		w.Header().Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
+	if !modTime.IsZero() {
+		w.Header().Set("Last-Modified", modTime.UTC().Format(http.TimeFormat))
 	}
 	w.Header().Set("Content-Type", detectBlobContentType(prefix))
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	if r.Method == http.MethodHead {
+	if r != nil && r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
 		return nil
 	}
@@ -342,13 +355,13 @@ func (s *Service) ServeTrickplayBIF(ctx context.Context, w http.ResponseWriter, 
 		return ErrBlobNotFound
 	}
 
-	info, err := s.derivedBlobs.Stat(ctx, blobKey)
-	if err != nil {
-		return mapBlobError(err)
-	}
-
 	etag := `"` + blobKey + `"`
 	if r != nil && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		info, err := s.derivedBlobs.Stat(ctx, blobKey)
+		if err != nil {
+			return mapBlobError(err)
+		}
+		setBlobSecurityHeaders(w)
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", cacheControlImmutable)
 		if !info.ModTime.IsZero() {
@@ -364,10 +377,12 @@ func (s *Service) ServeTrickplayBIF(ctx context.Context, w http.ResponseWriter, 
 	}
 	defer func() { _ = rc.Close() }()
 
+	modTime := readerModTime(rc)
+	setBlobSecurityHeaders(w)
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", cacheControlImmutable)
-	if !info.ModTime.IsZero() {
-		w.Header().Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
+	if !modTime.IsZero() {
+		w.Header().Set("Last-Modified", modTime.UTC().Format(http.TimeFormat))
 	}
 	w.Header().Set("Content-Type", ContentTypeBIF)
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))

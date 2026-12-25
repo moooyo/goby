@@ -44,11 +44,14 @@ fn emit_link_flags(libs: &[String]) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=font_shims.c");
     println!("cargo:rerun-if-changed=woff2_shim.cpp");
+    println!("cargo:rerun-if-env-changed=GOBY_REQUIRE_ALL_NATIVE_DEPS");
     println!("cargo:rustc-check-cfg=cfg(has_harfbuzz_subset)");
     println!("cargo:rustc-check-cfg=cfg(has_woff2enc)");
 
+    let require_all = env::var("GOBY_REQUIRE_ALL_NATIVE_DEPS").as_deref() == Ok("1");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let cc = env::var("CC").unwrap_or_else(|_| "clang".to_string());
     let mut emitted_out_search = false;
@@ -95,6 +98,10 @@ fn main() {
         println!("cargo:rustc-cfg=has_harfbuzz_subset");
         println!("cargo:rustc-link-lib=static=font_shims");
         emit_link_flags(&hb_libs);
+    } else if require_all {
+        panic!(
+            "GOBY_REQUIRE_ALL_NATIVE_DEPS=1 is set, but pkg-config could not locate required native dependency 'harfbuzz-subset' (install libharfbuzz-dev)"
+        );
     }
 
     // 2. Optional WOFF2 encoder shim (enabled whenever libwoff-dev / libwoff2enc is installed).
@@ -146,5 +153,9 @@ fn main() {
         } else {
             println!("cargo:rustc-link-lib=stdc++");
         }
+    } else if require_all {
+        panic!(
+            "GOBY_REQUIRE_ALL_NATIVE_DEPS=1 is set, but pkg-config could not locate required native dependency 'libwoff2enc' (install libwoff-dev)"
+        );
     }
 }

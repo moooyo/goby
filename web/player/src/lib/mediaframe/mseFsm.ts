@@ -9,6 +9,7 @@
 
 import {
   allEnabledTracksEosAndIdle,
+  allMseBackedTracksEosAndIdle,
   getEnabledTrackKinds,
   isTerminalPhase,
   MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
@@ -56,10 +57,11 @@ function sanitizeMs(value: number | undefined, fallback = 0): number {
   return value;
 }
 
-function makeTrackState(kind: TrackKind, enabled: boolean): TrackFsmState {
+function makeTrackState(kind: TrackKind, enabled: boolean, mseBacked = true): TrackFsmState {
   return {
     kind,
     phase: enabled ? 'idle' : 'disabled',
+    mseBacked: enabled ? mseBacked : false,
     epoch: 0,
     initAppended: false,
     queueIdle: true,
@@ -85,8 +87,8 @@ export function createInitialMseFsmState(config: MseFsmConfig): MseFsmState {
       lastCommitAtMs: -Infinity,
     },
     tracks: {
-      video: makeTrackState('video', config.hasVideo),
-      audio: makeTrackState('audio', config.hasAudio),
+      video: makeTrackState('video', config.hasVideo, true),
+      audio: makeTrackState('audio', config.hasAudio, config.audioMseBacked ?? true),
     },
     fallbackReason: null,
   };
@@ -286,13 +288,20 @@ function startAudioSwitch(
       ...state,
       phase: 'switching',
       epoch: nextEpoch,
-      endOfStreamSignaled: false,
+      endOfStreamSignaled: state.tracks.audio.mseBacked ? false : state.endOfStreamSignaled,
       activeAudioTrackIdx: audioTrackIdx,
       pendingAudioTrackIdx: null,
       tracks: { ...state.tracks, audio: nextAudio },
     },
     effects,
   };
+}
+
+function canFinalizeMseEos(state: MseFsmState): boolean {
+  if (state.seek.pendingSec !== null) return false;
+  if (state.tracks.video.mseBacked && state.pendingVideoVariantIdx !== null) return false;
+  if (state.tracks.audio.mseBacked && state.pendingAudioTrackIdx !== null) return false;
+  return allMseBackedTracksEosAndIdle(state.tracks);
 }
 
 function drainPendingSwitchesOrSettle(
@@ -323,19 +332,27 @@ function drainPendingSwitchesOrSettle(
       ? { ...state, pendingVideoVariantIdx: null, pendingAudioTrackIdx: null }
       : state;
 
-  if (clearedState.seek.pendingSec === null && allEnabledTracksEosAndIdle(clearedState.tracks)) {
-    if (!clearedState.endOfStreamSignaled) {
-      return {
-        state: { ...clearedState, phase: 'ended', endOfStreamSignaled: true },
-        effects: [...effects, { type: 'FINALIZE_END_OF_STREAM' }],
-      };
+  const nextEffects = [...effects];
+  let endOfStreamSignaled = clearedState.endOfStreamSignaled;
+  if (canFinalizeMseEos(clearedState)) {
+    if (!endOfStreamSignaled) {
+      endOfStreamSignaled = true;
+      nextEffects.push({ type: 'FINALIZE_END_OF_STREAM' });
     }
-    return { state: { ...clearedState, phase: 'ended' }, effects };
+  } else {
+    endOfStreamSignaled = false;
+  }
+
+  if (clearedState.seek.pendingSec === null && allEnabledTracksEosAndIdle(clearedState.tracks)) {
+    return {
+      state: { ...clearedState, phase: 'ended', endOfStreamSignaled },
+      effects: nextEffects,
+    };
   }
 
   return {
-    state: { ...clearedState, phase: 'ready', endOfStreamSignaled: false },
-    effects,
+    state: { ...clearedState, phase: 'ready', endOfStreamSignaled },
+    effects: nextEffects,
   };
 }
 
@@ -360,9 +377,9 @@ function commitUnbufferedSeek(
   targetSec: number,
   nowMs: number,
   effects: MseFsmEffect[] = [],
+  videoBuffered = false,
 ): MseFsmTransition {
   const nextEpoch = state.epoch + 1;
-  const enabled = getEnabledTrackKinds(state.tracks);
   const nextVideoIdx =
     state.pendingVideoVariantIdx !== null && state.tracks.video.phase !== 'disabled'
       ? state.pendingVideoVariantIdx
@@ -380,6 +397,49 @@ function commitUnbufferedSeek(
     state.tracks.audio.phase !== 'disabled' &&
     nextAudioIdx !== state.activeAudioTrackIdx;
 
+  // OPT-1: When video is already buffered at targetSec and only Direct-PCM audio
+  // misses (e.g. short rewind beyond the 18s AudioWorklet ring), restart ONLY
+  // audio and verify video supply without aborting/flushing/re-fetching video.
+  const audioOnlyDirectPcmSeek =
+    videoBuffered &&
+    !videoSwitched &&
+    state.tracks.video.phase !== 'disabled' &&
+    state.tracks.audio.phase !== 'disabled' &&
+    !state.tracks.audio.mseBacked;
+
+  if (audioOnlyDirectPcmSeek) {
+    const nextAudio = startTrackForEpoch(state.tracks.audio, nextEpoch, targetSec);
+    effects.push(
+      { type: 'ABORT_ACTIVE_PUMPS', epoch: nextEpoch, tracks: ['audio'] },
+      { type: 'RESET_BUFFERS_AND_SEEK', targetSec, intentId: state.seek.intentId },
+      { type: 'VERIFY_BUFFERED_SUPPLY', targetSec },
+      {
+        type: 'START_TRACK_PUMP',
+        track: 'audio',
+        epoch: nextEpoch,
+        startSec: targetSec,
+        mode: 'seek',
+        audioTrackIdx: nextAudioIdx,
+      },
+    );
+    if (audioSwitched) {
+      effects.push({ type: 'NOTIFY_AUDIO_TRACK_CHANGED', audioTrackIdx: nextAudioIdx });
+    }
+    return {
+      state: {
+        ...state,
+        phase: 'seeking',
+        epoch: nextEpoch,
+        activeAudioTrackIdx: nextAudioIdx,
+        pendingAudioTrackIdx: null,
+        seek: { ...state.seek, pendingSec: null, lastCommitAtMs: nowMs },
+        tracks: { video: state.tracks.video, audio: nextAudio },
+      },
+      effects,
+    };
+  }
+
+  const enabled = getEnabledTrackKinds(state.tracks);
   const nextVideo = startTrackForEpoch(state.tracks.video, nextEpoch, targetSec);
   const nextAudio = startTrackForEpoch(state.tracks.audio, nextEpoch, targetSec);
 
@@ -432,7 +492,10 @@ function commitUnbufferedSeek(
   };
 }
 
-function handleSourceOpen(state: MseFsmState): MseFsmTransition {
+function handleSourceOpen(
+  state: MseFsmState,
+  event: Extract<MseFsmEvent, { type: 'SOURCE_OPEN' }>,
+): MseFsmTransition {
   if (state.phase !== 'opening') {
     return { state, effects: [] };
   }
@@ -451,8 +514,12 @@ function handleSourceOpen(state: MseFsmState): MseFsmTransition {
       ? state.pendingAudioTrackIdx
       : state.activeAudioTrackIdx;
 
+  const baseAudio =
+    event.audioMseBacked !== undefined && state.tracks.audio.phase !== 'disabled'
+      ? { ...state.tracks.audio, mseBacked: event.audioMseBacked }
+      : state.tracks.audio;
   const nextVideo = startTrackForEpoch(state.tracks.video, nextEpoch, state.startSec);
-  const nextAudio = startTrackForEpoch(state.tracks.audio, nextEpoch, state.startSec);
+  const nextAudio = startTrackForEpoch(baseAudio, nextEpoch, state.startSec);
 
   const effects: MseFsmEffect[] = [];
   if (nextVideo.phase !== 'disabled') {
@@ -555,7 +622,7 @@ function handleSeekRequested(
     };
   }
 
-  return commitUnbufferedSeek(nextState, targetSec, nowMs, effects);
+  return commitUnbufferedSeek(nextState, targetSec, nowMs, effects, Boolean(event.videoBuffered));
 }
 
 function handleSeekTimerFired(
@@ -577,23 +644,38 @@ function handleSeekTimerFired(
     );
   }
 
-  return commitUnbufferedSeek(state, targetSec, nowMs);
+  return commitUnbufferedSeek(state, targetSec, nowMs, [], Boolean(event.videoBuffered));
 }
 
 function maybeFinalizeEndOfStream(nextState: MseFsmState): MseFsmTransition {
+  const effects: MseFsmEffect[] = [];
+  let endOfStreamSignaled = nextState.endOfStreamSignaled;
+
+  if (!endOfStreamSignaled && canFinalizeMseEos(nextState)) {
+    endOfStreamSignaled = true;
+    effects.push({ type: 'FINALIZE_END_OF_STREAM' });
+  }
+
   if (
     nextState.seek.pendingSec === null &&
     nextState.pendingVideoVariantIdx === null &&
     nextState.pendingAudioTrackIdx === null &&
-    !nextState.endOfStreamSignaled &&
     allEnabledTracksEosAndIdle(nextState.tracks)
   ) {
     return {
-      state: { ...nextState, phase: 'ended', endOfStreamSignaled: true },
-      effects: [{ type: 'FINALIZE_END_OF_STREAM' }],
+      state: { ...nextState, phase: 'ended', endOfStreamSignaled },
+      effects,
     };
   }
-  return { state: nextState, effects: [] };
+
+  if (endOfStreamSignaled !== nextState.endOfStreamSignaled) {
+    return {
+      state: { ...nextState, endOfStreamSignaled },
+      effects,
+    };
+  }
+
+  return { state: nextState, effects };
 }
 
 function settleIfSeekingOrSwitching(
@@ -607,7 +689,7 @@ function settleIfSeekingOrSwitching(
     if (allEnabledTracksSettled(nextState.tracks)) {
       return drainPendingSwitchesOrSettle(nextState, []);
     }
-    return { state: nextState, effects: [] };
+    return maybeFinalizeEndOfStream(nextState);
   }
   return null;
 }
@@ -652,7 +734,7 @@ export function transitionMseFsm(
     }
 
     case 'SOURCE_OPEN':
-      return handleSourceOpen(state);
+      return handleSourceOpen(state, event);
 
     case 'PLAYING':
       return state.hasPlayedFrame
@@ -811,6 +893,8 @@ export function transitionMseFsm(
       }
       const nextState: MseFsmState = {
         ...state,
+        endOfStreamSignaled:
+          trackState.mseBacked && !event.queueIdle ? false : state.endOfStreamSignaled,
         tracks: {
           ...state.tracks,
           [event.track]: { ...trackState, queueIdle: event.queueIdle },
@@ -842,7 +926,7 @@ export function transitionMseFsm(
           ...state,
           phase: state.phase === 'ended' ? 'ready' : state.phase,
           epoch: nextEpoch,
-          endOfStreamSignaled: false,
+          endOfStreamSignaled: trackState.mseBacked ? false : state.endOfStreamSignaled,
           tracks: { ...state.tracks, [event.track]: nextTrack },
         },
         effects: [{ type: 'ABORT_ACTIVE_PUMPS', epoch: nextEpoch, tracks: [event.track] }],
@@ -891,7 +975,7 @@ export function transitionMseFsm(
           ...state,
           phase: state.phase === 'ended' ? 'ready' : state.phase,
           epoch: nextEpoch,
-          endOfStreamSignaled: false,
+          endOfStreamSignaled: trackState.mseBacked ? false : state.endOfStreamSignaled,
           tracks: { ...state.tracks, [event.track]: nextTrack },
         },
         effects: [

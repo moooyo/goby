@@ -9,16 +9,20 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// StoreConfig separates rebuildable blob storage from optional artwork originals.
+// StoreConfig separates rebuildable blob storage from optional artwork originals
+// and optionally routes custom-blob foreground reads onto a dedicated read pool.
 type StoreConfig struct {
 	BlobDir    string
 	ArtworkDir string
+	ReadPool   *pgxpool.Pool
 }
 
 // ResolveNodeStores is the node's single blob composition point. ArtworkDir
-// opts into storing imported artwork originals outside PostgreSQL.
+// opts into storing imported artwork originals outside PostgreSQL. When
+// cfg.ReadPool is set, custom-blob Get/Stat reads use cfg.ReadPool while
+// writes/GC use pool.
 func ResolveNodeStores(cfg StoreConfig, pool *pgxpool.Pool, custom, derived Store) (Store, Store, Store, error) {
-	if pool != nil {
+	if pool != nil || cfg.ReadPool != nil {
 		dir := cfg.BlobDir
 		if dir == "" {
 			dir = filepath.Join(os.TempDir(), "goby-blobs")
@@ -31,7 +35,11 @@ func ResolveNodeStores(cfg StoreConfig, pool *pgxpool.Pool, custom, derived Stor
 			derived = local
 		}
 		if custom == nil {
-			cached, err := NewDiskReadThroughCache(NewPGCustomBlobStore(pool), filepath.Join(dir, "custom-cache"), DefaultCustomBlobCacheMaxBytes)
+			cached, err := NewDiskReadThroughCache(
+				NewPGCustomBlobStoreWithPools(cfg.ReadPool, pool),
+				filepath.Join(dir, "custom-cache"),
+				DefaultCustomBlobCacheMaxBytes,
+			)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("init custom blob read-through cache: %w", err)
 			}

@@ -1840,3 +1840,126 @@ test('pumpWasmAudioTrack preserves decodePcmStream and transcodeStream across se
   }
 });
 
+test('pumpWasmAudioTrack skips lookahead when hasLookaheadBudget is false and cancels parked lookahead streams on pause', async () => {
+  const origFetch = globalThis.fetch;
+  let openStreams = 0;
+  let maxOpenWhileBlocked = 0;
+  let bufferedAheadSec = 0;
+  let resumeBudget: (() => void) | null = null;
+  let blockedOnPause = false;
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    const match = /\/seg\/(\d+)\.gbra/.exec(url);
+    const idx = Number(match![1]);
+    openStreams += 1;
+    let closed = false;
+    const markClosed = () => {
+      if (!closed) {
+        closed = true;
+        openStreams -= 1;
+      }
+    };
+    const body = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        ctrl.enqueue(new Uint8Array([0x47, 0x42, 0x52, 0x41, idx]));
+        ctrl.close();
+        markClosed();
+      },
+      cancel() {
+        markClosed();
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'X-Goby-Seg-Index': String(idx),
+        'X-Goby-Seg-Count': '3',
+        'X-Goby-Seg-End-MS': String((idx + 1) * 4000),
+      },
+    });
+  }) as typeof fetch;
+
+  try {
+    let initSent = false;
+    const ac = new AbortController();
+    const pumpPromise = pumpWasmAudioTrack({
+      manifest: { duration_ms: 12_000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'ac-3',
+        init_url: '',
+        segment_url_template: '/media/v1/raw/seg/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+      fromMs: 0,
+      signal: ac.signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => !ac.signal.aborted,
+      isInitSent: () => initSent,
+      markInitSent: () => {
+        initSent = true;
+      },
+      hasLookaheadBudget: () => bufferedAheadSec + 4.0 < 7.0,
+      waitForBufferBudget: async (sig) => {
+        if (bufferedAheadSec < 7.0) return;
+        blockedOnPause = true;
+        maxOpenWhileBlocked = Math.max(maxOpenWhileBlocked, openStreams);
+        await new Promise<void>((resolve) => {
+          sig.addEventListener('abort', () => resolve(), { once: true });
+          resumeBudget = () => resolve();
+        });
+      },
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => ({
+        directPcmSupported: true,
+        streamingPcmSupported: true,
+        async transcode() {
+          throw new Error('unused');
+        },
+        async decodePcmStream(body, opts) {
+          const reader = body.getReader();
+          const { value } = await reader.read();
+          await reader.read();
+          const idx = value![4]!;
+          opts.onPcmChunk({
+            channels: [new Float32Array(48_000 * 4), new Float32Array(48_000 * 4)],
+            frames: 48_000 * 4,
+            sampleRate: 48_000,
+            firstPtsMs: idx * 4000,
+          });
+          return { totalBytes: value!.byteLength, emittedChunks: 1 };
+        },
+        reset() {},
+        destroy() {},
+      }),
+      directPcmSink: {
+        sampleRate: 48_000,
+        maxChannels: 2,
+        appendPcmSegment: (seg) => {
+          bufferedAheadSec += seg.frames / seg.sampleRate;
+        },
+      },
+      onEndOfStream: () => {},
+      onFatalError: (r) => assert.fail(`unexpected fatal error: ${r}`),
+    });
+
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && !blockedOnPause) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(blockedOnPause, true);
+    assert.equal(maxOpenWhileBlocked, 0, 'must not park an open unconsumed HTTP stream during pause');
+    assert.equal(openStreams, 0);
+
+    bufferedAheadSec = 2.0;
+    resumeBudget!();
+    await pumpPromise;
+    assert.equal(openStreams, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+

@@ -45,17 +45,24 @@ func pinBurnSubPathLocked(p string) {
 	globalBurnSubPins[filepath.Clean(p)]++
 }
 
-func unpinBurnSubPath(p string) {
+func unpinBurnSubPathLocked(p string) {
 	if p == "" {
 		return
 	}
 	clean := filepath.Clean(p)
-	globalBurnSubMu.Lock()
 	if n := globalBurnSubPins[clean] - 1; n <= 0 {
 		delete(globalBurnSubPins, clean)
 	} else {
 		globalBurnSubPins[clean] = n
 	}
+}
+
+func unpinBurnSubPath(p string) {
+	if p == "" {
+		return
+	}
+	globalBurnSubMu.Lock()
+	unpinBurnSubPathLocked(p)
 	globalBurnSubMu.Unlock()
 }
 
@@ -549,7 +556,21 @@ func (c *BurnSubtitleCache) materializeFonts(
 		globalBurnSubMu.Unlock()
 		return fontsDir, nil
 	}
+	tempPinned := false
+	if existingCount > 0 {
+		// Pin the existing font directory while staging missing fonts outside
+		// globalBurnSubMu so concurrent cache eviction cannot delete already-present files.
+		pinBurnSubPathLocked(fontsDir)
+		tempPinned = true
+	}
 	globalBurnSubMu.Unlock()
+	if tempPinned {
+		defer func() {
+			if tempPinned {
+				unpinBurnSubPath(fontsDir)
+			}
+		}()
+	}
 
 	// Stage all missing embedded fonts and matched shared fonts into a unique
 	// temporary directory outside globalBurnSubMu so heavy disk/blob I/O never
@@ -663,6 +684,10 @@ func (c *BurnSubtitleCache) materializeFonts(
 	}
 
 	if materialized == 0 {
+		if tempPinned {
+			unpinBurnSubPathLocked(fontsDir)
+			tempPinned = false
+		}
 		globalBurnSubMu.Unlock()
 		return "", firstErr
 	}
@@ -676,7 +701,14 @@ func (c *BurnSubtitleCache) materializeFonts(
 		touchBurnSubEntryLocked(baseDir, fontsDir, touchNow)
 	}
 	if pin {
-		pinBurnSubPathLocked(fontsDir)
+		if tempPinned {
+			tempPinned = false
+		} else {
+			pinBurnSubPathLocked(fontsDir)
+		}
+	} else if tempPinned {
+		unpinBurnSubPathLocked(fontsDir)
+		tempPinned = false
 	}
 	needTmpSweep := evictBurnSubCacheLocked(baseDir, fontsDir, burnSubPath, evictBytes, maxFiles, touchNow)
 	globalBurnSubMu.Unlock()

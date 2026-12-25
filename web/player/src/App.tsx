@@ -25,7 +25,15 @@ import {
 } from './lib/api.ts';
 import { warmHardwareDecodeCapabilities } from './lib/capabilities.ts';
 import type { DetailPlaybackSelection } from './lib/detailPlaybackSelection.ts';
-import { parseUserPrefs, toUiPrefsPatch, type UserPlaybackPrefs } from './lib/preferences.ts';
+import {
+  clearLegacyLocalPlaybackPrefs,
+  parseUserPrefs,
+  setActivePreferenceUserId,
+  toUiPrefsPatch,
+  type UserPlaybackPrefs,
+} from './lib/preferences.ts';
+import { clearLegacyTrackMemory } from './lib/trackMemory.ts';
+import { clearLegacyDanmakuPrefs } from './lib/danmaku/appearance.ts';
 import {
   appendToQueue,
   EMPTY_AUDIO_QUEUE,
@@ -195,9 +203,17 @@ export function App() {
   );
 }
 
+function clearLegacyUnscopedPlayerStorage(): void {
+  clearLegacyLocalPlaybackPrefs();
+  clearLegacyTrackMemory();
+  clearLegacyDanmakuPrefs();
+}
+
 function PlayerShell() {
   const queryCache = useQueryCache();
   const [session, setSession] = useState<PlayerAuthSession | null>(() => api.getSession());
+  // Keep user-scoped storage context synchronized synchronously before child routes read preferences.
+  setActivePreferenceUserId(session?.user.id ?? null);
   const [checkingCookieSession, setCheckingCookieSession] = useState<boolean>(
     () => !api.getSession(),
   );
@@ -399,7 +415,9 @@ function PlayerShell() {
   useEffect(() => {
     const syncSession = () => {
       const next = api.getSession();
+      setActivePreferenceUserId(next?.user.id ?? null);
       if (!next) {
+        clearLegacyUnscopedPlayerStorage();
         queryCache.clear();
         setAudioQueue(EMPTY_AUDIO_QUEUE);
       }
@@ -417,6 +435,8 @@ function PlayerShell() {
       .restoreCookieSession(controller.signal)
       .then((restored) => {
         if (!controller.signal.aborted && restored) {
+          setActivePreferenceUserId(restored.user.id);
+          clearLegacyUnscopedPlayerStorage();
           setSession(restored);
         }
       })
@@ -428,29 +448,6 @@ function PlayerShell() {
     return () => controller.abort();
   }, [checkingCookieSession]);
 
-  // Validate stored bearer session on startup via GET /api/v1/auth/me.
-  useEffect(() => {
-    if (!session?.token) return;
-    const controller = new AbortController();
-    api
-      .getMe(controller.signal)
-      .then((me) => {
-        setSession((prev) =>
-          prev
-            ? {
-                ...prev,
-                sessionId: me.session_id,
-                user: me.user,
-              }
-            : prev,
-        );
-      })
-      .catch(() => {
-        // 401 is automatically cleared by the SDK unauthorized handler.
-      });
-    return () => controller.abort();
-  }, [session?.token]);
-
   // Subscribe to native /api/v1/events SSE stream and bridge directly into QueryCache.
   useEffect(() => {
     if (!session) return;
@@ -461,6 +458,8 @@ function PlayerShell() {
       },
       onSessionRevoked: () => {
         api.clearSession();
+        setActivePreferenceUserId(null);
+        clearLegacyUnscopedPlayerStorage();
         queryCache.clear();
         setAudioQueue(EMPTY_AUDIO_QUEUE);
         notify('当前会话已退出登录。');
@@ -512,6 +511,8 @@ function PlayerShell() {
     try {
       await api.logout();
     } finally {
+      setActivePreferenceUserId(null);
+      clearLegacyUnscopedPlayerStorage();
       queryCache.clear();
       setSession(null);
       setAudioQueue(EMPTY_AUDIO_QUEUE);
@@ -586,6 +587,8 @@ function PlayerShell() {
         <Suspense fallback={<RouteLoadingFallback />}>
           <LoginPage
             onAuthenticated={(next) => {
+              setActivePreferenceUserId(next.user.id);
+              clearLegacyUnscopedPlayerStorage();
               queryCache.clear();
               setCheckingCookieSession(false);
               setSession(next);
@@ -792,7 +795,7 @@ function PlayerShell() {
           )}
 
           {route.page === 'settings' && (
-            <SettingsPage session={session} onBack={goBack} onNotify={notify} onLogout={handleLogout} onSwitchUser={handleLogout}
+            <SettingsPage key={session.user.id} session={session} onBack={goBack} onNotify={notify} onLogout={handleLogout} onSwitchUser={handleLogout}
               onOpenRecentItem={(item, series) => navigate({
                 page: 'item', id: series?.id ?? item.id,
                 seasonId: series && item.parent_id !== series.id ? item.parent_id : undefined,
@@ -802,7 +805,7 @@ function PlayerShell() {
 
           {route.page === 'play' && (
             <PlayerPage
-              key="player-page"
+              key={`player-page-${session.user.id}`}
               itemId={route.id}
               assetId={route.assetId}
               versionId={route.versionId}
@@ -823,6 +826,7 @@ function PlayerShell() {
       {audioQueue.items.length > 0 && (
         <Suspense fallback={null}>
           <MusicPlayerBar
+            key={session.user.id}
             queue={audioQueue}
             suspended={route.page === 'play'}
             onChangeQueue={setAudioQueue}

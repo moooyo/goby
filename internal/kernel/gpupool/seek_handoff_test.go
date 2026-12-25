@@ -1031,3 +1031,263 @@ func TestStatelessBoundedLoadAffinitySpreadsHotAssetAndRetireRemovesLiveHelpers(
 		}
 	})
 }
+
+func TestWarmHelperSlotAdmissionPreventsOverAdmission(t *testing.T) {
+	t.Run("one_stateful_plus_three_stateless_saturates_4_slot_helper", func(t *testing.T) {
+		h := &warmHelper{pid: 4001, maxSlots: 4}
+		h.claimSlotLocked(true)
+		for range 3 {
+			if !h.canAcceptLocked(false) {
+				t.Fatal("expected helper with < 4 inFlight to accept stateless job")
+			}
+			h.claimSlotLocked(false)
+		}
+		if h.inFlight != 4 {
+			t.Fatalf("inFlight = %d, want 4", h.inFlight)
+		}
+		if h.canAcceptLocked(false) {
+			t.Fatal("4-slot helper with 1 stateful + 3 stateless must reject 4th stateless job")
+		}
+		if h.canAcceptLocked(true) {
+			t.Fatal("4-slot helper with 1 stateful + 3 stateless must reject stateful job")
+		}
+		if h.hasAnyCapacityLocked() {
+			t.Fatal("4-slot helper at inFlight == 4 must report hasAnyCapacityLocked() == false")
+		}
+	})
+
+	t.Run("four_stateless_jobs_reject_stateful_job_on_4_slot_helper", func(t *testing.T) {
+		h := &warmHelper{pid: 4002, maxSlots: 4}
+		for range 4 {
+			h.claimSlotLocked(false)
+		}
+		if h.canAcceptLocked(true) {
+			t.Fatal("4-slot helper with 4 stateless jobs must reject stateful job")
+		}
+		if h.canAcceptLocked(false) {
+			t.Fatal("4-slot helper with 4 stateless jobs must reject stateless job")
+		}
+		if h.hasAnyCapacityLocked() {
+			t.Fatal("4-slot helper with 4 stateless jobs must report hasAnyCapacityLocked() == false")
+		}
+	})
+
+	t.Run("popIdleLocked_uses_total_inFlight_load_including_stateful_job", func(t *testing.T) {
+		p := New(Config{PoolSize: 2, MaxConcurrentJobsPerHelper: 4, CacheDir: t.TempDir()})
+		hStateful := &warmHelper{pid: 5001, maxSlots: 4}
+		hIdle := &warmHelper{pid: 5002, maxSlots: 4}
+		hStateful.claimSlotLocked(true) // inFlight == 1, statelessInFlight == 0
+
+		p.idleMu.Lock()
+		p.addLiveHelperLocked(hStateful)
+		p.addLiveHelperLocked(hIdle)
+		p.pushIdleLocked(hStateful)
+		p.pushIdleLocked(hIdle)
+
+		// With empty streamKey (no affinity preference), bounded-load selection
+		// must see hStateful.inFlight == 1 > hIdle.inFlight == 0 and pick hIdle.
+		picked, ok := p.popIdleLocked(slotLease{lane: helperwire.LaneInteractive, stateful: false}, "")
+		p.idleMu.Unlock()
+		if !ok || picked != hIdle {
+			t.Fatalf("picked = %v, want idle sibling hIdle (pid=%d)", picked, hIdle.pid)
+		}
+	})
+}
+
+func TestHandle_LateSendSeekFromOldJobDoesNotTargetNewOpRun(t *testing.T) {
+	t.Setenv(envWantSeekMock, "1")
+	p := New(Config{
+		HelperBin:      os.Args[0],
+		HelperArgs:     []string{"-test.run=^TestGPUPoolSeekMockHelper$"},
+		PoolSize:       1,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  2 * time.Second,
+		AcquireWait:    3 * time.Second,
+		CacheDir:       t.TempDir(),
+		Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	})
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = p.Close(context.Background()) }()
+
+	handle, err := p.Checkout(context.Background(), "stream-job-id")
+	if err != nil {
+		t.Fatalf("Checkout: %v", err)
+	}
+	defer handle.Release()
+
+	runOneJob := func(jobName string) (started <-chan struct{}, done <-chan error, out *bytes.Buffer) {
+		st := make(chan struct{})
+		dn := make(chan error, 1)
+		buf := &bytes.Buffer{}
+		go func() {
+			dn <- handle.RunTranscode(context.Background(), helperwire.JobStartPayload{
+				JobID:      jobName,
+				StreamKey:  "stream-job-id",
+				Mode:       "window_cmaf",
+				InputMode:  "local_file",
+				VideoCodec: "h264",
+			}, nil, nil, func(r io.Reader) (bool, error) {
+				b := make([]byte, 128)
+				n, rerr := r.Read(b)
+				if n > 0 {
+					buf.Write(b[:n])
+					close(st)
+				}
+				if rerr != nil && rerr != io.EOF {
+					return false, rerr
+				}
+				_, cerr := io.Copy(buf, r)
+				return false, cerr
+			})
+		}()
+		return st, dn, buf
+	}
+
+	// 1. Start job 1, capture its explicit jobSeq, seek it, and let it complete.
+	st1, dn1, _ := runOneJob("job-1")
+	<-st1
+	job1ID := handle.ActiveJobID()
+	if job1ID == 0 {
+		t.Fatal("expected non-zero ActiveJobID for job 1")
+	}
+	if err := handle.SendSeek(job1ID, helperwire.SeekSpec{StartMS: 4000, StartSeg: 1, SeekEpoch: 1}, nil); err != nil {
+		t.Fatalf("SendSeek(job1): %v", err)
+	}
+	if err := <-dn1; err != nil {
+		t.Fatalf("job 1 failed: %v", err)
+	}
+
+	// 2. Start job 2 on the SAME retained Handle.
+	st2, dn2, out2 := runOneJob("job-2")
+	<-st2
+	job2ID := handle.ActiveJobID()
+	if job2ID == 0 || job2ID == job1ID {
+		t.Fatalf("expected distinct non-zero job2ID != %d, got %d", job1ID, job2ID)
+	}
+
+	// 3. A late SendSeek carrying job1ID MUST be rejected with ErrHelperUnavailable
+	// and MUST NOT disrupt job 2.
+	if err := handle.SendSeek(job1ID, helperwire.SeekSpec{StartMS: 8000, StartSeg: 2, SeekEpoch: 99}, nil); !errors.Is(err, ErrHelperUnavailable) {
+		t.Fatalf("late SendSeek(job1ID=%d) during job2=%d = %v, want ErrHelperUnavailable", job1ID, job2ID, err)
+	}
+
+	// 4. Job 2 must still be waiting for its own seek and complete cleanly with job2ID.
+	if err := handle.SendSeek(job2ID, helperwire.SeekSpec{StartMS: 16000, StartSeg: 4, SeekEpoch: 1}, nil); err != nil {
+		t.Fatalf("SendSeek(job2): %v", err)
+	}
+	if err := <-dn2; err != nil {
+		t.Fatalf("job 2 failed: %v", err)
+	}
+	want := fmt.Sprintf("seek:id=%d:start_ms=16000:start_seg=4", job2ID)
+	if !bytes.Contains(out2.Bytes(), []byte(want)) {
+		t.Fatalf("job 2 output = %q, want substring %q", out2.String(), want)
+	}
+
+	// Released handle must report ActiveJobID() == 0.
+	handle.Release()
+	if got := handle.ActiveJobID(); got != 0 {
+		t.Fatalf("released handle ActiveJobID = %d, want 0", got)
+	}
+}
+
+func TestSanitizedHelperEnvStripsSecretsAndPreservesAllowlist(t *testing.T) {
+	secrets := map[string]string{
+		"PGPASSWORD":         "super-secret-pg-pass",
+		"GOBY_DATABASE_URL":  "postgres://goby:secret@db/goby",
+		"GOBY_TICKET_SECRET": "ticket-hmac-secret",
+		"GOBY_S3_SECRET_KEY": "s3-secret-key",
+		"GOBY_TMDB_API_KEY":  "tmdb-api-key",
+		"GOBY_METRICS_TOKEN": "metrics-bearer-token",
+	}
+	for k, v := range secrets {
+		t.Setenv(k, v)
+	}
+
+	t.Setenv("LIBVA_DRIVER_NAME", "radeonsi")
+	t.Setenv("CUDA_CACHE_PATH", "/tmp/cuda-cache")
+	t.Setenv("GOBY_GPU_CACHE_DIR", "/tmp/goby-gpu-cache")
+	t.Setenv("XDG_CACHE_HOME", "/tmp/old-xdg")
+
+	got := SanitizedHelperEnv([]string{
+		"XDG_CACHE_HOME=/tmp/override-xdg",
+		"MESA_SHADER_CACHE_MAX_SIZE=512M",
+	})
+	if got == nil {
+		t.Fatal("SanitizedHelperEnv must never return nil slice")
+	}
+
+	envMap := make(map[string]string, len(got))
+	for _, kv := range got {
+		k, v, ok := bytes.Cut([]byte(kv), []byte("="))
+		if ok {
+			envMap[string(k)] = string(v)
+		}
+	}
+
+	for k := range secrets {
+		if _, leaked := envMap[k]; leaked {
+			t.Fatalf("secret env var %s leaked into SanitizedHelperEnv", k)
+		}
+	}
+	if envMap["PATH"] == "" {
+		t.Fatal("expected PATH to be preserved in SanitizedHelperEnv")
+	}
+	if envMap["LIBVA_DRIVER_NAME"] != "radeonsi" {
+		t.Fatalf("LIBVA_DRIVER_NAME = %q, want radeonsi", envMap["LIBVA_DRIVER_NAME"])
+	}
+	if envMap["CUDA_CACHE_PATH"] != "/tmp/cuda-cache" {
+		t.Fatalf("CUDA_CACHE_PATH = %q, want /tmp/cuda-cache", envMap["CUDA_CACHE_PATH"])
+	}
+	if envMap["GOBY_GPU_CACHE_DIR"] != "/tmp/goby-gpu-cache" {
+		t.Fatalf("GOBY_GPU_CACHE_DIR = %q, want /tmp/goby-gpu-cache", envMap["GOBY_GPU_CACHE_DIR"])
+	}
+	if envMap["XDG_CACHE_HOME"] != "/tmp/override-xdg" {
+		t.Fatalf("XDG_CACHE_HOME = %q, want /tmp/override-xdg (extra override)", envMap["XDG_CACHE_HOME"])
+	}
+	if envMap["MESA_SHADER_CACHE_MAX_SIZE"] != "512M" {
+		t.Fatalf("MESA_SHADER_CACHE_MAX_SIZE = %q, want 512M", envMap["MESA_SHADER_CACHE_MAX_SIZE"])
+	}
+
+	// End-to-end verification that ProbeHardwareWithHelper and WarmupGPUCaches
+	// strip secrets from real child subprocesses.
+	dumpPath := filepath.Join(t.TempDir(), "child-env.txt")
+	probeScript := filepath.Join(t.TempDir(), "fake-probe.sh")
+	script := fmt.Sprintf("#!/bin/sh\nenv > %q\necho '{\"backend\":\"software\",\"shaders_warmed\":2}'\n", dumpPath)
+	if err := os.WriteFile(probeScript, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake-probe.sh: %v", err)
+	}
+
+	ProbeHardwareWithHelper(context.Background(), probeScript, hwspec.BackendSoftware, "")
+	rawProbeEnv, err := os.ReadFile(dumpPath)
+	if err != nil {
+		t.Fatalf("read probe child env: %v", err)
+	}
+	for k, v := range secrets {
+		if bytes.Contains(rawProbeEnv, []byte(k+"=")) || bytes.Contains(rawProbeEnv, []byte(v)) {
+			t.Fatalf("ProbeHardwareWithHelper leaked secret %s to child process", k)
+		}
+	}
+	if !bytes.Contains(rawProbeEnv, []byte("LIBVA_DRIVER_NAME=radeonsi")) {
+		t.Fatalf("ProbeHardwareWithHelper dropped allowlisted LIBVA_DRIVER_NAME: %s", string(rawProbeEnv))
+	}
+
+	_ = os.Remove(dumpPath)
+	res := WarmupGPUCaches(context.Background(), probeScript, hwspec.HardwareMatrix{Backend: hwspec.BackendVAAPI}, t.TempDir())
+	if res.ShadersWarmed != 2 {
+		t.Fatalf("WarmupGPUCaches ShadersWarmed = %d, want 2", res.ShadersWarmed)
+	}
+	rawWarmEnv, err := os.ReadFile(dumpPath)
+	if err != nil {
+		t.Fatalf("read warmup child env: %v", err)
+	}
+	for k, v := range secrets {
+		if bytes.Contains(rawWarmEnv, []byte(k+"=")) || bytes.Contains(rawWarmEnv, []byte(v)) {
+			t.Fatalf("WarmupGPUCaches leaked secret %s to child process", k)
+		}
+	}
+	if !bytes.Contains(rawWarmEnv, []byte("MESA_SHADER_CACHE_MAX_SIZE=512M")) {
+		t.Fatalf("WarmupGPUCaches missing MESA_SHADER_CACHE_MAX_SIZE overlay: %s", string(rawWarmEnv))
+	}
+}

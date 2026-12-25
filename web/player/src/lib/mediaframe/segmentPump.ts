@@ -249,6 +249,8 @@ export interface SegmentPumpContext {
   readonly isInitSent: () => boolean;
   readonly markInitSent: () => void;
   readonly waitForBufferBudget: (signal: AbortSignal) => Promise<void>;
+  /** Optional lookahead pre-check so WASM lookahead skips speculative fetches that would park over budget. */
+  readonly hasLookaheadBudget?: () => boolean;
   readonly waitForQueueHeadroom?: (signal: AbortSignal) => Promise<void>;
   readonly enqueueAppend: (data: Uint8Array, isInit?: boolean) => void;
   readonly getWasmAudioDecoder: () => WasmAudioDecoder;

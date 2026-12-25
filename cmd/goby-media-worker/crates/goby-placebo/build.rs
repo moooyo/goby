@@ -56,7 +56,10 @@ fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-changed=placebo_shims.h");
     println!("cargo:rerun-if-changed=placebo_shims.c");
+    println!("cargo:rerun-if-env-changed=GOBY_REQUIRE_ALL_NATIVE_DEPS");
 
+    let require_all = env::var("GOBY_REQUIRE_ALL_NATIVE_DEPS").as_deref() == Ok("1");
+    let target_is_linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let mut cflags = run_pkg_config("--cflags", PLACEBO_PKGS);
     let mut libs = run_pkg_config("--libs", PLACEBO_PKGS);
@@ -68,6 +71,11 @@ fn main() {
         cflags.extend(va_cflags);
         cflags.push("-DGOBY_PL_HAVE_VAAPI=1".to_string());
         libs.extend(va_libs);
+    } else if require_all && target_is_linux {
+        panic!(
+            "GOBY_REQUIRE_ALL_NATIVE_DEPS=1 is set on Linux, but pkg-config could not locate required native dependencies {:?} (install libva-dev and libdrm-dev)",
+            VAAPI_PKGS
+        );
     } else {
         cflags.push("-DGOBY_PL_HAVE_VAAPI=0".to_string());
     }

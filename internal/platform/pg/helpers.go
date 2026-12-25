@@ -745,8 +745,9 @@ func EncodeAssetMarkers(markers []AssetMarkerJSON) (string, error) {
 	return string(b), nil
 }
 
-// MergeContainerMarkers replaces container-sourced chapter/intro/credits markers
-// with incoming container markers while preserving manually curated non-chapter markers.
+// MergeContainerMarkers replaces all container-sourced markers (chapters and
+// promoted intro/credits) with incoming container markers while preserving
+// manually curated and auto-detected markers.
 func MergeContainerMarkers(existing, incoming []AssetMarkerJSON) []AssetMarkerJSON {
 	type markerKey struct {
 		kind    string
@@ -759,7 +760,7 @@ func MergeContainerMarkers(existing, incoming []AssetMarkerJSON) []AssetMarkerJS
 		if src == "" {
 			src = "auto"
 		}
-		if src == "container" && (m.Kind == "chapter" || m.Kind == "intro" || m.Kind == "credits") {
+		if src == "container" {
 			continue
 		}
 		m.Source = src

@@ -175,10 +175,15 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			},
 		},
 		{
-			// Embedded UI asset package must never depend on compat adapters.
+			// Embedded UI asset package is a pure static-asset edge with zero domain/platform/API dependencies.
 			pkgPrefix: "internal/webui",
 			forbidden: []string{
+				modulePath + "/internal/platform",
+				modulePath + "/internal/core",
+				modulePath + "/internal/mediaplane",
+				modulePath + "/internal/api",
 				modulePath + "/internal/compat",
+				modulePath + "/internal/archlint",
 			},
 		},
 	}
@@ -833,26 +838,33 @@ func TestAgentsMarkdownBudget(t *testing.T) {
 
 // TestNoWorkstationPathsInDocs prevents developer workstation paths (Windows
 // user/code paths or macOS /Users/<name>/ paths) from being committed into
-// root markdown files or deploy/oci documentation.
+// root markdown files, deploy/oci docs, architecture docs, handoff, or benchmarks.
 func TestNoWorkstationPathsInDocs(t *testing.T) {
 	root := repoRoot(t)
-	patterns := []struct {
-		name string
-		re   *regexp.Regexp
-	}{
-		{
-			name: "Windows workstation path",
-			re:   regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])[a-z]:[/\\](?:users|code)[/\\]`),
-		},
-		{
-			name: "macOS user home path",
-			re:   regexp.MustCompile(`/Users/[A-Za-z0-9._-]+/`),
-		},
+	winPathRe := regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])[a-z]:[/\\](?:users|code)[/\\]`)
+	// Require a non-path boundary before /Users/ so Emby routes like /emby/Users/...
+	// do not false-positive, and ignore known Emby API route segments.
+	macHomeRe := regexp.MustCompile(`(?:^|[^A-Za-z0-9_./-])(/Users/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]*))`)
+	embyUserRouteSegs := map[string]bool{
+		"Me":                 true,
+		"Public":             true,
+		"Query":              true,
+		"AuthenticateByName": true,
+	}
+	embyUserSubroutes := map[string]bool{
+		"Items":         true,
+		"Views":         true,
+		"PlayedItems":   true,
+		"FavoriteItems": true,
+		"PlayingItems":  true,
 	}
 
 	dirs := []string{
 		root,
 		filepath.Join(root, "deploy", "oci"),
+		filepath.Join(root, "docs"),
+		filepath.Join(root, "docs", "architecture"),
+		filepath.Join(root, "docs", "benchmarks"),
 	}
 
 	scanned := 0
@@ -875,10 +887,15 @@ func TestNoWorkstationPathsInDocs(t *testing.T) {
 			rel, _ := filepath.Rel(root, full)
 			rel = filepath.ToSlash(rel)
 			for lineNo, line := range strings.Split(string(data), "\n") {
-				for _, pat := range patterns {
-					if m := pat.re.FindString(line); m != "" {
-						t.Errorf("%s:%d contains forbidden %s %q", rel, lineNo+1, pat.name, strings.TrimSpace(m))
+				if m := winPathRe.FindString(line); m != "" {
+					t.Errorf("%s:%d contains forbidden Windows workstation path %q", rel, lineNo+1, strings.TrimSpace(m))
+				}
+				for _, m := range macHomeRe.FindAllStringSubmatch(line, -1) {
+					userSeg, nextSeg := m[2], m[3]
+					if embyUserRouteSegs[userSeg] || embyUserSubroutes[nextSeg] {
+						continue
 					}
+					t.Errorf("%s:%d contains forbidden macOS user home path %q", rel, lineNo+1, strings.TrimSpace(m[1]))
 				}
 			}
 		}
@@ -978,7 +995,8 @@ func TestComposeEnvParityWithExample(t *testing.T) {
 		t.Fatal("failed to parse services.goby.environment from deploy/oci/compose.yaml")
 	}
 
-	envKeyRe := regexp.MustCompile(`^(GOBY_[A-Z0-9_]+)=`)
+	envKeyRe := regexp.MustCompile(`^(GOBY_[A-Z0-9_]+)=(.*)$`)
+	exampleValues := make(map[string]string)
 	seenRuntime := 0
 	for lineNo, rawLine := range strings.Split(string(exampleBytes), "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -990,6 +1008,7 @@ func TestComposeEnvParityWithExample(t *testing.T) {
 			continue
 		}
 		key := m[1]
+		exampleValues[key] = strings.TrimSpace(m[2])
 		if composeOnly[key] {
 			if !strings.Contains(allCompose, "${"+key) {
 				t.Errorf("deploy/oci/goby.env.example:%d: compose-only var %s is not interpolated in deploy/oci/compose*.yaml", lineNo+1, key)
@@ -1008,5 +1027,52 @@ func TestComposeEnvParityWithExample(t *testing.T) {
 	}
 	if seenRuntime == 0 {
 		t.Fatal("expected at least one runtime GOBY_* variable in deploy/oci/goby.env.example")
+	}
+
+	// Ensure hardware backend/device keys remain blank in goby.env.example so copying
+	// the template never shadows GPU override files (vaapi / qsv / nvenc).
+	for _, mustBeBlank := range []string{"GOBY_HW_BACKEND", "GOBY_HW_DEVICE"} {
+		val, ok := exampleValues[mustBeBlank]
+		if !ok {
+			t.Errorf("deploy/oci/goby.env.example must define %s= (empty) so GPU override defaults work without shadowing", mustBeBlank)
+		} else if val != "" {
+			t.Errorf("deploy/oci/goby.env.example sets %s=%q; leave it empty (%s=) so base compose.yaml defaults to software and GPU override files supply vaapi/qsv/nvenc without shadowing", mustBeBlank, val, mustBeBlank)
+		}
+	}
+
+	// Ensure every GOBY_* key in compose.yaml's services.goby.environment is
+	// referenced in cmd/goby (including cmd/goby/internal/config) or explicitly
+	// allowlisted as a runtime/worker-consumed variable.
+	cmdGobyEnvVars := make(map[string]bool)
+	gobyEnvNameRe := regexp.MustCompile(`^GOBY_[A-Z0-9_]+$`)
+	for _, pf := range loadProdGoFiles(t) {
+		if !isCmdGobyPkg(pf.pkgDir) {
+			continue
+		}
+		ast.Inspect(pf.file, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			s, err := strconv.Unquote(lit.Value)
+			if err == nil && gobyEnvNameRe.MatchString(s) {
+				cmdGobyEnvVars[s] = true
+			}
+			return true
+		})
+	}
+	runtimeWorkerAllowlist := map[string]bool{
+		"GOBY_GPU_CACHE_DIR":    true,
+		"GOBY_MEDIA_WORKER_BIN": true,
+		"GOBY_VIDEO_WORKER_BIN": true,
+		"GOBY_CPU_WORKER_BIN":   true,
+	}
+	for key := range gobyEnv {
+		if !strings.HasPrefix(key, "GOBY_") {
+			continue
+		}
+		if !cmdGobyEnvVars[key] && !runtimeWorkerAllowlist[key] {
+			t.Errorf("deploy/oci/compose.yaml: services.goby.environment.%s is not referenced in cmd/goby/**/*.go or runtimeWorkerAllowlist", key)
+		}
 	}
 }

@@ -4,12 +4,17 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { defineConfig, type Plugin, type ResolvedConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-import { dropLegacyJassubWasm } from './shared/vitePlugins.ts';
+import {
+  createSharedAliases,
+  createSharedRolldownOutput,
+  dropLegacyJassubWasm,
+} from './shared/vitePlugins.ts';
 
 const webDir = fileURLToPath(new URL('.', import.meta.url));
 const sharedDir = fileURLToPath(new URL('./shared', import.meta.url));
 const playerHtmlPath = resolve(webDir, 'player/index.html');
 const adminHtmlPath = resolve(webDir, 'admin/index.html');
+const MIN_PRECOMPRESS_BYTES = 1024;
 
 const COMPRESSIBLE_EXTS = new Set([
   '.js',
@@ -89,12 +94,12 @@ function precompressGzipAssets(): Plugin {
           if (!COMPRESSIBLE_EXTS.has(extname(entry.name).toLowerCase())) {
             continue;
           }
-          if (statSync(full).size === 0) {
+          if (statSync(full).size < MIN_PRECOMPRESS_BYTES) {
             continue;
           }
           const raw = readFileSync(full);
           const gz = gzipSync(raw, { level: 9 });
-          if (gz.length > 0) {
+          if (gz.length > 0 && gz.length < raw.length) {
             writeFileSync(`${full}.gz`, gz);
           }
         }
@@ -114,10 +119,7 @@ export default defineConfig({
     precompressGzipAssets(),
   ],
   resolve: {
-    alias: [
-      { find: /^@goby\/shared$/, replacement: `${sharedDir}/index.ts` },
-      { find: '@goby/shared', replacement: sharedDir },
-    ],
+    alias: createSharedAliases(sharedDir),
   },
   optimizeDeps: { exclude: ['jassub'] },
   build: {
@@ -130,16 +132,7 @@ export default defineConfig({
         player: playerHtmlPath,
         admin: adminHtmlPath,
       },
-      output: {
-        codeSplitting: {
-          groups: [
-            {
-              name: 'react-vendor',
-              test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
-            },
-          ],
-        },
-      },
+      output: createSharedRolldownOutput(),
     },
   },
 });

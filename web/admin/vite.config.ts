@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { frontendContributions } from './build/frontend-contributions.ts';
+import { createSharedAliases, createSharedRolldownOutput } from '../shared/vitePlugins.ts';
 
 const sharedDir = fileURLToPath(new URL('../shared', import.meta.url));
 
@@ -9,10 +10,7 @@ export default defineConfig(({ command }) => ({
   plugins: [react(), frontendContributions()],
   base: command === 'build' ? '/admin/' : '/',
   resolve: {
-    alias: [
-      { find: /^@goby\/shared$/, replacement: `${sharedDir}/index.ts` },
-      { find: '@goby/shared', replacement: sharedDir },
-    ],
+    alias: createSharedAliases(sharedDir),
   },
   build: {
     outDir: 'dist',
@@ -20,16 +18,7 @@ export default defineConfig(({ command }) => ({
     sourcemap: false,
     assetsInlineLimit: 0,
     rolldownOptions: {
-      output: {
-        codeSplitting: {
-          groups: [
-            {
-              name: 'react-vendor',
-              test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
-            },
-          ],
-        },
-      },
+      output: createSharedRolldownOutput(),
     },
   },
   server: {

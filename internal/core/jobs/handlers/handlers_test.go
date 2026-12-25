@@ -3,6 +3,9 @@ package handlers
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -773,3 +776,225 @@ func TestApplyLibraryScanCatalogRefreshAvoidsDuplicateRefreshWithNotifier(t *tes
 		t.Fatalf("without Notifier: RefreshLibrary calls = %d, want 2 (large + missing, not small delta)", got)
 	}
 }
+
+type stubRecordingSubAndMarkerStore struct {
+	chaptersCalls int
+	lastChapters  []probe.ChapterFacts
+}
+
+func (s *stubRecordingSubAndMarkerStore) ReplaceSidecarSubtitles(context.Context, int64, int32, string, []media.ExternalSubtitleRecord) (bool, error) {
+	return false, nil
+}
+
+func (s *stubRecordingSubAndMarkerStore) SetEmbeddedSubtitleBlobAndCodec(context.Context, int64, int32, int, string, string) error {
+	return nil
+}
+
+func (s *stubRecordingSubAndMarkerStore) ReplaceContainerChapters(_ context.Context, _ int64, chapters []probe.ChapterFacts) error {
+	s.chaptersCalls++
+	s.lastChapters = slices.Clone(chapters)
+	return nil
+}
+
+type staticMarkerCatalogRepo struct {
+	catalog.UnimplementedRepository
+	markers []catalog.MediaMarker
+}
+
+func (r *staticMarkerCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
+	return &catalog.ItemDetail{
+		ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 3, Kind: catalog.KindMovie, Title: "Chapters"},
+		Markers:     r.markers,
+	}, nil
+}
+
+func TestDeriveUnextractedEmbeddedSubIndicesFiltersEligibleTextTracks(t *testing.T) {
+	got := deriveUnextractedEmbeddedSubIndices(media.AssetMeta{
+		Subtitles: []media.SubtitleMeta{
+			{Index: 2, Codec: "subrip", IsExternal: false, BlobKey: ""},
+			{Index: 3, Codec: "ass", IsExternal: false, BlobKey: "already-extracted"},
+			{Index: 4, Codec: "srt", IsExternal: true, BlobKey: ""},
+			{Index: 5, Codec: "hdmv_pgs_subtitle", IsExternal: false, BlobKey: ""},
+			{Index: 6, Codec: "dvdsub", IsExternal: false, BlobKey: ""},
+			{Index: 7, Codec: "mov_text", IsExternal: false, BlobKey: ""},
+		},
+	})
+	if !slices.Equal(got, []int{2, 7}) {
+		t.Fatalf("deriveUnextractedEmbeddedSubIndices = %v, want [2 7]", got)
+	}
+}
+
+func TestRunAssetLocalIngestReturnsTransientSubtitleErrAfterProbeAndDerivesOnRetry(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "film.mkv"), []byte("mkv-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := storage.NewPOSIXBackend(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	// Closed gpupool deterministically produces transient ErrHelperUnavailable.
+	closedPool := gpupool.New(gpupool.Config{HelperBin: "/nonexistent/goby-cpu-worker", PoolSize: 1})
+	_ = closedPool.Close(ctx)
+	subPipe := media.NewSubtitlePipeline(media.SubtitlePipelineConfig{
+		Blobs:  blob.NewMemoryStore(),
+		BGPool: closedPool,
+	})
+	subStore := &stubRecordingSubAndMarkerStore{}
+
+	// 1. Attempt 1: inline probe succeeds (alreadyProbed=true) and discovers embedded
+	//    text subtitle index 2; transient ExtractEmbeddedSubtitles error MUST propagate
+	//    so AssetLocalIngestSweeper backs off and retries instead of marking done.
+	resolver1 := &countingAssetResolver{
+		backend: backend,
+		meta: media.AssetMeta{
+			AssetID:       91,
+			LibraryID:     3,
+			ItemID:        501,
+			RelPath:       "film.mkv",
+			MediaRevision: 1,
+			ProbeSource:   probe.SourcePending,
+		},
+	}
+	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Prober: &stubLocalIngestProber{
+			facts: probe.AssetFacts{
+				Container:   "mkv",
+				DurationMS:  60_000,
+				ProbeSource: probe.SourceRust,
+				Streams: []probe.StreamFacts{
+					{Index: 0, Kind: probe.KindVideo, Codec: "h264"},
+					{Index: 2, Kind: probe.KindSubtitle, Codec: "subrip"},
+				},
+			},
+		},
+		ProbeRepo:     &stubLocalIngestProbeRepo{itemIDs: []int64{501}},
+		AssetResolver: resolver1,
+	})
+	err = RunAssetLocalIngest(ctx, Deps{
+		AssetResolver:         resolver1,
+		Analyzer:              analyzer,
+		Subtitles:             subPipe,
+		ExternalSubtitleStore: subStore,
+	}, ingest.AssetLocalIngestPayload{
+		LibraryID:     3,
+		AssetID:       91,
+		ItemID:        501,
+		RelPath:       "film.mkv",
+		MediaRevision: 1,
+		NeedsProbe:    true,
+	})
+	if !errors.Is(err, gpupool.ErrHelperUnavailable) {
+		t.Fatalf("attempt 1 (alreadyProbed=true) err = %v, want ErrHelperUnavailable", err)
+	}
+
+	// 2. Attempt 2 (retry): asset is now already probed (ProbeSource=rust, NeedsProbe=false,
+	//    EmbeddedStreamIndices empty). RunAssetLocalIngest must derive unextracted embedded
+	//    text subtitle index 2 from asset.Subtitles and attempt extraction.
+	resolver2 := &countingAssetResolver{
+		backend: backend,
+		meta: media.AssetMeta{
+			AssetID:       91,
+			LibraryID:     3,
+			ItemID:        501,
+			RelPath:       "film.mkv",
+			DurationMS:    60_000,
+			MediaRevision: 1,
+			ProbeSource:   probe.SourceRust,
+			Subtitles: []media.SubtitleMeta{
+				{Index: 2, Codec: "subrip", IsExternal: false, BlobKey: ""},
+			},
+		},
+	}
+	err = RunAssetLocalIngest(ctx, Deps{
+		AssetResolver:         resolver2,
+		Subtitles:             subPipe,
+		ExternalSubtitleStore: subStore,
+	}, ingest.AssetLocalIngestPayload{
+		LibraryID:     3,
+		AssetID:       91,
+		ItemID:        501,
+		RelPath:       "film.mkv",
+		MediaRevision: 1,
+		NeedsProbe:    false,
+	})
+	if !errors.Is(err, gpupool.ErrHelperUnavailable) {
+		t.Fatalf("attempt 2 (derived embedded indices) err = %v, want ErrHelperUnavailable", err)
+	}
+
+	// 3. Once all embedded text tracks have BlobKey populated, retry skips extraction cleanly.
+	resolver2.meta.Subtitles[0].BlobKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if err := RunAssetLocalIngest(ctx, Deps{
+		AssetResolver:         resolver2,
+		Subtitles:             subPipe,
+		ExternalSubtitleStore: subStore,
+	}, ingest.AssetLocalIngestPayload{
+		LibraryID:     3,
+		AssetID:       91,
+		ItemID:        501,
+		RelPath:       "film.mkv",
+		MediaRevision: 1,
+		NeedsProbe:    false,
+	}); err != nil {
+		t.Fatalf("already-extracted retry err = %v, want nil", err)
+	}
+}
+
+func TestRunAssetLocalIngestRunsStep3ChaptersWhenAlreadyProbed(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	resolver := &countingAssetResolver{
+		backend: mem,
+		meta: media.AssetMeta{
+			AssetID:       95,
+			LibraryID:     3,
+			ItemID:        505,
+			RelPath:       "syncprobed.mkv",
+			DurationMS:    120_000,
+			MediaRevision: 1,
+			ProbeSource:   probe.SourceRust,
+		},
+	}
+	prober := &failOnceIngestProber{}
+	subStore := &stubRecordingSubAndMarkerStore{}
+	catSvc := catalog.NewService(&staticMarkerCatalogRepo{
+		markers: []catalog.MediaMarker{
+			{AssetID: 95, Kind: "chapter", StartMS: 0, EndMS: 90_000, Title: "Opening", Source: "container"},
+			{AssetID: 95, Kind: "chapter", StartMS: 90_000, EndMS: 120_000, Title: "Main", Source: "container"},
+		},
+	})
+	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Prober:        prober,
+		ProbeRepo:     &stubLocalIngestProbeRepo{itemIDs: []int64{505}},
+		AssetResolver: resolver,
+	})
+
+	if err := RunAssetLocalIngest(ctx, Deps{
+		Catalog:               catSvc,
+		AssetResolver:         resolver,
+		Analyzer:              analyzer,
+		ExternalSubtitleStore: subStore,
+	}, ingest.AssetLocalIngestPayload{
+		LibraryID:     3,
+		AssetID:       95,
+		ItemID:        505,
+		RelPath:       "syncprobed.mkv",
+		MediaRevision: 1,
+		NeedsProbe:    false,
+	}); err != nil {
+		t.Fatalf("RunAssetLocalIngest(NeedsProbe=false): %v", err)
+	}
+	if prober.calls != 0 {
+		t.Fatalf("prober.calls = %d, want 0 (existing container chapters reused from catalog)", prober.calls)
+	}
+	if subStore.chaptersCalls != 1 || len(subStore.lastChapters) != 2 || subStore.lastChapters[0].Title != "Opening" {
+		t.Fatalf("Step 3 did not run AnalyzeChaptersAndMarkers with existing chapters: calls=%d chapters=%+v",
+			subStore.chaptersCalls, subStore.lastChapters)
+	}
+}
+

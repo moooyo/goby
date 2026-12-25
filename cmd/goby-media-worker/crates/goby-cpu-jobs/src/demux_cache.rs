@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use goby_helper_wire::{IndexKeyframe, IndexSegmentSpec, JobResult};
 use goby_mediaframe::Codec;
@@ -61,6 +62,9 @@ const UNSUPPORTED_ENTRY_BYTES: usize = 64;
 const COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
 /// Maximum span (4 MiB) of a single coalesced `pread` batch.
 const COALESCE_MAX_SPAN_BYTES: usize = 4 * 1024 * 1024;
+/// Adaptive small refill size (8 KiB) used by `BufferedPread` after jumping past
+/// `buf_end` (e.g. skipping large non-target video blocks during MKV audio remux).
+const ADAPTIVE_SKIP_REFILL_BYTES: usize = 8 * 1024;
 
 // ---------------------------------------------------------------------------
 // File identity & bounded LRU container index cache
@@ -120,6 +124,7 @@ struct CacheEntry {
     value: CachedContainer,
     bytes: usize,
     tick: u64,
+    last_used: Instant,
 }
 
 struct InFlightState {
@@ -283,19 +288,25 @@ impl DemuxCache {
 
     pub fn get(&mut self, key: &FileIdentity) -> Option<CachedContainer> {
         let tick = self.next_tick();
+        let now = Instant::now();
         let value = {
             let entry = self.entries.get_mut(key)?;
             entry.tick = tick;
-            let actual_bytes = entry
-                .value
-                .estimated_heap_bytes()
-                .max(UNSUPPORTED_ENTRY_BYTES);
-            if actual_bytes > entry.bytes {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(entry.bytes)
-                    .saturating_add(actual_bytes);
-                entry.bytes = actual_bytes;
+            entry.last_used = now;
+            // Only MP4 tracks mutate their heap footprint lazily after parse
+            // (expanding `OnceLock<Mp4SampleTable>` and reclaiming `raw_stbl`).
+            if matches!(entry.value, CachedContainer::Mp4(_)) {
+                let actual_bytes = entry
+                    .value
+                    .estimated_heap_bytes()
+                    .max(UNSUPPORTED_ENTRY_BYTES);
+                if actual_bytes != entry.bytes {
+                    self.total_bytes = self
+                        .total_bytes
+                        .saturating_sub(entry.bytes)
+                        .saturating_add(actual_bytes);
+                    entry.bytes = actual_bytes;
+                }
             }
             entry.value.clone()
         };
@@ -320,10 +331,32 @@ impl DemuxCache {
                 value,
                 bytes,
                 tick,
+                last_used: Instant::now(),
             },
         );
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.evict_if_needed(&key);
+    }
+
+    /// Evicts entries whose `last_used` timestamp is older than `ttl`, returning
+    /// the number of evicted entries.
+    pub fn evict_expired(&mut self, ttl: Duration) -> usize {
+        self.evict_expired_at(Instant::now(), ttl)
+    }
+
+    fn evict_expired_at(&mut self, now: Instant, ttl: Duration) -> usize {
+        let before = self.entries.len();
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, entry| {
+            if now.saturating_duration_since(entry.last_used) >= ttl {
+                removed_bytes = removed_bytes.saturating_add(entry.bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        before - self.entries.len()
     }
 
     fn evict_if_needed(&mut self, keep: &FileIdentity) {
@@ -386,6 +419,16 @@ pub fn get_or_parse_container(file: &File) -> Option<CachedContainer> {
     Some(DemuxCache::get_or_parse_with(global_cache(), id, || {
         parse_container_uncached(file, id.size)
     }))
+}
+
+/// Evicts container index entries from the worker-wide `DemuxCache` that have
+/// been unused for at least `ttl`, freeing cached `moov`/`Cues` RAM when idle.
+pub fn evict_expired_containers(ttl: Duration) -> usize {
+    let Some(cache) = GLOBAL_DEMUX_CACHE.get() else {
+        return 0;
+    };
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.evict_expired(ttl)
 }
 
 fn parse_container_uncached(file: &File, file_size: u64) -> (CachedContainer, usize) {
@@ -484,6 +527,7 @@ pub struct BufferedPread<'a> {
     buf: Vec<u8>,
     buf_start: u64,
     buf_len: usize,
+    small_refill: bool,
 }
 
 impl<'a> BufferedPread<'a> {
@@ -495,7 +539,13 @@ impl<'a> BufferedPread<'a> {
             buf: vec![0u8; buf_cap.max(4096)],
             buf_start: 0,
             buf_len: 0,
+            small_refill: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_buf_len(&self) -> usize {
+        self.buf_len
     }
 
     #[inline]
@@ -510,12 +560,22 @@ impl<'a> BufferedPread<'a> {
 
     #[inline]
     pub fn seek_to(&mut self, offset: u64) {
-        self.pos = offset.min(self.file_size);
+        let target = offset.min(self.file_size);
+        let buf_end = self.buf_start.saturating_add(self.buf_len as u64);
+        if self.buf_len > 0 && (target < self.buf_start || target > buf_end) {
+            self.small_refill = true;
+        }
+        self.pos = target;
     }
 
     #[inline]
     pub fn skip(&mut self, n: u64) {
-        self.pos = self.pos.saturating_add(n).min(self.file_size);
+        let target = self.pos.saturating_add(n).min(self.file_size);
+        let buf_end = self.buf_start.saturating_add(self.buf_len as u64);
+        if self.buf_len > 0 && target > buf_end {
+            self.small_refill = true;
+        }
+        self.pos = target;
     }
 
     /// Ensures at least `min_bytes` (clamped to remaining file bytes) are
@@ -532,7 +592,16 @@ impl<'a> BufferedPread<'a> {
             let rel = (self.pos - self.buf_start) as usize;
             return Ok(&self.buf[rel..self.buf_len]);
         }
-        let to_read = (self.buf.len() as u64).min(rem) as usize;
+        if self.buf_len > 0 && self.pos == buf_end {
+            // Sequential advance past the previous window: restore full refill size.
+            self.small_refill = false;
+        }
+        let refill_cap = if self.small_refill {
+            ADAPTIVE_SKIP_REFILL_BYTES.max(want).min(self.buf.len())
+        } else {
+            self.buf.len()
+        };
+        let to_read = (refill_cap as u64).min(rem) as usize;
         let n = read_some_at(self.file, self.pos, &mut self.buf[..to_read])?;
         self.buf_start = self.pos;
         self.buf_len = n;
@@ -543,6 +612,7 @@ impl<'a> BufferedPread<'a> {
     /// first) and advances `self.pos` by `len`.
     pub fn read_exact_into(&mut self, len: usize, dst: &mut Vec<u8>) -> io::Result<()> {
         dst.clear();
+        self.small_refill = false;
         if len == 0 {
             return Ok(());
         }
@@ -1311,5 +1381,63 @@ mod tests {
         // Packet 1 back-patched to next_dts (51072) - 49536 = 1536
         assert_eq!(u32::from_be_bytes([out[45], out[46], out[47], out[48]]), 1536);
         assert_eq!(u32::from_be_bytes([out[49], out[50], out[51], out[52]]), 4);
+    }
+
+    #[test]
+    fn demux_cache_evicts_expired_entries_and_updates_total_bytes() {
+        let mut cache = DemuxCache::new(16, 1024 * 1024);
+        let k1 = fid(101);
+        let k2 = fid(102);
+        cache.insert(k1, CachedContainer::Unsupported, 500);
+        cache.insert(k2, CachedContainer::Unsupported, 200);
+        assert_eq!(cache.total_bytes(), 700);
+
+        // Age k2 past the TTL while keeping k1 fresh.
+        let now = Instant::now();
+        cache.entries.get_mut(&k1).unwrap().last_used = now;
+        cache.entries.get_mut(&k2).unwrap().last_used =
+            now.checked_sub(Duration::from_secs(600)).unwrap_or(now);
+
+        let evicted = cache.evict_expired_at(now, Duration::from_secs(300));
+        assert_eq!(evicted, 1);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 500);
+        assert!(cache.entries.contains_key(&k1));
+        assert!(!cache.entries.contains_key(&k2));
+    }
+
+    #[test]
+    fn buffered_pread_uses_8k_refill_after_skip_and_restores_full_window_on_sequential_read() {
+        let tmp = std::env::temp_dir().join(format!(
+            "goby-demux-cache-adaptive-pread-{}.bin",
+            std::process::id()
+        ));
+        let data: Vec<u8> = (0..512_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&tmp, &data).unwrap();
+        let file = OpenOptions::new().read(true).open(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut bp = BufferedPread::new(&file, data.len() as u64, 0, 64 * 1024);
+        // 1. Initial sequential peek fills the full 64 KiB buffer.
+        assert_eq!(&bp.peek(12).unwrap()[..12], &data[0..12]);
+        assert_eq!(bp.last_buf_len(), 64 * 1024);
+
+        // 2. Jumping past buf_end (simulating skipping a 200 KiB video block) drops refill to 8 KiB.
+        bp.seek_to(200_000);
+        assert_eq!(&bp.peek(12).unwrap()[..12], &data[200_000..200_012]);
+        assert_eq!(bp.last_buf_len(), ADAPTIVE_SKIP_REFILL_BYTES);
+
+        // 3. Another large skip stays in 8 KiB adaptive mode.
+        bp.skip(100_000);
+        assert_eq!(&bp.peek(12).unwrap()[..12], &data[300_000..300_012]);
+        assert_eq!(bp.last_buf_len(), ADAPTIVE_SKIP_REFILL_BYTES);
+
+        // 4. Sequential advance to buf_end (or reading a target block) restores full 64 KiB refill.
+        bp.skip(ADAPTIVE_SKIP_REFILL_BYTES as u64);
+        assert_eq!(
+            &bp.peek(12).unwrap()[..12],
+            &data[300_000 + ADAPTIVE_SKIP_REFILL_BYTES..300_012 + ADAPTIVE_SKIP_REFILL_BYTES]
+        );
+        assert_eq!(bp.last_buf_len(), 64 * 1024);
     }
 }

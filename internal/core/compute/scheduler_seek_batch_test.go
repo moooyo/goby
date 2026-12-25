@@ -3,12 +3,15 @@ package compute
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -842,4 +845,358 @@ func TestSchedulerBatchLanesIsolationAndCapacity(t *testing.T) {
 		}
 		sched2.mu.RUnlock()
 	})
+}
+
+type failingSeekBatchRunner struct {
+	mu           sync.Mutex
+	dispatched   []SegmentRequest
+	firstStarted chan struct{}
+	firstOnce    sync.Once
+}
+
+func (r *failingSeekBatchRunner) BatchSize() int { return 4 }
+
+func (r *failingSeekBatchRunner) RunStreamFrames(_ context.Context, _ SegmentRequest, _ func(int, mediaframe.Header, []byte, bool) error) error {
+	return errors.New("expected RunSeekableStreamWithHandle")
+}
+
+func (r *failingSeekBatchRunner) RunSeekableStreamWithHandle(
+	ctx context.Context,
+	req SegmentRequest,
+	handle *gpupool.Handle,
+	onLiveSeek func(LiveSeekController),
+	emitPart func(int, StreamPart, bool) error,
+) (*gpupool.Handle, error) {
+	r.mu.Lock()
+	r.dispatched = append(r.dispatched, req)
+	callNum := len(r.dispatched)
+	r.mu.Unlock()
+
+	if callNum == 1 && onLiveSeek != nil {
+		onLiveSeek(seekFuncController(func(_ helperwire.SeekSpec) error {
+			return gpupool.ErrHelperUnavailable
+		}))
+		defer onLiveSeek(nil)
+	}
+	if err := emitPart(-1, StreamPart{Header: mediaframe.Header{Type: mediaframe.TypeInit}, Data: []byte("init")}, true); err != nil {
+		return handle, err
+	}
+	limit := 4
+	if req.MaxBatchSegments > 0 && req.MaxBatchSegments < limit {
+		limit = req.MaxBatchSegments
+	}
+	if callNum == 1 {
+		if err := emitPart(req.SegmentIndex, StreamPart{
+			Header: mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart},
+			Data:   []byte(fmt.Sprintf("seg-%d", req.SegmentIndex)),
+		}, true); err != nil {
+			return handle, err
+		}
+		r.firstOnce.Do(func() { close(r.firstStarted) })
+		<-ctx.Done()
+		return handle, ctx.Err()
+	}
+	for seg := req.SegmentIndex; seg < req.SegmentIndex+limit; seg++ {
+		if err := emitPart(seg, StreamPart{
+			Header: mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart},
+			Data:   []byte(fmt.Sprintf("seg-%d", seg)),
+		}, true); err != nil {
+			return handle, err
+		}
+	}
+	return handle, nil
+}
+
+// TestSchedulerOpSeekFallbackRestoresIntentStateWithoutFalseBurstClamp verifies
+// that when Step 2b SendSeek fails and falls back to Step 3, pre-OpSeek intent
+// state is restored so Step 3 does not falsely burst-clamp the single seek to 1 segment.
+func TestSchedulerOpSeekFallbackRestoresIntentStateWithoutFalseBurstClamp(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer cache.Close()
+
+	runner := &failingSeekBatchRunner{
+		firstStarted: make(chan struct{}),
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:    2,
+		BatchSegments:   4,
+		SeekBurstWindow: 300 * time.Millisecond,
+		IdleTimeout:     -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	sched.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	req0 := SegmentRequest{
+		SessionID:       901,
+		IntentRevision:  1,
+		AssetID:         9101,
+		MediaRevision:   1,
+		ProfileHash:     "1080p",
+		Track:           "video",
+		SegmentIndex:    0,
+		GridDurationMS:  4000,
+		TotalDurationMS: 120_000,
+		Mode:            ModeWindowCMAF,
+	}
+	if _, err := sched.FetchSegment(ctx, req0); err != nil {
+		t.Fatalf("FetchSegment(0): %v", err)
+	}
+	<-runner.firstStarted
+
+	// Advance well past SeekBurstWindow and perform a single non-sequential seek to seg 10.
+	// Step 2b SendSeek fails -> falls back to Step 3; Step 3 MUST NOT burst-clamp to MaxBatchSegments=1!
+	nowMu.Lock()
+	now = now.Add(2 * time.Second)
+	nowMu.Unlock()
+
+	req10 := req0
+	req10.SegmentIndex = 10
+	req10.IntentRevision = 2
+	got, err := sched.FetchSegment(ctx, req10)
+	if err != nil || string(got) != "seg-10" {
+		t.Fatalf("FetchSegment(10) = (%q, %v), want (seg-10, nil)", string(got), err)
+	}
+	waitForCondition(t, 2*time.Second, "fallback batch emits all 4 segments [10..13]", func() bool {
+		return segcache.Resident(cache, req10.CacheKey(13))
+	})
+
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	if len(runner.dispatched) != 2 {
+		t.Fatalf("dispatched count = %d, want 2", len(runner.dispatched))
+	}
+	if runner.dispatched[1].MaxBatchSegments == 1 {
+		t.Fatalf("Step 3 fallback was falsely burst-clamped to MaxBatchSegments=1: %+v", runner.dispatched[1])
+	}
+}
+
+// TestSchedulerWarmBatchPrefetchFastPathSkipsExclusiveLock verifies OPT-1:
+// maxSessionBatchTrackers == 32768, and warm in-window hits (below watermark,
+// at watermark with already-resident next batch, and past watermark when
+// already prefetched) never acquire exclusive Scheduler.mu.Lock().
+func TestSchedulerWarmBatchPrefetchFastPathSkipsExclusiveLock(t *testing.T) {
+	if maxSessionBatchTrackers != 32768 {
+		t.Fatalf("maxSessionBatchTrackers = %d, want 32768", maxSessionBatchTrackers)
+	}
+	cache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer cache.Close()
+
+	runner := &benchStreamRunner{payload: []byte("seg"), hold: false}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:  2,
+		BatchSegments: 4,
+		IdleTimeout:   -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	baseReq := SegmentRequest{
+		SessionID:       950,
+		IntentRevision:  1,
+		AssetID:         9501,
+		MediaRevision:   1,
+		ProfileHash:     "1080p",
+		Track:           "video",
+		SegmentIndex:    0,
+		GridDurationMS:  4000,
+		TotalDurationMS: 120_000,
+		Mode:            ModeWindowCMAF,
+	}
+	sKey := streamIdentityFor(baseReq)
+
+	// Populate current batch [0..3] and next batch [4..7] in segcache.
+	for i := range 8 {
+		if err := cache.Put(context.Background(), baseReq.CacheKey(i), []byte("warm")); err != nil {
+			t.Fatalf("cache.Put(%d): %v", i, err)
+		}
+	}
+	sched.mu.Lock()
+	sched.recordBatchWindowLocked(baseReq.SessionID, sKey, 0, 4, 1)
+	sched.mu.Unlock()
+
+	// Hold sched.mu.RLock() while invoking maybePrefetchNextBatch for segments 0, 1, 2, 3.
+	// Any attempt to acquire exclusive sched.mu.Lock() would deadlock and fail the timeout!
+	sched.mu.RLock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, seg := range []int{0, 1, 2, 3} {
+			r := baseReq
+			r.SegmentIndex = seg
+			sched.maybePrefetchNextBatch(r, sKey)
+		}
+	}()
+	select {
+	case <-done:
+		sched.mu.RUnlock()
+	case <-time.After(2 * time.Second):
+		sched.mu.RUnlock()
+		t.Fatal("maybePrefetchNextBatch attempted exclusive Scheduler.mu.Lock() on warm in-window hits")
+	}
+
+	// Also verify already-prefetched segment 3 exits under RLock even when seg 4 is cold.
+	if err := cache.DeletePrefix(context.Background(), baseReq.AssetID, baseReq.MediaRevision); err != nil {
+		t.Fatalf("DeletePrefix: %v", err)
+	}
+	sched.mu.Lock()
+	sched.sessionBatches[sessionStreamKey{sessionID: baseReq.SessionID, streamKey: sKey}].prefetchedStart = 4
+	sched.mu.Unlock()
+
+	sched.mu.RLock()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		r := baseReq
+		r.SegmentIndex = 3
+		sched.maybePrefetchNextBatch(r, sKey)
+	}()
+	select {
+	case <-done2:
+		sched.mu.RUnlock()
+	case <-time.After(2 * time.Second):
+		sched.mu.RUnlock()
+		t.Fatal("maybePrefetchNextBatch attempted exclusive Scheduler.mu.Lock() when prefetchedStart >= batchStart+batchLen")
+	}
+}
+
+// TestSchedulerPrefetchWarmStreamKeyAndSinglePinBurnAssets verifies OPT-3:
+// Scheduler clears startReq.PinBurnAssets after acquiring its stream-scoped pin
+// (avoiding redundant re-pinning in runners), and background prefetch streams
+// preserve warmStreamKey for warm worker affinity on release.
+func TestSchedulerPrefetchWarmStreamKeyAndSinglePinBurnAssets(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer cache.Close()
+
+	var (
+		pinCalls      atomic.Int32
+		releaseCalls  atomic.Int32
+		runnerSawPin  atomic.Int32
+		pfWarmKeyCh   = make(chan string, 1)
+		pfReleaseGate = make(chan struct{})
+		sched         *Scheduler
+	)
+	runner := &g4GatedRunner{
+		onStart: func(_ context.Context, req SegmentRequest, emitPart func(int, mediaframe.Header, []byte, bool) error) error {
+			if req.PinBurnAssets != nil {
+				runnerSawPin.Add(1)
+			}
+			if req.SegmentIndex == 4 {
+				// Inspect the running prefetch activeStream's warmStreamKey under sched.mu.
+				sKey := streamIdentityFor(req)
+				sched.mu.RLock()
+				var gotWarm string
+				if e := sched.streams[sKey]; e != nil {
+					for prod := range e.producers {
+						if prod.stream != nil && prod.stream.isPrefetch {
+							gotWarm = prod.stream.warmStreamKey
+						}
+					}
+				}
+				sched.mu.RUnlock()
+				select {
+				case pfWarmKeyCh <- gotWarm:
+				default:
+				}
+				<-pfReleaseGate
+			}
+			for seg := req.SegmentIndex; seg < req.SegmentIndex+4; seg++ {
+				if err := emitPart(seg, mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart}, []byte("ok"), true); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+
+	sched, err = NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:  2,
+		BatchSegments: 4,
+		IdleTimeout:   -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() {
+		select {
+		case <-pfReleaseGate:
+		default:
+			close(pfReleaseGate)
+		}
+		_ = sched.Close()
+	}()
+
+	req := SegmentRequest{
+		SessionID:       960,
+		IntentRevision:  1,
+		AssetID:         9601,
+		MediaRevision:   1,
+		ProfileHash:     "1080p",
+		Track:           "video",
+		SegmentIndex:    0,
+		GridDurationMS:  4000,
+		TotalDurationMS: 120_000,
+		Mode:            ModeWindowCMAF,
+		PinBurnAssets: func(context.Context) (func(), error) {
+			pinCalls.Add(1)
+			return func() { releaseCalls.Add(1) }, nil
+		},
+	}
+	if _, err := sched.FetchSegment(ctx, req); err != nil {
+		t.Fatalf("FetchSegment(0): %v", err)
+	}
+	waitForCondition(t, 2*time.Second, "batch 0 complete and pin released", func() bool {
+		return segcache.Resident(cache, req.CacheKey(3)) && releaseCalls.Load() == 1
+	})
+	if got := pinCalls.Load(); got != 1 {
+		t.Fatalf("PinBurnAssets calls for foreground batch = %d, want 1", got)
+	}
+	if got := runnerSawPin.Load(); got != 0 {
+		t.Fatalf("runner received non-nil PinBurnAssets %d times, want 0", got)
+	}
+
+	// Trigger 50% watermark prefetch at seg 2 -> verify prefetch stream sets warmStreamKey and clears PinBurnAssets.
+	req2 := req
+	req2.SegmentIndex = 2
+	if _, err := sched.FetchSegment(ctx, req2); err != nil {
+		t.Fatalf("FetchSegment(2): %v", err)
+	}
+	gotWarmKey := awaitBatchEvent(t, pfWarmKeyCh)
+	wantWarmKey := StreamKeyForRequest(req)
+	if gotWarmKey != wantWarmKey {
+		t.Fatalf("prefetch st.warmStreamKey = %q, want %q", gotWarmKey, wantWarmKey)
+	}
+	close(pfReleaseGate)
+	waitForCondition(t, 2*time.Second, "prefetch batch complete and pin released", func() bool {
+		return segcache.Resident(cache, req.CacheKey(7)) && releaseCalls.Load() == 2
+	})
+	if got := runnerSawPin.Load(); got != 0 {
+		t.Fatalf("prefetch runner received non-nil PinBurnAssets %d times, want 0", got)
+	}
 }

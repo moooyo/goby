@@ -113,6 +113,10 @@ func (s *Service) ImportSidecarWithHints(
 			if decErr != nil {
 				return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", metaPath, decErr)
 			}
+			// Trust boundary: untrusted sidecar documents must never overwrite
+			// internal catalog identity keys or inject arbitrary BlobStore keys/URLs.
+			decoded.CanonicalKey = ""
+			decoded.Artwork = nil
 			incoming = decoded
 			foundMetadata = true
 			break
@@ -161,6 +165,10 @@ func (s *Service) ImportSidecarWithHints(
 			if decErr != nil {
 				return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", candPath, decErr)
 			}
+			// Trust boundary: untrusted sidecar documents must never overwrite
+			// internal catalog identity keys or inject arbitrary BlobStore keys/URLs.
+			decoded.CanonicalKey = ""
+			decoded.Artwork = nil
 			incoming = decoded
 			foundMetadata = true
 			break
@@ -224,7 +232,7 @@ func (s *Service) ImportSidecarWithHints(
 		}
 	}
 
-	return s.updateAndPublish(ctx, itemID, "sidecar", func(latest StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "sidecar", foundMetadata, func(latest StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
 		merged := metacodec.ApplyWithLocks(latest.Canonical, incoming, latest.LockedFields)
 		return merged, latest.LockedFields, nil
 	})
@@ -256,7 +264,7 @@ func (s *Service) UpdateManual(
 		toLock = editedFieldsFromPatch(patch)
 	}
 
-	return s.updateAndPublish(ctx, itemID, "manual_update", func(existing StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "manual_update", false, func(existing StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
 		// Admin edits intentionally override existing locks.
 		merged := metacodec.ApplyWithLocks(existing.Canonical, patch, nil)
 
@@ -287,7 +295,7 @@ func (s *Service) UnlockFields(ctx context.Context, itemID int64, fields []strin
 		}
 	}
 
-	return s.updateAndPublish(ctx, itemID, "unlock", func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "unlock", false, func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
 		if !exists {
 			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
@@ -314,7 +322,7 @@ func (s *Service) UnlockAllFields(ctx context.Context, itemID int64) (StoredMeta
 		return StoredMetadata{}, err
 	}
 
-	return s.updateAndPublish(ctx, itemID, "unlock", func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "unlock", false, func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
 		if !exists {
 			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}

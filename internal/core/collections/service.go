@@ -167,6 +167,29 @@ type transactionalUpdateRepository interface {
 	UpdateAuthorized(ctx context.Context, actor Actor, collectionID int64, input UpdateInput, now time.Time) (Collection, error)
 }
 
+// transactionalMutationRepository extends transactionalUpdateRepository so every
+// collection mutator (Delete, AddItems, RemoveItems, ReorderItems, SetShare,
+// RemoveShare) enforces canManage/canEdit inside a single FOR UPDATE transaction.
+type transactionalMutationRepository interface {
+	transactionalUpdateRepository
+	DeleteAuthorized(ctx context.Context, actor Actor, collectionID int64) error
+	AddItemsAuthorized(ctx context.Context, actor Actor, collectionID int64, itemIDs []int64, now time.Time) (CollectionDetail, error)
+	RemoveItemsAuthorized(ctx context.Context, actor Actor, collectionID int64, itemIDs []int64, now time.Time) (CollectionDetail, error)
+	ReorderItemsAuthorized(ctx context.Context, actor Actor, collectionID int64, orderedItemIDs []int64, now time.Time) (CollectionDetail, error)
+	SetShareAuthorized(ctx context.Context, actor Actor, collectionID, targetUserID int64, allowEdit bool, now time.Time) error
+	RemoveShareAuthorized(ctx context.Context, actor Actor, collectionID, targetUserID int64, now time.Time) error
+}
+
+func finalizeEditableDetail(actor Actor, detail CollectionDetail) CollectionDetail {
+	detail.CanEdit = true
+	detail.ItemCount = len(detail.Entries)
+	detail.Shares = filterSharesForActor(actor, detail.Collection, detail.Shares)
+	if detail.Entries == nil {
+		detail.Entries = []Entry{}
+	}
+	return detail
+}
+
 func applyCollectionUpdate(actor Actor, col Collection, shares []Share, input UpdateInput, now time.Time) (Collection, error) {
 	if !canEdit(actor, col, shares) {
 		return Collection{}, ErrForbidden
@@ -250,6 +273,9 @@ func (s *Service) Delete(ctx context.Context, actor Actor, collectionID int64) e
 	if collectionID <= 0 {
 		return ErrInvalidInput
 	}
+	if txRepo, ok := s.repo.(transactionalMutationRepository); ok {
+		return txRepo.DeleteAuthorized(ctx, actor, collectionID)
+	}
 	detail, err := s.repo.GetDetail(ctx, collectionID)
 	if err != nil {
 		return err
@@ -272,6 +298,13 @@ func (s *Service) AddItems(ctx context.Context, actor Actor, collectionID int64,
 	if err != nil {
 		return CollectionDetail{}, err
 	}
+	if txRepo, ok := s.repo.(transactionalMutationRepository); ok {
+		updated, err := txRepo.AddItemsAuthorized(ctx, actor, collectionID, deduped, s.now().UTC())
+		if err != nil {
+			return CollectionDetail{}, err
+		}
+		return finalizeEditableDetail(actor, updated), nil
+	}
 	detail, err := s.repo.GetDetail(ctx, collectionID)
 	if err != nil {
 		return CollectionDetail{}, err
@@ -280,26 +313,14 @@ func (s *Service) AddItems(ctx context.Context, actor Actor, collectionID int64,
 		return CollectionDetail{}, ErrForbidden
 	}
 	if len(deduped) == 0 {
-		detail.CanEdit = true
-		detail.ItemCount = len(detail.Entries)
-		detail.Shares = filterSharesForActor(actor, detail.Collection, detail.Shares)
-		if detail.Entries == nil {
-			detail.Entries = []Entry{}
-		}
-		return detail, nil
+		return finalizeEditableDetail(actor, detail), nil
 	}
 
 	updated, err := s.repo.AddItems(ctx, collectionID, deduped, s.now().UTC())
 	if err != nil {
 		return CollectionDetail{}, err
 	}
-	updated.CanEdit = true
-	updated.ItemCount = len(updated.Entries)
-	updated.Shares = filterSharesForActor(actor, updated.Collection, updated.Shares)
-	if updated.Entries == nil {
-		updated.Entries = []Entry{}
-	}
-	return updated, nil
+	return finalizeEditableDetail(actor, updated), nil
 }
 
 // RemoveItems removes matching item IDs and compacts positions cleanly to 0..N-1.
@@ -314,6 +335,13 @@ func (s *Service) RemoveItems(ctx context.Context, actor Actor, collectionID int
 	if err != nil {
 		return CollectionDetail{}, err
 	}
+	if txRepo, ok := s.repo.(transactionalMutationRepository); ok {
+		updated, err := txRepo.RemoveItemsAuthorized(ctx, actor, collectionID, deduped, s.now().UTC())
+		if err != nil {
+			return CollectionDetail{}, err
+		}
+		return finalizeEditableDetail(actor, updated), nil
+	}
 	detail, err := s.repo.GetDetail(ctx, collectionID)
 	if err != nil {
 		return CollectionDetail{}, err
@@ -322,26 +350,14 @@ func (s *Service) RemoveItems(ctx context.Context, actor Actor, collectionID int
 		return CollectionDetail{}, ErrForbidden
 	}
 	if len(deduped) == 0 {
-		detail.CanEdit = true
-		detail.ItemCount = len(detail.Entries)
-		detail.Shares = filterSharesForActor(actor, detail.Collection, detail.Shares)
-		if detail.Entries == nil {
-			detail.Entries = []Entry{}
-		}
-		return detail, nil
+		return finalizeEditableDetail(actor, detail), nil
 	}
 
 	updated, err := s.repo.RemoveItems(ctx, collectionID, deduped, s.now().UTC())
 	if err != nil {
 		return CollectionDetail{}, err
 	}
-	updated.CanEdit = true
-	updated.ItemCount = len(updated.Entries)
-	updated.Shares = filterSharesForActor(actor, updated.Collection, updated.Shares)
-	if updated.Entries == nil {
-		updated.Entries = []Entry{}
-	}
-	return updated, nil
+	return finalizeEditableDetail(actor, updated), nil
 }
 
 // ReorderItems rewrites item positions according to orderedItemIDs. Any existing
@@ -357,6 +373,13 @@ func (s *Service) ReorderItems(ctx context.Context, actor Actor, collectionID in
 	if err != nil {
 		return CollectionDetail{}, err
 	}
+	if txRepo, ok := s.repo.(transactionalMutationRepository); ok {
+		updated, err := txRepo.ReorderItemsAuthorized(ctx, actor, collectionID, deduped, s.now().UTC())
+		if err != nil {
+			return CollectionDetail{}, err
+		}
+		return finalizeEditableDetail(actor, updated), nil
+	}
 	detail, err := s.repo.GetDetail(ctx, collectionID)
 	if err != nil {
 		return CollectionDetail{}, err
@@ -369,13 +392,7 @@ func (s *Service) ReorderItems(ctx context.Context, actor Actor, collectionID in
 	if err != nil {
 		return CollectionDetail{}, err
 	}
-	updated.CanEdit = true
-	updated.ItemCount = len(updated.Entries)
-	updated.Shares = filterSharesForActor(actor, updated.Collection, updated.Shares)
-	if updated.Entries == nil {
-		updated.Entries = []Entry{}
-	}
-	return updated, nil
+	return finalizeEditableDetail(actor, updated), nil
 }
 
 // SetShare grants or updates a share for targetUserID. Restricted to owner or admin.
@@ -385,6 +402,9 @@ func (s *Service) SetShare(ctx context.Context, actor Actor, collectionID, targe
 	}
 	if collectionID <= 0 || targetUserID <= 0 {
 		return ErrInvalidInput
+	}
+	if txRepo, ok := s.repo.(transactionalMutationRepository); ok {
+		return txRepo.SetShareAuthorized(ctx, actor, collectionID, targetUserID, allowEdit, s.now().UTC())
 	}
 	detail, err := s.repo.GetDetail(ctx, collectionID)
 	if err != nil {
@@ -406,6 +426,9 @@ func (s *Service) RemoveShare(ctx context.Context, actor Actor, collectionID, ta
 	}
 	if collectionID <= 0 || targetUserID <= 0 {
 		return ErrInvalidInput
+	}
+	if txRepo, ok := s.repo.(transactionalMutationRepository); ok {
+		return txRepo.RemoveShareAuthorized(ctx, actor, collectionID, targetUserID, s.now().UTC())
 	}
 	detail, err := s.repo.GetDetail(ctx, collectionID)
 	if err != nil {

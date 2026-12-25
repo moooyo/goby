@@ -212,6 +212,14 @@ func TestComputeCrashMockHelperSubprocess(t *testing.T) {
 			}
 		}
 
+		// Busy asset simulates a helper returning JobError{Code: "busy"}.
+		if strings.Contains(job.StreamKey, "a777:") {
+			if outFD != nil {
+				_ = outFD.Close()
+			}
+			_ = conn.Send(helperwire.Message{Op: helperwire.OpErr, ID: msg.ID, JobID: job.JobID, Code: "busy", Message: "worker slots saturated"})
+			continue
+		}
 		// Poison asset always crashes; transient asset crashes only on first invocation!
 		if strings.Contains(job.StreamKey, "a999:") {
 			if outFD != nil {
@@ -816,5 +824,53 @@ func TestSchedulerHelperRetirementZeroSpuriousErrPoolBusy(t *testing.T) {
 	}
 	if st := sched.Stats(); st.PoolBusyRejects != 0 {
 		t.Fatalf("expected 0 PoolBusyRejects, got %d", st.PoolBusyRejects)
+	}
+}
+
+func TestHelperPoolRunnerMapsBusyJobErrorToErrPoolBusy(t *testing.T) {
+	t.Setenv(envComputeCrashHelper, "1")
+	t.Setenv(envComputeCrashCount, filepath.Join(t.TempDir(), "busy.log"))
+
+	pool := gpupool.New(gpupool.Config{
+		HelperBin:      os.Args[0],
+		HelperArgs:     []string{"-test.run=^TestComputeCrashMockHelperSubprocess$", "--"},
+		PoolSize:       1,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  2 * time.Second,
+		AcquireWait:    2 * time.Second,
+		CacheDir:       t.TempDir(),
+		Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	})
+	if err := pool.Start(context.Background()); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+
+	runner := &HelperPoolRunner{
+		Pool:     pool,
+		Hardware: hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	}
+	err := runner.RunStreamFrames(context.Background(), SegmentRequest{
+		SessionID:       1,
+		AssetID:         777,
+		MediaRevision:   1,
+		ProfileHash:     "720p",
+		Track:           "video",
+		SegmentIndex:    0,
+		GridDurationMS:  4000,
+		TotalDurationMS: 16_000,
+		Mode:            ModeWindowCMAF,
+		WindowSpec: &hwspec.WindowTranscodeSpec{
+			Input:        "/tmp/busy-test.mkv",
+			VideoCodec:   "h264",
+			TargetWidth:  1280,
+			TargetHeight: 720,
+		},
+	}, func(int, mediaframe.Header, []byte, bool) error { return nil })
+	if !errors.Is(err, ErrPoolBusy) || !errors.Is(err, gpupool.ErrPoolBusy) {
+		t.Fatalf("busy JobError mapped to %v, want ErrPoolBusy and gpupool.ErrPoolBusy", err)
+	}
+	if st := pool.Stats(); st.Busy != 0 || st.WarmReady != 1 {
+		t.Fatalf("handle leaked after busy JobError: stats=%+v", st)
 	}
 }

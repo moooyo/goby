@@ -425,10 +425,15 @@ func (c *Client) commitLocked() {
 
 	if needCompact {
 		// writeMu serializes all writers, so prepareCompaction can safely read c.idx
-		// and build copy-on-write replacement slices without holding indexMu.Lock().
+		// and build copy-on-write replacement slices (or a dense remapped memIndex)
+		// without holding indexMu.Lock().
 		plan := c.idx.prepareCompaction()
 		c.indexMu.Lock()
-		c.idx.applyCompaction(plan)
+		if plan.dense != nil {
+			c.idx = plan.dense
+		} else {
+			c.idx.applyCompaction(plan)
+		}
 		c.indexMu.Unlock()
 		c.revision.Add(1)
 	}

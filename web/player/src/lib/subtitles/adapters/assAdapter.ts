@@ -196,7 +196,6 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
     const inst = this.instance;
     if (!inst) return;
     inst.timeOffset = -(offsetMs / 1000);
-    this.resize(true);
     const mediaTime = this.resolveCurrentMediaTimeSec();
     if (mediaTime !== null) {
       this.triggerManualRender(inst, mediaTime, true);

@@ -61,13 +61,19 @@ export interface PcmAudioContextLike {
   readonly sampleRate: number;
   readonly state: string;
   readonly currentTime?: number;
-  readonly destination: { readonly maxChannelCount?: number };
+  readonly destination: {
+    readonly maxChannelCount?: number;
+    channelCount?: number;
+    channelCountMode?: ChannelCountMode;
+  };
   readonly audioWorklet: {
     addModule(moduleUrl: string): Promise<void>;
   };
   createGain(): PcmGainNodeLike;
   createBiquadFilter?(): BiquadFilterNodeLike;
   createDynamicsCompressor?(): DynamicsCompressorNodeLike;
+  addEventListener?(type: string, listener: () => void): void;
+  removeEventListener?(type: string, listener: () => void): void;
   resume(): Promise<void>;
   close(): Promise<void>;
 }
@@ -255,6 +261,7 @@ export class PcmAudioEngine {
 
     this.workletNode = nextNode;
     this.channels = targetCh;
+    this.applyDestinationChannelCount(this.audioCtx, targetCh);
     if (this.nightChainWired && this.nightVoiceEq) {
       nextNode.connect(this.nightVoiceEq);
     } else {
@@ -542,7 +549,7 @@ export class PcmAudioEngine {
   }
 
   /**
-   * Backpressure guard keeping the 12-second AudioWorklet ring buffer filled
+   * Backpressure guard keeping the 18-second AudioWorklet ring buffer filled
    * comfortably ahead of playback without overflowing unread PCM frames.
    */
   async waitForBudget(
@@ -561,12 +568,19 @@ export class PcmAudioEngine {
         return;
       }
       await new Promise<void>((resolve) => {
-        const onAbort = () => resolve();
-        signal.addEventListener('abort', onAbort, { once: true });
-        this.backpressureWake.push(() => {
+        const wake = () => {
           signal.removeEventListener('abort', onAbort);
           resolve();
-        });
+        };
+        const onAbort = () => {
+          const idx = this.backpressureWake.indexOf(wake);
+          if (idx !== -1) {
+            this.backpressureWake.splice(idx, 1);
+          }
+          resolve();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        this.backpressureWake.push(wake);
       });
     }
   }
@@ -629,6 +643,7 @@ export class PcmAudioEngine {
       this.gainNode = null;
     }
     if (this.audioCtx) {
+      this.audioCtx.removeEventListener?.('statechange', this.handleContextStateChange);
       void this.audioCtx.close().catch(() => undefined);
       this.audioCtx = null;
     }
@@ -679,10 +694,12 @@ export class PcmAudioEngine {
       };
       const node = this.createWorkletNode(ctx, PCM_WORKLET_PROCESSOR_NAME, workletOpts);
       const gain = ctx.createGain();
+      this.applyDestinationChannelCount(ctx, clampedCh);
       node.connect(gain);
       gain.connect(ctx.destination);
 
       this.audioCtx = ctx;
+      ctx.addEventListener?.('statechange', this.handleContextStateChange);
       this.workletNode = node;
       this.gainNode = gain;
       this.sampleRate = actualSr;
@@ -695,6 +712,14 @@ export class PcmAudioEngine {
     } catch (err) {
       await ctx.close().catch(() => undefined);
       throw err;
+    }
+  }
+
+  private applyDestinationChannelCount(ctx: PcmAudioContextLike, channels: number): void {
+    try {
+      ctx.destination.channelCount = channels;
+    } catch {
+      // Ignore hardware or mock destinations that reject channelCount > 2.
     }
   }
 
@@ -936,10 +961,34 @@ export class PcmAudioEngine {
     this.postSync(false);
   };
 
+  private readonly handleContextStateChange = (): void => {
+    if (this.disposed || !this.audioCtx) return;
+    if (!isContextResumable(this.audioCtx.state)) return;
+    const isActive = this.externalClockMode
+      ? this.playing
+      : Boolean(
+          this.video &&
+            !this.video.paused &&
+            !this.video.ended &&
+            (this.playing || this.video.readyState >= 2),
+        );
+    if (isActive) {
+      this.resumeContextIfNeeded();
+    }
+  };
+
   private readonly handleSeeked = (): void => {
     if (this.disposed || !this.video) return;
+    const nowSec = Math.max(0, this.video.currentTime || 0);
+    // Synchronize bufferedStartSec immediately to the seek target (without the
+    // 0.1s playback lag) so a quick subsequent backward scrub knows the worklet
+    // discarded [oldStart, nowSec) and triggers an audio re-fetch cleanly.
+    if (this.hasBufferedData && nowSec > this.bufferedStartSec) {
+      this.bufferedStartSec = Math.min(this.bufferedEndSecVal, nowSec);
+    }
     this.resumeContextIfNeeded();
     this.syncActivePlayback();
+    this.onTimeUpdate(nowSec);
   };
 
   private readonly handleRateChange = (): void => {
@@ -950,6 +999,9 @@ export class PcmAudioEngine {
   private readonly handleVolumeChange = (): void => {
     if (this.disposed) return;
     this.syncVolume();
+    if (this.video && !this.video.muted && !this.video.paused) {
+      this.resumeContextIfNeeded();
+    }
   };
 
   private readonly handleTimeUpdate = (): void => {
@@ -965,6 +1017,9 @@ export class PcmAudioEngine {
       this.resumeContextIfNeeded();
       this.syncActivePlayback();
     } else {
+      if (this.playing && this.audioCtx && this.audioCtx.state !== 'running') {
+        this.resumeContextIfNeeded();
+      }
       this.postSync(this.playing);
     }
     this.onTimeUpdate(nowSec);

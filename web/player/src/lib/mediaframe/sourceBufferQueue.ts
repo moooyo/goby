@@ -91,6 +91,11 @@ export interface SourceBufferQueueHost {
     nowSec: number,
     behindWindow: number,
   ): boolean;
+  evictSiblingTracksForward?(
+    exclude: SourceBufferQueue,
+    nowSec: number,
+    keepAheadSec: number,
+  ): boolean;
   /**
    * Invoked synchronously when QuotaExceededError triggers forward eviction
    * so the host can abort any in-flight segment pull immediately.
@@ -365,12 +370,19 @@ export class SourceBufferQueue {
         return;
       }
       await new Promise<void>((resolve) => {
-        const onAbort = () => resolve();
-        signal.addEventListener('abort', onAbort, { once: true });
-        this.queueHeadroomWake.push(() => {
+        const wake = () => {
           signal.removeEventListener('abort', onAbort);
           resolve();
-        });
+        };
+        const onAbort = () => {
+          const idx = this.queueHeadroomWake.indexOf(wake);
+          if (idx !== -1) {
+            this.queueHeadroomWake.splice(idx, 1);
+          }
+          resolve();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        this.queueHeadroomWake.push(wake);
       });
     }
   }
@@ -398,12 +410,19 @@ export class SourceBufferQueue {
         return;
       }
       await new Promise<void>((resolve) => {
-        const onAbort = () => resolve();
-        signal.addEventListener('abort', onAbort, { once: true });
-        this.backpressureWake.push(() => {
+        const wake = () => {
           signal.removeEventListener('abort', onAbort);
           resolve();
-        });
+        };
+        const onAbort = () => {
+          const idx = this.backpressureWake.indexOf(wake);
+          if (idx !== -1) {
+            this.backpressureWake.splice(idx, 1);
+          }
+          resolve();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        this.backpressureWake.push(wake);
       });
     }
   }
@@ -618,6 +637,24 @@ export class SourceBufferQueue {
     }, delayMs);
   }
 
+  /**
+   * Performs forward eviction beyond `nowSec + keepAheadSec` and coordinates
+   * pump abort + updateend rewind so neither this track nor a sibling track
+   * leaves an unbuffered hole under QuotaExceededError pressure.
+   */
+  evictForwardAndRewind(nowSec: number, keepAheadSec = 6): boolean {
+    const forwardEvictCutoff = this.evictForward(nowSec, keepAheadSec);
+    if (forwardEvictCutoff === null) {
+      return false;
+    }
+    this.host.onForwardEvictionStarted(this);
+    this.ops = this.ops.filter((op) => op.kind === 'changeType');
+    this.pendingBytes = 0;
+    this.wakeQueueHeadroom();
+    this.pendingRewindSec = forwardEvictCutoff;
+    return true;
+  }
+
   private handleQuotaExceeded(): void {
     this.quotaRetries += 1;
     if (this.quotaRetries > this.maxQuotaRetries) {
@@ -635,18 +672,12 @@ export class SourceBufferQueue {
       this.scheduleQuotaRetry(this.siblingEvictRetryDelayMs);
       return;
     }
-    const forwardEvictCutoff = this.evictForward(nowSec, 6);
-    if (forwardEvictCutoff !== null) {
-      // Forward eviction deleted [forwardEvictCutoff, rangeEnd]. Drop
-      // stale queued appends and abort the active pull immediately so
-      // updateend rewinds this track cleanly to forwardEvictCutoff
-      // instead of appending future segments across an unbuffered hole.
-      this.host.onForwardEvictionStarted(this);
-      this.ops = this.ops.filter((op) => op.kind === 'changeType');
-      this.pendingBytes = 0;
-      this.wakeQueueHeadroom();
-      this.pendingRewindSec = forwardEvictCutoff;
+    if (this.evictForwardAndRewind(nowSec, 6)) {
       return; // Wait for updateend from remove().
+    }
+    if (this.host.evictSiblingTracksForward?.(this, nowSec, 6)) {
+      this.scheduleQuotaRetry(this.siblingEvictRetryDelayMs);
+      return;
     }
     this.scheduleQuotaRetry(this.quotaRetryDelayMs);
   }

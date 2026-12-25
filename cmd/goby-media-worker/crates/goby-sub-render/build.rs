@@ -31,7 +31,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=ass_shims.h");
     println!("cargo:rerun-if-changed=ass_shims.c");
+    println!("cargo:rerun-if-env-changed=GOBY_REQUIRE_ALL_NATIVE_DEPS");
 
+    let require_all = env::var("GOBY_REQUIRE_ALL_NATIVE_DEPS").as_deref() == Ok("1");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let mut cflags: Vec<String> = Vec::new();
     let mut libs: Vec<String> = Vec::new();
@@ -43,6 +45,11 @@ fn main() {
         cflags.extend(ass_cflags);
         cflags.push("-DGOBY_SUB_HAVE_LIBASS=1".to_string());
         libs.extend(ass_libs);
+    } else if require_all {
+        panic!(
+            "GOBY_REQUIRE_ALL_NATIVE_DEPS=1 is set, but pkg-config could not locate required native dependency {:?} (install libass-dev)",
+            LIBASS_PKGS
+        );
     } else {
         cflags.push("-DGOBY_SUB_HAVE_LIBASS=0".to_string());
     }

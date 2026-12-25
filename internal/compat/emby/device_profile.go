@@ -288,11 +288,27 @@ func translateCodecProfiles(cap *playback.ClientCapability, profiles []embyCodec
 	clampMinPositive(&cap.MaxWidth, globalConstraint.MaxWidth)
 	clampMinPositive(&cap.MaxHeight, globalConstraint.MaxHeight)
 	clampMinPositive(&cap.MaxAudioChannels, globalConstraint.MaxAudioChannels)
+	if globalConstraint.MaxBitDepth >= 10 && !globalDenials.deny10Bit {
+		cap.Supports10Bit = true
+	}
 	if globalConstraint.SupportsHDR && !globalDenials.denyHDR {
 		cap.SupportsHDR = true
 	}
 	if globalConstraint.SupportsDV && !globalDenials.denyDV {
 		cap.SupportsDV = true
+	}
+	for codec, c := range cap.VideoConstraints {
+		denials := codecDenialMap[codec]
+		if cap.SupportsHDR && !c.SupportsHDR && (denials == nil || !denials.denyHDR) {
+			c.SupportsHDR = true
+		}
+		if cap.SupportsDV && !c.SupportsDV && (denials == nil || !denials.denyDV) {
+			c.SupportsDV = true
+		}
+		if codec != "h264" && globalConstraint.MaxBitDepth > 0 && c.MaxBitDepth == 0 && (denials == nil || !denials.deny10Bit) {
+			c.MaxBitDepth = globalConstraint.MaxBitDepth
+		}
+		cap.VideoConstraints[codec] = c
 	}
 }
 
@@ -402,6 +418,16 @@ func applyVideoRangeCondition(supportsHDR, supportsDV *bool, op, val string, den
 			*supportsHDR = false
 		}
 		return
+	}
+	if (op == "equals" || op == "equalsany") && val != "" {
+		if !hasHDR {
+			denials.denyHDR = true
+			*supportsHDR = false
+		}
+		if !hasDV {
+			denials.denyDV = true
+			*supportsDV = false
+		}
 	}
 	if hasHDR && !denials.denyHDR {
 		*supportsHDR = true

@@ -1689,48 +1689,168 @@ fn prepare_ac3_dac3(data: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Builds an ISO-BMFF `dec3` payload (ETSI TS 102 366 Annex F.6) either from an
-/// existing `dec3` record or by parsing an E-AC-3 sync frame (`0x0B 0x77`).
-fn prepare_eac3_dec3(data: &[u8]) -> Option<Vec<u8>> {
-    // Parse raw E-AC-3 syncframe if syncword 0x0B77 is present.
-    if data.len() >= 6 && data[0] == 0x0B && data[1] == 0x77 {
-        let strmtyp = (data[2] >> 6) & 0x03;
-        let frmsiz = ((((data[2] & 0x07) as u32) << 8) | (data[3] as u32)) + 1;
-        let mut fscod = (data[4] >> 6) & 0x03;
-        let numblkscod = (data[4] >> 4) & 0x03;
-        let acmod = (data[4] >> 1) & 0x07;
-        let lfeon = data[4] & 0x01;
-        let bsid = (data[5] >> 3) & 0x1F;
-        if bsid > 10 && strmtyp == 0 {
-            let num_blocks = if fscod == 3 {
-                fscod = numblkscod.min(2);
-                6u32
-            } else {
-                match numblkscod {
-                    0 => 1,
-                    1 => 2,
-                    2 => 3,
-                    _ => 6,
+struct Eac3IndSub {
+    substream_id: u8,
+    fscod: u8,
+    bsid: u8,
+    acmod: u8,
+    lfeon: u8,
+    num_dep_sub: u8,
+    chan_loc: u16,
+}
+
+/// Extracts the 9-bit ISO-BMFF `dec3` `chan_loc` mask (ETSI TS 102 366 Table F.6.1)
+/// from a dependent E-AC-3 substream's BSI (`chanmape`/`chanmap`, Table E.5).
+/// Falls back to Cs (`0x040`) for mono or Lrs/Rrs (`0x080`, standard 7.1) when
+/// `chanmape == 0`.
+fn parse_eac3_dep_chan_loc(frame: &[u8], acmod: u8) -> u16 {
+    if frame.len() >= 6 {
+        let mut br = BitReader::new(&frame[5..]);
+        let parsed = (|| -> Option<u16> {
+            br.skip_bits(5)?; // bsid
+            br.skip_bits(5)?; // dialnorm
+            if br.read_flag()? {
+                br.skip_bits(8)?; // compr
+            }
+            if acmod == 0 {
+                br.skip_bits(5)?; // dialnorm2
+                if br.read_flag()? {
+                    br.skip_bits(8)?; // compr2
                 }
+            }
+            if br.read_flag()? {
+                // 16-bit chanmap bits 10..=2 map 1:1 to 9-bit dec3 chan_loc.
+                let chanmap = br.read_bits(16)? as u16;
+                let loc = (chanmap >> 2) & 0x01FF;
+                if loc != 0 {
+                    return Some(loc);
+                }
+            }
+            None
+        })();
+        if let Some(loc) = parsed {
+            return loc;
+        }
+    }
+    if acmod == 1 {
+        0x0040
+    } else {
+        0x0080
+    }
+}
+
+/// Builds an ISO-BMFF `dec3` payload (ETSI TS 102 366 Annex F.6) either from an
+/// existing `dec3` record or by parsing all substreams in an E-AC-3 access unit
+/// beginning with syncword `0x0B 0x77` (supporting 5.1, 7.1/Atmos dependent
+/// substreams, and `fscod == 3` half sample rates).
+fn prepare_eac3_dec3(data: &[u8]) -> Option<Vec<u8>> {
+    // Parse raw E-AC-3 access unit if syncword 0x0B77 is present.
+    if data.len() >= 6 && data[0] == 0x0B && data[1] == 0x77 {
+        let mut ind_subs: Vec<Eac3IndSub> = Vec::with_capacity(2);
+        let mut total_words: u64 = 0;
+        let mut primary_sr: u32 = 0;
+        let mut primary_num_blocks: u32 = 0;
+        let mut offset = 0usize;
+
+        while offset + 6 <= data.len() {
+            if data[offset] != 0x0B || data[offset + 1] != 0x77 {
+                break;
+            }
+            let strmtyp = (data[offset + 2] >> 6) & 0x03;
+            let substream_id = (data[offset + 2] >> 3) & 0x07;
+            let frmsiz_words =
+                ((((data[offset + 2] & 0x07) as u32) << 8) | (data[offset + 3] as u32)) + 1;
+            let frame_bytes = (frmsiz_words as usize) * 2;
+            let fscod = (data[offset + 4] >> 6) & 0x03;
+            let numblkscod = (data[offset + 4] >> 4) & 0x03;
+            let acmod = (data[offset + 4] >> 1) & 0x07;
+            let lfeon = data[offset + 4] & 0x01;
+            let bsid = (data[offset + 5] >> 3) & 0x1F;
+            if bsid <= 10 || strmtyp == 3 {
+                break;
+            }
+            let (sr, num_blocks) = if fscod == 3 {
+                let half_sr = match numblkscod {
+                    0 => 24_000u32,
+                    1 => 22_050u32,
+                    2 => 16_000u32,
+                    _ => break,
+                };
+                (half_sr, 6u32)
+            } else {
+                let full_sr = match fscod {
+                    0 => 48_000u32,
+                    1 => 44_100u32,
+                    _ => 32_000u32,
+                };
+                let blocks = match numblkscod {
+                    0 => 1u32,
+                    1 => 2u32,
+                    2 => 3u32,
+                    _ => 6u32,
+                };
+                (full_sr, blocks)
             };
-            let sr = match fscod {
-                0 => 48_000u32,
-                1 => 44_100u32,
-                _ => 32_000u32,
-            };
-            let data_rate = ((frmsiz * 16 * sr) / (num_blocks * 256 * 1000)).min(0x1FFF);
-            let mut out = Vec::with_capacity(5);
-            // data_rate(13) | num_ind_sub(3)=0
-            let hdr16 = ((data_rate as u16) << 3) & 0xFFF8;
+
+            let frame_end = offset.saturating_add(frame_bytes).min(data.len());
+            if strmtyp == 0 || strmtyp == 2 {
+                // Stop if we wrapped around to a repeated block-group for an
+                // already-recorded independent substream (<6-block syncframes).
+                if ind_subs.iter().any(|s| s.substream_id == substream_id) || ind_subs.len() >= 8 {
+                    break;
+                }
+                if ind_subs.is_empty() {
+                    primary_sr = sr;
+                    primary_num_blocks = num_blocks;
+                }
+                ind_subs.push(Eac3IndSub {
+                    substream_id,
+                    fscod,
+                    bsid,
+                    acmod,
+                    lfeon,
+                    num_dep_sub: 0,
+                    chan_loc: 0,
+                });
+                total_words = total_words.saturating_add(frmsiz_words as u64);
+            } else if strmtyp == 1 {
+                let Some(parent) = ind_subs.last_mut() else {
+                    break;
+                };
+                parent.num_dep_sub = parent.num_dep_sub.saturating_add(1).min(0x0F);
+                parent.chan_loc |= parse_eac3_dep_chan_loc(&data[offset..frame_end], acmod);
+                total_words = total_words.saturating_add(frmsiz_words as u64);
+            }
+
+            if frame_bytes == 0 || offset.saturating_add(frame_bytes) > data.len() {
+                break;
+            }
+            offset += frame_bytes;
+        }
+
+        if !ind_subs.is_empty() && primary_sr > 0 && primary_num_blocks > 0 {
+            let data_rate = ((total_words * 16 * (primary_sr as u64))
+                / ((primary_num_blocks as u64) * 256 * 1000))
+                .min(0x1FFF) as u16;
+            let num_ind_sub = ((ind_subs.len() - 1) as u16) & 0x07;
+            let hdr16 = (data_rate << 3) | num_ind_sub;
+            let mut out = Vec::with_capacity(2 + ind_subs.len() * 4);
             out.extend_from_slice(&hdr16.to_be_bytes());
-            // fscod(2) | bsid(5) | reserved(1)=0 | asvc(1)=0 | bsmod(3)=0 | acmod(3) | lfeon(1) | reserved(3)=0 | num_dep_sub(4)=0 | reserved(1)=0
-            let sub: u32 = ((fscod as u32) << 22)
-                | ((bsid as u32) << 17)
-                | ((acmod as u32) << 9)
-                | ((lfeon as u32) << 8);
-            out.push(((sub >> 16) & 0xFF) as u8);
-            out.push(((sub >> 8) & 0xFF) as u8);
-            out.push((sub & 0xFF) as u8);
+            for s in &ind_subs {
+                let num_dep = s.num_dep_sub.min(0x0F);
+                // fscod(2) | bsid(5) | reserved(1)=0
+                out.push(((s.fscod & 0x03) << 6) | ((s.bsid & 0x1F) << 1));
+                // asvc(1)=0 | bsmod(3)=0 | acmod(3) | lfeon(1)
+                out.push(((s.acmod & 0x07) << 1) | (s.lfeon & 0x01));
+                if num_dep > 0 {
+                    // reserved(3)=0 | num_dep_sub(4) | chan_loc(9)
+                    out.push((num_dep << 1) | (((s.chan_loc >> 8) & 0x01) as u8));
+                    out.push((s.chan_loc & 0xFF) as u8);
+                } else {
+                    // reserved(3)=0 | num_dep_sub(4)=0 | reserved(1)=0
+                    out.push(0);
+                }
+            }
             return Some(out);
         }
     }

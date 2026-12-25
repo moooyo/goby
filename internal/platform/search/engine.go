@@ -26,6 +26,7 @@ const (
 	compactMaxTombstones      = 2048
 	compactBatchTombstones    = 64
 	compactDirtyAllTombstones = 1024
+	compactMaxDeadSlots       = 32768
 	compactShrinkMinCap       = 64
 )
 
@@ -80,13 +81,14 @@ type docRecord struct {
 
 type memIndex struct {
 	docs      []docRecord
-	freeSlots []uint32
 	itemToDoc map[int64]uint32
 	docCount  int
 
-	// Tombstoned doc slots are skipped during search (!rec.alive) and held out
-	// of freeSlots until compact() filters them out of dirty posting lists in a
-	// single linear pass.
+	// Tombstoned doc slots are skipped during search (!rec.alive) until
+	// selective or densifying compaction filters them out. Live writes always
+	// allocate strictly monotonically increasing docIDs so 100% of posting
+	// inserts hit the O(1) append fast path; dead holes are reclaimed by
+	// off-lock copy-on-write densifying compaction.
 	tombstoneBits   []uint64
 	tombstonedSlots []uint32
 	dirtyAll        bool
@@ -291,7 +293,6 @@ func (idx *memIndex) clearDirtySets() {
 
 func (idx *memIndex) resetEmpty() {
 	idx.docs = nil
-	idx.freeSlots = nil
 	clear(idx.itemToDoc)
 	idx.docCount = 0
 	idx.tombstoneBits = nil
@@ -318,14 +319,27 @@ func (idx *memIndex) resetEmpty() {
 }
 
 func (idx *memIndex) allocSlot() uint32 {
-	if n := len(idx.freeSlots); n > 0 {
-		id := idx.freeSlots[n-1]
-		idx.freeSlots = idx.freeSlots[:n-1]
-		return id
-	}
 	id := uint32(len(idx.docs))
 	idx.docs = append(idx.docs, docRecord{})
 	return id
+}
+
+func (idx *memIndex) deadSlots() int {
+	return len(idx.docs) - idx.docCount
+}
+
+func (idx *memIndex) needsDensify() bool {
+	if idx.docCount == 0 {
+		return false
+	}
+	dead := idx.deadSlots()
+	if dead <= 0 {
+		return false
+	}
+	return idx.dirtyAll ||
+		dead >= compactMaxDeadSlots ||
+		(dead >= compactMinTombstones && dead*4 >= len(idx.docs)) ||
+		len(idx.docs) >= math.MaxUint32/2
 }
 
 func (idx *memIndex) deleteItemID(itemID int64) {
@@ -482,53 +496,123 @@ func (idx *memIndex) compactBasicList(m map[string][]uint32, term string) {
 	}
 }
 
+// buildDenseCopy constructs a brand-new dense memIndex with live docIDs remapped
+// strictly order-preservingly into [0, docCount) without mutating idx. Because
+// oldID order is preserved, every remapped posting list stays sorted in one pass.
+func (idx *memIndex) buildDenseCopy() *memIndex {
+	const deadDocID = ^uint32(0)
+
+	remap := make([]uint32, len(idx.docs))
+	newDocs := make([]docRecord, 0, idx.docCount)
+	newItemToDoc := make(map[int64]uint32, idx.docCount)
+	for oldID := range idx.docs {
+		rec := &idx.docs[oldID]
+		if !rec.alive {
+			remap[oldID] = deadDocID
+			continue
+		}
+		newID := uint32(len(newDocs))
+		remap[oldID] = newID
+		newDocs = append(newDocs, *rec)
+		newItemToDoc[rec.itemID] = newID
+	}
+
+	remapFreq := func(src map[string][]freqPosting) map[string][]freqPosting {
+		dst := make(map[string][]freqPosting, len(src))
+		for term, list := range src {
+			keep := 0
+			for _, p := range list {
+				if remap[p.docID] != deadDocID {
+					keep++
+				}
+			}
+			if keep == 0 {
+				continue
+			}
+			fresh := make([]freqPosting, 0, keep)
+			for _, p := range list {
+				if newID := remap[p.docID]; newID != deadDocID {
+					fresh = append(fresh, freqPosting{docID: newID, tf: p.tf})
+				}
+			}
+			dst[term] = fresh
+		}
+		return dst
+	}
+
+	remapBasic := func(src map[string][]uint32) map[string][]uint32 {
+		dst := make(map[string][]uint32, len(src))
+		for term, list := range src {
+			keep := 0
+			for _, docID := range list {
+				if remap[docID] != deadDocID {
+					keep++
+				}
+			}
+			if keep == 0 {
+				continue
+			}
+			fresh := make([]uint32, 0, keep)
+			for _, docID := range list {
+				if newID := remap[docID]; newID != deadDocID {
+					fresh = append(fresh, newID)
+				}
+			}
+			dst[term] = fresh
+		}
+		return dst
+	}
+
+	return &memIndex{
+		docs:                newDocs,
+		itemToDoc:           newItemToDoc,
+		docCount:            len(newDocs),
+		titlePostings:       remapFreq(idx.titlePostings),
+		origTitlePostings:   remapFreq(idx.origTitlePostings),
+		extraPostings:       remapFreq(idx.extraPostings),
+		titlePrefixPostings: remapBasic(idx.titlePrefixPostings),
+		titleCJKPostings:    remapBasic(idx.titleCJKPostings),
+		extraCJKPostings:    remapBasic(idx.extraCJKPostings),
+		titleTokenTotal:     idx.titleTokenTotal,
+		titleDocCount:       idx.titleDocCount,
+		origTokenTotal:      idx.origTokenTotal,
+		origDocCount:        idx.origDocCount,
+		extraTokenTotal:     idx.extraTokenTotal,
+		extraDocCount:       idx.extraDocCount,
+	}
+}
+
 func (idx *memIndex) compact() {
+	if idx.docCount == 0 {
+		if len(idx.docs) > 0 || len(idx.tombstonedSlots) > 0 {
+			idx.resetEmpty()
+		}
+		return
+	}
+	if idx.deadSlots() > 0 {
+		*idx = *idx.buildDenseCopy()
+		return
+	}
 	if len(idx.tombstonedSlots) == 0 {
 		return
 	}
-	if idx.docCount == 0 {
-		idx.resetEmpty()
-		return
+	for term := range idx.dirtyTitle {
+		idx.compactFreqList(idx.titlePostings, term)
 	}
-	if idx.dirtyAll {
-		for term := range idx.titlePostings {
-			idx.compactFreqList(idx.titlePostings, term)
-		}
-		for term := range idx.origTitlePostings {
-			idx.compactFreqList(idx.origTitlePostings, term)
-		}
-		for term := range idx.extraPostings {
-			idx.compactFreqList(idx.extraPostings, term)
-		}
-		for term := range idx.titlePrefixPostings {
-			idx.compactBasicList(idx.titlePrefixPostings, term)
-		}
-		for term := range idx.titleCJKPostings {
-			idx.compactBasicList(idx.titleCJKPostings, term)
-		}
-		for term := range idx.extraCJKPostings {
-			idx.compactBasicList(idx.extraCJKPostings, term)
-		}
-		idx.dirtyAll = false
-	} else {
-		for term := range idx.dirtyTitle {
-			idx.compactFreqList(idx.titlePostings, term)
-		}
-		for term := range idx.dirtyOrig {
-			idx.compactFreqList(idx.origTitlePostings, term)
-		}
-		for term := range idx.dirtyExtra {
-			idx.compactFreqList(idx.extraPostings, term)
-		}
-		for term := range idx.dirtyPrefix {
-			idx.compactBasicList(idx.titlePrefixPostings, term)
-		}
-		for term := range idx.dirtyTitleCJK {
-			idx.compactBasicList(idx.titleCJKPostings, term)
-		}
-		for term := range idx.dirtyExtraCJK {
-			idx.compactBasicList(idx.extraCJKPostings, term)
-		}
+	for term := range idx.dirtyOrig {
+		idx.compactFreqList(idx.origTitlePostings, term)
+	}
+	for term := range idx.dirtyExtra {
+		idx.compactFreqList(idx.extraPostings, term)
+	}
+	for term := range idx.dirtyPrefix {
+		idx.compactBasicList(idx.titlePrefixPostings, term)
+	}
+	for term := range idx.dirtyTitleCJK {
+		idx.compactBasicList(idx.titleCJKPostings, term)
+	}
+	for term := range idx.dirtyExtraCJK {
+		idx.compactBasicList(idx.extraCJKPostings, term)
 	}
 	idx.clearDirtySets()
 
@@ -538,7 +622,6 @@ func (idx *memIndex) compact() {
 			idx.tombstoneBits[word] &^= uint64(1) << (docID & 63)
 		}
 	}
-	idx.freeSlots = append(idx.freeSlots, idx.tombstonedSlots...)
 	idx.tombstonedSlots = idx.tombstonedSlots[:0]
 }
 
@@ -552,17 +635,19 @@ type basicPostingPatch struct {
 	list []uint32 // nil deletes term
 }
 
-// compactionPlan holds copy-on-write replacement posting slices built without
-// holding Client.indexMu so concurrent Search readers never block during compaction.
+// compactionPlan holds either a full densified copy-on-write memIndex or
+// selective replacement posting slices built without holding Client.indexMu
+// so concurrent Search readers never block during compaction.
 type compactionPlan struct {
-	title     []freqPostingPatch
-	orig      []freqPostingPatch
-	extra     []freqPostingPatch
-	prefix    []basicPostingPatch
-	titleCJK  []basicPostingPatch
-	extraCJK  []basicPostingPatch
-	dirtyAll  bool
-	slots     []uint32
+	dense    *memIndex
+	title    []freqPostingPatch
+	orig     []freqPostingPatch
+	extra    []freqPostingPatch
+	prefix   []basicPostingPatch
+	titleCJK []basicPostingPatch
+	extraCJK []basicPostingPatch
+	dirtyAll bool
+	slots    []uint32
 }
 
 func (idx *memIndex) planFreqList(m map[string][]freqPosting, term string) (freqPostingPatch, bool) {
@@ -620,33 +705,37 @@ func (idx *memIndex) planBasicList(m map[string][]uint32, term string) (basicPos
 }
 
 func (idx *memIndex) needsCompact(force bool) bool {
+	if idx.docCount == 0 {
+		return len(idx.docs) > 0 || len(idx.tombstonedSlots) > 0
+	}
+	if idx.needsDensify() {
+		return true
+	}
 	n := len(idx.tombstonedSlots)
 	if n == 0 {
 		return false
 	}
-	return idx.docCount == 0 || force || idx.dirtyAll || n >= compactMaxTombstones || (n >= compactMinTombstones && n*8 >= len(idx.docs))
+	return force || n >= compactMaxTombstones || (n >= compactMinTombstones && n*8 >= len(idx.docs))
 }
 
 // prepareCompaction builds a read-only copy-on-write compactionPlan without
 // mutating any live slice or map. Caller MUST hold Client.writeMu (serializing
 // all writers) and MAY leave Client.indexMu unlocked so concurrent readers proceed.
 func (idx *memIndex) prepareCompaction() compactionPlan {
+	if idx.docCount == 0 {
+		return compactionPlan{}
+	}
+	if idx.needsDensify() {
+		return compactionPlan{dense: idx.buildDenseCopy()}
+	}
 	plan := compactionPlan{
 		dirtyAll: idx.dirtyAll,
 		slots:    slices.Clone(idx.tombstonedSlots),
 	}
-	if len(plan.slots) == 0 || idx.docCount == 0 {
+	if len(plan.slots) == 0 {
 		return plan
 	}
 	planFreq := func(dst *[]freqPostingPatch, m map[string][]freqPosting, dirty map[string]struct{}) {
-		if idx.dirtyAll {
-			for term := range m {
-				if p, changed := idx.planFreqList(m, term); changed {
-					*dst = append(*dst, p)
-				}
-			}
-			return
-		}
 		for term := range dirty {
 			if p, changed := idx.planFreqList(m, term); changed {
 				*dst = append(*dst, p)
@@ -654,14 +743,6 @@ func (idx *memIndex) prepareCompaction() compactionPlan {
 		}
 	}
 	planBasic := func(dst *[]basicPostingPatch, m map[string][]uint32, dirty map[string]struct{}) {
-		if idx.dirtyAll {
-			for term := range m {
-				if p, changed := idx.planBasicList(m, term); changed {
-					*dst = append(*dst, p)
-				}
-			}
-			return
-		}
 		for term := range dirty {
 			if p, changed := idx.planBasicList(m, term); changed {
 				*dst = append(*dst, p)
@@ -678,14 +759,18 @@ func (idx *memIndex) prepareCompaction() compactionPlan {
 	return plan
 }
 
-// applyCompaction installs pre-built copy-on-write posting slices and recycles
-// tombstoned doc slots. Caller MUST hold both Client.writeMu and Client.indexMu.Lock().
+// applyCompaction installs pre-built copy-on-write posting slices or a dense
+// remapped index. Caller MUST hold both Client.writeMu and Client.indexMu.Lock().
 func (idx *memIndex) applyCompaction(plan compactionPlan) {
-	if len(plan.slots) == 0 {
-		return
-	}
 	if idx.docCount == 0 {
 		idx.resetEmpty()
+		return
+	}
+	if plan.dense != nil {
+		*idx = *plan.dense
+		return
+	}
+	if len(plan.slots) == 0 {
 		return
 	}
 	applyFreq := func(m map[string][]freqPosting, patches []freqPostingPatch) {
@@ -723,7 +808,6 @@ func (idx *memIndex) applyCompaction(plan compactionPlan) {
 			idx.tombstoneBits[word] &^= uint64(1) << (docID & 63)
 		}
 	}
-	idx.freeSlots = append(idx.freeSlots, plan.slots...)
 	idx.tombstonedSlots = idx.tombstonedSlots[:0]
 }
 

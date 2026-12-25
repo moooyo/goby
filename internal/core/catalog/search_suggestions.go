@@ -174,13 +174,14 @@ func (r *PGRepository) QueryLibraryGenres(ctx context.Context, libraryID int64) 
 		return nil, nil
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT DISTINCT g.name
+		SELECT g.name
 		FROM catalog_items ci
 		CROSS JOIN LATERAL unnest(ci.genres) AS g(name)
 		WHERE ci.library_id = $1
 		  AND ci.deleted_at IS NULL
 		  AND ci.kind IN ('movie', 'series')
 		  AND EXISTS (SELECT 1 FROM libraries l WHERE l.id = ci.library_id AND l.deleted_at IS NULL)
+		GROUP BY g.name
 		ORDER BY g.name COLLATE "C"`,
 		libraryID,
 	)
@@ -299,9 +300,10 @@ func buildCatalogSuggestionsSQL(
 		genrePrefixCond = fmt.Sprintf(`g.name COLLATE "C" >= %s AND g.name COLLATE "C" < $2`, loArg)
 	}
 	query := fmt.Sprintf(`WITH %s, genres AS (
-		SELECT DISTINCT 'genre'::text AS kind, g.name, 0::bigint AS id, (g.name = %s) AS exact
+		SELECT 'genre'::text AS kind, g.name, 0::bigint AS id, (g.name = %s) AS exact
 		FROM catalog_items ci CROSS JOIN LATERAL unnest(ci.genres) AS g(name)
 		WHERE %s AND %s
+		GROUP BY g.name
 		ORDER BY exact DESC, g.name COLLATE "C" LIMIT %d
 	)
 	SELECT kind, name, id FROM (SELECT * FROM people UNION ALL SELECT * FROM genres) hints

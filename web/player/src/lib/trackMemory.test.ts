@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  clearLegacyTrackMemory,
   loadRememberedTrackChoice,
   matchRememberedAudioTrack,
   matchRememberedSubtitleTrack,
   rememberTrackChoice,
 } from './trackMemory.ts';
+import { setActivePreferenceUserId } from './preferences.ts';
 
 function createMemStorage() {
   const map = new Map<string, string>();
@@ -93,3 +95,33 @@ test('rememberTrackChoice evicts oldest entries past LRU cap', () => {
   assert.equal(loadRememberedTrackChoice(1, undefined, storage), null);
   assert.equal(loadRememberedTrackChoice(215, undefined, storage)?.audio?.language, 'jpn');
 });
+
+test('trackMemory isolates per-user entries and removes legacy unscoped key cleanly', () => {
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      map.set(k, v);
+    },
+    removeItem: (k: string) => {
+      map.delete(k);
+    },
+  };
+  map.set('goby.player.track.memory.v1', JSON.stringify({ 'item:7': { audio: { language: 'eng' }, updatedAt: 1 } }));
+
+  try {
+    setActivePreferenceUserId(1);
+    rememberTrackChoice({ itemId: 7, audio: { language: 'jpn' }, now: 10 }, storage);
+    assert.equal(loadRememberedTrackChoice(7, undefined, storage)?.audio?.language, 'jpn');
+
+    setActivePreferenceUserId(2);
+    assert.equal(loadRememberedTrackChoice(7, undefined, storage), null);
+
+    clearLegacyTrackMemory(storage);
+    assert.equal(map.has('goby.player.track.memory.v1'), false);
+    assert.equal(map.has('goby.player.track.memory.v1:1'), true);
+  } finally {
+    setActivePreferenceUserId(null);
+  }
+});
+

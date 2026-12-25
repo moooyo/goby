@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -241,12 +242,71 @@ func prepareEntitiesForSync(entities []metacodec.EntityRef) []preparedEntity {
 	return out
 }
 
-type libraryReferences struct {
-	libraryID int64
-	itemIDs   []int64
+type entityRename struct {
+	id   int64
+	name string
 }
 
-func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities []metacodec.EntityRef) ([]libraryReferences, error) {
+// shouldRenameEntity reports whether an existing shared entity display name
+// genuinely changed. Mere casing disagreements (e.g. "Sci-Fi" vs "sci-fi" or
+// "McGregor" vs "Mcgregor") preserve the existing canonical display name so
+// concurrent metadata syncs never flip-flop shared rows or trigger deadlocks.
+func shouldRenameEntity(existingName, incomingName string) bool {
+	if existingName == incomingName {
+		return false
+	}
+	return !strings.EqualFold(existingName, incomingName)
+}
+
+// sortEntityRenames orders entity renames deterministically by entity ID ASC
+// and deduplicates repeated IDs so concurrent transactions lock entities in
+// identical global order.
+func sortEntityRenames(renames []entityRename) ([]int64, []string) {
+	if len(renames) == 0 {
+		return nil, nil
+	}
+	sorted := slices.Clone(renames)
+	slices.SortFunc(sorted, func(a, b entityRename) int {
+		return cmp.Compare(a.id, b.id)
+	})
+	ids := make([]int64, 0, len(sorted))
+	names := make([]string, 0, len(sorted))
+	for _, r := range sorted {
+		if r.id <= 0 {
+			continue
+		}
+		if n := len(ids); n > 0 && ids[n-1] == r.id {
+			names[n-1] = r.name
+			continue
+		}
+		ids = append(ids, r.id)
+		names = append(names, r.name)
+	}
+	return ids, names
+}
+
+const updateRenamedEntitiesOrderedSQL = `
+	WITH ordered AS MATERIALIZED (
+		SELECT id, name
+		FROM unnest($1::bigint[], $2::text[]) AS t(id, name)
+		ORDER BY id ASC
+	),
+	locked AS MATERIALIZED (
+		SELECT e.id
+		FROM entities e
+		JOIN ordered o ON o.id = e.id
+		ORDER BY e.id ASC
+		FOR UPDATE OF e
+	)
+	UPDATE entities e
+	SET name = o.name
+	FROM ordered o
+	JOIN locked l ON l.id = o.id
+	WHERE e.id = o.id
+	  AND e.name IS DISTINCT FROM o.name
+	RETURNING e.id`
+
+func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities []metacodec.EntityRef, allowCaseRename bool) ([]int64, error) {
 	if _, err := tx.Exec(ctx, `DELETE FROM item_entities WHERE item_id = $1`, itemID); err != nil {
 		return nil, fmt.Errorf("metadata: clear item_entities %d: %w", itemID, err)
 	}
@@ -306,8 +366,7 @@ func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities [
 
 	var (
 		insKinds, insNames, insNormNames []string
-		updIDs                           []int64
-		updNames                         []string
+		renames                          []entityRename
 		renamedEntityIDs                 []int64
 	)
 	for i := range uKinds {
@@ -317,9 +376,8 @@ func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities [
 			insKinds = append(insKinds, uKinds[i])
 			insNames = append(insNames, uNames[i])
 			insNormNames = append(insNormNames, uNormNames[i])
-		} else if prevNames[lk] != uNames[i] {
-			updIDs = append(updIDs, id)
-			updNames = append(updNames, uNames[i])
+		} else if (allowCaseRename && prevNames[lk] != uNames[i]) || shouldRenameEntity(prevNames[lk], uNames[i]) {
+			renames = append(renames, entityRename{id: id, name: uNames[i]})
 		}
 	}
 
@@ -354,10 +412,8 @@ func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities [
 			}
 			lk := entityLookupKey{kind: k, normName: nn}
 			entityIDs[lk] = id
-			// If a concurrent worker inserted the same (kind, norm_name) with a different display name, update below.
-			if idx := uniqueIdx[lk]; n != uNames[idx] {
-				updIDs = append(updIDs, id)
-				updNames = append(updNames, uNames[idx])
+			if idx := uniqueIdx[lk]; (allowCaseRename && n != uNames[idx]) || shouldRenameEntity(n, uNames[idx]) {
+				renames = append(renames, entityRename{id: id, name: uNames[idx]})
 			}
 		}
 		insRows.Close()
@@ -366,16 +422,8 @@ func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities [
 		}
 	}
 
-	if len(updIDs) > 0 {
-		renRows, err := tx.Query(ctx, `
-			UPDATE entities e
-			SET name = u.name
-			FROM unnest($1::bigint[], $2::text[]) AS u(id, name)
-			WHERE e.id = u.id
-			  AND e.name IS DISTINCT FROM u.name
-			RETURNING e.id`,
-			updIDs, updNames,
-		)
+	if updIDs, updNames := sortEntityRenames(renames); len(updIDs) > 0 {
+		renRows, err := tx.Query(ctx, updateRenamedEntitiesOrderedSQL, updIDs, updNames)
 		if err != nil {
 			return nil, fmt.Errorf("metadata: update renamed entities for item %d: %w", itemID, err)
 		}
@@ -415,23 +463,23 @@ func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities [
 		return nil, fmt.Errorf("metadata: bulk insert item_entities for item %d: %w", itemID, err)
 	}
 
-	// An entity may be shared by items in several libraries. Do not label all
-	// references with the library of the item that triggered the rename.
+	// Return peer item IDs to touch AFTER tx.Commit so this item-locked transaction
+	// never locks or updates arbitrary cross-library catalog_items rows.
 	if len(renamedEntityIDs) == 0 {
 		return nil, nil
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT ci.library_id, array_agg(DISTINCT ie.item_id ORDER BY ie.item_id)
-		FROM item_entities ie JOIN catalog_items ci ON ci.id = ie.item_id
+		SELECT DISTINCT ie.item_id
+		FROM item_entities ie
 		WHERE ie.entity_id = ANY($1::bigint[]) AND ie.item_id <> $2
-		GROUP BY ci.library_id ORDER BY ci.library_id`, renamedEntityIDs, itemID)
+		ORDER BY ie.item_id ASC`, renamedEntityIDs, itemID)
 	if err != nil {
 		return nil, fmt.Errorf("metadata: load items referencing renamed entities: %w", err)
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (libraryReferences, error) {
-		var refs libraryReferences
-		err := row.Scan(&refs.libraryID, &refs.itemIDs)
-		return refs, err
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (int64, error) {
+		var id int64
+		err := row.Scan(&id)
+		return id, err
 	})
 }
 

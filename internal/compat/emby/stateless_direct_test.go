@@ -869,6 +869,18 @@ func (r *memEmbyAuthRepo) GetUserByUsername(_ context.Context, username string) 
 func (r *memEmbyAuthRepo) CreateSession(_ context.Context, s identity.Session, tokenHash []byte) (identity.Session, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if s.ExpectedAuthGen > 0 {
+		u, ok := r.users[s.UserID]
+		if !ok {
+			return identity.Session{}, identity.ErrUnauthorized
+		}
+		if u.Disabled {
+			return identity.Session{}, identity.ErrDisabled
+		}
+		if u.AuthGen != s.ExpectedAuthGen {
+			return identity.Session{}, identity.ErrUnauthorized
+		}
+	}
 	r.nextSessID++
 	s.ID = r.nextSessID
 	r.sessions[string(tokenHash)] = s
@@ -891,7 +903,7 @@ func (r *memEmbyAuthRepo) GetSessionByTokenHash(_ context.Context, tokenHash []b
 
 func (r *memEmbyAuthRepo) TouchSession(_ context.Context, _ int64, _ time.Time) error { return nil }
 
-func (r *memEmbyAuthRepo) RevokeSession(_ context.Context, sessionID int64, revokedAt time.Time) error {
+func (r *memEmbyAuthRepo) RevokeSession(_ context.Context, sessionID int64, revokedAt time.Time) (int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for k, s := range r.sessions {
@@ -899,10 +911,10 @@ func (r *memEmbyAuthRepo) RevokeSession(_ context.Context, sessionID int64, revo
 			t := revokedAt
 			s.RevokedAt = &t
 			r.sessions[k] = s
-			return nil
+			return s.UserID, nil
 		}
 	}
-	return identity.ErrNotFound
+	return 0, identity.ErrNotFound
 }
 
 type memEmbyColRepo struct {
@@ -1273,6 +1285,28 @@ func TestEmbyWebSocketLimitsRevocationAndExpiry(t *testing.T) {
 	}
 	if _, msg, err := c2.Read(kaCtx); err != nil || !strings.Contains(string(msg), "KeepAlive") {
 		t.Fatalf("c2 KeepAlive reply = (%q, %v)", string(msg), err)
+	}
+
+	// 1b. P1-7 TOCTOU guard: a session revoked in RevocationCache before handleWebSocket
+	//     must be rejected with 401 immediately after register() and before websocket.Accept,
+	//     leaving no leaked entry in wsHub.
+	revRec := httptest.NewRecorder()
+	revReq := httptest.NewRequest(http.MethodGet, "/embywebsocket", nil)
+	revReq.Header.Set("Upgrade", "websocket")
+	revReq = revReq.WithContext(withPrincipal(revReq.Context(), identity.Principal{
+		User:      p1.User,
+		SessionID: p1.SessionID,
+		ExpiresAt: time.Now().UTC().Add(time.Hour),
+	}))
+	adapter.handleWebSocket(revRec, revReq)
+	if revRec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked WS principal status = %d, want 401", revRec.Code)
+	}
+	adapter.wsHub.mu.Lock()
+	leakedP1 := len(adapter.wsHub.bySession[p1.SessionID])
+	adapter.wsHub.mu.Unlock()
+	if leakedP1 != 0 {
+		t.Fatalf("revoked WS left %d leaked hub entries for session %d", leakedP1, p1.SessionID)
 	}
 
 	// 2. Per-user cap (16): open 15 more connections on tok2 (total 16), 17th must return 429.

@@ -31,6 +31,7 @@ export interface MseFallbackDetail {
 export interface TrackFsmState {
   readonly kind: TrackKind;
   readonly phase: TrackPumpPhase;
+  readonly mseBacked: boolean;
   readonly epoch: number;
   readonly initAppended: boolean;
   readonly queueIdle: boolean;
@@ -67,6 +68,7 @@ export interface MseFsmState {
 export interface MseFsmConfig {
   readonly hasVideo: boolean;
   readonly hasAudio: boolean;
+  readonly audioMseBacked?: boolean;
   readonly startSec?: number;
   readonly initialVideoVariantIdx?: number;
   readonly initialAudioTrackIdx?: number;
@@ -74,19 +76,21 @@ export interface MseFsmConfig {
 
 export type MseFsmEvent =
   | { readonly type: 'START' }
-  | { readonly type: 'SOURCE_OPEN' }
+  | { readonly type: 'SOURCE_OPEN'; readonly audioMseBacked?: boolean }
   | { readonly type: 'PLAYING' }
   | {
       readonly type: 'SEEK_REQUESTED';
       readonly targetSec: number;
       readonly nowMs: number;
       readonly buffered: boolean;
+      readonly videoBuffered?: boolean;
       readonly debounceMs?: number;
     }
   | {
       readonly type: 'SEEK_TIMER_FIRED';
       readonly intentId: number;
       readonly buffered?: boolean;
+      readonly videoBuffered?: boolean;
       readonly nowMs?: number;
     }
   | {
@@ -242,4 +246,17 @@ export function allEnabledTracksEosAndIdle(tracks: MseFsmState['tracks']): boole
     }
   }
   return hasEnabled;
+}
+
+export function allMseBackedTracksEosAndIdle(tracks: MseFsmState['tracks']): boolean {
+  let hasMseBacked = false;
+  for (const kind of ['video', 'audio'] as const) {
+    const t = tracks[kind];
+    if (t.phase === 'disabled' || !t.mseBacked) continue;
+    hasMseBacked = true;
+    if (t.phase !== 'eos' || !t.queueIdle) {
+      return false;
+    }
+  }
+  return hasMseBacked;
 }

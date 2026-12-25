@@ -1,4 +1,32 @@
-import type { Plugin } from 'vite';
+import type { Alias, Plugin } from 'vite';
+
+/**
+ * Shared resolve aliases for `@goby/shared` used across the unified root build
+ * and standalone player/admin workspace dev/build configs.
+ */
+export function createSharedAliases(sharedDir: string): Alias[] {
+  return [
+    { find: /^@goby\/shared$/, replacement: `${sharedDir}/index.ts` },
+    { find: '@goby/shared', replacement: sharedDir },
+  ];
+}
+
+/**
+ * Shared Rolldown output configuration splitting React core runtime into a
+ * stable cacheable `react-vendor` chunk across SPAs.
+ */
+export function createSharedRolldownOutput() {
+  return {
+    codeSplitting: {
+      groups: [
+        {
+          name: 'react-vendor',
+          test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+        },
+      ],
+    },
+  };
+}
 
 /**
  * Rewrites jassub's fallback `new URL('./wasm/jassub-worker.{wasm,js}', import.meta.url)`

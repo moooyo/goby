@@ -174,9 +174,11 @@ export class BifThumbnailCache {
       }
     }
 
-    const copy = new Uint8Array(frame.data.byteLength);
-    copy.set(frame.data);
-    const url = URL.createObjectURL(new Blob([copy], { type: 'image/jpeg' }));
+    const blobPart: BlobPart =
+      frame.data.buffer instanceof ArrayBuffer
+        ? (frame.data as Uint8Array<ArrayBuffer>)
+        : new Uint8Array(frame.data);
+    const url = URL.createObjectURL(new Blob([blobPart], { type: 'image/jpeg' }));
     this.urls.set(frame.index, url);
     return url;
   }

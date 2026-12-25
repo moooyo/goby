@@ -64,9 +64,11 @@ export function usePlaybackEngine({
     controller.loadCapabilities();
     window.addEventListener('pagehide', controller.flushProgressOnUnload);
     window.addEventListener('beforeunload', controller.flushProgressOnUnload);
+    window.addEventListener('pageshow', controller.onPageShow);
     return () => {
       window.removeEventListener('pagehide', controller.flushProgressOnUnload);
       window.removeEventListener('beforeunload', controller.flushProgressOnUnload);
+      window.removeEventListener('pageshow', controller.onPageShow);
       flushDebouncedPrefsRef.current();
       controller.dispose();
     };

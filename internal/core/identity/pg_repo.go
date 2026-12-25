@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
@@ -272,6 +273,55 @@ func (r *PGRepository) loadStartupRevokedSessions(ctx context.Context, since tim
 	return nil
 }
 
+// loadStartupDeletedUsers loads unexpired hard-deleted user tombstones so
+// stateless signed media tickets for deleted users cannot resurrect across restarts.
+func (r *PGRepository) loadStartupDeletedUsers(ctx context.Context, now time.Time, visit func([]RevocationEntry)) error {
+	if r == nil || r.pool == nil {
+		return errors.New("identity: nil pg pool")
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT user_id, expires_at
+		FROM deleted_user_tombstones
+		WHERE expires_at > $1`,
+		now.UTC(),
+	)
+	if err != nil {
+		return mapPGError(err)
+	}
+	defer rows.Close()
+
+	var batch []RevocationEntry
+	for rows.Next() {
+		var (
+			uid       int64
+			expiresAt time.Time
+		)
+		if err := rows.Scan(&uid, &expiresAt); err != nil {
+			return err
+		}
+		if batch == nil {
+			batch = make([]RevocationEntry, 0, 1024)
+		}
+		batch = append(batch, RevocationEntry{
+			Scope:     RevocationUser,
+			TargetID:  uid,
+			UserID:    uid,
+			ExpiresAt: expiresAt.UTC(),
+		})
+		if len(batch) == cap(batch) {
+			visit(batch)
+			batch = batch[:0]
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(batch) > 0 {
+		visit(batch)
+	}
+	return nil
+}
+
 // Even a dense population needs only one bounded scratch slice. Each batch
 // merges monotonically; only the service marks a complete pass as fresh.
 func (r *PGRepository) visitAuthStates(ctx context.Context, visit func([]UserAuthState), query string, args ...any) error {
@@ -489,6 +539,140 @@ func (r *PGRepository) UpdatePasswordHash(ctx context.Context, userID int64, pas
 	return st, revokedIDs, nil
 }
 
+// UpdatePasswordAndCreateSession atomically updates password_hash (bumping auth_gen),
+// revokes all prior active sessions for userID, and inserts the replacement session
+// in a single PostgreSQL transaction gated on NOT disabled AND auth_gen = expectedAuthGen.
+func (r *PGRepository) UpdatePasswordAndCreateSession(
+	ctx context.Context,
+	userID int64,
+	expectedAuthGen int64,
+	passwordHash string,
+	session Session,
+	tokenHash []byte,
+	now time.Time,
+) (User, Session, []int64, error) {
+	if r == nil || r.pool == nil {
+		return User{}, Session{}, nil, errors.New("identity: nil pg pool")
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return User{}, Session{}, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	nowUTC := now.UTC()
+	var updated User
+	if expectedAuthGen > 0 {
+		updated, err = scanUserWithLibraries(tx.QueryRow(ctx, `
+			UPDATE users u
+			SET password_hash = $2, auth_gen = u.auth_gen + 1, updated_at = $3
+			WHERE u.id = $1 AND NOT u.disabled AND u.auth_gen = $4
+			RETURNING
+				u.id, u.username, u.password_hash, u.role, u.disabled,
+				u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
+				u.max_active_sessions, u.allow_transcode, u.allow_download,
+				u.ui_prefs, u.policy_version, u.auth_gen, u.created_at, u.updated_at,
+				ARRAY(
+					SELECT g.library_id
+					FROM user_library_grants g
+					WHERE g.user_id = u.id
+					ORDER BY g.library_id
+				)`,
+			userID, passwordHash, nowUTC, expectedAuthGen,
+		))
+		if errors.Is(err, ErrNotFound) {
+			var disabled bool
+			qErr := tx.QueryRow(ctx, `SELECT disabled FROM users WHERE id = $1`, userID).Scan(&disabled)
+			if errors.Is(qErr, pgx.ErrNoRows) {
+				return User{}, Session{}, nil, ErrNotFound
+			}
+			if qErr == nil && disabled {
+				return User{}, Session{}, nil, ErrDisabled
+			}
+			return User{}, Session{}, nil, ErrUnauthorized
+		}
+	} else {
+		updated, err = scanUserWithLibraries(tx.QueryRow(ctx, `
+			UPDATE users u
+			SET password_hash = $2, auth_gen = u.auth_gen + 1, updated_at = $3
+			WHERE u.id = $1 AND NOT u.disabled
+			RETURNING
+				u.id, u.username, u.password_hash, u.role, u.disabled,
+				u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
+				u.max_active_sessions, u.allow_transcode, u.allow_download,
+				u.ui_prefs, u.policy_version, u.auth_gen, u.created_at, u.updated_at,
+				ARRAY(
+					SELECT g.library_id
+					FROM user_library_grants g
+					WHERE g.user_id = u.id
+					ORDER BY g.library_id
+				)`,
+			userID, passwordHash, nowUTC,
+		))
+		if errors.Is(err, ErrNotFound) {
+			var disabled bool
+			if qErr := tx.QueryRow(ctx, `SELECT disabled FROM users WHERE id = $1`, userID).Scan(&disabled); qErr == nil && disabled {
+				return User{}, Session{}, nil, ErrDisabled
+			}
+			return User{}, Session{}, nil, ErrNotFound
+		}
+	}
+	if err != nil {
+		return User{}, Session{}, nil, err
+	}
+
+	rows, err := tx.Query(ctx, `
+		UPDATE auth_sessions
+		SET revoked_at = $2
+		WHERE user_id = $1 AND revoked_at IS NULL
+		RETURNING id`,
+		userID, nowUTC,
+	)
+	if err != nil {
+		return User{}, Session{}, nil, mapPGError(err)
+	}
+	var revokedIDs []int64
+	for rows.Next() {
+		var sid int64
+		if err := rows.Scan(&sid); err != nil {
+			rows.Close()
+			return User{}, Session{}, nil, err
+		}
+		revokedIDs = append(revokedIDs, sid)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return User{}, Session{}, nil, err
+	}
+	rows.Close()
+
+	outSess := session.Clone()
+	outSess.UserID = userID
+	err = tx.QueryRow(ctx, `
+		INSERT INTO auth_sessions (
+			user_id, client_name, device_id, token_hash,
+			protocol, expires_at, last_seen_at, created_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		RETURNING id, created_at`,
+		outSess.UserID,
+		outSess.ClientName,
+		outSess.DeviceID,
+		tokenHash,
+		outSess.Protocol,
+		outSess.ExpiresAt.UTC(),
+		outSess.LastSeenAt.UTC(),
+		outSess.CreatedAt.UTC(),
+	).Scan(&outSess.ID, &outSess.CreatedAt)
+	if err != nil {
+		return User{}, Session{}, nil, mapPGError(err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return User{}, Session{}, nil, mapPGError(err)
+	}
+	return updated, outSess, revokedIDs, nil
+}
+
 func (r *PGRepository) SetUserDisabled(ctx context.Context, userID int64, disabled bool, now time.Time) (UserAuthState, error) {
 	if r == nil || r.pool == nil {
 		return UserAuthState{}, errors.New("identity: nil pg pool")
@@ -507,22 +691,42 @@ func (r *PGRepository) SetUserDisabled(ctx context.Context, userID int64, disabl
 	return st, nil
 }
 
-func (r *PGRepository) DeleteUser(ctx context.Context, userID int64, _ time.Time) (UserAuthState, error) {
+func (r *PGRepository) DeleteUser(ctx context.Context, userID int64, now time.Time) (UserAuthState, error) {
 	if r == nil || r.pool == nil {
 		return UserAuthState{}, errors.New("identity: nil pg pool")
 	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return UserAuthState{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var (
 		id        int64
 		authGen   int64
 		policyVer int32
 	)
-	err := r.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		DELETE FROM users
 		WHERE id = $1
 		RETURNING id, auth_gen, policy_version`,
 		userID,
 	).Scan(&id, &authGen, &policyVer)
 	if err != nil {
+		return UserAuthState{}, mapPGError(err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO deleted_user_tombstones (user_id, expires_at)
+		VALUES ($1, $2)
+		ON CONFLICT (user_id) DO UPDATE SET expires_at = EXCLUDED.expires_at`,
+		id, now.UTC().Add(ticket.MaxTTL),
+	); err != nil {
+		return UserAuthState{}, mapPGError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return UserAuthState{}, mapPGError(err)
 	}
 	return UserAuthState{
@@ -538,21 +742,52 @@ func (r *PGRepository) CreateSession(ctx context.Context, session Session, token
 		return Session{}, errors.New("identity: nil pg pool")
 	}
 	out := session.Clone()
-	err := r.pool.QueryRow(ctx, `
-		INSERT INTO auth_sessions (
-			user_id, client_name, device_id, token_hash,
-			protocol, expires_at, last_seen_at, created_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING id, created_at`,
-		out.UserID,
-		out.ClientName,
-		out.DeviceID,
-		tokenHash,
-		out.Protocol,
-		out.ExpiresAt.UTC(),
-		out.LastSeenAt.UTC(),
-		out.CreatedAt.UTC(),
-	).Scan(&out.ID, &out.CreatedAt)
+	var err error
+	if out.ExpectedAuthGen > 0 {
+		err = r.pool.QueryRow(ctx, `
+			INSERT INTO auth_sessions (
+				user_id, client_name, device_id, token_hash,
+				protocol, expires_at, last_seen_at, created_at
+			)
+			SELECT $1, $2, $3, $4, $5, $6, $7, $8
+			FROM users
+			WHERE id = $1 AND NOT disabled AND auth_gen = $9
+			FOR SHARE
+			RETURNING id, created_at`,
+			out.UserID,
+			out.ClientName,
+			out.DeviceID,
+			tokenHash,
+			out.Protocol,
+			out.ExpiresAt.UTC(),
+			out.LastSeenAt.UTC(),
+			out.CreatedAt.UTC(),
+			out.ExpectedAuthGen,
+		).Scan(&out.ID, &out.CreatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			var disabled bool
+			if qErr := r.pool.QueryRow(ctx, `SELECT disabled FROM users WHERE id = $1`, out.UserID).Scan(&disabled); qErr == nil && disabled {
+				return Session{}, ErrDisabled
+			}
+			return Session{}, ErrUnauthorized
+		}
+	} else {
+		err = r.pool.QueryRow(ctx, `
+			INSERT INTO auth_sessions (
+				user_id, client_name, device_id, token_hash,
+				protocol, expires_at, last_seen_at, created_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			RETURNING id, created_at`,
+			out.UserID,
+			out.ClientName,
+			out.DeviceID,
+			tokenHash,
+			out.Protocol,
+			out.ExpiresAt.UTC(),
+			out.LastSeenAt.UTC(),
+			out.CreatedAt.UTC(),
+		).Scan(&out.ID, &out.CreatedAt)
+	}
 	if err != nil {
 		return Session{}, mapPGError(err)
 	}
@@ -734,30 +969,40 @@ func (r *PGRepository) TouchSessionsBatch(ctx context.Context, touches map[int64
 	return nil
 }
 
-func (r *PGRepository) RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error {
+func (r *PGRepository) RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) (int64, error) {
 	if r == nil || r.pool == nil {
-		return errors.New("identity: nil pg pool")
+		return 0, errors.New("identity: nil pg pool")
 	}
-	tag, err := r.pool.Exec(ctx, `
+	var userID int64
+	err := r.pool.QueryRow(ctx, `
 		UPDATE auth_sessions
 		SET revoked_at = COALESCE(revoked_at, $2)
-		WHERE id = $1`,
+		WHERE id = $1
+		RETURNING user_id`,
 		sessionID, revokedAt.UTC(),
-	)
+	).Scan(&userID)
 	if err != nil {
-		return mapPGError(err)
+		return 0, mapPGError(err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return userID, nil
 }
 
 func (r *PGRepository) PruneExpiredSessions(ctx context.Context, now time.Time) (int64, error) {
-	return r.pruneExpired(ctx, `WITH expired AS (
+	sessionsPruned, err := r.pruneExpired(ctx, `WITH expired AS (
 		SELECT id FROM auth_sessions WHERE expires_at < $1
 		ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED
 	) DELETE FROM auth_sessions s USING expired e WHERE s.id=e.id`, now)
+	if err != nil {
+		return 0, err
+	}
+	tombstonesPruned, err := r.pruneExpired(ctx, `WITH expired AS (
+		SELECT user_id FROM deleted_user_tombstones WHERE expires_at < $1
+		ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED
+	) DELETE FROM deleted_user_tombstones t USING expired e WHERE t.user_id=e.user_id`, now)
+	if err != nil {
+		return sessionsPruned, err
+	}
+	return sessionsPruned + tombstonesPruned, nil
 }
 
 func (r *PGRepository) pruneExpired(ctx context.Context, query string, now time.Time) (int64, error) {
@@ -912,6 +1157,8 @@ func maxInt64(a, b int64) int64 {
 }
 
 var (
-	_ Repository    = (*PGRepository)(nil)
-	_ SessionPruner = (*PGRepository)(nil)
+	_ Repository               = (*PGRepository)(nil)
+	_ SessionPruner            = (*PGRepository)(nil)
+	_ startupDeletedUserLoader = (*PGRepository)(nil)
+	_ passwordSessionRotator   = (*PGRepository)(nil)
 )

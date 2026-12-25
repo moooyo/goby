@@ -2,18 +2,57 @@
 set -euo pipefail
 
 # Builds the trimmed LGPL FFmpeg WebAssembly audio decoder+FLAC encoder module
-# (truehd, mlp, dca/DTS, ac3, eac3 -> 16/24-bit FLAC) into web/player/src/assets/wasm/.
+# (truehd, mlp, dca/DTS, ac3, eac3 -> 16/24-bit FLAC and planar Float32 PCM)
+# into web/player/src/assets/wasm/.
 #
 # Usage:
-#   ./scripts/build-audio-wasm.sh
+#   GOBY_FFMPEG_WASM_SHA256=<verified-sha256> ./scripts/build-audio-wasm.sh
+#   ./scripts/build-audio-wasm.sh --allow-unverified   # local ad-hoc build without SHA-256 verification
 #
-# Requires Docker (uses emscripten/emsdk) and downloads FFmpeg 7.1.1 into a
-# temporary build directory that is removed automatically on exit.
+# Requires Docker (uses emscripten/emsdk) and downloads FFmpeg ${GOBY_FFMPEG_WASM_VERSION:-7.1.1}
+# into a temporary build directory that is removed automatically on exit.
+
+ALLOW_UNVERIFIED=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --allow-unverified)
+      ALLOW_UNVERIFIED=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '4,14p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FFMPEG_VERSION="${GOBY_FFMPEG_WASM_VERSION:-7.1.1}"
+FFMPEG_SHA256="${GOBY_FFMPEG_WASM_SHA256:-}"
 EMSDK_IMAGE="${GOBY_EMSDK_IMAGE:-emscripten/emsdk:7.0.5}"
 OUT_DIR="${ROOT_DIR}/web/player/src/assets/wasm"
+
+if [[ -n "$FFMPEG_SHA256" ]]; then
+  if [[ ! "$FFMPEG_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "ERROR: GOBY_FFMPEG_WASM_SHA256 must be a 64-character hex SHA-256 digest" >&2
+    exit 2
+  fi
+elif [[ "$ALLOW_UNVERIFIED" -ne 1 ]]; then
+  cat >&2 <<EOF
+ERROR: GOBY_FFMPEG_WASM_SHA256 is required to verify ffmpeg-${FFMPEG_VERSION}.tar.xz before extracting.
+Obtain the official SHA-256 checksum from https://ffmpeg.org/download.html#releases (or verify
+ffmpeg-${FFMPEG_VERSION}.tar.xz.asc with the FFmpeg release signing key), then re-run:
+  GOBY_FFMPEG_WASM_SHA256=<64-hex-sha256> $0
+To explicitly bypass checksum verification for a local ad-hoc build, pass --allow-unverified.
+EOF
+  exit 1
+else
+  echo "WARNING: proceeding without SHA-256 verification for ffmpeg-${FFMPEG_VERSION}.tar.xz (--allow-unverified)" >&2
+fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/goby-audio-wasm-XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -21,10 +60,16 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 cp "${ROOT_DIR}/web/player/wasm/goby_audio_wasm.c" "${WORK_DIR}/goby_audio_wasm.c"
 mkdir -p "${OUT_DIR}"
 
+VERIFY_BLOCK=""
+if [[ -n "$FFMPEG_SHA256" ]]; then
+  VERIFY_BLOCK="printf '%s  ffmpeg.tar.xz\n' '${FFMPEG_SHA256}' | sha256sum -c -"
+fi
+
 cat > "${WORK_DIR}/compile.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o ffmpeg.tar.xz
+${VERIFY_BLOCK}
 tar -xf ffmpeg.tar.xz
 cd "ffmpeg-${FFMPEG_VERSION}"
 emconfigure ./configure \

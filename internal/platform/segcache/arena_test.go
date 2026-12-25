@@ -1301,6 +1301,95 @@ func TestPutArenaSegmentCompactReleasesTransientFDAndPreservesZeroCopy(t *testin
 	}
 }
 
+func TestPutArenaSegmentCompactStoresSmallSegmentsInlineAndCopyFileRangeAt(t *testing.T) {
+	if managedArenaMaxRotate != 256<<20 {
+		t.Fatalf("managedArenaMaxRotate = %d, want %d (256 MiB)", managedArenaMaxRotate, 256<<20)
+	}
+	ctx := context.Background()
+	store, err := NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer store.Close()
+
+	// Segment strictly below 32 KiB managedArenaThreshold must be stored inline
+	// (not Arena-backed) and release the transient ArenaFile FD immediately.
+	transient, err := NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile: %v", err)
+	}
+	smallPayload := make([]byte, 16<<10) // 16 KiB < 32 KiB
+	if _, err := rand.Read(smallPayload); err != nil {
+		_ = transient.Release()
+		t.Fatalf("rand.Read: %v", err)
+	}
+	if _, err := transient.File().WriteAt(smallPayload, 4096); err != nil {
+		_ = transient.Release()
+		t.Fatalf("WriteAt: %v", err)
+	}
+
+	key := SegmentKey{AssetID: 961, MediaRevision: 1, ProfileHash: "audio-aac-c2", Track: "audio-0", Index: 0}
+	if err := PutArenaSegmentCompact(ctx, store, key, transient, 4096, int64(len(smallPayload))); err != nil {
+		_ = transient.Release()
+		t.Fatalf("PutArenaSegmentCompact(small): %v", err)
+	}
+	if refs := transient.Refs(); refs != 1 {
+		_ = transient.Release()
+		t.Fatalf("transient Refs before caller Release = %d, want 1", refs)
+	}
+	if err := transient.Release(); err != nil {
+		t.Fatalf("transient Release: %v", err)
+	}
+	if refs := transient.Refs(); refs != 0 {
+		t.Fatalf("transient Refs after Release = %d, want 0", refs)
+	}
+
+	h, err := store.OpenSegment(ctx, key)
+	if err != nil {
+		t.Fatalf("OpenSegment(small): %v", err)
+	}
+	defer h.Close()
+	if h.IsArenaBacked() {
+		t.Fatal("expected < 32 KiB compacted segment to be stored inline (!IsArenaBacked)")
+	}
+	got, err := h.Bytes()
+	if err != nil || !bytes.Equal(got, smallPayload) {
+		t.Fatalf("small inline segment mismatch: err=%v len=%d", err, len(got))
+	}
+
+	// Verify copyFileRangeAt copies arbitrary offsets and multi-chunk ranges accurately.
+	srcArena, err := NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile(src): %v", err)
+	}
+	defer srcArena.Release()
+	dstArena, err := NewArenaFile()
+	if err != nil {
+		t.Fatalf("NewArenaFile(dst): %v", err)
+	}
+	defer dstArena.Release()
+
+	srcData := make([]byte, (128<<10)+123)
+	if _, err := rand.Read(srcData); err != nil {
+		t.Fatalf("rand.Read(srcData): %v", err)
+	}
+	if _, err := srcArena.File().WriteAt(srcData, 0); err != nil {
+		t.Fatalf("src WriteAt: %v", err)
+	}
+	const (
+		srcOff  = 317
+		dstOff  = 4096
+		copyLen = (96 << 10) + 55
+	)
+	if err := copyFileRangeAt(dstArena.File(), dstOff, srcArena.File(), srcOff, copyLen); err != nil {
+		t.Fatalf("copyFileRangeAt: %v", err)
+	}
+	copied, err := dstArena.ReadRange(dstOff, copyLen)
+	if err != nil || !bytes.Equal(copied, srcData[srcOff:srcOff+copyLen]) {
+		t.Fatalf("copyFileRangeAt payload mismatch: err=%v len=%d", err, len(copied))
+	}
+}
+
 func BenchmarkRingStorePutAndOpenManagedArena_2MiB(b *testing.B) {
 	ctx := context.Background()
 	const segSize = 2 << 20

@@ -891,6 +891,13 @@ func (s *RingStore) PutArenaSegmentCompact(_ context.Context, key SegmentKey, ar
 		s.removeExistingForOversized(key, gen)
 		return nil
 	}
+	if length < managedArenaThreshold {
+		raw, err := arena.ReadRange(offset, length)
+		if err != nil {
+			return err
+		}
+		return s.putSliceGen(key, raw, true, gen)
+	}
 	if s.managedArena != nil {
 		if sl, err := s.managedArena.copyFromArena(arena, offset, length); err == nil {
 			return s.putPayloadGen(key, nil, sl, length, gen)

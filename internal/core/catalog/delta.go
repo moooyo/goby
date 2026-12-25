@@ -3,7 +3,7 @@ package catalog
 import "context"
 
 // CatalogDelta describes a committed catalog or asset mutation for in-process
-// cache projection, local Tantivy indexing, and SSE notifications.
+// cache projection, local search indexing, and SSE notifications.
 type CatalogDelta struct {
 	LibraryID       int64
 	Deleted         bool

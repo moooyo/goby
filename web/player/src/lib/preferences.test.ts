@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  clearLegacyLocalPlaybackPrefs,
   DEFAULT_LOCAL_PLAYBACK_PREFS,
   DEFAULT_USER_PREFS,
   formatFileSize,
@@ -9,6 +10,7 @@ import {
   matchPreferredTrackIndex,
   parseUserPrefs,
   saveLocalPlaybackPrefs,
+  setActivePreferenceUserId,
   toUiPrefsPatch,
 } from './preferences.ts';
 import { applyVttBottomOffset, shiftVttTimestamps } from './subtitles/vtt.ts';
@@ -181,3 +183,40 @@ test('parallel buffering is opt-in and bounded on save and reload', () => {
   assert.equal(parseUserPrefs({ parallel_downloads: -1 }).parallel_downloads, 1);
   assert.equal(parseUserPrefs(toUiPrefsPatch({ parallel_downloads: 3 })).parallel_downloads, 3);
 });
+
+test('local playback prefs are isolated per userId and clearLegacyLocalPlaybackPrefs removes legacy unscoped key', () => {
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      map.set(k, v);
+    },
+    removeItem: (k: string) => {
+      map.delete(k);
+    },
+  };
+  map.set('goby.player.local.prefs.v1', JSON.stringify({ volume: 0.25 }));
+
+  try {
+    setActivePreferenceUserId(10);
+    saveLocalPlaybackPrefs({ volume: 0.4, playbackRate: 1.25 }, storage);
+    assert.equal(loadLocalPlaybackPrefs(storage).volume, 0.4);
+    assert.equal(map.has('goby.player.local.prefs.v1:10'), true);
+
+    setActivePreferenceUserId(20);
+    assert.deepEqual(loadLocalPlaybackPrefs(storage), DEFAULT_LOCAL_PLAYBACK_PREFS);
+    saveLocalPlaybackPrefs({ volume: 0.9, muted: true }, storage);
+
+    setActivePreferenceUserId(10);
+    assert.equal(loadLocalPlaybackPrefs(storage).volume, 0.4);
+    assert.equal(loadLocalPlaybackPrefs(storage).muted, false);
+
+    clearLegacyLocalPlaybackPrefs(storage);
+    assert.equal(map.has('goby.player.local.prefs.v1'), false);
+    assert.equal(map.has('goby.player.local.prefs.v1:10'), true);
+    assert.equal(map.has('goby.player.local.prefs.v1:20'), true);
+  } finally {
+    setActivePreferenceUserId(null);
+  }
+});
+

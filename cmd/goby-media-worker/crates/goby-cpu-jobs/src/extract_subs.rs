@@ -45,6 +45,10 @@ const PGS_COMP_STATE_EPOCH_START: u8 = 0x80;
 /// Blu-ray PGS bitmap tracks while preventing OOM on malformed inputs.
 const MAX_SUBTITLE_STREAM_BYTES: usize = 32 * 1024 * 1024;
 
+/// Aggregate memory cap (192 MiB) across all subtitle collectors in a single
+/// `extract_subs` job so UHD Blu-rays with 20+ PGS tracks cannot OOM the worker.
+const MAX_JOB_SUBTITLE_BYTES: usize = 192 * 1024 * 1024;
+
 /// Hard per-attachment memory cap (32 MiB) matching Goby's Go-side attachment limit.
 const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
 
@@ -758,18 +762,33 @@ impl SubTrackCollector {
         }
     }
 
-    fn append_bytes(&mut self, data: &[u8]) {
+    #[inline]
+    fn remaining_budget(&self, total_job_bytes: usize, job_limit: usize) -> usize {
+        MAX_SUBTITLE_STREAM_BYTES
+            .saturating_sub(self.buf.len())
+            .min(job_limit.saturating_sub(total_job_bytes))
+    }
+
+    fn append_bytes(&mut self, data: &[u8], total_job_bytes: &mut usize, job_limit: usize) {
         if self.capped || data.is_empty() {
             return;
         }
-        if self.buf.len().saturating_add(data.len()) > MAX_SUBTITLE_STREAM_BYTES {
+        if data.len() > self.remaining_budget(*total_job_bytes, job_limit) {
             self.capped = true;
             return;
         }
         self.buf.extend_from_slice(data);
+        *total_job_bytes = total_job_bytes.saturating_add(data.len());
     }
 
-    fn push_packet(&mut self, raw: &[u8], start_ms: i64, end_ms: i64) {
+    fn push_packet(
+        &mut self,
+        raw: &[u8],
+        start_ms: i64,
+        end_ms: i64,
+        total_job_bytes: &mut usize,
+        job_limit: usize,
+    ) {
         if self.capped {
             return;
         }
@@ -788,7 +807,7 @@ impl SubTrackCollector {
                 let src_is_ass =
                     matches!(self.codec_id, ffi::AV_CODEC_ID_ASS | ffi::AV_CODEC_ID_SSA);
                 let line = format_ass_dialogue_line(cleaned, start_ms, end_ms, src_is_ass);
-                self.append_bytes(line.as_bytes());
+                self.append_bytes(line.as_bytes(), total_job_bytes, job_limit);
             }
             SubFormat::Srt => {
                 let cue = format!(
@@ -798,7 +817,7 @@ impl SubTrackCollector {
                     format_srt_timestamp(end_ms),
                     cleaned
                 );
-                self.append_bytes(cue.as_bytes());
+                self.append_bytes(cue.as_bytes(), total_job_bytes, job_limit);
             }
             SubFormat::WebVtt => {
                 let cue = format!(
@@ -807,34 +826,49 @@ impl SubTrackCollector {
                     format_vtt_timestamp(end_ms),
                     cleaned
                 );
-                self.append_bytes(cue.as_bytes());
+                self.append_bytes(cue.as_bytes(), total_job_bytes, job_limit);
             }
             SubFormat::Pgs | SubFormat::VobSub => {}
         }
     }
 
-    /// Frames one container PGS packet (MKV/M2TS/MP4) into standard Blu-ray
-    /// `.sup` segments (`"PG"` + 4B BE 90 kHz PTS + 4B BE 90 kHz DTS +
-    /// `[1B type][2B BE len][payload]`) while incrementally updating the
-    /// precomputed PGS window manifest. Packets that are already `.sup`-framed
-    /// are passed through verbatim.
-    fn push_pgs_packet(&mut self, raw: &[u8], pts_90k: u32, dts_90k: u32) {
+    /// Frames one container PGS packet (MKV/M2TS/MP4) directly into `self.buf`
+    /// as standard Blu-ray `.sup` segments (zero temporary `Vec<u8>`) while
+    /// enforcing per-stream and aggregate job memory caps and incrementally
+    /// updating the precomputed PGS window manifest.
+    fn push_pgs_packet(
+        &mut self,
+        raw: &[u8],
+        pts_90k: u32,
+        dts_90k: u32,
+        total_job_bytes: &mut usize,
+        job_limit: usize,
+    ) {
         if self.capped || raw.is_empty() {
+            return;
+        }
+        let max_add = self.remaining_budget(*total_job_bytes, job_limit);
+        if raw.len() > max_add {
+            self.capped = true;
             return;
         }
         let base_off = self.buf.len();
         if is_already_sup_framed(raw) {
-            self.append_bytes(raw);
-            if !self.capped && self.buf.len() > base_off {
-                self.pgs_manifest
-                    .feed_sup_slice(base_off, &self.buf[base_off..]);
-            }
+            self.buf.extend_from_slice(raw);
+            *total_job_bytes = total_job_bytes.saturating_add(raw.len());
+            self.pgs_manifest
+                .feed_sup_slice(base_off, &self.buf[base_off..]);
             return;
         }
-        let mut framed = Vec::with_capacity(raw.len() + 32);
-        append_sup_segments(&mut framed, raw, pts_90k, dts_90k);
-        self.append_bytes(&framed);
-        if !self.capped && self.buf.len() > base_off {
+        append_sup_segments(&mut self.buf, raw, pts_90k, dts_90k);
+        let added = self.buf.len() - base_off;
+        if added > max_add {
+            self.buf.truncate(base_off);
+            self.capped = true;
+            return;
+        }
+        if added > 0 {
+            *total_job_bytes = total_job_bytes.saturating_add(added);
             self.pgs_manifest
                 .feed_sup_slice(base_off, &self.buf[base_off..]);
         }
@@ -843,19 +877,29 @@ impl SubTrackCollector {
     /// Appends one DVD SPU packet into the self-contained `GVOB` v1 container
     /// (`[8B BE pts_ms][4B BE duration_ms][4B BE spu_len][spu_data]`) and
     /// updates the header cue_count at bytes [57..61].
-    fn push_vobsub_packet(&mut self, raw: &[u8], pts_ms: i64, duration_ms: u32) {
+    fn push_vobsub_packet(
+        &mut self,
+        raw: &[u8],
+        pts_ms: i64,
+        duration_ms: u32,
+        total_job_bytes: &mut usize,
+        job_limit: usize,
+    ) {
         if self.capped || raw.is_empty() || raw.len() > (u32::MAX as usize) {
             return;
         }
         let need = 8 + 4 + 4 + raw.len();
-        if self.buf.len().saturating_add(need) > MAX_SUBTITLE_STREAM_BYTES {
+        if need > self.remaining_budget(*total_job_bytes, job_limit) {
             self.capped = true;
             return;
         }
-        self.buf.extend_from_slice(&pts_ms.to_be_bytes());
-        self.buf.extend_from_slice(&duration_ms.to_be_bytes());
-        self.buf.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        let mut pkt_hdr = [0u8; 16];
+        pkt_hdr[0..8].copy_from_slice(&pts_ms.to_be_bytes());
+        pkt_hdr[8..12].copy_from_slice(&duration_ms.to_be_bytes());
+        pkt_hdr[12..16].copy_from_slice(&(raw.len() as u32).to_be_bytes());
+        self.buf.extend_from_slice(&pkt_hdr);
         self.buf.extend_from_slice(raw);
+        *total_job_bytes = total_job_bytes.saturating_add(need);
         self.cue_index = self.cue_index.saturating_add(1);
         if self.buf.len() >= GVOB_HEADER_LEN {
             self.buf[57..61].copy_from_slice(&self.cue_index.to_be_bytes());
@@ -954,12 +998,28 @@ pub fn write_subtitle_record<W: Write>(
         ));
     }
 
-    w.write_all(&[RECORD_KIND_SUBTITLE])?;
-    w.write_all(&stream_index.to_be_bytes())?;
-    w.write_all(&(codec_bytes.len() as u16).to_be_bytes())?;
-    w.write_all(codec_bytes)?;
-    w.write_all(&(data.len() as u32).to_be_bytes())?;
-    w.write_all(data)?;
+    let hdr_len = 11 + codec_bytes.len();
+    let mut stack_hdr = [0u8; 64];
+    if hdr_len <= stack_hdr.len() {
+        stack_hdr[0] = RECORD_KIND_SUBTITLE;
+        stack_hdr[1..5].copy_from_slice(&stream_index.to_be_bytes());
+        stack_hdr[5..7].copy_from_slice(&(codec_bytes.len() as u16).to_be_bytes());
+        stack_hdr[7..7 + codec_bytes.len()].copy_from_slice(codec_bytes);
+        stack_hdr[7 + codec_bytes.len()..hdr_len]
+            .copy_from_slice(&(data.len() as u32).to_be_bytes());
+        w.write_all(&stack_hdr[..hdr_len])?;
+    } else {
+        let mut hdr = Vec::with_capacity(hdr_len);
+        hdr.push(RECORD_KIND_SUBTITLE);
+        hdr.extend_from_slice(&stream_index.to_be_bytes());
+        hdr.extend_from_slice(&(codec_bytes.len() as u16).to_be_bytes());
+        hdr.extend_from_slice(codec_bytes);
+        hdr.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        w.write_all(&hdr)?;
+    }
+    if !data.is_empty() {
+        w.write_all(data)?;
+    }
     Ok(())
 }
 
@@ -987,14 +1047,38 @@ pub fn write_attachment_record<W: Write>(
         ));
     }
 
-    w.write_all(&[RECORD_KIND_ATTACHMENT])?;
-    w.write_all(&stream_index.to_be_bytes())?;
-    w.write_all(&(name_bytes.len() as u16).to_be_bytes())?;
-    w.write_all(name_bytes)?;
-    w.write_all(&(mime_bytes.len() as u16).to_be_bytes())?;
-    w.write_all(mime_bytes)?;
-    w.write_all(&(data.len() as u32).to_be_bytes())?;
-    w.write_all(data)?;
+    let hdr_len = 13 + name_bytes.len() + mime_bytes.len();
+    let mut stack_hdr = [0u8; 512];
+    if hdr_len <= stack_hdr.len() {
+        let mut pos = 0usize;
+        stack_hdr[pos] = RECORD_KIND_ATTACHMENT;
+        pos += 1;
+        stack_hdr[pos..pos + 4].copy_from_slice(&stream_index.to_be_bytes());
+        pos += 4;
+        stack_hdr[pos..pos + 2].copy_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+        pos += 2;
+        stack_hdr[pos..pos + name_bytes.len()].copy_from_slice(name_bytes);
+        pos += name_bytes.len();
+        stack_hdr[pos..pos + 2].copy_from_slice(&(mime_bytes.len() as u16).to_be_bytes());
+        pos += 2;
+        stack_hdr[pos..pos + mime_bytes.len()].copy_from_slice(mime_bytes);
+        pos += mime_bytes.len();
+        stack_hdr[pos..pos + 4].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        w.write_all(&stack_hdr[..hdr_len])?;
+    } else {
+        let mut hdr = Vec::with_capacity(hdr_len);
+        hdr.push(RECORD_KIND_ATTACHMENT);
+        hdr.extend_from_slice(&stream_index.to_be_bytes());
+        hdr.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+        hdr.extend_from_slice(name_bytes);
+        hdr.extend_from_slice(&(mime_bytes.len() as u16).to_be_bytes());
+        hdr.extend_from_slice(mime_bytes);
+        hdr.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        w.write_all(&hdr)?;
+    }
+    if !data.is_empty() {
+        w.write_all(data)?;
+    }
     Ok(())
 }
 
@@ -1012,10 +1096,14 @@ pub fn write_manifest_record<W: Write>(
             "manifest payload exceeds 4 GiB",
         ));
     }
-    w.write_all(&[kind])?;
-    w.write_all(&stream_index.to_be_bytes())?;
-    w.write_all(&(data.len() as u32).to_be_bytes())?;
-    w.write_all(data)?;
+    let mut hdr = [0u8; 9];
+    hdr[0] = kind;
+    hdr[1..5].copy_from_slice(&stream_index.to_be_bytes());
+    hdr[5..9].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    w.write_all(&hdr)?;
+    if !data.is_empty() {
+        w.write_all(data)?;
+    }
     Ok(())
 }
 
@@ -1164,6 +1252,7 @@ pub fn run_extract_subs(
     let mut ordered_indices = Vec::with_capacity(spec.stream_indices.len());
     let mut seen_indices = HashSet::with_capacity(spec.stream_indices.len());
     let mut collectors: HashMap<i32, SubTrackCollector> = HashMap::new();
+    let mut total_job_bytes: usize = 0;
 
     for &idx in &spec.stream_indices {
         if idx < 0 || (idx as u32) >= nb_streams || !seen_indices.insert(idx) {
@@ -1191,10 +1280,9 @@ pub fn run_extract_subs(
         };
         let time_base = unsafe { (*st).time_base };
         ordered_indices.push(idx);
-        collectors.insert(
-            idx,
-            SubTrackCollector::new(idx, codec_id, sub_fmt, time_base, extradata_slice),
-        );
+        let col = SubTrackCollector::new(idx, codec_id, sub_fmt, time_base, extradata_slice);
+        total_job_bytes = total_job_bytes.saturating_add(col.buf.len());
+        collectors.insert(idx, col);
     }
 
     // Discard all non-target streams so demuxers skip video/audio packet copies.
@@ -1262,7 +1350,13 @@ pub fn run_extract_subs(
                         } else {
                             pts_90k
                         };
-                        col.push_pgs_packet(raw, pts_90k, dts_90k);
+                        col.push_pgs_packet(
+                            raw,
+                            pts_90k,
+                            dts_90k,
+                            &mut total_job_bytes,
+                            MAX_JOB_SUBTITLE_BYTES,
+                        );
                     } else if col.format == SubFormat::VobSub {
                         let start_ms = if col.time_base.den > 0 {
                             unsafe { ffi::av_rescale_q(raw_ts, col.time_base, ms_tb) }.max(0)
@@ -1279,7 +1373,13 @@ pub fn run_extract_subs(
                         } else {
                             0
                         };
-                        col.push_vobsub_packet(raw, start_ms, dur_ms);
+                        col.push_vobsub_packet(
+                            raw,
+                            start_ms,
+                            dur_ms,
+                            &mut total_job_bytes,
+                            MAX_JOB_SUBTITLE_BYTES,
+                        );
                     } else {
                         let start_ms = if col.time_base.den > 0 {
                             unsafe { ffi::av_rescale_q(raw_ts, col.time_base, ms_tb) }.max(0)
@@ -1292,7 +1392,13 @@ pub fn run_extract_subs(
                             DEFAULT_CUE_DURATION_MS
                         };
                         let end_ms = start_ms.saturating_add(dur_ms);
-                        col.push_packet(raw, start_ms, end_ms);
+                        col.push_packet(
+                            raw,
+                            start_ms,
+                            end_ms,
+                            &mut total_job_bytes,
+                            MAX_JOB_SUBTITLE_BYTES,
+                        );
                     }
                 }
             }
@@ -1495,8 +1601,21 @@ mod tests {
         assert_eq!(u16::from_be_bytes([col.buf[5], col.buf[6]]), 720);
         assert_eq!(u16::from_be_bytes([col.buf[7], col.buf[8]]), 576);
 
-        col.push_vobsub_packet(&[0x00, 0x0A, 0x00, 0x04, 0xAA, 0xBB], 12_345, 2_500);
-        col.push_vobsub_packet(&[0x00, 0x08, 0x00, 0x04, 0xCC], 20_000, 0);
+        let mut total_bytes = col.buf.len();
+        col.push_vobsub_packet(
+            &[0x00, 0x0A, 0x00, 0x04, 0xAA, 0xBB],
+            12_345,
+            2_500,
+            &mut total_bytes,
+            MAX_JOB_SUBTITLE_BYTES,
+        );
+        col.push_vobsub_packet(
+            &[0x00, 0x08, 0x00, 0x04, 0xCC],
+            20_000,
+            0,
+            &mut total_bytes,
+            MAX_JOB_SUBTITLE_BYTES,
+        );
         assert_eq!(u32::from_be_bytes([col.buf[57], col.buf[58], col.buf[59], col.buf[60]]), 2);
         assert_eq!(
             i64::from_be_bytes(col.buf[61..69].try_into().unwrap()),
@@ -1540,13 +1659,45 @@ mod tests {
         );
 
         // Window 0: Epoch Start at 2s (active), Clear at 8s, Epoch Start at 58s (stays active across 60s!)
-        col.push_pgs_packet(&make_raw_pgs_ds_mkv(0x80, 1), 2_000 * 90, 0);
-        col.push_pgs_packet(&make_raw_pgs_ds_mkv(0x00, 0), 8_000 * 90, 0);
+        let mut total_bytes = 0usize;
+        col.push_pgs_packet(
+            &make_raw_pgs_ds_mkv(0x80, 1),
+            2_000 * 90,
+            0,
+            &mut total_bytes,
+            MAX_JOB_SUBTITLE_BYTES,
+        );
+        col.push_pgs_packet(
+            &make_raw_pgs_ds_mkv(0x00, 0),
+            8_000 * 90,
+            0,
+            &mut total_bytes,
+            MAX_JOB_SUBTITLE_BYTES,
+        );
         let off_epoch2 = col.buf.len() as i64;
-        col.push_pgs_packet(&make_raw_pgs_ds_mkv(0x80, 1), 58_000 * 90, 0);
+        col.push_pgs_packet(
+            &make_raw_pgs_ds_mkv(0x80, 1),
+            58_000 * 90,
+            0,
+            &mut total_bytes,
+            MAX_JOB_SUBTITLE_BYTES,
+        );
         // Window 1: Normal update at 64s, Clear at 69s
-        col.push_pgs_packet(&make_raw_pgs_ds_mkv(0x00, 1), 64_000 * 90, 0);
-        col.push_pgs_packet(&make_raw_pgs_ds_mkv(0x00, 0), 69_000 * 90, 0);
+        col.push_pgs_packet(
+            &make_raw_pgs_ds_mkv(0x00, 1),
+            64_000 * 90,
+            0,
+            &mut total_bytes,
+            MAX_JOB_SUBTITLE_BYTES,
+        );
+        col.push_pgs_packet(
+            &make_raw_pgs_ds_mkv(0x00, 0),
+            69_000 * 90,
+            0,
+            &mut total_bytes,
+            MAX_JOB_SUBTITLE_BYTES,
+        );
+        assert_eq!(total_bytes, col.buf.len());
         let end_win1 = col.buf.len() as i64;
 
         let inline_m = col
@@ -1614,5 +1765,100 @@ mod tests {
         let mut rec = Vec::new();
         write_manifest_record(&mut rec, RECORD_KIND_ASS_FONTS_MANIFEST, 2, b"{}").unwrap();
         assert_eq!(rec, vec![4, 0, 0, 0, 2, 0, 0, 0, 2, b'{', b'}']);
+    }
+
+    #[test]
+    fn pgs_direct_append_truncates_cleanly_on_aggregate_job_memory_cap_and_coalesces_record_headers()
+    {
+        let ds = make_raw_pgs_ds_mkv(0x80, 1);
+        // Framed size of ds (PCS 11B + END 0B): (10 + 14) + (10 + 3) = 37 bytes per packet.
+        let mut col_a = SubTrackCollector::new(
+            1,
+            ffi::AV_CODEC_ID_HDMV_PGS_SUBTITLE,
+            SubFormat::Pgs,
+            rational(1, 1000),
+            &[],
+        );
+        let mut col_b = SubTrackCollector::new(
+            2,
+            ffi::AV_CODEC_ID_HDMV_PGS_SUBTITLE,
+            SubFormat::Pgs,
+            rational(1, 1000),
+            &[],
+        );
+
+        let mut total_bytes = 0usize;
+        let job_cap = 80usize; // fits 2 packets (74 bytes), must reject 3rd (111 bytes) cleanly.
+        col_a.push_pgs_packet(&ds, 90_000, 0, &mut total_bytes, job_cap);
+        assert!(!col_a.capped);
+        assert_eq!(col_a.buf.len(), 37);
+        assert_eq!(total_bytes, 37);
+
+        col_b.push_pgs_packet(&ds, 180_000, 0, &mut total_bytes, job_cap);
+        assert!(!col_b.capped);
+        assert_eq!(col_b.buf.len(), 37);
+        assert_eq!(total_bytes, 74);
+
+        // 3rd packet exceeds aggregate cap: raw.len() (17) > remaining (6) OR framed (37) > remaining -> truncated cleanly!
+        col_a.push_pgs_packet(&ds, 270_000, 0, &mut total_bytes, job_cap);
+        assert!(col_a.capped);
+        assert_eq!(col_a.buf.len(), 37, "buffer must truncate cleanly to last full packet");
+        assert_eq!(total_bytes, 74);
+
+        // Test framed overflow where raw.len() <= remaining < framed_len (e.g. cap = 37 + 20 = 57).
+        let mut col_c = SubTrackCollector::new(
+            3,
+            ffi::AV_CODEC_ID_HDMV_PGS_SUBTITLE,
+            SubFormat::Pgs,
+            rational(1, 1000),
+            &[],
+        );
+        let mut total_c = 0usize;
+        col_c.push_pgs_packet(&ds, 90_000, 0, &mut total_c, 57);
+        assert_eq!(col_c.buf.len(), 37);
+        col_c.push_pgs_packet(&ds, 180_000, 0, &mut total_c, 57);
+        assert!(col_c.capped);
+        assert_eq!(
+            col_c.buf.len(),
+            37,
+            "framed expansion exceeding remaining cap must roll back to base_off"
+        );
+        assert_eq!(total_c, 37);
+
+        // Manifest of truncated buffer must stay byte-exact with batch scanner.
+        let inline = col_c
+            .pgs_manifest
+            .finish(col_c.buf.len(), DEFAULT_PGS_WINDOW_MS)
+            .expect("inline manifest");
+        let batch = build_pgs_window_manifest(&col_c.buf, DEFAULT_PGS_WINDOW_MS).expect("batch");
+        assert_eq!(inline, batch);
+
+        // Verify coalesced stack-buffer record header writes (2 writes: header + payload).
+        struct CountingWriter {
+            buf: Vec<u8>,
+            writes: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut cw = CountingWriter {
+            buf: Vec::new(),
+            writes: 0,
+        };
+        write_subtitle_record(&mut cw, 1, "pgs", &col_c.buf).unwrap();
+        assert_eq!(cw.writes, 2, "subtitle record should coalesce header into 1 write + 1 payload write");
+        cw.writes = 0;
+        write_attachment_record(&mut cw, 2, "Font.ttf", "font/ttf", b"abc").unwrap();
+        assert_eq!(cw.writes, 2, "attachment record should coalesce header into 1 write + 1 payload write");
+        cw.writes = 0;
+        write_manifest_record(&mut cw, RECORD_KIND_PGS_MANIFEST, 1, b"{}").unwrap();
+        assert_eq!(cw.writes, 2, "manifest record should coalesce header into 1 write + 1 payload write");
     }
 }

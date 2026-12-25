@@ -67,6 +67,8 @@ func mapRemuxError(err error) error {
 	var je gpupool.JobError
 	if errors.As(err, &je) {
 		switch je.Code {
+		case "busy":
+			return ErrPoolExhausted
 		case "unsupported", "input_open_failed", "probe_failed", "segment_empty",
 			"too_many_samples", "packet_too_large", "sample_exceeds_max_box_bytes":
 			return cmaf.ErrFallback{Reason: je.Code}

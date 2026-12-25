@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func seedTestUIDir(t *testing.T) string {
@@ -67,6 +68,9 @@ func assertSecurityHeaders(t *testing.T, hdr http.Header, allowDanmaku bool) {
 		"script-src 'self' 'wasm-unsafe-eval'",
 		"worker-src 'self' blob:",
 		"frame-ancestors 'none'",
+		"base-uri 'none'",
+		"object-src 'none'",
+		"form-action 'self'",
 	}, "; ")
 	if got := hdr.Values("Content-Security-Policy"); len(got) != 1 || got[0] != wantCSP {
 		t.Errorf("Content-Security-Policy = %q, want exactly %q", got, wantCSP)
@@ -379,8 +383,11 @@ func TestGzipCompressionAndCaching(t *testing.T) {
 		if recHead.Body.Len() != 0 {
 			t.Fatalf("HEAD body len = %d, want 0", recHead.Body.Len())
 		}
-		if got := recHead.Header().Get("Content-Encoding"); got != "" {
-			t.Fatalf("HEAD Content-Encoding = %q, want empty", got)
+		if got := recHead.Header().Get("Content-Encoding"); got != "gzip" {
+			t.Fatalf("HEAD Content-Encoding = %q, want gzip", got)
+		}
+		if got := recHead.Header().Get("Vary"); !strings.Contains(got, "Accept-Encoding") {
+			t.Fatalf("HEAD Vary = %q, want Accept-Encoding", got)
 		}
 	})
 
@@ -611,13 +618,23 @@ func TestUnifiedMultiEntryLayoutAndPrecompressedGzSiblings(t *testing.T) {
 
 	// Disk mode (immutable=false) also supports unified layout and serves .gz sibling directly.
 	diskDir := t.TempDir()
-	for rel, mf := range mfs {
+	writeFile := func(rel string, data []byte) {
 		full := filepath.Join(diskDir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatalf("mkdir: %v", err)
 		}
-		if err := os.WriteFile(full, mf.Data, 0o644); err != nil {
+		if err := os.WriteFile(full, data, 0o644); err != nil {
 			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	for rel, mf := range mfs {
+		if !strings.HasSuffix(rel, ".gz") {
+			writeFile(rel, mf.Data)
+		}
+	}
+	for rel, mf := range mfs {
+		if strings.HasSuffix(rel, ".gz") {
+			writeFile(rel, mf.Data)
 		}
 	}
 	dh, ok := NewHandler(Config{Enabled: true, Dir: diskDir})
@@ -661,5 +678,170 @@ func TestUncleanReservedPathsCannotBypassWebUIGuard(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("GET %q status = %d, want 404 (body=%q)", p, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestEmbeddedHeapDeduplicationLazyGunzipAndHeadGzipParity(t *testing.T) {
+	jsRaw := []byte("export const payload = '" + strings.Repeat("hello-goby-", 128) + "';")
+	jsGz := gzipFixtureBytes(t, jsRaw)
+	fontRaw := []byte("wOF2-uncompressed-binary-font")
+
+	mfs := fstest.MapFS{
+		"index.html":            &fstest.MapFile{Data: []byte("<!doctype html><html>player</html>")},
+		"assets/bundle.js":      &fstest.MapFile{Data: jsRaw},
+		"assets/bundle.js.gz":   &fstest.MapFile{Data: jsGz},
+		"assets/font.woff2":     &fstest.MapFile{Data: fontRaw},
+		"admin/index.html":      &fstest.MapFile{Data: []byte("<!doctype html><html>admin</html>")},
+	}
+	h, ok := newHandlerFromFS(mfs, true)
+	if !ok || h == nil {
+		t.Fatal("expected newHandlerFromFS(immutable=true) to succeed")
+	}
+
+	// Verify memory deduplication: compressible asset retains ONLY gz (raw == nil),
+	// while non-compressible binary asset retains ONLY raw (gz == nil).
+	jsEntry := h.player.cached["assets/bundle.js"]
+	if jsEntry == nil || len(jsEntry.gz) == 0 || jsEntry.raw != nil {
+		t.Fatalf("expected assets/bundle.js to store only gz bytes (raw=nil), got rawLen=%d gzLen=%d", len(jsEntry.raw), len(jsEntry.gz))
+	}
+	fontEntry := h.player.cached["assets/font.woff2"]
+	if fontEntry == nil || len(fontEntry.raw) == 0 || fontEntry.gz != nil {
+		t.Fatalf("expected assets/font.woff2 to store only raw bytes (gz=nil), got rawLen=%d gzLen=%d", len(fontEntry.raw), len(fontEntry.gz))
+	}
+
+	// Rare non-gzip client receives exact lazily-decompressed bytes!
+	reqNoGz := httptest.NewRequest(http.MethodGet, "/assets/bundle.js", nil)
+	recNoGz := httptest.NewRecorder()
+	h.ServeHTTP(recNoGz, reqNoGz)
+	if recNoGz.Code != http.StatusOK {
+		t.Fatalf("non-gzip GET status = %d, want 200", recNoGz.Code)
+	}
+	if got := recNoGz.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("non-gzip GET Content-Encoding = %q, want empty", got)
+	}
+	if !bytes.Equal(recNoGz.Body.Bytes(), jsRaw) {
+		t.Fatalf("non-gzip GET body mismatch: got %d bytes, want %d bytes", recNoGz.Body.Len(), len(jsRaw))
+	}
+
+	// Embedded HEAD with Accept-Encoding: gzip matches GET Content-Encoding, Content-Length, and ETag!
+	reqGetGz := httptest.NewRequest(http.MethodGet, "/assets/bundle.js", nil)
+	reqGetGz.Header.Set("Accept-Encoding", "gzip")
+	recGetGz := httptest.NewRecorder()
+	h.ServeHTTP(recGetGz, reqGetGz)
+
+	reqHeadGz := httptest.NewRequest(http.MethodHead, "/assets/bundle.js", nil)
+	reqHeadGz.Header.Set("Accept-Encoding", "gzip")
+	recHeadGz := httptest.NewRecorder()
+	h.ServeHTTP(recHeadGz, reqHeadGz)
+
+	if recHeadGz.Code != http.StatusOK || recHeadGz.Body.Len() != 0 {
+		t.Fatalf("embedded HEAD gzip status=%d bodyLen=%d, want 200/0", recHeadGz.Code, recHeadGz.Body.Len())
+	}
+	if recHeadGz.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("embedded HEAD Content-Encoding = %q, want gzip", recHeadGz.Header().Get("Content-Encoding"))
+	}
+	if recHeadGz.Header().Get("Content-Length") != recGetGz.Header().Get("Content-Length") {
+		t.Fatalf("embedded HEAD Content-Length=%q != GET %q", recHeadGz.Header().Get("Content-Length"), recGetGz.Header().Get("Content-Length"))
+	}
+	if recHeadGz.Header().Get("ETag") != recGetGz.Header().Get("ETag") {
+		t.Fatalf("embedded HEAD ETag=%q != GET %q", recHeadGz.Header().Get("ETag"), recGetGz.Header().Get("ETag"))
+	}
+}
+
+func TestDiskPrecompressedGzipRejectsStaleMtimeEmitsStrongETagAndMatchesHeadParity(t *testing.T) {
+	dir := t.TempDir()
+	indexPath := filepath.Join(dir, "index.html")
+	jsPath := filepath.Join(dir, "assets", "app.js")
+	gzPath := jsPath + ".gz"
+
+	if err := os.MkdirAll(filepath.Dir(jsPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(indexPath, []byte("<!doctype html><html>player</html>"), 0o644); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+
+	freshJS := []byte("console.log('fresh-v2');" + strings.Repeat(" ", 128))
+	staleGZ := gzipFixtureBytes(t, []byte("console.log('stale-v1');"))
+	if err := os.WriteFile(jsPath, freshJS, 0o644); err != nil {
+		t.Fatalf("write js: %v", err)
+	}
+	if err := os.WriteFile(gzPath, staleGZ, 0o644); err != nil {
+		t.Fatalf("write stale gz: %v", err)
+	}
+
+	// Make .gz older than the original file -> servePrecompressedDiskGzip MUST reject it!
+	now := time.Now().Truncate(time.Second)
+	older := now.Add(-10 * time.Second)
+	if err := os.Chtimes(jsPath, now, now); err != nil {
+		t.Fatalf("chtimes js: %v", err)
+	}
+	if err := os.Chtimes(gzPath, older, older); err != nil {
+		t.Fatalf("chtimes gz: %v", err)
+	}
+
+	h, ok := NewHandler(Config{Enabled: true, Dir: dir})
+	if !ok || h == nil {
+		t.Fatal("expected disk NewHandler to succeed")
+	}
+
+	reqStale := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+	reqStale.Header.Set("Accept-Encoding", "gzip")
+	recStale := httptest.NewRecorder()
+	h.ServeHTTP(recStale, reqStale)
+	if recStale.Code != http.StatusOK || recStale.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("stale gz fallback status=%d enc=%q", recStale.Code, recStale.Header().Get("Content-Encoding"))
+	}
+	if got := gunzipBytes(t, recStale.Body.Bytes()); got != string(freshJS) {
+		t.Fatalf("expected stale .gz to be rejected and fresh js compressed, got %q", got)
+	}
+
+	// Strong ETag (no W/ prefix) is emitted and supports If-None-Match 304.
+	etag := recStale.Header().Get("ETag")
+	if etag == "" || !strings.HasPrefix(etag, `"`) || strings.HasPrefix(etag, "W/") {
+		t.Fatalf("disk asset ETag = %q, want strong quoted ETag", etag)
+	}
+	req304 := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+	req304.Header.Set("Accept-Encoding", "gzip")
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+		t.Fatalf("conditional disk GET status=%d bodyLen=%d, want 304/0", rec304.Code, rec304.Body.Len())
+	}
+
+	// Refresh .gz with valid fresh payload and mtime >= orig -> served verbatim on GET and matched on HEAD!
+	freshGZ := gzipFixtureBytes(t, freshJS)
+	if err := os.WriteFile(gzPath, freshGZ, 0o644); err != nil {
+		t.Fatalf("write fresh gz: %v", err)
+	}
+	newer := now.Add(5 * time.Second)
+	if err := os.Chtimes(gzPath, newer, newer); err != nil {
+		t.Fatalf("chtimes fresh gz: %v", err)
+	}
+
+	reqGet := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+	reqGet.Header.Set("Accept-Encoding", "gzip")
+	recGet := httptest.NewRecorder()
+	h.ServeHTTP(recGet, reqGet)
+	if recGet.Code != http.StatusOK || !bytes.Equal(recGet.Body.Bytes(), freshGZ) {
+		t.Fatalf("expected fresh .gz to be served verbatim (status=%d)", recGet.Code)
+	}
+
+	reqHead := httptest.NewRequest(http.MethodHead, "/assets/app.js", nil)
+	reqHead.Header.Set("Accept-Encoding", "gzip")
+	recHead := httptest.NewRecorder()
+	h.ServeHTTP(recHead, reqHead)
+	if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 {
+		t.Fatalf("disk precompressed HEAD status=%d bodyLen=%d, want 200/0", recHead.Code, recHead.Body.Len())
+	}
+	if recHead.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("disk precompressed HEAD Content-Encoding = %q, want gzip", recHead.Header().Get("Content-Encoding"))
+	}
+	if recHead.Header().Get("Content-Length") != recGet.Header().Get("Content-Length") {
+		t.Fatalf("disk precompressed HEAD Content-Length=%q != GET %q", recHead.Header().Get("Content-Length"), recGet.Header().Get("Content-Length"))
+	}
+	if recHead.Header().Get("ETag") != recGet.Header().Get("ETag") {
+		t.Fatalf("disk precompressed HEAD ETag=%q != GET %q", recHead.Header().Get("ETag"), recGet.Header().Get("ETag"))
 	}
 }

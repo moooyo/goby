@@ -596,6 +596,7 @@ export class PlayerController {
   }
 
   onVideoPlay(): void {
+    this.progress.resetUnloadFlushed();
     // Seeking away from the end clears the UI flag, not the terminal session.
     if (this.progress.isStoppedAfterEnd() && this.isSessionAttached(this.state.sessionEpoch)) {
       this.negotiator.setResumeTargetMs(this.state.ended ? 0 : this.latestPosMs);
@@ -622,6 +623,7 @@ export class PlayerController {
   }
 
   onVideoPlaying(): void {
+    this.progress.resetUnloadFlushed();
     this.clearBuffering();
     if (this.state.phase === 'attaching') this.patchState({ phase: 'ready', loading: false });
   }
@@ -632,7 +634,11 @@ export class PlayerController {
   }
 
   onVideoTimeUpdate(positionMs: number): void {
-    if (this.state.phase !== 'negotiating' && !this.scrubTracker.isDragging()) {
+    if (
+      this.state.phase !== 'negotiating' &&
+      this.state.phase !== 'attaching' &&
+      !this.scrubTracker.isDragging()
+    ) {
       this.recordPositionMs(positionMs);
     }
   }
@@ -765,6 +771,10 @@ export class PlayerController {
 
   readonly flushProgressOnUnload = (): void => {
     this.progress.flushOnUnload(this.negotiator.getActiveSession(), this.latestPosMs);
+  };
+
+  readonly onPageShow = (): void => {
+    this.progress.resetUnloadFlushed();
   };
 
   dispose(): void {

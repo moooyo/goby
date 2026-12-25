@@ -27,6 +27,7 @@ var cleanRoomTopDirs = []string{
 	"internal/mediaplane",
 	"internal/api",
 	"internal/compat",
+	"internal/webui",
 }
 
 func isCleanRoomPkg(pkg string) bool {
@@ -36,6 +37,10 @@ func isCleanRoomPkg(pkg string) bool {
 		}
 	}
 	return false
+}
+
+func isCmdGobyPkg(pkg string) bool {
+	return pkg == "cmd/goby" || strings.HasPrefix(pkg, "cmd/goby/")
 }
 
 func isStdlibImport(imp string) bool {
@@ -52,9 +57,9 @@ func isStdlibImport(imp string) bool {
 // TestCleanRoomArchitectureGuardrails enforces the RFC v1.2 clean-room rules
 // using the shared cached AST scan (loadProdGoFiles):
 //   - Pure stdlib-only internal/kernel/*
-//   - Edge (api, compat, mediaplane) cannot import SQL/PG
+//   - Edge (api, compat, mediaplane, webui) cannot import SQL/PG
 //   - Acyclic core package boundaries (playback pure, playstate != ingest, ingest != metadata scrapers)
-//   - Composition root cmd/goby SQL/pgx-free & LOC cap (<=2,000 non-test LOC)
+//   - Composition root cmd/goby and cmd/goby/internal/... SQL/pgx-free & LOC cap (<=2,000 non-test LOC per package)
 //   - Package cohesion budgets (<=40 non-test files, <=12,000 non-test LOC per package)
 func TestCleanRoomArchitectureGuardrails(t *testing.T) {
 	type pkgStats struct {
@@ -64,7 +69,7 @@ func TestCleanRoomArchitectureGuardrails(t *testing.T) {
 	statsByPkg := make(map[string]*pkgStats)
 
 	for _, pf := range loadProdGoFiles(t) {
-		if !isCleanRoomPkg(pf.pkgDir) && pf.pkgDir != "cmd/goby" {
+		if !isCleanRoomPkg(pf.pkgDir) && !isCmdGobyPkg(pf.pkgDir) {
 			continue
 		}
 		st := statsByPkg[pf.pkgDir]
@@ -85,11 +90,13 @@ func TestCleanRoomArchitectureGuardrails(t *testing.T) {
 				}
 			}
 
-			// 2. Edge layers (api, compat, mediaplane) must never touch SQL or PG drivers.
+			// 2. Edge layers (api, compat, mediaplane, webui) must never touch SQL or PG drivers.
 			if strings.HasPrefix(pf.pkgDir, "internal/api") ||
 				strings.HasPrefix(pf.pkgDir, "internal/compat") ||
 				pf.pkgDir == "internal/mediaplane" ||
-				strings.HasPrefix(pf.pkgDir, "internal/mediaplane/") {
+				strings.HasPrefix(pf.pkgDir, "internal/mediaplane/") ||
+				pf.pkgDir == "internal/webui" ||
+				strings.HasPrefix(pf.pkgDir, "internal/webui/") {
 				if imp == "database/sql" ||
 					strings.HasPrefix(imp, "github.com/jackc/pgx") ||
 					imp == modulePath+"/internal/platform/pg" ||
@@ -126,16 +133,16 @@ func TestCleanRoomArchitectureGuardrails(t *testing.T) {
 				}
 			}
 
-			// 4a. Composition root cmd/goby must never import SQL or pgx drivers directly.
-			if pf.pkgDir == "cmd/goby" {
+			// 4a. Composition root cmd/goby and its internal subpackages must never import SQL or pgx drivers directly.
+			if isCmdGobyPkg(pf.pkgDir) {
 				if imp == "database/sql" || imp == "github.com/jackc/pgx" || strings.HasPrefix(imp, "github.com/jackc/pgx/") {
-					t.Errorf("%s (cmd/goby) imports %q; composition root must remain SQL/pgx-free", pf.relPath, imp)
+					t.Errorf("%s (%s) imports %q; composition root must remain SQL/pgx-free", pf.relPath, pf.pkgDir, imp)
 				}
 			}
 		}
 
-		// 4b. Composition root cmd/goby must not invoke raw SQL query/exec methods indirectly (e.g. via pg.Pools).
-		if pf.pkgDir == "cmd/goby" {
+		// 4b. Composition root cmd/goby and its internal subpackages must not invoke raw SQL query/exec methods indirectly (e.g. via pg.Pools).
+		if isCmdGobyPkg(pf.pkgDir) {
 			ast.Inspect(pf.file, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
@@ -146,7 +153,7 @@ func TestCleanRoomArchitectureGuardrails(t *testing.T) {
 					return true
 				}
 				pos := pf.fset.Position(sel.Sel.Pos())
-				t.Errorf("%s:%d (cmd/goby) calls .%s(...); move SQL execution into owning internal/* store packages", pf.relPath, pos.Line, sel.Sel.Name)
+				t.Errorf("%s:%d (%s) calls .%s(...); move SQL execution into owning internal/* store packages", pf.relPath, pos.Line, pf.pkgDir, sel.Sel.Name)
 				return true
 			})
 		}
@@ -165,13 +172,20 @@ func TestCleanRoomArchitectureGuardrails(t *testing.T) {
 		}
 	}
 
-	// 6. Permanent composition-root LOC cap for cmd/goby.
-	cmdGobyStats := statsByPkg["cmd/goby"]
-	if cmdGobyStats == nil {
+	// 6. Permanent composition-root file and LOC caps for cmd/goby and cmd/goby/internal/... subpackages.
+	if statsByPkg["cmd/goby"] == nil {
 		t.Fatalf("cmd/goby package stats missing from clean-room walk")
 	}
-	if cmdGobyStats.loc > cmdGobyMaxLOC {
-		t.Errorf("package cmd/goby has %d non-test LOC (max %d); keep cmd/goby a thin composition root", cmdGobyStats.loc, cmdGobyMaxLOC)
+	for pkg, st := range statsByPkg {
+		if !isCmdGobyPkg(pkg) {
+			continue
+		}
+		if st.files > cleanRoomMaxFilesPerPkg {
+			t.Errorf("package %s has %d non-test Go files (max %d); keep cmd/goby packages focused", pkg, st.files, cleanRoomMaxFilesPerPkg)
+		}
+		if st.loc > cmdGobyMaxLOC {
+			t.Errorf("package %s has %d non-test LOC (max %d); keep cmd/goby and its internal subpackages thin", pkg, st.loc, cmdGobyMaxLOC)
+		}
 	}
 }
 

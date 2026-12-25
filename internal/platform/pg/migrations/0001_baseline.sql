@@ -77,6 +77,14 @@ CREATE INDEX IF NOT EXISTS auth_sessions_user_active_idx
 CREATE INDEX IF NOT EXISTS auth_sessions_expires_idx
     ON auth_sessions (expires_at);
 
+CREATE TABLE IF NOT EXISTS deleted_user_tombstones (
+    user_id    BIGINT      PRIMARY KEY,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS deleted_user_tombstones_expires_idx
+    ON deleted_user_tombstones (expires_at);
+
 -- ============================================================================
 -- B. Libraries
 -- ============================================================================
@@ -432,7 +440,7 @@ CREATE INDEX IF NOT EXISTS user_item_state_last_stopped_idx
 
 CREATE INDEX IF NOT EXISTS user_item_state_last_played_idx
     ON user_item_state (user_id, last_played_at DESC NULLS LAST)
-    WHERE last_played_at IS NOT NULL;
+    WHERE active_playback_id > 0 AND last_played_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS user_container_state (
     user_id                BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,

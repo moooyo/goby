@@ -152,23 +152,21 @@ func (r *PGRepository) loadActiveItemsByCanonicalKeysTx(
 }
 
 // selectBindingLookupPaths returns the relative paths in assets that require an
-// in-transaction FOR UPDATE lookup in media_assets to preserve manual split/merge
-// bindings and clean up stale playable_segments on rebind.
+// in-transaction FOR UPDATE lock/lookup in media_assets before Stage 1 touches
+// catalog_items, preserving global media_assets -> catalog_items lock order
+// (including for multi-episode assets) and preserving manual split/merge bindings.
 //
 // Only when libraryEmpty is true (verified via EXISTS (SELECT 1 FROM media_assets
 // WHERE library_id = $1) without status or fingerprint exclusions) can the lookup
-// be skipped safely. Non-empty libraries always query PG inside the transaction so
-// concurrent SplitVersion/MergeItems edits and missing rows without fingerprints
-// are never clobbered.
+// be skipped safely. Non-empty libraries always lock and query PG inside Stage 0
+// so concurrent SplitVersion/MergeItems/UpdateAssetProbeFacts transactions cannot
+// deadlock or be clobbered.
 func selectBindingLookupPaths(assets []ScannedAsset, libraryEmpty bool) []string {
 	if libraryEmpty || len(assets) == 0 {
 		return nil
 	}
 	relPaths := make([]string, 0, len(assets))
 	for i := range assets {
-		if MultiEpisodeSpan(assets[i].Parsed) > 1 {
-			continue
-		}
 		relPaths = append(relPaths, assets[i].RelPath)
 	}
 	return relPaths
@@ -200,6 +198,9 @@ func (r *PGRepository) partitionPreservedAssetsTx(
 	var mergeCandidateKeys []string
 	for i := range assets {
 		a := &assets[i]
+		if MultiEpisodeSpan(a.Parsed) > 1 {
+			continue
+		}
 		ex, ok := existingBindings[a.RelPath]
 		if !ok || !ex.ItemActive {
 			continue
@@ -218,19 +219,21 @@ func (r *PGRepository) partitionPreservedAssetsTx(
 	var preservedByPath map[string]preservedAssetWork
 	for i := range assets {
 		a := assets[i]
-		if ex, ok := existingBindings[a.RelPath]; ok {
-			activeID, hasActive := activeItemByKey[a.Parsed.CanonicalKey]
-			conflictingActive := hasActive && activeID != ex.ItemID
-			if shouldPreserveExistingAssetBinding(a, ex, conflictingActive) {
-				pw := preservedAssetWork{Asset: a, Binding: ex}
-				if preservedByPath == nil {
-					preservedByPath = make(map[string]preservedAssetWork)
+		if MultiEpisodeSpan(a.Parsed) <= 1 {
+			if ex, ok := existingBindings[a.RelPath]; ok {
+				activeID, hasActive := activeItemByKey[a.Parsed.CanonicalKey]
+				conflictingActive := hasActive && activeID != ex.ItemID
+				if shouldPreserveExistingAssetBinding(a, ex, conflictingActive) {
+					pw := preservedAssetWork{Asset: a, Binding: ex}
+					if preservedByPath == nil {
+						preservedByPath = make(map[string]preservedAssetWork)
+					}
+					if _, dup := preservedByPath[a.RelPath]; !dup {
+						preservedAssets = append(preservedAssets, pw)
+					}
+					preservedByPath[a.RelPath] = pw
+					continue
 				}
-				if _, dup := preservedByPath[a.RelPath]; !dup {
-					preservedAssets = append(preservedAssets, pw)
-				}
-				preservedByPath[a.RelPath] = pw
-				continue
 			}
 		}
 		normalAssets = append(normalAssets, a)
@@ -255,21 +258,33 @@ func markDeferredMetadataScrape(items []bulkCatalogItem, assets []ScannedAsset) 
 		return
 	}
 	var hasSidecar map[string]struct{}
-	for i := range assets {
-		a := &assets[i]
-		if len(a.SidecarMetadata) == 0 && len(a.SidecarPosters) == 0 && len(a.SidecarBackdrops) == 0 {
-			continue
+	markLocal := func(key string) {
+		if key == "" {
+			return
 		}
 		if hasSidecar == nil {
 			hasSidecar = make(map[string]struct{}, len(assets))
 		}
+		hasSidecar[key] = struct{}{}
+	}
+	for i := range assets {
+		a := &assets[i]
+		if a.SeriesHasLocalSidecar {
+			markLocal(a.Parsed.SeriesCanonicalKey)
+		}
+		if a.SeasonHasLocalSidecar {
+			markLocal(a.Parsed.SeasonCanonicalKey)
+		}
+		if len(a.SidecarMetadata) == 0 && len(a.SidecarPosters) == 0 && len(a.SidecarBackdrops) == 0 {
+			continue
+		}
 		if span := MultiEpisodeSpan(a.Parsed); span > 1 {
 			for j := 0; j < span; j++ {
 				epParsed := ExpandMultiEpisodeParsed(a.Parsed, a.Parsed.EpisodeNumber+j)
-				hasSidecar[epParsed.CanonicalKey] = struct{}{}
+				markLocal(epParsed.CanonicalKey)
 			}
 		} else {
-			hasSidecar[a.Parsed.CanonicalKey] = struct{}{}
+			markLocal(a.Parsed.CanonicalKey)
 		}
 	}
 	for i := range items {
@@ -961,19 +976,83 @@ func encodeScannedAssetChapters(a *ScannedAsset) (string, error) {
 	if len(a.Facts.Chapters) == 0 {
 		return "[]", nil
 	}
-	markers := make([]pg.AssetMarkerJSON, 0, len(a.Facts.Chapters))
-	for _, ch := range a.Facts.Chapters {
-		startMS := max(ch.StartMS, int64(0))
-		markers = append(markers, pg.AssetMarkerJSON{
-			Kind:    "chapter",
-			StartMS: startMS,
-			EndMS:   max(ch.EndMS, startMS),
-			Title:   ch.Title,
-			Source:  "container",
-		})
-	}
-	return pg.EncodeAssetMarkers(markers)
+	return pg.EncodeAssetMarkers(buildPromotedContainerChapterMarkers(a.Facts.Chapters))
 }
+
+const bulkUpsertMediaAssetsSQL = `
+	INSERT INTO media_assets (
+		library_id, rel_path, file_size, mtime_ns, etag,
+		fingerprint, source_key, container, duration_ms, bitrate_bps, media_revision,
+		status, probe_source, sidecar_digest, streams, markers, local_ingest_hints, updated_at
+	)
+	SELECT $1, rp, fs, mt, et, fp, sk, c, dur, br, rev, 'active', ps, sd, st::jsonb, mk::jsonb, lih::jsonb, now()
+	FROM unnest(
+		$2::text[], $3::bigint[], $4::bigint[], $5::text[],
+		$6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::integer[],
+		$12::text[], $13::text[], $14::text[], $15::text[], $16::text[]
+	) AS u(rp, fs, mt, et, fp, sk, c, dur, br, rev, ps, sd, st, mk, lih)
+	ON CONFLICT (library_id, rel_path) DO UPDATE SET
+		file_size      = EXCLUDED.file_size,
+		mtime_ns       = EXCLUDED.mtime_ns,
+		etag           = EXCLUDED.etag,
+		fingerprint    = EXCLUDED.fingerprint,
+		source_key     = EXCLUDED.source_key,
+		container      = EXCLUDED.container,
+		duration_ms    = EXCLUDED.duration_ms,
+		bitrate_bps    = EXCLUDED.bitrate_bps,
+		media_revision             = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
+		local_ingest_attempts      = 0,
+		local_ingest_next_retry_at = NULL,
+		local_ingest_hints         = EXCLUDED.local_ingest_hints,
+		status                     = 'active',
+		probe_source   = EXCLUDED.probe_source,
+		sidecar_digest = EXCLUDED.sidecar_digest,
+		streams        = CASE
+			WHEN media_assets.source_key = EXCLUDED.source_key THEN EXCLUDED.streams || COALESCE((
+				SELECT jsonb_agg(s.track || jsonb_build_object('stream_index', fresh.max_index + s.ordinality) ORDER BY s.ordinality)
+				FROM jsonb_array_elements(media_assets.streams) WITH ORDINALITY AS s(track, ordinality)
+				CROSS JOIN (
+					SELECT COALESCE(MAX((t.track->>'stream_index')::integer), -1) AS max_index
+					FROM jsonb_array_elements(EXCLUDED.streams) AS t(track)
+				) fresh
+				WHERE s.track->>'is_external' = 'true' AND s.track->>'from_sidecar' IS DISTINCT FROM 'true'
+			), '[]'::jsonb)
+			ELSE EXCLUDED.streams
+		END,
+		markers        = CASE
+			WHEN media_assets.markers = '[]'::jsonb THEN EXCLUDED.markers
+			WHEN EXCLUDED.markers = '[]'::jsonb THEN COALESCE(
+				(SELECT jsonb_agg(old_t.m) FROM jsonb_array_elements(media_assets.markers) AS old_t(m)
+				 WHERE COALESCE(old_t.m->>'source', 'auto') <> 'container'),
+				'[]'::jsonb
+			)
+			ELSE COALESCE(
+				(SELECT jsonb_agg(merged.m ORDER BY (merged.m->>'start_ms')::bigint ASC, merged.m->>'kind' ASC)
+				 FROM (
+					SELECT old_t.m AS m FROM jsonb_array_elements(media_assets.markers) AS old_t(m)
+					WHERE COALESCE(old_t.m->>'source', 'auto') <> 'container'
+					  AND NOT (
+						COALESCE(old_t.m->>'source', 'auto') <> 'manual'
+						AND EXISTS (
+							SELECT 1 FROM jsonb_array_elements(EXCLUDED.markers) AS new_t(nm)
+							WHERE new_t.nm->>'kind' = old_t.m->>'kind'
+							  AND (new_t.nm->>'start_ms')::bigint = (old_t.m->>'start_ms')::bigint
+						)
+					  )
+					UNION ALL
+					SELECT new_t.nm AS m FROM jsonb_array_elements(EXCLUDED.markers) AS new_t(nm)
+					WHERE NOT EXISTS (
+						SELECT 1 FROM jsonb_array_elements(media_assets.markers) AS old_t(om)
+						WHERE old_t.om->>'kind' = new_t.nm->>'kind'
+						  AND (old_t.om->>'start_ms')::bigint = (new_t.nm->>'start_ms')::bigint
+						  AND COALESCE(old_t.om->>'source', 'auto') = 'manual'
+					)
+				 ) AS merged),
+				'[]'::jsonb
+			)
+		END,
+		updated_at     = now()
+	RETURNING rel_path, id, media_revision`
 
 func (r *PGRepository) bulkUpsertMediaAssets(
 	ctx context.Context,
@@ -1049,81 +1128,7 @@ func (r *PGRepository) bulkUpsertMediaAssets(
 			}
 		}
 
-		aRows, err := tx.Query(ctx, `
-			INSERT INTO media_assets (
-				library_id, rel_path, file_size, mtime_ns, etag,
-				fingerprint, source_key, container, duration_ms, bitrate_bps, media_revision,
-				status, probe_source, sidecar_digest, streams, markers, local_ingest_hints, updated_at
-			)
-			SELECT $1, rp, fs, mt, et, fp, sk, c, dur, br, rev, 'active', ps, sd, st::jsonb, mk::jsonb, lih::jsonb, now()
-			FROM unnest(
-				$2::text[], $3::bigint[], $4::bigint[], $5::text[],
-				$6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::integer[],
-				$12::text[], $13::text[], $14::text[], $15::text[], $16::text[]
-			) AS u(rp, fs, mt, et, fp, sk, c, dur, br, rev, ps, sd, st, mk, lih)
-			ON CONFLICT (library_id, rel_path) DO UPDATE SET
-				file_size      = EXCLUDED.file_size,
-				mtime_ns       = EXCLUDED.mtime_ns,
-				etag           = EXCLUDED.etag,
-				fingerprint    = EXCLUDED.fingerprint,
-				source_key     = EXCLUDED.source_key,
-				container      = EXCLUDED.container,
-				duration_ms    = EXCLUDED.duration_ms,
-				bitrate_bps    = EXCLUDED.bitrate_bps,
-				media_revision             = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
-				local_ingest_attempts      = 0,
-				local_ingest_next_retry_at = NULL,
-				local_ingest_hints         = EXCLUDED.local_ingest_hints,
-				status                     = 'active',
-				probe_source   = EXCLUDED.probe_source,
-				sidecar_digest = EXCLUDED.sidecar_digest,
-				streams        = CASE
-					WHEN media_assets.source_key = EXCLUDED.source_key THEN EXCLUDED.streams || COALESCE((
-						SELECT jsonb_agg(s.track || jsonb_build_object('stream_index', fresh.max_index + s.ordinality) ORDER BY s.ordinality)
-						FROM jsonb_array_elements(media_assets.streams) WITH ORDINALITY AS s(track, ordinality)
-						CROSS JOIN (
-							SELECT COALESCE(MAX((t.track->>'stream_index')::integer), -1) AS max_index
-							FROM jsonb_array_elements(EXCLUDED.streams) AS t(track)
-						) fresh
-						WHERE s.track->>'is_external' = 'true' AND s.track->>'from_sidecar' IS DISTINCT FROM 'true'
-					), '[]'::jsonb)
-					ELSE EXCLUDED.streams
-				END,
-				markers        = CASE
-					WHEN media_assets.markers = '[]'::jsonb THEN EXCLUDED.markers
-					WHEN EXCLUDED.markers = '[]'::jsonb THEN COALESCE(
-						(SELECT jsonb_agg(old_t.m) FROM jsonb_array_elements(media_assets.markers) AS old_t(m)
-						 WHERE NOT (old_t.m->>'kind' = 'chapter' AND COALESCE(old_t.m->>'source', 'auto') = 'container')),
-						'[]'::jsonb
-					)
-					ELSE COALESCE(
-						(SELECT jsonb_agg(merged.m ORDER BY (merged.m->>'start_ms')::bigint ASC, merged.m->>'kind' ASC)
-						 FROM (
-							SELECT old_t.m AS m FROM jsonb_array_elements(media_assets.markers) AS old_t(m)
-							WHERE NOT (old_t.m->>'kind' = 'chapter' AND COALESCE(old_t.m->>'source', 'auto') = 'container')
-							  AND NOT (
-								old_t.m->>'kind' = 'chapter'
-								AND COALESCE(old_t.m->>'source', 'auto') <> 'manual'
-								AND EXISTS (
-									SELECT 1 FROM jsonb_array_elements(EXCLUDED.markers) AS new_t(nm)
-									WHERE new_t.nm->>'kind' = old_t.m->>'kind'
-									  AND (new_t.nm->>'start_ms')::bigint = (old_t.m->>'start_ms')::bigint
-								)
-							  )
-							UNION ALL
-							SELECT new_t.nm AS m FROM jsonb_array_elements(EXCLUDED.markers) AS new_t(nm)
-							WHERE NOT EXISTS (
-								SELECT 1 FROM jsonb_array_elements(media_assets.markers) AS old_t(om)
-								WHERE old_t.om->>'kind' = new_t.nm->>'kind'
-								  AND (old_t.om->>'start_ms')::bigint = (new_t.nm->>'start_ms')::bigint
-								  AND COALESCE(old_t.om->>'source', 'auto') = 'manual'
-							)
-						 ) AS merged),
-						'[]'::jsonb
-					)
-				END,
-				updated_at     = now()
-			RETURNING rel_path, id, media_revision`,
+		aRows, err := tx.Query(ctx, bulkUpsertMediaAssetsSQL,
 			libraryID, relPaths, fileSizes, mtimes, etags,
 			fps, sourceKeys, containers, durations, bitrates, revs,
 			probeSrcs, sidecarDigests, streamsJSON, markersJSON, localHintsJSON,
