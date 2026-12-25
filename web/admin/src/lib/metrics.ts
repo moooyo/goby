@@ -103,13 +103,13 @@ export function evaluateHealthAlerts(
     const severity: HealthAlertSeverity = !ready ? 'err' : restarts > 0 ? 'warn' : 'ok';
     alerts.push({
       id: 'search',
-      label: '搜索索引 (Tantivy)',
+      label: '搜索索引',
       severity,
       value: ready ? '已就绪' : '未就绪',
       detail:
         restarts > 0
-          ? `Tantivy 索引进程已重启 ${restarts} 次`
-          : 'Tantivy 索引已同步',
+          ? `搜索索引已重启 ${restarts} 次`
+          : '内置搜索索引已同步',
     });
   }
 

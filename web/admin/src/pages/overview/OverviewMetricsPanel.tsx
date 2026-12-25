@@ -187,8 +187,8 @@ export function OverviewMetricsPanel({
           <span className="panel-title">运行引擎与 OpenMetrics 遥测</span>
           <span className="muted-mono">
             {open && parsedMetrics.length > 0
-              ? `Tantivy · PostgreSQL 17 · Go 运行时 · ${parsedMetrics.length} 项指标`
-              : 'Tantivy · PostgreSQL 17 · Go 运行时 · 展开查看实时遥测'}
+              ? `内置搜索 · PostgreSQL 17 · Go 运行时 · ${parsedMetrics.length} 项指标`
+              : '内置搜索 · PostgreSQL 17 · Go 运行时 · 展开查看实时遥测'}
           </span>
         </div>
         <span className="badge badge-neutral">高级</span>
@@ -236,7 +236,7 @@ export function OverviewMetricsPanel({
               </div>
 
               <div className="engine-metric-card">
-                <div className="kpi-label">搜索引擎 (Tantivy)</div>
+                <div className="kpi-label">内置搜索引擎</div>
                 <div className="engine-metric-value">
                   <span
                     className={`badge ${
