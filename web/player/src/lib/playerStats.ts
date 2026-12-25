@@ -152,7 +152,7 @@ export function collectPlaybackStats(params: {
       const pct = ((dropped / total) * 100).toFixed(2);
       framesLabel = `${dropped} / ${total} (${pct}%)`;
     } else {
-      framesLabel = `${dropped} 丢帧`;
+      framesLabel = `${dropped} 帧`;
     }
   }
 

@@ -140,7 +140,10 @@
 .player-pip-host .player-primary-sub,
 .player-shell--pip .player-primary-sub {
   top: auto;
-  bottom: max(8px, calc(var(--player-sub-bottom, 14px) + (var(--goby-sub-bottom, 4%) - 4%)));
+  bottom: max(
+    12px,
+    calc(var(--player-sub-bottom, clamp(16px, 4.5vh, 30px)) + (var(--goby-sub-bottom, 4%) - 4%))
+  );
   left: 4%;
   right: 4%;
 }
@@ -157,7 +160,7 @@
 
 .player-pip-host .player-secondary-sub,
 .player-shell--pip .player-secondary-sub {
-  top: 10px;
+  top: clamp(14px, 3.8vh, 26px);
   left: 4%;
   right: 4%;
 }

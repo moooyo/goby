@@ -153,7 +153,7 @@ export const PlayerStatsOverlay = memo(function PlayerStatsOverlay({
         <dd>{meter.label()}</dd>
         <dt>缓冲</dt>
         <dd>{stats.bufferAheadLabel}</dd>
-        <dt>帧率</dt>
+        <dt>丢帧</dt>
         <dd>{stats.framesLabel}</dd>
       </dl>
     </aside>

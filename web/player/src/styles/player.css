@@ -1170,7 +1170,7 @@
   height: 100dvh;
   overflow: hidden;
   background: #000;
-  --player-sub-bottom: 14px;
+  --player-sub-bottom: clamp(16px, 4.5vh, 30px);
   --player-float-bottom: 14px;
 }
 

@@ -114,4 +114,19 @@ test('collectPlaybackStats reports WASM Lossless FLAC audio, PGS client bitmap, 
   assert.equal(stats.bufferAheadLabel, '24.6 s');
   assert.equal(stats.framesLabel, '2 / 1000 (0.20%)');
   assert.equal(stats.playbackRateLabel, '1.25×');
+
+  const zeroTotalStats = collectPlaybackStats({
+    video: {
+      videoWidth: 1280,
+      videoHeight: 720,
+      currentTime: 0,
+      playbackRate: 1,
+      buffered: { length: 0, start: () => 0, end: () => 0 },
+      getVideoPlaybackQuality: () => ({ droppedVideoFrames: 0, totalVideoFrames: 0 }),
+    },
+    session,
+    selectedAudioIdx: 1,
+    selectedSubIdx: -1,
+  });
+  assert.equal(zeroTotalStats.framesLabel, '0 帧');
 });
