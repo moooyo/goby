@@ -1,7 +1,9 @@
+use std::collections::VecDeque;
 use std::ffi::c_int;
 use std::io::Write;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use serde_json::value::RawValue;
 
@@ -9,16 +11,16 @@ use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobOutput, JobResu
 pub use goby_helper_wire::{AnalyzeVideoOutput, AnalyzeVideoSpec};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, rational, AvCodecCtx, AvFormatInput,
-    AvFrame, AvPacket, OpenInput,
+    AvFrame, AvPacket, OpenInput, AVIO_RANDOM_SEEK_BUF_SIZE,
 };
 
 use crate::analyze_timeline::{
-    merge_buckets, serialize_sampled_timeline, Audio, Bucket, BUCKETS, MAX_DURATION_MS,
+    serialize_sampled_timeline, Audio, Bucket, BUCKETS, MAX_DURATION_MS,
 };
 use crate::bif::{
-    clone_reopenable_input, collect_bif_from_decoder_with_reopen, encode_bif_v0_flat,
-    hint_random_access_input, normalize_bif_params, parallel_bif_worker_count, partition_ranges,
-    shared_thread_budget, BifCollector, BifFrameBuffer, ReopenableInput, MAX_PACKETS_PER_SEEK,
+    collect_bif_from_decoder_with_reopen, encode_bif_v0_flat, normalize_bif_params,
+    shared_thread_budget, BifCollector, ThumbnailPipeline, MAX_PACKETS_PER_SEEK,
+    PARALLEL_BIF_MIN_FRAMES,
 };
 use crate::detect_markers::{
     detect_markers_from_samples, sample_frame_luma, DetectionConfig, FrameLumaSample,
@@ -26,16 +28,67 @@ use crate::detect_markers::{
 };
 use crate::probe::{extract_chapters, ProbeChapterFact};
 
-/// Target audio duration sampled per seek point for the fused primary-audio waveform.
-const SEEK_AUDIO_SAMPLE_US: i64 = 150_000;
-/// Maximum extra packets read after decoding a keyframe to gather audio samples at that seek point.
-const SEEK_AUDIO_MAX_EXTRA_PACKETS: usize = 48;
+/// Target audio duration sampled per seek point for the fused primary-audio waveform
+/// (64 ms = 2 AC-3 frames / 3 AAC frames / 1 laced AAC block, minimizing extra reads).
+const SEEK_AUDIO_SAMPLE_US: i64 = 64_000;
+/// Maximum extra packets read after a keyframe to gather audio samples at that seek point.
+const SEEK_AUDIO_MAX_EXTRA_PACKETS: usize = 24;
+/// Maximum parallel IDR decode/scale/JPEG worker threads fed by the single sequential reader.
+const PIPELINE_MAX_DECODE_WORKERS: usize = 6;
+/// Wait slice when polling `CancelState` on bounded pipeline queue operations.
+const QUEUE_WAIT_SLICE: Duration = Duration::from_millis(50);
 /// Intro black-frame seek stride (fits inside `detect_markers`'s 6 s run-merge tolerance).
 const INTRO_LUMA_STRIDE_MS: i64 = 4_000;
 /// Credits black-frame seek stride (fits inside `detect_markers`'s 6 s run-merge tolerance).
 const CREDITS_LUMA_STRIDE_MS: i64 = 5_000;
 /// Coalesce seek targets closer than this threshold to avoid redundant back-to-back seeks.
 const SEEK_MERGE_TOLERANCE_MS: i64 = 1_500;
+
+/// Opens a fast keyframe-only video decoder configured for thumbnail / luma extraction:
+/// discards non-key frames, skips deblocking/SAO loop filters (imperceptible after 6x-12x
+/// thumbnail downscaling, ~25-35% faster HEVC/H.264 IDR decode), and enables FAST mode.
+fn open_keyframe_video_codec(
+    vpar: *const ffi::AVCodecParameters,
+    threads: c_int,
+) -> Result<AvCodecCtx, JobResult> {
+    let vdec_id = unsafe { (*vpar).codec_id };
+    let vdec = unsafe { ffi::avcodec_find_decoder(vdec_id) };
+    if vdec.is_null() {
+        return Err(JobResult::error(
+            "unsupported",
+            true,
+            format!("video decoder not found for codec_id {}", vdec_id as i32),
+        ));
+    }
+
+    let mut vdec_ctx = AvCodecCtx::alloc(vdec)
+        .ok_or_else(|| JobResult::error("oom", false, "failed to alloc video decoder context"))?;
+    let par_err = unsafe { ffi::avcodec_parameters_to_context(vdec_ctx.as_mut_ptr(), vpar) };
+    if par_err < 0 {
+        return Err(JobResult::error(
+            "video_dec_init_failed",
+            true,
+            format!("parameters_to_context failed: {}", av_err_string(par_err)),
+        ));
+    }
+    unsafe {
+        let ctx = vdec_ctx.as_mut_ptr();
+        (*ctx).skip_frame = ffi::AVDISCARD_NONKEY;
+        (*ctx).skip_loop_filter = ffi::AVDISCARD_ALL;
+        (*ctx).flags2 |= ffi::AV_CODEC_FLAG2_FAST as c_int;
+        (*ctx).thread_count = threads.max(1);
+    }
+
+    let open_err = unsafe { ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) };
+    if open_err < 0 {
+        return Err(JobResult::error(
+            "video_dec_open_failed",
+            true,
+            format!("open video decoder failed: {}", av_err_string(open_err)),
+        ));
+    }
+    Ok(vdec_ctx)
+}
 
 /// Shared keyframe-only video demuxer + decoder (`AVDISCARD_NONKEY`) used by
 /// `build_bif`, `detect_markers`, and single-pass `analyze_video` so container
@@ -74,7 +127,11 @@ impl KeyframeVideoDecoder {
         timeline_duration_hint_ms: i64,
         cancel: &Arc<CancelState>,
     ) -> Result<Self, JobResult> {
-        let mut ifmt = AvFormatInput::open(input, cancel)?;
+        let mut ifmt = AvFormatInput::open_with_avio_buf_size(
+            input,
+            AVIO_RANDOM_SEEK_BUF_SIZE,
+            cancel,
+        )?;
         let fmt_ptr = ifmt.as_mut_ptr();
 
         let vidx = unsafe {
@@ -140,45 +197,12 @@ impl KeyframeVideoDecoder {
         let in_vstream = unsafe { *(*fmt_ptr).streams.add(vidx as usize) };
         let vtb = unsafe { (*in_vstream).time_base };
         let vpar = unsafe { (*in_vstream).codecpar };
-        let vdec_id = unsafe { (*vpar).codec_id };
-        let vdec = unsafe { ffi::avcodec_find_decoder(vdec_id) };
-        if vdec.is_null() {
-            return Err(JobResult::error(
-                "unsupported",
-                true,
-                format!("video decoder not found for codec_id {}", vdec_id as i32),
-            ));
-        }
-
-        let mut vdec_ctx = AvCodecCtx::alloc(vdec).ok_or_else(|| {
-            JobResult::error("oom", false, "failed to alloc video decoder context")
-        })?;
-        let par_err = unsafe { ffi::avcodec_parameters_to_context(vdec_ctx.as_mut_ptr(), vpar) };
-        if par_err < 0 {
-            return Err(JobResult::error(
-                "video_dec_init_failed",
-                true,
-                format!("parameters_to_context failed: {}", av_err_string(par_err)),
-            ));
-        }
-        unsafe {
-            let ctx = vdec_ctx.as_mut_ptr();
-            (*ctx).skip_frame = ffi::AVDISCARD_NONKEY;
-            (*ctx).thread_count = if ifmt.is_seekable() {
-                seekable_threads.max(1)
-            } else {
-                2
-            };
-        }
-
-        let open_err = unsafe { ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) };
-        if open_err < 0 {
-            return Err(JobResult::error(
-                "video_dec_open_failed",
-                true,
-                format!("open video decoder failed: {}", av_err_string(open_err)),
-            ));
-        }
+        let dec_threads = if ifmt.is_seekable() {
+            seekable_threads.max(1)
+        } else {
+            2
+        };
+        let vdec_ctx = open_keyframe_video_codec(vpar, dec_threads)?;
 
         let Some(pkt) = AvPacket::alloc() else {
             return Err(JobResult::error("oom", false, "failed to allocate AVPacket"));
@@ -252,6 +276,10 @@ impl KeyframeVideoDecoder {
         self.ifmt.is_seekable()
     }
 
+    pub(crate) fn hint_access_pattern(&self, random: bool) {
+        self.ifmt.hint_access_pattern(random);
+    }
+
     pub(crate) fn duration_ms(&self) -> i64 {
         self.duration_ms
     }
@@ -262,6 +290,396 @@ impl KeyframeVideoDecoder {
 
     pub(crate) fn take_chapters(&mut self) -> Vec<ProbeChapterFact> {
         std::mem::take(&mut self.chapters)
+    }
+
+    fn video_color_defaults(&self) -> (ffi::AVColorSpace, ffi::AVColorRange) {
+        unsafe {
+            let par = &*(*self.in_vstream).codecpar;
+            (par.color_space, par.color_range)
+        }
+    }
+
+    fn open_worker_video_codec(&self) -> Result<AvCodecCtx, JobResult> {
+        let vpar = unsafe { (*self.in_vstream).codecpar };
+        open_keyframe_video_codec(vpar, 1)
+    }
+
+    /// Reports whether the video stream has a usable container keyframe index
+    /// (e.g. MKV Cues or MP4 stss) covering at least half of `duration_ms`.
+    /// Truncated / Cues-less MKV files typically contain 0-2 stub entries from
+    /// header probing and should fall back to a single sequential streaming pass.
+    fn has_usable_video_index(&self, duration_ms: i64) -> bool {
+        if !self.ifmt.is_seekable() || self.vtb.den <= 0 {
+            return false;
+        }
+        let count = unsafe { ffi::avformat_index_get_entries_count(self.in_vstream) };
+        if count <= 0 {
+            return false;
+        }
+        if duration_ms < 60_000 {
+            return true;
+        }
+        if count < 4 {
+            return false;
+        }
+        let last = unsafe { ffi::avformat_index_get_entry(self.in_vstream, count - 1) };
+        if last.is_null() {
+            return false;
+        }
+        let nopts = av_nopts();
+        let last_ts = unsafe { (*last).timestamp };
+        if last_ts == nopts {
+            return false;
+        }
+        let last_us = unsafe { ffi::av_rescale_q(last_ts, self.vtb, rational(1, 1_000_000)) };
+        let last_ms = last_us.saturating_sub(self.start_us) / 1000;
+        last_ms >= duration_ms / 2
+    }
+
+    /// Triggers lazy container index loading (FFmpeg's `matroska` demuxer defers
+    /// parsing MKV `Cues` until the first `av_seek_frame`) and then checks whether
+    /// a usable keyframe index covering the media is present.
+    fn prime_and_check_video_index(&mut self, duration_ms: i64) -> bool {
+        if !self.ifmt.is_seekable() {
+            return false;
+        }
+        if self.has_usable_video_index(duration_ms) {
+            return true;
+        }
+        let fmt_ptr = self.ifmt.as_mut_ptr();
+        unsafe {
+            let _ = ffi::av_seek_frame(
+                fmt_ptr,
+                -1,
+                self.start_us,
+                ffi::AVSEEK_FLAG_BACKWARD as c_int,
+            );
+        }
+        if let Some(ref mut audio) = self.audio {
+            audio.flush_on_seek();
+        }
+        self.has_usable_video_index(duration_ms)
+    }
+
+    /// Snaps synthetic grid targets onto the container's actual video keyframe
+    /// index (`AVIndexEntry`) and deduplicates targets that resolve to the same
+    /// keyframe, eliminating redundant NAS reads and duplicate IDR decodes.
+    fn snap_and_dedup_targets(&self, targets: &[SeekTarget]) -> Vec<PlannedTarget> {
+        if targets.is_empty() || self.vtb.den <= 0 {
+            return targets
+                .iter()
+                .map(|t| PlannedTarget {
+                    ts_ms: t.ts_ms,
+                    seek_vts: None,
+                    index_id: None,
+                    index_pos: None,
+                    want_bif: t.want_bif,
+                    want_luma: t.want_luma,
+                })
+                .collect();
+        }
+        let us_tb = rational(1, 1_000_000);
+        let snapped: Vec<PlannedTarget> = targets
+            .iter()
+            .map(|t| {
+                let target_us = self.start_us.saturating_add(t.ts_ms.saturating_mul(1000));
+                let target_vts = unsafe { ffi::av_rescale_q(target_us, us_tb, self.vtb) };
+                let idx = unsafe {
+                    ffi::av_index_search_timestamp(
+                        self.in_vstream,
+                        target_vts,
+                        ffi::AVSEEK_FLAG_BACKWARD as c_int,
+                    )
+                };
+                if idx >= 0 {
+                    let entry = unsafe { ffi::avformat_index_get_entry(self.in_vstream, idx) };
+                    if !entry.is_null() {
+                        let (ets, epos) = unsafe { ((*entry).timestamp, (*entry).pos) };
+                        return PlannedTarget {
+                            ts_ms: t.ts_ms,
+                            seek_vts: Some(ets),
+                            index_id: Some(idx),
+                            index_pos: (epos >= 0).then_some(epos),
+                            want_bif: t.want_bif,
+                            want_luma: t.want_luma,
+                        };
+                    }
+                }
+                PlannedTarget {
+                    ts_ms: t.ts_ms,
+                    seek_vts: None,
+                    index_id: None,
+                    index_pos: None,
+                    want_bif: t.want_bif,
+                    want_luma: t.want_luma,
+                }
+            })
+            .collect();
+        dedup_snapped_targets(snapped)
+    }
+
+    fn pkt_ts_ms(&self, pkt: *const ffi::AVPacket, fallback_ms: i64) -> i64 {
+        let nopts = av_nopts();
+        let raw_ts = unsafe {
+            let p = &*pkt;
+            if p.pts != nopts {
+                p.pts
+            } else if p.dts != nopts {
+                p.dts
+            } else {
+                nopts
+            }
+        };
+        if raw_ts != nopts && self.vtb.den > 0 {
+            let pkt_us = unsafe { ffi::av_rescale_q(raw_ts, self.vtb, rational(1, 1_000_000)) };
+            (pkt_us.saturating_sub(self.start_us) / 1000).max(0)
+        } else {
+            fallback_ms
+        }
+    }
+
+    /// Seeks monotonically to `target`, samples a short snippet of the primary audio
+    /// stream inline, and returns the raw compressed keyframe `AVPacket` (zero-copy)
+    /// for parallel decoding by worker threads without decoding video on the I/O thread.
+    fn read_keyframe_for_pipeline(
+        &mut self,
+        target: PlannedTarget,
+        do_seek: bool,
+        last_key_pos: &mut Option<i64>,
+        cancel: &CancelState,
+    ) -> Result<Option<(i64, SendPacket)>, JobResult> {
+        let fmt_ptr = self.ifmt.as_mut_ptr();
+        if do_seek {
+            unsafe {
+                if let Some(seek_vts) = target.seek_vts {
+                    let _ = ffi::av_seek_frame(
+                        fmt_ptr,
+                        self.vidx,
+                        seek_vts,
+                        ffi::AVSEEK_FLAG_BACKWARD as c_int,
+                    );
+                } else {
+                    let _ = ffi::av_seek_frame(
+                        fmt_ptr,
+                        -1,
+                        self.start_us + target.ts_ms * 1000,
+                        ffi::AVSEEK_FLAG_BACKWARD as c_int,
+                    );
+                }
+            }
+            if let Some(ref mut audio) = self.audio {
+                audio.flush_on_seek();
+            }
+        }
+
+        let need_video = target.want_bif || target.want_luma;
+        let mut audio_us_measured: i64 = 0;
+        let mut key_out: Option<(i64, SendPacket)> = None;
+
+        if need_video {
+            let mut packets_seen = 0usize;
+            while packets_seen < MAX_PACKETS_PER_SEEK {
+                if cancel.is_canceled_or_shutdown() {
+                    return Err(JobResult::canceled(0));
+                }
+                self.pkt.unref();
+                let rc = unsafe { ffi::av_read_frame(fmt_ptr, self.pkt.as_mut_ptr()) };
+                if rc < 0 {
+                    break;
+                }
+                packets_seen += 1;
+                let sidx = unsafe { (*self.pkt.as_ptr()).stream_index };
+                if Some(sidx) == self.aidx {
+                    if let (Some(ref mut audio), Some(ref mut aframe)) =
+                        (&mut self.audio, &mut self.audio_frame)
+                    {
+                        if !audio.is_invalid() && audio_us_measured < SEEK_AUDIO_SAMPLE_US {
+                            audio_us_measured += audio.send_packet(
+                                self.pkt.as_ptr(),
+                                aframe,
+                                self.start_us,
+                                self.timeline_duration_us,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if sidx != self.vidx {
+                    continue;
+                }
+                let (is_key, pos) = unsafe {
+                    let p = &*self.pkt.as_ptr();
+                    ((p.flags & (ffi::AV_PKT_FLAG_KEY as c_int)) != 0, p.pos)
+                };
+                if !is_key {
+                    continue;
+                }
+                if pos >= 0 && Some(pos) == *last_key_pos {
+                    self.pkt.unref();
+                    return Ok(None);
+                }
+                if pos >= 0 {
+                    *last_key_pos = Some(pos);
+                }
+                let pkt_ts = self.pkt_ts_ms(self.pkt.as_ptr(), target.ts_ms);
+                let Some(mut moved) = AvPacket::alloc() else {
+                    return Err(JobResult::error("oom", false, "failed to allocate AVPacket"));
+                };
+                unsafe {
+                    ffi::av_packet_move_ref(moved.as_mut_ptr(), self.pkt.as_mut_ptr());
+                }
+                key_out = Some((pkt_ts, SendPacket(moved)));
+                break;
+            }
+        }
+
+        // Gather a short primary-audio snippet at this seek point (typically already buffered in AVIO).
+        if (key_out.is_some() || !need_video)
+            && self.aidx.is_some()
+            && audio_us_measured < SEEK_AUDIO_SAMPLE_US
+            && self.audio.as_ref().is_some_and(|a| !a.is_invalid())
+        {
+            for _ in 0..SEEK_AUDIO_MAX_EXTRA_PACKETS {
+                if cancel.is_canceled_or_shutdown() {
+                    return Err(JobResult::canceled(0));
+                }
+                self.pkt.unref();
+                let rc = unsafe { ffi::av_read_frame(fmt_ptr, self.pkt.as_mut_ptr()) };
+                if rc < 0 {
+                    break;
+                }
+                let sidx = unsafe { (*self.pkt.as_ptr()).stream_index };
+                if Some(sidx) == self.aidx {
+                    if let (Some(ref mut audio), Some(ref mut aframe)) =
+                        (&mut self.audio, &mut self.audio_frame)
+                    {
+                        audio_us_measured += audio.send_packet(
+                            self.pkt.as_ptr(),
+                            aframe,
+                            self.start_us,
+                            self.timeline_duration_us,
+                        );
+                        if audio.is_invalid() || audio_us_measured >= SEEK_AUDIO_SAMPLE_US {
+                            break;
+                        }
+                    }
+                }
+            }
+            self.pkt.unref();
+        }
+
+        Ok(key_out)
+    }
+
+    /// Single-pass sequential streaming fallback for seekable files lacking a usable
+    /// keyframe index (e.g. Cues-less or truncated MKV). Never invokes `av_seek_frame`,
+    /// samples primary audio only near target intervals, and dispatches matched keyframes
+    /// zero-copy into the parallel decode pipeline.
+    fn stream_keyframes_for_pipeline<F>(
+        &mut self,
+        targets: &[SeekTarget],
+        cancel: &CancelState,
+        mut on_keyframe: F,
+    ) -> Result<(), JobResult>
+    where
+        F: FnMut(usize, i64, bool, bool, SendPacket) -> Result<(), JobResult>,
+    {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let fmt_ptr = self.ifmt.as_mut_ptr();
+        let nopts = av_nopts();
+        let us_tb = rational(1, 1_000_000);
+        let atb = self
+            .aidx
+            .map(|idx| unsafe { (**(*fmt_ptr).streams.add(idx as usize)).time_base });
+
+        let mut next_target = 0usize;
+        let mut seq = 0usize;
+        let mut audio_next_idx = 0usize;
+        let mut audio_window_measured: i64 = SEEK_AUDIO_SAMPLE_US;
+
+        loop {
+            if cancel.is_canceled_or_shutdown() {
+                return Err(JobResult::canceled(seq as i64));
+            }
+            self.pkt.unref();
+            let rc = unsafe { ffi::av_read_frame(fmt_ptr, self.pkt.as_mut_ptr()) };
+            if rc < 0 {
+                if rc == av_err_eof() {
+                    break;
+                }
+                return Err(JobResult::error(
+                    "scan_failed",
+                    true,
+                    format!("av_read_frame: {}", av_err_string(rc)),
+                ));
+            }
+
+            let sidx = unsafe { (*self.pkt.as_ptr()).stream_index };
+            if Some(sidx) == self.aidx {
+                if let (Some(ref mut audio), Some(ref mut aframe), Some(tb)) =
+                    (&mut self.audio, &mut self.audio_frame, atb)
+                {
+                    if !audio.is_invalid() && tb.den > 0 {
+                        let raw_ts = unsafe {
+                            let p = &*self.pkt.as_ptr();
+                            if p.pts != nopts { p.pts } else { p.dts }
+                        };
+                        if raw_ts != nopts {
+                            let pkt_us = unsafe { ffi::av_rescale_q(raw_ts, tb, us_tb) };
+                            let pkt_ms = pkt_us.saturating_sub(self.start_us) / 1000;
+                            while audio_next_idx < targets.len()
+                                && pkt_ms >= targets[audio_next_idx].ts_ms
+                            {
+                                audio_window_measured = 0;
+                                audio_next_idx += 1;
+                            }
+                        }
+                        if audio_window_measured < SEEK_AUDIO_SAMPLE_US {
+                            audio_window_measured += audio.send_packet(
+                                self.pkt.as_ptr(),
+                                aframe,
+                                self.start_us,
+                                self.timeline_duration_us,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            if sidx != self.vidx || next_target >= targets.len() {
+                continue;
+            }
+            let is_key =
+                unsafe { ((*self.pkt.as_ptr()).flags & (ffi::AV_PKT_FLAG_KEY as c_int)) != 0 };
+            if !is_key {
+                continue;
+            }
+            let pkt_ts = self.pkt_ts_ms(self.pkt.as_ptr(), targets[next_target].ts_ms);
+            if pkt_ts < targets[next_target].ts_ms && next_target > 0 {
+                continue;
+            }
+            let mut want_bif = false;
+            let mut want_luma = false;
+            while next_target < targets.len() && targets[next_target].ts_ms <= pkt_ts {
+                want_bif |= targets[next_target].want_bif;
+                want_luma |= targets[next_target].want_luma;
+                next_target += 1;
+            }
+            if !want_bif && !want_luma {
+                continue;
+            }
+            let Some(mut moved) = AvPacket::alloc() else {
+                return Err(JobResult::error("oom", false, "failed to allocate AVPacket"));
+            };
+            unsafe {
+                ffi::av_packet_move_ref(moved.as_mut_ptr(), self.pkt.as_mut_ptr());
+            }
+            on_keyframe(seq, pkt_ts, want_bif, want_luma, SendPacket(moved))?;
+            seq += 1;
+        }
+        Ok(())
     }
 
     pub(crate) fn frame_ts_ms(&self) -> Option<i64> {
@@ -758,48 +1176,239 @@ fn build_unified_seek_plan(
     merged
 }
 
-fn collect_fused_targets_on_decoder(
-    dec: &mut KeyframeVideoDecoder,
-    targets: &[SeekTarget],
-    first_needs_seek: bool,
-    bif: &mut BifCollector,
-    samples: &mut Vec<FrameLumaSample>,
-    cancel: &CancelState,
-) -> Result<(), JobResult> {
-    for (idx, target) in targets.iter().enumerate() {
-        let do_seek = first_needs_seek || idx > 0 || target.ts_ms > 0;
-        match dec.seek_and_decode_next(target.ts_ms, do_seek, cancel)? {
-            false => {
-                if idx == 0 && !first_needs_seek {
-                    break;
-                }
-                continue;
-            }
-            true => {}
-        }
-        let actual_ts_ms = dec.frame_ts_ms().unwrap_or(target.ts_ms);
-        let frame_ptr = dec.current_frame_mut();
-        let vstream = dec.in_vstream();
-        if target.want_luma && samples.len() < MAX_SCAN_FRAMES {
-            if let Some((mean_luma, dark_ratio)) = unsafe { sample_frame_luma(frame_ptr) } {
-                samples.push(FrameLumaSample {
-                    ts_ms: actual_ts_ms,
-                    mean_luma,
-                    dark_ratio,
-                });
-            }
-        }
-        if target.want_bif && !bif.is_full() {
-            bif.push_decoded_frame(actual_ts_ms, frame_ptr, vstream)?;
-        }
-        dec.unref_frame();
-    }
-    Ok(())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlannedTarget {
+    ts_ms: i64,
+    seek_vts: Option<i64>,
+    index_id: Option<c_int>,
+    index_pos: Option<i64>,
+    want_bif: bool,
+    want_luma: bool,
 }
 
-fn collect_fused_targets(
+fn dedup_snapped_targets(snapped: Vec<PlannedTarget>) -> Vec<PlannedTarget> {
+    let mut out: Vec<PlannedTarget> = Vec::with_capacity(snapped.len());
+    for t in snapped {
+        if let Some(last) = out.last_mut() {
+            let same_idx = t.index_id.is_some() && t.index_id == last.index_id;
+            let same_pos = t.index_pos.is_some() && t.index_pos == last.index_pos;
+            if same_idx || same_pos {
+                last.want_bif |= t.want_bif;
+                last.want_luma |= t.want_luma;
+                continue;
+            }
+        }
+        out.push(t);
+    }
+    out
+}
+
+/// Exclusively owned `AvPacket` moved zero-copy (`av_packet_move_ref`) from the
+/// single monotonic I/O reader thread to a parallel keyframe decode worker.
+struct SendPacket(AvPacket);
+unsafe impl Send for SendPacket {}
+
+/// Exclusively owned `AvCodecCtx` opened before spawning and moved to a single
+/// decode worker thread. Independent `AVCodecContext` instances are thread-safe.
+struct SendDecoder(AvCodecCtx);
+unsafe impl Send for SendDecoder {}
+
+struct KeyframeWorkItem {
+    seq: usize,
+    ts_ms: i64,
+    want_bif: bool,
+    want_luma: bool,
+    pkt: SendPacket,
+}
+
+struct DecodedKeyframeOut {
+    seq: usize,
+    ts_ms: i64,
+    luma: Option<FrameLumaSample>,
+    jpeg: Option<Vec<u8>>,
+}
+
+struct QueueState<T> {
+    buf: VecDeque<T>,
+    closed: bool,
+}
+
+/// Bounded multi-consumer work queue using only `std::sync` (zero extra crates),
+/// providing backpressure on the reader thread and prompt cancellation wakeup.
+struct BoundedWorkQueue<T> {
+    cap: usize,
+    state: Mutex<QueueState<T>>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl<T> BoundedWorkQueue<T> {
+    fn new(cap: usize) -> Self {
+        let eff = cap.max(1);
+        Self {
+            cap: eff,
+            state: Mutex::new(QueueState {
+                buf: VecDeque::with_capacity(eff),
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        }
+    }
+
+    fn push(&self, item: T, cancel: &CancelState) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if g.closed || cancel.is_canceled_or_shutdown() {
+                return false;
+            }
+            if g.buf.len() < self.cap {
+                g.buf.push_back(item);
+                self.not_empty.notify_one();
+                return true;
+            }
+            let (next_g, _) = self
+                .not_full
+                .wait_timeout(g, QUEUE_WAIT_SLICE)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+        }
+    }
+
+    fn pop(&self, cancel: &CancelState) -> Option<T> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.is_canceled_or_shutdown() {
+                return None;
+            }
+            if let Some(item) = g.buf.pop_front() {
+                self.not_full.notify_one();
+                return Some(item);
+            }
+            if g.closed {
+                return None;
+            }
+            let (next_g, _) = self
+                .not_empty
+                .wait_timeout(g, QUEUE_WAIT_SLICE)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+        }
+    }
+
+    fn close(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
+fn decode_single_keyframe(
+    vdec_ctx: &mut AvCodecCtx,
+    pkt: &AvPacket,
+    frame: &mut AvFrame,
+    vtb: ffi::AVRational,
+    start_us: i64,
+    fallback_ts_ms: i64,
+) -> Option<i64> {
+    unsafe {
+        ffi::avcodec_flush_buffers(vdec_ctx.as_mut_ptr());
+    }
+    let send_rc = unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), pkt.as_ptr()) };
+    if send_rc < 0 {
+        return None;
+    }
+    frame.unref();
+    let mut recv_rc = unsafe { ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), frame.as_mut_ptr()) };
+    if recv_rc == av_err_eagain() {
+        // H.264/HEVC B-frame DPB holds single IDR frames until drained.
+        let _ = unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), ptr::null()) };
+        frame.unref();
+        recv_rc = unsafe { ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), frame.as_mut_ptr()) };
+        unsafe {
+            ffi::avcodec_flush_buffers(vdec_ctx.as_mut_ptr());
+        }
+    }
+    if recv_rc != 0 {
+        return None;
+    }
+    let nopts = av_nopts();
+    let raw_pts = unsafe {
+        let f = frame.as_ptr();
+        if (*f).best_effort_timestamp != nopts {
+            (*f).best_effort_timestamp
+        } else {
+            (*f).pts
+        }
+    };
+    if raw_pts != nopts && vtb.den > 0 {
+        let frame_us = unsafe { ffi::av_rescale_q(raw_pts, vtb, rational(1, 1_000_000)) };
+        Some((frame_us.saturating_sub(start_us) / 1000).max(0))
+    } else {
+        Some(fallback_ts_ms)
+    }
+}
+
+fn process_keyframe_work_item(
+    item: KeyframeWorkItem,
+    vdec_ctx: &mut AvCodecCtx,
+    frame: &mut AvFrame,
+    thumb: &mut Option<ThumbnailPipeline>,
+    color_space: ffi::AVColorSpace,
+    color_range: ffi::AVColorRange,
+    width: i32,
+    vtb: ffi::AVRational,
+    start_us: i64,
+) -> Result<Option<DecodedKeyframeOut>, JobResult> {
+    let Some(actual_ts_ms) =
+        decode_single_keyframe(vdec_ctx, &item.pkt.0, frame, vtb, start_us, item.ts_ms)
+    else {
+        return Ok(None);
+    };
+    let frame_ptr = frame.as_mut_ptr();
+    let luma = if item.want_luma {
+        unsafe { sample_frame_luma(frame_ptr) }.map(|(mean_luma, dark_ratio)| FrameLumaSample {
+            ts_ms: actual_ts_ms,
+            mean_luma,
+            dark_ratio,
+        })
+    } else {
+        None
+    };
+    let jpeg = if item.want_bif {
+        if thumb.is_none() {
+            *thumb = Some(ThumbnailPipeline::init_with_color(
+                frame_ptr,
+                color_space,
+                color_range,
+                width,
+            )?);
+        }
+        let mut buf = Vec::with_capacity(8 * 1024);
+        if let Some(ref mut pipe) = *thumb {
+            if pipe.encode_frame_into(frame_ptr, &mut buf).is_some() {
+                Some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    frame.unref();
+    Ok(Some(DecodedKeyframeOut {
+        seq: item.seq,
+        ts_ms: actual_ts_ms,
+        luma,
+        jpeg,
+    }))
+}
+
+fn collect_fused_targets_pipeline(
     dec: &mut KeyframeVideoDecoder,
-    reopen: Option<&ReopenableInput>,
     targets: &[SeekTarget],
     duration_ms: i64,
     bif: &mut BifCollector,
@@ -809,126 +1418,258 @@ fn collect_fused_targets(
     if targets.is_empty() {
         return Ok(dec.take_audio_buckets());
     }
+
+    let has_index = dec.prime_and_check_video_index(duration_ms);
+    // Apply OS page-cache hint matching actual access pattern:
+    // RANDOM disables read-ahead waste on indexed seeks; SEQUENTIAL enables kernel
+    // read-ahead for single-pass streaming over Cues-less / truncated containers.
+    dec.hint_access_pattern(has_index);
+
+    let planned = if has_index {
+        dec.snap_and_dedup_targets(targets)
+    } else {
+        Vec::new()
+    };
+    let work_estimate = if has_index {
+        planned.len()
+    } else {
+        targets.len()
+    };
+
     let avail = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let desired_workers = if dec.is_seekable() && reopen.is_some() {
-        parallel_bif_worker_count(targets.len(), avail)
+    let desired_workers = if work_estimate >= PARALLEL_BIF_MIN_FRAMES {
+        avail.clamp(2, PIPELINE_MAX_DECODE_WORKERS)
     } else {
         1
     };
 
-    if desired_workers <= 1 {
-        collect_fused_targets_on_decoder(dec, targets, false, bif, samples, cancel)?;
-        return Ok(dec.take_audio_buckets());
-    }
+    let permit = if desired_workers > 1 {
+        shared_thread_budget().acquire_up_to(desired_workers)
+    } else {
+        shared_thread_budget().acquire_up_to(0)
+    };
+    let worker_count = permit.count();
 
-    let extra_permit = shared_thread_budget().acquire_up_to(desired_workers - 1);
-    let workers = 1 + extra_permit.count();
-    if workers <= 1 {
-        drop(extra_permit);
-        collect_fused_targets_on_decoder(dec, targets, false, bif, samples, cancel)?;
-        return Ok(dec.take_audio_buckets());
-    }
-
-    let reopen_ref = reopen.expect("checked is_some above");
-    let mut extra_inputs = Vec::with_capacity(workers - 1);
-    for _ in 1..workers {
-        match reopen_ref.open_input() {
-            Ok(inp) => extra_inputs.push(inp),
-            Err(_) => {
-                drop(extra_permit);
-                collect_fused_targets_on_decoder(dec, targets, false, bif, samples, cancel)?;
-                return Ok(dec.take_audio_buckets());
+    let mut worker_decoders: Vec<SendDecoder> = Vec::with_capacity(worker_count);
+    if worker_count >= 2 {
+        for _ in 0..worker_count {
+            match dec.open_worker_video_codec() {
+                Ok(ctx) => worker_decoders.push(SendDecoder(ctx)),
+                Err(_) => {
+                    worker_decoders.clear();
+                    break;
+                }
             }
         }
     }
 
-    let ranges = partition_ranges(targets.len(), workers);
+    // Single-threaded fallback for tiny clips or under tight thread-budget contention.
+    if worker_decoders.len() < 2 {
+        drop(permit);
+        let (color_space, color_range) = dec.video_color_defaults();
+        let width = bif.width();
+        let vtb = dec.vtb;
+        let start_us = dec.start_us;
+        let mut local_dec = dec.open_worker_video_codec()?;
+        let mut local_frame = AvFrame::alloc()
+            .ok_or_else(|| JobResult::error("oom", false, "failed to allocate AVFrame"))?;
+        let mut local_thumb: Option<ThumbnailPipeline> = None;
+
+        if has_index {
+            let mut last_key_pos: Option<i64> = None;
+            for (seq, pt) in planned.iter().copied().enumerate() {
+                let do_seek = seq > 0 || pt.ts_ms > 0 || pt.seek_vts.is_some();
+                if let Some((pkt_ts, pkt)) =
+                    dec.read_keyframe_for_pipeline(pt, do_seek, &mut last_key_pos, cancel)?
+                {
+                    if let Some(out) = process_keyframe_work_item(
+                        KeyframeWorkItem {
+                            seq,
+                            ts_ms: pkt_ts,
+                            want_bif: pt.want_bif,
+                            want_luma: pt.want_luma,
+                            pkt,
+                        },
+                        &mut local_dec,
+                        &mut local_frame,
+                        &mut local_thumb,
+                        color_space,
+                        color_range,
+                        width,
+                        vtb,
+                        start_us,
+                    )? {
+                        if let Some(s) = out.luma {
+                            if samples.len() < MAX_SCAN_FRAMES {
+                                samples.push(s);
+                            }
+                        }
+                        if let Some(ref jpeg) = out.jpeg {
+                            bif.push_encoded_frame(out.ts_ms, jpeg);
+                        }
+                    }
+                }
+            }
+        } else {
+            dec.stream_keyframes_for_pipeline(targets, cancel, |seq, pkt_ts, wb, wl, pkt| {
+                if let Some(out) = process_keyframe_work_item(
+                    KeyframeWorkItem {
+                        seq,
+                        ts_ms: pkt_ts,
+                        want_bif: wb,
+                        want_luma: wl,
+                        pkt,
+                    },
+                    &mut local_dec,
+                    &mut local_frame,
+                    &mut local_thumb,
+                    color_space,
+                    color_range,
+                    width,
+                    vtb,
+                    start_us,
+                )? {
+                    if let Some(s) = out.luma {
+                        if samples.len() < MAX_SCAN_FRAMES {
+                            samples.push(s);
+                        }
+                    }
+                    if let Some(ref jpeg) = out.jpeg {
+                        bif.push_encoded_frame(out.ts_ms, jpeg);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        return Ok(dec.take_audio_buckets());
+    }
+
+    // Decoupled 1-Reader -> N-Decode-Workers pipeline:
+    // - 1 strictly monotonic reader thread drives all NAS/disk I/O + inline audio sampling.
+    // - N worker threads decode independent IDR keyframes, sample luma, and encode JPEGs in parallel.
+    let (color_space, color_range) = dec.video_color_defaults();
     let width = bif.width();
-    let interval_ms = bif.interval_ms();
+    let vtb = dec.vtb;
+    let start_us = dec.start_us;
+    let queue = BoundedWorkQueue::<KeyframeWorkItem>::new(worker_decoders.len() * 3);
 
-    type WorkerOut = (BifFrameBuffer, Vec<FrameLumaSample>, Option<(usize, Vec<Bucket>)>);
-
-    let (part0_res, other_results) = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(ranges.len() - 1);
-        for (range, worker_input) in ranges[1..].iter().cloned().zip(extra_inputs.into_iter()) {
-            let part_targets = &targets[range];
+    let (reader_res, worker_results) = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_decoders.len());
+        for send_dec in worker_decoders {
+            let q = &queue;
             let cancel_ref = cancel;
-            handles.push(scope.spawn(move || -> Result<WorkerOut, JobResult> {
-                let mut worker_dec = KeyframeVideoDecoder::open_with_audio(
-                    worker_input,
-                    1,
-                    true,
-                    duration_ms,
-                    cancel_ref,
-                )?;
-                let mut worker_bif = BifCollector::new(width, part_targets.len(), interval_ms);
-                let mut worker_samples = Vec::new();
-                collect_fused_targets_on_decoder(
-                    &mut worker_dec,
-                    part_targets,
-                    true,
-                    &mut worker_bif,
-                    &mut worker_samples,
-                    cancel_ref,
-                )?;
-                let worker_audio = worker_dec.take_audio_buckets();
-                Ok((worker_bif.into_buffer(), worker_samples, worker_audio))
+            handles.push(scope.spawn(move || -> Result<Vec<DecodedKeyframeOut>, JobResult> {
+                let mut send_dec = send_dec;
+                let mut frame = AvFrame::alloc()
+                    .ok_or_else(|| JobResult::error("oom", false, "failed to allocate AVFrame"))?;
+                let mut thumb: Option<ThumbnailPipeline> = None;
+                let mut local_out: Vec<DecodedKeyframeOut> = Vec::new();
+                while let Some(item) = q.pop(cancel_ref) {
+                    if let Some(done) = process_keyframe_work_item(
+                        item,
+                        &mut send_dec.0,
+                        &mut frame,
+                        &mut thumb,
+                        color_space,
+                        color_range,
+                        width,
+                        vtb,
+                        start_us,
+                    )? {
+                        local_out.push(done);
+                    }
+                }
+                Ok(local_out)
             }));
         }
 
-        let part0_targets = &targets[ranges[0].clone()];
-        let mut part0_bif = BifCollector::new(width, part0_targets.len(), interval_ms);
-        let mut part0_samples = Vec::new();
-        let p0 = collect_fused_targets_on_decoder(
-            dec,
-            part0_targets,
-            false,
-            &mut part0_bif,
-            &mut part0_samples,
-            cancel,
-        )
-        .map(|()| {
-            let a = dec.take_audio_buckets();
-            (part0_bif.into_buffer(), part0_samples, a)
-        });
+        let r_res: Result<(), JobResult> = if has_index {
+            let mut last_key_pos: Option<i64> = None;
+            let mut err: Result<(), JobResult> = Ok(());
+            for (seq, pt) in planned.iter().copied().enumerate() {
+                let do_seek = seq > 0 || pt.ts_ms > 0 || pt.seek_vts.is_some();
+                match dec.read_keyframe_for_pipeline(pt, do_seek, &mut last_key_pos, cancel) {
+                    Ok(Some((pkt_ts, pkt))) => {
+                        if !queue.push(
+                            KeyframeWorkItem {
+                                seq,
+                                ts_ms: pkt_ts,
+                                want_bif: pt.want_bif,
+                                want_luma: pt.want_luma,
+                                pkt,
+                            },
+                            cancel,
+                        ) {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        err = Err(e);
+                        break;
+                    }
+                }
+            }
+            err
+        } else {
+            dec.stream_keyframes_for_pipeline(targets, cancel, |seq, pkt_ts, wb, wl, pkt| {
+                if !queue.push(
+                    KeyframeWorkItem {
+                        seq,
+                        ts_ms: pkt_ts,
+                        want_bif: wb,
+                        want_luma: wl,
+                        pkt,
+                    },
+                    cancel,
+                ) {
+                    return Err(JobResult::canceled(seq as i64));
+                }
+                Ok(())
+            })
+        };
+        queue.close();
 
-        let mut others = Vec::with_capacity(handles.len());
+        let mut results = Vec::with_capacity(handles.len());
         for handle in handles {
             match handle.join() {
-                Ok(res) => others.push(res),
-                Err(_) => others.push(Err(JobResult::error(
+                Ok(res) => results.push(res),
+                Err(_) => results.push(Err(JobResult::error(
                     "bif_worker_panicked",
                     false,
-                    "parallel analysis worker thread panicked",
+                    "parallel keyframe decode worker thread panicked",
                 ))),
             }
         }
-        (p0, others)
+        (r_res, results)
     });
-    drop(extra_permit);
+    drop(permit);
 
     if cancel.is_canceled_or_shutdown() {
         return Err(JobResult::canceled(bif.len() as i64));
     }
+    reader_res?;
 
-    let (p0_bif, p0_samples, mut merged_audio) = part0_res?;
-    bif.append_buffer(&p0_bif);
-    samples.extend(p0_samples);
-    for res in other_results {
-        let (pb, ps, pa) = res?;
-        bif.append_buffer(&pb);
-        samples.extend(ps);
-        if let Some((idx, b)) = pa {
-            match merged_audio {
-                Some((m_idx, ref mut m_b)) if m_idx == idx => merge_buckets(m_b, &b),
-                None => merged_audio = Some((idx, b)),
-                _ => {}
+    let mut all_out: Vec<DecodedKeyframeOut> = Vec::with_capacity(work_estimate);
+    for res in worker_results {
+        all_out.extend(res?);
+    }
+    all_out.sort_unstable_by_key(|o| o.seq);
+
+    for item in all_out {
+        if let Some(s) = item.luma {
+            if samples.len() < MAX_SCAN_FRAMES {
+                samples.push(s);
             }
         }
+        if let Some(ref jpeg) = item.jpeg {
+            bif.push_encoded_frame(item.ts_ms, jpeg);
+        }
     }
-    Ok(merged_audio)
+
+    Ok(dec.take_audio_buckets())
 }
 
 pub fn parse_analyze_video_spec(spec: Option<&RawValue>) -> Result<AnalyzeVideoSpec, WireError> {
@@ -936,9 +1677,9 @@ pub fn parse_analyze_video_spec(spec: Option<&RawValue>) -> Result<AnalyzeVideoS
 }
 
 /// Single-pass `analyze_video` execution: opens the video demuxer, keyframe
-/// decoder, and primary audio decoder ONCE, walks a unified monotonic forward
-/// seek plan to collect scaled BIF thumbnails, intro/credits luma samples,
-/// and sampled primary-audio waveform buckets without ever full-reading the file.
+/// decoder, and primary audio decoder ONCE, snaps targets to the container's
+/// keyframe index (or streams sequentially on Cues-less files), and feeds a
+/// decoupled 1-reader -> N-worker keyframe decode/scale/JPEG pipeline.
 pub fn run_analyze_video(
     spec: &AnalyzeVideoSpec,
     in_source: Option<JobInput>,
@@ -973,9 +1714,6 @@ pub fn run_analyze_video(
     if spec.black_luma_threshold > 0.0 && spec.black_luma_threshold <= 128.0 {
         cfg.black_luma_threshold = spec.black_luma_threshold;
     }
-
-    let reopen = clone_reopenable_input(&spec.input_url, &spec.input_format, in_source.as_ref());
-    hint_random_access_input(in_source.as_ref());
 
     let mut dec = match KeyframeVideoDecoder::open_with_audio(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
@@ -1026,9 +1764,8 @@ pub fn run_analyze_video(
             need_credits,
             credits_start_ms,
         );
-        match collect_fused_targets(
+        match collect_fused_targets_pipeline(
             &mut dec,
-            reopen.as_ref(),
             &targets,
             duration_ms,
             &mut bif,
@@ -1075,7 +1812,7 @@ pub fn run_analyze_video(
         if want_bif {
             if let Err(res) = collect_bif_from_decoder_with_reopen(
                 &mut dec,
-                reopen.as_ref(),
+                None,
                 interval_ms,
                 max_frames,
                 &mut bif,
@@ -1308,5 +2045,88 @@ mod tests {
         assert_eq!(filled[3], Some([4000, 2000])); // right half of gap [1..4]
         assert_eq!(filled[8], None); // large gap [4..15] (>4) stays None
         assert_eq!(filled[15], Some([9000, 3000]));
+    }
+
+    #[test]
+    fn dedup_snapped_targets_coalesces_duplicate_keyframes_by_index_and_pos() {
+        let input = vec![
+            PlannedTarget {
+                ts_ms: 0,
+                seek_vts: Some(0),
+                index_id: Some(0),
+                index_pos: Some(1000),
+                want_bif: true,
+                want_luma: false,
+            },
+            PlannedTarget {
+                ts_ms: 4_000,
+                seek_vts: Some(0),
+                index_id: Some(0),
+                index_pos: Some(1000),
+                want_bif: false,
+                want_luma: true,
+            },
+            PlannedTarget {
+                ts_ms: 10_000,
+                seek_vts: Some(6_000),
+                index_id: Some(1),
+                index_pos: Some(500_000),
+                want_bif: true,
+                want_luma: false,
+            },
+            PlannedTarget {
+                ts_ms: 12_000,
+                seek_vts: Some(6_000),
+                index_id: Some(2),
+                index_pos: Some(500_000), // distinct index entry, identical file offset
+                want_bif: false,
+                want_luma: true,
+            },
+        ];
+        let out = dedup_snapped_targets(input);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].want_bif && out[0].want_luma);
+        assert!(out[1].want_bif && out[1].want_luma);
+    }
+
+    #[test]
+    fn bounded_work_queue_transfers_items_across_consumers_and_respects_cancel() {
+        let q = BoundedWorkQueue::<usize>::new(4);
+        let cancel = CancelState::new();
+        let total = 64usize;
+        let collected: Vec<usize> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..3 {
+                let qr = &q;
+                let cr = &cancel;
+                handles.push(s.spawn(move || {
+                    let mut v = Vec::new();
+                    while let Some(x) = qr.pop(cr) {
+                        v.push(x);
+                    }
+                    v
+                }));
+            }
+            for i in 0..total {
+                assert!(q.push(i, &cancel));
+            }
+            q.close();
+            let mut all = Vec::with_capacity(total);
+            for h in handles {
+                all.extend(h.join().unwrap());
+            }
+            all
+        });
+        let mut sorted = collected;
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..total).collect::<Vec<_>>());
+
+        // Canceled state unblocks push/pop immediately.
+        let q2 = BoundedWorkQueue::<usize>::new(1);
+        let cancel2 = CancelState::new();
+        assert!(q2.push(1, &cancel2));
+        cancel2.set_canceled(true);
+        assert!(!q2.push(2, &cancel2));
+        assert_eq!(q2.pop(&cancel2), None);
     }
 }

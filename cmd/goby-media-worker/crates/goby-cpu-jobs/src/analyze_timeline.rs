@@ -79,15 +79,6 @@ impl Bucket {
             quantize((self.square_sum / self.count as f64).sqrt()),
         ])
     }
-
-    pub(crate) fn merge_from(&mut self, other: Bucket) {
-        if other.count == 0 {
-            return;
-        }
-        self.peak = self.peak.max(other.peak);
-        self.square_sum += other.square_sum;
-        self.count += other.count;
-    }
 }
 
 pub(crate) struct Audio {
@@ -124,13 +115,7 @@ impl Audio {
         origin_us: i64,
         duration_us: i64,
     ) -> i64 {
-        let before = self.next_pts_us;
-        self.send(pkt, frame, origin_us, duration_us);
-        match (before, self.next_pts_us) {
-            (Some(b), Some(a)) if a > b => a - b,
-            (None, Some(_)) => 20_000, // one nominal decoded frame (~20ms)
-            _ => 0,
-        }
+        self.send(pkt, frame, origin_us, duration_us)
     }
 
     pub(crate) fn is_invalid(&self) -> bool {
@@ -138,17 +123,11 @@ impl Audio {
     }
 
     pub(crate) fn into_buckets(mut self, frame: &mut AvFrame, origin_us: i64, duration_us: i64) -> Option<Vec<Bucket>> {
-        self.send(ptr::null(), frame, origin_us, duration_us);
+        let _ = self.send(ptr::null(), frame, origin_us, duration_us);
         if self.invalid || !self.buckets.iter().any(|b| b.count > 0) {
             return None;
         }
         Some(self.buckets)
-    }
-}
-
-pub(crate) fn merge_buckets(dst: &mut [Bucket], src: &[Bucket]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        d.merge_from(s);
     }
 }
 
@@ -462,25 +441,26 @@ fn measure_format_runs(
 }
 
 impl Audio {
-    fn send(&mut self, pkt: *const ffi::AVPacket, frame: &mut AvFrame, origin: i64, duration: i64) {
+    fn send(&mut self, pkt: *const ffi::AVPacket, frame: &mut AvFrame, origin: i64, duration: i64) -> i64 {
         if self.invalid {
-            return;
+            return 0;
         }
         let eagain = av_err_eagain();
         let eof = av_err_eof();
         let invaliddata = av_err_invaliddata();
+        let mut measured_us = 0i64;
         loop {
             let sent = unsafe { ffi::avcodec_send_packet(self.decoder.as_mut_ptr(), pkt) };
             let resend = sent == eagain;
             if sent == invaliddata {
-                return;
+                return measured_us;
             }
             if sent == eof && pkt.is_null() {
-                return;
+                return measured_us;
             }
             if sent < 0 && !resend {
                 self.invalid = true;
-                return;
+                return measured_us;
             }
             let mut got_frame = false;
             loop {
@@ -496,18 +476,25 @@ impl Audio {
                 }
                 if rc < 0 {
                     self.invalid = true;
-                    return;
+                    return measured_us;
                 }
                 got_frame = true;
                 // SAFETY: libav owns aligned, per-format PCM buffers for this decoded frame.
-                self.measure(unsafe { &*frame.as_ptr() }, origin, duration);
+                let f = unsafe { &*frame.as_ptr() };
+                if f.nb_samples > 0 && f.sample_rate > 0 {
+                    measured_us = measured_us.saturating_add(
+                        (i64::from(f.nb_samples).saturating_mul(1_000_000))
+                            / i64::from(f.sample_rate),
+                    );
+                }
+                self.measure(f, origin, duration);
                 frame.unref();
                 if self.invalid {
-                    return;
+                    return measured_us;
                 }
             }
             if !resend || !got_frame {
-                return;
+                return measured_us;
             }
         }
     }

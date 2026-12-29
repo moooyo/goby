@@ -332,9 +332,9 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 		if direct {
 			var m AssetMeta
 			err := r.pool.QueryRow(loadCtx, `
-				SELECT ma.id, ma.library_id, ma.rel_path, ma.mtime_ns, ma.container, ma.media_revision, l.storage_uri
+				SELECT ma.id, ma.library_id, l.kind, ma.rel_path, ma.mtime_ns, ma.container, ma.media_revision, l.storage_uri
 				FROM media_assets ma JOIN libraries l ON l.id=ma.library_id AND l.deleted_at IS NULL
-				WHERE ma.id=$1 AND ma.status='active'`, assetID).Scan(&m.AssetID, &m.LibraryID, &m.RelPath, &m.MtimeNS, &m.Container, &m.MediaRevision, &m.StorageURI)
+				WHERE ma.id=$1 AND ma.status='active'`, assetID).Scan(&m.AssetID, &m.LibraryID, &m.LibraryKind, &m.RelPath, &m.MtimeNS, &m.Container, &m.MediaRevision, &m.StorageURI)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return AssetMeta{}, ErrAssetNotFound
 			}
@@ -353,7 +353,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 		)
 		err := r.pool.QueryRow(loadCtx, `
 			SELECT
-				ma.id, COALESCE(ps_mv.item_id, 0), ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
+				ma.id, COALESCE(ps_mv.item_id, 0), ma.library_id, l.kind, ma.rel_path, ma.file_size, ma.mtime_ns,
 				ma.container, ma.duration_ms, ma.media_revision, ma.probe_source, l.storage_uri,
 				ma.streams, ma.attachments
 			FROM media_assets ma
@@ -371,6 +371,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 			&meta.AssetID,
 			&meta.ItemID,
 			&meta.LibraryID,
+			&meta.LibraryKind,
 			&meta.RelPath,
 			&meta.FileSize,
 			&meta.MtimeNS,

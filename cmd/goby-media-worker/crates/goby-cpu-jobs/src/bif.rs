@@ -651,7 +651,7 @@ fn compute_thumbnail_height(src_w: i32, src_h: i32, sar: ffi::AVRational, target
     even_h.clamp(2, 4320) as i32
 }
 
-struct ThumbnailPipeline {
+pub(crate) struct ThumbnailPipeline {
     scaler: SwsScaler,
     src_color_space: ffi::AVColorSpace,
     src_color_range: ffi::AVColorRange,
@@ -667,9 +667,21 @@ impl ThumbnailPipeline {
         in_vstream: *const ffi::AVStream,
         target_width: i32,
     ) -> Result<Self, JobResult> {
+        let (default_cs, default_cr) = unsafe {
+            let par = &*(*in_vstream).codecpar;
+            (par.color_space, par.color_range)
+        };
+        Self::init_with_color(first_frame, default_cs, default_cr, target_width)
+    }
+
+    pub(crate) fn init_with_color(
+        first_frame: *const ffi::AVFrame,
+        default_color_space: ffi::AVColorSpace,
+        default_color_range: ffi::AVColorRange,
+        target_width: i32,
+    ) -> Result<Self, JobResult> {
         let (frame_w, frame_h, frame_sar, color_space, color_range) = unsafe {
             let f = &*first_frame;
-            let par = &*(*in_vstream).codecpar;
             (
                 f.width,
                 f.height,
@@ -677,12 +689,12 @@ impl ThumbnailPipeline {
                 if f.colorspace != ffi::AVCOL_SPC_UNSPECIFIED {
                     f.colorspace
                 } else {
-                    par.color_space
+                    default_color_space
                 },
                 if f.color_range != ffi::AVCOL_RANGE_UNSPECIFIED {
                     f.color_range
                 } else {
-                    par.color_range
+                    default_color_range
                 },
             )
         };
@@ -758,7 +770,7 @@ impl ThumbnailPipeline {
         })
     }
 
-    fn encode_frame_into(&mut self, decoded: *mut ffi::AVFrame, out: &mut Vec<u8>) -> Option<usize> {
+    pub(crate) fn encode_frame_into(&mut self, decoded: *mut ffi::AVFrame, out: &mut Vec<u8>) -> Option<usize> {
         let pts = self.next_pts;
         self.next_pts += 1;
 
@@ -903,6 +915,23 @@ impl BifCollector {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn push_encoded_frame(&mut self, ts_ms: i64, jpeg_bytes: &[u8]) {
+        if self.is_full() || jpeg_bytes.is_empty() || jpeg_bytes.len() > MAX_SINGLE_FRAME_BYTES {
+            return;
+        }
+        let slot = quantize_bif_slot(ts_ms, self.interval_ms);
+        if self.buf.last_timestamp().is_some_and(|prev| slot <= prev) {
+            return;
+        }
+        if self.buf.data.len().saturating_add(jpeg_bytes.len()) > MAX_ARCHIVE_BYTES {
+            self.capped = true;
+            return;
+        }
+        self.buf.data.extend_from_slice(jpeg_bytes);
+        self.buf.lengths.push(jpeg_bytes.len() as u32);
+        self.buf.timestamps.push(slot);
     }
 
     pub(crate) fn append_buffer(&mut self, other: &BifFrameBuffer) {

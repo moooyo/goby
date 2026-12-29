@@ -225,6 +225,7 @@ func (a *Analyzer) RunMediaAnalysis(
 		backend     storage.Backend
 		relPath     = strings.TrimSpace(payload.RelPath)
 		libraryID   = payload.LibraryID
+		libraryKind string
 		durationMS  int64
 		probeSource string
 		asset       AssetMeta
@@ -235,12 +236,16 @@ func (a *Analyzer) RunMediaAnalysis(
 			return err
 		}
 		backend = target.Backend
+		libraryKind = strings.ToLower(strings.TrimSpace(target.Kind))
 		// Read already-probed metadata (DurationMS / ProbeSource) from DB/cache
 		// without opening storage so we never re-probe an already-probed asset.
 		if metaResolver, ok := a.assetResolver.(AssetMetaResolver); ok && payload.AssetID > 0 {
 			if meta, merr := metaResolver.ResolveAssetMeta(ctx, payload.AssetID); merr == nil {
 				durationMS = meta.DurationMS
 				probeSource = meta.ProbeSource
+				if libraryKind == "" {
+					libraryKind = strings.ToLower(strings.TrimSpace(meta.LibraryKind))
+				}
 			}
 		}
 	} else if a.assetResolver != nil {
@@ -256,6 +261,7 @@ func (a *Analyzer) RunMediaAnalysis(
 		}
 		asset = meta
 		backend = b
+		libraryKind = strings.ToLower(strings.TrimSpace(meta.LibraryKind))
 		durationMS = meta.DurationMS
 		probeSource = meta.ProbeSource
 		if relPath == "" || payload.MediaRevision > 0 {
@@ -271,7 +277,9 @@ func (a *Analyzer) RunMediaAnalysis(
 
 	const minAutoMarkerDurationMS = 180_000
 	alreadyProbed := probeSource != "" && probeSource != probe.SourcePending
-	wantMarkers := durationMS <= 0 || durationMS >= minAutoMarkerDurationMS
+	// Movies rely on container chapters rather than black-frame intro/credits scans,
+	// avoiding extra seeks and false-positive studio-logo intro markers.
+	wantMarkers := (durationMS <= 0 || durationMS >= minAutoMarkerDurationMS) && libraryKind != ingest.LibraryKindMovie
 
 	intervalMS := NormalizeTrickplayIntervalMS(payload.IntervalMS)
 	var (

@@ -81,6 +81,8 @@ func TestMediaAnalysisMockHelper(t *testing.T) {
 			_ = inFD.Close()
 		}
 		if msg.Kind == helperwire.JobKindAnalyzeVideo {
+			var spec helperwire.AnalyzeVideoSpec
+			_ = json.Unmarshal(msg.Spec, &spec)
 			if outFD != nil {
 				_ = mediafmt.EncodeBIF(outFD, 10_000, [][]byte{{0xFF, 0xD8, 0x01, 0xFF, 0xD9}})
 				_ = outFD.Close()
@@ -98,12 +100,16 @@ func TestMediaAnalysisMockHelper(t *testing.T) {
 				})
 				timelineJSON = string(tlRaw)
 			}
+			var markers []DetectedMarker
+			if spec.DetectMarkers {
+				markers = []DetectedMarker{
+					{Kind: "intro", StartMS: 60_000, EndMS: 145_000, Title: "Intro", Confidence: 0.91},
+				}
+			}
 			res, _ := json.Marshal(RustAnalyzeVideoOutput{
 				BIFFrames:     1,
 				BIFIntervalMS: 10_000,
-				Markers: []DetectedMarker{
-					{Kind: "intro", StartMS: 60_000, EndMS: 145_000, Title: "Intro", Confidence: 0.91},
-				},
+				Markers:       markers,
 				Chapters: []probe.ChapterFacts{
 					{StartMS: 0, EndMS: 60_000, Title: "Prologue"},
 				},
@@ -486,6 +492,8 @@ func TestMarkAssetProbeFailedInvalidatesCatalogDetailCache(t *testing.T) {
 type stubTimelineStore struct {
 	bifKey      string
 	timelineKey string
+	chapters    []probe.ChapterFacts
+	markers     []DetectedMarker
 }
 
 func (s *stubTimelineStore) UpsertMediaAttachments(context.Context, int64, []catalog.MediaAttachment) error {
@@ -503,10 +511,12 @@ func (s *stubTimelineStore) StoreAnalysisBIF(_ context.Context, _ int64, _ int32
 	s.bifKey = key
 	return true, nil
 }
-func (s *stubTimelineStore) ReplaceAnalysisChapters(context.Context, int64, int32, []probe.ChapterFacts) error {
+func (s *stubTimelineStore) ReplaceAnalysisChapters(_ context.Context, _ int64, _ int32, ch []probe.ChapterFacts) error {
+	s.chapters = append([]probe.ChapterFacts(nil), ch...)
 	return nil
 }
-func (s *stubTimelineStore) StoreAnalysisMarkers(context.Context, int64, int32, []DetectedMarker) error {
+func (s *stubTimelineStore) StoreAnalysisMarkers(_ context.Context, _ int64, _ int32, m []DetectedMarker) error {
+	s.markers = append([]DetectedMarker(nil), m...)
 	return nil
 }
 
@@ -583,5 +593,52 @@ func TestRunMediaAnalysis_InlineTimelineSkipsSecondFullFilePass(t *testing.T) {
 	// JobsServed == 1 proves the inline timeline bypassed the second full-file pass.
 	if got := pool.Stats().JobsServed; got != 1 {
 		t.Fatalf("expected single fused job (JobsServed=1), got %d", got)
+	}
+
+	// Movie libraries must skip black-frame auto-marker detection while keeping container chapters.
+	movieStore := &stubTimelineStore{}
+	resolver.meta.LibraryKind = ingest.LibraryKindMovie
+	anMovie := NewAnalyzer(AnalyzerConfig{
+		BGPool:          pool,
+		Blobs:           blobs,
+		AssetResolver:   resolver,
+		AttachmentStore: movieStore,
+	})
+	if err := anMovie.RunMediaAnalysis(context.Background(), AnalysisPayload{
+		AssetID:       42,
+		LibraryID:     7,
+		RelPath:       "movie.mkv",
+		MediaRevision: 1,
+		IntervalMS:    10_000,
+	}, nil, nil); err != nil {
+		t.Fatalf("RunMediaAnalysis(movie): %v", err)
+	}
+	if len(movieStore.chapters) != 1 {
+		t.Fatalf("expected movie container chapters preserved, got %+v", movieStore.chapters)
+	}
+	if len(movieStore.markers) != 0 {
+		t.Fatalf("expected movie library to skip black-frame auto markers, got %+v", movieStore.markers)
+	}
+
+	// TV libraries continue running auto-marker detection.
+	tvStore := &stubTimelineStore{}
+	resolver.meta.LibraryKind = ingest.LibraryKindTV
+	anTV := NewAnalyzer(AnalyzerConfig{
+		BGPool:          pool,
+		Blobs:           blobs,
+		AssetResolver:   resolver,
+		AttachmentStore: tvStore,
+	})
+	if err := anTV.RunMediaAnalysis(context.Background(), AnalysisPayload{
+		AssetID:       42,
+		LibraryID:     7,
+		RelPath:       "movie.mkv",
+		MediaRevision: 1,
+		IntervalMS:    10_000,
+	}, nil, nil); err != nil {
+		t.Fatalf("RunMediaAnalysis(tv): %v", err)
+	}
+	if len(tvStore.markers) != 1 || tvStore.markers[0].Kind != "intro" {
+		t.Fatalf("expected tv library to detect auto markers, got %+v", tvStore.markers)
 	}
 }

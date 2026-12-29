@@ -102,6 +102,9 @@ pub mod ffi {
 }
 
 pub const AVIO_BUF_SIZE: usize = 262144;
+/// Smaller AVIO read buffer for random-seek workloads (`analyze_video`, `build_bif`)
+/// to minimize tail over-read of discarded P/B frames on each seek.
+pub const AVIO_RANDOM_SEEK_BUF_SIZE: usize = 65536;
 
 pub fn set_log_level_warning() {
     unsafe {
@@ -1020,7 +1023,15 @@ pub struct AvFormatInput {
 
 impl AvFormatInput {
     pub fn open(input: OpenInput<'_>, cancel: &Arc<CancelState>) -> Result<Self, JobResult> {
-        let mut fmt_input = Self::open_headers(input, cancel)?;
+        Self::open_with_avio_buf_size(input, AVIO_BUF_SIZE, cancel)
+    }
+
+    pub fn open_with_avio_buf_size(
+        input: OpenInput<'_>,
+        avio_buf_size: usize,
+        cancel: &Arc<CancelState>,
+    ) -> Result<Self, JobResult> {
+        let mut fmt_input = Self::open_headers_with_avio_buf_size(input, avio_buf_size, cancel)?;
         fmt_input.find_stream_info()?;
         Ok(fmt_input)
     }
@@ -1031,6 +1042,15 @@ impl AvFormatInput {
         input: OpenInput<'_>,
         cancel: &Arc<CancelState>,
     ) -> Result<Self, JobResult> {
+        Self::open_headers_with_avio_buf_size(input, AVIO_BUF_SIZE, cancel)
+    }
+
+    pub fn open_headers_with_avio_buf_size(
+        input: OpenInput<'_>,
+        avio_buf_size: usize,
+        cancel: &Arc<CancelState>,
+    ) -> Result<Self, JobResult> {
+        let buf_size = avio_buf_size.clamp(8192, AVIO_BUF_SIZE);
         let mut fmt = unsafe { ffi::avformat_alloc_context() };
         if fmt.is_null() {
             return Err(JobResult::error(
@@ -1059,7 +1079,7 @@ impl AvFormatInput {
         let seekable: bool;
 
         let err = if let Some(slab) = input.slab {
-            let io_buf = unsafe { ffi::av_malloc(AVIO_BUF_SIZE) as *mut u8 };
+            let io_buf = unsafe { ffi::av_malloc(buf_size) as *mut u8 };
             if io_buf.is_null() {
                 unsafe { ffi::avformat_free_context(fmt) };
                 return Err(JobResult::error(
@@ -1078,7 +1098,7 @@ impl AvFormatInput {
             let pb = unsafe {
                 ffi::avio_alloc_context(
                     io_buf,
-                    AVIO_BUF_SIZE as c_int,
+                    buf_size as c_int,
                     0,
                     opaque_ptr,
                     Some(slab_avio_read),
@@ -1106,7 +1126,7 @@ impl AvFormatInput {
 
             unsafe { ffi::avformat_open_input(&mut fmt, ptr::null(), ifmt, ptr::null_mut()) }
         } else if let Some(file) = input.file {
-            let io_buf = unsafe { ffi::av_malloc(AVIO_BUF_SIZE) as *mut u8 };
+            let io_buf = unsafe { ffi::av_malloc(buf_size) as *mut u8 };
             if io_buf.is_null() {
                 unsafe { ffi::avformat_free_context(fmt) };
                 return Err(JobResult::error(
@@ -1132,7 +1152,7 @@ impl AvFormatInput {
                 let pb = unsafe {
                     ffi::avio_alloc_context(
                         io_buf,
-                        AVIO_BUF_SIZE as c_int,
+                        buf_size as c_int,
                         0,
                         opaque_ptr,
                         Some(file_seekable_avio_read),
@@ -1151,7 +1171,7 @@ impl AvFormatInput {
                 let pb = unsafe {
                     ffi::avio_alloc_context(
                         io_buf,
-                        AVIO_BUF_SIZE as c_int,
+                        buf_size as c_int,
                         0,
                         opaque_ptr,
                         Some(pipe_avio_read),
@@ -1284,6 +1304,33 @@ impl AvFormatInput {
 
     pub fn is_seekable(&self) -> bool {
         self.seekable
+    }
+
+    /// Advises the OS page cache whether upcoming reads on an attached seekable
+    /// file fd will be random-access seeks (`true` -> `POSIX_FADV_RANDOM`) or
+    /// sequential streaming (`false` -> `POSIX_FADV_SEQUENTIAL`).
+    pub fn hint_access_pattern(&self, random: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            const POSIX_FADV_RANDOM: c_int = 1;
+            const POSIX_FADV_SEQUENTIAL: c_int = 2;
+            extern "C" {
+                fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
+            }
+            if let Some(InputAvioOpaque::SeekableFile(ref op)) = self._read_opaque {
+                let advice = if random {
+                    POSIX_FADV_RANDOM
+                } else {
+                    POSIX_FADV_SEQUENTIAL
+                };
+                unsafe {
+                    let _ = posix_fadvise(op.file.as_raw_fd(), 0, 0, advice);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = random;
     }
 
     /// Clears transient EOF/cancel error flags on custom AVIO and flushes

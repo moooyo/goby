@@ -33,6 +33,7 @@ type AssetMeta struct {
 	AssetID       int64
 	ItemID        int64
 	LibraryID     int64
+	LibraryKind   string
 	StorageURI    string
 	RelPath       string
 	FileSize      int64
