@@ -33,6 +33,20 @@ var (
 	}
 
 	discFragmentDirs = []string{"bdmv", "video_ts", "audio_ts", "certificate"}
+
+	// Auxiliary media-server and NAS system directories whose contents must not
+	// be ingested as library media or sidecars (e.g. Emby/legacy-Goby video
+	// backdrops, trailers, Synology @eaDir indexes, and recycle bins).
+	ignoredSubtreeDirs = []string{
+		"backdrops",
+		"extrafanart",
+		"extrathumbs",
+		"theme-music",
+		"trailers",
+		"@eadir",
+		"#recycle",
+		"@recycle",
+	}
 )
 
 func equalFoldASCII(s, lowerTarget string) bool {
@@ -166,7 +180,7 @@ func isAudioExt(ext string) bool {
 	return ok
 }
 
-func isDiscFragmentClean(clean string) bool {
+func hasDirSegmentClean(clean string, candidates []string) bool {
 	lastSlash := strings.LastIndexByte(clean, '/')
 	if lastSlash <= 0 {
 		return false
@@ -181,7 +195,7 @@ func isDiscFragmentClean(clean string) bool {
 			seg = dir
 			dir = ""
 		}
-		if containsFoldASCII(seg, discFragmentDirs) {
+		if containsFoldASCII(seg, candidates) {
 			return true
 		}
 		if dir == "" {
@@ -191,10 +205,18 @@ func isDiscFragmentClean(clean string) bool {
 	return false
 }
 
+func isDiscFragmentClean(clean string) bool {
+	return hasDirSegmentClean(clean, discFragmentDirs)
+}
+
+func isIgnoredSubtreeClean(clean string) bool {
+	return hasDirSegmentClean(clean, ignoredSubtreeDirs)
+}
+
 // classifyCleanPath classifies an already-normalized relative path in a single
 // extension scan, avoiding redundant path.Ext and normalizeRelPath calls.
 func classifyCleanPath(clean string) scanFileClass {
-	if strings.HasPrefix(clean, storage.StagePreviewDir+"/") {
+	if strings.HasPrefix(clean, storage.StagePreviewDir+"/") || isIgnoredSubtreeClean(clean) {
 		return scanFileNone
 	}
 	ext := cleanExt(clean)
@@ -245,7 +267,7 @@ func IsDiscFragment(relPath string) bool {
 }
 
 // IsMediaFile reports whether relPath has a supported video or audio media extension
-// and is not a raw Blu-ray/DVD disc fragment.
+// and is not a raw Blu-ray/DVD disc fragment or auxiliary ignored subtree file.
 func IsMediaFile(relPath string) bool {
 	ext := cleanExt(relPath)
 	if _, ok := videoContainerForExt(ext); !ok {
@@ -253,7 +275,8 @@ func IsMediaFile(relPath string) bool {
 			return false
 		}
 	}
-	return !IsDiscFragment(relPath)
+	clean := normalizeRelPath(relPath)
+	return !isDiscFragmentClean(clean) && !isIgnoredSubtreeClean(clean)
 }
 
 // ContainerHint returns a normalized container name inferred from relPath's extension.

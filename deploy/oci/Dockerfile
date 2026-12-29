@@ -21,7 +21,7 @@ COPY web/player/package.json ./player/
 COPY web/admin/package.json ./admin/
 RUN --mount=type=cache,id=goby-npm-cache,target=/root/.npm \
     npm ci --no-audit --no-fund
-COPY web/vite.config.ts ./
+COPY web/tsconfig.json web/vite.config.ts ./
 COPY web/shared ./shared
 COPY web/player ./player
 COPY web/admin ./admin

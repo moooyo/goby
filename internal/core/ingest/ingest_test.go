@@ -2887,6 +2887,28 @@ func TestMatcherRobustness(t *testing.T) {
 		t.Error("regular .m2ts outside BDMV must remain a valid media file")
 	}
 
+	// 6b. Ignore auxiliary media-server and NAS system subtrees (backdrops, trailers, @eaDir, #recycle).
+	for _, ignoredPath := range []string{
+		"Movies/Dune (2024)/backdrops/goby/021997e47369fa9d1976aab21e608561a6a259c114a85ad221fda452c74855f4/gen-00e0db73.mp4",
+		"Shows/Andor (2022)/Season 1/backdrops/goby/abcdef/gen-1234.mp4",
+		"Movies/Dune (2024)/Trailers/trailer.mp4",
+		"Movies/Dune (2024)/@eaDir/Dune.mkv/poster.jpg",
+		"#recycle/Old Movie (2020)/Old Movie (2020).mkv",
+		"@Recycle/Old Movie (2020)/Old Movie (2020).mkv",
+		"Movies/Dune (2024)/extrafanart/fanart1.jpg",
+		"Shows/Andor (2022)/theme-music/theme.mp3",
+	} {
+		if IsMediaFile(ignoredPath) {
+			t.Errorf("expected %q not to be treated as a media file", ignoredPath)
+		}
+		if got := classifyCleanPath(normalizeRelPath(ignoredPath)); got != scanFileNone {
+			t.Errorf("expected classifyCleanPath(%q) = scanFileNone, got %v", ignoredPath, got)
+		}
+	}
+	if !IsMediaFile("Movies/Backdrops (2020)/Backdrops (2020).mkv") {
+		t.Error("movie folder merely containing 'Backdrops' with year must remain a valid media file")
+	}
+
 	// 7. Parent-directory tvshow.nfo matching.
 	if !matchesMetadataSidecar("Andor/Season 1/Andor - S01E01.mkv", "Andor/tvshow.nfo") {
 		t.Error("expected Andor/tvshow.nfo to match episode in Andor/Season 1/")
@@ -2937,6 +2959,9 @@ func TestScannerSingleFileErrorToleranceAndDiscFragmentSkip(t *testing.T) {
 	_ = mem.Put("Movies/DVD/VIDEO_TS/VTS_01_1.ts", []byte("raw-dvd"), t0, "")
 	_ = mem.Put(storage.StagePreviewDir+"/10/theme.mp4", goodMP4, t0, "")
 	_ = mem.Put(storage.StagePreviewDir+"/10/theme.mp3", []byte("theme-only audio"), t0, "")
+	_ = mem.Put("Movies/Healthy 1 (2024)/backdrops/goby/deadbeef/gen-1234.mp4", goodMP4, t0, "")
+	_ = mem.Put("Movies/Healthy 1 (2024)/@eaDir/Healthy 1 (2024).mp4/thumb.mp4", goodMP4, t0, "")
+	_ = mem.Put("#recycle/Deleted (2020)/Deleted (2020).mp4", goodMP4, t0, "")
 
 	backend := &failingOpenBackend{
 		Backend: mem,
