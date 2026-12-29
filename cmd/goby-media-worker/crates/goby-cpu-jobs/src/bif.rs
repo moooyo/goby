@@ -200,6 +200,111 @@ pub(crate) fn partition_ranges(total: usize, parts: usize) -> Vec<Range<usize>> 
     out
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+extern "C" {
+    fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
+}
+
+/// Advises the OS kernel that reads on `file` will be isolated random seeks
+/// (suppressing wasteful multi-megabyte sequential read-ahead on CIFS/NFS/HDD).
+pub(crate) fn hint_random_access_file(file: &File) {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        use std::os::unix::io::AsRawFd;
+        const POSIX_FADV_RANDOM: c_int = 1;
+        unsafe {
+            let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+        }
+    }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = file;
+    }
+}
+
+pub(crate) fn hint_random_access_input(in_source: Option<&JobInput>) {
+    if let Some(JobInput::File(file)) = in_source {
+        hint_random_access_file(file);
+    }
+}
+
+fn is_network_or_fuse_fstype(fstype: &str) -> bool {
+    matches!(
+        fstype,
+        "cifs"
+            | "smb3"
+            | "smbfs"
+            | "nfs"
+            | "nfs4"
+            | "fuse"
+            | "9p"
+            | "afs"
+            | "ceph"
+            | "glusterfs"
+            | "lustre"
+            | "davfs"
+            | "sshfs"
+    ) || fstype.starts_with("fuse.")
+}
+
+fn parse_mountinfo_fstype(mountinfo: &str, major: u32, minor: u32) -> Option<&str> {
+    let target = format!("{major}:{minor}");
+    for line in mountinfo.lines() {
+        let mut cols = line.split_whitespace();
+        let _mnt_id = cols.next()?;
+        let _parent_id = cols.next()?;
+        let dev = cols.next()?;
+        if dev != target {
+            continue;
+        }
+        if let Some((_, after_sep)) = line.split_once(" - ") {
+            if let Some(fstype) = after_sep.split_whitespace().next() {
+                return Some(fstype);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_dev_major_minor(dev: u64) -> (u32, u32) {
+    let major = (((dev >> 8) & 0x0000_0fff) | ((dev >> 32) & 0xffff_f000)) as u32;
+    let minor = ((dev & 0x0000_00ff) | ((dev >> 12) & 0xffff_ff00)) as u32;
+    (major, minor)
+}
+
+#[cfg(target_os = "linux")]
+fn is_parallel_seek_friendly_meta(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (major, minor) = linux_dev_major_minor(meta.dev());
+    if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") {
+        if let Some(fstype) = parse_mountinfo_fstype(&mountinfo, major, minor) {
+            if is_network_or_fuse_fstype(fstype) {
+                return false;
+            }
+        }
+    }
+    if major > 0 {
+        for path in [
+            format!("/sys/dev/block/{major}:{minor}/queue/rotational"),
+            format!("/sys/dev/block/{major}:{minor}/../queue/rotational"),
+        ] {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if raw.trim() == "1" {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_parallel_seek_friendly_meta(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
 fn reopen_file_readonly(file: &File) -> io::Result<File> {
     #[cfg(target_os = "linux")]
     {
@@ -207,6 +312,7 @@ fn reopen_file_readonly(file: &File) -> io::Result<File> {
         // Open an independent kernel open-file description on Linux when possible.
         let proc_path = format!("/proc/self/fd/{}", file.as_raw_fd());
         if let Ok(f) = File::open(&proc_path) {
+            hint_random_access_file(&f);
             return Ok(f);
         }
     }
@@ -254,8 +360,10 @@ pub(crate) fn clone_reopenable_input(
 ) -> Option<ReopenableInput> {
     match in_source {
         Some(JobInput::File(file)) => {
-            let is_regular = file.metadata().map(|m| m.is_file()).unwrap_or(false);
-            if !is_regular {
+            let Ok(meta) = file.metadata() else {
+                return None;
+            };
+            if !meta.is_file() || !is_parallel_seek_friendly_meta(&meta) {
                 return None;
             }
             reopen_file_readonly(file)
@@ -272,6 +380,11 @@ pub(crate) fn clone_reopenable_input(
         None => {
             if url.is_empty() || url.starts_with("http://") || url.starts_with("https://") {
                 return None;
+            }
+            if let Ok(meta) = std::fs::metadata(url) {
+                if !is_parallel_seek_friendly_meta(&meta) {
+                    return None;
+                }
             }
             Some(ReopenableInput::LocalPath {
                 url: url.to_string(),
@@ -1012,6 +1125,7 @@ pub fn run_build_bif(
         normalize_bif_params(spec.interval_ms, spec.width, spec.max_frames);
 
     let reopen = clone_reopenable_input(&spec.input_url, &spec.input_format, in_source.as_ref());
+    hint_random_access_input(in_source.as_ref());
 
     let mut dec = match KeyframeVideoDecoder::open(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
@@ -1153,6 +1267,27 @@ mod tests {
         assert_eq!(compute_thumbnail_height(1920, 800, rational(1, 1), 320), 134);
         assert_eq!(compute_thumbnail_height(720, 480, rational(32, 27), 320), 180);
         assert_eq!(compute_thumbnail_height(0, 0, rational(1, 1), 320), 2);
+    }
+
+    #[test]
+    fn mountinfo_parser_detects_network_and_fuse_filesystems() {
+        let sample = "\
+2064 2051 0:109 / /media/movie ro,relatime master:933 - cifs //10.0.2.1/Movie rw,vers=3.1.1
+2065 2051 0:63 / /media/cloud ro,relatime - fuse.rclone remote:/media rw
+2066 2051 253:0 /var/lib/docker/volumes/goby/_data /var/cache/goby rw - xfs /dev/mapper/cs-root rw
+";
+        assert_eq!(parse_mountinfo_fstype(sample, 0, 109), Some("cifs"));
+        assert_eq!(parse_mountinfo_fstype(sample, 0, 63), Some("fuse.rclone"));
+        assert_eq!(parse_mountinfo_fstype(sample, 253, 0), Some("xfs"));
+        assert_eq!(parse_mountinfo_fstype(sample, 8, 1), None);
+
+        assert!(is_network_or_fuse_fstype("cifs"));
+        assert!(is_network_or_fuse_fstype("smb3"));
+        assert!(is_network_or_fuse_fstype("nfs4"));
+        assert!(is_network_or_fuse_fstype("fuse.rclone"));
+        assert!(!is_network_or_fuse_fstype("xfs"));
+        assert!(!is_network_or_fuse_fstype("ext4"));
+        assert!(!is_network_or_fuse_fstype("tmpfs"));
     }
 
     #[test]

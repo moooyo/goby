@@ -10,8 +10,8 @@ use goby_libav::{
     AvCodecCtx, AvFormatInput, AvFrame, AvPacket, OpenInput,
 };
 
-const BUCKETS: usize = 1024;
-const MAX_DURATION_MS: i64 = 6 * 60 * 60 * 1000;
+pub(crate) const BUCKETS: usize = 1024;
+pub(crate) const MAX_DURATION_MS: i64 = 6 * 60 * 60 * 1000;
 const BASE_MAX_PACKETS: usize = 15_000_000;
 const HARD_MAX_PACKETS: usize = 60_000_000;
 const PACKETS_PER_AUDIO_TRACK_SEC: usize = 1_500;
@@ -51,10 +51,10 @@ struct BitmapTrack {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Bucket {
-    peak: f64,
-    square_sum: f64,
-    count: u64,
+pub(crate) struct Bucket {
+    pub(crate) peak: f64,
+    pub(crate) square_sum: f64,
+    pub(crate) count: u64,
 }
 
 impl Bucket {
@@ -69,7 +69,7 @@ impl Bucket {
         self.count += 1;
     }
 
-    fn levels(self) -> Option<[u16; 2]> {
+    pub(crate) fn levels(self) -> Option<[u16; 2]> {
         if self.count == 0 {
             return None;
         }
@@ -79,14 +79,149 @@ impl Bucket {
             quantize((self.square_sum / self.count as f64).sqrt()),
         ])
     }
+
+    pub(crate) fn merge_from(&mut self, other: Bucket) {
+        if other.count == 0 {
+            return;
+        }
+        self.peak = self.peak.max(other.peak);
+        self.square_sum += other.square_sum;
+        self.count += other.count;
+    }
 }
 
-struct Audio {
+pub(crate) struct Audio {
     decoder: AvCodecCtx,
     time_base: ffi::AVRational,
     buckets: Vec<Bucket>,
     next_pts_us: Option<i64>,
     invalid: bool,
+}
+
+impl Audio {
+    pub(crate) fn open_for_stream(stream: &ffi::AVStream) -> Option<Self> {
+        let decoder = open_decoder(stream)?;
+        Some(Self {
+            decoder,
+            time_base: stream.time_base,
+            buckets: vec![Bucket::default(); BUCKETS],
+            next_pts_us: None,
+            invalid: false,
+        })
+    }
+
+    pub(crate) fn flush_on_seek(&mut self) {
+        unsafe {
+            ffi::avcodec_flush_buffers(self.decoder.as_mut_ptr());
+        }
+        self.next_pts_us = None;
+    }
+
+    pub(crate) fn send_packet(
+        &mut self,
+        pkt: *const ffi::AVPacket,
+        frame: &mut AvFrame,
+        origin_us: i64,
+        duration_us: i64,
+    ) -> i64 {
+        let before = self.next_pts_us;
+        self.send(pkt, frame, origin_us, duration_us);
+        match (before, self.next_pts_us) {
+            (Some(b), Some(a)) if a > b => a - b,
+            (None, Some(_)) => 20_000, // one nominal decoded frame (~20ms)
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn is_invalid(&self) -> bool {
+        self.invalid
+    }
+
+    pub(crate) fn into_buckets(mut self, frame: &mut AvFrame, origin_us: i64, duration_us: i64) -> Option<Vec<Bucket>> {
+        self.send(ptr::null(), frame, origin_us, duration_us);
+        if self.invalid || !self.buckets.iter().any(|b| b.count > 0) {
+            return None;
+        }
+        Some(self.buckets)
+    }
+}
+
+pub(crate) fn merge_buckets(dst: &mut [Bucket], src: &[Bucket]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        d.merge_from(s);
+    }
+}
+
+/// Nearest-neighbor fills unmeasured stride gaps between seek-sampled waveform
+/// buckets up to `max_gap` buckets wide so sparse seek-stride sampling renders
+/// smoothly without artificial dashed unmeasured-gap segments.
+pub(crate) fn fill_sampled_buckets(
+    raw: &[Option<[u16; 2]>],
+    max_gap: usize,
+) -> Vec<Option<[u16; 2]>> {
+    let mut out = raw.to_vec();
+    if max_gap == 0 || out.is_empty() {
+        return out;
+    }
+    let measured: Vec<usize> = raw
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.map(|_| i))
+        .collect();
+    if measured.is_empty() {
+        return out;
+    }
+    let edge_span = (max_gap / 2).max(1);
+    let first = measured[0];
+    if first > 0 && first <= edge_span {
+        for slot in &mut out[0..first] {
+            *slot = raw[first];
+        }
+    }
+    for pair in measured.windows(2) {
+        let (left, right) = (pair[0], pair[1]);
+        let gap = right - left - 1;
+        if gap == 0 || gap > max_gap {
+            continue;
+        }
+        let mid = left + (right - left) / 2;
+        for i in (left + 1)..right {
+            out[i] = if i <= mid { raw[left] } else { raw[right] };
+        }
+    }
+    let last = *measured.last().unwrap();
+    let tail = out.len() - 1 - last;
+    if tail > 0 && tail <= edge_span {
+        for slot in &mut out[(last + 1)..] {
+            *slot = raw[last];
+        }
+    }
+    out
+}
+
+pub(crate) fn serialize_sampled_timeline(
+    duration_ms: i64,
+    stream_index: usize,
+    buckets: &[Bucket],
+    max_fill_span: usize,
+) -> Option<String> {
+    if !(1..=MAX_DURATION_MS).contains(&duration_ms) || buckets.len() != BUCKETS {
+        return None;
+    }
+    if !buckets.iter().any(|b| b.count > 0) {
+        return None;
+    }
+    let raw: Vec<Option<[u16; 2]>> = buckets.iter().copied().map(Bucket::levels).collect();
+    let filled = fill_sampled_buckets(&raw, max_fill_span);
+    let timeline = Timeline {
+        duration_ms,
+        audio: vec![Waveform {
+            stream_index,
+            buckets: filled,
+        }],
+        bitmap: Vec::new(),
+    };
+    serde_json::to_string(&timeline).ok()
 }
 
 fn is_supported_sample_format(format: i32) -> bool {

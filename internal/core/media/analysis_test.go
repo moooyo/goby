@@ -19,6 +19,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/hwspec"
 	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"github.com/moooyo/goby/internal/testutil/mediafmt"
 )
@@ -84,6 +85,19 @@ func TestMediaAnalysisMockHelper(t *testing.T) {
 				_ = mediafmt.EncodeBIF(outFD, 10_000, [][]byte{{0xFF, 0xD8, 0x01, 0xFF, 0xD9}})
 				_ = outFD.Close()
 			}
+			var timelineJSON string
+			if os.Getenv("GO_WANT_MEDIA_ANALYSIS_INLINE_TIMELINE") == "1" {
+				buckets := make([][]uint16, timelineBucketCount)
+				for i := range buckets {
+					buckets[i] = []uint16{12000, 8000}
+				}
+				tlRaw, _ := json.Marshal(timelineAnalysis{
+					DurationMS: 1_440_000,
+					Audio:      []audioWaveform{{StreamIndex: 1, Buckets: buckets}},
+					Bitmap:     []bitmapTimeline{},
+				})
+				timelineJSON = string(tlRaw)
+			}
 			res, _ := json.Marshal(RustAnalyzeVideoOutput{
 				BIFFrames:     1,
 				BIFIntervalMS: 10_000,
@@ -95,6 +109,7 @@ func TestMediaAnalysisMockHelper(t *testing.T) {
 				},
 				FramesScanned: 12,
 				DurationMS:    1_440_000,
+				TimelineJSON:  timelineJSON,
 			})
 			_ = conn.Send(helperwire.Message{Op: helperwire.OpDone, ID: msg.ID, Frames: 12, Result: res})
 		} else {
@@ -465,5 +480,108 @@ func TestMarkAssetProbeFailedInvalidatesCatalogDetailCache(t *testing.T) {
 	fresh, err := catSvc2.GetDetailStatic(ctx, access, 101)
 	if err != nil || fresh.Versions[0].Assets[0].ProbeSource != probe.SourceFailed {
 		t.Fatalf("detailCache still stale after 0-row MarkAssetProbeFailed: %+v err=%v", fresh, err)
+	}
+}
+
+type stubTimelineStore struct {
+	bifKey      string
+	timelineKey string
+}
+
+func (s *stubTimelineStore) UpsertMediaAttachments(context.Context, int64, []catalog.MediaAttachment) error {
+	return nil
+}
+
+func (s *stubTimelineStore) AssetAnalysisCurrent(context.Context, int64, int32) (bool, error) {
+	return true, nil
+}
+func (s *stubTimelineStore) StoreTimelineAnalysis(_ context.Context, _ int64, _ int32, key string) (bool, error) {
+	s.timelineKey = key
+	return true, nil
+}
+func (s *stubTimelineStore) StoreAnalysisBIF(_ context.Context, _ int64, _ int32, key string) (bool, error) {
+	s.bifKey = key
+	return true, nil
+}
+func (s *stubTimelineStore) ReplaceAnalysisChapters(context.Context, int64, int32, []probe.ChapterFacts) error {
+	return nil
+}
+func (s *stubTimelineStore) StoreAnalysisMarkers(context.Context, int64, int32, []DetectedMarker) error {
+	return nil
+}
+
+func TestRunMediaAnalysis_InlineTimelineSkipsSecondFullFilePass(t *testing.T) {
+	dir := t.TempDir()
+	wrapper := filepath.Join(dir, "mock-analysis-inline.sh")
+	script := fmt.Sprintf("#!/bin/sh\n%s=1 GO_WANT_MEDIA_ANALYSIS_INLINE_TIMELINE=1 exec %q -test.run=^TestMediaAnalysisMockHelper$\n",
+		envWantAnalysisMock, os.Args[0])
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	mediaDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(mediaDir, "movie.mkv"), []byte("FAKE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	be, err := storage.NewPOSIXBackend(mediaDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+
+	pool := gpupool.New(gpupool.Config{
+		HelperBin:      wrapper,
+		PoolSize:       1,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  2 * time.Second,
+		AcquireWait:    3 * time.Second,
+		CacheDir:       t.TempDir(),
+		Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	})
+	if err := pool.Start(context.Background()); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+
+	blobs := blob.NewMemoryStore()
+	tlStore := &stubTimelineStore{}
+	resolver := &stubAnalysisResolver{
+		meta: AssetMeta{
+			AssetID:       42,
+			LibraryID:     7,
+			RelPath:       "movie.mkv",
+			MediaRevision: 1,
+			FileSize:      4,
+			DurationMS:    1_440_000,
+			ProbeSource:   probe.SourceRust,
+			AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2}},
+		},
+		backend: be,
+	}
+
+	an := NewAnalyzer(AnalyzerConfig{
+		BGPool:          pool,
+		Blobs:           blobs,
+		AssetResolver:   resolver,
+		AttachmentStore: tlStore,
+	})
+
+	if err := an.RunMediaAnalysis(context.Background(), AnalysisPayload{
+		AssetID:       42,
+		LibraryID:     7,
+		RelPath:       "movie.mkv",
+		MediaRevision: 1,
+		IntervalMS:    10_000,
+	}, nil, nil); err != nil {
+		t.Fatalf("RunMediaAnalysis: %v", err)
+	}
+
+	if tlStore.bifKey == "" || tlStore.timelineKey == "" {
+		t.Fatalf("expected both bifKey and timelineKey persisted, got %+v", tlStore)
+	}
+	// The mock helper only implements analyze_video and rejects analyze_timeline:
+	// JobsServed == 1 proves the inline timeline bypassed the second full-file pass.
+	if got := pool.Stats().JobsServed; got != 1 {
+		t.Fatalf("expected single fused job (JobsServed=1), got %d", got)
 	}
 }

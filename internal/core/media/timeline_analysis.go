@@ -108,6 +108,19 @@ func bitmapStreamExists(asset AssetMeta, index int) bool {
 	return false
 }
 
+// storeInlineTimelineAnalysis validates and persists a timeline artifact produced
+// directly during the single-pass analyze_video job, avoiding a second full-file read.
+func (a *Analyzer) storeInlineTimelineAnalysis(ctx context.Context, store timelineAnalysisStore, asset AssetMeta, raw []byte) (bool, error) {
+	if len(raw) == 0 || len(raw) > maxTimelineBytes || !validTimelineAnalysis(raw, asset) {
+		return false, nil
+	}
+	key, _, err := a.blobs.Put(ctx, bytes.NewReader(raw))
+	if err != nil {
+		return false, err
+	}
+	return store.StoreTimelineAnalysis(ctx, asset.AssetID, asset.MediaRevision, key)
+}
+
 // runTimelineAnalysis is invoked only by explicit, revision-pinned background media
 // analysis. Viewing the timeline never opens the source file or schedules a job.
 func (a *Analyzer) runTimelineAnalysis(ctx context.Context, store timelineAnalysisStore, asset AssetMeta, backend storage.Backend) (bool, error) {

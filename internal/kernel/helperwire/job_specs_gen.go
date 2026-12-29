@@ -254,6 +254,7 @@ type AnalyzeVideoOutput struct {
 	Chapters      []probe.ChapterFacts `json:"chapters"`
 	FramesScanned int                  `json:"frames_scanned"`
 	DurationMS    int64                `json:"duration_ms"`
+	TimelineJSON  string               `json:"timeline_json,omitempty"`
 }
 
 // SubsetFontOutput is the metadata returned in OutgoingMessage::Done.result for subset_font.

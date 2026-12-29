@@ -383,7 +383,12 @@ func (a *Analyzer) RunMediaAnalysis(
 		if err != nil || !current {
 			return err
 		}
-		published, err := a.runTimelineAnalysis(ctx, store, asset, backend)
+		var published bool
+		if analysisOut.TimelineJSON != "" {
+			published, err = a.storeInlineTimelineAnalysis(ctx, store, asset, []byte(analysisOut.TimelineJSON))
+		} else {
+			published, err = a.runTimelineAnalysis(ctx, store, asset, backend)
+		}
 		if err != nil {
 			return fmt.Errorf("jobs: analyze timeline for asset %d: %w", asset.AssetID, err)
 		}

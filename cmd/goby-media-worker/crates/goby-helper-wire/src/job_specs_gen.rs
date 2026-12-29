@@ -666,6 +666,8 @@ pub struct AnalyzeVideoOutput {
     pub chapters: Vec<ProbeChapterFact>,
     pub frames_scanned: usize,
     pub duration_ms: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub timeline_json: String,
 }
 
 /// SubsetFontOutput is the metadata returned in OutgoingMessage::Done.result for subset_font.
