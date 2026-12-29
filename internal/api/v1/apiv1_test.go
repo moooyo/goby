@@ -129,6 +129,21 @@ func setupTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("put secret poster blob: %v", err)
 	}
+	themeVideoBytes := []byte("theme picture fixture")
+	themeVideoKey, _, err := blobStore.Put(context.Background(), bytes.NewReader(themeVideoBytes))
+	if err != nil {
+		t.Fatalf("put theme video blob: %v", err)
+	}
+	themeAudioBytes := []byte("theme song fixture")
+	themeAudioKey, _, err := blobStore.Put(context.Background(), bytes.NewReader(themeAudioBytes))
+	if err != nil {
+		t.Fatalf("put theme audio blob: %v", err)
+	}
+	trailerBytes := []byte("trailer picture fixture")
+	trailerKey, _, err := blobStore.Put(context.Background(), bytes.NewReader(trailerBytes))
+	if err != nil {
+		t.Fatalf("put trailer blob: %v", err)
+	}
 
 	movieSummary := catalog.ItemSummary{
 		ID:              101,
@@ -200,6 +215,11 @@ func setupTestEnv(t *testing.T) *testEnv {
 		Markers: []catalog.MediaMarker{
 			{AssetID: 501, Kind: "intro", StartMS: 10_000, EndMS: 45_000, Title: "Opening"},
 			{AssetID: 501, Kind: "credits", StartMS: 6_700_000, EndMS: 7_000_000, Title: "Credits"},
+		},
+		StagePreviews: []catalog.StagePreviewRecord{
+			{Slug: "theme-video", BlobKey: themeVideoKey, Size: int64(len(themeVideoBytes))},
+			{Slug: "theme-audio", BlobKey: themeAudioKey, Size: int64(len(themeAudioBytes))},
+			{Slug: "trailer", BlobKey: trailerKey, Size: int64(len(trailerBytes))},
 		},
 	}
 

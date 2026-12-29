@@ -403,9 +403,10 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, _ *http.Request, _ identi
 	}
 
 	snap := obs.NodeMetricsSnapshot{
-		ActiveStreams:       activeCount,
-		ActiveStreamsByTier: tierCounts,
-		POSIXRootOpens:      storage.POSIXRootOpens(),
+		ActiveStreams:        activeCount,
+		ActiveStreamsByTier:  tierCounts,
+		POSIXRootOpens:       storage.POSIXRootOpens(),
+		ColdOriginViolations: storage.ColdOriginViolations(),
 	}
 	if h.segmentStats != nil {
 		cs := h.segmentStats.Stats()

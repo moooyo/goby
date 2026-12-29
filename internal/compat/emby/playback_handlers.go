@@ -120,7 +120,11 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusServiceUnavailable, "cannot reserve playback")
 		return
 	}
-	planned, err := a.playbackFacade.PlanAllSources(r.Context(), playback.AllSourcesRequest{
+	planCtx := r.Context()
+	if isProbeOnly {
+		planCtx = mediaplane.WithColdOriginDenied(planCtx)
+	}
+	planned, err := a.playbackFacade.PlanAllSources(planCtx, playback.AllSourcesRequest{
 		PlaybackID:           playbackID,
 		SkipConcurrencyCheck: isProbeOnly || a.playstate != nil,
 		ProbeOnly:            isProbeOnly,

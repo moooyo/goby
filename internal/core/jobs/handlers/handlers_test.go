@@ -808,23 +808,26 @@ func (r *staticMarkerCatalogRepo) GetItemDetail(_ context.Context, itemID int64)
 	}, nil
 }
 
-func TestDeriveUnextractedEmbeddedSubIndicesFiltersEligibleTextTracks(t *testing.T) {
-	got := deriveUnextractedEmbeddedSubIndices(media.AssetMeta{
+func TestHasEmbeddedASSTrack(t *testing.T) {
+	if !hasEmbeddedASSTrack(media.AssetMeta{
 		Subtitles: []media.SubtitleMeta{
-			{Index: 2, Codec: "subrip", IsExternal: false, BlobKey: ""},
-			{Index: 3, Codec: "ass", IsExternal: false, BlobKey: "already-extracted"},
-			{Index: 4, Codec: "srt", IsExternal: true, BlobKey: ""},
-			{Index: 5, Codec: "hdmv_pgs_subtitle", IsExternal: false, BlobKey: ""},
-			{Index: 6, Codec: "dvdsub", IsExternal: false, BlobKey: ""},
-			{Index: 7, Codec: "mov_text", IsExternal: false, BlobKey: ""},
+			{Index: 2, Codec: "subrip", IsExternal: false},
+			{Index: 3, Codec: "ass", IsExternal: false},
 		},
-	})
-	if !slices.Equal(got, []int{2, 7}) {
-		t.Fatalf("deriveUnextractedEmbeddedSubIndices = %v, want [2 7]", got)
+	}, nil) {
+		t.Fatal("expected embedded ASS subtitle to be detected")
+	}
+	if hasEmbeddedASSTrack(media.AssetMeta{
+		Subtitles: []media.SubtitleMeta{
+			{Index: 2, Codec: "subrip", IsExternal: false},
+			{Index: 4, Codec: "ass", IsExternal: true},
+		},
+	}, nil) {
+		t.Fatal("did not expect external ASS or embedded SRT to trigger MKV attachment extraction")
 	}
 }
 
-func TestRunAssetLocalIngestReturnsTransientSubtitleErrAfterProbeAndDerivesOnRetry(t *testing.T) {
+func TestRunAssetLocalIngestSkipsFullSubDemuxAndExtractsMKVHeaderFonts(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "film.mkv"), []byte("mkv-bytes"), 0o600); err != nil {
@@ -836,7 +839,8 @@ func TestRunAssetLocalIngestReturnsTransientSubtitleErrAfterProbeAndDerivesOnRet
 	}
 	defer func() { _ = backend.Close() }()
 
-	// Closed gpupool deterministically produces transient ErrHelperUnavailable.
+	// Closed gpupool deterministically produces transient ErrHelperUnavailable
+	// whenever any Rust job (full subtitle demux or header-only font extract) runs.
 	closedPool := gpupool.New(gpupool.Config{HelperBin: "/nonexistent/goby-cpu-worker", PoolSize: 1})
 	_ = closedPool.Close(ctx)
 	subPipe := media.NewSubtitlePipeline(media.SubtitlePipelineConfig{
@@ -845,25 +849,25 @@ func TestRunAssetLocalIngestReturnsTransientSubtitleErrAfterProbeAndDerivesOnRet
 	})
 	subStore := &stubRecordingSubAndMarkerStore{}
 
-	// 1. Attempt 1: inline probe succeeds (alreadyProbed=true) and discovers embedded
-	//    text subtitle index 2; transient ExtractEmbeddedSubtitles error MUST propagate
-	//    so AssetLocalIngestSweeper backs off and retries instead of marking done.
-	resolver1 := &countingAssetResolver{
+	// 1. Embedded SRT track in MKV must NOT trigger full-file ExtractEmbeddedSubtitles
+	//    during automatic Phase 2 local ingest (even with closed helper pool, succeeds cleanly).
+	srtResolver := &countingAssetResolver{
 		backend: backend,
 		meta: media.AssetMeta{
-			AssetID:       91,
+			AssetID:       90,
 			LibraryID:     3,
-			ItemID:        501,
+			ItemID:        500,
 			RelPath:       "film.mkv",
+			Container:     "mkv",
 			MediaRevision: 1,
 			ProbeSource:   probe.SourcePending,
 		},
 	}
-	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
+	srtAnalyzer := media.NewAnalyzer(media.AnalyzerConfig{
 		Prober: &stubLocalIngestProber{
 			facts: probe.AssetFacts{
 				Container:   "mkv",
-				DurationMS:  60_000,
+				DurationMS:  600_000,
 				ProbeSource: probe.SourceRust,
 				Streams: []probe.StreamFacts{
 					{Index: 0, Kind: probe.KindVideo, Codec: "h264"},
@@ -871,12 +875,57 @@ func TestRunAssetLocalIngestReturnsTransientSubtitleErrAfterProbeAndDerivesOnRet
 				},
 			},
 		},
+		ProbeRepo:     &stubLocalIngestProbeRepo{itemIDs: []int64{500}},
+		AssetResolver: srtResolver,
+	})
+	if err := RunAssetLocalIngest(ctx, Deps{
+		AssetResolver:         srtResolver,
+		Analyzer:              srtAnalyzer,
+		Subtitles:             subPipe,
+		ExternalSubtitleStore: subStore,
+	}, ingest.AssetLocalIngestPayload{
+		LibraryID:     3,
+		AssetID:       90,
+		ItemID:        500,
+		RelPath:       "film.mkv",
+		MediaRevision: 1,
+		NeedsProbe:    true,
+	}); err != nil {
+		t.Fatalf("embedded SRT automatic local ingest err = %v, want nil (no full-file demux)", err)
+	}
+
+	// 2. MKV with embedded ASS track triggers header-only ExtractEmbeddedAttachments;
+	//    transient helper error propagates so AssetLocalIngestSweeper backs off and retries.
+	assResolver := &countingAssetResolver{
+		backend: backend,
+		meta: media.AssetMeta{
+			AssetID:       91,
+			LibraryID:     3,
+			ItemID:        501,
+			RelPath:       "film.mkv",
+			Container:     "mkv",
+			MediaRevision: 1,
+			ProbeSource:   probe.SourcePending,
+		},
+	}
+	assAnalyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Prober: &stubLocalIngestProber{
+			facts: probe.AssetFacts{
+				Container:   "mkv",
+				DurationMS:  60_000,
+				ProbeSource: probe.SourceRust,
+				Streams: []probe.StreamFacts{
+					{Index: 0, Kind: probe.KindVideo, Codec: "h264"},
+					{Index: 2, Kind: probe.KindSubtitle, Codec: "ass"},
+				},
+			},
+		},
 		ProbeRepo:     &stubLocalIngestProbeRepo{itemIDs: []int64{501}},
-		AssetResolver: resolver1,
+		AssetResolver: assResolver,
 	})
 	err = RunAssetLocalIngest(ctx, Deps{
-		AssetResolver:         resolver1,
-		Analyzer:              analyzer,
+		AssetResolver:         assResolver,
+		Analyzer:              assAnalyzer,
 		Subtitles:             subPipe,
 		ExternalSubtitleStore: subStore,
 	}, ingest.AssetLocalIngestPayload{
@@ -888,47 +937,31 @@ func TestRunAssetLocalIngestReturnsTransientSubtitleErrAfterProbeAndDerivesOnRet
 		NeedsProbe:    true,
 	})
 	if !errors.Is(err, gpupool.ErrHelperUnavailable) {
-		t.Fatalf("attempt 1 (alreadyProbed=true) err = %v, want ErrHelperUnavailable", err)
+		t.Fatalf("MKV ASS header font extraction err = %v, want ErrHelperUnavailable", err)
 	}
 
-	// 2. Attempt 2 (retry): asset is now already probed (ProbeSource=rust, NeedsProbe=false,
-	//    EmbeddedStreamIndices empty). RunAssetLocalIngest must derive unextracted embedded
-	//    text subtitle index 2 from asset.Subtitles and attempt extraction.
-	resolver2 := &countingAssetResolver{
+	// 3. Once font attachments are already persisted, retry skips attachment extraction cleanly.
+	assResolver2 := &countingAssetResolver{
 		backend: backend,
 		meta: media.AssetMeta{
 			AssetID:       91,
 			LibraryID:     3,
 			ItemID:        501,
 			RelPath:       "film.mkv",
+			Container:     "mkv",
 			DurationMS:    60_000,
 			MediaRevision: 1,
 			ProbeSource:   probe.SourceRust,
 			Subtitles: []media.SubtitleMeta{
-				{Index: 2, Codec: "subrip", IsExternal: false, BlobKey: ""},
+				{Index: 2, Codec: "ass", IsExternal: false},
+			},
+			Attachments: []media.AttachmentMeta{
+				{Filename: "Font.ttf", MimeType: "font/ttf", BlobKey: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 			},
 		},
 	}
-	err = RunAssetLocalIngest(ctx, Deps{
-		AssetResolver:         resolver2,
-		Subtitles:             subPipe,
-		ExternalSubtitleStore: subStore,
-	}, ingest.AssetLocalIngestPayload{
-		LibraryID:     3,
-		AssetID:       91,
-		ItemID:        501,
-		RelPath:       "film.mkv",
-		MediaRevision: 1,
-		NeedsProbe:    false,
-	})
-	if !errors.Is(err, gpupool.ErrHelperUnavailable) {
-		t.Fatalf("attempt 2 (derived embedded indices) err = %v, want ErrHelperUnavailable", err)
-	}
-
-	// 3. Once all embedded text tracks have BlobKey populated, retry skips extraction cleanly.
-	resolver2.meta.Subtitles[0].BlobKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	if err := RunAssetLocalIngest(ctx, Deps{
-		AssetResolver:         resolver2,
+		AssetResolver:         assResolver2,
 		Subtitles:             subPipe,
 		ExternalSubtitleStore: subStore,
 	}, ingest.AssetLocalIngestPayload{
@@ -939,7 +972,116 @@ func TestRunAssetLocalIngestReturnsTransientSubtitleErrAfterProbeAndDerivesOnRet
 		MediaRevision: 1,
 		NeedsProbe:    false,
 	}); err != nil {
-		t.Fatalf("already-extracted retry err = %v, want nil", err)
+		t.Fatalf("already-attached ASS retry err = %v, want nil", err)
+	}
+
+	// 4. Deterministic confinement error (storage.ErrOutsideRoot) is wrapped as jobs.ErrPermanent.
+	err = RunAssetLocalIngest(ctx, Deps{
+		TargetResolver: func(context.Context, int64) (ingest.LibraryTarget, error) {
+			return ingest.LibraryTarget{}, storage.ErrOutsideRoot
+		},
+	}, ingest.AssetLocalIngestPayload{
+		LibraryID:     3,
+		AssetID:       92,
+		RelPath:       "../escape.mkv",
+		MediaRevision: 1,
+	})
+	if !errors.Is(err, jobs.ErrPermanent) {
+		t.Fatalf("ErrOutsideRoot err = %v, want jobs.ErrPermanent", err)
+	}
+}
+
+type stubStagePreviewStore struct {
+	mu      sync.Mutex
+	byItem  map[int64][]ingest.StagePreviewRecord
+	updates int
+}
+
+func (s *stubStagePreviewStore) ListLibraryStagePreviews(_ context.Context, _ int64) (map[int64][]ingest.StagePreviewRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[int64][]ingest.StagePreviewRecord, len(s.byItem))
+	for k, v := range s.byItem {
+		out[k] = append([]ingest.StagePreviewRecord(nil), v...)
+	}
+	return out, nil
+}
+
+func (s *stubStagePreviewStore) UpdateItemStagePreviews(_ context.Context, _, itemID int64, previews []ingest.StagePreviewRecord) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.updates++
+	if s.byItem == nil {
+		s.byItem = make(map[int64][]ingest.StagePreviewRecord)
+	}
+	if len(previews) == 0 {
+		delete(s.byItem, itemID)
+		return true, nil
+	}
+	s.byItem[itemID] = append([]ingest.StagePreviewRecord(nil), previews...)
+	return true, nil
+}
+
+func TestReconcileStagePreviewsIndexesCachesSkipsAndPrunes(t *testing.T) {
+	ctx := context.Background()
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		storage.StagePreviewDir + "/101/theme.mp4":  []byte("theme-video-bytes"),
+		storage.StagePreviewDir + "/101/theme.mp3":  []byte("theme-audio-bytes"),
+		storage.StagePreviewDir + "/101/ignore.txt": []byte("ignored"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer mem.Close()
+
+	blobs := blob.NewMemoryStore()
+	spStore := &stubStagePreviewStore{}
+	deps := Deps{Blobs: blobs, StagePreviews: spStore}
+	target := ingest.LibraryTarget{LibraryID: 1, Kind: "movie", Backend: mem}
+
+	st1, err := mem.Stat(ctx, storage.StagePreviewDir+"/101/theme.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st2, err := mem.Stat(ctx, storage.StagePreviewDir+"/101/theme.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := ingest.ScanStats{
+		LibraryID:           1,
+		CompleteEnumeration: true,
+		StagePreviews: []ingest.DiscoveredStagePreview{
+			{ItemID: 101, Slug: "theme-video", RelPath: st1.RelPath, Size: st1.Size, MtimeNS: st1.MtimeNS, MaxBytes: 32 << 20},
+			{ItemID: 101, Slug: "theme-audio", RelPath: st2.RelPath, Size: st2.Size, MtimeNS: st2.MtimeNS, MaxBytes: 12 << 20},
+		},
+	}
+
+	if err := reconcileStagePreviews(ctx, deps, target, stats); err != nil {
+		t.Fatalf("reconcileStagePreviews #1: %v", err)
+	}
+	if spStore.updates != 1 || len(spStore.byItem[101]) != 2 {
+		t.Fatalf("after scan #1: updates=%d recs=%+v", spStore.updates, spStore.byItem[101])
+	}
+	for _, rec := range spStore.byItem[101] {
+		if _, err := blobs.Stat(ctx, rec.BlobKey); err != nil {
+			t.Fatalf("expected cached blob %s for %s: %v", rec.BlobKey, rec.Slug, err)
+		}
+	}
+
+	// Unchanged rescan must not re-update PG or touch storage (verify under WithColdOriginDenied!).
+	if err := reconcileStagePreviews(storage.WithColdOriginDenied(ctx), deps, target, stats); err != nil {
+		t.Fatalf("unchanged reconcileStagePreviews under denied origin: %v", err)
+	}
+	if spStore.updates != 1 {
+		t.Fatalf("unchanged rescan unexpectedly updated PG (updates=%d)", spStore.updates)
+	}
+
+	// Complete walk with preview removed prunes catalog_items.stage_previews.
+	if err := reconcileStagePreviews(ctx, deps, target, ingest.ScanStats{LibraryID: 1, CompleteEnumeration: true}); err != nil {
+		t.Fatalf("prune reconcileStagePreviews: %v", err)
+	}
+	if len(spStore.byItem) != 0 {
+		t.Fatalf("expected pruned stage_previews, got %+v", spStore.byItem)
 	}
 }
 

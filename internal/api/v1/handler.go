@@ -33,6 +33,7 @@ type Config struct {
 	Diagnostics               *playback.DecisionLog
 	ReleaseSession            func(sessionID int64)
 	ReleaseSessionIntent      func(playbackID, intentRevision int64)
+	OnEmbeddedSubtitlesNeeded func(libraryID, itemID, assetID int64, relPath string, mediaRevision int32, streamIndices []int)
 	ServerVideoCodecs         []string
 	ServerVideoCodecsProvider func() []string
 	GridDurationMS            int64
@@ -57,6 +58,7 @@ type Handler struct {
 	diagnostics               *playback.DecisionLog
 	releaseSession            func(sessionID int64)
 	releaseSessionIntent      func(playbackID, intentRevision int64)
+	onEmbeddedSubtitlesNeeded func(libraryID, itemID, assetID int64, relPath string, mediaRevision int32, streamIndices []int)
 	playbackFacade            *playback.SessionFacade
 	serverVideoCodecs         []string
 	serverVideoCodecsProvider func() []string
@@ -130,6 +132,7 @@ func NewHandler(cfg Config) *Handler {
 		diagnostics:               cfg.Diagnostics,
 		releaseSession:            cfg.ReleaseSession,
 		releaseSessionIntent:      cfg.ReleaseSessionIntent,
+		onEmbeddedSubtitlesNeeded: cfg.OnEmbeddedSubtitlesNeeded,
 		playbackFacade:            facade,
 		serverVideoCodecs:         append([]string(nil), cfg.ServerVideoCodecs...),
 		serverVideoCodecsProvider: cfg.ServerVideoCodecsProvider,

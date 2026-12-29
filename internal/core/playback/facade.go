@@ -527,7 +527,9 @@ func (f *SessionFacade) PlanAllSources(ctx context.Context, req AllSourcesReques
 	if err != nil {
 		return nil, err
 	}
-	detail = f.probePendingForPlayback(ctx, req.Access, req.ItemID, detail, f.catalog.PlaybackSources, 0, req.RequestedAssetID)
+	if !req.ProbeOnly {
+		detail = f.probePendingForPlayback(ctx, req.Access, req.ItemID, detail, f.catalog.PlaybackSources, 0, req.RequestedAssetID)
+	}
 
 	allowTranscode := clampAllowTranscode(req.Principal.User.AllowTranscode, req.AllowTranscode)
 

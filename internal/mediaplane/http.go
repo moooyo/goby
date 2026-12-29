@@ -413,6 +413,18 @@ func (s *Service) handleSubtitleVTT(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Service) handleSubtitleASS(w http.ResponseWriter, r *http.Request) {
+	ctx, _, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	track := r.PathValue("track")
+	if err := s.ServeSubtitleASS(ctx, w, r, assetID, track); err != nil {
+		writeError(w, err)
+	}
+}
+
 func (s *Service) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 	ctx, _, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {

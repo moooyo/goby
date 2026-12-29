@@ -429,6 +429,9 @@ func (b *POSIXBackend) Close() error {
 
 // Stat returns file or directory metadata for relPath within the root.
 func (b *POSIXBackend) Stat(ctx context.Context, relPath string) (FileEntry, error) {
+	if err := CheckOriginContext(ctx); err != nil {
+		return FileEntry{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return FileEntry{}, err
 	}
@@ -453,6 +456,9 @@ func (b *POSIXBackend) Stat(ctx context.Context, relPath string) (FileEntry, err
 func (b *POSIXBackend) ReadDir(ctx context.Context, relDir string) ([]FileEntry, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -517,6 +523,9 @@ func (b *POSIXBackend) ReadDir(ctx context.Context, relDir string) ([]FileEntry,
 // OpenRange opens a read-only byte range of relPath starting at offset.
 // When length <= 0, the returned reader streams through EOF.
 func (b *POSIXBackend) OpenRange(ctx context.Context, relPath string, offset, length int64) (io.ReadCloser, error) {
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -568,6 +577,9 @@ func (b *POSIXBackend) OpenRange(ctx context.Context, relPath string, offset, le
 }
 
 func (b *POSIXBackend) openConfinedFile(ctx context.Context, relPath string) (*os.File, int64, error) {
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, 0, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -613,6 +625,9 @@ func (b *POSIXBackend) OpenSeekable(ctx context.Context, relPath string) (ReadSe
 // order of RelPath, skipping symlinks that escape the root, dangle, or form
 // directory cycles.
 func (b *POSIXBackend) Walk(ctx context.Context, prefix, cursor string, pageSize int) (page WalkPage, retErr error) {
+	if err := CheckOriginContext(ctx); err != nil {
+		return WalkPage{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return WalkPage{}, err
 	}
@@ -691,6 +706,9 @@ func (b *POSIXBackend) WalkStreamFiltered(
 	opts WalkOptions,
 	fn func(FileEntry) error,
 ) (retErr error) {
+	if err := CheckOriginContext(ctx); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -750,6 +768,9 @@ func (b *POSIXBackend) WalkDirs(
 	opts WalkOptions,
 	fn func(dir string, entries []FileEntry) error,
 ) (retErr error) {
+	if err := CheckOriginContext(ctx); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

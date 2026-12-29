@@ -42,15 +42,23 @@ func (h *Handler) handleStagePreviews(w http.ResponseWriter, r *http.Request, pr
 	if !ok {
 		return StagePreviewResponse{}, httpedge.BadRequest("invalid itemId")
 	}
-	item, err := h.catalog.GetItemStaticSummary(r.Context(), userAccessFromPrincipal(principal), itemID)
+	detail, err := h.catalog.GetDetailStatic(r.Context(), userAccessFromPrincipal(principal), itemID)
 	if err != nil {
 		return StagePreviewResponse{}, err
 	}
-	if item.Kind != catalog.KindMovie && item.Kind != catalog.KindSeries && item.Kind != catalog.KindEpisode {
+	if (detail.Kind != catalog.KindMovie && detail.Kind != catalog.KindSeries && detail.Kind != catalog.KindEpisode) || len(detail.StagePreviews) == 0 {
 		return StagePreviewResponse{Sources: []mediaplane.StagePreviewSource{}}, nil
 	}
-	sources, err := h.mediaPlane.SignedStagePreviews(r.Context(), item.ID, ticket.Claims{
-		UserID: principal.User.ID, SessionID: principal.SessionID, LibraryID: item.LibraryID,
+	refs := make([]mediaplane.StagePreviewBlobRef, 0, len(detail.StagePreviews))
+	for _, rec := range detail.StagePreviews {
+		refs = append(refs, mediaplane.StagePreviewBlobRef{
+			Slug:    rec.Slug,
+			BlobKey: rec.BlobKey,
+			Size:    rec.Size,
+		})
+	}
+	sources, err := h.mediaPlane.SignedStagePreviews(r.Context(), detail.ID, refs, ticket.Claims{
+		UserID: principal.User.ID, SessionID: principal.SessionID, LibraryID: detail.LibraryID,
 		PolicyVersion: principal.User.PolicyVersion, AuthGen: principal.User.AuthGen, MaxBitrateBPS: principal.User.MaxBitrateBPS,
 	}, h.ticketTTL)
 	if err != nil {

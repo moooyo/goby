@@ -499,6 +499,13 @@ func (h *Handler) handleCreatePlaybackSession(_ http.ResponseWriter, r *http.Req
 		Attachments:   fontAtts,
 	}
 
+	var unextractedEmbeddedSubIndices []int
+	isMKVAsset := strings.EqualFold(asset.Container, "mkv") ||
+		strings.EqualFold(asset.Container, "matroska") ||
+		strings.EqualFold(asset.Container, "webm") ||
+		strings.HasSuffix(strings.ToLower(asset.RelPath), ".mkv") ||
+		strings.HasSuffix(strings.ToLower(asset.RelPath), ".webm")
+
 	for _, st := range asset.Streams {
 		switch strings.ToLower(strings.TrimSpace(st.Kind)) {
 		case "audio":
@@ -537,6 +544,11 @@ func (h *Handler) handleCreatePlaybackSession(_ http.ResponseWriter, r *http.Req
 					IsExternal: st.IsExternal,
 					BlobKey:    st.BlobKey,
 				}
+				if subDTO.URL == "" {
+					if liveURL := h.mediaPlane.PlanLiveSubtitleURL(fontAssetMeta, subMeta, tok); liveURL != "" {
+						subDTO.URL = liveURL
+					}
+				}
 				if int(st.StreamIndex) == plan.SelectedSubIdx {
 					subDTO.FontURLs = h.mediaPlane.PlanSubtitleFontURLs(r.Context(), fontAssetMeta, subMeta, tok)
 				}
@@ -544,8 +556,22 @@ func (h *Handler) handleCreatePlaybackSession(_ http.ResponseWriter, r *http.Req
 					subDTO.ManifestURL = mURL
 				}
 			}
+			if !st.IsExternal && st.BlobKey == "" && st.StreamIndex >= 0 {
+				codecLower := strings.ToLower(strings.TrimSpace(st.Codec))
+				isPGS := codecLower == "pgs" || codecLower == "pgssub" || codecLower == "hdmv_pgs_subtitle" || codecLower == "sup"
+				if !(isMKVAsset && isPGS) {
+					unextractedEmbeddedSubIndices = append(unextractedEmbeddedSubIndices, int(st.StreamIndex))
+				}
+			}
 			subTracks = append(subTracks, subDTO)
 		}
+	}
+	if len(unextractedEmbeddedSubIndices) > 0 && h.onEmbeddedSubtitlesNeeded != nil && asset.ID > 0 {
+		libID := asset.LibraryID
+		if libID <= 0 {
+			libID = detail.LibraryID
+		}
+		h.onEmbeddedSubtitlesNeeded(libID, detail.ID, asset.ID, asset.RelPath, asset.MediaRevision, unextractedEmbeddedSubIndices)
 	}
 
 	markers := make([]MarkerDTO, 0, len(detail.Markers))

@@ -585,6 +585,7 @@ func (st *treeScanState) addDirEntries(ctx context.Context, rawDir string, entri
 		if rel == "" {
 			continue
 		}
+		st.recordStagePreviewIfMatched(rel, entry)
 		switch classifyCleanPath(rel) {
 		case scanFileMedia:
 			mediaCount++
@@ -688,6 +689,25 @@ func (st *treeScanState) addDirEntries(ctx context.Context, rawDir string, entri
 	return nil
 }
 
+func (st *treeScanState) recordStagePreviewIfMatched(rel string, entry storage.FileEntry) {
+	if !strings.HasPrefix(rel, storage.StagePreviewDir+"/") {
+		return
+	}
+	itemID, slug, maxBytes, ok := ParseStagePreviewPath(rel)
+	if !ok || entry.Size <= 0 || entry.Size > maxBytes {
+		return
+	}
+	st.stats.StagePreviews = append(st.stats.StagePreviews, DiscoveredStagePreview{
+		ItemID:   itemID,
+		Slug:     slug,
+		RelPath:  rel,
+		Size:     entry.Size,
+		MtimeNS:  entry.MtimeNS,
+		ETag:     entry.ETag,
+		MaxBytes: maxBytes,
+	})
+}
+
 func (st *treeScanState) completeStreamDir(dir string) {
 	if dir == "" {
 		return
@@ -755,6 +775,7 @@ func (st *treeScanState) addStreamEntry(ctx context.Context, entry storage.FileE
 
 	cls := classifyCleanPath(rel)
 	if cls == scanFileNone {
+		st.recordStagePreviewIfMatched(rel, entry)
 		return nil
 	}
 

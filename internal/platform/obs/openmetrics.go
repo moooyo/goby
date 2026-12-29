@@ -81,9 +81,10 @@ type NodeMetricsSnapshot struct {
 	Catalog            *CatalogMetricsSnapshot
 	PlaybackDiag       *PlaybackDiagMetricsSnapshot
 	HTTP               *MetricsSnapshot
-	PGPools            []PGPoolMetricsSnapshot
-	ExtendedOps        *ExtendedOpsMetricsSnapshot
-	POSIXRootOpens     int64
+	PGPools              []PGPoolMetricsSnapshot
+	ExtendedOps          *ExtendedOpsMetricsSnapshot
+	POSIXRootOpens       int64
+	ColdOriginViolations int64
 }
 
 // OpenMetricsWriter writes OpenMetrics 1.0.0 text exposition families into a strings.Builder.
@@ -225,6 +226,7 @@ func FormatNodeOpenMetrics(snap NodeMetricsSnapshot) string {
 
 	writeGoRuntimeMetrics(&w)
 	w.CounterInt("goby_storage_posix_root_opens_total", "Total lazy POSIX media root descriptor opens.", snap.POSIXRootOpens)
+	w.CounterInt("goby_storage_cold_origin_violations_total", "Total blocked cold-origin storage I/O attempts from hot-plane contexts.", snap.ColdOriginViolations)
 	return w.Finish()
 }
 

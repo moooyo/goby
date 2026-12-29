@@ -93,6 +93,12 @@ func WithTicketClaims(ctx context.Context, claims ticket.Claims) context.Context
 	return withRequestClaims(ctx, claims)
 }
 
+// WithColdOriginDenied marks ctx as hot-plane only so any accidental cold-origin
+// media storage access fails fast with storage.ErrColdOriginDenied.
+func WithColdOriginDenied(ctx context.Context) context.Context {
+	return storage.WithColdOriginDenied(ctx)
+}
+
 func withRequestClaims(ctx context.Context, claims ticket.Claims) context.Context {
 	return context.WithValue(ctx, requestClaimsContextKey{}, claims)
 }

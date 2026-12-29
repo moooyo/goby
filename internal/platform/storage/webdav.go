@@ -261,6 +261,9 @@ func (b *WebDAVBackend) Walk(ctx context.Context, prefix, cursor string, pageSiz
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return WalkPage{}, err
+	}
 	cleanPrefix, err := cleanWalkPrefix(prefix)
 	if err != nil {
 		return WalkPage{}, err
@@ -306,6 +309,9 @@ func (b *WebDAVBackend) WalkStream(ctx context.Context, prefix string, fn func(F
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return err
 	}
 	cleanPrefix, err := cleanWalkPrefix(prefix)
 	if err != nil {
@@ -398,6 +404,9 @@ func (b *WebDAVBackend) ReadDir(ctx context.Context, relDir string) ([]FileEntry
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -427,6 +436,9 @@ func (b *WebDAVBackend) ReadDir(ctx context.Context, relDir string) ([]FileEntry
 func (b *WebDAVBackend) Stat(ctx context.Context, relPath string) (FileEntry, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return FileEntry{}, err
 	}
 	clean, err := CleanRelPath(relPath)
 	if err != nil {
@@ -481,6 +493,9 @@ func (b *WebDAVBackend) Stat(ctx context.Context, relPath string) (FileEntry, er
 func (b *WebDAVBackend) OpenRange(ctx context.Context, relPath string, offset, length int64) (io.ReadCloser, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, err
 	}
 	if offset < 0 {
 		return nil, fmt.Errorf("%w: negative offset %d", ErrInvalidPath, offset)
@@ -563,6 +578,9 @@ func (b *WebDAVBackend) OpenRange(ctx context.Context, relPath string, offset, l
 func (b *WebDAVBackend) OpenReaderAt(ctx context.Context, relPath string) (ReaderAtCloser, int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, 0, err
 	}
 	st, err := b.Stat(ctx, relPath)
 	if err != nil {

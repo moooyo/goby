@@ -1250,6 +1250,70 @@ func TestPOSIXBackendLazyOpenIdleCloseAndSelfHeal(t *testing.T) {
 	}
 }
 
+func TestColdOriginContextGuard(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "film.mkv"), []byte("cold-origin-bytes"), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	pb, err := NewPOSIXBackend(root)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = pb.Close() })
+
+	deniedCtx := WithColdOriginDenied(context.Background())
+	if !IsColdOriginDenied(deniedCtx) {
+		t.Fatal("expected IsColdOriginDenied(deniedCtx) == true")
+	}
+	if IsColdOriginDenied(context.Background()) {
+		t.Fatal("expected IsColdOriginDenied(Background) == false")
+	}
+
+	before := ColdOriginViolations()
+	if _, err := pb.Stat(deniedCtx, "film.mkv"); !errors.Is(err, ErrColdOriginDenied) {
+		t.Fatalf("POSIX Stat err = %v, want ErrColdOriginDenied", err)
+	}
+	if _, err := pb.ReadDir(deniedCtx, ""); !errors.Is(err, ErrColdOriginDenied) {
+		t.Fatalf("POSIX ReadDir err = %v, want ErrColdOriginDenied", err)
+	}
+	if _, err := pb.OpenRange(deniedCtx, "film.mkv", 0, 4); !errors.Is(err, ErrColdOriginDenied) {
+		t.Fatalf("POSIX OpenRange err = %v, want ErrColdOriginDenied", err)
+	}
+	if _, _, err := pb.OpenReaderAt(deniedCtx, "film.mkv"); !errors.Is(err, ErrColdOriginDenied) {
+		t.Fatalf("POSIX OpenReaderAt err = %v, want ErrColdOriginDenied", err)
+	}
+	if _, _, err := pb.OpenSeekable(deniedCtx, "film.mkv"); !errors.Is(err, ErrColdOriginDenied) {
+		t.Fatalf("POSIX OpenSeekable err = %v, want ErrColdOriginDenied", err)
+	}
+	if _, err := pb.Walk(deniedCtx, "", "", 10); !errors.Is(err, ErrColdOriginDenied) {
+		t.Fatalf("POSIX Walk err = %v, want ErrColdOriginDenied", err)
+	}
+	if err := pb.WalkStreamFiltered(deniedCtx, "", WalkOptions{}, func(FileEntry) error { return nil }); !errors.Is(err, ErrColdOriginDenied) {
+		t.Fatalf("POSIX WalkStreamFiltered err = %v, want ErrColdOriginDenied", err)
+	}
+	if err := pb.WalkDirs(deniedCtx, "", WalkOptions{}, func(string, []FileEntry) error { return nil }); !errors.Is(err, ErrColdOriginDenied) {
+		t.Fatalf("POSIX WalkDirs err = %v, want ErrColdOriginDenied", err)
+	}
+	if pb.IsRootOpen() || pb.RootOpenCount() != 0 {
+		t.Fatalf("denied hot-plane calls must never lazily open os.Root: open=%v count=%d", pb.IsRootOpen(), pb.RootOpenCount())
+	}
+
+	mem, err := NewMemoryBackendFromMap(map[string][]byte{"film.mkv": []byte("mem-bytes")})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	t.Cleanup(func() { _ = mem.Close() })
+	if _, err := mem.Stat(deniedCtx, "film.mkv"); !errors.Is(err, ErrColdOriginDenied) {
+		t.Fatalf("Memory Stat err = %v, want ErrColdOriginDenied", err)
+	}
+	if _, err := mem.OpenRange(deniedCtx, "film.mkv", 0, 4); !errors.Is(err, ErrColdOriginDenied) {
+		t.Fatalf("Memory OpenRange err = %v, want ErrColdOriginDenied", err)
+	}
+	if got := ColdOriginViolations() - before; got < 10 {
+		t.Fatalf("ColdOriginViolations delta = %d, want >= 10", got)
+	}
+}
+
 func TestPOSIXBackendWalkDirsConcurrentFilteredAndSafe(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()

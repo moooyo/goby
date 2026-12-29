@@ -56,6 +56,7 @@ type Claims struct {
 	AssetID        int64  `json:"a"`
 	LibraryID      int64  `json:"li,omitempty"`
 	RelPath        string `json:"rp,omitempty"`
+	BlobKey        string `json:"bk,omitempty"`
 	FileSize       int64  `json:"fs,omitempty"`
 	ETag           string `json:"et,omitempty"`
 	Container      string `json:"ct,omitempty"`

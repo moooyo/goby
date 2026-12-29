@@ -333,11 +333,22 @@ var mediaRouteTable = []routeBinding{
 			OperationID: "serveSubtitleVTT",
 			Method:      http.MethodGet,
 			Path:        "/media/v1/assets/{assetId}/sub/{track}/sub.vtt",
-			Summary:     "UTF-8 WebVTT subtitle track served from BlobStore or live pure-Go MKV extraction",
+			Summary:     "UTF-8 WebVTT subtitle track served from BlobStore or live MKV extraction",
 			PathParams:  []RouteParam{paramAssetID, paramTrack},
 			Statuses:    []int{200},
 		},
 		handler: func(s *Service) http.HandlerFunc { return s.handleSubtitleVTT },
+	},
+	{
+		contract: RouteContract{
+			OperationID: "serveSubtitleASS",
+			Method:      http.MethodGet,
+			Path:        "/media/v1/assets/{assetId}/sub/{track}/sub.ass",
+			Summary:     "UTF-8 ASS/SSA subtitle track served from BlobStore or live MKV extraction",
+			PathParams:  []RouteParam{paramAssetID, paramTrack},
+			Statuses:    []int{200},
+		},
+		handler: func(s *Service) http.HandlerFunc { return s.handleSubtitleASS },
 	},
 	{
 		contract: RouteContract{

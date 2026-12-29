@@ -1133,3 +1133,60 @@ func TestV13PlanAllSourcesProbeOnlySkipsTicketsAndDiagnostics(t *testing.T) {
 		t.Fatalf("ProbeOnly recorded %d diagnostics entries, want 0", got)
 	}
 }
+
+func TestPlanAllSourcesProbeOnlySkipsOnDemandProbe(t *testing.T) {
+	ctx := context.Background()
+	pendingAsset := catalog.MediaAsset{
+		ID:            902,
+		VersionID:     1,
+		LibraryID:     1,
+		RelPath:       "pending.mp4",
+		Container:     "mp4",
+		DurationMS:    120_000,
+		MediaRevision: 1,
+		Status:        "active",
+		ProbeSource:   "pending",
+	}
+	repo := &stubCatalogRepo{
+		details: map[int64]*catalog.ItemDetail{
+			100: {
+				ItemSummary: catalog.ItemSummary{ID: 100, LibraryID: 1, Kind: catalog.KindMovie, Title: "Pending Movie"},
+				Versions:    []catalog.MediaVersion{{ID: 1, ItemID: 100, IsDefault: true, Assets: []catalog.MediaAsset{pendingAsset}}},
+			},
+		},
+	}
+	probeCalls := 0
+	fac := NewSessionFacade(FacadeConfig{
+		Catalog: catalog.NewService(repo),
+		Tickets: &countingTicketMinter{},
+		OnDemandProber: func(context.Context, *catalog.ItemDetail) bool {
+			probeCalls++
+			return true
+		},
+	})
+	baseReq := AllSourcesRequest{
+		Protocol:             "emby",
+		Principal:            identity.Principal{SessionID: 1, User: identity.User{ID: 7, AllowTranscode: true}},
+		Access:               catalog.UserAccess{UserID: 7, AllLibraries: true},
+		ItemID:               100,
+		Client:               ClientCapability{Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+		SkipConcurrencyCheck: true,
+		ProbeOnly:            true,
+	}
+
+	if _, err := fac.PlanAllSources(ctx, baseReq); err != nil {
+		t.Fatalf("PlanAllSources(ProbeOnly=true): %v", err)
+	}
+	if probeCalls != 0 {
+		t.Fatalf("ProbeOnly=true invoked OnDemandProber %d times, want 0", probeCalls)
+	}
+
+	// Real playback negotiation (ProbeOnly=false) still triggers on-demand probe for pending assets.
+	baseReq.ProbeOnly = false
+	if _, err := fac.PlanAllSources(ctx, baseReq); err != nil {
+		t.Fatalf("PlanAllSources(ProbeOnly=false): %v", err)
+	}
+	if probeCalls != 1 {
+		t.Fatalf("ProbeOnly=false invoked OnDemandProber %d times, want 1", probeCalls)
+	}
+}

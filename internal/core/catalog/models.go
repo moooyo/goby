@@ -230,6 +230,16 @@ type MediaMarker struct {
 	Source  string `json:"source,omitempty"`
 }
 
+// StagePreviewRecord describes one scan-indexed curated stage preview sidecar
+// cached in DerivedBlobs so Home/Detail preview lookups stay strictly hot-plane.
+type StagePreviewRecord struct {
+	Slug    string `json:"slug"`
+	BlobKey string `json:"blob_key"`
+	Size    int64  `json:"size"`
+	MtimeNS int64  `json:"mtime_ns,omitempty"`
+	ETag    string `json:"etag,omitempty"`
+}
+
 // ItemDetail extends ItemSummary with on-demand hydrated rich metadata, media streams,
 // entity credits, and timed markers.
 //
@@ -242,17 +252,18 @@ type MediaMarker struct {
 // Versions/Assets/Streams/Attachments/Segments/Entities/Markers in place.
 type ItemDetail struct {
 	ItemSummary
-	Overview    string             `json:"overview,omitempty"`
-	Tagline     string             `json:"tagline,omitempty"`
-	Genres      []string           `json:"genres,omitempty"`
-	Tags        []string           `json:"tags,omitempty"`
-	Studios     []string           `json:"studios,omitempty"`
-	ExternalIDs map[string]string  `json:"external_ids,omitempty"`
-	Ratings     map[string]float32 `json:"ratings,omitempty"`
-	ArtworkURLs map[string]string  `json:"artwork_urls,omitempty"`
-	Versions    []MediaVersion     `json:"versions,omitempty"`
-	Entities    []EntityCredit     `json:"entities,omitempty"`
-	Markers     []MediaMarker      `json:"markers,omitempty"`
+	Overview      string               `json:"overview,omitempty"`
+	Tagline       string               `json:"tagline,omitempty"`
+	Genres        []string             `json:"genres,omitempty"`
+	Tags          []string             `json:"tags,omitempty"`
+	Studios       []string             `json:"studios,omitempty"`
+	ExternalIDs   map[string]string    `json:"external_ids,omitempty"`
+	Ratings       map[string]float32   `json:"ratings,omitempty"`
+	ArtworkURLs   map[string]string    `json:"artwork_urls,omitempty"`
+	Versions      []MediaVersion       `json:"versions,omitempty"`
+	Entities      []EntityCredit       `json:"entities,omitempty"`
+	Markers       []MediaMarker        `json:"markers,omitempty"`
+	StagePreviews []StagePreviewRecord `json:"-"`
 }
 
 // LibraryView is the compact representation of a library for navigation views.

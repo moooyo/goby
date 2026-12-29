@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
 )
 
@@ -174,15 +175,26 @@ func (r *PGRepository) MarkLocalIngestRevision(ctx context.Context, assetID int6
 
 // RecordLocalIngestFailure increments media_assets.local_ingest_attempts and
 // schedules exponential retry backoff (stopping permanently at maxLocalIngestAttempts
-// until a rescan bumps media_revision).
+// until a rescan bumps media_revision). Passing retryAfter == jobs.NoRetry (< 0)
+// marks the revision permanently failed immediately without scheduling retries.
 func (r *PGRepository) RecordLocalIngestFailure(ctx context.Context, assetID int64, mediaRevision int32, retryAfter time.Duration) error {
 	if r == nil || r.pool == nil || assetID <= 0 || mediaRevision <= 0 {
 		return nil
 	}
-	delaySec := retryAfter.Seconds()
-	if delaySec < 0 {
-		delaySec = 0
+	if retryAfter < 0 {
+		_, err := r.pool.Exec(ctx, `
+			UPDATE media_assets
+			SET local_ingest_attempts      = $3::integer,
+			    local_ingest_next_retry_at = NULL,
+			    updated_at                 = now()
+			WHERE id = $1
+			  AND media_revision = $2::integer
+			  AND local_ingest_revision < media_revision`,
+			assetID, mediaRevision, maxLocalIngestAttempts,
+		)
+		return err
 	}
+	delaySec := retryAfter.Seconds()
 	_, err := r.pool.Exec(ctx, `
 		UPDATE media_assets
 		SET local_ingest_attempts = local_ingest_attempts + 1,
@@ -379,6 +391,9 @@ func (s *AssetLocalIngestSweeper) processOne(ctx context.Context, asset PendingL
 	if err := s.cfg.Process(ctx, asset); err != nil {
 		if ctx.Err() == nil {
 			delay := localIngestRetryDelay(asset.Attempts + 1)
+			if errors.Is(err, jobs.ErrPermanent) {
+				delay = jobs.NoRetry
+			}
 			if rErr := s.repo.RecordLocalIngestFailure(ctx, asset.AssetID, asset.MediaRevision, delay); rErr != nil && s.cfg.Logger != nil {
 				s.cfg.Logger.Warn("local ingest sweep record failure error",
 					"asset_id", asset.AssetID,

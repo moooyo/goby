@@ -313,6 +313,9 @@ func (b *S3Backend) Walk(ctx context.Context, prefix, cursor string, pageSize in
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return WalkPage{}, err
+	}
 	cleanPrefix, err := cleanWalkPrefix(prefix)
 	if err != nil {
 		return WalkPage{}, err
@@ -386,6 +389,9 @@ func (b *S3Backend) WalkStream(ctx context.Context, prefix string, fn func(FileE
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return err
+	}
 	cleanPrefix, err := cleanWalkPrefix(prefix)
 	if err != nil {
 		return err
@@ -431,6 +437,9 @@ func (b *S3Backend) WalkStream(ctx context.Context, prefix string, fn func(FileE
 func (b *S3Backend) ReadDir(ctx context.Context, relDir string) ([]FileEntry, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -517,6 +526,9 @@ func (b *S3Backend) Stat(ctx context.Context, relPath string) (FileEntry, error)
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return FileEntry{}, err
+	}
 	clean, err := CleanRelPath(relPath)
 	if err != nil {
 		return FileEntry{}, err
@@ -546,6 +558,9 @@ func (b *S3Backend) Stat(ctx context.Context, relPath string) (FileEntry, error)
 func (b *S3Backend) OpenRange(ctx context.Context, relPath string, offset, length int64) (io.ReadCloser, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, err
 	}
 	if offset < 0 {
 		return nil, fmt.Errorf("%w: negative offset %d", ErrInvalidPath, offset)
@@ -590,6 +605,9 @@ func (b *S3Backend) OpenRange(ctx context.Context, relPath string, offset, lengt
 func (b *S3Backend) OpenReaderAt(ctx context.Context, relPath string) (ReaderAtCloser, int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, 0, err
 	}
 	st, err := b.Stat(ctx, relPath)
 	if err != nil {

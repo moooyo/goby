@@ -801,6 +801,7 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 	}
 	pipelines := media.BuildPipelines(pCfg)
 
+	stagePreviewStore, _ := b.deps.IngestRepo.(ingest.StagePreviewStore)
 	handlerDeps := handlers.Deps{
 		NodeID:                b.cfg.NodeID,
 		Logger:                b.logger,
@@ -817,6 +818,7 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 		TargetResolver:        b.deps.LibraryTargetResolver,
 		ExternalSubtitleStore: b.deps.ExternalSubtitleStore,
 		AssetItemIDResolver:   pipelines.AssetItemIDResolver,
+		StagePreviews:         stagePreviewStore,
 		Analyzer:              pipelines.Analyzer,
 		Subtitles:             pipelines.Subtitles,
 	}
@@ -923,9 +925,29 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 		Curator:          mediaCurator,
 		Auditor:          adminAPIHandler.Audit,
 		Diagnostics:      b.diagnostics,
-		GridDurationMS:   b.cfg.TranscodeGridMS,
-		TrustedProxies:   b.cfg.TrustedProxies,
-		Now:              b.nowFn,
+		OnEmbeddedSubtitlesNeeded: func(libraryID, itemID, assetID int64, relPath string, mediaRevision int32, streamIndices []int) {
+			if b.jobsRunner == nil || len(streamIndices) == 0 {
+				return
+			}
+			enqCtx, enqCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _, _ = b.jobsRunner.Enqueue(enqCtx, jobs.EnqueueRequest{
+				Kind:        jobs.KindSubtitleExtract,
+				ResourceKey: fmt.Sprintf("lib:%d:asset:%s:rev:%d:embedded", libraryID, relPath, mediaRevision),
+				Priority:    140,
+				Payload: ingest.SubtitleExtractPayload{
+					LibraryID:             libraryID,
+					ItemID:                itemID,
+					AssetID:               assetID,
+					RelPath:               relPath,
+					MediaRevision:         mediaRevision,
+					EmbeddedStreamIndices: streamIndices,
+				},
+			})
+			enqCancel()
+		},
+		GridDurationMS: b.cfg.TranscodeGridMS,
+		TrustedProxies: b.cfg.TrustedProxies,
+		Now:            b.nowFn,
 	})
 	b.apiSink.Store(b.apiV1)
 

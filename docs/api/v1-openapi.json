@@ -3202,7 +3202,53 @@
     "/media/v1/assets/{assetId}/sub/{track}/sub.vtt": {
       "get": {
         "operationId": "serveSubtitleVTT",
-        "summary": "UTF-8 WebVTT subtitle track served from BlobStore or live pure-Go MKV extraction",
+        "summary": "UTF-8 WebVTT subtitle track served from BlobStore or live MKV extraction",
+        "tags": [
+          "MediaPlane"
+        ],
+        "security": [
+          {
+            "mediaTicket": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "assetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "track",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/media/v1/assets/{assetId}/sub/{track}/sub.ass": {
+      "get": {
+        "operationId": "serveSubtitleASS",
+        "summary": "UTF-8 ASS/SSA subtitle track served from BlobStore or live MKV extraction",
         "tags": [
           "MediaPlane"
         ],

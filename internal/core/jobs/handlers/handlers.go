@@ -1,11 +1,15 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,8 +46,22 @@ type Deps struct {
 	TargetResolver        media.LibraryTargetResolver
 	ExternalSubtitleStore media.ExternalSubtitleStore
 	AssetItemIDResolver   media.AssetItemIDResolver
+	StagePreviews         ingest.StagePreviewStore
 	Analyzer              *media.Analyzer
 	Subtitles             *media.SubtitlePipeline
+}
+
+// classifyStorageErr marks deterministic path confinement and invalid-path
+// errors permanent so neither jobs.Runner nor AssetLocalIngestSweeper wakes
+// sleeping media storage with doomed retries.
+func classifyStorageErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, storage.ErrOutsideRoot) || errors.Is(err, storage.ErrInvalidPath) {
+		return jobs.PermanentError(err)
+	}
+	return err
 }
 
 // InvalidateAssetAndItems performs targeted DetailCache + AssetResolver
@@ -141,7 +159,10 @@ func RegisterAll(deps Deps) {
 			}
 			stats, err = deps.Scanner.ScanLibrary(ctx, target)
 			if err != nil {
-				return err
+				return classifyStorageErr(err)
+			}
+			if spErr := reconcileStagePreviews(ctx, deps, target, stats); spErr != nil && deps.Logger != nil {
+				deps.Logger.Warn("stage preview reconciliation skipped", "library_id", payload.LibraryID, "err", spErr)
 			}
 		}
 		applyLibraryScanCatalogRefresh(ctx, deps, payload.LibraryID, payload.Force, stats)
@@ -171,11 +192,11 @@ func RegisterAll(deps Deps) {
 		}
 		target, err := deps.TargetResolver(ctx, payload.LibraryID)
 		if err != nil {
-			return err
+			return classifyStorageErr(err)
 		}
 		if _, err := deps.Metadata.ImportSidecarWithHints(ctx, payload.ItemID, target.Backend, payload.RelPath, hints); err != nil {
 			if !errors.Is(err, metadata.ErrNotFound) {
-				return err
+				return classifyStorageErr(err)
 			}
 			if payload.SidecarOnly {
 				return nil
@@ -203,7 +224,7 @@ func RegisterAll(deps Deps) {
 		var payload ingest.SubtitleExtractPayload
 		if len(job.Payload) > 0 {
 			if err := json.Unmarshal(job.Payload, &payload); err != nil {
-				return fmt.Errorf("jobs: decode subtitle_extract payload: %w", err)
+				return jobs.PermanentError(fmt.Errorf("jobs: decode subtitle_extract payload: %w", err))
 			}
 		}
 		if payload.AssetID <= 0 || deps.TargetResolver == nil || deps.Blobs == nil || deps.Subtitles == nil {
@@ -214,16 +235,16 @@ func RegisterAll(deps Deps) {
 		}
 		target, err := deps.TargetResolver(ctx, payload.LibraryID)
 		if err != nil {
-			return err
+			return classifyStorageErr(err)
 		}
 
 		sidecarUpdated, err := deps.Subtitles.IngestSidecarSubtitles(ctx, target.Backend, payload, deps.ExternalSubtitleStore, maxSubtitleBytes)
 		if err != nil {
-			return err
+			return classifyStorageErr(err)
 		}
 		embeddedUpdated, err := deps.Subtitles.ExtractEmbeddedSubtitles(ctx, target.Backend, payload, deps.ExternalSubtitleStore, maxSubtitleBytes)
 		if err != nil {
-			return err
+			return classifyStorageErr(err)
 		}
 
 		if (sidecarUpdated || embeddedUpdated) && deps.Notifier != nil && payload.LibraryID > 0 {
@@ -249,7 +270,7 @@ func RegisterAll(deps Deps) {
 		var payload ingest.ProbeMediaPayload
 		if len(job.Payload) > 0 {
 			if err := json.Unmarshal(job.Payload, &payload); err != nil {
-				return fmt.Errorf("jobs: decode probe_media payload: %w", err)
+				return jobs.PermanentError(fmt.Errorf("jobs: decode probe_media payload: %w", err))
 			}
 		}
 		if payload.AssetID <= 0 || deps.AssetResolver == nil {
@@ -270,13 +291,13 @@ func RegisterAll(deps Deps) {
 		var payload MediaAnalysisPayload
 		if len(job.Payload) > 0 {
 			if err := json.Unmarshal(job.Payload, &payload); err != nil {
-				return fmt.Errorf("jobs: decode media_analysis payload: %w", err)
+				return jobs.PermanentError(fmt.Errorf("jobs: decode media_analysis payload: %w", err))
 			}
 		}
 		if payload.AssetID <= 0 || deps.Blobs == nil || deps.Analyzer == nil {
 			return nil
 		}
-		return deps.Analyzer.RunMediaAnalysis(ctx, payload, deps.TargetResolver, deps.ExternalSubtitleStore)
+		return classifyStorageErr(deps.Analyzer.RunMediaAnalysis(ctx, payload, deps.TargetResolver, deps.ExternalSubtitleStore))
 	})
 
 }
@@ -421,28 +442,200 @@ func firstPositiveInt64(vals ...int64) int64 {
 	return 0
 }
 
-func isExtractableEmbeddedTextSubtitleCodec(codec string) bool {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "srt", "subrip", "vtt", "webvtt", "ass", "ssa", "mov_text", "text",
-		"s_text/utf8", "s_text/ascii", "s_text/webvtt", "s_text/ass", "s_text/ssa", "s_ass", "s_ssa":
+func isMKVContainerHint(container, relPath string) bool {
+	key := strings.ToLower(strings.TrimSpace(container))
+	if key == "" {
+		key = strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), ".")
+	}
+	switch key {
+	case "mkv", "matroska", "webm", "mka", "mks":
 		return true
 	default:
 		return false
 	}
 }
 
-func deriveUnextractedEmbeddedSubIndices(asset media.AssetMeta) []int {
-	var indices []int
-	for _, st := range asset.Subtitles {
-		if st.IsExternal || strings.TrimSpace(st.BlobKey) != "" || st.Index < 0 {
-			continue
-		}
-		if !isExtractableEmbeddedTextSubtitleCodec(st.Codec) {
-			continue
-		}
-		indices = append(indices, st.Index)
+func isASSSubtitleCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "ass", "ssa", "s_text/ass", "s_text/ssa", "s_ass", "s_ssa":
+		return true
+	default:
+		return false
 	}
-	return indices
+}
+
+func hasEmbeddedASSTrack(asset media.AssetMeta, probed []probe.StreamFacts) bool {
+	for _, st := range probed {
+		if st.Kind == probe.KindSubtitle && isASSSubtitleCodec(st.Codec) {
+			return true
+		}
+	}
+	for _, st := range asset.Subtitles {
+		if !st.IsExternal && isASSSubtitleCodec(st.Codec) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasFontAttachmentMeta(asset media.AssetMeta) bool {
+	for _, att := range asset.Attachments {
+		if strings.TrimSpace(att.BlobKey) == "" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(att.Filename), media.TrickplayBIFFilename) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func stagePreviewRecordsEqual(a, b []ingest.StagePreviewRecord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// reconcileStagePreviews indexes .goby-previews/<itemId>/ clips discovered
+// during a library scan into catalog_items.stage_previews and caches their
+// bytes in DerivedBlobs so Home/Detail stage previews stay strictly hot-plane.
+func reconcileStagePreviews(ctx context.Context, deps Deps, target ingest.LibraryTarget, stats ingest.ScanStats) error {
+	if deps.StagePreviews == nil || deps.Blobs == nil || target.Backend == nil || target.LibraryID <= 0 {
+		return nil
+	}
+	fullPreviewWalk := stats.CompleteEnumeration && (target.Prefix == "" || target.Prefix == storage.StagePreviewDir)
+	if len(stats.StagePreviews) == 0 && !fullPreviewWalk {
+		return nil
+	}
+
+	existingByItem, err := deps.StagePreviews.ListLibraryStagePreviews(ctx, target.LibraryID)
+	if err != nil {
+		return err
+	}
+	if len(stats.StagePreviews) == 0 && len(existingByItem) == 0 {
+		return nil
+	}
+
+	discoveredByItem := make(map[int64][]ingest.DiscoveredStagePreview)
+	for _, dp := range stats.StagePreviews {
+		discoveredByItem[dp.ItemID] = append(discoveredByItem[dp.ItemID], dp)
+	}
+
+	var changedItems []int64
+	for itemID, files := range discoveredByItem {
+		slices.SortFunc(files, func(a, b ingest.DiscoveredStagePreview) int {
+			return strings.Compare(a.Slug, b.Slug)
+		})
+		prevBySlug := make(map[string]ingest.StagePreviewRecord, len(existingByItem[itemID]))
+		for _, rec := range existingByItem[itemID] {
+			prevBySlug[rec.Slug] = rec
+		}
+
+		next := make([]ingest.StagePreviewRecord, 0, len(files))
+		seenSlug := make(map[string]struct{}, len(files))
+		for _, dp := range files {
+			if _, dup := seenSlug[dp.Slug]; dup {
+				continue
+			}
+			seenSlug[dp.Slug] = struct{}{}
+
+			if prev, ok := prevBySlug[dp.Slug]; ok &&
+				prev.Size == dp.Size &&
+				prev.MtimeNS == dp.MtimeNS &&
+				prev.ETag == dp.ETag &&
+				blob.IsValidKey(prev.BlobKey) {
+				if _, statErr := deps.Blobs.Stat(ctx, prev.BlobKey); statErr == nil {
+					next = append(next, prev)
+					continue
+				}
+			}
+
+			rc, openErr := target.Backend.OpenRange(ctx, dp.RelPath, 0, dp.MaxBytes+1)
+			if openErr != nil {
+				if errors.Is(openErr, storage.ErrNotFound) {
+					continue
+				}
+				return classifyStorageErr(openErr)
+			}
+			raw, readErr := io.ReadAll(io.LimitReader(rc, dp.MaxBytes+1))
+			_ = rc.Close()
+			if readErr != nil {
+				return readErr
+			}
+			if len(raw) == 0 || int64(len(raw)) > dp.MaxBytes {
+				continue
+			}
+			key, _, putErr := deps.Blobs.Put(ctx, bytes.NewReader(raw))
+			if putErr != nil {
+				return putErr
+			}
+			next = append(next, ingest.StagePreviewRecord{
+				Slug:    dp.Slug,
+				BlobKey: key,
+				Size:    int64(len(raw)),
+				MtimeNS: dp.MtimeNS,
+				ETag:    dp.ETag,
+			})
+		}
+
+		if !fullPreviewWalk && target.Prefix != fmt.Sprintf("%s/%d", storage.StagePreviewDir, itemID) {
+			for _, prev := range existingByItem[itemID] {
+				if _, replaced := seenSlug[prev.Slug]; !replaced {
+					next = append(next, prev)
+				}
+			}
+			slices.SortFunc(next, func(a, b ingest.StagePreviewRecord) int {
+				return strings.Compare(a.Slug, b.Slug)
+			})
+		}
+
+		if stagePreviewRecordsEqual(existingByItem[itemID], next) {
+			continue
+		}
+		updated, uErr := deps.StagePreviews.UpdateItemStagePreviews(ctx, target.LibraryID, itemID, next)
+		if uErr != nil {
+			return uErr
+		}
+		if updated {
+			changedItems = append(changedItems, itemID)
+		}
+	}
+
+	if fullPreviewWalk {
+		for itemID := range existingByItem {
+			if _, stillPresent := discoveredByItem[itemID]; stillPresent {
+				continue
+			}
+			updated, uErr := deps.StagePreviews.UpdateItemStagePreviews(ctx, target.LibraryID, itemID, nil)
+			if uErr != nil {
+				return uErr
+			}
+			if updated {
+				changedItems = append(changedItems, itemID)
+			}
+		}
+	}
+
+	if len(changedItems) > 0 {
+		slices.Sort(changedItems)
+		if deps.Notifier != nil {
+			deps.Notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+				LibraryID: target.LibraryID,
+				ItemIDs:   changedItems,
+				Reason:    "stage_previews",
+			})
+		} else if deps.Catalog != nil {
+			_ = deps.Catalog.RefreshItems(ctx, target.LibraryID, changedItems)
+		}
+	}
+	return nil
 }
 
 func loadExistingContainerChapters(ctx context.Context, cat *catalog.Service, itemID, assetID int64) []probe.ChapterFacts {
@@ -468,30 +661,6 @@ func loadExistingContainerChapters(ctx context.Context, cat *catalog.Service, it
 		})
 	}
 	return chapters
-}
-
-func mergeUniqueInts(a, b []int) []int {
-	if len(a) == 0 {
-		return b
-	}
-	if len(b) == 0 {
-		return a
-	}
-	seen := make(map[int]struct{}, len(a)+len(b))
-	out := make([]int, 0, len(a)+len(b))
-	for _, v := range a {
-		if _, dup := seen[v]; !dup {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	for _, v := range b {
-		if _, dup := seen[v]; !dup {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	return out
 }
 
 func runOnlineScrapeWithDeps(ctx context.Context, deps Deps, payload ingest.MetadataImportPayload, libraryKindHint string) error {
@@ -531,9 +700,12 @@ func runOnlineScrapeWithDeps(ctx context.Context, deps Deps, payload ingest.Meta
 	return nil
 }
 
-// RunAssetLocalIngest executes the coalesced local-disk ingest pipeline
-// (Rust probe, embedded/sidecar subtitle extraction, chapter/marker analysis,
-// and local sidecar NFO/artwork import) invoked by ingest.AssetLocalIngestSweeper.
+// RunAssetLocalIngest executes the coalesced header-only local-disk ingest
+// pipeline (Rust container probe, external sidecar subtitle ingestion, MKV
+// header font attachment extraction, container chapter promotion, and local
+// sidecar NFO/artwork import) invoked by ingest.AssetLocalIngestSweeper.
+// Heavy full-file embedded subtitle demuxing and keyframe luma marker decoding
+// are deferred to actual playback and explicit KindMediaAnalysis respectively.
 func RunAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLocalIngestPayload) error {
 	return runAssetLocalIngest(ctx, deps, payload, "asset_local_ingest")
 }
@@ -555,7 +727,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			if errors.Is(err, media.ErrAssetNotFound) {
 				return nil
 			}
-			return err
+			return classifyStorageErr(err)
 		}
 		if payload.MediaRevision > 0 && resolved.MediaRevision < payload.MediaRevision {
 			if inv, ok := deps.AssetResolver.(interface{ InvalidateAsset(int64) }); ok {
@@ -565,7 +737,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 					if errors.Is(err, media.ErrAssetNotFound) {
 						return nil
 					}
-					return err
+					return classifyStorageErr(err)
 				}
 			}
 		}
@@ -575,7 +747,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 	if backend == nil && payload.LibraryID > 0 && deps.TargetResolver != nil {
 		target, err := deps.TargetResolver(ctx, payload.LibraryID)
 		if err != nil {
-			return err
+			return classifyStorageErr(err)
 		}
 		backend = target.Backend
 		targetKind = target.Kind
@@ -601,13 +773,13 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 		mediaRev = asset.MediaRevision
 	}
 
-	// 1. Authoritative Rust media probe (if pending).
+	// 1. Authoritative Rust container header probe (if pending).
 	var (
 		probedChapters   []probe.ChapterFacts
+		probedStreams    []probe.StreamFacts
 		alreadyProbed    bool
 		probeFailed      bool
 		probeInvalidated bool
-		inlineSubIndices []int
 		inlineSubItemID  int64
 	)
 	if payload.NeedsProbe && deps.Analyzer != nil && asset.AssetID > 0 &&
@@ -624,7 +796,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 		)
 		if probeErr != nil {
 			if !probeRes.Updated && !probeRes.ObservedNonPending {
-				return probeErr
+				return classifyStorageErr(probeErr)
 			}
 			// The analyzer recorded or observed a terminal probe failure. Local sidecars still apply.
 			asset.ProbeSource = probe.SourceFailed
@@ -637,8 +809,11 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 		} else if probeRes.Updated {
 			alreadyProbed = true
 			probedChapters = probeRes.Facts.Chapters
-			inlineSubIndices = probeRes.EmbeddedSubIndices
+			probedStreams = probeRes.Facts.Streams
 			inlineSubItemID = probeRes.PrimaryItemID
+			if probeRes.Facts.Container != "" && asset.Container == "" {
+				asset.Container = probeRes.Facts.Container
+			}
 			if probeRes.Facts.DurationMS > 0 {
 				asset.DurationMS = probeRes.Facts.DurationMS
 			}
@@ -648,62 +823,63 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 		}
 	}
 
-	// 2. Sidecar + embedded subtitle/font extraction within the same disk wake-up.
+	// 2. External sidecar subtitles + header-only MKV font attachment extraction.
+	// Full-file embedded subtitle demuxing is deferred to actual playback so
+	// scanning a NAS/remote library never reads complete 50 GB media files.
 	var subChanged bool
-	mergedEmbedded := mergeUniqueInts(payload.EmbeddedStreamIndices, inlineSubIndices)
-	if len(mergedEmbedded) == 0 && asset.ProbeSource != probe.SourcePending && asset.ProbeSource != probe.SourceFailed {
-		mergedEmbedded = deriveUnextractedEmbeddedSubIndices(asset)
-	}
-	if assetID > 0 && deps.Subtitles != nil && (payload.SidecarSubtitles != nil || len(mergedEmbedded) > 0) {
-		subPayload := ingest.SubtitleExtractPayload{
-			LibraryID:             libraryID,
-			ItemID:                firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID),
-			AssetID:               assetID,
-			RelPath:               relPath,
-			MediaRevision:         mediaRev,
-			EmbeddedStreamIndices: mergedEmbedded,
-			SidecarSubtitles:      payload.SidecarSubtitles,
-			SubtitleDigest:        payload.SubtitleDigest,
-		}
-		if subPayload.SidecarSubtitles != nil {
+	if assetID > 0 && deps.Subtitles != nil {
+		if payload.SidecarSubtitles != nil {
+			subPayload := ingest.SubtitleExtractPayload{
+				LibraryID:        libraryID,
+				ItemID:           firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID),
+				AssetID:          assetID,
+				RelPath:          relPath,
+				MediaRevision:    mediaRev,
+				SidecarSubtitles: payload.SidecarSubtitles,
+				SubtitleDigest:   payload.SubtitleDigest,
+			}
 			sidecarUpdated, err := deps.Subtitles.IngestSidecarSubtitles(ctx, backend, subPayload, deps.ExternalSubtitleStore, maxSubtitleBytes)
 			if err != nil {
-				return err
+				return classifyStorageErr(err)
 			}
 			if sidecarUpdated {
 				subChanged = true
 			}
 		}
-		if len(subPayload.EmbeddedStreamIndices) > 0 && deps.ExternalSubtitleStore != nil {
-			embUpdated, embErr := deps.Subtitles.ExtractEmbeddedSubtitles(ctx, backend, subPayload, deps.ExternalSubtitleStore, maxSubtitleBytes)
-			if embErr != nil {
-				return embErr
+		if deps.ExternalSubtitleStore != nil &&
+			asset.ProbeSource != probe.SourceFailed &&
+			isMKVContainerHint(asset.Container, relPath) &&
+			hasEmbeddedASSTrack(asset, probedStreams) &&
+			!hasFontAttachmentMeta(asset) {
+			fontsUpdated, fontErr := deps.Subtitles.ExtractEmbeddedAttachments(ctx, backend, assetID, relPath, deps.ExternalSubtitleStore)
+			if fontErr != nil {
+				return classifyStorageErr(fontErr)
 			}
-			if embUpdated {
+			if fontsUpdated {
 				subChanged = true
 			}
 		}
 	}
 
-	// 3. Container chapter promotion and fast Intro/Credits marker analysis.
+	// 3. Container chapter promotion (header-only; visual keyframe marker
+	// detection runs only via explicit KindMediaAnalysis).
 	var markersChanged bool
-	if deps.Analyzer != nil && asset.AssetID > 0 && asset.ProbeSource != probe.SourceFailed {
+	if deps.Analyzer != nil && asset.AssetID > 0 && asset.ProbeSource != probe.SourceFailed && !alreadyProbed {
 		chapters := probedChapters
-		if !alreadyProbed && len(chapters) == 0 {
+		if len(chapters) == 0 {
 			chapters = loadExistingContainerChapters(ctx, deps.Catalog, firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID), asset.AssetID)
 		}
-		markersUpdated, mErr := deps.Analyzer.AnalyzeChaptersAndMarkers(
+		markersUpdated, mErr := deps.Analyzer.PersistContainerChapters(
 			ctx,
 			asset.AssetID,
 			backend,
 			asset.RelPath,
-			asset.DurationMS,
 			chapters,
 			alreadyProbed,
 			deps.ExternalSubtitleStore,
 		)
 		if mErr != nil && deps.Logger != nil {
-			deps.Logger.Debug("background chapter/marker analysis skipped",
+			deps.Logger.Debug("background container chapter promotion skipped",
 				"asset_id", asset.AssetID,
 				"rel_path", asset.RelPath,
 				"err", mErr,
@@ -728,7 +904,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			}
 			if _, err := deps.Metadata.ImportSidecarWithHints(ctx, item.ItemID, backend, item.RelPath, hints); err != nil {
 				if !errors.Is(err, metadata.ErrNotFound) {
-					return err
+					return classifyStorageErr(err)
 				}
 				if !item.SidecarOnly {
 					if scrapeErr := runOnlineScrapeWithDeps(ctx, deps, item, targetKind); scrapeErr != nil {

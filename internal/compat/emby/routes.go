@@ -3,22 +3,31 @@ package emby
 import (
 	"net/http"
 	"strings"
+
+	"github.com/moooyo/goby/internal/mediaplane"
 )
 
 func (a *Adapter) buildHandler() http.Handler {
 	mux := http.NewServeMux()
-	auth := func(pat string, h http.HandlerFunc) { mux.Handle(pat, a.requireAuth(h)) }
+	hotOnly := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			h(w, r.WithContext(mediaplane.WithColdOriginDenied(r.Context())))
+		}
+	}
+	pub := func(pat string, h http.HandlerFunc) { mux.HandleFunc(pat, hotOnly(h)) }
+	auth := func(pat string, h http.HandlerFunc) { mux.Handle(pat, a.requireAuth(hotOnly(h))) }
+	authOrigin := func(pat string, h http.HandlerFunc) { mux.Handle(pat, a.requireAuth(h)) }
 
 	// Public identification, ping, branding & authentication.
-	mux.HandleFunc("GET /emby/system/ping", a.handleSystemPing)
-	mux.HandleFunc("POST /emby/system/ping", a.handleSystemPing)
-	mux.HandleFunc("GET /emby/system/info/public", a.handleSystemInfoPublic)
-	mux.HandleFunc("GET /emby/branding/configuration", a.handleBrandingConfiguration)
+	pub("GET /emby/system/ping", a.handleSystemPing)
+	pub("POST /emby/system/ping", a.handleSystemPing)
+	pub("GET /emby/system/info/public", a.handleSystemInfoPublic)
+	pub("GET /emby/branding/configuration", a.handleBrandingConfiguration)
 	auth("GET /emby/system/info", a.handleSystemInfo)
-	mux.HandleFunc("GET /emby/users/public", a.handleUsersPublic)
+	pub("GET /emby/users/public", a.handleUsersPublic)
 	auth("GET /emby/users/me", a.handleGetCurrentUser)
 	auth("GET /emby/users/{userId}", a.handleGetUser)
-	mux.HandleFunc("POST /emby/users/authenticatebyname", a.handleAuthenticateByName)
+	pub("POST /emby/users/authenticatebyname", a.handleAuthenticateByName)
 
 	// WebSocket keep-alive endpoints.
 	auth("GET /emby/embywebsocket", a.handleWebSocket)
@@ -59,21 +68,21 @@ func (a *Adapter) buildHandler() http.Handler {
 	auth("GET /emby/search/hints", a.handleSearchHints)
 
 	// Playback negotiation, subtitle delivery & in-process zero-copy mediaplane delegation.
-	auth("POST /emby/items/{itemId}/playbackinfo", a.handlePlaybackInfo)
-	auth("GET /emby/items/{itemId}/playbackinfo", a.handlePlaybackInfo)
-	auth("GET /emby/items/{itemId}/download", a.handleItemDownload)
-	auth("GET /emby/items/{itemId}/file", a.handleItemDownload)
-	mux.HandleFunc("GET /emby/items/{itemId}/trickplay.bif", a.handleTrickplayBIF)
-	mux.HandleFunc("GET /emby/videos/{itemId}/trickplay.bif", a.handleTrickplayBIF)
-	mux.HandleFunc("GET /emby/videos/{itemId}/index.bif", a.handleTrickplayBIF)
-	mux.HandleFunc("GET /emby/videos/{itemId}/trickplay/{width}/{bifFile}", a.handleTrickplayBIF)
-	auth("GET /emby/videos/{itemId}/{streamFile}", a.handleVideoStream)
-	auth("GET /emby/audio/{itemId}/{streamFile}", a.handleAudioStream)
+	authOrigin("POST /emby/items/{itemId}/playbackinfo", a.handlePlaybackInfo)
+	authOrigin("GET /emby/items/{itemId}/playbackinfo", a.handlePlaybackInfo)
+	authOrigin("GET /emby/items/{itemId}/download", a.handleItemDownload)
+	authOrigin("GET /emby/items/{itemId}/file", a.handleItemDownload)
+	pub("GET /emby/items/{itemId}/trickplay.bif", a.handleTrickplayBIF)
+	pub("GET /emby/videos/{itemId}/trickplay.bif", a.handleTrickplayBIF)
+	pub("GET /emby/videos/{itemId}/index.bif", a.handleTrickplayBIF)
+	pub("GET /emby/videos/{itemId}/trickplay/{width}/{bifFile}", a.handleTrickplayBIF)
+	authOrigin("GET /emby/videos/{itemId}/{streamFile}", a.handleVideoStream)
+	authOrigin("GET /emby/audio/{itemId}/{streamFile}", a.handleAudioStream)
 	auth("DELETE /emby/videos/activeencodings", a.handleDeleteActiveEncodings)
 	mux.HandleFunc("GET /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{streamFile}", a.handleVideoSubtitle)
 	mux.HandleFunc("GET /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{startPosTicks}/{streamFile}", a.handleVideoSubtitle)
-	mux.HandleFunc("GET /emby/items/{itemId}/images/{imageType}", a.handleItemImage)
-	mux.HandleFunc("GET /emby/items/{itemId}/images/{imageType}/{imageIndex}", a.handleItemImage)
+	pub("GET /emby/items/{itemId}/images/{imageType}", a.handleItemImage)
+	pub("GET /emby/items/{itemId}/images/{imageType}/{imageIndex}", a.handleItemImage)
 
 	// Playstate write-through & active sessions.
 	auth("POST /emby/sessions/logout", a.handleSessionLogout)

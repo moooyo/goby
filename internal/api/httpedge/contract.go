@@ -12,6 +12,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/httputil"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 var (
@@ -74,6 +75,7 @@ type OpMeta struct {
 	AuditAction         string // optional structured audit action emitted automatically by HandleAudited
 	DecodeErrorMessage  string // optional 400 error message override when JSON decoding fails
 	MaxBodyBytes        int64  // optional JSON request body byte cap (defaults to MaxJSONBodyBytes when <= 0)
+	AllowColdOrigin     bool   // true only for explicit playback routes allowed to touch cold media storage
 	PathParams          []ParamSpec
 	QueryParams         []ParamSpec
 	RequestBody         any
@@ -172,7 +174,11 @@ func (r *Registry) Handle(meta OpMeta, h http.HandlerFunc) {
 		meta.SuccessStatus = http.StatusOK
 	}
 	if h != nil {
+		allowColdOrigin := meta.AllowColdOrigin
 		wrapped := r.auth.Wrap(meta.Auth, meta.AuthQueryParam, func(w http.ResponseWriter, req *http.Request, _ identity.Principal) {
+			if !allowColdOrigin {
+				req = req.WithContext(storage.WithColdOriginDenied(req.Context()))
+			}
 			h(w, req)
 		})
 		r.mux.HandleFunc(meta.Method+" "+meta.Path, wrapped)
@@ -198,7 +204,14 @@ func (r *Registry) handleAuthedWithMeta(meta OpMeta, h authedHandlerWithMeta) {
 		meta.SuccessStatus = http.StatusOK
 	}
 	if h != nil {
-		r.mux.HandleFunc(meta.Method+" "+meta.Path, r.auth.wrapWithMeta(meta.Auth, meta.AuthQueryParam, h))
+		allowColdOrigin := meta.AllowColdOrigin
+		handler := h
+		if !allowColdOrigin {
+			handler = func(w http.ResponseWriter, req *http.Request, principal identity.Principal, fromCookie bool) {
+				h(w, req.WithContext(storage.WithColdOriginDenied(req.Context())), principal, fromCookie)
+			}
+		}
+		r.mux.HandleFunc(meta.Method+" "+meta.Path, r.auth.wrapWithMeta(meta.Auth, meta.AuthQueryParam, handler))
 	}
 	r.ops = append(r.ops, meta)
 }

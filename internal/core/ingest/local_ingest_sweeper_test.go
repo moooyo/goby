@@ -234,8 +234,13 @@ func (r *fakeLocalIngestSweepRepo) RecordLocalIngestFailure(_ context.Context, a
 	defer r.mu.Unlock()
 	for _, row := range r.rows {
 		if row.asset.AssetID == assetID && row.asset.MediaRevision == mediaRevision {
-			row.asset.Attempts++
 			r.retries = append(r.retries, retryAfter)
+			if retryAfter < 0 {
+				row.asset.Attempts = maxLocalIngestAttempts
+				row.nextRetryAt = time.Time{}
+				continue
+			}
+			row.asset.Attempts++
 			if row.asset.Attempts < maxLocalIngestAttempts && retryAfter > 0 {
 				row.nextRetryAt = r.now.Add(retryAfter)
 			} else {
@@ -244,6 +249,47 @@ func (r *fakeLocalIngestSweepRepo) RecordLocalIngestFailure(_ context.Context, a
 		}
 	}
 	return nil
+}
+
+func TestAssetLocalIngestSweeperPermanentErrorStopsImmediately(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	repo := &fakeLocalIngestSweepRepo{
+		now: t0,
+		rows: []*fakeLocalIngestSweepRow{
+			{asset: PendingLocalIngestAsset{AssetID: 11, LibraryID: 1, RelPath: "escape.mkv", MediaRevision: 1}},
+		},
+	}
+
+	var calls atomic.Int32
+	sweeper := NewAssetLocalIngestSweeper(repo, LocalIngestSweeperConfig{
+		BatchSize:   8,
+		Concurrency: 1,
+		Process: func(_ context.Context, _ PendingLocalIngestAsset) error {
+			calls.Add(1)
+			return jobs.PermanentError(errors.New("outside media root"))
+		},
+	})
+
+	if _, _, _, err := sweeper.SweepOnce(ctx, 0); err != nil {
+		t.Fatalf("SweepOnce #1: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("calls after first sweep = %d, want 1", got)
+	}
+	if len(repo.retries) != 1 || repo.retries[0] != jobs.NoRetry {
+		t.Fatalf("recorded retries = %v, want [%v]", repo.retries, jobs.NoRetry)
+	}
+
+	repo.mu.Lock()
+	repo.now = repo.now.Add(24 * time.Hour)
+	repo.mu.Unlock()
+	if _, _, _, err := sweeper.SweepOnce(ctx, 0); err != nil {
+		t.Fatalf("SweepOnce #2: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("permanent error must never retry, got calls=%d", got)
+	}
 }
 
 func TestAssetLocalIngestSweeperRetryBackoffAndCap(t *testing.T) {

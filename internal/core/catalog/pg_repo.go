@@ -335,7 +335,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 	const displayQ = `,
 			ci.overview, ci.tagline,
 			ci.genres, ci.studio_names,
-			ci.ratings`
+			ci.ratings, ci.stage_previews`
 	const itemFrom = `
 		FROM catalog_items ci
 		JOIN libraries l ON l.id = ci.library_id
@@ -423,8 +423,9 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 			seriesID        *int64
 			parentID        *int64
 			groupNum        *int32
-			itemNum         *int32
-			ratingsRaw      []byte
+			itemNum          *int32
+			ratingsRaw       []byte
+			stagePreviewsRaw []byte
 		)
 		fields := []any{
 			&detail.ID,
@@ -445,7 +446,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 			&groupNum,
 			&itemNum,
 			&detail.Tags,
-			&detail.Overview, &detail.Tagline, &detail.Genres, &detail.Studios, &ratingsRaw,
+			&detail.Overview, &detail.Tagline, &detail.Genres, &detail.Studios, &ratingsRaw, &stagePreviewsRaw,
 		}
 		if err := baseRows.Scan(fields...); err != nil {
 			baseRows.Close()
@@ -471,6 +472,12 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 			var m map[string]float32
 			if err := json.Unmarshal(ratingsRaw, &m); err == nil && len(m) > 0 {
 				detail.Ratings = m
+			}
+		}
+		if len(stagePreviewsRaw) > 2 {
+			var sp []StagePreviewRecord
+			if err := json.Unmarshal(stagePreviewsRaw, &sp); err == nil && len(sp) > 0 {
+				detail.StagePreviews = sp
 			}
 		}
 		dCopy := detail

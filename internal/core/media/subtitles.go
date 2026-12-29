@@ -178,34 +178,83 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 		updated = true
 	}
 	if len(rustFonts) > 0 {
-		atts := make([]catalog.MediaAttachment, 0, len(rustFonts))
-		for _, f := range rustFonts {
-			if len(f.Data) == 0 || strings.TrimSpace(f.Filename) == "" {
-				continue
-			}
-			key, _, putErr := p.blobs.Put(ctx, bytes.NewReader(f.Data))
-			if putErr != nil {
-				return false, fmt.Errorf("jobs: store rust-extracted font %s: %w", f.Filename, putErr)
-			}
-			mimeType := strings.TrimSpace(f.MimeType)
-			if mimeType == "" {
-				mimeType = "application/octet-stream"
-			}
-			atts = append(atts, catalog.MediaAttachment{
-				AssetID:  payload.AssetID,
-				Filename: f.Filename,
-				MimeType: mimeType,
-				BlobKey:  key,
-			})
+		if err := p.persistExtractedFonts(ctx, payload.AssetID, rustFonts, subStore); err != nil {
+			return false, err
 		}
-		if len(atts) > 0 {
-			if err := p.UpsertMediaAttachments(ctx, payload.AssetID, atts, subStore); err != nil {
-				return false, err
-			}
-			updated = true
-		}
+		updated = true
 	}
 	return updated, nil
+}
+
+// ExtractEmbeddedAttachments extracts container header font attachments without
+// reading media stream packets (zero full-file demux). Used by automatic Phase 2
+// local ingest for MKV files carrying embedded ASS/SSA tracks.
+func (p *SubtitlePipeline) ExtractEmbeddedAttachments(
+	ctx context.Context,
+	backend storage.Backend,
+	assetID int64,
+	relPath string,
+	subStore ExternalSubtitleStore,
+) (bool, error) {
+	if p == nil || p.blobs == nil || assetID <= 0 || relPath == "" || backend == nil || subStore == nil {
+		return false, nil
+	}
+	if p.bgPool == nil || !p.bgPool.Enabled() {
+		return false, nil
+	}
+	_, rustFonts, rustErr := RunExtractSubtitles(ctx, p.bgPool, p.rangeProxy, backend, relPath, nil, true)
+	if rustErr != nil {
+		if p.logger != nil {
+			p.logger.Warn("rust embedded font attachment extraction failed",
+				"asset_id", assetID,
+				"rel_path", relPath,
+				"err", rustErr,
+			)
+		}
+		if isTransientSubtitleExtractError(rustErr) {
+			return false, rustErr
+		}
+		return false, nil
+	}
+	if len(rustFonts) == 0 {
+		return false, nil
+	}
+	if err := p.persistExtractedFonts(ctx, assetID, rustFonts, subStore); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (p *SubtitlePipeline) persistExtractedFonts(
+	ctx context.Context,
+	assetID int64,
+	rustFonts []ExtractedFont,
+	subStore ExternalSubtitleStore,
+) error {
+	atts := make([]catalog.MediaAttachment, 0, len(rustFonts))
+	for _, f := range rustFonts {
+		if len(f.Data) == 0 || strings.TrimSpace(f.Filename) == "" {
+			continue
+		}
+		key, _, putErr := p.blobs.Put(ctx, bytes.NewReader(f.Data))
+		if putErr != nil {
+			return fmt.Errorf("jobs: store rust-extracted font %s: %w", f.Filename, putErr)
+		}
+		mimeType := strings.TrimSpace(f.MimeType)
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		atts = append(atts, catalog.MediaAttachment{
+			AssetID:  assetID,
+			Filename: f.Filename,
+			MimeType: mimeType,
+			BlobKey:  key,
+		})
+	}
+	if len(atts) == 0 {
+		return nil
+	}
+	return p.UpsertMediaAttachments(ctx, assetID, atts, subStore)
 }
 
 func isTransientSubtitleExtractError(err error) bool {

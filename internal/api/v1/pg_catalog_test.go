@@ -144,6 +144,7 @@ func (r *stubCatalogRepo) syncToPG(t *testing.T) {
 		tags, genres, studios := it.Tags, []string{}, []string{}
 		overview, tagline := "", ""
 		extIDs, ratings := map[string]string{}, map[string]float32{}
+		stagePreviews := []catalog.StagePreviewRecord{}
 		poster, backdrop := it.PosterBlobKey, it.BackdropBlobKey
 		if d != nil {
 			poster, backdrop = optStr(d.PosterBlobKey, poster), optStr(d.BackdropBlobKey, backdrop)
@@ -163,6 +164,9 @@ func (r *stubCatalogRepo) syncToPG(t *testing.T) {
 			if d.Ratings != nil {
 				ratings = d.Ratings
 			}
+			if d.StagePreviews != nil {
+				stagePreviews = d.StagePreviews
+			}
 		}
 		if poster != "" {
 			art["poster"] = poster
@@ -175,13 +179,14 @@ func (r *stubCatalogRepo) syncToPG(t *testing.T) {
 		}
 		artJ, _ := json.Marshal(art)
 		ratJ, _ := json.Marshal(ratings)
+		spJ, _ := json.Marshal(stagePreviews)
 		if _, err := r.pool.Exec(ctx, `
 			UPDATE catalog_items
 			SET overview = $2, tagline = $3, studio_names = $4, genres = $5, tags = $6,
-			    ratings = $7::jsonb, artwork = $8::jsonb,
+			    ratings = $7::jsonb, artwork = $8::jsonb, stage_previews = $9::jsonb,
 			    metadata_updated_at = now()
 			WHERE id = $1`,
-			it.ID, overview, tagline, studios, genres, tags, string(ratJ), string(artJ),
+			it.ID, overview, tagline, studios, genres, tags, string(ratJ), string(artJ), string(spJ),
 		); err != nil {
 			t.Fatalf("seed metadata %d: %v", it.ID, err)
 		}

@@ -150,6 +150,34 @@ func TestOpenAPIGeneratedV1ContractsResolveAllOf(t *testing.T) {
 	}
 }
 
+// TestColdOriginRouteAllowlist ensures every /api/v1 and /admin/v1 route runs
+// with storage.WithColdOriginDenied by default, and only explicitly reviewed
+// playback-boundary operations may set OpMeta.AllowColdOrigin = true.
+func TestColdOriginRouteAllowlist(t *testing.T) {
+	allowed := map[string]bool{
+		"v1:createPlaybackSession": true,
+	}
+	seen := make(map[string]bool)
+	for _, target := range archlint.DefaultContractTargets() {
+		reg := target.Registry()
+		for _, op := range reg.Operations() {
+			if !op.AllowColdOrigin {
+				continue
+			}
+			key := target.Name + ":" + op.OperationID
+			seen[key] = true
+			if !allowed[key] {
+				t.Errorf("route %s (%s %s) sets AllowColdOrigin=true outside the cold-origin allowlist", key, op.Method, op.Path)
+			}
+		}
+	}
+	for key := range allowed {
+		if !seen[key] {
+			t.Errorf("expected allowlisted playback route %s to set AllowColdOrigin=true", key)
+		}
+	}
+}
+
 func firstLineDiff(actual, expected []byte) string {
 	aLines := strings.Split(string(actual), "\n")
 	eLines := strings.Split(string(expected), "\n")

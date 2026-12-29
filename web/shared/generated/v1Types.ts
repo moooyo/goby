@@ -1466,10 +1466,22 @@ export interface V1Operations {
       200: unknown;
     };
   };
-  /** UTF-8 WebVTT subtitle track served from BlobStore or live pure-Go MKV extraction */
+  /** UTF-8 WebVTT subtitle track served from BlobStore or live MKV extraction */
   serveSubtitleVTT: {
     method: 'GET';
     path: '/media/v1/assets/{assetId}/sub/{track}/sub.vtt';
+    pathParams: {
+      assetId: number;
+      track: string;
+    };
+    responses: {
+      200: unknown;
+    };
+  };
+  /** UTF-8 ASS/SSA subtitle track served from BlobStore or live MKV extraction */
+  serveSubtitleASS: {
+    method: 'GET';
+    path: '/media/v1/assets/{assetId}/sub/{track}/sub.ass';
     pathParams: {
       assetId: number;
       track: string;
@@ -1646,6 +1658,7 @@ export interface V1Routes {
   'GET /media/v1/assets/{assetId}/transcode/{profile}/video/seg/{segment}': V1Operations['serveTranscodeVideoSegment'];
   'GET /media/v1/assets/{assetId}/sub/{track}/main.m3u8': V1Operations['serveSubtitlePlaylist'];
   'GET /media/v1/assets/{assetId}/sub/{track}/sub.vtt': V1Operations['serveSubtitleVTT'];
+  'GET /media/v1/assets/{assetId}/sub/{track}/sub.ass': V1Operations['serveSubtitleASS'];
   'GET /media/v1/assets/{assetId}/sub/{track}/fonts/{blobKey}': V1Operations['serveSubtitleFont'];
   'GET /media/v1/assets/{assetId}/sub/{track}/pgs/manifest.json': V1Operations['servePGSManifest'];
   'GET /media/v1/assets/{assetId}/sub/{track}/pgs/{window}': V1Operations['servePGSWindow'];
@@ -1721,6 +1734,7 @@ export const V1_OPERATION_SPECS = {
   serveTranscodeVideoSegment: { method: 'GET', path: '/media/v1/assets/{assetId}/transcode/{profile}/video/seg/{segment}' },
   serveSubtitlePlaylist: { method: 'GET', path: '/media/v1/assets/{assetId}/sub/{track}/main.m3u8' },
   serveSubtitleVTT: { method: 'GET', path: '/media/v1/assets/{assetId}/sub/{track}/sub.vtt' },
+  serveSubtitleASS: { method: 'GET', path: '/media/v1/assets/{assetId}/sub/{track}/sub.ass' },
   serveSubtitleFont: { method: 'GET', path: '/media/v1/assets/{assetId}/sub/{track}/fonts/{blobKey}' },
   servePGSManifest: { method: 'GET', path: '/media/v1/assets/{assetId}/sub/{track}/pgs/manifest.json' },
   servePGSWindow: { method: 'GET', path: '/media/v1/assets/{assetId}/sub/{track}/pgs/{window}' },

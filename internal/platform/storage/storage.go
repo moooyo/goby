@@ -7,6 +7,7 @@ import (
 	"io"
 	"path"
 	"strings"
+	"sync/atomic"
 )
 
 // DefaultWalkPageSize is used by Backend.Walk when pageSize <= 0.
@@ -24,7 +25,51 @@ var (
 	// ErrOutsideRoot is returned when a path or symbolic link resolves outside
 	// the storage root.
 	ErrOutsideRoot = errors.New("storage: path escapes root")
+	// ErrColdOriginDenied is returned when a storage I/O method is invoked from
+	// a hot-plane context marked with WithColdOriginDenied.
+	ErrColdOriginDenied = errors.New("storage: cold origin access denied in hot-plane context")
+
+	coldOriginViolations atomic.Int64
 )
+
+type coldOriginDeniedKey struct{}
+
+// WithColdOriginDenied returns a context that rejects any cold-origin media
+// storage I/O. Hot-plane HTTP routes install this marker automatically so
+// non-playback browsing and control endpoints can never silently wake NAS or
+// remote storage.
+func WithColdOriginDenied(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, coldOriginDeniedKey{}, true)
+}
+
+// IsColdOriginDenied reports whether ctx prohibits cold-origin media storage I/O.
+func IsColdOriginDenied(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	denied, _ := ctx.Value(coldOriginDeniedKey{}).(bool)
+	return denied
+}
+
+// CheckOriginContext enforces the cold-origin boundary at physical storage
+// entry points, recording a violation metric and returning ErrColdOriginDenied
+// when ctx carries WithColdOriginDenied.
+func CheckOriginContext(ctx context.Context) error {
+	if IsColdOriginDenied(ctx) {
+		coldOriginViolations.Add(1)
+		return ErrColdOriginDenied
+	}
+	return nil
+}
+
+// ColdOriginViolations returns the cumulative number of blocked cold-origin
+// storage I/O attempts initiated from hot-plane contexts.
+func ColdOriginViolations() int64 {
+	return coldOriginViolations.Load()
+}
 
 // FileEntry describes a file or directory within a read-only storage root.
 type FileEntry struct {

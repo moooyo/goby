@@ -111,6 +111,9 @@ func (b *MemoryBackend) Close() error {
 // Stat returns metadata for relPath, synthesizing an IsDir entry when relPath
 // is an implicit directory prefix of one or more stored files.
 func (b *MemoryBackend) Stat(ctx context.Context, relPath string) (FileEntry, error) {
+	if err := CheckOriginContext(ctx); err != nil {
+		return FileEntry{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return FileEntry{}, err
 	}
@@ -159,6 +162,9 @@ func (b *MemoryBackend) Stat(ctx context.Context, relPath string) (FileEntry, er
 func (b *MemoryBackend) ReadDir(ctx context.Context, relDir string) ([]FileEntry, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -227,6 +233,9 @@ func (b *MemoryBackend) ReadDir(ctx context.Context, relDir string) ([]FileEntry
 // OpenRange opens a read-only slice of relPath starting at offset.
 // When length <= 0, the returned reader streams through EOF.
 func (b *MemoryBackend) OpenRange(ctx context.Context, relPath string, offset, length int64) (io.ReadCloser, error) {
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -254,6 +263,9 @@ func (b *MemoryBackend) OpenRange(ctx context.Context, relPath string, offset, l
 
 // OpenReaderAt opens relPath for zero-copy concurrent random access.
 func (b *MemoryBackend) OpenReaderAt(ctx context.Context, relPath string) (ReaderAtCloser, int64, error) {
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, 0, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -272,6 +284,9 @@ func (b *MemoryBackend) OpenReaderAt(ctx context.Context, relPath string) (Reade
 // Walk enumerates stored files in deterministic UTF-8 lexical order with
 // optional prefix filtering and cursor pagination.
 func (b *MemoryBackend) Walk(ctx context.Context, prefix, cursor string, pageSize int) (WalkPage, error) {
+	if err := CheckOriginContext(ctx); err != nil {
+		return WalkPage{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return WalkPage{}, err
 	}
@@ -352,6 +367,9 @@ func (b *MemoryBackend) Walk(ctx context.Context, prefix, cursor string, pageSiz
 // WalkStream enumerates stored files matching prefix in deterministic UTF-8
 // lexical order in a single pass without holding the backend lock during fn.
 func (b *MemoryBackend) WalkStream(ctx context.Context, prefix string, fn func(FileEntry) error) error {
+	if err := CheckOriginContext(ctx); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

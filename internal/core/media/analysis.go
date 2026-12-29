@@ -462,8 +462,7 @@ func isTransientProbeError(err error) bool {
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, gpupool.ErrHelperUnavailable) ||
 		errors.Is(err, gpupool.ErrPoolBusy) ||
-		errors.Is(err, storage.ErrNotFound) ||
-		errors.Is(err, storage.ErrOutsideRoot)
+		errors.Is(err, storage.ErrNotFound)
 }
 
 // EnsureAssetProbed executes singleflight-coalesced Rust probing for assetID,
@@ -592,6 +591,46 @@ func (a *Analyzer) EnsureAssetProbedEx(
 		return a.probeFlight.Do(probeCtx, assetID, run)
 	}
 	return run(probeCtx)
+}
+
+// PersistContainerChapters persists container chapter markers (promoting intro
+// and credits titles) without running video keyframe luma decoding. Used by
+// automatic Phase 2 local ingest to keep post-scan storage I/O header-only;
+// visual keyframe marker detection runs only via explicit KindMediaAnalysis.
+func (a *Analyzer) PersistContainerChapters(
+	ctx context.Context,
+	assetID int64,
+	backend storage.Backend,
+	relPath string,
+	knownChapters []probe.ChapterFacts,
+	alreadyProbed bool,
+	subStore ExternalSubtitleStore,
+) (bool, error) {
+	if a == nil || alreadyProbed {
+		return false, nil
+	}
+	chapters := knownChapters
+	if len(chapters) == 0 && a.mediaProber != nil && backend != nil && relPath != "" {
+		facts, perr := a.mediaProber.Probe(ctx, backend, relPath)
+		if perr != nil {
+			if a.logger != nil {
+				a.logger.Warn("container chapter extraction skipped",
+					"asset_id", assetID,
+					"rel_path", relPath,
+					"err", perr,
+				)
+			}
+			return false, nil
+		}
+		chapters = facts.Chapters
+	}
+	if len(chapters) == 0 {
+		return false, nil
+	}
+	if err := a.replaceContainerChapters(ctx, assetID, chapters, subStore); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // AnalyzeChaptersAndMarkers persists container chapter markers (promoting intro

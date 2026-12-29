@@ -194,6 +194,7 @@ type ScanStats struct {
 	Partitions          int
 	CompleteEnumeration bool
 	ItemIDs             []int64
+	StagePreviews       []DiscoveredStagePreview
 	Duration            time.Duration
 }
 

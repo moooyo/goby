@@ -1,16 +1,15 @@
 package mediaplane
 
 import (
+	"bytes"
 	"context"
-	"errors"
 	"io"
 	"net/http"
-	"path"
 	"strconv"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/platform/blob"
 )
 
 // StagePreviewSource points to a short, operator-provided browser-ready clip or
@@ -20,6 +19,13 @@ type StagePreviewSource struct {
 	MIME  string `json:"mime"`
 	Sound bool   `json:"sound"`
 	URL   string `json:"url"`
+}
+
+// StagePreviewBlobRef identifies one scan-indexed preview clip stored in DerivedBlobs.
+type StagePreviewBlobRef struct {
+	Slug    string
+	BlobKey string
+	Size    int64
 }
 
 const (
@@ -40,45 +46,42 @@ var stagePreviewFiles = [...]stagePreviewFile{
 	{"trailer", "trailer", "trailer.mp4", "video/mp4", true, stagePreviewVideoLimit},
 }
 
-func stagePreviewFilePath(itemID int64, source stagePreviewFile) string {
-	return path.Join(storage.StagePreviewDir, strconv.FormatInt(itemID, 10), source.filename)
-}
-
 func stagePreviewRoutePrefix(itemID int64, source stagePreviewFile) string {
 	return "/media/v1/stage-previews/" + strconv.FormatInt(itemID, 10) + "/" + source.slug + "/"
 }
 
-// SignedStagePreviews resolves only four fixed sidecars for an already authorized
-// catalog item, without walking a library, probing media, or starting a session.
-func (s *Service) SignedStagePreviews(ctx context.Context, itemID int64, claims ticket.Claims, ttl time.Duration) ([]StagePreviewSource, error) {
-	sources := make([]StagePreviewSource, 0, len(stagePreviewFiles))
-	resolver, ok := s.assets.(libraryBackendResolver)
-	if !ok || itemID <= 0 || claims.LibraryID <= 0 {
+// SignedStagePreviews signs URLs for scan-indexed stage preview blobs cached in
+// DerivedBlobs. It operates strictly on the Hot Plane with zero cold-origin I/O.
+func (s *Service) SignedStagePreviews(ctx context.Context, itemID int64, refs []StagePreviewBlobRef, claims ticket.Claims, ttl time.Duration) ([]StagePreviewSource, error) {
+	sources := make([]StagePreviewSource, 0, len(refs))
+	if itemID <= 0 || len(refs) == 0 || s.derivedBlobs == nil {
 		return sources, nil
 	}
-	backend, err := resolver.BackendForLibrary(ctx, claims.LibraryID)
-	if err != nil {
-		return nil, err
-	}
-	if backend == nil {
-		return sources, nil
+	bySlug := make(map[string]StagePreviewBlobRef, len(refs))
+	for _, ref := range refs {
+		if ref.Slug != "" && blob.IsValidKey(ref.BlobKey) {
+			bySlug[ref.Slug] = ref
+		}
 	}
 	for _, source := range stagePreviewFiles {
-		entry, err := backend.Stat(ctx, stagePreviewFilePath(itemID, source))
-		if errors.Is(err, storage.ErrNotFound) {
+		ref, ok := bySlug[source.slug]
+		if !ok {
 			continue
 		}
+		info, err := s.derivedBlobs.Stat(ctx, ref.BlobKey)
 		if err != nil {
-			return nil, err
+			continue
 		}
-		if entry.IsDir || entry.Size <= 0 || entry.Size > source.maxBytes {
+		if info.Size <= 0 || info.Size > source.maxBytes {
 			continue
 		}
 		prefix := stagePreviewRoutePrefix(itemID, source)
-		claims.AssetID = itemID // Catalog item identity within the stage-preview URL scope.
-		claims.AllowedPrefix = prefix
-		claims.FileSize = entry.Size
-		token, _, err := s.MintAssetTicket(claims, ttl)
+		c := claims
+		c.AssetID = itemID // Catalog item identity within the stage-preview URL scope.
+		c.AllowedPrefix = prefix
+		c.BlobKey = ref.BlobKey
+		c.FileSize = info.Size
+		token, _, err := s.MintAssetTicket(c, ttl)
 		if err != nil {
 			return nil, err
 		}
@@ -117,15 +120,7 @@ func (s *Service) handleStagePreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) serveStagePreview(w http.ResponseWriter, r *http.Request, claims ticket.Claims, source stagePreviewFile) error {
-	resolver, ok := s.assets.(libraryBackendResolver)
-	if !ok {
-		return ErrAssetNotFound
-	}
-	backend, err := resolver.BackendForLibrary(r.Context(), claims.LibraryID)
-	if err != nil {
-		return mapStorageError(err)
-	}
-	if backend == nil {
+	if s.derivedBlobs == nil || !blob.IsValidKey(claims.BlobKey) {
 		return ErrAssetNotFound
 	}
 	w, release, err := s.admitDownload(w, r, claims)
@@ -134,48 +129,30 @@ func (s *Service) serveStagePreview(w http.ResponseWriter, r *http.Request, clai
 	}
 	defer release()
 
-	relPath := stagePreviewFilePath(claims.AssetID, source)
-	var (
-		rs     io.ReadSeeker
-		closer io.Closer
-		size   int64
-	)
-	if so, ok := backend.(storage.SeekableOpener); ok {
-		rsc, sz, openErr := so.OpenSeekable(r.Context(), relPath)
-		if openErr != nil {
-			return mapStorageError(openErr)
-		}
-		rs, closer, size = rsc, rsc, sz
-	} else if bc := s.ensureBlockCache(); bc != nil {
-		st, statErr := backend.Stat(r.Context(), relPath)
-		if statErr != nil {
-			return mapStorageError(statErr)
-		}
-		size = st.Size
-		if size != claims.FileSize || size <= 0 || size > source.maxBytes {
-			return ErrAssetNotFound
-		}
-		rev := int32(st.MtimeNS ^ st.Size ^ claims.LibraryID)
-		bcra := bc.WrapReaderAt(r.Context(), 0, rev, size, backend, relPath)
-		closer = bcra
-		applyDirectRangeHint(bcra, r, false)
-		rs = io.NewSectionReader(bcra, 0, size)
-	} else {
-		ra, sz, openErr := backend.OpenReaderAt(r.Context(), relPath)
-		if openErr != nil {
-			return mapStorageError(openErr)
-		}
-		closer, size = ra, sz
-		if seekable, ok := ra.(io.ReadSeeker); ok {
-			rs = seekable
-		} else {
-			rs = io.NewSectionReader(ra, 0, size)
-		}
+	rc, size, err := s.derivedBlobs.Get(r.Context(), claims.BlobKey)
+	if err != nil {
+		return mapBlobError(err)
 	}
-	defer func() { _ = closer.Close() }()
+	defer func() { _ = rc.Close() }()
+
 	if size != claims.FileSize || size <= 0 || size > source.maxBytes {
 		return ErrAssetNotFound
 	}
+
+	var rs io.ReadSeeker
+	if seekable, ok := rc.(io.ReadSeeker); ok {
+		rs = seekable
+	} else {
+		raw, readErr := io.ReadAll(io.LimitReader(rc, source.maxBytes+1))
+		if readErr != nil {
+			return readErr
+		}
+		if int64(len(raw)) != size {
+			return ErrAssetNotFound
+		}
+		rs = bytes.NewReader(raw)
+	}
+
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Type", source.mime)
 	w.Header().Set("X-Content-Type-Options", "nosniff")

@@ -535,6 +535,7 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Summary:            "1-RTT playback negotiation across Tier 0/1/2/3 returning signed /media/v1 URLs",
 		Tags:               []string{"Playback"},
 		Auth:               httpedge.AuthBearer,
+		AllowColdOrigin:    true,
 		DecodeErrorMessage: "valid item_id and playback payload are required",
 		RequestBody:        CreatePlaybackSessionRequest{},
 		Responses:          []httpedge.ResponseSpec{{Status: http.StatusOK, Body: PlaybackSessionResponse{}}},

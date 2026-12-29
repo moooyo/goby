@@ -32,6 +32,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -66,43 +67,22 @@ func (d *denyAllOriginBackend) OpenReaderAt(_ context.Context, relPath string) (
 
 func (d *denyAllOriginBackend) Close() error { return nil }
 
-// coldOriginAssetResolver mimics PGAssetResolver's separated hot/cold contract:
-// ResolveAssetMeta serves purely from memory/PG without opening any backend,
-// while BackendForURI / ResolveAsset record cold-origin opens and return denyAllOriginBackend.
-type coldOriginAssetResolver struct {
+// denyBackendOpener implements storage.BackendOpener for the real
+// media.NewPGAssetResolver so every interface method (ResolveAssetMeta,
+// ResolveDirectMeta, BackendForLibrary, BackendForURI, ResolveAsset) exercises
+// production PG wiring while failing immediately if any route opens a backend.
+type denyBackendOpener struct {
 	t            *testing.T
-	assets       map[int64]media.AssetMeta
 	origin       *denyAllOriginBackend
 	backendOpens atomic.Int64
 }
 
-var (
-	_ media.AssetResolver     = (*coldOriginAssetResolver)(nil)
-	_ media.AssetMetaResolver = (*coldOriginAssetResolver)(nil)
-	_ storage.BackendOpener   = (*coldOriginAssetResolver)(nil)
-)
+var _ storage.BackendOpener = (*denyBackendOpener)(nil)
 
-func (r *coldOriginAssetResolver) ResolveAssetMeta(_ context.Context, assetID int64) (media.AssetMeta, error) {
-	m, ok := r.assets[assetID]
-	if !ok {
-		return media.AssetMeta{}, media.ErrAssetNotFound
-	}
-	return m, nil
-}
-
-func (r *coldOriginAssetResolver) BackendForURI(uri string) (storage.Backend, error) {
-	r.backendOpens.Add(1)
-	r.t.Errorf("unexpected BackendForURI(%q) during non-playback steady state", uri)
-	return r.origin, nil
-}
-
-func (r *coldOriginAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (media.AssetMeta, storage.Backend, error) {
-	m, err := r.ResolveAssetMeta(ctx, assetID)
-	if err != nil {
-		return media.AssetMeta{}, nil, err
-	}
-	b, _ := r.BackendForURI(m.StorageURI)
-	return m, b, nil
+func (o *denyBackendOpener) BackendForURI(uri string) (storage.Backend, error) {
+	o.backendOpens.Add(1)
+	o.t.Errorf("unexpected BackendForURI(%q) during non-playback steady state", uri)
+	return o.origin, nil
 }
 
 type coldOriginCatalogRepo struct {
@@ -248,6 +228,19 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("put font blob: %v", err)
 	}
+	themeVideoBytes := []byte("fake-mp4-stage-preview-bytes")
+	themeVideoKey, _, err := memBlobs.Put(ctx, bytes.NewReader(themeVideoBytes))
+	if err != nil {
+		t.Fatalf("put stage preview blob: %v", err)
+	}
+	stagePreviewMtime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).UnixNano()
+	stagePreviews101 := []catalog.StagePreviewRecord{{
+		Slug:    "theme-video",
+		BlobKey: themeVideoKey,
+		Size:    int64(len(themeVideoBytes)),
+		MtimeNS: stagePreviewMtime,
+	}}
+	violationsBefore := storage.ColdOriginViolations()
 
 	// Mock TMDB server for pure online metadata_scrape.
 	var tmdbHits atomic.Int32
@@ -266,9 +259,51 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 	defer tmdbSrv.Close()
 
 	pool := pgtest.Open(t)
-	pgtest.SeedLibrary(t, pool, 1, "Movies", "movie", "/media/movies")
+	pgtest.SeedLibrary(t, pool, 1, "Movies", "movie", "file:///unmounted-nas/movies")
 	pgtest.SeedItem(t, pool, 101, 1, "movie", "Inception")
 	pgtest.SeedItem(t, pool, 102, 1, "movie", "Pending Movie")
+
+	spRaw, err := json.Marshal(stagePreviews101)
+	if err != nil {
+		t.Fatalf("marshal stage previews: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET stage_previews = $2::jsonb WHERE id = $1`, int64(101), string(spRaw)); err != nil {
+		t.Fatalf("seed stage_previews: %v", err)
+	}
+	streams1001, err := pg.EncodeAssetStreams([]pg.AssetStreamJSON{
+		{StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080},
+		{StreamIndex: 2, Kind: "subtitle", Codec: "webvtt", Language: "en", IsExternal: true, BlobKey: subKey},
+	})
+	if err != nil {
+		t.Fatalf("encode streams: %v", err)
+	}
+	atts1001, err := pg.EncodeAssetAttachments([]pg.AssetAttachmentJSON{
+		{Filename: media.TrickplayBIFFilename, MimeType: media.ContentTypeBIF, BlobKey: bifKey},
+		{Filename: "DemoFont.otf", MimeType: "font/otf", BlobKey: fontKey},
+	})
+	if err != nil {
+		t.Fatalf("encode attachments: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO media_assets (id, library_id, rel_path, file_size, mtime_ns, container, duration_ms, media_revision, status, probe_source, streams, attachments)
+		VALUES
+			(1001, 1, 'Inception (2010)/Inception.mp4', $1, 1000, 'mp4', 60000, 1, 'active', 'rust', $2::jsonb, $3::jsonb),
+			(1002, 1, 'Pending (2025)/Pending.mkv', $1, 1000, 'mkv', 0, 1, 'active', 'pending', '[]'::jsonb, '[]'::jsonb)`,
+		int64(1<<20), streams1001, atts1001,
+	); err != nil {
+		t.Fatalf("seed media_assets: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO media_versions (id, item_id, label, is_default, duration_ms, primary_asset_id)
+		VALUES (10, 101, '4K', true, 60000, 1001), (11, 102, 'default', true, 0, 1002)`); err != nil {
+		t.Fatalf("seed media_versions: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
+		VALUES (10, 0, 1001, 0, 60000), (11, 0, 1002, 0, 0)`); err != nil {
+		t.Fatalf("seed playable_segments: %v", err)
+	}
+
 	metaRepo := metadata.NewPGRepository(pool)
 	if _, err := metaRepo.Save(ctx, 101, metacodec.CanonicalMetadata{
 		Kind:        "movie",
@@ -294,6 +329,7 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 					DurationMS:    60_000,
 					PosterBlobKey: posterKey,
 				},
+				StagePreviews: stagePreviews101,
 				Versions: []catalog.MediaVersion{{
 					ID:        10,
 					ItemID:    101,
@@ -346,30 +382,8 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 	}
 
 	origin := &denyAllOriginBackend{t: t}
-	assetResolver := &coldOriginAssetResolver{
-		t:      t,
-		origin: origin,
-		assets: map[int64]media.AssetMeta{
-			1001: {
-				AssetID:       1001,
-				ItemID:        101,
-				LibraryID:     1,
-				StorageURI:    "file:///unmounted-nas/movies",
-				RelPath:       "Inception (2010)/Inception.mp4",
-				FileSize:      1 << 20,
-				Container:     "mp4",
-				DurationMS:    60_000,
-				MediaRevision: 1,
-				ProbeSource:   probe.SourceRust,
-				Video:         &media.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
-				Subtitles:     []media.SubtitleMeta{{Index: 2, Codec: "webvtt", Language: "en", IsExternal: true, BlobKey: subKey}},
-				Attachments: []media.AttachmentMeta{
-					{Filename: media.TrickplayBIFFilename, MimeType: media.ContentTypeBIF, BlobKey: bifKey},
-					{Filename: "DemoFont.otf", MimeType: "font/otf", BlobKey: fontKey},
-				},
-			},
-		},
-	}
+	denyOpener := &denyBackendOpener{t: t, origin: origin}
+	assetResolver := media.NewPGAssetResolver(pool, denyOpener)
 
 	memQueue := jobs.NewPGQueue(pool)
 	libStore := &coldOriginLibraryStore{next: 1}
@@ -414,9 +428,10 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 	defer func() { _ = node.Close(context.Background()) }()
 
 	adminUser, err := node.Identity().CreateUser(ctx, identity.CreateUserInput{
-		Username: "admin",
-		Password: "AdminPassword123!",
-		Role:     identity.RoleAdmin,
+		Username:      "admin",
+		Password:      "AdminPassword123!",
+		Role:          identity.RoleAdmin,
+		AllowDownload: true,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
@@ -445,7 +460,7 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		return rec
 	}
 
-	// 1. Native API v1 browse, search, settled detail, and pending detail.
+	// 1. Native API v1 browse, search, settled detail, pending detail, stage previews, timeline, and download URL signing.
 	for _, p := range []string{
 		"/api/v1/home",
 		"/admin/v1/libraries",
@@ -453,13 +468,39 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		"/api/v1/search?q=Inception",
 		"/api/v1/items/101",
 		"/api/v1/items/102",
+		"/api/v1/items/102/stage-previews",
+		"/api/v1/items/101/media-timeline?version_id=10&asset_id=1001",
+		"/api/v1/items/101/download",
 	} {
 		if rec := doHTTP(http.MethodGet, p, "", nil); rec.Code != http.StatusOK {
 			t.Fatalf("GET %s = %d: %s", p, rec.Code, rec.Body.String())
 		}
 	}
+	spRec := doHTTP(http.MethodGet, "/api/v1/items/101/stage-previews", "", nil)
+	if spRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/items/101/stage-previews = %d: %s", spRec.Code, spRec.Body.String())
+	}
+	var spResp struct {
+		Sources []struct {
+			Kind string `json:"kind"`
+			MIME string `json:"mime"`
+			URL  string `json:"url"`
+		} `json:"sources"`
+	}
+	if err := json.Unmarshal(spRec.Body.Bytes(), &spResp); err != nil {
+		t.Fatalf("decode stage-previews: %v", err)
+	}
+	if len(spResp.Sources) != 1 || spResp.Sources[0].Kind != "theme" || spResp.Sources[0].MIME != "video/mp4" || spResp.Sources[0].URL == "" {
+		t.Fatalf("unexpected stage-previews payload: %s", spRec.Body.String())
+	}
+	if rec := doHTTP(http.MethodGet, spResp.Sources[0].URL, "", nil); rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), themeVideoBytes) {
+		t.Fatalf("GET stage preview full = %d body=%q", rec.Code, rec.Body.String())
+	}
+	if rec := doHTTP(http.MethodGet, spResp.Sources[0].URL, "", map[string]string{"Range": "bytes=0-4"}); rec.Code != http.StatusPartialContent || rec.Body.String() != "fake-" {
+		t.Fatalf("GET stage preview range = %d body=%q", rec.Code, rec.Body.String())
+	}
 
-	// 2. Emby browse & detail (settled + pending).
+	// 2. Emby browse, detail (settled + pending), and PlaybackInfo?IsPlayback=false on pending item.
 	uidHex := emby.EncodeHex32(adminUser.ID)
 	embyHdr := map[string]string{"X-Emby-Token": tok}
 	for _, p := range []string{
@@ -472,8 +513,11 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 			t.Fatalf("GET %s = %d: %s", p, rec.Code, rec.Body.String())
 		}
 	}
+	if rec := doHTTP(http.MethodPost, "/emby/Items/"+emby.EncodeHex32(102)+"/PlaybackInfo?IsPlayback=false", `{}`, embyHdr); rec.Code != http.StatusOK {
+		t.Fatalf("POST Emby PlaybackInfo?IsPlayback=false = %d: %s", rec.Code, rec.Body.String())
+	}
 
-	// 3. MediaPlane pure hot-plane routes: Blob, Image resize, BIF, HLS subtitle, ASS font, L2-indexed Remux master & init.
+	// 3. MediaPlane pure hot-plane routes: Blob, Image resize, BIF, HLS subtitle, ASS font.
 	blobClaims := ticket.BlobClaims{UserID: adminUser.ID, SessionID: principal.SessionID, PolicyVersion: adminUser.PolicyVersion, AuthGen: adminUser.AuthGen}
 	blobURL, err := node.MediaPlane().SignedBlobURL(posterKey, blobClaims, time.Hour)
 	if err != nil {
@@ -509,18 +553,21 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		}
 	}
 
-	// 4. Admin operations: create library on unmounted path, edit metadata, export metadata, scrape metrics.
+	// 4. Admin operations: create library on unmounted path, edit metadata, scrape metrics.
 	if rec := doHTTP(http.MethodPost, "/admin/v1/libraries", `{"name":"Offline Archive","kind":"movie","storage_uri":"offline/movies"}`, nil); rec.Code != http.StatusCreated {
 		t.Fatalf("POST /admin/v1/libraries = %d: %s", rec.Code, rec.Body.String())
 	}
 	if rec := doHTTP(http.MethodPut, "/admin/v1/items/101/metadata", `{"metadata":{"kind":"movie","title":"Inception","release_year":2010,"overview":"Edited locally"}}`, nil); rec.Code != http.StatusOK {
 		t.Fatalf("PUT metadata = %d: %s", rec.Code, rec.Body.String())
 	}
-	if rec := doHTTP(http.MethodGet, "/admin/v1/metrics", "", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "goby_storage_posix_root_opens_total") {
-		t.Fatalf("GET /admin/v1/metrics = %d, missing goby_storage_posix_root_opens_total", rec.Code)
+	metricsRec := doHTTP(http.MethodGet, "/admin/v1/metrics", "", nil)
+	if metricsRec.Code != http.StatusOK ||
+		!strings.Contains(metricsRec.Body.String(), "goby_storage_posix_root_opens_total") ||
+		!strings.Contains(metricsRec.Body.String(), "goby_storage_cold_origin_violations_total") {
+		t.Fatalf("GET /admin/v1/metrics = %d, missing cold-origin storage metrics", metricsRec.Code)
 	}
 
-	// 5. Background jobs: pure online KindMetadataScrape + KindBlobGC + KindMetadataExport.
+	// 5. Background jobs: pure online KindMetadataScrape.
 	if _, _, err := node.Jobs().Enqueue(ctx, jobs.EnqueueRequest{
 		Kind:        jobs.KindMetadataScrape,
 		ResourceKey: "rescrape:item:101",
@@ -554,11 +601,14 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 		t.Fatal("expected KindMetadataScrape job to execute against mock TMDB")
 	}
 
-	// Hard invariant assertion: ZERO cold-origin backend opens and ZERO storage I/O calls.
-	if got := assetResolver.backendOpens.Load(); got != 0 {
+	// Hard invariant assertions: ZERO cold-origin backend opens, ZERO storage I/O calls, ZERO context violations.
+	if got := denyOpener.backendOpens.Load(); got != 0 {
 		t.Fatalf("expected 0 BackendForURI opens during steady state, got %d", got)
 	}
 	if got := origin.calls.Load(); got != 0 {
 		t.Fatalf("expected 0 cold-origin storage I/O calls during steady state, got %d", got)
+	}
+	if got := storage.ColdOriginViolations() - violationsBefore; got != 0 {
+		t.Fatalf("expected 0 cold-origin context violations during steady state, got %d", got)
 	}
 }

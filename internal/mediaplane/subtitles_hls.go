@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
+	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -67,6 +69,28 @@ func canServeHLSTextSubtitle(asset AssetMeta, sub SubtitleMeta) bool {
 		return true
 	}
 	return !sub.IsExternal && isMKVContainer(asset.Container, asset.RelPath)
+}
+
+// PlanLiveSubtitleURL returns an on-demand signed /media/v1 subtitle extraction
+// URL for an unextracted embedded Matroska text subtitle track so playback can
+// render subtitles immediately without pre-demuxing full MKV files during scan.
+func (s *Service) PlanLiveSubtitleURL(asset AssetMeta, sub SubtitleMeta, assetTicket string) string {
+	if s == nil || asset.AssetID <= 0 || assetTicket == "" || sub.IsExternal || sub.BlobKey != "" {
+		return ""
+	}
+	if !isMKVContainer(asset.Container, asset.RelPath) {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(sub.Codec)) {
+	case "ass", "ssa":
+		return fmt.Sprintf("/media/v1/assets/%d/sub/%d/sub.ass?%s=%s",
+			asset.AssetID, sub.Index, ticket.QueryParam, url.QueryEscape(assetTicket))
+	case "srt", "subrip", "vtt", "webvtt":
+		return fmt.Sprintf("/media/v1/assets/%d/sub/%d/sub.vtt?%s=%s",
+			asset.AssetID, sub.Index, ticket.QueryParam, url.QueryEscape(assetTicket))
+	default:
+		return ""
+	}
 }
 
 func (s *Service) buildMasterSubtitleRenditions(r *http.Request, asset AssetMeta, burnSubtitleIdx int) []hls.SubtitleRendition {
@@ -290,6 +314,29 @@ func (s *Service) ServeSubtitleVTT(
 	assetID int64,
 	track string,
 ) error {
+	return s.serveTextSubtitleTrack(ctx, w, r, assetID, track, "vtt")
+}
+
+// ServeSubtitleASS serves an ASS/SSA subtitle track from BlobStore or live
+// on-demand MKV cluster extraction, honoring ticket window offsets.
+func (s *Service) ServeSubtitleASS(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	assetID int64,
+	track string,
+) error {
+	return s.serveTextSubtitleTrack(ctx, w, r, assetID, track, "ass")
+}
+
+func (s *Service) serveTextSubtitleTrack(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	assetID int64,
+	track string,
+	outFormat string,
+) error {
 	subIdx, err := parseSubtitleTrackIndex(track)
 	if err != nil {
 		return err
@@ -308,6 +355,13 @@ func (s *Service) ServeSubtitleVTT(
 	if found == nil || !isHLSTextSubtitleCodec(found.Codec) {
 		return ErrTrackNotFound
 	}
+	if outFormat == "ass" {
+		switch strings.ToLower(strings.TrimSpace(found.Codec)) {
+		case "ass", "ssa":
+		default:
+			return ErrTrackNotFound
+		}
+	}
 
 	blobKey := ""
 	if blob.IsValidKey(found.BlobKey) && s.hasSubtitleBlobStore(found.IsExternal) {
@@ -323,7 +377,7 @@ func (s *Service) ServeSubtitleVTT(
 		Codec:         found.Codec,
 		BlobKey:       blobKey,
 		IsExternal:    found.IsExternal,
-		Format:        "vtt",
+		Format:        outFormat,
 		StartOffsetMS: win.startMS,
 		MaxBytes:      maxHLSSubtitleBytes,
 	}); err != nil {
