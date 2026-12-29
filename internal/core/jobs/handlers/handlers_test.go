@@ -1140,3 +1140,112 @@ func TestRunAssetLocalIngestRunsStep3ChaptersWhenAlreadyProbed(t *testing.T) {
 	}
 }
 
+type failingStatBackend struct {
+	storage.Backend
+	statErr error
+}
+
+func (b *failingStatBackend) Stat(_ context.Context, _ string) (storage.FileEntry, error) {
+	return storage.FileEntry{}, b.statErr
+}
+
+func TestLibraryScanClassifiesPermanentStorageErrors(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pool := pgtest.Open(t)
+	pgtest.SeedLibrary(t, pool, 1, "Movies", "movie", "/media/movies")
+	q := jobs.NewPGQueue(pool)
+	runner := jobs.NewRunner(q, jobs.RunnerConfig{
+		NodeID:              "test-node",
+		Concurrency:         1,
+		FallbackInterval:    10 * time.Millisecond,
+		MaintenanceInterval: time.Hour,
+		RetryBaseDelay:      time.Millisecond,
+	})
+
+	scanner := ingest.NewScanner(ingest.NewPGRepository(pool), q, nil, ingest.ScannerConfig{})
+	errBackend := &failingStatBackend{
+		Backend: storage.NewMemoryBackend(),
+		statErr: storage.ErrOutsideRoot,
+	}
+	defer func() { _ = errBackend.Close() }()
+
+	var resolverCalls atomic.Int32
+	RegisterAll(Deps{
+		NodeID:  "test-node",
+		Runner:  runner,
+		Scanner: scanner,
+		TargetResolver: func(_ context.Context, libraryID int64) (ingest.LibraryTarget, error) {
+			resolverCalls.Add(1)
+			if libraryID == 99 {
+				return ingest.LibraryTarget{}, storage.ErrOutsideRoot
+			}
+			return ingest.LibraryTarget{
+				LibraryID: libraryID,
+				Kind:      ingest.LibraryKindMovie,
+				Backend:   errBackend,
+			}, nil
+		},
+	})
+
+	runner.Start(ctx)
+	defer runner.Stop()
+
+	// 1. TargetResolver permanent confinement error fails immediately without retries.
+	id1, _, err := runner.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindLibraryScan,
+		ResourceKey: "scan:perm-target",
+		MaxAttempts: 5,
+		Payload:     map[string]any{"library_id": 99},
+	})
+	if err != nil {
+		t.Fatalf("enqueue target err scan: %v", err)
+	}
+	// 2. ScanDelta permanent storage error fails immediately without retries.
+	id2, _, err := runner.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindLibraryScan,
+		ResourceKey: "scan:perm-delta",
+		MaxAttempts: 5,
+		Payload: map[string]any{
+			"library_id":    1,
+			"changed_paths": []string{"escape-link.mkv"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("enqueue delta err scan: %v", err)
+	}
+
+	waitFailed := func(id int64) jobs.Job {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			list, lErr := q.ListRecent(ctx, 20, jobs.StateFailed, jobs.KindLibraryScan)
+			if lErr != nil {
+				t.Fatalf("q.ListRecent: %v", lErr)
+			}
+			for _, j := range list {
+				if j.ID == id {
+					return j
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		list, _ := q.ListRecent(ctx, 20, "", jobs.KindLibraryScan)
+		t.Fatalf("job %d did not fail immediately; recent=%+v", id, list)
+		return jobs.Job{}
+	}
+
+	j1 := waitFailed(id1)
+	if j1.Attempts != 1 {
+		t.Fatalf("target ErrOutsideRoot attempts = %d, want 1", j1.Attempts)
+	}
+	j2 := waitFailed(id2)
+	if j2.Attempts != 1 {
+		t.Fatalf("ScanDelta ErrOutsideRoot attempts = %d, want 1", j2.Attempts)
+	}
+	if got := resolverCalls.Load(); got != 2 {
+		t.Fatalf("TargetResolver calls = %d, want 2 (no retries)", got)
+	}
+}
+

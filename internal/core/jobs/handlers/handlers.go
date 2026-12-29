@@ -112,7 +112,7 @@ func RegisterAll(deps Deps) {
 		}
 		target, err := deps.TargetResolver(ctx, payload.LibraryID)
 		if err != nil {
-			return err
+			return classifyStorageErr(err)
 		}
 
 		var stats ingest.ScanStats
@@ -146,7 +146,7 @@ func RegisterAll(deps Deps) {
 					DeletedPaths: deleted,
 				})
 				if err != nil {
-					return err
+					return classifyStorageErr(err)
 				}
 			}
 		} else {
