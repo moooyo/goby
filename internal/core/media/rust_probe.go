@@ -309,6 +309,7 @@ func DecodeRustProbeResult(raw json.RawMessage, containerHint string) (probe.Ass
 		})
 	}
 
+	facts.AttachmentCount = max(doc.AttachmentCount, 0)
 	reorderDepth := max(doc.MaxVideoReorderDepth, 0)
 	return facts, reorderDepth, nil
 }

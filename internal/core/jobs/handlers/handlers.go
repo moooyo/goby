@@ -775,12 +775,13 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 
 	// 1. Authoritative Rust container header probe (if pending).
 	var (
-		probedChapters   []probe.ChapterFacts
-		probedStreams    []probe.StreamFacts
-		alreadyProbed    bool
-		probeFailed      bool
-		probeInvalidated bool
-		inlineSubItemID  int64
+		probedChapters    []probe.ChapterFacts
+		probedStreams     []probe.StreamFacts
+		probedAttachments int
+		alreadyProbed     bool
+		probeFailed       bool
+		probeInvalidated  bool
+		inlineSubItemID   int64
 	)
 	if payload.NeedsProbe && deps.Analyzer != nil && asset.AssetID > 0 &&
 		(asset.ProbeSource == probe.SourcePending || (asset.ProbeSource == "" && asset.Video == nil && len(asset.AudioTracks) == 0)) {
@@ -810,6 +811,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			alreadyProbed = true
 			probedChapters = probeRes.Facts.Chapters
 			probedStreams = probeRes.Facts.Streams
+			probedAttachments = probeRes.Facts.AttachmentCount
 			inlineSubItemID = probeRes.PrimaryItemID
 			if probeRes.Facts.Container != "" && asset.Container == "" {
 				asset.Container = probeRes.Facts.Container
@@ -850,7 +852,8 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			asset.ProbeSource != probe.SourceFailed &&
 			isMKVContainerHint(asset.Container, relPath) &&
 			hasEmbeddedASSTrack(asset, probedStreams) &&
-			!hasFontAttachmentMeta(asset) {
+			!hasFontAttachmentMeta(asset) &&
+			(!alreadyProbed || probedAttachments > 0) {
 			fontsUpdated, fontErr := deps.Subtitles.ExtractEmbeddedAttachments(ctx, backend, assetID, relPath, deps.ExternalSubtitleStore)
 			if fontErr != nil {
 				return classifyStorageErr(fontErr)

@@ -894,8 +894,9 @@ func TestRunAssetLocalIngestSkipsFullSubDemuxAndExtractsMKVHeaderFonts(t *testin
 		t.Fatalf("embedded SRT automatic local ingest err = %v, want nil (no full-file demux)", err)
 	}
 
-	// 2. MKV with embedded ASS track triggers header-only ExtractEmbeddedAttachments;
-	//    transient helper error propagates so AssetLocalIngestSweeper backs off and retries.
+	// 2. MKV with embedded ASS track and embedded attachments triggers header-only
+	//    ExtractEmbeddedAttachments; transient helper error propagates so
+	//    AssetLocalIngestSweeper backs off and retries.
 	assResolver := &countingAssetResolver{
 		backend: backend,
 		meta: media.AssetMeta{
@@ -911,9 +912,10 @@ func TestRunAssetLocalIngestSkipsFullSubDemuxAndExtractsMKVHeaderFonts(t *testin
 	assAnalyzer := media.NewAnalyzer(media.AnalyzerConfig{
 		Prober: &stubLocalIngestProber{
 			facts: probe.AssetFacts{
-				Container:   "mkv",
-				DurationMS:  60_000,
-				ProbeSource: probe.SourceRust,
+				Container:       "mkv",
+				DurationMS:      60_000,
+				ProbeSource:     probe.SourceRust,
+				AttachmentCount: 1,
 				Streams: []probe.StreamFacts{
 					{Index: 0, Kind: probe.KindVideo, Codec: "h264"},
 					{Index: 2, Kind: probe.KindSubtitle, Codec: "ass"},
@@ -938,6 +940,52 @@ func TestRunAssetLocalIngestSkipsFullSubDemuxAndExtractsMKVHeaderFonts(t *testin
 	})
 	if !errors.Is(err, gpupool.ErrHelperUnavailable) {
 		t.Fatalf("MKV ASS header font extraction err = %v, want ErrHelperUnavailable", err)
+	}
+
+	// 2b. MKV with embedded ASS track but AttachmentCount == 0 skips reopening the
+	//     file for ExtractEmbeddedAttachments completely.
+	assNoFontResolver := &countingAssetResolver{
+		backend: backend,
+		meta: media.AssetMeta{
+			AssetID:       92,
+			LibraryID:     3,
+			ItemID:        502,
+			RelPath:       "film.mkv",
+			Container:     "mkv",
+			MediaRevision: 1,
+			ProbeSource:   probe.SourcePending,
+		},
+	}
+	assNoFontAnalyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Prober: &stubLocalIngestProber{
+			facts: probe.AssetFacts{
+				Container:       "mkv",
+				DurationMS:      60_000,
+				ProbeSource:     probe.SourceRust,
+				AttachmentCount: 0,
+				Streams: []probe.StreamFacts{
+					{Index: 0, Kind: probe.KindVideo, Codec: "h264"},
+					{Index: 2, Kind: probe.KindSubtitle, Codec: "ass"},
+				},
+			},
+		},
+		ProbeRepo:     &stubLocalIngestProbeRepo{itemIDs: []int64{502}},
+		AssetResolver: assNoFontResolver,
+	})
+	if err := RunAssetLocalIngest(ctx, Deps{
+		AssetResolver:         assNoFontResolver,
+		Analyzer:              assNoFontAnalyzer,
+		Subtitles:             subPipe,
+		ExternalSubtitleStore: subStore,
+	}, ingest.AssetLocalIngestPayload{
+		LibraryID:     3,
+		AssetID:       92,
+		ItemID:        502,
+		RelPath:       "film.mkv",
+		MediaRevision: 1,
+		NeedsProbe:    true,
+	}); err != nil {
+		t.Fatalf("MKV ASS without attachments should skip ExtractEmbeddedAttachments, got err = %v", err)
 	}
 
 	// 3. Once font attachments are already persisted, retry skips attachment extraction cleanly.

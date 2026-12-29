@@ -53,6 +53,9 @@ func ComputeFingerprint(ra io.ReaderAt, size int64) (string, error) {
 		if ra == nil {
 			return "", errors.New("ingest: nil ReaderAt for non-empty file")
 		}
+		if size > 2*FingerprintWindowBytes {
+			hintRandomAccessReader(ra)
+		}
 
 		winSize := min(size, int64(FingerprintWindowBytes))
 		buf := sc.buf[:winSize]

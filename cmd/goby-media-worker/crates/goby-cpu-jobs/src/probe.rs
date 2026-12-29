@@ -1055,6 +1055,7 @@ pub fn run_probe(
         primary_is_hevc,
         primary_hevc_nal_len_size,
         header_delay,
+        attachment_count,
     ) = unsafe {
             let raw_format = if !(*fmt).iformat.is_null() {
                 cstr_to_string((*(*fmt).iformat).name)
@@ -1078,6 +1079,7 @@ pub fn run_probe(
 
             let nb_streams = (*fmt).nb_streams as usize;
             let mut streams = Vec::with_capacity(nb_streams);
+            let mut attachment_count: i32 = 0;
             let mut primary_video_idx: Option<i32> = None;
             let mut primary_video_pos: Option<usize> = None;
             let mut primary_need_interlace_probe = false;
@@ -1102,6 +1104,15 @@ pub fn run_probe(
                         }
                         ffi::AVMEDIA_TYPE_AUDIO => "audio",
                         ffi::AVMEDIA_TYPE_SUBTITLE => "subtitle",
+                        ffi::AVMEDIA_TYPE_ATTACHMENT => {
+                            if !(*par).extradata.is_null()
+                                && (*par).extradata_size > 0
+                                && !dict_get_string((*st).metadata, "filename").is_empty()
+                            {
+                                attachment_count = attachment_count.saturating_add(1);
+                            }
+                            continue;
+                        }
                         _ => continue,
                     };
 
@@ -1300,6 +1311,7 @@ pub fn run_probe(
                 primary_is_hevc,
                 primary_hevc_nal_len_size,
                 header_delay,
+                attachment_count,
             )
         };
 
@@ -1400,6 +1412,7 @@ pub fn run_probe(
         streams,
         chapters,
         max_video_reorder_depth,
+        attachment_count,
     };
 
     match serde_json::to_value(&result) {

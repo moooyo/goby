@@ -634,6 +634,8 @@ pub struct ProbeResult {
     pub streams: Vec<ProbeStreamFact>,
     pub chapters: Vec<ProbeChapterFact>,
     pub max_video_reorder_depth: i32,
+    #[serde(skip_serializing_if = "is_zero_i32")]
+    pub attachment_count: i32,
 }
 
 /// DetectedMarker describes an intro or credits marker returned by detect_markers or analyze_video.

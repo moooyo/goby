@@ -25,12 +25,13 @@ const (
 // AssetFacts holds protocol-neutral technical container facts extracted from a
 // media asset by the Rust media engine.
 type AssetFacts struct {
-	Container   string
-	DurationMS  int64
-	BitrateBPS  int64
-	ProbeSource string
-	Streams     []StreamFacts
-	Chapters    []ChapterFacts
+	Container       string
+	DurationMS      int64
+	BitrateBPS      int64
+	ProbeSource     string
+	AttachmentCount int
+	Streams         []StreamFacts
+	Chapters        []ChapterFacts
 }
 
 // StreamFacts describes one video, audio, or subtitle elementary stream.

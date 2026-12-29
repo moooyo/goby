@@ -228,6 +228,7 @@ type ProbeResult struct {
 	Streams              []ProbeStreamFact  `json:"streams"`
 	Chapters             []ProbeChapterFact `json:"chapters"`
 	MaxVideoReorderDepth int                `json:"max_video_reorder_depth"`
+	AttachmentCount      int                `json:"attachment_count,omitempty"`
 }
 
 // DetectedMarker describes an intro or credits marker returned by detect_markers or analyze_video.
