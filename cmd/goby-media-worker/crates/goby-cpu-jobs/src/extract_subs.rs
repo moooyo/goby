@@ -50,7 +50,7 @@ const MAX_SUBTITLE_STREAM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_JOB_SUBTITLE_BYTES: usize = 192 * 1024 * 1024;
 
 /// Hard per-attachment memory cap (32 MiB) matching Goby's Go-side attachment limit.
-const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn parse_extract_subs_spec(spec: Option<&RawValue>) -> Result<ExtractSubsSpec, WireError> {
     parse_raw_spec(spec, "extract_subs")
@@ -1116,7 +1116,7 @@ fn read_dict_string(dict: *const ffi::AVDictionary, key: &str) -> Option<String>
     }
 }
 
-fn infer_font_mime(filename: &str) -> &'static str {
+pub(crate) fn infer_font_mime(filename: &str) -> &'static str {
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".ttf") {
         "font/ttf"

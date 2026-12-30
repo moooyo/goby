@@ -101,6 +101,23 @@ impl Audio {
         })
     }
 
+    pub(crate) fn open_from_params(
+        codec_id: ffi::AVCodecID,
+        extradata: &[u8],
+        sample_rate: i32,
+        channels: i32,
+        time_base: ffi::AVRational,
+    ) -> Option<Self> {
+        let decoder = open_decoder_from_params(codec_id, extradata, sample_rate, channels, time_base)?;
+        Some(Self {
+            decoder,
+            time_base,
+            buckets: vec![Bucket::default(); BUCKETS],
+            next_pts_us: None,
+            invalid: false,
+        })
+    }
+
     pub(crate) fn flush_on_seek(&mut self) {
         unsafe {
             ffi::avcodec_flush_buffers(self.decoder.as_mut_ptr());
@@ -116,6 +133,34 @@ impl Audio {
         duration_us: i64,
     ) -> i64 {
         self.send(pkt, frame, origin_us, duration_us)
+    }
+
+    pub(crate) fn send_bytes(
+        &mut self,
+        pts: i64,
+        data: &[u8],
+        pkt: &mut AvPacket,
+        frame: &mut AvFrame,
+        origin_us: i64,
+        duration_us: i64,
+    ) -> i64 {
+        if self.invalid || data.is_empty() || data.len() > (i32::MAX as usize) {
+            return 0;
+        }
+        pkt.unref();
+        let rc = unsafe { ffi::av_new_packet(pkt.as_mut_ptr(), data.len() as std::ffi::c_int) };
+        if rc < 0 {
+            return 0;
+        }
+        unsafe {
+            let p = pkt.as_mut_ptr();
+            ptr::copy_nonoverlapping(data.as_ptr(), (*p).data, data.len());
+            (*p).pts = pts;
+            (*p).dts = pts;
+        }
+        let measured = self.send(pkt.as_ptr(), frame, origin_us, duration_us);
+        pkt.unref();
+        measured
     }
 
     pub(crate) fn is_invalid(&self) -> bool {
@@ -863,6 +908,44 @@ fn open_decoder(stream: &ffi::AVStream) -> Option<AvCodecCtx> {
             return None;
         }
         (*ctx).pkt_timebase = stream.time_base;
+        (*ctx).thread_count = 1;
+        (ffi::avcodec_open2(ctx, decoder, ptr::null_mut()) >= 0).then_some(context)
+    }
+}
+
+fn open_decoder_from_params(
+    codec_id: ffi::AVCodecID,
+    extradata: &[u8],
+    sample_rate: i32,
+    channels: i32,
+    time_base: ffi::AVRational,
+) -> Option<AvCodecCtx> {
+    unsafe {
+        let decoder = ffi::avcodec_find_decoder(codec_id);
+        if decoder.is_null() {
+            return None;
+        }
+        let mut context = AvCodecCtx::alloc(decoder)?;
+        let ctx = context.as_mut_ptr();
+        if !extradata.is_empty() {
+            let alloc_len = extradata
+                .len()
+                .checked_add(ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize)?;
+            let buf = ffi::av_mallocz(alloc_len) as *mut u8;
+            if buf.is_null() {
+                return None;
+            }
+            ptr::copy_nonoverlapping(extradata.as_ptr(), buf, extradata.len());
+            (*ctx).extradata = buf;
+            (*ctx).extradata_size = extradata.len() as std::ffi::c_int;
+        }
+        if sample_rate > 0 {
+            (*ctx).sample_rate = sample_rate;
+        }
+        if channels > 0 {
+            ffi::av_channel_layout_default(&mut (*ctx).ch_layout, channels.clamp(1, 16));
+        }
+        (*ctx).pkt_timebase = time_base;
         (*ctx).thread_count = 1;
         (ffi::avcodec_open2(ctx, decoder, ptr::null_mut()) >= 0).then_some(context)
     }

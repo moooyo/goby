@@ -4,20 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
-	"time"
 
-	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/probe"
-	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const (
 	timelineBucketCount = 1024
 	maxTimelineBytes    = 3 << 20
-	maxTimelineDuration = 6 * 60 * 60 * 1000
-	maxTimelineFileSize = 100 << 30
 )
 
 type timelineAnalysisStore interface {
@@ -113,56 +106,6 @@ func bitmapStreamExists(asset AssetMeta, index int) bool {
 func (a *Analyzer) storeInlineTimelineAnalysis(ctx context.Context, store timelineAnalysisStore, asset AssetMeta, raw []byte) (bool, error) {
 	if len(raw) == 0 || len(raw) > maxTimelineBytes || !validTimelineAnalysis(raw, asset) {
 		return false, nil
-	}
-	key, _, err := a.blobs.Put(ctx, bytes.NewReader(raw))
-	if err != nil {
-		return false, err
-	}
-	return store.StoreTimelineAnalysis(ctx, asset.AssetID, asset.MediaRevision, key)
-}
-
-// runTimelineAnalysis is invoked only by explicit, revision-pinned background media
-// analysis. Viewing the timeline never opens the source file or schedules a job.
-func (a *Analyzer) runTimelineAnalysis(ctx context.Context, store timelineAnalysisStore, asset AssetMeta, backend storage.Backend) (bool, error) {
-	if asset.DurationMS <= 0 || asset.DurationMS > maxTimelineDuration || asset.FileSize <= 0 || asset.FileSize > maxTimelineFileSize {
-		return false, nil
-	}
-	if len(asset.AudioTracks) == 0 {
-		eligible := false
-		for _, stream := range asset.Subtitles {
-			if bitmapStreamExists(asset, stream.Index) {
-				eligible = true
-				break
-			}
-		}
-		if !eligible {
-			return false, nil
-		}
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	file, sourceURL, cleanup, err := openRustMediaJobInput(ctx, a.rangeProxy, backend, asset.RelPath)
-	if err != nil {
-		return false, err
-	}
-	defer cleanup()
-	spec := helperwire.AnalyzeTimelineSpec{
-		JobID: fmt.Sprintf("timeline-%d", rustMediaJobSeq.Add(1)), InputURL: sourceURL, DurationMS: asset.DurationMS,
-	}
-	var raw []byte
-	_, err = a.bgPool.RunJobWithFDsInLane(ctx, helperwire.LaneBackground, helperwire.JobKindAnalyzeTimeline, spec, file, nil, true, func(r io.Reader) (bool, error) {
-		var readErr error
-		raw, readErr = io.ReadAll(io.LimitReader(r, maxTimelineBytes+1))
-		if len(raw) > maxTimelineBytes {
-			return false, fmt.Errorf("timeline artifact exceeds size limit")
-		}
-		return false, readErr
-	})
-	if err != nil {
-		return false, err
-	}
-	if !validTimelineAnalysis(raw, asset) {
-		return false, fmt.Errorf("invalid timeline artifact for asset %d", asset.AssetID)
 	}
 	key, _, err := a.blobs.Put(ctx, bytes.NewReader(raw))
 	if err != nil {

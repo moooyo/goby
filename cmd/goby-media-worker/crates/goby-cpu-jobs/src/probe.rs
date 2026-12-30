@@ -1,18 +1,20 @@
 use std::ffi::{c_char, c_int};
+use std::io::Write;
 use std::ptr;
 use std::sync::Arc;
 
 use serde_json::value::RawValue;
 
-use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobResult, WireError};
+use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobOutput, JobResult, WireError};
 pub use goby_helper_wire::{ProbeChapterFact, ProbeResult, ProbeSpec, ProbeStreamFact};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_nopts, ffi, pix_fmt_name, rational, AvCodecCtx, AvFormatInput,
-    AvFrame, AvPacket, OpenInput,
+    AvFrame, AvPacket, OpenInput, AVIO_RANDOM_SEEK_BUF_SIZE,
 };
 use goby_mediaframe::{find_annexb_start_code, strip_emulation_prevention, BitReader};
 
 use crate::demux_cache::normalize_lang;
+use crate::extract_subs::{infer_font_mime, write_attachment_record, MAX_ATTACHMENT_BYTES};
 use crate::{cstr_to_string, dict_get_string};
 
 /// Maximum number of video packets inspected when computing exact B-frame reorder depth.
@@ -1020,14 +1022,61 @@ pub fn parse_probe_spec(spec: Option<&RawValue>) -> Result<ProbeSpec, WireError>
     parse_raw_spec(spec, "probe")
 }
 
+/// Discards pre-declared subtitle, attachment, data, and cover-art streams on
+/// self-describing containers (Matroska/WebM, MP4/MOV) before `find_stream_info`
+/// so sparse bitmap subtitle tracks (e.g. Blu-ray PGS) never drag header probing
+/// across the full 5 MiB probesize window.
+unsafe fn prepare_probe_stream_info(fmt: *mut ffi::AVFormatContext) {
+    if fmt.is_null() || (*fmt).iformat.is_null() {
+        return;
+    }
+    let raw_format = cstr_to_string((*(*fmt).iformat).name);
+    let container = normalize_container(&raw_format);
+    if !matches!(container.as_str(), "mkv" | "webm" | "mp4") {
+        return;
+    }
+    if !(*fmt).streams.is_null() {
+        let nb = (*fmt).nb_streams as usize;
+        for i in 0..nb {
+            let st = *(*fmt).streams.add(i);
+            if st.is_null() || (*st).codecpar.is_null() {
+                continue;
+            }
+            let par = (*st).codecpar;
+            let discard = match (*par).codec_type {
+                ffi::AVMEDIA_TYPE_SUBTITLE
+                | ffi::AVMEDIA_TYPE_ATTACHMENT
+                | ffi::AVMEDIA_TYPE_DATA => true,
+                ffi::AVMEDIA_TYPE_VIDEO => is_attached_pic_disposition((*st).disposition),
+                _ => false,
+            };
+            if discard {
+                (*st).discard = ffi::AVDISCARD_ALL;
+            }
+        }
+    }
+    const PROBE_MAX_BYTES: i64 = 2 * 1024 * 1024;
+    const PROBE_MAX_ANALYZE_US: i64 = 2_000_000;
+    if (*fmt).probesize <= 0 || (*fmt).probesize > PROBE_MAX_BYTES {
+        (*fmt).probesize = PROBE_MAX_BYTES;
+    }
+    if (*fmt).max_analyze_duration <= 0 || (*fmt).max_analyze_duration > PROBE_MAX_ANALYZE_US {
+        (*fmt).max_analyze_duration = PROBE_MAX_ANALYZE_US;
+    }
+}
+
 /// video reorder depth via libavformat without spawning external processes.
 pub fn run_probe(
     spec: &ProbeSpec,
     in_source: Option<JobInput>,
+    mut out_file: Option<&mut JobOutput>,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
-    let mut input = match AvFormatInput::open(
+    crate::bif::hint_random_access_input(in_source.as_ref());
+
+    let mut input = match AvFormatInput::open_headers_with_avio_buf_size(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
+        AVIO_RANDOM_SEEK_BUF_SIZE,
         cancel,
     ) {
         Ok(v) => v,
@@ -1038,6 +1087,16 @@ pub fn run_probe(
             return (job_res, None);
         }
     };
+
+    unsafe {
+        prepare_probe_stream_info(input.as_mut_ptr());
+    }
+    if let Err(mut job_res) = input.find_stream_info() {
+        if job_res.code == "input_open_failed" || job_res.code == "probe_failed" {
+            job_res.fallback_ok = false;
+        }
+        return (job_res, None);
+    }
 
     let fmt = input.as_mut_ptr();
     let nopts = av_nopts();
@@ -1056,6 +1115,7 @@ pub fn run_probe(
         primary_hevc_nal_len_size,
         header_delay,
         attachment_count,
+        has_embedded_ass,
     ) = unsafe {
             let raw_format = if !(*fmt).iformat.is_null() {
                 cstr_to_string((*(*fmt).iformat).name)
@@ -1080,6 +1140,7 @@ pub fn run_probe(
             let nb_streams = (*fmt).nb_streams as usize;
             let mut streams = Vec::with_capacity(nb_streams);
             let mut attachment_count: i32 = 0;
+            let mut has_embedded_ass = false;
             let mut primary_video_idx: Option<i32> = None;
             let mut primary_video_pos: Option<usize> = None;
             let mut primary_need_interlace_probe = false;
@@ -1107,6 +1168,7 @@ pub fn run_probe(
                         ffi::AVMEDIA_TYPE_ATTACHMENT => {
                             if !(*par).extradata.is_null()
                                 && (*par).extradata_size > 0
+                                && ((*par).extradata_size as usize) <= MAX_ATTACHMENT_BYTES
                                 && !dict_get_string((*st).metadata, "filename").is_empty()
                             {
                                 attachment_count = attachment_count.saturating_add(1);
@@ -1118,6 +1180,9 @@ pub fn run_probe(
 
                     let raw_codec = cstr_to_string(ffi::avcodec_get_name((*par).codec_id));
                     let codec = normalize_codec_name(&raw_codec);
+                    if kind == "subtitle" && codec == "ass" {
+                        has_embedded_ass = true;
+                    }
                     let profile =
                         cstr_to_string(ffi::avcodec_profile_name((*par).codec_id, (*par).profile));
 
@@ -1312,8 +1377,82 @@ pub fn run_probe(
                 primary_hevc_nal_len_size,
                 header_delay,
                 attachment_count,
+                has_embedded_ass,
             )
         };
+
+    // Emit already-loaded MKV font attachments inline while header extradata is hot,
+    // eliminating a second full open + 30-80 MiB font read from NAS during local ingest.
+    if spec.extract_attachments {
+        if let Some(ref mut out) = out_file {
+            if has_embedded_ass && attachment_count > 0 {
+                let nb_streams = unsafe { (*fmt).nb_streams };
+                for idx in 0..nb_streams {
+                    if cancel.is_canceled_or_shutdown() {
+                        return (JobResult::canceled(0), None);
+                    }
+                    let st = unsafe { *(*fmt).streams.add(idx as usize) };
+                    if st.is_null() {
+                        continue;
+                    }
+                    let par = unsafe { (*st).codecpar };
+                    if par.is_null() || unsafe { (*par).codec_type } != ffi::AVMEDIA_TYPE_ATTACHMENT
+                    {
+                        continue;
+                    }
+                    let extradata = unsafe { (*par).extradata };
+                    let extradata_size = unsafe { (*par).extradata_size };
+                    if extradata.is_null()
+                        || extradata_size <= 0
+                        || (extradata_size as usize) > MAX_ATTACHMENT_BYTES
+                    {
+                        continue;
+                    }
+                    let filename = unsafe { dict_get_string((*st).metadata, "filename") };
+                    if filename.is_empty() {
+                        continue;
+                    }
+                    let mime = {
+                        let m = unsafe { dict_get_string((*st).metadata, "mimetype") };
+                        if m.is_empty() {
+                            infer_font_mime(&filename).to_string()
+                        } else {
+                            m
+                        }
+                    };
+                    let data = unsafe { std::slice::from_raw_parts(extradata, extradata_size as usize) };
+                    if let Err(e) =
+                        write_attachment_record(*out, idx as i32, &filename, &mime, data)
+                    {
+                        if cancel.is_canceled_or_shutdown() {
+                            return (JobResult::canceled(0), None);
+                        }
+                        return (
+                            JobResult::error(
+                                "output_write_failed",
+                                true,
+                                format!("failed to write inline probe attachment: {}", e),
+                            ),
+                            None,
+                        );
+                    }
+                }
+            }
+            if let Err(e) = out.flush() {
+                if cancel.is_canceled_or_shutdown() {
+                    return (JobResult::canceled(0), None);
+                }
+                return (
+                    JobResult::error(
+                        "output_write_failed",
+                        true,
+                        format!("failed to flush inline probe attachment stream: {}", e),
+                    ),
+                    None,
+                );
+            }
+        }
+    }
 
     let mut collected_pts = Vec::new();
     if let (Some(v_idx), Some(v_pos)) = (primary_video_idx, primary_video_pos) {

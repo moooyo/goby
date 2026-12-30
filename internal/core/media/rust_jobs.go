@@ -226,6 +226,16 @@ func openRustMediaJobInput(
 	backend storage.Backend,
 	relPath string,
 ) (inFile *os.File, rangeURL string, cleanup func(), err error) {
+	return openRustMediaJobInputWithMode(ctx, proxy, backend, relPath, false)
+}
+
+func openRustMediaJobInputWithMode(
+	ctx context.Context,
+	proxy *LoopbackRangeProxy,
+	backend storage.Backend,
+	relPath string,
+	randomSeek bool,
+) (inFile *os.File, rangeURL string, cleanup func(), err error) {
 	if backend == nil {
 		return nil, "", nil, errors.New("rust_media_jobs: nil storage backend")
 	}
@@ -245,7 +255,16 @@ func openRustMediaJobInput(
 	}
 
 	if storage.BackendProfile(backend) == storage.ProfileRemoteObject {
-		u, release, rerr := proxy.Register(ctx, backend, relPath)
+		var (
+			u       string
+			release func()
+			rerr    error
+		)
+		if randomSeek {
+			u, release, rerr = proxy.RegisterChunked(ctx, backend, relPath, DefaultRemoteRandomSeekChunkBytes)
+		} else {
+			u, release, rerr = proxy.Register(ctx, backend, relPath)
+		}
 		if rerr != nil {
 			return nil, "", nil, rerr
 		}
@@ -351,7 +370,7 @@ func RunBuildBIF(
 		width = DefaultRustBIFWidth
 	}
 
-	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, proxy, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInputWithMode(ctx, proxy, backend, relPath, true)
 	if err != nil {
 		return nil, err
 	}
@@ -412,7 +431,7 @@ func RunDetectMarkers(
 	if pool == nil || !pool.Enabled() {
 		return nil, fmt.Errorf("%w: background helper pool disabled", gpupool.ErrHelperUnavailable)
 	}
-	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, proxy, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInputWithMode(ctx, proxy, backend, relPath, true)
 	if err != nil {
 		return nil, err
 	}
@@ -477,7 +496,7 @@ func RunAnalyzeVideo(
 		width = DefaultRustBIFWidth
 	}
 
-	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, proxy, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInputWithMode(ctx, proxy, backend, relPath, true)
 	if err != nil {
 		return nil, RustAnalyzeVideoOutput{}, err
 	}

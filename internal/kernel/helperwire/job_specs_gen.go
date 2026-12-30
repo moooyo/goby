@@ -9,10 +9,11 @@ import (
 
 // ProbeSpec is the request payload for op: "run", kind: "probe".
 type ProbeSpec struct {
-	JobID            string `json:"job_id,omitempty"`
-	InputURL         string `json:"input_url,omitempty"`
-	InputFormat      string `json:"input_format,omitempty"`
-	ScanReorderDepth bool   `json:"scan_reorder_depth,omitempty"`
+	JobID              string `json:"job_id,omitempty"`
+	InputURL           string `json:"input_url,omitempty"`
+	InputFormat        string `json:"input_format,omitempty"`
+	ScanReorderDepth   bool   `json:"scan_reorder_depth,omitempty"`
+	ExtractAttachments bool   `json:"extract_attachments,omitempty"`
 }
 
 // ExtractSubsSpec is the request payload for op: "run", kind: "extract_subs".

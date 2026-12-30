@@ -23,6 +23,12 @@ const (
 	remoteRangeBridgeNonceBytes    = 32 // 256-bit per-job nonce
 	remoteRangeBridgeCopyBufBytes  = 64 << 10
 	remoteRangeBridgeHeaderTimeout = 5 * time.Second
+
+	// DefaultRemoteRandomSeekChunkBytes caps each upstream S3/WebDAV OpenRange
+	// fetch for random-seek background jobs (analyze_video, probe, build_bif,
+	// detect_markers) so open-ended FFmpeg HTTP ranges ("bytes=X-") never stream
+	// multi-MiB tails before seek aborts and keep upstream Keep-Alive connections reusable.
+	DefaultRemoteRandomSeekChunkBytes int64 = 256 << 10
 )
 
 var remoteRangeBridgeBufPool = sync.Pool{
@@ -33,15 +39,16 @@ var remoteRangeBridgeBufPool = sync.Pool{
 }
 
 type rangeProxyLease struct {
-	nonce       string
-	size        int64
-	contentType string
-	ra          io.ReaderAt
-	backend     storage.Backend
-	relPath     string
-	ctx         context.Context
-	cancel      context.CancelFunc
-	closeReader func() error
+	nonce                 string
+	size                  int64
+	contentType           string
+	ra                    io.ReaderAt
+	backend               storage.Backend
+	relPath               string
+	maxUpstreamChunkBytes int64
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	closeReader           func() error
 
 	mu     sync.Mutex
 	active int
@@ -195,6 +202,32 @@ func (p *LoopbackRangeProxy) Register(
 	backend storage.Backend,
 	relPath string,
 ) (rawURL string, release func(), err error) {
+	return p.registerBackendLease(ctx, backend, relPath, 0)
+}
+
+// RegisterChunked opens a lease on a remote object whose upstream backend reads
+// are capped to bounded chunkBytes fetches (defaulting to
+// DefaultRemoteRandomSeekChunkBytes when chunkBytes <= 0). Random-seek FFmpeg
+// jobs that issue open-ended "Range: bytes=X-" requests still see standard HTTP
+// 206 responses while upstream S3/WebDAV only serves bounded chunks lazily.
+func (p *LoopbackRangeProxy) RegisterChunked(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	chunkBytes int64,
+) (rawURL string, release func(), err error) {
+	if chunkBytes <= 0 {
+		chunkBytes = DefaultRemoteRandomSeekChunkBytes
+	}
+	return p.registerBackendLease(ctx, backend, relPath, chunkBytes)
+}
+
+func (p *LoopbackRangeProxy) registerBackendLease(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	maxUpstreamChunkBytes int64,
+) (rawURL string, release func(), err error) {
 	if p == nil {
 		return "", nil, errors.New("media: nil loopback range proxy")
 	}
@@ -228,13 +261,14 @@ func (p *LoopbackRangeProxy) Register(
 
 	leaseCtx, leaseCancel := context.WithCancel(context.Background())
 	lease := &rangeProxyLease{
-		nonce:       nonce,
-		size:        st.Size,
-		contentType: "application/octet-stream",
-		backend:     backend,
-		relPath:     resolvedPath,
-		ctx:         leaseCtx,
-		cancel:      leaseCancel,
+		nonce:                 nonce,
+		size:                  st.Size,
+		contentType:           "application/octet-stream",
+		backend:               backend,
+		relPath:               resolvedPath,
+		maxUpstreamChunkBytes: maxUpstreamChunkBytes,
+		ctx:                   leaseCtx,
+		cancel:                leaseCancel,
 	}
 	return p.insertLease(lease)
 }
@@ -366,6 +400,10 @@ func (p *LoopbackRangeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		reqCtx, reqCancel := leaseRequestContext(r.Context(), lease.ctx)
 		defer reqCancel()
+		if lease.maxUpstreamChunkBytes > 0 {
+			serveChunkedBackendRange(reqCtx, w, lease, http.StatusOK, "", 0, lease.size)
+			return
+		}
 		rc, err := lease.backend.OpenRange(reqCtx, lease.relPath, 0, lease.size)
 		if err != nil {
 			writeBridgeUpstreamError(w, err)
@@ -403,6 +441,10 @@ func (p *LoopbackRangeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	reqCtx, reqCancel := leaseRequestContext(r.Context(), lease.ctx)
 	defer reqCancel()
+	if lease.maxUpstreamChunkBytes > 0 {
+		serveChunkedBackendRange(reqCtx, w, lease, http.StatusPartialContent, contentRange, start, length)
+		return
+	}
 	rc, err := lease.backend.OpenRange(reqCtx, lease.relPath, start, length)
 	if err != nil {
 		writeBridgeUpstreamError(w, err)
@@ -414,6 +456,61 @@ func (p *LoopbackRangeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	w.WriteHeader(http.StatusPartialContent)
 	copyBridgeStream(w, io.LimitReader(rc, length))
+}
+
+func serveChunkedBackendRange(
+	ctx context.Context,
+	w http.ResponseWriter,
+	lease *rangeProxyLease,
+	statusCode int,
+	contentRange string,
+	offset, length int64,
+) {
+	bufPtr := remoteRangeBridgeBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer remoteRangeBridgeBufPool.Put(bufPtr)
+
+	flusher, _ := w.(http.Flusher)
+	chunkSize := lease.maxUpstreamChunkBytes
+	if chunkSize <= 0 {
+		chunkSize = DefaultRemoteRandomSeekChunkBytes
+	}
+
+	cur := offset
+	rem := length
+	headersWritten := false
+	for rem > 0 {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		want := min(rem, chunkSize)
+		rc, err := lease.backend.OpenRange(ctx, lease.relPath, cur, want)
+		if err != nil {
+			if !headersWritten {
+				writeBridgeUpstreamError(w, err)
+			}
+			return
+		}
+		if !headersWritten {
+			if contentRange != "" {
+				w.Header().Set("Content-Range", contentRange)
+			}
+			w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+			w.WriteHeader(statusCode)
+			headersWritten = true
+		}
+
+		copied, copyErr := io.CopyBuffer(w, io.LimitReader(rc, want), buf)
+		_ = rc.Close()
+		cur += copied
+		rem -= copied
+		if copyErr != nil || copied < want {
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
 }
 
 func leaseRequestContext(parent, leaseCtx context.Context) (context.Context, context.CancelFunc) {

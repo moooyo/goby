@@ -774,14 +774,18 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 	}
 
 	// 1. Authoritative Rust container header probe (if pending).
+	previouslyProbed := asset.ProbeSource != "" && asset.ProbeSource != probe.SourcePending
 	var (
-		probedChapters    []probe.ChapterFacts
-		probedStreams     []probe.StreamFacts
-		probedAttachments int
-		alreadyProbed     bool
-		probeFailed       bool
-		probeInvalidated  bool
-		inlineSubItemID   int64
+		probedChapters      []probe.ChapterFacts
+		probedStreams       []probe.StreamFacts
+		probedAttachments   int
+		probeExtractedFonts []media.ExtractedFont
+		probeFontsHandled   bool
+		probeFontsPersisted bool
+		alreadyProbed       bool
+		probeFailed         bool
+		probeInvalidated    bool
+		inlineSubItemID     int64
 	)
 	if payload.NeedsProbe && deps.Analyzer != nil && asset.AssetID > 0 &&
 		(asset.ProbeSource == probe.SourcePending || (asset.ProbeSource == "" && asset.Video == nil && len(asset.AudioTracks) == 0)) {
@@ -812,6 +816,9 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			probedChapters = probeRes.Facts.Chapters
 			probedStreams = probeRes.Facts.Streams
 			probedAttachments = probeRes.Facts.AttachmentCount
+			probeExtractedFonts = probeRes.ExtractedFonts
+			probeFontsHandled = probeRes.FontsHandled
+			probeFontsPersisted = probeRes.FontsPersisted
 			inlineSubItemID = probeRes.PrimaryItemID
 			if probeRes.Facts.Container != "" && asset.Container == "" {
 				asset.Container = probeRes.Facts.Container
@@ -822,6 +829,9 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			if probeRes.PrimaryItemID > 0 && asset.ItemID <= 0 {
 				asset.ItemID = probeRes.PrimaryItemID
 			}
+		} else if probeRes.ObservedNonPending {
+			alreadyProbed = true
+			probeFontsHandled = probeRes.FontsHandled
 		}
 	}
 
@@ -848,8 +858,18 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 				subChanged = true
 			}
 		}
-		if deps.ExternalSubtitleStore != nil &&
+		if len(probeExtractedFonts) > 0 && !probeFontsPersisted && deps.ExternalSubtitleStore != nil {
+			fontsUpdated, fontErr := deps.Subtitles.PersistExtractedFonts(ctx, assetID, probeExtractedFonts, deps.ExternalSubtitleStore)
+			if fontErr != nil {
+				return classifyStorageErr(fontErr)
+			}
+			if fontsUpdated {
+				subChanged = true
+			}
+		} else if deps.ExternalSubtitleStore != nil &&
 			asset.ProbeSource != probe.SourceFailed &&
+			!probeFontsHandled &&
+			!previouslyProbed &&
 			isMKVContainerHint(asset.Container, relPath) &&
 			hasEmbeddedASSTrack(asset, probedStreams) &&
 			!hasFontAttachmentMeta(asset) &&
@@ -872,24 +892,26 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 		if len(chapters) == 0 {
 			chapters = loadExistingContainerChapters(ctx, deps.Catalog, firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID), asset.AssetID)
 		}
-		markersUpdated, mErr := deps.Analyzer.PersistContainerChapters(
-			ctx,
-			asset.AssetID,
-			backend,
-			asset.RelPath,
-			chapters,
-			alreadyProbed,
-			deps.ExternalSubtitleStore,
-		)
-		if mErr != nil && deps.Logger != nil {
-			deps.Logger.Debug("background container chapter promotion skipped",
-				"asset_id", asset.AssetID,
-				"rel_path", asset.RelPath,
-				"err", mErr,
+		if len(chapters) > 0 || !previouslyProbed {
+			markersUpdated, mErr := deps.Analyzer.PersistContainerChapters(
+				ctx,
+				asset.AssetID,
+				backend,
+				asset.RelPath,
+				chapters,
+				alreadyProbed,
+				deps.ExternalSubtitleStore,
 			)
-		}
-		if markersUpdated {
-			markersChanged = true
+			if mErr != nil && deps.Logger != nil {
+				deps.Logger.Debug("background container chapter promotion skipped",
+					"asset_id", asset.AssetID,
+					"rel_path", asset.RelPath,
+					"err", mErr,
+				)
+			}
+			if markersUpdated {
+				markersChanged = true
+			}
 		}
 	}
 

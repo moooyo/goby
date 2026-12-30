@@ -152,7 +152,8 @@
         { "go": "JobID", "json": "job_id", "go_type": "string", "rust_type": "String", "omit_empty": true },
         { "go": "InputURL", "json": "input_url", "go_type": "string", "rust_type": "String", "omit_empty": true },
         { "go": "InputFormat", "json": "input_format", "go_type": "string", "rust_type": "String", "omit_empty": true },
-        { "go": "ScanReorderDepth", "json": "scan_reorder_depth", "go_type": "bool", "rust_type": "bool", "omit_empty": true }
+        { "go": "ScanReorderDepth", "json": "scan_reorder_depth", "go_type": "bool", "rust_type": "bool", "omit_empty": true },
+        { "go": "ExtractAttachments", "json": "extract_attachments", "go_type": "bool", "rust_type": "bool", "omit_empty": true }
       ]
     },
     {

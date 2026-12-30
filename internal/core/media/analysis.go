@@ -45,6 +45,9 @@ type ProbeFlightResult struct {
 	EmbeddedSubIndices []int
 	PrimaryItemID      int64
 	ItemIDs            []int64
+	ExtractedFonts     []ExtractedFont
+	FontsHandled       bool
+	FontsPersisted     bool
 }
 
 // AnalyzerConfig configures an Analyzer coordinating on-demand probing,
@@ -241,6 +244,7 @@ func (a *Analyzer) RunMediaAnalysis(
 		// without opening storage so we never re-probe an already-probed asset.
 		if metaResolver, ok := a.assetResolver.(AssetMetaResolver); ok && payload.AssetID > 0 {
 			if meta, merr := metaResolver.ResolveAssetMeta(ctx, payload.AssetID); merr == nil {
+				asset = meta
 				durationMS = meta.DurationMS
 				probeSource = meta.ProbeSource
 				if libraryKind == "" {
@@ -277,6 +281,12 @@ func (a *Analyzer) RunMediaAnalysis(
 
 	const minAutoMarkerDurationMS = 180_000
 	alreadyProbed := probeSource != "" && probeSource != probe.SourcePending
+	// Music libraries and probed audio-only containers have no video keyframes
+	// for trickplay BIF or visual intro/credits markers; skip before opening storage.
+	if libraryKind == ingest.LibraryKindMusic ||
+		(alreadyProbed && asset.Video == nil && isAudioOnlyRelPathOrContainer(asset.Container, relPath)) {
+		return nil
+	}
 	// Movies rely on container chapters rather than black-frame intro/credits scans,
 	// avoiding extra seeks and false-positive studio-logo intro markers.
 	wantMarkers := (durationMS <= 0 || durationMS >= minAutoMarkerDurationMS) && libraryKind != ingest.LibraryKindMovie
@@ -301,6 +311,10 @@ func (a *Analyzer) RunMediaAnalysis(
 			wantMarkers,
 		)
 		if rustErr != nil {
+			var jobErr gpupool.JobError
+			if errors.As(rustErr, &jobErr) && jobErr.Code == "invalid_stream" {
+				return jobs.PermanentError(fmt.Errorf("jobs: analyze video (BIF + markers) via Rust media engine for asset %d: %w", payload.AssetID, rustErr))
+			}
 			return fmt.Errorf("jobs: analyze video (BIF + markers) via Rust media engine for asset %d: %w", payload.AssetID, rustErr)
 		}
 		bifBytes = rawBIF
@@ -383,26 +397,27 @@ func (a *Analyzer) RunMediaAnalysis(
 		}
 	}
 
-	if updated {
-		InvalidateAssetAndItems(ctx, a.assetResolver, a.catalog, a.notifier, payload.AssetID, libraryID, 0, "media_analysis")
-	}
-	if payload.MediaRevision > 0 && ranFused && store != nil && a.blobs != nil {
+	if payload.MediaRevision > 0 && ranFused && store != nil && a.blobs != nil && analysisOut.TimelineJSON != "" {
 		current, err := store.AssetAnalysisCurrent(ctx, asset.AssetID, asset.MediaRevision)
 		if err != nil || !current {
+			if updated {
+				InvalidateAssetAndItems(ctx, a.assetResolver, a.catalog, a.notifier, payload.AssetID, libraryID, 0, "media_analysis")
+			}
 			return err
 		}
-		var published bool
-		if analysisOut.TimelineJSON != "" {
-			published, err = a.storeInlineTimelineAnalysis(ctx, store, asset, []byte(analysisOut.TimelineJSON))
-		} else {
-			published, err = a.runTimelineAnalysis(ctx, store, asset, backend)
-		}
+		published, err := a.storeInlineTimelineAnalysis(ctx, store, asset, []byte(analysisOut.TimelineJSON))
 		if err != nil {
+			if updated {
+				InvalidateAssetAndItems(ctx, a.assetResolver, a.catalog, a.notifier, payload.AssetID, libraryID, 0, "media_analysis")
+			}
 			return fmt.Errorf("jobs: analyze timeline for asset %d: %w", asset.AssetID, err)
 		}
 		if published {
-			InvalidateAssetAndItems(ctx, a.assetResolver, a.catalog, a.notifier, asset.AssetID, libraryID, 0, "media_timeline")
+			updated = true
 		}
+	}
+	if updated {
+		InvalidateAssetAndItems(ctx, a.assetResolver, a.catalog, a.notifier, payload.AssetID, libraryID, 0, "media_analysis")
 	}
 	return nil
 }
@@ -519,8 +534,26 @@ func (a *Analyzer) EnsureAssetProbedEx(
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	type attachmentProber interface {
+		ProbeWithAttachments(context.Context, storage.Backend, string) (probe.AssetFacts, []ExtractedFont, bool, error)
+	}
+
 	run := func(flightCtx context.Context) (ProbeFlightResult, error) {
-		facts, err := a.mediaProber.Probe(flightCtx, backend, relPath)
+		var (
+			facts          probe.AssetFacts
+			extractedFonts []ExtractedFont
+			fontsHandled   bool
+			err            error
+		)
+		if isMKVRelPathOrContainer("", relPath) {
+			if ap, ok := a.mediaProber.(attachmentProber); ok {
+				facts, extractedFonts, fontsHandled, err = ap.ProbeWithAttachments(flightCtx, backend, relPath)
+			} else {
+				facts, err = a.mediaProber.Probe(flightCtx, backend, relPath)
+			}
+		} else {
+			facts, err = a.mediaProber.Probe(flightCtx, backend, relPath)
+		}
 		if err != nil {
 			if !isTransientProbeError(err) {
 				if ok, merr := a.probeRepo.MarkAssetProbeFailed(flightCtx, assetID, mediaRevision); merr == nil {
@@ -550,15 +583,34 @@ func (a *Analyzer) EnsureAssetProbedEx(
 		}
 		if !updated {
 			InvalidateAssetAndItems(flightCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, 0, "rust_probe")
-			return ProbeFlightResult{Facts: facts, ObservedNonPending: true}, nil
+			return ProbeFlightResult{
+				Facts:              facts,
+				ObservedNonPending: true,
+				ExtractedFonts:     extractedFonts,
+				FontsHandled:       fontsHandled,
+			}, nil
 		}
 		var (
 			embeddedSubIndices []int
 			primaryItemID      int64
+			fontsPersisted     bool
 		)
 		if updated {
 			if len(itemIDs) > 0 {
 				primaryItemID = itemIDs[0]
+			}
+			if len(extractedFonts) > 0 && a.blobs != nil && a.attachmentStore != nil {
+				if perr := a.persistExtractedFonts(flightCtx, assetID, extractedFonts); perr != nil {
+					if a.logger != nil {
+						a.logger.Warn("inline probe font attachment persistence skipped",
+							"asset_id", assetID,
+							"rel_path", relPath,
+							"err", perr,
+						)
+					}
+				} else {
+					fontsPersisted = true
+				}
 			}
 			// UpdateAssetProbeFacts already persisted container chapters (including
 			// promoted intro/credits markers) atomically in the same transaction;
@@ -597,6 +649,9 @@ func (a *Analyzer) EnsureAssetProbedEx(
 			EmbeddedSubIndices: embeddedSubIndices,
 			PrimaryItemID:      primaryItemID,
 			ItemIDs:            itemIDs,
+			ExtractedFonts:     extractedFonts,
+			FontsHandled:       fontsHandled,
+			FontsPersisted:     fontsPersisted,
 		}, nil
 	}
 
@@ -740,6 +795,53 @@ func isMKVRelPathOrContainer(container, relPath string) bool {
 	default:
 		return false
 	}
+}
+
+func isAudioOnlyRelPathOrContainer(container, relPath string) bool {
+	key := strings.ToLower(strings.TrimSpace(container))
+	if key == "" {
+		key = strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), ".")
+	}
+	switch key {
+	case "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac", "wav", "aiff", "aif", "wma", "alac", "ape", "wv", "dsf", "dff", "mka":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *Analyzer) persistExtractedFonts(
+	ctx context.Context,
+	assetID int64,
+	rustFonts []ExtractedFont,
+) error {
+	if a == nil || a.blobs == nil || a.attachmentStore == nil || assetID <= 0 || len(rustFonts) == 0 {
+		return nil
+	}
+	atts := make([]catalog.MediaAttachment, 0, len(rustFonts))
+	for _, f := range rustFonts {
+		if len(f.Data) == 0 || strings.TrimSpace(f.Filename) == "" {
+			continue
+		}
+		key, _, putErr := a.blobs.Put(ctx, bytes.NewReader(f.Data))
+		if putErr != nil {
+			return fmt.Errorf("jobs: store probe-extracted font %s: %w", f.Filename, putErr)
+		}
+		mimeType := strings.TrimSpace(f.MimeType)
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		atts = append(atts, catalog.MediaAttachment{
+			AssetID:  assetID,
+			Filename: f.Filename,
+			MimeType: mimeType,
+			BlobKey:  key,
+		})
+	}
+	if len(atts) == 0 {
+		return nil
+	}
+	return a.attachmentStore.UpsertMediaAttachments(ctx, assetID, atts)
 }
 
 func isPGSSubtitleCodec(codec string) bool {

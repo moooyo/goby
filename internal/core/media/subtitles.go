@@ -225,6 +225,24 @@ func (p *SubtitlePipeline) ExtractEmbeddedAttachments(
 	return true, nil
 }
 
+// PersistExtractedFonts stores already-extracted embedded font attachments
+// (e.g. emitted inline during Rust container probing) into the blob store and
+// media attachment table without opening the source container a second time.
+func (p *SubtitlePipeline) PersistExtractedFonts(
+	ctx context.Context,
+	assetID int64,
+	rustFonts []ExtractedFont,
+	subStore ExternalSubtitleStore,
+) (bool, error) {
+	if p == nil || p.blobs == nil || assetID <= 0 || len(rustFonts) == 0 {
+		return false, nil
+	}
+	if err := p.persistExtractedFonts(ctx, assetID, rustFonts, subStore); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (p *SubtitlePipeline) persistExtractedFonts(
 	ctx context.Context,
 	assetID int64,

@@ -676,3 +676,80 @@ func TestLoopbackRangeProxy_SpanReaderZeroCopyAndPageAlignment(t *testing.T) {
 		t.Fatalf("expected >= 3 page-aligned ReadSpanContext calls, got %d", ra.spanCalls.Load())
 	}
 }
+
+type recordingRangeBackend struct {
+	storage.Backend
+	data       []byte
+	maxLenSeen atomic.Int64
+	openCalls  atomic.Int64
+	totalReq   atomic.Int64
+}
+
+func (b *recordingRangeBackend) Stat(_ context.Context, relPath string) (storage.FileEntry, error) {
+	return storage.FileEntry{RelPath: relPath, Size: int64(len(b.data))}, nil
+}
+
+func (b *recordingRangeBackend) OpenRange(_ context.Context, _ string, offset, length int64) (io.ReadCloser, error) {
+	b.openCalls.Add(1)
+	if length > b.maxLenSeen.Load() {
+		b.maxLenSeen.Store(length)
+	}
+	b.totalReq.Add(length)
+	if offset < 0 || offset >= int64(len(b.data)) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	end := int64(len(b.data))
+	if length > 0 && offset+length < end {
+		end = offset + length
+	}
+	return io.NopCloser(bytes.NewReader(b.data[offset:end])), nil
+}
+
+func TestLoopbackRangeProxy_RegisterChunkedBoundsUpstreamRanges(t *testing.T) {
+	var bridge LoopbackRangeProxy
+	defer func() { _ = bridge.Close() }()
+
+	payload := make([]byte, 1<<20) // 1 MiB
+	for i := range payload {
+		payload[i] = byte((i*17 + 3) & 0xff)
+	}
+	be := &recordingRangeBackend{data: payload}
+
+	const chunkBytes int64 = 128 << 10 // 128 KiB
+	rawURL, release, err := bridge.RegisterChunked(context.Background(), be, "movies/remux.mkv", chunkBytes)
+	if err != nil {
+		t.Fatalf("RegisterChunked: %v", err)
+	}
+	defer release()
+
+	// 1. Open-ended Range ("bytes=100-") must issue bounded <= chunkBytes upstream
+	// OpenRange calls while still returning standard HTTP 206 Content-Range and exact bytes.
+	req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+	req.Header.Set("Range", "bytes=100-")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET open-ended range: %v", err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", resp.StatusCode)
+	}
+	wantCR := fmt.Sprintf("bytes 100-%d/%d", len(payload)-1, len(payload))
+	if gotCR := resp.Header.Get("Content-Range"); gotCR != wantCR {
+		t.Fatalf("Content-Range = %q, want %q", gotCR, wantCR)
+	}
+	if !bytes.Equal(got, payload[100:]) {
+		t.Fatalf("payload mismatch: got %d bytes, want %d", len(got), len(payload)-100)
+	}
+	if maxSeen := be.maxLenSeen.Load(); maxSeen > chunkBytes {
+		t.Fatalf("upstream OpenRange length = %d, want <= %d", maxSeen, chunkBytes)
+	}
+	if calls := be.openCalls.Load(); calls != 8 {
+		t.Fatalf("upstream OpenRange calls = %d, want 8 for 1 MiB - 100B @ 128 KiB chunks", calls)
+	}
+}
+

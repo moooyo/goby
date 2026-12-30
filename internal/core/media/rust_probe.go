@@ -65,8 +65,31 @@ func (p *RustMediaProber) SetTimeout(d time.Duration) {
 // Probe extracts container, elementary stream, and chapter facts for relPath
 // using the resident Rust helper pool, falling back to p.fallback when needed.
 func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, relPath string) (probe.AssetFacts, error) {
+	facts, _, _, err := p.probeInternal(ctx, backend, relPath, false)
+	return facts, err
+}
+
+// ProbeWithAttachments probes container metadata and, when the container has an
+// embedded ASS/SSA subtitle track plus embedded font attachments, emits those
+// attachments inline during the same libavformat open so callers do not re-read
+// MKV attachment payloads from storage a second time. fontsHandled reports
+// whether the Rust helper evaluated inline attachment extraction.
+func (p *RustMediaProber) ProbeWithAttachments(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+) (probe.AssetFacts, []ExtractedFont, bool, error) {
+	return p.probeInternal(ctx, backend, relPath, true)
+}
+
+func (p *RustMediaProber) probeInternal(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	extractAttachments bool,
+) (probe.AssetFacts, []ExtractedFont, bool, error) {
 	if backend == nil {
-		return probe.AssetFacts{}, fmt.Errorf("rust_probe: nil storage backend")
+		return probe.AssetFacts{}, nil, false, fmt.Errorf("rust_probe: nil storage backend")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -80,7 +103,8 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 	defer cancel()
 
 	spec := RustProbeSpec{
-		JobID: "probe:" + relPath,
+		JobID:              "probe:" + relPath,
+		ExtractAttachments: extractAttachments,
 	}
 
 	// Validate path confinement before checking pool availability so escaping
@@ -92,9 +116,9 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 		err         error
 	)
 	if storage.BackendProfile(backend) == storage.ProfileRemoteObject {
-		u, release, rerr := p.proxy.Register(runCtx, backend, relPath)
+		u, release, rerr := p.proxy.RegisterChunked(runCtx, backend, relPath, DefaultRemoteRandomSeekChunkBytes)
 		if rerr != nil {
-			return probe.AssetFacts{}, fmt.Errorf("rust_probe: open %s: %w", relPath, rerr)
+			return probe.AssetFacts{}, nil, false, fmt.Errorf("rust_probe: open %s: %w", relPath, rerr)
 		}
 		defer release()
 		spec.InputURL = u
@@ -102,7 +126,7 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 	if spec.InputURL == "" {
 		inFile, inputReader, closer, err = OpenProbeInput(runCtx, backend, relPath)
 		if err != nil {
-			return probe.AssetFacts{}, fmt.Errorf("rust_probe: open %s: %w", relPath, err)
+			return probe.AssetFacts{}, nil, false, fmt.Errorf("rust_probe: open %s: %w", relPath, err)
 		}
 		if closer != nil {
 			defer func() { _ = closer.Close() }()
@@ -110,7 +134,23 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 	}
 
 	if p == nil || p.pool == nil {
-		return p.delegateFallback(ctx, backend, relPath, fmt.Errorf("%w: rust probe pool unavailable", gpupool.ErrHelperUnavailable))
+		facts, ferr := p.delegateFallback(ctx, backend, relPath, fmt.Errorf("%w: rust probe pool unavailable", gpupool.ErrHelperUnavailable))
+		return facts, nil, false, ferr
+	}
+
+	var (
+		fonts     []ExtractedFont
+		consumeFn func(io.Reader) (bool, error)
+	)
+	if extractAttachments {
+		consumeFn = func(r io.Reader) (bool, error) {
+			_, parsedFonts, perr := ParseExtractedSubStream(r)
+			if perr != nil {
+				return false, perr
+			}
+			fonts = parsedFonts
+			return false, nil
+		}
 	}
 
 	rawResult, err := p.pool.RunJobWithFDsInLane(
@@ -120,24 +160,25 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 		spec,
 		inFile,
 		inputReader,
-		false,
-		nil,
+		extractAttachments,
+		consumeFn,
 	)
 	if err != nil {
 		var jobErr gpupool.JobError
 		if errors.Is(err, gpupool.ErrHelperUnavailable) ||
 			errors.Is(err, gpupool.ErrPoolBusy) ||
 			(errors.As(err, &jobErr) && strings.HasPrefix(jobErr.Code, "unsupported")) {
-			return p.delegateFallback(ctx, backend, relPath, err)
+			facts, ferr := p.delegateFallback(ctx, backend, relPath, err)
+			return facts, nil, false, ferr
 		}
-		return probe.AssetFacts{}, fmt.Errorf("rust_probe: %s: %w", relPath, err)
+		return probe.AssetFacts{}, nil, false, fmt.Errorf("rust_probe: %s: %w", relPath, err)
 	}
 
 	facts, _, err := DecodeRustProbeResult(rawResult, ingest.ContainerHint(relPath))
 	if err != nil {
-		return probe.AssetFacts{}, fmt.Errorf("rust_probe: decode %s: %w", relPath, err)
+		return probe.AssetFacts{}, nil, false, fmt.Errorf("rust_probe: decode %s: %w", relPath, err)
 	}
-	return facts, nil
+	return facts, fonts, extractAttachments, nil
 }
 
 // ProbeChapters extracts container chapter markers for relPath.

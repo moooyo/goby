@@ -780,6 +780,7 @@ func TestApplyLibraryScanCatalogRefreshAvoidsDuplicateRefreshWithNotifier(t *tes
 type stubRecordingSubAndMarkerStore struct {
 	chaptersCalls int
 	lastChapters  []probe.ChapterFacts
+	attachments   []catalog.MediaAttachment
 }
 
 func (s *stubRecordingSubAndMarkerStore) ReplaceSidecarSubtitles(context.Context, int64, int32, string, []media.ExternalSubtitleRecord) (bool, error) {
@@ -793,6 +794,11 @@ func (s *stubRecordingSubAndMarkerStore) SetEmbeddedSubtitleBlobAndCodec(context
 func (s *stubRecordingSubAndMarkerStore) ReplaceContainerChapters(_ context.Context, _ int64, chapters []probe.ChapterFacts) error {
 	s.chaptersCalls++
 	s.lastChapters = slices.Clone(chapters)
+	return nil
+}
+
+func (s *stubRecordingSubAndMarkerStore) UpsertMediaAttachments(_ context.Context, _ int64, atts []catalog.MediaAttachment) error {
+	s.attachments = append(s.attachments, atts...)
 	return nil
 }
 
@@ -1296,4 +1302,149 @@ func TestLibraryScanClassifiesPermanentStorageErrors(t *testing.T) {
 		t.Fatalf("TargetResolver calls = %d, want 2 (no retries)", got)
 	}
 }
+
+type inlineAttachmentTestProber struct {
+	facts probe.AssetFacts
+	fonts []media.ExtractedFont
+	calls int
+}
+
+func (p *inlineAttachmentTestProber) Probe(_ context.Context, _ storage.Backend, _ string) (probe.AssetFacts, error) {
+	p.calls++
+	return p.facts, nil
+}
+
+func (p *inlineAttachmentTestProber) ProbeWithAttachments(_ context.Context, _ storage.Backend, _ string) (probe.AssetFacts, []media.ExtractedFont, bool, error) {
+	p.calls++
+	return p.facts, p.fonts, true, nil
+}
+
+func TestRunAssetLocalIngest_AlreadyProbedChapterlessASSDoesNotReprobe(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	resolver := &countingAssetResolver{
+		backend: mem,
+		meta: media.AssetMeta{
+			AssetID:       96,
+			LibraryID:     3,
+			ItemID:        506,
+			RelPath:       "chapterless-ass.mkv",
+			Container:     "mkv",
+			DurationMS:    120_000,
+			MediaRevision: 1,
+			ProbeSource:   probe.SourceRust,
+			Subtitles: []media.SubtitleMeta{
+				{Index: 2, Codec: "ass", IsExternal: false},
+			},
+		},
+	}
+	prober := &failOnceIngestProber{}
+	subStore := &stubRecordingSubAndMarkerStore{}
+	// Catalog returns 0 chapters (the MKV truly has no chapters).
+	catSvc := catalog.NewService(&staticMarkerCatalogRepo{markers: nil})
+	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Prober:        prober,
+		ProbeRepo:     &stubLocalIngestProbeRepo{itemIDs: []int64{506}},
+		AssetResolver: resolver,
+	})
+	// Use a SubtitlePipeline with no helper pool: if Step 2 attempted
+	// ExtractEmbeddedAttachments it would still hit storage or pipeline, so also
+	// verify storage is never touched under WithColdOriginDenied.
+	subPipe := media.NewSubtitlePipeline(media.SubtitlePipelineConfig{
+		Blobs: blob.NewMemoryStore(),
+	})
+
+	if err := RunAssetLocalIngest(storage.WithColdOriginDenied(ctx), Deps{
+		Catalog:               catSvc,
+		AssetResolver:         resolver,
+		Analyzer:              analyzer,
+		Subtitles:             subPipe,
+		ExternalSubtitleStore: subStore,
+	}, ingest.AssetLocalIngestPayload{
+		LibraryID:     3,
+		AssetID:       96,
+		ItemID:        506,
+		RelPath:       "chapterless-ass.mkv",
+		MediaRevision: 1,
+		NeedsProbe:    false,
+	}); err != nil {
+		t.Fatalf("RunAssetLocalIngest(already probed chapterless ASS): %v", err)
+	}
+	if prober.calls != 0 {
+		t.Fatalf("prober.calls = %d, want 0 (already-probed chapterless asset must never re-probe)", prober.calls)
+	}
+	if subStore.chaptersCalls != 0 {
+		t.Fatalf("chaptersCalls = %d, want 0", subStore.chaptersCalls)
+	}
+}
+
+func TestRunAssetLocalIngest_PersistsInlineProbeFontsWithoutSecondOpen(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+	blobs := blob.NewMemoryStore()
+
+	resolver := &countingAssetResolver{
+		backend: mem,
+		meta: media.AssetMeta{
+			AssetID:       97,
+			LibraryID:     3,
+			ItemID:        507,
+			RelPath:       "anime-with-fonts.mkv",
+			MediaRevision: 1,
+			ProbeSource:   probe.SourcePending,
+		},
+	}
+	prober := &inlineAttachmentTestProber{
+		facts: probe.AssetFacts{
+			Container:       "mkv",
+			DurationMS:      1_440_000,
+			AttachmentCount: 1,
+			Streams: []probe.StreamFacts{
+				{Index: 0, Kind: probe.KindVideo, Codec: "hevc"},
+				{Index: 1, Kind: probe.KindSubtitle, Codec: "ass"},
+			},
+		},
+		fonts: []media.ExtractedFont{
+			{StreamIndex: 2, Filename: "SubFont.otf", MimeType: "font/otf", Data: []byte("otf-font-payload")},
+		},
+	}
+	subStore := &stubRecordingSubAndMarkerStore{}
+	// Deliberately omit AttachmentStore on Analyzer so Step 2 exercises
+	// Subtitles.PersistExtractedFonts directly without opening storage again.
+	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Blobs:         blobs,
+		Prober:        prober,
+		ProbeRepo:     &stubLocalIngestProbeRepo{itemIDs: []int64{507}},
+		AssetResolver: resolver,
+	})
+	subPipe := media.NewSubtitlePipeline(media.SubtitlePipelineConfig{
+		Blobs: blobs,
+	})
+
+	if err := RunAssetLocalIngest(ctx, Deps{
+		AssetResolver:         resolver,
+		Analyzer:              analyzer,
+		Subtitles:             subPipe,
+		ExternalSubtitleStore: subStore,
+	}, ingest.AssetLocalIngestPayload{
+		LibraryID:     3,
+		AssetID:       97,
+		ItemID:        507,
+		RelPath:       "anime-with-fonts.mkv",
+		MediaRevision: 1,
+		NeedsProbe:    true,
+	}); err != nil {
+		t.Fatalf("RunAssetLocalIngest(inline probe fonts): %v", err)
+	}
+	if prober.calls != 1 {
+		t.Fatalf("prober.calls = %d, want 1", prober.calls)
+	}
+	if len(subStore.attachments) != 1 || subStore.attachments[0].Filename != "SubFont.otf" {
+		t.Fatalf("expected inline probe font persisted via PersistExtractedFonts, got %+v", subStore.attachments)
+	}
+}
+
 

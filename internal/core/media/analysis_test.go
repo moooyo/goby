@@ -152,6 +152,7 @@ func (s *stubAnalysisResolver) ResolveAssetMeta(context.Context, int64) (AssetMe
 type stubAnalysisStores struct {
 	chapters     []probe.ChapterFacts
 	markers      []DetectedMarker
+	attachments  []catalog.MediaAttachment
 	replaceCalls atomic.Int64
 }
 
@@ -166,7 +167,8 @@ func (s *stubAnalysisStores) UpsertAutoDetectedMarkers(_ context.Context, _ int6
 	return nil
 }
 
-func (s *stubAnalysisStores) UpsertMediaAttachments(context.Context, int64, []catalog.MediaAttachment) error {
+func (s *stubAnalysisStores) UpsertMediaAttachments(_ context.Context, _ int64, atts []catalog.MediaAttachment) error {
+	s.attachments = append(s.attachments, atts...)
 	return nil
 }
 
@@ -642,3 +644,267 @@ func TestRunMediaAnalysis_InlineTimelineSkipsSecondFullFilePass(t *testing.T) {
 		t.Fatalf("expected tv library to detect auto markers, got %+v", tvStore.markers)
 	}
 }
+
+type countingCatalogNotifier struct {
+	calls atomic.Int64
+}
+
+func (n *countingCatalogNotifier) NotifyCatalogChanged(_ context.Context, _ catalog.CatalogDelta) {
+	n.calls.Add(1)
+}
+
+type stubAttachmentProber struct {
+	facts probe.AssetFacts
+	fonts []ExtractedFont
+	calls atomic.Int64
+}
+
+func (p *stubAttachmentProber) Probe(_ context.Context, _ storage.Backend, _ string) (probe.AssetFacts, error) {
+	p.calls.Add(1)
+	return p.facts, nil
+}
+
+func (p *stubAttachmentProber) ProbeWithAttachments(_ context.Context, _ storage.Backend, _ string) (probe.AssetFacts, []ExtractedFont, bool, error) {
+	p.calls.Add(1)
+	return p.facts, p.fonts, true, nil
+}
+
+func writeAnalysisMockWrapper(t *testing.T, inlineTimeline bool) string {
+	t.Helper()
+	wrapper := filepath.Join(t.TempDir(), "mock-analysis.sh")
+	inlineEnv := ""
+	if inlineTimeline {
+		inlineEnv = "GO_WANT_MEDIA_ANALYSIS_INLINE_TIMELINE=1 "
+	}
+	script := fmt.Sprintf("#!/bin/sh\n%s=1 %sexec %q -test.run=^TestMediaAnalysisMockHelper$\n",
+		envWantAnalysisMock, inlineEnv, os.Args[0])
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return wrapper
+}
+
+func TestRunMediaAnalysis_SkipsMusicAndAudioOnlyAssets(t *testing.T) {
+	be := storage.NewMemoryBackend()
+	defer be.Close()
+
+	wrapper := writeAnalysisMockWrapper(t, false)
+	pool := gpupool.New(gpupool.Config{
+		HelperBin:      wrapper,
+		PoolSize:       1,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  2 * time.Second,
+		AcquireWait:    3 * time.Second,
+		CacheDir:       t.TempDir(),
+		Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	})
+	if err := pool.Start(context.Background()); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+
+	cases := []struct {
+		name string
+		meta AssetMeta
+	}{
+		{
+			name: "music library",
+			meta: AssetMeta{
+				AssetID:       101,
+				LibraryID:     8,
+				LibraryKind:   ingest.LibraryKindMusic,
+				RelPath:       "album/track01.flac",
+				MediaRevision: 1,
+				ProbeSource:   probe.SourceRust,
+			},
+		},
+		{
+			name: "probed audio-only container in movie library",
+			meta: AssetMeta{
+				AssetID:       102,
+				LibraryID:     9,
+				LibraryKind:   ingest.LibraryKindMovie,
+				Container:     "m4a",
+				RelPath:       "extras/commentary.m4a",
+				MediaRevision: 1,
+				ProbeSource:   probe.SourceRust,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resolver := &stubAnalysisResolver{meta: tc.meta, backend: be}
+			an := NewAnalyzer(AnalyzerConfig{
+				BGPool:        pool,
+				Blobs:         blob.NewMemoryStore(),
+				AssetResolver: resolver,
+			})
+			if err := an.RunMediaAnalysis(context.Background(), AnalysisPayload{
+				AssetID:       tc.meta.AssetID,
+				LibraryID:     tc.meta.LibraryID,
+				RelPath:       tc.meta.RelPath,
+				MediaRevision: tc.meta.MediaRevision,
+			}, nil, nil); err != nil {
+				t.Fatalf("RunMediaAnalysis: %v", err)
+			}
+		})
+	}
+	if got := pool.Stats().JobsServed; got != 0 {
+		t.Fatalf("expected 0 Rust helper jobs for music/audio-only assets, got %d", got)
+	}
+}
+
+func TestRunMediaAnalysis_NoSilentTimelineFallbackAndSingleInvalidation(t *testing.T) {
+	mediaDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(mediaDir, "film.mkv"), []byte("FAKE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	be, err := storage.NewPOSIXBackend(mediaDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer be.Close()
+
+	// Case 1: Empty TimelineJSON must NOT invoke a second full-file analyze_timeline job.
+	poolNoTL := gpupool.New(gpupool.Config{
+		HelperBin:      writeAnalysisMockWrapper(t, false),
+		PoolSize:       1,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  2 * time.Second,
+		AcquireWait:    3 * time.Second,
+		CacheDir:       t.TempDir(),
+		Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	})
+	if err := poolNoTL.Start(context.Background()); err != nil {
+		t.Fatalf("poolNoTL.Start: %v", err)
+	}
+	defer func() { _ = poolNoTL.Close(context.Background()) }()
+
+	tlStore := &stubTimelineStore{}
+	notifier := &countingCatalogNotifier{}
+	resolver := &stubAnalysisResolver{
+		meta: AssetMeta{
+			AssetID:       55,
+			LibraryID:     7,
+			LibraryKind:   ingest.LibraryKindTV,
+			RelPath:       "film.mkv",
+			MediaRevision: 1,
+			FileSize:      4,
+			DurationMS:    1_440_000,
+			ProbeSource:   probe.SourceRust,
+			AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2}},
+		},
+		backend: be,
+	}
+	an := NewAnalyzer(AnalyzerConfig{
+		BGPool:          poolNoTL,
+		Blobs:           blob.NewMemoryStore(),
+		AssetResolver:   resolver,
+		AttachmentStore: tlStore,
+		Notifier:        notifier,
+	})
+	if err := an.RunMediaAnalysis(context.Background(), AnalysisPayload{
+		AssetID:       55,
+		LibraryID:     7,
+		RelPath:       "film.mkv",
+		MediaRevision: 1,
+	}, nil, nil); err != nil {
+		t.Fatalf("RunMediaAnalysis(no inline timeline): %v", err)
+	}
+	if got := poolNoTL.Stats().JobsServed; got != 1 {
+		t.Fatalf("expected 1 job with no full-file timeline fallback, got %d", got)
+	}
+	if tlStore.timelineKey != "" {
+		t.Fatalf("expected empty timelineKey when inline timeline omitted, got %q", tlStore.timelineKey)
+	}
+	if got := notifier.calls.Load(); got != 1 {
+		t.Fatalf("expected 1 consolidated catalog invalidation, got %d", got)
+	}
+
+	// Case 2: Inline timeline present must still emit only ONE consolidated invalidation.
+	poolWithTL := gpupool.New(gpupool.Config{
+		HelperBin:      writeAnalysisMockWrapper(t, true),
+		PoolSize:       1,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  2 * time.Second,
+		AcquireWait:    3 * time.Second,
+		CacheDir:       t.TempDir(),
+		Hardware:       hwspec.HardwareMatrix{Backend: hwspec.BackendSoftware},
+	})
+	if err := poolWithTL.Start(context.Background()); err != nil {
+		t.Fatalf("poolWithTL.Start: %v", err)
+	}
+	defer func() { _ = poolWithTL.Close(context.Background()) }()
+
+	tlStore2 := &stubTimelineStore{}
+	notifier2 := &countingCatalogNotifier{}
+	an2 := NewAnalyzer(AnalyzerConfig{
+		BGPool:          poolWithTL,
+		Blobs:           blob.NewMemoryStore(),
+		AssetResolver:   resolver,
+		AttachmentStore: tlStore2,
+		Notifier:        notifier2,
+	})
+	if err := an2.RunMediaAnalysis(context.Background(), AnalysisPayload{
+		AssetID:       55,
+		LibraryID:     7,
+		RelPath:       "film.mkv",
+		MediaRevision: 1,
+	}, nil, nil); err != nil {
+		t.Fatalf("RunMediaAnalysis(with inline timeline): %v", err)
+	}
+	if tlStore2.bifKey == "" || tlStore2.timelineKey == "" {
+		t.Fatalf("expected both bifKey and timelineKey persisted, got %+v", tlStore2)
+	}
+	if got := notifier2.calls.Load(); got != 1 {
+		t.Fatalf("expected 1 consolidated catalog invalidation for BIF+timeline, got %d", got)
+	}
+}
+
+func TestEnsureAssetProbedEx_PersistsInlineMKVFontsInSingleProbe(t *testing.T) {
+	be := storage.NewMemoryBackend()
+	defer be.Close()
+	blobs := blob.NewMemoryStore()
+	stores := &stubAnalysisStores{}
+	notifier := &countingCatalogNotifier{}
+	prober := &stubAttachmentProber{
+		facts: probe.AssetFacts{
+			Container:       "mkv",
+			DurationMS:      1_440_000,
+			AttachmentCount: 1,
+			Streams: []probe.StreamFacts{
+				{Index: 0, Kind: probe.KindVideo, Codec: "hevc"},
+				{Index: 1, Kind: probe.KindSubtitle, Codec: "ass"},
+			},
+		},
+		fonts: []ExtractedFont{
+			{StreamIndex: 2, Filename: "NotoSans.ttf", MimeType: "font/ttf", Data: []byte("fake-ttf-bytes")},
+		},
+	}
+	an := NewAnalyzer(AnalyzerConfig{
+		Blobs:           blobs,
+		Prober:          prober,
+		ProbeRepo:       &stubProbeRepo{itemIDs: []int64{301}},
+		AttachmentStore: stores,
+		Notifier:        notifier,
+	})
+
+	res, err := an.EnsureAssetProbedEx(context.Background(), 77, 5, "anime/ep01.mkv", 1, be, time.Second, false)
+	if err != nil {
+		t.Fatalf("EnsureAssetProbedEx: %v", err)
+	}
+	if !res.Updated || !res.FontsHandled || !res.FontsPersisted {
+		t.Fatalf("unexpected ProbeFlightResult: %+v", res)
+	}
+	if len(stores.attachments) != 1 || stores.attachments[0].Filename != "NotoSans.ttf" {
+		t.Fatalf("expected inline font persisted once, got %+v", stores.attachments)
+	}
+	if got := prober.calls.Load(); got != 1 {
+		t.Fatalf("prober calls = %d, want 1", got)
+	}
+	if got := notifier.calls.Load(); got != 1 {
+		t.Fatalf("notifier calls = %d, want 1", got)
+	}
+}
+

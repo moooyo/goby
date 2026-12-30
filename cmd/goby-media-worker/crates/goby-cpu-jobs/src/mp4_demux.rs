@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use goby_helper_wire::{
     BuildIndexResult, BuildIndexSpec, CancelState, IndexAudioTrack, IndexColorInfo, IndexKeyframe,
-    IndexSubtitleTrack, IndexVideoTrack, JobResult, RemuxInitResult, RemuxInitSpec,
-    RemuxRawAudioResult, RemuxRawAudioSpec, RemuxSegmentResult, RemuxSegmentSpec,
+    IndexSubtitleTrack, IndexVideoTrack, JobResult, ProbeChapterFact, RemuxInitResult,
+    RemuxInitSpec, RemuxRawAudioResult, RemuxRawAudioSpec, RemuxSegmentResult, RemuxSegmentSpec,
 };
 use goby_mediaframe::{
     build_init_segment_with_fallback, Codec, SampleInput, StandaloneSegmentWriter, TrackConfig,
@@ -212,6 +212,12 @@ impl Mp4Track {
             .map_err(|&e| e)
     }
 
+    pub(crate) fn sample_pts_ms(&self, sample: &Mp4Sample) -> i64 {
+        let mdhd_ts = self.mdhd_timescale.max(1) as u64;
+        let pts = sample.dts.saturating_add(i64::from(sample.pts_offset));
+        rescale_ticks(pts, 1, mdhd_ts, 1, 1000).max(0)
+    }
+
     pub fn is_sample_table_expanded(&self) -> bool {
         self.sample_table.get().is_some()
     }
@@ -403,6 +409,8 @@ pub struct ParsedMp4 {
     pub movie_timescale: u32,
     pub duration_ms: i64,
     pub tracks: Vec<Mp4Track>,
+    pub chapters: Vec<ProbeChapterFact>,
+    pub has_qt_chap_track: bool,
 }
 
 impl ParsedMp4 {
@@ -485,6 +493,11 @@ impl ParsedMp4 {
                 .tracks
                 .iter()
                 .map(Mp4Track::estimated_heap_bytes)
+                .sum::<usize>()
+            + self
+                .chapters
+                .iter()
+                .map(|c| std::mem::size_of::<ProbeChapterFact>() + c.title.len())
                 .sum::<usize>()
     }
 
@@ -1292,6 +1305,7 @@ fn parse_moov(moov_body: &[u8], file_size: u64) -> Result<ParsedMp4, Mp4Error> {
     let mut movie_timescale = 0u32;
     let mut movie_duration = 0u64;
     let mut trak_bodies: Vec<&[u8]> = Vec::new();
+    let mut chpl_body: Option<&[u8]> = None;
 
     for c in children {
         match &c.fourcc {
@@ -1303,6 +1317,18 @@ fn parse_moov(moov_body: &[u8], file_size: u64) -> Result<ParsedMp4, Mp4Error> {
                 movie_duration = dur;
             }
             b"trak" => trak_bodies.push(c.body),
+            b"udta" => {
+                if chpl_body.is_none() {
+                    if let Ok(uc_list) = iter_boxes(c.body) {
+                        for uc in uc_list {
+                            if &uc.fourcc == b"chpl" {
+                                chpl_body = Some(uc.body);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1320,8 +1346,10 @@ fn parse_moov(moov_body: &[u8], file_size: u64) -> Result<ParsedMp4, Mp4Error> {
     };
 
     let mut tracks = Vec::with_capacity(trak_bodies.len());
+    let mut has_qt_chap_track = false;
     for (ordinal, body) in trak_bodies.into_iter().enumerate() {
-        let track = parse_trak(body, ordinal as i32, movie_timescale, file_size)?;
+        let (track, has_chap_ref) = parse_trak(body, ordinal as i32, movie_timescale, file_size)?;
+        has_qt_chap_track |= has_chap_ref;
         if duration_ms == 0 && track.mdhd_timescale > 0 && track.duration_ticks > 0 {
             let t_ms = rescale_ticks(
                 track.duration_ticks.min(i64::MAX as u64) as i64,
@@ -1339,12 +1367,71 @@ fn parse_moov(moov_body: &[u8], file_size: u64) -> Result<ParsedMp4, Mp4Error> {
         return Err(Mp4Error::Invalid("moov has no tracks"));
     }
 
+    let chapters = chpl_body
+        .map(|b| parse_chpl_chapters(b, duration_ms))
+        .unwrap_or_default();
+
     Ok(ParsedMp4 {
         file_size,
         movie_timescale,
         duration_ms,
         tracks,
+        chapters,
+        has_qt_chap_track,
     })
+}
+
+fn parse_chpl_chapters(body: &[u8], duration_ms: i64) -> Vec<ProbeChapterFact> {
+    if body.len() < 5 {
+        return Vec::new();
+    }
+    let version = body[0];
+    let (count, mut pos) = if version == 1 {
+        if body.len() < 9 {
+            return Vec::new();
+        }
+        (read_u32_be(body, 5).unwrap_or(0) as usize, 9usize)
+    } else {
+        (body[4] as usize, 5usize)
+    };
+    let count = count.min(4096);
+    let mut chapters = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 9 > body.len() {
+            break;
+        }
+        let start_100ns = read_u64_be(body, pos).unwrap_or(0);
+        pos += 8;
+        let title_len = body[pos] as usize;
+        pos += 1;
+        if pos + title_len > body.len() {
+            break;
+        }
+        let title = String::from_utf8_lossy(&body[pos..pos + title_len])
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        pos += title_len;
+        let start_ms = (start_100ns / 10_000).min(i64::MAX as u64) as i64;
+        chapters.push(ProbeChapterFact {
+            start_ms,
+            end_ms: start_ms,
+            title,
+        });
+    }
+    for i in 0..chapters.len() {
+        let next_ms = if i + 1 < chapters.len() {
+            chapters[i + 1].start_ms
+        } else if duration_ms > chapters[i].start_ms {
+            duration_ms
+        } else {
+            chapters[i].start_ms
+        };
+        if next_ms > chapters[i].start_ms {
+            chapters[i].end_ms = next_ms;
+        }
+    }
+    chapters
 }
 
 fn parse_mvhd(body: &[u8]) -> Result<(u32, u64), Mp4Error> {
@@ -1461,7 +1548,7 @@ fn parse_trak(
     stream_index: i32,
     movie_timescale: u32,
     file_size: u64,
-) -> Result<Mp4Track, Mp4Error> {
+) -> Result<(Mp4Track, bool), Mp4Error> {
     let children = iter_boxes(trak_body)?;
     let mut track_id = (stream_index + 1) as u32;
     let mut tkhd_enabled = true;
@@ -1470,6 +1557,7 @@ fn parse_trak(
     let mut elst_entries: Vec<ElstEntry> = Vec::new();
     let mut title = String::new();
     let mut mdia_body: Option<&[u8]> = None;
+    let mut has_chap_ref = false;
 
     for c in children {
         match &c.fourcc {
@@ -1493,6 +1581,15 @@ fn parse_trak(
                 for ec in iter_boxes(c.body)? {
                     if &ec.fourcc == b"elst" {
                         elst_entries = parse_elst(ec.body)?;
+                    }
+                }
+            }
+            b"tref" => {
+                if let Ok(tc_list) = iter_boxes(c.body) {
+                    for tc in tc_list {
+                        if &tc.fourcc == b"chap" && tc.body.len() >= 4 {
+                            has_chap_ref = true;
+                        }
                     }
                 }
             }
@@ -1602,7 +1699,7 @@ fn parse_trak(
 
     // Non-media helper tracks (tmcd, hint, meta) only need their stream_index slot preserved.
     if kind == Mp4TrackKind::Other {
-        return Ok(track);
+        return Ok((track, has_chap_ref));
     }
 
     let edit_offset = resolve_elst_offset(&elst_entries, movie_timescale, mdhd_timescale)?;
@@ -1673,7 +1770,7 @@ fn parse_trak(
 
     // Subtitle tracks don't need full sample tables expanded for build_index/remux.
     if track.kind == Mp4TrackKind::Subtitle {
-        return Ok(track);
+        return Ok((track, has_chap_ref));
     }
 
     // Validate required sample-table headers in O(1) and retain raw `stbl` bytes
@@ -1691,7 +1788,7 @@ fn parse_trak(
     track.first_stts_delta = first_stts_delta;
     track.raw_stbl = Mutex::new(stbl.to_vec());
 
-    Ok(track)
+    Ok((track, has_chap_ref))
 }
 
 fn parse_stsd(stsd_body: &[u8], track: &mut Mp4Track) -> Result<(), Mp4Error> {
@@ -3717,5 +3814,27 @@ pub(crate) mod tests {
             after_bytes,
             "DemuxCache::get must reconcile total_bytes on both growth and shrinkage"
         );
+    }
+
+    #[test]
+    fn mp4_parse_chpl_chapters_v1_extracts_start_end_and_titles() {
+        let mut chpl = Vec::new();
+        chpl.push(1); // version 1
+        chpl.extend_from_slice(&[0, 0, 0]); // flags
+        chpl.push(0); // reserved
+        chpl.extend_from_slice(&2u32.to_be_bytes()); // count = 2
+        // Chapter 1: 0ms, "Intro"
+        chpl.extend_from_slice(&0u64.to_be_bytes());
+        chpl.push(5);
+        chpl.extend_from_slice(b"Intro");
+        // Chapter 2: 90_000ms (90_000 * 10_000 100ns units), "Main"
+        chpl.extend_from_slice(&(90_000u64 * 10_000).to_be_bytes());
+        chpl.push(4);
+        chpl.extend_from_slice(b"Main");
+
+        let parsed = parse_chpl_chapters(&chpl, 600_000);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], ProbeChapterFact { start_ms: 0, end_ms: 90_000, title: "Intro".into() });
+        assert_eq!(parsed[1], ProbeChapterFact { start_ms: 90_000, end_ms: 600_000, title: "Main".into() });
     }
 }

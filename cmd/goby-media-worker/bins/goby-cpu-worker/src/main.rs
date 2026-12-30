@@ -115,7 +115,7 @@ fn execute_stateless_job(
                 }
             };
             let jid = spec.job_id.clone();
-            let (r, val) = probe::run_probe(&spec, input, cancel);
+            let (r, val) = probe::run_probe(&spec, input, output, cancel);
             (jid, r, val)
         }
         "extract_subs" => {
