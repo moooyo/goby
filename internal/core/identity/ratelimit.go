@@ -428,7 +428,7 @@ func (l *LoginRateLimiter) AuthenticateWithRateLimit(
 	rawToken, principal, err = svc.Authenticate(ctx, username, password, clientName, deviceID, protocol, ttl)
 	if err != nil {
 		if l != nil {
-			if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrDisabled) {
+			if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrDisabled) || errors.Is(err, ErrPasskeyRequired) {
 				l.RecordFailure(clientIP, username)
 			} else {
 				l.EndAttempt(clientIP, username)

@@ -348,6 +348,36 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Responses:     []httpedge.ResponseSpec{{Status: http.StatusNoContent}},
 	}, h.handleRevokeSession)
 
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID: "listUserPasskeys",
+		Method:      http.MethodGet,
+		Path:        "/admin/v1/users/{userId}/passkeys",
+		Summary:     "List WebAuthn Passkeys bound to a managed user",
+		Tags:        []string{"Users"},
+		Auth:        httpedge.AuthAdmin,
+		PathParams:  []httpedge.ParamSpec{idParam("userId")},
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusOK, Body: UserPasskeysResponse{}},
+			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
+		},
+	}, h.handleListUserPasskeys)
+
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:   "clearUserPasskeys",
+		Method:        http.MethodDelete,
+		Path:          "/admin/v1/users/{userId}/passkeys",
+		Summary:       "Remove all bound WebAuthn Passkeys for a user so Web password login is restored",
+		Tags:          []string{"Users"},
+		Auth:          httpedge.AuthAdmin,
+		AuditAction:   "user.clear_passkeys",
+		PathParams:    []httpedge.ParamSpec{idParam("userId")},
+		SuccessStatus: http.StatusNoContent,
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusNoContent},
+			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
+		},
+	}, h.handleClearUserPasskeys)
+
 	// Playback observation
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listActivePlayback",

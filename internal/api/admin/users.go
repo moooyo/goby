@@ -74,6 +74,12 @@ type UserSessionsResponse struct {
 	Total    int                  `json:"total"`
 }
 
+// UserPasskeysResponse is returned by GET /admin/v1/users/{userId}/passkeys.
+type UserPasskeysResponse struct {
+	Passkeys []identity.PasskeySummary `json:"passkeys"`
+	Total    int                       `json:"total"`
+}
+
 func (h *Handler) handleListUsers(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (UsersResponse, error) {
 	q := r.URL.Query()
 	filter := identity.ListUsersFilter{
@@ -307,6 +313,48 @@ func (h *Handler) handleRevokeSession(_ http.ResponseWriter, r *http.Request, _ 
 			return httpedge.NoBody{}, httpedge.NotFound("session not found")
 		}
 		return httpedge.NoBody{}, httpedge.InternalError("failed to revoke session")
+	}
+	return httpedge.NoBody{}, nil
+}
+
+func (h *Handler) handleListUserPasskeys(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (UserPasskeysResponse, error) {
+	userID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
+	if !ok {
+		return UserPasskeysResponse{}, httpedge.BadRequest("invalid userId")
+	}
+	passkeys, err := h.identity.ListUserPasskeys(r.Context(), userID)
+	if err != nil {
+		switch {
+		case errors.Is(err, identity.ErrNotFound):
+			return UserPasskeysResponse{}, httpedge.NotFound("user not found")
+		case errors.Is(err, identity.ErrPasskeyUnsupported):
+			return UserPasskeysResponse{Passkeys: []identity.PasskeySummary{}, Total: 0}, nil
+		default:
+			return UserPasskeysResponse{}, httpedge.InternalError("failed to list user passkeys")
+		}
+	}
+	out := make([]identity.PasskeySummary, 0, len(passkeys))
+	for _, pk := range passkeys {
+		out = append(out, pk.Summary())
+	}
+	return UserPasskeysResponse{Passkeys: out, Total: len(out)}, nil
+}
+
+func (h *Handler) handleClearUserPasskeys(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {
+	userID, ok := httpedge.ParsePositiveID(r.PathValue("userId"))
+	if !ok {
+		return httpedge.NoBody{}, httpedge.BadRequest("invalid userId")
+	}
+	audit.SetTarget(fmt.Sprintf("user:%d", userID))
+	if _, err := h.identity.ClearUserPasskeys(r.Context(), userID); err != nil {
+		switch {
+		case errors.Is(err, identity.ErrNotFound):
+			return httpedge.NoBody{}, httpedge.NotFound("user not found")
+		case errors.Is(err, identity.ErrPasskeyUnsupported):
+			return httpedge.NoBody{}, httpedge.ServiceUnavailable("passkey authentication unavailable")
+		default:
+			return httpedge.NoBody{}, httpedge.InternalError("failed to clear user passkeys")
+		}
 	}
 	return httpedge.NoBody{}, nil
 }

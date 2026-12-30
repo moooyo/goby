@@ -7,8 +7,10 @@
 import {
   GobyNativeClient,
   type MeResponse,
+  type PasskeySummary,
   type User,
 } from '@goby/shared/nativeSdk';
+import { createPasskeyCredential, getPasskeyCredential } from '@goby/shared/passkey';
 
 export * from '@goby/shared/nativeSdk';
 
@@ -135,6 +137,32 @@ export class PlayerApiClient extends GobyNativeClient {
     };
     this.setSession(next);
     return next;
+  }
+
+  async loginWithPasskey(signal?: AbortSignal): Promise<PlayerAuthSession> {
+    const deviceId = getOrCreateDeviceId(this.storage);
+    const challenge = await this.beginPasskeyLogin(signal);
+    const credential = await getPasskeyCredential(challenge.options, signal);
+    const res = await this.finishPasskeyAuthenticate(
+      challenge.challenge_id,
+      credential,
+      CLIENT_NAME,
+      deviceId,
+      signal,
+    );
+    const next: PlayerAuthSession = {
+      token: res.access_token,
+      sessionId: res.session_id,
+      user: res.user,
+    };
+    this.setSession(next);
+    return next;
+  }
+
+  async registerPasskey(name: string, signal?: AbortSignal): Promise<PasskeySummary> {
+    const challenge = await this.beginPasskeyRegistration(signal);
+    const credential = await createPasskeyCredential(challenge.options, signal);
+    return this.finishPasskeyRegistration(challenge.challenge_id, name, credential, signal);
   }
 
   override async logout(signal?: AbortSignal): Promise<void> {

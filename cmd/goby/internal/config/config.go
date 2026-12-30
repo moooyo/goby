@@ -50,6 +50,8 @@ type Config struct {
 	SecretsFile          string
 	TicketSecret         string
 	TicketPreviousSecret string
+	WebAuthnRPID         string
+	WebAuthnRPOrigins    []string
 
 	// PostgreSQL
 	DatabaseURL       string
@@ -218,6 +220,15 @@ func Load(getenv func(string) string) (Config, error) {
 		trustedProxies = parsed
 	}
 
+	var webAuthnRPOrigins []string
+	if raw := p.str("GOBY_WEBAUTHN_RP_ORIGINS", ""); p.err == nil && raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				webAuthnRPOrigins = append(webAuthnRPOrigins, trimmed)
+			}
+		}
+	}
+
 	cfg := Config{
 		// Server & Edge
 		NodeID:         nodeID,
@@ -235,6 +246,8 @@ func Load(getenv func(string) string) (Config, error) {
 		SecretsFile:          p.str("GOBY_SECRETS_FILE", ""),
 		TicketSecret:         getenv("GOBY_TICKET_SECRET"),
 		TicketPreviousSecret: getenv("GOBY_TICKET_PREVIOUS_SECRET"),
+		WebAuthnRPID:         p.str("GOBY_WEBAUTHN_RP_ID", ""),
+		WebAuthnRPOrigins:    webAuthnRPOrigins,
 
 		// PostgreSQL
 		DatabaseURL:       p.str("GOBY_DATABASE_URL", ""),

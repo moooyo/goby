@@ -63,6 +63,12 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request, req LoginR
 				"rate_limited",
 				"too many failed login attempts; please try again later",
 			).WithHeader("Retry-After", strconv.Itoa(secs))
+		case errors.Is(err, identity.ErrPasskeyRequired):
+			return LoginResponse{}, httpedge.NewError(
+				http.StatusForbidden,
+				"passkey_required",
+				"this account requires passkey sign-in",
+			)
 		case errors.Is(err, identity.ErrUnauthorized):
 			return LoginResponse{}, httpedge.Unauthorized("invalid username or password")
 		case errors.Is(err, identity.ErrDisabled):

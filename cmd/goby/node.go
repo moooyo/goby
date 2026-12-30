@@ -995,9 +995,11 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 			})
 			enqCancel()
 		},
-		GridDurationMS: b.cfg.TranscodeGridMS,
-		TrustedProxies: b.cfg.TrustedProxies,
-		Now:            b.nowFn,
+		GridDurationMS:    b.cfg.TranscodeGridMS,
+		TrustedProxies:    b.cfg.TrustedProxies,
+		WebAuthnRPID:      b.cfg.WebAuthnRPID,
+		WebAuthnRPOrigins: b.cfg.WebAuthnRPOrigins,
+		Now:               b.nowFn,
 	})
 	b.apiSink.Store(b.apiV1)
 

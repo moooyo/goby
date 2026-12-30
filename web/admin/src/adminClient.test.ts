@@ -766,6 +766,44 @@ test('AdminClient.enableUser handles 204 No Content and UsersPage updates state 
   );
 });
 
+test('AdminClient lists and clears managed user passkeys', async () => {
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.method === 'GET' && call.url === 'http://node.local/admin/v1/users/7/passkeys') {
+      return {
+        body: {
+          passkeys: [
+            {
+              id: 3,
+              name: 'YubiKey 5',
+              backup_eligible: false,
+              backup_state: false,
+              created_at: '2026-12-30T12:00:00Z',
+            },
+          ],
+          total: 1,
+        },
+      };
+    }
+    if (call.method === 'DELETE' && call.url === 'http://node.local/admin/v1/users/7/passkeys') {
+      return { status: 204 };
+    }
+    return { status: 404 };
+  });
+
+  const client = new AdminClient('http://node.local', fetchImpl);
+  client.setSession('adm-token');
+
+  const list = await client.listUserPasskeys(7);
+  assert.equal(list.total, 1);
+  assert.equal(list.passkeys[0]?.name, 'YubiKey 5');
+
+  const cleared = await client.clearUserPasskeys(7);
+  assert.equal(cleared, undefined);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].method, 'DELETE');
+  assert.equal(calls[1].url, 'http://node.local/admin/v1/users/7/passkeys');
+});
+
 test('AdminClient metadata provider search, scrape re-identification, and field unlock endpoints', async () => {
   const { fetchImpl, calls } = createMockFetch((call) => {
     if (call.method === 'GET' && call.url === 'http://node.local/admin/v1/metadata/providers') {

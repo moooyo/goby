@@ -61,6 +61,44 @@ export interface LoginResponse {
   user: User;
 }
 
+export interface BeginPasskeyLoginRequest {
+}
+
+export interface PasskeyChallengeResponse {
+  challenge_id: string;
+  options: Record<string, unknown>;
+}
+
+export interface FinishPasskeyLoginRequest {
+  challenge_id: string;
+  credential: Record<string, unknown>;
+  client_name?: string;
+  device_id?: string;
+}
+
+export interface PasskeySummary {
+  id: number;
+  name: string;
+  transports?: string[];
+  backup_eligible: boolean;
+  backup_state: boolean;
+  created_at: string;
+  last_used_at?: string;
+}
+
+export interface PasskeysResponse {
+  passkeys: PasskeySummary[];
+}
+
+export interface BeginPasskeyRegistrationRequest {
+}
+
+export interface FinishPasskeyRegistrationRequest {
+  challenge_id: string;
+  name?: string;
+  credential: Record<string, unknown>;
+}
+
 export interface MeResponse {
   session_id: number;
   protocol: string;
@@ -700,6 +738,67 @@ export interface V1Operations {
     responses: {
       200: LoginResponse;
       401: ErrorEnvelope;
+      403: ErrorEnvelope;
+    };
+  };
+  /** Start a passwordless WebAuthn Passkey login ceremony */
+  beginPasskeyLogin: {
+    method: 'POST';
+    path: '/api/v1/auth/passkeys/login/begin';
+    requestBody?: BeginPasskeyLoginRequest;
+    responses: {
+      200: PasskeyChallengeResponse;
+    };
+  };
+  /** Verify a WebAuthn Passkey assertion and issue a native session */
+  finishPasskeyLogin: {
+    method: 'POST';
+    path: '/api/v1/auth/passkeys/login/finish';
+    requestBody: FinishPasskeyLoginRequest;
+    responses: {
+      200: LoginResponse;
+      401: ErrorEnvelope;
+      403: ErrorEnvelope;
+    };
+  };
+  /** List WebAuthn Passkeys bound to the authenticated user */
+  listOwnPasskeys: {
+    method: 'GET';
+    path: '/api/v1/auth/me/passkeys';
+    responses: {
+      200: PasskeysResponse;
+    };
+  };
+  /** Start a WebAuthn Passkey registration ceremony for the authenticated user */
+  beginPasskeyRegistration: {
+    method: 'POST';
+    path: '/api/v1/auth/me/passkeys/register/begin';
+    requestBody?: BeginPasskeyRegistrationRequest;
+    responses: {
+      200: PasskeyChallengeResponse;
+    };
+  };
+  /** Verify and persist a newly bound WebAuthn Passkey */
+  finishPasskeyRegistration: {
+    method: 'POST';
+    path: '/api/v1/auth/me/passkeys/register/finish';
+    requestBody: FinishPasskeyRegistrationRequest;
+    responses: {
+      201: PasskeySummary;
+      401: ErrorEnvelope;
+      409: ErrorEnvelope;
+    };
+  };
+  /** Remove a bound WebAuthn Passkey owned by the authenticated user */
+  deleteOwnPasskey: {
+    method: 'DELETE';
+    path: '/api/v1/auth/me/passkeys/{passkeyId}';
+    pathParams: {
+      passkeyId: number;
+    };
+    responses: {
+      204: void;
+      404: ErrorEnvelope;
     };
   };
   /** Revoke current session and broadcast immediate cross-node ticket invalidation */
@@ -1596,6 +1695,12 @@ export interface V1Operations {
 
 export interface V1Routes {
   'POST /api/v1/auth/login': V1Operations['loginNative'];
+  'POST /api/v1/auth/passkeys/login/begin': V1Operations['beginPasskeyLogin'];
+  'POST /api/v1/auth/passkeys/login/finish': V1Operations['finishPasskeyLogin'];
+  'GET /api/v1/auth/me/passkeys': V1Operations['listOwnPasskeys'];
+  'POST /api/v1/auth/me/passkeys/register/begin': V1Operations['beginPasskeyRegistration'];
+  'POST /api/v1/auth/me/passkeys/register/finish': V1Operations['finishPasskeyRegistration'];
+  'DELETE /api/v1/auth/me/passkeys/{passkeyId}': V1Operations['deleteOwnPasskey'];
   'POST /api/v1/auth/logout': V1Operations['logoutNative'];
   'GET /api/v1/auth/me': V1Operations['getCurrentUser'];
   'GET /api/v1/auth/me/viewing-statistics': V1Operations['getViewingStatistics'];
@@ -1672,6 +1777,12 @@ export type V1RouteKey = keyof V1Routes;
 
 export const V1_OPERATION_SPECS = {
   loginNative: { method: 'POST', path: '/api/v1/auth/login' },
+  beginPasskeyLogin: { method: 'POST', path: '/api/v1/auth/passkeys/login/begin' },
+  finishPasskeyLogin: { method: 'POST', path: '/api/v1/auth/passkeys/login/finish' },
+  listOwnPasskeys: { method: 'GET', path: '/api/v1/auth/me/passkeys' },
+  beginPasskeyRegistration: { method: 'POST', path: '/api/v1/auth/me/passkeys/register/begin' },
+  finishPasskeyRegistration: { method: 'POST', path: '/api/v1/auth/me/passkeys/register/finish' },
+  deleteOwnPasskey: { method: 'DELETE', path: '/api/v1/auth/me/passkeys/{passkeyId}' },
   logoutNative: { method: 'POST', path: '/api/v1/auth/logout' },
   getCurrentUser: { method: 'GET', path: '/api/v1/auth/me' },
   getViewingStatistics: { method: 'GET', path: '/api/v1/auth/me/viewing-statistics' },

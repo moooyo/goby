@@ -38,6 +38,43 @@
 }
 .login-card .field input:focus { outline: none; border-color: rgba(243, 242, 240, .4); }
 .login-card .btn { width: 100%; min-height: 48px; margin-top: 28px; border-radius: 999px; font-size: 16px; font-weight: 700; }
+.login-card .login-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 18px;
+  color: rgba(243, 242, 240, .42);
+  font-size: 12.5px;
+}
+.login-card .login-divider::before,
+.login-card .login-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: rgba(255, 255, 255, .1);
+}
+.login-card .btn--passkey {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  margin-top: 14px;
+  border: 1px solid rgba(255, 255, 255, .14);
+  background: rgba(255, 255, 255, .06);
+  color: #f3f2f0;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+.login-card .btn--passkey:hover:not(:disabled) {
+  background: rgba(255, 255, 255, .12);
+  border-color: rgba(255, 255, 255, .24);
+}
+.login-card .btn--passkey:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
 .login-card .form-error { margin: 16px 0 0; color: #f0a99b; font-size: 14px; }
 
 @media (max-width: 359px) {

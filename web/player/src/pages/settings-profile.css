@@ -831,6 +831,47 @@
   justify-content: space-between;
 }
 
+.settings-passkey-status {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(243, 242, 240, 0.55);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.settings-passkey-status.is-active {
+  color: #e3b46a;
+  background: rgba(227, 180, 106, 0.14);
+  border-color: rgba(227, 180, 106, 0.3);
+}
+
+.settings-passkey-policy {
+  padding-top: 16px;
+  padding-bottom: 16px;
+}
+
+.settings-passkey-add {
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-passkey-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.settings-pill-btn--danger {
+  color: #ff9b8a;
+  border-color: rgba(255, 155, 138, 0.32);
+}
+
 /* Unified mobile breakpoint <= 719px */
 @media (max-width: 719px) {
   .settings-page {

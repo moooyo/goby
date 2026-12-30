@@ -1,5 +1,5 @@
 import type { Dispatch, FormEvent, SetStateAction } from 'react';
-import type { LibrarySummary, User, UserSessionSummary } from '../../api/adminClient';
+import type { LibrarySummary, PasskeySummary, User, UserSessionSummary } from '../../api/adminClient';
 import { AdminIcon } from '../../components/AdminIcons';
 import { SheetDrawer, type SheetDrawerTab } from '../../components/SheetDrawer';
 import { UserEditPolicyPanel } from './UserEditPolicyPanel';
@@ -58,7 +58,13 @@ export interface UserDetailDrawerProps {
   onRequestRevokeAllSessions: (user: User, sessions: UserSessionSummary[]) => void;
   onRequestManualRevoke: (sessionId: number) => void;
 
-  // Tab 4: Password
+  // Tab 4: Password & Passkeys
+  passkeys: PasskeySummary[];
+  passkeysLoaded: boolean;
+  loadingPasskeys: boolean;
+  clearingPasskeys: boolean;
+  onRefreshPasskeys: (userId: number) => void;
+  onRequestClearPasskeys: (user: User, passkeys: PasskeySummary[]) => void;
   resettingPassword: boolean;
   passwordResetNonce: number;
   onSubmitResetPassword: (user: User, password: string) => void;
@@ -97,6 +103,12 @@ export function UserDetailDrawer({
   onRequestRevokeSession,
   onRequestRevokeAllSessions,
   onRequestManualRevoke,
+  passkeys,
+  passkeysLoaded,
+  loadingPasskeys,
+  clearingPasskeys,
+  onRefreshPasskeys,
+  onRequestClearPasskeys,
   resettingPassword,
   passwordResetNonce,
   onSubmitResetPassword,
@@ -396,13 +408,57 @@ export function UserDetailDrawer({
           )}
 
           {activeTab === 'password' && (
-            <UserResetPasswordPanel
-              user={user}
-              isCurrentUser={isCurrentUser}
-              resetting={resettingPassword}
-              resetNonce={passwordResetNonce}
-              onSubmitPassword={onSubmitResetPassword}
-            />
+            <div className="users-tab-stack">
+              <div className="users-status-card">
+                <div className="users-status-card-copy">
+                  <strong>
+                    Passkey 无密码登录
+                    {passkeysLoaded && passkeys.length > 0 && (
+                      <span className="badge badge-acc" style={{ marginLeft: 8 }}>
+                        已绑定 {passkeys.length} 个
+                      </span>
+                    )}
+                  </strong>
+                  <small>
+                    {loadingPasskeys && !passkeysLoaded
+                      ? '正在读取 Passkey 状态…'
+                      : passkeys.length > 0
+                        ? `该用户已启用网页端无密码登录（${passkeys.map((pk) => pk.name).join('、')}）。如设备丢失无法登录，可清除全部 Passkey 以恢复网页密码登录。`
+                        : '该用户尚未绑定 Passkey，当前网页端使用密码登录。'}
+                  </small>
+                </div>
+                <div className="action-row">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={loadingPasskeys || clearingPasskeys}
+                    onClick={() => onRefreshPasskeys(user.id)}
+                  >
+                    <AdminIcon name="refresh" size={14} />
+                    刷新
+                  </button>
+                  {passkeys.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      disabled={clearingPasskeys || loadingPasskeys}
+                      onClick={() => onRequestClearPasskeys(user, passkeys)}
+                    >
+                      <AdminIcon name="key" size={14} />
+                      {clearingPasskeys ? '清除中…' : '清除 Passkey'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <UserResetPasswordPanel
+                user={user}
+                isCurrentUser={isCurrentUser}
+                resetting={resettingPassword}
+                resetNonce={passwordResetNonce}
+                onSubmitPassword={onSubmitResetPassword}
+              />
+            </div>
           )}
         </div>
       )}

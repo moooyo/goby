@@ -10,12 +10,14 @@ import (
 
 // Sentinel errors returned by identity services and repositories.
 var (
-	ErrUnauthorized = errors.New("identity: unauthorized")
-	ErrForbidden    = errors.New("identity: forbidden")
-	ErrNotFound     = errors.New("identity: not found")
-	ErrConflict     = errors.New("identity: conflict")
-	ErrDisabled     = errors.New("identity: user disabled")
-	ErrRateLimited  = errors.New("identity: rate limited")
+	ErrUnauthorized       = errors.New("identity: unauthorized")
+	ErrForbidden          = errors.New("identity: forbidden")
+	ErrNotFound           = errors.New("identity: not found")
+	ErrConflict           = errors.New("identity: conflict")
+	ErrDisabled           = errors.New("identity: user disabled")
+	ErrRateLimited        = errors.New("identity: rate limited")
+	ErrPasskeyRequired    = errors.New("identity: passkey required")
+	ErrPasskeyUnsupported = errors.New("identity: passkeys not supported by repository")
 )
 
 // Role defines the normalized RBAC role for a user.
@@ -165,6 +167,82 @@ type Principal struct {
 	DeviceID   string    `json:"device_id"`
 	ClientName string    `json:"client_name"`
 	ExpiresAt  time.Time `json:"-"`
+}
+
+// Passkey stores a persisted WebAuthn discoverable credential bound to a user.
+type Passkey struct {
+	ID                int64      `json:"id"`
+	UserID            int64      `json:"user_id"`
+	Name              string     `json:"name"`
+	CredentialID      []byte     `json:"-"`
+	PublicKey         []byte     `json:"-"`
+	AttestationType   string     `json:"-"`
+	AttestationFormat string     `json:"-"`
+	AAGUID            []byte     `json:"-"`
+	SignCount         uint32     `json:"-"`
+	CloneWarning      bool       `json:"-"`
+	UserPresent       bool       `json:"-"`
+	UserVerified      bool       `json:"-"`
+	BackupEligible    bool       `json:"backup_eligible"`
+	BackupState       bool       `json:"backup_state"`
+	Transports        []string   `json:"transports,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	LastUsedAt        *time.Time `json:"last_used_at,omitempty"`
+}
+
+// Clone returns a deep copy of p.
+func (p Passkey) Clone() Passkey {
+	out := p
+	if p.CredentialID != nil {
+		out.CredentialID = slices.Clone(p.CredentialID)
+	}
+	if p.PublicKey != nil {
+		out.PublicKey = slices.Clone(p.PublicKey)
+	}
+	if p.AAGUID != nil {
+		out.AAGUID = slices.Clone(p.AAGUID)
+	}
+	if p.Transports != nil {
+		out.Transports = slices.Clone(p.Transports)
+	}
+	if p.LastUsedAt != nil {
+		t := *p.LastUsedAt
+		out.LastUsedAt = &t
+	}
+	return out
+}
+
+// PasskeySummary is the redacted API representation of one bound Passkey.
+type PasskeySummary struct {
+	ID             int64      `json:"id"`
+	Name           string     `json:"name"`
+	Transports     []string   `json:"transports,omitempty"`
+	BackupEligible bool       `json:"backup_eligible"`
+	BackupState    bool       `json:"backup_state"`
+	CreatedAt      time.Time  `json:"created_at"`
+	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
+}
+
+// Summary converts p to a JSON-safe PasskeySummary without key material.
+func (p Passkey) Summary() PasskeySummary {
+	var transports []string
+	if len(p.Transports) > 0 {
+		transports = slices.Clone(p.Transports)
+	}
+	var lastUsed *time.Time
+	if p.LastUsedAt != nil {
+		t := p.LastUsedAt.UTC()
+		lastUsed = &t
+	}
+	return PasskeySummary{
+		ID:             p.ID,
+		Name:           p.Name,
+		Transports:     transports,
+		BackupEligible: p.BackupEligible,
+		BackupState:    p.BackupState,
+		CreatedAt:      p.CreatedAt.UTC(),
+		LastUsedAt:     lastUsed,
+	}
 }
 
 // RevocationScope identifies what class of credentials a revocation entry invalidates.

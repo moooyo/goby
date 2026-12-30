@@ -929,3 +929,46 @@ test('PlayerApiClient never writes access_token to localStorage and tolerates th
   });
 });
 
+test('PlayerApiClient lists and deletes own passkeys via /api/v1/auth/me/passkeys', async () => {
+  const seen: { method: string; url: string }[] = [];
+  await withMockFetch(async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = init?.method ?? 'GET';
+    seen.push({ method, url });
+    if (method === 'GET' && url.endsWith('/api/v1/auth/me/passkeys')) {
+      return new Response(
+        JSON.stringify({
+          passkeys: [
+            {
+              id: 12,
+              name: 'MacBook Touch ID',
+              backup_eligible: true,
+              backup_state: true,
+              created_at: '2026-12-30T12:00:00Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (method === 'DELETE' && url.endsWith('/api/v1/auth/me/passkeys/12')) {
+      return new Response(null, { status: 204 });
+    }
+    return new Response(
+      JSON.stringify({ error: { code: 'not_found', message: 'not found' } }),
+      { status: 404, headers: { 'Content-Type': 'application/json' } },
+    );
+  }, async () => {
+    const client = new PlayerApiClient('https://goby.example', null);
+    client.setToken('tok-pk');
+    const res = await client.listOwnPasskeys();
+    assert.equal(res.passkeys.length, 1);
+    assert.equal(res.passkeys[0]!.name, 'MacBook Touch ID');
+    await client.deleteOwnPasskey(12);
+    assert.deepEqual(seen, [
+      { method: 'GET', url: 'https://goby.example/api/v1/auth/me/passkeys' },
+      { method: 'DELETE', url: 'https://goby.example/api/v1/auth/me/passkeys/12' },
+    ]);
+  });
+});
+

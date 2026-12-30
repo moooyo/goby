@@ -56,7 +56,8 @@ export type IconName =
   | 'moreHorizontal'
   | 'edit'
   | 'grip'
-  | 'upload';
+  | 'upload'
+  | 'key';
 
 interface IconProps {
   name: IconName;
@@ -499,6 +500,14 @@ export function Icon({ name, size = 18, strokeWidth = 2 }: IconProps) {
           <path d="M12 15V4" />
           <path d="m7 9 5-5 5 5" />
           <path d="M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3" />
+        </svg>
+      );
+    case 'key':
+      return (
+        <svg {...common}>
+          <circle cx="7.5" cy="15.5" r="4.5" />
+          <path d="m21 2-9.6 9.6" />
+          <path d="m15.5 7.5 3 3L22 7l-3-3" />
         </svg>
       );
   }

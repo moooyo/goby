@@ -4,6 +4,7 @@ import { ConfirmDialog, type ConfirmDialogSpec } from '@goby/shared/ConfirmDialo
 import { useQuery, useQueryCache } from '@goby/shared/queryCache';
 import type {
   AdminClient,
+  PasskeySummary,
   UpdatePolicyRequest,
   User,
   UserRole,
@@ -69,6 +70,8 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   const mountedRef = useRef(true);
   const sessionsReqSeqRef = useRef(0);
   const sessionsAbortRef = useRef<AbortController | null>(null);
+  const passkeysReqSeqRef = useRef(0);
+  const passkeysAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -77,6 +80,8 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       batchStopRef.current = true;
       sessionsAbortRef.current?.abort();
       sessionsAbortRef.current = null;
+      passkeysAbortRef.current?.abort();
+      passkeysAbortRef.current = null;
     };
   }, []);
 
@@ -90,9 +95,12 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   const [policyFormError, setPolicyFormError] = useState<string | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
 
-  // Password reset state inside Tab 4
+  // Password reset & Passkey recovery state inside Tab 4
   const [resettingPassword, setResettingPassword] = useState(false);
   const [passwordResetNonce, setPasswordResetNonce] = useState(0);
+  const [passkeysByUser, setPasskeysByUser] = useState<Record<number, PasskeySummary[]>>({});
+  const [loadingPasskeysUserId, setLoadingPasskeysUserId] = useState<number | null>(null);
+  const [clearingPasskeys, setClearingPasskeys] = useState(false);
 
   // Per-user sessions state inside Tab 3
   const [sessionsByUser, setSessionsByUser] = useState<Record<number, UserSessionSummary[]>>({});
@@ -278,10 +286,64 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     setPolicyFormError(null);
   }, [pendingConfirm]);
 
+  const loadUserPasskeys = useCallback(
+    async (userId: number) => {
+      passkeysAbortRef.current?.abort();
+      const controller = new AbortController();
+      passkeysAbortRef.current = controller;
+      const reqSeq = ++passkeysReqSeqRef.current;
+      setLoadingPasskeysUserId(userId);
+      try {
+        const res = await client.listUserPasskeys(userId, controller.signal);
+        if (!mountedRef.current || reqSeq !== passkeysReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
+        setPasskeysByUser((prev) => ({ ...prev, [userId]: res.passkeys ?? [] }));
+      } catch (err: unknown) {
+        if (!mountedRef.current || reqSeq !== passkeysReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '加载 Passkey 状态失败。';
+        pushToast('err', msg);
+      } finally {
+        if (mountedRef.current && reqSeq === passkeysReqSeqRef.current) {
+          setLoadingPasskeysUserId((prev) => (prev === userId ? null : prev));
+        }
+      }
+    },
+    [client, pushToast],
+  );
+
+  async function executeClearUserPasskeys(targetUser: User) {
+    setClearingPasskeys(true);
+    try {
+      await client.clearUserPasskeys(targetUser.id);
+      if (!mountedRef.current) return;
+      setPendingConfirm(null);
+      setPasskeysByUser((prev) => ({ ...prev, [targetUser.id]: [] }));
+      const msg = `已清除「${targetUser.username}」的全部 Passkey，该账户网页端现已恢复密码登录。`;
+      pushToast('ok', msg);
+      if (editingUserRef.current?.id === targetUser.id) {
+        setDrawerBanner({ tone: 'ok', text: msg });
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : '清除 Passkey 失败。';
+      pushToast('err', msg);
+    } finally {
+      if (mountedRef.current) {
+        setClearingPasskeys(false);
+      }
+    }
+  }
+
   function handleDrawerTabChange(nextTab: UserDetailTab) {
     setDrawerTab(nextTab);
     if (nextTab === 'sessions' && editingUser && !(editingUser.id in sessionsByUser)) {
       void loadUserSessions(editingUser.id);
+    }
+    if (nextTab === 'password' && editingUser && !(editingUser.id in passkeysByUser)) {
+      void loadUserPasskeys(editingUser.id);
     }
   }
 
@@ -775,12 +837,15 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
     revokingSessionId !== null ||
     revokingManualSession ||
     savingPolicy ||
-    resettingPassword;
+    resettingPassword ||
+    clearingPasskeys;
 
   const filtersActive = hasActiveUserFilters(searchInput, roleFilter, statusFilter);
   const activeSegment = filtersToSegment(roleFilter, statusFilter);
   const editingSessions = editingUser ? (sessionsByUser[editingUser.id] ?? []) : [];
   const editingSessionsLoaded = Boolean(editingUser && editingUser.id in sessionsByUser);
+  const editingPasskeys = editingUser ? (passkeysByUser[editingUser.id] ?? []) : [];
+  const editingPasskeysLoaded = Boolean(editingUser && editingUser.id in passkeysByUser);
 
   return (
     <section className="page">
@@ -990,6 +1055,26 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
             cancelLabel: '取消',
             variant: 'danger',
             onConfirm: () => void executeManualRevokeSession(sessionId),
+          })
+        }
+        passkeys={editingPasskeys}
+        passkeysLoaded={editingPasskeysLoaded}
+        loadingPasskeys={Boolean(editingUser && loadingPasskeysUserId === editingUser.id)}
+        clearingPasskeys={clearingPasskeys}
+        onRefreshPasskeys={(uid) => void loadUserPasskeys(uid)}
+        onRequestClearPasskeys={(user, userPasskeys) =>
+          setPendingConfirm({
+            title: `清除「${user.username}」的全部 Passkey？`,
+            description: (
+              <>
+                将删除 <strong translate="no">{user.username}</strong> 已绑定的全部{' '}
+                <strong>{userPasskeys.length}</strong> 个 Passkey。清除后，该账户网页端将恢复使用密码登录。
+              </>
+            ),
+            confirmLabel: '确认清除 Passkey',
+            cancelLabel: '取消',
+            variant: 'danger',
+            onConfirm: () => void executeClearUserPasskeys(user),
           })
         }
         resettingPassword={resettingPassword}

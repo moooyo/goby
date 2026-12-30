@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
+import { isPasskeyCancelledError, isPasskeySupported } from '@goby/shared/passkey';
 import gobyIcon from '../assets/goby.svg';
 import { AdminApiError } from '../api/adminClient';
 import type { AdminClient, HealthResponse, LoginResponse } from '../api/adminClient';
@@ -26,9 +27,12 @@ export function LoginPage({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [passkeySubmitting, setPasskeySubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const canSubmit = !submitting && username.trim().length > 0 && password.length > 0;
+  const passkeySupported = isPasskeySupported();
+  const busy = submitting || passkeySubmitting;
+  const canSubmit = !busy && username.trim().length > 0 && password.length > 0;
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -48,7 +52,13 @@ export function LoginPage({
       onAuthenticated(result);
     } catch (err: unknown) {
       if (err instanceof AdminApiError) {
-        setError(err.status === 401 ? '用户名或密码不正确，请重试。' : err.message);
+        if (err.status === 401) {
+          setError('用户名或密码不正确，请重试。');
+        } else if (err.status === 403 && err.code === 'passkey_required') {
+          setError('该账户已启用 Passkey 无密码登录，请点击下方「使用 Passkey 登录」。');
+        } else {
+          setError(err.message);
+        }
       } else if (err instanceof Error) {
         setError(err.message);
       } else {
@@ -56,6 +66,36 @@ export function LoginPage({
       }
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handlePasskeyLogin() {
+    setPasskeySubmitting(true);
+    setError(null);
+    try {
+      const result = await client.loginWithPasskey();
+      if (result.user.role !== 'admin') {
+        await client.logout().catch(() => {});
+        setError('此账户没有服务器管理员权限。');
+        return;
+      }
+      onAuthenticated(result);
+    } catch (err: unknown) {
+      if (isPasskeyCancelledError(err)) {
+        setError('已取消 Passkey 验证。');
+      } else if (err instanceof AdminApiError) {
+        if (err.status === 401) {
+          setError('Passkey 验证未通过，请确认该通行密钥已绑定到此服务器。');
+        } else {
+          setError(err.message);
+        }
+      } else if (err instanceof Error) {
+        setError(err.message);
+      } else {
+        setError('无法完成 Passkey 登录，请稍后重试。');
+      }
+    } finally {
+      setPasskeySubmitting(false);
     }
   }
 
@@ -125,14 +165,14 @@ export function LoginPage({
               id="admin-username"
               className="input"
               type="text"
-              autoComplete="username"
+              autoComplete="username webauthn"
               spellCheck={false}
               value={username}
               onChange={(e) => {
                 setUsername(e.target.value);
                 if (error) setError(null);
               }}
-              disabled={submitting}
+              disabled={busy}
               required
             />
           </div>
@@ -150,7 +190,7 @@ export function LoginPage({
                   setPassword(e.target.value);
                   if (error) setError(null);
                 }}
-                disabled={submitting}
+                disabled={busy}
                 required
               />
               <button
@@ -159,7 +199,7 @@ export function LoginPage({
                 aria-label={showPassword ? '隐藏密码' : '显示密码'}
                 aria-pressed={showPassword}
                 onClick={() => setShowPassword((prev) => !prev)}
-                disabled={submitting}
+                disabled={busy}
               >
                 <AdminIcon name={showPassword ? 'eyeOff' : 'eye'} size={16} />
               </button>
@@ -169,6 +209,23 @@ export function LoginPage({
           <button type="submit" className="auth-submit" disabled={!canSubmit}>
             {submitting ? '正在登录…' : '登录'}
           </button>
+
+          {passkeySupported && (
+            <>
+              <div className="auth-divider" aria-hidden="true">
+                <span>或</span>
+              </div>
+              <button
+                type="button"
+                className="auth-passkey-btn"
+                disabled={busy}
+                onClick={() => void handlePasskeyLogin()}
+              >
+                <AdminIcon name="key" size={16} />
+                <span>{passkeySubmitting ? '正在验证 Passkey…' : '使用 Passkey 登录'}</span>
+              </button>
+            </>
+          )}
         </form>
 
         <div className="auth-foot">

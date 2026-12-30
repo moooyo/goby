@@ -85,8 +85,95 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusOK, Body: LoginResponse{}},
 			{Status: http.StatusUnauthorized, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusForbidden, Body: httpedge.ErrorEnvelope{}},
 		},
 	}, h.handleLogin)
+
+	httpedge.HandleJSON(reg, httpedge.OpMeta{
+		OperationID:         "beginPasskeyLogin",
+		Method:              http.MethodPost,
+		Path:                "/api/v1/auth/passkeys/login/begin",
+		Summary:             "Start a passwordless WebAuthn Passkey login ceremony",
+		Tags:                []string{"Auth"},
+		Auth:                httpedge.AuthPublic,
+		RequestBody:         BeginPasskeyLoginRequest{},
+		RequestBodyOptional: true,
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusOK, Body: PasskeyChallengeResponse{}},
+		},
+	}, h.handleBeginPasskeyLogin)
+
+	httpedge.HandleJSON(reg, httpedge.OpMeta{
+		OperationID:        "finishPasskeyLogin",
+		Method:             http.MethodPost,
+		Path:               "/api/v1/auth/passkeys/login/finish",
+		Summary:            "Verify a WebAuthn Passkey assertion and issue a native session",
+		Tags:               []string{"Auth"},
+		Auth:               httpedge.AuthPublic,
+		DecodeErrorMessage: "invalid passkey login payload",
+		RequestBody:        FinishPasskeyLoginRequest{},
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusOK, Body: LoginResponse{}},
+			{Status: http.StatusUnauthorized, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusForbidden, Body: httpedge.ErrorEnvelope{}},
+		},
+	}, h.handleFinishPasskeyLogin)
+
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID: "listOwnPasskeys",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/auth/me/passkeys",
+		Summary:     "List WebAuthn Passkeys bound to the authenticated user",
+		Tags:        []string{"Auth"},
+		Auth:        httpedge.AuthBearer,
+		Responses:   []httpedge.ResponseSpec{{Status: http.StatusOK, Body: PasskeysResponse{}}},
+	}, h.handleListOwnPasskeys)
+
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:         "beginPasskeyRegistration",
+		Method:              http.MethodPost,
+		Path:                "/api/v1/auth/me/passkeys/register/begin",
+		Summary:             "Start a WebAuthn Passkey registration ceremony for the authenticated user",
+		Tags:                []string{"Auth"},
+		Auth:                httpedge.AuthBearer,
+		RequestBody:         BeginPasskeyRegistrationRequest{},
+		RequestBodyOptional: true,
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusOK, Body: PasskeyChallengeResponse{}},
+		},
+	}, h.handleBeginPasskeyRegistration)
+
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:        "finishPasskeyRegistration",
+		Method:             http.MethodPost,
+		Path:               "/api/v1/auth/me/passkeys/register/finish",
+		Summary:            "Verify and persist a newly bound WebAuthn Passkey",
+		Tags:               []string{"Auth"},
+		Auth:               httpedge.AuthBearer,
+		DecodeErrorMessage: "invalid passkey registration payload",
+		RequestBody:        FinishPasskeyRegistrationRequest{},
+		SuccessStatus:      http.StatusCreated,
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusCreated, Body: identity.PasskeySummary{}},
+			{Status: http.StatusUnauthorized, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusConflict, Body: httpedge.ErrorEnvelope{}},
+		},
+	}, h.handleFinishPasskeyRegistration)
+
+	httpedge.HandleAuthed(reg, httpedge.OpMeta{
+		OperationID:   "deleteOwnPasskey",
+		Method:        http.MethodDelete,
+		Path:          "/api/v1/auth/me/passkeys/{passkeyId}",
+		Summary:       "Remove a bound WebAuthn Passkey owned by the authenticated user",
+		Tags:          []string{"Auth"},
+		Auth:          httpedge.AuthBearer,
+		PathParams:    []httpedge.ParamSpec{idParam("passkeyId")},
+		SuccessStatus: http.StatusNoContent,
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusNoContent},
+			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
+		},
+	}, h.handleDeleteOwnPasskey)
 
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID:   "logoutNative",

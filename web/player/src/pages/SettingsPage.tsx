@@ -45,6 +45,7 @@ import {
   type StagePreviewKind,
 } from '../lib/stagePreferences.ts';
 import { Icon } from '../components/Icons';
+import { PasskeySection } from './PasskeySection';
 import { RecentViewing } from './RecentViewing';
 import { ViewingStatistics } from './ViewingStatistics';
 import './settings-profile.css';
@@ -1204,6 +1205,12 @@ export function SettingsPage({
             )}
           </div>
         </section>
+
+        <PasskeySection
+          userId={session.user.id}
+          defaultDeviceLabel={`${PLATFORM_LABELS[platform]} Passkey`}
+          onNotify={onNotify}
+        />
 
         <section className="settings-section" aria-labelledby="settings-password-title">
           <h2 id="settings-password-title">修改密码</h2>

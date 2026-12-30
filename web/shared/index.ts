@@ -4,6 +4,7 @@ export * from './format.ts';
 export * from './hashRouter.ts';
 export * from './httpClient.ts';
 export * from './nativeSdk.ts';
+export * from './passkey.ts';
 export * from './queryCache.ts';
 export * from './realtimeEvents.ts';
 export { ConfirmDialog, type ConfirmDialogProps, type ConfirmDialogSpec } from './ConfirmDialog.tsx';

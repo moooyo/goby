@@ -970,6 +970,10 @@ func (s *Service) Authenticate(
 	if username == "" || password == "" {
 		return "", Principal{}, ErrUnauthorized
 	}
+	protocol = strings.TrimSpace(protocol)
+	if protocol == "" {
+		protocol = DefaultProtocol
+	}
 
 	user, err := s.repo.GetUserByUsername(ctx, username)
 	if err != nil {
@@ -981,6 +985,18 @@ func (s *Service) Authenticate(
 			return "", Principal{}, ErrUnauthorized
 		}
 		return "", Principal{}, err
+	}
+
+	// Native Web accounts with bound passkeys enforce passwordless sign-in;
+	// third-party compatibility protocols (e.g. Emby) keep password auth working.
+	if protocol == DefaultProtocol {
+		hasPasskeys, pkErr := s.HasUserPasskeys(ctx, user.ID)
+		if pkErr != nil {
+			return "", Principal{}, pkErr
+		}
+		if hasPasskeys {
+			return "", Principal{}, ErrPasskeyRequired
+		}
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
@@ -998,10 +1014,6 @@ func (s *Service) Authenticate(
 	}
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
-	}
-	protocol = strings.TrimSpace(protocol)
-	if protocol == "" {
-		protocol = DefaultProtocol
 	}
 
 	sess, err := s.repo.CreateSession(ctx, Session{

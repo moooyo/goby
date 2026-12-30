@@ -40,6 +40,8 @@ type Config struct {
 	TicketTTL                 time.Duration
 	SessionTTL                time.Duration
 	TrustedProxies            []string
+	WebAuthnRPID              string
+	WebAuthnRPOrigins         []string
 	Now                       func() time.Time
 }
 
@@ -47,6 +49,7 @@ type Config struct {
 type Handler struct {
 	nodeID                    string
 	identity                  *identity.Service
+	webAuthn                  *identity.WebAuthnManager
 	loginLimiter              *identity.LoginRateLimiter
 	catalog                   *catalog.Service
 	collections               *collections.Service
@@ -118,9 +121,20 @@ func NewHandler(cfg Config) *Handler {
 			Now:                       nowFn,
 		})
 	}
+	var webAuthnMgr *identity.WebAuthnManager
+	if cfg.Identity != nil {
+		webAuthnMgr = identity.NewWebAuthnManager(identity.WebAuthnConfig{
+			Identity:      cfg.Identity,
+			RPDisplayName: "Goby",
+			RPID:          cfg.WebAuthnRPID,
+			RPOrigins:     cfg.WebAuthnRPOrigins,
+			Now:           nowFn,
+		})
+	}
 	return &Handler{
 		nodeID:                    nodeID,
 		identity:                  cfg.Identity,
+		webAuthn:                  webAuthnMgr,
 		loginLimiter:              loginLimiter,
 		catalog:                   cfg.Catalog,
 		collections:               cfg.Collections,

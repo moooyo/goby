@@ -18,6 +18,7 @@ import {
   type OpWithBody,
   type OperationCaller,
 } from '@goby/shared/httpClient';
+import { getPasskeyCredential } from '@goby/shared/passkey';
 import {
   ADMIN_V1_OPERATION_SPECS,
   type AdminV1Operations,
@@ -113,6 +114,8 @@ export class AdminClient {
   readonly enableUser: OpById<AdminV1Operations, 'enableUser'>;
   readonly listUserSessions: OpById<AdminV1Operations, 'listUserSessions'>;
   readonly revokeSession: OpById<AdminV1Operations, 'revokeSession'>;
+  readonly listUserPasskeys: OpById<AdminV1Operations, 'listUserPasskeys'>;
+  readonly clearUserPasskeys: OpById<AdminV1Operations, 'clearUserPasskeys'>;
   readonly listLibraries: OpNoArgs<AdminV1Operations, 'listLibraries'>;
   readonly deleteLibrary: OpById<AdminV1Operations, 'deleteLibrary'>;
   readonly listActivePlayback: OpNoArgs<AdminV1Operations, 'listActivePlayback'>;
@@ -147,6 +150,8 @@ export class AdminClient {
     this.enableUser = a.byId('enableUser', 'userId', requirePositiveId);
     this.listUserSessions = a.byId('listUserSessions', 'userId', requirePositiveId);
     this.revokeSession = a.byId('revokeSession', 'sessionId', requirePositiveId);
+    this.listUserPasskeys = a.byId('listUserPasskeys', 'userId', requirePositiveId);
+    this.clearUserPasskeys = a.byId('clearUserPasskeys', 'userId', requirePositiveId);
     this.listLibraries = a.noArgs('listLibraries');
     this.deleteLibrary = a.byId('deleteLibrary', 'libraryId', requirePositiveId);
     this.listActivePlayback = a.noArgs('listActivePlayback');
@@ -224,6 +229,28 @@ export class AdminClient {
         device_id: opts.deviceId ?? 'admin-browser',
       },
       options: { anonymous: true },
+    });
+    this.http.setToken(res.access_token);
+    this.http.setCookieAuth(true);
+    return res;
+  }
+
+  async loginWithPasskey(
+    opts: { clientName?: string; deviceId?: string; signal?: AbortSignal } = {},
+  ): Promise<LoginResponse> {
+    const challenge = await this.v1('beginPasskeyLogin', {
+      body: {},
+      options: { signal: opts.signal, anonymous: true },
+    });
+    const credential = await getPasskeyCredential(challenge.options, opts.signal);
+    const res = await this.v1('finishPasskeyLogin', {
+      body: {
+        challenge_id: challenge.challenge_id,
+        credential,
+        client_name: opts.clientName ?? 'goby-admin-web',
+        device_id: opts.deviceId ?? 'admin-browser',
+      },
+      options: { signal: opts.signal, anonymous: true },
     });
     this.http.setToken(res.access_token);
     this.http.setCookieAuth(true);

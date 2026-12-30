@@ -23,6 +23,10 @@ func TestSubConfigBuildersAndHealthcheckURL(t *testing.T) {
 			return "tmdb-key"
 		case "GOBY_BOOTSTRAP_ADMIN_USER":
 			return "admin"
+		case "GOBY_WEBAUTHN_RP_ID":
+			return "emby.example.test"
+		case "GOBY_WEBAUTHN_RP_ORIGINS":
+			return "https://emby.example.test, https://alt.example.test"
 		default:
 			return ""
 		}
@@ -47,6 +51,10 @@ func TestSubConfigBuildersAndHealthcheckURL(t *testing.T) {
 	bootCfg := cfg.EnvBootstrapConfig(nil, nil, nil, slog.Default())
 	if bootCfg.AdminUser != "admin" || bootCfg.MediaRoot != "/media" {
 		t.Fatalf("unexpected EnvBootstrapConfig: %+v", bootCfg)
+	}
+
+	if cfg.WebAuthnRPID != "emby.example.test" || len(cfg.WebAuthnRPOrigins) != 2 || cfg.WebAuthnRPOrigins[1] != "https://alt.example.test" {
+		t.Fatalf("unexpected WebAuthn config: rpID=%q origins=%v", cfg.WebAuthnRPID, cfg.WebAuthnRPOrigins)
 	}
 
 	if got := ResolveHealthcheckURL(func(string) string { return ":9090" }); got != "http://127.0.0.1:9090/healthz" {

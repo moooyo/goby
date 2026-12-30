@@ -59,6 +59,8 @@ export class GobyNativeClient {
   readonly reportStop: OpWithBody<V1Operations, 'reportPlaybackStop'>;
   readonly listOwnSessions: OpNoArgs<V1Operations, 'listOwnSessions'>;
   readonly revokeOwnSession: OpById<V1Operations, 'revokeOwnSession'>;
+  readonly listOwnPasskeys: OpNoArgs<V1Operations, 'listOwnPasskeys'>;
+  readonly deleteOwnPasskey: OpById<V1Operations, 'deleteOwnPasskey'>;
   readonly upsertManualMarker: OpByIdBody<V1Operations, 'upsertManualMarker'>;
   readonly uploadExternalSubtitle: OpByIdBody<V1Operations, 'uploadExternalSubtitle'>;
   readonly createCollection: OpWithBody<V1Operations, 'createCollection'>;
@@ -86,6 +88,8 @@ export class GobyNativeClient {
     this.reportStop = b.withBody('reportPlaybackStop');
     this.listOwnSessions = b.noArgs('listOwnSessions');
     this.revokeOwnSession = b.byId('revokeOwnSession', 'sessionId');
+    this.listOwnPasskeys = b.noArgs('listOwnPasskeys');
+    this.deleteOwnPasskey = b.byId('deleteOwnPasskey', 'passkeyId');
     this.upsertManualMarker = b.byIdBody('upsertManualMarker', 'itemId');
     this.uploadExternalSubtitle = b.byIdBody('uploadExternalSubtitle', 'itemId');
     this.createCollection = b.withBody('createCollection');
@@ -159,6 +163,56 @@ export class GobyNativeClient {
     });
     this.http.setToken(res.access_token);
     return res;
+  }
+
+  beginPasskeyLogin(signal?: AbortSignal) {
+    return this.v1('beginPasskeyLogin', {
+      body: {},
+      options: { signal, anonymous: true },
+    });
+  }
+
+  protected async finishPasskeyAuthenticate(
+    challengeId: string,
+    credential: Record<string, unknown>,
+    clientName = 'goby-web-player',
+    deviceId = 'web',
+    signal?: AbortSignal,
+  ): Promise<LoginResponse> {
+    const res = await this.v1('finishPasskeyLogin', {
+      body: {
+        challenge_id: challengeId,
+        credential,
+        client_name: clientName,
+        device_id: deviceId,
+      },
+      options: { signal, anonymous: true },
+    });
+    this.http.setToken(res.access_token);
+    return res;
+  }
+
+  beginPasskeyRegistration(signal?: AbortSignal) {
+    return this.v1('beginPasskeyRegistration', {
+      body: {},
+      options: { signal },
+    });
+  }
+
+  finishPasskeyRegistration(
+    challengeId: string,
+    name: string,
+    credential: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) {
+    return this.v1('finishPasskeyRegistration', {
+      body: {
+        challenge_id: challengeId,
+        name: trimNonEmpty(name),
+        credential,
+      },
+      options: { signal },
+    });
   }
 
   async logout(signal?: AbortSignal): Promise<void> {

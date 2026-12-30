@@ -173,6 +173,21 @@ export interface UserSessionsResponse {
   total: number;
 }
 
+export interface PasskeySummary {
+  id: number;
+  name: string;
+  transports?: string[];
+  backup_eligible: boolean;
+  backup_state: boolean;
+  created_at: string;
+  last_used_at?: string;
+}
+
+export interface UserPasskeysResponse {
+  passkeys: PasskeySummary[];
+  total: number;
+}
+
 export interface ActiveStream {
   playback_id?: string;
   session_id: number;
@@ -695,6 +710,30 @@ export interface AdminV1Operations {
       204: void;
     };
   };
+  /** List WebAuthn Passkeys bound to a managed user */
+  listUserPasskeys: {
+    method: 'GET';
+    path: '/admin/v1/users/{userId}/passkeys';
+    pathParams: {
+      userId: number;
+    };
+    responses: {
+      200: UserPasskeysResponse;
+      404: ErrorEnvelope;
+    };
+  };
+  /** Remove all bound WebAuthn Passkeys for a user so Web password login is restored */
+  clearUserPasskeys: {
+    method: 'DELETE';
+    path: '/admin/v1/users/{userId}/passkeys';
+    pathParams: {
+      userId: number;
+    };
+    responses: {
+      204: void;
+      404: ErrorEnvelope;
+    };
+  };
   /** List active playback observations across the cluster */
   listActivePlayback: {
     method: 'GET';
@@ -1018,6 +1057,8 @@ export interface AdminV1Routes {
   'POST /admin/v1/users/{userId}/password': AdminV1Operations['resetUserPassword'];
   'GET /admin/v1/users/{userId}/sessions': AdminV1Operations['listUserSessions'];
   'DELETE /admin/v1/sessions/{sessionId}': AdminV1Operations['revokeSession'];
+  'GET /admin/v1/users/{userId}/passkeys': AdminV1Operations['listUserPasskeys'];
+  'DELETE /admin/v1/users/{userId}/passkeys': AdminV1Operations['clearUserPasskeys'];
   'GET /admin/v1/playback/active': AdminV1Operations['listActivePlayback'];
   'POST /admin/v1/playback/active/{sessionId}/stop': AdminV1Operations['stopActivePlaybackSession'];
   'GET /admin/v1/playback/diagnostics': AdminV1Operations['getPlaybackDiagnostics'];
@@ -1065,6 +1106,8 @@ export const ADMIN_V1_OPERATION_SPECS = {
   resetUserPassword: { method: 'POST', path: '/admin/v1/users/{userId}/password' },
   listUserSessions: { method: 'GET', path: '/admin/v1/users/{userId}/sessions' },
   revokeSession: { method: 'DELETE', path: '/admin/v1/sessions/{sessionId}' },
+  listUserPasskeys: { method: 'GET', path: '/admin/v1/users/{userId}/passkeys' },
+  clearUserPasskeys: { method: 'DELETE', path: '/admin/v1/users/{userId}/passkeys' },
   listActivePlayback: { method: 'GET', path: '/admin/v1/playback/active' },
   stopActivePlaybackSession: { method: 'POST', path: '/admin/v1/playback/active/{sessionId}/stop' },
   getPlaybackDiagnostics: { method: 'GET', path: '/admin/v1/playback/diagnostics' },

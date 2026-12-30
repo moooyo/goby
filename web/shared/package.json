@@ -14,6 +14,7 @@
     ".": "./index.ts",
     "./httpClient": "./httpClient.ts",
     "./nativeSdk": "./nativeSdk.ts",
+    "./passkey": "./passkey.ts",
     "./realtimeEvents": "./realtimeEvents.ts",
     "./format": "./format.ts",
     "./queryCache": "./queryCache.ts",

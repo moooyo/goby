@@ -24,7 +24,8 @@ export type AdminIconName =
   | 'refresh'
   | 'trash'
   | 'edit'
-  | 'stop';
+  | 'stop'
+  | 'key';
 
 export interface AdminIconProps {
   readonly name: AdminIconName;
@@ -176,6 +177,14 @@ function renderIconPath(name: AdminIconName) {
         <>
           <circle cx="12" cy="12" r="9" />
           <rect x="9" y="9" width="6" height="6" rx="1" />
+        </>
+      );
+    case 'key':
+      return (
+        <>
+          <circle cx="7.5" cy="15.5" r="4.5" />
+          <path d="m21 2-9.6 9.6" />
+          <path d="m15.5 7.5 3 3L22 7l-3-3" />
         </>
       );
   }
