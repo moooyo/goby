@@ -1911,6 +1911,51 @@ func TestAdminItemArtworkUploadAndDelete(t *testing.T) {
 	}
 }
 
+func TestAdminEnqueueBlobGC(t *testing.T) {
+	env := setupAdminEnv(t)
+
+	// 1. Non-admin is forbidden.
+	uReq := httptest.NewRequest(http.MethodPost, "/admin/v1/blobs/gc", nil)
+	uReq.Header.Set("Authorization", "Bearer "+env.userToken)
+	uRec := httptest.NewRecorder()
+	env.routes.ServeHTTP(uRec, uReq)
+	if uRec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin blob gc status=%d want 403", uRec.Code)
+	}
+
+	// 2. Admin enqueues deduplicated KindBlobGC -> 202 Accepted.
+	req1 := httptest.NewRequest(http.MethodPost, "/admin/v1/blobs/gc", nil)
+	req1.Header.Set("Authorization", "Bearer "+env.adminToken)
+	rec1 := httptest.NewRecorder()
+	env.routes.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("admin blob gc status=%d want 202 body=%s", rec1.Code, rec1.Body.String())
+	}
+	var resp1 adminapi.TriggerBlobGCResponse
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("decode blob gc response: %v", err)
+	}
+	if !resp1.Enqueued || resp1.Kind != jobs.KindBlobGC || resp1.JobID <= 0 {
+		t.Fatalf("unexpected first blob gc response: %+v", resp1)
+	}
+
+	// 3. Second call while queued deduplicates cleanly (enqueued=false).
+	req2 := httptest.NewRequest(http.MethodPost, "/admin/v1/blobs/gc", nil)
+	req2.Header.Set("Authorization", "Bearer "+env.adminToken)
+	rec2 := httptest.NewRecorder()
+	env.routes.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("second blob gc status=%d want 202 body=%s", rec2.Code, rec2.Body.String())
+	}
+	var resp2 adminapi.TriggerBlobGCResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode second blob gc response: %v", err)
+	}
+	if resp2.Enqueued || resp2.Kind != jobs.KindBlobGC {
+		t.Fatalf("expected deduplicated blob gc response, got %+v", resp2)
+	}
+}
+
 func TestResetUserPasswordRejectsOver72BytesAndStopPlaybackByAuthSessionID(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)

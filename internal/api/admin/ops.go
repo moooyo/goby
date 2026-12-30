@@ -194,6 +194,43 @@ type JobsResponse struct {
 	Total int          `json:"total"`
 }
 
+// TriggerBlobGCResponse is returned by POST /admin/v1/blobs/gc.
+type TriggerBlobGCResponse struct {
+	JobID    int64  `json:"job_id,omitempty"`
+	Kind     string `json:"kind"`
+	Enqueued bool   `json:"enqueued"`
+}
+
+func (h *Handler) handleEnqueueBlobGC(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (TriggerBlobGCResponse, error) {
+	if h.jobs == nil && h.jobsQueue == nil {
+		return TriggerBlobGCResponse{}, httpedge.ServiceUnavailable("job runner unavailable")
+	}
+	audit.SetTarget("blobs:global")
+	req := jobs.EnqueueRequest{
+		Kind:        jobs.KindBlobGC,
+		ResourceKey: "blob_gc:global",
+		Priority:    -10,
+	}
+	var (
+		jobID    int64
+		inserted bool
+		err      error
+	)
+	if h.jobs != nil {
+		jobID, inserted, err = h.jobs.Enqueue(r.Context(), req)
+	} else {
+		jobID, inserted, err = h.jobsQueue.Enqueue(r.Context(), req)
+	}
+	if err != nil {
+		return TriggerBlobGCResponse{}, httpedge.InternalError("failed to enqueue blob gc")
+	}
+	return TriggerBlobGCResponse{
+		JobID:    jobID,
+		Kind:     jobs.KindBlobGC,
+		Enqueued: inserted,
+	}, nil
+}
+
 func (h *Handler) handleEnqueueLibraryScan(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req ScanLibraryRequest, audit *httpedge.AuditScope) (ScanLibraryResponse, error) {
 	if h.jobs == nil {
 		return ScanLibraryResponse{}, httpedge.ServiceUnavailable("job runner unavailable")

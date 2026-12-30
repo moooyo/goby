@@ -137,6 +137,14 @@ func (c *DiskReadThroughCache) CacheDir() string {
 	return c.cache.Root()
 }
 
+// SweepStaleTmp delegates stale staging-file cleanup to the local disk cache.
+func (c *DiskReadThroughCache) SweepStaleTmp(ctx context.Context, cutoff time.Time) (int, int64, error) {
+	if c == nil || c.cache == nil {
+		return 0, 0, nil
+	}
+	return c.cache.SweepStaleTmp(ctx, cutoff)
+}
+
 // Put writes authoritatively to origin and preserves or populates the local
 // disk cache for immutable SHA-256 content keys instead of self-invalidating.
 // For *bytes.Reader inputs already cached locally and present in origin, Put

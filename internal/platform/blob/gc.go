@@ -11,9 +11,24 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// DefaultGCMinAge protects in-flight write-before-commit uploads from being
-// deleted before their authoritative PostgreSQL reference commits.
-const DefaultGCMinAge = 24 * time.Hour
+const (
+	// DefaultGCMinAge protects in-flight write-before-commit uploads from being
+	// deleted before their authoritative PostgreSQL reference commits.
+	DefaultGCMinAge = 24 * time.Hour
+
+	// DefaultMissingAssetRetention retains status='missing' media_assets for 30 days
+	// so cross-scan folder moves/renames still relocate via (fingerprint, file_size)
+	// before expired missing rows and their derivative blobs are reclaimed.
+	DefaultMissingAssetRetention = 30 * 24 * time.Hour
+
+	pgPruneBatchSize = 1000
+)
+
+// StaleTmpSweeper is an optional Store extension (implemented by LocalCAS and
+// DiskReadThroughCache) that removes abandoned staging files in .tmp during GC.
+type StaleTmpSweeper interface {
+	SweepStaleTmp(ctx context.Context, cutoff time.Time) (removed int, reclaimedBytes int64, err error)
+}
 
 var gcPauseInterval = 250 * time.Millisecond
 
@@ -41,6 +56,7 @@ type GCStoreStats struct {
 	Live           int
 	SkippedRecent  int
 	Deleted        int
+	TmpDeleted     int
 	ReclaimedBytes int64
 	Errors         int
 }
@@ -49,6 +65,7 @@ type GCStoreStats struct {
 type GCStats struct {
 	LiveKeyCount   int
 	Deleted        int
+	TmpDeleted     int
 	ReclaimedBytes int64
 	Stores         []GCStoreStats
 	Duration       time.Duration
@@ -189,7 +206,25 @@ func RunGC(ctx context.Context, cfg GCConfig) (GCStats, error) {
 			storeStats.ReclaimedBytes += orphan.Size
 		}
 
+		if !cfg.DryRun {
+			if sweeper, ok := target.Store.(StaleTmpSweeper); ok {
+				tmpAge := min(minAge, defaultLocalCASTmpSweepAge)
+				tmpRemoved, tmpReclaimed, tmpErr := sweeper.SweepStaleTmp(ctx, markTime.Add(-tmpAge))
+				storeStats.TmpDeleted += tmpRemoved
+				storeStats.ReclaimedBytes += tmpReclaimed
+				if tmpErr != nil && ctx.Err() != nil {
+					stats.Deleted += storeStats.Deleted
+					stats.TmpDeleted += storeStats.TmpDeleted
+					stats.ReclaimedBytes += storeStats.ReclaimedBytes
+					stats.Stores = append(stats.Stores, storeStats)
+					stats.Duration = time.Since(wallStart)
+					return stats, tmpErr
+				}
+			}
+		}
+
 		stats.Deleted += storeStats.Deleted
+		stats.TmpDeleted += storeStats.TmpDeleted
 		stats.ReclaimedBytes += storeStats.ReclaimedBytes
 		stats.Stores = append(stats.Stores, storeStats)
 	}
@@ -225,9 +260,10 @@ SELECT poster_blob_key AS blob_key
 FROM collections
 WHERE poster_blob_key <> ''
 UNION
-SELECT image_blob_key AS blob_key
-FROM entities
-WHERE image_blob_key <> ''
+SELECT e.image_blob_key AS blob_key
+FROM entities e
+WHERE e.image_blob_key <> ''
+  AND EXISTS (SELECT 1 FROM item_entities ie WHERE ie.entity_id = e.id)
 UNION
 SELECT s->>'blob_key' AS blob_key
 FROM media_assets, LATERAL jsonb_array_elements(streams) AS s
@@ -271,4 +307,125 @@ func CollectPGLiveBlobKeys(ctx context.Context, pool *pgxpool.Pool) (map[string]
 		return nil, err
 	}
 	return live, nil
+}
+
+// PGPruneStats summarizes stale PostgreSQL rows pruned prior to blob mark-and-sweep.
+type PGPruneStats struct {
+	MissingAssetsDeleted  int
+	OrphanVersionsDeleted int
+	OrphanEntitiesDeleted int
+}
+
+// PruneStalePGState removes long-missing media_assets (older than missingRetention),
+// any media_versions left without playable_segments as a result, and unreferenced
+// entities rows in bounded 1,000-row batches so superseded derivative and portrait
+// blobs become eligible for reclamation by the subsequent RunGC pass.
+// Catalog items and user playstate history are intentionally preserved.
+func PruneStalePGState(ctx context.Context, pool *pgxpool.Pool, now time.Time, missingRetention time.Duration) (PGPruneStats, error) {
+	if err := ctx.Err(); err != nil {
+		return PGPruneStats{}, err
+	}
+	if pool == nil {
+		return PGPruneStats{}, errors.New("blob: nil pg pool")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if missingRetention <= 0 {
+		missingRetention = DefaultMissingAssetRetention
+	}
+
+	var stats PGPruneStats
+	missingCutoff := now.UTC().Add(-missingRetention)
+
+	// 1. Prune expired status='missing' media_assets (cascades playable_segments
+	//    and NULLs media_versions.primary_asset_id).
+	for {
+		tag, err := pool.Exec(ctx, `
+			WITH stale AS (
+				SELECT id
+				FROM media_assets
+				WHERE status = 'missing'
+				  AND updated_at < $1
+				ORDER BY id ASC
+				LIMIT $2
+				FOR UPDATE SKIP LOCKED
+			)
+			DELETE FROM media_assets ma
+			USING stale s
+			WHERE ma.id = s.id`,
+			missingCutoff, pgPruneBatchSize,
+		)
+		if err != nil {
+			return stats, fmt.Errorf("blob: prune missing media_assets: %w", err)
+		}
+		n := int(tag.RowsAffected())
+		stats.MissingAssetsDeleted += n
+		if n < pgPruneBatchSize {
+			break
+		}
+	}
+
+	// 2. Clean up empty media_versions whose primary_asset_id was cleared and that
+	//    no longer have any playable_segments.
+	if stats.MissingAssetsDeleted > 0 {
+		for {
+			tag, err := pool.Exec(ctx, `
+				WITH empty_versions AS (
+					SELECT mv.id
+					FROM media_versions mv
+					WHERE mv.primary_asset_id IS NULL
+					  AND NOT EXISTS (
+						SELECT 1 FROM playable_segments ps WHERE ps.version_id = mv.id
+					  )
+					ORDER BY mv.id ASC
+					LIMIT $1
+					FOR UPDATE SKIP LOCKED
+				)
+				DELETE FROM media_versions mv
+				USING empty_versions ev
+				WHERE mv.id = ev.id`,
+				pgPruneBatchSize,
+			)
+			if err != nil {
+				return stats, fmt.Errorf("blob: prune empty media_versions: %w", err)
+			}
+			n := int(tag.RowsAffected())
+			stats.OrphanVersionsDeleted += n
+			if n < pgPruneBatchSize {
+				break
+			}
+		}
+	}
+
+	// 3. Prune unreferenced entities (people/studios/networks/genres/tags no longer
+	//    linked to any catalog item via item_entities).
+	for {
+		tag, err := pool.Exec(ctx, `
+			WITH orphan_entities AS (
+				SELECT e.id
+				FROM entities e
+				WHERE NOT EXISTS (
+					SELECT 1 FROM item_entities ie WHERE ie.entity_id = e.id
+				)
+				ORDER BY e.id ASC
+				LIMIT $1
+				FOR UPDATE SKIP LOCKED
+			)
+			DELETE FROM entities e
+			USING orphan_entities oe
+			WHERE e.id = oe.id`,
+			pgPruneBatchSize,
+		)
+		if err != nil {
+			return stats, fmt.Errorf("blob: prune orphan entities: %w", err)
+		}
+		n := int(tag.RowsAffected())
+		stats.OrphanEntitiesDeleted += n
+		if n < pgPruneBatchSize {
+			break
+		}
+	}
+
+	return stats, nil
 }

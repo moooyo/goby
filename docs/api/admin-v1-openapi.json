@@ -359,6 +359,42 @@
         }
       }
     },
+    "/admin/v1/blobs/gc": {
+      "post": {
+        "operationId": "enqueueBlobGC",
+        "summary": "Enqueue a deduplicated background blob garbage-collection and stale PG cleanup job",
+        "tags": [
+          "Jobs"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerBlobGCResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/users": {
       "get": {
         "operationId": "listUsers",
@@ -2539,6 +2575,25 @@
           },
           "total": {
             "type": "integer"
+          }
+        }
+      },
+      "TriggerBlobGCResponse": {
+        "type": "object",
+        "required": [
+          "kind",
+          "enqueued"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "enqueued": {
+            "type": "boolean"
           }
         }
       },

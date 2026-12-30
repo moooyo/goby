@@ -64,7 +64,7 @@ func NewLocalCAS(root string, opts ...Option) (*LocalCAS, error) {
 	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
 		return nil, fmt.Errorf("blob: create staging dir: %w", err)
 	}
-	sweepStaleTempFiles(tmpDir, cfg.Now().UTC().Add(-defaultLocalCASTmpSweepAge))
+	_, _ = sweepStaleTempFiles(context.Background(), tmpDir, cfg.Now().UTC().Add(-defaultLocalCASTmpSweepAge))
 	return &LocalCAS{
 		root:         cleanRoot,
 		tmpDir:       tmpDir,
@@ -73,23 +73,47 @@ func NewLocalCAS(root string, opts ...Option) (*LocalCAS, error) {
 	}, nil
 }
 
-func sweepStaleTempFiles(tmpDir string, cutoff time.Time) {
+// SweepStaleTmp removes abandoned staging files inside .tmp whose ModTime is
+// strictly before cutoff, returning the deleted file count and reclaimed bytes.
+func (c *LocalCAS) SweepStaleTmp(ctx context.Context, cutoff time.Time) (int, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	if c == nil || c.tmpDir == "" {
+		return 0, 0, nil
+	}
+	removed, reclaimed := sweepStaleTempFiles(ctx, c.tmpDir, cutoff)
+	return removed, reclaimed, ctx.Err()
+}
+
+func sweepStaleTempFiles(ctx context.Context, tmpDir string, cutoff time.Time) (int, int64) {
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
-		return
+		return 0, 0
 	}
+	var (
+		removed   int
+		reclaimed int64
+	)
 	for _, entry := range entries {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
 		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "put-") {
 			continue
 		}
 		info, err := entry.Info()
-		if err != nil {
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		if info.ModTime().UTC().Before(cutoff) {
-			_ = os.Remove(filepath.Join(tmpDir, entry.Name()))
+			if err := os.Remove(filepath.Join(tmpDir, entry.Name())); err == nil {
+				removed++
+				reclaimed += info.Size()
+			}
 		}
 	}
+	return removed, reclaimed
 }
 
 func shardIndex(key string) uint8 {

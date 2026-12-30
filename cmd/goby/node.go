@@ -840,6 +840,17 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 			{Name: "custom", Store: b.customBlobs},
 		}
 		handlerDeps.BlobGC = func(gcCtx context.Context) (blob.GCStats, error) {
+			pruneStats, pruneErr := blob.PruneStalePGState(gcCtx, bgPool, b.nowFn().UTC(), blob.DefaultMissingAssetRetention)
+			if pruneErr != nil {
+				return blob.GCStats{}, pruneErr
+			}
+			if b.logger != nil && (pruneStats.MissingAssetsDeleted > 0 || pruneStats.OrphanVersionsDeleted > 0 || pruneStats.OrphanEntitiesDeleted > 0) {
+				b.logger.Info("blob gc pruned stale pg state",
+					"missing_assets_deleted", pruneStats.MissingAssetsDeleted,
+					"orphan_versions_deleted", pruneStats.OrphanVersionsDeleted,
+					"orphan_entities_deleted", pruneStats.OrphanEntitiesDeleted,
+				)
+			}
 			return blob.RunGC(gcCtx, blob.GCConfig{
 				LiveKeys: func(lkCtx context.Context) (map[string]struct{}, error) {
 					return blob.CollectPGLiveBlobKeys(lkCtx, bgPool)

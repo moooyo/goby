@@ -113,6 +113,12 @@ export interface JobsResponse {
   total: number;
 }
 
+export interface TriggerBlobGCResponse {
+  job_id?: number;
+  kind: string;
+  enqueued: boolean;
+}
+
 export interface UsersResponse {
   users: User[];
   total: number;
@@ -584,6 +590,15 @@ export interface AdminV1Operations {
       200: JobsResponse;
     };
   };
+  /** Enqueue a deduplicated background blob garbage-collection and stale PG cleanup job */
+  enqueueBlobGC: {
+    method: 'POST';
+    path: '/admin/v1/blobs/gc';
+    responses: {
+      202: TriggerBlobGCResponse;
+      503: ErrorEnvelope;
+    };
+  };
   /** List a bounded cursor-paginated page of managed users and normalized RBAC policies */
   listUsers: {
     method: 'GET';
@@ -994,6 +1009,7 @@ export interface AdminV1Routes {
   'DELETE /admin/v1/libraries/{libraryId}': AdminV1Operations['deleteLibrary'];
   'POST /admin/v1/libraries/{libraryId}/scan': AdminV1Operations['enqueueLibraryScan'];
   'GET /admin/v1/jobs': AdminV1Operations['listJobs'];
+  'POST /admin/v1/blobs/gc': AdminV1Operations['enqueueBlobGC'];
   'GET /admin/v1/users': AdminV1Operations['listUsers'];
   'POST /admin/v1/users': AdminV1Operations['createUser'];
   'PATCH /admin/v1/users/{userId}/policy': AdminV1Operations['updateUserPolicy'];
@@ -1040,6 +1056,7 @@ export const ADMIN_V1_OPERATION_SPECS = {
   deleteLibrary: { method: 'DELETE', path: '/admin/v1/libraries/{libraryId}' },
   enqueueLibraryScan: { method: 'POST', path: '/admin/v1/libraries/{libraryId}/scan' },
   listJobs: { method: 'GET', path: '/admin/v1/jobs' },
+  enqueueBlobGC: { method: 'POST', path: '/admin/v1/blobs/gc' },
   listUsers: { method: 'GET', path: '/admin/v1/users' },
   createUser: { method: 'POST', path: '/admin/v1/users' },
   updateUserPolicy: { method: 'PATCH', path: '/admin/v1/users/{userId}/policy' },

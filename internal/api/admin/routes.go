@@ -210,6 +210,21 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Responses: []httpedge.ResponseSpec{{Status: http.StatusOK, Body: JobsResponse{}}},
 	}, h.handleListJobs)
 
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:   "enqueueBlobGC",
+		Method:        http.MethodPost,
+		Path:          "/admin/v1/blobs/gc",
+		Summary:       "Enqueue a deduplicated background blob garbage-collection and stale PG cleanup job",
+		Tags:          []string{"Jobs"},
+		Auth:          httpedge.AuthAdmin,
+		AuditAction:   "blobs.gc",
+		SuccessStatus: http.StatusAccepted,
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusAccepted, Body: TriggerBlobGCResponse{}},
+			{Status: http.StatusServiceUnavailable, Body: httpedge.ErrorEnvelope{}},
+		},
+	}, h.handleEnqueueBlobGC)
+
 	// User RBAC & Session management
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{
 		OperationID: "listUsers",
