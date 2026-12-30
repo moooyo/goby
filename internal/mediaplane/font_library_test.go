@@ -376,3 +376,225 @@ func TestSharedFontLibraryWithExternalHarfBuzzScanner(t *testing.T) {
 		t.Fatal("expected MaterializeMatchedFonts on same filesystem to create a zero-copy hardlink")
 	}
 }
+
+func TestSharedFontLibraryIndexCacheWarmAndIncremental(t *testing.T) {
+	ctx := context.Background()
+	fontDir := t.TempDir()
+	cachePath := filepath.Join(t.TempDir(), "cache", "shared-fonts.json")
+
+	fontA := makeTestSFNT([]fontTestNameRec{
+		{platformID: 3, encodingID: 1, langID: 0x0409, nameID: 1, text: "Alpha Sans"},
+	}, 512)
+	fontB := makeTestSFNT([]fontTestNameRec{
+		{platformID: 3, encodingID: 1, langID: 0x0409, nameID: 1, text: "Beta Serif"},
+	}, 512)
+	fontBUpdated := makeTestSFNT([]fontTestNameRec{
+		{platformID: 3, encodingID: 1, langID: 0x0409, nameID: 1, text: "Beta Serif Pro"},
+	}, 768)
+
+	pathA := filepath.Join(fontDir, "Alpha.ttf")
+	pathB := filepath.Join(fontDir, "Beta.otf")
+	if err := os.WriteFile(pathA, fontA, 0o644); err != nil {
+		t.Fatalf("write Alpha.ttf: %v", err)
+	}
+	if err := os.WriteFile(pathB, fontB, 0o644); err != nil {
+		t.Fatalf("write Beta.otf: %v", err)
+	}
+
+	var scanCalls atomic.Int32
+	scanner := func(_ context.Context, inFile *os.File, _ []byte) ([]subtitle.FontFaceNames, bool, error) {
+		scanCalls.Add(1)
+		raw, err := io.ReadAll(inFile)
+		if err != nil {
+			return nil, false, err
+		}
+		switch {
+		case bytes.Equal(raw, fontA):
+			return []subtitle.FontFaceNames{{FaceIndex: 0, Names: []string{"alpha sans"}}}, true, nil
+		case bytes.Equal(raw, fontB):
+			return []subtitle.FontFaceNames{{FaceIndex: 0, Names: []string{"beta serif"}}}, true, nil
+		case bytes.Equal(raw, fontBUpdated):
+			return []subtitle.FontFaceNames{{FaceIndex: 0, Names: []string{"beta serif pro"}}}, true, nil
+		default:
+			return nil, false, nil
+		}
+	}
+
+	// 1. Cold scan populates the persistent index cache.
+	lib1, err := OpenSharedFontLibraryDeferred(fontDir)
+	if err != nil {
+		t.Fatalf("OpenSharedFontLibraryDeferred(1): %v", err)
+	}
+	defer func() { _ = lib1.Close() }()
+	lib1.SetIndexCachePath(cachePath)
+	if err := lib1.Scan(ctx, scanner); err != nil {
+		t.Fatalf("Scan(1): %v", err)
+	}
+	if scanCalls.Load() != 2 || lib1.Count() != 2 {
+		t.Fatalf("cold scan: calls=%d count=%d, want 2/2", scanCalls.Load(), lib1.Count())
+	}
+	cacheInfo1, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("expected index cache file at %s: %v", cachePath, err)
+	}
+
+	// 2. Warm restart Scan performs ZERO HarfBuzz scanner calls and does not rewrite clean cache.
+	lib2, err := OpenSharedFontLibraryDeferred(fontDir)
+	if err != nil {
+		t.Fatalf("OpenSharedFontLibraryDeferred(2): %v", err)
+	}
+	defer func() { _ = lib2.Close() }()
+	lib2.SetIndexCachePath(cachePath)
+	if err := lib2.Scan(ctx, scanner); err != nil {
+		t.Fatalf("Scan(2): %v", err)
+	}
+	if scanCalls.Load() != 2 || lib2.Count() != 2 {
+		t.Fatalf("warm scan triggered extra scanner calls: calls=%d count=%d, want 2/2", scanCalls.Load(), lib2.Count())
+	}
+	if matches := lib2.MatchReferencedFonts([]string{"Alpha Sans", "Beta Serif"}); len(matches) != 2 {
+		t.Fatalf("warm scan MatchReferencedFonts = %+v, want 2 matches", matches)
+	}
+	cacheInfo2, err := os.Stat(cachePath)
+	if err != nil || !cacheInfo2.ModTime().Equal(cacheInfo1.ModTime()) {
+		t.Fatalf("expected clean warm scan not to rewrite cache file: err=%v mtime1=%v mtime2=%v", err, cacheInfo1.ModTime(), cacheInfo2.ModTime())
+	}
+
+	// 3. Modifying ONLY Beta.otf re-scans strictly that 1 file.
+	if err := os.WriteFile(pathB, fontBUpdated, 0o644); err != nil {
+		t.Fatalf("update Beta.otf: %v", err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(pathB, future, future); err != nil {
+		t.Fatalf("chtimes Beta.otf: %v", err)
+	}
+	if err := lib2.Scan(ctx, scanner); err != nil {
+		t.Fatalf("Scan(3): %v", err)
+	}
+	if scanCalls.Load() != 3 {
+		t.Fatalf("incremental scan calls = %d, want 3 (only modified Beta.otf)", scanCalls.Load())
+	}
+	if matches := lib2.MatchReferencedFonts([]string{"Beta Serif Pro"}); len(matches) != 1 {
+		t.Fatalf("updated font MatchReferencedFonts = %+v, want 1 match", matches)
+	}
+
+	// 4. Removing Alpha.ttf prunes its cache entry with 0 scanner calls.
+	if err := os.Remove(pathA); err != nil {
+		t.Fatalf("remove Alpha.ttf: %v", err)
+	}
+	if err := lib2.Scan(ctx, scanner); err != nil {
+		t.Fatalf("Scan(4): %v", err)
+	}
+	if scanCalls.Load() != 3 || lib2.Count() != 1 {
+		t.Fatalf("prune scan: calls=%d count=%d, want 3/1", scanCalls.Load(), lib2.Count())
+	}
+	rawCache, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("read pruned cache: %v", err)
+	}
+	var disk sharedFontDiskCache
+	if err := json.Unmarshal(rawCache, &disk); err != nil || len(disk.Entries) != 1 {
+		t.Fatalf("expected pruned disk cache with 1 entry, got %+v err=%v", disk, err)
+	}
+
+	// 5. Corrupt cache file is ignored cleanly and rebuilt.
+	if err := os.WriteFile(cachePath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write corrupt cache: %v", err)
+	}
+	if err := lib2.Scan(ctx, scanner); err != nil {
+		t.Fatalf("Scan(5): %v", err)
+	}
+	if scanCalls.Load() != 4 || lib2.Count() != 1 {
+		t.Fatalf("corrupt recovery scan: calls=%d count=%d, want 4/1", scanCalls.Load(), lib2.Count())
+	}
+}
+
+func TestServeSubtitleFontSharedPassthrough304ZeroIOAndHead(t *testing.T) {
+	fontDir := t.TempDir()
+	otfBytes := append([]byte("OTTO"), bytes.Repeat([]byte{0x55}, 2048)...)
+	fontPath := filepath.Join(fontDir, "PassFont.otf")
+	if err := os.WriteFile(fontPath, otfBytes, 0o644); err != nil {
+		t.Fatalf("write PassFont.otf: %v", err)
+	}
+
+	lib, err := OpenSharedFontLibrary(fontDir)
+	if err != nil {
+		t.Fatalf("OpenSharedFontLibrary: %v", err)
+	}
+	defer func() { _ = lib.Close() }()
+
+	matches := lib.MatchReferencedFonts([]string{"PassFont"})
+	if len(matches) != 1 {
+		t.Fatalf("MatchReferencedFonts = %+v, want 1 match", matches)
+	}
+	sharedKey := matches[0].Key
+
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"a.mkv": []byte("mkv")})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	asset := AssetMeta{
+		AssetID:       90,
+		RelPath:       "a.mkv",
+		MediaRevision: 1,
+		Subtitles:     []SubtitleMeta{{Index: 2, Codec: "ass"}},
+	}
+	signer := newTestSigner(t)
+	svc, err := NewService(Config{
+		Signer:      signer,
+		Assets:      &mapAssetResolver{assets: map[int64]AssetMeta{90: asset}, backend: memBackend},
+		SharedFonts: lib,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	tok, _, err := signer.Sign(ticket.Claims{
+		UserID:        1,
+		SessionID:     1,
+		AssetID:       90,
+		MediaRevision: 1,
+		AllowedPrefix: "/media/v1/assets/90/",
+	}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	fontURL := buildSubtitleFontURL(90, 2, sharedKey, 0, tok)
+	h := svc.Handler()
+
+	// 1. HEAD returns metadata and empty body via open *os.File sniff.
+	recHead := httptest.NewRecorder()
+	h.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, fontURL, nil))
+	if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 {
+		t.Fatalf("HEAD shared passthrough: code=%d bodyLen=%d", recHead.Code, recHead.Body.Len())
+	}
+	if recHead.Header().Get("Content-Type") != "font/otf" ||
+		recHead.Header().Get("X-Goby-Font-Subset") != "passthrough" ||
+		recHead.Header().Get("Cache-Control") != cacheControlImmutable ||
+		recHead.Header().Get("ETag") != `"`+sharedKey+`"` {
+		t.Fatalf("unexpected HEAD headers: %+v", recHead.Header())
+	}
+
+	// 2. GET streams full file via serveOpenBlobFile with Last-Modified set.
+	recGet := httptest.NewRecorder()
+	h.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, fontURL, nil))
+	if recGet.Code != http.StatusOK || !bytes.Equal(recGet.Body.Bytes(), otfBytes) || recGet.Header().Get("Last-Modified") == "" {
+		t.Fatalf("GET shared passthrough: code=%d len=%d lastMod=%q", recGet.Code, recGet.Body.Len(), recGet.Header().Get("Last-Modified"))
+	}
+
+	// 3. Remove underlying file on disk: If-None-Match MUST still return 304 without opening disk!
+	if err := os.Remove(fontPath); err != nil {
+		t.Fatalf("remove font file: %v", err)
+	}
+	req304 := httptest.NewRequest(http.MethodGet, fontURL, nil)
+	req304.Header.Set("If-None-Match", `"`+sharedKey+`"`)
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified ||
+		rec304.Header().Get("ETag") != `"`+sharedKey+`"` ||
+		rec304.Header().Get("Cache-Control") != cacheControlImmutable ||
+		rec304.Header().Get("X-Goby-Font-Subset") != "passthrough" ||
+		rec304.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("304 zero-I/O shared passthrough mismatch: code=%d headers=%+v", rec304.Code, rec304.Header())
+	}
+}

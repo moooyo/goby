@@ -2425,3 +2425,120 @@ func TestV13IdentityInMemoryAuthGenGatePasswordRotateSingleEventAndTombstoneWarm
 		t.Fatal("deleted user tombstone not preserved across WarmRevocationsFull")
 	}
 }
+
+func TestPruneExpiredSessionsPrunesOldRevokedRetainsRecentRevoked(t *testing.T) {
+	ctx := context.Background()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	pool := pgtest.Open(t)
+	repo := NewPGRepository(pool)
+	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer svc.Close()
+
+	user, err := svc.CreateUser(ctx, CreateUserInput{
+		Username: "revoked-prune-user",
+		Password: "secret-password",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	const sessionTTL = 30 * 24 * time.Hour
+	_, oldRevoked, err := svc.Authenticate(ctx, "revoked-prune-user", "secret-password", "Web", "dev-old", "native", sessionTTL)
+	if err != nil {
+		t.Fatalf("Authenticate oldRevoked: %v", err)
+	}
+	_, recentRevoked, err := svc.Authenticate(ctx, "revoked-prune-user", "secret-password", "TV", "dev-recent", "native", sessionTTL)
+	if err != nil {
+		t.Fatalf("Authenticate recentRevoked: %v", err)
+	}
+	_, active, err := svc.Authenticate(ctx, "revoked-prune-user", "secret-password", "Mobile", "dev-active", "native", sessionTTL)
+	if err != nil {
+		t.Fatalf("Authenticate active: %v", err)
+	}
+
+	// Revoke first session at t=0, second session at t=20h.
+	if err := svc.RevokeSession(ctx, oldRevoked.SessionID); err != nil {
+		t.Fatalf("RevokeSession old: %v", err)
+	}
+	advance(20 * time.Hour)
+	if err := svc.RevokeSession(ctx, recentRevoked.SessionID); err != nil {
+		t.Fatalf("RevokeSession recent: %v", err)
+	}
+
+	// At t=25h: oldRevoked is 25h past revocation (> 24h grace) and must be pruned
+	// despite its 30d expires_at; recentRevoked (5h ago) and active must remain.
+	advance(5 * time.Hour)
+	_, dbPruned, err := svc.PruneExpired(ctx)
+	if err != nil {
+		t.Fatalf("PruneExpired #1: %v", err)
+	}
+	if dbPruned != 1 {
+		t.Fatalf("PruneExpired #1 dbPruned = %d, want 1", dbPruned)
+	}
+
+	querySessionIDs := func() map[int64]bool {
+		t.Helper()
+		rows, err := pool.Query(ctx, `SELECT id FROM auth_sessions`)
+		if err != nil {
+			t.Fatalf("query auth_sessions: %v", err)
+		}
+		defer rows.Close()
+		out := make(map[int64]bool)
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan auth_sessions: %v", err)
+			}
+			out[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows auth_sessions: %v", err)
+		}
+		return out
+	}
+
+	remaining := querySessionIDs()
+	if remaining[oldRevoked.SessionID] {
+		t.Fatalf("old revoked session %d was not pruned", oldRevoked.SessionID)
+	}
+	if !remaining[recentRevoked.SessionID] || !remaining[active.SessionID] || len(remaining) != 2 {
+		t.Fatalf("unexpected remaining sessions after #1: %v (want recent=%d active=%d)", remaining, recentRevoked.SessionID, active.SessionID)
+	}
+
+	// Restart node must still warm recentRevoked because it stays within revocation TTL.
+	restarted := NewService(repo, WithClock(clock))
+	defer restarted.Close()
+	if err := restarted.WarmRevocations(ctx); err != nil {
+		t.Fatalf("WarmRevocations: %v", err)
+	}
+	if !restarted.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, SessionID: recentRevoked.SessionID, AuthGen: 1, PolicyVersion: 1}, clock()) {
+		t.Fatal("recent revoked session was not warmed across restart")
+	}
+
+	// Advance another 20h (recentRevoked now 25h old) -> pruned, leaving only active.
+	advance(20 * time.Hour)
+	_, dbPruned, err = svc.PruneExpired(ctx)
+	if err != nil {
+		t.Fatalf("PruneExpired #2: %v", err)
+	}
+	if dbPruned != 1 {
+		t.Fatalf("PruneExpired #2 dbPruned = %d, want 1", dbPruned)
+	}
+	remaining = querySessionIDs()
+	if !remaining[active.SessionID] || len(remaining) != 1 {
+		t.Fatalf("unexpected remaining sessions after #2: %v (want only active=%d)", remaining, active.SessionID)
+	}
+}

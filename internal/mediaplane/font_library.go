@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,11 +12,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/moooyo/goby/internal/kernel/subtitle"
+	"github.com/moooyo/goby/internal/platform/blob"
 )
 
 const (
@@ -24,8 +27,23 @@ const (
 	// embedded attachments JSONB.
 	SharedFontKeyPrefix = "shared-"
 
-	maxSharedFontFiles = 4096
+	maxSharedFontFiles          = 4096
+	sharedFontIndexCacheVersion = 1
 )
+
+type sharedFontDiskCache struct {
+	Version int                                 `json:"version"`
+	Entries map[string]sharedFontDiskCacheEntry `json:"entries"`
+}
+
+type sharedFontDiskCacheEntry struct {
+	Size    int64                    `json:"size"`
+	MtimeNS int64                    `json:"mtime_ns"`
+	SHA256  string                   `json:"sha256"`
+	Faces   []subtitle.FontFaceNames `json:"faces,omitempty"`
+	Valid   bool                     `json:"valid,omitempty"`
+	Scanned bool                     `json:"scanned,omitempty"`
+}
 
 // SharedFontEntry describes one indexed font file inside a SharedFontLibrary.
 type SharedFontEntry struct {
@@ -57,9 +75,79 @@ type sharedFontIndex struct {
 // directory (GOBY_FONT_DIR). All read operations are lock-free via atomic
 // snapshot pointers and safe for concurrent use.
 type SharedFontLibrary struct {
-	dir  string
-	root *os.Root
-	idx  atomic.Pointer[sharedFontIndex]
+	dir            string
+	root           *os.Root
+	mu             sync.Mutex
+	indexCachePath string
+	idx            atomic.Pointer[sharedFontIndex]
+}
+
+// SetIndexCachePath configures an optional JSON file path used by Scan to
+// persist (relPath, size, mtime_ns) -> (sha256, faces) entries across restarts
+// so unchanged font files skip file reads, SHA-256 hashing, and HarfBuzz IPC.
+func (l *SharedFontLibrary) SetIndexCachePath(cachePath string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.indexCachePath = strings.TrimSpace(cachePath)
+	l.mu.Unlock()
+}
+
+func (l *SharedFontLibrary) getIndexCachePath() string {
+	l.mu.Lock()
+	p := l.indexCachePath
+	l.mu.Unlock()
+	return p
+}
+
+func loadSharedFontDiskCache(cachePath string) (map[string]sharedFontDiskCacheEntry, bool) {
+	if cachePath == "" {
+		return nil, false
+	}
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		return nil, false
+	}
+	var disk sharedFontDiskCache
+	if err := json.Unmarshal(raw, &disk); err != nil || disk.Version != sharedFontIndexCacheVersion || disk.Entries == nil {
+		return nil, false
+	}
+	return disk.Entries, true
+}
+
+func saveSharedFontDiskCache(cachePath string, entries map[string]sharedFontDiskCacheEntry) {
+	if cachePath == "" {
+		return
+	}
+	raw, err := json.Marshal(sharedFontDiskCache{
+		Version: sharedFontIndexCacheVersion,
+		Entries: entries,
+	})
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(cachePath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".font-index-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, cachePath); err != nil {
+		_ = os.Remove(tmpPath)
+	}
 }
 
 // IsSharedFontKey reports whether key has the canonical "shared-<64 lowercase hex>" format.
@@ -142,9 +230,9 @@ func OpenSharedFontLibraryWithScanner(ctx context.Context, dir string, scanner E
 }
 
 // Scan walks the confined font directory and atomically replaces the in-memory
-// name index. When scanner is non-nil, files are hashed sequentially and passed
-// as read-only *os.File descriptors to HarfBuzz without buffering large CJK
-// TTCs into Go heap.
+// name index. When an index cache path is configured via SetIndexCachePath,
+// unchanged (relPath, size, mtime_ns) entries reuse their persisted SHA-256 and
+// SFNT face names with zero file opens, zero hashing, and zero HarfBuzz IPC.
 func (l *SharedFontLibrary) Scan(ctx context.Context, scanner ExternalFontNameScanner) error {
 	if l == nil || l.root == nil {
 		return nil
@@ -153,7 +241,12 @@ func (l *SharedFontLibrary) Scan(ctx context.Context, scanner ExternalFontNameSc
 		ctx = context.Background()
 	}
 
-	var relPaths []string
+	type walkedFont struct {
+		rel     string
+		size    int64
+		mtimeNS int64
+	}
+	var walked []walkedFont
 	walkErr := fs.WalkDir(l.root.FS(), ".", func(p string, d fs.DirEntry, wErr error) error {
 		if wErr != nil {
 			return nil
@@ -167,59 +260,134 @@ func (l *SharedFontLibrary) Scan(ctx context.Context, scanner ExternalFontNameSc
 		if !IsFontAttachment(d.Name(), "") {
 			return nil
 		}
-		if len(relPaths) >= maxSharedFontFiles {
+		if len(walked) >= maxSharedFontFiles {
 			return fs.SkipAll
 		}
-		relPaths = append(relPaths, p)
+		fi, infoErr := d.Info()
+		if infoErr != nil || fi.Size() <= 0 || fi.Size() > maxFontSubsetInputBytes {
+			return nil
+		}
+		walked = append(walked, walkedFont{
+			rel:     p,
+			size:    fi.Size(),
+			mtimeNS: fi.ModTime().UnixNano(),
+		})
 		return nil
 	})
 	if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
 		return fmt.Errorf("mediaplane: scan font dir %q: %w", l.dir, walkErr)
 	}
-	sort.Strings(relPaths)
+	slices.SortFunc(walked, func(a, b walkedFont) int {
+		return strings.Compare(a.rel, b.rel)
+	})
+
+	cachePath := l.getIndexCachePath()
+	cachedEntries, cacheLoaded := loadSharedFontDiskCache(cachePath)
+	var nextCache map[string]sharedFontDiskCacheEntry
+	if cachePath != "" {
+		nextCache = make(map[string]sharedFontDiskCacheEntry, len(walked))
+	}
+	cacheDirty := false
 
 	next := &sharedFontIndex{
-		byKey:  make(map[string]SharedFontEntry, len(relPaths)),
-		byName: make(map[string][]SharedFontMatch, len(relPaths)*2),
-		order:  make([]SharedFontEntry, 0, len(relPaths)),
+		byKey:  make(map[string]SharedFontEntry, len(walked)),
+		byName: make(map[string][]SharedFontMatch, len(walked)*2),
+		order:  make([]SharedFontEntry, 0, len(walked)),
 	}
 
-	for _, rel := range relPaths {
+	for _, wf := range walked {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		f, err := l.root.Open(rel)
-		if err != nil {
-			continue
-		}
-
-		hasher := sha256.New()
-		n, copyErr := io.Copy(hasher, io.LimitReader(f, maxFontSubsetInputBytes+1))
-		if copyErr != nil || n == 0 || n > maxFontSubsetInputBytes {
-			_ = f.Close()
-			continue
-		}
-		key := SharedFontKeyPrefix + hex.EncodeToString(hasher.Sum(nil))
-		if _, dup := next.byKey[key]; dup {
-			_ = f.Close()
-			continue
-		}
-		size := n
+		rel := wf.rel
 
 		var (
-			faces []subtitle.FontFaceNames
-			valid bool
+			shaHex  string
+			size    int64
+			faces   []subtitle.FontFaceNames
+			valid   bool
+			scanned bool
 		)
-		if scanner != nil {
-			if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
-				if hbFaces, hbValid, serr := scanner(ctx, f, nil); serr == nil {
-					faces = hbFaces
-					valid = hbValid
+
+		ce, hasCached := cachedEntries[rel]
+		hasCachedHash := hasCached && ce.Size == wf.size && ce.MtimeNS == wf.mtimeNS && blob.IsValidKey(ce.SHA256)
+		if hasCachedHash {
+			shaHex = ce.SHA256
+			size = ce.Size
+			key := SharedFontKeyPrefix + shaHex
+			if _, dup := next.byKey[key]; dup {
+				if nextCache != nil {
+					nextCache[rel] = ce
+				}
+				continue
+			}
+			if scanner == nil || ce.Scanned {
+				faces = ce.Faces
+				valid = ce.Valid
+				scanned = ce.Scanned
+				if nextCache != nil {
+					nextCache[rel] = ce
 				}
 			}
 		}
-		_ = f.Close()
 
+		if shaHex == "" || (scanner != nil && !scanned) {
+			f, err := l.root.Open(rel)
+			if err != nil {
+				continue
+			}
+			mtimeNS := wf.mtimeNS
+			if shaHex == "" {
+				hasher := sha256.New()
+				n, copyErr := io.Copy(hasher, io.LimitReader(f, maxFontSubsetInputBytes+1))
+				if copyErr != nil || n == 0 || n > maxFontSubsetInputBytes {
+					_ = f.Close()
+					continue
+				}
+				shaHex = hex.EncodeToString(hasher.Sum(nil))
+				size = n
+				if fi, statErr := f.Stat(); statErr == nil && fi.Size() == n {
+					mtimeNS = fi.ModTime().UnixNano()
+				}
+				key := SharedFontKeyPrefix + shaHex
+				if _, dup := next.byKey[key]; dup {
+					_ = f.Close()
+					if nextCache != nil {
+						nextCache[rel] = sharedFontDiskCacheEntry{
+							Size:    size,
+							MtimeNS: mtimeNS,
+							SHA256:  shaHex,
+						}
+						cacheDirty = true
+					}
+					continue
+				}
+			}
+			if scanner != nil {
+				if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
+					if hbFaces, hbValid, serr := scanner(ctx, f, nil); serr == nil {
+						faces = hbFaces
+						valid = hbValid
+						scanned = true
+					}
+				}
+			}
+			_ = f.Close()
+
+			if nextCache != nil {
+				nextCache[rel] = sharedFontDiskCacheEntry{
+					Size:    size,
+					MtimeNS: mtimeNS,
+					SHA256:  shaHex,
+					Faces:   faces,
+					Valid:   valid,
+					Scanned: scanned,
+				}
+				cacheDirty = true
+			}
+		}
+
+		key := SharedFontKeyPrefix + shaHex
 		filename := path.Base(rel)
 		entry := SharedFontEntry{
 			Key:      key,
@@ -263,6 +431,15 @@ func (l *SharedFontLibrary) Scan(ctx context.Context, scanner ExternalFontNameSc
 	}
 
 	l.idx.Store(next)
+
+	if nextCache != nil {
+		if (cacheLoaded && len(nextCache) != len(cachedEntries)) || (!cacheLoaded && len(nextCache) > 0) {
+			cacheDirty = true
+		}
+		if cacheDirty {
+			saveSharedFontDiskCache(cachePath, nextCache)
+		}
+	}
 	return nil
 }
 

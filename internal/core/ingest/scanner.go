@@ -247,6 +247,7 @@ type ScanStats struct {
 	Partitions          int
 	CompleteEnumeration bool
 	ItemIDs             []int64
+	AssetIDs            []int64
 	StagePreviews       []DiscoveredStagePreview
 	Duration            time.Duration
 }
@@ -259,6 +260,7 @@ type CatalogDeltaEvent struct {
 	Relocated     int     `json:"relocated,omitempty"`
 	MarkedMissing int     `json:"marked_missing"`
 	ItemIDs       []int64 `json:"item_ids,omitempty"`
+	AssetIDs      []int64 `json:"asset_ids,omitempty"`
 }
 
 // SidecarFileStamp captures the scanner-observed size and mtime of a sidecar
@@ -525,8 +527,10 @@ type probeTask struct {
 }
 
 type touchedItemSet struct {
-	ids      map[int64]struct{}
-	overflow bool
+	ids           map[int64]struct{}
+	overflow      bool
+	assetIDs      map[int64]struct{}
+	assetOverflow bool
 }
 
 func (t *touchedItemSet) add(id int64) {
@@ -545,6 +549,24 @@ func (t *touchedItemSet) add(id int64) {
 		t.ids = make(map[int64]struct{}, 8)
 	}
 	t.ids[id] = struct{}{}
+}
+
+func (t *touchedItemSet) addAsset(id int64) {
+	if id <= 0 || t.assetOverflow {
+		return
+	}
+	if _, ok := t.assetIDs[id]; ok {
+		return
+	}
+	if len(t.assetIDs) >= maxTargetedDeltaItemIDs {
+		t.assetOverflow = true
+		t.assetIDs = nil
+		return
+	}
+	if t.assetIDs == nil {
+		t.assetIDs = make(map[int64]struct{}, 8)
+	}
+	t.assetIDs[id] = struct{}{}
 }
 
 func sortProbeTasksIfNeeded(tasks []probeTask) {
@@ -689,6 +711,13 @@ func (s *Scanner) finalizeScanStatsAndNotify(
 		}
 		slices.Sort(stats.ItemIDs)
 	}
+	if touchedItemIDs != nil && !touchedItemIDs.assetOverflow && len(touchedItemIDs.assetIDs) > 0 {
+		stats.AssetIDs = make([]int64, 0, len(touchedItemIDs.assetIDs))
+		for id := range touchedItemIDs.assetIDs {
+			stats.AssetIDs = append(stats.AssetIDs, id)
+		}
+		slices.Sort(stats.AssetIDs)
+	}
 
 	if stats.Upserted > 0 || stats.Relocated > 0 || stats.MarkedMissing > 0 {
 		if s.cfg.OnCatalogDelta != nil {
@@ -700,6 +729,9 @@ func (s *Scanner) finalizeScanStatsAndNotify(
 			}
 			if stats.MarkedMissing == 0 && len(stats.ItemIDs) > 0 {
 				ev.ItemIDs = stats.ItemIDs
+			}
+			if stats.MarkedMissing == 0 && len(stats.AssetIDs) > 0 {
+				ev.AssetIDs = stats.AssetIDs
 			}
 			s.cfg.OnCatalogDelta(ctx, ev)
 		}

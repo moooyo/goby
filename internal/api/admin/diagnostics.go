@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/moooyo/goby/internal/api/httpedge"
@@ -52,17 +53,19 @@ type ReprobeAssetResponse = AssetJobEnqueueResponse
 
 // ReprobeLibraryRequest is the optional JSON payload for POST /admin/v1/libraries/{libraryId}/reprobe.
 type ReprobeLibraryRequest struct {
-	Scope string `json:"scope,omitempty"`
-	Limit int    `json:"limit,omitempty"`
+	Scope        string `json:"scope,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
+	AfterAssetID int64  `json:"after_asset_id,omitempty"`
 }
 
 // ReprobeLibraryResponse is returned by POST /admin/v1/libraries/{libraryId}/reprobe (202 Accepted).
 type ReprobeLibraryResponse struct {
-	LibraryID     int64  `json:"library_id"`
-	Scope         string `json:"scope"`
-	MatchedAssets int    `json:"matched_assets"`
-	JobsEnqueued  int    `json:"jobs_enqueued"`
-	Kind          string `json:"kind"`
+	LibraryID        int64  `json:"library_id"`
+	Scope            string `json:"scope"`
+	MatchedAssets    int    `json:"matched_assets"`
+	JobsEnqueued     int    `json:"jobs_enqueued"`
+	Kind             string `json:"kind"`
+	NextAfterAssetID int64  `json:"next_after_asset_id,omitempty"`
 }
 
 // ItemJobEnqueueResponse is returned by item-scoped background job enqueue
@@ -92,6 +95,12 @@ type MediaDiagnosticsAdmin interface {
 	ReprobeLibrary(ctx context.Context, libraryID int64, scope string, limit int) (ReprobeLibraryResponse, error)
 	RescrapeItem(ctx context.Context, itemID int64) (RescrapeItemResponse, error)
 	ReimportItemSidecars(ctx context.Context, itemID int64) (ReimportSidecarsResponse, error)
+}
+
+// CursorReprobeDiagnosticsAdmin is an optional extension of MediaDiagnosticsAdmin
+// supporting keyset cursor pagination via afterAssetID for library reprobe.
+type CursorReprobeDiagnosticsAdmin interface {
+	ReprobeLibraryAfter(ctx context.Context, libraryID int64, scope string, afterAssetID int64, limit int) (ReprobeLibraryResponse, error)
 }
 
 func (h *Handler) handleMediaDiagnostics(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody) (MediaDiagnosticsReport, error) {
@@ -224,6 +233,26 @@ func (h *Handler) handleReprobeLibrary(_ http.ResponseWriter, r *http.Request, _
 		limit = maxReprobeLibraryLimit
 	}
 
+	afterAssetID := req.AfterAssetID
+	if afterAssetID < 0 {
+		return ReprobeLibraryResponse{}, httpedge.BadRequest("after_asset_id must be a non-negative integer")
+	}
+	if afterAssetID == 0 {
+		if rawAfter := strings.TrimSpace(r.URL.Query().Get("after_asset_id")); rawAfter != "" {
+			parsed, err := strconv.ParseInt(rawAfter, 10, 64)
+			if err != nil || parsed < 0 {
+				return ReprobeLibraryResponse{}, httpedge.BadRequest("after_asset_id must be a non-negative integer")
+			}
+			afterAssetID = parsed
+		}
+	}
+
+	if cursorAdmin, ok := h.mediaDiagnostics.(CursorReprobeDiagnosticsAdmin); ok {
+		return cursorAdmin.ReprobeLibraryAfter(r.Context(), libraryID, scope, afterAssetID, limit)
+	}
+	if afterAssetID > 0 {
+		return ReprobeLibraryResponse{}, httpedge.BadRequest("after_asset_id is not supported")
+	}
 	return h.mediaDiagnostics.ReprobeLibrary(r.Context(), libraryID, scope, limit)
 }
 

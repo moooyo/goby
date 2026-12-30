@@ -106,20 +106,20 @@ func SearchServerNow(ctx context.Context, pool *pgxpool.Pool) (time.Time, error)
 }
 
 // FetchSearchItemIDsUpdatedSince queries catalog_items whose search_updated_at
-// is at or after since.
+// is at or after since, pipelining SELECT now() and the scan in 1 network RTT.
 func FetchSearchItemIDsUpdatedSince(
 	ctx context.Context,
 	pool *pgxpool.Pool,
 	since time.Time,
 	limit int,
 ) (upsertIDs []int64, deleteIDs []int64, serverNow time.Time, err error) {
-	serverNow, err = SearchServerNow(ctx, pool)
-	if err != nil {
-		return nil, nil, time.Time{}, err
+	if pool == nil {
+		return nil, nil, time.Time{}, errors.New("catalog: nil pg pool")
 	}
-	var rows pgx.Rows
+	batch := &pgx.Batch{}
+	batch.Queue(`SELECT now()`)
 	if limit > 0 {
-		rows, err = pool.Query(ctx, `
+		batch.Queue(`
 			SELECT ci.id, (ci.deleted_at IS NOT NULL OR l.deleted_at IS NOT NULL) AS is_deleted
 			FROM catalog_items ci
 			JOIN libraries l ON l.id = ci.library_id
@@ -129,7 +129,7 @@ func FetchSearchItemIDsUpdatedSince(
 			since.UTC(), limit,
 		)
 	} else {
-		rows, err = pool.Query(ctx, `
+		batch.Queue(`
 			SELECT ci.id, (ci.deleted_at IS NOT NULL OR l.deleted_at IS NOT NULL) AS is_deleted
 			FROM catalog_items ci
 			JOIN libraries l ON l.id = ci.library_id
@@ -138,17 +138,23 @@ func FetchSearchItemIDsUpdatedSince(
 			since.UTC(),
 		)
 	}
+	br := pool.SendBatch(ctx, batch)
+	defer func() { _ = br.Close() }()
+
+	if err := br.QueryRow().Scan(&serverNow); err != nil {
+		return nil, nil, time.Time{}, fmt.Errorf("catalog: fetch pg now for search sync: %w", err)
+	}
+	rows, err := br.Query()
 	if err != nil {
 		return nil, nil, time.Time{}, fmt.Errorf("catalog: fetch search items updated since %s: %w", since.UTC().Format(time.RFC3339), err)
 	}
-	defer rows.Close()
-
 	for rows.Next() {
 		var (
 			id        int64
 			isDeleted bool
 		)
 		if err := rows.Scan(&id, &isDeleted); err != nil {
+			rows.Close()
 			return nil, nil, time.Time{}, fmt.Errorf("catalog: scan updated search item: %w", err)
 		}
 		if isDeleted {
@@ -157,15 +163,19 @@ func FetchSearchItemIDsUpdatedSince(
 			upsertIDs = append(upsertIDs, id)
 		}
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, nil, time.Time{}, fmt.Errorf("catalog: iterate updated search items: %w", err)
+	}
+	if err := br.Close(); err != nil {
+		return nil, nil, time.Time{}, fmt.Errorf("catalog: close search items updated since batch: %w", err)
 	}
 	return upsertIDs, deleteIDs, serverNow.UTC(), nil
 }
 
 // FetchSearchItemRowsUpdatedPage keyset-paginates catalog_items in ascending
-// (search_updated_at, id) order, returning per-row search_updated_at timestamps
-// so Syncer can skip items already indexed via EnqueueDelta.
+// (search_updated_at, id) order, pipelining SELECT now() and the keyset scan
+// into a single PostgreSQL round-trip so idle 5-minute sweeps consume 1 RTT.
 func FetchSearchItemRowsUpdatedPage(
 	ctx context.Context,
 	pool *pgxpool.Pool,
@@ -173,14 +183,15 @@ func FetchSearchItemRowsUpdatedPage(
 	afterItemID int64,
 	limit int,
 ) (out []SweepRow, nextCursor SweepCursor, serverNow time.Time, err error) {
+	if pool == nil {
+		return nil, SweepCursor{}, time.Time{}, errors.New("catalog: nil pg pool")
+	}
 	if limit <= 0 {
 		limit = DefaultSweepPageSize
 	}
-	serverNow, err = SearchServerNow(ctx, pool)
-	if err != nil {
-		return nil, SweepCursor{}, time.Time{}, err
-	}
-	rows, err := pool.Query(ctx, `
+	batch := &pgx.Batch{}
+	batch.Queue(`SELECT now()`)
+	batch.Queue(`
 		SELECT ci.id, ci.search_updated_at, (ci.deleted_at IS NOT NULL OR l.deleted_at IS NOT NULL) AS is_deleted
 		FROM catalog_items ci
 		JOIN libraries l ON l.id = ci.library_id
@@ -189,13 +200,19 @@ func FetchSearchItemRowsUpdatedPage(
 		LIMIT $3`,
 		afterUpdatedAt.UTC(), afterItemID, limit,
 	)
+	br := pool.SendBatch(ctx, batch)
+	defer func() { _ = br.Close() }()
+
+	if err := br.QueryRow().Scan(&serverNow); err != nil {
+		return nil, SweepCursor{}, time.Time{}, fmt.Errorf("catalog: fetch pg now for search sync: %w", err)
+	}
+	rows, err := br.Query()
 	if err != nil {
 		return nil, SweepCursor{}, time.Time{}, fmt.Errorf(
 			"catalog: fetch search items updated page after (%s, %d): %w",
 			afterUpdatedAt.UTC().Format(time.RFC3339), afterItemID, err,
 		)
 	}
-	defer rows.Close()
 
 	nextCursor = SweepCursor{
 		UpdatedAt: afterUpdatedAt.UTC(),
@@ -204,6 +221,7 @@ func FetchSearchItemRowsUpdatedPage(
 	for rows.Next() {
 		var row SweepRow
 		if err := rows.Scan(&row.ItemID, &row.UpdatedAt, &row.Deleted); err != nil {
+			rows.Close()
 			return nil, SweepCursor{}, time.Time{}, fmt.Errorf("catalog: scan updated search item page: %w", err)
 		}
 		row.UpdatedAt = row.UpdatedAt.UTC()
@@ -213,8 +231,12 @@ func FetchSearchItemRowsUpdatedPage(
 		}
 		out = append(out, row)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, SweepCursor{}, time.Time{}, fmt.Errorf("catalog: iterate updated search item page: %w", err)
+	}
+	if err := br.Close(); err != nil {
+		return nil, SweepCursor{}, time.Time{}, fmt.Errorf("catalog: close updated search item page batch: %w", err)
 	}
 	return out, nextCursor, serverNow.UTC(), nil
 }

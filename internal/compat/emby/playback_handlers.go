@@ -20,7 +20,7 @@ import (
 	"github.com/moooyo/goby/internal/mediaplane"
 )
 
-// POST /emby/Items/{itemId}/PlaybackInfo
+// GET/POST /emby/Items/{itemId}/PlaybackInfo
 func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	if a.catalog == nil || a.mediaPlane == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "playback services unavailable")
@@ -86,7 +86,7 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	startMS := ticksToMS(req.StartTimeTicks)
 
-	isProbeOnly := req.IsPlayback != nil && !*req.IsPlayback
+	isProbeOnly := (req.IsPlayback != nil && !*req.IsPlayback) || (r.Method == http.MethodGet && req.IsPlayback == nil)
 	var (
 		playbackID    int64
 		renegotiate   bool

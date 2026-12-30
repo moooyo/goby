@@ -54,6 +54,7 @@ const (
 	KindSubtitleExtract = "subtitle_extract"
 	KindProbeMedia      = "probe_media"
 	KindMediaAnalysis   = "media_analysis"
+	KindBlobGC          = "blob_gc"
 )
 
 // Job represents one unit of work claimed via PostgreSQL FOR UPDATE SKIP LOCKED.

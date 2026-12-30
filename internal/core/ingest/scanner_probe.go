@@ -50,14 +50,15 @@ func formatSidecarMetaKey(libraryID, itemID int64, metaDigest string) string {
 }
 
 func recordTouchedItemIDs(records []UpsertedRecord, touchedItemIDs *touchedItemSet) {
-	if touchedItemIDs == nil || touchedItemIDs.overflow {
+	if touchedItemIDs == nil || (touchedItemIDs.overflow && touchedItemIDs.assetOverflow) {
 		return
 	}
 	for _, rec := range records {
 		touchedItemIDs.add(rec.ItemID)
 		touchedItemIDs.add(rec.SeriesID)
 		touchedItemIDs.add(rec.SeasonID)
-		if touchedItemIDs.overflow {
+		touchedItemIDs.addAsset(rec.AssetID)
+		if touchedItemIDs.overflow && touchedItemIDs.assetOverflow {
 			return
 		}
 	}

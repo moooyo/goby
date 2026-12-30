@@ -181,12 +181,17 @@ func TestApplyCatalogProjectionPreservesAssetCacheOnPureMetadataEdits(t *testing
 		{LibraryID: 1, ItemIDs: []int64{14}, Reason: "reidentify"},
 		{LibraryID: 1, ItemIDs: []int64{15}, Reason: "edition"},
 		{LibraryID: 1, ItemIDs: []int64{16}, AssetOnly: true, Reason: "manual_marker"},
+		{LibraryID: 1, ItemIDs: []int64{17}, Reason: "stage_previews"},
+		{LibraryID: 1, ItemIDs: []int64{18}, AssetIDs: []int64{901}, AssetOnly: true, Reason: "upload_subtitle"},
 	}
 	for _, d := range noWipeDeltas {
 		projector.NotifyCatalogChanged(ctx, d)
 	}
 	if len(assetSpy.libs) != 0 || assetSpy.allCount != 0 {
 		t.Fatalf("pure metadata/curation deltas unexpectedly wiped asset cache: libs=%v all=%d", assetSpy.libs, assetSpy.allCount)
+	}
+	if !slices.Equal(assetSpy.assets, []int64{901}) {
+		t.Fatalf("targeted upload_subtitle invalidated assets = %v, want [901]", assetSpy.assets)
 	}
 
 	// Structural, scan, relocation, missing-asset, library deletion, and subtitle upload
@@ -210,5 +215,143 @@ func TestApplyCatalogProjectionPreservesAssetCacheOnPureMetadataEdits(t *testing
 	}
 	if !slices.Equal(assetSpy.libs, wantLibs) {
 		t.Fatalf("invalidated libraries = %v, want %v", assetSpy.libs, wantLibs)
+	}
+}
+
+type assetOnlyCacheRepo struct {
+	catalog.UnimplementedRepository
+	mu           sync.Mutex
+	details      map[int64]*catalog.ItemDetail
+	detailCalls  map[int64]int
+	homeCalls    int
+	genreQueries map[int64]int
+}
+
+func (r *assetOnlyCacheRepo) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
+	return []catalog.LibraryView{
+		{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie},
+		{ID: 2, Name: "TV", Kind: catalog.LibraryKindTV},
+	}, nil
+}
+
+func (r *assetOnlyCacheRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.detailCalls == nil {
+		r.detailCalls = make(map[int64]int)
+	}
+	r.detailCalls[itemID]++
+	if d, ok := r.details[itemID]; ok {
+		cp := *d
+		return &cp, nil
+	}
+	return nil, catalog.ErrNotFound
+}
+
+func (r *assetOnlyCacheRepo) QueryHome(context.Context, catalog.UserAccess, []int64, int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
+	r.mu.Lock()
+	r.homeCalls++
+	r.mu.Unlock()
+	return nil, nil, nil, nil
+}
+
+func (r *assetOnlyCacheRepo) QueryLibraryGenres(_ context.Context, libraryID int64) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.genreQueries == nil {
+		r.genreQueries = make(map[int64]int)
+	}
+	r.genreQueries[libraryID]++
+	if libraryID == 1 {
+		return []string{"action"}, nil
+	}
+	return []string{"drama"}, nil
+}
+
+func (r *assetOnlyCacheRepo) QueryCatalogSuggestionsWithGenres(_ context.Context, _ catalog.UserAccess, _ string, genres []string, _ bool) ([]catalog.CatalogSuggestion, error) {
+	out := make([]catalog.CatalogSuggestion, 0, len(genres))
+	for _, g := range genres {
+		out = append(out, catalog.CatalogSuggestion{Kind: "genre", Name: g})
+	}
+	return out, nil
+}
+
+func TestAssetOnlyProjectionEvictsDetailWithoutWipingHomeOrGenres(t *testing.T) {
+	ctx := context.Background()
+	repo := &assetOnlyCacheRepo{
+		details: map[int64]*catalog.ItemDetail{
+			42: {ItemSummary: catalog.ItemSummary{ID: 42, LibraryID: 1, Kind: catalog.KindMovie, Title: "Dune"}},
+			43: {ItemSummary: catalog.ItemSummary{ID: 43, LibraryID: 2, Kind: catalog.KindMovie, Title: "Severance"}},
+		},
+	}
+	catSvc := catalog.NewService(repo)
+	projector := NewCatalogProjector(CatalogSyncConfig{
+		NodeID:  "node-asset-only",
+		Catalog: catSvc,
+	})
+
+	u1 := catalog.UserAccess{UserID: 1, AllowedLibraries: map[int64]struct{}{1: {}}}
+	u2 := catalog.UserAccess{UserID: 2, AllowedLibraries: map[int64]struct{}{2: {}}}
+	uAll := catalog.UserAccess{UserID: 3, AllLibraries: true}
+
+	// Warm DetailCache, HomeCache (for all 3 scopes), and per-library genre caches.
+	for _, id := range []int64{42, 43} {
+		if _, err := catSvc.GetDetailStatic(ctx, uAll, id); err != nil {
+			t.Fatalf("warm GetDetailStatic(%d): %v", id, err)
+		}
+	}
+	for _, acc := range []catalog.UserAccess{u1, u2, uAll} {
+		if _, err := catSvc.Home(ctx, acc, 12); err != nil {
+			t.Fatalf("warm Home: %v", err)
+		}
+	}
+	if _, err := catSvc.SearchCatalogSuggestions(ctx, uAll, "a"); err != nil {
+		t.Fatalf("warm SearchCatalogSuggestions: %v", err)
+	}
+	if repo.homeCalls != 3 || repo.genreQueries[1] != 1 || repo.genreQueries[2] != 1 {
+		t.Fatalf("unexpected warmup counts: home=%d genres=%v", repo.homeCalls, repo.genreQueries)
+	}
+
+	// Apply AssetOnly deltas (both scoped and unscoped LibraryID=0).
+	projector.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+		LibraryID: 1,
+		ItemIDs:   []int64{42},
+		AssetIDs:  []int64{501},
+		AssetOnly: true,
+		Reason:    "rust_probe",
+	})
+	projector.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+		LibraryID: 0,
+		ItemIDs:   []int64{42},
+		AssetIDs:  []int64{501},
+		AssetOnly: true,
+		Reason:    "rust_probe",
+	})
+
+	// Item 42 MUST be evicted from DetailCache; item 43 must stay cached.
+	if _, err := catSvc.GetDetailStatic(ctx, uAll, 42); err != nil {
+		t.Fatalf("reload GetDetailStatic(42): %v", err)
+	}
+	if _, err := catSvc.GetDetailStatic(ctx, uAll, 43); err != nil {
+		t.Fatalf("cached GetDetailStatic(43): %v", err)
+	}
+	if repo.detailCalls[42] != 2 || repo.detailCalls[43] != 1 {
+		t.Fatalf("detailCalls = %v, want 42:2 43:1", repo.detailCalls)
+	}
+
+	// HomeCache and libGenres MUST remain completely warm across all users and libraries.
+	for _, acc := range []catalog.UserAccess{u1, u2, uAll} {
+		if _, err := catSvc.Home(ctx, acc, 12); err != nil {
+			t.Fatalf("post-AssetOnly Home: %v", err)
+		}
+	}
+	if _, err := catSvc.SearchCatalogSuggestions(ctx, uAll, "a"); err != nil {
+		t.Fatalf("post-AssetOnly SearchCatalogSuggestions: %v", err)
+	}
+	if repo.homeCalls != 3 {
+		t.Fatalf("AssetOnly delta invalidated HomeCache: homeCalls=%d, want 3", repo.homeCalls)
+	}
+	if repo.genreQueries[1] != 1 || repo.genreQueries[2] != 1 {
+		t.Fatalf("AssetOnly delta invalidated libGenres: genreQueries=%v, want {1:1 2:1}", repo.genreQueries)
 	}
 }

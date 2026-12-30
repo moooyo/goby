@@ -6,8 +6,6 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
-
-	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 var (
@@ -93,48 +91,25 @@ func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, stor
 }
 
 // UpdateLibraryRecord updates mutable attributes on an active media library.
+// Neither name nor default_ordering_scheme is indexed in search.Document, so
+// catalog_items.search_updated_at is intentionally left untouched.
 func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64, name, defaultOrderingScheme *string) (LibraryAdminRecord, error) {
 	if err := r.ensurePool(); err != nil {
 		return LibraryAdminRecord{}, err
 	}
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return LibraryAdminRecord{}, fmt.Errorf("catalog: begin update library tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var (
-		rec       LibraryAdminRecord
-		oldScheme string
-	)
-	err = tx.QueryRow(ctx, `
-		WITH old AS (
-			SELECT id, default_ordering_scheme
-			FROM libraries
-			WHERE id = $1
-			  AND deleted_at IS NULL
-			FOR UPDATE
-		)
+	var rec LibraryAdminRecord
+	err := r.pool.QueryRow(ctx, `
 		UPDATE libraries l
 		SET name = COALESCE($2, l.name),
 		    default_ordering_scheme = COALESCE($3, l.default_ordering_scheme),
 		    updated_at = now()
-		FROM old
-		WHERE l.id = old.id
+		WHERE l.id = $1
+		  AND l.deleted_at IS NULL
 		RETURNING l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
-		          old.default_ordering_scheme,
 		          (SELECT COUNT(*)::int FROM catalog_items ci WHERE ci.library_id = l.id AND ci.deleted_at IS NULL)`,
 		libraryID, name, defaultOrderingScheme,
-	).Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme, &oldScheme, &rec.ItemCount)
+	).Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme, &rec.ItemCount)
 	if err != nil {
-		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
-	}
-	if oldScheme != rec.DefaultOrderingScheme {
-		if err := pg.TouchLibrarySearchUpdatedAtTx(ctx, tx, rec.ID); err != nil {
-			return LibraryAdminRecord{}, fmt.Errorf("catalog: touch library search_updated_at: %w", err)
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
 	}
 	return rec, nil

@@ -120,15 +120,24 @@ type artworkDiskEntry struct {
 // artworkDiskCache persists immutable resized artwork derivatives on local disk
 // as <root>/<hex[0:2]>/<hex[2:4]>/<hex>.img so resized posters and backdrops
 // survive RAM eviction and process restarts without re-reading or re-resizing
-// source artwork.
+// source artwork. Startup indexing and over-budget eviction run on a single
+// background worker goroutine cleanly stopped via close().
 type artworkDiskCache struct {
 	root     string
 	tmpDir   string
 	maxBytes int64
 
+	loaded atomic.Bool
+
 	mu         sync.Mutex
 	entries    map[string]*artworkDiskEntry
 	totalBytes int64
+	lastPutKey string
+
+	evictCh   chan struct{}
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 func newArtworkDiskCache(root string, maxBytes int64) (*artworkDiskCache, error) {
@@ -143,48 +152,71 @@ func newArtworkDiskCache(root string, maxBytes int64) (*artworkDiskCache, error)
 	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
 		return nil, fmt.Errorf("mediaplane: create artwork cache dir: %w", err)
 	}
-	sweepStaleArtworkTmp(tmpDir, time.Now().UTC().Add(-staleArtworkTmpAge))
 
 	c := &artworkDiskCache{
 		root:     cleanRoot,
 		tmpDir:   tmpDir,
 		maxBytes: maxBytes,
 		entries:  make(map[string]*artworkDiskEntry),
+		evictCh:  make(chan struct{}, 1),
+		closeCh:  make(chan struct{}),
 	}
-	c.loadExisting()
+	c.wg.Add(1)
+	go c.runBackground()
 	return c, nil
 }
 
-func sweepStaleArtworkTmp(tmpDir string, cutoff time.Time) {
-	entries, err := os.ReadDir(tmpDir)
-	if err != nil {
+func (c *artworkDiskCache) close() {
+	if c == nil {
 		return
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "art-") {
-			continue
+	c.closeOnce.Do(func() { close(c.closeCh) })
+	c.wg.Wait()
+}
+
+func (c *artworkDiskCache) closed() bool {
+	select {
+	case <-c.closeCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *artworkDiskCache) runBackground() {
+	defer c.wg.Done()
+	if entries, err := os.ReadDir(c.tmpDir); err == nil {
+		cutoff := time.Now().UTC().Add(-staleArtworkTmpAge)
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasPrefix(e.Name(), "art-") {
+				if info, ierr := e.Info(); ierr == nil && info.ModTime().UTC().Before(cutoff) {
+					_ = os.Remove(filepath.Join(c.tmpDir, e.Name()))
+				}
+			}
 		}
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		if info.ModTime().UTC().Before(cutoff) {
-			_ = os.Remove(filepath.Join(tmpDir, entry.Name()))
+	}
+	if c.closed() {
+		return
+	}
+	c.loadExisting()
+	if c.closed() {
+		return
+	}
+	c.evictIfNeeded()
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case <-c.evictCh:
+			c.evictIfNeeded()
 		}
 	}
 }
 
-func isLowerHex(s string, wantLen int) bool {
-	if len(s) != wantLen {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
-			return false
-		}
-	}
-	return true
+func isLowerHex2(s string) bool {
+	return len(s) == 2 &&
+		((s[0] >= '0' && s[0] <= '9') || (s[0] >= 'a' && s[0] <= 'f')) &&
+		((s[1] >= '0' && s[1] <= '9') || (s[1] >= 'a' && s[1] <= 'f'))
 }
 
 func (c *artworkDiskCache) filePath(hexKey string) string {
@@ -192,12 +224,17 @@ func (c *artworkDiskCache) filePath(hexKey string) string {
 }
 
 func (c *artworkDiskCache) loadExisting() {
+	discovered := make(map[string]*artworkDiskEntry)
 	l1Dirs, err := os.ReadDir(c.root)
 	if err != nil {
+		c.loaded.Store(true)
 		return
 	}
 	for _, d1 := range l1Dirs {
-		if !d1.IsDir() || !isLowerHex(d1.Name(), 2) {
+		if c.closed() {
+			return
+		}
+		if !d1.IsDir() || !isLowerHex2(d1.Name()) {
 			continue
 		}
 		p1 := filepath.Join(c.root, d1.Name())
@@ -206,11 +243,13 @@ func (c *artworkDiskCache) loadExisting() {
 			continue
 		}
 		for _, d2 := range l2Dirs {
-			if !d2.IsDir() || !isLowerHex(d2.Name(), 2) {
+			if c.closed() {
+				return
+			}
+			if !d2.IsDir() || !isLowerHex2(d2.Name()) {
 				continue
 			}
-			p2 := filepath.Join(p1, d2.Name())
-			files, err := os.ReadDir(p2)
+			files, err := os.ReadDir(filepath.Join(p1, d2.Name()))
 			if err != nil {
 				continue
 			}
@@ -219,25 +258,35 @@ func (c *artworkDiskCache) loadExisting() {
 					continue
 				}
 				key := strings.TrimSuffix(f.Name(), ".img")
-				if !isLowerHex(key, 64) {
+				if !blob.IsValidKey(key) {
 					continue
 				}
-				info, err := f.Info()
-				if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
-					continue
+				if info, ierr := f.Info(); ierr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+					discovered[key] = &artworkDiskEntry{size: info.Size(), lastAccess: info.ModTime().UTC().UnixNano()}
 				}
-				c.entries[key] = &artworkDiskEntry{
-					size:       info.Size(),
-					lastAccess: info.ModTime().UTC().UnixNano(),
-				}
-				c.totalBytes += info.Size()
 			}
 		}
 	}
-	if c.maxBytes > 0 && c.totalBytes > c.maxBytes {
-		for _, p := range c.collectEvictionsLocked("") {
-			_ = os.Remove(p)
+	c.mu.Lock()
+	for key, ent := range discovered {
+		if _, exists := c.entries[key]; !exists {
+			c.entries[key] = ent
+			c.totalBytes += ent.size
 		}
+	}
+	c.loaded.Store(true)
+	c.mu.Unlock()
+}
+
+func (c *artworkDiskCache) evictIfNeeded() {
+	var removePaths []string
+	c.mu.Lock()
+	if c.maxBytes > 0 && c.totalBytes > c.maxBytes {
+		removePaths = c.collectEvictionsLocked(c.lastPutKey)
+	}
+	c.mu.Unlock()
+	for _, p := range removePaths {
+		_ = os.Remove(p)
 	}
 }
 
@@ -245,6 +294,31 @@ func (c *artworkDiskCache) get(hexKey string) ([]byte, bool) {
 	if c == nil || len(hexKey) != 64 {
 		return nil, false
 	}
+	if c.loaded.Load() {
+		c.mu.Lock()
+		ent, ok := c.entries[hexKey]
+		if !ok {
+			c.mu.Unlock()
+			return nil, false
+		}
+		ent.lastAccess = time.Now().UTC().UnixNano()
+		c.mu.Unlock()
+
+		data, err := os.ReadFile(c.filePath(hexKey))
+		if err != nil || len(data) == 0 {
+			if errors.Is(err, os.ErrNotExist) {
+				c.mu.Lock()
+				if cur, exists := c.entries[hexKey]; exists && cur == ent {
+					delete(c.entries, hexKey)
+					c.totalBytes -= cur.size
+				}
+				c.mu.Unlock()
+			}
+			return nil, false
+		}
+		return data, true
+	}
+
 	data, err := os.ReadFile(c.filePath(hexKey))
 	if err != nil || len(data) == 0 {
 		return nil, false
@@ -293,23 +367,25 @@ func (c *artworkDiskCache) put(hexKey string, data []byte) {
 	}
 
 	nowNS := time.Now().UTC().UnixNano()
-	var removePaths []string
+	needEvict := false
 	c.mu.Lock()
 	if old, exists := c.entries[hexKey]; exists {
 		c.totalBytes += size - old.size
-		old.size = size
-		old.lastAccess = nowNS
 	} else {
-		c.entries[hexKey] = &artworkDiskEntry{size: size, lastAccess: nowNS}
 		c.totalBytes += size
 	}
+	c.entries[hexKey] = &artworkDiskEntry{size: size, lastAccess: nowNS}
+	c.lastPutKey = hexKey
 	if c.maxBytes > 0 && c.totalBytes > c.maxBytes {
-		removePaths = c.collectEvictionsLocked(hexKey)
+		needEvict = true
 	}
 	c.mu.Unlock()
 
-	for _, p := range removePaths {
-		_ = os.Remove(p)
+	if needEvict {
+		select {
+		case c.evictCh <- struct{}{}:
+		default:
+		}
 	}
 }
 

@@ -1828,3 +1828,70 @@ func TestV13OverlayApplyStateMonotonicity(t *testing.T) {
 		t.Fatalf("stale ApplyOverlayState regressed overlay: %+v ok=%v", ov, ok)
 	}
 }
+
+func TestTelemetryLazyTimerIdleAndReArm(t *testing.T) {
+	ctx := context.Background()
+	var (
+		flushCalls atomic.Int64
+		total      atomic.Int64
+	)
+	store := NewPGStore(nil)
+	store.telemetryBatchSize = 3
+	store.telemetryFlushInterval = 25 * time.Millisecond
+	store.telemetryQueueSize = 32
+	store.telemetryFlushFn = func(_ context.Context, batch []PlaybackEvent) error {
+		flushCalls.Add(1)
+		total.Add(int64(len(batch)))
+		return nil
+	}
+
+	store.StartTelemetry(ctx)
+	// Idle for multiple flush intervals: zero flushes must occur.
+	time.Sleep(80 * time.Millisecond)
+	if got := flushCalls.Load(); got != 0 {
+		t.Fatalf("idle telemetry invoked flush %d times, want 0", got)
+	}
+
+	// Enqueue 1 event (< batchSize) -> arms lazy timer and flushes after flushInterval.
+	if err := store.RecordPlaybackEvent(ctx, PlaybackEvent{UserID: 1, ItemID: 1, EventKind: "start"}); err != nil {
+		t.Fatalf("RecordPlaybackEvent #1: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for total.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if total.Load() != 1 || flushCalls.Load() != 1 {
+		t.Fatalf("after first lazy flush: total=%d calls=%d, want 1/1", total.Load(), flushCalls.Load())
+	}
+
+	// Full batch (3 events) disarms timer and flushes once immediately, followed by idle silence.
+	for i := int64(2); i <= 4; i++ {
+		if err := store.RecordPlaybackEvent(ctx, PlaybackEvent{UserID: 1, ItemID: i, EventKind: "stop"}); err != nil {
+			t.Fatalf("RecordPlaybackEvent #%d: %v", i, err)
+		}
+	}
+	deadline = time.Now().Add(time.Second)
+	for total.Load() < 4 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if total.Load() != 4 || flushCalls.Load() != 2 {
+		t.Fatalf("after full batch + idle: total=%d calls=%d, want 4/2", total.Load(), flushCalls.Load())
+	}
+
+	// Re-arm after idle with another single event.
+	if err := store.RecordPlaybackEvent(ctx, PlaybackEvent{UserID: 1, ItemID: 5, EventKind: "watched"}); err != nil {
+		t.Fatalf("RecordPlaybackEvent #5: %v", err)
+	}
+	deadline = time.Now().Add(time.Second)
+	for total.Load() < 5 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if total.Load() != 5 || flushCalls.Load() != 3 {
+		t.Fatalf("after re-arm flush: total=%d calls=%d, want 5/3", total.Load(), flushCalls.Load())
+	}
+
+	if err := store.StopTelemetry(ctx); err != nil {
+		t.Fatalf("StopTelemetry: %v", err)
+	}
+}

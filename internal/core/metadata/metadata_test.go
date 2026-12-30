@@ -1358,3 +1358,82 @@ func TestPG17ImportPrecheckAndBackfillParentSeriesTMDBID(t *testing.T) {
 	}
 }
 
+func TestUploadArtworkUsesLightweightPrecheckAndDedup(t *testing.T) {
+	ctx := context.Background()
+	baseRepo := &memMetadataRepo{
+		items: map[int64]StoredMetadata{
+			1: {
+				ItemID:    1,
+				LibraryID: 1,
+				Canonical: metacodec.CanonicalMetadata{
+					Version: metacodec.FormatVersion,
+					Kind:    metacodec.KindMovie,
+					Title:   "Arrival",
+				},
+			},
+		},
+	}
+	repo := &precheckMemRepo{memMetadataRepo: baseRepo}
+	blobs := &countingBlobStore{inner: blob.NewMemoryStore()}
+	svc := NewService(repo, blobs)
+
+	pngBytes := append(append([]byte(nil), pngMagic...), 0x00, 0x00, 0x00, 0x0D)
+
+	// 1. Missing item -> rejected via lightweight GetImportPrecheck with 0 Get calls, 0 blob Puts, 0 DB writes.
+	if _, err := svc.UploadArtwork(ctx, 9999, "poster", pngBytes); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UploadArtwork(missing) err = %v, want ErrNotFound", err)
+	}
+	if repo.precheckCalls.Load() != 1 || repo.getCalls.Load() != 0 {
+		t.Fatalf("missing item precheck=%d get=%d, want precheck=1 get=0", repo.precheckCalls.Load(), repo.getCalls.Load())
+	}
+	if blobs.putCalls.Load() != 0 || baseRepo.updateCalls != 0 {
+		t.Fatalf("missing item must not write blobs or DB: puts=%d updates=%d", blobs.putCalls.Load(), baseRepo.updateCalls)
+	}
+
+	// 2. First upload on existing item -> uses GetImportPrecheck (0 Get), stores blob once, locks artwork.
+	stored, err := svc.UploadArtwork(ctx, 1, "poster", pngBytes)
+	if err != nil {
+		t.Fatalf("UploadArtwork(first): %v", err)
+	}
+	firstKey := stored.Canonical.Artwork["poster"]
+	if !blob.IsValidKey(firstKey) {
+		t.Fatalf("expected valid blob key, got %q", firstKey)
+	}
+	if !slices.Contains(stored.LockedFields, "artwork") {
+		t.Fatalf("expected artwork locked, got %v", stored.LockedFields)
+	}
+	if repo.precheckCalls.Load() != 2 || repo.getCalls.Load() != 0 {
+		t.Fatalf("first upload precheck=%d get=%d, want precheck=2 get=0", repo.precheckCalls.Load(), repo.getCalls.Load())
+	}
+	if blobs.putCalls.Load() != 1 {
+		t.Fatalf("first upload blob puts = %d, want 1", blobs.putCalls.Load())
+	}
+
+	// 3. Re-uploading identical bytes -> Stat hits existing blob key and skips redundant Put.
+	stored2, err := svc.UploadArtwork(ctx, 1, "poster", pngBytes)
+	if err != nil {
+		t.Fatalf("UploadArtwork(identical): %v", err)
+	}
+	if stored2.Canonical.Artwork["poster"] != firstKey {
+		t.Fatalf("identical upload key = %q, want %q", stored2.Canonical.Artwork["poster"], firstKey)
+	}
+	if repo.precheckCalls.Load() != 3 || repo.getCalls.Load() != 0 {
+		t.Fatalf("identical upload precheck=%d get=%d, want precheck=3 get=0", repo.precheckCalls.Load(), repo.getCalls.Load())
+	}
+	if blobs.putCalls.Load() != 1 || blobs.statCalls.Load() != 1 {
+		t.Fatalf("identical upload puts=%d stats=%d, want puts=1 stats=1", blobs.putCalls.Load(), blobs.statCalls.Load())
+	}
+
+	// 4. If underlying blob was removed, identical upload detects missing blob via Stat and re-Puts it.
+	if err := blobs.Delete(ctx, firstKey); err != nil {
+		t.Fatalf("Delete blob: %v", err)
+	}
+	stored3, err := svc.UploadArtwork(ctx, 1, "poster", pngBytes)
+	if err != nil {
+		t.Fatalf("UploadArtwork(after blob delete): %v", err)
+	}
+	if stored3.Canonical.Artwork["poster"] != firstKey || blobs.putCalls.Load() != 2 || blobs.statCalls.Load() != 2 {
+		t.Fatalf("re-put after delete: key=%q puts=%d stats=%d", stored3.Canonical.Artwork["poster"], blobs.putCalls.Load(), blobs.statCalls.Load())
+	}
+}
+

@@ -287,16 +287,29 @@ func (s *Service) analyzeSubtitleASS(ctx context.Context, asset AssetMeta, sub S
 		})
 	}
 
-	// Unextracted embedded ASS fallback: extract on demand via existing MKV path.
-	raw, _, err := s.ExtractEmbeddedSubtitle(ctx, asset.AssetID, sub.Index, "ass")
-	if err != nil {
-		return subtitle.ASSFontAnalysis{}, err
+	// Unextracted embedded ASS fallback: extract on demand via existing MKV path
+	// and cache the parsed codepoint analysis in assCache so requesting K embedded
+	// fonts scans the ASS script once instead of K times.
+	liveKey := fmt.Sprintf("live:%d:%d:%d", asset.AssetID, asset.MediaRevision, sub.Index)
+	if cached, ok := s.fonts.getASS(liveKey); ok {
+		return cached, nil
 	}
-	cps := subtitle.CollectScriptCodepoints(raw)
-	return subtitle.ASSFontAnalysis{
-		Codepoints:     cps,
-		CodepointsHash: subtitle.HashCodepoints(cps),
-	}, nil
+	return s.fonts.assGroup.Do(ctx, liveKey, func(fctx context.Context) (subtitle.ASSFontAnalysis, error) {
+		if cached, ok := s.fonts.getASS(liveKey); ok {
+			return cached, nil
+		}
+		raw, _, err := s.ExtractEmbeddedSubtitle(fctx, asset.AssetID, sub.Index, "ass")
+		if err != nil {
+			return subtitle.ASSFontAnalysis{}, err
+		}
+		cps := subtitle.CollectScriptCodepoints(raw)
+		analysis := subtitle.ASSFontAnalysis{
+			Codepoints:     cps,
+			CodepointsHash: subtitle.HashCodepoints(cps),
+		}
+		s.fonts.putASS(liveKey, analysis)
+		return analysis, nil
+	})
 }
 
 func (s *Service) inspectFontAttachmentNames(ctx context.Context, blobKey string) (sfntNameEntry, error) {
@@ -618,27 +631,28 @@ func (s *Service) ServeSubtitleFont(
 			}
 			return nil
 		}
-		raw, rErr := readOriginalFont(ctx)
-		if rErr != nil {
-			return rErr
-		}
 		etag := `"` + fontBlobKey + `"`
-		setBlobSecurityHeaders(w)
-		w.Header().Set("X-Goby-Font-Subset", "passthrough")
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", cacheControlImmutable)
-		w.Header().Set("Content-Type", detectBlobContentType(raw))
-		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
-		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		if r != nil && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			setBlobSecurityHeaders(w)
+			w.Header().Set("X-Goby-Font-Subset", "passthrough")
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", cacheControlImmutable)
 			w.WriteHeader(http.StatusNotModified)
 			return nil
 		}
-		if r.Method == http.MethodHead {
-			w.WriteHeader(http.StatusOK)
-			return nil
+		f, entry, oErr := s.sharedFonts.OpenFontFile(fontBlobKey)
+		if oErr != nil {
+			return oErr
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(raw)
+		defer func() { _ = f.Close() }()
+		if entry.Size > maxFontSubsetInputBytes {
+			return errors.New("mediaplane: shared font exceeds size cap")
+		}
+		w.Header().Set("X-Goby-Font-Subset", "passthrough")
+		if err := serveOpenBlobFile(w, r, f, entry.Size, fontBlobKey); err != nil {
+			w.Header().Del("X-Goby-Font-Subset")
+			return err
+		}
 		return nil
 	}
 

@@ -120,9 +120,13 @@ func TestServeSubtitleASSFromBlob(t *testing.T) {
 
 func TestStagePreviewsHotPlaneOnly(t *testing.T) {
 	ctx := context.Background()
-	blobs := blob.NewMemoryStore()
+	cas, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+	blobs := &countingStatGetBlobStore{Store: cas}
 	clip := []byte("0123456789abcdef-stage-preview-mp4")
-	clipKey, _, err := blobs.Put(ctx, bytes.NewReader(clip))
+	clipKey, _, err := cas.Put(ctx, bytes.NewReader(clip))
 	if err != nil {
 		t.Fatalf("put stage preview blob: %v", err)
 	}
@@ -134,29 +138,71 @@ func TestStagePreviewsHotPlaneOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
+	defer func() { _ = svc.Close() }()
 	handler := svc.Handler()
 
 	claims := ticket.Claims{UserID: 1, SessionID: 2, PolicyVersion: 1, AuthGen: 1}
 	missingKey := strings.Repeat("f", 64)
-	sources, err := svc.SignedStagePreviews(ctx, 500, []StagePreviewBlobRef{
+
+	// 1. Persisted Size > 0 skips derivedBlobs.Stat entirely (and rejects oversized refs without Stat).
+	sourcesNoStat, err := svc.SignedStagePreviews(ctx, 500, []StagePreviewBlobRef{
 		{Slug: "theme-video", BlobKey: clipKey, Size: int64(len(clip))},
-		{Slug: "trailer", BlobKey: missingKey, Size: 100},
+		{Slug: "background", BlobKey: clipKey, Size: stagePreviewVideoLimit + 1},
 	}, claims, time.Hour)
 	if err != nil {
-		t.Fatalf("SignedStagePreviews: %v", err)
+		t.Fatalf("SignedStagePreviews(sized): %v", err)
+	}
+	if len(sourcesNoStat) != 1 || sourcesNoStat[0].Kind != "theme" || sourcesNoStat[0].MIME != "video/mp4" {
+		t.Fatalf("expected only valid sized preview, got %+v", sourcesNoStat)
+	}
+	if blobs.stats.Load() != 0 {
+		t.Fatalf("SignedStagePreviews with ref.Size > 0 called Stat %d times, want 0", blobs.stats.Load())
+	}
+
+	// 2. When ref.Size <= 0, SignedStagePreviews falls back to Stat and skips missing blobs.
+	sources, err := svc.SignedStagePreviews(ctx, 500, []StagePreviewBlobRef{
+		{Slug: "theme-video", BlobKey: clipKey, Size: int64(len(clip))},
+		{Slug: "trailer", BlobKey: missingKey, Size: 0},
+	}, claims, time.Hour)
+	if err != nil {
+		t.Fatalf("SignedStagePreviews(fallback): %v", err)
 	}
 	if len(sources) != 1 || sources[0].Kind != "theme" || sources[0].MIME != "video/mp4" {
 		t.Fatalf("expected only existing cached preview, got %+v", sources)
 	}
+	if blobs.stats.Load() != 1 {
+		t.Fatalf("SignedStagePreviews fallback Stat calls = %d, want 1", blobs.stats.Load())
+	}
 
-	// Full GET succeeds strictly from DerivedBlobs (no AssetResolver configured!).
+	// 3. Full GET succeeds strictly from DerivedBlobs with immutable ETag + Last-Modified from *os.File.
+	wantETag := `"` + clipKey + `"`
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, sources[0].URL, nil))
 	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), clip) {
 		t.Fatalf("GET stage preview full = %d body=%q", rec.Code, rec.Body.String())
 	}
+	if rec.Header().Get("ETag") != wantETag ||
+		rec.Header().Get("Cache-Control") != cacheControlImmutable ||
+		rec.Header().Get("Last-Modified") == "" {
+		t.Fatalf("unexpected stage preview headers: %+v", rec.Header())
+	}
+	getsAfterFull := blobs.gets.Load()
 
-	// Range GET returns 206 Partial Content.
+	// 4. Conditional If-None-Match short-circuits 304 BEFORE calling derivedBlobs.Get!
+	req304 := httptest.NewRequest(http.MethodGet, sources[0].URL, nil)
+	req304.Header.Set("If-None-Match", wantETag)
+	rec304 := httptest.NewRecorder()
+	handler.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified ||
+		rec304.Header().Get("ETag") != wantETag ||
+		rec304.Header().Get("Cache-Control") != cacheControlImmutable {
+		t.Fatalf("GET stage preview 304 = %d headers=%+v", rec304.Code, rec304.Header())
+	}
+	if blobs.gets.Load() != getsAfterFull {
+		t.Fatalf("stage preview 304 called derivedBlobs.Get (%d -> %d), want 0 extra Gets", getsAfterFull, blobs.gets.Load())
+	}
+
+	// 5. Range GET returns 206 Partial Content.
 	rangeReq := httptest.NewRequest(http.MethodGet, sources[0].URL, nil)
 	rangeReq.Header.Set("Range", "bytes=0-9")
 	rangeRec := httptest.NewRecorder()
@@ -165,8 +211,8 @@ func TestStagePreviewsHotPlaneOnly(t *testing.T) {
 		t.Fatalf("GET stage preview range = %d body=%q", rangeRec.Code, rangeRec.Body.String())
 	}
 
-	// Deleting cached blob yields 404 without attempting any origin fallback.
-	if err := blobs.Delete(ctx, clipKey); err != nil {
+	// 6. Deleting cached blob yields 404 without attempting any origin fallback.
+	if err := cas.Delete(ctx, clipKey); err != nil {
 		t.Fatalf("delete blob: %v", err)
 	}
 	goneRec := httptest.NewRecorder()

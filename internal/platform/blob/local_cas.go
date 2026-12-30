@@ -16,7 +16,13 @@ import (
 	"time"
 )
 
-const defaultLocalCASTmpSweepAge = 1 * time.Hour
+const (
+	defaultLocalCASTmpSweepAge = 1 * time.Hour
+	// duplicatePutTouchThreshold avoids NVMe inode mtime writes on warm duplicate
+	// puts during ingest bursts while still refreshing old re-referenced blobs well
+	// ahead of the 24h GC MinAge grace window.
+	duplicatePutTouchThreshold = 1 * time.Hour
+)
 
 // LocalCAS is the local disposable NVMe derivative directory store, sharded as
 // <root>/<key[0:2]>/<key[2:4]>/<key>. The caller decides whether the store holds
@@ -97,6 +103,14 @@ func hexNibble(c byte) uint8 {
 	return c - 'a' + 10
 }
 
+func isHexShard(name string) bool {
+	if len(name) != 2 {
+		return false
+	}
+	return ((name[0] >= '0' && name[0] <= '9') || (name[0] >= 'a' && name[0] <= 'f')) &&
+		((name[1] >= '0' && name[1] <= '9') || (name[1] >= 'a' && name[1] <= 'f'))
+}
+
 func (c *LocalCAS) Root() string {
 	return c.root
 }
@@ -173,7 +187,9 @@ func (c *LocalCAS) putBytesReader(ctx context.Context, br *bytes.Reader) (string
 	mu.Lock()
 	if fi, statErr := os.Stat(dst); statErr == nil && fi.Mode().IsRegular() && fi.Size() == size {
 		now := c.now().UTC()
-		_ = os.Chtimes(dst, now, now)
+		if now.Sub(fi.ModTime()) > duplicatePutTouchThreshold {
+			_ = os.Chtimes(dst, now, now)
+		}
 		mu.Unlock()
 		return key, size, nil
 	}
@@ -219,7 +235,9 @@ func (c *LocalCAS) commitTempFile(tmpPath, key string, size int64) error {
 
 	if fi, statErr := os.Stat(dst); statErr == nil && fi.Mode().IsRegular() && fi.Size() == size {
 		now := c.now().UTC()
-		_ = os.Chtimes(dst, now, now)
+		if now.Sub(fi.ModTime()) > duplicatePutTouchThreshold {
+			_ = os.Chtimes(dst, now, now)
+		}
 		_ = os.Remove(tmpPath)
 		return nil
 	}
@@ -229,8 +247,6 @@ func (c *LocalCAS) commitTempFile(tmpPath, key string, size int64) error {
 	if err := os.Rename(tmpPath, dst); err != nil {
 		return fmt.Errorf("blob: commit blob: %w", err)
 	}
-	now := c.now().UTC()
-	_ = os.Chtimes(dst, now, now)
 	return nil
 }
 
@@ -345,8 +361,6 @@ func (c *LocalCAS) PutSidecar(ctx context.Context, blobKey, suffix string, data 
 		return fmt.Errorf("blob: commit sidecar: %w", err)
 	}
 	cleanupTmp = false
-	now := c.now().UTC()
-	_ = os.Chtimes(dst, now, now)
 	return nil
 }
 
@@ -432,14 +446,39 @@ func (c *LocalCAS) Walk(ctx context.Context, fn func(BlobInfo) error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if d.IsDir() {
-			if path == c.tmpDir {
+		if path == c.root {
+			return nil
+		}
+		p1 := filepath.Dir(path)
+		if p1 == c.root {
+			// Depth 1: descend only into 2-char lowercase hex shard directories.
+			if d.IsDir() && !isHexShard(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
+		p2 := filepath.Dir(p1)
+		if p2 == c.root {
+			// Depth 2: descend only into 2-char lowercase hex shard directories.
+			if d.IsDir() && !isHexShard(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		p3 := filepath.Dir(p2)
+		if p3 != c.root {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		// Depth 3: never descend deeper; emit only regular files whose name is a
+		// valid 64-hex key matching its shard directories.
+		if d.IsDir() {
+			return filepath.SkipDir
+		}
 		name := d.Name()
-		if !IsValidKey(name) || path != c.blobPath(name) {
+		if !IsValidKey(name) || name[0:2] != filepath.Base(p2) || name[2:4] != filepath.Base(p1) {
 			return nil
 		}
 		fi, err := d.Info()

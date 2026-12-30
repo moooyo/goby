@@ -36,6 +36,7 @@ type stubMediaDiagnosticsAdmin struct {
 	reprobeAssetErr     error
 	reprobeLibID        int64
 	reprobeLibScope     string
+	reprobeLibAfter     int64
 	reprobeLibLimit     int
 	reprobeLibResp      adminapi.ReprobeLibraryResponse
 	reprobeLibErr       error
@@ -75,10 +76,15 @@ func (s *stubMediaDiagnosticsAdmin) ReprobeAsset(_ context.Context, assetID int6
 }
 
 func (s *stubMediaDiagnosticsAdmin) ReprobeLibrary(_ context.Context, libraryID int64, scope string, limit int) (adminapi.ReprobeLibraryResponse, error) {
+	return s.ReprobeLibraryAfter(context.Background(), libraryID, scope, 0, limit)
+}
+
+func (s *stubMediaDiagnosticsAdmin) ReprobeLibraryAfter(_ context.Context, libraryID int64, scope string, afterAssetID int64, limit int) (adminapi.ReprobeLibraryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reprobeLibID = libraryID
 	s.reprobeLibScope = scope
+	s.reprobeLibAfter = afterAssetID
 	s.reprobeLibLimit = limit
 	if s.reprobeLibErr != nil {
 		return adminapi.ReprobeLibraryResponse{}, s.reprobeLibErr
@@ -495,22 +501,34 @@ func TestPostReprobeLibrary(t *testing.T) {
 		t.Fatalf("expected library.reprobe audit log, got: %s", env.auditBuf.String())
 	}
 
-	// JSON body scope + limit
-	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/libraries/7/reprobe", env.adminToken, `{"scope":"pending","limit":120}`)
+	// JSON body scope + limit + after_asset_id + next_after_asset_id response
+	stub.reprobeLibResp.NextAfterAssetID = 150
+	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/libraries/7/reprobe", env.adminToken, `{"scope":"pending","limit":120,"after_asset_id":42}`)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
 	}
-	if stub.reprobeLibScope != "pending" || stub.reprobeLibLimit != 120 {
-		t.Fatalf("unexpected JSON forwarding: scope=%q limit=%d", stub.reprobeLibScope, stub.reprobeLibLimit)
+	if stub.reprobeLibScope != "pending" || stub.reprobeLibLimit != 120 || stub.reprobeLibAfter != 42 {
+		t.Fatalf("unexpected JSON forwarding: scope=%q limit=%d after=%d", stub.reprobeLibScope, stub.reprobeLibLimit, stub.reprobeLibAfter)
+	}
+	var gotResp adminapi.ReprobeLibraryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotResp); err != nil {
+		t.Fatalf("decode reprobe library response: %v", err)
+	}
+	if gotResp.NextAfterAssetID != 150 {
+		t.Fatalf("NextAfterAssetID = %d, want 150", gotResp.NextAfterAssetID)
 	}
 
-	// Query params + limit clamp (>2000 -> 2000)
-	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/libraries/7/reprobe?scope=all&limit=9999", env.adminToken, "")
+	// Query params + limit clamp (>2000 -> 2000) + after_asset_id query param
+	stub.reprobeLibResp.NextAfterAssetID = 0
+	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/libraries/7/reprobe?scope=all&limit=9999&after_asset_id=88", env.adminToken, "")
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
 	}
-	if stub.reprobeLibScope != "all" || stub.reprobeLibLimit != 2000 {
-		t.Fatalf("unexpected query forwarding/clamp: scope=%q limit=%d", stub.reprobeLibScope, stub.reprobeLibLimit)
+	if stub.reprobeLibScope != "all" || stub.reprobeLibLimit != 2000 || stub.reprobeLibAfter != 88 {
+		t.Fatalf("unexpected query forwarding/clamp: scope=%q limit=%d after=%d", stub.reprobeLibScope, stub.reprobeLibLimit, stub.reprobeLibAfter)
+	}
+	if strings.Contains(rec.Body.String(), `"next_after_asset_id"`) {
+		t.Fatalf("expected zero next_after_asset_id to be omitted, got: %s", rec.Body.String())
 	}
 
 	// Validation errors -> 400
@@ -526,6 +544,9 @@ func TestPostReprobeLibrary(t *testing.T) {
 		{"/admin/v1/libraries/7/reprobe", `{"limit":-1}`},
 		{"/admin/v1/libraries/7/reprobe?limit=0", ""},
 		{"/admin/v1/libraries/7/reprobe?limit=abc", ""},
+		{"/admin/v1/libraries/7/reprobe", `{"after_asset_id":-1}`},
+		{"/admin/v1/libraries/7/reprobe?after_asset_id=-5", ""},
+		{"/admin/v1/libraries/7/reprobe?after_asset_id=abc", ""},
 	}
 	for _, bc := range badCases {
 		rec = doDiagReq(t, env.routes, http.MethodPost, bc.path, env.adminToken, bc.body)
@@ -708,5 +729,82 @@ func TestReprobeLibraryUsesEnqueueBatch(t *testing.T) {
 	}
 	if len(invalidated) != 3 {
 		t.Fatalf("expected 3 invalidated asset IDs, got %v", invalidated)
+	}
+}
+
+type cursorStubDiagnosticsStore struct {
+	adminapi.DiagnosticsStore
+	allTargets  []diagnostics.AssetReprobeTarget
+	lastAfterID int64
+	lastLimit   int
+}
+
+func (s *cursorStubDiagnosticsStore) ResetLibraryProbesPending(ctx context.Context, libraryID int64, scope string, limit int) ([]diagnostics.AssetReprobeTarget, error) {
+	return s.ResetLibraryProbesPendingAfter(ctx, libraryID, scope, 0, limit)
+}
+
+func (s *cursorStubDiagnosticsStore) ResetLibraryProbesPendingAfter(_ context.Context, _ int64, _ string, afterAssetID int64, limit int) ([]diagnostics.AssetReprobeTarget, error) {
+	s.lastAfterID = afterAssetID
+	s.lastLimit = limit
+	out := make([]diagnostics.AssetReprobeTarget, 0, limit)
+	for _, tgt := range s.allTargets {
+		if tgt.AssetID > afterAssetID {
+			out = append(out, tgt)
+			if len(out) == limit {
+				break
+			}
+		}
+	}
+	// Reverse to simulate unordered PostgreSQL UPDATE ... RETURNING rows.
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
+func TestReprobeLibraryAdapterCursorPagination(t *testing.T) {
+	q := &batchTrackingJobQueue{}
+	runner := jobs.NewRunner(q, jobs.RunnerConfig{NodeID: "test-diag-cursor"})
+	store := &cursorStubDiagnosticsStore{
+		allTargets: []diagnostics.AssetReprobeTarget{
+			{AssetID: 10, LibraryID: 7, RelPath: "a.mkv", MediaRevision: 1},
+			{AssetID: 20, LibraryID: 7, RelPath: "b.mkv", MediaRevision: 1},
+			{AssetID: 35, LibraryID: 7, RelPath: "c.mkv", MediaRevision: 1},
+		},
+	}
+
+	adapter := adminapi.NewMediaDiagnosticsAdmin(store, runner, nil, nil)
+	cursorAdmin, ok := adapter.(adminapi.CursorReprobeDiagnosticsAdmin)
+	if !ok {
+		t.Fatalf("expected adapter to implement CursorReprobeDiagnosticsAdmin")
+	}
+
+	// Page 1 (limit=2): returns assets 20 and 10 (unordered) -> NextAfterAssetID must be max = 20.
+	resp1, err := cursorAdmin.ReprobeLibraryAfter(context.Background(), 7, "all", 0, 2)
+	if err != nil {
+		t.Fatalf("page 1 ReprobeLibraryAfter: %v", err)
+	}
+	if resp1.MatchedAssets != 2 || resp1.JobsEnqueued != 2 || resp1.NextAfterAssetID != 20 {
+		t.Fatalf("page 1 resp = %+v, want MatchedAssets=2 JobsEnqueued=2 NextAfterAssetID=20", resp1)
+	}
+	if store.lastAfterID != 0 || store.lastLimit != 2 {
+		t.Fatalf("page 1 store args = (after=%d, limit=%d), want (0, 2)", store.lastAfterID, store.lastLimit)
+	}
+
+	// Page 2 (after=20, limit=2): returns only asset 35 (< limit) -> NextAfterAssetID must be 0.
+	resp2, err := cursorAdmin.ReprobeLibraryAfter(context.Background(), 7, "all", resp1.NextAfterAssetID, 2)
+	if err != nil {
+		t.Fatalf("page 2 ReprobeLibraryAfter: %v", err)
+	}
+	if resp2.MatchedAssets != 1 || resp2.JobsEnqueued != 1 || resp2.NextAfterAssetID != 0 {
+		t.Fatalf("page 2 resp = %+v, want MatchedAssets=1 JobsEnqueued=1 NextAfterAssetID=0", resp2)
+	}
+	if store.lastAfterID != 20 {
+		t.Fatalf("page 2 store afterAssetID = %d, want 20", store.lastAfterID)
+	}
+
+	// Negative cursor rejected before hitting store.
+	if _, err := cursorAdmin.ReprobeLibraryAfter(context.Background(), 7, "all", -1, 2); !errors.Is(err, adminapi.ErrInvalidMediaDiagnosticsRequest) {
+		t.Fatalf("negative afterAssetID err = %v, want ErrInvalidMediaDiagnosticsRequest", err)
 	}
 }

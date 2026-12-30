@@ -47,8 +47,16 @@ func TestPG17NativeStagePreviewsRespectAccessAndSignedSource(t *testing.T) {
 		return w
 	}
 	original := response.Sources[0].URL
-	if rr := request(original, "bytes=0-4"); rr.Code != http.StatusPartialContent || rr.Body.String() != "theme" || rr.Header().Get("Content-Type") != "video/mp4" || rr.Header().Get("Cache-Control") != "private, no-store" {
-		t.Fatalf("signed video status=%d body=%s", rr.Code, rr.Body.String())
+	rr := request(original, "bytes=0-4")
+	if rr.Code != http.StatusPartialContent || rr.Body.String() != "theme" || rr.Header().Get("Content-Type") != "video/mp4" || rr.Header().Get("Cache-Control") != "private, max-age=31536000, immutable" || rr.Header().Get("ETag") == "" {
+		t.Fatalf("signed video status=%d cache=%q etag=%q body=%s", rr.Code, rr.Header().Get("Cache-Control"), rr.Header().Get("ETag"), rr.Body.String())
+	}
+	req304 := httptest.NewRequest(http.MethodGet, original, nil)
+	req304.Header.Set("If-None-Match", rr.Header().Get("ETag"))
+	w304 := httptest.NewRecorder()
+	env.mux.ServeHTTP(w304, req304)
+	if w304.Code != http.StatusNotModified {
+		t.Fatalf("signed video 304 status=%d", w304.Code)
 	}
 	if rr := request(response.Sources[1].URL, ""); rr.Code != http.StatusOK || rr.Header().Get("Content-Type") != "audio/mpeg" || rr.Body.String() != "theme song fixture" {
 		t.Fatalf("signed audio status=%d body=%s", rr.Code, rr.Body.String())

@@ -68,11 +68,15 @@ func (s *Service) SignedStagePreviews(ctx context.Context, itemID int64, refs []
 		if !ok {
 			continue
 		}
-		info, err := s.derivedBlobs.Stat(ctx, ref.BlobKey)
-		if err != nil {
-			continue
+		size := ref.Size
+		if size <= 0 {
+			info, err := s.derivedBlobs.Stat(ctx, ref.BlobKey)
+			if err != nil {
+				continue
+			}
+			size = info.Size
 		}
-		if info.Size <= 0 || info.Size > source.maxBytes {
+		if size <= 0 || size > source.maxBytes {
 			continue
 		}
 		prefix := stagePreviewRoutePrefix(itemID, source)
@@ -80,7 +84,7 @@ func (s *Service) SignedStagePreviews(ctx context.Context, itemID int64, refs []
 		c.AssetID = itemID // Catalog item identity within the stage-preview URL scope.
 		c.AllowedPrefix = prefix
 		c.BlobKey = ref.BlobKey
-		c.FileSize = info.Size
+		c.FileSize = size
 		token, _, err := s.MintAssetTicket(c, ttl)
 		if err != nil {
 			return nil, err
@@ -123,6 +127,15 @@ func (s *Service) serveStagePreview(w http.ResponseWriter, r *http.Request, clai
 	if s.derivedBlobs == nil || !blob.IsValidKey(claims.BlobKey) {
 		return ErrAssetNotFound
 	}
+	etag := `"` + claims.BlobKey + `"`
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControlImmutable)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusNotModified)
+		return nil
+	}
+
 	w, release, err := s.admitDownload(w, r, claims)
 	if err != nil {
 		return err
@@ -139,6 +152,7 @@ func (s *Service) serveStagePreview(w http.ResponseWriter, r *http.Request, clai
 		return ErrAssetNotFound
 	}
 
+	modTime := readerModTime(rc)
 	var rs io.ReadSeeker
 	if seekable, ok := rc.(io.ReadSeeker); ok {
 		rs = seekable
@@ -153,9 +167,10 @@ func (s *Service) serveStagePreview(w http.ResponseWriter, r *http.Request, clai
 		rs = bytes.NewReader(raw)
 	}
 
-	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControlImmutable)
 	w.Header().Set("Content-Type", source.mime)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, source.filename, time.Time{}, rs)
+	http.ServeContent(w, r, source.filename, modTime, rs)
 	return nil
 }

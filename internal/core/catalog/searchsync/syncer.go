@@ -48,6 +48,14 @@ type watermarkEngine interface {
 	SetWatermark(ctx context.Context, lastIndexedAtMS int64, ready bool, commit bool) error
 }
 
+type deferredWatermarkEngine interface {
+	SetWatermarkDeferred(ctx context.Context, lastIndexedAtMS int64, ready bool, commit bool) error
+}
+
+type countingDeleteEngine interface {
+	DeleteExistingItems(ctx context.Context, itemIDs []int64, commit bool) (int, error)
+}
+
 type warmRestartEngine interface {
 	PersistedWatermark() (lastIndexedAtMS int64, ready bool)
 }
@@ -402,10 +410,7 @@ func (sy *Syncer) Start(ctx context.Context) {
 	sy.wg.Add(1)
 	go func() {
 		defer sy.wg.Done()
-		_ = sy.Sync(runCtx)
 
-		flushTicker := time.NewTicker(sy.flushInterval)
-		defer flushTicker.Stop()
 		sweepTicker := time.NewTicker(sy.sweepInterval)
 		defer sweepTicker.Stop()
 
@@ -413,36 +418,66 @@ func (sy *Syncer) Start(ctx context.Context) {
 		var (
 			wakeTimer      *time.Timer
 			wakeTimerC     <-chan time.Time
+			retryTimer     *time.Timer
+			retryTimerC    <-chan time.Time
 			lastSyncFailed bool
 		)
-		stopWakeTimer := func() {
-			if wakeTimer != nil {
-				if !wakeTimer.Stop() {
+		stopTimer := func(t **time.Timer, c *<-chan time.Time) {
+			if *t != nil {
+				if !(*t).Stop() {
 					select {
-					case <-wakeTimer.C:
+					case <-(*t).C:
 					default:
 					}
 				}
-				wakeTimer = nil
-				wakeTimerC = nil
+				*t = nil
+				*c = nil
 			}
 		}
-		defer stopWakeTimer()
+		defer func() {
+			stopTimer(&wakeTimer, &wakeTimerC)
+			stopTimer(&retryTimer, &retryTimerC)
+		}()
+
+		armRetry := func() {
+			if retryTimer == nil {
+				retryTimer = time.NewTimer(sy.flushInterval)
+				retryTimerC = retryTimer.C
+			}
+		}
 
 		runSync := func() {
-			stopWakeTimer()
+			stopTimer(&wakeTimer, &wakeTimerC)
+			stopTimer(&retryTimer, &retryTimerC)
 			if !sy.HasPendingWork() {
 				lastSyncFailed = false
 				return
 			}
-			lastSyncFailed = sy.Sync(runCtx) != nil
+			if sy.Sync(runCtx) != nil {
+				lastSyncFailed = true
+				armRetry()
+				return
+			}
+			lastSyncFailed = false
+			if sy.HasPendingWork() {
+				if sy.NeedsRebuildNow() {
+					sy.signalWake()
+				} else if wakeTimer == nil {
+					wakeTimer = time.NewTimer(debounce)
+					wakeTimerC = wakeTimer.C
+				}
+			}
 		}
+
+		runSync()
 
 		for {
 			select {
 			case <-runCtx.Done():
 				return
-			case <-flushTicker.C:
+			case <-retryTimerC:
+				retryTimer = nil
+				retryTimerC = nil
 				runSync()
 			case <-wakeTimerC:
 				wakeTimer = nil
@@ -461,7 +496,10 @@ func (sy *Syncer) Start(ctx context.Context) {
 					wakeTimerC = wakeTimer.C
 				}
 			case <-sweepTicker.C:
-				_ = sy.SweepUpdated(runCtx)
+				if sy.SweepUpdated(runCtx) != nil {
+					lastSyncFailed = true
+					armRetry()
+				}
 			}
 		}
 	}()
@@ -583,6 +621,20 @@ func insertBatchToEngine(ctx context.Context, eng Engine, docs []search.Document
 	return eng.UpsertBatch(ctx, docs, commit)
 }
 
+func deleteItemsFromEngine(ctx context.Context, eng Engine, itemIDs []int64, commit bool) (bool, error) {
+	if len(itemIDs) == 0 {
+		return false, nil
+	}
+	if ce, ok := eng.(countingDeleteEngine); ok {
+		deleted, err := ce.DeleteExistingItems(ctx, itemIDs, commit)
+		return deleted > 0, err
+	}
+	if err := eng.DeleteItems(ctx, itemIDs, commit); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func persistWatermarkToEngine(ctx context.Context, eng Engine, ts time.Time, ready bool, commit bool) error {
 	if wm, ok := eng.(watermarkEngine); ok {
 		var ms int64
@@ -598,6 +650,17 @@ func persistWatermarkToEngine(ctx context.Context, eng Engine, ts time.Time, rea
 	}
 	eng.SetReady(ready)
 	return nil
+}
+
+func persistWatermarkPageToEngine(ctx context.Context, eng Engine, ts time.Time, ready bool, commit bool) (deferred bool, err error) {
+	if dwm, ok := eng.(deferredWatermarkEngine); ok {
+		var ms int64
+		if !ts.IsZero() {
+			ms = ts.UTC().UnixMilli()
+		}
+		return true, dwm.SetWatermarkDeferred(ctx, ms, ready, commit)
+	}
+	return false, persistWatermarkToEngine(ctx, eng, ts, ready, commit)
 }
 
 // bootstrapLocked inspects the search engine's persisted watermark once on
@@ -707,24 +770,40 @@ func (sy *Syncer) Sync(ctx context.Context) error {
 		}
 		preDirty = true
 	}
+	var pendingDeltaStamps map[int64]deltaIndexedEntry
 	if len(delIDs) > 0 {
-		if err := eng.DeleteItems(ctx, delIDs, false); err != nil {
+		deleted, err := deleteItemsFromEngine(ctx, eng, delIDs, false)
+		if err != nil {
 			return failSync(err, true, nil, false)
 		}
-		preDirty = true
+		if deleted {
+			preDirty = true
+		}
+		delNow, nowErr := sy.serverNow(ctx)
+		if nowErr != nil || delNow.IsZero() {
+			delNow = time.Now().UTC()
+		}
+		pendingDeltaStamps = make(map[int64]deltaIndexedEntry, len(delIDs))
+		for _, id := range delIDs {
+			pendingDeltaStamps[id] = deltaIndexedEntry{updatedAt: delNow, deleted: true}
+		}
 	}
-	var pendingDeltaStamps map[int64]deltaIndexedEntry
 	if len(upsertIDs) > 0 {
-		var (
-			upsertDirty bool
-			err         error
-		)
-		upsertDirty, pendingDeltaStamps, err = sy.applySweepItemsWithTimestamps(ctx, eng, upsertIDs, nil)
+		upsertDirty, upsertStamps, err := sy.applySweepItemsWithTimestamps(ctx, eng, upsertIDs, nil)
 		if err != nil {
 			return failSync(err, hadHardDeletes, upsertIDs, needSweep)
 		}
 		if upsertDirty {
 			preDirty = true
+		}
+		if len(upsertStamps) > 0 {
+			if pendingDeltaStamps == nil {
+				pendingDeltaStamps = upsertStamps
+			} else {
+				for id, st := range upsertStamps {
+					pendingDeltaStamps[id] = st
+				}
+			}
 		}
 	}
 
@@ -752,14 +831,11 @@ func (sy *Syncer) Sync(ctx context.Context) error {
 		if err := persistWatermarkToEngine(ctx, eng, lastWatermark, true, true); err != nil {
 			return failSync(err, hadHardDeletes, upsertIDs, false)
 		}
-		if len(delLibs) > 0 {
-			clear(sy.deltaIndexed)
-		}
-		for _, id := range delIDs {
-			delete(sy.deltaIndexed, id)
-		}
-		sy.recordDeltaStampsLocked(pendingDeltaStamps)
 	}
+	if len(delLibs) > 0 {
+		clear(sy.deltaIndexed)
+	}
+	sy.recordDeltaStampsLocked(pendingDeltaStamps)
 	eng.SetReady(true)
 	sy.recordSynced(lastWatermark, preDirty)
 	return nil
@@ -850,12 +926,18 @@ func (sy *Syncer) applySweepItemsWithTimestamps(
 	}
 	dirty := false
 	if len(deleteIDs) > 0 {
-		if err := eng.DeleteItems(ctx, deleteIDs, false); err != nil {
+		deleted, err := deleteItemsFromEngine(ctx, eng, deleteIDs, false)
+		if err != nil {
 			return false, nil, err
 		}
-		dirty = true
+		if deleted {
+			dirty = true
+		}
 	}
-	var stamps map[int64]deltaIndexedEntry
+	var (
+		stamps map[int64]deltaIndexedEntry
+		delNow time.Time
+	)
 	for start := 0; start < len(upsertIDs); start += sy.batchSize {
 		end := min(start+sy.batchSize, len(upsertIDs))
 		docs, updatedAt, missing, err := tsStore.FetchSearchDocsWithTimestampsByItemIDs(ctx, upsertIDs[start:end])
@@ -877,10 +959,26 @@ func (sy *Syncer) applySweepItemsWithTimestamps(
 			}
 		}
 		if len(missing) > 0 {
-			if err := eng.DeleteItems(ctx, missing, false); err != nil {
+			deleted, err := deleteItemsFromEngine(ctx, eng, missing, false)
+			if err != nil {
 				return false, nil, err
 			}
-			dirty = true
+			if deleted {
+				dirty = true
+			}
+			if delNow.IsZero() {
+				var nowErr error
+				delNow, nowErr = sy.serverNow(ctx)
+				if nowErr != nil || delNow.IsZero() {
+					delNow = time.Now().UTC()
+				}
+			}
+			if stamps == nil {
+				stamps = make(map[int64]deltaIndexedEntry, len(missing))
+			}
+			for _, id := range missing {
+				stamps[id] = deltaIndexedEntry{updatedAt: delNow, deleted: true}
+			}
 		}
 	}
 	return dirty, stamps, nil
@@ -894,10 +992,13 @@ func (sy *Syncer) applySweepItems(
 ) (bool, error) {
 	dirty := false
 	if len(deleteIDs) > 0 {
-		if err := eng.DeleteItems(ctx, deleteIDs, false); err != nil {
+		deleted, err := deleteItemsFromEngine(ctx, eng, deleteIDs, false)
+		if err != nil {
 			return false, err
 		}
-		dirty = true
+		if deleted {
+			dirty = true
+		}
 	}
 	for start := 0; start < len(upsertIDs); start += sy.batchSize {
 		end := min(start+sy.batchSize, len(upsertIDs))
@@ -912,10 +1013,13 @@ func (sy *Syncer) applySweepItems(
 			dirty = true
 		}
 		if len(missing) > 0 {
-			if err := eng.DeleteItems(ctx, missing, false); err != nil {
+			deleted, err := deleteItemsFromEngine(ctx, eng, missing, false)
+			if err != nil {
 				return false, err
 			}
-			dirty = true
+			if deleted {
+				dirty = true
+			}
 		}
 	}
 	return dirty, nil
@@ -928,14 +1032,22 @@ func (sy *Syncer) sweepSinceLocked(
 	preDirty bool,
 	inFlightStamps map[int64]deltaIndexedEntry,
 ) (finalCommitted bool, finalWatermark time.Time, preDirtyCommitted bool, err error) {
+	flushDeferred := func(deferredDirty bool) {
+		if deferredDirty && ctx.Err() == nil {
+			_ = eng.Commit(ctx)
+		}
+	}
+
 	if tsSweep, ok := sy.store.(TimestampedSweepStore); ok {
 		cursor := SweepCursor{UpdatedAt: since.UTC(), ItemID: 0}
 		pageSize := sy.sweepPageSize
+		deferredDirty := false
 		for {
 			rows, nextCursor, serverNow, err := tsSweep.FetchSearchItemRowsUpdatedPage(
 				ctx, cursor.UpdatedAt, cursor.ItemID, pageSize,
 			)
 			if err != nil {
+				flushDeferred(deferredDirty)
 				return false, time.Time{}, preDirtyCommitted, err
 			}
 			if serverNow.IsZero() {
@@ -961,6 +1073,7 @@ func (sy *Syncer) sweepSinceLocked(
 			}
 			pageDirty, err := sy.applySweepItems(ctx, eng, upsertIDs, deleteIDs)
 			if err != nil {
+				flushDeferred(deferredDirty)
 				return false, time.Time{}, preDirtyCommitted, err
 			}
 			needCommit := preDirty || pageDirty
@@ -974,29 +1087,45 @@ func (sy *Syncer) sweepSinceLocked(
 				pageWatermark = nextCursor.UpdatedAt.UTC()
 			}
 
-			if err := persistWatermarkToEngine(ctx, eng, pageWatermark, true, needCommit); err != nil {
+			if hasMore {
+				usedDeferred, err := persistWatermarkPageToEngine(ctx, eng, pageWatermark, true, needCommit)
+				if err != nil {
+					flushDeferred(deferredDirty)
+					return false, time.Time{}, preDirtyCommitted, err
+				}
+				if needCommit && usedDeferred {
+					deferredDirty = true
+				}
+				if needCommit && preDirty {
+					preDirty = false
+					preDirtyCommitted = true
+				}
+				sy.advancePageProgress(pageWatermark, needCommit)
+				cursor = nextCursor
+				continue
+			}
+
+			finalCommit := needCommit || deferredDirty
+			if err := persistWatermarkToEngine(ctx, eng, pageWatermark, true, finalCommit); err != nil {
 				return false, time.Time{}, preDirtyCommitted, err
 			}
-			if needCommit && preDirty {
-				preDirty = false
+			if finalCommit && preDirty {
 				preDirtyCommitted = true
 			}
-			if !hasMore {
-				return needCommit, pageWatermark, preDirtyCommitted, nil
-			}
-			sy.advancePageProgress(pageWatermark, needCommit)
-			cursor = nextCursor
+			return finalCommit, pageWatermark, preDirtyCommitted, nil
 		}
 	}
 
 	if ps, ok := sy.store.(PagedSweepStore); ok {
 		cursor := SweepCursor{UpdatedAt: since.UTC(), ItemID: 0}
 		pageSize := sy.sweepPageSize
+		deferredDirty := false
 		for {
 			upsertIDs, deleteIDs, nextCursor, rowCount, serverNow, err := ps.FetchSearchItemIDsUpdatedPage(
 				ctx, cursor.UpdatedAt, cursor.ItemID, pageSize,
 			)
 			if err != nil {
+				flushDeferred(deferredDirty)
 				return false, time.Time{}, preDirtyCommitted, err
 			}
 			if serverNow.IsZero() {
@@ -1004,6 +1133,7 @@ func (sy *Syncer) sweepSinceLocked(
 			}
 			pageDirty, err := sy.applySweepItems(ctx, eng, upsertIDs, deleteIDs)
 			if err != nil {
+				flushDeferred(deferredDirty)
 				return false, time.Time{}, preDirtyCommitted, err
 			}
 			needCommit := preDirty || pageDirty
@@ -1017,18 +1147,32 @@ func (sy *Syncer) sweepSinceLocked(
 				pageWatermark = nextCursor.UpdatedAt.UTC()
 			}
 
-			if err := persistWatermarkToEngine(ctx, eng, pageWatermark, true, needCommit); err != nil {
+			if hasMore {
+				usedDeferred, err := persistWatermarkPageToEngine(ctx, eng, pageWatermark, true, needCommit)
+				if err != nil {
+					flushDeferred(deferredDirty)
+					return false, time.Time{}, preDirtyCommitted, err
+				}
+				if needCommit && usedDeferred {
+					deferredDirty = true
+				}
+				if needCommit && preDirty {
+					preDirty = false
+					preDirtyCommitted = true
+				}
+				sy.advancePageProgress(pageWatermark, needCommit)
+				cursor = nextCursor
+				continue
+			}
+
+			finalCommit := needCommit || deferredDirty
+			if err := persistWatermarkToEngine(ctx, eng, pageWatermark, true, finalCommit); err != nil {
 				return false, time.Time{}, preDirtyCommitted, err
 			}
-			if needCommit && preDirty {
-				preDirty = false
+			if finalCommit && preDirty {
 				preDirtyCommitted = true
 			}
-			if !hasMore {
-				return needCommit, pageWatermark, preDirtyCommitted, nil
-			}
-			sy.advancePageProgress(pageWatermark, needCommit)
-			cursor = nextCursor
+			return finalCommit, pageWatermark, preDirtyCommitted, nil
 		}
 	}
 

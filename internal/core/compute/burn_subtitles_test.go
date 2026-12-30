@@ -103,7 +103,10 @@ func TestBurnSubtitleCacheEvictsFontDirectoriesByBudgetAndLRU(t *testing.T) {
 		t.Fatalf("expected active subtitle file %s to remain: %v", subPath, err)
 	}
 
-	// Create a stale .tmp staging directory older than staleBurnSubTmpAge and confirm eviction removes it.
+	// Create a stale .tmp staging directory older than staleBurnSubTmpAge.
+	// An eviction occurring within staleBurnSubTmpAge of lastTmpSweep must NOT
+	// trigger an unnecessary ReadDir tmp sweep; once staleBurnSubTmpAge elapses,
+	// the next eviction sweeps it.
 	staleTmp := filepath.Join(cacheDir, "fonts-a99-r1-stale.tmp")
 	if err := os.MkdirAll(staleTmp, 0o700); err != nil {
 		t.Fatalf("mkdir staleTmp: %v", err)
@@ -123,8 +126,23 @@ func TestBurnSubtitleCacheEvictsFontDirectoriesByBudgetAndLRU(t *testing.T) {
 	if _, err := os.Stat(dir2); !os.IsNotExist(err) {
 		t.Fatalf("expected dir2 %s to be evicted, stat err=%v", dir2, err)
 	}
+	if _, err := os.Stat(staleTmp); err != nil {
+		t.Fatalf("expected stale tmp sweep to stay throttled within staleBurnSubTmpAge, stat err=%v", err)
+	}
+
+	// Advance past staleBurnSubTmpAge and confirm the next eviction cleans staleTmp.
+	font4Key := putBlob(bytes.Repeat([]byte{'D'}, 4000))
+	now = now.Add(staleBurnSubTmpAge)
+	dir4, err := cache.MaterializeFonts(ctx, 4, 1, []BurnAttachmentInput{{
+		Filename: "Font4.ttf",
+		MimeType: "font/ttf",
+		BlobKey:  font4Key,
+	}}, subPath)
+	if err != nil || dir4 == "" {
+		t.Fatalf("MaterializeFonts(asset 4): dir=%q err=%v", dir4, err)
+	}
 	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
-		t.Fatalf("expected stale tmp dir %s to be cleaned up, stat err=%v", staleTmp, err)
+		t.Fatalf("expected stale tmp dir %s to be cleaned up after staleBurnSubTmpAge, stat err=%v", staleTmp, err)
 	}
 }
 
@@ -541,5 +559,93 @@ func TestBurnSubtitleCachePinsExistingFontsDirDuringMissingFontStaging(t *testin
 	globalBurnSubMu.Unlock()
 	if remainingPins != 0 {
 		t.Fatalf("temporary staging pin leaked on %s: pins=%d, want 0", dir1, remainingPins)
+	}
+}
+
+func TestBurnSubtitleCacheWarmHitSkipsChtimesAndUpdatesMemoryLRU(t *testing.T) {
+	ctx := context.Background()
+	store := blob.NewMemoryStore()
+	putBlob := func(raw []byte) string {
+		t.Helper()
+		key, _, err := store.Put(ctx, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("blob.Put: %v", err)
+		}
+		return key
+	}
+
+	subKey := putBlob([]byte("[Script Info]\nTitle: WarmHit\n"))
+	font1Key := putBlob(bytes.Repeat([]byte{'1'}, 3000))
+	font2Key := putBlob(bytes.Repeat([]byte{'2'}, 3000))
+	font3Key := putBlob(bytes.Repeat([]byte{'3'}, 3000))
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	cache := NewBurnSubtitleCache(BurnSubtitleCacheConfig{
+		DerivedBlobs: store,
+		Dir:          t.TempDir(),
+		MaxBytes:     6500, // fits subtitle + 2 font directories
+		MaxFiles:     10,
+		Now:          func() time.Time { return now },
+	})
+
+	subPath, err := cache.MaterializeSubtitle(ctx, []BurnSubtitleInput{{Index: 1, Codec: "ass", BlobKey: subKey}}, 1)
+	if err != nil {
+		t.Fatalf("MaterializeSubtitle: %v", err)
+	}
+	now = now.Add(time.Minute)
+	dir1, err := cache.MaterializeFonts(ctx, 1, 1, []BurnAttachmentInput{{Filename: "F1.ttf", MimeType: "font/ttf", BlobKey: font1Key}}, subPath)
+	if err != nil {
+		t.Fatalf("MaterializeFonts(1): %v", err)
+	}
+	now = now.Add(time.Minute)
+	dir2, err := cache.MaterializeFonts(ctx, 2, 1, []BurnAttachmentInput{{Filename: "F2.ttf", MimeType: "font/ttf", BlobKey: font2Key}}, subPath)
+	if err != nil {
+		t.Fatalf("MaterializeFonts(2): %v", err)
+	}
+
+	subInfoBefore, err := os.Stat(subPath)
+	if err != nil {
+		t.Fatalf("stat subPath: %v", err)
+	}
+	dir1InfoBefore, err := os.Stat(dir1)
+	if err != nil {
+		t.Fatalf("stat dir1: %v", err)
+	}
+
+	// Warm hits after advancing the clock must NOT mutate on-disk mtimes, while
+	// still refreshing in-memory LRU timestamps so dir1 outlives untouched dir2.
+	now = now.Add(10 * time.Minute)
+	if _, err := cache.MaterializeSubtitle(ctx, []BurnSubtitleInput{{Index: 1, Codec: "ass", BlobKey: subKey}}, 1); err != nil {
+		t.Fatalf("warm MaterializeSubtitle: %v", err)
+	}
+	if _, err := cache.MaterializeFonts(ctx, 1, 1, []BurnAttachmentInput{{Filename: "F1.ttf", MimeType: "font/ttf", BlobKey: font1Key}}, subPath); err != nil {
+		t.Fatalf("warm MaterializeFonts(1): %v", err)
+	}
+
+	subInfoAfter, err := os.Stat(subPath)
+	if err != nil {
+		t.Fatalf("stat subPath after warm hit: %v", err)
+	}
+	if !subInfoAfter.ModTime().Equal(subInfoBefore.ModTime()) {
+		t.Fatalf("warm subtitle hit mutated on-disk ModTime: %v -> %v", subInfoBefore.ModTime(), subInfoAfter.ModTime())
+	}
+	dir1InfoAfter, err := os.Stat(dir1)
+	if err != nil {
+		t.Fatalf("stat dir1 after warm hit: %v", err)
+	}
+	if !dir1InfoAfter.ModTime().Equal(dir1InfoBefore.ModTime()) {
+		t.Fatalf("warm font hit mutated on-disk ModTime: %v -> %v", dir1InfoBefore.ModTime(), dir1InfoAfter.ModTime())
+	}
+
+	// Inserting dir3 exceeds MaxBytes -> untouched dir2 must be evicted, warm dir1 preserved.
+	now = now.Add(time.Minute)
+	if _, err := cache.MaterializeFonts(ctx, 3, 1, []BurnAttachmentInput{{Filename: "F3.ttf", MimeType: "font/ttf", BlobKey: font3Key}}, subPath); err != nil {
+		t.Fatalf("MaterializeFonts(3): %v", err)
+	}
+	if _, err := os.Stat(dir1); err != nil {
+		t.Fatalf("expected warm dir1 to survive LRU eviction: %v", err)
+	}
+	if _, err := os.Stat(dir2); !os.IsNotExist(err) {
+		t.Fatalf("expected untouched dir2 to be evicted, stat err=%v", err)
 	}
 }

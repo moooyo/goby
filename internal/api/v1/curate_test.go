@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,9 @@ import (
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/media"
+	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 type stubMediaCurator struct {
@@ -303,4 +307,209 @@ func TestAdminOnlySSETelemetrySignals(t *testing.T) {
 		t.Fatalf("NotifyJobsChangedWithReason(failed) Reason = %q, want failed", ev2.Reason)
 	}
 	userR.expectNone(t, 150*time.Millisecond)
+}
+
+type noopCuratorStore struct{}
+
+func (noopCuratorStore) UpsertManualMarker(_ context.Context, assetID int64, marker catalog.MediaMarker) (catalog.MediaMarker, error) {
+	marker.AssetID = assetID
+	marker.Source = "manual"
+	return marker, nil
+}
+
+func (noopCuratorStore) DeleteMarker(context.Context, int64, string) error { return nil }
+
+func (noopCuratorStore) AddExternalSubtitleStream(_ context.Context, assetID int64, stream catalog.MediaStream) (catalog.MediaStream, error) {
+	stream.AssetID = assetID
+	stream.IsExternal = true
+	return stream, nil
+}
+
+type spyCuratorAssetResolver struct {
+	mu       sync.Mutex
+	assets   []int64
+	libs     []int64
+	allCount int
+}
+
+func (s *spyCuratorAssetResolver) ResolveAsset(context.Context, int64) (media.AssetMeta, storage.Backend, error) {
+	return media.AssetMeta{}, nil, media.ErrAssetNotFound
+}
+
+func (s *spyCuratorAssetResolver) InvalidateAsset(assetID int64) {
+	s.mu.Lock()
+	s.assets = append(s.assets, assetID)
+	s.mu.Unlock()
+}
+
+func (s *spyCuratorAssetResolver) InvalidateLibrary(libraryID int64) {
+	s.mu.Lock()
+	s.libs = append(s.libs, libraryID)
+	s.mu.Unlock()
+}
+
+func (s *spyCuratorAssetResolver) InvalidateAll() {
+	s.mu.Lock()
+	s.allCount++
+	s.mu.Unlock()
+}
+
+type curatorCacheRepo struct {
+	catalog.UnimplementedRepository
+	mu           sync.Mutex
+	details      map[int64]*catalog.ItemDetail
+	detailCalls  map[int64]int
+	homeCalls    int
+	genreQueries map[int64]int
+}
+
+func (r *curatorCacheRepo) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
+	return []catalog.LibraryView{
+		{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie},
+		{ID: 2, Name: "TV", Kind: catalog.LibraryKindTV},
+	}, nil
+}
+
+func (r *curatorCacheRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.detailCalls == nil {
+		r.detailCalls = make(map[int64]int)
+	}
+	r.detailCalls[itemID]++
+	if d, ok := r.details[itemID]; ok {
+		cp := *d
+		return &cp, nil
+	}
+	return nil, catalog.ErrNotFound
+}
+
+func (r *curatorCacheRepo) QueryHome(context.Context, catalog.UserAccess, []int64, int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
+	r.mu.Lock()
+	r.homeCalls++
+	r.mu.Unlock()
+	return nil, nil, nil, nil
+}
+
+func (r *curatorCacheRepo) QueryLibraryGenres(_ context.Context, libraryID int64) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.genreQueries == nil {
+		r.genreQueries = make(map[int64]int)
+	}
+	r.genreQueries[libraryID]++
+	return []string{"drama"}, nil
+}
+
+func (r *curatorCacheRepo) QueryCatalogSuggestionsWithGenres(_ context.Context, _ catalog.UserAccess, _ string, genres []string, _ bool) ([]catalog.CatalogSuggestion, error) {
+	out := make([]catalog.CatalogSuggestion, 0, len(genres))
+	for _, g := range genres {
+		out = append(out, catalog.CatalogSuggestion{Kind: "genre", Name: g})
+	}
+	return out, nil
+}
+
+func TestMediaCuratorSubtitleAndMarkersAvoidGlobalAndLibraryAssetWipes(t *testing.T) {
+	ctx := context.Background()
+	repo := &curatorCacheRepo{
+		details: map[int64]*catalog.ItemDetail{
+			101: {ItemSummary: catalog.ItemSummary{ID: 101, LibraryID: 1, Kind: catalog.KindMovie, Title: "Warm Film"}},
+			102: {ItemSummary: catalog.ItemSummary{ID: 102, LibraryID: 1, Kind: catalog.KindMovie, Title: "Cold Film"}},
+			201: {ItemSummary: catalog.ItemSummary{ID: 201, LibraryID: 2, Kind: catalog.KindMovie, Title: "Lib2 Film"}},
+		},
+	}
+	catSvc := catalog.NewService(repo)
+	assetSpy := &spyCuratorAssetResolver{}
+	searchDeltaCount := 0
+	projector := media.NewCatalogProjector(media.CatalogSyncConfig{
+		NodeID:        "curator-test",
+		Catalog:       catSvc,
+		AssetResolver: assetSpy,
+		OnSearchDelta: func(catalog.CatalogDelta) {
+			searchDeltaCount++
+		},
+	})
+	blobStore, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+	curator := apiv1.NewMediaCurator(noopCuratorStore{}, blobStore, catSvc, projector)
+
+	allAccess := catalog.UserAccess{UserID: 1, AllLibraries: true}
+	lib2Access := catalog.UserAccess{UserID: 2, AllowedLibraries: map[int64]struct{}{2: {}}}
+
+	// Warm item 101 (leave 102 cold/uncached!), item 201, HomeCache, and genres.
+	if _, err := catSvc.GetDetailStatic(ctx, allAccess, 101); err != nil {
+		t.Fatalf("warm 101: %v", err)
+	}
+	if _, err := catSvc.GetDetailStatic(ctx, allAccess, 201); err != nil {
+		t.Fatalf("warm 201: %v", err)
+	}
+	for _, acc := range []catalog.UserAccess{allAccess, lib2Access} {
+		if _, err := catSvc.Home(ctx, acc, 10); err != nil {
+			t.Fatalf("warm Home: %v", err)
+		}
+	}
+	if _, err := catSvc.SearchCatalogSuggestions(ctx, allAccess, "dra"); err != nil {
+		t.Fatalf("warm SearchCatalogSuggestions: %v", err)
+	}
+
+	// 1. Upload external subtitle on COLD item 102 / asset 501:
+	//    must evict ONLY asset 501 (not library 1), skip search sync, and preserve Home & genre caches.
+	if _, err := curator.AddExternalSubtitle(ctx, 102, 1, 501, apiv1.ExternalSubtitleUpload{
+		Codec:    "vtt",
+		Language: "eng",
+		Title:    "English",
+		Data:     []byte("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n"),
+	}); err != nil {
+		t.Fatalf("AddExternalSubtitle: %v", err)
+	}
+	if !slices.Equal(assetSpy.assets, []int64{501}) {
+		t.Fatalf("AddExternalSubtitle invalidated assets = %v, want [501]", assetSpy.assets)
+	}
+	if len(assetSpy.libs) != 0 || assetSpy.allCount != 0 {
+		t.Fatalf("AddExternalSubtitle wiped library/all asset cache: libs=%v all=%d", assetSpy.libs, assetSpy.allCount)
+	}
+
+	// 2. Upsert and delete manual marker on warm item 101:
+	//    must evict item 101 from DetailCache, zero asset cache invalidations, zero search deltas.
+	if _, err := curator.UpsertManualMarker(ctx, 101, 1, 501, catalog.MediaMarker{
+		Kind: "intro", StartMS: 1000, EndMS: 5000,
+	}); err != nil {
+		t.Fatalf("UpsertManualMarker: %v", err)
+	}
+	if err := curator.DeleteMarker(ctx, 101, 1, 501, "intro"); err != nil {
+		t.Fatalf("DeleteMarker: %v", err)
+	}
+	if !slices.Equal(assetSpy.assets, []int64{501}) || len(assetSpy.libs) != 0 || assetSpy.allCount != 0 {
+		t.Fatalf("marker updates touched asset cache: assets=%v libs=%v all=%d", assetSpy.assets, assetSpy.libs, assetSpy.allCount)
+	}
+	if searchDeltaCount != 0 {
+		t.Fatalf("curator asset-only mutations triggered %d search deltas, want 0", searchDeltaCount)
+	}
+
+	// Verify item 101 reloaded, item 201 stayed cached, Home & genres untouched.
+	if _, err := catSvc.GetDetailStatic(ctx, allAccess, 101); err != nil {
+		t.Fatalf("reload 101: %v", err)
+	}
+	if _, err := catSvc.GetDetailStatic(ctx, allAccess, 201); err != nil {
+		t.Fatalf("cached 201: %v", err)
+	}
+	for _, acc := range []catalog.UserAccess{allAccess, lib2Access} {
+		if _, err := catSvc.Home(ctx, acc, 10); err != nil {
+			t.Fatalf("post-curation Home: %v", err)
+		}
+	}
+	if _, err := catSvc.SearchCatalogSuggestions(ctx, allAccess, "dra"); err != nil {
+		t.Fatalf("post-curation SearchCatalogSuggestions: %v", err)
+	}
+	if repo.detailCalls[101] != 2 || repo.detailCalls[201] != 1 {
+		t.Fatalf("detailCalls = %v, want 101:2 201:1", repo.detailCalls)
+	}
+	if repo.homeCalls != 2 {
+		t.Fatalf("curator mutations wiped HomeCache: homeCalls=%d, want 2", repo.homeCalls)
+	}
+	if repo.genreQueries[1] != 1 || repo.genreQueries[2] != 1 {
+		t.Fatalf("curator mutations wiped libGenres: genreQueries=%v, want {1:1 2:1}", repo.genreQueries)
+	}
 }

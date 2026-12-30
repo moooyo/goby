@@ -145,17 +145,27 @@ func ApplyCatalogProjection(ctx context.Context, cfg CatalogSyncConfig, batch ca
 			}
 		}
 
+		if lib.AssetOnly {
+			if len(lib.InvalidatedItems) > 0 {
+				cfg.Catalog.RefreshAssetItems(lib.LibraryID, lib.InvalidatedItems)
+			}
+			if len(lib.UpsertedItemIDs) > 0 {
+				cfg.Catalog.RefreshAssetItems(lib.LibraryID, lib.UpsertedItemIDs)
+			}
+			if len(lib.DeletedItemIDs) > 0 {
+				cfg.Catalog.RefreshAssetItems(lib.LibraryID, lib.DeletedItemIDs)
+			}
+			continue
+		}
+
 		// Item changes are scoped to their library. A missing scope still
 		// advances the global generation. Do not first invalidate every home
 		// once per item, then repeat the same detail evictions in RefreshItems.
 		hasTargets := len(lib.UpsertedItemIDs)+len(lib.DeletedItemIDs)+len(lib.InvalidatedItems) > 0
-		if hasTargets && (lib.LibraryID > 0 || lib.AssetOnly) && !lib.Reindexed && !lib.LibraryOnly {
+		if hasTargets && lib.LibraryID > 0 && !lib.Reindexed && !lib.LibraryOnly {
 			if err := cfg.Catalog.RefreshItems(ctx, lib.LibraryID, lib.UpsertedItemIDs, lib.DeletedItemIDs, lib.InvalidatedItems); err != nil {
 				logger.Warn("catalog incremental refresh failed", "node_id", cfg.NodeID, "library_id", lib.LibraryID, "err", err)
 			}
-			continue
-		}
-		if lib.AssetOnly {
 			continue
 		}
 		if lib.LibraryID > 0 {
@@ -200,7 +210,7 @@ func isMetadataOnlyItemDelta(reason string, lib catalog.LibraryProjectionDelta) 
 	}
 	switch reason {
 	case "scrape", "metadata_scrape", "metadata_edit", "reidentify", "import",
-		"sidecar", "manual_update", "unlock", "artwork_upload", "artwork_delete", "edition":
+		"sidecar", "manual_update", "unlock", "artwork_upload", "artwork_delete", "edition", "stage_previews":
 		return true
 	default:
 		return false

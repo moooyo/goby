@@ -1885,6 +1885,14 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "after_asset_id",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         ],
         "requestBody": {
@@ -3865,6 +3873,10 @@
           },
           "limit": {
             "type": "integer"
+          },
+          "after_asset_id": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -3898,6 +3910,10 @@
           },
           "kind": {
             "type": "string"
+          },
+          "next_after_asset_id": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },

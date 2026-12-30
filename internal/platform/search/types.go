@@ -20,6 +20,7 @@ var ErrUnavailable = errors.New("search: engine unavailable")
 
 // Config configures the in-process pure-Go memory-resident search engine.
 type Config struct {
+	SnapshotPath      string
 	WriterHeapMB      int
 	WriterIdleTimeout time.Duration
 	ReadThreads       int

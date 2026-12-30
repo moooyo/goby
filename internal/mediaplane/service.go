@@ -512,6 +512,9 @@ func (s *Service) Close() error {
 	if bc != nil {
 		bcErr = bc.Close()
 	}
+	if s.artworkDisk != nil {
+		s.artworkDisk.close()
+	}
 	if s.ownedImageL2 != nil {
 		imgErr = s.ownedImageL2.Close()
 	}

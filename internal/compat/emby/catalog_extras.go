@@ -1,7 +1,6 @@
 package emby
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -64,18 +63,10 @@ func (a *Adapter) handleItemAncestors(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cur, err := a.catalog.GetItemSummary(r.Context(), access, itemID)
+	cur, err := a.catalog.GetItemStaticSummary(r.Context(), access, itemID)
 	if err != nil {
-		if !errors.Is(err, catalog.ErrNotFound) {
-			writeCatalogError(w, err)
-			return
-		}
-		detail, detErr := a.catalog.GetDetail(r.Context(), access, itemID)
-		if detErr != nil {
-			writeCatalogError(w, detErr)
-			return
-		}
-		cur = detail.ItemSummary
+		writeCatalogError(w, err)
+		return
 	}
 
 	ancestors := make([]baseItemDto, 0, 4)
@@ -95,13 +86,13 @@ func (a *Adapter) handleItemAncestors(w http.ResponseWriter, r *http.Request) {
 		}
 		visited[nextID] = struct{}{}
 
-		parent, pErr := a.catalog.GetItemSummary(r.Context(), access, nextID)
+		parent, pErr := a.catalog.GetItemStaticSummary(r.Context(), access, nextID)
 		if pErr != nil {
 			// Fall back to SeriesID if intermediate season node was omitted.
 			if cur.SeriesID > 0 && cur.SeriesID != nextID {
 				if _, seen := visited[cur.SeriesID]; !seen {
 					visited[cur.SeriesID] = struct{}{}
-					if series, sErr := a.catalog.GetItemSummary(r.Context(), access, cur.SeriesID); sErr == nil {
+					if series, sErr := a.catalog.GetItemStaticSummary(r.Context(), access, cur.SeriesID); sErr == nil {
 						parent, pErr = series, nil
 					}
 				}
@@ -164,7 +155,7 @@ func (a *Adapter) handleMediaSegments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
+	detail, err := a.catalog.GetDetailStatic(r.Context(), access, itemID)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
@@ -217,7 +208,7 @@ func (a *Adapter) handleEpisodeIntroTimestamps(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
+	detail, err := a.catalog.GetDetailStatic(r.Context(), access, itemID)
 	if err != nil {
 		writeCatalogError(w, err)
 		return

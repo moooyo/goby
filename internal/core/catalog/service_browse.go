@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/textfold"
+	"github.com/moooyo/goby/internal/platform/search"
 )
 
 // CountItemsByKind returns active item counts grouped by ItemKind across all
@@ -389,6 +390,55 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 		}
 		s.overlayWriteThroughList(access.UserID, items)
 		return items, nil
+	}
+	return nil, ErrSearchUnavailable
+}
+
+// SearchIDs returns ranked matching item IDs directly from the in-process
+// search engine without hydrating full ItemSummary rows from PostgreSQL.
+// Callers that apply secondary SQL filters (such as Emby filtered search) use
+// SearchIDs + QueryLongTail to hydrate only the final page once.
+func (s *Service) SearchIDs(ctx context.Context, access UserAccess, query string, kinds []ItemKind, limit int) ([]int64, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	if textfold.NormalizeSearchText(query) == "" {
+		return nil, nil
+	}
+	if s.searchEngine != nil {
+		if !s.searchEngine.Ready() {
+			return nil, ErrSearchUnavailable
+		}
+	} else if _, ok := s.repo.(SearchFallbackRepository); !ok {
+		return nil, ErrSearchUnavailable
+	}
+
+	var buf [16]int64
+	libIDs, err := s.collectAllowedLibIDsPG(ctx, access, buf[:0])
+	if err != nil {
+		return nil, err
+	}
+	if len(libIDs) == 0 {
+		return nil, nil
+	}
+	if s.searchEngine != nil {
+		return s.searchEngine.Search(ctx, search.SearchQuery{
+			Q:      query,
+			Access: buildSearchAccessFilter(access, libIDs),
+			Kinds:  itemKindsToStrings(kinds),
+			Limit:  limit,
+		})
+	}
+	if fbRepo, ok := s.repo.(SearchFallbackRepository); ok {
+		items, err := fbRepo.QuerySearchFallback(ctx, access, libIDs, query, kinds, limit)
+		if err != nil {
+			return nil, err
+		}
+		ids := make([]int64, 0, len(items))
+		for i := range items {
+			ids = append(ids, items[i].ID)
+		}
+		return ids, nil
 	}
 	return nil, ErrSearchUnavailable
 }

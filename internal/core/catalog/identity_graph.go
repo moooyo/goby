@@ -80,27 +80,26 @@ func (s *Service) MergeItems(ctx context.Context, targetItemID int64, sourceItem
 		return MergeResult{}, err
 	}
 
-	s.InvalidateDetail(res.TargetItemID)
-	for _, sid := range res.MergedSourceIDs {
-		s.InvalidateDetail(sid)
-	}
 	for _, uid := range affectedUsers {
-		s.InvalidateUser(uid)
+		if uid > 0 {
+			s.InvalidateUser(uid)
+		}
 	}
-	if res.LibraryID > 0 {
-		_ = s.RefreshLibrary(ctx, res.LibraryID)
+	if s.notifier != nil {
+		s.notifyCatalogChanged(ctx, CatalogDelta{
+			LibraryID:       res.LibraryID,
+			ItemIDs:         []int64{res.TargetItemID},
+			DeletedItemIDs:  res.MergedSourceIDs,
+			AffectedUserIDs: affectedUsers,
+		})
+	} else {
+		_ = s.RefreshItems(ctx, res.LibraryID, []int64{res.TargetItemID}, res.MergedSourceIDs)
 	}
-	s.notifyCatalogChanged(ctx, CatalogDelta{
-		LibraryID:       res.LibraryID,
-		ItemIDs:         []int64{res.TargetItemID},
-		DeletedItemIDs:  res.MergedSourceIDs,
-		AffectedUserIDs: affectedUsers,
-	})
 	return res, nil
 }
 
 // SplitVersion executes a transactional lossless version split, evicts affected
-// caches, refreshes the library view, and notifies local catalog listeners.
+// caches, and notifies local catalog listeners.
 func (s *Service) SplitVersion(ctx context.Context, sourceItemID int64, versionID int64, newTitle string) (SplitResult, error) {
 	igRepo, ok := s.repo.(IdentityGraphRepository)
 	if !ok {
@@ -111,21 +110,20 @@ func (s *Service) SplitVersion(ctx context.Context, sourceItemID int64, versionI
 		return SplitResult{}, err
 	}
 
-	s.InvalidateDetail(res.SourceItemID)
-	s.InvalidateDetail(res.NewItemID)
 	for _, uid := range res.AffectedUserIDs {
 		if uid > 0 {
 			s.InvalidateUser(uid)
 		}
 	}
-	if res.LibraryID > 0 {
-		_ = s.RefreshLibrary(ctx, res.LibraryID)
+	if s.notifier != nil {
+		s.notifyCatalogChanged(ctx, CatalogDelta{
+			LibraryID:       res.LibraryID,
+			ItemIDs:         []int64{res.SourceItemID, res.NewItemID},
+			AffectedUserIDs: res.AffectedUserIDs,
+		})
+	} else {
+		_ = s.RefreshItems(ctx, res.LibraryID, []int64{res.SourceItemID, res.NewItemID})
 	}
-	s.notifyCatalogChanged(ctx, CatalogDelta{
-		LibraryID:       res.LibraryID,
-		ItemIDs:         []int64{res.SourceItemID, res.NewItemID},
-		AffectedUserIDs: res.AffectedUserIDs,
-	})
 	return res, nil
 }
 

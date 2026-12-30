@@ -16,6 +16,7 @@ const defaultSearchStartTimeout = 15 * time.Second
 // search engine and its incremental SearchSyncer.
 type SearchRuntimeConfig struct {
 	NodeID              string
+	SnapshotPath        string
 	DisableSearchClient bool // test-only: skip attaching in-process search engine
 	SearchStore         SearchStore
 	CatalogRepo         Repository
@@ -75,6 +76,7 @@ func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 	var engine SearchEngine
 	if !cfg.DisableSearchClient {
 		client := search.NewClient(search.Config{
+			SnapshotPath: cfg.SnapshotPath,
 			OnRestart: func() {
 				rt.Restarts.Add(1)
 			},

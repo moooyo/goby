@@ -443,12 +443,17 @@ func (b *nodeBuilder) buildStorageAndCatalog() error {
 	b.catalog = catalog.NewService(b.deps.CatalogRepo)
 	b.lc.Add("catalog", b.catalog.RefreshAll, nil)
 
+	var searchSnapshotPath string
+	if dir := strings.TrimSpace(b.cfg.BlobDir); dir != "" {
+		searchSnapshotPath = filepath.Join(dir, "search-index.snap")
+	}
 	b.searchRuntime = catalog.NewSearchRuntime(catalog.SearchRuntimeConfig{
-		NodeID:      b.cfg.NodeID,
-		SearchStore: b.deps.SearchCatalogRepo,
-		CatalogRepo: b.deps.CatalogRepo,
-		Catalog:     b.catalog,
-		Logger:      b.logger,
+		NodeID:       b.cfg.NodeID,
+		SnapshotPath: searchSnapshotPath,
+		SearchStore:  b.deps.SearchCatalogRepo,
+		CatalogRepo:  b.deps.CatalogRepo,
+		Catalog:      b.catalog,
+		Logger:       b.logger,
 	})
 	b.lc.Add("search",
 		func(ctx context.Context) error { b.searchRuntime.Start(ctx); return nil },
@@ -689,24 +694,25 @@ func makeFontNameScanner(pool *gpupool.Pool, lane string) func(context.Context, 
 }
 
 func (b *nodeBuilder) buildSharedFonts() (*mediaplane.SharedFontLibrary, error) {
-	bgCPUPool := b.bgCPUPool()
-	if bgCPUPool == nil {
-		sf, err := mediaplane.OpenSharedFontLibrary(b.cfg.FontDir)
-		if err != nil {
-			return nil, fmt.Errorf("goby: open shared font library: %w", err)
-		}
-		if sf != nil {
-			b.lc.AddCloser("shared_fonts", func(context.Context) error { return sf.Close() })
-			b.logger.Info("goby shared font library loaded", "dir", b.cfg.FontDir, "fonts", sf.Count())
-		}
-		return sf, nil
-	}
 	sf, err := mediaplane.OpenSharedFontLibraryDeferred(b.cfg.FontDir)
 	if err != nil {
 		return nil, fmt.Errorf("goby: open shared font library: %w", err)
 	}
 	if sf == nil {
 		return nil, nil
+	}
+	if dir := strings.TrimSpace(b.cfg.BlobDir); dir != "" {
+		sf.SetIndexCachePath(filepath.Join(dir, "shared-fonts-index.json"))
+	}
+	bgCPUPool := b.bgCPUPool()
+	if bgCPUPool == nil {
+		if serr := sf.Scan(context.Background(), nil); serr != nil {
+			_ = sf.Close()
+			return nil, fmt.Errorf("goby: open shared font library: %w", serr)
+		}
+		b.lc.AddCloser("shared_fonts", func(context.Context) error { return sf.Close() })
+		b.logger.Info("goby shared font library loaded", "dir", b.cfg.FontDir, "fonts", sf.Count())
+		return sf, nil
 	}
 	bgFontScanner := makeFontNameScanner(bgCPUPool, helperwire.LaneBackground)
 	b.lc.Add("shared_fonts",
@@ -763,8 +769,10 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 			b.projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
 				LibraryID:     ev.LibraryID,
 				ItemIDs:       ev.ItemIDs,
+				AssetIDs:      ev.AssetIDs,
 				Upserted:      ev.Upserted,
 				MarkedMissing: ev.MarkedMissing,
+				Reason:        "library_scan",
 			})
 		},
 		OnJobsEnqueued: b.jobsRunner.Wake,
@@ -823,6 +831,26 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 		StagePreviews:         stagePreviewStore,
 		Analyzer:              pipelines.Analyzer,
 		Subtitles:             pipelines.Subtitles,
+	}
+	if b.deps.Pools != nil && b.deps.Pools.Background != nil {
+		bgPool := b.deps.Pools.Background
+		gcTargets := []blob.GCTarget{
+			{Name: "derived", Store: b.derivedBlobs},
+			{Name: "imported_artwork", Store: b.importedArtwork},
+			{Name: "custom", Store: b.customBlobs},
+		}
+		handlerDeps.BlobGC = func(gcCtx context.Context) (blob.GCStats, error) {
+			return blob.RunGC(gcCtx, blob.GCConfig{
+				LiveKeys: func(lkCtx context.Context) (map[string]struct{}, error) {
+					return blob.CollectPGLiveBlobKeys(lkCtx, bgPool)
+				},
+				Targets:    gcTargets,
+				MinAge:     blob.DefaultGCMinAge,
+				Now:        b.nowFn,
+				PauseCheck: b.pressure.active,
+				Logger:     b.logger,
+			})
+		}
 	}
 	if hasSweepRepo {
 		b.sweeper = ingest.NewAssetLocalIngestSweeper(sweepRepo, ingest.LocalIngestSweeperConfig{
@@ -1026,6 +1054,50 @@ func (b *nodeBuilder) registerWorkerLifecycle() {
 	}
 	if b.metaSweeper != nil {
 		b.addWorkerHook("metadata_scrape_sweeper", b.metaSweeper.Start, b.metaSweeper.Stop)
+	}
+	if b.deps.Pools != nil && b.deps.Pools.Background != nil && b.deps.JobQueue != nil {
+		var (
+			gcStopCh chan struct{}
+			gcWG     sync.WaitGroup
+		)
+		b.addWorkerHook("blob_gc_scheduler",
+			func(runCtx context.Context) {
+				gcStopCh = make(chan struct{})
+				gcWG.Add(1)
+				go func() {
+					defer gcWG.Done()
+					const (
+						initialDelay = time.Hour
+						gcInterval   = 24 * time.Hour
+					)
+					timer := time.NewTimer(initialDelay)
+					defer timer.Stop()
+					for {
+						select {
+						case <-runCtx.Done():
+							return
+						case <-gcStopCh:
+							return
+						case <-timer.C:
+							if _, _, err := b.deps.JobQueue.Enqueue(runCtx, jobs.EnqueueRequest{
+								Kind:        jobs.KindBlobGC,
+								ResourceKey: "blob_gc:global",
+								Priority:    -10,
+							}); err == nil && b.jobsRunner != nil {
+								b.jobsRunner.Wake()
+							}
+							timer.Reset(gcInterval)
+						}
+					}
+				}()
+			},
+			func() {
+				if gcStopCh != nil {
+					close(gcStopCh)
+					gcWG.Wait()
+				}
+			},
+		)
 	}
 	b.addWorkerHook("jobs", b.jobsRunner.Start, b.jobsRunner.Stop)
 	var psStarted atomic.Bool

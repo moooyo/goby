@@ -708,3 +708,124 @@ func TestPlanSubtitleFontURLsParallelColdScanBoundedConcurrencyAndOrder(t *testi
 		t.Fatalf("cold font name scan peak concurrency = %d, want in [2, 4]", peak)
 	}
 }
+
+func TestServeSubtitleFontCachesLiveMKVASSAnalysis(t *testing.T) {
+	ctx := context.Background()
+	mkvBytes := makeStubMediaBytes("LIVE-ASS-CACHE-", 2048)
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"anime/ep05.mkv": mkvBytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer mem.Close()
+
+	store := blob.NewMemoryStore()
+	var fontKeys []string
+	var attachments []AttachmentMeta
+	for i := range 4 {
+		raw := makeTestSFNT([]fontTestNameRec{
+			{platformID: 3, encodingID: 1, langID: 0x0409, nameID: 1, text: "LiveFont" + string(rune('A'+i))},
+		}, 4096)
+		k, _, perr := store.Put(ctx, bytes.NewReader(raw))
+		if perr != nil {
+			t.Fatalf("put font %d: %v", i, perr)
+		}
+		fontKeys = append(fontKeys, k)
+		attachments = append(attachments, AttachmentMeta{
+			Filename: "LiveFont" + string(rune('A'+i)) + ".ttf",
+			MimeType: "font/ttf",
+			BlobKey:  k,
+		})
+	}
+
+	assBody := "[Script Info]\nScriptType: v4.00+\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,缓存实时字幕\n"
+	fixture := &stubRemuxFixture{
+		Index: &RemuxIndex{
+			Container:        "mkv",
+			DurationMS:       8000,
+			GridMS:           4000,
+			VideoStreamIndex: 0,
+			VideoTrack:       &RemuxVideoTrack{StreamIndex: 0, Codec: "h264", Width: 1280, Height: 720},
+			SubtitleTracks:   []RemuxSubtitleTrack{{StreamIndex: 2, Codec: "ass", IsText: true, Language: "chi"}},
+			Segments:         []RemuxSegmentEntry{{Index: 0, StartMS: 0, EndMS: 4000}},
+		},
+		TextSubs: map[int]map[string][]byte{
+			2: {"ass": []byte(assBody)},
+		},
+	}
+	counting := &countingSubExtractRemuxEngine{RemuxEngine: newFixedStubRemuxEngine(fixture)}
+	asset := AssetMeta{
+		AssetID:       708,
+		LibraryID:     1,
+		RelPath:       "anime/ep05.mkv",
+		Container:     "mkv",
+		FileSize:      int64(len(mkvBytes)),
+		DurationMS:    8000,
+		MediaRevision: 1,
+		Subtitles:     []SubtitleMeta{{Index: 2, Codec: "ass", Language: "chi"}}, // BlobKey intentionally empty (live MKV ASS)
+		Attachments:   attachments,
+	}
+	signer := newTestSigner(t)
+	svc, err := NewService(Config{
+		Signer:       signer,
+		DerivedBlobs: store,
+		RemuxEngine:  counting,
+		Assets:       &mapAssetResolver{backend: mem, assets: map[int64]AssetMeta{708: asset}},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	fakeWOFF2 := append([]byte("wOF2"), bytes.Repeat([]byte{0x33}, 64)...)
+	svc.SetExternalFontSubsetter(func(_ context.Context, _ []byte, _ uint32, cps []uint32, _ string) ([]byte, string, error) {
+		if !slices.Contains(cps, uint32('缓')) {
+			t.Errorf("expected CJK codepoint from live MKV ASS")
+		}
+		return fakeWOFF2, "font/woff2", nil
+	})
+
+	tok, _, err := signer.Sign(ticket.Claims{
+		UserID:        1,
+		SessionID:     1,
+		AssetID:       708,
+		MediaRevision: 1,
+		AllowedPrefix: "/media/v1/assets/708/",
+	}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	h := svc.Handler()
+	// Request first 2 fonts concurrently and remaining 2 sequentially; live ASS must be analyzed once.
+	var wg sync.WaitGroup
+	for _, fk := range fontKeys[:2] {
+		wg.Add(1)
+		go func(k string) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, buildSubtitleFontURL(708, 2, k, 0, tok), nil))
+			if rec.Code != http.StatusOK || rec.Header().Get("X-Goby-Font-Subset") != "miss" {
+				t.Errorf("font %s status=%d hdr=%q", k, rec.Code, rec.Header().Get("X-Goby-Font-Subset"))
+			}
+		}(fk)
+	}
+	wg.Wait()
+
+	if _, ok := svc.fonts.getASS("live:708:1:2"); !ok {
+		t.Fatal("expected live MKV ASS analysis cached under key live:708:1:2")
+	}
+	// Evict raw subtitle from segcache/imageL2 to prove subsequent fonts hit assCache directly with 0 re-extracts.
+	_ = svc.segments.DeletePrefix(ctx, 708, 1)
+	_ = svc.imageL2.DeletePrefix(ctx, 708, 1)
+
+	for _, fk := range fontKeys[2:] {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, buildSubtitleFontURL(708, 2, fk, 0, tok), nil))
+		if rec.Code != http.StatusOK || rec.Header().Get("X-Goby-Font-Subset") != "miss" {
+			t.Fatalf("font %s after segcache eviction: status=%d hdr=%q", fk, rec.Code, rec.Header().Get("X-Goby-Font-Subset"))
+		}
+	}
+	if counting.calls != 1 {
+		t.Fatalf("ExtractTextSubtitles calls across 4 live-ASS font requests = %d, want 1", counting.calls)
+	}
+}

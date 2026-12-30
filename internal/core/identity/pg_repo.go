@@ -987,6 +987,11 @@ func (r *PGRepository) RevokeSession(ctx context.Context, sessionID int64, revok
 	return userID, nil
 }
 
+// revokedSessionPruneGrace retains revoked auth_sessions well beyond
+// ticket.MaxTTL (12h) so restart revocation warming never misses an in-flight
+// signed ticket while reclaiming revoked rows long before 30-day expires_at.
+const revokedSessionPruneGrace = 24 * time.Hour
+
 func (r *PGRepository) PruneExpiredSessions(ctx context.Context, now time.Time) (int64, error) {
 	sessionsPruned, err := r.pruneExpired(ctx, `WITH expired AS (
 		SELECT id FROM auth_sessions WHERE expires_at < $1
@@ -995,14 +1000,21 @@ func (r *PGRepository) PruneExpiredSessions(ctx context.Context, now time.Time) 
 	if err != nil {
 		return 0, err
 	}
+	revokedPruned, err := r.pruneExpired(ctx, `WITH expired AS (
+		SELECT id FROM auth_sessions WHERE revoked_at IS NOT NULL AND revoked_at < $1
+		ORDER BY revoked_at LIMIT $2 FOR UPDATE SKIP LOCKED
+	) DELETE FROM auth_sessions s USING expired e WHERE s.id=e.id`, now.Add(-revokedSessionPruneGrace))
+	if err != nil {
+		return sessionsPruned, err
+	}
 	tombstonesPruned, err := r.pruneExpired(ctx, `WITH expired AS (
 		SELECT user_id FROM deleted_user_tombstones WHERE expires_at < $1
 		ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED
 	) DELETE FROM deleted_user_tombstones t USING expired e WHERE t.user_id=e.user_id`, now)
 	if err != nil {
-		return sessionsPruned, err
+		return sessionsPruned + revokedPruned, err
 	}
-	return sessionsPruned + tombstonesPruned, nil
+	return sessionsPruned + revokedPruned + tombstonesPruned, nil
 }
 
 func (r *PGRepository) pruneExpired(ctx context.Context, query string, now time.Time) (int64, error) {

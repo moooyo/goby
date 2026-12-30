@@ -48,9 +48,9 @@ type tokenizedDoc struct {
 	parentalRating int16
 	tags           []string
 
-	titleFolded string
-	origFolded  string
-	extraFolded string
+	titleFolded      string
+	origFolded       string
+	extraOtherFolded string
 
 	titleLen uint16
 	origLen  uint16
@@ -65,18 +65,51 @@ type tokenizedDoc struct {
 }
 
 type docRecord struct {
-	itemID         int64
-	libraryID      int64
-	kind           string
-	parentalRating int16
-	alive          bool
-	titleLen       uint16
-	origLen        uint16
-	extraLen       uint16
-	tags           []string
-	titleFolded    string
-	origFolded     string
-	extraFolded    string
+	itemID           int64
+	libraryID        int64
+	kind             string
+	parentalRating   int16
+	alive            bool
+	titleLen         uint16
+	origLen          uint16
+	extraLen         uint16
+	tags             []string
+	titleFolded      string
+	origFolded       string
+	extraOtherFolded string
+}
+
+// toDocument reconstructs a Document whose re-tokenization produces an
+// identical index entry without duplicating tags inside extraOtherFolded.
+func (rec *docRecord) toDocument() Document {
+	d := Document{
+		ItemID:         rec.itemID,
+		LibraryID:      rec.libraryID,
+		Kind:           rec.kind,
+		Title:          rec.titleFolded,
+		OriginalTitle:  rec.origFolded,
+		ParentalRating: rec.parentalRating,
+		Tags:           rec.tags,
+	}
+	if rec.extraOtherFolded != "" {
+		d.EntityNames = []string{rec.extraOtherFolded}
+	}
+	return d
+}
+
+// extractLiveDocuments copies live docRecords into Documents for off-lock
+// snapshot serialization. Caller must hold Client.indexMu.RLock().
+func (idx *memIndex) extractLiveDocuments() []Document {
+	if idx == nil || idx.docCount == 0 {
+		return nil
+	}
+	docs := make([]Document, 0, idx.docCount)
+	for i := range idx.docs {
+		if idx.docs[i].alive {
+			docs = append(docs, idx.docs[i].toDocument())
+		}
+	}
+	return docs
 }
 
 type memIndex struct {
@@ -167,37 +200,43 @@ func tokenizeDocument(d Document) tokenizedDoc {
 		origFolded:     foldText(d.OriginalTitle),
 	}
 
-	var extraBuilder strings.Builder
-	appendExtra := func(s string) {
+	var extraOtherBuilder strings.Builder
+	appendExtraOther := func(s string) {
 		if s == "" {
 			return
 		}
-		if extraBuilder.Len() > 0 {
-			extraBuilder.WriteByte(' ')
+		if extraOtherBuilder.Len() > 0 {
+			extraOtherBuilder.WriteByte(' ')
 		}
-		extraBuilder.WriteString(s)
+		extraOtherBuilder.WriteString(s)
 	}
 	for _, g := range d.Genres {
-		appendExtra(foldText(g))
+		appendExtraOther(foldText(g))
 	}
 	if len(d.Tags) > 0 {
 		td.tags = make([]string, 0, len(d.Tags))
 		for _, t := range d.Tags {
-			norm := foldText(t)
-			if norm != "" {
+			if norm := foldText(t); norm != "" {
 				td.tags = append(td.tags, norm)
-				appendExtra(norm)
 			}
 		}
 	}
 	for _, name := range d.EntityNames {
-		appendExtra(foldText(name))
+		appendExtraOther(foldText(name))
 	}
-	td.extraFolded = extraBuilder.String()
+	td.extraOtherFolded = extraOtherBuilder.String()
 
 	td.titleTerms, td.titleLen = countTermFreqs(extractFoldTokensFolded(td.titleFolded))
 	td.origTerms, td.origLen = countTermFreqs(extractFoldTokensFolded(td.origFolded))
-	td.extraTerms, td.extraLen = countTermFreqs(extractFoldTokensFolded(td.extraFolded))
+
+	var extraTokens []string
+	if td.extraOtherFolded != "" {
+		extraTokens = extractFoldTokensFolded(td.extraOtherFolded)
+	}
+	for _, tag := range td.tags {
+		extraTokens = append(extraTokens, extractFoldTokensFolded(tag)...)
+	}
+	td.extraTerms, td.extraLen = countTermFreqs(extraTokens)
 
 	// Title prefixes combine title and original_title, deduplicated per doc.
 	if td.origFolded == "" || td.origFolded == td.titleFolded {
@@ -221,7 +260,16 @@ func tokenizeDocument(d Document) tokenizedDoc {
 		td.titleCJK = appendUniqueStrings(td.titleCJK, seen, c2)
 	}
 
-	if ec := extractCJKBigramsFolded(td.extraFolded); len(ec) > 0 {
+	var ec []string
+	if td.extraOtherFolded != "" {
+		ec = extractCJKBigramsFolded(td.extraOtherFolded)
+	}
+	for _, tag := range td.tags {
+		if tbg := extractCJKBigramsFolded(tag); len(tbg) > 0 {
+			ec = append(ec, tbg...)
+		}
+	}
+	if len(ec) > 0 {
 		seen := make(map[string]struct{}, len(ec))
 		td.extraCJK = make([]string, 0, len(ec))
 		td.extraCJK = appendUniqueStrings(td.extraCJK, seen, ec)
@@ -342,15 +390,16 @@ func (idx *memIndex) needsDensify() bool {
 		len(idx.docs) >= math.MaxUint32/2
 }
 
-func (idx *memIndex) deleteItemID(itemID int64) {
+func (idx *memIndex) deleteItemID(itemID int64) bool {
 	if itemID <= 0 {
-		return
+		return false
 	}
 	docID, ok := idx.itemToDoc[itemID]
 	if !ok {
-		return
+		return false
 	}
 	idx.markTombstone(docID, true)
+	return true
 }
 
 func (idx *memIndex) deleteLibrary(libraryID int64) int {
@@ -430,7 +479,12 @@ func (idx *memIndex) markTombstone(docID uint32, trackDirty bool) {
 				addDirtyTerms(&idx.dirtyOrig, extractFoldTokensFolded(rec.origFolded))
 			}
 			if rec.extraLen > 0 {
-				addDirtyTerms(&idx.dirtyExtra, extractFoldTokensFolded(rec.extraFolded))
+				if rec.extraOtherFolded != "" {
+					addDirtyTerms(&idx.dirtyExtra, extractFoldTokensFolded(rec.extraOtherFolded))
+				}
+				for _, tag := range rec.tags {
+					addDirtyTerms(&idx.dirtyExtra, extractFoldTokensFolded(tag))
+				}
 			}
 			addDirtyTerms(&idx.dirtyPrefix, extractEdgePrefixesFolded(rec.titleFolded))
 			if rec.origFolded != "" && rec.origFolded != rec.titleFolded {
@@ -438,7 +492,12 @@ func (idx *memIndex) markTombstone(docID uint32, trackDirty bool) {
 			}
 			addDirtyTerms(&idx.dirtyTitleCJK, extractCJKBigramsFolded(rec.titleFolded))
 			addDirtyTerms(&idx.dirtyTitleCJK, extractCJKBigramsFolded(rec.origFolded))
-			addDirtyTerms(&idx.dirtyExtraCJK, extractCJKBigramsFolded(rec.extraFolded))
+			if rec.extraOtherFolded != "" {
+				addDirtyTerms(&idx.dirtyExtraCJK, extractCJKBigramsFolded(rec.extraOtherFolded))
+			}
+			for _, tag := range rec.tags {
+				addDirtyTerms(&idx.dirtyExtraCJK, extractCJKBigramsFolded(tag))
+			}
 		}
 	}
 
@@ -828,18 +887,18 @@ func (idx *memIndex) insertTokenized(td *tokenizedDoc, _ bool) {
 
 	docID := idx.allocSlot()
 	idx.docs[docID] = docRecord{
-		itemID:         td.itemID,
-		libraryID:      td.libraryID,
-		kind:           td.kind,
-		parentalRating: td.parentalRating,
-		alive:          true,
-		titleLen:       td.titleLen,
-		origLen:        td.origLen,
-		extraLen:       td.extraLen,
-		tags:           td.tags,
-		titleFolded:    td.titleFolded,
-		origFolded:     td.origFolded,
-		extraFolded:    td.extraFolded,
+		itemID:           td.itemID,
+		libraryID:        td.libraryID,
+		kind:             td.kind,
+		parentalRating:   td.parentalRating,
+		alive:            true,
+		titleLen:         td.titleLen,
+		origLen:          td.origLen,
+		extraLen:         td.extraLen,
+		tags:             td.tags,
+		titleFolded:      td.titleFolded,
+		origFolded:       td.origFolded,
+		extraOtherFolded: td.extraOtherFolded,
 	}
 	idx.itemToDoc[td.itemID] = docID
 	idx.docCount++

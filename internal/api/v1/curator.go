@@ -42,17 +42,21 @@ func NewMediaCurator(store CuratorStore, blobs blob.Store, cat *catalog.Service,
 	}
 }
 
-func (c *mediaCurator) notifyItemUpdated(ctx context.Context, itemID, libraryID int64, reason string) {
+func (c *mediaCurator) notifyItemUpdated(ctx context.Context, itemID, libraryID, assetID int64, reason string) {
 	if c.catalog != nil {
-		c.catalog.InvalidateDetail(itemID)
+		c.catalog.RefreshAssetItems(libraryID, []int64{itemID})
 	}
 	if c.notifier != nil {
-		c.notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
+		delta := catalog.CatalogDelta{
 			LibraryID: libraryID,
 			ItemIDs:   []int64{itemID},
 			AssetOnly: true,
 			Reason:    reason,
-		})
+		}
+		if assetID > 0 {
+			delta.AssetIDs = []int64{assetID}
+		}
+		c.notifier.NotifyCatalogChanged(ctx, delta)
 	}
 }
 
@@ -68,7 +72,7 @@ func (c *mediaCurator) UpsertManualMarker(
 	if err != nil {
 		return catalog.MediaMarker{}, err
 	}
-	c.notifyItemUpdated(ctx, itemID, libraryID, "manual_marker")
+	c.notifyItemUpdated(ctx, itemID, libraryID, 0, "manual_marker")
 	return saved, nil
 }
 
@@ -79,7 +83,7 @@ func (c *mediaCurator) DeleteMarker(ctx context.Context, itemID, libraryID, asse
 	if err := c.store.DeleteMarker(ctx, assetID, kind); err != nil {
 		return err
 	}
-	c.notifyItemUpdated(ctx, itemID, libraryID, "delete_marker")
+	c.notifyItemUpdated(ctx, itemID, libraryID, 0, "delete_marker")
 	return nil
 }
 
@@ -106,6 +110,6 @@ func (c *mediaCurator) AddExternalSubtitle(
 	if err != nil {
 		return catalog.MediaStream{}, err
 	}
-	c.notifyItemUpdated(ctx, itemID, libraryID, "upload_subtitle")
+	c.notifyItemUpdated(ctx, itemID, libraryID, assetID, "upload_subtitle")
 	return stream, nil
 }

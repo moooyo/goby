@@ -52,26 +52,38 @@ func (s *Service) getLibraryGenres(ctx context.Context, repo cachedSuggestionRep
 			return cached, nil
 		}
 	}
-	epoch := s.genresEpoch
+	epoch := s.genreEpochForLibraryLocked(libraryID)
 	s.genresMu.RUnlock()
 
-	genres, err := repo.QueryLibraryGenres(ctx, libraryID)
-	if err != nil {
-		return nil, err
-	}
-	if genres == nil {
-		genres = []string{}
-	}
-
-	s.genresMu.Lock()
-	if epoch == s.genresEpoch {
-		if s.libGenres == nil {
-			s.libGenres = make(map[int64][]string, 8)
+	key := genresFlightKey{libraryID: libraryID, epoch: epoch}
+	return s.genresFlights.Do(ctx, key, func(flightCtx context.Context) ([]string, error) {
+		s.genresMu.RLock()
+		if s.libGenres != nil {
+			if cached, ok := s.libGenres[libraryID]; ok {
+				s.genresMu.RUnlock()
+				return cached, nil
+			}
 		}
-		s.libGenres[libraryID] = genres
-	}
-	s.genresMu.Unlock()
-	return genres, nil
+		s.genresMu.RUnlock()
+
+		genres, err := repo.QueryLibraryGenres(flightCtx, libraryID)
+		if err != nil {
+			return nil, err
+		}
+		if genres == nil {
+			genres = []string{}
+		}
+
+		s.genresMu.Lock()
+		if epoch == s.genreEpochForLibraryLocked(libraryID) {
+			if s.libGenres == nil {
+				s.libGenres = make(map[int64][]string, 8)
+			}
+			s.libGenres[libraryID] = genres
+		}
+		s.genresMu.Unlock()
+		return genres, nil
+	})
 }
 
 // matchCachedGenres filters sorted per-library genre lists by prefix,

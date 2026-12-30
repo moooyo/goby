@@ -302,7 +302,6 @@ func (c *BurnSubtitleCache) materializeSubtitle(ctx context.Context, subs []Burn
 		if c.now != nil {
 			touchNow = c.now()
 		}
-		_ = os.Chtimes(dst, touchNow, touchNow)
 		touchBurnSubEntryLocked(dir, dst, touchNow)
 		if pin {
 			pinBurnSubPathLocked(dst)
@@ -548,7 +547,6 @@ func (c *BurnSubtitleCache) materializeFonts(
 	}
 	if len(missingFonts) == 0 && sharedResolved && missingSharedCount == 0 && existingCount > 0 {
 		touchNow := nowFn()
-		_ = os.Chtimes(fontsDir, touchNow, touchNow)
 		touchBurnSubEntryLocked(baseDir, fontsDir, touchNow)
 		if pin {
 			pinBurnSubPathLocked(fontsDir)
@@ -1005,10 +1003,6 @@ func evictBurnSubCacheLocked(dir, keepPath, keepPath2 string, maxBytes int64, ma
 			st.totalBytes -= item.size
 			if st.totalBytes < 0 {
 				st.totalBytes = 0
-			}
-			if !scanned {
-				needTmpSweep = true
-				st.lastTmpSweep = now
 			}
 		}
 	}

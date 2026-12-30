@@ -332,21 +332,21 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 
 	// Search path when SearchTerm is provided.
 	if searchTerm != "" {
-		fetchLimit := min(startIndex+limit+1, maxEmbyPageLimit)
-		if parentLibID > 0 {
-			fetchLimit = max(fetchLimit, 100)
-		}
 		if listFilter.hasPostFilters() || parentEntity != nil {
-			fetchLimit = max(fetchLimit, maxEmbyPageLimit)
-		}
-		hits, err := a.catalog.Search(r.Context(), access, searchTerm, kinds, fetchLimit)
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		scoped := filterSummaries(hits, parentLibID, nil)
-		if listFilter.hasPostFilters() || parentEntity != nil {
-			ids := summaryIDs(scoped)
+			searchAccess := access
+			if parentLibID > 0 {
+				if !access.AllowsLibrary(parentLibID) {
+					a.writePagedItems(w, r, access, nil, 0, startIndex, fields)
+					return
+				}
+				searchAccess.AllLibraries = false
+				searchAccess.AllowedLibraries = map[int64]struct{}{parentLibID: {}}
+			}
+			ids, err := a.catalog.SearchIDs(r.Context(), searchAccess, searchTerm, kinds, maxEmbyPageLimit)
+			if err != nil {
+				writeCatalogError(w, err)
+				return
+			}
 			if len(ids) == 0 {
 				a.writePagedItems(w, r, access, nil, 0, startIndex, fields)
 				return
@@ -359,6 +359,16 @@ func (a *Adapter) handleUserItemsWithQuery(w http.ResponseWriter, r *http.Reques
 			a.writePagedItems(w, r, access, items, total, startIndex, fields)
 			return
 		}
+		fetchLimit := min(startIndex+limit+1, maxEmbyPageLimit)
+		if parentLibID > 0 {
+			fetchLimit = max(fetchLimit, 100)
+		}
+		hits, err := a.catalog.Search(r.Context(), access, searchTerm, kinds, fetchLimit)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		scoped := filterSummaries(hits, parentLibID, nil)
 		a.writeSlicedItems(w, r, access, scoped, startIndex, limit, fields)
 		return
 	}

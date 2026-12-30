@@ -196,8 +196,9 @@ func (f *SessionFacade) probePendingForPlayback(
 	// Always evict and reload after an on-demand probe attempt (while ctx is still
 	// active) so a stale cached 'pending' entry refreshes to 'failed' or 'rust'
 	// even when MarkAssetProbeFailed/UpdateAssetProbeFacts matched 0 rows because
-	// PostgreSQL had already transitioned out of 'pending'.
-	f.catalog.InvalidateDetail(itemID)
+	// PostgreSQL had already transitioned out of 'pending'. RefreshAssetItems
+	// evicts only itemID from DetailCache without wiping global/library caches.
+	f.catalog.RefreshAssetItems(detail.LibraryID, []int64{itemID})
 	reloaded, err := reload(ctx, access, itemID)
 	if err == nil && reloaded != nil {
 		return reloaded

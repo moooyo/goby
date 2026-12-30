@@ -430,30 +430,50 @@ func (s *DiagnosticsStore) getSummary(ctx context.Context, libraryID int64, refr
 	})
 }
 
-func (s *DiagnosticsStore) querySummary(ctx context.Context, libraryID int64) (MediaDiagnosticsSummary, error) {
-	var summary MediaDiagnosticsSummary
-	err := s.pool.QueryRow(ctx, `
-		WITH ext_dups AS (
-			SELECT ci.library_id, ci.kind, array_agg(ci.id ORDER BY ci.id) AS item_ids
+func buildSummaryQuery(libraryID int64) (string, []any) {
+	var (
+		itemLibFilter  string
+		assetLibFilter string
+		args           []any
+	)
+	if libraryID > 0 {
+		itemLibFilter = " AND ci.library_id = $1"
+		assetLibFilter = " AND ma.library_id = $1"
+		args = []any{libraryID}
+	}
+
+	query := `
+		WITH active_items AS MATERIALIZED (
+			SELECT
+				ci.id,
+				ci.library_id,
+				ci.kind,
+				lower(btrim(ci.title)) AS norm_title,
+				ci.release_year,
+				COALESCE(ci.artwork->>'poster', '') = '' AS missing_poster
 			FROM catalog_items ci
 			JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
-			JOIN catalog_item_external_ids e ON e.item_id = ci.id
-			WHERE ci.deleted_at IS NULL
-			  AND btrim(e.ext_id) <> ''
-			  AND ($1::bigint = 0 OR ci.library_id = $1)
-			GROUP BY ci.library_id, ci.kind, e.provider, e.ext_id
+			WHERE ci.deleted_at IS NULL` + itemLibFilter + `
+		),
+		active_ext AS MATERIALIZED (
+			SELECT ai.id AS item_id, ai.library_id, ai.kind, e.provider, e.ext_id
+			FROM active_items ai
+			JOIN catalog_item_external_ids e ON e.item_id = ai.id
+		),
+		ext_dups AS (
+			SELECT ae.library_id, ae.kind, array_agg(ae.item_id ORDER BY ae.item_id) AS item_ids
+			FROM active_ext ae
+			WHERE btrim(ae.ext_id) <> ''
+			GROUP BY ae.library_id, ae.kind, ae.provider, ae.ext_id
 			HAVING COUNT(*) >= 2
 		),
 		title_year_candidates AS (
-			SELECT ci.library_id, ci.kind, array_agg(ci.id ORDER BY ci.id) AS item_ids
-			FROM catalog_items ci
-			JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
-			WHERE ci.deleted_at IS NULL
-			  AND ci.release_year IS NOT NULL
-			  AND ci.release_year > 0
-			  AND btrim(ci.title) <> ''
-			  AND ($1::bigint = 0 OR ci.library_id = $1)
-			GROUP BY ci.library_id, ci.kind, lower(btrim(ci.title)), ci.release_year
+			SELECT ai.library_id, ai.kind, array_agg(ai.id ORDER BY ai.id) AS item_ids
+			FROM active_items ai
+			WHERE ai.release_year IS NOT NULL
+			  AND ai.release_year > 0
+			  AND ai.norm_title <> ''
+			GROUP BY ai.library_id, ai.kind, ai.norm_title, ai.release_year
 			HAVING COUNT(*) >= 2
 		),
 		title_year_dups AS (
@@ -469,46 +489,51 @@ func (s *DiagnosticsStore) querySummary(ctx context.Context, libraryID int64) (M
 		),
 		item_stats AS (
 			SELECT
-				COUNT(*) FILTER (
-					WHERE ci.kind <> 'season'
-					  AND NOT EXISTS (
-						  SELECT 1 FROM catalog_item_external_ids e WHERE e.item_id = ci.id
-					  )
-				)::int AS unmatched_items,
-				COUNT(*) FILTER (
-					WHERE ci.kind IN ('movie', 'series', 'album', 'other')
-					  AND COALESCE(ci.artwork->>'poster', '') = ''
-				)::int AS missing_artwork_items
-			FROM catalog_items ci
-			JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
-			WHERE ci.deleted_at IS NULL
-			  AND ($1::bigint = 0 OR ci.library_id = $1)
+				COUNT(*) FILTER (WHERE ai.kind <> 'season' AND ext.item_id IS NULL)::int AS unmatched_items,
+				COUNT(*) FILTER (WHERE ai.kind IN ('movie', 'series', 'album', 'other') AND ai.missing_poster)::int AS missing_artwork_items
+			FROM active_items ai
+			LEFT JOIN (SELECT DISTINCT item_id FROM active_ext) ext ON ext.item_id = ai.id
 		),
-		asset_stats AS (
+		probe_stats AS (
 			SELECT
-				COUNT(*) FILTER (WHERE ma.status = 'active' AND ma.probe_source = 'failed')::int AS probe_failed_assets,
-				COUNT(*) FILTER (WHERE ma.status = 'active' AND ma.probe_source = 'pending')::int AS probe_pending_assets,
-				COUNT(*) FILTER (WHERE ma.status = 'missing')::int AS missing_assets,
-				COUNT(*) FILTER (
-					WHERE NOT EXISTS (SELECT 1 FROM playable_segments ps WHERE ps.asset_id = ma.id)
-				)::int AS orphan_assets
+				COUNT(*) FILTER (WHERE ma.probe_source = 'failed')::int AS probe_failed_assets,
+				COUNT(*) FILTER (WHERE ma.probe_source = 'pending')::int AS probe_pending_assets
 			FROM media_assets ma
 			JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
-			WHERE ($1::bigint = 0 OR ma.library_id = $1)
+			WHERE ma.status = 'active'
+			  AND ma.probe_source IN ('failed', 'pending')` + assetLibFilter + `
 		)
 		SELECT
 			item_stats.unmatched_items,
 			item_stats.missing_artwork_items,
-			asset_stats.probe_failed_assets,
-			asset_stats.probe_pending_assets,
-			asset_stats.missing_assets,
-			asset_stats.orphan_assets,
+			probe_stats.probe_failed_assets,
+			probe_stats.probe_pending_assets,
+			(
+				SELECT COUNT(*)::int
+				FROM media_assets ma
+				JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
+				WHERE ma.status = 'missing'` + assetLibFilter + `
+			) AS missing_assets,
+			(
+				SELECT COUNT(*)::int
+				FROM media_assets ma
+				JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
+				LEFT JOIN playable_segments ps ON ps.asset_id = ma.id
+				WHERE ps.asset_id IS NULL` + assetLibFilter + `
+			) AS orphan_assets,
 			(
 				(SELECT COUNT(*)::int FROM ext_dups) +
 				(SELECT COUNT(*)::int FROM title_year_dups)
 			) AS duplicate_groups
-		FROM item_stats, asset_stats
-	`, libraryID).Scan(
+		FROM item_stats, probe_stats
+	`
+	return query, args
+}
+
+func (s *DiagnosticsStore) querySummary(ctx context.Context, libraryID int64) (MediaDiagnosticsSummary, error) {
+	query, args := buildSummaryQuery(libraryID)
+	var summary MediaDiagnosticsSummary
+	err := s.pool.QueryRow(ctx, query, args...).Scan(
 		&summary.UnmatchedItems,
 		&summary.MissingArtworkItems,
 		&summary.ProbeFailedAssets,
@@ -788,37 +813,43 @@ func (s *DiagnosticsStore) queryDuplicates(
 	offset int,
 ) ([]MediaDuplicateGroup, int, error) {
 	baseCTE := `
-		WITH ext_dups AS (
+		WITH active_items AS MATERIALIZED (
 			SELECT
+				ci.id,
 				ci.library_id,
 				ci.kind,
-				e.provider || ':' || e.ext_id AS match_key,
-				array_agg(ci.id ORDER BY ci.id) AS item_ids
+				ci.title,
+				lower(btrim(ci.title)) AS norm_title,
+				ci.release_year
 			FROM catalog_items ci
 			JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
-			JOIN catalog_item_external_ids e ON e.item_id = ci.id
 			WHERE ci.deleted_at IS NULL
-			  AND btrim(e.ext_id) <> ''
 			  AND ($1::bigint = 0 OR ci.library_id = $1)
 			  AND ($2::text = '' OR ci.kind = $2)
-			GROUP BY ci.library_id, ci.kind, e.provider, e.ext_id
+		),
+		ext_dups AS (
+			SELECT
+				ai.library_id,
+				ai.kind,
+				e.provider || ':' || e.ext_id AS match_key,
+				array_agg(ai.id ORDER BY ai.id) AS item_ids
+			FROM active_items ai
+			JOIN catalog_item_external_ids e ON e.item_id = ai.id
+			WHERE btrim(e.ext_id) <> ''
+			GROUP BY ai.library_id, ai.kind, e.provider, e.ext_id
 			HAVING COUNT(*) >= 2
 		),
 		title_year_candidates AS (
 			SELECT
-				ci.library_id,
-				ci.kind,
-				lower(btrim(ci.title)) || ' (' || ci.release_year::text || ')' AS match_key,
-				array_agg(ci.id ORDER BY ci.id) AS item_ids
-			FROM catalog_items ci
-			JOIN libraries l ON l.id = ci.library_id AND l.deleted_at IS NULL
-			WHERE ci.deleted_at IS NULL
-			  AND ci.release_year IS NOT NULL
-			  AND ci.release_year > 0
-			  AND btrim(ci.title) <> ''
-			  AND ($1::bigint = 0 OR ci.library_id = $1)
-			  AND ($2::text = '' OR ci.kind = $2)
-			GROUP BY ci.library_id, ci.kind, lower(btrim(ci.title)), ci.release_year
+				ai.library_id,
+				ai.kind,
+				ai.norm_title || ' (' || ai.release_year::text || ')' AS match_key,
+				array_agg(ai.id ORDER BY ai.id) AS item_ids
+			FROM active_items ai
+			WHERE ai.release_year IS NOT NULL
+			  AND ai.release_year > 0
+			  AND ai.norm_title <> ''
+			GROUP BY ai.library_id, ai.kind, ai.norm_title, ai.release_year
 			HAVING COUNT(*) >= 2
 		),
 		title_year_dups AS (
@@ -845,16 +876,16 @@ func (s *DiagnosticsStore) queryDuplicates(
 			   OR ad.match_key ILIKE $3 ESCAPE '\'
 			   OR EXISTS (
 				   SELECT 1
-				   FROM catalog_items ci
-				   WHERE ci.id = ANY(ad.item_ids)
+				   FROM active_items ai
+				   WHERE ai.id = ANY(ad.item_ids)
 				     AND (
-					     ci.title ILIKE $3 ESCAPE '\'
+					     ai.title ILIKE $3 ESCAPE '\'
 					     OR EXISTS (
 						     SELECT 1
 						     FROM media_versions mv
 						     JOIN playable_segments ps ON ps.version_id = mv.id
 						     JOIN media_assets ma ON ma.id = ps.asset_id
-						     WHERE mv.item_id = ci.id
+						     WHERE mv.item_id = ai.id
 						       AND ma.rel_path ILIKE $3 ESCAPE '\'
 					     )
 				     )
@@ -862,16 +893,8 @@ func (s *DiagnosticsStore) queryDuplicates(
 		)
 	`
 
-	var total int
-	if err := s.pool.QueryRow(ctx, baseCTE+`SELECT COUNT(*)::int FROM filtered_dups`, libraryID, kind, pattern).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("catalog: count duplicate groups: %w", err)
-	}
-	if total == 0 || offset >= total {
-		return []MediaDuplicateGroup{}, total, nil
-	}
-
 	rows, err := s.pool.Query(ctx, baseCTE+`
-		SELECT match_type, match_key, library_id, library_name, kind, item_ids
+		SELECT match_type, match_key, library_id, library_name, kind, item_ids, (COUNT(*) OVER())::int AS total_count
 		FROM filtered_dups
 		ORDER BY library_id ASC, kind ASC, match_type ASC, match_key ASC
 		LIMIT $4 OFFSET $5
@@ -879,15 +902,15 @@ func (s *DiagnosticsStore) queryDuplicates(
 	if err != nil {
 		return nil, 0, fmt.Errorf("catalog: list duplicate groups: %w", err)
 	}
-	defer rows.Close()
 
 	type rawGroup struct {
 		group   MediaDuplicateGroup
 		itemIDs []int64
 	}
-	rawGroups := make([]rawGroup, 0, min(limit, total))
+	rawGroups := make([]rawGroup, 0, min(limit, 32))
 	seenItemIDs := make(map[int64]struct{})
-	allItemIDs := make([]int64, 0, min(limit, total)*2)
+	allItemIDs := make([]int64, 0, min(limit, 32)*2)
+	var total int
 
 	for rows.Next() {
 		var (
@@ -901,7 +924,9 @@ func (s *DiagnosticsStore) queryDuplicates(
 			&rg.group.LibraryName,
 			&rg.group.Kind,
 			&itemIDs,
+			&total,
 		); err != nil {
+			rows.Close()
 			return nil, 0, fmt.Errorf("catalog: scan duplicate group: %w", err)
 		}
 		rg.group.Items = []MediaDuplicateItem{}
@@ -914,8 +939,18 @@ func (s *DiagnosticsStore) queryDuplicates(
 		}
 		rawGroups = append(rawGroups, rg)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
+	}
+
+	if len(rawGroups) == 0 {
+		if offset > 0 {
+			if err := s.pool.QueryRow(ctx, baseCTE+`SELECT COUNT(*)::int FROM filtered_dups`, libraryID, kind, pattern).Scan(&total); err != nil {
+				return nil, 0, fmt.Errorf("catalog: count duplicate groups: %w", err)
+			}
+		}
+		return []MediaDuplicateGroup{}, total, nil
 	}
 
 	itemsByID, err := s.loadDuplicateItems(ctx, allItemIDs)
@@ -1087,6 +1122,64 @@ func (s *DiagnosticsStore) ResetAssetProbePending(ctx context.Context, assetID i
 	return target, nil
 }
 
+func buildResetLibraryProbesQuery(normScope string, libraryID, afterAssetID int64, limit int) (string, []any) {
+	afterClause := ""
+	limitParam := "$2"
+	args := []any{libraryID, limit}
+	if afterAssetID > 0 {
+		afterClause = "\n\t\t\t\t  AND id > $2"
+		limitParam = "$3"
+		args = []any{libraryID, afterAssetID, limit}
+	}
+
+	switch normScope {
+	case ReprobeScopePending:
+		return `
+			SELECT id, library_id, rel_path, media_revision
+			FROM media_assets
+			WHERE library_id = $1
+			  AND status = 'active'
+			  AND probe_source = 'pending'` + afterClause + `
+			ORDER BY id ASC
+			LIMIT ` + limitParam, args
+	case ReprobeScopeFailed:
+		return `
+			WITH targets AS (
+				SELECT id
+				FROM media_assets
+				WHERE library_id = $1
+				  AND status = 'active'
+				  AND probe_source = 'failed'` + afterClause + `
+				ORDER BY id ASC
+				LIMIT ` + limitParam + `
+			)
+			UPDATE media_assets ma
+			SET probe_source = 'pending',
+			    updated_at   = NOW()
+			FROM targets t
+			WHERE ma.id = t.id
+			RETURNING ma.id, ma.library_id, ma.rel_path, ma.media_revision`, args
+	case ReprobeScopeAll:
+		return `
+			WITH targets AS (
+				SELECT id
+				FROM media_assets
+				WHERE library_id = $1
+				  AND status = 'active'` + afterClause + `
+				ORDER BY id ASC
+				LIMIT ` + limitParam + `
+			)
+			UPDATE media_assets ma
+			SET probe_source = 'pending',
+			    updated_at   = NOW()
+			FROM targets t
+			WHERE ma.id = t.id
+			RETURNING ma.id, ma.library_id, ma.rel_path, ma.media_revision`, args
+	default:
+		return "", nil
+	}
+}
+
 // ResetLibraryProbesPending resets matching active assets in libraryID to probe_source = 'pending'
 // according to scope ("failed", "pending", or "all"), bounded by limit, and returns the selected targets.
 // For scope == "pending", matching assets are selected without failing or rewriting unchanged rows.
@@ -1097,11 +1190,27 @@ func (s *DiagnosticsStore) ResetLibraryProbesPending(
 	scope string,
 	limit int,
 ) ([]AssetReprobeTarget, error) {
+	return s.ResetLibraryProbesPendingAfter(ctx, libraryID, scope, 0, limit)
+}
+
+// ResetLibraryProbesPendingAfter behaves like ResetLibraryProbesPending while
+// restricting selection to active assets with id > afterAssetID when afterAssetID > 0,
+// enabling keyset cursor pagination across large libraries (especially scope == "all").
+func (s *DiagnosticsStore) ResetLibraryProbesPendingAfter(
+	ctx context.Context,
+	libraryID int64,
+	scope string,
+	afterAssetID int64,
+	limit int,
+) ([]AssetReprobeTarget, error) {
 	if err := s.ensurePool(); err != nil {
 		return nil, err
 	}
 	if libraryID <= 0 {
 		return nil, catalog.ErrNotFound
+	}
+	if afterAssetID < 0 {
+		return nil, fmt.Errorf("%w: after_asset_id must be non-negative", ErrInvalidDiagnosticsFilter)
 	}
 	normScope, ok := NormalizeReprobeScope(scope)
 	if !ok {
@@ -1126,54 +1235,7 @@ func (s *DiagnosticsStore) ResetLibraryProbesPending(
 		return nil, fmt.Errorf("catalog: verify library %d: %w", libraryID, err)
 	}
 
-	var query string
-	switch normScope {
-	case ReprobeScopePending:
-		query = `
-			SELECT id, library_id, rel_path, media_revision
-			FROM media_assets
-			WHERE library_id = $1
-			  AND status = 'active'
-			  AND probe_source = 'pending'
-			ORDER BY id ASC
-			LIMIT $2
-		`
-	case ReprobeScopeFailed:
-		query = `
-			WITH targets AS (
-				SELECT id
-				FROM media_assets
-				WHERE library_id = $1
-				  AND status = 'active'
-				  AND probe_source = 'failed'
-				ORDER BY id ASC
-				LIMIT $2
-			)
-			UPDATE media_assets ma
-			SET probe_source = 'pending',
-			    updated_at   = NOW()
-			FROM targets t
-			WHERE ma.id = t.id
-			RETURNING ma.id, ma.library_id, ma.rel_path, ma.media_revision
-		`
-	case ReprobeScopeAll:
-		query = `
-			WITH targets AS (
-				SELECT id
-				FROM media_assets
-				WHERE library_id = $1
-				  AND status = 'active'
-				ORDER BY id ASC
-				LIMIT $2
-			)
-			UPDATE media_assets ma
-			SET probe_source = 'pending',
-			    updated_at   = NOW()
-			FROM targets t
-			WHERE ma.id = t.id
-			RETURNING ma.id, ma.library_id, ma.rel_path, ma.media_revision
-		`
-	}
+	query, args := buildResetLibraryProbesQuery(normScope, libraryID, afterAssetID, limit)
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -1181,13 +1243,12 @@ func (s *DiagnosticsStore) ResetLibraryProbesPending(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	rows, err := tx.Query(ctx, query, libraryID, limit)
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: reset library %d probes (%s): %w", libraryID, normScope, err)
 	}
 
 	targets := make([]AssetReprobeTarget, 0)
-	assetIDs := make([]int64, 0)
 	for rows.Next() {
 		var t AssetReprobeTarget
 		if err := rows.Scan(&t.AssetID, &t.LibraryID, &t.RelPath, &t.MediaRevision); err != nil {
@@ -1195,13 +1256,11 @@ func (s *DiagnosticsStore) ResetLibraryProbesPending(
 			return nil, fmt.Errorf("catalog: scan reprobe target: %w", err)
 		}
 		targets = append(targets, t)
-		assetIDs = append(assetIDs, t.AssetID)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	_ = assetIDs
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("catalog: commit reset library %d probes: %w", libraryID, err)
 	}

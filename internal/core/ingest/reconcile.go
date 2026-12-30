@@ -320,6 +320,7 @@ func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) 
 		plan.stats.Relocated += len(restoredRecs)
 		for _, rec := range restoredRecs {
 			plan.touchedItemIDs.add(rec.ItemID)
+			plan.touchedItemIDs.addAsset(rec.AssetID)
 			plan.seenIDs.Add(rec.AssetID)
 		}
 		plan.unchanged = append(plan.unchanged, touchedUnchanged...)
@@ -333,6 +334,7 @@ func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) 
 		plan.stats.Relocated += len(relocRecords)
 		for _, rec := range relocRecords {
 			plan.touchedItemIDs.add(rec.ItemID)
+			plan.touchedItemIDs.addAsset(rec.AssetID)
 			plan.seenIDs.Add(rec.AssetID)
 		}
 		// The media bytes and revision are unchanged, but the sidecar paths are not.

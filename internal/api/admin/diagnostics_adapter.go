@@ -30,6 +30,13 @@ type DiagnosticsStore interface {
 	GetItemRescrapeTarget(ctx context.Context, itemID int64) (diagnostics.ItemRescrapeTarget, error)
 }
 
+// CursorResetDiagnosticsStore is an optional extension of DiagnosticsStore
+// supporting keyset cursor pagination via afterAssetID. Satisfied by
+// *diagnostics.DiagnosticsStore.
+type CursorResetDiagnosticsStore interface {
+	ResetLibraryProbesPendingAfter(ctx context.Context, libraryID int64, scope string, afterAssetID int64, limit int) ([]diagnostics.AssetReprobeTarget, error)
+}
+
 type mediaDiagnosticsAdminAdapter struct {
 	store           DiagnosticsStore
 	jobsRunner      *jobs.Runner
@@ -37,7 +44,11 @@ type mediaDiagnosticsAdminAdapter struct {
 	notifier        catalog.CatalogNotifier
 }
 
-var _ MediaDiagnosticsAdmin = (*mediaDiagnosticsAdminAdapter)(nil)
+var (
+	_ MediaDiagnosticsAdmin         = (*mediaDiagnosticsAdminAdapter)(nil)
+	_ CursorReprobeDiagnosticsAdmin = (*mediaDiagnosticsAdminAdapter)(nil)
+	_ CursorResetDiagnosticsStore   = (*diagnostics.DiagnosticsStore)(nil)
+)
 
 // NewMediaDiagnosticsAdmin constructs a MediaDiagnosticsAdmin backed by store,
 // job runner, an optional asset cache invalidation callback, and catalog notifier.
@@ -160,16 +171,51 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeLibrary(
 	scope string,
 	limit int,
 ) (ReprobeLibraryResponse, error) {
+	return a.ReprobeLibraryAfter(ctx, libraryID, scope, 0, limit)
+}
+
+func (a *mediaDiagnosticsAdminAdapter) ReprobeLibraryAfter(
+	ctx context.Context,
+	libraryID int64,
+	scope string,
+	afterAssetID int64,
+	limit int,
+) (ReprobeLibraryResponse, error) {
 	if a.jobsRunner == nil {
 		return ReprobeLibraryResponse{}, errors.New("diagnostics: job runner unavailable")
 	}
-	targets, err := a.store.ResetLibraryProbesPending(ctx, libraryID, scope, limit)
+	if afterAssetID < 0 {
+		return ReprobeLibraryResponse{}, fmt.Errorf("%w: after_asset_id must be non-negative", ErrInvalidMediaDiagnosticsRequest)
+	}
+	effectiveLimit := limit
+	if effectiveLimit <= 0 {
+		effectiveLimit = defaultReprobeLibraryLimit
+	} else if effectiveLimit > maxReprobeLibraryLimit {
+		effectiveLimit = maxReprobeLibraryLimit
+	}
+
+	var (
+		targets []diagnostics.AssetReprobeTarget
+		err     error
+	)
+	if cursorStore, ok := a.store.(CursorResetDiagnosticsStore); ok {
+		targets, err = cursorStore.ResetLibraryProbesPendingAfter(ctx, libraryID, scope, afterAssetID, effectiveLimit)
+	} else {
+		if afterAssetID > 0 {
+			return ReprobeLibraryResponse{}, fmt.Errorf("%w: after_asset_id cursor not supported by diagnostics store", ErrInvalidMediaDiagnosticsRequest)
+		}
+		targets, err = a.store.ResetLibraryProbesPending(ctx, libraryID, scope, effectiveLimit)
+	}
 	if err != nil {
 		return ReprobeLibraryResponse{}, mapDiagnosticsError(err)
 	}
 
 	reqs := make([]jobs.EnqueueRequest, 0, len(targets))
+	var maxAssetID int64
 	for _, target := range targets {
+		if target.AssetID > maxAssetID {
+			maxAssetID = target.AssetID
+		}
 		a.invalidate(target.AssetID)
 		reqs = append(reqs, jobs.EnqueueRequest{
 			Kind:        jobs.KindProbeMedia,
@@ -196,12 +242,18 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeLibrary(
 		})
 	}
 
+	var nextAfterAssetID int64
+	if len(targets) >= effectiveLimit {
+		nextAfterAssetID = maxAssetID
+	}
+
 	return ReprobeLibraryResponse{
-		LibraryID:     libraryID,
-		Scope:         scope,
-		MatchedAssets: len(targets),
-		JobsEnqueued:  enqueued,
-		Kind:          jobs.KindProbeMedia,
+		LibraryID:        libraryID,
+		Scope:            scope,
+		MatchedAssets:    len(targets),
+		JobsEnqueued:     enqueued,
+		Kind:             jobs.KindProbeMedia,
+		NextAfterAssetID: nextAfterAssetID,
 	}, nil
 }
 

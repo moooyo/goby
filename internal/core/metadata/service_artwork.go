@@ -3,6 +3,8 @@ package metadata
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -65,13 +67,37 @@ func (s *Service) UploadArtwork(
 	}
 
 	// Verify item existence before writing to BlobStore to avoid orphaned blobs.
-	if _, err := s.repo.Get(ctx, itemID); err != nil {
-		return StoredMetadata{}, err
+	var existingArtwork map[string]string
+	if prechecker, ok := s.repo.(ImportPrecheckReader); ok {
+		var err error
+		_, existingArtwork, err = prechecker.GetImportPrecheck(ctx, itemID)
+		if err != nil {
+			return StoredMetadata{}, err
+		}
+	} else {
+		existing, err := s.repo.Get(ctx, itemID)
+		if err != nil {
+			return StoredMetadata{}, err
+		}
+		existingArtwork = existing.Canonical.Artwork
 	}
 
-	blobKey, _, err := s.blobs.Put(ctx, bytes.NewReader(data))
-	if err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: store artwork %q: %w", normSlot, err)
+	var blobKey string
+	if existingArtwork[normSlot] != "" {
+		sum := sha256.Sum256(data)
+		computedKey := hex.EncodeToString(sum[:])
+		if existingArtwork[normSlot] == computedKey {
+			if _, err := s.blobs.Stat(ctx, computedKey); err == nil {
+				blobKey = computedKey
+			}
+		}
+	}
+	if blobKey == "" {
+		var err error
+		blobKey, _, err = s.blobs.Put(ctx, bytes.NewReader(data))
+		if err != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: store artwork %q: %w", normSlot, err)
+		}
 	}
 
 	return s.updateAndPublish(ctx, itemID, "artwork_upload", false, func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {

@@ -6,10 +6,65 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
+
+const (
+	defaultEntityCacheEntries = 256
+	defaultEntityCacheTTL     = 30 * time.Second
+)
+
+type entityListCacheKey struct {
+	catalogGen     uint64
+	accessScope    string
+	kind           string
+	searchTerm     string
+	nameStartsWith string
+	offset         int
+	limit          int
+}
+
+type cachedEntityPage struct {
+	entities []EntitySummary
+	total    int
+}
+
+func encodeEntityAccessScope(access UserAccess) (string, []int64) {
+	var (
+		b      strings.Builder
+		libIDs []int64
+	)
+	if access.AllLibraries {
+		b.WriteByte('*')
+	} else if len(access.AllowedLibraries) > 0 {
+		libIDs = slices.Collect(maps.Keys(access.AllowedLibraries))
+		slices.Sort(libIDs)
+		for i, id := range libIDs {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.FormatInt(id, 10))
+		}
+	}
+	b.WriteByte('|')
+	if access.MaxParentalRating != nil {
+		b.WriteString(strconv.Itoa(int(*access.MaxParentalRating)))
+	}
+	b.WriteByte('|')
+	if bt := normalizeBlockedTagsLower(access.BlockedTags); len(bt) > 0 {
+		for i, t := range bt {
+			if i > 0 {
+				b.WriteByte('\x00')
+			}
+			b.WriteString(t)
+		}
+	}
+	return b.String(), libIDs
+}
 
 // EntitySummary describes a normalized entity (person, genre, studio, network, tag).
 type EntitySummary struct {
@@ -193,11 +248,49 @@ func (s *Service) ListEntities(ctx context.Context, access UserAccess, kind stri
 
 // ListEntitiesFiltered returns paginated entities of kind visible under access,
 // filtered by optional searchTerm (substring) and nameStartsWith (prefix).
+// Results are coalesced via singleflight and cached in a bounded catalog-gen-keyed
+// SIEVE cache so repeated People/Genres/Studios requests avoid full joins.
 func (s *Service) ListEntitiesFiltered(ctx context.Context, access UserAccess, kind, searchTerm, nameStartsWith string, limit, offset int) ([]EntitySummary, int, error) {
 	nk := strings.ToLower(strings.TrimSpace(kind))
 	st := strings.ToLower(strings.TrimSpace(searchTerm))
 	sw := strings.ToLower(strings.TrimSpace(nameStartsWith))
 	off := max(offset, 0)
+	if s.entityCache == nil || s.entityFlight == nil {
+		return s.loadEntitiesFilteredUncached(ctx, access, nk, st, sw, limit, off)
+	}
+	scope, libIDs := encodeEntityAccessScope(access)
+	key := entityListCacheKey{
+		catalogGen:     s.catalogGenForLibraries(access, libIDs),
+		accessScope:    scope,
+		kind:           nk,
+		searchTerm:     st,
+		nameStartsWith: sw,
+		offset:         off,
+		limit:          limit,
+	}
+	now := time.Now()
+	if cached, ok := s.entityCache.Get(key, now.UnixNano()); ok {
+		return cached.entities, cached.total, nil
+	}
+	page, err := s.entityFlight.Do(ctx, key, func(fctx context.Context) (cachedEntityPage, error) {
+		if cached, ok := s.entityCache.Get(key, time.Now().UnixNano()); ok {
+			return cached, nil
+		}
+		entities, total, err := s.loadEntitiesFilteredUncached(fctx, access, nk, st, sw, limit, off)
+		if err != nil {
+			return cachedEntityPage{}, err
+		}
+		res := cachedEntityPage{entities: entities, total: total}
+		s.entityCache.PutWithTTL(key, res, time.Now(), defaultEntityCacheTTL)
+		return res, nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return page.entities, page.total, nil
+}
+
+func (s *Service) loadEntitiesFilteredUncached(ctx context.Context, access UserAccess, nk, st, sw string, limit, off int) ([]EntitySummary, int, error) {
 	if fer, ok := s.repo.(FilteredEntityRepository); ok {
 		return fer.ListEntitiesFiltered(ctx, access, nk, st, sw, limit, off)
 	}

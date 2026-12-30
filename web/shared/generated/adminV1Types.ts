@@ -468,6 +468,7 @@ export interface AssetJobEnqueueResponse {
 export interface ReprobeLibraryRequest {
   scope?: 'failed' | 'pending' | 'all';
   limit?: number;
+  after_asset_id?: number;
 }
 
 export interface ReprobeLibraryResponse {
@@ -476,6 +477,7 @@ export interface ReprobeLibraryResponse {
   matched_assets: number;
   jobs_enqueued: number;
   kind: string;
+  next_after_asset_id?: number;
 }
 
 export interface ItemJobEnqueueResponse {
@@ -934,6 +936,7 @@ export interface AdminV1Operations {
     queryParams: {
       scope?: 'failed' | 'pending' | 'all';
       limit?: number;
+      after_asset_id?: number;
     };
     requestBody?: ReprobeLibraryRequest;
     responses: {

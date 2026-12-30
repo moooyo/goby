@@ -45,9 +45,14 @@ func TestProjectionOnlyInvalidatesAffectedHomes(t *testing.T) {
 		t.Fatal("cache invalidation announced an uncommitted search change")
 	}
 	ApplyCatalogProjection(t.Context(), cfg, catalog.CatalogProjectionBatch{Libraries: []catalog.LibraryProjectionDelta{{LibraryID: 2, InvalidatedItems: []int64{22}, AssetOnly: true}}})
-	read(7)
+	read(5)
 	if notify != 1 {
 		t.Fatal("committed projection did not notify")
+	}
+	ApplyCatalogProjection(t.Context(), cfg, catalog.CatalogProjectionBatch{Libraries: []catalog.LibraryProjectionDelta{{LibraryID: 2, UpsertedItemIDs: []int64{22}}}})
+	read(7)
+	if notify != 2 {
+		t.Fatal("committed library 2 projection did not notify")
 	}
 	ApplyCatalogProjection(t.Context(), cfg, catalog.CatalogProjectionBatch{Libraries: []catalog.LibraryProjectionDelta{{LibraryID: 1, Reindexed: true, UpsertedItemIDs: []int64{9}}}})
 	read(9)

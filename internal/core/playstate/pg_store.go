@@ -1517,8 +1517,26 @@ func (p *PGStore) runTelemetryLoop(
 ) {
 	defer close(doneCh)
 
-	ticker := time.NewTicker(flushInterval)
-	defer ticker.Stop()
+	var (
+		timer  *time.Timer
+		timerC <-chan time.Time
+	)
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		timerC = nil
+	}
+	defer stopTimer()
+
+	armTimer := func() {
+		if timer == nil {
+			timer = time.NewTimer(flushInterval)
+		} else {
+			timer.Reset(flushInterval)
+		}
+		timerC = timer.C
+	}
 
 	batch := make([]PlaybackEvent, 0, batchSize)
 	flush := func(flushCtx context.Context) error {
@@ -1564,20 +1582,26 @@ func (p *PGStore) runTelemetryLoop(
 		case ev := <-ch:
 			batch = append(batch, ev)
 			if len(batch) >= batchSize {
+				stopTimer()
 				flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				_ = flush(flushCtx)
 				cancel()
+			} else if len(batch) == 1 {
+				armTimer()
 			}
-		case <-ticker.C:
+		case <-timerC:
+			timerC = nil
 			if len(batch) > 0 {
 				flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				_ = flush(flushCtx)
 				cancel()
 			}
 		case flushCtx := <-stopCh:
+			stopTimer()
 			drainAndFlush(flushCtx)
 			return
 		case <-ctx.Done():
+			stopTimer()
 			p.telemetryMu.Lock()
 			if p.telemetryCh == ch {
 				p.telemetryRunning.Store(false)

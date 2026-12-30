@@ -1,8 +1,12 @@
 package search
 
 import (
+	"compress/gzip"
 	"context"
+	"encoding/gob"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -787,6 +791,267 @@ func TestMonotonicDocIDAllocationAndDensifyingCompaction(t *testing.T) {
 	}
 	if ids, _ := c.Search(ctx, openSearchQuery("0010")); len(ids) != 0 {
 		t.Fatalf("Search deleted doc 10 = %v, want []", ids)
+	}
+}
+
+func TestSnapshotSaveReloadWarmRestartAndCorruptFallback(t *testing.T) {
+	ctx := t.Context()
+	snapPath := filepath.Join(t.TempDir(), "nested", "search.snap")
+
+	c1 := NewClient(Config{SnapshotPath: snapPath})
+	if err := c1.Start(ctx); err != nil {
+		t.Fatalf("c1.Start: %v", err)
+	}
+
+	d1 := Document{
+		ItemID:         101,
+		LibraryID:      1,
+		Kind:           "movie",
+		Title:          "Café Amélie",
+		OriginalTitle:  "Le Fabuleux Destin",
+		ParentalRating: 12,
+		Genres:         []string{"Comedy", "Romance"},
+		Tags:           []string{"ＡＮＩＭＥ", "Classic"},
+		EntityNames:    []string{"Audrey Tautou"},
+	}
+	d2 := Document{
+		ItemID:         102,
+		LibraryID:      2,
+		Kind:           "series",
+		Title:          "进击的巨人 最终季",
+		OriginalTitle:  "進撃の巨人",
+		ParentalRating: 18,
+		Genres:         []string{"Action"},
+		Tags:           []string{"NSFW"},
+		EntityNames:    []string{"宫崎骏"},
+	}
+	d3 := makeTestDoc(103, "Deleted Film")
+
+	if err := c1.InsertBatch(ctx, []Document{d1, d2, d3}, false); err != nil {
+		t.Fatalf("c1.InsertBatch: %v", err)
+	}
+	if err := c1.DeleteItems(ctx, []int64{103}, false); err != nil {
+		t.Fatalf("c1.DeleteItems: %v", err)
+	}
+	const wm1 int64 = 1700000005000
+	if err := c1.SetWatermark(ctx, wm1, true, true); err != nil {
+		t.Fatalf("c1.SetWatermark: %v", err)
+	}
+	if _, err := os.Stat(snapPath); err != nil {
+		t.Fatalf("expected snapshot at %s: %v", snapPath, err)
+	}
+	if _, err := os.Stat(snapPath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("unexpected lingering temp snapshot file: %v", err)
+	}
+
+	// Capture extraLen before restart to verify tags are never double-counted on reload.
+	c1.indexMu.RLock()
+	origExtraLen101 := c1.idx.docs[c1.idx.itemToDoc[101]].extraLen
+	origExtraLen102 := c1.idx.docs[c1.idx.itemToDoc[102]].extraLen
+	c1.indexMu.RUnlock()
+
+	// Advance watermark without commit (simulating an idle 5-min sweep), then Close must flush it once.
+	const wm2 int64 = 1700000305000
+	if err := c1.SetWatermark(ctx, wm2, true, false); err != nil {
+		t.Fatalf("c1.SetWatermark(commit=false): %v", err)
+	}
+	if err := c1.Close(ctx); err != nil {
+		t.Fatalf("c1.Close: %v", err)
+	}
+
+	// Restart into a brand-new Client reading the persisted snapshot.
+	c2 := NewClient(Config{SnapshotPath: snapPath})
+	if err := c2.Start(ctx); err != nil {
+		t.Fatalf("c2.Start: %v", err)
+	}
+	defer func() { _ = c2.Close(context.Background()) }()
+
+	if !c2.Ready() {
+		t.Fatal("c2 must be Ready immediately after warm snapshot Start")
+	}
+	if wm, ready := c2.PersistedWatermark(); wm != wm2 || !ready {
+		t.Fatalf("c2.PersistedWatermark = (%d, %v), want (%d, true)", wm, ready, wm2)
+	}
+	st, err := c2.Stats(ctx)
+	if err != nil || st.DocCount != 2 || st.LastIndexedAtMS != wm2 || !st.Ready {
+		t.Fatalf("c2.Stats = (%+v, %v), want 2 docs watermark=%d ready=true", st, err, wm2)
+	}
+
+	c2.indexMu.RLock()
+	reloadedExtraLen101 := c2.idx.docs[c2.idx.itemToDoc[101]].extraLen
+	reloadedExtraLen102 := c2.idx.docs[c2.idx.itemToDoc[102]].extraLen
+	c2.indexMu.RUnlock()
+	if reloadedExtraLen101 != origExtraLen101 || reloadedExtraLen102 != origExtraLen102 {
+		t.Fatalf("extraLen mismatch after reload: got (%d, %d), want (%d, %d)",
+			reloadedExtraLen101, reloadedExtraLen102, origExtraLen101, origExtraLen102)
+	}
+
+	for _, tc := range []struct {
+		q    string
+		want []int64
+	}{
+		{"café", []int64{101}},
+		{"fabuleux", []int64{101}},
+		{"Tautou", []int64{101}},
+		{"romance", []int64{101}},
+		{"anime", []int64{101}},
+		{"巨人", []int64{102}},
+		{"宫崎", []int64{102}},
+		{"Deleted Film", nil},
+	} {
+		got, err := c2.Search(ctx, openSearchQuery(tc.q))
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Fatalf("reloaded Search(%q) = (%v, %v), want %v", tc.q, got, err, tc.want)
+		}
+	}
+
+	// Verify RBAC BlockedTags and MaxParentalRating work identically after reload.
+	got, err := c2.Search(ctx, SearchQuery{
+		Q:      "cafe",
+		Access: AccessFilter{AllLibraries: true, BlockedTags: []string{"anime"}},
+		Limit:  10,
+	})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("blocked tag search after reload = (%v, %v), want empty", got, err)
+	}
+	max12 := int16(12)
+	got, err = c2.Search(ctx, SearchQuery{
+		Q:      "巨人",
+		Access: AccessFilter{AllLibraries: true, MaxParentalRating: &max12},
+		Limit:  10,
+	})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("parental rating search after reload = (%v, %v), want empty", got, err)
+	}
+
+	// Corrupt snapshot must fall back cleanly to cold empty index without failing Start.
+	if err := os.WriteFile(snapPath, []byte("not-a-gzip-snapshot"), 0o644); err != nil {
+		t.Fatalf("corrupt write: %v", err)
+	}
+	c3 := NewClient(Config{SnapshotPath: snapPath})
+	if err := c3.Start(ctx); err != nil {
+		t.Fatalf("c3.Start on corrupt snapshot must not fail, got: %v", err)
+	}
+	defer func() { _ = c3.Close(context.Background()) }()
+	if c3.Ready() {
+		t.Fatal("c3 must not be Ready after corrupt snapshot fallback")
+	}
+	if wm, ready := c3.PersistedWatermark(); wm != 0 || ready {
+		t.Fatalf("c3.PersistedWatermark = (%d, %v), want (0, false)", wm, ready)
+	}
+	if st3, _ := c3.Stats(ctx); st3.DocCount != 0 {
+		t.Fatalf("c3.Stats.DocCount = %d, want 0", st3.DocCount)
+	}
+
+	// Unsupported version snapshot must also fall back cleanly.
+	f, err := os.Create(snapPath)
+	if err != nil {
+		t.Fatalf("create version-mismatch snapshot: %v", err)
+	}
+	gw := gzip.NewWriter(f)
+	if err := gob.NewEncoder(gw).Encode(indexSnapshot{
+		Version:       99,
+		SchemaVersion: SchemaVersion,
+		WatermarkMS:   wm2,
+		Docs:          []Document{d1},
+	}); err != nil {
+		t.Fatalf("encode bad version: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close file: %v", err)
+	}
+
+	c4 := NewClient(Config{SnapshotPath: snapPath})
+	if err := c4.Start(ctx); err != nil {
+		t.Fatalf("c4.Start on unsupported version must not fail, got: %v", err)
+	}
+	defer func() { _ = c4.Close(context.Background()) }()
+	if c4.Ready() {
+		t.Fatal("c4 must not be Ready after version mismatch fallback")
+	}
+	if st4, _ := c4.Stats(ctx); st4.DocCount != 0 {
+		t.Fatalf("c4.Stats.DocCount = %d, want 0", st4.DocCount)
+	}
+}
+
+func TestDeferredMultiPageCompactionRunsOnceAtSweepEnd(t *testing.T) {
+	ctx := t.Context()
+	snapPath := filepath.Join(t.TempDir(), "sweep.snap")
+	c := NewClient(Config{SnapshotPath: snapPath})
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = c.Close(context.Background()) }()
+
+	const total = 1600
+	seed := make([]Document, total)
+	for i := range total {
+		seed[i] = makeTestDoc(int64(i+1), fmt.Sprintf("SweepSeed Common Term %04d", i+1))
+	}
+	if err := c.InsertBatch(ctx, seed, false); err != nil {
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := c.SetWatermark(ctx, 1000, true, true); err != nil {
+		t.Fatalf("seed SetWatermark: %v", err)
+	}
+
+	// Simulate 4 intermediate sweep pages of 350 upserts each (1400 tombstones > compactDirtyAllTombstones).
+	for page := range 4 {
+		batch := make([]Document, 350)
+		for i := range batch {
+			id := int64(page*350 + i + 1)
+			batch[i] = makeTestDoc(id, fmt.Sprintf("SweepUpdated Page%d Item%04d", page, id))
+		}
+		if err := c.UpsertBatch(ctx, batch, false); err != nil {
+			t.Fatalf("page %d UpsertBatch: %v", page, err)
+		}
+		wm := int64(2000 + page*1000)
+		if err := c.SetWatermarkDeferred(ctx, wm, true, true); err != nil {
+			t.Fatalf("page %d SetWatermarkDeferred: %v", page, err)
+		}
+		if got := c.compactionCount.Load(); got != 0 {
+			t.Fatalf("page %d triggered compaction prematurely (%d)", page, got)
+		}
+		if gotWM, ready := c.PersistedWatermark(); gotWM != wm || !ready {
+			t.Fatalf("page %d PersistedWatermark = (%d, %v), want (%d, true)", page, gotWM, ready, wm)
+		}
+		// New docs must already be visible to live readers during the sweep.
+		checkID := int64(page*350 + 1)
+		if ids, _ := c.Search(ctx, openSearchQuery(fmt.Sprintf("Item%04d", checkID))); !slices.Equal(ids, []int64{checkID}) {
+			t.Fatalf("page %d live search for %d = %v, want [%d]", page, checkID, ids, checkID)
+		}
+	}
+
+	// Final sweep commit with zero new pending ops must run dense compaction ONCE.
+	if err := c.SetWatermark(ctx, 9000, true, true); err != nil {
+		t.Fatalf("final SetWatermark: %v", err)
+	}
+	if c.compactionCount.Load() != 1 || c.denseCompactions.Load() != 1 {
+		t.Fatalf("expected 1 dense compaction at sweep end, got compactions=%d dense=%d",
+			c.compactionCount.Load(), c.denseCompactions.Load())
+	}
+	c.indexMu.RLock()
+	gotDocsLen := len(c.idx.docs)
+	gotDocCount := c.idx.docCount
+	gotTombstones := len(c.idx.tombstonedSlots)
+	assertPostingListsStrictlySorted(t, c.idx, true)
+	c.indexMu.RUnlock()
+	if gotDocCount != total || gotDocsLen != total || gotTombstones != 0 {
+		t.Fatalf("post-sweep dense state: docCount=%d len(docs)=%d tombstones=%d, want (%d, %d, 0)",
+			gotDocCount, gotDocsLen, gotTombstones, total, total)
+	}
+
+	// DeleteExistingItems returns 0 for already-absent IDs without mutating or queueing a commit.
+	revBefore := c.revision.Load()
+	n, err := c.DeleteExistingItems(ctx, []int64{999991, 999992}, true)
+	if err != nil || n != 0 {
+		t.Fatalf("DeleteExistingItems(absent) = (%d, %v), want (0, nil)", n, err)
+	}
+	if c.revision.Load() != revBefore {
+		t.Fatalf("absent DeleteExistingItems unexpectedly advanced revision %d -> %d", revBefore, c.revision.Load())
 	}
 }
 

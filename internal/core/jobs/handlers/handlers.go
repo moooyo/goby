@@ -49,6 +49,7 @@ type Deps struct {
 	StagePreviews         ingest.StagePreviewStore
 	Analyzer              *media.Analyzer
 	Subtitles             *media.SubtitlePipeline
+	BlobGC                func(ctx context.Context) (blob.GCStats, error)
 }
 
 // classifyStorageErr marks deterministic path confinement and invalid-path
@@ -261,6 +262,7 @@ func RegisterAll(deps Deps) {
 				LibraryID: payload.LibraryID,
 				ItemIDs:   itemIDs,
 				AssetIDs:  []int64{payload.AssetID},
+				AssetOnly: true,
 				Reason:    "subtitle_extract",
 			})
 		}
@@ -301,6 +303,24 @@ func RegisterAll(deps Deps) {
 		return classifyStorageErr(deps.Analyzer.RunMediaAnalysis(ctx, payload, deps.TargetResolver, deps.ExternalSubtitleStore))
 	})
 
+	deps.Runner.Register(jobs.KindBlobGC, func(ctx context.Context, _ jobs.Job) error {
+		if deps.BlobGC == nil {
+			return nil
+		}
+		stats, err := deps.BlobGC(ctx)
+		if err != nil {
+			return err
+		}
+		if deps.Logger != nil {
+			deps.Logger.Info("blob gc completed",
+				"live_keys", stats.LiveKeyCount,
+				"deleted", stats.Deleted,
+				"reclaimed_bytes", stats.ReclaimedBytes,
+				"duration_ms", stats.Duration.Milliseconds(),
+			)
+		}
+		return nil
+	})
 }
 
 // applyLibraryScanCatalogRefresh refreshes local catalog caches after a library
@@ -630,10 +650,11 @@ func reconcileStagePreviews(ctx context.Context, deps Deps, target ingest.Librar
 			deps.Notifier.NotifyCatalogChanged(ctx, catalog.CatalogDelta{
 				LibraryID: target.LibraryID,
 				ItemIDs:   changedItems,
+				AssetOnly: true,
 				Reason:    "stage_previews",
 			})
 		} else if deps.Catalog != nil {
-			_ = deps.Catalog.RefreshItems(ctx, target.LibraryID, changedItems)
+			deps.Catalog.RefreshAssetItems(target.LibraryID, changedItems)
 		}
 	}
 	return nil
@@ -997,6 +1018,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 				LibraryID: libraryID,
 				ItemIDs:   itemIDs,
 				AssetIDs:  []int64{assetID},
+				AssetOnly: true,
 				Reason:    reason,
 			})
 		}

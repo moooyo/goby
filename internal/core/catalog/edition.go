@@ -8,7 +8,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 var ErrEditionConflict = errors.New("catalog: version moved, changed or has no undo history")
@@ -39,29 +38,32 @@ func (s *Service) UpdateEdition(ctx context.Context, itemID, versionID, revision
 	if err != nil {
 		return EditionState{}, err
 	}
-	s.InvalidateDetail(itemID)
-	s.notifyCatalogChanged(ctx, CatalogDelta{LibraryID: libraryID, ItemIDs: []int64{itemID}, Reason: "edition"})
+	if s.notifier != nil {
+		s.notifyCatalogChanged(ctx, CatalogDelta{LibraryID: libraryID, ItemIDs: []int64{itemID}, Reason: "edition"})
+	} else {
+		s.InvalidateItemInLibrary(libraryID, itemID)
+	}
 	return state, nil
 }
 
 func (r *PGRepository) UpdateEdition(ctx context.Context, itemID, versionID, revision int64, key string, undo bool) (EditionState, int64, error) {
+	if err := r.ensurePool(); err != nil {
+		return EditionState{}, 0, err
+	}
 	var state EditionState
 	var libraryID int64
-	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `UPDATE media_versions AS v SET
-			edition_key = CASE WHEN $5 THEN v.previous_edition_key ELSE $4 END,
-			previous_edition_key = CASE WHEN $5 THEN NULL ELSE v.edition_key END,
-			edition_revision = v.edition_revision + 1
-		FROM catalog_items i WHERE i.id = $1 AND v.item_id = i.id AND v.id = $2 AND v.edition_revision = $3
-		AND (($5 AND v.previous_edition_key IS NOT NULL) OR (NOT $5 AND v.edition_key <> $4))
-		RETURNING i.library_id,v.edition_key,v.edition_revision,v.previous_edition_key IS NOT NULL`, itemID, versionID, revision, key, undo).Scan(&libraryID, &state.Key, &state.Revision, &state.CanUndo)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrEditionConflict
-		}
-		if err != nil {
-			return err
-		}
-		return pg.TouchSearchUpdatedAtTx(ctx, tx, []int64{itemID})
-	})
-	return state, libraryID, err
+	err := r.pool.QueryRow(ctx, `UPDATE media_versions AS v SET
+		edition_key = CASE WHEN $5 THEN v.previous_edition_key ELSE $4 END,
+		previous_edition_key = CASE WHEN $5 THEN NULL ELSE v.edition_key END,
+		edition_revision = v.edition_revision + 1
+	FROM catalog_items i WHERE i.id = $1 AND v.item_id = i.id AND v.id = $2 AND v.edition_revision = $3
+	AND (($5 AND v.previous_edition_key IS NOT NULL) OR (NOT $5 AND v.edition_key <> $4))
+	RETURNING i.library_id,v.edition_key,v.edition_revision,v.previous_edition_key IS NOT NULL`, itemID, versionID, revision, key, undo).Scan(&libraryID, &state.Key, &state.Revision, &state.CanUndo)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return EditionState{}, 0, ErrEditionConflict
+	}
+	if err != nil {
+		return EditionState{}, 0, err
+	}
+	return state, libraryID, nil
 }

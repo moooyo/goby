@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/moooyo/goby/internal/kernel/cache"
 	"github.com/moooyo/goby/internal/kernel/playstateoverlay"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 )
@@ -116,6 +117,11 @@ type detailFlightKey struct {
 	epoch  uint64
 }
 
+type genresFlightKey struct {
+	libraryID int64
+	epoch     uint64
+}
+
 // Service serves protocol-neutral catalog queries directly against the backing
 // Repository (PostgreSQL 17 in production) while owning DetailCache for hot
 // ItemDetail reads, HomeCache as the single generation-fenced Home shelf cache,
@@ -150,12 +156,16 @@ type Service struct {
 	cachedLibsLoaded bool
 	libsEpoch        uint64
 
-	genresMu    sync.RWMutex
-	libGenres   map[int64][]string
-	genresEpoch uint64
+	genresMu       sync.RWMutex
+	libGenres      map[int64][]string
+	libGenresEpoch map[int64]uint64
+	allGenresEpoch uint64
+	genresFlights  singleflight.Group[genresFlightKey, []string]
 
 	detailFlight      *singleflight.Group[detailFlightKey, *ItemDetail]
 	batchDetailFlight *singleflight.Group[string, map[int64]*ItemDetail]
+	entityCache       *cache.ShardedSIEVE[entityListCacheKey, cachedEntityPage]
+	entityFlight      *singleflight.Group[entityListCacheKey, cachedEntityPage]
 }
 
 // NewService creates a catalog Service backed by repo.
@@ -172,8 +182,11 @@ func NewService(repo Repository) *Service {
 		facetsFlight:       singleflight.New[facetsFlightKey, CatalogFacets](singleflightLoadTimeout),
 		recsStaticFlight:   singleflight.New[recsStaticFlightKey, []ItemSummary](singleflightLoadTimeout),
 		recsUserFlight:     singleflight.New[recsUserFlightKey, []ItemSummary](singleflightLoadTimeout),
+		genresFlights:      singleflight.Group[genresFlightKey, []string]{Timeout: singleflightLoadTimeout},
 		detailFlight:       singleflight.New[detailFlightKey, *ItemDetail](singleflightLoadTimeout),
 		batchDetailFlight:  singleflight.New[string, map[int64]*ItemDetail](singleflightLoadTimeout),
+		entityCache:        cache.NewShardedSIEVE[entityListCacheKey, cachedEntityPage](4, defaultEntityCacheEntries, nil),
+		entityFlight:       singleflight.New[entityListCacheKey, cachedEntityPage](singleflightLoadTimeout),
 	}
 }
 
@@ -321,20 +334,42 @@ func (s *Service) currentPlaystateGen(userID int64) uint64 {
 // InvalidateDetail evicts a single item's cached ItemDetail on catalog delta
 // events and advances only that item's library catalog generation when known.
 func (s *Service) InvalidateDetail(itemID int64) {
+	s.InvalidateItemInLibrary(0, itemID)
+}
+
+// InvalidateItemInLibrary evicts itemID from DetailCache and advances only
+// libraryID's genre cache and catalog generation when libraryID > 0 (or when
+// itemID's library was known from DetailCache), avoiding global cache wipes
+// when a cold item is not yet in DetailCache.
+func (s *Service) InvalidateItemInLibrary(libraryID, itemID int64) {
 	if s == nil {
 		return
 	}
-	var libID int64
-	if s.detailCache != nil {
-		libID, _ = s.detailCache.InvalidateItem(itemID)
+	var cachedLibID int64
+	if s.detailCache != nil && itemID > 0 {
+		cachedLibID, _ = s.detailCache.InvalidateItem(itemID)
 	}
-	if libID > 0 {
-		s.invalidateLibraryGenres(libID)
-		s.bumpLibraryCatalogGen(libID)
+	if libraryID <= 0 {
+		libraryID = cachedLibID
+	}
+	if libraryID > 0 {
+		s.invalidateLibraryGenres(libraryID)
+		s.bumpLibraryCatalogGen(libraryID)
 		return
 	}
 	s.invalidateAllGenres()
 	s.bumpGlobalCatalogGen()
+}
+
+// RefreshAssetItems evicts itemIDs from DetailCache for asset-only updates
+// (probing, analysis, markers, external subtitles) without invalidating library
+// genres or bumping catalog/Home cache generations.
+func (s *Service) RefreshAssetItems(libraryID int64, itemIDs []int64) {
+	_ = libraryID
+	if s == nil || s.detailCache == nil || len(itemIDs) == 0 {
+		return
+	}
+	s.detailCache.invalidateItems(itemIDs)
 }
 
 // InvalidateLibraryDetails evicts all cached ItemDetails belonging to libraryID.
@@ -455,12 +490,16 @@ func (s *Service) invalidateNavigation() {
 	s.libsMu.Unlock()
 }
 
+func (s *Service) genreEpochForLibraryLocked(libraryID int64) uint64 {
+	return s.allGenresEpoch + s.libGenresEpoch[libraryID]
+}
+
 func (s *Service) invalidateAllGenres() {
 	if s == nil {
 		return
 	}
 	s.genresMu.Lock()
-	s.genresEpoch++
+	s.allGenresEpoch++
 	clear(s.libGenres)
 	s.genresMu.Unlock()
 }
@@ -474,7 +513,10 @@ func (s *Service) invalidateLibraryGenres(libraryID int64) {
 		return
 	}
 	s.genresMu.Lock()
-	s.genresEpoch++
+	if s.libGenresEpoch == nil {
+		s.libGenresEpoch = make(map[int64]uint64, 8)
+	}
+	s.libGenresEpoch[libraryID]++
 	delete(s.libGenres, libraryID)
 	s.genresMu.Unlock()
 }

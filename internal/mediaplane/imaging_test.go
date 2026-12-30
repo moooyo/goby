@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1323,12 +1324,13 @@ func TestArtworkDiskCacheSurvivesServiceRestartAndBoundsSize(t *testing.T) {
 		t.Fatalf("expected warm disk hit to promote into svc2.artworkL2, stats=%+v", st)
 	}
 
-	// 3. Verify artworkDiskCache enforces maxBytes budget with oldest-entry eviction.
+	// 3. Verify artworkDiskCache enforces maxBytes budget with async oldest-entry eviction.
 	boundedDir := t.TempDir()
 	dc, err := newArtworkDiskCache(boundedDir, 2048)
 	if err != nil {
 		t.Fatalf("newArtworkDiskCache: %v", err)
 	}
+	defer dc.close()
 	k1 := deriveImageCacheHex(imgCacheKey{blobKey: posterKey, maxW: 240, quality: 85, outFormat: "webp"})
 	k2 := deriveImageCacheHex(imgCacheKey{blobKey: posterKey, maxW: 360, quality: 85, outFormat: "webp"})
 	k3 := deriveImageCacheHex(imgCacheKey{blobKey: posterKey, maxW: 480, quality: 85, outFormat: "webp"})
@@ -1336,14 +1338,89 @@ func TestArtworkDiskCacheSurvivesServiceRestartAndBoundsSize(t *testing.T) {
 	time.Sleep(2 * time.Millisecond)
 	dc.put(k2, bytes.Repeat([]byte{0x22}, 1024))
 	time.Sleep(2 * time.Millisecond)
-	dc.put(k3, bytes.Repeat([]byte{0x33}, 1024)) // exceeds 2048 -> evicts oldest (k1) down to <= 1638
+	dc.put(k3, bytes.Repeat([]byte{0x33}, 1024)) // exceeds 2048 -> async worker evicts oldest (k1) down to <= 1638
 
-	if _, ok := dc.get(k1); ok {
-		t.Fatal("expected oldest entry k1 to be evicted when exceeding maxBytes")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, ok := dc.get(k1); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expected oldest entry k1 to be evicted asynchronously when exceeding maxBytes")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if got, ok := dc.get(k3); !ok || len(got) != 1024 || got[0] != 0x33 {
 		t.Fatalf("expected newest entry k3 to survive eviction, ok=%v len=%d", ok, len(got))
 	}
+}
+
+func TestArtworkDiskCacheAsyncLoadZeroOpenMissAndClose(t *testing.T) {
+	dir := t.TempDir()
+	kPre := strings.Repeat("a", 64)
+	prePath := filepath.Join(dir, kPre[0:2], kPre[2:4], kPre+".img")
+	if err := os.MkdirAll(filepath.Dir(prePath), 0o750); err != nil {
+		t.Fatalf("mkdir pre: %v", err)
+	}
+	preBytes := []byte("pre-populated-artwork-derivative")
+	if err := os.WriteFile(prePath, preBytes, 0o640); err != nil {
+		t.Fatalf("write pre: %v", err)
+	}
+
+	dc, err := newArtworkDiskCache(dir, 1<<20)
+	if err != nil {
+		t.Fatalf("newArtworkDiskCache: %v", err)
+	}
+	defer dc.close()
+
+	// Warm hit works immediately even before/during background loadExisting.
+	if got, ok := dc.get(kPre); !ok || !bytes.Equal(got, preBytes) {
+		t.Fatalf("immediate warm get = (%q, %v), want hit", string(got), ok)
+	}
+
+	// Wait for background indexing to finish.
+	deadline := time.Now().Add(2 * time.Second)
+	for !dc.loaded.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for artworkDiskCache background loadExisting")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Once loaded, get() checks in-memory entries FIRST and never opens disk on miss:
+	// placing an untracked file directly on disk must still miss with 0 open() calls.
+	kUntracked := strings.Repeat("b", 64)
+	untrackedPath := filepath.Join(dir, kUntracked[0:2], kUntracked[2:4], kUntracked+".img")
+	if err := os.MkdirAll(filepath.Dir(untrackedPath), 0o750); err != nil {
+		t.Fatalf("mkdir untracked: %v", err)
+	}
+	if err := os.WriteFile(untrackedPath, []byte("untracked"), 0o640); err != nil {
+		t.Fatalf("write untracked: %v", err)
+	}
+	if _, ok := dc.get(kUntracked); ok {
+		t.Fatal("expected loaded artworkDiskCache.get to miss untracked key without opening disk")
+	}
+
+	// Stale entry on disk (externally removed) cleans up map entry and totalBytes cleanly.
+	kLive := strings.Repeat("c", 64)
+	dc.put(kLive, []byte("live-entry"))
+	if err := os.Remove(dc.filePath(kLive)); err != nil {
+		t.Fatalf("remove live file: %v", err)
+	}
+	if _, ok := dc.get(kLive); ok {
+		t.Fatal("expected externally removed artwork file to miss")
+	}
+	dc.mu.Lock()
+	_, stillPresent := dc.entries[kLive]
+	totalAfter := dc.totalBytes
+	dc.mu.Unlock()
+	if stillPresent || totalAfter != int64(len(preBytes)) {
+		t.Fatalf("stale entry cleanup failed: stillPresent=%v totalBytes=%d want=%d", stillPresent, totalAfter, len(preBytes))
+	}
+
+	// close() is idempotent.
+	dc.close()
+	dc.close()
 }
 
 type gatedBlobStore struct {

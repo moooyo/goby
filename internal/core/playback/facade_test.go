@@ -1259,3 +1259,134 @@ func TestFacadeProbePendingForPlaybackScopesToTargetVersionAndAsset(t *testing.T
 		}
 	})
 }
+
+type probeCacheCheckRepo struct {
+	stubCatalogRepo
+	homeCalls    int
+	genreQueries map[int64]int
+	detailCalls  map[int64]int
+}
+
+func (r *probeCacheCheckRepo) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
+	return []catalog.LibraryView{
+		{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie},
+		{ID: 2, Name: "TV", Kind: catalog.LibraryKindTV},
+	}, nil
+}
+
+func (r *probeCacheCheckRepo) GetItemDetail(ctx context.Context, itemID int64) (*catalog.ItemDetail, error) {
+	if r.detailCalls == nil {
+		r.detailCalls = make(map[int64]int)
+	}
+	r.detailCalls[itemID]++
+	return r.stubCatalogRepo.GetItemDetail(ctx, itemID)
+}
+
+func (r *probeCacheCheckRepo) QueryHome(context.Context, catalog.UserAccess, []int64, int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
+	r.homeCalls++
+	return nil, nil, nil, nil
+}
+
+func (r *probeCacheCheckRepo) QueryLibraryGenres(_ context.Context, libraryID int64) ([]string, error) {
+	if r.genreQueries == nil {
+		r.genreQueries = make(map[int64]int)
+	}
+	r.genreQueries[libraryID]++
+	return []string{"sci-fi"}, nil
+}
+
+func (r *probeCacheCheckRepo) QueryCatalogSuggestionsWithGenres(_ context.Context, _ catalog.UserAccess, _ string, genres []string, _ bool) ([]catalog.CatalogSuggestion, error) {
+	out := make([]catalog.CatalogSuggestion, 0, len(genres))
+	for _, g := range genres {
+		out = append(out, catalog.CatalogSuggestion{Kind: "genre", Name: g})
+	}
+	return out, nil
+}
+
+func TestOnDemandProbeDoesNotWipeGlobalOrLibraryHomeAndGenreCaches(t *testing.T) {
+	ctx := context.Background()
+	audio := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true}}
+	pendingAsset := mkTestAsset(801, 1, "mp4", "h264", 1920, 1080, 8, 120_000, audio, nil)
+	pendingAsset.ProbeSource = "pending"
+	probedAsset := pendingAsset
+	probedAsset.ProbeSource = "rust"
+
+	repo := &probeCacheCheckRepo{
+		stubCatalogRepo: stubCatalogRepo{
+			details: map[int64]*catalog.ItemDetail{
+				88: {
+					ItemSummary: catalog.ItemSummary{ID: 88, LibraryID: 1, Kind: catalog.KindMovie, Title: "Pending Film"},
+					Versions:    []catalog.MediaVersion{{ID: 1, ItemID: 88, IsDefault: true, Assets: []catalog.MediaAsset{pendingAsset}}},
+				},
+				99: {
+					ItemSummary: catalog.ItemSummary{ID: 99, LibraryID: 2, Kind: catalog.KindMovie, Title: "Other Library Film"},
+				},
+			},
+		},
+	}
+	catSvc := catalog.NewService(repo)
+	lib1Access := catalog.UserAccess{UserID: 1, AllowedLibraries: map[int64]struct{}{1: {}}}
+	lib2Access := catalog.UserAccess{UserID: 2, AllowedLibraries: map[int64]struct{}{2: {}}}
+	allAccess := catalog.UserAccess{UserID: 3, AllLibraries: true}
+
+	// Warm HomeCache for all 3 users, genre caches for both libraries, and item 99 detailCache.
+	for _, acc := range []catalog.UserAccess{lib1Access, lib2Access, allAccess} {
+		if _, err := catSvc.Home(ctx, acc, 10); err != nil {
+			t.Fatalf("warm Home: %v", err)
+		}
+	}
+	if _, err := catSvc.SearchCatalogSuggestions(ctx, allAccess, "sci"); err != nil {
+		t.Fatalf("warm SearchCatalogSuggestions: %v", err)
+	}
+	if _, err := catSvc.GetDetailStatic(ctx, allAccess, 99); err != nil {
+		t.Fatalf("warm GetDetailStatic(99): %v", err)
+	}
+
+	fac := NewSessionFacade(FacadeConfig{
+		Catalog: catSvc,
+		Tickets: &stubTicketMinter{},
+		OnDemandProber: func(_ context.Context, _ *catalog.ItemDetail) bool {
+			// Simulate EnsureAssetProbedEx already updating PG and evicting item 88
+			// before facade.probePendingForPlayback runs its post-probe refresh.
+			repo.details[88] = &catalog.ItemDetail{
+				ItemSummary: catalog.ItemSummary{ID: 88, LibraryID: 1, Kind: catalog.KindMovie, Title: "Pending Film"},
+				Versions:    []catalog.MediaVersion{{ID: 1, ItemID: 88, IsDefault: true, Assets: []catalog.MediaAsset{probedAsset}}},
+			}
+			catSvc.RefreshAssetItems(1, []int64{88})
+			return true
+		},
+	})
+
+	res, err := fac.PlanSingle(ctx, SingleSessionRequest{
+		Protocol:  "native",
+		Principal: identity.Principal{SessionID: 1, User: identity.User{ID: 3, AllowTranscode: true}},
+		Access:    allAccess,
+		ItemID:    88,
+		Client:    ClientCapability{Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+	})
+	if err != nil || res.Asset.ProbeSource != "rust" {
+		t.Fatalf("PlanSingle after on-demand probe = (%+v, %v), want ProbeSource=rust", res, err)
+	}
+
+	// Verify zero HomeCache, genre cache, or unrelated DetailCache wipes.
+	for _, acc := range []catalog.UserAccess{lib1Access, lib2Access, allAccess} {
+		if _, err := catSvc.Home(ctx, acc, 10); err != nil {
+			t.Fatalf("post-probe Home: %v", err)
+		}
+	}
+	if _, err := catSvc.SearchCatalogSuggestions(ctx, allAccess, "sci"); err != nil {
+		t.Fatalf("post-probe SearchCatalogSuggestions: %v", err)
+	}
+	if _, err := catSvc.GetDetailStatic(ctx, allAccess, 99); err != nil {
+		t.Fatalf("post-probe GetDetailStatic(99): %v", err)
+	}
+	if repo.homeCalls != 3 {
+		t.Fatalf("on-demand probe wiped HomeCache: homeCalls=%d, want 3", repo.homeCalls)
+	}
+	if repo.genreQueries[1] != 1 || repo.genreQueries[2] != 1 {
+		t.Fatalf("on-demand probe wiped libGenres: genreQueries=%v, want {1:1 2:1}", repo.genreQueries)
+	}
+	if repo.detailCalls[99] != 1 {
+		t.Fatalf("on-demand probe evicted unrelated item 99: detailCalls[99]=%d, want 1", repo.detailCalls[99])
+	}
+}

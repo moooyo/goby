@@ -657,9 +657,13 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		Auth:                httpedge.AuthAdmin,
 		AuditAction:         "library.reprobe",
 		DecodeErrorMessage:  "invalid library reprobe payload",
-		PathParams:          []httpedge.ParamSpec{idParam("libraryId")},
-		QueryParams:         []httpedge.ParamSpec{{Name: "scope", Type: "string", Enum: reprobeScopes}, {Name: "limit", Type: "integer"}},
-		RequestBody:         ReprobeLibraryRequest{},
+		PathParams: []httpedge.ParamSpec{idParam("libraryId")},
+		QueryParams: []httpedge.ParamSpec{
+			{Name: "scope", Type: "string", Enum: reprobeScopes},
+			{Name: "limit", Type: "integer"},
+			{Name: "after_asset_id", Type: "integer", Format: "int64"},
+		},
+		RequestBody: ReprobeLibraryRequest{},
 		RequestBodyOptional: true,
 		SuccessStatus:       http.StatusAccepted,
 		Responses: []httpedge.ResponseSpec{

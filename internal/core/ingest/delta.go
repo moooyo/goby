@@ -414,9 +414,17 @@ func mergeSubScanStats(dst *ScanStats, touched *touchedItemSet, sub ScanStats) {
 	if len(sub.ItemIDs) == 0 && (sub.Upserted > 0 || sub.Relocated > 0) {
 		touched.overflow = true
 		touched.ids = nil
-		return
+	} else {
+		for _, id := range sub.ItemIDs {
+			touched.add(id)
+		}
 	}
-	for _, id := range sub.ItemIDs {
-		touched.add(id)
+	if len(sub.AssetIDs) == 0 && (sub.Upserted > 0 || sub.Relocated > 0) {
+		touched.assetOverflow = true
+		touched.assetIDs = nil
+	} else {
+		for _, id := range sub.AssetIDs {
+			touched.addAsset(id)
+		}
 	}
 }
