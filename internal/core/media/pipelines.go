@@ -75,6 +75,7 @@ func BuildPipelines(cfg PipelinesConfig) Pipelines {
 			BGPool:          cfg.BGPool,
 			RangeProxy:      cfg.RangeProxy,
 			AttachmentStore: attStore,
+			AssetResolver:   cfg.AssetResolver,
 			Logger:          cfg.Logger,
 		}),
 		AssetItemIDResolver: itemIDResolver,

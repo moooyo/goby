@@ -518,3 +518,136 @@ func TestNonDirectAssetRequestResolvesAssetMetaOnce(t *testing.T) {
 		}
 	})
 }
+
+type countingBuildIndexRemuxEngine struct {
+	RemuxEngine
+	buildIndexCalls atomic.Int32
+}
+
+func (e *countingBuildIndexRemuxEngine) BuildIndex(ctx context.Context, input RemuxInput, gridMS int64, videoIdx int, audioIdxs []int) (*RemuxIndex, error) {
+	e.buildIndexCalls.Add(1)
+	return e.RemuxEngine.BuildIndex(ctx, input, gridMS, videoIdx, audioIdxs)
+}
+
+func TestTranscodeMasterSkipsBuildIndexWhenNoAudioTrackCopyEligible(t *testing.T) {
+	mkvBytes := makeStubMediaBytes("TIER3-NO-COPY-", 2048)
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/tier3.mkv": mkvBytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer mem.Close()
+
+	fixture := &stubRemuxFixture{
+		Index: &RemuxIndex{
+			Container:        "mkv",
+			DurationMS:       16_000,
+			GridMS:           4000,
+			VideoStreamIndex: 0,
+			VideoTrack:       &RemuxVideoTrack{StreamIndex: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10},
+			AudioTracks: []RemuxAudioTrack{
+				{StreamIndex: 1, Codec: "dts", Channels: 6, SampleRate: 48000, Language: "eng", CMAFMuxable: false},
+				{StreamIndex: 2, Codec: "aac", Channels: 2, SampleRate: 48000, Language: "eng", CMAFMuxable: true, CodecConfig: []byte{0x11, 0x90}},
+			},
+			Segments: []RemuxSegmentEntry{{Index: 0, StartMS: 0, EndMS: 4000}},
+		},
+	}
+
+	profile := playback.EncodeVideoProfileToken(playback.ProfileSpec{
+		Label: "1080p-4m", VideoCodec: "h264", AudioCodec: "aac",
+		TargetWidth: 1920, TargetHeight: 1080, VideoBitrateBPS: 4_000_000,
+		AudioChannels: 2, SelectedAudioIdx: 1, BurnSubtitleIdx: -1,
+	})
+	audioProfile := playback.EncodeAudioProfileToken("aac", 2, 1)
+
+	t.Run("all_audio_requires_transcode_skips_BuildIndex", func(t *testing.T) {
+		counting := &countingBuildIndexRemuxEngine{RemuxEngine: newFixedStubRemuxEngine(fixture)}
+		asset := AssetMeta{
+			AssetID:       9401,
+			LibraryID:     1,
+			RelPath:       "movies/tier3.mkv",
+			Container:     "mkv",
+			FileSize:      int64(len(mkvBytes)),
+			DurationMS:    16_000,
+			MediaRevision: 1,
+			Video:         &VideoTrackMeta{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10},
+			AudioTracks: []TrackMeta{
+				{Index: 1, Codec: "dts", Channels: 6, Language: "eng", IsDefault: true},
+				{Index: 2, Codec: "aac", Channels: 6, Language: "eng"}, // exceeds 2ch target -> not copy-eligible
+			},
+		}
+		svc, err := NewService(Config{
+			Signer:      newTestSigner(t),
+			RemuxEngine: counting,
+			Assets:      &mapAssetResolver{backend: mem, assets: map[int64]AssetMeta{9401: asset}},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Close()
+
+		ctx := WithTicketClaims(context.Background(), ticket.Claims{
+			AssetID:        9401,
+			MediaRevision:  1,
+			AllowTranscode: true,
+			AudioProfile:   audioProfile,
+			AudioMode:      string(playback.TrackActionTranscode),
+		})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/9401/transcode/"+profile+"/master.m3u8?ticket=tok", nil)
+		if err := svc.ServeTranscodeMaster(ctx, rec, req, 9401, profile, "ticket=tok"); err != nil {
+			t.Fatalf("ServeTranscodeMaster: %v", err)
+		}
+		if got := counting.buildIndexCalls.Load(); got != 0 {
+			t.Fatalf("BuildIndex called %d times when no audio track is copy-eligible, want 0", got)
+		}
+		if !strings.Contains(rec.Body.String(), "/hybrid/") {
+			t.Fatalf("expected transcoded audio renditions in master.m3u8:\n%s", rec.Body.String())
+		}
+	})
+
+	t.Run("copy_eligible_track_loads_index_once", func(t *testing.T) {
+		counting := &countingBuildIndexRemuxEngine{RemuxEngine: newFixedStubRemuxEngine(fixture)}
+		asset := AssetMeta{
+			AssetID:       9402,
+			LibraryID:     1,
+			RelPath:       "movies/tier3.mkv",
+			Container:     "mkv",
+			FileSize:      int64(len(mkvBytes)),
+			DurationMS:    16_000,
+			MediaRevision: 1,
+			Video:         &VideoTrackMeta{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10},
+			AudioTracks: []TrackMeta{
+				{Index: 1, Codec: "dts", Channels: 6, Language: "eng", IsDefault: true},
+				{Index: 2, Codec: "aac", Channels: 2, Language: "eng"}, // copy-eligible!
+			},
+		}
+		svc, err := NewService(Config{
+			Signer:      newTestSigner(t),
+			RemuxEngine: counting,
+			Assets:      &mapAssetResolver{backend: mem, assets: map[int64]AssetMeta{9402: asset}},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Close()
+
+		ctx := WithTicketClaims(context.Background(), ticket.Claims{
+			AssetID:        9402,
+			MediaRevision:  1,
+			AllowTranscode: true,
+			AudioProfile:   audioProfile,
+			AudioMode:      string(playback.TrackActionTranscode),
+		})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/9402/transcode/"+profile+"/master.m3u8?ticket=tok", nil)
+		if err := svc.ServeTranscodeMaster(ctx, rec, req, 9402, profile, "ticket=tok"); err != nil {
+			t.Fatalf("ServeTranscodeMaster: %v", err)
+		}
+		if got := counting.buildIndexCalls.Load(); got != 1 {
+			t.Fatalf("BuildIndex called %d times with copy-eligible track, want 1", got)
+		}
+		if !strings.Contains(rec.Body.String(), "/remux/audio-2/main.m3u8") {
+			t.Fatalf("expected copy-eligible track 2 routed to /remux/audio-2/main.m3u8:\n%s", rec.Body.String())
+		}
+	})
+}

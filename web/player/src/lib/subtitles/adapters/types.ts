@@ -83,6 +83,7 @@ export interface SubtitleAdapterMountContext {
   readonly video: HTMLVideoElement;
   readonly assHost: HTMLDivElement | null;
   readonly bitmapCanvas: HTMLCanvasElement | null;
+  readonly initialTimeSec?: number;
   readonly offsetMs: number;
   readonly bottomOffset: number;
   readonly videoFit: SubtitleVideoFitMode;

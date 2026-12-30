@@ -5,23 +5,162 @@ use std::time::Duration;
 
 use serde_json::value::RawValue;
 
-use goby_audio::{run_audio_cmaf, AudioSessionPool};
+use goby_audio::{run_audio_cmaf, run_audio_cmaf_from_packets, AudioSessionPool, RawAudioSourceSpec};
 use goby_cpu_jobs::{
-    analyze_timeline, analyze_video, bif, detect_markers, extract_subs, imaging, probe, remux,
+    analyze_timeline, analyze_video, bif, demux_cache, detect_markers, extract_subs, imaging,
+    mkv_demux, probe, remux,
 };
 use goby_font_subset::{
     parse_scan_font_names_spec, parse_subset_font_spec, run_scan_font_names, run_subset_font,
 };
 use goby_helper_wire::{
     ignore_sigpipe, parse_transcode_spec, run_worker_main, CancelState, DispatchPolicy, JobInput,
-    JobOutput, JobResult, ReadyInfo,
+    JobOutput, JobResult, JobStartPayload, ReadyInfo,
 };
-use goby_libav::{libav_version_string, set_log_level_warning};
+use goby_libav::{ffi, libav_version_string, rational, set_log_level_warning};
 
 static AUDIO_SESSION_POOL: OnceLock<Arc<AudioSessionPool>> = OnceLock::new();
 
 fn shared_audio_session_pool() -> &'static Arc<AudioSessionPool> {
     AUDIO_SESSION_POOL.get_or_init(|| Arc::new(AudioSessionPool::new()))
+}
+
+fn map_mkv_audio_codec_id(codec_name: &str) -> Option<ffi::AVCodecID> {
+    match codec_name {
+        "aac" => Some(ffi::AV_CODEC_ID_AAC),
+        "ac3" => Some(ffi::AV_CODEC_ID_AC3),
+        "eac3" => Some(ffi::AV_CODEC_ID_EAC3),
+        "dts" => Some(ffi::AV_CODEC_ID_DTS),
+        "truehd" => Some(ffi::AV_CODEC_ID_TRUEHD),
+        "mlp" => Some(ffi::AV_CODEC_ID_MLP),
+        "opus" => Some(ffi::AV_CODEC_ID_OPUS),
+        "flac" => Some(ffi::AV_CODEC_ID_FLAC),
+        "mp3" => Some(ffi::AV_CODEC_ID_MP3),
+        "vorbis" => Some(ffi::AV_CODEC_ID_VORBIS),
+        _ => None,
+    }
+}
+
+/// Pure-Rust zero-video-read MKV `audio_cmaf` fast path: reuses the worker-wide
+/// `DemuxCache` `ParsedMkv` to skip 100% of interleaved 4K video blocks and
+/// embedded font attachments, decoding only the target audio track via libavcodec.
+fn try_run_audio_cmaf_fast_mkv(
+    job: &JobStartPayload,
+    in_file: Option<&File>,
+    out_file: File,
+    arena_file: Option<File>,
+    cancel: &Arc<CancelState>,
+) -> Result<JobResult, (File, Option<File>)> {
+    if !job.input_format.is_empty() || job.input_url.contains("://") {
+        return Err((out_file, arena_file));
+    }
+    let opened_file: Option<File> = match in_file {
+        Some(_) => None,
+        None if !job.input_url.is_empty() => match File::open(&job.input_url) {
+            Ok(f) => Some(f),
+            Err(_) => return Err((out_file, arena_file)),
+        },
+        None => return Err((out_file, arena_file)),
+    };
+    let file = match (in_file, opened_file.as_ref()) {
+        (Some(f), _) => f,
+        (None, Some(f)) => f,
+        (None, None) => return Err((out_file, arena_file)),
+    };
+    let Some(demux_cache::CachedContainer::Mkv(mkv)) = demux_cache::get_or_parse_container(file)
+    else {
+        return Err((out_file, arena_file));
+    };
+
+    let track = match job.audio_stream_index {
+        Some(idx) if idx >= 0 => mkv.tracks.iter().find(|t| {
+            t.stream_index == idx && t.kind == mkv_demux::MkvTrackKind::Audio
+        }),
+        _ => mkv
+            .tracks
+            .iter()
+            .filter(|t| t.kind == mkv_demux::MkvTrackKind::Audio)
+            .find(|t| t.is_default)
+            .or_else(|| mkv.tracks.iter().find(|t| t.kind == mkv_demux::MkvTrackKind::Audio)),
+    };
+    let Some(track) = track else {
+        return Err((out_file, arena_file));
+    };
+    if matches!(
+        track.content_encoding,
+        mkv_demux::MkvContentEncoding::Unsupported
+    ) || track.channels == 0
+        || track.sample_rate == 0
+    {
+        return Err((out_file, arena_file));
+    }
+    let Some(codec_id) = map_mkv_audio_codec_id(&track.codec_name) else {
+        return Err((out_file, arena_file));
+    };
+    let extradata: &[u8] = match track.codec_name.as_str() {
+        "ac3" | "eac3" | "dts" | "truehd" | "mlp" | "mp3" => &[],
+        "flac" => {
+            if !track.raw_audio_config.is_empty() {
+                &track.raw_audio_config
+            } else {
+                &track.codec_config
+            }
+        }
+        _ => &track.codec_config,
+    };
+    if matches!(track.codec_name.as_str(), "aac" | "opus" | "vorbis") && extradata.is_empty() {
+        return Err((out_file, arena_file));
+    }
+    if unsafe { ffi::avcodec_find_decoder(codec_id) }.is_null() {
+        return Err((out_file, arena_file));
+    }
+
+    let raw = RawAudioSourceSpec {
+        stream_index: track.stream_index,
+        codec_id,
+        extradata,
+        sample_rate: track.sample_rate as i32,
+        channels: i32::from(track.channels),
+        time_base: rational(1, 1_000_000),
+    };
+
+    let res = run_audio_cmaf_from_packets(
+        job,
+        &raw,
+        out_file,
+        arena_file,
+        cancel,
+        |seek_ms, emit| {
+            let mut inner_err: Option<JobResult> = None;
+            let scan_res = mkv.scan_audio_packets_for_transcode(
+                file,
+                track,
+                seek_ms,
+                cancel,
+                |pts_us, dur_us, bytes| match emit(pts_us, dur_us, bytes) {
+                    Ok(keep) => Ok(keep),
+                    Err(e) => {
+                        inner_err = Some(e);
+                        Ok(false)
+                    }
+                },
+            );
+            if let Some(e) = inner_err {
+                return Err(e);
+            }
+            match scan_res {
+                Ok(()) => Ok(()),
+                Err(demux_cache::FastRemuxError::Canceled) => Err(JobResult::canceled(0)),
+                Err(demux_cache::FastRemuxError::Job(j)) => Err(j),
+                Err(_) => Err(JobResult::error(
+                    "read_failed",
+                    true,
+                    "MKV audio cluster scan failed",
+                )),
+            }
+        },
+    );
+    Ok(res)
 }
 
 fn execute_transcode_job(
@@ -76,7 +215,18 @@ fn execute_transcode_job(
     let in_file = input.and_then(JobInput::into_file);
     let jid = job.job_id.clone();
     let res = match job.mode.as_str() {
-        "audio_cmaf" => run_audio_cmaf(&job, audio_pool, in_file, out_file, arena_file, cancel),
+        "audio_cmaf" => match try_run_audio_cmaf_fast_mkv(
+            &job,
+            in_file.as_ref(),
+            out_file,
+            arena_file,
+            cancel,
+        ) {
+            Ok(fast_res) => fast_res,
+            Err((out_file, arena_file)) => {
+                run_audio_cmaf(&job, audio_pool, in_file, out_file, arena_file, cancel)
+            }
+        },
         other => JobResult::error(
             "unsupported",
             true,

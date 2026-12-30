@@ -57,6 +57,7 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
   private readonly abortController = new AbortController();
 
   private instance: JassubInstanceLike | null = null;
+  private instanceReady = false;
   private mountedCanvas: HTMLCanvasElement | undefined;
   private video: VideoElementWithFrameCallback | null = null;
   private resizeObserver: ResizeObserver | null = null;
@@ -131,8 +132,10 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
           libassGlyphLimit: 2048,
         });
         this.instance = instance;
+        this.instanceReady = false;
         await instance.ready;
         if (this.isAborted() || this.instance !== instance) return;
+        this.instanceReady = true;
 
         // Disconnect JASSUB's internal ResizeObserver so AssSubtitleAdapter owns
         // a single resize path (preventing duplicate libass frame renders and
@@ -239,9 +242,21 @@ export class AssSubtitleAdapter implements SubtitleAdapter {
     this.lastFrameWidth = 0;
     this.lastFrameHeight = 0;
     const inst = this.instance;
+    const wasReady = this.instanceReady;
     this.instance = null;
+    this.instanceReady = false;
     if (inst) {
       void inst.destroy().catch(() => undefined);
+      // JASSUB's destroy() awaits `this.ready` before terminating its Worker,
+      // which leaves abandoned CJK font fetches running to completion unless
+      // we terminate `_worker` directly while initialization is still in flight.
+      if (!wasReady) {
+        try {
+          inst._worker?.terminate();
+        } catch {
+          // Ignore worker teardown errors.
+        }
+      }
     }
     this.mountedCanvas?.remove();
     this.mountedCanvas = undefined;

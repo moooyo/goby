@@ -16,6 +16,7 @@ import {
   type AudioQueueState,
 } from '../lib/audioQueue.ts';
 import { Icon } from './Icons';
+import { ScrubCommitTracker } from '../lib/playbackTuning.ts';
 import { loadLocalPlaybackPrefs, saveLocalPlaybackPrefs } from '../lib/preferences.ts';
 import '../styles/music-bar.css';
 
@@ -34,33 +35,89 @@ const MusicProgressScrubber = memo(function MusicProgressScrubber({
   onSeekMs,
   registerPositionUpdater,
 }: MusicProgressScrubberProps) {
+  const scrubTrackerRef = useRef<ScrubCommitTracker | null>(null);
+  if (!scrubTrackerRef.current) {
+    scrubTrackerRef.current = new ScrubCommitTracker();
+  }
+  const scrubTracker = scrubTrackerRef.current;
   const [positionMs, setPositionMs] = useState(0);
+  const [scrubbingMs, setScrubbingMs] = useState<number | null>(null);
 
   useEffect(() => {
+    scrubTracker.reset();
+    setScrubbingMs(null);
     setPositionMs(0);
-  }, [resetKey]);
+  }, [resetKey, scrubTracker]);
 
   useEffect(() => {
-    registerPositionUpdater(setPositionMs);
+    registerPositionUpdater((ms) => {
+      if (!scrubTracker.isDragging()) {
+        setPositionMs(ms);
+      }
+    });
     return () => registerPositionUpdater(null);
-  }, [registerPositionUpdater]);
+  }, [registerPositionUpdater, scrubTracker]);
+
+  const commitSeek = useCallback(
+    (targetMs: number) => {
+      setPositionMs(targetMs);
+      onSeekMs(targetMs);
+      if (audioRef.current) {
+        audioRef.current.currentTime = msToSeconds(targetMs);
+      }
+    },
+    [audioRef, onSeekMs],
+  );
+
+  const commitActiveScrub = useCallback(() => {
+    const targetMs = scrubTracker.commitPointerDrag();
+    setScrubbingMs(null);
+    if (targetMs !== null) {
+      commitSeek(targetMs);
+    }
+  }, [scrubTracker, commitSeek]);
+
+  const displayedMs = scrubbingMs ?? positionMs;
 
   return (
     <div className="music-bar__scrubber">
-      <span>{formatTimestampMs(positionMs)}</span>
+      <span>{formatTimestampMs(displayedMs)}</span>
       <input
         type="range"
         aria-label="播放进度"
         min={0}
         max={totalMs}
         step={500}
-        value={Math.min(positionMs, totalMs)}
+        value={Math.min(displayedMs, totalMs)}
+        onPointerDown={(e) => {
+          try {
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+          } catch {
+            // Ignore synthetic pointer events without an active pointerId.
+          }
+          scrubTracker.beginPointerDrag(displayedMs);
+          setScrubbingMs(displayedMs);
+        }}
+        onPointerUp={(e) => {
+          try {
+            if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+              e.currentTarget.releasePointerCapture?.(e.pointerId);
+            }
+          } catch {
+            // Ignore pointer release errors.
+          }
+          commitActiveScrub();
+          e.currentTarget.blur();
+        }}
+        onPointerCancel={commitActiveScrub}
+        onBlur={commitActiveScrub}
         onChange={(e) => {
           const nextMs = Number(e.target.value);
-          setPositionMs(nextMs);
-          onSeekMs(nextMs);
-          if (audioRef.current) {
-            audioRef.current.currentTime = msToSeconds(nextMs);
+          const immediateTarget = scrubTracker.handleChange(nextMs);
+          if (immediateTarget !== null) {
+            commitSeek(immediateTarget);
+          } else {
+            setScrubbingMs(nextMs);
           }
         }}
       />

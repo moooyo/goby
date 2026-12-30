@@ -126,13 +126,15 @@ test('isolated unbuffered seek and buffered seek commit immediately (0ms); rapid
   );
   state = isoSeek.state;
 
-  // 3. Rapid burst inside 180ms window aborts immediately and coalesces onto 180s.
+  // 3. Rapid burst inside 320ms window (matching DOUBLE_TAP_WINDOW_MS=270ms) aborts immediately and coalesces onto 180s.
+  assert.equal(MSE_RAPID_SEEK_BURST_WINDOW_MS, 320);
+  assert.equal(MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS, 120);
   const rapid1 = step(state, {
     type: 'SEEK_REQUESTED',
     targetSec: 130,
-    nowMs: 1000 + MSE_RAPID_SEEK_BURST_WINDOW_MS - 100,
+    nowMs: 1000 + 270,
     buffered: false,
-    debounceMs: 60,
+    debounceMs: MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
   });
   assert.equal(rapid1.state.phase, 'seeking');
   assert.equal(rapid1.state.seek.pendingSec, 130);
@@ -140,14 +142,16 @@ test('isolated unbuffered seek and buffered seek commit immediately (0ms); rapid
     rapid1.effects.map((e) => e.type),
     ['ABORT_ACTIVE_PUMPS', 'SCHEDULE_SEEK_TIMER'],
   );
+  const timerEff = rapid1.effects.find((e) => e.type === 'SCHEDULE_SEEK_TIMER');
+  assert.equal(timerEff?.delayMs, 120);
   const firstIntentId = rapid1.state.seek.intentId;
 
   const rapid2 = step(rapid1.state, {
     type: 'SEEK_REQUESTED',
     targetSec: 180,
-    nowMs: 1110,
+    nowMs: 1320,
     buffered: false,
-    debounceMs: 60,
+    debounceMs: MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
   });
   assert.equal(rapid2.state.seek.pendingSec, 180);
   assert.ok(rapid2.state.seek.intentId > firstIntentId);

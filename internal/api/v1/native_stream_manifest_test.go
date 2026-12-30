@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -546,5 +549,169 @@ func TestPopulateInlineInitSegmentsWarmAndCold(t *testing.T) {
 	}
 	if warm.Audio.InitMP4B64 != wantAudB64 || warm.AudioTracks[0].InitMP4B64 != wantAudB64 {
 		t.Fatalf("audio InitMP4B64 mismatch: audio=%q track=%q want=%q", warm.Audio.InitMP4B64, warm.AudioTracks[0].InitMP4B64, wantAudB64)
+	}
+}
+
+type memSubDedupCatalogRepo struct {
+	catalog.UnimplementedRepository
+	details map[int64]*catalog.ItemDetail
+}
+
+func (r *memSubDedupCatalogRepo) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
+	return []catalog.LibraryView{{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie}}, nil
+}
+
+func (r *memSubDedupCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
+	d, ok := r.details[itemID]
+	if !ok {
+		return nil, catalog.ErrNotFound
+	}
+	return d, nil
+}
+
+func TestHandleCreatePlaybackSessionSubtitleExtractDedup(t *testing.T) {
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: bytes.Repeat([]byte("s"), 32)},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+	defer func() { _ = mpSvc.Close() }()
+
+	repo := &memSubDedupCatalogRepo{
+		details: map[int64]*catalog.ItemDetail{
+			401: {
+				ItemSummary: catalog.ItemSummary{ID: 401, LibraryID: 1, Kind: catalog.KindMovie, Title: "Anime MKV", DurationMS: 1_440_000},
+				Versions: []catalog.MediaVersion{{
+					ID: 4010, ItemID: 401, Label: "1080p", IsDefault: true,
+					Assets: []catalog.MediaAsset{{
+						ID: 601, VersionID: 4010, LibraryID: 1, RelPath: "movies/anime.mkv",
+						FileSize: 100 << 20, Container: "mkv", DurationMS: 1_440_000, MediaRevision: 1, Status: "active",
+						Streams: []catalog.MediaStream{
+							{StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+							{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, Language: "jpn", IsDefault: true},
+							{StreamIndex: 2, Kind: "subtitle", Codec: "ass", Language: "eng", IsDefault: true},
+							{StreamIndex: 3, Kind: "subtitle", Codec: "subrip", Language: "zho"},
+						},
+					}},
+				}},
+			},
+			402: {
+				ItemSummary: catalog.ItemSummary{ID: 402, LibraryID: 1, Kind: catalog.KindMovie, Title: "MovText MP4", DurationMS: 1_440_000},
+				Versions: []catalog.MediaVersion{{
+					ID: 4020, ItemID: 402, Label: "1080p", IsDefault: true,
+					Assets: []catalog.MediaAsset{{
+						ID: 602, VersionID: 4020, LibraryID: 1, RelPath: "movies/movtext.mp4",
+						FileSize: 100 << 20, Container: "mp4", DurationMS: 1_440_000, MediaRevision: 1, Status: "active",
+						Streams: []catalog.MediaStream{
+							{StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+							{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, Language: "eng", IsDefault: true},
+							{StreamIndex: 2, Kind: "subtitle", Codec: "mov_text", Language: "eng", IsDefault: true},
+						},
+					}},
+				}},
+			},
+		},
+	}
+	catSvc := catalog.NewService(repo)
+
+	enqueued := make(map[int64][]int)
+	h := NewHandler(Config{
+		NodeID:     "node-sub-dedup",
+		Catalog:    catSvc,
+		MediaPlane: mpSvc,
+		OnEmbeddedSubtitlesNeeded: func(_, _, assetID int64, _ string, _ int32, streamIndices []int) {
+			enqueued[assetID] = append([]int(nil), streamIndices...)
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC) },
+	})
+	defer func() { _ = h.Close() }()
+
+	principal := identity.Principal{
+		SessionID: 1,
+		User:      identity.User{ID: 7, Role: identity.RoleAdmin, AllowTranscode: true},
+	}
+
+	subIdx2 := 2
+	// 1. MKV with live subtitle URLs for embedded ASS + SRT (external/client ASS delivery): must NOT enqueue KindSubtitleExtract.
+	resp, err := h.handleCreatePlaybackSession(
+		httptest.NewRecorder(),
+		httptest.NewRequest(http.MethodPost, "/api/v1/playback/sessions", nil),
+		principal,
+		CreatePlaybackSessionRequest{
+			ItemID:          401,
+			PreferredSubIdx: &subIdx2,
+			Client: playback.ClientCapability{
+				Containers:  []string{"mkv", "mp4", "cmaf"},
+				VideoCodecs: []string{"h264"},
+				AudioCodecs: []string{"aac"},
+				ClientASS:   true,
+				ClientVTT:   true,
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("handleCreatePlaybackSession(MKV live): %v", err)
+	}
+	if resp.SelectedSubIdx != 2 || resp.SubtitleDelivery == playback.SubtitleBurnIn {
+		t.Fatalf("expected selected sub 2 with non-burn-in delivery, got idx=%d delivery=%q", resp.SelectedSubIdx, resp.SubtitleDelivery)
+	}
+	if len(resp.SubtitleTracks) != 2 || !strings.Contains(resp.SubtitleTracks[0].URL, "/sub/2/sub.ass") {
+		t.Fatalf("expected live /sub/2/sub.ass URL, got %+v", resp.SubtitleTracks)
+	}
+	if got := enqueued[601]; len(got) != 0 {
+		t.Fatalf("MKV with live subtitle URLs unexpectedly enqueued KindSubtitleExtract for streams %v", got)
+	}
+
+	// 2. MKV when client requires burn-in for selected ASS track 2: MUST enqueue stream 2 (not stream 3).
+	respBurn, err := h.handleCreatePlaybackSession(
+		httptest.NewRecorder(),
+		httptest.NewRequest(http.MethodPost, "/api/v1/playback/sessions", nil),
+		principal,
+		CreatePlaybackSessionRequest{
+			ItemID:          401,
+			PreferredSubIdx: &subIdx2,
+			Client: playback.ClientCapability{
+				Containers:  []string{"mp4", "cmaf"},
+				VideoCodecs: []string{"h264"},
+				AudioCodecs: []string{"aac"},
+				ClientASS:   false,
+				ClientVTT:   false,
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("handleCreatePlaybackSession(MKV burn-in): %v", err)
+	}
+	if respBurn.SubtitleDelivery != playback.SubtitleBurnIn {
+		t.Fatalf("expected burn-in delivery when client lacks ASS/VTT support, got %q", respBurn.SubtitleDelivery)
+	}
+	if got := enqueued[601]; !slices.Equal(got, []int{2}) {
+		t.Fatalf("MKV burn-in enqueued streams = %v, want [2]", got)
+	}
+
+	// 3. MP4 with embedded mov_text (no live URL): MUST still enqueue KindSubtitleExtract for stream 2.
+	if _, err := h.handleCreatePlaybackSession(
+		httptest.NewRecorder(),
+		httptest.NewRequest(http.MethodPost, "/api/v1/playback/sessions", nil),
+		principal,
+		CreatePlaybackSessionRequest{
+			ItemID: 402,
+			Client: playback.ClientCapability{
+				Containers:  []string{"mp4", "cmaf"},
+				VideoCodecs: []string{"h264"},
+				AudioCodecs: []string{"aac"},
+			},
+		},
+	); err != nil {
+		t.Fatalf("handleCreatePlaybackSession(MP4 mov_text): %v", err)
+	}
+	if got := enqueued[602]; !slices.Equal(got, []int{2}) {
+		t.Fatalf("MP4 mov_text enqueued streams = %v, want [2]", got)
 	}
 }

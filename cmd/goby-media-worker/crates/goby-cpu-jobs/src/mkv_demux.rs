@@ -127,7 +127,10 @@ const MAX_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MKV_ATTACHMENTS: usize = 1024;
 const ATTACHMENT_META_BUF_BYTES: usize = 4 * 1024;
 const CLUSTER_READ_BUF_BYTES: usize = 256 * 1024;
+const AUDIO_CLUSTER_READ_BUF_BYTES: usize = 16 * 1024;
+const SUBTITLE_CLUSTER_READ_BUF_BYTES: usize = 16 * 1024;
 const SAMPLE_CLUSTER_READ_BUF_BYTES: usize = 16 * 1024;
+const MAX_AUDIO_CUE_STALENESS_MS: i64 = 10_000;
 
 /// Returns true if the leading bytes start with the EBML header ID `0x1A 0x45 0xDF 0xA3`.
 pub fn looks_like_ebml(head: &[u8]) -> bool {
@@ -657,7 +660,7 @@ impl ParsedMkv {
     }
 
     /// Finds the best starting Cluster byte offset for seeking backward to `target_ms`.
-    fn seek_cluster_offset(&self, track_number: u64, target_ms: i64) -> u64 {
+    pub(crate) fn seek_cluster_offset(&self, track_number: u64, target_ms: i64) -> u64 {
         if target_ms <= 0 {
             return self.first_cluster_offset;
         }
@@ -675,16 +678,27 @@ impl ParsedMkv {
         if upper == 0 {
             return self.first_cluster_offset;
         }
-        // Prefer a cue matching `track_number`; otherwise fall back to the nearest cue for any track
-        // (audio tracks rarely carry dedicated CuePoints in Matroska).
+        let nearest = self.cues[upper - 1];
+        // Prefer a cue matching `track_number` only when it is near `nearest` (within 10s),
+        // preventing sparse/single t=0 audio CuePoints from triggering a full-file scan.
+        let max_stale_ticks = rescale_ticks(
+            MAX_AUDIO_CUE_STALENESS_MS,
+            1,
+            1000,
+            self.timecode_scale_ns.max(1),
+            1_000_000_000,
+        )
+        .max(0) as u64;
         if let Some(c) = self.cues[..upper]
             .iter()
             .rev()
             .find(|c| c.track_number == track_number)
         {
-            return c.cluster_file_offset;
+            if nearest.time_ticks.saturating_sub(c.time_ticks) <= max_stale_ticks {
+                return c.cluster_file_offset;
+            }
         }
-        self.cues[upper - 1].cluster_file_offset
+        nearest.cluster_file_offset
     }
 
     /// Builds a `BuildIndexResult` directly from parsed `Tracks` and `Cues`.
@@ -957,12 +971,11 @@ impl ParsedMkv {
         let has_end = spec.end_ms > spec.start_ms && !spec.is_last_segment;
         let media_time_offset = cfg.media_time_offset;
 
-        let seek_ms = if is_video {
-            spec.start_ms.max(0)
-        } else {
-            (spec.start_ms - 500).max(0)
-        };
-        let start_cluster_off = self.seek_cluster_offset(track.track_number, seek_ms);
+        // Start directly at `spec.start_ms`'s Cluster CuePoint (which `build_index` aligns
+        // to exact video Cue boundaries) so we avoid unconditionally scanning the entire
+        // preceding 4-10s GOP. If an unusually interleaved MKV places audio for `start_ms`
+        // in the prior Cluster, retry once from `(start_ms - 500).max(0)`.
+        let start_cluster_off = self.seek_cluster_offset(track.track_number, spec.start_ms.max(0));
 
         if !is_video {
             let mut writer =
@@ -972,61 +985,93 @@ impl ParsedMkv {
                     })?;
             let mut next_boundary_pts: Option<i64> = None;
 
-            let scan_res = self.scan_track_frames(
-                file,
-                track,
-                start_cluster_off,
-                target_ts,
-                false,
-                cancel,
-                |f| {
-                    if spec.start_ms > 0 && f.pts_ms < spec.start_ms - 2 {
-                        return Ok(ScanControl::Continue);
-                    }
-                    if has_end && f.pts_ms >= spec.end_ms - 2 {
-                        next_boundary_pts = Some(f.pts_scaled);
-                        return Ok(ScanControl::Stop);
-                    }
-                    let MkvFramePayload::Bytes(data) = f.payload else {
-                        return Err(FastRemuxError::Fallback);
-                    };
-                    if !data.is_empty() {
-                        // Uniformly shift media timestamps by `elst.media_time`
-                        // (`CodecDelay` in `target_ts` ticks) so Segment 0 priming
-                        // frames stay non-negative and Seg 0 -> Seg 1 has zero overlap.
-                        let media_ts = f.pts_scaled.saturating_add(media_time_offset);
-                        writer
-                            .push_sample(
-                                SampleInput {
-                                    dts: media_ts,
-                                    pts: media_ts,
-                                    duration: f.duration_scaled,
-                                    is_keyframe: f.is_keyframe,
-                                    data,
-                                },
-                                sink,
-                            )
-                            .map_err(FastRemuxError::Write)?;
-                    }
-                    Ok(ScanControl::Continue)
-                },
-            );
+            let fallback_off = if spec.start_ms > 0 {
+                let prev = self.seek_cluster_offset(track.track_number, (spec.start_ms - 500).max(0));
+                (prev < start_cluster_off).then_some(prev)
+            } else {
+                None
+            };
+            let mut active_off = start_cluster_off;
+            let mut retried_prev = false;
 
-            match scan_res {
-                Ok(()) => {}
-                Err(FastRemuxError::Canceled) => return Err(FastRemuxError::Canceled),
-                Err(FastRemuxError::Write(e)) => return Err(FastRemuxError::Write(e)),
-                Err(FastRemuxError::Job(j)) => return Err(FastRemuxError::Job(j)),
-                Err(FastRemuxError::Fallback) => {
-                    if writer.bytes_written() == 0 {
-                        return Err(FastRemuxError::Fallback);
+            loop {
+                let mut first_seen_pts: Option<i64> = None;
+                let mut need_prev_retry = false;
+                let scan_res = self.scan_track_frames(
+                    file,
+                    track,
+                    active_off,
+                    target_ts,
+                    false,
+                    cancel,
+                    |f| {
+                        if first_seen_pts.is_none() {
+                            first_seen_pts = Some(f.pts_ms);
+                            if !retried_prev
+                                && fallback_off.is_some()
+                                && f.pts_ms > spec.start_ms.saturating_add(80)
+                            {
+                                need_prev_retry = true;
+                                return Ok(ScanControl::Stop);
+                            }
+                        }
+                        if spec.start_ms > 0 && f.pts_ms < spec.start_ms - 2 {
+                            return Ok(ScanControl::Continue);
+                        }
+                        if has_end && f.pts_ms >= spec.end_ms - 2 {
+                            next_boundary_pts = Some(f.pts_scaled);
+                            return Ok(ScanControl::Stop);
+                        }
+                        let MkvFramePayload::Bytes(data) = f.payload else {
+                            return Err(FastRemuxError::Fallback);
+                        };
+                        if !data.is_empty() {
+                            // Uniformly shift media timestamps by `elst.media_time`
+                            // (`CodecDelay` in `target_ts` ticks) so Segment 0 priming
+                            // frames stay non-negative and Seg 0 -> Seg 1 has zero overlap.
+                            let media_ts = f.pts_scaled.saturating_add(media_time_offset);
+                            writer
+                                .push_sample(
+                                    SampleInput {
+                                        dts: media_ts,
+                                        pts: media_ts,
+                                        duration: f.duration_scaled,
+                                        is_keyframe: f.is_keyframe,
+                                        data,
+                                    },
+                                    sink,
+                                )
+                                .map_err(FastRemuxError::Write)?;
+                        }
+                        Ok(ScanControl::Continue)
+                    },
+                );
+
+                match scan_res {
+                    Ok(()) => {}
+                    Err(FastRemuxError::Canceled) => return Err(FastRemuxError::Canceled),
+                    Err(FastRemuxError::Write(e)) => return Err(FastRemuxError::Write(e)),
+                    Err(FastRemuxError::Job(j)) => return Err(FastRemuxError::Job(j)),
+                    Err(FastRemuxError::Fallback) => {
+                        if writer.bytes_written() == 0 {
+                            return Err(FastRemuxError::Fallback);
+                        }
+                        return Err(FastRemuxError::Job(JobResult::error(
+                            "demux_failed",
+                            true,
+                            "MKV audio cluster parse error after partial write",
+                        )));
                     }
-                    return Err(FastRemuxError::Job(JobResult::error(
-                        "demux_failed",
-                        true,
-                        "MKV audio cluster parse error after partial write",
-                    )));
                 }
+                if need_prev_retry {
+                    if let Some(prev) = fallback_off {
+                        active_off = prev;
+                        retried_prev = true;
+                        next_boundary_pts = None;
+                        continue;
+                    }
+                }
+                break;
             }
 
             if !writer.has_samples() && writer.bytes_written() == 0 {
@@ -1184,6 +1229,7 @@ impl ParsedMkv {
 
         let mut scratch = Vec::new();
         if all_extents {
+            goby_libav::hint_file_access(file, false);
             let extents: Vec<(u64, u32)> = frames
                 .iter()
                 .map(|f| match f.src {
@@ -1313,8 +1359,13 @@ impl ParsedMkv {
             if d > 0 { d } else { 1536 }
         };
         let has_end = spec.end_ms > spec.start_ms && !spec.is_last_segment;
-        let seek_ms = (spec.start_ms - 500).max(0);
-        let start_cluster_off = self.seek_cluster_offset(track.track_number, seek_ms);
+        let start_cluster_off = self.seek_cluster_offset(track.track_number, spec.start_ms.max(0));
+        let fallback_off = if spec.start_ms > 0 {
+            let prev = self.seek_cluster_offset(track.track_number, (spec.start_ms - 500).max(0));
+            (prev < start_cluster_off).then_some(prev)
+        } else {
+            None
+        };
 
         let mut builder = GbraV1Builder::new(
             gbra_cid,
@@ -1328,51 +1379,76 @@ impl ParsedMkv {
         .map_err(|_| FastRemuxError::Fallback)?;
         let mut next_dts: Option<i64> = None;
 
-        let scan_res = self.scan_track_frames(
-            file,
-            track,
-            start_cluster_off,
-            timescale as u64,
-            false,
-            cancel,
-            |f| {
-                if spec.start_ms > 0 && f.pts_ms < spec.start_ms - 2 {
-                    return Ok(ScanControl::Continue);
-                }
-                if has_end && f.pts_ms >= spec.end_ms - 2 {
-                    next_dts = Some(f.pts_scaled);
-                    return Ok(ScanControl::Stop);
-                }
-                let MkvFramePayload::Bytes(data) = f.payload else {
-                    return Err(FastRemuxError::Fallback);
-                };
-                if data.is_empty() {
-                    return Ok(ScanControl::Continue);
-                }
-                builder
-                    .push_packet(f.pts_scaled, f.duration_scaled, data)
-                    .map_err(|e| match e {
-                        GbraPushError::TooManySamples => FastRemuxError::Job(JobResult::error(
-                            "too_many_samples",
-                            true,
-                            "GBRA segment exceeds sample limit",
-                        )),
-                        GbraPushError::PacketTooLarge => FastRemuxError::Job(JobResult::error(
-                            "packet_too_large",
-                            true,
-                            "GBRA packet exceeds 4 MiB cap",
-                        )),
-                        GbraPushError::SizeOverflow => FastRemuxError::Fallback,
-                    })?;
-                Ok(ScanControl::Continue)
-            },
-        );
+        let mut active_off = start_cluster_off;
+        let mut retried_prev = false;
+        loop {
+            let mut first_seen_pts: Option<i64> = None;
+            let mut need_prev_retry = false;
+            let scan_res = self.scan_track_frames(
+                file,
+                track,
+                active_off,
+                timescale as u64,
+                false,
+                cancel,
+                |f| {
+                    if first_seen_pts.is_none() {
+                        first_seen_pts = Some(f.pts_ms);
+                        if !retried_prev
+                            && fallback_off.is_some()
+                            && f.pts_ms > spec.start_ms.saturating_add(80)
+                        {
+                            need_prev_retry = true;
+                            return Ok(ScanControl::Stop);
+                        }
+                    }
+                    if spec.start_ms > 0 && f.pts_ms < spec.start_ms - 2 {
+                        return Ok(ScanControl::Continue);
+                    }
+                    if has_end && f.pts_ms >= spec.end_ms - 2 {
+                        next_dts = Some(f.pts_scaled);
+                        return Ok(ScanControl::Stop);
+                    }
+                    let MkvFramePayload::Bytes(data) = f.payload else {
+                        return Err(FastRemuxError::Fallback);
+                    };
+                    if data.is_empty() {
+                        return Ok(ScanControl::Continue);
+                    }
+                    builder
+                        .push_packet(f.pts_scaled, f.duration_scaled, data)
+                        .map_err(|e| match e {
+                            GbraPushError::TooManySamples => FastRemuxError::Job(JobResult::error(
+                                "too_many_samples",
+                                true,
+                                "GBRA segment exceeds sample limit",
+                            )),
+                            GbraPushError::PacketTooLarge => FastRemuxError::Job(JobResult::error(
+                                "packet_too_large",
+                                true,
+                                "GBRA packet exceeds 4 MiB cap",
+                            )),
+                            GbraPushError::SizeOverflow => FastRemuxError::Fallback,
+                        })?;
+                    Ok(ScanControl::Continue)
+                },
+            );
 
-        match scan_res {
-            Ok(()) => {}
-            Err(FastRemuxError::Canceled) => return Err(FastRemuxError::Canceled),
-            Err(FastRemuxError::Job(j)) => return Err(FastRemuxError::Job(j)),
-            Err(_) => return Err(FastRemuxError::Fallback),
+            match scan_res {
+                Ok(()) => {}
+                Err(FastRemuxError::Canceled) => return Err(FastRemuxError::Canceled),
+                Err(FastRemuxError::Job(j)) => return Err(FastRemuxError::Job(j)),
+                Err(_) => return Err(FastRemuxError::Fallback),
+            }
+            if need_prev_retry {
+                if let Some(prev) = fallback_off {
+                    active_off = prev;
+                    retried_prev = true;
+                    next_dts = None;
+                    continue;
+                }
+            }
+            break;
         }
 
         if builder.is_empty() {
@@ -1416,7 +1492,16 @@ impl ParsedMkv {
     where
         F: FnMut(MkvDecodedFrame<'_>) -> Result<ScanControl, FastRemuxError>,
     {
-        let mut reader = BufferedPread::new(file, self.file_size, start_offset, CLUSTER_READ_BUF_BYTES);
+        let mut reader = if track.kind != MkvTrackKind::Video {
+            // Audio/subtitle-only Cluster scans jump past large video blocks; advise RANDOM
+            // and keep refills capped to 8-16 KiB so reading audio/Cluster timecodes never
+            // triggers 256 KiB video over-reads.
+            goby_libav::hint_file_access(file, true);
+            BufferedPread::new(file, self.file_size, start_offset, AUDIO_CLUSTER_READ_BUF_BYTES)
+                .with_sticky_small_refill()
+        } else {
+            BufferedPread::new(file, self.file_size, start_offset, CLUSTER_READ_BUF_BYTES)
+        };
         let mut block_buf = Vec::new();
         let mut group_buf = Vec::new();
         let mut strip_scratch = Vec::new();
@@ -2131,6 +2216,308 @@ impl ParsedMkv {
 
         Ok(key_out)
     }
+
+    /// Streams raw decoded audio frames `(pts_us, dur_us, bytes)` for `track`
+    /// starting near `seek_ms` using sticky 8-16 KiB header refills + `POSIX_FADV_RANDOM`,
+    /// skipping 100% of interleaved video blocks and embedded font attachments.
+    /// Used by `goby-audio`'s pure-Rust MKV Tier-2 audio transcode fast path.
+    pub fn scan_audio_packets_for_transcode<F>(
+        &self,
+        file: &File,
+        track: &MkvTrack,
+        seek_ms: i64,
+        cancel: &Arc<CancelState>,
+        mut on_packet: F,
+    ) -> Result<(), FastRemuxError>
+    where
+        F: FnMut(i64, i64, &[u8]) -> Result<bool, FastRemuxError>,
+    {
+        if track.kind != MkvTrackKind::Audio
+            || matches!(track.content_encoding, MkvContentEncoding::Unsupported)
+        {
+            return Err(FastRemuxError::Fallback);
+        }
+        let start_off = self.seek_cluster_offset(track.track_number, seek_ms.max(0));
+        self.scan_track_frames(file, track, start_off, 1_000_000, false, cancel, |f| {
+            let MkvFramePayload::Bytes(data) = f.payload else {
+                return Err(FastRemuxError::Fallback);
+            };
+            if data.is_empty() {
+                return Ok(ScanControl::Continue);
+            }
+            if on_packet(f.pts_scaled, i64::from(f.duration_scaled), data)? {
+                Ok(ScanControl::Continue)
+            } else {
+                Ok(ScanControl::Stop)
+            }
+        })
+    }
+
+    /// Scans one or more Matroska subtitle tracks directly via `BufferedPread`
+    /// (16 KiB sticky small-refill + `POSIX_FADV_RANDOM`), peeking only block
+    /// headers and skipping 100% of video/audio/non-target payloads at zero I/O.
+    /// Returns `Err(FastRemuxError::Fallback)` before emitting any packets if any
+    /// requested subtitle track uses unsupported compression (e.g. zlib).
+    pub(crate) fn scan_subtitle_tracks_fast<F>(
+        &self,
+        file: &File,
+        stream_indices: &[i32],
+        seek_ms: i64,
+        stop_after_cluster_ms: Option<i64>,
+        cancel: &Arc<CancelState>,
+        mut on_packet: F,
+    ) -> Result<(), FastRemuxError>
+    where
+        F: FnMut(MkvSubtitlePacket<'_>) -> Result<ScanControl, FastRemuxError>,
+    {
+        let mut target_tracks: Vec<&MkvTrack> = Vec::with_capacity(stream_indices.len());
+        for &sidx in stream_indices {
+            if let Some(t) = self
+                .tracks
+                .iter()
+                .find(|t| t.stream_index == sidx && t.kind == MkvTrackKind::Subtitle)
+            {
+                if matches!(t.content_encoding, MkvContentEncoding::Unsupported) {
+                    return Err(FastRemuxError::Fallback);
+                }
+                if !target_tracks.iter().any(|x| x.track_number == t.track_number) {
+                    target_tracks.push(t);
+                }
+            }
+        }
+        if target_tracks.is_empty() {
+            return Ok(());
+        }
+
+        let start_off = if seek_ms > 0 {
+            self.seek_cluster_offset(target_tracks[0].track_number, seek_ms)
+        } else {
+            self.first_cluster_offset
+        };
+
+        goby_libav::hint_file_access(file, true);
+        let mut reader =
+            BufferedPread::new(file, self.file_size, start_off, SUBTITLE_CLUSTER_READ_BUF_BYTES)
+                .with_sticky_small_refill();
+        let mut block_buf = Vec::new();
+        let mut group_buf = Vec::new();
+        let mut strip_scratch = Vec::new();
+        let mut frame_ranges: Vec<(usize, usize)> = Vec::with_capacity(4);
+        let scale_ns = self.timecode_scale_ns.max(1);
+
+        let mut iter_count = 0usize;
+        while reader.pos() < self.segment_end {
+            iter_count += 1;
+            if (iter_count & 15) == 0 && cancel.is_canceled_or_shutdown() {
+                return Err(FastRemuxError::Canceled);
+            }
+
+            let (id, size_opt) = match read_elem_hdr(&mut reader) {
+                Ok(v) => v,
+                Err(MkvError::Eof) => break,
+                Err(_) => return Err(FastRemuxError::Fallback),
+            };
+            if id != ID_CLUSTER {
+                if is_top_level_segment_child(id) {
+                    if let Some(sz) = size_opt {
+                        reader.skip(sz);
+                        continue;
+                    }
+                    break;
+                }
+                return Err(FastRemuxError::Fallback);
+            }
+
+            let cluster_end = match size_opt {
+                Some(sz) => reader.pos().saturating_add(sz).min(self.segment_end),
+                None => self.segment_end,
+            };
+            let mut cluster_tc: i64 = 0;
+
+            while reader.pos() < cluster_end {
+                let child_start = reader.pos();
+                let (cid, csize_opt) = match read_elem_hdr(&mut reader) {
+                    Ok(v) => v,
+                    Err(MkvError::Eof) => return Ok(()),
+                    Err(_) => return Err(FastRemuxError::Fallback),
+                };
+                if size_opt.is_none() && is_top_level_segment_child(cid) {
+                    reader.seek_to(child_start);
+                    break;
+                }
+                let Some(csz) = csize_opt else {
+                    return Err(FastRemuxError::Fallback);
+                };
+                let child_end = reader.pos().saturating_add(csz).min(cluster_end);
+
+                match cid {
+                    ID_CLUSTER_TIMECODE if csz <= 8 => {
+                        if reader.read_exact_into(csz as usize, &mut block_buf).is_err() {
+                            return Err(FastRemuxError::Fallback);
+                        }
+                        cluster_tc = parse_ebml_uint(&block_buf).min(i64::MAX as u64) as i64;
+                        if let Some(stop_ms) = stop_after_cluster_ms {
+                            let cluster_ms =
+                                rescale_ticks(cluster_tc, scale_ns, 1_000_000_000, 1, 1000);
+                            if cluster_ms >= stop_ms {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    ID_SIMPLE_BLOCK => {
+                        if csz < 4 || csz > MAX_BLOCK_BYTES as u64 {
+                            reader.seek_to(child_end);
+                            continue;
+                        }
+                        let Ok(peek) = reader.peek(12) else {
+                            return Err(FastRemuxError::Fallback);
+                        };
+                        let Some((tn, _)) = read_vint_uint(peek) else {
+                            reader.seek_to(child_end);
+                            continue;
+                        };
+                        let Some(&track) = target_tracks.iter().find(|t| t.track_number == tn)
+                        else {
+                            reader.seek_to(child_end);
+                            continue;
+                        };
+                        if reader.read_exact_into(csz as usize, &mut block_buf).is_err() {
+                            return Err(FastRemuxError::Fallback);
+                        }
+                        let ctrl = emit_subtitle_block(
+                            track,
+                            &block_buf,
+                            None,
+                            cluster_tc,
+                            scale_ns,
+                            &mut frame_ranges,
+                            &mut strip_scratch,
+                            &mut on_packet,
+                        )?;
+                        if ctrl == ScanControl::Stop {
+                            return Ok(());
+                        }
+                    }
+                    ID_BLOCK_GROUP => {
+                        if csz > MAX_BLOCK_BYTES as u64 {
+                            reader.seek_to(child_end);
+                            continue;
+                        }
+                        let group_start = reader.pos();
+                        let tn_opt =
+                            peek_block_group_track_number(&mut reader, group_start, child_end)
+                                .map_err(|_| FastRemuxError::Fallback)?;
+                        let Some(track) = tn_opt.and_then(|tn| {
+                            target_tracks.iter().copied().find(|t| t.track_number == tn)
+                        }) else {
+                            reader.seek_to(child_end);
+                            continue;
+                        };
+                        reader.seek_to(group_start);
+                        if reader.read_exact_into(csz as usize, &mut group_buf).is_err() {
+                            return Err(FastRemuxError::Fallback);
+                        }
+                        if let Some(bg) = parse_block_group(&group_buf) {
+                            let ctrl = emit_subtitle_block(
+                                track,
+                                bg.block,
+                                bg.duration,
+                                cluster_tc,
+                                scale_ns,
+                                &mut frame_ranges,
+                                &mut strip_scratch,
+                                &mut on_packet,
+                            )?;
+                            if ctrl == ScanControl::Stop {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    _ => {
+                        reader.seek_to(child_end);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct MkvSubtitlePacket<'a> {
+    pub stream_index: i32,
+    pub pts_ms: i64,
+    pub duration_ms: i64,
+    pub data: &'a [u8],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_subtitle_block<F>(
+    track: &MkvTrack,
+    block: &[u8],
+    block_duration: Option<u64>,
+    cluster_tc: i64,
+    scale_ns: u64,
+    frame_ranges: &mut Vec<(usize, usize)>,
+    strip_scratch: &mut Vec<u8>,
+    on_packet: &mut F,
+) -> Result<ScanControl, FastRemuxError>
+where
+    F: FnMut(MkvSubtitlePacket<'_>) -> Result<ScanControl, FastRemuxError>,
+{
+    let Some((_, tn_len)) = read_vint_uint(block) else {
+        return Ok(ScanControl::Continue);
+    };
+    if tn_len + 3 > block.len() {
+        return Ok(ScanControl::Continue);
+    }
+    let rel_tc = i16::from_be_bytes([block[tn_len], block[tn_len + 1]]) as i64;
+    let flags = block[tn_len + 2];
+    let lacing = (flags >> 1) & 0x03;
+    let payload = &block[tn_len + 3..];
+
+    frame_ranges.clear();
+    if unpack_laced_frames(payload, lacing, frame_ranges).is_none() || frame_ranges.is_empty() {
+        return Ok(ScanControl::Continue);
+    }
+
+    let pts_ms = rescale_ticks(
+        cluster_tc.saturating_add(rel_tc),
+        scale_ns,
+        1_000_000_000,
+        1,
+        1000,
+    )
+    .max(0);
+    let dur_ms = block_duration
+        .map(|d| rescale_ticks(d.min(i64::MAX as u64) as i64, scale_ns, 1_000_000_000, 1, 1000).max(0))
+        .unwrap_or(0);
+    let prefix: &[u8] = match &track.content_encoding {
+        MkvContentEncoding::HeaderStripping(p) => p.as_slice(),
+        _ => &[],
+    };
+
+    for &(start, end) in frame_ranges.iter() {
+        let raw = &payload[start..end];
+        let data: &[u8] = if prefix.is_empty() {
+            raw
+        } else {
+            strip_scratch.clear();
+            strip_scratch.reserve(prefix.len() + raw.len());
+            strip_scratch.extend_from_slice(prefix);
+            strip_scratch.extend_from_slice(raw);
+            strip_scratch.as_slice()
+        };
+        let ctrl = on_packet(MkvSubtitlePacket {
+            stream_index: track.stream_index,
+            pts_ms,
+            duration_ms: dur_ms,
+            data,
+        })?;
+        if ctrl == ScanControl::Stop {
+            return Ok(ScanControl::Stop);
+        }
+    }
+    Ok(ScanControl::Continue)
 }
 
 fn extract_first_mkv_block_frame(
@@ -2361,7 +2748,7 @@ fn infer_audio_frame_duration(track: &MkvTrack, data: &[u8], target_ts: u64) -> 
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScanControl {
+pub(crate) enum ScanControl {
     Continue,
     Stop,
 }
@@ -5226,5 +5613,151 @@ mod tests {
         let mut read2 = vec![0u8; metas[1].data_len as usize];
         read_exact_at(&file, metas[1].data_offset, &mut read2).unwrap();
         assert_eq!(read2, f2_payload);
+    }
+
+    #[test]
+    fn mkv_seek_cluster_offset_ignores_stale_audio_cue_and_subtitle_scan_skips_video() {
+        let ebml_hdr = ebml_elem(ID_EBML, &ebml_elem(ID_DOC_TYPE, b"matroska"));
+        let mut info_b = Vec::new();
+        info_b.extend_from_slice(&ebml_uint(ID_TIMECODE_SCALE, 1_000_000));
+        info_b.extend_from_slice(&ebml_f64(ID_DURATION, 70_000.0));
+        let info = ebml_elem(ID_INFO, &info_b);
+
+        let mut vid_e = Vec::new();
+        vid_e.extend_from_slice(&ebml_uint(ID_PIXEL_WIDTH, 1920));
+        vid_e.extend_from_slice(&ebml_uint(ID_PIXEL_HEIGHT, 1080));
+        let mut t1_b = Vec::new();
+        t1_b.extend_from_slice(&ebml_uint(ID_TRACK_NUMBER, 1));
+        t1_b.extend_from_slice(&ebml_uint(ID_TRACK_TYPE, 1));
+        t1_b.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"V_MPEG4/ISO/AVC"));
+        t1_b.extend_from_slice(&ebml_elem(ID_VIDEO, &vid_e));
+
+        let mut aud_e = Vec::new();
+        aud_e.extend_from_slice(&ebml_f64(ID_SAMPLING_FREQ, 48_000.0));
+        aud_e.extend_from_slice(&ebml_uint(ID_CHANNELS, 2));
+        let mut t2_b = Vec::new();
+        t2_b.extend_from_slice(&ebml_uint(ID_TRACK_NUMBER, 2));
+        t2_b.extend_from_slice(&ebml_uint(ID_TRACK_TYPE, 2));
+        t2_b.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"A_AAC"));
+        t2_b.extend_from_slice(&ebml_elem(ID_AUDIO, &aud_e));
+
+        let mut t3_b = Vec::new();
+        t3_b.extend_from_slice(&ebml_uint(ID_TRACK_NUMBER, 3));
+        t3_b.extend_from_slice(&ebml_uint(ID_TRACK_TYPE, 17));
+        t3_b.extend_from_slice(&ebml_elem(ID_CODEC_ID, b"S_TEXT/UTF8"));
+
+        let mut tracks_b = Vec::new();
+        tracks_b.extend_from_slice(&ebml_elem(ID_TRACK_ENTRY, &t1_b));
+        tracks_b.extend_from_slice(&ebml_elem(ID_TRACK_ENTRY, &t2_b));
+        tracks_b.extend_from_slice(&ebml_elem(ID_TRACK_ENTRY, &t3_b));
+        let tracks = ebml_elem(ID_TRACKS, &tracks_b);
+
+        // Cluster 0 (t=0): large 128 KiB video block + subtitle cue 1
+        let big_vid = vec![0x99u8; 128 * 1024];
+        let mut bg1 = Vec::new();
+        let mut blk1 = vec![0x83, 0x01, 0xF4, 0x00]; // track=3, rel_tc=+500ms
+        blk1.extend_from_slice(b"First Line");
+        bg1.extend_from_slice(&ebml_elem(ID_BLOCK, &blk1));
+        bg1.extend_from_slice(&ebml_uint(ID_BLOCK_DURATION, 2500));
+
+        let mut c0_b = Vec::new();
+        c0_b.extend_from_slice(&ebml_uint(ID_CLUSTER_TIMECODE, 0));
+        c0_b.extend_from_slice(&make_simple_block(1, 0, 0x80, &big_vid));
+        c0_b.extend_from_slice(&ebml_elem(ID_BLOCK_GROUP, &bg1));
+        let c0 = ebml_elem(ID_CLUSTER, &c0_b);
+
+        // Cluster 1 (t=60_000ms): large 128 KiB video block + subtitle cue 2
+        let mut bg2 = Vec::new();
+        let mut blk2 = vec![0x83, 0x03, 0xE8, 0x00]; // track=3, rel_tc=+1000ms
+        blk2.extend_from_slice(b"Minute One");
+        bg2.extend_from_slice(&ebml_elem(ID_BLOCK, &blk2));
+        bg2.extend_from_slice(&ebml_uint(ID_BLOCK_DURATION, 3000));
+
+        let mut c1_b = Vec::new();
+        c1_b.extend_from_slice(&ebml_uint(ID_CLUSTER_TIMECODE, 60_000));
+        c1_b.extend_from_slice(&make_simple_block(1, 0, 0x80, &big_vid));
+        c1_b.extend_from_slice(&ebml_elem(ID_BLOCK_GROUP, &bg2));
+        let c1 = ebml_elem(ID_CLUSTER, &c1_b);
+
+        let placeholder_sh_len = 64usize;
+        let info_rel = placeholder_sh_len as u64;
+        let tracks_rel = info_rel + info.len() as u64;
+        let c0_rel = tracks_rel + tracks.len() as u64;
+        let c1_rel = c0_rel + c0.len() as u64;
+        let cues_rel = c1_rel + c1.len() as u64;
+
+        let mk_seek = |id: u32, pos: u64| -> Vec<u8> {
+            let mut sb = Vec::new();
+            sb.extend_from_slice(&ebml_elem(ID_SEEK_ID, &encode_id(id)));
+            sb.extend_from_slice(&ebml_uint(ID_SEEK_POSITION, pos));
+            ebml_elem(ID_SEEK, &sb)
+        };
+        let mut sh_b = Vec::new();
+        sh_b.extend_from_slice(&mk_seek(ID_INFO, info_rel));
+        sh_b.extend_from_slice(&mk_seek(ID_TRACKS, tracks_rel));
+        sh_b.extend_from_slice(&mk_seek(ID_CUES, cues_rel));
+        let mut sh = ebml_elem(ID_SEEK_HEAD, &sh_b);
+        let pad = placeholder_sh_len - sh.len();
+        if pad >= 2 {
+            sh.extend_from_slice(&ebml_elem(0xEC, &vec![0u8; pad - 2]));
+        }
+
+        // Lone audio CuePoint at t=0 + video CuePoints at t=0 and t=60_000
+        let mk_cue = |track: u64, time: u64, pos: u64| -> Vec<u8> {
+            let mut tp = Vec::new();
+            tp.extend_from_slice(&ebml_uint(ID_CUE_TRACK, track));
+            tp.extend_from_slice(&ebml_uint(ID_CUE_CLUSTER_POSITION, pos));
+            let mut cp = Vec::new();
+            cp.extend_from_slice(&ebml_uint(ID_CUE_TIME, time));
+            cp.extend_from_slice(&ebml_elem(ID_CUE_TRACK_POSITIONS, &tp));
+            ebml_elem(ID_CUE_POINT, &cp)
+        };
+        let mut cues_b = Vec::new();
+        cues_b.extend_from_slice(&mk_cue(1, 0, c0_rel));
+        cues_b.extend_from_slice(&mk_cue(2, 0, c0_rel));
+        cues_b.extend_from_slice(&mk_cue(1, 60_000, c1_rel));
+        let cues = ebml_elem(ID_CUES, &cues_b);
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&sh);
+        seg_body.extend_from_slice(&info);
+        seg_body.extend_from_slice(&tracks);
+        seg_body.extend_from_slice(&c0);
+        seg_body.extend_from_slice(&c1);
+        seg_body.extend_from_slice(&cues);
+        let mut full = ebml_hdr;
+        full.extend_from_slice(&ebml_elem(ID_SEGMENT, &seg_body));
+
+        let file = write_tmp_file("sub-and-stale-cue", &full);
+        let mkv = ParsedMkv::parse(&file, full.len() as u64).expect("parse mkv");
+
+        // Seeking audio (track 2) at t=60_000 must pick Cluster 1 (NOT stale t=0 audio Cue!).
+        assert_eq!(
+            mkv.seek_cluster_offset(2, 60_000),
+            mkv.segment_data_offset + c1_rel
+        );
+
+        // Full subtitle scan extracts both cues cleanly while skipping 256 KiB of video.
+        let cancel = Arc::new(CancelState::new());
+        let mut seen = Vec::new();
+        mkv.scan_subtitle_tracks_fast(&file, &[2], 0, None, &cancel, |p| {
+            seen.push((p.stream_index, p.pts_ms, p.duration_ms, p.data.to_vec()));
+            Ok(ScanControl::Continue)
+        })
+        .ok()
+        .expect("full subtitle scan");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], (2, 500, 2500, b"First Line".to_vec()));
+        assert_eq!(seen[1], (2, 61_000, 3000, b"Minute One".to_vec()));
+
+        // Windowed seek starting at 60_000ms jumps directly to Cluster 1.
+        let mut win = Vec::new();
+        mkv.scan_subtitle_tracks_fast(&file, &[2], 60_000, Some(65_000), &cancel, |p| {
+            win.push((p.pts_ms, p.data.to_vec()));
+            Ok(ScanControl::Continue)
+        })
+        .ok()
+        .expect("windowed subtitle scan");
+        assert_eq!(win, vec![(61_000, b"Minute One".to_vec())]);
     }
 }

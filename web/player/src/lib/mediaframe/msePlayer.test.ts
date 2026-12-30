@@ -1823,7 +1823,7 @@ test('E9: rapid seeks 8.1s -> 10.1s -> 1.1s back into buffered [0, 2) resumes or
     // Resumed lane must pull from contiguous end 2.0s (2000ms -> seg 1, then seg 2, seg 3 -> EOS)
     // WITHOUT re-fetching seg 0 or ever firing the cancelled 10.1s debounced seek!
     await waitFor(() => ms.ended, 2000);
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 150));
     assert.equal(
       requestedUrls.some((u) => u.includes('from_ms=10100')),
       false,
@@ -2862,6 +2862,348 @@ test('selectAudioTrack during opening phase rejects cross-pipeline wasm_raw<->CM
         (globalThis as { SourceBuffer?: unknown }).SourceBuffer = prevSourceBuffer;
       }
     }
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('ensureBufferedSupply does not falsely abort healthy pump when fragments are queued in SourceBufferQueue', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  URL.createObjectURL = () => 'blob:mock-pending-supply';
+  URL.revokeObjectURL = () => {};
+
+  const requestedUrls: string[] = [];
+  let seg2Aborted = false;
+  let releaseSeg2!: () => void;
+  let seg2Started!: () => void;
+  const seg2StartedP = new Promise<void>((r) => {
+    seg2Started = r;
+  });
+
+  // Custom SourceBuffer whose appendBuffer for seg 1 stays `updating = true` until released manually.
+  class HoldingMockSB extends MockSourceBuffer {
+    holdNextAppend = false;
+    private releaseHold: (() => void) | null = null;
+    override appendBuffer(data: BufferSource): void {
+      this.onMutate?.();
+      const ab =
+        data instanceof ArrayBuffer
+          ? data
+          : (data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer);
+      this.appendedChunks.push(ab);
+      this.updating = true;
+      if (this.holdNextAppend) {
+        this.holdNextAppend = false;
+        this.releaseHold = () => {
+          this.updating = false;
+          this.dispatchEvent(new Event('updateend'));
+        };
+        return;
+      }
+      queueMicrotask(() => {
+        this.updating = false;
+        this.dispatchEvent(new Event('updateend'));
+      });
+    }
+    finishHeld(): void {
+      const fn = this.releaseHold;
+      this.releaseHold = null;
+      fn?.();
+    }
+  }
+
+  let heldSb: HoldingMockSB | null = null;
+  let createdMs: MockMediaSource | null = null;
+  class HoldingMS extends MockMediaSource {
+    constructor() {
+      super();
+      createdMs = this;
+    }
+    override addSourceBuffer(): SourceBuffer {
+      const sb = new HoldingMockSB();
+      sb.onMutate = () => {
+        if (this.readyState === 'ended') {
+          this.readyState = 'open';
+          this.ended = false;
+        }
+      };
+      heldSb = sb;
+      this.sourceBuffers.push(sb);
+      return sb as unknown as SourceBuffer;
+    }
+  }
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(70));
+    }
+    if (urlStr.includes('/seg/0.m4s')) {
+      return makeStreamResponse(makeCmafFragment(0x70), {
+        'X-Goby-Seg-Index': '0',
+        'X-Goby-Seg-Count': '3',
+        'X-Goby-Seg-End-MS': '4000',
+      });
+    }
+    if (urlStr.includes('/seg/1.m4s')) {
+      // Hold SourceBuffer updating on seg 1 so SourceBuffer.buffered stays [0, 4] while seg 1 [4, 8] is pending.
+      if (heldSb) {
+        heldSb.ranges = [[0, 4]];
+        heldSb.holdNextAppend = true;
+      }
+      return makeStreamResponse(makeCmafFragment(0x71), {
+        'X-Goby-Seg-Index': '1',
+        'X-Goby-Seg-Count': '3',
+        'X-Goby-Seg-End-MS': '8000',
+      });
+    }
+    seg2Started();
+    await new Promise<void>((resolve, reject) => {
+      releaseSeg2 = resolve;
+      init?.signal?.addEventListener('abort', () => {
+        seg2Aborted = true;
+        reject(new DOMException('Aborted', 'AbortError'));
+      });
+    });
+    return makeStreamResponse(makeCmafFragment(0x72), {
+      'X-Goby-Seg-Index': '2',
+      'X-Goby-Seg-Count': '3',
+      'X-Goby-Seg-End-MS': '12000',
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest: {
+          duration_ms: 12_000,
+          grid_duration_ms: 4000,
+          video: {
+            codec: 'avc1.640028',
+            init_url: '/media/v1/assets/70/video/init.mp4',
+            segment_url_template: '/media/v1/assets/70/video/seg/{index}.m4s',
+            seek_url_template: '/media/v1/assets/70/video/seg/at.m4s?from_ms={ms}',
+          },
+        },
+        resolveUrl: (p) => `http://localhost${p}`,
+      },
+      { kind: 'standard', ctor: HoldingMS as unknown as typeof MediaSource },
+    );
+
+    player.attach();
+    createdMs!.triggerSourceOpen();
+    await seg2StartedP;
+
+    // Right now: buffered=[0, 4], seg 1 [4, 8] is pending in SourceBufferQueue, supplyCursorSec=8.0, seg 2 in flight.
+    // A buffered seek to 1.5s triggers ensureBufferedSupply(1.5): MUST NOT falsely abort seg 2 or refetch seg 1!
+    const countBefore = requestedUrls.length;
+    video.currentTime = 1.5;
+    video.dispatchEvent(new Event('seeking'));
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(seg2Aborted, false, 'healthy pump with queued SourceBuffer fragment must NEVER be aborted');
+    assert.equal(requestedUrls.length, countBefore, 'must not issue redundant resume fetch');
+
+    heldSb!.ranges = [[0, 8]];
+    heldSb!.finishHeld();
+    releaseSeg2();
+    await waitFor(() => createdMs!.ended, 2000);
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('resumeTrackPipeline snaps slightly-short span.end to recorded segment boundary so earlier island does not re-download seg 0', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  URL.createObjectURL = () => 'blob:mock-resume-boundary';
+  URL.revokeObjectURL = () => {};
+
+  const requestedUrls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(71));
+    }
+    if (urlStr.includes('from_ms=')) {
+      const ms = Number(/from_ms=(\d+)/.exec(urlStr)![1]);
+      const idx = Math.floor(ms / 4000);
+      return makeStreamResponse(makeCmafFragment(0x80 + idx), {
+        'X-Goby-Seg-Index': String(idx),
+        'X-Goby-Seg-Count': '3',
+        'X-Goby-Seg-End-MS': String((idx + 1) * 4000),
+      });
+    }
+    const idx = Number(/\/seg\/(\d+)\.m4s/.exec(urlStr)![1]);
+    return makeStreamResponse(makeCmafFragment(0x80 + idx), {
+      'X-Goby-Seg-Index': String(idx),
+      'X-Goby-Seg-Count': '3',
+      'X-Goby-Seg-End-MS': String((idx + 1) * 4000),
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest: {
+          duration_ms: 12_000,
+          grid_duration_ms: 4000,
+          video: {
+            codec: 'avc1.640028',
+            init_url: '/media/v1/assets/71/video/init.mp4',
+            segment_url_template: '/media/v1/assets/71/video/seg/{index}.m4s',
+            seek_url_template: '/media/v1/assets/71/video/seg/at.m4s?from_ms={ms}',
+          },
+        },
+        resolveUrl: (p) => `http://localhost${p}`,
+      },
+      engine,
+    );
+
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+    await waitFor(() => ms.ended, 2000);
+
+    // Simulate an earlier buffered island whose MSE buffered.end rounded 33ms short (3.967s vs 4.000s)
+    // after lastCompletedSegEndMs already moved on to 12000ms.
+    const sb = ms.sourceBuffers[0]!;
+    sb.ranges = [[0, 3.967]];
+    const countBefore = requestedUrls.length;
+    video.currentTime = 1.0;
+    video.dispatchEvent(new Event('seeking'));
+
+    await waitFor(() => requestedUrls.length > countBefore && ms.ended, 2000);
+    const resumeUrls = requestedUrls.slice(countBefore);
+    assert.ok(
+      resumeUrls.some((u) => u.includes('from_ms=4000')),
+      `expected slightly-short 3.967s island to snap to recorded 4000ms boundary, got ${JSON.stringify(resumeUrls)}`,
+    );
+    assert.equal(
+      resumeUrls.some((u) => u.includes('from_ms=3967')),
+      false,
+      'must not query from_ms=3967 inside already-buffered seg 0',
+    );
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('swapping audio track during opening phase aborts abandoned old track prefetches in MediaTransport', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  URL.createObjectURL = () => 'blob:mock-abort-prefetch';
+  URL.revokeObjectURL = () => {};
+
+  const abortedUrls: string[] = [];
+  const requestedUrls: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    if (urlStr.includes('/audio-1/')) {
+      return await new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener('abort', () => {
+          abortedUrls.push(urlStr);
+          rej(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(72));
+    }
+    return makeStreamResponse(makeCmafFragment(0x72), {
+      'X-Goby-Seg-Index': '0',
+      'X-Goby-Seg-Count': '1',
+      'X-Goby-Seg-End-MS': '4000',
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 4000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/72/video/init.mp4',
+        segment_url_template: '/media/v1/assets/72/video/seg/{index}.m4s',
+      },
+      audio: {
+        codec: 'mp4a.40.2',
+        init_url: '/media/v1/assets/72/audio-1/init.mp4',
+        segment_url_template: '/media/v1/assets/72/audio-1/seg/{index}.m4s',
+      },
+      audio_tracks: [
+        {
+          index: 1,
+          codec: 'mp4a.40.2',
+          channels: 2,
+          is_default: true,
+          init_url: '/media/v1/assets/72/audio-1/init.mp4',
+          segment_url_template: '/media/v1/assets/72/audio-1/seg/{index}.m4s',
+        },
+        {
+          index: 2,
+          codec: 'mp4a.40.2',
+          channels: 2,
+          is_default: false,
+          init_url: '/media/v1/assets/72/audio-2/init.mp4',
+          segment_url_template: '/media/v1/assets/72/audio-2/seg/{index}.m4s',
+        },
+      ],
+    };
+
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        initialAudioTrackIdx: 1,
+      },
+      engine,
+    );
+
+    player.attach(); // prefetches video + audio-1 init.mp4 and seg/0.m4s
+    assert.ok(requestedUrls.some((u) => u.includes('/audio-1/init.mp4')));
+    assert.ok(requestedUrls.some((u) => u.includes('/audio-1/seg/0.m4s')));
+
+    // Swap to audio-2 BEFORE sourceopen -> audio-1 prefetches must abort immediately!
+    assert.equal(player.selectAudioTrack(2), true);
+    assert.ok(
+      abortedUrls.some((u) => u.includes('/audio-1/init.mp4')),
+      `expected abandoned audio-1 init.mp4 prefetch to abort, got ${JSON.stringify(abortedUrls)}`,
+    );
+    assert.ok(
+      abortedUrls.some((u) => u.includes('/audio-1/seg/0.m4s')),
+      `expected abandoned audio-1 seg/0.m4s prefetch to abort, got ${JSON.stringify(abortedUrls)}`,
+    );
+
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+    await waitFor(() => ms.ended, 2000);
+    assert.ok(requestedUrls.some((u) => u.includes('/audio-2/seg/0.m4s')));
+    player.destroy();
   } finally {
     globalThis.fetch = origFetch;
     URL.createObjectURL = origCreateObjectURL;

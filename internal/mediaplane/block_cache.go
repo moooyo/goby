@@ -180,9 +180,11 @@ type BlockReadAheadCache struct {
 	seqStates *cache.ShardedSIEVE[blockFileKey, *fileSeqState]
 
 	// Extent flight coalescing table (touched only on cache misses; lock order: flightMu -> pages.RLock -> f.mu).
-	flightMu         sync.Mutex
-	inFlight         map[blockCacheKey]*extentFlight
-	prefetchInFlight map[blockCacheKey]struct{}
+	flightMu            sync.Mutex
+	inFlight            map[blockCacheKey]*extentFlight
+	prefetchInFlight    map[blockCacheKey]*extentFlight
+	activePrefetches    map[blockFileKey]map[*extentFlight]struct{}
+	activePrefetchCount atomic.Int32
 
 	// Foreground admission and shutdown coordination (never nested with flightMu or pages).
 	budgetMu        sync.Mutex
@@ -283,7 +285,8 @@ func NewBlockReadAheadCacheWithOptions(opts BlockCacheOptions) *BlockReadAheadCa
 		}),
 		seqStates:        cache.NewShardedSIEVE[blockFileKey, *fileSeqState](blockSeqShards, maxSeqFilesTotal, nil),
 		inFlight:         make(map[blockCacheKey]*extentFlight),
-		prefetchInFlight: make(map[blockCacheKey]struct{}),
+		prefetchInFlight: make(map[blockCacheKey]*extentFlight),
+		activePrefetches: make(map[blockFileKey]map[*extentFlight]struct{}),
 		flights:          &extentFlightMetrics{},
 		prefetchSem:      make(chan struct{}, defaultBlockPrefetchWorkers),
 		cancelBufs:       make(chan []byte, poolCap),
@@ -429,6 +432,8 @@ func (c *BlockReadAheadCache) Close() error {
 		c.flightMu.Lock()
 		clear(c.inFlight)
 		clear(c.prefetchInFlight)
+		clear(c.activePrefetches)
+		c.activePrefetchCount.Store(0)
 		c.flightMu.Unlock()
 	})
 	return nil
@@ -563,8 +568,15 @@ func (c *BlockReadAheadCache) isPageHotOrFlyingLocked(k blockCacheKey, checkPref
 		delete(c.inFlight, k)
 	}
 	if checkPrefetch {
-		_, dup := c.prefetchInFlight[k]
-		return dup
+		if existing, dup := c.prefetchInFlight[k]; dup {
+			existing.mu.Lock()
+			abandoned := existing.abandoned
+			existing.mu.Unlock()
+			if !abandoned {
+				return true
+			}
+			delete(c.prefetchInFlight, k)
+		}
 	}
 	return false
 }
@@ -594,11 +606,88 @@ func (c *BlockReadAheadCache) scanColdWindow(file blockFileKey, startPage, targe
 func (c *BlockReadAheadCache) removeFlight(f *extentFlight) {
 	c.flightMu.Lock()
 	for i := int64(0); i < f.pageCount; i++ {
-		if k := f.file.page(f.startPage + i); c.inFlight[k] == f {
+		k := f.file.page(f.startPage + i)
+		if c.inFlight[k] == f {
 			delete(c.inFlight, k)
+		}
+		if f.isPrefetch && c.prefetchInFlight[k] == f {
+			delete(c.prefetchInFlight, k)
+		}
+	}
+	if f.isPrefetch {
+		if flights := c.activePrefetches[f.file]; flights != nil {
+			if _, exists := flights[f]; exists {
+				delete(flights, f)
+				c.activePrefetchCount.Add(-1)
+				if len(flights) == 0 {
+					delete(c.activePrefetches, f.file)
+				}
+			}
 		}
 	}
 	c.flightMu.Unlock()
+}
+
+// CancelPrefetches cancels active speculative prefetch flights for the asset
+// whose foreground waiter count is zero. Flights already joined by a foreground
+// reader are left running.
+func (c *BlockReadAheadCache) CancelPrefetches(assetID int64, mediaRevision int32, relPath string) int {
+	if c == nil || c.activePrefetchCount.Load() == 0 {
+		return 0
+	}
+	return c.cancelFilePrefetchesOutside(makeFileKey(assetID, mediaRevision, relPath), -1, -1)
+}
+
+// cancelFilePrefetchesOutside cancels unjoined active prefetch flights for file
+// whose page range is non-adjacent to [keepStart, keepEnd). When keepStart < 0,
+// all unjoined active prefetch flights for file are canceled.
+func (c *BlockReadAheadCache) cancelFilePrefetchesOutside(file blockFileKey, keepStart, keepEnd int64) int {
+	if c == nil || c.activePrefetchCount.Load() == 0 {
+		return 0
+	}
+	var toCancel []*extentFlight
+	c.flightMu.Lock()
+	flights := c.activePrefetches[file]
+	for f := range flights {
+		if keepStart >= 0 && keepEnd > keepStart {
+			fEnd := f.startPage + max(f.pageCount, int64(1))
+			beforeKeep := keepStart > fEnd && keepStart-fEnd >= c.pagesPerBlock
+			afterKeep := f.startPage > keepEnd && f.startPage-keepEnd >= c.pagesPerBlock
+			if !beforeKeep && !afterKeep {
+				continue
+			}
+		}
+		f.mu.Lock()
+		shouldCancel := !f.abandoned && f.waiters == 0
+		if shouldCancel {
+			f.abandoned = true
+		}
+		f.mu.Unlock()
+		if !shouldCancel {
+			continue
+		}
+		for i := int64(0); i < f.pageCount; i++ {
+			k := f.file.page(f.startPage + i)
+			if c.inFlight[k] == f {
+				delete(c.inFlight, k)
+			}
+			if c.prefetchInFlight[k] == f {
+				delete(c.prefetchInFlight, k)
+			}
+		}
+		delete(flights, f)
+		c.activePrefetchCount.Add(-1)
+		toCancel = append(toCancel, f)
+	}
+	if len(flights) == 0 && flights != nil {
+		delete(c.activePrefetches, file)
+	}
+	c.flightMu.Unlock()
+
+	for _, f := range toCancel {
+		f.cancel()
+	}
+	return len(toCancel)
 }
 
 func (c *BlockReadAheadCache) adjustBudgetLocked(deltaBytes int64, fgSlot bool, deltaFGReqs int64) {
@@ -642,7 +731,7 @@ func (c *BlockReadAheadCache) startExtentFlight(
 	if updateCursor != nil {
 		updateCursor(f.startPage + finalPages)
 	}
-	f.pageCount, f.byteLen, f.budgetHeld, f.fgSlotHeld = finalPages, finalBytes, finalBytes, fgSlot
+	f.byteLen, f.budgetHeld, f.fgSlotHeld = finalBytes, finalBytes, fgSlot
 	c.launchExtentFlight(flightCtx, f, fileSize, load)
 	return finalPages
 }
@@ -722,7 +811,7 @@ func (c *BlockReadAheadCache) waitForFlight(ctx context.Context, f *extentFlight
 	case <-ctx.Done():
 		f.mu.Lock()
 		f.waiters--
-		shouldCancel := f.waiters == 0
+		shouldCancel := !f.abandoned && f.waiters == 0
 		if shouldCancel {
 			f.abandoned = true
 		}
@@ -866,8 +955,14 @@ func (c *BlockReadAheadCache) claimExtent(
 		delete(c.inFlight, firstKey)
 	}
 	if isPrefetch {
-		if _, dup := c.prefetchInFlight[firstKey]; dup {
-			return nil, nil, nil, nil, 0, false
+		if existing, dup := c.prefetchInFlight[firstKey]; dup {
+			existing.mu.Lock()
+			abandoned := existing.abandoned
+			existing.mu.Unlock()
+			if !abandoned {
+				return nil, nil, nil, nil, 0, false
+			}
+			delete(c.prefetchInFlight, firstKey)
 		}
 		if _, cached := c.pages.Peek(firstKey, 0); cached {
 			return nil, nil, nil, nil, 0, false
@@ -881,9 +976,13 @@ func (c *BlockReadAheadCache) claimExtent(
 
 	var flightCancel context.CancelFunc
 	flightCtx, flightCancel = context.WithTimeout(c.ctx, defaultBlockLoadTimeout)
+	initialWaiters := 1
+	if isPrefetch {
+		initialWaiters = 0
+	}
 	created = &extentFlight{
 		file: file, startPage: startPage, consumedEnd: consumedEnd,
-		isPrefetch: isPrefetch, done: make(chan struct{}), cancel: flightCancel, waiters: 1,
+		isPrefetch: isPrefetch, done: make(chan struct{}), cancel: flightCancel, waiters: initialWaiters,
 	}
 	for p := startPage; p < startPage+createMaxPages; p++ {
 		kP := file.page(p)
@@ -892,9 +991,17 @@ func (c *BlockReadAheadCache) claimExtent(
 		}
 		c.inFlight[kP] = created
 		if isPrefetch {
-			c.prefetchInFlight[kP] = struct{}{}
+			c.prefetchInFlight[kP] = created
 		}
 		claimedPages++
+	}
+	created.pageCount = claimedPages
+	if isPrefetch {
+		if c.activePrefetches[file] == nil {
+			c.activePrefetches[file] = make(map[*extentFlight]struct{})
+		}
+		c.activePrefetches[file][created] = struct{}{}
+		c.activePrefetchCount.Add(1)
 	}
 	return nil, nil, created, flightCtx, claimedPages, false
 }
@@ -918,6 +1025,10 @@ func (c *BlockReadAheadCache) getOrLoadExtent(
 
 	c.fgLoading.Add(1)
 	defer c.fgLoading.Add(-1)
+
+	// Cancel any obsolete unjoined speculative prefetches for the same file when
+	// a foreground miss jumps to a non-adjacent offset (seek preemption).
+	c.cancelFilePrefetchesOutside(file, startPage, max(demandEnd, startPage+1))
 
 	var flight *extentFlight
 	for {
@@ -1058,9 +1169,6 @@ func (c *BlockReadAheadCache) PrefetchRange(ctx context.Context, assetID int64, 
 	if c == nil || backend == nil || length <= 0 || offset < 0 || c.closed.Load() || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
-	if c.fgLoading.Load() >= maxForegroundLoadsForPrefetch || c.IOPressure() {
-		return
-	}
 	if size <= 0 {
 		size = math.MaxInt64
 	}
@@ -1071,6 +1179,18 @@ func (c *BlockReadAheadCache) PrefetchRange(ctx context.Context, assetID int64, 
 	length = min(min(length, size-offset), maxBlocks*c.blockSize-offset%c.blockSize)
 	firstBlock, lastBlock := offset/c.blockSize, (offset+length-1)/c.blockSize
 	file := makeFileKey(assetID, mediaRevision, relPath)
+	maxPageIdx := math.MaxInt64 / c.pageSize
+	if firstBlock <= maxPageIdx/c.pagesPerBlock {
+		keepStart := firstBlock * c.pagesPerBlock
+		keepEnd := maxPageIdx
+		if lastBlock+1 <= maxPageIdx/c.pagesPerBlock {
+			keepEnd = (lastBlock + 1) * c.pagesPerBlock
+		}
+		c.cancelFilePrefetchesOutside(file, keepStart, keepEnd)
+	}
+	if c.fgLoading.Load() >= maxForegroundLoadsForPrefetch || c.IOPressure() {
+		return
+	}
 	prefetchLimit := c.prefetchBudgetLimit()
 
 	for blk := firstBlock; blk <= lastBlock; blk++ {
@@ -1078,7 +1198,6 @@ func (c *BlockReadAheadCache) PrefetchRange(ctx context.Context, assetID int64, 
 			return
 		}
 		blkFirstPage := blk * c.pagesPerBlock
-		maxPageIdx := math.MaxInt64 / c.pageSize
 		if blkFirstPage > maxPageIdx {
 			return
 		}
@@ -1128,22 +1247,17 @@ func (c *BlockReadAheadCache) PrefetchRange(ctx context.Context, assetID int64, 
 			continue
 		}
 
-		finalPages := c.startExtentFlight(flightCtx, created, claimedPages, fileSizeArg, byteLen, false, nil, func(loadCtx context.Context, startOff, reqLen, pCount int64) ([][]byte, error) {
+		c.startExtentFlight(flightCtx, created, claimedPages, fileSizeArg, byteLen, false, nil, func(loadCtx context.Context, startOff, reqLen, pCount int64) ([][]byte, error) {
 			return c.loadRangeExtent(loadCtx, backend, relPath, startOff, reqLen, pCount)
 		})
 		c.prefetches.Add(1)
-		go func(fl *extentFlight, sPage, pCount int64) {
+		go func(fl *extentFlight) {
 			defer c.wg.Done()
 			defer func() {
-				c.flightMu.Lock()
-				for i := int64(0); i < pCount; i++ {
-					delete(c.prefetchInFlight, file.page(sPage+i))
-				}
-				c.flightMu.Unlock()
 				<-c.prefetchSem
 			}()
 			<-fl.done
-		}(created, startPage, finalPages)
+		}(created)
 	}
 }
 

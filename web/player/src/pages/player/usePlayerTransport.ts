@@ -192,7 +192,7 @@ export function usePlayerTransport({
       const video = videoRef.current;
       if (!video) return;
       onUserSeek?.();
-      controller.seekPresentation(video, controller.toPresentationMs(video.currentTime) + deltaMs);
+      controller.seekByPresentation(video, deltaMs);
       if (showHud) {
         const sec = Math.round(deltaMs / 1000);
         if (sec > 0) {

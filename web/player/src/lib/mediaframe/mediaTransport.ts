@@ -62,6 +62,17 @@ export class MediaTransport {
     this.startPrefetch(url);
   }
 
+  /**
+   * Aborts and drops an unclaimed prefetch entry for `url` without disturbing
+   * any active caller fetch.
+   */
+  abortPrefetch(url: string): void {
+    const entry = this.inflight.get(url);
+    if (entry && entry.owner === 'prefetch') {
+      this.closeEntry(entry, true);
+    }
+  }
+
   fetchInit(url: string, signal: AbortSignal): Promise<Response> {
     return this.fetchOrAttach(url, signal);
   }
@@ -256,7 +267,13 @@ export class MediaTransport {
     this.inflight.set(url, entry);
 
     promise.then(
-      () => undefined,
+      (resp) => {
+        if (entry.owner === 'closed') {
+          void resp.body?.cancel().catch(() => undefined);
+          return;
+        }
+        entry.response = resp;
+      },
       () => {
         if (entry.owner === 'prefetch') {
           this.closeEntry(entry, false);
@@ -347,6 +364,9 @@ export class MediaTransport {
     entry.cleanup = undefined;
     if (entry.response) {
       this.byResponse.delete(entry.response);
+      if (abort) {
+        void entry.response.body?.cancel().catch(() => undefined);
+      }
       entry.response = undefined;
     }
     if (this.inflight.get(entry.url) === entry) {

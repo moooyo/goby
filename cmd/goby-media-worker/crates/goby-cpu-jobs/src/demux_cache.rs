@@ -432,6 +432,10 @@ pub fn evict_expired_containers(ttl: Duration) -> usize {
 }
 
 fn parse_container_uncached(file: &File, file_size: u64) -> (CachedContainer, usize) {
+    // Container header parsing seeks between head, SeekHead, tail Cues/moov, and
+    // attachment metadata; advise RANDOM so the kernel never readaheads skipped payloads.
+    goby_libav::hint_file_access(file, true);
+
     let mut magic = [0u8; 16];
     let probe_len = (file_size as usize).min(magic.len());
     if read_exact_at(file, 0, &mut magic[..probe_len]).is_err() {
@@ -528,6 +532,7 @@ pub struct BufferedPread<'a> {
     buf_start: u64,
     buf_len: usize,
     small_refill: bool,
+    sticky_small_refill: bool,
 }
 
 impl<'a> BufferedPread<'a> {
@@ -540,7 +545,17 @@ impl<'a> BufferedPread<'a> {
             buf_start: 0,
             buf_len: 0,
             small_refill: false,
+            sticky_small_refill: false,
         }
+    }
+
+    /// Enables sticky 8 KiB header refills for sparse audio/subtitle-only Cluster
+    /// scans where reading a matched audio/subtitle block or Cluster Timecode must
+    /// never revert to large refills into interleaved video frames.
+    pub fn with_sticky_small_refill(mut self) -> Self {
+        self.small_refill = true;
+        self.sticky_small_refill = true;
+        self
     }
 
     #[cfg(test)]
@@ -592,7 +607,7 @@ impl<'a> BufferedPread<'a> {
             let rel = (self.pos - self.buf_start) as usize;
             return Ok(&self.buf[rel..self.buf_len]);
         }
-        if self.buf_len > 0 && self.pos == buf_end {
+        if !self.sticky_small_refill && self.buf_len > 0 && self.pos == buf_end {
             // Sequential advance past the previous window: restore full refill size.
             self.small_refill = false;
         }
@@ -612,7 +627,6 @@ impl<'a> BufferedPread<'a> {
     /// first) and advances `self.pos` by `len`.
     pub fn read_exact_into(&mut self, len: usize, dst: &mut Vec<u8>) -> io::Result<()> {
         dst.clear();
-        self.small_refill = false;
         if len == 0 {
             return Ok(());
         }
@@ -629,8 +643,9 @@ impl<'a> BufferedPread<'a> {
             self.pos += len as u64;
             return Ok(());
         }
-        // Large read: read directly into dst with one pread syscall (avoiding
-        // thrashing the small header window).
+        // Large read: read directly into dst with one pread syscall without
+        // resetting `small_refill`, so the next header peek stays bounded instead
+        // of over-reading 256 KiB of interleaved video blocks.
         dst.resize(len, 0);
         read_exact_at(self.file, self.pos, dst)?;
         self.pos += len as u64;
@@ -1439,5 +1454,26 @@ mod tests {
             &data[300_000 + ADAPTIVE_SKIP_REFILL_BYTES..300_012 + ADAPTIVE_SKIP_REFILL_BYTES]
         );
         assert_eq!(bp.last_buf_len(), 64 * 1024);
+
+        // 5. Direct large read_exact_into after skip (e.g. 40 KiB FLAC frame) must NOT
+        //    reset small_refill back to 64 KiB on the next header peek.
+        bp.seek_to(400_000);
+        let mut audio_pkt = Vec::new();
+        bp.read_exact_into(40_000, &mut audio_pkt).unwrap();
+        assert_eq!(audio_pkt.as_slice(), &data[400_000..440_000]);
+        assert_eq!(&bp.peek(12).unwrap()[..12], &data[440_000..440_012]);
+        assert_eq!(bp.last_buf_len(), ADAPTIVE_SKIP_REFILL_BYTES);
+
+        // 6. Sticky small-refill mode stays capped at 8 KiB even across sequential refills.
+        let mut sticky = BufferedPread::new(&file, data.len() as u64, 0, 64 * 1024)
+            .with_sticky_small_refill();
+        assert_eq!(&sticky.peek(12).unwrap()[..12], &data[0..12]);
+        assert_eq!(sticky.last_buf_len(), ADAPTIVE_SKIP_REFILL_BYTES);
+        sticky.skip(ADAPTIVE_SKIP_REFILL_BYTES as u64);
+        assert_eq!(
+            &sticky.peek(12).unwrap()[..12],
+            &data[ADAPTIVE_SKIP_REFILL_BYTES..ADAPTIVE_SKIP_REFILL_BYTES + 12]
+        );
+        assert_eq!(sticky.last_buf_len(), ADAPTIVE_SKIP_REFILL_BYTES);
     }
 }

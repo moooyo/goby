@@ -427,14 +427,28 @@ func (a *Analyzer) RunMediaAnalysis(
 // PlaybackInfo/Session calls always observe complete stream, HDR, subtitle,
 // and duration metadata even immediately after a Phase 1 fast scan.
 func (a *Analyzer) OnDemandProbeItem(ctx context.Context, detail *catalog.ItemDetail) bool {
+	return a.OnDemandProbeItemForTarget(ctx, detail, 0, 0)
+}
+
+// OnDemandProbeItemForTarget probes pending active assets attached to detail
+// scoped to an optional (versionID, assetID) target so playback startup only
+// synchronously probes the selected version/asset instead of all versions/parts.
+func (a *Analyzer) OnDemandProbeItemForTarget(ctx context.Context, detail *catalog.ItemDetail, versionID, assetID int64) bool {
 	if a == nil || detail == nil || a.mediaProber == nil || a.probeRepo == nil {
 		return false
 	}
 	probedAny := false
 	seen := make(map[int64]struct{}, 4)
 	for i := range detail.Versions {
-		for j := range detail.Versions[i].Assets {
-			asset := &detail.Versions[i].Assets[j]
+		v := &detail.Versions[i]
+		if versionID > 0 && assetID <= 0 && v.ID != versionID {
+			continue
+		}
+		for j := range v.Assets {
+			asset := &v.Assets[j]
+			if assetID > 0 && asset.ID != assetID {
+				continue
+			}
 			if asset.ID <= 0 || asset.Status != "active" || asset.ProbeSource != probe.SourcePending {
 				continue
 			}

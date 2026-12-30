@@ -979,33 +979,47 @@ function segmentHeaders(index: number, count: number) {
   return { 'X-Goby-Seg-Index': String(index), 'X-Goby-Seg-Count': String(count) };
 }
 
-test('parallel reads overlap slow bodies but append in order from the resolved seek index', async (t) => {
+test('parallel reads wait for first seek segment body to settle before overlapping slow bodies in order', async (t) => {
   const appended: number[] = [];
   const calls: number[] = [];
-  let finish!: () => void;
+  let finishFirst!: () => void;
+  let finishSecond!: () => void;
   let ended = 0;
   t.mock.method(globalThis, 'fetch', async (url: string) => {
     const idx = url.includes('at.m4s?from_ms=5000') ? 2 : Number(url.split('/').pop()!.split('.')[0]);
     calls.push(idx);
     if (idx === 2) return new Response(new ReadableStream({ start(c) {
       c.enqueue(makeFrag(2));
-      finish = () => { c.enqueue(makeFrag(20)); c.close(); };
-    } }), { headers: segmentHeaders(idx, 6) });
-    return makeChunkedResponse([makeFrag(idx)], segmentHeaders(idx, 6));
+      finishFirst = () => { c.enqueue(makeFrag(20)); c.close(); };
+    } }), { headers: segmentHeaders(idx, 7) });
+    if (idx === 3) return new Response(new ReadableStream({ start(c) {
+      c.enqueue(makeFrag(3));
+      finishSecond = () => { c.enqueue(makeFrag(30)); c.close(); };
+    } }), { headers: segmentHeaders(idx, 7) });
+    return makeChunkedResponse([makeFrag(idx)], segmentHeaders(idx, 7));
   });
   let received = 0;
   const done = parallelPump(new AbortController().signal, appended, {
     fromMs: 5000, onEndOfStream: () => ended++, onBytes: (n) => { received += n; },
   });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls, [2, 3, 4]);
-  assert.equal(received, 3 * makeFrag(0).length, 'count speculative bytes before append');
+  // First segment after seek runs with parallelCooldownSegs = 1 -> zero speculative lookahead while streaming.
+  assert.deepEqual(calls, [2], 'first seek segment must settle before speculative lookahead starts');
   assert.deepEqual(appended, [2], 'first fragment should not wait for other responses');
-  finish();
-  await done;
+
+  // Once seg 2 finishes, seg 3 opens speculative lookahead for segs 4 and 5 in parallel.
+  finishFirst();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, [2, 3, 4, 5]);
-  assert.deepEqual(appended, [2, 20, 3, 4, 5]);
-  assert.equal(received, 5 * makeFrag(0).length, 'draining queued bytes must not double-count');
+  assert.equal(received, 5 * makeFrag(0).length, 'count speculative bytes before append');
+  assert.deepEqual(appended, [2, 20, 3]);
+
+  finishSecond();
+  await done;
+  assert.deepEqual(calls, [2, 3, 4, 5, 6]);
+  assert.deepEqual(appended, [2, 20, 3, 30, 4, 5, 6]);
+  assert.equal(received, 7 * makeFrag(0).length, 'draining queued bytes must not double-count');
   assert.equal(ended, 1);
 });
 
@@ -1080,13 +1094,13 @@ test('runtime server downgrade retires future reads without aborting ordered pla
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     const i = Number(url.split('/').pop()!.split('.')[0]);
     if (init.priority === 'low') speculative.push(i);
-    if (i === 2) await new Promise((done) => setImmediate(done));
+    if (i === 3) await new Promise((done) => setImmediate(done));
     return makeChunkedResponse([makeFrag(i)], {
-      ...segmentHeaders(i, 6), 'X-Goby-Parallel-Limit': i === 1 ? '1' : '4',
+      ...segmentHeaders(i, 6), 'X-Goby-Parallel-Limit': i === 2 ? '1' : '4',
     });
   });
   await parallelPump(new AbortController().signal, appended);
-  assert.deepEqual(speculative, [1, 2]);
+  assert.deepEqual(speculative, [2, 3]);
   assert.deepEqual(appended, [0, 1, 2, 3, 4, 5]);
 });
 
@@ -1097,8 +1111,8 @@ test('a lower parallel cap keeps the nearest queued segment and ignores late hig
   t.mock.method(globalThis, 'fetch', async (url: string) => {
     const i = Number(url.split('/').pop()!.split('.')[0]);
     requests.push(i);
-    const headers = { ...segmentHeaders(i, 6), 'X-Goby-Parallel-Limit': i === 1 ? '2' : '4' };
-    if (i !== 0) return makeChunkedResponse([makeFrag(i)], headers);
+    const headers = { ...segmentHeaders(i, 7), 'X-Goby-Parallel-Limit': i === 2 ? '2' : '4' };
+    if (i !== 1) return makeChunkedResponse([makeFrag(i)], headers);
     return new Response(new ReadableStream({ start(c) {
       c.enqueue(makeFrag(i));
       release = () => c.close();
@@ -1107,15 +1121,16 @@ test('a lower parallel cap keeps the nearest queued segment and ignores late hig
   const done = parallelPump(new AbortController().signal, appended, {
     downloadWidth: () => 4,
     waitForBufferBudget: async () => {
-      if (appended.length >= 2) assert.ok(requests.at(-1)! <= appended.length, 'only one segment ahead');
+      if (appended.length >= 3) assert.ok(requests.at(-1)! <= appended.length, 'only one segment ahead');
     },
   });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(requests, [0, 1, 2, 3]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, [0, 1, 2, 3, 4]);
   release();
   await done;
-  assert.deepEqual(appended, [0, 1, 2, 3, 4, 5]);
-  assert.deepEqual(requests, [0, 1, 2, 3, 2, 3, 4, 5]);
+  assert.deepEqual(appended, [0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(requests, [0, 1, 2, 3, 4, 3, 4, 5, 6]);
 });
 
 test('browser-cache replay after a seek does not register as fresh network bytes', async (t) => {
@@ -1227,7 +1242,7 @@ test('SegmentFetchStore ref-counted inflight table handles pre-aborted handoff, 
   }
 });
 
-test('wasm_raw pipelines 1-slot lookahead fetch during WASM transcode and respects bounds', async () => {
+test('wasm_raw settles first segment before pipelining 1-slot lookahead fetch during WASM transcode and respects bounds', async () => {
   const origFetch = globalThis.fetch;
   const fetchedUrls: string[] = [];
   const transcodeOrder: number[] = [];
@@ -1235,6 +1250,11 @@ test('wasm_raw pipelines 1-slot lookahead fetch during WASM transcode and respec
   let seg0TranscodeStarted!: () => void;
   const seg0StartedPromise = new Promise<void>((r) => {
     seg0TranscodeStarted = r;
+  });
+  let releaseSeg1Transcode!: () => void;
+  let seg1TranscodeStarted!: () => void;
+  const seg1StartedPromise = new Promise<void>((r) => {
+    seg1TranscodeStarted = r;
   });
 
   globalThis.fetch = (async (input: string | URL | Request) => {
@@ -1246,7 +1266,7 @@ test('wasm_raw pipelines 1-slot lookahead fetch during WASM transcode and respec
       status: 200,
       headers: {
         'X-Goby-Seg-Index': String(idx),
-        'X-Goby-Seg-Count': '3',
+        'X-Goby-Seg-Count': '4',
       },
     });
   }) as typeof fetch;
@@ -1257,7 +1277,7 @@ test('wasm_raw pipelines 1-slot lookahead fetch during WASM transcode and respec
     const appended: number[] = [];
 
     const pumpPromise = pumpTrackSegments({
-      manifest: { duration_ms: 12_000, grid_duration_ms: 4000 },
+      manifest: { duration_ms: 16_000, grid_duration_ms: 4000 },
       track: {
         codec: 'fLaC',
         init_url: '',
@@ -1287,6 +1307,11 @@ test('wasm_raw pipelines 1-slot lookahead fetch during WASM transcode and respec
             await new Promise<void>((r) => {
               releaseSeg0Transcode = r;
             });
+          } else if (idx === 1) {
+            seg1TranscodeStarted();
+            await new Promise<void>((r) => {
+              releaseSeg1Transcode = r;
+            });
           }
           return {
             initSegment: opts.needInit ? makeInit(1) : undefined,
@@ -1303,26 +1328,33 @@ test('wasm_raw pipelines 1-slot lookahead fetch during WASM transcode and respec
     });
 
     await seg0StartedPromise;
-    // Allow lookahead microtasks/fetch to run while seg 0 transcode is still blocked.
+    await new Promise((r) => setTimeout(r, 10));
+    // Seg 0 (first segment in epoch) MUST NOT speculatively fetch seg 1 before settling.
+    assert.deepEqual(fetchedUrls, ['http://localhost/media/v1/raw/0.gbra']);
+
+    releaseSeg0Transcode();
+    await seg1StartedPromise;
     await new Promise((r) => setTimeout(r, 10));
 
-    // Seg 1 MUST have been fetched while seg 0 is still transcoding; seg 2 MUST NOT (1-slot bound).
+    // Once seg 0 settles, seg 1 pipelines 1-slot lookahead for seg 2 (NOT seg 3).
     assert.deepEqual(fetchedUrls, [
       'http://localhost/media/v1/raw/0.gbra',
       'http://localhost/media/v1/raw/1.gbra',
+      'http://localhost/media/v1/raw/2.gbra',
     ]);
-    assert.deepEqual(transcodeOrder, [0]);
+    assert.deepEqual(transcodeOrder, [0, 1]);
 
-    releaseSeg0Transcode();
+    releaseSeg1Transcode();
     await pumpPromise;
 
     assert.deepEqual(fetchedUrls, [
       'http://localhost/media/v1/raw/0.gbra',
       'http://localhost/media/v1/raw/1.gbra',
       'http://localhost/media/v1/raw/2.gbra',
+      'http://localhost/media/v1/raw/3.gbra',
     ]);
-    assert.deepEqual(transcodeOrder, [0, 1, 2]);
-    assert.deepEqual(appended, [0, 1, 2]);
+    assert.deepEqual(transcodeOrder, [0, 1, 2, 3]);
+    assert.deepEqual(appended, [0, 1, 2, 3]);
     assert.equal(eosFired, true);
   } finally {
     globalThis.fetch = origFetch;
@@ -1331,25 +1363,26 @@ test('wasm_raw pipelines 1-slot lookahead fetch during WASM transcode and respec
 
 test('wasm_raw 1-slot lookahead aborts cleanly on seek/epoch reset while transcode is in flight', async () => {
   const origFetch = globalThis.fetch;
-  let seg1Aborted = false;
-  let seg1Started!: () => void;
-  const seg1StartedPromise = new Promise<void>((r) => {
-    seg1Started = r;
+  let seg2Aborted = false;
+  let seg2Started!: () => void;
+  const seg2StartedPromise = new Promise<void>((r) => {
+    seg2Started = r;
   });
   let releaseTranscode!: () => void;
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    if (url.endsWith('/0.gbra')) {
-      return new Response(new Uint8Array([0x47, 0x42, 0x52, 0x41, 0]), {
+    if (url.endsWith('/0.gbra') || url.endsWith('/1.gbra')) {
+      const idx = url.endsWith('/0.gbra') ? 0 : 1;
+      return new Response(new Uint8Array([0x47, 0x42, 0x52, 0x41, idx]), {
         status: 200,
-        headers: { 'X-Goby-Seg-Index': '0', 'X-Goby-Seg-Count': '4' },
+        headers: { 'X-Goby-Seg-Index': String(idx), 'X-Goby-Seg-Count': '4' },
       });
     }
-    seg1Started();
+    seg2Started();
     return await new Promise<Response>((_res, rej) => {
       init?.signal?.addEventListener('abort', () => {
-        seg1Aborted = true;
+        seg2Aborted = true;
         rej(new DOMException('Aborted', 'AbortError'));
       });
     });
@@ -1376,11 +1409,13 @@ test('wasm_raw 1-slot lookahead aborts cleanly on seek/epoch reset while transco
       waitForBufferBudget: async () => {},
       enqueueAppend: () => {},
       getWasmAudioDecoder: () => ({
-        async transcode() {
-          await new Promise<void>((r) => {
-            releaseTranscode = r;
-          });
-          return { initSegment: makeInit(1), mediaSegment: makeFrag(0) };
+        async transcode(gbra) {
+          if (gbra[4] === 1) {
+            await new Promise<void>((r) => {
+              releaseTranscode = r;
+            });
+          }
+          return { initSegment: makeInit(1), mediaSegment: makeFrag(gbra[4]!) };
         },
         reset() {},
         destroy() {},
@@ -1389,15 +1424,15 @@ test('wasm_raw 1-slot lookahead aborts cleanly on seek/epoch reset while transco
       onFatalError: (r) => assert.fail(`unexpected fatal error on abort: ${r}`),
     });
 
-    await seg1StartedPromise;
-    assert.equal(seg1Aborted, false);
+    await seg2StartedPromise;
+    assert.equal(seg2Aborted, false);
 
     // Simulate seek / epoch reset aborting both pump and in-flight lookahead.
     ac.abort();
     releaseTranscode();
     await pumpPromise;
 
-    assert.equal(seg1Aborted, true, 'in-flight lookahead fetch must abort immediately on epoch reset');
+    assert.equal(seg2Aborted, true, 'in-flight lookahead fetch must abort immediately on epoch reset');
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -1957,6 +1992,206 @@ test('pumpWasmAudioTrack skips lookahead when hasLookaheadBudget is false and ca
     resumeBudget!();
     await pumpPromise;
     assert.equal(openStreams, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('pumpWasmAudioTrack respects X-Goby-Parallel-Limit: 1 and drains variable-GOP overshoot lookahead without abort-refetch thrash', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    // 1) Server header X-Goby-Parallel-Limit: 1 disables speculative lookahead on seg 1.
+    const fetchedOrder: number[] = [];
+    let seg1DecodeStarted!: () => void;
+    const seg1StartedP = new Promise<void>((r) => {
+      seg1DecodeStarted = r;
+    });
+    let releaseSeg1Decode!: () => void;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const idx = Number(/\/seg\/(\d+)\.gbra/.exec(String(input))![1]);
+      fetchedOrder.push(idx);
+      return new Response(new Uint8Array([0x47, 0x42, 0x52, 0x41, idx]), {
+        status: 200,
+        headers: {
+          'X-Goby-Seg-Index': String(idx),
+          'X-Goby-Seg-Count': '3',
+          'X-Goby-Parallel-Limit': '1',
+        },
+      });
+    }) as typeof fetch;
+
+    let init1 = false;
+    const p1 = pumpWasmAudioTrack({
+      manifest: { duration_ms: 12_000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'ac-3',
+        init_url: '',
+        segment_url_template: '/media/v1/raw/seg/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => init1,
+      markInitSent: () => {
+        init1 = true;
+      },
+      waitForBufferBudget: async () => {},
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => ({
+        async transcode(gbra, opts) {
+          if (gbra[4] === 1) {
+            seg1DecodeStarted();
+            await new Promise<void>((r) => {
+              releaseSeg1Decode = r;
+            });
+          }
+          return { initSegment: opts.needInit ? makeInit(1) : undefined, mediaSegment: makeFrag(gbra[4]!) };
+        },
+        reset() {},
+        destroy() {},
+      }),
+      onEndOfStream: () => {},
+      onFatalError: (r) => assert.fail(`unexpected error: ${r}`),
+    });
+
+    await seg1StartedP;
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(fetchedOrder, [0, 1], 'X-Goby-Parallel-Limit: 1 must block speculative seg 2 lookahead');
+    releaseSeg1Decode();
+    await p1;
+    assert.deepEqual(fetchedOrder, [0, 1, 2]);
+
+    // 2) Variable-GOP MKV overshoot: seg 1 launches seg 2 lookahead while ahead=2s, then pushes 6s
+    //    (ahead=8s >= 7s budget). Seg 2 MUST be drained & reused without abort/re-fetch!
+    const fetchCounts = new Map<number, number>();
+    let openStreams = 0;
+    let bufferedAheadSec = 0;
+    let blockedOnSeg2 = false;
+    let resumeBudget!: () => void;
+    const decodedSegs: number[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const idx = Number(/\/seg\/(\d+)\.gbra/.exec(String(input))![1]);
+      fetchCounts.set(idx, (fetchCounts.get(idx) ?? 0) + 1);
+      openStreams += 1;
+      let closed = false;
+      const close = () => {
+        if (!closed) {
+          closed = true;
+          openStreams -= 1;
+        }
+      };
+      const body = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          ctrl.enqueue(new Uint8Array([0x47, 0x42, 0x52, 0x41, idx]));
+          ctrl.close();
+          close();
+        },
+        cancel() {
+          close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: {
+          'X-Goby-Seg-Index': String(idx),
+          'X-Goby-Seg-Count': '3',
+        },
+      });
+    }) as typeof fetch;
+
+    let init2 = false;
+    const p2 = pumpWasmAudioTrack({
+      manifest: { duration_ms: 14_000, grid_duration_ms: 4000 },
+      track: {
+        codec: 'ac-3',
+        init_url: '',
+        segment_url_template: '/media/v1/raw/seg/{index}.gbra',
+        wasm_raw: true,
+        channels: 2,
+      },
+      fromMs: 0,
+      signal: new AbortController().signal,
+      store: new SegmentFetchStore(),
+      resolveUrl: (p) => `http://localhost${p}`,
+      isActive: () => true,
+      isInitSent: () => init2,
+      markInitSent: () => {
+        init2 = true;
+      },
+      hasLookaheadBudget: () => bufferedAheadSec + 4.0 < 7.0,
+      waitForBufferBudget: async (sig) => {
+        if (bufferedAheadSec < 7.0) return;
+        blockedOnSeg2 = true;
+        await new Promise<void>((resolve) => {
+          sig.addEventListener('abort', () => resolve(), { once: true });
+          resumeBudget = () => resolve();
+        });
+      },
+      enqueueAppend: () => {},
+      getWasmAudioDecoder: () => ({
+        directPcmSupported: true,
+        streamingPcmSupported: true,
+        async transcode() {
+          throw new Error('unused');
+        },
+        async decodePcmStream(body, opts) {
+          const reader = body.getReader();
+          const { value } = await reader.read();
+          await reader.read();
+          const idx = value![4]!;
+          if (idx === 1) {
+            // Allow lookahead seg 2 fetch to start before pushing 6s variable-GOP PCM.
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          decodedSegs.push(idx);
+          const durSec = idx === 1 ? 6 : 2;
+          opts.onPcmChunk({
+            channels: [new Float32Array(48_000 * durSec), new Float32Array(48_000 * durSec)],
+            frames: 48_000 * durSec,
+            sampleRate: 48_000,
+            firstPtsMs: idx * 4000,
+          });
+          return { totalBytes: value!.byteLength, emittedChunks: 1 };
+        },
+        reset() {},
+        destroy() {},
+      }),
+      directPcmSink: {
+        sampleRate: 48_000,
+        maxChannels: 2,
+        appendPcmSegment: (seg) => {
+          bufferedAheadSec += seg.frames / seg.sampleRate;
+        },
+      },
+      onEndOfStream: () => {},
+      onFatalError: (r) => assert.fail(`unexpected error: ${r}`),
+    });
+
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && !blockedOnSeg2) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(blockedOnSeg2, true);
+    // Allow drained lookahead response to close its server stream cleanly.
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(openStreams, 0, 'drained lookahead must close its server HTTP stream while paused');
+    assert.equal(fetchCounts.get(2), 1, 'seg 2 lookahead started once');
+
+    bufferedAheadSec = 2.0;
+    resumeBudget();
+    await p2;
+    assert.deepEqual(decodedSegs, [0, 1, 2]);
+    assert.equal(
+      fetchCounts.get(2),
+      1,
+      'already-in-flight seg 2 must be reused without abort & re-fetch after variable-GOP overshoot',
+    );
   } finally {
     globalThis.fetch = origFetch;
   }

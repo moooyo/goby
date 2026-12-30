@@ -84,6 +84,7 @@ abstract class BaseVideoPlaybackAdapter implements PlaybackAdapter {
   protected readonly ctx: PlaybackAdapterContext;
   protected attached = false;
   protected disposed = false;
+  protected deferAutoplayToMetadata = false;
 
   private readonly ownsInitialSeek: boolean;
   private frameHandle: number | undefined;
@@ -106,6 +107,7 @@ abstract class BaseVideoPlaybackAdapter implements PlaybackAdapter {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.deferAutoplayToMetadata = false;
     this.unbindElement();
     this.teardownEngine();
     if (this.attached) {
@@ -180,6 +182,10 @@ abstract class BaseVideoPlaybackAdapter implements PlaybackAdapter {
     }
     onLoadedMetadata(video.duration, video.videoHeight);
     this.applyPlaybackPrefs();
+    if (this.deferAutoplayToMetadata) {
+      this.deferAutoplayToMetadata = false;
+      this.attemptAutoplay();
+    }
   };
 
   protected attemptAutoplay(): void {
@@ -204,8 +210,14 @@ export class DirectPlaybackAdapter extends BaseVideoPlaybackAdapter {
   attach(): void {
     if (this.disposed || !this.ctx.isStillCurrent()) return;
     this.bindElement();
+    if (this.ctx.startSec > 0) {
+      this.ctx.video.preload = 'metadata';
+      this.deferAutoplayToMetadata = true;
+    }
     this.ctx.video.src = this.ctx.resolvedUrl;
-    this.attemptAutoplay();
+    if (!this.deferAutoplayToMetadata) {
+      this.attemptAutoplay();
+    }
   }
 }
 
@@ -228,8 +240,14 @@ export class SafariHlsPlaybackAdapter extends BaseVideoPlaybackAdapter {
       return;
     }
     this.bindElement();
+    if (this.ctx.startSec > 0) {
+      this.ctx.video.preload = 'metadata';
+      this.deferAutoplayToMetadata = true;
+    }
     this.ctx.video.src = this.ctx.resolvedUrl;
-    this.attemptAutoplay();
+    if (!this.deferAutoplayToMetadata) {
+      this.attemptAutoplay();
+    }
   }
 }
 

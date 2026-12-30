@@ -4,11 +4,16 @@ import {
   computeRewindTargetSec,
 } from './seekCoordinator.ts';
 
+export interface AppendTimeRange {
+  readonly startSec?: number;
+  readonly endSec?: number;
+}
+
 export type SourceBufferOp =
   | { kind: 'abort' }
   | { kind: 'remove'; start: number; end: number }
   | { kind: 'changeType'; mimeType: string }
-  | { kind: 'append'; data: Uint8Array; isInit?: boolean };
+  | { kind: 'append'; data: Uint8Array; isInit?: boolean; startSec?: number; endSec?: number };
 
 export const MAX_QUOTA_RETRIES = 6;
 export const QUOTA_RETRY_DELAY_MS = 250;
@@ -158,6 +163,7 @@ export class SourceBufferQueue {
   private timestampOffsetSec: number;
   private appendWindowEndSec: number | null;
   private ops: SourceBufferOp[] = [];
+  private inFlightAppend: AppendTimeRange | null = null;
   private pendingBytes = 0;
   private generation = 0;
   private pendingRewindSec: number | null = null;
@@ -220,6 +226,61 @@ export class SourceBufferQueue {
     return this.ops.length === 0 && !this.sourceBuffer.updating;
   }
 
+  hasPending(): boolean {
+    return (
+      this.inFlightAppend !== null ||
+      this.ops.some((op) => op.kind === 'append' && !op.isInit)
+    );
+  }
+
+  /**
+   * Returns the highest end timestamp (in element seconds) among currently
+   * in-flight and queued media append operations, or null when none carry one.
+   */
+  getPendingEndSec(): number | null {
+    let maxEnd: number | null = null;
+    if (
+      this.inFlightAppend?.endSec !== undefined &&
+      Number.isFinite(this.inFlightAppend.endSec)
+    ) {
+      maxEnd = this.inFlightAppend.endSec;
+    }
+    for (const op of this.ops) {
+      if (op.kind === 'append' && !op.isInit && op.endSec !== undefined && Number.isFinite(op.endSec)) {
+        maxEnd = maxEnd === null ? op.endSec : Math.max(maxEnd, op.endSec);
+      }
+    }
+    return maxEnd;
+  }
+
+  /**
+   * Extends a contiguous `SourceBuffer.buffered` end timestamp across any
+   * pending in-flight or queued append ops that attach contiguously to it,
+   * ignoring appends destined for disjoint buffer islands.
+   */
+  getContiguousPendingEndSec(spanEndSec: number): number {
+    let cursor = spanEndSec;
+    const consider = (range: AppendTimeRange | null | undefined): void => {
+      if (!range || range.endSec === undefined || !Number.isFinite(range.endSec)) return;
+      if (range.endSec <= cursor) return;
+      if (
+        range.startSec !== undefined &&
+        Number.isFinite(range.startSec) &&
+        range.startSec > cursor + 1.0
+      ) {
+        return;
+      }
+      cursor = range.endSec;
+    };
+    consider(this.inFlightAppend);
+    for (const op of this.ops) {
+      if (op.kind === 'append' && !op.isInit) {
+        consider(op);
+      }
+    }
+    return cursor;
+  }
+
   canChangeType(nextMimeType: string): boolean {
     return (
       (nextMimeType === this.appliedMimeType && nextMimeType === this.mimeType) ||
@@ -231,8 +292,14 @@ export class SourceBufferQueue {
     return bufferedAheadSec(this.sourceBuffer.buffered, this.host.getCurrentTime());
   }
 
-  enqueueAppend(data: Uint8Array, isInit = false): void {
-    this.ops.push({ kind: 'append', data, isInit });
+  enqueueAppend(data: Uint8Array, isInit = false, range?: AppendTimeRange): void {
+    this.ops.push({
+      kind: 'append',
+      data,
+      isInit,
+      ...(range?.startSec !== undefined ? { startSec: range.startSec } : {}),
+      ...(range?.endSec !== undefined ? { endSec: range.endSec } : {}),
+    });
     this.pendingBytes += data.byteLength;
     this.drain();
   }
@@ -249,6 +316,7 @@ export class SourceBufferQueue {
     this.clearQuotaRetryTimer();
     this.quotaRetries = 0;
     this.ops.length = 0;
+    this.inFlightAppend = null;
     this.pendingBytes = 0;
     this.mimeType = opts.nextMimeType;
     if (
@@ -320,6 +388,7 @@ export class SourceBufferQueue {
     this.generation += 1;
     this.clearQuotaRetryTimer();
     this.ops = this.ops.filter((op) => op.kind === 'changeType');
+    this.inFlightAppend = null;
     this.pendingBytes = 0;
     if (
       this.mimeType !== this.appliedMimeType &&
@@ -544,6 +613,9 @@ export class SourceBufferQueue {
         this.sourceBuffer.appendBuffer(ab);
         this.quotaRetries = 0;
         this.ops.shift();
+        this.inFlightAppend = next.isInit
+          ? null
+          : { startSec: next.startSec, endSec: next.endSec };
         this.pendingBytes = Math.max(0, this.pendingBytes - next.data.byteLength);
         return; // Wait for updateend.
       } catch (err) {
@@ -564,6 +636,7 @@ export class SourceBufferQueue {
     this.pendingRewindSec = null;
     this.clearQuotaRetryTimer();
     this.ops.length = 0;
+    this.inFlightAppend = null;
     this.pendingBytes = 0;
     this.wakeBackpressure();
     this.wakeQueueHeadroom();
@@ -649,6 +722,7 @@ export class SourceBufferQueue {
     }
     this.host.onForwardEvictionStarted(this);
     this.ops = this.ops.filter((op) => op.kind === 'changeType');
+    this.inFlightAppend = null;
     this.pendingBytes = 0;
     this.wakeQueueHeadroom();
     this.pendingRewindSec = forwardEvictCutoff;
@@ -684,6 +758,7 @@ export class SourceBufferQueue {
 
   private handleUpdateEnd = (): void => {
     if (this.host.isDestroyed()) return;
+    this.inFlightAppend = null;
     if (this.pendingRewindSec !== null && !this.sourceBuffer.updating) {
       const rewindSec = this.pendingRewindSec;
       this.pendingRewindSec = null;

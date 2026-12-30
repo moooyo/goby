@@ -923,13 +923,17 @@ pub fn run_window_cmaf(
                 };
             }
         } else {
-            let mut ifmt = match AvFormatInput::open(
+            let mut ifmt = match AvFormatInput::open_bounded_playback(
                 OpenInput::new(&job.input_url, &job.input_format, in_file),
+                goby_libav::AVIO_BUF_SIZE,
+                job.video_stream_index,
+                Some(ffi::AVMEDIA_TYPE_VIDEO),
                 cancel,
             ) {
                 Ok(i) => i,
                 Err(res) => return res,
             };
+            ifmt.hint_access_pattern(false);
 
             let vidx = job.video_stream_index.unwrap_or_else(|| unsafe {
                 ffi::av_find_best_stream(

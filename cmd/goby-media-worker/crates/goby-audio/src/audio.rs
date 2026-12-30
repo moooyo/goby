@@ -9,6 +9,7 @@ use goby_libav::{
     av_err_eagain, av_err_enomem, av_err_eof, av_err_exit, av_err_string, av_err_unknown, av_nopts,
     codec_supports_encoder_flush, ffi, rational, to_cstring, AvAudioFifo, AvChannelLayout,
     AvCodecCtx, AvDict, AvFormatInput, AvFrame, AvPacket, AvSamplesBuf, OpenInput, SwrCtx,
+    AVIO_RANDOM_SEEK_BUF_SIZE,
 };
 use goby_mediaframe::{CmafFileOutput, Codec, MediaFrameConfig, SampleInput, TrackConfig, NOPTS};
 
@@ -121,7 +122,7 @@ fn prealloc_enc_frame(
 /// -> `swr_ctx` / `swr_in_layout` -> `enc_ctx` -> `dec_ctx`.
 struct AudioPipe {
     in_stream_idx: i32,
-    in_stream: *mut ffi::AVStream,
+    in_time_base: ffi::AVRational,
     out_timescale: u32,
     enc_key: AudioEncoderKey,
     dec_frame: AvFrame,
@@ -208,20 +209,6 @@ impl AudioPipe {
             ));
         }
 
-        let (enc_name, is_opus) = if audio_codec.eq_ignore_ascii_case("aac") {
-            ("aac", false)
-        } else if audio_codec.eq_ignore_ascii_case("opus")
-            || audio_codec.eq_ignore_ascii_case("libopus")
-        {
-            ("libopus", true)
-        } else {
-            return Err(JobResult::error(
-                "unsupported",
-                true,
-                format!("unsupported audio_codec '{}'", audio_codec),
-            ));
-        };
-
         let threads = if job.threads > 0 { job.threads } else { 2 };
 
         let dec_ctx = if let Some(mut reused_dec) = existing_dec {
@@ -266,6 +253,98 @@ impl AudioPipe {
             }
             dec_ctx
         };
+
+        let in_time_base = unsafe { (*in_stream).time_base };
+        Self::init_with_decoder(
+            job,
+            audio_stream_index,
+            in_time_base,
+            audio_codec,
+            dec_ctx,
+            existing_enc,
+        )
+    }
+
+    fn init_from_raw(
+        job: &JobStartPayload,
+        raw: &RawAudioSourceSpec<'_>,
+        audio_codec: &str,
+    ) -> Result<Self, JobResult> {
+        if audio_codec.eq_ignore_ascii_case("copy") {
+            return Err(JobResult::error(
+                "unsupported",
+                true,
+                "audio_cmaf does not support copy mode",
+            ));
+        }
+        let dec = unsafe { ffi::avcodec_find_decoder(raw.codec_id) };
+        if dec.is_null() {
+            return Err(JobResult::error(
+                "unsupported",
+                true,
+                format!("audio decoder not found for codec_id {}", raw.codec_id as i32),
+            ));
+        }
+        let mut dec_ctx = AvCodecCtx::alloc(dec).ok_or_else(|| {
+            JobResult::error("oom", false, "failed to alloc audio decoder context")
+        })?;
+        let threads = if job.threads > 0 { job.threads } else { 2 };
+        unsafe {
+            let dp = dec_ctx.as_mut_ptr();
+            (*dp).sample_rate = raw.sample_rate.max(8000);
+            ffi::av_channel_layout_default(&mut (*dp).ch_layout, raw.channels.max(1));
+            (*dp).thread_count = threads;
+            if !raw.extradata.is_empty() {
+                let pad = ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+                let mem = ffi::av_mallocz(raw.extradata.len() + pad) as *mut u8;
+                if mem.is_null() {
+                    return Err(JobResult::error("oom", false, "failed to alloc audio extradata"));
+                }
+                ptr::copy_nonoverlapping(raw.extradata.as_ptr(), mem, raw.extradata.len());
+                (*dp).extradata = mem;
+                (*dp).extradata_size = raw.extradata.len() as c_int;
+            }
+            let err = ffi::avcodec_open2(dp, dec, ptr::null_mut());
+            if err < 0 {
+                return Err(JobResult::error(
+                    "audio_init_failed",
+                    true,
+                    format!("open audio decoder failed: {}", av_err_string(err)),
+                ));
+            }
+        }
+        Self::init_with_decoder(
+            job,
+            raw.stream_index,
+            raw.time_base,
+            audio_codec,
+            dec_ctx,
+            None,
+        )
+    }
+
+    fn init_with_decoder(
+        job: &JobStartPayload,
+        audio_stream_index: i32,
+        in_time_base: ffi::AVRational,
+        audio_codec: &str,
+        dec_ctx: AvCodecCtx,
+        existing_enc: Option<CachedAudioEncoderState>,
+    ) -> Result<Self, JobResult> {
+        let (enc_name, is_opus) = if audio_codec.eq_ignore_ascii_case("aac") {
+            ("aac", false)
+        } else if audio_codec.eq_ignore_ascii_case("opus")
+            || audio_codec.eq_ignore_ascii_case("libopus")
+        {
+            ("libopus", true)
+        } else {
+            return Err(JobResult::error(
+                "unsupported",
+                true,
+                format!("unsupported audio_codec '{}'", audio_codec),
+            ));
+        };
+        let threads = if job.threads > 0 { job.threads } else { 2 };
 
         let enc_cstr = to_cstring(enc_name).unwrap();
         let enc = unsafe { ffi::avcodec_find_encoder_by_name(enc_cstr.as_ptr()) };
@@ -511,7 +590,7 @@ impl AudioPipe {
 
         Ok(Self {
             in_stream_idx: audio_stream_index,
-            in_stream,
+            in_time_base,
             out_timescale: enc_tb.den.max(1) as u32,
             enc_key: desired_enc_key,
             dec_frame,
@@ -1048,7 +1127,7 @@ impl AudioPipe {
         let mut frame_us = nopts;
         if ts != nopts {
             frame_us = unsafe {
-                ffi::av_rescale_q(ts, (*self.in_stream).time_base, rational(1, 1_000_000))
+                ffi::av_rescale_q(ts, self.in_time_base, rational(1, 1_000_000))
             };
             let dur_us = if in_sr > 0 && nb_samples > 0 {
                 (nb_samples as i64) * 1_000_000 / (in_sr as i64)
@@ -1376,13 +1455,17 @@ pub fn run_audio_cmaf(
             // Bind the active job's CancelState through AvFormatInput's rebindable
             // CancelSlot so blocking disk/network FFmpeg calls interrupt immediately
             // on cancel/shutdown, then unbind before storing back in AudioSessionCache.
-            let mut ifmt = match AvFormatInput::open(
+            let mut ifmt = match AvFormatInput::open_bounded_playback(
                 OpenInput::new(&job.input_url, &job.input_format, in_file),
+                AVIO_RANDOM_SEEK_BUF_SIZE,
+                job.audio_stream_index,
+                Some(ffi::AVMEDIA_TYPE_AUDIO),
                 cancel,
             ) {
                 Ok(i) => i,
                 Err(res) => return res,
             };
+            ifmt.hint_access_pattern(true);
             if cancel.is_canceled_or_shutdown() {
                 return JobResult::canceled(0);
             }
@@ -1446,14 +1529,33 @@ pub fn run_audio_cmaf(
             };
         }
         if seek_ms > 0 || reused_session {
-            let serr = unsafe {
-                ffi::av_seek_frame(
-                    ifmt.as_mut_ptr(),
-                    -1,
-                    base_us + seek_ms * 1000,
-                    ffi::AVSEEK_FLAG_BACKWARD as c_int,
-                )
+            let target_us = base_us + seek_ms * 1000;
+            // Seek on the selected audio stream first so MP4/MOV audio seeks land
+            // directly on the audio sample instead of snapping 2-10s back to a video IDR.
+            let mut serr = unsafe {
+                if ap.in_time_base.num > 0 && ap.in_time_base.den > 0 {
+                    let target_ats =
+                        ffi::av_rescale_q(target_us, rational(1, 1_000_000), ap.in_time_base);
+                    ffi::av_seek_frame(
+                        ifmt.as_mut_ptr(),
+                        audio_idx,
+                        target_ats,
+                        ffi::AVSEEK_FLAG_BACKWARD as c_int,
+                    )
+                } else {
+                    -1
+                }
             };
+            if serr < 0 {
+                serr = unsafe {
+                    ffi::av_seek_frame(
+                        ifmt.as_mut_ptr(),
+                        -1,
+                        target_us,
+                        ffi::AVSEEK_FLAG_BACKWARD as c_int,
+                    )
+                };
+            }
             if serr < 0 && reused_session {
                 return JobResult::error(
                     "seek_failed",
@@ -1538,7 +1640,7 @@ pub fn run_audio_cmaf(
             if pkt_ts != nopts {
                 first_ts_seen = true;
                 base_us = unsafe {
-                    ffi::av_rescale_q(pkt_ts, (*ap.in_stream).time_base, rational(1, 1_000_000))
+                    ffi::av_rescale_q(pkt_ts, ap.in_time_base, rational(1, 1_000_000))
                 };
                 target_start_us = if !is_seekable && job.pre_roll_ms > 0 {
                     base_us + job.pre_roll_ms * 1000
@@ -1627,6 +1729,168 @@ pub fn run_audio_cmaf(
     }
 
     res
+}
+
+/// Parameters for decoding raw container-demuxed audio packets directly via
+/// `libavcodec` without opening a libavformat `AVFormatContext`.
+pub struct RawAudioSourceSpec<'a> {
+    pub stream_index: i32,
+    pub codec_id: ffi::AVCodecID,
+    pub extradata: &'a [u8],
+    pub sample_rate: i32,
+    pub channels: i32,
+    pub time_base: ffi::AVRational,
+}
+
+/// Executes an `audio_cmaf` transcode directly from a pure-Rust container packet
+/// feeder (bypassing FFmpeg `matroskadec` so MKV audio transcode reads ZERO
+/// interleaved video frames and ZERO embedded font attachments).
+pub fn run_audio_cmaf_from_packets<F>(
+    job: &JobStartPayload,
+    raw: &RawAudioSourceSpec<'_>,
+    out_file: File,
+    arena_file: Option<File>,
+    cancel: &Arc<CancelState>,
+    feed_packets: F,
+) -> JobResult
+where
+    F: FnOnce(i64, &mut dyn FnMut(i64, i64, &[u8]) -> Result<bool, JobResult>) -> Result<(), JobResult>,
+{
+    let framing = build_audio_cmaf_framing(job);
+    let mut cmaf = CmafFileOutput::new(out_file, arena_file, framing, cancel);
+    if cancel.is_canceled_or_shutdown() {
+        return JobResult::canceled(0);
+    }
+
+    let audio_codec = if job.audio_codec.is_empty() {
+        "aac"
+    } else {
+        job.audio_codec.as_str()
+    };
+
+    let mut ap = match AudioPipe::init_from_raw(job, raw, audio_codec) {
+        Ok(pipe) => pipe,
+        Err(res) => return res,
+    };
+
+    if let Err(e) = cmaf.set_track(ap.track_config()) {
+        return JobResult::error("mux_init_failed", true, e);
+    }
+
+    let effective_start_ms = effective_audio_start_ms(job);
+    let seek_ms = if job.pre_roll_ms > 0 {
+        effective_start_ms.saturating_sub(job.pre_roll_ms).max(0)
+    } else {
+        effective_start_ms.max(0)
+    };
+    let trim_enabled = effective_start_ms > 0;
+    let target_start_us = effective_start_ms.max(0).saturating_mul(1000);
+
+    if !job.segment_schedule.is_empty() {
+        ap.set_segment_schedule(&job.segment_schedule);
+    } else {
+        let frag_ms = if job.grid_duration_ms > 0 {
+            job.grid_duration_ms
+        } else {
+            4000
+        };
+        ap.set_frag_duration_ms(frag_ms);
+    }
+
+    if let Err(e) = cmaf.emit_init() {
+        if cancel.is_canceled_or_shutdown() {
+            return JobResult::canceled(0);
+        }
+        return JobResult::error(
+            "mux_header_failed",
+            true,
+            format!("emit CMAF audio init failed: {}", e),
+        );
+    }
+
+    let Some(mut pkt) = AvPacket::alloc() else {
+        return JobResult::error("oom", false, "failed to allocate AVPacket");
+    };
+
+    let stream_idx = raw.stream_index;
+    let mut feed_cb = |pts_ticks: i64, dur_ticks: i64, bytes: &[u8]| -> Result<bool, JobResult> {
+        if ap.reached_end {
+            return Ok(false);
+        }
+        if cancel.is_canceled_or_shutdown() {
+            return Err(JobResult::canceled(ap.encoded_frames));
+        }
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+        let alloc_rc = unsafe { ffi::av_new_packet(pkt.as_mut_ptr(), bytes.len() as c_int) };
+        if alloc_rc < 0 {
+            return Err(JobResult::error("oom", false, "failed to allocate audio packet"));
+        }
+        unsafe {
+            let p = pkt.as_mut_ptr();
+            ptr::copy_nonoverlapping(bytes.as_ptr(), (*p).data, bytes.len());
+            (*p).pts = pts_ticks;
+            (*p).dts = pts_ticks;
+            (*p).duration = dur_ticks.max(0);
+            (*p).stream_index = stream_idx;
+        }
+        let perr = ap.process_packet(
+            pkt.as_mut_ptr(),
+            &mut cmaf,
+            trim_enabled,
+            target_start_us,
+            cancel,
+        );
+        pkt.unref();
+        if perr < 0 {
+            if cancel.is_canceled_or_shutdown() {
+                return Err(JobResult::canceled(ap.encoded_frames));
+            }
+            if cmaf.write_failed() {
+                return Err(JobResult::error("output_write_failed", false, "output pipe write failed"));
+            }
+            return Err(JobResult::error(
+                "audio_encode_failed",
+                true,
+                format!("audio transcode failed: {}", av_err_string(perr)),
+            ));
+        }
+        Ok(!ap.reached_end)
+    };
+
+    if let Err(res) = feed_packets(seek_ms, &mut feed_cb) {
+        return res;
+    }
+
+    if cancel.is_canceled_or_shutdown() {
+        return JobResult::canceled(ap.encoded_frames);
+    }
+
+    let ferr = ap.flush(&mut cmaf, trim_enabled, target_start_us, cancel);
+    if ferr < 0 {
+        if cancel.is_canceled_or_shutdown() {
+            return JobResult::canceled(ap.encoded_frames);
+        }
+        if cmaf.write_failed() {
+            return JobResult::error("output_write_failed", false, "output pipe write failed");
+        }
+        return JobResult::error(
+            "audio_flush_failed",
+            false,
+            format!("audio flush failed: {}", av_err_string(ferr)),
+        );
+    }
+    if !cancel.is_canceled_or_shutdown() {
+        let _ = cmaf.finish();
+    }
+    if cancel.is_canceled_or_shutdown() {
+        JobResult::canceled(ap.encoded_frames)
+    } else if !cmaf.write_failed() {
+        JobResult::success(ap.encoded_frames)
+    } else {
+        JobResult::error("output_write_failed", false, "output pipe write failed")
+    }
 }
 
 #[cfg(test)]
@@ -2037,7 +2301,7 @@ mod tests {
         let fifo = AvAudioFifo::alloc(enc_sample_fmt, 2, 1024).expect("fifo alloc");
         let mut ap = AudioPipe {
             in_stream_idx: 0,
-            in_stream: ptr::null_mut(),
+            in_time_base: rational(1, 1_000_000),
             out_timescale: 48_000,
             enc_key: AudioEncoderKey {
                 codec: "aac".to_string(),

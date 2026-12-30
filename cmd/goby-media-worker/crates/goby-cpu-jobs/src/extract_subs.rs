@@ -10,7 +10,11 @@ use goby_helper_wire::{parse_raw_spec, CancelState, JobInput, JobOutput, JobResu
 pub use goby_helper_wire::ExtractSubsSpec;
 use goby_libav::{
     av_err_eof, av_err_string, av_nopts, ffi, rational, AvFormatInput, AvPacket, OpenInput,
+    AVIO_RANDOM_SEEK_BUF_SIZE,
 };
+
+use crate::demux_cache::{get_or_parse_container, read_exact_at, CachedContainer, FastRemuxError};
+use crate::mkv_demux::{MkvContentEncoding, MkvTrackKind, ParsedMkv};
 
 pub use crate::sub_format::{
     append_pgs_sup_segments as append_sup_segments, format_ass_dialogue_line, format_ass_timestamp,
@@ -1171,8 +1175,315 @@ fn has_text_track_headers(input: &mut AvFormatInput, indices: &[i32]) -> bool {
     })
 }
 
-/// Extracts requested embedded text subtitle streams and optional font attachments
-/// in a single sequential libavformat pass over `in_file` (or `spec.input_url`),
+fn mkv_track_sub_format(codec_id: &str, codec_name: &str) -> Option<(ffi::AVCodecID, SubFormat)> {
+    match codec_name {
+        "ass" => {
+            if codec_id.eq_ignore_ascii_case("S_TEXT/SSA") {
+                Some((ffi::AV_CODEC_ID_SSA, SubFormat::Ssa))
+            } else {
+                Some((ffi::AV_CODEC_ID_ASS, SubFormat::Ass))
+            }
+        }
+        "subrip" => Some((ffi::AV_CODEC_ID_SUBRIP, SubFormat::Srt)),
+        "webvtt" => Some((ffi::AV_CODEC_ID_WEBVTT, SubFormat::WebVtt)),
+        "pgs" => Some((ffi::AV_CODEC_ID_HDMV_PGS_SUBTITLE, SubFormat::Pgs)),
+        "vobsub" => Some((ffi::AV_CODEC_ID_DVD_SUBTITLE, SubFormat::VobSub)),
+        _ => None,
+    }
+}
+
+fn emit_collected_subtitles(
+    ordered_indices: &[i32],
+    collectors: &HashMap<i32, SubTrackCollector>,
+    out_file: &mut JobOutput,
+    cancel: &Arc<CancelState>,
+    emitted_count: &mut i64,
+) -> Result<(), JobResult> {
+    for &idx in ordered_indices {
+        if cancel.is_canceled_or_shutdown() {
+            return Err(JobResult::canceled(*emitted_count));
+        }
+        if let Some(col) = collectors.get(&idx) {
+            if col.buf.is_empty() || (col.format == SubFormat::VobSub && col.cue_index == 0) {
+                continue;
+            }
+            if let Err(e) = write_subtitle_record(
+                out_file,
+                col.stream_index,
+                col.format.codec_name(),
+                &col.buf,
+            ) {
+                if cancel.is_canceled_or_shutdown() {
+                    return Err(JobResult::canceled(*emitted_count));
+                }
+                return Err(JobResult::error(
+                    "output_write_failed",
+                    true,
+                    format!("failed to write subtitle record: {}", e),
+                ));
+            }
+            *emitted_count += 1;
+
+            match col.format {
+                SubFormat::Pgs => {
+                    if let Some(manifest) = col
+                        .pgs_manifest
+                        .finish(col.buf.len(), DEFAULT_PGS_WINDOW_MS)
+                    {
+                        if let Ok(json_bytes) = serde_json::to_vec(&manifest) {
+                            if let Err(e) = write_manifest_record(
+                                out_file,
+                                RECORD_KIND_PGS_MANIFEST,
+                                col.stream_index,
+                                &json_bytes,
+                            ) {
+                                if cancel.is_canceled_or_shutdown() {
+                                    return Err(JobResult::canceled(*emitted_count));
+                                }
+                                return Err(JobResult::error(
+                                    "output_write_failed",
+                                    true,
+                                    format!("failed to write PGS manifest record: {}", e),
+                                ));
+                            }
+                        }
+                    }
+                }
+                SubFormat::Ass | SubFormat::Ssa => {
+                    let analysis = analyze_ass_script(&col.buf);
+                    if let Ok(json_bytes) = serde_json::to_vec(&analysis) {
+                        if let Err(e) = write_manifest_record(
+                            out_file,
+                            RECORD_KIND_ASS_FONTS_MANIFEST,
+                            col.stream_index,
+                            &json_bytes,
+                        ) {
+                            if cancel.is_canceled_or_shutdown() {
+                                return Err(JobResult::canceled(*emitted_count));
+                            }
+                            return Err(JobResult::error(
+                                "output_write_failed",
+                                true,
+                                format!("failed to write ASS font manifest record: {}", e),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pure-Rust zero-video-read MKV subtitle & font extraction fast path.
+/// Skips 100% of video/audio block payloads via `BufferedPread::seek_to` and
+/// reads only exact `MkvAttachmentMeta` spans when `extract_attachments` is true.
+fn try_run_extract_subs_fast_mkv(
+    spec: &ExtractSubsSpec,
+    in_source: Option<&JobInput>,
+    out_file: &mut JobOutput,
+    cancel: &Arc<CancelState>,
+) -> Option<JobResult> {
+    if !spec.input_url.is_empty() || !spec.input_format.is_empty() {
+        return None;
+    }
+    let Some(JobInput::File(file)) = in_source else {
+        return None;
+    };
+    let CachedContainer::Mkv(mkv) = get_or_parse_container(file)? else {
+        return None;
+    };
+    try_extract_subs_from_parsed_mkv(file, &mkv, spec, out_file, cancel)
+}
+
+fn try_extract_subs_from_parsed_mkv(
+    file: &std::fs::File,
+    mkv: &ParsedMkv,
+    spec: &ExtractSubsSpec,
+    out_file: &mut JobOutput,
+    cancel: &Arc<CancelState>,
+) -> Option<JobResult> {
+    // 1. Validate all requested subtitle tracks and attachment bounds BEFORE writing
+    //    any bytes to `out_file`, so fallback to FFmpeg never leaves partial records.
+    let mut ordered_indices = Vec::with_capacity(spec.stream_indices.len());
+    let mut seen_indices = HashSet::with_capacity(spec.stream_indices.len());
+    let mut collectors: HashMap<i32, SubTrackCollector> = HashMap::new();
+    let mut total_job_bytes: usize = 0;
+
+    for &idx in &spec.stream_indices {
+        if !seen_indices.insert(idx) {
+            continue;
+        }
+        let Some(track) = mkv.tracks.iter().find(|t| t.stream_index == idx) else {
+            continue;
+        };
+        if track.kind != MkvTrackKind::Subtitle {
+            continue;
+        }
+        if matches!(track.content_encoding, MkvContentEncoding::Unsupported) {
+            return None;
+        }
+        let (codec_id, sub_fmt) = mkv_track_sub_format(&track.codec_id, &track.codec_name)?;
+        ordered_indices.push(idx);
+        let col = SubTrackCollector::new(
+            idx,
+            codec_id,
+            sub_fmt,
+            rational(1, 1000),
+            &track.codec_config,
+        );
+        total_job_bytes = total_job_bytes.saturating_add(col.buf.len());
+        collectors.insert(idx, col);
+    }
+
+    if spec.extract_attachments {
+        for att in &mkv.attachments {
+            if !att.filename.is_empty()
+                && att.data_len > 0
+                && att.data_len <= MAX_ATTACHMENT_BYTES as u64
+                && att.data_offset.saturating_add(att.data_len) > mkv.file_size
+            {
+                return None;
+            }
+        }
+    }
+
+    // 2. Scan requested subtitle tracks first (zero video/audio reads) before emitting
+    //    anything to `out_file`, so any unexpected EBML structure cleanly falls back.
+    if !ordered_indices.is_empty() {
+        let scan_res = mkv.scan_subtitle_tracks_fast(
+            file,
+            &ordered_indices,
+            0,
+            None,
+            cancel,
+            |pkt| {
+                if let Some(col) = collectors.get_mut(&pkt.stream_index) {
+                    if !pkt.data.is_empty() {
+                        match col.format {
+                            SubFormat::Pgs => {
+                                let pts_90k =
+                                    ((pkt.pts_ms.max(0) as u64).saturating_mul(90)) as u32;
+                                col.push_pgs_packet(
+                                    pkt.data,
+                                    pts_90k,
+                                    pts_90k,
+                                    &mut total_job_bytes,
+                                    MAX_JOB_SUBTITLE_BYTES,
+                                );
+                            }
+                            SubFormat::VobSub => {
+                                let dur = pkt.duration_ms.clamp(0, i64::from(u32::MAX)) as u32;
+                                col.push_vobsub_packet(
+                                    pkt.data,
+                                    pkt.pts_ms,
+                                    dur,
+                                    &mut total_job_bytes,
+                                    MAX_JOB_SUBTITLE_BYTES,
+                                );
+                            }
+                            _ => {
+                                let dur_ms = if pkt.duration_ms > 0 {
+                                    pkt.duration_ms
+                                } else {
+                                    DEFAULT_CUE_DURATION_MS
+                                };
+                                let end_ms = pkt.pts_ms.saturating_add(dur_ms);
+                                col.push_packet(
+                                    pkt.data,
+                                    pkt.pts_ms,
+                                    end_ms,
+                                    &mut total_job_bytes,
+                                    MAX_JOB_SUBTITLE_BYTES,
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(crate::mkv_demux::ScanControl::Continue)
+            },
+        );
+        match scan_res {
+            Ok(()) => {}
+            Err(FastRemuxError::Canceled) => return Some(JobResult::canceled(0)),
+            Err(FastRemuxError::Job(j)) => return Some(j),
+            Err(_) => return None,
+        }
+    }
+
+    let mut emitted_count: i64 = 0;
+
+    // 3. Emit exact attachment payloads via `pread` when requested.
+    if spec.extract_attachments {
+        let mut att_buf = Vec::new();
+        for att in &mkv.attachments {
+            if cancel.is_canceled_or_shutdown() {
+                return Some(JobResult::canceled(emitted_count));
+            }
+            if att.filename.is_empty()
+                || att.data_len == 0
+                || att.data_len > MAX_ATTACHMENT_BYTES as u64
+            {
+                continue;
+            }
+            att_buf.resize(att.data_len as usize, 0);
+            if let Err(e) = read_exact_at(file, att.data_offset, &mut att_buf) {
+                return Some(JobResult::error(
+                    "input_read_failed",
+                    true,
+                    format!("failed to read MKV attachment {}: {}", att.filename, e),
+                ));
+            }
+            let mime = if att.mime_type.is_empty() {
+                infer_font_mime(&att.filename)
+            } else {
+                att.mime_type.as_str()
+            };
+            if let Err(e) =
+                write_attachment_record(out_file, att.stream_index, &att.filename, mime, &att_buf)
+            {
+                if cancel.is_canceled_or_shutdown() {
+                    return Some(JobResult::canceled(emitted_count));
+                }
+                return Some(JobResult::error(
+                    "output_write_failed",
+                    true,
+                    format!("failed to write attachment record: {}", e),
+                ));
+            }
+            emitted_count += 1;
+        }
+    }
+
+    // 4. Emit collected subtitle records + inline PGS/ASS sidecar manifests.
+    if let Err(res) = emit_collected_subtitles(
+        &ordered_indices,
+        &collectors,
+        out_file,
+        cancel,
+        &mut emitted_count,
+    ) {
+        return Some(res);
+    }
+
+    if let Err(e) = out_file.flush() {
+        if cancel.is_canceled_or_shutdown() {
+            return Some(JobResult::canceled(emitted_count));
+        }
+        return Some(JobResult::error(
+            "output_write_failed",
+            true,
+            format!("failed to flush subtitle output stream: {}", e),
+        ));
+    }
+
+    Some(JobResult::success(emitted_count))
+}
+
+/// Extracts requested embedded subtitle streams and optional font attachments
+/// using the pure-Rust zero-video-read MKV fast path when available (falling
+/// back to bounded libavformat demuxing for MP4/non-MKV/compressed tracks),
 /// writing length-prefixed binary records directly to `out_file`.
 pub fn run_extract_subs(
     spec: &ExtractSubsSpec,
@@ -1184,8 +1495,13 @@ pub fn run_extract_subs(
         return JobResult::canceled(0);
     }
 
-    let mut ifmt = match AvFormatInput::open_headers(
+    if let Some(fast) = try_run_extract_subs_fast_mkv(spec, in_source.as_ref(), out_file, cancel) {
+        return fast;
+    }
+
+    let mut ifmt = match AvFormatInput::open_headers_with_avio_buf_size(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
+        AVIO_RANDOM_SEEK_BUF_SIZE,
         cancel,
     ) {
         Ok(i) => i,
@@ -1193,6 +1509,30 @@ pub fn run_extract_subs(
     };
 
     if !has_text_track_headers(&mut ifmt, &spec.stream_indices) {
+        // Discard video/audio/attachment streams and bound probesize before discovery.
+        unsafe {
+            let fmt = ifmt.as_mut_ptr();
+            if !(*fmt).streams.is_null() {
+                let nb = (*fmt).nb_streams as usize;
+                for i in 0..nb {
+                    let st = *(*fmt).streams.add(i);
+                    if !st.is_null()
+                        && !(*st).codecpar.is_null()
+                        && !spec.stream_indices.contains(&(i as i32))
+                    {
+                        (*st).discard = ffi::AVDISCARD_ALL;
+                    }
+                }
+            }
+            const MAX_SUB_PROBE_BYTES: i64 = 2 * 1024 * 1024;
+            const MAX_SUB_PROBE_US: i64 = 2_000_000;
+            if (*fmt).probesize <= 0 || (*fmt).probesize > MAX_SUB_PROBE_BYTES {
+                (*fmt).probesize = MAX_SUB_PROBE_BYTES;
+            }
+            if (*fmt).max_analyze_duration <= 0 || (*fmt).max_analyze_duration > MAX_SUB_PROBE_US {
+                (*fmt).max_analyze_duration = MAX_SUB_PROBE_US;
+            }
+        }
         if let Err(res) = ifmt.find_stream_info() {
             return res;
         }
@@ -1407,82 +1747,14 @@ pub fn run_extract_subs(
     }
 
     // 4. Emit collected subtitle stream records in deterministic requested order.
-    for idx in ordered_indices {
-        if cancel.is_canceled_or_shutdown() {
-            return JobResult::canceled(emitted_count);
-        }
-        if let Some(col) = collectors.get(&idx) {
-            if col.buf.is_empty() || (col.format == SubFormat::VobSub && col.cue_index == 0) {
-                continue;
-            }
-            if let Err(e) = write_subtitle_record(
-                out_file,
-                col.stream_index,
-                col.format.codec_name(),
-                &col.buf,
-            ) {
-                if cancel.is_canceled_or_shutdown() {
-                    return JobResult::canceled(emitted_count);
-                }
-                return JobResult::error(
-                    "output_write_failed",
-                    true,
-                    format!("failed to write subtitle record: {}", e),
-                );
-            }
-            emitted_count += 1;
-
-            // Emit precomputed sidecar manifest immediately after the subtitle payload
-            // so mediaplane never needs to scan up to 64 MiB .sup or 16 MiB .ass blobs
-            // on playback startup.
-            match col.format {
-                SubFormat::Pgs => {
-                    if let Some(manifest) = col
-                        .pgs_manifest
-                        .finish(col.buf.len(), DEFAULT_PGS_WINDOW_MS)
-                    {
-                        if let Ok(json_bytes) = serde_json::to_vec(&manifest) {
-                            if let Err(e) = write_manifest_record(
-                                out_file,
-                                RECORD_KIND_PGS_MANIFEST,
-                                col.stream_index,
-                                &json_bytes,
-                            ) {
-                                if cancel.is_canceled_or_shutdown() {
-                                    return JobResult::canceled(emitted_count);
-                                }
-                                return JobResult::error(
-                                    "output_write_failed",
-                                    true,
-                                    format!("failed to write PGS manifest record: {}", e),
-                                );
-                            }
-                        }
-                    }
-                }
-                SubFormat::Ass | SubFormat::Ssa => {
-                    let analysis = analyze_ass_script(&col.buf);
-                    if let Ok(json_bytes) = serde_json::to_vec(&analysis) {
-                        if let Err(e) = write_manifest_record(
-                            out_file,
-                            RECORD_KIND_ASS_FONTS_MANIFEST,
-                            col.stream_index,
-                            &json_bytes,
-                        ) {
-                            if cancel.is_canceled_or_shutdown() {
-                                return JobResult::canceled(emitted_count);
-                            }
-                            return JobResult::error(
-                                "output_write_failed",
-                                true,
-                                format!("failed to write ASS font manifest record: {}", e),
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+    if let Err(res) = emit_collected_subtitles(
+        &ordered_indices,
+        &collectors,
+        out_file,
+        cancel,
+        &mut emitted_count,
+    ) {
+        return res;
     }
 
     if let Err(e) = out_file.flush() {

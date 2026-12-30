@@ -144,6 +144,36 @@ func hasPendingProbeAssetForTarget(detail *catalog.ItemDetail, versionID, assetI
 	return false
 }
 
+func filterDetailForProbeTarget(detail *catalog.ItemDetail, versionID, assetID int64) *catalog.ItemDetail {
+	if detail == nil || (versionID <= 0 && assetID <= 0) {
+		return detail
+	}
+	filtered := *detail
+	filtered.Versions = make([]catalog.MediaVersion, 0, 1)
+	for _, v := range detail.Versions {
+		if versionID > 0 && assetID <= 0 && v.ID != versionID {
+			continue
+		}
+		if assetID > 0 {
+			var matched []catalog.MediaAsset
+			for _, a := range v.Assets {
+				if a.ID == assetID {
+					matched = append(matched, a)
+				}
+			}
+			if len(matched) == 0 {
+				continue
+			}
+			vCopy := v
+			vCopy.Assets = matched
+			filtered.Versions = append(filtered.Versions, vCopy)
+			continue
+		}
+		filtered.Versions = append(filtered.Versions, v)
+	}
+	return &filtered
+}
+
 func (f *SessionFacade) probePendingForPlayback(
 	ctx context.Context,
 	access catalog.UserAccess,
@@ -159,7 +189,7 @@ func (f *SessionFacade) probePendingForPlayback(
 	if prober == nil {
 		return detail
 	}
-	updated := prober(ctx, detail)
+	updated := prober(ctx, filterDetailForProbeTarget(detail, versionID, assetID))
 	if !updated && ctx.Err() != nil {
 		return detail
 	}

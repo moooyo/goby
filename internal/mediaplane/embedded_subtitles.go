@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -60,9 +61,10 @@ func (s *Service) openEmbeddedSubtitleHandle(
 		return nil, "", ErrTrackNotFound
 	}
 
+	nativeFmt := canonicalSubtitleOutputFormat(subTrack.NormalizedCodec())
 	outFmt := canonicalSubtitleOutputFormat(format)
 	if outFmt == "" {
-		outFmt = canonicalSubtitleOutputFormat(subTrack.NormalizedCodec())
+		outFmt = nativeFmt
 	}
 	switch outFmt {
 	case "vtt", "srt", "ass", "ssa":
@@ -70,7 +72,7 @@ func (s *Service) openEmbeddedSubtitleHandle(
 		return nil, "", fmt.Errorf("%w: unsupported subtitle format %q", ErrInvalidRequest, format)
 	}
 
-	compute := func(computeCtx context.Context) ([]byte, error) {
+	extractDirect := func(computeCtx context.Context, targetFmt string) ([]byte, error) {
 		if s.remuxEngine == nil {
 			return nil, ErrTrackNotFound
 		}
@@ -84,7 +86,7 @@ func (s *Service) openEmbeddedSubtitleHandle(
 		}
 		defer cleanup()
 
-		res, extractErr := s.remuxEngine.ExtractTextSubtitles(computeCtx, input, subTrack.ContainerTrackIndex, outFmt, 0, 0)
+		res, extractErr := s.remuxEngine.ExtractTextSubtitles(computeCtx, input, subTrack.ContainerTrackIndex, targetFmt, 0, 0)
 		if extractErr != nil {
 			mapped := mapRemuxError(extractErr)
 			if errors.Is(mapped, cmaf.ErrUnsupported) {
@@ -95,14 +97,49 @@ func (s *Service) openEmbeddedSubtitleHandle(
 		return res.Data, nil
 	}
 
-	key := segcache.SegmentKey{
-		AssetID:       asset.AssetID,
-		MediaRevision: asset.MediaRevision,
-		ProfileHash:   "mkv-sub-extract",
-		Track:         fmt.Sprintf("sub-%d-%s", streamIndex, outFmt),
-		Index:         0,
+	subKey := func(fmtName string) segcache.SegmentKey {
+		return segcache.SegmentKey{
+			AssetID:       asset.AssetID,
+			MediaRevision: asset.MediaRevision,
+			ProfileHash:   "mkv-sub-extract",
+			Track:         fmt.Sprintf("sub-%d-%s", streamIndex, fmtName),
+			Index:         0,
+		}
 	}
-	handle, _, err = segcache.OpenOrCompute(ctx, s.subtitleCache(), key, compute)
+
+	var compute func(context.Context) ([]byte, error)
+	if (nativeFmt == "ass" || nativeFmt == "ssa") && outFmt != "ass" && outFmt != "ssa" {
+		// Cache raw ASS under sub-{idx}-ass once and convert in-memory to outFmt
+		// so ASS font analysis (fonts.go) and WebVTT/SRT delivery share a single
+		// container scan.
+		compute = func(computeCtx context.Context) ([]byte, error) {
+			assHandle, _, assErr := segcache.OpenOrCompute(computeCtx, s.subtitleCache(), subKey("ass"), func(innerCtx context.Context) ([]byte, error) {
+				return extractDirect(innerCtx, "ass")
+			})
+			if assErr != nil {
+				if errors.Is(assErr, ErrTrackNotFound) {
+					return extractDirect(computeCtx, outFmt)
+				}
+				return nil, assErr
+			}
+			rawASS, bErr := assHandle.Bytes()
+			_ = assHandle.Close()
+			if bErr != nil {
+				return nil, bErr
+			}
+			converted, cErr := subtitle.Convert("ass", outFmt, rawASS)
+			if cErr != nil {
+				return extractDirect(computeCtx, outFmt)
+			}
+			return converted, nil
+		}
+	} else {
+		compute = func(computeCtx context.Context) ([]byte, error) {
+			return extractDirect(computeCtx, outFmt)
+		}
+	}
+
+	handle, _, err = segcache.OpenOrCompute(ctx, s.subtitleCache(), subKey(outFmt), compute)
 	if err != nil {
 		return nil, "", err
 	}

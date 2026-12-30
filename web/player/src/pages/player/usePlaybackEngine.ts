@@ -39,7 +39,7 @@ export function usePlaybackEngine({
   const queryCache = useQueryCache();
   const controllerRef = useRef<PlayerController | null>(null);
   if (!controllerRef.current) {
-    controllerRef.current = new PlayerController({ prefs });
+    controllerRef.current = new PlayerController({ prefs, deps: { queryCache } });
   }
   const controller = controllerRef.current;
 
@@ -77,12 +77,15 @@ export function usePlaybackEngine({
   // Bootstrap item metadata and 1-RTT playback session whenever target changes.
   useEffect(() => {
     const cachedItem = queryCache.getQueryData<ItemDetail>(['item', itemId]);
+    const knownEpisode = controller
+      .getSnapshot()
+      .seriesEpisodes.find((ep) => ep.id === itemId);
     controller.loadMedia({
       itemId,
       assetId,
       versionId,
       initialPlayback,
-      seriesId: cachedItem?.series_id,
+      seriesId: cachedItem?.series_id ?? knownEpisode?.series_id,
       restart,
     });
   }, [controller, queryCache, itemId, assetId, versionId, initialPlayback, restart]);

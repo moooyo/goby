@@ -24,6 +24,7 @@ type SubtitlePipelineConfig struct {
 	BGPool          *gpupool.Pool
 	RangeProxy      *LoopbackRangeProxy
 	AttachmentStore MediaAttachmentStore
+	AssetResolver   AssetResolver
 	Logger          *slog.Logger
 }
 
@@ -34,6 +35,7 @@ type SubtitlePipeline struct {
 	bgPool          *gpupool.Pool
 	rangeProxy      *LoopbackRangeProxy
 	attachmentStore MediaAttachmentStore
+	assetResolver   AssetResolver
 	logger          *slog.Logger
 }
 
@@ -44,6 +46,7 @@ func NewSubtitlePipeline(cfg SubtitlePipelineConfig) *SubtitlePipeline {
 		bgPool:          cfg.BGPool,
 		rangeProxy:      cfg.RangeProxy,
 		attachmentStore: cfg.AttachmentStore,
+		assetResolver:   cfg.AssetResolver,
 		logger:          cfg.Logger,
 	}
 }
@@ -137,7 +140,8 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 		}
 		return false, nil
 	}
-	rustSubs, rustFonts, rustErr := RunExtractSubtitles(ctx, p.bgPool, p.rangeProxy, backend, payload.RelPath, payload.EmbeddedStreamIndices, true)
+	extractFonts := !p.assetHasFontAttachments(ctx, payload.AssetID, subStore)
+	rustSubs, rustFonts, rustErr := RunExtractSubtitles(ctx, p.bgPool, p.rangeProxy, backend, payload.RelPath, payload.EmbeddedStreamIndices, extractFonts)
 	if rustErr != nil {
 		if p.logger != nil {
 			p.logger.Warn("rust embedded subtitle extraction failed",
@@ -273,6 +277,36 @@ func (p *SubtitlePipeline) persistExtractedFonts(
 		return nil
 	}
 	return p.UpsertMediaAttachments(ctx, assetID, atts, subStore)
+}
+
+func (p *SubtitlePipeline) assetHasFontAttachments(ctx context.Context, assetID int64, subStore ExternalSubtitleStore) bool {
+	if p == nil || assetID <= 0 {
+		return false
+	}
+	if metaResolver, ok := p.assetResolver.(AssetMetaResolver); ok {
+		if meta, err := metaResolver.ResolveAssetMeta(ctx, assetID); err == nil {
+			for _, att := range meta.Attachments {
+				if att.BlobKey != "" && subtitle.IsFontAttachment(att.Filename, att.MimeType) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	type fontAttachmentChecker interface {
+		HasFontAttachments(context.Context, int64) (bool, error)
+	}
+	if checker, ok := subStore.(fontAttachmentChecker); ok {
+		if has, err := checker.HasFontAttachments(ctx, assetID); err == nil {
+			return has
+		}
+	}
+	if checker, ok := p.attachmentStore.(fontAttachmentChecker); ok {
+		if has, err := checker.HasFontAttachments(ctx, assetID); err == nil {
+			return has
+		}
+	}
+	return false
 }
 
 func isTransientSubtitleExtractError(err error) bool {

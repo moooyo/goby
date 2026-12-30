@@ -156,6 +156,12 @@ func (s *Service) serveTranscodedCMAFSegment(
 		}
 	}
 
+	if p.seekByTime {
+		if bc := s.blockCachePtr.Load(); bc != nil {
+			bc.CancelPrefetches(p.key.AssetID, p.key.MediaRevision, "")
+		}
+	}
+
 	// Cold miss zero-copy progressive streaming path for media segments when supported.
 	// compute.Scheduler always writes completed segments directly into segcache.
 	zcProg, hasZC := s.transcoder.(ZeroCopyMediaFrameTranscodeProvider)
@@ -360,6 +366,12 @@ func (s *Service) serveRemuxDelivery(
 			setCMAFSegmentHeaders(w, "HIT", segIndex, segCount, relEndMS)
 			writeSegmentHandleResponse(w, r, ct, cc, handle)
 			return nil
+		}
+	}
+
+	if isSeekAlias {
+		if bc := s.blockCachePtr.Load(); bc != nil {
+			bc.CancelPrefetches(asset.AssetID, asset.MediaRevision, asset.RelPath)
 		}
 	}
 

@@ -226,6 +226,28 @@ export async function pumpCmafTrack(ctx: SegmentPumpContext): Promise<void> {
         let lastChunkAt = respReceivedAt;
         let segBytes = 0;
         let bodyCompleted = false;
+        const resolvedIdxForRange = meta.segIdx !== null ? meta.segIdx : state.segIdx;
+        const gridMs = ctx.manifest.grid_duration_ms;
+        const pendingStartSec =
+          state.lastSegEndMs !== null
+            ? state.lastSegEndMs / 1000
+            : state.pendingSeekMs !== null
+              ? state.pendingSeekMs / 1000
+              : ctx.fromMs > 0 && !state.hasReceivedAnySegment
+                ? ctx.fromMs / 1000
+                : gridMs > 0
+                  ? (resolvedIdxForRange * gridMs) / 1000
+                  : undefined;
+        const pendingEndSec =
+          meta.segEndMs !== null
+            ? meta.segEndMs / 1000
+            : gridMs > 0
+              ? ((resolvedIdxForRange + 1) * gridMs) / 1000
+              : undefined;
+        const pendingRange =
+          pendingEndSec !== undefined
+            ? { startSec: pendingStartSec, endSec: pendingEndSec }
+            : undefined;
 
         try {
           while (ctx.isActive() && !segAc.signal.aborted) {
@@ -265,7 +287,7 @@ export async function pumpCmafTrack(ctx: SegmentPumpContext): Promise<void> {
                 await ctx.waitForQueueHeadroom(segAc.signal);
               }
               if (!ctx.isActive() || segAc.signal.aborted) return 'stop';
-              ctx.enqueueAppend(frag);
+              ctx.enqueueAppend(frag, false, pendingRange);
             }
           }
         } finally {
@@ -308,7 +330,7 @@ export async function pumpCmafTrack(ctx: SegmentPumpContext): Promise<void> {
         }
         for (const frag of trailing) {
           if (!ctx.isActive()) return 'stop';
-          ctx.enqueueAppend(frag);
+          ctx.enqueueAppend(frag, false, pendingRange);
         }
 
         const prevSegEndMs = state.lastSegEndMs;

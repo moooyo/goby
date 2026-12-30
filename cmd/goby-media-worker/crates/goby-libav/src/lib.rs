@@ -1036,6 +1036,33 @@ impl AvFormatInput {
         Ok(fmt_input)
     }
 
+    /// Opens an input for playback/demux with bounded header probing:
+    /// - For MKV/WebM/MP4 inputs whose target stream(s) already expose complete
+    ///   `codecpar` after `avformat_open_input`, skips `avformat_find_stream_info`
+    ///   completely (avoiding 5 MiB / 5s offset-0 cluster reads before seeking).
+    /// - Otherwise marks non-target streams (`SUBTITLE`/`ATTACHMENT`/`DATA`/cover-art
+    ///   and any stream outside `keep_stream_idx`/`keep_media_type`) `AVDISCARD_ALL`
+    ///   and caps `probesize = 2 MiB` / `max_analyze_duration = 2s` before calling
+    ///   `avformat_find_stream_info`.
+    pub fn open_bounded_playback(
+        input: OpenInput<'_>,
+        avio_buf_size: usize,
+        keep_stream_idx: Option<c_int>,
+        keep_media_type: Option<ffi::AVMediaType>,
+        cancel: &Arc<CancelState>,
+    ) -> Result<Self, JobResult> {
+        let mut fmt_input = Self::open_headers_with_avio_buf_size(input, avio_buf_size, cancel)?;
+        if !unsafe {
+            has_complete_playback_headers(fmt_input.fmt, keep_stream_idx, keep_media_type)
+        } {
+            unsafe {
+                bound_playback_stream_info(fmt_input.fmt, keep_stream_idx, keep_media_type);
+            }
+            fmt_input.find_stream_info()?;
+        }
+        Ok(fmt_input)
+    }
+
     /// Only for consumers which can validate all required parameters from
     /// demuxer headers. Fall back to find_stream_info on the same input.
     pub fn open_headers(
@@ -1077,6 +1104,20 @@ impl AvFormatInput {
         let mut pb_guard: Option<AvIoCtx> = None;
         let mut read_opaque: Option<InputAvioOpaque> = None;
         let seekable: bool;
+
+        // Prefer our custom SeekableFile AVIO for local filesystem paths too so
+        // `avio_buf_size`, `hint_access_pattern`, and `CancelSlot` all apply uniformly.
+        let resolved_file = match input.file {
+            Some(f) => Some(f),
+            None if input.slab.is_none()
+                && !input.url.is_empty()
+                && !has_http_scheme(input.url) =>
+            {
+                let path = input.url.strip_prefix("file://").unwrap_or(input.url);
+                File::open(path).ok()
+            }
+            None => None,
+        };
 
         let err = if let Some(slab) = input.slab {
             let io_buf = unsafe { ffi::av_malloc(buf_size) as *mut u8 };
@@ -1125,7 +1166,7 @@ impl AvFormatInput {
             pb_guard = AvIoCtx::from_raw(pb);
 
             unsafe { ffi::avformat_open_input(&mut fmt, ptr::null(), ifmt, ptr::null_mut()) }
-        } else if let Some(file) = input.file {
+        } else if let Some(file) = resolved_file {
             let io_buf = unsafe { ffi::av_malloc(buf_size) as *mut u8 };
             if io_buf.is_null() {
                 unsafe { ffi::avformat_free_context(fmt) };
@@ -1310,27 +1351,9 @@ impl AvFormatInput {
     /// file fd will be random-access seeks (`true` -> `POSIX_FADV_RANDOM`) or
     /// sequential streaming (`false` -> `POSIX_FADV_SEQUENTIAL`).
     pub fn hint_access_pattern(&self, random: bool) {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::io::AsRawFd;
-            const POSIX_FADV_RANDOM: c_int = 1;
-            const POSIX_FADV_SEQUENTIAL: c_int = 2;
-            extern "C" {
-                fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
-            }
-            if let Some(InputAvioOpaque::SeekableFile(ref op)) = self._read_opaque {
-                let advice = if random {
-                    POSIX_FADV_RANDOM
-                } else {
-                    POSIX_FADV_SEQUENTIAL
-                };
-                unsafe {
-                    let _ = posix_fadvise(op.file.as_raw_fd(), 0, 0, advice);
-                }
-            }
+        if let Some(InputAvioOpaque::SeekableFile(ref op)) = self._read_opaque {
+            hint_file_access(&op.file, random);
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = random;
     }
 
     /// Clears transient EOF/cancel error flags on custom AVIO and flushes
@@ -1345,6 +1368,165 @@ impl AvFormatInput {
                 ffi::avformat_flush(self.fmt);
             }
         }
+    }
+}
+
+/// Advises the OS page cache on Linux whether upcoming reads on `file` are
+/// random-access (`true` -> `POSIX_FADV_RANDOM`) or sequential (`false` ->
+/// `POSIX_FADV_SEQUENTIAL`). No-op on non-Linux targets.
+pub fn hint_file_access(file: &File, random: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        const POSIX_FADV_RANDOM: c_int = 1;
+        const POSIX_FADV_SEQUENTIAL: c_int = 2;
+        extern "C" {
+            fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
+        }
+        let advice = if random {
+            POSIX_FADV_RANDOM
+        } else {
+            POSIX_FADV_SEQUENTIAL
+        };
+        unsafe {
+            let _ = posix_fadvise(file.as_raw_fd(), 0, 0, advice);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, random);
+    }
+}
+
+unsafe fn has_complete_playback_headers(
+    fmt: *mut ffi::AVFormatContext,
+    keep_stream_idx: Option<c_int>,
+    keep_media_type: Option<ffi::AVMediaType>,
+) -> bool {
+    if fmt.is_null() || (*fmt).iformat.is_null() || (*(*fmt).iformat).name.is_null() {
+        return false;
+    }
+    let name = CStr::from_ptr((*(*fmt).iformat).name).to_string_lossy();
+    let is_mkv_or_mp4 = name.split(',').any(|tok| {
+        matches!(
+            tok.trim().to_ascii_lowercase().as_str(),
+            "matroska" | "webm" | "mov" | "mp4" | "m4a" | "3gp"
+        )
+    });
+    if !is_mkv_or_mp4 || (*fmt).streams.is_null() || (*fmt).nb_streams == 0 {
+        return false;
+    }
+
+    let check_stream = |st: *mut ffi::AVStream| -> bool {
+        if st.is_null() || (*st).codecpar.is_null() {
+            return false;
+        }
+        if (*st).time_base.num <= 0 || (*st).time_base.den <= 0 {
+            return false;
+        }
+        let par = &*(*st).codecpar;
+        if par.codec_id == ffi::AV_CODEC_ID_NONE {
+            return false;
+        }
+        match par.codec_type {
+            ffi::AVMEDIA_TYPE_VIDEO => {
+                // Require dimensions + pix_fmt (video transcode needs format != NONE).
+                par.width > 0 && par.height > 0 && par.format != ffi::AV_PIX_FMT_NONE as c_int
+            }
+            ffi::AVMEDIA_TYPE_AUDIO => {
+                // Require sample_rate + channels, plus extradata for AAC/Opus/Vorbis/FLAC.
+                if par.sample_rate <= 0 || par.ch_layout.nb_channels <= 0 {
+                    return false;
+                }
+                if matches!(
+                    par.codec_id,
+                    ffi::AV_CODEC_ID_AAC | ffi::AV_CODEC_ID_OPUS | ffi::AV_CODEC_ID_VORBIS
+                ) && (par.extradata.is_null() || par.extradata_size <= 0)
+                {
+                    return false;
+                }
+                true
+            }
+            ffi::AVMEDIA_TYPE_SUBTITLE => {
+                if matches!(par.codec_id, ffi::AV_CODEC_ID_ASS | ffi::AV_CODEC_ID_SSA) {
+                    !par.extradata.is_null() && par.extradata_size > 0
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        }
+    };
+
+    let nb = (*fmt).nb_streams as usize;
+    if let Some(idx) = keep_stream_idx {
+        if idx >= 0 && (idx as usize) < nb {
+            let st = *(*fmt).streams.add(idx as usize);
+            if let Some(want_ty) = keep_media_type {
+                if st.is_null() || (*st).codecpar.is_null() || (*(*st).codecpar).codec_type != want_ty {
+                    return false;
+                }
+            }
+            return check_stream(st);
+        }
+        return false;
+    }
+
+    if let Some(want_ty) = keep_media_type {
+        let best = ffi::av_find_best_stream(fmt, want_ty, -1, -1, ptr::null_mut(), 0);
+        if best >= 0 && (best as usize) < nb {
+            return check_stream(*(*fmt).streams.add(best as usize));
+        }
+        return false;
+    }
+
+    false
+}
+
+unsafe fn bound_playback_stream_info(
+    fmt: *mut ffi::AVFormatContext,
+    keep_stream_idx: Option<c_int>,
+    keep_media_type: Option<ffi::AVMediaType>,
+) {
+    if fmt.is_null() {
+        return;
+    }
+    if !(*fmt).streams.is_null() {
+        let nb = (*fmt).nb_streams as usize;
+        let attached_pic_mask = (ffi::AV_DISPOSITION_ATTACHED_PIC as c_int)
+            | (ffi::AV_DISPOSITION_TIMED_THUMBNAILS as c_int);
+        for i in 0..nb {
+            let st = *(*fmt).streams.add(i);
+            if st.is_null() || (*st).codecpar.is_null() {
+                continue;
+            }
+            let ty = (*(*st).codecpar).codec_type;
+            let keep = if let Some(idx) = keep_stream_idx {
+                if idx >= 0 && (idx as usize) < nb {
+                    i as c_int == idx
+                } else {
+                    keep_media_type.map_or(true, |wt| ty == wt)
+                }
+            } else if let Some(wt) = keep_media_type {
+                ty == wt && !(ty == ffi::AVMEDIA_TYPE_VIDEO && ((*st).disposition & attached_pic_mask) != 0)
+            } else {
+                !matches!(
+                    ty,
+                    ffi::AVMEDIA_TYPE_SUBTITLE | ffi::AVMEDIA_TYPE_ATTACHMENT | ffi::AVMEDIA_TYPE_DATA
+                ) && !(ty == ffi::AVMEDIA_TYPE_VIDEO && ((*st).disposition & attached_pic_mask) != 0)
+            };
+            if !keep {
+                (*st).discard = ffi::AVDISCARD_ALL;
+            }
+        }
+    }
+    const PLAYBACK_PROBE_MAX_BYTES: i64 = 2 * 1024 * 1024;
+    const PLAYBACK_PROBE_MAX_US: i64 = 2_000_000;
+    if (*fmt).probesize <= 0 || (*fmt).probesize > PLAYBACK_PROBE_MAX_BYTES {
+        (*fmt).probesize = PLAYBACK_PROBE_MAX_BYTES;
+    }
+    if (*fmt).max_analyze_duration <= 0 || (*fmt).max_analyze_duration > PLAYBACK_PROBE_MAX_US {
+        (*fmt).max_analyze_duration = PLAYBACK_PROBE_MAX_US;
     }
 }
 

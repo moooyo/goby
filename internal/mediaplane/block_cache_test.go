@@ -1323,3 +1323,151 @@ func TestReaderHintDoesNotPinEvictedBlocks(t *testing.T) {
 		t.Fatalf("reload: %v opens=%d", err, backend.openCalls.Load())
 	}
 }
+
+func TestBlockReadAheadCache_CancelablePrefetches(t *testing.T) {
+	const blockSize = 64 << 10
+	const fileSize = 64 * blockSize
+
+	t.Run("non_adjacent_prefetch_cancels_superseded_flight_while_adjacent_stays_alive", func(t *testing.T) {
+		b0Started := make(chan struct{})
+		b0Canceled := make(chan struct{})
+		b1Started := make(chan struct{})
+		b1Canceled := make(chan struct{})
+		b10Done := make(chan struct{})
+
+		backend := newSyntheticLargeFileBackend(fileSize)
+		var b0Once, b0CancelOnce, b1Once, b1CancelOnce, b10Once sync.Once
+		backend.onRead = func(ctx context.Context, off int64, _ int) error {
+			switch off / blockSize {
+			case 0:
+				b0Once.Do(func() { close(b0Started) })
+				<-ctx.Done()
+				b0CancelOnce.Do(func() { close(b0Canceled) })
+				return ctx.Err()
+			case 1:
+				b1Once.Do(func() { close(b1Started) })
+				<-ctx.Done()
+				b1CancelOnce.Do(func() { close(b1Canceled) })
+				return ctx.Err()
+			case 10:
+				b10Once.Do(func() { close(b10Done) })
+				return nil
+			default:
+				return nil
+			}
+		}
+
+		c := NewBlockReadAheadCache(blockSize, 16*blockSize)
+		defer func() { _ = c.Close() }()
+
+		// Prefetch block 0, then adjacent block 1: block 0 MUST stay alive.
+		c.PrefetchRange(context.Background(), 9101, 1, fileSize, backend, "seek.mkv", 0, blockSize)
+		<-b0Started
+		c.PrefetchRange(context.Background(), 9101, 1, fileSize, backend, "seek.mkv", blockSize, blockSize)
+		<-b1Started
+		select {
+		case <-b0Canceled:
+			t.Fatal("adjacent block 1 prefetch unexpectedly canceled block 0 prefetch")
+		default:
+		}
+
+		// Jump far away to block 10: both superseded blocks 0 and 1 MUST cancel promptly.
+		c.PrefetchRange(context.Background(), 9101, 1, fileSize, backend, "seek.mkv", 10*blockSize, blockSize)
+		for name, ch := range map[string]chan struct{}{"block0": b0Canceled, "block1": b1Canceled, "block10": b10Done} {
+			select {
+			case <-ch:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for %s after far-away prefetch jump", name)
+			}
+		}
+	})
+
+	t.Run("foreground_seek_cancels_stale_prefetch_and_joined_waiter_is_protected", func(t *testing.T) {
+		b0Started := make(chan struct{})
+		b0Canceled := make(chan struct{})
+		b20Started := make(chan struct{})
+		b20Canceled := make(chan struct{})
+
+		backend := newSyntheticLargeFileBackend(fileSize)
+		var b0Once, b0CancelOnce, b20Once, b20CancelOnce sync.Once
+		backend.onRead = func(ctx context.Context, off int64, _ int) error {
+			switch off / blockSize {
+			case 0:
+				b0Once.Do(func() { close(b0Started) })
+				<-ctx.Done()
+				b0CancelOnce.Do(func() { close(b0Canceled) })
+				return ctx.Err()
+			case 20:
+				b20Once.Do(func() { close(b20Started) })
+				<-ctx.Done()
+				b20CancelOnce.Do(func() { close(b20Canceled) })
+				return ctx.Err()
+			default:
+				return nil
+			}
+		}
+
+		c := NewBlockReadAheadCache(blockSize, 16*blockSize)
+		defer func() { _ = c.Close() }()
+
+		// 1. Unjoined prefetch at block 0 is canceled immediately when foreground seeks to block 30.
+		c.PrefetchRange(context.Background(), 9102, 1, fileSize, backend, "seek2.mkv", 0, blockSize)
+		<-b0Started
+		ra := c.WrapReaderAt(context.Background(), 9102, 1, fileSize, backend, "seek2.mkv")
+		defer func() { _ = ra.Close() }()
+		buf := make([]byte, 128)
+		if _, err := ra.ReadAt(buf, 30*blockSize); err != nil {
+			t.Fatalf("foreground seek ReadAt(block 30): %v", err)
+		}
+		select {
+		case <-b0Canceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stale unjoined prefetch at block 0 was not canceled by foreground seek to block 30")
+		}
+
+		// 2. Prefetch at block 20 joined by a foreground waiter MUST NOT be canceled by CancelPrefetches;
+		//    once that foreground waiter cancels, the flight MUST cancel immediately.
+		c.PrefetchRange(context.Background(), 9102, 1, fileSize, backend, "seek2.mkv", 20*blockSize, blockSize)
+		<-b20Started
+
+		fgCtx, cancelFG := context.WithCancel(context.Background())
+		fgDone := make(chan error, 1)
+		go func() {
+			fgRA := c.WrapReaderAt(fgCtx, 9102, 1, fileSize, backend, "seek2.mkv")
+			defer func() { _ = fgRA.Close() }()
+			_, err := fgRA.ReadAt(make([]byte, 64), 20*blockSize)
+			fgDone <- err
+		}()
+		// Wait until foreground waiter has coalesced onto the block 20 prefetch flight.
+		deadline := time.Now().Add(2 * time.Second)
+		for c.Stats().CoalescedReads == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if c.Stats().CoalescedReads == 0 {
+			cancelFG()
+			t.Fatal("foreground reader did not coalesce onto block 20 prefetch")
+		}
+
+		if canceled := c.CancelPrefetches(9102, 1, "seek2.mkv"); canceled != 0 {
+			cancelFG()
+			t.Fatalf("CancelPrefetches canceled %d flights with active foreground waiter, want 0", canceled)
+		}
+		select {
+		case <-b20Canceled:
+			cancelFG()
+			t.Fatal("block 20 prefetch canceled despite active foreground waiter")
+		default:
+		}
+
+		// Now cancel the foreground waiter -> waiters drops to 0 -> upstream flight aborts immediately.
+		cancelFG()
+		if err := <-fgDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("joined foreground err = %v, want context.Canceled", err)
+		}
+		select {
+		case <-b20Canceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("block 20 prefetch did not cancel after sole foreground waiter canceled")
+		}
+	})
+}

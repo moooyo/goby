@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -163,6 +164,103 @@ func TestDirectOriginRetryAndFallback(t *testing.T) {
 	o.check(t, directRead(t, svc, "GET", "bytes=2097150-2097155", ""), 2097150, 6)
 	if o.gets.Load() != 4 {
 		t.Fatal("hot cross-block range fetched again")
+	}
+}
+
+func TestDirectOriginMatchingIfRangeAvoidsFullExtentAmplification(t *testing.T) {
+	const size = int64(40<<30) + 325
+	svc, o := newDirectOrigin(t, size)
+	etag := ticket.DirectETag(1, 2, size)
+	const off = int64(16<<30) + 16384
+	span := fmt.Sprintf("bytes=%d-%d", off, off+65535)
+
+	rec := directRead(t, svc, http.MethodGet, span, etag)
+	o.check(t, rec, off, 65536)
+	// Bounded 64 KiB read straddling two 64 KiB aligned pages must transfer only 128 KiB,
+	// NEVER a full 2 MiB sequential extent simply because If-Range was present and matched.
+	if o.gets.Load() != 1 || o.transferred.Load() != 128<<10 {
+		t.Fatalf("matching If-Range amplified origin read: GET=%d bytes=%d, want GET=1 bytes=%d",
+			o.gets.Load(), o.transferred.Load(), 128<<10)
+	}
+}
+
+func TestDirectOriginSignedTicketSkipsHeadStatOnRangeGET(t *testing.T) {
+	const size = int64(4 << 20)
+	svc, o := newDirectOrigin(t, size)
+	etag := ticket.DirectETag(1, 2, size)
+	claims := ticket.Claims{
+		UserID:        1,
+		SessionID:     1,
+		AssetID:       1,
+		LibraryID:     1,
+		RelPath:       "large.mp4",
+		FileSize:      size,
+		ETag:          etag,
+		MediaRevision: 2,
+		AllowDirect:   true,
+	}
+	ctx := WithTicketClaims(t.Context(), claims)
+
+	for i := range 3 {
+		off := int64(i) * (512 << 10)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/direct", nil)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+(64<<10)-1))
+		req.Header.Set("If-Range", etag)
+		if err := svc.ServeDirect(ctx, rec, req, 1); err != nil {
+			t.Fatalf("ServeDirect(%d): %v", i, err)
+		}
+		o.check(t, rec, off, 64<<10)
+	}
+	if heads := o.heads.Load(); heads != 0 {
+		t.Fatalf("signed ticket Range GETs issued %d HEAD requests, want 0", heads)
+	}
+
+	// HEAD still verifies origin existence via originSize.
+	headRec := httptest.NewRecorder()
+	headReq := httptest.NewRequest(http.MethodHead, "/direct", nil)
+	headReq.Header.Set("Range", "bytes=0-63")
+	if err := svc.ServeDirect(ctx, headRec, headReq, 1); err != nil {
+		t.Fatalf("ServeDirect(HEAD): %v", err)
+	}
+	if headRec.Code != http.StatusPartialContent || o.heads.Load() != 1 {
+		t.Fatalf("HEAD status=%d heads=%d, want 206 and 1 HEAD", headRec.Code, o.heads.Load())
+	}
+}
+
+func TestClassifyDirectFileAdvice(t *testing.T) {
+	const size int64 = 100 << 20
+	etag := `"goby-1-1-104857600"`
+	for _, tc := range []struct {
+		name     string
+		method   string
+		rng      string
+		ifRange  string
+		download bool
+		want     fileAccessAdvice
+	}{
+		{"small_bounded_probe", http.MethodGet, "bytes=0-1", "", false, fileAdviceRandom},
+		{"256k_bounded_probe_matching_if_range", http.MethodGet, "bytes=0-262143", etag, false, fileAdviceRandom},
+		{"suffix_moov_probe", http.MethodGet, "bytes=-4096", etag, false, fileAdviceRandom},
+		{"mismatched_if_range_full_body", http.MethodGet, "bytes=0-1023", `"stale"`, false, fileAdviceSequential},
+		{"large_bounded_range", http.MethodGet, "bytes=0-1048575", etag, false, fileAdviceSequential},
+		{"open_ended_stream", http.MethodGet, "bytes=1048576-", etag, false, fileAdviceSequential},
+		{"full_get_stream", http.MethodGet, "", "", false, fileAdviceSequential},
+		{"full_download", http.MethodGet, "", "", true, fileAdviceSequential},
+		{"head_request", http.MethodHead, "bytes=0-63", "", false, fileAdviceNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/direct", nil)
+			if tc.rng != "" {
+				req.Header.Set("Range", tc.rng)
+			}
+			if tc.ifRange != "" {
+				req.Header.Set("If-Range", tc.ifRange)
+			}
+			if got := classifyDirectFileAdvice(req, size, etag, time.Time{}, tc.download); got != tc.want {
+				t.Fatalf("classifyDirectFileAdvice = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

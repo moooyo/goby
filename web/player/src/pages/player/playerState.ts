@@ -1,7 +1,9 @@
+import type { QueryCache } from '@goby/shared/queryCache';
 import {
   api,
   type ItemDetail,
   type ItemSummary,
+  type PlaybackMarker,
   type PlaybackSessionResponse,
   type RenditionInfo,
 } from '../../lib/api.ts';
@@ -50,6 +52,30 @@ export interface PlayerMediaTarget {
   readonly restart: boolean;
 }
 
+export interface InitialAutoSkipInfo {
+  readonly marker: PlaybackMarker;
+  readonly key: string;
+  readonly fromMs: number;
+}
+
+export function formatAutoSkipMarkerKey(
+  marker: Pick<PlaybackMarker, 'kind' | 'start_ms' | 'end_ms'>,
+): string {
+  return `${marker.kind}:${marker.start_ms}:${marker.end_ms}`;
+}
+
+export function findInitialAutoSkipIntroMarker(
+  markers: readonly PlaybackMarker[] | undefined,
+  positionMs: number,
+): PlaybackMarker | undefined {
+  return markers?.find(
+    (m) =>
+      (m.kind === 'intro' || m.kind === 'recap') &&
+      positionMs >= m.start_ms &&
+      positionMs < m.end_ms - 1000,
+  );
+}
+
 export interface PlayerState {
   readonly phase: PlaybackPhase;
   readonly mediaEpoch: number;
@@ -64,6 +90,7 @@ export interface PlayerState {
   readonly seriesEpisodes: readonly ItemSummary[];
 
   readonly session: PlaybackSessionResponse | null;
+  readonly initialAutoSkip: InitialAutoSkipInfo | null;
   readonly renditionLadder: readonly RenditionInfo[];
   readonly hlsLevels: readonly HlsLevelSummary[];
   readonly activeHlsLevelIdx: number;
@@ -139,6 +166,7 @@ export interface VideoAudioEnhancerLike {
 
 export interface PlayerControllerDeps {
   readonly api: PlayerApiLike;
+  readonly queryCache?: QueryCache;
   readonly fetchFn: typeof fetch;
   readonly buildCapability: typeof buildClientCapability;
   readonly ensureCapabilitiesWarmed?: (timeoutMs?: number) => Promise<void> | void;
@@ -227,6 +255,7 @@ export function createInitialState(localPrefs: LocalPlaybackPrefs): PlayerState 
     seriesEpisodes: [],
 
     session: null,
+    initialAutoSkip: null,
     renditionLadder: DEFAULT_RENDITION_LADDER,
     hlsLevels: [],
     activeHlsLevelIdx: -1,
@@ -269,9 +298,16 @@ export function formatAssetKey(target: PlayerMediaTarget | null): string {
   return `${target.itemId}:${target.assetId ?? 0}:${target.versionId ?? 0}`;
 }
 
+export interface PreservedSeriesEpisodes {
+  readonly seriesEpisodes: readonly ItemSummary[];
+  readonly previousEpisode: ItemSummary | null;
+  readonly nextEpisode: ItemSummary | null;
+}
+
 export function createMediaResetPatch(
   target: PlayerMediaTarget,
   nextMediaEpoch: number,
+  preservedEpisodes?: PreservedSeriesEpisodes,
 ): MutableStatePatch {
   return {
     phase: 'loading_item',
@@ -280,10 +316,11 @@ export function createMediaResetPatch(
     loading: true,
     error: '',
     item: null,
-    previousEpisode: null,
-    nextEpisode: null,
-    seriesEpisodes: [],
+    previousEpisode: preservedEpisodes?.previousEpisode ?? null,
+    nextEpisode: preservedEpisodes?.nextEpisode ?? null,
+    seriesEpisodes: preservedEpisodes?.seriesEpisodes ?? [],
     session: null,
+    initialAutoSkip: null,
     hlsLevels: [],
     activeHlsLevelIdx: -1,
     videoHeightPx: 0,
@@ -308,6 +345,7 @@ export function createDisposePatch(mediaEpoch: number, sessionEpoch: number): Mu
     loading: false,
     buffering: false,
     session: null,
+    initialAutoSkip: null,
     hlsLevels: [],
     activeHlsLevelIdx: -1,
     nightMode: false,

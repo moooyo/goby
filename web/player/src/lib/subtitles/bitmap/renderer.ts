@@ -153,6 +153,7 @@ export interface BitmapSubtitleOverlayRendererOptions {
   readonly video: HTMLVideoElement;
   readonly canvas: HTMLCanvasElement;
   readonly source: BitmapTrackSource;
+  readonly initialTimeSec?: number;
   readonly timeOffsetMs?: number;
   readonly videoFit?: SubtitleVideoFitMode;
   readonly brightness?: number;
@@ -162,8 +163,10 @@ export class BitmapSubtitleOverlayRenderer {
   private readonly video: HTMLVideoElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly source: BitmapTrackSource;
+  private readonly initialTimeSec: number;
   private readonly abortController = new AbortController();
 
+  private awaitingInitialSeek: boolean;
   private timeOffsetMs = 0;
   private videoFit: SubtitleVideoFitMode = 'contain';
   private brightness: number | null = null;
@@ -196,6 +199,13 @@ export class BitmapSubtitleOverlayRenderer {
     this.video = options.video;
     this.canvas = options.canvas;
     this.source = options.source;
+    this.initialTimeSec =
+      typeof options.initialTimeSec === 'number' &&
+      Number.isFinite(options.initialTimeSec) &&
+      options.initialTimeSec > 0
+        ? options.initialTimeSec
+        : 0;
+    this.awaitingInitialSeek = this.initialTimeSec > 0 && this.video.currentTime < 0.001;
     this.timeOffsetMs = Number.isFinite(options.timeOffsetMs)
       ? Math.round(options.timeOffsetMs!)
       : 0;
@@ -247,7 +257,10 @@ export class BitmapSubtitleOverlayRenderer {
 
     await this.source.load({
       signal: this.abortController.signal,
-      getInitialTimeSec: () => Math.max(0, this.video.currentTime - this.timeOffsetMs / 1000),
+      getInitialTimeSec: () => {
+        const baseSec = Math.max(this.video.currentTime, this.initialTimeSec);
+        return Math.max(0, baseSec - this.timeOffsetMs / 1000);
+      },
       requestRepaint: (force) => this.requestRepaint(force),
       evictTexture: (key) => this.compositor?.evict(key),
     });
@@ -321,10 +334,17 @@ export class BitmapSubtitleOverlayRenderer {
   private render(force: boolean, explicitMediaTimeSec?: number): void {
     if (this.disposed || !this.compositor || !this.source.isReady()) return;
 
-    const rawTimeSec =
+    let rawTimeSec =
       explicitMediaTimeSec !== undefined && Number.isFinite(explicitMediaTimeSec)
         ? explicitMediaTimeSec
         : this.video.currentTime;
+    if (this.awaitingInitialSeek) {
+      if (rawTimeSec > 0.001 || (this.video.readyState >= 2 && !this.video.seeking)) {
+        this.awaitingInitialSeek = false;
+      } else {
+        rawTimeSec = this.initialTimeSec;
+      }
+    }
     const effectiveSec = rawTimeSec - this.timeOffsetMs / 1000;
 
     const videoW = this.video.videoWidth || 0;

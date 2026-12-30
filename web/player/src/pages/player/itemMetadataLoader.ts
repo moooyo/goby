@@ -1,6 +1,16 @@
-import type { ItemDetail, ItemSummary, RenditionInfo } from '../../lib/api.ts';
+import type {
+  CapabilitiesResponse,
+  ItemDetail,
+  ItemListResponse,
+  ItemSummary,
+  RenditionInfo,
+} from '../../lib/api.ts';
 import { resolveNextEpisode, resolvePreviousEpisode } from '../../lib/upNext.ts';
 import type { PlayerControllerDeps } from './playerState.ts';
+
+const CAPABILITIES_STALE_TIME_MS = 60_000;
+const ITEM_STALE_TIME_MS = 60_000;
+const SERIES_EPISODES_STALE_TIME_MS = 60_000;
 
 export interface SeriesEpisodesSnapshot {
   readonly seriesEpisodes: readonly ItemSummary[];
@@ -10,7 +20,8 @@ export interface SeriesEpisodesSnapshot {
 
 /**
  * Coordinates abort-guarded fetches for server playback capabilities, item
- * metadata, series episode navigation lists, and watched/favorite mutations.
+ * metadata, series episode navigation lists, and watched/favorite mutations,
+ * reusing fresh `QueryCache` entries when available.
  */
 export class ItemMetadataLoader {
   private readonly deps: PlayerControllerDeps;
@@ -25,10 +36,29 @@ export class ItemMetadataLoader {
 
   loadCapabilities(onLadder: (ladder: readonly RenditionInfo[]) => void): void {
     if (this.capabilitiesLoaded || this.capabilitiesAbort) return;
+    const cache = this.deps.queryCache;
+    if (cache?.isFresh('playback-capabilities', CAPABILITIES_STALE_TIME_MS)) {
+      const cached = cache.getQueryData<CapabilitiesResponse>('playback-capabilities');
+      if (cached) {
+        this.capabilitiesLoaded = true;
+        if (cached.rendition_ladder && cached.rendition_ladder.length > 0) {
+          onLadder(cached.rendition_ladder);
+        }
+        return;
+      }
+    }
+
     const controller = new AbortController();
     this.capabilitiesAbort = controller;
-    void this.deps.api
-      .getPlaybackCapabilities(controller.signal)
+    const req = cache
+      ? cache.fetch(
+          'playback-capabilities',
+          (signal) => this.deps.api.getPlaybackCapabilities(signal),
+          { staleTimeMs: CAPABILITIES_STALE_TIME_MS },
+        )
+      : this.deps.api.getPlaybackCapabilities(controller.signal);
+
+    void req
       .then((caps) => {
         if (controller.signal.aborted) return;
         this.capabilitiesLoaded = true;
@@ -47,26 +77,59 @@ export class ItemMetadataLoader {
   loadItem(params: {
     itemId: number;
     mediaEpoch: number;
+    existingSeriesEpisodes?: readonly ItemSummary[];
     isCurrentMediaEpoch: (epoch: number) => boolean;
     onItem: (detail: ItemDetail) => void;
     onEpisodes: (episodes: SeriesEpisodesSnapshot) => void;
   }): void {
+    const handleDetail = (detail: ItemDetail): void => {
+      params.onItem(detail);
+      if (detail.kind !== 'episode' || !detail.series_id) return;
+      const existing = params.existingSeriesEpisodes;
+      if (
+        existing &&
+        existing.length > 0 &&
+        existing[0]?.series_id === detail.series_id &&
+        existing.some((ep) => ep.id === detail.id)
+      ) {
+        params.onEpisodes({
+          seriesEpisodes: existing,
+          previousEpisode: resolvePreviousEpisode(detail, existing),
+          nextEpisode: resolveNextEpisode(detail, existing),
+        });
+        return;
+      }
+      this.loadSeriesEpisodes(
+        detail,
+        detail.series_id,
+        params.mediaEpoch,
+        params.isCurrentMediaEpoch,
+        params.onEpisodes,
+      );
+    };
+
+    const cache = this.deps.queryCache;
+    const itemKey = ['item', params.itemId] as const;
+    if (cache?.isFresh(itemKey, ITEM_STALE_TIME_MS)) {
+      const cached = cache.getQueryData<ItemDetail>(itemKey);
+      if (cached) {
+        handleDetail(cached);
+        return;
+      }
+    }
+
     const controller = new AbortController();
     this.itemAbort = controller;
-    void this.deps.api
-      .getItem(params.itemId, controller.signal)
+    const req = cache
+      ? cache.fetch(itemKey, (signal) => this.deps.api.getItem(params.itemId, signal), {
+          staleTimeMs: ITEM_STALE_TIME_MS,
+        })
+      : this.deps.api.getItem(params.itemId, controller.signal);
+
+    void req
       .then((detail) => {
         if (controller.signal.aborted || !params.isCurrentMediaEpoch(params.mediaEpoch)) return;
-        params.onItem(detail);
-        if (detail.kind === 'episode' && detail.series_id) {
-          this.loadSeriesEpisodes(
-            detail,
-            detail.series_id,
-            params.mediaEpoch,
-            params.isCurrentMediaEpoch,
-            params.onEpisodes,
-          );
-        }
+        handleDetail(detail);
       })
       .catch(() => undefined);
   }
@@ -83,10 +146,12 @@ export class ItemMetadataLoader {
     const updated = await this.deps.api.setWatched(params.item.id, !params.item.user_state.watched);
     const current = params.getCurrentItem();
     if (params.isCurrentMediaEpoch(params.mediaEpoch) && current?.id === params.item.id) {
-      params.onItemUpdated({
+      const nextItem: ItemDetail = {
         ...current,
         user_state: { ...current.user_state, watched: updated.watched },
-      });
+      };
+      this.deps.queryCache?.setQueryData<ItemDetail>(['item', nextItem.id], nextItem);
+      params.onItemUpdated(nextItem);
     }
     params.onStateChanged?.();
     return { watched: updated.watched };
@@ -107,10 +172,12 @@ export class ItemMetadataLoader {
     );
     const current = params.getCurrentItem();
     if (params.isCurrentMediaEpoch(params.mediaEpoch) && current?.id === params.item.id) {
-      params.onItemUpdated({
+      const nextItem: ItemDetail = {
         ...current,
         user_state: { ...current.user_state, favorite: updated.favorite },
-      });
+      };
+      this.deps.queryCache?.setQueryData<ItemDetail>(['item', nextItem.id], nextItem);
+      params.onItemUpdated(nextItem);
     }
     params.onStateChanged?.();
     return { favorite: updated.favorite };
@@ -137,10 +204,32 @@ export class ItemMetadataLoader {
     onEpisodes: (episodes: SeriesEpisodesSnapshot) => void,
   ): void {
     this.episodesAbort?.abort();
+    const cache = this.deps.queryCache;
+    const key = ['series-episodes', seriesId] as const;
+    if (cache?.isFresh(key, SERIES_EPISODES_STALE_TIME_MS)) {
+      const cached = cache.getQueryData<ItemListResponse>(key);
+      if (cached) {
+        const eps = cached.items ?? [];
+        onEpisodes({
+          seriesEpisodes: eps,
+          previousEpisode: resolvePreviousEpisode(detail, eps),
+          nextEpisode: resolveNextEpisode(detail, eps),
+        });
+        return;
+      }
+    }
+
     const controller = new AbortController();
     this.episodesAbort = controller;
-    void this.deps.api
-      .getSeriesEpisodes(seriesId, undefined, controller.signal)
+    const req = cache
+      ? cache.fetch(
+          key,
+          (signal) => this.deps.api.getSeriesEpisodes(seriesId, undefined, signal),
+          { staleTimeMs: SERIES_EPISODES_STALE_TIME_MS },
+        )
+      : this.deps.api.getSeriesEpisodes(seriesId, undefined, controller.signal);
+
+    void req
       .then((resp) => {
         if (controller.signal.aborted || !isCurrentMediaEpoch(mediaEpoch)) return;
         const eps = resp.items ?? [];

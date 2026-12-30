@@ -481,6 +481,60 @@ func TestLoopbackRangeProxy_BlockCachePerRequestCancelAndUpstreamError(t *testin
 			t.Fatalf("ActiveLeases = %d, want 1", svc.RangeProxy().ActiveLeases())
 		}
 	})
+
+	t.Run("caller_ctx_cancel_aborts_blocked_upstream_flight_immediately", func(t *testing.T) {
+		be := &failingRangeBackend{
+			err:        errors.New("unreached"),
+			blockCh:    make(chan struct{}),
+			enteredCh:  make(chan struct{}),
+			canceledCh: make(chan struct{}),
+		}
+		leaseParentCtx, cancelLeaseParent := context.WithCancel(context.Background())
+		rawURL, cleanup, err := svc.OpenRemoteRangeInput(leaseParentCtx, AssetMeta{
+			AssetID:       782,
+			MediaRevision: 1,
+			RelPath:       "movies/slow-preempt.mkv",
+			FileSize:      4096,
+			Container:     "mkv",
+		}, be)
+		if err != nil {
+			t.Fatalf("OpenRemoteRangeInput: %v", err)
+		}
+		defer cleanup()
+
+		// Worker HTTP request itself does NOT cancel; only the job's caller ctx cancels (simulating OpCancel / seek preemption).
+		req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+		req.Header.Set("Range", "bytes=0-127")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			resp, rerr := http.DefaultClient.Do(req)
+			if rerr == nil && resp != nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+		}()
+
+		select {
+		case <-be.enteredCh:
+		case <-time.After(2 * time.Second):
+			cancelLeaseParent()
+			t.Fatal("timed out waiting for upstream OpenRange")
+		}
+
+		cancelLeaseParent()
+		select {
+		case <-be.canceledCh:
+		case <-time.After(2 * time.Second):
+			close(be.blockCh)
+			t.Fatal("canceling OpenRemoteRangeInput caller ctx did not immediately abort upstream OpenRange")
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("HTTP request did not unblock after caller ctx cancel")
+		}
+	})
 }
 
 // TestLoopbackRangeProxy_LiveRustRemuxEndToEnd exercises Service.OpenRemoteRangeInput

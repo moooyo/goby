@@ -11,6 +11,10 @@ import { shouldShowUpNext } from '../../lib/upNext.ts';
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
 import type { PlaybackClock } from './playbackClock.ts';
 import { formatMarkerNounZh } from './playerLabels.ts';
+import {
+  formatAutoSkipMarkerKey,
+  type InitialAutoSkipInfo,
+} from './playerState.ts';
 
 function isSameMarker(a: PlaybackMarker | undefined, b: PlaybackMarker | undefined): boolean {
   if (a === b) return true;
@@ -21,6 +25,7 @@ function isSameMarker(a: PlaybackMarker | undefined, b: PlaybackMarker | undefin
 export interface UseUpNextAndMarkersOptions {
   itemId: number;
   session: PlaybackSessionResponse | null;
+  initialAutoSkip?: InitialAutoSkipInfo | null;
   nextEpisode: ItemSummary | null;
   loading: boolean;
   error: string;
@@ -44,6 +49,7 @@ export interface AutoSkipUndoState {
 export function useUpNextAndMarkers({
   itemId,
   session,
+  initialAutoSkip,
   nextEpisode,
   loading,
   error,
@@ -166,6 +172,24 @@ export function useUpNextAndMarkers({
     creditsMarker,
   ]);
 
+  // Record an intro/recap marker skipped pre-attach by PlayerController so it never
+  // triggers a duplicate seek while still offering the undo toast.
+  useEffect(() => {
+    if (!initialAutoSkip || loading || error) return;
+    if (autoSkippedMarkersRef.current.has(initialAutoSkip.key)) return;
+    autoSkippedMarkersRef.current.add(initialAutoSkip.key);
+    const label = formatMarkerNounZh(initialAutoSkip.marker);
+    setUndoAutoSkip({ label, fromMs: initialAutoSkip.fromMs });
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+    }
+    undoTimerRef.current = window.setTimeout(() => {
+      undoTimerRef.current = null;
+      setUndoAutoSkip(null);
+    }, 5_000);
+    onNotify(`已自动跳过${label}`);
+  }, [initialAutoSkip, loading, error, onNotify]);
+
   // Honor user auto-skip Intro / Recap / Credits preferences at most once per marker interval.
   useEffect(() => {
     if (!activeMarker || loading || error) return;
@@ -174,7 +198,7 @@ export function useUpNextAndMarkers({
     const shouldSkipCredits =
       activeMarker.kind === 'credits' && prefs.auto_skip_credits && !upNextVisible;
     if (!shouldSkipIntro && !shouldSkipCredits) return;
-    const key = `${activeMarker.kind}:${activeMarker.start_ms}:${activeMarker.end_ms}`;
+    const key = formatAutoSkipMarkerKey(activeMarker);
     if (autoSkippedMarkersRef.current.has(key)) return;
     autoSkippedMarkersRef.current.add(key);
     const label = formatMarkerNounZh(activeMarker);

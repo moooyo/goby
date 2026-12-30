@@ -3,8 +3,8 @@
  * ManagedMediaSource Finite State Machine.
  */
 
-export const MSE_RAPID_SEEK_BURST_WINDOW_MS = 180;
-export const MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS = 60;
+export const MSE_RAPID_SEEK_BURST_WINDOW_MS = 320;
+export const MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS = 120;
 
 export type MsePhase =
   | 'idle'

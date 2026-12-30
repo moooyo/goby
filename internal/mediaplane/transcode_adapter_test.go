@@ -657,3 +657,61 @@ func TestTranscodeAdapterBurnSubtitleFailureDoesNotPoisonSegcache(t *testing.T) 
 		t.Fatal("segcache was poisoned with clean video under burn-in ProfileHash")
 	}
 }
+
+func TestTranscodeAdapterPOSIXSkipsRedundantStatWhenFileSizeKnown(t *testing.T) {
+	tmpDir := t.TempDir()
+	posixBackend, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixBackend.Close() }()
+
+	adapter := NewTranscodeAdapter(TranscodeAdapterConfig{})
+
+	// 1. With FileSize > 0, BuildSegmentRequest does NOT call posix.Stat before Scheduler coalescing;
+	//    missing-file validation is deferred to OpenLocalFile on actual worker launch.
+	segReq, err := adapter.BuildSegmentRequest(context.Background(), TranscodeRequest{
+		Mode:          TranscodeModeWindowCMAF,
+		Track:         "video",
+		AudioTrackIdx: -1,
+		GridMS:        4000,
+		Asset:         AssetMeta{AssetID: 95, RelPath: "missing.mkv", FileSize: 1024, DurationMS: 16_000},
+		Backend:       posixBackend,
+	})
+	if err != nil {
+		t.Fatalf("BuildSegmentRequest with FileSize>0 unexpectedly failed: %v", err)
+	}
+	if segReq.OpenLocalFile == nil {
+		t.Fatal("expected non-nil OpenLocalFile")
+	}
+	if f, openErr := segReq.OpenLocalFile(context.Background()); !errors.Is(openErr, storage.ErrNotFound) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("OpenLocalFile(missing.mkv) err = %v, want storage.ErrNotFound", openErr)
+	}
+
+	// 2. Path traversal is still rejected immediately in-memory without touching disk.
+	if _, err := adapter.BuildSegmentRequest(context.Background(), TranscodeRequest{
+		Mode:          TranscodeModeWindowCMAF,
+		Track:         "video",
+		AudioTrackIdx: -1,
+		GridMS:        4000,
+		Asset:         AssetMeta{AssetID: 96, RelPath: "../escape.mkv", FileSize: 1024, DurationMS: 16_000},
+		Backend:       posixBackend,
+	}); !errors.Is(err, storage.ErrInvalidPath) {
+		t.Fatalf("BuildSegmentRequest(traversal) err = %v, want storage.ErrInvalidPath", err)
+	}
+
+	// 3. When FileSize == 0, legacy Stat fallback still validates existence eagerly.
+	if _, err := adapter.BuildSegmentRequest(context.Background(), TranscodeRequest{
+		Mode:          TranscodeModeWindowCMAF,
+		Track:         "video",
+		AudioTrackIdx: -1,
+		GridMS:        4000,
+		Asset:         AssetMeta{AssetID: 97, RelPath: "missing.mkv", FileSize: 0, DurationMS: 16_000},
+		Backend:       posixBackend,
+	}); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("BuildSegmentRequest(FileSize=0, missing) err = %v, want storage.ErrNotFound", err)
+	}
+}

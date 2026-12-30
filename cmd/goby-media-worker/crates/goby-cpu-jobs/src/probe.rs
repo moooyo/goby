@@ -1877,8 +1877,9 @@ fn try_probe_fast_mp4(
     if mp4.duration_ms <= 0 || mp4.tracks.is_empty() {
         return None;
     }
-    // Preserve QuickTime text chapter tracks when Nero `chpl` chapters are absent.
-    if mp4.has_qt_chap_track && mp4.chapters.is_empty() {
+    // Preserve QuickTime text chapter tracks and any skipped auxiliary tracks
+    // (e.g. secondary ALAC/LPCM audio) by falling back to FFmpeg probe.
+    if (mp4.has_qt_chap_track && mp4.chapters.is_empty()) || mp4.has_skipped_auxiliary_track {
         return None;
     }
 

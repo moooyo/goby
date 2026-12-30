@@ -126,9 +126,11 @@ func (s *Service) serveOriginal(ctx context.Context, w http.ResponseWriter, r *h
 	}
 
 	var (
-		rs     io.ReadSeeker
-		closer io.Closer
-		size   int64
+		rs      io.ReadSeeker
+		closer  io.Closer
+		size    int64
+		bcra    *BlockCachedReaderAt
+		posixFd *os.File
 	)
 	if so, ok := backend.(storage.SeekableOpener); ok {
 		rsc, sz, openErr := so.OpenSeekable(ctx, asset.RelPath)
@@ -136,14 +138,22 @@ func (s *Service) serveOriginal(ctx context.Context, w http.ResponseWriter, r *h
 			return mapStorageError(openErr)
 		}
 		rs, closer, size = rsc, rsc, sz
-	} else if bc := s.ensureBlockCache(); bc != nil {
-		sz, statErr := s.originSize(ctx, backend, asset)
-		if statErr != nil {
-			return mapStorageError(statErr)
+		if f, isFile := rsc.(*os.File); isFile {
+			posixFd = f
 		}
-		bcra := bc.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, sz, backend, asset.RelPath)
+	} else if bc := s.ensureBlockCache(); bc != nil {
+		var sz int64
+		if r != nil && r.Method == http.MethodGet && claims.FileSize > 0 && (asset.FileSize <= 0 || asset.FileSize == claims.FileSize) {
+			sz = claims.FileSize
+		} else {
+			var statErr error
+			sz, statErr = s.originSize(ctx, backend, asset)
+			if statErr != nil {
+				return mapStorageError(statErr)
+			}
+		}
+		bcra = bc.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, sz, backend, asset.RelPath)
 		closer, size = bcra, sz
-		applyDirectRangeHint(bcra, r, download)
 		rs = io.NewSectionReader(bcra, 0, size)
 	} else {
 		ra, sz, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
@@ -182,6 +192,11 @@ func (s *Service) serveOriginal(ctx context.Context, w http.ResponseWriter, r *h
 	var modTime time.Time
 	if asset.MtimeNS > 0 {
 		modTime = time.Unix(0, asset.MtimeNS).UTC()
+	}
+	if bcra != nil {
+		applyDirectRangeHint(bcra, r, etag, modTime, download)
+	} else if posixFd != nil {
+		adviseDirectPOSIXFile(posixFd, size, r, etag, modTime, download)
 	}
 	name := path.Base(asset.RelPath)
 	http.ServeContent(w, r, name, modTime, rs)

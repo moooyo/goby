@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { QueryCache } from '@goby/shared/queryCache';
 import type {
   ItemDetail,
   ItemSummary,
@@ -129,6 +130,7 @@ class FakeClock {
 
 interface FakeVideoElement {
   src: string;
+  preload: string;
   currentTime: number;
   duration: number;
   videoWidth: number;
@@ -157,6 +159,7 @@ function createFakeVideo(options: { canPlayHls?: boolean; withRvfc?: boolean } =
 
   const fake: FakeVideoElement = {
     src: '',
+    preload: '',
     currentTime: 0,
     duration: 120,
     videoWidth: 1920,
@@ -191,6 +194,8 @@ function createFakeVideo(options: { canPlayHls?: boolean; withRvfc?: boolean } =
   const element: Record<string, unknown> = {
     get src() { return fake.src; },
     set src(v: string) { fake.src = v; },
+    get preload() { return fake.preload; },
+    set preload(v: string) { fake.preload = v; },
     get currentTime() { return fake.currentTime; },
     set currentTime(v: number) { fake.currentTime = v; },
     get duration() { return fake.duration; },
@@ -1811,18 +1816,21 @@ test('DirectPlaybackAdapter and SafariHlsPlaybackAdapter handle initial seek, rV
     ...overrides,
   });
 
-  // 1) Direct Play attaches src, seeks on loadedmetadata, confirms via rVFC, and cleans up on dispose.
+  // 1) Direct Play with startSec > 0 uses preload='metadata', defers play() until
+  //    loadedmetadata applies currentTime = startSec, confirms via rVFC, and cleans up on dispose.
   const factory = createDefaultPlaybackAdapter(() => null);
   const direct = factory(baseCtx());
   assert.equal(direct instanceof DirectPlaybackAdapter, true);
   direct.attach();
   assert.equal(video.src, '/media/v1/direct/501.mp4');
+  assert.equal(video.preload, 'metadata');
   assert.equal(video.volume, 0.7);
   assert.equal(video.playbackRate, 1.25);
-  assert.equal(video.playCount, 1);
+  assert.equal(video.playCount, 0, 'resume attach must defer play() until loadedmetadata sets currentTime');
 
   video.emit('loadedmetadata');
   assert.equal(video.currentTime, 25);
+  assert.equal(video.playCount, 1, 'play() runs immediately after currentTime = startSec in loadedmetadata');
   assert.deepEqual(metaSeen, { durationSec: 120, videoHeight: 1080 });
 
   video.emit('playing');
@@ -1841,6 +1849,12 @@ test('DirectPlaybackAdapter and SafariHlsPlaybackAdapter handle initial seek, rV
   assert.equal(video.listenerCount('playing'), 0);
   assert.equal(video.listenerCount('loadedmetadata'), 0);
 
+  // 1b) Direct Play with startSec === 0 calls play() immediately on attach.
+  const directFromZero = factory(baseCtx({ startSec: 0 }));
+  directFromZero.attach();
+  assert.equal(video.playCount, 2);
+  directFromZero.dispose();
+
   // 2) Safari HLS reports unsupported when browser lacks native HLS, without touching video.src.
   const hlsCtx = baseCtx({
     session: makeSession({ tier: 'cmaf_remux', stream_url: '/media/v1/remux/501/master.m3u8' }),
@@ -1852,13 +1866,20 @@ test('DirectPlaybackAdapter and SafariHlsPlaybackAdapter handle initial seek, rV
   assert.match(unsupportedMsg, /不支持/);
   assert.equal(video.src, '');
   safariUnsupported.dispose();
-  assert.equal(video.loadCount, 1); // never attached, so no spurious load()
+  assert.equal(video.loadCount, 2); // never attached, so no spurious load()
 
-  // 3) Safari HLS attaches when canPlayType returns non-empty and cancels pending rVFC on dispose.
+  // 3) Safari HLS with startSec > 0 also defers play() until loadedmetadata and cancels pending rVFC on dispose.
   video.canPlayHls = true;
+  video.currentTime = 0;
+  const playCountBeforeSafari = video.playCount;
   const safari = factory(hlsCtx, { forceSafariHls: true });
   safari.attach();
   assert.equal(video.src, '/media/v1/remux/501/master.m3u8');
+  assert.equal(video.preload, 'metadata');
+  assert.equal(video.playCount, playCountBeforeSafari);
+  video.emit('loadedmetadata');
+  assert.equal(video.currentTime, 25);
+  assert.equal(video.playCount, playCountBeforeSafari + 1);
   video.emit('playing');
   assert.equal(video.frameCallbacks.size, 1);
   safari.dispose();
@@ -2207,6 +2228,264 @@ test('PlayerController ignores pre-seek timeupdate(0) while phase is attaching s
   assert.equal(controller.getSnapshot().phase, 'ready');
   controller.onVideoTimeUpdate(186_500);
   assert.equal(controller.getLatestPositionMs(), 186_500);
+
+  controller.dispose();
+});
+
+test('PlayerController auto_skip_intro advances attach startSec past intro marker before attach with zero t=0 fetch and skips once', async () => {
+  const attachedStartSecs: number[] = [];
+  const harness = createHarness({
+    prefs: { ...DEFAULT_USER_PREFS, auto_skip_intro: true },
+    apiOverrides: {
+      startPlaybackSession: async (req) => {
+        harness.sessionCalls.push({ req });
+        return makeSession({
+          session_id: harness.sessionCalls.length,
+          item_id: req.item_id,
+          position_ms: req.start_position_ms ?? 0,
+          markers: [
+            { kind: 'intro', start_ms: 0, end_ms: 90_000, title: 'Opening' },
+          ],
+        });
+      },
+    },
+    depsOverrides: {
+      createAdapter: (ctx): PlaybackAdapter => {
+        attachedStartSecs.push(ctx.startSec);
+        return {
+          kind: 'mse',
+          attach() {},
+          selectAudioTrack: () => false,
+          selectVideoVariant: () => false,
+          dispose() {},
+        };
+      },
+    },
+  });
+  const { controller } = harness;
+  const video = createFakeVideo();
+  controller.mountVideo(video.asHtmlVideoElement());
+
+  controller.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+
+  assert.deepEqual(attachedStartSecs, [90], 'adapter must attach directly at intro marker end_ms');
+  assert.equal(controller.getLatestPositionMs(), 90_000);
+  assert.equal(controller.playbackClock.getPositionMs(), 90_000);
+  assert.equal(controller.getSnapshot().session?.position_ms, 90_000);
+  assert.deepEqual(controller.getSnapshot().initialAutoSkip, {
+    marker: { kind: 'intro', start_ms: 0, end_ms: 90_000, title: 'Opening' },
+    key: 'intro:0:90000',
+    fromMs: 0,
+  });
+
+  // If user seeks back into the intro (e.g. Undo) and renegotiates, the same marker is NOT re-skipped.
+  controller.handleAttachReady(controller.getSnapshot().sessionEpoch);
+  controller.seekPresentation(video.asHtmlVideoElement(), 5_000);
+  controller.requestRenegotiate();
+  await flushMicrotasks();
+  assert.deepEqual(attachedStartSecs, [90, 5]);
+  assert.equal(controller.getLatestPositionMs(), 5_000);
+
+  controller.dispose();
+});
+
+test('PlayerController suppresses duplicate seeked progress report for initial resume seek while reporting user seeks', async () => {
+  const harness = createHarness({
+    apiOverrides: {
+      startPlaybackSession: async (req) => {
+        harness.sessionCalls.push({ req });
+        return makeSession({ position_ms: 180_000 });
+      },
+    },
+    depsOverrides: {
+      createAdapter: (): PlaybackAdapter => ({
+        kind: 'direct',
+        attach() {},
+        selectAudioTrack: () => false,
+        selectVideoVariant: () => false,
+        dispose() {},
+      }),
+    },
+  });
+  const { controller, clock } = harness;
+  const video = createFakeVideo();
+  controller.mountVideo(video.asHtmlVideoElement());
+
+  controller.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+
+  // Initial resume seek emits seeked at 180s -> MUST NOT schedule duplicate progress POST.
+  video.currentTime = 180;
+  video.emit('seeked');
+  clock.advance(500);
+  assert.equal(harness.progressCalls.length, 0);
+
+  // Subsequent user seek emits seeked -> MUST report progress normally.
+  video.currentTime = 240;
+  video.emit('seeked');
+  clock.advance(350);
+  assert.equal(harness.progressCalls.length, 1);
+  assert.equal(harness.progressCalls[0]!.position_ms, 240_000);
+
+  controller.dispose();
+});
+
+test('PlayerController debounces rapid key-repeat seeks on Direct Play and Safari HLS while committing isolated seeks at 0ms', async () => {
+  const writes: number[] = [];
+  const harness = createHarness({
+    apiOverrides: {
+      startPlaybackSession: async (req) => {
+        harness.sessionCalls.push({ req });
+        return makeSession({ tier: 'direct_play', position_ms: 100_000 });
+      },
+    },
+    depsOverrides: {
+      createAdapter: (): PlaybackAdapter => ({
+        kind: 'direct',
+        attach() {},
+        selectAudioTrack: () => false,
+        selectVideoVariant: () => false,
+        dispose() {},
+      }),
+    },
+  });
+  const { controller, clock } = harness;
+  const video = createFakeVideo();
+  controller.mountVideo(video.asHtmlVideoElement());
+  controller.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+  controller.handleAttachReady(controller.getSnapshot().sessionEpoch);
+
+  const trackedVideo = {
+    _t: 100,
+    get currentTime() {
+      return this._t;
+    },
+    set currentTime(val: number) {
+      this._t = val;
+      writes.push(val);
+    },
+  };
+
+  // First isolated seek commits immediately (0ms).
+  controller.seekByPresentation(trackedVideo, 10_000);
+  assert.deepEqual(writes, [110]);
+  assert.equal(controller.getLatestPositionMs(), 110_000);
+
+  // Rapid key-repeat seeks inside 320ms window accumulate visually without hammering video.currentTime.
+  clock.advance(40);
+  controller.seekByPresentation(trackedVideo, 10_000);
+  clock.advance(40);
+  controller.seekByPresentation(trackedVideo, 10_000);
+  clock.advance(40);
+  controller.seekByPresentation(trackedVideo, 10_000);
+  assert.deepEqual(writes, [110], 'rapid follow-up seeks must not hammer video.currentTime');
+  assert.equal(controller.getLatestPositionMs(), 140_000);
+
+  // Stale timeupdate while debounce timer is armed must not clobber accumulated target.
+  controller.onVideoTimeUpdate(110_500);
+  assert.equal(controller.getLatestPositionMs(), 140_000);
+
+  // After 120ms trailing debounce settles, video.currentTime writes once to 140s.
+  clock.advance(120);
+  assert.deepEqual(writes, [110, 140]);
+  assert.equal(controller.getLatestPositionMs(), 140_000);
+
+  controller.dispose();
+});
+
+test('PlayerController reuses fresh QueryCache metadata and preserves seriesEpisodes across same-series episode switches for 1-RTT track memory', async () => {
+  const clockNow = { ms: 1_700_000_000_000 };
+  const queryCache = new QueryCache({ now: () => clockNow.ms });
+  let capFetches = 0;
+  let itemFetches = 0;
+  let epFetches = 0;
+
+  queryCache.setQueryData('playback-capabilities', {
+    api_version: 'v1',
+    media_base_path: '/media/v1',
+    ticket_query_param: 'ticket',
+    ticket_max_ttl_ms: 3_600_000,
+    rendition_ladder: [
+      { name: '1080p', width: 1920, height: 1080, bitrate_bps: 8_000_000 },
+    ],
+  });
+  queryCache.setQueryData(['item', 101], makeItemDetail({ id: 101, series_id: 50, item_num: 2 }));
+  queryCache.setQueryData(['series-episodes', 50], {
+    items: [
+      makeEpisodeSummary(100, 1, 1),
+      makeEpisodeSummary(101, 1, 2),
+      makeEpisodeSummary(102, 1, 3),
+    ],
+    total: 3,
+  });
+
+  const harness = createHarness({
+    apiOverrides: {
+      getPlaybackCapabilities: async () => {
+        capFetches += 1;
+        return {
+          api_version: 'v1',
+          media_base_path: '/media/v1',
+          ticket_query_param: 'ticket',
+          ticket_max_ttl_ms: 3_600_000,
+          rendition_ladder: [],
+        } as unknown as Awaited<ReturnType<PlayerApiLike['getPlaybackCapabilities']>>;
+      },
+      getItem: async (id) => {
+        itemFetches += 1;
+        return makeItemDetail({ id, series_id: 50, item_num: id === 102 ? 3 : 2 });
+      },
+      getSeriesEpisodes: async () => {
+        epFetches += 1;
+        return { items: [], total: 0 };
+      },
+      startPlaybackSession: async (req) => {
+        harness.sessionCalls.push({ req });
+        return makeSession({
+          session_id: harness.sessionCalls.length,
+          item_id: req.item_id,
+          selected_audio_idx: req.preferred_audio_lang === 'jpn' ? 1 : 0,
+        });
+      },
+    },
+    depsOverrides: {
+      queryCache,
+      loadTrackMemory: (_itemId, seriesId) =>
+        seriesId === 50
+          ? { audio: { language: 'jpn', title: 'Japanese', codec: 'aac', channels: 2 }, updatedAt: 1 }
+          : null,
+    },
+  });
+  const { controller } = harness;
+
+  // 1) Capabilities, item 101, and series 50 episodes all hit QueryCache with ZERO network fetches.
+  controller.loadCapabilities();
+  controller.loadMedia({ itemId: 101, restart: false });
+  await flushMicrotasks();
+
+  assert.equal(capFetches, 0, 'fresh playback-capabilities must reuse QueryCache');
+  assert.equal(itemFetches, 0, 'fresh item detail must reuse QueryCache');
+  assert.equal(epFetches, 0, 'fresh series-episodes must reuse QueryCache');
+  assert.equal(controller.getSnapshot().renditionLadder.length, 1);
+  assert.equal(controller.getSnapshot().seriesEpisodes.length, 3);
+  assert.equal(harness.sessionCalls.length, 1);
+  assert.equal(harness.sessionCalls[0]!.req.preferred_audio_lang, 'jpn');
+
+  // 2) Switch to uncached episode 102 in the SAME series WITHOUT passing seriesId:
+  //    preserved seriesEpisodes must supply seriesId=50 BEFORE startNegotiation (1-RTT, zero renegotiation, zero getSeriesEpisodes)!
+  controller.loadMedia({ itemId: 102, restart: false });
+  assert.equal(controller.getSnapshot().seriesEpisodes.length, 3);
+  assert.equal(controller.getSnapshot().previousEpisode?.id, 101);
+  assert.equal(controller.getSnapshot().nextEpisode, null);
+  await flushMicrotasks();
+
+  assert.equal(itemFetches, 1, 'uncached episode 102 fetches item detail once');
+  assert.equal(epFetches, 0, 'same-series switch must not refetch series episodes');
+  assert.equal(harness.sessionCalls.length, 2, 'zero post-attach renegotiation');
+  assert.equal(harness.sessionCalls[1]!.req.preferred_audio_lang, 'jpn');
+  assert.equal(controller.getSnapshot().selectedAudioIdx, 1);
 
   controller.dispose();
 });

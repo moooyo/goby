@@ -31,6 +31,9 @@ func (s *Service) OpenRemoteRangeInput(
 	if s == nil || backend == nil || strings.TrimSpace(asset.RelPath) == "" {
 		return "", nil, ErrInvalidRequest
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	size := asset.FileSize
 	if size <= 0 {
 		info, serr := backend.Stat(ctx, asset.RelPath)
@@ -44,7 +47,7 @@ func (s *Service) OpenRemoteRangeInput(
 	if bc == nil {
 		return "", nil, os.ErrClosed
 	}
-	leaseCtx, leaseCancel := context.WithCancel(context.Background())
+	leaseCtx, leaseCancel := context.WithCancel(ctx)
 	ra := bc.WrapLazyReaderAt(leaseCtx, asset.AssetID, asset.MediaRevision, size, backend, asset.RelPath)
 	return s.rangeProxy.RegisterReaderAt(ra, size, resolveAssetContentType(asset), leaseCancel, ra.Close)
 }

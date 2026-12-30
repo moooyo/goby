@@ -535,6 +535,7 @@ func (h *Handler) handleCreatePlaybackSession(_ http.ResponseWriter, r *http.Req
 					subDTO.URL = signedURL
 				}
 			}
+			plannedLiveURL := false
 			if h.mediaPlane != nil {
 				subMeta := mediaplane.SubtitleMeta{
 					Index:      int(st.StreamIndex),
@@ -547,6 +548,7 @@ func (h *Handler) handleCreatePlaybackSession(_ http.ResponseWriter, r *http.Req
 				if subDTO.URL == "" {
 					if liveURL := h.mediaPlane.PlanLiveSubtitleURL(fontAssetMeta, subMeta, tok); liveURL != "" {
 						subDTO.URL = liveURL
+						plannedLiveURL = true
 					}
 				}
 				if int(st.StreamIndex) == plan.SelectedSubIdx {
@@ -559,7 +561,8 @@ func (h *Handler) handleCreatePlaybackSession(_ http.ResponseWriter, r *http.Req
 			if !st.IsExternal && st.BlobKey == "" && st.StreamIndex >= 0 {
 				codecLower := strings.ToLower(strings.TrimSpace(st.Codec))
 				isPGS := codecLower == "pgs" || codecLower == "pgssub" || codecLower == "hdmv_pgs_subtitle" || codecLower == "sup"
-				if !(isMKVAsset && isPGS) {
+				needsBurnIn := plan.SubtitleDelivery == playback.SubtitleBurnIn && int(st.StreamIndex) == plan.SelectedSubIdx
+				if !(isMKVAsset && isPGS) && (!plannedLiveURL || needsBurnIn) {
 					unextractedEmbeddedSubIndices = append(unextractedEmbeddedSubIndices, int(st.StreamIndex))
 				}
 			}

@@ -949,12 +949,13 @@ test('PgsSubtitleAdapter drives PgsCanvasRenderer lifecycle, offset, videoFit, a
     },
   );
 
-  const harness = makeMountContext({ offsetMs: 100, videoFit: 'cover' });
+  const harness = makeMountContext({ initialTimeSec: 605, offsetMs: 100, videoFit: 'cover' });
   adapter.mount(harness.ctx);
   await flushMicrotasks();
 
   assert.ok(receivedOpts !== null);
   assert.equal((receivedOpts as PgsCanvasRendererOptions).manifestUrl, 'https://media.local/subs/3/manifest.json');
+  assert.equal((receivedOpts as PgsCanvasRendererOptions).initialTimeSec, 605);
   assert.equal((receivedOpts as PgsCanvasRendererOptions).timeOffsetMs, 100);
   assert.equal((receivedOpts as PgsCanvasRendererOptions).videoFit, 'cover');
 
@@ -1075,4 +1076,60 @@ test('VobSubSubtitleAdapter drives VobSubCanvasRenderer lifecycle, offset, video
   assert.equal(hFail.fallbacks, 1);
   assert.match(hFail.notifications[0]!, /客户端 VobSub 字幕加载失败，已切换服务端回退：Invalid GVOB magic/);
   failingAdapter.destroy();
+});
+
+test('AssSubtitleAdapter.destroy terminates JASSUB _worker immediately when still initializing/fetching fonts', async () => {
+  let workerTerminated = 0;
+  let destroyCalled = 0;
+  let resolveReady!: () => void;
+  const pendingReady = new Promise<void>((res) => {
+    resolveReady = res;
+  });
+
+  const fakeInstance: JassubInstanceLike = {
+    ready: pendingReady,
+    _worker: {
+      terminate() {
+        workerTerminated += 1;
+      },
+    } as unknown as Worker,
+    timeOffset: 0,
+    async resize() {},
+    async destroy() {
+      destroyCalled += 1;
+      await pendingReady;
+    },
+  };
+
+  const baseAssets = (await dummyJassubRuntime()).assets;
+  const adapter = new AssSubtitleAdapter(
+    {
+      kind: 'ass',
+      origin: 'server',
+      url: 'https://media.local/subs/cjk.ass',
+      fontUrls: ['https://media.local/fonts/cjk-20mb.ttf'],
+    },
+    {
+      fetchImpl: (async () => new Response('[Script Info]\n', { status: 200 })) as typeof fetch,
+      loadRuntime: async () => ({
+        createInstance: () => fakeInstance,
+        assets: baseAssets,
+      }),
+      mountCanvas: () => ({ remove() {} }) as unknown as HTMLCanvasElement,
+    },
+  );
+
+  adapter.mount(makeMountContext().ctx);
+  await flushMicrotasks();
+
+  // Instance is created, but `ready` is still blocked fetching CJK fonts inside the Worker.
+  adapter.destroy();
+  assert.equal(destroyCalled, 1);
+  assert.equal(
+    workerTerminated,
+    1,
+    'destroy() must terminate _worker synchronously without waiting for pending instance.ready',
+  );
+  resolveReady();
+  await flushMicrotasks();
 });

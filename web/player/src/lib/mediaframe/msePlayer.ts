@@ -83,6 +83,10 @@ function trackMimeType(kind: TrackKind, codec: string): string {
   return `${kind}/mp4; codecs="${codec}"`;
 }
 
+const RESUME_BOUNDARY_SNAP_MS = 120;
+const RESUME_BOUNDARY_NUDGE_MS = 50;
+const MAX_RECORDED_SEG_ENDS = 256;
+
 interface TrackPipeline {
   readonly kind: TrackKind;
   track: NativeStreamTrackDTO;
@@ -90,6 +94,7 @@ interface TrackPipeline {
   readonly pcmEngine: PcmAudioEngine | null;
   knownSegCount: number | null;
   lastCompletedSegEndMs: number | null;
+  readonly completedSegEndsMs: Set<number>;
   abortController: AbortController | null;
   streamingPromise: Promise<void> | null;
 }
@@ -142,6 +147,7 @@ export class NativeMediaFramePlayer {
   private mediaSource: ManagedMediaSourceInstance | MediaSource | null = null;
   private objectUrl: string | null = null;
   private tracks: TrackPipeline[] = [];
+  private readonly prefetchedUrls: Record<TrackKind, string[]> = { video: [], audio: [] };
   private seekDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private autoQuality = true;
   private mmsStreamingAllowed = true;
@@ -392,6 +398,10 @@ export class NativeMediaFramePlayer {
       }
     }
 
+    if (this.fsm.phase === 'opening') {
+      this.abortPrefetchedTrack('audio');
+    }
+
     const nowSec = Math.max(0, this.video.currentTime);
     this.dispatch({
       type: 'SWITCH_AUDIO_TRACK',
@@ -622,6 +632,8 @@ export class NativeMediaFramePlayer {
   private teardownResources(): void {
     this.clearSeekTimer();
     this.seekCoordinator.destroy();
+    this.prefetchedUrls.video.length = 0;
+    this.prefetchedUrls.audio.length = 0;
     this.fetchStore.abortAllPrefetches();
 
     this.video.removeEventListener('seeking', this.handleVideoSeeking);
@@ -819,13 +831,25 @@ export class NativeMediaFramePlayer {
     }
   }
 
+  private abortPrefetchedTrack(kind: TrackKind): void {
+    const urls = this.prefetchedUrls[kind];
+    if (urls.length === 0) return;
+    for (const url of urls) {
+      this.fetchStore.abortPrefetch(url);
+    }
+    urls.length = 0;
+  }
+
   private prefetchInitialTracks(): void {
     const startMs = Math.round(this.startSec * 1000);
-    const initialTracks: NativeStreamTrackDTO[] = [];
-    if (this.manifest.video) initialTracks.push(this.manifest.video);
-    if (this.initialAudioTrack) initialTracks.push(this.initialAudioTrack);
+    const initialTracks: Array<{ readonly kind: TrackKind; readonly track: NativeStreamTrackDTO }> =
+      [];
+    if (this.manifest.video) initialTracks.push({ kind: 'video', track: this.manifest.video });
+    if (this.initialAudioTrack) {
+      initialTracks.push({ kind: 'audio', track: this.initialAudioTrack });
+    }
 
-    for (const track of initialTracks) {
+    for (const { kind, track } of initialTracks) {
       if (track.wasm_raw) {
         this.getWasmAudioDecoder().prewarm?.();
       } else {
@@ -840,7 +864,9 @@ export class NativeMediaFramePlayer {
           }
         } else if (track.init_url) {
           try {
-            this.fetchStore.prefetchInit(this.resolveUrl(track.init_url));
+            const initUrl = this.resolveUrl(track.init_url);
+            this.fetchStore.prefetchInit(initUrl);
+            this.prefetchedUrls[kind].push(initUrl);
           } catch {
             // Defer invalid URL error handling to pumpTrackSegments after sourceopen.
           }
@@ -855,6 +881,7 @@ export class NativeMediaFramePlayer {
         );
         const segUrl = buildSegmentUrl(track, segIdx, pendingSeekMs, this.resolveUrl);
         this.fetchStore.prefetchSegment(segUrl);
+        this.prefetchedUrls[kind].push(segUrl);
       } catch {
         // Defer invalid URL error handling to pumpTrackSegments after sourceopen.
       }
@@ -898,6 +925,10 @@ export class NativeMediaFramePlayer {
     const nextMime = trackMimeType('video', variant.codec);
     if (videoPipeline?.queue && !videoPipeline.queue.canChangeType(nextMime)) {
       return false;
+    }
+
+    if (this.fsm.phase === 'opening') {
+      this.abortPrefetchedTrack('video');
     }
 
     const nowSec = Math.max(0, this.video.currentTime);
@@ -971,17 +1002,20 @@ export class NativeMediaFramePlayer {
         }
         continue;
       }
+      const effectiveEnd = tp.queue
+        ? tp.queue.getContiguousPendingEndSec(span.end)
+        : span.end;
       const hasTrailingIsland =
-        br.length > 0 && br.end(br.length - 1) > span.end + 0.05;
+        br.length > 0 && br.end(br.length - 1) > effectiveEnd + 0.05;
       const reachesEnd =
         !hasTrailingIsland &&
-        (this.elementDurationSec <= 0 || span.end >= this.elementDurationSec - 0.5);
+        (this.elementDurationSec <= 0 || effectiveEnd >= this.elementDurationSec - 0.5);
       if (
         (eosReceived && !reachesEnd) ||
         !pumpActive ||
-        (supplyCursorSec !== null && supplyCursorSec > span.end + 0.5)
+        (supplyCursorSec !== null && supplyCursorSec > effectiveEnd + 0.5)
       ) {
-        this.dispatchTrackResume(tp, span.end, 'resume');
+        this.dispatchTrackResume(tp, effectiveEnd, 'resume');
       } else if (tp.pcmEngine) {
         tp.pcmEngine.wakeBackpressure();
       } else if (tp.queue) {
@@ -1139,6 +1173,7 @@ export class NativeMediaFramePlayer {
       pcmEngine: null,
       knownSegCount: null,
       lastCompletedSegEndMs: null,
+      completedSegEndsMs: new Set<number>(),
       abortController: null,
       streamingPromise: null,
     };
@@ -1155,6 +1190,7 @@ export class NativeMediaFramePlayer {
       pcmEngine,
       knownSegCount: null,
       lastCompletedSegEndMs: null,
+      completedSegEndsMs: new Set<number>(),
       abortController: null,
       streamingPromise: null,
     };
@@ -1216,11 +1252,14 @@ export class NativeMediaFramePlayer {
         continue;
       }
 
+      const effectiveEnd = tp.queue
+        ? tp.queue.getContiguousPendingEndSec(span.end)
+        : span.end;
       const hasTrailingIsland =
-        br.length > 0 && br.end(br.length - 1) > span.end + 0.05;
+        br.length > 0 && br.end(br.length - 1) > effectiveEnd + 0.05;
       const reachesEnd =
         !hasTrailingIsland &&
-        (this.elementDurationSec <= 0 || span.end >= this.elementDurationSec - 0.5);
+        (this.elementDurationSec <= 0 || effectiveEnd >= this.elementDurationSec - 0.5);
 
       if (eosReceived && reachesEnd) {
         continue;
@@ -1232,7 +1271,7 @@ export class NativeMediaFramePlayer {
         !tp.abortController.signal.aborted &&
         supplyCursorSec !== null &&
         supplyCursorSec >= span.start - 0.5 &&
-        supplyCursorSec <= span.end + 0.5;
+        supplyCursorSec <= effectiveEnd + 0.5;
       if (hasAlignedActiveSupply) {
         if (tp.pcmEngine) {
           tp.pcmEngine.wakeBackpressure();
@@ -1242,7 +1281,7 @@ export class NativeMediaFramePlayer {
         continue;
       }
 
-      this.dispatchTrackResume(tp, span.end, 'resume');
+      this.dispatchTrackResume(tp, effectiveEnd, 'resume');
     }
   }
 
@@ -1252,12 +1291,41 @@ export class NativeMediaFramePlayer {
     epoch: number,
   ): void {
     let fromMs = this.elementSecToLogicalMs(elementSec);
-    if (
-      tp.lastCompletedSegEndMs !== null &&
-      fromMs < tp.lastCompletedSegEndMs &&
-      tp.lastCompletedSegEndMs - fromMs <= 80
-    ) {
-      fromMs = tp.lastCompletedSegEndMs;
+    if (fromMs > 0) {
+      let snapped = false;
+      if (tp.completedSegEndsMs.has(fromMs)) {
+        snapped = true;
+      } else {
+        let bestEndMs: number | null = null;
+        for (const segEndMs of tp.completedSegEndsMs) {
+          if (
+            segEndMs > fromMs &&
+            segEndMs - fromMs <= RESUME_BOUNDARY_SNAP_MS &&
+            (bestEndMs === null || segEndMs < bestEndMs)
+          ) {
+            bestEndMs = segEndMs;
+          }
+        }
+        if (bestEndMs !== null) {
+          fromMs = bestEndMs;
+          snapped = true;
+        }
+      }
+      // If span.end fell slightly short of the last buffered segment's exact end
+      // (frame/PTS rounding) and no exact boundary matched, nudge slightly past
+      // span.end so `at.m4s?from_ms=` advances to the next segment instead of
+      // re-downloading the last already-buffered segment.
+      if (!snapped) {
+        const gridMs = this.manifest.grid_duration_ms;
+        const onGridBoundary = gridMs > 0 && fromMs % gridMs === 0;
+        if (!onGridBoundary) {
+          const nudged = fromMs + RESUME_BOUNDARY_NUDGE_MS;
+          fromMs =
+            this.manifest.duration_ms > 0
+              ? Math.min(nudged, Math.max(fromMs, this.manifest.duration_ms - 1))
+              : nudged;
+        }
+      }
     }
 
     if (tp.pcmEngine) {
@@ -1307,6 +1375,7 @@ export class NativeMediaFramePlayer {
     if (trackChanged) {
       tp.knownSegCount = null;
       tp.lastCompletedSegEndMs = null;
+      tp.completedSegEndsMs.clear();
     }
     tp.track = nextTrack;
 
@@ -1381,21 +1450,37 @@ export class NativeMediaFramePlayer {
           ? pcmEngine.waitForBudget(() => !isActive(), sig)
           : tp.queue!.waitForBudget(() => !isActive(), sig),
       hasLookaheadBudget: tp.track.wasm_raw
-        ? () => {
+        ? (curSegDurSec?: number) => {
+            if (this.parallelDownloads <= 1) return false;
             const gridSec = (this.manifest.grid_duration_ms || 4000) / 1000;
+            const stepSec =
+              typeof curSegDurSec === 'number' && Number.isFinite(curSegDurSec) && curSegDurSec > 0
+                ? curSegDurSec
+                : gridSec;
             if (pcmEngine) {
-              return pcmEngine.getBufferedAheadSec() + gridSec < PCM_BUFFER_AHEAD_SEC;
+              return pcmEngine.getBufferedAheadSec() + stepSec < PCM_BUFFER_AHEAD_SEC;
             }
             if (!this.mmsStreamingAllowed || !tp.queue) return false;
-            return tp.queue.getBufferedAheadSec() + gridSec < this.budget.bufferAheadSec;
+            return tp.queue.getBufferedAheadSec() + stepSec < this.budget.bufferAheadSec;
           }
         : undefined,
       waitForQueueHeadroom: pcmEngine
         ? undefined
         : (sig: AbortSignal) => tp.queue!.waitForQueueHeadroom(() => !isActive(), sig),
-      enqueueAppend: (data: Uint8Array, isInit?: boolean) => {
+      enqueueAppend: (
+        data: Uint8Array,
+        isInit?: boolean,
+        range?: { readonly startSec?: number; readonly endSec?: number },
+      ) => {
         if (!isActive() || !tp.queue) return;
-        tp.queue.enqueueAppend(data, isInit);
+        const shiftedRange =
+          range !== undefined
+            ? {
+                ...(range.startSec !== undefined ? { startSec: range.startSec + this.leadSec } : {}),
+                ...(range.endSec !== undefined ? { endSec: range.endSec + this.leadSec } : {}),
+              }
+            : undefined;
+        tp.queue.enqueueAppend(data, isInit, shiftedRange);
         if (isInit) {
           this.dispatch({
             type: 'TRACK_INIT_APPENDED',
@@ -1437,6 +1522,13 @@ export class NativeMediaFramePlayer {
         let nextCursorSec: number | undefined;
         if (info.segEndMs !== null) {
           tp.lastCompletedSegEndMs = info.segEndMs;
+          if (!tp.completedSegEndsMs.has(info.segEndMs)) {
+            if (tp.completedSegEndsMs.size >= MAX_RECORDED_SEG_ENDS) {
+              const oldest = tp.completedSegEndsMs.values().next().value;
+              if (oldest !== undefined) tp.completedSegEndsMs.delete(oldest);
+            }
+            tp.completedSegEndsMs.add(info.segEndMs);
+          }
           nextCursorSec = info.segEndMs / 1000 + this.leadSec;
         } else if (this.manifest.grid_duration_ms > 0) {
           nextCursorSec =

@@ -1190,3 +1190,72 @@ func TestPlanAllSourcesProbeOnlySkipsOnDemandProbe(t *testing.T) {
 		t.Fatalf("ProbeOnly=false invoked OnDemandProber %d times, want 1", probeCalls)
 	}
 }
+
+func TestFacadeProbePendingForPlaybackScopesToTargetVersionAndAsset(t *testing.T) {
+	ctx := context.Background()
+	audio := []catalog.MediaStream{{StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true}}
+	a4k := mkTestAsset(701, 11, "mp4", "hevc", 3840, 2160, 10, 120_000, audio, nil)
+	a4k.ProbeSource = "pending"
+	a1080 := mkTestAsset(702, 12, "mp4", "h264", 1920, 1080, 8, 120_000, audio, nil)
+	a1080.ProbeSource = "pending"
+
+	makeDetail := func() *catalog.ItemDetail {
+		return &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: 150, LibraryID: 1, Kind: catalog.KindMovie, Title: "Scoped Probe"},
+			Versions: []catalog.MediaVersion{
+				{ID: 11, ItemID: 150, Label: "4K", IsDefault: true, Assets: []catalog.MediaAsset{a4k}},
+				{ID: 12, ItemID: 150, Label: "1080p", IsDefault: false, Assets: []catalog.MediaAsset{a1080}},
+			},
+		}
+	}
+
+	t.Run("pinned_asset_only_passes_target_asset_to_prober", func(t *testing.T) {
+		var seenAssetIDs []int64
+		fac := newTestFacade(t, map[int64]*catalog.ItemDetail{150: makeDetail()}, nil, &stubTicketMinter{})
+		fac.SetOnDemandProber(func(_ context.Context, d *catalog.ItemDetail) bool {
+			for _, v := range d.Versions {
+				for _, a := range v.Assets {
+					seenAssetIDs = append(seenAssetIDs, a.ID)
+				}
+			}
+			return true
+		})
+		if _, err := fac.PlanSingle(ctx, SingleSessionRequest{
+			Protocol:  "native",
+			Principal: identity.Principal{SessionID: 1, User: identity.User{ID: 7, AllowTranscode: true}},
+			Access:    catalog.UserAccess{UserID: 7, AllLibraries: true},
+			ItemID:    150,
+			AssetID:   702,
+			Client:    ClientCapability{Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+		}); err != nil {
+			t.Fatalf("PlanSingle(AssetID=702): %v", err)
+		}
+		if len(seenAssetIDs) != 1 || seenAssetIDs[0] != 702 {
+			t.Fatalf("OnDemandProber saw assets %v, want [702]", seenAssetIDs)
+		}
+	})
+
+	t.Run("pinned_version_only_passes_target_version_to_prober", func(t *testing.T) {
+		var seenVersionIDs []int64
+		fac := newTestFacade(t, map[int64]*catalog.ItemDetail{150: makeDetail()}, nil, &stubTicketMinter{})
+		fac.SetOnDemandProber(func(_ context.Context, d *catalog.ItemDetail) bool {
+			for _, v := range d.Versions {
+				seenVersionIDs = append(seenVersionIDs, v.ID)
+			}
+			return true
+		})
+		if _, err := fac.PlanSingle(ctx, SingleSessionRequest{
+			Protocol:  "native",
+			Principal: identity.Principal{SessionID: 1, User: identity.User{ID: 7, AllowTranscode: true}},
+			Access:    catalog.UserAccess{UserID: 7, AllLibraries: true},
+			ItemID:    150,
+			VersionID: 12,
+			Client:    ClientCapability{Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+		}); err != nil {
+			t.Fatalf("PlanSingle(VersionID=12): %v", err)
+		}
+		if len(seenVersionIDs) != 1 || seenVersionIDs[0] != 12 {
+			t.Fatalf("OnDemandProber saw versions %v, want [12]", seenVersionIDs)
+		}
+	})
+}

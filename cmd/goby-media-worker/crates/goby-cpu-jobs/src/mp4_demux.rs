@@ -189,6 +189,52 @@ pub struct Mp4Track {
 }
 
 impl Mp4Track {
+    fn placeholder_other(stream_index: i32, file_size: u64) -> Self {
+        Self {
+            stream_index,
+            track_id: (stream_index + 1).max(1) as u32,
+            kind: Mp4TrackKind::Other,
+            codec_name: String::new(),
+            raw_codec_id: String::new(),
+            cmaf_codec: None,
+            raw_audio_codec_id: GBRA_CODEC_UNKNOWN,
+            is_text_subtitle: false,
+            mdhd_timescale: 0,
+            duration_ticks: 0,
+            language: String::new(),
+            title: String::new(),
+            is_default: false,
+            is_forced: false,
+            width: 0,
+            height: 0,
+            bit_depth: 8,
+            pixel_aspect: None,
+            color_info: None,
+            mastering_display: None,
+            content_light_level: None,
+            sample_entry_type: None,
+            dv_profile: 0,
+            dv_bl_compat_id: 0,
+            dv_el_present: false,
+            dv_config_box_type: None,
+            dv_config: None,
+            sample_rate: 0,
+            channels: 0,
+            sample_size: 16,
+            avg_bitrate: 0,
+            max_bitrate: 0,
+            codec_config: Vec::new(),
+            raw_audio_config: Vec::new(),
+            edit_offset: 0,
+            file_size,
+            sample_count: 0,
+            first_stts_delta: 0,
+            is_vfr: false,
+            raw_stbl: Mutex::new(Vec::new()),
+            sample_table: OnceLock::new(),
+        }
+    }
+
     pub fn canonical_timescale(&self) -> u32 {
         canonical_timescale_from_rational(
             self.kind == Mp4TrackKind::Video,
@@ -434,6 +480,7 @@ pub struct ParsedMp4 {
     pub tracks: Vec<Mp4Track>,
     pub chapters: Vec<ProbeChapterFact>,
     pub has_qt_chap_track: bool,
+    pub has_skipped_auxiliary_track: bool,
 }
 
 impl ParsedMp4 {
@@ -1370,8 +1417,24 @@ fn parse_moov(moov_body: &[u8], file_size: u64) -> Result<ParsedMp4, Mp4Error> {
 
     let mut tracks = Vec::with_capacity(trak_bodies.len());
     let mut has_qt_chap_track = false;
+    let mut has_skipped_auxiliary_track = false;
     for (ordinal, body) in trak_bodies.into_iter().enumerate() {
-        let (track, has_chap_ref) = parse_trak(body, ordinal as i32, movie_timescale, file_size)?;
+        let (track, has_chap_ref) = match parse_trak(body, ordinal as i32, movie_timescale, file_size)
+        {
+            Ok(v) => v,
+            Err(Mp4Error::Unsupported(reason))
+                if !reason.contains("encrypt")
+                    && !reason.contains("multi-segment")
+                    && !reason.contains("empty edit") =>
+            {
+                // Keep unsupported auxiliary tracks (e.g. cover-art JPEG/PNG video or
+                // unused secondary ALAC/LPCM audio) as `Other` placeholders preserving
+                // exact `stream_index` parity instead of poisoning the entire MP4.
+                has_skipped_auxiliary_track = true;
+                (Mp4Track::placeholder_other(ordinal as i32, file_size), false)
+            }
+            Err(e) => return Err(e),
+        };
         has_qt_chap_track |= has_chap_ref;
         if duration_ms == 0 && track.mdhd_timescale > 0 && track.duration_ticks > 0 {
             let t_ms = rescale_ticks(
@@ -1386,8 +1449,11 @@ fn parse_moov(moov_body: &[u8], file_size: u64) -> Result<ParsedMp4, Mp4Error> {
         tracks.push(track);
     }
 
-    if tracks.is_empty() {
-        return Err(Mp4Error::Invalid("moov has no tracks"));
+    let has_playable_av = tracks
+        .iter()
+        .any(|t| matches!(t.kind, Mp4TrackKind::Video | Mp4TrackKind::Audio));
+    if tracks.is_empty() || !has_playable_av {
+        return Err(Mp4Error::Unsupported("moov has no supported A/V tracks"));
     }
 
     let chapters = chpl_body
@@ -1401,6 +1467,7 @@ fn parse_moov(moov_body: &[u8], file_size: u64) -> Result<ParsedMp4, Mp4Error> {
         tracks,
         chapters,
         has_qt_chap_track,
+        has_skipped_auxiliary_track,
     })
 }
 
@@ -1726,7 +1793,13 @@ fn parse_trak(
         return Ok((track, has_chap_ref));
     }
 
-    let edit_offset = resolve_elst_offset(&elst_entries, movie_timescale, mdhd_timescale)?;
+    // Sparse subtitle/chapter tracks frequently carry multi-segment or empty-lead edit
+    // lists; don't let a subtitle track's `elst` reject the entire MP4 container.
+    let edit_offset = if kind == Mp4TrackKind::Subtitle {
+        resolve_elst_offset(&elst_entries, movie_timescale, mdhd_timescale).unwrap_or(0)
+    } else {
+        resolve_elst_offset(&elst_entries, movie_timescale, mdhd_timescale)?
+    };
     track.edit_offset = edit_offset;
 
     let Some(minf) = minf_body else {

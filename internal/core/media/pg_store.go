@@ -17,6 +17,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cache"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -923,6 +924,31 @@ func (s *PGMediaStore) StoreAnalysisMarkers(ctx context.Context, assetID int64, 
 		return fmt.Errorf("jobs: upsert auto_detect markers: %w", err)
 	}
 	return tx.Commit(ctx)
+}
+
+// HasFontAttachments reports whether assetID already has at least one
+// persisted font attachment in media_assets.attachments.
+func (s *PGMediaStore) HasFontAttachments(ctx context.Context, assetID int64) (bool, error) {
+	if s == nil || s.pool == nil || assetID <= 0 {
+		return false, nil
+	}
+	var raw []byte
+	if err := s.pool.QueryRow(ctx, `SELECT attachments FROM media_assets WHERE id = $1`, assetID).Scan(&raw); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	atts, err := pg.DecodeAssetAttachments(raw)
+	if err != nil {
+		return false, err
+	}
+	for _, att := range atts {
+		if att.BlobKey != "" && subtitle.IsFontAttachment(att.Filename, att.MimeType) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // UpsertMediaAttachments upserts deduplicated media attachments (fonts, BIF)

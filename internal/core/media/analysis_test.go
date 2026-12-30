@@ -908,3 +908,79 @@ func TestEnsureAssetProbedEx_PersistsInlineMKVFontsInSingleProbe(t *testing.T) {
 	}
 }
 
+type recordingRelPathProber struct {
+	mu    sync.Mutex
+	paths []string
+}
+
+func (p *recordingRelPathProber) Probe(_ context.Context, _ storage.Backend, relPath string) (probe.AssetFacts, error) {
+	p.mu.Lock()
+	p.paths = append(p.paths, relPath)
+	p.mu.Unlock()
+	return probe.AssetFacts{
+		Container:   "mp4",
+		DurationMS:  120_000,
+		ProbeSource: probe.SourceRust,
+	}, nil
+}
+
+func TestOnDemandProbeItemForTargetScopesProbing(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	makeDetail := func() *catalog.ItemDetail {
+		return &catalog.ItemDetail{
+			ItemSummary: catalog.ItemSummary{ID: 500, LibraryID: 1, Kind: catalog.KindMovie, Title: "Multi-Version"},
+			Versions: []catalog.MediaVersion{
+				{
+					ID: 10, ItemID: 500, Label: "4K", IsDefault: true,
+					Assets: []catalog.MediaAsset{
+						{ID: 101, VersionID: 10, RelPath: "v4k-part1.mp4", MediaRevision: 1, Status: "active", ProbeSource: probe.SourcePending},
+						{ID: 102, VersionID: 10, RelPath: "v4k-part2.mp4", MediaRevision: 1, Status: "active", ProbeSource: probe.SourcePending},
+					},
+				},
+				{
+					ID: 20, ItemID: 500, Label: "1080p",
+					Assets: []catalog.MediaAsset{
+						{ID: 201, VersionID: 20, RelPath: "v1080p.mp4", MediaRevision: 1, Status: "active", ProbeSource: probe.SourcePending},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("target_single_asset_id", func(t *testing.T) {
+		prober := &recordingRelPathProber{}
+		an := NewAnalyzer(AnalyzerConfig{
+			Prober:    prober,
+			ProbeRepo: &stubProbeRepo{itemIDs: []int64{500}},
+			TargetResolver: func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {
+				return ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: mem}, nil
+			},
+		})
+		if !an.OnDemandProbeItemForTarget(ctx, makeDetail(), 10, 102) {
+			t.Fatal("expected OnDemandProbeItemForTarget to probe asset 102")
+		}
+		if len(prober.paths) != 1 || prober.paths[0] != "v4k-part2.mp4" {
+			t.Fatalf("probed paths = %v, want [v4k-part2.mp4]", prober.paths)
+		}
+	})
+
+	t.Run("target_single_version_id", func(t *testing.T) {
+		prober := &recordingRelPathProber{}
+		an := NewAnalyzer(AnalyzerConfig{
+			Prober:    prober,
+			ProbeRepo: &stubProbeRepo{itemIDs: []int64{500}},
+			TargetResolver: func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {
+				return ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: mem}, nil
+			},
+		})
+		if !an.OnDemandProbeItemForTarget(ctx, makeDetail(), 20, 0) {
+			t.Fatal("expected OnDemandProbeItemForTarget to probe version 20")
+		}
+		if len(prober.paths) != 1 || prober.paths[0] != "v1080p.mp4" {
+			t.Fatalf("probed paths = %v, want [v1080p.mp4]", prober.paths)
+		}
+	})
+}

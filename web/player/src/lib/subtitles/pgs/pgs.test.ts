@@ -763,10 +763,10 @@ test('PgsCanvasRenderer streams chunked windows on demand and prefetches next wi
     });
 
     await renderer.load();
-    // Should fetch manifest + window 0 + prefetch window 1, NOT window 3 or full.sup!
+    // Initial startup must fetch ONLY manifest + window 0 (deferring window 1 past 50% of window 0 to avoid TTFF contention).
     assert.ok(requestedUrls.includes('/media/v1/assets/1/sub/2/pgs/manifest.json'));
     assert.ok(requestedUrls.some((u) => u.includes('/pgs/0.sup')));
-    assert.ok(requestedUrls.some((u) => u.includes('/pgs/1.sup')));
+    assert.ok(!requestedUrls.some((u) => u.includes('/pgs/1.sup')));
     assert.ok(!requestedUrls.some((u) => u.includes('/pgs/3.sup')));
     assert.ok(!requestedUrls.some((u) => u.includes('full.sup')));
 
@@ -780,6 +780,14 @@ test('PgsCanvasRenderer streams chunked windows on demand and prefetches next wi
     }
     assert.equal(videoRectReads, videoReadsAfterLoad);
     assert.equal(canvasRectReads, canvasReadsAfterLoad);
+
+    // Advancing past 50% of window 0 (t=32s) prefetches window 1 seamlessly.
+    (video as unknown as { currentTime: number }).currentTime = 32;
+    for (const fn of listeners.get('timeupdate') ?? []) {
+      fn();
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(requestedUrls.some((u) => u.includes('/pgs/1.sup')));
 
     // Explicit resize event refreshes layout once.
     for (const fn of listeners.get('resize') ?? []) {
@@ -1438,12 +1446,17 @@ test('PgsTrackSource tombstones 404 windows, applies exponential backoff on 500 
     await new Promise((r) => setTimeout(r, 15));
 
     assert.equal(win0Fetches, 1);
+    assert.equal(win1Fetches, 0, 'startup must defer window 1 until playback reaches 50% of window 0');
+
+    // Progress past 50% of window 0 (t=31s) to trigger window 1 prefetch (which returns 500).
+    source.resolveCue(31, 1920, 1080);
+    await new Promise((r) => setTimeout(r, 15));
     assert.equal(win1Fetches, 1);
 
     // Simulating 60Hz video frames during the backoff window must trigger ZERO retries!
     for (let f = 0; f < 30; f += 1) {
       nowMs += 16;
-      source.resolveCue(2 + f * 0.016, 1920, 1080);
+      source.resolveCue(31 + f * 0.016, 1920, 1080);
     }
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(win0Fetches, 1, '404 window must be permanently tombstoned');
@@ -1451,21 +1464,21 @@ test('PgsTrackSource tombstones 404 windows, applies exponential backoff on 500 
 
     // Advance past 1s first backoff -> win1 retries once (still 500 -> backoff now 2000ms), win0 stays tombstoned!
     nowMs += 1000;
-    source.resolveCue(2.5, 1920, 1080);
+    source.resolveCue(32, 1920, 1080);
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(win0Fetches, 1, '404 window must never retry even after backoff');
     assert.equal(win1Fetches, 2, '500 window should retry once after 1000ms backoff');
 
     // Advancing 1500ms (< 2000ms second backoff) must NOT retry win1.
     nowMs += 1500;
-    source.resolveCue(2.6, 1920, 1080);
+    source.resolveCue(32.5, 1920, 1080);
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(win1Fetches, 2, '500 window must respect doubled 2000ms backoff');
 
     // Advancing another 600ms (>= 2000ms) with server now returning 200 loads win1 cleanly!
     win1Status = 200;
     nowMs += 600;
-    source.resolveCue(2.7, 1920, 1080);
+    source.resolveCue(33, 1920, 1080);
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(win1Fetches, 3);
 
@@ -1635,7 +1648,7 @@ test('PgsTrackSource guards ensureWindowsForTime with lastCheckedWinIdx for zero
     const nowCallsAfterLoad = nowCalls;
     const fetchesAfterLoad = fetchCount;
 
-    // 120 steady-state frames inside window 0 must bypass ensureWindowsForTime completely.
+    // 120 steady-state frames inside the first half of window 0 must bypass ensureWindowsForTime completely.
     for (let i = 0; i < 120; i += 1) {
       const res = source.resolveCue(2 + i * 0.016, 1920, 1080);
       assert.equal(res.key, 'w0:0');
@@ -1643,11 +1656,19 @@ test('PgsTrackSource guards ensureWindowsForTime with lastCheckedWinIdx for zero
     assert.equal(nowCalls, nowCallsAfterLoad, 'steady-state frames must not re-run ensureWindowsForTime');
     assert.equal(fetchCount, fetchesAfterLoad);
 
-    // Crossing into window 1 triggers window check and prefetches window 2.
+    // Reaching 50% of window 0 prefetches window 1 once, then subsequent frames stay zero-alloc.
+    source.resolveCue(31, 1920, 1080);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(fetchCount, fetchesAfterLoad + 1, 'passing 50% of window 0 prefetches window 1');
+    const nowAfterMidpoint = nowCalls;
+    source.resolveCue(35, 1920, 1080);
+    assert.equal(nowCalls, nowAfterMidpoint);
+
+    // Crossing into already-prefetched window 1 invokes ensureWindowsForTime immediately without refetching.
     source.resolveCue(62, 1920, 1080);
     await new Promise((r) => setTimeout(r, 15));
-    assert.ok(nowCalls > nowCallsAfterLoad, 'window transition must invoke ensureWindowsForTime');
-    assert.equal(fetchCount, fetchesAfterLoad + 1, 'crossing into window 1 prefetches window 2');
+    assert.ok(nowCalls > nowAfterMidpoint, 'window transition must invoke ensureWindowsForTime');
+    assert.equal(fetchCount, fetchesAfterLoad + 1, 'window 2 prefetch waits until 50% of window 1');
 
     // Explicit resetWindowCheck forces a check on the next frame even in the same window.
     const nowBeforeReset = nowCalls;
@@ -1738,5 +1759,149 @@ test('PGS parser and RLE decoder enforce MAX_PGS_DIM / MAX_PGS_PIXELS OOM guard 
   assert.equal(track.cues[0]!.objects[0]!.objectId, 3);
   const rgba = decodePgsObjectRgba(track.cues[0]!.objects[0]!);
   assert.equal(rgba.byteLength, 2 * 2 * 4);
+});
+
+test('PgsCanvasRenderer uses planned initialTimeSec on resume before video.currentTime is applied and debounces rapid cross-window seeks', async () => {
+  const pts = 605 * PGS_CLOCK_HZ;
+  const supBytes = concatBytes(
+    buildSegment(
+      PGS_SEG_PCS,
+      pts,
+      buildPcsPayload({
+        videoWidth: 1920,
+        videoHeight: 1080,
+        compositionState: 0x80,
+        paletteId: 0,
+        objects: [{ objectId: 1, windowId: 0, x: 100, y: 900 }],
+      }),
+    ),
+    buildSegment(PGS_SEG_PDS, pts, buildPdsPayload(0, 0, [[1, 235, 128, 128, 255]])),
+    buildSegment(
+      PGS_SEG_ODS,
+      pts,
+      buildOdsFirstPayload({
+        objectId: 1,
+        seqFlag: 0xc0,
+        totalRleLen: 3,
+        width: 1,
+        height: 1,
+        rleChunk: new Uint8Array([1, 0, 0]),
+      }),
+    ),
+    buildSegment(PGS_SEG_END, pts, new Uint8Array(0)),
+  );
+
+  const fetchedWindows: number[] = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('manifest.json')) {
+      return new Response(
+        JSON.stringify({
+          version: 1,
+          window_ms: 60_000,
+          duration_ms: 900_000,
+          total_bytes: supBytes.byteLength * 15,
+          windows: Array.from({ length: 15 }, (_, index) => ({
+            index,
+            start_ms: index * 60_000,
+            end_ms: (index + 1) * 60_000,
+            byte_offset: 0,
+            byte_length: supBytes.byteLength,
+            cue_count: 1,
+          })),
+          window_url_template: '/media/v1/pgs/{window}.sup?ticket=t',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    const m = /\/pgs\/(\d+)\.sup/.exec(url);
+    if (m) fetchedWindows.push(Number(m[1]));
+    return new Response(supBytes.slice(), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    // 1) PgsCanvasRenderer resuming at 605s (Window 10) while video.currentTime is still 0:
+    //    MUST fetch ONLY Window 10 — NEVER cold Windows 0 or 1!
+    const video = {
+      currentTime: 0,
+      readyState: 0,
+      seeking: false,
+      paused: true,
+      ended: false,
+      clientWidth: 1920,
+      clientHeight: 1080,
+      videoWidth: 1920,
+      videoHeight: 1080,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as HTMLVideoElement;
+    const canvas = {
+      width: 0,
+      height: 0,
+      style: { pointerEvents: '' },
+      getContext: () => ({
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'high',
+        clearRect: () => {},
+        drawImage: () => {},
+        save: () => {},
+        restore: () => {},
+        beginPath: () => {},
+        rect: () => {},
+        clip: () => {},
+      }),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+    } as unknown as HTMLCanvasElement;
+
+    const renderer = new PgsCanvasRenderer({
+      video,
+      canvas,
+      url: '/media/v1/pgs/full.sup',
+      manifestUrl: '/media/v1/pgs/manifest.json',
+      initialTimeSec: 605,
+    });
+    await renderer.load();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(fetchedWindows, [10], 'resume must load only Window 10, never Windows 0/1');
+    renderer.dispose();
+
+    // 2) Rapid seeks across unloaded window boundaries (win 0 -> win 3 -> win 5 -> win 7)
+    //    coalesce via trailing debounce and fetch ONLY Window 7!
+    fetchedWindows.length = 0;
+    const client = new BitmapDecodeWorkerClient();
+    const source = new PgsTrackSource({
+      url: '/media/v1/pgs/full.sup',
+      manifestUrl: '/media/v1/pgs/manifest.json',
+      seekDebounceMs: 40,
+      workerClient: client,
+    });
+    try {
+      await source.load({
+        signal: new AbortController().signal,
+        getInitialTimeSec: () => 2,
+        requestRepaint: () => {},
+        evictTexture: () => {},
+      });
+      assert.deepEqual(fetchedWindows, [0]);
+
+      source.resolveCue(185, 1920, 1080); // win 3
+      await new Promise((r) => setTimeout(r, 10));
+      source.resolveCue(305, 1920, 1080); // win 5
+      await new Promise((r) => setTimeout(r, 10));
+      source.resolveCue(425, 1920, 1080); // win 7
+      // Before 40ms trailing debounce fires, zero intermediate windows should be fetched.
+      assert.deepEqual(fetchedWindows, [0]);
+
+      await new Promise((r) => setTimeout(r, 65));
+      assert.deepEqual(fetchedWindows, [0, 7], 'rapid cross-window seeks must fetch only the final window 7');
+    } finally {
+      source.dispose();
+      client.dispose();
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 

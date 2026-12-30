@@ -522,3 +522,57 @@ test('SourceBufferQueue cleans aborted waiters from queueHeadroomWake/backpressu
   queue.destroy();
 });
 
+test('SourceBufferQueue tracks in-flight and queued pendingEndSec contiguously while ignoring disjoint islands', () => {
+  class ManualSb extends MockSourceBuffer {
+    override appendBuffer(data: BufferSource): void {
+      const ab =
+        data instanceof ArrayBuffer
+          ? data
+          : (data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer);
+      this.appended.push(ab);
+      this.updating = true;
+    }
+    finish(): void {
+      this.updating = false;
+      this.dispatchEvent(new Event('updateend'));
+    }
+  }
+
+  const sb = new ManualSb();
+  sb.ranges = [[0, 4]];
+  const { host } = makeHost();
+  const queue = new SourceBufferQueue({
+    kind: 'video',
+    mimeType: 'video/mp4; codecs="avc1.640028"',
+    sourceBuffer: sb as unknown as SourceBuffer,
+    host,
+  });
+
+  assert.equal(queue.hasPending(), false);
+  assert.equal(queue.getPendingEndSec(), null);
+  assert.equal(queue.getContiguousPendingEndSec(4), 4);
+
+  // Enqueue seg 1 [4, 8] (in-flight on sb) and seg 2 [8, 12] (queued in ops).
+  queue.enqueueAppend(new Uint8Array(16), false, { startSec: 4, endSec: 8 });
+  queue.enqueueAppend(new Uint8Array(16), false, { startSec: 8, endSec: 12 });
+  assert.equal(queue.hasPending(), true);
+  assert.equal(queue.getPendingEndSec(), 12);
+  assert.equal(queue.getContiguousPendingEndSec(4), 12);
+
+  // A disjoint append [108, 112] must NOT extend a span ending at 4.
+  queue.enqueueAppend(new Uint8Array(16), false, { startSec: 108, endSec: 112 });
+  assert.equal(queue.getPendingEndSec(), 112);
+  assert.equal(queue.getContiguousPendingEndSec(4), 12);
+
+  // Drain all three ops cleanly -> pending state clears back to empty.
+  sb.finish();
+  assert.equal(queue.hasPending(), true);
+  sb.finish();
+  assert.equal(queue.hasPending(), true);
+  sb.finish();
+  assert.equal(queue.hasPending(), false);
+  assert.equal(queue.getPendingEndSec(), null);
+
+  queue.destroy();
+});
+

@@ -68,6 +68,7 @@ export class PgsSubtitleAdapter extends BitmapSubtitleAdapterBase {
             video: ctx.video,
             canvas: ctx.bitmapCanvas,
             url: this.source.url,
+            initialTimeSec: ctx.initialTimeSec,
             timeOffsetMs: ctx.offsetMs,
             videoFit: ctx.videoFit,
           }
@@ -77,6 +78,7 @@ export class PgsSubtitleAdapter extends BitmapSubtitleAdapterBase {
             url: this.source.url,
             manifestUrl: this.source.manifestUrl,
             resolveWindowUrl: this.resolveWindowUrl,
+            initialTimeSec: ctx.initialTimeSec,
             timeOffsetMs: ctx.offsetMs,
             videoFit: ctx.videoFit,
           };

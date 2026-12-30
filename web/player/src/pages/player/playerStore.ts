@@ -5,6 +5,11 @@ import { DownloadMeter, effectiveDownloads } from '../../lib/downloadMeter.ts';
 import { msToSeconds, secondsToMs } from '../../lib/format.ts';
 import { computeBufferAheadSec } from '../../lib/playerStats.ts';
 import {
+  MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS,
+  MSE_RAPID_SEEK_BURST_WINDOW_MS,
+} from '../../lib/mediaframe/mseFsmTypes.ts';
+import { isTimeBuffered } from '../../lib/mediaframe/seekCoordinator.ts';
+import {
   computeRetryResumeTargetMs,
   formatVideoMediaError,
   type VideoMediaErrorLike,
@@ -12,6 +17,7 @@ import {
 import { ScrubCommitTracker } from '../../lib/playbackTuning.ts';
 import { DEFAULT_USER_PREFS, type UserPlaybackPrefs } from '../../lib/preferences.ts';
 import type { QualityCap, QualityOption } from '../../lib/quality.ts';
+import { resolveNextEpisode, resolvePreviousEpisode } from '../../lib/upNext.ts';
 import { ItemMetadataLoader } from './itemMetadataLoader.ts';
 import {
   preloadMsePlayer,
@@ -30,9 +36,12 @@ import {
   createInitialState,
   createMediaResetPatch,
   createNegotiatingPatch,
+  findInitialAutoSkipIntroMarker,
   formatAssetKey,
+  formatAutoSkipMarkerKey,
   initialPartPositionMs,
   type AudioTrackSwitchResult,
+  type InitialAutoSkipInfo,
   type MutableStatePatch,
   type NativeFallbackOutcome,
   type NativePlayerHandle,
@@ -43,6 +52,7 @@ import {
   type PlayerControllerOptions,
   type PlayerMediaTarget,
   type PlayerState,
+  type PreservedSeriesEpisodes,
   type QualitySwitchResult,
   type SubtitleTrackSwitchResult,
   type TimerHandle,
@@ -56,6 +66,7 @@ import { resolveStoredQualityCap } from './types.ts';
 export { initialPartPositionMs };
 export type {
   AudioTrackSwitchResult,
+  InitialAutoSkipInfo,
   NativeFallbackOutcome,
   NativePlayerHandle,
   PlaybackAdapter,
@@ -103,6 +114,11 @@ export class PlayerController {
   private latestDurMs = 0;
   private nightMode = false;
   private audioEnhancer: VideoAudioEnhancerLike | null = null;
+  private readonly autoSkippedMarkers = new Set<string>();
+  private pendingInitialResumeSeekMs: number | null = null;
+  private directSeekTimer: TimerHandle | null = null;
+  private pendingDirectSeekMs: number | null = null;
+  private lastDirectSeekCommitAtMs = Number.NEGATIVE_INFINITY;
 
   constructor(options: PlayerControllerOptions = {}) {
     this.deps = createDefaultDeps(options.deps);
@@ -269,20 +285,71 @@ export class PlayerController {
     return key !== '' && this.state.forceTranscodeAssetKey === key;
   }
 
-  seekPresentation(video: Pick<HTMLVideoElement, 'currentTime'>, targetMs: number): void {
+  seekByPresentation(
+    video: Pick<HTMLVideoElement, 'currentTime'> & { readonly buffered?: TimeRanges },
+    deltaMs: number,
+  ): void {
+    const baseMs =
+      this.pendingDirectSeekMs !== null
+        ? this.pendingDirectSeekMs
+        : this.toPresentationMs(video.currentTime);
+    this.seekPresentation(video, baseMs + deltaMs);
+  }
+
+  seekPresentation(
+    video: Pick<HTMLVideoElement, 'currentTime'> & { readonly buffered?: TimeRanges },
+    targetMs: number,
+  ): void {
     if (!Number.isFinite(targetMs)) return;
     const position = Math.min(
       this.latestDurMs || Number.MAX_SAFE_INTEGER,
       Math.max(0, Math.round(targetMs)),
     );
+    this.pendingInitialResumeSeekMs = null;
     if (
       !this.isCurrentPart(position) ||
       (this.state.phase === 'negotiating' && this.negotiator.getActiveSession()?.part_version_id)
     ) {
+      this.clearDirectSeekTimer();
       this.switchPart(position);
       return;
     }
-    video.currentTime = this.toElementSec(position);
+
+    const elementSec = this.toElementSec(position);
+    const adapter = this.getActiveAdapter();
+    const shouldDebounceNative =
+      adapter !== null &&
+      (adapter.kind === 'direct' || adapter.kind === 'safari_hls') &&
+      !(video.buffered && isTimeBuffered(video.buffered, elementSec));
+
+    if (shouldDebounceNative) {
+      const nowMs = this.deps.now();
+      const isRapidBurst =
+        this.directSeekTimer !== null ||
+        nowMs - this.lastDirectSeekCommitAtMs < MSE_RAPID_SEEK_BURST_WINDOW_MS;
+      if (isRapidBurst) {
+        this.pendingDirectSeekMs = position;
+        this.recordPositionMs(position);
+        if (this.directSeekTimer !== null) {
+          this.deps.clearTimeout(this.directSeekTimer);
+        }
+        const capturedEpoch = this.state.sessionEpoch;
+        this.directSeekTimer = this.deps.setTimeout(() => {
+          this.directSeekTimer = null;
+          const commitMs = this.pendingDirectSeekMs;
+          this.pendingDirectSeekMs = null;
+          if (commitMs === null || this.state.sessionEpoch !== capturedEpoch) return;
+          this.lastDirectSeekCommitAtMs = this.deps.now();
+          video.currentTime = this.toElementSec(commitMs);
+          this.recordPositionMs(commitMs);
+        }, MSE_DEFAULT_RAPID_SEEK_DEBOUNCE_MS);
+        return;
+      }
+      this.lastDirectSeekCommitAtMs = nowMs;
+    }
+
+    this.clearDirectSeekTimer();
+    video.currentTime = elementSec;
     this.recordPositionMs(position);
   }
 
@@ -294,6 +361,10 @@ export class PlayerController {
   loadMedia(target: PlayerMediaTarget): void {
     if (this.negotiator.getActiveSession()) this.sendStopOnce();
     this.disposeAdapter();
+    this.clearDirectSeekTimer();
+    this.pendingInitialResumeSeekMs = null;
+    this.lastDirectSeekCommitAtMs = Number.NEGATIVE_INFINITY;
+    this.autoSkippedMarkers.clear();
     this.metadata.abortMedia();
     this.progress.resetForMediaLoad();
     this.negotiator.resetForMediaLoad(target.restart);
@@ -305,20 +376,41 @@ export class PlayerController {
     this.latestPosMs = 0;
     this.latestDurMs = 0;
 
+    // Preserve seriesEpisodes across same-series episode switches so series track
+    // memory is resolved before startNegotiation (preventing post-attach renegotiation).
+    const existingEpisodes = this.state.seriesEpisodes;
+    const matchedEpisode = existingEpisodes.find((ep) => ep.id === target.itemId);
+    const preservedSeriesId = target.seriesId ?? matchedEpisode?.series_id;
+    const preservedEpisodes: PreservedSeriesEpisodes | undefined =
+      matchedEpisode !== undefined &&
+      preservedSeriesId !== undefined &&
+      existingEpisodes.length > 0
+        ? {
+            seriesEpisodes: existingEpisodes,
+            previousEpisode: resolvePreviousEpisode(matchedEpisode, existingEpisodes),
+            nextEpisode: resolveNextEpisode(matchedEpisode, existingEpisodes),
+          }
+        : undefined;
+    const effectiveTarget: PlayerMediaTarget =
+      preservedSeriesId !== undefined && target.seriesId !== preservedSeriesId
+        ? { ...target, seriesId: preservedSeriesId }
+        : target;
+
     const nextMediaEpoch = this.state.mediaEpoch + 1;
-    const detailQuality = target.initialPlayback?.qualityCap;
+    const detailQuality = effectiveTarget.initialPlayback?.qualityCap;
     const previousDetailQuality = this.state.target?.initialPlayback?.qualityCap;
     const startingCap = detailQuality === undefined && previousDetailQuality !== undefined
       ? resolveStoredQualityCap(this.deps.loadLocalPrefs().qualityCap, this.state.renditionLadder)
       : detailQuality;
     this.patchState({
-      ...createMediaResetPatch(target, nextMediaEpoch),
+      ...createMediaResetPatch(effectiveTarget, nextMediaEpoch, preservedEpisodes),
       ...(startingCap !== undefined ? { qualityCap: startingCap, selectedQualityId: startingCap?.id ?? 'auto' } : {}),
     });
 
     this.metadata.loadItem({
-      itemId: target.itemId,
+      itemId: effectiveTarget.itemId,
       mediaEpoch: nextMediaEpoch,
+      existingSeriesEpisodes: preservedEpisodes?.seriesEpisodes,
       isCurrentMediaEpoch: (epoch) => this.state.mediaEpoch === epoch,
       onItem: (item) => {
         this.patchState({ item });
@@ -637,7 +729,8 @@ export class PlayerController {
     if (
       this.state.phase !== 'negotiating' &&
       this.state.phase !== 'attaching' &&
-      !this.scrubTracker.isDragging()
+      !this.scrubTracker.isDragging() &&
+      this.directSeekTimer === null
     ) {
       this.recordPositionMs(positionMs);
     }
@@ -666,6 +759,13 @@ export class PlayerController {
     this.clearBuffering();
     this.recordPositionMs(positionMs);
     if (!isEnded && this.state.ended) this.patchState({ ended: false });
+    const expectedResumeMs = this.pendingInitialResumeSeekMs;
+    if (expectedResumeMs !== null) {
+      this.pendingInitialResumeSeekMs = null;
+      if (Math.abs(positionMs - expectedResumeMs) <= 2_000) {
+        return;
+      }
+    }
     const targetSession = this.state.session;
     if (!targetSession || this.progress.isStopped() || isEnded) return;
     this.progress.scheduleSeekedProgress(
@@ -780,6 +880,10 @@ export class PlayerController {
   dispose(): void {
     this.sendStopOnce();
     this.disposeAdapter();
+    this.clearDirectSeekTimer();
+    this.pendingInitialResumeSeekMs = null;
+    this.lastDirectSeekCommitAtMs = Number.NEGATIVE_INFINITY;
+    this.autoSkippedMarkers.clear();
     this.nightMode = false;
     this.destroyAudioEnhancer();
     this.detachVideoListeners();
@@ -875,7 +979,17 @@ export class PlayerController {
     }
   }
 
+  private clearDirectSeekTimer(): void {
+    if (this.directSeekTimer !== null) {
+      this.deps.clearTimeout(this.directSeekTimer);
+      this.directSeekTimer = null;
+    }
+    this.pendingDirectSeekMs = null;
+  }
+
   private disposeAdapter(): void {
+    this.clearDirectSeekTimer();
+    this.pendingInitialResumeSeekMs = null;
     const adapter = this.activeAdapter;
     this.activeAdapter = null;
     this.activeAdapterEpoch = -1;
@@ -898,7 +1012,10 @@ export class PlayerController {
       return;
     }
 
-    const startSec = msToSeconds(initialPartPositionMs(session));
+    const initialPartMs = initialPartPositionMs(session);
+    const startSec = msToSeconds(initialPartMs);
+    this.pendingInitialResumeSeekMs =
+      startSec > 0 ? (session.part_offset_ms ?? 0) + initialPartMs : null;
     const parallelDownloads = effectiveDownloads(
       this.prefs.parallel_downloads,
       session.parallel_limit,
@@ -1052,50 +1169,79 @@ export class PlayerController {
     resp: PlaybackSessionResponse,
     target: PlayerMediaTarget,
   ): void {
-    const { switchedPartAsset } = this.negotiator.acceptSession(resp);
+    // Advance initial attach position past intro/recap markers before attaching so
+    // zero media segments or byte ranges are fetched at t = 0 when auto_skip_intro is on.
+    let effectiveResp = resp;
+    let initialAutoSkip: InitialAutoSkipInfo | null = this.state.initialAutoSkip;
+    if (this.prefs.auto_skip_intro) {
+      const introMarker = findInitialAutoSkipIntroMarker(resp.markers, resp.position_ms);
+      if (introMarker) {
+        const key = formatAutoSkipMarkerKey(introMarker);
+        const targetMs =
+          resp.duration_ms > 0
+            ? Math.min(introMarker.end_ms, resp.duration_ms)
+            : introMarker.end_ms;
+        const partOffset = resp.part_offset_ms ?? 0;
+        const inCurrentPart =
+          !resp.part_duration_ms ||
+          (targetMs >= partOffset &&
+            (targetMs < partOffset + resp.part_duration_ms ||
+              (targetMs === resp.duration_ms &&
+                partOffset + resp.part_duration_ms === resp.duration_ms)));
+        if (!this.autoSkippedMarkers.has(key) && inCurrentPart) {
+          this.autoSkippedMarkers.add(key);
+          effectiveResp = { ...resp, position_ms: targetMs };
+          initialAutoSkip = { marker: introMarker, key, fromMs: resp.position_ms };
+        }
+      }
+    }
+
+    const { switchedPartAsset } = this.negotiator.acceptSession(effectiveResp);
     if (switchedPartAsset) {
       this.patchState({
-        selectedAudioIdx: resp.selected_audio_idx,
-        negotiatedAudioIdx: resp.selected_audio_idx,
-        selectedSubIdx: resp.selected_sub_idx,
+        selectedAudioIdx: effectiveResp.selected_audio_idx,
+        negotiatedAudioIdx: effectiveResp.selected_audio_idx,
+        selectedSubIdx: effectiveResp.selected_sub_idx,
         secondarySubIdx: -1,
       });
     }
 
     const resolved = this.tracks.resolveInitialTracksForSession({
-      resp,
+      resp: effectiveResp,
       target,
       state: this.state,
       prefs: this.prefs,
     });
     if (resolved.needsRenegotiation) {
-      this.negotiator.setResumeTargetMs(resp.position_ms);
+      this.negotiator.setResumeTargetMs(effectiveResp.position_ms);
       this.patchState({
         selectedAudioIdx: resolved.resolvedAudioIdx,
         negotiatedAudioIdx: resolved.negotiatedAudioIdx,
         selectedSubIdx: resolved.nextSubIdx,
+        initialAutoSkip,
       });
       this.startNegotiation(true);
       return;
     }
 
     this.negotiator.resetObservedDuration();
-    this.latestPosMs = resp.position_ms;
-    this.latestDurMs = resp.duration_ms;
-    this.playbackClock.emit(resp.position_ms);
-    this.progress.syncBifForSession(resp, () => {
+    this.latestPosMs = effectiveResp.position_ms;
+    this.latestDurMs = effectiveResp.duration_ms;
+    this.playbackClock.emit(effectiveResp.position_ms);
+    this.progress.syncBifForSession(effectiveResp, () => {
       this.scrubTracker.reset();
       this.callbacks.onAssetReset?.();
     });
 
     this.downloadMeter = new DownloadMeter();
-    this.patchState(
-      createAttachingPatch(resp, resolved.resolvedAudioIdx, resolved.nextSubIdx),
-    );
+    this.patchState({
+      ...createAttachingPatch(effectiveResp, resolved.resolvedAudioIdx, resolved.nextSubIdx),
+      initialAutoSkip,
+    });
     this.attachActiveSession();
 
     this.progress.startHeartbeat(
-      resp,
+      effectiveResp,
       this.state.sessionEpoch,
       () => this.state.sessionEpoch,
       () => this.latestPosMs,

@@ -34,12 +34,16 @@ interface WasmLookaheadSlot {
   readonly segIdx: number;
   readonly ac: AbortController;
   readonly detach: () => void;
-  readonly promise: Promise<Response>;
+  promise: Promise<Response>;
+  fetchStarted: boolean;
+  drained: boolean;
+  bytesAlreadyCounted: boolean;
 }
 
 export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<void> {
   let wasmFirstInEpoch = true;
   let wasmLookahead: WasmLookaheadSlot | null = null;
+  let serverParallelLimit = 4;
 
   const cancelLookahead = (): void => {
     if (!wasmLookahead) return;
@@ -55,16 +59,76 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
       .catch(() => undefined);
   };
 
+  const observeParallelLimit = (response: Response): void => {
+    const raw = response.headers.get('X-Goby-Parallel-Limit');
+    if (raw === null) return;
+    const limit = /^[1-4]$/.test(raw) ? Number(raw) : 1;
+    if (limit < serverParallelLimit) {
+      serverParallelLimit = limit;
+      if (serverParallelLimit <= 1) {
+        cancelLookahead();
+      }
+    }
+  };
+
+  // Drains an already-in-flight lookahead response into an owned buffer when
+  // backpressure blocks (e.g. variable-GOP MKV overshoot or pause) so the
+  // server HTTP stream finishes cleanly without aborting and re-fetching later.
+  const drainLookaheadInPlace = (slot: WasmLookaheadSlot): void => {
+    slot.drained = true;
+    const origPromise = slot.promise;
+    const drainedPromise: Promise<Response> = (async () => {
+      const resp = await origPromise;
+      if (!ctx.isActive() || slot.ac.signal.aborted) {
+        ctx.store.abortResponse(resp);
+        void resp.body?.cancel().catch(() => undefined);
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      observeParallelLimit(resp);
+      if (!resp.ok) {
+        void resp.body?.cancel().catch(() => undefined);
+        ctx.store.releaseResponse(resp);
+        return new Response(null, { status: resp.status, headers: resp.headers });
+      }
+      const local = ctx.store.fromBrowserCache(resp);
+      let buf: Uint8Array;
+      try {
+        buf = await readResponseBytesAbortable(
+          resp,
+          slot.ac.signal,
+          local ? undefined : ctx.onBytes,
+        );
+      } catch (err) {
+        ctx.store.abortResponse(resp);
+        throw err;
+      }
+      ctx.store.releaseResponse(resp);
+      slot.bytesAlreadyCounted = true;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (buf.byteLength > 0) {
+            controller.enqueue(buf);
+          }
+          controller.close();
+        },
+      });
+      return new Response(body, { status: resp.status, headers: resp.headers });
+    })();
+    drainedPromise.catch(() => undefined);
+    slot.promise = drainedPromise;
+  };
+
   const appendFragment = (
     state: TrackPumpLoopState,
     decoded: WasmAudioTranscodeResult,
+    pendingRange?: { readonly startSec?: number; readonly endSec?: number },
   ): void => {
     if (!ctx.isInitSent() && decoded.initSegment && decoded.initSegment.byteLength > 0) {
       ctx.markInitSent();
       ctx.enqueueAppend(decoded.initSegment, true);
     }
     if (decoded.mediaSegment?.byteLength) {
-      ctx.enqueueAppend(decoded.mediaSegment);
+      ctx.enqueueAppend(decoded.mediaSegment, false, pendingRange);
       state.hasReceivedAnySegment = true;
     }
   };
@@ -86,11 +150,21 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
       ctx.signal,
     );
     const fetchUrl = nextUrl;
+    const slot: WasmLookaheadSlot = {
+      segIdx: nextIdx,
+      ac: lookaheadAc,
+      detach: detachLookahead,
+      promise: undefined as unknown as Promise<Response>,
+      fetchStarted: false,
+      drained: false,
+      bytesAlreadyCounted: false,
+    };
     const lookaheadPromise: Promise<Response> = (async () => {
       await ctx.waitForBufferBudget(lookaheadAc.signal);
       if (isFailed() || !ctx.isActive() || lookaheadAc.signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
+      slot.fetchStarted = true;
       const nextResp = await ctx.store.fetchSegment(fetchUrl, lookaheadAc.signal);
       if (isFailed() || !ctx.isActive() || lookaheadAc.signal.aborted) {
         lookaheadAc.abort();
@@ -101,12 +175,8 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
       return nextResp;
     })();
     lookaheadPromise.catch(() => undefined);
-    wasmLookahead = {
-      segIdx: nextIdx,
-      ac: lookaheadAc,
-      detach: detachLookahead,
-      promise: lookaheadPromise,
-    };
+    slot.promise = lookaheadPromise;
+    wasmLookahead = slot;
   };
 
   await runTrackPumpHarness(ctx, {
@@ -119,18 +189,24 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
       }
 
       // Always enforce buffer budget before decoding/pushing — including when a
-      // lookahead fetch is already ready — so unread frames in the 18s PCM ring
+      // lookahead fetch is already ready — so unread frames in the PCM ring
       // buffer are never overwritten ahead of the playhead. If waiting on budget
-      // blocks (e.g. while paused), cancel any open lookahead stream immediately
-      // so no unconsumed HTTP response stays parked on the server.
+      // blocks while a lookahead fetch is already in flight (e.g. variable-GOP
+      // MKV overshoot), drain it cleanly instead of aborting & re-fetching it.
       if (wasmLookahead) {
         let budgetSettled = false;
         const budgetPromise = ctx.waitForBufferBudget(ctx.signal).finally(() => {
           budgetSettled = true;
         });
         await Promise.resolve();
-        if (!budgetSettled) {
-          cancelLookahead();
+        if (!budgetSettled && wasmLookahead) {
+          if (wasmLookahead.fetchStarted) {
+            if (!wasmLookahead.drained) {
+              drainLookaheadInPlace(wasmLookahead);
+            }
+          } else {
+            cancelLookahead();
+          }
         }
         await budgetPromise;
       } else {
@@ -187,8 +263,10 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
           return handleHttpErrorStatus(ctx, state, resp.status);
         }
 
+        observeParallelLimit(resp);
         const local = ctx.store.fromBrowserCache(resp);
-        const countBytes = local ? undefined : ctx.onBytes;
+        const countBytes =
+          local || claimedLookahead?.bytesAlreadyCounted ? undefined : ctx.onBytes;
         const meta = parseSegmentResponseHeaders(resp.headers);
         if (meta.segCount !== null && meta.segCount > 0) {
           state.authoritativeTotalSegs = meta.segCount;
@@ -198,16 +276,44 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
         const resolvedIdx = meta.segIdx !== null ? meta.segIdx : state.segIdx;
         const isLastSeg =
           Number.isFinite(state.knownTotalSegs) && resolvedIdx + 1 >= state.knownTotalSegs;
+        const gridMs = ctx.manifest.grid_duration_ms;
+        const pendingStartSec =
+          state.lastSegEndMs !== null
+            ? state.lastSegEndMs / 1000
+            : state.pendingSeekMs !== null
+              ? state.pendingSeekMs / 1000
+              : ctx.fromMs > 0 && !state.hasReceivedAnySegment
+                ? ctx.fromMs / 1000
+                : gridMs > 0
+                  ? (resolvedIdx * gridMs) / 1000
+                  : undefined;
+        const pendingEndSec =
+          meta.segEndMs !== null
+            ? meta.segEndMs / 1000
+            : gridMs > 0
+              ? ((resolvedIdx + 1) * gridMs) / 1000
+              : undefined;
+        const pendingRange =
+          pendingEndSec !== undefined
+            ? { startSec: pendingStartSec, endSec: pendingEndSec }
+            : undefined;
+        const curSegDurSec =
+          meta.segEndMs !== null &&
+          state.lastSegEndMs !== null &&
+          meta.segEndMs > state.lastSegEndMs
+            ? (meta.segEndMs - state.lastSegEndMs) / 1000
+            : undefined;
 
         const nextIdx = resolvedIdx + 1;
         const canLookahead =
           !isLastSeg &&
+          serverParallelLimit > 1 &&
           state.parallelCooldownSegs === 0 &&
           (state.pendingSeekMs === null || meta.segIdx !== null) &&
           Number.isFinite(state.knownTotalSegs) &&
           nextIdx < state.knownTotalSegs &&
           !wasmLookahead &&
-          (ctx.hasLookaheadBudget ? ctx.hasLookaheadBudget() : true);
+          (ctx.hasLookaheadBudget ? ctx.hasLookaheadBudget(curSegDurSec) : true);
 
         const pcmSink = ctx.directPcmSink;
         const useStreaming = Boolean(!pcmSink && resp.body && ctx.streamWasmAudio?.());
@@ -377,7 +483,7 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
             onBytes: countBytes,
             onFragment: (frag) => {
               if (!ctx.isActive() || ctx.signal.aborted) return;
-              appendFragment(state, frag);
+              appendFragment(state, frag, pendingRange);
             },
           });
           streamPromise.catch(() => {
@@ -456,7 +562,7 @@ export async function pumpWasmAudioTrack(ctx: WasmAudioPumpContext): Promise<voi
           }
           wasmFirstInEpoch = false;
           if (!ctx.isActive() || ctx.signal.aborted) return 'stop';
-          appendFragment(state, decoded);
+          appendFragment(state, decoded, pendingRange);
           if (isLastSeg && !state.hasReceivedAnySegment) {
             ctx.onFatalError('WASM audio decoder produced no frames', {
               code: 'wasm_decode_failed',

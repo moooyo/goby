@@ -18,7 +18,8 @@ pub use goby_helper_wire::{
 };
 use goby_libav::{
     av_err_eof, av_err_string, av_nopts, ffi, pack_content_light_level_box,
-    pack_mastering_display_box, rational, AvFormatInput, AvPacket, OpenInput,
+    pack_mastering_display_box, rational, AvFormatInput, AvPacket, OpenInput, AVIO_BUF_SIZE,
+    AVIO_RANDOM_SEEK_BUF_SIZE,
 };
 use goby_mediaframe::{
     build_init_segment_with_fallback, Codec, SampleInput, StandaloneSegmentWriter, TrackConfig,
@@ -742,13 +743,17 @@ fn run_build_index_ffmpeg(
     arena_file: Option<File>,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
-    let mut input = match AvFormatInput::open(
+    let mut input = match AvFormatInput::open_bounded_playback(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
+        AVIO_RANDOM_SEEK_BUF_SIZE,
+        None,
+        None,
         cancel,
     ) {
         Ok(v) => v,
         Err(job_res) => return (job_res, None),
     };
+    input.hint_access_pattern(true);
 
     let fmt = input.as_mut_ptr();
     let nopts = av_nopts();
@@ -1195,13 +1200,18 @@ fn run_remux_init_ffmpeg(
     output: &mut JobOutput,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
-    let mut input = match AvFormatInput::open(
+    let keep_idx = (spec.stream_index >= 0).then_some(spec.stream_index);
+    let mut input = match AvFormatInput::open_bounded_playback(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
+        AVIO_RANDOM_SEEK_BUF_SIZE,
+        keep_idx,
+        None,
         cancel,
     ) {
         Ok(v) => v,
         Err(job_res) => return (job_res, None),
     };
+    input.hint_access_pattern(true);
 
     let fmt = input.as_mut_ptr();
     let Some((stream_idx, st)) =
@@ -1334,9 +1344,12 @@ fn run_remux_segment_ffmpeg(
     arena_off: u64,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
-
-    let mut input = match AvFormatInput::open(
+    let keep_idx = (spec.stream_index >= 0).then_some(spec.stream_index);
+    let mut input = match AvFormatInput::open_bounded_playback(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
+        AVIO_BUF_SIZE,
+        keep_idx,
+        None,
         cancel,
     ) {
         Ok(v) => v,
@@ -1621,14 +1634,18 @@ fn run_remux_raw_audio_ffmpeg(
     arena_off: u64,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
-
-    let mut input = match AvFormatInput::open(
+    let keep_idx = (spec.stream_index >= 0).then_some(spec.stream_index);
+    let mut input = match AvFormatInput::open_bounded_playback(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
+        AVIO_RANDOM_SEEK_BUF_SIZE,
+        keep_idx,
+        Some(ffi::AVMEDIA_TYPE_AUDIO),
         cancel,
     ) {
         Ok(v) => v,
         Err(job_res) => return (job_res, None),
     };
+    input.hint_access_pattern(true);
 
     let fmt = input.as_mut_ptr();
     let Some((stream_idx, st)) =
@@ -1825,19 +1842,215 @@ fn run_remux_raw_audio_ffmpeg(
 // Job 5: extract_text_subs
 // ---------------------------------------------------------------------------
 
+fn try_run_extract_text_subs_fast_mkv(
+    spec: &ExtractTextSubsSpec,
+    in_source: &Option<JobInput>,
+    output: &mut JobOutput,
+    cancel: &Arc<CancelState>,
+) -> Option<(JobResult, Option<serde_json::Value>)> {
+    let src = open_local_seekable(&spec.input_url, &spec.input_format, in_source)?;
+    let file = src.as_file();
+    let CachedContainer::Mkv(mkv) = get_or_parse_container(file)? else {
+        return None;
+    };
+    let track = if spec.stream_index >= 0 {
+        mkv.tracks.iter().find(|t| {
+            t.stream_index == spec.stream_index && t.kind == crate::mkv_demux::MkvTrackKind::Subtitle
+        })?
+    } else {
+        mkv.tracks
+            .iter()
+            .find(|t| t.kind == crate::mkv_demux::MkvTrackKind::Subtitle)?
+    };
+    if !track.is_text_subtitle
+        || matches!(
+            track.content_encoding,
+            crate::mkv_demux::MkvContentEncoding::Unsupported
+        )
+    {
+        return None;
+    }
+    let src_is_ass = track.codec_name == "ass";
+    let default_fmt = if src_is_ass {
+        if track.codec_id.eq_ignore_ascii_case("S_TEXT/SSA") {
+            "ssa"
+        } else {
+            "ass"
+        }
+    } else if track.codec_name == "webvtt" {
+        "vtt"
+    } else {
+        "srt"
+    };
+    let out_fmt = match spec.output_format.trim().to_ascii_lowercase().as_str() {
+        "vtt" | "webvtt" => "vtt",
+        "srt" | "subrip" => "srt",
+        "ass" => "ass",
+        "ssa" => "ssa",
+        "" => default_fmt,
+        other => {
+            return Some((
+                JobResult::error(
+                    "invalid_request",
+                    false,
+                    format!("unsupported text subtitle output format '{}'", other),
+                ),
+                None,
+            ));
+        }
+    };
+
+    let mut buf = Vec::with_capacity(8192);
+    match out_fmt {
+        "vtt" => buf.extend_from_slice(b"WEBVTT\n\n"),
+        "ass" | "ssa" => {
+            let trimmed = trim_trailing_nuls(&track.codec_config);
+            if src_is_ass && !trimmed.is_empty() {
+                buf.extend_from_slice(trimmed);
+                if !buf.ends_with(b"\n") {
+                    buf.push(b'\n');
+                }
+            } else {
+                buf.extend_from_slice(DEFAULT_ASS_HEADER);
+            }
+        }
+        _ => {}
+    }
+
+    let seek_ms = if spec.start_ms > 0 {
+        (spec.start_ms - 5_000).max(0)
+    } else {
+        0
+    };
+    let stop_after_cluster_ms = (spec.end_ms > 0).then(|| spec.end_ms.saturating_add(1_000));
+    let mut cue_count = 0u32;
+
+    let scan_res = mkv.scan_subtitle_tracks_fast(
+        file,
+        &[track.stream_index],
+        seek_ms,
+        stop_after_cluster_ms,
+        cancel,
+        |pkt| {
+            let start_ms = pkt.pts_ms;
+            let dur_ms = if pkt.duration_ms > 0 {
+                pkt.duration_ms
+            } else {
+                DEFAULT_CUE_DURATION_MS
+            };
+            let end_ms = start_ms.saturating_add(dur_ms);
+
+            if spec.end_ms > 0 && start_ms >= spec.end_ms {
+                return Ok(crate::mkv_demux::ScanControl::Stop);
+            }
+            if spec.start_ms > 0 && end_ms <= spec.start_ms {
+                return Ok(crate::mkv_demux::ScanControl::Continue);
+            }
+
+            let text_cow = String::from_utf8_lossy(trim_trailing_nuls(pkt.data));
+            let cleaned = text_cow.trim_matches(|c| c == '\r' || c == '\n');
+            if !cleaned.is_empty() {
+                let rendered = match out_fmt {
+                    "ass" | "ssa" => {
+                        format_ass_dialogue_line(cleaned, start_ms, end_ms, src_is_ass)
+                    }
+                    "vtt" => {
+                        let body = if src_is_ass {
+                            ass_packet_to_plain_text(cleaned)
+                        } else {
+                            cleaned.to_string()
+                        };
+                        if body.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "{} --> {}\n{}\n\n",
+                                format_vtt_timestamp(start_ms),
+                                format_vtt_timestamp(end_ms),
+                                body
+                            )
+                        }
+                    }
+                    _ => {
+                        let body = if src_is_ass {
+                            ass_packet_to_plain_text(cleaned)
+                        } else {
+                            cleaned.to_string()
+                        };
+                        if body.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "{}\n{} --> {}\n{}\n\n",
+                                cue_count + 1,
+                                format_srt_timestamp(start_ms),
+                                format_srt_timestamp(end_ms),
+                                body
+                            )
+                        }
+                    }
+                };
+                if !rendered.is_empty() {
+                    if buf.len().saturating_add(rendered.len()) > MAX_SUBTITLE_OUTPUT_BYTES {
+                        return Ok(crate::mkv_demux::ScanControl::Stop);
+                    }
+                    buf.extend_from_slice(rendered.as_bytes());
+                    cue_count = cue_count.saturating_add(1);
+                }
+            }
+            Ok(crate::mkv_demux::ScanControl::Continue)
+        },
+    );
+
+    match scan_res {
+        Ok(()) => {}
+        Err(FastRemuxError::Canceled) => return Some((JobResult::canceled(0), None)),
+        Err(FastRemuxError::Job(j)) => return Some((j, None)),
+        Err(_) => return None,
+    }
+
+    if cancel.is_canceled_or_shutdown() {
+        return Some((JobResult::canceled(0), None));
+    }
+
+    let mut sink = OutputSink::Job(output);
+    if let Err(e) = sink.write_all(&buf).and_then(|()| sink.flush()) {
+        return Some((map_write_err(&sink, e, "extract_text_subs"), None));
+    }
+
+    let meta = ExtractTextSubsResult {
+        bytes_written: buf.len() as u64,
+        format: out_fmt.to_string(),
+        cue_count,
+    };
+    Some((
+        JobResult::success(cue_count as i64),
+        serde_json::to_value(&meta).ok(),
+    ))
+}
+
 pub fn run_extract_text_subs(
     spec: &ExtractTextSubsSpec,
     in_source: Option<JobInput>,
     output: &mut JobOutput,
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
-    let mut input = match AvFormatInput::open(
+    if let Some(fast) = try_run_extract_text_subs_fast_mkv(spec, &in_source, output, cancel) {
+        return fast;
+    }
+
+    let keep_idx = (spec.stream_index >= 0).then_some(spec.stream_index);
+    let mut input = match AvFormatInput::open_bounded_playback(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
+        AVIO_RANDOM_SEEK_BUF_SIZE,
+        keep_idx,
+        Some(ffi::AVMEDIA_TYPE_SUBTITLE),
         cancel,
     ) {
         Ok(v) => v,
         Err(job_res) => return (job_res, None),
     };
+    input.hint_access_pattern(true);
 
     let fmt = input.as_mut_ptr();
     let Some((stream_idx, st)) =
@@ -2052,6 +2265,98 @@ pub fn run_extract_text_subs(
 // Job 6: extract_pgs_window
 // ---------------------------------------------------------------------------
 
+fn try_run_extract_pgs_window_fast_mkv(
+    spec: &ExtractPgsWindowSpec,
+    in_source: &Option<JobInput>,
+    sink: &mut OutputSink<'_>,
+    arena_off: u64,
+    cancel: &Arc<CancelState>,
+) -> Option<(JobResult, Option<serde_json::Value>)> {
+    let src = open_local_seekable(&spec.input_url, &spec.input_format, in_source)?;
+    let file = src.as_file();
+    let CachedContainer::Mkv(mkv) = get_or_parse_container(file)? else {
+        return None;
+    };
+    let track = if spec.stream_index >= 0 {
+        mkv.tracks.iter().find(|t| {
+            t.stream_index == spec.stream_index && t.kind == crate::mkv_demux::MkvTrackKind::Subtitle
+        })?
+    } else {
+        mkv.tracks.iter().find(|t| {
+            t.kind == crate::mkv_demux::MkvTrackKind::Subtitle && t.codec_name == "pgs"
+        })?
+    };
+    if track.codec_name != "pgs"
+        || matches!(
+            track.content_encoding,
+            crate::mkv_demux::MkvContentEncoding::Unsupported
+        )
+    {
+        return None;
+    }
+
+    let lower_ms = if spec.start_ms > 0 {
+        (spec.start_ms - PGS_WINDOW_LOOKBACK_MS).max(0)
+    } else {
+        0
+    };
+    let stop_after_cluster_ms = (spec.end_ms > 0).then(|| spec.end_ms.saturating_add(1_000));
+    let mut sup_buf = Vec::with_capacity(64 * 1024);
+    let mut packet_count = 0u32;
+
+    let scan_res = mkv.scan_subtitle_tracks_fast(
+        file,
+        &[track.stream_index],
+        lower_ms,
+        stop_after_cluster_ms,
+        cancel,
+        |pkt| {
+            if spec.end_ms > 0 && pkt.pts_ms > spec.end_ms {
+                return Ok(crate::mkv_demux::ScanControl::Stop);
+            }
+            if pkt.pts_ms < lower_ms || pkt.data.is_empty() {
+                return Ok(crate::mkv_demux::ScanControl::Continue);
+            }
+            let prev_len = sup_buf.len();
+            if prev_len.saturating_add(pkt.data.len()).saturating_add(32) > MAX_SUBTITLE_OUTPUT_BYTES
+            {
+                return Ok(crate::mkv_demux::ScanControl::Stop);
+            }
+            let pts_90k = ((pkt.pts_ms.max(0) as u64).saturating_mul(90)) as u32;
+            append_pgs_sup_segments(&mut sup_buf, pkt.data, pts_90k, pts_90k);
+            if sup_buf.len() > prev_len {
+                packet_count = packet_count.saturating_add(1);
+            }
+            Ok(crate::mkv_demux::ScanControl::Continue)
+        },
+    );
+
+    match scan_res {
+        Ok(()) => {}
+        Err(FastRemuxError::Canceled) => return Some((JobResult::canceled(0), None)),
+        Err(FastRemuxError::Job(j)) => return Some((j, None)),
+        Err(_) => return None,
+    }
+
+    if cancel.is_canceled_or_shutdown() {
+        return Some((JobResult::canceled(0), None));
+    }
+
+    if let Err(e) = sink.write_all(&sup_buf).and_then(|()| sink.flush()) {
+        return Some((map_write_err(sink, e, "extract_pgs_window"), None));
+    }
+
+    let meta = ExtractPgsWindowResult {
+        bytes_written: sup_buf.len() as u64,
+        arena_offset: arena_off,
+        packet_count,
+    };
+    Some((
+        JobResult::success(packet_count as i64),
+        serde_json::to_value(&meta).ok(),
+    ))
+}
+
 pub fn run_extract_pgs_window(
     spec: &ExtractPgsWindowSpec,
     in_source: Option<JobInput>,
@@ -2069,13 +2374,28 @@ pub fn run_extract_pgs_window(
         Err(r) => return (r, None),
     };
 
-    let mut input = match AvFormatInput::open(
+    if let Some(fast) = try_run_extract_pgs_window_fast_mkv(
+        spec,
+        &in_source,
+        &mut sink,
+        arena_off,
+        cancel,
+    ) {
+        return fast;
+    }
+
+    let keep_idx = (spec.stream_index >= 0).then_some(spec.stream_index);
+    let mut input = match AvFormatInput::open_bounded_playback(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
+        AVIO_RANDOM_SEEK_BUF_SIZE,
+        keep_idx,
+        Some(ffi::AVMEDIA_TYPE_SUBTITLE),
         cancel,
     ) {
         Ok(v) => v,
         Err(job_res) => return (job_res, None),
     };
+    input.hint_access_pattern(true);
 
     let fmt = input.as_mut_ptr();
     let Some((stream_idx, st)) =

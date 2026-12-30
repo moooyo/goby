@@ -175,3 +175,106 @@ func TestStagePreviewsHotPlaneOnly(t *testing.T) {
 		t.Fatalf("GET evicted stage preview = %d, want 404", goneRec.Code)
 	}
 }
+
+type countingSubExtractRemuxEngine struct {
+	RemuxEngine
+	calls   int
+	formats []string
+}
+
+func (e *countingSubExtractRemuxEngine) ExtractTextSubtitles(ctx context.Context, input RemuxInput, streamIdx int, format string, startMS, endMS int64) (ExtractTextSubsResult, error) {
+	e.calls++
+	e.formats = append(e.formats, format)
+	return e.RemuxEngine.ExtractTextSubtitles(ctx, input, streamIdx, format, startMS, endMS)
+}
+
+func TestEmbeddedASSSubtitleReusesRawASSCacheForVTTAndFontAnalysis(t *testing.T) {
+	ctx := context.Background()
+	mkvBytes := makeStubMediaBytes("ASS-VTT-DEDUP-", 2048)
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{"anime/ep01.mkv": mkvBytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer mem.Close()
+
+	assBody := "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\i1}Hello{\\i0} Dedup\n"
+	fixture := &stubRemuxFixture{
+		Index: &RemuxIndex{
+			Container:        "mkv",
+			DurationMS:       8000,
+			GridMS:           4000,
+			VideoStreamIndex: 0,
+			VideoTrack:       &RemuxVideoTrack{StreamIndex: 0, Codec: "h264", Width: 1280, Height: 720},
+			SubtitleTracks:   []RemuxSubtitleTrack{{StreamIndex: 2, Codec: "ass", IsText: true, Language: "eng"}},
+			Segments:         []RemuxSegmentEntry{{Index: 0, StartMS: 0, EndMS: 4000}},
+		},
+		TextSubs: map[int]map[string][]byte{
+			2: {"ass": []byte(assBody)},
+		},
+	}
+
+	asset := AssetMeta{
+		AssetID:       707,
+		LibraryID:     1,
+		RelPath:       "anime/ep01.mkv",
+		Container:     "mkv",
+		FileSize:      int64(len(mkvBytes)),
+		DurationMS:    8000,
+		MediaRevision: 1,
+		Subtitles:     []SubtitleMeta{{Index: 2, Codec: "ass", Language: "eng"}},
+	}
+
+	t.Run("vtt_first_warms_ass_for_fonts", func(t *testing.T) {
+		counting := &countingSubExtractRemuxEngine{RemuxEngine: newFixedStubRemuxEngine(fixture)}
+		svc, err := NewService(Config{
+			Signer:      newTestSigner(t),
+			RemuxEngine: counting,
+			Assets:      &mapAssetResolver{backend: mem, assets: map[int64]AssetMeta{707: asset}},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Close()
+
+		vttBytes, fmtOut, err := svc.ExtractEmbeddedSubtitle(ctx, 707, 2, "vtt")
+		if err != nil || fmtOut != "vtt" {
+			t.Fatalf("ExtractEmbeddedSubtitle(vtt) = (%q, %q, %v)", string(vttBytes), fmtOut, err)
+		}
+		if !strings.Contains(string(vttBytes), "WEBVTT") || !strings.Contains(string(vttBytes), "Hello Dedup") {
+			t.Fatalf("unexpected converted VTT:\n%s", string(vttBytes))
+		}
+
+		// Subsequent ASS extraction (e.g. fonts.go analyzeSubtitleASS) must hit sub-2-ass without re-scanning MKV.
+		assOut, assFmt, err := svc.ExtractEmbeddedSubtitle(ctx, 707, 2, "ass")
+		if err != nil || assFmt != "ass" || string(assOut) != assBody {
+			t.Fatalf("ExtractEmbeddedSubtitle(ass) = (%q, %q, %v)", string(assOut), assFmt, err)
+		}
+		if counting.calls != 1 || len(counting.formats) != 1 || counting.formats[0] != "ass" {
+			t.Fatalf("ExtractTextSubtitles calls=%d formats=%v, want 1 call with [ass]", counting.calls, counting.formats)
+		}
+	})
+
+	t.Run("ass_first_reused_by_vtt", func(t *testing.T) {
+		counting := &countingSubExtractRemuxEngine{RemuxEngine: newFixedStubRemuxEngine(fixture)}
+		svc, err := NewService(Config{
+			Signer:      newTestSigner(t),
+			RemuxEngine: counting,
+			Assets:      &mapAssetResolver{backend: mem, assets: map[int64]AssetMeta{707: asset}},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Close()
+
+		if _, _, err := svc.ExtractEmbeddedSubtitle(ctx, 707, 2, "ass"); err != nil {
+			t.Fatalf("ExtractEmbeddedSubtitle(ass): %v", err)
+		}
+		vttBytes, _, err := svc.ExtractEmbeddedSubtitle(ctx, 707, 2, "vtt")
+		if err != nil || !strings.Contains(string(vttBytes), "WEBVTT") || !strings.Contains(string(vttBytes), "Hello Dedup") {
+			t.Fatalf("ExtractEmbeddedSubtitle(vtt) = (%q, %v)", string(vttBytes), err)
+		}
+		if counting.calls != 1 || len(counting.formats) != 1 || counting.formats[0] != "ass" {
+			t.Fatalf("ExtractTextSubtitles calls=%d formats=%v, want 1 call with [ass]", counting.calls, counting.formats)
+		}
+	})
+}

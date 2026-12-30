@@ -516,6 +516,7 @@ function PlayerPageBody({
   const {
     item,
     session,
+    initialAutoSkip,
     phase,
     loading,
     buffering,
@@ -536,6 +537,7 @@ function PlayerPageBody({
     (s) => ({
       item: s.item,
       session: s.session,
+      initialAutoSkip: s.initialAutoSkip,
       phase: s.phase,
       loading: s.loading,
       buffering: s.buffering,
@@ -559,10 +561,11 @@ function PlayerPageBody({
   // Track initial resume position so the "[↻ 从头播放]" pill shows while paused until user seeks/restarts.
   useEffect(() => {
     if (session?.item_id !== itemId || restart) return;
-    if (session.position_ms > 0 && resumedFromMs === 0) {
-      setResumedFromMs(session.position_ms);
+    const rawResumeMs = initialAutoSkip ? initialAutoSkip.fromMs : session.position_ms;
+    if (rawResumeMs > 0 && resumedFromMs === 0) {
+      setResumedFromMs(rawResumeMs);
     }
-  }, [session?.item_id, session?.position_ms, itemId, restart, resumedFromMs]);
+  }, [session?.item_id, session?.position_ms, initialAutoSkip, itemId, restart, resumedFromMs]);
 
   const { playbackClock } = controller;
   const currentItem = item?.id === itemId ? item : null;
@@ -586,11 +589,13 @@ function PlayerPageBody({
   // Always load parent series title for episodes (even when danmaku is disabled) so top bar H1 shows series title.
   useEffect(() => {
     if (!seriesId || resolvedSeries) return;
-    const request = new AbortController();
-    void api
-      .getItem(seriesId, request.signal)
+    let cancelled = false;
+    void queryCache
+      .fetch(['item', seriesId], (signal) => api.getItem(seriesId, signal), {
+        staleTimeMs: 60_000,
+      })
       .then((series) => {
-        if (!request.signal.aborted) {
+        if (!cancelled) {
           setFetchedSeries({
             id: seriesId,
             title: series.title,
@@ -599,10 +604,12 @@ function PlayerPageBody({
         }
       })
       .catch(() => {
-        if (!request.signal.aborted) setFetchedSeries({ id: seriesId });
+        if (!cancelled) setFetchedSeries({ id: seriesId });
       });
-    return () => request.abort();
-  }, [seriesId, resolvedSeries]);
+    return () => {
+      cancelled = true;
+    };
+  }, [seriesId, resolvedSeries, queryCache]);
 
   const signedArtwork =
     cachedSeries?.artwork_urls?.poster ||
@@ -633,6 +640,10 @@ function PlayerPageBody({
   const danmaku = useDanmaku(danmakuTarget, danmakuAutoEnable);
   const canUseDanmaku = Boolean(session && (danmakuMovie || seriesId));
 
+  const plannedSubtitleInitialSec = session
+    ? controller.toElementSec(controller.getLatestPositionMs())
+    : 0;
+
   const { vttBlobUrl, primaryVttLines, resolvedSubtitleKind } = useSubtitleRenderer({
     videoRef,
     assContainerRef,
@@ -640,6 +651,7 @@ function PlayerPageBody({
     session,
     selectedSubIdx,
     localSubtitle,
+    initialTimeSec: plannedSubtitleInitialSec,
     subtitleOffsetMs: computeSubtitleOffsetMs(session, subtitleOffsetMs, {
       isLocal: Boolean(localSubtitle),
     }),
@@ -686,6 +698,7 @@ function PlayerPageBody({
   } = useUpNextAndMarkers({
     itemId,
     session,
+    initialAutoSkip,
     nextEpisode,
     loading,
     error,
@@ -1392,6 +1405,7 @@ function PlayerPageBody({
                 ref={videoRef}
                 className={`player-video ${videoFit !== 'contain' ? `player-video--${videoFit}` : ''}`}
                 playsInline
+                preload="metadata"
                 onPointerDown={handleVideoPointerDown}
                 onPointerMove={handleVideoPointerMove}
                 onPointerUp={handleVideoPointerUpOrCancel}

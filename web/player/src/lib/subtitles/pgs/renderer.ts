@@ -26,6 +26,7 @@ import type { GpuCompositorBackend, SubtitleBitmapItem } from '../gpuCompositor.
 export { computeVideoContentRect, type SubtitleVideoFitMode, type VideoContentRect };
 
 export const DEFAULT_PGS_DECODED_CUE_CACHE_SIZE = 12;
+export const DEFAULT_PGS_SEEK_DEBOUNCE_MS = 150;
 const PGS_WINDOW_BACKOFF_BASE_MS = 1000;
 const PGS_WINDOW_BACKOFF_MAX_MS = 30_000;
 
@@ -84,6 +85,7 @@ export interface PgsTrackSourceOptions {
   readonly manifestUrl?: string;
   readonly resolveWindowUrl?: (rawUrl: string) => string;
   readonly maxCachedCues?: number;
+  readonly seekDebounceMs?: number;
   readonly workerClient?: BitmapDecodeWorkerClient;
   readonly now?: () => number;
 }
@@ -144,6 +146,7 @@ export class PgsTrackSource implements BitmapTrackSource {
   private readonly usesSharedWorker: boolean;
   private readonly decodedCueCache: DecodedCueLru<string, CachedPgsCueEntry>;
   private readonly now: () => number;
+  private readonly seekDebounceMs: number;
 
   private ctx: BitmapTrackSourceContext | null = null;
   private fullTrack: ParsedPgsTrack | null = null;
@@ -154,6 +157,9 @@ export class PgsTrackSource implements BitmapTrackSource {
   private readonly failedWindows = new Map<number, FailedPgsWindowState>();
   private readonly failedCueKeys = new Set<string>();
   private lastCheckedWinIdx = -1;
+  private prefetchedNextForWinIdx = -1;
+  private seekDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingSeekTimeSec: number | null = null;
   private nextRetryCheckAtMs = Number.POSITIVE_INFINITY;
   private disposed = false;
 
@@ -162,6 +168,10 @@ export class PgsTrackSource implements BitmapTrackSource {
     this.manifestUrl = options.manifestUrl?.trim() ? options.manifestUrl.trim() : null;
     this.resolveWindowUrl = options.resolveWindowUrl ?? ((raw) => raw);
     this.now = options.now ?? Date.now;
+    this.seekDebounceMs = Math.max(
+      0,
+      options.seekDebounceMs ?? DEFAULT_PGS_SEEK_DEBOUNCE_MS,
+    );
     this.usesSharedWorker = !options.workerClient;
     this.workerClient = options.workerClient ?? acquireSharedBitmapDecodeWorker();
     const configured = options.maxCachedCues ?? DEFAULT_PGS_DECODED_CUE_CACHE_SIZE;
@@ -189,7 +199,9 @@ export class PgsTrackSource implements BitmapTrackSource {
    */
   resetWindowCheck(): void {
     this.lastCheckedWinIdx = -1;
+    this.prefetchedNextForWinIdx = -1;
     this.nextRetryCheckAtMs = Number.POSITIVE_INFINITY;
+    this.clearSeekDebounceTimer();
   }
 
   /**
@@ -294,7 +306,9 @@ export class PgsTrackSource implements BitmapTrackSource {
     if (chunkedReady && this.manifest) {
       const initialSec = ctx.getInitialTimeSec();
       this.lastCheckedWinIdx = this.windowIndexForSec(initialSec);
-      await this.ensureWindowsForTime(initialSec, true);
+      // Fetch only [curWin] on initial startup to avoid TTFF contention;
+      // curWin + 1 is prefetched once playback settles past 50% of curWin.
+      await this.ensureWindowsForTime(initialSec, true, false);
       return;
     }
 
@@ -339,13 +353,40 @@ export class PgsTrackSource implements BitmapTrackSource {
 
     if (this.manifest) {
       const curWin = this.windowIndexForSec(effectiveSec);
-      if (
-        curWin !== this.lastCheckedWinIdx ||
-        (this.nextRetryCheckAtMs !== Number.POSITIVE_INFINITY &&
-          this.now() >= this.nextRetryCheckAtMs)
-      ) {
+      if (curWin !== this.lastCheckedWinIdx) {
+        const prevWin = this.lastCheckedWinIdx;
         this.lastCheckedWinIdx = curWin;
-        void this.ensureWindowsForTime(effectiveSec, false);
+        const shouldDebounce =
+          this.seekDebounceMs > 0 && prevWin !== -1 && !this.loadedWindows.has(curWin);
+        if (shouldDebounce) {
+          this.scheduleWindowEnsure(effectiveSec);
+        } else {
+          this.clearSeekDebounceTimer();
+          const includeNext =
+            !this.inflightWindows.has(curWin) && this.isPastWindowMidpoint(effectiveSec, curWin);
+          if (includeNext) {
+            this.prefetchedNextForWinIdx = curWin;
+          }
+          void this.ensureWindowsForTime(effectiveSec, false, includeNext);
+        }
+      } else if (this.seekDebounceTimer === null) {
+        const needsMidpointPrefetch =
+          curWin !== this.prefetchedNextForWinIdx &&
+          !this.inflightWindows.has(curWin) &&
+          this.isPastWindowMidpoint(effectiveSec, curWin);
+        if (needsMidpointPrefetch) {
+          this.prefetchedNextForWinIdx = curWin;
+          void this.ensureWindowsForTime(effectiveSec, false, true);
+        } else if (
+          this.nextRetryCheckAtMs !== Number.POSITIVE_INFINITY &&
+          this.now() >= this.nextRetryCheckAtMs
+        ) {
+          const includeNext =
+            this.prefetchedNextForWinIdx === curWin ||
+            (!this.inflightWindows.has(curWin) &&
+              this.isPastWindowMidpoint(effectiveSec, curWin));
+          void this.ensureWindowsForTime(effectiveSec, false, includeNext);
+        }
       }
       const winTrack = this.loadedWindows.get(curWin);
       if (!winTrack) {
@@ -578,7 +619,49 @@ export class PgsTrackSource implements BitmapTrackSource {
     return Math.max(0, Math.floor((timeSec * 1000) / this.manifest.window_ms));
   }
 
-  private async ensureWindowsForTime(timeSec: number, awaitCurrent: boolean): Promise<void> {
+  private isPastWindowMidpoint(timeSec: number, winIdx: number): boolean {
+    if (!this.manifest || this.manifest.window_ms <= 0) return false;
+    const offsetMs = timeSec * 1000 - winIdx * this.manifest.window_ms;
+    return offsetMs >= this.manifest.window_ms * 0.5;
+  }
+
+  private clearSeekDebounceTimer(): void {
+    if (this.seekDebounceTimer !== null) {
+      clearTimeout(this.seekDebounceTimer);
+      this.seekDebounceTimer = null;
+    }
+    this.pendingSeekTimeSec = null;
+  }
+
+  private scheduleWindowEnsure(timeSec: number): void {
+    const curWin = this.windowIndexForSec(timeSec);
+    const keepMin = Math.max(0, curWin - 1);
+    const keepMax = curWin + 1;
+    // Immediately cancel stale in-flight fetches outside the new seek neighborhood.
+    for (const [winIdx, ac] of this.inflightWindows) {
+      if (winIdx < keepMin || winIdx > keepMax) {
+        ac.abort();
+        this.inflightWindows.delete(winIdx);
+      }
+    }
+    this.pendingSeekTimeSec = timeSec;
+    if (this.seekDebounceTimer !== null) {
+      clearTimeout(this.seekDebounceTimer);
+    }
+    this.seekDebounceTimer = setTimeout(() => {
+      this.seekDebounceTimer = null;
+      const targetSec = this.pendingSeekTimeSec;
+      this.pendingSeekTimeSec = null;
+      if (this.disposed || targetSec === null) return;
+      void this.ensureWindowsForTime(targetSec, false, false);
+    }, this.seekDebounceMs);
+  }
+
+  private async ensureWindowsForTime(
+    timeSec: number,
+    awaitCurrent: boolean,
+    includeNext: boolean,
+  ): Promise<void> {
     if (!this.manifest || this.disposed) return;
     const curWin = this.windowIndexForSec(timeSec);
     const keepMin = Math.max(0, curWin - 1);
@@ -607,7 +690,7 @@ export class PgsTrackSource implements BitmapTrackSource {
     }
 
     const nowMs = this.now();
-    const targets = [curWin, curWin + 1];
+    const targets = includeNext ? [curWin, curWin + 1] : [curWin];
     let curPromise: Promise<void> | null = null;
     for (const winIdx of targets) {
       if (!this.manifestWindowSet.has(winIdx)) continue;
@@ -666,7 +749,9 @@ export class PgsTrackSource implements BitmapTrackSource {
       this.failedWindows.delete(winIdx);
       this.recomputeNextRetryCheckAtMs();
       this.loadedWindows.set(winIdx, parsed);
-      ctx.requestRepaint(true);
+      if (winIdx === this.lastCheckedWinIdx) {
+        ctx.requestRepaint(true);
+      }
     } catch {
       if (!this.disposed && !ac.signal.aborted && !ctx.signal.aborted) {
         this.recordFailedWindow(winIdx, false);
@@ -687,6 +772,8 @@ export interface PgsCanvasRendererOptions {
   readonly url: string;
   readonly manifestUrl?: string;
   readonly resolveWindowUrl?: (rawUrl: string) => string;
+  readonly initialTimeSec?: number;
+  readonly seekDebounceMs?: number;
   readonly timeOffsetMs?: number;
   readonly videoFit?: SubtitleVideoFitMode;
   readonly brightness?: number;
@@ -701,11 +788,13 @@ export class PgsCanvasRenderer {
       url: options.url,
       manifestUrl: options.manifestUrl,
       resolveWindowUrl: options.resolveWindowUrl,
+      seekDebounceMs: options.seekDebounceMs,
     });
     this.overlay = new BitmapSubtitleOverlayRenderer({
       video: options.video,
       canvas: options.canvas,
       source: this.source,
+      initialTimeSec: options.initialTimeSec,
       timeOffsetMs: options.timeOffsetMs,
       videoFit: options.videoFit,
       brightness: options.brightness,

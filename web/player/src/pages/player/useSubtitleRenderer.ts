@@ -17,6 +17,7 @@ export interface UseSubtitleRendererOptions {
   session: PlaybackSessionResponse | null;
   selectedSubIdx: number;
   localSubtitle: LocalSubtitleTrack | null;
+  initialTimeSec?: number;
   subtitleOffsetMs: number;
   subBottomOffset: number;
   videoFit?: SubtitleVideoFitMode;
@@ -35,6 +36,7 @@ export function useSubtitleRenderer({
   session,
   selectedSubIdx,
   localSubtitle,
+  initialTimeSec,
   subtitleOffsetMs,
   subBottomOffset,
   videoFit,
@@ -49,6 +51,8 @@ export function useSubtitleRenderer({
   const [vttBlobUrl, setVttBlobUrl] = useState<string>('');
   const [primaryVttLines, setPrimaryVttLines] = useState<readonly string[]>(EMPTY_VTT_LINES);
 
+  const initialTimeSecRef = useRef<number>(initialTimeSec ?? 0);
+  initialTimeSecRef.current = initialTimeSec ?? 0;
   const subtitleOffsetMsRef = useRef<number>(subtitleOffsetMs);
   subtitleOffsetMsRef.current = subtitleOffsetMs;
   const subBottomOffsetRef = useRef<number>(subBottomOffset);
@@ -115,6 +119,7 @@ export function useSubtitleRenderer({
           video,
           assHost,
           bitmapCanvas,
+          initialTimeSec: initialTimeSecRef.current,
           offsetMs: subtitleOffsetMsRef.current,
           bottomOffset: subBottomOffsetRef.current,
           videoFit: videoFitRef.current,

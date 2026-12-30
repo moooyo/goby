@@ -533,8 +533,33 @@ func (s *Service) buildTranscodeAudioRenditions(
 			targetChannels = audio.AudioChannels
 		}
 	}
+	isCopyEligible := func(index int, codec string, channels int) bool {
+		primary := index == selectedAudioIdx
+		if primary && claims.AudioMode == string(playback.TrackActionTranscode) {
+			return false
+		}
+		if primary && claims.AudioMode == string(playback.TrackActionCopy) {
+			return true
+		}
+		if targetAudioCodec != "copy" && hwspec.NormalizeCodec(codec) != targetAudioCodec {
+			return false
+		}
+		if targetChannels > 0 && channels > targetChannels {
+			return false
+		}
+		return true
+	}
+
+	hasCopyEligible := false
+	for _, tr := range asset.AudioTracks {
+		if isCopyEligible(tr.Index, tr.Codec, tr.Channels) {
+			hasCopyEligible = true
+			break
+		}
+	}
+
 	var cached *cachedMediaIndex
-	if tryIndex && claims.AudioMode != ticket.AudioModeEncodeAll && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+	if tryIndex && hasCopyEligible && claims.AudioMode != ticket.AudioModeEncodeAll && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
 		cached, _ = s.getOrLoadIndex(ctx, asset)
 	}
 	streams := make([]playback.AudioStream, 0, len(asset.AudioTracks))
@@ -549,16 +574,7 @@ func (s *Service) buildTranscodeAudioRenditions(
 		encodeCodec = ""
 	}
 	tracks := playback.BuildWindowAudioTracks(streams, selectedAudioIdx, encodeCodec, targetChannels, func(st playback.AudioStream) string {
-		if cached == nil {
-			return ""
-		}
-		primary := st.Index == selectedAudioIdx
-		if primary && claims.AudioMode == string(playback.TrackActionTranscode) {
-			return ""
-		}
-		if !(primary && claims.AudioMode == string(playback.TrackActionCopy)) &&
-			((targetAudioCodec != "copy" && hwspec.NormalizeCodec(st.Codec) != targetAudioCodec) ||
-				(targetChannels > 0 && st.Channels > targetChannels)) {
+		if cached == nil || !isCopyEligible(st.Index, st.Codec, st.Channels) {
 			return ""
 		}
 		pos := findAudioTrackPos(cached.index, st.Index)

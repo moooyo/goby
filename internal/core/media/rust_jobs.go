@@ -308,7 +308,7 @@ func RunExtractSubtitles(
 	if pool == nil || !pool.Enabled() {
 		return nil, nil, fmt.Errorf("%w: background helper pool disabled", gpupool.ErrHelperUnavailable)
 	}
-	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, proxy, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInputWithMode(ctx, proxy, backend, relPath, true)
 	if err != nil {
 		return nil, nil, err
 	}

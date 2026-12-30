@@ -250,9 +250,13 @@ export interface SegmentPumpContext {
   readonly markInitSent: () => void;
   readonly waitForBufferBudget: (signal: AbortSignal) => Promise<void>;
   /** Optional lookahead pre-check so WASM lookahead skips speculative fetches that would park over budget. */
-  readonly hasLookaheadBudget?: () => boolean;
+  readonly hasLookaheadBudget?: (curSegDurSec?: number) => boolean;
   readonly waitForQueueHeadroom?: (signal: AbortSignal) => Promise<void>;
-  readonly enqueueAppend: (data: Uint8Array, isInit?: boolean) => void;
+  readonly enqueueAppend: (
+    data: Uint8Array,
+    isInit?: boolean,
+    range?: { readonly startSec?: number; readonly endSec?: number },
+  ) => void;
   readonly getWasmAudioDecoder: () => WasmAudioDecoder;
   /** When true, stream HTTP GBRA chunks progressively to `WasmAudioDecoder.transcodeStream`. */
   readonly streamWasmAudio?: () => boolean;
@@ -353,7 +357,10 @@ export async function runTrackPumpHarness(
     knownTotalSegs: initPos.knownTotalSegs,
     segIdx: initPos.segIdx,
     pendingSeekMs: initPos.pendingSeekMs,
-    parallelCooldownSegs: 0,
+    // Wait until the first segment body of a startup/seek epoch settles before
+    // opening speculative lookahead requests so rapid scene-hunting seeks never
+    // waste 3 speculative segments per intermediate jump.
+    parallelCooldownSegs: 1,
     hasReceivedAnySegment: false,
     lastSegEndMs: null,
   };

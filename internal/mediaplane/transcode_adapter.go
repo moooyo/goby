@@ -214,7 +214,11 @@ func (a *TranscodeAdapter) buildSegmentRequestWithLease(ctx context.Context, req
 	noop := func() {}
 	var openLocalFile func(context.Context) (*os.File, error)
 	if posix, ok := req.Backend.(*storage.POSIXBackend); ok && posix != nil {
-		if _, err := posix.Stat(ctx, req.Asset.RelPath); err != nil {
+		if req.Asset.FileSize <= 0 {
+			if _, err := posix.Stat(ctx, req.Asset.RelPath); err != nil {
+				return compute.SegmentRequest{}, noop, err
+			}
+		} else if _, err := storage.CleanRelPath(req.Asset.RelPath); err != nil {
 			return compute.SegmentRequest{}, noop, err
 		}
 		relPath := req.Asset.RelPath
