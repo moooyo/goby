@@ -6,9 +6,10 @@ import (
 )
 
 const (
-	// DefaultHeadWindowCacheBytes bounds total RAM held by HeadWindowCache (16 MiB
-	// = 256 files × 64 KiB head windows).
-	DefaultHeadWindowCacheBytes = 16 << 20
+	// DefaultHeadWindowCacheBytes bounds total RAM held by HeadWindowCache (32 MiB
+	// = 512 files × 64 KiB head windows) so Phase 1 scans overlap cleanly with
+	// per-batch Phase 2 AssetLocalIngestSweeper wakes.
+	DefaultHeadWindowCacheBytes = 32 << 20
 	// MaxHeadWindowEntryBytes caps a single cached file head prefix at 64 KiB.
 	MaxHeadWindowEntryBytes = 64 << 10
 )

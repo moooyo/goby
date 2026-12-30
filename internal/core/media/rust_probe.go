@@ -138,6 +138,8 @@ func (p *RustMediaProber) probeInternal(
 					if decErr == nil {
 						return facts, nil, extractAttachments, nil
 					}
+				} else if runCtx.Err() != nil {
+					return probe.AssetFacts{}, nil, false, fmt.Errorf("rust_probe: %s: %w", relPath, runCtx.Err())
 				}
 			}
 		}

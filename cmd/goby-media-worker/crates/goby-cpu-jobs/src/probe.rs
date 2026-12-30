@@ -1751,9 +1751,10 @@ fn try_probe_fast_mkv<S: PreadSource + ?Sized>(
     // Pure-Rust single-keyframe HEVC HDR10+ SEI check (1 small pread, zero decoder, zero font I/O).
     if primary_need_hdr10_plus_hevc && !cancel.is_canceled_or_shutdown() {
         if let (Some(v_pos), Some(vt)) = (primary_video_pos, primary_video_track) {
+            let first_cluster = mkv.effective_first_cluster_offset(file);
             if let Ok(Some((_, kf_bytes))) = mkv.sample_cluster_keyframe_and_audio(
                 file,
-                mkv.first_cluster_offset,
+                first_cluster,
                 vt,
                 true,
                 None,

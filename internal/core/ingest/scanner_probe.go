@@ -177,6 +177,9 @@ func (s *Scanner) probeAndUpsert(
 				stats.JobsEnqueued += inserted
 				recordTouchedItemIDs(records, touchedItemIDs)
 				recordSeenAssetIDs(records, seenIDs)
+				if !s.cfg.SyncProbe && len(records) > 0 && s.cfg.OnLocalIngestPending != nil {
+					s.cfg.OnLocalIngestPending()
+				}
 				continue
 			}
 
@@ -185,6 +188,9 @@ func (s *Scanner) probeAndUpsert(
 				flushErr = err
 				cancelWorkers()
 				continue
+			}
+			if !s.cfg.SyncProbe && len(batch) > 0 && s.cfg.OnLocalIngestPending != nil {
+				s.cfg.OnLocalIngestPending()
 			}
 			if len(pendingJobs) > 0 {
 				if err := s.enqueueJobs(ctx, target.LibraryID, pendingJobs, stats); err != nil {

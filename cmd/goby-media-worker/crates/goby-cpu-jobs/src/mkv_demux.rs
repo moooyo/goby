@@ -507,6 +507,19 @@ impl ParsedMkv {
                 }
                 ID_ATTACHMENTS if attachments_span.is_none() => {
                     attachments_span = Some((body_off, elem_end));
+                    // When SeekHead, Info, and Tracks are already parsed and an
+                    // inline Attachments block extends past the initial 64 KiB
+                    // head window (e.g. multi-MiB embedded fonts before Cluster 0),
+                    // stop walking inline elements instead of seeking past the
+                    // fonts just to spot ID_CLUSTER. Step 4 still checks SeekHead
+                    // for Chapters, and Cluster 0 resolves lazily when needed.
+                    if info_parsed.is_some()
+                        && tracks_parsed.is_some()
+                        && !seek_targets.is_empty()
+                        && elem_end > 64 * 1024
+                    {
+                        break;
+                    }
                     reader.seek_to(elem_end);
                 }
                 _ => {
@@ -598,7 +611,13 @@ impl ParsedMkv {
             &mut deferred_seekheads,
         )?;
 
-        while (info_parsed.is_none() || tracks_parsed.is_none())
+        // Follow chained SeekHeads (only present in legacy multi-SeekHead MKVs)
+        // when any probe-visible section (Info, Tracks, Chapters, Attachments)
+        // has not yet been located so we never silently drop EOF chapters/fonts.
+        while (info_parsed.is_none()
+            || tracks_parsed.is_none()
+            || chapters_raw.is_none()
+            || (attachments_span.is_none() && attachments_elem_offset.is_none()))
             && !deferred_seekheads.is_empty()
             && visited_seekheads.len() < 4
         {
@@ -811,13 +830,18 @@ impl ParsedMkv {
         Some(None)
     }
 
-    fn effective_first_cluster_offset<S: PreadSource + ?Sized>(&self, file: &S) -> u64 {
+    pub(crate) fn effective_first_cluster_offset<S: PreadSource + ?Sized>(&self, file: &S) -> u64 {
         if self.first_cluster_offset < self.segment_end {
             return self.first_cluster_offset;
         }
         if let Some(cues) = self.ensure_cues(file) {
             if let Some(min_off) = cues.iter().map(|c| c.cluster_file_offset).min() {
                 return min_off;
+            }
+        }
+        if let Some((_, att_end)) = self.attachments_span {
+            if att_end < self.segment_end {
+                return att_end;
             }
         }
         self.segment_data_offset
@@ -6516,5 +6540,174 @@ mod tests {
         let no_vui = parse_hevc_hvcc_sps_facts(&build_hvcc(None, 2)).expect("parse no-vui sps");
         assert!(no_vui.vui_parsed);
         assert_eq!(no_vui.color_info, None);
+    }
+
+    #[test]
+    fn mkv_parse_headers_stops_at_large_inline_attachments_and_follows_chained_seekhead() {
+        use std::sync::Mutex;
+
+        struct RecordingSource {
+            data: Vec<u8>,
+            max_offset: Mutex<u64>,
+        }
+        impl PreadSource for RecordingSource {
+            fn read_at_pos(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+                let start = (offset as usize).min(self.data.len());
+                let n = buf.len().min(self.data.len() - start);
+                buf[..n].copy_from_slice(&self.data[start..start + n]);
+                let mut m = self.max_offset.lock().unwrap();
+                *m = (*m).max(offset.saturating_add(n as u64));
+                Ok(n)
+            }
+        }
+
+        let build_seek_entry = |id: u32, rel_pos: u64| -> Vec<u8> {
+            let id_bytes = id.to_be_bytes();
+            let first_nz = id_bytes.iter().position(|&b| b != 0).unwrap_or(3);
+            ebml_elem(
+                ID_SEEK,
+                &[
+                    ebml_elem(ID_SEEK_ID, &id_bytes[first_nz..]),
+                    ebml_uint(ID_SEEK_POSITION, rel_pos),
+                ]
+                .concat(),
+            )
+        };
+
+        let ebml_hdr = ebml_elem(ID_EBML, &ebml_elem(ID_DOC_TYPE, b"matroska"));
+        let info = ebml_elem(
+            ID_INFO,
+            &[
+                ebml_uint(ID_TIMECODE_SCALE, 1_000_000),
+                ebml_elem(ID_DURATION, &10_000.0f64.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let tracks = ebml_elem(
+            ID_TRACKS,
+            &ebml_elem(
+                ID_TRACK_ENTRY,
+                &[
+                    ebml_uint(ID_TRACK_NUMBER, 1),
+                    ebml_uint(ID_TRACK_TYPE, 1),
+                    ebml_elem(ID_CODEC_ID, b"V_MPEG4/ISO/AVC"),
+                    ebml_elem(
+                        ID_VIDEO,
+                        &[
+                            ebml_uint(ID_PIXEL_WIDTH, 1280),
+                            ebml_uint(ID_PIXEL_HEIGHT, 720),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+        );
+        let cluster = ebml_elem(
+            ID_CLUSTER,
+            &[
+                ebml_uint(ID_CLUSTER_TIMECODE, 0),
+                ebml_elem(ID_SIMPLE_BLOCK, &vec![0x81u8; 32 * 1024]),
+            ]
+            .concat(),
+        );
+
+        // Case A: SeekHead + Info + Tracks + 256 KiB inline Attachments + Cluster.
+        // Header-only parse must NOT seek past the 256 KiB Attachments payload!
+        let big_att = ebml_elem(
+            ID_ATTACHMENTS,
+            &ebml_elem(
+                ID_ATTACHED_FILE,
+                &[
+                    ebml_elem(ID_FILE_NAME, b"Font.ttf"),
+                    ebml_elem(ID_FILE_MIME_TYPE, b"font/ttf"),
+                    ebml_elem(ID_FILE_DATA, &vec![b'F'; 256 * 1024]),
+                ]
+                .concat(),
+            ),
+        );
+        let sh_a = ebml_elem(ID_SEEK_HEAD, &build_seek_entry(ID_INFO, 64));
+        let mut seg_a = Vec::new();
+        seg_a.extend_from_slice(&sh_a);
+        seg_a.extend_from_slice(&info);
+        seg_a.extend_from_slice(&tracks);
+        seg_a.extend_from_slice(&big_att);
+        seg_a.extend_from_slice(&cluster);
+        let mut full_a = ebml_hdr.clone();
+        full_a.extend_from_slice(&ebml_elem(ID_SEGMENT, &seg_a));
+        let src_a = RecordingSource {
+            data: full_a.clone(),
+            max_offset: Mutex::new(0),
+        };
+        let mkv_a = ParsedMkv::parse_headers(&src_a, full_a.len() as u64).expect("parse_headers A");
+        assert!(mkv_a.has_attachments_section());
+        assert!(
+            *src_a.max_offset.lock().unwrap() <= 64 * 1024,
+            "inline large Attachments must not trigger seek past 64 KiB: {}",
+            *src_a.max_offset.lock().unwrap()
+        );
+
+        // Case B: Chained SeekHead #2 at EOF holding Chapters & Attachments.
+        // parse_headers must follow SeekHead #2 so neither Chapters nor Attachments is dropped.
+        let chapter_atom = ebml_elem(
+            0xB6, // ChapterAtom
+            &[
+                ebml_uint(0x91, 0),            // ChapterTimeStart = 0ns
+                ebml_uint(0x92, 5_000_000_000), // ChapterTimeEnd = 5s
+                ebml_elem(0x80, &ebml_elem(0x85, b"Opening")), // ChapterDisplay -> ChapString
+            ]
+            .concat(),
+        );
+        let chapters = ebml_elem(ID_CHAPTERS, &ebml_elem(0x45B9, &chapter_atom)); // EditionEntry
+        let small_att = ebml_elem(
+            ID_ATTACHMENTS,
+            &ebml_elem(
+                ID_ATTACHED_FILE,
+                &[
+                    ebml_elem(ID_FILE_NAME, b"EOF.ttf"),
+                    ebml_elem(ID_FILE_MIME_TYPE, b"font/ttf"),
+                    ebml_elem(ID_FILE_DATA, b"EOF_FONT"),
+                ]
+                .concat(),
+            ),
+        );
+        let sh1_slot_len = 64u64;
+        let chap_rel = sh1_slot_len + info.len() as u64 + tracks.len() as u64 + cluster.len() as u64;
+        let att_rel = chap_rel + chapters.len() as u64;
+        let sh2_rel = att_rel + small_att.len() as u64;
+        let sh2 = ebml_elem(
+            ID_SEEK_HEAD,
+            &[
+                build_seek_entry(ID_CHAPTERS, chap_rel),
+                build_seek_entry(ID_ATTACHMENTS, att_rel),
+            ]
+            .concat(),
+        );
+        let mut sh1 = ebml_elem(ID_SEEK_HEAD, &build_seek_entry(ID_SEEK_HEAD, sh2_rel));
+        let pad_need = (sh1_slot_len as usize) - sh1.len();
+        // Valid Matroska Void element (ID 0xEC) for exact alignment.
+        sh1.extend_from_slice(&ebml_elem(0xEC, &vec![0u8; pad_need - 2]));
+        assert_eq!(sh1.len(), sh1_slot_len as usize);
+        let mut seg_b = Vec::new();
+        seg_b.extend_from_slice(&sh1);
+        seg_b.extend_from_slice(&info);
+        seg_b.extend_from_slice(&tracks);
+        seg_b.extend_from_slice(&cluster);
+        seg_b.extend_from_slice(&chapters);
+        seg_b.extend_from_slice(&small_att);
+        seg_b.extend_from_slice(&sh2);
+        let mut full_b = ebml_hdr;
+        full_b.extend_from_slice(&ebml_elem(ID_SEGMENT, &seg_b));
+        let src_b = RecordingSource {
+            data: full_b.clone(),
+            max_offset: Mutex::new(0),
+        };
+        let mkv_b = ParsedMkv::parse_headers(&src_b, full_b.len() as u64).expect("parse_headers B");
+        assert_eq!(mkv_b.chapters.len(), 1);
+        assert_eq!(mkv_b.chapters[0].title, "Opening");
+        assert!(mkv_b.has_attachments_section());
+        let atts_b = mkv_b.ensure_attachments(&src_b).expect("lazy EOF attachments");
+        assert_eq!(atts_b.len(), 1);
+        assert_eq!(atts_b[0].filename, "EOF.ttf");
     }
 }

@@ -3,12 +3,14 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/pg/pgtest"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 func TestComputeFingerprintWithHeadParityAndPrefix(t *testing.T) {
@@ -158,5 +160,40 @@ func TestPG17UpdateAssetProbeFactsCoalescesFontsLocalIngestAndSkipsSearchTouch(t
 	atts, err := pg.DecodeAssetAttachments(attsRaw)
 	if err != nil || len(atts) != 1 || atts[0].Filename != "AnimeFont.ttf" || atts[0].BlobKey != fontBlob {
 		t.Fatalf("attachments = (%+v, %v), want AnimeFont.ttf", atts, err)
+	}
+}
+
+func TestScannerWakesLocalIngestSweeperPerBatch(t *testing.T) {
+	repo := newMemoryRepo()
+	var wakes atomic.Int32
+	scanner := NewScanner(repo, nil, nil, ScannerConfig{
+		Workers:   2,
+		BatchSize: 2,
+		OnLocalIngestPending: func() {
+			wakes.Add(1)
+		},
+	})
+	be := storage.NewMemoryBackend()
+	t0 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC).UnixNano()
+	for i := 1; i <= 5; i++ {
+		name := "Movies/Film " + string(rune('0'+i)) + " (2025)/Film " + string(rune('0'+i)) + " (2025).mkv"
+		if err := be.Put(name, []byte("mkv-bytes"), t0, ""); err != nil {
+			t.Fatalf("Put(%s): %v", name, err)
+		}
+	}
+	stats, err := scanner.ScanLibrary(context.Background(), LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   be,
+	})
+	if err != nil {
+		t.Fatalf("ScanLibrary: %v", err)
+	}
+	if stats.Upserted != 5 {
+		t.Fatalf("Upserted = %d, want 5", stats.Upserted)
+	}
+	// 5 files with BatchSize=2 commits 3 batches -> at least 3 per-batch wakes!
+	if got := wakes.Load(); got < 3 {
+		t.Fatalf("OnLocalIngestPending wakes = %d, want >= 3 (per-batch overlap)", got)
 	}
 }
