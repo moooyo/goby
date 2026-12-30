@@ -383,17 +383,36 @@ impl PreadSource for LoopbackRangeSource {
             return Ok(want);
         }
 
+        // Helper closure: find the longest cached prefix at `offset` across the
+        // pinned head window and sliding window, returning `(from_head, rel, len)`.
+        let cached_prefix = |head: &[u8], win_start: u64, win: &[u8]| -> Option<(bool, usize, usize)> {
+            let head_avail = if offset < head.len() as u64 {
+                ((head.len() as u64 - offset) as usize).min(want)
+            } else {
+                0
+            };
+            let w_end = win_start.saturating_add(win.len() as u64);
+            let win_avail = if !win.is_empty() && offset >= win_start && offset < w_end {
+                ((w_end - offset) as usize).min(want)
+            } else {
+                0
+            };
+            if head_avail == 0 && win_avail == 0 {
+                None
+            } else if head_avail >= win_avail {
+                Some((true, offset as usize, head_avail))
+            } else {
+                Some((false, (offset - win_start) as usize, win_avail))
+            }
+        };
+
         // 2. Small read (<= 64 KiB): fetch a 64 KiB window into RAM so nearby
-        //    header reads coalesce into a single HTTP Range GET.
+        //    header reads coalesce into a single HTTP Range GET. If a cached
+        //    prefix already covers the start of this read (e.g. crossing the
+        //    64 KiB head/window boundary), copy it first and fetch only the tail.
         if want <= WINDOW_BYTES {
             let pin_head = inner.head_buf.is_empty()
                 && offset.saturating_add(want as u64) <= WINDOW_BYTES as u64;
-            let fetch_start = if pin_head { 0 } else { offset };
-            let fetch_end = fetch_start
-                .saturating_add(WINDOW_BYTES as u64)
-                .min(self.file_size)
-                - 1;
-            let fetch_len = (fetch_end - fetch_start + 1) as usize;
             let HttpRangeInner {
                 stream,
                 head_buf,
@@ -401,6 +420,8 @@ impl PreadSource for LoopbackRangeSource {
                 win_buf,
             } = &mut *inner;
             if pin_head {
+                let fetch_end = (WINDOW_BYTES as u64).min(self.file_size) - 1;
+                let fetch_len = (fetch_end + 1) as usize;
                 head_buf.resize(fetch_len, 0);
                 match self.fetch_range(stream, 0, fetch_end, head_buf) {
                     Ok(n) => {
@@ -416,14 +437,30 @@ impl PreadSource for LoopbackRangeSource {
                     }
                 }
             }
+
+            let mut prefix_len = 0usize;
+            if let Some((from_head, rel, avail)) = cached_prefix(head_buf, *win_start, win_buf) {
+                if from_head {
+                    buf[..avail].copy_from_slice(&head_buf[rel..rel + avail]);
+                } else {
+                    buf[..avail].copy_from_slice(&win_buf[rel..rel + avail]);
+                }
+                prefix_len = avail;
+            }
+            let fetch_start = offset + prefix_len as u64;
+            let fetch_end = fetch_start
+                .saturating_add(WINDOW_BYTES as u64)
+                .min(self.file_size)
+                - 1;
+            let fetch_len = (fetch_end - fetch_start + 1) as usize;
             win_buf.resize(fetch_len, 0);
-            match self.fetch_range(stream, offset, fetch_end, win_buf) {
+            match self.fetch_range(stream, fetch_start, fetch_end, win_buf) {
                 Ok(n) => {
                     win_buf.truncate(n);
-                    *win_start = offset;
-                    let to_copy = want.min(n);
-                    buf[..to_copy].copy_from_slice(&win_buf[..to_copy]);
-                    return Ok(to_copy);
+                    *win_start = fetch_start;
+                    let rem_copy = (want - prefix_len).min(n);
+                    buf[prefix_len..prefix_len + rem_copy].copy_from_slice(&win_buf[..rem_copy]);
+                    return Ok(prefix_len + rem_copy);
                 }
                 Err(e) => {
                     win_buf.clear();
@@ -432,9 +469,20 @@ impl PreadSource for LoopbackRangeSource {
             }
         }
 
-        // 3. Large read (> 64 KiB): fetch exact requested range directly without
+        // 3. Large read (> 64 KiB): reuse any cached prefix in `head_buf` or
+        //    `win_buf`, then fetch only the uncached suffix directly without
         //    clobbering the small header window.
         let mut total = 0usize;
+        if let Some((from_head, rel, avail)) =
+            cached_prefix(&inner.head_buf, inner.win_start, &inner.win_buf)
+        {
+            if from_head {
+                buf[..avail].copy_from_slice(&inner.head_buf[rel..rel + avail]);
+            } else {
+                buf[..avail].copy_from_slice(&inner.win_buf[rel..rel + avail]);
+            }
+            total = avail;
+        }
         while total < want {
             let cur_off = offset + total as u64;
             let end = offset + want as u64 - 1;
@@ -460,6 +508,7 @@ mod tests {
         url: String,
         head_count: Arc<AtomicUsize>,
         get_count: Arc<AtomicUsize>,
+        bytes_served: Arc<AtomicUsize>,
         conn_count: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
         handle: Option<thread::JoinHandle<()>>,
@@ -477,11 +526,13 @@ mod tests {
 
             let head_count = Arc::new(AtomicUsize::new(0));
             let get_count = Arc::new(AtomicUsize::new(0));
+            let bytes_served = Arc::new(AtomicUsize::new(0));
             let conn_count = Arc::new(AtomicUsize::new(0));
             let stop = Arc::new(AtomicBool::new(false));
 
             let hc = Arc::clone(&head_count);
             let gc = Arc::clone(&get_count);
+            let bs = Arc::clone(&bytes_served);
             let cc = Arc::clone(&conn_count);
             let st = Arc::clone(&stop);
 
@@ -551,6 +602,7 @@ mod tests {
                                         }
                                     }
                                     let slice = &payload[start..=end];
+                                    bs.fetch_add(slice.len(), Ordering::SeqCst);
                                     let conn_hdr = if close_after_first_get && n_get == 1 {
                                         "close"
                                     } else {
@@ -589,6 +641,7 @@ mod tests {
                 url: format!("http://{}/range/testnonce", addr),
                 head_count,
                 get_count,
+                bytes_served,
                 conn_count,
                 stop,
                 handle: Some(handle),
@@ -696,5 +749,54 @@ mod tests {
         assert_eq!(big.as_slice(), &payload[80_000..220_000]);
         assert!(srv.conn_count.load(Ordering::SeqCst) >= 2);
         assert!(srv.get_count.load(Ordering::SeqCst) >= 4);
+    }
+
+    #[test]
+    fn loopback_range_source_reuses_cached_prefix_on_overlapping_and_large_reads() {
+        let payload: Vec<u8> = (0..300_000u32).map(|i| ((i * 19 + 3) & 0xff) as u8).collect();
+        let srv = MockRangeServer::start(payload.clone(), None, false);
+        let cancel = Arc::new(CancelState::new());
+
+        let src = LoopbackRangeSource::open(&srv.url, cancel).expect("open");
+
+        // 1. Prime head_buf [0..64 KiB) with a 16-byte header peek.
+        let mut hdr = [0u8; 16];
+        read_exact_at(&src, 32, &mut hdr).unwrap();
+        assert_eq!(&hdr, &payload[32..48]);
+        assert_eq!(srv.bytes_served.load(Ordering::SeqCst), WINDOW_BYTES);
+
+        // 2. Large (> 64 KiB) read starting at offset 48 (like a 100 KiB moov/Tracks
+        //    element immediately following its header) must reuse [48..65536) from
+        //    head_buf and only fetch [65536..100048) over HTTP.
+        let big = read_range_at(&src, 48, 100_000).unwrap();
+        assert_eq!(big.as_slice(), &payload[48..100_048]);
+        assert_eq!(
+            srv.bytes_served.load(Ordering::SeqCst),
+            100_048,
+            "large read overlapping head_buf must not re-download the first 64 KiB"
+        );
+
+        // 3. Small read crossing the 64 KiB head_buf boundary copies [60 KiB..64 KiB)
+        //    from head_buf and fetches the sliding window starting at 64 KiB.
+        let cross = read_range_at(&src, (WINDOW_BYTES - 4096) as u64, 8192).unwrap();
+        assert_eq!(
+            cross.as_slice(),
+            &payload[WINDOW_BYTES - 4096..WINDOW_BYTES + 4096]
+        );
+        assert_eq!(
+            srv.bytes_served.load(Ordering::SeqCst),
+            100_048 + WINDOW_BYTES,
+            "boundary-crossing small read must start sliding window at 64 KiB"
+        );
+
+        // 4. Large read overlapping win_buf [64 KiB..128 KiB) must only fetch
+        //    [128 KiB..220_000) over HTTP.
+        let big2 = read_range_at(&src, WINDOW_BYTES as u64 + 1024, 220_000 - (WINDOW_BYTES + 1024)).unwrap();
+        assert_eq!(big2.as_slice(), &payload[WINDOW_BYTES + 1024..220_000]);
+        assert_eq!(
+            srv.bytes_served.load(Ordering::SeqCst),
+            100_048 + WINDOW_BYTES + (220_000 - 2 * WINDOW_BYTES),
+            "large read overlapping win_buf must reuse sliding window prefix"
+        );
     }
 }

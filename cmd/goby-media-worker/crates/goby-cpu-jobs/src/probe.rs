@@ -1,6 +1,7 @@
 use std::ffi::{c_char, c_int};
 use std::io::Write;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::value::RawValue;
@@ -19,8 +20,8 @@ use crate::demux_cache::{
 use crate::extract_subs::{infer_font_mime, write_attachment_record, MAX_ATTACHMENT_BYTES};
 use crate::http_range::LoopbackRangeSource;
 use crate::mkv_demux::{
-    looks_like_ebml, parse_h264_avcc_reorder_frames, parse_hevc_hvcc_reorder_frames,
-    MkvContentEncoding, MkvTrackKind, ParsedMkv,
+    looks_like_ebml, parse_h264_avcc_reorder_frames, parse_hevc_hvcc_sps_facts, MkvContentEncoding,
+    MkvTrackKind, ParsedMkv,
 };
 use crate::mp4_demux::{looks_like_mp4, Mp4TrackKind, ParsedMp4};
 use crate::{cstr_to_string, dict_get_string};
@@ -1124,7 +1125,10 @@ unsafe fn prepare_probe_stream_info(fmt: *mut ffi::AVFormatContext) {
     }
     let raw_format = cstr_to_string((*(*fmt).iformat).name);
     let container = normalize_container(&raw_format);
-    if !matches!(container.as_str(), "mkv" | "webm" | "mp4") {
+    if !matches!(
+        container.as_str(),
+        "mkv" | "webm" | "mp4" | "flac" | "ogg" | "mp3"
+    ) {
         return;
     }
     if !(*fmt).streams.is_null() {
@@ -1170,6 +1174,9 @@ struct VideoBoxFacts {
     chroma: String,
     sps_interlaced: Option<bool>,
     sps_color_info: Option<VideoColorInfo>,
+    /// True when HEVC SPS VUI was parsed cleanly (so `sps_color_info: None`
+    /// definitively means the bitstream omits VUI color signaling).
+    sps_vui_color_known: bool,
     hevc_nal_len_size: Option<usize>,
     header_reorder_depth: i32,
 }
@@ -1348,6 +1355,7 @@ fn parse_video_codec_box_facts(codec: &str, cfg: &[u8], fallback_bd: u8) -> Opti
                 chroma,
                 sps_interlaced,
                 sps_color_info,
+                sps_vui_color_known: true,
                 hevc_nal_len_size: None,
                 header_reorder_depth,
             })
@@ -1376,14 +1384,18 @@ fn parse_video_codec_box_facts(codec: &str, cfg: &[u8], fallback_bd: u8) -> Opti
             let bit_depth = ((cfg[17] & 0x07) as i32) + 8;
             let sps_interlaced = hevc_extradata_interlaced_state(cfg);
             let hevc_nal_len_size = hevc_hvcc_nal_length_size(cfg);
-            let header_reorder_depth = parse_hevc_hvcc_reorder_frames(cfg).unwrap_or(0) as i32;
+            let sps_facts = parse_hevc_hvcc_sps_facts(cfg);
+            let header_reorder_depth = sps_facts.map_or(0, |f| f.reorder_frames as i32);
+            let sps_color_info = sps_facts.and_then(|f| f.color_info);
+            let sps_vui_color_known = sps_facts.is_some_and(|f| f.vui_parsed);
             Some(VideoBoxFacts {
                 profile,
                 codec_level,
                 bit_depth,
                 chroma,
                 sps_interlaced,
-                sps_color_info: None,
+                sps_color_info,
+                sps_vui_color_known,
                 hevc_nal_len_size,
                 header_reorder_depth,
             })
@@ -1430,6 +1442,7 @@ fn parse_video_codec_box_facts(codec: &str, cfg: &[u8], fallback_bd: u8) -> Opti
                 chroma,
                 sps_interlaced: Some(false),
                 sps_color_info: None,
+                sps_vui_color_known: false,
                 hevc_nal_len_size: None,
                 header_reorder_depth: 0,
             })
@@ -1472,6 +1485,7 @@ fn parse_video_codec_box_facts(codec: &str, cfg: &[u8], fallback_bd: u8) -> Opti
                     chroma,
                     sps_interlaced: Some(false),
                     sps_color_info,
+                    sps_vui_color_known: true,
                     hevc_nal_len_size: None,
                     header_reorder_depth: 0,
                 });
@@ -1517,6 +1531,7 @@ fn parse_video_codec_box_facts(codec: &str, cfg: &[u8], fallback_bd: u8) -> Opti
                         chroma: chroma.to_string(),
                         sps_interlaced: Some(false),
                         sps_color_info: None,
+                        sps_vui_color_known: false,
                         hevc_nal_len_size: None,
                         header_reorder_depth: 0,
                     });
@@ -1556,9 +1571,13 @@ fn try_probe_fast_mkv<S: PreadSource + ?Sized>(
                 let codec = normalize_codec_name(&t.codec_name);
                 let box_facts = parse_video_codec_box_facts(&codec, &t.codec_config, t.bit_depth)?;
                 let eff_color = t.color_info.or(box_facts.sps_color_info);
-                // If a 10-bit+ HEVC track omits container Colour, defer to FFmpeg so
-                // SPS VUI PQ/HLG HDR metadata is never missed.
-                if codec == "hevc" && box_facts.bit_depth >= 10 && eff_color.is_none() {
+                // If a 10-bit+ HEVC track omits container Colour AND SPS VUI could
+                // not be parsed cleanly, defer to FFmpeg so PQ/HLG HDR is never missed.
+                if codec == "hevc"
+                    && box_facts.bit_depth >= 10
+                    && eff_color.is_none()
+                    && !box_facts.sps_vui_color_known
+                {
                     return None;
                 }
                 let (color_space, color_transfer) = match eff_color {
@@ -1749,24 +1768,43 @@ fn try_probe_fast_mkv<S: PreadSource + ?Sized>(
         }
     }
 
-    let attachment_count = mkv
-        .attachments
-        .iter()
-        .filter(|a| {
-            !a.filename.is_empty() && a.data_len > 0 && a.data_len <= MAX_ATTACHMENT_BYTES as u64
-        })
-        .count() as i32;
+    // Only scan MKV `Attachments` entries when explicitly requested AND an embedded
+    // ASS subtitle track is present; non-ASS MKVs never seek across 30+ AttachedFile
+    // headers, reporting presence (`1` vs `0`) directly from the header span.
+    let need_inline_fonts = spec.extract_attachments && has_embedded_ass && mkv.has_attachments_section();
+    if spec.head_only && need_inline_fonts {
+        // Never risk partial writes to `out_file` from a 64 KiB head window when
+        // inline font extraction is requested; let caller reopen the full input.
+        return None;
+    }
+    let lazy_attachments = if need_inline_fonts {
+        Some(mkv.ensure_attachments(file)?)
+    } else {
+        None
+    };
+
+    let attachment_count = match lazy_attachments {
+        Some(atts) => atts
+            .iter()
+            .filter(|a| {
+                !a.filename.is_empty() && a.data_len > 0 && a.data_len <= MAX_ATTACHMENT_BYTES as u64
+            })
+            .count() as i32,
+        None => i32::from(mkv.has_attachments_section()),
+    };
 
     // Validate attachment spans before emitting any bytes so we never partially
     // write to `out_file` and then fall back to FFmpeg.
-    if spec.extract_attachments && has_embedded_ass && attachment_count > 0 {
-        for att in &mkv.attachments {
-            if !att.filename.is_empty()
-                && att.data_len > 0
-                && att.data_len <= MAX_ATTACHMENT_BYTES as u64
-                && att.data_offset.saturating_add(att.data_len) > mkv.file_size
-            {
-                return None;
+    if let Some(atts) = lazy_attachments {
+        if attachment_count > 0 {
+            for att in atts {
+                if !att.filename.is_empty()
+                    && att.data_len > 0
+                    && att.data_len <= MAX_ATTACHMENT_BYTES as u64
+                    && att.data_offset.saturating_add(att.data_len) > mkv.file_size
+                {
+                    return None;
+                }
             }
         }
     }
@@ -1775,48 +1813,50 @@ fn try_probe_fast_mkv<S: PreadSource + ?Sized>(
     // subtitle track is present; non-ASS MKVs read ZERO bytes of font payloads.
     if spec.extract_attachments {
         if let Some(out) = out_file {
-            if has_embedded_ass && attachment_count > 0 {
-                let mut buf = Vec::new();
-                for att in &mkv.attachments {
-                    if cancel.is_canceled_or_shutdown() {
-                        return Some((JobResult::canceled(0), None));
-                    }
-                    if att.filename.is_empty()
-                        || att.data_len == 0
-                        || att.data_len > MAX_ATTACHMENT_BYTES as u64
-                    {
-                        continue;
-                    }
-                    buf.resize(att.data_len as usize, 0);
-                    if let Err(e) = read_exact_at(file, att.data_offset, &mut buf) {
-                        return Some((
-                            JobResult::error(
-                                "input_read_failed",
-                                true,
-                                format!("failed to read MKV attachment {}: {}", att.filename, e),
-                            ),
-                            None,
-                        ));
-                    }
-                    let mime = if att.mime_type.is_empty() {
-                        infer_font_mime(&att.filename)
-                    } else {
-                        att.mime_type.as_str()
-                    };
-                    if let Err(e) =
-                        write_attachment_record(out, att.stream_index, &att.filename, mime, &buf)
-                    {
+            if let Some(atts) = lazy_attachments {
+                if attachment_count > 0 {
+                    let mut buf = Vec::new();
+                    for att in atts {
                         if cancel.is_canceled_or_shutdown() {
                             return Some((JobResult::canceled(0), None));
                         }
-                        return Some((
-                            JobResult::error(
-                                "output_write_failed",
-                                true,
-                                format!("failed to write inline probe attachment: {}", e),
-                            ),
-                            None,
-                        ));
+                        if att.filename.is_empty()
+                            || att.data_len == 0
+                            || att.data_len > MAX_ATTACHMENT_BYTES as u64
+                        {
+                            continue;
+                        }
+                        buf.resize(att.data_len as usize, 0);
+                        if let Err(e) = read_exact_at(file, att.data_offset, &mut buf) {
+                            return Some((
+                                JobResult::error(
+                                    "input_read_failed",
+                                    true,
+                                    format!("failed to read MKV attachment {}: {}", att.filename, e),
+                                ),
+                                None,
+                            ));
+                        }
+                        let mime = if att.mime_type.is_empty() {
+                            infer_font_mime(&att.filename)
+                        } else {
+                            att.mime_type.as_str()
+                        };
+                        if let Err(e) =
+                            write_attachment_record(out, att.stream_index, &att.filename, mime, &buf)
+                        {
+                            if cancel.is_canceled_or_shutdown() {
+                                return Some((JobResult::canceled(0), None));
+                            }
+                            return Some((
+                                JobResult::error(
+                                    "output_write_failed",
+                                    true,
+                                    format!("failed to write inline probe attachment: {}", e),
+                                ),
+                                None,
+                            ));
+                        }
                     }
                 }
             }
@@ -1901,7 +1941,11 @@ fn try_probe_fast_mp4<S: PreadSource + ?Sized>(
                 let codec = normalize_codec_name(&t.codec_name);
                 let box_facts = parse_video_codec_box_facts(&codec, &t.codec_config, t.bit_depth)?;
                 let eff_color = t.color_info.or(box_facts.sps_color_info);
-                if codec == "hevc" && box_facts.bit_depth >= 10 && eff_color.is_none() {
+                if codec == "hevc"
+                    && box_facts.bit_depth >= 10
+                    && eff_color.is_none()
+                    && !box_facts.sps_vui_color_known
+                {
                     return None;
                 }
                 let (color_space, color_transfer) = match eff_color {
@@ -2043,15 +2087,18 @@ fn try_probe_fast_mp4<S: PreadSource + ?Sized>(
 
     if primary_need_hdr10_plus_hevc && !cancel.is_canceled_or_shutdown() {
         if let (Some(v_pos), Some(vt)) = (primary_video_pos, primary_video_track) {
-            if let Ok(vtbl) = vt.sample_table() {
-                if let Some(first) = vtbl.samples.first() {
-                    if first.size > 0 && first.size <= 16 * 1024 * 1024 {
-                        let mut buf = vec![0u8; first.size as usize];
-                        if read_exact_at(file, first.offset, &mut buf).is_ok()
-                            && hevc_packet_has_hdr10_plus_sei(&buf, primary_hevc_nal_len_size)
-                        {
-                            streams[v_pos].hdr10_plus = true;
-                        }
+            let first_extent = vt.first_sample_extent.or_else(|| {
+                vt.sample_table()
+                    .ok()
+                    .and_then(|t| t.samples.first().map(|s| (s.offset, s.size)))
+            });
+            if let Some((offset, size)) = first_extent {
+                if size > 0 && size <= 16 * 1024 * 1024 {
+                    let mut buf = vec![0u8; size as usize];
+                    if read_exact_at(file, offset, &mut buf).is_ok()
+                        && hevc_packet_has_hdr10_plus_sei(&buf, primary_hevc_nal_len_size)
+                    {
+                        streams[v_pos].hdr10_plus = true;
                     }
                 }
             }
@@ -2109,12 +2156,135 @@ fn try_probe_fast_mp4<S: PreadSource + ?Sized>(
     })
 }
 
+/// Read-only `PreadSource` backed by a pre-read file head window (e.g. Phase 1
+/// fingerprint's 64 KiB prefix passed via shared `memfd` slab).
+/// Sets `truncated` on any attempt to read past `head.len()` so head-only
+/// probing never silently drops EOF chapters, attachments, or SEI payloads.
+struct HeadOnlyPread<'a> {
+    head: &'a [u8],
+    file_size: u64,
+    truncated: AtomicBool,
+}
+
+impl<'a> HeadOnlyPread<'a> {
+    fn new(head: &'a [u8], file_size: u64) -> Self {
+        Self {
+            head,
+            file_size,
+            truncated: AtomicBool::new(false),
+        }
+    }
+
+    fn was_truncated(&self) -> bool {
+        self.truncated.load(Ordering::Relaxed)
+    }
+}
+
+impl PreadSource for HeadOnlyPread<'_> {
+    fn read_at_pos(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        if buf.is_empty() || offset >= self.file_size {
+            return Ok(0);
+        }
+        let avail_len = self.head.len() as u64;
+        if offset >= avail_len {
+            self.truncated.store(true, Ordering::Relaxed);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "head_only_truncated",
+            ));
+        }
+        let start = offset as usize;
+        let max_want = (self.file_size - offset).min(buf.len() as u64) as usize;
+        let avail = self.head.len() - start;
+        if max_want > avail {
+            self.truncated.store(true, Ordering::Relaxed);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "head_only_truncated",
+            ));
+        }
+        buf[..max_want].copy_from_slice(&self.head[start..start + max_want]);
+        Ok(max_want)
+    }
+}
+
+fn try_probe_from_pread<S: PreadSource + ?Sized>(
+    src: &S,
+    file_size: u64,
+    spec: &ProbeSpec,
+    out_file: Option<&mut JobOutput>,
+    cancel: &Arc<CancelState>,
+) -> Option<(JobResult, Option<serde_json::Value>)> {
+    if file_size < 12 {
+        return None;
+    }
+    let mut magic = [0u8; 16];
+    let probe_len = (file_size as usize).min(magic.len());
+    if read_exact_at(src, 0, &mut magic[..probe_len]).is_err() {
+        if cancel.is_canceled_or_shutdown() {
+            return Some((JobResult::canceled(0), None));
+        }
+        return None;
+    }
+    let head = &magic[..probe_len];
+    if looks_like_ebml(head) {
+        let mkv = match ParsedMkv::parse_headers(src, file_size) {
+            Ok(m) => m,
+            Err(_) => {
+                if cancel.is_canceled_or_shutdown() {
+                    return Some((JobResult::canceled(0), None));
+                }
+                return None;
+            }
+        };
+        return try_probe_fast_mkv(src, &mkv, spec, out_file, cancel);
+    }
+    if looks_like_mp4(head) {
+        let mp4 = match ParsedMp4::parse_for_probe(src, file_size) {
+            Ok(m) => m,
+            Err(_) => {
+                if cancel.is_canceled_or_shutdown() {
+                    return Some((JobResult::canceled(0), None));
+                }
+                return None;
+            }
+        };
+        return try_probe_fast_mp4(src, &mp4, spec, out_file, cancel);
+    }
+    None
+}
+
 fn try_run_probe_fast_rust(
     spec: &ProbeSpec,
     in_source: Option<&JobInput>,
     out_file: Option<&mut JobOutput>,
     cancel: &Arc<CancelState>,
 ) -> Option<(JobResult, Option<serde_json::Value>)> {
+    if spec.head_only {
+        if spec.input_format.is_empty() && !spec.scan_reorder_depth {
+            if let Some(JobInput::Slab(slab)) = in_source {
+                let file_size = u64::try_from(spec.known_file_size).unwrap_or(0);
+                if file_size >= 12 && !slab.is_empty() {
+                    let src = HeadOnlyPread::new(slab.as_slice(), file_size);
+                    if let Some(res) =
+                        try_probe_from_pread(&src, file_size, spec, out_file, cancel)
+                    {
+                        if !src.was_truncated() && res.0.ok {
+                            return Some(res);
+                        }
+                    }
+                }
+            }
+        }
+        return Some((
+            JobResult::error(
+                "need_full_input",
+                true,
+                "head-only probe requires full input",
+            ),
+            None,
+        ));
+    }
     if !spec.input_format.is_empty() || spec.scan_reorder_depth {
         return None;
     }
@@ -2129,43 +2299,7 @@ fn try_run_probe_fast_rust(
             }
         };
         let file_size = src.len();
-        if file_size < 12 {
-            return None;
-        }
-        let mut magic = [0u8; 16];
-        let probe_len = (file_size as usize).min(magic.len());
-        if read_exact_at(&src, 0, &mut magic[..probe_len]).is_err() {
-            if cancel.is_canceled_or_shutdown() {
-                return Some((JobResult::canceled(0), None));
-            }
-            return None;
-        }
-        let head = &magic[..probe_len];
-        if looks_like_ebml(head) {
-            let mkv = match ParsedMkv::parse(&src, file_size) {
-                Ok(m) => m,
-                Err(_) => {
-                    if cancel.is_canceled_or_shutdown() {
-                        return Some((JobResult::canceled(0), None));
-                    }
-                    return None;
-                }
-            };
-            return try_probe_fast_mkv(&src, &mkv, spec, out_file, cancel);
-        }
-        if looks_like_mp4(head) {
-            let mp4 = match ParsedMp4::parse(&src, file_size) {
-                Ok(m) => m,
-                Err(_) => {
-                    if cancel.is_canceled_or_shutdown() {
-                        return Some((JobResult::canceled(0), None));
-                    }
-                    return None;
-                }
-            };
-            return try_probe_fast_mp4(&src, &mp4, spec, out_file, cancel);
-        }
-        return None;
+        return try_probe_from_pread(&src, file_size, spec, out_file, cancel);
     }
     let Some(JobInput::File(file)) = in_source else {
         return None;
@@ -3762,6 +3896,234 @@ mod tests {
                 let fast_pr: ProbeResult = serde_json::from_value(fast_val.unwrap()).unwrap();
                 assert_eq!(fast_pr.container, "mp4");
                 assert!(total_read.load(Ordering::Relaxed) <= 128 * 1024);
+            }
+
+            // 4d. Head-only 64 KiB slab probe (D2-B) succeeds with zero FD open when
+            //     headers fit in 64 KiB and rejects cleanly with `need_full_input` when
+            //     any read would cross past the head buffer.
+            {
+                let mut head_bytes = vec![0u8; 64 * 1024];
+                let mut f = File::open(&mp4_path).unwrap();
+                let full_len = f.metadata().unwrap().len();
+                let n = f.read(&mut head_bytes).unwrap();
+                head_bytes.truncate(n);
+
+                let src = HeadOnlyPread::new(&head_bytes, full_len);
+                let head_spec = ProbeSpec {
+                    job_id: "head-only-mp4".into(),
+                    head_only: true,
+                    known_file_size: full_len as i64,
+                    ..Default::default()
+                };
+                let (res, val) = try_probe_from_pread(&src, full_len, &head_spec, None, &cancel)
+                    .expect("expected head-only fast-start MP4 probe hit");
+                assert!(res.ok && !src.was_truncated());
+                let pr: ProbeResult = serde_json::from_value(val.unwrap()).unwrap();
+                assert_eq!(pr.container, "mp4");
+
+                // Truncated 128-byte buffer must trip `was_truncated()` instead of returning partial facts.
+                let tiny_src = HeadOnlyPread::new(&head_bytes[..128.min(head_bytes.len())], full_len);
+                let tiny_res = try_probe_from_pread(&tiny_src, full_len, &head_spec, None, &cancel);
+                assert!(tiny_res.is_none() || tiny_src.was_truncated());
+            }
+
+            // 4e. Remote pure-Rust analyze_video (D3-A) over LoopbackRangeSource for MKV & MP4.
+            {
+                for (label, path) in [("mkv", &mkv_no_ass), ("mp4", &mp4_path)] {
+                    let (url, _total_read, _range_gets, stop, handle) = serve_file(path);
+                    let bif_out_path = dir.join(format!("remote-{}.bif", label));
+                    let mut out = JobOutput::File(File::create(&bif_out_path).unwrap());
+                    let an_spec = crate::analyze_video::AnalyzeVideoSpec {
+                        job_id: format!("remote-analyze-{}", label),
+                        input_url: url,
+                        generate_bif: true,
+                        interval_ms: 1000,
+                        width: 160,
+                        max_frames: 4,
+                        detect_markers: false,
+                        ..Default::default()
+                    };
+                    let (an_res, an_val) = crate::analyze_video::run_analyze_video(
+                        &an_spec,
+                        None,
+                        Some(&mut out),
+                        &cancel,
+                    );
+                    stop.store(true, Ordering::Relaxed);
+                    let _ = handle.join();
+                    assert!(
+                        an_res.ok,
+                        "remote analyze_video {} failed: {:?}",
+                        label, an_res.message
+                    );
+                    let an_out: crate::analyze_video::AnalyzeVideoOutput =
+                        serde_json::from_value(an_val.unwrap()).unwrap();
+                    assert!(an_out.bif_frames > 0, "expected BIF frames for remote {}", label);
+                }
+            }
+
+            // 4f. Remote pure-Rust header-only extract_subs font extraction (D3-A).
+            {
+                let (url, total_read, range_gets, stop, handle) = serve_file(&mkv_with_ass);
+                let out_path = dir.join("remote-extract-fonts.bin");
+                let mut out = JobOutput::File(File::create(&out_path).unwrap());
+                let es_spec = crate::extract_subs::ExtractSubsSpec {
+                    job_id: "remote-fonts".into(),
+                    input_url: url,
+                    extract_attachments: true,
+                    ..Default::default()
+                };
+                let es_res =
+                    crate::extract_subs::run_extract_subs(&es_spec, None, &mut out, &cancel);
+                stop.store(true, Ordering::Relaxed);
+                let _ = handle.join();
+                assert!(es_res.ok, "remote header-only font extract failed: {:?}", es_res.message);
+                let mut raw = Vec::new();
+                File::open(&out_path).unwrap().read_to_end(&mut raw).unwrap();
+                assert!(raw.len() > font_bytes.len(), "expected extracted font bytes");
+                let read_b = total_read.load(Ordering::Relaxed);
+                let gets = range_gets.load(Ordering::Relaxed);
+                assert!(
+                    read_b <= font_bytes.len() as u64 + 256 * 1024 && gets <= 4,
+                    "header-only remote font extract read {} bytes in {} GETs (font={} B)",
+                    read_b,
+                    gets,
+                    font_bytes.len()
+                );
+            }
+        }
+
+        // 5. MP4 with ALAC secondary audio + embedded JPEG cover-art track (D1-A):
+        //    pure-Rust probe must handle ALAC + cover-art without falling back to FFmpeg.
+        if enc_out.contains(" alac ") {
+            let alac_mp4 = dir.join("alac_with_cover.mp4");
+            let cover_jpg = dir.join("cover.jpg");
+            let jpg_ok = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=blue:s=64x64:d=0.1",
+                    "-frames:v",
+                    "1",
+                    cover_jpg.to_str().unwrap(),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            assert!(jpg_ok, "failed to generate cover.jpg test fixture");
+            let vcodec_name = if enc_out.contains(" libx264 ") {
+                "libx264"
+            } else {
+                "libsvtav1"
+            };
+            let alac_out = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:rate=24:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=1",
+                    "-i",
+                    cover_jpg.to_str().unwrap(),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-map",
+                    "2:v:0",
+                    "-c:v:0",
+                    vcodec_name,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a:0",
+                    "alac",
+                    "-c:v:1",
+                    "copy",
+                    "-disposition:v:1",
+                    "attached_pic",
+                    "-movflags",
+                    "+faststart",
+                    alac_mp4.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run ffmpeg for alac+cover mp4");
+            assert!(
+                alac_out.status.success(),
+                "ffmpeg alac+cover failed: {}",
+                String::from_utf8_lossy(&alac_out.stderr)
+            );
+            let fast_spec = ProbeSpec {
+                job_id: "fast-alac-cover".into(),
+                ..Default::default()
+            };
+            let f_fast = JobInput::File(File::open(&alac_mp4).unwrap());
+            let (fast_res, fast_val) =
+                try_run_probe_fast_rust(&fast_spec, Some(&f_fast), None, &cancel)
+                    .expect("expected pure-Rust fast probe for MP4 with ALAC + cover art");
+            assert!(fast_res.ok);
+            let fast_pr: ProbeResult = serde_json::from_value(fast_val.unwrap()).unwrap();
+            let a = fast_pr
+                .streams
+                .iter()
+                .find(|s| s.kind == "audio")
+                .expect("audio stream");
+            assert_eq!(a.codec, "alac");
+            assert_eq!(a.sample_rate, 48_000);
+            // Cover art must be ignored just like FFmpeg's ATTACHED_PIC discard.
+            assert_eq!(
+                fast_pr.streams.iter().filter(|s| s.kind == "video").count(),
+                1,
+                "cover-art attached_pic track must not be emitted as a video stream"
+            );
+        }
+
+        // 6. 10-bit HEVC with SPS VUI PQ HDR color (when libx265 is installed)
+        let hevc10_mp4 = dir.join("hevc10_vui_hdr.mp4");
+        let hevc_status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=1",
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-x265-params",
+                "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+                "-movflags",
+                "+faststart",
+                hevc10_mp4.to_str().unwrap(),
+            ])
+            .output();
+        if let Ok(out) = hevc_status {
+            if out.status.success() {
+                let fast_spec = ProbeSpec {
+                    job_id: "fast-hevc10".into(),
+                    ..Default::default()
+                };
+                let f_fast = JobInput::File(File::open(&hevc10_mp4).unwrap());
+                let (fast_res, fast_val) =
+                    try_run_probe_fast_rust(&fast_spec, Some(&f_fast), None, &cancel)
+                        .expect("expected pure-Rust fast probe for 10-bit HEVC VUI HDR");
+                assert!(fast_res.ok);
+                let fast_pr: ProbeResult = serde_json::from_value(fast_val.unwrap()).unwrap();
+                let v = fast_pr
+                    .streams
+                    .iter()
+                    .find(|s| s.kind == "video")
+                    .expect("video stream");
+                assert_eq!(v.codec, "hevc");
+                assert_eq!(v.bit_depth, 10);
+                assert_eq!(v.color_space, "bt2020nc");
+                assert_eq!(v.color_transfer, "smpte2084");
             }
         }
 

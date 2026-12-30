@@ -214,6 +214,7 @@ func TestRunMediaAnalysis_SinglePassAnalyzeVideoWithoutRedundantReProbe(t *testi
 			RelPath:     "ep01.mkv",
 			DurationMS:  1_440_000,
 			ProbeSource: probe.SourceRust,
+			Video:       &VideoTrackMeta{Index: 0, Codec: "h264"},
 		},
 		backend: be,
 	}
@@ -566,6 +567,7 @@ func TestRunMediaAnalysis_InlineTimelineSkipsSecondFullFilePass(t *testing.T) {
 			FileSize:      4,
 			DurationMS:    1_440_000,
 			ProbeSource:   probe.SourceRust,
+			Video:         &VideoTrackMeta{Index: 0, Codec: "h264"},
 			AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2}},
 		},
 		backend: be,
@@ -793,6 +795,7 @@ func TestRunMediaAnalysis_NoSilentTimelineFallbackAndSingleInvalidation(t *testi
 			FileSize:      4,
 			DurationMS:    1_440_000,
 			ProbeSource:   probe.SourceRust,
+			Video:         &VideoTrackMeta{Index: 0, Codec: "h264"},
 			AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2}},
 		},
 		backend: be,

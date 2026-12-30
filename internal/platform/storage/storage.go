@@ -34,6 +34,7 @@ var (
 
 type coldOriginDeniedKey struct{}
 type knownSizeKey struct{}
+type knownHeadKey struct{}
 
 // WithKnownSize attaches a caller-known file size (>= 0) to ctx so remote
 // range bridges and OpenReaderAt helpers can skip a redundant Stat/HEAD call.
@@ -57,6 +58,32 @@ func KnownSizeFromContext(ctx context.Context) (int64, bool) {
 		return 0, false
 	}
 	return sz, true
+}
+
+// WithKnownHead attaches a caller-supplied file head prefix ([0, len(head)))
+// (typically the 64 KiB Phase 1 fingerprint head window) so Phase 2 probing and
+// remote range proxies can serve [0, len(head)) directly from RAM without
+// re-opening or re-downloading the first 64 KiB.
+func WithKnownHead(ctx context.Context, head []byte) context.Context {
+	if len(head) == 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, knownHeadKey{}, head)
+}
+
+// KnownHeadFromContext returns a caller-supplied file head prefix attached via WithKnownHead.
+func KnownHeadFromContext(ctx context.Context) ([]byte, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	head, ok := ctx.Value(knownHeadKey{}).([]byte)
+	if !ok || len(head) == 0 {
+		return nil, false
+	}
+	return head, true
 }
 
 // WithColdOriginDenied returns a context that rejects any cold-origin media

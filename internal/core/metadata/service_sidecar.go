@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
@@ -112,7 +113,7 @@ func (s *Service) ImportSidecarWithHints(
 		return StoredMetadata{}, fmt.Errorf("%w: no sidecars adjacent to %q", ErrNotFound, cleanPath)
 	}
 
-	lockedFields, existingArtwork, err := s.loadImportPrecheck(ctx, itemID)
+	lockedFields, existingArtwork, persistedArtStamps, err := s.loadSidecarImportPrecheck(ctx, itemID)
 	if err != nil {
 		return StoredMetadata{}, err
 	}
@@ -146,8 +147,12 @@ func (s *Service) ImportSidecarWithHints(
 		rawArtwork        = make(map[string][]byte)
 		rawArtworkPaths   = make(map[string]string)
 		cachedArtworkKeys = make(map[string]string)
+		nextArtStamps     map[string]PersistedSidecarArtworkStamp
 		artStore          = s.scrapedArtworkStore()
 	)
+	if len(persistedArtStamps) > 0 {
+		nextArtStamps = maps.Clone(persistedArtStamps)
+	}
 
 	for _, metaPath := range metaCands {
 		codecName := sidecarCodecForPath(metaPath)
@@ -157,6 +162,12 @@ func (s *Service) ImportSidecarWithHints(
 		}
 		stamp, hasStamp := sidecarValidStamp(hints.FileStamps, metaPath)
 		if hasStamp {
+			if stamp.Size <= 0 && stamp.MtimeNS > 0 {
+				continue
+			}
+			if stamp.Size > maxSidecarNFOBytes {
+				return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", metaPath, metacodec.ErrPayloadTooLarge)
+			}
 			cacheKey := sidecarNFOCacheKey{
 				backend:   backend,
 				relPath:   metaPath,
@@ -170,7 +181,7 @@ func (s *Service) ImportSidecarWithHints(
 				break
 			}
 		}
-		rc, openErr := backend.OpenRange(ctx, metaPath, 0, 0)
+		rc, openErr := backend.OpenRange(ctx, metaPath, 0, maxSidecarNFOBytes+1)
 		if openErr != nil {
 			if errors.Is(openErr, storage.ErrNotFound) {
 				continue
@@ -209,7 +220,16 @@ func (s *Service) ImportSidecarWithHints(
 		// blobs or repository state.
 		for _, slotDef := range artworkSlots {
 			for _, candPath := range slotDef.candidates {
-				if stamp, hasStamp := sidecarValidStamp(hints.FileStamps, candPath); hasStamp && artStore != nil {
+				stamp, hasStamp := sidecarValidStamp(hints.FileStamps, candPath)
+				if hasStamp {
+					if stamp.Size <= 0 && stamp.MtimeNS > 0 {
+						return StoredMetadata{}, fmt.Errorf("metadata: artwork %q: %w", candPath, ErrInvalidImage)
+					}
+					if stamp.Size > maxArtworkBytes {
+						return StoredMetadata{}, fmt.Errorf("metadata: read artwork %q: file exceeds %d byte limit", candPath, maxArtworkBytes)
+					}
+				}
+				if hasStamp && artStore != nil {
 					artKey := sidecarArtworkCacheKey{
 						store:   artStore,
 						backend: backend,
@@ -219,7 +239,32 @@ func (s *Service) ImportSidecarWithHints(
 					}
 					if cachedBlobKey, hit := s.sidecarArtCache.Get(artKey); hit && blob.IsValidKey(cachedBlobKey) {
 						cachedArtworkKeys[slotDef.slot] = cachedBlobKey
+						if nextArtStamps == nil {
+							nextArtStamps = make(map[string]PersistedSidecarArtworkStamp, 2)
+						}
+						nextArtStamps[slotDef.slot] = PersistedSidecarArtworkStamp{
+							Path:    candPath,
+							Size:    stamp.Size,
+							MtimeNS: stamp.MtimeNS,
+							BlobKey: cachedBlobKey,
+						}
 						break
+					}
+					// Persistent stamp fallback (survives server restarts): when the
+					// walk-observed (path, size, mtime) matches the last imported
+					// sidecar artwork AND catalog_items.artwork[slot] still points to
+					// that blob AND local CAS still has the blob, skip reading cold storage.
+					if prev, ok := persistedArtStamps[slotDef.slot]; ok &&
+						prev.Path == candPath &&
+						prev.Size == stamp.Size &&
+						prev.MtimeNS == stamp.MtimeNS &&
+						blob.IsValidKey(prev.BlobKey) &&
+						existingArtwork[slotDef.slot] == prev.BlobKey {
+						if _, statErr := artStore.Stat(ctx, prev.BlobKey); statErr == nil {
+							cachedArtworkKeys[slotDef.slot] = prev.BlobKey
+							s.sidecarArtCache.Put(artKey, prev.BlobKey)
+							break
+						}
 					}
 				}
 				raw, readErr := readBoundedSidecar(ctx, backend, candPath, maxArtworkBytes)
@@ -281,33 +326,56 @@ func (s *Service) ImportSidecarWithHints(
 						size:    stamp.Size,
 						mtimeNS: stamp.MtimeNS,
 					}, key)
+					if nextArtStamps == nil {
+						nextArtStamps = make(map[string]PersistedSidecarArtworkStamp, 2)
+					}
+					nextArtStamps[slot] = PersistedSidecarArtworkStamp{
+						Path:    candPath,
+						Size:    stamp.Size,
+						MtimeNS: stamp.MtimeNS,
+						BlobKey: key,
+					}
 				}
 			}
 		}
 	}
 
-	return s.updateAndPublish(ctx, itemID, "sidecar", foundMetadata, func(latest StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+	updateCtx := ctx
+	if len(nextArtStamps) > 0 {
+		updateCtx = withSidecarArtworkStamps(ctx, nextArtStamps)
+	}
+	return s.updateAndPublish(updateCtx, itemID, "sidecar", foundMetadata, func(latest StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
 		merged := metacodec.ApplyWithLocks(latest.Canonical, incoming, latest.LockedFields)
 		return merged, latest.LockedFields, nil
 	})
 }
 
-func (s *Service) loadImportPrecheck(ctx context.Context, itemID int64) ([]string, map[string]string, error) {
+func (s *Service) loadSidecarImportPrecheck(ctx context.Context, itemID int64) ([]string, map[string]string, map[string]PersistedSidecarArtworkStamp, error) {
+	if reader, ok := s.repo.(SidecarImportPrecheckReader); ok {
+		locked, artwork, stamps, err := reader.GetSidecarImportPrecheck(ctx, itemID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil, nil, nil, nil
+			}
+			return nil, nil, nil, err
+		}
+		return locked, artwork, stamps, nil
+	}
 	if reader, ok := s.repo.(ImportPrecheckReader); ok {
 		locked, artwork, err := reader.GetImportPrecheck(ctx, itemID)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
-				return nil, nil, nil
+				return nil, nil, nil, nil
 			}
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		return locked, artwork, nil
+		return locked, artwork, nil, nil
 	}
 	existing, err := s.loadOrEmpty(ctx, itemID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return existing.LockedFields, existing.Canonical.Artwork, nil
+	return existing.LockedFields, existing.Canonical.Artwork, nil, nil
 }
 
 func sidecarValidStamp(stamps map[string]SidecarFileStamp, relPath string) (SidecarFileStamp, bool) {

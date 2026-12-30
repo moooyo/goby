@@ -100,8 +100,16 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 		t.Fatalf("pgLibraryAdmin.ListLibraries = %+v, want 1 active lib (id=%d, count=2)", adminLibs, activeLibID)
 	}
 
-	// 2. UpdateAssetProbeFacts adds HEVC 2160p video stream and must stamp
-	// search_updated_at on BOTH ep1 and ep2 (linked via playable_segments).
+	// 2. Verify UpsertBatch stamped search_updated_at on BOTH ep1 and ep2, while
+	// UpdateAssetProbeFacts adds HEVC 2160p video summaries (visible in QueryLongTail
+	// for both ep1 and ep2) WITHOUT falsely re-triggering SearchSync.
+	initialUpserts, _, _, err := catRepo.FetchSearchItemIDsUpdatedSince(ctx, time.Now().UTC().Add(-time.Minute), 100)
+	if err != nil {
+		t.Fatalf("FetchSearchItemIDsUpdatedSince(initial): %v", err)
+	}
+	if !slices.Contains(initialUpserts, ep1ID) || !slices.Contains(initialUpserts, ep2ID) {
+		t.Fatalf("expected initial search_updated_at sweep to include ep1 (%d) and ep2 (%d), got %+v", ep1ID, ep2ID, initialUpserts)
+	}
 	if _, err := fg.Exec(ctx, `UPDATE catalog_items SET search_updated_at = now() - interval '1 hour'`); err != nil {
 		t.Fatalf("backdate search_updated_at: %v", err)
 	}
@@ -118,13 +126,16 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 	if err != nil || !updatedProbe {
 		t.Fatalf("UpdateAssetProbeFacts = (%v, %v, %v), want updated=true", updatedProbe, probeItems, err)
 	}
+	if !slices.Contains(probeItems, ep1ID) || !slices.Contains(probeItems, ep2ID) {
+		t.Fatalf("expected UpdateAssetProbeFacts itemIDs to include ep1 (%d) and ep2 (%d), got %+v", ep1ID, ep2ID, probeItems)
+	}
 
 	upserts, _, _, err := catRepo.FetchSearchItemIDsUpdatedSince(ctx, beforeSeg, 100)
 	if err != nil {
-		t.Fatalf("FetchSearchItemIDsUpdatedSince: %v", err)
+		t.Fatalf("FetchSearchItemIDsUpdatedSince(after probe): %v", err)
 	}
-	if !slices.Contains(upserts, ep2ID) {
-		t.Fatalf("expected search_updated_at sweep to include ep2 (%d), got %+v", ep2ID, upserts)
+	if len(upserts) != 0 {
+		t.Fatalf("UpdateAssetProbeFacts must not falsely stamp search_updated_at, got %+v", upserts)
 	}
 
 	docs, missing, err := catRepo.FetchSearchDocsByItemIDs(ctx, []int64{ep1ID, ep2ID})

@@ -13,6 +13,20 @@ const (
 	maxTimelineBytes    = 3 << 20
 )
 
+// MediaAnalysisWrite carries all revision-fenced outputs of a single
+// RunMediaAnalysis pass so PGMediaStore can commit BIF, chapters/auto-markers,
+// and timeline analysis in one single PostgreSQL transaction and row UPDATE.
+type MediaAnalysisWrite struct {
+	BIFBlobKey      string
+	Chapters        []probe.ChapterFacts
+	Markers         []DetectedMarker
+	TimelineBlobKey string
+}
+
+type coalescedAnalysisStore interface {
+	StoreMediaAnalysisResults(ctx context.Context, assetID int64, revision int32, write MediaAnalysisWrite) (updated bool, itemIDs []int64, err error)
+}
+
 type timelineAnalysisStore interface {
 	AssetAnalysisCurrent(ctx context.Context, assetID int64, revision int32) (bool, error)
 	StoreTimelineAnalysis(ctx context.Context, assetID int64, revision int32, key string) (bool, error)

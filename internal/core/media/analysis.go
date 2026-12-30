@@ -180,6 +180,40 @@ func invalidateAssetWithKnownItems(
 	}
 }
 
+// InvalidateAssetWithKnownItems performs targeted DetailCache + AssetResolver
+// invalidation using caller-known item IDs without querying PostgreSQL again.
+func InvalidateAssetWithKnownItems(
+	ctx context.Context,
+	assetResolver AssetResolver,
+	cat *catalog.Service,
+	notifier catalog.CatalogNotifier,
+	assetID, libraryID int64,
+	itemIDs []int64,
+	reason string,
+) {
+	invalidateAssetWithKnownItems(ctx, assetResolver, cat, notifier, assetID, libraryID, itemIDs, reason)
+}
+
+type atomicMarkLocalIngestKey struct{}
+
+// WithAtomicMarkLocalIngest requests EnsureAssetProbed* to atomically advance
+// media_assets.local_ingest_revision inside the same UpdateAssetProbeFacts
+// transaction when the asset has no deferred sidecar/font work.
+func WithAtomicMarkLocalIngest(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, atomicMarkLocalIngestKey{}, true)
+}
+
+func wantsAtomicMarkLocalIngest(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(atomicMarkLocalIngestKey{}).(bool)
+	return v
+}
+
 // InvalidateAssetAndItems performs targeted DetailCache + AssetResolver
 // invalidation for all catalog items referencing assetID (across both
 // media_versions and playable_segments) without triggering a full-library
@@ -282,10 +316,10 @@ func (a *Analyzer) RunMediaAnalysis(
 
 	const minAutoMarkerDurationMS = 180_000
 	alreadyProbed := probeSource != "" && probeSource != probe.SourcePending
-	// Music libraries and probed audio-only containers have no video keyframes
-	// for trickplay BIF or visual intro/credits markers; skip before opening storage.
-	if libraryKind == ingest.LibraryKindMusic ||
-		(alreadyProbed && asset.Video == nil && isAudioOnlyRelPathOrContainer(asset.Container, relPath)) {
+	// Music libraries and probed assets with zero video tracks have no video
+	// keyframes for trickplay BIF or visual intro/credits markers; skip before
+	// opening cold storage.
+	if libraryKind == ingest.LibraryKindMusic || (alreadyProbed && asset.Video == nil) {
 		return nil
 	}
 	// Movies rely on container chapters rather than black-frame intro/credits scans,
@@ -293,6 +327,10 @@ func (a *Analyzer) RunMediaAnalysis(
 	wantMarkers := (durationMS <= 0 || durationMS >= minAutoMarkerDurationMS) && libraryKind != ingest.LibraryKindMovie
 
 	intervalMS := NormalizeTrickplayIntervalMS(payload.IntervalMS)
+	anCtx := ctx
+	if asset.FileSize > 0 {
+		anCtx = storage.WithKnownSize(ctx, asset.FileSize)
+	}
 	var (
 		bifBytes    []byte
 		analysisOut RustAnalyzeVideoOutput
@@ -300,7 +338,7 @@ func (a *Analyzer) RunMediaAnalysis(
 	)
 	if a.bgPool != nil && a.bgPool.Enabled() {
 		rawBIF, out, rustErr := RunAnalyzeVideo(
-			ctx,
+			anCtx,
 			a.bgPool,
 			a.rangeProxy,
 			backend,
@@ -326,6 +364,54 @@ func (a *Analyzer) RunMediaAnalysis(
 			"asset_id", payload.AssetID,
 			"rel_path", relPath,
 		)
+	}
+
+	// Fast coalesced persistence path: commit BIF + change-detected chapters/auto
+	// markers + timeline in ONE single PostgreSQL transaction (write-before-commit
+	// for blobs, zero redundant AssetAnalysisCurrent or ResolveAssetItemIDs).
+	if coalesced, ok := store.(coalescedAnalysisStore); ok && payload.MediaRevision > 0 && ranFused {
+		var write MediaAnalysisWrite
+		if len(bifBytes) > 0 && a.blobs != nil {
+			bifKey, _, err := a.blobs.Put(ctx, bytes.NewReader(bifBytes))
+			if err != nil {
+				return fmt.Errorf("jobs: store trickplay BIF blob for asset %d: %w", payload.AssetID, err)
+			}
+			write.BIFBlobKey = bifKey
+		}
+		write.Chapters = analysisOut.Chapters
+		if len(analysisOut.Markers) > 0 {
+			hasIntro, hasCredits := chapterMarkersCoverIntroCredits(analysisOut.Chapters)
+			for _, m := range analysisOut.Markers {
+				if (m.Kind == "intro" && hasIntro) || (m.Kind == "credits" && hasCredits) {
+					continue
+				}
+				if m.Kind == "intro" || m.Kind == "credits" {
+					write.Markers = append(write.Markers, m)
+				}
+			}
+		}
+		if a.blobs != nil && analysisOut.TimelineJSON != "" {
+			rawTimeline := []byte(analysisOut.TimelineJSON)
+			if len(rawTimeline) > 0 && len(rawTimeline) <= maxTimelineBytes && validTimelineAnalysis(rawTimeline, asset) {
+				tKey, _, err := a.blobs.Put(ctx, bytes.NewReader(rawTimeline))
+				if err != nil {
+					return fmt.Errorf("jobs: analyze timeline for asset %d: %w", asset.AssetID, err)
+				}
+				write.TimelineBlobKey = tKey
+			}
+		}
+		updated, itemIDs, err := coalesced.StoreMediaAnalysisResults(ctx, payload.AssetID, payload.MediaRevision, write)
+		if err != nil {
+			return err
+		}
+		if updated {
+			if len(itemIDs) > 0 {
+				InvalidateAssetWithKnownItems(ctx, a.assetResolver, a.catalog, a.notifier, payload.AssetID, libraryID, itemIDs, "media_analysis")
+			} else {
+				InvalidateAssetAndItems(ctx, a.assetResolver, a.catalog, a.notifier, payload.AssetID, libraryID, 0, "media_analysis")
+			}
+		}
+		return nil
 	}
 
 	updated := false
@@ -630,7 +716,75 @@ func (a *Analyzer) ensureAssetProbed(
 		if facts.ProbeSource == "" || facts.ProbeSource == probe.SourcePending {
 			facts.ProbeSource = probe.SourceRust
 		}
-		updated, itemIDs, uerr := a.probeRepo.UpdateAssetProbeFacts(flightCtx, assetID, mediaRevision, facts)
+
+		type assetProbeWithOptionsRepo interface {
+			UpdateAssetProbeFactsWithOptions(context.Context, int64, int32, probe.AssetFacts, ingest.ProbePersistOptions) (bool, []int64, error)
+		}
+
+		var (
+			updated        bool
+			itemIDs        []int64
+			uerr           error
+			fontsPersisted bool
+		)
+		if optRepo, ok := a.probeRepo.(assetProbeWithOptionsRepo); ok {
+			var opts ingest.ProbePersistOptions
+			// Write-before-commit: store inline-extracted MKV font blobs before
+			// entering the PostgreSQL transaction so probe facts + fonts commit in
+			// one single media_assets UPDATE.
+			if len(extractedFonts) > 0 && a.blobs != nil {
+				probeAtts := make([]ingest.ProbeAttachment, 0, len(extractedFonts))
+				var blobPutErr error
+				for _, f := range extractedFonts {
+					if len(f.Data) == 0 || strings.TrimSpace(f.Filename) == "" {
+						continue
+					}
+					key, _, perr := a.blobs.Put(flightCtx, bytes.NewReader(f.Data))
+					if perr != nil {
+						blobPutErr = perr
+						break
+					}
+					mimeType := strings.TrimSpace(f.MimeType)
+					if mimeType == "" {
+						mimeType = "application/octet-stream"
+					}
+					probeAtts = append(probeAtts, ingest.ProbeAttachment{
+						Filename: f.Filename,
+						MimeType: mimeType,
+						BlobKey:  key,
+					})
+				}
+				if blobPutErr != nil {
+					if a.logger != nil {
+						a.logger.Warn("inline probe font attachment persistence skipped",
+							"asset_id", assetID,
+							"rel_path", relPath,
+							"err", blobPutErr,
+						)
+					}
+				} else if len(probeAtts) > 0 {
+					opts.Attachments = probeAtts
+				}
+			}
+			// Only coalesce local_ingest_revision completion when the caller has no
+			// sidecar work AND inline font extraction (if MKV) is already handled.
+			isMKV := isMKVRelPathOrContainer(facts.Container, relPath)
+			fontsComplete := !isMKV || (fontsHandled && (len(extractedFonts) == 0 || len(opts.Attachments) > 0))
+			if wantsAtomicMarkLocalIngest(flightCtx) && ingest.CanAtomicMarkLocalIngest(flightCtx) && fontsComplete {
+				opts.MarkLocalIngestRevision = true
+			}
+			updated, itemIDs, uerr = optRepo.UpdateAssetProbeFactsWithOptions(flightCtx, assetID, mediaRevision, facts, opts)
+			if uerr == nil && updated {
+				if len(opts.Attachments) > 0 {
+					fontsPersisted = true
+				}
+				if opts.MarkLocalIngestRevision {
+					ingest.NotifyLocalIngestMarked(flightCtx)
+				}
+			}
+		} else {
+			updated, itemIDs, uerr = a.probeRepo.UpdateAssetProbeFacts(flightCtx, assetID, mediaRevision, facts)
+		}
 		if uerr != nil {
 			return ProbeFlightResult{}, uerr
 		}
@@ -649,13 +803,12 @@ func (a *Analyzer) ensureAssetProbed(
 		var (
 			embeddedSubIndices []int
 			primaryItemID      int64
-			fontsPersisted     bool
 		)
 		if updated {
 			if len(itemIDs) > 0 {
 				primaryItemID = itemIDs[0]
 			}
-			if len(extractedFonts) > 0 && a.blobs != nil && a.attachmentStore != nil {
+			if !fontsPersisted && len(extractedFonts) > 0 && a.blobs != nil && a.attachmentStore != nil {
 				if perr := a.persistExtractedFonts(flightCtx, assetID, extractedFonts); perr != nil {
 					if a.logger != nil {
 						a.logger.Warn("inline probe font attachment persistence skipped",

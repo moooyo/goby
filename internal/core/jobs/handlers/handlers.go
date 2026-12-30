@@ -49,6 +49,7 @@ type Deps struct {
 	StagePreviews         ingest.StagePreviewStore
 	Analyzer              *media.Analyzer
 	Subtitles             *media.SubtitlePipeline
+	HeadCache             *storage.HeadWindowCache
 	BlobGC                func(ctx context.Context) (blob.GCStats, error)
 }
 
@@ -809,7 +810,17 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 	}
 	sizedCtx := ctx
 	if fileSize > 0 {
-		sizedCtx = storage.WithKnownSize(ctx, fileSize)
+		sizedCtx = storage.WithKnownSize(sizedCtx, fileSize)
+	}
+	if deps.HeadCache != nil && fileSize > 0 && payload.MtimeNS > 0 {
+		if head, ok := deps.HeadCache.Take(storage.HeadWindowKey{
+			LibraryID: libraryID,
+			RelPath:   relPath,
+			Size:      fileSize,
+			MtimeNS:   payload.MtimeNS,
+		}); ok {
+			sizedCtx = storage.WithKnownHead(sizedCtx, head)
+		}
 	}
 
 	// 1. Authoritative Rust container header probe (if pending).
@@ -826,14 +837,21 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 		probeInvalidated          bool
 		probeDeferredInvalidation bool
 		inlineSubItemID           int64
+		probedItemIDs             []int64
 	)
 	if payload.NeedsProbe && deps.Analyzer != nil && asset.AssetID > 0 &&
 		(asset.ProbeSource == probe.SourcePending || (asset.ProbeSource == "" && asset.Video == nil && len(asset.AudioTracks) == 0)) {
 		// When Step 2 will also write sidecar subtitles for this asset, defer the
 		// probe's cache/projector invalidation so Step 5 emits one consolidated event.
 		deferProbeInvalidate := assetID > 0 && deps.Subtitles != nil && payload.SidecarSubtitles != nil
+		probeCtx := sizedCtx
+		// For pure media assets (no sidecar subtitles or sidecar NFO/artwork items),
+		// request atomic local_ingest_revision completion inside the same probe TX.
+		if payload.SidecarSubtitles == nil && len(payload.SidecarItems) == 0 {
+			probeCtx = media.WithAtomicMarkLocalIngest(probeCtx)
+		}
 		probeRes, probeErr := deps.Analyzer.EnsureAssetProbedDeferredInvalidate(
-			sizedCtx,
+			probeCtx,
 			asset.AssetID,
 			asset.LibraryID,
 			asset.RelPath,
@@ -850,6 +868,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			// The analyzer recorded or observed a terminal probe failure. Local sidecars still apply.
 			asset.ProbeSource = probe.SourceFailed
 			probeFailed = true
+			probedItemIDs = probeRes.ItemIDs
 			probeInvalidated = !probeRes.DeferredInvalidate && len(probeRes.ItemIDs) > 0
 			if deps.Logger != nil {
 				deps.Logger.Warn("background rust media probe failed",
@@ -865,6 +884,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			probeFontsHandled = probeRes.FontsHandled
 			probeFontsPersisted = probeRes.FontsPersisted
 			inlineSubItemID = probeRes.PrimaryItemID
+			probedItemIDs = probeRes.ItemIDs
 			if probeRes.Facts.Container != "" && asset.Container == "" {
 				asset.Container = probeRes.Facts.Container
 			}
@@ -878,6 +898,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			alreadyProbed = true
 			probeDeferredInvalidation = probeRes.DeferredInvalidate
 			probeFontsHandled = probeRes.FontsHandled
+			probedItemIDs = probeRes.ItemIDs
 		}
 	}
 
@@ -888,14 +909,15 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 	if assetID > 0 && deps.Subtitles != nil {
 		if payload.SidecarSubtitles != nil {
 			subPayload := ingest.SubtitleExtractPayload{
-				LibraryID:        libraryID,
-				ItemID:           firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID),
-				AssetID:          assetID,
-				RelPath:          relPath,
-				MediaRevision:    mediaRev,
-				SidecarSubtitles: payload.SidecarSubtitles,
-				SidecarStamps:    payload.SidecarStamps,
-				SubtitleDigest:   payload.SubtitleDigest,
+				LibraryID:          libraryID,
+				ItemID:             firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID),
+				AssetID:            assetID,
+				RelPath:            relPath,
+				MediaRevision:      mediaRev,
+				SidecarSubtitles:   payload.SidecarSubtitles,
+				SidecarStamps:      payload.SidecarStamps,
+				SubtitleDigest:     payload.SubtitleDigest,
+				SkipExistingLookup: mediaRev == 1 && alreadyProbed && !previouslyProbed,
 			}
 			sidecarUpdated, err := deps.Subtitles.IngestSidecarSubtitles(ctx, backend, subPayload, deps.ExternalSubtitleStore, maxSubtitleBytes)
 			if err != nil {
@@ -1008,7 +1030,11 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			reason = "subtitle_extract"
 		}
 		if deps.AssetResolver != nil || deps.Catalog != nil {
-			InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, assetID, libraryID, itemID, reason)
+			if len(probedItemIDs) > 0 {
+				media.InvalidateAssetWithKnownItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, assetID, libraryID, probedItemIDs, reason)
+			} else {
+				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.Notifier, assetID, libraryID, itemID, reason)
+			}
 		} else if deps.Notifier != nil {
 			var itemIDs []int64
 			if itemID > 0 {

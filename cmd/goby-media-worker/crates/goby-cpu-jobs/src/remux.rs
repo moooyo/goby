@@ -726,7 +726,7 @@ pub fn run_build_index(
         if let Some(cached) = get_or_parse_container(src.as_file()) {
             let fast_out = match cached {
                 CachedContainer::Mp4(mp4) => mp4.build_index(spec),
-                CachedContainer::Mkv(mkv) => mkv.build_index(spec),
+                CachedContainer::Mkv(mkv) => mkv.build_index(src.as_file(), spec),
                 CachedContainer::Unsupported => None,
             };
             if let Some(out) = fast_out {

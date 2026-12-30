@@ -45,6 +45,7 @@ type rangeProxyLease struct {
 	ra                    io.ReaderAt
 	backend               storage.Backend
 	relPath               string
+	headBuf               []byte
 	maxUpstreamChunkBytes int64
 	ctx                   context.Context
 	cancel                context.CancelFunc
@@ -300,6 +301,14 @@ func (p *LoopbackRangeProxy) registerBackendLease(
 	}
 	nonce := hex.EncodeToString(nonceRaw[:])
 
+	var headBuf []byte
+	if h, ok := storage.KnownHeadFromContext(ctx); ok && objSize > 0 {
+		if int64(len(h)) > objSize {
+			h = h[:objSize]
+		}
+		headBuf = h
+	}
+
 	leaseCtx, leaseCancel := context.WithCancel(context.Background())
 	lease := &rangeProxyLease{
 		nonce:                 nonce,
@@ -307,6 +316,7 @@ func (p *LoopbackRangeProxy) registerBackendLease(
 		contentType:           "application/octet-stream",
 		backend:               backend,
 		relPath:               resolvedPath,
+		headBuf:               headBuf,
 		maxUpstreamChunkBytes: maxUpstreamChunkBytes,
 		ctx:                   leaseCtx,
 		cancel:                leaseCancel,
@@ -439,21 +449,16 @@ func (p *LoopbackRangeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			serveReaderAtRange(reqCtx, w, lease.ra, http.StatusOK, "", 0, lease.size)
 			return
 		}
+		if serveContainedHeadBuf(w, lease.headBuf, http.StatusOK, "", 0, lease.size) {
+			return
+		}
 		reqCtx, reqCancel := leaseRequestContext(r.Context(), lease.ctx)
 		defer reqCancel()
 		if lease.maxUpstreamChunkBytes > 0 {
 			serveChunkedBackendRange(reqCtx, w, lease, http.StatusOK, "", 0, lease.size)
 			return
 		}
-		rc, err := lease.backend.OpenRange(reqCtx, lease.relPath, 0, lease.size)
-		if err != nil {
-			writeBridgeUpstreamError(w, err)
-			return
-		}
-		defer func() { _ = rc.Close() }()
-		w.Header().Set("Content-Length", strconv.FormatInt(lease.size, 10))
-		w.WriteHeader(http.StatusOK)
-		copyBridgeStream(w, io.LimitReader(rc, lease.size))
+		serveDirectBackendRange(reqCtx, w, lease, http.StatusOK, "", 0, lease.size)
 		return
 	}
 
@@ -479,6 +484,9 @@ func (p *LoopbackRangeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		serveReaderAtRange(reqCtx, w, lease.ra, http.StatusPartialContent, contentRange, start, length)
 		return
 	}
+	if serveContainedHeadBuf(w, lease.headBuf, http.StatusPartialContent, contentRange, start, length) {
+		return
+	}
 
 	reqCtx, reqCancel := leaseRequestContext(r.Context(), lease.ctx)
 	defer reqCancel()
@@ -486,17 +494,66 @@ func (p *LoopbackRangeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		serveChunkedBackendRange(reqCtx, w, lease, http.StatusPartialContent, contentRange, start, length)
 		return
 	}
-	rc, err := lease.backend.OpenRange(reqCtx, lease.relPath, start, length)
+	serveDirectBackendRange(reqCtx, w, lease, http.StatusPartialContent, contentRange, start, length)
+}
+
+func serveContainedHeadBuf(
+	w http.ResponseWriter,
+	headBuf []byte,
+	statusCode int,
+	contentRange string,
+	offset, length int64,
+) bool {
+	if len(headBuf) == 0 || offset < 0 || length <= 0 {
+		return false
+	}
+	headLen := int64(len(headBuf))
+	if offset+length > headLen {
+		return false
+	}
+	if contentRange != "" {
+		w.Header().Set("Content-Range", contentRange)
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	w.WriteHeader(statusCode)
+	_, _ = w.Write(headBuf[offset : offset+length])
+	return true
+}
+
+func serveDirectBackendRange(
+	ctx context.Context,
+	w http.ResponseWriter,
+	lease *rangeProxyLease,
+	statusCode int,
+	contentRange string,
+	offset, length int64,
+) {
+	var prefix []byte
+	cur := offset
+	rem := length
+	if headLen := int64(len(lease.headBuf)); headLen > 0 && cur < headLen {
+		prefix = lease.headBuf[cur:]
+		cur = headLen
+		rem -= int64(len(prefix))
+	}
+	rc, err := lease.backend.OpenRange(ctx, lease.relPath, cur, rem)
 	if err != nil {
 		writeBridgeUpstreamError(w, err)
 		return
 	}
 	defer func() { _ = rc.Close() }()
 
-	w.Header().Set("Content-Range", contentRange)
+	if contentRange != "" {
+		w.Header().Set("Content-Range", contentRange)
+	}
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-	w.WriteHeader(http.StatusPartialContent)
-	copyBridgeStream(w, io.LimitReader(rc, length))
+	w.WriteHeader(statusCode)
+	if len(prefix) > 0 {
+		if _, err := w.Write(prefix); err != nil {
+			return
+		}
+	}
+	copyBridgeStream(w, io.LimitReader(rc, rem))
 }
 
 func serveChunkedBackendRange(
@@ -517,8 +574,14 @@ func serveChunkedBackendRange(
 		chunkSize = DefaultRemoteRandomSeekChunkBytes
 	}
 
+	var pendingPrefix []byte
 	cur := offset
 	rem := length
+	if headLen := int64(len(lease.headBuf)); headLen > 0 && cur < headLen {
+		pendingPrefix = lease.headBuf[cur:]
+		cur = headLen
+		rem -= int64(len(pendingPrefix))
+	}
 	headersWritten := false
 	for rem > 0 {
 		if ctx != nil && ctx.Err() != nil {
@@ -539,6 +602,13 @@ func serveChunkedBackendRange(
 			w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 			w.WriteHeader(statusCode)
 			headersWritten = true
+			if len(pendingPrefix) > 0 {
+				if _, wErr := w.Write(pendingPrefix); wErr != nil {
+					_ = rc.Close()
+					return
+				}
+				pendingPrefix = nil
+			}
 		}
 
 		copied, copyErr := io.CopyBuffer(w, io.LimitReader(rc, want), buf)

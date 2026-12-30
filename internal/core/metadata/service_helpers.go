@@ -167,9 +167,39 @@ func (s *Service) RunScraper(
 		return StoredMetadata{}, fmt.Errorf("%w: %q", ErrUnknownProvider, providerName)
 	}
 
-	existing, err := s.loadOrEmpty(ctx, itemID)
-	if err != nil {
-		return StoredMetadata{}, err
+	var (
+		existing          StoredMetadata
+		parentExternalIDs map[string]string
+		hasParentPrecheck bool
+		err               error
+	)
+	if prechecker, ok := s.repo.(ScrapePrecheckReader); ok {
+		pre, preErr := prechecker.GetScrapePrecheck(ctx, itemID)
+		if preErr != nil {
+			if !errors.Is(preErr, ErrNotFound) {
+				return StoredMetadata{}, preErr
+			}
+			existing = StoredMetadata{ItemID: itemID}
+		} else {
+			existing = StoredMetadata{
+				ItemID:       itemID,
+				LockedFields: pre.LockedFields,
+				Canonical: metacodec.CanonicalMetadata{
+					Kind:        pre.Kind,
+					Title:       pre.Title,
+					ReleaseYear: pre.ReleaseYear,
+					Artwork:     pre.Artwork,
+					ExternalIDs: pre.ExternalIDs,
+				},
+			}
+			parentExternalIDs = pre.ParentExternalIDs
+			hasParentPrecheck = true
+		}
+	} else {
+		existing, err = s.loadOrEmpty(ctx, itemID)
+		if err != nil {
+			return StoredMetadata{}, err
+		}
 	}
 
 	if req.ItemID == 0 {
@@ -199,27 +229,33 @@ func (s *Service) RunScraper(
 	}
 
 	// For episode and season scrapes, reuse the parent series' TMDB ID directly
-	// from catalog_metadata.external_ids so providers skip redundant /search/tv calls.
+	// from catalog_item_external_ids so providers skip redundant /search/tv calls.
 	kindNorm := strings.ToLower(strings.TrimSpace(req.Kind))
 	if (kindNorm == metacodec.KindEpisode || kindNorm == metacodec.KindSeason) &&
 		lookupExternalID(req.ExternalIDs, "tmdb_series") == "" {
-		if resolver, ok := s.repo.(ParentSeriesExternalIDResolver); ok {
-			if parentIDs, parentErr := resolver.GetParentSeriesExternalIDs(ctx, itemID); parentErr == nil && len(parentIDs) > 0 {
-				seriesTMDB := lookupExternalID(parentIDs, "tmdb", "tmdb_series")
-				parentIMDb := lookupExternalID(parentIDs, "imdb")
-				if seriesTMDB != "" || (parentIMDb != "" && lookupExternalID(req.ExternalIDs, "imdb") == "") {
-					mergedIDs := maps.Clone(req.ExternalIDs)
-					if mergedIDs == nil {
-						mergedIDs = make(map[string]string, 2)
-					}
-					if seriesTMDB != "" {
-						mergedIDs["tmdb_series"] = seriesTMDB
-					}
-					if parentIMDb != "" && lookupExternalID(mergedIDs, "imdb") == "" {
-						mergedIDs["imdb"] = parentIMDb
-					}
-					req.ExternalIDs = mergedIDs
+		var parentIDs map[string]string
+		if hasParentPrecheck {
+			parentIDs = parentExternalIDs
+		} else if resolver, ok := s.repo.(ParentSeriesExternalIDResolver); ok {
+			if resolved, parentErr := resolver.GetParentSeriesExternalIDs(ctx, itemID); parentErr == nil {
+				parentIDs = resolved
+			}
+		}
+		if len(parentIDs) > 0 {
+			seriesTMDB := lookupExternalID(parentIDs, "tmdb", "tmdb_series")
+			parentIMDb := lookupExternalID(parentIDs, "imdb")
+			if seriesTMDB != "" || (parentIMDb != "" && lookupExternalID(req.ExternalIDs, "imdb") == "") {
+				mergedIDs := maps.Clone(req.ExternalIDs)
+				if mergedIDs == nil {
+					mergedIDs = make(map[string]string, 2)
 				}
+				if seriesTMDB != "" {
+					mergedIDs["tmdb_series"] = seriesTMDB
+				}
+				if parentIMDb != "" && lookupExternalID(mergedIDs, "imdb") == "" {
+					mergedIDs["imdb"] = parentIMDb
+				}
+				req.ExternalIDs = mergedIDs
 			}
 		}
 	}
@@ -333,7 +369,11 @@ func (s *Service) publishDelta(ctx context.Context, stored StoredMetadata, reaso
 }
 
 func readBoundedSidecar(ctx context.Context, backend storage.Backend, relPath string, limit int64) ([]byte, error) {
-	rc, err := backend.OpenRange(ctx, relPath, 0, 0)
+	reqLen := limit + 1
+	if limit <= 0 {
+		reqLen = 0
+	}
+	rc, err := backend.OpenRange(ctx, relPath, 0, reqLen)
 	if err != nil {
 		return nil, err
 	}

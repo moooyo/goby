@@ -204,9 +204,15 @@ func fillPGDependencies(cfg Config, pools *pg.Pools, storageReg *storage.Backend
 			deps.BGAssetResolver = media.NewPGAssetResolver(bg, storageReg)
 		}
 		if deps.LibraryTargetResolver == nil && storageReg != nil {
-			bgPool := bg
-			deps.LibraryTargetResolver = func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
-				return media.ResolveLibraryTarget(resolveCtx, bgPool, storageReg, libraryID)
+			if cachedResolver, ok := deps.BGAssetResolver.(interface {
+				ResolveLibraryTarget(context.Context, int64) (ingest.LibraryTarget, error)
+			}); ok {
+				deps.LibraryTargetResolver = cachedResolver.ResolveLibraryTarget
+			} else {
+				bgPool := bg
+				deps.LibraryTargetResolver = func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
+					return media.ResolveLibraryTarget(resolveCtx, bgPool, storageReg, libraryID)
+				}
 			}
 		}
 	}
@@ -761,10 +767,12 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 		}
 	})
 
+	headCache := storage.NewHeadWindowCache(storage.DefaultHeadWindowCacheBytes)
 	sweepRepo, hasSweepRepo := b.deps.IngestRepo.(ingest.LocalIngestSweepRepository)
 	metaSweepRepo, hasMetaSweepRepo := b.deps.MetadataRepo.(metadata.MetadataScrapeSweepRepository)
 	b.scanner = ingest.NewScanner(b.deps.IngestRepo, b.deps.JobQueue, mediaProber, ingest.ScannerConfig{
 		DeferMetadataScrapeToSweeper: hasMetaSweepRepo,
+		HeadCache:                    headCache,
 		OnCatalogDelta: func(evCtx context.Context, ev ingest.CatalogDeltaEvent) {
 			b.projector.NotifyCatalogChanged(evCtx, catalog.CatalogDelta{
 				LibraryID:     ev.LibraryID,
@@ -831,6 +839,7 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 		StagePreviews:         stagePreviewStore,
 		Analyzer:              pipelines.Analyzer,
 		Subtitles:             pipelines.Subtitles,
+		HeadCache:             headCache,
 	}
 	if b.deps.Pools != nil && b.deps.Pools.Background != nil {
 		bgPool := b.deps.Pools.Background

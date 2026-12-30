@@ -305,6 +305,10 @@ type SubtitleExtractPayload struct {
 	SidecarSubtitles      []string                    `json:"sidecar_subtitles"`
 	SidecarStamps         map[string]SidecarFileStamp `json:"sidecar_stamps,omitempty"`
 	SubtitleDigest        string                      `json:"subtitle_digest,omitempty"`
+	// SkipExistingLookup is an internal-only optimization hint set when a brand-new
+	// media_revision == 1 asset was just probed for the first time and cannot have
+	// any previously persisted sidecar subtitle blobs in PostgreSQL.
+	SkipExistingLookup bool `json:"-"`
 }
 
 // ProbeMediaPayload is the job payload enqueued for jobs.KindProbeMedia.
@@ -344,6 +348,7 @@ type AssetLocalIngestPayload struct {
 	ItemID                int64                       `json:"item_id,omitempty"`
 	RelPath               string                      `json:"rel_path"`
 	FileSize              int64                       `json:"file_size,omitempty"`
+	MtimeNS               int64                       `json:"mtime_ns,omitempty"`
 	MediaRevision         int32                       `json:"media_revision"`
 	ProbeSource           string                      `json:"probe_source,omitempty"`
 	NeedsProbe            bool                        `json:"needs_probe,omitempty"`
@@ -384,6 +389,9 @@ type ScannerConfig struct {
 	// into the durable jobs table, instead flagging newly inserted catalog_items with
 	// metadata_scrape_pending = true for MetadataScrapeSweeper.
 	DeferMetadataScrapeToSweeper bool
+	// HeadCache optionally retains each newly fingerprinted file's 64 KiB head
+	// window so Phase 2 probing can reuse it without re-reading the first 64 KiB.
+	HeadCache *storage.HeadWindowCache
 	// OnCatalogDelta is invoked after a scan modifies catalog items or assets.
 	OnCatalogDelta func(ctx context.Context, ev CatalogDeltaEvent)
 	// OnJobsEnqueued is invoked after a scan enqueues background follow-up jobs.
@@ -510,6 +518,7 @@ type probeTask struct {
 	relPath               string
 	nextRevision          int32
 	fingerprint           string
+	headWindow            []byte
 	existsAtPath          bool
 	existing              ExistingAsset
 	hasParsed             bool

@@ -26,6 +26,10 @@ pub struct ProbeSpec {
     pub scan_reorder_depth: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub extract_attachments: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub head_only: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub known_file_size: i64,
 }
 
 /// ExtractSubsSpec is the request payload for op: "run", kind: "extract_subs".

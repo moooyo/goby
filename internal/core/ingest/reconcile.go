@@ -13,24 +13,39 @@ import (
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-func fingerprintStorageFile(ctx context.Context, backend storage.Backend, relPath string, knownSize int64) (string, int64, error) {
+func fingerprintStorageFile(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	knownSize int64,
+	captureHead bool,
+) (string, int64, []byte, error) {
 	if knownSize == 0 {
 		fp, err := ComputeFingerprint(nil, 0)
 		if err != nil {
-			return "", 0, fmt.Errorf("ingest: fingerprint %s: %w", relPath, err)
+			return "", 0, nil, fmt.Errorf("ingest: fingerprint %s: %w", relPath, err)
 		}
-		return fp, 0, nil
+		return fp, 0, nil, nil
 	}
 	ra, size, err := storage.OpenReaderAtWithKnownSize(ctx, backend, relPath, knownSize)
 	if err != nil {
-		return "", 0, fmt.Errorf("ingest: open %s: %w", relPath, err)
+		return "", 0, nil, fmt.Errorf("ingest: open %s: %w", relPath, err)
 	}
-	fp, fpErr := ComputeFingerprint(ra, size)
+	var (
+		fp    string
+		head  []byte
+		fpErr error
+	)
+	if captureHead {
+		fp, head, fpErr = ComputeFingerprintWithHead(ra, size)
+	} else {
+		fp, fpErr = ComputeFingerprint(ra, size)
+	}
 	_ = ra.Close()
 	if fpErr != nil {
-		return "", 0, fmt.Errorf("ingest: fingerprint %s: %w", relPath, fpErr)
+		return "", 0, nil, fmt.Errorf("ingest: fingerprint %s: %w", relPath, fpErr)
 	}
-	return fp, size, nil
+	return fp, size, head, nil
 }
 
 // reconcilePlan captures one bounded directory-grouped batch ready for move/rename
@@ -121,8 +136,10 @@ func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) 
 	type fpOutcome struct {
 		fp   string
 		size int64
+		head []byte
 		err  error
 	}
+	captureHead := s.cfg.HeadCache != nil || (s.cfg.SyncProbe && s.prober != nil)
 	outcomes := make([]fpOutcome, len(candTaskIndices))
 	workerCount := max(min(s.cfg.Workers, len(candTaskIndices)), 1)
 	jobCh := make(chan int, len(candTaskIndices))
@@ -142,12 +159,12 @@ func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) 
 					continue
 				}
 				task := changedTasks[candTaskIndices[pos]]
-				fp, size, fpErr := fingerprintStorageFile(ctx, plan.target.Backend, task.relPath, task.entry.Size)
+				fp, size, head, fpErr := fingerprintStorageFile(ctx, plan.target.Backend, task.relPath, task.entry.Size, captureHead)
 				if fpErr != nil {
 					outcomes[pos] = fpOutcome{err: fpErr}
 					continue
 				}
-				outcomes[pos] = fpOutcome{fp: fp, size: size}
+				outcomes[pos] = fpOutcome{fp: fp, size: size, head: head}
 			}
 		}()
 	}
@@ -252,6 +269,7 @@ func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) 
 					continue
 				}
 				task.fingerprint = out.fp
+				task.headWindow = out.head
 				remainingTasks = append(remainingTasks, task)
 				continue
 			}
@@ -305,6 +323,7 @@ func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) 
 				}
 			}
 			task.fingerprint = out.fp
+			task.headWindow = out.head
 		}
 		remainingTasks = append(remainingTasks, task)
 	}

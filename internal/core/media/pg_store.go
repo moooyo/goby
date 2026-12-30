@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,6 +65,11 @@ func hashAssetID(assetID int64) uint64 {
 // epoch-fenced read-lock-free SIEVE cache, TTL expiration, and singleflight
 // coalescing. ResolveAssetMeta serves purely from PostgreSQL and memory without
 // opening any storage backend; ResolveAsset / BackendForURI open storage lazily.
+type cachedLibraryTarget struct {
+	kind       string
+	storageURI string
+}
+
 type PGAssetResolver struct {
 	pool      *pgxpool.Pool
 	storage   storage.BackendOpener
@@ -73,8 +79,8 @@ type PGAssetResolver struct {
 	cache     *cache.ShardedSIEVE[int64, cachedAssetEntry]
 	libMu     sync.RWMutex
 	libEpoch  uint64
-	libURIs   map[int64]string
-	libFlight *singleflight.Group[libraryURIFlightKey, string]
+	libs      map[int64]cachedLibraryTarget
+	libFlight *singleflight.Group[libraryURIFlightKey, cachedLibraryTarget]
 }
 
 // NewPGAssetResolver constructs a PGAssetResolver backed by pool and storageOpener.
@@ -86,8 +92,8 @@ func NewPGAssetResolver(pool *pgxpool.Pool, storageOpener storage.BackendOpener)
 		now:       time.Now,
 		flight:    singleflight.New[assetFlightKey, AssetMeta](defaultAssetFlightTimeout),
 		cache:     cache.NewShardedSIEVE[int64, cachedAssetEntry](assetCacheShards, assetCacheShards*assetCachePerShard, hashAssetID),
-		libURIs:   make(map[int64]string, 16),
-		libFlight: singleflight.New[libraryURIFlightKey, string](defaultAssetFlightTimeout),
+		libs:      make(map[int64]cachedLibraryTarget, 16),
+		libFlight: singleflight.New[libraryURIFlightKey, cachedLibraryTarget](defaultAssetFlightTimeout),
 	}
 }
 
@@ -187,7 +193,7 @@ func (r *PGAssetResolver) InvalidateLibrary(libraryID int64) {
 	}
 	r.libMu.Lock()
 	r.libEpoch++
-	delete(r.libURIs, libraryID)
+	delete(r.libs, libraryID)
 	r.libMu.Unlock()
 	if r.cache != nil {
 		r.cache.DeleteIfAndBumpEpoch(func(_ int64, ent cachedAssetEntry) bool {
@@ -203,36 +209,76 @@ func (r *PGAssetResolver) InvalidateAll() {
 	}
 	r.libMu.Lock()
 	r.libEpoch++
-	clear(r.libURIs)
+	clear(r.libs)
 	r.libMu.Unlock()
 	if r.cache != nil {
 		r.cache.ClearAndBumpEpoch()
 	}
 }
 
-func (r *PGAssetResolver) lookupLibraryURI(libraryID int64) (string, uint64, bool) {
+func (r *PGAssetResolver) lookupLibraryTarget(libraryID int64) (cachedLibraryTarget, uint64, bool) {
 	r.libMu.RLock()
 	epoch := r.libEpoch
-	uri, ok := r.libURIs[libraryID]
+	lt, ok := r.libs[libraryID]
 	r.libMu.RUnlock()
-	if ok && uri != "" {
-		return uri, epoch, true
+	if ok && lt.storageURI != "" {
+		return lt, epoch, true
 	}
-	return "", epoch, false
+	return cachedLibraryTarget{}, epoch, false
 }
 
-func (r *PGAssetResolver) putLibraryURIIfEpoch(libraryID int64, expectEpoch uint64, uri string) {
-	if r == nil || libraryID <= 0 || uri == "" {
+func (r *PGAssetResolver) putLibraryTargetIfEpoch(libraryID int64, expectEpoch uint64, lt cachedLibraryTarget) {
+	if r == nil || libraryID <= 0 || lt.storageURI == "" {
 		return
 	}
 	r.libMu.Lock()
 	if r.libEpoch == expectEpoch {
-		if r.libURIs == nil {
-			r.libURIs = make(map[int64]string, 16)
+		if r.libs == nil {
+			r.libs = make(map[int64]cachedLibraryTarget, 16)
 		}
-		r.libURIs[libraryID] = uri
+		r.libs[libraryID] = lt
 	}
 	r.libMu.Unlock()
+}
+
+func (r *PGAssetResolver) resolveCachedLibraryTarget(ctx context.Context, libraryID int64) (cachedLibraryTarget, error) {
+	if r == nil || libraryID <= 0 {
+		return cachedLibraryTarget{}, ErrAssetNotFound
+	}
+	lt, startEpoch, ok := r.lookupLibraryTarget(libraryID)
+	if ok {
+		return lt, nil
+	}
+	if r.pool == nil {
+		return cachedLibraryTarget{}, ErrAssetNotFound
+	}
+	load := func(loadCtx context.Context) (cachedLibraryTarget, error) {
+		if cached, _, hit := r.lookupLibraryTarget(libraryID); hit {
+			return cached, nil
+		}
+		var loaded cachedLibraryTarget
+		err := r.pool.QueryRow(loadCtx, `
+			SELECT kind, storage_uri
+			FROM libraries
+			WHERE id = $1 AND deleted_at IS NULL
+		`, libraryID).Scan(&loaded.kind, &loaded.storageURI)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return cachedLibraryTarget{}, ErrAssetNotFound
+		}
+		if err != nil {
+			return cachedLibraryTarget{}, err
+		}
+		loaded.storageURI = strings.TrimSpace(loaded.storageURI)
+		if loaded.storageURI == "" {
+			return cachedLibraryTarget{}, ErrAssetNotFound
+		}
+		r.putLibraryTargetIfEpoch(libraryID, startEpoch, loaded)
+		return loaded, nil
+	}
+	if r.libFlight != nil {
+		return r.libFlight.Do(ctx, libraryURIFlightKey{libraryID: libraryID, epoch: startEpoch}, load)
+	}
+	return load(ctx)
 }
 
 var (
@@ -251,51 +297,17 @@ func (r *PGAssetResolver) BackendForURI(storageURI string) (storage.Backend, err
 }
 
 // BackendForLibrary resolves libraryID into its read-only storage.Backend using
-// an epoch-fenced in-memory libraryID -> storage_uri map with singleflight cold
-// loads, eliminating per-Range-request PostgreSQL lookups on stateless tickets.
+// an epoch-fenced in-memory libraryID -> (kind, storage_uri) map with
+// singleflight cold loads, eliminating per-request PostgreSQL lookups.
 func (r *PGAssetResolver) BackendForLibrary(ctx context.Context, libraryID int64) (storage.Backend, error) {
 	if r == nil || r.storage == nil || libraryID <= 0 {
 		return nil, ErrAssetNotFound
 	}
-	uri, startEpoch, ok := r.lookupLibraryURI(libraryID)
-	if !ok {
-		if r.pool == nil {
-			return nil, ErrAssetNotFound
-		}
-		load := func(loadCtx context.Context) (string, error) {
-			if cached, _, hit := r.lookupLibraryURI(libraryID); hit {
-				return cached, nil
-			}
-			var loaded string
-			err := r.pool.QueryRow(loadCtx, `
-				SELECT storage_uri
-				FROM libraries
-				WHERE id = $1 AND deleted_at IS NULL
-			`, libraryID).Scan(&loaded)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return "", ErrAssetNotFound
-			}
-			if err != nil {
-				return "", err
-			}
-			loaded = strings.TrimSpace(loaded)
-			if loaded == "" {
-				return "", ErrAssetNotFound
-			}
-			r.putLibraryURIIfEpoch(libraryID, startEpoch, loaded)
-			return loaded, nil
-		}
-		var err error
-		if r.libFlight != nil {
-			uri, err = r.libFlight.Do(ctx, libraryURIFlightKey{libraryID: libraryID, epoch: startEpoch}, load)
-		} else {
-			uri, err = load(ctx)
-		}
-		if err != nil {
-			return nil, err
-		}
+	lt, err := r.resolveCachedLibraryTarget(ctx, libraryID)
+	if err != nil {
+		return nil, err
 	}
-	backend, err := r.storage.BackendForURI(uri)
+	backend, err := r.storage.BackendForURI(lt.storageURI)
 	if err != nil {
 		return nil, err
 	}
@@ -329,7 +341,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 		if meta, _, ok := r.lookup(assetID, direct); ok {
 			return meta, nil
 		}
-		_, libEpoch, _ := r.lookupLibraryURI(0)
+		_, libEpoch, _ := r.lookupLibraryTarget(0)
 		if direct {
 			var m AssetMeta
 			err := r.pool.QueryRow(loadCtx, `
@@ -342,7 +354,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 			if err != nil {
 				return AssetMeta{}, err
 			}
-			r.putLibraryURIIfEpoch(m.LibraryID, libEpoch, m.StorageURI)
+			r.putLibraryTargetIfEpoch(m.LibraryID, libEpoch, cachedLibraryTarget{kind: m.LibraryKind, storageURI: m.StorageURI})
 			r.putAsset(assetID, true, startEpoch, m, true)
 			return m, nil
 		}
@@ -452,7 +464,7 @@ func (r *PGAssetResolver) resolveMeta(ctx context.Context, assetID int64, direct
 			}
 		}
 
-		r.putLibraryURIIfEpoch(meta.LibraryID, libEpoch, meta.StorageURI)
+		r.putLibraryTargetIfEpoch(meta.LibraryID, libEpoch, cachedLibraryTarget{kind: meta.LibraryKind, storageURI: meta.StorageURI})
 		r.putCachedIfEpoch(assetID, startEpoch, meta)
 		return meta, nil
 	}
@@ -547,12 +559,28 @@ func (r *PGAssetResolver) ResolveAssetItemID(ctx context.Context, assetID int64)
 }
 
 // ResolveLibraryTarget resolves libraryID into an ingest.LibraryTarget using
-// the resolver's pool and confined storage cache.
+// the resolver's epoch-fenced library cache and confined storage opener,
+// eliminating per-asset `libraries` lookups during background ingest sweeps.
 func (r *PGAssetResolver) ResolveLibraryTarget(ctx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
-	if r == nil || r.pool == nil || r.storage == nil {
+	if r == nil || r.storage == nil {
 		return ingest.LibraryTarget{}, errors.New("media: resolver unavailable")
 	}
-	return ResolveLibraryTarget(ctx, r.pool, r.storage, libraryID)
+	lt, err := r.resolveCachedLibraryTarget(ctx, libraryID)
+	if err != nil {
+		if errors.Is(err, ErrAssetNotFound) {
+			return ingest.LibraryTarget{}, fmt.Errorf("library %s not found", strconv.FormatInt(libraryID, 10))
+		}
+		return ingest.LibraryTarget{}, err
+	}
+	backend, err := r.storage.BackendForURI(lt.storageURI)
+	if err != nil {
+		return ingest.LibraryTarget{}, err
+	}
+	return ingest.LibraryTarget{
+		LibraryID: libraryID,
+		Kind:      lt.kind,
+		Backend:   backend,
+	}, nil
 }
 
 // ResolveLibraryTarget queries PostgreSQL for libraryID's kind and storage_uri
@@ -807,22 +835,14 @@ func NewPGMediaStore(pool *pgxpool.Pool) *PGMediaStore {
 }
 
 var (
-	_ MediaAttachmentStore = (*PGMediaStore)(nil)
-	_ MediaMarkerStore     = (*PGMediaStore)(nil)
-	_ AutoMarkerStore      = (*PGMediaStore)(nil)
-	_ AssetItemIDResolver  = (*PGMediaStore)(nil)
+	_ MediaAttachmentStore   = (*PGMediaStore)(nil)
+	_ MediaMarkerStore       = (*PGMediaStore)(nil)
+	_ AutoMarkerStore        = (*PGMediaStore)(nil)
+	_ AssetItemIDResolver    = (*PGMediaStore)(nil)
+	_ coalescedAnalysisStore = (*PGMediaStore)(nil)
 )
 
-// ReplaceContainerChapters atomically replaces container-sourced chapter/intro/credits
-// markers in media_assets.markers JSONB while never overwriting manually curated markers.
-func (s *PGMediaStore) ReplaceContainerChapters(ctx context.Context, assetID int64, chapters []probe.ChapterFacts) error {
-	return s.ReplaceAnalysisChapters(ctx, assetID, 0, chapters)
-}
-
-func (s *PGMediaStore) ReplaceAnalysisChapters(ctx context.Context, assetID int64, revision int32, chapters []probe.ChapterFacts) error {
-	if s == nil || s.pool == nil || assetID <= 0 || len(chapters) == 0 {
-		return nil
-	}
+func buildContainerChapterMarkers(chapters []probe.ChapterFacts) []pg.AssetMarkerJSON {
 	incoming := make([]pg.AssetMarkerJSON, 0, len(chapters)+2)
 	for _, ch := range chapters {
 		startMS := max(ch.StartMS, int64(0))
@@ -845,6 +865,78 @@ func (s *PGMediaStore) ReplaceAnalysisChapters(ctx context.Context, assetID int6
 			})
 		}
 	}
+	return incoming
+}
+
+func mergeAutoDetectedMarkers(cur []pg.AssetMarkerJSON, markers []DetectedMarker) []pg.AssetMarkerJSON {
+	out := slices.Clone(cur)
+	for _, m := range markers {
+		if (m.Kind != "intro" && m.Kind != "credits") || m.EndMS <= m.StartMS {
+			continue
+		}
+		// Never overwrite manually curated or container-chapter markers.
+		filtered := out[:0]
+		hasProtected := false
+		for _, em := range out {
+			if em.Kind == m.Kind && em.Source == "auto_detect" {
+				continue
+			}
+			if em.Kind == m.Kind && (em.Source == "manual" || em.Source == "container") {
+				hasProtected = true
+			}
+			filtered = append(filtered, em)
+		}
+		out = filtered
+		if hasProtected {
+			continue
+		}
+		title := strings.TrimSpace(m.Title)
+		if title == "" {
+			if m.Kind == "intro" {
+				title = "Intro"
+			} else {
+				title = "Credits"
+			}
+		}
+		startMS := max(m.StartMS, int64(0))
+		replaced := false
+		blocked := false
+		for i := range out {
+			if out[i].Kind == m.Kind && out[i].StartMS == startMS {
+				if out[i].Source == "auto_detect" {
+					out[i].EndMS = m.EndMS
+					out[i].Title = title
+					replaced = true
+				} else {
+					blocked = true
+				}
+				break
+			}
+		}
+		if !replaced && !blocked {
+			out = append(out, pg.AssetMarkerJSON{
+				Kind:    m.Kind,
+				StartMS: startMS,
+				EndMS:   m.EndMS,
+				Title:   title,
+				Source:  "auto_detect",
+			})
+		}
+	}
+	return out
+}
+
+// ReplaceContainerChapters atomically replaces container-sourced chapter/intro/credits
+// markers in media_assets.markers JSONB while never overwriting manually curated markers.
+func (s *PGMediaStore) ReplaceContainerChapters(ctx context.Context, assetID int64, chapters []probe.ChapterFacts) error {
+	return s.ReplaceAnalysisChapters(ctx, assetID, 0, chapters)
+}
+
+func (s *PGMediaStore) ReplaceAnalysisChapters(ctx context.Context, assetID int64, revision int32, chapters []probe.ChapterFacts) error {
+	if s == nil || s.pool == nil || assetID <= 0 || len(chapters) == 0 {
+		return nil
+	}
+	incoming := buildContainerChapterMarkers(chapters)
 	if len(incoming) == 0 {
 		return nil
 	}
@@ -867,6 +959,9 @@ func (s *PGMediaStore) ReplaceAnalysisChapters(ctx context.Context, assetID int6
 		return err
 	}
 	merged := pg.MergeContainerMarkers(existing, incoming)
+	if slices.Equal(existing, merged) {
+		return nil
+	}
 	encoded, err := pg.EncodeAssetMarkers(merged)
 	if err != nil {
 		return err
@@ -904,62 +999,11 @@ func (s *PGMediaStore) StoreAnalysisMarkers(ctx context.Context, assetID int64, 
 	if err != nil {
 		return err
 	}
-
-	for _, m := range markers {
-		if (m.Kind != "intro" && m.Kind != "credits") || m.EndMS <= m.StartMS {
-			continue
-		}
-		// Never overwrite manually curated or container-chapter markers.
-		filtered := cur[:0]
-		hasProtected := false
-		for _, em := range cur {
-			if em.Kind == m.Kind && em.Source == "auto_detect" {
-				continue
-			}
-			if em.Kind == m.Kind && (em.Source == "manual" || em.Source == "container") {
-				hasProtected = true
-			}
-			filtered = append(filtered, em)
-		}
-		cur = filtered
-		if hasProtected {
-			continue
-		}
-		title := strings.TrimSpace(m.Title)
-		if title == "" {
-			if m.Kind == "intro" {
-				title = "Intro"
-			} else {
-				title = "Credits"
-			}
-		}
-		startMS := max(m.StartMS, int64(0))
-		replaced := false
-		blocked := false
-		for i := range cur {
-			if cur[i].Kind == m.Kind && cur[i].StartMS == startMS {
-				if cur[i].Source == "auto_detect" {
-					cur[i].EndMS = m.EndMS
-					cur[i].Title = title
-					replaced = true
-				} else {
-					blocked = true
-				}
-				break
-			}
-		}
-		if !replaced && !blocked {
-			cur = append(cur, pg.AssetMarkerJSON{
-				Kind:    m.Kind,
-				StartMS: startMS,
-				EndMS:   m.EndMS,
-				Title:   title,
-				Source:  "auto_detect",
-			})
-		}
+	next := mergeAutoDetectedMarkers(cur, markers)
+	if slices.Equal(cur, next) {
+		return nil
 	}
-
-	encoded, err := pg.EncodeAssetMarkers(cur)
+	encoded, err := pg.EncodeAssetMarkers(next)
 	if err != nil {
 		return err
 	}
@@ -1071,6 +1115,140 @@ func (s *PGMediaStore) StoreAnalysisBIF(ctx context.Context, assetID int64, revi
 		FROM libraries l WHERE ma.id = $1 AND ma.media_revision = $2 AND ma.status = 'active'
 		AND l.id = ma.library_id AND l.deleted_at IS NULL`, assetID, revision, key, TrickplayBIFFilename, ContentTypeBIF)
 	return result.RowsAffected() == 1, err
+}
+
+// StoreMediaAnalysisResults commits BIF attachment, change-detected chapter/auto
+// markers, and timeline analysis in a single revision-fenced PostgreSQL
+// transaction and row UPDATE, also returning affected catalog item IDs for
+// cache invalidation without a separate lookup round-trip.
+func (s *PGMediaStore) StoreMediaAnalysisResults(
+	ctx context.Context,
+	assetID int64,
+	revision int32,
+	write MediaAnalysisWrite,
+) (bool, []int64, error) {
+	if s == nil || s.pool == nil || assetID <= 0 || revision <= 0 {
+		return false, nil, nil
+	}
+	if write.BIFBlobKey == "" && len(write.Chapters) == 0 && len(write.Markers) == 0 && write.TimelineBlobKey == "" {
+		return false, nil, nil
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		existingMarkersRaw     []byte
+		existingAttachmentsRaw []byte
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT ma.markers, ma.attachments
+		FROM media_assets ma
+		JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
+		WHERE ma.id = $1
+		  AND ma.media_revision = $2::integer
+		  AND ma.status = 'active'
+		FOR UPDATE OF ma`,
+		assetID, revision,
+	).Scan(&existingMarkersRaw, &existingAttachmentsRaw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, fmt.Errorf("jobs: lock media_assets for analysis results: %w", err)
+	}
+
+	var nextAttachmentsJSON string
+	if write.BIFBlobKey != "" {
+		atts, err := pg.DecodeAssetAttachments(existingAttachmentsRaw)
+		if err != nil {
+			return false, nil, err
+		}
+		kept := make([]pg.AssetAttachmentJSON, 0, len(atts)+1)
+		for _, att := range atts {
+			if strings.EqualFold(att.Filename, TrickplayBIFFilename) {
+				continue
+			}
+			kept = append(kept, att)
+		}
+		kept = append(kept, pg.AssetAttachmentJSON{
+			Filename: TrickplayBIFFilename,
+			MimeType: ContentTypeBIF,
+			BlobKey:  write.BIFBlobKey,
+		})
+		enc, err := pg.EncodeAssetAttachments(kept)
+		if err != nil {
+			return false, nil, err
+		}
+		nextAttachmentsJSON = enc
+	}
+
+	var nextMarkersJSON string
+	if len(write.Chapters) > 0 || len(write.Markers) > 0 {
+		existingMarkers, err := pg.DecodeAssetMarkers(existingMarkersRaw)
+		if err != nil {
+			return false, nil, err
+		}
+		merged := existingMarkers
+		if len(write.Chapters) > 0 {
+			if incoming := buildContainerChapterMarkers(write.Chapters); len(incoming) > 0 {
+				merged = pg.MergeContainerMarkers(merged, incoming)
+			}
+		}
+		if len(write.Markers) > 0 {
+			merged = mergeAutoDetectedMarkers(merged, write.Markers)
+		}
+		if !slices.Equal(existingMarkers, merged) {
+			enc, err := pg.EncodeAssetMarkers(merged)
+			if err != nil {
+				return false, nil, err
+			}
+			nextMarkersJSON = enc
+		}
+	}
+
+	if nextAttachmentsJSON == "" && nextMarkersJSON == "" && write.TimelineBlobKey == "" {
+		return false, nil, nil
+	}
+
+	var itemIDs []int64
+	batch := &pgx.Batch{}
+	batch.Queue(`
+		UPDATE media_assets
+		SET attachments                = COALESCE(NULLIF($3::text, '')::jsonb, attachments),
+		    markers                    = COALESCE(NULLIF($4::text, '')::jsonb, markers),
+		    timeline_analysis_revision = CASE WHEN $5::text <> '' THEN $2::integer ELSE timeline_analysis_revision END,
+		    timeline_analysis_blob_key = CASE WHEN $5::text <> '' THEN $5::text ELSE timeline_analysis_blob_key END
+		WHERE id = $1`,
+		assetID, revision, nextAttachmentsJSON, nextMarkersJSON, write.TimelineBlobKey,
+	)
+	batch.Queue(`
+		SELECT DISTINCT mv.item_id
+		FROM playable_segments ps
+		JOIN media_versions mv ON mv.id = ps.version_id
+		WHERE ps.asset_id = $1 AND mv.item_id > 0
+		ORDER BY mv.item_id ASC`,
+		assetID,
+	).Query(func(rows pgx.Rows) error {
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			itemIDs = append(itemIDs, id)
+		}
+		return rows.Err()
+	})
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		return false, nil, fmt.Errorf("jobs: persist coalesced media analysis for asset %d: %w", assetID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, nil, err
+	}
+	return true, itemIDs, nil
 }
 
 // ResolveAssetItemID resolves a media_assets.id to its primary owning item_id.

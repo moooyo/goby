@@ -293,9 +293,10 @@ impl DemuxCache {
             let entry = self.entries.get_mut(key)?;
             entry.tick = tick;
             entry.last_used = now;
-            // Only MP4 tracks mutate their heap footprint lazily after parse
-            // (expanding `OnceLock<Mp4SampleTable>` and reclaiming `raw_stbl`).
-            if matches!(entry.value, CachedContainer::Mp4(_)) {
+            // MP4 and MKV containers both mutate their heap footprint lazily
+            // after header-only parse (MP4 `OnceLock<Mp4SampleTable>` and
+            // MKV lazy `OnceLock<Vec<MkvCue>>` / `OnceLock<Vec<MkvAttachmentMeta>>`).
+            if matches!(entry.value, CachedContainer::Mp4(_) | CachedContainer::Mkv(_)) {
                 let actual_bytes = entry
                     .value
                     .estimated_heap_bytes()
@@ -444,7 +445,7 @@ fn parse_container_uncached(file: &File, file_size: u64) -> (CachedContainer, us
     let head = &magic[..probe_len];
 
     if looks_like_ebml(head) {
-        return match ParsedMkv::parse(file, file_size) {
+        return match ParsedMkv::parse_headers(file, file_size) {
             Ok(mkv) => {
                 let bytes = mkv.estimated_heap_bytes();
                 (CachedContainer::Mkv(Arc::new(mkv)), bytes)
@@ -475,12 +476,22 @@ fn parse_container_uncached(file: &File, file_size: u64) -> (CachedContainer, us
 /// HTTP Range sources ([`crate::http_range::LoopbackRangeSource`]).
 pub trait PreadSource {
     fn read_at_pos(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
+
+    /// Advises the OS kernel (when backed by a local file descriptor) that
+    /// subsequent reads will perform random seeks rather than sequential scans.
+    #[inline]
+    fn hint_random_access(&self) {}
 }
 
 impl PreadSource for File {
     #[inline]
     fn read_at_pos(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         self.read_at(buf, offset)
+    }
+
+    #[inline]
+    fn hint_random_access(&self) {
+        goby_libav::hint_file_access(self, true);
     }
 }
 
@@ -663,9 +674,19 @@ impl<'a, S: PreadSource + ?Sized> BufferedPread<'a, S> {
             ));
         }
         let buf_end = self.buf_start.saturating_add(self.buf_len as u64);
-        if self.pos >= self.buf_start && self.pos.saturating_add(len as u64) <= buf_end {
+        if self.pos >= self.buf_start && self.pos < buf_end {
             let rel = (self.pos - self.buf_start) as usize;
-            dst.extend_from_slice(&self.buf[rel..rel + len]);
+            let avail = (buf_end - self.pos) as usize;
+            if len <= avail {
+                dst.extend_from_slice(&self.buf[rel..rel + len]);
+                self.pos += len as u64;
+                return Ok(());
+            }
+            // Reuse the already-buffered prefix and pread only the unbuffered
+            // suffix, avoiding re-reading up to ~16 KiB per MKV keyframe.
+            dst.resize(len, 0);
+            dst[..avail].copy_from_slice(&self.buf[rel..rel + avail]);
+            read_exact_at(self.file, buf_end, &mut dst[avail..])?;
             self.pos += len as u64;
             return Ok(());
         }
@@ -682,13 +703,14 @@ impl<'a, S: PreadSource + ?Sized> BufferedPread<'a, S> {
 /// Coalesces a sequence of `(offset, size)` sample extents into batched
 /// `pread` calls (merging gaps up to 64 KiB up to a 4 MiB span per syscall)
 /// and invokes `on_sample(idx, payload)` for each sample in order.
-pub fn read_coalesced_extents<F>(
-    file: &File,
+pub fn read_coalesced_extents<S, F>(
+    file: &S,
     extents: &[(u64, u32)],
     scratch: &mut Vec<u8>,
     mut on_sample: F,
 ) -> io::Result<()>
 where
+    S: PreadSource + ?Sized,
     F: FnMut(usize, &[u8]) -> io::Result<()>,
 {
     let mut i = 0usize;
@@ -1501,5 +1523,46 @@ mod tests {
             &data[ADAPTIVE_SKIP_REFILL_BYTES..ADAPTIVE_SKIP_REFILL_BYTES + 12]
         );
         assert_eq!(sticky.last_buf_len(), ADAPTIVE_SKIP_REFILL_BYTES);
+    }
+
+    #[test]
+    fn buffered_pread_read_exact_into_reuses_buffered_prefix() {
+        use std::sync::Mutex;
+
+        struct RecordingSource {
+            data: Vec<u8>,
+            reads: Mutex<Vec<(u64, usize)>>,
+        }
+        impl PreadSource for RecordingSource {
+            fn read_at_pos(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+                let start = (offset as usize).min(self.data.len());
+                let n = buf.len().min(self.data.len() - start);
+                buf[..n].copy_from_slice(&self.data[start..start + n]);
+                self.reads.lock().unwrap().push((offset, n));
+                Ok(n)
+            }
+        }
+
+        let data: Vec<u8> = (0..128_000u32).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+        let src = RecordingSource {
+            data: data.clone(),
+            reads: Mutex::new(Vec::new()),
+        };
+
+        // Emulate analyze_video MKV keyframe sampling: 16 KiB buffer refills at
+        // offset 1000, peek + skip 64-byte header, then read a 50 KiB keyframe.
+        let mut bp = BufferedPread::new(&src, data.len() as u64, 1000, 16 * 1024);
+        assert_eq!(&bp.peek(64).unwrap()[..64], &data[1000..1064]);
+        bp.skip(64);
+        let mut frame = Vec::new();
+        bp.read_exact_into(50_000, &mut frame).unwrap();
+        assert_eq!(frame.as_slice(), &data[1064..51_064]);
+
+        let reads = src.reads.lock().unwrap().clone();
+        assert_eq!(
+            reads,
+            vec![(1000, 16 * 1024), (1000 + 16 * 1024, 50_000 - (16 * 1024 - 64))],
+            "read_exact_into must reuse buffered prefix and pread only the remaining suffix"
+        );
     }
 }

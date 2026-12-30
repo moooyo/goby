@@ -9,6 +9,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 func formatWorkResourceKey(libraryID int64, canonicalKey string) string {
@@ -270,10 +271,12 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 		parsed = parsePathClean(target.Kind, task.relPath)
 	}
 
+	captureHead := s.cfg.HeadCache != nil || (s.cfg.SyncProbe && s.prober != nil)
 	fingerprint := task.fingerprint
+	headWindow := task.headWindow
 	if fingerprint == "" {
 		var fpErr error
-		fingerprint, _, fpErr = fingerprintStorageFile(ctx, target.Backend, task.relPath, task.entry.Size)
+		fingerprint, _, headWindow, fpErr = fingerprintStorageFile(ctx, target.Backend, task.relPath, task.entry.Size, captureHead)
 		if fpErr != nil {
 			return probeResult{err: fpErr}
 		}
@@ -285,7 +288,14 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 		pendingProbe bool
 	)
 	if s.cfg.SyncProbe && s.prober != nil {
-		pFacts, pErr := s.prober.Probe(ctx, target.Backend, task.relPath)
+		probeCtx := ctx
+		if task.entry.Size > 0 {
+			probeCtx = storage.WithKnownSize(probeCtx, task.entry.Size)
+		}
+		if len(headWindow) > 0 {
+			probeCtx = storage.WithKnownHead(probeCtx, headWindow)
+		}
+		pFacts, pErr := s.prober.Probe(probeCtx, target.Backend, task.relPath)
 		if pErr != nil {
 			return probeResult{err: fmt.Errorf("ingest: probe %s: %w", task.relPath, pErr)}
 		}
@@ -298,6 +308,14 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 		}
 		probed = true
 	} else {
+		if s.cfg.HeadCache != nil && len(headWindow) > 0 && task.entry.Size > 0 {
+			s.cfg.HeadCache.Put(storage.HeadWindowKey{
+				LibraryID: target.LibraryID,
+				RelPath:   task.relPath,
+				Size:      task.entry.Size,
+				MtimeNS:   task.entry.MtimeNS,
+			}, headWindow)
+		}
 		facts = probe.AssetFacts{
 			Container:   ContainerHint(task.relPath),
 			ProbeSource: probe.SourcePending,

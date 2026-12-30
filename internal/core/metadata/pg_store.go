@@ -56,6 +56,32 @@ type ImportPrecheckReader interface {
 	GetImportPrecheck(ctx context.Context, itemID int64) (lockedFields []string, artwork map[string]string, err error)
 }
 
+// SidecarImportPrecheckReader extends ImportPrecheckReader with persisted
+// per-slot sidecar artwork file stamps so unchanged poster/backdrop files skip
+// cold-storage reads even after a server restart.
+type SidecarImportPrecheckReader interface {
+	GetSidecarImportPrecheck(ctx context.Context, itemID int64) (lockedFields []string, artwork map[string]string, artworkStamps map[string]PersistedSidecarArtworkStamp, err error)
+}
+
+// ScrapePrecheck holds the minimal item and parent-series metadata needed by
+// Service.RunScraper before calling an online provider, loaded in a single
+// PostgreSQL query without hydrating entities or full overview/extra payloads.
+type ScrapePrecheck struct {
+	Kind              string
+	Title             string
+	ReleaseYear       int
+	LockedFields      []string
+	Artwork           map[string]string
+	ExternalIDs       map[string]string
+	ParentExternalIDs map[string]string
+}
+
+// ScrapePrecheckReader is an optional Repository extension for single-query
+// online scraper prechecks.
+type ScrapePrecheckReader interface {
+	GetScrapePrecheck(ctx context.Context, itemID int64) (ScrapePrecheck, error)
+}
+
 // ParentSeriesTMDBBackfiller is an optional Repository extension that records
 // a resolved TMDB series ID onto an episode or season's parent series item so
 // subsequent child scrapes skip redundant /search/tv calls.
@@ -67,6 +93,8 @@ var (
 	_ Repository                     = (*PGRepository)(nil)
 	_ ParentSeriesExternalIDResolver = (*PGRepository)(nil)
 	_ ImportPrecheckReader           = (*PGRepository)(nil)
+	_ SidecarImportPrecheckReader    = (*PGRepository)(nil)
+	_ ScrapePrecheckReader           = (*PGRepository)(nil)
 	_ ParentSeriesTMDBBackfiller     = (*PGRepository)(nil)
 )
 
@@ -346,7 +374,11 @@ const saveCatalogItemMetadataSQL = `
 		tags                          = $15,
 		ratings                       = $16::jsonb,
 		artwork                       = $17::jsonb,
-		extra                         = $18::jsonb,
+		extra                         = CASE
+			WHEN $21::text IS NOT NULL THEN ($18::jsonb || jsonb_build_object('_sidecar_artwork_stamps', $21::jsonb))
+			WHEN ci.extra ? '_sidecar_artwork_stamps' THEN ($18::jsonb || jsonb_build_object('_sidecar_artwork_stamps', ci.extra->'_sidecar_artwork_stamps'))
+			ELSE $18::jsonb
+		END,
 		locked_fields                 = $19,
 		metadata_scrape_pending       = CASE WHEN $20 THEN FALSE ELSE ci.metadata_scrape_pending END,
 		metadata_scrape_attempts      = CASE WHEN $20 THEN 0 ELSE ci.metadata_scrape_attempts END,
@@ -410,6 +442,9 @@ func saveTx(
 
 	extraMap := make(map[string]any, len(prepared.Extra)+1)
 	for k, v := range prepared.Extra {
+		if k == extraSidecarArtworkStampsKey {
+			continue
+		}
 		extraMap[k] = v
 	}
 	if prepared.ParentalRating != "" {
@@ -420,6 +455,16 @@ func saveTx(
 	extraJSON, err := marshalJSONObject(extraMap)
 	if err != nil {
 		return StoredMetadata{}, nil, fmt.Errorf("metadata: marshal extra: %w", err)
+	}
+
+	var sidecarArtStampsArg *string
+	if stamps := sidecarArtworkStampsFromContext(ctx); len(stamps) > 0 {
+		rawStamps, mErr := json.Marshal(stamps)
+		if mErr != nil {
+			return StoredMetadata{}, nil, fmt.Errorf("metadata: marshal sidecar artwork stamps: %w", mErr)
+		}
+		s := string(rawStamps)
+		sidecarArtStampsArg = &s
 	}
 
 	studios, genres, tags := projectTaxonomyColumns(&prepared)
@@ -453,6 +498,7 @@ func saveTx(
 		string(extraJSON),
 		locksArr,
 		completeScrape,
+		sidecarArtStampsArg,
 	).Scan(&libraryID, &itemUpdatedAt, &metaUpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -687,39 +733,146 @@ func (r *PGRepository) GetParentSeriesExternalIDs(ctx context.Context, itemID in
 // GetImportPrecheck loads locked_fields and artwork bindings for itemID in a
 // single catalog_items PK lookup without hydrating external_ids, entities, or orderings.
 func (r *PGRepository) GetImportPrecheck(ctx context.Context, itemID int64) ([]string, map[string]string, error) {
+	locked, artwork, _, err := r.GetSidecarImportPrecheck(ctx, itemID)
+	return locked, artwork, err
+}
+
+// GetSidecarImportPrecheck loads locked_fields, artwork bindings, and persisted
+// sidecar artwork file stamps for itemID in a single catalog_items PK lookup.
+func (r *PGRepository) GetSidecarImportPrecheck(ctx context.Context, itemID int64) ([]string, map[string]string, map[string]PersistedSidecarArtworkStamp, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if itemID <= 0 {
-		return nil, nil, ErrInvalidItemID
+		return nil, nil, nil, ErrInvalidItemID
 	}
 	if err := r.ensurePool(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	var (
 		lockedFields []string
 		artworkRaw   []byte
+		stampsRaw    []byte
 	)
-	err := r.pool.QueryRow(ctx, `SELECT locked_fields, artwork FROM catalog_items WHERE id = $1`, itemID).Scan(&lockedFields, &artworkRaw)
+	err := r.pool.QueryRow(
+		ctx,
+		`SELECT locked_fields, artwork, extra->'_sidecar_artwork_stamps' FROM catalog_items WHERE id = $1`,
+		itemID,
+	).Scan(&lockedFields, &artworkRaw, &stampsRaw)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
+			return nil, nil, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
-		return nil, nil, fmt.Errorf("metadata: precheck item %d: %w", itemID, err)
+		return nil, nil, nil, fmt.Errorf("metadata: precheck item %d: %w", itemID, err)
 	}
 
 	var artwork map[string]string
 	if len(artworkRaw) > 0 {
 		var m map[string]string
 		if err := json.Unmarshal(artworkRaw, &m); err != nil {
-			return nil, nil, fmt.Errorf("metadata: unmarshal precheck artwork %d: %w", itemID, err)
+			return nil, nil, nil, fmt.Errorf("metadata: unmarshal precheck artwork %d: %w", itemID, err)
 		}
 		if len(m) > 0 {
 			artwork = m
 		}
 	}
-	return normalizeLockedFields(lockedFields), artwork, nil
+	var artStamps map[string]PersistedSidecarArtworkStamp
+	if len(stampsRaw) > 0 {
+		var m map[string]PersistedSidecarArtworkStamp
+		if err := json.Unmarshal(stampsRaw, &m); err == nil && len(m) > 0 {
+			artStamps = m
+		}
+	}
+	return normalizeLockedFields(lockedFields), artwork, artStamps, nil
+}
+
+// GetScrapePrecheck loads only the item core fields, field locks, artwork map,
+// item external IDs, and (for seasons/episodes) parent series external IDs in a
+// single PostgreSQL query, avoiding full entity/overview hydration before TMDB calls.
+func (r *PGRepository) GetScrapePrecheck(ctx context.Context, itemID int64) (ScrapePrecheck, error) {
+	if err := ctx.Err(); err != nil {
+		return ScrapePrecheck{}, err
+	}
+	if itemID <= 0 {
+		return ScrapePrecheck{}, ErrInvalidItemID
+	}
+	if err := r.ensurePool(); err != nil {
+		return ScrapePrecheck{}, err
+	}
+
+	var (
+		out          ScrapePrecheck
+		releaseYear  int16
+		lockedFields []string
+		artworkRaw   []byte
+		extIDsRaw    []byte
+		parentIDsRaw []byte
+	)
+	err := r.pool.QueryRow(ctx, `
+		SELECT
+			ci.kind,
+			ci.title,
+			COALESCE(ci.release_year, 0),
+			ci.locked_fields,
+			ci.artwork,
+			COALESCE((
+				SELECT jsonb_object_agg(e.provider, e.ext_id)
+				FROM catalog_item_external_ids e
+				WHERE e.item_id = ci.id
+			), '{}'::jsonb),
+			COALESCE((
+				SELECT jsonb_object_agg(pe.provider, pe.ext_id)
+				FROM catalog_item_external_ids pe
+				WHERE pe.item_id = (
+					SELECT co.series_id
+					FROM catalog_orderings co
+					WHERE co.item_id = ci.id AND co.series_id IS NOT NULL
+					ORDER BY CASE co.scheme WHEN 'aired' THEN 0 ELSE 1 END, co.scheme ASC
+					LIMIT 1
+				)
+			), '{}'::jsonb)
+		FROM catalog_items ci
+		WHERE ci.id = $1`,
+		itemID,
+	).Scan(&out.Kind, &out.Title, &releaseYear, &lockedFields, &artworkRaw, &extIDsRaw, &parentIDsRaw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ScrapePrecheck{}, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
+		}
+		return ScrapePrecheck{}, fmt.Errorf("metadata: scrape precheck item %d: %w", itemID, err)
+	}
+
+	out.ReleaseYear = int(releaseYear)
+	out.LockedFields = normalizeLockedFields(lockedFields)
+	if len(artworkRaw) > 0 {
+		var m map[string]string
+		if err := json.Unmarshal(artworkRaw, &m); err != nil {
+			return ScrapePrecheck{}, fmt.Errorf("metadata: unmarshal scrape precheck artwork %d: %w", itemID, err)
+		}
+		if len(m) > 0 {
+			out.Artwork = m
+		}
+	}
+	if len(extIDsRaw) > 0 {
+		var m map[string]string
+		if err := json.Unmarshal(extIDsRaw, &m); err != nil {
+			return ScrapePrecheck{}, fmt.Errorf("metadata: unmarshal scrape precheck external_ids %d: %w", itemID, err)
+		}
+		if len(m) > 0 {
+			out.ExternalIDs = m
+		}
+	}
+	if len(parentIDsRaw) > 0 {
+		var m map[string]string
+		if err := json.Unmarshal(parentIDsRaw, &m); err != nil {
+			return ScrapePrecheck{}, fmt.Errorf("metadata: unmarshal scrape precheck parent external_ids %d: %w", itemID, err)
+		}
+		if len(m) > 0 {
+			out.ParentExternalIDs = m
+		}
+	}
+	return out, nil
 }
 
 // BackfillParentSeriesTMDBID persists tmdbSeriesID as provider='tmdb' on the

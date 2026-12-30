@@ -78,7 +78,7 @@ func (p *SubtitlePipeline) IngestSidecarSubtitles(
 	}
 
 	var existingByStamp map[string]string
-	if len(payload.SidecarSubtitles) > 0 && len(payload.SidecarStamps) > 0 {
+	if !payload.SkipExistingLookup && len(payload.SidecarSubtitles) > 0 && len(payload.SidecarStamps) > 0 {
 		if reader, ok := subStore.(ExistingSidecarSubtitleReader); ok {
 			existing, err := reader.ListSidecarSubtitles(ctx, payload.AssetID, payload.MediaRevision)
 			if err != nil && ctx.Err() != nil {
@@ -99,6 +99,14 @@ func (p *SubtitlePipeline) IngestSidecarSubtitles(
 	for _, subRelPath := range payload.SidecarSubtitles {
 		var sidecarStamp string
 		if stamp, ok := payload.SidecarStamps[subRelPath]; ok {
+			if stamp.Size <= 0 && stamp.MtimeNS > 0 {
+				// Walk-discovered 0-byte subtitle file: skip without opening storage.
+				continue
+			}
+			if maxSubtitleBytes > 0 && stamp.Size > int64(maxSubtitleBytes) {
+				// Walk-discovered oversized subtitle file: skip without opening storage.
+				continue
+			}
 			sidecarStamp = formatSidecarSubtitleStamp(subRelPath, stamp)
 		}
 
@@ -107,7 +115,11 @@ func (p *SubtitlePipeline) IngestSidecarSubtitles(
 			key = existingByStamp[sidecarStamp]
 		}
 		if key == "" {
-			rc, err := backend.OpenRange(ctx, subRelPath, 0, 0)
+			readLimit := int64(maxSubtitleBytes) + 1
+			if maxSubtitleBytes <= 0 {
+				readLimit = 0
+			}
+			rc, err := backend.OpenRange(ctx, subRelPath, 0, readLimit)
 			if errors.Is(err, storage.ErrNotFound) {
 				continue
 			}
@@ -185,8 +197,15 @@ func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 		}
 		return false, nil
 	}
-	extractFonts := !p.assetHasFontAttachments(ctx, payload.AssetID, subStore)
-	rustSubs, rustFonts, rustErr := RunExtractSubtitles(ctx, p.bgPool, p.rangeProxy, backend, payload.RelPath, payload.EmbeddedStreamIndices, extractFonts)
+	hasFonts, fileSize := p.assetFontAttachmentState(ctx, payload.AssetID, subStore)
+	extractFonts := !hasFonts
+	extractCtx := ctx
+	if fileSize > 0 {
+		if _, hasKnown := storage.KnownSizeFromContext(extractCtx); !hasKnown {
+			extractCtx = storage.WithKnownSize(extractCtx, fileSize)
+		}
+	}
+	rustSubs, rustFonts, rustErr := RunExtractSubtitles(extractCtx, p.bgPool, p.rangeProxy, backend, payload.RelPath, payload.EmbeddedStreamIndices, extractFonts)
 	if rustErr != nil {
 		if p.logger != nil {
 			p.logger.Warn("rust embedded subtitle extraction failed",
@@ -325,17 +344,22 @@ func (p *SubtitlePipeline) persistExtractedFonts(
 }
 
 func (p *SubtitlePipeline) assetHasFontAttachments(ctx context.Context, assetID int64, subStore ExternalSubtitleStore) bool {
+	has, _ := p.assetFontAttachmentState(ctx, assetID, subStore)
+	return has
+}
+
+func (p *SubtitlePipeline) assetFontAttachmentState(ctx context.Context, assetID int64, subStore ExternalSubtitleStore) (bool, int64) {
 	if p == nil || assetID <= 0 {
-		return false
+		return false, 0
 	}
 	if metaResolver, ok := p.assetResolver.(AssetMetaResolver); ok {
 		if meta, err := metaResolver.ResolveAssetMeta(ctx, assetID); err == nil {
 			for _, att := range meta.Attachments {
 				if att.BlobKey != "" && subtitle.IsFontAttachment(att.Filename, att.MimeType) {
-					return true
+					return true, meta.FileSize
 				}
 			}
-			return false
+			return false, meta.FileSize
 		}
 	}
 	type fontAttachmentChecker interface {
@@ -343,15 +367,15 @@ func (p *SubtitlePipeline) assetHasFontAttachments(ctx context.Context, assetID 
 	}
 	if checker, ok := subStore.(fontAttachmentChecker); ok {
 		if has, err := checker.HasFontAttachments(ctx, assetID); err == nil {
-			return has
+			return has, 0
 		}
 	}
 	if checker, ok := p.attachmentStore.(fontAttachmentChecker); ok {
 		if has, err := checker.HasFontAttachments(ctx, assetID); err == nil {
-			return has
+			return has, 0
 		}
 	}
-	return false
+	return false, 0
 }
 
 func isTransientSubtitleExtractError(err error) bool {

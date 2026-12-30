@@ -189,18 +189,18 @@ func TestPGAssetResolverBackendForLibraryCacheAndEpochFence(t *testing.T) {
 		t.Fatalf("cold BackendForLibrary(10) err = %v, want ErrAssetNotFound", err)
 	}
 
-	// Epoch fence: stale putLibraryURIIfEpoch after InvalidateLibrary must not populate cache.
-	_, staleEpoch, _ := r.lookupLibraryURI(10)
+	// Epoch fence: stale putLibraryTargetIfEpoch after InvalidateLibrary must not populate cache.
+	_, staleEpoch, _ := r.lookupLibraryTarget(10)
 	r.InvalidateLibrary(10)
-	r.putLibraryURIIfEpoch(10, staleEpoch, "file:///media/movies")
-	if _, _, ok := r.lookupLibraryURI(10); ok {
-		t.Fatal("stale library URI bypassed epoch fence")
+	r.putLibraryTargetIfEpoch(10, staleEpoch, cachedLibraryTarget{kind: "movie", storageURI: "file:///media/movies"})
+	if _, _, ok := r.lookupLibraryTarget(10); ok {
+		t.Fatal("stale library target bypassed epoch fence")
 	}
 
 	// Fresh epoch populates both libraries and serves O(1) without touching PG.
-	_, freshEpoch, _ := r.lookupLibraryURI(10)
-	r.putLibraryURIIfEpoch(10, freshEpoch, "file:///media/movies")
-	r.putLibraryURIIfEpoch(20, freshEpoch, "file:///media/tv")
+	_, freshEpoch, _ := r.lookupLibraryTarget(10)
+	r.putLibraryTargetIfEpoch(10, freshEpoch, cachedLibraryTarget{kind: "movie", storageURI: "file:///media/movies"})
+	r.putLibraryTargetIfEpoch(20, freshEpoch, cachedLibraryTarget{kind: "tv", storageURI: "file:///media/tv"})
 
 	got1, err := r.BackendForLibrary(context.Background(), 10)
 	if err != nil || got1 != b1 {
@@ -209,6 +209,10 @@ func TestPGAssetResolverBackendForLibraryCacheAndEpochFence(t *testing.T) {
 	got2, err := r.BackendForLibrary(context.Background(), 20)
 	if err != nil || got2 != b2 {
 		t.Fatalf("BackendForLibrary(20) = (%v, %v), want b2", got2, err)
+	}
+	lt1, ok1 := r.libs[10]
+	if !ok1 || lt1.kind != "movie" || lt1.storageURI != "file:///media/movies" {
+		t.Fatalf("cached target(10) = (%+v, %v), want movie target", lt1, ok1)
 	}
 
 	// InvalidateLibrary(10) evicts library 10 while keeping library 20 warm.

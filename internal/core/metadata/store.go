@@ -10,12 +10,48 @@ import (
 )
 
 const (
-	extraParentalRatingLabelKey = "_parental_rating_label"
+	extraParentalRatingLabelKey  = "_parental_rating_label"
+	extraSidecarArtworkStampsKey = "_sidecar_artwork_stamps"
+
+	// maxSidecarNFOBytes matches metacodec's 4 MiB document decode ceiling so
+	// storage OpenRange requests never pull unbounded multi-GiB files.
+	maxSidecarNFOBytes int64 = 4 << 20
 
 	// DefaultExportPageSize bounds per-page hydration during streaming cursor-paginated
 	// metadata exports so RAM stays O(1) regardless of library size.
 	DefaultExportPageSize = 250
 )
+
+// PersistedSidecarArtworkStamp records the last imported sidecar artwork file
+// identity and resulting BlobStore key per artwork slot ("poster", "backdrop")
+// inside catalog_items.extra["_sidecar_artwork_stamps"], surviving server
+// restarts so editing only .nfo never re-reads unchanged poster/backdrop files.
+type PersistedSidecarArtworkStamp struct {
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
+	MtimeNS int64  `json:"mtime_ns"`
+	BlobKey string `json:"blob_key"`
+}
+
+type sidecarArtworkStampsCtxKey struct{}
+
+func withSidecarArtworkStamps(ctx context.Context, stamps map[string]PersistedSidecarArtworkStamp) context.Context {
+	if len(stamps) == 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, sidecarArtworkStampsCtxKey{}, stamps)
+}
+
+func sidecarArtworkStampsFromContext(ctx context.Context) map[string]PersistedSidecarArtworkStamp {
+	if ctx == nil {
+		return nil
+	}
+	stamps, _ := ctx.Value(sidecarArtworkStampsCtxKey{}).(map[string]PersistedSidecarArtworkStamp)
+	return stamps
+}
 
 var (
 	// ErrNotFound is returned when a catalog item or sidecar metadata cannot be found.

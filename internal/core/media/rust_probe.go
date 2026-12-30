@@ -1,6 +1,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -101,6 +102,46 @@ func (p *RustMediaProber) probeInternal(
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	// Zero-open fast path (D2-B): when Phase 1 already read the file's 64 KiB
+	// head window on POSIX/NAS storage, try pure-Rust header-only probing over
+	// the shared memfd slab without issuing os.Open or os.Pipe. If any header,
+	// EOF chapter, inline font, or SEI read extends past the 64 KiB head window,
+	// Rust returns `need_full_input` and we fall through cleanly to full FD probe.
+	if p != nil && p.pool != nil && storage.BackendProfile(backend) != storage.ProfileRemoteObject {
+		if headBuf, hasHead := storage.KnownHeadFromContext(runCtx); hasHead && len(headBuf) >= 12 {
+			if knownSize, hasSize := storage.KnownSizeFromContext(runCtx); hasSize && knownSize >= 12 {
+				if err := storage.CheckOriginContext(runCtx); err != nil {
+					return probe.AssetFacts{}, nil, false, fmt.Errorf("rust_probe: open %s: %w", relPath, err)
+				}
+				if _, err := storage.CleanRelPath(relPath); err != nil {
+					return probe.AssetFacts{}, nil, false, fmt.Errorf("rust_probe: open %s: %w", relPath, err)
+				}
+				headSpec := RustProbeSpec{
+					JobID:              "probe:head:" + relPath,
+					ExtractAttachments: extractAttachments,
+					HeadOnly:           true,
+					KnownFileSize:      knownSize,
+				}
+				rawRes, headErr := p.pool.RunJobWithFDsInLane(
+					runCtx,
+					helperwire.LaneBackground,
+					helperwire.JobKindProbe,
+					headSpec,
+					nil,
+					bytes.NewReader(headBuf),
+					false,
+					nil,
+				)
+				if headErr == nil {
+					facts, _, decErr := DecodeRustProbeResult(rawRes, ingest.ContainerHint(relPath))
+					if decErr == nil {
+						return facts, nil, extractAttachments, nil
+					}
+				}
+			}
+		}
+	}
 
 	spec := RustProbeSpec{
 		JobID:              "probe:" + relPath,

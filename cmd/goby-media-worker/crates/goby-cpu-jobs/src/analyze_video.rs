@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::ffi::c_int;
-use std::fs::File;
 use std::io::Write;
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex};
@@ -24,13 +23,16 @@ use crate::bif::{
     normalize_bif_params, quantize_bif_slot, shared_thread_budget, BifCollector, ThumbnailPipeline,
     MAX_PACKETS_PER_SEEK, PARALLEL_BIF_MIN_FRAMES,
 };
-use crate::demux_cache::{get_or_parse_container, read_exact_at, CachedContainer, FastRemuxError};
+use crate::demux_cache::{
+    get_or_parse_container, read_exact_at, CachedContainer, FastRemuxError, PreadSource,
+};
 use crate::detect_markers::{
     detect_markers_from_samples, sample_frame_luma, DetectionConfig, FrameLumaSample,
     MAX_SCAN_FRAMES, MAX_SCAN_PACKETS,
 };
-use crate::mkv_demux::{MkvContentEncoding, MkvTrack, MkvTrackKind, ParsedMkv};
-use crate::mp4_demux::{Mp4Sample, Mp4Track, Mp4TrackKind, ParsedMp4};
+use crate::http_range::LoopbackRangeSource;
+use crate::mkv_demux::{looks_like_ebml, MkvContentEncoding, MkvTrack, MkvTrackKind, ParsedMkv};
+use crate::mp4_demux::{looks_like_mp4, Mp4Sample, Mp4Track, Mp4TrackKind, ParsedMp4};
 use crate::probe::{
     extract_chapters, is_attached_pic_disposition, normalize_container, ProbeChapterFact,
 };
@@ -2147,8 +2149,8 @@ struct FastMp4PlanItem {
     want_luma: bool,
 }
 
-fn run_fast_mp4_analysis(
-    file: &File,
+fn run_fast_mp4_analysis<S: PreadSource + ?Sized>(
+    file: &S,
     mp4: &ParsedMp4,
     spec: &AnalyzeVideoSpec,
     want_bif: bool,
@@ -2560,8 +2562,8 @@ struct FastMkvPlanItem {
     want_luma: bool,
 }
 
-fn run_fast_mkv_analysis(
-    file: &File,
+fn run_fast_mkv_analysis<S: PreadSource + ?Sized>(
+    file: &S,
     mkv: &ParsedMkv,
     spec: &AnalyzeVideoSpec,
     want_bif: bool,
@@ -2597,7 +2599,7 @@ fn run_fast_mkv_analysis(
         return Ok(None);
     }
 
-    let v_cues = mkv.cues_for_track(vtrack.track_number);
+    let v_cues = mkv.cues_for_track(file, vtrack.track_number);
     if v_cues.is_empty() {
         return Ok(None);
     }
@@ -2853,15 +2855,75 @@ fn try_run_analyze_video_fast_rust(
     cfg: DetectionConfig,
     cancel: &Arc<CancelState>,
 ) -> Result<Option<FastRustOutcome>, JobResult> {
-    let Some(JobInput::File(file)) = in_source else {
-        return Ok(None);
-    };
     if !spec.input_format.is_empty() {
         let norm = normalize_container(&spec.input_format);
         if !matches!(norm.as_str(), "mkv" | "webm" | "mp4") {
             return Ok(None);
         }
     }
+    if !spec.input_url.is_empty() {
+        let Some(src) = LoopbackRangeSource::open(&spec.input_url, Arc::clone(cancel)) else {
+            if cancel.is_canceled_or_shutdown() {
+                return Err(JobResult::canceled(0));
+            }
+            return Ok(None);
+        };
+        let file_size = src.len();
+        if file_size < 12 {
+            return Ok(None);
+        }
+        let mut magic = [0u8; 16];
+        let probe_len = (file_size as usize).min(magic.len());
+        if read_exact_at(&src, 0, &mut magic[..probe_len]).is_err() {
+            if cancel.is_canceled_or_shutdown() {
+                return Err(JobResult::canceled(0));
+            }
+            return Ok(None);
+        }
+        let head = &magic[..probe_len];
+        if looks_like_ebml(head) {
+            let Ok(mkv) = ParsedMkv::parse_headers(&src, file_size) else {
+                if cancel.is_canceled_or_shutdown() {
+                    return Err(JobResult::canceled(0));
+                }
+                return Ok(None);
+            };
+            return run_fast_mkv_analysis(
+                &src,
+                &mkv,
+                spec,
+                want_bif,
+                interval_ms,
+                width,
+                max_frames,
+                cfg,
+                cancel,
+            );
+        }
+        if looks_like_mp4(head) {
+            let Ok(mp4) = ParsedMp4::parse(&src, file_size) else {
+                if cancel.is_canceled_or_shutdown() {
+                    return Err(JobResult::canceled(0));
+                }
+                return Ok(None);
+            };
+            return run_fast_mp4_analysis(
+                &src,
+                &mp4,
+                spec,
+                want_bif,
+                interval_ms,
+                width,
+                max_frames,
+                cfg,
+                cancel,
+            );
+        }
+        return Ok(None);
+    }
+    let Some(JobInput::File(file)) = in_source else {
+        return Ok(None);
+    };
     let Some(cached) = get_or_parse_container(file) else {
         return Ok(None);
     };
@@ -3182,6 +3244,7 @@ pub fn run_analyze_video(
 mod tests {
     use super::*;
     use crate::detect_markers::DetectedMarker;
+    use std::fs::File;
 
     #[test]
     fn parse_analyze_video_spec_handles_defaults_and_nulls() {

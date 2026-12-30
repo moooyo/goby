@@ -1166,6 +1166,7 @@ type preservedExternalStream struct {
 
 type probeSegRow struct {
 	versionID int64
+	itemID    int64
 	partIndex int
 	startMS   int64
 	endMS     int64
@@ -1177,6 +1178,7 @@ type probeSegRow struct {
 const loadAssetProbeSegmentsSQL = `
 	SELECT
 		ps.version_id,
+		COALESCE(mv.item_id, 0),
 		ps.part_index,
 		ps.start_ms,
 		ps.end_ms,
@@ -1298,11 +1300,44 @@ func buildProbedPlayableSegments(
 // playable_segments windows (including multi-episode chapter splits ordered by
 // catalog_orderings.item_num ASC), and merges container chapter markers into
 // media_assets.markers JSONB while preserving manual markers.
+// ProbeAttachment describes an attachment (e.g. inline-extracted MKV font)
+// persisted atomically alongside probe facts inside UpdateAssetProbeFactsWithOptions.
+type ProbeAttachment struct {
+	Filename string
+	MimeType string
+	BlobKey  string
+}
+
+// ProbePersistOptions configures optional atomic writes coalesced into
+// UpdateAssetProbeFactsWithOptions so probe, inline fonts, and
+// local_ingest_revision advance in one PostgreSQL transaction and one row UPDATE.
+type ProbePersistOptions struct {
+	Attachments             []ProbeAttachment
+	MarkLocalIngestRevision bool
+}
+
+// UpdateAssetProbeFacts updates media_assets technical probe fields, replaces
+// internal embedded streams while preserving external sidecar streams, refreshes
+// playable_segments/media_versions summaries, and merges container chapters into
+// media_assets.markers JSONB while preserving manual markers.
 func (r *PGRepository) UpdateAssetProbeFacts(
 	ctx context.Context,
 	assetID int64,
 	mediaRevision int32,
 	facts probe.AssetFacts,
+) (bool, []int64, error) {
+	return r.UpdateAssetProbeFactsWithOptions(ctx, assetID, mediaRevision, facts, ProbePersistOptions{})
+}
+
+// UpdateAssetProbeFactsWithOptions persists probe facts and optionally coalesces
+// inline-extracted attachments and local_ingest_revision completion into the
+// same single media_assets UPDATE transaction.
+func (r *PGRepository) UpdateAssetProbeFactsWithOptions(
+	ctx context.Context,
+	assetID int64,
+	mediaRevision int32,
+	facts probe.AssetFacts,
+	opts ProbePersistOptions,
 ) (bool, []int64, error) {
 	if r == nil || r.pool == nil || assetID <= 0 {
 		return false, nil, nil
@@ -1322,19 +1357,20 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 	)
 	err := r.runTx(ctx, func(tx pgx.Tx) error {
 		var (
-			prevDurationMS     int64
-			existingStreamsRaw []byte
-			existingMarkersRaw []byte
+			prevDurationMS         int64
+			existingStreamsRaw     []byte
+			existingMarkersRaw     []byte
+			existingAttachmentsRaw []byte
 		)
 		execErr := tx.QueryRow(ctx, `
-			SELECT duration_ms, streams, markers
+			SELECT duration_ms, streams, markers, attachments
 			FROM media_assets
 			WHERE id = $1
 			  AND ($2::integer = 0 OR media_revision = $2::integer)
 			  AND status = 'active'
 			FOR UPDATE`,
 			assetID, mediaRevision,
-		).Scan(&prevDurationMS, &existingStreamsRaw, &existingMarkersRaw)
+		).Scan(&prevDurationMS, &existingStreamsRaw, &existingMarkersRaw, &existingAttachmentsRaw)
 		if errors.Is(execErr, pgx.ErrNoRows) {
 			return nil
 		}
@@ -1377,72 +1413,130 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 		if len(facts.Chapters) > 0 || hasContainerMarkers(existingMarkers) {
 			incoming := buildPromotedContainerChapterMarkers(facts.Chapters)
 			merged := pg.MergeContainerMarkers(existingMarkers, incoming)
-			enc, err := pg.EncodeAssetMarkers(merged)
+			if !slices.Equal(existingMarkers, merged) {
+				enc, err := pg.EncodeAssetMarkers(merged)
+				if err != nil {
+					return err
+				}
+				nextMarkersJSON = enc
+			}
+		}
+
+		var nextAttachmentsJSON string
+		if len(opts.Attachments) > 0 {
+			existingAtts, err := pg.DecodeAssetAttachments(existingAttachmentsRaw)
 			if err != nil {
 				return err
 			}
-			nextMarkersJSON = enc
+			added := false
+			for _, att := range opts.Attachments {
+				fn := strings.TrimSpace(att.Filename)
+				bk := strings.TrimSpace(att.BlobKey)
+				if fn == "" || bk == "" {
+					continue
+				}
+				mt := strings.TrimSpace(att.MimeType)
+				if mt == "" {
+					mt = "application/octet-stream"
+				}
+				existingAtts = append(existingAtts, pg.AssetAttachmentJSON{
+					Filename: fn,
+					MimeType: mt,
+					BlobKey:  bk,
+				})
+				added = true
+			}
+			if added {
+				enc, err := pg.EncodeAssetAttachments(existingAtts)
+				if err != nil {
+					return err
+				}
+				nextAttachmentsJSON = enc
+			}
 		}
 
-		// Pipeline segment locking (with catalog_orderings item_num) and affected-item lookup into one pgx.Batch.
+		// Load segment bindings (with mv.item_id folded in) in a single query when
+		// durationMS > 0, deriving distinct sorted itemIDs in Go to avoid a second scan.
 		var segs []probeSegRow
-		readBatch := &pgx.Batch{}
 		if durationMS > 0 {
-			readBatch.Queue(loadAssetProbeSegmentsSQL, assetID).Query(func(rows pgx.Rows) error {
-				for rows.Next() {
-					var sr probeSegRow
-					if err := rows.Scan(&sr.versionID, &sr.partIndex, &sr.startMS, &sr.endMS, &sr.hasOrder, &sr.groupNum, &sr.itemNum); err != nil {
-						return err
-					}
-					segs = append(segs, sr)
+			rows, qErr := tx.Query(ctx, loadAssetProbeSegmentsSQL, assetID)
+			if qErr != nil {
+				return fmt.Errorf("ingest: load probe context for asset %d: %w", assetID, qErr)
+			}
+			for rows.Next() {
+				var sr probeSegRow
+				if err := rows.Scan(&sr.versionID, &sr.itemID, &sr.partIndex, &sr.startMS, &sr.endMS, &sr.hasOrder, &sr.groupNum, &sr.itemNum); err != nil {
+					rows.Close()
+					return fmt.Errorf("ingest: load probe context for asset %d: %w", assetID, err)
 				}
-				return rows.Err()
-			})
-		}
-		readBatch.Queue(`
-			SELECT DISTINCT mv.item_id
-			FROM playable_segments ps
-			JOIN media_versions mv ON mv.id = ps.version_id
-			WHERE ps.asset_id = $1 AND mv.item_id > 0
-			ORDER BY mv.item_id ASC`,
-			assetID,
-		).Query(func(rows pgx.Rows) error {
+				segs = append(segs, sr)
+				if sr.itemID > 0 {
+					itemIDs = append(itemIDs, sr.itemID)
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return fmt.Errorf("ingest: load probe context for asset %d: %w", assetID, err)
+			}
+			if len(itemIDs) > 1 {
+				slices.Sort(itemIDs)
+				itemIDs = slices.Compact(itemIDs)
+			}
+		} else {
+			rows, qErr := tx.Query(ctx, `
+				SELECT DISTINCT mv.item_id
+				FROM playable_segments ps
+				JOIN media_versions mv ON mv.id = ps.version_id
+				WHERE ps.asset_id = $1 AND mv.item_id > 0
+				ORDER BY mv.item_id ASC`,
+				assetID,
+			)
+			if qErr != nil {
+				return fmt.Errorf("ingest: load probe items for asset %d: %w", assetID, qErr)
+			}
 			for rows.Next() {
 				var id int64
 				if err := rows.Scan(&id); err != nil {
-					return err
+					rows.Close()
+					return fmt.Errorf("ingest: load probe items for asset %d: %w", assetID, err)
 				}
 				itemIDs = append(itemIDs, id)
 			}
-			return rows.Err()
-		})
-		if err := tx.SendBatch(ctx, readBatch).Close(); err != nil {
-			return fmt.Errorf("ingest: load probe context for asset %d: %w", assetID, err)
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return fmt.Errorf("ingest: load probe items for asset %d: %w", assetID, err)
+			}
 		}
 
 		// Pipeline all probe write mutations into one pgx.Batch round-trip:
-		// single media_assets UPDATE (facts + inline streams + inline markers) ->
-		// playable_segments -> version/item summaries -> search_updated_at.
+		// single media_assets UPDATE (facts + streams + markers + optional fonts +
+		// optional local_ingest_revision) -> playable_segments -> version summaries.
+		// SearchSync is intentionally NOT touched here: search.Document carries no
+		// technical probe facts (container/duration/bitrate/streams/markers).
 		singleAsset := []int64{assetID}
 		writeBatch := &pgx.Batch{}
 		writeBatch.Queue(`
 			UPDATE media_assets
-			SET container    = COALESCE(NULLIF($2, ''), container),
-			    duration_ms  = $3,
-			    bitrate_bps  = $4,
-			    probe_source = $5,
-			    streams      = $6::jsonb,
-			    markers      = COALESCE(NULLIF($7::text, '')::jsonb, markers),
-			    updated_at   = now()
+			SET container                  = COALESCE(NULLIF($2, ''), container),
+			    duration_ms                = $3,
+			    bitrate_bps                = $4,
+			    probe_source               = $5,
+			    streams                    = $6::jsonb,
+			    markers                    = COALESCE(NULLIF($7::text, '')::jsonb, markers),
+			    attachments                = COALESCE(NULLIF($8::text, '')::jsonb, attachments),
+			    local_ingest_revision      = CASE WHEN $9::boolean AND local_ingest_revision < media_revision THEN media_revision ELSE local_ingest_revision END,
+			    local_ingest_attempts      = CASE WHEN $9::boolean THEN 0 ELSE local_ingest_attempts END,
+			    local_ingest_next_retry_at = CASE WHEN $9::boolean THEN NULL ELSE local_ingest_next_retry_at END,
+			    local_ingest_hints         = CASE WHEN $9::boolean THEN NULL ELSE local_ingest_hints END,
+			    updated_at                 = now()
 			WHERE id = $1`,
-			assetID, container, durationMS, bitrateBPS, probeSource, nextStreamsJSON, nextMarkersJSON,
+			assetID, container, durationMS, bitrateBPS, probeSource, nextStreamsJSON, nextMarkersJSON, nextAttachmentsJSON, opts.MarkLocalIngestRevision,
 		)
 		if bulkSegs := buildProbedPlayableSegments(assetID, prevDurationMS, durationMS, facts.Chapters, segs); len(bulkSegs) > 0 {
 			queuePlayableSegmentRows(writeBatch, bulkSegs)
 		}
 
 		pg.QueueRefreshVersionSummariesByAssetIDs(writeBatch, singleAsset)
-		queueBulkTouchSearchUpdatedAt(writeBatch, itemIDs)
 
 		if err := execPGXBatchTx(ctx, tx, writeBatch); err != nil {
 			return fmt.Errorf("ingest: persist probe facts for asset %d: %w", assetID, err)

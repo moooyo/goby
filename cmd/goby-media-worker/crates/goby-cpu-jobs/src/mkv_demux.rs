@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use goby_helper_wire::{
     BuildIndexResult, BuildIndexSpec, CancelState, IndexAudioTrack, IndexColorInfo, IndexKeyframe,
@@ -391,7 +391,9 @@ impl MkvTrack {
     }
 }
 
-/// Parsed Matroska/WebM container headers and `Cues` index cached in RAM.
+/// Parsed Matroska/WebM container headers cached in RAM, with lazy `Cues` and
+/// `Attachments` metadata resolution so header-only probing never seeks to EOF
+/// `Cues` or scans 30+ `AttachedFile` headers unless actually needed.
 #[derive(Debug, Clone)]
 pub struct ParsedMkv {
     pub file_size: u64,
@@ -402,15 +404,22 @@ pub struct ParsedMkv {
     pub timecode_scale_ns: u64,
     pub duration_ms: i64,
     pub tracks: Vec<MkvTrack>,
-    pub cues: Vec<MkvCue>,
     pub chapters: Vec<ProbeChapterFact>,
-    pub attachments: Vec<MkvAttachmentMeta>,
+    cues_elem_offset: Option<u64>,
+    attachments_span: Option<(u64, u64)>,
+    attachments_elem_offset: Option<u64>,
+    deferred_seekheads: Vec<u64>,
+    cues_cell: OnceLock<Option<Vec<MkvCue>>>,
+    attachments_cell: OnceLock<Vec<MkvAttachmentMeta>>,
 }
 
 impl ParsedMkv {
-    /// Parses EBML header, `SeekHead`, `Info`, `Tracks`, and `Cues` via `pread`
-    /// without scanning media Clusters.
-    pub fn parse<S: PreadSource + ?Sized>(file: &S, file_size: u64) -> Result<Self, MkvError> {
+    /// Parses EBML header, `SeekHead`, `Info`, `Tracks`, and `Chapters` via `pread`
+    /// without reading `Cues` or scanning `Attachments` entries. Callers that need
+    /// `Cues` (indexing, seeking, keyframe sampling) or `Attachments` (font
+    /// extraction) populate them lazily via [`Self::ensure_cues`] and
+    /// [`Self::ensure_attachments`].
+    pub fn parse_headers<S: PreadSource + ?Sized>(file: &S, file_size: u64) -> Result<Self, MkvError> {
         let mut reader = BufferedPread::new(file, file_size, 0, 64 * 1024);
 
         // 1. Parse EBML Header
@@ -442,13 +451,15 @@ impl ParsedMkv {
             None => file_size,
         };
 
-        // 3. Walk top-level children before the first Cluster to find SeekHead/Info/Tracks/Cues/Chapters
+        // 3. Walk top-level children before the first Cluster to find
+        //    SeekHead/Info/Tracks/Chapters and record lazy offsets for Cues/Attachments.
         let mut seek_targets: Vec<(u32, u64)> = Vec::new();
         let mut info_parsed: Option<(u64, i64)> = None;
         let mut tracks_parsed: Option<Vec<MkvTrack>> = None;
-        let mut cues_parsed: Option<Vec<MkvCue>> = None;
+        let mut cues_elem_offset: Option<u64> = None;
         let mut chapters_raw: Option<Vec<u8>> = None;
         let mut attachments_span: Option<(u64, u64)> = None;
+        let mut attachments_elem_offset: Option<u64> = None;
         let mut first_cluster_offset = segment_end;
         let mut top_elems = 0usize;
 
@@ -485,10 +496,9 @@ impl ParsedMkv {
                     reader.read_exact_into(sz as usize, &mut buf)?;
                     tracks_parsed = Some(parse_tracks(&buf)?);
                 }
-                ID_CUES if cues_parsed.is_none() && sz <= MAX_CUES_BYTES as u64 => {
-                    let mut buf = Vec::new();
-                    reader.read_exact_into(sz as usize, &mut buf)?;
-                    cues_parsed = Some(parse_cues(&buf, segment_data_offset));
+                ID_CUES if cues_elem_offset.is_none() && sz <= MAX_CUES_BYTES as u64 => {
+                    cues_elem_offset = Some(elem_start);
+                    reader.seek_to(elem_end);
                 }
                 ID_CHAPTERS if chapters_raw.is_none() && sz <= MAX_CHAPTERS_BYTES as u64 => {
                     let mut buf = Vec::new();
@@ -505,59 +515,114 @@ impl ParsedMkv {
             }
         }
 
-        // 4. Follow SeekHead pointers (including up to 2 chained SeekHeads) for any missing sections.
+        // 4. Follow SeekHead pointers for Info/Tracks/Chapters and record lazy
+        //    offsets for Cues/Attachments. Only chase chained SeekHeads eagerly if
+        //    required header sections (Info/Tracks) are still missing; otherwise
+        //    defer them so header-only probing avoids an extra EOF seek.
+        let mut deferred_seekheads: Vec<u64> = Vec::new();
         let mut visited_seekheads: Vec<u64> = Vec::new();
-        let mut sh_idx = 0usize;
-        while sh_idx < seek_targets.len() && visited_seekheads.len() < 4 {
-            let (tid, abs_off) = seek_targets[sh_idx];
-            sh_idx += 1;
-            if abs_off < segment_data_offset || abs_off >= segment_end {
-                continue;
-            }
-            if tid == ID_SEEK_HEAD && !visited_seekheads.contains(&abs_off) {
-                visited_seekheads.push(abs_off);
-                if let Ok(buf) = read_element_body_at(file, file_size, abs_off, ID_SEEK_HEAD, MAX_SEEKHEAD_BYTES) {
-                    parse_seek_head(&buf, segment_data_offset, &mut seek_targets);
+        let scan_targets = |targets: &[(u32, u64)],
+                            visited: &[u64],
+                            info_parsed: &mut Option<(u64, i64)>,
+                            tracks_parsed: &mut Option<Vec<MkvTrack>>,
+                            cues_elem_offset: &mut Option<u64>,
+                            chapters_raw: &mut Option<Vec<u8>>,
+                            attachments_elem_offset: &mut Option<u64>,
+                            deferred_seekheads: &mut Vec<u64>|
+         -> Result<(), MkvError> {
+            for &(tid, abs_off) in targets {
+                if abs_off < segment_data_offset || abs_off >= segment_end {
+                    continue;
                 }
-            }
-        }
-
-        for &(tid, abs_off) in &seek_targets {
-            if abs_off < segment_data_offset || abs_off >= segment_end {
-                continue;
-            }
-            match tid {
-                ID_INFO if info_parsed.is_none() => {
-                    if let Ok(buf) = read_element_body_at(file, file_size, abs_off, ID_INFO, MAX_INFO_BYTES) {
-                        info_parsed = Some(parse_info(&buf)?);
-                    }
-                }
-                ID_TRACKS if tracks_parsed.is_none() => {
-                    if let Ok(buf) = read_element_body_at(file, file_size, abs_off, ID_TRACKS, MAX_TRACKS_BYTES) {
-                        tracks_parsed = Some(parse_tracks(&buf)?);
-                    }
-                }
-                ID_CUES if cues_parsed.is_none() => {
-                    if let Ok(buf) = read_element_body_at(file, file_size, abs_off, ID_CUES, MAX_CUES_BYTES) {
-                        cues_parsed = Some(parse_cues(&buf, segment_data_offset));
-                    }
-                }
-                ID_CHAPTERS if chapters_raw.is_none() => {
-                    if let Ok(buf) = read_element_body_at(file, file_size, abs_off, ID_CHAPTERS, MAX_CHAPTERS_BYTES) {
-                        chapters_raw = Some(buf);
-                    }
-                }
-                ID_ATTACHMENTS if attachments_span.is_none() => {
-                    let mut hdr_reader = BufferedPread::new(file, file_size, abs_off, 64);
-                    if let Ok((id, Some(sz))) = read_elem_hdr(&mut hdr_reader) {
-                        if id == ID_ATTACHMENTS {
-                            let body_off = hdr_reader.pos();
-                            let elem_end = body_off.saturating_add(sz).min(segment_end);
-                            attachments_span = Some((body_off, elem_end));
+                match tid {
+                    ID_SEEK_HEAD => {
+                        if !deferred_seekheads.contains(&abs_off) && !visited.contains(&abs_off) {
+                            deferred_seekheads.push(abs_off);
                         }
                     }
+                    ID_INFO if info_parsed.is_none() => {
+                        if let Ok(buf) = read_element_body_at(
+                            file,
+                            file_size,
+                            abs_off,
+                            ID_INFO,
+                            MAX_INFO_BYTES,
+                        ) {
+                            *info_parsed = Some(parse_info(&buf)?);
+                        }
+                    }
+                    ID_TRACKS if tracks_parsed.is_none() => {
+                        if let Ok(buf) = read_element_body_at(
+                            file,
+                            file_size,
+                            abs_off,
+                            ID_TRACKS,
+                            MAX_TRACKS_BYTES,
+                        ) {
+                            *tracks_parsed = Some(parse_tracks(&buf)?);
+                        }
+                    }
+                    ID_CUES if cues_elem_offset.is_none() => {
+                        *cues_elem_offset = Some(abs_off);
+                    }
+                    ID_CHAPTERS if chapters_raw.is_none() => {
+                        if let Ok(buf) = read_element_body_at(
+                            file,
+                            file_size,
+                            abs_off,
+                            ID_CHAPTERS,
+                            MAX_CHAPTERS_BYTES,
+                        ) {
+                            *chapters_raw = Some(buf);
+                        }
+                    }
+                    ID_ATTACHMENTS
+                        if attachments_span.is_none() && attachments_elem_offset.is_none() =>
+                    {
+                        *attachments_elem_offset = Some(abs_off);
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            Ok(())
+        };
+
+        scan_targets(
+            &seek_targets,
+            &visited_seekheads,
+            &mut info_parsed,
+            &mut tracks_parsed,
+            &mut cues_elem_offset,
+            &mut chapters_raw,
+            &mut attachments_elem_offset,
+            &mut deferred_seekheads,
+        )?;
+
+        while (info_parsed.is_none() || tracks_parsed.is_none())
+            && !deferred_seekheads.is_empty()
+            && visited_seekheads.len() < 4
+        {
+            let abs_off = deferred_seekheads.remove(0);
+            visited_seekheads.push(abs_off);
+            if let Ok(buf) = read_element_body_at(
+                file,
+                file_size,
+                abs_off,
+                ID_SEEK_HEAD,
+                MAX_SEEKHEAD_BYTES,
+            ) {
+                let mut chained = Vec::new();
+                parse_seek_head(&buf, segment_data_offset, &mut chained);
+                scan_targets(
+                    &chained,
+                    &visited_seekheads,
+                    &mut info_parsed,
+                    &mut tracks_parsed,
+                    &mut cues_elem_offset,
+                    &mut chapters_raw,
+                    &mut attachments_elem_offset,
+                    &mut deferred_seekheads,
+                )?;
             }
         }
 
@@ -567,33 +632,14 @@ impl ParsedMkv {
         let Some(tracks) = tracks_parsed else {
             return Err(MkvError::Unsupported("missing Matroska Tracks"));
         };
-        let Some(mut cues) = cues_parsed else {
-            return Err(MkvError::Unsupported("missing Matroska Cues"));
-        };
-        if tracks.is_empty() || cues.is_empty() {
-            return Err(MkvError::Unsupported("empty Matroska Tracks or Cues"));
+        if tracks.is_empty() {
+            return Err(MkvError::Unsupported("empty Matroska Tracks"));
         }
 
         let chapters = chapters_raw
             .as_deref()
             .map(|b| parse_chapters(b, duration_ms))
             .unwrap_or_default();
-
-        let attachments = match attachments_span {
-            Some((body_off, elem_end)) => {
-                parse_attachments_meta(file, file_size, body_off, elem_end, tracks.len() as i32)
-            }
-            None => Vec::new(),
-        };
-
-        cues.sort_by_key(|c| (c.time_ticks, c.cluster_file_offset, c.track_number));
-        if first_cluster_offset >= segment_end {
-            first_cluster_offset = cues
-                .iter()
-                .map(|c| c.cluster_file_offset)
-                .min()
-                .unwrap_or(segment_data_offset);
-        }
 
         Ok(ParsedMkv {
             file_size,
@@ -608,10 +654,173 @@ impl ParsedMkv {
             },
             duration_ms,
             tracks,
-            cues,
             chapters,
-            attachments,
+            cues_elem_offset,
+            attachments_span,
+            attachments_elem_offset,
+            deferred_seekheads,
+            cues_cell: OnceLock::new(),
+            attachments_cell: OnceLock::new(),
         })
+    }
+
+    /// Parses EBML header, `SeekHead`, `Info`, `Tracks`, `Cues`, and `Attachments`
+    /// eagerly via `pread` without scanning media Clusters.
+    pub fn parse<S: PreadSource + ?Sized>(file: &S, file_size: u64) -> Result<Self, MkvError> {
+        let mut mkv = Self::parse_headers(file, file_size)?;
+        let Some(cues) = mkv.ensure_cues(file) else {
+            return Err(MkvError::Unsupported("missing Matroska Cues"));
+        };
+        if mkv.first_cluster_offset >= mkv.segment_end {
+            mkv.first_cluster_offset = cues
+                .iter()
+                .map(|c| c.cluster_file_offset)
+                .min()
+                .unwrap_or(mkv.segment_data_offset);
+        }
+        let _ = mkv.ensure_attachments(file);
+        Ok(mkv)
+    }
+
+    /// Returns true if the Matroska Segment header or `SeekHead` advertises an
+    /// `Attachments` section (even before scanning individual `AttachedFile` entries).
+    pub fn has_attachments_section(&self) -> bool {
+        self.attachments_span.is_some() || self.attachments_elem_offset.is_some()
+    }
+
+    /// Lazily resolves and caches Matroska `Cues` from `file` on first demand.
+    /// Returns `None` if the container lacks `Cues` or an I/O read fails.
+    pub fn ensure_cues<S: PreadSource + ?Sized>(&self, file: &S) -> Option<&[MkvCue]> {
+        if let Some(cached) = self.cues_cell.get() {
+            return cached.as_deref();
+        }
+        let mut cues_off = self.cues_elem_offset;
+        if cues_off.is_none() && !self.deferred_seekheads.is_empty() {
+            cues_off = self.find_deferred_target(file, ID_CUES)?;
+        }
+        let resolved = match cues_off {
+            Some(abs_off) => {
+                match read_element_body_at(file, self.file_size, abs_off, ID_CUES, MAX_CUES_BYTES) {
+                    Ok(buf) => {
+                        let mut cues = parse_cues(&buf, self.segment_data_offset);
+                        if cues.is_empty() {
+                            None
+                        } else {
+                            cues.sort_by_key(|c| {
+                                (c.time_ticks, c.cluster_file_offset, c.track_number)
+                            });
+                            Some(cues)
+                        }
+                    }
+                    Err(MkvError::Io(_)) => return None,
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        };
+        let _ = self.cues_cell.set(resolved);
+        self.cues_cell.get().and_then(|v| v.as_deref())
+    }
+
+    /// Lazily resolves and caches Matroska `Attachments` metadata (`AttachedFile`
+    /// headers only, skipping `FileData` payloads) from `file` on first demand.
+    pub fn ensure_attachments<S: PreadSource + ?Sized>(
+        &self,
+        file: &S,
+    ) -> Option<&[MkvAttachmentMeta]> {
+        if let Some(cached) = self.attachments_cell.get() {
+            return Some(cached.as_slice());
+        }
+        let span = if let Some(sp) = self.attachments_span {
+            Some(sp)
+        } else {
+            let mut att_off = self.attachments_elem_offset;
+            if att_off.is_none() && !self.deferred_seekheads.is_empty() {
+                att_off = self.find_deferred_target(file, ID_ATTACHMENTS)?;
+            }
+            match att_off {
+                Some(abs_off) => {
+                    let mut hdr_reader = BufferedPread::new(file, self.file_size, abs_off, 64);
+                    match read_elem_hdr(&mut hdr_reader) {
+                        Ok((ID_ATTACHMENTS, Some(sz))) => {
+                            let body_off = hdr_reader.pos();
+                            let elem_end = body_off.saturating_add(sz).min(self.segment_end);
+                            Some((body_off, elem_end))
+                        }
+                        Err(MkvError::Io(_)) => return None,
+                        _ => None,
+                    }
+                }
+                None => None,
+            }
+        };
+        let parsed = match span {
+            Some((body_off, elem_end)) => parse_attachments_meta(
+                file,
+                self.file_size,
+                body_off,
+                elem_end,
+                self.tracks.len() as i32,
+            ),
+            None => Vec::new(),
+        };
+        let _ = self.attachments_cell.set(parsed);
+        self.attachments_cell.get().map(|v| v.as_slice())
+    }
+
+    /// Follows deferred chained `SeekHead` pointers to locate `target_id`.
+    /// Returns `None` on transient I/O error, `Some(None)` if definitively absent.
+    fn find_deferred_target<S: PreadSource + ?Sized>(
+        &self,
+        file: &S,
+        target_id: u32,
+    ) -> Option<Option<u64>> {
+        let mut queue = self.deferred_seekheads.clone();
+        let mut visited: Vec<u64> = Vec::new();
+        while !queue.is_empty() && visited.len() < 4 {
+            let abs_off = queue.remove(0);
+            if visited.contains(&abs_off) {
+                continue;
+            }
+            visited.push(abs_off);
+            let buf = match read_element_body_at(
+                file,
+                self.file_size,
+                abs_off,
+                ID_SEEK_HEAD,
+                MAX_SEEKHEAD_BYTES,
+            ) {
+                Ok(b) => b,
+                Err(MkvError::Io(_)) => return None,
+                Err(_) => continue,
+            };
+            let mut targets = Vec::new();
+            parse_seek_head(&buf, self.segment_data_offset, &mut targets);
+            for (tid, off) in targets {
+                if off < self.segment_data_offset || off >= self.segment_end {
+                    continue;
+                }
+                if tid == target_id {
+                    return Some(Some(off));
+                }
+                if tid == ID_SEEK_HEAD && !visited.contains(&off) && !queue.contains(&off) {
+                    queue.push(off);
+                }
+            }
+        }
+        Some(None)
+    }
+
+    fn effective_first_cluster_offset<S: PreadSource + ?Sized>(&self, file: &S) -> u64 {
+        if self.first_cluster_offset < self.segment_end {
+            return self.first_cluster_offset;
+        }
+        if let Some(cues) = self.ensure_cues(file) {
+            if let Some(min_off) = cues.iter().map(|c| c.cluster_file_offset).min() {
+                return min_off;
+            }
+        }
+        self.segment_data_offset
     }
 
     pub fn estimated_heap_bytes(&self) -> usize {
@@ -622,17 +831,22 @@ impl ParsedMkv {
                 .iter()
                 .map(MkvTrack::estimated_heap_bytes)
                 .sum::<usize>()
-            + self.cues.len() * std::mem::size_of::<MkvCue>()
+            + self
+                .cues_cell
+                .get()
+                .and_then(|c| c.as_ref())
+                .map_or(0, |c| c.len() * std::mem::size_of::<MkvCue>())
             + self
                 .chapters
                 .iter()
                 .map(|c| std::mem::size_of::<ProbeChapterFact>() + c.title.len())
                 .sum::<usize>()
-            + self
-                .attachments
-                .iter()
-                .map(MkvAttachmentMeta::estimated_heap_bytes)
-                .sum::<usize>()
+            + self.attachments_cell.get().map_or(0, |atts| {
+                atts.iter()
+                    .map(MkvAttachmentMeta::estimated_heap_bytes)
+                    .sum::<usize>()
+            })
+            + self.deferred_seekheads.len() * std::mem::size_of::<u64>()
     }
 
     pub fn find_track(&self, stream_index: i32, fallback_kind: MkvTrackKind) -> Option<&MkvTrack> {
@@ -647,9 +861,15 @@ impl ParsedMkv {
         rescale_ticks(t, self.timecode_scale_ns, 1_000_000_000, 1, 1000).max(0)
     }
 
-    pub(crate) fn cues_for_track(&self, track_number: u64) -> Vec<MkvCue> {
-        let mut out: Vec<MkvCue> = self
-            .cues
+    pub(crate) fn cues_for_track<S: PreadSource + ?Sized>(
+        &self,
+        file: &S,
+        track_number: u64,
+    ) -> Vec<MkvCue> {
+        let Some(cues) = self.ensure_cues(file) else {
+            return Vec::new();
+        };
+        let mut out: Vec<MkvCue> = cues
             .iter()
             .copied()
             .filter(|c| c.track_number == track_number)
@@ -660,10 +880,19 @@ impl ParsedMkv {
     }
 
     /// Finds the best starting Cluster byte offset for seeking backward to `target_ms`.
-    pub(crate) fn seek_cluster_offset(&self, track_number: u64, target_ms: i64) -> u64 {
+    pub(crate) fn seek_cluster_offset<S: PreadSource + ?Sized>(
+        &self,
+        file: &S,
+        track_number: u64,
+        target_ms: i64,
+    ) -> u64 {
+        let first_cluster = self.effective_first_cluster_offset(file);
         if target_ms <= 0 {
-            return self.first_cluster_offset;
+            return first_cluster;
         }
+        let Some(cues) = self.ensure_cues(file) else {
+            return first_cluster;
+        };
         let target_ticks = rescale_ticks(
             target_ms,
             1,
@@ -673,12 +902,12 @@ impl ParsedMkv {
         )
         .max(0) as u64;
 
-        // Binary-search sorted `self.cues` for the last entry with `time_ticks <= target_ticks`.
-        let upper = self.cues.partition_point(|c| c.time_ticks <= target_ticks);
+        // Binary-search sorted `cues` for the last entry with `time_ticks <= target_ticks`.
+        let upper = cues.partition_point(|c| c.time_ticks <= target_ticks);
         if upper == 0 {
-            return self.first_cluster_offset;
+            return first_cluster;
         }
-        let nearest = self.cues[upper - 1];
+        let nearest = cues[upper - 1];
         // Prefer a cue matching `track_number` only when it is near `nearest` (within 10s),
         // preventing sparse/single t=0 audio CuePoints from triggering a full-file scan.
         let max_stale_ticks = rescale_ticks(
@@ -689,7 +918,7 @@ impl ParsedMkv {
             1_000_000_000,
         )
         .max(0) as u64;
-        if let Some(c) = self.cues[..upper]
+        if let Some(c) = cues[..upper]
             .iter()
             .rev()
             .find(|c| c.track_number == track_number)
@@ -701,9 +930,13 @@ impl ParsedMkv {
         nearest.cluster_file_offset
     }
 
-    /// Builds a `BuildIndexResult` directly from parsed `Tracks` and `Cues`.
+    /// Builds a `BuildIndexResult` directly from parsed `Tracks` and lazily loaded `Cues`.
     /// Returns `None` if video `Cues` are absent/incomplete so caller falls back to FFmpeg.
-    pub fn build_index(&self, spec: &BuildIndexSpec) -> Option<BuildIndexResult> {
+    pub fn build_index<S: PreadSource + ?Sized>(
+        &self,
+        file: &S,
+        spec: &BuildIndexSpec,
+    ) -> Option<BuildIndexResult> {
         let grid_ms = if spec.grid_ms > 0 {
             spec.grid_ms
         } else {
@@ -825,7 +1058,7 @@ impl ParsedMkv {
         let mut total_video_samples = 0i32;
 
         if let Some(vt) = chosen_video {
-            let v_cues = self.cues_for_track(vt.track_number);
+            let v_cues = self.cues_for_track(file, vt.track_number);
             if v_cues.is_empty() || (v_cues.len() == 1 && duration_ms > grid_ms) {
                 return None;
             }
@@ -975,7 +1208,8 @@ impl ParsedMkv {
         // to exact video Cue boundaries) so we avoid unconditionally scanning the entire
         // preceding 4-10s GOP. If an unusually interleaved MKV places audio for `start_ms`
         // in the prior Cluster, retry once from `(start_ms - 500).max(0)`.
-        let start_cluster_off = self.seek_cluster_offset(track.track_number, spec.start_ms.max(0));
+        let start_cluster_off =
+            self.seek_cluster_offset(file, track.track_number, spec.start_ms.max(0));
 
         if !is_video {
             let mut writer =
@@ -986,7 +1220,11 @@ impl ParsedMkv {
             let mut next_boundary_pts: Option<i64> = None;
 
             let fallback_off = if spec.start_ms > 0 {
-                let prev = self.seek_cluster_offset(track.track_number, (spec.start_ms - 500).max(0));
+                let prev = self.seek_cluster_offset(
+                    file,
+                    track.track_number,
+                    (spec.start_ms - 500).max(0),
+                );
                 (prev < start_cluster_off).then_some(prev)
             } else {
                 None
@@ -1359,9 +1597,14 @@ impl ParsedMkv {
             if d > 0 { d } else { 1536 }
         };
         let has_end = spec.end_ms > spec.start_ms && !spec.is_last_segment;
-        let start_cluster_off = self.seek_cluster_offset(track.track_number, spec.start_ms.max(0));
+        let start_cluster_off =
+            self.seek_cluster_offset(file, track.track_number, spec.start_ms.max(0));
         let fallback_off = if spec.start_ms > 0 {
-            let prev = self.seek_cluster_offset(track.track_number, (spec.start_ms - 500).max(0));
+            let prev = self.seek_cluster_offset(
+                file,
+                track.track_number,
+                (spec.start_ms - 500).max(0),
+            );
             (prev < start_cluster_off).then_some(prev)
         } else {
             None
@@ -2237,7 +2480,7 @@ impl ParsedMkv {
         {
             return Err(FastRemuxError::Fallback);
         }
-        let start_off = self.seek_cluster_offset(track.track_number, seek_ms.max(0));
+        let start_off = self.seek_cluster_offset(file, track.track_number, seek_ms.max(0));
         self.scan_track_frames(file, track, start_off, 1_000_000, false, cancel, |f| {
             let MkvFramePayload::Bytes(data) = f.payload else {
                 return Err(FastRemuxError::Fallback);
@@ -2258,9 +2501,9 @@ impl ParsedMkv {
     /// headers and skipping 100% of video/audio/non-target payloads at zero I/O.
     /// Returns `Err(FastRemuxError::Fallback)` before emitting any packets if any
     /// requested subtitle track uses unsupported compression (e.g. zlib).
-    pub(crate) fn scan_subtitle_tracks_fast<F>(
+    pub(crate) fn scan_subtitle_tracks_fast<S, F>(
         &self,
-        file: &File,
+        file: &S,
         stream_indices: &[i32],
         seek_ms: i64,
         stop_after_cluster_ms: Option<i64>,
@@ -2268,6 +2511,7 @@ impl ParsedMkv {
         mut on_packet: F,
     ) -> Result<(), FastRemuxError>
     where
+        S: PreadSource + ?Sized,
         F: FnMut(MkvSubtitlePacket<'_>) -> Result<ScanControl, FastRemuxError>,
     {
         let mut target_tracks: Vec<&MkvTrack> = Vec::with_capacity(stream_indices.len());
@@ -2290,12 +2534,12 @@ impl ParsedMkv {
         }
 
         let start_off = if seek_ms > 0 {
-            self.seek_cluster_offset(target_tracks[0].track_number, seek_ms)
+            self.seek_cluster_offset(file, target_tracks[0].track_number, seek_ms)
         } else {
-            self.first_cluster_offset
+            self.effective_first_cluster_offset(file)
         };
 
-        goby_libav::hint_file_access(file, true);
+        file.hint_random_access();
         let mut reader =
             BufferedPread::new(file, self.file_size, start_off, SUBTITLE_CLUSTER_READ_BUF_BYTES)
                 .with_sticky_small_refill();
@@ -2801,8 +3045,20 @@ pub fn synthesize_mkv_video_dts(pts: &[i64]) -> (Vec<i64>, i64) {
     (sorted, reorder_delay)
 }
 
-/// Parses exact `sps_max_num_reorder_pics` from an ISO-BMFF `hvcC` configuration record.
-pub(crate) fn parse_hevc_hvcc_reorder_frames(hvcc: &[u8]) -> Option<u32> {
+/// Parsed HEVC SPS facts from an ISO-BMFF `hvcC` configuration record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HevcSpsFacts {
+    pub reorder_frames: u32,
+    pub color_info: Option<VideoColorInfo>,
+    /// True when the SPS bitstream parsed cleanly through `vui_parameters_present_flag`
+    /// (and `colour_description_present_flag` when VUI is present), so `color_info: None`
+    /// definitively means the bitstream omits VUI color metadata.
+    pub vui_parsed: bool,
+}
+
+/// Parses exact `sps_max_num_reorder_pics` and VUI color signaling from an
+/// ISO-BMFF `hvcC` configuration record (ITU-T H.265 7.3.2.2.1 + Annex E).
+pub(crate) fn parse_hevc_hvcc_sps_facts(hvcc: &[u8]) -> Option<HevcSpsFacts> {
     if hvcc.len() < 23 || hvcc[0] != 1 {
         return None;
     }
@@ -2868,7 +3124,7 @@ pub(crate) fn parse_hevc_hvcc_reorder_frames(hvcc: &[u8]) -> Option<u32> {
     }
     let _bd_luma = br.read_ue()?;
     let _bd_chroma = br.read_ue()?;
-    let _log2_max_poc_lsb = br.read_ue()?;
+    let log2_max_poc_lsb_minus4 = br.read_ue()?;
     let ordering_info_present = br.read_flag()?;
     let start_layer = if ordering_info_present {
         0
@@ -2882,7 +3138,179 @@ pub(crate) fn parse_hevc_hvcc_reorder_frames(hvcc: &[u8]) -> Option<u32> {
         let _max_latency = br.read_ue()?;
         max_reorder = max_reorder.max(num_reorder);
     }
-    Some(max_reorder.min(16))
+    let reorder_frames = max_reorder.min(16);
+
+    // Continue through remaining SPS fields to VUI color description; if any
+    // exotic/truncated tail fails, still return `reorder_frames` with `vui_parsed: false`.
+    let vui_res = parse_hevc_sps_tail_vui_color(&mut br, log2_max_poc_lsb_minus4);
+    match vui_res {
+        Some(color_info) => Some(HevcSpsFacts {
+            reorder_frames,
+            color_info,
+            vui_parsed: true,
+        }),
+        None => Some(HevcSpsFacts {
+            reorder_frames,
+            color_info: None,
+            vui_parsed: false,
+        }),
+    }
+}
+
+/// Parses the HEVC SPS fields after `sps_sub_layer_ordering_info` through VUI
+/// `colour_description_present_flag`. Returns `None` on bitstream syntax failure,
+/// `Some(None)` when VUI cleanly omits color signaling, or `Some(Some(ci))`.
+fn parse_hevc_sps_tail_vui_color(
+    br: &mut BitReader<'_>,
+    log2_max_poc_lsb_minus4: u32,
+) -> Option<Option<VideoColorInfo>> {
+    // Coding/transform block sizes and hierarchy depths (6 ue(v) fields)
+    for _ in 0..6 {
+        let _ = br.read_ue()?;
+    }
+    // scaling_list_enabled_flag
+    if br.read_flag()? {
+        // sps_scaling_list_data_present_flag
+        if br.read_flag()? {
+            for size_id in 0..4usize {
+                let step = if size_id == 3 { 3 } else { 1 };
+                let mut matrix_id = 0usize;
+                while matrix_id < 6 {
+                    let pred_mode_flag = br.read_flag()?;
+                    if !pred_mode_flag {
+                        let _ = br.read_ue()?;
+                    } else {
+                        let coef_num = 64usize.min(1usize << (4 + (size_id << 1)));
+                        if size_id > 1 {
+                            // scaling_list_dc_coef_minus8: se(v) shares ue(v) bit syntax
+                            let _ = br.read_ue()?;
+                        }
+                        for _ in 0..coef_num {
+                            // scaling_list_delta_coef: se(v) shares ue(v) bit syntax
+                            let _ = br.read_ue()?;
+                        }
+                    }
+                    matrix_id += step;
+                }
+            }
+        }
+    }
+    // amp_enabled_flag + sample_adaptive_offset_enabled_flag
+    br.skip_bits(2)?;
+    // pcm_enabled_flag
+    if br.read_flag()? {
+        br.skip_bits(8)?; // pcm_sample_bit_depth_luma_minus1(4) + chroma_minus1(4)
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+        br.skip_bits(1)?; // pcm_loop_filter_disabled_flag
+    }
+    // num_short_term_ref_pic_sets (0..=64)
+    let num_st_rps = br.read_ue()? as usize;
+    if num_st_rps > 64 {
+        return None;
+    }
+    let mut num_delta_pocs = [0usize; 65];
+    for st_rps_idx in 0..num_st_rps {
+        let inter_pred = if st_rps_idx != 0 {
+            br.read_flag()?
+        } else {
+            false
+        };
+        if inter_pred {
+            br.skip_bits(1)?; // delta_rps_sign
+            let _ = br.read_ue()?; // abs_delta_rps_minus1
+            let ref_count = num_delta_pocs[st_rps_idx - 1];
+            let mut count = 0usize;
+            for _ in 0..=ref_count {
+                let used = br.read_flag()?;
+                let use_delta = if !used { br.read_flag()? } else { true };
+                if used || use_delta {
+                    count += 1;
+                }
+            }
+            num_delta_pocs[st_rps_idx] = count;
+        } else {
+            let num_neg = br.read_ue()? as usize;
+            let num_pos = br.read_ue()? as usize;
+            if num_neg > 16 || num_pos > 16 {
+                return None;
+            }
+            for _ in 0..num_neg {
+                let _ = br.read_ue()?;
+                br.skip_bits(1)?;
+            }
+            for _ in 0..num_pos {
+                let _ = br.read_ue()?;
+                br.skip_bits(1)?;
+            }
+            num_delta_pocs[st_rps_idx] = num_neg + num_pos;
+        }
+    }
+    // long_term_ref_pics_present_flag
+    if br.read_flag()? {
+        if log2_max_poc_lsb_minus4 > 12 {
+            return None;
+        }
+        let poc_bits = (log2_max_poc_lsb_minus4 + 4) as usize;
+        let num_lt = br.read_ue()? as usize;
+        if num_lt > 32 {
+            return None;
+        }
+        for _ in 0..num_lt {
+            br.skip_bits(poc_bits + 1)?;
+        }
+    }
+    // sps_temporal_mvp_enabled_flag + strong_intra_smoothing_enabled_flag
+    br.skip_bits(2)?;
+    // vui_parameters_present_flag
+    if !br.read_flag()? {
+        return Some(None);
+    }
+    // VUI: aspect_ratio_info_present_flag
+    if br.read_flag()? {
+        let ar_idc = br.read_bits(8)?;
+        if ar_idc == 255 {
+            br.skip_bits(32)?; // sar_width(16) + sar_height(16)
+        }
+    }
+    // VUI: overscan_info_present_flag
+    if br.read_flag()? {
+        br.skip_bits(1)?; // overscan_appropriate_flag
+    }
+    // VUI: video_signal_type_present_flag
+    if !br.read_flag()? {
+        return Some(None);
+    }
+    br.skip_bits(3)?; // video_format
+    let full_range = br.read_flag()?;
+    if br.read_flag()? {
+        let primaries = br.read_bits(8)? as u16;
+        let transfer = br.read_bits(8)? as u16;
+        let matrix = br.read_bits(8)? as u16;
+        if primaries != 2 || transfer != 2 || matrix != 2 || full_range {
+            return Some(Some(VideoColorInfo {
+                primaries,
+                transfer,
+                matrix,
+                full_range,
+            }));
+        }
+        return Some(None);
+    }
+    if full_range {
+        return Some(Some(VideoColorInfo {
+            primaries: 2,
+            transfer: 2,
+            matrix: 2,
+            full_range: true,
+        }));
+    }
+    Some(None)
+}
+
+/// Parses exact `sps_max_num_reorder_pics` from an ISO-BMFF `hvcC` configuration record.
+pub(crate) fn parse_hevc_hvcc_reorder_frames(hvcc: &[u8]) -> Option<u32> {
+    parse_hevc_hvcc_sps_facts(hvcc).map(|f| f.reorder_frames)
 }
 
 /// Parses `max_num_reorder_frames` from an ISO-BMFF `avcC` record when present
@@ -4690,10 +5118,13 @@ mod tests {
 
         // 1. build_index
         let idx = mkv
-            .build_index(&BuildIndexSpec {
-                grid_ms: 4_000,
-                ..Default::default()
-            })
+            .build_index(
+                &file,
+                &BuildIndexSpec {
+                    grid_ms: 4_000,
+                    ..Default::default()
+                },
+            )
             .expect("build_index");
         assert_eq!(idx.container, "mkv");
         assert_eq!(idx.video_stream_index, 0);
@@ -4709,11 +5140,11 @@ mod tests {
         assert_eq!(idx.keyframes[1].time_ms, 4_000);
         assert_eq!(idx.segments.len(), 2);
         assert_eq!(
-            mkv.seek_cluster_offset(1, 4_000),
+            mkv.seek_cluster_offset(&file, 1, 4_000),
             idx.keyframes[1].offset as u64,
             "seek_cluster_offset(4000ms) must jump directly to Cluster 1"
         );
-        assert!(mkv.seek_cluster_offset(1, 4_000) > mkv.first_cluster_offset);
+        assert!(mkv.seek_cluster_offset(&file, 1, 4_000) > mkv.first_cluster_offset);
 
         // 2. remux_init (video)
         let (init_bytes, init_meta) = mkv
@@ -5735,7 +6166,7 @@ mod tests {
 
         // Seeking audio (track 2) at t=60_000 must pick Cluster 1 (NOT stale t=0 audio Cue!).
         assert_eq!(
-            mkv.seek_cluster_offset(2, 60_000),
+            mkv.seek_cluster_offset(&file, 2, 60_000),
             mkv.segment_data_offset + c1_rel
         );
 
@@ -5761,5 +6192,329 @@ mod tests {
         .ok()
         .expect("windowed subtitle scan");
         assert_eq!(win, vec![(61_000, b"Minute One".to_vec())]);
+    }
+
+    #[test]
+    fn mkv_parse_headers_defers_eof_cues_and_attachments_until_needed() {
+        use std::sync::Mutex;
+
+        struct RecordingSource {
+            data: Vec<u8>,
+            max_offset: Mutex<u64>,
+        }
+        impl PreadSource for RecordingSource {
+            fn read_at_pos(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+                let start = (offset as usize).min(self.data.len());
+                let n = buf.len().min(self.data.len() - start);
+                buf[..n].copy_from_slice(&self.data[start..start + n]);
+                let mut m = self.max_offset.lock().unwrap();
+                *m = (*m).max(offset.saturating_add(n as u64));
+                Ok(n)
+            }
+        }
+
+        // Build an MKV with SeekHead -> EOF Cues + EOF Attachments separated by
+        // a 256 KiB Cluster payload so any EOF seek is immediately visible in `max_offset`.
+        let ebml_hdr = ebml_elem(ID_EBML, &ebml_elem(ID_DOC_TYPE, b"matroska"));
+        let info = ebml_elem(
+            ID_INFO,
+            &[
+                ebml_uint(ID_TIMECODE_SCALE, 1_000_000),
+                ebml_elem(ID_DURATION, &10_000.0f64.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let tracks = ebml_elem(
+            ID_TRACKS,
+            &ebml_elem(
+                ID_TRACK_ENTRY,
+                &[
+                    ebml_uint(ID_TRACK_NUMBER, 1),
+                    ebml_uint(ID_TRACK_TYPE, 1),
+                    ebml_elem(ID_CODEC_ID, b"V_MPEG4/ISO/AVC"),
+                    ebml_elem(
+                        ID_VIDEO,
+                        &[
+                            ebml_uint(ID_PIXEL_WIDTH, 1280),
+                            ebml_uint(ID_PIXEL_HEIGHT, 720),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+        );
+        let cluster = ebml_elem(
+            ID_CLUSTER,
+            &[
+                ebml_uint(ID_CLUSTER_TIMECODE, 0),
+                ebml_elem(ID_SIMPLE_BLOCK, &vec![0x81u8; 256 * 1024]),
+            ]
+            .concat(),
+        );
+        let attached = ebml_elem(
+            ID_ATTACHED_FILE,
+            &[
+                ebml_elem(ID_FILE_NAME, b"TestFont.ttf"),
+                ebml_elem(ID_FILE_MIME_TYPE, b"font/ttf"),
+                ebml_elem(ID_FILE_DATA, b"FONTBYTES1234"),
+            ]
+            .concat(),
+        );
+        let attachments = ebml_elem(ID_ATTACHMENTS, &attached);
+
+        // Two-pass layout for exact SeekHead relative offsets.
+        let build_seek_entry = |id: u32, rel_pos: u64| -> Vec<u8> {
+            let id_bytes = id.to_be_bytes();
+            let first_nz = id_bytes.iter().position(|&b| b != 0).unwrap_or(3);
+            ebml_elem(
+                ID_SEEK,
+                &[
+                    ebml_elem(ID_SEEK_ID, &id_bytes[first_nz..]),
+                    ebml_uint(ID_SEEK_POSITION, rel_pos),
+                ]
+                .concat(),
+            )
+        };
+        let placeholder_sh = ebml_elem(
+            ID_SEEK_HEAD,
+            &[
+                build_seek_entry(ID_CUES, 0x10_0000),
+                build_seek_entry(ID_ATTACHMENTS, 0x10_0000),
+            ]
+            .concat(),
+        );
+        let sh_len = placeholder_sh.len() as u64;
+        let cluster_rel = sh_len + info.len() as u64 + tracks.len() as u64;
+        let cues = ebml_elem(
+            ID_CUES,
+            &ebml_elem(
+                ID_CUE_POINT,
+                &[
+                    ebml_uint(ID_CUE_TIME, 0),
+                    ebml_elem(
+                        ID_CUE_TRACK_POSITIONS,
+                        &[
+                            ebml_uint(ID_CUE_TRACK, 1),
+                            ebml_uint(ID_CUE_CLUSTER_POSITION, cluster_rel),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+        );
+        let cues_rel = cluster_rel + cluster.len() as u64;
+        let att_rel = cues_rel + cues.len() as u64;
+        let mut sh = ebml_elem(
+            ID_SEEK_HEAD,
+            &[
+                build_seek_entry(ID_CUES, cues_rel),
+                build_seek_entry(ID_ATTACHMENTS, att_rel),
+            ]
+            .concat(),
+        );
+        while sh.len() < sh_len as usize {
+            sh.push(0);
+        }
+        assert_eq!(sh.len(), sh_len as usize);
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&sh);
+        seg_body.extend_from_slice(&info);
+        seg_body.extend_from_slice(&tracks);
+        seg_body.extend_from_slice(&cluster);
+        seg_body.extend_from_slice(&cues);
+        seg_body.extend_from_slice(&attachments);
+
+        let mut full = ebml_hdr;
+        full.extend_from_slice(&ebml_elem(ID_SEGMENT, &seg_body));
+
+        let src = RecordingSource {
+            data: full.clone(),
+            max_offset: Mutex::new(0),
+        };
+        let mkv = ParsedMkv::parse_headers(&src, full.len() as u64).expect("parse_headers");
+        assert!(mkv.has_attachments_section());
+        assert_eq!(mkv.tracks.len(), 1);
+        // Header-only parse must NOT seek past the initial 64 KiB buffer into EOF Cues/Attachments!
+        assert!(
+            *src.max_offset.lock().unwrap() <= 64 * 1024,
+            "parse_headers read past 64 KiB into EOF Cues/Attachments: {}",
+            *src.max_offset.lock().unwrap()
+        );
+
+        // Lazy resolution loads Cues and Attachments cleanly on demand.
+        let loaded_cues = mkv.ensure_cues(&src).expect("lazy cues");
+        assert_eq!(loaded_cues.len(), 1);
+        let loaded_atts = mkv.ensure_attachments(&src).expect("lazy attachments");
+        assert_eq!(loaded_atts.len(), 1);
+        assert_eq!(loaded_atts[0].filename, "TestFont.ttf");
+        assert_eq!(loaded_atts[0].data_len, 13);
+    }
+
+    #[test]
+    fn hevc_hvcc_sps_vui_color_parser_handles_hdr10_hlg_sdr_and_absent_vui() {
+        struct BitWriter {
+            bytes: Vec<u8>,
+            cur: u8,
+            bits: u8,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self { bytes: Vec::new(), cur: 0, bits: 0 }
+            }
+            fn put_bit(&mut self, b: bool) {
+                self.cur = (self.cur << 1) | u8::from(b);
+                self.bits += 1;
+                if self.bits == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.bits = 0;
+                }
+            }
+            fn put_bits(&mut self, val: u32, count: usize) {
+                for shift in (0..count).rev() {
+                    self.put_bit(((val >> shift) & 1) != 0);
+                }
+            }
+            fn put_ue(&mut self, val: u32) {
+                let code = val + 1;
+                let leading_zeros = (31 - code.leading_zeros()) as usize;
+                for _ in 0..leading_zeros {
+                    self.put_bit(false);
+                }
+                self.put_bits(code, leading_zeros + 1);
+            }
+            fn finish(mut self) -> Vec<u8> {
+                self.put_bit(true); // rbsp_stop_one_bit
+                while self.bits != 0 {
+                    self.put_bit(false);
+                }
+                self.bytes
+            }
+        }
+
+        let build_hvcc = |vui_color: Option<(u8, u8, u8, bool)>, reorder: u32| -> Vec<u8> {
+            let mut bw = BitWriter::new();
+            bw.put_bits(0, 4); // sps_video_parameter_set_id
+            bw.put_bits(0, 3); // sps_max_sub_layers_minus1 = 0
+            bw.put_bit(true); // sps_temporal_id_nesting_flag
+            for _ in 0..12 {
+                bw.put_bits(0, 8); // profile_tier_level(1, 0): 96 bits
+            }
+            bw.put_ue(0); // sps_seq_parameter_set_id
+            bw.put_ue(1); // chroma_format_idc = 1 (4:2:0)
+            bw.put_ue(3840); // pic_width_in_luma_samples
+            bw.put_ue(2160); // pic_height_in_luma_samples
+            bw.put_bit(false); // conformance_window_flag
+            bw.put_ue(2); // bit_depth_luma_minus8 = 2 (10-bit)
+            bw.put_ue(2); // bit_depth_chroma_minus8 = 2 (10-bit)
+            bw.put_ue(4); // log2_max_pic_order_cnt_lsb_minus4 = 4 (8 bits)
+            bw.put_bit(true); // sps_sub_layer_ordering_info_present_flag
+            bw.put_ue(reorder + 2); // sps_max_dec_pic_buffering_minus1
+            bw.put_ue(reorder); // sps_max_num_reorder_pics
+            bw.put_ue(0); // sps_max_latency_increase_plus1
+            for _ in 0..6 {
+                bw.put_ue(0); // coding/transform block sizes + hierarchy depths
+            }
+            bw.put_bit(false); // scaling_list_enabled_flag
+            bw.put_bit(true); // amp_enabled_flag
+            bw.put_bit(true); // sample_adaptive_offset_enabled_flag
+            bw.put_bit(false); // pcm_enabled_flag
+            // 2 short-term RPS entries: entry 0 explicit (2 neg, 0 pos), entry 1 inter-predicted
+            bw.put_ue(2);
+            // RPS 0: num_neg=2, num_pos=0
+            bw.put_ue(2);
+            bw.put_ue(0);
+            bw.put_ue(0);
+            bw.put_bit(true);
+            bw.put_ue(0);
+            bw.put_bit(true);
+            // RPS 1: inter_ref_pic_set_prediction_flag=1, delta_rps_sign=0, abs_delta=0, 3 entries (0..=2)
+            bw.put_bit(true);
+            bw.put_bit(false);
+            bw.put_ue(0);
+            bw.put_bit(true);
+            bw.put_bit(false);
+            bw.put_bit(true);
+            bw.put_bit(true);
+            // long_term_ref_pics_present_flag = 1 with 1 entry (8-bit poc_lsb + 1-bit flag)
+            bw.put_bit(true);
+            bw.put_ue(1);
+            bw.put_bits(0x55, 8);
+            bw.put_bit(true);
+            bw.put_bit(true); // sps_temporal_mvp_enabled_flag
+            bw.put_bit(true); // strong_intra_smoothing_enabled_flag
+            match vui_color {
+                Some((prim, trc, mat, full)) => {
+                    bw.put_bit(true); // vui_parameters_present_flag
+                    bw.put_bit(true); // aspect_ratio_info_present_flag
+                    bw.put_bits(255, 8); // Extended_SAR
+                    bw.put_bits(1, 16);
+                    bw.put_bits(1, 16);
+                    bw.put_bit(false); // overscan_info_present_flag
+                    bw.put_bit(true); // video_signal_type_present_flag
+                    bw.put_bits(5, 3); // video_format
+                    bw.put_bit(full); // video_full_range_flag
+                    bw.put_bit(true); // colour_description_present_flag
+                    bw.put_bits(u32::from(prim), 8);
+                    bw.put_bits(u32::from(trc), 8);
+                    bw.put_bits(u32::from(mat), 8);
+                }
+                None => {
+                    bw.put_bit(false); // vui_parameters_present_flag = 0
+                }
+            }
+            let rbsp = bw.finish();
+            // Build SPS NAL (2-byte HEVC NAL header for type 33 = 0x42, 0x01) + RBSP
+            let mut sps_nal = vec![0x42, 0x01];
+            sps_nal.extend_from_slice(&rbsp);
+            let mut hvcc = vec![0u8; 23];
+            hvcc[0] = 1; // configurationVersion
+            hvcc[1] = 2; // Main 10
+            hvcc[16] = 1; // 4:2:0
+            hvcc[17] = 2; // 10-bit
+            hvcc[22] = 1; // numOfArrays = 1
+            hvcc.push(0x80 | 33); // array_completeness=1, NAL type=33 (SPS)
+            hvcc.extend_from_slice(&1u16.to_be_bytes());
+            hvcc.extend_from_slice(&(sps_nal.len() as u16).to_be_bytes());
+            hvcc.extend_from_slice(&sps_nal);
+            hvcc
+        };
+
+        // 1. PQ HDR10 (BT.2020 + SMPTE ST 2084 + BT.2020nc)
+        let hdr10 = parse_hevc_hvcc_sps_facts(&build_hvcc(Some((9, 16, 9, false)), 3))
+            .expect("parse hdr10 sps");
+        assert_eq!(hdr10.reorder_frames, 3);
+        assert!(hdr10.vui_parsed);
+        assert_eq!(
+            hdr10.color_info,
+            Some(VideoColorInfo { primaries: 9, transfer: 16, matrix: 9, full_range: false })
+        );
+
+        // 2. HLG (BT.2020 + ARIB STD-B67 + BT.2020nc)
+        let hlg = parse_hevc_hvcc_sps_facts(&build_hvcc(Some((9, 18, 9, false)), 2))
+            .expect("parse hlg sps");
+        assert_eq!(hlg.reorder_frames, 2);
+        assert!(hlg.vui_parsed);
+        assert_eq!(
+            hlg.color_info,
+            Some(VideoColorInfo { primaries: 9, transfer: 18, matrix: 9, full_range: false })
+        );
+
+        // 3. BT.709 SDR full-range
+        let sdr = parse_hevc_hvcc_sps_facts(&build_hvcc(Some((1, 1, 1, true)), 1))
+            .expect("parse sdr sps");
+        assert!(sdr.vui_parsed);
+        assert_eq!(
+            sdr.color_info,
+            Some(VideoColorInfo { primaries: 1, transfer: 1, matrix: 1, full_range: true })
+        );
+
+        // 4. VUI absent -> vui_parsed=true, color_info=None (no FFmpeg fallback needed!)
+        let no_vui = parse_hevc_hvcc_sps_facts(&build_hvcc(None, 2)).expect("parse no-vui sps");
+        assert!(no_vui.vui_parsed);
+        assert_eq!(no_vui.color_info, None);
     }
 }

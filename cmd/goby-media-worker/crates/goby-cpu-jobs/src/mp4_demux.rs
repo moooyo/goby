@@ -177,6 +177,9 @@ pub struct Mp4Track {
     pub sample_count: u32,
     /// First non-zero `stts` sample delta extracted in O(1) without expanding `samples`.
     first_stts_delta: u32,
+    /// `(file_offset, byte_size)` of sample 0 extracted in O(1) from `stco`/`co64`
+    /// and `stsz`/`stz2` without cloning `raw_stbl` or expanding `Mp4SampleTable`.
+    pub first_sample_extent: Option<(u64, u32)>,
     /// True when `stts` sample deltas indicate variable frame rate (>5% divergence
     /// between nominal and average frame rate or >120 fps timebase).
     pub is_vfr: bool,
@@ -229,6 +232,7 @@ impl Mp4Track {
             file_size,
             sample_count: 0,
             first_stts_delta: 0,
+            first_sample_extent: None,
             is_vfr: false,
             raw_stbl: Mutex::new(Vec::new()),
             sample_table: OnceLock::new(),
@@ -484,8 +488,27 @@ pub struct ParsedMp4 {
 }
 
 impl ParsedMp4 {
-    /// Parses an ISO-BMFF file's `moov` atom via `pread` without reading `mdat`.
+    /// Parses an ISO-BMFF file's `moov` atom via `pread` without reading `mdat`,
+    /// retaining `raw_stbl` for lazy sample-table expansion in `build_index`/`remux`/`analyze_video`.
     pub fn parse<S: PreadSource + ?Sized>(file: &S, file_size: u64) -> Result<Self, Mp4Error> {
+        Self::parse_inner(file, file_size, true)
+    }
+
+    /// Header-only ISO-BMFF parse for `probe`: validates `stbl` headers and
+    /// extracts `first_sample_extent` in O(1) without cloning multi-MiB `raw_stbl`
+    /// byte arrays per track.
+    pub fn parse_for_probe<S: PreadSource + ?Sized>(
+        file: &S,
+        file_size: u64,
+    ) -> Result<Self, Mp4Error> {
+        Self::parse_inner(file, file_size, false)
+    }
+
+    fn parse_inner<S: PreadSource + ?Sized>(
+        file: &S,
+        file_size: u64,
+        retain_stbl: bool,
+    ) -> Result<Self, Mp4Error> {
         let mut pos = 0u64;
         let mut saw_ftyp = false;
         let mut moov_range: Option<(u64, usize)> = None;
@@ -539,6 +562,12 @@ impl ParsedMp4 {
                         return Err(Mp4Error::Unsupported("moov exceeds size cap"));
                     }
                     moov_range = Some((pos + hdr_len, body_len));
+                    // Fast-start MP4 (`ftyp` + `moov` before `mdat`): stop immediately
+                    // instead of seeking past multi-GB `mdat` or reading trailing boxes.
+                    // Fragmented MP4s are still rejected inside `parse_moov` via `mvex`.
+                    if saw_ftyp {
+                        break;
+                    }
                 }
                 _ => {}
             }
@@ -554,7 +583,7 @@ impl ParsedMp4 {
         };
 
         let moov_bytes = read_range_at(file, moov_off, moov_len)?;
-        parse_moov(&moov_bytes, file_size)
+        parse_moov(&moov_bytes, file_size, retain_stbl)
     }
 
     pub fn estimated_heap_bytes(&self) -> usize {
@@ -1370,7 +1399,7 @@ fn decode_iso639_lang(packed: u16) -> String {
     String::new()
 }
 
-fn parse_moov(moov_body: &[u8], file_size: u64) -> Result<ParsedMp4, Mp4Error> {
+fn parse_moov(moov_body: &[u8], file_size: u64, retain_stbl: bool) -> Result<ParsedMp4, Mp4Error> {
     let children = iter_boxes(moov_body)?;
     let mut movie_timescale = 0u32;
     let mut movie_duration = 0u64;
@@ -1419,8 +1448,13 @@ fn parse_moov(moov_body: &[u8], file_size: u64) -> Result<ParsedMp4, Mp4Error> {
     let mut has_qt_chap_track = false;
     let mut has_skipped_auxiliary_track = false;
     for (ordinal, body) in trak_bodies.into_iter().enumerate() {
-        let (track, has_chap_ref) = match parse_trak(body, ordinal as i32, movie_timescale, file_size)
-        {
+        let (track, has_chap_ref) = match parse_trak(
+            body,
+            ordinal as i32,
+            movie_timescale,
+            file_size,
+            retain_stbl,
+        ) {
             Ok(v) => v,
             Err(Mp4Error::Unsupported(reason))
                 if !reason.contains("encrypt")
@@ -1638,6 +1672,7 @@ fn parse_trak(
     stream_index: i32,
     movie_timescale: u32,
     file_size: u64,
+    retain_stbl: bool,
 ) -> Result<(Mp4Track, bool), Mp4Error> {
     let children = iter_boxes(trak_body)?;
     let mut track_id = (stream_index + 1) as u32;
@@ -1783,6 +1818,7 @@ fn parse_trak(
         file_size,
         sample_count: 0,
         first_stts_delta: 0,
+        first_sample_extent: None,
         is_vfr: false,
         raw_stbl: Mutex::new(Vec::new()),
         sample_table: OnceLock::new(),
@@ -1840,7 +1876,11 @@ fn parse_trak(
     let Some(stsd) = stsd_body else {
         return Err(Mp4Error::Invalid("stbl missing stsd"));
     };
-    parse_stsd(stsd, &mut track)?;
+    let sample_count_hint = stsz_body
+        .and_then(|b| read_u32_be(b, 8))
+        .or_else(|| stz2_body.and_then(|b| read_u32_be(b, 8)))
+        .unwrap_or(u32::MAX);
+    parse_stsd(stsd, &mut track, sample_count_hint)?;
 
     // Derive SAR from tkhd display dimensions if `pasp` was absent and display width differs.
     if track.kind == Mp4TrackKind::Video
@@ -1865,14 +1905,15 @@ fn parse_trak(
         }
     }
 
-    // Subtitle tracks don't need full sample tables expanded for build_index/remux.
-    if track.kind == Mp4TrackKind::Subtitle {
+    // Subtitle and cover-art (`Other`) tracks don't need full sample tables expanded.
+    if matches!(track.kind, Mp4TrackKind::Subtitle | Mp4TrackKind::Other) {
         return Ok((track, has_chap_ref));
     }
 
-    // Validate required sample-table headers in O(1) and retain raw `stbl` bytes
-    // so `Vec<Mp4Sample>` is expanded lazily via `OnceLock` on first track access.
-    let (sample_count, first_stts_delta) = validate_stbl_headers(
+    // Validate required sample-table headers in O(1), extract sample 0 extent
+    // for probe-only HDR10+ SEI inspection, and optionally retain raw `stbl`
+    // bytes so `Vec<Mp4Sample>` is expanded lazily via `OnceLock` on first access.
+    let (sample_count, first_stts_delta, first_sample_extent) = validate_stbl_headers(
         stts_body,
         stsc_body,
         stsz_body,
@@ -1883,6 +1924,7 @@ fn parse_trak(
     )?;
     track.sample_count = sample_count;
     track.first_stts_delta = first_stts_delta;
+    track.first_sample_extent = first_sample_extent;
     if track.kind == Mp4TrackKind::Video {
         track.is_vfr = stts_indicates_vfr(
             stts_body,
@@ -1891,7 +1933,9 @@ fn parse_trak(
             sample_count,
         );
     }
-    track.raw_stbl = Mutex::new(stbl.to_vec());
+    if retain_stbl {
+        track.raw_stbl = Mutex::new(stbl.to_vec());
+    }
 
     Ok((track, has_chap_ref))
 }
@@ -1952,7 +1996,7 @@ fn stts_indicates_vfr(
     ((max_delta - min_delta) as f64) / (min_delta as f64) > 0.05
 }
 
-fn parse_stsd(stsd_body: &[u8], track: &mut Mp4Track) -> Result<(), Mp4Error> {
+fn parse_stsd(stsd_body: &[u8], track: &mut Mp4Track, sample_count_hint: u32) -> Result<(), Mp4Error> {
     if stsd_body.len() < 8 {
         return Err(Mp4Error::Invalid("short stsd"));
     }
@@ -1973,7 +2017,7 @@ fn parse_stsd(stsd_body: &[u8], track: &mut Mp4Track) -> Result<(), Mp4Error> {
     }
 
     match track.kind {
-        Mp4TrackKind::Video => parse_video_sample_entry(entry, track),
+        Mp4TrackKind::Video => parse_video_sample_entry(entry, track, sample_count_hint),
         Mp4TrackKind::Audio => parse_audio_sample_entry(entry, track),
         Mp4TrackKind::Subtitle => {
             match &entry.fourcc {
@@ -2006,7 +2050,11 @@ fn parse_stsd(stsd_body: &[u8], track: &mut Mp4Track) -> Result<(), Mp4Error> {
     }
 }
 
-fn parse_video_sample_entry(entry: &ChildBox<'_>, track: &mut Mp4Track) -> Result<(), Mp4Error> {
+fn parse_video_sample_entry(
+    entry: &ChildBox<'_>,
+    track: &mut Mp4Track,
+    sample_count_hint: u32,
+) -> Result<(), Mp4Error> {
     if entry.body.len() < 78 {
         return Err(Mp4Error::Invalid("short video sample entry"));
     }
@@ -2033,6 +2081,12 @@ fn parse_video_sample_entry(entry: &ChildBox<'_>, track: &mut Mp4Track) -> Resul
             track.codec_name = "vp9".to_string();
             track.raw_codec_id = "vp9".to_string();
             track.cmaf_codec = None;
+        }
+        b"jpeg" | b"png " if sample_count_hint <= 1 => {
+            // Single-frame embedded cover art (`AV_DISPOSITION_ATTACHED_PIC`):
+            // mark as `Other` so pure-Rust probe ignores it cleanly just like FFmpeg.
+            track.kind = Mp4TrackKind::Other;
+            return Ok(());
         }
         _ => return Err(Mp4Error::Unsupported("unsupported video sample entry")),
     }
@@ -2381,10 +2435,106 @@ fn parse_audio_sample_entry(entry: &ChildBox<'_>, track: &mut Mp4Track) -> Resul
             track.raw_codec_id = "mlp".to_string();
             track.raw_audio_codec_id = GBRA_CODEC_MLP;
         }
+        b"alac" => {
+            track.codec_name = "alac".to_string();
+            track.raw_codec_id = "alac".to_string();
+            if let Some(alac_box) = child_boxes.iter().find(|c| &c.fourcc == b"alac") {
+                let cfg = if alac_box.body.len() >= 28 {
+                    &alac_box.body[4..28]
+                } else if alac_box.body.len() >= 24 {
+                    &alac_box.body[..24]
+                } else {
+                    &[]
+                };
+                if cfg.len() >= 24 {
+                    if cfg[5] > 0 {
+                        track.sample_size = u16::from(cfg[5]);
+                    }
+                    if cfg[9] > 0 {
+                        track.channels = u16::from(cfg[9]);
+                    }
+                    if let Some(sr) = read_u32_be(cfg, 20) {
+                        if sr > 0 {
+                            track.sample_rate = sr;
+                        }
+                    }
+                }
+            }
+        }
+        b"sowt" => {
+            track.codec_name = "pcm_s16le".to_string();
+            track.raw_codec_id = "pcm_s16le".to_string();
+        }
+        b"twos" => {
+            track.codec_name = "pcm_s16be".to_string();
+            track.raw_codec_id = "pcm_s16be".to_string();
+        }
+        b"raw " => {
+            track.codec_name = "pcm_u8".to_string();
+            track.raw_codec_id = "pcm_u8".to_string();
+        }
+        b"in24" | b"in32" | b"fl32" | b"fl64" => {
+            let little_endian = qt_audio_is_little_endian(&child_boxes);
+            let name = match (&entry.fourcc, little_endian) {
+                (b"in24", true) => "pcm_s24le",
+                (b"in24", false) => "pcm_s24be",
+                (b"in32", true) => "pcm_s32le",
+                (b"in32", false) => "pcm_s32be",
+                (b"fl32", true) => "pcm_f32le",
+                (b"fl32", false) => "pcm_f32be",
+                (b"fl64", true) => "pcm_f64le",
+                (b"fl64", false) => "pcm_f64be",
+                _ => unreachable!(),
+            };
+            track.codec_name = name.to_string();
+            track.raw_codec_id = name.to_string();
+        }
+        b"lpcm" if version == 2 && entry.body.len() >= 48 => {
+            let flags = read_u32_be(entry.body, 44).unwrap_or(0);
+            let is_float = (flags & 0x01) != 0;
+            let is_be = (flags & 0x02) != 0;
+            let is_signed = (flags & 0x04) != 0;
+            let name = match (is_float, is_signed, is_be, track.sample_size) {
+                (true, _, false, 32) => "pcm_f32le",
+                (true, _, true, 32) => "pcm_f32be",
+                (true, _, false, 64) => "pcm_f64le",
+                (true, _, true, 64) => "pcm_f64be",
+                (false, true, false, 16) => "pcm_s16le",
+                (false, true, true, 16) => "pcm_s16be",
+                (false, true, false, 24) => "pcm_s24le",
+                (false, true, true, 24) => "pcm_s24be",
+                (false, true, false, 32) => "pcm_s32le",
+                (false, true, true, 32) => "pcm_s32be",
+                (false, false, _, 8) => "pcm_u8",
+                _ => return Err(Mp4Error::Unsupported("unsupported lpcm format")),
+            };
+            track.codec_name = name.to_string();
+            track.raw_codec_id = name.to_string();
+        }
         _ => return Err(Mp4Error::Unsupported("unsupported audio sample entry")),
     }
 
     Ok(())
+}
+
+/// Checks QuickTime `enda` (directly or nested inside `wave`) to determine if an
+/// `in24`/`in32`/`fl32`/`fl64` audio sample entry stores little-endian samples.
+fn qt_audio_is_little_endian(child_boxes: &[ChildBox<'_>]) -> bool {
+    for c in child_boxes {
+        if &c.fourcc == b"enda" && c.body.len() >= 2 {
+            return read_u16_be(c.body, 0) == Some(1);
+        }
+        if &c.fourcc == b"wave" {
+            if let Ok(wave_children) = iter_boxes(c.body) {
+                for wc in wave_children {
+                    if &wc.fourcc == b"enda" && wc.body.len() >= 2 {
+                        return read_u16_be(wc.body, 0) == Some(1);
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 struct ParsedEsds {
@@ -2636,7 +2786,7 @@ fn validate_stz2(stz2: &[u8]) -> Result<(u8, usize), Mp4TableError> {
 }
 
 /// Validates `stbl` child headers in O(1) during `ParsedMp4::parse` without
-/// allocating `Vec<Mp4Sample>`, returning `(sample_count, first_stts_delta)`.
+/// allocating `Vec<Mp4Sample>`, returning `(sample_count, first_stts_delta, first_sample_extent)`.
 fn validate_stbl_headers(
     stts_body: Option<&[u8]>,
     stsc_body: Option<&[u8]>,
@@ -2645,9 +2795,9 @@ fn validate_stbl_headers(
     stco_body: Option<&[u8]>,
     co64_body: Option<&[u8]>,
     file_size: u64,
-) -> Result<(u32, u32), Mp4Error> {
+) -> Result<(u32, u32, Option<(u64, u32)>), Mp4Error> {
     let max_sample_bytes = goby_mediaframe::MAX_STANDALONE_BOX_BYTES as u32;
-    let count = if let Some(stsz) = stsz_body {
+    let (count, first_sample_size) = if let Some(stsz) = stsz_body {
         if stsz.len() < 12 {
             return Err(Mp4Error::Invalid("short stsz"));
         }
@@ -2659,36 +2809,64 @@ fn validate_stbl_headers(
         if uniform > max_sample_bytes {
             return Err(Mp4Error::Unsupported("sample size exceeds limit"));
         }
-        if uniform > 0 {
+        let first_sz = if count == 0 {
+            0
+        } else if uniform > 0 {
             if (uniform as u64).saturating_mul(count as u64) > file_size {
                 return Err(Mp4Error::Invalid("stsz uniform sample bytes exceed file size"));
             }
-        } else if stsz.len() < 12 + (count as usize).saturating_mul(4) {
-            return Err(Mp4Error::Invalid("truncated stsz table"));
-        }
-        count
+            uniform
+        } else {
+            if stsz.len() < 12 + (count as usize).saturating_mul(4) {
+                return Err(Mp4Error::Invalid("truncated stsz table"));
+            }
+            read_u32_be(stsz, 12).unwrap_or(0)
+        };
+        (count, first_sz)
     } else if let Some(stz2) = stz2_body {
-        let (_, count) = validate_stz2(stz2)?;
-        count as u32
+        let (field_size, count) = validate_stz2(stz2)?;
+        let first_sz = if count == 0 || stz2.len() < 13 {
+            0
+        } else {
+            match field_size {
+                4 => u32::from(stz2[12] >> 4),
+                8 => u32::from(stz2[12]),
+                16 => read_u16_be(stz2, 12).map(u32::from).unwrap_or(0),
+                _ => 0,
+            }
+        };
+        (count as u32, first_sz)
     } else {
         return Err(Mp4Error::Invalid("stbl missing stsz/stz2"));
     };
 
     if count == 0 {
-        return Ok((0, 0));
+        return Ok((0, 0, None));
     }
 
-    if let Some(co64) = co64_body {
+    let first_chunk_offset = if let Some(co64) = co64_body {
         if co64.len() < 8 {
             return Err(Mp4Error::Invalid("short co64"));
+        }
+        let entry_count = read_u32_be(co64, 4).unwrap_or(0);
+        if entry_count > 0 {
+            read_u64_be(co64, 8)
+        } else {
+            None
         }
     } else if let Some(stco) = stco_body {
         if stco.len() < 8 {
             return Err(Mp4Error::Invalid("short stco"));
         }
+        let entry_count = read_u32_be(stco, 4).unwrap_or(0);
+        if entry_count > 0 {
+            read_u32_be(stco, 8).map(u64::from)
+        } else {
+            None
+        }
     } else {
         return Err(Mp4Error::Invalid("stbl missing stco/co64"));
-    }
+    };
 
     let Some(stsc) = stsc_body else {
         return Err(Mp4Error::Invalid("stbl missing stsc"));
@@ -2696,6 +2874,20 @@ fn validate_stbl_headers(
     if stsc.len() < 8 || read_u32_be(stsc, 4).unwrap_or(0) == 0 {
         return Err(Mp4Error::Invalid("invalid stsc"));
     }
+
+    let first_sample_extent = first_chunk_offset.and_then(|off| {
+        if first_sample_size > 0
+            && first_sample_size <= max_sample_bytes
+            && stsc.len() >= 20
+            && read_u32_be(stsc, 8) == Some(1)
+            && read_u32_be(stsc, 12).unwrap_or(0) >= 1
+            && off.checked_add(u64::from(first_sample_size)).is_some_and(|e| e <= file_size)
+        {
+            Some((off, first_sample_size))
+        } else {
+            None
+        }
+    });
 
     let Some(stts) = stts_body else {
         return Err(Mp4Error::Invalid("stbl missing stts"));
@@ -2721,7 +2913,7 @@ fn validate_stbl_headers(
         return Err(Mp4Error::Invalid("stts did not cover all samples"));
     }
 
-    Ok((count, first_stts_delta))
+    Ok((count, first_stts_delta, first_sample_extent))
 }
 
 fn expand_sample_table_from_raw_stbl(
@@ -3859,6 +4051,7 @@ pub(crate) mod tests {
             file_size: 0,
             sample_count: 0,
             first_stts_delta: 0,
+            first_sample_extent: None,
             is_vfr: false,
             raw_stbl: Mutex::new(Vec::new()),
             sample_table: OnceLock::new(),
@@ -3998,5 +4191,50 @@ pub(crate) mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0], ProbeChapterFact { start_ms: 0, end_ms: 90_000, title: "Intro".into() });
         assert_eq!(parsed[1], ProbeChapterFact { start_ms: 90_000, end_ms: 600_000, title: "Main".into() });
+    }
+
+    #[test]
+    fn mp4_fast_start_parse_for_probe_stops_after_moov_and_skips_stbl_clone() {
+        use std::sync::Mutex;
+
+        struct RecordingSource {
+            data: Vec<u8>,
+            max_offset: Mutex<u64>,
+        }
+        impl PreadSource for RecordingSource {
+            fn read_at_pos(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+                let start = (offset as usize).min(self.data.len());
+                let n = buf.len().min(self.data.len() - start);
+                buf[..n].copy_from_slice(&self.data[start..start + n]);
+                let mut m = self.max_offset.lock().unwrap();
+                *m = (*m).max(offset.saturating_add(n as u64));
+                Ok(n)
+            }
+        }
+
+        let mut bytes = build_synthetic_mp4(false, false);
+        let moov_end_bound = bytes.len() as u64;
+        // Append a trailing 256 KiB free box simulating a huge post-moov mdat/tail.
+        bytes.extend_from_slice(&mk_box(b"free", &vec![0u8; 256 * 1024]));
+
+        let src = RecordingSource {
+            data: bytes.clone(),
+            max_offset: Mutex::new(0),
+        };
+        let mp4 = ParsedMp4::parse_for_probe(&src, bytes.len() as u64).expect("parse_for_probe");
+        assert!(
+            *src.max_offset.lock().unwrap() <= moov_end_bound,
+            "fast-start parse must stop right after moov without reading trailing boxes"
+        );
+        let vt = mp4
+            .tracks
+            .iter()
+            .find(|t| t.kind == Mp4TrackKind::Video)
+            .expect("video track");
+        assert!(vt.first_sample_extent.is_some(), "O(1) first_sample_extent must be populated");
+        assert!(
+            vt.raw_stbl.lock().unwrap().is_empty(),
+            "parse_for_probe must not clone raw_stbl bytes"
+        );
     }
 }

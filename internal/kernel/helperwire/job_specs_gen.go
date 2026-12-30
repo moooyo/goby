@@ -14,6 +14,8 @@ type ProbeSpec struct {
 	InputFormat        string `json:"input_format,omitempty"`
 	ScanReorderDepth   bool   `json:"scan_reorder_depth,omitempty"`
 	ExtractAttachments bool   `json:"extract_attachments,omitempty"`
+	HeadOnly           bool   `json:"head_only,omitempty"`
+	KnownFileSize      int64  `json:"known_file_size,omitempty"`
 }
 
 // ExtractSubsSpec is the request payload for op: "run", kind: "extract_subs".

@@ -35,6 +35,7 @@ const claimPendingLocalIngestAssetsSQL = `
 		COALESCE(v.item_id, 0),
 		ma.rel_path,
 		ma.file_size,
+		ma.mtime_ns,
 		ma.media_revision,
 		ma.probe_source,
 		ma.local_ingest_attempts,
@@ -83,6 +84,7 @@ type PendingLocalIngestAsset struct {
 	ItemID        int64
 	RelPath       string
 	FileSize      int64
+	MtimeNS       int64
 	MediaRevision int32
 	ProbeSource   string
 	Attempts      int
@@ -97,6 +99,7 @@ func (a PendingLocalIngestAsset) ToPayload() AssetLocalIngestPayload {
 		ItemID:                a.ItemID,
 		RelPath:               a.RelPath,
 		FileSize:              a.FileSize,
+		MtimeNS:               a.MtimeNS,
 		MediaRevision:         a.MediaRevision,
 		ProbeSource:           a.ProbeSource,
 		NeedsProbe:            a.ProbeSource == "" || a.ProbeSource == probe.SourcePending,
@@ -105,6 +108,42 @@ func (a PendingLocalIngestAsset) ToPayload() AssetLocalIngestPayload {
 		SidecarStamps:         a.Hints.SidecarStamps,
 		SubtitleDigest:        a.Hints.SubtitleDigest,
 		SidecarItems:          a.Hints.SidecarItems,
+	}
+}
+
+type localIngestMarkedFlagKey struct{}
+
+// WithLocalIngestMarkedFlag attaches a boolean pointer to ctx so a Process
+// handler that atomically advanced local_ingest_revision inside its probe
+// persistence transaction can tell AssetLocalIngestSweeper to skip a redundant
+// second MarkLocalIngestRevision UPDATE.
+func WithLocalIngestMarkedFlag(ctx context.Context, flag *bool) context.Context {
+	if flag == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, localIngestMarkedFlagKey{}, flag)
+}
+
+// CanAtomicMarkLocalIngest reports whether ctx carries a sweeper marked flag.
+func CanAtomicMarkLocalIngest(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	flag, ok := ctx.Value(localIngestMarkedFlagKey{}).(*bool)
+	return ok && flag != nil
+}
+
+// NotifyLocalIngestMarked signals to AssetLocalIngestSweeper that
+// local_ingest_revision has already been advanced atomically for this asset.
+func NotifyLocalIngestMarked(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if flag, ok := ctx.Value(localIngestMarkedFlagKey{}).(*bool); ok && flag != nil {
+		*flag = true
 	}
 }
 
@@ -141,7 +180,7 @@ func (r *PGRepository) ClaimPendingLocalIngestAssets(ctx context.Context, afterI
 			a        PendingLocalIngestAsset
 			hintsRaw []byte
 		)
-		if err := rows.Scan(&a.AssetID, &a.LibraryID, &a.ItemID, &a.RelPath, &a.FileSize, &a.MediaRevision, &a.ProbeSource, &a.Attempts, &hintsRaw); err != nil {
+		if err := rows.Scan(&a.AssetID, &a.LibraryID, &a.ItemID, &a.RelPath, &a.FileSize, &a.MtimeNS, &a.MediaRevision, &a.ProbeSource, &a.Attempts, &hintsRaw); err != nil {
 			return nil, err
 		}
 		if len(hintsRaw) > 0 {
@@ -393,7 +432,9 @@ func (s *AssetLocalIngestSweeper) SweepOnce(ctx context.Context, afterID int64) 
 }
 
 func (s *AssetLocalIngestSweeper) processOne(ctx context.Context, asset PendingLocalIngestAsset) error {
-	if err := s.cfg.Process(ctx, asset); err != nil {
+	var alreadyMarked bool
+	procCtx := WithLocalIngestMarkedFlag(ctx, &alreadyMarked)
+	if err := s.cfg.Process(procCtx, asset); err != nil {
 		if ctx.Err() == nil {
 			delay := localIngestRetryDelay(asset.Attempts + 1)
 			if errors.Is(err, jobs.ErrPermanent) {
@@ -416,6 +457,9 @@ func (s *AssetLocalIngestSweeper) processOne(ctx context.Context, asset PendingL
 			}
 		}
 		return err
+	}
+	if alreadyMarked {
+		return nil
 	}
 	return s.repo.MarkLocalIngestRevision(ctx, asset.AssetID, asset.MediaRevision)
 }

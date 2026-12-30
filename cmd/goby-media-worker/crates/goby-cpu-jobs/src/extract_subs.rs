@@ -13,8 +13,11 @@ use goby_libav::{
     AVIO_RANDOM_SEEK_BUF_SIZE,
 };
 
-use crate::demux_cache::{get_or_parse_container, read_exact_at, CachedContainer, FastRemuxError};
-use crate::mkv_demux::{MkvContentEncoding, MkvTrackKind, ParsedMkv};
+use crate::demux_cache::{
+    get_or_parse_container, read_exact_at, CachedContainer, FastRemuxError, PreadSource,
+};
+use crate::http_range::LoopbackRangeSource;
+use crate::mkv_demux::{looks_like_ebml, MkvContentEncoding, MkvTrackKind, ParsedMkv};
 
 pub use crate::sub_format::{
     append_pgs_sup_segments as append_sup_segments, format_ass_dialogue_line, format_ass_timestamp,
@@ -1285,8 +1288,51 @@ fn try_run_extract_subs_fast_mkv(
     out_file: &mut JobOutput,
     cancel: &Arc<CancelState>,
 ) -> Option<JobResult> {
-    if !spec.input_url.is_empty() || !spec.input_format.is_empty() {
+    if !spec.input_format.is_empty() {
         return None;
+    }
+    if !spec.input_url.is_empty() {
+        // Remote S3/WebDAV: use pure-Rust LoopbackRangeSource for header-only
+        // attachment/font extraction (zero cluster reads). Full-track remote
+        // subtitle scans fall through to sequential FFmpeg streaming so they
+        // issue 1 streaming HTTP GET instead of per-frame HTTP Range RTTs.
+        if !spec.stream_indices.is_empty() || !spec.extract_attachments {
+            return None;
+        }
+        let src = match LoopbackRangeSource::open(&spec.input_url, Arc::clone(cancel)) {
+            Some(s) => s,
+            None => {
+                if cancel.is_canceled_or_shutdown() {
+                    return Some(JobResult::canceled(0));
+                }
+                return None;
+            }
+        };
+        let file_size = src.len();
+        if file_size < 12 {
+            return None;
+        }
+        let mut magic = [0u8; 16];
+        let probe_len = (file_size as usize).min(magic.len());
+        if read_exact_at(&src, 0, &mut magic[..probe_len]).is_err() {
+            if cancel.is_canceled_or_shutdown() {
+                return Some(JobResult::canceled(0));
+            }
+            return None;
+        }
+        if !looks_like_ebml(&magic[..probe_len]) {
+            return None;
+        }
+        let mkv = match ParsedMkv::parse_headers(&src, file_size) {
+            Ok(m) => m,
+            Err(_) => {
+                if cancel.is_canceled_or_shutdown() {
+                    return Some(JobResult::canceled(0));
+                }
+                return None;
+            }
+        };
+        return try_extract_subs_from_parsed_mkv(&src, &mkv, spec, out_file, cancel);
     }
     let Some(JobInput::File(file)) = in_source else {
         return None;
@@ -1297,8 +1343,8 @@ fn try_run_extract_subs_fast_mkv(
     try_extract_subs_from_parsed_mkv(file, &mkv, spec, out_file, cancel)
 }
 
-fn try_extract_subs_from_parsed_mkv(
-    file: &std::fs::File,
+fn try_extract_subs_from_parsed_mkv<S: PreadSource + ?Sized>(
+    file: &S,
     mkv: &ParsedMkv,
     spec: &ExtractSubsSpec,
     out_file: &mut JobOutput,
@@ -1337,8 +1383,9 @@ fn try_extract_subs_from_parsed_mkv(
         collectors.insert(idx, col);
     }
 
-    if spec.extract_attachments {
-        for att in &mkv.attachments {
+    let attachments = if spec.extract_attachments {
+        let atts = mkv.ensure_attachments(file)?;
+        for att in atts {
             if !att.filename.is_empty()
                 && att.data_len > 0
                 && att.data_len <= MAX_ATTACHMENT_BYTES as u64
@@ -1347,7 +1394,10 @@ fn try_extract_subs_from_parsed_mkv(
                 return None;
             }
         }
-    }
+        Some(atts)
+    } else {
+        None
+    };
 
     // 2. Scan requested subtitle tracks first (zero video/audio reads) before emitting
     //    anything to `out_file`, so any unexpected EBML structure cleanly falls back.
@@ -1415,9 +1465,9 @@ fn try_extract_subs_from_parsed_mkv(
     let mut emitted_count: i64 = 0;
 
     // 3. Emit exact attachment payloads via `pread` when requested.
-    if spec.extract_attachments {
+    if let Some(atts) = attachments {
         let mut att_buf = Vec::new();
-        for att in &mkv.attachments {
+        for att in atts {
             if cancel.is_canceled_or_shutdown() {
                 return Some(JobResult::canceled(emitted_count));
             }
