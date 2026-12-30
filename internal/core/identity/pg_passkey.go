@@ -187,26 +187,49 @@ func (r *PGRepository) HasUserPasskeys(ctx context.Context, userID int64) (bool,
 func (r *PGRepository) UpdatePasskeyAfterLogin(
 	ctx context.Context,
 	passkeyID int64,
-	signCount uint32,
+	expectedSignCount, nextSignCount uint32,
 	cloneWarning, userPresent, userVerified, backupEligible, backupState bool,
 	usedAt time.Time,
 ) error {
 	if r == nil || r.pool == nil {
 		return errors.New("identity: nil pg pool")
 	}
+	if cloneWarning {
+		tag, err := r.pool.Exec(ctx, `
+			UPDATE user_passkeys
+			SET clone_warning = TRUE
+			WHERE id = $1`,
+			passkeyID,
+		)
+		if err != nil {
+			return mapPGError(err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	}
+
+	// Atomically enforce monotonic sign_count progression so concurrent logins
+	// cannot regress sign_count or bypass clone detection. Synced passkeys that
+	// keep sign_count == 0 on both stored and incoming records remain allowed.
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE user_passkeys
-		SET sign_count = $2,
-		    clone_warning = clone_warning OR $3,
+		SET sign_count = $3,
 		    user_present = $4,
 		    user_verified = user_verified OR $5,
 		    backup_eligible = $6,
 		    backup_state = $7,
 		    last_used_at = $8
-		WHERE id = $1`,
+		WHERE id = $1
+		  AND NOT clone_warning
+		  AND (
+		      (sign_count = 0 AND $3 = 0)
+		      OR (sign_count = $2 AND $3 > sign_count)
+		  )`,
 		passkeyID,
-		int64(signCount),
-		cloneWarning,
+		int64(expectedSignCount),
+		int64(nextSignCount),
 		userPresent,
 		userVerified,
 		backupEligible,
@@ -216,10 +239,28 @@ func (r *PGRepository) UpdatePasskeyAfterLogin(
 	if err != nil {
 		return mapPGError(err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+	if tag.RowsAffected() > 0 {
+		return nil
 	}
-	return nil
+
+	// Inspect why the atomic CAS rejected the update: missing row, previously
+	// flagged clone, or concurrent counter regression/reuse.
+	var (
+		currentCount int64
+		isCloned     bool
+	)
+	if err := r.pool.QueryRow(ctx, `
+		SELECT sign_count, clone_warning
+		FROM user_passkeys
+		WHERE id = $1`,
+		passkeyID,
+	).Scan(&currentCount, &isCloned); err != nil {
+		return mapPGError(err)
+	}
+	if !isCloned && (int64(nextSignCount) <= currentCount && (currentCount > 0 || nextSignCount > 0)) {
+		_, _ = r.pool.Exec(ctx, `UPDATE user_passkeys SET clone_warning = TRUE WHERE id = $1`, passkeyID)
+	}
+	return ErrPasskeyCloned
 }
 
 func (r *PGRepository) DeleteUserPasskey(ctx context.Context, userID, passkeyID int64) error {

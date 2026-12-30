@@ -177,6 +177,7 @@ export interface PasskeySummary {
   id: number;
   name: string;
   transports?: string[];
+  clone_warning?: boolean;
   backup_eligible: boolean;
   backup_state: boolean;
   created_at: string;

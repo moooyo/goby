@@ -2909,6 +2909,9 @@
               "type": "string"
             }
           },
+          "clone_warning": {
+            "type": "boolean"
+          },
           "backup_eligible": {
             "type": "boolean"
           },

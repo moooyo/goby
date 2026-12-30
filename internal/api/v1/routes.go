@@ -155,7 +155,7 @@ func (h *Handler) buildRegistry(includeMediaPlane bool) *httpedge.Registry {
 		SuccessStatus:      http.StatusCreated,
 		Responses: []httpedge.ResponseSpec{
 			{Status: http.StatusCreated, Body: identity.PasskeySummary{}},
-			{Status: http.StatusUnauthorized, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
 			{Status: http.StatusConflict, Body: httpedge.ErrorEnvelope{}},
 		},
 	}, h.handleFinishPasskeyRegistration)

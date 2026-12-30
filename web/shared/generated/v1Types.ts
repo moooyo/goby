@@ -80,6 +80,7 @@ export interface PasskeySummary {
   id: number;
   name: string;
   transports?: string[];
+  clone_warning?: boolean;
   backup_eligible: boolean;
   backup_state: boolean;
   created_at: string;
@@ -785,7 +786,7 @@ export interface V1Operations {
     requestBody: FinishPasskeyRegistrationRequest;
     responses: {
       201: PasskeySummary;
-      401: ErrorEnvelope;
+      400: ErrorEnvelope;
       409: ErrorEnvelope;
     };
   };

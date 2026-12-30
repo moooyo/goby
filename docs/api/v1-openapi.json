@@ -237,8 +237,8 @@
               }
             }
           },
-          "401": {
-            "description": "Unauthorized",
+          "400": {
+            "description": "Bad Request",
             "content": {
               "application/json": {
                 "schema": {
@@ -4356,6 +4356,9 @@
             "items": {
               "type": "string"
             }
+          },
+          "clone_warning": {
+            "type": "boolean"
           },
           "backup_eligible": {
             "type": "boolean"

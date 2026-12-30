@@ -83,11 +83,11 @@ func (a *softWebAuthnAuthenticator) createCredential(t *testing.T, origin string
 	a.key.X.FillBytes(xBytes)
 	a.key.Y.FillBytes(yBytes)
 	coseKey, err := cbor.Marshal(map[int]any{
-		1:  2,       // kty: EC2
-		3:  -7,      // alg: ES256
-		-1: 1,       // crv: P-256
-		-2: xBytes,  // x
-		-3: yBytes,  // y
+		1:  2,      // kty: EC2
+		3:  -7,     // alg: ES256
+		-1: 1,      // crv: P-256
+		-2: xBytes, // x
+		-3: yBytes, // y
 	})
 	if err != nil {
 		t.Fatalf("marshal cose key: %v", err)
@@ -99,7 +99,7 @@ func (a *softWebAuthnAuthenticator) createCredential(t *testing.T, origin string
 	authData.Write(rpHash[:])
 	authData.WriteByte(0x01 | 0x04 | 0x08 | 0x10 | 0x40)
 	_ = binary.Write(&authData, binary.BigEndian, a.signCount)
-	authData.Write(make([]byte, 16)) // zero AAGUID
+	authData.Write(make([]byte, 16))
 	_ = binary.Write(&authData, binary.BigEndian, uint16(len(a.credID)))
 	authData.Write(a.credID)
 	authData.Write(coseKey)
@@ -139,7 +139,7 @@ func (a *softWebAuthnAuthenticator) createCredential(t *testing.T, origin string
 	return resp
 }
 
-func (a *softWebAuthnAuthenticator) assertLogin(t *testing.T, origin string, assertionOptions json.RawMessage) json.RawMessage {
+func (a *softWebAuthnAuthenticator) assertLoginWithOptions(t *testing.T, origin string, assertionOptions json.RawMessage, userVerified bool, overrideSignCount *uint32) json.RawMessage {
 	t.Helper()
 	var parsed struct {
 		PublicKey struct {
@@ -155,12 +155,22 @@ func (a *softWebAuthnAuthenticator) assertLogin(t *testing.T, origin string, ass
 		rpID = a.rpID
 	}
 	rpHash := sha256.Sum256([]byte(rpID))
-	a.signCount++
+	sc := a.signCount + 1
+	if overrideSignCount != nil {
+		sc = *overrideSignCount
+	} else {
+		a.signCount = sc
+	}
+
+	var flags byte = 0x01 | 0x08 | 0x10 // UP | BE | BS
+	if userVerified {
+		flags |= 0x04 // UV
+	}
 
 	var authData bytes.Buffer
 	authData.Write(rpHash[:])
-	authData.WriteByte(0x01 | 0x04 | 0x08 | 0x10) // UP | UV | BE | BS
-	_ = binary.Write(&authData, binary.BigEndian, a.signCount)
+	authData.WriteByte(flags)
+	_ = binary.Write(&authData, binary.BigEndian, sc)
 
 	clientData, err := json.Marshal(map[string]any{
 		"type":      "webauthn.get",
@@ -197,15 +207,21 @@ func (a *softWebAuthnAuthenticator) assertLogin(t *testing.T, origin string, ass
 	return resp
 }
 
+func (a *softWebAuthnAuthenticator) assertLogin(t *testing.T, origin string, assertionOptions json.RawMessage) json.RawMessage {
+	t.Helper()
+	return a.assertLoginWithOptions(t, origin, assertionOptions, true, nil)
+}
+
 type memPasskeyRepo struct {
 	Repository
-	mu           sync.Mutex
-	nextUserID   int64
-	nextSessID   int64
-	nextPKID     int64
-	users        map[int64]User
-	sessions     map[string]Session
-	passkeys     map[int64]Passkey
+	mu          sync.Mutex
+	nextUserID  int64
+	nextSessID  int64
+	nextPKID    int64
+	users       map[int64]User
+	sessions    map[string]Session
+	passkeys    map[int64]Passkey
+	lookupErr   error
 }
 
 func newMemPasskeyRepo() *memPasskeyRepo {
@@ -318,6 +334,9 @@ func (r *memPasskeyRepo) ListUserPasskeys(_ context.Context, userID int64) ([]Pa
 func (r *memPasskeyRepo) GetPasskeyByCredentialID(_ context.Context, credentialID []byte) (Passkey, User, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.lookupErr != nil {
+		return Passkey{}, User{}, r.lookupErr
+	}
 	for _, pk := range r.passkeys {
 		if bytes.Equal(pk.CredentialID, credentialID) {
 			u, ok := r.users[pk.UserID]
@@ -341,15 +360,31 @@ func (r *memPasskeyRepo) HasUserPasskeys(_ context.Context, userID int64) (bool,
 	return false, nil
 }
 
-func (r *memPasskeyRepo) UpdatePasskeyAfterLogin(_ context.Context, passkeyID int64, signCount uint32, cloneWarning, userPresent, userVerified, backupEligible, backupState bool, usedAt time.Time) error {
+func (r *memPasskeyRepo) UpdatePasskeyAfterLogin(_ context.Context, passkeyID int64, expectedSignCount, nextSignCount uint32, cloneWarning, userPresent, userVerified, backupEligible, backupState bool, usedAt time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	pk, ok := r.passkeys[passkeyID]
 	if !ok {
 		return ErrNotFound
 	}
-	pk.SignCount = signCount
-	pk.CloneWarning = pk.CloneWarning || cloneWarning
+	if cloneWarning {
+		pk.CloneWarning = true
+		r.passkeys[passkeyID] = pk
+		return nil
+	}
+	if pk.CloneWarning {
+		return ErrPasskeyCloned
+	}
+	zeroSynced := pk.SignCount == 0 && nextSignCount == 0
+	monotonic := pk.SignCount == expectedSignCount && nextSignCount > pk.SignCount
+	if !zeroSynced && !monotonic {
+		if nextSignCount <= pk.SignCount && (pk.SignCount > 0 || nextSignCount > 0) {
+			pk.CloneWarning = true
+			r.passkeys[passkeyID] = pk
+		}
+		return ErrPasskeyCloned
+	}
+	pk.SignCount = nextSignCount
 	pk.UserPresent = userPresent
 	pk.UserVerified = pk.UserVerified || userVerified
 	pk.BackupEligible = backupEligible
@@ -394,9 +429,11 @@ func TestWebAuthnPasskeyLifecycleAndPasswordlessPolicy(t *testing.T) {
 	defer svc.Close()
 
 	mgr := NewWebAuthnManager(WebAuthnConfig{
-		Identity:      svc,
-		RPDisplayName: "Goby",
-		Now:           clock,
+		Identity:              svc,
+		RPDisplayName:         "Goby",
+		MaxLoginChallenges:    3,
+		MaxRegisterChallenges: 2,
+		Now:                   clock,
 	})
 
 	alice, err := svc.CreateUser(ctx, CreateUserInput{
@@ -413,17 +450,17 @@ func TestWebAuthnPasskeyLifecycleAndPasswordlessPolicy(t *testing.T) {
 		t.Fatalf("native Authenticate before passkey: %v", err)
 	}
 
-	// 2. Register a Passkey via real P-256 WebAuthn ceremony.
+	// 2. Register a Passkey via real P-256 WebAuthn ceremony (also tests uppercase RPID canonicalization).
 	const rpID = "emby.example.com"
 	const origin = "https://emby.example.com"
 	auth := newSoftWebAuthnAuthenticator(t, rpID)
 
-	regChallengeID, regOpts, err := mgr.BeginRegistration(ctx, alice, rpID, origin)
+	regChallengeID, regOpts, err := mgr.BeginRegistration(ctx, alice, "Emby.Example.Com", origin)
 	if err != nil {
 		t.Fatalf("BeginRegistration: %v", err)
 	}
 	regResp := auth.createCredential(t, origin, regOpts)
-	pk, err := mgr.FinishRegistration(ctx, alice, regChallengeID, "  MacBook Touch ID  ", regResp, rpID, origin)
+	pk, err := mgr.FinishRegistration(ctx, alice, regChallengeID, "  MacBook Touch ID  ", regResp, "EMBY.EXAMPLE.COM", origin)
 	if err != nil {
 		t.Fatalf("FinishRegistration: %v", err)
 	}
@@ -436,7 +473,12 @@ func TestWebAuthnPasskeyLifecycleAndPasswordlessPolicy(t *testing.T) {
 		t.Fatalf("replayed registration error = %v, want ErrPasskeyChallengeInvalid", err)
 	}
 
-	// 3. Passwordless policy: native Web password login MUST be rejected even with the valid password.
+	// 3. Anti-enumeration & passwordless policy:
+	//    - Wrong password MUST return ErrUnauthorized (never leaking passkey enrollment).
+	//    - Valid password on native protocol returns ErrPasskeyRequired.
+	if _, _, err := svc.Authenticate(ctx, "alice", "wrong-password", "Web", "d2", DefaultProtocol, time.Hour); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("native Authenticate with wrong password = %v, want ErrUnauthorized", err)
+	}
 	if _, _, err := svc.Authenticate(ctx, "alice", "secret-password-1", "Web", "d2", DefaultProtocol, time.Hour); !errors.Is(err, ErrPasskeyRequired) {
 		t.Fatalf("native Authenticate with passkey bound = %v, want ErrPasskeyRequired", err)
 	}
@@ -472,43 +514,84 @@ func TestWebAuthnPasskeyLifecycleAndPasswordlessPolicy(t *testing.T) {
 		t.Fatalf("ListUserPasskeys after login = (%+v, %v)", listed, err)
 	}
 
-	// 6. Wrong origin fails; expired challenge fails.
-	badOriginCh, badOriginOpts, err := mgr.BeginLogin(rpID, origin)
+	// 6. Unverified (UV=0) assertion MUST be rejected for passwordless login.
+	uvCh, uvOpts, err := mgr.BeginLogin(rpID, origin)
 	if err != nil {
-		t.Fatalf("BeginLogin(bad origin): %v", err)
+		t.Fatalf("BeginLogin(uv=0): %v", err)
 	}
-	badOriginResp := auth.assertLogin(t, "https://evil.example.com", badOriginOpts)
-	if _, _, err := mgr.FinishLogin(ctx, badOriginCh, badOriginResp, rpID, origin, "Web", "d", time.Hour); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("wrong origin error = %v, want ErrUnauthorized", err)
+	uvZeroResp := auth.assertLoginWithOptions(t, origin, uvOpts, false, nil)
+	if _, _, err := mgr.FinishLogin(ctx, uvCh, uvZeroResp, rpID, origin, "Web", "d", time.Hour); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("UV=0 assertion error = %v, want ErrUnauthorized", err)
 	}
 
-	expCh, expOpts, err := mgr.BeginLogin(rpID, origin)
+	// 7. Infrastructure lookup errors MUST propagate directly (not masked as ErrUnauthorized).
+	dbCh, dbOpts, err := mgr.BeginLogin(rpID, origin)
 	if err != nil {
-		t.Fatalf("BeginLogin(expired): %v", err)
+		t.Fatalf("BeginLogin(db err): %v", err)
 	}
-	expResp := auth.assertLogin(t, origin, expOpts)
+	dbResp := auth.assertLogin(t, origin, dbOpts)
+	sentinelDBErr := errors.New("pg pool timeout")
+	repo.lookupErr = sentinelDBErr
+	if _, _, err := mgr.FinishLogin(ctx, dbCh, dbResp, rpID, origin, "Web", "d", time.Hour); !errors.Is(err, sentinelDBErr) {
+		t.Fatalf("lookup infra error = %v, want %v", err, sentinelDBErr)
+	}
+	repo.lookupErr = nil
+
+	// 8. Challenge pool isolation & DoS resistance:
+	//    Filling loginChallenges returns ErrRateLimited without evicting active login or register challenges.
+	activeRegCh, _, err := mgr.BeginRegistration(ctx, alice, rpID, origin)
+	if err != nil {
+		t.Fatalf("BeginRegistration(isolated): %v", err)
+	}
+	keepLoginCh, keepLoginOpts, err := mgr.BeginLogin(rpID, origin)
+	if err != nil {
+		t.Fatalf("BeginLogin #1: %v", err)
+	}
+	if _, _, err := mgr.BeginLogin(rpID, origin); err != nil {
+		t.Fatalf("BeginLogin #2: %v", err)
+	}
+	if _, _, err := mgr.BeginLogin(rpID, origin); err != nil {
+		t.Fatalf("BeginLogin #3: %v", err)
+	}
+	if _, _, err := mgr.BeginLogin(rpID, origin); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("overflow BeginLogin = %v, want ErrRateLimited", err)
+	}
+	// Existing active login challenge MUST still be valid (was not evicted).
+	if _, _, err := mgr.FinishLogin(ctx, keepLoginCh, auth.assertLogin(t, origin, keepLoginOpts), rpID, origin, "Web", "d-keep", time.Hour); err != nil {
+		t.Fatalf("active login challenge after pool saturation failed: %v", err)
+	}
+	// Existing active registration challenge MUST remain untouched.
+	if _, err := mgr.takeChallenge(activeRegCh, passkeyChallengeRegister); err != nil {
+		t.Fatalf("registration challenge evicted by login pool saturation: %v", err)
+	}
+	// Advance clock to clear the 2 remaining unused login challenges.
 	now = now.Add(6 * time.Minute)
-	if _, _, err := mgr.FinishLogin(ctx, expCh, expResp, rpID, origin, "Web", "d", time.Hour); !errors.Is(err, ErrPasskeyChallengeInvalid) {
-		t.Fatalf("expired challenge error = %v, want ErrPasskeyChallengeInvalid", err)
-	}
 
-	// 7. Disabled user is rejected on Passkey login.
-	if err := svc.DisableUser(ctx, alice.ID); err != nil {
-		t.Fatalf("DisableUser: %v", err)
-	}
-	disCh, disOpts, err := mgr.BeginLogin(rpID, origin)
+	// 9. Cloned authenticator detection (sign_count regression) MUST reject login and flag clone_warning.
+	cloneCh, cloneOpts, err := mgr.BeginLogin(rpID, origin)
 	if err != nil {
-		t.Fatalf("BeginLogin(disabled): %v", err)
+		t.Fatalf("BeginLogin(clone): %v", err)
 	}
-	disResp := auth.assertLogin(t, origin, disOpts)
-	if _, _, err := mgr.FinishLogin(ctx, disCh, disResp, rpID, origin, "Web", "d", time.Hour); !errors.Is(err, ErrDisabled) {
-		t.Fatalf("disabled user passkey login = %v, want ErrDisabled", err)
+	regressed := uint32(1)
+	cloneResp := auth.assertLoginWithOptions(t, origin, cloneOpts, true, &regressed)
+	if _, _, err := mgr.FinishLogin(ctx, cloneCh, cloneResp, rpID, origin, "Web", "d-clone", time.Hour); !errors.Is(err, ErrPasskeyCloned) {
+		t.Fatalf("cloned sign_count login = %v, want ErrPasskeyCloned", err)
 	}
-	if err := svc.EnableUser(ctx, alice.ID); err != nil {
-		t.Fatalf("EnableUser: %v", err)
+	listedCloned, err := svc.ListUserPasskeys(ctx, alice.ID)
+	if err != nil || len(listedCloned) != 1 || !listedCloned[0].CloneWarning || !listedCloned[0].Summary().CloneWarning {
+		t.Fatalf("expected CloneWarning=true after regression, got %+v (%v)", listedCloned, err)
+	}
+	// Subsequent login with the flagged key MUST stay blocked even with a higher counter.
+	cloneCh2, cloneOpts2, err := mgr.BeginLogin(rpID, origin)
+	if err != nil {
+		t.Fatalf("BeginLogin(clone2): %v", err)
+	}
+	higher := uint32(99)
+	if _, _, err := mgr.FinishLogin(ctx, cloneCh2, auth.assertLoginWithOptions(t, origin, cloneOpts2, true, &higher), rpID, origin, "Web", "d-clone2", time.Hour); !errors.Is(err, ErrPasskeyCloned) {
+		t.Fatalf("flagged passkey subsequent login = %v, want ErrPasskeyCloned", err)
 	}
 
-	// 8. Deleting the last Passkey restores native Web password login.
+	// 10. Deleting the last Passkey restores native Web password login.
 	if err := svc.DeleteOwnPasskey(ctx, alice.ID, pk.ID); err != nil {
 		t.Fatalf("DeleteOwnPasskey: %v", err)
 	}
@@ -516,7 +599,7 @@ func TestWebAuthnPasskeyLifecycleAndPasswordlessPolicy(t *testing.T) {
 		t.Fatalf("native Authenticate after deleting last passkey: %v", err)
 	}
 
-	// 9. Admin ClearUserPasskeys recovery restores native Web password login.
+	// 11. Disabled user with Passkey bound returns ErrDisabled on password login (with valid password) and on Passkey login.
 	regCh2, regOpts2, err := mgr.BeginRegistration(ctx, alice, rpID, origin)
 	if err != nil {
 		t.Fatalf("BeginRegistration #2: %v", err)
@@ -525,15 +608,59 @@ func TestWebAuthnPasskeyLifecycleAndPasswordlessPolicy(t *testing.T) {
 	if _, err := mgr.FinishRegistration(ctx, alice, regCh2, "Backup Key", auth2.createCredential(t, origin, regOpts2), rpID, origin); err != nil {
 		t.Fatalf("FinishRegistration #2: %v", err)
 	}
-	if _, _, err := svc.Authenticate(ctx, "alice", "secret-password-1", "Web", "d4", DefaultProtocol, time.Hour); !errors.Is(err, ErrPasskeyRequired) {
-		t.Fatalf("native Authenticate after re-binding = %v, want ErrPasskeyRequired", err)
+	if err := svc.DisableUser(ctx, alice.ID); err != nil {
+		t.Fatalf("DisableUser: %v", err)
 	}
+	if _, _, err := svc.Authenticate(ctx, "alice", "secret-password-1", "Web", "d-dis", DefaultProtocol, time.Hour); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("disabled passkey-user password login = %v, want ErrDisabled", err)
+	}
+	disCh, disOpts, err := mgr.BeginLogin(rpID, origin)
+	if err != nil {
+		t.Fatalf("BeginLogin(disabled): %v", err)
+	}
+	if _, _, err := mgr.FinishLogin(ctx, disCh, auth2.assertLogin(t, origin, disOpts), rpID, origin, "Web", "d-dis2", time.Hour); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("disabled user passkey login = %v, want ErrDisabled", err)
+	}
+	if err := svc.EnableUser(ctx, alice.ID); err != nil {
+		t.Fatalf("EnableUser: %v", err)
+	}
+
+	// 12. Admin ClearUserPasskeys recovery restores native Web password login.
 	cleared, err := svc.ClearUserPasskeys(ctx, alice.ID)
 	if err != nil || cleared != 1 {
 		t.Fatalf("ClearUserPasskeys = (%d, %v), want (1, nil)", cleared, err)
 	}
 	if _, _, err := svc.Authenticate(ctx, "alice", "secret-password-1", "Web", "d5", DefaultProtocol, time.Hour); err != nil {
 		t.Fatalf("native Authenticate after admin clear: %v", err)
+	}
+}
+
+func TestWebAuthnManagerLowercasesConfiguredRPID(t *testing.T) {
+	ctx := context.Background()
+	repo := newMemPasskeyRepo()
+	svc := NewService(repo, WithBcryptCost(bcrypt.MinCost))
+	defer svc.Close()
+
+	mgr := NewWebAuthnManager(WebAuthnConfig{
+		Identity:  svc,
+		RPID:      "Emby.Example.Com",
+		RPOrigins: []string{"https://emby.example.com"},
+	})
+	user, err := svc.CreateUser(ctx, CreateUserInput{
+		Username: "upper-rp",
+		Password: "secret-password-1",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	auth := newSoftWebAuthnAuthenticator(t, "emby.example.com")
+	chID, opts, err := mgr.BeginRegistration(ctx, user, "", "")
+	if err != nil {
+		t.Fatalf("BeginRegistration: %v", err)
+	}
+	if _, err := mgr.FinishRegistration(ctx, user, chID, "Key", auth.createCredential(t, "https://emby.example.com", opts), "", ""); err != nil {
+		t.Fatalf("FinishRegistration with uppercase configured RPID failed: %v", err)
 	}
 }
 
@@ -599,6 +726,15 @@ func TestPG17PasskeyLifecycle(t *testing.T) {
 	listed, err := svc.ListUserPasskeys(ctx, user.ID)
 	if err != nil || len(listed) != 1 || listed[0].ID != pk.ID || listed[0].SignCount != 1 || listed[0].LastUsedAt == nil {
 		t.Fatalf("ListUserPasskeys = (%+v, %v)", listed, err)
+	}
+
+	// Atomic CAS rejects stale/regressed sign_count in PostgreSQL and flags clone_warning.
+	if err := repo.UpdatePasskeyAfterLogin(ctx, pk.ID, 0, 1, false, true, true, true, true, now.Add(time.Second)); !errors.Is(err, ErrPasskeyCloned) {
+		t.Fatalf("stale CAS UpdatePasskeyAfterLogin = %v, want ErrPasskeyCloned", err)
+	}
+	listedAfterClone, err := svc.ListUserPasskeys(ctx, user.ID)
+	if err != nil || len(listedAfterClone) != 1 || !listedAfterClone[0].CloneWarning {
+		t.Fatalf("expected CloneWarning=true in PG after stale CAS, got %+v (%v)", listedAfterClone, err)
 	}
 
 	// Deleting user cascades user_passkeys cleanly.

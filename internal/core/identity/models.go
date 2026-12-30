@@ -18,6 +18,7 @@ var (
 	ErrRateLimited        = errors.New("identity: rate limited")
 	ErrPasskeyRequired    = errors.New("identity: passkey required")
 	ErrPasskeyUnsupported = errors.New("identity: passkeys not supported by repository")
+	ErrPasskeyCloned      = errors.New("identity: passkey clone detected")
 )
 
 // Role defines the normalized RBAC role for a user.
@@ -217,6 +218,7 @@ type PasskeySummary struct {
 	ID             int64      `json:"id"`
 	Name           string     `json:"name"`
 	Transports     []string   `json:"transports,omitempty"`
+	CloneWarning   bool       `json:"clone_warning,omitempty"`
 	BackupEligible bool       `json:"backup_eligible"`
 	BackupState    bool       `json:"backup_state"`
 	CreatedAt      time.Time  `json:"created_at"`
@@ -238,6 +240,7 @@ func (p Passkey) Summary() PasskeySummary {
 		ID:             p.ID,
 		Name:           p.Name,
 		Transports:     transports,
+		CloneWarning:   p.CloneWarning,
 		BackupEligible: p.BackupEligible,
 		BackupState:    p.BackupState,
 		CreatedAt:      p.CreatedAt.UTC(),

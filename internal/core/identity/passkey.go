@@ -18,11 +18,13 @@ import (
 )
 
 const (
-	defaultPasskeyChallengeTTL  = 5 * time.Minute
-	defaultMaxPasskeyChallenges = 2048
-	maxPasskeysPerUser          = 32
-	maxPasskeyNameRunes         = 64
-	passkeyChallengeIDBytes     = 32
+	defaultPasskeyChallengeTTL         = 5 * time.Minute
+	defaultMaxPasskeyLoginChallenges   = 1024
+	defaultMaxPasskeyRegChallenges     = 512
+	defaultMaxPasskeyRegPerUser        = 8
+	maxPasskeysPerUser                 = 32
+	maxPasskeyNameRunes                = 64
+	passkeyChallengeIDBytes            = 32
 )
 
 // Sentinel errors specific to WebAuthn Passkey ceremonies.
@@ -42,7 +44,7 @@ type PasskeyRepository interface {
 	UpdatePasskeyAfterLogin(
 		ctx context.Context,
 		passkeyID int64,
-		signCount uint32,
+		expectedSignCount, nextSignCount uint32,
 		cloneWarning, userPresent, userVerified, backupEligible, backupState bool,
 		usedAt time.Time,
 	) error
@@ -161,12 +163,12 @@ func (s *Service) ClearUserPasskeys(ctx context.Context, userID int64) (int64, e
 }
 
 // AuthenticatePasskey completes a verified WebAuthn Passkey assertion,
-// enforcing disabled account policy, updating authenticator counters/flags, and
-// issuing a standard native auth_sessions token and Principal.
+// enforcing disabled account policy, atomic monotonic sign_count/clone checks,
+// and issuing a standard native auth_sessions token and Principal.
 func (s *Service) AuthenticatePasskey(
 	ctx context.Context,
 	userID, passkeyID int64,
-	signCount uint32,
+	expectedSignCount, nextSignCount uint32,
 	cloneWarning, userPresent, userVerified, backupEligible, backupState bool,
 	clientName, deviceID string,
 	ttl time.Duration,
@@ -187,11 +189,28 @@ func (s *Service) AuthenticatePasskey(
 	}
 
 	now := s.now().UTC()
+	if cloneWarning {
+		_ = pkRepo.UpdatePasskeyAfterLogin(
+			ctx,
+			passkeyID,
+			expectedSignCount,
+			nextSignCount,
+			true,
+			userPresent,
+			userVerified,
+			backupEligible,
+			backupState,
+			now,
+		)
+		return "", Principal{}, ErrPasskeyCloned
+	}
+
 	if err := pkRepo.UpdatePasskeyAfterLogin(
 		ctx,
 		passkeyID,
-		signCount,
-		cloneWarning,
+		expectedSignCount,
+		nextSignCount,
+		false,
 		userPresent,
 		userVerified,
 		backupEligible,
@@ -256,13 +275,14 @@ func NormalizePasskeyName(raw string) string {
 
 // WebAuthnConfig configures the in-process WebAuthn Passkey ceremony manager.
 type WebAuthnConfig struct {
-	Identity      *Service
-	RPDisplayName string
-	RPID          string
-	RPOrigins     []string
-	ChallengeTTL  time.Duration
-	MaxChallenges int
-	Now           func() time.Time
+	Identity              *Service
+	RPDisplayName         string
+	RPID                  string
+	RPOrigins             []string
+	ChallengeTTL          time.Duration
+	MaxLoginChallenges    int
+	MaxRegisterChallenges int
+	Now                   func() time.Time
 }
 
 type passkeyChallengeKind string
@@ -282,18 +302,21 @@ type passkeyChallengeEntry struct {
 }
 
 // WebAuthnManager orchestrates WebAuthn Passkey registration and discoverable
-// passwordless login ceremonies with bounded, single-use in-memory challenges.
+// passwordless login ceremonies with isolated, bounded, single-use in-memory
+// challenge pools.
 type WebAuthnManager struct {
-	identity      *Service
-	rpDisplayName string
-	rpID          string
-	rpOrigins     []string
-	challengeTTL  time.Duration
-	maxChallenges int
-	now           func() time.Time
+	identity              *Service
+	rpDisplayName         string
+	rpID                  string
+	rpOrigins             []string
+	challengeTTL          time.Duration
+	maxLoginChallenges    int
+	maxRegisterChallenges int
+	now                   func() time.Time
 
-	mu         sync.Mutex
-	challenges map[string]passkeyChallengeEntry
+	mu                 sync.Mutex
+	loginChallenges    map[string]passkeyChallengeEntry
+	registerChallenges map[string]passkeyChallengeEntry
 }
 
 // NewWebAuthnManager constructs a WebAuthnManager with safe defaults.
@@ -306,9 +329,13 @@ func NewWebAuthnManager(cfg WebAuthnConfig) *WebAuthnManager {
 	if ttl <= 0 {
 		ttl = defaultPasskeyChallengeTTL
 	}
-	maxCh := cfg.MaxChallenges
-	if maxCh <= 0 {
-		maxCh = defaultMaxPasskeyChallenges
+	maxLogin := cfg.MaxLoginChallenges
+	if maxLogin <= 0 {
+		maxLogin = defaultMaxPasskeyLoginChallenges
+	}
+	maxReg := cfg.MaxRegisterChallenges
+	if maxReg <= 0 {
+		maxReg = defaultMaxPasskeyRegChallenges
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -321,21 +348,23 @@ func NewWebAuthnManager(cfg WebAuthnConfig) *WebAuthnManager {
 		}
 	}
 	return &WebAuthnManager{
-		identity:      cfg.Identity,
-		rpDisplayName: displayName,
-		rpID:          strings.TrimSpace(cfg.RPID),
-		rpOrigins:     origins,
-		challengeTTL:  ttl,
-		maxChallenges: maxCh,
-		now:           nowFn,
-		challenges:    make(map[string]passkeyChallengeEntry),
+		identity:              cfg.Identity,
+		rpDisplayName:         displayName,
+		rpID:                  strings.ToLower(strings.TrimSpace(cfg.RPID)),
+		rpOrigins:             origins,
+		challengeTTL:          ttl,
+		maxLoginChallenges:    maxLogin,
+		maxRegisterChallenges: maxReg,
+		now:                   nowFn,
+		loginChallenges:       make(map[string]passkeyChallengeEntry),
+		registerChallenges:    make(map[string]passkeyChallengeEntry),
 	}
 }
 
 func (m *WebAuthnManager) effectiveRP(reqRPID, reqOrigin string) (string, []string, error) {
 	rpID := m.rpID
 	if rpID == "" {
-		rpID = strings.TrimSpace(reqRPID)
+		rpID = strings.ToLower(strings.TrimSpace(reqRPID))
 	}
 	if rpID == "" || strings.ContainsAny(rpID, " \t\r\n/:@") {
 		return "", nil, ErrPasskeyOriginInvalid
@@ -365,7 +394,7 @@ func (m *WebAuthnManager) newWebAuthn(rpID string, origins []string) (*webauthn.
 		AuthenticatorSelection: protocol.AuthenticatorSelection{
 			RequireResidentKey: &requireRK,
 			ResidentKey:        protocol.ResidentKeyRequirementRequired,
-			UserVerification:   protocol.VerificationPreferred,
+			UserVerification:   protocol.VerificationRequired,
 		},
 	})
 }
@@ -382,25 +411,43 @@ func (m *WebAuthnManager) putChallenge(entry passkeyChallengeEntry) (string, err
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	for k, v := range m.challenges {
+	pool := m.loginChallenges
+	maxCap := m.maxLoginChallenges
+	if entry.kind == passkeyChallengeRegister {
+		pool = m.registerChallenges
+		maxCap = m.maxRegisterChallenges
+	}
+
+	for k, v := range pool {
 		if !now.Before(v.expiresAt) {
-			delete(m.challenges, k)
+			delete(pool, k)
 		}
 	}
-	if len(m.challenges) >= m.maxChallenges {
-		var oldestKey string
-		var oldestExp time.Time
-		for k, v := range m.challenges {
-			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
-				oldestKey = k
-				oldestExp = v.expiresAt
+
+	if entry.kind == passkeyChallengeRegister {
+		userCount := 0
+		var oldestUserKey string
+		var oldestUserExp time.Time
+		for k, v := range pool {
+			if v.userID == entry.userID {
+				userCount++
+				if oldestUserKey == "" || v.expiresAt.Before(oldestUserExp) {
+					oldestUserKey = k
+					oldestUserExp = v.expiresAt
+				}
 			}
 		}
-		if oldestKey != "" {
-			delete(m.challenges, oldestKey)
+		if userCount >= defaultMaxPasskeyRegPerUser && oldestUserKey != "" {
+			delete(pool, oldestUserKey)
 		}
 	}
-	m.challenges[id] = entry
+
+	// Refuse new challenges when the pool is full of active unexpired ceremonies
+	// rather than evicting legitimate in-flight challenges.
+	if len(pool) >= maxCap {
+		return "", ErrRateLimited
+	}
+	pool[id] = entry
 	return id, nil
 }
 
@@ -412,9 +459,13 @@ func (m *WebAuthnManager) takeChallenge(id string, expectedKind passkeyChallenge
 	now := m.now().UTC()
 
 	m.mu.Lock()
-	entry, ok := m.challenges[id]
+	pool := m.loginChallenges
+	if expectedKind == passkeyChallengeRegister {
+		pool = m.registerChallenges
+	}
+	entry, ok := pool[id]
 	if ok {
-		delete(m.challenges, id)
+		delete(pool, id)
 	}
 	m.mu.Unlock()
 
@@ -570,7 +621,7 @@ func (m *WebAuthnManager) BeginLogin(reqRPID, reqOrigin string) (string, json.Ra
 	}
 
 	assertion, sessData, err := wa.BeginDiscoverableLogin(
-		webauthn.WithUserVerification(protocol.VerificationPreferred),
+		webauthn.WithUserVerification(protocol.VerificationRequired),
 	)
 	if err != nil {
 		return "", nil, fmt.Errorf("identity: begin passkey login: %w", err)
@@ -623,14 +674,18 @@ func (m *WebAuthnManager) FinishLogin(
 		return "", Principal{}, fmt.Errorf("%w: %v", ErrUnauthorized, err)
 	}
 
-	var matchedPasskey Passkey
-	var matchedUser User
+	var (
+		matchedPasskey Passkey
+		matchedUser    User
+		lookupInfraErr error
+	)
 	handler := func(rawID, userHandle []byte) (webauthn.User, error) {
 		pk, u, lookupErr := m.identity.GetPasskeyByCredentialID(ctx, rawID)
 		if lookupErr != nil {
 			if errors.Is(lookupErr, ErrNotFound) {
 				return nil, ErrUnauthorized
 			}
+			lookupInfraErr = lookupErr
 			return nil, lookupErr
 		}
 		if len(userHandle) > 0 {
@@ -646,18 +701,23 @@ func (m *WebAuthnManager) FinishLogin(
 
 	_, cred, err := wa.ValidatePasskeyLogin(handler, entry.sessionData, parsed)
 	if err != nil {
+		if lookupInfraErr != nil {
+			return "", Principal{}, lookupInfraErr
+		}
 		return "", Principal{}, fmt.Errorf("%w: %v", ErrUnauthorized, err)
 	}
 	if matchedPasskey.ID <= 0 || matchedUser.ID <= 0 {
 		return "", Principal{}, ErrUnauthorized
 	}
 
+	cloneDetected := matchedPasskey.CloneWarning || cred.Authenticator.CloneWarning
 	return m.identity.AuthenticatePasskey(
 		ctx,
 		matchedUser.ID,
 		matchedPasskey.ID,
+		matchedPasskey.SignCount,
 		cred.Authenticator.SignCount,
-		cred.Authenticator.CloneWarning,
+		cloneDetected,
 		cred.Flags.UserPresent,
 		cred.Flags.UserVerified,
 		cred.Flags.BackupEligible,

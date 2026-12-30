@@ -1,5 +1,9 @@
 import { useState, type FormEvent } from 'react';
-import { isPasskeyCancelledError, isPasskeySupported } from '@goby/shared/passkey';
+import {
+  isPasskeyCancelledError,
+  isPasskeySupported,
+  isPasskeyUnsupportedError,
+} from '@goby/shared/passkey';
 import { api, NativeApiError, type PlayerAuthSession } from '../lib/api.ts';
 import { Icon } from '../components/Icons';
 import '../styles/login-handoff.css';
@@ -51,14 +55,16 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
     } catch (err) {
       if (isPasskeyCancelledError(err)) {
         setError('已取消 Passkey 验证。');
+      } else if (isPasskeyUnsupportedError(err)) {
+        setError('当前浏览器或访问地址不支持 Passkey。');
+      } else if (err instanceof NativeApiError && err.status === 403 && err.code === 'passkey_cloned') {
+        setError('检测到该 Passkey 计数器异常（疑似克隆密钥），请联系管理员清除并重新绑定。');
       } else if (err instanceof NativeApiError && err.status === 403) {
         setError('账号已停用，无法登录。');
       } else if (err instanceof NativeApiError && err.status === 429) {
         setError('登录尝试过于频繁，请稍后再试。');
       } else if (err instanceof NativeApiError && err.status === 401) {
         setError('Passkey 验证未通过，请确认该通行密钥已绑定到此服务器。');
-      } else if (err instanceof Error && err.message) {
-        setError(err.message);
       } else {
         setError('无法完成 Passkey 登录，请稍后重试。');
       }

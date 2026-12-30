@@ -93,6 +93,26 @@ func (m TrustedProxyMatcher) IsSecureRequest(r *http.Request) bool {
 	return strings.EqualFold(rightmostForwardedProto(r), "https")
 }
 
+// EffectiveHost returns the public request host for r, honoring the rightmost
+// X-Forwarded-Host header strictly when r.RemoteAddr matches a trusted proxy.
+func (m TrustedProxyMatcher) EffectiveHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if m.ContainsRequest(r) {
+		if fh := rightmostForwardedHost(r); fh != "" {
+			return fh
+		}
+	}
+	if h := strings.TrimSpace(r.Host); h != "" {
+		return h
+	}
+	if r.URL != nil {
+		return strings.TrimSpace(r.URL.Host)
+	}
+	return ""
+}
+
 // SetSessionCookie writes the HttpOnly, SameSite=Lax goby_session cookie on w,
 // computing Secure from direct TLS or trusted reverse-proxy X-Forwarded-Proto.
 func (m TrustedProxyMatcher) SetSessionCookie(w http.ResponseWriter, r *http.Request, token string, ttl time.Duration) {
@@ -107,6 +127,19 @@ func (m TrustedProxyMatcher) ClearSessionCookie(w http.ResponseWriter, r *http.R
 
 func rightmostForwardedProto(r *http.Request) string {
 	vals := r.Header.Values("X-Forwarded-Proto")
+	for i := len(vals) - 1; i >= 0; i-- {
+		parts := strings.Split(vals[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			if p := strings.TrimSpace(parts[j]); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func rightmostForwardedHost(r *http.Request) string {
+	vals := r.Header.Values("X-Forwarded-Host")
 	for i := len(vals) - 1; i >= 0; i-- {
 		parts := strings.Split(vals[i], ",")
 		for j := len(parts) - 1; j >= 0; j-- {
@@ -285,10 +318,7 @@ func matchesRequestOrigin(rawURL string, r *http.Request, strictOrigin bool, tru
 	if trusted.IsSecureRequest(r) {
 		reqScheme = "https"
 	}
-	reqHost := strings.TrimSpace(r.Host)
-	if reqHost == "" && r.URL != nil {
-		reqHost = strings.TrimSpace(r.URL.Host)
-	}
+	reqHost := trusted.EffectiveHost(r)
 	wantHost, wantPort, ok := normalizeHostPort(reqScheme, reqHost)
 	if !ok {
 		return false
@@ -409,6 +439,13 @@ func (a Authenticator) requireAuthWithExtractor(extract func(*http.Request) (str
 			default:
 				WriteError(w, http.StatusInternalServerError, "internal_error", "authentication failed")
 			}
+			return
+		}
+		// Keep third-party compatibility protocol tokens (e.g. Emby) isolated from
+		// native /api/v1 and /admin/v1 endpoints so Emby password auth cannot
+		// bypass Web Passkey enforcement or manage Passkey credentials.
+		if proto := strings.TrimSpace(principal.Protocol); proto != "" && !strings.EqualFold(proto, identity.DefaultProtocol) {
+			WriteError(w, http.StatusUnauthorized, "unauthorized", "session protocol not allowed on native endpoints")
 			return
 		}
 		next(w, r, principal, fromCookie)

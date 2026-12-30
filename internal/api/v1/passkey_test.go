@@ -101,15 +101,31 @@ func (r *passkeyMemRepo) HasUserPasskeys(_ context.Context, userID int64) (bool,
 	return false, nil
 }
 
-func (r *passkeyMemRepo) UpdatePasskeyAfterLogin(_ context.Context, passkeyID int64, signCount uint32, cloneWarning, userPresent, userVerified, backupEligible, backupState bool, usedAt time.Time) error {
+func (r *passkeyMemRepo) UpdatePasskeyAfterLogin(_ context.Context, passkeyID int64, expectedSignCount, nextSignCount uint32, cloneWarning, userPresent, userVerified, backupEligible, backupState bool, usedAt time.Time) error {
 	r.pkMu.Lock()
 	defer r.pkMu.Unlock()
 	pk, ok := r.passkeys[passkeyID]
 	if !ok {
 		return identity.ErrNotFound
 	}
-	pk.SignCount = signCount
-	pk.CloneWarning = pk.CloneWarning || cloneWarning
+	if cloneWarning {
+		pk.CloneWarning = true
+		r.passkeys[passkeyID] = pk
+		return nil
+	}
+	if pk.CloneWarning {
+		return identity.ErrPasskeyCloned
+	}
+	zeroSynced := pk.SignCount == 0 && nextSignCount == 0
+	monotonic := pk.SignCount == expectedSignCount && nextSignCount > pk.SignCount
+	if !zeroSynced && !monotonic {
+		if nextSignCount <= pk.SignCount && (pk.SignCount > 0 || nextSignCount > 0) {
+			pk.CloneWarning = true
+			r.passkeys[passkeyID] = pk
+		}
+		return identity.ErrPasskeyCloned
+	}
+	pk.SignCount = nextSignCount
 	pk.UserPresent = userPresent
 	pk.UserVerified = pk.UserVerified || userVerified
 	pk.BackupEligible = backupEligible
@@ -360,10 +376,47 @@ func TestPasskeyHTTPFlowAndAdminRecovery(t *testing.T) {
 		t.Fatalf("decode login response: %v", err)
 	}
 
-	// 2. Begin + finish Passkey registration behind trusted reverse proxy.
-	recRegBegin := doReq(v1Routes, http.MethodPost, "/api/v1/auth/me/passkeys/register/begin", initialSession.AccessToken, map[string]any{})
+	// 2. Cookie-authenticated Passkey registration behind Host-rewriting trusted proxy
+	//    verifies CSRF origin check honors X-Forwarded-Host (same-origin allowed, cross-origin rejected).
+	var sessionCookie *http.Cookie
+	for _, c := range recLogin.Result().Cookies() {
+		if c.Name == httpedge.SessionCookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("missing %s cookie on initial login", httpedge.SessionCookieName)
+	}
+
+	doCookieReq := func(handler http.Handler, method, path, originHdr string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.RemoteAddr = "10.0.1.2:44321"
+		req.Host = "10.0.1.3:8096"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "emby.zshrc.dev")
+		req.Header.Set("X-Forwarded-For", "198.51.100.77")
+		if originHdr != "" {
+			req.Header.Set("Origin", originHdr)
+		}
+		req.AddCookie(sessionCookie)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	recEvilCSRF := doCookieReq(v1Routes, http.MethodPost, "/api/v1/auth/me/passkeys/register/begin", "https://evil.example.com", map[string]any{})
+	if recEvilCSRF.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin cookie register/begin = %d, want 403", recEvilCSRF.Code)
+	}
+
+	recRegBegin := doCookieReq(v1Routes, http.MethodPost, "/api/v1/auth/me/passkeys/register/begin", "https://emby.zshrc.dev", map[string]any{})
 	if recRegBegin.Code != http.StatusOK {
-		t.Fatalf("register/begin = %d (%s), want 200", recRegBegin.Code, recRegBegin.Body.String())
+		t.Fatalf("cookie register/begin behind X-Forwarded-Host = %d (%s), want 200", recRegBegin.Code, recRegBegin.Body.String())
 	}
 	var regChallenge apiv1.PasskeyChallengeResponse
 	if err := json.Unmarshal(recRegBegin.Body.Bytes(), &regChallenge); err != nil {
@@ -373,9 +426,20 @@ func TestPasskeyHTTPFlowAndAdminRecovery(t *testing.T) {
 		t.Fatalf("expected derived rpId emby.zshrc.dev in options, got %s", string(regChallenge.Options))
 	}
 
+	// 2b. Invalid registration challenge on authenticated endpoint MUST return 400 (NOT 401)
+	//     so the browser's active session is never cleared.
+	recRegBadCh := doCookieReq(v1Routes, http.MethodPost, "/api/v1/auth/me/passkeys/register/finish", "https://emby.zshrc.dev", map[string]any{
+		"challenge_id": "nonexistent-challenge",
+		"name":         "Bad",
+		"credential":   json.RawMessage(`{}`),
+	})
+	if recRegBadCh.Code != http.StatusBadRequest {
+		t.Fatalf("invalid register/finish challenge = %d (%s), want 400", recRegBadCh.Code, recRegBadCh.Body.String())
+	}
+
 	auth := newAPISoftAuthenticator(t)
 	credJSON := auth.create(t, "https://emby.zshrc.dev", regChallenge.Options)
-	recRegFinish := doReq(v1Routes, http.MethodPost, "/api/v1/auth/me/passkeys/register/finish", initialSession.AccessToken, map[string]any{
+	recRegFinish := doCookieReq(v1Routes, http.MethodPost, "/api/v1/auth/me/passkeys/register/finish", "https://emby.zshrc.dev", map[string]any{
 		"challenge_id": regChallenge.ChallengeID,
 		"name":         "MacBook Pro",
 		"credential":   json.RawMessage(credJSON),
@@ -391,7 +455,16 @@ func TestPasskeyHTTPFlowAndAdminRecovery(t *testing.T) {
 		t.Fatalf("unexpected created passkey: %+v", createdPK)
 	}
 
-	// 3. Native Web password login is now blocked with 403 passkey_required.
+	// 3. Anti-enumeration & Web passwordless enforcement:
+	//    - Wrong password -> 401 unauthorized (does not leak passkey_required).
+	//    - Correct password -> 403 passkey_required.
+	recWrongPW := doReq(v1Routes, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"username": "admin",
+		"password": "wrong-password",
+	})
+	if recWrongPW.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong password on passkey user = %d (%s), want 401", recWrongPW.Code, recWrongPW.Body.String())
+	}
 	recBlocked := doReq(v1Routes, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
 		"username": "admin",
 		"password": "admin-password-1",
@@ -402,6 +475,22 @@ func TestPasskeyHTTPFlowAndAdminRecovery(t *testing.T) {
 	var errEnv httpedge.ErrorEnvelope
 	if err := json.Unmarshal(recBlocked.Body.Bytes(), &errEnv); err != nil || errEnv.Error.Code != "passkey_required" {
 		t.Fatalf("expected passkey_required error envelope, got %s", recBlocked.Body.String())
+	}
+
+	// 3b. CRITICAL: Emby password token MUST NOT be accepted on /api/v1/* or /admin/v1/*.
+	embyTok, _, err := idSvc.Authenticate(context.Background(), "admin", "admin-password-1", "Infuse", "apple-tv", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("emby Authenticate: %v", err)
+	}
+	uidPath := "/admin/v1/users/" + strconv.FormatInt(adminUser.ID, 10) + "/passkeys"
+	if rec := doReq(v1Routes, http.MethodGet, "/api/v1/auth/me/passkeys", embyTok, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("emby token on /api/v1/auth/me/passkeys = %d, want 401", rec.Code)
+	}
+	if rec := doReq(v1Routes, http.MethodDelete, "/api/v1/auth/me/passkeys/"+strconv.FormatInt(createdPK.ID, 10), embyTok, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("emby token on DELETE own passkey = %d, want 401", rec.Code)
+	}
+	if rec := doReq(adminRoutes, http.MethodDelete, uidPath, embyTok, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("emby token on /admin/v1 clear passkeys = %d, want 401", rec.Code)
 	}
 
 	// 4. Passwordless Passkey login succeeds and sets Secure HttpOnly session cookie.
@@ -441,7 +530,6 @@ func TestPasskeyHTTPFlowAndAdminRecovery(t *testing.T) {
 	}
 
 	// 5. Admin inspects and clears user's Passkeys -> password login is restored.
-	uidPath := "/admin/v1/users/" + strconv.FormatInt(adminUser.ID, 10) + "/passkeys"
 	recAdminList := doReq(adminRoutes, http.MethodGet, uidPath, pkSession.AccessToken, nil)
 	if recAdminList.Code != http.StatusOK {
 		t.Fatalf("admin list passkeys = %d (%s), want 200", recAdminList.Code, recAdminList.Body.String())
@@ -456,6 +544,8 @@ func TestPasskeyHTTPFlowAndAdminRecovery(t *testing.T) {
 		t.Fatalf("admin clear passkeys = %d (%s), want 204", recAdminClear.Code, recAdminClear.Body.String())
 	}
 
+	// Advance clock past previous failed password attempts window so clean restore check runs.
+	now = now.Add(6 * time.Minute)
 	recRestored := doReq(v1Routes, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
 		"username": "admin",
 		"password": "admin-password-1",
@@ -464,7 +554,18 @@ func TestPasskeyHTTPFlowAndAdminRecovery(t *testing.T) {
 		t.Fatalf("password login after admin clear = %d (%s), want 200", recRestored.Code, recRestored.Body.String())
 	}
 
-	// 6. Repeated invalid Passkey login finish attempts trigger 429 rate limiting.
+	// 6. Per-IP rate limiting on unauthenticated POST /api/v1/auth/passkeys/login/begin.
+	for i := 0; i < 20; i++ {
+		if rec := doReq(v1Routes, http.MethodPost, "/api/v1/auth/passkeys/login/begin", "", nil); rec.Code != http.StatusOK {
+			t.Fatalf("login/begin #%d = %d, want 200", i+1, rec.Code)
+		}
+	}
+	recBeginLimited := doReq(v1Routes, http.MethodPost, "/api/v1/auth/passkeys/login/begin", "", nil)
+	if recBeginLimited.Code != http.StatusTooManyRequests || recBeginLimited.Header().Get("Retry-After") == "" {
+		t.Fatalf("21st login/begin = %d (Retry-After=%q), want 429 with Retry-After", recBeginLimited.Code, recBeginLimited.Header().Get("Retry-After"))
+	}
+
+	// 7. Repeated invalid Passkey login finish attempts trigger 429 rate limiting.
 	for i := 0; i < 3; i++ {
 		recBad := doReq(v1Routes, http.MethodPost, "/api/v1/auth/passkeys/login/finish", "", map[string]any{
 			"challenge_id": "invalid-challenge",

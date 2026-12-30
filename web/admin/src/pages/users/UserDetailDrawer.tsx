@@ -61,6 +61,7 @@ export interface UserDetailDrawerProps {
   // Tab 4: Password & Passkeys
   passkeys: PasskeySummary[];
   passkeysLoaded: boolean;
+  passkeysError: string | null;
   loadingPasskeys: boolean;
   clearingPasskeys: boolean;
   onRefreshPasskeys: (userId: number) => void;
@@ -105,6 +106,7 @@ export function UserDetailDrawer({
   onRequestManualRevoke,
   passkeys,
   passkeysLoaded,
+  passkeysError,
   loadingPasskeys,
   clearingPasskeys,
   onRefreshPasskeys,
@@ -418,13 +420,20 @@ export function UserDetailDrawer({
                         已绑定 {passkeys.length} 个
                       </span>
                     )}
+                    {passkeysLoaded && passkeys.some((pk) => pk.clone_warning) && (
+                      <span className="badge badge-warn" style={{ marginLeft: 6 }}>
+                        检测到计数异常
+                      </span>
+                    )}
                   </strong>
                   <small>
                     {loadingPasskeys && !passkeysLoaded
                       ? '正在读取 Passkey 状态…'
-                      : passkeys.length > 0
-                        ? `该用户已启用网页端无密码登录（${passkeys.map((pk) => pk.name).join('、')}）。如设备丢失无法登录，可清除全部 Passkey 以恢复网页密码登录。`
-                        : '该用户尚未绑定 Passkey，当前网页端使用密码登录。'}
+                      : passkeysError || !passkeysLoaded
+                        ? '无法读取 Passkey 状态，请点击右侧「刷新」重试。'
+                        : passkeys.length > 0
+                          ? `该用户已启用网页端无密码登录（${passkeys.map((pk) => pk.name).join('、')}）。如设备丢失或密钥异常无法登录，可清除全部 Passkey 以恢复网页密码登录。`
+                          : '该用户尚未绑定 Passkey，当前网页端使用密码登录。'}
                   </small>
                 </div>
                 <div className="action-row">

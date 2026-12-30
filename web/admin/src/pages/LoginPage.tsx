@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { isPasskeyCancelledError, isPasskeySupported } from '@goby/shared/passkey';
+import {
+  isPasskeyCancelledError,
+  isPasskeySupported,
+  isPasskeyUnsupportedError,
+} from '@goby/shared/passkey';
 import gobyIcon from '../assets/goby.svg';
 import { AdminApiError } from '../api/adminClient';
 import type { AdminClient, HealthResponse, LoginResponse } from '../api/adminClient';
@@ -83,14 +87,16 @@ export function LoginPage({
     } catch (err: unknown) {
       if (isPasskeyCancelledError(err)) {
         setError('已取消 Passkey 验证。');
+      } else if (isPasskeyUnsupportedError(err)) {
+        setError('当前浏览器或访问地址不支持 Passkey。');
       } else if (err instanceof AdminApiError) {
         if (err.status === 401) {
           setError('Passkey 验证未通过，请确认该通行密钥已绑定到此服务器。');
+        } else if (err.status === 403 && err.code === 'passkey_cloned') {
+          setError('检测到该 Passkey 计数器异常（疑似克隆密钥），请联系管理员清除并重新绑定。');
         } else {
           setError(err.message);
         }
-      } else if (err instanceof Error) {
-        setError(err.message);
       } else {
         setError('无法完成 Passkey 登录，请稍后重试。');
       }

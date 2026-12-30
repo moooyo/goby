@@ -43,6 +43,22 @@ export function isPasskeyCancelledError(err: unknown): boolean {
   return name === 'AbortError' || name === 'NotAllowedError';
 }
 
+export function isPasskeyAlreadyRegisteredError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const name = 'name' in err ? String((err as { name?: unknown }).name ?? '') : '';
+  return name === 'InvalidStateError';
+}
+
+export function isPasskeyUnsupportedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const name = 'name' in err ? String((err as { name?: unknown }).name ?? '') : '';
+  return name === 'PasskeyUnsupportedError';
+}
+
 function unwrapPublicKeyOptions(raw: Record<string, unknown>): Record<string, unknown> {
   const inner = raw.publicKey;
   if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
@@ -176,12 +192,14 @@ export async function createPasskeyCredential(
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   if (!isPasskeySupported()) {
-    throw new Error('当前浏览器或访问地址不支持 Passkey。');
+    throw Object.assign(new Error('WebAuthn passkeys are not supported in this browser context.'), {
+      name: 'PasskeyUnsupportedError',
+    });
   }
   const publicKey = prepareCreationOptions(options);
   const created = await navigator.credentials.create({ publicKey, signal });
   if (!created || created.type !== 'public-key') {
-    throw new Error('未能创建 Passkey 凭据。');
+    throw new Error('Failed to create passkey credential.');
   }
   return serializeCreationCredential(created as PublicKeyCredential);
 }
@@ -191,12 +209,14 @@ export async function getPasskeyCredential(
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   if (!isPasskeySupported()) {
-    throw new Error('当前浏览器或访问地址不支持 Passkey。');
+    throw Object.assign(new Error('WebAuthn passkeys are not supported in this browser context.'), {
+      name: 'PasskeyUnsupportedError',
+    });
   }
   const publicKey = prepareRequestOptions(options);
   const assertion = await navigator.credentials.get({ publicKey, signal });
   if (!assertion || assertion.type !== 'public-key') {
-    throw new Error('未能获取 Passkey 凭据。');
+    throw new Error('Failed to obtain passkey assertion.');
   }
   return serializeAssertionCredential(assertion as PublicKeyCredential);
 }

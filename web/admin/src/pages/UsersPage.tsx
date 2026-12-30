@@ -99,6 +99,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   const [resettingPassword, setResettingPassword] = useState(false);
   const [passwordResetNonce, setPasswordResetNonce] = useState(0);
   const [passkeysByUser, setPasskeysByUser] = useState<Record<number, PasskeySummary[]>>({});
+  const [passkeysErrorByUser, setPasskeysErrorByUser] = useState<Record<number, string>>({});
   const [loadingPasskeysUserId, setLoadingPasskeysUserId] = useState<number | null>(null);
   const [clearingPasskeys, setClearingPasskeys] = useState(false);
 
@@ -293,6 +294,12 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       passkeysAbortRef.current = controller;
       const reqSeq = ++passkeysReqSeqRef.current;
       setLoadingPasskeysUserId(userId);
+      setPasskeysErrorByUser((prev) => {
+        if (!(userId in prev)) return prev;
+        const next = { ...prev };
+        delete next[userId];
+        return next;
+      });
       try {
         const res = await client.listUserPasskeys(userId, controller.signal);
         if (!mountedRef.current || reqSeq !== passkeysReqSeqRef.current || controller.signal.aborted) {
@@ -304,6 +311,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
           return;
         }
         const msg = err instanceof Error ? err.message : '加载 Passkey 状态失败。';
+        setPasskeysErrorByUser((prev) => ({ ...prev, [userId]: msg }));
         pushToast('err', msg);
       } finally {
         if (mountedRef.current && reqSeq === passkeysReqSeqRef.current) {
@@ -328,6 +336,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
       }
     } catch (err: unknown) {
       if (!mountedRef.current) return;
+      setPendingConfirm(null);
       const msg = err instanceof Error ? err.message : '清除 Passkey 失败。';
       pushToast('err', msg);
     } finally {
@@ -846,6 +855,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
   const editingSessionsLoaded = Boolean(editingUser && editingUser.id in sessionsByUser);
   const editingPasskeys = editingUser ? (passkeysByUser[editingUser.id] ?? []) : [];
   const editingPasskeysLoaded = Boolean(editingUser && editingUser.id in passkeysByUser);
+  const editingPasskeysError = editingUser ? (passkeysErrorByUser[editingUser.id] ?? null) : null;
 
   return (
     <section className="page">
@@ -1059,6 +1069,7 @@ export function UsersPage({ client, currentUserId }: UsersPageProps) {
         }
         passkeys={editingPasskeys}
         passkeysLoaded={editingPasskeysLoaded}
+        passkeysError={editingPasskeysError}
         loadingPasskeys={Boolean(editingUser && loadingPasskeysUserId === editingUser.id)}
         clearingPasskeys={clearingPasskeys}
         onRefreshPasskeys={(uid) => void loadUserPasskeys(uid)}

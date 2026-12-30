@@ -3,7 +3,9 @@ import test from 'node:test';
 
 import {
   base64UrlToUint8Array,
+  isPasskeyAlreadyRegisteredError,
   isPasskeyCancelledError,
+  isPasskeyUnsupportedError,
   prepareCreationOptions,
   prepareRequestOptions,
   serializeAssertionCredential,
@@ -111,12 +113,18 @@ test('serializeCreationCredential and serializeAssertionCredential emit base64ur
   assert.equal(resp.userHandle, uint8ArrayToBase64Url(userHandle));
 });
 
-test('isPasskeyCancelledError identifies AbortError and NotAllowedError', () => {
+test('isPasskeyCancelledError, isPasskeyAlreadyRegisteredError, and isPasskeyUnsupportedError classify DOM errors', () => {
   const abort = Object.assign(new Error('aborted'), { name: 'AbortError' });
   const denied = Object.assign(new Error('cancelled'), { name: 'NotAllowedError' });
+  const dup = Object.assign(new Error('already registered'), { name: 'InvalidStateError' });
+  const unsupported = Object.assign(new Error('unsupported'), { name: 'PasskeyUnsupportedError' });
   const other = new Error('network failed');
 
   assert.equal(isPasskeyCancelledError(abort), true);
   assert.equal(isPasskeyCancelledError(denied), true);
   assert.equal(isPasskeyCancelledError(other), false);
+  assert.equal(isPasskeyAlreadyRegisteredError(dup), true);
+  assert.equal(isPasskeyAlreadyRegisteredError(other), false);
+  assert.equal(isPasskeyUnsupportedError(unsupported), true);
+  assert.equal(isPasskeyUnsupportedError(other), false);
 });

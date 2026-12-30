@@ -987,8 +987,17 @@ func (s *Service) Authenticate(
 		return "", Principal{}, err
 	}
 
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
+		return "", Principal{}, ErrUnauthorized
+	}
+	if user.Disabled {
+		return "", Principal{}, ErrDisabled
+	}
+
 	// Native Web accounts with bound passkeys enforce passwordless sign-in;
-	// third-party compatibility protocols (e.g. Emby) keep password auth working.
+	// checked after bcrypt and disabled checks to avoid leaking username or
+	// passkey-enrollment status to unauthenticated callers. Third-party
+	// compatibility protocols (e.g. Emby) keep password auth working.
 	if protocol == DefaultProtocol {
 		hasPasskeys, pkErr := s.HasUserPasskeys(ctx, user.ID)
 		if pkErr != nil {
@@ -997,13 +1006,6 @@ func (s *Service) Authenticate(
 		if hasPasskeys {
 			return "", Principal{}, ErrPasskeyRequired
 		}
-	}
-
-	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
-		return "", Principal{}, ErrUnauthorized
-	}
-	if user.Disabled {
-		return "", Principal{}, ErrDisabled
 	}
 
 	now := s.now().UTC()

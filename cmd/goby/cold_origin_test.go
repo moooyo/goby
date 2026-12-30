@@ -436,7 +436,7 @@ func TestSteadyStateZeroColdOriginAccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
-	tok, principal, err := node.Identity().Authenticate(ctx, "admin", "AdminPassword123!", "cold-origin-test", "dev-1", "v1", time.Hour)
+	tok, principal, err := node.Identity().Authenticate(ctx, "admin", "AdminPassword123!", "cold-origin-test", "dev-1", identity.DefaultProtocol, time.Hour)
 	if err != nil {
 		t.Fatalf("Authenticate: %v", err)
 	}
