@@ -418,3 +418,97 @@ func TestReidentifyItemPopulatesSeasonEpisodeFromOrderings(t *testing.T) {
 		t.Fatalf("season reidentify req = %+v, want SeasonNumber=2 EpisodeNumber=0 ItemID=202", prov.lastReq)
 	}
 }
+
+func TestMetadataScrapeSweeperInvalidTargetAndFailFastAuthOrCircuitOpen(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. ErrInvalidScrapeTarget clears pending immediately with 0 retries.
+	t.Run("invalid_target_marks_done", func(t *testing.T) {
+		repo := &fakeMetaScrapeRepo{
+			now: time.Now(),
+			rows: []*fakeMetaScrapeRow{
+				{item: PendingMetadataScrapeItem{ItemID: 1, Kind: "episode", Title: "Bad Ep", EpisodeNumber: 0}, pending: true},
+				{item: PendingMetadataScrapeItem{ItemID: 2, Kind: "movie", Title: "Good Movie"}, pending: true},
+			},
+		}
+		sweeper := NewMetadataScrapeSweeper(repo, MetadataScrapeSweeperConfig{
+			BatchSize:   8,
+			Concurrency: 1,
+			Process: func(_ context.Context, item PendingMetadataScrapeItem) error {
+				if item.ItemID == 1 {
+					return ErrInvalidScrapeTarget
+				}
+				return nil
+			},
+		})
+		processed, nextID, more, err := sweeper.SweepOnce(ctx, 0)
+		if err != nil || processed != 2 || nextID != 2 || more {
+			t.Fatalf("SweepOnce = (%d, %d, %v, %v), want (2, 2, false, nil)", processed, nextID, more, err)
+		}
+		if repo.rows[0].pending || repo.markDoneCalls != 1 || len(repo.retries) != 0 {
+			t.Fatalf("invalid target state: pending=%v markDone=%d retries=%v",
+				repo.rows[0].pending, repo.markDoneCalls, repo.retries)
+		}
+	})
+
+	// 2. ErrProviderAuth stops the rest of the current sweep batch immediately.
+	t.Run("provider_auth_aborts_batch", func(t *testing.T) {
+		repo := &fakeMetaScrapeRepo{now: time.Now()}
+		for id := int64(1); id <= 6; id++ {
+			repo.rows = append(repo.rows, &fakeMetaScrapeRow{
+				item:    PendingMetadataScrapeItem{ItemID: id, Kind: "movie", Title: "Movie"},
+				pending: true,
+			})
+		}
+		var calls atomic.Int32
+		sweeper := NewMetadataScrapeSweeper(repo, MetadataScrapeSweeperConfig{
+			BatchSize:   6,
+			Concurrency: 1,
+			Process: func(_ context.Context, item PendingMetadataScrapeItem) error {
+				calls.Add(1)
+				if item.ItemID == 2 {
+					return ErrProviderAuth
+				}
+				return nil
+			},
+		})
+		processed, nextID, more, err := sweeper.SweepOnce(ctx, 0)
+		if !errors.Is(err, ErrProviderAuth) || !more || processed != 1 || nextID != 2 {
+			t.Fatalf("SweepOnce = (%d, %d, %v, %v), want (1, 2, true, ErrProviderAuth)", processed, nextID, more, err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected sweep to stop after auth failure on item 2, got %d Process calls", calls.Load())
+		}
+	})
+
+	// 3. ErrProviderCircuitOpen stops the batch immediately without burning attempts or advancing past the un-run item.
+	t.Run("circuit_open_aborts_batch_without_burning_attempts", func(t *testing.T) {
+		repo := &fakeMetaScrapeRepo{now: time.Now()}
+		for id := int64(10); id <= 50; id += 10 {
+			repo.rows = append(repo.rows, &fakeMetaScrapeRow{
+				item:    PendingMetadataScrapeItem{ItemID: id, Kind: "movie", Title: "Movie"},
+				pending: true,
+			})
+		}
+		var calls atomic.Int32
+		sweeper := NewMetadataScrapeSweeper(repo, MetadataScrapeSweeperConfig{
+			BatchSize:   5,
+			Concurrency: 4,
+			Process: func(_ context.Context, _ PendingMetadataScrapeItem) error {
+				calls.Add(1)
+				return ErrProviderCircuitOpen
+			},
+		})
+		processed, nextID, more, err := sweeper.SweepOnce(ctx, 0)
+		if !errors.Is(err, ErrProviderCircuitOpen) || !more || processed != 0 || nextID != 0 {
+			t.Fatalf("SweepOnce = (%d, %d, %v, %v), want (0, 0, true, ErrProviderCircuitOpen)", processed, nextID, more, err)
+		}
+		if len(repo.retries) != 0 {
+			t.Fatalf("circuit-open should not burn retry attempts, got retries=%v", repo.retries)
+		}
+		if calls.Load() > 4 {
+			t.Fatalf("expected concurrent workers to halt on ErrProviderCircuitOpen, got %d calls", calls.Load())
+		}
+	})
+}
+

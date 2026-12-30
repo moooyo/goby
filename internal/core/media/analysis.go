@@ -42,6 +42,7 @@ type ProbeFlightResult struct {
 	Facts              probe.AssetFacts
 	Updated            bool
 	ObservedNonPending bool
+	DeferredInvalidate bool
 	EmbeddedSubIndices []int
 	PrimaryItemID      int64
 	ItemIDs            []int64
@@ -472,7 +473,11 @@ func (a *Analyzer) OnDemandProbeItemForTarget(ctx context.Context, detail *catal
 				continue
 			}
 
-			res, err := a.EnsureAssetProbedEx(ctx, asset.ID, detail.LibraryID, asset.RelPath, asset.MediaRevision, backend, DefaultOnDemandProbeTimeout, true)
+			probeCtx := ctx
+			if asset.FileSize > 0 {
+				probeCtx = storage.WithKnownSize(ctx, asset.FileSize)
+			}
+			res, err := a.EnsureAssetProbedEx(probeCtx, asset.ID, detail.LibraryID, asset.RelPath, asset.MediaRevision, backend, DefaultOnDemandProbeTimeout, true)
 			if err != nil && a.logger != nil {
 				a.logger.Debug("on-demand rust probe skipped",
 					"item_id", detail.ID,
@@ -539,6 +544,38 @@ func (a *Analyzer) EnsureAssetProbedEx(
 	timeout time.Duration,
 	enqueueEmbeddedSubs bool,
 ) (ProbeFlightResult, error) {
+	return a.ensureAssetProbed(ctx, assetID, libraryID, relPath, mediaRevision, backend, timeout, enqueueEmbeddedSubs, false)
+}
+
+// EnsureAssetProbedDeferredInvalidate behaves like EnsureAssetProbedEx while
+// skipping intermediate cache/projector invalidation when deferInvalidate is
+// true so multi-step ingest pipelines (such as RunAssetLocalIngest) can emit a
+// single consolidated invalidation after sidecar subtitle and font writes finish.
+func (a *Analyzer) EnsureAssetProbedDeferredInvalidate(
+	ctx context.Context,
+	assetID int64,
+	libraryID int64,
+	relPath string,
+	mediaRevision int32,
+	backend storage.Backend,
+	timeout time.Duration,
+	enqueueEmbeddedSubs bool,
+	deferInvalidate bool,
+) (ProbeFlightResult, error) {
+	return a.ensureAssetProbed(ctx, assetID, libraryID, relPath, mediaRevision, backend, timeout, enqueueEmbeddedSubs, deferInvalidate)
+}
+
+func (a *Analyzer) ensureAssetProbed(
+	ctx context.Context,
+	assetID int64,
+	libraryID int64,
+	relPath string,
+	mediaRevision int32,
+	backend storage.Backend,
+	timeout time.Duration,
+	enqueueEmbeddedSubs bool,
+	deferInvalidate bool,
+) (ProbeFlightResult, error) {
 	if a == nil || assetID <= 0 || backend == nil || a.mediaProber == nil || a.probeRepo == nil {
 		return ProbeFlightResult{}, nil
 	}
@@ -579,11 +616,13 @@ func (a *Analyzer) EnsureAssetProbedEx(
 							itemIDs = resolved
 						}
 					}
-					invalidateAssetWithKnownItems(flightCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, itemIDs, "rust_probe_failed")
-					if ok {
-						return ProbeFlightResult{Updated: true, ItemIDs: itemIDs}, err
+					if !deferInvalidate {
+						invalidateAssetWithKnownItems(flightCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, itemIDs, "rust_probe_failed")
 					}
-					return ProbeFlightResult{ObservedNonPending: true, ItemIDs: itemIDs}, err
+					if ok {
+						return ProbeFlightResult{Updated: true, DeferredInvalidate: deferInvalidate, ItemIDs: itemIDs}, err
+					}
+					return ProbeFlightResult{ObservedNonPending: true, DeferredInvalidate: deferInvalidate, ItemIDs: itemIDs}, err
 				}
 			}
 			return ProbeFlightResult{}, err
@@ -596,10 +635,13 @@ func (a *Analyzer) EnsureAssetProbedEx(
 			return ProbeFlightResult{}, uerr
 		}
 		if !updated {
-			InvalidateAssetAndItems(flightCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, 0, "rust_probe")
+			if !deferInvalidate {
+				InvalidateAssetAndItems(flightCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, 0, "rust_probe")
+			}
 			return ProbeFlightResult{
 				Facts:              facts,
 				ObservedNonPending: true,
+				DeferredInvalidate: deferInvalidate,
 				ExtractedFonts:     extractedFonts,
 				FontsHandled:       fontsHandled,
 			}, nil
@@ -628,8 +670,10 @@ func (a *Analyzer) EnsureAssetProbedEx(
 			}
 			// UpdateAssetProbeFacts already persisted container chapters (including
 			// promoted intro/credits markers) atomically in the same transaction;
-			// emit a single deduplicated cache/projector invalidation here.
-			invalidateAssetWithKnownItems(flightCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, itemIDs, "rust_probe")
+			// emit a single deduplicated cache/projector invalidation unless deferred.
+			if !deferInvalidate {
+				invalidateAssetWithKnownItems(flightCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, itemIDs, "rust_probe")
+			}
 			isMKV := isMKVRelPathOrContainer(facts.Container, relPath)
 			for _, st := range facts.Streams {
 				if st.Kind == probe.KindSubtitle {
@@ -660,6 +704,7 @@ func (a *Analyzer) EnsureAssetProbedEx(
 		return ProbeFlightResult{
 			Facts:              facts,
 			Updated:            updated,
+			DeferredInvalidate: deferInvalidate,
 			EmbeddedSubIndices: embeddedSubIndices,
 			PrimaryItemID:      primaryItemID,
 			ItemIDs:            itemIDs,
@@ -669,10 +714,26 @@ func (a *Analyzer) EnsureAssetProbedEx(
 		}, nil
 	}
 
+	var (
+		res ProbeFlightResult
+		err error
+	)
 	if a.probeFlight != nil {
-		return a.probeFlight.Do(probeCtx, assetID, run)
+		res, err = a.probeFlight.Do(probeCtx, assetID, run)
+	} else {
+		res, err = run(probeCtx)
 	}
-	return run(probeCtx)
+	if !deferInvalidate && res.DeferredInvalidate {
+		if err != nil {
+			invalidateAssetWithKnownItems(probeCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, res.ItemIDs, "rust_probe_failed")
+		} else if len(res.ItemIDs) > 0 {
+			invalidateAssetWithKnownItems(probeCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, res.ItemIDs, "rust_probe")
+		} else {
+			InvalidateAssetAndItems(probeCtx, a.assetResolver, a.catalog, a.notifier, assetID, libraryID, 0, "rust_probe")
+		}
+		res.DeferredInvalidate = false
+	}
+	return res, err
 }
 
 // PersistContainerChapters persists container chapter markers (promoting intro

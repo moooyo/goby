@@ -202,7 +202,7 @@ func (p *LoopbackRangeProxy) Register(
 	backend storage.Backend,
 	relPath string,
 ) (rawURL string, release func(), err error) {
-	return p.registerBackendLease(ctx, backend, relPath, 0)
+	return p.registerBackendLease(ctx, backend, relPath, -1, 0)
 }
 
 // RegisterChunked opens a lease on a remote object whose upstream backend reads
@@ -219,13 +219,28 @@ func (p *LoopbackRangeProxy) RegisterChunked(
 	if chunkBytes <= 0 {
 		chunkBytes = DefaultRemoteRandomSeekChunkBytes
 	}
-	return p.registerBackendLease(ctx, backend, relPath, chunkBytes)
+	return p.registerBackendLease(ctx, backend, relPath, -1, chunkBytes)
+}
+
+// RegisterChunkedWithSize opens a chunked lease using a caller-known file size
+// (>= 0) without issuing an upstream backend.Stat / HEAD round-trip.
+func (p *LoopbackRangeProxy) RegisterChunkedWithSize(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	size, maxUpstreamChunkBytes int64,
+) (rawURL string, release func(), err error) {
+	if maxUpstreamChunkBytes <= 0 {
+		maxUpstreamChunkBytes = DefaultRemoteRandomSeekChunkBytes
+	}
+	return p.registerBackendLease(ctx, backend, relPath, size, maxUpstreamChunkBytes)
 }
 
 func (p *LoopbackRangeProxy) registerBackendLease(
 	ctx context.Context,
 	backend storage.Backend,
 	relPath string,
+	knownSize int64,
 	maxUpstreamChunkBytes int64,
 ) (rawURL string, release func(), err error) {
 	if p == nil {
@@ -241,16 +256,42 @@ func (p *LoopbackRangeProxy) registerBackendLease(
 		ctx = context.Background()
 	}
 
-	st, err := backend.Stat(ctx, relPath)
-	if err != nil {
-		return "", nil, err
+	if knownSize < 0 {
+		if ctxSize, ok := storage.KnownSizeFromContext(ctx); ok {
+			knownSize = ctxSize
+		}
 	}
-	if st.Size < 0 {
-		return "", nil, fmt.Errorf("media: negative remote object size %d for %q", st.Size, relPath)
-	}
-	resolvedPath := st.RelPath
-	if resolvedPath == "" {
-		resolvedPath = relPath
+
+	var (
+		objSize      int64
+		resolvedPath string
+	)
+	if knownSize >= 0 {
+		if err := storage.CheckOriginContext(ctx); err != nil {
+			return "", nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		clean, err := storage.CleanRelPath(relPath)
+		if err != nil {
+			return "", nil, err
+		}
+		objSize = knownSize
+		resolvedPath = clean
+	} else {
+		st, err := backend.Stat(ctx, relPath)
+		if err != nil {
+			return "", nil, err
+		}
+		if st.Size < 0 {
+			return "", nil, fmt.Errorf("media: negative remote object size %d for %q", st.Size, relPath)
+		}
+		objSize = st.Size
+		resolvedPath = st.RelPath
+		if resolvedPath == "" {
+			resolvedPath = relPath
+		}
 	}
 
 	var nonceRaw [remoteRangeBridgeNonceBytes]byte
@@ -262,7 +303,7 @@ func (p *LoopbackRangeProxy) registerBackendLease(
 	leaseCtx, leaseCancel := context.WithCancel(context.Background())
 	lease := &rangeProxyLease{
 		nonce:                 nonce,
-		size:                  st.Size,
+		size:                  objSize,
 		contentType:           "application/octet-stream",
 		backend:               backend,
 		relPath:               resolvedPath,

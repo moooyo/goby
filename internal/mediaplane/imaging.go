@@ -2,8 +2,10 @@ package mediaplane
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,6 +17,8 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,12 +32,15 @@ import (
 )
 
 const (
-	defaultImageQuality       = 85
-	defaultImageFlightTimeout = 30 * time.Second
-	maxImageSourceBytes       = 32 << 20   // 32 MiB cap when decoding source artwork
-	maxImagePixels            = 64_000_000 // 64 MP cap to prevent PNG/JPEG decompression OOM bombs
-	defaultImageCacheEntries  = 512
-	defaultImageL2CacheBytes  = 64 << 20 // 64 MiB unified image/font/PGS cache budget (decoupled from video segments)
+	defaultImageQuality        = 85
+	defaultImageFlightTimeout  = 30 * time.Second
+	maxImageSourceBytes        = 32 << 20   // 32 MiB cap when decoding source artwork
+	maxImagePixels             = 64_000_000 // 64 MP cap to prevent PNG/JPEG/WebP decompression OOM bombs
+	defaultImageCacheEntries   = 8192
+	defaultImageL2CacheBytes   = 64 << 20  // 64 MiB ephemeral font/subtitle/PGS L2 cache budget
+	defaultArtworkL2CacheBytes = 128 << 20 // 128 MiB dedicated resized artwork RAM L2 cache budget
+	defaultArtworkDiskMaxBytes = 1 << 30   // 1 GiB persistent local disk resized artwork cache budget
+	staleArtworkTmpAge         = time.Hour
 )
 
 var (
@@ -42,6 +49,298 @@ var (
 
 	errImagePassthrough = errors.New("mediaplane: serve original image blob")
 )
+
+type imagePassthroughErr struct {
+	raw     []byte
+	modTime time.Time
+}
+
+func (e *imagePassthroughErr) Error() string { return errImagePassthrough.Error() }
+func (e *imagePassthroughErr) Unwrap() error { return errImagePassthrough }
+
+type passthroughFileBox struct {
+	mu     sync.Mutex
+	file   *os.File
+	size   int64
+	closed bool
+}
+
+func (b *passthroughFileBox) store(f *os.File, size int64) bool {
+	if b == nil || f == nil {
+		return false
+	}
+	b.mu.Lock()
+	if b.closed || b.file != nil {
+		b.mu.Unlock()
+		return false
+	}
+	b.file = f
+	b.size = size
+	b.mu.Unlock()
+	return true
+}
+
+func (b *passthroughFileBox) take() (*os.File, int64, bool) {
+	if b == nil {
+		return nil, 0, false
+	}
+	b.mu.Lock()
+	f := b.file
+	sz := b.size
+	b.file = nil
+	b.size = 0
+	b.closed = true
+	b.mu.Unlock()
+	if f == nil {
+		return nil, 0, false
+	}
+	return f, sz, true
+}
+
+func (b *passthroughFileBox) closeUnused() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	f := b.file
+	b.file = nil
+	b.size = 0
+	b.closed = true
+	b.mu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
+type artworkDiskEntry struct {
+	size       int64
+	lastAccess int64
+}
+
+// artworkDiskCache persists immutable resized artwork derivatives on local disk
+// as <root>/<hex[0:2]>/<hex[2:4]>/<hex>.img so resized posters and backdrops
+// survive RAM eviction and process restarts without re-reading or re-resizing
+// source artwork.
+type artworkDiskCache struct {
+	root     string
+	tmpDir   string
+	maxBytes int64
+
+	mu         sync.Mutex
+	entries    map[string]*artworkDiskEntry
+	totalBytes int64
+}
+
+func newArtworkDiskCache(root string, maxBytes int64) (*artworkDiskCache, error) {
+	cleanRoot := filepath.Clean(strings.TrimSpace(root))
+	if cleanRoot == "" || cleanRoot == "." {
+		return nil, errors.New("mediaplane: empty artwork cache dir")
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultArtworkDiskMaxBytes
+	}
+	tmpDir := filepath.Join(cleanRoot, ".tmp")
+	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+		return nil, fmt.Errorf("mediaplane: create artwork cache dir: %w", err)
+	}
+	sweepStaleArtworkTmp(tmpDir, time.Now().UTC().Add(-staleArtworkTmpAge))
+
+	c := &artworkDiskCache{
+		root:     cleanRoot,
+		tmpDir:   tmpDir,
+		maxBytes: maxBytes,
+		entries:  make(map[string]*artworkDiskEntry),
+	}
+	c.loadExisting()
+	return c, nil
+}
+
+func sweepStaleArtworkTmp(tmpDir string, cutoff time.Time) {
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "art-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().UTC().Before(cutoff) {
+			_ = os.Remove(filepath.Join(tmpDir, entry.Name()))
+		}
+	}
+}
+
+func isLowerHex(s string, wantLen int) bool {
+	if len(s) != wantLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *artworkDiskCache) filePath(hexKey string) string {
+	return filepath.Join(c.root, hexKey[0:2], hexKey[2:4], hexKey+".img")
+}
+
+func (c *artworkDiskCache) loadExisting() {
+	l1Dirs, err := os.ReadDir(c.root)
+	if err != nil {
+		return
+	}
+	for _, d1 := range l1Dirs {
+		if !d1.IsDir() || !isLowerHex(d1.Name(), 2) {
+			continue
+		}
+		p1 := filepath.Join(c.root, d1.Name())
+		l2Dirs, err := os.ReadDir(p1)
+		if err != nil {
+			continue
+		}
+		for _, d2 := range l2Dirs {
+			if !d2.IsDir() || !isLowerHex(d2.Name(), 2) {
+				continue
+			}
+			p2 := filepath.Join(p1, d2.Name())
+			files, err := os.ReadDir(p2)
+			if err != nil {
+				continue
+			}
+			for _, f := range files {
+				if f.IsDir() || !strings.HasSuffix(f.Name(), ".img") {
+					continue
+				}
+				key := strings.TrimSuffix(f.Name(), ".img")
+				if !isLowerHex(key, 64) {
+					continue
+				}
+				info, err := f.Info()
+				if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+					continue
+				}
+				c.entries[key] = &artworkDiskEntry{
+					size:       info.Size(),
+					lastAccess: info.ModTime().UTC().UnixNano(),
+				}
+				c.totalBytes += info.Size()
+			}
+		}
+	}
+	if c.maxBytes > 0 && c.totalBytes > c.maxBytes {
+		for _, p := range c.collectEvictionsLocked("") {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+func (c *artworkDiskCache) get(hexKey string) ([]byte, bool) {
+	if c == nil || len(hexKey) != 64 {
+		return nil, false
+	}
+	data, err := os.ReadFile(c.filePath(hexKey))
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	nowNS := time.Now().UTC().UnixNano()
+	c.mu.Lock()
+	if ent, ok := c.entries[hexKey]; ok {
+		ent.lastAccess = nowNS
+	} else {
+		c.entries[hexKey] = &artworkDiskEntry{size: int64(len(data)), lastAccess: nowNS}
+		c.totalBytes += int64(len(data))
+	}
+	c.mu.Unlock()
+	return data, true
+}
+
+func (c *artworkDiskCache) put(hexKey string, data []byte) {
+	if c == nil || len(hexKey) != 64 || len(data) == 0 {
+		return
+	}
+	size := int64(len(data))
+	if c.maxBytes > 0 && size > c.maxBytes {
+		return
+	}
+	dst := c.filePath(hexKey)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(c.tmpDir, "art-*")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+
+	nowNS := time.Now().UTC().UnixNano()
+	var removePaths []string
+	c.mu.Lock()
+	if old, exists := c.entries[hexKey]; exists {
+		c.totalBytes += size - old.size
+		old.size = size
+		old.lastAccess = nowNS
+	} else {
+		c.entries[hexKey] = &artworkDiskEntry{size: size, lastAccess: nowNS}
+		c.totalBytes += size
+	}
+	if c.maxBytes > 0 && c.totalBytes > c.maxBytes {
+		removePaths = c.collectEvictionsLocked(hexKey)
+	}
+	c.mu.Unlock()
+
+	for _, p := range removePaths {
+		_ = os.Remove(p)
+	}
+}
+
+func (c *artworkDiskCache) collectEvictionsLocked(protectedKey string) []string {
+	target := (c.maxBytes * 4) / 5
+	type victim struct {
+		key        string
+		size       int64
+		lastAccess int64
+	}
+	victims := make([]victim, 0, len(c.entries))
+	for k, ent := range c.entries {
+		if k == protectedKey {
+			continue
+		}
+		victims = append(victims, victim{key: k, size: ent.size, lastAccess: ent.lastAccess})
+	}
+	slices.SortFunc(victims, func(a, b victim) int {
+		return cmp.Compare(a.lastAccess, b.lastAccess)
+	})
+	var removePaths []string
+	for _, v := range victims {
+		if c.totalBytes <= target {
+			break
+		}
+		delete(c.entries, v.key)
+		c.totalBytes -= v.size
+		removePaths = append(removePaths, c.filePath(v.key))
+	}
+	return removePaths
+}
 
 // ExternalImageResizer optionally offloads cold-path image decode, downscale,
 // and encode (including WebP) to an external SIMD/libav worker on L1+L2 cache
@@ -240,7 +539,12 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	if !blob.IsValidKey(qReq.BlobKey) {
 		return fmt.Errorf("%w: invalid blob key", ErrInvalidRequest)
 	}
+	blobETag := `"` + qReq.BlobKey + `"`
 	if qReq.MaxWidth == 0 && qReq.MaxHeight == 0 && qReq.Format == "" {
+		if r != nil && ifNoneMatchMatches(r.Header.Get("If-None-Match"), blobETag) {
+			writeImageNotModified(w, blobETag)
+			return nil
+		}
 		return s.serveBlobFrom(ctx, w, r, s.imageBlobs, qReq.BlobKey)
 	}
 
@@ -261,28 +565,48 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	etag := `"img-` + derivedHex[:24] + `"`
 
 	// Short-circuit conditional 304 before touching BlobStore or decoding/resizing
-	// when the client already holds this deterministic immutable ETag.
-	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
-		setBlobSecurityHeaders(w)
-		w.Header().Set("Cache-Control", cacheControlImmutable)
-		w.Header().Set("ETag", etag)
-		w.WriteHeader(http.StatusNotModified)
-		return nil
+	// when the client already holds either the deterministic resized ETag or the
+	// passthrough original blob ETag.
+	if r != nil {
+		inm := r.Header.Get("If-None-Match")
+		if ifNoneMatchMatches(inm, etag) {
+			writeImageNotModified(w, etag)
+			return nil
+		}
+		if ifNoneMatchMatches(inm, blobETag) {
+			writeImageNotModified(w, blobETag)
+			return nil
+		}
 	}
 
 	if _, ok := s.imaging.passthrough.Get(cacheKey, 0); ok {
 		return s.serveBlobFrom(ctx, w, r, s.imageBlobs, qReq.BlobKey)
 	}
 
+	ptBox := &passthroughFileBox{}
+	defer ptBox.closeUnused()
+
 	compute := func(computeCtx context.Context) ([]byte, error) {
-		return s.renderImageBytes(computeCtx, qReq, outFmt)
+		if s.artworkDisk != nil {
+			if cached, ok := s.artworkDisk.get(derivedHex); ok {
+				return cached, nil
+			}
+		}
+		rendered, err := s.renderImageBytes(computeCtx, qReq, outFmt, ptBox)
+		if err != nil {
+			return nil, err
+		}
+		if s.artworkDisk != nil && len(rendered) > 0 {
+			s.artworkDisk.put(derivedHex, rendered)
+		}
+		return rendered, nil
 	}
 
 	var (
 		handle *segcache.SegmentHandle
 		err    error
 	)
-	if s.imageL2 != nil {
+	if s.artworkL2 != nil {
 		segKey := segcache.SegmentKey{
 			AssetID:       0,
 			MediaRevision: 0,
@@ -290,7 +614,7 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 			Track:         "img",
 			Index:         0,
 		}
-		handle, _, err = segcache.OpenOrCompute(ctx, s.imageL2, segKey, compute)
+		handle, _, err = segcache.OpenOrCompute(ctx, s.artworkL2, segKey, compute)
 	} else {
 		var rendered []byte
 		rendered, err = s.imaging.flights.Do(ctx, derivedHex, compute)
@@ -302,6 +626,14 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	if err != nil {
 		if errors.Is(err, errImagePassthrough) {
 			s.imaging.passthrough.Put(cacheKey, struct{}{}, 0)
+			if f, sz, ok := ptBox.take(); ok {
+				defer func() { _ = f.Close() }()
+				return serveOpenBlobFile(w, r, f, sz, qReq.BlobKey)
+			}
+			var pt *imagePassthroughErr
+			if errors.As(err, &pt) && len(pt.raw) > 0 {
+				return serveBlobBytes(w, r, pt.raw, pt.modTime, qReq.BlobKey)
+			}
 			return s.serveBlobFrom(ctx, w, r, s.imageBlobs, qReq.BlobKey)
 		}
 		return err
@@ -312,6 +644,70 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	mn, _ := handle.ReadAt(magic[:], 0)
 	contentType := detectRenderedImageContentType(magic[:mn], outFmt)
 	return writeRenderedImageHandle(w, r, handle, contentType, etag)
+}
+
+func writeImageNotModified(w http.ResponseWriter, etag string) {
+	setBlobSecurityHeaders(w)
+	w.Header().Set("Cache-Control", cacheControlImmutable)
+	w.Header().Set("ETag", etag)
+	w.WriteHeader(http.StatusNotModified)
+}
+
+func isSupportedResizeSourceFormat(format string) bool {
+	return format == "jpeg" || format == "png" || format == "webp"
+}
+
+// decodeImageConfig decodes JPEG, PNG, and WebP (VP8 / VP8L / VP8X) headers
+// without decoding pixel buffers or depending on external image packages.
+func decodeImageConfig(r io.Reader) (image.Config, string, error) {
+	var hdr [32]byte
+	n, err := io.ReadFull(r, hdr[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return image.Config{}, "", err
+	}
+	peek := hdr[:n]
+	if len(peek) >= 12 && string(peek[0:4]) == "RIFF" && string(peek[8:12]) == "WEBP" {
+		if cfg, ok := parseWebPConfig(peek); ok {
+			return cfg, "webp", nil
+		}
+		return image.Config{}, "", image.ErrFormat
+	}
+	return image.DecodeConfig(io.MultiReader(bytes.NewReader(peek), r))
+}
+
+func parseWebPConfig(hdr []byte) (image.Config, bool) {
+	if len(hdr) < 25 || string(hdr[0:4]) != "RIFF" || string(hdr[8:12]) != "WEBP" {
+		return image.Config{}, false
+	}
+	switch string(hdr[12:16]) {
+	case "VP8 ":
+		if len(hdr) < 30 || hdr[23] != 0x9d || hdr[24] != 0x01 || hdr[25] != 0x2a {
+			return image.Config{}, false
+		}
+		w := int(binary.LittleEndian.Uint16(hdr[26:28]) & 0x3fff)
+		h := int(binary.LittleEndian.Uint16(hdr[28:30]) & 0x3fff)
+		if w <= 0 || h <= 0 {
+			return image.Config{}, false
+		}
+		return image.Config{Width: w, Height: h}, true
+	case "VP8L":
+		if hdr[20] != 0x2f {
+			return image.Config{}, false
+		}
+		bits := binary.LittleEndian.Uint32(hdr[21:25])
+		w := int(bits&0x3fff) + 1
+		h := int((bits>>14)&0x3fff) + 1
+		return image.Config{Width: w, Height: h}, true
+	case "VP8X":
+		if len(hdr) < 30 {
+			return image.Config{}, false
+		}
+		w := 1 + (int(hdr[24]) | int(hdr[25])<<8 | int(hdr[26])<<16)
+		h := 1 + (int(hdr[27]) | int(hdr[28])<<8 | int(hdr[29])<<16)
+		return image.Config{Width: w, Height: h}, true
+	default:
+		return image.Config{}, false
+	}
 }
 
 func contentTypeForImageFormat(outFmt string) string {
@@ -338,7 +734,7 @@ func detectRenderedImageContentType(data []byte, outFmt string) string {
 	}
 }
 
-func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFmt string) ([]byte, error) {
+func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFmt string, ptBox *passthroughFileBox) ([]byte, error) {
 	if s.imageBlobs == nil {
 		return nil, ErrBlobNotFound
 	}
@@ -346,44 +742,67 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 	if err != nil {
 		return nil, mapBlobError(err)
 	}
-	defer func() { _ = rc.Close() }()
+	defer func() {
+		if rc != nil {
+			_ = rc.Close()
+		}
+	}()
 
-	// Zero-copy *os.File path: perform O(1) header pixel-bomb check on the open
-	// file descriptor, rewind to 0, and pass the FD directly via SCM_RIGHTS so
-	// goby-cpu-worker resizes artwork without copying up to 32 MiB into Go heap.
+	passthroughFile := func(f *os.File, size int64) ([]byte, error) {
+		if ptBox.store(f, size) {
+			rc = nil
+		}
+		return nil, errImagePassthrough
+	}
+
 	triedFileResizer := false
+	var (
+		fileCfg    image.Config
+		fileCfgFmt string
+		hasFileCfg bool
+	)
 	if f, ok := rc.(*os.File); ok && f != nil {
+		if sz <= 0 || sz > maxImageSourceBytes {
+			return passthroughFile(f, sz)
+		}
+		cfg, cfgFmt, cfgErr := decodeImageConfig(f)
+		if cfgErr != nil || !isSupportedResizeSourceFormat(cfgFmt) || cfg.Width <= 0 || cfg.Height <= 0 {
+			return passthroughFile(f, sz)
+		}
+		if int64(cfg.Width) > maxImagePixels/int64(cfg.Height) {
+			return nil, fmt.Errorf("%w: image pixel count %dx%d exceeds limit", ErrInvalidRequest, cfg.Width, cfg.Height)
+		}
+		dstW, dstH, downscale := computeImageDownscaleDims(cfg.Width, cfg.Height, qReq.MaxWidth, qReq.MaxHeight)
+		if !downscale && (qReq.Format == "" || qReq.Format == cfgFmt) {
+			return passthroughFile(f, sz)
+		}
+
+		// Zero-copy *os.File path: rewind to 0 and pass the FD directly via
+		// SCM_RIGHTS so goby-cpu-worker resizes artwork without copying up to
+		// 32 MiB into Go heap.
 		if fileResizer := s.imaging.getExternalFileResizer(); fileResizer != nil {
-			if sz <= 0 || sz > maxImageSourceBytes {
-				return nil, errImagePassthrough
-			}
-			cfg, cfgFmt, cfgErr := image.DecodeConfig(f)
-			if cfgErr != nil || (cfgFmt != "jpeg" && cfgFmt != "png") {
-				return nil, errImagePassthrough
-			}
-			if cfg.Width <= 0 || cfg.Height <= 0 {
-				return nil, errImagePassthrough
-			}
-			if int64(cfg.Width) > maxImagePixels/int64(cfg.Height) {
-				return nil, fmt.Errorf("%w: image pixel count %dx%d exceeds limit", ErrInvalidRequest, cfg.Width, cfg.Height)
-			}
-			dstW, dstH, downscale := computeImageDownscaleDims(cfg.Width, cfg.Height, qReq.MaxWidth, qReq.MaxHeight)
-			if !downscale && (qReq.Format == "" || qReq.Format == cfgFmt) {
-				return nil, errImagePassthrough
-			}
-			if _, serr := f.Seek(0, io.SeekStart); serr == nil {
-				triedFileResizer = true
-				resized, _, extErr := fileResizer(ctx, f, dstW, dstH, qReq.Quality, outFmt)
-				if extErr == nil && len(resized) > 0 {
-					return resized, nil
-				}
-			}
 			if _, serr := f.Seek(0, io.SeekStart); serr != nil {
 				return nil, serr
 			}
+			triedFileResizer = true
+			resized, _, extErr := fileResizer(ctx, f, dstW, dstH, qReq.Quality, outFmt)
+			if extErr == nil && len(resized) > 0 {
+				return resized, nil
+			}
+			if cfgFmt == "webp" {
+				return passthroughFile(f, sz)
+			}
+		} else if cfgFmt == "webp" && s.imaging.getExternalResizer() == nil {
+			return passthroughFile(f, sz)
 		}
+
+		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+			return nil, serr
+		}
+		fileCfg, fileCfgFmt, hasFileCfg = cfg, cfgFmt, true
 	}
 
+	modTime := readerModTime(rc)
 	raw, err := io.ReadAll(io.LimitReader(rc, maxImageSourceBytes+1))
 	if err != nil {
 		return nil, err
@@ -392,21 +811,30 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 		return nil, errImagePassthrough
 	}
 
-	// O(1) header-only pixel-bomb check before any IPC or full image decode.
-	cfg, cfgFmt, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || (cfgFmt != "jpeg" && cfgFmt != "png") {
-		return nil, errImagePassthrough
+	passthroughRaw := func() ([]byte, error) {
+		return nil, &imagePassthroughErr{raw: raw, modTime: modTime}
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return nil, errImagePassthrough
-	}
-	if int64(cfg.Width) > maxImagePixels/int64(cfg.Height) {
-		return nil, fmt.Errorf("%w: image pixel count %dx%d exceeds limit", ErrInvalidRequest, cfg.Width, cfg.Height)
+
+	var (
+		cfg    image.Config
+		cfgFmt string
+	)
+	if hasFileCfg {
+		cfg, cfgFmt = fileCfg, fileCfgFmt
+	} else {
+		// O(1) header-only pixel-bomb check before any IPC or full image decode.
+		cfg, cfgFmt, err = decodeImageConfig(bytes.NewReader(raw))
+		if err != nil || !isSupportedResizeSourceFormat(cfgFmt) || cfg.Width <= 0 || cfg.Height <= 0 {
+			return passthroughRaw()
+		}
+		if int64(cfg.Width) > maxImagePixels/int64(cfg.Height) {
+			return nil, fmt.Errorf("%w: image pixel count %dx%d exceeds limit", ErrInvalidRequest, cfg.Width, cfg.Height)
+		}
 	}
 
 	dstW, dstH, downscale := computeImageDownscaleDims(cfg.Width, cfg.Height, qReq.MaxWidth, qReq.MaxHeight)
 	if !downscale && (qReq.Format == "" || qReq.Format == cfgFmt) {
-		return nil, errImagePassthrough
+		return passthroughRaw()
 	}
 
 	if !triedFileResizer {
@@ -415,8 +843,12 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 			if extErr == nil && len(resized) > 0 {
 				return resized, nil
 			}
-			// Transparently fall back to the built-in pure-Go resizer on error.
+			// Transparently fall back to the built-in pure-Go resizer for JPEG/PNG.
 		}
+	}
+
+	if cfgFmt == "webp" {
+		return passthroughRaw()
 	}
 
 	if s.imaging != nil {
@@ -425,18 +857,18 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 
 	src, srcFmt, err := image.Decode(bytes.NewReader(raw))
 	if err != nil || (srcFmt != "jpeg" && srcFmt != "png") {
-		return nil, errImagePassthrough
+		return passthroughRaw()
 	}
 
 	b := src.Bounds()
 	srcW, srcH := b.Dx(), b.Dy()
 	if srcW <= 0 || srcH <= 0 {
-		return nil, errImagePassthrough
+		return passthroughRaw()
 	}
 
 	dstW, dstH, downscale = computeImageDownscaleDims(srcW, srcH, qReq.MaxWidth, qReq.MaxHeight)
 	if !downscale && (qReq.Format == "" || qReq.Format == srcFmt) {
-		return nil, errImagePassthrough
+		return passthroughRaw()
 	}
 
 	target := src
@@ -448,11 +880,11 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 	switch outFmt {
 	case "png":
 		if err := png.Encode(&out, target); err != nil {
-			return nil, errImagePassthrough
+			return passthroughRaw()
 		}
 	default:
 		if err := jpeg.Encode(&out, target, &jpeg.Options{Quality: qReq.Quality}); err != nil {
-			return nil, errImagePassthrough
+			return passthroughRaw()
 		}
 	}
 	return out.Bytes(), nil

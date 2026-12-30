@@ -338,26 +338,38 @@ func (s *MetadataScrapeSweeper) SweepOnce(ctx context.Context, afterID int64) (p
 	var (
 		processedCount atomic.Int64
 		interrupted    atomic.Bool
+		stopErr        atomic.Pointer[error]
 	)
+	recordStopErr := func(pErr error) {
+		e := pErr
+		stopErr.CompareAndSwap(nil, &e)
+		interrupted.Store(true)
+	}
 
 	for _, stage := range stages {
 		if len(stage) == 0 {
 			continue
 		}
-		if ctx.Err() != nil || (s.cfg.PlaybackPressure != nil && s.cfg.PlaybackPressure()) {
+		if interrupted.Load() || ctx.Err() != nil || (s.cfg.PlaybackPressure != nil && s.cfg.PlaybackPressure()) {
 			interrupted.Store(true)
 			break
 		}
 		workers := min(s.cfg.Concurrency, len(stage))
 		if workers <= 1 {
 			for _, origIdx := range stage {
-				if ctx.Err() != nil || (s.cfg.PlaybackPressure != nil && s.cfg.PlaybackPressure()) {
+				if interrupted.Load() || ctx.Err() != nil || (s.cfg.PlaybackPressure != nil && s.cfg.PlaybackPressure()) {
 					interrupted.Store(true)
 					break
 				}
-				attempted[origIdx].Store(true)
-				if pErr := s.processOne(ctx, batch[origIdx]); pErr == nil {
+				pErr := s.processOne(ctx, batch[origIdx])
+				if !errors.Is(pErr, ErrProviderCircuitOpen) {
+					attempted[origIdx].Store(true)
+				}
+				if pErr == nil {
 					processedCount.Add(1)
+				} else if errors.Is(pErr, ErrProviderAuth) || errors.Is(pErr, ErrProviderCircuitOpen) {
+					recordStopErr(pErr)
+					break
 				}
 			}
 			if interrupted.Load() {
@@ -375,7 +387,7 @@ func (s *MetadataScrapeSweeper) SweepOnce(ctx context.Context, afterID int64) (p
 			go func() {
 				defer wg.Done()
 				for {
-					if ctx.Err() != nil {
+					if interrupted.Load() || ctx.Err() != nil {
 						interrupted.Store(true)
 						return
 					}
@@ -388,9 +400,15 @@ func (s *MetadataScrapeSweeper) SweepOnce(ctx context.Context, afterID int64) (p
 						return
 					}
 					origIdx := stage[si]
-					attempted[origIdx].Store(true)
-					if pErr := s.processOne(ctx, batch[origIdx]); pErr == nil {
+					pErr := s.processOne(ctx, batch[origIdx])
+					if !errors.Is(pErr, ErrProviderCircuitOpen) {
+						attempted[origIdx].Store(true)
+					}
+					if pErr == nil {
 						processedCount.Add(1)
+					} else if errors.Is(pErr, ErrProviderAuth) || errors.Is(pErr, ErrProviderCircuitOpen) {
+						recordStopErr(pErr)
+						return
 					}
 				}
 			}()
@@ -417,6 +435,9 @@ func (s *MetadataScrapeSweeper) SweepOnce(ctx context.Context, afterID int64) (p
 	if ctx.Err() != nil {
 		return processed, nextAfterID, true, ctx.Err()
 	}
+	if sp := stopErr.Load(); sp != nil {
+		return processed, nextAfterID, true, *sp
+	}
 	return processed, nextAfterID, more, nil
 }
 
@@ -427,8 +448,11 @@ func (s *MetadataScrapeSweeper) processOne(ctx context.Context, item PendingMeta
 		// clear metadata_scrape_pending in their single coalesced catalog_items UPDATE.
 		return nil
 	}
-	if errors.Is(err, ErrNotFound) {
+	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrInvalidScrapeTarget) {
 		return s.repo.MarkMetadataScrapeDone(ctx, item.ItemID)
+	}
+	if errors.Is(err, ErrProviderCircuitOpen) {
+		return err
 	}
 	if ctx.Err() == nil {
 		delay := metadataScrapeRetryDelay(item.Attempts + 1)

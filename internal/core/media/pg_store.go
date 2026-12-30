@@ -601,9 +601,51 @@ func NewPGExternalSubtitleStore(pool *pgxpool.Pool) *PGExternalSubtitleStore {
 }
 
 var (
-	_ ExternalSubtitleStore = (*PGExternalSubtitleStore)(nil)
-	_ EmbeddedSubtitleStore = (*PGExternalSubtitleStore)(nil)
+	_ ExternalSubtitleStore         = (*PGExternalSubtitleStore)(nil)
+	_ EmbeddedSubtitleStore         = (*PGExternalSubtitleStore)(nil)
+	_ ExistingSidecarSubtitleReader = (*PGExternalSubtitleStore)(nil)
 )
+
+// ListSidecarSubtitles returns currently persisted scan-owned sidecar subtitle
+// tracks (including their BlobKey and SidecarStamp) for assetID at mediaRevision.
+func (s *PGExternalSubtitleStore) ListSidecarSubtitles(ctx context.Context, assetID int64, mediaRevision int32) ([]ExternalSubtitleRecord, error) {
+	if s == nil || s.pool == nil || assetID <= 0 {
+		return nil, nil
+	}
+	var raw []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT streams FROM media_assets
+		WHERE id = $1
+		  AND ($2::integer <= 0 OR (media_revision = $2 AND status = 'active'))`,
+		assetID, mediaRevision,
+	).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	streams, err := pg.DecodeAssetStreams(raw)
+	if err != nil {
+		return nil, err
+	}
+	var out []ExternalSubtitleRecord
+	for _, st := range streams {
+		if !st.FromSidecar || strings.TrimSpace(st.BlobKey) == "" {
+			continue
+		}
+		out = append(out, ExternalSubtitleRecord{
+			Codec:        st.Codec,
+			Language:     st.Language,
+			Title:        st.Title,
+			IsDefault:    st.IsDefault,
+			IsForced:     st.IsForced,
+			BlobKey:      st.BlobKey,
+			SidecarStamp: st.SidecarStamp,
+		})
+	}
+	return out, nil
+}
 
 // ReplaceSidecarSubtitles writes only while the scan snapshot still owns the asset.
 func (s *PGExternalSubtitleStore) ReplaceSidecarSubtitles(ctx context.Context, assetID int64, mediaRevision int32, subtitleDigest string, subs []ExternalSubtitleRecord) (bool, error) {
@@ -657,16 +699,17 @@ func (s *PGExternalSubtitleStore) ReplaceSidecarSubtitles(ctx context.Context, a
 			codec = "srt"
 		}
 		next = append(next, pg.AssetStreamJSON{
-			StreamIndex: baseIdx + int32(i),
-			Kind:        "subtitle",
-			Codec:       codec,
-			Language:    sub.Language,
-			Title:       sub.Title,
-			IsDefault:   sub.IsDefault && !manualDefault,
-			IsForced:    sub.IsForced,
-			IsExternal:  true,
-			FromSidecar: true,
-			BlobKey:     sub.BlobKey,
+			StreamIndex:  baseIdx + int32(i),
+			Kind:         "subtitle",
+			Codec:        codec,
+			Language:     sub.Language,
+			Title:        sub.Title,
+			IsDefault:    sub.IsDefault && !manualDefault,
+			IsForced:     sub.IsForced,
+			IsExternal:   true,
+			FromSidecar:  true,
+			BlobKey:      sub.BlobKey,
+			SidecarStamp: sub.SidecarStamp,
 		})
 	}
 	encoded, err := pg.EncodeAssetStreams(next)

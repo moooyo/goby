@@ -931,3 +931,107 @@ func TestMetadataProviderAndTMDBSSRFGuards(t *testing.T) {
 		t.Fatalf("expected loopback PosterURL stripped, got %+v", cands)
 	}
 }
+
+func TestHTTPProviderAuthTripsBreakerAndRemoteArtworkDedup(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. HTTP 401/403 returns ErrProviderAuth and trips circuit breaker.
+	var authHits atomic.Int32
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := authHits.Add(1)
+		if n%2 == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+		} else {
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer authSrv.Close()
+
+	hpAuth, err := NewHTTPProvider(HTTPProviderConfig{
+		Name:                    "authprov",
+		BaseURL:                 authSrv.URL,
+		MaxRetries:              -1,
+		BreakerFailureThreshold: 3,
+		BreakerCooldown:         time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPProvider(auth): %v", err)
+	}
+	for i := range 3 {
+		if _, err := hpAuth.Fetch(ctx, ProviderMetadataRequest{ExternalID: "1"}); !errors.Is(err, ErrProviderAuth) {
+			t.Fatalf("call %d err = %v, want ErrProviderAuth", i+1, err)
+		}
+	}
+	if _, err := hpAuth.Fetch(ctx, ProviderMetadataRequest{ExternalID: "1"}); !errors.Is(err, ErrProviderCircuitOpen) {
+		t.Fatalf("4th call err = %v, want ErrProviderCircuitOpen", err)
+	}
+	if authHits.Load() != 3 {
+		t.Fatalf("authHits = %d, want 3", authHits.Load())
+	}
+
+	// 2. HTTPProvider honors ResolveCachedArtwork and ReportDownloadedArtwork callbacks.
+	validPNG := append(append([]byte(nil), pngMagic...), []byte("http-dedup-poster")...)
+	const publicBase = "https://art-dedup.example"
+	var artHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/metadata":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"format":       metacodec.FormatTag,
+				"version":      metacodec.FormatVersion,
+				"kind":         metacodec.KindMovie,
+				"title":        "Dedup Movie",
+				"artwork_urls": map[string]string{"poster": publicBase + "/p.png"},
+			})
+		case "/p.png":
+			artHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(validPNG)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	parsedSrv, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse srv URL: %v", err)
+	}
+	hpArt, err := NewHTTPProvider(HTTPProviderConfig{
+		Name:    "artprov",
+		BaseURL: srv.URL,
+		HTTPClient: &http.Client{
+			Transport: rewriteHostRoundTripper{targetHost: parsedSrv.Host, base: srv.Client().Transport},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPProvider(art): %v", err)
+	}
+	repo := &memMetadataRepo{
+		items: map[int64]StoredMetadata{
+			1: {ItemID: 1, LibraryID: 1, Canonical: metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "movie", Title: "A"}},
+			2: {ItemID: 2, LibraryID: 1, Canonical: metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "movie", Title: "B"}},
+		},
+	}
+	blobs := &countingBlobStore{inner: blob.NewMemoryStore()}
+	svc := NewService(repo, blobs, WithProvider(hpArt))
+
+	doc1, _, err := svc.ReidentifyItem(ctx, 1, "artprov", "ext-1", false)
+	if err != nil {
+		t.Fatalf("ReidentifyItem(1): %v", err)
+	}
+	doc2, _, err := svc.ReidentifyItem(ctx, 2, "artprov", "ext-1", false)
+	if err != nil {
+		t.Fatalf("ReidentifyItem(2): %v", err)
+	}
+	wantKey := sha256Hex(validPNG)
+	if doc1.Artwork["poster"] != wantKey || doc2.Artwork["poster"] != wantKey {
+		t.Fatalf("artwork keys mismatch: doc1=%+v doc2=%+v want=%q", doc1.Artwork, doc2.Artwork, wantKey)
+	}
+	if artHits.Load() != 1 || blobs.putCalls.Load() != 1 {
+		t.Fatalf("expected 1 artwork download and 1 blob put, got artHits=%d blobPuts=%d",
+			artHits.Load(), blobs.putCalls.Load())
+	}
+}
+

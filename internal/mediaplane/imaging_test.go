@@ -154,10 +154,13 @@ func TestImageQuantizationSingleflightAndTwoTierCache(t *testing.T) {
 		}
 	}
 
-	// Verify dedicated unified image cache was populated with zero redundant RAM double-caching,
-	// while video segStore remained untouched.
-	if st := svc.imageL2.Stats(); st.Entries < 1 {
-		t.Fatalf("expected dedicated imageL2 cache to be populated, stats=%+v", st)
+	// Verify dedicated artwork L2 cache was populated with zero redundant RAM double-caching,
+	// while ephemeral imageL2 (fonts/subtitles/PGS) and video segStore remained untouched.
+	if st := svc.artworkL2.Stats(); st.Entries < 1 {
+		t.Fatalf("expected dedicated artworkL2 cache to be populated, stats=%+v", st)
+	}
+	if st := svc.imageL2.Stats(); st.Entries != 0 {
+		t.Fatalf("expected ephemeral imageL2 cache to remain isolated from artwork, stats=%+v", st)
 	}
 	if st := segStore.Stats(); st.Entries != 0 {
 		t.Fatalf("expected video segStore to remain untouched by image resizing, stats=%+v", st)
@@ -420,17 +423,25 @@ func TestImagingL2IsolationNeverEvictsVideoSegments(t *testing.T) {
 	}
 
 	svc, err := NewService(Config{
-		Signer:          newTestSigner(t),
-		CustomBlobs:     blobStore,
-		Segments:        videoSegCache,
-		ImageL2MaxBytes: 16 << 10, // intentionally small image L2 to force heavy image evictions
+		Signer:               newTestSigner(t),
+		CustomBlobs:          blobStore,
+		Segments:             videoSegCache,
+		ImageL2MaxBytes:      16 << 10,
+		ArtworkCacheMaxBytes: 16 << 10, // intentionally small artwork L2 to force heavy artwork evictions
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
+	defer func() { _ = svc.Close() }()
+
+	// Seed ephemeral imageL2 (PGS/fonts/subtitles) to prove heavy artwork churn never evicts it.
+	ephemeralKey := segcache.SegmentKey{AssetID: 100, MediaRevision: 1, ProfileHash: "pgs-1", Track: "pgs", Index: 0}
+	if err := svc.imageL2.Put(ctx, ephemeralKey, bytes.Repeat([]byte{0x77}, 4096)); err != nil {
+		t.Fatalf("imageL2.Put: %v", err)
+	}
 
 	// Resize 12 distinct posters across multiple bucket widths, far exceeding both
-	// videoSegCache (8 KiB) and ImageL2MaxBytes (16 KiB).
+	// videoSegCache (8 KiB) and ArtworkCacheMaxBytes (16 KiB).
 	for i := 0; i < 12; i++ {
 		poster := makeTestPNG(t, 800, 600, color.RGBA{R: uint8(10 + i*15), G: uint8(50 + i*10), B: uint8(100 + i*8), A: 255})
 		key, _, err := blobStore.Put(ctx, bytes.NewReader(poster))
@@ -445,6 +456,14 @@ func TestImagingL2IsolationNeverEvictsVideoSegments(t *testing.T) {
 		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
 			t.Fatalf("ServeImage %d status=%d len=%d", i, rec.Code, rec.Body.Len())
 		}
+	}
+
+	// Ephemeral PGS/fonts/subtitles cache must remain completely untouched by artwork churn.
+	if st := svc.imageL2.Stats(); st.Entries != 1 || st.UsedBytes != 4096 {
+		t.Fatalf("ephemeral imageL2 was perturbed by poster resizing: %+v", st)
+	}
+	if got, err := svc.imageL2.Get(ctx, ephemeralKey); err != nil || len(got) != 4096 || got[0] != 0x77 {
+		t.Fatalf("ephemeral imageL2 entry evicted or corrupted: len=%d err=%v", len(got), err)
 	}
 
 	// Every single video segment must still be resident in videoSegCache with 0 evictions.
@@ -865,5 +884,586 @@ func TestTextSubtitlesCachedInImageL2IsolatedFromVideoSegments(t *testing.T) {
 	}
 	if st := imageL2.Stats(); st.Hits < 1 {
 		t.Fatalf("expected warm imageL2 cache hit for subtitle, got %+v", st)
+	}
+}
+
+func makeSyntheticWebPVP8(w, h int) []byte {
+	buf := make([]byte, 32)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(buf)-8))
+	copy(buf[8:12], "WEBP")
+	copy(buf[12:16], "VP8 ")
+	binary.LittleEndian.PutUint32(buf[16:20], 12)
+	buf[23], buf[24], buf[25] = 0x9d, 0x01, 0x2a
+	// Set upper scale bits to confirm 14-bit width/height masking.
+	binary.LittleEndian.PutUint16(buf[26:28], uint16(w&0x3fff)|0x8000)
+	binary.LittleEndian.PutUint16(buf[28:30], uint16(h&0x3fff)|0x4000)
+	return buf
+}
+
+func makeSyntheticWebPVP8L(w, h int) []byte {
+	buf := make([]byte, 25)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(buf)-8))
+	copy(buf[8:12], "WEBP")
+	copy(buf[12:16], "VP8L")
+	binary.LittleEndian.PutUint32(buf[16:20], 5)
+	buf[20] = 0x2f
+	bits := uint32((w-1)&0x3fff) | (uint32((h-1)&0x3fff) << 14) | (1 << 28)
+	binary.LittleEndian.PutUint32(buf[21:25], bits)
+	return buf
+}
+
+func makeSyntheticWebPVP8X(w, h int) []byte {
+	buf := make([]byte, 30)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(buf)-8))
+	copy(buf[8:12], "WEBP")
+	copy(buf[12:16], "VP8X")
+	binary.LittleEndian.PutUint32(buf[16:20], 10)
+	wm1 := w - 1
+	hm1 := h - 1
+	buf[24], buf[25], buf[26] = byte(wm1), byte(wm1>>8), byte(wm1>>16)
+	buf[27], buf[28], buf[29] = byte(hm1), byte(hm1>>8), byte(hm1>>16)
+	return buf
+}
+
+func TestServeImagePassthrough304ZeroBlobIO(t *testing.T) {
+	ctx := context.Background()
+	cas, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+	store := &countingStatGetBlobStore{Store: cas}
+
+	smallPNG := makeTestPNG(t, 400, 300, color.RGBA{R: 15, G: 110, B: 220, A: 255})
+	key, _, err := store.Put(ctx, bytes.NewReader(smallPNG))
+	if err != nil {
+		t.Fatalf("store.Put: %v", err)
+	}
+
+	svc, err := NewService(Config{
+		Signer:      newTestSigner(t),
+		CustomBlobs: store,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	// 1. Cold passthrough request returns 200 OK with ETag = "<blobKey>" and only 1 Get / 0 Stat.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key+"?w=1080", nil)
+	if err := svc.ServeImage(ctx, rec, req, ImageRequest{BlobKey: key, MaxWidth: 1080}); err != nil {
+		t.Fatalf("ServeImage(200): %v", err)
+	}
+	wantBlobETag := `"` + key + `"`
+	if rec.Code != http.StatusOK || rec.Header().Get("ETag") != wantBlobETag || !bytes.Equal(rec.Body.Bytes(), smallPNG) {
+		t.Fatalf("cold passthrough mismatch: code=%d etag=%q bodyLen=%d", rec.Code, rec.Header().Get("ETag"), rec.Body.Len())
+	}
+	if store.gets.Load() != 1 || store.stats.Load() != 0 {
+		t.Fatalf("cold passthrough blob calls: gets=%d stats=%d, want 1/0", store.gets.Load(), store.stats.Load())
+	}
+
+	// 2. Evict passthrough cache completely, then revalidate with If-None-Match: "<blobKey>".
+	// Must return 304 Not Modified with 0 Stat and 0 additional Get calls.
+	svc.imaging = newImageService(defaultImageCacheEntries)
+
+	rec304 := httptest.NewRecorder()
+	req304 := httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key+"?w=1080", nil)
+	req304.Header.Set("If-None-Match", wantBlobETag)
+	if err := svc.ServeImage(ctx, rec304, req304, ImageRequest{BlobKey: key, MaxWidth: 1080}); err != nil {
+		t.Fatalf("ServeImage(304 resized-route): %v", err)
+	}
+	if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+		t.Fatalf("passthrough 304 mismatch: code=%d bodyLen=%d, want 304/0", rec304.Code, rec304.Body.Len())
+	}
+	if rec304.Header().Get("ETag") != wantBlobETag || rec304.Header().Get("Cache-Control") != cacheControlImmutable {
+		t.Fatalf("passthrough 304 headers: etag=%q cc=%q", rec304.Header().Get("ETag"), rec304.Header().Get("Cache-Control"))
+	}
+	if rec304.Header().Get("X-Content-Type-Options") != "nosniff" || rec304.Header().Get("Content-Security-Policy") != blobSandboxCSP {
+		t.Fatalf("missing security headers on passthrough 304: %v", rec304.Header())
+	}
+	if store.gets.Load() != 1 || store.stats.Load() != 0 {
+		t.Fatalf("passthrough 304 touched blob store: gets=%d stats=%d, want 1/0", store.gets.Load(), store.stats.Load())
+	}
+
+	// 3. No-resize-params conditional GET with If-None-Match: "<blobKey>" also returns 304 at 0 I/O.
+	recNoParam := httptest.NewRecorder()
+	reqNoParam := httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key, nil)
+	reqNoParam.Header.Set("If-None-Match", wantBlobETag)
+	if err := svc.ServeImage(ctx, recNoParam, reqNoParam, ImageRequest{BlobKey: key}); err != nil {
+		t.Fatalf("ServeImage(304 no-params): %v", err)
+	}
+	if recNoParam.Code != http.StatusNotModified || recNoParam.Header().Get("ETag") != wantBlobETag {
+		t.Fatalf("no-params 304 mismatch: code=%d etag=%q", recNoParam.Code, recNoParam.Header().Get("ETag"))
+	}
+	if store.gets.Load() != 1 || store.stats.Load() != 0 {
+		t.Fatalf("no-params 304 touched blob store: gets=%d stats=%d, want 1/0", store.gets.Load(), store.stats.Load())
+	}
+}
+
+func TestDecodeWebPConfigAndExternalResize(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Unit check decodeImageConfig across VP8, VP8L, VP8X, and invalid WebP payloads.
+	cases := []struct {
+		name  string
+		data  []byte
+		wantW int
+		wantH int
+	}{
+		{name: "VP8", data: makeSyntheticWebPVP8(2000, 3000), wantW: 2000, wantH: 3000},
+		{name: "VP8L", data: makeSyntheticWebPVP8L(1600, 900), wantW: 1600, wantH: 900},
+		{name: "VP8X", data: makeSyntheticWebPVP8X(3840, 2160), wantW: 3840, wantH: 2160},
+	}
+	for _, tc := range cases {
+		cfg, fmtName, err := decodeImageConfig(bytes.NewReader(tc.data))
+		if err != nil || fmtName != "webp" || cfg.Width != tc.wantW || cfg.Height != tc.wantH {
+			t.Fatalf("decodeImageConfig(%s) = (%dx%d, %q, %v), want (%dx%d, \"webp\", nil)",
+				tc.name, cfg.Width, cfg.Height, fmtName, err, tc.wantW, tc.wantH)
+		}
+	}
+
+	badVP8 := makeSyntheticWebPVP8(100, 100)
+	badVP8[23] = 0x00
+	badVP8L := makeSyntheticWebPVP8L(100, 100)
+	badVP8L[20] = 0x00
+	for _, bad := range [][]byte{badVP8, badVP8L, []byte("RIFF\x10\x00\x00\x00WEBPVP8Xshort")} {
+		if _, _, err := decodeImageConfig(bytes.NewReader(bad)); err == nil {
+			t.Fatalf("expected decodeImageConfig error for malformed WebP %x", bad)
+		}
+	}
+
+	// 2. WebP pixel bomb (VP8X 10000x10000) must be rejected with ErrInvalidRequest.
+	memBlobs := blob.NewMemoryStore()
+	bombKey, _, err := memBlobs.Put(ctx, bytes.NewReader(makeSyntheticWebPVP8X(10000, 10000)))
+	if err != nil {
+		t.Fatalf("Put(webp bomb): %v", err)
+	}
+	svcBomb, err := NewService(Config{Signer: newTestSigner(t), CustomBlobs: memBlobs})
+	if err != nil {
+		t.Fatalf("NewService(bomb): %v", err)
+	}
+	defer func() { _ = svcBomb.Close() }()
+	if err := svcBomb.ServeImage(ctx, httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/img", nil), ImageRequest{BlobKey: bombKey, MaxWidth: 480}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("ServeImage(WebP pixel bomb) = %v, want ErrInvalidRequest", err)
+	}
+
+	// 3. Large WebP (VP8 / VP8L / VP8X) invokes ExternalImageFileResizer on LocalCAS *os.File.
+	cas, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+	svcFile, err := NewService(Config{Signer: newTestSigner(t), CustomBlobs: cas})
+	if err != nil {
+		t.Fatalf("NewService(file): %v", err)
+	}
+	defer func() { _ = svcFile.Close() }()
+
+	resizedOut := makeSyntheticWebPVP8L(480, 270)
+	var fileCalls atomic.Int32
+	var lastW, lastH int
+	svcFile.SetExternalImageFileResizer(func(_ context.Context, inFile *os.File, w, h, q int, format string) ([]byte, string, error) {
+		fileCalls.Add(1)
+		if pos, serr := inFile.Seek(0, io.SeekCurrent); serr != nil || pos != 0 {
+			t.Errorf("WebP inFile seek offset = %d (err=%v), want 0", pos, serr)
+		}
+		lastW, lastH = w, h
+		return resizedOut, "image/webp", nil
+	})
+
+	for i, tc := range cases {
+		key, _, err := cas.Put(ctx, bytes.NewReader(tc.data))
+		if err != nil {
+			t.Fatalf("cas.Put(%s): %v", tc.name, err)
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key+"?w=480&fmt=webp", nil)
+		if err := svcFile.ServeImage(ctx, rec, req, ImageRequest{BlobKey: key, MaxWidth: 480, Format: "webp"}); err != nil {
+			t.Fatalf("ServeImage(%s): %v", tc.name, err)
+		}
+		wantW, wantH, _ := computeImageDownscaleDims(tc.wantW, tc.wantH, 480, 0)
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/webp" || !bytes.Equal(rec.Body.Bytes(), resizedOut) {
+			t.Fatalf("ServeImage(%s) mismatch: code=%d ct=%q len=%d", tc.name, rec.Code, rec.Header().Get("Content-Type"), rec.Body.Len())
+		}
+		if lastW != wantW || lastH != wantH {
+			t.Fatalf("ServeImage(%s) resized dims = %dx%d, want %dx%d", tc.name, lastW, lastH, wantW, wantH)
+		}
+		if int(fileCalls.Load()) != i+1 {
+			t.Fatalf("ServeImage(%s) fileCalls = %d, want %d", tc.name, fileCalls.Load(), i+1)
+		}
+	}
+
+	// 4. Large WebP via in-memory store invokes ExternalImageResizer, and falls back to
+	// single-Get passthrough cleanly when no external resizer is configured.
+	countingMem := &countingStatGetBlobStore{Store: memBlobs}
+	webpData := makeSyntheticWebPVP8X(1920, 1080)
+	webpKey, _, err := countingMem.Put(ctx, bytes.NewReader(webpData))
+	if err != nil {
+		t.Fatalf("Put(webp): %v", err)
+	}
+	svcMem, err := NewService(Config{Signer: newTestSigner(t), CustomBlobs: countingMem})
+	if err != nil {
+		t.Fatalf("NewService(mem): %v", err)
+	}
+	defer func() { _ = svcMem.Close() }()
+
+	// Without external resizer: passthrough original WebP in 1 Get with 0 pure-Go decodes.
+	recPT := httptest.NewRecorder()
+	if err := svcMem.ServeImage(ctx, recPT, httptest.NewRequest(http.MethodGet, "/img", nil), ImageRequest{BlobKey: webpKey, MaxWidth: 480}); err != nil {
+		t.Fatalf("ServeImage(webp no-resizer): %v", err)
+	}
+	if recPT.Code != http.StatusOK || !bytes.Equal(recPT.Body.Bytes(), webpData) || countingMem.gets.Load() != 1 || svcMem.imaging.decodeCount.Load() != 0 {
+		t.Fatalf("webp no-resizer passthrough: code=%d gets=%d decodes=%d", recPT.Code, countingMem.gets.Load(), svcMem.imaging.decodeCount.Load())
+	}
+
+	// With external resizer: resizes WebP cleanly on a fresh width bucket.
+	var extCalls atomic.Int32
+	svcMem.SetExternalResizer(func(_ context.Context, src []byte, w, h, q int, format string) ([]byte, string, error) {
+		extCalls.Add(1)
+		if !bytes.Equal(src, webpData) || w != 720 || h != 405 {
+			return nil, "", errors.New("unexpected extResizer input")
+		}
+		return resizedOut, "image/webp", nil
+	})
+	recExt := httptest.NewRecorder()
+	if err := svcMem.ServeImage(ctx, recExt, httptest.NewRequest(http.MethodGet, "/img", nil), ImageRequest{BlobKey: webpKey, MaxWidth: 720, Format: "webp"}); err != nil {
+		t.Fatalf("ServeImage(webp extResizer): %v", err)
+	}
+	if recExt.Code != http.StatusOK || extCalls.Load() != 1 || !bytes.Equal(recExt.Body.Bytes(), resizedOut) {
+		t.Fatalf("webp extResizer failed: code=%d extCalls=%d", recExt.Code, extCalls.Load())
+	}
+}
+
+func TestServeImageColdPassthroughSingleGetAndRaceClean(t *testing.T) {
+	ctx := context.Background()
+	smallPNG := makeTestPNG(t, 400, 300, color.RGBA{R: 90, G: 180, B: 60, A: 255})
+
+	t.Run("OSFile_LocalCAS", func(t *testing.T) {
+		cas, err := blob.NewLocalCAS(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewLocalCAS: %v", err)
+		}
+		store := &countingStatGetBlobStore{Store: cas}
+		key, _, err := store.Put(ctx, bytes.NewReader(smallPNG))
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		svc, err := NewService(Config{Signer: newTestSigner(t), CustomBlobs: store})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer func() { _ = svc.Close() }()
+
+		// Single cold passthrough must call imageBlobs.Get exactly ONCE.
+		rec := httptest.NewRecorder()
+		if err := svc.ServeImage(ctx, rec, httptest.NewRequest(http.MethodGet, "/img?w=1080", nil), ImageRequest{BlobKey: key, MaxWidth: 1080}); err != nil {
+			t.Fatalf("ServeImage: %v", err)
+		}
+		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), smallPNG) {
+			t.Fatalf("body/code mismatch: code=%d len=%d", rec.Code, rec.Body.Len())
+		}
+		if rec.Header().Get("ETag") != `"`+key+`"` || rec.Header().Get("Last-Modified") == "" || rec.Header().Get("Content-Type") != "image/png" {
+			t.Fatalf("unexpected headers: etag=%q lm=%q ct=%q", rec.Header().Get("ETag"), rec.Header().Get("Last-Modified"), rec.Header().Get("Content-Type"))
+		}
+		if store.gets.Load() != 1 || store.stats.Load() != 0 {
+			t.Fatalf("cold *os.File passthrough blob calls: gets=%d stats=%d, want 1/0", store.gets.Load(), store.stats.Load())
+		}
+
+		// Concurrent cold passthrough burst on a distinct bucket must be 100% -race clean.
+		const workers = 24
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var errs atomic.Int32
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				r := httptest.NewRecorder()
+				err := svc.ServeImage(ctx, r, httptest.NewRequest(http.MethodGet, "/img?w=720", nil), ImageRequest{BlobKey: key, MaxWidth: 720})
+				if err != nil || r.Code != http.StatusOK || !bytes.Equal(r.Body.Bytes(), smallPNG) {
+					errs.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if errs.Load() != 0 {
+			t.Fatalf("%d concurrent *os.File passthrough requests failed", errs.Load())
+		}
+	})
+
+	t.Run("InMemory_ReadCloser", func(t *testing.T) {
+		store := &countingStatGetBlobStore{Store: blob.NewMemoryStore()}
+		key, _, err := store.Put(ctx, bytes.NewReader(smallPNG))
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		svc, err := NewService(Config{Signer: newTestSigner(t), CustomBlobs: store})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer func() { _ = svc.Close() }()
+
+		// Single cold passthrough calls Get exactly once.
+		rec := httptest.NewRecorder()
+		if err := svc.ServeImage(ctx, rec, httptest.NewRequest(http.MethodGet, "/img?w=1080", nil), ImageRequest{BlobKey: key, MaxWidth: 1080}); err != nil {
+			t.Fatalf("ServeImage: %v", err)
+		}
+		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), smallPNG) {
+			t.Fatalf("body/code mismatch: code=%d len=%d", rec.Code, rec.Body.Len())
+		}
+		if store.gets.Load() != 1 || store.stats.Load() != 0 {
+			t.Fatalf("cold in-memory passthrough blob calls: gets=%d stats=%d, want 1/0", store.gets.Load(), store.stats.Load())
+		}
+
+		// Concurrent cold passthrough burst coalesces via singleflight and serves immutable raw bytes.
+		beforeGets := store.gets.Load()
+		const workers = 24
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var errs atomic.Int32
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				r := httptest.NewRecorder()
+				err := svc.ServeImage(ctx, r, httptest.NewRequest(http.MethodGet, "/img?w=720", nil), ImageRequest{BlobKey: key, MaxWidth: 720})
+				if err != nil || r.Code != http.StatusOK || !bytes.Equal(r.Body.Bytes(), smallPNG) {
+					errs.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if errs.Load() != 0 {
+			t.Fatalf("%d concurrent in-memory passthrough requests failed", errs.Load())
+		}
+		// At least one flight ran; none of the coalesced waiters caused double Get per flight.
+		if gotDelta := store.gets.Load() - beforeGets; gotDelta > workers {
+			t.Fatalf("unexpected excess Gets during concurrent burst: %d", gotDelta)
+		}
+	})
+}
+
+func TestArtworkDiskCacheSurvivesServiceRestartAndBoundsSize(t *testing.T) {
+	ctx := context.Background()
+	artworkDir := t.TempDir()
+
+	memStore := blob.NewMemoryStore()
+	posterBytes := makeTestPNG(t, 1200, 900, color.RGBA{R: 70, G: 130, B: 220, A: 255})
+	posterKey, _, err := memStore.Put(ctx, bytes.NewReader(posterBytes))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	store := &countingStatGetBlobStore{Store: memStore}
+	signer := newTestSigner(t)
+
+	// 1. Cold start on Service #1 populates both artworkL2 (RAM) and artworkDisk (disk).
+	svc1, err := NewService(Config{
+		Signer:          signer,
+		CustomBlobs:     store,
+		ArtworkCacheDir: artworkDir,
+	})
+	if err != nil {
+		t.Fatalf("NewService(1): %v", err)
+	}
+	fakeWebP := makeSyntheticWebPVP8L(480, 360)
+	var extCalls atomic.Int32
+	extResizer := func(_ context.Context, _ []byte, _, _, _ int, _ string) ([]byte, string, error) {
+		extCalls.Add(1)
+		return fakeWebP, "image/webp", nil
+	}
+	svc1.SetExternalResizer(extResizer)
+
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodGet, "/media/v1/images/"+posterKey+"?w=480&fmt=webp", nil)
+	if err := svc1.ServeImage(ctx, rec1, req1, ImageRequest{BlobKey: posterKey, MaxWidth: 480, Format: "webp"}); err != nil {
+		t.Fatalf("svc1.ServeImage: %v", err)
+	}
+	if rec1.Code != http.StatusOK || !bytes.Equal(rec1.Body.Bytes(), fakeWebP) || store.gets.Load() != 1 || extCalls.Load() != 1 {
+		t.Fatalf("svc1 cold miss mismatch: code=%d gets=%d extCalls=%d", rec1.Code, store.gets.Load(), extCalls.Load())
+	}
+	if err := svc1.Close(); err != nil {
+		t.Fatalf("svc1.Close: %v", err)
+	}
+
+	// 2. Restart: brand-new Service #2 pointing at the same ArtworkCacheDir must serve
+	// from disk with ZERO blobStore.Get calls and ZERO external/pure-Go resizer calls.
+	svc2, err := NewService(Config{
+		Signer:          signer,
+		CustomBlobs:     store,
+		ArtworkCacheDir: artworkDir,
+	})
+	if err != nil {
+		t.Fatalf("NewService(2): %v", err)
+	}
+	defer func() { _ = svc2.Close() }()
+	svc2.SetExternalResizer(extResizer)
+
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/media/v1/images/"+posterKey+"?w=480&fmt=webp", nil)
+	if err := svc2.ServeImage(ctx, rec2, req2, ImageRequest{BlobKey: posterKey, MaxWidth: 480, Format: "webp"}); err != nil {
+		t.Fatalf("svc2.ServeImage: %v", err)
+	}
+	if rec2.Code != http.StatusOK || rec2.Header().Get("Content-Type") != "image/webp" || !bytes.Equal(rec2.Body.Bytes(), fakeWebP) {
+		t.Fatalf("svc2 warm restart mismatch: code=%d ct=%q len=%d", rec2.Code, rec2.Header().Get("Content-Type"), rec2.Body.Len())
+	}
+	if rec2.Header().Get("ETag") != rec1.Header().Get("ETag") {
+		t.Fatalf("ETag changed across restart: got %q, want %q", rec2.Header().Get("ETag"), rec1.Header().Get("ETag"))
+	}
+	if store.gets.Load() != 1 || extCalls.Load() != 1 || svc2.imaging.decodeCount.Load() != 0 {
+		t.Fatalf("warm restart triggered origin I/O or resize: gets=%d extCalls=%d decodes=%d, want 1/1/0",
+			store.gets.Load(), extCalls.Load(), svc2.imaging.decodeCount.Load())
+	}
+	if st := svc2.artworkL2.Stats(); st.Entries != 1 {
+		t.Fatalf("expected warm disk hit to promote into svc2.artworkL2, stats=%+v", st)
+	}
+
+	// 3. Verify artworkDiskCache enforces maxBytes budget with oldest-entry eviction.
+	boundedDir := t.TempDir()
+	dc, err := newArtworkDiskCache(boundedDir, 2048)
+	if err != nil {
+		t.Fatalf("newArtworkDiskCache: %v", err)
+	}
+	k1 := deriveImageCacheHex(imgCacheKey{blobKey: posterKey, maxW: 240, quality: 85, outFormat: "webp"})
+	k2 := deriveImageCacheHex(imgCacheKey{blobKey: posterKey, maxW: 360, quality: 85, outFormat: "webp"})
+	k3 := deriveImageCacheHex(imgCacheKey{blobKey: posterKey, maxW: 480, quality: 85, outFormat: "webp"})
+	dc.put(k1, bytes.Repeat([]byte{0x11}, 1024))
+	time.Sleep(2 * time.Millisecond)
+	dc.put(k2, bytes.Repeat([]byte{0x22}, 1024))
+	time.Sleep(2 * time.Millisecond)
+	dc.put(k3, bytes.Repeat([]byte{0x33}, 1024)) // exceeds 2048 -> evicts oldest (k1) down to <= 1638
+
+	if _, ok := dc.get(k1); ok {
+		t.Fatal("expected oldest entry k1 to be evicted when exceeding maxBytes")
+	}
+	if got, ok := dc.get(k3); !ok || len(got) != 1024 || got[0] != 0x33 {
+		t.Fatalf("expected newest entry k3 to survive eviction, ok=%v len=%d", ok, len(got))
+	}
+}
+
+type gatedBlobStore struct {
+	blob.Store
+	gets    atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedBlobStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	if g.gets.Add(1) == 1 && g.entered != nil {
+		close(g.entered)
+		if g.release != nil {
+			<-g.release
+		}
+	}
+	return g.Store.Get(ctx, key)
+}
+
+func TestServeImagePassthroughCoalescingAndCancelNoFDLeak(t *testing.T) {
+	ctx := context.Background()
+	smallPNG := makeTestPNG(t, 400, 300, color.RGBA{R: 120, G: 60, B: 200, A: 255})
+
+	// 1. In-memory store: 16 coalesced waiters on a gated cold passthrough flight must
+	// share immutable raw bytes with exactly 1 imageBlobs.Get call total.
+	memBase := blob.NewMemoryStore()
+	memKey, _, err := memBase.Put(ctx, bytes.NewReader(smallPNG))
+	if err != nil {
+		t.Fatalf("Put(mem): %v", err)
+	}
+	gatedMem := &gatedBlobStore{
+		Store:   memBase,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	svcMem, err := NewService(Config{Signer: newTestSigner(t), CustomBlobs: gatedMem})
+	if err != nil {
+		t.Fatalf("NewService(mem): %v", err)
+	}
+	defer func() { _ = svcMem.Close() }()
+
+	const waiters = 16
+	var wg sync.WaitGroup
+	var failed atomic.Int32
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r := httptest.NewRecorder()
+		if err := svcMem.ServeImage(ctx, r, httptest.NewRequest(http.MethodGet, "/img?w=1080", nil), ImageRequest{BlobKey: memKey, MaxWidth: 1080}); err != nil || r.Code != http.StatusOK || !bytes.Equal(r.Body.Bytes(), smallPNG) {
+			failed.Add(1)
+		}
+	}()
+	<-gatedMem.entered
+	for range waiters - 1 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRecorder()
+			if err := svcMem.ServeImage(ctx, r, httptest.NewRequest(http.MethodGet, "/img?w=1080", nil), ImageRequest{BlobKey: memKey, MaxWidth: 1080}); err != nil || r.Code != http.StatusOK || !bytes.Equal(r.Body.Bytes(), smallPNG) {
+				failed.Add(1)
+			}
+		}()
+	}
+	// Give waiters a moment to join the in-flight singleflight before releasing Get.
+	time.Sleep(15 * time.Millisecond)
+	close(gatedMem.release)
+	wg.Wait()
+	if failed.Load() != 0 {
+		t.Fatalf("%d coalesced in-memory passthrough waiters failed", failed.Load())
+	}
+	if got := gatedMem.gets.Load(); got != 1 {
+		t.Fatalf("coalesced in-memory passthrough gets = %d, want exactly 1", got)
+	}
+
+	// 2. LocalCAS *os.File store: owner caller cancels mid-flight while secondary waiter
+	// remains; owner cleans up passthroughFileBox without leaking FD and waiter succeeds.
+	cas, err := blob.NewLocalCAS(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+	fileKey, _, err := cas.Put(ctx, bytes.NewReader(smallPNG))
+	if err != nil {
+		t.Fatalf("Put(cas): %v", err)
+	}
+	gatedFile := &gatedBlobStore{
+		Store:   cas,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	svcFile, err := NewService(Config{Signer: newTestSigner(t), CustomBlobs: gatedFile})
+	if err != nil {
+		t.Fatalf("NewService(file): %v", err)
+	}
+	defer func() { _ = svcFile.Close() }()
+
+	ownerCtx, cancelOwner := context.WithCancel(ctx)
+	ownerDone := make(chan error, 1)
+	go func() {
+		ownerDone <- svcFile.ServeImage(ownerCtx, httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/img?w=1080", nil), ImageRequest{BlobKey: fileKey, MaxWidth: 1080})
+	}()
+	<-gatedFile.entered
+
+	waiterRec := httptest.NewRecorder()
+	waiterDone := make(chan error, 1)
+	go func() {
+		waiterDone <- svcFile.ServeImage(ctx, waiterRec, httptest.NewRequest(http.MethodGet, "/img?w=1080", nil), ImageRequest{BlobKey: fileKey, MaxWidth: 1080})
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	// Cancel flight starter before releasing Get; starter exits with context.Canceled,
+	// its passthroughFileBox is marked closed, and waiter still receives valid original PNG.
+	cancelOwner()
+	if err := <-ownerDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled owner err = %v, want context.Canceled", err)
+	}
+	close(gatedFile.release)
+	if err := <-waiterDone; err != nil {
+		t.Fatalf("secondary waiter err = %v", err)
+	}
+	if waiterRec.Code != http.StatusOK || !bytes.Equal(waiterRec.Body.Bytes(), smallPNG) {
+		t.Fatalf("secondary waiter mismatch: code=%d len=%d", waiterRec.Code, waiterRec.Body.Len())
 	}
 }

@@ -250,8 +250,10 @@ type Config struct {
 	Revocations                     RevocationChecker
 	Assets                          AssetResolver
 	Segments                        segcache.Store
-	ImageL2Cache                    segcache.Store     // optional dedicated L2 image cache; defaults to an isolated bounded RingStore
-	ImageL2MaxBytes                 int64              // defaults to 64 MiB when ImageL2Cache is nil
+	ImageL2Cache                    segcache.Store     // optional shared L2 cache override (used for both ephemeral and artwork L2 when set)
+	ImageL2MaxBytes                 int64              // defaults to 64 MiB when ImageL2Cache is nil (ephemeral fonts/subtitles/PGS)
+	ArtworkCacheDir                 string             // optional persistent local disk cache directory for resized artwork
+	ArtworkCacheMaxBytes            int64              // RAM ring budget for dedicated resized artwork L2 (defaults to 128 MiB)
 	CustomBlobs                     blob.Store         // PostgreSQL-backed curated blobs
 	ImportedArtwork                 blob.Store         // optional local store for imported image originals
 	DerivedBlobs                    blob.Store         // rebuildable local derivative blobs (extracted subtitles, fonts, PGS, trickplay.bif)
@@ -287,6 +289,9 @@ type Service struct {
 	remuxAdmissionLimit int64
 	imageL2             segcache.Store
 	ownedImageL2        *segcache.RingStore
+	artworkL2           segcache.Store
+	ownedArtworkL2      *segcache.RingStore
+	artworkDisk         *artworkDiskCache
 	customBlobs         blob.Store
 	imageBlobs          blob.Store
 	derivedBlobs        blob.Store
@@ -342,6 +347,43 @@ func NewService(cfg Config) (*Service, error) {
 		}
 		imageL2 = ownedImageL2
 	}
+	artworkL2 := cfg.ImageL2Cache
+	var ownedArtworkL2 *segcache.RingStore
+	if artworkL2 == nil {
+		artMaxBytes := cfg.ArtworkCacheMaxBytes
+		if artMaxBytes <= 0 {
+			artMaxBytes = defaultArtworkL2CacheBytes
+		}
+		var err error
+		ownedArtworkL2, err = segcache.NewRingStore(artMaxBytes, "")
+		if err != nil {
+			if ownedImageL2 != nil {
+				_ = ownedImageL2.Close()
+			}
+			if ownedSegments != nil {
+				_ = ownedSegments.Close()
+			}
+			return nil, err
+		}
+		artworkL2 = ownedArtworkL2
+	}
+	var artworkDisk *artworkDiskCache
+	if dir := strings.TrimSpace(cfg.ArtworkCacheDir); dir != "" {
+		var err error
+		artworkDisk, err = newArtworkDiskCache(dir, defaultArtworkDiskMaxBytes)
+		if err != nil {
+			if ownedArtworkL2 != nil {
+				_ = ownedArtworkL2.Close()
+			}
+			if ownedImageL2 != nil {
+				_ = ownedImageL2.Close()
+			}
+			if ownedSegments != nil {
+				_ = ownedSegments.Close()
+			}
+			return nil, err
+		}
+	}
 	gridMS := cfg.GridDurationMS
 	if gridMS <= 0 {
 		gridMS = hls.DefaultGridDurationMS
@@ -373,6 +415,9 @@ func NewService(cfg Config) (*Service, error) {
 		ownedSegments:       ownedSegments,
 		imageL2:             imageL2,
 		ownedImageL2:        ownedImageL2,
+		artworkL2:           artworkL2,
+		ownedArtworkL2:      ownedArtworkL2,
+		artworkDisk:         artworkDisk,
 		customBlobs:         cfg.CustomBlobs,
 		imageBlobs:          blob.NewReadFallbackStore(cfg.ImportedArtwork, cfg.CustomBlobs),
 		derivedBlobs:        cfg.DerivedBlobs,
@@ -463,17 +508,20 @@ func (s *Service) Close() error {
 	bc := s.blockCache
 	s.blockCacheMu.Unlock()
 
-	var bcErr, imgErr, segErr error
+	var bcErr, imgErr, artErr, segErr error
 	if bc != nil {
 		bcErr = bc.Close()
 	}
 	if s.ownedImageL2 != nil {
 		imgErr = s.ownedImageL2.Close()
 	}
+	if s.ownedArtworkL2 != nil {
+		artErr = s.ownedArtworkL2.Close()
+	}
 	if s.ownedSegments != nil {
 		segErr = s.ownedSegments.Close()
 	}
-	return errors.Join(rpErr, bcErr, imgErr, segErr)
+	return errors.Join(rpErr, bcErr, imgErr, artErr, segErr)
 }
 
 // LookupTranscodeSpec statelessly reconstructs the structured TranscodeSpec

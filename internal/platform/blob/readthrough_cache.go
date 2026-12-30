@@ -35,10 +35,12 @@ type cacheShard struct {
 }
 
 // DiskReadThroughCache wraps an authoritative Store (such as PGCustomBlobStore)
-// with a bounded local disk LocalCAS read-through cache. Cache hits return an
-// *os.File (implementing io.ReadCloser and io.ReadSeeker for sendfile(2)) with
-// zero write syscalls (LRU access timestamps are tracked in memory per shard),
-// while Put and Delete invalidate local entries to preserve authoritative state.
+// with a bounded local disk LocalCAS read-through and write-through cache.
+// Cache hits return an *os.File (implementing io.ReadCloser and io.ReadSeeker
+// for sendfile(2)) with zero write syscalls (LRU access timestamps are tracked
+// in memory per shard). Because blob keys are immutable SHA-256 digests, Put
+// deduplicates warm entries and writes new eligible blobs through to local disk
+// without evicting warm copies, while Delete invalidates local entries.
 // Eviction runs asynchronously on a single-flight background goroutine.
 type DiskReadThroughCache struct {
 	origin        Store
@@ -135,17 +137,173 @@ func (c *DiskReadThroughCache) CacheDir() string {
 	return c.cache.Root()
 }
 
-// Put writes authoritatively to origin and invalidates any local cached copy
-// for the resulting key.
+// Put writes authoritatively to origin and preserves or populates the local
+// disk cache for immutable SHA-256 content keys instead of self-invalidating.
+// For *bytes.Reader inputs already cached locally and present in origin, Put
+// skips both origin BYTEA upload and local disk writes.
 func (c *DiskReadThroughCache) Put(ctx context.Context, r io.Reader) (string, int64, error) {
 	if c == nil || c.origin == nil {
 		return "", 0, errors.New("blob: nil read-through origin")
 	}
-	key, size, err := c.origin.Put(ctx, r)
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	if r == nil {
+		return c.origin.Put(ctx, nil)
+	}
+	if br, ok := r.(*bytes.Reader); ok {
+		return c.putBytesReader(ctx, br)
+	}
+	return c.putStream(ctx, r)
+}
+
+func (c *DiskReadThroughCache) putBytesReader(ctx context.Context, br *bytes.Reader) (string, int64, error) {
+	size := int64(br.Len())
+	startOff := br.Size() - size
+
+	h := sha256.New()
+	if _, err := br.WriteTo(h); err != nil {
+		return "", 0, err
+	}
+	expectedKey := hex.EncodeToString(h.Sum(nil))
+
+	if c.cache != nil {
+		if info, err := c.cache.Stat(ctx, expectedKey); err == nil && info.Size == size {
+			if _, oerr := c.origin.Stat(ctx, expectedKey); oerr == nil {
+				c.touchLocal(expectedKey)
+				return expectedKey, size, nil
+			}
+		}
+	}
+
+	if _, err := br.Seek(startOff, io.SeekStart); err != nil {
+		return "", 0, err
+	}
+	key, writtenSize, err := c.origin.Put(ctx, br)
 	if err != nil {
 		return "", 0, err
 	}
-	c.invalidateLocal(ctx, key)
+	if c.cache == nil || !IsValidKey(key) {
+		return key, writtenSize, nil
+	}
+	if key == expectedKey && writtenSize == size && writtenSize <= c.maxEntryBytes {
+		if c.writeThroughBytesReader(ctx, key, writtenSize, startOff, br) {
+			c.triggerEvict()
+		}
+		return key, writtenSize, nil
+	}
+	c.touchLocal(key)
+	return key, writtenSize, nil
+}
+
+func (c *DiskReadThroughCache) writeThroughBytesReader(
+	ctx context.Context,
+	key string,
+	size, startOff int64,
+	br *bytes.Reader,
+) bool {
+	mu := &c.fillMu[shardIndex(key)]
+	mu.Lock()
+	defer mu.Unlock()
+
+	if info, err := c.cache.Stat(ctx, key); err == nil && info.Size == size {
+		c.recordLocal(key, size)
+		return c.totalBytes.Load() > c.maxCacheBytes
+	}
+	if _, err := br.Seek(startOff, io.SeekStart); err != nil {
+		return false
+	}
+	if _, _, err := c.cache.Put(ctx, br); err != nil {
+		return false
+	}
+	c.recordLocal(key, size)
+	return c.totalBytes.Load() > c.maxCacheBytes
+}
+
+type writeThroughTeeReader struct {
+	src        io.Reader
+	tmp        *os.File
+	hasher     io.Writer
+	maxBytes   int64
+	written    int64
+	overflowed bool
+	writeErr   error
+}
+
+func (t *writeThroughTeeReader) Read(p []byte) (int, error) {
+	n, err := t.src.Read(p)
+	if n > 0 && !t.overflowed && t.writeErr == nil {
+		if int64(n) > t.maxBytes-t.written {
+			t.overflowed = true
+		} else {
+			nw, werr := t.tmp.Write(p[:n])
+			if werr != nil {
+				t.writeErr = werr
+			} else if nw != n {
+				t.writeErr = io.ErrShortWrite
+			} else {
+				_, _ = t.hasher.Write(p[:n])
+				t.written += int64(n)
+			}
+		}
+	}
+	return n, err
+}
+
+func (c *DiskReadThroughCache) putStream(ctx context.Context, r io.Reader) (string, int64, error) {
+	if c.cache == nil {
+		return c.origin.Put(ctx, r)
+	}
+	tmp, tmpErr := os.CreateTemp(c.cache.tmpDir, "put-*")
+	if tmpErr != nil {
+		key, size, err := c.origin.Put(ctx, r)
+		if err == nil {
+			c.touchLocal(key)
+		}
+		return key, size, err
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	tee := &writeThroughTeeReader{
+		src:      r,
+		tmp:      tmp,
+		hasher:   hasher,
+		maxBytes: c.maxEntryBytes,
+	}
+	key, size, err := c.origin.Put(ctx, tee)
+	if err != nil {
+		_ = tmp.Close()
+		return "", 0, err
+	}
+	closeErr := tmp.Close()
+	if !IsValidKey(key) {
+		return key, size, nil
+	}
+	if !tee.overflowed && tee.writeErr == nil && closeErr == nil &&
+		size == tee.written && size <= c.maxEntryBytes &&
+		hex.EncodeToString(hasher.Sum(nil)) == key {
+		mu := &c.fillMu[shardIndex(key)]
+		mu.Lock()
+		needsEvict := false
+		if commitErr := c.commitTempFile(tmpPath, key, size); commitErr == nil {
+			cleanupTmp = false
+			c.recordLocal(key, size)
+			needsEvict = c.totalBytes.Load() > c.maxCacheBytes
+		}
+		mu.Unlock()
+		if needsEvict {
+			c.triggerEvict()
+		}
+		return key, size, nil
+	}
+	c.touchLocal(key)
 	return key, size, nil
 }
 

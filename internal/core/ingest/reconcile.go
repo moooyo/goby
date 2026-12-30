@@ -9,7 +9,29 @@ import (
 	"sync"
 
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
+
+func fingerprintStorageFile(ctx context.Context, backend storage.Backend, relPath string, knownSize int64) (string, int64, error) {
+	if knownSize == 0 {
+		fp, err := ComputeFingerprint(nil, 0)
+		if err != nil {
+			return "", 0, fmt.Errorf("ingest: fingerprint %s: %w", relPath, err)
+		}
+		return fp, 0, nil
+	}
+	ra, size, err := storage.OpenReaderAtWithKnownSize(ctx, backend, relPath, knownSize)
+	if err != nil {
+		return "", 0, fmt.Errorf("ingest: open %s: %w", relPath, err)
+	}
+	fp, fpErr := ComputeFingerprint(ra, size)
+	_ = ra.Close()
+	if fpErr != nil {
+		return "", 0, fmt.Errorf("ingest: fingerprint %s: %w", relPath, fpErr)
+	}
+	return fp, size, nil
+}
 
 // reconcilePlan captures one bounded directory-grouped batch ready for move/rename
 // matching, sidecar attachment, batched probing/upserts, and unchanged sidecar refresh.
@@ -76,9 +98,19 @@ func (s *Scanner) reconcileBatch(ctx context.Context, plan reconcilePlan) error 
 
 func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) ([]probeTask, error) {
 	changedTasks := plan.changedTasks
+	toucher, canTouch := s.repo.(AssetToucher)
 	var candTaskIndices []int
 	for i, task := range changedTasks {
 		if !task.existsAtPath {
+			candTaskIndices = append(candTaskIndices, i)
+			continue
+		}
+		if canTouch &&
+			task.existing.AssetID > 0 &&
+			task.existing.FileSize == task.entry.Size &&
+			task.existing.Fingerprint != "" &&
+			task.existing.ProbeSource != "" &&
+			task.existing.ProbeSource != probe.SourcePending {
 			candTaskIndices = append(candTaskIndices, i)
 		}
 	}
@@ -110,15 +142,9 @@ func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) 
 					continue
 				}
 				task := changedTasks[candTaskIndices[pos]]
-				ra, size, openErr := plan.target.Backend.OpenReaderAt(ctx, task.relPath)
-				if openErr != nil {
-					outcomes[pos] = fpOutcome{err: fmt.Errorf("ingest: open %s: %w", task.relPath, openErr)}
-					continue
-				}
-				fp, fpErr := ComputeFingerprint(ra, size)
-				_ = ra.Close()
+				fp, size, fpErr := fingerprintStorageFile(ctx, plan.target.Backend, task.relPath, task.entry.Size)
 				if fpErr != nil {
-					outcomes[pos] = fpOutcome{err: fmt.Errorf("ingest: fingerprint %s: %w", task.relPath, fpErr)}
+					outcomes[pos] = fpOutcome{err: fpErr}
 					continue
 				}
 				outcomes[pos] = fpOutcome{fp: fp, size: size}
@@ -134,6 +160,9 @@ func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) 
 	seenKeys := make(map[fpSizeKey]struct{}, len(candTaskIndices))
 	lookupKeys := make([]FingerprintSizeKey, 0, len(candTaskIndices))
 	for pos, taskIdx := range candTaskIndices {
+		if changedTasks[taskIdx].existsAtPath {
+			continue
+		}
 		out := outcomes[pos]
 		if out.err != nil || out.fp == "" || out.size != changedTasks[taskIdx].entry.Size {
 			continue
@@ -184,8 +213,13 @@ func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) 
 		candPosByTask[taskIdx] = pos
 	}
 
-	var relocations []RelocateRequest
-	var moved []ExistingAsset
+	var (
+		relocations        []RelocateRequest
+		moved              []ExistingAsset
+		touches            []TouchRequest
+		touchedUnchanged   []ExistingAsset
+		activeTouchedCount int
+	)
 	remainingTasks := changedTasks[:0]
 	for idx, task := range changedTasks {
 		if pos, isCand := candPosByTask[idx]; isCand {
@@ -195,6 +229,30 @@ func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) 
 					return nil, out.err
 				}
 				plan.stats.Errors++
+				continue
+			}
+			if task.existsAtPath {
+				if out.size == task.entry.Size && out.fp == task.existing.Fingerprint {
+					touches = append(touches, TouchRequest{
+						AssetID: task.existing.AssetID,
+						MtimeNS: task.entry.MtimeNS,
+						ETag:    task.entry.ETag,
+					})
+					if isAssetActive(task.existing.Status) {
+						activeTouchedCount++
+					}
+					plan.seenIDs.Add(task.existing.AssetID)
+					if s.queue != nil {
+						refreshed := task.existing
+						refreshed.MtimeNS = task.entry.MtimeNS
+						refreshed.ETag = task.entry.ETag
+						refreshed.Status = "active"
+						touchedUnchanged = append(touchedUnchanged, refreshed)
+					}
+					continue
+				}
+				task.fingerprint = out.fp
+				remainingTasks = append(remainingTasks, task)
 				continue
 			}
 			if out.size == task.entry.Size && len(byFPSize) > 0 {
@@ -253,6 +311,20 @@ func (s *Scanner) relocateBatchAssets(ctx context.Context, plan *reconcilePlan) 
 	clear(changedTasks[len(remainingTasks):])
 	changedTasks = remainingTasks
 
+	if len(touches) > 0 {
+		restoredRecs, err := toucher.TouchAssets(ctx, plan.target.LibraryID, touches)
+		if err != nil {
+			return nil, fmt.Errorf("ingest: touch assets for library %d: %w", plan.target.LibraryID, err)
+		}
+		plan.stats.UnchangedSkipped += activeTouchedCount
+		plan.stats.Relocated += len(restoredRecs)
+		for _, rec := range restoredRecs {
+			plan.touchedItemIDs.add(rec.ItemID)
+			plan.seenIDs.Add(rec.AssetID)
+		}
+		plan.unchanged = append(plan.unchanged, touchedUnchanged...)
+	}
+
 	if len(relocations) > 0 {
 		relocRecords, err := s.repo.RelocateAssets(ctx, plan.target.LibraryID, relocations)
 		if err != nil {
@@ -298,11 +370,29 @@ func (s *Scanner) attachBatchSidecars(
 				return
 			}
 			t := &changedTasks[i]
-			t.sidecarSubtitles, t.sidecarMetadata, t.sidecarPosters, t.sidecarBackdrops, t.sidecarDigest = sidecars.matchAllForChanged(t.relPath, sc)
+			t.sidecarSubtitles, t.sidecarMetadata, t.sidecarPosters, t.sidecarBackdrops, t.sidecarStamps, t.sidecarDigest = sidecars.matchAllForChanged(t.relPath, sc)
 			if len(t.sidecarMetadata) > 0 || len(t.sidecarPosters) > 0 || len(t.sidecarBackdrops) > 0 {
 				t.parsed = parsePathClean(libraryKind, t.relPath)
 				t.hasParsed = true
 				localHasSidecar[t.parsed.CanonicalKey] = true
+			}
+			if t.existsAtPath && t.existing.SidecarDigest != "" && t.existing.MediaRevision > 0 && t.existing.LocalIngestRevision >= t.existing.MediaRevision {
+				if !t.hasParsed {
+					t.parsed = parsePathClean(libraryKind, t.relPath)
+					t.hasParsed = true
+				}
+				if t.existing.SourceKey == "" || t.existing.SourceKey == t.parsed.CanonicalKey {
+					prevMeta, prevSub, hasPrev := parseCombinedSidecarDigest(t.existing.SidecarDigest)
+					newMeta, newSub, _ := parseCombinedSidecarDigest(t.sidecarDigest)
+					if hasPrev {
+						if prevMeta != "" && newMeta == prevMeta {
+							t.skipMetaLocalIngest = true
+						}
+						if prevSub != "" && newSub == prevSub && len(t.sidecarSubtitles) > 0 {
+							t.skipSubLocalIngest = true
+						}
+					}
+				}
 			}
 			if sidecars.hasParentContainerSidecars(t.relPath) {
 				if !t.hasParsed {
@@ -350,9 +440,8 @@ func (s *Scanner) attachBatchSidecars(
 	return workHasSidecar
 }
 
-func checkUnchangedAssetSidecars(
+func buildUnchangedAssetSidecarJobs(
 	target LibraryTarget,
-	cleanPrefix string,
 	sidecars *sidecarIndex,
 	sc *sidecarScratch,
 	prev ExistingAsset,
@@ -363,19 +452,16 @@ func checkUnchangedAssetSidecars(
 	if prev.ItemID <= 0 {
 		return
 	}
-	if cleanPrefix != "" && cleanPrefix == rel {
-		return
-	}
-	if sidecars.combinedDigestMatches(rel, prev.SidecarDigest, sc) {
-		return
-	}
 
-	var metaPaths, posterPaths, backdropPaths, subPaths []string
-	var maxMetaMtime int64
-	var metaDigest, subDigest string
+	var (
+		metaPaths, posterPaths, backdropPaths, subPaths []string
+		metaStamps, subStamps                           map[string]SidecarFileStamp
+		maxMetaMtime                                    int64
+		metaDigest, subDigest                           string
+	)
 	if !sidecars.isEmpty() {
-		metaPaths, posterPaths, backdropPaths, maxMetaMtime, metaDigest = sidecars.matchMediaSidecarsWithScratch(rel, sc)
-		subPaths, _, subDigest = sidecars.matchSubtitlesWithScratch(rel, sc)
+		metaPaths, posterPaths, backdropPaths, metaStamps, maxMetaMtime, metaDigest = sidecars.matchMediaSidecarsWithStamps(rel, sc)
+		subPaths, subStamps, _, subDigest = sidecars.matchSubtitlesWithStamps(rel, sc)
 	}
 	currentDigest := formatCombinedSidecarDigest(metaDigest, subDigest)
 	if currentDigest == prev.SidecarDigest {
@@ -400,6 +486,7 @@ func checkUnchangedAssetSidecars(
 				SidecarMetadata:   metaPaths,
 				SidecarPosters:    posterPaths,
 				SidecarBackdrops:  backdropPaths,
+				SidecarStamps:     metaStamps,
 				SidecarHintsKnown: true,
 				ExternalIDs:       parsed.ExternalIDs,
 				SeriesTitle:       parsed.SeriesTitle,
@@ -430,6 +517,7 @@ func checkUnchangedAssetSidecars(
 				RelPath:          rel,
 				MediaRevision:    rev,
 				SidecarSubtitles: subPaths,
+				SidecarStamps:    subStamps,
 				SubtitleDigest:   subDigest,
 			},
 		})
@@ -449,16 +537,14 @@ func (s *Scanner) reconcileUnchangedSidecars(ctx context.Context, plan reconcile
 		return nil
 	}
 
-	var (
-		sidecarJobs   []jobs.EnqueueRequest
-		digestUpdates []SidecarDigestUpdate
-	)
-
+	// Pass 1: Filter to only assets whose deterministic sidecar digest actually
+	// changed before inspecting or resolving ItemID, keeping unchanged rescans
+	// strictly join-free and zero-query.
+	var dirty []ExistingAsset
 	if len(unchanged) >= 256 && s.cfg.Workers > 1 && !plan.sidecars.isEmpty() {
 		type workerOut struct {
-			jobs    []jobs.EnqueueRequest
-			updates []SidecarDigestUpdate
-			err     error
+			dirty []ExistingAsset
+			err   error
 		}
 		workerCount := min(s.cfg.Workers, (len(unchanged)+127)/128)
 		outs := make([]workerOut, workerCount)
@@ -474,8 +560,7 @@ func (s *Scanner) reconcileUnchangedSidecars(ctx context.Context, plan reconcile
 			go func(idx, st, en int) {
 				defer wg.Done()
 				sc := newSidecarScratch()
-				var localJobs []jobs.EnqueueRequest
-				var localUpdates []SidecarDigestUpdate
+				var localDirty []ExistingAsset
 				for i := st; i < en; i++ {
 					if i&63 == 0 {
 						if err := ctx.Err(); err != nil {
@@ -483,10 +568,16 @@ func (s *Scanner) reconcileUnchangedSidecars(ctx context.Context, plan reconcile
 							return
 						}
 					}
-					checkUnchangedAssetSidecars(plan.target, plan.cleanPrefix, plan.sidecars, sc, unchanged[i], &localJobs, &localUpdates)
+					prev := unchanged[i]
+					if plan.cleanPrefix != "" && plan.cleanPrefix == prev.RelPath {
+						continue
+					}
+					if plan.sidecars.combinedDigestMatches(prev.RelPath, prev.SidecarDigest, sc) {
+						continue
+					}
+					localDirty = append(localDirty, prev)
 				}
-				outs[idx].jobs = localJobs
-				outs[idx].updates = localUpdates
+				outs[idx].dirty = localDirty
 			}(w, start, end)
 		}
 		wg.Wait()
@@ -495,11 +586,8 @@ func (s *Scanner) reconcileUnchangedSidecars(ctx context.Context, plan reconcile
 			if o.err != nil {
 				return o.err
 			}
-			if len(o.jobs) > 0 {
-				sidecarJobs = append(sidecarJobs, o.jobs...)
-			}
-			if len(o.updates) > 0 {
-				digestUpdates = append(digestUpdates, o.updates...)
+			if len(o.dirty) > 0 {
+				dirty = append(dirty, o.dirty...)
 			}
 		}
 	} else {
@@ -511,8 +599,56 @@ func (s *Scanner) reconcileUnchangedSidecars(ctx context.Context, plan reconcile
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			checkUnchangedAssetSidecars(plan.target, plan.cleanPrefix, plan.sidecars, sc, prev, &sidecarJobs, &digestUpdates)
+			if plan.cleanPrefix != "" && plan.cleanPrefix == prev.RelPath {
+				continue
+			}
+			if plan.sidecars.combinedDigestMatches(prev.RelPath, prev.SidecarDigest, sc) {
+				continue
+			}
+			dirty = append(dirty, prev)
 		}
+	}
+
+	if len(dirty) == 0 {
+		return nil
+	}
+
+	// Pass 2: Lazily batch-resolve primary ItemIDs only for digest-changed assets
+	// whose ItemID was not populated by join-free LoadExistingAssetsByPaths.
+	var missingItemAssetIDs []int64
+	for i := range dirty {
+		if dirty[i].ItemID <= 0 && dirty[i].AssetID > 0 {
+			missingItemAssetIDs = append(missingItemAssetIDs, dirty[i].AssetID)
+		}
+	}
+	if len(missingItemAssetIDs) > 0 {
+		if resolver, ok := s.repo.(AssetPrimaryItemResolver); ok {
+			resolved, err := resolver.ResolveAssetPrimaryItemIDs(ctx, missingItemAssetIDs)
+			if err != nil {
+				return fmt.Errorf("ingest: resolve primary item IDs for library %d: %w", plan.target.LibraryID, err)
+			}
+			for i := range dirty {
+				if dirty[i].ItemID <= 0 && dirty[i].AssetID > 0 {
+					dirty[i].ItemID = resolved[dirty[i].AssetID]
+				}
+			}
+		}
+	}
+
+	// Pass 3: Build sidecar refresh jobs and digest updates for dirty assets.
+	var (
+		sidecarJobs   []jobs.EnqueueRequest
+		digestUpdates []SidecarDigestUpdate
+	)
+	var sc *sidecarScratch
+	if !plan.sidecars.isEmpty() {
+		sc = newSidecarScratch()
+	}
+	for _, prev := range dirty {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		buildUnchangedAssetSidecarJobs(plan.target, plan.sidecars, sc, prev, &sidecarJobs, &digestUpdates)
 	}
 
 	if len(sidecarJobs) == 0 && len(digestUpdates) == 0 {

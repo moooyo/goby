@@ -134,15 +134,35 @@ func (s *Scanner) probeAndUpsert(
 			}
 			if useAtomicJobs {
 				batchParents := make(map[string]struct{})
+				hook := &containerDigestTxHook{}
+				var fallbackFilter func(map[string]string) (map[string]bool, error)
+				if store, ok := s.repo.(ContainerSidecarDigestStore); ok {
+					fallbackFilter = func(digests map[string]string) (map[string]bool, error) {
+						return store.FilterAndUpdateContainerSidecarDigests(ctx, target.LibraryID, digests)
+					}
+				}
+				hookCtx := context.WithValue(ctx, containerDigestTxHookKey{}, hook)
 				records, inserted, err := s.repo.UpsertBatchWithQueue(
-					ctx,
+					hookCtx,
 					target.LibraryID,
 					IngestBatch{Assets: batch, LibraryWasEmpty: libraryTrulyEmpty, DeferMetadataScrape: s.cfg.DeferMetadataScrapeToSweeper},
 					s.queue,
 					func(recs []UpsertedRecord) []jobs.EnqueueRequest {
-						return s.buildBatchJobs(target.LibraryID, batch, recs, sidecars, enqueuedParents, batchParents, workHasSidecar)
+						filterFn := hook.filter
+						if filterFn == nil {
+							filterFn = fallbackFilter
+						}
+						reqs, bErr := s.buildBatchJobs(target.LibraryID, batch, recs, sidecars, enqueuedParents, batchParents, workHasSidecar, filterFn)
+						if bErr != nil {
+							hook.err = bErr
+							return nil
+						}
+						return reqs
 					},
 				)
+				if err == nil && hook.err != nil {
+					err = hook.err
+				}
 				if err != nil {
 					flushErr = fmt.Errorf("ingest: atomic upsert batch for library %d: %w", target.LibraryID, err)
 					cancelWorkers()
@@ -251,15 +271,10 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 
 	fingerprint := task.fingerprint
 	if fingerprint == "" {
-		readerAt, size, err := target.Backend.OpenReaderAt(ctx, task.relPath)
-		if err != nil {
-			return probeResult{err: fmt.Errorf("ingest: open %s: %w", task.relPath, err)}
-		}
 		var fpErr error
-		fingerprint, fpErr = ComputeFingerprint(readerAt, size)
-		_ = readerAt.Close()
+		fingerprint, _, fpErr = fingerprintStorageFile(ctx, target.Backend, task.relPath, task.entry.Size)
 		if fpErr != nil {
-			return probeResult{err: fmt.Errorf("ingest: fingerprint %s: %w", task.relPath, fpErr)}
+			return probeResult{err: fpErr}
 		}
 	}
 
@@ -291,19 +306,22 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 
 	return probeResult{
 		asset: ScannedAsset{
-			RelPath:          task.relPath,
-			FileSize:         task.entry.Size,
-			MtimeNS:          task.entry.MtimeNS,
-			ETag:             task.entry.ETag,
-			Fingerprint:      fingerprint,
-			Parsed:           parsed,
-			Facts:            facts,
+			RelPath:               task.relPath,
+			FileSize:              task.entry.Size,
+			MtimeNS:               task.entry.MtimeNS,
+			ETag:                  task.entry.ETag,
+			Fingerprint:           fingerprint,
+			Parsed:                parsed,
+			Facts:                 facts,
 			SidecarSubtitles:      task.sidecarSubtitles,
 			SidecarMetadata:       task.sidecarMetadata,
 			SidecarPosters:        task.sidecarPosters,
 			SidecarBackdrops:      task.sidecarBackdrops,
+			SidecarStamps:         task.sidecarStamps,
 			SeriesHasLocalSidecar: task.seriesHasLocalSidecar,
 			SeasonHasLocalSidecar: task.seasonHasLocalSidecar,
+			SkipMetaLocalIngest:   task.skipMetaLocalIngest,
+			SkipSubLocalIngest:    task.skipSubLocalIngest,
 			SidecarDigest:         task.sidecarDigest,
 			MediaRevision:         task.nextRevision,
 		},
@@ -351,8 +369,17 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 		return nil, nil
 	}
 
+	var filterFn func(map[string]string) (map[string]bool, error)
+	if store, ok := s.repo.(ContainerSidecarDigestStore); ok {
+		filterFn = func(digests map[string]string) (map[string]bool, error) {
+			return store.FilterAndUpdateContainerSidecarDigests(ctx, libraryID, digests)
+		}
+	}
 	batchParents := make(map[string]struct{})
-	pendingJobs := s.buildBatchJobs(libraryID, assets, records, sidecars, enqueuedParents, batchParents, workHasSidecar)
+	pendingJobs, err := s.buildBatchJobs(libraryID, assets, records, sidecars, enqueuedParents, batchParents, workHasSidecar, filterFn)
+	if err != nil {
+		return nil, fmt.Errorf("ingest: filter container sidecar digests for library %d: %w", libraryID, err)
+	}
 	for k := range batchParents {
 		enqueuedParents[k] = struct{}{}
 	}
@@ -367,7 +394,8 @@ func (s *Scanner) buildBatchJobs(
 	enqueuedParents map[string]struct{},
 	batchParents map[string]struct{},
 	workHasSidecar map[string]bool,
-) []jobs.EnqueueRequest {
+	filterContainerDigests func(digests map[string]string) (map[string]bool, error),
+) ([]jobs.EnqueueRequest, error) {
 	primaryByPath := make(map[string]UpsertedRecord, len(records))
 	var multiByPath map[string][]UpsertedRecord
 	for _, rec := range records {
@@ -396,6 +424,7 @@ func (s *Scanner) buildBatchJobs(
 		return false
 	}
 
+	var containerDigests map[string]string
 	pendingJobs := make([]jobs.EnqueueRequest, 0, len(assets)*2)
 	var singleRec [1]UpsertedRecord
 	for _, asset := range assets {
@@ -417,9 +446,15 @@ func (s *Scanner) buildBatchJobs(
 			if primaryRec.SeriesID > 0 && asset.Parsed.SeriesCanonicalKey != "" {
 				seriesKey := formatWorkResourceKey(libraryID, asset.Parsed.SeriesCanonicalKey)
 				if !seenParent(seriesKey) {
-					sMeta, sPosters, sBackdrops := sidecars.matchSeriesSidecars(asset.RelPath)
-					jobKind := metadataJobKindForHints(sMeta, sPosters, sBackdrops)
+					sm := sidecars.matchSeriesSidecarsWithDigest(asset.RelPath)
+					jobKind := metadataJobKindForHints(sm.meta, sm.posters, sm.backdrops)
 					if jobKind == jobs.KindSidecarImport || !s.cfg.DeferMetadataScrapeToSweeper {
+						if jobKind == jobs.KindSidecarImport && sm.digest != "" {
+							if containerDigests == nil {
+								containerDigests = make(map[string]string)
+							}
+							containerDigests[asset.Parsed.SeriesCanonicalKey] = sm.digest
+						}
 						pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
 							Kind:        jobKind,
 							ResourceKey: seriesKey,
@@ -430,9 +465,10 @@ func (s *Scanner) buildBatchJobs(
 								CanonicalKey:      asset.Parsed.SeriesCanonicalKey,
 								Kind:              ItemKindSeries,
 								RelPath:           asset.RelPath,
-								SidecarMetadata:   sMeta,
-								SidecarPosters:    sPosters,
-								SidecarBackdrops:  sBackdrops,
+								SidecarMetadata:   sm.meta,
+								SidecarPosters:    sm.posters,
+								SidecarBackdrops:  sm.backdrops,
+								SidecarStamps:     sm.stamps,
 								SidecarHintsKnown: true,
 								ExternalIDs:       asset.Parsed.ExternalIDs,
 								SeriesTitle:       asset.Parsed.SeriesTitle,
@@ -446,9 +482,15 @@ func (s *Scanner) buildBatchJobs(
 			if primaryRec.SeasonID > 0 && asset.Parsed.SeasonCanonicalKey != "" {
 				seasonKey := formatWorkResourceKey(libraryID, asset.Parsed.SeasonCanonicalKey)
 				if !seenParent(seasonKey) {
-					snMeta, snPosters, snBackdrops := sidecars.matchSeasonSidecars(asset.RelPath, asset.Parsed.SeasonNumber)
-					jobKind := metadataJobKindForHints(snMeta, snPosters, snBackdrops)
+					snm := sidecars.matchSeasonSidecarsWithDigest(asset.RelPath, asset.Parsed.SeasonNumber)
+					jobKind := metadataJobKindForHints(snm.meta, snm.posters, snm.backdrops)
 					if jobKind == jobs.KindSidecarImport || !s.cfg.DeferMetadataScrapeToSweeper {
+						if jobKind == jobs.KindSidecarImport && snm.digest != "" {
+							if containerDigests == nil {
+								containerDigests = make(map[string]string)
+							}
+							containerDigests[asset.Parsed.SeasonCanonicalKey] = snm.digest
+						}
 						pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
 							Kind:        jobKind,
 							ResourceKey: seasonKey,
@@ -459,9 +501,10 @@ func (s *Scanner) buildBatchJobs(
 								CanonicalKey:      asset.Parsed.SeasonCanonicalKey,
 								Kind:              ItemKindSeason,
 								RelPath:           asset.RelPath,
-								SidecarMetadata:   snMeta,
-								SidecarPosters:    snPosters,
-								SidecarBackdrops:  snBackdrops,
+								SidecarMetadata:   snm.meta,
+								SidecarPosters:    snm.posters,
+								SidecarBackdrops:  snm.backdrops,
+								SidecarStamps:     snm.stamps,
 								SidecarHintsKnown: true,
 								ExternalIDs:       asset.Parsed.ExternalIDs,
 								SeriesTitle:       asset.Parsed.SeriesTitle,
@@ -515,7 +558,27 @@ func (s *Scanner) buildBatchJobs(
 		}
 	}
 
-	return pendingJobs
+	if len(containerDigests) > 0 && filterContainerDigests != nil {
+		changed, err := filterContainerDigests(containerDigests)
+		if err != nil {
+			return nil, err
+		}
+		kept := pendingJobs[:0]
+		for _, req := range pendingJobs {
+			if req.Kind == jobs.KindSidecarImport {
+				if p, ok := req.Payload.(MetadataImportPayload); ok && (p.Kind == ItemKindSeries || p.Kind == ItemKindSeason) {
+					if _, expected := containerDigests[p.CanonicalKey]; expected && !changed[p.CanonicalKey] {
+						continue
+					}
+				}
+			}
+			kept = append(kept, req)
+		}
+		clear(pendingJobs[len(kept):])
+		pendingJobs = kept
+	}
+
+	return pendingJobs, nil
 }
 
 func isMKVAssetContainer(container, relPath string) bool {

@@ -1047,3 +1047,560 @@ func TestTMDBZeroScoreSearchReturnsNotFoundAndSeasonEpisodeIgnoreOwnTMDBID(t *te
 		t.Fatalf("expected 1 /search/tv fallback call, got %d", got)
 	}
 }
+
+func TestTMDBScraperSeasonCacheEliminatesPerEpisodeRequests(t *testing.T) {
+	ctx := context.Background()
+	stillBytes := sampleJPEG()
+
+	var (
+		seasonZHCalls atomic.Int32
+		seasonENCalls atomic.Int32
+		episodeCalls  atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/3/tv/1396/season/1":
+			lang := r.URL.Query().Get("language")
+			if lang == "en-US" {
+				seasonENCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":            3572,
+					"name":          "Season 1",
+					"overview":      "English season overview.",
+					"season_number": 1,
+					"episodes": []map[string]any{
+						{"id": 1001, "name": "Pilot", "overview": "English ep 1 overview.", "episode_number": 1, "season_number": 1},
+						{"id": 1002, "name": "Ep Two", "overview": "English ep 2 overview.", "episode_number": 2, "season_number": 1},
+						{"id": 1003, "name": "Ep Three", "overview": "English ep 3 overview.", "episode_number": 3, "season_number": 1},
+					},
+				})
+				return
+			}
+			seasonZHCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            3572,
+				"name":          "第 1 季",
+				"overview":      "第一季简介",
+				"air_date":      "2008-01-20",
+				"season_number": 1,
+				"episodes": []map[string]any{
+					{
+						"id":             1001,
+						"name":           "第一集",
+						"overview":       "中文简介",
+						"air_date":       "2008-01-20",
+						"season_number":  1,
+						"episode_number": 1,
+						"still_path":     "/s1e1.jpg",
+						"crew":           []map[string]any{{"name": "Vince Gilligan", "job": "Director"}},
+					},
+					{
+						"id":             1002,
+						"name":           "第二集",
+						"overview":       "", // triggers shared en-US season fallback
+						"air_date":       "2008-01-27",
+						"season_number":  1,
+						"episode_number": 2,
+						"still_path":     "/s1e2.jpg",
+					},
+					{
+						"id":             1003,
+						"name":           "第三集",
+						"overview":       "", // reuses cached en-US season fallback
+						"air_date":       "2008-02-10",
+						"season_number":  1,
+						"episode_number": 3,
+					},
+				},
+			})
+
+		case "/3/tv/1396/season/2":
+			seasonZHCalls.Add(1)
+			time.Sleep(15 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            3573,
+				"name":          "Season 2",
+				"season_number": 2,
+				"episodes": []map[string]any{
+					{"id": 2001, "name": "S2E1", "overview": "Overview 1", "season_number": 2, "episode_number": 1},
+					{"id": 2002, "name": "S2E2", "overview": "Overview 2", "season_number": 2, "episode_number": 2},
+				},
+			})
+
+		case "/images/s1e1.jpg", "/images/s1e2.jpg":
+			_, _ = w.Write(stillBytes)
+
+		default:
+			if strings.Contains(r.URL.Path, "/episode/") {
+				episodeCalls.Add(1)
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	scraper, err := NewTMDBScraper(TMDBConfig{
+		APIKey:          "season-cache-key",
+		BaseURL:         srv.URL + "/3",
+		ImageBaseURL:    srv.URL + "/images",
+		Language:        "zh-CN",
+		RateLimitPerSec: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewTMDBScraper: %v", err)
+	}
+
+	// 1. Season fetch primes seasonCache with all 3 episodes.
+	if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
+		Kind:         metacodec.KindSeason,
+		ExternalIDs:  map[string]string{"tmdb_series": "1396"},
+		SeasonNumber: 1,
+	}); err != nil {
+		t.Fatalf("Fetch season 1: %v", err)
+	}
+
+	// 2. All 3 episodes hit seasonCache with 0 /episode/{E} calls and only 1 shared en-US season call.
+	ep1, art1, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
+		Kind:          metacodec.KindEpisode,
+		ExternalIDs:   map[string]string{"tmdb_series": "1396"},
+		SeasonNumber:  1,
+		EpisodeNumber: 1,
+	})
+	if err != nil || ep1.Title != "第一集" || ep1.Overview != "中文简介" || !bytes.Equal(art1["thumb"], stillBytes) {
+		t.Fatalf("ep1 = (%+v, art=%d, err=%v)", ep1, len(art1), err)
+	}
+	ep2, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
+		Kind:          metacodec.KindEpisode,
+		ExternalIDs:   map[string]string{"tmdb_series": "1396"},
+		SeasonNumber:  1,
+		EpisodeNumber: 2,
+	})
+	if err != nil || ep2.Title != "第二集" || ep2.Overview != "English ep 2 overview." {
+		t.Fatalf("ep2 = (%+v, err=%v)", ep2, err)
+	}
+	ep3, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
+		Kind:          metacodec.KindEpisode,
+		ExternalIDs:   map[string]string{"tmdb_series": "1396"},
+		SeasonNumber:  1,
+		EpisodeNumber: 3,
+	})
+	if err != nil || ep3.Title != "第三集" || ep3.Overview != "English ep 3 overview." {
+		t.Fatalf("ep3 = (%+v, err=%v)", ep3, err)
+	}
+
+	if seasonZHCalls.Load() != 1 || seasonENCalls.Load() != 1 || episodeCalls.Load() != 0 {
+		t.Fatalf("unexpected TMDB call counts: seasonZH=%d seasonEN=%d episode=%d, want (1, 1, 0)",
+			seasonZHCalls.Load(), seasonENCalls.Load(), episodeCalls.Load())
+	}
+
+	// 3. Concurrent cold episode fetches on Season 2 coalesce onto a single /season/2 request.
+	beforeS2 := seasonZHCalls.Load()
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for epNum := 1; epNum <= 2; epNum++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			doc, _, fErr := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
+				Kind:          metacodec.KindEpisode,
+				ExternalIDs:   map[string]string{"tmdb_series": "1396"},
+				SeasonNumber:  2,
+				EpisodeNumber: n,
+			})
+			if fErr != nil {
+				errs <- fErr
+				return
+			}
+			if doc.Title != fmt.Sprintf("S2E%d", n) {
+				errs <- fmt.Errorf("unexpected title %q for S2E%d", doc.Title, n)
+			}
+		}(epNum)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent S2 episode fetch: %v", e)
+	}
+	if got := seasonZHCalls.Load() - beforeS2; got != 1 {
+		t.Fatalf("expected concurrent S2 episodes to coalesce onto 1 /season/2 call, got %d", got)
+	}
+}
+
+func TestTMDBScraperSearchAndIMDbCachePositiveAndNegative(t *testing.T) {
+	ctx := context.Background()
+	var (
+		movieSearchCalls atomic.Int32
+		tvSearchCalls    atomic.Int32
+		imdbFindCalls    atomic.Int32
+		failNextSearch   atomic.Bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/3/search/movie":
+			movieSearchCalls.Add(1)
+			if failNextSearch.Swap(false) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if r.URL.Query().Get("query") == "Inception" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{{"id": 27205, "title": "Inception", "release_date": "2010-07-16"}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+		case "/3/search/tv":
+			tvSearchCalls.Add(1)
+			if r.URL.Query().Get("query") == "Andor" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{{"id": 83867, "name": "Andor", "first_air_date": "2022-09-21"}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+		case "/3/find/tt9999999":
+			imdbFindCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"tv_results": []any{}})
+		case "/3/find/tt1375666":
+			imdbFindCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"movie_results": []map[string]any{{"id": 27205, "title": "Inception"}},
+			})
+		case "/3/movie/27205":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 27205, "title": "Inception", "overview": "Dreams."})
+		case "/3/tv/83867":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 83867, "name": "Andor", "overview": "Rebellion."})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	scraper, err := NewTMDBScraper(TMDBConfig{
+		APIKey:          "search-cache-key",
+		BaseURL:         srv.URL + "/3",
+		DisableArtwork:  true,
+		RateLimitPerSec: -1,
+		MaxRetries:      -1,
+	})
+	if err != nil {
+		t.Fatalf("NewTMDBScraper: %v", err)
+	}
+
+	// Transient 503 must NOT be negative-cached.
+	failNextSearch.Store(true)
+	if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{Kind: metacodec.KindMovie, Title: "Inception", Year: 2010}); err == nil {
+		t.Fatal("expected 503 error on first Inception search")
+	}
+	// Next two Inception calls hit /search/movie only once (positive cache).
+	for range 2 {
+		if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{Kind: metacodec.KindMovie, Title: "Inception", Year: 2010}); err != nil {
+			t.Fatalf("Inception fetch: %v", err)
+		}
+	}
+	if movieSearchCalls.Load() != 2 {
+		t.Fatalf("movieSearchCalls = %d, want 2 (1 transient 503 + 1 cached hit)", movieSearchCalls.Load())
+	}
+
+	// Repeated unmatched TV searches hit negative cache (1 HTTP call total).
+	for range 3 {
+		if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{Kind: metacodec.KindSeries, Title: "NoSuchShow"}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("unmatched TV err = %v, want ErrNotFound", err)
+		}
+	}
+	// Repeated matched TV searches hit positive cache (1 HTTP call total).
+	for range 3 {
+		if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{Kind: metacodec.KindSeries, Title: "Andor"}); err != nil {
+			t.Fatalf("Andor fetch: %v", err)
+		}
+	}
+	if tvSearchCalls.Load() != 2 {
+		t.Fatalf("tvSearchCalls = %d, want 2 (1 negative + 1 positive)", tvSearchCalls.Load())
+	}
+
+	// Repeated IMDb /find lookups (positive + empty negative) hit imdbCache.
+	for range 3 {
+		if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{Kind: metacodec.KindMovie, ExternalIDs: map[string]string{"imdb": "tt1375666"}}); err != nil {
+			t.Fatalf("imdb hit fetch: %v", err)
+		}
+		if _, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{Kind: metacodec.KindSeries, ExternalIDs: map[string]string{"imdb": "tt9999999"}}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("imdb miss err = %v, want ErrNotFound", err)
+		}
+	}
+	if imdbFindCalls.Load() != 2 {
+		t.Fatalf("imdbFindCalls = %d, want 2 (1 positive + 1 empty negative)", imdbFindCalls.Load())
+	}
+}
+
+func TestTMDBScraperSizedCDNURLsAndRemoteArtworkDedup(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Default production TMDBConfig (empty ImageBaseURL) picks sized CDN bases per slot.
+	prodScraper, err := NewTMDBScraper(TMDBConfig{APIKey: "sized-cdn-key"})
+	if err != nil {
+		t.Fatalf("NewTMDBScraper(default): %v", err)
+	}
+	if got, ok := prodScraper.artworkURL("poster", "/p.jpg"); !ok || got != "https://image.tmdb.org/t/p/w780/p.jpg" {
+		t.Fatalf("poster URL = (%q, %v), want w780", got, ok)
+	}
+	if got, ok := prodScraper.artworkURL("thumb", "/s.jpg"); !ok || got != "https://image.tmdb.org/t/p/w780/s.jpg" {
+		t.Fatalf("thumb URL = (%q, %v), want w780", got, ok)
+	}
+	if got, ok := prodScraper.artworkURL("backdrop", "/b.jpg"); !ok || got != "https://image.tmdb.org/t/p/w1280/b.jpg" {
+		t.Fatalf("backdrop URL = (%q, %v), want w1280", got, ok)
+	}
+	if got := prodScraper.imageBaseForSlot("search_poster"); got != "https://image.tmdb.org/t/p/w342" {
+		t.Fatalf("search_poster base = %q, want w342", got)
+	}
+
+	// 2. Service remote artwork URL cache eliminates duplicate HTTP image downloads & blob puts.
+	posterBytes := sampleJPEG()
+	backdropBytes := sampleWebP()
+	var (
+		posterGets   atomic.Int32
+		backdropGets atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/3/movie/27205":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            27205,
+				"title":         "Inception",
+				"overview":      "Dreams.",
+				"poster_path":   "/shared-poster.jpg",
+				"backdrop_path": "/shared-backdrop.webp",
+			})
+		case "/images/shared-poster.jpg":
+			posterGets.Add(1)
+			_, _ = w.Write(posterBytes)
+		case "/images/shared-backdrop.webp":
+			backdropGets.Add(1)
+			_, _ = w.Write(backdropBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	scraper, err := NewTMDBScraper(TMDBConfig{
+		APIKey:          "art-dedup-key",
+		BaseURL:         srv.URL + "/3",
+		ImageBaseURL:    srv.URL + "/images",
+		RateLimitPerSec: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewTMDBScraper: %v", err)
+	}
+
+	repo := &memMetadataRepo{
+		items: map[int64]StoredMetadata{
+			1: {ItemID: 1, LibraryID: 1, Canonical: metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "movie", Title: "Inception 4K"}},
+			2: {ItemID: 2, LibraryID: 1, Canonical: metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "movie", Title: "Inception 1080p"}},
+		},
+	}
+	blobs := &countingBlobStore{inner: blob.NewMemoryStore()}
+	svc := NewService(repo, blobs, WithProvider(scraper))
+
+	req := ScrapeRequest{Kind: metacodec.KindMovie, ExternalIDs: map[string]string{"tmdb": "27205"}}
+	st1, err := svc.RunScraper(ctx, 1, "tmdb", req)
+	if err != nil {
+		t.Fatalf("RunScraper(item 1): %v", err)
+	}
+	st2, err := svc.RunScraper(ctx, 2, "tmdb", req)
+	if err != nil {
+		t.Fatalf("RunScraper(item 2): %v", err)
+	}
+	// Rescrape item 1 as well.
+	st1Again, err := svc.RunScraper(ctx, 1, "tmdb", req)
+	if err != nil {
+		t.Fatalf("RunScraper(item 1 rescrape): %v", err)
+	}
+
+	wantPosterKey := sha256Hex(posterBytes)
+	wantBackdropKey := sha256Hex(backdropBytes)
+	for label, st := range map[string]StoredMetadata{"item1": st1, "item2": st2, "rescrape": st1Again} {
+		if st.Canonical.Artwork["poster"] != wantPosterKey || st.Canonical.Artwork["backdrop"] != wantBackdropKey {
+			t.Fatalf("%s artwork keys mismatch: %+v", label, st.Canonical.Artwork)
+		}
+	}
+	if posterGets.Load() != 1 || backdropGets.Load() != 1 {
+		t.Fatalf("remote artwork GET counts = (poster=%d backdrop=%d), want (1, 1)",
+			posterGets.Load(), backdropGets.Load())
+	}
+	if blobs.putCalls.Load() != 2 {
+		t.Fatalf("blob Put calls = %d, want 2 (once per unique artwork)", blobs.putCalls.Load())
+	}
+}
+
+func TestTMDBScraperFailFastInvalidEpisodeAndAuthTripsBreaker(t *testing.T) {
+	ctx := context.Background()
+	var (
+		hits   atomic.Int32
+		status atomic.Int32
+	)
+	status.Store(http.StatusUnauthorized)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer srv.Close()
+
+	scraper, err := NewTMDBScraper(TMDBConfig{
+		APIKey:                  "bad-key",
+		BaseURL:                 srv.URL + "/3",
+		DisableArtwork:          true,
+		RateLimitPerSec:         -1,
+		MaxRetries:              -1,
+		BreakerFailureThreshold: 3,
+		BreakerCooldown:         time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewTMDBScraper: %v", err)
+	}
+
+	// 1. episode_number <= 0 without IMDb ID fails immediately with ErrInvalidScrapeTarget and 0 HTTP calls.
+	_, _, err = scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
+		Kind:          metacodec.KindEpisode,
+		Title:         "Some Show",
+		SeasonNumber:  1,
+		EpisodeNumber: 0,
+	})
+	if !errors.Is(err, ErrInvalidScrapeTarget) {
+		t.Fatalf("episode_number=0 err = %v, want ErrInvalidScrapeTarget", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("episode_number=0 made %d HTTP calls, want 0", hits.Load())
+	}
+
+	// 2. HTTP 401 and 403 wrap ErrProviderAuth and trip the circuit breaker at threshold=3.
+	for i, code := range []int32{http.StatusUnauthorized, http.StatusForbidden, http.StatusUnauthorized} {
+		status.Store(code)
+		_, _, err := scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
+			Kind:        metacodec.KindMovie,
+			ExternalIDs: map[string]string{"tmdb": "603"},
+		})
+		if !errors.Is(err, ErrProviderAuth) {
+			t.Fatalf("call %d (HTTP %d) err = %v, want ErrProviderAuth", i+1, code, err)
+		}
+	}
+	if scraper.breaker.State() != circuitOpen {
+		t.Fatalf("breaker state after 3 auth failures = %s, want open", scraper.breaker.State())
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("HTTP hits before breaker open = %d, want 3", hits.Load())
+	}
+
+	// 4th call short-circuits without touching TMDB.
+	_, _, err = scraper.FetchWithArtwork(ctx, ProviderMetadataRequest{
+		Kind:        metacodec.KindMovie,
+		ExternalIDs: map[string]string{"tmdb": "603"},
+	})
+	if !errors.Is(err, ErrProviderCircuitOpen) {
+		t.Fatalf("4th call err = %v, want ErrProviderCircuitOpen", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("open breaker still called TMDB: hits=%d want=3", hits.Load())
+	}
+}
+
+type backfillMemRepo struct {
+	*memMetadataRepo
+	parentSeriesIDs map[int64]string
+	backfillCalls   atomic.Int32
+}
+
+func (r *backfillMemRepo) GetParentSeriesExternalIDs(_ context.Context, _ int64) (map[string]string, error) {
+	if id := r.parentSeriesIDs[100]; id != "" {
+		return map[string]string{"tmdb": id}, nil
+	}
+	return nil, nil
+}
+
+func (r *backfillMemRepo) BackfillParentSeriesTMDBID(_ context.Context, _ int64, tmdbSeriesID string) error {
+	r.backfillCalls.Add(1)
+	if r.parentSeriesIDs[100] == "" {
+		r.parentSeriesIDs[100] = tmdbSeriesID
+	}
+	return nil
+}
+
+func TestRunScraperBackfillsParentSeriesTMDBID(t *testing.T) {
+	ctx := context.Background()
+	var tvSearchCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/3/search/tv":
+			tvSearchCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{{"id": 83867, "name": "Andor", "first_air_date": "2022-09-21"}},
+			})
+		case "/3/tv/83867/season/1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            200,
+				"name":          "Season 1",
+				"season_number": 1,
+				"episodes": []map[string]any{
+					{"id": 301, "name": "Kassa", "overview": "Ep 1", "season_number": 1, "episode_number": 1},
+					{"id": 302, "name": "That Would Be Me", "overview": "Ep 2", "season_number": 1, "episode_number": 2},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	scraper, err := NewTMDBScraper(TMDBConfig{
+		APIKey:          "backfill-key",
+		BaseURL:         srv.URL + "/3",
+		DisableArtwork:  true,
+		RateLimitPerSec: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewTMDBScraper: %v", err)
+	}
+
+	repo := &backfillMemRepo{
+		memMetadataRepo: &memMetadataRepo{
+			items: map[int64]StoredMetadata{
+				101: {ItemID: 101, LibraryID: 1, Canonical: metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "episode", Title: "Andor"}},
+				102: {ItemID: 102, LibraryID: 1, Canonical: metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "episode", Title: "Andor"}},
+			},
+		},
+		parentSeriesIDs: make(map[int64]string),
+	}
+	svc := NewService(repo, blob.NewMemoryStore(), WithProvider(scraper))
+
+	// Episode 1 searches TV, scrapes, and backfills parent series TMDB ID "83867".
+	if _, err := svc.RunScraper(ctx, 101, "tmdb", ScrapeRequest{
+		Kind:          metacodec.KindEpisode,
+		Title:         "Andor",
+		SeasonNumber:  1,
+		EpisodeNumber: 1,
+	}); err != nil {
+		t.Fatalf("RunScraper(ep1): %v", err)
+	}
+	if repo.parentSeriesIDs[100] != "83867" || repo.backfillCalls.Load() != 1 {
+		t.Fatalf("parent series backfill state = (%q, calls=%d), want (83867, 1)",
+			repo.parentSeriesIDs[100], repo.backfillCalls.Load())
+	}
+
+	// Episode 2 reuses the backfilled parent series TMDB ID with 0 additional /search/tv or backfill calls.
+	if _, err := svc.RunScraper(ctx, 102, "tmdb", ScrapeRequest{
+		Kind:          metacodec.KindEpisode,
+		Title:         "Andor",
+		SeasonNumber:  1,
+		EpisodeNumber: 2,
+	}); err != nil {
+		t.Fatalf("RunScraper(ep2): %v", err)
+	}
+	if tvSearchCalls.Load() != 1 || repo.backfillCalls.Load() != 1 {
+		t.Fatalf("unexpected counts after ep2: tvSearch=%d backfill=%d, want (1, 1)",
+			tvSearchCalls.Load(), repo.backfillCalls.Load())
+	}
+}
+

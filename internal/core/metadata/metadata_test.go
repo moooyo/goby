@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
@@ -917,3 +918,443 @@ func TestPG17ListByLibraryExcludesSoftDeletedItems(t *testing.T) {
 		t.Fatalf("ListByLibraryPage returned soft-deleted item: %+v", page)
 	}
 }
+
+type ioCountingDirBackend struct {
+	*storage.MemoryBackend
+	statCalls    atomic.Int64
+	readDirCalls atomic.Int64
+	openCalls    atomic.Int64
+}
+
+func (b *ioCountingDirBackend) Stat(ctx context.Context, relPath string) (storage.FileEntry, error) {
+	b.statCalls.Add(1)
+	return b.MemoryBackend.Stat(ctx, relPath)
+}
+
+func (b *ioCountingDirBackend) ReadDir(ctx context.Context, relDir string) ([]storage.FileEntry, error) {
+	b.readDirCalls.Add(1)
+	return b.MemoryBackend.ReadDir(ctx, relDir)
+}
+
+func (b *ioCountingDirBackend) OpenRange(ctx context.Context, relPath string, offset, length int64) (io.ReadCloser, error) {
+	b.openCalls.Add(1)
+	return b.MemoryBackend.OpenRange(ctx, relPath, offset, length)
+}
+
+// nonDirReaderBackend intentionally hides storage.DirReader to verify direct-open fallback.
+type nonDirReaderBackend struct {
+	inner     storage.Backend
+	statCalls atomic.Int64
+	openCalls atomic.Int64
+}
+
+func (b *nonDirReaderBackend) Walk(ctx context.Context, prefix, cursor string, pageSize int) (storage.WalkPage, error) {
+	return b.inner.Walk(ctx, prefix, cursor, pageSize)
+}
+
+func (b *nonDirReaderBackend) Stat(ctx context.Context, relPath string) (storage.FileEntry, error) {
+	b.statCalls.Add(1)
+	return b.inner.Stat(ctx, relPath)
+}
+
+func (b *nonDirReaderBackend) OpenRange(ctx context.Context, relPath string, offset, length int64) (io.ReadCloser, error) {
+	b.openCalls.Add(1)
+	return b.inner.OpenRange(ctx, relPath, offset, length)
+}
+
+func (b *nonDirReaderBackend) OpenReaderAt(ctx context.Context, relPath string) (storage.ReaderAtCloser, int64, error) {
+	return b.inner.OpenReaderAt(ctx, relPath)
+}
+
+func (b *nonDirReaderBackend) Close() error { return b.inner.Close() }
+
+type countingBlobStore struct {
+	inner     blob.Store
+	putCalls  atomic.Int64
+	statCalls atomic.Int64
+}
+
+func (c *countingBlobStore) Put(ctx context.Context, r io.Reader) (string, int64, error) {
+	c.putCalls.Add(1)
+	return c.inner.Put(ctx, r)
+}
+
+func (c *countingBlobStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	return c.inner.Get(ctx, key)
+}
+
+func (c *countingBlobStore) Stat(ctx context.Context, key string) (blob.BlobInfo, error) {
+	c.statCalls.Add(1)
+	return c.inner.Stat(ctx, key)
+}
+
+func (c *countingBlobStore) Delete(ctx context.Context, key string) error {
+	return c.inner.Delete(ctx, key)
+}
+
+func (c *countingBlobStore) Walk(ctx context.Context, fn func(blob.BlobInfo) error) error {
+	return c.inner.Walk(ctx, fn)
+}
+
+type precheckMemRepo struct {
+	*memMetadataRepo
+	getCalls      atomic.Int64
+	precheckCalls atomic.Int64
+}
+
+func (r *precheckMemRepo) Get(ctx context.Context, itemID int64) (StoredMetadata, error) {
+	r.getCalls.Add(1)
+	return r.memMetadataRepo.Get(ctx, itemID)
+}
+
+func (r *precheckMemRepo) GetImportPrecheck(_ context.Context, itemID int64) ([]string, map[string]string, error) {
+	r.precheckCalls.Add(1)
+	st, ok := r.items[itemID]
+	if !ok {
+		return nil, nil, ErrNotFound
+	}
+	return normalizeLockedFields(st.LockedFields), st.Canonical.Artwork, nil
+}
+
+func TestImportSidecarArtworkLockedSkipsReadsAndEmptyUpdate(t *testing.T) {
+	ctx := context.Background()
+	const existingPoster = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	baseRepo := &memMetadataRepo{
+		items: map[int64]StoredMetadata{
+			1: {
+				ItemID:       1,
+				LibraryID:    1,
+				LockedFields: []string{"artwork"},
+				Canonical: metacodec.CanonicalMetadata{
+					Version: metacodec.FormatVersion,
+					Kind:    metacodec.KindMovie,
+					Title:   "Locked Art Only",
+					Artwork: map[string]string{"poster": existingPoster},
+				},
+			},
+			2: {
+				ItemID:       2,
+				LibraryID:    1,
+				LockedFields: []string{"artwork"},
+				Canonical: metacodec.CanonicalMetadata{
+					Version: metacodec.FormatVersion,
+					Kind:    metacodec.KindMovie,
+					Title:   "Locked Art With NFO",
+					Artwork: map[string]string{"poster": existingPoster},
+				},
+			},
+		},
+	}
+	repo := &precheckMemRepo{memMetadataRepo: baseRepo}
+	blobs := &countingBlobStore{inner: blob.NewMemoryStore()}
+	svc := NewService(repo, blobs)
+
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"Show/Ep1.mkv":  []byte("mkv"),
+		"Show/poster.jpg": []byte("<html>corrupt-must-not-be-read</html>"),
+		"WithNFO/M.mkv": []byte("mkv"),
+		"WithNFO/M.nfo": []byte(`<movie><title>Fresh NFO</title><year>2025</year></movie>`),
+		"WithNFO/poster.jpg": []byte("<html>corrupt-must-not-be-read</html>"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	be := &ioCountingDirBackend{MemoryBackend: mem}
+
+	// 1. Hinted artwork-only with artwork locked -> ErrNotFound with 0 storage I/O and 0 DB writes.
+	_, err = svc.ImportSidecarWithHints(ctx, 1, be, "Show/Ep1.mkv", SidecarHints{
+		Known:       true,
+		PosterPaths: []string{"Show/poster.jpg"},
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("locked artwork-only hinted err = %v, want ErrNotFound", err)
+	}
+	if be.openCalls.Load() != 0 || be.statCalls.Load() != 0 || be.readDirCalls.Load() != 0 {
+		t.Fatalf("expected 0 storage calls for locked artwork-only hints, got open=%d stat=%d readdir=%d",
+			be.openCalls.Load(), be.statCalls.Load(), be.readDirCalls.Load())
+	}
+	if baseRepo.updateCalls != 0 || baseRepo.updateFromProviderCalls != 0 || blobs.putCalls.Load() != 0 {
+		t.Fatalf("expected 0 DB writes and 0 blob puts, got updates=%d providerUpdates=%d blobPuts=%d",
+			baseRepo.updateCalls, baseRepo.updateFromProviderCalls, blobs.putCalls.Load())
+	}
+	if repo.precheckCalls.Load() != 1 || repo.getCalls.Load() != 0 {
+		t.Fatalf("expected lightweight precheck (precheck=1 get=0), got precheck=%d get=%d",
+			repo.precheckCalls.Load(), repo.getCalls.Load())
+	}
+
+	// 2. Unhinted artwork-only with artwork locked -> 1 ReadDir, 0 OpenRange, 0 Stat, 0 DB writes.
+	_, err = svc.ImportSidecar(ctx, 1, be, "Show/Ep1.mkv")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("locked artwork-only unhinted err = %v, want ErrNotFound", err)
+	}
+	if be.readDirCalls.Load() != 1 || be.openCalls.Load() != 0 || be.statCalls.Load() != 0 {
+		t.Fatalf("expected 1 ReadDir and 0 Open/Stat, got readdir=%d open=%d stat=%d",
+			be.readDirCalls.Load(), be.openCalls.Load(), be.statCalls.Load())
+	}
+	if baseRepo.updateCalls != 0 || baseRepo.updateFromProviderCalls != 0 {
+		t.Fatalf("expected 0 DB writes for unhinted locked artwork-only")
+	}
+
+	// 3. Hinted NFO + corrupt poster.jpg with artwork locked -> imports NFO without reading poster.jpg!
+	stored, err := svc.ImportSidecarWithHints(ctx, 2, be, "WithNFO/M.mkv", SidecarHints{
+		Known:         true,
+		MetadataPaths: []string{"WithNFO/M.nfo"},
+		PosterPaths:   []string{"WithNFO/poster.jpg"},
+	})
+	if err != nil {
+		t.Fatalf("ImportSidecarWithHints(NFO + locked artwork): %v", err)
+	}
+	if stored.Canonical.Title != "Fresh NFO" || stored.Canonical.Artwork["poster"] != existingPoster {
+		t.Fatalf("unexpected stored metadata: %+v", stored.Canonical)
+	}
+	if be.openCalls.Load() != 1 || blobs.putCalls.Load() != 0 {
+		t.Fatalf("expected only 1 OpenRange (NFO) and 0 blob puts, got open=%d puts=%d",
+			be.openCalls.Load(), blobs.putCalls.Load())
+	}
+}
+
+func TestImportSidecarCrossItemCacheAndExistingArtworkDedup(t *testing.T) {
+	ctx := context.Background()
+	repo := &memMetadataRepo{items: make(map[int64]StoredMetadata)}
+	for id := int64(1); id <= 5; id++ {
+		repo.items[id] = StoredMetadata{
+			ItemID:    id,
+			LibraryID: 1,
+			Canonical: metacodec.CanonicalMetadata{
+				Version: metacodec.FormatVersion,
+				Kind:    metacodec.KindEpisode,
+				Title:   fmt.Sprintf("Ep %d", id),
+			},
+		}
+	}
+	blobs := &countingBlobStore{inner: blob.NewMemoryStore()}
+	svc := NewService(repo, blobs)
+
+	nfo := `<episodedetails><title>Shared Season Title</title><genre>Drama</genre><uniqueid type="tmdb">777</uniqueid></episodedetails>`
+	poster := sampleJPEG()
+	backdrop := sampleWebP()
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"Show/Season 1/season.nfo":  []byte(nfo),
+		"Show/Season 1/poster.jpg":  poster,
+		"Show/Season 1/fanart.webp": backdrop,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	be := &ioCountingDirBackend{MemoryBackend: mem}
+
+	stamps := map[string]SidecarFileStamp{
+		"Show/Season 1/season.nfo":  {Size: int64(len(nfo)), MtimeNS: 1000},
+		"Show/Season 1/poster.jpg":  {Size: int64(len(poster)), MtimeNS: 2000},
+		"Show/Season 1/fanart.webp": {Size: int64(len(backdrop)), MtimeNS: 3000},
+	}
+	hints := SidecarHints{
+		Known:         true,
+		MetadataPaths: []string{"Show/Season 1/season.nfo"},
+		PosterPaths:   []string{"Show/Season 1/poster.jpg"},
+		BackdropPaths: []string{"Show/Season 1/fanart.webp"},
+		FileStamps:    stamps,
+	}
+
+	var first StoredMetadata
+	for id := int64(1); id <= 5; id++ {
+		got, err := svc.ImportSidecarWithHints(ctx, id, be, fmt.Sprintf("Show/Season 1/S01E%02d.mkv", id), hints)
+		if err != nil {
+			t.Fatalf("ImportSidecarWithHints(ep %d): %v", id, err)
+		}
+		if got.Canonical.Title != "Shared Season Title" || got.Canonical.ExternalIDs["tmdb"] != "777" {
+			t.Fatalf("ep %d unexpected metadata: %+v", id, got.Canonical)
+		}
+		if got.Canonical.Artwork["poster"] != sha256Hex(poster) || got.Canonical.Artwork["backdrop"] != sha256Hex(backdrop) {
+			t.Fatalf("ep %d unexpected artwork: %+v", id, got.Canonical.Artwork)
+		}
+		if id == 1 {
+			first = got
+			// Mutate returned maps/slices to ensure cached NFO is cloned safely.
+			first.Canonical.ExternalIDs["tmdb"] = "MUTATED"
+			first.Canonical.Genres[0] = "MUTATED"
+		}
+	}
+
+	// Only Episode 1 should have opened the 3 sidecar files and written the 2 artwork blobs.
+	if be.openCalls.Load() != 3 {
+		t.Fatalf("openCalls across 5 episodes = %d, want 3 (episode 1 only)", be.openCalls.Load())
+	}
+	if blobs.putCalls.Load() != 2 {
+		t.Fatalf("blob Put calls across 5 episodes = %d, want 2 (poster + backdrop once)", blobs.putCalls.Load())
+	}
+
+	// Re-importing item 1 WITHOUT FileStamps reads poster from backend, hashes it,
+	// matches existing.Canonical.Artwork["poster"], and skips artStore.Put!
+	putsBefore := blobs.putCalls.Load()
+	if _, err := svc.ImportSidecarWithHints(ctx, 1, be, "Show/Season 1/S01E01.mkv", SidecarHints{
+		Known:       true,
+		PosterPaths: []string{"Show/Season 1/poster.jpg"},
+	}); err != nil {
+		t.Fatalf("unstamped re-import: %v", err)
+	}
+	if blobs.putCalls.Load() != putsBefore {
+		t.Fatalf("expected existing-artwork SHA-256 precheck to skip blob.Put, puts=%d want=%d",
+			blobs.putCalls.Load(), putsBefore)
+	}
+
+	// Updating stamp MtimeNS invalidates the NFO cache and reads fresh content.
+	updatedNFO := `<episodedetails><title>Updated Season Title</title></episodedetails>`
+	if err := mem.Put("Show/Season 1/season.nfo", []byte(updatedNFO), 9999, ""); err != nil {
+		t.Fatalf("mem.Put updated nfo: %v", err)
+	}
+	freshHints := SidecarHints{
+		Known:         true,
+		MetadataPaths: []string{"Show/Season 1/season.nfo"},
+		FileStamps: map[string]SidecarFileStamp{
+			"Show/Season 1/season.nfo": {Size: int64(len(updatedNFO)), MtimeNS: 9999},
+		},
+	}
+	updated, err := svc.ImportSidecarWithHints(ctx, 2, be, "Show/Season 1/S01E02.mkv", freshHints)
+	if err != nil {
+		t.Fatalf("ImportSidecarWithHints(updated stamp): %v", err)
+	}
+	if updated.Canonical.Title != "Updated Season Title" {
+		t.Fatalf("updated stamp title = %q, want Updated Season Title", updated.Canonical.Title)
+	}
+}
+
+func TestImportSidecarUnhintedSingleReadDirAndDirectOpenFallback(t *testing.T) {
+	ctx := context.Background()
+	repo := &memMetadataRepo{
+		items: map[int64]StoredMetadata{
+			1: {ItemID: 1, LibraryID: 1, Canonical: metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "movie", Title: "A"}},
+			2: {ItemID: 2, LibraryID: 1, Canonical: metacodec.CanonicalMetadata{Version: metacodec.FormatVersion, Kind: "movie", Title: "B"}},
+		},
+	}
+	svc := NewService(repo, blob.NewMemoryStore())
+
+	poster := samplePNG()
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"Movies/Dune/Dune.mkv":  []byte("mkv"),
+		"Movies/Dune/Dune.nfo":  []byte(`<movie><title>Dune</title><year>2021</year></movie>`),
+		"Movies/Dune/poster.png": poster,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+
+	// 1. DirReader backend: 1 ReadDir, 0 Stat calls, 2 OpenRange calls (Dune.nfo + poster.png).
+	dirBe := &ioCountingDirBackend{MemoryBackend: mem}
+	stored1, err := svc.ImportSidecar(ctx, 1, dirBe, "Movies/Dune/Dune.mkv")
+	if err != nil {
+		t.Fatalf("ImportSidecar(DirReader): %v", err)
+	}
+	if stored1.Canonical.Title != "Dune" || stored1.Canonical.Artwork["poster"] != sha256Hex(poster) {
+		t.Fatalf("unexpected DirReader import: %+v", stored1.Canonical)
+	}
+	if dirBe.readDirCalls.Load() != 1 || dirBe.statCalls.Load() != 0 || dirBe.openCalls.Load() != 2 {
+		t.Fatalf("DirReader I/O counts = (readdir=%d stat=%d open=%d), want (1, 0, 2)",
+			dirBe.readDirCalls.Load(), dirBe.statCalls.Load(), dirBe.openCalls.Load())
+	}
+
+	// 2. Non-DirReader backend: 0 Stat calls, opens candidates directly skipping ErrNotFound.
+	plainBe := &nonDirReaderBackend{inner: mem}
+	stored2, err := svc.ImportSidecar(ctx, 2, plainBe, "Movies/Dune/Dune.mkv")
+	if err != nil {
+		t.Fatalf("ImportSidecar(non-DirReader): %v", err)
+	}
+	if stored2.Canonical.Title != "Dune" || stored2.Canonical.Artwork["poster"] != sha256Hex(poster) {
+		t.Fatalf("unexpected non-DirReader import: %+v", stored2.Canonical)
+	}
+	if plainBe.statCalls.Load() != 0 {
+		t.Fatalf("expected 0 Stat calls for non-DirReader direct open, got %d", plainBe.statCalls.Load())
+	}
+	if plainBe.openCalls.Load() == 0 {
+		t.Fatalf("expected direct OpenRange calls on non-DirReader backend")
+	}
+}
+
+func TestRunScraperMergesExistingExternalIDsPreservingExplicitKeys(t *testing.T) {
+	ctx := context.Background()
+	repo := &memMetadataRepo{
+		items: map[int64]StoredMetadata{
+			10: {
+				ItemID:    10,
+				LibraryID: 1,
+				Canonical: metacodec.CanonicalMetadata{
+					Version: metacodec.FormatVersion,
+					Kind:    metacodec.KindMovie,
+					Title:   "Inception",
+					ExternalIDs: map[string]string{
+						"tmdb": "27205",
+						"imdb": "tt0000000",
+					},
+				},
+			},
+		},
+	}
+	prov := &mockScraper{
+		name: "tmdb",
+		doc:  metacodec.CanonicalMetadata{Kind: metacodec.KindMovie, Title: "Inception"},
+	}
+	svc := NewService(repo, blob.NewMemoryStore(), WithProvider(prov))
+
+	callerIDs := map[string]string{"imdb": "tt1375666"}
+	if _, err := svc.RunScraper(ctx, 10, "tmdb", ScrapeRequest{ExternalIDs: callerIDs}); err != nil {
+		t.Fatalf("RunScraper: %v", err)
+	}
+	if prov.lastReq.ExternalIDs["imdb"] != "tt1375666" {
+		t.Fatalf("explicit imdb ID overwritten: got %+v", prov.lastReq.ExternalIDs)
+	}
+	if prov.lastReq.ExternalIDs["tmdb"] != "27205" || prov.lastReq.ExternalID != "27205" {
+		t.Fatalf("existing tmdb ID not merged: req=%+v", prov.lastReq)
+	}
+	if _, mutated := callerIDs["tmdb"]; mutated {
+		t.Fatalf("caller ExternalIDs map was mutated: %+v", callerIDs)
+	}
+}
+
+func TestPG17ImportPrecheckAndBackfillParentSeriesTMDBID(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+	pgtest.SeedItem(t, pool, 1000, 1, "series", "Andor")
+	pgtest.SeedItem(t, pool, 1001, 1, "episode", "Kassa")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO catalog_orderings (item_id, scheme, series_id, group_num, item_num)
+		VALUES (1001, 'aired', 1000, 1, 1)`); err != nil {
+		t.Fatalf("seed ordering: %v", err)
+	}
+
+	repo := NewPGRepository(pool)
+	const posterHex = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	if _, err := repo.Save(ctx, 1001, metacodec.CanonicalMetadata{
+		Kind:    metacodec.KindEpisode,
+		Title:   "Kassa",
+		Artwork: map[string]string{"poster": posterHex},
+	}, []string{"Artwork", "title"}); err != nil {
+		t.Fatalf("Save episode: %v", err)
+	}
+
+	locked, art, err := repo.GetImportPrecheck(ctx, 1001)
+	if err != nil {
+		t.Fatalf("GetImportPrecheck: %v", err)
+	}
+	if !slices.Equal(locked, []string{"artwork", "title"}) || art["poster"] != posterHex {
+		t.Fatalf("GetImportPrecheck = (%v, %+v)", locked, art)
+	}
+	if _, _, err := repo.GetImportPrecheck(ctx, 999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetImportPrecheck(missing) err = %v, want ErrNotFound", err)
+	}
+
+	if err := repo.BackfillParentSeriesTMDBID(ctx, 1001, "83867"); err != nil {
+		t.Fatalf("BackfillParentSeriesTMDBID: %v", err)
+	}
+	// Second call with a different ID must preserve the existing parent series ID (ON CONFLICT DO NOTHING).
+	if err := repo.BackfillParentSeriesTMDBID(ctx, 1001, "99999"); err != nil {
+		t.Fatalf("second BackfillParentSeriesTMDBID: %v", err)
+	}
+	parentIDs, err := repo.GetParentSeriesExternalIDs(ctx, 1001)
+	if err != nil {
+		t.Fatalf("GetParentSeriesExternalIDs: %v", err)
+	}
+	if parentIDs["tmdb"] != "83867" {
+		t.Fatalf("backfilled parent series tmdb ID = %q, want 83867", parentIDs["tmdb"])
+	}
+}
+

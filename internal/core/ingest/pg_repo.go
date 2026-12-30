@@ -113,8 +113,12 @@ func ExpandMultiEpisodeParsed(parsed ParsedMedia, ep int) ParsedMedia {
 }
 
 var (
-	_ Repository           = (*PGRepository)(nil)
-	_ AssetProbeRepository = (*PGRepository)(nil)
+	_ Repository                     = (*PGRepository)(nil)
+	_ AssetProbeRepository           = (*PGRepository)(nil)
+	_ AssetToucher                   = (*PGRepository)(nil)
+	_ ActiveAssetCounter             = (*PGRepository)(nil)
+	_ AssetPrimaryItemResolver       = (*PGRepository)(nil)
+	_ ContainerSidecarDigestStore    = (*PGRepository)(nil)
 )
 
 // PGRepository implements Repository against the RFC v1.2 PostgreSQL 17 schema
@@ -140,11 +144,19 @@ func (r *PGRepository) runTx(ctx context.Context, fn func(pgx.Tx) error) error {
 	return tx.Commit(ctx)
 }
 
-func scanExistingAssetRow(rows pgx.Rows, dst *ExistingAsset) error {
+func scanExistingAssetBareRow(rows pgx.Rows, dst *ExistingAsset) error {
+	return rows.Scan(
+		&dst.AssetID, &dst.SourceKey,
+		&dst.RelPath, &dst.FileSize, &dst.MtimeNS, &dst.ETag,
+		&dst.MediaRevision, &dst.LocalIngestRevision, &dst.Fingerprint, &dst.Status, &dst.ProbeSource, &dst.SidecarDigest,
+	)
+}
+
+func scanExistingAssetJoinedRow(rows pgx.Rows, dst *ExistingAsset) error {
 	return rows.Scan(
 		&dst.AssetID, &dst.ItemID, &dst.VersionID, &dst.PartIndex, &dst.SourceKey,
 		&dst.RelPath, &dst.FileSize, &dst.MtimeNS, &dst.ETag,
-		&dst.MediaRevision, &dst.Fingerprint, &dst.Status, &dst.SidecarDigest,
+		&dst.MediaRevision, &dst.LocalIngestRevision, &dst.Fingerprint, &dst.Status, &dst.ProbeSource, &dst.SidecarDigest,
 	)
 }
 
@@ -156,7 +168,7 @@ func scanExistingAssetSlice(rows pgx.Rows, limit int) (ExistingAssetPage, error)
 	assets := make([]ExistingAsset, 0, capHint)
 	for rows.Next() {
 		var a ExistingAsset
-		if err := scanExistingAssetRow(rows, &a); err != nil {
+		if err := scanExistingAssetBareRow(rows, &a); err != nil {
 			return ExistingAssetPage{}, err
 		}
 		assets = append(assets, a)
@@ -178,9 +190,13 @@ func scanExistingAssetSlice(rows pgx.Rows, limit int) (ExistingAssetPage, error)
 	}, nil
 }
 
-const existingAssetColumnsSQL = `a.id, COALESCE(v.item_id, 0), COALESCE(ps0.version_id, 0), COALESCE(ps0.part_index, 0), a.source_key,
+const existingAssetBareColumnsSQL = `a.id, a.source_key,
 	       a.rel_path, a.file_size, a.mtime_ns, a.etag,
-	       a.media_revision, a.fingerprint, a.status, a.sidecar_digest`
+	       a.media_revision, a.local_ingest_revision, a.fingerprint, a.status, a.probe_source, a.sidecar_digest`
+
+const existingAssetJoinedColumnsSQL = `a.id, COALESCE(v.item_id, 0), COALESCE(ps0.version_id, 0), COALESCE(ps0.part_index, 0), a.source_key,
+	       a.rel_path, a.file_size, a.mtime_ns, a.etag,
+	       a.media_revision, a.local_ingest_revision, a.fingerprint, a.status, a.probe_source, a.sidecar_digest`
 
 const existingAssetVersionJoinSQL = `
 	LEFT JOIN LATERAL (
@@ -192,9 +208,9 @@ const existingAssetVersionJoinSQL = `
 	) ps0 ON TRUE
 	LEFT JOIN media_versions v ON v.id = ps0.version_id`
 
-const existingAssetSelectPrefixSQL = `
-	SELECT ` + existingAssetColumnsSQL + `
-	FROM media_assets a` + existingAssetVersionJoinSQL + `
+const existingAssetBareSelectPrefixSQL = `
+	SELECT ` + existingAssetBareColumnsSQL + `
+	FROM media_assets a
 	WHERE a.library_id = $1`
 
 const existingAssetOrderLimitSuffixSQL = `
@@ -216,9 +232,70 @@ func (r *PGRepository) HasAnyAssets(ctx context.Context, libraryID int64) (bool,
 	return exists, nil
 }
 
+// CountActiveAssets returns the number of status='active' media_assets rows
+// for libraryID via an index-only scan on media_assets_lib_status_idx.
+func (r *PGRepository) CountActiveAssets(ctx context.Context, libraryID int64) (int64, error) {
+	if r == nil || r.pool == nil {
+		return 0, errors.New("ingest: nil pg pool")
+	}
+	var count int64
+	if err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM media_assets WHERE library_id = $1 AND status = 'active'`, libraryID).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// ResolveAssetPrimaryItemIDs resolves primary catalog_items.id values for a
+// batch of media_assets.id values in one lateral join query.
+func (r *PGRepository) ResolveAssetPrimaryItemIDs(ctx context.Context, assetIDs []int64) (map[int64]int64, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("ingest: nil pg pool")
+	}
+	ids := dedupSortedPositiveIDs(assetIDs)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	out := make(map[int64]int64, len(ids))
+	for start := 0; start < len(ids); start += maxBulkUnnestRows {
+		chunk := ids[start:min(start+maxBulkUnnestRows, len(ids))]
+		rows, err := r.pool.Query(ctx, `
+			SELECT u.asset_id, COALESCE(v.item_id, 0)
+			FROM unnest($1::bigint[]) AS u(asset_id)
+			LEFT JOIN LATERAL (
+				SELECT ps.version_id
+				FROM playable_segments ps
+				WHERE ps.asset_id = u.asset_id
+				ORDER BY ps.version_id ASC, ps.part_index ASC
+				LIMIT 1
+			) ps0 ON TRUE
+			LEFT JOIN media_versions v ON v.id = ps0.version_id`,
+			chunk,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var aid, iid int64
+			if err := rows.Scan(&aid, &iid); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if iid > 0 {
+				out[aid] = iid
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
 // LoadExistingAssetsPage streams persisted media_assets in strict UTF-8 lexical
 // order (rel_path COLLATE "C") using keyset pagination over
-// media_assets_lib_rel_path_c_idx so large scans hold only one bounded page.
+// media_assets_lib_rel_path_c_idx with zero joins so large scans hold only one bounded page.
 func (r *PGRepository) LoadExistingAssetsPage(
 	ctx context.Context,
 	libraryID int64,
@@ -242,18 +319,18 @@ func (r *PGRepository) LoadExistingAssetsPage(
 	switch {
 	case cleanPrefix == "" && after == "":
 		rows, err = r.pool.Query(ctx,
-			existingAssetSelectPrefixSQL+existingAssetOrderLimitSuffixSQL+`$2`,
+			existingAssetBareSelectPrefixSQL+existingAssetOrderLimitSuffixSQL+`$2`,
 			libraryID, fetchLimit,
 		)
 	case cleanPrefix == "" && after != "":
 		rows, err = r.pool.Query(ctx,
-			existingAssetSelectPrefixSQL+`
+			existingAssetBareSelectPrefixSQL+`
 			  AND a.rel_path COLLATE "C" > $2`+existingAssetOrderLimitSuffixSQL+`$3`,
 			libraryID, after, fetchLimit,
 		)
 	case cleanPrefix != "" && after == "":
 		rows, err = r.pool.Query(ctx,
-			existingAssetSelectPrefixSQL+`
+			existingAssetBareSelectPrefixSQL+`
 			  AND (
 			      a.rel_path COLLATE "C" = $2
 			      OR (a.rel_path COLLATE "C" >= $3 AND a.rel_path COLLATE "C" < $4)
@@ -262,7 +339,7 @@ func (r *PGRepository) LoadExistingAssetsPage(
 		)
 	default:
 		rows, err = r.pool.Query(ctx,
-			existingAssetSelectPrefixSQL+`
+			existingAssetBareSelectPrefixSQL+`
 			  AND (
 			      a.rel_path COLLATE "C" = $2
 			      OR (a.rel_path COLLATE "C" >= $3 AND a.rel_path COLLATE "C" < $4)
@@ -279,7 +356,7 @@ func (r *PGRepository) LoadExistingAssetsPage(
 }
 
 // LoadExistingAssetsByPaths fetches persisted media_assets for an arbitrary
-// batch of relative paths in bounded indexed lookups over UNIQUE (library_id, rel_path).
+// batch of relative paths in bounded join-free indexed lookups over UNIQUE (library_id, rel_path).
 func (r *PGRepository) LoadExistingAssetsByPaths(
 	ctx context.Context,
 	libraryID int64,
@@ -297,7 +374,7 @@ func (r *PGRepository) LoadExistingAssetsByPaths(
 	for start := 0; start < len(paths); start += maxBulkUnnestRows {
 		chunk := paths[start:min(start+maxBulkUnnestRows, len(paths))]
 		rows, err := r.pool.Query(ctx,
-			existingAssetSelectPrefixSQL+`
+			existingAssetBareSelectPrefixSQL+`
 			  AND a.rel_path = ANY($2::text[])`,
 			libraryID, chunk,
 		)
@@ -306,7 +383,7 @@ func (r *PGRepository) LoadExistingAssetsByPaths(
 		}
 		for rows.Next() {
 			var a ExistingAsset
-			if err := scanExistingAssetRow(rows, &a); err != nil {
+			if err := scanExistingAssetBareRow(rows, &a); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -431,7 +508,7 @@ func (r *PGRepository) LoadRelocationCandidates(ctx context.Context, libraryID i
 			sizes[i] = k.FileSize
 		}
 		rows, err := r.pool.Query(ctx, `
-			SELECT `+existingAssetColumnsSQL+`
+			SELECT `+existingAssetJoinedColumnsSQL+`
 			FROM unnest($2::text[], $3::bigint[]) AS u(fp, fs)
 			JOIN media_assets a
 			  ON a.library_id = $1
@@ -446,7 +523,7 @@ func (r *PGRepository) LoadRelocationCandidates(ctx context.Context, libraryID i
 		}
 		for rows.Next() {
 			var a ExistingAsset
-			if err := scanExistingAssetRow(rows, &a); err != nil {
+			if err := scanExistingAssetJoinedRow(rows, &a); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -536,7 +613,17 @@ func (r *PGRepository) upsertBatchInternal(
 		}
 
 		if txEnq != nil && buildJobs != nil {
-			if pendingJobs := buildJobs(records); len(pendingJobs) > 0 {
+			hook, _ := ctx.Value(containerDigestTxHookKey{}).(*containerDigestTxHook)
+			if hook != nil {
+				hook.filter = func(digests map[string]string) (map[string]bool, error) {
+					return filterAndUpdateContainerSidecarDigestsTx(ctx, tx, libraryID, digests)
+				}
+			}
+			pendingJobs := buildJobs(records)
+			if hook != nil && hook.err != nil {
+				return hook.err
+			}
+			if len(pendingJobs) > 0 {
 				inserted, err := txEnq.EnqueueBatchTx(ctx, tx, pendingJobs)
 				if err != nil {
 					return err
@@ -747,6 +834,192 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 	return records, nil
 }
 
+// TouchAssets updates mtime_ns, etag, and status='active' in-place for existing
+// probed media_assets whose path, file_size, and content fingerprint all match,
+// preserving probe_source, streams, markers, media_revision, and local_ingest_revision.
+// Returned records correspond only to assets whose status transitioned from
+// non-active (e.g. missing) back to active.
+func (r *PGRepository) TouchAssets(ctx context.Context, libraryID int64, touches []TouchRequest) ([]UpsertedRecord, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("ingest: nil pg pool")
+	}
+	if len(touches) == 0 {
+		return nil, nil
+	}
+
+	sorted := make([]TouchRequest, len(touches))
+	copy(sorted, touches)
+	slices.SortFunc(sorted, func(a, b TouchRequest) int { return cmp.Compare(a.AssetID, b.AssetID) })
+
+	assetIDs := make([]int64, len(sorted))
+	mtimes := make([]int64, len(sorted))
+	etags := make([]string, len(sorted))
+	for i, t := range sorted {
+		assetIDs[i] = t.AssetID
+		mtimes[i] = t.MtimeNS
+		etags[i] = t.ETag
+	}
+
+	var restored []UpsertedRecord
+	err := r.runTx(ctx, func(tx pgx.Tx) error {
+		var outboxItemIDs []int64
+		var restoredVersionIDs []int64
+		for start := 0; start < len(sorted); start += maxBulkUnnestRows {
+			end := min(start+maxBulkUnnestRows, len(sorted))
+			rows, err := tx.Query(ctx, `
+				WITH prev AS (
+					SELECT a.id, a.status AS old_status
+					FROM media_assets a
+					JOIN unnest($2::bigint[]) AS u(asset_id) ON a.id = u.asset_id
+					WHERE a.library_id = $1
+					ORDER BY a.id ASC
+					FOR UPDATE
+				),
+				updated AS (
+					UPDATE media_assets AS a
+					SET mtime_ns   = u.mtime_ns,
+					    etag       = u.etag,
+					    status     = 'active',
+					    updated_at = now()
+					FROM unnest($2::bigint[], $3::bigint[], $4::text[]) AS u(asset_id, mtime_ns, etag)
+					JOIN prev p ON p.id = u.asset_id
+					WHERE a.id = u.asset_id
+					  AND a.library_id = $1
+					RETURNING a.id AS asset_id, a.rel_path, a.media_revision, (p.old_status <> 'active') AS status_changed
+				),
+				affected AS (
+					SELECT DISTINCT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision
+					FROM updated u
+					JOIN playable_segments ps ON ps.asset_id = u.asset_id
+					JOIN media_versions v ON v.id = ps.version_id
+					WHERE u.status_changed
+				)
+				SELECT item_id, version_id, asset_id, rel_path, media_revision
+				FROM affected
+				ORDER BY asset_id ASC, version_id ASC, item_id ASC`,
+				libraryID, assetIDs[start:end], mtimes[start:end], etags[start:end],
+			)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var rec UpsertedRecord
+				if err := rows.Scan(&rec.ItemID, &rec.VersionID, &rec.AssetID, &rec.RelPath, &rec.MediaRevision); err != nil {
+					rows.Close()
+					return err
+				}
+				restored = append(restored, rec)
+				if rec.ItemID > 0 {
+					outboxItemIDs = append(outboxItemIDs, rec.ItemID)
+				}
+				if rec.VersionID > 0 {
+					restoredVersionIDs = append(restoredVersionIDs, rec.VersionID)
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		}
+
+		if len(restoredVersionIDs) > 0 {
+			if err := pg.RefreshVersionSummariesTx(ctx, tx, restoredVersionIDs); err != nil {
+				return err
+			}
+		}
+		if len(outboxItemIDs) > 0 {
+			return pg.TouchSearchUpdatedAtTx(ctx, tx, outboxItemIDs)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return restored, nil
+}
+
+const filterAndUpdateContainerSidecarDigestsSQL = `
+	UPDATE catalog_items AS ci
+	SET sidecar_digest = u.digest,
+	    updated_at     = now()
+	FROM unnest($2::text[], $3::text[]) AS u(canonical_key, digest)
+	WHERE ci.library_id = $1
+	  AND ci.deleted_at IS NULL
+	  AND ci.canonical_key = u.canonical_key
+	  AND ci.sidecar_digest IS DISTINCT FROM u.digest
+	RETURNING ci.canonical_key`
+
+func filterAndUpdateContainerSidecarDigestsQuery(
+	ctx context.Context,
+	queryFn func(ctx context.Context, sql string, args ...any) (pgx.Rows, error),
+	libraryID int64,
+	digestsByCanonicalKey map[string]string,
+) (map[string]bool, error) {
+	if len(digestsByCanonicalKey) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(digestsByCanonicalKey))
+	for k := range digestsByCanonicalKey {
+		if k != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	slices.Sort(keys)
+	digests := make([]string, len(keys))
+	for i, k := range keys {
+		digests[i] = digestsByCanonicalKey[k]
+	}
+
+	changed := make(map[string]bool, len(keys))
+	for start := 0; start < len(keys); start += maxBulkUnnestRows {
+		end := min(start+maxBulkUnnestRows, len(keys))
+		rows, err := queryFn(ctx, filterAndUpdateContainerSidecarDigestsSQL, libraryID, keys[start:end], digests[start:end])
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var ck string
+			if err := rows.Scan(&ck); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			changed[ck] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return changed, nil
+}
+
+func filterAndUpdateContainerSidecarDigestsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	libraryID int64,
+	digestsByCanonicalKey map[string]string,
+) (map[string]bool, error) {
+	return filterAndUpdateContainerSidecarDigestsQuery(ctx, tx.Query, libraryID, digestsByCanonicalKey)
+}
+
+// FilterAndUpdateContainerSidecarDigests updates catalog_items.sidecar_digest
+// in one bulk statement for container items (series, season) whose sidecar
+// digest changed and returns only the canonical keys that actually changed.
+func (r *PGRepository) FilterAndUpdateContainerSidecarDigests(
+	ctx context.Context,
+	libraryID int64,
+	digestsByCanonicalKey map[string]string,
+) (map[string]bool, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("ingest: nil pg pool")
+	}
+	return filterAndUpdateContainerSidecarDigestsQuery(ctx, r.pool.Query, libraryID, digestsByCanonicalKey)
+}
+
 // UpdateSidecarDigests persists deterministic sidecar digests for unchanged media
 // assets in bounded bulk UNNEST statements so subsequent rescans skip duplicate
 // metadata_import / subtitle_extract jobs.
@@ -880,14 +1153,15 @@ type AssetProbeRepository interface {
 }
 
 type preservedExternalStream struct {
-	kind        string
-	codec       string
-	language    string
-	title       string
-	isDefault   bool
-	isForced    bool
-	fromSidecar bool
-	blobKey     string
+	kind         string
+	codec        string
+	language     string
+	title        string
+	isDefault    bool
+	isForced     bool
+	fromSidecar  bool
+	blobKey      string
+	sidecarStamp string
 }
 
 type probeSegRow struct {
@@ -1078,14 +1352,15 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 				continue
 			}
 			externalStreams = append(externalStreams, preservedExternalStream{
-				kind:        st.Kind,
-				codec:       st.Codec,
-				language:    st.Language,
-				title:       st.Title,
-				isDefault:   st.IsDefault,
-				isForced:    st.IsForced,
-				fromSidecar: st.FromSidecar,
-				blobKey:     st.BlobKey,
+				kind:         st.Kind,
+				codec:        st.Codec,
+				language:     st.Language,
+				title:        st.Title,
+				isDefault:    st.IsDefault,
+				isForced:     st.IsForced,
+				fromSidecar:  st.FromSidecar,
+				blobKey:      st.BlobKey,
+				sidecarStamp: st.SidecarStamp,
 			})
 		}
 		probedStreamRows := buildProbedMediaStreamRows(assetID, facts.Streams, externalStreams)

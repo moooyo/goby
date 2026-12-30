@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path"
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
@@ -17,6 +18,17 @@ import (
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
+
+// ExistingSidecarSubtitleReader is optionally implemented by ExternalSubtitleStore
+// backends so IngestSidecarSubtitles can reuse already-stored blob keys for
+// unchanged sibling sidecar subtitles without re-reading cold storage.
+type ExistingSidecarSubtitleReader interface {
+	ListSidecarSubtitles(ctx context.Context, assetID int64, mediaRevision int32) ([]ExternalSubtitleRecord, error)
+}
+
+func formatSidecarSubtitleStamp(subRelPath string, stamp ingest.SidecarFileStamp) string {
+	return fmt.Sprintf("%s:%d:%d", path.Base(subRelPath), stamp.Size, stamp.MtimeNS)
+}
 
 // SubtitlePipelineConfig configures a SubtitlePipeline.
 type SubtitlePipelineConfig struct {
@@ -51,8 +63,9 @@ func NewSubtitlePipeline(cfg SubtitlePipelineConfig) *SubtitlePipeline {
 	}
 }
 
-// IngestSidecarSubtitles replaces the scan-owned tracks after reading the full
-// sidecar set. A nil list does not request sidecar reconciliation.
+// IngestSidecarSubtitles replaces the scan-owned tracks, reusing existing blob
+// keys for unchanged sibling sidecars whenever payload.SidecarStamps matches a
+// previously persisted SidecarStamp. A nil list does not request reconciliation.
 func (p *SubtitlePipeline) IngestSidecarSubtitles(
 	ctx context.Context,
 	backend storage.Backend,
@@ -63,35 +76,67 @@ func (p *SubtitlePipeline) IngestSidecarSubtitles(
 	if p == nil || p.blobs == nil || payload.SidecarSubtitles == nil || subStore == nil {
 		return false, nil
 	}
+
+	var existingByStamp map[string]string
+	if len(payload.SidecarSubtitles) > 0 && len(payload.SidecarStamps) > 0 {
+		if reader, ok := subStore.(ExistingSidecarSubtitleReader); ok {
+			existing, err := reader.ListSidecarSubtitles(ctx, payload.AssetID, payload.MediaRevision)
+			if err != nil && ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			if err == nil && len(existing) > 0 {
+				existingByStamp = make(map[string]string, len(existing))
+				for _, rec := range existing {
+					if rec.SidecarStamp != "" && strings.TrimSpace(rec.BlobKey) != "" {
+						existingByStamp[rec.SidecarStamp] = rec.BlobKey
+					}
+				}
+			}
+		}
+	}
+
 	records := make([]ExternalSubtitleRecord, 0, len(payload.SidecarSubtitles))
 	for _, subRelPath := range payload.SidecarSubtitles {
-		rc, err := backend.OpenRange(ctx, subRelPath, 0, 0)
-		if errors.Is(err, storage.ErrNotFound) {
-			continue
+		var sidecarStamp string
+		if stamp, ok := payload.SidecarStamps[subRelPath]; ok {
+			sidecarStamp = formatSidecarSubtitleStamp(subRelPath, stamp)
 		}
-		if err != nil {
-			return false, fmt.Errorf("jobs: open sidecar subtitle %q: %w", subRelPath, err)
+
+		var key string
+		if sidecarStamp != "" {
+			key = existingByStamp[sidecarStamp]
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(rc, int64(maxSubtitleBytes)+1))
-		_ = rc.Close()
-		if readErr != nil {
-			return false, fmt.Errorf("jobs: read sidecar subtitle %q: %w", subRelPath, readErr)
-		}
-		if len(raw) == 0 || len(raw) > maxSubtitleBytes {
-			continue
-		}
-		key, _, putErr := p.blobs.Put(ctx, bytes.NewReader(raw))
-		if putErr != nil {
-			return false, fmt.Errorf("jobs: store sidecar subtitle %q: %w", subRelPath, putErr)
+		if key == "" {
+			rc, err := backend.OpenRange(ctx, subRelPath, 0, 0)
+			if errors.Is(err, storage.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return false, fmt.Errorf("jobs: open sidecar subtitle %q: %w", subRelPath, err)
+			}
+			raw, readErr := io.ReadAll(io.LimitReader(rc, int64(maxSubtitleBytes)+1))
+			_ = rc.Close()
+			if readErr != nil {
+				return false, fmt.Errorf("jobs: read sidecar subtitle %q: %w", subRelPath, readErr)
+			}
+			if len(raw) == 0 || len(raw) > maxSubtitleBytes {
+				continue
+			}
+			var putErr error
+			key, _, putErr = p.blobs.Put(ctx, bytes.NewReader(raw))
+			if putErr != nil {
+				return false, fmt.Errorf("jobs: store sidecar subtitle %q: %w", subRelPath, putErr)
+			}
 		}
 		info := subtitle.ParseSidecarFilename(payload.RelPath, subRelPath)
 		records = append(records, ExternalSubtitleRecord{
-			Codec:     info.Codec,
-			Language:  info.Language,
-			Title:     info.Title,
-			IsDefault: info.IsDefault,
-			IsForced:  info.IsForced,
-			BlobKey:   key,
+			Codec:        info.Codec,
+			Language:     info.Language,
+			Title:        info.Title,
+			IsDefault:    info.IsDefault,
+			IsForced:     info.IsForced,
+			BlobKey:      key,
+			SidecarStamp: sidecarStamp,
 		})
 	}
 	return subStore.ReplaceSidecarSubtitles(ctx, payload.AssetID, payload.MediaRevision, payload.SubtitleDigest, records)

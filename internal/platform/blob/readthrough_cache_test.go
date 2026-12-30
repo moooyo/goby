@@ -94,10 +94,12 @@ func TestDiskReadThroughCacheHitMissInvalidationAndEviction(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	payload := bytes.Repeat([]byte("A"), 200)
-	key, size, err := store.Put(ctx, bytes.NewReader(payload))
+	// Seed directly in origin so step 1 exercises cold read-through population.
+	key, size, err := origin.Put(ctx, bytes.NewReader(payload))
 	if err != nil || size != 200 {
-		t.Fatalf("Put = (%q, %d, %v)", key, size, err)
+		t.Fatalf("origin.Put = (%q, %d, %v)", key, size, err)
 	}
+	originPutsBefore := origin.putCalls.Load()
 
 	// 1. Cold Get reads from origin once, populates local disk, and returns *os.File (ReadSeeker).
 	rc1, sz1, err := store.Get(ctx, key)
@@ -147,17 +149,21 @@ func TestDiskReadThroughCacheHitMissInvalidationAndEviction(t *testing.T) {
 		t.Fatalf("warm hit touched origin: gets=%d stats=%d", origin.getCalls.Load(), origin.statCalls.Load())
 	}
 
-	// 3. Re-Put invalidates local cache entry so next Get reads through fresh.
-	if _, _, err := store.Put(ctx, bytes.NewReader(payload)); err != nil {
-		t.Fatalf("re-Put: %v", err)
+	// 3. Re-Put of an already-cached immutable blob preserves the warm local copy
+	//    with zero origin Put uploads and zero subsequent origin Gets.
+	if k2, sz2, err := store.Put(ctx, bytes.NewReader(payload)); err != nil || k2 != key || sz2 != size {
+		t.Fatalf("re-Put = (%q, %d, %v), want (%q, %d, nil)", k2, sz2, err, key, size)
+	}
+	if origin.putCalls.Load() != originPutsBefore {
+		t.Fatalf("duplicate Put uploaded to origin: puts=%d want=%d", origin.putCalls.Load(), originPutsBefore)
 	}
 	rc3, _, err := store.Get(ctx, key)
 	if err != nil {
 		t.Fatalf("Get after re-Put: %v", err)
 	}
 	_ = rc3.Close()
-	if origin.getCalls.Load() != 2 {
-		t.Fatalf("expected re-Put to invalidate local cache (origin gets=2), got %d", origin.getCalls.Load())
+	if origin.getCalls.Load() != 1 {
+		t.Fatalf("expected re-Put to preserve warm local cache (origin gets=1), got %d", origin.getCalls.Load())
 	}
 
 	// 4. Delete removes from both origin and local disk cache.
@@ -314,9 +320,10 @@ func TestDiskReadThroughCacheConcurrentStreamingFill(t *testing.T) {
 	for i := range payload {
 		payload[i] = byte((i*31 + 17) & 0xff)
 	}
-	key, size, err := store.Put(ctx, bytes.NewReader(payload))
+	// Seed directly in origin so concurrent store.Get calls exercise cold streaming fill coalescing.
+	key, size, err := origin.Put(ctx, bytes.NewReader(payload))
 	if err != nil || size != int64(len(payload)) {
-		t.Fatalf("Put = (%q, %d, %v)", key, size, err)
+		t.Fatalf("origin.Put = (%q, %d, %v)", key, size, err)
 	}
 
 	const readers = 16
@@ -524,4 +531,86 @@ func TestDiskReadThroughCacheRunEvictHealsDriftedTotalBytes(t *testing.T) {
 		t.Fatalf("expected cached entry retained after drift heal, got err=%v", err)
 	}
 }
+
+func TestDiskReadThroughCachePutWriteThroughStreamAndDedup(t *testing.T) {
+	ctx := context.Background()
+	origin := &countingOriginStore{inner: NewMemoryStore()}
+	// 1024-byte budget -> maxEntryBytes = 256 bytes.
+	store, err := NewDiskReadThroughCache(origin, t.TempDir(), 1024)
+	if err != nil {
+		t.Fatalf("NewDiskReadThroughCache: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// 1. Fresh *bytes.Reader Put writes through to local cache -> immediate Get hits local disk (0 origin Gets).
+	p1 := bytes.Repeat([]byte("W"), 180)
+	k1, sz1, err := store.Put(ctx, bytes.NewReader(p1))
+	if err != nil || sz1 != 180 {
+		t.Fatalf("Put(bytes.Reader) = (%q, %d, %v)", k1, sz1, err)
+	}
+	rc1, gotSz1, err := store.Get(ctx, k1)
+	if err != nil || gotSz1 != 180 {
+		t.Fatalf("Get after write-through Put = (%d, %v)", gotSz1, err)
+	}
+	got1, _ := io.ReadAll(rc1)
+	_ = rc1.Close()
+	if !bytes.Equal(got1, p1) {
+		t.Fatalf("write-through payload mismatch")
+	}
+	if origin.getCalls.Load() != 0 || origin.putCalls.Load() != 1 {
+		t.Fatalf("unexpected origin calls after write-through Put: gets=%d puts=%d", origin.getCalls.Load(), origin.putCalls.Load())
+	}
+
+	// 2. Streaming io.Reader Put also writes through without self-eviction.
+	p2 := bytes.Repeat([]byte("S"), 150)
+	k2, sz2, err := store.Put(ctx, struct{ io.Reader }{bytes.NewReader(p2)})
+	if err != nil || sz2 != 150 {
+		t.Fatalf("Put(stream) = (%q, %d, %v)", k2, sz2, err)
+	}
+	// Duplicate stream Put preserves warm local copy.
+	if k2Dup, _, err := store.Put(ctx, struct{ io.Reader }{bytes.NewReader(p2)}); err != nil || k2Dup != k2 {
+		t.Fatalf("duplicate Put(stream) = (%q, %v), want %q", k2Dup, err, k2)
+	}
+	rc2, _, err := store.Get(ctx, k2)
+	if err != nil {
+		t.Fatalf("Get after stream Put: %v", err)
+	}
+	got2, _ := io.ReadAll(rc2)
+	_ = rc2.Close()
+	if !bytes.Equal(got2, p2) {
+		t.Fatalf("stream write-through payload mismatch")
+	}
+	if origin.getCalls.Load() != 0 {
+		t.Fatalf("expected 0 origin Gets after stream write-through, got %d", origin.getCalls.Load())
+	}
+
+	// 3. Oversized Put (> maxEntryBytes=256) succeeds on origin without polluting local cache.
+	big := bytes.Repeat([]byte("B"), 400)
+	kBig, szBig, err := store.Put(ctx, bytes.NewReader(big))
+	if err != nil || szBig != 400 {
+		t.Fatalf("Put(oversized) = (%q, %d, %v)", kBig, szBig, err)
+	}
+	if _, err := store.cache.Stat(ctx, kBig); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("oversized blob should not be written through to local cache, err=%v", err)
+	}
+
+	// 4. Local hit when origin is missing uploads back to origin and keeps local cache warm.
+	if err := origin.Delete(ctx, k1); err != nil {
+		t.Fatalf("origin.Delete: %v", err)
+	}
+	putsBeforeHeal := origin.putCalls.Load()
+	if k1Healed, _, err := store.Put(ctx, bytes.NewReader(p1)); err != nil || k1Healed != k1 {
+		t.Fatalf("healing Put = (%q, %v), want %q", k1Healed, err, k1)
+	}
+	if origin.putCalls.Load() != putsBeforeHeal+1 {
+		t.Fatalf("expected healing Put to upload to origin, puts=%d want=%d", origin.putCalls.Load(), putsBeforeHeal+1)
+	}
+	if _, err := origin.Stat(ctx, k1); err != nil {
+		t.Fatalf("expected origin healed for %q: %v", k1, err)
+	}
+	if _, err := store.cache.Stat(ctx, k1); err != nil {
+		t.Fatalf("expected local cache still warm for %q: %v", k1, err)
+	}
+}
+
 

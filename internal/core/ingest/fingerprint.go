@@ -18,7 +18,7 @@ const FingerprintWindowBytes = 64 << 10 // 64 KiB
 const fingerprintPrefix = "pf1:"
 
 type fingerprintScratch struct {
-	buf     [FingerprintWindowBytes]byte
+	buf     [3 * FingerprintWindowBytes]byte
 	sizeBuf [8]byte
 	sum     [sha256.Size]byte
 	h       hash.Hash
@@ -36,6 +36,8 @@ var fingerprintScratchPool = sync.Pool{
 //   - Middle: [size/2 - 32 KiB, size/2 + 32 KiB) when size > 128 KiB
 //   - Tail:   [size - 64 KiB, size) when size > 64 KiB
 //
+// Files <= 192 KiB are read in a single ReadAt call and sliced in memory to
+// avoid overlapping range requests while producing the exact same SHA-256 hash.
 // The returned string has the format "pf1:<32 lowercase hex chars>" (36 bytes total).
 func ComputeFingerprint(ra io.ReaderAt, size int64) (string, error) {
 	if size < 0 {
@@ -53,28 +55,49 @@ func ComputeFingerprint(ra io.ReaderAt, size int64) (string, error) {
 		if ra == nil {
 			return "", errors.New("ingest: nil ReaderAt for non-empty file")
 		}
-		if size > 2*FingerprintWindowBytes {
+
+		if size <= 3*FingerprintWindowBytes {
+			full := sc.buf[:size]
+			n, err := ra.ReadAt(full, 0)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return "", err
+			}
+			if int64(n) < size {
+				return "", io.ErrUnexpectedEOF
+			}
+
+			// Head window: [0, min(64 KiB, size))
+			winSize := min(size, int64(FingerprintWindowBytes))
+			_, _ = sc.h.Write(full[:winSize])
+
+			// Middle window: [size/2 - 32 KiB, size/2 + 32 KiB) when size > 128 KiB
+			if size > 2*FingerprintWindowBytes {
+				midOff := size/2 - FingerprintWindowBytes/2
+				_, _ = sc.h.Write(full[midOff : midOff+FingerprintWindowBytes])
+			}
+
+			// Tail window: [size - 64 KiB, size) when size > 64 KiB
+			if size > FingerprintWindowBytes {
+				tailOff := size - FingerprintWindowBytes
+				_, _ = sc.h.Write(full[tailOff : tailOff+FingerprintWindowBytes])
+			}
+		} else {
 			hintRandomAccessReader(ra)
-		}
 
-		winSize := min(size, int64(FingerprintWindowBytes))
-		buf := sc.buf[:winSize]
+			buf := sc.buf[:FingerprintWindowBytes]
 
-		// Head window: [0, min(64 KiB, size))
-		if err := hashWindow(sc.h, ra, buf, 0); err != nil {
-			return "", err
-		}
+			// Head window: [0, 64 KiB)
+			if err := hashWindow(sc.h, ra, buf, 0); err != nil {
+				return "", err
+			}
 
-		// Middle window: [size/2 - 32 KiB, size/2 + 32 KiB) when size > 128 KiB
-		if size > 2*FingerprintWindowBytes {
+			// Middle window: [size/2 - 32 KiB, size/2 + 32 KiB)
 			midOff := size/2 - FingerprintWindowBytes/2
 			if err := hashWindow(sc.h, ra, buf, midOff); err != nil {
 				return "", err
 			}
-		}
 
-		// Tail window: [size - 64 KiB, size) when size > 64 KiB
-		if size > FingerprintWindowBytes {
+			// Tail window: [size - 64 KiB, size)
 			tailOff := size - FingerprintWindowBytes
 			if err := hashWindow(sc.h, ra, buf, tailOff); err != nil {
 				return "", err

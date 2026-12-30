@@ -3,6 +3,8 @@ package metadata
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +27,10 @@ const (
 
 	// maxConcurrentProviderSearches bounds parallel outbound provider searches.
 	maxConcurrentProviderSearches = 8
+
+	maxSidecarNFOCacheEntries     = 512
+	maxSidecarArtworkCacheEntries = 1024
+	maxRemoteArtworkCacheEntries  = 2048
 
 	// ArchiveFormatTag identifies Goby portable metadata export archives.
 	ArchiveFormatTag = "goby.export.v1"
@@ -114,6 +120,10 @@ type Service struct {
 	registry              *metacodec.Registry
 	providerSearchTimeout time.Duration
 
+	nfoCache        *boundedCache[sidecarNFOCacheKey, metacodec.CanonicalMetadata]
+	sidecarArtCache *boundedCache[sidecarArtworkCacheKey, string]
+	remoteArtCache  *boundedCache[remoteArtworkCacheKey, string]
+
 	mu        sync.RWMutex
 	providers map[string]MetadataProvider
 }
@@ -132,6 +142,9 @@ func NewService(repo Repository, blobs blob.Store, opts ...Option) *Service {
 		blobs:                 blobs,
 		registry:              metacodec.DefaultRegistry(),
 		providerSearchTimeout: defaultProviderSearchTimeout,
+		nfoCache:              newBoundedCache[sidecarNFOCacheKey, metacodec.CanonicalMetadata](maxSidecarNFOCacheEntries, 0, nil),
+		sidecarArtCache:       newBoundedCache[sidecarArtworkCacheKey, string](maxSidecarArtworkCacheEntries, 0, nil),
+		remoteArtCache:        newBoundedCache[remoteArtworkCacheKey, string](maxRemoteArtworkCacheEntries, 0, nil),
 		providers:             make(map[string]MetadataProvider),
 	}
 	for _, opt := range opts {
@@ -387,6 +400,8 @@ func (s *Service) ReidentifyItem(
 		EpisodeNumber: episodeNum,
 	}
 
+	cachedSlotKeys, downloadedURLs := s.wireRemoteArtworkCache(&metaReq, artworkLocked)
+
 	var (
 		incoming   metacodec.CanonicalMetadata
 		rawArtwork map[string][]byte
@@ -418,6 +433,8 @@ func (s *Service) ReidentifyItem(
 		existing,
 		incoming,
 		rawArtwork,
+		cachedSlotKeys,
+		downloadedURLs,
 		unlockAll,
 		true,
 		"reidentify",
@@ -435,6 +452,8 @@ func (s *Service) persistFetchedMetadata(
 	existing StoredMetadata,
 	incoming metacodec.CanonicalMetadata,
 	rawArtwork map[string][]byte,
+	cachedSlotKeys map[string]string,
+	downloadedURLs map[string]string,
 	unlockAll bool,
 	requireExists bool,
 	deltaReason string,
@@ -458,22 +477,47 @@ func (s *Service) persistFetchedMetadata(
 	}
 
 	artworkLocked := !unlockAll && isFieldLocked(existing.LockedFields, "artwork")
-	if len(slots) > 0 && !artworkLocked {
+	if !artworkLocked && (len(slots) > 0 || len(cachedSlotKeys) > 0) {
 		artStore := s.scrapedArtworkStore()
-		if artStore == nil {
+		if len(slots) > 0 && artStore == nil {
 			return StoredMetadata{}, errors.New("metadata: nil blob store")
 		}
-		incoming.Artwork = make(map[string]string, len(slots))
+		incoming.Artwork = make(map[string]string, len(slots)+len(cachedSlotKeys))
+		for slot, key := range cachedSlotKeys {
+			normSlot := strings.ToLower(strings.TrimSpace(slot))
+			if normSlot != "" && blob.IsValidKey(key) {
+				incoming.Artwork[normSlot] = key
+			}
+		}
 		for _, slot := range slots {
 			normSlot := strings.ToLower(strings.TrimSpace(slot))
 			if normSlot == "" {
 				continue
 			}
-			blobKey, _, err := artStore.Put(ctx, bytes.NewReader(rawArtwork[slot]))
-			if err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: store %s artwork %q: %w", sourceLabel, normSlot, err)
+			data := rawArtwork[slot]
+			sum := sha256.Sum256(data)
+			computedKey := hex.EncodeToString(sum[:])
+
+			var blobKey string
+			if existing.Canonical.Artwork[normSlot] == computedKey {
+				if _, statErr := artStore.Stat(ctx, computedKey); statErr == nil {
+					blobKey = computedKey
+				}
+			}
+			if blobKey == "" {
+				var err error
+				blobKey, _, err = artStore.Put(ctx, bytes.NewReader(data))
+				if err != nil {
+					return StoredMetadata{}, fmt.Errorf("metadata: store %s artwork %q: %w", sourceLabel, normSlot, err)
+				}
 			}
 			incoming.Artwork[normSlot] = blobKey
+			if remoteURL := downloadedURLs[normSlot]; remoteURL != "" {
+				s.remoteArtCache.Put(remoteArtworkCacheKey{store: artStore, url: remoteURL}, blobKey)
+			}
+		}
+		if len(incoming.Artwork) == 0 {
+			incoming.Artwork = nil
 		}
 	}
 

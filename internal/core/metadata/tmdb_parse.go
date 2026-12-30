@@ -409,15 +409,16 @@ type tmdbSeriesDetail struct {
 }
 
 type tmdbSeasonDetail struct {
-	ID           int              `json:"id"`
-	Name         string           `json:"name"`
-	Overview     string           `json:"overview"`
-	AirDate      string           `json:"air_date"`
-	SeasonNumber int              `json:"season_number"`
-	VoteAverage  float64          `json:"vote_average"`
-	PosterPath   string           `json:"poster_path"`
-	Credits      *tmdbCredits     `json:"credits"`
-	ExternalIDs  *tmdbExternalIDs `json:"external_ids"`
+	ID           int                 `json:"id"`
+	Name         string              `json:"name"`
+	Overview     string              `json:"overview"`
+	AirDate      string              `json:"air_date"`
+	SeasonNumber int                 `json:"season_number"`
+	VoteAverage  float64             `json:"vote_average"`
+	PosterPath   string              `json:"poster_path"`
+	Episodes     []tmdbEpisodeDetail `json:"episodes"`
+	Credits      *tmdbCredits        `json:"credits"`
+	ExternalIDs  *tmdbExternalIDs    `json:"external_ids"`
 }
 
 type tmdbEpisodeDetail struct {

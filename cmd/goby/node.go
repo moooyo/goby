@@ -590,9 +590,10 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 		return err
 	}
 
-	var burnSubDir string
+	var burnSubDir, artworkCacheDir string
 	if dir := strings.TrimSpace(b.cfg.BlobDir); dir != "" {
 		burnSubDir = filepath.Join(dir, "burn-subs")
+		artworkCacheDir = filepath.Join(dir, "artwork-resized")
 	}
 	transcodeAdapter := mediaplane.NewTranscodeAdapter(mediaplane.TranscodeAdapterConfig{
 		Scheduler:    b.scheduler,
@@ -615,6 +616,7 @@ func (b *nodeBuilder) buildComputeAndMediaPlane() error {
 		Revocations:                     b.identity.RevocationCache(),
 		Assets:                          b.deps.AssetResolver,
 		Segments:                        b.segments,
+		ArtworkCacheDir:                 artworkCacheDir,
 		CustomBlobs:                     b.customBlobs,
 		ImportedArtwork:                 b.importedArtwork,
 		DerivedBlobs:                    b.derivedBlobs,

@@ -1,6 +1,7 @@
 package blob
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -108,12 +109,21 @@ func (c *LocalCAS) blobPath(key string) string {
 	return filepath.Join(c.root, key[0:2], key[2:4], key)
 }
 
+// PutBytes hashes data in memory and checks for an existing blob before staging
+// any temp file, avoiding NVMe writes on duplicate puts.
+func (c *LocalCAS) PutBytes(ctx context.Context, data []byte) (string, int64, error) {
+	return c.Put(ctx, bytes.NewReader(data))
+}
+
 func (c *LocalCAS) Put(ctx context.Context, r io.Reader) (string, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return "", 0, err
 	}
 	if r == nil {
 		return "", 0, io.ErrUnexpectedEOF
+	}
+	if br, ok := r.(*bytes.Reader); ok {
+		return c.putBytesReader(ctx, br)
 	}
 	tmp, err := os.CreateTemp(c.tmpDir, "put-*")
 	if err != nil {
@@ -138,6 +148,68 @@ func (c *LocalCAS) Put(ctx context.Context, r io.Reader) (string, int64, error) 
 	}
 
 	key := hex.EncodeToString(hasher.Sum(nil))
+	if err := c.commitTempFile(tmpPath, key, size); err != nil {
+		return "", 0, err
+	}
+	cleanupTmp = false
+	return key, size, nil
+}
+
+func (c *LocalCAS) putBytesReader(ctx context.Context, br *bytes.Reader) (string, int64, error) {
+	size := int64(br.Len())
+	if size > c.maxBlobBytes {
+		return "", 0, ErrTooLarge
+	}
+	startOff := br.Size() - size
+
+	hasher := sha256.New()
+	if _, err := br.WriteTo(hasher); err != nil {
+		return "", 0, err
+	}
+	key := hex.EncodeToString(hasher.Sum(nil))
+	dst := c.blobPath(key)
+
+	mu := &c.shardMu[shardIndex(key)]
+	mu.Lock()
+	if fi, statErr := os.Stat(dst); statErr == nil && fi.Mode().IsRegular() && fi.Size() == size {
+		now := c.now().UTC()
+		_ = os.Chtimes(dst, now, now)
+		mu.Unlock()
+		return key, size, nil
+	}
+	mu.Unlock()
+
+	if _, err := br.Seek(startOff, io.SeekStart); err != nil {
+		return "", 0, err
+	}
+	tmp, err := os.CreateTemp(c.tmpDir, "put-*")
+	if err != nil {
+		return "", 0, fmt.Errorf("blob: create temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := copyWithContextAndLimit(ctx, tmp, br, c.maxBlobBytes); err != nil {
+		_ = tmp.Close()
+		return "", 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", 0, fmt.Errorf("blob: close temp file: %w", err)
+	}
+
+	if err := c.commitTempFile(tmpPath, key, size); err != nil {
+		return "", 0, err
+	}
+	cleanupTmp = false
+	return key, size, nil
+}
+
+func (c *LocalCAS) commitTempFile(tmpPath, key string, size int64) error {
 	dst := c.blobPath(key)
 	shardDir := filepath.Dir(dst)
 
@@ -148,18 +220,18 @@ func (c *LocalCAS) Put(ctx context.Context, r io.Reader) (string, int64, error) 
 	if fi, statErr := os.Stat(dst); statErr == nil && fi.Mode().IsRegular() && fi.Size() == size {
 		now := c.now().UTC()
 		_ = os.Chtimes(dst, now, now)
-		return key, size, nil
+		_ = os.Remove(tmpPath)
+		return nil
 	}
 	if err := os.MkdirAll(shardDir, 0o750); err != nil {
-		return "", 0, fmt.Errorf("blob: create shard dir: %w", err)
+		return fmt.Errorf("blob: create shard dir: %w", err)
 	}
 	if err := os.Rename(tmpPath, dst); err != nil {
-		return "", 0, fmt.Errorf("blob: commit blob: %w", err)
+		return fmt.Errorf("blob: commit blob: %w", err)
 	}
-	cleanupTmp = false
 	now := c.now().UTC()
 	_ = os.Chtimes(dst, now, now)
-	return key, size, nil
+	return nil
 }
 
 func (c *LocalCAS) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {

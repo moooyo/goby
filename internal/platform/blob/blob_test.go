@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/moooyo/goby/internal/platform/pg/pgtest"
 )
 
 func TestStorePutGetStatDeleteWalk(t *testing.T) {
@@ -310,4 +312,43 @@ func TestPGCustomBlobStoreDualPoolWiringAndFallback(t *testing.T) {
 		t.Fatalf("ResolveNodeStores PGCustomBlobStore pools = (%p, %p), want (%p, %p)", pgStore.readPool, pgStore.writePool, fg, bg)
 	}
 }
+
+func TestPGCustomBlobStoreDuplicatePutSkipsRewrite(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+	store := NewPGCustomBlobStore(pool)
+
+	payload := bytes.Repeat([]byte("pg-custom-blob-"), 1024)
+	key, size, err := store.Put(ctx, bytes.NewReader(payload))
+	if err != nil || size != int64(len(payload)) {
+		t.Fatalf("initial Put = (%q, %d, %v)", key, size, err)
+	}
+
+	readTupleVer := func() string {
+		t.Helper()
+		var ver string
+		if err := pool.QueryRow(ctx, `SELECT xmin::text || ':' || ctid::text FROM custom_blobs WHERE key = $1`, key).Scan(&ver); err != nil {
+			t.Fatalf("query tuple version: %v", err)
+		}
+		return ver
+	}
+	verBefore := readTupleVer()
+
+	// Duplicate *bytes.Reader Put must hit PK existence probe without rewriting the row.
+	if k2, sz2, err := store.Put(ctx, bytes.NewReader(payload)); err != nil || k2 != key || sz2 != size {
+		t.Fatalf("duplicate Put(*bytes.Reader) = (%q, %d, %v)", k2, sz2, err)
+	}
+	if verAfter := readTupleVer(); verAfter != verBefore {
+		t.Fatalf("duplicate *bytes.Reader Put rewrote custom_blobs tuple: before=%s after=%s", verBefore, verAfter)
+	}
+
+	// Duplicate streaming io.Reader Put must also skip rewriting the row.
+	if k3, sz3, err := store.Put(ctx, struct{ io.Reader }{bytes.NewReader(payload)}); err != nil || k3 != key || sz3 != size {
+		t.Fatalf("duplicate Put(stream) = (%q, %d, %v)", k3, sz3, err)
+	}
+	if verAfter := readTupleVer(); verAfter != verBefore {
+		t.Fatalf("duplicate stream Put rewrote custom_blobs tuple: before=%s after=%s", verBefore, verAfter)
+	}
+}
+
 

@@ -20,7 +20,7 @@ use goby_mediaframe::{
 use crate::demux_cache::{
     canonical_timescale_from_rational, encode_base64, gcd_u64, normalize_lang, partition_segments,
     read_coalesced_extents, read_exact_at, read_range_at, rescale_ticks, FastRemuxError,
-    GbraPushError, GbraV1Builder, DEFAULT_GRID_MS, GBRA_CODEC_AC3, GBRA_CODEC_DTS,
+    GbraPushError, GbraV1Builder, PreadSource, DEFAULT_GRID_MS, GBRA_CODEC_AC3, GBRA_CODEC_DTS,
     GBRA_CODEC_EAC3, GBRA_CODEC_FLAC, GBRA_CODEC_MLP, GBRA_CODEC_TRUEHD, GBRA_CODEC_UNKNOWN,
     MAX_GBRA_CODEC_CFG, MAX_GBRA_PACKET_BYTES, MAX_GBRA_SAMPLES,
 };
@@ -485,7 +485,7 @@ pub struct ParsedMp4 {
 
 impl ParsedMp4 {
     /// Parses an ISO-BMFF file's `moov` atom via `pread` without reading `mdat`.
-    pub fn parse(file: &File, file_size: u64) -> Result<Self, Mp4Error> {
+    pub fn parse<S: PreadSource + ?Sized>(file: &S, file_size: u64) -> Result<Self, Mp4Error> {
         let mut pos = 0u64;
         let mut saw_ftyp = false;
         let mut moov_range: Option<(u64, usize)> = None;

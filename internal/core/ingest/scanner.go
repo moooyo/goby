@@ -33,37 +33,42 @@ const (
 // ExistingAsset captures the persisted file metadata needed for O(1) skip
 // comparison and move/rename relocation during incremental library rescans.
 type ExistingAsset struct {
-	ItemID        int64
-	AssetID       int64
-	VersionID     int64
-	PartIndex     int
-	SourceKey     string
-	RelPath       string
-	FileSize      int64
-	MtimeNS       int64
-	ETag          string
-	MediaRevision int32
-	Fingerprint   string
-	Status        string
-	SidecarDigest string
+	ItemID              int64
+	AssetID             int64
+	VersionID           int64
+	PartIndex           int
+	SourceKey           string
+	RelPath             string
+	FileSize            int64
+	MtimeNS             int64
+	ETag                string
+	MediaRevision       int32
+	LocalIngestRevision int32
+	Fingerprint         string
+	Status              string
+	ProbeSource         string
+	SidecarDigest       string
 }
 
 // ScannedAsset holds a newly discovered or modified media file along with its
 // parsed canonical identity, probed technical facts, and matched local sidecars.
 type ScannedAsset struct {
-	RelPath          string
-	FileSize         int64
-	MtimeNS          int64
-	ETag             string
-	Fingerprint      string
-	Parsed           ParsedMedia
-	Facts            probe.AssetFacts
+	RelPath               string
+	FileSize              int64
+	MtimeNS               int64
+	ETag                  string
+	Fingerprint           string
+	Parsed                ParsedMedia
+	Facts                 probe.AssetFacts
 	SidecarSubtitles      []string
 	SidecarMetadata       []string
 	SidecarPosters        []string
 	SidecarBackdrops      []string
+	SidecarStamps         map[string]SidecarFileStamp
 	SeriesHasLocalSidecar bool
 	SeasonHasLocalSidecar bool
+	SkipMetaLocalIngest   bool
+	SkipSubLocalIngest    bool
 	SidecarDigest         string
 	MediaRevision         int32
 }
@@ -144,6 +149,54 @@ type SidecarDigestUpdate struct {
 	SidecarDigest string
 }
 
+// TouchRequest describes an in-place mtime/ETag/status refresh for an existing
+// probed asset whose path, file_size, and partial content fingerprint all match.
+type TouchRequest struct {
+	AssetID int64
+	MtimeNS int64
+	ETag    string
+}
+
+// AssetToucher is an optional Repository extension implemented by PGRepository
+// to refresh mtime/ETag/status in-place without wiping probe facts, streams,
+// markers, or bumping media_revision. Returned UpsertedRecords correspond to
+// assets whose status transitioned from non-active (e.g. missing) to active.
+type AssetToucher interface {
+	TouchAssets(ctx context.Context, libraryID int64, touches []TouchRequest) ([]UpsertedRecord, error)
+}
+
+// ActiveAssetCounter is an optional Repository extension implemented by
+// PGRepository so full-scan EOF absence sweeps can short-circuit in a single
+// index-only COUNT(*) when every active asset in the library was observed.
+type ActiveAssetCounter interface {
+	CountActiveAssets(ctx context.Context, libraryID int64) (int64, error)
+}
+
+// AssetPrimaryItemResolver is an optional Repository extension implemented by
+// PGRepository to lazily resolve primary catalog_items.id only for unchanged
+// assets whose sidecar digest actually changed.
+type AssetPrimaryItemResolver interface {
+	ResolveAssetPrimaryItemIDs(ctx context.Context, assetIDs []int64) (map[int64]int64, error)
+}
+
+// ContainerSidecarDigestStore is an optional Repository extension implemented by
+// PGRepository to persist and diff catalog_items.sidecar_digest for Series and
+// Season containers, skipping redundant KindSidecarImport jobs when new episodes
+// arrive under unchanged show/season sidecars.
+type ContainerSidecarDigestStore interface {
+	FilterAndUpdateContainerSidecarDigests(ctx context.Context, libraryID int64, digestsByCanonicalKey map[string]string) (map[string]bool, error)
+}
+
+type containerDigestTxHookKey struct{}
+
+// containerDigestTxHook lets Scanner run container sidecar_digest filtering
+// inside Repository.UpsertBatchWithQueue's active transaction without adding
+// a parallel unexported method that would bypass wrapper overrides.
+type containerDigestTxHook struct {
+	filter func(digests map[string]string) (map[string]bool, error)
+	err    error
+}
+
 // Repository defines the cohesive persistence boundary for fast read-only media
 // ingest, keyset enumeration, relocation, transactional job enqueueing, and
 // deterministic sidecar digest tracking.
@@ -208,38 +261,48 @@ type CatalogDeltaEvent struct {
 	ItemIDs       []int64 `json:"item_ids,omitempty"`
 }
 
+// SidecarFileStamp captures the scanner-observed size and mtime of a sidecar
+// file so downstream workers can safely reuse cached NFO parses, artwork blob
+// keys, and unchanged sibling subtitle blobs without re-reading cold storage.
+type SidecarFileStamp struct {
+	Size    int64 `json:"size"`
+	MtimeNS int64 `json:"mtime_ns"`
+}
+
 // MetadataImportPayload is the job payload enqueued for jobs.KindSidecarImport
 // (local sidecar discovery/import) and jobs.KindMetadataScrape (pure online scrape).
 type MetadataImportPayload struct {
-	LibraryID         int64             `json:"library_id"`
-	ItemID            int64             `json:"item_id,omitempty"`
-	CanonicalKey      string            `json:"canonical_key"`
-	Kind              string            `json:"kind"`
-	RelPath           string            `json:"rel_path"`
-	SidecarMetadata   []string          `json:"sidecar_metadata,omitempty"`
-	SidecarPosters    []string          `json:"sidecar_posters,omitempty"`
-	SidecarBackdrops  []string          `json:"sidecar_backdrops,omitempty"`
-	SidecarHintsKnown bool              `json:"sidecar_hints_known,omitempty"`
-	SidecarOnly       bool              `json:"sidecar_only,omitempty"`
-	ExternalIDs       map[string]string `json:"external_ids,omitempty"`
-	SeriesTitle       string            `json:"series_title,omitempty"`
-	ReleaseYear       int               `json:"release_year,omitempty"`
-	SeasonNumber      int               `json:"season_number,omitempty"`
-	EpisodeNumber     int               `json:"episode_number,omitempty"`
+	LibraryID         int64                       `json:"library_id"`
+	ItemID            int64                       `json:"item_id,omitempty"`
+	CanonicalKey      string                      `json:"canonical_key"`
+	Kind              string                      `json:"kind"`
+	RelPath           string                      `json:"rel_path"`
+	SidecarMetadata   []string                    `json:"sidecar_metadata,omitempty"`
+	SidecarPosters    []string                    `json:"sidecar_posters,omitempty"`
+	SidecarBackdrops  []string                    `json:"sidecar_backdrops,omitempty"`
+	SidecarStamps     map[string]SidecarFileStamp `json:"sidecar_stamps,omitempty"`
+	SidecarHintsKnown bool                        `json:"sidecar_hints_known,omitempty"`
+	SidecarOnly       bool                        `json:"sidecar_only,omitempty"`
+	ExternalIDs       map[string]string           `json:"external_ids,omitempty"`
+	SeriesTitle       string                      `json:"series_title,omitempty"`
+	ReleaseYear       int                         `json:"release_year,omitempty"`
+	SeasonNumber      int                         `json:"season_number,omitempty"`
+	EpisodeNumber     int                         `json:"episode_number,omitempty"`
 }
 
 // SubtitleExtractPayload is the job payload enqueued for jobs.KindSubtitleExtract.
 // A nil SidecarSubtitles list leaves sidecars alone; an empty list removes them.
 // SubtitleDigest binds the replacement to the discovered subtitle set.
 type SubtitleExtractPayload struct {
-	LibraryID             int64    `json:"library_id"`
-	ItemID                int64    `json:"item_id,omitempty"`
-	AssetID               int64    `json:"asset_id,omitempty"`
-	RelPath               string   `json:"rel_path"`
-	MediaRevision         int32    `json:"media_revision"`
-	EmbeddedStreamIndices []int    `json:"embedded_stream_indices,omitempty"`
-	SidecarSubtitles      []string `json:"sidecar_subtitles"`
-	SubtitleDigest        string   `json:"subtitle_digest,omitempty"`
+	LibraryID             int64                       `json:"library_id"`
+	ItemID                int64                       `json:"item_id,omitempty"`
+	AssetID               int64                       `json:"asset_id,omitempty"`
+	RelPath               string                      `json:"rel_path"`
+	MediaRevision         int32                       `json:"media_revision"`
+	EmbeddedStreamIndices []int                       `json:"embedded_stream_indices,omitempty"`
+	SidecarSubtitles      []string                    `json:"sidecar_subtitles"`
+	SidecarStamps         map[string]SidecarFileStamp `json:"sidecar_stamps,omitempty"`
+	SubtitleDigest        string                      `json:"subtitle_digest,omitempty"`
 }
 
 // ProbeMediaPayload is the job payload enqueued for jobs.KindProbeMedia.
@@ -254,10 +317,11 @@ type ProbeMediaPayload struct {
 // subtitle hints persisted on media_assets.local_ingest_hints (JSONB, NULL for
 // pure media assets) and consumed by AssetLocalIngestSweeper.
 type AssetLocalIngestHints struct {
-	EmbeddedStreamIndices []int                   `json:"embedded_stream_indices,omitempty"`
-	SidecarSubtitles      []string                `json:"sidecar_subtitles,omitempty"`
-	SubtitleDigest        string                  `json:"subtitle_digest,omitempty"`
-	SidecarItems          []MetadataImportPayload `json:"sidecar_items,omitempty"`
+	EmbeddedStreamIndices []int                       `json:"embedded_stream_indices,omitempty"`
+	SidecarSubtitles      []string                    `json:"sidecar_subtitles,omitempty"`
+	SidecarStamps         map[string]SidecarFileStamp `json:"sidecar_stamps,omitempty"`
+	SubtitleDigest        string                      `json:"subtitle_digest,omitempty"`
+	SidecarItems          []MetadataImportPayload     `json:"sidecar_items,omitempty"`
 }
 
 // IsEmpty reports whether h carries no sidecar or embedded subtitle hints.
@@ -273,16 +337,19 @@ func (h AssetLocalIngestHints) IsEmpty() bool {
 // subtitle/font extraction, chapter/marker detection, and local sidecar NFO and
 // artwork import within a single disk wake-up window.
 type AssetLocalIngestPayload struct {
-	LibraryID             int64                   `json:"library_id"`
-	AssetID               int64                   `json:"asset_id"`
-	ItemID                int64                   `json:"item_id,omitempty"`
-	RelPath               string                  `json:"rel_path"`
-	MediaRevision         int32                   `json:"media_revision"`
-	NeedsProbe            bool                    `json:"needs_probe,omitempty"`
-	EmbeddedStreamIndices []int                   `json:"embedded_stream_indices,omitempty"`
-	SidecarSubtitles      []string                `json:"sidecar_subtitles"`
-	SubtitleDigest        string                  `json:"subtitle_digest,omitempty"`
-	SidecarItems          []MetadataImportPayload `json:"sidecar_items,omitempty"`
+	LibraryID             int64                       `json:"library_id"`
+	AssetID               int64                       `json:"asset_id"`
+	ItemID                int64                       `json:"item_id,omitempty"`
+	RelPath               string                      `json:"rel_path"`
+	FileSize              int64                       `json:"file_size,omitempty"`
+	MediaRevision         int32                       `json:"media_revision"`
+	ProbeSource           string                      `json:"probe_source,omitempty"`
+	NeedsProbe            bool                        `json:"needs_probe,omitempty"`
+	EmbeddedStreamIndices []int                       `json:"embedded_stream_indices,omitempty"`
+	SidecarSubtitles      []string                    `json:"sidecar_subtitles"`
+	SidecarStamps         map[string]SidecarFileStamp `json:"sidecar_stamps,omitempty"`
+	SubtitleDigest        string                      `json:"subtitle_digest,omitempty"`
+	SidecarItems          []MetadataImportPayload     `json:"sidecar_items,omitempty"`
 }
 
 // ScannerConfig tunes worker concurrency, transaction batch size, and Walk pagination.
@@ -437,20 +504,23 @@ func (s *Scanner) ScanLibraries(ctx context.Context, targets []LibraryTarget) ([
 }
 
 type probeTask struct {
-	entry            storage.FileEntry
-	relPath          string
-	nextRevision     int32
-	fingerprint      string
-	existsAtPath     bool
-	existing         ExistingAsset
-	hasParsed        bool
-	parsed           ParsedMedia // populated inline when pre-parsed for sidecar grouping
+	entry                 storage.FileEntry
+	relPath               string
+	nextRevision          int32
+	fingerprint           string
+	existsAtPath          bool
+	existing              ExistingAsset
+	hasParsed             bool
+	parsed                ParsedMedia // populated inline when pre-parsed for sidecar grouping
 	sidecarSubtitles      []string
 	sidecarMetadata       []string
 	sidecarPosters        []string
 	sidecarBackdrops      []string
+	sidecarStamps         map[string]SidecarFileStamp
 	seriesHasLocalSidecar bool
 	seasonHasLocalSidecar bool
+	skipMetaLocalIngest   bool
+	skipSubLocalIngest    bool
 	sidecarDigest         string
 }
 

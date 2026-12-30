@@ -21,9 +21,12 @@ import (
 )
 
 var (
-	_ Backend      = (*WebDAVBackend)(nil)
-	_ StreamWalker = (*WebDAVBackend)(nil)
-	_ DirReader    = (*WebDAVBackend)(nil)
+	_ Backend              = (*WebDAVBackend)(nil)
+	_ StreamWalker         = (*WebDAVBackend)(nil)
+	_ FilteredStreamWalker = (*WebDAVBackend)(nil)
+	_ DirStreamWalker      = (*WebDAVBackend)(nil)
+	_ DirReader            = (*WebDAVBackend)(nil)
+	_ SizedReaderAtOpener  = (*WebDAVBackend)(nil)
 )
 
 const (
@@ -304,6 +307,19 @@ func (b *WebDAVBackend) Walk(ctx context.Context, prefix, cursor string, pageSiz
 // emitting regular files in strictly deterministic UTF-8 lexical order with
 // bounded recursion depth and cycle protection.
 func (b *WebDAVBackend) WalkStream(ctx context.Context, prefix string, fn func(FileEntry) error) error {
+	return b.WalkStreamFiltered(ctx, prefix, WalkOptions{}, fn)
+}
+
+// WalkStreamFiltered recursively traverses WebDAV collections via PROPFIND
+// Depth: 1 in deterministic UTF-8 lexical order, pruning subdirectories rejected
+// by opts.DirFilter before issuing any PROPFIND inside them and filtering files
+// with opts.NameFilter.
+func (b *WebDAVBackend) WalkStreamFiltered(
+	ctx context.Context,
+	prefix string,
+	opts WalkOptions,
+	fn func(FileEntry) error,
+) error {
 	if fn == nil {
 		return nil
 	}
@@ -319,22 +335,23 @@ func (b *WebDAVBackend) WalkStream(ctx context.Context, prefix string, fn func(F
 	}
 
 	visited := make(map[string]struct{})
-	startDir := ""
 	if cleanPrefix != "" {
-		// Check whether prefix itself is a file or collection.
-		entry, statErr := b.Stat(ctx, cleanPrefix)
-		if statErr != nil {
-			if errors.Is(statErr, ErrNotFound) {
+		self, hasSelf, initialChildren, propErr := b.propfindWithSelf(ctx, cleanPrefix, "1", false)
+		if propErr != nil {
+			if errors.Is(propErr, ErrNotFound) {
 				return nil
 			}
-			return statErr
+			return propErr
 		}
-		if !entry.IsDir {
-			return fn(entry)
+		if hasSelf && !self.IsDir && len(initialChildren) == 0 {
+			if opts.NameFilter == nil || opts.NameFilter(path.Base(self.RelPath)) {
+				return fn(self)
+			}
+			return nil
 		}
-		startDir = cleanPrefix
+		return b.walkDirChildren(ctx, cleanPrefix, cleanPrefix, 0, visited, opts, initialChildren, fn)
 	}
-	return b.walkDir(ctx, startDir, cleanPrefix, 0, visited, fn)
+	return b.walkDir(ctx, "", cleanPrefix, 0, visited, opts, fn)
 }
 
 func (b *WebDAVBackend) walkDir(
@@ -343,6 +360,37 @@ func (b *WebDAVBackend) walkDir(
 	cleanPrefix string,
 	depth int,
 	visited map[string]struct{},
+	opts WalkOptions,
+	fn func(FileEntry) error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if depth > b.maxDepth {
+		return fmt.Errorf("storage/webdav: walk depth exceeded limit %d at %q", b.maxDepth, curDir)
+	}
+	if _, seen := visited[curDir]; seen {
+		return nil
+	}
+
+	_, _, children, err := b.propfindWithSelf(ctx, curDir, "1", true)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	return b.walkDirChildren(ctx, curDir, cleanPrefix, depth, visited, opts, children, fn)
+}
+
+func (b *WebDAVBackend) walkDirChildren(
+	ctx context.Context,
+	curDir string,
+	cleanPrefix string,
+	depth int,
+	visited map[string]struct{},
+	opts WalkOptions,
+	children []FileEntry,
 	fn func(FileEntry) error,
 ) error {
 	if err := ctx.Err(); err != nil {
@@ -355,14 +403,6 @@ func (b *WebDAVBackend) walkDir(
 		return nil
 	}
 	visited[curDir] = struct{}{}
-
-	children, err := b.propfind(ctx, curDir, "1")
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil
-		}
-		return err
-	}
 
 	// Sort children by (isDir ? RelPath + "/" : RelPath) so streaming DFS visits
 	// every file in exact global UTF-8 lexical order (since '-' < '/' < '0').
@@ -383,7 +423,10 @@ func (b *WebDAVBackend) walkDir(
 			return err
 		}
 		if child.IsDir {
-			if err := b.walkDir(ctx, child.RelPath, cleanPrefix, depth+1, visited, fn); err != nil {
+			if opts.DirFilter != nil && !opts.DirFilter(path.Base(child.RelPath)) {
+				continue
+			}
+			if err := b.walkDir(ctx, child.RelPath, cleanPrefix, depth+1, visited, opts, fn); err != nil {
 				return err
 			}
 			continue
@@ -391,7 +434,157 @@ func (b *WebDAVBackend) walkDir(
 		if !matchesPrefix(child.RelPath, cleanPrefix) {
 			continue
 		}
+		if opts.NameFilter != nil && !opts.NameFilter(path.Base(child.RelPath)) {
+			continue
+		}
 		if err := fn(child); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WalkDirs traverses WebDAV collections via PROPFIND Depth: 1, delivering each
+// directory's complete set of matching regular files via fn before descending
+// into non-pruned subdirectories.
+func (b *WebDAVBackend) WalkDirs(
+	ctx context.Context,
+	prefix string,
+	opts WalkOptions,
+	fn func(dir string, entries []FileEntry) error,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn == nil {
+		return errors.New("storage: nil walk callback")
+	}
+	cleanPrefix, err := cleanWalkPrefix(prefix)
+	if err != nil {
+		return err
+	}
+
+	visited := make(map[string]struct{})
+	if cleanPrefix != "" {
+		self, hasSelf, initialChildren, propErr := b.propfindWithSelf(ctx, cleanPrefix, "1", false)
+		if propErr != nil {
+			if errors.Is(propErr, ErrNotFound) {
+				return nil
+			}
+			return propErr
+		}
+		if hasSelf && !self.IsDir && len(initialChildren) == 0 {
+			if opts.NameFilter == nil || opts.NameFilter(path.Base(self.RelPath)) {
+				dir := path.Dir(cleanPrefix)
+				if dir == "." {
+					dir = ""
+				}
+				return fn(dir, []FileEntry{self})
+			}
+			return nil
+		}
+		return b.walkDirsChildren(ctx, cleanPrefix, cleanPrefix, 0, visited, opts, initialChildren, fn)
+	}
+	return b.walkDirs(ctx, "", cleanPrefix, 0, visited, opts, fn)
+}
+
+func (b *WebDAVBackend) walkDirs(
+	ctx context.Context,
+	curDir string,
+	cleanPrefix string,
+	depth int,
+	visited map[string]struct{},
+	opts WalkOptions,
+	fn func(dir string, entries []FileEntry) error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if depth > b.maxDepth {
+		return fmt.Errorf("storage/webdav: walk depth exceeded limit %d at %q", b.maxDepth, curDir)
+	}
+	if _, seen := visited[curDir]; seen {
+		return nil
+	}
+
+	_, _, children, err := b.propfindWithSelf(ctx, curDir, "1", true)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	return b.walkDirsChildren(ctx, curDir, cleanPrefix, depth, visited, opts, children, fn)
+}
+
+func (b *WebDAVBackend) walkDirsChildren(
+	ctx context.Context,
+	curDir string,
+	cleanPrefix string,
+	depth int,
+	visited map[string]struct{},
+	opts WalkOptions,
+	children []FileEntry,
+	fn func(dir string, entries []FileEntry) error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if depth > b.maxDepth {
+		return fmt.Errorf("storage/webdav: walk depth exceeded limit %d at %q", b.maxDepth, curDir)
+	}
+	if _, seen := visited[curDir]; seen {
+		return nil
+	}
+	visited[curDir] = struct{}{}
+
+	var (
+		files   []FileEntry
+		subdirs []FileEntry
+	)
+	for _, child := range children {
+		if !isImmediateChild(child.RelPath, curDir) {
+			continue
+		}
+		if child.IsDir {
+			if opts.DirFilter != nil && !opts.DirFilter(path.Base(child.RelPath)) {
+				continue
+			}
+			subdirs = append(subdirs, child)
+			continue
+		}
+		if !matchesPrefix(child.RelPath, cleanPrefix) {
+			continue
+		}
+		if opts.NameFilter != nil && !opts.NameFilter(path.Base(child.RelPath)) {
+			continue
+		}
+		files = append(files, child)
+	}
+
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].RelPath < files[j].RelPath
+	})
+	sort.Slice(subdirs, func(i, j int) bool {
+		return subdirs[i].RelPath < subdirs[j].RelPath
+	})
+
+	if len(files) > 0 || len(subdirs) > 0 {
+		if err := fn(curDir, files); err != nil {
+			return err
+		}
+	}
+	for _, sub := range subdirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := b.walkDirs(ctx, sub.RelPath, cleanPrefix, depth+1, visited, opts, fn); err != nil {
 			return err
 		}
 	}
@@ -414,7 +607,7 @@ func (b *WebDAVBackend) ReadDir(ctx context.Context, relDir string) ([]FileEntry
 	if err != nil {
 		return nil, err
 	}
-	raw, err := b.propfind(ctx, cleanDir, "1")
+	_, _, raw, err := b.propfindWithSelf(ctx, cleanDir, "1", true)
 	if err != nil {
 		return nil, err
 	}
@@ -476,14 +669,12 @@ func (b *WebDAVBackend) Stat(ctx context.Context, relPath string) (FileEntry, er
 		return FileEntry{}, fmt.Errorf("storage/webdav: HEAD %q returned HTTP %d", clean, resp.StatusCode)
 	}
 
-	items, propErr := b.propfind(ctx, clean, "0")
+	self, hasSelf, _, propErr := b.propfindWithSelf(ctx, clean, "0", false)
 	if propErr != nil {
 		return FileEntry{}, propErr
 	}
-	for _, it := range items {
-		if it.RelPath == clean {
-			return it, nil
-		}
+	if hasSelf {
+		return self, nil
 	}
 	return FileEntry{}, fmt.Errorf("%w: webdav %q", ErrNotFound, clean)
 }
@@ -573,11 +764,46 @@ func (b *WebDAVBackend) OpenRange(ctx context.Context, relPath string, offset, l
 	}
 }
 
+// OpenReaderAtWithSize returns a ReaderAtCloser backed by bounded HTTP Range
+// GETs using a caller-known file size without issuing an extra HEAD/PROPFIND call.
+func (b *WebDAVBackend) OpenReaderAtWithSize(ctx context.Context, relPath string, size int64) (ReaderAtCloser, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative file size %d", ErrInvalidPath, size)
+	}
+	clean, err := CleanRelPath(relPath)
+	if err != nil {
+		return nil, err
+	}
+	return &rangeReaderAt{
+		ctx:     ctx,
+		backend: b,
+		relPath: clean,
+		size:    size,
+	}, nil
+}
+
 // OpenReaderAt returns a ReaderAtCloser backed by bounded HTTP Range GETs along
-// with the authoritative file size from Stat.
+// with the file size, reusing KnownSizeFromContext when provided to avoid an
+// extra HEAD/PROPFIND round-trip.
 func (b *WebDAVBackend) OpenReaderAt(ctx context.Context, relPath string) (ReaderAtCloser, int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if size, ok := KnownSizeFromContext(ctx); ok {
+		ra, err := b.OpenReaderAtWithSize(ctx, relPath, size)
+		if err != nil {
+			return nil, 0, err
+		}
+		return ra, size, nil
 	}
 	if err := CheckOriginContext(ctx); err != nil {
 		return nil, 0, err
@@ -673,13 +899,17 @@ func (b *WebDAVBackend) doPropfindRequest(ctx context.Context, targetURL, depth 
 	return b.httpClient.Do(req)
 }
 
-func (b *WebDAVBackend) propfind(ctx context.Context, cleanRel, depth string) ([]FileEntry, error) {
-	isDirTarget := depth == "1" || cleanRel == ""
+func (b *WebDAVBackend) propfindWithSelf(
+	ctx context.Context,
+	cleanRel, depth string,
+	trailingSlash bool,
+) (self FileEntry, hasSelf bool, children []FileEntry, err error) {
+	isDirTarget := trailingSlash || cleanRel == ""
 	targetURL := b.buildTargetURL(cleanRel, isDirTarget)
 
 	resp, err := b.doPropfindRequest(ctx, targetURL, depth)
 	if err != nil {
-		return nil, fmt.Errorf("storage/webdav: PROPFIND %q: %w", cleanRel, err)
+		return FileEntry{}, false, nil, fmt.Errorf("storage/webdav: PROPFIND %q: %w", cleanRel, err)
 	}
 	if !isDirTarget && (resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusPermanentRedirect) {
 		loc := resp.Header.Get("Location")
@@ -688,7 +918,7 @@ func (b *WebDAVBackend) propfind(ctx context.Context, cleanRel, depth string) ([
 			_ = resp.Body.Close()
 			resp, err = b.doPropfindRequest(ctx, retryURL, depth)
 			if err != nil {
-				return nil, fmt.Errorf("storage/webdav: PROPFIND %q (trailing slash retry): %w", cleanRel, err)
+				return FileEntry{}, false, nil, fmt.Errorf("storage/webdav: PROPFIND %q (trailing slash retry): %w", cleanRel, err)
 			}
 		}
 	}
@@ -696,85 +926,103 @@ func (b *WebDAVBackend) propfind(ctx context.Context, cleanRel, depth string) ([
 
 	if resp.StatusCode == http.StatusNotFound {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebDAVErrorDrainBytes))
-		return nil, fmt.Errorf("%w: webdav %q", ErrNotFound, cleanRel)
+		return FileEntry{}, false, nil, fmt.Errorf("%w: webdav %q", ErrNotFound, cleanRel)
 	}
 	if resp.StatusCode != http.StatusMultiStatus && resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebDAVErrorDrainBytes))
-		return nil, fmt.Errorf("storage/webdav: PROPFIND %q returned HTTP %d", cleanRel, resp.StatusCode)
+		return FileEntry{}, false, nil, fmt.Errorf("storage/webdav: PROPFIND %q returned HTTP %d", cleanRel, resp.StatusCode)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxWebDAVPropfindBodyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("storage/webdav: read PROPFIND %q: %w", cleanRel, err)
+		return FileEntry{}, false, nil, fmt.Errorf("storage/webdav: read PROPFIND %q: %w", cleanRel, err)
 	}
 	if int64(len(raw)) > maxWebDAVPropfindBodyBytes {
-		return nil, fmt.Errorf("storage/webdav: PROPFIND response for %q exceeds %d bytes", cleanRel, maxWebDAVPropfindBodyBytes)
+		return FileEntry{}, false, nil, fmt.Errorf("storage/webdav: PROPFIND response for %q exceeds %d bytes", cleanRel, maxWebDAVPropfindBodyBytes)
 	}
 
 	var ms davMultistatus
 	if err := xml.Unmarshal(raw, &ms); err != nil {
-		return nil, fmt.Errorf("storage/webdav: parse PROPFIND XML for %q: %w", cleanRel, err)
+		return FileEntry{}, false, nil, fmt.Errorf("storage/webdav: parse PROPFIND XML for %q: %w", cleanRel, err)
 	}
 
-	entries := make([]FileEntry, 0, len(ms.Responses))
+	children = make([]FileEntry, 0, len(ms.Responses))
 	for _, r := range ms.Responses {
 		rel, hrefTrailingSlash, ok := b.hrefToRelPath(r.Href)
 		if !ok {
 			continue
 		}
-		if depth == "1" && (rel == "" || rel == cleanRel) {
-			continue
-		}
+		isSelfResp := rel == cleanRel
 		if rel == "" {
+			if isSelfResp {
+				if entry, ok := parseDAVResponse("", hrefTrailingSlash, r.Propstats); ok {
+					self = entry
+					hasSelf = true
+				}
+			}
 			continue
 		}
 		cleanChild, cleanErr := CleanRelPath(rel)
 		if cleanErr != nil {
 			continue
 		}
-
-		var (
-			foundOK bool
-			isDir   = hrefTrailingSlash
-			size    int64
-			mtimeNS int64
-			etag    string
-		)
-		for _, ps := range r.Propstats {
-			if !davStatusIs200(ps.Status) {
-				continue
-			}
-			foundOK = true
-			if ps.Prop.ResourceType.Collection != nil {
-				isDir = true
-			}
-			if cl := strings.TrimSpace(ps.Prop.ContentLength); cl != "" {
-				if v, parseErr := strconv.ParseInt(cl, 10, 64); parseErr == nil && v >= 0 {
-					size = v
-				}
-			}
-			if lm := strings.TrimSpace(ps.Prop.LastModified); lm != "" {
-				mtimeNS = parseWebDAVTimeNS(lm)
-			}
-			if et := strings.TrimSpace(ps.Prop.ETag); et != "" {
-				etag = cleanWebDAVETag(et)
-			}
-		}
-		if !foundOK {
+		entry, ok := parseDAVResponse(cleanChild, hrefTrailingSlash, r.Propstats)
+		if !ok {
 			continue
 		}
-		if isDir {
-			size = 0
+		if isSelfResp {
+			self = entry
+			hasSelf = true
+			continue
 		}
-		entries = append(entries, FileEntry{
-			RelPath: cleanChild,
-			Size:    size,
-			MtimeNS: mtimeNS,
-			ETag:    etag,
-			IsDir:   isDir,
-		})
+		if depth == "1" {
+			children = append(children, entry)
+		}
 	}
-	return entries, nil
+	return self, hasSelf, children, nil
+}
+
+func parseDAVResponse(relPath string, hrefTrailingSlash bool, propstats []davPropstat) (FileEntry, bool) {
+	var (
+		foundOK bool
+		isDir   = hrefTrailingSlash
+		size    int64
+		mtimeNS int64
+		etag    string
+	)
+	for _, ps := range propstats {
+		if !davStatusIs200(ps.Status) {
+			continue
+		}
+		foundOK = true
+		if ps.Prop.ResourceType.Collection != nil {
+			isDir = true
+		}
+		if cl := strings.TrimSpace(ps.Prop.ContentLength); cl != "" {
+			if v, parseErr := strconv.ParseInt(cl, 10, 64); parseErr == nil && v >= 0 {
+				size = v
+			}
+		}
+		if lm := strings.TrimSpace(ps.Prop.LastModified); lm != "" {
+			mtimeNS = parseWebDAVTimeNS(lm)
+		}
+		if et := strings.TrimSpace(ps.Prop.ETag); et != "" {
+			etag = cleanWebDAVETag(et)
+		}
+	}
+	if !foundOK {
+		return FileEntry{}, false
+	}
+	if isDir {
+		size = 0
+	}
+	return FileEntry{
+		RelPath: relPath,
+		Size:    size,
+		MtimeNS: mtimeNS,
+		ETag:    etag,
+		IsDir:   isDir,
+	}, true
 }
 
 func (b *WebDAVBackend) hrefToRelPath(rawHref string) (rel string, trailingSlash bool, ok bool) {

@@ -33,6 +33,31 @@ var (
 )
 
 type coldOriginDeniedKey struct{}
+type knownSizeKey struct{}
+
+// WithKnownSize attaches a caller-known file size (>= 0) to ctx so remote
+// range bridges and OpenReaderAt helpers can skip a redundant Stat/HEAD call.
+func WithKnownSize(ctx context.Context, size int64) context.Context {
+	if size < 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, knownSizeKey{}, size)
+}
+
+// KnownSizeFromContext returns a caller-supplied file size attached via WithKnownSize.
+func KnownSizeFromContext(ctx context.Context) (int64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	sz, ok := ctx.Value(knownSizeKey{}).(int64)
+	if !ok || sz < 0 {
+		return 0, false
+	}
+	return sz, true
+}
 
 // WithColdOriginDenied returns a context that rejects any cold-origin media
 // storage I/O. Hot-plane HTTP routes install this marker automatically so
@@ -109,6 +134,29 @@ type SeekableOpener interface {
 	OpenSeekable(ctx context.Context, relPath string) (ReadSeekCloser, int64, error)
 }
 
+// SizedReaderAtOpener is an optional fast-path interface implemented by remote
+// backends (S3, WebDAV) that can construct a ReaderAtCloser from an already-known
+// object size without issuing an extra Stat/HeadObject/HEAD round-trip.
+type SizedReaderAtOpener interface {
+	OpenReaderAtWithSize(ctx context.Context, relPath string, size int64) (ReaderAtCloser, error)
+}
+
+// OpenReaderAtWithKnownSize opens a random-access reader using knownSize when
+// >= 0 and supported by backend, avoiding a redundant Stat/HEAD call on remote
+// storage while falling back to backend.OpenReaderAt otherwise.
+func OpenReaderAtWithKnownSize(ctx context.Context, backend Backend, relPath string, knownSize int64) (ReaderAtCloser, int64, error) {
+	if knownSize >= 0 {
+		if so, ok := backend.(SizedReaderAtOpener); ok {
+			ra, err := so.OpenReaderAtWithSize(ctx, relPath, knownSize)
+			if err != nil {
+				return nil, 0, err
+			}
+			return ra, knownSize, nil
+		}
+	}
+	return backend.OpenReaderAt(ctx, relPath)
+}
+
 // BackendOpener resolves a library storage URI into a cached, read-only Backend.
 // Satisfied by both *BackendRegistry and *ConfinedCache.
 type BackendOpener interface {
@@ -146,13 +194,18 @@ type StreamWalker interface {
 }
 
 // WalkOptions tunes optional streaming walk behavior such as pre-stat filename
-// filtering and bounded worker concurrency. Zero values preserve backend defaults.
+// filtering, pre-descent directory pruning, and bounded worker concurrency.
+// Zero values preserve backend defaults.
 type WalkOptions struct {
 	// NameFilter, when non-nil, is invoked with each regular file's base name
 	// before issuing a Stat syscall. Returning false skips the file without
-	// calling Stat or emitting it. Directories are always traversed so nested
-	// matching files are discovered.
+	// calling Stat or emitting it.
 	NameFilter func(name string) bool
+
+	// DirFilter, when non-nil, is invoked with each subdirectory's base name
+	// before descending into it. Returning false prunes the entire subtree
+	// without opening, listing, or statting any descendant.
+	DirFilter func(name string) bool
 
 	// Workers overrides the concurrent directory/stat worker count for this walk
 	// when > 0. Zero uses the backend's configured default.

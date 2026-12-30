@@ -98,11 +98,13 @@ func buildAssetLocalIngestHints(
 			hints.EmbeddedStreamIndices = append(hints.EmbeddedStreamIndices, st.Index)
 		}
 	}
-	if len(a.SidecarSubtitles) > 0 {
+	if len(a.SidecarSubtitles) > 0 && !a.SkipSubLocalIngest {
 		hints.SidecarSubtitles = slices.Clone(a.SidecarSubtitles)
+		hints.SidecarStamps = pickSidecarStamps(a.SidecarStamps, a.SidecarSubtitles)
 		hints.SubtitleDigest = SubtitleSidecarDigest(a.SidecarDigest)
 	}
-	if len(a.SidecarMetadata) > 0 || len(a.SidecarPosters) > 0 || len(a.SidecarBackdrops) > 0 {
+	if !a.SkipMetaLocalIngest && (len(a.SidecarMetadata) > 0 || len(a.SidecarPosters) > 0 || len(a.SidecarBackdrops) > 0) {
+		metaStamps := pickSidecarStamps(a.SidecarStamps, a.SidecarMetadata, a.SidecarPosters, a.SidecarBackdrops)
 		appendItem := func(itemID int64, canonicalKey string, epNum int) {
 			if seenSidecarKey != nil && canonicalKey != "" {
 				if _, dup := seenSidecarKey[canonicalKey]; dup {
@@ -119,6 +121,7 @@ func buildAssetLocalIngestHints(
 				SidecarMetadata:   slices.Clone(a.SidecarMetadata),
 				SidecarPosters:    slices.Clone(a.SidecarPosters),
 				SidecarBackdrops:  slices.Clone(a.SidecarBackdrops),
+				SidecarStamps:     metaStamps,
 				SidecarHintsKnown: true,
 				ExternalIDs:       a.Parsed.ExternalIDs,
 				SeriesTitle:       a.Parsed.SeriesTitle,
@@ -708,6 +711,7 @@ type bulkMediaStreamRow struct {
 	IsExternal    bool
 	FromSidecar   bool
 	BlobKey       string
+	SidecarStamp  string
 }
 
 func makeEmbeddedStreamRow(assetID int64, idx int, st *probe.StreamFacts, codec string) bulkMediaStreamRow {
@@ -791,11 +795,15 @@ func appendEmbeddedStreamRows(dst []bulkMediaStreamRow, assetID int64, streams [
 }
 
 func appendAssetStreamRows(dst []bulkMediaStreamRow, aid int64, a *ScannedAsset) []bulkMediaStreamRow {
-	if len(a.Facts.Streams) == 0 && len(a.SidecarSubtitles) == 0 {
+	includeSidecarSubs := len(a.SidecarSubtitles) > 0 && !a.SkipSubLocalIngest
+	if len(a.Facts.Streams) == 0 && !includeSidecarSubs {
 		return dst
 	}
 	var maxIdx int
 	dst, maxIdx = appendEmbeddedStreamRows(dst, aid, a.Facts.Streams)
+	if !includeSidecarSubs {
+		return dst
+	}
 	nextExternalIdx := maxIdx + 1
 	cleanMedia := normalizeRelPath(a.RelPath)
 	for _, subPath := range a.SidecarSubtitles {
@@ -834,17 +842,18 @@ func buildProbedMediaStreamRows(
 	nextExtIdx := maxIdx + 1
 	for _, es := range externalStreams {
 		rows = append(rows, bulkMediaStreamRow{
-			AssetID:     assetID,
-			StreamIndex: nextExtIdx,
-			Kind:        es.kind,
-			Codec:       es.codec,
-			Language:    es.language,
-			Title:       es.title,
-			IsDefault:   es.isDefault,
-			IsForced:    es.isForced,
-			IsExternal:  true,
-			FromSidecar: es.fromSidecar,
-			BlobKey:     es.blobKey,
+			AssetID:      assetID,
+			StreamIndex:  nextExtIdx,
+			Kind:         es.kind,
+			Codec:        es.codec,
+			Language:     es.language,
+			Title:        es.title,
+			IsDefault:    es.isDefault,
+			IsForced:     es.isForced,
+			IsExternal:   true,
+			FromSidecar:  es.fromSidecar,
+			BlobKey:      es.blobKey,
+			SidecarStamp: es.sidecarStamp,
 		})
 		nextExtIdx++
 	}

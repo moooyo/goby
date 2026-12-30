@@ -34,6 +34,7 @@ const claimPendingLocalIngestAssetsSQL = `
 		ma.library_id,
 		COALESCE(v.item_id, 0),
 		ma.rel_path,
+		ma.file_size,
 		ma.media_revision,
 		ma.probe_source,
 		ma.local_ingest_attempts,
@@ -81,6 +82,7 @@ type PendingLocalIngestAsset struct {
 	LibraryID     int64
 	ItemID        int64
 	RelPath       string
+	FileSize      int64
 	MediaRevision int32
 	ProbeSource   string
 	Attempts      int
@@ -94,10 +96,13 @@ func (a PendingLocalIngestAsset) ToPayload() AssetLocalIngestPayload {
 		AssetID:               a.AssetID,
 		ItemID:                a.ItemID,
 		RelPath:               a.RelPath,
+		FileSize:              a.FileSize,
 		MediaRevision:         a.MediaRevision,
+		ProbeSource:           a.ProbeSource,
 		NeedsProbe:            a.ProbeSource == "" || a.ProbeSource == probe.SourcePending,
 		EmbeddedStreamIndices: a.Hints.EmbeddedStreamIndices,
 		SidecarSubtitles:      a.Hints.SidecarSubtitles,
+		SidecarStamps:         a.Hints.SidecarStamps,
 		SubtitleDigest:        a.Hints.SubtitleDigest,
 		SidecarItems:          a.Hints.SidecarItems,
 	}
@@ -136,7 +141,7 @@ func (r *PGRepository) ClaimPendingLocalIngestAssets(ctx context.Context, afterI
 			a        PendingLocalIngestAsset
 			hintsRaw []byte
 		)
-		if err := rows.Scan(&a.AssetID, &a.LibraryID, &a.ItemID, &a.RelPath, &a.MediaRevision, &a.ProbeSource, &a.Attempts, &hintsRaw); err != nil {
+		if err := rows.Scan(&a.AssetID, &a.LibraryID, &a.ItemID, &a.RelPath, &a.FileSize, &a.MediaRevision, &a.ProbeSource, &a.Attempts, &hintsRaw); err != nil {
 			return nil, err
 		}
 		if len(hintsRaw) > 0 {

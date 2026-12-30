@@ -213,6 +213,17 @@ func isIgnoredSubtreeClean(clean string) bool {
 	return hasDirSegmentClean(clean, ignoredSubtreeDirs)
 }
 
+// isRelevantScanDirName reports whether a subdirectory base name should be
+// traversed during library walks. Auxiliary ignored subtrees (e.g. @eaDir,
+// #recycle, backdrops, trailers) and raw optical disc fragment trees (BDMV,
+// VIDEO_TS, AUDIO_TS, CERTIFICATE) are pruned before descent so storage
+// backends avoid opening, listing, or statting any descendant.
+// storage.StagePreviewDir (.goby-previews) is intentionally traversed so full
+// library scans discover curated preview clips into ScanStats.StagePreviews.
+func isRelevantScanDirName(name string) bool {
+	return !containsFoldASCII(name, ignoredSubtreeDirs) && !containsFoldASCII(name, discFragmentDirs)
+}
+
 // classifyCleanPath classifies an already-normalized relative path in a single
 // extension scan, avoiding redundant path.Ext and normalizeRelPath calls.
 func classifyCleanPath(clean string) scanFileClass {

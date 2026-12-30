@@ -535,6 +535,7 @@ type AssetStreamJSON struct {
 	IsExternal    bool    `json:"is_external,omitempty"`
 	FromSidecar   bool    `json:"from_sidecar,omitempty"` // owned by library scans, not manual uploads
 	BlobKey       string  `json:"blob_key,omitempty"`
+	SidecarStamp  string  `json:"sidecar_stamp,omitempty"`
 }
 
 // AssetAttachmentJSON is the canonical JSONB element stored in media_assets.attachments.

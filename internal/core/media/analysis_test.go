@@ -984,3 +984,242 @@ func TestOnDemandProbeItemForTargetScopesProbing(t *testing.T) {
 		}
 	})
 }
+
+type knownSizeCapturingProber struct {
+	mu          sync.Mutex
+	knownSizes  []int64
+	hasKnownCnt int
+}
+
+func (p *knownSizeCapturingProber) Probe(ctx context.Context, _ storage.Backend, _ string) (probe.AssetFacts, error) {
+	p.mu.Lock()
+	if sz, ok := storage.KnownSizeFromContext(ctx); ok {
+		p.knownSizes = append(p.knownSizes, sz)
+		p.hasKnownCnt++
+	}
+	p.mu.Unlock()
+	return probe.AssetFacts{
+		Container:   "mp4",
+		DurationMS:  90_000,
+		ProbeSource: probe.SourceRust,
+	}, nil
+}
+
+func TestEnsureAssetProbedDeferredInvalidateAndOnDemandKnownSize(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	// 1. EnsureAssetProbedDeferredInvalidate with deferInvalidate=true skips intermediate invalidation.
+	notifier := &countingCatalogNotifier{}
+	resolver := &countingInvalidatorResolver{
+		meta:    AssetMeta{AssetID: 88, LibraryID: 3, RelPath: "film.mp4", MediaRevision: 1},
+		backend: mem,
+	}
+	prober := &knownSizeCapturingProber{}
+	an := NewAnalyzer(AnalyzerConfig{
+		Prober:        prober,
+		ProbeRepo:     &stubProbeRepo{itemIDs: []int64{701}},
+		AssetResolver: resolver,
+		Notifier:      notifier,
+		TargetResolver: func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {
+			return ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: mem}, nil
+		},
+	})
+
+	res, err := an.EnsureAssetProbedDeferredInvalidate(ctx, 88, 3, "film.mp4", 1, mem, time.Second, false, true)
+	if err != nil || !res.Updated || !res.DeferredInvalidate {
+		t.Fatalf("EnsureAssetProbedDeferredInvalidate = (%+v, %v), want Updated=true DeferredInvalidate=true", res, err)
+	}
+	if got := notifier.calls.Load(); got != 0 {
+		t.Fatalf("notifier calls with deferInvalidate=true = %d, want 0", got)
+	}
+	if got := resolver.invalidates.Load(); got != 0 {
+		t.Fatalf("resolver.InvalidateAsset calls with deferInvalidate=true = %d, want 0", got)
+	}
+
+	// 2. OnDemandProbeItemForTarget attaches storage.WithKnownSize when asset.FileSize > 0.
+	detail := &catalog.ItemDetail{
+		ItemSummary: catalog.ItemSummary{ID: 701, LibraryID: 3, Kind: catalog.KindMovie, Title: "Remote"},
+		Versions: []catalog.MediaVersion{{
+			ID: 30, ItemID: 701, Label: "default", IsDefault: true,
+			Assets: []catalog.MediaAsset{{
+				ID: 89, VersionID: 30, RelPath: "remote.mp4", FileSize: 987_654_321,
+				MediaRevision: 1, Status: "active", ProbeSource: probe.SourcePending,
+			}},
+		}},
+	}
+	if !an.OnDemandProbeItemForTarget(ctx, detail, 30, 89) {
+		t.Fatal("expected OnDemandProbeItemForTarget to probe asset 89")
+	}
+	if prober.hasKnownCnt != 1 || len(prober.knownSizes) != 1 || prober.knownSizes[0] != 987_654_321 {
+		t.Fatalf("captured known sizes = %v (count=%d), want [987654321]", prober.knownSizes, prober.hasKnownCnt)
+	}
+}
+
+type countingOpenRangeBackend struct {
+	storage.Backend
+	mu     sync.Mutex
+	opened []string
+}
+
+func (b *countingOpenRangeBackend) OpenRange(ctx context.Context, relPath string, offset, length int64) (io.ReadCloser, error) {
+	b.mu.Lock()
+	b.opened = append(b.opened, relPath)
+	b.mu.Unlock()
+	return b.Backend.OpenRange(ctx, relPath, offset, length)
+}
+
+func (b *countingOpenRangeBackend) takeOpened() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := append([]string(nil), b.opened...)
+	b.opened = nil
+	return out
+}
+
+type countingPutBlobStore struct {
+	blob.Store
+	puts atomic.Int64
+}
+
+func (s *countingPutBlobStore) Put(ctx context.Context, r io.Reader) (string, int64, error) {
+	s.puts.Add(1)
+	return s.Store.Put(ctx, r)
+}
+
+type memIncrementalSubStore struct {
+	mu      sync.Mutex
+	records []ExternalSubtitleRecord
+}
+
+func (s *memIncrementalSubStore) ListSidecarSubtitles(_ context.Context, _ int64, _ int32) ([]ExternalSubtitleRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]ExternalSubtitleRecord(nil), s.records...), nil
+}
+
+func (s *memIncrementalSubStore) ReplaceSidecarSubtitles(_ context.Context, _ int64, _ int32, _ string, subs []ExternalSubtitleRecord) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = append([]ExternalSubtitleRecord(nil), subs...)
+	return true, nil
+}
+
+func TestSubtitlePipeline_IncrementalSidecarReuseSkipsUnchangedFiles(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	enContent := []byte("1\n00:00:01,000 --> 00:00:02,000\nHello EN\n")
+	zhV1 := []byte("1\n00:00:01,000 --> 00:00:02,000\n你好 v1\n")
+	jaContent := []byte("[Script Info]\nTitle: JA\n")
+	if err := mem.Put("movies/Dune/Dune.en.srt", enContent, 1000, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Put("movies/Dune/Dune.zh.srt", zhV1, 2000, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Put("movies/Dune/Dune.ja.ass", jaContent, 3000, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	be := &countingOpenRangeBackend{Backend: mem}
+	blobs := &countingPutBlobStore{Store: blob.NewMemoryStore()}
+	store := &memIncrementalSubStore{}
+	pipe := NewSubtitlePipeline(SubtitlePipelineConfig{Blobs: blobs})
+
+	const maxSubBytes = 8 << 20
+
+	// 1. Initial ingest of 3 sidecars reads all 3 and persists their SidecarStamp.
+	stamps1 := map[string]ingest.SidecarFileStamp{
+		"movies/Dune/Dune.en.srt": {Size: int64(len(enContent)), MtimeNS: 1000},
+		"movies/Dune/Dune.zh.srt": {Size: int64(len(zhV1)), MtimeNS: 2000},
+		"movies/Dune/Dune.ja.ass": {Size: int64(len(jaContent)), MtimeNS: 3000},
+	}
+	ok, err := pipe.IngestSidecarSubtitles(ctx, be, ingest.SubtitleExtractPayload{
+		AssetID:          10,
+		RelPath:          "movies/Dune/Dune.mkv",
+		MediaRevision:    1,
+		SidecarSubtitles: []string{"movies/Dune/Dune.en.srt", "movies/Dune/Dune.zh.srt", "movies/Dune/Dune.ja.ass"},
+		SidecarStamps:    stamps1,
+		SubtitleDigest:   "d1",
+	}, store, maxSubBytes)
+	if err != nil || !ok {
+		t.Fatalf("initial IngestSidecarSubtitles = (%v, %v), want (true, nil)", ok, err)
+	}
+	if opened := be.takeOpened(); len(opened) != 3 {
+		t.Fatalf("initial opened = %v, want 3 files", opened)
+	}
+	if got := blobs.puts.Load(); got != 3 {
+		t.Fatalf("initial blob puts = %d, want 3", got)
+	}
+	initialKeys := make(map[string]string, 3)
+	for _, rec := range store.records {
+		if rec.SidecarStamp == "" || rec.BlobKey == "" {
+			t.Fatalf("expected non-empty SidecarStamp & BlobKey, got %+v", rec)
+		}
+		initialKeys[rec.SidecarStamp] = rec.BlobKey
+	}
+
+	// 2. Modify 1 of 3 subtitles (zh): must read ONLY the modified file (0 reads for en & ja).
+	zhV2 := []byte("1\n00:00:01,000 --> 00:00:03,000\n你好 v2 updated\n")
+	if err := mem.Put("movies/Dune/Dune.zh.srt", zhV2, 2500, ""); err != nil {
+		t.Fatal(err)
+	}
+	stamps2 := map[string]ingest.SidecarFileStamp{
+		"movies/Dune/Dune.en.srt": {Size: int64(len(enContent)), MtimeNS: 1000},
+		"movies/Dune/Dune.zh.srt": {Size: int64(len(zhV2)), MtimeNS: 2500},
+		"movies/Dune/Dune.ja.ass": {Size: int64(len(jaContent)), MtimeNS: 3000},
+	}
+	ok, err = pipe.IngestSidecarSubtitles(ctx, be, ingest.SubtitleExtractPayload{
+		AssetID:          10,
+		RelPath:          "movies/Dune/Dune.mkv",
+		MediaRevision:    1,
+		SidecarSubtitles: []string{"movies/Dune/Dune.en.srt", "movies/Dune/Dune.zh.srt", "movies/Dune/Dune.ja.ass"},
+		SidecarStamps:    stamps2,
+		SubtitleDigest:   "d2",
+	}, store, maxSubBytes)
+	if err != nil || !ok {
+		t.Fatalf("modify-1 IngestSidecarSubtitles = (%v, %v), want (true, nil)", ok, err)
+	}
+	if opened := be.takeOpened(); len(opened) != 1 || opened[0] != "movies/Dune/Dune.zh.srt" {
+		t.Fatalf("modify-1 opened = %v, want [movies/Dune/Dune.zh.srt]", opened)
+	}
+	if got := blobs.puts.Load(); got != 4 {
+		t.Fatalf("blob puts after modify-1 = %d, want 4", got)
+	}
+	if store.records[0].BlobKey != initialKeys[store.records[0].SidecarStamp] {
+		t.Fatalf("unchanged en subtitle did not reuse BlobKey")
+	}
+	if store.records[2].BlobKey != initialKeys[store.records[2].SidecarStamp] {
+		t.Fatalf("unchanged ja subtitle did not reuse BlobKey")
+	}
+	zhV2Key := store.records[1].BlobKey
+
+	// 3. Delete 1 of 3 subtitles (ja): must perform 0 OpenRange reads and 0 blob Puts!
+	stamps3 := map[string]ingest.SidecarFileStamp{
+		"movies/Dune/Dune.en.srt": {Size: int64(len(enContent)), MtimeNS: 1000},
+		"movies/Dune/Dune.zh.srt": {Size: int64(len(zhV2)), MtimeNS: 2500},
+	}
+	ok, err = pipe.IngestSidecarSubtitles(ctx, be, ingest.SubtitleExtractPayload{
+		AssetID:          10,
+		RelPath:          "movies/Dune/Dune.mkv",
+		MediaRevision:    1,
+		SidecarSubtitles: []string{"movies/Dune/Dune.en.srt", "movies/Dune/Dune.zh.srt"},
+		SidecarStamps:    stamps3,
+		SubtitleDigest:   "d3",
+	}, store, maxSubBytes)
+	if err != nil || !ok {
+		t.Fatalf("delete-1 IngestSidecarSubtitles = (%v, %v), want (true, nil)", ok, err)
+	}
+	if opened := be.takeOpened(); len(opened) != 0 {
+		t.Fatalf("delete-1 opened = %v, want 0 storage reads", opened)
+	}
+	if got := blobs.puts.Load(); got != 4 {
+		t.Fatalf("blob puts after delete-1 = %d, want 4 (0 new puts)", got)
+	}
+	if len(store.records) != 2 || store.records[1].BlobKey != zhV2Key {
+		t.Fatalf("unexpected records after delete-1: %+v", store.records)
+	}
+}

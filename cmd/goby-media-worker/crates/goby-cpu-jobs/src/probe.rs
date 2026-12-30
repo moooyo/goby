@@ -1,5 +1,4 @@
 use std::ffi::{c_char, c_int};
-use std::fs::File;
 use std::io::Write;
 use std::ptr;
 use std::sync::Arc;
@@ -14,13 +13,16 @@ use goby_libav::{
 };
 use goby_mediaframe::{find_annexb_start_code, strip_emulation_prevention, BitReader, VideoColorInfo};
 
-use crate::demux_cache::{get_or_parse_container, normalize_lang, read_exact_at, CachedContainer};
-use crate::extract_subs::{infer_font_mime, write_attachment_record, MAX_ATTACHMENT_BYTES};
-use crate::mkv_demux::{
-    parse_h264_avcc_reorder_frames, parse_hevc_hvcc_reorder_frames, MkvContentEncoding,
-    MkvTrackKind, ParsedMkv,
+use crate::demux_cache::{
+    get_or_parse_container, normalize_lang, read_exact_at, CachedContainer, PreadSource,
 };
-use crate::mp4_demux::{Mp4TrackKind, ParsedMp4};
+use crate::extract_subs::{infer_font_mime, write_attachment_record, MAX_ATTACHMENT_BYTES};
+use crate::http_range::LoopbackRangeSource;
+use crate::mkv_demux::{
+    looks_like_ebml, parse_h264_avcc_reorder_frames, parse_hevc_hvcc_reorder_frames,
+    MkvContentEncoding, MkvTrackKind, ParsedMkv,
+};
+use crate::mp4_demux::{looks_like_mp4, Mp4TrackKind, ParsedMp4};
 use crate::{cstr_to_string, dict_get_string};
 
 /// Maximum number of video packets inspected when computing exact B-frame reorder depth.
@@ -1526,8 +1528,8 @@ fn parse_video_codec_box_facts(codec: &str, cfg: &[u8], fallback_bd: u8) -> Opti
     }
 }
 
-fn try_probe_fast_mkv(
-    file: &File,
+fn try_probe_fast_mkv<S: PreadSource + ?Sized>(
+    file: &S,
     mkv: &ParsedMkv,
     spec: &ProbeSpec,
     out_file: Option<&mut JobOutput>,
@@ -1867,8 +1869,8 @@ fn try_probe_fast_mkv(
     })
 }
 
-fn try_probe_fast_mp4(
-    file: &File,
+fn try_probe_fast_mp4<S: PreadSource + ?Sized>(
+    file: &S,
     mp4: &ParsedMp4,
     spec: &ProbeSpec,
     out_file: Option<&mut JobOutput>,
@@ -2113,7 +2115,56 @@ fn try_run_probe_fast_rust(
     out_file: Option<&mut JobOutput>,
     cancel: &Arc<CancelState>,
 ) -> Option<(JobResult, Option<serde_json::Value>)> {
-    if !spec.input_url.is_empty() || !spec.input_format.is_empty() || spec.scan_reorder_depth {
+    if !spec.input_format.is_empty() || spec.scan_reorder_depth {
+        return None;
+    }
+    if !spec.input_url.is_empty() {
+        let src = match LoopbackRangeSource::open(&spec.input_url, Arc::clone(cancel)) {
+            Some(s) => s,
+            None => {
+                if cancel.is_canceled_or_shutdown() {
+                    return Some((JobResult::canceled(0), None));
+                }
+                return None;
+            }
+        };
+        let file_size = src.len();
+        if file_size < 12 {
+            return None;
+        }
+        let mut magic = [0u8; 16];
+        let probe_len = (file_size as usize).min(magic.len());
+        if read_exact_at(&src, 0, &mut magic[..probe_len]).is_err() {
+            if cancel.is_canceled_or_shutdown() {
+                return Some((JobResult::canceled(0), None));
+            }
+            return None;
+        }
+        let head = &magic[..probe_len];
+        if looks_like_ebml(head) {
+            let mkv = match ParsedMkv::parse(&src, file_size) {
+                Ok(m) => m,
+                Err(_) => {
+                    if cancel.is_canceled_or_shutdown() {
+                        return Some((JobResult::canceled(0), None));
+                    }
+                    return None;
+                }
+            };
+            return try_probe_fast_mkv(&src, &mkv, spec, out_file, cancel);
+        }
+        if looks_like_mp4(head) {
+            let mp4 = match ParsedMp4::parse(&src, file_size) {
+                Ok(m) => m,
+                Err(_) => {
+                    if cancel.is_canceled_or_shutdown() {
+                        return Some((JobResult::canceled(0), None));
+                    }
+                    return None;
+                }
+            };
+            return try_probe_fast_mp4(&src, &mp4, spec, out_file, cancel);
+        }
         return None;
     }
     let Some(JobInput::File(file)) = in_source else {
@@ -2638,6 +2689,7 @@ pub fn run_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     #[test]
     fn container_normalization_matches_canonical_names() {
@@ -3551,6 +3603,165 @@ mod tests {
                            (b.stream_index, &b.kind, &b.codec, b.width, b.height, b.bit_depth, &b.chroma, b.channels, b.sample_rate));
                 assert_eq!(a.profile, b.profile);
                 assert!((a.frame_rate - b.frame_rate).abs() < 0.2);
+            }
+        }
+
+        // 4. Remote LoopbackRangeSource (S3/WebDAV proxy simulation):
+        //    non-ASS MKV skips the 3 MiB font completely (< 256 KiB read),
+        //    ASS MKV extracts the exact 3 MiB font inline, and MP4 reads headers only.
+        {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+            let serve_file = |path: &std::path::Path| -> (String, Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+                let bytes = Arc::new(std::fs::read(path).unwrap());
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let total_read = Arc::new(AtomicU64::new(0));
+                let range_gets = Arc::new(AtomicU64::new(0));
+                let stop = Arc::new(AtomicBool::new(false));
+
+                let b_srv = Arc::clone(&bytes);
+                let r_srv = Arc::clone(&total_read);
+                let g_srv = Arc::clone(&range_gets);
+                let s_srv = Arc::clone(&stop);
+
+                let handle = std::thread::spawn(move || {
+                    while !s_srv.load(Ordering::Relaxed) {
+                        let Ok((stream, _)) = listener.accept() else {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            continue;
+                        };
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream);
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let mut parts = line.split_ascii_whitespace();
+                            let method = parts.next().unwrap_or("").to_string();
+                            let mut range_hdr = String::new();
+                            loop {
+                                let mut h = String::new();
+                                if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let trimmed = h.trim();
+                                if trimmed.is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = trimmed.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("range") {
+                                        range_hdr = v.trim().to_string();
+                                    }
+                                }
+                            }
+                            let w = reader.get_mut();
+                            if method == "HEAD" {
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                    b_srv.len()
+                                );
+                                if w.write_all(resp.as_bytes()).is_err() {
+                                    break;
+                                }
+                            } else if method == "GET" && range_hdr.starts_with("bytes=") {
+                                let spec = &range_hdr[6..];
+                                let (s_str, e_str) = spec.split_once('-').unwrap();
+                                let start: usize = s_str.parse().unwrap();
+                                let end: usize = e_str.parse::<usize>().unwrap().min(b_srv.len().saturating_sub(1));
+                                let slice = &b_srv[start..=end];
+                                g_srv.fetch_add(1, Ordering::Relaxed);
+                                r_srv.fetch_add(slice.len() as u64, Ordering::Relaxed);
+                                let resp = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                    start, end, b_srv.len(), slice.len()
+                                );
+                                if w.write_all(resp.as_bytes()).is_err() || w.write_all(slice).is_err() {
+                                    break;
+                                }
+                            } else {
+                                let _ = w.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                break;
+                            }
+                        }
+                    }
+                });
+                (format!("http://{}/range/testnonce", addr), total_read, range_gets, stop, handle)
+            };
+
+            // 4a. Remote non-ASS MKV with 3 MiB font
+            {
+                let (url, total_read, range_gets, stop, handle) = serve_file(&mkv_no_ass);
+                let out_path = dir.join("remote_no_ass_out.bin");
+                let mut out = JobOutput::File(File::create(&out_path).unwrap());
+                let spec = ProbeSpec {
+                    job_id: "remote-fast-no-ass".into(),
+                    input_url: url,
+                    extract_attachments: true,
+                    ..Default::default()
+                };
+                let (fast_res, fast_val) = try_run_probe_fast_rust(&spec, None, Some(&mut out), &cancel)
+                    .expect("expected Pure-Rust remote fast probe for non-ASS MKV");
+                stop.store(true, Ordering::Relaxed);
+                let _ = handle.join();
+                assert!(fast_res.ok, "remote non-ASS probe failed: {:?}", fast_res.message);
+                let fast_pr: ProbeResult = serde_json::from_value(fast_val.unwrap()).unwrap();
+                assert_eq!(fast_pr.container, "mkv");
+                assert_eq!(fast_pr.attachment_count, 1);
+                assert_eq!(std::fs::read(&out_path).unwrap().len(), 0);
+                let read_b = total_read.load(Ordering::Relaxed);
+                assert!(
+                    read_b < 256 * 1024,
+                    "remote non-ASS MKV probe read {} bytes ({} GETs), expected < 256 KiB (must skip 3 MiB font)",
+                    read_b,
+                    range_gets.load(Ordering::Relaxed)
+                );
+            }
+
+            // 4b. Remote ASS MKV with 3 MiB font: extracts exact 3 MiB font inline
+            {
+                let (url, _total_read, _range_gets, stop, handle) = serve_file(&mkv_with_ass);
+                let out_path = dir.join("remote_with_ass_out.bin");
+                let mut out = JobOutput::File(File::create(&out_path).unwrap());
+                let spec = ProbeSpec {
+                    job_id: "remote-fast-with-ass".into(),
+                    input_url: url,
+                    extract_attachments: true,
+                    ..Default::default()
+                };
+                let (fast_res, fast_val) = try_run_probe_fast_rust(&spec, None, Some(&mut out), &cancel)
+                    .expect("expected Pure-Rust remote fast probe for ASS MKV");
+                stop.store(true, Ordering::Relaxed);
+                let _ = handle.join();
+                assert!(fast_res.ok);
+                let fast_pr: ProbeResult = serde_json::from_value(fast_val.unwrap()).unwrap();
+                assert_eq!(fast_pr.attachment_count, 1);
+                let mut raw_att = Vec::new();
+                File::open(&out_path).unwrap().read_to_end(&mut raw_att).unwrap();
+                assert!(raw_att.len() > font_bytes.len());
+            }
+
+            // 4c. Remote MP4
+            {
+                let (url, total_read, _range_gets, stop, handle) = serve_file(&mp4_path);
+                let spec = ProbeSpec {
+                    job_id: "remote-fast-mp4".into(),
+                    input_url: url,
+                    ..Default::default()
+                };
+                let (fast_res, fast_val) = try_run_probe_fast_rust(&spec, None, None, &cancel)
+                    .expect("expected Pure-Rust remote fast probe for MP4");
+                stop.store(true, Ordering::Relaxed);
+                let _ = handle.join();
+                assert!(fast_res.ok);
+                let fast_pr: ProbeResult = serde_json::from_value(fast_val.unwrap()).unwrap();
+                assert_eq!(fast_pr.container, "mp4");
+                assert!(total_read.load(Ordering::Relaxed) <= 128 * 1024);
             }
         }
 

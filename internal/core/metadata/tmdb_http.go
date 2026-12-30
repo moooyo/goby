@@ -124,8 +124,8 @@ func (s *TMDBScraper) doJSON(ctx context.Context, endpoint string, query url.Val
 		switch {
 		case resp.StatusCode == http.StatusNotFound:
 			statusErr = fmt.Errorf("%w: tmdb %s returned HTTP 404", ErrNotFound, endpoint)
-		case resp.StatusCode == http.StatusUnauthorized:
-			statusErr = fmt.Errorf("tmdb %s: unauthorized (HTTP 401)", endpoint)
+		case isAuthHTTPStatus(resp.StatusCode):
+			statusErr = fmt.Errorf("%w: tmdb %s unauthorized (HTTP %d)", ErrProviderAuth, endpoint, resp.StatusCode)
 		case resp.StatusCode < 200 || resp.StatusCode >= 300:
 			statusErr = fmt.Errorf("tmdb %s: unexpected HTTP %d", endpoint, resp.StatusCode)
 		}
@@ -133,7 +133,10 @@ func (s *TMDBScraper) doJSON(ctx context.Context, endpoint string, query url.Val
 			status := resp.StatusCode
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			if isDeterministicClientHTTPStatus(status) {
+			if isAuthHTTPStatus(status) {
+				s.breaker.RecordFailure()
+				recorded = true
+			} else if isDeterministicClientHTTPStatus(status) {
 				s.breaker.RecordSuccess()
 				recorded = true
 			}
@@ -240,20 +243,27 @@ func (tb *tokenBucket) wait(ctx context.Context) error {
 	}
 }
 
-func (s *TMDBScraper) collectArtwork(ctx context.Context, slotPaths map[string]string) map[string][]byte {
+func (s *TMDBScraper) collectArtwork(
+	ctx context.Context,
+	req ProviderMetadataRequest,
+	slotPaths map[string]string,
+) map[string][]byte {
 	if s.disableArtwork || len(slotPaths) == 0 {
 		return nil
 	}
 	var out map[string][]byte
 	for _, slot := range sortedMapKeys(slotPaths) {
-		rawPath := slotPaths[slot]
-		if rawPath == "" {
+		imgURL, ok := s.artworkURL(slot, slotPaths[slot])
+		if !ok {
 			continue
 		}
 		if ctx.Err() != nil {
 			break
 		}
-		data, ok := s.downloadArtwork(ctx, rawPath)
+		if req.ResolveCachedArtwork != nil && req.ResolveCachedArtwork(slot, imgURL) {
+			continue
+		}
+		data, ok := s.downloadArtworkURL(ctx, imgURL)
 		if !ok {
 			continue
 		}
@@ -261,23 +271,29 @@ func (s *TMDBScraper) collectArtwork(ctx context.Context, slotPaths map[string]s
 			out = make(map[string][]byte, len(slotPaths))
 		}
 		out[slot] = data
+		if req.ReportDownloadedArtwork != nil {
+			req.ReportDownloadedArtwork(slot, imgURL)
+		}
 	}
 	return out
 }
 
-func (s *TMDBScraper) downloadArtwork(ctx context.Context, rawPath string) ([]byte, bool) {
+func (s *TMDBScraper) artworkURL(slot, rawPath string) (string, bool) {
 	imgPath := strings.TrimSpace(rawPath)
 	if imgPath == "" ||
 		strings.Contains(imgPath, "://") ||
 		strings.HasPrefix(imgPath, "//") ||
 		strings.Contains(imgPath, "..") {
-		return nil, false
+		return "", false
 	}
-
-	imgURL := s.imageBaseURL + "/" + strings.TrimPrefix(imgPath, "/")
+	imgURL := s.imageBaseForSlot(slot) + "/" + strings.TrimPrefix(imgPath, "/")
 	if err := netguard.ValidateURL(imgURL, s.netOpts); err != nil {
-		return nil, false
+		return "", false
 	}
+	return imgURL, true
+}
+
+func (s *TMDBScraper) downloadArtworkURL(ctx context.Context, imgURL string) ([]byte, bool) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, imgURL, nil)
 	if err != nil {
 		return nil, false

@@ -177,8 +177,14 @@ func isTransientHTTPStatus(statusCode int) bool {
 	return statusCode == http.StatusTooManyRequests || (statusCode >= 500 && statusCode <= 599)
 }
 
+func isAuthHTTPStatus(statusCode int) bool {
+	return statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden
+}
+
 func isDeterministicClientHTTPStatus(statusCode int) bool {
-	return statusCode >= 400 && statusCode < 500 && statusCode != http.StatusTooManyRequests
+	return statusCode >= 400 && statusCode < 500 &&
+		statusCode != http.StatusTooManyRequests &&
+		!isAuthHTTPStatus(statusCode)
 }
 
 // isTransientTransportError reports whether an HTTP client or body-read error

@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -529,4 +531,155 @@ func TestS3BackendPresignGetURLNetguardPolicy(t *testing.T) {
 			t.Fatalf("S3 default transport Proxy must be nil, got %T (Proxy!=nil)", b.httpClient.Transport)
 		}
 	})
+}
+
+func TestS3BackendOpenReaderAtWithSizeSkipsHeadObject(t *testing.T) {
+	const payload = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	var headCalls atomic.Int64
+	var getCalls atomic.Int64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sized-bkt/movies/clip.mkv" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodHead {
+			headCalls.Add(1)
+			w.Header().Set("Content-Length", "36")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		getCalls.Add(1)
+		if rng := r.Header.Get("Range"); rng == "bytes=10-15" {
+			w.Header().Set("Content-Range", "bytes 10-15/36")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, payload[10:16])
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer srv.Close()
+
+	b, err := NewS3Backend(S3Config{
+		Bucket:          "sized-bkt",
+		Endpoint:        srv.URL,
+		Region:          "us-east-1",
+		AccessKeyID:     "AK",
+		SecretAccessKey: "SK",
+		UsePathStyle:    true,
+		MaxRetries:      -1,
+		HTTPClient:      srv.Client(),
+		NetguardOpts:    &netguard.Options{AllowLoopback: true, AllowPrivate: true},
+	})
+	if err != nil {
+		t.Fatalf("NewS3Backend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	ctx := context.Background()
+
+	// 1. Direct OpenReaderAtWithSize issues 0 HeadObject requests.
+	ra, err := b.OpenReaderAtWithSize(ctx, "movies/clip.mkv", int64(len(payload)))
+	if err != nil {
+		t.Fatalf("OpenReaderAtWithSize: %v", err)
+	}
+	defer func() { _ = ra.Close() }()
+	buf := make([]byte, 6)
+	n, err := ra.ReadAt(buf, 10)
+	if err != nil || n != 6 || string(buf) != "ABCDEF" {
+		t.Fatalf("ReadAt = (%d, %q, %v), want (6, ABCDEF, nil)", n, string(buf), err)
+	}
+
+	// 2. OpenReaderAt with WithKnownSize context skips HeadObject too.
+	ra2, sz, err := b.OpenReaderAt(WithKnownSize(ctx, int64(len(payload))), "movies/clip.mkv")
+	if err != nil || sz != int64(len(payload)) {
+		t.Fatalf("OpenReaderAt(WithKnownSize) = (%d, %v), want (%d, nil)", sz, err, len(payload))
+	}
+	defer func() { _ = ra2.Close() }()
+	buf2 := make([]byte, 6)
+	if _, err := ra2.ReadAt(buf2, 10); err != nil || string(buf2) != "ABCDEF" {
+		t.Fatalf("ra2.ReadAt = (%q, %v)", string(buf2), err)
+	}
+
+	// 3. OpenReaderAtWithKnownSize helper dispatches to SizedReaderAtOpener with 0 HEAD calls.
+	ra3, sz3, err := OpenReaderAtWithKnownSize(ctx, b, "movies/clip.mkv", int64(len(payload)))
+	if err != nil || sz3 != int64(len(payload)) {
+		t.Fatalf("OpenReaderAtWithKnownSize = (%d, %v)", sz3, err)
+	}
+	_ = ra3.Close()
+
+	if got := headCalls.Load(); got != 0 {
+		t.Fatalf("HeadObject calls = %d, want 0", got)
+	}
+	if got := getCalls.Load(); got != 2 {
+		t.Fatalf("GetObject range calls = %d, want 2", got)
+	}
+
+	// 4. Validation checks: invalid path, negative size, cold-origin denied.
+	if _, err := b.OpenReaderAtWithSize(ctx, "../escape.mkv", 10); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("invalid path err = %v, want ErrInvalidPath", err)
+	}
+	if _, err := b.OpenReaderAtWithSize(ctx, "movies/clip.mkv", -1); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("negative size err = %v, want ErrInvalidPath", err)
+	}
+	if _, err := b.OpenReaderAtWithSize(WithColdOriginDenied(ctx), "movies/clip.mkv", 10); !errors.Is(err, ErrColdOriginDenied) {
+		t.Fatalf("cold origin err = %v, want ErrColdOriginDenied", err)
+	}
+}
+
+func TestS3BackendWalkStreamFilteredAppliesDirAndNameFilters(t *testing.T) {
+	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	srv, _ := newMockS3Server(t, "filter-bkt", map[string]mockS3Object{
+		"root.mkv":                            {data: []byte("r"), modTime: now, etag: "e0"},
+		"root.txt":                            {data: []byte("t"), modTime: now, etag: "e1"},
+		"@eaDir/thumb.mkv":                    {data: []byte("x"), modTime: now, etag: "e2"},
+		"movies/Dune/Dune.mkv":                {data: []byte("d"), modTime: now, etag: "e3"},
+		"movies/Dune/Dune.en.srt":             {data: []byte("s"), modTime: now, etag: "e4"},
+		"movies/Dune/notes.txt":               {data: []byte("n"), modTime: now, etag: "e5"},
+		"movies/@eaDir/Dune.mkv/preview.mkv":  {data: []byte("p"), modTime: now, etag: "e6"},
+		"movies/Dune/#recycle/old.mkv":        {data: []byte("o"), modTime: now, etag: "e7"},
+		"movies/Dune/BDMV/STREAM/00001.mkv":   {data: []byte("b"), modTime: now, etag: "e8"},
+	}, 100)
+
+	b, err := NewS3Backend(S3Config{
+		Bucket:          "filter-bkt",
+		Endpoint:        srv.URL,
+		Region:          "us-east-1",
+		AccessKeyID:     "AK",
+		SecretAccessKey: "SK",
+		UsePathStyle:    true,
+		MaxRetries:      -1,
+		HTTPClient:      srv.Client(),
+		NetguardOpts:    &netguard.Options{AllowLoopback: true, AllowPrivate: true},
+	})
+	if err != nil {
+		t.Fatalf("NewS3Backend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	opts := WalkOptions{
+		DirFilter: func(name string) bool {
+			return name != "@eaDir" && name != "#recycle" && name != "BDMV"
+		},
+		NameFilter: func(name string) bool {
+			return strings.HasSuffix(name, ".mkv") || strings.HasSuffix(name, ".srt")
+		},
+	}
+
+	var got []string
+	if err := b.WalkStreamFiltered(context.Background(), "", opts, func(e FileEntry) error {
+		got = append(got, e.RelPath)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkStreamFiltered: %v", err)
+	}
+	want := []string{
+		"movies/Dune/Dune.en.srt",
+		"movies/Dune/Dune.mkv",
+		"root.mkv",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("WalkStreamFiltered got %v, want %v", got, want)
+	}
 }

@@ -184,6 +184,7 @@ func RegisterAll(deps Deps) {
 			MetadataPaths: payload.SidecarMetadata,
 			PosterPaths:   payload.SidecarPosters,
 			BackdropPaths: payload.SidecarBackdrops,
+			FileStamps:    convertSidecarStamps(payload.SidecarStamps),
 		}
 		// Fast path: when scanner confirmed zero adjacent sidecars exist, skip
 		// storage entirely and delegate directly to pure online scraping.
@@ -663,6 +664,17 @@ func loadExistingContainerChapters(ctx context.Context, cat *catalog.Service, it
 	return chapters
 }
 
+func convertSidecarStamps(in map[string]ingest.SidecarFileStamp) map[string]metadata.SidecarFileStamp {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]metadata.SidecarFileStamp, len(in))
+	for k, v := range in {
+		out[k] = metadata.SidecarFileStamp{Size: v.Size, MtimeNS: v.MtimeNS}
+	}
+	return out
+}
+
 func runOnlineScrapeWithDeps(ctx context.Context, deps Deps, payload ingest.MetadataImportPayload, libraryKindHint string) error {
 	if strings.TrimSpace(deps.TMDBAPIKey) == "" || deps.Metadata == nil {
 		return nil
@@ -673,24 +685,6 @@ func runOnlineScrapeWithDeps(ctx context.Context, deps Deps, payload ingest.Meta
 	}
 	parsed := ingest.ParsePath(hintKind, payload.RelPath)
 	req := BuildTMDBScrapeRequest(payload, parsed, deps.TMDBLanguage)
-	if existing, getErr := deps.Metadata.Get(ctx, payload.ItemID); getErr == nil {
-		if req.Title == "" {
-			req.Title = existing.Canonical.Title
-		}
-		if req.ReleaseYear == 0 {
-			req.ReleaseYear = existing.Canonical.ReleaseYear
-		}
-		if len(existing.Canonical.ExternalIDs) > 0 {
-			if req.ExternalIDs == nil {
-				req.ExternalIDs = make(map[string]string, len(existing.Canonical.ExternalIDs))
-			}
-			for k, v := range existing.Canonical.ExternalIDs {
-				if _, exists := req.ExternalIDs[k]; !exists && v != "" {
-					req.ExternalIDs[k] = v
-				}
-			}
-		}
-	}
 	if _, scrapeErr := deps.Metadata.RunScraper(ctx, payload.ItemID, "tmdb", req); scrapeErr != nil {
 		if errors.Is(scrapeErr, metadata.ErrNotFound) {
 			return nil
@@ -721,7 +715,23 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 		backend    storage.Backend
 		targetKind string
 	)
-	if payload.AssetID > 0 && deps.AssetResolver != nil {
+	canSkipResolve := payload.AssetID > 0 &&
+		payload.LibraryID > 0 &&
+		payload.RelPath != "" &&
+		payload.MediaRevision > 0 &&
+		payload.ProbeSource != "" &&
+		deps.TargetResolver != nil
+	if canSkipResolve {
+		asset = media.AssetMeta{
+			AssetID:       payload.AssetID,
+			LibraryID:     payload.LibraryID,
+			ItemID:        payload.ItemID,
+			RelPath:       payload.RelPath,
+			FileSize:      payload.FileSize,
+			MediaRevision: payload.MediaRevision,
+			ProbeSource:   payload.ProbeSource,
+		}
+	} else if payload.AssetID > 0 && deps.AssetResolver != nil {
 		resolved, be, err := deps.AssetResolver.ResolveAsset(ctx, payload.AssetID)
 		if err != nil {
 			if errors.Is(err, media.ErrAssetNotFound) {
@@ -772,25 +782,37 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 	if mediaRev <= 0 {
 		mediaRev = asset.MediaRevision
 	}
+	fileSize := asset.FileSize
+	if fileSize <= 0 && payload.FileSize > 0 {
+		fileSize = payload.FileSize
+	}
+	sizedCtx := ctx
+	if fileSize > 0 {
+		sizedCtx = storage.WithKnownSize(ctx, fileSize)
+	}
 
 	// 1. Authoritative Rust container header probe (if pending).
 	previouslyProbed := asset.ProbeSource != "" && asset.ProbeSource != probe.SourcePending
 	var (
-		probedChapters      []probe.ChapterFacts
-		probedStreams       []probe.StreamFacts
-		probedAttachments   int
-		probeExtractedFonts []media.ExtractedFont
-		probeFontsHandled   bool
-		probeFontsPersisted bool
-		alreadyProbed       bool
-		probeFailed         bool
-		probeInvalidated    bool
-		inlineSubItemID     int64
+		probedChapters            []probe.ChapterFacts
+		probedStreams             []probe.StreamFacts
+		probedAttachments         int
+		probeExtractedFonts       []media.ExtractedFont
+		probeFontsHandled         bool
+		probeFontsPersisted       bool
+		alreadyProbed             bool
+		probeFailed               bool
+		probeInvalidated          bool
+		probeDeferredInvalidation bool
+		inlineSubItemID           int64
 	)
 	if payload.NeedsProbe && deps.Analyzer != nil && asset.AssetID > 0 &&
 		(asset.ProbeSource == probe.SourcePending || (asset.ProbeSource == "" && asset.Video == nil && len(asset.AudioTracks) == 0)) {
-		probeRes, probeErr := deps.Analyzer.EnsureAssetProbedEx(
-			ctx,
+		// When Step 2 will also write sidecar subtitles for this asset, defer the
+		// probe's cache/projector invalidation so Step 5 emits one consolidated event.
+		deferProbeInvalidate := assetID > 0 && deps.Subtitles != nil && payload.SidecarSubtitles != nil
+		probeRes, probeErr := deps.Analyzer.EnsureAssetProbedDeferredInvalidate(
+			sizedCtx,
 			asset.AssetID,
 			asset.LibraryID,
 			asset.RelPath,
@@ -798,6 +820,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			backend,
 			media.DefaultRustProbeLimit,
 			false,
+			deferProbeInvalidate,
 		)
 		if probeErr != nil {
 			if !probeRes.Updated && !probeRes.ObservedNonPending {
@@ -806,13 +829,14 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			// The analyzer recorded or observed a terminal probe failure. Local sidecars still apply.
 			asset.ProbeSource = probe.SourceFailed
 			probeFailed = true
-			probeInvalidated = len(probeRes.ItemIDs) > 0
+			probeInvalidated = !probeRes.DeferredInvalidate && len(probeRes.ItemIDs) > 0
 			if deps.Logger != nil {
 				deps.Logger.Warn("background rust media probe failed",
 					"asset_id", asset.AssetID, "rel_path", asset.RelPath, "err", probeErr)
 			}
 		} else if probeRes.Updated {
 			alreadyProbed = true
+			probeDeferredInvalidation = probeRes.DeferredInvalidate
 			probedChapters = probeRes.Facts.Chapters
 			probedStreams = probeRes.Facts.Streams
 			probedAttachments = probeRes.Facts.AttachmentCount
@@ -831,6 +855,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			}
 		} else if probeRes.ObservedNonPending {
 			alreadyProbed = true
+			probeDeferredInvalidation = probeRes.DeferredInvalidate
 			probeFontsHandled = probeRes.FontsHandled
 		}
 	}
@@ -848,6 +873,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 				RelPath:          relPath,
 				MediaRevision:    mediaRev,
 				SidecarSubtitles: payload.SidecarSubtitles,
+				SidecarStamps:    payload.SidecarStamps,
 				SubtitleDigest:   payload.SubtitleDigest,
 			}
 			sidecarUpdated, err := deps.Subtitles.IngestSidecarSubtitles(ctx, backend, subPayload, deps.ExternalSubtitleStore, maxSubtitleBytes)
@@ -874,7 +900,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 			hasEmbeddedASSTrack(asset, probedStreams) &&
 			!hasFontAttachmentMeta(asset) &&
 			(!alreadyProbed || probedAttachments > 0) {
-			fontsUpdated, fontErr := deps.Subtitles.ExtractEmbeddedAttachments(ctx, backend, assetID, relPath, deps.ExternalSubtitleStore)
+			fontsUpdated, fontErr := deps.Subtitles.ExtractEmbeddedAttachments(sizedCtx, backend, assetID, relPath, deps.ExternalSubtitleStore)
 			if fontErr != nil {
 				return classifyStorageErr(fontErr)
 			}
@@ -886,15 +912,18 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 
 	// 3. Container chapter promotion (header-only; visual keyframe marker
 	// detection runs only via explicit KindMediaAnalysis).
+	// Assets that were already probed (either earlier or in Step 1) already had
+	// their container chapters promoted and persisted by UpdateAssetProbeFacts /
+	// bulkUpsertMediaAssets, so skip redundant catalog reads and marker rewrites.
 	var markersChanged bool
-	if deps.Analyzer != nil && asset.AssetID > 0 && asset.ProbeSource != probe.SourceFailed && !alreadyProbed {
+	if deps.Analyzer != nil && asset.AssetID > 0 && asset.ProbeSource != probe.SourceFailed && !alreadyProbed && !previouslyProbed {
 		chapters := probedChapters
 		if len(chapters) == 0 {
 			chapters = loadExistingContainerChapters(ctx, deps.Catalog, firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID), asset.AssetID)
 		}
 		if len(chapters) > 0 || !previouslyProbed {
 			markersUpdated, mErr := deps.Analyzer.PersistContainerChapters(
-				ctx,
+				sizedCtx,
 				asset.AssetID,
 				backend,
 				asset.RelPath,
@@ -926,6 +955,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 				MetadataPaths: item.SidecarMetadata,
 				PosterPaths:   item.SidecarPosters,
 				BackdropPaths: item.SidecarBackdrops,
+				FileStamps:    convertSidecarStamps(item.SidecarStamps),
 			}
 			if _, err := deps.Metadata.ImportSidecarWithHints(ctx, item.ItemID, backend, item.RelPath, hints); err != nil {
 				if !errors.Is(err, metadata.ErrNotFound) {
@@ -942,7 +972,7 @@ func runAssetLocalIngest(ctx context.Context, deps Deps, payload ingest.AssetLoc
 
 	// 5. Single consolidated CatalogDelta invalidation for probe/subtitles/markers.
 	needFailInvalidation := probeFailed && !probeInvalidated
-	if (subChanged || markersChanged || needFailInvalidation) && libraryID > 0 && assetID > 0 {
+	if (subChanged || markersChanged || needFailInvalidation || probeDeferredInvalidation) && libraryID > 0 && assetID > 0 {
 		itemID := firstPositiveInt64(payload.ItemID, inlineSubItemID, asset.ItemID)
 		if itemID <= 0 {
 			itemID = resolveAssetItemID(ctx, assetID, deps.ExternalSubtitleStore, deps.AssetItemIDResolver)

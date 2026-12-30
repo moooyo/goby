@@ -680,12 +680,14 @@ func TestLoopbackRangeProxy_SpanReaderZeroCopyAndPageAlignment(t *testing.T) {
 type recordingRangeBackend struct {
 	storage.Backend
 	data       []byte
+	statCalls  atomic.Int64
 	maxLenSeen atomic.Int64
 	openCalls  atomic.Int64
 	totalReq   atomic.Int64
 }
 
 func (b *recordingRangeBackend) Stat(_ context.Context, relPath string) (storage.FileEntry, error) {
+	b.statCalls.Add(1)
 	return storage.FileEntry{RelPath: relPath, Size: int64(len(b.data))}, nil
 }
 
@@ -750,6 +752,81 @@ func TestLoopbackRangeProxy_RegisterChunkedBoundsUpstreamRanges(t *testing.T) {
 	}
 	if calls := be.openCalls.Load(); calls != 8 {
 		t.Fatalf("upstream OpenRange calls = %d, want 8 for 1 MiB - 100B @ 128 KiB chunks", calls)
+	}
+}
+
+func TestLoopbackRangeProxy_KnownSizeSkipsStat(t *testing.T) {
+	var bridge LoopbackRangeProxy
+	defer func() { _ = bridge.Close() }()
+
+	payload := []byte("goby-known-size-zero-stat-range-bridge-payload-0123456789")
+	be := &recordingRangeBackend{data: payload}
+
+	// 1. RegisterChunkedWithSize issues 0 Stat calls and serves exact ranges.
+	rawURL1, rel1, err := bridge.RegisterChunkedWithSize(context.Background(), be, "movies/ep01.mkv", int64(len(payload)), 64<<10)
+	if err != nil {
+		t.Fatalf("RegisterChunkedWithSize: %v", err)
+	}
+	defer rel1()
+
+	req1, _ := http.NewRequest(http.MethodGet, rawURL1, nil)
+	req1.Header.Set("Range", "bytes=5-14")
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("GET range 1: %v", err)
+	}
+	got1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusPartialContent || string(got1) != "known-size" {
+		t.Fatalf("range 1 = (%d, %q), want (206, known-size)", resp1.StatusCode, string(got1))
+	}
+
+	// 2. RegisterChunked with storage.WithKnownSize context issues 0 Stat calls.
+	sizedCtx := storage.WithKnownSize(context.Background(), int64(len(payload)))
+	rawURL2, rel2, err := bridge.RegisterChunked(sizedCtx, be, "movies/ep01.mkv", 64<<10)
+	if err != nil {
+		t.Fatalf("RegisterChunked(WithKnownSize): %v", err)
+	}
+	defer rel2()
+
+	req2, _ := http.NewRequest(http.MethodGet, rawURL2, nil)
+	req2.Header.Set("Range", "bytes=16-24")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET range 2: %v", err)
+	}
+	got2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusPartialContent || string(got2) != "zero-stat" {
+		t.Fatalf("range 2 = (%d, %q), want (206, zero-stat)", resp2.StatusCode, string(got2))
+	}
+
+	// 3. Register with storage.WithKnownSize context also issues 0 Stat calls.
+	rawURL3, rel3, err := bridge.Register(sizedCtx, be, "movies/ep01.mkv")
+	if err != nil {
+		t.Fatalf("Register(WithKnownSize): %v", err)
+	}
+	defer rel3()
+	resp3, err := http.Get(rawURL3)
+	if err != nil {
+		t.Fatalf("GET full 3: %v", err)
+	}
+	got3, _ := io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || !bytes.Equal(got3, payload) {
+		t.Fatalf("GET full 3 = (%d, %q), want (200, %q)", resp3.StatusCode, string(got3), string(payload))
+	}
+
+	if got := be.statCalls.Load(); got != 0 {
+		t.Fatalf("backend.Stat calls = %d, want 0", got)
+	}
+
+	// 4. Path validation and cold-origin guard still enforced when skipping Stat.
+	if _, _, err := bridge.RegisterChunkedWithSize(context.Background(), be, "../escape.mkv", 10, 64<<10); !errors.Is(err, storage.ErrInvalidPath) {
+		t.Fatalf("invalid path err = %v, want ErrInvalidPath", err)
+	}
+	if _, _, err := bridge.RegisterChunkedWithSize(storage.WithColdOriginDenied(context.Background()), be, "movies/ep01.mkv", 10, 64<<10); !errors.Is(err, storage.ErrColdOriginDenied) {
+		t.Fatalf("cold origin err = %v, want ErrColdOriginDenied", err)
 	}
 }
 

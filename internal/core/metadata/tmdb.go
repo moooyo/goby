@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
@@ -17,20 +18,73 @@ import (
 )
 
 const (
-	defaultTMDBBaseURL        = "https://api.themoviedb.org/3"
-	defaultTMDBImageBaseURL   = "https://image.tmdb.org/t/p/original"
-	defaultTMDBLanguage       = "zh-CN"
-	tmdbFallbackLanguage      = "en-US"
-	defaultTMDBTimeout        = 15 * time.Second
-	defaultTMDBRateLimit      = 4.0 // requests per second
-	defaultTMDBMaxRetries     = 3
-	defaultTMDBRetryBaseDelay = 500 * time.Millisecond
-	maxTMDBRetryAfter         = 30 * time.Second
+	defaultTMDBBaseURL              = "https://api.themoviedb.org/3"
+	defaultTMDBPosterImageBaseURL   = "https://image.tmdb.org/t/p/w780"
+	defaultTMDBBackdropImageBaseURL = "https://image.tmdb.org/t/p/w1280"
+	defaultTMDBSearchImageBaseURL   = "https://image.tmdb.org/t/p/w342"
+	defaultTMDBLanguage             = "zh-CN"
+	tmdbFallbackLanguage            = "en-US"
+	defaultTMDBTimeout              = 15 * time.Second
+	defaultTMDBRateLimit            = 4.0 // requests per second
+	defaultTMDBMaxRetries           = 3
+	defaultTMDBRetryBaseDelay       = 500 * time.Millisecond
+	maxTMDBRetryAfter               = 30 * time.Second
+
+	defaultTMDBCacheTTL       = 15 * time.Minute
+	maxTMDBSeasonCacheEntries = 512
+	maxTMDBSearchCacheEntries = 1024
+	maxTMDBIMDbCacheEntries   = 1024
 
 	maxTMDBJSONBytes    = 2 << 20  // 2 MiB JSON API payload cap
 	maxTMDBArtworkBytes = 16 << 20 // 16 MiB artwork download cap (<= maxArtworkBytes)
 	maxTMDBCastCount    = 12
 )
+
+type tmdbSeasonCacheKey struct {
+	seriesID  string
+	seasonNum int
+	lang      string
+}
+
+type tmdbCachedSeason struct {
+	detail     tmdbSeasonDetail
+	episodes   map[int]tmdbEpisodeDetail
+	hasDetail  bool
+	withExtras bool
+}
+
+type tmdbSeasonFlightKey struct {
+	season     tmdbSeasonCacheKey
+	withExtras bool
+}
+
+type tmdbSeasonFlight struct {
+	done   chan struct{}
+	result tmdbCachedSeason
+	err    error
+}
+
+type tmdbSearchCacheKey struct {
+	kind  string
+	query string
+	year  int
+	lang  string
+}
+
+type tmdbCachedID struct {
+	id       string
+	notFound bool
+}
+
+type tmdbIMDbCacheKey struct {
+	imdbID string
+	lang   string
+}
+
+type tmdbCachedFind struct {
+	resp     tmdbFindResponse
+	notFound bool
+}
 
 // TMDBConfig configures the built-in TMDB online metadata scraper.
 type TMDBConfig struct {
@@ -43,7 +97,8 @@ type TMDBConfig struct {
 	BaseURL string
 
 	// ImageBaseURL overrides the TMDB image CDN base URL.
-	// Defaults to "https://image.tmdb.org/t/p/original".
+	// When empty, sized TMDB CDN bases are selected per artwork slot
+	// (w780 poster/thumb, w1280 backdrop, w342 search preview).
 	ImageBaseURL string
 
 	// Language sets the default preferred BCP-47 language tag (default "zh-CN").
@@ -92,6 +147,7 @@ type TMDBScraper struct {
 	useBearer               bool
 	baseURL                 string
 	imageBaseURL            string
+	customImageBase         bool
 	language                string
 	client                  *http.Client
 	netOpts                 netguard.Options
@@ -101,6 +157,12 @@ type TMDBScraper struct {
 	maxRetries              int
 	retryBaseDelay          time.Duration
 	transientRetryBaseDelay time.Duration
+
+	seasonCache    *boundedCache[tmdbSeasonCacheKey, tmdbCachedSeason]
+	searchCache    *boundedCache[tmdbSearchCacheKey, tmdbCachedID]
+	imdbCache      *boundedCache[tmdbIMDbCacheKey, tmdbCachedFind]
+	seasonFlightMu sync.Mutex
+	seasonFlights  map[tmdbSeasonFlightKey]*tmdbSeasonFlight
 }
 
 var (
@@ -121,8 +183,9 @@ func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
 	}
 
 	imageBaseURL := strings.TrimRight(strings.TrimSpace(cfg.ImageBaseURL), "/")
-	if imageBaseURL == "" {
-		imageBaseURL = defaultTMDBImageBaseURL
+	customImageBase := imageBaseURL != ""
+	if !customImageBase {
+		imageBaseURL = defaultTMDBPosterImageBaseURL
 	}
 
 	allowLoopback := cfg.AllowLoopback || netguard.IsLoopbackURL(baseURL) || netguard.IsLoopbackURL(imageBaseURL)
@@ -182,6 +245,7 @@ func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
 		useBearer:               useBearer,
 		baseURL:                 baseURL,
 		imageBaseURL:            imageBaseURL,
+		customImageBase:         customImageBase,
 		language:                language,
 		client:                  client,
 		netOpts:                 netOpts,
@@ -191,7 +255,25 @@ func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
 		maxRetries:              maxRetries,
 		retryBaseDelay:          retryBaseDelay,
 		transientRetryBaseDelay: transientRetryBaseDelay,
+		seasonCache:             newBoundedCache[tmdbSeasonCacheKey, tmdbCachedSeason](maxTMDBSeasonCacheEntries, defaultTMDBCacheTTL, nil),
+		searchCache:             newBoundedCache[tmdbSearchCacheKey, tmdbCachedID](maxTMDBSearchCacheEntries, defaultTMDBCacheTTL, nil),
+		imdbCache:               newBoundedCache[tmdbIMDbCacheKey, tmdbCachedFind](maxTMDBIMDbCacheEntries, defaultTMDBCacheTTL, nil),
+		seasonFlights:           make(map[tmdbSeasonFlightKey]*tmdbSeasonFlight),
 	}, nil
+}
+
+func (s *TMDBScraper) imageBaseForSlot(slot string) string {
+	if s.customImageBase {
+		return s.imageBaseURL
+	}
+	switch slot {
+	case "backdrop":
+		return defaultTMDBBackdropImageBaseURL
+	case "search_poster":
+		return defaultTMDBSearchImageBaseURL
+	default:
+		return defaultTMDBPosterImageBaseURL
+	}
 }
 
 // Name returns the built-in provider identifier "tmdb".
@@ -304,7 +386,7 @@ func (s *TMDBScraper) Search(ctx context.Context, req ProviderSearchRequest) ([]
 			!strings.Contains(p, "://") &&
 			!strings.HasPrefix(p, "//") &&
 			!strings.Contains(p, "..") {
-			posterURL = s.imageBaseURL + "/" + strings.TrimPrefix(p, "/")
+			posterURL = s.imageBaseForSlot("search_poster") + "/" + strings.TrimPrefix(p, "/")
 		}
 
 		candidates = append(candidates, ProviderCandidate{
@@ -502,7 +584,7 @@ func (s *TMDBScraper) fetchMovie(
 
 	var artwork map[string][]byte
 	if wantArtwork {
-		artwork = s.collectArtwork(ctx, map[string]string{
+		artwork = s.collectArtwork(ctx, req, map[string]string{
 			"poster":   detail.PosterPath,
 			"backdrop": detail.BackdropPath,
 		})
@@ -595,12 +677,116 @@ func (s *TMDBScraper) fetchSeries(
 
 	var artwork map[string][]byte
 	if wantArtwork {
-		artwork = s.collectArtwork(ctx, map[string]string{
+		artwork = s.collectArtwork(ctx, req, map[string]string{
 			"poster":   detail.PosterPath,
 			"backdrop": detail.BackdropPath,
 		})
 	}
 	return doc, artwork, nil
+}
+
+func (s *TMDBScraper) loadSeasonDetail(
+	ctx context.Context,
+	seriesID string,
+	seasonNum int,
+	lang string,
+	withExtras bool,
+) (tmdbCachedSeason, error) {
+	cacheKey := tmdbSeasonCacheKey{
+		seriesID:  seriesID,
+		seasonNum: seasonNum,
+		lang:      strings.ToLower(strings.TrimSpace(lang)),
+	}
+	if cached, ok := s.seasonCache.Get(cacheKey); ok {
+		if !cached.hasDetail || !withExtras || cached.withExtras {
+			return cached, nil
+		}
+	}
+
+	flightKey := tmdbSeasonFlightKey{season: cacheKey, withExtras: withExtras}
+	for {
+		if err := ctx.Err(); err != nil {
+			return tmdbCachedSeason{}, err
+		}
+		s.seasonFlightMu.Lock()
+		if s.seasonFlights == nil {
+			s.seasonFlights = make(map[tmdbSeasonFlightKey]*tmdbSeasonFlight)
+		}
+		if existing, active := s.seasonFlights[flightKey]; active {
+			s.seasonFlightMu.Unlock()
+			select {
+			case <-existing.done:
+				if errors.Is(existing.err, context.Canceled) && ctx.Err() == nil {
+					continue
+				}
+				return existing.result, existing.err
+			case <-ctx.Done():
+				return tmdbCachedSeason{}, ctx.Err()
+			}
+		}
+		flight := &tmdbSeasonFlight{done: make(chan struct{})}
+		s.seasonFlights[flightKey] = flight
+		s.seasonFlightMu.Unlock()
+
+		res, err := s.fetchSeasonDetailUncached(ctx, seriesID, seasonNum, lang, withExtras, cacheKey)
+		flight.result = res
+		flight.err = err
+		close(flight.done)
+
+		s.seasonFlightMu.Lock()
+		if s.seasonFlights[flightKey] == flight {
+			delete(s.seasonFlights, flightKey)
+		}
+		s.seasonFlightMu.Unlock()
+		return res, err
+	}
+}
+
+func (s *TMDBScraper) fetchSeasonDetailUncached(
+	ctx context.Context,
+	seriesID string,
+	seasonNum int,
+	lang string,
+	withExtras bool,
+	cacheKey tmdbSeasonCacheKey,
+) (tmdbCachedSeason, error) {
+	endpoint := fmt.Sprintf("/tv/%s/season/%d", url.PathEscape(seriesID), seasonNum)
+	params := url.Values{}
+	params.Set("language", lang)
+	if withExtras {
+		params.Set("append_to_response", "credits,external_ids")
+	}
+
+	var detail tmdbSeasonDetail
+	if err := s.doJSON(ctx, endpoint, params, &detail); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			miss := tmdbCachedSeason{hasDetail: false}
+			s.seasonCache.Put(cacheKey, miss)
+			return miss, nil
+		}
+		return tmdbCachedSeason{}, err
+	}
+
+	var epMap map[int]tmdbEpisodeDetail
+	if len(detail.Episodes) > 0 {
+		epMap = make(map[int]tmdbEpisodeDetail, len(detail.Episodes))
+		for _, ep := range detail.Episodes {
+			if ep.EpisodeNumber > 0 {
+				epMap[ep.EpisodeNumber] = ep
+			}
+		}
+	}
+	res := tmdbCachedSeason{
+		detail:     detail,
+		episodes:   epMap,
+		hasDetail:  true,
+		withExtras: withExtras,
+	}
+	// Do not downgrade an already-cached full season response with a fallback-only fetch.
+	if existing, ok := s.seasonCache.Get(cacheKey); !ok || !existing.hasDetail || !existing.withExtras || withExtras {
+		s.seasonCache.Put(cacheKey, res)
+	}
+	return res, nil
 }
 
 func (s *TMDBScraper) fetchSeason(
@@ -610,7 +796,7 @@ func (s *TMDBScraper) fetchSeason(
 	wantArtwork bool,
 ) (metacodec.CanonicalMetadata, map[string][]byte, error) {
 	if req.SeasonNumber < 0 {
-		return metacodec.CanonicalMetadata{}, nil, errors.New("tmdb: season_number must be non-negative")
+		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: tmdb season_number must be non-negative", ErrInvalidScrapeTarget)
 	}
 
 	seriesID, seasonNum, err := s.resolveSeasonTarget(ctx, req, lang)
@@ -618,29 +804,25 @@ func (s *TMDBScraper) fetchSeason(
 		return metacodec.CanonicalMetadata{}, nil, err
 	}
 
-	endpoint := fmt.Sprintf("/tv/%s/season/%d", url.PathEscape(seriesID), seasonNum)
-	params := url.Values{}
-	params.Set("language", lang)
-	params.Set("append_to_response", "credits,external_ids")
-
-	var detail tmdbSeasonDetail
-	if err := s.doJSON(ctx, endpoint, params, &detail); err != nil {
+	cached, err := s.loadSeasonDetail(ctx, seriesID, seasonNum, lang, true)
+	if err != nil {
 		return metacodec.CanonicalMetadata{}, nil, err
 	}
+	if !cached.hasDetail {
+		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: tmdb /tv/%s/season/%d returned HTTP 404", ErrNotFound, url.PathEscape(seriesID), seasonNum)
+	}
+	detail := cached.detail
 
 	title := strings.TrimSpace(detail.Name)
 	overview := strings.TrimSpace(detail.Overview)
 
 	if overview == "" && !isEnglishLanguage(lang) {
-		fbParams := url.Values{}
-		fbParams.Set("language", tmdbFallbackLanguage)
-		var fallback tmdbSeasonDetail
-		if fbErr := s.doJSON(ctx, endpoint, fbParams, &fallback); fbErr == nil {
+		if fb, fbErr := s.loadSeasonDetail(ctx, seriesID, seasonNum, tmdbFallbackLanguage, false); fbErr == nil && fb.hasDetail {
 			if overview == "" {
-				overview = strings.TrimSpace(fallback.Overview)
+				overview = strings.TrimSpace(fb.detail.Overview)
 			}
 			if title == "" {
-				title = strings.TrimSpace(fallback.Name)
+				title = strings.TrimSpace(fb.detail.Name)
 			}
 		}
 	}
@@ -685,7 +867,7 @@ func (s *TMDBScraper) fetchSeason(
 
 	var artwork map[string][]byte
 	if wantArtwork {
-		artwork = s.collectArtwork(ctx, map[string]string{
+		artwork = s.collectArtwork(ctx, req, map[string]string{
 			"poster": detail.PosterPath,
 		})
 	}
@@ -699,7 +881,10 @@ func (s *TMDBScraper) fetchEpisode(
 	wantArtwork bool,
 ) (metacodec.CanonicalMetadata, map[string][]byte, error) {
 	if req.SeasonNumber < 0 {
-		return metacodec.CanonicalMetadata{}, nil, errors.New("tmdb: season_number must be non-negative")
+		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: tmdb season_number must be non-negative", ErrInvalidScrapeTarget)
+	}
+	if req.EpisodeNumber <= 0 && lookupExternalID(req.ExternalIDs, "imdb") == "" {
+		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: tmdb episode_number must be positive", ErrInvalidScrapeTarget)
 	}
 
 	seriesID, seasonNum, episodeNum, err := s.resolveEpisodeTarget(ctx, req, lang)
@@ -707,32 +892,60 @@ func (s *TMDBScraper) fetchEpisode(
 		return metacodec.CanonicalMetadata{}, nil, err
 	}
 	if episodeNum <= 0 {
-		return metacodec.CanonicalMetadata{}, nil, errors.New("tmdb: episode_number must be positive")
+		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: tmdb episode_number must be positive", ErrInvalidScrapeTarget)
+	}
+
+	var (
+		detail     tmdbEpisodeDetail
+		fromSeason bool
+	)
+	cachedSeason, err := s.loadSeasonDetail(ctx, seriesID, seasonNum, lang, true)
+	if err != nil {
+		return metacodec.CanonicalMetadata{}, nil, err
+	}
+	if cachedSeason.hasDetail {
+		if ep, ok := cachedSeason.episodes[episodeNum]; ok {
+			detail = ep
+			fromSeason = true
+		}
 	}
 
 	endpoint := fmt.Sprintf("/tv/%s/season/%d/episode/%d", url.PathEscape(seriesID), seasonNum, episodeNum)
-	params := url.Values{}
-	params.Set("language", lang)
-	params.Set("append_to_response", "credits,external_ids")
-
-	var detail tmdbEpisodeDetail
-	if err := s.doJSON(ctx, endpoint, params, &detail); err != nil {
-		return metacodec.CanonicalMetadata{}, nil, err
+	if !fromSeason {
+		params := url.Values{}
+		params.Set("language", lang)
+		params.Set("append_to_response", "credits,external_ids")
+		if err := s.doJSON(ctx, endpoint, params, &detail); err != nil {
+			return metacodec.CanonicalMetadata{}, nil, err
+		}
 	}
 
 	title := strings.TrimSpace(detail.Name)
 	overview := strings.TrimSpace(detail.Overview)
 
 	if overview == "" && !isEnglishLanguage(lang) {
-		fbParams := url.Values{}
-		fbParams.Set("language", tmdbFallbackLanguage)
-		var fallback tmdbEpisodeDetail
-		if fbErr := s.doJSON(ctx, endpoint, fbParams, &fallback); fbErr == nil {
-			if overview == "" {
-				overview = strings.TrimSpace(fallback.Overview)
+		if fromSeason {
+			if fbSeason, fbErr := s.loadSeasonDetail(ctx, seriesID, seasonNum, tmdbFallbackLanguage, false); fbErr == nil && fbSeason.hasDetail {
+				if fbEp, ok := fbSeason.episodes[episodeNum]; ok {
+					if overview == "" {
+						overview = strings.TrimSpace(fbEp.Overview)
+					}
+					if title == "" {
+						title = strings.TrimSpace(fbEp.Name)
+					}
+				}
 			}
-			if title == "" {
-				title = strings.TrimSpace(fallback.Name)
+		} else {
+			fbParams := url.Values{}
+			fbParams.Set("language", tmdbFallbackLanguage)
+			var fallback tmdbEpisodeDetail
+			if fbErr := s.doJSON(ctx, endpoint, fbParams, &fallback); fbErr == nil {
+				if overview == "" {
+					overview = strings.TrimSpace(fallback.Overview)
+				}
+				if title == "" {
+					title = strings.TrimSpace(fallback.Name)
+				}
 			}
 		}
 	}
@@ -787,7 +1000,7 @@ func (s *TMDBScraper) fetchEpisode(
 
 	var artwork map[string][]byte
 	if wantArtwork {
-		artwork = s.collectArtwork(ctx, map[string]string{
+		artwork = s.collectArtwork(ctx, req, map[string]string{
 			"thumb": detail.StillPath,
 		})
 	}
@@ -812,27 +1025,50 @@ func (s *TMDBScraper) resolveMovieID(ctx context.Context, req ProviderMetadataRe
 		}
 	}
 
-	title := strings.TrimSpace(req.Title)
+	return s.searchMovieID(ctx, req.Title, req.Year, lang)
+}
+
+func (s *TMDBScraper) searchMovieID(ctx context.Context, rawTitle string, year int, lang string) (string, error) {
+	title := strings.TrimSpace(rawTitle)
 	if title == "" {
 		return "", fmt.Errorf("%w: tmdb movie scrape requires tmdb id, imdb id, or title", ErrNotFound)
+	}
+
+	cacheKey := tmdbSearchCacheKey{
+		kind:  metacodec.KindMovie,
+		query: strings.ToLower(title),
+		year:  year,
+		lang:  strings.ToLower(strings.TrimSpace(lang)),
+	}
+	if cached, ok := s.searchCache.Get(cacheKey); ok {
+		if cached.notFound {
+			return "", fmt.Errorf("%w: tmdb movie search %q returned no results", ErrNotFound, title)
+		}
+		return cached.id, nil
 	}
 
 	params := url.Values{}
 	params.Set("query", title)
 	params.Set("language", lang)
-	if req.Year > 0 {
-		params.Set("year", strconv.Itoa(req.Year))
+	if year > 0 {
+		params.Set("year", strconv.Itoa(year))
 	}
 
 	var resp tmdbSearchResponse
 	if err := s.doJSON(ctx, "/search/movie", params, &resp); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			s.searchCache.Put(cacheKey, tmdbCachedID{notFound: true})
+		}
 		return "", err
 	}
-	best, ok := pickBestTMDBSearchResult(resp.Results, title, req.Year)
+	best, ok := pickBestTMDBSearchResult(resp.Results, title, year)
 	if !ok || best.ID <= 0 {
+		s.searchCache.Put(cacheKey, tmdbCachedID{notFound: true})
 		return "", fmt.Errorf("%w: tmdb movie search %q returned no results", ErrNotFound, title)
 	}
-	return strconv.Itoa(best.ID), nil
+	id := strconv.Itoa(best.ID)
+	s.searchCache.Put(cacheKey, tmdbCachedID{id: id})
+	return id, nil
 }
 
 func (s *TMDBScraper) resolveSeriesID(ctx context.Context, req ProviderMetadataRequest, lang string) (string, error) {
@@ -940,6 +1176,19 @@ func (s *TMDBScraper) searchTVSeriesID(ctx context.Context, rawTitle string, yea
 		return "", fmt.Errorf("%w: tmdb series scrape requires tmdb id, imdb id, or title", ErrNotFound)
 	}
 
+	cacheKey := tmdbSearchCacheKey{
+		kind:  metacodec.KindSeries,
+		query: strings.ToLower(title),
+		year:  year,
+		lang:  strings.ToLower(strings.TrimSpace(lang)),
+	}
+	if cached, ok := s.searchCache.Get(cacheKey); ok {
+		if cached.notFound {
+			return "", fmt.Errorf("%w: tmdb tv search %q returned no results", ErrNotFound, title)
+		}
+		return cached.id, nil
+	}
+
 	params := url.Values{}
 	params.Set("query", title)
 	params.Set("language", lang)
@@ -949,16 +1198,33 @@ func (s *TMDBScraper) searchTVSeriesID(ctx context.Context, rawTitle string, yea
 
 	var resp tmdbSearchResponse
 	if err := s.doJSON(ctx, "/search/tv", params, &resp); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			s.searchCache.Put(cacheKey, tmdbCachedID{notFound: true})
+		}
 		return "", err
 	}
 	best, ok := pickBestTMDBSearchResult(resp.Results, title, year)
 	if !ok || best.ID <= 0 {
+		s.searchCache.Put(cacheKey, tmdbCachedID{notFound: true})
 		return "", fmt.Errorf("%w: tmdb tv search %q returned no results", ErrNotFound, title)
 	}
-	return strconv.Itoa(best.ID), nil
+	id := strconv.Itoa(best.ID)
+	s.searchCache.Put(cacheKey, tmdbCachedID{id: id})
+	return id, nil
 }
 
 func (s *TMDBScraper) findByIMDb(ctx context.Context, imdbID, lang string) (tmdbFindResponse, error) {
+	cacheKey := tmdbIMDbCacheKey{
+		imdbID: strings.ToLower(strings.TrimSpace(imdbID)),
+		lang:   strings.ToLower(strings.TrimSpace(lang)),
+	}
+	if cached, ok := s.imdbCache.Get(cacheKey); ok {
+		if cached.notFound {
+			return tmdbFindResponse{}, fmt.Errorf("%w: tmdb /find/%s returned HTTP 404", ErrNotFound, url.PathEscape(imdbID))
+		}
+		return cached.resp, nil
+	}
+
 	endpoint := "/find/" + url.PathEscape(imdbID)
 	params := url.Values{}
 	params.Set("external_source", "imdb_id")
@@ -967,7 +1233,11 @@ func (s *TMDBScraper) findByIMDb(ctx context.Context, imdbID, lang string) (tmdb
 	}
 	var resp tmdbFindResponse
 	if err := s.doJSON(ctx, endpoint, params, &resp); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			s.imdbCache.Put(cacheKey, tmdbCachedFind{notFound: true})
+		}
 		return tmdbFindResponse{}, err
 	}
+	s.imdbCache.Put(cacheKey, tmdbCachedFind{resp: resp})
 	return resp, nil
 }

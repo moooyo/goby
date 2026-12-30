@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -48,9 +49,25 @@ type PGRepository struct {
 	pool *pgxpool.Pool
 }
 
+// ImportPrecheckReader is an optional Repository extension that reads only
+// locked_fields and artwork bindings for sidecar import prechecks in a single
+// catalog_items lookup instead of hydrating full metadata relations.
+type ImportPrecheckReader interface {
+	GetImportPrecheck(ctx context.Context, itemID int64) (lockedFields []string, artwork map[string]string, err error)
+}
+
+// ParentSeriesTMDBBackfiller is an optional Repository extension that records
+// a resolved TMDB series ID onto an episode or season's parent series item so
+// subsequent child scrapes skip redundant /search/tv calls.
+type ParentSeriesTMDBBackfiller interface {
+	BackfillParentSeriesTMDBID(ctx context.Context, childItemID int64, tmdbSeriesID string) error
+}
+
 var (
 	_ Repository                     = (*PGRepository)(nil)
 	_ ParentSeriesExternalIDResolver = (*PGRepository)(nil)
+	_ ImportPrecheckReader           = (*PGRepository)(nil)
+	_ ParentSeriesTMDBBackfiller     = (*PGRepository)(nil)
 )
 
 // NewPGRepository creates a PostgreSQL-backed metadata Repository.
@@ -665,6 +682,75 @@ func (r *PGRepository) GetParentSeriesExternalIDs(ctx context.Context, itemID in
 		return nil, fmt.Errorf("metadata: iterate parent series external_ids for item %d: %w", itemID, err)
 	}
 	return out, nil
+}
+
+// GetImportPrecheck loads locked_fields and artwork bindings for itemID in a
+// single catalog_items PK lookup without hydrating external_ids, entities, or orderings.
+func (r *PGRepository) GetImportPrecheck(ctx context.Context, itemID int64) ([]string, map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if itemID <= 0 {
+		return nil, nil, ErrInvalidItemID
+	}
+	if err := r.ensurePool(); err != nil {
+		return nil, nil, err
+	}
+
+	var (
+		lockedFields []string
+		artworkRaw   []byte
+	)
+	err := r.pool.QueryRow(ctx, `SELECT locked_fields, artwork FROM catalog_items WHERE id = $1`, itemID).Scan(&lockedFields, &artworkRaw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
+		}
+		return nil, nil, fmt.Errorf("metadata: precheck item %d: %w", itemID, err)
+	}
+
+	var artwork map[string]string
+	if len(artworkRaw) > 0 {
+		var m map[string]string
+		if err := json.Unmarshal(artworkRaw, &m); err != nil {
+			return nil, nil, fmt.Errorf("metadata: unmarshal precheck artwork %d: %w", itemID, err)
+		}
+		if len(m) > 0 {
+			artwork = m
+		}
+	}
+	return normalizeLockedFields(lockedFields), artwork, nil
+}
+
+// BackfillParentSeriesTMDBID persists tmdbSeriesID as provider='tmdb' on the
+// parent series of childItemID when the parent series does not yet have one.
+func (r *PGRepository) BackfillParentSeriesTMDBID(ctx context.Context, childItemID int64, tmdbSeriesID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tmdbSeriesID = strings.TrimSpace(tmdbSeriesID)
+	if childItemID <= 0 || tmdbSeriesID == "" {
+		return nil
+	}
+	if err := r.ensurePool(); err != nil {
+		return err
+	}
+
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
+		SELECT co.series_id, 'tmdb', $2
+		FROM catalog_orderings co
+		JOIN catalog_items ps ON ps.id = co.series_id AND ps.deleted_at IS NULL
+		WHERE co.item_id = $1
+		  AND co.series_id IS NOT NULL
+		ORDER BY CASE co.scheme WHEN 'aired' THEN 0 ELSE 1 END, co.scheme ASC
+		LIMIT 1
+		ON CONFLICT (item_id, provider) DO NOTHING
+	`, childItemID, tmdbSeriesID)
+	if err != nil {
+		return fmt.Errorf("metadata: backfill parent series tmdb id for item %d: %w", childItemID, err)
+	}
+	return nil
 }
 
 func normalizeExternalIDs(externalIDs map[string]string) map[string]string {

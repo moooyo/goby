@@ -497,11 +497,36 @@ func TestClaimPendingLocalIngestAssetsUsesLiteralPartialIndexPredicate(t *testin
 	if !strings.Contains(claimPendingLocalIngestAssetsSQL, "ma.local_ingest_hints") {
 		t.Fatalf("expected claimPendingLocalIngestAssetsSQL to select ma.local_ingest_hints:\n%s", claimPendingLocalIngestAssetsSQL)
 	}
+	if !strings.Contains(claimPendingLocalIngestAssetsSQL, "ma.file_size") {
+		t.Fatalf("expected claimPendingLocalIngestAssetsSQL to select ma.file_size:\n%s", claimPendingLocalIngestAssetsSQL)
+	}
 	if strings.Contains(claimPendingLocalIngestAssetsSQL, "$3") {
 		t.Fatalf("claimPendingLocalIngestAssetsSQL must not parameterize attempts threshold:\n%s", claimPendingLocalIngestAssetsSQL)
 	}
 	if !strings.Contains(markLocalIngestRevisionSQL, "local_ingest_hints         = NULL") {
 		t.Fatalf("expected markLocalIngestRevisionSQL to clear local_ingest_hints:\n%s", markLocalIngestRevisionSQL)
+	}
+
+	// Verify PendingLocalIngestAsset.ToPayload forwards FileSize, ProbeSource, and SidecarStamps.
+	stamps := map[string]SidecarFileStamp{
+		"Dune (2021).en.srt": {Size: 4096, MtimeNS: 123456789},
+	}
+	p := PendingLocalIngestAsset{
+		AssetID:       7,
+		LibraryID:     2,
+		ItemID:        99,
+		RelPath:       "Dune (2021).mkv",
+		FileSize:      1_234_567,
+		MediaRevision: 3,
+		ProbeSource:   probe.SourceRust,
+		Hints: AssetLocalIngestHints{
+			SidecarSubtitles: []string{"Dune (2021).en.srt"},
+			SidecarStamps:    stamps,
+		},
+	}.ToPayload()
+	if p.FileSize != 1_234_567 || p.ProbeSource != probe.SourceRust || p.NeedsProbe ||
+		p.SidecarStamps["Dune (2021).en.srt"] != (SidecarFileStamp{Size: 4096, MtimeNS: 123456789}) {
+		t.Fatalf("unexpected ToPayload forwarding: %+v", p)
 	}
 }
 

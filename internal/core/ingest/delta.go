@@ -65,6 +65,7 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 		dirPrefixes     []string
 		rootMediaPaths  []string
 		rootSidecarSeen bool
+		alreadyMissing  map[string]struct{}
 	)
 	for _, p := range changedPaths {
 		if err := ctx.Err(); err != nil {
@@ -74,6 +75,10 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 		if statErr != nil {
 			if isStorageNotFound(statErr) {
 				deletedSet[p] = struct{}{}
+				if alreadyMissing == nil {
+					alreadyMissing = make(map[string]struct{}, 4)
+				}
+				alreadyMissing[p] = struct{}{}
 				continue
 			}
 			return stats, fmt.Errorf("ingest: stat changed path %q: %w", p, statErr)
@@ -170,13 +175,15 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 			if _, reloc := relocatedOld[d]; reloc {
 				continue
 			}
-			_, statErr := target.Backend.Stat(ctx, d)
-			if statErr == nil {
-				// Path still exists on storage; ignore stale delete notification.
-				continue
-			}
-			if !isStorageNotFound(statErr) {
-				return stats, fmt.Errorf("ingest: confirm deletion of %q: %w", d, statErr)
+			if _, confirmed := alreadyMissing[d]; !confirmed {
+				_, statErr := target.Backend.Stat(ctx, d)
+				if statErr == nil {
+					// Path still exists on storage; ignore stale delete notification.
+					continue
+				}
+				if !isStorageNotFound(statErr) {
+					return stats, fmt.Errorf("ingest: confirm deletion of %q: %w", d, statErr)
+				}
 			}
 
 			switch {
@@ -189,9 +196,26 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 			default:
 				// Deleted directory (or non-media prefix): enumerate persisted active
 				// assets under this prefix in bounded pages.
+				prefixConfirmedEmpty := storage.BackendProfile(target.Backend) == storage.ProfileLocal
+				if !prefixConfirmedEmpty {
+					// On object stores (S3/WebDAV) where a missing directory marker does
+					// not prove children are absent, probe once with Walk(prefix, "", 1).
+					page, walkErr := target.Backend.Walk(ctx, d, "", 1)
+					if walkErr != nil {
+						if isStorageNotFound(walkErr) {
+							prefixConfirmedEmpty = true
+						} else {
+							return stats, fmt.Errorf("ingest: verify deleted prefix %q: %w", d, walkErr)
+						}
+					} else if len(page.Entries) == 0 {
+						prefixConfirmedEmpty = true
+					}
+				}
 				if err := s.collectActiveAssetsUnderPrefix(ctx, target.LibraryID, d, func(rel string) error {
-					// Object stores need not have directory objects. A missing
-					// prefix marker says nothing about the actual children.
+					if prefixConfirmedEmpty {
+						addMissing(rel)
+						return nil
+					}
 					_, err := target.Backend.Stat(ctx, rel)
 					if isStorageNotFound(err) {
 						addMissing(rel)
@@ -226,19 +250,53 @@ func (s *Scanner) ScanDelta(ctx context.Context, target DeltaTarget) (stats Scan
 }
 
 func (s *Scanner) reconcileRootDeltaDirectory(ctx context.Context, target DeltaTarget, mediaPaths []string, relocatedOld map[string]struct{}, stats *ScanStats, touched *touchedItemSet) error {
-	reader, ok := target.Backend.(storage.DirReader)
-	if !ok {
-		return errors.New("ingest: storage cannot list root directory for sidecar reconciliation")
+	var entries []storage.FileEntry
+	usedFiltered := false
+	if storage.BackendProfile(target.Backend) == storage.ProfileLocal {
+		if fsw, ok := target.Backend.(storage.FilteredStreamWalker); ok {
+			nameFilter := isRelevantScanFilename
+			if len(mediaPaths) > 0 {
+				nameFilter = func(name string) bool {
+					if IsSidecarFile(name) {
+						return true
+					}
+					_, selected := slices.BinarySearch(mediaPaths, name)
+					return selected
+				}
+			}
+			opts := storage.WalkOptions{
+				DirFilter:  func(string) bool { return false },
+				NameFilter: nameFilter,
+				Workers:    s.cfg.WalkWorkers,
+			}
+			if err := fsw.WalkStreamFiltered(ctx, "", opts, func(entry storage.FileEntry) error {
+				if entry.IsDir || cleanDir(normalizeRelPath(entry.RelPath)) != "." {
+					return nil
+				}
+				entries = append(entries, entry)
+				return nil
+			}); err != nil {
+				return fmt.Errorf("ingest: list root sidecars for library %d: %w", target.LibraryID, err)
+			}
+			usedFiltered = true
+		}
 	}
-	entries, err := reader.ReadDir(ctx, "")
-	if err != nil {
-		return fmt.Errorf("ingest: list root sidecars for library %d: %w", target.LibraryID, err)
-	}
-	if len(mediaPaths) > 0 {
-		entries = slices.DeleteFunc(entries, func(entry storage.FileEntry) bool {
-			_, selected := slices.BinarySearch(mediaPaths, entry.RelPath)
-			return !selected && IsMediaFile(entry.RelPath)
-		})
+	if !usedFiltered {
+		reader, ok := target.Backend.(storage.DirReader)
+		if !ok {
+			return errors.New("ingest: storage cannot list root directory for sidecar reconciliation")
+		}
+		var err error
+		entries, err = reader.ReadDir(ctx, "")
+		if err != nil {
+			return fmt.Errorf("ingest: list root sidecars for library %d: %w", target.LibraryID, err)
+		}
+		if len(mediaPaths) > 0 {
+			entries = slices.DeleteFunc(entries, func(entry storage.FileEntry) bool {
+				_, selected := slices.BinarySearch(mediaPaths, entry.RelPath)
+				return !selected && IsMediaFile(entry.RelPath)
+			})
+		}
 	}
 	state := treeScanState{
 		scanner:         s,

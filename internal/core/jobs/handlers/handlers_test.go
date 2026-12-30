@@ -1139,7 +1139,7 @@ func TestReconcileStagePreviewsIndexesCachesSkipsAndPrunes(t *testing.T) {
 	}
 }
 
-func TestRunAssetLocalIngestRunsStep3ChaptersWhenAlreadyProbed(t *testing.T) {
+func TestRunAssetLocalIngestSkipsRedundantStep3ChaptersWhenAlreadyProbed(t *testing.T) {
 	ctx := context.Background()
 	mem := storage.NewMemoryBackend()
 	defer mem.Close()
@@ -1161,6 +1161,7 @@ func TestRunAssetLocalIngestRunsStep3ChaptersWhenAlreadyProbed(t *testing.T) {
 	catSvc := catalog.NewService(&staticMarkerCatalogRepo{
 		markers: []catalog.MediaMarker{
 			{AssetID: 95, Kind: "chapter", StartMS: 0, EndMS: 90_000, Title: "Opening", Source: "container"},
+			{AssetID: 95, Kind: "intro", StartMS: 0, EndMS: 90_000, Title: "Opening", Source: "container"},
 			{AssetID: 95, Kind: "chapter", StartMS: 90_000, EndMS: 120_000, Title: "Main", Source: "container"},
 		},
 	})
@@ -1186,11 +1187,10 @@ func TestRunAssetLocalIngestRunsStep3ChaptersWhenAlreadyProbed(t *testing.T) {
 		t.Fatalf("RunAssetLocalIngest(NeedsProbe=false): %v", err)
 	}
 	if prober.calls != 0 {
-		t.Fatalf("prober.calls = %d, want 0 (existing container chapters reused from catalog)", prober.calls)
+		t.Fatalf("prober.calls = %d, want 0 (already-probed asset must not re-probe)", prober.calls)
 	}
-	if subStore.chaptersCalls != 1 || len(subStore.lastChapters) != 2 || subStore.lastChapters[0].Title != "Opening" {
-		t.Fatalf("Step 3 did not run AnalyzeChaptersAndMarkers with existing chapters: calls=%d chapters=%+v",
-			subStore.chaptersCalls, subStore.lastChapters)
+	if subStore.chaptersCalls != 0 {
+		t.Fatalf("chaptersCalls = %d, want 0 (chapters were already promoted at probe/upsert time)", subStore.chaptersCalls)
 	}
 }
 
@@ -1446,5 +1446,102 @@ func TestRunAssetLocalIngest_PersistsInlineProbeFontsWithoutSecondOpen(t *testin
 		t.Fatalf("expected inline probe font persisted via PersistExtractedFonts, got %+v", subStore.attachments)
 	}
 }
+
+type knownSizeCapturingProber struct {
+	calls    int
+	gotSize  int64
+	hasSize  bool
+	facts    probe.AssetFacts
+}
+
+func (p *knownSizeCapturingProber) Probe(ctx context.Context, _ storage.Backend, _ string) (probe.AssetFacts, error) {
+	p.calls++
+	p.gotSize, p.hasSize = storage.KnownSizeFromContext(ctx)
+	return p.facts, nil
+}
+
+type countingDeltaNotifier struct {
+	calls atomic.Int32
+}
+
+func (n *countingDeltaNotifier) NotifyCatalogChanged(_ context.Context, _ catalog.CatalogDelta) {
+	n.calls.Add(1)
+}
+
+func TestRunAssetLocalIngest_SkipsResolvePassesKnownSizeAndCoalescesInvalidation(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+	_ = mem.Put("Show/Season 01/S01E01.en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n"), 100, "")
+
+	resolver := &countingAssetResolver{
+		backend: mem,
+		meta: media.AssetMeta{
+			AssetID:       98,
+			LibraryID:     4,
+			ItemID:        508,
+			RelPath:       "Show/Season 01/S01E01.mp4",
+			FileSize:      12345678,
+			MediaRevision: 1,
+			ProbeSource:   probe.SourcePending,
+		},
+	}
+	prober := &knownSizeCapturingProber{
+		facts: probe.AssetFacts{
+			Container:   "mp4",
+			DurationMS:  60_000,
+			ProbeSource: probe.SourceRust,
+		},
+	}
+	notifier := &countingDeltaNotifier{}
+	subStore := &stubRecordingSubAndMarkerStore{}
+	blobs := blob.NewMemoryStore()
+	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Blobs:         blobs,
+		Prober:        prober,
+		ProbeRepo:     &stubLocalIngestProbeRepo{itemIDs: []int64{508}},
+		AssetResolver: resolver,
+		Notifier:      notifier,
+	})
+	subPipe := media.NewSubtitlePipeline(media.SubtitlePipelineConfig{Blobs: blobs})
+
+	err := RunAssetLocalIngest(ctx, Deps{
+		AssetResolver: resolver,
+		TargetResolver: func(_ context.Context, libraryID int64) (ingest.LibraryTarget, error) {
+			return ingest.LibraryTarget{LibraryID: libraryID, Kind: ingest.LibraryKindTV, Backend: mem}, nil
+		},
+		Notifier:              notifier,
+		Analyzer:              analyzer,
+		Subtitles:             subPipe,
+		ExternalSubtitleStore: subStore,
+	}, ingest.AssetLocalIngestPayload{
+		LibraryID:        4,
+		AssetID:          98,
+		ItemID:           508,
+		RelPath:          "Show/Season 01/S01E01.mp4",
+		FileSize:         12345678,
+		MediaRevision:    1,
+		ProbeSource:      probe.SourcePending,
+		NeedsProbe:       true,
+		SidecarSubtitles: []string{"Show/Season 01/S01E01.en.srt"},
+		SidecarStamps: map[string]ingest.SidecarFileStamp{
+			"Show/Season 01/S01E01.en.srt": {Size: 38, MtimeNS: 100},
+		},
+		SubtitleDigest: "sub-digest-1",
+	})
+	if err != nil {
+		t.Fatalf("RunAssetLocalIngest: %v", err)
+	}
+	if got := resolver.calls.Load(); got != 0 {
+		t.Fatalf("ResolveAsset calls = %d, want 0 when payload carries ProbeSource + FileSize and TargetResolver is set", got)
+	}
+	if !prober.hasSize || prober.gotSize != 12345678 {
+		t.Fatalf("prober known size = (%d, %v), want (12345678, true)", prober.gotSize, prober.hasSize)
+	}
+	if got := notifier.calls.Load(); got != 1 {
+		t.Fatalf("NotifyCatalogChanged calls = %d, want 1 (coalesced probe + sidecar subtitle invalidation)", got)
+	}
+}
+
 
 

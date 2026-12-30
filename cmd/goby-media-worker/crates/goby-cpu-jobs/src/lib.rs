@@ -9,6 +9,7 @@ pub mod bif;
 pub mod demux_cache;
 pub mod detect_markers;
 pub mod extract_subs;
+pub mod http_range;
 pub mod imaging;
 pub mod mkv_demux;
 pub mod mp4_demux;

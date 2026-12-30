@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -9,10 +10,136 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
+
+type remoteArtworkCacheKey struct {
+	store blob.Store
+	url   string
+}
+
+type boundedCacheEntry[K comparable, V any] struct {
+	key       K
+	val       V
+	expiresAt time.Time
+}
+
+type boundedCache[K comparable, V any] struct {
+	mu      sync.Mutex
+	maxSize int
+	ttl     time.Duration
+	now     func() time.Time
+	ll      *list.List
+	items   map[K]*list.Element
+}
+
+func newBoundedCache[K comparable, V any](maxSize int, ttl time.Duration, now func() time.Time) *boundedCache[K, V] {
+	if maxSize <= 0 {
+		maxSize = 256
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return &boundedCache[K, V]{
+		maxSize: maxSize,
+		ttl:     ttl,
+		now:     now,
+		ll:      list.New(),
+		items:   make(map[K]*list.Element, min(maxSize, 64)),
+	}
+}
+
+func (c *boundedCache[K, V]) Get(key K) (V, bool) {
+	var zero V
+	if c == nil {
+		return zero, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.items[key]
+	if !ok {
+		return zero, false
+	}
+	ent := elem.Value.(*boundedCacheEntry[K, V])
+	if c.ttl > 0 && !c.now().Before(ent.expiresAt) {
+		c.ll.Remove(elem)
+		delete(c.items, key)
+		return zero, false
+	}
+	c.ll.MoveToFront(elem)
+	return ent.val, true
+}
+
+func (c *boundedCache[K, V]) Put(key K, val V) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var exp time.Time
+	if c.ttl > 0 {
+		exp = c.now().Add(c.ttl)
+	}
+	if elem, ok := c.items[key]; ok {
+		ent := elem.Value.(*boundedCacheEntry[K, V])
+		ent.val = val
+		ent.expiresAt = exp
+		c.ll.MoveToFront(elem)
+		return
+	}
+	if c.ll.Len() >= c.maxSize {
+		if back := c.ll.Back(); back != nil {
+			old := back.Value.(*boundedCacheEntry[K, V])
+			c.ll.Remove(back)
+			delete(c.items, old.key)
+		}
+	}
+	elem := c.ll.PushFront(&boundedCacheEntry[K, V]{
+		key:       key,
+		val:       val,
+		expiresAt: exp,
+	})
+	c.items[key] = elem
+}
+
+func (s *Service) wireRemoteArtworkCache(
+	req *ProviderMetadataRequest,
+	artworkLocked bool,
+) (cachedSlotKeys map[string]string, downloadedURLs map[string]string) {
+	if artworkLocked || s == nil {
+		return nil, nil
+	}
+	artStore := s.scrapedArtworkStore()
+	if artStore == nil {
+		return nil, nil
+	}
+	cachedSlotKeys = make(map[string]string, 2)
+	downloadedURLs = make(map[string]string, 2)
+	req.ResolveCachedArtwork = func(slot, remoteURL string) bool {
+		normSlot := strings.ToLower(strings.TrimSpace(slot))
+		if normSlot == "" || remoteURL == "" {
+			return false
+		}
+		if key, ok := s.remoteArtCache.Get(remoteArtworkCacheKey{store: artStore, url: remoteURL}); ok && blob.IsValidKey(key) {
+			cachedSlotKeys[normSlot] = key
+			return true
+		}
+		return false
+	}
+	req.ReportDownloadedArtwork = func(slot, remoteURL string) {
+		normSlot := strings.ToLower(strings.TrimSpace(slot))
+		if normSlot == "" || remoteURL == "" {
+			return
+		}
+		downloadedURLs[normSlot] = remoteURL
+	}
+	return cachedSlotKeys, downloadedURLs
+}
 
 // RunScraper fetches remote metadata and artwork from providerName and merges it
 // into itemID while strictly respecting admin field locks.
@@ -57,8 +184,18 @@ func (s *Service) RunScraper(
 	if req.ReleaseYear == 0 {
 		req.ReleaseYear = existing.Canonical.ReleaseYear
 	}
-	if len(req.ExternalIDs) == 0 && len(existing.Canonical.ExternalIDs) > 0 {
-		req.ExternalIDs = maps.Clone(existing.Canonical.ExternalIDs)
+	if len(existing.Canonical.ExternalIDs) > 0 {
+		if len(req.ExternalIDs) == 0 {
+			req.ExternalIDs = maps.Clone(existing.Canonical.ExternalIDs)
+		} else {
+			merged := maps.Clone(req.ExternalIDs)
+			for k, v := range existing.Canonical.ExternalIDs {
+				if lookupExternalID(merged, k) == "" && strings.TrimSpace(v) != "" {
+					merged[k] = v
+				}
+			}
+			req.ExternalIDs = merged
+		}
 	}
 
 	// For episode and season scrapes, reuse the parent series' TMDB ID directly
@@ -87,6 +224,8 @@ func (s *Service) RunScraper(
 		}
 	}
 
+	hadSeriesTMDB := lookupExternalID(req.ExternalIDs, "tmdb_series") != ""
+
 	metaReq := ProviderMetadataRequest{
 		ItemID:        req.ItemID,
 		ExternalID:    lookupExternalID(req.ExternalIDs, key),
@@ -100,6 +239,8 @@ func (s *Service) RunScraper(
 	}
 
 	artworkLocked := isFieldLocked(existing.LockedFields, "artwork")
+	cachedSlotKeys, downloadedURLs := s.wireRemoteArtworkCache(&metaReq, artworkLocked)
+
 	var (
 		incoming   metacodec.CanonicalMetadata
 		rawArtwork map[string][]byte
@@ -117,17 +258,35 @@ func (s *Service) RunScraper(
 		return StoredMetadata{}, fmt.Errorf("metadata: provider %q: %w", provider.Name(), err)
 	}
 
-	return s.persistFetchedMetadata(
+	stored, err := s.persistFetchedMetadata(
 		ctx,
 		itemID,
 		fmt.Sprintf("provider %q", provider.Name()),
 		existing,
 		incoming,
 		rawArtwork,
+		cachedSlotKeys,
+		downloadedURLs,
 		false,
 		false,
 		"scrape",
 	)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	if (kindNorm == metacodec.KindEpisode || kindNorm == metacodec.KindSeason) && !hadSeriesTMDB {
+		resolvedSeriesID := lookupExternalID(incoming.ExternalIDs, "tmdb_series")
+		if resolvedSeriesID == "" {
+			resolvedSeriesID = lookupExternalID(stored.Canonical.ExternalIDs, "tmdb_series")
+		}
+		if resolvedSeriesID != "" {
+			if backfiller, ok := s.repo.(ParentSeriesTMDBBackfiller); ok {
+				_ = backfiller.BackfillParentSeriesTMDBID(ctx, itemID, resolvedSeriesID)
+			}
+		}
+	}
+	return stored, nil
 }
 
 // DetectImageFormat validates magic bytes and returns "jpeg", "png", or "webp".
@@ -171,17 +330,6 @@ func (s *Service) publishDelta(ctx context.Context, stored StoredMetadata, reaso
 			Reason:    reason,
 		})
 	}
-}
-
-func sidecarFileExists(ctx context.Context, backend storage.Backend, relPath string) (bool, error) {
-	entry, err := backend.Stat(ctx, relPath)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	return !entry.IsDir, nil
 }
 
 func readBoundedSidecar(ctx context.Context, backend storage.Backend, relPath string, limit int64) ([]byte, error) {

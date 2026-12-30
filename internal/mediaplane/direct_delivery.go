@@ -290,6 +290,10 @@ func (s *Service) serveBlobFrom(ctx context.Context, w http.ResponseWriter, r *h
 	}
 	defer func() { _ = rc.Close() }()
 
+	if f, ok := rc.(*os.File); ok && f != nil {
+		return serveOpenBlobFile(w, r, f, size, blobKey)
+	}
+
 	modTime := readerModTime(rc)
 	var sniffBuf [512]byte
 	n, readErr := io.ReadFull(rc, sniffBuf[:])
@@ -317,6 +321,72 @@ func (s *Service) serveBlobFrom(ctx context.Context, w http.ResponseWriter, r *h
 	}
 	if int64(len(prefix)) < size {
 		_, _ = io.Copy(w, rc)
+	}
+	return nil
+}
+
+// serveOpenBlobFile streams an already-opened content-addressed *os.File with
+// immutable headers and kernel sendfile(2) zero-copy without reopening the blob.
+func serveOpenBlobFile(w http.ResponseWriter, r *http.Request, f *os.File, size int64, blobKey string) error {
+	var modTime time.Time
+	if fi, err := f.Stat(); err == nil && fi != nil {
+		modTime = fi.ModTime()
+		if size <= 0 {
+			size = fi.Size()
+		}
+	}
+	var sniffBuf [512]byte
+	n, readErr := f.ReadAt(sniffBuf[:], 0)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return readErr
+	}
+	prefix := sniffBuf[:n]
+	etag := `"` + blobKey + `"`
+	setBlobSecurityHeaders(w)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControlImmutable)
+	if !modTime.IsZero() {
+		w.Header().Set("Last-Modified", modTime.UTC().Format(http.TimeFormat))
+	}
+	w.Header().Set("Content-Type", detectBlobContentType(prefix))
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if r != nil && r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusOK)
+	if size > 0 {
+		_, _ = io.Copy(segmentTargetWriter(w, r), &io.LimitedReader{R: f, N: size})
+	}
+	return nil
+}
+
+// serveBlobBytes serves an already-read content-addressed blob payload with
+// immutable headers without reopening the underlying blob store.
+func serveBlobBytes(w http.ResponseWriter, r *http.Request, raw []byte, modTime time.Time, blobKey string) error {
+	prefix := raw
+	if len(prefix) > 512 {
+		prefix = prefix[:512]
+	}
+	etag := `"` + blobKey + `"`
+	setBlobSecurityHeaders(w)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControlImmutable)
+	if !modTime.IsZero() {
+		w.Header().Set("Last-Modified", modTime.UTC().Format(http.TimeFormat))
+	}
+	w.Header().Set("Content-Type", detectBlobContentType(prefix))
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	if r != nil && r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}
+	w.WriteHeader(http.StatusOK)
+	if len(raw) > 0 {
+		_, _ = w.Write(raw)
 	}
 	return nil
 }

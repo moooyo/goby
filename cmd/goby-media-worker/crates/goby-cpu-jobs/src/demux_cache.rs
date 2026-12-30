@@ -470,11 +470,29 @@ fn parse_container_uncached(file: &File, file_size: u64) -> (CachedContainer, us
 // Zero-copy `pread` helpers & buffered reader
 // ---------------------------------------------------------------------------
 
+/// Random-access byte source supporting positional reads (`pread`-style) without
+/// mutating shared seek cursor state. Implemented for local [`File`] and loopback
+/// HTTP Range sources ([`crate::http_range::LoopbackRangeSource`]).
+pub trait PreadSource {
+    fn read_at_pos(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
+}
+
+impl PreadSource for File {
+    #[inline]
+    fn read_at_pos(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.read_at(buf, offset)
+    }
+}
+
 /// Reads `buf.len()` bytes starting at `offset` via `pread`, retrying short
 /// reads and `EINTR` without modifying the OS file descriptor's seek cursor.
-pub fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+pub fn read_exact_at<S: PreadSource + ?Sized>(
+    file: &S,
+    mut offset: u64,
+    mut buf: &mut [u8],
+) -> io::Result<()> {
     while !buf.is_empty() {
-        match file.read_at(buf, offset) {
+        match file.read_at_pos(buf, offset) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -495,7 +513,11 @@ pub fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Re
 }
 
 /// Allocates a `Vec<u8>` of `len` bytes and fills it from `file` at `offset`.
-pub fn read_range_at(file: &File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+pub fn read_range_at<S: PreadSource + ?Sized>(
+    file: &S,
+    offset: u64,
+    len: usize,
+) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     if len > 0 {
         read_exact_at(file, offset, &mut buf)?;
@@ -505,10 +527,14 @@ pub fn read_range_at(file: &File, offset: u64, len: usize) -> io::Result<Vec<u8>
 
 /// Reads up to `buf.len()` bytes starting at `offset`, returning the actual
 /// count read (only shorter than `buf.len()` at EOF).
-pub fn read_some_at(file: &File, mut offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+pub fn read_some_at<S: PreadSource + ?Sized>(
+    file: &S,
+    mut offset: u64,
+    buf: &mut [u8],
+) -> io::Result<usize> {
     let mut total = 0usize;
     while total < buf.len() {
-        match file.read_at(&mut buf[total..], offset) {
+        match file.read_at_pos(&mut buf[total..], offset) {
             Ok(0) => break,
             Ok(n) => {
                 total += n;
@@ -524,8 +550,8 @@ pub fn read_some_at(file: &File, mut offset: u64, buf: &mut [u8]) -> io::Result<
 /// Reusable buffered `pread` cursor for sequential scanning of Matroska
 /// Clusters without modifying the FD's seek cursor and without reading large
 /// skipped payloads from non-target tracks.
-pub struct BufferedPread<'a> {
-    file: &'a File,
+pub struct BufferedPread<'a, S: PreadSource + ?Sized = File> {
+    file: &'a S,
     file_size: u64,
     pos: u64,
     buf: Vec<u8>,
@@ -535,8 +561,8 @@ pub struct BufferedPread<'a> {
     sticky_small_refill: bool,
 }
 
-impl<'a> BufferedPread<'a> {
-    pub fn new(file: &'a File, file_size: u64, start_pos: u64, buf_cap: usize) -> Self {
+impl<'a, S: PreadSource + ?Sized> BufferedPread<'a, S> {
+    pub fn new(file: &'a S, file_size: u64, start_pos: u64, buf_cap: usize) -> Self {
         Self {
             file,
             file_size,

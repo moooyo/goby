@@ -959,13 +959,14 @@ func bulkStreamRowsToJSON(rows []bulkMediaStreamRow) []pg.AssetStreamJSON {
 			IsExternal:    r.IsExternal,
 			FromSidecar:   r.FromSidecar,
 			BlobKey:       r.BlobKey,
+			SidecarStamp:  r.SidecarStamp,
 		}
 	}
 	return out
 }
 
 func encodeScannedAssetStreams(a *ScannedAsset) (string, error) {
-	if len(a.Facts.Streams) == 0 && len(a.SidecarSubtitles) == 0 {
+	if len(a.Facts.Streams) == 0 && (len(a.SidecarSubtitles) == 0 || a.SkipSubLocalIngest) {
 		return "[]", nil
 	}
 	rows := appendAssetStreamRows(nil, 0, a)
@@ -1015,7 +1016,20 @@ const bulkUpsertMediaAssetsSQL = `
 					SELECT COALESCE(MAX((t.track->>'stream_index')::integer), -1) AS max_index
 					FROM jsonb_array_elements(EXCLUDED.streams) AS t(track)
 				) fresh
-				WHERE s.track->>'is_external' = 'true' AND s.track->>'from_sidecar' IS DISTINCT FROM 'true'
+				WHERE s.track->>'is_external' = 'true'
+				  AND (
+					s.track->>'from_sidecar' IS DISTINCT FROM 'true'
+					OR (
+						media_assets.local_ingest_revision >= media_assets.media_revision
+						AND split_part(media_assets.sidecar_digest, '|', 2) = split_part(EXCLUDED.sidecar_digest, '|', 2)
+						AND split_part(EXCLUDED.sidecar_digest, '|', 2) NOT IN ('', 's:')
+						AND NOT EXISTS (
+							SELECT 1
+							FROM jsonb_array_elements(EXCLUDED.streams) AS ex(track)
+							WHERE ex.track->>'from_sidecar' = 'true'
+						)
+					)
+				  )
 			), '[]'::jsonb)
 			ELSE EXCLUDED.streams
 		END,

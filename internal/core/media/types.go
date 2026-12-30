@@ -116,12 +116,13 @@ type LibraryTargetResolver func(ctx context.Context, libraryID int64) (ingest.Li
 // ExternalSubtitleRecord describes one sidecar subtitle file ingested into
 // blob.Store and registered on a media asset.
 type ExternalSubtitleRecord struct {
-	Codec     string
-	Language  string
-	Title     string
-	IsDefault bool
-	IsForced  bool
-	BlobKey   string
+	Codec        string
+	Language     string
+	Title        string
+	IsDefault    bool
+	IsForced     bool
+	BlobKey      string
+	SidecarStamp string
 }
 
 // ExternalSubtitleStore persists external sidecar subtitle streams for an asset.

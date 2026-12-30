@@ -26,6 +26,14 @@ const (
 var (
 	// ErrUnknownProvider is returned when a requested metadata provider is not registered.
 	ErrUnknownProvider = errors.New("metadata: unknown provider")
+
+	// ErrProviderAuth is returned when a metadata provider rejects requests with
+	// HTTP 401 or 403 authentication/authorization errors.
+	ErrProviderAuth = errors.New("metadata: provider authentication failed")
+
+	// ErrInvalidScrapeTarget is returned when an item lacks valid deterministic
+	// scrape coordinates (for example, an episode with episode_number <= 0).
+	ErrInvalidScrapeTarget = errors.New("metadata: invalid scrape target")
 )
 
 // ProviderSearchRequest supplies protocol-neutral search criteria to a metadata provider.
@@ -62,6 +70,16 @@ type ProviderMetadataRequest struct {
 	ExternalIDs   map[string]string `json:"external_ids,omitempty"`
 	SeasonNumber  int               `json:"season_number,omitempty"`
 	EpisodeNumber int               `json:"episode_number,omitempty"`
+
+	// ResolveCachedArtwork, when non-nil, checks Service's trusted in-memory
+	// (remoteURL -> blobKey) cache and binds the cached blob key to slot so the
+	// provider can skip re-downloading unchanged remote artwork URLs.
+	ResolveCachedArtwork func(slot, remoteURL string) bool `json:"-"`
+
+	// ReportDownloadedArtwork, when non-nil, records the validated remote URL
+	// downloaded for slot so Service can populate its remote artwork cache once
+	// the blob is committed.
+	ReportDownloadedArtwork func(slot, remoteURL string) `json:"-"`
 }
 
 // ProviderSubtitleSearchRequest carries protocol-neutral hints to an external
@@ -298,12 +316,20 @@ func (p *HTTPProvider) FetchWithArtwork(ctx context.Context, req ProviderMetadat
 		}
 	}
 
+	artworkOpts := netguard.Options{AllowLoopback: false, AllowPrivate: false}
 	var artwork map[string][]byte
 	for _, slot := range sortedMapKeys(candidates) {
 		if err := ctx.Err(); err != nil {
 			return metacodec.CanonicalMetadata{}, nil, err
 		}
-		data, ok := p.downloadArtwork(ctx, candidates[slot])
+		cleanURL := sanitizeExternalHTTPURL(candidates[slot], artworkOpts)
+		if cleanURL == "" {
+			continue
+		}
+		if req.ResolveCachedArtwork != nil && req.ResolveCachedArtwork(slot, cleanURL) {
+			continue
+		}
+		data, ok := p.downloadValidatedArtwork(ctx, cleanURL, artworkOpts)
 		if !ok {
 			continue
 		}
@@ -311,6 +337,9 @@ func (p *HTTPProvider) FetchWithArtwork(ctx context.Context, req ProviderMetadat
 			artwork = make(map[string][]byte, len(candidates))
 		}
 		artwork[slot] = data
+		if req.ReportDownloadedArtwork != nil {
+			req.ReportDownloadedArtwork(slot, cleanURL)
+		}
 	}
 
 	doc := resp.CanonicalMetadata
@@ -335,12 +364,7 @@ func (p *HTTPProvider) fetchMetadataResponse(ctx context.Context, req ProviderMe
 	return resp, nil
 }
 
-func (p *HTTPProvider) downloadArtwork(ctx context.Context, rawURL string) ([]byte, bool) {
-	artworkOpts := netguard.Options{AllowLoopback: false, AllowPrivate: false}
-	cleanURL := sanitizeExternalHTTPURL(rawURL, artworkOpts)
-	if cleanURL == "" {
-		return nil, false
-	}
+func (p *HTTPProvider) downloadValidatedArtwork(ctx context.Context, cleanURL string, artworkOpts netguard.Options) ([]byte, bool) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cleanURL, nil)
 	if err != nil {
 		return nil, false
@@ -474,7 +498,10 @@ func (p *HTTPProvider) doPostJSON(ctx context.Context, endpoint string, reqBody 
 		if status < 200 || status >= 300 {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			if isDeterministicClientHTTPStatus(status) {
+			if isAuthHTTPStatus(status) {
+				p.breaker.RecordFailure()
+				recorded = true
+			} else if isDeterministicClientHTTPStatus(status) {
 				p.breaker.RecordSuccess()
 				recorded = true
 			}
@@ -482,7 +509,7 @@ func (p *HTTPProvider) doPostJSON(ctx context.Context, endpoint string, reqBody 
 			case http.StatusNotFound:
 				return fmt.Errorf("%w: provider %q %s returned HTTP 404", ErrNotFound, p.name, endpoint)
 			case http.StatusUnauthorized, http.StatusForbidden:
-				return fmt.Errorf("metadata: provider %q %s unauthorized (HTTP %d)", p.name, endpoint, status)
+				return fmt.Errorf("%w: provider %q %s unauthorized (HTTP %d)", ErrProviderAuth, p.name, endpoint, status)
 			default:
 				return fmt.Errorf("metadata: provider %q %s returned HTTP %d", p.name, endpoint, status)
 			}

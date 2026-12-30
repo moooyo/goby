@@ -159,14 +159,15 @@ func (q *recordingJobQueue) ReclaimExpired(context.Context) (int64, error)      
 // --- In-memory Repository matching RFC v1.2 relational semantics ---
 
 type memCatalogItem struct {
-	ID           int64
-	LibraryID    int64
-	Kind         string
-	CanonicalKey string
-	Title        string
-	SortTitle    string
-	ReleaseYear  int16
-	ExternalIDs  map[string]string
+	ID            int64
+	LibraryID     int64
+	Kind          string
+	CanonicalKey  string
+	Title         string
+	SortTitle     string
+	ReleaseYear   int16
+	ExternalIDs   map[string]string
+	SidecarDigest string
 }
 
 type memOrdering struct {
@@ -186,24 +187,25 @@ type memVersion struct {
 }
 
 type memAsset struct {
-	ID               int64
-	LibraryID        int64
-	VersionID        int64
-	PartIndex        int
-	RelPath          string
-	FileSize         int64
-	MtimeNS          int64
-	ETag             string
-	Fingerprint      string
-	SourceKey        string
-	MediaRevision    int32
-	Status           string
-	ProbeSource      string
-	DurationMS       int64
-	Streams          []probe.StreamFacts
-	SidecarSubtitles []string
-	SidecarDigest    string
-	LocalIngestHints AssetLocalIngestHints
+	ID                  int64
+	LibraryID           int64
+	VersionID           int64
+	PartIndex           int
+	RelPath             string
+	FileSize            int64
+	MtimeNS             int64
+	ETag                string
+	Fingerprint         string
+	SourceKey           string
+	MediaRevision       int32
+	LocalIngestRevision int32
+	Status              string
+	ProbeSource         string
+	DurationMS          int64
+	Streams             []probe.StreamFacts
+	SidecarSubtitles    []string
+	SidecarDigest       string
+	LocalIngestHints    AssetLocalIngestHints
 }
 
 type memSegKey struct {
@@ -257,19 +259,21 @@ func (r *memoryRepo) toExistingAssetLocked(a *memAsset) ExistingAsset {
 		itemID = v.ItemID
 	}
 	return ExistingAsset{
-		ItemID:        itemID,
-		AssetID:       a.ID,
-		VersionID:     a.VersionID,
-		PartIndex:     a.PartIndex,
-		SourceKey:     a.SourceKey,
-		RelPath:       a.RelPath,
-		FileSize:      a.FileSize,
-		MtimeNS:       a.MtimeNS,
-		ETag:          a.ETag,
-		MediaRevision: a.MediaRevision,
-		Fingerprint:   a.Fingerprint,
-		Status:        a.Status,
-		SidecarDigest: a.SidecarDigest,
+		ItemID:              itemID,
+		AssetID:             a.ID,
+		VersionID:           a.VersionID,
+		PartIndex:           a.PartIndex,
+		SourceKey:           a.SourceKey,
+		RelPath:             a.RelPath,
+		FileSize:            a.FileSize,
+		MtimeNS:             a.MtimeNS,
+		ETag:                a.ETag,
+		MediaRevision:       a.MediaRevision,
+		LocalIngestRevision: a.LocalIngestRevision,
+		Fingerprint:         a.Fingerprint,
+		Status:              a.Status,
+		ProbeSource:         a.ProbeSource,
+		SidecarDigest:       a.SidecarDigest,
 	}
 }
 
@@ -441,6 +445,75 @@ func (r *memoryRepo) LoadActiveAssetsPage(ctx context.Context, libraryID int64, 
 	}, nil
 }
 
+func (r *memoryRepo) TouchAssets(_ context.Context, libraryID int64, touches []TouchRequest) ([]UpsertedRecord, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var restored []UpsertedRecord
+	for _, t := range touches {
+		for _, a := range r.assetsByLibPath {
+			if a.LibraryID == libraryID && a.ID == t.AssetID {
+				wasActive := isAssetActive(a.Status)
+				a.MtimeNS = t.MtimeNS
+				a.ETag = t.ETag
+				a.Status = "active"
+				if !wasActive {
+					var itemID int64
+					if v := r.versionsByID[a.VersionID]; v != nil {
+						itemID = v.ItemID
+					}
+					restored = append(restored, UpsertedRecord{
+						ItemID:        itemID,
+						VersionID:     a.VersionID,
+						AssetID:       a.ID,
+						RelPath:       a.RelPath,
+						MediaRevision: a.MediaRevision,
+					})
+				}
+				break
+			}
+		}
+	}
+	return restored, nil
+}
+
+func (r *memoryRepo) ResolveAssetPrimaryItemIDs(_ context.Context, assetIDs []int64) (map[int64]int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	want := make(map[int64]struct{}, len(assetIDs))
+	for _, id := range assetIDs {
+		if id > 0 {
+			want[id] = struct{}{}
+		}
+	}
+	out := make(map[int64]int64, len(want))
+	for _, a := range r.assetsByLibPath {
+		if _, ok := want[a.ID]; !ok {
+			continue
+		}
+		if v := r.versionsByID[a.VersionID]; v != nil && v.ItemID > 0 {
+			out[a.ID] = v.ItemID
+		}
+	}
+	return out, nil
+}
+
+func (r *memoryRepo) FilterAndUpdateContainerSidecarDigests(_ context.Context, libraryID int64, digestsByCanonicalKey map[string]string) (map[string]bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed := make(map[string]bool, len(digestsByCanonicalKey))
+	for ck, digest := range digestsByCanonicalKey {
+		it := r.itemsByKey[dbScopedCanonicalKey(libraryID, ck)]
+		if it == nil {
+			continue
+		}
+		if it.SidecarDigest != digest {
+			it.SidecarDigest = digest
+			changed[ck] = true
+		}
+	}
+	return changed, nil
+}
+
 func (r *memoryRepo) UpsertBatchWithQueue(
 	ctx context.Context,
 	libraryID int64,
@@ -458,18 +531,44 @@ func (r *memoryRepo) UpsertBatchWithQueue(
 		cp := *v
 		snapshot[k] = &cp
 	}
+	itemDigestSnapshot := make(map[string]string, len(r.itemsByKey))
+	for k, it := range r.itemsByKey {
+		itemDigestSnapshot[k] = it.SidecarDigest
+	}
 	r.mu.Unlock()
+
+	rollback := func() {
+		r.mu.Lock()
+		r.assetsByLibPath = snapshot
+		for k, d := range itemDigestSnapshot {
+			if it := r.itemsByKey[k]; it != nil {
+				it.SidecarDigest = d
+			}
+		}
+		r.mu.Unlock()
+	}
 
 	recs, err := r.UpsertBatch(ctx, libraryID, batch)
 	if err != nil {
 		return nil, 0, err
 	}
-	reqs := buildJobs(recs)
+	hook, _ := ctx.Value(containerDigestTxHookKey{}).(*containerDigestTxHook)
+	if hook != nil {
+		hook.filter = func(digests map[string]string) (map[string]bool, error) {
+			return r.FilterAndUpdateContainerSidecarDigests(ctx, libraryID, digests)
+		}
+	}
+	var reqs []jobs.EnqueueRequest
+	if buildJobs != nil {
+		reqs = buildJobs(recs)
+	}
+	if hook != nil && hook.err != nil {
+		rollback()
+		return nil, 0, hook.err
+	}
 	inserted, err := txEnq.EnqueueBatchTx(ctx, nil, reqs)
 	if err != nil {
-		r.mu.Lock()
-		r.assetsByLibPath = snapshot
-		r.mu.Unlock()
+		rollback()
 		return nil, 0, err
 	}
 	return recs, inserted, nil
@@ -5853,9 +5952,10 @@ func TestScannerStreamingWalkNoParentStatStormAndReadDirFastPath(t *testing.T) {
 		assertSeriesAndSeasonJobs(t, q, []int{1, 2, 3})
 	})
 
-	// 2. Ascending lexical streaming walk (Season 01..03 before tvshow.nfo) with ReadDir:
-	//    uses exactly 1 parent ReadDir (0 Stat calls) across all 3 seasons.
-	t.Run("AscendingStreamSingleReadDirZeroStats", func(t *testing.T) {
+	// 2. Ascending lexical full streaming walk (Season 01..03 before tvshow.nfo):
+	//    defers flushing season dirs until parent show closes, issuing 0 ReadDir
+	//    and 0 Stat calls across all 3 seasons.
+	t.Run("AscendingStreamZeroReadDirZeroStats", func(t *testing.T) {
 		cb := &countingReadDirBackend{countingStreamBackend: &countingStreamBackend{Backend: mem}}
 		repo := newMemoryRepo()
 		q := newRecordingJobQueue()
@@ -5869,10 +5969,10 @@ func TestScannerStreamingWalkNoParentStatStormAndReadDirFastPath(t *testing.T) {
 			t.Fatalf("unexpected stats: %+v", st)
 		}
 		if got := cb.statCalls.Load(); got != 0 {
-			t.Fatalf("expected 0 Backend.Stat calls with ReadDir, got %d", got)
+			t.Fatalf("expected 0 Backend.Stat calls with deferred parent flush, got %d", got)
 		}
-		if got := cb.readDirCalls.Load(); got != 1 {
-			t.Fatalf("expected exactly 1 parent ReadDir call for all 3 seasons, got %d", got)
+		if got := cb.readDirCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 parent ReadDir calls on full ascending stream walk, got %d", got)
 		}
 		assertSeriesAndSeasonJobs(t, q, []int{1, 2, 3})
 	})
@@ -5975,8 +6075,8 @@ func TestScannerStreamingWalkNoParentStatStormAndReadDirFastPath(t *testing.T) {
 		if !gotMeta || !gotPoster || !gotS01 {
 			t.Fatalf("trailing parent sidecars lost after early Backdrop.jpg: meta=%v poster=%v s01=%v", gotMeta, gotPoster, gotS01)
 		}
-		if cb.readDirCalls.Load() != 1 || cb.statCalls.Load() != 0 {
-			t.Fatalf("expected 1 ReadDir and 0 Stat calls, got readDir=%d stat=%d", cb.readDirCalls.Load(), cb.statCalls.Load())
+		if cb.readDirCalls.Load() != 0 || cb.statCalls.Load() != 0 {
+			t.Fatalf("expected 0 ReadDir and 0 Stat calls on full ascending stream walk, got readDir=%d stat=%d", cb.readDirCalls.Load(), cb.statCalls.Load())
 		}
 	})
 }
@@ -6605,3 +6705,852 @@ func TestPreindexedDirSidecarsPerChunk(t *testing.T) {
 		t.Fatalf("chunk2 sidecars = %v, want %v", got2, want2)
 	}
 }
+
+type dirFilterSpyBackend struct {
+	*storage.MemoryBackend
+	gotFilter   func(string) bool
+	prunedDirs  []string
+	visitedDirs []string
+}
+
+func (b *dirFilterSpyBackend) WalkDirs(ctx context.Context, prefix string, opts storage.WalkOptions, fn func(dir string, entries []storage.FileEntry) error) error {
+	b.gotFilter = opts.DirFilter
+	byDir := make(map[string][]storage.FileEntry)
+	var dirs []string
+	if err := b.MemoryBackend.WalkStream(ctx, prefix, func(e storage.FileEntry) error {
+		rel := normalizeRelPath(e.RelPath)
+		for _, seg := range strings.Split(cleanDir(rel), "/") {
+			if seg != "" && seg != "." && opts.DirFilter != nil && !opts.DirFilter(seg) {
+				b.prunedDirs = append(b.prunedDirs, seg)
+				return nil
+			}
+		}
+		dir := cleanDir(rel)
+		if dir == "." {
+			dir = ""
+		}
+		if _, ok := byDir[dir]; !ok {
+			dirs = append(dirs, dir)
+		}
+		if opts.NameFilter == nil || opts.NameFilter(cleanBase(rel)) {
+			byDir[dir] = append(byDir[dir], e)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		b.visitedDirs = append(b.visitedDirs, d)
+		if err := fn(d, byDir[d]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type filteredStreamDirSpyBackend struct {
+	*storage.MemoryBackend
+	gotDirFilter  func(string) bool
+	gotNameFilter func(string) bool
+	stattedNames  []string
+	prunedDirs    []string
+}
+
+func (b *filteredStreamDirSpyBackend) OpenSeekable(context.Context, string) (storage.ReadSeekCloser, int64, error) {
+	return nil, 0, errors.New("unused")
+}
+
+func (b *filteredStreamDirSpyBackend) WalkStreamFiltered(ctx context.Context, prefix string, opts storage.WalkOptions, fn func(storage.FileEntry) error) error {
+	b.gotDirFilter = opts.DirFilter
+	b.gotNameFilter = opts.NameFilter
+	return b.MemoryBackend.WalkStream(ctx, prefix, func(e storage.FileEntry) error {
+		rel := normalizeRelPath(e.RelPath)
+		dir := cleanDir(rel)
+		if dir != "." && opts.DirFilter != nil {
+			for _, seg := range strings.Split(dir, "/") {
+				if !opts.DirFilter(seg) {
+					b.prunedDirs = append(b.prunedDirs, seg)
+					return nil
+				}
+			}
+		}
+		base := cleanBase(rel)
+		if opts.NameFilter != nil && !opts.NameFilter(base) {
+			return nil
+		}
+		b.stattedNames = append(b.stattedNames, rel)
+		return fn(e)
+	})
+}
+
+func TestIsRelevantScanDirNameAndPreDescentPruning(t *testing.T) {
+	pruned := []string{
+		"backdrops", "BACKDROPS", "extrafanart", "extrathumbs", "theme-music",
+		"trailers", "@eaDir", "#recycle", "@recycle",
+		"BDMV", "bdmv", "VIDEO_TS", "AUDIO_TS", "CERTIFICATE",
+	}
+	for _, name := range pruned {
+		if isRelevantScanDirName(name) {
+			t.Fatalf("isRelevantScanDirName(%q) = true, want false", name)
+		}
+	}
+	kept := []string{"Movies", "Season 01", "Dune (2024)", storage.StagePreviewDir}
+	for _, name := range kept {
+		if !isRelevantScanDirName(name) {
+			t.Fatalf("isRelevantScanDirName(%q) = false, want true", name)
+		}
+	}
+
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixNano()
+	_ = mem.Put("Movies/Dune (2024)/Dune (2024).mkv", []byte("dune-bytes"), t0, "")
+	_ = mem.Put("Movies/Dune (2024)/backdrops/bg.mp4", []byte("bg"), t0, "")
+	_ = mem.Put("Movies/Dune (2024)/@eaDir/thumb.mkv", []byte("thumb"), t0, "")
+	_ = mem.Put("Movies/Bluray/BDMV/STREAM/00001.m2ts", []byte("raw"), t0, "")
+	_ = mem.Put(storage.StagePreviewDir+"/42/theme.mp4", []byte("preview"), t0, "")
+
+	// WalkDirs propagates DirFilter, prunes ignored/disc dirs, and still discovers .goby-previews.
+	spyDirs := &dirFilterSpyBackend{MemoryBackend: mem}
+	sc := NewScanner(newMemoryRepo(), nil, nil, ScannerConfig{Workers: 2, BatchSize: 8})
+	st, err := sc.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: spyDirs})
+	if err != nil {
+		t.Fatalf("WalkDirs scan: %v", err)
+	}
+	if spyDirs.gotFilter == nil {
+		t.Fatal("WalkDirs did not receive DirFilter")
+	}
+	if st.Upserted != 1 || len(st.StagePreviews) != 1 || st.StagePreviews[0].ItemID != 42 {
+		t.Fatalf("unexpected WalkDirs stats: %+v", st)
+	}
+	if len(spyDirs.prunedDirs) < 3 {
+		t.Fatalf("expected >= 3 pruned dirs, got %v", spyDirs.prunedDirs)
+	}
+
+	// WalkStreamFiltered also propagates DirFilter.
+	spyStream := &filteredStreamDirSpyBackend{MemoryBackend: mem}
+	sc2 := NewScanner(newMemoryRepo(), nil, nil, ScannerConfig{Workers: 2, BatchSize: 8})
+	st2, err := sc2.ScanLibrary(ctx, LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: spyStream})
+	if err != nil {
+		t.Fatalf("WalkStreamFiltered scan: %v", err)
+	}
+	if spyStream.gotDirFilter == nil || st2.Upserted != 1 || len(st2.StagePreviews) != 1 || len(spyStream.prunedDirs) < 3 {
+		t.Fatalf("unexpected WalkStreamFiltered result: stats=%+v pruned=%v", st2, spyStream.prunedDirs)
+	}
+}
+
+func TestScannerZeroRedundantParentReadDirAcrossStreamAndLibraryKinds(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	// 1. Movie library never calls parent ReadDir or Stat even across nested folders.
+	t.Run("MovieLibraryZeroParentReadDir", func(t *testing.T) {
+		mem := storage.NewMemoryBackend()
+		for i := 1; i <= 10; i++ {
+			dir := fmt.Sprintf("Movies/Group%02d/Film %02d (2024)", i%3, i)
+			_ = mem.Put(fmt.Sprintf("%s/Film %02d (2024).mkv", dir, i), []byte(fmt.Sprintf("movie-%02d", i)), t0, "")
+		}
+		cb := &countingReadDirBackend{countingStreamBackend: &countingStreamBackend{Backend: mem}}
+		sc := NewScanner(newMemoryRepo(), newRecordingJobQueue(), nil, ScannerConfig{Workers: 2, BatchSize: 4, PartitionSize: 3})
+		st, err := sc.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: cb})
+		if err != nil || st.Upserted != 10 {
+			t.Fatalf("movie scan: stats=%+v err=%v", st, err)
+		}
+		if cb.readDirCalls.Load() != 0 || cb.statCalls.Load() != 0 {
+			t.Fatalf("movie scan issued readDir=%d stat=%d, want (0, 0)", cb.readDirCalls.Load(), cb.statCalls.Load())
+		}
+	})
+
+	// 2. TV full ascending stream walk with both sidecarless and sidecar-bearing shows
+	//    issues ZERO ReadDir and ZERO Stat calls.
+	t.Run("TVFullStreamSidecarlessAndWithSidecarsZeroReadDir", func(t *testing.T) {
+		mem := storage.NewMemoryBackend()
+		// Sidecarless show A
+		for ep := 1; ep <= 5; ep++ {
+			_ = mem.Put(fmt.Sprintf("TV/Alpha (2023)/Season 01/Alpha - S01E%02d.mkv", ep), []byte(fmt.Sprintf("alpha-e%02d", ep)), t0, "")
+		}
+		// Show B with sidecars arriving after Season 02
+		for sn := 1; sn <= 2; sn++ {
+			for ep := 1; ep <= 4; ep++ {
+				_ = mem.Put(fmt.Sprintf("TV/Beta (2024)/Season %02d/Beta - S%02dE%02d.mkv", sn, sn, ep), []byte(fmt.Sprintf("beta-s%02de%02d", sn, ep)), t0, "")
+			}
+		}
+		_ = mem.Put("TV/Beta (2024)/tvshow.nfo", []byte("<tvshow><title>Beta</title></tvshow>"), t0, "")
+		_ = mem.Put("TV/Beta (2024)/poster.jpg", []byte("beta-poster"), t0, "")
+		// Sidecarless show C (at EOF)
+		for ep := 1; ep <= 3; ep++ {
+			_ = mem.Put(fmt.Sprintf("TV/Gamma (2025)/Season 01/Gamma - S01E%02d.mkv", ep), []byte(fmt.Sprintf("gamma-e%02d", ep)), t0, "")
+		}
+
+		cb := &countingReadDirBackend{countingStreamBackend: &countingStreamBackend{Backend: mem}}
+		q := newRecordingJobQueue()
+		sc := NewScanner(newMemoryRepo(), q, nil, ScannerConfig{Workers: 2, BatchSize: 4, PartitionSize: 3})
+		st, err := sc.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindTV, Backend: cb})
+		if err != nil || st.Upserted != 16 {
+			t.Fatalf("tv full stream scan: stats=%+v err=%v", st, err)
+		}
+		if cb.readDirCalls.Load() != 0 || cb.statCalls.Load() != 0 {
+			t.Fatalf("full ascending TV stream issued readDir=%d stat=%d, want (0, 0)", cb.readDirCalls.Load(), cb.statCalls.Load())
+		}
+		// Verify Beta's series sidecars were attached properly.
+		var sawBetaSeries bool
+		for {
+			j, err := q.ClaimNext(ctx, "w", []string{jobs.KindSidecarImport}, time.Minute)
+			if err != nil || j == nil {
+				break
+			}
+			var p MetadataImportPayload
+			_ = json.Unmarshal(j.Payload, &p)
+			if p.Kind == ItemKindSeries && slices.Equal(p.SidecarMetadata, []string{"TV/Beta (2024)/tvshow.nfo"}) {
+				sawBetaSeries = true
+			}
+			_ = q.Complete(ctx, j.ID, "w")
+		}
+		if !sawBetaSeries {
+			t.Fatal("expected Beta series sidecar job with tvshow.nfo")
+		}
+	})
+
+	// 3. Deferred parent cap bounds memory on huge shows and falls back cleanly to 1 ReadDir.
+	t.Run("DeferredParentCapFallsBackToSingleReadDir", func(t *testing.T) {
+		mem := storage.NewMemoryBackend()
+		for ep := 1; ep <= 10; ep++ {
+			_ = mem.Put(fmt.Sprintf("TV/Mega (2024)/Season 01/Mega - S01E%02d.mkv", ep), []byte(fmt.Sprintf("mega-%02d", ep)), t0, "")
+		}
+		_ = mem.Put("TV/Mega (2024)/tvshow.nfo", []byte("<tvshow><title>Mega</title></tvshow>"), t0, "")
+
+		cb := &countingReadDirBackend{countingStreamBackend: &countingStreamBackend{Backend: mem}}
+		repo := newMemoryRepo()
+		q := newRecordingJobQueue()
+		sc := NewScanner(repo, q, nil, ScannerConfig{Workers: 2, BatchSize: 4, PartitionSize: 3})
+
+		var touched touchedItemSet
+		var seen seenIDSet
+		stats := &ScanStats{LibraryID: 1}
+		st := &treeScanState{
+			scanner:                sc,
+			target:                 LibraryTarget{LibraryID: 1, Kind: LibraryKindTV, Backend: cb},
+			libraryWasEmpty:        true,
+			libraryTrulyEmpty:      true,
+			stats:                  stats,
+			touchedItemIDs:         &touched,
+			seenIDs:                &seen,
+			relocatedOld:           make(map[string]struct{}),
+			enqueuedParents:        make(map[string]struct{}),
+			isStreamWalk:           true,
+			streamAscending:        true,
+			maxDeferredParentMedia: 4,
+		}
+		if err := mem.WalkStream(ctx, "", func(e storage.FileEntry) error {
+			return st.addStreamEntry(ctx, e)
+		}); err != nil {
+			t.Fatalf("walk mega: %v", err)
+		}
+		if err := st.finishStreamDirs(ctx); err != nil {
+			t.Fatalf("finishStreamDirs: %v", err)
+		}
+		if err := st.flushPending(ctx); err != nil {
+			t.Fatalf("flushPending: %v", err)
+		}
+		if stats.Upserted != 10 {
+			t.Fatalf("Upserted = %d, want 10", stats.Upserted)
+		}
+		if cb.readDirCalls.Load() != 1 || cb.statCalls.Load() != 0 {
+			t.Fatalf("mega cap overflow expected 1 ReadDir and 0 Stats, got readDir=%d stat=%d", cb.readDirCalls.Load(), cb.statCalls.Load())
+		}
+	})
+}
+
+func TestScannerSamePathMtimeDriftAndReturnFromMissingPreservesProbeFacts(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixNano()
+	t1 := t0 + int64(10*time.Minute)
+	t2 := t1 + int64(10*time.Minute)
+	t3 := t2 + int64(10*time.Minute)
+
+	mem := storage.NewMemoryBackend()
+	payload := buildSyntheticMP4(90_000, 0, false)
+	modifiedSameSize := append([]byte(nil), payload...)
+	modifiedSameSize[0] ^= 0xff
+
+	_ = mem.Put("Movies/Blade Runner (1982).mp4", payload, t0, "e1")
+
+	repo := newMemoryRepo()
+	prober := &spyProber{
+		facts: probe.AssetFacts{
+			Container:   "mp4",
+			DurationMS:  7_020_000,
+			ProbeSource: probe.SourceRust,
+			Streams: []probe.StreamFacts{
+				{Index: 0, Kind: probe.KindVideo, Codec: "hevc", Width: 3840, Height: 2160},
+			},
+		},
+	}
+	var deltaMu sync.Mutex
+	var deltas []CatalogDeltaEvent
+	sc := NewScanner(repo, newRecordingJobQueue(), prober, ScannerConfig{
+		Workers:   2,
+		BatchSize: 8,
+		SyncProbe: true,
+		OnCatalogDelta: func(_ context.Context, ev CatalogDeltaEvent) {
+			deltaMu.Lock()
+			deltas = append(deltas, ev)
+			deltaMu.Unlock()
+		},
+	})
+	target := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}
+
+	// 1. Cold scan probes once -> probe_source=rust, media_revision=1.
+	stCold, err := sc.ScanLibrary(ctx, target)
+	if err != nil || stCold.Probed != 1 || stCold.Upserted != 1 {
+		t.Fatalf("cold scan: stats=%+v err=%v", stCold, err)
+	}
+	orig := repo.assetsByLibPath["1:Movies/Blade Runner (1982).mp4"]
+	if orig == nil || orig.ProbeSource != probe.SourceRust || orig.MediaRevision != 1 || orig.DurationMS != 7_020_000 {
+		t.Fatalf("unexpected cold asset: %+v", orig)
+	}
+	origID := orig.ID
+	deltas = nil
+
+	// 2. Large mtime + ETag drift with identical content -> TouchAssets preserves probe facts and rev=1!
+	_ = mem.Put("Movies/Blade Runner (1982).mp4", payload, t1, "e2")
+	stDrift, err := sc.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("mtime drift scan: %v", err)
+	}
+	if stDrift.UnchangedSkipped != 1 || stDrift.Upserted != 0 || stDrift.Probed != 0 || stDrift.PendingProbe != 0 || stDrift.MarkedMissing != 0 {
+		t.Fatalf("mtime drift should preserve probe facts without upsert: %+v", stDrift)
+	}
+	if prober.calls.Load() != 1 {
+		t.Fatalf("prober calls = %d, want 1 (no re-probe on mtime drift)", prober.calls.Load())
+	}
+	afterDrift := repo.assetsByLibPath["1:Movies/Blade Runner (1982).mp4"]
+	if afterDrift.ID != origID || afterDrift.MediaRevision != 1 || afterDrift.ProbeSource != probe.SourceRust ||
+		afterDrift.MtimeNS != t1 || afterDrift.ETag != "e2" || afterDrift.DurationMS != 7_020_000 {
+		t.Fatalf("asset after mtime drift: %+v", afterDrift)
+	}
+	if len(deltas) != 0 {
+		t.Fatalf("active mtime drift should emit 0 catalog deltas, got %+v", deltas)
+	}
+
+	// 3. Delete -> scan marks missing -> put exact same bytes back at exact same path -> restored in-place!
+	_ = mem.Delete("Movies/Blade Runner (1982).mp4")
+	if stMiss, err := sc.ScanLibrary(ctx, target); err != nil || stMiss.MarkedMissing != 1 {
+		t.Fatalf("missing scan: stats=%+v err=%v", stMiss, err)
+	}
+	deltas = nil
+	_ = mem.Put("Movies/Blade Runner (1982).mp4", payload, t2, "e3")
+	stReturn, err := sc.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("return from missing scan: %v", err)
+	}
+	if stReturn.Relocated != 1 || stReturn.Upserted != 0 || stReturn.Probed != 0 || stReturn.MarkedMissing != 0 {
+		t.Fatalf("return from missing stats = %+v, want Relocated=1 Upserted=0 Probed=0", stReturn)
+	}
+	if prober.calls.Load() != 1 {
+		t.Fatalf("prober calls = %d, want 1 (no re-probe on returning identical file)", prober.calls.Load())
+	}
+	afterReturn := repo.assetsByLibPath["1:Movies/Blade Runner (1982).mp4"]
+	if afterReturn.ID != origID || afterReturn.Status != "active" || afterReturn.MediaRevision != 1 ||
+		afterReturn.ProbeSource != probe.SourceRust || afterReturn.MtimeNS != t2 || afterReturn.ETag != "e3" {
+		t.Fatalf("asset after return from missing: %+v", afterReturn)
+	}
+	if len(deltas) != 1 || deltas[0].Relocated != 1 || len(deltas[0].ItemIDs) != 1 {
+		t.Fatalf("expected targeted CatalogDelta on missing->active restore, got %+v", deltas)
+	}
+
+	// 4. Genuine byte change with SAME file size -> fingerprint differs -> MUST re-probe & bump rev=2!
+	_ = mem.Put("Movies/Blade Runner (1982).mp4", modifiedSameSize, t3, "e4")
+	stRealChange, err := sc.ScanLibrary(ctx, target)
+	if err != nil || stRealChange.Upserted != 1 || stRealChange.Probed != 1 {
+		t.Fatalf("same-size content change should re-probe and upsert: stats=%+v err=%v", stRealChange, err)
+	}
+	if prober.calls.Load() != 2 {
+		t.Fatalf("prober calls = %d, want 2 after real content change", prober.calls.Load())
+	}
+	if got := repo.assetsByLibPath["1:Movies/Blade Runner (1982).mp4"].MediaRevision; got != 2 {
+		t.Fatalf("MediaRevision = %d, want 2 after real content change", got)
+	}
+}
+
+func TestSidecarDigestRelocationStabilityWinningSlotStampsRemuxAndContainerTracking(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixNano()
+	t1 := t0 + int64(time.Minute)
+	t2 := t1 + int64(time.Minute)
+
+	// 1. Dir-relative sidecar digest: moving Movies/Dune/ -> Movies/Sci-Fi/Dune/ produces 0 sidecar jobs.
+	t.Run("DirRelativeDigestStableAcrossFolderMove", func(t *testing.T) {
+		mem := storage.NewMemoryBackend()
+		movieBytes := []byte("dune-relocation-stable-bytes")
+		nfoBytes := []byte("<movie><title>Dune</title></movie>")
+		srtBytes := []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n")
+		_ = mem.Put("Movies/Dune (2024)/Dune (2024).mkv", movieBytes, t0, "")
+		_ = mem.Put("Movies/Dune (2024)/Dune (2024).nfo", nfoBytes, t0, "")
+		_ = mem.Put("Movies/Dune (2024)/Dune (2024).en.srt", srtBytes, t0, "")
+
+		repo := newMemoryRepo()
+		q := newRecordingJobQueue()
+		sc := NewScanner(repo, q, nil, ScannerConfig{Workers: 2, BatchSize: 8})
+		target := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}
+
+		st1, err := sc.ScanLibrary(ctx, target)
+		if err != nil || st1.Upserted != 1 {
+			t.Fatalf("cold scan: stats=%+v err=%v", st1, err)
+		}
+		origAsset := repo.assetsByLibPath["1:Movies/Dune (2024)/Dune (2024).mkv"]
+		origDigest := origAsset.SidecarDigest
+		// Verify SidecarStamps populated in local_ingest_hints.
+		if got := origAsset.LocalIngestHints.SidecarStamps["Movies/Dune (2024)/Dune (2024).en.srt"]; got != (SidecarFileStamp{Size: int64(len(srtBytes)), MtimeNS: t0}) {
+			t.Fatalf("missing subtitle stamp in local_ingest_hints: %+v", origAsset.LocalIngestHints.SidecarStamps)
+		}
+		if len(origAsset.LocalIngestHints.SidecarItems) != 1 ||
+			origAsset.LocalIngestHints.SidecarItems[0].SidecarStamps["Movies/Dune (2024)/Dune (2024).nfo"] != (SidecarFileStamp{Size: int64(len(nfoBytes)), MtimeNS: t0}) {
+			t.Fatalf("missing NFO stamp in local_ingest_hints.SidecarItems: %+v", origAsset.LocalIngestHints.SidecarItems)
+		}
+
+		// Move entire folder to Movies/Sci-Fi/Dune (2024)/ preserving sidecar mtimes.
+		_ = mem.Delete("Movies/Dune (2024)/Dune (2024).mkv")
+		_ = mem.Delete("Movies/Dune (2024)/Dune (2024).nfo")
+		_ = mem.Delete("Movies/Dune (2024)/Dune (2024).en.srt")
+		_ = mem.Put("Movies/Sci-Fi/Dune (2024)/Dune (2024).mkv", movieBytes, t0, "")
+		_ = mem.Put("Movies/Sci-Fi/Dune (2024)/Dune (2024).nfo", nfoBytes, t0, "")
+		_ = mem.Put("Movies/Sci-Fi/Dune (2024)/Dune (2024).en.srt", srtBytes, t0, "")
+
+		st2, err := sc.ScanLibrary(ctx, target)
+		if err != nil {
+			t.Fatalf("move scan: %v", err)
+		}
+		if st2.Relocated != 1 || st2.Upserted != 0 || st2.JobsEnqueued != 0 {
+			t.Fatalf("folder move should keep identical sidecar digest (0 redundant jobs): %+v", st2)
+		}
+		if got := repo.assetsByLibPath["1:Movies/Sci-Fi/Dune (2024)/Dune (2024).mkv"].SidecarDigest; got != origDigest {
+			t.Fatalf("moved digest = %q, want %q", got, origDigest)
+		}
+	})
+
+	// 2. Winning-slot hashing: editing tvshow.nfo does NOT invalidate episodes with their own S01E01.nfo,
+	//    while episodes without their own NFO DO refresh.
+	//    Also verifies ContainerSidecarDigestStore skips redundant Series/Season KindSidecarImport jobs
+	//    when a weekly episode arrives under unchanged show/season sidecars.
+	t.Run("WinningSlotAndContainerSidecarDigest", func(t *testing.T) {
+		mem := storage.NewMemoryBackend()
+		_ = mem.Put("TV/Andor (2022)/tvshow.nfo", []byte("<tvshow><title>Andor v1</title></tvshow>"), t0, "")
+		_ = mem.Put("TV/Andor (2022)/poster.jpg", []byte("andor-poster-v1"), t0, "")
+		_ = mem.Put("TV/Andor (2022)/Season 01/season.nfo", []byte("<season><seasonnumber>1</seasonnumber></season>"), t0, "")
+		_ = mem.Put("TV/Andor (2022)/Season 01/Andor - S01E01.mkv", []byte("ep1-bytes"), t0, "")
+		_ = mem.Put("TV/Andor (2022)/Season 01/Andor - S01E01.nfo", []byte("<episodedetails><title>Ep1</title></episodedetails>"), t0, "")
+		_ = mem.Put("TV/Andor (2022)/Season 01/Andor - S01E02.mkv", []byte("ep2-bytes"), t0, "")
+
+		repo := newMemoryRepo()
+		q := newRecordingJobQueue()
+		sc := NewScanner(repo, q, nil, ScannerConfig{Workers: 2, BatchSize: 8})
+		target := LibraryTarget{LibraryID: 1, Kind: LibraryKindTV, Backend: mem}
+
+		drainSidecarJobs := func() []MetadataImportPayload {
+			var out []MetadataImportPayload
+			for {
+				j, err := q.ClaimNext(ctx, "w", []string{jobs.KindSidecarImport}, time.Minute)
+				if err != nil || j == nil {
+					break
+				}
+				var p MetadataImportPayload
+				_ = json.Unmarshal(j.Payload, &p)
+				out = append(out, p)
+				_ = q.Complete(ctx, j.ID, "w")
+			}
+			return out
+		}
+
+		stCold, err := sc.ScanLibrary(ctx, target)
+		if err != nil || stCold.Upserted != 2 || stCold.JobsEnqueued != 2 {
+			t.Fatalf("cold tv scan: stats=%+v err=%v", stCold, err)
+		}
+		coldJobs := drainSidecarJobs()
+		if len(coldJobs) != 2 {
+			t.Fatalf("cold container jobs = %d, want 2 (series + season)", len(coldJobs))
+		}
+		for _, p := range coldJobs {
+			if len(p.SidecarStamps) == 0 {
+				t.Fatalf("expected non-empty SidecarStamps on container job %+v", p)
+			}
+		}
+
+		// Add weekly episode S01E03 with unchanged tvshow.nfo / poster.jpg / season.nfo -> 0 Series/Season jobs!
+		_ = mem.Put("TV/Andor (2022)/Season 01/Andor - S01E03.mkv", []byte("ep3-bytes"), t1, "")
+		_ = mem.Put("TV/Andor (2022)/Season 01/Andor - S01E03.nfo", []byte("<episodedetails><title>Ep3</title></episodedetails>"), t1, "")
+		stWeekly, err := sc.ScanLibrary(ctx, target)
+		if err != nil {
+			t.Fatalf("weekly episode scan: %v", err)
+		}
+		if stWeekly.Upserted != 1 || stWeekly.JobsEnqueued != 0 {
+			t.Fatalf("weekly episode with unchanged show/season sidecars should enqueue 0 container jobs, got %+v", stWeekly)
+		}
+
+		// Edit tvshow.nfo: S01E01 & S01E03 have exact-stem NFOs (rank 10), S01E02 has season.nfo (rank 25) ->
+		// ALL 3 episodes have winning slots ahead of parent tvshow.nfo (rank 55), so 0 episode jobs trigger!
+		_ = mem.Put("TV/Andor (2022)/tvshow.nfo", []byte("<tvshow><title>Andor v2 edited</title></tvshow>"), t2, "")
+		stEditShow, err := sc.ScanLibrary(ctx, target)
+		if err != nil {
+			t.Fatalf("edit tvshow.nfo scan: %v", err)
+		}
+		if stEditShow.JobsEnqueued != 0 {
+			t.Fatalf("editing lower-ranked tvshow.nfo invalidated episodes with higher-ranked NFOs: %+v", stEditShow)
+		}
+
+		// Adding S01E04 now sees the changed tvshow.nfo digest -> enqueues ONLY Series (not unchanged Season)!
+		_ = mem.Put("TV/Andor (2022)/Season 01/Andor - S01E04.mkv", []byte("ep4-bytes"), t2, "")
+		_ = mem.Put("TV/Andor (2022)/Season 01/Andor - S01E04.nfo", []byte("<episodedetails><title>Ep4</title></episodedetails>"), t2, "")
+		stAfterShowEdit, err := sc.ScanLibrary(ctx, target)
+		if err != nil {
+			t.Fatalf("scan after show edit + S01E04: %v", err)
+		}
+		if stAfterShowEdit.Upserted != 1 || stAfterShowEdit.JobsEnqueued != 1 {
+			t.Fatalf("expected 1 Series KindSidecarImport (0 Season), got %+v", stAfterShowEdit)
+		}
+		jobsAfter := drainSidecarJobs()
+		if len(jobsAfter) != 1 || jobsAfter[0].Kind != ItemKindSeries {
+			t.Fatalf("expected only Series job after tvshow.nfo edit, got %+v", jobsAfter)
+		}
+
+		// Editing S01E01.nfo (the winning slot for S01E01) DOES enqueue 1 episode KindSidecarImport with stamps.
+		_ = mem.Put("TV/Andor (2022)/Season 01/Andor - S01E01.nfo", []byte("<episodedetails><title>Ep1 v2</title></episodedetails>"), t2, "")
+		stEpEdit, err := sc.ScanLibrary(ctx, target)
+		if err != nil || stEpEdit.JobsEnqueued != 1 {
+			t.Fatalf("editing winning S01E01.nfo: stats=%+v err=%v", stEpEdit, err)
+		}
+		epJobs := drainSidecarJobs()
+		if len(epJobs) != 1 || epJobs[0].Kind != ItemKindEpisode || len(epJobs[0].SidecarStamps) == 0 {
+			t.Fatalf("unexpected episode refresh job: %+v", epJobs)
+		}
+	})
+
+	// 3. Remux with unchanged sidecars after LocalIngestRevision caught up omits SidecarItems and SidecarSubtitles.
+	t.Run("RemuxSkipsUnchangedSidecarsInLocalIngestHints", func(t *testing.T) {
+		mem := storage.NewMemoryBackend()
+		_ = mem.Put("Movies/Arrival (2016)/Arrival (2016).mkv", []byte("arrival-v1"), t0, "v1")
+		_ = mem.Put("Movies/Arrival (2016)/Arrival (2016).nfo", []byte("<movie><title>Arrival</title></movie>"), t0, "")
+		_ = mem.Put("Movies/Arrival (2016)/Arrival (2016).en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), t0, "")
+
+		repo := newMemoryRepo()
+		sc := NewScanner(repo, newRecordingJobQueue(), nil, ScannerConfig{Workers: 2, BatchSize: 8})
+		target := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}
+
+		if st, err := sc.ScanLibrary(ctx, target); err != nil || st.Upserted != 1 {
+			t.Fatalf("cold scan: stats=%+v err=%v", st, err)
+		}
+		// Simulate AssetLocalIngestSweeper completing rev 1.
+		a1 := repo.assetsByLibPath["1:Movies/Arrival (2016)/Arrival (2016).mkv"]
+		a1.LocalIngestRevision = a1.MediaRevision
+
+		// Remux media file (different size/bytes) while NFO and SRT are untouched.
+		_ = mem.Put("Movies/Arrival (2016)/Arrival (2016).mkv", []byte("arrival-v2-remuxed-larger"), t1, "v2")
+		if st, err := sc.ScanLibrary(ctx, target); err != nil || st.Upserted != 1 {
+			t.Fatalf("remux scan: stats=%+v err=%v", st, err)
+		}
+		a2 := repo.assetsByLibPath["1:Movies/Arrival (2016)/Arrival (2016).mkv"]
+		if len(a2.LocalIngestHints.SidecarItems) != 0 || len(a2.LocalIngestHints.SidecarSubtitles) != 0 {
+			t.Fatalf("remux with unchanged sidecars should omit SidecarItems and SidecarSubtitles, got %+v", a2.LocalIngestHints)
+		}
+
+		// Verify SQL preserves from_sidecar streams on equal subtitle digest and omits placeholder rows.
+		if !strings.Contains(bulkUpsertMediaAssetsSQL, "split_part(media_assets.sidecar_digest, '|', 2)") {
+			t.Fatalf("bulkUpsertMediaAssetsSQL missing subtitle digest preservation clause")
+		}
+		if rows := appendAssetStreamRows(nil, 1, &ScannedAsset{
+			RelPath:            "Movies/Arrival (2016)/Arrival (2016).mkv",
+			SidecarSubtitles:   []string{"Movies/Arrival (2016)/Arrival (2016).en.srt"},
+			SkipSubLocalIngest: true,
+		}); len(rows) != 0 {
+			t.Fatalf("expected 0 placeholder sidecar stream rows when SkipSubLocalIngest=true, got %+v", rows)
+		}
+	})
+}
+
+type statWalkCountingBackend struct {
+	storage.Backend
+	statPaths map[string]int
+	walkCalls atomic.Int64
+	mu        sync.Mutex
+}
+
+func (b *statWalkCountingBackend) OpenSeekable(context.Context, string) (storage.ReadSeekCloser, int64, error) {
+	return nil, 0, errors.New("unused")
+}
+
+func (b *statWalkCountingBackend) Stat(ctx context.Context, relPath string) (storage.FileEntry, error) {
+	b.mu.Lock()
+	if b.statPaths == nil {
+		b.statPaths = make(map[string]int)
+	}
+	b.statPaths[relPath]++
+	b.mu.Unlock()
+	return b.Backend.Stat(ctx, relPath)
+}
+
+func (b *statWalkCountingBackend) Walk(ctx context.Context, prefix, cursor string, limit int) (storage.WalkPage, error) {
+	b.walkCalls.Add(1)
+	return b.Backend.Walk(ctx, prefix, cursor, limit)
+}
+
+type remoteStatWalkCountingBackend struct {
+	storage.Backend
+	statPaths map[string]int
+	walkCalls atomic.Int64
+	mu        sync.Mutex
+}
+
+func (b *remoteStatWalkCountingBackend) Stat(ctx context.Context, relPath string) (storage.FileEntry, error) {
+	b.mu.Lock()
+	if b.statPaths == nil {
+		b.statPaths = make(map[string]int)
+	}
+	b.statPaths[relPath]++
+	b.mu.Unlock()
+	return b.Backend.Stat(ctx, relPath)
+}
+
+func (b *remoteStatWalkCountingBackend) Walk(ctx context.Context, prefix, cursor string, limit int) (storage.WalkPage, error) {
+	b.walkCalls.Add(1)
+	return b.Backend.Walk(ctx, prefix, cursor, limit)
+}
+
+func TestScanDeltaSingleStatMissingZeroStatDirDeleteAndNonRecursiveRoot(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	// 1. Local backend: ChangedPaths missing file statted once; deleted dir marks children with 0 child Stats.
+	t.Run("LocalSingleStatAndZeroStatDirDelete", func(t *testing.T) {
+		mem := storage.NewMemoryBackend()
+		_ = mem.Put("Movies/GoneOne (2024).mkv", []byte("gone-1"), t0, "")
+		for i := 1; i <= 5; i++ {
+			_ = mem.Put(fmt.Sprintf("Movies/DeletedDir/Clip %02d (2024).mkv", i), []byte(fmt.Sprintf("clip-%02d", i)), t0, "")
+		}
+		repo := newMemoryRepo()
+		sc := NewScanner(repo, nil, nil, ScannerConfig{Workers: 2, BatchSize: 8})
+		if _, err := sc.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}); err != nil {
+			t.Fatalf("seed scan: %v", err)
+		}
+
+		_ = mem.Delete("Movies/GoneOne (2024).mkv")
+		for i := 1; i <= 5; i++ {
+			_ = mem.Delete(fmt.Sprintf("Movies/DeletedDir/Clip %02d (2024).mkv", i))
+		}
+
+		spy := &statWalkCountingBackend{Backend: mem}
+		if storage.BackendProfile(spy) != storage.ProfileLocal {
+			t.Fatalf("expected ProfileLocal for spy, got %q", storage.BackendProfile(spy))
+		}
+		st, err := sc.ScanDelta(ctx, DeltaTarget{
+			LibraryID:    1,
+			Kind:         LibraryKindMovie,
+			Backend:      spy,
+			ChangedPaths: []string{"Movies/GoneOne (2024).mkv"},
+			DeletedPaths: []string{"Movies/DeletedDir"},
+		})
+		if err != nil {
+			t.Fatalf("ScanDelta local: %v", err)
+		}
+		if st.MarkedMissing != 6 {
+			t.Fatalf("MarkedMissing = %d, want 6", st.MarkedMissing)
+		}
+		if got := spy.statPaths["Movies/GoneOne (2024).mkv"]; got != 1 {
+			t.Fatalf("missing ChangedPath statted %d times, want 1", got)
+		}
+		for i := 1; i <= 5; i++ {
+			child := fmt.Sprintf("Movies/DeletedDir/Clip %02d (2024).mkv", i)
+			if got := spy.statPaths[child]; got != 0 {
+				t.Fatalf("deleted local dir child %s statted %d times, want 0", child, got)
+			}
+		}
+	})
+
+	// 2. Remote backend: deleted empty directory issues 1 Walk(d, "", 1) and 0 per-asset Stat calls.
+	t.Run("RemoteDeletedDirSingleWalkZeroChildStats", func(t *testing.T) {
+		mem := storage.NewMemoryBackend()
+		for i := 1; i <= 4; i++ {
+			_ = mem.Put(fmt.Sprintf("Shows/GoneShow/S01E%02d.mkv", i), []byte(fmt.Sprintf("ep-%02d", i)), t0, "")
+		}
+		repo := newMemoryRepo()
+		sc := NewScanner(repo, nil, nil, ScannerConfig{Workers: 2, BatchSize: 8})
+		if _, err := sc.ScanLibrary(ctx, LibraryTarget{LibraryID: 1, Kind: LibraryKindTV, Backend: mem}); err != nil {
+			t.Fatalf("seed scan: %v", err)
+		}
+		for i := 1; i <= 4; i++ {
+			_ = mem.Delete(fmt.Sprintf("Shows/GoneShow/S01E%02d.mkv", i))
+		}
+
+		remoteSpy := &remoteStatWalkCountingBackend{Backend: mem}
+		if storage.BackendProfile(remoteSpy) != storage.ProfileRemoteObject {
+			t.Fatalf("expected ProfileRemoteObject, got %q", storage.BackendProfile(remoteSpy))
+		}
+		st, err := sc.ScanDelta(ctx, DeltaTarget{
+			LibraryID:    1,
+			Kind:         LibraryKindTV,
+			Backend:      remoteSpy,
+			DeletedPaths: []string{"Shows/GoneShow"},
+		})
+		if err != nil {
+			t.Fatalf("ScanDelta remote: %v", err)
+		}
+		if st.MarkedMissing != 4 {
+			t.Fatalf("MarkedMissing = %d, want 4", st.MarkedMissing)
+		}
+		if remoteSpy.walkCalls.Load() != 1 {
+			t.Fatalf("remote Walk calls = %d, want 1", remoteSpy.walkCalls.Load())
+		}
+		for i := 1; i <= 4; i++ {
+			child := fmt.Sprintf("Shows/GoneShow/S01E%02d.mkv", i)
+			if got := remoteSpy.statPaths[child]; got != 0 {
+				t.Fatalf("deleted remote child %s statted %d times, want 0", child, got)
+			}
+		}
+	})
+
+	// 3. Root-level media change on local FilteredStreamWalker skips unrelated root movies and subdirs.
+	t.Run("LocalRootMediaDeltaUsesNonRecursiveFilteredWalk", func(t *testing.T) {
+		mem := storage.NewMemoryBackend()
+		_ = mem.Put("Target (2024).mkv", []byte("target-bytes"), t0, "")
+		_ = mem.Put("Target (2024).en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), t0, "")
+		for i := 1; i <= 20; i++ {
+			_ = mem.Put(fmt.Sprintf("Unrelated %02d (2024).mkv", i), []byte(fmt.Sprintf("unrel-%02d", i)), t0, "")
+		}
+		_ = mem.Put("SubDir/Nested (2024).mkv", []byte("nested-bytes"), t0, "")
+
+		spy := &filteredStreamDirSpyBackend{MemoryBackend: mem}
+		repo := newMemoryRepo()
+		sc := NewScanner(repo, newRecordingJobQueue(), nil, ScannerConfig{Workers: 2, BatchSize: 8})
+		st, err := sc.ScanDelta(ctx, DeltaTarget{
+			LibraryID:    1,
+			Kind:         LibraryKindMovie,
+			Backend:      spy,
+			ChangedPaths: []string{"Target (2024).mkv"},
+		})
+		if err != nil {
+			t.Fatalf("ScanDelta root: %v", err)
+		}
+		if st.Upserted != 1 {
+			t.Fatalf("Upserted = %d, want 1", st.Upserted)
+		}
+		if spy.gotDirFilter == nil || spy.gotDirFilter("SubDir") {
+			t.Fatal("expected non-recursive DirFilter returning false for subdirectories")
+		}
+		for _, name := range spy.stattedNames {
+			if strings.HasPrefix(name, "Unrelated ") || strings.HasPrefix(name, "SubDir/") {
+				t.Fatalf("root delta should not stat unrelated/nested file %q (got %v)", name, spy.stattedNames)
+			}
+		}
+		a := repo.assetsByLibPath["1:Target (2024).mkv"]
+		if a == nil || !slices.Equal(a.SidecarSubtitles, []string{"Target (2024).en.srt"}) {
+			t.Fatalf("root delta did not attach sibling subtitle: %+v", a)
+		}
+	})
+}
+
+type joinFreeAndCountingRepo struct {
+	*memoryRepo
+	resolveCalls     atomic.Int64
+	countActiveCalls atomic.Int64
+	activePageCalls  atomic.Int64
+}
+
+func (r *joinFreeAndCountingRepo) LoadExistingAssetsByPaths(ctx context.Context, libraryID int64, relPaths []string) (map[string]ExistingAsset, error) {
+	out, err := r.memoryRepo.LoadExistingAssetsByPaths(ctx, libraryID, relPaths)
+	for k, v := range out {
+		v.ItemID = 0 // Simulate join-free PGRepository lookup.
+		out[k] = v
+	}
+	return out, err
+}
+
+func (r *joinFreeAndCountingRepo) ResolveAssetPrimaryItemIDs(ctx context.Context, assetIDs []int64) (map[int64]int64, error) {
+	r.resolveCalls.Add(1)
+	return r.memoryRepo.ResolveAssetPrimaryItemIDs(ctx, assetIDs)
+}
+
+func (r *joinFreeAndCountingRepo) CountActiveAssets(_ context.Context, libraryID int64) (int64, error) {
+	r.countActiveCalls.Add(1)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var n int64
+	for _, a := range r.assetsByLibPath {
+		if a.LibraryID == libraryID && isAssetActive(a.Status) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (r *joinFreeAndCountingRepo) LoadActiveAssetsPage(ctx context.Context, libraryID int64, afterRelPath string, limit int) (ActiveAssetPage, error) {
+	r.activePageCalls.Add(1)
+	return r.memoryRepo.LoadActiveAssetsPage(ctx, libraryID, afterRelPath, limit)
+}
+
+func TestUnchangedRescanJoinFreeLazyItemResolveAndCountActiveShortCircuit(t *testing.T) {
+	// Verify PGRepository SQL constants for LoadExistingAssetsByPaths/Page have zero joins.
+	if strings.Contains(existingAssetBareSelectPrefixSQL, "JOIN") {
+		t.Fatalf("existingAssetBareSelectPrefixSQL must be join-free:\n%s", existingAssetBareSelectPrefixSQL)
+	}
+	if !strings.Contains(existingAssetBareColumnsSQL, "a.probe_source") || !strings.Contains(existingAssetBareColumnsSQL, "a.local_ingest_revision") {
+		t.Fatalf("existingAssetBareColumnsSQL missing probe_source/local_ingest_revision:\n%s", existingAssetBareColumnsSQL)
+	}
+
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixNano()
+	t1 := t0 + int64(time.Minute)
+
+	mem := storage.NewMemoryBackend()
+	for i := 1; i <= 5; i++ {
+		_ = mem.Put(fmt.Sprintf("Movies/Film %02d (2024)/Film %02d (2024).mkv", i, i), []byte(fmt.Sprintf("film-%02d", i)), t0, "")
+	}
+
+	repo := &joinFreeAndCountingRepo{memoryRepo: newMemoryRepo()}
+	q := newRecordingJobQueue()
+	sc := NewScanner(repo, q, nil, ScannerConfig{Workers: 2, BatchSize: 8, DBPageSize: 2})
+	target := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}
+
+	if st, err := sc.ScanLibrary(ctx, target); err != nil || st.Upserted != 5 {
+		t.Fatalf("cold scan: stats=%+v err=%v", st, err)
+	}
+
+	// 1. Unchanged full rescan: 0 ResolveAssetPrimaryItemIDs calls, 1 CountActiveAssets call, 0 LoadActiveAssetsPage calls!
+	repo.resolveCalls.Store(0)
+	repo.countActiveCalls.Store(0)
+	repo.activePageCalls.Store(0)
+	stWarm, err := sc.ScanLibrary(ctx, target)
+	if err != nil || stWarm.UnchangedSkipped != 5 || stWarm.JobsEnqueued != 0 || !stWarm.CompleteEnumeration {
+		t.Fatalf("warm scan: stats=%+v err=%v", stWarm, err)
+	}
+	if repo.resolveCalls.Load() != 0 {
+		t.Fatalf("unchanged rescan resolved ItemIDs %d times, want 0", repo.resolveCalls.Load())
+	}
+	if repo.countActiveCalls.Load() != 1 || repo.activePageCalls.Load() != 0 {
+		t.Fatalf("expected CountActiveAssets=1 and LoadActiveAssetsPage=0, got count=%d pages=%d",
+			repo.countActiveCalls.Load(), repo.activePageCalls.Load())
+	}
+
+	// 2. Add a sidecar to 1 unchanged movie: resolves ItemID lazily in 1 batch and enqueues 1 job!
+	_ = mem.Put("Movies/Film 02 (2024)/Film 02 (2024).en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nSub\n"), t1, "")
+	repo.resolveCalls.Store(0)
+	repo.activePageCalls.Store(0)
+	stSub, err := sc.ScanLibrary(ctx, target)
+	if err != nil || stSub.JobsEnqueued != 1 {
+		t.Fatalf("sidecar add scan: stats=%+v err=%v", stSub, err)
+	}
+	if repo.resolveCalls.Load() != 1 || repo.activePageCalls.Load() != 0 {
+		t.Fatalf("expected ResolveAssetPrimaryItemIDs=1 and LoadActiveAssetsPage=0, got resolve=%d pages=%d",
+			repo.resolveCalls.Load(), repo.activePageCalls.Load())
+	}
+
+	// 3. Delete 1 file: CountActiveAssets (5) != seenIDs (4) -> falls back to LoadActiveAssetsPage and marks missing!
+	_ = mem.Delete("Movies/Film 05 (2024)/Film 05 (2024).mkv")
+	repo.activePageCalls.Store(0)
+	stDel, err := sc.ScanLibrary(ctx, target)
+	if err != nil || stDel.MarkedMissing != 1 {
+		t.Fatalf("delete scan: stats=%+v err=%v", stDel, err)
+	}
+	if repo.activePageCalls.Load() == 0 {
+		t.Fatal("expected paged LoadActiveAssetsPage sweep when active count != seen count")
+	}
+}
+

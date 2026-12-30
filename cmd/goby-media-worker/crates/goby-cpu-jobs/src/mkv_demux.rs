@@ -20,9 +20,9 @@ use goby_mediaframe::{
 use crate::demux_cache::{
     canonical_timescale_from_rational, encode_base64, normalize_lang, partition_segments,
     read_coalesced_extents, read_exact_at, read_range_at, rescale_ticks, BufferedPread,
-    FastRemuxError, GbraPushError, GbraV1Builder, DEFAULT_GRID_MS, GBRA_CODEC_AC3, GBRA_CODEC_DTS,
-    GBRA_CODEC_EAC3, GBRA_CODEC_FLAC, GBRA_CODEC_MLP, GBRA_CODEC_TRUEHD, GBRA_CODEC_UNKNOWN,
-    MAX_GBRA_CODEC_CFG,
+    FastRemuxError, GbraPushError, GbraV1Builder, PreadSource, DEFAULT_GRID_MS, GBRA_CODEC_AC3,
+    GBRA_CODEC_DTS, GBRA_CODEC_EAC3, GBRA_CODEC_FLAC, GBRA_CODEC_MLP, GBRA_CODEC_TRUEHD,
+    GBRA_CODEC_UNKNOWN, MAX_GBRA_CODEC_CFG,
 };
 
 // EBML / Matroska Element IDs
@@ -410,7 +410,7 @@ pub struct ParsedMkv {
 impl ParsedMkv {
     /// Parses EBML header, `SeekHead`, `Info`, `Tracks`, and `Cues` via `pread`
     /// without scanning media Clusters.
-    pub fn parse(file: &File, file_size: u64) -> Result<Self, MkvError> {
+    pub fn parse<S: PreadSource + ?Sized>(file: &S, file_size: u64) -> Result<Self, MkvError> {
         let mut reader = BufferedPread::new(file, file_size, 0, 64 * 1024);
 
         // 1. Parse EBML Header
@@ -1917,9 +1917,9 @@ impl ParsedMkv {
     /// skipping all non-keyframe video blocks and non-target tracks with zero
     /// payload I/O.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sample_cluster_keyframe_and_audio<F>(
+    pub(crate) fn sample_cluster_keyframe_and_audio<S: PreadSource + ?Sized, F>(
         &self,
-        file: &File,
+        file: &S,
         cluster_offset: u64,
         video_track: &MkvTrack,
         need_video: bool,
@@ -3115,7 +3115,9 @@ pub fn read_vint_sint(data: &[u8]) -> Option<(i64, usize)> {
     Some(((uval as i64) - bias, len))
 }
 
-fn read_elem_hdr(reader: &mut BufferedPread<'_>) -> Result<(u32, Option<u64>), MkvError> {
+fn read_elem_hdr<S: PreadSource + ?Sized>(
+    reader: &mut BufferedPread<'_, S>,
+) -> Result<(u32, Option<u64>), MkvError> {
     let peek = reader.peek(12)?;
     if peek.is_empty() {
         return Err(MkvError::Eof);
@@ -3127,8 +3129,8 @@ fn read_elem_hdr(reader: &mut BufferedPread<'_>) -> Result<(u32, Option<u64>), M
     Ok((id, size))
 }
 
-fn read_element_body_at(
-    file: &File,
+fn read_element_body_at<S: PreadSource + ?Sized>(
+    file: &S,
     file_size: u64,
     offset: u64,
     want_id: u32,
@@ -3683,8 +3685,8 @@ fn parse_mkv_mastering_metadata(body: &[u8]) -> Option<[u8; 24]> {
 /// Walks Matroska `Attachments -> AttachedFile` metadata via a small 4 KiB
 /// `BufferedPread` window, recording exact `(data_offset, data_len)` spans for
 /// `FileData` while immediately seeking past every payload with zero font I/O.
-fn parse_attachments_meta(
-    file: &File,
+fn parse_attachments_meta<S: PreadSource + ?Sized>(
+    file: &S,
     file_size: u64,
     body_off: u64,
     elem_end: u64,
@@ -4017,8 +4019,8 @@ enum BlockGroupPeek {
 /// (leaving `reader` at `group_end`), `NotTarget` for other tracks (leaving
 /// `reader` at `group_end`), or `NeedsFullRead` (restoring `reader` to
 /// `group_start`) for laced or malformed groups.
-fn peek_block_group_extent_meta(
-    reader: &mut BufferedPread<'_>,
+fn peek_block_group_extent_meta<S: PreadSource + ?Sized>(
+    reader: &mut BufferedPread<'_, S>,
     group_start: u64,
     group_end: u64,
     target_track_number: u64,
@@ -4119,8 +4121,8 @@ struct ParsedBlockGroup<'a> {
 /// without reading the block payload into memory. Always leaves `reader` positioned
 /// at `group_start` so matching groups can be read intact while non-matching groups
 /// can be skipped directly to `group_end`.
-fn peek_block_group_track_number(
-    reader: &mut BufferedPread<'_>,
+fn peek_block_group_track_number<S: PreadSource + ?Sized>(
+    reader: &mut BufferedPread<'_, S>,
     group_start: u64,
     group_end: u64,
 ) -> io::Result<Option<u64>> {

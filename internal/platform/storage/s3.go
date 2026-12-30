@@ -26,9 +26,11 @@ import (
 )
 
 var (
-	_ Backend      = (*S3Backend)(nil)
-	_ StreamWalker = (*S3Backend)(nil)
-	_ DirReader    = (*S3Backend)(nil)
+	_ Backend              = (*S3Backend)(nil)
+	_ StreamWalker         = (*S3Backend)(nil)
+	_ FilteredStreamWalker = (*S3Backend)(nil)
+	_ DirReader            = (*S3Backend)(nil)
+	_ SizedReaderAtOpener  = (*S3Backend)(nil)
 )
 
 const (
@@ -383,6 +385,13 @@ func (b *S3Backend) Walk(ctx context.Context, prefix, cursor string, pageSize in
 // WalkStream streams all matching regular objects in deterministic UTF-8
 // lexical order across paginated ListObjectsV2 responses.
 func (b *S3Backend) WalkStream(ctx context.Context, prefix string, fn func(FileEntry) error) error {
+	return b.WalkStreamFiltered(ctx, prefix, WalkOptions{}, fn)
+}
+
+// WalkStreamFiltered streams regular objects in deterministic UTF-8 lexical
+// order, skipping any object whose basename fails opts.NameFilter or whose
+// directory segments fail opts.DirFilter.
+func (b *S3Backend) WalkStreamFiltered(ctx context.Context, prefix string, opts WalkOptions, fn func(FileEntry) error) error {
 	if fn == nil {
 		return nil
 	}
@@ -421,7 +430,7 @@ func (b *S3Backend) WalkStream(ctx context.Context, prefix string, fn func(FileE
 			if decErr != nil {
 				return decErr
 			}
-			if !ok {
+			if !ok || !matchesWalkFilters(entry.RelPath, opts) {
 				continue
 			}
 			if err := fn(entry); err != nil {
@@ -430,6 +439,30 @@ func (b *S3Backend) WalkStream(ctx context.Context, prefix string, fn func(FileE
 		}
 	}
 	return nil
+}
+
+func matchesWalkFilters(relPath string, opts WalkOptions) bool {
+	if opts.NameFilter == nil && opts.DirFilter == nil {
+		return true
+	}
+	slash := strings.LastIndexByte(relPath, '/')
+	if opts.NameFilter != nil {
+		base := relPath
+		if slash >= 0 {
+			base = relPath[slash+1:]
+		}
+		if !opts.NameFilter(base) {
+			return false
+		}
+	}
+	if opts.DirFilter != nil && slash > 0 {
+		for seg := range strings.SplitSeq(relPath[:slash], "/") {
+			if !opts.DirFilter(seg) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ReadDir lists immediate non-directory objects under relDir ("" or "." for the
@@ -600,11 +633,46 @@ func (b *S3Backend) OpenRange(ctx context.Context, relPath string, offset, lengt
 	return out.Body, nil
 }
 
+// OpenReaderAtWithSize returns a ReaderAtCloser backed by bounded S3 Range GETs
+// using a caller-known object size without issuing an extra HeadObject request.
+func (b *S3Backend) OpenReaderAtWithSize(ctx context.Context, relPath string, size int64) (ReaderAtCloser, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := CheckOriginContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative object size %d", ErrInvalidPath, size)
+	}
+	clean, err := CleanRelPath(relPath)
+	if err != nil {
+		return nil, err
+	}
+	return &rangeReaderAt{
+		ctx:     ctx,
+		backend: b,
+		relPath: clean,
+		size:    size,
+	}, nil
+}
+
 // OpenReaderAt returns a ReaderAtCloser backed by bounded S3 Range GETs along
-// with the authoritative object size from Stat.
+// with the object size, reusing KnownSizeFromContext when provided to avoid an
+// extra HeadObject round-trip.
 func (b *S3Backend) OpenReaderAt(ctx context.Context, relPath string) (ReaderAtCloser, int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if size, ok := KnownSizeFromContext(ctx); ok {
+		ra, err := b.OpenReaderAtWithSize(ctx, relPath, size)
+		if err != nil {
+			return nil, 0, err
+		}
+		return ra, size, nil
 	}
 	if err := CheckOriginContext(ctx); err != nil {
 		return nil, 0, err

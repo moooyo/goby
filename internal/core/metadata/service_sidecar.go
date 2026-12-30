@@ -3,17 +3,45 @@ package metadata
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"path"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/sidecar"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 type sidecarArtworkSlot struct {
 	slot       string
 	candidates []string
+}
+
+type sidecarNFOCacheKey struct {
+	backend   storage.Backend
+	relPath   string
+	codecName string
+	size      int64
+	mtimeNS   int64
+}
+
+type sidecarArtworkCacheKey struct {
+	store   blob.Store
+	backend storage.Backend
+	relPath string
+	size    int64
+	mtimeNS int64
+}
+
+// SidecarFileStamp carries the scanner-observed file size and mtime for a
+// sidecar path so Service can safely cache decoded NFOs and imported artwork
+// blob keys across episodes/tracks sharing folder-level sidecars.
+type SidecarFileStamp struct {
+	Size    int64
+	MtimeNS int64
 }
 
 // SidecarHints carries pre-discovered sidecar relative paths from a scanner
@@ -26,6 +54,7 @@ type SidecarHints struct {
 	MetadataPaths []string
 	PosterPaths   []string
 	BackdropPaths []string
+	FileStamps    map[string]SidecarFileStamp
 }
 
 func (h SidecarHints) hasHints() bool {
@@ -83,51 +112,116 @@ func (s *Service) ImportSidecarWithHints(
 		return StoredMetadata{}, fmt.Errorf("%w: no sidecars adjacent to %q", ErrNotFound, cleanPath)
 	}
 
-	existing, err := s.loadOrEmpty(ctx, itemID)
+	lockedFields, existingArtwork, err := s.loadImportPrecheck(ctx, itemID)
 	if err != nil {
 		return StoredMetadata{}, err
 	}
+	artworkLocked := isFieldLocked(lockedFields, "artwork")
 
 	var (
-		incoming      metacodec.CanonicalMetadata
-		foundMetadata bool
-		rawArtwork    = make(map[string][]byte)
+		metaCands     []string
+		posterCands   []string
+		backdropCands []string
+	)
+	if useHints {
+		metaCands = hints.MetadataPaths
+		if !artworkLocked {
+			posterCands = hints.PosterPaths
+			backdropCands = hints.BackdropPaths
+		}
+	} else {
+		metaCands, posterCands, backdropCands, err = discoverUnhintedSidecars(ctx, backend, cleanPath, artworkLocked)
+		if err != nil {
+			return StoredMetadata{}, err
+		}
+	}
+
+	if len(metaCands) == 0 && len(posterCands) == 0 && len(backdropCands) == 0 {
+		return StoredMetadata{}, fmt.Errorf("%w: no sidecars adjacent to %q", ErrNotFound, cleanPath)
+	}
+
+	var (
+		incoming          metacodec.CanonicalMetadata
+		foundMetadata     bool
+		rawArtwork        = make(map[string][]byte)
+		rawArtworkPaths   = make(map[string]string)
+		cachedArtworkKeys = make(map[string]string)
+		artStore          = s.scrapedArtworkStore()
 	)
 
-	if useHints {
-		for _, metaPath := range hints.MetadataPaths {
-			codecName := sidecarCodecForPath(metaPath)
-			codec, ok := s.registry.Get(codecName)
-			if !ok {
-				return StoredMetadata{}, fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, codecName)
-			}
-			rc, openErr := backend.OpenRange(ctx, metaPath, 0, 0)
-			if openErr != nil {
-				if errors.Is(openErr, storage.ErrNotFound) {
-					continue
-				}
-				return StoredMetadata{}, fmt.Errorf("metadata: open sidecar %q: %w", metaPath, openErr)
-			}
-			decoded, decErr := codec.Decode(rc)
-			_ = rc.Close()
-			if decErr != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", metaPath, decErr)
-			}
-			// Trust boundary: untrusted sidecar documents must never overwrite
-			// internal catalog identity keys or inject arbitrary BlobStore keys/URLs.
-			decoded.CanonicalKey = ""
-			decoded.Artwork = nil
-			incoming = decoded
-			foundMetadata = true
-			break
+	for _, metaPath := range metaCands {
+		codecName := sidecarCodecForPath(metaPath)
+		codec, ok := s.registry.Get(codecName)
+		if !ok {
+			return StoredMetadata{}, fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, codecName)
 		}
+		stamp, hasStamp := sidecarValidStamp(hints.FileStamps, metaPath)
+		if hasStamp {
+			cacheKey := sidecarNFOCacheKey{
+				backend:   backend,
+				relPath:   metaPath,
+				codecName: codecName,
+				size:      stamp.Size,
+				mtimeNS:   stamp.MtimeNS,
+			}
+			if cached, hit := s.nfoCache.Get(cacheKey); hit {
+				incoming = cached.Clone()
+				foundMetadata = true
+				break
+			}
+		}
+		rc, openErr := backend.OpenRange(ctx, metaPath, 0, 0)
+		if openErr != nil {
+			if errors.Is(openErr, storage.ErrNotFound) {
+				continue
+			}
+			return StoredMetadata{}, fmt.Errorf("metadata: open sidecar %q: %w", metaPath, openErr)
+		}
+		decoded, decErr := codec.Decode(rc)
+		_ = rc.Close()
+		if decErr != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", metaPath, decErr)
+		}
+		// Trust boundary: untrusted sidecar documents must never overwrite
+		// internal catalog identity keys or inject arbitrary BlobStore keys/URLs.
+		decoded.CanonicalKey = ""
+		decoded.Artwork = nil
+		if hasStamp {
+			s.nfoCache.Put(sidecarNFOCacheKey{
+				backend:   backend,
+				relPath:   metaPath,
+				codecName: codecName,
+				size:      stamp.Size,
+				mtimeNS:   stamp.MtimeNS,
+			}, decoded.Clone())
+		}
+		incoming = decoded
+		foundMetadata = true
+		break
+	}
 
-		hintedArtwork := []sidecarArtworkSlot{
-			{slot: "poster", candidates: hints.PosterPaths},
-			{slot: "backdrop", candidates: hints.BackdropPaths},
+	if !artworkLocked {
+		artworkSlots := []sidecarArtworkSlot{
+			{slot: sidecar.SlotPoster.Name(), candidates: posterCands},
+			{slot: sidecar.SlotBackdrop.Name(), candidates: backdropCands},
 		}
-		for _, slotDef := range hintedArtwork {
+		// Read and validate all discovered sidecar artwork before committing any
+		// blobs or repository state.
+		for _, slotDef := range artworkSlots {
 			for _, candPath := range slotDef.candidates {
+				if stamp, hasStamp := sidecarValidStamp(hints.FileStamps, candPath); hasStamp && artStore != nil {
+					artKey := sidecarArtworkCacheKey{
+						store:   artStore,
+						backend: backend,
+						relPath: candPath,
+						size:    stamp.Size,
+						mtimeNS: stamp.MtimeNS,
+					}
+					if cachedBlobKey, hit := s.sidecarArtCache.Get(artKey); hit && blob.IsValidKey(cachedBlobKey) {
+						cachedArtworkKeys[slotDef.slot] = cachedBlobKey
+						break
+					}
+				}
 				raw, readErr := readBoundedSidecar(ctx, backend, candPath, maxArtworkBytes)
 				if readErr != nil {
 					if errors.Is(readErr, storage.ErrNotFound) {
@@ -139,96 +233,56 @@ func (s *Service) ImportSidecarWithHints(
 					return StoredMetadata{}, fmt.Errorf("metadata: artwork %q: %w", candPath, err)
 				}
 				rawArtwork[slotDef.slot] = raw
-				break
-			}
-		}
-	} else {
-		for _, candPath := range sidecar.MetadataCandidates(cleanPath) {
-			exists, err := sidecarFileExists(ctx, backend, candPath)
-			if err != nil {
-				return StoredMetadata{}, err
-			}
-			if !exists {
-				continue
-			}
-			codecName := sidecarCodecForPath(candPath)
-			codec, ok := s.registry.Get(codecName)
-			if !ok {
-				return StoredMetadata{}, fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, codecName)
-			}
-			rc, err := backend.OpenRange(ctx, candPath, 0, 0)
-			if err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: open sidecar %q: %w", candPath, err)
-			}
-			decoded, decErr := codec.Decode(rc)
-			_ = rc.Close()
-			if decErr != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", candPath, decErr)
-			}
-			// Trust boundary: untrusted sidecar documents must never overwrite
-			// internal catalog identity keys or inject arbitrary BlobStore keys/URLs.
-			decoded.CanonicalKey = ""
-			decoded.Artwork = nil
-			incoming = decoded
-			foundMetadata = true
-			break
-		}
-
-		artworkSlots := []sidecarArtworkSlot{
-			{
-				slot:       sidecar.SlotPoster.Name(),
-				candidates: sidecar.PosterCandidates(cleanPath),
-			},
-			{
-				slot:       sidecar.SlotBackdrop.Name(),
-				candidates: sidecar.BackdropCandidates(cleanPath),
-			},
-		}
-
-		// Read and validate all discovered sidecar artwork before committing any
-		// blobs or repository state.
-		for _, slotDef := range artworkSlots {
-			for _, candPath := range slotDef.candidates {
-				exists, err := sidecarFileExists(ctx, backend, candPath)
-				if err != nil {
-					return StoredMetadata{}, err
-				}
-				if !exists {
-					continue
-				}
-				raw, err := readBoundedSidecar(ctx, backend, candPath, maxArtworkBytes)
-				if err != nil {
-					return StoredMetadata{}, fmt.Errorf("metadata: read artwork %q: %w", candPath, err)
-				}
-				if _, err := DetectImageFormat(raw); err != nil {
-					return StoredMetadata{}, fmt.Errorf("metadata: artwork %q: %w", candPath, err)
-				}
-				rawArtwork[slotDef.slot] = raw
+				rawArtworkPaths[slotDef.slot] = candPath
 				break
 			}
 		}
 	}
 
-	if !foundMetadata && len(rawArtwork) == 0 {
+	if !foundMetadata && len(rawArtwork) == 0 && len(cachedArtworkKeys) == 0 {
 		return StoredMetadata{}, fmt.Errorf("%w: no sidecars adjacent to %q", ErrNotFound, cleanPath)
 	}
 
 	// Write-before-commit: store validated artwork into blob.Store before entering
 	// the transactional metadata update so disk/network I/O never holds DB locks.
-	if len(rawArtwork) > 0 && !isFieldLocked(existing.LockedFields, "artwork") {
-		artStore := s.scrapedArtworkStore()
-		if artStore == nil {
+	if !artworkLocked && (len(rawArtwork) > 0 || len(cachedArtworkKeys) > 0) {
+		if len(rawArtwork) > 0 && artStore == nil {
 			return StoredMetadata{}, errors.New("metadata: nil blob store")
 		}
-		if incoming.Artwork == nil {
-			incoming.Artwork = make(map[string]string, len(rawArtwork))
+		incoming.Artwork = make(map[string]string, len(rawArtwork)+len(cachedArtworkKeys))
+		for slot, key := range cachedArtworkKeys {
+			incoming.Artwork[slot] = key
 		}
 		for _, slot := range sortedMapKeys(rawArtwork) {
-			key, _, err := artStore.Put(ctx, bytes.NewReader(rawArtwork[slot]))
-			if err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: store artwork %q: %w", slot, err)
+			data := rawArtwork[slot]
+			sum := sha256.Sum256(data)
+			computedKey := hex.EncodeToString(sum[:])
+
+			var key string
+			if existingArtwork[slot] == computedKey {
+				if _, statErr := artStore.Stat(ctx, computedKey); statErr == nil {
+					key = computedKey
+				}
+			}
+			if key == "" {
+				var putErr error
+				key, _, putErr = artStore.Put(ctx, bytes.NewReader(data))
+				if putErr != nil {
+					return StoredMetadata{}, fmt.Errorf("metadata: store artwork %q: %w", slot, putErr)
+				}
 			}
 			incoming.Artwork[slot] = key
+			if candPath := rawArtworkPaths[slot]; candPath != "" {
+				if stamp, hasStamp := sidecarValidStamp(hints.FileStamps, candPath); hasStamp {
+					s.sidecarArtCache.Put(sidecarArtworkCacheKey{
+						store:   artStore,
+						backend: backend,
+						relPath: candPath,
+						size:    stamp.Size,
+						mtimeNS: stamp.MtimeNS,
+					}, key)
+				}
+			}
 		}
 	}
 
@@ -236,6 +290,105 @@ func (s *Service) ImportSidecarWithHints(
 		merged := metacodec.ApplyWithLocks(latest.Canonical, incoming, latest.LockedFields)
 		return merged, latest.LockedFields, nil
 	})
+}
+
+func (s *Service) loadImportPrecheck(ctx context.Context, itemID int64) ([]string, map[string]string, error) {
+	if reader, ok := s.repo.(ImportPrecheckReader); ok {
+		locked, artwork, err := reader.GetImportPrecheck(ctx, itemID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil, nil, nil
+			}
+			return nil, nil, err
+		}
+		return locked, artwork, nil
+	}
+	existing, err := s.loadOrEmpty(ctx, itemID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return existing.LockedFields, existing.Canonical.Artwork, nil
+}
+
+func sidecarValidStamp(stamps map[string]SidecarFileStamp, relPath string) (SidecarFileStamp, bool) {
+	if len(stamps) == 0 {
+		return SidecarFileStamp{}, false
+	}
+	st, ok := stamps[relPath]
+	if !ok || (st.Size <= 0 && st.MtimeNS <= 0) {
+		return SidecarFileStamp{}, false
+	}
+	return st, true
+}
+
+func discoverUnhintedSidecars(
+	ctx context.Context,
+	backend storage.Backend,
+	cleanPath string,
+	artworkLocked bool,
+) (metaCands, posterCands, backdropCands []string, err error) {
+	metaCands = sidecar.MetadataCandidates(cleanPath)
+	if !artworkLocked {
+		posterCands = sidecar.PosterCandidates(cleanPath)
+		backdropCands = sidecar.BackdropCandidates(cleanPath)
+	}
+
+	dirReader, ok := backend.(storage.DirReader)
+	if !ok {
+		return metaCands, posterCands, backdropCands, nil
+	}
+
+	dirs := make([]string, 0, 2)
+	seenDirs := make(map[string]struct{}, 2)
+	addDirs := func(paths []string) {
+		for _, p := range paths {
+			d := path.Dir(p)
+			if d == "." {
+				d = ""
+			}
+			if _, seen := seenDirs[d]; !seen {
+				seenDirs[d] = struct{}{}
+				dirs = append(dirs, d)
+			}
+		}
+	}
+	addDirs(metaCands)
+	addDirs(posterCands)
+	addDirs(backdropCands)
+
+	existingFiles := make(map[string]struct{}, 16)
+	for _, d := range dirs {
+		entries, readErr := dirReader.ReadDir(ctx, d)
+		if readErr != nil {
+			if errors.Is(readErr, storage.ErrNotFound) {
+				continue
+			}
+			return nil, nil, nil, fmt.Errorf("metadata: list sidecar dir %q: %w", d, readErr)
+		}
+		for _, e := range entries {
+			if !e.IsDir {
+				existingFiles[e.RelPath] = struct{}{}
+			}
+		}
+	}
+
+	return filterExistingPaths(metaCands, existingFiles),
+		filterExistingPaths(posterCands, existingFiles),
+		filterExistingPaths(backdropCands, existingFiles),
+		nil
+}
+
+func filterExistingPaths(cands []string, existing map[string]struct{}) []string {
+	if len(cands) == 0 || len(existing) == 0 {
+		return nil
+	}
+	var out []string
+	for _, p := range cands {
+		if _, ok := existing[p]; ok {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // UpdateManual applies an administrator's manual metadata edit and appends
