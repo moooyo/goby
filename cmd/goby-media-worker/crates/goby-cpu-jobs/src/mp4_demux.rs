@@ -177,6 +177,9 @@ pub struct Mp4Track {
     pub sample_count: u32,
     /// First non-zero `stts` sample delta extracted in O(1) without expanding `samples`.
     first_stts_delta: u32,
+    /// True when `stts` sample deltas indicate variable frame rate (>5% divergence
+    /// between nominal and average frame rate or >120 fps timebase).
+    pub is_vfr: bool,
     /// Raw `stbl` child bytes retained for lazy per-track expansion via `OnceLock`,
     /// reclaimed immediately upon expansion so `raw_stbl` and `Mp4SampleTable` are
     /// never held in RAM simultaneously.
@@ -216,6 +219,26 @@ impl Mp4Track {
         let mdhd_ts = self.mdhd_timescale.max(1) as u64;
         let pts = sample.dts.saturating_add(i64::from(sample.pts_offset));
         rescale_ticks(pts, 1, mdhd_ts, 1, 1000).max(0)
+    }
+
+    /// Computes average video frame rate from `mdhd` duration + `stsz` sample count,
+    /// falling back to `first_stts_delta` when track duration is unset.
+    pub(crate) fn frame_rate_fps(&self) -> f32 {
+        if self.kind != Mp4TrackKind::Video || self.mdhd_timescale == 0 {
+            return 0.0;
+        }
+        let val = if self.sample_count > 0 && self.duration_ticks > 0 {
+            (self.sample_count as f64) * (self.mdhd_timescale as f64) / (self.duration_ticks as f64)
+        } else if self.first_stts_delta > 0 {
+            (self.mdhd_timescale as f64) / (self.first_stts_delta as f64)
+        } else {
+            0.0
+        };
+        if val.is_finite() && val > 0.0 && val <= 1000.0 {
+            val as f32
+        } else {
+            0.0
+        }
     }
 
     pub fn is_sample_table_expanded(&self) -> bool {
@@ -1693,6 +1716,7 @@ fn parse_trak(
         file_size,
         sample_count: 0,
         first_stts_delta: 0,
+        is_vfr: false,
         raw_stbl: Mutex::new(Vec::new()),
         sample_table: OnceLock::new(),
     };
@@ -1786,9 +1810,73 @@ fn parse_trak(
     )?;
     track.sample_count = sample_count;
     track.first_stts_delta = first_stts_delta;
+    if track.kind == Mp4TrackKind::Video {
+        track.is_vfr = stts_indicates_vfr(
+            stts_body,
+            track.mdhd_timescale,
+            track.duration_ticks,
+            sample_count,
+        );
+    }
     track.raw_stbl = Mutex::new(stbl.to_vec());
 
     Ok((track, has_chap_ref))
+}
+
+/// Checks in O(stts entries) whether an MP4 video track's `stts` box indicates VFR,
+/// matching `probe::detect_vfr`'s >5% divergence / >120 fps threshold while ignoring
+/// a trailing single-sample trim delta at EOF.
+fn stts_indicates_vfr(
+    stts_body: Option<&[u8]>,
+    mdhd_timescale: u32,
+    duration_ticks: u64,
+    sample_count: u32,
+) -> bool {
+    let Some(stts) = stts_body else {
+        return false;
+    };
+    if stts.len() < 8 || mdhd_timescale == 0 || sample_count < 2 {
+        return false;
+    }
+    let entry_count = read_u32_be(stts, 4).unwrap_or(0) as usize;
+    if entry_count <= 1 {
+        return false;
+    }
+    let max_entries = ((stts.len() - 8) / 8).min(entry_count).min(4096);
+    let mut min_delta = u32::MAX;
+    let mut max_delta = 0u32;
+    let mut significant_runs = 0usize;
+    for i in 0..max_entries {
+        let off = 8 + i * 8;
+        let cnt = read_u32_be(stts, off).unwrap_or(0);
+        let delta = read_u32_be(stts, off + 4).unwrap_or(0);
+        if cnt == 0 || delta == 0 {
+            continue;
+        }
+        // Ignore a single trailing trim sample at EOF (common in CFR muxes).
+        if i + 1 == max_entries && cnt == 1 {
+            continue;
+        }
+        significant_runs += 1;
+        min_delta = min_delta.min(delta);
+        max_delta = max_delta.max(delta);
+    }
+    if significant_runs <= 1 || min_delta == u32::MAX || min_delta == 0 {
+        return false;
+    }
+    let r_fps = (mdhd_timescale as f64) / (min_delta as f64);
+    if r_fps > 120.0 {
+        return true;
+    }
+    let avg_fps = if duration_ticks > 0 {
+        (sample_count as f64) * (mdhd_timescale as f64) / (duration_ticks as f64)
+    } else {
+        0.0
+    };
+    if avg_fps > 0.0 && ((r_fps - avg_fps).abs() / avg_fps) > 0.05 {
+        return true;
+    }
+    ((max_delta - min_delta) as f64) / (min_delta as f64) > 0.05
 }
 
 fn parse_stsd(stsd_body: &[u8], track: &mut Mp4Track) -> Result<(), Mp4Error> {
@@ -3698,6 +3786,7 @@ pub(crate) mod tests {
             file_size: 0,
             sample_count: 0,
             first_stts_delta: 0,
+            is_vfr: false,
             raw_stbl: Mutex::new(Vec::new()),
             sample_table: OnceLock::new(),
         };

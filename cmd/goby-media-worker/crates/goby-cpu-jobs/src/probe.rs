@@ -1,4 +1,5 @@
 use std::ffi::{c_char, c_int};
+use std::fs::File;
 use std::io::Write;
 use std::ptr;
 use std::sync::Arc;
@@ -11,10 +12,15 @@ use goby_libav::{
     av_err_eagain, av_err_eof, av_nopts, ffi, pix_fmt_name, rational, AvCodecCtx, AvFormatInput,
     AvFrame, AvPacket, OpenInput, AVIO_RANDOM_SEEK_BUF_SIZE,
 };
-use goby_mediaframe::{find_annexb_start_code, strip_emulation_prevention, BitReader};
+use goby_mediaframe::{find_annexb_start_code, strip_emulation_prevention, BitReader, VideoColorInfo};
 
-use crate::demux_cache::normalize_lang;
+use crate::demux_cache::{get_or_parse_container, normalize_lang, read_exact_at, CachedContainer};
 use crate::extract_subs::{infer_font_mime, write_attachment_record, MAX_ATTACHMENT_BYTES};
+use crate::mkv_demux::{
+    parse_h264_avcc_reorder_frames, parse_hevc_hvcc_reorder_frames, MkvContentEncoding,
+    MkvTrackKind, ParsedMkv,
+};
+use crate::mp4_demux::{Mp4TrackKind, ParsedMp4};
 use crate::{cstr_to_string, dict_get_string};
 
 /// Maximum number of video packets inspected when computing exact B-frame reorder depth.
@@ -340,11 +346,16 @@ pub fn is_attached_pic_disposition(disposition: c_int) -> bool {
     (disposition & mask) != 0
 }
 
-/// Parses an H.264 SPS NAL payload (excluding the 1-byte NAL header) up to
-/// `frame_mbs_only_flag`. Returns `Some(true)` when `frame_mbs_only_flag == 0`
-/// (interlaced/MBAFF/PAFF), `Some(false)` when `frame_mbs_only_flag == 1`
-/// (progressive), or `None` when the payload is truncated or malformed.
-fn h264_sps_is_interlaced(raw_sps_payload: &[u8]) -> Option<bool> {
+struct H264SpsFacts {
+    bit_depth: i32,
+    chroma: &'static str,
+    interlaced: bool,
+    color_info: Option<VideoColorInfo>,
+}
+
+/// Parses an H.264 SPS NAL payload (excluding the 1-byte NAL header) through
+/// `frame_mbs_only_flag` and best-effort VUI `colour_description_present_flag`.
+fn h264_sps_parse(raw_sps_payload: &[u8]) -> Option<H264SpsFacts> {
     let rbsp = strip_emulation_prevention(raw_sps_payload);
     if rbsp.len() < 3 {
         return None;
@@ -355,11 +366,14 @@ fn h264_sps_is_interlaced(raw_sps_payload: &[u8]) -> Option<bool> {
     let _level_idc = br.read_bits(8)?;
     let _sps_id = br.read_ue()?;
 
+    let mut chroma_format_idc = 1u32;
+    let mut bit_depth = 8i32;
+
     if matches!(
         profile_idc,
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
     ) {
-        let chroma_format_idc = br.read_ue()?;
+        chroma_format_idc = br.read_ue()?;
         if chroma_format_idc > 3 {
             return None;
         }
@@ -370,6 +384,7 @@ fn h264_sps_is_interlaced(raw_sps_payload: &[u8]) -> Option<bool> {
         if bit_depth_luma_minus8 > 6 {
             return None;
         }
+        bit_depth = 8 + (bit_depth_luma_minus8 as i32);
         let bit_depth_chroma_minus8 = br.read_ue()?;
         if bit_depth_chroma_minus8 > 6 {
             return None;
@@ -425,7 +440,82 @@ fn h264_sps_is_interlaced(raw_sps_payload: &[u8]) -> Option<bool> {
     let _pic_width_in_mbs_minus1 = br.read_ue()?;
     let _pic_height_in_map_units_minus1 = br.read_ue()?;
     let frame_mbs_only_flag = br.read_flag()?;
-    Some(!frame_mbs_only_flag)
+
+    let chroma = match chroma_format_idc {
+        0 => "4:0:0",
+        1 => "4:2:0",
+        2 => "4:2:2",
+        3 => "4:4:4",
+        _ => "4:2:0",
+    };
+
+    // Best-effort VUI colour_description parsing (truncated trailing bits never fail SPS parse).
+    let color_info = (|| -> Option<VideoColorInfo> {
+        if !frame_mbs_only_flag {
+            let _mb_adaptive_frame_field = br.read_flag()?;
+        }
+        let _direct_8x8 = br.read_flag()?;
+        if br.read_flag()? {
+            // frame_cropping_flag
+            let _ = br.read_ue()?;
+            let _ = br.read_ue()?;
+            let _ = br.read_ue()?;
+            let _ = br.read_ue()?;
+        }
+        if !br.read_flag()? {
+            // vui_parameters_present_flag == 0
+            return None;
+        }
+        if br.read_flag()? {
+            // aspect_ratio_info_present_flag
+            let idc = br.read_bits(8)?;
+            if idc == 255 {
+                br.skip_bits(32)?;
+            }
+        }
+        if br.read_flag()? {
+            // overscan_info_present_flag
+            br.skip_bits(1)?;
+        }
+        if !br.read_flag()? {
+            // video_signal_type_present_flag == 0
+            return None;
+        }
+        br.skip_bits(3)?; // video_format
+        let full_range = br.read_flag()?;
+        if !br.read_flag()? {
+            // colour_description_present_flag == 0
+            return None;
+        }
+        let primaries = br.read_bits(8)? as u16;
+        let transfer = br.read_bits(8)? as u16;
+        let matrix = br.read_bits(8)? as u16;
+        if primaries != 2 || transfer != 2 || matrix != 2 {
+            Some(VideoColorInfo {
+                primaries,
+                transfer,
+                matrix,
+                full_range,
+            })
+        } else {
+            None
+        }
+    })();
+
+    Some(H264SpsFacts {
+        bit_depth,
+        chroma,
+        interlaced: !frame_mbs_only_flag,
+        color_info,
+    })
+}
+
+/// Parses an H.264 SPS NAL payload (excluding the 1-byte NAL header) up to
+/// `frame_mbs_only_flag`. Returns `Some(true)` when `frame_mbs_only_flag == 0`
+/// (interlaced/MBAFF/PAFF), `Some(false)` when `frame_mbs_only_flag == 1`
+/// (progressive), or `None` when the payload is truncated or malformed.
+fn h264_sps_is_interlaced(raw_sps_payload: &[u8]) -> Option<bool> {
+    h264_sps_parse(raw_sps_payload).map(|f| f.interlaced)
 }
 
 /// Inspects H.264 codec extradata (AVCC `avcC` configuration record or Annex-B
@@ -1065,7 +1155,980 @@ unsafe fn prepare_probe_stream_info(fmt: *mut ffi::AVFormatContext) {
     }
 }
 
-/// video reorder depth via libavformat without spawning external processes.
+// ---------------------------------------------------------------------------
+// Pure-Rust header-only probe fast path (MKV/WebM & MP4 via DemuxCache)
+// Skips reading 30-80 MiB MKV font attachments when no ASS extraction is needed
+// and warms DemuxCache for immediately following analyze_video / remux jobs.
+// ---------------------------------------------------------------------------
+
+struct VideoBoxFacts {
+    profile: String,
+    codec_level: i32,
+    bit_depth: i32,
+    chroma: String,
+    sps_interlaced: Option<bool>,
+    sps_color_info: Option<VideoColorInfo>,
+    hevc_nal_len_size: Option<usize>,
+    header_reorder_depth: i32,
+}
+
+fn iso_matrix_to_name(matrix: u16) -> &'static str {
+    match matrix {
+        0 => "gbr",
+        1 => "bt709",
+        4 => "fcc",
+        5 => "bt470bg",
+        6 => "smpte170m",
+        7 => "smpte240m",
+        8 => "ycgco",
+        9 => "bt2020nc",
+        10 => "bt2020c",
+        11 => "smpte2085",
+        12 => "chroma-derived-nc",
+        13 => "chroma-derived-c",
+        14 => "ictcp",
+        _ => "",
+    }
+}
+
+fn iso_transfer_to_name(transfer: u16) -> &'static str {
+    match transfer {
+        1 => "bt709",
+        4 => "bt470m",
+        5 => "bt470bg",
+        6 => "smpte170m",
+        7 => "smpte240m",
+        8 => "linear",
+        9 => "log",
+        10 => "log_sqrt",
+        11 => "iec61966-2-4",
+        12 => "bt1361e",
+        13 => "iec61966-2-1",
+        14 => "bt2020-10",
+        15 => "bt2020-12",
+        16 => "smpte2084",
+        17 => "smpte428",
+        18 => "arib-std-b67",
+        _ => "",
+    }
+}
+
+fn default_channel_layout(channels: i32) -> String {
+    match channels {
+        1 => "mono".to_string(),
+        2 => "stereo".to_string(),
+        3 => "2.1".to_string(),
+        4 => "quad".to_string(),
+        5 => "5.0".to_string(),
+        6 => "5.1".to_string(),
+        7 => "6.1".to_string(),
+        8 => "7.1".to_string(),
+        n if n > 0 => format!("{} channels", n),
+        _ => String::new(),
+    }
+}
+
+fn parse_audio_profile(codec: &str, cfg: &[u8]) -> String {
+    if codec == "aac" && !cfg.is_empty() {
+        let mut aot = (cfg[0] >> 3) & 0x1f;
+        if aot == 31 && cfg.len() >= 2 {
+            aot = 32 + (((cfg[0] & 0x07) << 3) | (cfg[1] >> 5));
+        }
+        return match aot {
+            1 => "Main",
+            2 => "LC",
+            3 => "SSR",
+            4 => "LTP",
+            5 => "HE-AAC",
+            29 => "HE-AACv2",
+            _ => "",
+        }
+        .to_string();
+    }
+    String::new()
+}
+
+fn h264_profile_name(profile_idc: u8, constraints: u8) -> &'static str {
+    match profile_idc {
+        44 => "CAVLC 4:4:4",
+        66 => {
+            if (constraints & 0x40) != 0 {
+                "Constrained Baseline"
+            } else {
+                "Baseline"
+            }
+        }
+        77 => "Main",
+        88 => "Extended",
+        100 => {
+            if (constraints & 0x30) == 0x30 {
+                "Constrained High"
+            } else {
+                "High"
+            }
+        }
+        110 => {
+            if (constraints & 0x10) != 0 {
+                "High 10 Intra"
+            } else {
+                "High 10"
+            }
+        }
+        122 => {
+            if (constraints & 0x10) != 0 {
+                "High 4:2:2 Intra"
+            } else {
+                "High 4:2:2"
+            }
+        }
+        244 => {
+            if (constraints & 0x10) != 0 {
+                "High 4:4:4 Intra"
+            } else {
+                "High 4:4:4 Predictive"
+            }
+        }
+        _ => "",
+    }
+}
+
+fn parse_video_codec_box_facts(codec: &str, cfg: &[u8], fallback_bd: u8) -> Option<VideoBoxFacts> {
+    match codec {
+        "h264" => {
+            if cfg.len() < 7 || cfg[0] != 1 {
+                return None;
+            }
+            let profile_idc = cfg[1];
+            let constraints = cfg[2];
+            let codec_level = cfg[3] as i32;
+            let profile = h264_profile_name(profile_idc, constraints).to_string();
+
+            let mut bit_depth = if fallback_bd > 0 { fallback_bd as i32 } else { 8 };
+            let mut chroma = "4:2:0".to_string();
+            let mut sps_interlaced = None;
+            let mut sps_color_info = None;
+
+            let num_sps = (cfg[5] & 0x1f) as usize;
+            let mut pos = 6usize;
+            for _ in 0..num_sps {
+                if pos + 2 > cfg.len() {
+                    break;
+                }
+                let sps_len = u16::from_be_bytes([cfg[pos], cfg[pos + 1]]) as usize;
+                pos += 2;
+                if sps_len == 0 || sps_len > cfg.len() - pos {
+                    break;
+                }
+                let nal = &cfg[pos..pos + sps_len];
+                pos += sps_len;
+                if (nal[0] & 0x1f) == 7 {
+                    if let Some(sf) = h264_sps_parse(&nal[1..]) {
+                        bit_depth = sf.bit_depth;
+                        chroma = sf.chroma.to_string();
+                        sps_interlaced = match sps_interlaced {
+                            Some(true) => Some(true),
+                            _ => Some(sf.interlaced),
+                        };
+                        if sps_color_info.is_none() {
+                            sps_color_info = sf.color_info;
+                        }
+                    }
+                }
+            }
+            if sps_interlaced.is_none() {
+                return None;
+            }
+            let header_reorder_depth = parse_h264_avcc_reorder_frames(cfg).unwrap_or(0) as i32;
+            Some(VideoBoxFacts {
+                profile,
+                codec_level,
+                bit_depth,
+                chroma,
+                sps_interlaced,
+                sps_color_info,
+                hevc_nal_len_size: None,
+                header_reorder_depth,
+            })
+        }
+        "hevc" => {
+            if cfg.len() < 23 || cfg[0] != 1 {
+                return None;
+            }
+            let profile = match cfg[1] & 0x1f {
+                1 => "Main",
+                2 => "Main 10",
+                3 => "Main Still Picture",
+                4 => "Rext",
+                _ => "",
+            }
+            .to_string();
+            let codec_level = cfg[12] as i32;
+            let chroma = match cfg[16] & 0x03 {
+                0 => "4:0:0",
+                1 => "4:2:0",
+                2 => "4:2:2",
+                3 => "4:4:4",
+                _ => "4:2:0",
+            }
+            .to_string();
+            let bit_depth = ((cfg[17] & 0x07) as i32) + 8;
+            let sps_interlaced = hevc_extradata_interlaced_state(cfg);
+            let hevc_nal_len_size = hevc_hvcc_nal_length_size(cfg);
+            let header_reorder_depth = parse_hevc_hvcc_reorder_frames(cfg).unwrap_or(0) as i32;
+            Some(VideoBoxFacts {
+                profile,
+                codec_level,
+                bit_depth,
+                chroma,
+                sps_interlaced,
+                sps_color_info: None,
+                hevc_nal_len_size,
+                header_reorder_depth,
+            })
+        }
+        "av1" => {
+            if cfg.len() < 4 || cfg[0] != 0x81 {
+                return None;
+            }
+            let profile = match (cfg[1] >> 5) & 0x07 {
+                0 => "Main",
+                1 => "High",
+                2 => "Professional",
+                _ => "",
+            }
+            .to_string();
+            let codec_level = (cfg[1] & 0x1f) as i32;
+            let high_bd = (cfg[2] & 0x40) != 0;
+            let twelve = (cfg[2] & 0x20) != 0;
+            let mono = (cfg[2] & 0x10) != 0;
+            let sub_x = (cfg[2] & 0x08) != 0;
+            let sub_y = (cfg[2] & 0x04) != 0;
+            let bit_depth = if high_bd && twelve {
+                12
+            } else if high_bd {
+                10
+            } else {
+                8
+            };
+            let chroma = if mono {
+                "4:0:0"
+            } else {
+                match (sub_x, sub_y) {
+                    (true, true) => "4:2:0",
+                    (true, false) => "4:2:2",
+                    (false, false) => "4:4:4",
+                    _ => "4:2:0",
+                }
+            }
+            .to_string();
+            Some(VideoBoxFacts {
+                profile,
+                codec_level,
+                bit_depth,
+                chroma,
+                sps_interlaced: Some(false),
+                sps_color_info: None,
+                hevc_nal_len_size: None,
+                header_reorder_depth: 0,
+            })
+        }
+        "vp9" => {
+            // MP4 FullBox v1 `vpcC` (version=1, 3B flags, profile, level, bd/chroma/range, prim, trc, mat)
+            if cfg.len() >= 10 && cfg[0] == 1 && cfg[1] == 0 && cfg[2] == 0 && cfg[3] == 0 {
+                let profile = format!("Profile {}", cfg[4]);
+                let codec_level = cfg[5] as i32;
+                let bd = ((cfg[6] >> 4) & 0x0f) as i32;
+                let bit_depth = if matches!(bd, 8 | 10 | 12) {
+                    bd
+                } else {
+                    fallback_bd.max(8) as i32
+                };
+                let chroma = match (cfg[6] >> 1) & 0x07 {
+                    0 | 1 => "4:2:0",
+                    2 => "4:2:2",
+                    3 => "4:4:4",
+                    _ => "4:2:0",
+                }
+                .to_string();
+                let prim = cfg[7] as u16;
+                let trc = cfg[8] as u16;
+                let mat = cfg[9] as u16;
+                let sps_color_info = if prim != 2 || trc != 2 || mat != 2 {
+                    Some(VideoColorInfo {
+                        primaries: prim,
+                        transfer: trc,
+                        matrix: mat,
+                        full_range: (cfg[6] & 1) != 0,
+                    })
+                } else {
+                    None
+                };
+                return Some(VideoBoxFacts {
+                    profile,
+                    codec_level,
+                    bit_depth,
+                    chroma,
+                    sps_interlaced: Some(false),
+                    sps_color_info,
+                    hevc_nal_len_size: None,
+                    header_reorder_depth: 0,
+                });
+            }
+            // WebM/MKV VP9 CodecFeature TLV ([id, len=1, val]...)
+            if cfg.len() >= 3 {
+                let mut pos = 0usize;
+                let mut prof: Option<u8> = None;
+                let mut lvl: i32 = 0;
+                let mut bd: i32 = fallback_bd.max(8) as i32;
+                let mut chroma = "4:2:0";
+                while pos + 2 <= cfg.len() {
+                    let fid = cfg[pos];
+                    let flen = cfg[pos + 1] as usize;
+                    pos += 2;
+                    if pos + flen > cfg.len() {
+                        break;
+                    }
+                    if flen == 1 {
+                        let val = cfg[pos];
+                        match fid {
+                            1 => prof = Some(val),
+                            2 => lvl = val as i32,
+                            3 if matches!(val, 8 | 10 | 12) => bd = val as i32,
+                            4 => {
+                                chroma = match val {
+                                    0 | 1 => "4:2:0",
+                                    2 => "4:2:2",
+                                    3 => "4:4:4",
+                                    _ => "4:2:0",
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                    pos += flen;
+                }
+                if let Some(p) = prof {
+                    return Some(VideoBoxFacts {
+                        profile: format!("Profile {}", p),
+                        codec_level: lvl,
+                        bit_depth: bd,
+                        chroma: chroma.to_string(),
+                        sps_interlaced: Some(false),
+                        sps_color_info: None,
+                        hevc_nal_len_size: None,
+                        header_reorder_depth: 0,
+                    });
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn try_probe_fast_mkv(
+    file: &File,
+    mkv: &ParsedMkv,
+    spec: &ProbeSpec,
+    out_file: Option<&mut JobOutput>,
+    cancel: &Arc<CancelState>,
+) -> Option<(JobResult, Option<serde_json::Value>)> {
+    if mkv.duration_ms <= 0 || mkv.tracks.is_empty() {
+        return None;
+    }
+
+    let mut streams = Vec::with_capacity(mkv.tracks.len());
+    let mut has_embedded_ass = false;
+    let mut primary_video_pos: Option<usize> = None;
+    let mut primary_video_track: Option<&crate::mkv_demux::MkvTrack> = None;
+    let mut primary_need_hdr10_plus_hevc = false;
+    let mut primary_hevc_nal_len_size: Option<usize> = None;
+    let mut header_reorder_depth = 0i32;
+
+    for t in &mkv.tracks {
+        match t.kind {
+            MkvTrackKind::Video => {
+                if t.width == 0 || t.height == 0 {
+                    return None;
+                }
+                let codec = normalize_codec_name(&t.codec_name);
+                let box_facts = parse_video_codec_box_facts(&codec, &t.codec_config, t.bit_depth)?;
+                let eff_color = t.color_info.or(box_facts.sps_color_info);
+                // If a 10-bit+ HEVC track omits container Colour, defer to FFmpeg so
+                // SPS VUI PQ/HLG HDR metadata is never missed.
+                if codec == "hevc" && box_facts.bit_depth >= 10 && eff_color.is_none() {
+                    return None;
+                }
+                let (color_space, color_transfer) = match eff_color {
+                    Some(ci) => (
+                        iso_matrix_to_name(ci.matrix).to_string(),
+                        iso_transfer_to_name(ci.transfer).to_string(),
+                    ),
+                    None => (String::new(), String::new()),
+                };
+
+                let frame_rate = if t.default_duration_ns > 0 {
+                    let fps = 1_000_000_000.0 / (t.default_duration_ns as f64);
+                    if fps.is_finite() && fps > 0.0 && fps <= 1000.0 {
+                        fps as f32
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                if primary_video_pos.is_none() && frame_rate <= 0.0 {
+                    return None;
+                }
+
+                let definitely_progressive = matches!(codec.as_str(), "av1" | "vp9")
+                    || box_facts.sps_interlaced == Some(false)
+                    || t.flag_interlaced == 2;
+                let interlaced = if t.flag_interlaced == 1 {
+                    true
+                } else if definitely_progressive {
+                    false
+                } else {
+                    // Ambiguous interlace (e.g. H.264 MBAFF or unspecified HEVC PTL):
+                    // fall back to FFmpeg's bounded 12-frame interlace probe.
+                    return None;
+                };
+
+                let is_primary = primary_video_pos.is_none();
+                if is_primary {
+                    primary_video_pos = Some(streams.len());
+                    primary_video_track = Some(t);
+                    header_reorder_depth = box_facts.header_reorder_depth.max(0);
+                    if color_transfer == "smpte2084" {
+                        if codec == "hevc" {
+                            if matches!(t.content_encoding, MkvContentEncoding::Unsupported) {
+                                return None;
+                            }
+                            primary_need_hdr10_plus_hevc = true;
+                            primary_hevc_nal_len_size = box_facts.hevc_nal_len_size;
+                        } else if codec == "av1" {
+                            // PQ AV1 requires 1-frame decode to inspect dynamic HDR10+ side data.
+                            return None;
+                        }
+                    }
+                }
+
+                streams.push(ProbeStreamFact {
+                    stream_index: t.stream_index,
+                    kind: "video".to_string(),
+                    codec,
+                    profile: box_facts.profile,
+                    codec_level: box_facts.codec_level,
+                    bit_depth: box_facts.bit_depth,
+                    chroma: box_facts.chroma,
+                    width: i32::from(t.width),
+                    height: i32::from(t.height),
+                    bitrate_bps: 0,
+                    frame_rate,
+                    color_space,
+                    color_transfer,
+                    dv_profile: t.dv_profile,
+                    dv_bl_compat_id: t.dv_bl_compat_id,
+                    dv_el_present: t.dv_el_present,
+                    hdr10_plus: false,
+                    is_vfr: false,
+                    interlaced,
+                    channels: 0,
+                    channel_layout: String::new(),
+                    sample_rate: 0,
+                    language: t.language.clone(),
+                    title: t.title.clone(),
+                    is_default: t.is_default,
+                    is_forced: t.is_forced,
+                });
+            }
+            MkvTrackKind::Audio => {
+                let codec = normalize_codec_name(&t.codec_name);
+                if codec.is_empty()
+                    || codec.starts_with("a_")
+                    || t.channels == 0
+                    || t.sample_rate == 0
+                {
+                    return None;
+                }
+                let channels = i32::from(t.channels);
+                let profile = parse_audio_profile(&codec, &t.codec_config);
+                streams.push(ProbeStreamFact {
+                    stream_index: t.stream_index,
+                    kind: "audio".to_string(),
+                    codec,
+                    profile,
+                    codec_level: 0,
+                    bit_depth: 0,
+                    chroma: String::new(),
+                    width: 0,
+                    height: 0,
+                    bitrate_bps: 0,
+                    frame_rate: 0.0,
+                    color_space: String::new(),
+                    color_transfer: String::new(),
+                    dv_profile: 0,
+                    dv_bl_compat_id: 0,
+                    dv_el_present: false,
+                    hdr10_plus: false,
+                    is_vfr: false,
+                    interlaced: false,
+                    channels,
+                    channel_layout: default_channel_layout(channels),
+                    sample_rate: t.sample_rate as i32,
+                    language: t.language.clone(),
+                    title: t.title.clone(),
+                    is_default: t.is_default,
+                    is_forced: t.is_forced,
+                });
+            }
+            MkvTrackKind::Subtitle => {
+                let codec = normalize_codec_name(&t.codec_name);
+                if codec.is_empty() || codec.starts_with("s_") {
+                    return None;
+                }
+                if codec == "ass" {
+                    has_embedded_ass = true;
+                }
+                streams.push(ProbeStreamFact {
+                    stream_index: t.stream_index,
+                    kind: "subtitle".to_string(),
+                    codec,
+                    profile: String::new(),
+                    codec_level: 0,
+                    bit_depth: 0,
+                    chroma: String::new(),
+                    width: 0,
+                    height: 0,
+                    bitrate_bps: 0,
+                    frame_rate: 0.0,
+                    color_space: String::new(),
+                    color_transfer: String::new(),
+                    dv_profile: 0,
+                    dv_bl_compat_id: 0,
+                    dv_el_present: false,
+                    hdr10_plus: false,
+                    is_vfr: false,
+                    interlaced: false,
+                    channels: 0,
+                    channel_layout: String::new(),
+                    sample_rate: 0,
+                    language: t.language.clone(),
+                    title: t.title.clone(),
+                    is_default: t.is_default,
+                    is_forced: t.is_forced,
+                });
+            }
+            MkvTrackKind::Other => {}
+        }
+    }
+
+    if streams.is_empty() {
+        return None;
+    }
+
+    // Pure-Rust single-keyframe HEVC HDR10+ SEI check (1 small pread, zero decoder, zero font I/O).
+    if primary_need_hdr10_plus_hevc && !cancel.is_canceled_or_shutdown() {
+        if let (Some(v_pos), Some(vt)) = (primary_video_pos, primary_video_track) {
+            if let Ok(Some((_, kf_bytes))) = mkv.sample_cluster_keyframe_and_audio(
+                file,
+                mkv.first_cluster_offset,
+                vt,
+                true,
+                None,
+                0,
+                cancel,
+                |_, _| false,
+            ) {
+                if hevc_packet_has_hdr10_plus_sei(&kf_bytes, primary_hevc_nal_len_size) {
+                    streams[v_pos].hdr10_plus = true;
+                }
+            }
+        }
+    }
+
+    let attachment_count = mkv
+        .attachments
+        .iter()
+        .filter(|a| {
+            !a.filename.is_empty() && a.data_len > 0 && a.data_len <= MAX_ATTACHMENT_BYTES as u64
+        })
+        .count() as i32;
+
+    // Validate attachment spans before emitting any bytes so we never partially
+    // write to `out_file` and then fall back to FFmpeg.
+    if spec.extract_attachments && has_embedded_ass && attachment_count > 0 {
+        for att in &mkv.attachments {
+            if !att.filename.is_empty()
+                && att.data_len > 0
+                && att.data_len <= MAX_ATTACHMENT_BYTES as u64
+                && att.data_offset.saturating_add(att.data_len) > mkv.file_size
+            {
+                return None;
+            }
+        }
+    }
+
+    // Only pread MKV font FileData when explicitly requested AND an embedded ASS
+    // subtitle track is present; non-ASS MKVs read ZERO bytes of font payloads.
+    if spec.extract_attachments {
+        if let Some(out) = out_file {
+            if has_embedded_ass && attachment_count > 0 {
+                let mut buf = Vec::new();
+                for att in &mkv.attachments {
+                    if cancel.is_canceled_or_shutdown() {
+                        return Some((JobResult::canceled(0), None));
+                    }
+                    if att.filename.is_empty()
+                        || att.data_len == 0
+                        || att.data_len > MAX_ATTACHMENT_BYTES as u64
+                    {
+                        continue;
+                    }
+                    buf.resize(att.data_len as usize, 0);
+                    if let Err(e) = read_exact_at(file, att.data_offset, &mut buf) {
+                        return Some((
+                            JobResult::error(
+                                "input_read_failed",
+                                true,
+                                format!("failed to read MKV attachment {}: {}", att.filename, e),
+                            ),
+                            None,
+                        ));
+                    }
+                    let mime = if att.mime_type.is_empty() {
+                        infer_font_mime(&att.filename)
+                    } else {
+                        att.mime_type.as_str()
+                    };
+                    if let Err(e) =
+                        write_attachment_record(out, att.stream_index, &att.filename, mime, &buf)
+                    {
+                        if cancel.is_canceled_or_shutdown() {
+                            return Some((JobResult::canceled(0), None));
+                        }
+                        return Some((
+                            JobResult::error(
+                                "output_write_failed",
+                                true,
+                                format!("failed to write inline probe attachment: {}", e),
+                            ),
+                            None,
+                        ));
+                    }
+                }
+            }
+            if let Err(e) = out.flush() {
+                if cancel.is_canceled_or_shutdown() {
+                    return Some((JobResult::canceled(0), None));
+                }
+                return Some((
+                    JobResult::error(
+                        "output_write_failed",
+                        true,
+                        format!("failed to flush inline probe attachment stream: {}", e),
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+
+    if cancel.is_canceled_or_shutdown() {
+        return Some((JobResult::canceled(0), None));
+    }
+
+    let bitrate_bps = if mkv.duration_ms > 0 {
+        (((mkv.file_size as u128) * 8 * 1000) / (mkv.duration_ms as u128)).min(i64::MAX as u128)
+            as i64
+    } else {
+        0
+    };
+
+    let result = ProbeResult {
+        container: mkv.container.clone(),
+        duration_ms: mkv.duration_ms,
+        bitrate_bps,
+        streams,
+        chapters: mkv.chapters.clone(),
+        max_video_reorder_depth: header_reorder_depth,
+        attachment_count,
+    };
+    Some(match serde_json::to_value(&result) {
+        Ok(val) => (JobResult::success(0), Some(val)),
+        Err(e) => (
+            JobResult::error(
+                "serialize_failed",
+                true,
+                format!("failed to serialize probe result: {}", e),
+            ),
+            None,
+        ),
+    })
+}
+
+fn try_probe_fast_mp4(
+    file: &File,
+    mp4: &ParsedMp4,
+    spec: &ProbeSpec,
+    out_file: Option<&mut JobOutput>,
+    cancel: &Arc<CancelState>,
+) -> Option<(JobResult, Option<serde_json::Value>)> {
+    if mp4.duration_ms <= 0 || mp4.tracks.is_empty() {
+        return None;
+    }
+    // Preserve QuickTime text chapter tracks when Nero `chpl` chapters are absent.
+    if mp4.has_qt_chap_track && mp4.chapters.is_empty() {
+        return None;
+    }
+
+    let mut streams = Vec::with_capacity(mp4.tracks.len());
+    let mut primary_video_pos: Option<usize> = None;
+    let mut primary_video_track: Option<&crate::mp4_demux::Mp4Track> = None;
+    let mut primary_need_hdr10_plus_hevc = false;
+    let mut primary_hevc_nal_len_size: Option<usize> = None;
+    let mut header_reorder_depth = 0i32;
+
+    for t in &mp4.tracks {
+        match t.kind {
+            Mp4TrackKind::Video => {
+                if t.width == 0 || t.height == 0 {
+                    return None;
+                }
+                let codec = normalize_codec_name(&t.codec_name);
+                let box_facts = parse_video_codec_box_facts(&codec, &t.codec_config, t.bit_depth)?;
+                let eff_color = t.color_info.or(box_facts.sps_color_info);
+                if codec == "hevc" && box_facts.bit_depth >= 10 && eff_color.is_none() {
+                    return None;
+                }
+                let (color_space, color_transfer) = match eff_color {
+                    Some(ci) => (
+                        iso_matrix_to_name(ci.matrix).to_string(),
+                        iso_transfer_to_name(ci.transfer).to_string(),
+                    ),
+                    None => (String::new(), String::new()),
+                };
+
+                let definitely_progressive = matches!(codec.as_str(), "av1" | "vp9")
+                    || box_facts.sps_interlaced == Some(false);
+                if !definitely_progressive {
+                    return None;
+                }
+
+                let frame_rate = t.frame_rate_fps();
+                let is_primary = primary_video_pos.is_none();
+                if is_primary {
+                    primary_video_pos = Some(streams.len());
+                    primary_video_track = Some(t);
+                    header_reorder_depth = box_facts.header_reorder_depth.max(0);
+                    if color_transfer == "smpte2084" {
+                        if codec == "hevc" {
+                            primary_need_hdr10_plus_hevc = true;
+                            primary_hevc_nal_len_size = box_facts.hevc_nal_len_size;
+                        } else if codec == "av1" {
+                            return None;
+                        }
+                    }
+                }
+
+                streams.push(ProbeStreamFact {
+                    stream_index: t.stream_index,
+                    kind: "video".to_string(),
+                    codec,
+                    profile: box_facts.profile,
+                    codec_level: box_facts.codec_level,
+                    bit_depth: box_facts.bit_depth,
+                    chroma: box_facts.chroma,
+                    width: i32::from(t.width),
+                    height: i32::from(t.height),
+                    bitrate_bps: i64::from(t.avg_bitrate),
+                    frame_rate,
+                    color_space,
+                    color_transfer,
+                    dv_profile: t.dv_profile,
+                    dv_bl_compat_id: t.dv_bl_compat_id,
+                    dv_el_present: t.dv_el_present,
+                    hdr10_plus: false,
+                    is_vfr: t.is_vfr,
+                    interlaced: false,
+                    channels: 0,
+                    channel_layout: String::new(),
+                    sample_rate: 0,
+                    language: t.language.clone(),
+                    title: t.title.clone(),
+                    is_default: t.is_default,
+                    is_forced: t.is_forced,
+                });
+            }
+            Mp4TrackKind::Audio => {
+                let codec = normalize_codec_name(&t.codec_name);
+                if codec.is_empty() || t.channels == 0 || t.sample_rate == 0 {
+                    return None;
+                }
+                let channels = i32::from(t.channels);
+                let profile = parse_audio_profile(&codec, &t.codec_config);
+                streams.push(ProbeStreamFact {
+                    stream_index: t.stream_index,
+                    kind: "audio".to_string(),
+                    codec,
+                    profile,
+                    codec_level: 0,
+                    bit_depth: 0,
+                    chroma: String::new(),
+                    width: 0,
+                    height: 0,
+                    bitrate_bps: i64::from(t.avg_bitrate),
+                    frame_rate: 0.0,
+                    color_space: String::new(),
+                    color_transfer: String::new(),
+                    dv_profile: 0,
+                    dv_bl_compat_id: 0,
+                    dv_el_present: false,
+                    hdr10_plus: false,
+                    is_vfr: false,
+                    interlaced: false,
+                    channels,
+                    channel_layout: default_channel_layout(channels),
+                    sample_rate: t.sample_rate as i32,
+                    language: t.language.clone(),
+                    title: t.title.clone(),
+                    is_default: t.is_default,
+                    is_forced: t.is_forced,
+                });
+            }
+            Mp4TrackKind::Subtitle => {
+                let codec = normalize_codec_name(&t.codec_name);
+                if codec.is_empty() {
+                    return None;
+                }
+                streams.push(ProbeStreamFact {
+                    stream_index: t.stream_index,
+                    kind: "subtitle".to_string(),
+                    codec,
+                    profile: String::new(),
+                    codec_level: 0,
+                    bit_depth: 0,
+                    chroma: String::new(),
+                    width: 0,
+                    height: 0,
+                    bitrate_bps: 0,
+                    frame_rate: 0.0,
+                    color_space: String::new(),
+                    color_transfer: String::new(),
+                    dv_profile: 0,
+                    dv_bl_compat_id: 0,
+                    dv_el_present: false,
+                    hdr10_plus: false,
+                    is_vfr: false,
+                    interlaced: false,
+                    channels: 0,
+                    channel_layout: String::new(),
+                    sample_rate: 0,
+                    language: t.language.clone(),
+                    title: t.title.clone(),
+                    is_default: t.is_default,
+                    is_forced: t.is_forced,
+                });
+            }
+            Mp4TrackKind::Other => {}
+        }
+    }
+
+    if streams.is_empty() {
+        return None;
+    }
+
+    if primary_need_hdr10_plus_hevc && !cancel.is_canceled_or_shutdown() {
+        if let (Some(v_pos), Some(vt)) = (primary_video_pos, primary_video_track) {
+            if let Ok(vtbl) = vt.sample_table() {
+                if let Some(first) = vtbl.samples.first() {
+                    if first.size > 0 && first.size <= 16 * 1024 * 1024 {
+                        let mut buf = vec![0u8; first.size as usize];
+                        if read_exact_at(file, first.offset, &mut buf).is_ok()
+                            && hevc_packet_has_hdr10_plus_sei(&buf, primary_hevc_nal_len_size)
+                        {
+                            streams[v_pos].hdr10_plus = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if spec.extract_attachments {
+        if let Some(out) = out_file {
+            if let Err(e) = out.flush() {
+                if cancel.is_canceled_or_shutdown() {
+                    return Some((JobResult::canceled(0), None));
+                }
+                return Some((
+                    JobResult::error(
+                        "output_write_failed",
+                        true,
+                        format!("failed to flush inline probe attachment stream: {}", e),
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+
+    if cancel.is_canceled_or_shutdown() {
+        return Some((JobResult::canceled(0), None));
+    }
+
+    let bitrate_bps = if mp4.duration_ms > 0 {
+        (((mp4.file_size as u128) * 8 * 1000) / (mp4.duration_ms as u128)).min(i64::MAX as u128)
+            as i64
+    } else {
+        0
+    };
+
+    let result = ProbeResult {
+        container: "mp4".to_string(),
+        duration_ms: mp4.duration_ms,
+        bitrate_bps,
+        streams,
+        chapters: mp4.chapters.clone(),
+        max_video_reorder_depth: header_reorder_depth,
+        attachment_count: 0,
+    };
+    Some(match serde_json::to_value(&result) {
+        Ok(val) => (JobResult::success(0), Some(val)),
+        Err(e) => (
+            JobResult::error(
+                "serialize_failed",
+                true,
+                format!("failed to serialize probe result: {}", e),
+            ),
+            None,
+        ),
+    })
+}
+
+fn try_run_probe_fast_rust(
+    spec: &ProbeSpec,
+    in_source: Option<&JobInput>,
+    out_file: Option<&mut JobOutput>,
+    cancel: &Arc<CancelState>,
+) -> Option<(JobResult, Option<serde_json::Value>)> {
+    if !spec.input_url.is_empty() || !spec.input_format.is_empty() || spec.scan_reorder_depth {
+        return None;
+    }
+    let Some(JobInput::File(file)) = in_source else {
+        return None;
+    };
+    let parsed = get_or_parse_container(file)?;
+    match parsed {
+        CachedContainer::Mkv(mkv) => try_probe_fast_mkv(file, &mkv, spec, out_file, cancel),
+        CachedContainer::Mp4(mp4) => try_probe_fast_mp4(file, &mp4, spec, out_file, cancel),
+        CachedContainer::Unsupported => None,
+    }
+}
+
+/// Probes container headers, elementary streams, chapters, and optional exact
+/// video reorder depth via pure-Rust MKV/MP4 fast paths (with seamless
+/// libavformat fallback) without spawning external processes.
 pub fn run_probe(
     spec: &ProbeSpec,
     in_source: Option<JobInput>,
@@ -1073,6 +2136,10 @@ pub fn run_probe(
     cancel: &Arc<CancelState>,
 ) -> (JobResult, Option<serde_json::Value>) {
     crate::bif::hint_random_access_input(in_source.as_ref());
+
+    if let Some(fast) = try_run_probe_fast_rust(spec, in_source.as_ref(), out_file.as_deref_mut(), cancel) {
+        return fast;
+    }
 
     let mut input = match AvFormatInput::open_headers_with_avio_buf_size(
         OpenInput::from_job_input(&spec.input_url, &spec.input_format, in_source),
@@ -2198,5 +3265,294 @@ mod tests {
         assert!(!hevc_packet_has_hdr10_plus_sei(&[], Some(4)));
         assert!(!hevc_packet_has_hdr10_plus_sei(&[0x00, 0x00, 0x00, 0x99, 39 << 1, 0x01], Some(4)));
         assert!(!hevc_sei_nal_has_hdr10_plus(&[0x04, 0x50, 0xB5, 0x00, 0x3C]));
+    }
+
+    #[test]
+    fn parse_video_codec_box_facts_covers_avcc_hvcc_av1c_and_vpcc() {
+        // 1. H.264 High profile progressive SPS inside avcC
+        let high_sps = build_high_profile_sps_nal(true, false, false);
+        let avcc = wrap_avcc(&[&high_sps]);
+        let h264 = parse_video_codec_box_facts("h264", &avcc, 8).expect("parse avcC");
+        assert_eq!(h264.profile, "High");
+        assert_eq!(h264.codec_level, 40);
+        assert_eq!(h264.bit_depth, 8);
+        assert_eq!(h264.chroma, "4:2:0");
+        assert_eq!(h264.sps_interlaced, Some(false));
+
+        // 2. HEVC Main 10 L5.1 progressive inside hvcC
+        let hevc_sps = build_hevc_sps_nal(true, false, false);
+        let mut hvcc = wrap_hvcc(&[(33, &[&hevc_sps])], 4);
+        hvcc[1] = 2; // Main 10
+        hvcc[12] = 153; // Level 5.1
+        hvcc[16] = 0xfc | 1; // 4:2:0
+        hvcc[17] = 0xf8 | 2; // 10-bit
+        let hevc = parse_video_codec_box_facts("hevc", &hvcc, 8).expect("parse hvcC");
+        assert_eq!(hevc.profile, "Main 10");
+        assert_eq!(hevc.codec_level, 153);
+        assert_eq!(hevc.bit_depth, 10);
+        assert_eq!(hevc.chroma, "4:2:0");
+        assert_eq!(hevc.sps_interlaced, Some(false));
+        assert_eq!(hevc.hevc_nal_len_size, Some(4));
+
+        // 3. AV1 Main 10-bit 4:2:0 inside av1C
+        let av1c = [0x81, 0x0d, 0x4c, 0x00]; // profile=0 (Main), level=13, high_bd=1, sub_x=1, sub_y=1
+        let av1 = parse_video_codec_box_facts("av1", &av1c, 8).expect("parse av1C");
+        assert_eq!(av1.profile, "Main");
+        assert_eq!(av1.codec_level, 13);
+        assert_eq!(av1.bit_depth, 10);
+        assert_eq!(av1.chroma, "4:2:0");
+        assert_eq!(av1.sps_interlaced, Some(false));
+
+        // 4. VP9 MP4 FullBox v1 vpcC (Profile 2, L4.0, 10-bit, 4:2:0, BT.2020 PQ)
+        let vpcc = [1, 0, 0, 0, 2, 40, (10 << 4), 9, 16, 9, 0, 0];
+        let vp9_mp4 = parse_video_codec_box_facts("vp9", &vpcc, 8).expect("parse MP4 vpcC");
+        assert_eq!(vp9_mp4.profile, "Profile 2");
+        assert_eq!(vp9_mp4.codec_level, 40);
+        assert_eq!(vp9_mp4.bit_depth, 10);
+        assert_eq!(vp9_mp4.chroma, "4:2:0");
+        assert_eq!(
+            vp9_mp4.sps_color_info.map(|c| (c.transfer, c.matrix)),
+            Some((16, 9))
+        );
+
+        // 5. VP9 WebM TLV CodecPrivate
+        let vp9_tlv = [1, 1, 0, 2, 1, 31, 3, 1, 8, 4, 1, 1];
+        let vp9_mkv = parse_video_codec_box_facts("vp9", &vp9_tlv, 8).expect("parse MKV VP9 TLV");
+        assert_eq!(vp9_mkv.profile, "Profile 0");
+        assert_eq!(vp9_mkv.codec_level, 31);
+        assert_eq!(vp9_mkv.bit_depth, 8);
+        assert_eq!(vp9_mkv.chroma, "4:2:0");
+
+        // 6. Color & channel layout helpers
+        assert_eq!(iso_matrix_to_name(1), "bt709");
+        assert_eq!(iso_matrix_to_name(9), "bt2020nc");
+        assert_eq!(iso_transfer_to_name(16), "smpte2084");
+        assert_eq!(iso_transfer_to_name(18), "arib-std-b67");
+        assert_eq!(default_channel_layout(2), "stereo");
+        assert_eq!(default_channel_layout(6), "5.1");
+        assert_eq!(default_channel_layout(8), "7.1");
+    }
+
+    #[test]
+    fn end_to_end_fast_rust_probe_matches_ffmpeg_parity_and_handles_fonts() {
+        let enc_out = match std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+        {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+            _ => return,
+        };
+        let vcodec_args: Vec<&str> = if enc_out.contains(" libx264 ") {
+            vec!["-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-pix_fmt", "yuv420p"]
+        } else if enc_out.contains(" libsvtav1 ") {
+            vec!["-c:v", "libsvtav1", "-preset", "12", "-g", "24", "-pix_fmt", "yuv420p"]
+        } else {
+            return;
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("goby-probe-fast-{}-{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let meta_path = dir.join("chapters.txt");
+        let srt_path = dir.join("subs.srt");
+        let ass_path = dir.join("subs.ass");
+        let font_path = dir.join("Font.ttf");
+        let mkv_no_ass = dir.join("no_ass_font.mkv");
+        let mkv_with_ass = dir.join("with_ass_font.mkv");
+        let mp4_path = dir.join("clip.mp4");
+
+        std::fs::write(
+            &meta_path,
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=3000\ntitle=Intro\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=3000\nEND=6000\ntitle=Main\n",
+        )
+        .unwrap();
+        std::fs::write(&srt_path, "1\n00:00:00,500 --> 00:00:02,000\nHello SRT\n").unwrap();
+        std::fs::write(
+            &ass_path,
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Font,20\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,Hello ASS\n",
+        )
+        .unwrap();
+        let font_bytes = vec![0x3Cu8; 3 * 1024 * 1024];
+        std::fs::write(&font_path, &font_bytes).unwrap();
+
+        let mk_mkv = |sub_path: &std::path::Path, sub_codec: &str, dst: &std::path::Path| {
+            let st = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=6:size=320x180:rate=24",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=48000",
+                    "-i",
+                ])
+                .arg(sub_path)
+                .args(["-i"])
+                .arg(&meta_path)
+                .args(["-map_metadata", "3", "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0"])
+                .args(&vcodec_args)
+                .args(["-c:a", "aac", "-c:s", sub_codec, "-attach"])
+                .arg(&font_path)
+                .args(["-metadata:s:t:0", "mimetype=font/ttf", "-metadata:s:t:0", "filename=Font.ttf"])
+                .arg(dst)
+                .status()
+                .unwrap();
+            assert!(st.success(), "ffmpeg MKV generation failed for {:?}", dst);
+        };
+
+        mk_mkv(&srt_path, "srt", &mkv_no_ass);
+        mk_mkv(&ass_path, "ass", &mkv_with_ass);
+
+        let st_mp4 = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=6:size=320x180:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=48000",
+                "-map", "0:v:0", "-map", "1:a:0",
+            ])
+            .args(&vcodec_args)
+            .args(["-c:a", "aac", "-movflags", "+faststart"])
+            .arg(&mp4_path)
+            .status()
+            .unwrap();
+        assert!(st_mp4.success(), "ffmpeg MP4 generation failed");
+
+        let cancel = Arc::new(CancelState::new());
+
+        // 1. Non-ASS MKV with 3 MiB font: Pure-Rust fast path succeeds, reports attachment_count=1,
+        //    emits 0 bytes to out_file (never reads the 3 MiB font), and matches FFmpeg parity.
+        {
+            let spec = ProbeSpec {
+                job_id: "fast-no-ass".into(),
+                extract_attachments: true,
+                ..Default::default()
+            };
+            let out_path = dir.join("no_ass_out.bin");
+            let in_job = JobInput::File(File::open(&mkv_no_ass).unwrap());
+            let mut out = JobOutput::File(File::create(&out_path).unwrap());
+            let (fast_res, fast_val) = try_run_probe_fast_rust(
+                &spec,
+                Some(&in_job),
+                Some(&mut out),
+                &cancel,
+            )
+            .expect("expected Pure-Rust fast probe for non-ASS MKV");
+            assert!(fast_res.ok, "fast probe failed: {:?}", fast_res.message);
+            let fast_pr: ProbeResult = serde_json::from_value(fast_val.unwrap()).unwrap();
+            assert_eq!(std::fs::read(&out_path).unwrap().len(), 0, "non-ASS MKV must emit 0 attachment bytes");
+            assert_eq!(fast_pr.container, "mkv");
+            assert_eq!(fast_pr.attachment_count, 1);
+            assert_eq!(fast_pr.chapters.len(), 2);
+            assert_eq!(fast_pr.streams.len(), 3);
+
+            // Force FFmpeg probe via scan_reorder_depth=true and verify field parity.
+            let ff_spec = ProbeSpec {
+                job_id: "ff-no-ass".into(),
+                scan_reorder_depth: true,
+                ..Default::default()
+            };
+            let (ff_res, ff_val) = run_probe(
+                &ff_spec,
+                Some(JobInput::File(File::open(&mkv_no_ass).unwrap())),
+                None,
+                &cancel,
+            );
+            assert!(ff_res.ok);
+            let ff_pr: ProbeResult = serde_json::from_value(ff_val.unwrap()).unwrap();
+            assert_eq!(fast_pr.container, ff_pr.container);
+            assert_eq!(fast_pr.attachment_count, ff_pr.attachment_count);
+            assert_eq!(fast_pr.chapters, ff_pr.chapters);
+            assert_eq!(fast_pr.streams.len(), ff_pr.streams.len());
+            for (a, b) in fast_pr.streams.iter().zip(ff_pr.streams.iter()) {
+                assert_eq!((a.stream_index, &a.kind, &a.codec, a.width, a.height, a.bit_depth, &a.chroma, a.channels, a.sample_rate),
+                           (b.stream_index, &b.kind, &b.codec, b.width, b.height, b.bit_depth, &b.chroma, b.channels, b.sample_rate));
+                assert_eq!(a.profile, b.profile);
+                assert_eq!(a.interlaced, b.interlaced);
+                assert!((a.frame_rate - b.frame_rate).abs() < 0.2, "fps mismatch: {} vs {}", a.frame_rate, b.frame_rate);
+            }
+        }
+
+        // 2. ASS MKV with 3 MiB font: Pure-Rust fast path streams the exact 3 MiB font inline.
+        {
+            let spec = ProbeSpec {
+                job_id: "fast-with-ass".into(),
+                extract_attachments: true,
+                ..Default::default()
+            };
+            let out_path = dir.join("with_ass_out.bin");
+            let in_job = JobInput::File(File::open(&mkv_with_ass).unwrap());
+            let mut out = JobOutput::File(File::create(&out_path).unwrap());
+            let (fast_res, fast_val) = try_run_probe_fast_rust(
+                &spec,
+                Some(&in_job),
+                Some(&mut out),
+                &cancel,
+            )
+            .expect("expected Pure-Rust fast probe for ASS MKV");
+            assert!(fast_res.ok);
+            let fast_pr: ProbeResult = serde_json::from_value(fast_val.unwrap()).unwrap();
+            assert_eq!(fast_pr.attachment_count, 1);
+            let raw_att = std::fs::read(&out_path).unwrap();
+            assert_eq!(raw_att[0], 2);
+            let stream_idx = i32::from_be_bytes([raw_att[1], raw_att[2], raw_att[3], raw_att[4]]);
+            assert_eq!(stream_idx, 3);
+            let name_len = u16::from_be_bytes([raw_att[5], raw_att[6]]) as usize;
+            assert_eq!(&raw_att[7..7 + name_len], b"Font.ttf");
+            let mime_off = 7 + name_len;
+            let mime_len = u16::from_be_bytes([raw_att[mime_off], raw_att[mime_off + 1]]) as usize;
+            assert_eq!(&raw_att[mime_off + 2..mime_off + 2 + mime_len], b"font/ttf");
+            let data_off = mime_off + 2 + mime_len;
+            let data_len = u32::from_be_bytes([
+                raw_att[data_off],
+                raw_att[data_off + 1],
+                raw_att[data_off + 2],
+                raw_att[data_off + 3],
+            ]) as usize;
+            assert_eq!(data_len, font_bytes.len());
+            assert_eq!(&raw_att[data_off + 4..data_off + 4 + data_len], font_bytes.as_slice());
+        }
+
+        // 3. Faststart MP4: Pure-Rust fast path succeeds and matches FFmpeg parity.
+        {
+            let spec = ProbeSpec {
+                job_id: "fast-mp4".into(),
+                ..Default::default()
+            };
+            let in_job = JobInput::File(File::open(&mp4_path).unwrap());
+            let (fast_res, fast_val) = try_run_probe_fast_rust(
+                &spec,
+                Some(&in_job),
+                None,
+                &cancel,
+            )
+            .expect("expected Pure-Rust fast probe for MP4");
+            assert!(fast_res.ok);
+            let fast_pr: ProbeResult = serde_json::from_value(fast_val.unwrap()).unwrap();
+
+            let ff_spec = ProbeSpec {
+                job_id: "ff-mp4".into(),
+                scan_reorder_depth: true,
+                ..Default::default()
+            };
+            let (ff_res, ff_val) = run_probe(
+                &ff_spec,
+                Some(JobInput::File(File::open(&mp4_path).unwrap())),
+                None,
+                &cancel,
+            );
+            assert!(ff_res.ok);
+            let ff_pr: ProbeResult = serde_json::from_value(ff_val.unwrap()).unwrap();
+            assert_eq!(fast_pr.container, ff_pr.container);
+            assert_eq!(fast_pr.streams.len(), ff_pr.streams.len());
+            for (a, b) in fast_pr.streams.iter().zip(ff_pr.streams.iter()) {
+                assert_eq!((a.stream_index, &a.kind, &a.codec, a.width, a.height, a.bit_depth, &a.chroma, a.channels, a.sample_rate),
+                           (b.stream_index, &b.kind, &b.codec, b.width, b.height, b.bit_depth, &b.chroma, b.channels, b.sample_rate));
+                assert_eq!(a.profile, b.profile);
+                assert!((a.frame_rate - b.frame_rate).abs() < 0.2);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

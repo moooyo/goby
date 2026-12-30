@@ -51,6 +51,7 @@ const ID_CODEC_PRIVATE: u32 = 0x63A2;
 const ID_CODEC_DELAY: u32 = 0x56AA;
 const ID_SEEK_PRE_ROLL: u32 = 0x56BB;
 const ID_VIDEO: u32 = 0xE0;
+const ID_FLAG_INTERLACED: u32 = 0x9A;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
 const ID_DISPLAY_WIDTH: u32 = 0x54B0;
@@ -112,6 +113,10 @@ const ID_CHAPTER_TIME_END: u32 = 0x92;
 const ID_CHAPTER_DISPLAY: u32 = 0x80;
 const ID_CHAP_STRING: u32 = 0x85;
 const ID_ATTACHMENTS: u32 = 0x1941_A469;
+const ID_ATTACHED_FILE: u32 = 0x61A7;
+const ID_FILE_NAME: u32 = 0x466E;
+const ID_FILE_MIME_TYPE: u32 = 0x4660;
+const ID_FILE_DATA: u32 = 0x465C;
 
 const MAX_INFO_BYTES: usize = 1024 * 1024;
 const MAX_TRACKS_BYTES: usize = 16 * 1024 * 1024;
@@ -119,6 +124,8 @@ const MAX_CUES_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CHAPTERS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEEKHEAD_BYTES: usize = 1024 * 1024;
 const MAX_BLOCK_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MKV_ATTACHMENTS: usize = 1024;
+const ATTACHMENT_META_BUF_BYTES: usize = 4 * 1024;
 const CLUSTER_READ_BUF_BYTES: usize = 256 * 1024;
 const SAMPLE_CLUSTER_READ_BUF_BYTES: usize = 16 * 1024;
 
@@ -165,6 +172,25 @@ pub struct MkvCue {
     pub cluster_file_offset: u64,
 }
 
+/// Metadata and exact file-offset span for one Matroska `AttachedFile` entry.
+/// Parsed without reading `FileData` payload bytes so probing font-heavy MKVs
+/// never touches 30-80 MiB of embedded fonts unless explicitly requested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkvAttachmentMeta {
+    /// Virtual stream index matching libavformat (`tracks.len() + ordinal`).
+    pub stream_index: i32,
+    pub filename: String,
+    pub mime_type: String,
+    pub data_offset: u64,
+    pub data_len: u64,
+}
+
+impl MkvAttachmentMeta {
+    fn estimated_heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.filename.len() + self.mime_type.len()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MkvTrack {
     /// 0-based `TrackEntry` ordinal matching libavformat `AVStream.index`.
@@ -189,6 +215,8 @@ pub struct MkvTrack {
     pub width: u16,
     pub height: u16,
     pub bit_depth: u8,
+    /// Matroska `FlagInterlaced`: 0 = undetermined, 1 = interlaced, 2 = progressive.
+    pub flag_interlaced: u8,
     pub pixel_aspect: Option<[u32; 2]>,
     pub color_info: Option<VideoColorInfo>,
     pub mastering_display: Option<[u8; 24]>,
@@ -373,6 +401,7 @@ pub struct ParsedMkv {
     pub tracks: Vec<MkvTrack>,
     pub cues: Vec<MkvCue>,
     pub chapters: Vec<ProbeChapterFact>,
+    pub attachments: Vec<MkvAttachmentMeta>,
 }
 
 impl ParsedMkv {
@@ -416,6 +445,7 @@ impl ParsedMkv {
         let mut tracks_parsed: Option<Vec<MkvTrack>> = None;
         let mut cues_parsed: Option<Vec<MkvCue>> = None;
         let mut chapters_raw: Option<Vec<u8>> = None;
+        let mut attachments_span: Option<(u64, u64)> = None;
         let mut first_cluster_offset = segment_end;
         let mut top_elems = 0usize;
 
@@ -461,6 +491,10 @@ impl ParsedMkv {
                     let mut buf = Vec::new();
                     reader.read_exact_into(sz as usize, &mut buf)?;
                     chapters_raw = Some(buf);
+                }
+                ID_ATTACHMENTS if attachments_span.is_none() => {
+                    attachments_span = Some((body_off, elem_end));
+                    reader.seek_to(elem_end);
                 }
                 _ => {
                     reader.seek_to(elem_end);
@@ -510,6 +544,16 @@ impl ParsedMkv {
                         chapters_raw = Some(buf);
                     }
                 }
+                ID_ATTACHMENTS if attachments_span.is_none() => {
+                    let mut hdr_reader = BufferedPread::new(file, file_size, abs_off, 64);
+                    if let Ok((id, Some(sz))) = read_elem_hdr(&mut hdr_reader) {
+                        if id == ID_ATTACHMENTS {
+                            let body_off = hdr_reader.pos();
+                            let elem_end = body_off.saturating_add(sz).min(segment_end);
+                            attachments_span = Some((body_off, elem_end));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -531,6 +575,13 @@ impl ParsedMkv {
             .as_deref()
             .map(|b| parse_chapters(b, duration_ms))
             .unwrap_or_default();
+
+        let attachments = match attachments_span {
+            Some((body_off, elem_end)) => {
+                parse_attachments_meta(file, file_size, body_off, elem_end, tracks.len() as i32)
+            }
+            None => Vec::new(),
+        };
 
         cues.sort_by_key(|c| (c.time_ticks, c.cluster_file_offset, c.track_number));
         if first_cluster_offset >= segment_end {
@@ -556,6 +607,7 @@ impl ParsedMkv {
             tracks,
             cues,
             chapters,
+            attachments,
         })
     }
 
@@ -572,6 +624,11 @@ impl ParsedMkv {
                 .chapters
                 .iter()
                 .map(|c| std::mem::size_of::<ProbeChapterFact>() + c.title.len())
+                .sum::<usize>()
+            + self
+                .attachments
+                .iter()
+                .map(MkvAttachmentMeta::estimated_heap_bytes)
                 .sum::<usize>()
     }
 
@@ -2358,7 +2415,7 @@ pub fn synthesize_mkv_video_dts(pts: &[i64]) -> (Vec<i64>, i64) {
 }
 
 /// Parses exact `sps_max_num_reorder_pics` from an ISO-BMFF `hvcC` configuration record.
-fn parse_hevc_hvcc_reorder_frames(hvcc: &[u8]) -> Option<u32> {
+pub(crate) fn parse_hevc_hvcc_reorder_frames(hvcc: &[u8]) -> Option<u32> {
     if hvcc.len() < 23 || hvcc[0] != 1 {
         return None;
     }
@@ -2444,7 +2501,7 @@ fn parse_hevc_hvcc_reorder_frames(hvcc: &[u8]) -> Option<u32> {
 /// Parses `max_num_reorder_frames` from an ISO-BMFF `avcC` record when present
 /// (returns `Some(0)` immediately for Baseline profile `66`, or parses SPS VUI
 /// `bitstream_restriction_flag` when available; `None` falls back to default).
-fn parse_h264_avcc_reorder_frames(avcc: &[u8]) -> Option<u32> {
+pub(crate) fn parse_h264_avcc_reorder_frames(avcc: &[u8]) -> Option<u32> {
     if avcc.len() < 7 || avcc[0] != 1 {
         return None;
     }
@@ -2877,6 +2934,7 @@ fn parse_track_entry(body: &[u8], stream_index: i32) -> MkvTrack {
     let mut width = 0u16;
     let mut height = 0u16;
     let mut bit_depth = 8u8;
+    let mut flag_interlaced = 0u8;
     let mut pixel_aspect: Option<[u32; 2]> = None;
     let mut color_info: Option<VideoColorInfo> = None;
     let mut mastering_display: Option<[u8; 24]> = None;
@@ -2920,6 +2978,9 @@ fn parse_track_entry(body: &[u8], stream_index: i32) -> MkvTrack {
                 let mut disp_unit = 0u64;
                 for vc in iter_ebml_children(c.body) {
                     match vc.id {
+                        ID_FLAG_INTERLACED => {
+                            flag_interlaced = parse_ebml_uint(vc.body).min(2) as u8;
+                        }
                         ID_PIXEL_WIDTH => width = parse_ebml_uint(vc.body).min(u16::MAX as u64) as u16,
                         ID_PIXEL_HEIGHT => {
                             height = parse_ebml_uint(vc.body).min(u16::MAX as u64) as u16
@@ -3100,6 +3161,7 @@ fn parse_track_entry(body: &[u8], stream_index: i32) -> MkvTrack {
         width,
         height,
         bit_depth,
+        flag_interlaced,
         pixel_aspect,
         color_info,
         mastering_display,
@@ -3231,6 +3293,95 @@ fn parse_mkv_mastering_metadata(body: &[u8]) -> Option<[u8; 24]> {
     Some(out)
 }
 
+/// Walks Matroska `Attachments -> AttachedFile` metadata via a small 4 KiB
+/// `BufferedPread` window, recording exact `(data_offset, data_len)` spans for
+/// `FileData` while immediately seeking past every payload with zero font I/O.
+fn parse_attachments_meta(
+    file: &File,
+    file_size: u64,
+    body_off: u64,
+    elem_end: u64,
+    base_stream_index: i32,
+) -> Vec<MkvAttachmentMeta> {
+    let mut out = Vec::new();
+    let end = elem_end.min(file_size);
+    if body_off >= end {
+        return out;
+    }
+    let mut reader = BufferedPread::new(file, end, body_off, ATTACHMENT_META_BUF_BYTES);
+    let mut str_buf: Vec<u8> = Vec::with_capacity(256);
+
+    while reader.pos() < end && out.len() < MAX_MKV_ATTACHMENTS {
+        let Ok((id, size_opt)) = read_elem_hdr(&mut reader) else {
+            break;
+        };
+        let Some(sz) = size_opt else {
+            break;
+        };
+        let child_start = reader.pos();
+        let child_end = child_start.saturating_add(sz).min(end);
+        if id != ID_ATTACHED_FILE {
+            reader.seek_to(child_end);
+            continue;
+        }
+
+        let mut filename = String::new();
+        let mut mime_type = String::new();
+        let mut data_offset = 0u64;
+        let mut data_len = 0u64;
+        let mut sub_elems = 0usize;
+
+        while reader.pos() < child_end && sub_elems < 64 {
+            sub_elems += 1;
+            let Ok((sid, ssz_opt)) = read_elem_hdr(&mut reader) else {
+                break;
+            };
+            let Some(ssz) = ssz_opt else {
+                break;
+            };
+            let s_body = reader.pos();
+            let s_end = s_body.saturating_add(ssz).min(child_end);
+            match sid {
+                ID_FILE_NAME if ssz <= 4096 => {
+                    if reader.read_exact_into(ssz as usize, &mut str_buf).is_ok() {
+                        filename = parse_ebml_str(&str_buf).trim().to_string();
+                    } else {
+                        break;
+                    }
+                }
+                ID_FILE_MIME_TYPE if ssz <= 1024 => {
+                    if reader.read_exact_into(ssz as usize, &mut str_buf).is_ok() {
+                        mime_type = parse_ebml_str(&str_buf).trim().to_string();
+                    } else {
+                        break;
+                    }
+                }
+                ID_FILE_DATA => {
+                    data_offset = s_body;
+                    data_len = s_end.saturating_sub(s_body);
+                    // Skip payload bytes completely without reading them from storage.
+                    reader.seek_to(s_end);
+                }
+                _ => {
+                    reader.seek_to(s_end);
+                }
+            }
+        }
+
+        let stream_index = base_stream_index.saturating_add(out.len() as i32);
+        out.push(MkvAttachmentMeta {
+            stream_index,
+            filename,
+            mime_type,
+            data_offset,
+            data_len,
+        });
+        reader.seek_to(child_end);
+    }
+
+    out
+}
+
 fn parse_content_encodings(body: &[u8]) -> MkvContentEncoding {
     let mut encodings = Vec::new();
     for c in iter_ebml_children(body) {
@@ -3300,6 +3451,7 @@ fn map_mkv_codec_id(codec_id: &str, kind: MkvTrackKind) -> (String, Option<Codec
         }
         "A_MPEG/L3" => ("mp3".to_string(), None, GBRA_CODEC_UNKNOWN, false),
         "A_VORBIS" => ("vorbis".to_string(), None, GBRA_CODEC_UNKNOWN, false),
+        s if s.starts_with("A_PCM/") => ("pcm".to_string(), None, GBRA_CODEC_UNKNOWN, false),
         // Subtitles
         "S_TEXT/UTF8" => ("subrip".to_string(), None, GBRA_CODEC_UNKNOWN, true),
         "S_TEXT/ASS" | "S_TEXT/SSA" => ("ass".to_string(), None, GBRA_CODEC_UNKNOWN, true),
@@ -4093,6 +4245,7 @@ mod tests {
             width: 0,
             height: 0,
             bit_depth: 0,
+            flag_interlaced: 0,
             pixel_aspect: None,
             color_info: None,
             mastering_display: None,
@@ -5034,5 +5187,44 @@ mod tests {
         assert_eq!(parsed[0], ProbeChapterFact { start_ms: 0, end_ms: 90_000, title: "Opening".into() });
         assert_eq!(parsed[1], ProbeChapterFact { start_ms: 90_000, end_ms: 1_300_000, title: "Part A".into() });
         assert_eq!(parsed[2], ProbeChapterFact { start_ms: 1_300_000, end_ms: 1_440_000, title: "Ending".into() });
+    }
+
+    #[test]
+    fn mkv_parse_attachments_meta_skips_file_data_and_records_exact_offsets() {
+        let f1_payload = vec![0xAAu8; 200_000];
+        let f2_payload = vec![0xBBu8; 150_000];
+
+        let mut af1 = Vec::new();
+        af1.extend_from_slice(&ebml_elem(ID_FILE_NAME, b"FontA.ttf"));
+        af1.extend_from_slice(&ebml_elem(ID_FILE_MIME_TYPE, b"font/ttf"));
+        af1.extend_from_slice(&ebml_elem(ID_FILE_DATA, &f1_payload));
+
+        let mut af2 = Vec::new();
+        af2.extend_from_slice(&ebml_elem(ID_FILE_NAME, b"FontB.otf"));
+        af2.extend_from_slice(&ebml_elem(ID_FILE_MIME_TYPE, b"font/otf"));
+        af2.extend_from_slice(&ebml_elem(ID_FILE_DATA, &f2_payload));
+
+        let mut att_body = Vec::new();
+        att_body.extend_from_slice(&ebml_elem(ID_ATTACHED_FILE, &af1));
+        att_body.extend_from_slice(&ebml_elem(ID_ATTACHED_FILE, &af2));
+
+        let file = write_tmp_file("att-meta", &att_body);
+        let metas = parse_attachments_meta(&file, att_body.len() as u64, 0, att_body.len() as u64, 3);
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0].stream_index, 3);
+        assert_eq!(metas[0].filename, "FontA.ttf");
+        assert_eq!(metas[0].mime_type, "font/ttf");
+        assert_eq!(metas[0].data_len, f1_payload.len() as u64);
+        assert_eq!(metas[1].stream_index, 4);
+        assert_eq!(metas[1].filename, "FontB.otf");
+        assert_eq!(metas[1].mime_type, "font/otf");
+        assert_eq!(metas[1].data_len, f2_payload.len() as u64);
+
+        let mut read1 = vec![0u8; metas[0].data_len as usize];
+        read_exact_at(&file, metas[0].data_offset, &mut read1).unwrap();
+        assert_eq!(read1, f1_payload);
+        let mut read2 = vec![0u8; metas[1].data_len as usize];
+        read_exact_at(&file, metas[1].data_offset, &mut read2).unwrap();
+        assert_eq!(read2, f2_payload);
     }
 }
