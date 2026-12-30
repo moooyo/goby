@@ -95,3 +95,58 @@ test('reduced motion keeps the still backdrop without fetching preview metadata 
   expect(calls.descriptors).toEqual([]);
   expect(calls.streams).toEqual([]);
 });
+
+test('plays muted looping preview clip inside PosterPreview card hover popup and detaches on leave', async ({ page }) => {
+  test.skip(!videoPath || !audioPath, 'requires short synthetic MP4/MP3 fixtures');
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.route('**/media/v1/images/**', (route) => route.fulfill({
+    contentType: 'image/svg+xml',
+    body: '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="36"><rect width="64" height="36" fill="darkcyan"/></svg>',
+  }));
+  await page.route('**/api/v1/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/v1/auth/me') {
+      return route.fulfill({ json: { session_id: 1, user: { id: 1, username: 'viewer', role: 'user' } } });
+    }
+    if (path === '/api/v1/home') {
+      return route.fulfill({ json: { views: [{ id: 1, name: 'Movies', kind: 'movie', item_count: 1 }], latest: [first], resume: [], next_up: [] } });
+    }
+    if (path === '/api/v1/libraries/1/items') {
+      return route.fulfill({ json: { items: [first], total: 1, limit: 48, offset: 0 } });
+    }
+    if (path === '/api/v1/items/11') {
+      return route.fulfill({ json: { ...first, overview: '悬停浮窗预览测试' } });
+    }
+    if (path === '/api/v1/items/11/stage-previews') {
+      return route.fulfill({
+        json: {
+          sources: [{ kind: 'background', mime: 'video/mp4', sound: false, url: content(first.id, 'background') }],
+        },
+      });
+    }
+    return route.fulfill({ status: 404 });
+  });
+  await page.route('**/media/v1/stage-previews/**', (route) =>
+    route.fulfill({ contentType: 'video/mp4', path: videoPath }),
+  );
+
+  await page.goto('/#/library/1');
+  const card = page.getByRole('button', { name: first.title, exact: true });
+  await expect(card).toBeVisible();
+  await card.hover();
+
+  const dialog = page.getByRole('dialog', { name: first.title });
+  await expect(dialog).toBeVisible();
+  const cardVideo = dialog.locator('.poster-preview-stage .stage-preview-video');
+  await expect(cardVideo).toHaveAttribute('src', content(first.id, 'background'));
+  await expect(cardVideo).toHaveClass(/is-visible/);
+  const rendered = await cardVideo.evaluate((el: HTMLVideoElement) => ({ muted: el.muted, width: el.videoWidth }));
+  expect(rendered.muted).toBe(true);
+  expect(rendered.width).toBeGreaterThan(0);
+  // Silent background clip should not show a sound toggle button.
+  await expect(dialog.locator('.poster-preview-sound')).toHaveCount(0);
+
+  // Moving away closes PosterPreview and detaches the video immediately.
+  await page.mouse.move(4, 4);
+  await expect(dialog).toHaveCount(0);
+});

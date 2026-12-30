@@ -36,6 +36,8 @@ pub const JOB_KIND_REMUX_SEGMENT: &str = "remux_segment";
 pub const JOB_KIND_REMUX_RAW_AUDIO: &str = "remux_raw_audio";
 pub const JOB_KIND_EXTRACT_TEXT_SUBS: &str = "extract_text_subs";
 pub const JOB_KIND_EXTRACT_PGS_WINDOW: &str = "extract_pgs_window";
+pub const JOB_KIND_CAPTURE_POSTER: &str = "capture_poster";
+pub const JOB_KIND_BUILD_PREVIEW_CLIP: &str = "build_preview_clip";
 
 // File descriptor role constants carried in Message.FDs.
 pub const FD_ROLE_IN: &str = "in";

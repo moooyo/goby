@@ -46,7 +46,7 @@ func (h *Handler) handleStagePreviews(w http.ResponseWriter, r *http.Request, pr
 	if err != nil {
 		return StagePreviewResponse{}, err
 	}
-	if (detail.Kind != catalog.KindMovie && detail.Kind != catalog.KindSeries && detail.Kind != catalog.KindEpisode) || len(detail.StagePreviews) == 0 {
+	if (detail.Kind != catalog.KindMovie && detail.Kind != catalog.KindSeries && detail.Kind != catalog.KindEpisode && detail.Kind != catalog.KindOther) || len(detail.StagePreviews) == 0 {
 		return StagePreviewResponse{Sources: []mediaplane.StagePreviewSource{}}, nil
 	}
 	refs := make([]mediaplane.StagePreviewBlobRef, 0, len(detail.StagePreviews))

@@ -11,7 +11,17 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/platform/blob"
 )
+
+// GeneratedArtworkStore is an optional Repository extension implemented by
+// *PGRepository for fast, lock-safe fallback video-frame poster binding.
+type GeneratedArtworkStore interface {
+	NeedsGeneratedArtwork(ctx context.Context, itemID int64, allowReplaceAuto bool) (bool, error)
+	BindGeneratedArtwork(ctx context.Context, itemID int64, blobKey string, allowReplaceAuto bool) (libraryID int64, updated bool, err error)
+}
+
+var _ GeneratedArtworkStore = (*PGRepository)(nil)
 
 var (
 	// ErrInvalidArtworkSlot is returned when an unsupported artwork slot name is supplied.
@@ -159,4 +169,115 @@ func (s *Service) DeleteArtwork(
 		locks = append(locks, "artwork")
 		return doc, locks, nil
 	})
+}
+
+// StoreGeneratedArtwork validates an auto-captured video frame image payload
+// and stores it in the imported artwork BlobStore (falling back to CustomBlobs).
+func (s *Service) StoreGeneratedArtwork(ctx context.Context, data []byte) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if int64(len(data)) > maxArtworkBytes {
+		return "", fmt.Errorf("%w: exceeds %d bytes", ErrArtworkTooLarge, maxArtworkBytes)
+	}
+	if _, err := DetectImageFormat(data); err != nil {
+		return "", err
+	}
+	artStore := s.scrapedArtworkStore()
+	if artStore == nil {
+		return "", errors.New("metadata: nil blob store")
+	}
+	blobKey, _, err := artStore.Put(ctx, bytes.NewReader(data))
+	if err != nil {
+		return "", fmt.Errorf("metadata: store generated artwork: %w", err)
+	}
+	return blobKey, nil
+}
+
+// NeedsGeneratedArtwork reports whether itemID has an unlocked empty (or, when
+// allowReplaceAuto is true, previously auto-generated) poster or backdrop slot.
+func (s *Service) NeedsGeneratedArtwork(ctx context.Context, itemID int64, allowReplaceAuto bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if itemID <= 0 {
+		return false, ErrInvalidItemID
+	}
+	if err := s.ensureRepo(); err != nil {
+		return false, err
+	}
+	if gs, ok := s.repo.(GeneratedArtworkStore); ok {
+		return gs.NeedsGeneratedArtwork(ctx, itemID, allowReplaceAuto)
+	}
+	existing, err := s.repo.Get(ctx, itemID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if isFieldLocked(existing.LockedFields, "artwork") {
+		return false, nil
+	}
+	return existing.Canonical.Artwork["poster"] == "" || existing.Canonical.Artwork["backdrop"] == "", nil
+}
+
+// BindGeneratedArtworkBlob binds a previously stored generated artwork blobKey
+// onto itemID's unlocked empty (or replaceable auto-generated) poster and
+// backdrop slots without locking "artwork", publishing a targeted CatalogDelta
+// on change.
+func (s *Service) BindGeneratedArtworkBlob(ctx context.Context, itemID int64, blobKey string, allowReplaceAuto bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if itemID <= 0 {
+		return false, ErrInvalidItemID
+	}
+	if !blob.IsValidKey(blobKey) {
+		return false, errors.New("metadata: invalid generated artwork blob key")
+	}
+	if err := s.ensureRepo(); err != nil {
+		return false, err
+	}
+	if gs, ok := s.repo.(GeneratedArtworkStore); ok {
+		libraryID, updated, err := gs.BindGeneratedArtwork(ctx, itemID, blobKey, allowReplaceAuto)
+		if err != nil || !updated {
+			return updated, err
+		}
+		s.publishDelta(ctx, StoredMetadata{ItemID: itemID, LibraryID: libraryID}, "auto_poster")
+		return true, nil
+	}
+
+	var changed bool
+	stored, err := s.repo.Update(ctx, itemID, func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+		if !exists {
+			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
+		}
+		if isFieldLocked(existing.LockedFields, "artwork") {
+			return existing.Canonical, existing.LockedFields, nil
+		}
+		doc := existing.Canonical.Clone()
+		if doc.Artwork == nil {
+			doc.Artwork = make(map[string]string, 2)
+		} else {
+			doc.Artwork = maps.Clone(doc.Artwork)
+		}
+		for _, slot := range []string{"poster", "backdrop"} {
+			if doc.Artwork[slot] == "" {
+				doc.Artwork[slot] = blobKey
+				changed = true
+			}
+		}
+		return doc, existing.LockedFields, nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if changed {
+		s.publishDelta(ctx, stored, "auto_poster")
+	}
+	return changed, nil
 }

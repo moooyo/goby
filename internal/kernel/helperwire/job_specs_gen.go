@@ -186,6 +186,32 @@ type SeekSpec struct {
 	SegmentGridMS   int64  `json:"segment_grid_ms,omitempty"`
 }
 
+// CapturePosterSpec is the request payload for op: "run", kind: "capture_poster".
+type CapturePosterSpec struct {
+	JobID       string `json:"job_id"`
+	InputMode   string `json:"input_mode,omitempty"`
+	InputURL    string `json:"input_url,omitempty"`
+	InputFormat string `json:"input_format,omitempty"`
+	DurationMS  int64  `json:"duration_ms,omitempty"`
+	MaxWidth    int    `json:"max_width,omitempty"`
+	Quality     int    `json:"quality,omitempty"`
+}
+
+// BuildPreviewClipSpec is the request payload for op: "run", kind: "build_preview_clip".
+type BuildPreviewClipSpec struct {
+	JobID             string `json:"job_id"`
+	InputMode         string `json:"input_mode,omitempty"`
+	InputURL          string `json:"input_url,omitempty"`
+	InputFormat       string `json:"input_format,omitempty"`
+	DurationMS        int64  `json:"duration_ms,omitempty"`
+	MaxWidth          int    `json:"max_width,omitempty"`
+	FPS               int    `json:"fps,omitempty"`
+	SegmentCount      int    `json:"segment_count,omitempty"`
+	SegmentDurationMS int64  `json:"segment_duration_ms,omitempty"`
+	CRF               int    `json:"crf,omitempty"`
+	MaxBytes          int64  `json:"max_bytes,omitempty"`
+}
+
 // ProbeStreamFact holds elementary stream metadata extracted by libavformat/libavcodec.
 type ProbeStreamFact struct {
 	StreamIndex   int     `json:"stream_index"`
@@ -426,4 +452,22 @@ type ExtractPGSWindowResult struct {
 	BytesWritten int64 `json:"bytes_written"`
 	ArenaOffset  int64 `json:"arena_offset"`
 	PacketCount  int   `json:"packet_count"`
+}
+
+// CapturePosterOutput summarizes a completed capture_poster job.
+type CapturePosterOutput struct {
+	Width        int   `json:"width"`
+	Height       int   `json:"height"`
+	TimestampMS  int64 `json:"timestamp_ms"`
+	BytesWritten int64 `json:"bytes_written"`
+}
+
+// BuildPreviewClipOutput summarizes a completed build_preview_clip job.
+type BuildPreviewClipOutput struct {
+	Width        int   `json:"width"`
+	Height       int   `json:"height"`
+	DurationMS   int64 `json:"duration_ms"`
+	Segments     int   `json:"segments"`
+	Frames       int   `json:"frames"`
+	BytesWritten int64 `json:"bytes_written"`
 }

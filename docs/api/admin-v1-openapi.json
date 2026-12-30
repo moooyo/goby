@@ -155,7 +155,7 @@
     "/admin/v1/libraries/{libraryId}": {
       "patch": {
         "operationId": "updateLibrary",
-        "summary": "Rename a media library or update its default ordering scheme",
+        "summary": "Update a media library's name, default ordering scheme, or auto-poster/preview switches",
         "tags": [
           "Libraries"
         ],
@@ -297,6 +297,93 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ScanLibraryResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/libraries/{libraryId}/backfill-media": {
+      "post": {
+        "operationId": "backfillLibraryMedia",
+        "summary": "Reset and trigger background fallback video-frame poster and/or hover preview clip generation for a library",
+        "tags": [
+          "Libraries"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "libraryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackfillLibraryMediaRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillLibraryMediaResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -2419,6 +2506,8 @@
           "name",
           "kind",
           "storage_uri",
+          "auto_poster_enabled",
+          "auto_preview_enabled",
           "item_count"
         ],
         "properties": {
@@ -2449,6 +2538,12 @@
               "absolute",
               "custom"
             ]
+          },
+          "auto_poster_enabled": {
+            "type": "boolean"
+          },
+          "auto_preview_enabled": {
+            "type": "boolean"
           },
           "item_count": {
             "type": "integer"
@@ -2526,6 +2621,12 @@
           },
           "storage_uri": {
             "type": "string"
+          },
+          "auto_poster_enabled": {
+            "type": "boolean"
+          },
+          "auto_preview_enabled": {
+            "type": "boolean"
           }
         }
       },
@@ -2543,6 +2644,12 @@
               "absolute",
               "custom"
             ]
+          },
+          "auto_poster_enabled": {
+            "type": "boolean"
+          },
+          "auto_preview_enabled": {
+            "type": "boolean"
           }
         }
       },
@@ -2583,6 +2690,40 @@
           },
           "enqueued": {
             "type": "boolean"
+          }
+        }
+      },
+      "BackfillLibraryMediaRequest": {
+        "type": "object",
+        "properties": {
+          "posters": {
+            "type": "boolean"
+          },
+          "previews": {
+            "type": "boolean"
+          },
+          "force": {
+            "type": "boolean"
+          }
+        }
+      },
+      "BackfillLibraryMediaResponse": {
+        "type": "object",
+        "required": [
+          "library_id",
+          "posters_reset",
+          "previews_reset"
+        ],
+        "properties": {
+          "library_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "posters_reset": {
+            "type": "integer"
+          },
+          "previews_reset": {
+            "type": "integer"
           }
         }
       },

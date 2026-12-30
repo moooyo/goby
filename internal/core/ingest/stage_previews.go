@@ -13,6 +13,11 @@ import (
 const (
 	stagePreviewVideoMaxBytes int64 = 32 << 20
 	stagePreviewAudioMaxBytes int64 = 12 << 20
+
+	// StagePreviewSourceCurated marks operator-provided clips from .goby-previews/.
+	StagePreviewSourceCurated = "curated"
+	// StagePreviewSourceGenerated marks background auto-generated hover preview clips.
+	StagePreviewSourceGenerated = "generated"
 )
 
 // DiscoveredStagePreview describes one curated preview clip found beneath
@@ -30,11 +35,19 @@ type DiscoveredStagePreview struct {
 // StagePreviewRecord mirrors catalog.StagePreviewRecord persisted in
 // catalog_items.stage_previews JSONB.
 type StagePreviewRecord struct {
-	Slug    string `json:"slug"`
-	BlobKey string `json:"blob_key"`
-	Size    int64  `json:"size"`
-	MtimeNS int64  `json:"mtime_ns,omitempty"`
-	ETag    string `json:"etag,omitempty"`
+	Slug          string `json:"slug"`
+	BlobKey       string `json:"blob_key"`
+	Size          int64  `json:"size"`
+	Source        string `json:"source,omitempty"`
+	MediaRevision int32  `json:"media_revision,omitempty"`
+	MtimeNS       int64  `json:"mtime_ns,omitempty"`
+	ETag          string `json:"etag,omitempty"`
+}
+
+// IsGenerated reports whether r was produced by background preview generation
+// rather than an operator-curated .goby-previews/ file.
+func (r StagePreviewRecord) IsGenerated() bool {
+	return r.Source == StagePreviewSourceGenerated
 }
 
 // StagePreviewStore reads and updates scan-indexed stage preview records on
@@ -142,7 +155,7 @@ func (r *PGRepository) UpdateItemStagePreviews(ctx context.Context, libraryID, i
 		WHERE id = $1
 		  AND library_id = $2
 		  AND deleted_at IS NULL
-		  AND kind IN ('movie', 'series', 'episode')`,
+		  AND kind IN ('movie', 'series', 'episode', 'other')`,
 		itemID, libraryID, string(encoded),
 	)
 	if err != nil {

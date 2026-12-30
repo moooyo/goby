@@ -12,6 +12,7 @@ import (
 const (
 	extraParentalRatingLabelKey  = "_parental_rating_label"
 	extraSidecarArtworkStampsKey = "_sidecar_artwork_stamps"
+	extraAutoArtworkSlotsKey     = "_auto_artwork_slots"
 
 	// maxSidecarNFOBytes matches metacodec's 4 MiB document decode ceiling so
 	// storage OpenRange requests never pull unbounded multi-GiB files.

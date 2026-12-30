@@ -569,6 +569,7 @@ func reconcileStagePreviews(ctx context.Context, deps Deps, target ingest.Librar
 			seenSlug[dp.Slug] = struct{}{}
 
 			if prev, ok := prevBySlug[dp.Slug]; ok &&
+				!prev.IsGenerated() &&
 				prev.Size == dp.Size &&
 				prev.MtimeNS == dp.MtimeNS &&
 				prev.ETag == dp.ETag &&
@@ -607,16 +608,18 @@ func reconcileStagePreviews(ctx context.Context, deps Deps, target ingest.Librar
 			})
 		}
 
-		if !fullPreviewWalk && target.Prefix != fmt.Sprintf("%s/%d", storage.StagePreviewDir, itemID) {
-			for _, prev := range existingByItem[itemID] {
-				if _, replaced := seenSlug[prev.Slug]; !replaced {
-					next = append(next, prev)
-				}
+		keepUntouchedCurated := !fullPreviewWalk && target.Prefix != fmt.Sprintf("%s/%d", storage.StagePreviewDir, itemID)
+		for _, prev := range existingByItem[itemID] {
+			if _, replaced := seenSlug[prev.Slug]; replaced {
+				continue
 			}
-			slices.SortFunc(next, func(a, b ingest.StagePreviewRecord) int {
-				return strings.Compare(a.Slug, b.Slug)
-			})
+			if prev.IsGenerated() || keepUntouchedCurated {
+				next = append(next, prev)
+			}
 		}
+		slices.SortFunc(next, func(a, b ingest.StagePreviewRecord) int {
+			return strings.Compare(a.Slug, b.Slug)
+		})
 
 		if stagePreviewRecordsEqual(existingByItem[itemID], next) {
 			continue
@@ -631,11 +634,20 @@ func reconcileStagePreviews(ctx context.Context, deps Deps, target ingest.Librar
 	}
 
 	if fullPreviewWalk {
-		for itemID := range existingByItem {
+		for itemID, existing := range existingByItem {
 			if _, stillPresent := discoveredByItem[itemID]; stillPresent {
 				continue
 			}
-			updated, uErr := deps.StagePreviews.UpdateItemStagePreviews(ctx, target.LibraryID, itemID, nil)
+			var kept []ingest.StagePreviewRecord
+			for _, rec := range existing {
+				if rec.IsGenerated() {
+					kept = append(kept, rec)
+				}
+			}
+			if stagePreviewRecordsEqual(existing, kept) {
+				continue
+			}
+			updated, uErr := deps.StagePreviews.UpdateItemStagePreviews(ctx, target.LibraryID, itemID, kept)
 			if uErr != nil {
 				return uErr
 			}

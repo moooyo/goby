@@ -1139,6 +1139,74 @@ func TestReconcileStagePreviewsIndexesCachesSkipsAndPrunes(t *testing.T) {
 	}
 }
 
+func TestReconcileStagePreviewsPreservesGeneratedAndCuratedWins(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	defer mem.Close()
+
+	blobs := blob.NewMemoryStore()
+	genKey, _, err := blobs.Put(ctx, strings.NewReader("generated-bg-mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	curThemeKey, _, err := blobs.Put(ctx, strings.NewReader("curated-theme-mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spStore := &stubStagePreviewStore{
+		byItem: map[int64][]ingest.StagePreviewRecord{
+			101: {
+				{Slug: "background", BlobKey: genKey, Size: 16, Source: ingest.StagePreviewSourceGenerated, MediaRevision: 1},
+				{Slug: "theme-video", BlobKey: curThemeKey, Size: 17},
+			},
+			102: {
+				{Slug: "background", BlobKey: genKey, Size: 16, Source: ingest.StagePreviewSourceGenerated, MediaRevision: 1},
+			},
+		},
+	}
+	deps := Deps{Blobs: blobs, StagePreviews: spStore}
+	target := ingest.LibraryTarget{LibraryID: 1, Kind: "movie", Backend: mem}
+
+	// 1. Complete walk with zero .goby-previews/ files prunes curated theme-video on 101
+	//    while preserving generated background clips on both 101 and 102.
+	if err := reconcileStagePreviews(ctx, deps, target, ingest.ScanStats{LibraryID: 1, CompleteEnumeration: true}); err != nil {
+		t.Fatalf("reconcileStagePreviews prune curated only: %v", err)
+	}
+	if len(spStore.byItem[101]) != 1 || spStore.byItem[101][0].Slug != "background" || !spStore.byItem[101][0].IsGenerated() {
+		t.Fatalf("item 101 expected only preserved generated background, got %+v", spStore.byItem[101])
+	}
+	if len(spStore.byItem[102]) != 1 || spStore.byItem[102][0].BlobKey != genKey {
+		t.Fatalf("item 102 expected untouched generated background, got %+v", spStore.byItem[102])
+	}
+
+	// 2. Adding a curated .goby-previews/101/background.mp4 overrides the generated clip.
+	curBGBytes := []byte("curated-override-bg-mp4")
+	if err := mem.Put(storage.StagePreviewDir+"/101/background.mp4", curBGBytes, time.Now().UnixNano(), ""); err != nil {
+		t.Fatal(err)
+	}
+	st, err := mem.Stat(ctx, storage.StagePreviewDir+"/101/background.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileStagePreviews(ctx, deps, target, ingest.ScanStats{
+		LibraryID:           1,
+		CompleteEnumeration: true,
+		StagePreviews: []ingest.DiscoveredStagePreview{
+			{ItemID: 101, Slug: "background", RelPath: st.RelPath, Size: st.Size, MtimeNS: st.MtimeNS, MaxBytes: 32 << 20},
+		},
+	}); err != nil {
+		t.Fatalf("reconcileStagePreviews curated override: %v", err)
+	}
+	if len(spStore.byItem[101]) != 1 || spStore.byItem[101][0].IsGenerated() || spStore.byItem[101][0].BlobKey == genKey {
+		t.Fatalf("item 101 expected curated background override, got %+v", spStore.byItem[101])
+	}
+	// Item 102's generated clip remains intact across the full walk.
+	if len(spStore.byItem[102]) != 1 || !spStore.byItem[102][0].IsGenerated() {
+		t.Fatalf("item 102 generated preview should remain intact, got %+v", spStore.byItem[102])
+	}
+}
+
 func TestRunAssetLocalIngestSkipsRedundantStep3ChaptersWhenAlreadyProbed(t *testing.T) {
 	ctx := context.Background()
 	mem := storage.NewMemoryBackend()

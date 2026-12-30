@@ -50,7 +50,7 @@ export function HomeStageBackdrop({ item, mode = 'featured', onAccent }: {
   const hasItem = Boolean(item);
 
   return (
-    <StageMediaPreview className="home-backdrop" itemId={item?.kind === 'movie' || item?.kind === 'series' || item?.kind === 'episode' ? item?.id : undefined}>
+    <StageMediaPreview className="home-backdrop" itemId={item?.kind === 'movie' || item?.kind === 'series' || item?.kind === 'episode' || item?.kind === 'other' ? item?.id : undefined}>
       {layers.map(({ src, poster: isPoster }) => (
         <img
           key={src}

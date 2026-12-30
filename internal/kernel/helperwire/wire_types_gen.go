@@ -42,6 +42,8 @@ const (
 	JobKindRemuxRawAudio    = "remux_raw_audio"
 	JobKindExtractTextSubs  = "extract_text_subs"
 	JobKindExtractPGSWindow = "extract_pgs_window"
+	JobKindCapturePoster    = "capture_poster"
+	JobKindBuildPreviewClip = "build_preview_clip"
 )
 
 // File descriptor role constants carried in Message.FDs.

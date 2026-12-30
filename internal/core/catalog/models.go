@@ -230,14 +230,17 @@ type MediaMarker struct {
 	Source  string `json:"source,omitempty"`
 }
 
-// StagePreviewRecord describes one scan-indexed curated stage preview sidecar
-// cached in DerivedBlobs so Home/Detail preview lookups stay strictly hot-plane.
+// StagePreviewRecord describes one stage preview clip (curated sidecar or
+// auto-generated background preview) cached in DerivedBlobs so Home, Detail,
+// and PosterPreview lookups stay strictly hot-plane.
 type StagePreviewRecord struct {
-	Slug    string `json:"slug"`
-	BlobKey string `json:"blob_key"`
-	Size    int64  `json:"size"`
-	MtimeNS int64  `json:"mtime_ns,omitempty"`
-	ETag    string `json:"etag,omitempty"`
+	Slug          string `json:"slug"`
+	BlobKey       string `json:"blob_key"`
+	Size          int64  `json:"size"`
+	Source        string `json:"source,omitempty"`
+	MediaRevision int32  `json:"media_revision,omitempty"`
+	MtimeNS       int64  `json:"mtime_ns,omitempty"`
+	ETag          string `json:"etag,omitempty"`
 }
 
 // ItemDetail extends ItemSummary with on-demand hydrated rich metadata, media streams,

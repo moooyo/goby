@@ -374,10 +374,13 @@ const saveCatalogItemMetadataSQL = `
 		tags                          = $15,
 		ratings                       = $16::jsonb,
 		artwork                       = $17::jsonb,
-		extra                         = CASE
+		extra                         = (CASE
 			WHEN $21::text IS NOT NULL THEN ($18::jsonb || jsonb_build_object('_sidecar_artwork_stamps', $21::jsonb))
 			WHEN ci.extra ? '_sidecar_artwork_stamps' THEN ($18::jsonb || jsonb_build_object('_sidecar_artwork_stamps', ci.extra->'_sidecar_artwork_stamps'))
 			ELSE $18::jsonb
+		END) || CASE
+			WHEN ci.extra ? '_auto_artwork_slots' THEN jsonb_build_object('_auto_artwork_slots', ci.extra->'_auto_artwork_slots')
+			ELSE '{}'::jsonb
 		END,
 		locked_fields                 = $19,
 		metadata_scrape_pending       = CASE WHEN $20 THEN FALSE ELSE ci.metadata_scrape_pending END,
@@ -442,7 +445,7 @@ func saveTx(
 
 	extraMap := make(map[string]any, len(prepared.Extra)+1)
 	for k, v := range prepared.Extra {
-		if k == extraSidecarArtworkStampsKey {
+		if k == extraSidecarArtworkStampsKey || k == extraAutoArtworkSlotsKey {
 			continue
 		}
 		extraMap[k] = v
@@ -904,6 +907,152 @@ func (r *PGRepository) BackfillParentSeriesTMDBID(ctx context.Context, childItem
 		return fmt.Errorf("metadata: backfill parent series tmdb id for item %d: %w", childItemID, err)
 	}
 	return nil
+}
+
+// NeedsGeneratedArtwork reports whether itemID has at least one unlocked empty
+// (or, when allowReplaceAuto is true, previously auto-generated) poster/backdrop slot.
+func (r *PGRepository) NeedsGeneratedArtwork(ctx context.Context, itemID int64, allowReplaceAuto bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if itemID <= 0 {
+		return false, ErrInvalidItemID
+	}
+	if err := r.ensurePool(); err != nil {
+		return false, err
+	}
+	var (
+		lockedFields []string
+		artworkRaw   []byte
+		autoSlotsRaw []byte
+	)
+	err := r.pool.QueryRow(ctx,
+		`SELECT locked_fields, artwork, extra->'_auto_artwork_slots'
+		 FROM catalog_items
+		 WHERE id = $1 AND deleted_at IS NULL`,
+		itemID,
+	).Scan(&lockedFields, &artworkRaw, &autoSlotsRaw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("metadata: precheck generated artwork %d: %w", itemID, err)
+	}
+	if isFieldLocked(normalizeLockedFields(lockedFields), "artwork") {
+		return false, nil
+	}
+	var artwork, autoSlots map[string]string
+	if len(artworkRaw) > 0 {
+		_ = json.Unmarshal(artworkRaw, &artwork)
+	}
+	if len(autoSlotsRaw) > 0 {
+		_ = json.Unmarshal(autoSlotsRaw, &autoSlots)
+	}
+	for _, slot := range []string{"poster", "backdrop"} {
+		cur := artwork[slot]
+		if cur == "" {
+			return true, nil
+		}
+		if allowReplaceAuto && autoSlots[slot] != "" && cur == autoSlots[slot] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// BindGeneratedArtwork atomically binds blobKey onto unlocked empty (or, when
+// allowReplaceAuto is true, previously auto-generated) poster and backdrop slots
+// on itemID without adding "artwork" to locked_fields.
+func (r *PGRepository) BindGeneratedArtwork(ctx context.Context, itemID int64, blobKey string, allowReplaceAuto bool) (int64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	if itemID <= 0 {
+		return 0, false, ErrInvalidItemID
+	}
+	if err := r.ensurePool(); err != nil {
+		return 0, false, err
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("metadata: begin generated artwork tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		libraryID    int64
+		lockedFields []string
+		artworkRaw   []byte
+		autoSlotsRaw []byte
+	)
+	err = tx.QueryRow(ctx,
+		`SELECT library_id, locked_fields, artwork, extra->'_auto_artwork_slots'
+		 FROM catalog_items
+		 WHERE id = $1 AND deleted_at IS NULL
+		 FOR UPDATE`,
+		itemID,
+	).Scan(&libraryID, &lockedFields, &artworkRaw, &autoSlotsRaw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("metadata: lock item %d for generated artwork: %w", itemID, err)
+	}
+	if isFieldLocked(normalizeLockedFields(lockedFields), "artwork") {
+		return libraryID, false, nil
+	}
+
+	artwork := make(map[string]string, 2)
+	if len(artworkRaw) > 0 {
+		_ = json.Unmarshal(artworkRaw, &artwork)
+	}
+	autoSlots := make(map[string]string, 2)
+	if len(autoSlotsRaw) > 0 {
+		_ = json.Unmarshal(autoSlotsRaw, &autoSlots)
+	}
+
+	changed := false
+	for _, slot := range []string{"poster", "backdrop"} {
+		cur := artwork[slot]
+		isPrevAuto := autoSlots[slot] != "" && cur == autoSlots[slot]
+		if cur == "" || (allowReplaceAuto && isPrevAuto) {
+			if cur != blobKey {
+				artwork[slot] = blobKey
+				autoSlots[slot] = blobKey
+				changed = true
+			}
+		} else if !isPrevAuto {
+			delete(autoSlots, slot)
+		}
+	}
+	if !changed {
+		return libraryID, false, nil
+	}
+
+	artworkJSON, err := marshalJSONObject(artwork)
+	if err != nil {
+		return 0, false, err
+	}
+	autoSlotsJSON, err := marshalJSONObject(autoSlots)
+	if err != nil {
+		return 0, false, err
+	}
+
+	if _, err := tx.Exec(ctx,
+		`UPDATE catalog_items
+		 SET artwork    = $2::jsonb,
+		     extra      = jsonb_set(COALESCE(extra, '{}'::jsonb), '{_auto_artwork_slots}', $3::jsonb, true),
+		     updated_at = now()
+		 WHERE id = $1 AND deleted_at IS NULL`,
+		itemID, string(artworkJSON), string(autoSlotsJSON),
+	); err != nil {
+		return 0, false, fmt.Errorf("metadata: update generated artwork %d: %w", itemID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, false, fmt.Errorf("metadata: commit generated artwork %d: %w", itemID, err)
+	}
+	return libraryID, true, nil
 }
 
 func normalizeExternalIDs(externalIDs map[string]string) map[string]string {

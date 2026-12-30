@@ -13,6 +13,7 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/media"
 )
 
 // ErrAlreadyInitialized indicates the server already has at least one user.
@@ -35,20 +36,48 @@ type LibrarySummary struct {
 	Kind                  catalog.LibraryKind    `json:"kind"`
 	StorageURI            string                 `json:"storage_uri"`
 	DefaultOrderingScheme catalog.OrderingScheme `json:"default_ordering_scheme,omitempty"`
+	AutoPosterEnabled     bool                   `json:"auto_poster_enabled"`
+	AutoPreviewEnabled    bool                   `json:"auto_preview_enabled"`
 	ItemCount             int                    `json:"item_count"`
 }
 
 // CreateLibraryInput specifies parameters for creating a media library.
 type CreateLibraryInput struct {
-	Name       string              `json:"name"`
-	Kind       catalog.LibraryKind `json:"kind"`
-	StorageURI string              `json:"storage_uri"`
+	Name               string              `json:"name"`
+	Kind               catalog.LibraryKind `json:"kind"`
+	StorageURI         string              `json:"storage_uri"`
+	AutoPosterEnabled  bool                `json:"auto_poster_enabled,omitempty"`
+	AutoPreviewEnabled bool                `json:"auto_preview_enabled,omitempty"`
 }
 
 // UpdateLibraryInput specifies mutable library attributes for PATCH /admin/v1/libraries/{libraryId}.
 type UpdateLibraryInput struct {
 	Name                  *string                 `json:"name,omitempty"`
 	DefaultOrderingScheme *catalog.OrderingScheme `json:"default_ordering_scheme,omitempty"`
+	AutoPosterEnabled     *bool                   `json:"auto_poster_enabled,omitempty"`
+	AutoPreviewEnabled    *bool                   `json:"auto_preview_enabled,omitempty"`
+}
+
+// AutoMediaBackfiller resets and schedules background fallback poster capture
+// and hover preview clip sweeps for a library.
+type AutoMediaBackfiller interface {
+	BackfillLibrary(ctx context.Context, libraryID int64, posters, previews, force bool) (postersReset int, previewsReset int, err error)
+	Wake()
+}
+
+// BackfillLibraryMediaRequest specifies parameters for POST /admin/v1/libraries/{libraryId}/backfill-media.
+type BackfillLibraryMediaRequest struct {
+	Posters  bool `json:"posters,omitempty"`
+	Previews bool `json:"previews,omitempty"`
+	Force    bool `json:"force,omitempty"`
+}
+
+// BackfillLibraryMediaResponse reports how many active probed assets were queued
+// for background fallback poster or hover preview clip generation.
+type BackfillLibraryMediaResponse struct {
+	LibraryID     int64 `json:"library_id"`
+	PostersReset  int   `json:"posters_reset"`
+	PreviewsReset int   `json:"previews_reset"`
 }
 
 // LibraryAdmin abstracts media library CRUD for /admin/v1 and initial bootstrap
@@ -285,8 +314,8 @@ func (h *Handler) handleUpdateLibrary(_ http.ResponseWriter, r *http.Request, _ 
 		return LibrarySummary{}, httpedge.BadRequest("invalid libraryId")
 	}
 	audit.SetTarget(fmt.Sprintf("library:%d", libraryID))
-	if req.Name == nil && req.DefaultOrderingScheme == nil {
-		return LibrarySummary{}, httpedge.BadRequest("at least one of name or default_ordering_scheme is required")
+	if req.Name == nil && req.DefaultOrderingScheme == nil && req.AutoPosterEnabled == nil && req.AutoPreviewEnabled == nil {
+		return LibrarySummary{}, httpedge.BadRequest("at least one of name, default_ordering_scheme, auto_poster_enabled, or auto_preview_enabled is required")
 	}
 	if req.Name != nil {
 		trimmed := strings.TrimSpace(*req.Name)
@@ -313,7 +342,43 @@ func (h *Handler) handleUpdateLibrary(_ http.ResponseWriter, r *http.Request, _ 
 			return LibrarySummary{}, httpedge.InternalError("failed to update library")
 		}
 	}
+	if h.autoMedia != nil && ((req.AutoPosterEnabled != nil && *req.AutoPosterEnabled && updated.AutoPosterEnabled) ||
+		(req.AutoPreviewEnabled != nil && *req.AutoPreviewEnabled && updated.AutoPreviewEnabled)) {
+		h.autoMedia.Wake()
+	}
 	return updated, nil
+}
+
+func (h *Handler) handleBackfillLibraryMedia(_ http.ResponseWriter, r *http.Request, _ identity.Principal, req BackfillLibraryMediaRequest, audit *httpedge.AuditScope) (BackfillLibraryMediaResponse, error) {
+	if h.autoMedia == nil {
+		return BackfillLibraryMediaResponse{}, httpedge.ServiceUnavailable("auto media generation unavailable")
+	}
+	libraryID, ok := httpedge.ParsePositiveID(r.PathValue("libraryId"))
+	if !ok {
+		return BackfillLibraryMediaResponse{}, httpedge.BadRequest("invalid libraryId")
+	}
+	audit.SetTarget(fmt.Sprintf("library:%d", libraryID))
+	if !req.Posters && !req.Previews {
+		return BackfillLibraryMediaResponse{}, httpedge.BadRequest("at least one of posters or previews must be true")
+	}
+	pReset, vReset, err := h.autoMedia.BackfillLibrary(r.Context(), libraryID, req.Posters, req.Previews, req.Force)
+	if err != nil {
+		switch {
+		case errors.Is(err, catalog.ErrLibraryNotFound):
+			return BackfillLibraryMediaResponse{}, httpedge.NotFound("library not found")
+		case errors.Is(err, media.ErrAutoMediaNotApplicable):
+			return BackfillLibraryMediaResponse{}, httpedge.BadRequest("auto posters and hover previews are not supported for music libraries")
+		case errors.Is(err, media.ErrAutoMediaDisabled):
+			return BackfillLibraryMediaResponse{}, httpedge.Conflict("auto_media_disabled", "enable the corresponding auto-media toggle on this library before backfilling")
+		default:
+			return BackfillLibraryMediaResponse{}, httpedge.InternalError("failed to schedule library media backfill")
+		}
+	}
+	return BackfillLibraryMediaResponse{
+		LibraryID:     libraryID,
+		PostersReset:  pReset,
+		PreviewsReset: vReset,
+	}, nil
 }
 
 func (h *Handler) handleDeleteLibrary(_ http.ResponseWriter, r *http.Request, _ identity.Principal, _ httpedge.NoBody, audit *httpedge.AuditScope) (httpedge.NoBody, error) {

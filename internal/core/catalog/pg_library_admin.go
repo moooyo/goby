@@ -22,15 +22,34 @@ type LibraryAdminRecord struct {
 	Kind                  string
 	StorageURI            string
 	DefaultOrderingScheme string
+	AutoPosterEnabled     bool
+	AutoPreviewEnabled    bool
 	ItemCount             int
+}
+
+// CreateLibraryRecordParams specifies fields for creating a media library row.
+type CreateLibraryRecordParams struct {
+	Name               string
+	Kind               string
+	StorageURI         string
+	AutoPosterEnabled  bool
+	AutoPreviewEnabled bool
+}
+
+// UpdateLibraryRecordParams specifies mutable fields for updating a media library row.
+type UpdateLibraryRecordParams struct {
+	Name                  *string
+	DefaultOrderingScheme *string
+	AutoPosterEnabled     *bool
+	AutoPreviewEnabled    *bool
 }
 
 // LibraryAdminStore abstracts administrative media library CRUD persistence.
 // Satisfied by *PGRepository.
 type LibraryAdminStore interface {
 	ListLibraryAdminRecords(ctx context.Context) ([]LibraryAdminRecord, error)
-	CreateLibraryRecord(ctx context.Context, name, kind, storageURI string) (LibraryAdminRecord, error)
-	UpdateLibraryRecord(ctx context.Context, libraryID int64, name, defaultOrderingScheme *string) (LibraryAdminRecord, error)
+	CreateLibraryRecord(ctx context.Context, params CreateLibraryRecordParams) (LibraryAdminRecord, error)
+	UpdateLibraryRecord(ctx context.Context, libraryID int64, params UpdateLibraryRecordParams) (LibraryAdminRecord, error)
 	DeleteLibraryRecord(ctx context.Context, libraryID int64) error
 }
 
@@ -43,6 +62,7 @@ func (r *PGRepository) ListLibraryAdminRecords(ctx context.Context) ([]LibraryAd
 	}
 	rows, err := r.pool.Query(ctx, `
 		SELECT l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
+		       l.auto_poster_enabled, l.auto_preview_enabled,
 		       (SELECT COUNT(*)::int FROM catalog_items ci WHERE ci.library_id = l.id AND ci.deleted_at IS NULL)
 		FROM libraries l
 		WHERE l.deleted_at IS NULL
@@ -55,7 +75,10 @@ func (r *PGRepository) ListLibraryAdminRecords(ctx context.Context) ([]LibraryAd
 	out := make([]LibraryAdminRecord, 0)
 	for rows.Next() {
 		var rec LibraryAdminRecord
-		if err := rows.Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme, &rec.ItemCount); err != nil {
+		if err := rows.Scan(
+			&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme,
+			&rec.AutoPosterEnabled, &rec.AutoPreviewEnabled, &rec.ItemCount,
+		); err != nil {
 			return nil, err
 		}
 		out = append(out, rec)
@@ -64,7 +87,7 @@ func (r *PGRepository) ListLibraryAdminRecords(ctx context.Context) ([]LibraryAd
 }
 
 // CreateLibraryRecord inserts a new media library row inside a transaction.
-func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, storageURI string) (LibraryAdminRecord, error) {
+func (r *PGRepository) CreateLibraryRecord(ctx context.Context, params CreateLibraryRecordParams) (LibraryAdminRecord, error) {
 	if err := r.ensurePool(); err != nil {
 		return LibraryAdminRecord{}, err
 	}
@@ -74,13 +97,19 @@ func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, stor
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	autoPoster := params.AutoPosterEnabled && params.Kind != string(LibraryKindMusic)
+	autoPreview := params.AutoPreviewEnabled && params.Kind != string(LibraryKindMusic)
+
 	var rec LibraryAdminRecord
 	err = tx.QueryRow(ctx, `
-		INSERT INTO libraries (name, kind, storage_uri)
-		VALUES ($1, $2, $3)
-		RETURNING id, name, kind, storage_uri, default_ordering_scheme`,
-		name, kind, storageURI,
-	).Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme)
+		INSERT INTO libraries (name, kind, storage_uri, auto_poster_enabled, auto_preview_enabled)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, name, kind, storage_uri, default_ordering_scheme, auto_poster_enabled, auto_preview_enabled`,
+		params.Name, params.Kind, params.StorageURI, autoPoster, autoPreview,
+	).Scan(
+		&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme,
+		&rec.AutoPosterEnabled, &rec.AutoPreviewEnabled,
+	)
 	if err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
 	}
@@ -91,9 +120,9 @@ func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, stor
 }
 
 // UpdateLibraryRecord updates mutable attributes on an active media library.
-// Neither name nor default_ordering_scheme is indexed in search.Document, so
-// catalog_items.search_updated_at is intentionally left untouched.
-func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64, name, defaultOrderingScheme *string) (LibraryAdminRecord, error) {
+// Neither name, ordering scheme, nor auto-media toggles are indexed in search.Document,
+// so catalog_items.search_updated_at is intentionally left untouched.
+func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64, params UpdateLibraryRecordParams) (LibraryAdminRecord, error) {
 	if err := r.ensurePool(); err != nil {
 		return LibraryAdminRecord{}, err
 	}
@@ -102,13 +131,19 @@ func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64,
 		UPDATE libraries l
 		SET name = COALESCE($2, l.name),
 		    default_ordering_scheme = COALESCE($3, l.default_ordering_scheme),
+		    auto_poster_enabled = CASE WHEN l.kind = 'music' THEN FALSE ELSE COALESCE($4, l.auto_poster_enabled) END,
+		    auto_preview_enabled = CASE WHEN l.kind = 'music' THEN FALSE ELSE COALESCE($5, l.auto_preview_enabled) END,
 		    updated_at = now()
 		WHERE l.id = $1
 		  AND l.deleted_at IS NULL
 		RETURNING l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
+		          l.auto_poster_enabled, l.auto_preview_enabled,
 		          (SELECT COUNT(*)::int FROM catalog_items ci WHERE ci.library_id = l.id AND ci.deleted_at IS NULL)`,
-		libraryID, name, defaultOrderingScheme,
-	).Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme, &rec.ItemCount)
+		libraryID, params.Name, params.DefaultOrderingScheme, params.AutoPosterEnabled, params.AutoPreviewEnabled,
+	).Scan(
+		&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme,
+		&rec.AutoPosterEnabled, &rec.AutoPreviewEnabled, &rec.ItemCount,
+	)
 	if err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
 	}

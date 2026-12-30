@@ -52,6 +52,8 @@ export interface LibrarySummary {
   kind: 'movie' | 'tv' | 'music' | 'mixed';
   storage_uri: string;
   default_ordering_scheme?: 'aired' | 'dvd' | 'absolute' | 'custom';
+  auto_poster_enabled: boolean;
+  auto_preview_enabled: boolean;
   item_count: number;
 }
 
@@ -73,11 +75,15 @@ export interface CreateLibraryInput {
   name: string;
   kind: 'movie' | 'tv' | 'music' | 'mixed';
   storage_uri: string;
+  auto_poster_enabled?: boolean;
+  auto_preview_enabled?: boolean;
 }
 
 export interface UpdateLibraryInput {
   name?: string;
   default_ordering_scheme?: 'aired' | 'dvd' | 'absolute' | 'custom';
+  auto_poster_enabled?: boolean;
+  auto_preview_enabled?: boolean;
 }
 
 export interface ScanLibraryRequest {
@@ -92,6 +98,18 @@ export interface ScanLibraryResponse {
   library_id: number;
   prefix?: string;
   enqueued: boolean;
+}
+
+export interface BackfillLibraryMediaRequest {
+  posters?: boolean;
+  previews?: boolean;
+  force?: boolean;
+}
+
+export interface BackfillLibraryMediaResponse {
+  library_id: number;
+  posters_reset: number;
+  previews_reset: number;
 }
 
 export interface JobSummary {
@@ -555,7 +573,7 @@ export interface AdminV1Operations {
       201: LibrarySummary;
     };
   };
-  /** Rename a media library or update its default ordering scheme */
+  /** Update a media library's name, default ordering scheme, or auto-poster/preview switches */
   updateLibrary: {
     method: 'PATCH';
     path: '/admin/v1/libraries/{libraryId}';
@@ -591,6 +609,22 @@ export interface AdminV1Operations {
     requestBody?: ScanLibraryRequest;
     responses: {
       202: ScanLibraryResponse;
+    };
+  };
+  /** Reset and trigger background fallback video-frame poster and/or hover preview clip generation for a library */
+  backfillLibraryMedia: {
+    method: 'POST';
+    path: '/admin/v1/libraries/{libraryId}/backfill-media';
+    pathParams: {
+      libraryId: number;
+    };
+    requestBody: BackfillLibraryMediaRequest;
+    responses: {
+      202: BackfillLibraryMediaResponse;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
+      409: ErrorEnvelope;
+      503: ErrorEnvelope;
     };
   };
   /** List recent, running, queued, done, or failed background jobs */
@@ -1048,6 +1082,7 @@ export interface AdminV1Routes {
   'PATCH /admin/v1/libraries/{libraryId}': AdminV1Operations['updateLibrary'];
   'DELETE /admin/v1/libraries/{libraryId}': AdminV1Operations['deleteLibrary'];
   'POST /admin/v1/libraries/{libraryId}/scan': AdminV1Operations['enqueueLibraryScan'];
+  'POST /admin/v1/libraries/{libraryId}/backfill-media': AdminV1Operations['backfillLibraryMedia'];
   'GET /admin/v1/jobs': AdminV1Operations['listJobs'];
   'POST /admin/v1/blobs/gc': AdminV1Operations['enqueueBlobGC'];
   'GET /admin/v1/users': AdminV1Operations['listUsers'];
@@ -1097,6 +1132,7 @@ export const ADMIN_V1_OPERATION_SPECS = {
   updateLibrary: { method: 'PATCH', path: '/admin/v1/libraries/{libraryId}' },
   deleteLibrary: { method: 'DELETE', path: '/admin/v1/libraries/{libraryId}' },
   enqueueLibraryScan: { method: 'POST', path: '/admin/v1/libraries/{libraryId}/scan' },
+  backfillLibraryMedia: { method: 'POST', path: '/admin/v1/libraries/{libraryId}/backfill-media' },
   listJobs: { method: 'GET', path: '/admin/v1/jobs' },
   enqueueBlobGC: { method: 'POST', path: '/admin/v1/blobs/gc' },
   listUsers: { method: 'GET', path: '/admin/v1/users' },

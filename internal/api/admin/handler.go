@@ -125,6 +125,7 @@ type Config struct {
 	Metadata            MetadataAdmin
 	IdentityGraph       IdentityGraphAdmin
 	Libraries           LibraryAdmin
+	AutoMedia           AutoMediaBackfiller
 	OnLibraryDeleted    func(libraryID int64)
 	StopPlaybackSession func(ctx context.Context, sessionID int64) error
 	SegmentStats        SegmentStatsProvider
@@ -153,6 +154,7 @@ type Handler struct {
 	metadata            MetadataAdmin
 	identityGraph       IdentityGraphAdmin
 	libraries           LibraryAdmin
+	autoMedia           AutoMediaBackfiller
 	onLibraryDeleted    func(libraryID int64)
 	stopPlaybackSession func(ctx context.Context, sessionID int64) error
 	segmentStats        SegmentStatsProvider
@@ -195,6 +197,7 @@ func NewHandler(cfg Config) *Handler {
 		metadata:            cfg.Metadata,
 		identityGraph:       cfg.IdentityGraph,
 		libraries:           cfg.Libraries,
+		autoMedia:           cfg.AutoMedia,
 		onLibraryDeleted:    cfg.OnLibraryDeleted,
 		stopPlaybackSession: cfg.StopPlaybackSession,
 		segmentStats:        cfg.SegmentStats,

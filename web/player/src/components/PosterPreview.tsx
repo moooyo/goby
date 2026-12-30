@@ -7,6 +7,7 @@ import { useQueryCache } from '@goby/shared/queryCache';
 import { api, safeResolveMediaUrl, type ItemDetail, type ItemSummary } from '../lib/api.ts';
 import { formatDurationMs, formatEpisodeCode, progressPercent } from '../lib/format.ts';
 import { Icon } from './Icons';
+import { StageMediaPreview } from './StageMediaPreview';
 import './poster-preview.css';
 
 const OPEN_DELAY_MS = 620;
@@ -289,7 +290,7 @@ export function PosterPreviewProvider({ children }: { children: ReactNode }) {
           onPointerLeave={() => leave(preview.target.anchor)}
           onKeyDown={onTab}
         >
-          <PreviewCard key={preview.target.item.id} preview={preview} labelId={labelId} close={() => close(false, true)} />
+          <PreviewCard key={preview.target.item.id} preview={preview} isVisible={isVisible} labelId={labelId} close={() => close(false, true)} />
         </div>,
         document.body,
       )}
@@ -297,9 +298,10 @@ export function PosterPreviewProvider({ children }: { children: ReactNode }) {
   );
 }
 
-function PreviewCard({ preview, labelId, close }: { preview: Preview; labelId: string; close: () => void }) {
+function PreviewCard({ preview, isVisible, labelId, close }: { preview: Preview; isVisible: boolean; labelId: string; close: () => void }) {
   const { target, detail, geometry } = preview;
   const item = detail ?? target.item;
+  const supportsStagePreview = item.kind === 'movie' || item.kind === 'series' || item.kind === 'episode' || item.kind === 'other';
   const cache = useQueryCache();
   const [favoriteOverride, setFavorite] = useState<boolean>();
   const [busy, setBusy] = useState(false);
@@ -379,6 +381,15 @@ function PreviewCard({ preview, labelId, close }: { preview: Preview; labelId: s
             {cover && coverSrc ? <img key={cover} src={coverSrc} alt="" decoding="async" onError={() => markFailed(cover)} />
               : <span aria-hidden="true"><Icon name={item.kind === 'series' ? 'series' : 'movie'} size={34} /></span>}
           </button>
+          {supportsStagePreview && (
+            <StageMediaPreview
+              className="poster-preview-stage"
+              itemId={item.id}
+              enabled={isVisible}
+              delayMs={0}
+              soundButtonClassName="poster-preview-sound"
+            />
+          )}
           {video && <div className="poster-preview-badges">{[resolution, video.codec.toUpperCase()].filter(Boolean).map((tag) => <span key={tag}>{tag}</span>)}</div>}
           {canResume && <div className="poster-preview-progress" aria-hidden="true"><span style={{ width: `${progress}%` }} /></div>}
         </div>

@@ -281,11 +281,12 @@ type nodeBuilder struct {
 	mediaPlane    *mediaplane.Service
 
 	// Stage 3: background workers
-	jobsRunner    *jobs.Runner
-	scanner       *ingest.Scanner
-	sweeper       *ingest.AssetLocalIngestSweeper
-	metaSweeper   *metadata.MetadataScrapeSweeper
-	onDemandProbe func(ctx context.Context, detail *catalog.ItemDetail) bool
+	jobsRunner       *jobs.Runner
+	scanner          *ingest.Scanner
+	sweeper          *ingest.AssetLocalIngestSweeper
+	metaSweeper      *metadata.MetadataScrapeSweeper
+	autoMediaSweeper *media.AutoMediaSweeper
+	onDemandProbe    func(ctx context.Context, detail *catalog.ItemDetail) bool
 
 	// Stage 4: edge handlers
 	apiV1          *apiv1.Handler
@@ -872,12 +873,30 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 			})
 		}
 	}
+	if pipelines.AutoMediaRepo != nil {
+		b.autoMediaSweeper = media.NewAutoMediaSweeper(pipelines.AutoMediaRepo, media.AutoMediaSweeperConfig{
+			WaitForScrape:    strings.TrimSpace(b.cfg.TMDBAPIKey) != "",
+			PlaybackPressure: b.pressure.active,
+			BGPool:           bgCPUPool,
+			RangeProxy:       b.mediaPlane.RangeProxy(),
+			DerivedBlobs:     b.derivedBlobs,
+			Artwork:          b.metadata,
+			TargetResolver:   b.deps.LibraryTargetResolver,
+			Catalog:          b.catalog,
+			Notifier:         b.projector,
+			Logger:           b.logger,
+		})
+	}
 	if hasSweepRepo {
 		b.sweeper = ingest.NewAssetLocalIngestSweeper(sweepRepo, ingest.LocalIngestSweeperConfig{
 			PlaybackPressure: b.pressure.active,
 			Logger:           b.logger,
 			Process: func(sweepCtx context.Context, asset ingest.PendingLocalIngestAsset) error {
-				return handlers.RunAssetLocalIngest(sweepCtx, handlerDeps, asset.ToPayload())
+				err := handlers.RunAssetLocalIngest(sweepCtx, handlerDeps, asset.ToPayload())
+				if err == nil && b.autoMediaSweeper != nil {
+					b.autoMediaSweeper.Wake()
+				}
+				return err
 			},
 		})
 	}
@@ -888,6 +907,9 @@ func (b *nodeBuilder) buildBackgroundWorkers() {
 			Logger:           b.logger,
 			Process: func(sweepCtx context.Context, item metadata.PendingMetadataScrapeItem) error {
 				_, err := b.metadata.RunScraper(sweepCtx, item.ItemID, "tmdb", metadata.BuildScrapeRequest(item, tmdbLang))
+				if b.autoMediaSweeper != nil {
+					b.autoMediaSweeper.Wake()
+				}
 				return err
 			},
 		})
@@ -944,6 +966,7 @@ func (b *nodeBuilder) buildEdgeHandlers() {
 		Metadata:       b.metadata,
 		IdentityGraph:  b.catalog,
 		Libraries:      b.deps.LibraryAdmin,
+		AutoMedia:      b.autoMediaSweeper,
 		OnLibraryDeleted: func(libraryID int64) {
 			b.catalog.RemoveLibrary(libraryID)
 		},
@@ -1076,6 +1099,9 @@ func (b *nodeBuilder) registerWorkerLifecycle() {
 	}
 	if b.metaSweeper != nil {
 		b.addWorkerHook("metadata_scrape_sweeper", b.metaSweeper.Start, b.metaSweeper.Stop)
+	}
+	if b.autoMediaSweeper != nil {
+		b.addWorkerHook("auto_media_sweeper", b.autoMediaSweeper.Start, b.autoMediaSweeper.Stop)
 	}
 	if b.deps.Pools != nil && b.deps.Pools.Background != nil && b.deps.JobQueue != nil {
 		var (

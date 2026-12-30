@@ -173,16 +173,23 @@ func (s *coldOriginLibraryStore) ListLibraryAdminRecords(context.Context) ([]cat
 	return append([]catalog.LibraryAdminRecord(nil), s.recs...), nil
 }
 
-func (s *coldOriginLibraryStore) CreateLibraryRecord(_ context.Context, name, kind, storageURI string) (catalog.LibraryAdminRecord, error) {
+func (s *coldOriginLibraryStore) CreateLibraryRecord(_ context.Context, params catalog.CreateLibraryRecordParams) (catalog.LibraryAdminRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.next++
-	rec := catalog.LibraryAdminRecord{ID: s.next, Name: name, Kind: kind, StorageURI: storageURI}
+	rec := catalog.LibraryAdminRecord{
+		ID:                 s.next,
+		Name:               params.Name,
+		Kind:               params.Kind,
+		StorageURI:         params.StorageURI,
+		AutoPosterEnabled:  params.AutoPosterEnabled,
+		AutoPreviewEnabled: params.AutoPreviewEnabled,
+	}
 	s.recs = append(s.recs, rec)
 	return rec, nil
 }
 
-func (s *coldOriginLibraryStore) UpdateLibraryRecord(context.Context, int64, *string, *string) (catalog.LibraryAdminRecord, error) {
+func (s *coldOriginLibraryStore) UpdateLibraryRecord(context.Context, int64, catalog.UpdateLibraryRecordParams) (catalog.LibraryAdminRecord, error) {
 	return catalog.LibraryAdminRecord{}, catalog.ErrLibraryNotFound
 }
 

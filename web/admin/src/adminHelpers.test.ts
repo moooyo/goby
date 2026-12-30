@@ -284,9 +284,9 @@ test('buildOverviewPendingItems prioritizes error findings before warnings and h
 
 test('deriveRecentLibraryScans picks latest library_scan job per library and caps at limit', () => {
   const libraries: LibrarySummary[] = [
-    { id: 1, name: '电影', kind: 'movie', storage_uri: '/media/movies', item_count: 120 },
-    { id: 2, name: '剧集', kind: 'tv', storage_uri: '/media/tv', item_count: 45 },
-    { id: 3, name: '音乐', kind: 'music', storage_uri: '/media/music', item_count: 300 },
+    { id: 1, name: '电影', kind: 'movie', storage_uri: '/media/movies', auto_poster_enabled: false, auto_preview_enabled: false, item_count: 120 },
+    { id: 2, name: '剧集', kind: 'tv', storage_uri: '/media/tv', auto_poster_enabled: false, auto_preview_enabled: false, item_count: 45 },
+    { id: 3, name: '音乐', kind: 'music', storage_uri: '/media/music', auto_poster_enabled: false, auto_preview_enabled: false, item_count: 300 },
   ];
 
   const jobs: JobSummary[] = [
@@ -364,9 +364,9 @@ test('Chinese display formatters format kinds, states, scan summaries, and relat
 
 test('enqueueAllLibraryScans dispatches all library scan requests concurrently and tallies results', async () => {
   const libs: LibrarySummary[] = [
-    { id: 1, name: 'Movies', kind: 'movie', storage_uri: '/movies', item_count: 10 },
-    { id: 2, name: 'Series', kind: 'tv', storage_uri: '/series', item_count: 20 },
-    { id: 3, name: 'Music', kind: 'music', storage_uri: '/music', item_count: 30 },
+    { id: 1, name: 'Movies', kind: 'movie', storage_uri: '/movies', auto_poster_enabled: false, auto_preview_enabled: false, item_count: 10 },
+    { id: 2, name: 'Series', kind: 'tv', storage_uri: '/series', auto_poster_enabled: false, auto_preview_enabled: false, item_count: 20 },
+    { id: 3, name: 'Music', kind: 'music', storage_uri: '/music', auto_poster_enabled: false, auto_preview_enabled: false, item_count: 30 },
   ];
 
   const started: number[] = [];

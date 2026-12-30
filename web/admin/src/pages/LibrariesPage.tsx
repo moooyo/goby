@@ -550,6 +550,7 @@ export function LibrariesPage({
           setEditingLibrary(null);
           pushToast('ok', `已保存媒体库「${updated.name}」的更改。`);
         }}
+        onNotify={(msg) => pushToast('ok', msg)}
         onError={(msg) => pushToast('err', msg)}
         onClose={() => setEditingLibrary(null)}
       />

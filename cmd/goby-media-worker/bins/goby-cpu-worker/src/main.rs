@@ -7,8 +7,8 @@ use serde_json::value::RawValue;
 
 use goby_audio::{run_audio_cmaf, run_audio_cmaf_from_packets, AudioSessionPool, RawAudioSourceSpec};
 use goby_cpu_jobs::{
-    analyze_timeline, analyze_video, bif, demux_cache, detect_markers, extract_subs, imaging,
-    mkv_demux, probe, remux,
+    analyze_timeline, analyze_video, bif, capture_poster, demux_cache, detect_markers,
+    extract_subs, imaging, mkv_demux, preview_clip, probe, remux,
 };
 use goby_font_subset::{
     parse_scan_font_names_spec, parse_subset_font_spec, run_scan_font_names, run_subset_font,
@@ -612,6 +612,66 @@ fn execute_stateless_job(
             let (r, val) = remux::run_extract_pgs_window(&spec, input, output, arena_file, cancel);
             (jid, r, val)
         }
+        goby_helper_wire::JOB_KIND_CAPTURE_POSTER => {
+            let spec = match capture_poster::parse_capture_poster_spec(spec) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        String::new(),
+                        JobResult::error(
+                            "invalid_request",
+                            false,
+                            format!("malformed capture_poster spec JSON: {}", e),
+                        ),
+                        None,
+                    );
+                }
+            };
+            let Some(out_file) = output else {
+                return (
+                    spec.job_id,
+                    JobResult::error(
+                        "invalid_request",
+                        false,
+                        "capture_poster job requires an attached 'out' fd",
+                    ),
+                    None,
+                );
+            };
+            let jid = spec.job_id.clone();
+            let (r, val) = capture_poster::run_capture_poster(&spec, input, out_file, cancel);
+            (jid, r, val)
+        }
+        goby_helper_wire::JOB_KIND_BUILD_PREVIEW_CLIP => {
+            let spec = match preview_clip::parse_build_preview_clip_spec(spec) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        String::new(),
+                        JobResult::error(
+                            "invalid_request",
+                            false,
+                            format!("malformed build_preview_clip spec JSON: {}", e),
+                        ),
+                        None,
+                    );
+                }
+            };
+            let Some(out_file) = output else {
+                return (
+                    spec.job_id,
+                    JobResult::error(
+                        "invalid_request",
+                        false,
+                        "build_preview_clip job requires an attached 'out' fd",
+                    ),
+                    None,
+                );
+            };
+            let jid = spec.job_id.clone();
+            let (r, val) = preview_clip::run_build_preview_clip(&spec, input, out_file, cancel);
+            (jid, r, val)
+        }
         other => (
             String::new(),
             JobResult::error(
@@ -653,6 +713,8 @@ fn main() -> ExitCode {
                     "remux_raw_audio".to_string(),
                     "extract_text_subs".to_string(),
                     "extract_pgs_window".to_string(),
+                    goby_helper_wire::JOB_KIND_CAPTURE_POSTER.to_string(),
+                    goby_helper_wire::JOB_KIND_BUILD_PREVIEW_CLIP.to_string(),
                 ],
                 max_concurrent_jobs: hello.max_concurrent_jobs.clamp(1, 16),
                 slab_bytes,

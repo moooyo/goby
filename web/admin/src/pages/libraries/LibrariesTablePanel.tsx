@@ -230,6 +230,12 @@ export function LibrariesTablePanel({
                             {orderingLabel && (
                               <span className="badge badge-neutral">{orderingLabel}</span>
                             )}
+                            {lib.auto_poster_enabled && (
+                              <span className="badge badge-neutral">自动封面</span>
+                            )}
+                            {lib.auto_preview_enabled && (
+                              <span className="badge badge-neutral">悬停短片</span>
+                            )}
                           </div>
                         </div>
                       </div>

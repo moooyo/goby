@@ -34,6 +34,14 @@ const (
 	DefaultRustBIFIntervalMS int64 = 10_000
 	DefaultRustBIFWidth            = 320
 	DefaultRustBIFMaxFrames        = 720
+
+	DefaultRustPosterMaxWidth        = 1280
+	DefaultRustPosterQuality         = 85
+	MaxCapturedPosterBytes     int64 = 8 << 20
+	DefaultRustPreviewMaxWidth       = 1280
+	DefaultRustPreviewFPS            = 24
+	DefaultRustPreviewCRF            = 28
+	DefaultRustPreviewMaxBytes int64 = 12 << 20
 )
 
 var rustMediaJobSeq atomic.Uint64
@@ -65,8 +73,12 @@ type (
 	RustDetectMarkersSpec   = helperwire.DetectMarkersSpec
 	DetectedMarker          = helperwire.DetectedMarker
 	RustDetectMarkersOutput = helperwire.DetectMarkersOutput
-	RustAnalyzeVideoSpec    = helperwire.AnalyzeVideoSpec
-	RustAnalyzeVideoOutput  = helperwire.AnalyzeVideoOutput
+	RustAnalyzeVideoSpec       = helperwire.AnalyzeVideoSpec
+	RustAnalyzeVideoOutput     = helperwire.AnalyzeVideoOutput
+	RustCapturePosterSpec      = helperwire.CapturePosterSpec
+	RustCapturePosterOutput    = helperwire.CapturePosterOutput
+	RustBuildPreviewClipSpec   = helperwire.BuildPreviewClipSpec
+	RustBuildPreviewClipOutput = helperwire.BuildPreviewClipOutput
 )
 
 // ParseExtractedSubStream decodes the binary record stream produced by
@@ -559,6 +571,162 @@ func RunAnalyzeVideo(
 		}
 	}
 	return rawBIF, out, nil
+}
+
+// RunCapturePoster dispatches a capture_poster job to the warm Rust CPU helper
+// pool, decoding 3 candidate keyframe timestamps (15%, 25%, 40%) and returning
+// the sharpest non-black JPEG frame up to maxWidth (default 1280px).
+func RunCapturePoster(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	proxy *LoopbackRangeProxy,
+	backend storage.Backend,
+	relPath string,
+	durationMS int64,
+	maxWidth int,
+	quality int,
+) ([]byte, RustCapturePosterOutput, error) {
+	if pool == nil || !pool.Enabled() {
+		return nil, RustCapturePosterOutput{}, fmt.Errorf("%w: background helper pool disabled", gpupool.ErrHelperUnavailable)
+	}
+	if maxWidth <= 0 {
+		maxWidth = DefaultRustPosterMaxWidth
+	}
+	if quality <= 0 {
+		quality = DefaultRustPosterQuality
+	}
+
+	inFile, rangeURL, cleanup, err := openRustMediaJobInputWithMode(ctx, proxy, backend, relPath, true)
+	if err != nil {
+		return nil, RustCapturePosterOutput{}, err
+	}
+	defer cleanup()
+
+	spec := RustCapturePosterSpec{
+		JobID:      fmt.Sprintf("poster-%d", rustMediaJobSeq.Add(1)),
+		DurationMS: durationMS,
+		MaxWidth:   maxWidth,
+		Quality:    quality,
+	}
+	if inFile == nil && rangeURL != "" {
+		spec.InputMode = "range_url"
+		spec.InputURL = rangeURL
+	}
+
+	var jpegBytes []byte
+	rawRes, err := pool.RunJobWithFDsInLane(
+		ctx,
+		helperwire.LaneBackground,
+		helperwire.JobKindCapturePoster,
+		spec,
+		inFile,
+		nil,
+		true,
+		func(r io.Reader) (bool, error) {
+			data, rerr := io.ReadAll(io.LimitReader(r, MaxCapturedPosterBytes+1))
+			if rerr != nil {
+				return false, rerr
+			}
+			if int64(len(data)) > MaxCapturedPosterBytes {
+				return false, fmt.Errorf("rust_media_jobs: captured poster exceeds %d bytes", MaxCapturedPosterBytes)
+			}
+			jpegBytes = data
+			return false, nil
+		},
+	)
+	if err != nil {
+		return nil, RustCapturePosterOutput{}, err
+	}
+	var out RustCapturePosterOutput
+	if len(rawRes) > 0 {
+		if err := json.Unmarshal(rawRes, &out); err != nil {
+			return nil, RustCapturePosterOutput{}, fmt.Errorf("rust_media_jobs: decode capture_poster output: %w", err)
+		}
+	}
+	return jpegBytes, out, nil
+}
+
+// RunBuildPreviewClip dispatches a build_preview_clip job to the warm Rust CPU
+// helper pool, encoding a muted multi-segment H.264 SDR faststart MP4 preview
+// clip for card hover and stage backdrops.
+func RunBuildPreviewClip(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	proxy *LoopbackRangeProxy,
+	backend storage.Backend,
+	relPath string,
+	durationMS int64,
+	maxWidth int,
+	fps int,
+	crf int,
+	maxBytes int64,
+) ([]byte, RustBuildPreviewClipOutput, error) {
+	if pool == nil || !pool.Enabled() {
+		return nil, RustBuildPreviewClipOutput{}, fmt.Errorf("%w: background helper pool disabled", gpupool.ErrHelperUnavailable)
+	}
+	if maxWidth <= 0 {
+		maxWidth = DefaultRustPreviewMaxWidth
+	}
+	if fps <= 0 {
+		fps = DefaultRustPreviewFPS
+	}
+	if crf <= 0 {
+		crf = DefaultRustPreviewCRF
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultRustPreviewMaxBytes
+	}
+
+	inFile, rangeURL, cleanup, err := openRustMediaJobInputWithMode(ctx, proxy, backend, relPath, true)
+	if err != nil {
+		return nil, RustBuildPreviewClipOutput{}, err
+	}
+	defer cleanup()
+
+	spec := RustBuildPreviewClipSpec{
+		JobID:      fmt.Sprintf("preview-%d", rustMediaJobSeq.Add(1)),
+		DurationMS: durationMS,
+		MaxWidth:   maxWidth,
+		FPS:        fps,
+		CRF:        crf,
+		MaxBytes:   maxBytes,
+	}
+	if inFile == nil && rangeURL != "" {
+		spec.InputMode = "range_url"
+		spec.InputURL = rangeURL
+	}
+
+	var mp4Bytes []byte
+	rawRes, err := pool.RunJobWithFDsInLane(
+		ctx,
+		helperwire.LaneBackground,
+		helperwire.JobKindBuildPreviewClip,
+		spec,
+		inFile,
+		nil,
+		true,
+		func(r io.Reader) (bool, error) {
+			data, rerr := io.ReadAll(io.LimitReader(r, maxBytes+1))
+			if rerr != nil {
+				return false, rerr
+			}
+			if int64(len(data)) > maxBytes {
+				return false, fmt.Errorf("rust_media_jobs: preview clip exceeds %d bytes", maxBytes)
+			}
+			mp4Bytes = data
+			return false, nil
+		},
+	)
+	if err != nil {
+		return nil, RustBuildPreviewClipOutput{}, err
+	}
+	var out RustBuildPreviewClipOutput
+	if len(rawRes) > 0 {
+		if err := json.Unmarshal(rawRes, &out); err != nil {
+			return nil, RustBuildPreviewClipOutput{}, fmt.Errorf("rust_media_jobs: decode build_preview_clip output: %w", err)
+		}
+	}
+	return mp4Bytes, out, nil
 }
 
 // ResizeImage dispatches an image resize/transcode job to the resident Rust

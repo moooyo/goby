@@ -634,7 +634,7 @@ pub fn encode_bif_v0<W: Write>(
     w.write_all(&out)
 }
 
-fn compute_thumbnail_height(src_w: i32, src_h: i32, sar: ffi::AVRational, target_w: i32) -> i32 {
+pub(crate) fn compute_thumbnail_height(src_w: i32, src_h: i32, sar: ffi::AVRational, target_w: i32) -> i32 {
     if src_w <= 0 || src_h <= 0 || target_w <= 0 {
         return 2;
     }

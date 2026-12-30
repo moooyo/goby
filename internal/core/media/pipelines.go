@@ -30,11 +30,12 @@ type PipelinesConfig struct {
 }
 
 // Pipelines bundles the constructed media Analyzer, SubtitlePipeline, and
-// optional AssetItemIDResolver backed by PostgreSQL.
+// optional PostgreSQL stores.
 type Pipelines struct {
 	Analyzer            *Analyzer
 	Subtitles           *SubtitlePipeline
 	AssetItemIDResolver AssetItemIDResolver
+	AutoMediaRepo       AutoMediaSweepRepository
 }
 
 // BuildPipelines constructs the media analysis and subtitle pipelines and wires
@@ -45,6 +46,7 @@ func BuildPipelines(cfg PipelinesConfig) Pipelines {
 		markerStore     MediaMarkerStore
 		autoMarkerStore AutoMarkerStore
 		itemIDResolver  AssetItemIDResolver
+		autoMediaRepo   AutoMediaSweepRepository
 	)
 	if cfg.BackgroundPG != nil {
 		pgStore := NewPGMediaStore(cfg.BackgroundPG)
@@ -52,6 +54,7 @@ func BuildPipelines(cfg PipelinesConfig) Pipelines {
 		markerStore = pgStore
 		autoMarkerStore = pgStore
 		itemIDResolver = pgStore
+		autoMediaRepo = pgStore
 	}
 	return Pipelines{
 		Analyzer: NewAnalyzer(AnalyzerConfig{
@@ -79,5 +82,6 @@ func BuildPipelines(cfg PipelinesConfig) Pipelines {
 			Logger:          cfg.Logger,
 		}),
 		AssetItemIDResolver: itemIDResolver,
+		AutoMediaRepo:       autoMediaRepo,
 	}
 }

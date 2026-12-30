@@ -178,8 +178,8 @@ test('Design 3 role hints, banners, access scope, and dirty detection work clean
   );
 
   const libs: LibrarySummary[] = [
-    { id: 1, name: '电影', kind: 'movie', storage_uri: '/movies', item_count: 10 },
-    { id: 3, name: '剧集', kind: 'tv', storage_uri: '/tv', item_count: 5 },
+    { id: 1, name: '电影', kind: 'movie', storage_uri: '/movies', auto_poster_enabled: false, auto_preview_enabled: false, item_count: 10 },
+    { id: 3, name: '剧集', kind: 'tv', storage_uri: '/tv', auto_poster_enabled: false, auto_preview_enabled: false, item_count: 5 },
   ];
   assert.deepEqual(formatAccessScope(user, libs), {
     primary: '2 个媒体库',

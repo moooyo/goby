@@ -52,6 +52,8 @@ func (m *memLibraryAdmin) CreateLibrary(_ context.Context, input CreateLibraryIn
 		Kind:                  input.Kind,
 		StorageURI:            input.StorageURI,
 		DefaultOrderingScheme: "aired",
+		AutoPosterEnabled:     input.AutoPosterEnabled && input.Kind != "music",
+		AutoPreviewEnabled:    input.AutoPreviewEnabled && input.Kind != "music",
 	}
 	m.libs = append(m.libs, lib)
 	return lib, nil
@@ -76,6 +78,14 @@ func (m *memLibraryAdmin) UpdateLibrary(_ context.Context, libraryID int64, inpu
 	}
 	if input.DefaultOrderingScheme != nil {
 		m.libs[idx].DefaultOrderingScheme = *input.DefaultOrderingScheme
+	}
+	if m.libs[idx].Kind != "music" {
+		if input.AutoPosterEnabled != nil {
+			m.libs[idx].AutoPosterEnabled = *input.AutoPosterEnabled
+		}
+		if input.AutoPreviewEnabled != nil {
+			m.libs[idx].AutoPreviewEnabled = *input.AutoPreviewEnabled
+		}
 	}
 	return m.libs[idx], nil
 }

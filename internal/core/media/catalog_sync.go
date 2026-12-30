@@ -210,7 +210,7 @@ func isMetadataOnlyItemDelta(reason string, lib catalog.LibraryProjectionDelta) 
 	}
 	switch reason {
 	case "scrape", "metadata_scrape", "metadata_edit", "reidentify", "import",
-		"sidecar", "manual_update", "unlock", "artwork_upload", "artwork_delete", "edition", "stage_previews":
+		"sidecar", "manual_update", "unlock", "artwork_upload", "artwork_delete", "auto_poster", "edition", "stage_previews":
 		return true
 	default:
 		return false

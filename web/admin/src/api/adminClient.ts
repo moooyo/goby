@@ -312,6 +312,8 @@ export class AdminClient {
         name: req.name.trim(),
         kind: req.kind,
         storage_uri: req.storage_uri.trim(),
+        ...(req.auto_poster_enabled !== undefined ? { auto_poster_enabled: req.auto_poster_enabled } : {}),
+        ...(req.auto_preview_enabled !== undefined ? { auto_preview_enabled: req.auto_preview_enabled } : {}),
       },
     });
   }
@@ -320,9 +322,21 @@ export class AdminClient {
     const payload: UpdateLibraryInput = {};
     if (req.name !== undefined) payload.name = req.name.trim();
     if (req.default_ordering_scheme) payload.default_ordering_scheme = req.default_ordering_scheme;
+    if (req.auto_poster_enabled !== undefined) payload.auto_poster_enabled = req.auto_poster_enabled;
+    if (req.auto_preview_enabled !== undefined) payload.auto_preview_enabled = req.auto_preview_enabled;
     return this.admin('updateLibrary', {
       path: { libraryId: requirePositiveId(libraryId) },
       body: payload,
+    });
+  }
+
+  async backfillLibraryMedia(
+    libraryId: number,
+    req: { posters?: boolean; previews?: boolean; force?: boolean },
+  ) {
+    return this.admin('backfillLibraryMedia', {
+      path: { libraryId: requirePositiveId(libraryId) },
+      body: req,
     });
   }
 

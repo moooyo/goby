@@ -585,6 +585,152 @@ pub struct SeekSpec {
     pub segment_grid_ms: i64,
 }
 
+fn default_capture_poster_spec_max_width() -> i32 {
+    1280
+}
+
+fn deserialize_null_capture_poster_spec_max_width<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or_else(default_capture_poster_spec_max_width))
+}
+
+fn default_capture_poster_spec_quality() -> i32 {
+    85
+}
+
+fn deserialize_null_capture_poster_spec_quality<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or_else(default_capture_poster_spec_quality))
+}
+
+/// CapturePosterSpec is the request payload for op: "run", kind: "capture_poster".
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CapturePosterSpec {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub job_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub input_mode: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub input_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub input_format: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub duration_ms: i64,
+    #[serde(default = "default_capture_poster_spec_max_width", deserialize_with = "deserialize_null_capture_poster_spec_max_width")]
+    pub max_width: i32,
+    #[serde(default = "default_capture_poster_spec_quality", deserialize_with = "deserialize_null_capture_poster_spec_quality")]
+    pub quality: i32,
+}
+
+impl Default for CapturePosterSpec {
+    fn default() -> Self {
+        Self {
+            job_id: Default::default(),
+            input_mode: Default::default(),
+            input_url: Default::default(),
+            input_format: Default::default(),
+            duration_ms: Default::default(),
+            max_width: default_capture_poster_spec_max_width(),
+            quality: default_capture_poster_spec_quality(),
+        }
+    }
+}
+
+fn default_build_preview_clip_spec_max_width() -> i32 {
+    1280
+}
+
+fn deserialize_null_build_preview_clip_spec_max_width<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or_else(default_build_preview_clip_spec_max_width))
+}
+
+fn default_build_preview_clip_spec_fps() -> i32 {
+    24
+}
+
+fn deserialize_null_build_preview_clip_spec_fps<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or_else(default_build_preview_clip_spec_fps))
+}
+
+fn default_build_preview_clip_spec_crf() -> i32 {
+    28
+}
+
+fn deserialize_null_build_preview_clip_spec_crf<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or_else(default_build_preview_clip_spec_crf))
+}
+
+fn default_build_preview_clip_spec_max_bytes() -> i64 {
+    12_582_912
+}
+
+fn deserialize_null_build_preview_clip_spec_max_bytes<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or_else(default_build_preview_clip_spec_max_bytes))
+}
+
+/// BuildPreviewClipSpec is the request payload for op: "run", kind: "build_preview_clip".
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BuildPreviewClipSpec {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub job_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub input_mode: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub input_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub input_format: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub duration_ms: i64,
+    #[serde(default = "default_build_preview_clip_spec_max_width", deserialize_with = "deserialize_null_build_preview_clip_spec_max_width")]
+    pub max_width: i32,
+    #[serde(default = "default_build_preview_clip_spec_fps", deserialize_with = "deserialize_null_build_preview_clip_spec_fps")]
+    pub fps: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub segment_count: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub segment_duration_ms: i64,
+    #[serde(default = "default_build_preview_clip_spec_crf", deserialize_with = "deserialize_null_build_preview_clip_spec_crf")]
+    pub crf: i32,
+    #[serde(default = "default_build_preview_clip_spec_max_bytes", deserialize_with = "deserialize_null_build_preview_clip_spec_max_bytes")]
+    pub max_bytes: i64,
+}
+
+impl Default for BuildPreviewClipSpec {
+    fn default() -> Self {
+        Self {
+            job_id: Default::default(),
+            input_mode: Default::default(),
+            input_url: Default::default(),
+            input_format: Default::default(),
+            duration_ms: Default::default(),
+            max_width: default_build_preview_clip_spec_max_width(),
+            fps: default_build_preview_clip_spec_fps(),
+            segment_count: Default::default(),
+            segment_duration_ms: Default::default(),
+            crf: default_build_preview_clip_spec_crf(),
+            max_bytes: default_build_preview_clip_spec_max_bytes(),
+        }
+    }
+}
+
 /// ProbeStreamFact holds elementary stream metadata extracted by libavformat/libavcodec.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -884,5 +1030,27 @@ pub struct ExtractPgsWindowResult {
     pub bytes_written: u64,
     pub arena_offset: u64,
     pub packet_count: u32,
+}
+
+/// CapturePosterOutput summarizes a completed capture_poster job.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CapturePosterOutput {
+    pub width: i32,
+    pub height: i32,
+    pub timestamp_ms: i64,
+    pub bytes_written: u64,
+}
+
+/// BuildPreviewClipOutput summarizes a completed build_preview_clip job.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BuildPreviewClipOutput {
+    pub width: i32,
+    pub height: i32,
+    pub duration_ms: i64,
+    pub segments: u32,
+    pub frames: u32,
+    pub bytes_written: u64,
 }
 

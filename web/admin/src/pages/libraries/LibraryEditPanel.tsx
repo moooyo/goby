@@ -15,6 +15,7 @@ export interface LibraryEditPanelProps {
   onScanPrefixChange: (value: string) => void;
   onScanSubpath: (library: LibrarySummary, force: boolean, prefix: string) => void;
   onUpdated: (updated: LibrarySummary) => void;
+  onNotify?: (message: string) => void;
   onError: (message: string) => void;
   onClose: () => void;
 }
@@ -29,6 +30,7 @@ export function LibraryEditPanel({
   onScanPrefixChange,
   onScanSubpath,
   onUpdated,
+  onNotify,
   onError,
   onClose,
 }: LibraryEditPanelProps) {
@@ -36,6 +38,11 @@ export function LibraryEditPanel({
   const [editOrdering, setEditOrdering] = useState<'' | OrderingScheme>(
     library?.default_ordering_scheme ?? '',
   );
+  const [editAutoPoster, setEditAutoPoster] = useState(library?.auto_poster_enabled ?? false);
+  const [editAutoPreview, setEditAutoPreview] = useState(library?.auto_preview_enabled ?? false);
+  const [backfillForce, setBackfillForce] = useState(false);
+  const [backfillBusy, setBackfillBusy] = useState<'posters' | 'previews' | null>(null);
+  const [backfillStatus, setBackfillStatus] = useState<string | null>(null);
   const [subpathForce, setSubpathForce] = useState(forceScan);
   const [savingEdit, setSavingEdit] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -47,13 +54,25 @@ export function LibraryEditPanel({
     }
     setEditName(library.name);
     setEditOrdering(library.default_ordering_scheme ?? '');
+    setEditAutoPoster(Boolean(library.auto_poster_enabled));
+    setEditAutoPreview(Boolean(library.auto_preview_enabled));
+    setBackfillForce(false);
+    setBackfillStatus(null);
     setSubpathForce(forceScan);
     setFormError(null);
     const timer = window.setTimeout(() => {
       nameInputRef.current?.focus({ preventScroll: true });
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [library?.id, library?.name, library?.default_ordering_scheme, focusNonce, forceScan]);
+  }, [
+    library?.id,
+    library?.name,
+    library?.default_ordering_scheme,
+    library?.auto_poster_enabled,
+    library?.auto_preview_enabled,
+    focusNonce,
+    forceScan,
+  ]);
 
   async function handleSaveLibraryEdit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -71,6 +90,12 @@ export function LibraryEditPanel({
       const updated = await client.updateLibrary(library.id, {
         name: trimmedName,
         default_ordering_scheme: editOrdering || undefined,
+        ...(library.kind !== 'music'
+          ? {
+              auto_poster_enabled: editAutoPoster,
+              auto_preview_enabled: editAutoPreview,
+            }
+          : {}),
       });
       onUpdated(updated);
     } catch (err: unknown) {
@@ -79,6 +104,35 @@ export function LibraryEditPanel({
       onError(msg);
     } finally {
       setSavingEdit(false);
+    }
+  }
+
+  async function handleBackfillMedia(kind: 'posters' | 'previews') {
+    if (!library || backfillBusy) {
+      return;
+    }
+    setBackfillBusy(kind);
+    setBackfillStatus(null);
+    try {
+      const res = await client.backfillLibraryMedia(library.id, {
+        posters: kind === 'posters',
+        previews: kind === 'previews',
+        force: backfillForce,
+      });
+      const count = kind === 'posters' ? res.posters_reset : res.previews_reset;
+      const label = kind === 'posters' ? '自动抽帧封面' : '悬停预览短片';
+      const msg =
+        count > 0
+          ? `已为 ${count.toLocaleString('zh-CN')} 个视频安排后台${label}生成（播放时自动让路）。`
+          : `当前没有需要补齐的${label}条目。`;
+      setBackfillStatus(msg);
+      onNotify?.(msg);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '触发后台生成失败，请稍后重试。';
+      setBackfillStatus(null);
+      onError(msg);
+    } finally {
+      setBackfillBusy(null);
     }
   }
 
@@ -94,7 +148,10 @@ export function LibraryEditPanel({
   const hasChanges = Boolean(
     library &&
       (trimmedName !== library.name ||
-        editOrdering !== (library.default_ordering_scheme ?? '')),
+        editOrdering !== (library.default_ordering_scheme ?? '') ||
+        (library.kind !== 'music' &&
+          (editAutoPoster !== Boolean(library.auto_poster_enabled) ||
+            editAutoPreview !== Boolean(library.auto_preview_enabled)))),
   );
 
   return (
@@ -185,7 +242,86 @@ export function LibraryEditPanel({
                 用于剧集分集排列方式；留作默认时保持服务器原有排序策略。
               </span>
             </div>
+
+            {library.kind !== 'music' && (
+              <div className="lib-sheet-card form-stack">
+                <label className="checkbox-row lib-check-block" htmlFor="edit-library-auto-poster">
+                  <input
+                    id="edit-library-auto-poster"
+                    type="checkbox"
+                    checked={editAutoPoster}
+                    onChange={(e) => setEditAutoPoster(e.target.checked)}
+                    disabled={savingEdit}
+                  />
+                  <span className="lib-check-copy">
+                    <strong>无封面时自动从视频抽帧</strong>
+                    <small>从视频 15%/25%/40% 自动挑选清晰非黑帧填充封面与背景，绝不覆盖本地图或刮削结果。</small>
+                  </span>
+                </label>
+                <label className="checkbox-row lib-check-block" htmlFor="edit-library-auto-preview">
+                  <input
+                    id="edit-library-auto-preview"
+                    type="checkbox"
+                    checked={editAutoPreview}
+                    onChange={(e) => setEditAutoPreview(e.target.checked)}
+                    disabled={savingEdit}
+                  />
+                  <span className="lib-check-copy">
+                    <strong>后台自动生成悬停预览短片</strong>
+                    <small>空闲时后台多段拼剪静音 H.264 短片存本地缓存，供卡片浮窗与首页/详情页预览（播放优先让路）。</small>
+                  </span>
+                </label>
+              </div>
+            )}
           </form>
+
+          {library.kind !== 'music' && (
+            <section className="lib-sheet-card form-stack" aria-labelledby="auto-media-backfill-title">
+              <h3 id="auto-media-backfill-title" className="lib-sheet-section-title">
+                封面与悬停预览补跑
+              </h3>
+              <p className="field-help">
+                开启上方开关并保存后，新旧视频都会在后台空闲期自动补齐；此处可立即重试失败项或强制重新生成。
+              </p>
+              <label className="checkbox-row" htmlFor={`lib-backfill-force-${library.id}`}>
+                <input
+                  id={`lib-backfill-force-${library.id}`}
+                  type="checkbox"
+                  checked={backfillForce}
+                  onChange={(e) => setBackfillForce(e.target.checked)}
+                  disabled={backfillBusy !== null}
+                />
+                <span>强制重新生成（仅更新自动生成项，保留手工素材与本地封面）</span>
+              </label>
+              <div className="action-row">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={!library.auto_poster_enabled || backfillBusy !== null}
+                  title={!library.auto_poster_enabled ? '请先勾选并保存「无封面时自动从视频抽帧」' : undefined}
+                  onClick={() => void handleBackfillMedia('posters')}
+                >
+                  <AdminIcon name="refresh" size={14} />
+                  <span>{backfillBusy === 'posters' ? '正在提交…' : '补齐缺失封面'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={!library.auto_preview_enabled || backfillBusy !== null}
+                  title={!library.auto_preview_enabled ? '请先勾选并保存「后台自动生成悬停预览短片」' : undefined}
+                  onClick={() => void handleBackfillMedia('previews')}
+                >
+                  <AdminIcon name="refresh" size={14} />
+                  <span>{backfillBusy === 'previews' ? '正在提交…' : '生成悬停预览短片'}</span>
+                </button>
+              </div>
+              {backfillStatus && (
+                <div className="alert alert-ok" role="status">
+                  {backfillStatus}
+                </div>
+              )}
+            </section>
+          )}
 
           <section className="lib-sheet-card" aria-label="媒体库概览信息">
             <h3 className="lib-sheet-section-title">目录与收录概览</h3>

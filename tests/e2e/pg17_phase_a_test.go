@@ -214,7 +214,11 @@ func TestPG17SingleInstanceCatalogWakeupSyncE2E(t *testing.T) {
 		AssetResolver: assetResolver,
 	})
 
-	libRec, err := catRepo.CreateLibraryRecord(ctx, "Movies Unified", "movie", "file://"+mediaDir)
+	libRec, err := catRepo.CreateLibraryRecord(ctx, catalog.CreateLibraryRecordParams{
+		Name:       "Movies Unified",
+		Kind:       "movie",
+		StorageURI: "file://" + mediaDir,
+	})
 	if err != nil {
 		t.Fatalf("CreateLibraryRecord: %v", err)
 	}

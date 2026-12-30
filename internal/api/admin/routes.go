@@ -148,7 +148,7 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		OperationID:        "updateLibrary",
 		Method:             http.MethodPatch,
 		Path:               "/admin/v1/libraries/{libraryId}",
-		Summary:            "Rename a media library or update its default ordering scheme",
+		Summary:            "Update a media library's name, default ordering scheme, or auto-poster/preview switches",
 		Tags:               []string{"Libraries"},
 		Auth:               httpedge.AuthAdmin,
 		AuditAction:        "library.update",
@@ -193,6 +193,27 @@ func (h *Handler) buildRegistry(mountPprof bool) *httpedge.Registry {
 		SuccessStatus:       http.StatusAccepted,
 		Responses:           []httpedge.ResponseSpec{{Status: http.StatusAccepted, Body: ScanLibraryResponse{}}},
 	}, h.handleEnqueueLibraryScan)
+
+	httpedge.HandleAudited(reg, httpedge.OpMeta{
+		OperationID:        "backfillLibraryMedia",
+		Method:             http.MethodPost,
+		Path:               "/admin/v1/libraries/{libraryId}/backfill-media",
+		Summary:            "Reset and trigger background fallback video-frame poster and/or hover preview clip generation for a library",
+		Tags:               []string{"Libraries"},
+		Auth:               httpedge.AuthAdmin,
+		AuditAction:        "library.backfill_media",
+		DecodeErrorMessage: "invalid backfill media request payload",
+		PathParams:         []httpedge.ParamSpec{idParam("libraryId")},
+		RequestBody:        BackfillLibraryMediaRequest{},
+		SuccessStatus:      http.StatusAccepted,
+		Responses: []httpedge.ResponseSpec{
+			{Status: http.StatusAccepted, Body: BackfillLibraryMediaResponse{}},
+			{Status: http.StatusBadRequest, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusNotFound, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusConflict, Body: httpedge.ErrorEnvelope{}},
+			{Status: http.StatusServiceUnavailable, Body: httpedge.ErrorEnvelope{}},
+		},
+	}, h.handleBackfillLibraryMedia)
 
 	// Jobs
 	httpedge.HandleAuthed(reg, httpedge.OpMeta{

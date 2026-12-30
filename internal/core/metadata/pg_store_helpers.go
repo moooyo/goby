@@ -582,6 +582,7 @@ func scanStoredMetadataRow(row rowScanner) (StoredMetadata, error) {
 			delete(m, extraParentalRatingLabelKey)
 		}
 		delete(m, extraSidecarArtworkStampsKey)
+		delete(m, extraAutoArtworkSlotsKey)
 		if len(m) > 0 {
 			stored.Canonical.Extra = m
 		}

@@ -28,9 +28,18 @@ function motionAvailable() {
   return !document.hidden && matchMedia(motionQuery).matches;
 }
 
-export function StageMediaPreview({ itemId, enabled = true, className, children }: {
+export function StageMediaPreview({
+  itemId,
+  enabled = true,
+  delayMs = 620,
+  soundButtonClassName = 'stage-preview-sound',
+  className,
+  children,
+}: {
   itemId?: number;
   enabled?: boolean;
+  delayMs?: number;
+  soundButtonClassName?: string;
   className: string;
   children?: ReactNode;
 }) {
@@ -41,11 +50,12 @@ export function StageMediaPreview({ itemId, enabled = true, className, children 
   const order = stagePreviewPriority.useValue();
   const [readyOwner, setReadyOwner] = useState<string>();
   useEffect(() => {
-    if (!owner) return;
-    const timer = window.setTimeout(() => setReadyOwner(owner), 620);
+    if (!owner || delayMs <= 0) return;
+    const timer = window.setTimeout(() => setReadyOwner(owner), delayMs);
     return () => window.clearTimeout(timer);
-  }, [owner]);
-  const response = useQuery(owner && readyOwner === owner ? ['stage-preview', owner] : null,
+  }, [owner, delayMs]);
+  const queryReady = Boolean(owner) && (delayMs <= 0 || readyOwner === owner);
+  const response = useQuery(queryReady ? ['stage-preview', owner] : null,
     (signal) => api.v1('getItemStagePreviews', { path: { itemId: itemId! }, options: { signal } }), { staleTimeMs: 30_000 });
   const video = useRef<HTMLVideoElement>(null);
   const audio = useRef<HTMLAudioElement>(null);
@@ -145,7 +155,7 @@ export function StageMediaPreview({ itemId, enabled = true, className, children 
         playsInline preload="none" loop disablePictureInPicture disableRemotePlayback tabIndex={-1} />}
       {owner && <audio ref={audio} muted preload="none" tabIndex={-1} onEnded={() => setAudible(false)} />}
     </div>
-    {owner && sound && (sound.kind === 'audio' || picture) && <button type="button" className="stage-preview-sound" aria-label={label}
-      title={label} aria-pressed={audible} onClick={toggleSound}><Icon name={audible ? 'volume' : 'mute'} size={18} /></button>}
+    {owner && sound && (sound.kind === 'audio' || picture) && <button type="button" className={soundButtonClassName} aria-label={label}
+      title={label} aria-pressed={audible} onClick={(event) => { event.stopPropagation(); toggleSound(); }}><Icon name={audible ? 'volume' : 'mute'} size={18} /></button>}
   </>;
 }

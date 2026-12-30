@@ -669,7 +669,7 @@ function DetailDesktopStage({
       <StageMediaPreview
         className="detail-stage-preview"
         itemId={panel === 'episodes' ? focusedEpisode?.id : detail.id}
-        enabled={panel === 'episodes' || (panel === 'overview' && (kind === 'movie' || kind === 'series' || kind === 'episode'))}
+        enabled={panel === 'episodes' || (panel === 'overview' && (kind === 'movie' || kind === 'series' || kind === 'episode' || kind === 'other'))}
       />
       <div className="detail-stage-scrims" aria-hidden="true">
         <div className="background-scrim" />

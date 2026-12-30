@@ -105,6 +105,8 @@ func TestGeneratedHelperWireIDLInSync(t *testing.T) {
 		"ExtractTextSubsSpec":  reflect.TypeOf(ExtractTextSubsSpec{}),
 		"ExtractPGSWindowSpec": reflect.TypeOf(ExtractPGSWindowSpec{}),
 		"SeekSpec":             reflect.TypeOf(SeekSpec{}),
+		"CapturePosterSpec":    reflect.TypeOf(CapturePosterSpec{}),
+		"BuildPreviewClipSpec": reflect.TypeOf(BuildPreviewClipSpec{}),
 		// Job results
 		"ProbeStreamFact":        reflect.TypeOf(ProbeStreamFact{}),
 		"ProbeChapterFact":       reflect.TypeOf(ProbeChapterFact{}),
@@ -127,6 +129,8 @@ func TestGeneratedHelperWireIDLInSync(t *testing.T) {
 		"RemuxRawAudioResult":    reflect.TypeOf(RemuxRawAudioResult{}),
 		"ExtractTextSubsResult":  reflect.TypeOf(ExtractTextSubsResult{}),
 		"ExtractPGSWindowResult": reflect.TypeOf(ExtractPGSWindowResult{}),
+		"CapturePosterOutput":    reflect.TypeOf(CapturePosterOutput{}),
+		"BuildPreviewClipOutput": reflect.TypeOf(BuildPreviewClipOutput{}),
 	}
 
 	seen := make(map[string]bool, len(jobTypes))

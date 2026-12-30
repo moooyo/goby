@@ -60,7 +60,13 @@ func (a *libraryAdminAdapter) CreateLibrary(ctx context.Context, input CreateLib
 	if _, err := storage.ValidateStorageURI(a.mediaRoot, input.StorageURI); err != nil {
 		return LibrarySummary{}, fmt.Errorf("%w: %v", ErrInvalidStorageURI, err)
 	}
-	rec, err := a.store.CreateLibraryRecord(ctx, input.Name, string(input.Kind), input.StorageURI)
+	rec, err := a.store.CreateLibraryRecord(ctx, catalog.CreateLibraryRecordParams{
+		Name:               input.Name,
+		Kind:               string(input.Kind),
+		StorageURI:         input.StorageURI,
+		AutoPosterEnabled:  input.AutoPosterEnabled,
+		AutoPreviewEnabled: input.AutoPreviewEnabled,
+	})
 	if err != nil {
 		return LibrarySummary{}, mapLibraryAdminError(err)
 	}
@@ -80,7 +86,12 @@ func (a *libraryAdminAdapter) UpdateLibrary(ctx context.Context, libraryID int64
 		s := string(*input.DefaultOrderingScheme)
 		schemePtr = &s
 	}
-	rec, err := a.store.UpdateLibraryRecord(ctx, libraryID, input.Name, schemePtr)
+	rec, err := a.store.UpdateLibraryRecord(ctx, libraryID, catalog.UpdateLibraryRecordParams{
+		Name:                  input.Name,
+		DefaultOrderingScheme: schemePtr,
+		AutoPosterEnabled:     input.AutoPosterEnabled,
+		AutoPreviewEnabled:    input.AutoPreviewEnabled,
+	})
 	if err != nil {
 		return LibrarySummary{}, mapLibraryAdminError(err)
 	}
@@ -111,6 +122,8 @@ func librarySummaryFromRecord(rec catalog.LibraryAdminRecord) LibrarySummary {
 		Kind:                  catalog.LibraryKind(rec.Kind),
 		StorageURI:            rec.StorageURI,
 		DefaultOrderingScheme: catalog.OrderingScheme(rec.DefaultOrderingScheme),
+		AutoPosterEnabled:     rec.AutoPosterEnabled,
+		AutoPreviewEnabled:    rec.AutoPreviewEnabled,
 		ItemCount:             rec.ItemCount,
 	}
 }

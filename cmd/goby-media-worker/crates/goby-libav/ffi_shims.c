@@ -109,6 +109,74 @@ void goby_frame_set_key(AVFrame *frame, int is_key) {
 #endif
 }
 
+#if LIBAVFORMAT_VERSION_MAJOR < 61
+typedef struct {
+    void *user_opaque;
+    goby_avio_write_fn write_fn;
+    goby_avio_seek_fn seek_fn;
+} goby_avio_v6_bridge;
+
+static int goby_avio_v6_write(void *opaque, uint8_t *buf, int buf_size) {
+    goby_avio_v6_bridge *b = (goby_avio_v6_bridge *)opaque;
+    return b->write_fn(b->user_opaque, (const uint8_t *)buf, buf_size);
+}
+
+static int64_t goby_avio_v6_seek(void *opaque, int64_t offset, int whence) {
+    goby_avio_v6_bridge *b = (goby_avio_v6_bridge *)opaque;
+    return b->seek_fn ? b->seek_fn(b->user_opaque, offset, whence) : AVERROR(ENOSYS);
+}
+#endif
+
+AVIOContext *goby_avio_alloc_write_context(
+    unsigned char *buffer,
+    int buffer_size,
+    void *opaque,
+    goby_avio_write_fn write_packet,
+    goby_avio_seek_fn seek
+) {
+    AVIOContext *ctx = NULL;
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+    ctx = avio_alloc_context(buffer, buffer_size, 1, opaque, NULL, write_packet, seek);
+#else
+    goby_avio_v6_bridge *b = (goby_avio_v6_bridge *)malloc(sizeof(goby_avio_v6_bridge));
+    if (!b) {
+        return NULL;
+    }
+    b->user_opaque = opaque;
+    b->write_fn = write_packet;
+    b->seek_fn = seek;
+    ctx = avio_alloc_context(
+        buffer,
+        buffer_size,
+        1,
+        b,
+        NULL,
+        write_packet ? goby_avio_v6_write : NULL,
+        seek ? goby_avio_v6_seek : NULL
+    );
+    if (!ctx) {
+        free(b);
+        return NULL;
+    }
+#endif
+    if (ctx && seek) {
+        ctx->seekable = AVIO_SEEKABLE_NORMAL;
+    }
+    return ctx;
+}
+
+void goby_avio_free_write_context(AVIOContext **ctx) {
+    if (!ctx || !*ctx) {
+        return;
+    }
+#if LIBAVFORMAT_VERSION_MAJOR < 61
+    free((*ctx)->opaque);
+    (*ctx)->opaque = NULL;
+#endif
+    av_freep(&(*ctx)->buffer);
+    avio_context_free(ctx);
+}
+
 void goby_libav_version_string(char *buf, size_t cap) {
     if (!buf || cap == 0) {
         return;
